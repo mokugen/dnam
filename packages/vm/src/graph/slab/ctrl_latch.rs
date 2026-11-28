@@ -10,12 +10,12 @@ use dnam_kernels::{LOG_VCA_MAX_OCT, LOG_VCA_MIN_OCT, algebraic_unit_rotor_f32};
 use crate::control::bus::laws::{
     eval_block_and_group_adaa_lru, eval_global_stage_mods, eval_op_n_pre_modulated,
     eval_phasor_inc_core_multirate_q32, eval_phasor_inc_vm_q32, eval_sensory_vca_bias_slot30,
-    eval_transport_dry_mix_stage, eval_transport_target_psi,
+    eval_svf_g_oct, eval_svf_k_delta, eval_transport_dry_mix_stage, eval_transport_target_psi,
 };
 use crate::graph::GraphBackend;
 use crate::graph::convolver::kautz::{MAX_KAUTZ_BANKS, retune_kautz_banks_3khz};
 use crate::graph::transport::{TRANSPORT_MAX_QUADS, TransportModSlots, latch_quad_nonslew_targets};
-use crate::math::{clamp_finite_f32, f32_to_fp16, fp16_to_f32};
+use crate::math::{clamp_finite_f32, exp2_signed_oct_f32, f32_to_fp16, fp16_to_f32};
 use crate::types::Tier;
 
 use super::hydrate::apply_tier::compute_op_n_pre_hoisted;
@@ -62,6 +62,7 @@ pub(crate) fn hoist_core_quads_and_readouts_inline<B: GraphBackend>(slab: &mut S
     let sensory_vca_dirty = force_all || t_bits[30] != prev_t_bits[30];
     let sensory_svf_dirty = force_all || sense_bits != prev_sense_bits;
     let g_edge_dirty = force_all || edge_bits != prev_edge_bits;
+    let svf_gk_dirty = force_all || t_bits[0..=1] != prev_t_bits[0..=1] || z_bits != prev_z_bits;
     let adaa_lru_dirty = force_all || t_bits[2..=9] != prev_t_bits[2..=9] || z_bits != prev_z_bits;
     let phasor_dirty = force_all || t_bits[29] != prev_t_bits[29];
     let transport_dirty = force_all || t_bits[12..=25] != prev_t_bits[12..=25];
@@ -108,6 +109,15 @@ pub(crate) fn hoist_core_quads_and_readouts_inline<B: GraphBackend>(slab: &mut S
         for (dst, &g) in slab.lite.g_edge_eff_fp16.iter_mut().zip(g_edge_eff.iter()) {
             *dst = f32_to_fp16(clamp_finite_f32(g, 0.0, 4.0, 1.0));
         }
+    }
+
+    if svf_gk_dirty {
+        let dims = slab.lite.tier.stage_latent_dim();
+        let cold = slab.cold_mut();
+        let svf_g_oct = eval_svf_g_oct(t[0], &cold.stage_latent_mods_fp16[8..16], &z, dims);
+        let svf_k_delta = eval_svf_k_delta(t[1], &cold.stage_latent_mods_fp16[16..24], &z, dims);
+        cold.lane_g_scale.fill(exp2_signed_oct_f32(svf_g_oct));
+        cold.lane_k_delta.fill(svf_k_delta);
     }
 
     if adaa_lru_dirty {

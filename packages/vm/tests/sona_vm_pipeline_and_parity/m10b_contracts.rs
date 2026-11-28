@@ -745,22 +745,22 @@ fn test_m10b_tier_switching_monotonicity_and_bounded_rt_invariants() {
     );
     assert_eq!(
         SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(Tier::Full, true),
-        6_976
+        7_040
     );
     assert_eq!(
         SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(Tier::Pro, true),
-        10_240
+        10_304
     );
     assert_eq!(
         SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(Tier::Ultra, true),
-        13_376
+        13_568
     );
     assert_eq!(
         SONA_LITE_HOT_BYTES
             + SONA_FULL_HOT_DELTA_BYTES
             + SONA_PRO_HOT_DELTA_BYTES
             + SONA_ULTRA_HOT_DELTA_BYTES,
-        13_376
+        13_568
     );
 
     let ultra = build_full_pipeline_ultra_fixture();

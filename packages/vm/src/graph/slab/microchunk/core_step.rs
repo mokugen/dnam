@@ -384,6 +384,9 @@ fn eval_core_quad_step<B: GraphBackend, const BLOCK0_PHS: bool>(
             B::Stereo8::from_lr(crossbar.car_l.mul(reg.ph_w), crossbar.car_r.mul(reg.ph_w));
         u_q = u_q.add(op_p_s8.add(car_s8));
     }
+    if BLOCK0_PHS {
+        u_q = super::quad_major::front_svf::step_front_svf_ref(slab, q, u_q);
+    }
 
     if can_fast_bypass_lin_mix(slab, q, num_tiles) {
         let eff_odd = eval_core_quad_step_lin_bypass::<B, BLOCK0_PHS, false>(q, slab, u_q);
@@ -480,6 +483,9 @@ fn eval_core_quad_step_master<B: GraphBackend, const BLOCK0_PHS: bool>(
         let car_s8 =
             B::Stereo8::from_lr(crossbar.car_l.mul(reg.ph_w), crossbar.car_r.mul(reg.ph_w));
         u_q = u_q.add(op_p_s8.add(car_s8));
+    }
+    if BLOCK0_PHS {
+        u_q = super::quad_major::front_svf::step_front_svf_ref(slab, q, u_q);
     }
 
     if can_fast_bypass_lin_mix(slab, q, num_tiles) {

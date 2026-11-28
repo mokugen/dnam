@@ -61,13 +61,13 @@ pub struct DnamBinBuildInput<'a> {
     pub tsyn: &'a [TempoSyncEntryWire],
     /// Optional `1,280 B` `"CEXT"` dispatch matrices.
     pub cext: Option<&'a CextDispatchWire>,
-    /// Required Arena 0 Lite payload (`4,608 B`).
+    /// Required Arena 0 Lite payload (`5,440 B`).
     pub arena0: &'a Arena0LiteWire,
-    /// Optional Arena 1 Full delta (`3,328 B`).
+    /// Optional Arena 1 Full delta (`3,456 B`).
     pub arena1: Option<&'a Arena1FullDeltaWire>,
-    /// Optional Arena 2 Pro delta (`7,936 B`, requires `arena1.is_some()`).
+    /// Optional Arena 2 Pro delta (`8,320 B`, requires `arena1.is_some()`).
     pub arena2: Option<&'a Arena2ProDeltaWire>,
-    /// Optional Arena 3 Ultra delta (`14,848 B`, requires `arena1` and `arena2`).
+    /// Optional Arena 3 Ultra delta (`13,248 B`, requires `arena1` and `arena2`).
     pub arena3: Option<&'a Arena3UltraDeltaWire>,
 }
 
@@ -99,6 +99,10 @@ impl DnamBinBuildInput<'_> {
         a0.crossbar.cell_desc.cell_flags = U32::new(meta_flags);
         a0.transport_lite.r_dc = F32::new(crate::math::TANK_DC_BLOCKER_48K_F32);
         a0.transport_lite.sigma_knee_fp16 = U16::new(TANK_MAX_SIGMA_SAT_FP16);
+        a0.front_svf_lite.front_svf_g = [F32::new(0.25); 4];
+        a0.front_svf_lite.front_svf_k_fp16 =
+            [U16::new(f32_to_fp16(core::f32::consts::FRAC_1_SQRT_2)); 4];
+        a0.front_svf_lite.front_c_u_fp16 = [U16::new(f32_to_fp16(1.0)); 4];
         a0.control_bus_lite.tank_dry_mix_fp16 = U16::new(f32_to_fp16(1.0));
         a0.control_bus_lite.trust_radius_mh = F32::new(2.5);
         a0.control_bus_lite.rho_head_and_ctrl_tail[0] = F32::new(2.5);

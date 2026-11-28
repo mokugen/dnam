@@ -274,10 +274,11 @@ pub fn refresh_core_static_cache<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>)
     }
     let mut er_taps = [ErTapDecoded::default(); 16];
     let mut er_count = 0_usize;
-    collect_active_er_taps(&slab.lite.er_sparse_lite, &mut er_taps, &mut er_count);
+    let cold = slab.cold();
+    collect_active_er_taps(&cold.er_sparse_lite, &mut er_taps, &mut er_count);
     let er_lite_count = er_count;
     if tier >= Tier::Full {
-        collect_active_er_taps(&slab.full_delta.er_sparse_full, &mut er_taps, &mut er_count);
+        collect_active_er_taps(&cold.er_sparse_full, &mut er_taps, &mut er_count);
     }
 
     let cache = &mut slab.cold_mut().core_cache;

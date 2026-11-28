@@ -22,13 +22,13 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tier {
-    /// `Lite`: `16` channels, `4` tank lines, `D_h = 4`, `5,376 B` (`84` cache lines).
+    /// `Lite`: `16` channels, `4` tank lines, `D_h = 4`, `5,440 B` (`85` cache lines).
     Lite = 0,
-    /// `Full`: `24` channels, `8` tank lines, `D_h = 4`, `8,768 B` (`137` cache lines).
+    /// `Full`: `24` channels, `8` tank lines, `D_h = 4`, `8,896 B` (`139` cache lines).
     Full = 1,
-    /// `Pro`: `32` channels, `12` tank lines, `D_h = 4`, `17,088 B` (`267` cache lines).
+    /// `Pro`: `32` channels, `12` tank lines, `D_h = 4`, `17,216 B` (`269` cache lines).
     Pro = 2,
-    /// `Ultra`: `40` channels, `16` tank lines, `D_h = 8`, `30,272 B` (`473` cache lines).
+    /// `Ultra`: `40` channels, `16` tank lines, `D_h = 8`, `30,464 B` (`476` cache lines).
     Ultra = 3,
 }
 
@@ -170,7 +170,7 @@ impl Tier {
         self.svd_control_modes()
     }
 
-    /// Returns the cumulative `SONA v4.0` arena byte footprint (`5,376`, `8,768`, `17,088`, or `30,272`).
+    /// Returns the cumulative `SONA v4.0` arena byte footprint (`5,440`, `8,896`, `17,216`, or `30,464`).
     #[inline]
     pub const fn expected_arena_bytes(self) -> usize {
         crate::bin::ARENA_TIER_BYTES[self.index()]
@@ -182,7 +182,7 @@ impl Tier {
         self.expected_arena_bytes()
     }
 
-    /// Returns the cumulative number of `64 B` cache lines (`84`, `137`, `267`, or `473`).
+    /// Returns the cumulative number of `64 B` cache lines (`85`, `139`, `269`, or `476`).
     #[inline]
     pub const fn expected_cache_lines(self) -> usize {
         self.expected_arena_bytes() / 64
@@ -254,12 +254,14 @@ mod tests {
         assert_eq!(Tier::Ultra.stage_latent_dim(), 8);
         assert_eq!(Tier::Ultra.fm_interaction_rank(), 8);
 
-        assert_eq!(Tier::Lite.arena_bytes(), 5_376);
-        assert_eq!(Tier::Full.arena_bytes(), 8_768);
-        assert_eq!(Tier::Pro.arena_bytes(), 17_088);
-        assert_eq!(Tier::Ultra.arena_bytes(), 30_272);
-        assert_eq!(Tier::Lite.expected_cache_lines(), 84);
-        assert_eq!(Tier::Ultra.expected_cache_lines(), 473);
+        assert_eq!(Tier::Lite.arena_bytes(), 5_440);
+        assert_eq!(Tier::Full.arena_bytes(), 8_896);
+        assert_eq!(Tier::Pro.arena_bytes(), 17_216);
+        assert_eq!(Tier::Ultra.arena_bytes(), 30_464);
+        assert_eq!(Tier::Lite.expected_cache_lines(), 85);
+        assert_eq!(Tier::Full.expected_cache_lines(), 139);
+        assert_eq!(Tier::Pro.expected_cache_lines(), 269);
+        assert_eq!(Tier::Ultra.expected_cache_lines(), 476);
 
         let cl = CacheLine64::default();
         assert_eq!(cl.0, [0u8; 64]);

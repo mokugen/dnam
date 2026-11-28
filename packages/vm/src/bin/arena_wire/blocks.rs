@@ -205,6 +205,28 @@ const _: () = assert!(offset_of!(CoreQuadWire, svf_k_nl_fp16) == 136);
 const _: () = assert!(offset_of!(CoreQuadWire, out_gain_fp16) == 176);
 const _: () = assert!(offset_of!(CoreQuadWire, rect_sign_mask) == 232);
 
+/// `48 B` `Block-0 Matched Front SVF Pre-Bank` parameters paired `1:1` ahead of Block `0`
+/// `CoreQuad`s `{0, 4, 8}` (`ref[dsp.op-n.core.matryoshka-blocks]`, `ref[container.dnam.tier-prefix]`).
+#[repr(C)]
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned,
+)]
+pub struct FrontSvfWire {
+    /// 48 kHz prewarped `TPT-SVF` tangent gains `[1e-5, 64.0]` (fallback `0.25`).
+    pub front_svf_g: [F32; 4],
+    /// Fixed linear `TPT-SVF` damping `k` (`[0.0, 8.0]`, `fp16`, fallback `1/sqrt(2)`).
+    pub front_svf_k_fp16: [U16; 4],
+    /// Folded 3-tap tone lowpass weight `c_lp` (`[-16.0, 16.0]`, `fp16`).
+    pub front_c_lp_fp16: [U16; 4],
+    /// Folded 3-tap tone bandpass weight `c_bp` (`[-16.0, 16.0]`, `fp16`).
+    pub front_c_bp_fp16: [U16; 4],
+    /// Folded 3-tap tone direct weight `c_u` (`[-16.0, 16.0]`, `fp16`).
+    pub front_c_u_fp16: [U16; 4],
+}
+
+const _: () = assert!(size_of::<FrontSvfWire>() == 48);
+const _: () = assert!(align_of::<FrontSvfWire>() == 1);
+
 /// `128 B` (`2 CL`) directed inter-block coupling tile pair (`5 / 13 / 24 / 37` cumulative).
 #[repr(C)]
 #[derive(

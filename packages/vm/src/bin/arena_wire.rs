@@ -13,9 +13,9 @@ pub use arenas::{
 };
 pub use blocks::{
     ConvolverFir16Wire, ConvolverFir32Wire, ConvolverFir48Wire, CoreQuadWire, CrossbarWire,
-    ErSparseBank8Wire, KautzSoaBlockWire, LinearReadoutFullWire, LinearReadoutLiteWire,
-    LinearReadoutProWire, LinearReadoutUltraWire, OpNPreBaseWire, SonaCellDescWire,
-    SonaCrossbarBlockWire, SonaInterBlockTilePairWire, TransportQuadWire,
+    ErSparseBank8Wire, FrontSvfWire, KautzSoaBlockWire, LinearReadoutFullWire,
+    LinearReadoutLiteWire, LinearReadoutProWire, LinearReadoutUltraWire, OpNPreBaseWire,
+    SonaCellDescWire, SonaCrossbarBlockWire, SonaInterBlockTilePairWire, TransportQuadWire,
 };
 
 /// Upper magic nibble `0x444E_0000` (`"DN"`) in `CrossbarWire::pipeline_flags`.
@@ -75,6 +75,7 @@ mod tests {
         assert_eq!(size_of::<OpNPreBaseWire>(), 12);
         assert_eq!(size_of::<CrossbarWire>(), 256);
         assert_eq!(size_of::<CoreQuadWire>(), 240);
+        assert_eq!(size_of::<FrontSvfWire>(), 48);
         assert_eq!(size_of::<ErSparseBank8Wire>(), 80);
         assert_eq!(size_of::<KautzSoaBlockWire>(), 128);
         assert_eq!(size_of::<TransportQuadWire>(), 192);

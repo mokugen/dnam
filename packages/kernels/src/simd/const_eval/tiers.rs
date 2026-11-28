@@ -8,6 +8,15 @@
 /// Maximum sequential Matryoshka blocks across every `SONA` tier (`4`).
 pub const NUM_SONA_BLOCKS_V4: usize = 4;
 
+/// Maximum `Block-0 Matched Front SVF Pre-Bank` quads across `SONA v4.0` `Ultra` (`3`).
+pub const MAX_FRONT_SVF_QUADS_V4: usize = 3;
+
+/// Active `Block-0 Matched Front SVF Pre-Bank` quad counts per tier `[Lite, Full, Pro, Ultra]`.
+pub const SONA_V4_FRONT_SVF_QUADS: [usize; 4] = [1, 2, 2, 3];
+
+/// Paired Block-0 `CoreQuad` slot indices `[0, 4, 8]` fed by `FrontSvfPreBank` quads `0..3`.
+pub const SONA_V4_FRONT_SVF_SLOTS: [usize; MAX_FRONT_SVF_QUADS_V4] = [0, 4, 8];
+
 /// Maximum `4`-lane stereo `CoreQuad` groups across `SONA v4.0` `Ultra` (`3 + 3 + 2 + 2 = 10`).
 pub const MAX_CORE_QUADS_V4: usize = 10;
 
@@ -341,6 +350,14 @@ const _: () = assert!(is_matryoshka_monotonic(&PRO_V4_SPEC, &ULTRA_V4_SPEC));
 const _: () = assert!(MAX_OUTGOING_PER_QUAD_V4 == 7);
 const _: () = assert!(MAX_SONA_TILES_V4 == 37);
 const _: () = assert!(MAX_TOTAL_SONA_LANES_V4 == 40);
+const _: () = assert!(MAX_FRONT_SVF_QUADS_V4 == 3);
+const _: () = assert!(SONA_V4_FRONT_SVF_QUADS[0] == LITE_V4_SPEC.blocks[0]);
+const _: () = assert!(SONA_V4_FRONT_SVF_QUADS[1] == FULL_V4_SPEC.blocks[0]);
+const _: () = assert!(SONA_V4_FRONT_SVF_QUADS[2] == PRO_V4_SPEC.blocks[0]);
+const _: () = assert!(SONA_V4_FRONT_SVF_QUADS[3] == ULTRA_V4_SPEC.blocks[0]);
+const _: () = assert!(SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL[SONA_V4_FRONT_SVF_SLOTS[0]].0 == 0);
+const _: () = assert!(SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL[SONA_V4_FRONT_SVF_SLOTS[1]].0 == 0);
+const _: () = assert!(SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL[SONA_V4_FRONT_SVF_SLOTS[2]].0 == 0);
 const _: () = assert!(verify_v4_interblock_tiles_and_slots());
 
 #[cfg(test)]

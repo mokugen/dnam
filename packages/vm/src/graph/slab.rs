@@ -22,14 +22,14 @@ pub use hydrate::{
 };
 pub use layout::{
     CoreQuadExtCold, CoreQuadHot, CoreQuadModulation, CoreQuadReadoutHot, CoreQuadReadoutRegs,
-    CrossbarFrame, FLAG_COLD_FIR_EXT, FLAG_CROSSBAR_ACTIVE, FLAG_MONO_OUT, FLAG_OS2X,
-    FLAG_SINGLE_INPUT, FLAG_WET_POLARITY_INV, FLAG_XFADE_ACTIVE, MAX_CORE_QUADS, MAX_SONA_TILES,
-    MAX_TOTAL_SONA_LANES, NUM_SONA_BLOCKS, SONA_BLOCK_QUAD_SLOTS, SONA_CORE_QUAD_BLOCK_AND_LOCAL,
-    SONA_FULL_HOT_DELTA_BYTES, SONA_INTERBLOCK_TILES, SONA_LITE_HOT_BYTES,
-    SONA_PRO_HOT_DELTA_BYTES, SONA_ULTRA_HOT_DELTA_BYTES, SONA_ULTRA_QUAD_TRAVERSAL_ORDER,
-    SonaColdTail, SonaFullHotDelta, SonaHotSlab, SonaInterBlockTileHot, SonaLiteHotPrefix,
-    SonaProHotDelta, SonaSlabBacking, SonaUltraHotDelta, TIER_SWITCH_XFADE_SAMPLES,
-    TierCrossbarSnapshot,
+    CrossbarFrame, FLAG_COLD_FIR_EXT, FLAG_CROSSBAR_ACTIVE, FLAG_FRONT_SVF_ACTIVE, FLAG_MONO_OUT,
+    FLAG_OS2X, FLAG_SINGLE_INPUT, FLAG_WET_POLARITY_INV, FLAG_XFADE_ACTIVE, FrontSvfHot,
+    MAX_CORE_QUADS, MAX_SONA_TILES, MAX_TOTAL_SONA_LANES, NUM_SONA_BLOCKS, SONA_BLOCK_QUAD_SLOTS,
+    SONA_CORE_QUAD_BLOCK_AND_LOCAL, SONA_FULL_HOT_DELTA_BYTES, SONA_INTERBLOCK_TILES,
+    SONA_LITE_HOT_BYTES, SONA_PRO_HOT_DELTA_BYTES, SONA_ULTRA_HOT_DELTA_BYTES,
+    SONA_ULTRA_QUAD_TRAVERSAL_ORDER, SonaColdTail, SonaFullHotDelta, SonaHotSlab,
+    SonaInterBlockTileHot, SonaLiteHotPrefix, SonaProHotDelta, SonaSlabBacking, SonaUltraHotDelta,
+    TIER_SWITCH_XFADE_SAMPLES, TierCrossbarSnapshot,
 };
 pub use microchunk::{
     evaluate_matryoshka_core_quads, process_block_sona, process_tick16_const, step_frame_sona,
@@ -189,7 +189,7 @@ mod tests {
                 SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(Tier::Pro, true),
                 SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(Tier::Ultra, true),
             ],
-            [4_608, 4_608, 6_976, 10_240, 13_376]
+            [4_608, 4_608, 7_040, 10_304, 13_568]
         );
         let (buf, n) = make_lite_bin_bytes();
         let bytes = &buf[..n];

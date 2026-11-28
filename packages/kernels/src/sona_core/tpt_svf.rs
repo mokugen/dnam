@@ -22,7 +22,9 @@ pub use scans::{
     compose_tpt_scan,
 };
 pub use tone_folded::{
-    SonaToneFolded3, SonaToneFoldedBlock0, step_tpt_svf_folded3_stereo8, step_tpt_svf_folded3_vec4,
+    FrontSvfPreBankHoisted, SonaToneFolded3, SonaToneFoldedBlock0,
+    step_front_svf_pre_bank_hoisted_stereo8, step_tpt_svf_folded3_stereo8,
+    step_tpt_svf_folded3_vec4,
 };
 
 /// Minimum normalized cutoff ratio `f_c / f_s` accepted by `prewarp_tan_pi_f_over_fs_f32`.
@@ -57,10 +59,26 @@ const _: () = assert!(MIN_TPT_G > 0.0);
 /// Lightweight `4`-lane `TPT-SVF` matrix coefficients `(a1, a2, a3)` for chunk-hoisted folded
 /// and PHS Pass A steps (`ref[dsp.op-m.recurrence.symplectic]`).
 #[derive(Copy, Clone, Debug, PartialEq)]
-pub(crate) struct TptSvfMatrixCoeffs<V: KernelVec4> {
+pub struct TptSvfMatrixCoeffs<V: KernelVec4> {
     pub a1: V,
     pub a2: V,
     pub a3: V,
+}
+
+impl<V: KernelVec4> TptSvfMatrixCoeffs<V> {
+    /// Derives `TPT-SVF` matrix coefficients `(a1, a2, a3)` from prewarped tangent gain
+    /// `g = tan(pi * f_c / f_s)` and damping `k = 1 / Q >= 0` using `rcp_ge1_nr2` (zero `FDIV`).
+    #[inline]
+    #[must_use]
+    pub fn from_gk(g: V, k: V) -> Self {
+        let g = g.max(V::splat(MIN_TPT_G));
+        let k = k.max(V::zero());
+        let denom = V::splat(1.0).fma(g, g.add(k));
+        let a1 = denom.rcp_ge1_nr2();
+        let a2 = g.mul(a1);
+        let a3 = g.mul(a2);
+        Self { a1, a2, a3 }
+    }
 }
 
 /// Four-lane `TPT-SVF` precomputed coefficient bundle `(a1, a2, a3, k, 2k)`
@@ -80,17 +98,13 @@ impl<V: KernelVec4> TptSvfCoeffs4<V> {
     #[inline]
     #[must_use]
     pub fn from_gk(g: V, k: V) -> Self {
-        let g = g.max(V::splat(MIN_TPT_G));
         let k = k.max(V::zero());
-        let denom = V::splat(1.0).fma(g, g.add(k));
-        let a1 = denom.rcp_ge1_nr2();
-        let a2 = g.mul(a1);
-        let a3 = g.mul(a2);
+        let m = TptSvfMatrixCoeffs::from_gk(g, k);
         let two_k = k.add(k);
         Self {
-            a1,
-            a2,
-            a3,
+            a1: m.a1,
+            a2: m.a2,
+            a3: m.a3,
             k,
             two_k,
         }

@@ -36,18 +36,18 @@ pub use oversample::{
 pub use sensory::{SensoryChunkRegs, SensoryParamsHot, SensoryQuadCold, SensoryQuadHot};
 pub use slab::{
     CoreQuadExtCold, CoreQuadHot, CoreQuadModulation, CoreQuadReadoutHot, CoreQuadReadoutRegs,
-    CrossbarFrame, FLAG_COLD_FIR_EXT, FLAG_CROSSBAR_ACTIVE, FLAG_MONO_OUT, FLAG_OS2X,
-    FLAG_SINGLE_INPUT, FLAG_WET_POLARITY_INV, FLAG_XFADE_ACTIVE, MAX_CORE_QUADS, MAX_SONA_TILES,
-    MAX_TOTAL_SONA_LANES, NUM_SONA_BLOCKS, SONA_BLOCK_QUAD_SLOTS, SONA_CORE_QUAD_BLOCK_AND_LOCAL,
-    SONA_FULL_HOT_DELTA_BYTES, SONA_INTERBLOCK_TILES, SONA_LITE_HOT_BYTES,
-    SONA_PRO_HOT_DELTA_BYTES, SONA_ULTRA_HOT_DELTA_BYTES, SONA_ULTRA_QUAD_TRAVERSAL_ORDER,
-    SonaColdTail, SonaFullHotDelta, SonaHotSlab, SonaInterBlockTileHot, SonaLiteHotPrefix,
-    SonaProHotDelta, SonaSlabBacking, SonaUltraHotDelta, TIER_SWITCH_XFADE_SAMPLES,
-    TierCrossbarSnapshot, evaluate_matryoshka_core_quads, hoist_core_quads_and_readouts,
-    hydrate_slab_from_dnam_bin, latch_immediate_at_init_or_reset, process_block_sona,
-    process_tick16_const, reset_to_dc_equilibrium, retime_sample_rate, set_offline_bounce,
-    set_op_t_write_enable, set_quad_write_enable, set_render_mode, step_control_tick_3khz,
-    step_frame_sona, switch_tier,
+    CrossbarFrame, FLAG_COLD_FIR_EXT, FLAG_CROSSBAR_ACTIVE, FLAG_FRONT_SVF_ACTIVE, FLAG_MONO_OUT,
+    FLAG_OS2X, FLAG_SINGLE_INPUT, FLAG_WET_POLARITY_INV, FLAG_XFADE_ACTIVE, FrontSvfHot,
+    MAX_CORE_QUADS, MAX_SONA_TILES, MAX_TOTAL_SONA_LANES, NUM_SONA_BLOCKS, SONA_BLOCK_QUAD_SLOTS,
+    SONA_CORE_QUAD_BLOCK_AND_LOCAL, SONA_FULL_HOT_DELTA_BYTES, SONA_INTERBLOCK_TILES,
+    SONA_LITE_HOT_BYTES, SONA_PRO_HOT_DELTA_BYTES, SONA_ULTRA_HOT_DELTA_BYTES,
+    SONA_ULTRA_QUAD_TRAVERSAL_ORDER, SonaColdTail, SonaFullHotDelta, SonaHotSlab,
+    SonaInterBlockTileHot, SonaLiteHotPrefix, SonaProHotDelta, SonaSlabBacking, SonaUltraHotDelta,
+    TIER_SWITCH_XFADE_SAMPLES, TierCrossbarSnapshot, evaluate_matryoshka_core_quads,
+    hoist_core_quads_and_readouts, hydrate_slab_from_dnam_bin, latch_immediate_at_init_or_reset,
+    process_block_sona, process_tick16_const, reset_to_dc_equilibrium, retime_sample_rate,
+    set_offline_bounce, set_op_t_write_enable, set_quad_write_enable, set_render_mode,
+    step_control_tick_3khz, step_frame_sona, switch_tier,
 };
 #[cfg(feature = "alloc")]
 pub use slab::{SonaSlabOwnedBacking, hydrate_slab_owned, hydrate_slab_owned_with_headroom};

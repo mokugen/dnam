@@ -7,7 +7,8 @@ use core::fmt;
 use core::mem::offset_of;
 
 use dnam_kernels::{
-    ER_SPARSE_RING_CAP, HilbertH1RemapHistory, OpNPreV4Hoisted, SonaBlockStateStereo8, T1PlusParams,
+    ER_SPARSE_RING_CAP, ErSparseBankHot, HilbertH1RemapHistory, MAX_FRONT_SVF_QUADS_V4,
+    OpNPreV4Hoisted, SonaBlockStateStereo8, T1PlusParams,
 };
 use zerocopy::FromZeros;
 
@@ -32,10 +33,11 @@ use crate::types::{ColdBuf, Tier};
 
 use super::{
     CoreQuadExtCold, CoreQuadHot, CoreQuadReadoutHot, FLAG_COLD_FIR_EXT, FLAG_CROSSBAR_ACTIVE,
-    FLAG_MONO_OUT, FLAG_OS2X, FLAG_SINGLE_INPUT, FLAG_WET_POLARITY_INV, FLAG_XFADE_ACTIVE,
-    MAX_CORE_QUADS, MAX_TOTAL_SONA_LANES, SONA_FULL_HOT_DELTA_BYTES, SONA_LITE_HOT_BYTES,
-    SONA_PRO_HOT_DELTA_BYTES, SONA_ULTRA_HOT_DELTA_BYTES, SonaFullHotDelta, SonaInterBlockTileHot,
-    SonaLiteHotPrefix, SonaProHotDelta, SonaUltraHotDelta,
+    FLAG_FRONT_SVF_ACTIVE, FLAG_MONO_OUT, FLAG_OS2X, FLAG_SINGLE_INPUT, FLAG_WET_POLARITY_INV,
+    FLAG_XFADE_ACTIVE, FrontSvfHot, MAX_CORE_QUADS, MAX_TOTAL_SONA_LANES,
+    SONA_FULL_HOT_DELTA_BYTES, SONA_LITE_HOT_BYTES, SONA_PRO_HOT_DELTA_BYTES,
+    SONA_ULTRA_HOT_DELTA_BYTES, SonaFullHotDelta, SonaInterBlockTileHot, SonaLiteHotPrefix,
+    SonaProHotDelta, SonaUltraHotDelta,
 };
 
 const CUM_FULL_OFFSET: usize = SONA_LITE_HOT_BYTES;
@@ -44,9 +46,9 @@ const CUM_ULTRA_OFFSET: usize = CUM_PRO_OFFSET + SONA_PRO_HOT_DELTA_BYTES;
 const CUM_COLD_OFFSET: usize = CUM_ULTRA_OFFSET + SONA_ULTRA_HOT_DELTA_BYTES;
 
 const _: () = assert!(CUM_FULL_OFFSET == 4_608);
-const _: () = assert!(CUM_PRO_OFFSET == 6_976);
-const _: () = assert!(CUM_ULTRA_OFFSET == 10_240);
-const _: () = assert!(CUM_COLD_OFFSET == 13_376);
+const _: () = assert!(CUM_PRO_OFFSET == 7_040);
+const _: () = assert!(CUM_ULTRA_OFFSET == 10_304);
+const _: () = assert!(CUM_COLD_OFFSET == 13_568);
 
 /// Per-tier crossbar replacement weights cached in cold storage for seamless `switch_tier`.
 #[derive(Clone, Copy, Debug)]
@@ -97,10 +99,15 @@ pub struct SonaColdTail<'a, B: GraphBackend> {
     pub wire_crossbar: CrossbarWire,
     pub wire_er_lite: ErSparseBank8Wire,
     pub wire_er_full: ErSparseBank8Wire,
+    pub er_sparse_lite: ErSparseBankHot<8>,
+    pub er_sparse_full: ErSparseBankHot<8>,
     pub wire_kautz: [KautzSoaBlockWire; MAX_KAUTZ_BANKS],
     pub wire_transport_quads: [TransportQuadWire; TRANSPORT_MAX_QUADS],
     pub base_core_quads: [CoreQuadHot; MAX_CORE_QUADS],
     pub base_core_ext: [CoreQuadExtCold; MAX_CORE_QUADS],
+    pub base_front_svf: [FrontSvfHot; MAX_FRONT_SVF_QUADS_V4],
+    pub base_front_svf_active_mask: u8,
+    pub front_svf_active_mask: u8,
     pub tier_fir_l: [[f32; 128]; 4],
     pub tier_fir_r: [[f32; 128]; 4],
     pub tier_kautz_b_gamma: [[f32; MAX_KAUTZ_PAIRS]; 4],
@@ -185,10 +192,15 @@ impl<B: GraphBackend> SonaColdTail<'_, B> {
             wire_crossbar: CrossbarWire::new_zeroed(),
             wire_er_lite: ErSparseBank8Wire::new_zeroed(),
             wire_er_full: ErSparseBank8Wire::new_zeroed(),
+            er_sparse_lite: ErSparseBankHot::zero(),
+            er_sparse_full: ErSparseBankHot::zero(),
             wire_kautz: [KautzSoaBlockWire::new_zeroed(); MAX_KAUTZ_BANKS],
             wire_transport_quads: [TransportQuadWire::new_zeroed(); TRANSPORT_MAX_QUADS],
             base_core_quads: [CoreQuadHot::default(); MAX_CORE_QUADS],
             base_core_ext: [CoreQuadExtCold::default(); MAX_CORE_QUADS],
+            base_front_svf: [FrontSvfHot::default(); MAX_FRONT_SVF_QUADS_V4],
+            base_front_svf_active_mask: 0,
+            front_svf_active_mask: 0,
             tier_fir_l: [[0.0; 128]; 4],
             tier_fir_r: [[0.0; 128]; 4],
             tier_kautz_b_gamma: [[0.0; MAX_KAUTZ_PAIRS]; 4],
@@ -273,10 +285,15 @@ impl<B: GraphBackend> SonaColdTail<'_, B> {
         self.wire_crossbar = CrossbarWire::new_zeroed();
         self.wire_er_lite = ErSparseBank8Wire::new_zeroed();
         self.wire_er_full = ErSparseBank8Wire::new_zeroed();
+        self.er_sparse_lite = ErSparseBankHot::zero();
+        self.er_sparse_full = ErSparseBankHot::zero();
         self.wire_kautz = [KautzSoaBlockWire::new_zeroed(); MAX_KAUTZ_BANKS];
         self.wire_transport_quads = [TransportQuadWire::new_zeroed(); TRANSPORT_MAX_QUADS];
         self.base_core_quads = [CoreQuadHot::default(); MAX_CORE_QUADS];
         self.base_core_ext = [CoreQuadExtCold::default(); MAX_CORE_QUADS];
+        self.base_front_svf = [FrontSvfHot::default(); MAX_FRONT_SVF_QUADS_V4];
+        self.base_front_svf_active_mask = 0;
+        self.front_svf_active_mask = 0;
         self.tier_fir_l = [[0.0; 128]; 4];
         self.tier_fir_r = [[0.0; 128]; 4];
         self.tier_kautz_b_gamma = [[0.0; MAX_KAUTZ_PAIRS]; 4];
@@ -445,6 +462,30 @@ impl<'a, B: GraphBackend> SonaHotSlab<'a, B> {
     }
 
     #[inline(always)]
+    #[must_use]
+    pub const fn front_svf_active(&self) -> bool {
+        (self.lite.flags & FLAG_FRONT_SVF_ACTIVE) != 0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn front_svf_is_active(&self, front_idx: usize) -> bool {
+        front_idx < MAX_FRONT_SVF_QUADS_V4
+            && (self.cold().front_svf_active_mask & (1_u8 << front_idx)) != 0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn front_slot_for_quad(q: usize) -> Option<usize> {
+        match q {
+            0 => Some(0),
+            4 => Some(1),
+            8 => Some(2),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
     pub(crate) fn set_flag(&mut self, mask: u8, on: bool) {
         if on {
             self.lite.flags |= mask;
@@ -470,6 +511,33 @@ impl<'a, B: GraphBackend> SonaHotSlab<'a, B> {
             4 => Some(&mut self.full_delta.core_block0_phs_full),
             8 => Some(&mut self.ultra_delta.core_block0_phs_ultra),
             _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn front_svf_state_mut(&mut self, front_idx: usize) -> &mut [B::Stereo8; 2] {
+        match front_idx {
+            0 => &mut self.lite.front_state_lite,
+            1 => &mut self.full_delta.front_state_full,
+            _ => &mut self.ultra_delta.front_state_ultra,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn front_svf_hot(&self, front_idx: usize) -> &FrontSvfHot {
+        match front_idx {
+            0 => &self.lite.front_svf_lite,
+            1 => &self.full_delta.front_svf_full,
+            _ => &self.ultra_delta.front_svf_ultra,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn front_svf_hot_mut(&mut self, front_idx: usize) -> &mut FrontSvfHot {
+        match front_idx {
+            0 => &mut self.lite.front_svf_lite,
+            1 => &mut self.full_delta.front_svf_full,
+            _ => &mut self.ultra_delta.front_svf_ultra,
         }
     }
 
@@ -654,15 +722,15 @@ mod tests {
         );
         assert_eq!(
             SonaHotSlab::<ScalarBackend>::active_hot_bytes(Tier::Full, true),
-            6_976
+            7_040
         );
         assert_eq!(
             SonaHotSlab::<ScalarBackend>::active_hot_bytes(Tier::Pro, true),
-            10_240
+            10_304
         );
         assert_eq!(
             SonaHotSlab::<ScalarBackend>::active_hot_bytes(Tier::Ultra, true),
-            13_376
+            13_568
         );
     }
 }

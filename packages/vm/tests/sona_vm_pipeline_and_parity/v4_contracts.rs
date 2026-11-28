@@ -11,13 +11,13 @@ use dnam_kernels::{
     interpolate_hilbert_h1_alphas,
 };
 use dnam_vm::bin::{
-    DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, SONA_META_OS_EXT_PRESENT, SONA_META_OS2X,
-    SONA_META_SENSORY_QUAD, encode_dnam_bin_into,
+    DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, FrontSvfWire, SONA_META_GRA_CONTROL_BUS,
+    SONA_META_OS_EXT_PRESENT, SONA_META_OS2X, SONA_META_SENSORY_QUAD, encode_dnam_bin_into,
 };
-use dnam_vm::graph::{ConvolverHighSrMode, RenderMode};
+use dnam_vm::graph::{ConvolverHighSrMode, FLAG_FRONT_SVF_ACTIVE, RenderMode};
 use dnam_vm::{
-    Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, DefaultMathBackend, SonaVm,
-    Tier, VmReloadHeadroom,
+    Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, ControlClampDescriptor,
+    DefaultMathBackend, SonaVm, Tier, VmReloadHeadroom,
 };
 use proptest::prelude::*;
 use zerocopy::FromZeros;
@@ -660,5 +660,214 @@ fn test_v4_er_sparse_two_bank_full_pro_ultra_zero_ulp_parity_and_lifecycle() {
             64,
             &format!("retime->{next_fs}"),
         );
+    }
+}
+
+/// verify[dsp.op-n.core.matryoshka-blocks]
+#[test]
+fn test_v4_block0_matched_front_svf_pre_bank_e2e_parity_lockstep_and_lifecycle() {
+    let make_front = |base_g: f32, c_lp: f32, c_bp: f32, c_u: f32| FrontSvfWire {
+        front_svf_g: le_f32([base_g, base_g * 1.2, base_g * 1.4, base_g * 1.6]),
+        front_svf_k_fp16: fp16_arr([0.65, 0.72, 0.78, 0.85]),
+        front_c_lp_fp16: fp16_arr([c_lp; 4]),
+        front_c_bp_fp16: fp16_arr([c_bp; 4]),
+        front_c_u_fp16: fp16_arr([c_u; 4]),
+    };
+
+    let build_bin = |active_fronts: bool| -> Vec<u8> {
+        let mut a0 = DnamBinBuildInput::default_arena0_lite();
+        let meta = SONA_META_OS2X | SONA_META_GRA_CONTROL_BUS;
+        a0.crossbar.sona_meta_flags = U32::new(meta);
+        a0.crossbar.cell_desc.cell_flags = U32::new(meta);
+        a0.crossbar.cell_desc.tier_flags = U16::new(0x000F);
+        a0.crossbar.cell_desc.oversample_factor = U16::new(2);
+        a0.core_quads = core::array::from_fn(make_core_quad);
+        let fill_w_ro = |words: &mut [U16], lanes: usize| {
+            for r in words[..lanes * 12].as_chunks_mut::<12>().0 {
+                r[0] = fp16_val(0.18);
+                r[1] = fp16_val(0.18);
+                r[6] = fp16_val(0.22);
+                r[7] = fp16_val(0.22);
+            }
+        };
+        fill_w_ro(&mut a0.linear_readout_lite.w_ro_fp16, 16);
+        a0.conv_fir_lite.fir_l[0] = F32::new(0.75);
+        a0.conv_fir_lite.fir_r[0] = F32::new(0.75);
+        a0.control_bus_lite.tank_dry_mix_fp16 = fp16_val(1.0);
+        a0.control_bus_lite.cp1_dir.cp1_dir_count = U16::new(1);
+        a0.control_bus_lite.cp1_dir.entries[0] = [0, 0x01, 0xFF];
+        a0.control_bus_lite.w_ctrl[0][4] = F32::new(1.5);
+        a0.linear_readout_lite.stage_latent_mods_fp16[8..16].fill(fp16_val(0.2));
+
+        let mut a1 = Arena1FullDeltaWire::new_zeroed();
+        a1.core_quads = [make_core_quad(4), make_core_quad(5)];
+        fill_w_ro(&mut a1.linear_readout_full.w_ro_and_mods_fp16, 24);
+        let mut a2 = Arena2ProDeltaWire::new_zeroed();
+        a2.core_quads = [make_core_quad(6), make_core_quad(7)];
+        fill_w_ro(&mut a2.linear_readout_pro.w_ro_and_mods_fp16, 32);
+        let mut a3 = Arena3UltraDeltaWire::new_zeroed();
+        a3.core_quads = [make_core_quad(8), make_core_quad(9)];
+        fill_w_ro(&mut a3.linear_readout_ultra.w_ro_and_mods_fp16, 40);
+        if active_fronts {
+            a0.front_svf_lite = make_front(0.14, 0.55, 0.25, 0.20);
+            a1.front_svf_full = make_front(0.26, -0.35, 0.45, 0.55);
+            a3.front_svf_ultra = make_front(0.42, 0.30, -0.40, 0.65);
+        }
+
+        let desc = ControlClampDescriptor::range(0.0, 1.0, 0.2, 1, [0.0; 3]).to_wire();
+        let mut buf = vec![0_u8; 65_536];
+        let len = encode_dnam_bin_into(
+            &DnamBinBuildInput {
+                reference_sample_rate_hz: 48_000,
+                header_flags: DNBN_FLAG_STEREO_OUT,
+                ext_ring_pow2_frames: 0,
+                ext_ring_lines: 0,
+                ext_ring_format: 0,
+                declared_max_delay_48k: 128,
+                dc_blocker_pole_5hz: dnam_vm::math::TANK_DC_BLOCKER_48K_F32,
+                tail_time_ms: 0.0,
+                ro_pole_48k: 0.99,
+                switch_xfade_samples: 0,
+                content_hash_prefix: [0; 8],
+                controls: &[desc],
+                cp1_overflow: &[],
+                tsyn: &[],
+                cext: None,
+                arena0: &a0,
+                arena1: Some(&a1),
+                arena2: Some(&a2),
+                arena3: Some(&a3),
+            },
+            &mut buf,
+        )
+        .unwrap();
+        buf.truncate(len);
+        buf
+    };
+
+    let bin_bypass = build_bin(false);
+    let bin_active = build_bin(true);
+    let (in_l, in_r) = stereo_test_signal(96, 17);
+
+    // 1. Active vs Bypass measurable delta & 0-ULP block-vs-step parity across tiers, SRs, modes.
+    for &tier in &[Tier::Lite, Tier::Full, Tier::Pro, Tier::Ultra] {
+        for &fs in &[44_100.0_f32, 48_000.0, 96_000.0, 192_000.0] {
+            for &offline in &[false, true] {
+                let mut vm_blk =
+                    SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin_active, tier, fs)
+                        .unwrap();
+                let mut vm_stp =
+                    SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin_active, tier, fs)
+                        .unwrap();
+                vm_blk.set_offline_bounce(offline).unwrap();
+                vm_stp.set_offline_bounce(offline).unwrap();
+                assert_ne!(vm_blk.slab().lite.flags & FLAG_FRONT_SVF_ACTIVE, 0);
+                let (mut bl, mut br) = (vec![0.0_f32; 96], vec![0.0_f32; 96]);
+                vm_blk
+                    .process_block(&in_l, &in_r, &mut bl, &mut br)
+                    .unwrap();
+                assert_finite_non_silent(&bl, &br, &format!("{tier:?}@{fs}/m={offline}"));
+                for i in 0..96 {
+                    let (sl, sr) = vm_stp.step_frame(in_l[i], in_r[i]).unwrap();
+                    assert_eq!(bl[i].to_bits(), sl.to_bits());
+                    assert_eq!(br[i].to_bits(), sr.to_bits());
+                }
+            }
+        }
+        let mut vm_byp =
+            SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin_bypass, tier, 48_000.0).unwrap();
+        let mut vm_act =
+            SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin_active, tier, 48_000.0).unwrap();
+        assert_eq!(vm_byp.slab().lite.flags & FLAG_FRONT_SVF_ACTIVE, 0);
+        let (mut lb, mut rb) = (vec![0.0_f32; 96], vec![0.0_f32; 96]);
+        let (mut la, mut ra) = (vec![0.0_f32; 96], vec![0.0_f32; 96]);
+        vm_byp
+            .process_block(&in_l, &in_r, &mut lb, &mut rb)
+            .unwrap();
+        vm_act
+            .process_block(&in_l, &in_r, &mut la, &mut ra)
+            .unwrap();
+        let diff = la
+            .iter()
+            .zip(lb.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            diff > 1.0e-3,
+            "{tier:?} Front SVF Pre-Bank delta too small: {diff}"
+        );
+    }
+
+    // 2. Lifecycle: switch_tier, retime_sample_rate ZOH rescaling, reset(), and control modulation.
+    let headroom = VmReloadHeadroom::for_live_engine().with_transport_headroom(1024, 1024, 1024);
+    let mut vm_a = SonaVm::<DefaultMathBackend>::open_dnam_bin_with_headroom_owned(
+        &bin_active,
+        Tier::Lite,
+        48_000.0,
+        headroom,
+    )
+    .unwrap();
+    let mut vm_b = SonaVm::<DefaultMathBackend>::open_dnam_bin_with_headroom_owned(
+        &bin_active,
+        Tier::Lite,
+        48_000.0,
+        headroom,
+    )
+    .unwrap();
+    let g_lite_48k = vm_a.slab().lite.front_svf_lite.svf_g[0];
+    vm_a.switch_tier(Tier::Ultra).unwrap();
+    vm_b.switch_tier(Tier::Ultra).unwrap();
+    assert_eq!(vm_a.slab().cold().front_svf_active_mask, 0b111);
+    vm_a.retime_sample_rate(96_000.0).unwrap();
+    vm_b.retime_sample_rate(96_000.0).unwrap();
+    assert!(
+        (vm_a.slab().lite.front_svf_lite.svf_g[0] - g_lite_48k).abs() > 1.0e-4,
+        "retime_sample_rate must ZOH-rescale front_svf_lite.svf_g"
+    );
+    vm_a.set_controls_batch(&[(0, 0.95)]).unwrap();
+    vm_b.set_controls_batch(&[(0, 0.95)]).unwrap();
+    let (mut la, mut ra) = (vec![0.0_f32; 64], vec![0.0_f32; 64]);
+    vm_a.process_block(&in_l[..64], &in_r[..64], &mut la, &mut ra)
+        .unwrap();
+    for i in 0..64 {
+        let (sl, sr) = vm_b.step_frame(in_l[i], in_r[i]).unwrap();
+        assert_eq!(la[i].to_bits(), sl.to_bits());
+        assert_eq!(ra[i].to_bits(), sr.to_bits());
+    }
+    vm_a.reset();
+    vm_b.reset();
+    for s8 in vm_a
+        .slab()
+        .lite
+        .front_state_lite
+        .iter()
+        .chain(vm_a.slab().full_delta.front_state_full.iter())
+        .chain(vm_a.slab().ultra_delta.front_state_ultra.iter())
+    {
+        let (sl, sr) = dnam_kernels::StereoVec8::into_lr(*s8);
+        assert_eq!(
+            dnam_kernels::KernelVec4::to_array(sl).map(f32::to_bits),
+            [0; 4]
+        );
+        assert_eq!(
+            dnam_kernels::KernelVec4::to_array(sr).map(f32::to_bits),
+            [0; 4]
+        );
+    }
+    let (mut la2, mut ra2) = (vec![0.0_f32; 64], vec![0.0_f32; 64]);
+    vm_a.process_block(&in_l[..64], &in_r[..64], &mut la2, &mut ra2)
+        .unwrap();
+    for i in 0..64 {
+        let (sl2, sr2) = vm_b.step_frame(in_l[i], in_r[i]).unwrap();
+        assert_eq!(la2[i].to_bits(), sl2.to_bits());
+        assert_eq!(ra2[i].to_bits(), sr2.to_bits());
+    }
+    vm_a.reset();
+    let (mut la3, mut ra3) = (vec![0.0_f32; 64], vec![0.0_f32; 64]);
+    vm_a.process_block(&in_l[..64], &in_r[..64], &mut la3, &mut ra3)
+        .unwrap();
+    for i in 0..64 {
+        assert_eq!(la2[i].to_bits(), la3[i].to_bits());
+        assert_eq!(ra2[i].to_bits(), ra3[i].to_bits());
     }
 }

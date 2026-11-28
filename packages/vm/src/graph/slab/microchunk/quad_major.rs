@@ -3,32 +3,35 @@
 
 #![forbid(unsafe_code)]
 
+mod back_tiles;
+pub(super) mod front_svf;
 mod prepare;
 
 use dnam_kernels::{
-    CoreQuadV4BackHoistedStereo8, CoreQuadV4Block0StateStereo8, CoreQuadV4ChunkHoistedStereo8,
-    StereoVec8, couple_ms_input_stereo8, prepare_alg_adaa1_endpoint_stereo8,
-    step_core_quad_v4_back_hoisted_stereo8, step_core_quad_v4_back_master_hoisted_stereo8,
-    step_core_quad_v4_front_hoisted_stereo8, step_core_quad_v4_phs_front_hoisted_stereo8,
+    CoreQuadV4Block0StateStereo8, CoreQuadV4ChunkHoistedStereo8, StereoVec8,
+    couple_ms_input_stereo8, step_core_quad_v4_front_hoisted_stereo8,
+    step_core_quad_v4_phs_front_hoisted_stereo8, step_front_svf_pre_bank_hoisted_stereo8,
 };
 
 use crate::graph::GraphBackend;
 use crate::graph::oversample::CoreOversamplerMasterCold;
 use crate::math::{SimdVec4, flush_recursive_state_f32};
 
+use back_tiles::{CoreQuadFrontSubOutputs, eval_core_quad_back_and_tiles};
+use front_svf::{HoistedFrontSvfSlot, decode_front_svf_hoisted};
 pub(super) use prepare::{
     PreparedMicrochunkInputs, finish_transport_and_output_chunk4,
     prepare_microchunk_crossbar_and_u_sub,
 };
 
 use super::super::layout::{
-    CrossbarFrame, SONA_INTERBLOCK_TILES, SONA_ULTRA_QUAD_TRAVERSAL_ORDER, SonaHotSlab,
-    refresh_core_static_cache, sync_tile_cols_cache,
+    CrossbarFrame, SONA_ULTRA_QUAD_TRAVERSAL_ORDER, SonaHotSlab, refresh_core_static_cache,
+    sync_tile_cols_cache,
 };
 use super::core_step::{
     CoreQuadChunkAccumulators, SONA_SRC_OUTGOING_TILES, TILE_EMPTY, active_quad_and_tile_counts,
     can_fast_bypass_lin_mix, decode_core_quad_params_for, decode_g_edge_vec,
-    eval_core_quad_chunk_pass_lin_bypass, tier_first_incoming_tile_mask,
+    eval_core_quad_chunk_pass_lin_bypass,
 };
 use super::telemetry::BlockTelemetry;
 
@@ -38,12 +41,6 @@ const _: () = assert!(
         && SONA_SRC_OUTGOING_TILES[3][0] == TILE_EMPTY
         && SONA_SRC_OUTGOING_TILES[7][0] == TILE_EMPTY
 );
-
-struct CoreQuadFrontSubOutputs<S, const SUB: usize> {
-    tone_in: [S; SUB],
-    v_eff: [S; SUB],
-    adaa_prev_init: S,
-}
 
 struct QuadInputCoupleWeights<V> {
     in_mid_weight: V,
@@ -78,133 +75,6 @@ fn couple_sub_input_weights<B: GraphBackend, const BLOCK0_PHS: bool>(
         u_q = u_q.add(op_p_s8.add(car_s8));
     }
     u_q
-}
-
-#[cfg_attr(
-    any(feature = "profile-stages", not(target_arch = "x86_64")),
-    inline(never)
-)]
-#[cfg_attr(all(not(feature = "profile-stages"), target_arch = "x86_64"), inline)]
-fn eval_core_quad_back_and_tiles<
-    B: GraphBackend,
-    const SUB: usize,
-    const MASTER_BOX2: bool,
-    const HAS_OUTGOING: bool,
->(
-    q: usize,
-    num_tiles: usize,
-    slab: &mut SonaHotSlab<'_, B>,
-    back: &CoreQuadV4BackHoistedStereo8<B::Stereo8>,
-    front_out: &CoreQuadFrontSubOutputs<B::Stereo8, SUB>,
-    acc: &mut CoreQuadChunkAccumulators<'_, B::Stereo8, SUB>,
-) -> B::Stereo8 {
-    let mut adaa_ep = prepare_alg_adaa1_endpoint_stereo8(front_out.adaa_prev_init);
-    let mut q_out_odd = [B::Stereo8::zero(); SUB];
-    let mut q_out_even = [B::Stereo8::zero(); SUB];
-    let mut q_out_lru = [B::Stereo8::zero(); SUB];
-
-    if MASTER_BOX2 {
-        let cold = slab.cold_mut();
-        let reg_q = &cold.core_cache.readouts[q];
-        let lin_mix = cold.core_cache.lin_mix_s8[q];
-        let master_os = &mut cold.master_os;
-        for s in 0..SUB {
-            let out = step_core_quad_v4_back_master_hoisted_stereo8::<B::Stereo8>(
-                front_out.tone_in[s],
-                front_out.v_eff[s],
-                &mut adaa_ep,
-                back,
-            );
-            let (box_nonlin, box_even) =
-                master_os.apply_box2_quad::<B>(q, out.o_nonlin, out.e_tilde, lin_mix);
-            let (eff_odd, eff_even, lru_state) =
-                (box_nonlin.add(out.o_lin), box_even, out.lru_state);
-            acc.pre_conv_acc[s] = acc.pre_conv_acc[s]
-                .fma(eff_odd, reg_q.pre_conv_odd)
-                .fma(eff_even, reg_q.pre_conv_even)
-                .fma(lru_state, reg_q.pre_conv_lru);
-            acc.direct_acc[s] = acc.direct_acc[s]
-                .fma(eff_odd, reg_q.direct_odd)
-                .fma(eff_even, reg_q.direct_even)
-                .fma(lru_state, reg_q.direct_lru);
-            if HAS_OUTGOING {
-                q_out_odd[s] = eff_odd;
-                q_out_even[s] = eff_even;
-                q_out_lru[s] = lru_state;
-            }
-        }
-    } else {
-        let reg_q = &slab.cold().core_cache.readouts[q];
-        for s in 0..SUB {
-            let out = step_core_quad_v4_back_hoisted_stereo8::<B::Stereo8>(
-                front_out.tone_in[s],
-                front_out.v_eff[s],
-                &mut adaa_ep,
-                back,
-            );
-            let (eff_odd, eff_even, lru_state) = (out.o_tilde, out.e_tilde, out.lru_state);
-            acc.pre_conv_acc[s] = acc.pre_conv_acc[s]
-                .fma(eff_odd, reg_q.pre_conv_odd)
-                .fma(eff_even, reg_q.pre_conv_even)
-                .fma(lru_state, reg_q.pre_conv_lru);
-            acc.direct_acc[s] = acc.direct_acc[s]
-                .fma(eff_odd, reg_q.direct_odd)
-                .fma(eff_even, reg_q.direct_even)
-                .fma(lru_state, reg_q.direct_lru);
-            if HAS_OUTGOING {
-                q_out_odd[s] = eff_odd;
-                q_out_even[s] = eff_even;
-                q_out_lru[s] = lru_state;
-            }
-        }
-    }
-
-    if HAS_OUTGOING {
-        let first_mask = tier_first_incoming_tile_mask(num_tiles);
-        for &tile_raw in &SONA_SRC_OUTGOING_TILES[q] {
-            if tile_raw == TILE_EMPTY {
-                break;
-            }
-            let t_idx = usize::from(tile_raw);
-            if t_idx >= num_tiles {
-                continue;
-            }
-            let dq = SONA_INTERBLOCK_TILES[t_idx].1;
-            let [w_odd_cols, w_even_cols, w_lru_cols] =
-                slab.cold().core_cache.tile_cols_scaled[t_idx];
-            let is_first = ((first_mask >> t_idx) & 1) != 0;
-            if is_first {
-                for s in 0..SUB {
-                    let (od_l, od_r) = q_out_odd[s].into_lr();
-                    let (t_l, t_r) = B::fma_cols4_stereo(
-                        B::Vec4::zero(),
-                        B::Vec4::zero(),
-                        w_odd_cols,
-                        od_l,
-                        od_r,
-                    );
-                    let (ev_l, ev_r) = q_out_even[s].into_lr();
-                    let (t_l, t_r) = B::fma_cols4_stereo(t_l, t_r, w_even_cols, ev_l, ev_r);
-                    let (lr_l, lr_r) = q_out_lru[s].into_lr();
-                    let (t_l, t_r) = B::fma_cols4_stereo(t_l, t_r, w_lru_cols, lr_l, lr_r);
-                    acc.quad_in[dq][s] = B::Stereo8::from_lr(t_l, t_r);
-                }
-            } else {
-                for s in 0..SUB {
-                    let (t_l, t_r) = acc.quad_in[dq][s].into_lr();
-                    let (od_l, od_r) = q_out_odd[s].into_lr();
-                    let (t_l, t_r) = B::fma_cols4_stereo(t_l, t_r, w_odd_cols, od_l, od_r);
-                    let (ev_l, ev_r) = q_out_even[s].into_lr();
-                    let (t_l, t_r) = B::fma_cols4_stereo(t_l, t_r, w_even_cols, ev_l, ev_r);
-                    let (lr_l, lr_r) = q_out_lru[s].into_lr();
-                    let (t_l, t_r) = B::fma_cols4_stereo(t_l, t_r, w_lru_cols, lr_l, lr_r);
-                    acc.quad_in[dq][s] = B::Stereo8::from_lr(t_l, t_r);
-                }
-            }
-        }
-    }
-
-    adaa_ep.r
 }
 
 #[cfg_attr(feature = "profile-stages", inline(never))]
@@ -264,21 +134,52 @@ fn eval_core_quad_chunk_pass<
             svf_lin_s1: phs[0],
             svf_lin_s2: phs[1],
         };
-        for s in 0..SUB {
-            let u_q = couple_sub_input_weights::<B, true>(
-                acc.quad_in[q][s],
-                inputs.u_sub[s],
-                inputs.crossbar_active,
-                &inputs.crossbar_sub[s],
-                &couple_w,
-            );
-            let (tone_in, v_eff) = step_core_quad_v4_phs_front_hoisted_stereo8::<B::Stereo8>(
-                u_q,
-                &mut block0_phs_state,
-                &hoisted_q.front,
-            );
-            front_out.tone_in[s] = tone_in;
-            front_out.v_eff[s] = v_eff;
+        if let Some(HoistedFrontSvfSlot {
+            front_idx,
+            hoisted: front_hoisted,
+            state: [mut front_s1, mut front_s2],
+        }) = decode_front_svf_hoisted(slab, q)
+        {
+            for s in 0..SUB {
+                let mut u_q = couple_sub_input_weights::<B, true>(
+                    acc.quad_in[q][s],
+                    inputs.u_sub[s],
+                    inputs.crossbar_active,
+                    &inputs.crossbar_sub[s],
+                    &couple_w,
+                );
+                u_q = step_front_svf_pre_bank_hoisted_stereo8::<B::Stereo8>(
+                    u_q,
+                    &mut front_s1,
+                    &mut front_s2,
+                    &front_hoisted,
+                );
+                let (tone_in, v_eff) = step_core_quad_v4_phs_front_hoisted_stereo8::<B::Stereo8>(
+                    u_q,
+                    &mut block0_phs_state,
+                    &hoisted_q.front,
+                );
+                front_out.tone_in[s] = tone_in;
+                front_out.v_eff[s] = v_eff;
+            }
+            *slab.front_svf_state_mut(front_idx) = [front_s1, front_s2];
+        } else {
+            for s in 0..SUB {
+                let u_q = couple_sub_input_weights::<B, true>(
+                    acc.quad_in[q][s],
+                    inputs.u_sub[s],
+                    inputs.crossbar_active,
+                    &inputs.crossbar_sub[s],
+                    &couple_w,
+                );
+                let (tone_in, v_eff) = step_core_quad_v4_phs_front_hoisted_stereo8::<B::Stereo8>(
+                    u_q,
+                    &mut block0_phs_state,
+                    &hoisted_q.front,
+                );
+                front_out.tone_in[s] = tone_in;
+                front_out.v_eff[s] = v_eff;
+            }
         }
         let next_adaa_prev = eval_core_quad_back_and_tiles::<B, SUB, MASTER_BOX2, HAS_OUTGOING>(
             q,

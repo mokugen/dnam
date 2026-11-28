@@ -17,8 +17,8 @@ use dnam_vm::bin::{
 use dnam_vm::math::{TANK_DC_BLOCKER_48K_F32, f32_to_fp16};
 use dnam_vm::{
     Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, ControlClampDescriptor,
-    CoreQuadWire, DefaultMathBackend, DnamBinBuildInput, DnamBinView, DynamicSonaVm, FtzDazGuard,
-    KautzSoaBlockWire, OpNPreBaseWire, SONA_FULL_HOT_DELTA_BYTES, SONA_LITE_HOT_BYTES,
+    CoreQuadWire, DefaultMathBackend, DnamBinBuildInput, DnamBinView, DynamicSonaVm, FrontSvfWire,
+    FtzDazGuard, KautzSoaBlockWire, OpNPreBaseWire, SONA_FULL_HOT_DELTA_BYTES, SONA_LITE_HOT_BYTES,
     SONA_PRO_HOT_DELTA_BYTES, SONA_ULTRA_HOT_DELTA_BYTES, SonaCrossbarBlockWire, SonaHotSlab,
     SonaInterBlockTilePairWire, Tier, TransportQuadWire, encode_dnam_bin,
 };
@@ -71,6 +71,17 @@ fn make_core_quad(q: usize) -> CoreQuadWire {
         glu_mix_fp16: fp16_arr([0.10, -0.08, 0.08, -0.06]),
         rect_sign_mask: U16::new(0b0101),
         ..CoreQuadWire::new_zeroed()
+    }
+}
+
+fn make_front_svf(slot: usize) -> FrontSvfWire {
+    let scale = 1.0 + 0.1 * (slot as f32);
+    FrontSvfWire {
+        front_svf_g: le_f32([0.12 * scale, 0.24 * scale, 0.42 * scale, 0.65 * scale]),
+        front_svf_k_fp16: fp16_arr([0.65, 0.72, 0.78, 0.85]),
+        front_c_lp_fp16: fp16_arr([0.35, 0.25, -0.20, 0.15]),
+        front_c_bp_fp16: fp16_arr([0.20, -0.25, 0.30, 0.18]),
+        front_c_u_fp16: fp16_arr([0.45, 0.55, 0.60, 0.50]),
     }
 }
 
@@ -178,7 +189,7 @@ fn fill_ro(words: &mut [U16], lanes: usize, write_tail_gains: bool) {
     }
 }
 
-fn build_bench_ultra_fixture() -> Vec<u8> {
+fn build_bench_ultra_fixture(active_front_svf: bool) -> Vec<u8> {
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
     let meta = SONA_META_SENSORY_QUAD | SONA_META_TRANSPORT_TAP_GAINS | SONA_META_TRANSPORT_LFO;
     a0.crossbar.pipeline_flags = U32::new(PIPE_CANONICAL_V4_SONA);
@@ -206,6 +217,9 @@ fn build_bench_ultra_fixture() -> Vec<u8> {
     a0.crossbar.phasor_freq_hz = le_f32([1.5, 3.0, 5.0, 7.0]);
     a0.core_quads = core::array::from_fn(make_core_quad);
     a0.tiles = core::array::from_fn(make_tile);
+    if active_front_svf {
+        a0.front_svf_lite = make_front_svf(0);
+    }
     a0.conv_fir_lite.fir_l[0] = F32::new(0.5);
     a0.conv_fir_lite.fir_r[0] = F32::new(0.5);
     a0.conv_kautz_lite = [make_kautz(), make_kautz()];
@@ -239,6 +253,9 @@ fn build_bench_ultra_fixture() -> Vec<u8> {
     let mut a1 = Arena1FullDeltaWire::new_zeroed();
     a1.core_quads = [make_core_quad(4), make_core_quad(5)];
     a1.tiles = core::array::from_fn(|t| make_tile(5 + t));
+    if active_front_svf {
+        a1.front_svf_full = make_front_svf(1);
+    }
     a1.crossbar_full = make_crossbar();
     a1.conv_kautz_full = make_kautz();
     a1.transport_full = make_quad(1);
@@ -255,6 +272,9 @@ fn build_bench_ultra_fixture() -> Vec<u8> {
     let mut a3 = Arena3UltraDeltaWire::new_zeroed();
     a3.core_quads = [make_core_quad(8), make_core_quad(9)];
     a3.tiles = core::array::from_fn(|t| make_tile(24 + t));
+    if active_front_svf {
+        a3.front_svf_ultra = make_front_svf(2);
+    }
     a3.crossbar_ultra = make_crossbar();
     a3.conv_kautz_ultra = [make_kautz(), make_kautz()];
     a3.transport_ultra[0] = make_quad(3);
@@ -419,7 +439,7 @@ fn main() {
             EXPECTED_PRO_HOT,
             EXPECTED_ULTRA_HOT,
         ],
-        [4_608, 6_976, 10_240, 13_376]
+        [4_608, 7_040, 10_304, 13_568]
     );
     assert_eq!(
         [
@@ -436,7 +456,8 @@ fn main() {
         ]
     );
 
-    let ultra_bytes = build_bench_ultra_fixture();
+    let ultra_bytes = build_bench_ultra_fixture(true);
+    let bypass_bytes = build_bench_ultra_fixture(false);
     let bind_p50_ns = measure_bind_prevalidated_ns(&ultra_bytes);
     println!("DnamBinView::bind_prevalidated median latency: {bind_p50_ns:.2} ns");
     if cfg!(not(debug_assertions)) {
@@ -488,6 +509,7 @@ fn main() {
             );
         }
     }
+    let _ = bench_vm_block(&bypass_bytes, Tier::Lite, 128, "Lite (FrontBypass)");
     println!(
         "=========================================================================================="
     );

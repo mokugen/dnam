@@ -158,10 +158,17 @@ pub(in crate::bin::view) fn validate_arena0_and_quads(
         return Err(VmError::InvalidArenaHeader);
     }
 
+    if !arena0._pad_front_svf_lite.iter().all(|&b| b == 0) {
+        return Err(VmError::InvalidArenaHeader);
+    }
+
     validate_core_quads_v4(&arena0.core_quads)?;
     validate_linear_blocks_zero_k_nl(&arena0.core_quads[1..4])?;
     let mut any_ext_f32 = validate_quad(&arena0.transport_lite)?;
     if let Some(a1) = arena1 {
+        if !a1._pad_front_svf_full.iter().all(|&b| b == 0) {
+            return Err(VmError::InvalidArenaHeader);
+        }
         validate_core_quads_v4(&a1.core_quads)?;
         validate_linear_blocks_zero_k_nl(&a1.core_quads[1..2])?;
         any_ext_f32 |= validate_quad(&a1.transport_full)?;
@@ -174,6 +181,9 @@ pub(in crate::bin::view) fn validate_arena0_and_quads(
         validate_crossbar_block_reserved(&a2.crossbar_pro)?;
     }
     if let Some(a3) = arena3 {
+        if !a3._pad_front_svf_ultra.iter().all(|&b| b == 0) {
+            return Err(VmError::InvalidArenaHeader);
+        }
         validate_core_quads_v4(&a3.core_quads)?;
         validate_linear_blocks_zero_k_nl(&a3.core_quads[1..2])?;
         any_ext_f32 |= validate_quad(&a3.transport_ultra[0])?;
@@ -526,5 +536,58 @@ mod tests {
                 );
             }
         }
+
+        // Non-zero 16 B FrontSvfPreBank alignment pads fail closed with InvalidArenaHeader.
+        let mut pad_a0 = *view.arena0;
+        pad_a0._pad_front_svf_lite[15] = 1;
+        assert_eq!(
+            validate_arena0_and_quads(ArenaValidationInput {
+                arena0: &pad_a0,
+                arena1: Some(&a1),
+                arena2: Some(&a2),
+                arena3: Some(&a3),
+                cp1_overflow_empty: true,
+                num_controls: 0,
+                max_present_tier: 3,
+                retained_tier: Tier::Ultra,
+                meta: view.runtime_meta,
+            })
+            .unwrap_err(),
+            VmError::InvalidArenaHeader
+        );
+        let mut pad_a1 = a1;
+        pad_a1._pad_front_svf_full[0] = 0x80;
+        assert_eq!(
+            validate_arena0_and_quads(ArenaValidationInput {
+                arena0: view.arena0,
+                arena1: Some(&pad_a1),
+                arena2: Some(&a2),
+                arena3: Some(&a3),
+                cp1_overflow_empty: true,
+                num_controls: 0,
+                max_present_tier: 3,
+                retained_tier: Tier::Ultra,
+                meta: view.runtime_meta,
+            })
+            .unwrap_err(),
+            VmError::InvalidArenaHeader
+        );
+        let mut pad_a3 = a3;
+        pad_a3._pad_front_svf_ultra[7] = 3;
+        assert_eq!(
+            validate_arena0_and_quads(ArenaValidationInput {
+                arena0: view.arena0,
+                arena1: Some(&a1),
+                arena2: Some(&a2),
+                arena3: Some(&pad_a3),
+                cp1_overflow_empty: true,
+                num_controls: 0,
+                max_present_tier: 3,
+                retained_tier: Tier::Ultra,
+                meta: view.runtime_meta,
+            })
+            .unwrap_err(),
+            VmError::InvalidArenaHeader
+        );
     }
 }

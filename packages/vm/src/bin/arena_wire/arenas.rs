@@ -9,8 +9,8 @@ use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, Unaligne
 
 use super::blocks::{
     ConvolverFir16Wire, ConvolverFir32Wire, ConvolverFir48Wire, CoreQuadWire, CrossbarWire,
-    ErSparseBank8Wire, KautzSoaBlockWire, LinearReadoutFullWire, LinearReadoutLiteWire,
-    LinearReadoutProWire, LinearReadoutUltraWire, SonaCrossbarBlockWire,
+    ErSparseBank8Wire, FrontSvfWire, KautzSoaBlockWire, LinearReadoutFullWire,
+    LinearReadoutLiteWire, LinearReadoutProWire, LinearReadoutUltraWire, SonaCrossbarBlockWire,
     SonaInterBlockTilePairWire, TransportQuadWire,
 };
 use crate::bin::header::Cp1InlineDirWire;
@@ -99,6 +99,8 @@ pub struct Arena0LiteWire {
     pub crossbar: CrossbarWire,
     pub core_quads: [CoreQuadWire; 4],
     pub tiles: [SonaInterBlockTilePairWire; 5],
+    pub front_svf_lite: FrontSvfWire,
+    pub _pad_front_svf_lite: [u8; 16],
     pub conv_fir_lite: ConvolverFir32Wire,
     pub conv_er_lite: ErSparseBank8Wire,
     pub conv_fir_morph_lite_fp16: [U16; 24],
@@ -118,6 +120,8 @@ pub struct Arena1FullDeltaWire {
     pub tiles: [SonaInterBlockTilePairWire; 8],
     pub crossbar_full: SonaCrossbarBlockWire,
     pub reserve_core: [u8; 32],
+    pub front_svf_full: FrontSvfWire,
+    pub _pad_front_svf_full: [u8; 16],
     pub conv_fir_full: ConvolverFir16Wire,
     pub conv_er_full: ErSparseBank8Wire,
     pub conv_fir_morph_full_fp16: [U16; 24],
@@ -158,6 +162,8 @@ pub struct Arena3UltraDeltaWire {
     pub tiles: [SonaInterBlockTilePairWire; 13],
     pub crossbar_ultra: SonaCrossbarBlockWire,
     pub reserve_core: [u8; 2_464],
+    pub front_svf_ultra: FrontSvfWire,
+    pub _pad_front_svf_ultra: [u8; 16],
     pub conv_fir_ultra: ConvolverFir32Wire,
     pub conv_kautz_ultra: [KautzSoaBlockWire; 2],
     pub transport_ultra: [TransportQuadWire; 2],
@@ -222,6 +228,10 @@ const _: () = assert!(align_of::<Arena0LiteWire>() == 1);
 const _: () = assert!(align_of::<Arena1FullDeltaWire>() == 1);
 const _: () = assert!(align_of::<Arena2ProDeltaWire>() == 1);
 const _: () = assert!(align_of::<Arena3UltraDeltaWire>() == 1);
+const _: () = assert!(ARENA0_LITE_BYTES == 5_440);
+const _: () = assert!(ARENA1_FULL_CUMULATIVE_BYTES == 8_896);
+const _: () = assert!(ARENA2_PRO_CUMULATIVE_BYTES == 17_216);
+const _: () = assert!(ARENA3_ULTRA_CUMULATIVE_BYTES == 30_464);
 const _: () = assert!(ARENA0_LITE_BYTES.is_multiple_of(64));
 const _: () = assert!(ARENA1_FULL_CUMULATIVE_BYTES.is_multiple_of(64));
 const _: () = assert!(ARENA2_PRO_CUMULATIVE_BYTES.is_multiple_of(64));
@@ -244,7 +254,10 @@ const _: () = assert!(LINEAR_READOUT_BASES[1].is_multiple_of(64));
 const _: () = assert!(LINEAR_READOUT_BASES[2].is_multiple_of(64));
 const _: () = assert!(LINEAR_READOUT_BASES[3].is_multiple_of(64));
 const _: () = assert!(offset_of!(Arena0LiteWire, tiles) == 1_216);
-const _: () = assert!(offset_of!(Arena0LiteWire, control_bus_lite) == 3_328);
+const _: () = assert!(offset_of!(Arena0LiteWire, front_svf_lite) == 1_856);
+const _: () = assert!(offset_of!(Arena0LiteWire, control_bus_lite) == 3_392);
+const _: () = assert!(offset_of!(Arena1FullDeltaWire, front_svf_full) == 1_792);
+const _: () = assert!(offset_of!(Arena3UltraDeltaWire, front_svf_ultra) == 4_864);
 const _: () =
     assert!(offset_of!(Arena0LiteWire, conv_er_lite) == CONVOLVER_EARLY_FIR_BASES[0] + 256);
 const _: () = assert!(

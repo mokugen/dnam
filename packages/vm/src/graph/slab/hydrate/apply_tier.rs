@@ -4,8 +4,9 @@
 #![forbid(unsafe_code)]
 
 use dnam_kernels::{
-    DC_BLOCKER_5HZ_48K_F32, ErSparseBankHot, MAX_PARALRU_R_F32, OP_N_PRE_MAX_BETA_Q,
-    OP_N_PRE_V4_MAX_ZOH_HOLD_DEPTH, OpNPreV4Hoisted, T1_PLUS_DEFAULT_SUB_LPF_96K_F32, T1PlusParams,
+    DC_BLOCKER_5HZ_48K_F32, ErSparseBankHot, MAX_FRONT_SVF_QUADS_V4, MAX_PARALRU_R_F32,
+    OP_N_PRE_MAX_BETA_Q, OP_N_PRE_V4_MAX_ZOH_HOLD_DEPTH, OpNPreV4Hoisted, SONA_V4_FRONT_SVF_QUADS,
+    T1_PLUS_DEFAULT_SUB_LPF_96K_F32, T1PlusParams,
 };
 use zerocopy::byteorder::little_endian::{F32, U16};
 
@@ -26,11 +27,13 @@ use crate::math::{
 use crate::types::{Tier, VmError};
 
 use super::super::layout::{
-    FLAG_CROSSBAR_ACTIVE, FLAG_MONO_OUT, FLAG_SINGLE_INPUT, FLAG_WET_POLARITY_INV, MAX_CORE_QUADS,
-    MAX_SONA_TILES, NUM_SONA_BLOCKS, SonaHotSlab,
+    FLAG_CROSSBAR_ACTIVE, FLAG_FRONT_SVF_ACTIVE, FLAG_MONO_OUT, FLAG_SINGLE_INPUT,
+    FLAG_WET_POLARITY_INV, FrontSvfHot, MAX_CORE_QUADS, MAX_SONA_TILES, NUM_SONA_BLOCKS,
+    SonaHotSlab,
 };
 use super::wire_decode::{
-    clamp_finite_fp16, decode_core_quad_wire, decode_tile_wire, fp16_sanitized,
+    clamp_finite_fp16, decode_core_quad_wire, decode_front_svf_wire, decode_tile_wire,
+    fp16_sanitized,
 };
 
 const RHO_UNITY_EPS_F64: f64 = 1.0e-12;
@@ -206,6 +209,19 @@ pub(super) fn apply_tier_weights_and_rescale<B: GraphBackend>(
         *slab.core_quad_hot_mut(q) = h;
     }
 
+    let tier_front_count = SONA_V4_FRONT_SVF_QUADS[tier.index()];
+    for front_idx in 0..MAX_FRONT_SVF_QUADS_V4 {
+        let mut fh = slab.cold().base_front_svf[front_idx];
+        for l in 0..4 {
+            fh.svf_g[l] = rescale_tpt_svf_g_zoh(fh.svf_g[l], zoh.rho_core);
+        }
+        *slab.front_svf_hot_mut(front_idx) = fh;
+    }
+    let tier_front_mask = (1_u8 << tier_front_count) - 1;
+    let front_mask = slab.cold().base_front_svf_active_mask & tier_front_mask;
+    slab.cold_mut().front_svf_active_mask = front_mask;
+    slab.set_flag(FLAG_FRONT_SVF_ACTIVE, front_mask != 0);
+
     let ro = clamp_finite_f32(slab.cold().ro_pole_48k, 0.0, MAX_PARALRU_R_F32, 0.0);
     slab.lite.hp_lp_pole = if ro <= 0.0 {
         0.0
@@ -225,12 +241,17 @@ pub(super) fn apply_tier_weights_and_rescale<B: GraphBackend>(
             cold.base_op_n_pre,
         )
     };
-    slab.lite.er_sparse_lite = hydrate_er_sparse_bank_wire(&wire_er_lite, zoh.rho_vm);
-    slab.full_delta.er_sparse_full = if tier >= Tier::Full {
+    let er_lite_hot = hydrate_er_sparse_bank_wire(&wire_er_lite, zoh.rho_vm);
+    let er_full_hot = if tier >= Tier::Full {
         hydrate_er_sparse_bank_wire(&wire_er_full, zoh.rho_vm)
     } else {
         ErSparseBankHot::zero()
     };
+    {
+        let cold = slab.cold_mut();
+        cold.er_sparse_lite = er_lite_hot;
+        cold.er_sparse_full = er_full_hot;
+    }
 
     let op_p_active = (meta_flags & SONA_META_OS_EXT_PRESENT) != 0;
     let pole_trk_48k = if op_p_active {
@@ -509,6 +530,33 @@ pub(super) fn populate_crossbar_and_core_quads<B: GraphBackend>(
         } else {
             slab.ultra_delta.rect_sign_mask_ultra |= bits << ((q_idx - PRO_QUAD_END) * 4);
         }
+    }
+
+    let mut base_front_svf = [FrontSvfHot::default(); MAX_FRONT_SVF_QUADS_V4];
+    let mut base_front_mask = 0_u8;
+    let (f0, act0) = decode_front_svf_wire(&view.arena0.front_svf_lite);
+    base_front_svf[0] = f0;
+    if act0 {
+        base_front_mask |= 1_u8 << 0;
+    }
+    if let Some(a1) = view.arena1 {
+        let (f1, act1) = decode_front_svf_wire(&a1.front_svf_full);
+        base_front_svf[1] = f1;
+        if act1 {
+            base_front_mask |= 1_u8 << 1;
+        }
+    }
+    if let Some(a3) = view.arena3 {
+        let (f2, act2) = decode_front_svf_wire(&a3.front_svf_ultra);
+        base_front_svf[2] = f2;
+        if act2 {
+            base_front_mask |= 1_u8 << 2;
+        }
+    }
+    {
+        let cold_mut = slab.cold_mut();
+        cold_mut.base_front_svf = base_front_svf;
+        cold_mut.base_front_svf_active_mask = base_front_mask;
     }
 
     let mut tile_wires = [view.arena0.tiles[0]; MAX_SONA_TILES];

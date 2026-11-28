@@ -6,15 +6,18 @@
 use dnam_kernels::{
     CoreQuadV4Block0StateStereo8, CoreQuadV4LinearBypassHoistedStereo8, SonaToneFoldedBlock0,
     StereoVec8, f32_to_fp16, step_core_quad_v4_lin_bypass_hoisted_stereo8,
-    step_core_quad_v4_phs_lin_bypass_hoisted_stereo8,
+    step_core_quad_v4_phs_lin_bypass_hoisted_stereo8, step_front_svf_pre_bank_hoisted_stereo8,
 };
 
 use crate::graph::GraphBackend;
 use crate::graph::oversample::RenderMode;
 use crate::math::SimdVec4;
 
-use super::super::super::layout::{SONA_INTERBLOCK_TILES, SonaHotSlab};
+use super::super::super::layout::{
+    CoreQuadReadoutRegs, CrossbarFrame, SONA_INTERBLOCK_TILES, SonaHotSlab,
+};
 use super::super::quad_major::PreparedMicrochunkInputs;
+use super::super::quad_major::front_svf::{HoistedFrontSvfSlot, decode_front_svf_hoisted};
 use super::{
     CoreQuadChunkAccumulators, SONA_SRC_OUTGOING_TILES, TILE_EMPTY, tier_first_incoming_tile_mask,
 };
@@ -181,6 +184,34 @@ pub(super) fn eval_core_quad_step_lin_bypass<
     eff_odd
 }
 
+#[inline(always)]
+fn couple_lin_bypass_sub_input<B: GraphBackend, const BLOCK0_PHS: bool>(
+    prev_quad_in: B::Stereo8,
+    u_sub_s: (f32, f32),
+    crossbar_active: bool,
+    cb: &CrossbarFrame<B::Vec4>,
+    reg_q: &CoreQuadReadoutRegs<B::Vec4, B::Stereo8>,
+) -> B::Stereo8 {
+    let mut u_q = dnam_kernels::couple_ms_input_stereo8(
+        if BLOCK0_PHS {
+            B::Stereo8::zero()
+        } else {
+            prev_quad_in
+        },
+        u_sub_s.0,
+        u_sub_s.1,
+        reg_q.in_mid_weight,
+        reg_q.in_side_weight,
+    );
+    if crossbar_active {
+        let op_p_vec_w = cb.op_p_vec.mul(reg_q.op_p_w);
+        let op_p_s8 = B::Stereo8::from_lr(op_p_vec_w, op_p_vec_w);
+        let car_s8 = B::Stereo8::from_lr(cb.car_l.mul(reg_q.ph_w), cb.car_r.mul(reg_q.ph_w));
+        u_q = u_q.add(op_p_s8.add(car_s8));
+    }
+    u_q
+}
+
 #[inline]
 pub(in super::super) fn eval_core_quad_chunk_pass_lin_bypass<
     B: GraphBackend,
@@ -212,41 +243,79 @@ pub(in super::super) fn eval_core_quad_chunk_pass_lin_bypass<
         CoreQuadV4Block0StateStereo8::zero()
     };
     let mut q_out_odd = [B::Stereo8::zero(); SUB];
-    {
-        let reg_q = &slab.cold().core_cache.readouts[q];
-        for s in 0..SUB {
-            let mut u_q = dnam_kernels::couple_ms_input_stereo8(
-                if BLOCK0_PHS {
-                    B::Stereo8::zero()
-                } else {
-                    acc.quad_in[q][s]
-                },
-                inputs.u_sub[s].0,
-                inputs.u_sub[s].1,
-                reg_q.in_mid_weight,
-                reg_q.in_side_weight,
-            );
-            if inputs.crossbar_active {
-                let cb = &inputs.crossbar_sub[s];
-                let op_p_vec_w = cb.op_p_vec.mul(reg_q.op_p_w);
-                let op_p_s8 = B::Stereo8::from_lr(op_p_vec_w, op_p_vec_w);
-                let car_s8 =
-                    B::Stereo8::from_lr(cb.car_l.mul(reg_q.ph_w), cb.car_r.mul(reg_q.ph_w));
-                u_q = u_q.add(op_p_s8.add(car_s8));
+    if BLOCK0_PHS {
+        if let Some(HoistedFrontSvfSlot {
+            front_idx,
+            hoisted: front_hoisted,
+            state: [mut front_s1, mut front_s2],
+        }) = decode_front_svf_hoisted(slab, q)
+        {
+            {
+                let reg_q = &slab.cold().core_cache.readouts[q];
+                for s in 0..SUB {
+                    let mut u_q = couple_lin_bypass_sub_input::<B, true>(
+                        acc.quad_in[q][s],
+                        inputs.u_sub[s],
+                        inputs.crossbar_active,
+                        &inputs.crossbar_sub[s],
+                        reg_q,
+                    );
+                    u_q = step_front_svf_pre_bank_hoisted_stereo8::<B::Stereo8>(
+                        u_q,
+                        &mut front_s1,
+                        &mut front_s2,
+                        &front_hoisted,
+                    );
+                    let eff_odd = step_core_quad_v4_phs_lin_bypass_hoisted_stereo8::<B::Stereo8>(
+                        u_q,
+                        &mut block0_phs_state,
+                        &hoisted_lin,
+                    );
+                    acc.pre_conv_acc[s] = acc.pre_conv_acc[s].fma(eff_odd, reg_q.pre_conv_odd);
+                    acc.direct_acc[s] = acc.direct_acc[s].fma(eff_odd, reg_q.direct_odd);
+                    if HAS_OUTGOING {
+                        q_out_odd[s] = eff_odd;
+                    }
+                }
             }
-            let eff_odd = if BLOCK0_PHS {
-                step_core_quad_v4_phs_lin_bypass_hoisted_stereo8::<B::Stereo8>(
+            *slab.front_svf_state_mut(front_idx) = [front_s1, front_s2];
+        } else {
+            let reg_q = &slab.cold().core_cache.readouts[q];
+            for s in 0..SUB {
+                let u_q = couple_lin_bypass_sub_input::<B, true>(
+                    acc.quad_in[q][s],
+                    inputs.u_sub[s],
+                    inputs.crossbar_active,
+                    &inputs.crossbar_sub[s],
+                    reg_q,
+                );
+                let eff_odd = step_core_quad_v4_phs_lin_bypass_hoisted_stereo8::<B::Stereo8>(
                     u_q,
                     &mut block0_phs_state,
                     &hoisted_lin,
-                )
-            } else {
-                step_core_quad_v4_lin_bypass_hoisted_stereo8::<B::Stereo8>(
-                    u_q,
-                    &mut state_q,
-                    &hoisted_lin,
-                )
-            };
+                );
+                acc.pre_conv_acc[s] = acc.pre_conv_acc[s].fma(eff_odd, reg_q.pre_conv_odd);
+                acc.direct_acc[s] = acc.direct_acc[s].fma(eff_odd, reg_q.direct_odd);
+                if HAS_OUTGOING {
+                    q_out_odd[s] = eff_odd;
+                }
+            }
+        }
+    } else {
+        let reg_q = &slab.cold().core_cache.readouts[q];
+        for s in 0..SUB {
+            let u_q = couple_lin_bypass_sub_input::<B, false>(
+                acc.quad_in[q][s],
+                inputs.u_sub[s],
+                inputs.crossbar_active,
+                &inputs.crossbar_sub[s],
+                reg_q,
+            );
+            let eff_odd = step_core_quad_v4_lin_bypass_hoisted_stereo8::<B::Stereo8>(
+                u_q,
+                &mut state_q,
+                &hoisted_lin,
+            );
             acc.pre_conv_acc[s] = acc.pre_conv_acc[s].fma(eff_odd, reg_q.pre_conv_odd);
             acc.direct_acc[s] = acc.direct_acc[s].fma(eff_odd, reg_q.direct_odd);
             if HAS_OUTGOING {

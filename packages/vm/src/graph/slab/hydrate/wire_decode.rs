@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use core::f32::consts::FRAC_1_SQRT_2;
 use core::mem::{align_of, size_of};
 
 use dnam_kernels::{
@@ -13,8 +14,8 @@ use zerocopy::byteorder::little_endian::{F32, U16};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use crate::bin::{
-    CONVOLVER_KAUTZ_BLOCKS_PER_TIER, CoreQuadWire, DnamBinView, LinearReadoutFullWire,
-    LinearReadoutLiteWire, LinearReadoutProWire, LinearReadoutUltraWire,
+    CONVOLVER_KAUTZ_BLOCKS_PER_TIER, CoreQuadWire, DnamBinView, FrontSvfWire,
+    LinearReadoutFullWire, LinearReadoutLiteWire, LinearReadoutProWire, LinearReadoutUltraWire,
     SONA_META_CONVOLVER_PREFIX_OVERRIDES, SonaCrossbarBlockWire, SonaInterBlockTilePairWire,
 };
 use crate::graph::GraphBackend;
@@ -24,8 +25,8 @@ use crate::math::{
 use crate::types::{Tier, VmError};
 
 use super::super::layout::{
-    CoreQuadExtCold, CoreQuadHot, CoreQuadReadoutHot, MAX_CORE_QUADS, SonaColdTail, SonaHotSlab,
-    SonaInterBlockTileHot, TierCrossbarSnapshot,
+    CoreQuadExtCold, CoreQuadHot, CoreQuadReadoutHot, FrontSvfHot, MAX_CORE_QUADS, SonaColdTail,
+    SonaHotSlab, SonaInterBlockTileHot, TierCrossbarSnapshot,
 };
 
 const FP16_ABS_MAX: f32 = FP16_FINITE_MAX_F32;
@@ -213,6 +214,38 @@ pub(super) fn decode_core_quad_wire(
         ext.glu_mix_fp16[l] = clamp_finite_fp16(wire.glu_mix_fp16[l].get(), -4.0, 4.0, 0.0);
     }
     (quad, ext, rect_bits)
+}
+
+/// Decodes and clamps a `48 B` [`FrontSvfWire`] into [`FrontSvfHot`] (`§2.3.4`), normalizing
+/// zeroed or identity bypass slots (`c_lp == 0 && c_bp == 0 && (c_u == 0 || c_u == 1)`) across all
+/// `4` lanes to canonical `c_u = 1.0` (`is_active = false`) so zeroed arenas never mute audio.
+pub(super) fn decode_front_svf_wire(wire: &FrontSvfWire) -> (FrontSvfHot, bool) {
+    let mut out = FrontSvfHot::default();
+    let mut all_bypass = true;
+    for l in 0..4 {
+        out.svf_g[l] = clamp_finite_f32(wire.front_svf_g[l].get(), 1e-5, 64.0, 0.25);
+        out.svf_k_fp16[l] =
+            clamp_finite_fp16(wire.front_svf_k_fp16[l].get(), 0.0, 8.0, FRAC_1_SQRT_2);
+        let c_lp_fp16 = clamp_finite_fp16(wire.front_c_lp_fp16[l].get(), -16.0, 16.0, 0.0);
+        let c_bp_fp16 = clamp_finite_fp16(wire.front_c_bp_fp16[l].get(), -16.0, 16.0, 0.0);
+        let c_u_fp16 = clamp_finite_fp16(wire.front_c_u_fp16[l].get(), -16.0, 16.0, 0.0);
+        out.c_lp_fp16[l] = c_lp_fp16;
+        out.c_bp_fp16[l] = c_bp_fp16;
+        out.c_u_fp16[l] = c_u_fp16;
+
+        let c_lp = fp16_to_f32(c_lp_fp16);
+        let c_bp = fp16_to_f32(c_bp_fp16);
+        let c_u = fp16_to_f32(c_u_fp16);
+        if !(c_lp == 0.0 && c_bp == 0.0 && (c_u == 0.0 || c_u == 1.0)) {
+            all_bypass = false;
+        }
+    }
+    if all_bypass {
+        out.c_lp_fp16 = [0; 4];
+        out.c_bp_fp16 = [0; 4];
+        out.c_u_fp16 = [f32_to_fp16(1.0); 4];
+    }
+    (out, !all_bypass)
 }
 
 pub(super) fn decode_tile_wire(wire: &SonaInterBlockTilePairWire) -> SonaInterBlockTileHot {
@@ -645,5 +678,75 @@ mod tests {
         assert_eq!(cold.tier_fir_r[1][4], -16.0);
         assert_eq!(cold.tier_kautz_c_l[1][3], (1.25, -2.5));
         assert_eq!(cold.tier_kautz_c_r[1][3], (3.5, -4.25));
+    }
+
+    #[test]
+    fn test_decode_front_svf_wire_clamping_and_bypass() {
+        use zerocopy::FromZeros;
+
+        let zeroed = FrontSvfWire::new_zeroed();
+        let (hot_z, active_z) = decode_front_svf_wire(&zeroed);
+        assert!(!active_z, "zeroed FrontSvfWire must normalize to bypass");
+        assert_eq!(hot_z.svf_g, [1e-5; 4]);
+        assert_eq!(hot_z.svf_k_fp16, [0; 4]);
+        assert_eq!(hot_z.c_lp_fp16, [0; 4]);
+        assert_eq!(hot_z.c_bp_fp16, [0; 4]);
+        assert_eq!(hot_z.c_u_fp16, [f32_to_fp16(1.0); 4]);
+
+        let mut raw = FrontSvfWire::new_zeroed();
+        raw.front_svf_g = [
+            F32::new(f32::NAN),
+            F32::new(-1.0),
+            F32::new(100.0),
+            F32::new(0.5),
+        ];
+        raw.front_svf_k_fp16 = [
+            U16::new(0x7E00), // NaN -> FRAC_1_SQRT_2
+            U16::new(f32_to_fp16(-0.5)),
+            U16::new(f32_to_fp16(12.0)),
+            U16::new(f32_to_fp16(0.5)),
+        ];
+        raw.front_c_lp_fp16 = [
+            U16::new(f32_to_fp16(20.0)),
+            U16::new(0x7E00),
+            U16::new(0),
+            U16::new(f32_to_fp16(-24.0)),
+        ];
+        raw.front_c_bp_fp16 = [
+            U16::new(f32_to_fp16(-30.0)),
+            U16::new(f32_to_fp16(0.25)),
+            U16::new(0),
+            U16::new(0xFC00),
+        ];
+        raw.front_c_u_fp16 = [
+            U16::new(f32_to_fp16(18.0)),
+            U16::new(f32_to_fp16(-18.0)),
+            U16::new(0), // lane 2 stays 0.0 when quad is active
+            U16::new(0x8000),
+        ];
+        let (hot_a, active_a) = decode_front_svf_wire(&raw);
+        assert!(active_a);
+        assert_eq!(hot_a.svf_g, [0.25, 1e-5, 64.0, 0.5]);
+        assert_eq!(
+            hot_a.svf_k_fp16,
+            [
+                f32_to_fp16(FRAC_1_SQRT_2),
+                0,
+                f32_to_fp16(8.0),
+                f32_to_fp16(0.5),
+            ]
+        );
+        assert_eq!(
+            hot_a.c_lp_fp16,
+            [f32_to_fp16(16.0), 0, 0, f32_to_fp16(-16.0)]
+        );
+        assert_eq!(
+            hot_a.c_bp_fp16,
+            [f32_to_fp16(-16.0), f32_to_fp16(0.25), 0, 0]
+        );
+        assert_eq!(
+            hot_a.c_u_fp16,
+            [f32_to_fp16(16.0), f32_to_fp16(-16.0), 0, 0x8000]
+        );
     }
 }

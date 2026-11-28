@@ -4,7 +4,8 @@
 #![forbid(unsafe_code)]
 
 use dnam_kernels::{
-    QUAD_FLAG_HAS_EXT, compute_t1_dc_blocker_coeffs_clamped, interpolate_hilbert_h1_alphas_f64,
+    MAX_FRONT_SVF_QUADS_V4, QUAD_FLAG_HAS_EXT, SONA_V4_FRONT_SVF_QUADS,
+    compute_t1_dc_blocker_coeffs_clamped, interpolate_hilbert_h1_alphas_f64,
 };
 
 use crate::bin::CONVOLVER_KAUTZ_BLOCKS_PER_TIER;
@@ -71,6 +72,13 @@ fn zero_inactive_tier_states<B: GraphBackend>(
             if let Some(phs) = slab.block0_phs_state_mut(q) {
                 *phs = [dnam_kernels::StereoVec8::zero(); 2];
             }
+        }
+    }
+    let from_fronts = SONA_V4_FRONT_SVF_QUADS[from_tier.index()];
+    let to_fronts = SONA_V4_FRONT_SVF_QUADS[to_tier.index()];
+    if to_fronts > from_fronts {
+        for front_idx in from_fronts..to_fronts {
+            *slab.front_svf_state_mut(front_idx) = [dnam_kernels::StereoVec8::zero(); 2];
         }
     }
     let from_b = cum_kautz_banks(from_tier);
@@ -325,6 +333,9 @@ pub fn reset_to_dc_equilibrium<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>) {
         if let Some(phs) = slab.block0_phs_state_mut(q) {
             *phs = [dnam_kernels::StereoVec8::zero(); 2];
         }
+    }
+    for front_idx in 0..MAX_FRONT_SVF_QUADS_V4 {
+        *slab.front_svf_state_mut(front_idx) = [dnam_kernels::StereoVec8::zero(); 2];
     }
     for b in 0..MAX_KAUTZ_BANKS {
         slab.kautz_bank_mut(b).reset();

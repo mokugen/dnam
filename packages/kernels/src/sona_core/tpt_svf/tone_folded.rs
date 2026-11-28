@@ -228,6 +228,40 @@ pub(crate) fn step_tpt_svf_folded3_hoisted_stereo8<S: StereoVec8>(
     )
 }
 
+/// Chunk-hoisted parameters for one `4`-lane `Block-0 Matched Front SVF Pre-Bank`
+/// (`TptSvfMatrixCoeffs` + `SonaToneFolded3`, `ref[dsp.op-n.core.tpt-tone-basis]`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct FrontSvfPreBankHoisted<S: StereoVec8> {
+    pub svf: super::TptSvfMatrixCoeffs<S::Half>,
+    pub tone: SonaToneFolded3<S::Half>,
+}
+
+impl<S: StereoVec8> FrontSvfPreBankHoisted<S> {
+    /// Derives [`FrontSvfPreBankHoisted`] from prewarped `g`, damping `k`, and `3`-tap folded
+    /// tone weights `(c_lp, c_bp, c_u)` with zero `FDIV`.
+    #[inline(always)]
+    #[must_use]
+    pub fn from_gk_and_tone(g: S::Half, k: S::Half, tone: SonaToneFolded3<S::Half>) -> Self {
+        Self {
+            svf: super::TptSvfMatrixCoeffs::from_gk(g, k),
+            tone,
+        }
+    }
+}
+
+/// Advances one `4`-lane stereo `Block-0 Matched Front SVF Pre-Bank` step using hoisted
+/// coefficients (`0 FDIV`, `0-ULP` parity vs [`step_tpt_svf_folded3_stereo8`]).
+#[inline(always)]
+pub fn step_front_svf_pre_bank_hoisted_stereo8<S: StereoVec8>(
+    u: S,
+    s1: &mut S,
+    s2: &mut S,
+    hoisted: &FrontSvfPreBankHoisted<S>,
+) -> S {
+    let u_safe = u.flush_recursive_state();
+    step_tpt_svf_folded3_hoisted_stereo8(u_safe, s1, s2, &hoisted.svf, &hoisted.tone).0
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{prewarp_tan_pi_f_over_fs_f32, step_tpt_svf_stereo8};
@@ -430,5 +464,121 @@ mod tests {
             fb0_dir.eval_vec4(lp, bp, k, u).to_array().map(f32::to_bits),
             u.to_array().map(f32::to_bits)
         );
+    }
+
+    /// verify[dsp.op-n.core.tpt-tone-basis]
+    #[test]
+    fn test_front_svf_pre_bank_hoisted_zero_ulp_identity_and_zero_dc() {
+        let g = GpuVec4::from_array([0.05, 0.2, 0.8, 2.5]);
+        let k = GpuVec4::from_array([0.3, 0.707_106_77, 1.0, 2.0]);
+        let bypass_hoisted =
+            FrontSvfPreBankHoisted::<InterleavedStereo8<GpuVec4>>::from_gk_and_tone(
+                g,
+                k,
+                SonaToneFolded3::direct_only(),
+            );
+        let mut s1 = InterleavedStereo8::splat_lr(0.125, -0.375);
+        let mut s2 = InterleavedStereo8::splat_lr(-0.5, 0.75);
+        let u = InterleavedStereo8::from_lr(
+            GpuVec4::from_array([-1.25, 0.5, -0.0, 3.5]),
+            GpuVec4::from_array([2.0, -0.75, f32::from_bits(1), -4.25]),
+        );
+        let u_expected = u.flush_recursive_state();
+        let out = step_front_svf_pre_bank_hoisted_stereo8(u, &mut s1, &mut s2, &bypass_hoisted);
+        let (ol, or) = out.into_lr();
+        let (el, er) = u_expected.into_lr();
+        assert_eq!(
+            ol.to_array().map(f32::to_bits),
+            el.to_array().map(f32::to_bits)
+        );
+        assert_eq!(
+            or.to_array().map(f32::to_bits),
+            er.to_array().map(f32::to_bits)
+        );
+
+        // Zero-DC equilibrium under -0.0 and subnormal inputs.
+        let active_hoisted =
+            FrontSvfPreBankHoisted::<InterleavedStereo8<GpuVec4>>::from_gk_and_tone(
+                g,
+                k,
+                SonaToneFolded3 {
+                    c_lp: GpuVec4::splat(0.6),
+                    c_bp: GpuVec4::splat(-0.3),
+                    c_u: GpuVec4::splat(0.25),
+                },
+            );
+        let mut zs1 = InterleavedStereo8::zero();
+        let mut zs2 = InterleavedStereo8::zero();
+        let z_out = step_front_svf_pre_bank_hoisted_stereo8(
+            InterleavedStereo8::splat_lr(-0.0, f32::from_bits(0x8000_0001)),
+            &mut zs1,
+            &mut zs2,
+            &active_hoisted,
+        );
+        for v in [z_out, zs1, zs2] {
+            let (l, r) = v.into_lr();
+            assert_eq!(l.to_array().map(f32::to_bits), [0; 4]);
+            assert_eq!(r.to_array().map(f32::to_bits), [0; 4]);
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn prop_front_svf_pre_bank_hoisted_zero_ulp_vs_folded3_and_identity(
+            ratios in prop::array::uniform4(1.0e-3_f32..0.45_f32),
+            k_arr in prop::array::uniform4(0.0_f32..8.0_f32),
+            c_lp in prop::array::uniform4(-4.0_f32..4.0_f32),
+            c_bp in prop::array::uniform4(-4.0_f32..4.0_f32),
+            c_u in prop::array::uniform4(-4.0_f32..4.0_f32),
+            u_l in prop::collection::vec(-2.0_f32..2.0_f32, 16),
+            u_r in prop::collection::vec(-2.0_f32..2.0_f32, 16),
+        ) {
+            let g = GpuVec4::from_array(ratios.map(prewarp_tan_pi_f_over_fs_f32));
+            let k = GpuVec4::from_array(k_arr);
+            let coeffs = TptSvfCoeffs4::from_gk(g, k);
+            let tone = SonaToneFolded3 {
+                c_lp: GpuVec4::from_array(c_lp),
+                c_bp: GpuVec4::from_array(c_bp),
+                c_u: GpuVec4::from_array(c_u),
+            };
+            let hoisted = FrontSvfPreBankHoisted::<InterleavedStereo8<GpuVec4>>::from_gk_and_tone(
+                g, k, tone,
+            );
+            let id_hoisted = FrontSvfPreBankHoisted::<InterleavedStereo8<GpuVec4>>::from_gk_and_tone(
+                g,
+                k,
+                SonaToneFolded3::direct_only(),
+            );
+
+            let mut s1_ref = InterleavedStereo8::zero();
+            let mut s2_ref = InterleavedStereo8::zero();
+            let mut s1_h = InterleavedStereo8::zero();
+            let mut s2_h = InterleavedStereo8::zero();
+            let mut s1_id = InterleavedStereo8::zero();
+            let mut s2_id = InterleavedStereo8::zero();
+
+            for (&xl, &xr) in u_l.iter().zip(u_r.iter()) {
+                let u8 = InterleavedStereo8::splat_lr(xl, xr);
+                let u_safe = u8.flush_recursive_state();
+                let (y_ref, _) = step_tpt_svf_folded3_stereo8(
+                    u_safe, &mut s1_ref, &mut s2_ref, &coeffs, &tone,
+                );
+                let y_h = step_front_svf_pre_bank_hoisted_stereo8(
+                    u8, &mut s1_h, &mut s2_h, &hoisted,
+                );
+                let y_id = step_front_svf_pre_bank_hoisted_stereo8(
+                    u8, &mut s1_id, &mut s2_id, &id_hoisted,
+                );
+
+                let (rl, rr) = y_ref.into_lr();
+                let (hl, hr) = y_h.into_lr();
+                let (il, ir) = y_id.into_lr();
+                let (ul_s, ur_s) = u_safe.into_lr();
+                prop_assert_eq!(rl.to_array().map(f32::to_bits), hl.to_array().map(f32::to_bits));
+                prop_assert_eq!(rr.to_array().map(f32::to_bits), hr.to_array().map(f32::to_bits));
+                prop_assert_eq!(il.to_array().map(f32::to_bits), ul_s.to_array().map(f32::to_bits));
+                prop_assert_eq!(ir.to_array().map(f32::to_bits), ur_s.to_array().map(f32::to_bits));
+            }
+        }
     }
 }

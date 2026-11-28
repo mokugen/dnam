@@ -165,9 +165,9 @@ pub(super) fn step_convolver_frame<B: GraphBackend>(
     let active_banks = slab.cold().active_kautz_blocks.min(MAX_KAUTZ_BANKS);
     let mut onset_u_l = [[0.0_f32; 4]; MAX_KAUTZ_BANKS];
     let mut onset_u_r = [[0.0_f32; 4]; MAX_KAUTZ_BANKS];
-    let er_lite = slab.lite.er_sparse_lite;
+    let er_lite = slab.cold().er_sparse_lite;
     let er_full = if tier >= Tier::Full {
-        Some(slab.full_delta.er_sparse_full)
+        Some(slab.cold().er_sparse_full)
     } else {
         None
     };
