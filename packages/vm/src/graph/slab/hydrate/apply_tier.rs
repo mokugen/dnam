@@ -19,10 +19,11 @@ use crate::graph::convolver::high_sr::hydrate_er_sparse_bank_wire;
 use crate::graph::convolver::kautz::{
     KautzPrefixOverride, MAX_KAUTZ_BANKS, MAX_KAUTZ_PAIRS, hydrate_kautz_slice_and_zoh,
 };
+use crate::graph::transport::TRANSPORT_MAX_QUADS;
 use crate::graph::zoh::{ZohRateContext, rescale_paralru_lane};
 use crate::math::{
-    clamp_finite_f32, const_abs_f64, f32_to_fp16, fp16_to_f32, powf_f64, rescale_real_pole_zoh,
-    rescale_tpt_svf_g_zoh, sanitize_finite_f32,
+    clamp_finite_f32, const_abs_f32, const_abs_f64, f32_to_fp16, fp16_to_f32, powf_f64,
+    rescale_real_pole_zoh, rescale_tpt_svf_g_zoh, sanitize_finite_f32,
 };
 use crate::types::{Tier, VmError};
 
@@ -390,10 +391,165 @@ pub(super) fn apply_tier_weights_and_rescale<B: GraphBackend>(
         *slab.kautz_bank_mut(b) = banks_tmp[b];
     }
     crate::graph::slab::microchunk::core_step::lin_bypass::refresh_quad_lin_bypass_mask(slab);
+    sync_transport_crossbar_latency_masks(slab, tier, zoh);
     crate::graph::slab::layout::refresh_core_static_cache(slab);
     crate::graph::slab::layout::refresh_sensory_regs_cache(slab);
     slab.cold_mut().core_cache.hoist_initialized = false;
     Ok(())
+}
+
+/// Rescales only Core-rate `CoreQuadHot`, `FrontSvfHot`, and `T1PlusParams` ZOH parameters for
+/// `(tier, zoh)` without touching perimeter blocks (`set_render_mode` fast zero-alloc path).
+pub(super) fn rescale_core_blocks_zoh_for_mode<B: GraphBackend>(
+    slab: &mut SonaHotSlab<'_, B>,
+    tier: Tier,
+    zoh: &ZohRateContext,
+) {
+    for q in 0..MAX_CORE_QUADS {
+        let mut h = slab.cold().base_core_quads[q];
+        for l in 0..4 {
+            h.svf_g[l] = rescale_tpt_svf_g_zoh(h.svf_g[l], zoh.rho_core);
+            let kap = fp16_to_f32(h.lru_kappa_fp16[l]);
+            let (rel, atk, kap_out) =
+                rescale_paralru_lane(h.lru_alpha_rel[l], h.lru_alpha_atk[l], kap, zoh.rho_core);
+            h.lru_alpha_rel[l] = rel;
+            h.lru_alpha_atk[l] = atk;
+            h.lru_kappa_fp16[l] = f32_to_fp16(kap_out);
+        }
+        *slab.core_quad_hot_mut(q) = h;
+    }
+
+    let tier_front_count = SONA_V4_FRONT_SVF_QUADS[tier.index()];
+    for front_idx in 0..MAX_FRONT_SVF_QUADS_V4 {
+        let mut fh = slab.cold().base_front_svf[front_idx];
+        for l in 0..4 {
+            fh.svf_g[l] = rescale_tpt_svf_g_zoh(fh.svf_g[l], zoh.rho_core);
+        }
+        *slab.front_svf_hot_mut(front_idx) = fh;
+    }
+    let tier_front_mask = (1_u8 << tier_front_count) - 1;
+    let front_mask = slab.cold().base_front_svf_active_mask & tier_front_mask;
+    slab.cold_mut().front_svf_active_mask = front_mask;
+    slab.set_flag(FLAG_FRONT_SVF_ACTIVE, front_mask != 0);
+
+    let (wire_cb, meta_flags) = {
+        let cold = slab.cold();
+        (cold.wire_crossbar, cold.meta_flags)
+    };
+    let op_p_active = (meta_flags & SONA_META_OS_EXT_PRESENT) != 0;
+    let pole_trk_48k = if op_p_active {
+        clamp_finite_f32(wire_cb.op_p_pole_trk.get(), 0.0, MAX_PARALRU_R_F32, 0.0)
+    } else {
+        0.0
+    };
+    let t1_plus_params = T1PlusParams {
+        pole_trk: if pole_trk_48k <= 0.0 {
+            0.0
+        } else {
+            rescale_real_pole_zoh(pole_trk_48k, zoh.rho_core)
+        },
+        pole_env_dc: rescale_real_pole_zoh(DC_BLOCKER_5HZ_48K_F32, zoh.rho_core),
+        pole_sub: rescale_real_pole_zoh(
+            T1_PLUS_DEFAULT_SUB_LPF_96K_F32,
+            96_000.0 * zoh.inv_f_s_core(),
+        ),
+        alpha_oct: if op_p_active {
+            clamp_finite_f32(
+                fp16_to_f32(wire_cb.op_p_alpha_oct_fp16.get()),
+                -4.0,
+                4.0,
+                0.0,
+            )
+        } else {
+            0.0
+        },
+        beta_oc2: if op_p_active {
+            clamp_finite_f32(
+                fp16_to_f32(wire_cb.op_p_beta_oc2_fp16.get()),
+                -4.0,
+                4.0,
+                0.0,
+            )
+        } else {
+            0.0
+        },
+        stereo_mix: if op_p_active {
+            clamp_finite_f32(
+                fp16_to_f32(wire_cb.op_p_stereo_mix_fp16.get()),
+                -4.0,
+                4.0,
+                0.0,
+            )
+        } else {
+            0.0
+        },
+        sub_band_mix: if op_p_active {
+            clamp_finite_f32(
+                fp16_to_f32(wire_cb.op_p_sub_band_mix_fp16.get()),
+                -4.0,
+                4.0,
+                0.0,
+            )
+        } else {
+            0.0
+        },
+    };
+    slab.cold_mut().t1_plus_params = t1_plus_params;
+}
+
+/// Synchronizes per-quad crossbar tap masks and exact `D_os` latency subtraction across
+/// `transport_quad_meta` and `transport_quad_eff` from active `opt_to_lr` crossbar weights.
+pub(super) fn sync_transport_crossbar_latency_masks<B: GraphBackend>(
+    slab: &mut SonaHotSlab<'_, B>,
+    tier: Tier,
+    zoh: &ZohRateContext,
+) {
+    let active_q = (tier.index() + 1).min(TRANSPORT_MAX_QUADS);
+    let d_os = zoh.os_latency_samples as f32;
+    let mut cb_masks = [0_u8; TRANSPORT_MAX_QUADS];
+    let mut has_wet_taps = [false; TRANSPORT_MAX_QUADS];
+    for q in 0..active_q {
+        let mut mask = 0_u8;
+        for k in 0..4 {
+            let [wl, wr] = slab.opt_to_lr_fp16(q * 4 + k);
+            if (wl & 0x7FFF) != 0 || (wr & 0x7FFF) != 0 {
+                mask |= 1 << k;
+            }
+        }
+        cb_masks[q] = mask;
+        let q_hot = slab.transport_quad_hot(q);
+        has_wet_taps[q] = q_hot.wet_tap_l_fp16.iter().any(|&w| (w & 0x7FFF) != 0)
+            || q_hot.wet_tap_r_fp16.iter().any(|&w| (w & 0x7FFF) != 0);
+    }
+
+    let cold = slab.cold_mut();
+    for q in 0..active_q {
+        let mut series_out = false;
+        for dst in (q + 1)..active_q {
+            if const_abs_f32(cold.transport_quad_meta[dst].m_series_row[q]) > 0.0 {
+                series_out = true;
+            }
+        }
+        let has_wet_or_series = has_wet_taps[q]
+            || series_out
+            || const_abs_f32(cold.transport_quad_meta[q].alpha_sum_fb) > 0.0;
+        let mask = cb_masks[q];
+        let mut d_os_tap = [0.0_f32; 4];
+        for (k, dst_d) in d_os_tap.iter_mut().enumerate() {
+            if (mask & (1 << k)) != 0 {
+                *dst_d = d_os;
+            }
+        }
+        cold.transport_quad_meta[q].cb_tap_mask = mask;
+        cold.transport_quad_meta[q].d_os = d_os;
+        cold.transport_quad_meta[q].d_os_tap = d_os_tap;
+        cold.transport_quad_meta[q].has_wet_or_series_out = has_wet_or_series;
+
+        cold.transport_quad_eff[q].cb_tap_mask = mask;
+        cold.transport_quad_eff[q].d_os = d_os;
+        cold.transport_quad_eff[q].d_os_tap = d_os_tap;
+        cold.transport_quad_eff[q].has_wet_or_series_out = has_wet_or_series;
+    }
 }
 
 pub(super) fn populate_crossbar_and_core_quads<B: GraphBackend>(

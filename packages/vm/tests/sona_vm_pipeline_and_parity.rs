@@ -9,6 +9,7 @@ mod sona_vm_pipeline_and_parity {
     pub(crate) mod m10b_contracts;
     pub(crate) mod m16_contracts;
     pub(crate) mod m9_contracts;
+    pub(crate) mod op_t_v4_contracts;
     pub(crate) mod v4_contracts;
 }
 
@@ -17,8 +18,8 @@ use dnam_vm::graph::ConvolverHighSrMode;
 use dnam_vm::math::{detect_best_backend, saturation_flags};
 use dnam_vm::{
     BackendKind, DefaultMathBackend, DynamicSonaVm, ScalarBackend, SonaVm,
-    TIER_SWITCH_XFADE_SAMPLES, Tier, control_stride_for_rate, detect_cpu_simd_features,
-    strip_dnam_bin_to_tier,
+    TIER_SWITCH_XFADE_SAMPLES, Tier, VmReloadHeadroom, control_stride_for_rate,
+    detect_cpu_simd_features, strip_dnam_bin_to_tier,
 };
 use sona_vm_pipeline_and_parity::helpers::{
     assert_finite_non_silent, build_full_pipeline_ultra_fixture, build_so4_qbuyer_pair,
@@ -307,9 +308,19 @@ fn test_dynamic_and_sona_vm_lifecycle_and_batch_controls() {
         assert_eq!(wasm_fallback.backend_kind(), BackendKind::Scalar);
     }
 
+    let view = dnam_vm::DnamBinView::parse(&ultra).unwrap();
+    let retime_hr =
+        VmReloadHeadroom::for_live_engine().with_transport_headroom(65_536, 65_536, 16_384);
     for &kind in &kinds {
-        let mut dyn_vm =
-            DynamicSonaVm::open_with_backend(&ultra, Tier::Ultra, 48_000.0, kind).unwrap();
+        let mut dyn_vm = DynamicSonaVm::from_view_with_headroom_and_backend(
+            &view,
+            Tier::Ultra,
+            48_000.0,
+            false,
+            kind,
+            retime_hr,
+        )
+        .unwrap();
         assert_eq!(dyn_vm.backend_kind(), kind);
         assert_eq!(dyn_vm.apply_tempo_bpm(135.0), 1);
         dyn_vm.set_control_physical(0, 1_050.0).unwrap();
@@ -449,9 +460,16 @@ fn test_multi_rate_zoh_cases_abcd_os2x_bypass_retime_and_4x_pdc() {
         .unwrap();
     assert_finite_non_silent(&ol, &or, "4x Master oversampling 44.1k");
 
-    // Live retime_sample_rate across 44.1..=384 kHz.
-    let mut vm_live =
-        SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&ultra, Tier::Ultra, 48_000.0).unwrap();
+    // Live retime_sample_rate across 44.1..=384 kHz (with explicit transport headroom for upward retime).
+    let retime_headroom =
+        VmReloadHeadroom::for_live_engine().with_transport_headroom(65_536, 65_536, 16_384);
+    let mut vm_live = SonaVm::<DefaultMathBackend>::open_dnam_bin_with_headroom_owned(
+        &ultra,
+        Tier::Ultra,
+        48_000.0,
+        retime_headroom,
+    )
+    .unwrap();
     for &(rate, exp_mode, exp_os2x) in &rate_cases {
         vm_live.retime_sample_rate(rate).unwrap();
         assert_eq!(vm_live.slab().cold().convolver_fir_ext.mode(), exp_mode);

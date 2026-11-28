@@ -23,19 +23,19 @@ use dnam_kernels::{
 use dnam_vm::{
     ControlBus, ConvolverFirHistorySlices, ConvolverFirWeightSlices, CrossbarFrame,
     DefaultControlBus, DefaultMathBackend, DnamBinView, DynamicSonaVm, ER_SPARSE_RING_CAP,
-    ErSparseRingView, MathBackend, PartitionedSchroederBank, QuadColdMeta, QuadEffectiveTargets,
-    QuadTopRead, SensoryQuadCold, SensoryQuadHot, SonaHotSlab, SonaTelemetrySnapshot, SonaVm,
-    TRANSPORT_MAX_QUADS, Tier, TransportExtRing, TransportModSlots, TransportQuadHotCompact,
-    TransportStageState, TransportTopOfFrameResult, VmError, bind_dnam_bin_prevalidated,
-    reload_slab_from_dnam_bin_in_place, sona_graph_convolver_chunk_default,
-    sona_graph_dispatch_transport_3khz_default, sona_graph_er_sparse_onsets_default,
-    sona_graph_eval_core_quads_default, sona_graph_op_n_pre_step_default,
-    sona_graph_sensory_step_default, sona_graph_t1_plus_step_default,
-    sona_graph_transport_end_default, sona_graph_transport_top_default,
-    sona_vm_clear_saturation_flags_default, sona_vm_process_block_default,
-    sona_vm_process_tick16_default, sona_vm_set_live_analog_drift_enabled_default,
-    sona_vm_step_control_tick_default, sona_vm_step_frame_default, step_control_frame_default,
-    step_control_tick_3khz_default,
+    ErSparseRingView, MathBackend, PartitionedSchroederBank, QuadColdMeta, QuadColdRuntime,
+    QuadCtrlRoute, QuadEffectiveTargets, QuadTopRead, RenderMode, SensoryQuadCold, SensoryQuadHot,
+    SonaHotSlab, SonaTelemetrySnapshot, SonaVm, TRANSPORT_MAX_QUADS, Tier, TransportExtRing,
+    TransportModSlots, TransportQuadHotCompact, TransportStageState, TransportTopOfFrameResult,
+    VmError, bind_dnam_bin_prevalidated, reload_slab_from_dnam_bin_in_place,
+    sona_graph_convolver_chunk_default, sona_graph_dispatch_transport_3khz_default,
+    sona_graph_er_sparse_onsets_default, sona_graph_eval_core_quads_default,
+    sona_graph_op_n_pre_step_default, sona_graph_sensory_step_default,
+    sona_graph_t1_plus_step_default, sona_graph_transport_end_default,
+    sona_graph_transport_top_default, sona_vm_clear_saturation_flags_default,
+    sona_vm_process_block_default, sona_vm_process_tick16_default,
+    sona_vm_set_live_analog_drift_enabled_default, sona_vm_step_control_tick_default,
+    sona_vm_step_frame_default, step_control_frame_default, step_control_tick_3khz_default,
 };
 use realtime_disassembly_audit::objdump_parser::{
     AliasMap, FnDisasm, clean_reloc_target, collect_symbol_aliases, disassemble_rlib_into,
@@ -127,6 +127,12 @@ fn retain_vm_realtime_roots() {
     core::hint::black_box::<fn(&mut DynamicSonaVm, bool) -> Result<(), VmError>>(
         DynamicSonaVm::set_offline_bounce,
     );
+    core::hint::black_box::<fn(&mut DynamicSonaVm, RenderMode) -> Result<(), VmError>>(
+        DynamicSonaVm::set_render_mode,
+    );
+    core::hint::black_box::<
+        fn(&mut SonaVm<'static, DefaultMathBackend>, RenderMode) -> Result<(), VmError>,
+    >(SonaVm::<'static, DefaultMathBackend>::set_render_mode);
     core::hint::black_box::<fn(&mut DynamicSonaVm, f32) -> Result<(), VmError>>(
         DynamicSonaVm::retime_sample_rate,
     );
@@ -226,9 +232,12 @@ fn retain_vm_realtime_roots() {
             &[QuadColdMeta],
             usize,
             &TransportModSlots,
-            &mut [TransportExtRing<'_>],
-            &mut [PartitionedSchroederBank<'_>],
-            &mut [QuadEffectiveTargets],
+            &[QuadCtrlRoute],
+            (
+                &mut [TransportExtRing<'_>],
+                &mut [PartitionedSchroederBank<'_>],
+            ),
+            (&mut [QuadEffectiveTargets], &mut [QuadColdRuntime]),
         ),
     >(sona_graph_dispatch_transport_3khz_default);
     core::hint::black_box::<
@@ -294,6 +303,7 @@ const EXACT_OR_SUBSTR_ROOTS: &[&str] = &[
     "eval_lane_core_mods",
     "switch_tier",
     "retime_sample_rate",
+    "set_render_mode",
     "set_offline_bounce",
     "reset_to_dc_equilibrium",
     "hoist_core_quads_and_readouts",
@@ -309,6 +319,7 @@ const EXACT_OR_SUBSTR_ROOTS: &[&str] = &[
     "DynamicSonaVm>::set_controls_batch",
     "DynamicSonaVm>::apply_tempo_bpm",
     "DynamicSonaVm>::switch_tier",
+    "DynamicSonaVm>::set_render_mode",
     "DynamicSonaVm>::set_offline_bounce",
     "DynamicSonaVm>::retime_sample_rate",
     "DynamicSonaVm>::reset",
@@ -344,6 +355,7 @@ fn is_vm_realtime_root_symbol(sym: &str) -> bool {
         "::set_op_t_write_enable",
         "::switch_tier",
         "::retime_sample_rate",
+        "::set_render_mode",
         "::set_offline_bounce",
         "::reset",
         "::set_live_analog_drift_enabled",
@@ -593,6 +605,7 @@ fn test_vm_release_disassembly_zero_pipeline_stalls_and_nondeterministic_calls()
         "DynamicSonaVm>::set_controls_batch",
         "DynamicSonaVm>::apply_tempo_bpm",
         "DynamicSonaVm>::switch_tier",
+        "DynamicSonaVm>::set_render_mode",
         "DynamicSonaVm>::set_offline_bounce",
         "DynamicSonaVm>::retime_sample_rate",
         "DynamicSonaVm>::reset",

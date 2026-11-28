@@ -7,8 +7,9 @@ mod hydrate;
 mod step;
 
 use dnam_kernels::{
-    QUAD_FLAG_HOST_WRITE_LOCK, TANK_MAX_SIGMA_SAT_F32, TANK_MAX_SIGMA_SAT_FP16,
-    algebraic_unit_rotor_f32, compute_half_alpha_cubic_f32, compute_op_t_pitch_down_g_loop_eff,
+    ETA_SHIMMER_LPF_POLE_48K, QUAD_FLAG_HOST_WRITE_LOCK, TANK_MAX_SIGMA_SAT_F32,
+    TANK_MAX_SIGMA_SAT_FP16, algebraic_unit_rotor_f32, compute_half_alpha_cubic_f32,
+    compute_op_t_pitch_down_g_loop_eff, is_three_phase_barberpole_offsets,
 };
 
 use crate::math::{DC_BLOCKER_5HZ_48K_F32, clamp_finite_f32, f32_to_fp16, fp16_to_f32};
@@ -134,6 +135,59 @@ pub struct QuadHydrateConfig {
     pub dc_blocker_pole_5hz: f32,
 }
 
+/// Cold per-quad mutable `Op-T v4` runtime state retained in [`crate::graph::slab::SonaColdTail`]
+/// so [`TransportQuadHotCompact`] stays fixed at `216 B`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QuadColdRuntime {
+    /// Slewed center delay (`0.25` samples/sample toward `delay_samples * 2^oct + mod_off`).
+    pub d_curr: [f32; 4],
+    /// Per-lane 1-pole LPF state for zero-DC `eta_even` shimmer subtraction.
+    pub eta_lpf_state: [f32; 4],
+    /// Per-lane Q0.32 LFO phase accumulators supporting polyrhythmic `lfo_rate_ratio_fp16[4]`.
+    pub lfo_phase_lanes_q32: [u32; 4],
+    /// Per-lane Q0.32 LFO phase increments (`lfo_inc_base * lfo_rate_ratio[k]`).
+    pub lfo_inc_lanes_q32: [u32; 4],
+}
+
+impl Default for QuadColdRuntime {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            d_curr: [5.0; 4],
+            eta_lpf_state: [0.0; 4],
+            lfo_phase_lanes_q32: [0; 4],
+            lfo_inc_lanes_q32: [0; 4],
+        }
+    }
+}
+
+impl QuadColdRuntime {
+    /// Initializes runtime accumulators and center-delay slew state from `(quad, meta)`.
+    #[inline]
+    pub fn init_from_quad_and_meta(&mut self, quad: &TransportQuadHotCompact, meta: &QuadColdMeta) {
+        self.d_curr = quad.delay_samples;
+        self.eta_lpf_state = [0.0; 4];
+        self.reset_phases(quad);
+        self.lfo_inc_lanes_q32 = quad.compute_lfo_inc_lanes_q32(meta);
+    }
+
+    /// Resets dynamic shimmer/delay/phase state while preserving `d_curr = quad.delay_samples`.
+    #[inline]
+    pub fn reset_preserving_inc(&mut self, quad: &TransportQuadHotCompact) {
+        self.d_curr = quad.delay_samples;
+        self.eta_lpf_state = [0.0; 4];
+        self.reset_phases(quad);
+    }
+
+    /// Resets per-lane LFO phases from `quad.lfo_phase_off_q16`.
+    #[inline]
+    pub fn reset_phases(&mut self, quad: &TransportQuadHotCompact) {
+        for k in 0..4 {
+            self.lfo_phase_lanes_q32[k] = u32::from(quad.lfo_phase_off_q16[k]) << 16;
+        }
+    }
+}
+
 /// Cold immutable ZOH-converted base metadata retained alongside [`TransportQuadHotCompact`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QuadColdMeta {
@@ -152,6 +206,22 @@ pub struct QuadColdMeta {
     pub base_lfo_depths: [f32; 4],
     pub base_input_gains: [f32; 4],
     pub base_allpass_g: [f32; 4],
+    pub base_lfo_rate_ratio: [f32; 4],
+    pub m_series_row: [f32; 3],
+    pub base_m_tap: [f32; 4],
+    pub m_fb_alpha: f32,
+    pub m_fb_cos_beta: f32,
+    pub m_fb_sin_beta: f32,
+    pub am_depth: f32,
+    pub eta_even: f32,
+    pub eta_lpf_pole_zoh: f32,
+    pub alpha_sum_fb: f32,
+    pub freeze_ortho_mix: f32,
+    pub use_bspline_window: bool,
+    pub has_wet_or_series_out: bool,
+    pub cb_tap_mask: u8,
+    pub d_os: f32,
+    pub d_os_tap: [f32; 4],
 }
 
 impl Default for QuadColdMeta {
@@ -173,6 +243,22 @@ impl Default for QuadColdMeta {
             base_lfo_depths: [0.0; 4],
             base_input_gains: [0.0; 4],
             base_allpass_g: [0.0; 4],
+            base_lfo_rate_ratio: [1.0; 4],
+            m_series_row: [0.0; 3],
+            base_m_tap: [1.0; 4],
+            m_fb_alpha: 1.0,
+            m_fb_cos_beta: 1.0,
+            m_fb_sin_beta: 0.0,
+            am_depth: 0.0,
+            eta_even: 0.0,
+            eta_lpf_pole_zoh: ETA_SHIMMER_LPF_POLE_48K,
+            alpha_sum_fb: 0.0,
+            freeze_ortho_mix: 0.0,
+            use_bspline_window: false,
+            has_wet_or_series_out: false,
+            cb_tap_mask: 0,
+            d_os: 0.0,
+            d_os_tap: [0.0; 4],
         }
     }
 }
@@ -202,6 +288,21 @@ pub struct QuadEffectiveTargets {
     pub lfo_depths_eff: [f32; 4],
     pub input_gains_eff: [f32; 4],
     pub allpass_g_eff: [f32; 4],
+    pub ramp_span_scale: f32,
+    pub m_tap_eff: [f32; 4],
+    pub m_fb_alpha: f32,
+    pub m_fb_cos_beta: f32,
+    pub m_fb_sin_beta: f32,
+    pub am_depth: f32,
+    pub eta_even: f32,
+    pub eta_lpf_pole: f32,
+    pub alpha_sum_fb: f32,
+    pub freeze_ortho_mix: f32,
+    pub use_bspline_window: bool,
+    pub has_wet_or_series_out: bool,
+    pub cb_tap_mask: u8,
+    pub d_os: f32,
+    pub d_os_tap: [f32; 4],
 }
 
 impl Default for QuadEffectiveTargets {
@@ -266,28 +367,99 @@ impl QuadEffectiveTargets {
             lfo_depths_eff,
             input_gains_eff: quad.input_gains_fp16.map(fp16_to_f32),
             allpass_g_eff,
+            ramp_span_scale: 1.0,
+            m_tap_eff: meta.base_m_tap,
+            m_fb_alpha: meta.m_fb_alpha,
+            m_fb_cos_beta: meta.m_fb_cos_beta,
+            m_fb_sin_beta: meta.m_fb_sin_beta,
+            am_depth: meta.am_depth,
+            eta_even: meta.eta_even,
+            eta_lpf_pole: meta.eta_lpf_pole_zoh,
+            alpha_sum_fb: meta.alpha_sum_fb,
+            freeze_ortho_mix: meta.freeze_ortho_mix,
+            use_bspline_window: meta.use_bspline_window
+                || is_three_phase_barberpole_offsets(quad.ramp_phase_off_q16),
+            has_wet_or_series_out: meta.has_wet_or_series_out,
+            cb_tap_mask: meta.cb_tap_mask,
+            d_os: meta.d_os,
+            d_os_tap: meta.d_os_tap,
         }
     }
 }
 
-/// Top-of-Frame 4-lane read outputs separating post-Schroeder `v_read` and pre-Schroeder `r_win`.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// Top-of-Frame 4-lane read outputs separating post-Schroeder `v_read`, pre-Schroeder `r_win`,
+/// crossbar-compensated `SO(4)`-scattered `cb_v_read`, and LFO quadrature `(c_lfo, s_lfo)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QuadTopRead {
-    /// Post-window, post-Schroeder 4-lane vector fed to wet taps, crossbar, and loop saturator.
+    /// Post-window, post-Schroeder 4-lane vector fed to wet taps and loop saturator.
     pub v_read: [f32; 4],
     /// Post-window, pre-Schroeder 4-lane vector blended into passive `freeze_mix` writeback.
     pub r_win: [f32; 4],
+    /// Crossbar-compensated `SO(4)`-scattered 4-lane vector read at `tau_eff - d_os_tap`.
+    pub cb_v_read: [f32; 4],
+    /// Current-frame LFO quadrature cosine per lane (`cos(phi_k)`).
+    pub c_lfo: [f32; 4],
+    /// Current-frame LFO quadrature sine per lane (`sin(phi_k)`).
+    pub s_lfo: [f32; 4],
+}
+
+impl Default for QuadTopRead {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            v_read: [0.0; 4],
+            r_win: [0.0; 4],
+            cb_v_read: [0.0; 4],
+            c_lfo: [1.0; 4],
+            s_lfo: [0.0; 4],
+        }
+    }
 }
 
 /// Result emitted by [`TransportQuadHotCompact::step_top_of_frame_read`].
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QuadStepResult {
     /// Post-window, post-Schroeder 4-lane vector fed to [`TransportQuadHotCompact::step_end_of_frame_write`].
     pub v_read: [f32; 4],
     /// Post-window, pre-Schroeder 4-lane vector fed to [`TransportQuadHotCompact::step_end_of_frame_write`].
     pub r_win: [f32; 4],
+    /// Crossbar-compensated `SO(4)`-scattered 4-lane vector read at `tau_eff - d_os_tap`.
+    pub cb_v_read: [f32; 4],
+    /// Current-frame LFO quadrature cosine per lane.
+    pub c_lfo: [f32; 4],
+    /// Current-frame LFO quadrature sine per lane.
+    pub s_lfo: [f32; 4],
     /// Pure-wet stereo quad output `(y_{wet,q,L}, y_{wet,q,R})` after Givens rotation and wet DC.
     pub y_lr: (f32, f32),
+}
+
+impl Default for QuadStepResult {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            v_read: [0.0; 4],
+            r_win: [0.0; 4],
+            cb_v_read: [0.0; 4],
+            c_lfo: [1.0; 4],
+            s_lfo: [0.0; 4],
+            y_lr: (0.0, 0.0),
+        }
+    }
+}
+
+impl QuadStepResult {
+    /// Extracts the [`QuadTopRead`] payload carried into End-of-Frame writeback.
+    #[inline(always)]
+    #[must_use]
+    pub const fn as_top_read(&self) -> QuadTopRead {
+        QuadTopRead {
+            v_read: self.v_read,
+            r_win: self.r_win,
+            cb_v_read: self.cb_v_read,
+            c_lfo: self.c_lfo,
+            s_lfo: self.s_lfo,
+        }
+    }
 }
 
 /// Borrowed mutable delay ring backing passed into [`TransportQuadHotCompact`] step calls.
@@ -325,12 +497,44 @@ impl TransportQuadHotCompact {
         }
     }
 
+    /// Computes per-lane Q0.32 LFO increments from `self.lfo_inc_q32` and `meta.base_lfo_rate_ratio`.
+    #[inline]
+    #[must_use]
+    pub fn compute_lfo_inc_lanes_q32(&self, meta: &QuadColdMeta) -> [u32; 4] {
+        let base_f64 = f64::from(self.lfo_inc_q32);
+        let mut out = [0_u32; 4];
+        for (dst, &ratio) in out.iter_mut().zip(meta.base_lfo_rate_ratio.iter()) {
+            let scaled = (base_f64 * f64::from(ratio)).clamp(0.0, f64::from(u32::MAX));
+            *dst = crate::math::round_f64(scaled) as u32;
+        }
+        out
+    }
+
     /// Returns `true` when full freeze hold is engaged via `HOST_WRITE_LOCK` (bit 2) or
     /// `mu_freeze >= 1.0 - 1.0e-6`.
     #[inline(always)]
     #[must_use]
     pub fn is_full_hold(&self, mu_freeze: f32) -> bool {
         (self.flags & QUAD_FLAG_HOST_WRITE_LOCK) != 0 || mu_freeze >= FULL_HOLD_MU_THRESHOLD
+    }
+
+    /// Returns `true` when zero-ULP write-skip hold (`we_hold_off` + frozen ring) applies
+    /// (`HOST_WRITE_LOCK` set, or `mu_freeze >= 1.0 - 1e-6` with `freeze_ortho_mix == 0.0`).
+    #[inline(always)]
+    #[must_use]
+    pub fn is_zero_ulp_hold(&self, eff: &QuadEffectiveTargets) -> bool {
+        (self.flags & QUAD_FLAG_HOST_WRITE_LOCK) != 0
+            || (eff.mu_freeze >= FULL_HOLD_MU_THRESHOLD && eff.freeze_ortho_mix <= 0.0)
+    }
+
+    /// Returns `true` when passive unitary `H_4(1)` hold recirculation applies
+    /// (`HOST_WRITE_LOCK` cleared, `mu_freeze >= 1.0 - 1e-6`, and `freeze_ortho_mix > 0.0`).
+    #[inline(always)]
+    #[must_use]
+    pub fn is_unitary_freeze(&self, eff: &QuadEffectiveTargets) -> bool {
+        (self.flags & QUAD_FLAG_HOST_WRITE_LOCK) == 0
+            && eff.mu_freeze >= FULL_HOLD_MU_THRESHOLD
+            && eff.freeze_ortho_mix > 0.0
     }
 
     /// Sets or clears bit 2 (`HOST_WRITE_LOCK`), clearing hold offsets when leaving full hold.
@@ -392,20 +596,22 @@ mod tests {
         assert!(q0.is_full_hold(1.0 - 5.0e-7));
 
         let mut inline_ring = [[0_u16; 4]; TRANSPORT_INLINE_QUAD0_CAP];
+        let mut rt = QuadColdRuntime::default();
+        rt.init_from_quad_and_meta(&q0, &meta);
         for _ in 0..8 {
             let r = q0.step_top_of_frame_read::<DefaultMathBackend>(
                 QuadRingMut::Inline(&mut inline_ring),
                 None,
                 &eff_mid,
+                &mut rt,
             );
             q0.step_end_of_frame_write::<DefaultMathBackend>(
                 QuadRingMut::Inline(&mut inline_ring),
                 &eff_mid,
-                QuadTopRead {
-                    v_read: r.v_read,
-                    r_win: r.r_win,
-                },
+                r.as_top_read(),
                 (0.25, -0.25),
+                (0.0, 0.0),
+                &mut rt,
             );
         }
 
@@ -417,15 +623,15 @@ mod tests {
             QuadRingMut::Inline(&mut inline_ring),
             None,
             &eff_mid,
+            &mut rt,
         );
         assert!(!q0.step_end_of_frame_write::<DefaultMathBackend>(
             QuadRingMut::Inline(&mut inline_ring),
             &eff_mid,
-            QuadTopRead {
-                v_read: held.v_read,
-                r_win: held.r_win,
-            },
+            held.as_top_read(),
             (0.1, 0.1),
+            (0.0, 0.0),
+            &mut rt,
         ));
         assert_eq!((q0.write_ptr, inline_ring), (wr_frozen, ring_snap));
         assert!(q0.we_hold_off[0] > 0);
@@ -457,6 +663,8 @@ mod tests {
             &eff_unheld,
             QuadTopRead::default(),
             (100_000.0, 0.0),
+            (0.0, 0.0),
+            &mut rt,
         ));
     }
 }

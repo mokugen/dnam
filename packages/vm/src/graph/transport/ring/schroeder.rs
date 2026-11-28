@@ -16,22 +16,22 @@ use crate::math::{
 };
 use crate::types::{ColdBuf, VmError};
 
-/// Maximum reference `48 kHz` Schroeder delay length (`255`) scaled up to `384 kHz` (`16,384`).
-pub const TRANSPORT_SCHROEDER_MAX_DELAY: usize = 16_384;
+/// Maximum reference `48 kHz` Schroeder delay length (`255`) scaled up to `<= 192 kHz` (`4,096`).
+pub const TRANSPORT_SCHROEDER_MAX_DELAY: usize = 4_096;
 
 /// Maximum absolute Schroeder all-pass coefficient magnitude (`0.75`).
 pub const TRANSPORT_ALLPASS_G_MAX: f32 = 0.75;
 
-/// Computes rate-scaled Schroeder delays, clamped gains, per-lane power-of-two capacity, and
-/// total `f32` element count (`4 * cap_per_lane`, `0` when `allpass_delays == [0; 4]`) for
-/// [`PartitionedSchroederBank`].
+/// Computes rate-scaled Schroeder delays (capped at `<= 192 kHz` `4x` scale per `op_t_transport.md`),
+/// clamped gains, per-lane power-of-two capacity, and total `f32` element count (`4 * cap_per_lane`,
+/// `0` when `allpass_delays == [0; 4]`) for [`PartitionedSchroederBank`].
 #[inline]
 pub fn compute_schroeder_requirements(
     quad: &TransportQuadWire,
     rho_vm: f64,
 ) -> ([usize; 4], [f32; 4], usize, usize) {
     let scale = if rho_vm.is_finite() && rho_vm > 0.0 {
-        rcp_nr6_f64(rho_vm)
+        rcp_nr6_f64(rho_vm).min(4.0)
     } else {
         1.0
     };
@@ -245,6 +245,13 @@ impl<'a> PartitionedSchroederBank<'a> {
         Ok(())
     }
 
+    /// Returns `true` when at least one Schroeder lane has a nonzero all-pass delay backed by storage.
+    #[inline(always)]
+    #[must_use]
+    pub fn has_active_delays(&self) -> bool {
+        self.cap_per_lane > 0 && self.buf.len() >= self.cap_per_lane * 4 && self.delays != [0; 4]
+    }
+
     /// Zeroes Schroeder all-pass ring state and resets `write_pos = 0`.
     #[inline]
     pub fn reset(&mut self) {
@@ -266,8 +273,7 @@ impl<'a> PartitionedSchroederBank<'a> {
     ) -> B::Vec4 {
         let x_clean = x.scrub_recursive_state();
         let x1 = apply_so4_even_vec4(x_clean, cos_scat, sin_scat);
-        if self.cap_per_lane == 0 || self.buf.len() < self.cap_per_lane * 4 || self.delays == [0; 4]
-        {
+        if !self.has_active_delays() {
             return apply_so4_odd_vec4(x1, cos_scat, sin_scat);
         }
         let cap = self.cap_per_lane;
@@ -327,8 +333,7 @@ impl<'a> PartitionedSchroederBank<'a> {
         sin_scat: f32,
     ) -> [B::Vec4; 4] {
         let x_clean = x.map(SimdVec4::scrub_recursive_state);
-        if self.cap_per_lane == 0 || self.buf.len() < self.cap_per_lane * 4 || self.delays == [0; 4]
-        {
+        if !self.has_active_delays() {
             let x1 = apply_so4_even_chunk4(x_clean, cos_scat, sin_scat);
             return apply_so4_odd_chunk4(x1, cos_scat, sin_scat);
         }

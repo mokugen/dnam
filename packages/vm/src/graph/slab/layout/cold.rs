@@ -25,7 +25,8 @@ use crate::graph::oversample::{CoreOversamplerMasterCold, RenderMode};
 use crate::graph::sensory::{SensoryParamsHot, SensoryQuadCold};
 use crate::graph::transport::ring::{PartitionedSchroederBank, TransportExtRing};
 use crate::graph::transport::{
-    QuadColdMeta, QuadEffectiveTargets, TRANSPORT_MAX_QUADS, TransportQuadHotCompact,
+    QuadColdMeta, QuadColdRuntime, QuadEffectiveTargets, TRANSPORT_MAX_QUADS,
+    TransportQuadHotCompact,
 };
 use crate::graph::zoh::ZohRateContext;
 use crate::math::{DefaultMathBackend, ScalarBackend, f32_to_fp16};
@@ -93,6 +94,7 @@ pub struct SonaColdTail<'a, B: GraphBackend> {
     pub convolver_fir_ext: ConvolverHighSrFirExt<'a>,
     pub transport_quad_meta: [QuadColdMeta; TRANSPORT_MAX_QUADS],
     pub transport_quad_eff: [QuadEffectiveTargets; TRANSPORT_MAX_QUADS],
+    pub transport_quad_runtime: [QuadColdRuntime; TRANSPORT_MAX_QUADS],
     pub transport_ext: [TransportExtRing<'a>; TRANSPORT_MAX_QUADS],
     pub transport_schroeder: [PartitionedSchroederBank<'a>; TRANSPORT_MAX_QUADS],
     pub master_os: CoreOversamplerMasterCold,
@@ -130,6 +132,7 @@ pub struct SonaColdTail<'a, B: GraphBackend> {
     pub zoh: ZohRateContext,
     pub latched_stage_params: [f32; 32],
     pub latched_z_stage: [f32; 8],
+    pub latched_op_t_q: [f32; 16],
     pub lane_g_scale: [f32; MAX_TOTAL_SONA_LANES],
     pub lane_k_delta: [f32; MAX_TOTAL_SONA_LANES],
     pub lane_wf_delta: [f32; MAX_TOTAL_SONA_LANES],
@@ -176,6 +179,7 @@ impl<B: GraphBackend> SonaColdTail<'_, B> {
             convolver_fir_ext: ConvolverHighSrFirExt::empty(),
             transport_quad_meta: [QuadColdMeta::default(); TRANSPORT_MAX_QUADS],
             transport_quad_eff: [QuadEffectiveTargets::default(); TRANSPORT_MAX_QUADS],
+            transport_quad_runtime: [QuadColdRuntime::default(); TRANSPORT_MAX_QUADS],
             transport_ext: [
                 TransportExtRing::none(),
                 TransportExtRing::none(),
@@ -223,6 +227,7 @@ impl<B: GraphBackend> SonaColdTail<'_, B> {
             zoh: ZohRateContext::default(),
             latched_stage_params: [0.0; 32],
             latched_z_stage: [0.0; 8],
+            latched_op_t_q: [0.0; 16],
             lane_g_scale: [1.0; MAX_TOTAL_SONA_LANES],
             lane_k_delta: [0.0; MAX_TOTAL_SONA_LANES],
             lane_wf_delta: [0.0; MAX_TOTAL_SONA_LANES],
@@ -281,6 +286,7 @@ impl<B: GraphBackend> SonaColdTail<'_, B> {
         self.kautz_slew = KautzColdSlewState::default();
         self.transport_quad_meta = [QuadColdMeta::default(); TRANSPORT_MAX_QUADS];
         self.transport_quad_eff = [QuadEffectiveTargets::default(); TRANSPORT_MAX_QUADS];
+        self.transport_quad_runtime = [QuadColdRuntime::default(); TRANSPORT_MAX_QUADS];
         self.master_os.reset();
         self.wire_crossbar = CrossbarWire::new_zeroed();
         self.wire_er_lite = ErSparseBank8Wire::new_zeroed();
@@ -316,6 +322,7 @@ impl<B: GraphBackend> SonaColdTail<'_, B> {
         self.zoh = ZohRateContext::default();
         self.latched_stage_params = [0.0; 32];
         self.latched_z_stage = [0.0; 8];
+        self.latched_op_t_q = [0.0; 16];
         self.lane_g_scale = [1.0; MAX_TOTAL_SONA_LANES];
         self.lane_k_delta = [0.0; MAX_TOTAL_SONA_LANES];
         self.lane_wf_delta = [0.0; MAX_TOTAL_SONA_LANES];

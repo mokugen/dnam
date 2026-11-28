@@ -55,9 +55,9 @@ pub use slab::{VmReloadHeadroom, check_reload_slab_capacity, reload_slab_from_dn
 #[cfg(feature = "alloc")]
 pub use transport::ExtRingAllocSpec;
 pub use transport::{
-    PartitionedSchroederBank, QuadColdMeta, QuadEffectiveTargets, QuadHydrateConfig, QuadRingMut,
-    QuadStepResult, QuadTopRead, TRANSPORT_ALLPASS_G_MAX, TRANSPORT_INLINE_QUAD0_CAP,
-    TRANSPORT_MAX_EXT_CAP, TRANSPORT_MAX_QUADS, TRANSPORT_MIN_EXT_CAP,
+    PartitionedSchroederBank, QuadColdMeta, QuadColdRuntime, QuadCtrlRoute, QuadEffectiveTargets,
+    QuadHydrateConfig, QuadRingMut, QuadStepResult, QuadTopRead, TRANSPORT_ALLPASS_G_MAX,
+    TRANSPORT_INLINE_QUAD0_CAP, TRANSPORT_MAX_EXT_CAP, TRANSPORT_MAX_QUADS, TRANSPORT_MIN_EXT_CAP,
     TRANSPORT_SCHROEDER_MAX_DELAY, TransportColdStorageSummary, TransportExtRing,
     TransportExtStorage, TransportModSlots, TransportQuadHotCompact, TransportStageState,
     TransportTopOfFrameResult, apply_transport_mod_slots, compute_quad_ext_requirements,
@@ -383,11 +383,14 @@ pub fn sona_graph_dispatch_transport_3khz_default(
     metas: &[QuadColdMeta],
     p_q: usize,
     slots: &TransportModSlots,
-    ext_rings: &mut [TransportExtRing<'_>],
-    schroeders: &mut [PartitionedSchroederBank<'_>],
-    effective: &mut [QuadEffectiveTargets],
+    routes: &[QuadCtrlRoute],
+    rings: (
+        &mut [TransportExtRing<'_>],
+        &mut [PartitionedSchroederBank<'_>],
+    ),
+    targets: (&mut [QuadEffectiveTargets], &mut [QuadColdRuntime]),
 ) {
-    tick_transport_3khz(quads, metas, p_q, slots, ext_rings, schroeders, effective);
+    tick_transport_3khz(quads, metas, p_q, slots, routes, rings, targets);
 }
 
 /// Concrete `DefaultMathBackend` audit entry point stepping `T1+` octave-band tracker.
@@ -511,18 +514,21 @@ mod tests {
         let metas = [QuadColdMeta::default()];
         let mut inline_q0_ring = [[0_u16; 4]; TRANSPORT_INLINE_QUAD0_CAP];
         let mut effective = [QuadEffectiveTargets::default()];
+        let mut runtimes = [QuadColdRuntime::default()];
         let slots = TransportModSlots::default();
         sona_graph_dispatch_transport_3khz_default(
             &mut quads,
             &metas,
             1,
             &slots,
-            &mut [],
-            &mut [],
-            &mut effective,
+            &[],
+            (&mut [], &mut []),
+            (&mut effective, &mut runtimes),
         );
         let mut state = TransportStageState {
             quads: &mut quads,
+            metas: &metas,
+            runtimes: &mut runtimes,
             p_q: 1,
             inline_q0_ring: &mut inline_q0_ring,
             ext_rings: &mut [],

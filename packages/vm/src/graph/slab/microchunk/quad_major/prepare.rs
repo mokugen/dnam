@@ -117,7 +117,7 @@ fn eval_op_t_tap_frame(
         let mut al = 0.0_f32;
         let mut ar = 0.0_f32;
         for idx in 0..opt_lines {
-            let v = reads[idx >> 2].v_read[idx & 3];
+            let v = reads[idx >> 2].cb_v_read[idx & 3];
             al += v * opt_l[idx];
             ar += v * opt_r[idx];
         }

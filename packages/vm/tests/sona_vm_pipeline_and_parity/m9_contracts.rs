@@ -18,6 +18,7 @@ use dnam_vm::graph::oversample::RenderMode;
 use dnam_vm::math::{TANK_DC_BLOCKER_48K_F32, f32_to_fp16};
 use dnam_vm::{
     DefaultMathBackend, DynamicSonaVm, SonaVm, TIER_SWITCH_XFADE_SAMPLES, Tier, VmError,
+    VmReloadHeadroom,
 };
 
 use super::helpers::{
@@ -105,7 +106,11 @@ fn test_retime_384k_and_failure_atomic_offline_bounce_192k() {
     let (in_l, in_r) = stereo_test_signal(64, 11);
     let (mut ol, mut or) = ([0.0_f32; 64], [0.0_f32; 64]);
 
-    let mut dyn_vm = DynamicSonaVm::open_dnam_bin(&ultra, Tier::Ultra, 48_000.0).unwrap();
+    let retime_headroom =
+        VmReloadHeadroom::for_live_engine().with_transport_headroom(65_536, 65_536, 16_384);
+    let mut dyn_vm =
+        DynamicSonaVm::open_dnam_bin_with_headroom(&ultra, Tier::Ultra, 48_000.0, retime_headroom)
+            .unwrap();
     dyn_vm.retime_sample_rate(384_000.0).unwrap();
     assert!(!dyn_vm.telemetry().os2x_active);
     dyn_vm
@@ -113,9 +118,23 @@ fn test_retime_384k_and_failure_atomic_offline_bounce_192k() {
         .unwrap();
     assert_finite_non_silent(&ol, &or, "DynamicSonaVm retime 384k");
 
-    let mut owned_vm =
-        SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&ultra, Tier::Ultra, 48_000.0).unwrap();
+    let mut owned_vm = SonaVm::<DefaultMathBackend>::open_dnam_bin_with_headroom_owned(
+        &ultra,
+        Tier::Ultra,
+        48_000.0,
+        retime_headroom,
+    )
+    .unwrap();
     owned_vm.retime_sample_rate(384_000.0).unwrap();
+
+    // Without headroom, 48 kHz hydration sizes perimeter rings strictly at 1x f_host and rejects
+    // upward 384 kHz retime cleanly with InsufficientBackingCapacity.
+    let mut vm_1x =
+        SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&ultra, Tier::Ultra, 48_000.0).unwrap();
+    assert_eq!(
+        vm_1x.retime_sample_rate(384_000.0).unwrap_err(),
+        VmError::InsufficientBackingCapacity
+    );
     assert_eq!(
         owned_vm.slab().cold().convolver_fir_ext.mode(),
         ConvolverHighSrMode::CatmullRomFallback
@@ -221,8 +240,15 @@ fn test_unconditional_opp_and_phasor_stepping_across_tier_switch() {
 fn test_opt_micro_ramp_4frame_latch_and_dirty_lfo_drift_invariance() {
     // 44.1 kHz has ctrl_stride = 15 so micro-ramp ticks (4, 8, 12) decouple from 3 kHz boundary (15).
     let ultra = build_full_pipeline_ultra_fixture();
-    let mut vm =
-        SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&ultra, Tier::Ultra, 44_100.0).unwrap();
+    let headroom =
+        VmReloadHeadroom::for_live_engine().with_transport_headroom(65_536, 65_536, 16_384);
+    let mut vm = SonaVm::<DefaultMathBackend>::open_dnam_bin_with_headroom_owned(
+        &ultra,
+        Tier::Ultra,
+        44_100.0,
+        headroom,
+    )
+    .unwrap();
     let (in_l, in_r) = stereo_test_signal(32, 14);
 
     // Trigger slew on tank_psi + change on slot 13 (op_t_g_loop_delta via ctrl 1) right before boundary.
@@ -801,8 +827,15 @@ fn test_wdw_partition_4x_bounce_dirac_pdc_and_sinusoid_parity() {
     }
     assert!(max_core > 1.0e-2 && max_wet > 1.0e-2);
 
+    // Core-only mode switching preserves perimeter wet tails while vm.reset() clears all state.
     vm.set_offline_bounce(false).unwrap();
     vm.set_offline_bounce(true).unwrap();
+    let (sw_l, sw_r) = vm.step_frame(0.0, 0.0).unwrap();
+    let (sw_core, sw_wet) = vm.last_wdw_partition();
+    assert!(((sw_core[0] + sw_wet[0]) - sw_l).abs() < 1.0e-5);
+    assert!(((sw_core[1] + sw_wet[1]) - sw_r).abs() < 1.0e-5);
+    assert!(sw_wet[0].abs() + sw_wet[1].abs() > 0.0);
+    vm.reset();
     assert_eq!(vm.step_frame(0.0, 0.0).unwrap(), (0.0, 0.0));
     assert_eq!(vm.last_wdw_partition(), ([0.0; 2], [0.0; 2]));
 

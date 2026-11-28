@@ -253,6 +253,8 @@ Multi-band compression, gating, ducking, and sidechain keying are learned direct
 
 On every VM frame at $f_{s,\mathrm{vm}} = f_{s,\mathrm{host}}$, the Top-of-Frame Crossbar executes sequentially before `CoreOversampler` and the 4-block CoreQuad stack. First SensoryQuad v4 steps on `(x_L, x_R)` to compute `e[0..4]`, `g_vca`, and `block_vca_gain[0..4]`; next Op-T reads causal crossbar taps $v_{\mathrm{read}}$ serialized with $\tau_{\mathrm{eff}} \ge 42.0$ at $\tau_{\mathrm{ring,cb}} = \tau_{\mathrm{eff}} - D_{\mathrm{os}} \ge 5.0$ VM frames (`s0 = g_vca * x + op_t_gain * sum_line(opt_to_lr * v_read)`), while self-feedback keeps $\tau_{\min} = 5.0$.
 
+Crossbar tap vector `cb_v_read` applies memoryless `SO(4)` scattering `Q(theta_eff)` ahead of the stateful per-quad Schroeder all-pass ring, preserving identical crossbar dispersion across pure-crossbar, mixed feedback/wet/freeze, and 384 kHz configurations.
+
 Immediately after that crossbar addition at $f_{s,\mathrm{vm}}$, Op-N[Pre] v4 steps `quantize -> ZOH` on `(s0_L, s0_R)` into core input `u_1x` ahead of `CoreOversampler`, while native Op-P v4 steps directly at $f_{s,\mathrm{core}}$ on oversampled `(u_c,L, u_c,R)` with `op_p_to_core` and `phasor_to_core` decoupled from Op-T `wet_scale`.
 
 Cold initialization sets the Op-P T1+ tracker to `prev_w1_re = 1.0`, `prev_w1_im = 0.0`, `sheet = +1`, `sheet2 = +1`, `prev_valid = false`, and `(prev_re, prev_im) = (1.0, 0.0)`, with SensoryQuad, `g_trk` LPF, 5 Hz DC blocker, and H1 states zeroed. At control ticks, slot 29 `op_p_phasor_rate_oct` scales each phasor:

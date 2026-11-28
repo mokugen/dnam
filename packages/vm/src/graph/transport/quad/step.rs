@@ -5,9 +5,9 @@
 use dnam_kernels::{
     OpTFeedbackParams, OpTFeedbackState, Q32_INV_2POW32_F32, apply_so4_even_chunk4,
     apply_so4_even_vec4, apply_so4_odd_chunk4, apply_so4_odd_vec4, blend_catmull_rom_modulated_f32,
-    compute_op_t_mu_win_f32, eval_op_t_diagonal_window_vec4, q32_smooth_sin_f32,
-    scrub_and_flush_f32_bits, step_op_t_feedback_vec4, step_op_t_wet_dc_stereo_f32,
-    step_we_hold_lag, step_we_hold_lag_u16,
+    compute_freeze_r_hold_vec4, compute_op_t_mu_win_f32, eval_op_t_bspline_window_vec4,
+    eval_op_t_diagonal_window_vec4, eval_q32_quadrature_f32, scrub_and_flush_f32_bits,
+    step_op_t_feedback_vec4, step_op_t_wet_dc_stereo_f32, step_we_hold_lag, step_we_hold_lag_u16,
 };
 
 use crate::math::{MathBackend, SimdVec4, clamp_finite_f32, const_abs_f32, floor_f32, fp16_to_f32};
@@ -17,7 +17,8 @@ use super::super::ring::{
     TRANSPORT_MIN_EXT_CAP, f32_to_fp16_rtz_with_sat,
 };
 use super::{
-    QuadEffectiveTargets, QuadRingMut, QuadStepResult, QuadTopRead, TransportQuadHotCompact,
+    QuadColdRuntime, QuadEffectiveTargets, QuadRingMut, QuadStepResult, QuadTopRead,
+    TransportQuadHotCompact,
 };
 
 impl QuadRingMut<'_, '_> {
@@ -84,8 +85,11 @@ impl QuadRingMut<'_, '_> {
 struct ActiveReadConst<V: SimdVec4> {
     tapered_spans: [f32; 4],
     max_tau: f32,
+    mod_off: f32,
     mu_win_vec: V,
     cap: usize,
+    need_dual: bool,
+    sub_d_os_in_v_read: bool,
 }
 
 impl<V: SimdVec4> ActiveReadConst<V> {
@@ -96,7 +100,8 @@ impl<V: SimdVec4> ActiveReadConst<V> {
         eff: &QuadEffectiveTargets,
     ) -> Self {
         let taper = clamp_finite_f32(1.0 - eff.mu_freeze, 0.0, 1.0, 1.0);
-        let tapered_spans = spans_samples.map(|s| s * taper);
+        let span_scale = clamp_finite_f32(eff.ramp_span_scale, 0.0, 4.0, 1.0);
+        let tapered_spans = spans_samples.map(|s| s * span_scale * taper);
         let modulated = eff.lfo_depths_eff.iter().any(|&d| d > 0.0)
             || tapered_spans.iter().any(|&s| s > 0.0)
             || const_abs_f32(eff.delay_scale_oct) > 1.0e-6
@@ -108,13 +113,43 @@ impl<V: SimdVec4> ActiveReadConst<V> {
             compute_op_t_mu_win_f32(eff.window_depth_eff, tapered_spans[2], eff.ramp_rate_hz_eff),
             compute_op_t_mu_win_f32(eff.window_depth_eff, tapered_spans[3], eff.ramp_rate_hz_eff),
         ];
+        let has_cb = eff.cb_tap_mask != 0 && eff.d_os > 0.0;
+        let has_fb_or_wet =
+            eff.has_wet_or_series_out || const_abs_f32(eff.g_loop_eff) > 0.0 || eff.mu_freeze > 0.0;
+        let need_dual = has_cb && has_fb_or_wet;
+        let sub_d_os_in_v_read = has_cb && !need_dual;
         Self {
             tapered_spans,
             max_tau,
+            mod_off: eff.tank_delay_mod_48k * eff.scale_inv_rho_vm,
             mu_win_vec: V::load(&mu_win),
             cap,
+            need_dual,
+            sub_d_os_in_v_read,
         }
     }
+}
+
+#[inline(always)]
+fn eval_lfo_quadrature_4(phases_q32: &[u32; 4]) -> ([f32; 4], [f32; 4]) {
+    let (mut c, mut s) = ([1.0_f32; 4], [0.0_f32; 4]);
+    for k in 0..4 {
+        let (ck, sk) = eval_q32_quadrature_f32(phases_q32[k]);
+        c[k] = ck;
+        s[k] = sk;
+    }
+    (c, s)
+}
+
+#[inline(always)]
+fn apply_so4_stateless_vec4<V: SimdVec4 + dnam_kernels::KernelVec4>(
+    x: V,
+    cos_scat: f32,
+    sin_scat: f32,
+) -> V {
+    let x_clean = x.scrub_recursive_state();
+    let x1 = apply_so4_even_vec4(x_clean, cos_scat, sin_scat);
+    apply_so4_odd_vec4(x1, cos_scat, sin_scat)
 }
 
 impl TransportQuadHotCompact {
@@ -134,30 +169,63 @@ impl TransportQuadHotCompact {
     }
 
     #[inline(always)]
-    fn read_active_r_win_with_const<B: MathBackend>(
+    fn read_active_r_win_pair<B: MathBackend>(
         &mut self,
         ring: &QuadRingMut<'_, '_>,
         wr: u32,
         eff: &QuadEffectiveTargets,
         c: &ActiveReadConst<B::Vec4>,
-    ) -> B::Vec4 {
-        let (lfo_base, ramp_base) = (self.lfo_phase_q32, self.ramp_phase_q32);
-        self.lfo_phase_q32 = lfo_base.wrapping_add(self.lfo_inc_q32);
-        self.ramp_phase_q32 = ramp_base.wrapping_add_signed(self.ramp_inc_q32);
+        runtime: &mut QuadColdRuntime,
+        advance_phases: bool,
+    ) -> (B::Vec4, Option<B::Vec4>, [f32; 4], [f32; 4]) {
+        let ramp_base = self.ramp_phase_q32;
+        if advance_phases {
+            self.lfo_phase_q32 = self.lfo_phase_q32.wrapping_add(self.lfo_inc_q32);
+            self.ramp_phase_q32 = ramp_base.wrapping_add_signed(self.ramp_inc_q32);
+        }
 
-        let mod_off = eff.tank_delay_mod_48k * eff.scale_inv_rho_vm;
-        let (mut r_raw, mut ramp_phs) = ([0.0_f32; 4], [0_u32; 4]);
+        let (mut r_raw, mut cb_raw, mut ramp_phs) = ([0.0_f32; 4], [0.0_f32; 4], [0_u32; 4]);
+        let (mut c_lfo, mut s_lfo) = ([1.0_f32; 4], [0.0_f32; 4]);
         for k in 0..4 {
-            let lfo_ph = lfo_base.wrapping_add(u32::from(self.lfo_phase_off_q16[k]) << 16);
+            let lfo_ph = runtime.lfo_phase_lanes_q32[k];
+            if advance_phases {
+                runtime.lfo_phase_lanes_q32[k] = lfo_ph.wrapping_add(runtime.lfo_inc_lanes_q32[k]);
+            }
+            let (ck, sk) = eval_q32_quadrature_f32(lfo_ph);
+            c_lfo[k] = ck;
+            s_lfo[k] = sk;
+
             let ramp_ph = ramp_base.wrapping_add(u32::from(self.ramp_phase_off_q16[k]) << 16);
             ramp_phs[k] = ramp_ph;
             let phi_ramp = (ramp_ph as f32) * Q32_INV_2POW32_F32;
-            let tau_raw = self.delay_samples[k] * eff.delay_scale_pow2
-                + eff.lfo_depths_eff[k] * q32_smooth_sin_f32(lfo_ph)
-                + c.tapered_spans[k] * (phi_ramp - 0.5)
-                + mod_off;
-            let tau = clamp_finite_f32(tau_raw, 5.0, c.max_tau, 5.0);
-            let d_floor = floor_f32(tau);
+
+            let target_d = clamp_finite_f32(
+                self.delay_samples[k] * eff.delay_scale_pow2 + c.mod_off,
+                5.0,
+                c.max_tau,
+                5.0,
+            );
+            let cur_d = if runtime.d_curr[k].is_finite() {
+                runtime.d_curr[k]
+            } else {
+                target_d
+            };
+            let next_d = clamp_finite_f32(
+                cur_d + (target_d - cur_d).clamp(-0.25, 0.25),
+                5.0,
+                c.max_tau,
+                5.0,
+            );
+            runtime.d_curr[k] = next_d;
+
+            let tau_eff =
+                next_d + eff.lfo_depths_eff[k] * sk + c.tapered_spans[k] * (phi_ramp - 0.5);
+            let tau_primary = if c.sub_d_os_in_v_read {
+                clamp_finite_f32(tau_eff - eff.d_os_tap[k], 5.0, c.max_tau, 5.0)
+            } else {
+                clamp_finite_f32(tau_eff, 5.0, c.max_tau, 5.0)
+            };
+            let d_floor = floor_f32(tau_primary);
             let d_int = (d_floor as usize).clamp(5, c.cap - 2);
             let taps = ring.read_catmull_rom_4::<B>(wr, d_int, k);
             r_raw[k] = blend_catmull_rom_modulated_f32(
@@ -165,76 +233,125 @@ impl TransportQuadHotCompact {
                 taps[1],
                 taps[2],
                 taps[3],
-                (tau - d_floor).clamp(0.0, 1.0),
+                (tau_primary - d_floor).clamp(0.0, 1.0),
                 eff.half_alpha_cubic,
             );
+
+            if c.need_dual {
+                let tau_cb = clamp_finite_f32(tau_eff - eff.d_os_tap[k], 5.0, c.max_tau, 5.0);
+                let cb_floor = floor_f32(tau_cb);
+                let cb_int = (cb_floor as usize).clamp(5, c.cap - 2);
+                let cb_taps = ring.read_catmull_rom_4::<B>(wr, cb_int, k);
+                cb_raw[k] = blend_catmull_rom_modulated_f32(
+                    cb_taps[0],
+                    cb_taps[1],
+                    cb_taps[2],
+                    cb_taps[3],
+                    (tau_cb - cb_floor).clamp(0.0, 1.0),
+                    eff.half_alpha_cubic,
+                );
+            }
         }
-        let win = eval_op_t_diagonal_window_vec4::<B::Vec4>(ramp_phs, c.mu_win_vec);
-        B::Vec4::load(&r_raw).mul(win)
-    }
-
-    #[inline(always)]
-    fn read_active_v_read<B: MathBackend>(
-        &mut self,
-        ring: &QuadRingMut<'_, '_>,
-        schroeder: Option<&mut PartitionedSchroederBank<'_>>,
-        eff: &QuadEffectiveTargets,
-    ) -> (B::Vec4, B::Vec4) {
-        let c = ActiveReadConst::<B::Vec4>::from_eff_and_spans(
-            &self.ramp_spans_samples,
-            ring.cap(),
-            eff,
-        );
-        let r_win = self.read_active_r_win_with_const::<B>(ring, self.write_ptr, eff, &c);
-        let v_read = if let Some(ap) = schroeder {
-            ap.step_vec4::<B>(r_win, eff.cos_scat, eff.sin_scat)
+        let win = if eff.use_bspline_window {
+            eval_op_t_bspline_window_vec4::<B::Vec4>(ramp_phs, c.mu_win_vec)
         } else {
-            let x_clean = r_win.scrub_recursive_state();
-            let x1 = apply_so4_even_vec4(x_clean, eff.cos_scat, eff.sin_scat);
-            apply_so4_odd_vec4(x1, eff.cos_scat, eff.sin_scat)
+            eval_op_t_diagonal_window_vec4::<B::Vec4>(ramp_phs, c.mu_win_vec)
         };
-        (v_read, r_win)
+        let r_win = B::Vec4::load(&r_raw).mul(win);
+        let cb_r_win = if c.need_dual {
+            Some(B::Vec4::load(&cb_raw).mul(win))
+        } else {
+            None
+        };
+        (r_win, cb_r_win, c_lfo, s_lfo)
     }
 
-    /// Top-of-Frame causal delay read + diagonal window + fused `SO(4)` Schroeder (`(v_read, r_win)`).
+    /// Top-of-Frame causal delay read + window + fused `SO(4)` Schroeder (`v_read`, `r_win`,
+    /// `cb_v_read`, `(c_lfo, s_lfo)`).
     #[inline(always)]
     pub(crate) fn read_top_of_frame_v_read<B: MathBackend>(
         &mut self,
         mut ring: QuadRingMut<'_, '_>,
         schroeder: Option<&mut PartitionedSchroederBank<'_>>,
         eff: &QuadEffectiveTargets,
+        runtime: &mut QuadColdRuntime,
     ) -> QuadTopRead {
-        if self.is_full_hold(eff.mu_freeze) {
+        if self.is_zero_ulp_hold(eff) {
             let held_arr = self.read_held_v_read::<B>(&mut ring).to_array();
-            QuadTopRead {
+            let (c_lfo, s_lfo) = eval_lfo_quadrature_4(&runtime.lfo_phase_lanes_q32);
+            return QuadTopRead {
                 v_read: held_arr,
                 r_win: held_arr,
-            }
+                cb_v_read: held_arr,
+                c_lfo,
+                s_lfo,
+            };
+        }
+        let c = ActiveReadConst::<B::Vec4>::from_eff_and_spans(
+            &self.ramp_spans_samples,
+            ring.cap(),
+            eff,
+        );
+        let unitary = self.is_unitary_freeze(eff);
+        let (r_win, cb_r_win, c_lfo, s_lfo) =
+            self.read_active_r_win_pair::<B>(&ring, self.write_ptr, eff, &c, runtime, !unitary);
+        if unitary {
+            let r_arr = r_win.to_array();
+            let cb_arr = cb_r_win.map_or(r_arr, |cb| cb.to_array());
+            return QuadTopRead {
+                v_read: r_arr,
+                r_win: r_arr,
+                cb_v_read: cb_arr,
+                c_lfo,
+                s_lfo,
+            };
+        }
+        let has_stateful_schroeder = schroeder
+            .as_deref()
+            .is_some_and(PartitionedSchroederBank::has_active_delays);
+        let v_read = if let Some(ap) = schroeder {
+            ap.step_vec4::<B>(r_win, eff.cos_scat, eff.sin_scat)
         } else {
-            let (v_read, r_win) = self.read_active_v_read::<B>(&ring, schroeder, eff);
-            QuadTopRead {
-                v_read: v_read.to_array(),
-                r_win: r_win.to_array(),
-            }
+            apply_so4_stateless_vec4(r_win, eff.cos_scat, eff.sin_scat)
+        };
+        let v_arr = v_read.to_array();
+        let cb_arr = if let Some(cb) = cb_r_win {
+            apply_so4_stateless_vec4(cb, eff.cos_scat, eff.sin_scat).to_array()
+        } else if eff.cb_tap_mask != 0 && has_stateful_schroeder {
+            apply_so4_stateless_vec4(r_win, eff.cos_scat, eff.sin_scat).to_array()
+        } else {
+            v_arr
+        };
+        QuadTopRead {
+            v_read: v_arr,
+            r_win: r_win.to_array(),
+            cb_v_read: cb_arr,
+            c_lfo,
+            s_lfo,
         }
     }
 
-    /// Causal `4`-frame Top-of-Frame delay read + diagonal window + fused `SO(4)` Schroeder batch
-    /// matching four sequential [`Self::read_top_of_frame_v_read`] calls at `0-ULP` (called before
-    /// the four End-of-Frame writes since `d_int >= 5` avoids write-before-read overlap).
+    /// Causal `4`-frame Top-of-Frame delay read + window + fused `SO(4)` Schroeder batch matching
+    /// four sequential [`Self::read_top_of_frame_v_read`] calls at `0-ULP` (called before the
+    /// four End-of-Frame writes since `d_int >= 5` avoids write-before-read overlap).
     #[inline(always)]
     pub(crate) fn read_top_of_frame_chunk4<B: MathBackend>(
         &mut self,
         mut ring: QuadRingMut<'_, '_>,
         schroeder: Option<&mut PartitionedSchroederBank<'_>>,
         eff: &QuadEffectiveTargets,
+        runtime: &mut QuadColdRuntime,
     ) -> [QuadTopRead; 4] {
-        if self.is_full_hold(eff.mu_freeze) {
+        if self.is_zero_ulp_hold(eff) {
+            let (c_lfo, s_lfo) = eval_lfo_quadrature_4(&runtime.lfo_phase_lanes_q32);
             return core::array::from_fn(|_| {
                 let held_arr = self.read_held_v_read::<B>(&mut ring).to_array();
                 QuadTopRead {
                     v_read: held_arr,
                     r_win: held_arr,
+                    cb_v_read: held_arr,
+                    c_lfo,
+                    s_lfo,
                 }
             });
         }
@@ -245,12 +362,51 @@ impl TransportQuadHotCompact {
             ring.cap(),
             eff,
         );
-        let r_win_4 = [
-            self.read_active_r_win_with_const::<B>(&ring, wr0, eff, &c),
-            self.read_active_r_win_with_const::<B>(&ring, wr0.wrapping_sub(1) & mask, eff, &c),
-            self.read_active_r_win_with_const::<B>(&ring, wr0.wrapping_sub(2) & mask, eff, &c),
-            self.read_active_r_win_with_const::<B>(&ring, wr0.wrapping_sub(3) & mask, eff, &c),
-        ];
+        let unitary = self.is_unitary_freeze(eff);
+        let p0 = self.read_active_r_win_pair::<B>(&ring, wr0, eff, &c, runtime, !unitary);
+        let p1 = self.read_active_r_win_pair::<B>(
+            &ring,
+            wr0.wrapping_sub(1) & mask,
+            eff,
+            &c,
+            runtime,
+            !unitary,
+        );
+        let p2 = self.read_active_r_win_pair::<B>(
+            &ring,
+            wr0.wrapping_sub(2) & mask,
+            eff,
+            &c,
+            runtime,
+            !unitary,
+        );
+        let p3 = self.read_active_r_win_pair::<B>(
+            &ring,
+            wr0.wrapping_sub(3) & mask,
+            eff,
+            &c,
+            runtime,
+            !unitary,
+        );
+        let r_win_4 = [p0.0, p1.0, p2.0, p3.0];
+        let c_lfo_4 = [p0.2, p1.2, p2.2, p3.2];
+        let s_lfo_4 = [p0.3, p1.3, p2.3, p3.3];
+        if unitary {
+            let cb_opt_4 = [p0.1, p1.1, p2.1, p3.1];
+            return core::array::from_fn(|f| {
+                let r_arr = r_win_4[f].to_array();
+                QuadTopRead {
+                    v_read: r_arr,
+                    r_win: r_arr,
+                    cb_v_read: cb_opt_4[f].map_or(r_arr, |cb| cb.to_array()),
+                    c_lfo: c_lfo_4[f],
+                    s_lfo: s_lfo_4[f],
+                }
+            });
+        }
+        let has_stateful_schroeder = schroeder
+            .as_deref()
+            .is_some_and(PartitionedSchroederBank::has_active_delays);
         let v_read_4 = if let Some(ap) = schroeder {
             ap.step_chunk4::<B>(r_win_4, eff.cos_scat, eff.sin_scat)
         } else {
@@ -263,37 +419,72 @@ impl TransportQuadHotCompact {
             let x1 = apply_so4_even_chunk4(x_clean, eff.cos_scat, eff.sin_scat);
             apply_so4_odd_chunk4(x1, eff.cos_scat, eff.sin_scat)
         };
-        [
-            QuadTopRead {
-                v_read: v_read_4[0].to_array(),
-                r_win: r_win_4[0].to_array(),
-            },
-            QuadTopRead {
-                v_read: v_read_4[1].to_array(),
-                r_win: r_win_4[1].to_array(),
-            },
-            QuadTopRead {
-                v_read: v_read_4[2].to_array(),
-                r_win: r_win_4[2].to_array(),
-            },
-            QuadTopRead {
-                v_read: v_read_4[3].to_array(),
-                r_win: r_win_4[3].to_array(),
-            },
-        ]
+        let cb_4 = if let (Some(cb0), Some(cb1), Some(cb2), Some(cb3)) = (p0.1, p1.1, p2.1, p3.1) {
+            let xc = [
+                cb0.scrub_recursive_state(),
+                cb1.scrub_recursive_state(),
+                cb2.scrub_recursive_state(),
+                cb3.scrub_recursive_state(),
+            ];
+            let x1 = apply_so4_even_chunk4(xc, eff.cos_scat, eff.sin_scat);
+            let out = apply_so4_odd_chunk4(x1, eff.cos_scat, eff.sin_scat);
+            [
+                out[0].to_array(),
+                out[1].to_array(),
+                out[2].to_array(),
+                out[3].to_array(),
+            ]
+        } else if eff.cb_tap_mask != 0 && has_stateful_schroeder {
+            let xc = [
+                r_win_4[0].scrub_recursive_state(),
+                r_win_4[1].scrub_recursive_state(),
+                r_win_4[2].scrub_recursive_state(),
+                r_win_4[3].scrub_recursive_state(),
+            ];
+            let x1 = apply_so4_even_chunk4(xc, eff.cos_scat, eff.sin_scat);
+            let out = apply_so4_odd_chunk4(x1, eff.cos_scat, eff.sin_scat);
+            [
+                out[0].to_array(),
+                out[1].to_array(),
+                out[2].to_array(),
+                out[3].to_array(),
+            ]
+        } else {
+            [
+                v_read_4[0].to_array(),
+                v_read_4[1].to_array(),
+                v_read_4[2].to_array(),
+                v_read_4[3].to_array(),
+            ]
+        };
+        core::array::from_fn(|f| QuadTopRead {
+            v_read: v_read_4[f].to_array(),
+            r_win: r_win_4[f].to_array(),
+            cb_v_read: cb_4[f],
+            c_lfo: c_lfo_4[f],
+            s_lfo: s_lfo_4[f],
+        })
     }
 
-    /// Post-Convolver pure-wet tap projection + Givens rotation + 5 Hz wet DC blocker (Step 10).
+    /// Post-Convolver pure-wet tap projection (`m_tap`, quadrature AM) + Givens rotation + 5 Hz
+    /// wet DC blocker (Step 10).
     #[inline(always)]
     pub(crate) fn finish_post_convolver_output<B: MathBackend>(
         &mut self,
         eff: &QuadEffectiveTargets,
-        v_read: [f32; 4],
+        read: &QuadTopRead,
     ) -> (f32, f32) {
-        let v_read_vec = B::Vec4::load(&v_read);
-        let (y_raw_l, y_raw_r) = v_read_vec
-            .mul(B::fp16x4_to_vec4(&self.wet_tap_l_fp16))
-            .horizontal_sum_pair(v_read_vec.mul(B::fp16x4_to_vec4(&self.wet_tap_r_fp16)));
+        let v_read_vec = B::Vec4::load(&read.v_read);
+        let m_tap_vec = B::Vec4::load(&eff.m_tap_eff);
+        let mut wl = m_tap_vec.mul(B::fp16x4_to_vec4(&self.wet_tap_l_fp16));
+        let mut wr = m_tap_vec.mul(B::fp16x4_to_vec4(&self.wet_tap_r_fp16));
+        if eff.am_depth != 0.0 {
+            let am = B::Vec4::splat(eff.am_depth);
+            let ones = B::Vec4::splat(1.0);
+            wl = wl.mul(ones.fma(am, B::Vec4::load(&read.c_lfo)));
+            wr = wr.mul(ones.fma(am, B::Vec4::load(&read.s_lfo)));
+        }
+        let (y_raw_l, y_raw_r) = v_read_vec.mul(wl).horizontal_sum_pair(v_read_vec.mul(wr));
         step_op_t_wet_dc_stereo_f32(
             (y_raw_l, y_raw_r),
             eff.cos_psi,
@@ -304,36 +495,50 @@ impl TransportQuadHotCompact {
         )
     }
 
-    /// Top-of-Frame causal read + diagonal window + Schroeder + pure-wet stereo Givens & 5 Hz DC.
+    /// Top-of-Frame causal read + window + Schroeder + pure-wet stereo Givens & 5 Hz DC.
     #[inline(always)]
     pub fn step_top_of_frame_read<B: MathBackend>(
         &mut self,
         ring: QuadRingMut<'_, '_>,
         schroeder: Option<&mut PartitionedSchroederBank<'_>>,
         eff: &QuadEffectiveTargets,
+        runtime: &mut QuadColdRuntime,
     ) -> QuadStepResult {
-        let read = self.read_top_of_frame_v_read::<B>(ring, schroeder, eff);
-        let y_lr = self.finish_post_convolver_output::<B>(eff, read.v_read);
+        let read = self.read_top_of_frame_v_read::<B>(ring, schroeder, eff, runtime);
+        let y_lr = self.finish_post_convolver_output::<B>(eff, &read);
         QuadStepResult {
             v_read: read.v_read,
             r_win: read.r_win,
+            cb_v_read: read.cb_v_read,
+            c_lfo: read.c_lfo,
+            s_lfo: read.s_lfo,
             y_lr,
         }
     }
 
-    /// End-of-Frame loop feedback, unified `sigma_sat` cubic saturator, Givens + Householder
-    /// mixing, HF damping, loop DC blocker, continuous `mu_freeze` writeback blend, and
-    /// write-before-decrement. Returns `true` on `fp16` saturation.
+    /// End-of-Frame loop feedback, unified `sigma_sat` cubic saturator, Givens + convex `M_fb`
+    /// mixing, `eta_even` shimmer, `s_sum` feedback injection, HF damping, loop DC blocker,
+    /// continuous `mu_freeze` + `freeze_ortho_mix` writeback, and write-before-decrement.
+    /// Returns `true` on `fp16` saturation.
     #[inline(always)]
     pub fn step_end_of_frame_write<B: MathBackend>(
         &mut self,
         mut ring: QuadRingMut<'_, '_>,
         eff: &QuadEffectiveTargets,
         read: QuadTopRead,
-        x_tank_lr: (f32, f32),
+        x_q_lr: (f32, f32),
+        s_sum_lr: (f32, f32),
+        runtime: &mut QuadColdRuntime,
     ) -> bool {
-        if self.is_full_hold(eff.mu_freeze) {
+        if self.is_zero_ulp_hold(eff) {
             return false;
+        }
+        let r_win_vec = B::Vec4::load(&read.r_win);
+        if self.is_unitary_freeze(eff) {
+            let r_hold = compute_freeze_r_hold_vec4(r_win_vec, eff.freeze_ortho_mix).to_array();
+            let sat = ring.write_frame(self.write_ptr, r_hold, r_hold);
+            self.write_ptr = self.write_ptr.wrapping_sub(1) & ((ring.cap() - 1) as u32);
+            return sat;
         }
         let mu = clamp_finite_f32(eff.mu_freeze, 0.0, 1.0, 0.0);
         let params = OpTFeedbackParams {
@@ -346,26 +551,35 @@ impl TransportQuadHotCompact {
             sin_psi: eff.sin_psi,
             damp_pole_eff: eff.damp_pole_eff,
             r_dc: self.r_dc,
+            m_fb_alpha: eff.m_fb_alpha,
+            m_fb_cos_beta: eff.m_fb_cos_beta,
+            m_fb_sin_beta: eff.m_fb_sin_beta,
+            eta_even: eff.eta_even,
+            eta_lpf_pole: eff.eta_lpf_pole,
+            extra_inj: B::Vec4::splat_pair(s_sum_lr.0, s_sum_lr.1),
+            freeze_ortho_mix: eff.freeze_ortho_mix,
         };
         let mut fb_state = OpTFeedbackState {
             damp_state: B::Vec4::load(&self.damp_state),
             dc_x_prev: B::Vec4::load(&self.dc_x_prev),
             dc_y_prev: B::Vec4::load(&self.dc_y_prev),
+            eta_lpf_state: B::Vec4::load(&runtime.eta_lpf_state),
         };
         let v_read_vec = B::Vec4::load(&read.v_read);
-        let r_win_vec = B::Vec4::load(&read.r_win);
         let y_clamped =
-            step_op_t_feedback_vec4(v_read_vec, r_win_vec, x_tank_lr, &params, &mut fb_state);
+            step_op_t_feedback_vec4(v_read_vec, r_win_vec, x_q_lr, &params, &mut fb_state);
         fb_state.damp_state.store(&mut self.damp_state);
         fb_state.dc_x_prev.store(&mut self.dc_x_prev);
         fb_state.dc_y_prev.store(&mut self.dc_y_prev);
+        fb_state.eta_lpf_state.store(&mut runtime.eta_lpf_state);
 
         let raw_w = if mu <= 0.0 {
             self.dc_y_prev
         } else {
+            let r_hold = compute_freeze_r_hold_vec4(r_win_vec, eff.freeze_ortho_mix);
             B::Vec4::splat(1.0 - mu)
                 .mul(B::Vec4::load(&self.dc_y_prev))
-                .fma(B::Vec4::splat(mu), r_win_vec)
+                .fma(B::Vec4::splat(mu), r_hold)
                 .to_array()
         };
         let sat = ring.write_frame(self.write_ptr, raw_w, y_clamped.to_array());
@@ -413,10 +627,12 @@ mod tests {
         };
         ap.set_allpass_g(eff.allpass_g_eff);
 
+        let mut rt = QuadColdRuntime::default();
         let top = quad.step_top_of_frame_read::<DefaultMathBackend>(
             QuadRingMut::Inline(&mut inline_ring),
             Some(&mut ap),
             &eff,
+            &mut rt,
         );
         assert!(top.v_read[0].is_finite());
         assert_eq!(quad.ramp_spans_samples, [16.0; 4]);
@@ -432,16 +648,16 @@ mod tests {
             QuadRingMut::Inline(&mut inline_ring),
             Some(&mut ap),
             &eff,
+            &mut rt,
         );
         assert_eq!(held.v_read, held.r_win);
         assert!(!quad.step_end_of_frame_write::<DefaultMathBackend>(
             QuadRingMut::Inline(&mut inline_ring),
             &eff,
-            QuadTopRead {
-                v_read: held.v_read,
-                r_win: held.r_win,
-            },
+            held.as_top_read(),
             (1.0, -1.0),
+            (0.0, 0.0),
+            &mut rt,
         ));
         assert_eq!(
             (quad.lfo_phase_q32, quad.ramp_phase_q32, quad.write_ptr),
@@ -455,11 +671,10 @@ mod tests {
         let sat = quad.step_end_of_frame_write::<DefaultMathBackend>(
             QuadRingMut::Inline(&mut inline_ring),
             &eff,
-            QuadTopRead {
-                v_read: [0.0; 4],
-                r_win: [0.0; 4],
-            },
+            QuadTopRead::default(),
             (100_000.0, 0.0),
+            (0.0, 0.0),
+            &mut rt,
         );
         assert!(sat);
         let _ = F32::new(0.0);

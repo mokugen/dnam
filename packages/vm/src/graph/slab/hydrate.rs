@@ -272,6 +272,7 @@ fn hydrate_transport_borrowed<'a, B: GraphBackend>(
         slab.cold_mut().transport_quad_meta[q] = meta_q;
         slab.cold_mut().transport_quad_eff[q] =
             QuadEffectiveTargets::from_quad_and_meta(&hot_q, &meta_q);
+        slab.cold_mut().transport_quad_runtime[q].init_from_quad_and_meta(&hot_q, &meta_q);
 
         let (has_ext, cap) =
             compute_quad_ext_requirements(&wires[q], q, zoh.rho_vm, decl_max, pow2);
@@ -480,6 +481,7 @@ pub fn reload_slab_from_dnam_bin_in_place<B: GraphBackend>(
             let cold = slab.cold_mut();
             cold.transport_quad_meta[q] = QuadColdMeta::default();
             cold.transport_quad_eff[q] = QuadEffectiveTargets::default();
+            cold.transport_quad_runtime[q] = crate::graph::transport::QuadColdRuntime::default();
             cold.transport_ext[q].deactivate_preserving_storage();
             cold.transport_schroeder[q].deactivate_preserving_storage();
             continue;
@@ -499,10 +501,12 @@ pub fn reload_slab_from_dnam_bin_in_place<B: GraphBackend>(
         let cold = slab.cold_mut();
         cold.transport_quad_meta[q] = meta_q;
         cold.transport_quad_eff[q] = QuadEffectiveTargets::from_quad_and_meta(&hot_q, &meta_q);
+        cold.transport_quad_runtime[q].init_from_quad_and_meta(&hot_q, &meta_q);
         cold.transport_ext[q].reconfigure_for_reload(has_ext, want_f32, cap)?;
         cold.transport_schroeder[q].reconfigure_sample_rate(wire, zoh.rho_vm)?;
     }
 
+    slab.cold_mut().latched_op_t_q = [0.0; 16];
     apply_tier_weights_and_rescale(slab, active_tier, &zoh)?;
     latch_immediate_at_init_or_reset(slab);
     Ok(())
@@ -523,14 +527,7 @@ pub fn hydrate_slab_owned_with_headroom<B: GraphBackend>(
     offline_bounce: bool,
     headroom: VmReloadHeadroom,
 ) -> Result<SonaHotSlab<'static, B>, VmError> {
-    hydrate_slab_owned_inner(
-        view,
-        active_tier,
-        host_rate_hz,
-        offline_bounce,
-        headroom,
-        false,
-    )
+    hydrate_slab_owned_inner(view, active_tier, host_rate_hz, offline_bounce, headroom)
 }
 
 #[cfg(feature = "alloc")]
@@ -540,7 +537,6 @@ fn hydrate_slab_owned_inner<B: GraphBackend>(
     host_rate_hz: f32,
     offline_bounce: bool,
     headroom: VmReloadHeadroom,
-    prealloc_384k: bool,
 ) -> Result<SonaHotSlab<'static, B>, VmError> {
     crate::math::warm_simd_feature_caches();
     if active_tier.index() > view.retained_tier.index() {
@@ -584,12 +580,7 @@ fn hydrate_slab_owned_inner<B: GraphBackend>(
         slab.cold().ext_ring_pow2_frames,
         slab.cold().dc_blocker_pole_5hz,
     );
-    let alloc_rho = if prealloc_384k {
-        let min_rho_384k = f64::from(ref_hz) * crate::math::rcp_nr6_f64(384_000.0);
-        zoh.rho_vm.min(min_rho_384k)
-    } else {
-        zoh.rho_vm
-    };
+    let alloc_rho = zoh.rho_vm;
     let disabled_wire = TransportQuadWire::new_zeroed();
     for (q, wire) in wires.iter().enumerate() {
         if q > view.retained_tier.index() {
@@ -626,6 +617,7 @@ fn hydrate_slab_owned_inner<B: GraphBackend>(
         slab.cold_mut().transport_quad_meta[q] = meta_q;
         slab.cold_mut().transport_quad_eff[q] =
             QuadEffectiveTargets::from_quad_and_meta(&hot_q, &meta_q);
+        slab.cold_mut().transport_quad_runtime[q].init_from_quad_and_meta(&hot_q, &meta_q);
         let active_cap =
             ((hot_q.flags & QUAD_FLAG_HAS_EXT) != 0 && meta_q.cap > 0).then_some(meta_q.cap);
         let ext_ring = TransportExtRing::new_owned_with_headroom(
@@ -656,8 +648,8 @@ fn hydrate_slab_owned_inner<B: GraphBackend>(
     Ok(slab)
 }
 
-/// Convenience heap-allocated hydration (`feature = "alloc"`), pre-sizing cold buffers for live
-/// `retime_sample_rate` and `set_offline_bounce` transitions without future allocation.
+/// Convenience heap-allocated hydration (`feature = "alloc"`), sizing cold `Op-T` perimeter rings
+/// strictly at `1x f_host` (`zoh.rho_vm`) without `384 kHz` over-allocation.
 #[cfg(feature = "alloc")]
 pub fn hydrate_slab_owned<B: GraphBackend>(
     view: &DnamBinView<'_>,
@@ -671,7 +663,6 @@ pub fn hydrate_slab_owned<B: GraphBackend>(
         host_rate_hz,
         offline_bounce,
         VmReloadHeadroom::zero(),
-        true,
     )
 }
 

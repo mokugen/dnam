@@ -13,7 +13,9 @@ use dnam_kernels::scrub_and_flush_f32_bits;
 
 use crate::control::bus::laws::eval_crossbar_wet_scale;
 use crate::graph::GraphBackend;
-use crate::graph::transport::{QuadTopRead, TRANSPORT_MAX_QUADS, resolve_quad_ring};
+use crate::graph::transport::{
+    INV_ACTIVE_QUADS, QuadTopRead, TRANSPORT_MAX_QUADS, resolve_quad_ring,
+};
 use crate::math::{fp16_to_f32, saturation_flags};
 use crate::types::VmError;
 
@@ -41,7 +43,7 @@ fn eval_op_t_crossbar_taps<B: GraphBackend>(
     let mut acc_l = 0.0_f32;
     let mut acc_r = 0.0_f32;
     for idx in 0..active_lines {
-        let v = reads[idx >> 2].v_read[idx & 3];
+        let v = reads[idx >> 2].cb_v_read[idx & 3];
         let [wl, wr] = slab.opt_to_lr_fp16(idx);
         acc_l += v * fp16_to_f32(wl);
         acc_r += v * fp16_to_f32(wr);
@@ -73,6 +75,7 @@ fn step_transport_top_via_slab<B: GraphBackend>(
             ring,
             cold.transport_schroeder.get_mut(q),
             &cold.transport_quad_eff[q],
+            &mut cold.transport_quad_runtime[q],
         );
     }
     Ok(reads)
@@ -103,6 +106,7 @@ fn step_transport_top_chunk4_via_slab<B: GraphBackend>(
             ring,
             cold.transport_schroeder.get_mut(q),
             &cold.transport_quad_eff[q],
+            &mut cold.transport_quad_runtime[q],
         );
         for f in 0..4 {
             reads_4[f][q] = q_reads[f];
@@ -132,20 +136,45 @@ fn step_transport_end_via_slab_with_telem<B: GraphBackend>(
         &mut slab.pro_delta.transport_quad2,
         &mut slab.ultra_delta.transport_quad3,
     ];
+    let mut y_wet = [(0.0_f32, 0.0_f32); TRANSPORT_MAX_QUADS];
     let (mut sum_l, mut sum_r) = (0.0_f32, 0.0_f32);
+    for q in 0..active_q {
+        let eff = &cold.transport_quad_eff[q];
+        let (yl, yr) = quad_refs[q].finish_post_convolver_output::<B>(eff, &reads[q]);
+        y_wet[q] = (yl, yr);
+        sum_l += yl;
+        sum_r += yr;
+    }
+    let inv_q = INV_ACTIVE_QUADS[active_q];
+    let (mean_l, mean_r) = (sum_l * inv_q, sum_r * inv_q);
     let mut sat = false;
     for q in 0..active_q {
         let eff = &cold.transport_quad_eff[q];
-        let (yl, yr) = quad_refs[q].finish_post_convolver_output::<B>(eff, reads[q].v_read);
-        sum_l += yl;
-        sum_r += yr;
+        let (mut ser_l, mut ser_r) = (0.0_f32, 0.0_f32);
+        if q > 0 {
+            let row = &cold.transport_quad_meta[q].m_series_row;
+            for (src, &y_s) in y_wet.iter().enumerate().take(q) {
+                let w = row[src];
+                ser_l += w * y_s.0;
+                ser_r += w * y_s.1;
+            }
+        }
+        let x_q = (x_tank_lr.0 + ser_l, x_tank_lr.1 + ser_r);
+        let s_sum = (eff.alpha_sum_fb * mean_l, eff.alpha_sum_fb * mean_r);
         let ring = resolve_quad_ring(
             q,
             quad_refs[q].flags,
             &mut slab.lite.transport0_ring,
             &mut cold.transport_ext,
         )?;
-        sat |= quad_refs[q].step_end_of_frame_write::<B>(ring, eff, reads[q], x_tank_lr);
+        sat |= quad_refs[q].step_end_of_frame_write::<B>(
+            ring,
+            eff,
+            reads[q],
+            x_q,
+            s_sum,
+            &mut cold.transport_quad_runtime[q],
+        );
     }
     let wet_scale = if active_q > 0 {
         cold.transport_quad_eff[0].wet_scale

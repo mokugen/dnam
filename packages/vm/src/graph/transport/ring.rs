@@ -140,7 +140,7 @@ pub fn compute_quad_ext_requirements(
         || ((quad.flags & TRANSPORT_FLAG_EXT_F32) != 0)
         || (max_wire_delay_scaled > (TRANSPORT_INLINE_QUAD0_CAP.saturating_sub(8)) as f64)
         || (req_frames > TRANSPORT_INLINE_QUAD0_CAP)
-        || (ext_ring_pow2_frames >= 8);
+        || (ext_ring_pow2_frames >= 7);
 
     let cap = if !has_ext {
         TRANSPORT_INLINE_QUAD0_CAP
@@ -684,14 +684,18 @@ mod tests {
         );
         assert_eq!(required_ext_elements(&q0_57, 0, 1.0, 57, 6), (512, 0));
 
-        // 48,000 samples @ 384 kHz (rho_vm = 0.125) caps at 524,288 frames.
+        // 48,000 samples @ 192 kHz (rho_vm = 0.25) scales to 262,144 frames; pow2 = 19 caps at 524,288.
         let q1_ultra = base_wire([48_000.0; 4], [0; 4], TRANSPORT_FLAG_EXT_F32);
         assert_eq!(
-            compute_quad_ext_requirements(&q1_ultra, 1, 0.125, 48_000, 19),
+            compute_quad_ext_requirements(&q1_ultra, 1, 0.25, 48_000, 0),
+            (true, 262_144)
+        );
+        assert_eq!(
+            compute_quad_ext_requirements(&q1_ultra, 1, 0.25, 48_000, 19),
             (true, 524_288)
         );
         assert_eq!(
-            required_ext_elements(&q1_ultra, 1, 0.125, 48_000, 19),
+            required_ext_elements(&q1_ultra, 1, 0.25, 48_000, 19),
             (0, 524_288 * 4)
         );
 

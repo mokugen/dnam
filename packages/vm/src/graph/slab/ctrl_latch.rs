@@ -14,7 +14,9 @@ use crate::control::bus::laws::{
 };
 use crate::graph::GraphBackend;
 use crate::graph::convolver::kautz::{MAX_KAUTZ_BANKS, retune_kautz_banks_3khz};
-use crate::graph::transport::{TRANSPORT_MAX_QUADS, TransportModSlots, latch_quad_nonslew_targets};
+use crate::graph::transport::{
+    QuadCtrlRoute, TRANSPORT_MAX_QUADS, TransportModSlots, latch_quad_nonslew_targets,
+};
 use crate::math::{clamp_finite_f32, exp2_signed_oct_f32, f32_to_fp16, fp16_to_f32};
 use crate::types::Tier;
 
@@ -30,11 +32,13 @@ pub(crate) fn hoist_core_quads_and_readouts_inline<B: GraphBackend>(slab: &mut S
     let (
         t,
         z,
+        op_t_q,
         sense_g_oct,
         g_edge_eff,
         force_all,
         prev_t_bits,
         prev_z_bits,
+        prev_op_t_q_bits,
         prev_sense_bits,
         prev_edge_bits,
     ) = {
@@ -43,17 +47,20 @@ pub(crate) fn hoist_core_quads_and_readouts_inline<B: GraphBackend>(slab: &mut S
         (
             cold.latched_stage_params,
             cold.latched_z_stage,
+            cold.latched_op_t_q,
             cold.sense_svf_g_oct,
             cold.g_edge_eff,
             !cache.hoist_initialized,
             cache.hoisted_stage_bits,
             cache.hoisted_z_bits,
+            cache.hoisted_op_t_q_bits,
             cache.hoisted_sense_g_oct_bits,
             cache.hoisted_g_edge_bits,
         )
     };
     let t_bits = t.map(f32::to_bits);
     let z_bits = z.map(f32::to_bits);
+    let op_t_q_bits = op_t_q.map(f32::to_bits);
     let sense_bits = sense_g_oct.map(f32::to_bits);
     let edge_bits = g_edge_eff.map(f32::to_bits);
 
@@ -65,7 +72,8 @@ pub(crate) fn hoist_core_quads_and_readouts_inline<B: GraphBackend>(slab: &mut S
     let svf_gk_dirty = force_all || t_bits[0..=1] != prev_t_bits[0..=1] || z_bits != prev_z_bits;
     let adaa_lru_dirty = force_all || t_bits[2..=9] != prev_t_bits[2..=9] || z_bits != prev_z_bits;
     let phasor_dirty = force_all || t_bits[29] != prev_t_bits[29];
-    let transport_dirty = force_all || t_bits[12..=25] != prev_t_bits[12..=25];
+    let transport_dirty =
+        force_all || t_bits[12..=25] != prev_t_bits[12..=25] || op_t_q_bits != prev_op_t_q_bits;
 
     if op_n_dirty {
         let (base_op_n, rho_vm) = (slab.cold().base_op_n_pre, slab.cold().zoh.rho_vm as f32);
@@ -153,17 +161,22 @@ pub(crate) fn hoist_core_quads_and_readouts_inline<B: GraphBackend>(slab: &mut S
         for q in 0..active_q {
             let mut quad = *slab.transport_quad_hot(q);
             {
+                let base = q * 4;
+                let route = QuadCtrlRoute::from_op_t_q4([
+                    op_t_q[base],
+                    op_t_q[base + 1],
+                    op_t_q[base + 2],
+                    op_t_q[base + 3],
+                ]);
                 let cold = slab.cold_mut();
-                let meta = &cold.transport_quad_meta[q];
-                let eff = &mut cold.transport_quad_eff[q];
-                latch_quad_nonslew_targets(
-                    &mut quad,
-                    meta,
-                    &slots,
+                let (ext, sch, meta, eff, rt) = (
                     cold.transport_ext.get_mut(q),
                     cold.transport_schroeder.get_mut(q),
-                    eff,
+                    &cold.transport_quad_meta[q],
+                    &mut cold.transport_quad_eff[q],
+                    &mut cold.transport_quad_runtime[q],
                 );
+                latch_quad_nonslew_targets(&mut quad, meta, &slots, &route, (ext, sch), eff, rt);
             }
             *slab.transport_quad_hot_mut(q) = quad;
         }
@@ -173,6 +186,7 @@ pub(crate) fn hoist_core_quads_and_readouts_inline<B: GraphBackend>(slab: &mut S
     cache.hoist_initialized = true;
     cache.hoisted_stage_bits = t_bits;
     cache.hoisted_z_bits = z_bits;
+    cache.hoisted_op_t_q_bits = op_t_q_bits;
     cache.hoisted_sense_g_oct_bits = sense_bits;
     cache.hoisted_g_edge_bits = edge_bits;
     if sensory_vca_dirty || sensory_svf_dirty {

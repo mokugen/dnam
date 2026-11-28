@@ -31,12 +31,12 @@ pub fn eval_transport_delay_mod_48k(stage_target_12: f32) -> f32 {
     sanitize_finite_f32(stage_target_12)
 }
 
-/// Evaluates `Op-T` loop feedback gain from slot `13`, clamped to `[0.0, TANK_MAX_G_LIN_F32]`.
+/// Evaluates `Op-T` loop feedback gain from slot `13`, clamped to `[-TANK_MAX_G_LIN_F32, TANK_MAX_G_LIN_F32]`.
 #[inline]
 pub fn eval_transport_g_loop(base_g_loop: f32, stage_target_13: f32) -> f32 {
     clamp_finite_f32(
         base_g_loop + sanitize_finite_f32(stage_target_13),
-        0.0,
+        -TANK_MAX_G_LIN_F32,
         TANK_MAX_G_LIN_F32,
         0.0,
     )
@@ -59,7 +59,7 @@ pub fn quantize_transport_ramp_inc_q32(rate_hz: f32, inv_fs_vm_f64: f64) -> i32 
     }
 }
 
-/// Evaluates clamped `ramp_rate_hz` (`[-16, +16]`) and signed `i32` `Q32` phase increment (`slot 18`).
+/// Evaluates clamped `ramp_rate_hz` (`[-64, +64]`) and signed `i32` `Q32` phase increment (`slot 18`).
 #[inline]
 pub fn eval_transport_ramp_rate_and_inc_q32(
     base_ramp_rate_hz: f32,
@@ -68,8 +68,8 @@ pub fn eval_transport_ramp_rate_and_inc_q32(
 ) -> (f32, i32) {
     let rate_eff = clamp_finite_f32(
         sanitize_finite_f32(base_ramp_rate_hz) + sanitize_finite_f32(stage_target_18),
-        -16.0,
-        16.0,
+        -64.0,
+        64.0,
         0.0,
     );
     (
@@ -315,8 +315,10 @@ mod tests {
         assert_eq!(eval_transport_target_psi(f32::NAN, 0.5), 0.5);
         assert_eq!(eval_transport_target_psi(0.5, f32::NAN), 0.5);
 
-        // Slot 13 g_loop clamps and non-finite base fallback.
+        // Slot 13 g_loop clamps (bipolar) and non-finite base fallback.
         assert!((eval_transport_g_loop(0.95, 0.5) - TANK_MAX_G_LIN_F32).abs() < 1.0e-7);
+        assert!((eval_transport_g_loop(-0.95, -0.5) + TANK_MAX_G_LIN_F32).abs() < 1.0e-7);
+        assert!((eval_transport_g_loop(-0.5, 0.0) + 0.5).abs() < 1.0e-7);
         assert_eq!(eval_transport_g_loop(f32::INFINITY, 0.1), 0.0);
 
         // Slot 16 freeze_mix and HOST_WRITE_LOCK override.
@@ -358,6 +360,14 @@ mod tests {
         let (r_eff, r_q32) = eval_transport_ramp_rate_and_inc_q32(2.0, -4.0, inv_48k);
         assert_eq!(r_eff, -2.0);
         assert!(r_q32 < 0);
+        assert_eq!(
+            eval_transport_ramp_rate_and_inc_q32(48.0, 32.0, inv_48k).0,
+            64.0
+        );
+        assert_eq!(
+            eval_transport_ramp_rate_and_inc_q32(-48.0, -32.0, inv_48k).0,
+            -64.0
+        );
         assert_eq!(quantize_transport_ramp_inc_q32(f32::NAN, inv_48k), 0);
         assert_eq!(eval_transport_lfo_inc_q32(0.0, 0.0, 1.0, inv_48k), 0);
         assert_eq!(eval_transport_lfo_inc_q32(1.0, 0.0, 0.0, inv_48k), 0);

@@ -12,8 +12,8 @@ use dnam_kernels::{
     OpTFeedbackParams, OpTFeedbackState, PRO_SPEC, ParaLruDuhemAdjointTrace, ParaLruDuhemParams,
     ParaLruParams, SonaBlockParamsStereo4, SonaBlockStateStereo8, SonaParaLruCoeffs4,
     SonaParaLruDuhemCoeffs4, SonaToneWeights4, StereoVec8, T1DcBlockerKernel, T1SubHarmonicKernel,
-    TANK_MAX_SIGMA_SAT_F32, TptScanElem, TptSvfCoeffs4, ULTRA_SPEC, accum_ozaki_chunk_i32,
-    apply_tpt_init, clamp_transport_delay_f32, compose_complex_modal_scan, compose_tpt_scan,
+    TptScanElem, TptSvfCoeffs4, ULTRA_SPEC, accum_ozaki_chunk_i32, apply_tpt_init,
+    clamp_transport_delay_f32, compose_complex_modal_scan, compose_tpt_scan,
     couple_ms_input_stereo8, eval_poly_adaa1_odd_even_vec4, eval_poly_adaa1_stereo8,
     pow2_ceil_fp32, prewarp_tan_pi_f_over_fs_f32, reconstruct_ozaki_dot_f64,
     run_paralru_adjoint_scan_tile, run_paralru_duhem_adjoint_scan_tile,
@@ -459,19 +459,11 @@ fn test_m10b_upgrades_cross_kernel_continuity_parity_and_invariants() {
     let fb_params = OpTFeedbackParams {
         g_inj: GpuVec4::splat(0.5),
         g_loop_eff: 0.9,
-        sigma_sat: TANK_MAX_SIGMA_SAT_F32,
-        inv_sigma_23: 2.0 / (3.0 * TANK_MAX_SIGMA_SAT_F32),
         mu_freeze: 1.0,
-        cos_psi: 1.0,
-        sin_psi: 0.0,
         damp_pole_eff: 0.25,
-        r_dc: 0.995,
+        ..OpTFeedbackParams::defaults_with_r_dc(0.995)
     };
-    let mut fb_state = OpTFeedbackState {
-        damp_state: GpuVec4::zero(),
-        dc_x_prev: GpuVec4::zero(),
-        dc_y_prev: GpuVec4::zero(),
-    };
+    let mut fb_state = OpTFeedbackState::default();
     let r_win = GpuVec4::from_array([0.25, -0.5, 0.75, -0.125]);
     let w_frozen = step_op_t_feedback_vec4(r_win, r_win, (1.0, -1.0), &fb_params, &mut fb_state);
     assert_eq!(w_frozen.to_array(), r_win.to_array());

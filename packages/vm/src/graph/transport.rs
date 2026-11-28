@@ -14,12 +14,12 @@ use crate::math::MathBackend;
 use crate::types::VmError;
 
 pub use dispatch::{
-    TransportModSlots, apply_transport_mod_slots, latch_quad_nonslew_targets, tick_quad_3khz,
-    tick_transport_3khz,
+    QuadCtrlRoute, TransportModSlots, apply_transport_mod_slots, latch_quad_nonslew_targets,
+    tick_quad_3khz, tick_transport_3khz,
 };
 pub use quad::{
-    QuadColdMeta, QuadEffectiveTargets, QuadHydrateConfig, QuadRingMut, QuadStepResult,
-    QuadTopRead, TransportQuadHotCompact,
+    QuadColdMeta, QuadColdRuntime, QuadEffectiveTargets, QuadHydrateConfig, QuadRingMut,
+    QuadStepResult, QuadTopRead, TransportQuadHotCompact,
 };
 #[cfg(feature = "alloc")]
 pub use ring::ExtRingAllocSpec;
@@ -32,6 +32,9 @@ pub use ring::{
 
 /// Maximum number of orthogonal 4-lane transport quads across tiers (`Ultra`: `4` quads = `16` lines).
 pub const TRANSPORT_MAX_QUADS: usize = 4;
+
+/// Reciprocal of active transport quad count (`[0.0, 1.0, 0.5, 1/3, 0.25]`) with zero `FDIV`.
+pub(crate) const INV_ACTIVE_QUADS: [f32; 5] = [0.0, 1.0, 0.5, 1.0 / 3.0, 0.25];
 
 /// Cumulative cold external storage element requirements across all active transport quads (`!alloc`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -58,6 +61,10 @@ pub struct TransportTopOfFrameResult {
 pub struct TransportStageState<'a, 'b> {
     /// Active compact transport quads (`0..p_q`).
     pub quads: &'a mut [TransportQuadHotCompact],
+    /// Cold metadata (`M_series`, `alpha_sum_fb`, etc.) for each active quad (`0..p_q`).
+    pub metas: &'a [QuadColdMeta],
+    /// Mutable cold runtime state (`d_curr`, `eta_lpf_state`, per-lane LFO phases) (`0..p_q`).
+    pub runtimes: &'a mut [QuadColdRuntime],
     /// Number of active transport quads (`1..=4`).
     pub p_q: usize,
     /// Inline `fp16` delay ring backing `Quad 0` when `QUAD_FLAG_HAS_EXT` is cleared.
@@ -90,9 +97,10 @@ pub fn compute_transport_storage_requirements(
     sum
 }
 
-/// Resets all active transport quads, inline `Quad 0` ring, external rings, and Schroeder banks.
+/// Resets all active transport quads, runtimes, inline `Quad 0` ring, external rings, and Schroeder banks.
 pub fn reset_transport(
     quads: &mut [TransportQuadHotCompact],
+    runtimes: &mut [QuadColdRuntime],
     p_q: usize,
     inline_q0_ring: &mut [[u16; 4]; TRANSPORT_INLINE_QUAD0_CAP],
     ext_rings: &mut [TransportExtRing<'_>],
@@ -102,6 +110,9 @@ pub fn reset_transport(
     inline_q0_ring.fill([0; 4]);
     for q in 0..active_q {
         quads[q].reset(ext_rings.get_mut(q), None, schroeders.get_mut(q));
+        if let Some(rt) = runtimes.get_mut(q) {
+            rt.reset_preserving_inc(&quads[q]);
+        }
     }
 }
 
@@ -129,7 +140,7 @@ pub(crate) fn resolve_quad_ring<'a, 'b>(
 
 /// Executes Top-of-Frame causal readout across `0..p_q` active transport quads, summing their
 /// pure-wet outputs, scaling by `wet_scale`, adding stage-level `stage_dry_mix_eff * x_tank_lr`
-/// per `op_t_transport.md` Eq. 171, and returning per-quad `(v_read, r_win)` for End-of-Frame.
+/// per `op_t_transport.md` Eq. 171, and returning per-quad read vectors for End-of-Frame.
 #[inline]
 pub fn step_transport_top_of_frame<B: MathBackend>(
     state: &mut TransportStageState<'_, '_>,
@@ -142,6 +153,7 @@ pub fn step_transport_top_of_frame<B: MathBackend>(
         .p_q
         .min(state.quads.len())
         .min(effective.len())
+        .min(state.runtimes.len())
         .min(TRANSPORT_MAX_QUADS);
     let mut out = TransportTopOfFrameResult::default();
     let (mut sum_l, mut sum_r) = (0.0_f32, 0.0_f32);
@@ -152,14 +164,15 @@ pub fn step_transport_top_of_frame<B: MathBackend>(
             state.inline_q0_ring,
             state.ext_rings,
         )?;
-        let res =
-            state.quads[q].step_top_of_frame_read::<B>(ring, schroeders.get_mut(q), &effective[q]);
+        let res = state.quads[q].step_top_of_frame_read::<B>(
+            ring,
+            schroeders.get_mut(q),
+            &effective[q],
+            &mut state.runtimes[q],
+        );
         sum_l += res.y_lr.0;
         sum_r += res.y_lr.1;
-        out.reads[q] = QuadTopRead {
-            v_read: res.v_read,
-            r_win: res.r_win,
-        };
+        out.reads[q] = res.as_top_read();
     }
     let wet_scale = if active_q > 0 {
         effective[0].wet_scale
@@ -183,20 +196,32 @@ pub fn step_transport_top_of_frame<B: MathBackend>(
 pub fn step_transport_end_of_frame<B: MathBackend>(
     quads: &mut [TransportQuadHotCompact],
     p_q: usize,
-    inline_q0_ring: &mut [[u16; 4]; TRANSPORT_INLINE_QUAD0_CAP],
-    ext_rings: &mut [TransportExtRing<'_>],
-    effective: &[QuadEffectiveTargets],
+    rings: (
+        &mut [[u16; 4]; TRANSPORT_INLINE_QUAD0_CAP],
+        &mut [TransportExtRing<'_>],
+    ),
+    targets: (&[QuadEffectiveTargets], &mut [QuadColdRuntime]),
     reads: &[QuadTopRead; TRANSPORT_MAX_QUADS],
     x_tank_lr: (f32, f32),
 ) -> Result<bool, VmError> {
+    let (inline_q0_ring, ext_rings) = rings;
+    let (effective, runtimes) = targets;
     let active_q = p_q
         .min(quads.len())
         .min(effective.len())
+        .min(runtimes.len())
         .min(TRANSPORT_MAX_QUADS);
     let mut sat = false;
     for q in 0..active_q {
         let ring = resolve_quad_ring(q, quads[q].flags, inline_q0_ring, ext_rings)?;
-        sat |= quads[q].step_end_of_frame_write::<B>(ring, &effective[q], reads[q], x_tank_lr);
+        sat |= quads[q].step_end_of_frame_write::<B>(
+            ring,
+            &effective[q],
+            reads[q],
+            x_tank_lr,
+            (0.0, 0.0),
+            &mut runtimes[q],
+        );
     }
     Ok(sat)
 }
@@ -207,27 +232,37 @@ pub fn step_transport_end_of_frame<B: MathBackend>(
 pub fn step_transport_top_of_frame_reads<B: MathBackend>(
     quads: &mut [TransportQuadHotCompact],
     p_q: usize,
-    inline_q0_ring: &mut [[u16; 4]; TRANSPORT_INLINE_QUAD0_CAP],
-    ext_rings: &mut [TransportExtRing<'_>],
+    rings: (
+        &mut [[u16; 4]; TRANSPORT_INLINE_QUAD0_CAP],
+        &mut [TransportExtRing<'_>],
+    ),
     schroeders: &mut [PartitionedSchroederBank<'_>],
     effective: &[QuadEffectiveTargets],
+    runtimes: &mut [QuadColdRuntime],
 ) -> Result<[QuadTopRead; TRANSPORT_MAX_QUADS], VmError> {
+    let (inline_q0_ring, ext_rings) = rings;
     let active_q = p_q
         .min(quads.len())
         .min(effective.len())
+        .min(runtimes.len())
         .min(TRANSPORT_MAX_QUADS);
     let mut reads = [QuadTopRead::default(); TRANSPORT_MAX_QUADS];
     for q in 0..active_q {
         let ring = resolve_quad_ring(q, quads[q].flags, inline_q0_ring, ext_rings)?;
-        reads[q] =
-            quads[q].read_top_of_frame_v_read::<B>(ring, schroeders.get_mut(q), &effective[q]);
+        reads[q] = quads[q].read_top_of_frame_v_read::<B>(
+            ring,
+            schroeders.get_mut(q),
+            &effective[q],
+            &mut runtimes[q],
+        );
     }
     Ok(reads)
 }
 
-/// Executes Step 10 post-Convolver transport output mixing (`wet_tap -> wet_dc -> stage dry/wet`)
-/// and End-of-Frame feedback writeback across `0..p_q` active quads, returning `((y_l, y_r), sat)`
-/// per `op_t_transport.md` Eq. 171.
+/// Executes Step 10 post-Convolver transport output mixing (`Pass A`: `wet_tap -> m_tap -> AM ->
+/// wet_dc -> stage dry/wet`) and End-of-Frame feedback writeback (`Pass B`: causal `M_series` +
+/// `alpha_sum_fb`) across `0..p_q` active quads, returning `((y_l, y_r), sat)` per
+/// `op_t_transport.md` Eq. 171.
 #[inline]
 pub fn step_transport_end_of_frame_with_output<B: MathBackend>(
     state: &mut TransportStageState<'_, '_>,
@@ -240,23 +275,51 @@ pub fn step_transport_end_of_frame_with_output<B: MathBackend>(
         .p_q
         .min(state.quads.len())
         .min(effective.len())
+        .min(state.runtimes.len())
         .min(TRANSPORT_MAX_QUADS);
+    let mut y_wet = [(0.0_f32, 0.0_f32); TRANSPORT_MAX_QUADS];
     let mut sum_l = 0.0_f32;
     let mut sum_r = 0.0_f32;
-    let mut sat = false;
     for q in 0..active_q {
-        let (ql, qr) =
-            state.quads[q].finish_post_convolver_output::<B>(&effective[q], reads[q].v_read);
+        let (ql, qr) = state.quads[q].finish_post_convolver_output::<B>(&effective[q], &reads[q]);
+        y_wet[q] = (ql, qr);
         sum_l += ql;
         sum_r += qr;
+    }
+    let inv_q = INV_ACTIVE_QUADS[active_q];
+    let mean_l = sum_l * inv_q;
+    let mean_r = sum_r * inv_q;
+    let mut sat = false;
+    for q in 0..active_q {
+        let (mut ser_l, mut ser_r) = (0.0_f32, 0.0_f32);
+        if q > 0
+            && let Some(meta) = state.metas.get(q)
+        {
+            for (src, &y_s) in y_wet.iter().enumerate().take(q) {
+                let w = meta.m_series_row[src];
+                ser_l += w * y_s.0;
+                ser_r += w * y_s.1;
+            }
+        }
+        let x_q = (x_tank_lr.0 + ser_l, x_tank_lr.1 + ser_r);
+        let s_sum = (
+            effective[q].alpha_sum_fb * mean_l,
+            effective[q].alpha_sum_fb * mean_r,
+        );
         let ring = resolve_quad_ring(
             q,
             state.quads[q].flags,
             state.inline_q0_ring,
             state.ext_rings,
         )?;
-        sat |=
-            state.quads[q].step_end_of_frame_write::<B>(ring, &effective[q], reads[q], x_tank_lr);
+        sat |= state.quads[q].step_end_of_frame_write::<B>(
+            ring,
+            &effective[q],
+            reads[q],
+            x_q,
+            s_sum,
+            &mut state.runtimes[q],
+        );
     }
     let wet_scale = if active_q > 0 {
         effective[0].wet_scale
@@ -311,17 +374,22 @@ mod tests {
             fs_vm: 48_000.0,
             rho_vm: 1.0,
             declared_max_delay_48k: 47,
-            ext_ring_pow2_frames: 7,
+            ext_ring_pow2_frames: 0,
             dc_blocker_pole_5hz: DC_BLOCKER_5HZ_48K_F32,
         };
         let (q0, m0) = TransportQuadHotCompact::from_wire(&w0, &cfg0).unwrap();
         let eff0 = [QuadEffectiveTargets::from_quad_and_meta(&q0, &m0)];
+        let metas0 = [m0];
+        let mut rt0 = [QuadColdRuntime::default()];
+        rt0[0].init_from_quad_and_meta(&q0, &m0);
         let mut quads = [q0];
         let mut inline_ring = [[0_u16; 4]; TRANSPORT_INLINE_QUAD0_CAP];
 
         let top = {
             let mut state = TransportStageState {
                 quads: &mut quads,
+                metas: &metas0,
+                runtimes: &mut rt0,
                 p_q: 1,
                 inline_q0_ring: &mut inline_ring,
                 ext_rings: &mut [],
@@ -340,9 +408,8 @@ mod tests {
             !step_transport_end_of_frame::<DefaultMathBackend>(
                 &mut quads,
                 1,
-                &mut inline_ring,
-                &mut [],
-                &eff0,
+                (&mut inline_ring, &mut []),
+                (&eff0, &mut rt0),
                 &top.reads,
                 (1.0, -0.5),
             )
@@ -352,6 +419,8 @@ mod tests {
         quads[0].flags |= QUAD_FLAG_HAS_EXT;
         let mut state = TransportStageState {
             quads: &mut quads,
+            metas: &metas0,
+            runtimes: &mut rt0,
             p_q: 1,
             inline_q0_ring: &mut inline_ring,
             ext_rings: &mut [],
@@ -408,6 +477,9 @@ mod tests {
             QuadEffectiveTargets::from_quad_and_meta(&quads[0], &metas[0]),
             QuadEffectiveTargets::from_quad_and_meta(&quads[1], &metas[1]),
         ];
+        let mut rts = [QuadColdRuntime::default(); 2];
+        rts[0].init_from_quad_and_meta(&quads[0], &metas[0]);
+        rts[1].init_from_quad_and_meta(&quads[1], &metas[1]);
 
         let (mut f0, mut f1, mut ap_buf) =
             ([0.0_f32; 128 * 4], [0.0_f32; 128 * 4], [0.0_f32; 64 * 4]);
@@ -421,16 +493,18 @@ mod tests {
         let held_reads = step_transport_top_of_frame_reads::<DefaultMathBackend>(
             &mut quads,
             2,
-            &mut inline_ring,
-            &mut ext_rings,
+            (&mut inline_ring, &mut ext_rings),
             &mut schroeders,
             &effs,
+            &mut rts,
         )
         .unwrap();
         assert!(ext_rings[0].ext_we_hold_off[0] > 0);
         let ((out_l, out_r), sat) = {
             let mut state = TransportStageState {
                 quads: &mut quads,
+                metas: &metas,
+                runtimes: &mut rts,
                 p_q: 2,
                 inline_q0_ring: &mut inline_ring,
                 ext_rings: &mut ext_rings,
@@ -459,9 +533,9 @@ mod tests {
             &metas,
             2,
             &mod_slots,
-            &mut ext_rings,
-            &mut schroeders,
-            &mut effs,
+            &[],
+            (&mut ext_rings, &mut schroeders),
+            (&mut effs, &mut rts),
         );
         assert_eq!(ext_rings[0].ext_we_hold_off, [0; 4]);
         assert!(const_abs_f32(effs[0].wet_scale - 1.5) < 1.0e-6);
@@ -476,14 +550,15 @@ mod tests {
             &metas,
             2,
             &slew_slots,
-            &mut ext_rings,
-            &mut schroeders,
-            &mut effs,
+            &[],
+            (&mut ext_rings, &mut schroeders),
+            (&mut effs, &mut rts),
         );
         assert!(const_abs_f32(quads[0].current_psi - 0.25) < 1.0e-6);
 
         reset_transport(
             &mut quads,
+            &mut rts,
             2,
             &mut inline_ring,
             &mut ext_rings,

@@ -790,8 +790,6 @@ describe("DNAM Documentation Registry, Rules, ADRs & Traceability Guardrails", (
 
   it("test_spec_rules_verified_in_tests", () => {
     const specFirstPendingVerifyRules: ReadonlySet<string> = new Set([
-      "dsp.op-t.routing.per-quad-and-series",
-      "dsp.op-t.loop.convex-shimmer-freeze",
       "dsp.ctrl.gra.rational-and-entmax",
       "dsp.ctrl.gra.bibo-convex-hull",
       "train.pipeline.offline-attention",

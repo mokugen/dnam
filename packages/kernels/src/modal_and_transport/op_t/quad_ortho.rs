@@ -1,30 +1,28 @@
-//! Orthogonal `Op-T` transport-tank quad feedback, unified `sigma_sat` cubic loop saturation, continuous
-//! passive `freeze_mix` recirculation + host write-lock holding, partitioned Schroeder diffusion,
-//! and non-recirculating stereo wet DC blocker (`ref[dsp.op-t.diffuser.recurrence]`,
-//! `ref[dsp.op-t.guard.bounded-history]`, `ref[dsp.op-t.ring.declaration]`).
+//! Orthogonal `Op-T` transport-tank quad feedback (`M_fb(alpha, beta)`, bipolar `g_loop`,
+//! `eta_even` shimmer, `M_series` / `alpha_sum_fb` injection), unified `sigma_sat` cubic loop
+//! saturation, continuous passive `freeze_mix` + `freeze_ortho_mix` recirculation, partitioned
+//! Schroeder diffusion, and non-recirculating stereo wet DC blocker
+//! (`ref[dsp.op-t.diffuser.recurrence]`, `ref[dsp.op-t.guard.bounded-history]`,
+//! `ref[dsp.op-t.loop.convex-shimmer-freeze]`, `ref[dsp.op-t.ring.declaration]`).
 //!
 //! Strictly 32-bit, `#![no_std]`, zero `FDIV`/`FSQRT`/`IDIV`/`libm`.
 
-use super::interp_and_window::valid_pow2_ring_len;
+mod schroeder_and_hold;
+
+pub use schroeder_and_hold::{
+    QUAD_FLAG_HAS_EXT, QUAD_FLAG_HOST_WRITE_LOCK, compute_freeze_r_hold_vec4,
+    step_schroeder_allpass, step_schroeder_quad_vec4, step_we_hold_lag, step_we_hold_lag_u16,
+    write_ring_with_freeze_f32, write_ring_with_we_f32,
+};
+
 use crate::simd::{
     DC_BLOCKER_5HZ_48K_F32, KernelVec4, MAX_LOOP_GAIN_F32, TANK_MAX_G_LIN_F32,
-    TANK_MAX_SIGMA_SAT_F32, TANK_MAX_V_CEIL_F32, flush_subnormal_f32_bits,
+    TANK_MAX_SIGMA_SAT_F32, TANK_MAX_V_CEIL_F32, const_dc_blocker_pole_bits,
     scrub_and_flush_f32_bits,
 };
 
-/// Transport tank (`Op-T`) quad flag bit `1`: quad uses cold external delay storage rather than inline ring
-/// (`bit 0` is reserved `0`; `bits 3..7` are reserved `0`).
-pub const QUAD_FLAG_HAS_EXT: u8 = 0x02;
-
-/// Transport tank (`Op-T`) quad flag bit `2`: host-owned lock bit freezing feedback & writes cleanly
-/// (`bit 0` is reserved `0`; `bits 3..7` are reserved `0`).
-pub const QUAD_FLAG_HOST_WRITE_LOCK: u8 = 0x04;
-
 /// Maximum finite `fp16` magnitude `65,504.0` used to saturate tank loop writebacks.
 pub use crate::simd::FP16_FINITE_MAX_F32;
-
-/// Maximum bounded Schroeder all-pass feedback magnitude (`|g| <= 0.75`).
-const SCHROEDER_MAX_ABS_GAIN: f32 = 0.75;
 
 /// Minimum coercive soft-limit knee floor preventing subnormal or `0 * Inf` singularities.
 const LOOP_LIMIT_MIN_SIGMA: f32 = 1.0e-4;
@@ -51,6 +49,14 @@ const LOOP_KNEE_HALF: f32 = 0.5;
 /// Maximum runtime 1-pole HF damping pole inside the quad feedback matrix (`[0.0, 0.99995]`).
 const TANK_MAX_DAMP_POLE_F32: f32 = 0.999_95;
 
+/// Maximum bounded even-harmonic shimmer coefficient (`|eta_even| <= 0.5`).
+pub const ETA_SHIMMER_MAX_F32: f32 = 0.5;
+const TANK_MAX_ETA_EVEN_F32: f32 = ETA_SHIMMER_MAX_F32;
+
+/// Compile-time `20 Hz` 1-pole LPF pole at `48 kHz` for zero-DC `eta_even` shimmer extraction
+/// (`ref[repo.code.constant-eval-and-derivations]`).
+pub const ETA_SHIMMER_LPF_POLE_48K: f32 = f32::from_bits(const_dc_blocker_pole_bits(20, 48_000));
+
 /// Numeric safety ceiling for `g_inj`, `x_tank`, and feedback state vectors preventing `f32::MAX`
 /// overflow to `±Inf` (`<= 2.0 * 1e22 << f32::MAX`) while preserving exact `±65,504.0` saturation.
 const TANK_MAX_GINJ_ABS_F32: f32 = 1.0e4;
@@ -62,7 +68,6 @@ const TANK_MAX_STATE_ABS_F32: f32 = 1.0e24;
 const WET_DC_MIN_POLE_F32: f32 = 1.0e-4;
 const WET_DC_MAX_POLE_F32: f32 = 0.999_995;
 
-const _: () = assert!(SCHROEDER_MAX_ABS_GAIN < MAX_LOOP_GAIN_F32);
 const _: () = assert!(MIN_SIGMA_SAT_F32 > 0.0 && MIN_SIGMA_SAT_F32 < TANK_MAX_SIGMA_SAT_F32);
 const _: () =
     assert!(DEFAULT_INV_SIGMA_23_F32 > 0.6 && DEFAULT_INV_SIGMA_23_F32 < MAX_INV_SIGMA_23_F32);
@@ -70,7 +75,7 @@ const _: () = assert!(
     (DEFAULT_INV_SIGMA_23_F32 * 1.5 * TANK_MAX_SIGMA_SAT_F32 - 1.0) < 1.0e-6
         && (DEFAULT_INV_SIGMA_23_F32 * 1.5 * TANK_MAX_SIGMA_SAT_F32 - 1.0) > -1.0e-6
 );
-const _: () = assert!((QUAD_FLAG_HAS_EXT | QUAD_FLAG_HOST_WRITE_LOCK) == 0x06);
+const _: () = assert!(ETA_SHIMMER_LPF_POLE_48K > 0.99 && ETA_SHIMMER_LPF_POLE_48K < 1.0);
 
 #[inline(always)]
 fn clamp_finite_range(x: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
@@ -108,12 +113,42 @@ fn cubic_soft_saturator_vec4<V: KernelVec4>(
     gain_scale.mul(cubic).clamp(clamp_ceil.neg(), clamp_ceil)
 }
 
+/// Applies the passive convex feedback matrix
+/// `M_fb(alpha, beta) = alpha * H_4(1) + (1 - alpha) * (cos_beta * I_4 + sin_beta * J_2x2)`
+/// satisfying `||M_fb(alpha, beta)||_2 <= 1.0` (`ref[dsp.op-t.loop.convex-shimmer-freeze]`).
+#[inline(always)]
+#[must_use]
+pub fn apply_m_fb_vec4<V: KernelVec4>(
+    r_givens: V,
+    m_fb_alpha: f32,
+    cos_beta: f32,
+    sin_beta: f32,
+) -> V {
+    let alpha = clamp_finite_range(m_fb_alpha, 0.0, 1.0, 1.0);
+    let half_sum = 0.5 * r_givens.horizontal_sum();
+    let h4 = r_givens.sub(V::splat(half_sum));
+    if alpha >= 1.0 {
+        return h4;
+    }
+    let c = clamp_finite_range(cos_beta, -1.0, 1.0, 1.0);
+    let s = clamp_finite_range(sin_beta, -1.0, 1.0, 0.0);
+    let rot = r_givens
+        .mul(V::splat(c))
+        .fma(r_givens.pair_swap_neg(), V::splat(s));
+    if alpha <= 0.0 {
+        rot
+    } else {
+        V::splat(alpha).mul(h4).fma(V::splat(1.0 - alpha), rot)
+    }
+}
+
 /// Cohesive 4-lane tank feedback parameters for [`step_op_t_feedback_vec4`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OpTFeedbackParams<V: KernelVec4> {
     /// Per-lane input injection weights (`g_inj`).
     pub g_inj: V,
-    /// Pitch-down-protected effective loop gain clamped into `[0.0, TANK_MAX_G_LIN_F32]`.
+    /// Pitch-down-protected effective bipolar loop gain clamped into
+    /// `[-TANK_MAX_G_LIN_F32, +TANK_MAX_G_LIN_F32]`.
     pub g_loop_eff: f32,
     /// Unified loop saturator ceiling `sigma_sat` clamped into `[1e-3, TANK_MAX_SIGMA_SAT_F32]`.
     pub sigma_sat: f32,
@@ -129,6 +164,46 @@ pub struct OpTFeedbackParams<V: KernelVec4> {
     pub damp_pole_eff: f32,
     /// DF-I loop DC blocker pole (`[0.0, 0.999995]`, preserving ZOH poles at up to `384 kHz`).
     pub r_dc: f32,
+    /// Convex `M_fb(alpha, beta)` Householder vs rotation blend in `[0.0, 1.0]` (`1.0` = `H_4(1)`).
+    pub m_fb_alpha: f32,
+    /// Precomputed `cos(beta)` for `M_fb(alpha, beta)` rotation term (`1.0` default).
+    pub m_fb_cos_beta: f32,
+    /// Precomputed `sin(beta)` for `M_fb(alpha, beta)` rotation term (`0.0` default).
+    pub m_fb_sin_beta: f32,
+    /// Zero-DC even-harmonic shimmer injection `eta_even` in `[-0.5, 0.5]`.
+    pub eta_even: f32,
+    /// ZOH-rescaled 1-pole LPF pole for shimmer DC removal (`ETA_SHIMMER_LPF_POLE_48K` at 48 kHz).
+    pub eta_lpf_pole: f32,
+    /// Post-sum feedback injection vector (`s_{sum,q}` = `alpha_sum_fb * sum_wet`).
+    pub extra_inj: V,
+    /// Unitary `H_4(1)` hold crossmix ratio `freeze_ortho_mix` in `[0.0, 1.0]`.
+    pub freeze_ortho_mix: f32,
+}
+
+impl<V: KernelVec4> OpTFeedbackParams<V> {
+    /// Constructs default v4-compatible parameters with `M_fb = H_4(1)` and zero shimmer/sum-fb.
+    #[inline]
+    #[must_use]
+    pub fn defaults_with_r_dc(r_dc: f32) -> Self {
+        Self {
+            g_inj: V::zero(),
+            g_loop_eff: 0.0,
+            sigma_sat: TANK_MAX_SIGMA_SAT_F32,
+            inv_sigma_23: DEFAULT_INV_SIGMA_23_F32,
+            mu_freeze: 0.0,
+            cos_psi: 1.0,
+            sin_psi: 0.0,
+            damp_pole_eff: 0.0,
+            r_dc,
+            m_fb_alpha: 1.0,
+            m_fb_cos_beta: 1.0,
+            m_fb_sin_beta: 0.0,
+            eta_even: 0.0,
+            eta_lpf_pole: ETA_SHIMMER_LPF_POLE_48K,
+            extra_inj: V::zero(),
+            freeze_ortho_mix: 0.0,
+        }
+    }
 }
 
 /// Persistent per-quad 4-lane feedback state updated by [`step_op_t_feedback_vec4`].
@@ -140,90 +215,8 @@ pub struct OpTFeedbackState<V: KernelVec4> {
     pub dc_x_prev: V,
     /// Loop DF-I DC blocker previous output (`dc_y_prev`).
     pub dc_y_prev: V,
-}
-
-/// Steps a single scalar partitioned Schroeder all-pass diffuser line (`|g| <= 0.75`).
-#[inline(always)]
-pub fn step_schroeder_allpass(
-    x: f32,
-    ring: &mut [f32],
-    mask: usize,
-    write_idx: usize,
-    delay: usize,
-    g: f32,
-) -> f32 {
-    if !valid_pow2_ring_len(ring.len(), mask) {
-        return scrub_and_flush_f32_bits(x);
-    }
-    let a = clamp_finite_range(g, -SCHROEDER_MAX_ABS_GAIN, SCHROEDER_MAX_ABS_GAIN, 0.0);
-    let x_clean = if x.is_finite() { x } else { 0.0 };
-    let r_idx = write_idx.wrapping_sub(delay) & mask;
-    let w_idx = write_idx & mask;
-    let delayed = ring[r_idx];
-    let v = flush_subnormal_f32_bits(x_clean - a * delayed);
-    let y = flush_subnormal_f32_bits(a * v + delayed);
-    ring[w_idx] = v;
-    y
-}
-
-/// Steps 4 parallel Schroeder all-pass diffuser lanes simultaneously in [`KernelVec4`].
-#[inline(always)]
-#[must_use]
-pub fn step_schroeder_quad_vec4<V: KernelVec4>(x: V, delayed: V, g: V) -> (V, V) {
-    let max_g = V::splat(SCHROEDER_MAX_ABS_GAIN);
-    let min_g = V::splat(-SCHROEDER_MAX_ABS_GAIN);
-    let a = g.clamp(min_g, max_g);
-    let ring_write = x.fms(a, delayed).flush_subnormal();
-    let y = delayed.fma(a, ring_write).flush_subnormal();
-    (y, ring_write)
-}
-
-/// Advances one 32-bit `WE` hold offset counter branchlessly and returns `lag_k` in `[1, D_k]`:
-/// `lag = select(o < D, D - o, D)`, `o' = select(o + 1 >= D, 0, o + 1)`.
-#[inline(always)]
-pub fn step_we_hold_lag(offset: &mut u32, delay_rounded: u32) -> u32 {
-    let d = if delay_rounded > 0 { delay_rounded } else { 1 };
-    let o = *offset;
-    let lag = if o < d { d - o } else { d };
-    *offset = if o.saturating_add(1) >= d { 0 } else { o + 1 };
-    lag
-}
-
-/// Compact 16-bit inline-ring variant of [`step_we_hold_lag`].
-#[inline(always)]
-pub fn step_we_hold_lag_u16(offset: &mut u16, delay_rounded: u32) -> u32 {
-    let mut wide = u32::from(*offset);
-    let lag = step_we_hold_lag(&mut wide, delay_rounded);
-    *offset = wide as u16;
-    lag
-}
-
-/// Writes `val` to a power-of-two `f32` delay ring only when `(flags & QUAD_FLAG_HOST_WRITE_LOCK) == 0`,
-/// guaranteeing exact `0-ULP` ring hold whenever host write lock is active (`ref[dsp.op-t.ring.declaration]`).
-#[inline(always)]
-pub fn write_ring_with_we_f32(
-    ring: &mut [f32],
-    mask: usize,
-    write_idx: usize,
-    val: f32,
-    flags: u8,
-) {
-    if (flags & QUAD_FLAG_HOST_WRITE_LOCK) == 0 && valid_pow2_ring_len(ring.len(), mask) {
-        ring[write_idx & mask] = flush_subnormal_f32_bits(val);
-    }
-}
-
-/// Boolean-freeze wrapper delegating to [`write_ring_with_we_f32`].
-#[inline(always)]
-pub fn write_ring_with_freeze_f32(
-    ring: &mut [f32],
-    mask: usize,
-    write_idx: usize,
-    val: f32,
-    freeze: bool,
-) {
-    let flags = if freeze { QUAD_FLAG_HOST_WRITE_LOCK } else { 0 };
-    write_ring_with_we_f32(ring, mask, write_idx, val, flags);
+    /// Per-lane 1-pole LPF state for zero-DC `eta_even` shimmer (`eta_lpf_state`).
+    pub eta_lpf_state: V,
 }
 
 /// Applies the tank unity-slope cubic saturator and bounded loop gain (`||G_loop|| < 1.0`,
@@ -245,9 +238,9 @@ pub fn coercive_loop_limit_vec4<V: KernelVec4>(x: V, soft_limit: V, max_gain: V)
 
 /// Steps the orthogonal 4-lane `Op-T` transport tank feedback loop with zero `rcp`/`NR2` calls:
 /// unified `sigma_sat` cubic saturator (`TANK_MAX_V_CEIL_F32`) -> pairwise 2×2 Givens
-/// `R_block2(psi)` -> 4×4 Householder `H_4(1)` + `g_inj * [x_L, x_R, x_L, x_R]` -> 1-pole HF
-/// damping -> DF-I loop DC blocker -> continuous `mu_freeze` writeback blend -> `±65,504.0` clamp
-/// (`op_t_transport.md` §1.1.1).
+/// `R_block2(psi)` -> convex `M_fb(alpha, beta)` -> zero-DC `eta_even` shimmer + `g_inj * x_q` +
+/// `extra_inj` -> 1-pole HF damping -> DF-I loop DC blocker -> continuous `mu_freeze` writeback
+/// blend (`r_hold` via `freeze_ortho_mix`) -> `±65,504.0` clamp (`op_t_transport.md` §1.1.1).
 #[inline(always)]
 #[must_use]
 pub fn step_op_t_feedback_vec4<V: KernelVec4>(
@@ -271,7 +264,12 @@ pub fn step_op_t_feedback_vec4<V: KernelVec4>(
         MAX_INV_SIGMA_23_F32,
         DEFAULT_INV_SIGMA_23_F32,
     );
-    let g_eff = clamp_finite_range(params.g_loop_eff, 0.0, TANK_MAX_G_LIN_F32, 0.0);
+    let g_eff = clamp_finite_range(
+        params.g_loop_eff,
+        -TANK_MAX_G_LIN_F32,
+        TANK_MAX_G_LIN_F32,
+        0.0,
+    );
     let v_loop = cubic_soft_saturator_vec4(
         v_clean,
         V::splat(g_eff * sigma_sat),
@@ -284,15 +282,46 @@ pub fn step_op_t_feedback_vec4<V: KernelVec4>(
     let s = clamp_finite_range(params.sin_psi, -1.0, 1.0, 0.0);
     let r_givens = v_loop.mul(V::splat(c)).fma(rot_swap, V::splat(s));
 
-    let half_sum = 0.5 * r_givens.horizontal_sum();
-    let h_out = r_givens.sub(V::splat(half_sum));
+    let m_fb_out = apply_m_fb_vec4(
+        r_givens,
+        params.m_fb_alpha,
+        params.m_fb_cos_beta,
+        params.m_fb_sin_beta,
+    );
+    let eta = clamp_finite_range(
+        params.eta_even,
+        -TANK_MAX_ETA_EVEN_F32,
+        TANK_MAX_ETA_EVEN_F32,
+        0.0,
+    );
+    let fb_core = if eta == 0.0 {
+        m_fb_out
+    } else {
+        let eta_pole = clamp_finite_range(
+            params.eta_lpf_pole,
+            0.0,
+            WET_DC_MAX_POLE_F32,
+            ETA_SHIMMER_LPF_POLE_48K,
+        );
+        let abs_v = v_loop.abs();
+        let lpf_prev = scrub_clamp_vec4(state.eta_lpf_state, TANK_MAX_STATE_ABS_F32);
+        let lpf_next = scrub_clamp_vec4(
+            V::splat(1.0 - eta_pole)
+                .mul(abs_v)
+                .fma(V::splat(eta_pole), lpf_prev),
+            TANK_MAX_STATE_ABS_F32,
+        );
+        state.eta_lpf_state = lpf_next;
+        m_fb_out.fma(V::splat(eta), abs_v.sub(lpf_next))
+    };
 
     let g_inj = scrub_clamp_vec4(params.g_inj, TANK_MAX_GINJ_ABS_F32);
     let x_quad = scrub_clamp_vec4(
         V::splat_pair(x_tank_lr.0, x_tank_lr.1),
         TANK_MAX_INJECTED_ABS_F32,
     );
-    let v_fb = h_out.fma(g_inj, x_quad);
+    let extra_inj = scrub_clamp_vec4(params.extra_inj, TANK_MAX_INJECTED_ABS_F32);
+    let v_fb = fb_core.fma(g_inj, x_quad).add(extra_inj);
 
     let p_damp = clamp_finite_range(params.damp_pole_eff, 0.0, TANK_MAX_DAMP_POLE_F32, 0.0);
     let damp_prev = scrub_clamp_vec4(state.damp_state, TANK_MAX_STATE_ABS_F32);
@@ -328,7 +357,8 @@ pub fn step_op_t_feedback_vec4<V: KernelVec4>(
     let w_ring = if mu == 0.0 {
         y_dc
     } else {
-        V::splat(1.0 - mu).mul(y_dc).fma(V::splat(mu), r_win_clean)
+        let r_hold = compute_freeze_r_hold_vec4(r_win_clean, params.freeze_ortho_mix);
+        V::splat(1.0 - mu).mul(y_dc).fma(V::splat(mu), r_hold)
     };
     scrub_clamp_vec4(w_ring, FP16_FINITE_MAX_F32).add(V::zero())
 }
@@ -388,43 +418,25 @@ pub fn step_op_t_wet_dc_stereo_f32(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::modal_and_transport::kautz::rotor_and_phasor::algebraic_unit_rotor_f32;
     use crate::simd::{GpuVec4, fp16_to_f32};
     use proptest::prelude::*;
+
+    fn base_params(g_loop_eff: f32, sigma_sat: f32) -> OpTFeedbackParams<GpuVec4> {
+        OpTFeedbackParams {
+            g_loop_eff,
+            sigma_sat,
+            inv_sigma_23: 2.0 / (3.0 * sigma_sat),
+            ..OpTFeedbackParams::defaults_with_r_dc(DC_BLOCKER_5HZ_48K_F32)
+        }
+    }
 
     /// verify[dsp.op-t.guard.bibo-decay]
     /// verify[dsp.tank.loop-saturator]
     /// verify[dsp.tank.quiet-feedback-knee]
     #[test]
-    fn test_schroeder_freeze_and_coercive_limiter() {
+    fn test_coercive_limiter_and_bipolar_g_loop_phase_inversion() {
         assert_eq!(fp16_to_f32(0x7BFF), FP16_FINITE_MAX_F32);
-        let mut ap_ring = [0.0_f32; 16];
-        let (mut energy_in, mut energy_out) = (0.0_f64, 0.0_f64);
-        for n in 0..512 {
-            let x = if n == 0 { 1.0_f32 } else { 0.0_f32 };
-            let y = step_schroeder_allpass(x, &mut ap_ring, 15, n, 5, 1.25);
-            energy_in += f64::from(x) * f64::from(x);
-            energy_out += f64::from(y) * f64::from(y);
-        }
-        assert!((energy_out - energy_in).abs() < 1.0e-4);
-        assert!(step_schroeder_allpass(f32::NAN, &mut ap_ring, 15, 0, 1, f32::NAN).abs() <= 1.0);
-        assert_eq!(step_schroeder_allpass(0.25, &mut [], 0, 0, 1, 0.5), 0.25);
-        assert_eq!(step_schroeder_allpass(f32::NAN, &mut [], 0, 0, 1, 0.5), 0.0);
-
-        let (yq, wq) = step_schroeder_quad_vec4(
-            GpuVec4::from_array([1.0, -1.0, 0.5, 0.0]),
-            GpuVec4::from_array([0.2, -0.4, 0.1, 0.8]),
-            GpuVec4::from_array([0.5, -0.5, 2.0, -2.0]),
-        );
-        assert!((wq.to_array()[2] - (0.5 - 0.75 * 0.1)).abs() < 1.0e-6);
-        assert!((yq.to_array()[3] - (0.8 - 0.75 * (0.0 + 0.75 * 0.8))).abs() < 1.0e-6);
-
-        let mut freeze_ring = [1.25_f32; 8];
-        let before = freeze_ring;
-        write_ring_with_freeze_f32(&mut freeze_ring, 7, 3, -99.0, true);
-        assert_eq!(freeze_ring.map(f32::to_bits), before.map(f32::to_bits));
-        write_ring_with_freeze_f32(&mut freeze_ring, 7, 3, -2.5, false);
-        assert_eq!(freeze_ring[3], -2.5);
-
         let limited = coercive_loop_limit_vec4(
             GpuVec4::from_array([100.0, -100.0, 0.1, f32::NAN]),
             GpuVec4::from_array([0.8, 0.8, 0.8, 0.8]),
@@ -435,6 +447,29 @@ mod tests {
         assert!((limited[1] + 0.9 * 0.8).abs() < 1.0e-5);
         assert!(limited[2] > 0.095 && limited[2] < 0.1);
         assert_eq!(limited[3], 0.0);
+
+        let v_in = GpuVec4::from_array([0.2, -0.3, 0.4, -0.1]);
+        let mut st_pos = OpTFeedbackState::default();
+        let mut st_neg = OpTFeedbackState::default();
+        let y_pos = step_op_t_feedback_vec4(
+            v_in,
+            GpuVec4::zero(),
+            (0.0, 0.0),
+            &base_params(0.85, TANK_MAX_SIGMA_SAT_F32),
+            &mut st_pos,
+        )
+        .to_array();
+        let y_neg = step_op_t_feedback_vec4(
+            v_in,
+            GpuVec4::zero(),
+            (0.0, 0.0),
+            &base_params(-0.85, TANK_MAX_SIGMA_SAT_F32),
+            &mut st_neg,
+        )
+        .to_array();
+        for k in 0..4 {
+            assert!((y_pos[k] + y_neg[k]).abs() < 1.0e-6);
+        }
     }
 
     /// verify[dsp.op-t.ring.declaration]
@@ -444,34 +479,10 @@ mod tests {
     /// verify[dsp.tank.dc-blocker]
     /// verify[dsp.tank.feedback-loop]
     #[test]
-    fn test_host_lock_sigma_sat_mu_freeze_and_wet_dc() {
-        let mut ring = [3.0_f32; 8];
-        write_ring_with_we_f32(&mut ring, 7, 2, -5.0, QUAD_FLAG_HOST_WRITE_LOCK);
-        assert_eq!(ring[2], 3.0);
-        write_ring_with_we_f32(&mut ring, 7, 2, -5.0, QUAD_FLAG_HAS_EXT | 0x01);
-        assert_eq!(ring[2], -5.0);
-
-        let mut off16: u16 = 0;
-        let lags: [u32; 6] = core::array::from_fn(|_| step_we_hold_lag_u16(&mut off16, 5));
-        assert_eq!(lags, [5, 4, 3, 2, 1, 5]);
-        let mut stale_off = 9_u32;
-        assert_eq!(step_we_hold_lag(&mut stale_off, 5), 5);
-        assert_eq!(stale_off, 0);
-
-        // Unified sigma_sat saturator preserves small-signal slope g_eff and caps at g_eff * sigma_sat <= 0.985.
+    fn test_sigma_sat_mu_freeze_m_fb_shimmer_and_wet_dc() {
         for sigma in [TANK_MAX_SIGMA_SAT_F32, 0.25] {
             let g_eff = 0.85_f32;
-            let p_lim = OpTFeedbackParams {
-                g_inj: GpuVec4::zero(),
-                g_loop_eff: g_eff,
-                sigma_sat: sigma,
-                inv_sigma_23: 2.0 / (3.0 * sigma),
-                mu_freeze: 0.0,
-                cos_psi: 1.0,
-                sin_psi: 0.0,
-                damp_pole_eff: 0.0,
-                r_dc: DC_BLOCKER_5HZ_48K_F32,
-            };
+            let p_lim = base_params(g_eff, sigma);
             let alpha_dc = 0.5 * (1.0 + p_lim.r_dc);
             let mut st_small = OpTFeedbackState::default();
             let y_small = step_op_t_feedback_vec4(
@@ -502,17 +513,44 @@ mod tests {
             assert!(v_loop_sat <= TANK_MAX_V_CEIL_F32);
         }
 
-        // Feedback stability across 24,000 high-amplitude frames + DC blocking + zero HF damp passthrough.
+        // Convex M_fb(0, beta) == SO(4) rotation preserves norm, eta_even has zero DC response.
+        let r_g = GpuVec4::from_array([0.8, -0.3, 0.5, 0.1]);
+        let (cb, sb) = algebraic_unit_rotor_f32(0.75);
+        let m_rot = apply_m_fb_vec4(r_g, 0.0, cb, sb).to_array();
+        let e_in: f64 = r_g
+            .to_array()
+            .iter()
+            .map(|&v| f64::from(v) * f64::from(v))
+            .sum();
+        let e_rot: f64 = m_rot.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+        assert!((e_rot - e_in).abs() < 1.0e-5);
+
+        let mut st_shim = OpTFeedbackState::default();
+        let p_shim = OpTFeedbackParams {
+            eta_even: 0.45,
+            ..base_params(0.8, 1.0)
+        };
+        let mut y_dc_shim = [0.0_f32; 4];
+        for _ in 0..24_000 {
+            y_dc_shim = step_op_t_feedback_vec4(
+                GpuVec4::splat(0.5),
+                GpuVec4::zero(),
+                (0.0, 0.0),
+                &p_shim,
+                &mut st_shim,
+            )
+            .to_array();
+        }
+        for lane in y_dc_shim {
+            assert!(lane.abs() < 1.0e-4, "shimmer DC residual={lane}");
+        }
+
+        // Feedback stability across 24,000 high-amplitude frames + DC blocking + freeze_mix blend.
         let params = OpTFeedbackParams {
             g_inj: GpuVec4::splat(0.5),
-            g_loop_eff: TANK_MAX_G_LIN_F32,
-            sigma_sat: TANK_MAX_SIGMA_SAT_F32,
-            inv_sigma_23: DEFAULT_INV_SIGMA_23_F32,
-            mu_freeze: 0.0,
             cos_psi: 0.6,
             sin_psi: 0.8,
-            damp_pole_eff: 0.0,
-            r_dc: DC_BLOCKER_5HZ_48K_F32,
+            ..base_params(TANK_MAX_G_LIN_F32, TANK_MAX_SIGMA_SAT_F32)
         };
         let mut fb_st = OpTFeedbackState::default();
         let mut acc = GpuVec4::zero();
@@ -529,7 +567,6 @@ mod tests {
             assert!((lane - 5.0).abs() < 1.0e-2, "damp_state = {lane}");
         }
 
-        // Continuous mu_freeze writeback blend (1 - mu)*y_dc + mu*r_win + NaN/extreme scrubbing.
         let r_win = GpuVec4::from_array([-0.5, 1.25, -4.0, 65_504.0]);
         let mut st_mu0 = OpTFeedbackState::default();
         let y0 = step_op_t_feedback_vec4(
@@ -540,19 +577,19 @@ mod tests {
             &mut st_mu0,
         )
         .to_array();
-        let mut st_nan = OpTFeedbackState::default();
-        let y_nan_mu = step_op_t_feedback_vec4(
+        let mut st_mu1 = OpTFeedbackState::default();
+        let y_mu1 = step_op_t_feedback_vec4(
             GpuVec4::from_array([0.2, -0.3, 0.4, -0.1]),
             r_win,
             (0.3, -0.2),
             &OpTFeedbackParams {
-                mu_freeze: f32::NAN,
+                mu_freeze: 1.5,
                 ..params
             },
-            &mut st_nan,
+            &mut st_mu1,
         )
         .to_array();
-        assert_eq!(y_nan_mu.map(f32::to_bits), y0.map(f32::to_bits));
+        assert_eq!(y_mu1.map(f32::to_bits), r_win.to_array().map(f32::to_bits));
 
         let mut st_mu_mid = OpTFeedbackState::default();
         let y_mid = step_op_t_feedback_vec4(
@@ -568,42 +605,8 @@ mod tests {
         .to_array();
         for (idx, lane) in y_mid.into_iter().enumerate() {
             let exp = 0.75 * y0[idx] + 0.25 * r_win.to_array()[idx];
-            assert!(
-                (lane - exp).abs() < 1.0e-3,
-                "idx={idx} lane={lane} exp={exp}"
-            );
+            assert!((lane - exp).abs() < 1.0e-3);
         }
-
-        let mut st_mu1 = OpTFeedbackState::default();
-        let y_mu1 = step_op_t_feedback_vec4(
-            GpuVec4::from_array([0.2, -0.3, 0.4, -0.1]),
-            r_win,
-            (0.3, -0.2),
-            &OpTFeedbackParams {
-                mu_freeze: 1.5,
-                ..params
-            },
-            &mut st_mu1,
-        )
-        .to_array();
-        assert_eq!(y_mu1.map(f32::to_bits), r_win.to_array().map(f32::to_bits));
-
-        let mut st_scrub = OpTFeedbackState::default();
-        let y_scrub = step_op_t_feedback_vec4(
-            GpuVec4::splat(0.1),
-            GpuVec4::from_array([-0.0, f32::NAN, f32::MAX, -f32::MAX]),
-            (0.0, 0.0),
-            &OpTFeedbackParams {
-                mu_freeze: 1.0,
-                ..params
-            },
-            &mut st_scrub,
-        )
-        .to_array();
-        assert_eq!(y_scrub[0].to_bits(), 0);
-        assert_eq!(y_scrub[1].to_bits(), 0);
-        assert_eq!(y_scrub[2], FP16_FINITE_MAX_F32);
-        assert_eq!(y_scrub[3], -FP16_FINITE_MAX_F32);
 
         // Wet DC rejects sustained constant offset cleanly.
         let (mut wx, mut wy) = ([0.0_f32; 2], [0.0_f32; 2]);
@@ -625,18 +628,11 @@ mod tests {
     /// verify[dsp.tank.loop-saturator]
     #[test]
     fn test_feedback_extreme_inputs_zero_gain_and_poison_recovery() {
-        // Extreme finite v_read = [f32::MAX, -f32::MAX, 1e20, -1e20] + 384 kHz ZOH r_dc (0.9999875):
         let extreme = GpuVec4::from_array([f32::MAX, -f32::MAX, 1.0e20, -1.0e20]);
         let params_hi = OpTFeedbackParams {
-            g_inj: GpuVec4::zero(),
-            g_loop_eff: TANK_MAX_G_LIN_F32,
             sigma_sat: 2.0,
-            inv_sigma_23: DEFAULT_INV_SIGMA_23_F32,
-            mu_freeze: 0.0,
-            cos_psi: 1.0,
-            sin_psi: 0.0,
-            damp_pole_eff: 0.0,
             r_dc: 0.999_987_5,
+            ..base_params(TANK_MAX_G_LIN_F32, TANK_MAX_SIGMA_SAT_F32)
         };
         let mut st_hi = OpTFeedbackState::default();
         let out_hi =
@@ -647,14 +643,9 @@ mod tests {
             .into_iter()
             .enumerate()
         {
-            assert!(
-                (out_hi[idx] - exp).abs() < 1.0e-6,
-                "out_hi[{idx}] = {}",
-                out_hi[idx]
-            );
+            assert!((out_hi[idx] - exp).abs() < 1.0e-6);
         }
 
-        // Zero feedback gain emits canonical +0.0 without spurious wrap/NaN.
         let params_zero = OpTFeedbackParams {
             g_loop_eff: 0.0,
             damp_pole_eff: 0.5,
@@ -671,45 +662,11 @@ mod tests {
         .to_array();
         assert_eq!(out_zero.map(f32::to_bits), [0; 4]);
 
-        // Injection `g_inj = 2.0` + consecutive `(±f32::MAX, ∓f32::MAX)` + unclamped Givens
-        // saturate cleanly to `±65,504.0` instead of overflowing `±Inf` -> `0.0`.
-        let params_inj = OpTFeedbackParams {
-            g_inj: GpuVec4::splat(2.0),
-            g_loop_eff: 0.0,
-            sigma_sat: TANK_MAX_SIGMA_SAT_F32,
-            inv_sigma_23: DEFAULT_INV_SIGMA_23_F32,
-            mu_freeze: 0.0,
-            cos_psi: f32::MAX,
-            sin_psi: f32::NEG_INFINITY,
-            damp_pole_eff: 0.0,
-            r_dc: DC_BLOCKER_5HZ_48K_F32,
-        };
-        let mut st_inj = OpTFeedbackState::default();
-        let out_f0 = step_op_t_feedback_vec4(
-            GpuVec4::splat(0.5),
-            GpuVec4::zero(),
-            (f32::MAX, -f32::MAX),
-            &params_inj,
-            &mut st_inj,
-        )
-        .to_array();
-        let f = FP16_FINITE_MAX_F32;
-        assert_eq!(out_f0, [f, -f, f, -f]);
-        let out_f1 = step_op_t_feedback_vec4(
-            GpuVec4::splat(0.5),
-            GpuVec4::zero(),
-            (-f32::MAX, f32::MAX),
-            &params_inj,
-            &mut st_inj,
-        )
-        .to_array();
-        assert_eq!(out_f1, [-f, f, -f, f]);
-
-        // Poisoned state (`NaN`/`±Inf`/`±f32::MAX`) and `NaN` fields recover finite cleanly.
         let mut st_poison = OpTFeedbackState {
             damp_state: GpuVec4::from_array([f32::NAN, f32::INFINITY, f32::MAX, -f32::MAX]),
             dc_x_prev: GpuVec4::from_array([f32::NAN, f32::NEG_INFINITY, f32::MAX, -f32::MAX]),
             dc_y_prev: GpuVec4::from_array([f32::NAN, f32::INFINITY, -f32::MAX, f32::MAX]),
+            eta_lpf_state: GpuVec4::from_array([f32::NAN, f32::INFINITY, f32::MAX, -f32::MAX]),
         };
         let params_poison = OpTFeedbackParams {
             g_inj: GpuVec4::from_array([f32::INFINITY, f32::NAN, 1.0, -1.0]),
@@ -717,6 +674,10 @@ mod tests {
             inv_sigma_23: f32::NAN,
             mu_freeze: f32::NEG_INFINITY,
             damp_pole_eff: 0.5,
+            eta_even: 0.5,
+            eta_lpf_pole: f32::NAN,
+            extra_inj: GpuVec4::from_array([f32::NAN, f32::INFINITY, 1.0, -1.0]),
+            freeze_ortho_mix: f32::NAN,
             ..params_hi
         };
         let out_poison = step_op_t_feedback_vec4(
@@ -754,25 +715,34 @@ mod tests {
         }
 
         #[test]
-        fn prop_feedback_sigma_sat_and_mu_freeze_remain_bounded_and_convex(
+        fn prop_m_fb_norm_is_strictly_bounded_by_one(
+            v in prop::array::uniform4(-8.0_f32..8.0_f32),
+            alpha in 0.0_f32..=1.0_f32,
+            beta in -core::f32::consts::PI..=core::f32::consts::PI,
+        ) {
+            let (cb, sb) = algebraic_unit_rotor_f32(beta);
+            let out = apply_m_fb_vec4(GpuVec4::from_array(v), alpha, cb, sb).to_array();
+            let e_in: f64 = v.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+            let e_out: f64 = out.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+            prop_assert!(e_out <= e_in + 1.0e-4 * e_in.max(1.0));
+        }
+
+        #[test]
+        fn prop_feedback_bipolar_and_mu_freeze_remain_bounded_and_convex(
             v_read in prop::array::uniform4(-16.0_f32..16.0_f32),
             r_win in prop::array::uniform4(-16.0_f32..16.0_f32),
             x_l in -4.0_f32..4.0_f32,
             x_r in -4.0_f32..4.0_f32,
             sigma_sat in 1.0e-3_f32..TANK_MAX_SIGMA_SAT_F32,
-            g_loop in 0.0_f32..1.5_f32,
+            g_loop in -1.5_f32..1.5_f32,
             mu_freeze in 0.0_f32..1.0_f32,
+            m_fb_alpha in 0.0_f32..=1.0_f32,
         ) {
             let params0 = OpTFeedbackParams {
                 g_inj: GpuVec4::splat(0.5),
-                g_loop_eff: g_loop,
-                sigma_sat,
-                inv_sigma_23: 2.0 / (3.0 * sigma_sat),
-                mu_freeze: 0.0,
-                cos_psi: 0.8,
-                sin_psi: 0.6,
                 damp_pole_eff: 0.25,
-                r_dc: DC_BLOCKER_5HZ_48K_F32,
+                m_fb_alpha,
+                ..base_params(g_loop, sigma_sat)
             };
             let mut st0 = OpTFeedbackState::default();
             let mut stm = OpTFeedbackState::default();

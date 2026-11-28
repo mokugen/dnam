@@ -78,7 +78,7 @@ pub(crate) fn step_front_svf_ref<B: GraphBackend>(
     y
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "alloc"))]
 mod tests {
     use super::*;
     use proptest::prelude::*;

@@ -158,6 +158,8 @@ On full hold (`mu_freeze >= 1.0 - 1.0e-6` or bit 2 `HOST_WRITE_LOCK` set), the e
 
 When active, any lane with zero `allpass_delays` evaluates $A_k(z) = 1$ with zero cold ring accesses while `R_even` and `R_odd` execute; when all four delays are 0, `H(z)` collapses to lossless memoryless `SO(4)` rotation, preserving 0-ULP identity at zero scattering angle.
 
+Top-of-Frame crossbar taps read `cb_v_read` at `tau_ring_cb = tau_eff - D_os` through memoryless `SO(4)` scattering `Q(theta_eff)` ahead of the stateful Schroeder all-pass ring, keeping crossbar dispersion invariant across pure-crossbar, mixed feedback/wet/freeze, and 384 kHz modes without duplicating cold all-pass storage.
+
 Feedback conditioning applies cold-precomputed `inv_sigma_23` and `sigma_sat = clamp(sigma_knee, 1.0e-3, 4.0)` in one unity-slope cubic saturator (`V_ceil = 4.0`, zero loop reciprocal) ahead of pairwise 2×2 Givens rotation `R_block2(psi)` and passive convex mixing $\mathbf{M}_{\mathrm{fb}}(\alpha, \beta) = \alpha \mathbf{H}_4(\mathbf{1}) + (1 - \alpha)(\cos\beta \mathbf{I}_4 + \sin\beta \mathbf{J}_{2\times 2})$, where $\Vert \mathbf{M}_{\mathrm{fb}} \Vert_2 \le 1$.
 
 The conditioned loop then adds bounded even-harmonic shimmer $\eta_{\mathrm{even}}(|v| - \mathrm{lpf}(|v|))$, causal lower-triangular series coupling $\mathbf{M}_{\mathrm{series}}[q_{\mathrm{dst}}][q_{\mathrm{src}}]$ for $0 \le q_{\mathrm{src}} < q_{\mathrm{dst}} < P_Q$, post-sum feedback tap `alpha_sum_fb`, and input injection.

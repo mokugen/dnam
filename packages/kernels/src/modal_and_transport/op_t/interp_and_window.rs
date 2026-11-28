@@ -297,6 +297,32 @@ pub fn eval_op_t_diagonal_window_vec4<V: KernelVec4>(phases_q32: [u32; 4], mu_wi
     V::splat(1.0).sub(mu).fma(mu, h)
 }
 
+/// Returns `true` when `ramp_phase_off_q16[0..3]` encode a `1/3`-cycle staggered 3-phase
+/// barberpole window spacing (`[off0, off0 + 1/3, off0 + 2/3]`, `ref[dsp.op-t.window.m3-barberpole]`).
+#[inline(always)]
+#[must_use]
+pub const fn is_three_phase_barberpole_offsets(off_q16: [u16; 4]) -> bool {
+    const ONE_THIRD_Q16: u16 = 21_845;
+    const TWO_THIRDS_Q16: u16 = 43_691;
+    let d1 = off_q16[1].wrapping_sub(off_q16[0]);
+    let d2 = off_q16[2].wrapping_sub(off_q16[0]);
+    d1.abs_diff(ONE_THIRD_Q16) <= 2 && d2.abs_diff(TWO_THIRDS_Q16) <= 2
+}
+
+/// Evaluates all 4 lanes of the continuous 3-phase quadratic B-spline barberpole window in
+/// [`KernelVec4`] (`ref[dsp.op-t.window.m3-barberpole]`), preserving exact `B_2` partition of
+/// unity across lanes `0..3` when `mu_win == 1.0`.
+#[inline(always)]
+#[must_use]
+pub fn eval_op_t_bspline_window_vec4<V: KernelVec4>(phases_q32: [u32; 4], mu_win: V) -> V {
+    let p0 = (phases_q32[0] as f32) * Q32_INV_2POW32_F32;
+    let [b0, b1, b2] = bspline_barberpole_3phase_f32(p0);
+    let b3 = quadratic_bspline_tap_f32((phases_q32[3] as f32) * Q32_INV_2POW32_F32);
+    let h = V::from_array([b0, b1, b2, b3]);
+    let mu = mu_win.clamp(V::zero(), V::splat(1.0));
+    V::splat(1.0).sub(mu).fma(mu, h)
+}
+
 /// Computes the per-lane boundary-click-clamped window blend `mu_win,k`:
 /// `max(base, clamp((|S_k| - 0.25) * 4.0, 0.0, 1.0))` where `S_k = span_samples` when
 /// `|ramp_rate_hz| > 1e-6`, else `0.0` (`ref[dsp.op-t.window.partition-of-unity]`).
@@ -317,12 +343,12 @@ pub fn compute_op_t_mu_win_f32(window_depth: f32, span_samples: f32, ramp_rate_h
     base.max(click_guard)
 }
 
-/// Computes pitch-down-protected effective tank loop gain `g_loop,eff` using signed `Q0.32`
-/// ramp increment `ramp_inc_q32` (positive = increasing delay = pitch-down) and scalar unfused
-/// 2-step Newton `rsqrt` with zero `FSQRT` or `FDIV` (`ref[dsp.op-t.window.partition-of-unity]`).
+/// Computes pitch-down-protected effective bipolar tank loop gain `g_loop,eff` using signed
+/// `Q0.32` ramp increment `ramp_inc_q32` (positive = increasing delay = pitch-down) and scalar
+/// unfused 2-step Newton `rsqrt` with zero `FSQRT` or `FDIV` (`ref[dsp.op-t.window.partition-of-unity]`).
 ///
-/// Negative `ramp_inc_q32` (pitch-up shimmer) yields `nu_down == 0.0`, preserving `g_loop`
-/// (clamped to `TANK_MAX_G_LIN_F32`) without attenuation.
+/// Negative `ramp_inc_q32` (pitch-up shimmer) yields `nu_down == 0.0`, preserving bipolar `g_loop`
+/// (clamped to `[-TANK_MAX_G_LIN_F32, +TANK_MAX_G_LIN_F32]`) without attenuation.
 #[inline(always)]
 #[must_use]
 pub fn compute_op_t_pitch_down_g_loop_eff(
@@ -331,7 +357,7 @@ pub fn compute_op_t_pitch_down_g_loop_eff(
     ramp_inc_q32: i32,
 ) -> f32 {
     let g_base = if g_loop.is_finite() {
-        g_loop.clamp(0.0, TANK_MAX_G_LIN_F32)
+        g_loop.clamp(-TANK_MAX_G_LIN_F32, TANK_MAX_G_LIN_F32)
     } else {
         0.0
     };
@@ -352,7 +378,7 @@ pub fn compute_op_t_pitch_down_g_loop_eff(
     let y1 = y0 * (1.5 - h * (y0 * y0));
     let y2 = y1 * (1.5 - h * (y1 * y1));
     let sqrt_u = if u <= 0.0 { 0.0 } else { u * y2 };
-    (g_base * sqrt_u).clamp(0.0, TANK_MAX_G_LIN_F32)
+    (g_base * sqrt_u).clamp(-TANK_MAX_G_LIN_F32, TANK_MAX_G_LIN_F32)
 }
 
 /// Evaluates the centered `M = 2` Hermite-Hann dual-grain partition-of-unity windows
@@ -577,11 +603,31 @@ mod tests {
         assert_eq!(g_up.to_bits(), 0.995_f32.to_bits());
         let g_clamped = compute_op_t_pitch_down_g_loop_eff(0.9995, [1_200.0; 4], -1_000_000);
         assert_eq!(g_clamped.to_bits(), TANK_MAX_G_LIN_BITS);
+        // Bipolar negative g_loop preserves sign and attenuates cleanly under pitch-down.
+        let g_neg_up = compute_op_t_pitch_down_g_loop_eff(-0.995, [1_200.0; 4], -1_000_000);
+        assert_eq!(g_neg_up.to_bits(), (-0.995_f32).to_bits());
+        let g_neg_clamped = compute_op_t_pitch_down_g_loop_eff(-1.5, [1_200.0; 4], -1_000_000);
+        assert_eq!(g_neg_clamped.to_bits(), (-TANK_MAX_G_LIN_F32).to_bits());
         // Pitch-down (positive ramp_inc_q32: +0.125 cycles/sample -> nu_down = 0.75) contracts g_loop.
         let inc_half = 0x2000_0000_i32;
         let g_down = compute_op_t_pitch_down_g_loop_eff(0.995, [6.0, 0.0, 0.0, 0.0], inc_half);
         let expected_down = (0.995_f64 * (1.0 - 0.75_f64).sqrt()) as f32;
         assert!((g_down - expected_down).abs() < 1.0e-5, "g_down={g_down}");
+        let g_neg_down = compute_op_t_pitch_down_g_loop_eff(-0.995, [6.0, 0.0, 0.0, 0.0], inc_half);
+        assert!(
+            (g_neg_down + expected_down).abs() < 1.0e-5,
+            "g_neg_down={g_neg_down}"
+        );
+
+        assert!(is_three_phase_barberpole_offsets([0, 0x5555, 0xAAAB, 0]));
+        assert!(is_three_phase_barberpole_offsets([0, 0x5555, 0xAAAA, 0]));
+        assert!(!is_three_phase_barberpole_offsets([0, 0x8000, 0, 0x8000]));
+        let b_win = eval_op_t_bspline_window_vec4(
+            [0x2000_0000, 0x7555_0000, 0xCAAB_0000, 0x2000_0000],
+            GpuVec4::splat(1.0),
+        )
+        .to_array();
+        assert!((b_win[0] + b_win[1] + b_win[2] - 1.0).abs() < 1.0e-6);
 
         // half_alpha_cubic == 0.5 matches Catmull-Rom Hermite; 0.0 matches linear interpolation.
         assert_eq!(compute_half_alpha_cubic_f32(0.5, 0.0), 0.5);

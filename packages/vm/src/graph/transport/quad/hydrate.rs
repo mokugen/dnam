@@ -4,15 +4,17 @@
 use core::f32::consts::PI;
 
 use dnam_kernels::{
-    QUAD_FLAG_HAS_EXT, QUAD_FLAG_HOST_WRITE_LOCK, TANK_MAX_G_LIN_F32, TANK_MAX_SIGMA_SAT_F32,
-    algebraic_unit_rotor_f32, compute_half_alpha_cubic_f32, compute_op_t_pitch_down_g_loop_eff,
+    ETA_SHIMMER_LPF_POLE_48K, ETA_SHIMMER_MAX_F32, QUAD_FLAG_HAS_EXT, QUAD_FLAG_HOST_WRITE_LOCK,
+    TANK_MAX_G_LIN_F32, TANK_MAX_SIGMA_SAT_F32, algebraic_unit_rotor_f32,
+    compute_half_alpha_cubic_f32, compute_op_t_pitch_down_g_loop_eff,
+    is_three_phase_barberpole_offsets,
 };
 
 use crate::bin::arena_wire::TransportQuadWire;
 use crate::control::bus::laws::{quantize_transport_lfo_inc_q32, quantize_transport_ramp_inc_q32};
 use crate::math::{
-    DC_BLOCKER_5HZ_48K_F32, clamp_finite_f32, const_abs_f64, f32_to_fp16, floor_f32, fp16_to_f32,
-    powf_f64, rcp_nr6_f64,
+    DC_BLOCKER_5HZ_48K_F32, clamp_finite_f32, const_abs_f32, const_abs_f64, f32_to_fp16, floor_f32,
+    fp16_to_f32, powf_f64, rcp_nr6_f64,
 };
 use crate::types::VmError;
 
@@ -48,6 +50,94 @@ fn zoh_scale_pole(
     } else {
         (powf_f64(f64::from(raw), rho_vm) as f32).clamp(lo, hi)
     }
+}
+
+#[inline]
+fn decode_v4_ext(wire: &TransportQuadWire, quad_idx: usize) -> DecodedQuadV4Ext {
+    let all_zero = wire.lfo_rate_ratio_fp16.iter().all(|v| v.get() == 0)
+        && wire.m_series_fp16.iter().all(|v| v.get() == 0)
+        && wire.m_tap_fp16.iter().all(|v| v.get() == 0)
+        && wire.m_fb_alpha_fp16.get() == 0
+        && wire.m_fb_beta_fp16.get() == 0
+        && wire.am_depth_fp16.get() == 0
+        && wire.eta_even_fp16.get() == 0
+        && wire.alpha_sum_fb_fp16.get() == 0
+        && wire.freeze_ortho_mix_fp16.get() == 0;
+    if all_zero {
+        return DecodedQuadV4Ext {
+            base_lfo_rate_ratio: [1.0; 4],
+            m_series_row: [0.0; 3],
+            base_m_tap: [1.0; 4],
+            m_fb_alpha: 1.0,
+            m_fb_cos_beta: 1.0,
+            m_fb_sin_beta: 0.0,
+            am_depth: 0.0,
+            eta_even: 0.0,
+            alpha_sum_fb: 0.0,
+            freeze_ortho_mix: 0.0,
+        };
+    }
+
+    let mut base_lfo_rate_ratio = [1.0_f32; 4];
+    let mut base_m_tap = [0.0_f32; 4];
+    for k in 0..4 {
+        let ratio_bits = wire.lfo_rate_ratio_fp16[k].get();
+        base_lfo_rate_ratio[k] = if ratio_bits == 0 {
+            1.0
+        } else {
+            clamp_finite_f32(fp16_to_f32(ratio_bits), 0.0, 16.0, 1.0)
+        };
+        base_m_tap[k] = clamp_finite_f32(fp16_to_f32(wire.m_tap_fp16[k].get()), 0.0, 1.0, 0.0);
+    }
+
+    let dec_series =
+        |i: usize| clamp_finite_f32(fp16_to_f32(wire.m_series_fp16[i].get()), -2.0, 2.0, 0.0);
+    let m_series_row = match quad_idx {
+        1 => [dec_series(0), 0.0, 0.0],
+        2 => [dec_series(1), dec_series(2), 0.0],
+        3 => [dec_series(3), dec_series(4), dec_series(5)],
+        _ => [0.0; 3],
+    };
+
+    let m_fb_alpha = clamp_finite_f32(fp16_to_f32(wire.m_fb_alpha_fp16.get()), 0.0, 1.0, 1.0);
+    let m_fb_beta = clamp_finite_f32(fp16_to_f32(wire.m_fb_beta_fp16.get()), -PI, PI, 0.0);
+    let (m_fb_cos_beta, m_fb_sin_beta) = algebraic_unit_rotor_f32(m_fb_beta);
+    let am_depth = clamp_finite_f32(fp16_to_f32(wire.am_depth_fp16.get()), -1.0, 1.0, 0.0);
+    let eta_even = clamp_finite_f32(
+        fp16_to_f32(wire.eta_even_fp16.get()),
+        -ETA_SHIMMER_MAX_F32,
+        ETA_SHIMMER_MAX_F32,
+        0.0,
+    );
+    let alpha_sum_fb = clamp_finite_f32(fp16_to_f32(wire.alpha_sum_fb_fp16.get()), -0.5, 0.5, 0.0);
+    let freeze_ortho_mix =
+        clamp_finite_f32(fp16_to_f32(wire.freeze_ortho_mix_fp16.get()), 0.0, 1.0, 0.0);
+
+    DecodedQuadV4Ext {
+        base_lfo_rate_ratio,
+        m_series_row,
+        base_m_tap,
+        m_fb_alpha,
+        m_fb_cos_beta,
+        m_fb_sin_beta,
+        am_depth,
+        eta_even,
+        alpha_sum_fb,
+        freeze_ortho_mix,
+    }
+}
+
+struct DecodedQuadV4Ext {
+    base_lfo_rate_ratio: [f32; 4],
+    m_series_row: [f32; 3],
+    base_m_tap: [f32; 4],
+    m_fb_alpha: f32,
+    m_fb_cos_beta: f32,
+    m_fb_sin_beta: f32,
+    am_depth: f32,
+    eta_even: f32,
+    alpha_sum_fb: f32,
+    freeze_ortho_mix: f32,
 }
 
 impl TransportQuadHotCompact {
@@ -157,7 +247,12 @@ impl TransportQuadHotCompact {
             self.ramp_spans_samples[k] = ((f64::from(s_w) * scale) as f32).clamp(0.0, max_span);
         }
 
-        let base_g_loop = clamp_finite_f32(wire.g_loop.get(), 0.0, TANK_MAX_G_LIN_F32, 0.0);
+        let base_g_loop = clamp_finite_f32(
+            wire.g_loop.get(),
+            -TANK_MAX_G_LIN_F32,
+            TANK_MAX_G_LIN_F32,
+            0.0,
+        );
         self.g_loop = base_g_loop;
 
         let sigma_sat = clamp_finite_f32(
@@ -186,9 +281,25 @@ impl TransportQuadHotCompact {
             clamp_finite_f32(fp16_to_f32(wire.window_depth_fp16.get()), 0.0, 1.0, 0.0);
         self.window_depth_fp16 = f32_to_fp16(base_window_depth);
 
+        let v4 = decode_v4_ext(wire, cfg.quad_idx);
+        let eta_lpf_pole_zoh = zoh_scale_pole(
+            ETA_SHIMMER_LPF_POLE_48K,
+            cfg.rho_vm,
+            LOOP_DC_ZOH_MIN,
+            LOOP_DC_ZOH_MAX,
+            -1.0,
+            exact_48k,
+        );
+
         let base_lfo_rate_hz = clamp_finite_f32(wire.lfo_rate_hz.get(), 0.0, 16.0, 0.0);
-        let base_ramp_rate_hz = clamp_finite_f32(wire.ramp_rate_hz.get(), -16.0, 16.0, 0.0);
-        let max_lfo = base_lfo_depths.iter().copied().fold(0.0_f32, f32::max);
+        let base_ramp_rate_hz = clamp_finite_f32(wire.ramp_rate_hz.get(), -64.0, 64.0, 0.0);
+        let max_lfo = base_lfo_depths.iter().copied().fold(0.0_f32, f32::max).max(
+            if const_abs_f32(v4.am_depth) > 0.0 {
+                1.0
+            } else {
+                0.0
+            },
+        );
         self.lfo_inc_q32 = quantize_transport_lfo_inc_q32(base_lfo_rate_hz, max_lfo, inv_fs_vm);
         self.ramp_inc_q32 = quantize_transport_ramp_inc_q32(base_ramp_rate_hz, inv_fs_vm);
         let g_eff_cold = compute_op_t_pitch_down_g_loop_eff(
@@ -202,6 +313,8 @@ impl TransportQuadHotCompact {
         self.flags = if has_ext { QUAD_FLAG_HAS_EXT } else { 0 };
         (self._pad8, self._pad16) = (0, 0);
         let (_, base_allpass_g, _, _) = compute_schroeder_requirements(wire, cfg.rho_vm);
+        let has_wet_taps = self.wet_tap_l_fp16.iter().any(|&w| (w & 0x7FFF) != 0)
+            || self.wet_tap_r_fp16.iter().any(|&w| (w & 0x7FFF) != 0);
 
         Ok(QuadColdMeta {
             quad_idx: cfg.quad_idx as u8,
@@ -219,6 +332,22 @@ impl TransportQuadHotCompact {
             base_lfo_depths,
             base_input_gains,
             base_allpass_g,
+            base_lfo_rate_ratio: v4.base_lfo_rate_ratio,
+            m_series_row: v4.m_series_row,
+            base_m_tap: v4.base_m_tap,
+            m_fb_alpha: v4.m_fb_alpha,
+            m_fb_cos_beta: v4.m_fb_cos_beta,
+            m_fb_sin_beta: v4.m_fb_sin_beta,
+            am_depth: v4.am_depth,
+            eta_even: v4.eta_even,
+            eta_lpf_pole_zoh,
+            alpha_sum_fb: v4.alpha_sum_fb,
+            freeze_ortho_mix: v4.freeze_ortho_mix,
+            use_bspline_window: is_three_phase_barberpole_offsets(self.ramp_phase_off_q16),
+            has_wet_or_series_out: has_wet_taps || const_abs_f32(v4.alpha_sum_fb) > 0.0,
+            cb_tap_mask: 0,
+            d_os: 0.0,
+            d_os_tap: [0.0; 4],
         })
     }
 
@@ -265,7 +394,7 @@ mod tests {
             fs_vm: 48_000.0,
             rho_vm: 1.0,
             declared_max_delay_48k: 47,
-            ext_ring_pow2_frames: 7,
+            ext_ring_pow2_frames: 0,
             dc_blocker_pole_5hz: DC_BLOCKER_5HZ_48K_F32,
         };
         let (q0, meta0) = TransportQuadHotCompact::from_wire(&w0, &cfg0).unwrap();
@@ -335,5 +464,58 @@ mod tests {
                 .unwrap_err(),
             VmError::InvalidSampleRate
         );
+    }
+
+    #[test]
+    fn test_v4_ext_legacy_all_zero_vs_explicit_decode_and_bipolar_clamps() {
+        let cfg0 = QuadHydrateConfig {
+            quad_idx: 2,
+            fs_vm: 48_000.0,
+            rho_vm: 1.0,
+            declared_max_delay_48k: 64,
+            ext_ring_pow2_frames: 7,
+            dc_blocker_pole_5hz: DC_BLOCKER_5HZ_48K_F32,
+        };
+        let mut legacy = TransportQuadWire::new_zeroed();
+        legacy.delay_samples = [40.0; 4].map(F32::new);
+        legacy.g_loop = F32::new(-1.5);
+        legacy.ramp_rate_hz = F32::new(-72.0);
+        let (q_leg, m_leg) = TransportQuadHotCompact::from_wire(&legacy, &cfg0).unwrap();
+        assert!((q_leg.g_loop + TANK_MAX_G_LIN_F32).abs() < 1.0e-7);
+        assert_eq!(m_leg.base_ramp_rate_hz, -64.0);
+        assert_eq!(m_leg.base_lfo_rate_ratio, [1.0; 4]);
+        assert_eq!(m_leg.base_m_tap, [1.0; 4]);
+        assert_eq!(m_leg.m_fb_alpha, 1.0);
+        assert_eq!(m_leg.m_fb_cos_beta, 1.0);
+        assert_eq!(m_leg.m_fb_sin_beta, 0.0);
+
+        let mut v4w = legacy;
+        v4w.lfo_rate_hz = F32::new(4.0);
+        v4w.am_depth_fp16 = U16::new(f32_to_fp16(0.5));
+        v4w.m_fb_alpha_fp16 = U16::new(0); // explicit 0.0 SO(4) when [128..168) is nonzero
+        v4w.m_fb_beta_fp16 = U16::new(f32_to_fp16(0.5));
+        v4w.m_tap_fp16 = [1.0, 0.25, 0.0, 0.75].map(|v| U16::new(f32_to_fp16(v)));
+        v4w.lfo_rate_ratio_fp16 = [0.0, 1.5, 2.0, 0.5].map(|v| U16::new(f32_to_fp16(v)));
+        v4w.m_series_fp16 = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6].map(|v| U16::new(f32_to_fp16(v)));
+        v4w.eta_even_fp16 = U16::new(f32_to_fp16(-0.3));
+        v4w.alpha_sum_fb_fp16 = U16::new(f32_to_fp16(0.25));
+        v4w.freeze_ortho_mix_fp16 = U16::new(f32_to_fp16(0.8));
+        let (q_v4, m_v4) = TransportQuadHotCompact::from_wire(&v4w, &cfg0).unwrap();
+        assert!(
+            q_v4.lfo_inc_q32 > 0,
+            "AM depth must drive LFO even at zero depth"
+        );
+        assert_eq!(m_v4.m_fb_alpha, 0.0);
+        assert!(
+            const_abs_f32(
+                m_v4.m_fb_cos_beta * m_v4.m_fb_cos_beta + m_v4.m_fb_sin_beta * m_v4.m_fb_sin_beta
+                    - 1.0
+            ) < 1.0e-5
+        );
+        assert_eq!(m_v4.base_lfo_rate_ratio[0], 1.0);
+        assert_eq!(m_v4.base_lfo_rate_ratio[1], 1.5);
+        assert_eq!(m_v4.base_m_tap, [1.0, 0.25, 0.0, 0.75]);
+        assert!((m_v4.m_series_row[0] - 0.2).abs() < 1.0e-3);
+        assert!((m_v4.m_series_row[1] - 0.3).abs() < 1.0e-3);
     }
 }
