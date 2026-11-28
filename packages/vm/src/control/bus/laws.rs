@@ -1,4 +1,4 @@
-//! Gauge-invariant `eff_z_stage` modulation sensitivity laws, continuous passive `freeze_mix`
+//! Gauge-invariant `z_stage` modulation sensitivity laws, continuous passive `freeze_mix`
 //! and stage `tank_dry_mix` rules, `Op-T` `Q32` phase increments, `Op-N[Pre]` clamps, `SensoryQuad`
 //! VCA bias, `Op-P` phasors, and per-block / per-`CoreQuad` / per-lane `ADAA` / `ParaLRU` / `TPT-SVF`
 //! scaling (`#![no_std]`, `#![forbid(unsafe_code)]`, `ref[dsp.ctrl.dispatch.modulation-laws]`).
@@ -123,7 +123,7 @@ pub fn eval_global_stage_mods(
 }
 
 /// Evaluates per-block (`Lite`–`Pro`) or per-`CoreQuad` (`Ultra`) `PolyADAA1` linear scale (`exp2`)
-/// and `ParaLRU` signed bias delta (`theta_lru`) from `stage_targets` + `eff_z_stage`.
+/// and `ParaLRU` signed bias delta (`theta_lru`) from `stage_targets` + `z_stage`.
 pub fn eval_block_and_group_adaa_lru(
     targets_and_z: (&[f32; 32], &[f32; 8]),
     lite_mods_fp16: &[u16; 96],

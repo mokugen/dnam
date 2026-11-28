@@ -236,6 +236,9 @@ pub(super) fn validate_cp1_overflow(bytes: &[u8], num_controls: usize) -> Result
     if bytes.is_empty() {
         return Ok(());
     }
+    if bytes.starts_with(&crate::control::bus::load::wire_gra::GRA_STREAM_MAGIC) {
+        return crate::control::bus::load::wire_gra::validate_overflow_gra_stream(bytes);
+    }
     let (hdr, rem) =
         Cp1StreamHeaderWire::read_from_prefix(bytes).or(Err(VmError::InvalidCp1Stream))?;
     if hdr.magic != CP1_STREAM_MAGIC
@@ -286,8 +289,13 @@ pub(super) fn validate_cp1_overflow(bytes: &[u8], num_controls: usize) -> Result
     let total_payload = base_bytes
         .checked_add(ultra_bytes)
         .ok_or(VmError::InvalidCp1Stream)?;
-    if payload.len() != total_payload {
+    if payload.len() < total_payload {
         return Err(VmError::InvalidCp1Stream);
+    }
+    if payload.len() > total_payload {
+        crate::control::bus::load::wire_gra::validate_overflow_gra_stream(
+            &payload[total_payload..],
+        )?;
     }
     Ok(())
 }

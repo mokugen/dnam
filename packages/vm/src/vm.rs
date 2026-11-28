@@ -4,7 +4,15 @@
 
 #[cfg(feature = "alloc")]
 pub mod dynamic;
+mod rt_shims;
 mod stage_latch;
+
+pub use rt_shims::{
+    sona_vm_apply_tempo_bpm_with_subdiv_default, sona_vm_clear_saturation_flags_default,
+    sona_vm_process_block_default, sona_vm_process_tick16_default,
+    sona_vm_step_control_tick_default, sona_vm_step_frame_default,
+    sona_vm_sync_transport_beat_phase_default,
+};
 
 use dnam_kernels::QUAD_FLAG_HOST_WRITE_LOCK;
 
@@ -272,13 +280,50 @@ impl<'a, B: GraphBackend> SonaVm<'a, B> {
 
     /// Evaluates active `"TSYN"` tempo-sync mappings at `bpm` (`0` when no rows apply).
     pub fn apply_tempo_bpm(&mut self, bpm: f32) -> usize {
+        self.apply_tempo_bpm_with_subdiv(bpm, None)
+    }
+
+    /// Evaluates active `"TSYN"` tempo-sync mappings at `bpm` with optional canonical
+    /// `subdivision_override` (`0..=11`, `0 FDIV`).
+    pub fn apply_tempo_bpm_with_subdiv(
+        &mut self,
+        bpm: f32,
+        subdivision_override: Option<u8>,
+    ) -> usize {
         if !bpm.is_finite() {
             self.slab.cold_mut().saturation_flags |= saturation_flags::INVALID_NONFINITE;
             return 0;
         }
         let cold = self.slab.cold_mut();
         if let Some(bus) = cold.ctrl_bus.as_mut() {
-            bus.apply_tempo_bpm(bpm)
+            bus.apply_tempo_bpm_with_subdiv(bpm, subdivision_override)
+        } else {
+            0
+        }
+    }
+
+    /// Synchronizes live `TSYN` `Q64`/`Q32` phase locking from host beat position and BPM.
+    pub fn sync_transport_beat_phase(
+        &mut self,
+        beat_pos: f64,
+        bpm: f32,
+        subdivision_override: Option<u8>,
+        phase_offset_q32: u32,
+        jump_policy: crate::control::TransportJumpPolicy,
+    ) -> u32 {
+        if !beat_pos.is_finite() || !bpm.is_finite() {
+            self.slab.cold_mut().saturation_flags |= saturation_flags::INVALID_NONFINITE;
+            return 0;
+        }
+        let cold = self.slab.cold_mut();
+        if let Some(bus) = cold.ctrl_bus.as_mut() {
+            bus.sync_transport_beat_phase(
+                beat_pos,
+                bpm,
+                subdivision_override,
+                phase_offset_q32,
+                jump_policy,
+            )
         } else {
             0
         }
@@ -320,19 +365,6 @@ impl<'a, B: GraphBackend> SonaVm<'a, B> {
     /// Restores deterministic resting zero equilibrium while preserving `HOST_WRITE_LOCK` (bit 2).
     pub fn reset(&mut self) {
         reset_to_dc_equilibrium(&mut self.slab);
-    }
-
-    /// Enables or disables optional live OU analog drift (automatically bypassed on `RenderMode::Master`).
-    #[inline(never)]
-    pub fn set_live_analog_drift_enabled(&mut self, enabled: bool) {
-        let scrubbed = if let Some(bus) = self.slab.cold_mut().ctrl_bus.as_mut() {
-            bus.set_live_analog_drift_enabled(enabled)
-        } else {
-            false
-        };
-        if scrubbed {
-            crate::graph::latch_immediate_at_init_or_reset(&mut self.slab);
-        }
     }
 
     /// Returns processing latency in host samples (`7`/`0` in `Live`, `37`/`31`/`0` in `Master`).
@@ -390,61 +422,6 @@ impl<'a, B: GraphBackend> SonaVm<'a, B> {
     pub fn slab_mut(&mut self) -> &mut SonaHotSlab<'a, B> {
         &mut self.slab
     }
-}
-
-/// Concrete RT disassembly audit root: `DefaultMathBackend` block execution.
-#[inline(never)]
-pub fn sona_vm_process_block_default(
-    vm: &mut SonaVm<'_, DefaultMathBackend>,
-    in_l: &[f32],
-    in_r: &[f32],
-    out_l: &mut [f32],
-    out_r: &mut [f32],
-) -> Result<(), VmError> {
-    vm.process_block(in_l, in_r, out_l, out_r)
-}
-
-/// Concrete RT disassembly audit root: `DefaultMathBackend` `16`-frame tick execution.
-#[inline(never)]
-pub fn sona_vm_process_tick16_default(
-    vm: &mut SonaVm<'_, DefaultMathBackend>,
-    in_l: &[f32; 16],
-    in_r: &[f32; 16],
-    out_l: &mut [f32; 16],
-    out_r: &mut [f32; 16],
-) -> Result<(), VmError> {
-    vm.process_tick16_const(in_l, in_r, out_l, out_r)
-}
-
-/// Concrete RT disassembly audit root: `DefaultMathBackend` single-frame step.
-#[inline(never)]
-pub fn sona_vm_step_frame_default(
-    vm: &mut SonaVm<'_, DefaultMathBackend>,
-    in_l: f32,
-    in_r: f32,
-) -> Result<(f32, f32), VmError> {
-    vm.step_frame(in_l, in_r)
-}
-
-/// Concrete RT disassembly audit root: `DefaultMathBackend` `3 kHz` control boundary step.
-#[inline(never)]
-pub fn sona_vm_step_control_tick_default(vm: &mut SonaVm<'_, DefaultMathBackend>) {
-    vm.step_control_tick_3khz();
-}
-
-/// Concrete RT disassembly audit root: `DefaultMathBackend` live analog drift toggle & scrub.
-#[inline(never)]
-pub fn sona_vm_set_live_analog_drift_enabled_default(
-    vm: &mut SonaVm<'_, DefaultMathBackend>,
-    enabled: bool,
-) {
-    vm.set_live_analog_drift_enabled(enabled);
-}
-
-/// Concrete RT disassembly audit root: `DefaultMathBackend` telemetry saturation flag clear.
-#[inline(never)]
-pub fn sona_vm_clear_saturation_flags_default(vm: &mut SonaVm<'_, DefaultMathBackend>) {
-    vm.clear_saturation_flags();
 }
 
 #[cfg(test)]
@@ -520,8 +497,19 @@ mod tests {
         assert!(vm.telemetry().host_write_lock);
         vm.set_op_t_write_enable(false);
         assert!(!vm.telemetry().host_write_lock);
-        sona_vm_set_live_analog_drift_enabled_default(&mut vm, true);
-        sona_vm_set_live_analog_drift_enabled_default(&mut vm, false);
+        assert_eq!(
+            sona_vm_apply_tempo_bpm_with_subdiv_default(&mut vm, 120.0, Some(4)),
+            0
+        );
+        let locked_q32 = sona_vm_sync_transport_beat_phase_default(
+            &mut vm,
+            0.25,
+            120.0,
+            Some(4),
+            0,
+            crate::control::TransportJumpPolicy::ImmediatePhaseLock,
+        );
+        assert_eq!(locked_q32, 0x4000_0000);
         let (yl, yr) = sona_vm_step_frame_default(&mut vm, f32::INFINITY, 200.0).unwrap();
         assert_eq!((yl, yr), (0.0, 0.0));
         assert_ne!(

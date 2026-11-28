@@ -132,7 +132,10 @@ pub struct SonaColdTail<'a, B: GraphBackend> {
     pub zoh: ZohRateContext,
     pub latched_stage_params: [f32; 32],
     pub latched_z_stage: [f32; 8],
+    pub latched_z_head: [f32; 8],
     pub latched_op_t_q: [f32; 16],
+    pub latched_slot31_lr: [f32; 2],
+    pub ctrl_latch_pending: bool,
     pub lane_g_scale: [f32; MAX_TOTAL_SONA_LANES],
     pub lane_k_delta: [f32; MAX_TOTAL_SONA_LANES],
     pub lane_wf_delta: [f32; MAX_TOTAL_SONA_LANES],
@@ -227,7 +230,10 @@ impl<B: GraphBackend> SonaColdTail<'_, B> {
             zoh: ZohRateContext::default(),
             latched_stage_params: [0.0; 32],
             latched_z_stage: [0.0; 8],
+            latched_z_head: [0.0; 8],
             latched_op_t_q: [0.0; 16],
+            latched_slot31_lr: [1.0; 2],
+            ctrl_latch_pending: false,
             lane_g_scale: [1.0; MAX_TOTAL_SONA_LANES],
             lane_k_delta: [0.0; MAX_TOTAL_SONA_LANES],
             lane_wf_delta: [0.0; MAX_TOTAL_SONA_LANES],
@@ -271,6 +277,7 @@ impl<B: GraphBackend> SonaColdTail<'_, B> {
         crate::graph::oversample::MasterCtrlSnapshotCold {
             latched_stage_params: self.latched_stage_params,
             latched_z_stage: self.latched_z_stage,
+            latched_z_head: self.latched_z_head,
             lane_g_scale: self.lane_g_scale,
             lane_k_delta: self.lane_k_delta,
             lane_wf_delta: self.lane_wf_delta,
@@ -322,7 +329,10 @@ impl<B: GraphBackend> SonaColdTail<'_, B> {
         self.zoh = ZohRateContext::default();
         self.latched_stage_params = [0.0; 32];
         self.latched_z_stage = [0.0; 8];
+        self.latched_z_head = [0.0; 8];
         self.latched_op_t_q = [0.0; 16];
+        self.latched_slot31_lr = [1.0; 2];
+        self.ctrl_latch_pending = false;
         self.lane_g_scale = [1.0; MAX_TOTAL_SONA_LANES];
         self.lane_k_delta = [0.0; MAX_TOTAL_SONA_LANES];
         self.lane_wf_delta = [0.0; MAX_TOTAL_SONA_LANES];

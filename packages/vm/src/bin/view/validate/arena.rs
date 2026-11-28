@@ -148,14 +148,19 @@ pub(in crate::bin::view) fn validate_arena0_and_quads(
         return Err(VmError::InvalidCp1Stream);
     }
 
-    if arena0.control_bus_lite.reserved_ctrl_fp16.get() != 0
-        || !arena0
-            .control_bus_lite
-            .reserved_gra_scalars
-            .iter()
-            .all(|&b| b == 0)
-    {
+    if arena0.control_bus_lite.reserved_ctrl_fp16.get() != 0 {
         return Err(VmError::InvalidArenaHeader);
+    }
+    if !arena0
+        .control_bus_lite
+        .reserved_gra_scalars
+        .iter()
+        .all(|&b| b == 0)
+    {
+        crate::control::bus::load::wire_gra::validate_inline_gra0(
+            &arena0.control_bus_lite,
+            arena3.map(|a| &a.control_bus_ultra_delta),
+        )?;
     }
 
     if !arena0._pad_front_svf_lite.iter().all(|&b| b == 0) {
@@ -280,7 +285,7 @@ mod tests {
             VmError::InvalidArenaHeader
         );
 
-        // Retired `ou_to_z_stage_ultra_fp16` `[160..164]` fails closed when non-zero in v4.0.
+        // Retired Arena 3 analog projection `[160..164]` fails closed when non-zero in v4.0.
         let mut a3_ou = a3;
         a3_ou.control_bus_ultra_delta.stage_latent_ctrl_ultra_fp16[160] = U16::new(0x3C00);
         assert_eq!(

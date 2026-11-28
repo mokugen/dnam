@@ -7,15 +7,17 @@ pub mod bus;
 pub mod cp1;
 pub mod descriptor;
 pub mod exact_int;
+pub mod gra;
 pub mod tempo;
 
 pub use bus::dispatch::{
-    ANTI_ZIPPER_SNAP_EPS, DEFAULT_ANTI_ZIPPER_POLE, STAGE_TARGET_SLOTS, control_stride_for_rate,
-    control_tick_ratio,
+    ANTI_ZIPPER_SNAP_EPS, DEFAULT_ANTI_ZIPPER_POLE, MICRO_RAMP_FRAMES, STAGE_TARGET_SLOTS,
+    control_stride_for_rate, control_tick_ratio, is_unramped_kautz_or_psi_slot,
+    micro_ramp_alpha_chunk,
 };
 pub use bus::{
-    ControlBus, ControlBusBacking, ControlTsynBacking, DefaultControlBus,
-    step_control_frame_default, step_control_tick_3khz_default,
+    ControlBus, ControlBusBacking, ControlTsynBacking, DefaultControlBus, GraRampBank,
+    HostTempoPhaseLock, step_control_frame_default, step_control_tick_3khz_default,
 };
 pub use cp1::{
     Cp1ContributorSlot, count_distinct_contributor_controls, decode_cp1_contributors,
@@ -26,12 +28,18 @@ pub use exact_int::{
     EXACT_SQUARE_WORDS, EXACT_SUM_WORDS, ExactIntFactorAccumulator, ExactIntMainAccumulator,
     MAX_EXACT_CONTRIBUTORS,
 };
+pub use gra::{
+    GRA_OUT_DELTA_DIM, GRA_RAMP_VEC_LEN, GraBaseWeights, GraBiboReportF32, GraStageTargetBoundsF32,
+    GraTierProfile, GraUltraWeights, audit_gra_bibo_hull_f32, eval_slot31_stereo_am_gains,
+};
 pub use tempo::{
-    CANONICAL_SUBDIVISION_RATIOS, ClockTrackerState, OrderedClockPulseTracker, TempoSyncEvalResult,
-    TempoSyncMode, TransportJumpPolicy, apply_tsyn_table, eval_3node_calibration_f64,
-    eval_event_rate_aware_step, eval_tsyn_row_physical, eval_tsyn_target_value,
-    host_frame_q64_increment, invert_tsyn_lobatto_anchors, smooth_relock_q32_tick,
-    subdivision_phase_q32,
+    CANONICAL_SUBDIV_FREQ_RATIO_F64, CANONICAL_SUBDIV_PERIOD_BEATS_F64,
+    CANONICAL_SUBDIV_QUARTER_IDX, CANONICAL_SUBDIVISION_RATIOS, ClockTrackerState,
+    OrderedClockPulseTracker, TempoSyncEvalResult, TempoSyncMode, TransportJumpPolicy,
+    TsynValueBuffers, apply_tsyn_table, apply_tsyn_table_with_subdiv, eval_3node_calibration_f64,
+    eval_event_rate_aware_step, eval_tsyn_row_physical, eval_tsyn_row_physical_with_subdiv,
+    eval_tsyn_target_value, eval_tsyn_target_value_with_subdiv, host_frame_q64_increment,
+    invert_tsyn_lobatto_anchors, smooth_relock_q32_tick, subdivision_phase_q32,
 };
 
 pub use crate::math::trust_clip_outward_4d;
@@ -43,9 +51,11 @@ mod tests {
     /// verify[dsp.zoh.ctrl-stride]
     #[test]
     fn test_control_stride_values_match_canonical_rates() {
-        assert_eq!(control_stride_for_rate(44_100.0), 15);
+        assert_eq!(control_stride_for_rate(44_100.0), 16);
         assert_eq!(control_stride_for_rate(48_000.0), 16);
+        assert_eq!(control_stride_for_rate(88_200.0), 28);
         assert_eq!(control_stride_for_rate(96_000.0), 32);
+        assert_eq!(control_stride_for_rate(192_000.0), 64);
         assert_eq!(control_stride_for_rate(384_000.0), 128);
         assert_eq!(STAGE_TARGET_SLOTS, 32);
     }

@@ -35,12 +35,14 @@ pub(crate) fn hoist_core_quads_and_readouts_inline<B: GraphBackend>(slab: &mut S
         op_t_q,
         sense_g_oct,
         g_edge_eff,
+        slot31_lr,
         force_all,
         prev_t_bits,
         prev_z_bits,
         prev_op_t_q_bits,
         prev_sense_bits,
         prev_edge_bits,
+        prev_slot31_bits,
     ) = {
         let cold = slab.cold();
         let cache = &cold.core_cache;
@@ -50,12 +52,14 @@ pub(crate) fn hoist_core_quads_and_readouts_inline<B: GraphBackend>(slab: &mut S
             cold.latched_op_t_q,
             cold.sense_svf_g_oct,
             cold.g_edge_eff,
+            cold.latched_slot31_lr,
             !cache.hoist_initialized,
             cache.hoisted_stage_bits,
             cache.hoisted_z_bits,
             cache.hoisted_op_t_q_bits,
             cache.hoisted_sense_g_oct_bits,
             cache.hoisted_g_edge_bits,
+            cache.hoisted_slot31_lr_bits,
         )
     };
     let t_bits = t.map(f32::to_bits);
@@ -63,12 +67,14 @@ pub(crate) fn hoist_core_quads_and_readouts_inline<B: GraphBackend>(slab: &mut S
     let op_t_q_bits = op_t_q.map(f32::to_bits);
     let sense_bits = sense_g_oct.map(f32::to_bits);
     let edge_bits = g_edge_eff.map(f32::to_bits);
+    let slot31_bits = slot31_lr.map(f32::to_bits);
 
     let op_n_dirty = force_all || t_bits[26..=28] != prev_t_bits[26..=28];
     let dry_mix_dirty = force_all || t_bits[22] != prev_t_bits[22];
     let sensory_vca_dirty = force_all || t_bits[30] != prev_t_bits[30];
     let sensory_svf_dirty = force_all || sense_bits != prev_sense_bits;
     let g_edge_dirty = force_all || edge_bits != prev_edge_bits;
+    let slot31_dirty = force_all || slot31_bits != prev_slot31_bits;
     let svf_gk_dirty = force_all || t_bits[0..=1] != prev_t_bits[0..=1] || z_bits != prev_z_bits;
     let adaa_lru_dirty = force_all || t_bits[2..=9] != prev_t_bits[2..=9] || z_bits != prev_z_bits;
     let phasor_dirty = force_all || t_bits[29] != prev_t_bits[29];
@@ -117,6 +123,13 @@ pub(crate) fn hoist_core_quads_and_readouts_inline<B: GraphBackend>(slab: &mut S
         for (dst, &g) in slab.lite.g_edge_eff_fp16.iter_mut().zip(g_edge_eff.iter()) {
             *dst = f32_to_fp16(clamp_finite_f32(g, 0.0, 4.0, 1.0));
         }
+    }
+
+    if slot31_dirty {
+        slab.lite.slot31_lr_gain_fp16 = [
+            f32_to_fp16(clamp_finite_f32(slot31_lr[0], 0.0625, 16.0, 1.0)),
+            f32_to_fp16(clamp_finite_f32(slot31_lr[1], 0.0625, 16.0, 1.0)),
+        ];
     }
 
     if svf_gk_dirty {
@@ -189,6 +202,7 @@ pub(crate) fn hoist_core_quads_and_readouts_inline<B: GraphBackend>(slab: &mut S
     cache.hoisted_op_t_q_bits = op_t_q_bits;
     cache.hoisted_sense_g_oct_bits = sense_bits;
     cache.hoisted_g_edge_bits = edge_bits;
+    cache.hoisted_slot31_lr_bits = slot31_bits;
     if sensory_vca_dirty || sensory_svf_dirty {
         cache.sensory_valid = false;
     }
@@ -269,17 +283,26 @@ pub fn step_control_tick_3khz<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>) {
     step_control_tick_3khz_inner(slab, false);
 }
 
-/// Immediately latches current `ControlBus` targets and `eff_z_stage` and snaps `Kautz` and
-/// `Transport` slews at init, tier switch, rate re-timing, or deterministic reset.
+/// Immediately latches current `ControlBus` targets (`stage_params`, `z_stage`, `z_head`, `g_edge`,
+/// `op_t_q`, `slot31_lr`) and snaps `Kautz` and `Transport` slews at init, tier switch, or reset.
 #[inline(never)]
 pub fn latch_immediate_at_init_or_reset<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>) {
     if let Some(bus) = slab.cold_mut().ctrl_bus.as_mut() {
         bus.eval_static_and_snap_if_dirty();
         let stage = bus.current_stage_params;
-        let zs = bus.eff_z_stage();
+        let zs = bus.current_z_stage();
+        let zh = bus.z_head_full();
+        let ge = bus.g_edge_eff();
+        let otq = bus.op_t_q();
+        let s31 = bus.slot31_lr_gains();
         let cold = slab.cold_mut();
         cold.latched_stage_params = stage;
         cold.latched_z_stage = zs;
+        cold.latched_z_head = zh;
+        cold.g_edge_eff = ge;
+        cold.latched_op_t_q = otq;
+        cold.latched_slot31_lr = s31;
+        cold.ctrl_latch_pending = false;
     }
     slab.cold_mut().core_cache.hoist_initialized = false;
     step_control_tick_3khz_inner(slab, true);

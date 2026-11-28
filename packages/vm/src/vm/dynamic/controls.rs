@@ -80,22 +80,109 @@ impl DynamicSonaVm {
     /// Applies `"TSYN"` tempo sync rows at `bpm`.
     #[inline(never)]
     pub fn apply_tempo_bpm(&mut self, bpm: f32) -> usize {
+        self.apply_tempo_bpm_with_subdiv(bpm, None)
+    }
+
+    /// Applies `"TSYN"` tempo sync rows at `bpm` with optional canonical `subdivision_override`.
+    #[inline(never)]
+    pub fn apply_tempo_bpm_with_subdiv(
+        &mut self,
+        bpm: f32,
+        subdivision_override: Option<u8>,
+    ) -> usize {
         match self {
-            Self::Scalar(vm) => vm.apply_tempo_bpm(bpm),
+            Self::Scalar(vm) => vm.apply_tempo_bpm_with_subdiv(bpm, subdivision_override),
             #[cfg(target_arch = "aarch64")]
-            Self::ArmNeon(vm) => vm.apply_tempo_bpm(bpm),
+            Self::ArmNeon(vm) => vm.apply_tempo_bpm_with_subdiv(bpm, subdivision_override),
             #[cfg(target_arch = "aarch64")]
-            Self::ArmSve2(vm) => vm.apply_tempo_bpm(bpm),
+            Self::ArmSve2(vm) => vm.apply_tempo_bpm_with_subdiv(bpm, subdivision_override),
             #[cfg(target_arch = "aarch64")]
-            Self::ArmSme(vm) => vm.apply_tempo_bpm(bpm),
+            Self::ArmSme(vm) => vm.apply_tempo_bpm_with_subdiv(bpm, subdivision_override),
             #[cfg(target_arch = "x86_64")]
-            Self::X86Sse2(vm) => vm.apply_tempo_bpm(bpm),
+            Self::X86Sse2(vm) => vm.apply_tempo_bpm_with_subdiv(bpm, subdivision_override),
             #[cfg(target_arch = "x86_64")]
-            Self::X86Sse42(vm) => vm.apply_tempo_bpm(bpm),
+            Self::X86Sse42(vm) => vm.apply_tempo_bpm_with_subdiv(bpm, subdivision_override),
             #[cfg(target_arch = "x86_64")]
-            Self::X86Avx2Fma(vm) => vm.apply_tempo_bpm(bpm),
+            Self::X86Avx2Fma(vm) => vm.apply_tempo_bpm_with_subdiv(bpm, subdivision_override),
             #[cfg(target_arch = "wasm32")]
-            Self::WasmSimd128(vm) => vm.apply_tempo_bpm(bpm),
+            Self::WasmSimd128(vm) => vm.apply_tempo_bpm_with_subdiv(bpm, subdivision_override),
+        }
+    }
+
+    /// Synchronizes live `TSYN` `Q64`/`Q32` phase locking from host beat position and BPM.
+    #[inline(never)]
+    pub fn sync_transport_beat_phase(
+        &mut self,
+        beat_pos: f64,
+        bpm: f32,
+        subdivision_override: Option<u8>,
+        phase_offset_q32: u32,
+        jump_policy: crate::control::TransportJumpPolicy,
+    ) -> u32 {
+        match self {
+            Self::Scalar(vm) => vm.sync_transport_beat_phase(
+                beat_pos,
+                bpm,
+                subdivision_override,
+                phase_offset_q32,
+                jump_policy,
+            ),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmNeon(vm) => vm.sync_transport_beat_phase(
+                beat_pos,
+                bpm,
+                subdivision_override,
+                phase_offset_q32,
+                jump_policy,
+            ),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmSve2(vm) => vm.sync_transport_beat_phase(
+                beat_pos,
+                bpm,
+                subdivision_override,
+                phase_offset_q32,
+                jump_policy,
+            ),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmSme(vm) => vm.sync_transport_beat_phase(
+                beat_pos,
+                bpm,
+                subdivision_override,
+                phase_offset_q32,
+                jump_policy,
+            ),
+            #[cfg(target_arch = "x86_64")]
+            Self::X86Sse2(vm) => vm.sync_transport_beat_phase(
+                beat_pos,
+                bpm,
+                subdivision_override,
+                phase_offset_q32,
+                jump_policy,
+            ),
+            #[cfg(target_arch = "x86_64")]
+            Self::X86Sse42(vm) => vm.sync_transport_beat_phase(
+                beat_pos,
+                bpm,
+                subdivision_override,
+                phase_offset_q32,
+                jump_policy,
+            ),
+            #[cfg(target_arch = "x86_64")]
+            Self::X86Avx2Fma(vm) => vm.sync_transport_beat_phase(
+                beat_pos,
+                bpm,
+                subdivision_override,
+                phase_offset_q32,
+                jump_policy,
+            ),
+            #[cfg(target_arch = "wasm32")]
+            Self::WasmSimd128(vm) => vm.sync_transport_beat_phase(
+                beat_pos,
+                bpm,
+                subdivision_override,
+                phase_offset_q32,
+                jump_policy,
+            ),
         }
     }
 
@@ -281,29 +368,7 @@ impl DynamicSonaVm {
         }
     }
 
-    /// Enables or disables optional live OU analog drift (`false` automatically on `offline_bounce`).
-    #[inline(never)]
-    pub fn set_live_analog_drift_enabled(&mut self, enabled: bool) {
-        match self {
-            Self::Scalar(vm) => vm.set_live_analog_drift_enabled(enabled),
-            #[cfg(target_arch = "aarch64")]
-            Self::ArmNeon(vm) => vm.set_live_analog_drift_enabled(enabled),
-            #[cfg(target_arch = "aarch64")]
-            Self::ArmSve2(vm) => vm.set_live_analog_drift_enabled(enabled),
-            #[cfg(target_arch = "aarch64")]
-            Self::ArmSme(vm) => vm.set_live_analog_drift_enabled(enabled),
-            #[cfg(target_arch = "x86_64")]
-            Self::X86Sse2(vm) => vm.set_live_analog_drift_enabled(enabled),
-            #[cfg(target_arch = "x86_64")]
-            Self::X86Sse42(vm) => vm.set_live_analog_drift_enabled(enabled),
-            #[cfg(target_arch = "x86_64")]
-            Self::X86Avx2Fma(vm) => vm.set_live_analog_drift_enabled(enabled),
-            #[cfg(target_arch = "wasm32")]
-            Self::WasmSimd128(vm) => vm.set_live_analog_drift_enabled(enabled),
-        }
-    }
-
-    /// Returns processing latency in host samples (`0` live, `12` in `4x` offline bounce).
+    /// Returns processing latency in host samples (`7`/`0` live, `37`/`31`/`0` in `4x` Master).
     #[inline(never)]
     #[must_use]
     pub fn get_latency_samples(&self) -> usize {

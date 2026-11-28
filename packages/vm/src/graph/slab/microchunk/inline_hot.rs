@@ -29,10 +29,20 @@ use super::{process_microchunk_4, step_post_sensory, step_transport_top_chunk4_v
 fn control_step_frame_inner<B: GraphBackend, const INLINE_HOT: bool>(
     slab: &mut SonaHotSlab<'_, B>,
 ) {
-    let (was_zero, drift_active) = match slab.cold().ctrl_bus.as_ref() {
-        Some(bus) if bus.should_tick() => (bus.ctrl_sub_counter == 0, bus.is_analog_drift_active()),
-        _ => return,
+    let (should_tick, latch_pending, was_zero) = match slab.cold().ctrl_bus.as_ref() {
+        Some(bus) => {
+            let ticking = bus.should_tick();
+            (
+                ticking,
+                slab.cold().ctrl_latch_pending,
+                ticking && bus.ctrl_sub_counter == 0,
+            )
+        }
+        None => return,
     };
+    if !should_tick && !latch_pending {
+        return;
+    }
     let tick_mod4 = (slab.lite.sample_tick & 3) == 0;
     let inv_k_ctrl = slab.cold().zoh.inv_k_ctrl_f32;
     let env_opt = if was_zero {
@@ -45,26 +55,39 @@ fn control_step_frame_inner<B: GraphBackend, const INLINE_HOT: bool>(
     let mut need_hoist = false;
 
     if let Some(bus) = cold.ctrl_bus.as_mut() {
-        if INLINE_HOT {
-            bus.step_frame_inline(env_opt);
-        } else {
-            bus.step_frame(env_opt);
+        if should_tick {
+            let sub_before = bus.ctrl_sub_counter;
+            if INLINE_HOT {
+                bus.step_frame_inline(env_opt);
+            } else {
+                bus.step_frame(env_opt);
+            }
+            if (sub_before & 3) == 0 && !(tick_mod4 || was_zero) {
+                cold.ctrl_latch_pending = true;
+            }
         }
         if tick_mod4 || was_zero {
-            let new_z = if was_zero || drift_active {
-                bus.eff_z_stage()
-            } else {
-                cold.latched_z_stage
-            };
+            cold.ctrl_latch_pending = false;
+            let new_z = bus.current_z_stage();
+            let new_zh = bus.z_head_full();
+            let new_ge = bus.g_edge_eff();
+            let new_otq = bus.op_t_q();
+            let new_s31 = bus.slot31_lr_gains();
             let stage_changed = (0..32).any(|i| {
                 bus.current_stage_params[i].to_bits() != cold.latched_stage_params[i].to_bits()
-            }) || ((was_zero || drift_active)
-                && (0..8).any(|i| new_z[i].to_bits() != cold.latched_z_stage[i].to_bits()));
+            }) || (0..8)
+                .any(|i| new_z[i].to_bits() != cold.latched_z_stage[i].to_bits())
+                || (0..8).any(|i| new_zh[i].to_bits() != cold.latched_z_head[i].to_bits())
+                || (0..6).any(|i| new_ge[i].to_bits() != cold.g_edge_eff[i].to_bits())
+                || (0..16).any(|i| new_otq[i].to_bits() != cold.latched_op_t_q[i].to_bits())
+                || (0..2).any(|i| new_s31[i].to_bits() != cold.latched_slot31_lr[i].to_bits());
             if stage_changed {
                 cold.latched_stage_params = bus.current_stage_params;
-                if was_zero || drift_active {
-                    cold.latched_z_stage = new_z;
-                }
+                cold.latched_z_stage = new_z;
+                cold.latched_z_head = new_zh;
+                cold.g_edge_eff = new_ge;
+                cold.latched_op_t_q = new_otq;
+                cold.latched_slot31_lr = new_s31;
                 need_hoist = true;
             }
         }
@@ -190,8 +213,12 @@ pub(super) fn process_microchunk_4_inner<B: GraphBackend, const INLINE_HOT: bool
             &mut tel.sat_flags,
         );
         clean_lr[f] = [clf, crf];
-        if bus_active && let Some(bus) = slab.cold.as_mut_slice()[0].ctrl_bus.as_mut() {
-            let env_opt = if bus.ctrl_sub_counter == 0 {
+        if bus_active
+            && let Some(bus) = slab.cold.as_mut_slice()[0].ctrl_bus.as_mut()
+            && bus.should_tick()
+        {
+            let sub_before = bus.ctrl_sub_counter;
+            let env_opt = if sub_before == 0 {
                 let acc = sense.cic_acc.to_array();
                 sense.cic_acc = B::Vec4::zero();
                 Some([
@@ -207,6 +234,9 @@ pub(super) fn process_microchunk_4_inner<B: GraphBackend, const INLINE_HOT: bool
                 bus.step_frame_inline(env_opt);
             } else {
                 bus.step_frame(env_opt);
+            }
+            if (sub_before & 3) == 0 {
+                slab.cold.as_mut_slice()[0].ctrl_latch_pending = true;
             }
         }
         e_proj[f] = sense.step_sensing_lane_only(clf, crf);

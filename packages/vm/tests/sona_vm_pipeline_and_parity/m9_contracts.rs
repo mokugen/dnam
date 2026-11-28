@@ -271,13 +271,13 @@ fn test_opt_micro_ramp_4frame_latch_and_dirty_lfo_drift_invariance() {
         );
     }
 
-    // Frame 4..14: on (sample_tick & 3) == 0 (`4, 8, 12`) with ctrl_sub_counter != 0,
-    // g_loop_eff updates while current_psi waits for the 3 kHz boundary.
+    // Frame 4..15: on (sample_tick & 3) == 0 (`4, 8, 12`) with ctrl_sub_counter != 0,
+    // g_loop_eff updates while current_psi waits for the 3 kHz boundary (`K_ctrl = 16`).
     let mut non_slew_latched_mid = false;
-    for tick in 4..15 {
+    for tick in 4..16 {
         let _ = vm.step_frame(in_l[tick], in_r[tick]).unwrap();
         let sub = vm.slab().cold().ctrl_bus.as_ref().unwrap().ctrl_sub_counter;
-        if tick < 14 {
+        if tick < 15 {
             assert_ne!(sub, 0);
         } else {
             assert_eq!(sub, 0);
@@ -295,19 +295,18 @@ fn test_opt_micro_ramp_4frame_latch_and_dirty_lfo_drift_invariance() {
         "Op-T non-slew slot (g_loop) must micro-ramp at 4-frame cadence"
     );
 
-    // Frame 15 (ctrl_sub_counter == 0 before step): 3 kHz boundary advances current_psi slew.
-    let _ = vm.step_frame(in_l[15], in_r[15]).unwrap();
+    // Frame 16 (ctrl_sub_counter == 0 before step): 3 kHz boundary advances current_psi slew.
+    let _ = vm.step_frame(in_l[16], in_r[16]).unwrap();
     assert_ne!(
         vm.slab().lite.transport_quad0.current_psi.to_bits(),
         psi_tick0.to_bits(),
         "current_psi must update when ctrl_sub_counter == 0"
     );
 
-    // Verify dirty-control switch_tier and retime_sample_rate do NOT advance lfo_phases_q192 or drift_prng_state.
+    // Verify dirty-control switch_tier and retime_sample_rate do NOT advance lfo_phases_q192.
     let (mut ol, mut or) = ([0.0_f32; 32], [0.0_f32; 32]);
     vm.process_block(&in_l, &in_r, &mut ol, &mut or).unwrap();
     let lfo_before = vm.slab().cold().ctrl_bus.as_ref().unwrap().lfo_phases_q192;
-    let prng_before = vm.slab().cold().ctrl_bus.as_ref().unwrap().drift_prng_state;
 
     vm.set_control_physical(0, 600.0).unwrap();
     assert!(vm.slab().cold().ctrl_bus.as_ref().unwrap().is_dirty);
@@ -317,10 +316,6 @@ fn test_opt_micro_ramp_4frame_latch_and_dirty_lfo_drift_invariance() {
         vm.slab().cold().ctrl_bus.as_ref().unwrap().lfo_phases_q192,
         lfo_before
     );
-    assert_eq!(
-        vm.slab().cold().ctrl_bus.as_ref().unwrap().drift_prng_state,
-        prng_before
-    );
 
     vm.set_control_physical(0, 1_300.0).unwrap();
     assert!(vm.slab().cold().ctrl_bus.as_ref().unwrap().is_dirty);
@@ -329,10 +324,6 @@ fn test_opt_micro_ramp_4frame_latch_and_dirty_lfo_drift_invariance() {
     assert_eq!(
         vm.slab().cold().ctrl_bus.as_ref().unwrap().lfo_phases_q192,
         lfo_before
-    );
-    assert_eq!(
-        vm.slab().cold().ctrl_bus.as_ref().unwrap().drift_prng_state,
-        prng_before
     );
 }
 
@@ -376,7 +367,7 @@ fn test_mid_window_ctrl_dirty_waits_for_3khz_boundary_with_zero_ulp_chunk_parity
         .set_controls_batch(&[(1, 0.0), (0, 1_950.0)])
         .unwrap();
 
-    for t in 5..15 {
+    for t in 5..16 {
         (step_l[t], step_r[t]) = vm_step.step_frame(in_l[t], in_r[t]).unwrap();
         assert!(vm_step.slab().cold().ctrl_bus.as_ref().unwrap().is_dirty);
         assert_eq!(
@@ -407,21 +398,21 @@ fn test_mid_window_ctrl_dirty_waits_for_3khz_boundary_with_zero_ulp_chunk_parity
 
     vm_blk
         .process_block(
-            &in_l[5..15],
-            &in_r[5..15],
-            &mut blk_l[5..15],
-            &mut blk_r[5..15],
+            &in_l[5..16],
+            &in_r[5..16],
+            &mut blk_l[5..16],
+            &mut blk_r[5..16],
         )
         .unwrap();
-    for t in 0..15 {
+    for t in 0..16 {
         assert_eq!(step_l[t].to_bits(), blk_l[t].to_bits(), "pre L@{t}");
         assert_eq!(step_r[t].to_bits(), blk_r[t].to_bits(), "pre R@{t}");
     }
 
-    // Frame 15 (ctrl_sub_counter == 0): boundary consumes dirty state and advances slews + g_loop.
-    for t in 15..32 {
+    // Frame 16 (ctrl_sub_counter == 0): boundary consumes dirty state and advances slews + g_loop.
+    for t in 16..32 {
         (step_l[t], step_r[t]) = vm_step.step_frame(in_l[t], in_r[t]).unwrap();
-        if t == 15 {
+        if t == 16 {
             assert!(!vm_step.slab().cold().ctrl_bus.as_ref().unwrap().is_dirty);
             assert_ne!(
                 vm_step.slab().lite.transport_quad0.current_psi.to_bits(),
@@ -434,9 +425,9 @@ fn test_mid_window_ctrl_dirty_waits_for_3khz_boundary_with_zero_ulp_chunk_parity
         }
     }
     vm_blk
-        .process_block(&in_l[15..], &in_r[15..], &mut blk_l[15..], &mut blk_r[15..])
+        .process_block(&in_l[16..], &in_r[16..], &mut blk_l[16..], &mut blk_r[16..])
         .unwrap();
-    for t in 15..32 {
+    for t in 16..32 {
         assert_eq!(step_l[t].to_bits(), blk_l[t].to_bits(), "post L@{t}");
         assert_eq!(step_r[t].to_bits(), blk_r[t].to_bits(), "post R@{t}");
     }
@@ -488,10 +479,10 @@ fn test_retained_quad_write_lock_sync_across_tier_downgrade_and_upgrade() {
     }
 }
 
-/// Transitional `C3.1 -> C3.4` test: wire `ou_drift` fields retired in `C3.1`; runtime
-/// `ou_drift_state` removal executes in `C3.4` (`ControlBus v4 GRA`).
+/// Verifies deterministic `ControlBus v4` null-identity across two independent VM instances and
+/// `Live` (`offline_bounce = false`) vs `Master` (`offline_bounce = true`) mode switches.
 #[test]
-fn test_zero_control_ou_drift_scrubbed_cleanly_on_drift_disable_and_offline_bounce() {
+fn test_deterministic_live_and_master_null_identity_across_control_windows() {
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
     a0.core_quads[0] = make_core_quad(0);
     a0.conv_fir_lite.fir_l[0] = F32::new(0.8);
@@ -499,39 +490,46 @@ fn test_zero_control_ou_drift_scrubbed_cleanly_on_drift_disable_and_offline_boun
     a0.transport_lite = make_transport_quad(0);
     a0.linear_readout_lite.direct_s2_u_gain = [F32::new(0.5), F32::new(0.5)];
     a0.control_bus_lite.tank_dry_mix_fp16 = U16::new(f32_to_fp16(1.0));
-    a0.control_bus_lite.lfo_dphi_train = [F32::new(0.0), F32::new(0.0)];
+    a0.control_bus_lite.lfo_dphi_train = [F32::new(0.05), F32::new(-0.03)];
 
     let bin = super::helpers::encode_lite_fixture(&a0, DNBN_FLAG_STEREO_OUT, 0.99, &[], None);
     let (in_l, in_r) = stereo_test_signal(128, 19);
-    let (mut ol, mut or) = ([0.0_f32; 128], [0.0_f32; 128]);
+    let (mut ol_a, mut or_a) = ([0.0_f32; 128], [0.0_f32; 128]);
+    let (mut ol_b, mut or_b) = ([0.0_f32; 128], [0.0_f32; 128]);
     let mut vm_a =
         SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin, Tier::Lite, 48_000.0).unwrap();
     let mut vm_b =
         SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin, Tier::Lite, 48_000.0).unwrap();
-    vm_a.set_live_analog_drift_enabled(true);
-    vm_b.set_live_analog_drift_enabled(true);
-    vm_a.process_block(&in_l, &in_r, &mut ol, &mut or).unwrap();
-    vm_b.process_block(&in_l, &in_r, &mut ol, &mut or).unwrap();
+    vm_a.process_block(&in_l, &in_r, &mut ol_a, &mut or_a)
+        .unwrap();
+    vm_b.process_block(&in_l, &in_r, &mut ol_b, &mut or_b)
+        .unwrap();
 
-    vm_a.set_live_analog_drift_enabled(false);
+    for i in 0..128 {
+        assert_eq!(ol_a[i].to_bits(), ol_b[i].to_bits(), "null L@{i}");
+        assert_eq!(or_a[i].to_bits(), or_b[i].to_bits(), "null R@{i}");
+    }
     let bus_a = vm_a.slab().cold().ctrl_bus.as_ref().unwrap();
-    assert_eq!(bus_a.ou_drift_state.map(f32::to_bits), [0; 4]);
+    let bus_b = vm_b.slab().cold().ctrl_bus.as_ref().unwrap();
     assert_eq!(
-        bus_a.eff_z_stage().map(f32::to_bits),
-        bus_a.z_stage().map(f32::to_bits)
+        bus_a.z_stage().map(f32::to_bits),
+        bus_b.z_stage().map(f32::to_bits)
     );
     for &slot in &[2_usize, 5, 10, 14] {
         assert_eq!(bus_a.current_stage_params[slot].to_bits(), 0);
         assert_eq!(vm_a.slab().cold().latched_stage_params[slot].to_bits(), 0);
     }
 
-    // Entering offline bounce immediately scrubs stale OU drift before render.
+    // Switching render mode between Live and Master preserves identical ControlBus stage targets.
     vm_b.set_offline_bounce(true).unwrap();
-    let bus_b = vm_b.slab().cold().ctrl_bus.as_ref().unwrap();
-    assert_eq!(bus_b.ou_drift_state.map(f32::to_bits), [0; 4]);
+    let bus_b_master = vm_b.slab().cold().ctrl_bus.as_ref().unwrap();
     assert_eq!(
-        bus_b.eff_z_stage().map(f32::to_bits),
-        bus_b.z_stage().map(f32::to_bits)
+        bus_a.current_stage_params.map(f32::to_bits),
+        bus_b_master.current_stage_params.map(f32::to_bits)
+    );
+    assert_eq!(
+        bus_a.z_stage().map(f32::to_bits),
+        bus_b_master.z_stage().map(f32::to_bits)
     );
 }
 

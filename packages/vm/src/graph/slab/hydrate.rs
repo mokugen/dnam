@@ -153,7 +153,6 @@ fn prepare_common_cold_in_place<B: GraphBackend>(
     active_tier: Tier,
     zoh: &ZohRateContext,
 ) -> Result<(), VmError> {
-    let is_master = matches!(zoh.render_mode, RenderMode::Master);
     let active_taps = active_tier.early_fir_taps();
     let (ai, aq) = interpolate_hilbert_h1_alphas_f64(zoh.f_s_core);
     let (dc_pole, _) = compute_t1_dc_blocker_coeffs_clamped(zoh.f_s_core);
@@ -169,7 +168,6 @@ fn prepare_common_cold_in_place<B: GraphBackend>(
             .ctrl_bus
             .as_mut()
             .ok_or(VmError::InsufficientBackingCapacity)?;
-        bus.offline_bounce = is_master;
         cold.convolver_fir_ext.prepare(
             &cold.tier_fir_l[active_tier.index()][..active_taps],
             &cold.tier_fir_r[active_tier.index()][..active_taps],

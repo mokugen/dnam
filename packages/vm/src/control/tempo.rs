@@ -23,6 +23,39 @@ pub const CANONICAL_SUBDIVISION_RATIOS: [(u32, u32); 12] = [
     (1, 6),
 ];
 
+const fn build_subdiv_period_beats_f64() -> [f64; 12] {
+    let mut out = [0.0_f64; 12];
+    let mut i = 0;
+    while i < 12 {
+        let (a_s, b_s) = CANONICAL_SUBDIVISION_RATIOS[i];
+        out[i] = (a_s as f64) / (b_s as f64);
+        i += 1;
+    }
+    out
+}
+
+const fn build_subdiv_freq_ratio_f64() -> [f64; 12] {
+    let mut out = [0.0_f64; 12];
+    let mut i = 0;
+    while i < 12 {
+        let (a_s, b_s) = CANONICAL_SUBDIVISION_RATIOS[i];
+        out[i] = (b_s as f64) / (a_s as f64);
+        i += 1;
+    }
+    out
+}
+
+/// Compile-time period ratios `r_sub = a_s / b_s` (beats per cycle) across all 12 subdivisions.
+pub const CANONICAL_SUBDIV_PERIOD_BEATS_F64: [f64; 12] = build_subdiv_period_beats_f64();
+/// Compile-time frequency ratios `1 / r_sub = b_s / a_s` (cycles per beat) across all 12 subdivisions.
+pub const CANONICAL_SUBDIV_FREQ_RATIO_F64: [f64; 12] = build_subdiv_freq_ratio_f64();
+/// Default quarter-note (`1/4` = `(1, 1)`) index in [`CANONICAL_SUBDIVISION_RATIOS`].
+pub const CANONICAL_SUBDIV_QUARTER_IDX: u8 = 4;
+
+const _: () = assert!((CANONICAL_SUBDIV_PERIOD_BEATS_F64[4] - 1.0).abs() == 0.0);
+const _: () = assert!((CANONICAL_SUBDIV_FREQ_RATIO_F64[7] - 2.0).abs() == 0.0);
+const _: () = assert!((CANONICAL_SUBDIV_PERIOD_BEATS_F64[10] - 0.25).abs() == 0.0);
+
 /// Remainder mod 3 lookup table for `0..24` (`beat_mod12` and `product >> 32` up to `23`).
 const REM3_TABLE_24: [u8; 24] = [
     0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2,
@@ -74,6 +107,17 @@ pub struct TempoSyncEvalResult {
 /// (`clamp(bpm, 20.0, 400.0)`), using zero `FDIV` and zero `libm` (`ref[dsp.tempo.subdivisions]`).
 #[inline]
 pub fn eval_tsyn_target_value(entry: &TempoSyncEntryWire, bpm: f32) -> f32 {
+    eval_tsyn_target_value_with_subdiv(entry, bpm, None)
+}
+
+/// Evaluates the bounded physical target (ms or Hz) for a validated `"TSYN"` row at `bpm`
+/// with optional canonical `subdivision_override` (`0..=11`, `0 FDIV`, `ref[dsp.tempo.subdivisions]`).
+#[inline]
+pub fn eval_tsyn_target_value_with_subdiv(
+    entry: &TempoSyncEntryWire,
+    bpm: f32,
+    subdivision_override: Option<u8>,
+) -> f32 {
     let bpm_safe = clamp_finite_f32(bpm, 20.0, 400.0, 120.0);
     let d_min = entry.declared_min.get();
     let d_max = entry.declared_max.get();
@@ -90,12 +134,21 @@ pub fn eval_tsyn_target_value(entry: &TempoSyncEntryWire, bpm: f32) -> f32 {
         return 0.0;
     }
 
-    let t_raw = match entry.mode {
-        0 => {
+    let t_raw = match (entry.mode, subdivision_override) {
+        (0, Some(sub_idx)) => {
+            let period_beats = CANONICAL_SUBDIV_PERIOD_BEATS_F64[usize::from(sub_idx).min(11)];
+            ((60_000.0 * rcp_nr6_f64(f64::from(bpm_safe) * f64::from(bpm_factor))) * period_beats)
+                as f32
+        }
+        (0, None) => {
             ((60_000.0 * rcp_nr6_f64(f64::from(bpm_safe) * f64::from(bpm_factor)))
                 * f64::from(div_ratio)) as f32
         }
-        _ => {
+        (_, Some(sub_idx)) => {
+            let freq_ratio = CANONICAL_SUBDIV_FREQ_RATIO_F64[usize::from(sub_idx).min(11)];
+            ((f64::from(bpm_safe) * f64::from(bpm_factor)) * freq_ratio * rcp_nr6_f64(60.0)) as f32
+        }
+        (_, None) => {
             ((f64::from(bpm_safe) * f64::from(bpm_factor))
                 * rcp_nr6_f64(60.0 * f64::from(div_ratio))) as f32
         }
@@ -195,7 +248,19 @@ pub fn eval_tsyn_row_physical(
     bpm: f32,
     active_switch_options: &[u8],
 ) -> TempoSyncEvalResult {
-    let target_physical = eval_tsyn_target_value(entry, bpm);
+    eval_tsyn_row_physical_with_subdiv(entry, descriptor, bpm, active_switch_options, None)
+}
+
+/// Evaluates a single matching `"TSYN"` row with optional `subdivision_override` (`0..=11`).
+#[inline]
+pub fn eval_tsyn_row_physical_with_subdiv(
+    entry: &TempoSyncEntryWire,
+    descriptor: &ControlClampDescriptor,
+    bpm: f32,
+    active_switch_options: &[u8],
+    subdivision_override: Option<u8>,
+) -> TempoSyncEvalResult {
+    let target_physical = eval_tsyn_target_value_with_subdiv(entry, bpm, subdivision_override);
     let anchors = [
         entry.lobatto_anchors[0].get(),
         entry.lobatto_anchors[1].get(),
@@ -217,6 +282,14 @@ pub fn eval_tsyn_row_physical(
     }
 }
 
+/// Output slice bundle updated by [`apply_tsyn_table_with_subdiv`].
+#[derive(Debug)]
+pub struct TsynValueBuffers<'a> {
+    pub raw_values: &'a mut [f32],
+    pub clamped_values: &'a mut [f32],
+    pub normalized_values: &'a mut [f32],
+}
+
 /// Applies all matching rows of a `"TSYN"` table at `bpm`, returning the number of controls updated.
 pub fn apply_tsyn_table(
     entries: &[TempoSyncEntryWire],
@@ -226,6 +299,31 @@ pub fn apply_tsyn_table(
     raw_values_out: &mut [f32],
     clamped_values_out: &mut [f32],
     normalized_values_out: &mut [f32],
+) -> usize {
+    let mut bufs = TsynValueBuffers {
+        raw_values: raw_values_out,
+        clamped_values: clamped_values_out,
+        normalized_values: normalized_values_out,
+    };
+    apply_tsyn_table_with_subdiv(
+        entries,
+        descriptors,
+        active_switch_options,
+        bpm,
+        None,
+        &mut bufs,
+    )
+}
+
+/// Applies all matching rows of a `"TSYN"` table at `bpm` with optional canonical
+/// `subdivision_override` (`0..=11`), returning the number of controls updated.
+pub fn apply_tsyn_table_with_subdiv(
+    entries: &[TempoSyncEntryWire],
+    descriptors: &[ControlClampDescriptor],
+    active_switch_options: &[u8],
+    bpm: f32,
+    subdivision_override: Option<u8>,
+    out: &mut TsynValueBuffers<'_>,
 ) -> usize {
     let mut updated = 0usize;
     for entry in entries {
@@ -237,17 +335,22 @@ pub fn apply_tsyn_table(
         }
         let ctrl_idx = usize::from(entry.ctrl_idx.get());
         if ctrl_idx >= descriptors.len()
-            || ctrl_idx >= raw_values_out.len()
-            || ctrl_idx >= clamped_values_out.len()
-            || ctrl_idx >= normalized_values_out.len()
+            || ctrl_idx >= out.raw_values.len()
+            || ctrl_idx >= out.clamped_values.len()
+            || ctrl_idx >= out.normalized_values.len()
         {
             continue;
         }
-        let eval =
-            eval_tsyn_row_physical(entry, &descriptors[ctrl_idx], bpm, active_switch_options);
-        raw_values_out[ctrl_idx] = eval.x_physical;
-        clamped_values_out[ctrl_idx] = eval.clamped_physical;
-        normalized_values_out[ctrl_idx] = eval.clamped_u_norm;
+        let eval = eval_tsyn_row_physical_with_subdiv(
+            entry,
+            &descriptors[ctrl_idx],
+            bpm,
+            active_switch_options,
+            subdivision_override,
+        );
+        out.raw_values[ctrl_idx] = eval.x_physical;
+        out.clamped_values[ctrl_idx] = eval.clamped_physical;
+        out.normalized_values[ctrl_idx] = eval.clamped_u_norm;
         updated += 1;
     }
     updated

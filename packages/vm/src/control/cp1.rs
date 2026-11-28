@@ -130,7 +130,7 @@ pub fn decode_cp1_contributors(
     num_controls: usize,
     out_slots: &mut [Cp1ContributorSlot],
 ) -> Result<usize, VmError> {
-    if !cp1_overflow.is_empty() {
+    if !cp1_overflow.is_empty() && !cp1_overflow.starts_with(b"GRA\0") {
         let (hdr, rem) = Cp1StreamHeaderWire::read_from_prefix(cp1_overflow)
             .map_err(|_| VmError::InvalidCp1Stream)?;
         if hdr.magic != CP1_STREAM_MAGIC
@@ -202,7 +202,8 @@ pub fn decode_cp1_contributors(
                 cursor = next_cursor;
             }
         }
-        if cursor != payload.len() {
+        let trailing = payload.get(cursor..).ok_or(VmError::InvalidCp1Stream)?;
+        if !trailing.is_empty() && !trailing.starts_with(b"GRA\0") {
             return Err(VmError::InvalidCp1Stream);
         }
         return Ok(count);

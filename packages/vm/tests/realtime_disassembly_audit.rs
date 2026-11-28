@@ -32,10 +32,11 @@ use dnam_vm::{
     sona_graph_er_sparse_onsets_default, sona_graph_eval_core_quads_default,
     sona_graph_op_n_pre_step_default, sona_graph_sensory_step_default,
     sona_graph_t1_plus_step_default, sona_graph_transport_end_default,
-    sona_graph_transport_top_default, sona_vm_clear_saturation_flags_default,
-    sona_vm_process_block_default, sona_vm_process_tick16_default,
-    sona_vm_set_live_analog_drift_enabled_default, sona_vm_step_control_tick_default,
-    sona_vm_step_frame_default, step_control_frame_default, step_control_tick_3khz_default,
+    sona_graph_transport_top_default, sona_vm_apply_tempo_bpm_with_subdiv_default,
+    sona_vm_clear_saturation_flags_default, sona_vm_process_block_default,
+    sona_vm_process_tick16_default, sona_vm_step_control_tick_default, sona_vm_step_frame_default,
+    sona_vm_sync_transport_beat_phase_default, step_control_frame_default,
+    step_control_tick_3khz_default,
 };
 use realtime_disassembly_audit::objdump_parser::{
     AliasMap, FnDisasm, clean_reloc_target, collect_symbol_aliases, disassemble_rlib_into,
@@ -121,6 +122,12 @@ fn retain_vm_realtime_roots() {
         DynamicSonaVm::set_controls_batch,
     );
     core::hint::black_box::<fn(&mut DynamicSonaVm, f32) -> usize>(DynamicSonaVm::apply_tempo_bpm);
+    core::hint::black_box::<fn(&mut DynamicSonaVm, f32, Option<u8>) -> usize>(
+        DynamicSonaVm::apply_tempo_bpm_with_subdiv,
+    );
+    core::hint::black_box::<
+        fn(&mut DynamicSonaVm, f64, f32, Option<u8>, u32, dnam_vm::TransportJumpPolicy) -> u32,
+    >(DynamicSonaVm::sync_transport_beat_phase);
     core::hint::black_box::<fn(&mut DynamicSonaVm, dnam_vm::Tier) -> Result<(), VmError>>(
         DynamicSonaVm::switch_tier,
     );
@@ -137,22 +144,26 @@ fn retain_vm_realtime_roots() {
         DynamicSonaVm::retime_sample_rate,
     );
     core::hint::black_box::<fn(&mut DynamicSonaVm)>(DynamicSonaVm::reset);
-    core::hint::black_box::<fn(&mut SonaVm<'_, DefaultMathBackend>, bool)>(
-        sona_vm_set_live_analog_drift_enabled_default,
+    core::hint::black_box::<fn(&mut SonaVm<'_, DefaultMathBackend>, f32, Option<u8>) -> usize>(
+        sona_vm_apply_tempo_bpm_with_subdiv_default,
     );
+    core::hint::black_box::<
+        fn(
+            &mut SonaVm<'_, DefaultMathBackend>,
+            f64,
+            f32,
+            Option<u8>,
+            u32,
+            dnam_vm::TransportJumpPolicy,
+        ) -> u32,
+    >(sona_vm_sync_transport_beat_phase_default);
     core::hint::black_box::<fn(&mut SonaVm<'_, DefaultMathBackend>)>(
         sona_vm_clear_saturation_flags_default,
-    );
-    core::hint::black_box::<fn(&mut DynamicSonaVm, bool)>(
-        DynamicSonaVm::set_live_analog_drift_enabled,
     );
     core::hint::black_box::<fn(&DynamicSonaVm) -> usize>(DynamicSonaVm::get_latency_samples);
     core::hint::black_box::<fn(&DynamicSonaVm) -> u32>(DynamicSonaVm::saturation_flags);
     core::hint::black_box::<fn(&mut DynamicSonaVm)>(DynamicSonaVm::clear_saturation_flags);
     core::hint::black_box::<fn(&DynamicSonaVm) -> SonaTelemetrySnapshot>(DynamicSonaVm::telemetry);
-    core::hint::black_box::<fn(&mut SonaVm<'static, DefaultMathBackend>, bool)>(
-        SonaVm::<'static, DefaultMathBackend>::set_live_analog_drift_enabled,
-    );
     core::hint::black_box::<fn(&mut SonaVm<'static, DefaultMathBackend>)>(
         SonaVm::<'static, DefaultMathBackend>::clear_saturation_flags,
     );
@@ -272,8 +283,9 @@ const EXACT_OR_SUBSTR_ROOTS: &[&str] = &[
     "ControlBus<dnam_vm::math::scalar::ScalarBackend>>::step_frame",
     "tick_control_boundary",
     "eval_static_and_snap_if_dirty",
-    "eval_current_dispatch_and_snap",
-    "scrub_drift_if_disabled",
+    "eval_gra_static_stages",
+    "eval_gra_dynamic_stage",
+    "entmax15_forward_f32",
     "sona_graph_eval_core_quads_default",
     "sona_graph_convolver_chunk_default",
     "sona_graph_transport_top_default",
@@ -318,6 +330,8 @@ const EXACT_OR_SUBSTR_ROOTS: &[&str] = &[
     "DynamicSonaVm>::set_control_physical",
     "DynamicSonaVm>::set_controls_batch",
     "DynamicSonaVm>::apply_tempo_bpm",
+    "DynamicSonaVm>::apply_tempo_bpm_with_subdiv",
+    "DynamicSonaVm>::sync_transport_beat_phase",
     "DynamicSonaVm>::switch_tier",
     "DynamicSonaVm>::set_render_mode",
     "DynamicSonaVm>::set_offline_bounce",
@@ -325,11 +339,10 @@ const EXACT_OR_SUBSTR_ROOTS: &[&str] = &[
     "DynamicSonaVm>::reset",
     "step_lfos_and_skewed_q2",
     "evaluate_static_cp1_latents",
-    "step_ou_drift",
     "latch_immediate_at_init_or_reset",
-    "sona_vm_set_live_analog_drift_enabled_default",
+    "sona_vm_apply_tempo_bpm_with_subdiv_default",
+    "sona_vm_sync_transport_beat_phase_default",
     "sona_vm_clear_saturation_flags_default",
-    "DynamicSonaVm>::set_live_analog_drift_enabled",
     "DynamicSonaVm>::get_latency_samples",
     "DynamicSonaVm>::saturation_flags",
     "DynamicSonaVm>::clear_saturation_flags",
@@ -351,6 +364,8 @@ fn is_vm_realtime_root_symbol(sym: &str) -> bool {
         "::set_control_physical",
         "::set_controls_batch",
         "::apply_tempo_bpm",
+        "::apply_tempo_bpm_with_subdiv",
+        "::sync_transport_beat_phase",
         "::set_quad_write_enable",
         "::set_op_t_write_enable",
         "::switch_tier",
@@ -358,7 +373,6 @@ fn is_vm_realtime_root_symbol(sym: &str) -> bool {
         "::set_render_mode",
         "::set_offline_bounce",
         "::reset",
-        "::set_live_analog_drift_enabled",
         "::get_latency_samples",
         "::saturation_flags",
         "::clear_saturation_flags",
@@ -604,16 +618,18 @@ fn test_vm_release_disassembly_zero_pipeline_stalls_and_nondeterministic_calls()
         "DynamicSonaVm>::set_control_physical",
         "DynamicSonaVm>::set_controls_batch",
         "DynamicSonaVm>::apply_tempo_bpm",
+        "DynamicSonaVm>::apply_tempo_bpm_with_subdiv",
+        "DynamicSonaVm>::sync_transport_beat_phase",
         "DynamicSonaVm>::switch_tier",
         "DynamicSonaVm>::set_render_mode",
         "DynamicSonaVm>::set_offline_bounce",
         "DynamicSonaVm>::retime_sample_rate",
         "DynamicSonaVm>::reset",
-        "sona_vm_set_live_analog_drift_enabled_default",
+        "sona_vm_apply_tempo_bpm_with_subdiv_default",
+        "sona_vm_sync_transport_beat_phase_default",
         "sona_vm_clear_saturation_flags_default",
         "latch_immediate_at_init_or_reset",
         "latch_quad_nonslew_targets",
-        "DynamicSonaVm>::set_live_analog_drift_enabled",
         "DynamicSonaVm>::get_latency_samples",
         "DynamicSonaVm>::saturation_flags",
         "DynamicSonaVm>::clear_saturation_flags",

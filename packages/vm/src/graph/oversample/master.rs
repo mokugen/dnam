@@ -27,6 +27,7 @@ const MAX_CORE_LANES_V4: usize = dnam_kernels::MAX_TOTAL_SONA_LANES_V4;
 pub struct MasterCtrlSnapshotCold {
     pub latched_stage_params: [f32; 32],
     pub latched_z_stage: [f32; 8],
+    pub latched_z_head: [f32; 8],
     pub lane_g_scale: [f32; MAX_CORE_LANES_V4],
     pub lane_k_delta: [f32; MAX_CORE_LANES_V4],
     pub lane_wf_delta: [f32; MAX_CORE_LANES_V4],
@@ -40,6 +41,7 @@ impl Default for MasterCtrlSnapshotCold {
         Self {
             latched_stage_params: [0.0; 32],
             latched_z_stage: [0.0; 8],
+            latched_z_head: [0.0; 8],
             lane_g_scale: [1.0; MAX_CORE_LANES_V4],
             lane_k_delta: [0.0; MAX_CORE_LANES_V4],
             lane_wf_delta: [0.0; MAX_CORE_LANES_V4],

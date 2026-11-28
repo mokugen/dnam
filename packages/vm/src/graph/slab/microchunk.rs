@@ -193,10 +193,12 @@ fn step_transport_end_via_slab_with_telem<B: GraphBackend>(
     let core_r = stage_dry_mix_eff * clean_xr;
     let wet_l = wet_scale * sum_l;
     let wet_r = wet_scale * sum_r;
+    let g_stereo_l = fp16_to_f32(slab.lite.slot31_lr_gain_fp16[0]);
+    let g_stereo_r = fp16_to_f32(slab.lite.slot31_lr_gain_fp16[1]);
     Ok(TransportEndFrameOut {
-        tank_lr: (core_l + wet_l, core_r + wet_r),
-        core_lr: [core_l, core_r],
-        wet_lr: [wet_l, wet_r],
+        tank_lr: (g_stereo_l * (core_l + wet_l), g_stereo_r * (core_r + wet_r)),
+        core_lr: [g_stereo_l * core_l, g_stereo_r * core_r],
+        wet_lr: [g_stereo_l * wet_l, g_stereo_r * wet_r],
     })
 }
 

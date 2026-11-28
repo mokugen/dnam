@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod sona_vm_pipeline_and_parity {
+    pub(crate) mod gra_v4_contracts;
     pub(crate) mod helpers;
     pub(crate) mod m10b_contracts;
     pub(crate) mod m16_contracts;
@@ -81,7 +82,7 @@ fn run_chunk_schedule(
 #[test]
 fn test_zero_ulp_chunk_split_invariance_48k_and_44k1_ultra() {
     assert_eq!(control_stride_for_rate(48_000.0), 16);
-    assert_eq!(control_stride_for_rate(44_100.0), 15);
+    assert_eq!(control_stride_for_rate(44_100.0), 16);
     let ultra = build_full_pipeline_ultra_fixture();
     let (in_l, in_r) = stereo_test_signal(512, 1);
 
@@ -367,8 +368,6 @@ fn test_dynamic_and_sona_vm_lifecycle_and_batch_controls() {
     vm.set_op_t_write_enable(true);
     assert!(vm.telemetry().host_write_lock);
     vm.set_op_t_write_enable(false);
-    vm.set_live_analog_drift_enabled(false);
-    vm.set_live_analog_drift_enabled(true);
     let _ = vm.slab_mut().lite.transport_quad0.flags;
     let (sl, sr) = vm.step_frame(in_l[0], in_r[0]).unwrap();
     assert!(sl.is_finite() && sr.is_finite());

@@ -4,6 +4,7 @@
 
 use crate::control::cp1::{eval_uint_base_4x8, eval_uint_ultra_delta_3x4x8};
 use crate::control::exact_int::{ExactIntFactorAccumulator, ExactIntMainAccumulator};
+use crate::control::gra::{GRA_MAX_XI, canonicalize_zero_f32};
 use crate::control::{ControlClampDescriptor, Cp1ContributorSlot};
 use crate::math::{
     IEEE754_F32_ABS_MASK, IEEE754_F32_SIGN_MASK, MAX_ROTOR_ANGLE_F32_BITS, Q0_192Phase,
@@ -232,25 +233,74 @@ pub(crate) fn update_env_states(env_states: &mut [f32; 4], sensory_env: Option<[
     }
 }
 
-/// Returns `true` when either LFO angular increment is non-zero or any dynamic dispatch column
-/// (`W_ctrl` / `W_ctrl_ext` columns `8..16` for `q2` and `q3`) has a non-zero weight.
+/// Extracts the unrotated `CP1` centered basis vector `xi` (`<= 32`, exact `+0.0` at
+/// `StarCenter`) isolated from `SO(4)` rotated `z_head[0..4]` for `ControlBus v4 (GRA)`.
+pub(crate) fn fill_unrotated_xi_basis(
+    descriptors: &[ControlClampDescriptor],
+    norm_vals: &[f32],
+    active_switches: &[u8],
+    xi_out: &mut [f32; GRA_MAX_XI],
+) -> usize {
+    *xi_out = [0.0; GRA_MAX_XI];
+    let mut len = 0_usize;
+    for (idx, desc) in descriptors.iter().enumerate() {
+        if len >= GRA_MAX_XI {
+            break;
+        }
+        if desc.ctrl_kind == 0 {
+            let u = norm_vals
+                .get(idx)
+                .copied()
+                .unwrap_or(desc.anchor_nodes_norm[0]);
+            let lob = desc.eval_lobatto_basis(u);
+            let deg = usize::from(desc.lobatto_degree).min(2);
+            for &val in lob.iter().take(deg) {
+                if len >= GRA_MAX_XI {
+                    break;
+                }
+                xi_out[len] = canonicalize_zero_f32(val);
+                len += 1;
+            }
+        } else if desc.ctrl_kind == 1 {
+            let def_opt = desc.default_switch_option();
+            let cur_opt = active_switches.get(idx).copied().unwrap_or(def_opt);
+            let max_opt = usize::from(desc.lobatto_degree).min(15);
+            for opt in 0..=max_opt {
+                if opt as u8 == def_opt || (desc.active_options_mask & (1_u16 << opt)) == 0 {
+                    continue;
+                }
+                if len >= GRA_MAX_XI {
+                    break;
+                }
+                xi_out[len] = if cur_opt != def_opt && usize::from(cur_opt) == opt {
+                    1.0_f32
+                } else {
+                    0.0_f32
+                };
+                len += 1;
+            }
+        }
+    }
+    len
+}
+
+/// Returns `true` when either LFO angular increment, `TSYN` phase lock, `GRA` dynamic gate,
+/// or legacy `W_ctrl[:, 8..16]` modulators are active.
 #[inline]
 pub(crate) fn compute_has_internal_modulators(
     lfo_angle_bits: &[u32; 2],
     w_ctrl: &[[f32; 16]; 16],
-    w_ctrl_ext: &[[f32; 16]; 16],
-    cext_present: bool,
+    gra_dyn_active: bool,
+    tempo_lock_active: bool,
 ) -> bool {
     let lfo_nonzero = ((lfo_angle_bits[0] & IEEE754_F32_ABS_MASK) != 0)
         || ((lfo_angle_bits[1] & IEEE754_F32_ABS_MASK) != 0);
-    let row_has_dyn = |row: &[f32; 16]| {
+    let w_dyn_nonzero = w_ctrl.iter().any(|row| {
         row[8..16]
             .iter()
             .any(|v| (v.to_bits() & IEEE754_F32_ABS_MASK) != 0)
-    };
-    let w_dyn_nonzero = w_ctrl.iter().any(row_has_dyn)
-        || (cext_present && w_ctrl_ext[..15].iter().any(row_has_dyn));
-    lfo_nonzero || w_dyn_nonzero
+    });
+    lfo_nonzero || w_dyn_nonzero || gra_dyn_active || tempo_lock_active
 }
 
 #[cfg(test)]
@@ -300,26 +350,24 @@ mod tests {
         assert!(q2_act[0].abs() <= 1.75 && q2_act[2].abs() <= 1.75);
 
         let mut w = [[0.0_f32; 16]; 16];
-        let mut w_ext = [[0.0_f32; 16]; 16];
         w[0][0] = 1.0;
         assert!(!compute_has_internal_modulators(
             &[(-0.0_f32).to_bits(), 0],
             &w,
-            &w_ext,
-            true,
+            false,
+            false,
         ));
         assert!(compute_has_internal_modulators(
             &[(-0.05_f32).to_bits(), 0],
             &w,
-            &w_ext,
+            false,
             false,
         ));
         w[3][12] = 0.25;
-        assert!(compute_has_internal_modulators(&[0, 0], &w, &w_ext, false));
+        assert!(compute_has_internal_modulators(&[0, 0], &w, false, false));
         w[3][12] = 0.0;
-        w_ext[2][14] = -0.1;
-        assert!(!compute_has_internal_modulators(&[0, 0], &w, &w_ext, false));
-        assert!(compute_has_internal_modulators(&[0, 0], &w, &w_ext, true));
+        assert!(compute_has_internal_modulators(&[0, 0], &w, true, false));
+        assert!(compute_has_internal_modulators(&[0, 0], &w, false, true));
 
         let descs = [
             ControlClampDescriptor::range(0.0, 1.0, 0.5, 3, [0.0, -0.5, 0.5]),

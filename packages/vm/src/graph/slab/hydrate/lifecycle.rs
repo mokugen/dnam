@@ -142,8 +142,7 @@ pub fn switch_tier<B: GraphBackend>(
     slab.lite.tier = to_tier;
     slab.cold_mut().zoh = zoh;
     if let Some(bus) = slab.cold_mut().ctrl_bus.as_mut() {
-        bus.tier = to_tier;
-        bus.is_dirty = true;
+        bus.mark_dirty_for_tier_switch(to_tier);
     }
 
     setup_phasor_increments(slab, &zoh);
@@ -210,9 +209,6 @@ fn retime_with_mode<B: GraphBackend>(
         let cold = slab.cold_mut();
         cold.render_mode = new_mode;
         cold.master_os.reset();
-        if let Some(bus) = cold.ctrl_bus.as_mut() {
-            bus.set_offline_bounce(matches!(new_mode, RenderMode::Master));
-        }
         slab.lite.live_os.reset();
     }
 
@@ -338,9 +334,6 @@ pub fn set_render_mode<B: GraphBackend>(
         cold.render_mode = mode;
         cold.zoh = zoh;
         cold.master_os.reset();
-        if let Some(bus) = cold.ctrl_bus.as_mut() {
-            bus.set_offline_bounce(matches!(mode, RenderMode::Master));
-        }
         let snap = cold.master_ctrl_snapshot();
         cold.master_os.ctrl_delay_ring.seed(snap);
         cold.master_os.active_master_core_ctrl = snap;
@@ -373,6 +366,7 @@ pub fn set_offline_bounce<B: GraphBackend>(
 
 /// Restores deterministic resting zero-DC equilibrium while strictly preserving bit 2
 /// (`QUAD_FLAG_HOST_WRITE_LOCK`) across all `TransportQuad`s.
+#[inline(never)]
 pub fn reset_to_dc_equilibrium<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>) {
     for q in 0..MAX_CORE_QUADS {
         *slab.state_mut(q) = dnam_kernels::SonaBlockStateStereo8::zero();
@@ -404,6 +398,7 @@ pub fn reset_to_dc_equilibrium<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>) {
     slab.lite.hp_lp_state = [0.0; 2];
     slab.lite.sample_tick = 0;
     slab.lite.phasors.phase = slab.cold().base_phasor_init_phase_q32;
+    slab.lite.slot31_lr_gain_fp16 = [crate::math::f32_to_fp16(1.0); 2];
     slab.set_flag(FLAG_XFADE_ACTIVE, false);
     slab.lite.transport0_ring.fill([0; 4]);
 
@@ -442,7 +437,10 @@ pub fn reset_to_dc_equilibrium<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>) {
         cold.last_core_lr = [0.0; 2];
         cold.last_transport_wet_lr = [0.0; 2];
         cold.saturation_flags = 0;
+        cold.latched_z_head = [0.0; 8];
         cold.latched_op_t_q = [0.0; 16];
+        cold.latched_slot31_lr = [1.0; 2];
+        cold.g_edge_eff = [1.0; 6];
         if let Some(bus) = cold.ctrl_bus.as_mut() {
             bus.reset();
         }

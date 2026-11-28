@@ -519,7 +519,6 @@ mod tests {
                 kind,
             )
             .unwrap();
-            vm.set_live_analog_drift_enabled(true);
             assert_eq!(vm.get_latency_samples(), 7);
             assert_eq!(vm.saturation_flags(), 0);
             assert_eq!(vm.apply_tempo_bpm(f32::NAN), 0);
@@ -547,7 +546,6 @@ mod tests {
             vm.retime_sample_rate(96_000.0).unwrap();
             let snap = vm.telemetry();
             assert_eq!(snap.active_tier, Tier::Lite);
-            vm.set_live_analog_drift_enabled(false);
             vm.reset();
         }
     }

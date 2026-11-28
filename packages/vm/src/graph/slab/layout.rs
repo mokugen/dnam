@@ -157,7 +157,9 @@ pub struct SonaLiteHotPrefix<B: GraphBackend> {
     pub sensory_peak_rms_mix_fp16: u16,
     pub g_edge_eff_fp16: [u16; 6],
     pub quad_lin_bypass_mask: u16,
-    pub _pad_tail_u16: [u16; 4],
+    /// `slot 31 L/R` stereo differential quadrature AM linear gain `[L, R]` (`1.0` at `StarCenter`).
+    pub slot31_lr_gain_fp16: [u16; 2],
+    pub _pad_tail_u16: [u16; 2],
     pub rect_sign_mask_lite: u16,
     pub tier: Tier,
     pub flags: u8,
@@ -208,7 +210,8 @@ impl<B: GraphBackend> SonaLiteHotPrefix<B> {
             sensory_peak_rms_mix_fp16: 0,
             g_edge_eff_fp16: [f32_to_fp16(1.0); 6],
             quad_lin_bypass_mask: 0,
-            _pad_tail_u16: [0; 4],
+            slot31_lr_gain_fp16: [f32_to_fp16(1.0); 2],
+            _pad_tail_u16: [0; 2],
             rect_sign_mask_lite: 0,
             tier: Tier::Lite,
             flags: 0,
@@ -364,6 +367,7 @@ const _: () = assert!(offset_of!(SonaLiteHotPrefix<ScalarBackend>, sensory_quad)
 const _: () = assert!(offset_of!(SonaLiteHotPrefix<ScalarBackend>, transport_quad0) == 2_672);
 const _: () = assert!(offset_of!(SonaLiteHotPrefix<ScalarBackend>, tank_dry_mix_eff_fp16) == 4_572);
 const _: () = assert!(offset_of!(SonaLiteHotPrefix<ScalarBackend>, g_edge_eff_fp16) == 4_582);
+const _: () = assert!(offset_of!(SonaLiteHotPrefix<ScalarBackend>, slot31_lr_gain_fp16) == 4_596);
 const _: () = assert!(offset_of!(SonaLiteHotPrefix<ScalarBackend>, rect_sign_mask_lite) == 4_604);
 const _: () = assert!(offset_of!(SonaLiteHotPrefix<ScalarBackend>, tier) == 4_606);
 const _: () = assert!(offset_of!(SonaLiteHotPrefix<ScalarBackend>, flags) == 4_607);

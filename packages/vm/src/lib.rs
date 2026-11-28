@@ -39,17 +39,23 @@ pub use bin::{
 #[cfg(feature = "alloc")]
 pub use bin::{DnamBinBuildOwnedError, encode_dnam_bin};
 pub use control::{
-    ANTI_ZIPPER_SNAP_EPS, CANONICAL_SUBDIVISION_RATIOS, ClockTrackerState, ConditionalClampRule,
-    ControlBus, ControlBusBacking, ControlClampDescriptor, ControlTsynBacking, Cp1ContributorSlot,
-    DEFAULT_ANTI_ZIPPER_POLE, DefaultControlBus, EXACT_SQUARE_WORDS, EXACT_SUM_WORDS,
-    ExactIntFactorAccumulator, MAX_EXACT_CONTRIBUTORS, OrderedClockPulseTracker,
-    STAGE_TARGET_SLOTS, TempoSyncEvalResult, TempoSyncMode, TransportJumpPolicy, apply_tsyn_table,
-    control_stride_for_rate, control_tick_ratio, count_distinct_contributor_controls,
-    decode_cp1_contributors, eval_3node_calibration_f64, eval_event_rate_aware_step,
-    eval_tsyn_row_physical, eval_tsyn_target_value, eval_uint_base_4x8,
-    eval_uint_ultra_delta_3x4x8, invert_tsyn_lobatto_anchors, smooth_relock_q32_tick,
-    step_control_frame_default, step_control_tick_3khz_default, subdivision_phase_q32,
-    trust_clip_outward_4d,
+    ANTI_ZIPPER_SNAP_EPS, CANONICAL_SUBDIV_FREQ_RATIO_F64, CANONICAL_SUBDIV_PERIOD_BEATS_F64,
+    CANONICAL_SUBDIV_QUARTER_IDX, CANONICAL_SUBDIVISION_RATIOS, ClockTrackerState,
+    ConditionalClampRule, ControlBus, ControlBusBacking, ControlClampDescriptor,
+    ControlTsynBacking, Cp1ContributorSlot, DEFAULT_ANTI_ZIPPER_POLE, DefaultControlBus,
+    EXACT_SQUARE_WORDS, EXACT_SUM_WORDS, ExactIntFactorAccumulator, GRA_OUT_DELTA_DIM,
+    GRA_RAMP_VEC_LEN, GraBaseWeights, GraBiboReportF32, GraRampBank, GraStageTargetBoundsF32,
+    GraTierProfile, GraUltraWeights, HostTempoPhaseLock, MAX_EXACT_CONTRIBUTORS, MICRO_RAMP_FRAMES,
+    OrderedClockPulseTracker, STAGE_TARGET_SLOTS, TempoSyncEvalResult, TempoSyncMode,
+    TransportJumpPolicy, TsynValueBuffers, apply_tsyn_table, apply_tsyn_table_with_subdiv,
+    audit_gra_bibo_hull_f32, control_stride_for_rate, control_tick_ratio,
+    count_distinct_contributor_controls, decode_cp1_contributors, eval_3node_calibration_f64,
+    eval_event_rate_aware_step, eval_slot31_stereo_am_gains, eval_tsyn_row_physical,
+    eval_tsyn_row_physical_with_subdiv, eval_tsyn_target_value, eval_tsyn_target_value_with_subdiv,
+    eval_uint_base_4x8, eval_uint_ultra_delta_3x4x8, host_frame_q64_increment,
+    invert_tsyn_lobatto_anchors, is_unramped_kautz_or_psi_slot, micro_ramp_alpha_chunk,
+    smooth_relock_q32_tick, step_control_frame_default, step_control_tick_3khz_default,
+    subdivision_phase_q32, trust_clip_outward_4d,
 };
 pub use graph::{
     CONVOLVER_FULL_DELTA_FIR_TAPS, CONVOLVER_KAUTZ_ONSET_DELAY_48K, CONVOLVER_LITE_FIR_TAPS,
@@ -108,8 +114,8 @@ pub use types::{CacheLine64, ColdBuf, ColdSlice, FtzDazGuard, SonaTier, Tier, Vm
 #[cfg(feature = "alloc")]
 pub use vm::{DynamicSonaVm, SonaInstance};
 pub use vm::{
-    SonaTelemetrySnapshot, SonaVm, SonaVmBacking, sona_vm_clear_saturation_flags_default,
-    sona_vm_process_block_default, sona_vm_process_tick16_default,
-    sona_vm_set_live_analog_drift_enabled_default, sona_vm_step_control_tick_default,
-    sona_vm_step_frame_default,
+    SonaTelemetrySnapshot, SonaVm, SonaVmBacking, sona_vm_apply_tempo_bpm_with_subdiv_default,
+    sona_vm_clear_saturation_flags_default, sona_vm_process_block_default,
+    sona_vm_process_tick16_default, sona_vm_step_control_tick_default, sona_vm_step_frame_default,
+    sona_vm_sync_transport_beat_phase_default,
 };
