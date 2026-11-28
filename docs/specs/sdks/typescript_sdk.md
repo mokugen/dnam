@@ -333,7 +333,7 @@ Raw Layer 0 `.dnam-bin` VM executables load directly via `inspectDnamBin(bytes)`
 
 Together with `Model.from(bytes)`, `Model.reference(options?)`, and `Model.build(header, arenaBytes)`, every factory validates 64 B-aligned v4.0 `.dnam-bin` and `.dnam` containers fail-fast (`ref[container.dnam.load-validation]`, `ref[sdk.rust.zerocopy-wire-structs]`, `REQ-8.8`).
 
-Cumulative SONA v4.0 tiers span `[1,1,1,1]`, `[2,2,1,1]`, `[2,2,2,2]`, and `[3,3,2,2]` (5 / 13 / 24 / 37 tiles, 4,432 B Lite 2× active-hot footprint inside 4,608 / 8,192 / 16,384 / 32,768 B L1D ceilings).
+Cumulative SONA v4.0 tiers span `[1,1,1,1]`, `[2,2,1,1]`, `[2,2,2,2]`, and `[3,3,2,2]` CoreQuads plus `[1, 2, 2, 3]` Block-0 Matched Front SVF Pre-Bank quads (5 / 13 / 24 / 37 tiles; 4,608 / 7,040 / 10,304 / 13,568 B hot L1D inside 4,608 / 8,192 / 16,384 / 32,768 B ceilings; 5,440 / 8,896 / 17,216 / 30,464 B cumulative wire).
 
 Arena 0 carries Lite weights calibrated at Live 2× HB-FIR CoreOversampler (with Master 4× Box2 parity) and self-contained 2,048 B `control_bus_lite` GRA parametric controls (`cext_len == 0`), while Arena 1..3 carry incremental tier deltas (including Arena 3 `control_bus_ultra_delta` <= 9,280 B cum.); loaders reject invalid versions (`version_major != 4`) or non-"sona" / non-"DNBN" headers with `"ERR_DNAM_CONTAINER"`.
 
@@ -429,13 +429,13 @@ Throughput suites also profile `ControlSpace.clampNumericInto` (alongside `Contr
 
 The WebAssembly SIMD128 and shared portable math backends defined in the [Rust Implementation Specification](rust_sdk.md) (`ref[sdk.rust.explicit-simd-and-coverage]`, `ref[sdk.rust.shared-nostd-kernels]`) implement 4-lane SIMD128 floating-point, `fp16` packing, subnormal-flushing, and Newton–Raphson reciprocal primitives.
 
-Floating-point and SIMD lane layouts follow `ref[arch.fp.callback-env]` and `ref[arch.simd.lane-packing]`, pairing interleaved 8-lane stereo SIMD cascade kernels across all four v4.0 SONA tiers (`[1,1,1,1]` Lite, `[2,2,1,1]` Full, `[2,2,2,2]` Pro, `[3,3,2,2]` Ultra; 5 / 13 / 24 / 37 tiles; 4,432 B Lite 2× inside 4,608 / 8,192 / 16,384 / 32,768 B L1D ceilings; 1–4 TransportQuad blocks) and the 3 kHz GRA control bus (K_ctrl = 16, 4-frame micro-ramp).
+Floating-point and SIMD lane layouts follow `ref[arch.fp.callback-env]` and `ref[arch.simd.lane-packing]`, pairing interleaved 8-lane stereo SIMD cascade kernels across all four v4.0 SONA tiers (`[1,1,1,1]` Lite, `[2,2,1,1]` Full, `[2,2,2,2]` Pro, `[3,3,2,2]` Ultra + `[1, 2, 2, 3]` Front SVF Pre-Bank; 5 / 13 / 24 / 37 tiles; 4,608 B Lite 2× inside 4,608 / 8,192 / 16,384 / 32,768 B L1D ceilings with 7,040 / 10,304 / 13,568 B Full..Ultra hot footprints; 1–4 TransportQuad blocks) and the 3 kHz GRA control bus (K_ctrl = 16, 4-frame micro-ramp).
 
 To preserve L1 instruction-cache locality and keep `dnam.wasm` compact (with 0 KB added for `.wgsl` shaders), the native audio-loop and JSON schema boundaries prevent cross-unit inlining and monomorphization bloat per the [Rust Implementation Specification](rust_sdk.md) (`ref[sdk.rust.c-abi-and-host-handle]`).
 
 At 48 kHz stereo (where a 128-frame WebAudio quantum equals 2,666.67 us), in-place `engine.process(input, { output })` on both N-API v10 and WASM SIMD128 (bounded or `SharedArrayBuffer` `WebAssembly.Memory`) must meet these budgets with zero JS heap allocations:
 
-| Target & Memory Mode | `lite` (`[1,1,1,1]` @ 2× / 5 tiles / 32 FIR) | `full` (`[2,2,1,1]` @ 2× / 13 tiles / 48 FIR) | `pro` (`[2,2,2,2]` @ 2× / 24 tiles / 96 FIR) | `ultra` (`[3,3,2,2]` @ 2× / 37 tiles / 128 FIR) | Real-Time Block Budget (128 Frames @ 48 kHz) |
+| Target & Memory Mode | `lite` (`[1,1,1,1]` + 1 Front SVF @ 2× / 5 tiles / 32 FIR) | `full` (`[2,2,1,1]` + 2 Front SVF @ 2× / 13 tiles / 48 FIR) | `pro` (`[2,2,2,2]` + 2 Front SVF @ 2× / 24 tiles / 96 FIR) | `ultra` (`[3,3,2,2]` + 3 Front SVF @ 2× / 37 tiles / 128 FIR) | Real-Time Block Budget (128 Frames @ 48 kHz) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **Node.js 26 N-API v10 (`neon` / `avx2` / `sme`)** | In-place < 250 us | In-place < 250 us | In-place < 250 us | In-place < 250 us | < 250 us (> 10x real-time headroom, 0 JS allocs) |
 | **Node.js 26 / Chromium WASM SIMD128 (`bounded` / `shared`)** | In-place < 250 us | In-place < 250 us | In-place < 250 us | In-place < 250 us | < 250 us (> 10x real-time headroom, 0 JS allocs) |

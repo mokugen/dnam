@@ -43,7 +43,7 @@ This specification defines the State-Space Operator Neural Architecture (SONA v4
 
 SONA v4.0 unifies analog, digital, and acoustic hardware inside a pure 2-in / 2-out DSP virtual machine running unconditionally at host rate `f_{s,vm} == f_{s,host}`. Its Top-of-Frame Crossbar combines SensoryQuad v4 Log-Knee VCA, Op-N[Pre] v4 (`quantize -> ZOH`), Core-Only 2-mode HB-FIR (`Live` 2× / `Master` up to 4×), native Op-P v4 with decoupled gates, and `tau_eff >= 42.0` Op-T reads.
 
-That crossbar drives a Quad-Major 8-subsample 4-Block Matryoshka Core (3-tap SVF, Pred-Corr PHS, smooth ParaLRU, `AlgADAA1(4096)`, `Box2` in Master, SE-Bus, GLU, `g_edge[0..6]`, and split `W_ro_head`).
+That crossbar drives a Block-0 Matched Front SVF Pre-Bank (`[1, 2, 2, 3]` ahead of `q0/q4/q8`) and Quad-Major 8-subsample 4-Block Matryoshka Core (3-tap SVF, Pred-Corr PHS, smooth ParaLRU, `AlgADAA1(4096)`, `Box2` in Master, chunk `lin_mix == 1.0` bypass, SE-Bus, GLU, `g_edge[0..6]`, and split `W_ro_head`).
 
 Downstream stages comprise ModalConvolver v4 (early FIR, 2-basis `fp16` morph, `ErSparseBank`, Kaiser polyphase high-SR FIR up to 192 kHz, and per-bank onset Kautz), LinearReadout (`ro_pole_48k` + split `W_ro_head`), and Op-T v4 (`M_fb`, bipolar `g_loop`, `M_series`, quadrature AM, shimmer, unitary freeze, and slot 31 L/R) driven by deterministic ControlBus v4 GRA (+24 B reclaimed), while host multi-port 4CM/WDW routing wraps outside the VM.
 
@@ -75,7 +75,7 @@ Across sample rates and render modes, the VM locks the perimeter unconditionally
 
 All four tiers (Lite, Full, Pro, Ultra) evaluate `CoreOversampler` with $M_{\mathrm{core}} = \min(M_{\mathrm{target}}, \lfloor 384000.0 / f_{s,\mathrm{host}} \rfloor)$ (`M_target = 2` in `Live`, `M_target = 4` in `Master`), giving $f_{s,\mathrm{core}} = M_{\mathrm{core}} f_{s,\mathrm{vm}} \le 384{,}000.0$ and $\rho_{\mathrm{core}} = 48000 / f_{s,\mathrm{core}}$.
 
-Cold load precomputes base core `TPT-SVF` poles $g_{\mathrm{host}} = \tan(\pi f_c / f_{s,\mathrm{core}})$, `k_base = 1/Q`, `SensoryQuad` v4 SVF/ParaLRU ZOH scaling, continuous-time `ComplementLog` decay rates, Kaiser polyphase high-SR FIR taps (scoped to host rates `<= 192 kHz`), and `ro_pole_48k` readout decay (`hp_lp_pole`).
+Cold load precomputes base Front SVF Pre-Bank and core `TPT-SVF` poles $g_{\mathrm{host}} = \tan(\pi f_c / f_{s,\mathrm{core}})$, `k_base = 1/Q`, `SensoryQuad` v4 SVF/ParaLRU ZOH scaling, continuous-time `ComplementLog` decay rates, Kaiser polyphase high-SR FIR taps (scoped to host rates `<= 192 kHz`), and `ro_pole_48k` readout decay (`hp_lp_pole`).
 
 Each `K_ctrl` tick updates deterministic ControlBus GRA (SwiGLU + Padé-[1/1] + anchored 1.5-Entmax), inertia slew, 2× Q0.192 skewed LFOs, live `TSYN` lock, CIC-16 `SensoryQuad` `q3`, native `Op-P` Q0.32 phasors, and 4-frame micro-ramp targets ([router_and_crossbar_topology.md](../dsp/router_and_crossbar_topology.md)), with `Master` delaying core-bound snapshots through a cold 4-slot microchunk delay ring (`delta_D_up = 16`).
 
@@ -93,7 +93,9 @@ All tiers use the unified 20-D GRA input (`[z_ctl, q1, q2, q3, c_user]` with `O(
 
 Every SONA v4.0 tier executes a fixed, unconditional 2-in / 2-out mathematical basis parameterized strictly by learned weights. The Crossbar combines SensoryQuad v4 (Log-Knee VCA, CIC-16 `q3`, `block_vca_gain[0..4]`), Op-N[Pre] v4 (quantize -> ZOH), CoreOversampler (Live 2× 15-tap / Master 4× 63/23-tap + Box2), native Op-P v4 (H1, `g_trk` LPF, T1+, decoupled crossbar gates), and Op-T reads (`tau_eff >= 42.0` yielding `tau_ring_cb >= 5.0` on crossbar taps, `tau_min = 5.0` on self-feedback).
 
-Downstream, signal flow passes unconditionally through the Quad-Major 8-subsample 4-Block Matryoshka Core (tiling `[1,1,1,1]` / `[2,2,1,1]` / `[2,2,2,2]` / `[3,3,2,2]` with 5/13/24/37 tiles, 3-tap folded SVF, Pred-Corr PHS, smooth ParaLRU, `g_pre(v²)`, `AlgADAA1(4096)`, SE-Bus, GLU, `g_edge[0..6]`, and split `W_ro_head`), ModalConvolver v4 (FIR, 2-basis morph, ErSparseBank, onset Kautz), and LinearReadout.
+Downstream, signal flow enters the Block-0 Matched Front SVF Pre-Bank (`[1, 2, 2, 3]` = 4 / 8 / 8 / 12 linear folded 3-tap SVF lanes paired 1:1 with Block-0 quads via `FLAG_FRONT_SVF_ACTIVE`, lifting series filter depth from 4 to 5 layers with zero 4×4 front mixing matrix).
+
+It then passes unconditionally through the Quad-Major 8-subsample 4-Block Matryoshka Core (`[1,1,1,1]..[3,3,2,2]` with 5/13/24/37 tiles, 3-tap folded SVF, Pred-Corr PHS, smooth ParaLRU, `g_pre(v²)`, `AlgADAA1(4096)`, chunk `lin_mix == 1.0` bypass via `quad_lin_bypass_mask`, SE-Bus, GLU, `g_edge[0..6]`, and split `W_ro_head`), ModalConvolver v4 (FIR, 2-basis morph, cold `ErSparseBank`, onset Kautz), and LinearReadout.
 
 Output conditioning runs through `Op-T` v4 (per-quad routing, passive convex `M_fb`, bipolar `g_loop`, causal `M_series`, quadrature AM, ±64 Hz ramp, 3-phase B-spline, shimmer, unitary freeze, and `slot 31 L/R` stereo gain) driven by `ControlBus` v4—with zero white-box sub-circuits, zero runtime crossovers, and zero conditional bypass flags.
 
@@ -110,15 +112,16 @@ flowchart LR
         OpTRead["Causal Op-T Ring Reads (tau_ring_cb = tau_eff - D_os >= 5.0)<br/>(64-Frame Inline Quad 0 / Ext, 4-Frame Micro-Chunks)"]
     end
 
-    subgraph SonaCore ["2. Quad-Major 4-Block Core (5 / 13 / 24 / 37 Tiles, g_edge[0..6])"]
+    subgraph SonaCore ["2. Front SVF Pre-Bank & Quad-Major 4-Block Core (5 / 13 / 24 / 37 Tiles, g_edge[0..6])"]
+        Front["Block-0 Matched Front SVF Pre-Bank ([1,2,2,3] = 4/8/8/12 Linear SVFs -> q0/q4/q8)<br/>5th Filter Depth Layer, FLAG_FRONT_SVF_ACTIVE Gated"]
         SVF["3-Tap Folded TPT-SVF & Predictor-Corrector PHS<br/>(2-Block LR4 in Block 0->1, k_nl in 0..16, ||A_tpt||_2 <= 1)"]
         LRU["Smooth ParaLRU + C2 soft_rect + Stereo Link<br/>(Exact Fwd / GL-Mobius O(log2 N) Bwd <= 8.68e-6)"]
-        ADAA["g_pre(v^2) + AlgADAA1(4096) + Box2(Master) + SE-Bus + GLU + Split W_ro_head<br/>(Quad-Major 8-Subsample Fusion & 4-Frame Micro-Ramp)"]
-        SVF --> LRU --> ADAA
+        ADAA["g_pre(v^2) + AlgADAA1(4096) + Box2(Master) + lin_mix==1.0 Bypass + SE-Bus + GLU + Split W_ro_head<br/>(Quad-Major 8-Subsample Fusion & 4-Frame Micro-Ramp)"]
+        Front --> SVF --> LRU --> ADAA
     end
 
     subgraph ReadoutLoop ["3. ModalConvolver v4, ControlBus GRA & Op-T v4"]
-        Conv["ModalConvolver v4 (FIR + 2-Basis Morph + ErSparseBank)<br/>+ Kaiser Polyphase High-SR (<= 192k) + Per-Bank Onset Kautz"]
+        Conv["ModalConvolver v4 (FIR + 2-Basis Morph + Cold ErSparseBank)<br/>+ Kaiser Polyphase High-SR (<= 192k) + Per-Bank Onset Kautz"]
         Ctrl["ControlBus v4 GRA (Deterministic, +24 B Reclaimed, SwiGLU + Pade + 1.5-Entmax)<br/>(K_ctrl = 16 @ 44.1/48k, 4-Frame Micro-Ramp, Master delta_D_up Ring)"]
         LoopFB["Op-T v4 (Convex M_fb, Bipolar g_loop, Causal M_series)<br/>+ ±64 Hz Ramp, Quad AM, Shimmer & Unitary Freeze"]
         Out["Zero-DC Trim & 1e9 Safety Out<br/>(+/- 100.0 Envelope -> Host Shell)"]
@@ -146,7 +149,7 @@ Native `f_{s,core}` Op-P v4 steps H1 (128 B hot state, <= 0.128° phase error ac
 
 Blending `Op-T` v4 feedback through passive convex cross-quad mixing `M_fb`, bipolar `g_loop in [-0.9990, +0.9990]`, causal `M_series`, `eta_even` shimmer, quadrature AM, and unitary `H_4(1)` `freeze_mix` (0.25 slew) delivers rich spatial modulation inside 64-frame inline Quad 0 + external rings with zero audible hold drift.
 
-Meanwhile, the single-source 32-bit portable operator library compiles identically to CPU vector targets and ahead-of-time GPU compute shaders (`<= 15.0 KiB` workgroup shared memory via `pass0` binary-tree reductions), driving Blelloch/GL scans, 256× checkpointing, 3 × 8-bit integer Ozaki reductions, non-causal `Perceiver IO` teacher training, and host VarPro.
+Meanwhile, the single-source 32-bit portable operator library compiles identically to CPU vector targets and ahead-of-time GPU compute shaders (`<= 15.0 KiB` workgroup shared memory via `pass0` binary-tree reductions), dispatching pre-Wave-0 Front SVF Pre-Bank quads via `BLOCK_IDX_DIRECT_LINEAR` (`blocks[0]` in `{1, 2, 2, 3}`, +0 B SRAM), Blelloch/GL scans, 256× checkpointing, 3 × 8-bit integer Ozaki reductions, non-causal `Perceiver IO` teacher training, and host VarPro.
 
 #### Dual-Rate (48 kHz Audio vs. 3 kHz Control) SONA Execution Lifecycle
 
@@ -172,7 +175,7 @@ sequenceDiagram
     loop Per 4-frame microchunk at f_s,vm == f_s,host (1-frame peel on remainder)
         Audio->>Audio: Step 4-frame micro-ramp (alpha_chunk = 0.25, Master 4-slot ctrl delay ring delta_D_up)
         Host->>Audio: SensoryQuad v4 (Log-Knee VCA) + Op-T Read + Op-N[Pre] v4 -> u_1x
-        Audio->>Audio: CoreOversampler Up (Live 2x / Master 4x) -> Op-P v4 + CoreQuads (+ Box2 in Master) -> Down
+        Audio->>Audio: CoreOversampler Up (Live 2x / Master 4x) -> Op-P v4 + Front SVF Pre-Bank + CoreQuads (+ Box2 in Master, lin_mix==1.0 Bypass) -> Down
         Audio->>Audio: ModalConvolver v4 (FIR + ErSparseBank + Kautz) -> Op-T v4 (M_fb/M_series/Slot 31 L/R) -> Out
     end
 ```
@@ -190,7 +193,7 @@ Callbacks enter 4-frame micro-chunks strictly when `(sample_tick & 3) == 0 && re
 
 Per VM frame, SensoryQuad v4 feeds Log-Knee VCA (`g_vca`) and 4-frame `block_vca_gain[0..4]`, while Op-T crossbar reads (`tau_ring_cb = tau_eff - D_os >= 5.0`) combine into `(s0_L, s0_R)` for Op-N[Pre] v4 (`quantize -> ZOH`).
 
-Next, `CoreOversampler` (Live 2× 15-tap / Master 4× 63/23-tap + `z^-1@2x`) feeds native Op-P v4 (H1, `g_trk` LPF, T1+) alongside Quad-Major CoreQuad blocks (`Box2` + midpoint `lin_mix` in Master).
+Next, CoreOversampler (Live 2× 15-tap / Master 4× 63/23-tap + `z^-1@2x`) feeds native Op-P v4 (H1, `g_trk` LPF, T1+) alongside `[1, 2, 2, 3]` Front SVF Pre-Bank quads (1:1 cutoff lockstep via `eval_svf_g_oct`, Box2-bypassed in Master) and Quad-Major CoreQuad blocks (`Box2` + midpoint `lin_mix` in Master; chunk `lin_mix == 1.0` fast bypass).
 
 Downstream, `CoreOversampler` downsamples `(pre_conv, direct_s2)` back to `f_{s,vm} == f_{s,host}`, ModalConvolver v4 adds early FIR + ErSparseBank + Kautz, and Op-T v4 applies `M_fb`, `M_series`, slot 31 L/R stereo AM, `mono_out`, 48-fr crossfade, `eff_trim`, and ±1.0e9 safety clamp.
 
@@ -252,7 +255,7 @@ flowchart LR
 
     subgraph OpM ["Op-P v4 & Op-M: Analytic Core Basis, SensoryQuad, TPT-SVF & Kautz"]
         direction TB
-        M1["• 3-Tap Folded TPT-SVF + Pred-Corr PHS (2-Block LR4 in Block 0->1)<br/>• SensoryQuad v4 (sense_svf_g_oct, Peak/RMS, CIC-16, Log-Knee VCA)<br/>• Native f_s,core Op-P v4: 128 B H1 + g_trk LPF + 8-Feat T1+ (Decoupled Gates)<br/>• ModalConvolver v4: FIR + 2-Basis Morph + ErSparseBank + Onset Kautz"]
+        M1["• Block-0 Matched Front SVF Pre-Bank ([1,2,2,3], FLAG_FRONT_SVF_ACTIVE, 0-ULP Pass-Through)<br/>• 3-Tap Folded TPT-SVF + Pred-Corr PHS (2-Block LR4 in Block 0->1)<br/>• SensoryQuad v4 (sense_svf_g_oct, Peak/RMS, CIC-16, Log-Knee VCA)<br/>• Native f_s,core Op-P v4: 128 B H1 + g_trk LPF + 8-Feat T1+ (Decoupled Gates)<br/>• ModalConvolver v4: FIR + 2-Basis Morph + Cold ErSparseBank + Onset Kautz"]
     end
 
     subgraph OpN ["Op-N v4: Quantize->ZOH, Smooth ParaLRU, AlgADAA1 & SE-Bus/GLU"]
@@ -264,7 +267,7 @@ flowchart LR
     M1 <--> N1
 ```
 
-Each Core `TPT-SVF` mode steps via 3-tap folded evaluation with Block 0 Predictor-Corrector PHS (`k_eff[n] = k[n] + k_nl * min(v_{1,lin}[n]^2, 64.0)` using Pass A linear predictor `v_{1,lin}[n]`) and `a_1 = rcp_nr2(1 + g^2 + g * k_eff)`, guaranteeing energy contraction and overflow safety across both WebGPU training and CPU execution across 44.1–384 kHz (`LP, BP, HP, AllPass`).
+Each Core TPT-SVF mode (and paired `[1, 2, 2, 3]` Block-0 Matched Front SVF Pre-Bank quad, gated at 0-ULP when `FLAG_FRONT_SVF_ACTIVE` is clear and `eval_svf_g_oct` lockstep-coupled with Block-0 quads) steps via 3-tap folded evaluation with Block 0 Predictor-Corrector PHS (`k_eff[n] = k[n] + k_nl * min(v_{1,lin}[n]^2, 64.0)` using Pass A linear `v_{1,lin}[n]`, zero nonlinear damping on Front SVF) and `a_1 = rcp_nr2(1 + g^2 + g * k_eff)`, guaranteeing contraction across 44.1–384 kHz (LP, BP, HP, AllPass).
 
 In the smooth `ParaLRU` block, each lane $i$ replaces sharp `abs`/`ReLU` hinges with $C^2$ quartic `soft_rect`, keeps selective gate `gamma_i` and `kappa_i in [0, 1]`, executes exact linear-time forward recursion + Gauss-Legendre / Möbius scan backward (`<= 8.68e-6` error across 4,096 samples), and runs in-register stereo linking in 8-thread split mode (`kappa_i * (1 - eta_i) == 0`).
 
@@ -277,7 +280,7 @@ Downstream Op-N v4 nonlinearities apply amplitude scaling `g_pre(v^2)`, shared `
 | Universal Operator Family | Audio-Rate Execution (`f_{s,vm}` / `f_{s,core}`) | Control-Plane Execution (`f_{s,vm} / K_ctrl`, 4-Frame Micro-Ramp) | Shared SIMD / GPU Compute Mechanism |
 | :--- | :--- | :--- | :--- |
 | **Op-T v4 (Transport)** | 64-frame inline Quad 0 + ext rings (`tau_min = 5.0`), per-quad `M_fb` + `M_series`, bipolar `g_loop`, ±64 Hz ramp, 3-phase B-spline, quad AM, shimmer, unitary `H_4(1)` freeze | `ControlBus` v4 `op_t_q[0..16]`, `stage_targets[16..25]`, `slot 31 L/R` stereo AM, 4× `Q0.32` phasors | Branchless power-of-two ring wrap masking, 32-bit GPU-safe triangle fold, Catmull-Rom Horner FMA |
-| **Op-P / Op-M (SVF, Analytic & Modal)** | `SensoryQuad` v4 (`TPT-SVF` + CIC-16 + Log-Knee VCA), 3-tap folded `CoreQuad` SVF + Pred-Corr PHS (`f_{s,core}`), native `f_{s,core}` `Op-P` v4 (`H1` + `g_trk` + `T1+`), `ModalConvolver` v4 (`f_{s,vm}`) | `TPT-SVF` `g_host * exp2_clamped5`, `sense_svf_g_oct[0..4]`, Kautz ZOH (`rho_vm`), Kaiser polyphase high-SR FIR, `Q0.192` LFOs, `TSYN` lock | Energy-preserving 2×2 ZDF / Pred-Corr PHS step, 4-lane / paired stereo FMA, batched 4-frame FIR shift |
+| **Op-P / Op-M (SVF, Analytic & Modal)** | `SensoryQuad` v4 (`TPT-SVF` + CIC-16 + Log-Knee VCA), `[1, 2, 2, 3]` Front SVF Pre-Bank + 3-tap folded `CoreQuad` SVF + Pred-Corr PHS (`f_{s,core}`), native `f_{s,core}` `Op-P` v4 (`H1` + `g_trk` + `T1+`), `ModalConvolver` v4 (`f_{s,vm}`) | `TPT-SVF` `g_host * exp2_clamped5` (1:1 `eval_svf_g_oct` lockstep on Front SVF), `sense_svf_g_oct[0..4]`, Kautz ZOH (`rho_vm`), Kaiser polyphase high-SR FIR, `Q0.192` LFOs, `TSYN` lock | Energy-preserving 2×2 ZDF / Pred-Corr PHS step, 4-lane / paired stereo FMA, batched 4-frame FIR shift |
 | **Op-N v4 (Pre, ParaLRU & Nonlinear)** | `Op-N[Pre]` v4 `quantize -> ZOH` (`f_{s,vm}`), 2-mode `CoreOversampler` (`Live` 2× 15-tap / `Master` 4× 63/23-tap + `Box2`), smooth `C²` `soft_rect` `ParaLRU` + `SE-Bus` + `AlgADAA1(4096)` + `GLU` | ControlBus v4 GRA (2,048 B, SwiGLU + Padé-[1/1] + anchored 1.5-Entmax), `g_edge[0..6]`, split `W_ro_head`, `O(P+M)` BIBO hull | 4-FMA Hermite quantizer, GL/Möbius scan bwd, 4-FMA `HB-FIR`, `NR3` / FMA (CPU == GPU) |
 
 ### 1.5 SIMD Architecture, Lane Packing & Zero-Stall Dispatch
@@ -286,7 +289,7 @@ Downstream Op-N v4 nonlinearities apply amplitude scaling `g_pre(v^2)`, shared `
 
 `r[arch.simd.lane-packing]`
 
-SONA organizes all 4-block Matryoshka state-space lanes (16 / 24 / 32 / 40 lanes across 4 / 6 / 8 / 10 `CoreQuad` groups), TPT-SVF quads (4 / 6 / 8 / 10 quads), inter-block tiles (5 / 13 / 24 / 37 lower-triangular 4×4 triples, max 7 outgoing/quad), `ModalConvolver` FIR/Kautz banks, 16-bit half-precision delay conversions, and `TransportQuad` banks inside 4-lane vector primitives.
+SONA organizes all 4-block Matryoshka state-space lanes (16 / 24 / 32 / 40 lanes across 4 / 6 / 8 / 10 `CoreQuad` groups), TPT-SVF quads (4+1 / 6+2 / 8+2 / 10+3 quads), inter-block tiles (5 / 13 / 24 / 37 lower-triangular 4×4 triples, max 7 outgoing/quad), `ModalConvolver` FIR/Kautz banks, 16-bit half-precision delay conversions, and `TransportQuad` banks inside 4-lane vector primitives.
 
 These 4-lane primitives pair natively into 8-lane stereo vectors on 256-bit SIMD architectures (x86 AVX2+FMA, ARM SVE2, ARM SME), or execute as interleaved 4-lane left/right pairs on 128-bit SIMD targets (ARM NEON, WebAssembly SIMD128):
 
@@ -304,10 +307,10 @@ SONA v4.0 4-Block Matryoshka 4-Lane SIMD Hierarchy (Compile-Time Fixed-Capacity 
 
 | Tier | CoreQuad Block Profile & Lanes | TPT-SVF Quads & Tiles | Oversample Factor | ModalConvolver (FIR + ErSparse + Kautz) | TransportQuads (Op-T v4) | Active-Hot L1D Working Set vs Ceiling |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| **Lite** (Tier 0) | `[1, 1, 1, 1]` (4 CoreQuads = 16 lanes) | 4 quads, 5 tiles (0..5) | 2× Live / 4× Master (Core-Only HB-FIR + `AlgADAA1(4096)`) | 32 FIR/ch + 8 ErSparse + 8 Kautz (2 blks = 16 poles) | 1 quad (4 lanes, 64-frame / 512 B inline `fp16` Quad 0 + opt. ext) | 4,432 B true-hot <= 4,608 B ceiling (14× = 60.59 KiB <= 64 KiB) |
-| **Full** (Tier 1) | `[2, 2, 1, 1]` (6 CoreQuads = 24 lanes) | 6 quads, 13 tiles (0..13) | 2× Live / 4× Master (Core-Only HB-FIR + `AlgADAA1(4096)`) | 48 FIR/ch + 16 ErSparse + 12 Kautz (3 blks = 24 poles) | 2 quads (8 lanes + `M_fb`/`M_series` + 8 Schroeder; Quad 0 64-frame inline + Quad 1) | <= 8,192 B active-hot ceiling |
-| **Pro** (Tier 2) | `[2, 2, 2, 2]` (8 CoreQuads = 32 lanes) | 8 quads, 24 tiles (0..24) | 2× Live / 4× Master (Core-Only HB-FIR + `AlgADAA1(4096)`) | 96 FIR/ch + 16 ErSparse + 24 Kautz (6 blks = 48 poles) | 3 quads (12 lanes + `M_fb`/`M_series` + shimmer + 12 Schroeder; opt. `fp16`/`f32` cold ext) | <= 16,384 B active-hot ceiling |
-| **Ultra** (Tier 3) | `[3, 3, 2, 2]` (10 CoreQuads = 40 lanes) | 10 quads, 37 tiles (0..37, max 7 out/quad) | 2× Live / 4× Master (63/23-tap + `Box2`, 37/31/0 PDC) | 128 FIR/ch + 16 ErSparse + 32 Kautz (8 blks = 64 poles) | 4 quads (16 lanes + 16 partitioned Schroeder stages across Quads 0..3 up to 4,096 samples at <= 192 kHz, `abs(a_diff) <= 0.75`, unitary freeze) | <= 32,768 B active-hot ceiling |
+| **Lite** (Tier 0) | `[1, 1, 1, 1]` (4 CoreQuads = 16 lanes) | 4+1 quads (4 Front SVF lanes -> q0), 5 tiles (0..5) | 2× Live / 4× Master (Core-Only HB-FIR + `AlgADAA1(4096)`) | 32 FIR/ch + 8 ErSparse (cold) + 8 Kautz (2 blks = 16 poles) | 1 quad (4 lanes, 64-frame / 512 B inline `fp16` Quad 0 + opt. ext) | 4,608 B (4,600 B active + 8 B pad, 72 CL, 14× = 63.00 KiB <= 64 KiB) |
+| **Full** (Tier 1) | `[2, 2, 1, 1]` (6 CoreQuads = 24 lanes) | 6+2 quads (8 Front SVF lanes -> q0/q4), 13 tiles (0..13) | 2× Live / 4× Master (Core-Only HB-FIR + `AlgADAA1(4096)`) | 48 FIR/ch + 16 ErSparse (cold) + 12 Kautz (3 blks = 24 poles) | 2 quads (8 lanes + `M_fb`/`M_series` + 8 Schroeder; Quad 0 64-frame inline + Quad 1) | 7,040 B <= 8,192 B active-hot ceiling |
+| **Pro** (Tier 2) | `[2, 2, 2, 2]` (8 CoreQuads = 32 lanes) | 8+2 quads (8 Front SVF lanes -> q0/q4), 24 tiles (0..24) | 2× Live / 4× Master (Core-Only HB-FIR + `AlgADAA1(4096)`) | 96 FIR/ch + 16 ErSparse (cold) + 24 Kautz (6 blks = 48 poles) | 3 quads (12 lanes + `M_fb`/`M_series` + shimmer + 12 Schroeder; opt. `fp16`/`f32` cold ext) | 10,304 B <= 16,384 B active-hot ceiling |
+| **Ultra** (Tier 3) | `[3, 3, 2, 2]` (10 CoreQuads = 40 lanes) | 10+3 quads (12 Front SVF lanes -> q0/q4/q8), 37 tiles (0..37, max 7 out/quad) | 2× Live / 4× Master (63/23-tap + `Box2`, 37/31/0 PDC) | 128 FIR/ch + 16 ErSparse (cold) + 32 Kautz (8 blks = 64 poles) | 4 quads (16 lanes + 16 partitioned Schroeder stages across Quads 0..3 up to 4,096 samples at <= 192 kHz, `abs(a_diff) <= 0.75`, unitary freeze) | 13,568 B <= 32,768 B active-hot ceiling |
 
 **Exact Matryoshka Block/Group Indexing & 37-Tile Lower-Triangular Edge Topology (`MAX_OUTGOING_PER_QUAD = 7`):**
 
@@ -378,7 +381,7 @@ Real-time 48 kHz and 3 kHz paths execute zero hardware divisions, square roots, 
 | Operator | Forward & Backward Parallel / Analytical Formulation |
 | :--- | :--- |
 | **1. Op-T v4 (Continuous Delay & Crossbar)** | Horner Catmull-Rom derivative `∂d(τ)/∂μ = 3 c_3' μ² + 2 c_2' μ + c_1'` with coarse-to-fine Gaussian envelope surrogate gradient and fractional delay/LFO polish. |
-| **2. TPT-SVF (Block 0 Pred-Corr PHS & Blocks 1..3 Scan)** | Block 0 1-step Predictor-Corrector Passive PHS (linear Pass A `v_{1,lin}[n]` -> passive LTV `TPT-SVF` with `k_eff[n] = k + k_nl * min(v_{1,lin}[n]², 64.0)`, `‖M_n‖₂ <= 1`, `O(log₂ N)` 256-thread GPU parallel) plus Blocks 1..3 constant-M register-squaring stereo scan (`4,096 B <= 6,144 B` SRAM) and `pass0` binary-tree reductions (`<= 15.0 KiB` fused workgroup SRAM). |
+| **2. TPT-SVF (Front Pre-Bank, Block 0 PHS & Blocks 1..3 Scan)** | Pre-Wave-0 `[1, 2, 2, 3]` Front SVF Pre-Bank (`BLOCK_IDX_DIRECT_LINEAR` over `blocks[0]` = 1/2/2/3, +0 B SRAM) + Block 0 1-step Predictor-Corrector Passive PHS (`k_eff[n] = k + k_nl * min(v_{1,lin}[n]², 64.0)`, `‖M_n‖₂ <= 1`, `O(log₂ N)` 256-thread GPU parallel) plus Blocks 1..3 constant-M register-squaring stereo scan (`4,096 B <= 6,144 B` SRAM) and `pass0` binary-tree reductions (`<= 15.0 KiB` fused workgroup SRAM). |
 | **3. ParaLRU (8-Thread Split Fwd + GL/Möbius Adjoint)** | Decoupled Selective-Duhem 1-D `C²` quartic `soft_rect` recurrence with `J_i[n] ∈ [(1 - rho_i[n]) alpha_rel,i, alpha_rel,i] ⊂ [0, 1)` evaluated via 8-thread `L/R × 4-lane` split (`O(log₂ N)` fast-path whenever `kappa*(1 - eta) == 0`) + 2-level `O(log₂ N)` cross-tile linear reverse-adjoint scan inside `<= 15.0 KiB` SRAM (zero BPTT truncation). |
 | **4. Op-N (AlgADAA1, SE-Bus, GLU & Op-N[Pre] v4)** | Cancellation-free Gauss-Legendre / Möbius backward of clamped `AlgADAA1(4096, NR3)` (`<= 8.68e-6` error across `[-4096, 4096]²`) + `g_pre(v²)` + `SE-Bus` (`Slot 8` pullback, +0 B SRAM) + bounded `GLU` plus `Op-N[Pre]` v4 (`4-FMA C¹ Hermite staircase quantizer -> decoupled hard-capable Q0.32 phase-wrap ZOH`, 1-D affine scan, zero STE; [Op-N §2.3](../dsp/op_n_paralru_and_polyadaa.md#23-family-5-precomputed-reciprocal-zoh-sample-rate-reducer--bitcrusher)). |
 
@@ -396,7 +399,7 @@ Weights use a four-tier causally nested lower-block-triangular delta layout acro
 
 All four tiers use fixed compile-time capacities tuned to stay inside the 64 KiB ARM Cortex-A76 L1D cache budget (`REQ-5.1`, `REQ-5.2`).
 
-Arena 0 (4,608 B / 72 CL hot prefix ceiling, self-contained 2,048 B GRA arena, and compact `fp16` `W_ro,0`) carries Lite base weights calibrated at 2× Live HB-FIR CoreOversampler (with Master 4× `Box2` parity), SensoryQuad v4, native `f_{s,core}` Op-P v4, `Op-N[Pre]` v4, 32 FIR + 8 `ErSparseBank` + 8 Kautz pairs, and Quad 0 Op-T v4, saving 6,336 B across redundant v3 slabs plus 24 B from retired drift scalars.
+Arena 0 (4,608 B / 72 CL hot prefix, self-contained 2,048 B GRA arena, and compact `fp16` `W_ro,0`) carries Lite base weights calibrated at 2× Live HB-FIR CoreOversampler (with Master 4× `Box2` parity), Front 0 SVF pre-bank (+48 B wire + 16 B pad), SensoryQuad v4, native `f_{s,core}` Op-P v4, `Op-N[Pre]` v4, 32 FIR + cold 80 B `ErSparseBank` + 8 Kautz pairs, and Quad 0 Op-T v4, saving 6,336 B across redundant v3 slabs plus 24 B from retired drift scalars.
 
 Stripping a container to Lite reads Arena 0 directly without touching Arena 1..3 (`REQ-5.6`), while ControlBus v4 drives 4-frame micro-ramped `stage_targets[0..32]`, `g_edge[0..6]`, `op_t_q[0..16]`, `z_stage`, `z_head`, and `slot 31 L/R`, keeping buyer SO(4) gauge invariance on `z_head`.
 
@@ -404,9 +407,9 @@ Arena 1..3 hold incremental deltas for Full, Pro, and Ultra, with analytical con
 
 | Parameter | Lite (Arena 0) | Full (Arena 0..1) | Pro (Arena 0..2) | Ultra (Arena 0..3) |
 | :--- | :---: | :---: | :---: | :---: |
-| **Active Hot Working Set vs L1D Ceiling** | 4,432 B <= 4,608 B (14× = 60.59 KiB <= 64 KiB) | <= 8,192 B ceiling | <= 16,384 B ceiling | <= 32,768 B ceiling |
-| **4-Block Matryoshka Core (`CoreQuad`s)** | `[1, 1, 1, 1]` (4 quads / 16 lanes, 5 tiles) @ 2× Live / 4× Master | `[2, 2, 1, 1]` (6 quads / 24 lanes, 13 tiles) @ 2× Live / 4× Master | `[2, 2, 2, 2]` (8 quads / 32 lanes, 24 tiles) @ 2× Live / 4× Master | `[3, 3, 2, 2]` (10 quads / 40 lanes, 37 tiles) @ 2× Live / 4× Master |
-| **`ModalConvolver` v4 (FIR + `ErSparse` + Kautz)** | 32 FIR + 8 ErSparse + 8 Kautz pairs | 48 FIR + 16 ErSparse + 12 Kautz pairs | 96 FIR + 16 ErSparse + 24 Kautz pairs | 128 FIR + 16 ErSparse + 32 Kautz pairs |
+| **Active Hot Working Set vs L1D Ceiling** | 4,608 B (4,600 B active + 8 B pad, 72 CL, 14× = 63.00 KiB <= 64 KiB) | 7,040 B <= 8,192 B ceiling | 10,304 B <= 16,384 B ceiling | 13,568 B <= 32,768 B ceiling |
+| **4-Block Matryoshka Core + Front SVF** | `[1, 1, 1, 1]` + 1 Front SVF (4+1 quads, 5 tiles) @ 2× Live / 4× Master | `[2, 2, 1, 1]` + 2 Front SVF (6+2 quads, 13 tiles) @ 2× Live / 4× Master | `[2, 2, 2, 2]` + 2 Front SVF (8+2 quads, 24 tiles) @ 2× Live / 4× Master | `[3, 3, 2, 2]` + 3 Front SVF (10+3 quads, 37 tiles) @ 2× Live / 4× Master |
+| **`ModalConvolver` v4 (FIR + `ErSparse` + Kautz)** | 32 FIR + 8 ErSparse (cold) + 8 Kautz pairs | 48 FIR + 16 ErSparse (cold) + 12 Kautz pairs | 96 FIR + 16 ErSparse (cold) + 24 Kautz pairs | 128 FIR + 16 ErSparse (cold) + 32 Kautz pairs |
 | **`Op-T` v4 (`TransportQuad`) & Diffusion** | 1 quad (64-frame / 512 B inline Quad 0 + opt. ext) | 2 quads + `M_fb`/`M_series` + 8 Schroeder | 3 quads + `M_fb`/`M_series` + shimmer + 12 Schroeder | 4 quads + `M_fb`/`M_series` + 16 Schroeder (<= 192 kHz) + unitary freeze |
 | **Control Bus Architecture (`GRA`)** | Deterministic 2,048 B `GRA` (`20-D -> [32, 8, 8, 6, 16]`) | Unified `GRA` + Tier Deltas | Unified `GRA` + Tier Deltas | Unified `GRA` + Tier Deltas (+24 B reclaimed, `W_ro` `fp16` `REQ-8.5`) |
 
@@ -422,10 +425,10 @@ $$t_{\text{A76+LV2}}(t, B) = \kappa_{\text{cache}} \left(\alpha_{\text{uarch}}(t
 
 | Tier Profile | Target 1× A76 Budget (85–90% Utilization) | Active Hot Working Set vs 64 KiB L1D | Normative Serial Core Budget (1× A76 @ 80% RT Cap) | Safe Serial (2× A76 Cores) | Real-Time Instruction Invariant |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **Lite** (`[1,1,1,1]` @ 2× HB-FIR, 4 quads, 5 tiles, 32 FIR, 8 ErSparse, 8 Kautz, 1 quad) | <= 1,000 ns/sample | 14 × 4,432 B = 62,048 B <= 64 KiB | **>= 14×** (<= 1,190 ns/sample) | **>= 28×** | Zero FDIV, FSQRT, IDIV/UDIV/SDIV, math-lib, allocs, locks, or syscalls (`REQ-6.2`, `REQ-6.3`) |
-| **Full** (`[2,2,1,1]` @ 2×/4× HB-FIR, 6 quads, 13 tiles, 48 FIR, 16 ErSparse, 12 Kautz, 2 quads) | <= 1,800 ns/sample | <= 8,192 B active-hot ceiling | **>= 8×** (<= 2,083 ns/sample) | **>= 16×** | Core-Only `Live` 2× 15-tap HB-FIR (0.000° dispersion) & `Master` 4× (-74.8 dB alias floor) inside Studio budget |
-| **Pro** (`[2,2,2,2]` @ 2×/4× HB-FIR, 8 quads, 24 tiles, 96 FIR, 16 ErSparse, 24 Kautz, 3 quads) | <= 3,600 ns/sample | <= 16,384 B active-hot ceiling | **>= 4×** (<= 4,166 ns/sample) | **>= 8×** | Mastering reference capacity (`ErSparseBank` + 48 Kautz poles + 12 delay lines + shimmer) |
-| **Ultra** (`[3,3,2,2]` @ 2×/4× HB-FIR, 10 quads, 37 tiles, 128 FIR, 16 ErSparse, 32 Kautz, 4 quads) | <= 7,200 ns/sample | <= 32,768 B active-hot ceiling | **>= 2×** (<= 8,333 ns/sample) + Master | **>= 4×** | Dual-rig workstation max + `Master` 4× (63/23-tap + `Box2`) + 16 Schroeder stages (`<= 192 kHz`) + unitary freeze |
+| **Lite** (`[1,1,1,1]` + 1 Front SVF @ 2× HB-FIR, 4+1 quads, 5 tiles, 32 FIR, cold 8 ErSparse, 8 Kautz, 1 quad) | <= 1,000 ns/sample | 14 × 4,608 B = 64,512 B (63.00 KiB <= 64 KiB) | **>= 14×** (<= 1,190 ns/sample) | **>= 28×** | Zero FDIV, FSQRT, IDIV/UDIV/SDIV, math-lib, allocs, locks, or syscalls (`REQ-6.2`, `REQ-6.3`) |
+| **Full** (`[2,2,1,1]` + 2 Front SVF @ 2×/4× HB-FIR, 6+2 quads, 13 tiles, 48 FIR, cold 16 ErSparse, 12 Kautz, 2 quads) | <= 1,800 ns/sample | 7,040 B <= 8,192 B active-hot ceiling | **>= 8×** (<= 2,083 ns/sample) | **>= 16×** | Core-Only `Live` 2× 15-tap HB-FIR (0.000° dispersion) & `Master` 4× (-74.8 dB alias floor) inside Studio budget |
+| **Pro** (`[2,2,2,2]` + 2 Front SVF @ 2×/4× HB-FIR, 8+2 quads, 24 tiles, 96 FIR, cold 16 ErSparse, 24 Kautz, 3 quads) | <= 3,600 ns/sample | 10,304 B <= 16,384 B active-hot ceiling | **>= 4×** (<= 4,166 ns/sample) | **>= 8×** | Mastering reference capacity (`ErSparseBank` + 48 Kautz poles + 12 delay lines + shimmer) |
+| **Ultra** (`[3,3,2,2]` + 3 Front SVF @ 2×/4× HB-FIR, 10+3 quads, 37 tiles, 128 FIR, cold 16 ErSparse, 32 Kautz, 4 quads) | <= 7,200 ns/sample | 13,568 B <= 32,768 B active-hot ceiling | **>= 2×** (<= 8,333 ns/sample) + Master | **>= 4×** | Dual-rig workstation max + `Master` 4× (63/23-tap + `Box2`) + 16 Schroeder stages (`<= 192 kHz`) + unitary freeze |
 
 For prior-art LV2 instance comparisons against grey-box Multi-FX, NAM A2, GuitarML Proteus, and NAM ParametricOD, see [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md) and [ADR-0024](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md).
 
@@ -437,7 +440,7 @@ Compiled inference runtimes eliminate register spills and hot-loop bottlenecks v
 
 Satisfying `REQ-5.1` and `REQ-6.1` while verified via timing percentiles and machine disassembly audits, compile-time tier dimensions target 85–90% of each tier's Cortex-A76 WCET budget (<= 1,000 / 1,800 / 3,600 / 7,200 ns/sample vs. 1,190 / 2,083 / 4,166 / 8,333 ns/sample ceilings, reserving 10–15% for P99.9 margin) inside the 64 KiB L1D limit.
 
-Operator shapes stay compile-time fixed across all captured models with zero dynamic loop counters or runtime operator scaling. Fixing shapes preserves full compiler loop unrolling and SIMD register pinning, keeps 14× serial Lite instances inside 60.59 KiB L1D, locks tier offsets, and keeps GPU compute workgroups branch-free.
+Operator shapes stay compile-time fixed across all captured models with zero dynamic loop counters or runtime operator scaling. Fixing shapes preserves full compiler loop unrolling and SIMD register pinning, keeps 14× serial Lite instances inside 63.00 KiB L1D, locks tier offsets, and keeps GPU compute workgroups branch-free.
 
 Solver capacity (`<= 15.0 KiB` SRAM `pass0` binary-tree fusion, GL/Möbius `ParaLRU` scans, 32-bit Ozaki reductions, offline 8M–16M non-causal Perceiver IO teacher workers using 1–2 GiB WebGPU or 512 MiB WASM CPU fallback per `REQ-4.3`, and Kautz/Op-T polish) invests solely into quality (`|ΔbESR| < 0.01 dB/epoch`), never stopping at §4 floors (`ref[qual.tiers.floors-not-stopping-criteria]`).
 
@@ -452,16 +455,17 @@ The Quad-Major hot working-set slab packs hot weights and recursive states conti
 | Execution-Ordered 64 B-Aligned Working Set ([0..ActiveHot) + Cold Tail)                           |
 +---------------------------------------------------------------------------------------------------+
 | HOT REGION [0..ActiveHot) — Zero cold.hoisted_core, Strictly Cache-Aligned:                        |
-|   1. Hot Scalars (64 B) + SensoryQuad (176 B) + Op-P/N[Pre]/Crossbar (376 B) + HB-FIR (192 B)    |
-|   2. Lite Core: CoreQuads[0..4] State (512 B) + Params (704 B) + Readouts (384 B) + 5 Tiles (480 B)|
-|   3. FIR (384 B) + ErSparse[8] (80 B) + Kautz[2] (352 B) + Op-T Q0 & 64-fr Inline Ring (728 B)     |
-|   --- End of Lite 2x Prefix: 4,432 B (14x = 60.59 KiB <= 64 KiB L1D) -----------------------------|
-|   4. Higher-Tier Hot Extensions (Contiguous per Tier Prefix, <= 8,192 / 16,384 / 32,768 B):        |
-|      - Full Delta:  CoreQuads[4..6], tiles[5..13], FIR[32..48], ErSparse 16, Kautz 12, Quad 1      |
+|   1. Hot Scalars (92 B) + Sensory (64 B) + Op-P/N[Pre]/Crossbar (492 B) + Live HB-FIR (232 B)     |
+|   2. Lite Core: Front 0 SVF (112 B) + PHS (64 B) + CoreQuads (512 B State + 704 B Params)         |
+|   3. RO (384 B) + 5 Tiles (480 B) + FIR (384 B) + Kautz (352 B) + Op-T Q0 (728 B) + Pad (8 B)     |
+|   --- End of Lite 2x Prefix: 4,608 B (4,600 B active + 8 B pad, 72 CL, 14x = 63.00 KiB <= 64 KiB)-|
+|   4. Higher-Tier Hot Extensions (7,040 / 10,304 / 13,568 B cum. <= 8,192 / 16,384 / 32,768 B):     |
+|      - Full Delta:  Front 1 SVF (112 B), CoreQuads[4..6], tiles[5..13], FIR[32..48], Kautz 12, Q1 |
 |      - Pro Delta:   CoreQuads[6..8], tiles[13..24], FIR[48..96], Kautz 24, Quad 2                  |
-|      - Ultra Delta: CoreQuads[8..10], tiles[24..37], FIR[96..128], Kautz 32, Quad 3                |
+|      - Ultra Delta: Front 2 SVF (112 B), CoreQuads[8..10], tiles[24..37], FIR[96..128], Kautz 32, Q3|
 +---------------------------------------------------------------------------------------------------+
 | COLD TAIL [ActiveHot..) — Zero L1D Footprint on Hot 48 kHz Audio Loops:                             |
+|   - ErSparse[8] (80 B Lite) + ErSparse[8] (80 B Full) beside conv_ring (1,024-sample FIR ring)    |
 |   - Master Cold Oversampler (63/23-Tap HB-FIR ~1.8 KiB) + 4-Slot Microchunk Ctrl Delay Ring (~1.2 KiB)|
 |   - Deterministic ControlBus v4 GRA (2,048 B Arena, +24 B Reclaimed) + Descriptors[P] + TSYN       |
 |   - Per-Quad Partitioned Schroeder Banks (16 stages <= 192 kHz) & Kaiser High-SR FIR (<= 192 kHz)   |
@@ -472,20 +476,23 @@ The Quad-Major hot working-set slab packs hot weights and recursive states conti
 
 | Lite 2× True-Hot State Component | Byte Allocation | Architectural Role |
 | :--- | :---: | :--- |
-| **Hot Header Scalars** (`counts`, `trim`, `slot 30/31`, `op_n_pre`, `sat_flags`) | 64 B | Eliminates per-frame `cold` scalar spills |
-| **`core_states[4]`** (4 × 128 B) | 512 B | `svf_s1`, `svf_s2`, `lru_v`, `adaa_prev` (L+R stereo lane state) |
-| **`core_quads_hot[4]`** (4 × 176 B, `fp16` + `f32 svf_a1`) | 704 B | Hoisted 3-tap SVF, Pred-Corr PHS, `ParaLRU`, `g_pre`, `lin_mix`, `se_bus`, `GLU` |
-| **`readouts_hot[4]`** (4 × 96 B, incl. split `W_ro_head`) | 384 B | Compact `W_ro` slice + `odd`/`even_lru` deltas (2 × fp16 ULP Tardos floor, `REQ-8.5`) |
-| **`tiles_hot[5]`** (5 × 96 B + scalar `g_edge`) | 480 B | 5 causal Lite tiles decoded once per 8 subsamples; 6 scalar `g_edge[0..6]` gates |
-| **`sensory_hot`** (48 B state + 128 B params + `svf_a1`) | 176 B | Modulated 4-lane `TPT-SVF` + Peak/RMS + `ParaLRU` + CIC-16 + Log-Knee VCA |
-| **`op_p`** (128 B `H1` + 56 B `T1+` + 48 B phasors) + **`op_n_pre`** (48 B) + **Crossbar** (96 B) | 376 B | Native `f_{s,core}` `Op-P` v4, `Op-N[Pre]` v4, and decoupled crossbar coupling |
-| **`fir_32`** (128 B w + 256 B hist) + **`ErSparseBank[8]`** (80 B) | 464 B | Contiguous Lite early FIR slice (32 taps) + 8 early-reflection 2×2 MIMO taps |
-| **`kautz_hot[2]`** (2 × 176 B) | 352 B | 2 shared-pole stereo Kautz banks (8 pairs, per-bank `onset_delay_samp` + `c_cross`) |
-| **`transport0_hot`** (216 B) + **Inline 64-Frame Ring** (512 B) | 728 B | 512 B 64-frame `fp16` ring + Quad 0 hot routing/limiter/B-spline/AM registers |
-| **`os2x_hbfir_15`** (15-tap stereo delay history) | 192 B | Upsample + `(pre_conv, direct_s2)` downsample linear-phase stereo histories |
-| **Total Lite 2× Active-Hot Working Set** | **4,432 B** | **14× serial = 62,048 B = 60.59 KiB <= 64 KiB L1D (<= 4,608 B ceiling)** |
+| **Hot Header & Base Scalars** (16 B readout gains, 24 B carrier basis, 12 B HP/LP, 4 B tick, 16 B sensory VCA, 12 B edge gains, 8 B dry mix/masks/tier/flags) | 92 B | Eliminates per-frame cold scalar spills across crossbar and VCA controls |
+| **Block-0 Front SVF Pre-Bank** (64 B stereo state + 16 B cutoff gain + 8 B damping + 24 B 3-tap folded weights) | 112 B | Paired Front 0 pre-filter upstream of Block-0 Quad 0 (funded by moving 80 B sparse ER bank to cold tail + reclaiming 40 B tail padding) |
+| **Block-0 PHS Stereo State** (2 × 32 B stereo integrator vectors) | 64 B | Predictor-corrector stereo state for nonlinear Block-0 PHS damping |
+| **Core Quad States** (4 × 128 B stereo lane vectors) | 512 B | Active-hot SVF integrators, `ParaLRU` state, and `AlgADAA1` previous samples |
+| **Core Quad Parameters** (4 × 176 B cutoff/pole vectors and binary16 core weights) | 704 B | Hoisted 3-tap SVF, PHS damping, `ParaLRU`, `g_pre`, linear bypass mask, SE-Bus, GLU |
+| **Linear Readout Slices** (4 × 96 B, incl. split readout head) | 384 B | Compact readout slice + odd/even/LRU Tardos floor deltas (`REQ-8.5`) |
+| **Inter-Block Tiles** (5 × 96 B causal Lite 4×4 coupling matrices) | 480 B | 5 causal Lite tiles decoded once per 8 subsamples with 6 scalar edge gates |
+| **Sensory Quad Hot State** (4-lane `TPT-SVF` + `ParaLRU` + CIC-16 recursive state) | 64 B | Hot sensing state only; sensing parameters reside in cold storage |
+| **Op-P, Op-N[Pre] & Crossbar** (248 B H1 + 56 B T1+ + 24 B T1 DC + 32 B Q0.32 phasors + 36 B Op-N[Pre] + 96 B Crossbar) | 492 B | Native `f_{s,core}` Op-P v4, Op-N[Pre] v4, and decoupled crossbar coupling |
+| **Early FIR Slice** (128 B L/R binary16 weights + 256 B L/R 32-tap history) | 384 B | Contiguous Lite early FIR slice; 80 B sparse ER bank reads from cold ring tail |
+| **Shared-Pole Kautz Banks** (2 × 176 B stereo banks) | 352 B | 2 shared-pole stereo Kautz banks (8 pairs, per-bank onset delay and cross-feed) |
+| **Op-T Quad 0 & Inline Ring** (216 B Quad 0 hot state + 512 B 64-frame binary16 inline ring) | 728 B | 512 B 64-frame binary16 ring + Quad 0 hot routing/limiter/B-spline/AM registers |
+| **Live 2× HB-FIR Oversampler** (56 B 15-tap stereo upsampler + 176 B 2-path downsampler history) | 232 B | Linear-phase 15-tap stereo upsample and `(pre_conv, direct_s2)` downsample histories |
+| **Tail Alignment Pad** (8 B explicit tail padding) | 8 B | Aligns 4,600 B active prefix to 64 B cache-line boundary ahead of Full delta |
+| **Total Lite 2× Active-Hot Working Set** | **4,608 B** | **72 CL, 14× serial = 64,512 B = 63.00 KiB <= 64 KiB L1D** |
 
-Within the hot layout, ModalConvolver v4 stores one contiguous FIR history ring (no double-mirroring), updating FIR taps, 2-basis `fp16` morphing, `ErSparseBank` (8/16 MIMO taps), and per-bank `onset_delay_samp[4]` via batched 4-frame shifts while keeping all active operators cache-locked inside 4,432 B at Lite (60.59 KiB for 14× serial instances).
+Within the hot layout, ModalConvolver v4 stores one contiguous FIR history ring (no double-mirroring), updating FIR taps, 2-basis `fp16` morphing, cold `ErSparseBank` (8/16 MIMO taps reading from the cold `conv_ring` tail), and per-bank `onset_delay_samp[4]` via batched 4-frame shifts while keeping all active operators cache-locked inside 4,608 B at Lite (63.00 KiB for 14× serial instances).
 
 ### 2.4 Computational Efficiency & Verification
 
@@ -522,8 +529,8 @@ flowchart TD
     Sense -.-> OpN
     Sense -->|"g_vca * (x_L, x_R)"| Crossbar["Top-of-Frame Crossbar & 2-Mode CoreOversampler<br/>• Op-N[Pre] v4 quantize->ZOH -> CoreOversampler Up (Live 15-tap / Master 63/23-tap)<br/>• Native Op-P v4 (128B H1 + g_trk + T1+) & Op-T Reads (tau_eff - D_os >= 5.0)"]
 
-    Crossbar --> SonaCore["Quad-Major 8-Sub Core (5 / 13 / 24 / 37 Tiles), Box2 (Master) & Split W_ro_head<br/>3-Tap SVF / Pred-Corr PHS -> Smooth ParaLRU -> AlgADAA1 + SE-Bus + GLU -> Down"]
-    SonaCore -->|"pre_conv"| Conv["ModalConvolver v4<br/>32..128 FIR (<= 192k) + 2-Basis Morph + ErSparse (8/16) + Onset Kautz"]
+    Crossbar --> SonaCore["Front SVF Pre-Bank ([1,2,2,3] -> q0/q4/q8) + Quad-Major Core (5/13/24/37 Tiles), Box2 (Master) & lin_mix==1.0 Bypass<br/>3-Tap SVF / Pred-Corr PHS -> Smooth ParaLRU -> AlgADAA1 + SE-Bus + GLU + Split W_ro_head -> Down"]
+    SonaCore -->|"pre_conv"| Conv["ModalConvolver v4<br/>32..128 FIR (<= 192k) + 2-Basis Morph + Cold ErSparse (8/16) + Onset Kautz"]
     SonaCore -->|"direct_s2"| LoopFB["Op-T v4 (transport, ||G_loop|| < 1)<br/>• 64-fr Inline Quad 0, Convex M_fb, Bipolar g_loop, Causal M_series<br/>• ±64 Hz Ramp, Quad AM, Shimmer, Unitary Freeze & Slot 31 L/R"]
     Conv -->|"conv_out"| LoopFB
     LoopFB -. "z^-tau (Self-FB tau_min = 5.0)" .-> Crossbar
@@ -615,7 +622,7 @@ When a host renders live or bounces offline (`REQ-5.5`), the VM perimeter (Senso
 | **Live** | 2× (44.1..192 kHz), 1× bypass (352.8–384 kHz) | 15-tap Kaiser `β=5.6` (4 odd pairs) | 7 (44.1..192k), 0 (352.8–384k) | Hot L1D (192 B), 0.126 dB <= 18 kHz, -31.9 dB >= 30 kHz, 0.000° dispersion |
 | **Master** | 4× (44.1..96 kHz), 2× (176.4–192 kHz), 1× bypass (352.8–384 kHz) | 63-tap Kaiser `β=10.2` primary `1×↔2×` + 23-tap Minimax `f_p=24k` secondary `2×↔4×` + `z⁻¹@2×` | 37 (44.1..96k), 31 (176.4–192k), 0 (352.8–384k) | Cold Slab (~1.8 KiB FIR + ~1.2 KiB 4-slot ctrl ring `ΔD_up = 16`), <= 0.025 dB <= 20 kHz, -101.0 dB >= 30 kHz / -98.7 dB >= 72 kHz |
 
-In Master mode at 4× core rate, CoreQuad nonlinearities evaluate 2-subpanel composite quadrature `Box2` over adjacent `(adaa_odd, adaa_even)` pairs (`0.5 * (A[m] + A[m-1])`, bypassed when `lin_mix = 1`) paired with midpoint `lin_mix` alignment `0.5 * (r_n + r_{n-1})`. For normalized frequency $\omega$, where $\omega = 1$ at $1\times$ Nyquist and $\mathrm{sinc}(x) = \sin(\pi x)/(\pi x)$, this yields -74.8 dB 6.23 kHz alias rejection and -37.6 dB high-gain / -42.6 dB clean / -27.2 dB 24-tone `Live↔Master` parity:
+In Master mode at 4× core rate, CoreQuad nonlinearities evaluate 2-subpanel composite quadrature `Box2` over adjacent `(adaa_odd, adaa_even)` pairs (`0.5 * (A[m] + A[m-1])`, bypassed on `lin_mix = 1` lanes and on the linear Block-0 Matched Front SVF Pre-Bank, which rescales via `rescale_tpt_svf_g_zoh`) paired with midpoint `lin_mix` alignment `0.5 * (r_n + r_{n-1})`. For normalized frequency $\omega$, where $\omega = 1$ at $1\times$ Nyquist and $\mathrm{sinc}(x) = \sin(\pi x)/(\pi x)$, this yields -74.8 dB 6.23 kHz alias rejection and -37.6 dB high-gain / -42.6 dB clean / -27.2 dB 24-tone `Live↔Master` parity:
 
 $$
 \bar{y}[m] = 0.5\big(\mathcal{A}[m] + \mathcal{A}[m - 1]\big), \qquad H_{\mathrm{ADAA1}}^{(4)}(\omega)\cdot \frac{1 + e^{-j\pi\omega/4}}{2} = \mathrm{sinc}\left(\frac{\omega}{8}\right)\cos\left(\frac{\pi\omega}{8}\right) e^{-j\pi\omega/4} \equiv \mathrm{sinc}\left(\frac{\omega}{4}\right) e^{-j\pi\omega/4} = H_{\mathrm{ADAA1}}^{(2)}(\omega)
@@ -696,7 +703,7 @@ Hardware archetypes include the E-mu SP-1200 and WMD Geiger Counter. SONA evalua
 
 `r[arch.families.f6-formants]`
 
-Analog archetypes include the EMS Vocoder 2000, EHX Talking Pedal, and Maestro Stage Phaser. SONA pairs 3-tap folded TPT-SVF + Block 0 Predictor-Corrector PHS (2-block partial-fraction LR4 in Block 0->1) with ModalConvolver v4 (32..128 FIR + 2-basis `fp16` morph + `ErSparseBank` + Kaiser high-SR FIR + per-bank `onset_delay_samp[4]` Kautz; [op_m_modal_kautz.md](../dsp/op_m_modal_kautz.md)), `ro_pole_48k`, and Op-T v4 diffusers.
+Analog archetypes include the EMS Vocoder 2000, EHX Talking Pedal, and Maestro Stage Phaser. SONA pairs `[1, 2, 2, 3]` Block-0 Matched Front SVF Pre-Bank (`q0/q4/q8`), 3-tap folded TPT-SVF, and Block 0 Predictor-Corrector PHS (2-block partial-fraction LR4 in Block 0->1) with ModalConvolver v4 (32..128 FIR + 2-basis `fp16` morph + cold `ErSparseBank` + Kaiser high-SR FIR + per-bank `onset_delay_samp[4]` Kautz; [op_m_modal_kautz.md](../dsp/op_m_modal_kautz.md)), `ro_pole_48k`, and Op-T v4 diffusers.
 
 ### 4.7 Family 7: Multi-Input Sidechain / 4CM / 7CM / WDW Units
 
@@ -720,7 +727,7 @@ SONA establishes end-to-end capture–engine isomorphism across the shared porta
 
 `r[arch.isomorphism.sona-serialization]`
 
-SONA v4.0 serializes SensoryQuad v4 (`sense_svf_g_oct`, Peak/RMS, Log-Knee VCA), 3-tap folded TPT-SVF + Block 0 Pred-Corr PHS, smooth `soft_rect` ParaLRU, `g_pre`, `AlgADAA1(4096)`, and C² wavefolder (`rect_sign_mask`).
+SONA v4.0 serializes SensoryQuad v4 (`sense_svf_g_oct`, Peak/RMS, Log-Knee VCA), `[1, 2, 2, 3]` Block-0 Matched Front SVF Pre-Bank (+48 B wire + 16 B pad per Front quad in Arenas 0/1/3), 3-tap folded TPT-SVF + Block 0 Pred-Corr PHS, smooth `soft_rect` ParaLRU, `g_pre`, `AlgADAA1(4096)`, and C² wavefolder (`rect_sign_mask`).
 
 Core output structures additionally serialize SE-Bus, GLU, 5/13/24/37 tiles (`g_edge[0..6]`), ModalConvolver v4 (FIR, 2-basis morph, `ErSparseBank`, onset Kautz), compact `fp16` `W_ro,0` (`REQ-8.5`), and split `W_ro_head`.
 
@@ -766,11 +773,11 @@ Causal `tau_eff >= 42.0` Op-T crossbar reads (`tau_ring_cb = tau_eff - D_os >= 5
 
 Meanwhile, Op-T v4 enforces convex `M_fb`, bipolar `g_loop`, causal `M_series`, `eta_even` shimmer, quadrature AM, and unitary `freeze_mix` at 1× host rate (<= 192 kHz Schroeder/FIR cap).
 
-Pre-core SensoryQuad v4 (CIC-16 `q3`, Log-Knee VCA, `block_vca_gain[0..4]`) and Quad-Major CoreQuads (3-tap SVF + Pred-Corr PHS, smooth ParaLRU, `g_pre(v²)` + `AlgADAA1(4096)` + `Box2` in Master + SE-Bus + GLU, explicit `rect_sign_mask`, 6 scalar `g_edge[0..6]`, and split `W_ro_head`) anchor the unconditional core.
+Pre-core SensoryQuad v4 (CIC-16 q3, Log-Knee VCA, `block_vca_gain[0..4]`) and the [1, 2, 2, 3] Front SVF Pre-Bank (`FLAG_FRONT_SVF_ACTIVE`) feed Quad-Major CoreQuads—combining `lin_mix == 1.0` bypass via `quad_lin_bypass_mask`, 3-tap SVF + Pred-Corr PHS, smooth ParaLRU, `g_pre(v²)` + `AlgADAA1(4096)` + Box2 in Master + SE-Bus + GLU, `rect_sign_mask`, g_edge, and split `W_ro_head`.
 
 These operators compose identically across CPU SIMD execution (4-frame causal micro-chunks synced to `K_ctrl(44.1k) = 16`, target-ISA 256-bit SIMD dispatch) and compiled GPU compute shaders using `pass0` binary-tree reductions (`<= 15.0 KiB` SRAM), `GL/Möbius` backward scans, and signed 32-bit Ozaki reductions.
 
-Execution-ordered cache-locked working sets (4,432 B Lite 2× `14× = 60.59 KiB <= 64 KiB` and `<= 8,192 / 16,384 / 32,768 B` ceilings, zero `cold.hoisted_core`) and 64-byte-aligned binary arenas (reclaiming 6,336 B + 24 B across non-Tardos/non-`SO(4)` slabs) keep `.dnam-bin` Arena 0 control-complete (`REQ-5.6`).
+Execution-ordered cache-locked working sets (4,608 B Lite 2× = 4,600 B active + 8 B pad, 72 CL, 14× = 63.00 KiB <= 64 KiB and 7,040 / 10,304 / 13,568 B inside 8,192 / 16,384 / 32,768 B ceilings, zero `cold.hoisted_core`) and 64-byte-aligned binary arenas (5,440 / 8,896 / 17,216 / 30,464 B wire, reclaiming 6,336 B + 24 B across non-Tardos and non-`SO(4)` slabs) keep `.dnam-bin` Arena 0 control-complete (`REQ-5.6`).
 
 ### 5.8 Canonical SONA Requirement Realization Matrix (`REQ-1`–`REQ-8.8`)
 
@@ -786,7 +793,7 @@ Execution-ordered cache-locked working sets (4,432 B Lite 2× `14× = 60.59 KiB 
 | **`REQ-3`** | **Capture Vault Editing & Capsule Persistence** | Single-file `.dnam-proj` (`DNPJ`), 2.0–2.5 s 32-bit float `INPC`/`STMC` capsules, `STAT` `uplo='U'` slices + cached trajectories, HTTP Range sync, and Two-Path Vault editing. | [iterative_resume_and_caching.md](../training/iterative_resume_and_caching.md), [project_container_format.md](../containers/project_container_format.md) |
 | **`REQ-4`** | **Portable 32-Bit WebGPU + 64-Bit Host Training** | Single-source portable kernels + compiled GPU shaders, `<= 15.0 KiB` SRAM (`pass0` binary-tree), GL/Möbius backward (`<= 8.68e-6`), desktop 8M–16M non-causal `Perceiver IO` teacher (1–2 GiB GPU / 512 MiB WASM per `REQ-4.3`), and Ozaki + VarPro. | [webgpu_and_varpro_solver.md §3](../training/webgpu_and_varpro_solver.md#3-wide-significand-gram-contraction--cross-platform-accuracy) |
 | **`REQ-5`** | **Multi-Tier Slimmable Scaling** | Compile-time nested `[1,1,1,1]` / `[2,2,1,1]` / `[2,2,2,2]` / `[3,3,2,2]` (5/13/24/37 tiles), zero-mutation `.dnam-bin` truncation, 48-fr crossfade, and Arena 0-complete Lite stripping. | [sona_architecture.md §2–§3](#2-4-tier-slimmable-simd-hierarchy-lite--full--pro--ultra), [dnam_binary_format.md](../containers/dnam_binary_format.md) |
-| **`REQ-6`** | **Embedded Real-Time Execution** | `>= 14×` Lite 2× (4,432 B = 60.59 KiB L1D) and `<= 8,192 / 16,384 / 32,768 B` ceilings @ 48 kHz on Cortex-A76, 4-frame micro-chunks (0-ULP `1 == 16`), zero FDIV/FSQRT/IDIV/allocs. | [sona_architecture.md §1–§2](#1-executive-summary--core-architectural-pillars) |
+| **`REQ-6`** | **Embedded Real-Time Execution** | `>= 14×` Lite 2× (4,608 B = 63.00 KiB L1D) and 7,040 / 10,304 / 13,568 B inside 8,192 / 16,384 / 32,768 B ceilings @ 48 kHz on Cortex-A76, 4-frame micro-chunks (0-ULP `1 == 16`), zero FDIV/FSQRT/IDIV/allocs. | [sona_architecture.md §1–§2](#1-executive-summary--core-architectural-pillars) |
 | **`REQ-7`** | **Unclipped 32-Bit Signal Chain, Topologies & Stability** | ±100.0 (+40 dBFS) certified unclipped envelope, ±1e9 all-finite safety guards, 1→1/2→1/1→2/2→2 topologies, structural ParaLRU + TPT-SVF stability, and 3-phase control clamping. | [router_and_crossbar_topology.md](../dsp/router_and_crossbar_topology.md), [control_space_audit.md](../training/control_space_audit.md) |
 | **`REQ-8.1`–`REQ-8.8`** | **Provenance, Enclave DRM, Watermarking & Compact Containers** | RFC 8785 JCS header digest, `DAU1`/`DAI1`/`DSA1` Ed25519 signatures, RFC 9180 HPKE, Tardos + `rect_sign_mask` watermarks, compact `fp16` `W_ro` (`REQ-8.5`), and 6,336 B reclaimed v4.0 containers. | [provenance_and_enclave_drm.md](../security/provenance_and_enclave_drm.md), [watermarking_and_marketplace.md](../security/watermarking_and_marketplace.md), [dnam_binary_format.md](../containers/dnam_binary_format.md) |
 

@@ -107,7 +107,7 @@ $$\rho^2 = \Vert\mathbf{z}\Vert_2^2, \qquad \mathbf{z} \leftarrow \mathbf{z} \cd
 
 To preserve exact tier stripping and SO(4) buyer-watermark isolation, runtime applies outward-checked 4-D trust-region clipping (`trust_clip_outward_4d`) independently to SO(4)-rotated `z_head[0..4]` and each 4-D slice of the unrotated GRA hidden vector `h_1` (D = 8 Lite–Pro or D = 16 Ultra, `||h_1||_2 <= R_trust`) instead of coupling norms across watermarked and unrotated spaces.
 
-Single scalar `trust_radius_mh` (clamped to `[0.01, 16.0]`, default 2.5, falling back to 1.0 when `<= 0.0` or non-finite, stored at Arena 0 offset 2,720 and mirrored at `rho_head_and_ctrl_tail[0]`) governs these clips.
+Single scalar `trust_radius_mh` (clamped to `[0.01, 16.0]`, default 2.5, falling back to 1.0 when `<= 0.0` or non-finite, stored at byte +32 inside the Arena 0 ControlBus GRA scalar block and mirrored at `rho_head_and_ctrl_tail[0]`) governs these clips.
 
 FTZ-immune bit conversion widens subnormal `f32` inputs (`exp32 == 0`, `frac != 0`) into exact `f64` bit patterns via `leading = 31 - clz32(frac)`, `exponent64 = leading + 874`, and `fraction64 = (frac - (1 << leading)) << (52 - leading)`.
 
@@ -181,7 +181,7 @@ $$\hat{y}(\mathbf{u}) = w_0 + \sum_{p=1}^P \mathbf{w}_p^\top \boldsymbol{\psi}_p
 
 All base control descriptors, `ExactIntMainAccumulator` on SO(4)-isolated `z_head[0..4]`, ControlBus v4 GRA weights (SwiGLU, Padé-[1/1], anchored 1.5-Entmax), and static `fp16` `W_ro,0` reside inside Arena 0.
 
-Reclaiming 6,336 B of strictly non-Tardos, non-SO(4) regions (`cp1_base` 576 B + `u_int_base` 64 B + CEXT 1,280 B + `u_int_ultra` 256 B + `cp1_ultra` 2,112 B + `stage_latent_core_mods` 2,048 B) fits GRA within the <= 9,280 B control footprint while leaving `z_head[0..4]` and Tardos watermark carriers untouched ([dnam_binary_format.md](../containers/dnam_binary_format.md)).
+Reclaiming 6,336 B of strictly non-Tardos, non-SO(4) regions (`cp1_base` 576 B + `u_int_base` 64 B + CEXT 1,280 B + `u_int_ultra` 256 B + `cp1_ultra` 2,112 B + `stage_latent_core_mods` 2,048 B) fits GRA within the <= 9,280 B control footprint (2,048 B in Arena 0 plus 3,840 B in Arena 3 = 5,888 B active). Dedicated 64 B-aligned Block-0 Matched Front SVF Pre-Bank wire slots leave `z_head[0..4]`, `ExactIntMainAccumulator`, and Tardos Role A/B carriers in Arena 0 and Arena 3 100% untouched ([dnam_binary_format.md](../containers/dnam_binary_format.md)).
 
 ```text
 +---------------------------------------------------------------------------------------------------+
@@ -287,7 +287,7 @@ Non-recursive send safety is enforced structurally by $S_{\text{ret}\to\text{sen
 
 | `stage_targets` Slice | Target Operator | Modulation Parameter & Domain |
 | :--- | :--- | :--- |
-| `stage_targets[0]` | Core `TPT-SVF` | `svf_g_oct` in `[-3.0, +3.0]` octaves scaling `svf_g` inside `[1e-5, 64.0]` |
+| `stage_targets[0]` | Core `TPT-SVF` & Front SVF Pre-Bank | `svf_g_oct` in `[-3.0, +3.0]` octaves scaling `svf_g` inside `[1e-5, 64.0]` in 1:1 lockstep across `CoreQuad`s and paired Block-0 `Front SVF` quads |
 | `stage_targets[1]` | Core `TPT-SVF` | `svf_k_delta` in `[-0.8, +1.5]` offsetting `svf_k` inside `[0.0, 8.0]` |
 | `stage_targets[2..6]` | Core `AlgADAA1` | `block_adaa_oct[0..4]` in `[-1.5, +1.5]` octaves across cascade blocks 0..3 |
 | `stage_targets[6..10]` | Core `ParaLRU` | `block_lru_bias[0..4]` in `[-2.0, +2.0]` bias offsets across cascade blocks 0..3 |
@@ -324,7 +324,7 @@ Each tier LinearReadout block stores static base `W_ro,0` plus additive split `W
 
 | Modulation Law | Exact Combining Equation (`dot_s = sum_{k=0..D_s-1} fp16_to_f32(w[k]) * z_stage[k]`, `FP_CONTRACT OFF`) |
 | :--- | :--- |
-| `svf_g_oct` & `svf_k_delta` | `clamp(t[0] + dot_s(w_svf_g_oct), -3.0, 3.0)` via `exp2_clamped5` inside `[1e-5, 64.0]`; `clamp(t[1] + dot_s(w_svf_k_delta), -0.8, 1.5)` inside `[0.0, 8.0]` |
+| `svf_g_oct` & `svf_k_delta` | `eval_svf_g_oct` (`clamp(t[0] + dot_s(w_svf_g_oct), -3.0, 3.0)`) via `exp2_clamped5` inside `[1e-5, 64.0]` scales cutoffs in 1:1 lockstep across `CoreQuad`s and active Block-0 Matched `Front SVF` Pre-Bank quads (`Front 0, 1, 2` paired 1:1 with `q0, q4, q8`; `front_svf_k` unmodulated); `clamp(t[1] + dot_s(w_svf_k_delta), -0.8, 1.5)` inside `[0.0, 8.0]` |
 | `kautz_oct_delta` & `kautz_damp_delta` | `clamp(t[10] + dot_s(w_kautz_oct), -1.5, 1.5)` and `clamp(t[11] + dot_s(w_kautz_damp), -1.5, 1.5)` driving 3 kHz Kautz retuning |
 | `tank_delay_mod` & `op_t_delay_scale_oct` | Per-quad `q`: `delay_samples[q][l] * exp2_clamped5(clamp(t[17] + delay_oct[q], -3.0, 3.0)) + lfo + ramp + t[12] / rho_vm`, clamped `[5.0, max_tau]` |
 | `tank_gain_mod` & `op_t_ramp_rate_hz_delta` | Per-quad `q`: `g_loop = clamp(base_g[q] + t[13] + g_loop_delta[q], -0.9990, +0.9990)`; `ramp_rate = clamp(base_ramp[q] + t[18], -64.0, +64.0)` Hz |
@@ -379,7 +379,7 @@ When `is_dirty == false && ramp_chunks_remaining == 0 && !has_internal_modulator
 
 Active ticks accumulate `stage_targets`, `z_stage`, `z_head`, `g_edge`, and `op_t_q` deterministically in 4-lane SIMD vectors ([ADR-0019](../../adr/0019-simd-kernel-architecture-and-realtime-execution-optimizations.md)), yielding identical trajectories in streaming and offline render (+24 B reclaimed across Arena 0 and Arena 3).
 
-In Master mode (4× core oversampling at 44.1–96 kHz), a cold 4-slot microchunk delay ring delays core-bound snapshots by `delta_D_up = 16` host samples (< 16 us delta vs `K_ctrl = 16` at 48 kHz) to align with the Master FIR upsampler group delay (0 slots in Live mode or 352.8–384 kHz bypass, pre-filled at cold init/reset and reset on mode transitions without audio-thread allocations).
+In Master mode (4× core oversampling at 44.1–96 kHz), a cold 4-slot microchunk delay ring delays core-bound snapshots (`svf_g_oct` for both `CoreQuad`s and `Front SVF` Pre-Bank quads) by `delta_D_up = 16` host samples (< 16 us delta vs `K_ctrl = 16` at 48 kHz) to align with the Master FIR upsampler group delay (0 slots in Live mode or 352.8–384 kHz bypass, pre-filled at cold init/reset and reset on mode transitions without audio-thread allocations).
 
 ---
 

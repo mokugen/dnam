@@ -269,7 +269,9 @@ The per-frame ratio $r_{f,c}$ averages across the remaining excited bands $N_{f,
 
 Each compile-time fixed-capacity tier (Lite, Full, Pro, and Ultra; hardware dimensions in [sona_architecture.md §2.1](sona_architecture.md#21-lower-block-triangular-arena-hierarchy)) and output channel is evaluated identically under one universal, label-free repeatability contract across captured and held-out controls.
 
-Under SONA v4.0, all four tiers execute natively in Live mode (2× 15-tap HB-FIR, 7-sample PDC) and Master mode (4× 63/23-tap + half-sample delay + `Box2` quadrature, 37/31/0-sample PDC) under unconditional host-rate perimeter parity (`f_{s,vm} == f_{s,host}`). This restores exact `CoreQuad[0..4]` prefix sharing (`REQ-5.1`–`REQ-5.6`), click-free tier switching (`REQ-5.4`), and Master parity (-74.8 dB alias floor, -37.6 dB high-gain / -42.6 dB clean / -27.2 dB 24-tone parity, `REQ-5.5`), while keeping Lite hot L1D at 4,432 B (14× = 60.59 KiB ≤ 64 KiB, `REQ-6.1`).
+Under SONA v4.0, all four tiers execute natively in Live mode (2× 15-tap HB-FIR, 7-sample PDC) and Master mode (4× 63/23-tap plus half-sample delay and Box2 quadrature, 37/31/0-sample PDC) under host-rate perimeter parity (`f_{s,vm} == f_{s,host}`).
+
+Adding the `[1, 2, 2, 3]` Block-0 Matched Front SVF Pre-Bank with cold `ErSparseBank` preserves `CoreQuad[0..4]` prefix sharing (`REQ-5.1`–`REQ-5.6`), click-free switching (`REQ-5.4`), and Master parity (-74.8 dB alias floor, -37.6 dB high-gain / -42.6 dB clean / -27.2 dB 24-tone parity, `REQ-5.5`), keeping Lite hot L1D at 4,608 B (4,600 B active + 8 B pad, 72 CL, 14× = 63.00 KiB ≤ 64 KiB, `REQ-6.1`).
 
 Universal qualification spans an 18-archetype black-box matrix covering pure LTI cabinet and room acoustics, asymmetric gated fuzz, parallel clean-blend drives, multi-stage tube preamps with 5-D rational tone stacks and supply sag, envelope-controlled resonant filters, polyrhythmic dual-LFO chorus and rotary modulation, BBD shimmer and FDN freeze, optical and multi-band VCA compressors, octave dividers and doublers, bi-amp crossovers with Duhem hysteresis, stereo full rigs, dual-grain pitch shifters, 3-phase barberpole flangers, and ZOH bitcrushers—evaluated with zero pretraining and zero archetype carve-outs (`REQ-1.9`, `REQ-2.2`).
 
@@ -277,10 +279,10 @@ In addition to the absolute floors below, adjacent retained tiers must satisfy u
 
 | DNAM Tier | SONA v4.0 Core Geometry & Rate | Noise-Qualified Composite Acceptance | Per-Band Requirement (LF / MF / HF or ≤ NoiseFloor + 1.0 dB) | Max Absolute Noise-Adjusted LTAS (dB) | Multi-Control Unseen Acceptance | Primary Application |
 | :--- | :--- | :---: | :--- | :---: | :---: | :--- |
-| **Lite** | `[1,1,1,1]`, 4 quads / 16 lanes / 5 tiles, 2×/4× HB-FIR (4,432 B hot L1D) | **≤ -18 dB** | LF ≤ -23 dB, MF ≤ -20 dB, HF ≤ -15 dB | **≤ 0.75 dB** | **≤ -16 dB** | High-density live pedalboard chains (14× ≤ 64 KiB L1D) & browser previews |
-| **Full** | `[2,2,1,1]`, 6 quads / 24 lanes / 13 tiles, 2×/4× HB-FIR | **≤ -23 dB** | LF ≤ -27 dB, MF ≤ -25 dB, HF ≤ -20 dB | **≤ 0.35 dB** | **≤ -21 dB** | Default studio & stage flagship block (8× ≤ 64 KiB L1D) |
-| **Pro** | `[2,2,2,2]`, 8 quads / 32 lanes / 24 tiles, 2×/4× HB-FIR | **≤ -30 dB** | LF ≤ -34 dB, MF ≤ -31 dB, HF ≤ -26 dB | **≤ 0.15 dB** | **≤ -27 dB** | Mastering & critical solo reference rigs (4× ≤ 64 KiB L1D) |
-| **Ultra** | `[3,3,2,2]`, 10 quads / 40 lanes / 37 tiles (`MAX_OUTGOING_PER_QUAD = 7`), 2×/4× HB-FIR | **≤ -34 dB** | LF ≤ -38 dB, MF ≤ -35 dB, HF ≤ -30 dB | **≤ 0.10 dB** | **≤ -32 dB** | Archival workstation (2× Live ≤ 64 KiB L1D) & Master 4× linear-phase core rendering (63/23-tap + `Box2`, 37/31/0-sample PDC) |
+| **Lite** | `[1,1,1,1]` + 1 Front SVF Pre-Bank quad (4 linear lanes), 4+1 quads / 5 tiles, 2×/4× HB-FIR (4,608 B hot L1D) | **≤ -18 dB** | LF ≤ -23 dB, MF ≤ -20 dB, HF ≤ -15 dB | **≤ 0.75 dB** | **≤ -16 dB** | High-density live pedalboard chains (14× ≤ 64 KiB L1D) & browser previews |
+| **Full** | `[2,2,1,1]` + 2 Front SVF Pre-Bank quads, 6+2 quads / 13 tiles, 2×/4× HB-FIR | **≤ -23 dB** | LF ≤ -27 dB, MF ≤ -25 dB, HF ≤ -20 dB | **≤ 0.35 dB** | **≤ -21 dB** | Default studio & stage flagship block (8× ≤ 64 KiB L1D) |
+| **Pro** | `[2,2,2,2]` + 2 Front SVF Pre-Bank quads, 8+2 quads / 24 tiles, 2×/4× HB-FIR | **≤ -30 dB** | LF ≤ -34 dB, MF ≤ -31 dB, HF ≤ -26 dB | **≤ 0.15 dB** | **≤ -27 dB** | Mastering & critical solo reference rigs (4× ≤ 64 KiB L1D) |
+| **Ultra** | `[3,3,2,2]` + 3 Front SVF Pre-Bank quads, 10+3 quads / 37 tiles (`MAX_OUTGOING_PER_QUAD = 7`), 2×/4× HB-FIR | **≤ -34 dB** | LF ≤ -38 dB, MF ≤ -35 dB, HF ≤ -30 dB | **≤ 0.10 dB** | **≤ -32 dB** | Archival workstation (2× Live ≤ 64 KiB L1D) & Master 4× linear-phase core rendering (63/23-tap + `Box2`, 37/31/0-sample PDC) |
 
 ### 4.1 Qualification Floors Are Not Solver Stopping Criteria
 

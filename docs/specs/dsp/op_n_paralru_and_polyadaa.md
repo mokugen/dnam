@@ -24,7 +24,7 @@ adrs:
 
 This specification defines Op-N (Nonlinear and Parallel State-Space) for Dynamic Neural Audio Modeler (DNAM) SONA v4.0 ([sona_architecture.md](../architecture/sona_architecture.md), [REQ-1.1, REQ-6.2](../../requirements/system_goals_and_requirements.md), [ADR-0019](../../adr/0019-simd-kernel-architecture-and-realtime-execution-optimizations.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [ADR-0024](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md), [ADR-0026](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md)), covering four interlocking primitives:
 
-1. CoreOversampler (Live 2× / Master up to 4× + `Box2`) 4-block Matryoshka core (`[1,1,1,1]`, `[2,2,1,1]`, `[2,2,2,2]`, `[3,3,2,2]`, max 7 outgoing tiles/quad) with Quad-Major execution.
+1. CoreOversampler (Live 2× / Master 4× + Box2), Block-0 Matched Front SVF Pre-Bank (`[1, 2, 2, 3]` -> `q0/q4/q8`), and 4-block Matryoshka core (`[1,1,1,1]..[3,3,2,2]`, max 7 tiles/quad) with chunk `lin_mix == 1.0` bypass.
 2. Smooth non-saturating `ParaLRU` (C² quartic `soft_rect`), 3-tap folded `TPT-SVF`, Predictor-Corrector passive PHS (Block 0), and 2-block partial-fraction LR4 scans.
 3. Clamped `AlgADAA1(0.5)` (`MAX_ALG_R = 4096.0`, NR3) with GL/Möbius backward adjoints, `g_pre(v²)` + SE-Bus + GLU, explicit `rect_sign_mask`, and 1× `PolyADAA1` references.
 4. Op-N[Pre] v4 (`quantize -> ZOH`: 4-FMA Hermite quantizer + hard-capable `Q0.32` wrap ZOH) and `Op-N[Ctrl]` (`ControlBus` v4 GRA).
@@ -145,6 +145,8 @@ For standalone `PolyADAA1` kernels, whenever all lanes satisfy $|r_{n-1}| \le 1.
 `r[dsp.op-n.polyadaa.linear-residual]`
 
 Inside CoreQuad blocks, bounded linear bypass weight $\mu_{\mathrm{lin}} \in [0, 1]$ (`lin_mix`) blends `A_odd_wf` with `g_pre * u_tone` before post-ADAA SE-Bus (`o_pre = (1 - mu_lin) * A_odd_wf + mu_lin * g_pre * u_tone`) while zeroing the even channel by `(1 - mu_lin)`. Under unified 2× oversampling (96 kHz), 0.5 2×-sample ADAA1 delay equals 0.25 1×-sample (-1.41 dB at 20 kHz), and `lin_mix` polarizes toward 0 or 1 lanes to avoid single-lane mixed-phase blends.
+
+When all four lanes of a CoreQuad set `lin_mix == 1.0` (`0x3C00`) with unused `w_lru_4x4` and `readout.lru` tracked at load time via `quad_lin_bypass_mask`, chunk execution skips ParaLRU, `g_pre`, AlgADAA1, Wavefolder, SE-Bus, GLU, and `w_even_4x4` with 0-ULP parity (-12.6% CoreQuad CPU on linear-stage presets, leaving all-active `lin_mix == 0.0` worst-case execution unchanged).
 
 For standalone 1× reference kernels, the linear residual path evaluates $\alpha_c x_c[n]$ directly with zero ADAA delay, preserving unity passband gain within $10^{-12}$ dB up to 22 kHz at 48 kHz.
 
@@ -305,18 +307,18 @@ With decoupled 1-D `ParaLRU` recurrence using the $C^2$ quartic spline `soft_rec
 
 `r[dsp.op-n.core.matryoshka-blocks]`
 
-SONA v4.0 models nonlinear preamps, resonant diode filters, magnetic hysteresis, stereo-linked bus compression, crossovers, and sweeps via a rebalanced 4-block Matryoshka state-space core sorted across 10 logical 4-lane CoreQuads `[(0,0), (1,0), (2,0), (3,0), (0,1), (1,1), (2,1), (3,1), (0,2), (1,2)]` and 37 causal lower-triangular inter-block mixing tiles (`MAX_OUTGOING_PER_QUAD = 7`).
+SONA v4.0 models nonlinear preamps, resonant diode filters, magnetic hysteresis, stereo-linked bus compression, crossovers, and sweeps via the `[1, 2, 2, 3]` Block-0 Matched Front SVF Pre-Bank (4 / 8 / 8 / 12 linear folded 3-tap SVF lanes paired 1:1 ahead of Block-0 quads `{0, 4, 8}`) and a rebalanced 4-block Matryoshka core across 10 logical `CoreQuad`s `[(0,0), (1,0), (2,0), (3,0), (0,1), (1,1), (2,1), (3,1), (0,2), (1,2)]` and 37 lower-triangular tiles (`MAX_OUTGOING_PER_QUAD = 7`).
 
 Each CoreQuad chains M/S input coupling (`in_mid_weight_fp16`, `in_side_weight_fp16`), 3-tap folded TPT-SVF (Predictor-Corrector passive PHS on Block 0 and linear ZDF TPT-SVF on Blocks 1..3), and smooth Selective-Duhem stereo-linked ParaLRU with C² quartic spline `soft_rect`.
 
-Nonlinear drive applies `g_pre(v²)` and clamped AlgADAA1(0.5) (`MAX_ALG_R = 4096.0`, NR3) with `lin_mix` (evaluated at exact 2× midpoint `0.5 * (x_{2n} + x_{2n+1})` inside Master 4× CoreQuad blocks alongside `Box2` 2-point sub-sample averaging on 4×->2× writes), C² wavefolder (`rect_sign_mask`), post-ADAA rank-1 SE-Bus, bounded GLU, and micro-ramped `out_gain`:
+Nonlinear drive applies `g_pre(v²)` and clamped AlgADAA1(0.5) (`MAX_ALG_R = 4096.0`, NR3) with `lin_mix` (chunk `lin_mix == 1.0` bypass via `quad_lin_bypass_mask`, evaluated at 2× midpoint inside Master 4× CoreQuad blocks alongside Box2 averaging), C² wavefolder (`rect_sign_mask`), post-ADAA rank-1 SE-Bus, bounded GLU, and micro-ramped `out_gain`:
 
 | Tier Profile | `CoreQuad`s & Lanes | Inter-Block Tiles | Core Rate | `TPT-SVF` Quads / Modes | `ModalConvolver` (FIR / `ErSparse` / Kautz) | `TransportQuad`s (`Lines`) | Hot L1D Working Set |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Lite `[1, 1, 1, 1]` | 4 quads (16 lanes) | 5 | Live 2× / Master 4× | 4 quads (16 modes) | 32 taps / 8 `ErSparse` / 8 pairs | 1 quad (4 lines, 64-fr inline) | 4,432 B (`14× = 60.59 KiB <= 64 KiB`) |
-| Full `[2, 2, 1, 1]` | 6 quads (24 lanes) | 13 | Live 2× / Master 4× | 6 quads (24 modes) | 48 taps / 16 `ErSparse` / 12 pairs | 2 quads (8 lines) | <= 8,192 B (`8× <= 64 KiB`) |
-| Pro `[2, 2, 2, 2]` | 8 quads (32 lanes) | 24 | Live 2× / Master 4× | 8 quads (32 modes) | 96 taps / 16 `ErSparse` / 24 pairs | 3 quads (12 lines) | <= 16,384 B (`4× <= 64 KiB`) |
-| Ultra `[3, 3, 2, 2]` | 10 quads (40 lanes) | 37 | Live 2× / Master 4× | 10 quads (40 modes) | 128 taps / 16 `ErSparse` / 32 pairs | 4 quads (16 lines) | <= 32,768 B (`2× <= 64 KiB`) |
+| Lite `[1, 1, 1, 1]` | 4 quads (16 lanes) | 5 | Live 2× / Master 4× | 4+1 quads (20 modes) | 32 taps / 8 `ErSparse` (cold) / 8 pairs | 1 quad (4 lines, 64-fr inline) | 4,608 B (4,600 B active + 8 B pad, 72 CL, 14× = 63.00 KiB <= 64 KiB) |
+| Full `[2, 2, 1, 1]` | 6 quads (24 lanes) | 13 | Live 2× / Master 4× | 6+2 quads (32 modes) | 48 taps / 16 `ErSparse` (cold) / 12 pairs | 2 quads (8 lines) | 7,040 B <= 8,192 B (8× <= 64 KiB) |
+| Pro `[2, 2, 2, 2]` | 8 quads (32 lanes) | 24 | Live 2× / Master 4× | 8+2 quads (40 modes) | 96 taps / 16 `ErSparse` (cold) / 24 pairs | 3 quads (12 lines) | 10,304 B <= 16,384 B (4× <= 64 KiB) |
+| Ultra `[3, 3, 2, 2]` | 10 quads (40 lanes) | 37 | Live 2× / Master 4× | 10+3 quads (52 modes) | 128 taps / 16 `ErSparse` (cold) / 32 pairs | 4 quads (16 lines) | 13,568 B <= 32,768 B (2× <= 64 KiB) |
 
 Replacing the 84-op square-root rectifier (6 `NR3` chains/quad) with a **C² quartic spline `soft_rect`** (12–14 NEON ops, zero `rsqrt` or `rcp`, -70c/quad modeled CPU, zero negative leak, $C^2$ continuous curvature for `L-SSBroyden`) sets $t = \mathrm{clamp}(z / (2\epsilon), 0, 1)$ with `SOFT_RECT_EPS` $\varepsilon = 10^{-3}$:
 
@@ -374,6 +376,10 @@ On Block 0 `CoreQuad`s `{0, 4, 8}`, nonlinear diode-bandpass damping $k_{\mathrm
 
 Because $H_{\text{LR4-Mid}}(s) = [H_{\text{HP2}}(s/\omega_{\text{lo}})\cdot H_{\text{LP2}}(s/\omega_{\text{hi}})]^2$ factors into two distinct complex-conjugate pole pairs, partial-fraction decomposition realizes $H_{\text{HP2}} \cdot H_{\text{LP2}}$ as a 2-lane parallel TPT-SVF sum in Block 0 squared in Block 1 (-285.69 dB exactness), leaving Block 2 for drive and Block 3 for post-tilt.
 
+To lift series filter depth from 4 to 5 layers without adding a 4×4 front mixing matrix, **Block-0 Matched Front SVF Pre-Bank** (`[1, 2, 2, 3]` = 1 / 2 / 2 / 3 linear folded 3-tap TPT-SVF quads = 4 / 8 / 8 / 12 lanes) pairs strictly 1:1 upstream of Block-0 quads `{0, 4, 8}` (`Front 0 -> q0`, `+Front 1 -> q4`, `+Front 2 -> q8`), preserving all 4 nonlinear stages and strict Lite ⊂ Full ⊂ Pro ⊂ Ultra nesting (REQ-1.9, REQ-5.1–REQ-5.3).
+
+Each Front SVF quad packs `(c_lp, c_bp, c_u)`, svf_g, and svf_k_fp16 (112 B hot = 64 B stereo state + 48 B params, 48 B wire + 16 B zeroed pad) with zero nonlinear damping. Inactive quads bypass at 0-ULP via `FLAG_FRONT_SVF_ACTIVE` (`[c_lp=0, c_bp=0, c_u=1]` at 0.0 ns/sample). Active quads bypass Box2 in Master 4×, rescale via `rescale_tpt_svf_g_zoh`, modulate 1:1 via `eval_svf_g_oct` (0 B control growth), and dispatch on GPU via `BLOCK_IDX_DIRECT_LINEAR` (+0 B SRAM).
+
 On Blocks 1..3 where $k_{\mathrm{nl}} = 0$, GPU forward scans execute constant-M register-squaring stereo scans (`M^(2^k)` in 4 registers, scanning both L and R in one pass inside 4,096 B <= 6,144 B SRAM), while `pass0` binary-tree reductions save 216 barriers per tile (596 -> ~220) inside <= 15.0 KiB SRAM.
 
 ---
@@ -382,7 +388,7 @@ On Blocks 1..3 where $k_{\mathrm{nl}} = 0$, GPU forward scans execute constant-M
 
 `r[dsp.op-n.core.interblock-tiles]`
 
-Inter-lane mixing across the 4-block `CoreQuad` stack visits active quads strictly in block-major `SONA_BLOCK_QUAD_SLOTS` order (`Block 0 -> 1 -> 2 -> 3`, matching `[0, 4, 8, 1, 5, 9, 2, 6, 3, 7]` at Ultra) with strict tier prefix nesting (5 / 13 / 24 / 37 tiles, `MAX_OUTGOING_PER_QUAD = 7`) and 6 scalar routing gates `g_edge[0..6]` without rewriting tiles at 12 kHz:
+Inter-lane mixing across the `[1, 2, 2, 3]` Block-0 Matched Front SVF Pre-Bank (Front 0..2 -> q0/q4/q8, gated by `FLAG_FRONT_SVF_ACTIVE`) and 4-block CoreQuad stack visits active quads in `SONA_BLOCK_QUAD_SLOTS` order (`[0, 4, 8, 1, 5, 9, 2, 6, 3, 7]` at Ultra) with strict tier prefix nesting (5 / 13 / 24 / 37 tiles, `MAX_OUTGOING_PER_QUAD = 7`), chunk `lin_mix == 1.0` bypass (`quad_lin_bypass_mask`), and 6 scalar routing gates `g_edge[0..6]`.
 
 | Block (`blk`) | Active Count (`B_{blk}` at Lite / Full / Pro / Ultra) | `SONA_BLOCK_QUAD_SLOTS[blk]` (`-` unused) |
 | :--- | :---: | :--- |
@@ -423,7 +429,7 @@ Unlike standalone 1× `Op-N` reference kernels (§1.5.2), the 4-block `CoreQuad`
 
 `r[dsp.op-n.core.stereo-simd]`
 
-Inside each 4-frame / 8-subsample micro-chunk, SONA executes Quad-Major in topological order: load `state[q]` once, decode `fp16` `CoreQuadHot`, `ReadoutHot`, and outgoing `TileHot` coefficients **once per 8 subsamples** (8× fewer `fp16` tile decodes at Ultra: 2,240 -> 280, zero cold spills).
+Inside each 4-frame / 8-subsample micro-chunk, SONA executes Quad-Major in topological order: run active Front SVF Pre-Bank quads (Front 0..2, `FLAG_FRONT_SVF_ACTIVE`), load `state[q]` once, decode `fp16` CoreQuad, Readout, and outgoing Tile coefficients **once per 8 subsamples** (8× fewer `fp16` tile decodes at Ultra: 2,240 -> 280, skipping linear quads via `quad_lin_bypass_mask` when `lin_mix == 1.0`, zero cold spills).
 
 Each active quad steps all 8 subsamples in 256-bit 8-lane stereo SIMD registers or interleaved 4-lane 128-bit vector pairs (with 3-op subnormal scrubbing and target-ISA block-entry dispatch), and stores `state[q]` once. Fixed 4-lane pair reduction trees guarantee 0-ULP parity across same-FMA-class targets (`<= 1.5` ULP/step across FMA vs non-FMA targets per [sona_architecture.md §1.5.3](../architecture/sona_architecture.md#153-single-library-per-architecture-runtime-simd-dispatch--0000000-ulp-parity), [ADR-0019](../../adr/0019-simd-kernel-architecture-and-realtime-execution-optimizations.md), [ADR-0024](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md)).
 
@@ -433,7 +439,7 @@ Each active quad steps all 8 subsamples in 256-bit 8-lane stereo SIMD registers 
 
 `r[dsp.op-n.core.control-sensitivity]`
 
-`SO(4)` buyer gauge `Q_buyer` rotates only `z_head[0..4]` along with watermarked main and interaction blocks, while `z_stage[0..8]`, `z_head[0..8]`, and the 6 edge gates `g_edge[0..6]` micro-ramp once per 4-frame micro-chunk (`alpha_chunk = 0.25`).
+SO(4) buyer gauge `Q_buyer` rotates only `z_head[0..4]` along with watermarked main and interaction blocks, while `z_stage[0..8]` (driving CoreQuads and paired Front SVF Pre-Bank quads in 1:1 `eval_svf_g_oct` cutoff lockstep), `z_head[0..8]`, and the 6 edge gates `g_edge[0..6]` micro-ramp once per 4-frame micro-chunk (`alpha_chunk = 0.25`).
 
 The readout block stores static base matrix `W_ro,0` plus additive split `W_ro_head` (`odd` and `even_lru` deltas) so Mechanism A2 flips `W_ro_head_odd` cleanly and StarCenter-muted lanes activate without bias drift (~1e-6 `f32` invariance; [parametric_control_bus.md §3.1](parametric_control_bus.md#31-operator-parameter-dispatch-matrix--sensitivity-laws), [dnam_binary_format.md](../containers/dnam_binary_format.md)).
 

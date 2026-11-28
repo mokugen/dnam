@@ -28,9 +28,9 @@ adrs:
 
 This specification defines the clean boundary between the outer Host-Shell 8-Port Patchbay (4CM, WDW, host-rate parallel latency alignment tracking reported VM causal latency `D_os`, M/S output width) and the SONA v4.0 pure 2-in / 2-out DSP virtual machine running unconditionally at host rate `f_{s,vm} == f_{s,host}`. Inside the VM, SensoryQuad v4 (Unified Log-Knee VCA, modulated SVF, Peak/RMS, 16-sample CIC, 4-frame block VCA) feeds the Top-of-Frame Causal Operator Crossbar (`Op-P` native `f_{s,core}` H1 + T1+ with decoupled gates, Op-N[Pre] v4, Q0.32 phasors, `tau_eff >= 42.0` Op-T reads).
 
-The crossbar feeds 2-mode `CoreOversampler` (Live 2× 15-tap HB-FIR and Master 4× 63/23-tap + `z^-1@2x` + `Box2` composite quadrature + midpoint `lin_mix`) and the Quad-Major 8-subsample CoreQuad stack inside a cache-compact active-hot working set (4,432 B Lite 2× true-hot L1D, zero cold spills).
+The crossbar feeds 2-mode `CoreOversampler` (Live 2× 15-tap HB-FIR and Master 4× 63/23-tap + `z^-1@2x` + `Box2` composite quadrature + midpoint `lin_mix`), `[1, 2, 2, 3]` Block-0 Matched Front SVF Pre-Bank quads (`q0/q4/q8`), and the Quad-Major 8-subsample CoreQuad stack (`lin_mix == 1.0` chunk bypass) inside a cache-compact active-hot working set (4,608 B Lite 2× true-hot L1D = 4,600 B active + 8 B pad, 72 CL, zero cold spills).
 
-It also specifies ModalConvolver v4 (ErSparseBank MIMO early taps, reclaimed onset Kautz, 2-basis FIR morph, Kaiser polyphase high-SR FIR up to 192 kHz), Op-T v4 (QuadCtrlRoute, convex `M_fb`, bipolar `g_loop`, `M_series`, ±64 Hz ramp, 3-phase B-spline, quadrature AM, unitary freeze), split `W_ro_head` readout, deterministic ControlBus v4 (`GRA`, +24 B reclaimed, cold Master `delta_D_up` ring), and continuous-time Zero-Order Hold (ZOH) rate adaptation across 44.1–384 kHz.
+It also specifies ModalConvolver v4 (`ErSparseBank` 80 B Lite / 80 B Full MIMO early taps in the cold tail beside `conv_ring`, reclaimed onset Kautz, 2-basis FIR morph, Kaiser polyphase high-SR FIR up to 192 kHz), Op-T v4 (QuadCtrlRoute, convex `M_fb`, bipolar `g_loop`, `M_series`, ±64 Hz ramp, 3-phase B-spline, quadrature AM, unitary freeze), split `W_ro_head` readout, deterministic ControlBus v4 (`GRA`, +24 B reclaimed, cold Master `delta_D_up` ring), and continuous-time Zero-Order Hold (ZOH) rate adaptation across 44.1–384 kHz.
 
 For architectural background and derivations, see [sona_architecture.md](../architecture/sona_architecture.md), [REQ-7.4](../../requirements/system_goals_and_requirements.md), [ADR-0006](../../adr/0006-model-declared-delays-and-tank-feedback-guard.md), [ADR-0019](../../adr/0019-simd-kernel-architecture-and-realtime-execution-optimizations.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [ADR-0024](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md), [ADR-0025](../../adr/0025-unified-runtime-and-non-causal-trainer-attention.md), and [ADR-0026](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md).
 
@@ -58,7 +58,7 @@ flowchart TD
     PreRouter & DownRouter -->|"2x2 Stereo L/R"| Sense["SensoryQuad v4 @ f_s,vm<br/>• Modulated SVF + Peak/RMS + CIC-16 -> q3<br/>• Unified 0-FDIV Log-Knee VCA (-30..+24 dB) + 4-Frame Block VCA"]
     Sense -.-> EnvLfo
     Sense -->|"g_vca * (x_L, x_R)"| Crossbar["Crossbar & Op-N[Pre] v4 @ f_s,vm == f_s,host<br/>• Op-T Read (tau_ring_cb = tau_eff - D_os >= 5.0) -> s0<br/>• Op-N[Pre] v4 (4-FMA Hermite Quantize -> Hard-Capable ZOH) -> u_1x"]
-    Crossbar -->|"CoreOversampler Up (Live 2x 15-tap / Master 4x 63-23-tap)"| Core["Quad-Major 8-Subsample CoreQuads (+ Box2 in Master) + Native Op-P (H1 + T1+) @ f_s,core<br/>• Decoupled op_p_to_core & phasor_to_core Gates<br/>• 3-Tap Folded SVF (Block 0 Pred-Corr PHS) -> ParaLRU -> g_pre -> AlgADAA1 -> SE-Bus -> GLU -> out_gain<br/>• 6-Edge Soft-Routed fp16 Tiles (5/13/24/37) + Split W_ro_head"]
+    Crossbar -->|"CoreOversampler Up (Live 2x 15-tap / Master 4x 63-23-tap)"| Core["Block-0 Matched Front SVF Pre-Bank ([1,2,2,3] -> q0/q4/q8, FLAG_FRONT_SVF_ACTIVE)<br/>+ Quad-Major CoreQuads (+ Box2 in Master, Chunk lin_mix==1.0 Bypass) + Native Op-P (H1 + T1+) @ f_s,core<br/>• Decoupled op_p_to_core & phasor_to_core Gates + 3-Tap Folded SVF (Block 0 Pred-Corr PHS)<br/>• ParaLRU -> g_pre -> AlgADAA1 -> SE-Bus -> GLU -> out_gain + 6-Edge Tiles (5/13/24/37) + Split W_ro_head"]
     Core -->|"CoreOversampler Down (D_os: 7 / 37 / 31 / 0) -> pre_conv @ f_s,vm"| Conv["ModalConvolver v4: Polyphase High-SR FIR (<= 192k) + ErSparseBank + Onset Kautz -> conv_out"]
     Core -->|"CoreOversampler Down -> direct_s2 @ f_s,vm"| Tank["Op-T v4 @ f_s,vm<br/>• Per-Quad Mod + Convex M_fb + Bipolar g_loop + Causal Series M_series<br/>• ±64 Hz Ramp + 3-Phase B-Spline + Quadrature AM + Unitary Freeze + Slot 31 L/R"]
     Conv -->|"conv_out @ f_s,vm"| Tank
@@ -83,7 +83,7 @@ Rate ratios follow `rho_vm = 48_000.0 / f_{s,vm}` and 4-frame aligned `K_ctrl(f_
 | 4 | `Op-T` Crossbar Tap (`f_{s,vm}`) | Form `(s0_L, s0_R) = g_vca * (x_L, x_R) + op_t_gain * sum_line(opt_to_lr * v_read)` ahead of `Op-N[Pre]` v4 |
 | 5 | `Op-N[Pre]` v4 (`f_{s,vm}`) | Step `quantize -> ZOH`: 4-FMA C¹ Hermite staircase quantizer -> wet blend -> decoupled hard-capable `Q0.32` phase-wrap ZOH (`log2_rho_zoh`, `kappa_h`) -> `u_1x` |
 | 6 | `CoreOversampler` Up (`f_{s,vm} -> f_{s,core}`) | Upsample `u_1x` via `Live` 2× 15-tap HB-FIR or `Master` 4× 63/23-tap + half-sample delay (`D_os` in `{7, 37, 31, 0}` across 44.1..384 kHz), or pass through when `M_core == 1` |
-| 7 | `Op-P` v4 & Quad-Major Core (`f_{s,core}`) | Step native `Op-P` (`H1`, `g_trk` LPF, 8-feat `T1+`, `Q0.32` phasors) with decoupled crossbar gates; run Quad-Major 8-subsample `CoreQuad`s (3-tap SVF / Pred-Corr PHS -> `ParaLRU` -> `g_pre` -> `AlgADAA1` + `Box2`/midpoint `lin_mix` in `Master` -> `SE-Bus` -> `GLU` -> `out_gain`) + 6-edge `g_edge[0..6]` tiles + split `W_ro_head` |
+| 7 | `Op-P` v4 & Quad-Major Core (`f_{s,core}`) | Step native `Op-P` (`H1`, `g_trk` LPF, 8-feat `T1+`, `Q0.32` phasors) with decoupled crossbar gates; run `[1, 2, 2, 3]` Block-0 Matched Front SVF Pre-Bank (`q0/q4/q8`, `FLAG_FRONT_SVF_ACTIVE`, `Box2`-bypassed in `Master`) + Quad-Major 8-subsample `CoreQuad`s (`lin_mix == 1.0` bypass via `quad_lin_bypass_mask`; 3-tap SVF / Pred-Corr PHS -> `ParaLRU` -> `g_pre` -> `AlgADAA1` + `Box2`/midpoint `lin_mix` in `Master` -> `SE-Bus` -> `GLU` -> `out_gain`) + 6-edge `g_edge[0..6]` tiles + split `W_ro_head` |
 | 8 | `CoreOversampler` Down (`f_{s,core} -> f_{s,vm}`) | Decimate `(pre_conv, direct_s2)` back to `f_{s,vm} == f_{s,host}` via matched `Live` 15-tap or `Master` 63/23-tap HB-FIR (`D_os` in `{7, 37, 31, 0}`), or pass through when `M_core == 1` |
 | 9 | `ModalConvolver` v4 (`f_{s,vm}`) | Run Kaiser polyphase high-SR FIR, `ErSparseBank` (8/16 MIMO taps on 1,024-samp ring), 2-basis `fp16` morph, and per-bank onset Kautz on `pre_conv` -> `conv_out` |
 | 10 | `Op-T` v4 & Output (`f_{s,vm}`) | Feed `x_tank = (direct_s2 + conv_out)` into per-quad `Op-T` v4 (`M_fb`, bipolar `g_loop`, `M_series`, `alpha_sum_fb`, ±64 Hz ramp, 3-phase B-spline, quad AM, shimmer, unitary freeze), apply `slot 31 L/R` stereo diff gain, `mono_out`, 48-fr crossfade, `eff_trim`, and ±1.0e9 clamp |
@@ -231,7 +231,7 @@ $$c_{-1}(\mu) = -0.5\mu(1 - \mu)^2, \quad c_0(\mu) = 1 - 0.5\mu^2(5 - 3\mu), \qu
 
 `r[dsp.router.lr4-crossover]`
 
-SONA v4.0 contains no fixed runtime crossover or discrete hysteretic noise gate inside the pure 2×2 VM. `SensoryQuad` v4 (§2.6) computes `(g_vca * x_L, g_vca * x_R)` via the Unified 0-FDIV Log-Knee VCA (`-30..+24 dB`) and feeds 4-frame `block_vca_gain[0..4]` directly into `CoreQuad` blocks, while `CoreQuad` Block 0->1 implements multi-band crossovers purely via partial-fraction 2-block `LR4` coupling.
+SONA v4.0 contains no fixed runtime crossover or discrete hysteretic noise gate inside the pure 2×2 VM. SensoryQuad v4 (§2.6) computes `(g_vca * x_L, g_vca * x_R)` via the Unified 0-FDIV Log-Knee VCA (-30..+24 dB) and feeds 4-frame `block_vca_gain[0..4]` into CoreQuad blocks, while Block-0 Matched Front SVF Pre-Bank (`[1, 2, 2, 3]` ahead of `q0/q4/q8`) pairs with CoreQuad Block 0->1 partial-fraction LR4 coupling for 5 series filter layers without hardcoded crossovers.
 
 Crossbar `anti_zipper_ramp_scale` defaults to 0.25 (exact 4-frame microchunk step `4 / K_ctrl = 0.25` when `K_ctrl = 16` at 44.1/48 kHz) whenever non-finite or at most `1.0e-7`.
 
@@ -283,7 +283,7 @@ Sequential execution at $f_{s,\mathrm{vm}}$ first performs Op-T crossbar tap add
 
 The 4-block Matryoshka core connects `Block 0 -> Block 1 -> Block 2 -> Block 3` across 10 logical 4-lane `CoreQuad`s sorted in `SONA_CORE_QUAD_BLOCK_AND_LOCAL = [(0,0), (1,0), (2,0), (3,0), (0,1), (1,1), (2,1), (3,1), (0,2), (1,2)]` and 37 causal lower-triangular 4×4 inter-block tiles with at most `MAX_OUTGOING_PER_QUAD = 7` outgoing tiles per quad ([op_n_paralru_and_polyadaa.md §3–§4](op_n_paralru_and_polyadaa.md#3-exact-lti-basis-commutativity-theorem-theorem-1)).
 
-Runtime Quad-Major execution (`SONA_BLOCK_QUAD_SLOTS = [[0, 4, 8, -], [1, 5, 9, -], [2, 6, -, -], [3, 7, -, -]]`) advances each active quad across all `4 * M_core` subsamples of a 4-frame micro-chunk (8 in Live 2×, 16 in Master 4×) before touching the next quad, traversing sequence [0, 4, 8, 1, 5, 9, 2, 6, 3, 7] (`SE-Bus` Slot 8 pooled across Blocks 0..3):
+Runtime Quad-Major execution (`SONA_BLOCK_QUAD_SLOTS = [[0, 4, 8, -], [1, 5, 9, -], [2, 6, -, -], [3, 7, -, -]]`) runs active Block-0 Matched Front SVF Pre-Bank quads (`[1, 2, 2, 3]` paired 1:1 with `{0, 4, 8}`, gated by `FLAG_FRONT_SVF_ACTIVE`, Box2-bypassed in Master) and advances each CoreQuad across all `4 * M_core` subsamples of a 4-frame micro-chunk (8 in Live 2×, 16 in Master 4×; skipping linear quads via `quad_lin_bypass_mask` on `lin_mix == 1.0`), traversing [0, 4, 8, 1, 5, 9, 2, 6, 3, 7] (SE-Bus Slot 8 pooled across Blocks 0..3):
 
 | SONA Block | Global `CoreQuad` Indices (`-` = unused) | Active Tiers |
 | :---: | :--- | :--- |
@@ -294,10 +294,10 @@ Runtime Quad-Major execution (`SONA_BLOCK_QUAD_SLOTS = [[0, 4, 8, -], [1, 5, 9, 
 
 | Tier Profile | `CoreQuad`s & Lanes | Inter-Block Tiles | Core Rate | `TPT-SVF` Modes | Active-Hot L1D / Ceiling |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| Lite `[1, 1, 1, 1]` | 4 quads (16 lanes) | 5 (6 edge weights) | Live 2× / Master 4× | 4 quads (16 modes) | 4,432 B <= 4,608 B (14× = 60.59 KiB <= 64 KiB) |
-| Full `[2, 2, 1, 1]` | 6 quads (24 lanes) | 13 (6 edge weights) | Live 2× / Master 4× | 6 quads (24 modes) | <= 8,192 B (Core-only multirate to 384 kHz) |
-| Pro `[2, 2, 2, 2]` | 8 quads (32 lanes) | 24 (6 edge weights) | Live 2× / Master 4× | 8 quads (32 modes) | <= 16,384 B (Core-only multirate to 384 kHz) |
-| Ultra `[3, 3, 2, 2]` | 10 quads (40 lanes) | 37 (`MAX_OUTGOING_PER_QUAD = 7`) | Live 2× / Master 4× | 10 quads (40 modes) | <= 32,768 B (Core-only multirate to 384 kHz) |
+| Lite `[1, 1, 1, 1]` | 4 quads (16 lanes) | 5 (6 edge weights) | Live 2× / Master 4× | 4+1 quads (20 modes) | 4,608 B (4,600 B active + 8 B pad, 72 CL, 14× = 63.00 KiB <= 64 KiB) |
+| Full `[2, 2, 1, 1]` | 6 quads (24 lanes) | 13 (6 edge weights) | Live 2× / Master 4× | 6+2 quads (32 modes) | 7,040 B <= 8,192 B (Core-only multirate to 384 kHz) |
+| Pro `[2, 2, 2, 2]` | 8 quads (32 lanes) | 24 (6 edge weights) | Live 2× / Master 4× | 8+2 quads (40 modes) | 10,304 B <= 16,384 B (Core-only multirate to 384 kHz) |
+| Ultra `[3, 3, 2, 2]` | 10 quads (40 lanes) | 37 (`MAX_OUTGOING_PER_QUAD = 7`) | Live 2× / Master 4× | 10+3 quads (52 modes) | 13,568 B <= 32,768 B (Core-only multirate to 384 kHz) |
 
 Cold init and reset clear deterministic dynamic modulator state (`lfo_phases_q192`, `env_states`) and any active Master `delta_D_up` ring with skewed unity cosine `q2`, evaluate static GRA dispatch ahead of frame 0, and snap `current_stage_params` directly to `stage_targets`:
 
@@ -319,7 +319,7 @@ Non-finite samples set `INVALID_NONFINITE` and flush to 0.0, while finite inputs
 
 Across all four tiers, `CoreOversampler` replaces legacy elliptic HB-IIR and poly3 interpolation under fixed `f_{s,vm} == f_{s,host}` using two pure-integer-delay linear-phase HB-FIR modes (Live and Master, zero `warm_seed` and zero 1× midpoint history buffers):
 
-- **Live Mode:** 2× up to 192 kHz (`D_os = 7`) via 15-tap HB-FIR (0.5 center tap + 4 odd pairs, 192 B history), and 1× bypass (`D_os = 0`) at 352.8–384 kHz.
+- **Live Mode:** 2× up to 192 kHz (`D_os = 7`) via 15-tap HB-FIR (0.5 center tap + 4 odd pairs, 232 B history), and 1× bypass (`D_os = 0`) at 352.8–384 kHz.
 - **Master Mode:** 4× up to 96 kHz (`D_os = 37`) via 63/23-tap HB-FIR + 2× delay, `Box2` 4×->2× writes, and 2× midpoint `lin_mix`; 2× (`D_os = 31`) at 176.4–192 kHz; 1× bypass above.
 
 $$H_{\mathrm{HB15}}(z) = 0.5 z^{-7} + \sum_{k \in \lbrace 1, 3, 5, 7 \rbrace} h_k \big(z^{-(7-k)} + z^{-(7+k)}\big), \qquad h_1 + h_3 + h_5 + h_7 = 0.5$$
@@ -334,7 +334,7 @@ Across all tiers, passive `TPT-SVF` with $\Vert\mathbf{A}_{\text{tpt}}\Vert_2 \l
 
 `r[dsp.cabinet.fir-kautz-bank]`
 
-ModalConvolver v4 (`modal_convolver`) executes between `CoreOversampler` decimation and the end-of-frame Op-T stage. It unifies independent L/R early FIR slices (32, 48, 96, or 128 taps/ch) with 2-basis `fp16` voicing morphing, a sparse early-reflection 2×2 MIMO tap bank (`ErSparseBank`: 8 Lite / 16 Full–Ultra taps across 1,024 samples), and shared-pole 4-pair stereo Kautz conjugate banks (8, 12, 24, or 32 pairs with per-bank `onset_delay_samp[4]` and cross-feed `c_cross_fp16[4]` in reclaimed `dr` fields; [op_m_modal_kautz.md §4](op_m_modal_kautz.md#4-shared-pole-kautz-modal-bank)).
+ModalConvolver v4 (`modal_convolver`) executes between `CoreOversampler` decimation and the end-of-frame Op-T stage. It unifies independent L/R early FIR slices (32, 48, 96, or 128 taps/ch) with 2-basis `fp16` voicing morphing, a sparse early-reflection 2×2 MIMO tap bank (`ErSparseBank`: 80 B Lite / 80 B Full in the cold tail beside the 1,024-sample `conv_ring` for 8 Lite / 16 Full–Ultra taps), and shared-pole 4-pair stereo Kautz conjugate banks (8, 12, 24, or 32 pairs with per-bank `onset_delay_samp[4]` and cross-feed `c_cross_fp16[4]` in reclaimed `dr` fields; [op_m_modal_kautz.md §4](op_m_modal_kautz.md#4-shared-pole-kautz-modal-bank)).
 
 ### 6.1 Contiguous FIR Ring, Polyphase High-SR & Batched Shift
 
@@ -411,14 +411,14 @@ Whenever the slewed Givens angle stays stationary (`abs(target_psi - current_psi
 
 `r[dsp.head.direct-register-readout]`
 
-SONA v4.0 accumulates `pre_conv` and `direct_s2` readout sums directly in SIMD registers ([ADR-0024](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md)) via split `W_ro_head` (`odd` + `even_lru` additive deltas) inside a Quad-Major active-hot L1D working set (4,432 B Live 2× Lite including 192 B HB-FIR history, 14× = 60.59 KiB <= 64 KiB, zero `cold.hoisted_core`):
+SONA v4.0 accumulates `pre_conv` and `direct_s2` readout sums directly in SIMD registers ([ADR-0024](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md)) via split `W_ro_head` (`odd` + `even_lru` additive deltas) inside a Quad-Major active-hot L1D working set (4,608 B Live 2× Lite = 4,600 B active + 8 B pad, 72 CL, including 232 B Live HB-FIR history and 112 B Front 0 SVF with `ErSparseBank` in cold tail, 14× = 63.00 KiB <= 64 KiB, zero `cold.hoisted_core`):
 
 | Tier Profile | SONA Core (`TPT-SVF` @ Rate) | `ModalConvolver` v4 (FIR + `ErSparse` + Kautz) | `TransportQuad` (`Op-T` v4) | Active-Hot L1D / Ceiling |
 | :--- | :---: | :---: | :---: | :---: |
-| Lite | `[1, 1, 1, 1]` (4 `CoreQuad`s / 16 lanes) | 32 taps + 8 ErSparse + 8 Kautz pairs | 1 quad (512 B + 512 B inline) | 4,432 B <= 4,608 B (14× = 60.59 KiB <= 64 KiB) |
-| Full | `[2, 2, 1, 1]` (6 `CoreQuad`s / 24 lanes) | 48 taps + 16 ErSparse + 12 pairs | 2 quads + `M_fb`/`M_series` + Schroeder | <= 8,192 B (Core-only Live/Master) |
-| Pro | `[2, 2, 2, 2]` (8 `CoreQuad`s / 32 lanes) | 96 taps + 16 ErSparse + 24 pairs | 3 quads + `M_fb`/`M_series` + shimmer | <= 16,384 B (Core-only Live/Master) |
-| Ultra | `[3, 3, 2, 2]` (10 `CoreQuad`s / 40 lanes) | 128 taps + 16 ErSparse + 32 pairs | 4 quads (16 Schroeder stages + freeze) | <= 32,768 B (Core-only Live/Master) |
+| Lite | `[1, 1, 1, 1]` + 1 Front SVF quad (4+1 quads / 20 modes) | 32 taps + 8 ErSparse (cold) + 8 Kautz pairs | 1 quad (512 B + 512 B inline) | 4,608 B (4,600 B active + 8 B pad, 72 CL, 14× = 63.00 KiB <= 64 KiB) |
+| Full | `[2, 2, 1, 1]` + 2 Front SVF quads (6+2 quads / 32 modes) | 48 taps + 16 ErSparse (cold) + 12 pairs | 2 quads + `M_fb`/`M_series` + Schroeder | 7,040 B <= 8,192 B (Core-only Live/Master) |
+| Pro | `[2, 2, 2, 2]` + 2 Front SVF quads (8+2 quads / 40 modes) | 96 taps + 16 ErSparse (cold) + 24 pairs | 3 quads + `M_fb`/`M_series` + shimmer | 10,304 B <= 16,384 B (Core-only Live/Master) |
+| Ultra | `[3, 3, 2, 2]` + 3 Front SVF quads (10+3 quads / 52 modes) | 128 taps + 16 ErSparse (cold) + 32 pairs | 4 quads (16 Schroeder stages + freeze) | 13,568 B <= 32,768 B (Core-only Live/Master) |
 
 ### 8.1 Canonical Mid/Side Output Head Factorization
 
@@ -482,9 +482,9 @@ W_head = [ W_lite           0             0             0           ]
 
 `r[dsp.head.precollapse-and-zerocopy]`
 
-Hot weights and audio states pack contiguously inside the 64-byte-aligned active-hot working set (4,432 B Lite 2× including the 192 B `HB-FIR` stereo delay history, with 0 B transient heap allocation and zero `cold.hoisted_core`), keeping control definitions, `GRA` arena, `"TSYN"`, and compact `fp16` `W_ro,0` at the cold tail ([ADR-0024](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md)).
+Hot weights and audio states pack contiguously inside the 64-byte-aligned active-hot working set (4,608 B Lite 2× = 4,600 B active + 8 B pad including 232 B `HB-FIR` live history and 112 B `Front 0` SVF, with `ErSparseBank`, control definitions, `GRA` arena, `"TSYN"`, and compact `fp16` `W_ro,0` at the cold tail; 0 B transient heap allocation and zero `cold.hoisted_core`; [ADR-0024](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md)).
 
-Quad-Major 8-subsample fusion advances each active `CoreQuad` across all 8 subsamples of a 4-frame 2× micro-chunk while holding `CoreQuad`, `g_edge[0..6]`, and split `W_ro_head` gains strictly in registers. Across 4-frame micro-ramps (`alpha_chunk = 0.25` at 44.1/48 kHz), only `g_edge[0..6]` and `W_ro_head` scale, completely eliminating per-frame matrix tile rewrites.
+Quad-Major 8-subsample fusion advances each active CoreQuad (and paired `[1, 2, 2, 3]` Front SVF quad via `FLAG_FRONT_SVF_ACTIVE`, skipping linear quads via `quad_lin_bypass_mask` when `lin_mix == 1.0`) across all 8 subsamples of a 4-frame 2× micro-chunk while holding CoreQuad, `g_edge[0..6]`, and split `W_ro_head` gains strictly in registers. Across 4-frame micro-ramps (0.25 step at 44.1/48 kHz), only `g_edge[0..6]` and `W_ro_head` scale, eliminating per-frame matrix tile rewrites.
 
 At every `K_ctrl` control boundary when active (`num_controls > 0`, `tsyn_count > 0`, active modulators, or dirty controls), ControlBus v4 evaluates deterministic GRA to update `stage_targets`, `z_stage`, `z_head`, `g_edge`, and `op_t_q` with zero static MACs when idle.
 
@@ -502,7 +502,7 @@ Containers anchor parameters at $f_{s,\mathrm{train}} = 48{,}000$ Hz. For host s
 
 $$g_{\text{core}} = \tan\left(\frac{\pi f_c}{f_{s,\text{core}}}\right), \qquad r_c(f_{s,\text{vm}}) = \big(r_{\text{ref},c}\big)^{\rho_{\text{vm}}} \in \big[0.25^{\rho_{\text{vm}}},\ 0.9995^{\rho_{\text{vm}}}\big], \qquad \theta_c(f_{s,\text{vm}}) = \mathrm{clamp}\Big(\rho_{\text{vm}} \theta_c(f_{s,\text{train}}),\ 10^{-4},\ \pi - 10^{-4}\Big)$$
 
-Native `f_{s,core}` Op-P v4 (H1, pre-T1 `g_trk` LPF, T1+, Q0.32 phasors) and Core TPT-SVF prewarp at $f_{s,\mathrm{core}}$, whereas SensoryQuad v4 (§2.6), Op-N[Pre] v4 (`inc_q32` scaled by $48000 / f_{s,\mathrm{vm}}$ + `log2_rho_zoh`), and ModalConvolver v4 Kautz poles adapt at $f_{s,\mathrm{vm}}$. At 48 kHz 1×, stored parameters run directly; at `K_ctrl` ticks, all blocks retune dynamically with 0-FDIV / 0-libm arithmetic.
+Native `f_{s,core}` Op-P v4 (H1, pre-T1 `g_trk` LPF, T1+, Q0.32 phasors), `[1, 2, 2, 3]` Block-0 Matched Front SVF Pre-Bank (`rescale_tpt_svf_g_zoh` yielding `g_core = tan(pi * f_c / f_{s,core})`), and Core TPT-SVF prewarp at $f_{s,\mathrm{core}}$, whereas SensoryQuad v4 (§2.6), Op-N[Pre] v4 (`inc_q32` scaled by $48000 / f_{s,\mathrm{vm}}$ + `log2_rho_zoh`), and ModalConvolver v4 Kautz poles adapt at $f_{s,\mathrm{vm}}$. At 48 kHz 1×, stored parameters run directly; at `K_ctrl` ticks, all blocks retune dynamically with 0-FDIV / 0-libm arithmetic.
 
 All cold setup and ZOH rate conversions across host alignment, SensoryQuad, TPT-SVF, ParaLRU, `Op-N[Pre]`, `Op-T`, `ro_pole_48k`, Kautz poles, and ControlBus execute deterministic math-library-free 64-bit and 32-bit routines without FDIV or FSQRT:
 
@@ -589,7 +589,7 @@ For each `ParaLRU` lane at $f_{s,\mathrm{core}}$ with $\beta = 1 - \alpha_{\text
 $$\alpha_{\text{rel}}' = \mathrm{clamp}\big(\alpha_{\text{rel}}^{\rho_{\text{core}}}, 0, r_{\max}\big), \qquad \beta' = \mathrm{clamp}\left(\beta \frac{1 - a_{\text{atk}}^{\rho_{\text{core}}}}{1 - a_{\text{atk}}}, 0, 1\right), \qquad \alpha_{\text{atk}}' = 1 - \beta'$$
 $$\kappa' = \mathrm{clamp}\left(\frac{1 - (1 - \kappa\beta)^{\rho_{\text{core}}}}{\beta'}, 0, 1\right) \ (\beta' > 10^{-12}, \text{ else } \kappa), \qquad R_{\text{ac}}(f_{s,\text{core}}) = \big(R_{\text{ac}}(f_{s,\text{train}})\big)^{\rho_{\text{core}}}$$
 
-Core `TPT-SVF` modes rescale via tangent prewarping $g_{\mathrm{core}} = \tan(\pi f_c / f_{s,\mathrm{core}})$, and LinearReadout conditioning adapts `ro_pole_48k` via $\rho_{\mathrm{core}}$. Native `f_{s,core}` Op-P v4 adapts its upstream 5 Hz DC blocker and 50 Hz pre-T1 `g_trk` LPF (`1 - exp(-2*pi*50 / f_{s,core})`) directly at $f_{s,\mathrm{core}}$, while T1+ phase-difference features run rate-invariantly across 44.1–384 kHz.
+Block-0 Matched Front SVF Pre-Bank (`[1, 2, 2, 3]`) and Core `TPT-SVF` modes rescale via tangent prewarping `rescale_tpt_svf_g_zoh` with $g_{\mathrm{core}} = \tan(\pi f_c / f_{s,\mathrm{core}})$, and LinearReadout conditioning adapts `ro_pole_48k` via $\rho_{\mathrm{core}}$. Native `f_{s,core}` Op-P v4 adapts its upstream 5 Hz DC blocker and 50 Hz pre-T1 `g_trk` LPF (`1 - exp(-2*pi*50 / f_{s,core})`) directly at $f_{s,\mathrm{core}}$, while T1+ phase-difference features run rate-invariantly across 44.1–384 kHz.
 
 ### 9.4 `Op-T` Delays, All-Pass Diffusers, Crossfades & DC Blocker
 

@@ -49,7 +49,7 @@ Op-T separates standalone arbitrary-length delay lines with block max-tree feedb
 +---------------------------------------------------------------------------------------------------+
 ```
 
-In compact `TransportQuad`s, Quad 0 places short lines (such as primes `[53]` and up to 56 samples) inline inside the 64-byte-aligned hot working set as 64 frame-major `fp16` vectors (512 B = 8 cache lines, fitting Lite 2× inside 4,432 B active-hot L1D), requiring zero heap allocations when `max_delay <= 56` and `req_frames[0] <= 64`.
+In compact `TransportQuad`s, Quad 0 places short lines (such as primes `[53]` and up to 56 samples) inline inside the 64-byte-aligned hot working set as 64 frame-major `fp16` vectors (512 B = 8 cache lines, fitting Lite 2× inside 4,608 B active-hot L1D), requiring zero heap allocations when `max_delay <= 56` and `req_frames[0] <= 64`.
 
 Longer lines (up to 48,000 reference samples at 48 kHz executing unconditionally at `f_{s,vm} == f_{s,host} <= 192 kHz`, capping 1 s expansion at 262,144 frames with up to 524,288 power-of-two capacity for longer tails without 384 kHz perimeter inflation) allocate power-of-two cold external delay buffers during load (`cap >= 128`) and wrap via bitmask `& (cap - 1)` with zero division.
 
