@@ -54,6 +54,7 @@ These cognitive and process standards are mandatory for every research, design, 
    - Keep each commit to **1 cohesive concern/layer** (`~150–450` net prod LOC, `<= 600` max excluding generated `.wgsl`; every file `< 900` LOC per `modular-decomposition.md`).
    - Run `moon check <touched-pkgs>`, `moon check tests` (when docs/structure change), and `>= 95%` coverage on touched crates, then commit **immediately** with `git commit -s`. Never accumulate sprawling cross-crate dirty trees.
    - Maintain a persistent `task_ledger.md` artifact on multi-step campaigns (locked decisions, atomic commit queue + SHAs, exact numeric metric ledger, 2-strike attempt log, and failed-hypothesis graveyard).
+   - Enforce disk-space and cache hygiene at commit/phase boundaries per `.agents/rules/disk-space-and-cache-hygiene.md` (prune `target/llvm-cov-target` and `target/profiling` after checks, remove retired git worktrees immediately, and keep `>= 50 GiB` free).
 
 9. **Fail-Fast Tiered Verification (`T0 → T1 → T2 → T3 → T4`):**
    - Climb from cheapest to most expensive verification; never jump to slow all-tier captures until lower tiers pass:
