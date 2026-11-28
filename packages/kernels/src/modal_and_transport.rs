@@ -5,9 +5,17 @@
 //! All modules are `#![no_std]`, `#![forbid(unsafe_code)]`, strictly 32-bit, zero-`libm`, and
 //! `0-FDIV`/`0-FSQRT`/`0-UDIV` on runtime DSP paths.
 
+pub mod er_sparse;
 pub mod kautz;
 pub mod op_p;
 pub mod op_t;
+
+pub use er_sparse::{
+    ER_SPARSE_DELAY_FRAC_BITS, ER_SPARSE_DELAY_FRAC_INV_F32, ER_SPARSE_DELAY_FRAC_MASK,
+    ER_SPARSE_DELAY_FRAC_SCALE_F32, ER_SPARSE_FULL_TAPS, ER_SPARSE_LITE_TAPS,
+    ER_SPARSE_MAX_DELAY_INT, ER_SPARSE_MAX_DELAY_Q6, ER_SPARSE_RING_CAP, ER_SPARSE_RING_MASK,
+    ErSparseBankHot, ErSparseTapHot, step_er_sparse_bank,
+};
 
 pub use kautz::{
     ComplexModalScanElem, KautzQuadState, PhasorQ32Bank4, algebraic_unit_rotor_f32,

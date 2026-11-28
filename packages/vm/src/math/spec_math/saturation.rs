@@ -32,14 +32,13 @@ pub const CERTIFIED_INPUT_ENVELOPE_MIN_F32: f32 = 100.0;
 /// Maximum finite `fp16` magnitude `65,504.0` (`0x7BFF`).
 pub const FP16_MAX_FINITE_F32: f32 = crate::math::FP16_FINITE_MAX_F32;
 
-/// Sanitizes and clamps an input sample against `certified_limit >= 100.0` and `±1e9`.
-#[inline]
-pub fn sanitize_input_sample(x: f32, certified_limit: f32, flags: &mut u32) -> f32 {
+#[cold]
+#[inline(never)]
+fn sanitize_input_sample_slow(x: f32, cert: f32, flags: &mut u32) -> f32 {
     if !x.is_finite() {
         *flags |= saturation_flags::INVALID_NONFINITE;
         return 0.0;
     }
-    let cert = certified_limit.max(CERTIFIED_INPUT_ENVELOPE_MIN_F32);
     if const_abs_f32(x) > cert {
         *flags |= saturation_flags::OUTSIDE_CERTIFIED_INPUT;
     }
@@ -48,6 +47,16 @@ pub fn sanitize_input_sample(x: f32, certified_limit: f32, flags: &mut u32) -> f
         return x.clamp(-SAFETY_CEILING_F32, SAFETY_CEILING_F32);
     }
     x
+}
+
+/// Sanitizes and clamps an input sample against `certified_limit >= 100.0` and `±1e9`.
+#[inline(always)]
+pub fn sanitize_input_sample(x: f32, certified_limit: f32, flags: &mut u32) -> f32 {
+    let cert = certified_limit.max(CERTIFIED_INPUT_ENVELOPE_MIN_F32);
+    if (x.to_bits() & 0x7FFF_FFFF) <= cert.to_bits() {
+        return x;
+    }
+    sanitize_input_sample_slow(x, cert, flags)
 }
 
 /// Sanitizes and clamps an internal state value against `±1e9`.

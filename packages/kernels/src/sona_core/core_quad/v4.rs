@@ -3,6 +3,18 @@
 //! with odd-only $C^2$ wavefolder -> `lin_mix` -> post-ADAA rank-1 `SE-Bus` -> bounded `GLU` ->
 //! `out_gain`, `ref[dsp.op-n.core.matryoshka-blocks]`, `ref[dsp.op-n.core.interblock-tiles]`).
 
+pub mod hoisted;
+
+pub use hoisted::{
+    CoreQuadV4BackHoistedStereo8, CoreQuadV4ChunkHoistedStereo8, CoreQuadV4FrontHoistedStereo8,
+    CoreQuadV4LinearBypassHoistedStereo8, step_core_quad_v4_back_hoisted_stereo8,
+    step_core_quad_v4_back_master_hoisted_stereo8, step_core_quad_v4_front_hoisted_stereo8,
+    step_core_quad_v4_hoisted_stereo8, step_core_quad_v4_lin_bypass_hoisted_stereo8,
+    step_core_quad_v4_master_hoisted_stereo8, step_core_quad_v4_phs_front_hoisted_stereo8,
+    step_core_quad_v4_phs_hoisted_stereo8, step_core_quad_v4_phs_lin_bypass_hoisted_stereo8,
+    step_core_quad_v4_phs_master_hoisted_stereo8,
+};
+
 use crate::simd::{KernelVec4, StereoVec8};
 
 use super::dynamics::{
@@ -98,6 +110,18 @@ pub struct CoreQuadV4OutputStereo8<S: StereoVec8> {
     pub e_tilde: S,
 }
 
+/// Separate nonlinear and linear `CoreQuad` v4.0 outputs enabling `Master 4x` `Box2` quadrature
+/// strictly on `(o_nonlin, e_tilde)` while leaving `o_lin` unaveraged (`box_o_nonlin + o_lin`),
+/// preserving `Live 2x == Master 4x` phase alignment across `lin_mix in [0.0, 1.0]`
+/// (`ref[dsp.op-n.core.matryoshka-blocks]`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct CoreQuadV4MasterOutStereo8<S: StereoVec8> {
+    pub lru_state: S,
+    pub o_nonlin: S,
+    pub o_lin: S,
+    pub e_tilde: S,
+}
+
 /// Block `0` SONA v4.0 recursive stereo state combining [`SonaBlockStateStereo8`] with the Pass A
 /// linear predictor `(svf_lin_s1, svf_lin_s2)` for 1-step Predictor-Corrector Passive `PHS`
 /// (`ref[dsp.op-n.core.tpt-tone-basis]`).
@@ -173,6 +197,110 @@ fn step_core_quad_v4_post_svf_stereo8<S: StereoVec8>(
     }
 }
 
+#[inline(always)]
+fn step_core_quad_v4_post_svf_master_stereo8<S: StereoVec8>(
+    tone_in: S,
+    bp: S,
+    state: &mut SonaBlockStateStereo8<S>,
+    params: &CoreQuadV4ParamsStereo4<S::Half>,
+) -> CoreQuadV4MasterOutStereo8<S> {
+    let flux_inc = S::broadcast_half(params.two_svf_g).mul(bp);
+
+    let rect_in = S::broadcast_half(params.rect_sign).mul(tone_in);
+    let v_raw = step_paralru_duhem_v4_stereo8(rect_in, flux_inc, &mut state.lru_v, &params.lru);
+    let v_eff = apply_stereo_link_stereo8(v_raw, params.lru.stereo_link);
+
+    let g_pre = eval_g_pre_stereo8(v_eff, params.g0, params.g_inf, params.d_pre);
+    let adaa_drive_c =
+        clamp_range_safe_vec4(params.adaa_drive, -MAX_ADAA_DRIVE, MAX_ADAA_DRIVE, 0.0);
+    let lru_bias_c = clamp_range_safe_vec4(
+        params.lru_bias_drive,
+        -MAX_LRU_BIAS_DRIVE,
+        MAX_LRU_BIAS_DRIVE,
+        0.0,
+    );
+    let r_curr = g_pre
+        .mul(S::broadcast_half(adaa_drive_c))
+        .mul(tone_in)
+        .fma(S::broadcast_half(lru_bias_c), v_eff);
+
+    let (a_odd_wf, a_even, r_curr_safe) =
+        eval_alg_adaa1_with_wavefolder_stereo8(state.adaa_prev, r_curr, params.wavefolder_mix);
+    state.adaa_prev = r_curr_safe;
+
+    let g_se = eval_se_bus_gain_stereo8(v_eff, params.se_w_sq, params.se_d_bus);
+    let lin_c = clamp_range_safe_vec4(params.lin_mix, 0.0, 1.0, 0.0);
+    let out_c = clamp_range_safe_vec4(params.out_gain, -MAX_OUT_GAIN, MAX_OUT_GAIN, 0.0);
+
+    let one_minus_lin = S::splat(1.0).sub(S::broadcast_half(lin_c));
+    let g_out_se = S::broadcast_half(out_c).mul(g_se);
+    let o_nonlin = g_out_se
+        .mul(one_minus_lin.mul(a_odd_wf))
+        .flush_recursive_state();
+    let o_lin = g_out_se
+        .mul(S::broadcast_half(lin_c).mul(g_pre.mul(tone_in)))
+        .flush_recursive_state();
+    let e_tilde = eval_bounded_glu_stereo8(a_odd_wf, a_even, g_se, lin_c, params.glu_mix, out_c);
+
+    CoreQuadV4MasterOutStereo8 {
+        lru_state: v_eff,
+        o_nonlin,
+        o_lin,
+        e_tilde,
+    }
+}
+
+/// Executes one Blocks `1..3` SONA v4.0 passive linear `CoreQuad` step returning separated
+/// nonlinear/linear outputs (`o_nonlin`, `o_lin`, `e_tilde`) for `Master 4x` `Box2` quadrature.
+#[inline(always)]
+pub fn step_core_quad_v4_master_stereo8<S: StereoVec8>(
+    u: S,
+    state: &mut SonaBlockStateStereo8<S>,
+    params: &CoreQuadV4ParamsStereo4<S::Half>,
+) -> CoreQuadV4MasterOutStereo8<S> {
+    let u_safe = u.flush_recursive_state();
+    let tone_folded = params.tone.to_folded3(params.svf.k);
+    let (tone_in, bp) = step_tpt_svf_folded3_stereo8(
+        u_safe,
+        &mut state.svf_s1,
+        &mut state.svf_s2,
+        &params.svf,
+        &tone_folded,
+    );
+    step_core_quad_v4_post_svf_master_stereo8(tone_in, bp, state, params)
+}
+
+/// Executes one Block `0` SONA v4.0 Pred-Corr Passive `PHS` `CoreQuad` step returning separated
+/// nonlinear/linear outputs (`o_nonlin`, `o_lin`, `e_tilde`) for `Master 4x` `Box2` quadrature.
+#[inline(always)]
+pub fn step_core_quad_v4_phs_master_stereo8<S: StereoVec8>(
+    u: S,
+    state: &mut CoreQuadV4Block0StateStereo8<S>,
+    params: &CoreQuadV4ParamsStereo4<S::Half>,
+) -> CoreQuadV4MasterOutStereo8<S> {
+    let u_safe = u.flush_recursive_state();
+    let svf_g = params.two_svf_g.mul(S::Half::splat(0.5));
+    let mut phs_state = TptSvfPhsPredCorrState {
+        s1_lin: state.svf_lin_s1,
+        s2_lin: state.svf_lin_s2,
+        s1: state.block.svf_s1,
+        s2: state.block.svf_s2,
+    };
+    let (tone_in, bp) = step_tpt_svf_pred_corr_phs_folded_stereo8(
+        u_safe,
+        &mut phs_state,
+        svf_g,
+        params.svf.k,
+        params.svf_k_nl,
+        &params.tone,
+    );
+    state.svf_lin_s1 = phs_state.s1_lin;
+    state.svf_lin_s2 = phs_state.s2_lin;
+    state.block.svf_s1 = phs_state.s1;
+    state.block.svf_s2 = phs_state.s2;
+    step_core_quad_v4_post_svf_master_stereo8(tone_in, bp, &mut state.block, params)
+}
+
 /// Executes one Blocks `1..3` SONA v4.0 passive linear `CoreQuad` step using `3`-tap folded
 /// `TPT-SVF` (`0 FDIV`, `0 FSQRT`, `0-ULP` Mechanism A2 sign-flip conjugation invariance).
 #[inline(always)]
@@ -235,7 +363,7 @@ mod tests {
     use crate::sona_core::tpt_svf::prewarp_tan_pi_f_over_fs_f32;
     use proptest::prelude::*;
 
-    fn sample_v4_params(g_val: f32) -> CoreQuadV4ParamsStereo4<GpuVec4> {
+    pub(super) fn sample_v4_params(g_val: f32) -> CoreQuadV4ParamsStereo4<GpuVec4> {
         let g = GpuVec4::splat(g_val);
         let k = GpuVec4::from_array([0.5, 0.707_106_77, 1.0, 1.4]);
         let weights = SonaToneWeights4 {
@@ -530,6 +658,48 @@ mod tests {
                     om_phs.e_tilde.into_lr().0.to_array().map(f32::to_bits),
                     om_lin.e_tilde.into_lr().0.to_array().map(f32::to_bits)
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn test_core_quad_v4_master_split_matches_combined_o_tilde_across_lin_mix() {
+        let base = sample_v4_params(0.18);
+        let u = InterleavedStereo8::from_lr(
+            GpuVec4::from_array([0.4, -0.3, 0.25, -0.6]),
+            GpuVec4::from_array([-0.2, 0.5, -0.35, 0.1]),
+        );
+        for &lin_val in &[0.0_f32, 0.25, 0.5, 1.0] {
+            let params = CoreQuadV4ParamsStereo4 {
+                lin_mix: GpuVec4::splat(lin_val),
+                svf_k_nl: GpuVec4::splat(1.2),
+                ..base
+            };
+            let mut st_std = SonaBlockStateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
+            let mut st_mst = SonaBlockStateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
+            let mut phs_std = CoreQuadV4Block0StateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
+            let mut phs_mst = CoreQuadV4Block0StateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
+
+            for _ in 0..8 {
+                let os = step_core_quad_v4_stereo8(u, &mut st_std, &params);
+                let om = step_core_quad_v4_master_stereo8(u, &mut st_mst, &params);
+                let sum_o = om.o_nonlin.add(om.o_lin);
+                let (sl, sr) = os.o_tilde.into_lr();
+                let (ml, mr) = sum_o.into_lr();
+                for lane in 0..4 {
+                    assert!((sl.to_array()[lane] - ml.to_array()[lane]).abs() < 1.0e-5);
+                    assert!((sr.to_array()[lane] - mr.to_array()[lane]).abs() < 1.0e-5);
+                }
+
+                let ps = step_core_quad_v4_phs_stereo8(u, &mut phs_std, &params);
+                let pm = step_core_quad_v4_phs_master_stereo8(u, &mut phs_mst, &params);
+                let sum_p = pm.o_nonlin.add(pm.o_lin);
+                let (psl, psr) = ps.o_tilde.into_lr();
+                let (pml, pmr) = sum_p.into_lr();
+                for lane in 0..4 {
+                    assert!((psl.to_array()[lane] - pml.to_array()[lane]).abs() < 1.0e-5);
+                    assert!((psr.to_array()[lane] - pmr.to_array()[lane]).abs() < 1.0e-5);
+                }
             }
         }
     }

@@ -49,6 +49,8 @@ pub struct ZohRateContext {
     pub rho_core: f64,
     /// Control-bus decimation stride `4 * max(2, round(f_host / 12_000.0))` (`k_ctrl(44.1k) == 16`).
     pub k_ctrl: usize,
+    /// Precomputed `1.0 / (k_ctrl as f32)` for `0-FDIV` `SensoryQuad` CIC-16 `q3` decimation.
+    pub inv_k_ctrl_f32: f32,
 }
 
 impl ZohRateContext {
@@ -87,6 +89,7 @@ impl ZohRateContext {
         let k_quads = (round_half_away_f64(f_host * rcp_nr6_f64(CTRL_QUARTER_RATE_HZ)) as usize)
             .max(MIN_CTRL_QUADS);
         let k_ctrl = 4 * k_quads;
+        let inv_k_ctrl_f32 = rcp_nr6_f64(k_ctrl as f64) as f32;
 
         Ok(Self {
             reference_rate_hz,
@@ -99,6 +102,7 @@ impl ZohRateContext {
             f_s_core,
             rho_core,
             k_ctrl,
+            inv_k_ctrl_f32,
         })
     }
 
@@ -130,6 +134,7 @@ impl Default for ZohRateContext {
             f_s_core: 96_000.0,
             rho_core: 0.5,
             k_ctrl: 16,
+            inv_k_ctrl_f32: 0.0625,
         }
     }
 }

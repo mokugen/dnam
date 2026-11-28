@@ -68,6 +68,9 @@ fn zero_inactive_tier_states<B: GraphBackend>(
     if to_q > from_q {
         for q in from_q..to_q {
             *slab.state_mut(q) = dnam_kernels::SonaBlockStateStereo8::zero();
+            if let Some(phs) = slab.block0_phs_state_mut(q) {
+                *phs = [dnam_kernels::StereoVec8::zero(); 2];
+            }
         }
     }
     let from_b = cum_kautz_banks(from_tier);
@@ -191,20 +194,18 @@ fn retime_with_mode<B: GraphBackend>(
             bus.set_offline_bounce(matches!(new_mode, RenderMode::Master));
         }
         slab.lite.live_os.reset();
-        slab.lite.op_p_prev_iq_lr = [0.0; 4];
-        slab.lite.op_p_prev_feat = [0.0; 4];
     }
 
     slab.set_flag(FLAG_OS2X, zoh.m_core >= 2);
     let use_cold_fir = req_fir_len > 0;
     slab.set_flag(FLAG_COLD_FIR_EXT, use_cold_fir);
 
-    let (ai, aq) = interpolate_hilbert_h1_alphas_f64(zoh.f_s_vm);
+    let (ai, aq) = interpolate_hilbert_h1_alphas_f64(zoh.f_s_core);
     let rem_hist = slab.cold().rem_hist;
     slab.lite
         .hilbert
         .remap_section_states_from_outputs(ai, aq, &rem_hist);
-    let (dc_pole, _) = compute_t1_dc_blocker_coeffs_clamped(zoh.f_s_vm);
+    let (dc_pole, _) = compute_t1_dc_blocker_coeffs_clamped(zoh.f_s_core);
     slab.lite.t1_dc.set_pole(dc_pole);
 
     {
@@ -225,6 +226,15 @@ fn retime_with_mode<B: GraphBackend>(
             false,
         )?;
         slab.sensory_params = SensoryParamsHot::from_cold(&sensory_cold);
+        slab.lite.sensory_vca_theta_lin = sensory_cold.vca_params.theta_lin;
+        slab.lite.sensory_vca_c_knee = sensory_cold.vca_params.c_knee;
+        slab.lite.sensory_vca_l_scale_fp16 =
+            crate::math::f32_to_fp16(sensory_cold.vca_params.l_scale);
+        slab.lite.sensory_vca_s_slope_fp16 =
+            crate::math::f32_to_fp16(sensory_cold.vca_params.slope);
+        slab.lite.sensory_vca_b_makeup_eff_fp16 =
+            crate::math::f32_to_fp16(sensory_cold.vca_params.b_makeup);
+        slab.lite.sensory_peak_rms_mix_fp16 = crate::math::f32_to_fp16(sensory_cold.peak_rms_mix);
     }
 
     setup_phasor_increments(slab, &zoh);
@@ -312,6 +322,9 @@ pub fn set_offline_bounce<B: GraphBackend>(
 pub fn reset_to_dc_equilibrium<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>) {
     for q in 0..MAX_CORE_QUADS {
         *slab.state_mut(q) = dnam_kernels::SonaBlockStateStereo8::zero();
+        if let Some(phs) = slab.block0_phs_state_mut(q) {
+            *phs = [dnam_kernels::StereoVec8::zero(); 2];
+        }
     }
     for b in 0..MAX_KAUTZ_BANKS {
         slab.kautz_bank_mut(b).reset();
@@ -325,8 +338,6 @@ pub fn reset_to_dc_equilibrium<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>) {
     slab.ultra_delta.fir_hist_l_ultra.fill(0.0);
     slab.ultra_delta.fir_hist_r_ultra.fill(0.0);
     slab.lite.live_os.reset();
-    slab.lite.op_p_prev_iq_lr = [0.0; 4];
-    slab.lite.op_p_prev_feat = [0.0; 4];
     slab.lite.sensory_quad.reset();
     slab.lite.hilbert.reset();
     slab.lite.t1.reset();
@@ -356,6 +367,9 @@ pub fn reset_to_dc_equilibrium<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>) {
     {
         let cold = slab.cold_mut();
         cold.convolver_fir_ext.reset();
+        cold.conv_ring_l.fill(0.0);
+        cold.conv_ring_r.fill(0.0);
+        cold.conv_ring_pos = 0;
         cold.kautz_slew.reset_slew();
         cold.master_os.reset();
         cold.rem_hist.reset();

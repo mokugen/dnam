@@ -16,17 +16,21 @@ mod realtime_disassembly_audit {
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use dnam_kernels::OpNPreHotState;
+use dnam_kernels::{
+    ErSparseBankHot, OpNPreHotState, OpNPreV4Hoisted, OpNPreV4HotState, T1PlusKernel, T1PlusParams,
+    step_er_sparse_bank,
+};
 use dnam_vm::{
     ControlBus, ConvolverFirHistorySlices, ConvolverFirWeightSlices, CrossbarFrame,
-    DefaultControlBus, DefaultMathBackend, DnamBinView, DynamicSonaVm, MathBackend,
-    PartitionedSchroederBank, QuadColdMeta, QuadEffectiveTargets, QuadTopRead, SensoryQuadCold,
-    SensoryQuadHot, SonaHotSlab, SonaTelemetrySnapshot, SonaVm, TRANSPORT_MAX_QUADS, Tier,
-    TransportExtRing, TransportModSlots, TransportQuadHotCompact, TransportStageState,
-    TransportTopOfFrameResult, VmError, bind_dnam_bin_prevalidated,
+    DefaultControlBus, DefaultMathBackend, DnamBinView, DynamicSonaVm, ER_SPARSE_RING_CAP,
+    ErSparseRingView, MathBackend, PartitionedSchroederBank, QuadColdMeta, QuadEffectiveTargets,
+    QuadTopRead, SensoryQuadCold, SensoryQuadHot, SonaHotSlab, SonaTelemetrySnapshot, SonaVm,
+    TRANSPORT_MAX_QUADS, Tier, TransportExtRing, TransportModSlots, TransportQuadHotCompact,
+    TransportStageState, TransportTopOfFrameResult, VmError, bind_dnam_bin_prevalidated,
     reload_slab_from_dnam_bin_in_place, sona_graph_convolver_chunk_default,
-    sona_graph_dispatch_transport_3khz_default, sona_graph_eval_core_quads_default,
-    sona_graph_op_n_pre_step_default, sona_graph_sensory_step_default,
+    sona_graph_dispatch_transport_3khz_default, sona_graph_er_sparse_onsets_default,
+    sona_graph_eval_core_quads_default, sona_graph_op_n_pre_step_default,
+    sona_graph_sensory_step_default, sona_graph_t1_plus_step_default,
     sona_graph_transport_end_default, sona_graph_transport_top_default,
     sona_vm_clear_saturation_flags_default, sona_vm_process_block_default,
     sona_vm_process_tick16_default, sona_vm_set_live_analog_drift_enabled_default,
@@ -51,6 +55,20 @@ fn retain_vm_realtime_roots() {
     core::hint::black_box::<fn(&mut OpNPreHotState, f32, f32, f32, f32) -> (f32, f32)>(
         OpNPreHotState::step_stereo,
     );
+    core::hint::black_box::<fn(&mut OpNPreV4HotState, f32, f32, &OpNPreV4Hoisted) -> (f32, f32)>(
+        OpNPreV4HotState::step_stereo,
+    );
+    core::hint::black_box::<fn(&mut T1PlusKernel, f32, f32, f32, f32, &T1PlusParams) -> [f32; 8]>(
+        T1PlusKernel::step_stereo,
+    );
+    core::hint::black_box::<
+        fn(
+            &ErSparseBankHot<8>,
+            &[f32; ER_SPARSE_RING_CAP],
+            &[f32; ER_SPARSE_RING_CAP],
+            usize,
+        ) -> (f32, f32),
+    >(step_er_sparse_bank::<8>);
     core::hint::black_box::<fn(&[u8]) -> Result<dnam_vm::DnamBinView<'_>, VmError>>(
         bind_dnam_bin_prevalidated,
     );
@@ -178,9 +196,30 @@ fn retain_vm_realtime_roots() {
     core::hint::black_box::<fn(&SensoryQuadCold, &mut SensoryQuadHot, f32, f32, f32) -> (f32, f32)>(
         SensoryQuadCold::step_frame::<DefaultMathBackend>,
     );
-    core::hint::black_box::<fn(&mut OpNPreHotState, f32, f32, f32, f32) -> (f32, f32)>(
+    core::hint::black_box::<fn(&mut OpNPreV4HotState, f32, f32, &OpNPreV4Hoisted) -> (f32, f32)>(
         sona_graph_op_n_pre_step_default,
     );
+    core::hint::black_box::<
+        fn(
+            &mut dnam_kernels::T1PlusKernel,
+            f32,
+            f32,
+            f32,
+            f32,
+            &dnam_kernels::T1PlusParams,
+        ) -> [f32; 8],
+    >(sona_graph_t1_plus_step_default);
+    core::hint::black_box::<
+        fn(
+            ErSparseRingView<'_>,
+            &ErSparseBankHot<8>,
+            Option<&ErSparseBankHot<8>>,
+            &[[u16; 4]],
+            &[[f32; 4]],
+            &mut [[f32; 4]],
+            &mut [[f32; 4]],
+        ) -> (f32, f32),
+    >(sona_graph_er_sparse_onsets_default);
     core::hint::black_box::<
         fn(
             &mut [TransportQuadHotCompact],
@@ -232,6 +271,8 @@ const EXACT_OR_SUBSTR_ROOTS: &[&str] = &[
     "sona_graph_transport_end_default",
     "sona_graph_sensory_step_default",
     "sona_graph_op_n_pre_step_default",
+    "sona_graph_t1_plus_step_default",
+    "sona_graph_er_sparse_onsets_default",
     "sona_graph_dispatch_transport_3khz_default",
     "ConvolverHighSrFirExt>::step_frame",
     "bind_dnam_bin_prevalidated",
@@ -524,6 +565,8 @@ fn test_vm_release_disassembly_zero_pipeline_stalls_and_nondeterministic_calls()
         "sona_graph_transport_end_default",
         "sona_graph_sensory_step_default",
         "sona_graph_op_n_pre_step_default",
+        "sona_graph_t1_plus_step_default",
+        "sona_graph_er_sparse_onsets_default",
         "sona_graph_dispatch_transport_3khz_default",
         "ConvolverHighSrFirExt>::step_frame",
         "bind_dnam_bin_prevalidated",

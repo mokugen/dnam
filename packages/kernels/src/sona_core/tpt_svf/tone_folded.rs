@@ -121,6 +121,17 @@ impl<V: KernelVec4> SonaToneFoldedBlock0<V> {
         }
     }
 
+    /// Returns the raw `(c_lp, c_bp, c_u)` taps without folding `c_kbp * k`.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn raw_folded3(&self) -> SonaToneFolded3<V> {
+        SonaToneFolded3 {
+            c_lp: self.c_lp,
+            c_bp: self.c_bp,
+            c_u: self.c_u,
+        }
+    }
+
     /// Selects pure low-pass output (`c_lp = 1.0`).
     #[inline(always)]
     #[must_use]
@@ -192,6 +203,29 @@ pub fn step_tpt_svf_folded3_stereo8<S: StereoVec8>(
     *s1 = v1.add(v1).sub(*s1).flush_recursive_state();
     *s2 = v2.add(v2).sub(*s2).flush_recursive_state();
     (tone.eval_stereo8(v2, v1, u), v1)
+}
+
+/// Chunk-hoisted `3`-tap folded `TPT-SVF` stereo step using pre-broadcasted `StereoVec8`
+/// registers (`0-ULP` bit-identical to [`step_tpt_svf_folded3_stereo8`]).
+#[inline(always)]
+pub(crate) fn step_tpt_svf_folded3_hoisted_stereo8<S: StereoVec8>(
+    u: S,
+    s1: &mut S,
+    s2: &mut S,
+    svf: &super::TptSvfMatrixCoeffs<S::Half>,
+    tone: &SonaToneFolded3<S::Half>,
+) -> (S, S) {
+    let v3 = u.sub(*s2);
+    let v1 = s1.mul_half(svf.a1).fma_half(svf.a2, v3);
+    let v2 = s2.fma_half(svf.a2, *s1).fma_half(svf.a3, v3);
+    *s1 = v1.add(v1).sub(*s1).flush_recursive_state();
+    *s2 = v2.add(v2).sub(*s2).flush_recursive_state();
+    (
+        v2.mul_half(tone.c_lp)
+            .fma_half(tone.c_bp, v1)
+            .fma_half(tone.c_u, u),
+        v1,
+    )
 }
 
 #[cfg(test)]

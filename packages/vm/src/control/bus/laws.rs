@@ -11,7 +11,7 @@ pub use transport_and_sensory::*;
 
 use core::f32::consts::PI;
 
-use dnam_kernels::{OP_N_PRE_MAX_BETA_Q, OP_N_PRE_MAX_ZOH_HOLD_DEPTH, fp16_to_f32};
+use dnam_kernels::{OP_N_PRE_MAX_BETA_Q, OP_N_PRE_V4_MAX_ZOH_HOLD_DEPTH, fp16_to_f32};
 
 use crate::graph::slab::layout::{
     MAX_CORE_QUADS, MAX_TOTAL_SONA_LANES, NUM_SONA_BLOCKS, SONA_CORE_QUAD_BLOCK_AND_LOCAL,
@@ -229,7 +229,7 @@ pub fn eval_op_n_pre_modulated(
     let zoh_hold_depth = clamp_finite_f32(
         base_zoh_hold_depth + stage_params[27],
         0.0,
-        OP_N_PRE_MAX_ZOH_HOLD_DEPTH,
+        OP_N_PRE_V4_MAX_ZOH_HOLD_DEPTH,
         0.0,
     );
     let beta_q = clamp_finite_f32(
@@ -298,7 +298,10 @@ mod tests {
         st[27] = 2.0;
         st[28] = 1.5;
         let (gbc, hold_d, bq) = eval_op_n_pre_modulated(0.5, 0.5, 1.0, &st);
-        assert_eq!((gbc, hold_d, bq), (0.75, OP_N_PRE_MAX_ZOH_HOLD_DEPTH, 2.5));
+        assert_eq!(
+            (gbc, hold_d, bq),
+            (0.75, OP_N_PRE_V4_MAX_ZOH_HOLD_DEPTH, 2.5)
+        );
 
         let mut ultra_ctrl = [0_u16; 256];
         ultra_ctrl[0] = f32_to_fp16(0.5);

@@ -174,3 +174,25 @@ tasks:
       runInCI: false
     tags:
       - "bench"
+
+  profile:
+    type: "run"
+    command: "node"
+    args:
+      - "scripts/vm-profile.mjs"
+    inputs:
+      - "Cargo.toml"
+      - "src/**/*"
+      - "benches/**/*"
+      - "/Cargo.toml"
+      - "/Cargo.lock"
+      - "/packages/kernels/Cargo.toml"
+      - "/packages/kernels/src/**/*"
+      - "/scripts/vm-profile.mjs"
+    options:
+      cache: false
+      mutex: "cargo"
+      runFromWorkspaceRoot: true
+      runInCI: false
+    tags:
+      - "bench"

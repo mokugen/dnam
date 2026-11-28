@@ -3,60 +3,74 @@
 
 #![forbid(unsafe_code)]
 
+use dnam_kernels::KernelVec4;
+
 use crate::graph::GraphBackend;
 use crate::graph::sensory::SensoryChunkRegs;
 use crate::graph::slab::ctrl_latch::{
     hoist_core_quads_and_readouts, hoist_core_quads_and_readouts_inline, step_control_tick_3khz,
     step_control_tick_3khz_inline,
 };
-use crate::graph::slab::layout::SonaHotSlab;
+use crate::graph::slab::layout::{SonaHotSlab, refresh_sensory_regs_cache};
+use crate::graph::transport::{QuadTopRead, TRANSPORT_MAX_QUADS};
 use crate::math::{CERTIFIED_INPUT_ENVELOPE_MIN_F32, sanitize_input_sample};
 use crate::types::VmError;
 
 use super::convolver_chunk::step_convolver_chunk4;
 use super::quad_major::{
-    eval_core_quads_quad_major, finish_transport_and_output_chunk4,
+    PreparedMicrochunkInputs, eval_core_quads_quad_major, finish_transport_and_output_chunk4,
     prepare_microchunk_crossbar_and_u_sub,
 };
 use super::telemetry::BlockTelemetry;
 use super::{process_microchunk_4, step_post_sensory, step_transport_top_chunk4_via_slab};
 
-#[inline(always)]
+#[cfg_attr(feature = "profile-stages", inline(never))]
+#[cfg_attr(not(feature = "profile-stages"), inline(always))]
 fn control_step_frame_inner<B: GraphBackend, const INLINE_HOT: bool>(
     slab: &mut SonaHotSlab<'_, B>,
 ) {
+    let (was_zero, drift_active) = match slab.cold().ctrl_bus.as_ref() {
+        Some(bus) if bus.should_tick() => (bus.ctrl_sub_counter == 0, bus.is_analog_drift_active()),
+        _ => return,
+    };
     let tick_mod4 = (slab.lite.sample_tick & 3) == 0;
-    let det_env = slab.lite.sensory_quad.envelopes();
+    let inv_k_ctrl = slab.cold().zoh.inv_k_ctrl_f32;
+    let env_opt = if was_zero {
+        Some(slab.lite.sensory_quad.flush_and_take_cic_q3(inv_k_ctrl))
+    } else {
+        None
+    };
+
     let cold = &mut slab.cold.as_mut_slice()[0];
-    let mut need_3khz = false;
     let mut need_hoist = false;
 
     if let Some(bus) = cold.ctrl_bus.as_mut() {
-        let was_zero = bus.ctrl_sub_counter == 0;
-        let active = bus.should_tick();
-        if active && was_zero {
-            need_3khz = true;
-        }
         if INLINE_HOT {
-            bus.step_frame_inline(Some(det_env));
+            bus.step_frame_inline(env_opt);
         } else {
-            bus.step_frame(Some(det_env));
+            bus.step_frame(env_opt);
         }
-        if tick_mod4 || need_3khz {
-            let new_z = bus.eff_z_stage();
+        if tick_mod4 || was_zero {
+            let new_z = if was_zero || drift_active {
+                bus.eff_z_stage()
+            } else {
+                cold.latched_z_stage
+            };
             let stage_changed = (0..32).any(|i| {
                 bus.current_stage_params[i].to_bits() != cold.latched_stage_params[i].to_bits()
-            }) || (0..8)
-                .any(|i| new_z[i].to_bits() != cold.latched_z_stage[i].to_bits());
-            cold.latched_stage_params = bus.current_stage_params;
-            cold.latched_z_stage = new_z;
+            }) || ((was_zero || drift_active)
+                && (0..8).any(|i| new_z[i].to_bits() != cold.latched_z_stage[i].to_bits()));
             if stage_changed {
+                cold.latched_stage_params = bus.current_stage_params;
+                if was_zero || drift_active {
+                    cold.latched_z_stage = new_z;
+                }
                 need_hoist = true;
             }
         }
     }
 
-    if need_3khz {
+    if was_zero {
         if INLINE_HOT {
             step_control_tick_3khz_inline(slab);
         } else {
@@ -82,11 +96,32 @@ fn step_frame_sona_with_telem<B: GraphBackend, const INLINE_HOT: bool>(
     let clean_l = sanitize_input_sample(in_l, CERTIFIED_INPUT_ENVELOPE_MIN_F32, &mut tel.sat_flags);
     let clean_r = sanitize_input_sample(in_r, CERTIFIED_INPUT_ENVELOPE_MIN_F32, &mut tel.sat_flags);
     control_step_frame_inner::<B, INLINE_HOT>(slab);
-    let slot30 = slab.cold().latched_stage_params[30];
-    let (u_l, u_r) =
-        slab.sensory_params
-            .step_frame::<B>(&mut slab.lite.sensory_quad, clean_l, clean_r, slot30);
+    if !slab.cold().core_cache.sensory_valid {
+        refresh_sensory_regs_cache(slab);
+    }
+    let mut regs = SensoryChunkRegs::<B::Vec4>::from_static_and_hot(
+        &slab.cold().core_cache.sensory_regs,
+        &slab.lite.sensory_quad,
+    );
+    let e_proj = regs.step_sensing_lane_only(clean_l, clean_r);
+    regs.store(&mut slab.lite.sensory_quad);
+    let g_in = regs.eval_block_vca_gain4([e_proj, 0.0, 0.0, 0.0])[0];
+    let (u_l, u_r) = if g_in == 1.0 {
+        (clean_l, clean_r)
+    } else {
+        (g_in * clean_l, g_in * clean_r)
+    };
     step_post_sensory(slab, u_l, u_r, tel)
+}
+
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
+fn step_frame_sona_peel<B: GraphBackend, const INLINE_HOT: bool>(
+    slab: &mut SonaHotSlab<'_, B>,
+    in_l: f32,
+    in_r: f32,
+    tel: &mut BlockTelemetry,
+) -> Result<(f32, f32), VmError> {
+    step_frame_sona_with_telem::<B, INLINE_HOT>(slab, in_l, in_r, tel)
 }
 
 #[inline(always)]
@@ -101,7 +136,7 @@ pub(super) fn step_frame_sona_inner<B: GraphBackend, const INLINE_HOT: bool>(
     res
 }
 
-#[inline(always)]
+#[inline(never)]
 pub(super) fn process_microchunk_4_inner<B: GraphBackend, const INLINE_HOT: bool>(
     slab: &mut SonaHotSlab<'_, B>,
     in_l: &[f32],
@@ -110,6 +145,7 @@ pub(super) fn process_microchunk_4_inner<B: GraphBackend, const INLINE_HOT: bool
     out_r: &mut [f32],
     tel: &mut BlockTelemetry,
 ) -> Result<(), VmError> {
+    assert!(in_l.len() >= 4 && in_r.len() >= 4 && out_l.len() >= 4 && out_r.len() >= 4);
     let single_in = slab.single_input();
     let mut u_sense_lr = [[0.0_f32; 2]; 4];
     let cl0 = sanitize_input_sample(
@@ -124,12 +160,24 @@ pub(super) fn process_microchunk_4_inner<B: GraphBackend, const INLINE_HOT: bool
     );
     control_step_frame_inner::<B, INLINE_HOT>(slab);
 
-    let slot30 = slab.cold().latched_stage_params[30];
-    let mut sense =
-        SensoryChunkRegs::<B::Vec4>::load(&slab.sensory_params, &slab.lite.sensory_quad, slot30);
-    let (u0_l, u0_r) = sense.step_frame(cl0, cr0);
-    u_sense_lr[0] = [u0_l, u0_r];
+    if !slab.cold().core_cache.sensory_valid {
+        refresh_sensory_regs_cache(slab);
+    }
+    let inv_k_ctrl = slab.cold().zoh.inv_k_ctrl_f32;
+    let mut sense = SensoryChunkRegs::<B::Vec4>::from_static_and_hot(
+        &slab.cold().core_cache.sensory_regs,
+        &slab.lite.sensory_quad,
+    );
+    let mut clean_lr = [[0.0_f32; 2]; 4];
+    let mut e_proj = [0.0_f32; 4];
+    clean_lr[0] = [cl0, cr0];
+    e_proj[0] = sense.step_sensing_lane_only(cl0, cr0);
 
+    let bus_active = slab
+        .cold()
+        .ctrl_bus
+        .as_ref()
+        .is_some_and(crate::control::ControlBus::should_tick);
     for f in 1..4 {
         let clf = sanitize_input_sample(
             in_l[f],
@@ -141,21 +189,43 @@ pub(super) fn process_microchunk_4_inner<B: GraphBackend, const INLINE_HOT: bool
             CERTIFIED_INPUT_ENVELOPE_MIN_F32,
             &mut tel.sat_flags,
         );
-        let det_env = sense.envelopes_array();
-        if let Some(bus) = slab.cold.as_mut_slice()[0].ctrl_bus.as_mut() {
-            if INLINE_HOT {
-                bus.step_frame_inline(Some(det_env));
+        clean_lr[f] = [clf, crf];
+        if bus_active && let Some(bus) = slab.cold.as_mut_slice()[0].ctrl_bus.as_mut() {
+            let env_opt = if bus.ctrl_sub_counter == 0 {
+                let acc = sense.cic_acc.to_array();
+                sense.cic_acc = B::Vec4::zero();
+                Some([
+                    (acc[0] * inv_k_ctrl).clamp(0.0, dnam_kernels::LOG_VCA_MAX_ENV),
+                    (acc[1] * inv_k_ctrl).clamp(0.0, dnam_kernels::LOG_VCA_MAX_ENV),
+                    (acc[2] * inv_k_ctrl).clamp(0.0, dnam_kernels::LOG_VCA_MAX_ENV),
+                    (acc[3] * inv_k_ctrl).clamp(0.0, dnam_kernels::LOG_VCA_MAX_ENV),
+                ])
             } else {
-                bus.step_frame(Some(det_env));
+                None
+            };
+            if INLINE_HOT {
+                bus.step_frame_inline(env_opt);
+            } else {
+                bus.step_frame(env_opt);
             }
         }
-        let (uf_l, uf_r) = sense.step_frame(clf, crf);
-        u_sense_lr[f] = [uf_l, uf_r];
+        e_proj[f] = sense.step_sensing_lane_only(clf, crf);
     }
     sense.store(&mut slab.lite.sensory_quad);
+    let g_vca = sense.eval_block_vca_gain4(e_proj);
+    for f in 0..4 {
+        let g = g_vca[f];
+        u_sense_lr[f] = if g == 1.0 {
+            clean_lr[f]
+        } else {
+            [g * clean_lr[f][0], g * clean_lr[f][1]]
+        };
+    }
 
-    let reads_4 = step_transport_top_chunk4_via_slab(slab)?;
-    let inputs = prepare_microchunk_crossbar_and_u_sub(slab, &reads_4, &u_sense_lr, tel);
+    let mut reads_4 = [[QuadTopRead::default(); TRANSPORT_MAX_QUADS]; 4];
+    step_transport_top_chunk4_via_slab(slab, &mut reads_4)?;
+    let mut inputs = PreparedMicrochunkInputs::<B::Vec4>::empty();
+    prepare_microchunk_crossbar_and_u_sub(slab, &reads_4, &u_sense_lr, &mut inputs, tel);
     let (pre_lr, dir_lr) = eval_core_quads_quad_major(slab, &inputs, tel);
     let conv_lr = step_convolver_chunk4(slab, pre_lr);
     finish_transport_and_output_chunk4(slab, &reads_4, &dir_lr, &conv_lr, out_l, out_r, tel)
@@ -176,6 +246,67 @@ pub(super) fn process_block_sona_inner<B: GraphBackend, const INLINE_HOT: bool>(
     let mut tel = BlockTelemetry::begin_block(slab);
 
     let mut idx = 0_usize;
+    let bus_active = slab
+        .cold()
+        .ctrl_bus
+        .as_ref()
+        .is_some_and(crate::control::ControlBus::should_tick);
+    if !bus_active {
+        while idx < n && (slab.lite.sample_tick & 3) != 0 {
+            match step_frame_sona_peel::<B, INLINE_HOT>(slab, in_l[idx], in_r[idx], &mut tel) {
+                Ok((yl, yr)) => {
+                    out_l[idx] = yl;
+                    out_r[idx] = yr;
+                    idx += 1;
+                }
+                Err(e) => {
+                    tel.flush_into(slab);
+                    return Err(e);
+                }
+            }
+        }
+        while n - idx >= 4 {
+            let res = if INLINE_HOT {
+                process_microchunk_4_inner::<B, true>(
+                    slab,
+                    &in_l[idx..idx + 4],
+                    &in_r[idx..idx + 4],
+                    &mut out_l[idx..idx + 4],
+                    &mut out_r[idx..idx + 4],
+                    &mut tel,
+                )
+            } else {
+                process_microchunk_4(
+                    slab,
+                    &in_l[idx..idx + 4],
+                    &in_r[idx..idx + 4],
+                    &mut out_l[idx..idx + 4],
+                    &mut out_r[idx..idx + 4],
+                    &mut tel,
+                )
+            };
+            if let Err(e) = res {
+                tel.flush_into(slab);
+                return Err(e);
+            }
+            idx += 4;
+        }
+        while idx < n {
+            match step_frame_sona_peel::<B, INLINE_HOT>(slab, in_l[idx], in_r[idx], &mut tel) {
+                Ok((yl, yr)) => {
+                    out_l[idx] = yl;
+                    out_r[idx] = yr;
+                    idx += 1;
+                }
+                Err(e) => {
+                    tel.flush_into(slab);
+                    return Err(e);
+                }
+            }
+        }
+        tel.flush_into(slab);
+        return Ok(());
+    }
     while idx < n {
         let rem_frames = n - idx;
         let rem_tick = match slab.cold().ctrl_bus.as_ref() {
@@ -210,8 +341,7 @@ pub(super) fn process_block_sona_inner<B: GraphBackend, const INLINE_HOT: bool>(
             }
             idx += 4;
         } else {
-            match step_frame_sona_with_telem::<B, INLINE_HOT>(slab, in_l[idx], in_r[idx], &mut tel)
-            {
+            match step_frame_sona_peel::<B, INLINE_HOT>(slab, in_l[idx], in_r[idx], &mut tel) {
                 Ok((yl, yr)) => {
                     out_l[idx] = yl;
                     out_r[idx] = yr;

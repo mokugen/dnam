@@ -13,7 +13,11 @@ pub mod slab;
 pub mod transport;
 pub mod zoh;
 
-pub use convolver::high_sr::{ConvolverHighSrFirExt, ConvolverHighSrMode, EXT_FIR_STORAGE_F32_LEN};
+pub use convolver::high_sr::{
+    ConvolverHighSrFirExt, ConvolverHighSrMode, ER_SPARSE_RING_CAP, ER_SPARSE_RING_MASK,
+    EXT_FIR_STORAGE_F32_LEN, ErSparseRingView, hydrate_er_sparse_bank_wire,
+    step_er_sparse_and_kautz_onsets,
+};
 pub use convolver::kautz::{
     KautzColdSlewState, KautzPrefixOverride, KautzStereoBank4, MAX_KAUTZ_BANKS, MAX_KAUTZ_PAIRS,
     hydrate_kautz_slice_and_zoh, init_log_octave_poles_h2_into, retune_kautz_banks_3khz,
@@ -361,16 +365,15 @@ pub fn sona_graph_sensory_step_default(
     cold.step_frame::<DefaultMathBackend>(hot, x_l, x_r, vca_bias_slot30)
 }
 
-/// Concrete `DefaultMathBackend` audit entry point stepping `Op-N[Pre]` stereo hysteresis.
+/// Concrete `DefaultMathBackend` audit entry point stepping `Op-N[Pre] v4` stereo hysteresis.
 #[inline(never)]
 pub fn sona_graph_op_n_pre_step_default(
-    state: &mut dnam_kernels::OpNPreHotState,
+    state: &mut dnam_kernels::OpNPreV4HotState,
     in_l: f32,
     in_r: f32,
-    d_scale: f32,
-    delta_step: f32,
+    hoisted: &dnam_kernels::OpNPreV4Hoisted,
 ) -> (f32, f32) {
-    state.step_stereo(in_l, in_r, d_scale, delta_step)
+    state.step_stereo(in_l, in_r, hoisted)
 }
 
 /// Concrete `DefaultMathBackend` audit entry point dispatching the `3 kHz` `Op-T` transport tick.
@@ -385,6 +388,41 @@ pub fn sona_graph_dispatch_transport_3khz_default(
     effective: &mut [QuadEffectiveTargets],
 ) {
     tick_transport_3khz(quads, metas, p_q, slots, ext_rings, schroeders, effective);
+}
+
+/// Concrete `DefaultMathBackend` audit entry point stepping `T1+` octave-band tracker.
+#[inline(never)]
+pub fn sona_graph_t1_plus_step_default(
+    kernel: &mut dnam_kernels::T1PlusKernel,
+    i_l: f32,
+    q_l: f32,
+    i_r: f32,
+    q_r: f32,
+    params: &dnam_kernels::T1PlusParams,
+) -> [f32; 8] {
+    kernel.step_stereo(i_l, q_l, i_r, q_r, params)
+}
+
+/// Concrete `DefaultMathBackend` audit entry point evaluating `ErSparseBank` + Kautz onsets.
+#[inline(never)]
+pub fn sona_graph_er_sparse_onsets_default(
+    ring: ErSparseRingView<'_>,
+    er_lite: &dnam_kernels::ErSparseBankHot<8>,
+    er_full: Option<&dnam_kernels::ErSparseBankHot<8>>,
+    onset_delay_samp: &[[u16; 4]],
+    c_cross: &[[f32; 4]],
+    onset_u_l_out: &mut [[f32; 4]],
+    onset_u_r_out: &mut [[f32; 4]],
+) -> (f32, f32) {
+    step_er_sparse_and_kautz_onsets(
+        ring,
+        er_lite,
+        er_full,
+        onset_delay_samp,
+        c_cross,
+        onset_u_l_out,
+        onset_u_r_out,
+    )
 }
 
 #[cfg(test)]
@@ -503,8 +541,35 @@ mod tests {
             sona_graph_sensory_step_default(&sensory_cold, &mut sensory_hot, 0.3, -0.2, 0.0);
         assert!(s_out.0.is_finite() && s_out.1.is_finite());
 
-        let mut op_n_pre = dnam_kernels::OpNPreHotState::zero();
-        let n_out = sona_graph_op_n_pre_step_default(&mut op_n_pre, 0.3, -0.2, 1.0, 0.1);
+        let mut op_n_pre = dnam_kernels::OpNPreV4HotState::zero();
+        let hoisted = dnam_kernels::OpNPreV4Hoisted::bypass();
+        let n_out = sona_graph_op_n_pre_step_default(&mut op_n_pre, 0.3, -0.2, &hoisted);
         assert!(n_out.0.is_finite() && n_out.1.is_finite());
+
+        let mut t1_plus = dnam_kernels::T1PlusKernel::new();
+        let t1_params = dnam_kernels::T1PlusParams::default();
+        let f_bands =
+            sona_graph_t1_plus_step_default(&mut t1_plus, 0.1, -0.1, 0.2, -0.2, &t1_params);
+        assert!(f_bands.iter().all(|v| v.is_finite()));
+
+        let ring_l = [0.0_f32; ER_SPARSE_RING_CAP];
+        let ring_r = [0.0_f32; ER_SPARSE_RING_CAP];
+        let er_lite = dnam_kernels::ErSparseBankHot::<8>::zero();
+        let mut onset_u_l = [[0.0_f32; 4]; 1];
+        let mut onset_u_r = [[0.0_f32; 4]; 1];
+        let er_out = sona_graph_er_sparse_onsets_default(
+            ErSparseRingView {
+                ring_l: &ring_l,
+                ring_r: &ring_r,
+                write_pos: 0,
+            },
+            &er_lite,
+            None,
+            &[[0; 4]],
+            &[[0.0; 4]],
+            &mut onset_u_l,
+            &mut onset_u_r,
+        );
+        assert!(er_out.0.is_finite() && er_out.1.is_finite());
     }
 }

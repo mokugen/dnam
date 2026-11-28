@@ -1,27 +1,34 @@
 //! Off-`48 kHz` `ModalConvolver` High-SR Early FIR and Modal Onset Extension
-//! (`ref[dsp.zoh.cabinet-fir-onset]`, `ref[dsp.cabinet.mirrored-fir-simd]`).
+//! (`ref[dsp.zoh.cabinet-fir-onset]`, `ref[dsp.cabinet.mirrored-fir-simd]`,
+//! `ref[dsp.op-m.kautz.er-sparse-bank]`).
 //!
-//! Covers all four mutually exclusive rate domains across `44.1–384 kHz` (`Case (a)` exact
-//! `48 kHz * q` sparse stride, `Case (b)` live `1×` `44.1..<48 kHz` `64`-tap first-tap difference
-//! with `0-ULP` unit DC, `Case (c)` `4×` bounce exact `u64` 6-point Lagrange decomposition, and
-//! `Case (d)` DC-normalized Catmull-Rom FIR resampler) with `!alloc` [`ColdBuf`] backing.
+//! Covers all four mutually exclusive rate domains across `44.1–384 kHz` (`Native48k`,
+//! `CaseB` live `1×` `44.1..<48 kHz` `64`-tap first-tap difference with `0-ULP` unit DC,
+//! `HighSrKaiser` `48k < f_{s,vm} <= 192 kHz` Kaiser-windowed polyphase sinc interpolation
+//! without zero-stuffing, and `CatmullRomFallback` `> 192 kHz`) with `!alloc` [`ColdBuf`] backing.
 
 #![forbid(unsafe_code)]
 
-mod lagrange;
+mod kaiser_polyphase;
+mod sub48k;
 
-pub use lagrange::{BounceLagrangeTap, GAIN_BOUNDED_FIRST_TAP_64_BITS, prepare_bounce_6point_u64};
+pub use sub48k::GAIN_BOUNDED_FIRST_TAP_64_BITS;
 
 #[cfg(feature = "alloc")]
 use alloc::vec;
 
+pub use dnam_kernels::{ER_SPARSE_RING_CAP, ER_SPARSE_RING_MASK};
+use dnam_kernels::{ErSparseBankHot, step_er_sparse_bank};
+
+use crate::bin::arena_wire::ErSparseBank8Wire;
 use crate::math::{
     ceil_f64, clamp_finite_f32, const_abs_f64, flush_recursive_state_f32, rcp_nr6_f64,
     round_half_away_f64,
 };
 use crate::types::{ColdBuf, VmError};
 
-use lagrange::{eval_bounce_diff5, eval_tap1_diff, resample_catmull_rom_dc_norm};
+use kaiser_polyphase::synthesize_kaiser_polyphase_dc_norm;
+use sub48k::{eval_tap1_diff, resample_catmull_rom_dc_norm};
 
 /// Double-mirrored off-`48 kHz` extension ring frame capacity (`1,024` samples/channel).
 pub const STAGE3_EXT_FIR_CAP: usize = 1_024;
@@ -43,8 +50,7 @@ pub const EXT_FIR_STORAGE_F32_LEN: usize = EXT_DENSE_R_OFF + STAGE3_EXT_FIR_CAP;
 
 const RATE_REF_48K_F64: f64 = 48_000.0;
 const RATE_44K1_F64: f64 = 44_100.0;
-const RATE_176K4_F64: f64 = 176_400.0;
-const RATE_384K_F64: f64 = 384_000.0;
+const RATE_192K_F64: f64 = 192_000.0;
 const INV_48000_F64: f64 = 1.0 / RATE_REF_48K_F64;
 const INV_3900_F64: f64 = 1.0 / 3_900.0;
 const MAX_FIR_TAP_ABS: f32 = 16.0;
@@ -58,42 +64,32 @@ const _: () = assert!(EXT_FIR_STORAGE_F32_LEN == 6_144);
 /// Active sample-rate adaptation regime selected by [`ConvolverHighSrFirExt`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConvolverHighSrMode {
-    /// Native `48,000 Hz` (`q = 1`), zero cold extension storage (`0` floats).
+    /// Native `48,000 Hz`, zero high-SR FIR resampling storage required.
     Native48k,
-    /// `Case (a)`: exact integer multiples `q * 48,000 Hz` (`q in {2, 4, 8}`).
-    CaseA {
-        /// Integer delay stride `q in {2, 4, 8}`.
-        stride_q: usize,
-    },
     /// `Case (b)`: live `1×` `44,100 <= f_{s,vm} < 48,000 Hz` (`64`-tap first-tap diff + tail).
     CaseB,
-    /// `Case (c)`: `4×` offline bounce `176,400..=384,000 Hz` (`6`-point Lagrange taps).
-    CaseC,
-    /// `Case (d)`: remaining off-`48 kHz` rates via DC-normalized Catmull-Rom FIR resampling.
-    CaseD,
+    /// Kaiser-windowed polyphase sinc interpolation (`beta = 8.6`) for `48,000 < f_{s,vm} <= 192,000 Hz`
+    /// without zero-stuffing (`ref[dsp.zoh.cabinet-fir-onset]`, `ref[dsp.op-m.kautz.rate-convert]`).
+    HighSrKaiser,
+    /// DC-normalized Catmull-Rom FIR resampler fallback for `f_{s,vm} > 192,000 Hz`.
+    CatmullRomFallback,
 }
 
 #[inline]
-fn classify_rate_mode(fs_vm: f64, is_bounce_4x: bool) -> Result<ConvolverHighSrMode, VmError> {
+fn classify_rate_mode(fs_vm: f64, _is_bounce_4x: bool) -> Result<ConvolverHighSrMode, VmError> {
     if !fs_vm.is_finite() || fs_vm <= 0.0 {
         return Err(VmError::InvalidSampleRate);
     }
-    for q in [1_usize, 2, 4, 8] {
-        if const_abs_f64(fs_vm - (q as f64) * RATE_REF_48K_F64) <= 1.0e-6 {
-            return Ok(if q == 1 && !is_bounce_4x {
-                ConvolverHighSrMode::Native48k
-            } else {
-                ConvolverHighSrMode::CaseA { stride_q: q }
-            });
-        }
+    if const_abs_f64(fs_vm - RATE_REF_48K_F64) <= 1.0e-6 {
+        return Ok(ConvolverHighSrMode::Native48k);
     }
-    if !is_bounce_4x && (RATE_44K1_F64..RATE_REF_48K_F64).contains(&fs_vm) {
+    if (RATE_44K1_F64..RATE_REF_48K_F64).contains(&fs_vm) {
         return Ok(ConvolverHighSrMode::CaseB);
     }
-    if is_bounce_4x && (RATE_176K4_F64..=RATE_384K_F64).contains(&fs_vm) {
-        return Ok(ConvolverHighSrMode::CaseC);
+    if fs_vm > RATE_REF_48K_F64 && fs_vm <= RATE_192K_F64 + 1.0e-6 {
+        return Ok(ConvolverHighSrMode::HighSrKaiser);
     }
-    Ok(ConvolverHighSrMode::CaseD)
+    Ok(ConvolverHighSrMode::CatmullRomFallback)
 }
 
 /// Cold off-`48 kHz` `ModalConvolver` FIR & modal onset extension backed by [`ColdBuf<'a, f32>`]
@@ -109,7 +105,6 @@ pub struct ConvolverHighSrFirExt<'a> {
     case_b_b0: [f32; 2],
     case_b_b1: [f32; 2],
     tap1_diff: [f32; 63],
-    bounce_taps: [BounceLagrangeTap; MAX_CONVOLVER_BASE_TAPS],
 }
 
 impl<'a> ConvolverHighSrFirExt<'a> {
@@ -126,7 +121,6 @@ impl<'a> ConvolverHighSrFirExt<'a> {
             case_b_b0: [0.0; 2],
             case_b_b1: [0.0; 2],
             tap1_diff: [0.0; 63],
-            bounce_taps: [BounceLagrangeTap::default(); MAX_CONVOLVER_BASE_TAPS],
         }
     }
 
@@ -159,10 +153,10 @@ impl<'a> ConvolverHighSrFirExt<'a> {
         self.storage.as_mut().map_or(&mut [], ColdBuf::as_mut_slice)
     }
 
-    /// Returns the required [`ColdBuf`] `f32` element count (`0` at `48 kHz` live, `6,144` otherwise).
+    /// Returns the required [`ColdBuf`] `f32` element count (`0` at `48 kHz`, `6,144` off-`48 kHz`).
     #[inline]
-    pub fn required_f32_len(fs_vm: f64, is_bounce_4x: bool) -> usize {
-        if !is_bounce_4x && fs_vm.is_finite() && const_abs_f64(fs_vm - RATE_REF_48K_F64) <= 1.0e-6 {
+    pub fn required_f32_len(fs_vm: f64, _is_bounce_4x: bool) -> usize {
+        if fs_vm.is_finite() && const_abs_f64(fs_vm - RATE_REF_48K_F64) <= 1.0e-6 {
             0
         } else {
             EXT_FIR_STORAGE_F32_LEN
@@ -191,7 +185,6 @@ impl<'a> ConvolverHighSrFirExt<'a> {
             case_b_b0: [0.0; 2],
             case_b_b1: [0.0; 2],
             tap1_diff: [0.0; 63],
-            bounce_taps: [BounceLagrangeTap::default(); MAX_CONVOLVER_BASE_TAPS],
         })
     }
 
@@ -251,7 +244,6 @@ impl<'a> ConvolverHighSrFirExt<'a> {
         self.case_b_b0 = [0.0; 2];
         self.case_b_b1 = [0.0; 2];
         self.tap1_diff = [0.0; 63];
-        self.bounce_taps = [BounceLagrangeTap::default(); MAX_CONVOLVER_BASE_TAPS];
     }
 
     /// Prepares off-`48 kHz` FIR taps and modal onset delay for `fir_l`/`fir_r` (`<= 128` taps).
@@ -286,22 +278,19 @@ impl<'a> ConvolverHighSrFirExt<'a> {
         self.storage_mut_slice()[EXT_DENSE_L_OFF..EXT_DENSE_R_OFF + STAGE3_EXT_FIR_CAP].fill(0.0);
 
         match mode {
-            ConvolverHighSrMode::CaseA { stride_q } => {
-                self.onset_delay = (16 * stride_q).clamp(ONSET_MIN_SAMPLES, ONSET_MAX_SAMPLES);
-                self.prepare_case_a_or_c(fir_l, fir_r, active);
-            }
             ConvolverHighSrMode::CaseB => {
                 self.onset_delay = default_onset;
                 self.prepare_case_b(fir_l, fir_r, active, fs_vm, rho_vm);
             }
-            ConvolverHighSrMode::CaseC => {
+            ConvolverHighSrMode::HighSrKaiser => {
                 self.onset_delay = default_onset;
-                self.prepare_case_a_or_c(fir_l, fir_r, active);
-                for k in 1..active {
-                    self.bounce_taps[k] = prepare_bounce_6point_u64(k, fs_vm);
-                }
+                let out_len = (ceil_f64((active as f64) * fs_vm * INV_48000_F64) as usize)
+                    .clamp(active, STAGE3_EXT_FIR_CAP);
+                self.out_len = out_len;
+                let buf = self.storage_mut_slice();
+                resample_stereo_pair_kaiser(buf, [fir_l, fir_r], active, out_len, rho_vm);
             }
-            ConvolverHighSrMode::CaseD => {
+            ConvolverHighSrMode::CatmullRomFallback => {
                 self.onset_delay = default_onset;
                 let out_len = (ceil_f64((active as f64) * fs_vm * INV_48000_F64) as usize)
                     .clamp(active, STAGE3_EXT_FIR_CAP);
@@ -319,17 +308,6 @@ impl<'a> ConvolverHighSrFirExt<'a> {
             ConvolverHighSrMode::Native48k => {}
         }
         Ok(())
-    }
-
-    fn prepare_case_a_or_c(&mut self, fir_l: &[f32], fir_r: &[f32], active: usize) {
-        self.out_len = active;
-        let buf = self.storage_mut_slice();
-        for k in 0..active {
-            buf[EXT_DENSE_L_OFF + k] =
-                clamp_finite_f32(fir_l[k], -MAX_FIR_TAP_ABS, MAX_FIR_TAP_ABS, 0.0);
-            buf[EXT_DENSE_R_OFF + k] =
-                clamp_finite_f32(fir_r[k], -MAX_FIR_TAP_ABS, MAX_FIR_TAP_ABS, 0.0);
-        }
     }
 
     fn prepare_case_b(
@@ -397,12 +375,8 @@ impl<'a> ConvolverHighSrFirExt<'a> {
 
         let early = match self.mode {
             ConvolverHighSrMode::Native48k => (0.0, 0.0),
-            ConvolverHighSrMode::CaseA { stride_q } => {
-                step_dense_frame(self.storage_slice(), base, self.active_base, stride_q)
-            }
             ConvolverHighSrMode::CaseB => self.step_case_b_frame(base),
-            ConvolverHighSrMode::CaseC => self.step_case_c_frame(base),
-            ConvolverHighSrMode::CaseD => {
+            ConvolverHighSrMode::HighSrKaiser | ConvolverHighSrMode::CatmullRomFallback => {
                 step_dense_frame(self.storage_slice(), base, self.out_len, 1)
             }
         };
@@ -424,24 +398,6 @@ impl<'a> ConvolverHighSrFirExt<'a> {
         )
     }
 
-    #[inline]
-    fn step_case_c_frame(&self, base: usize) -> (f32, f32) {
-        if self.active_base == 0 {
-            return (0.0, 0.0);
-        }
-        let buf = self.storage_slice();
-        let hist_l = &buf[..EXT_HIST_R_OFF];
-        let hist_r = &buf[EXT_HIST_R_OFF..EXT_DENSE_L_OFF];
-        let mut early_l = buf[EXT_DENSE_L_OFF] * hist_l[base];
-        let mut early_r = buf[EXT_DENSE_R_OFF] * hist_r[base];
-        for k in 1..self.active_base {
-            let tap = &self.bounce_taps[k];
-            early_l += buf[EXT_DENSE_L_OFF + k] * eval_bounce_diff5(hist_l, base, tap);
-            early_r += buf[EXT_DENSE_R_OFF + k] * eval_bounce_diff5(hist_r, base, tap);
-        }
-        (early_l, early_r)
-    }
-
     /// Steps a `C`-frame stereo chunk into caller stack arrays with `0-ULP` parity against [`Self::step_frame`].
     #[inline]
     pub fn step_chunk<const C: usize>(
@@ -455,6 +411,104 @@ impl<'a> ConvolverHighSrFirExt<'a> {
             (early_out[n], onset_out[n]) = ([el, er], [ol, or]);
         }
     }
+}
+
+fn resample_stereo_pair_kaiser(
+    buf: &mut [f32],
+    fir_lr: [&[f32]; 2],
+    active: usize,
+    out_len: usize,
+    rho_vm: f64,
+) {
+    if active == 0 {
+        return;
+    }
+    for (fir, dense_off) in [(fir_lr[0], EXT_DENSE_L_OFF), (fir_lr[1], EXT_DENSE_R_OFF)] {
+        let mut clamped = [0.0_f32; MAX_CONVOLVER_BASE_TAPS];
+        for k in 0..active {
+            clamped[k] = clamp_finite_f32(fir[k], -MAX_FIR_TAP_ABS, MAX_FIR_TAP_ABS, 0.0);
+        }
+        synthesize_kaiser_polyphase_dc_norm(
+            &clamped[..active],
+            rho_vm,
+            out_len,
+            &mut buf[dense_off..dense_off + out_len],
+        );
+    }
+}
+
+/// Converts a wire [`ErSparseBank8Wire`] block to a host-rate [`ErSparseBankHot<8>`] bank using
+/// cold `1 / rho_vm` ZOH delay scaling (`ref[dsp.op-m.kautz.er-sparse-bank]`, `0 FDIV`).
+#[inline]
+#[must_use]
+pub fn hydrate_er_sparse_bank_wire(wire: &ErSparseBank8Wire, rho_vm: f64) -> ErSparseBankHot<8> {
+    let inv_rho = if rho_vm.is_finite() && rho_vm > 0.0 {
+        rcp_nr6_f64(rho_vm) as f32
+    } else {
+        1.0
+    };
+    let mut bank = ErSparseBankHot::<8>::zero();
+    for i in 0..8 {
+        let d_host = f32::from(wire.tap_delay_48k[i].get()) * inv_rho;
+        bank.taps[i] = dnam_kernels::ErSparseTapHot::from_host_delay_and_fp16(
+            d_host,
+            wire.tap_gain_ll_fp16[i].get(),
+            wire.tap_gain_lr_fp16[i].get(),
+            wire.tap_gain_rl_fp16[i].get(),
+            wire.tap_gain_rr_fp16[i].get(),
+        );
+    }
+    bank
+}
+
+/// Stereo `1,024`-sample extended FIR ring view and current write index.
+#[derive(Clone, Copy, Debug)]
+pub struct ErSparseRingView<'a> {
+    /// Left ring buffer (`ER_SPARSE_RING_CAP` frames).
+    pub ring_l: &'a [f32; ER_SPARSE_RING_CAP],
+    /// Right ring buffer (`ER_SPARSE_RING_CAP` frames).
+    pub ring_r: &'a [f32; ER_SPARSE_RING_CAP],
+    /// Current write cursor in the ring buffer.
+    pub write_pos: usize,
+}
+
+/// Evaluates `ErSparseBank` (`8` Lite, `+8 = 16` Full–Ultra) and gathers per-pair Kautz onset
+/// inputs with stereo cross-feed `c_cross` from the `1,024`-sample extended FIR ring (`mask = 1_023`,
+/// `ref[dsp.op-m.kautz.er-sparse-bank]`, `0 FDIV`).
+#[inline(always)]
+pub fn step_er_sparse_and_kautz_onsets(
+    ring: ErSparseRingView<'_>,
+    er_lite: &ErSparseBankHot<8>,
+    er_full: Option<&ErSparseBankHot<8>>,
+    onset_delay_samp: &[[u16; 4]],
+    c_cross: &[[f32; 4]],
+    onset_u_l_out: &mut [[f32; 4]],
+    onset_u_r_out: &mut [[f32; 4]],
+) -> (f32, f32) {
+    let (mut er_l, mut er_r) =
+        step_er_sparse_bank(er_lite, ring.ring_l, ring.ring_r, ring.write_pos);
+    if let Some(full_bank) = er_full {
+        let (fl, fr) = step_er_sparse_bank(full_bank, ring.ring_l, ring.ring_r, ring.write_pos);
+        er_l += fl;
+        er_r += fr;
+    }
+    let banks = onset_delay_samp
+        .len()
+        .min(c_cross.len())
+        .min(onset_u_l_out.len())
+        .min(onset_u_r_out.len());
+    for b in 0..banks {
+        for p in 0..4 {
+            let d = usize::from(onset_delay_samp[b][p]) & ER_SPARSE_RING_MASK;
+            let idx = ring.write_pos.wrapping_sub(d) & ER_SPARSE_RING_MASK;
+            let xl = ring.ring_l[idx];
+            let xr = ring.ring_r[idx];
+            let cc = c_cross[b][p];
+            onset_u_l_out[b][p] = xl + cc * xr;
+            onset_u_r_out[b][p] = xr + cc * xl;
+        }
+    }
+    (er_l, er_r)
 }
 
 fn resample_stereo_pair_catmull_rom(
@@ -553,37 +607,56 @@ mod tests {
             ConvolverHighSrFirExt::new_owned_for_rate(96_000.0, false)
                 .unwrap()
                 .mode(),
-            ConvolverHighSrMode::CaseA { stride_q: 2 }
+            ConvolverHighSrMode::HighSrKaiser
         );
     }
 
     /// verify[dsp.zoh.cabinet-fir-onset]
+    /// verify[dsp.op-m.kautz.er-sparse-bank]
     #[test]
     fn test_all_four_rate_cases_unit_dc_onset_and_reset() {
         let mut buf = [0.0_f32; EXT_FIR_STORAGE_F32_LEN];
         let (mut fir_l, mut fir_r) = ([0.0_f32; 32], [0.0_f32; 32]);
         (fir_l[0], fir_l[1], fir_l[5], fir_r[1]) = (0.25, 0.50, 0.25, 1.0);
 
-        // Case (a): 96 kHz (q = 2) -> sparse stride 2, onset = 32.
-        let mut ext_a = ConvolverHighSrFirExt::from_slice(&mut buf, 96_000.0, false).unwrap();
-        ext_a.prepare(&fir_l, &fir_r, 96_000.0, false).unwrap();
+        // HighSrKaiser at 96 kHz: zero-stuffing eliminated, Nyquist image rejected, unit DC preserved.
+        let mut ext_96 = ConvolverHighSrFirExt::from_slice(&mut buf, 96_000.0, false).unwrap();
+        ext_96.prepare(&fir_l, &fir_r, 96_000.0, false).unwrap();
         assert_eq!(
-            (ext_a.mode(), ext_a.onset_delay()),
-            (ConvolverHighSrMode::CaseA { stride_q: 2 }, 32)
+            (ext_96.mode(), ext_96.onset_delay()),
+            (ConvolverHighSrMode::HighSrKaiser, 32)
         );
-        let mut onset_hit = false;
-        for n in 0..40 {
-            let x = if n == 0 { 1.0 } else { 0.0 };
-            let ((el, er), (ol, _)) = ext_a.step_frame(x, x);
-            if n == 2 {
-                assert_eq!((el, er), (0.50, 1.0));
-            }
-            if n == 32 {
-                assert_eq!(ol, 1.0);
-                onset_hit = true;
-            }
+        let mut nyq_img_sum = 0.0_f64;
+        let mut dc_sum = 0.0_f64;
+        for n in 0..ext_96.out_len() {
+            let tap = f64::from(ext_96.storage_slice()[EXT_DENSE_L_OFF + n]);
+            dc_sum += tap;
+            nyq_img_sum += if (n & 1) == 0 { tap } else { -tap };
         }
-        assert!(onset_hit);
+        assert!((dc_sum - 1.0).abs() < 1.0e-5, "dc_sum={dc_sum}");
+        assert!(nyq_img_sum.abs() < 0.05, "nyq_img_sum={nyq_img_sum}");
+
+        // Interior FIR (no t=0 causal step boundary) achieves >80 dB Nyquist mirror rejection.
+        let mut fir_int = [0.0_f32; 32];
+        (fir_int[12], fir_int[13], fir_int[14]) = (0.25, 0.50, 0.25);
+        ext_96.prepare(&fir_int, &fir_int, 96_000.0, false).unwrap();
+        let nyq_int: f64 = (0..ext_96.out_len())
+            .map(|n| {
+                let t = f64::from(ext_96.storage_slice()[EXT_DENSE_L_OFF + n]);
+                if (n & 1) == 0 { t } else { -t }
+            })
+            .sum();
+        assert!(nyq_int.abs() < 1.0e-4, "nyq_int={nyq_int}");
+
+        // HighSrKaiser at 192 kHz: out_len = 128, onset = 64, unit DC & Nyquist mirror rejected.
+        let mut ext_192 = ConvolverHighSrFirExt::from_slice(&mut buf, 192_000.0, false).unwrap();
+        ext_192.prepare(&fir_l, &fir_r, 192_000.0, false).unwrap();
+        assert_eq!(
+            (ext_192.mode(), ext_192.out_len(), ext_192.onset_delay()),
+            (ConvolverHighSrMode::HighSrKaiser, 128, 64)
+        );
+        let ((dc192_l, dc192_r), _) = step_dc(&mut ext_192, 160);
+        assert!(const_abs_f32(dc192_l - 1.0) < 1.0e-5 && const_abs_f32(dc192_r - 1.0) < 1.0e-5);
 
         // Case (b): 44.1 kHz live 1x -> 0-ULP unit DC for tap-1 impulse and normalized sum.
         let mut ext_b = ConvolverHighSrFirExt::from_slice(&mut buf, 44_100.0, false).unwrap();
@@ -600,30 +673,54 @@ mod tests {
         ext_b.reset();
         assert_eq!(ext_b.step_frame(0.0, 0.0), ((0.0, 0.0), (0.0, 0.0)));
 
-        // Case (c): 176.4 kHz 4x bounce -> exact u64 Lagrange decomposition, unit DC, onset = 59.
-        let t1 = prepare_bounce_6point_u64(1, 176_400.0);
-        let t127 = prepare_bounce_6point_u64(127, 352_800.0);
-        assert_eq!((t1.m, t1.anchor, t127.m, t127.anchor), (3, 3, 933, 2));
-        let mut ext_c = ConvolverHighSrFirExt::from_slice(&mut buf, 176_400.0, true).unwrap();
-        ext_c.prepare(&fir_l, &fir_r, 176_400.0, true).unwrap();
-        assert_eq!(
-            (ext_c.mode(), ext_c.onset_delay()),
-            (ConvolverHighSrMode::CaseC, 59)
-        );
-        let ((dc_cl, dc_cr), _) = step_dc(&mut ext_c, 80);
-        assert!(const_abs_f32(dc_cl - 1.0) < 1.0e-6 && const_abs_f32(dc_cr - 1.0) < 1.0e-6);
-
-        // Case (d): 88.2 kHz -> out_len = 59, onset = 29, unit DC, chunk parity.
-        let mut ext_d = ConvolverHighSrFirExt::from_slice(&mut buf, 88_200.0, false).unwrap();
-        ext_d.prepare(&fir_l, &fir_r, 88_200.0, false).unwrap();
-        assert_eq!(
-            (ext_d.mode(), ext_d.out_len(), ext_d.onset_delay()),
-            (ConvolverHighSrMode::CaseD, 59, 29)
-        );
+        // CatmullRomFallback (> 192 kHz): e.g., 352.8 kHz, unit DC, chunk parity.
+        let mut ext_fb = ConvolverHighSrFirExt::from_slice(&mut buf, 352_800.0, true).unwrap();
+        ext_fb.prepare(&fir_l, &fir_r, 352_800.0, true).unwrap();
+        assert_eq!(ext_fb.mode(), ConvolverHighSrMode::CatmullRomFallback);
         let (mut early_chk, mut onset_chk) = ([[0.0_f32; 2]; 4], [[0.0_f32; 2]; 4]);
-        for _ in 0..20 {
-            ext_d.step_chunk(&[[1.0, 1.0]; 4], &mut early_chk, &mut onset_chk);
+        for _ in 0..80 {
+            ext_fb.step_chunk(&[[1.0, 1.0]; 4], &mut early_chk, &mut onset_chk);
         }
         assert!(const_abs_f32(early_chk[3][0] - 1.0) < 1.0e-5 && onset_chk[3][0] == 1.0);
+
+        // Non-integer 88.2 kHz uses HighSrKaiser (out_len = 59, onset = 29, unit DC).
+        let mut ext_88 = ConvolverHighSrFirExt::from_slice(&mut buf, 88_200.0, false).unwrap();
+        ext_88.prepare(&fir_l, &fir_r, 88_200.0, false).unwrap();
+        assert_eq!(
+            (ext_88.mode(), ext_88.out_len(), ext_88.onset_delay()),
+            (ConvolverHighSrMode::HighSrKaiser, 59, 29)
+        );
+
+        // ErSparseBank + per-bank Kautz onset delay + c_cross evaluation at 48 kHz & 96 kHz.
+        let mut er_wire = ErSparseBank8Wire::default();
+        er_wire.tap_delay_48k[0] = zerocopy::byteorder::little_endian::U16::new(200);
+        er_wire.tap_gain_ll_fp16[0] =
+            zerocopy::byteorder::little_endian::U16::new(dnam_kernels::f32_to_fp16(0.5));
+        let er_96 = hydrate_er_sparse_bank_wire(&er_wire, 0.5);
+        let mut ring_l = [0.0_f32; ER_SPARSE_RING_CAP];
+        let mut ring_r = [0.0_f32; ER_SPARSE_RING_CAP];
+        ring_l[100] = 0.8;
+        ring_r[498] = -0.4;
+        ring_l[498] = 0.2;
+        let onsets = [[2_u16, 4, 6, 8]];
+        let c_cross = [[0.25_f32; 4]];
+        let mut u_l = [[0.0_f32; 4]];
+        let mut u_r = [[0.0_f32; 4]];
+        let (el, _er) = step_er_sparse_and_kautz_onsets(
+            ErSparseRingView {
+                ring_l: &ring_l,
+                ring_r: &ring_r,
+                write_pos: 500,
+            },
+            &er_96,
+            None,
+            &onsets,
+            &c_cross,
+            &mut u_l,
+            &mut u_r,
+        );
+        assert!((el - 0.4).abs() < 1.0e-5);
+        assert!((u_l[0][0] - (0.2 + 0.25 * -0.4)).abs() < 1.0e-6);
+        assert!((u_r[0][0] - (-0.4 + 0.25 * 0.2)).abs() < 1.0e-6);
     }
 }

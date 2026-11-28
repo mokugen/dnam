@@ -54,6 +54,15 @@ const _: () = assert!(MIN_PREWARP_RATIO > 0.0 && MIN_PREWARP_RATIO < OCTANT_SPLI
 const _: () = assert!(OCTANT_SPLIT_RATIO < MAX_PREWARP_RATIO && MAX_PREWARP_RATIO < NYQUIST_RATIO);
 const _: () = assert!(MIN_TPT_G > 0.0);
 
+/// Lightweight `4`-lane `TPT-SVF` matrix coefficients `(a1, a2, a3)` for chunk-hoisted folded
+/// and PHS Pass A steps (`ref[dsp.op-m.recurrence.symplectic]`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) struct TptSvfMatrixCoeffs<V: KernelVec4> {
+    pub a1: V,
+    pub a2: V,
+    pub a3: V,
+}
+
 /// Four-lane `TPT-SVF` precomputed coefficient bundle `(a1, a2, a3, k, 2k)`
 /// (`ref[dsp.op-m.recurrence.symplectic]`).
 #[derive(Copy, Clone, Debug, PartialEq)]

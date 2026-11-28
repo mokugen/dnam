@@ -103,7 +103,7 @@ pub fn eval_alg_adaa1_vec4<V: KernelVec4>(r_prev: V, r_curr: V) -> (V, V, V) {
 
 /// Evaluates clamped `AlgADAA1(0.5)` across an 8-lane `StereoVec8` register, returning
 /// `(odd, even, r_curr_safe)` with `0-ULP` parity against [`eval_alg_adaa1_vec4`].
-#[inline]
+#[inline(always)]
 #[must_use]
 pub fn eval_alg_adaa1_stereo8<S: StereoVec8>(r_prev: S, r_curr: S) -> (S, S, S) {
     let zero = S::zero();
@@ -225,6 +225,101 @@ pub fn eval_alg_adaa1_with_wavefolder_stereo8<S: StereoVec8>(
         .fma(wf_mix_s, wf_odd)
         .add(S::zero());
     (mixed_odd, alg_even, r_curr_safe)
+}
+
+/// Cached `AlgADAA1(0.5)` endpoint registers enabling consecutive subsample evaluation without
+/// recomputing `rsqrt_pos_nr3` / `rcp_ge1_nr3` for `r_prev` (`0-ULP` identical to
+/// [`eval_alg_adaa1_with_wavefolder_stereo8`]).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct AlgAdaa1EndpointStereo8<S: StereoVec8> {
+    pub r: S,
+    pub inv_s: S,
+    pub s: S,
+    pub t: S,
+}
+
+/// Computes scrubbed/clamped endpoint `r` and its `(inv_s, s, t)` algebraic invariants once.
+#[inline(always)]
+#[must_use]
+pub fn prepare_alg_adaa1_endpoint_stereo8<S: StereoVec8>(r: S) -> AlgAdaa1EndpointStereo8<S> {
+    let one = S::splat(1.0);
+    let r_n = scrub_clamped_alg_endpoint_stereo8(r);
+    let rn2 = r_n.mul(r_n);
+    let q_n = one.add(rn2);
+    let inv_s = q_n.rsqrt_pos_nr3();
+    let s = q_n.mul(inv_s);
+    let t = rn2.mul(s.add(one).rcp_ge1_nr3());
+    AlgAdaa1EndpointStereo8 {
+        r: r_n,
+        inv_s,
+        s,
+        t,
+    }
+}
+
+/// Evaluates `AlgADAA1(0.5)` + optional odd-only $C^2$ wavefolder reusing cached `prev` endpoint
+/// registers (`0-ULP` bit-identical to [`eval_alg_adaa1_with_wavefolder_stereo8`]).
+#[inline(always)]
+#[must_use]
+pub fn eval_alg_adaa1_with_wavefolder_cached_stereo8<S: StereoVec8>(
+    prev: AlgAdaa1EndpointStereo8<S>,
+    r_curr: S,
+    wf_mix_h: S::Half,
+    one_minus_wf_h: S::Half,
+    wf_zero: bool,
+) -> (S, S, AlgAdaa1EndpointStereo8<S>) {
+    let zero = S::zero();
+    let half = S::splat(0.5);
+    let one = S::splat(1.0);
+    let neg_one = S::splat(-1.0);
+    let two = S::splat(2.0);
+
+    let curr = prepare_alg_adaa1_endpoint_stereo8(r_curr);
+    let r_n = curr.r;
+    let r_p = prev.r;
+    let inv_s_n = curr.inv_s;
+    let inv_s_p = prev.inv_s;
+    let s_n = curr.s;
+    let s_p = prev.s;
+    let t_n = curr.t;
+    let t_p = prev.t;
+
+    let inv_sum = s_n.add(s_p).rcp_ge1_nr3();
+    let raw_odd = r_n
+        .add(r_p)
+        .mul(inv_sum)
+        .mul(one.fma(half, inv_s_n.mul(inv_s_p)));
+
+    let t_sum = t_n.add(t_p);
+    let t_prod = t_n.mul(t_p);
+    let even_num = two
+        .mul(t_sum)
+        .add(t_sum.mul(t_sum))
+        .add(t_prod.mul(one.add(t_sum)))
+        .add(r_n.mul(r_p));
+    let raw_even = even_num.mul(inv_sum).mul(inv_s_n).mul(inv_s_p);
+
+    let max_abs = r_p.abs().max(r_n.abs());
+    let alg_odd = S::select_le(max_abs, zero, zero, raw_odd.clamp(neg_one, one)).add(zero);
+    let alg_even = S::select_le(max_abs, zero, zero, raw_even.clamp(zero, one)).add(zero);
+    if wf_zero {
+        return (alg_odd, alg_even, curr);
+    }
+
+    let geom = SegmentGeom8::from_endpoints(r_p, r_n);
+    let wf_odd_int =
+        wavefolder::eval_c2_wf_odd_interior_stereo8(geom.m, geom.m2, geom.d2, geom.max_abs);
+    let wf_odd = if all_lanes_le_one_stereo8(geom.max_abs) {
+        wf_odd_int
+    } else {
+        let inv = geom.distance.rcp_pos_nr2();
+        wavefolder::finish_c2_wf_odd_rail_crossing_stereo8(&geom, wf_odd_int, inv)
+    };
+    let mixed_odd = alg_odd
+        .mul_half(one_minus_wf_h)
+        .fma_half(wf_mix_h, wf_odd)
+        .add(zero);
+    (mixed_odd, alg_even, curr)
 }
 
 #[cfg(test)]

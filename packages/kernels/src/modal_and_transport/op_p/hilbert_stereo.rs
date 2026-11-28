@@ -14,7 +14,9 @@ pub use anchors::{
 #[cfg(not(target_arch = "spirv"))]
 pub use anchors::{interpolate_hilbert_h1_alphas, interpolate_hilbert_h1_alphas_f64};
 
-use crate::simd::{MAX_PARALRU_R_F32, flush_subnormal_f32_bits, scrub_and_flush_f32_bits};
+use crate::simd::{
+    GpuVec4, KernelVec4, MAX_PARALRU_R_F32, flush_subnormal_f32_bits, scrub_and_flush_f32_bits,
+};
 
 #[inline(always)]
 fn clamp_allpass_coeffs(src: [f32; HILBERT_H1_STAGES]) -> [f32; HILBERT_H1_STAGES] {
@@ -45,28 +47,6 @@ fn step_allpass_chain(
         let y = flush_subnormal_f32_bits(a * v + s1[stage]);
         s1[stage] = s0[stage];
         s0[stage] = flush_subnormal_f32_bits(a * y - v);
-        v = y;
-    }
-    v
-}
-
-#[inline(always)]
-fn step_allpass_chain_recording(
-    input: f32,
-    alpha: &[f32; HILBERT_H1_STAGES],
-    s0: &mut [f32; HILBERT_H1_STAGES],
-    s1: &mut [f32; HILBERT_H1_STAGES],
-    y1: &mut [f32; HILBERT_H1_STAGES],
-    y2: &mut [f32; HILBERT_H1_STAGES],
-) -> f32 {
-    let mut v = input;
-    for stage in 0..HILBERT_H1_STAGES {
-        let a = alpha[stage];
-        let y = flush_subnormal_f32_bits(a * v + s1[stage]);
-        s1[stage] = s0[stage];
-        s0[stage] = flush_subnormal_f32_bits(a * y - v);
-        y2[stage] = y1[stage];
-        y1[stage] = y;
         v = y;
     }
     v
@@ -267,14 +247,10 @@ pub struct HilbertH1StereoKernel {
     pub alpha_i: [f32; HILBERT_H1_STAGES],
     /// Shared all-pass coefficients for the 6 `Q`-branch stages.
     pub alpha_q: [f32; HILBERT_H1_STAGES],
-    s0_i_l: [f32; HILBERT_H1_STAGES],
-    s1_i_l: [f32; HILBERT_H1_STAGES],
-    s0_q_l: [f32; HILBERT_H1_STAGES],
-    s1_q_l: [f32; HILBERT_H1_STAGES],
-    s0_i_r: [f32; HILBERT_H1_STAGES],
-    s1_i_r: [f32; HILBERT_H1_STAGES],
-    s0_q_r: [f32; HILBERT_H1_STAGES],
-    s1_q_r: [f32; HILBERT_H1_STAGES],
+    /// Packed `4`-lane `[i_l, q_l, i_r, q_r]` TDF-II delay cells `s[n-1]` per stage.
+    s0_iq: [[f32; 4]; HILBERT_H1_STAGES],
+    /// Packed `4`-lane `[i_l, q_l, i_r, q_r]` TDF-II delay cells `s[n-2]` per stage.
+    s1_iq: [[f32; 4]; HILBERT_H1_STAGES],
     q_prev_l: f32,
     q_prev_r: f32,
 }
@@ -298,14 +274,8 @@ impl HilbertH1StereoKernel {
         Self {
             alpha_i: HILBERT_ALPHA_I,
             alpha_q: HILBERT_ALPHA_Q,
-            s0_i_l: [0.0; HILBERT_H1_STAGES],
-            s1_i_l: [0.0; HILBERT_H1_STAGES],
-            s0_q_l: [0.0; HILBERT_H1_STAGES],
-            s1_q_l: [0.0; HILBERT_H1_STAGES],
-            s0_i_r: [0.0; HILBERT_H1_STAGES],
-            s1_i_r: [0.0; HILBERT_H1_STAGES],
-            s0_q_r: [0.0; HILBERT_H1_STAGES],
-            s1_q_r: [0.0; HILBERT_H1_STAGES],
+            s0_iq: [[0.0; 4]; HILBERT_H1_STAGES],
+            s1_iq: [[0.0; 4]; HILBERT_H1_STAGES],
             q_prev_l: 0.0,
             q_prev_r: 0.0,
         }
@@ -321,14 +291,8 @@ impl HilbertH1StereoKernel {
         Self {
             alpha_i: clamp_allpass_coeffs(alpha_i),
             alpha_q: clamp_allpass_coeffs(alpha_q),
-            s0_i_l: [0.0; HILBERT_H1_STAGES],
-            s1_i_l: [0.0; HILBERT_H1_STAGES],
-            s0_q_l: [0.0; HILBERT_H1_STAGES],
-            s1_q_l: [0.0; HILBERT_H1_STAGES],
-            s0_i_r: [0.0; HILBERT_H1_STAGES],
-            s1_i_r: [0.0; HILBERT_H1_STAGES],
-            s0_q_r: [0.0; HILBERT_H1_STAGES],
-            s1_q_r: [0.0; HILBERT_H1_STAGES],
+            s0_iq: [[0.0; 4]; HILBERT_H1_STAGES],
+            s1_iq: [[0.0; 4]; HILBERT_H1_STAGES],
             q_prev_l: 0.0,
             q_prev_r: 0.0,
         }
@@ -346,42 +310,98 @@ impl HilbertH1StereoKernel {
     /// Loads independent Left and Right DC steady-state equilibrium across all 24 stages.
     #[inline(always)]
     pub fn init_dc_equilibrium(&mut self, dc_l: f32, dc_r: f32) {
-        self.q_prev_l = write_dc_equilibrium_arrays(
-            &self.alpha_i,
-            &self.alpha_q,
-            dc_l,
-            &mut self.s0_i_l,
-            &mut self.s1_i_l,
-            &mut self.s0_q_l,
-            &mut self.s1_q_l,
-        );
-        self.q_prev_r = write_dc_equilibrium_arrays(
-            &self.alpha_i,
-            &self.alpha_q,
-            dc_r,
-            &mut self.s0_i_r,
-            &mut self.s1_i_r,
-            &mut self.s0_q_r,
-            &mut self.s1_q_r,
-        );
+        let clean_l = scrub_and_flush_f32_bits(dc_l);
+        let clean_r = scrub_and_flush_f32_bits(dc_r);
+        let mut sign = -1.0_f32;
+        for stage in 0..HILBERT_H1_STAGES {
+            let eq_il = flush_subnormal_f32_bits(sign * (1.0 + self.alpha_i[stage]) * clean_l);
+            let eq_ql = flush_subnormal_f32_bits(sign * (1.0 + self.alpha_q[stage]) * clean_l);
+            let eq_ir = flush_subnormal_f32_bits(sign * (1.0 + self.alpha_i[stage]) * clean_r);
+            let eq_qr = flush_subnormal_f32_bits(sign * (1.0 + self.alpha_q[stage]) * clean_r);
+            self.s0_iq[stage] = [eq_il, eq_ql, eq_ir, eq_qr];
+            self.s1_iq[stage] = [eq_il, eq_ql, eq_ir, eq_qr];
+            sign = -sign;
+        }
+        self.q_prev_l = clean_l;
+        self.q_prev_r = clean_r;
+    }
+
+    /// Advances both Left and Right `H1` lattices using a single `4`-lane [`KernelVec4`] chain
+    /// `[i_l, q_l, i_r, q_r]` (`4x` shorter dependency chain, `0-ULP` equivalent to scalar).
+    #[inline(always)]
+    pub fn step_stereo_vec4<V: KernelVec4>(
+        &mut self,
+        x_l: f32,
+        x_r: f32,
+    ) -> ((f32, f32), (f32, f32)) {
+        let xl_clean = scrub_and_flush_f32_bits(x_l);
+        let xr_clean = scrub_and_flush_f32_bits(x_r);
+        let mut v = V::from_array([xl_clean, xl_clean, xr_clean, xr_clean]);
+        for stage in 0..HILBERT_H1_STAGES {
+            let a = V::splat_pair(self.alpha_i[stage], self.alpha_q[stage]);
+            let s0 = V::load(&self.s0_iq[stage]);
+            let s1 = V::load(&self.s1_iq[stage]);
+            let y = a.mul(v).add(s1).flush_subnormal();
+            s0.store(&mut self.s1_iq[stage]);
+            a.mul(y)
+                .sub(v)
+                .flush_subnormal()
+                .store(&mut self.s0_iq[stage]);
+            v = y;
+        }
+        let out = v.to_array();
+        let q_l = self.q_prev_l;
+        let q_r = self.q_prev_r;
+        self.q_prev_l = out[1];
+        self.q_prev_r = out[3];
+        ((out[0], q_l), (out[2], q_r))
     }
 
     /// Advances both Left and Right `H1` lattices and returns `((i_l, q_l), (i_r, q_r))`.
     #[inline(always)]
     pub fn step_stereo(&mut self, x_l: f32, x_r: f32) -> ((f32, f32), (f32, f32)) {
+        self.step_stereo_vec4::<GpuVec4>(x_l, x_r)
+    }
+
+    /// Advances both channels via [`KernelVec4`] while updating external `hist` with each stage's
+    /// `(y[n-1], y[n-2])`.
+    #[inline(always)]
+    pub fn step_stereo_vec4_recording<V: KernelVec4>(
+        &mut self,
+        x_l: f32,
+        x_r: f32,
+        hist: &mut HilbertH1RemapHistory,
+    ) -> ((f32, f32), (f32, f32)) {
         let xl_clean = scrub_and_flush_f32_bits(x_l);
         let xr_clean = scrub_and_flush_f32_bits(x_r);
-        let i_l = step_allpass_chain(xl_clean, &self.alpha_i, &mut self.s0_i_l, &mut self.s1_i_l);
-        let q_l_next =
-            step_allpass_chain(xl_clean, &self.alpha_q, &mut self.s0_q_l, &mut self.s1_q_l);
-        let i_r = step_allpass_chain(xr_clean, &self.alpha_i, &mut self.s0_i_r, &mut self.s1_i_r);
-        let q_r_next =
-            step_allpass_chain(xr_clean, &self.alpha_q, &mut self.s0_q_r, &mut self.s1_q_r);
+        let mut v = V::from_array([xl_clean, xl_clean, xr_clean, xr_clean]);
+        for stage in 0..HILBERT_H1_STAGES {
+            let a = V::splat_pair(self.alpha_i[stage], self.alpha_q[stage]);
+            let s0 = V::load(&self.s0_iq[stage]);
+            let s1 = V::load(&self.s1_iq[stage]);
+            let y = a.mul(v).add(s1).flush_subnormal();
+            s0.store(&mut self.s1_iq[stage]);
+            a.mul(y)
+                .sub(v)
+                .flush_subnormal()
+                .store(&mut self.s0_iq[stage]);
+            let y_arr = y.to_array();
+            hist.y2_i_l[stage] = hist.y1_i_l[stage];
+            hist.y1_i_l[stage] = y_arr[0];
+            hist.y2_q_l[stage] = hist.y1_q_l[stage];
+            hist.y1_q_l[stage] = y_arr[1];
+            hist.y2_i_r[stage] = hist.y1_i_r[stage];
+            hist.y1_i_r[stage] = y_arr[2];
+            hist.y2_q_r[stage] = hist.y1_q_r[stage];
+            hist.y1_q_r[stage] = y_arr[3];
+            v = y;
+        }
+        let out = v.to_array();
         let q_l = self.q_prev_l;
         let q_r = self.q_prev_r;
-        self.q_prev_l = q_l_next;
-        self.q_prev_r = q_r_next;
-        ((i_l, q_l), (i_r, q_r))
+        self.q_prev_l = out[1];
+        self.q_prev_r = out[3];
+        ((out[0], q_l), (out[2], q_r))
     }
 
     /// Advances both channels while updating external `hist` with each stage's `(y[n-1], y[n-2])`.
@@ -392,45 +412,95 @@ impl HilbertH1StereoKernel {
         x_r: f32,
         hist: &mut HilbertH1RemapHistory,
     ) -> ((f32, f32), (f32, f32)) {
-        let xl_clean = scrub_and_flush_f32_bits(x_l);
-        let xr_clean = scrub_and_flush_f32_bits(x_r);
-        let i_l = step_allpass_chain_recording(
-            xl_clean,
-            &self.alpha_i,
-            &mut self.s0_i_l,
-            &mut self.s1_i_l,
-            &mut hist.y1_i_l,
-            &mut hist.y2_i_l,
-        );
-        let q_l_next = step_allpass_chain_recording(
-            xl_clean,
-            &self.alpha_q,
-            &mut self.s0_q_l,
-            &mut self.s1_q_l,
-            &mut hist.y1_q_l,
-            &mut hist.y2_q_l,
-        );
-        let i_r = step_allpass_chain_recording(
-            xr_clean,
-            &self.alpha_i,
-            &mut self.s0_i_r,
-            &mut self.s1_i_r,
-            &mut hist.y1_i_r,
-            &mut hist.y2_i_r,
-        );
-        let q_r_next = step_allpass_chain_recording(
-            xr_clean,
-            &self.alpha_q,
-            &mut self.s0_q_r,
-            &mut self.s1_q_r,
-            &mut hist.y1_q_r,
-            &mut hist.y2_q_r,
-        );
-        let q_l = self.q_prev_l;
-        let q_r = self.q_prev_r;
-        self.q_prev_l = q_l_next;
-        self.q_prev_r = q_r_next;
-        ((i_l, q_l), (i_r, q_r))
+        self.step_stereo_vec4_recording::<GpuVec4>(x_l, x_r, hist)
+    }
+
+    /// Advances `8` stereo subsamples (`4` `1x` frames at `2x` core oversampling) keeping all `6`
+    /// all-pass stage coefficients and `(s0, s1)` delay cells resident in [`KernelVec4`] registers
+    /// across the chunk, recording output history only on the final `2` subsamples (`f == 3`)
+    /// (`0-ULP` bit-identical to `6x step_stereo_vec4 + 2x step_stereo_vec4_recording`).
+    #[inline(always)]
+    pub fn step_chunk_sub8<V: KernelVec4>(
+        &mut self,
+        x_lr: [(f32, f32); 8],
+        hist: &mut HilbertH1RemapHistory,
+    ) -> [[f32; 4]; 8] {
+        let a = [
+            V::splat_pair(self.alpha_i[0], self.alpha_q[0]),
+            V::splat_pair(self.alpha_i[1], self.alpha_q[1]),
+            V::splat_pair(self.alpha_i[2], self.alpha_q[2]),
+            V::splat_pair(self.alpha_i[3], self.alpha_q[3]),
+            V::splat_pair(self.alpha_i[4], self.alpha_q[4]),
+            V::splat_pair(self.alpha_i[5], self.alpha_q[5]),
+        ];
+        let mut s0 = [
+            V::load(&self.s0_iq[0]),
+            V::load(&self.s0_iq[1]),
+            V::load(&self.s0_iq[2]),
+            V::load(&self.s0_iq[3]),
+            V::load(&self.s0_iq[4]),
+            V::load(&self.s0_iq[5]),
+        ];
+        let mut s1 = [
+            V::load(&self.s1_iq[0]),
+            V::load(&self.s1_iq[1]),
+            V::load(&self.s1_iq[2]),
+            V::load(&self.s1_iq[3]),
+            V::load(&self.s1_iq[4]),
+            V::load(&self.s1_iq[5]),
+        ];
+        let mut q_prev_l = self.q_prev_l;
+        let mut q_prev_r = self.q_prev_r;
+        let mut iq_out = [[0.0_f32; 4]; 8];
+
+        for (sub, &(xl, xr)) in x_lr[..6].iter().enumerate() {
+            let xl_clean = scrub_and_flush_f32_bits(xl);
+            let xr_clean = scrub_and_flush_f32_bits(xr);
+            let mut v = V::from_array([xl_clean, xl_clean, xr_clean, xr_clean]);
+            for stage in 0..HILBERT_H1_STAGES {
+                let y = a[stage].mul(v).add(s1[stage]).flush_subnormal();
+                s1[stage] = s0[stage];
+                s0[stage] = a[stage].mul(y).sub(v).flush_subnormal();
+                v = y;
+            }
+            let out = v.to_array();
+            iq_out[sub] = [out[0], q_prev_l, out[2], q_prev_r];
+            q_prev_l = out[1];
+            q_prev_r = out[3];
+        }
+
+        for (offset, &(xl, xr)) in x_lr[6..8].iter().enumerate() {
+            let xl_clean = scrub_and_flush_f32_bits(xl);
+            let xr_clean = scrub_and_flush_f32_bits(xr);
+            let mut v = V::from_array([xl_clean, xl_clean, xr_clean, xr_clean]);
+            for stage in 0..HILBERT_H1_STAGES {
+                let y = a[stage].mul(v).add(s1[stage]).flush_subnormal();
+                s1[stage] = s0[stage];
+                s0[stage] = a[stage].mul(y).sub(v).flush_subnormal();
+                let y_arr = y.to_array();
+                hist.y2_i_l[stage] = hist.y1_i_l[stage];
+                hist.y1_i_l[stage] = y_arr[0];
+                hist.y2_q_l[stage] = hist.y1_q_l[stage];
+                hist.y1_q_l[stage] = y_arr[1];
+                hist.y2_i_r[stage] = hist.y1_i_r[stage];
+                hist.y1_i_r[stage] = y_arr[2];
+                hist.y2_q_r[stage] = hist.y1_q_r[stage];
+                hist.y1_q_r[stage] = y_arr[3];
+                v = y;
+            }
+            let out = v.to_array();
+            iq_out[6 + offset] = [out[0], q_prev_l, out[2], q_prev_r];
+            q_prev_l = out[1];
+            q_prev_r = out[3];
+        }
+
+        for stage in 0..HILBERT_H1_STAGES {
+            s0[stage].store(&mut self.s0_iq[stage]);
+            s1[stage].store(&mut self.s1_iq[stage]);
+        }
+        self.q_prev_l = q_prev_l;
+        self.q_prev_r = q_prev_r;
+        iq_out
     }
 
     /// Transitions `(self.alpha_i, self.alpha_q)` to clamped `(new_alpha_i, new_alpha_q)` while
@@ -444,38 +514,20 @@ impl HilbertH1StereoKernel {
     ) {
         let clamped_i = clamp_allpass_coeffs(new_alpha_i);
         let clamped_q = clamp_allpass_coeffs(new_alpha_q);
-        remap_allpass_chain_states_from_outputs(
-            &self.alpha_i,
-            &clamped_i,
-            &mut self.s0_i_l,
-            &mut self.s1_i_l,
-            &hist.y1_i_l,
-            &hist.y2_i_l,
-        );
-        remap_allpass_chain_states_from_outputs(
-            &self.alpha_q,
-            &clamped_q,
-            &mut self.s0_q_l,
-            &mut self.s1_q_l,
-            &hist.y1_q_l,
-            &hist.y2_q_l,
-        );
-        remap_allpass_chain_states_from_outputs(
-            &self.alpha_i,
-            &clamped_i,
-            &mut self.s0_i_r,
-            &mut self.s1_i_r,
-            &hist.y1_i_r,
-            &hist.y2_i_r,
-        );
-        remap_allpass_chain_states_from_outputs(
-            &self.alpha_q,
-            &clamped_q,
-            &mut self.s0_q_r,
-            &mut self.s1_q_r,
-            &hist.y1_q_r,
-            &hist.y2_q_r,
-        );
+        for stage in 0..HILBERT_H1_STAGES {
+            let da_i = clamped_i[stage] - self.alpha_i[stage];
+            let da_q = clamped_q[stage] - self.alpha_q[stage];
+            let s0 = &mut self.s0_iq[stage];
+            let s1 = &mut self.s1_iq[stage];
+            s0[0] = scrub_and_flush_f32_bits(s0[0] + da_i * hist.y1_i_l[stage]);
+            s0[1] = scrub_and_flush_f32_bits(s0[1] + da_q * hist.y1_q_l[stage]);
+            s0[2] = scrub_and_flush_f32_bits(s0[2] + da_i * hist.y1_i_r[stage]);
+            s0[3] = scrub_and_flush_f32_bits(s0[3] + da_q * hist.y1_q_r[stage]);
+            s1[0] = scrub_and_flush_f32_bits(s1[0] + da_i * hist.y2_i_l[stage]);
+            s1[1] = scrub_and_flush_f32_bits(s1[1] + da_q * hist.y2_q_l[stage]);
+            s1[2] = scrub_and_flush_f32_bits(s1[2] + da_i * hist.y2_i_r[stage]);
+            s1[3] = scrub_and_flush_f32_bits(s1[3] + da_q * hist.y2_q_r[stage]);
+        }
         self.alpha_i = clamped_i;
         self.alpha_q = clamped_q;
     }
@@ -565,5 +617,32 @@ mod tests {
             assert_eq!(ir.to_bits(), mir.to_bits());
             assert_eq!(qr.to_bits(), mqr.to_bits());
         }
+
+        // step_chunk_sub8 0-ULP parity vs 6x step_stereo_vec4 + 2x step_stereo_vec4_recording.
+        let mut st_seq = HilbertH1StereoKernel::with_coeffs(ai_96, aq_96);
+        let mut st_blk = HilbertH1StereoKernel::with_coeffs(ai_96, aq_96);
+        let mut hist_seq = HilbertH1RemapHistory::default();
+        let mut hist_blk = HilbertH1RemapHistory::default();
+        for chunk in 0..4 {
+            let mut x_lr = [(0.0_f32, 0.0_f32); 8];
+            for (sub, slot) in x_lr.iter_mut().enumerate() {
+                let t = (chunk * 8 + sub) as f32;
+                *slot = ((0.19 * t).sin(), (-0.27 * t).cos());
+            }
+            let iq_blk = st_blk.step_chunk_sub8::<GpuVec4>(x_lr, &mut hist_blk);
+            for (sub, &(xl, xr)) in x_lr.iter().enumerate() {
+                let ((il, ql), (ir, qr)) = if sub >= 6 {
+                    st_seq.step_stereo_vec4_recording::<GpuVec4>(xl, xr, &mut hist_seq)
+                } else {
+                    st_seq.step_stereo_vec4::<GpuVec4>(xl, xr)
+                };
+                assert_eq!(
+                    iq_blk[sub].map(f32::to_bits),
+                    [il, ql, ir, qr].map(f32::to_bits)
+                );
+            }
+        }
+        assert_eq!(st_blk, st_seq);
+        assert_eq!(hist_blk, hist_seq);
     }
 }

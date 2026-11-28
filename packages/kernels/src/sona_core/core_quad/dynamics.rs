@@ -21,7 +21,7 @@ const _: () = assert!(G_PRE_V_ABS_MAX * G_PRE_V_ABS_MAX == G_PRE_E_MAX);
 const _: () = assert!((MAX_G_PRE_GAIN * MAX_NONNEG_MOD_SCALE).is_finite());
 
 #[inline(always)]
-pub(super) fn clamp_range_safe_vec4<V: KernelVec4>(x: V, lo: f32, hi: f32, fallback: f32) -> V {
+pub(crate) fn clamp_range_safe_vec4<V: KernelVec4>(x: V, lo: f32, hi: f32, fallback: f32) -> V {
     let lo_v = V::splat(lo);
     let hi_v = V::splat(hi);
     let fb_v = V::splat(fallback);
@@ -31,7 +31,7 @@ pub(super) fn clamp_range_safe_vec4<V: KernelVec4>(x: V, lo: f32, hi: f32, fallb
 }
 
 #[inline(always)]
-fn clamp_nonneg_mod_vec4<V: KernelVec4>(x: V) -> V {
+pub(crate) fn clamp_nonneg_mod_vec4<V: KernelVec4>(x: V) -> V {
     let zero = V::zero();
     let max_mod = V::splat(MAX_NONNEG_MOD_SCALE);
     V::select_le(x.abs(), V::splat(f32::MAX), x, zero)
@@ -159,6 +159,72 @@ pub fn eval_bounded_glu_stereo8<S: StereoVec8>(
         .mul(one_minus_lin)
         .mul(inner)
         .flush_recursive_state()
+}
+
+/// Chunk-hoisted `eval_g_pre_stereo8` taking pre-clamped, pre-broadcasted `StereoVec8` bounds
+/// (`0-ULP` bit-identical to [`eval_g_pre_stereo8`]).
+#[inline(always)]
+#[must_use]
+pub(super) fn eval_g_pre_hoisted_stereo8<S: StereoVec8>(
+    v_eff: S,
+    g0_c: S::Half,
+    g_inf_c: S::Half,
+    d_pre_c: S::Half,
+    lo: S::Half,
+    hi: S::Half,
+) -> S {
+    let zero = S::zero();
+    let one = S::splat(1.0);
+    let v_abs = v_eff
+        .flush_recursive_state()
+        .abs()
+        .min(S::splat(G_PRE_V_ABS_MAX));
+    let e = v_abs.mul(v_abs).min(S::splat(G_PRE_E_MAX));
+    let de = e.mul_half(d_pre_c).min(S::splat(MAX_NONNEG_MOD_SCALE));
+    let num = S::broadcast_half(g0_c).fma_half(g_inf_c, de);
+    let inv_den = one.add(de).rcp_ge1_nr2();
+    let raw = num.mul(inv_den).clamp_half(lo, hi);
+    S::select_le(de, zero, S::broadcast_half(g0_c), raw).add(zero)
+}
+
+/// Chunk-hoisted `eval_se_bus_gain_stereo8` taking pre-clamped 4-lane `KernelVec4`
+/// registers (`0-ULP` bit-identical to [`eval_se_bus_gain_stereo8`]).
+#[inline(always)]
+#[must_use]
+pub(super) fn eval_se_bus_gain_hoisted_stereo8<S: StereoVec8>(
+    v_eff: S,
+    w_sq_c: S::Half,
+    d_bus_c: S::Half,
+) -> S {
+    let zero = S::zero();
+    let one = S::splat(1.0);
+    let v_abs = v_eff
+        .flush_recursive_state()
+        .abs()
+        .min(S::splat(SE_BUS_ABS_MAX));
+    let (p_bus_l, p_bus_r) = v_abs.mul_half(w_sq_c).horizontal_sum_lr();
+    let bus_term = S::splat_lr(p_bus_l, p_bus_r)
+        .mul_half(d_bus_c)
+        .min(S::splat(MAX_NONNEG_MOD_SCALE));
+    let raw = one.add(bus_term).rcp_ge1_nr2().clamp(zero, one);
+    S::select_le(bus_term, zero, one, raw).add(zero)
+}
+
+/// Chunk-hoisted `eval_bounded_glu_stereo8` taking pre-clamped 4-lane `glu_c` and
+/// `scale_out = out_c * (1 - lin_c)` (`0-ULP` bit-identical to [`eval_bounded_glu_stereo8`]).
+#[inline(always)]
+#[must_use]
+pub(super) fn eval_bounded_glu_hoisted_stereo8<S: StereoVec8>(
+    a_odd_wf: S,
+    a_even: S,
+    g_se: S,
+    glu_c: S::Half,
+    scale_out: S::Half,
+) -> S {
+    let bounded_odd = g_se.mul(a_odd_wf);
+    let glu_term = bounded_odd.mul(bounded_odd.rotate_left_1());
+    let inner = g_se.mul(a_even).fma_half(glu_c, glu_term);
+    inner.mul_half(scale_out).flush_recursive_state()
 }
 
 #[cfg(test)]

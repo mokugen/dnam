@@ -32,6 +32,7 @@ pub struct MasterCtrlSnapshotCold {
     pub lane_wf_delta: [f32; MAX_CORE_LANES_V4],
     pub quad_adaa_scale: [f32; MAX_CORE_QUADS_V4],
     pub quad_lru_bias: [f32; MAX_CORE_QUADS_V4],
+    pub g_edge_eff: [f32; 6],
 }
 
 impl Default for MasterCtrlSnapshotCold {
@@ -44,6 +45,7 @@ impl Default for MasterCtrlSnapshotCold {
             lane_wf_delta: [0.0; MAX_CORE_LANES_V4],
             quad_adaa_scale: [1.0; MAX_CORE_QUADS_V4],
             quad_lru_bias: [0.0; MAX_CORE_QUADS_V4],
+            g_edge_eff: [1.0; 6],
         }
     }
 }

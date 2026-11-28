@@ -79,6 +79,61 @@ pub trait StereoVec8: Copy + Clone + core::fmt::Debug + Send + Sync + 'static {
     /// Lane-wise fused multiply-subtract (`self - a * b`).
     fn fms(self, a: Self, b: Self) -> Self;
 
+    /// Lane-wise addition broadcasting `rhs` across both halves (`self + (rhs, rhs)`).
+    #[inline(always)]
+    fn add_half(self, rhs: Self::Half) -> Self {
+        let (l, r) = self.into_lr();
+        Self::from_lr(l.add(rhs), r.add(rhs))
+    }
+
+    /// Lane-wise subtraction broadcasting `rhs` across both halves (`self - (rhs, rhs)`).
+    #[inline(always)]
+    fn sub_half(self, rhs: Self::Half) -> Self {
+        let (l, r) = self.into_lr();
+        Self::from_lr(l.sub(rhs), r.sub(rhs))
+    }
+
+    /// Lane-wise multiplication broadcasting `rhs` across both halves (`self * (rhs, rhs)`).
+    #[inline(always)]
+    fn mul_half(self, rhs: Self::Half) -> Self {
+        let (l, r) = self.into_lr();
+        Self::from_lr(l.mul(rhs), r.mul(rhs))
+    }
+
+    /// Lane-wise fused multiply-add with a broadcast 4-lane multiplier (`self + broadcast(a) * b`).
+    #[inline(always)]
+    fn fma_half(self, a: Self::Half, b: Self) -> Self {
+        let (l, r) = self.into_lr();
+        let (bl, br) = b.into_lr();
+        Self::from_lr(l.fma(a, bl), r.fma(a, br))
+    }
+
+    /// Lane-wise fused multiply-subtract with a broadcast 4-lane multiplier (`self - broadcast(a) * b`).
+    #[inline(always)]
+    fn fms_half(self, a: Self::Half, b: Self) -> Self {
+        let (l, r) = self.into_lr();
+        let (bl, br) = b.into_lr();
+        Self::from_lr(l.fms(a, bl), r.fms(a, br))
+    }
+
+    /// Lane-wise clamp to broadcast `[lo, hi]` halves.
+    #[inline(always)]
+    fn clamp_half(self, lo: Self::Half, hi: Self::Half) -> Self {
+        let (l, r) = self.into_lr();
+        Self::from_lr(l.clamp(lo, hi), r.clamp(lo, hi))
+    }
+
+    /// Branchless select driven by 4-lane broadcast half condition: `if lhs <= rhs { if_true } else { if_false }`.
+    #[inline(always)]
+    fn select_le_half(lhs: Self::Half, rhs: Self::Half, if_true: Self, if_false: Self) -> Self {
+        let (tl, tr) = if_true.into_lr();
+        let (fl, fr) = if_false.into_lr();
+        Self::from_lr(
+            Self::Half::select_le(lhs, rhs, tl, fl),
+            Self::Half::select_le(lhs, rhs, tr, fr),
+        )
+    }
+
     /// Lane-wise maximum (`max(self, rhs)`).
     fn max(self, rhs: Self) -> Self;
 

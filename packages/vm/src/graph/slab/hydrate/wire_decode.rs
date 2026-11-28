@@ -6,7 +6,8 @@
 use core::mem::{align_of, size_of};
 
 use dnam_kernels::{
-    MAX_PARALRU_DUHEM_GAMMA_F32, MAX_PARALRU_R_F32, MAX_SVF_K_NL, algebraic_unit_rotor_f32,
+    MAX_OUT_GAIN, MAX_PARALRU_DUHEM_GAMMA_F32, MAX_PARALRU_R_F32, MAX_SVF_K_NL,
+    algebraic_unit_rotor_f32,
 };
 use zerocopy::byteorder::little_endian::{F32, U16};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
@@ -140,7 +141,7 @@ pub(super) fn fp16_sanitized(bits: u16) -> u16 {
     ))
 }
 
-/// Decodes one `240 B` [`CoreQuadWire`] into (`144 B` [`CoreQuadHot`], `48 B` [`CoreQuadExtCold`],
+/// Decodes one `240 B` [`CoreQuadWire`] into (`176 B` [`CoreQuadHot`], `64 B` [`CoreQuadExtCold`],
 /// `4`-bit rectifier sign mask from explicit `rect_sign_mask`).
 pub(super) fn decode_core_quad_wire(
     wire: &CoreQuadWire,
@@ -165,27 +166,38 @@ pub(super) fn decode_core_quad_wire(
             clamp_finite_fp16(wire.adaa_drive_fp16[l].get(), -32.0, 32.0, 0.0);
         quad.lru_bias_drive_fp16[l] =
             clamp_finite_fp16(wire.lru_bias_drive_fp16[l].get(), -16.0, 16.0, 0.0);
-        quad.in_mid_weight_fp16[l] =
-            clamp_finite_fp16(wire.in_mid_weight_fp16[l].get(), -16.0, 16.0, 0.0);
-        quad.tone_lp_fp16[l] = clamp_finite_fp16(wire.c_lp_fp16[l].get(), -16.0, 16.0, 0.0);
-        quad.tone_bp_fp16[l] = clamp_finite_fp16(wire.c_bp_fp16[l].get(), -16.0, 16.0, 0.0);
-        quad.tone_hp_fp16[l] = if is_block0 {
+        quad.c_lp_fp16[l] = clamp_finite_fp16(wire.c_lp_fp16[l].get(), -16.0, 16.0, 0.0);
+        quad.c_bp_fp16[l] = clamp_finite_fp16(wire.c_bp_fp16[l].get(), -16.0, 16.0, 0.0);
+        quad.c_kbp_fp16[l] = if is_block0 {
             clamp_finite_fp16(wire.c_kbp_fp16[l].get(), -16.0, 16.0, 0.0)
         } else {
             0
         };
-        quad.tone_ap_fp16[l] = 0;
-        quad.tone_dir_fp16[l] = clamp_finite_fp16(wire.c_u_fp16[l].get(), -16.0, 16.0, 0.0);
-        quad.sag_depth_fp16[l] =
-            clamp_finite_fp16(wire.se_d_bus_fp16[l].get(), 0.0, FP16_ABS_MAX, 0.0);
+        quad.c_u_fp16[l] = clamp_finite_fp16(wire.c_u_fp16[l].get(), -16.0, 16.0, 0.0);
+        quad.g0_fp16[l] = clamp_finite_fp16(wire.g0_fp16[l].get(), 0.0, 2.5, 1.0);
+        quad.g_inf_fp16[l] = clamp_finite_fp16(wire.g_inf_fp16[l].get(), 0.0, 2.5, 1.0);
         quad.wavefolder_mix_fp16[l] =
             clamp_finite_fp16(wire.wavefolder_mix_fp16[l].get(), 0.0, 1.0, 0.0);
-        ext.svf_k_nl_fp16[l] = if is_block0 {
+        quad.svf_k_nl_fp16[l] = if is_block0 {
             clamp_finite_fp16(wire.svf_k_nl_fp16[l].get(), 0.0, MAX_SVF_K_NL, 0.0)
         } else {
             0
         };
+        quad.d_pre_fp16[l] = clamp_finite_fp16(wire.d_pre_fp16[l].get(), 0.0, FP16_ABS_MAX, 0.0);
+        quad.lin_mix_fp16[l] = clamp_finite_fp16(wire.lin_mix_fp16[l].get(), 0.0, 1.0, 0.0);
+        quad.se_w_sq_fp16[l] =
+            clamp_finite_fp16(wire.se_w_sq_fp16[l].get(), 0.0, FP16_ABS_MAX, 0.0);
+        quad.se_d_bus_fp16[l] =
+            clamp_finite_fp16(wire.se_d_bus_fp16[l].get(), 0.0, FP16_ABS_MAX, 0.0);
 
+        ext.out_gain_fp16[l] = clamp_finite_fp16(
+            wire.out_gain_fp16[l].get(),
+            -MAX_OUT_GAIN,
+            MAX_OUT_GAIN,
+            0.0,
+        );
+        ext.in_mid_weight_fp16[l] =
+            clamp_finite_fp16(wire.in_mid_weight_fp16[l].get(), -16.0, 16.0, 0.0);
         ext.in_side_weight_fp16[l] =
             clamp_finite_fp16(wire.in_side_weight_fp16[l].get(), -16.0, 16.0, 0.0);
         ext.lru_stereo_link_fp16[l] =
@@ -199,7 +211,6 @@ pub(super) fn decode_core_quad_wire(
         ext.lru_signed_mix_fp16[l] =
             clamp_finite_fp16(wire.lru_signed_mix_fp16[l].get(), 0.0, 1.0, 0.0);
         ext.glu_mix_fp16[l] = clamp_finite_fp16(wire.glu_mix_fp16[l].get(), -4.0, 4.0, 0.0);
-        ext.lin_mix_fp16[l] = clamp_finite_fp16(wire.lin_mix_fp16[l].get(), 0.0, 1.0, 0.0);
     }
     (quad, ext, rect_bits)
 }
@@ -208,7 +219,8 @@ pub(super) fn decode_tile_wire(wire: &SonaInterBlockTilePairWire) -> SonaInterBl
     let mut t = SonaInterBlockTileHot::default();
     for s in 0..4 {
         for d in 0..4 {
-            t.w_odd_4x4[s][d] = clamp_finite_f32(wire.w_odd_4x4[s][d].get(), -8.0, 8.0, 0.0);
+            t.w_odd_4x4_fp16[s][d] =
+                f32_to_fp16(clamp_finite_f32(wire.w_odd_4x4[s][d].get(), -8.0, 8.0, 0.0));
             t.w_even_4x4_fp16[s][d] =
                 clamp_finite_fp16(wire.w_even_4x4_fp16[s][d].get(), -8.0, 8.0, 0.0);
             t.w_lru_4x4_fp16[s][d] =
@@ -352,6 +364,15 @@ fn copy_base_fir_and_kautz<B: GraphBackend>(view: &DnamBinView<'_>, slab: &mut S
     }
     cold.wire_kautz[0] = view.arena0.conv_kautz_lite[0];
     cold.wire_kautz[1] = view.arena0.conv_kautz_lite[1];
+    cold.wire_er_lite = view.arena0.conv_er_lite;
+    for (i, dst) in cold.conv_fir_morph_lite_fp16.iter_mut().enumerate() {
+        *dst = clamp_finite_fp16(
+            view.arena0.conv_fir_morph_lite_fp16[i].get(),
+            -16.0,
+            16.0,
+            0.0,
+        );
+    }
     if let Some(a1) = view.arena1 {
         for i in 0..FULL_DELTA_FIR_TAPS {
             base_fir_l[LITE_FIR_TAPS + i] =
@@ -360,6 +381,10 @@ fn copy_base_fir_and_kautz<B: GraphBackend>(view: &DnamBinView<'_>, slab: &mut S
                 clamp_finite_f32(a1.conv_fir_full.fir_r[i].get(), -16.0, 16.0, 0.0);
         }
         cold.wire_kautz[2] = a1.conv_kautz_full;
+        cold.wire_er_full = a1.conv_er_full;
+        for (i, dst) in cold.conv_fir_morph_full_fp16.iter_mut().enumerate() {
+            *dst = clamp_finite_fp16(a1.conv_fir_morph_full_fp16[i].get(), -16.0, 16.0, 0.0);
+        }
     }
     if let Some(a2) = view.arena2 {
         for i in 0..PRO_DELTA_FIR_TAPS {
@@ -568,19 +593,19 @@ mod tests {
         assert_eq!(fp16_to_f32(hq.wavefolder_mix_fp16[1]), 0.0);
         assert_eq!(fp16_to_f32(hq.wavefolder_mix_fp16[2]), 0.25);
         assert_eq!(fp16_to_f32(hq.wavefolder_mix_fp16[3]), 0.0);
-        assert_eq!(fp16_to_f32(h_ext.svf_k_nl_fp16[0]), 16.0);
-        assert_eq!(h_ext.svf_k_nl_fp16[1], 0);
-        assert_eq!(h_ext.svf_k_nl_fp16[2], 0);
-        assert_eq!(fp16_to_f32(hq.tone_hp_fp16[0]), 1.5);
-        let (lin_hq, lin_ext, _) = decode_core_quad_wire(&cw, false);
-        assert_eq!(lin_ext.svf_k_nl_fp16, [0; 4]);
-        assert_eq!(lin_hq.tone_hp_fp16[0], 0);
+        assert_eq!(fp16_to_f32(hq.svf_k_nl_fp16[0]), 16.0);
+        assert_eq!(hq.svf_k_nl_fp16[1], 0);
+        assert_eq!(hq.svf_k_nl_fp16[2], 0);
+        assert_eq!(fp16_to_f32(hq.c_kbp_fp16[0]), 1.5);
+        let (lin_hq, _lin_ext, _) = decode_core_quad_wire(&cw, false);
+        assert_eq!(lin_hq.svf_k_nl_fp16, [0; 4]);
+        assert_eq!(lin_hq.c_kbp_fp16[0], 0);
         assert_eq!(hq.svf_g[0], 0.25);
         assert_eq!(fp16_to_f32(hq.lru_kappa_fp16[0]), 1.0);
         assert_eq!(fp16_to_f32(hq.adaa_drive_fp16[0]), -12.5);
         assert_eq!(fp16_to_f32(hq.lru_bias_drive_fp16[0]), -16.0);
-        assert_eq!(fp16_to_f32(hq.sag_depth_fp16[0]), 6.0);
-        assert_eq!(fp16_to_f32(hq.in_mid_weight_fp16[0]), 16.0);
+        assert_eq!(fp16_to_f32(hq.se_d_bus_fp16[0]), 6.0);
+        assert_eq!(fp16_to_f32(h_ext.in_mid_weight_fp16[0]), 16.0);
         assert_eq!(fp16_to_f32(h_ext.in_side_weight_fp16[0]), -16.0);
         assert_eq!(fp16_to_f32(h_ext.lru_stereo_link_fp16[0]), 1.0);
         assert_eq!(fp16_to_f32(h_ext.lru_duhem_gamma_fp16[0]), 64.0);
@@ -591,7 +616,7 @@ mod tests {
         tw.w_odd_4x4[0][0] = F32::new(-12.0);
         tw.w_even_4x4_fp16[0][0] = U16::new(f32_to_fp16(12.0));
         let ht = decode_tile_wire(&tw);
-        assert_eq!(ht.w_odd_4x4[0][0], -8.0);
+        assert_eq!(fp16_to_f32(ht.w_odd_4x4_fp16[0][0]), -8.0);
         assert_eq!(fp16_to_f32(ht.w_even_4x4_fp16[0][0]), 8.0);
 
         let mut cold = SonaColdTail::<ScalarBackend>::empty();

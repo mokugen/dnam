@@ -16,6 +16,7 @@ path = "src/lib.rs"
 default = ["std"]
 std = ["alloc", "zerocopy/std"]
 alloc = ["zerocopy/alloc"]
+profile-stages = []
 
 [dependencies]
 dnam-kernels.workspace = true

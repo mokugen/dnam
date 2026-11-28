@@ -123,13 +123,36 @@ pub fn latch_quad_nonslew_targets(
         mu_freeze,
         slots.op_t_lfo_depth_scale,
     );
-    quad.lfo_depths_fp16 = lfo_raw.map(f32_to_fp16);
-    eff.lfo_depths_eff = quad.lfo_depths_fp16.map(fp16_to_f32);
-    let max_lfo_depth_eff = eff.lfo_depths_eff.into_iter().fold(0.0_f32, f32::max);
+    quad.lfo_depths_fp16 = [
+        f32_to_fp16(lfo_raw[0]),
+        f32_to_fp16(lfo_raw[1]),
+        f32_to_fp16(lfo_raw[2]),
+        f32_to_fp16(lfo_raw[3]),
+    ];
+    eff.lfo_depths_eff = [
+        fp16_to_f32(quad.lfo_depths_fp16[0]),
+        fp16_to_f32(quad.lfo_depths_fp16[1]),
+        fp16_to_f32(quad.lfo_depths_fp16[2]),
+        fp16_to_f32(quad.lfo_depths_fp16[3]),
+    ];
+    let max_lfo_depth_eff = eff.lfo_depths_eff[0]
+        .max(eff.lfo_depths_eff[1])
+        .max(eff.lfo_depths_eff[2])
+        .max(eff.lfo_depths_eff[3]);
 
     let inj_raw = eval_transport_input_gains(&meta.base_input_gains, slots.op_t_input_gain_mod);
-    quad.input_gains_fp16 = inj_raw.map(f32_to_fp16);
-    eff.input_gains_eff = quad.input_gains_fp16.map(fp16_to_f32);
+    quad.input_gains_fp16 = [
+        f32_to_fp16(inj_raw[0]),
+        f32_to_fp16(inj_raw[1]),
+        f32_to_fp16(inj_raw[2]),
+        f32_to_fp16(inj_raw[3]),
+    ];
+    eff.input_gains_eff = [
+        fp16_to_f32(quad.input_gains_fp16[0]),
+        fp16_to_f32(quad.input_gains_fp16[1]),
+        fp16_to_f32(quad.input_gains_fp16[2]),
+        fp16_to_f32(quad.input_gains_fp16[3]),
+    ];
 
     eff.allpass_g_eff =
         eval_transport_allpass_gains(&meta.base_allpass_g, mu_freeze, slots.op_t_allpass_g_delta);

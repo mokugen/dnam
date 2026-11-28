@@ -6,10 +6,14 @@
 use core::fmt;
 use core::mem::offset_of;
 
-use dnam_kernels::{HilbertH1RemapHistory, OpNPreHoisted, SonaBlockStateStereo8};
+use dnam_kernels::{
+    ER_SPARSE_RING_CAP, HilbertH1RemapHistory, OpNPreV4Hoisted, SonaBlockStateStereo8, T1PlusParams,
+};
 use zerocopy::FromZeros;
 
-use crate::bin::{CrossbarWire, KautzSoaBlockWire, OpNPreBaseWire, TransportQuadWire};
+use crate::bin::{
+    CrossbarWire, ErSparseBank8Wire, KautzSoaBlockWire, OpNPreBaseWire, TransportQuadWire,
+};
 use crate::control::{ControlBus, ControlBusBacking};
 use crate::graph::GraphBackend;
 use crate::graph::convolver::high_sr::ConvolverHighSrFirExt;
@@ -39,10 +43,10 @@ const CUM_PRO_OFFSET: usize = CUM_FULL_OFFSET + SONA_FULL_HOT_DELTA_BYTES;
 const CUM_ULTRA_OFFSET: usize = CUM_PRO_OFFSET + SONA_PRO_HOT_DELTA_BYTES;
 const CUM_COLD_OFFSET: usize = CUM_ULTRA_OFFSET + SONA_ULTRA_HOT_DELTA_BYTES;
 
-const _: () = assert!(CUM_FULL_OFFSET == 4_544);
-const _: () = assert!(CUM_PRO_OFFSET == 7_040);
-const _: () = assert!(CUM_ULTRA_OFFSET == 10_752);
-const _: () = assert!(CUM_COLD_OFFSET == 14_336);
+const _: () = assert!(CUM_FULL_OFFSET == 4_608);
+const _: () = assert!(CUM_PRO_OFFSET == 6_976);
+const _: () = assert!(CUM_ULTRA_OFFSET == 10_240);
+const _: () = assert!(CUM_COLD_OFFSET == 13_376);
 
 /// Per-tier crossbar replacement weights cached in cold storage for seamless `switch_tier`.
 #[derive(Clone, Copy, Debug)]
@@ -91,6 +95,8 @@ pub struct SonaColdTail<'a, B: GraphBackend> {
     pub transport_schroeder: [PartitionedSchroederBank<'a>; TRANSPORT_MAX_QUADS],
     pub master_os: CoreOversamplerMasterCold,
     pub wire_crossbar: CrossbarWire,
+    pub wire_er_lite: ErSparseBank8Wire,
+    pub wire_er_full: ErSparseBank8Wire,
     pub wire_kautz: [KautzSoaBlockWire; MAX_KAUTZ_BANKS],
     pub wire_transport_quads: [TransportQuadWire; TRANSPORT_MAX_QUADS],
     pub base_core_quads: [CoreQuadHot; MAX_CORE_QUADS],
@@ -122,7 +128,15 @@ pub struct SonaColdTail<'a, B: GraphBackend> {
     pub lane_wf_delta: [f32; MAX_TOTAL_SONA_LANES],
     pub quad_adaa_scale: [f32; MAX_CORE_QUADS],
     pub quad_lru_bias: [f32; MAX_CORE_QUADS],
-    pub op_n_pre_hoisted: OpNPreHoisted,
+    pub op_n_pre_hoisted: OpNPreV4Hoisted,
+    pub t1_plus_params: T1PlusParams,
+    pub g_edge_eff: [f32; 6],
+    pub sense_svf_g_oct: [f32; 4],
+    pub conv_fir_morph_lite_fp16: [u16; 24],
+    pub conv_fir_morph_full_fp16: [u16; 24],
+    pub conv_ring_l: [f32; ER_SPARSE_RING_CAP],
+    pub conv_ring_r: [f32; ER_SPARSE_RING_CAP],
+    pub conv_ring_pos: usize,
     pub rem_hist: HilbertH1RemapHistory,
     pub xfade_rem: u16,
     pub xfade_prev_out: [f32; 2],
@@ -141,6 +155,7 @@ pub struct SonaColdTail<'a, B: GraphBackend> {
     pub dc_blocker_pole_5hz: f32,
     pub active_kautz_blocks: usize,
     pub active_transport_quads: usize,
+    pub core_cache: super::CoreDecodedCache<B>,
 }
 
 impl<B: GraphBackend> SonaColdTail<'_, B> {
@@ -168,6 +183,8 @@ impl<B: GraphBackend> SonaColdTail<'_, B> {
             ],
             master_os: CoreOversamplerMasterCold::new(),
             wire_crossbar: CrossbarWire::new_zeroed(),
+            wire_er_lite: ErSparseBank8Wire::new_zeroed(),
+            wire_er_full: ErSparseBank8Wire::new_zeroed(),
             wire_kautz: [KautzSoaBlockWire::new_zeroed(); MAX_KAUTZ_BANKS],
             wire_transport_quads: [TransportQuadWire::new_zeroed(); TRANSPORT_MAX_QUADS],
             base_core_quads: [CoreQuadHot::default(); MAX_CORE_QUADS],
@@ -199,7 +216,15 @@ impl<B: GraphBackend> SonaColdTail<'_, B> {
             lane_wf_delta: [0.0; MAX_TOTAL_SONA_LANES],
             quad_adaa_scale: [1.0; MAX_CORE_QUADS],
             quad_lru_bias: [0.0; MAX_CORE_QUADS],
-            op_n_pre_hoisted: OpNPreHoisted::bypass(),
+            op_n_pre_hoisted: OpNPreV4Hoisted::bypass(),
+            t1_plus_params: T1PlusParams::new_96k_default(),
+            g_edge_eff: [1.0; 6],
+            sense_svf_g_oct: [0.0; 4],
+            conv_fir_morph_lite_fp16: [0; 24],
+            conv_fir_morph_full_fp16: [0; 24],
+            conv_ring_l: [0.0; ER_SPARSE_RING_CAP],
+            conv_ring_r: [0.0; ER_SPARSE_RING_CAP],
+            conv_ring_pos: 0,
             rem_hist: HilbertH1RemapHistory::default(),
             xfade_rem: 0,
             xfade_prev_out: [0.0; 2],
@@ -218,6 +243,7 @@ impl<B: GraphBackend> SonaColdTail<'_, B> {
             dc_blocker_pole_5hz: crate::math::TANK_DC_BLOCKER_48K_F32,
             active_kautz_blocks: 2,
             active_transport_quads: 1,
+            core_cache: super::CoreDecodedCache::empty(),
         }
     }
 
@@ -233,6 +259,7 @@ impl<B: GraphBackend> SonaColdTail<'_, B> {
             lane_wf_delta: self.lane_wf_delta,
             quad_adaa_scale: self.quad_adaa_scale,
             quad_lru_bias: self.quad_lru_bias,
+            g_edge_eff: self.g_edge_eff,
         }
     }
 
@@ -244,6 +271,8 @@ impl<B: GraphBackend> SonaColdTail<'_, B> {
         self.transport_quad_eff = [QuadEffectiveTargets::default(); TRANSPORT_MAX_QUADS];
         self.master_os.reset();
         self.wire_crossbar = CrossbarWire::new_zeroed();
+        self.wire_er_lite = ErSparseBank8Wire::new_zeroed();
+        self.wire_er_full = ErSparseBank8Wire::new_zeroed();
         self.wire_kautz = [KautzSoaBlockWire::new_zeroed(); MAX_KAUTZ_BANKS];
         self.wire_transport_quads = [TransportQuadWire::new_zeroed(); TRANSPORT_MAX_QUADS];
         self.base_core_quads = [CoreQuadHot::default(); MAX_CORE_QUADS];
@@ -275,7 +304,15 @@ impl<B: GraphBackend> SonaColdTail<'_, B> {
         self.lane_wf_delta = [0.0; MAX_TOTAL_SONA_LANES];
         self.quad_adaa_scale = [1.0; MAX_CORE_QUADS];
         self.quad_lru_bias = [0.0; MAX_CORE_QUADS];
-        self.op_n_pre_hoisted = OpNPreHoisted::bypass();
+        self.op_n_pre_hoisted = OpNPreV4Hoisted::bypass();
+        self.t1_plus_params = T1PlusParams::new_96k_default();
+        self.g_edge_eff = [1.0; 6];
+        self.sense_svf_g_oct = [0.0; 4];
+        self.conv_fir_morph_lite_fp16 = [0; 24];
+        self.conv_fir_morph_full_fp16 = [0; 24];
+        self.conv_ring_l.fill(0.0);
+        self.conv_ring_r.fill(0.0);
+        self.conv_ring_pos = 0;
         self.rem_hist = HilbertH1RemapHistory::default();
         self.xfade_rem = 0;
         self.xfade_prev_out = [0.0; 2];
@@ -294,6 +331,7 @@ impl<B: GraphBackend> SonaColdTail<'_, B> {
         self.dc_blocker_pole_5hz = crate::math::TANK_DC_BLOCKER_48K_F32;
         self.active_kautz_blocks = 2;
         self.active_transport_quads = 1;
+        self.core_cache.invalidate();
     }
 }
 
@@ -422,6 +460,16 @@ impl<'a, B: GraphBackend> SonaHotSlab<'a, B> {
             4..=5 => &mut self.full_delta.core_states_full[q - 4],
             6..=7 => &mut self.pro_delta.core_states_pro[q - 6],
             _ => &mut self.ultra_delta.core_states_ultra[q - 8],
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn block0_phs_state_mut(&mut self, q: usize) -> Option<&mut [B::Stereo8; 2]> {
+        match q {
+            0 => Some(&mut self.lite.core_block0_phs_lite),
+            4 => Some(&mut self.full_delta.core_block0_phs_full),
+            8 => Some(&mut self.ultra_delta.core_block0_phs_ultra),
+            _ => None,
         }
     }
 
@@ -598,23 +646,23 @@ mod tests {
         assert_eq!(slab.lite.tier, Tier::Lite);
         assert_eq!(
             SonaHotSlab::<ScalarBackend>::active_hot_bytes(Tier::Lite, false),
-            4_544
+            4_608
         );
         assert_eq!(
             SonaHotSlab::<ScalarBackend>::active_hot_bytes(Tier::Lite, true),
-            4_544
+            4_608
         );
         assert_eq!(
             SonaHotSlab::<ScalarBackend>::active_hot_bytes(Tier::Full, true),
-            7_040
+            6_976
         );
         assert_eq!(
             SonaHotSlab::<ScalarBackend>::active_hot_bytes(Tier::Pro, true),
-            10_752
+            10_240
         );
         assert_eq!(
             SonaHotSlab::<ScalarBackend>::active_hot_bytes(Tier::Ultra, true),
-            14_336
+            13_376
         );
     }
 }

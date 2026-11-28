@@ -6,7 +6,7 @@
 //! and `spirv-unknown-naga-wgsl`-clean.
 
 use crate::simd::{
-    DC_BLOCKER_5HZ_48K_F32, GpuVec4, KernelVec4, MAX_PARALRU_R_F32, canonicalize_zero_f32_bits,
+    DC_BLOCKER_5HZ_48K_F32, IEEE754_F32_RSQRT_SEED, MAX_PARALRU_R_F32, canonicalize_zero_f32_bits,
     const_abs_f32, const_dc_blocker_pole_bits, flush_subnormal_f32_bits, scrub_and_flush_f32_bits,
 };
 
@@ -40,9 +40,19 @@ fn clamp_nan_to(x: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
 }
 
 #[inline(always)]
+fn rsqrt_pos_nr3_f32(x: f32) -> f32 {
+    let d_safe = x.max(1.0e-12);
+    let half_d = d_safe * 0.5;
+    let mut y = f32::from_bits(IEEE754_F32_RSQRT_SEED.wrapping_sub(d_safe.to_bits() >> 1));
+    y *= 1.5 - half_d * (y * y);
+    y *= 1.5 - half_d * (y * y);
+    y * (1.5 - half_d * (y * y))
+}
+
+#[inline(always)]
 fn cancellation_free_half_angle_nr3(re: f32, im: f32) -> (f32, f32) {
     let h = (0.5 * (1.0 + const_abs_f32(re))).max(T1_PLUS_HALF_ANGLE_EPS);
-    let rho_half = GpuVec4::splat(h).rsqrt_pos_nr3().to_array()[0];
+    let rho_half = rsqrt_pos_nr3_f32(h);
     let v_maj = (h * rho_half).clamp(0.0, 1.0);
     let v_min = (const_abs_f32(im) * (0.5 * rho_half)).clamp(0.0, 1.0);
     let (c, abs_s) = if re >= 0.0 {
@@ -107,6 +117,22 @@ impl T1PlusParams {
             beta_oc2: 0.0,
             stereo_mix: 1.0,
             sub_band_mix: 0.0,
+        }
+    }
+
+    /// Returns a finite, domain-clamped copy of [`T1PlusParams`] suitable for hoisting outside
+    /// oversampled `T1+` loops (`0-ULP` identical to per-sample clamping in [`T1PlusKernel::step_stereo`]).
+    #[inline(always)]
+    #[must_use]
+    pub fn clamped(&self) -> Self {
+        Self {
+            pole_trk: clamp_nan_to(self.pole_trk, 0.0, MAX_PARALRU_R_F32, 0.0),
+            pole_env_dc: clamp_nan_to(self.pole_env_dc, 0.0, MAX_PARALRU_R_F32, 0.0),
+            pole_sub: clamp_nan_to(self.pole_sub, 0.0, MAX_PARALRU_R_F32, 0.0),
+            alpha_oct: clamp_nan_to(self.alpha_oct, -16.0, 16.0, 0.0),
+            beta_oc2: clamp_nan_to(self.beta_oc2, -16.0, 16.0, 0.0),
+            stereo_mix: clamp_nan_to(self.stereo_mix, -16.0, 16.0, 0.0),
+            sub_band_mix: clamp_nan_to(self.sub_band_mix, -16.0, 16.0, 0.0),
         }
     }
 }
@@ -189,18 +215,33 @@ impl T1PlusKernel {
         q_r: f32,
         params: &T1PlusParams,
     ) -> [f32; 8] {
+        let clamped = params.clamped();
+        self.step_stereo_preclamped(i_l, q_l, i_r, q_r, &clamped)
+    }
+
+    /// Executes one frame using pre-clamped [`T1PlusParams`] (`0-ULP` identical to
+    /// [`Self::step_stereo`], hoisting parameter clamping outside oversampled inner loops).
+    #[inline(always)]
+    pub fn step_stereo_preclamped(
+        &mut self,
+        i_l: f32,
+        q_l: f32,
+        i_r: f32,
+        q_r: f32,
+        params: &T1PlusParams,
+    ) -> [f32; 8] {
         let il = scrub_and_flush_f32_bits(i_l);
         let ql = scrub_and_flush_f32_bits(q_l);
         let ir = scrub_and_flush_f32_bits(i_r);
         let qr = scrub_and_flush_f32_bits(q_r);
 
-        let p_trk = clamp_nan_to(params.pole_trk, 0.0, MAX_PARALRU_R_F32, 0.0);
-        let p_env = clamp_nan_to(params.pole_env_dc, 0.0, MAX_PARALRU_R_F32, 0.0);
-        let p_sub = clamp_nan_to(params.pole_sub, 0.0, MAX_PARALRU_R_F32, 0.0);
-        let alpha_oct = clamp_nan_to(params.alpha_oct, -16.0, 16.0, 0.0);
-        let beta_oc2 = clamp_nan_to(params.beta_oc2, -16.0, 16.0, 0.0);
-        let stereo_mix = clamp_nan_to(params.stereo_mix, -16.0, 16.0, 0.0);
-        let sub_band_mix = clamp_nan_to(params.sub_band_mix, -16.0, 16.0, 0.0);
+        let p_trk = params.pole_trk;
+        let p_env = params.pole_env_dc;
+        let p_sub = params.pole_sub;
+        let alpha_oct = params.alpha_oct;
+        let beta_oc2 = params.beta_oc2;
+        let stereo_mix = params.stereo_mix;
+        let sub_band_mix = params.sub_band_mix;
 
         let i_mid = 0.5 * (il + ir);
         let q_mid = 0.5 * (ql + qr);
@@ -242,7 +283,7 @@ impl T1PlusKernel {
             ];
         }
 
-        let inv_r = GpuVec4::splat(r2).rsqrt_pos_nr3().to_array()[0];
+        let inv_r = rsqrt_pos_nr3_f32(r2);
         let u_re = (self.trk_lpf_i * inv_r).clamp(-1.0, 1.0);
         let u_im = (self.trk_lpf_q * inv_r).clamp(-1.0, 1.0);
         let env_gate = flush_subnormal_f32_bits(r2 * inv_r);
@@ -506,6 +547,7 @@ mod tests {
         }
     }
 
+    /// verify[dsp.op-m.tracker.t1-plus]
     #[test]
     fn test_t1_plus_layout_doubler_octavia_soft_square_and_mono_idle() {
         assert_eq!(core::mem::size_of::<T1PlusKernel>(), 56);
@@ -570,6 +612,7 @@ mod tests {
         assert!(ext.iter().all(|v| v.is_finite()));
     }
 
+    /// verify[dsp.op-m.tracker.t1-plus]
     #[test]
     fn test_t1_plus_bptt_gradients_match_f64_central_fd() {
         let il = [0.6_f64, 0.5, 0.4, 0.7];

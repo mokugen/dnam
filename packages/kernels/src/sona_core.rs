@@ -13,13 +13,20 @@ pub mod poly_adaa;
 pub mod tpt_svf;
 
 pub use core_quad::{
-    CoreQuadParamsStereo4, CoreQuadV4Block0StateStereo8, CoreQuadV4OutputStereo8,
+    CoreQuadParamsStereo4, CoreQuadV4BackHoistedStereo8, CoreQuadV4Block0StateStereo8,
+    CoreQuadV4ChunkHoistedStereo8, CoreQuadV4FrontHoistedStereo8,
+    CoreQuadV4LinearBypassHoistedStereo8, CoreQuadV4MasterOutStereo8, CoreQuadV4OutputStereo8,
     CoreQuadV4ParamsStereo4, G_PRE_E_MAX, MAX_ADAA_DRIVE, MAX_E_TILDE_ABS, MAX_G_PRE_GAIN,
     MAX_GLU_MIX, MAX_LRU_BIAS_DRIVE, MAX_OUT_GAIN, MIN_SAG_GAIN, SE_BUS_ABS_MAX,
     couple_ms_input_stereo8, eval_bounded_glu_stereo8, eval_g_pre_stereo8, eval_g_pre_vec4,
     eval_se_bus_gain_stereo8, eval_se_bus_gain_vec4, rect_sign_from_mask,
-    step_core_quad_phs_stereo8, step_core_quad_stereo8, step_core_quad_v4_phs_stereo8,
-    step_core_quad_v4_stereo8,
+    step_core_quad_phs_stereo8, step_core_quad_stereo8, step_core_quad_v4_back_hoisted_stereo8,
+    step_core_quad_v4_back_master_hoisted_stereo8, step_core_quad_v4_front_hoisted_stereo8,
+    step_core_quad_v4_hoisted_stereo8, step_core_quad_v4_lin_bypass_hoisted_stereo8,
+    step_core_quad_v4_master_hoisted_stereo8, step_core_quad_v4_master_stereo8,
+    step_core_quad_v4_phs_front_hoisted_stereo8, step_core_quad_v4_phs_hoisted_stereo8,
+    step_core_quad_v4_phs_lin_bypass_hoisted_stereo8, step_core_quad_v4_phs_master_hoisted_stereo8,
+    step_core_quad_v4_phs_master_stereo8, step_core_quad_v4_phs_stereo8, step_core_quad_v4_stereo8,
 };
 pub use op_n_pre::{
     OP_N_PRE_BETA_BYPASS_EPS, OP_N_PRE_FULL_PASS_THRESH, OP_N_PRE_INV_TAU_F32, OP_N_PRE_MAX_BETA_Q,
@@ -61,13 +68,15 @@ pub use paralru::{
     step_paralru_vec4,
 };
 pub use poly_adaa::{
-    AlgAdaa1BackwardOut, MAX_ADAA_ENDPOINT, MAX_ALG_R, QuadratureHysteresis2D, TINY_CROSSING_EPS,
-    eval_alg_adaa1_backward_f32, eval_alg_adaa1_f32, eval_alg_adaa1_stereo8, eval_alg_adaa1_vec4,
+    AlgAdaa1BackwardOut, AlgAdaa1EndpointStereo8, MAX_ADAA_ENDPOINT, MAX_ALG_R,
+    QuadratureHysteresis2D, TINY_CROSSING_EPS, eval_alg_adaa1_backward_f32, eval_alg_adaa1_f32,
+    eval_alg_adaa1_stereo8, eval_alg_adaa1_vec4, eval_alg_adaa1_with_wavefolder_cached_stereo8,
     eval_alg_adaa1_with_wavefolder_stereo8, eval_alg_adaa1_with_wavefolder_vec4,
     eval_c2_wavefolder_adaa_stereo8, eval_c2_wavefolder_adaa_vec4, eval_poly_adaa1_odd_even_vec4,
     eval_poly_adaa1_quad_batched, eval_poly_adaa1_stereo8, eval_poly_adaa1_with_wavefolder_stereo8,
-    eval_poly_adaa1_with_wavefolder_vec4, scrub_clamped_alg_endpoint_f32,
-    scrub_clamped_alg_endpoint_stereo8, scrub_clamped_alg_endpoint_vec4,
+    eval_poly_adaa1_with_wavefolder_vec4, prepare_alg_adaa1_endpoint_stereo8,
+    scrub_clamped_alg_endpoint_f32, scrub_clamped_alg_endpoint_stereo8,
+    scrub_clamped_alg_endpoint_vec4,
 };
 pub use tpt_svf::{
     MAX_SVF_K_NL, MIN_TPT_G, PhsPredCorrAdjointTerms, PhsPredCorrPassBCoeffs,

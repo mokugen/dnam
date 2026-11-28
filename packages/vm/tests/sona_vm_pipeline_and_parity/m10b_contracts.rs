@@ -177,7 +177,12 @@ fn test_m10b_sensory_quad_vca_slot30_and_control_bus_envelope_loop() {
     a0_vca.crossbar.sense_in_r_fp16 = fp16_arr([1.0; 4]);
     a0_vca.crossbar.sense_tone_lp_fp16 = fp16_arr([1.0; 4]);
     a0_vca.crossbar.sense_tone_bp_fp16 = fp16_arr([0.5; 4]);
-    a0_vca.crossbar.sense_vca_w_fp16 = fp16_arr([-0.6, -0.5, -0.4, -0.3]);
+    a0_vca.crossbar.sense_vca_theta_lin = F32::new(0.0);
+    a0_vca.crossbar.sense_vca_c_knee = F32::new(0.01);
+    a0_vca.crossbar.sense_vca_s_slope_fp16 = fp16_val(1.5);
+    a0_vca.crossbar.sense_vca_l_scale_fp16 = fp16_val(-2.0);
+    a0_vca.crossbar.sense_peak_rms_mix_fp16 = fp16_val(0.5);
+    a0_vca.crossbar.sense_vca_w_fp16 = fp16_arr([1.2, 1.0, 0.8, 0.6]);
     a0_vca.control_bus_lite.w_ctrl[0][12] = F32::new(-0.35);
 
     // Route envelope via SensoryQuad VCA weights (CEXT retired in v4; GRA adds slot 30 in C3.3).
@@ -736,26 +741,26 @@ fn test_m10b_op_t_sigma_sat_freeze_mix_dry_mix_and_immediate_write_lock() {
 fn test_m10b_tier_switching_monotonicity_and_bounded_rt_invariants() {
     assert_eq!(
         SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(Tier::Lite, false),
-        4_544
+        4_608
     );
     assert_eq!(
         SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(Tier::Full, true),
-        7_040
+        6_976
     );
     assert_eq!(
         SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(Tier::Pro, true),
-        10_752
+        10_240
     );
     assert_eq!(
         SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(Tier::Ultra, true),
-        14_336
+        13_376
     );
     assert_eq!(
         SONA_LITE_HOT_BYTES
             + SONA_FULL_HOT_DELTA_BYTES
             + SONA_PRO_HOT_DELTA_BYTES
             + SONA_ULTRA_HOT_DELTA_BYTES,
-        14_336
+        13_376
     );
 
     let ultra = build_full_pipeline_ultra_fixture();

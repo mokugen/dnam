@@ -9,6 +9,7 @@ mod sona_vm_pipeline_and_parity {
     pub(crate) mod m10b_contracts;
     pub(crate) mod m16_contracts;
     pub(crate) mod m9_contracts;
+    pub(crate) mod v4_contracts;
 }
 
 use dnam_kernels::{CORE_OS_LIVE_LATENCY_1X, CORE_OS_MASTER_4X_LATENCY_1X};
@@ -408,22 +409,18 @@ fn test_multi_rate_zoh_cases_abcd_os2x_bypass_retime_and_4x_pdc() {
     let rate_cases = [
         (44_100.0_f32, ConvolverHighSrMode::CaseB, true),
         (48_000.0_f32, ConvolverHighSrMode::Native48k, true),
-        (88_200.0_f32, ConvolverHighSrMode::CaseD, true),
+        (88_200.0_f32, ConvolverHighSrMode::HighSrKaiser, true),
+        (96_000.0_f32, ConvolverHighSrMode::HighSrKaiser, true),
+        (176_400.0_f32, ConvolverHighSrMode::HighSrKaiser, true),
+        (192_000.0_f32, ConvolverHighSrMode::HighSrKaiser, true),
         (
-            96_000.0_f32,
-            ConvolverHighSrMode::CaseA { stride_q: 2 },
-            true,
+            220_500.0_f32,
+            ConvolverHighSrMode::CatmullRomFallback,
+            false,
         ),
-        (176_400.0_f32, ConvolverHighSrMode::CaseD, true),
-        (
-            192_000.0_f32,
-            ConvolverHighSrMode::CaseA { stride_q: 4 },
-            true,
-        ),
-        (220_500.0_f32, ConvolverHighSrMode::CaseD, false),
         (
             384_000.0_f32,
-            ConvolverHighSrMode::CaseA { stride_q: 8 },
+            ConvolverHighSrMode::CatmullRomFallback,
             false,
         ),
     ];

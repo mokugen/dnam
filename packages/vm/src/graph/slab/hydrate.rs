@@ -155,8 +155,8 @@ fn prepare_common_cold_in_place<B: GraphBackend>(
 ) -> Result<(), VmError> {
     let is_master = matches!(zoh.render_mode, RenderMode::Master);
     let active_taps = active_tier.early_fir_taps();
-    let (ai, aq) = interpolate_hilbert_h1_alphas_f64(zoh.f_s_vm);
-    let (dc_pole, _) = compute_t1_dc_blocker_coeffs_clamped(zoh.f_s_vm);
+    let (ai, aq) = interpolate_hilbert_h1_alphas_f64(zoh.f_s_core);
+    let (dc_pole, _) = compute_t1_dc_blocker_coeffs_clamped(zoh.f_s_core);
     let ro_pole_48k = clamp_finite_f32(
         view.runtime_meta.ro_pole_48k.get(),
         0.0,
@@ -200,6 +200,13 @@ fn prepare_common_cold_in_place<B: GraphBackend>(
     cold.sensory_cold = sensory_cold;
     cold.master_os = CoreOversamplerMasterCold::new();
     slab.sensory_params = SensoryParamsHot::from_cold(&sensory_cold);
+    slab.lite.sensory_vca_theta_lin = sensory_cold.vca_params.theta_lin;
+    slab.lite.sensory_vca_c_knee = sensory_cold.vca_params.c_knee;
+    slab.lite.sensory_vca_l_scale_fp16 = f32_to_fp16(sensory_cold.vca_params.l_scale);
+    slab.lite.sensory_vca_s_slope_fp16 = f32_to_fp16(sensory_cold.vca_params.slope);
+    slab.lite.sensory_vca_b_makeup_eff_fp16 = f32_to_fp16(sensory_cold.vca_params.b_makeup);
+    slab.lite.sensory_peak_rms_mix_fp16 = f32_to_fp16(sensory_cold.peak_rms_mix);
+    slab.lite.g_edge_eff_fp16 = [f32_to_fp16(1.0); 6];
     setup_phasor_increments(slab, zoh);
     Ok(())
 }

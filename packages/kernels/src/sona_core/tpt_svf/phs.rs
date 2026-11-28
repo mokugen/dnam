@@ -305,6 +305,58 @@ pub fn step_tpt_svf_pred_corr_phs_folded_stereo8<S: StereoVec8>(
     (tone.eval_stereo8(v2, v1, k_eff, u_safe), v1)
 }
 
+/// Chunk-hoisted coefficients for Block `0` 1-step Predictor-Corrector Passive `PHS` `TPT-SVF`
+/// (`ref[dsp.op-n.core.tpt-tone-basis]`).
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct TptSvfPhsHoistedCoeffs<V: KernelVec4> {
+    pub g_safe: V,
+    pub k_safe: V,
+    pub k_nl_safe: V,
+    pub lin: super::TptSvfMatrixCoeffs<V>,
+}
+
+/// Chunk-hoisted Block `0` 1-step Predictor-Corrector Passive `PHS` `TPT-SVF` step reusing
+/// precomputed Pass A linear `(a1_a, a2_a, a3_a)` and pre-broadcasted `StereoVec8` registers
+/// (`0-ULP` bit-identical to [`step_tpt_svf_pred_corr_phs_folded_stereo8`]).
+#[inline(always)]
+pub(crate) fn step_tpt_svf_pred_corr_phs_folded_hoisted_stereo8<S: StereoVec8>(
+    u: S,
+    state: &mut TptSvfPhsPredCorrState<S>,
+    phs: &TptSvfPhsHoistedCoeffs<S::Half>,
+    tone: &SonaToneFoldedBlock0<S::Half>,
+) -> (S, S) {
+    let u_safe = u.flush_recursive_state();
+    let s1_a = state.s1_lin;
+    let s2_a = state.s2_lin;
+    let v3_a = u_safe.sub(s2_a);
+    let v1_lin = s1_a.mul_half(phs.lin.a1).fma_half(phs.lin.a2, v3_a);
+    let v2_a = s2_a.fma_half(phs.lin.a2, s1_a).fma_half(phs.lin.a3, v3_a);
+    state.s1_lin = v1_lin.add(v1_lin).sub(s1_a).flush_recursive_state();
+    state.s2_lin = v2_a.add(v2_a).sub(s2_a).flush_recursive_state();
+
+    let e = v1_lin.mul(v1_lin).min(S::splat(SVF_PHS_E_MAX));
+    let k_eff = S::broadcast_half(phs.k_safe).fma_half(phs.k_nl_safe, e);
+    let denom = S::splat(1.0).fma_half(phs.g_safe, k_eff.add_half(phs.g_safe));
+    let a1 = denom.rcp_ge1_nr2();
+    let a2 = a1.mul_half(phs.g_safe);
+    let a3 = a2.mul_half(phs.g_safe);
+
+    let s1_b = state.s1;
+    let s2_b = state.s2;
+    let v3_b = u_safe.sub(s2_b);
+    let v1 = a1.mul(s1_b).fma(a2, v3_b);
+    let v2 = s2_b.fma(a2, s1_b).fma(a3, v3_b);
+    state.s1 = v1.add(v1).sub(s1_b).flush_recursive_state();
+    state.s2 = v2.add(v2).sub(s2_b).flush_recursive_state();
+    let eff_bp = S::broadcast_half(tone.c_bp).fma_half(tone.c_kbp, k_eff);
+    (
+        v2.mul_half(tone.c_lp)
+            .fma(v1, eff_bp)
+            .fma_half(tone.c_u, u_safe),
+        v1,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{TptSvfCoeffs4, step_tpt_svf_stereo8, step_tpt_svf_vec4};

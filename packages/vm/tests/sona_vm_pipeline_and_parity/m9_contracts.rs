@@ -118,7 +118,7 @@ fn test_retime_384k_and_failure_atomic_offline_bounce_192k() {
     owned_vm.retime_sample_rate(384_000.0).unwrap();
     assert_eq!(
         owned_vm.slab().cold().convolver_fir_ext.mode(),
-        ConvolverHighSrMode::CaseA { stride_q: 8 }
+        ConvolverHighSrMode::CatmullRomFallback
     );
     assert!(!owned_vm.telemetry().os2x_active);
     owned_vm
@@ -126,7 +126,7 @@ fn test_retime_384k_and_failure_atomic_offline_bounce_192k() {
         .unwrap();
     assert_finite_non_silent(&ol, &or, "SonaVm retime 384k");
 
-    // 192 kHz Master oversampling activates 2x core (384 kHz) with PDC = 31 and CaseA stride_q = 4.
+    // 192 kHz Master oversampling activates 2x core (384 kHz) with PDC = 31 and HighSrKaiser.
     let mut vm_192 =
         SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&ultra, Tier::Ultra, 192_000.0).unwrap();
     vm_192.set_offline_bounce(true).unwrap();
@@ -134,7 +134,7 @@ fn test_retime_384k_and_failure_atomic_offline_bounce_192k() {
     assert_eq!(vm_192.get_latency_samples(), 31);
     assert_eq!(
         vm_192.slab().cold().convolver_fir_ext.mode(),
-        ConvolverHighSrMode::CaseA { stride_q: 4 }
+        ConvolverHighSrMode::HighSrKaiser
     );
     vm_192
         .process_block(&in_l, &in_r, &mut ol, &mut or)
@@ -161,7 +161,7 @@ fn test_retime_384k_and_failure_atomic_offline_bounce_192k() {
     assert_eq!(vm_fail.get_latency_samples(), 7);
     assert_eq!(
         vm_fail.slab().cold().convolver_fir_ext.mode(),
-        ConvolverHighSrMode::CaseA { stride_q: 4 }
+        ConvolverHighSrMode::HighSrKaiser
     );
 
     let (mut l_fail, mut r_fail, mut l_twin, mut r_twin) =
@@ -200,6 +200,7 @@ fn test_unconditional_opp_and_phasor_stepping_across_tier_switch() {
     vm.process_block(&in_l, &in_r, &mut ol, &mut or).unwrap();
     assert_finite_non_silent(&ol, &or, "zero-crossbar Lite audio");
     let lite_phases = vm.slab().lite.phasors.phase;
+    let lite_hilbert = vm.slab().lite.hilbert;
     let lite_t1 = vm.slab().lite.t1;
     let last_iq = vm.slab().cold().last_op_p_iq_lr;
     let last_feat = vm.slab().cold().last_op_p_feat;
@@ -207,16 +208,9 @@ fn test_unconditional_opp_and_phasor_stepping_across_tier_switch() {
     assert!(last_iq.iter().any(|&v| v.abs() > 1.0e-6));
     assert!(last_feat.iter().any(|&v| v.abs() > 1.0e-6));
 
-    // Switch Lite -> Full: op_p_prev_* in lite hot prefix seeds directly from last_op_p_* without jumping back to 0.
+    // Switch Lite -> Full: native f_s_core Hilbert/T1+ and phasors preserve across tier switches.
     vm.switch_tier(Tier::Full).unwrap();
-    assert_eq!(
-        vm.slab().lite.op_p_prev_iq_lr.map(f32::to_bits),
-        last_iq.map(f32::to_bits)
-    );
-    assert_eq!(
-        vm.slab().lite.op_p_prev_feat.map(f32::to_bits),
-        last_feat.map(f32::to_bits)
-    );
+    assert_eq!(vm.slab().lite.hilbert, lite_hilbert);
     assert_eq!(vm.slab().lite.phasors.phase, lite_phases);
     assert_eq!(vm.slab().lite.t1, lite_t1);
     vm.process_block(&in_l, &in_r, &mut ol, &mut or).unwrap();

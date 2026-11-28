@@ -3,16 +3,18 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cache;
 pub mod cold;
 
 use core::mem::{align_of, offset_of, size_of};
 
 use dnam_kernels::{
-    CoreQuadParamsStereo4, HilbertH1StereoKernel, MAX_CORE_QUADS_V4, MAX_SONA_TILES_V4,
-    MAX_SVF_K_NL, MAX_TOTAL_SONA_LANES_V4, NUM_SONA_BLOCKS_V4, OpNPreHotState, PhasorQ32Bank4,
-    SONA_V4_BLOCK_QUAD_SLOTS, SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL, SONA_V4_INTERBLOCK_TILES,
-    SONA_V4_ULTRA_QUAD_TRAVERSAL_ORDER, SonaBlockStateStereo8, SonaParaLruDuhemCoeffs4,
-    SonaToneWeights4, StereoVec8, T1DcBlockerStereo, T1SubHarmonicKernel, TptSvfCoeffs4,
+    CoreQuadV4ParamsStereo4, ErSparseBankHot, HilbertH1StereoKernel, MAX_CORE_QUADS_V4,
+    MAX_OUT_GAIN, MAX_SONA_TILES_V4, MAX_SVF_K_NL, MAX_TOTAL_SONA_LANES_V4, NUM_SONA_BLOCKS_V4,
+    OpNPreV4HotState, PhasorQ32Bank4, SONA_V4_BLOCK_QUAD_SLOTS, SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL,
+    SONA_V4_INTERBLOCK_TILES, SONA_V4_ULTRA_QUAD_TRAVERSAL_ORDER, SonaBlockStateStereo8,
+    SonaParaLruDuhemCoeffs4, SonaToneFoldedBlock0, StereoVec8, T1DcBlockerStereo, T1PlusKernel,
+    TptSvfCoeffs4, rect_sign_from_mask,
 };
 
 use crate::graph::GraphBackend;
@@ -24,6 +26,9 @@ use crate::graph::transport::ring::TRANSPORT_INLINE_QUAD0_CAP;
 use crate::math::{DefaultMathBackend, MathBackend, ScalarBackend, SimdVec4, f32_to_fp16};
 use crate::types::Tier;
 
+pub use cache::{
+    CoreDecodedCache, refresh_core_static_cache, refresh_sensory_regs_cache, sync_tile_cols_cache,
+};
 pub use cold::{SonaColdTail, SonaHotSlab, SonaSlabBacking, TierCrossbarSnapshot};
 
 /// Hot slab flag: core `2x` zero-lag oversampling (`OS2X`) is active (`Full..Ultra`).
@@ -43,15 +48,16 @@ pub const FLAG_WET_POLARITY_INV: u8 = 1 << 6;
 /// Fixed linear crossfade duration across runtime tier switches (`48` host frames).
 pub const TIER_SWITCH_XFADE_SAMPLES: u16 = 48;
 
-/// Exact byte footprint of [`SonaLiteHotPrefix`].
-/// Exact byte footprint of [`SonaLiteHotPrefix`] (`4,544 B <= 4,608 B` = `71 CL`).
-pub const SONA_LITE_HOT_BYTES: usize = 4_544;
-/// Exact byte delta of [`SonaFullHotDelta`] (`2,496 B` = `39 CL`).
-pub const SONA_FULL_HOT_DELTA_BYTES: usize = 2_496;
-/// Exact byte delta of [`SonaProHotDelta`] (`3,712 B` = `58 CL`).
-pub const SONA_PRO_HOT_DELTA_BYTES: usize = 3_712;
-/// Exact byte delta of [`SonaUltraHotDelta`] (`3,584 B` = `56 CL`).
-pub const SONA_ULTRA_HOT_DELTA_BYTES: usize = 3_584;
+/// Exact byte footprint of [`SonaLiteHotPrefix`] (`4,608 B <= 4,608 B` = `72 CL`).
+pub const SONA_LITE_HOT_BYTES: usize = 4_608;
+/// Exact byte delta of [`SonaFullHotDelta`] (`2,368 B` = `37 CL`).
+pub const SONA_FULL_HOT_DELTA_BYTES: usize = 2_368;
+/// Exact byte delta of [`SonaProHotDelta`] (`3,264 B` = `51 CL`).
+pub const SONA_PRO_HOT_DELTA_BYTES: usize = 3_264;
+/// Exact byte delta of [`SonaUltraHotDelta`] (`3,136 B` = `49 CL`).
+pub const SONA_ULTRA_HOT_DELTA_BYTES: usize = 3_136;
+
+const _: () = assert!(SONA_LITE_HOT_BYTES <= 4_608);
 
 /// Maximum sequential Matryoshka blocks across every SONA tier (`4`).
 pub const NUM_SONA_BLOCKS: usize = NUM_SONA_BLOCKS_V4;
@@ -101,7 +107,7 @@ const fn verify_interblock_tiles_and_slots() -> bool {
 
 const _: () = assert!(verify_interblock_tiles_and_slots());
 
-/// Compact `144 B` (`16 B`-aligned) hot representation of one `4`-lane stereo `CoreQuad`.
+/// Compact `176 B` (`16 B`-aligned) hot representation of one `4`-lane stereo `CoreQuad` (`CoreQuadWire[0..176]`).
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CoreQuadHot {
@@ -115,26 +121,34 @@ pub struct CoreQuadHot {
     pub svf_k_fp16: [u16; 4],
     /// Clamped `ParaLRU` detector gain `kappa` (`fp16`).
     pub lru_kappa_fp16: [u16; 4],
-    /// Pre-activation `PolyADAA1` linear drive `(2/3) * d` (`fp16`).
+    /// Pre-activation `AlgADAA1` linear drive (`fp16`).
     pub adaa_drive_fp16: [u16; 4],
     /// `ParaLRU` asymmetric bias drive (`fp16`).
     pub lru_bias_drive_fp16: [u16; 4],
-    /// Direct Mid input weight `(0.5 * (L + R))` per lane (`fp16`).
-    pub in_mid_weight_fp16: [u16; 4],
-    /// `TPT-SVF` low-pass tone tap weight (`fp16`).
-    pub tone_lp_fp16: [u16; 4],
-    /// `TPT-SVF` band-pass tone tap weight (`fp16`).
-    pub tone_bp_fp16: [u16; 4],
-    /// `TPT-SVF` high-pass tone tap weight (`fp16`).
-    pub tone_hp_fp16: [u16; 4],
-    /// `TPT-SVF` all-pass tone tap weight (`fp16`).
-    pub tone_ap_fp16: [u16; 4],
-    /// Direct bypass tone weight (`fp16`).
-    pub tone_dir_fp16: [u16; 4],
-    /// Power-supply sag depth (`fp16`).
-    pub sag_depth_fp16: [u16; 4],
-    /// `C^2` wavefolder blend ratio (`fp16`).
+    /// Folded 3-tap tone lowpass weight `c_lp` (`fp16`).
+    pub c_lp_fp16: [u16; 4],
+    /// Folded 3-tap tone bandpass weight `c_bp` (`fp16`).
+    pub c_bp_fp16: [u16; 4],
+    /// Block 0 damped-bandpass weight `c_kbp` (`fp16`; `0x0000` on Blocks 1..3).
+    pub c_kbp_fp16: [u16; 4],
+    /// Folded 3-tap tone direct weight `c_u` (`fp16`).
+    pub c_u_fp16: [u16; 4],
+    /// `g_pre(v^2)` zero-amplitude gain `g0` (`fp16`).
+    pub g0_fp16: [u16; 4],
+    /// `g_pre(v^2)` high-amplitude asymptote `g_inf` (`fp16`).
+    pub g_inf_fp16: [u16; 4],
+    /// Strictly unsigned `C^2` wavefolder blend ratio (`[0.0, 1.0]`, `fp16`).
     pub wavefolder_mix_fp16: [u16; 4],
+    /// Block 0 PHS nonlinear SVF damping (`[0.0, 16.0]`, `fp16`; `0x0000` on Blocks 1..3).
+    pub svf_k_nl_fp16: [u16; 4],
+    /// Pre-emphasis saturation scale `d_pre` (`fp16`).
+    pub d_pre_fp16: [u16; 4],
+    /// Polarized linear bypass mix `lin_mix` (`[0.0, 1.0]`, `fp16`, controls Master `Box2` bypass).
+    pub lin_mix_fp16: [u16; 4],
+    /// Post-ADAA rank-1 stage energy square weight `se_w_sq` (`fp16`).
+    pub se_w_sq_fp16: [u16; 4],
+    /// Post-ADAA rank-1 stage energy bus gain `se_d_bus` (`fp16`).
+    pub se_d_bus_fp16: [u16; 4],
 }
 
 impl Default for CoreQuadHot {
@@ -147,25 +161,31 @@ impl Default for CoreQuadHot {
             lru_kappa_fp16: [0; 4],
             adaa_drive_fp16: [0; 4],
             lru_bias_drive_fp16: [0; 4],
-            in_mid_weight_fp16: [0; 4],
-            tone_lp_fp16: [0; 4],
-            tone_bp_fp16: [0; 4],
-            tone_hp_fp16: [0; 4],
-            tone_ap_fp16: [0; 4],
-            tone_dir_fp16: [f32_to_fp16(1.0); 4],
-            sag_depth_fp16: [0; 4],
+            c_lp_fp16: [0; 4],
+            c_bp_fp16: [0; 4],
+            c_kbp_fp16: [0; 4],
+            c_u_fp16: [f32_to_fp16(1.0); 4],
+            g0_fp16: [f32_to_fp16(1.0); 4],
+            g_inf_fp16: [f32_to_fp16(1.0); 4],
             wavefolder_mix_fp16: [0; 4],
+            svf_k_nl_fp16: [0; 4],
+            d_pre_fp16: [0; 4],
+            lin_mix_fp16: [0; 4],
+            se_w_sq_fp16: [0; 4],
+            se_d_bus_fp16: [0; 4],
         }
     }
 }
 
-/// Compact `48 B` (`8 B`-aligned) cold extension per `CoreQuad` holding Selective-Duhem,
-/// stereo-link, Side M/S input coupling, Block 0 PHS `svf_k_nl_fp16`, and `GLU` mix weights
-/// hoisted into [`CoreQuadParamsStereo4`] and [`CoreQuadReadoutRegs`].
+/// Compact `64 B` (`8 B`-aligned) cold extension per `CoreQuad` matching `CoreQuadWire[176..240]`.
 #[repr(C, align(8))]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CoreQuadExtCold {
-    /// Direct Side input coupling weights `(0.5 * (L - R))` per lane (`[-16.0, 16.0]`, `fp16`).
+    /// Post-core output gain `out_gain` (`[-4.0, 4.0]`, `fp16`).
+    pub out_gain_fp16: [u16; 4],
+    /// Direct Mid input coupling weights (`0.5 * (L + R)`) per lane (`[-16.0, 16.0]`, `fp16`).
+    pub in_mid_weight_fp16: [u16; 4],
+    /// Direct Side input coupling weights (`0.5 * (L - R)`) per lane (`[-16.0, 16.0]`, `fp16`).
     pub in_side_weight_fp16: [u16; 4],
     /// `ParaLRU` inter-channel stereo link (`[0.0, 1.0]`, `fp16`).
     pub lru_stereo_link_fp16: [u16; 4],
@@ -175,13 +195,33 @@ pub struct CoreQuadExtCold {
     pub lru_signed_mix_fp16: [u16; 4],
     /// Bounded cross-lane `GLU` bilinear coupling (`[-4.0, 4.0]`, `fp16`).
     pub glu_mix_fp16: [u16; 4],
-    /// Block 0 linearly-implicit PHS nonlinear SVF damping (`[0.0, 16.0]`, `fp16`; `0x0000` on Blocks 1..3).
-    pub svf_k_nl_fp16: [u16; 4],
-    /// Polarized linear bypass mix `lin_mix` (`[0.0, 1.0]`, `fp16`, controls Master `Box2` bypass).
-    pub lin_mix_fp16: [u16; 4],
+    /// Explicit alignment padding keeping `CoreQuadExtCold` exactly `64 B`.
+    pub _reserved_pad: [u16; 4],
+}
+
+impl Default for CoreQuadExtCold {
+    fn default() -> Self {
+        Self {
+            out_gain_fp16: [f32_to_fp16(1.0); 4],
+            in_mid_weight_fp16: [0; 4],
+            in_side_weight_fp16: [0; 4],
+            lru_stereo_link_fp16: [0; 4],
+            lru_duhem_gamma_fp16: [0; 4],
+            lru_signed_mix_fp16: [0; 4],
+            glu_mix_fp16: [0; 4],
+            _reserved_pad: [0; 4],
+        }
+    }
 }
 
 impl CoreQuadExtCold {
+    /// Materializes `in_mid_weight` `[f32; 4]` directly into a SIMD register.
+    #[inline(always)]
+    #[must_use]
+    pub fn in_mid_weight_vec4<B: MathBackend>(&self) -> B::Vec4 {
+        B::fp16x4_to_vec4(&self.in_mid_weight_fp16)
+    }
+
     /// Materializes `in_side_weight` `[f32; 4]` directly into a SIMD register.
     #[inline(always)]
     #[must_use]
@@ -198,7 +238,7 @@ pub struct CoreQuadModulation<V> {
     pub g_scale: V,
     /// Per-lane `SVF` damping offset.
     pub k_delta: V,
-    /// Quad-level `PolyADAA1` drive multiplier.
+    /// Quad-level `AlgADAA1` drive multiplier.
     pub adaa_scale: f32,
     /// Quad-level signed `ParaLRU` saturation bias offset.
     pub bias_delta: f32,
@@ -209,59 +249,60 @@ pub struct CoreQuadModulation<V> {
 }
 
 impl CoreQuadHot {
-    /// Materializes `in_mid_weight` `[f32; 4]` directly into a SIMD register.
+    /// Materializes `lin_mix` `[f32; 4]` directly into a SIMD register (`Box2` bypass check).
     #[inline(always)]
     #[must_use]
-    pub fn in_mid_weight_vec4<B: MathBackend>(&self) -> B::Vec4 {
-        B::fp16x4_to_vec4(&self.in_mid_weight_fp16)
+    pub fn lin_mix_vec4<B: MathBackend>(&self) -> B::Vec4 {
+        B::fp16x4_to_vec4(&self.lin_mix_fp16).clamp(B::Vec4::zero(), B::Vec4::splat(1.0))
     }
 
-    /// Materializes [`CoreQuadParamsStereo4`] in SIMD registers with per-lane `3 kHz` targets
-    /// combined with cold Selective-Duhem, stereo-link, and `GLU` extension parameters.
+    /// Materializes [`CoreQuadV4ParamsStereo4`] in SIMD registers with per-lane `3 kHz` targets
+    /// combined with cold Selective-Duhem, stereo-link, `out_gain`, and `GLU` extension parameters.
     #[inline(always)]
     #[must_use]
     pub fn to_kernel_params_modulated<B: MathBackend>(
         &self,
         ext: &CoreQuadExtCold,
         modulation: CoreQuadModulation<B::Vec4>,
-    ) -> CoreQuadParamsStereo4<B::Vec4> {
+    ) -> CoreQuadV4ParamsStereo4<B::Vec4> {
+        self.to_kernel_params_modulated_for::<B, false>(ext, modulation)
+    }
+
+    /// Materializes [`CoreQuadV4ParamsStereo4`], skipping linear `TptSvfCoeffs4::from_gk` when
+    /// `BLOCK0_PHS == true` (`CoreQuadV4ChunkHoistedStereo8::from_params_phs` computes it directly).
+    #[inline(always)]
+    #[must_use]
+    pub fn to_kernel_params_modulated_for<B: MathBackend, const BLOCK0_PHS: bool>(
+        &self,
+        ext: &CoreQuadExtCold,
+        modulation: CoreQuadModulation<B::Vec4>,
+    ) -> CoreQuadV4ParamsStereo4<B::Vec4> {
         let g = B::Vec4::load(&self.svf_g)
             .mul(modulation.g_scale)
             .clamp(B::Vec4::splat(1.0e-5), B::Vec4::splat(64.0));
         let k = B::fp16x4_to_vec4(&self.svf_k_fp16)
             .add(modulation.k_delta)
             .clamp(B::Vec4::zero(), B::Vec4::splat(8.0));
-        let sign_arr = [
-            if (modulation.rect_mask4 & 1) != 0 {
-                -1.0_f32
-            } else {
-                1.0
-            },
-            if (modulation.rect_mask4 & 2) != 0 {
-                -1.0_f32
-            } else {
-                1.0
-            },
-            if (modulation.rect_mask4 & 4) != 0 {
-                -1.0_f32
-            } else {
-                1.0
-            },
-            if (modulation.rect_mask4 & 8) != 0 {
-                -1.0_f32
-            } else {
-                1.0
-            },
-        ];
-        let rect_sign = B::Vec4::load(&sign_arr);
-        CoreQuadParamsStereo4 {
-            svf: TptSvfCoeffs4::from_gk(g, k),
-            tone: SonaToneWeights4 {
-                lp: B::fp16x4_to_vec4(&self.tone_lp_fp16),
-                bp: B::fp16x4_to_vec4(&self.tone_bp_fp16),
-                hp: B::fp16x4_to_vec4(&self.tone_hp_fp16),
-                ap: B::fp16x4_to_vec4(&self.tone_ap_fp16),
-                dir: B::fp16x4_to_vec4(&self.tone_dir_fp16),
+        let svf = if BLOCK0_PHS {
+            let z = B::Vec4::zero();
+            TptSvfCoeffs4 {
+                a1: z,
+                a2: z,
+                a3: z,
+                k,
+                two_k: z,
+            }
+        } else {
+            TptSvfCoeffs4::from_gk(g, k)
+        };
+        let rect_sign = rect_sign_from_mask::<B::Vec4>(u16::from(modulation.rect_mask4));
+        CoreQuadV4ParamsStereo4 {
+            svf,
+            tone: SonaToneFoldedBlock0 {
+                c_lp: B::fp16x4_to_vec4(&self.c_lp_fp16),
+                c_bp: B::fp16x4_to_vec4(&self.c_bp_fp16),
+                c_kbp: B::fp16x4_to_vec4(&self.c_kbp_fp16),
+                c_u: B::fp16x4_to_vec4(&self.c_u_fp16),
             },
             lru: SonaParaLruDuhemCoeffs4::from_clamped(
                 B::Vec4::load(&self.lru_alpha_rel),
@@ -272,30 +313,47 @@ impl CoreQuadHot {
                 B::fp16x4_to_vec4(&ext.lru_stereo_link_fp16),
             ),
             two_svf_g: g.add(g),
-            svf_k_nl: B::fp16x4_to_vec4(&ext.svf_k_nl_fp16)
+            svf_k_nl: B::fp16x4_to_vec4(&self.svf_k_nl_fp16)
                 .clamp(B::Vec4::zero(), B::Vec4::splat(MAX_SVF_K_NL)),
             rect_sign,
-            sag_depth: B::fp16x4_to_vec4(&self.sag_depth_fp16),
+            g0: B::fp16x4_to_vec4(&self.g0_fp16).clamp(B::Vec4::zero(), B::Vec4::splat(2.5)),
+            g_inf: B::fp16x4_to_vec4(&self.g_inf_fp16).clamp(B::Vec4::zero(), B::Vec4::splat(2.5)),
+            d_pre: B::fp16x4_to_vec4(&self.d_pre_fp16).clamp(
+                B::Vec4::zero(),
+                B::Vec4::splat(dnam_kernels::FP16_FINITE_MAX_F32),
+            ),
+            se_w_sq: B::fp16x4_to_vec4(&self.se_w_sq_fp16).clamp(
+                B::Vec4::zero(),
+                B::Vec4::splat(dnam_kernels::FP16_FINITE_MAX_F32),
+            ),
+            se_d_bus: B::fp16x4_to_vec4(&self.se_d_bus_fp16).clamp(
+                B::Vec4::zero(),
+                B::Vec4::splat(dnam_kernels::FP16_FINITE_MAX_F32),
+            ),
             adaa_drive: B::fp16x4_to_vec4(&self.adaa_drive_fp16)
                 .mul(B::Vec4::splat(modulation.adaa_scale)),
             lru_bias_drive: B::fp16x4_to_vec4(&self.lru_bias_drive_fp16)
                 .add(rect_sign.mul(B::Vec4::splat(modulation.bias_delta)))
                 .clamp(B::Vec4::splat(-16.0), B::Vec4::splat(16.0)),
+            lin_mix: B::fp16x4_to_vec4(&self.lin_mix_fp16)
+                .clamp(B::Vec4::zero(), B::Vec4::splat(1.0)),
             wavefolder_mix: B::fp16x4_to_vec4(&self.wavefolder_mix_fp16)
                 .add(modulation.wf_delta)
                 .clamp(B::Vec4::zero(), B::Vec4::splat(1.0)),
             glu_mix: B::fp16x4_to_vec4(&ext.glu_mix_fp16)
                 .clamp(B::Vec4::splat(-4.0), B::Vec4::splat(4.0)),
+            out_gain: B::fp16x4_to_vec4(&ext.out_gain_fp16)
+                .clamp(B::Vec4::splat(-MAX_OUT_GAIN), B::Vec4::splat(MAX_OUT_GAIN)),
         }
     }
 }
 
-/// Compact `128 B` (`16 B`-aligned) `4x4` column-major inter-block mixing tile.
+/// Compact `96 B` (`16 B`-aligned) `4x4` column-major inter-block mixing tile (`all-fp16`).
 #[repr(C, align(16))]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SonaInterBlockTileHot {
-    /// Odd-channel coupling `w_odd_4x4[src_lane][dst_lane]` in full `binary32`.
-    pub w_odd_4x4: [[f32; 4]; 4],
+    /// Odd-channel coupling `w_odd_4x4[src_lane][dst_lane]` in `fp16`.
+    pub w_odd_4x4_fp16: [[u16; 4]; 4],
     /// Even-channel coupling `w_even_4x4[src_lane][dst_lane]` in `fp16`.
     pub w_even_4x4_fp16: [[u16; 4]; 4],
     /// `ParaLRU` fast-path coupling `w_lru_4x4[src_lane][dst_lane]` in `fp16`.
@@ -333,6 +391,27 @@ pub struct CoreQuadReadoutRegs<V: SimdVec4, S: StereoVec8<Half = V>> {
     pub direct_odd: S,
     pub direct_even: S,
     pub direct_lru: S,
+}
+
+impl<V: SimdVec4, S: StereoVec8<Half = V>> CoreQuadReadoutRegs<V, S> {
+    /// Zero-initialized placeholder regs for pre-allocated cold cache slots.
+    #[must_use]
+    pub fn zero() -> Self {
+        let zv = V::zero();
+        let zs = S::zero();
+        Self {
+            in_mid_weight: zv,
+            in_side_weight: zv,
+            op_p_w: zv,
+            ph_w: zv,
+            pre_conv_odd: zs,
+            pre_conv_even: zs,
+            pre_conv_lru: zs,
+            direct_odd: zs,
+            direct_even: zs,
+            direct_lru: zs,
+        }
+    }
 }
 
 impl CoreQuadReadoutHot {
@@ -373,11 +452,12 @@ pub struct CrossbarFrame<V: SimdVec4> {
     pub car_r: V,
 }
 
-/// Contiguous `4,544 B` (`71 CL`) L1D hot prefix holding every `Tier::Lite` audio state and weight.
+/// Contiguous `4,608 B` (`72 CL`) L1D hot prefix holding every `Tier::Lite` audio state and weight.
 #[repr(C, align(64))]
 #[derive(Clone, Debug)]
 pub struct SonaLiteHotPrefix<B: GraphBackend> {
     pub core_states: [SonaBlockStateStereo8<B::Stereo8>; 4],
+    pub core_block0_phs_lite: [B::Stereo8; 2],
     pub core_quads: [CoreQuadHot; 4],
     pub tiles: [SonaInterBlockTileHot; 5],
     pub readouts: [CoreQuadReadoutHot; 4],
@@ -386,20 +466,21 @@ pub struct SonaLiteHotPrefix<B: GraphBackend> {
     pub transport_quad0: TransportQuadHotCompact,
     pub transport0_ring: [[u16; 4]; TRANSPORT_INLINE_QUAD0_CAP],
     pub live_os: CoreOversamplerLiveHot,
-    pub op_p_prev_iq_lr: [f32; 4],
-    pub op_p_prev_feat: [f32; 4],
-    pub fir_weights_l: [[[f32; 4]; 4]; 2],
-    pub fir_weights_r: [[[f32; 4]; 4]; 2],
+    pub fir_weights_l: [[[u16; 4]; 4]; 2],
+    pub fir_weights_r: [[[u16; 4]; 4]; 2],
     pub fir_hist_l: [f32; 32],
     pub fir_hist_r: [f32; 32],
     pub hilbert: HilbertH1StereoKernel,
-    pub t1: T1SubHarmonicKernel,
+    pub t1: T1PlusKernel,
     pub phasors: PhasorQ32Bank4,
     pub t1_dc: T1DcBlockerStereo,
-    pub op_n_pre: OpNPreHotState,
+    pub op_n_pre: OpNPreV4HotState,
     pub hp_lp_pole: f32,
     pub hp_lp_state: [f32; 2],
     pub sample_tick: u32,
+    pub sensory_vca_theta_lin: f32,
+    pub sensory_vca_c_knee: f32,
+    pub er_sparse_lite: ErSparseBankHot<8>,
     pub ro_gains_fp16: [u16; 8],
     pub carrier_basis_w_fp16: [[u16; 4]; 3],
     pub op_p_to_core_lite_fp16: [[u16; 4]; 4],
@@ -408,7 +489,13 @@ pub struct SonaLiteHotPrefix<B: GraphBackend> {
     pub phasor_st_cos_fp16: [u16; 4],
     pub phasor_st_sin_fp16: [u16; 4],
     pub tank_dry_mix_eff_fp16: u16,
-    pub _reserved_hot_header_u16: [u16; 5],
+    pub sensory_vca_l_scale_fp16: u16,
+    pub sensory_vca_s_slope_fp16: u16,
+    pub sensory_vca_b_makeup_eff_fp16: u16,
+    pub sensory_peak_rms_mix_fp16: u16,
+    pub g_edge_eff_fp16: [u16; 6],
+    pub quad_lin_bypass_mask: u16,
+    pub _pad_tail_u16: [u16; 20],
     pub rect_sign_mask_lite: u16,
     pub tier: Tier,
     pub flags: u8,
@@ -420,6 +507,7 @@ impl<B: GraphBackend> SonaLiteHotPrefix<B> {
     pub fn empty() -> Self {
         Self {
             core_states: [SonaBlockStateStereo8::zero(); 4],
+            core_block0_phs_lite: [B::Stereo8::zero(); 2],
             core_quads: [CoreQuadHot::default(); 4],
             tiles: [SonaInterBlockTileHot::default(); 5],
             readouts: [CoreQuadReadoutHot::default(); 4],
@@ -428,20 +516,21 @@ impl<B: GraphBackend> SonaLiteHotPrefix<B> {
             transport_quad0: TransportQuadHotCompact::default(),
             transport0_ring: [[0; 4]; TRANSPORT_INLINE_QUAD0_CAP],
             live_os: CoreOversamplerLiveHot::new(),
-            op_p_prev_iq_lr: [0.0; 4],
-            op_p_prev_feat: [0.0; 4],
-            fir_weights_l: [[[0.0; 4]; 4]; 2],
-            fir_weights_r: [[[0.0; 4]; 4]; 2],
+            fir_weights_l: [[[0; 4]; 4]; 2],
+            fir_weights_r: [[[0; 4]; 4]; 2],
             fir_hist_l: [0.0; 32],
             fir_hist_r: [0.0; 32],
             hilbert: HilbertH1StereoKernel::with_coeffs([0.0; 6], [0.0; 6]),
-            t1: T1SubHarmonicKernel::new(),
+            t1: T1PlusKernel::new(),
             phasors: PhasorQ32Bank4::new([0; 4], [0; 4]),
             t1_dc: T1DcBlockerStereo::default(),
-            op_n_pre: OpNPreHotState::default(),
+            op_n_pre: OpNPreV4HotState::zero(),
             hp_lp_pole: 0.0,
             hp_lp_state: [0.0; 2],
             sample_tick: 0,
+            sensory_vca_theta_lin: 0.0,
+            sensory_vca_c_knee: 1.0,
+            er_sparse_lite: ErSparseBankHot::zero(),
             ro_gains_fp16: [0; 8],
             carrier_basis_w_fp16: [[0; 4]; 3],
             op_p_to_core_lite_fp16: [[0; 4]; 4],
@@ -450,7 +539,13 @@ impl<B: GraphBackend> SonaLiteHotPrefix<B> {
             phasor_st_cos_fp16: [f32_to_fp16(1.0); 4],
             phasor_st_sin_fp16: [0; 4],
             tank_dry_mix_eff_fp16: 0,
-            _reserved_hot_header_u16: [0; 5],
+            sensory_vca_l_scale_fp16: 0,
+            sensory_vca_s_slope_fp16: 0,
+            sensory_vca_b_makeup_eff_fp16: 0,
+            sensory_peak_rms_mix_fp16: 0,
+            g_edge_eff_fp16: [f32_to_fp16(1.0); 6],
+            quad_lin_bypass_mask: 0,
+            _pad_tail_u16: [0; 20],
             rect_sign_mask_lite: 0,
             tier: Tier::Lite,
             flags: 0,
@@ -458,20 +553,22 @@ impl<B: GraphBackend> SonaLiteHotPrefix<B> {
     }
 }
 
-/// `Tier::Full` hot delta (`2,496 B` = `39 CL`).
+/// `Tier::Full` hot delta (`2,368 B` = `37 CL`).
 #[repr(C, align(64))]
 #[derive(Clone, Debug)]
 pub struct SonaFullHotDelta<B: GraphBackend> {
     pub core_states_full: [SonaBlockStateStereo8<B::Stereo8>; 2],
+    pub core_block0_phs_full: [B::Stereo8; 2],
     pub core_quads_full: [CoreQuadHot; 2],
     pub tiles_full: [SonaInterBlockTileHot; 8],
     pub readouts_full: [CoreQuadReadoutHot; 2],
-    pub fir_weights_l_full: [[[f32; 4]; 4]; 1],
-    pub fir_weights_r_full: [[[f32; 4]; 4]; 1],
+    pub fir_weights_l_full: [[[u16; 4]; 4]; 1],
+    pub fir_weights_r_full: [[[u16; 4]; 4]; 1],
     pub fir_hist_l_full: [f32; 16],
     pub fir_hist_r_full: [f32; 16],
     pub kautz_full: [KautzStereoBank4; 1],
     pub transport_quad1: TransportQuadHotCompact,
+    pub er_sparse_full: ErSparseBankHot<8>,
     pub op_p_to_core_full_fp16: [[u16; 4]; 2],
     pub phasor_to_core_full_fp16: [[u16; 4]; 2],
     pub opt_to_lr_full_fp16: [[u16; 2]; 4],
@@ -483,15 +580,17 @@ impl<B: GraphBackend> SonaFullHotDelta<B> {
     pub fn empty() -> Self {
         Self {
             core_states_full: [SonaBlockStateStereo8::zero(); 2],
+            core_block0_phs_full: [B::Stereo8::zero(); 2],
             core_quads_full: [CoreQuadHot::default(); 2],
             tiles_full: [SonaInterBlockTileHot::default(); 8],
             readouts_full: [CoreQuadReadoutHot::default(); 2],
-            fir_weights_l_full: [[[0.0; 4]; 4]; 1],
-            fir_weights_r_full: [[[0.0; 4]; 4]; 1],
+            fir_weights_l_full: [[[0; 4]; 4]; 1],
+            fir_weights_r_full: [[[0; 4]; 4]; 1],
             fir_hist_l_full: [0.0; 16],
             fir_hist_r_full: [0.0; 16],
             kautz_full: [KautzStereoBank4::default(); 1],
             transport_quad1: TransportQuadHotCompact::default(),
+            er_sparse_full: ErSparseBankHot::zero(),
             op_p_to_core_full_fp16: [[0; 4]; 2],
             phasor_to_core_full_fp16: [[0; 4]; 2],
             opt_to_lr_full_fp16: [[0; 2]; 4],
@@ -500,7 +599,7 @@ impl<B: GraphBackend> SonaFullHotDelta<B> {
     }
 }
 
-/// `Tier::Pro` hot delta (`3,712 B` = `58 CL`).
+/// `Tier::Pro` hot delta (`3,264 B` = `51 CL`).
 #[repr(C, align(64))]
 #[derive(Clone, Debug)]
 pub struct SonaProHotDelta<B: GraphBackend> {
@@ -508,8 +607,8 @@ pub struct SonaProHotDelta<B: GraphBackend> {
     pub core_quads_pro: [CoreQuadHot; 2],
     pub tiles_pro: [SonaInterBlockTileHot; 11],
     pub readouts_pro: [CoreQuadReadoutHot; 2],
-    pub fir_weights_l_pro: [[[f32; 4]; 4]; 3],
-    pub fir_weights_r_pro: [[[f32; 4]; 4]; 3],
+    pub fir_weights_l_pro: [[[u16; 4]; 4]; 3],
+    pub fir_weights_r_pro: [[[u16; 4]; 4]; 3],
     pub fir_hist_l_pro: [f32; 48],
     pub fir_hist_r_pro: [f32; 48],
     pub kautz_pro: [KautzStereoBank4; 3],
@@ -528,8 +627,8 @@ impl<B: GraphBackend> SonaProHotDelta<B> {
             core_quads_pro: [CoreQuadHot::default(); 2],
             tiles_pro: [SonaInterBlockTileHot::default(); 11],
             readouts_pro: [CoreQuadReadoutHot::default(); 2],
-            fir_weights_l_pro: [[[0.0; 4]; 4]; 3],
-            fir_weights_r_pro: [[[0.0; 4]; 4]; 3],
+            fir_weights_l_pro: [[[0; 4]; 4]; 3],
+            fir_weights_r_pro: [[[0; 4]; 4]; 3],
             fir_hist_l_pro: [0.0; 48],
             fir_hist_r_pro: [0.0; 48],
             kautz_pro: [KautzStereoBank4::default(); 3],
@@ -542,16 +641,17 @@ impl<B: GraphBackend> SonaProHotDelta<B> {
     }
 }
 
-/// `Tier::Ultra` hot delta (`3,584 B` = `56 CL`).
+/// `Tier::Ultra` hot delta (`3,136 B` = `49 CL`).
 #[repr(C, align(64))]
 #[derive(Clone, Debug)]
 pub struct SonaUltraHotDelta<B: GraphBackend> {
     pub core_states_ultra: [SonaBlockStateStereo8<B::Stereo8>; 2],
+    pub core_block0_phs_ultra: [B::Stereo8; 2],
     pub core_quads_ultra: [CoreQuadHot; 2],
     pub tiles_ultra: [SonaInterBlockTileHot; 13],
     pub readouts_ultra: [CoreQuadReadoutHot; 2],
-    pub fir_weights_l_ultra: [[[f32; 4]; 4]; 2],
-    pub fir_weights_r_ultra: [[[f32; 4]; 4]; 2],
+    pub fir_weights_l_ultra: [[[u16; 4]; 4]; 2],
+    pub fir_weights_r_ultra: [[[u16; 4]; 4]; 2],
     pub fir_hist_l_ultra: [f32; 32],
     pub fir_hist_r_ultra: [f32; 32],
     pub kautz_ultra: [KautzStereoBank4; 2],
@@ -567,11 +667,12 @@ impl<B: GraphBackend> SonaUltraHotDelta<B> {
     pub fn empty() -> Self {
         Self {
             core_states_ultra: [SonaBlockStateStereo8::zero(); 2],
+            core_block0_phs_ultra: [B::Stereo8::zero(); 2],
             core_quads_ultra: [CoreQuadHot::default(); 2],
             tiles_ultra: [SonaInterBlockTileHot::default(); 13],
             readouts_ultra: [CoreQuadReadoutHot::default(); 2],
-            fir_weights_l_ultra: [[[0.0; 4]; 4]; 2],
-            fir_weights_r_ultra: [[[0.0; 4]; 4]; 2],
+            fir_weights_l_ultra: [[[0; 4]; 4]; 2],
+            fir_weights_r_ultra: [[[0; 4]; 4]; 2],
             fir_hist_l_ultra: [0.0; 32],
             fir_hist_r_ultra: [0.0; 32],
             kautz_ultra: [KautzStereoBank4::default(); 2],
@@ -584,24 +685,23 @@ impl<B: GraphBackend> SonaUltraHotDelta<B> {
     }
 }
 
-const _: () = assert!(size_of::<CoreQuadHot>() == 144 && align_of::<CoreQuadHot>() == 16);
-const _: () = assert!(size_of::<CoreQuadExtCold>() == 56 && align_of::<CoreQuadExtCold>() == 8);
+const _: () = assert!(size_of::<CoreQuadHot>() == 176 && align_of::<CoreQuadHot>() == 16);
+const _: () = assert!(size_of::<CoreQuadExtCold>() == 64 && align_of::<CoreQuadExtCold>() == 8);
 const _: () =
-    assert!(size_of::<SonaInterBlockTileHot>() == 128 && align_of::<SonaInterBlockTileHot>() == 16);
+    assert!(size_of::<SonaInterBlockTileHot>() == 96 && align_of::<SonaInterBlockTileHot>() == 16);
 const _: () =
     assert!(size_of::<CoreQuadReadoutHot>() == 96 && align_of::<CoreQuadReadoutHot>() == 8);
 const _: () = assert!(
     size_of::<CoreOversamplerLiveHot>() == 232 && align_of::<CoreOversamplerLiveHot>() == 4
 );
 
-const _: () = assert!(offset_of!(SonaLiteHotPrefix<ScalarBackend>, sensory_quad) == 2_464);
-const _: () = assert!(offset_of!(SonaLiteHotPrefix<ScalarBackend>, transport_quad0) == 2_512);
-const _: () = assert!(offset_of!(SonaLiteHotPrefix<ScalarBackend>, tank_dry_mix_eff_fp16) == 4_528);
-const _: () =
-    assert!(offset_of!(SonaLiteHotPrefix<ScalarBackend>, _reserved_hot_header_u16) == 4_530);
-const _: () = assert!(offset_of!(SonaLiteHotPrefix<ScalarBackend>, rect_sign_mask_lite) == 4_540);
-const _: () = assert!(offset_of!(SonaLiteHotPrefix<ScalarBackend>, tier) == 4_542);
-const _: () = assert!(offset_of!(SonaLiteHotPrefix<ScalarBackend>, flags) == 4_543);
+const _: () = assert!(offset_of!(SonaLiteHotPrefix<ScalarBackend>, sensory_quad) == 2_496);
+const _: () = assert!(offset_of!(SonaLiteHotPrefix<ScalarBackend>, transport_quad0) == 2_560);
+const _: () = assert!(offset_of!(SonaLiteHotPrefix<ScalarBackend>, tank_dry_mix_eff_fp16) == 4_540);
+const _: () = assert!(offset_of!(SonaLiteHotPrefix<ScalarBackend>, g_edge_eff_fp16) == 4_550);
+const _: () = assert!(offset_of!(SonaLiteHotPrefix<ScalarBackend>, rect_sign_mask_lite) == 4_604);
+const _: () = assert!(offset_of!(SonaLiteHotPrefix<ScalarBackend>, tier) == 4_606);
+const _: () = assert!(offset_of!(SonaLiteHotPrefix<ScalarBackend>, flags) == 4_607);
 const _: () =
     assert!(offset_of!(SonaLiteHotPrefix<ScalarBackend>, flags) + 1 == SONA_LITE_HOT_BYTES);
 
@@ -665,15 +765,18 @@ mod tests {
         for l in 0..4 {
             q.svf_g[l] = 0.25;
             q.lru_bias_drive_fp16[l] = f32_to_fp16(if l < 2 { -15.0 } else { 15.0 });
+            q.svf_k_nl_fp16[l] = 0;
+            q.lin_mix_fp16[l] = 0;
         }
         let ext = CoreQuadExtCold {
-            svf_k_nl_fp16: [0; 4],
-            lin_mix_fp16: [0; 4],
+            out_gain_fp16: [f32_to_fp16(1.0); 4],
+            in_mid_weight_fp16: [f32_to_fp16(0.25); 4],
             in_side_weight_fp16: [f32_to_fp16(0.5); 4],
             lru_stereo_link_fp16: [f32_to_fp16(0.25); 4],
             lru_duhem_gamma_fp16: [f32_to_fp16(12.0); 4],
             lru_signed_mix_fp16: [f32_to_fp16(0.75); 4],
             glu_mix_fp16: [f32_to_fp16(-1.5); 4],
+            _reserved_pad: [0; 4],
         };
         let kp = q.to_kernel_params_modulated::<ScalarBackend>(
             &ext,
@@ -692,6 +795,11 @@ mod tests {
         assert_eq!(kp.lru.gamma_duhem.to_array(), [12.0; 4]);
         assert_eq!(kp.lru.signed_mix.to_array(), [0.75; 4]);
         assert_eq!(kp.lru.stereo_link.to_array(), [0.25; 4]);
+        assert_eq!(kp.out_gain.to_array(), [1.0; 4]);
+        assert_eq!(
+            ext.in_mid_weight_vec4::<ScalarBackend>().to_array(),
+            [0.25; 4]
+        );
         assert_eq!(
             ext.in_side_weight_vec4::<ScalarBackend>().to_array(),
             [0.5; 4]

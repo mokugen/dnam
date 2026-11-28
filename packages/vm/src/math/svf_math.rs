@@ -3,7 +3,7 @@
 //! (`ref[dsp.op-n.polyadaa.midpoint]`, `ref[repo.code.constant-eval-and-derivations]`).
 
 use crate::math::{
-    IEEE754_F32_RCP_SEED, MathBackend, ScalarVec4, SimdVec4, backend::rsqrt_nr2_scalar_f32,
+    IEEE754_F32_RCP_SEED, MathBackend, SimdVec4, backend::rsqrt_nr2_scalar_f32,
     const_inv_factorial_f64,
 };
 
@@ -123,7 +123,7 @@ pub fn zero_dc_asym_sat_vec4<B: MathBackend>(
 #[inline(always)]
 #[must_use]
 pub fn exp2_signed_oct_f32(oct: f32) -> f32 {
-    <ScalarVec4 as dnam_kernels::KernelVec4>::exp2_clamped5(ScalarVec4::splat(oct)).to_array()[0]
+    dnam_kernels::exp2_clamped5_f32(oct)
 }
 
 /// Octant-reduced pure-`f32` bilinear `tan(w_half)` frequency pre-warping across 4 lanes (`0 FDIV`, `0 libm`).
@@ -191,7 +191,7 @@ pub fn tan_prewarp_f32(w_half: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::math::ScalarBackend;
+    use crate::math::{ScalarBackend, ScalarVec4};
 
     #[test]
     fn test_svf_math_accuracy_and_zero_dc_invariants() {

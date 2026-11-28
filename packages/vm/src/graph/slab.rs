@@ -189,7 +189,7 @@ mod tests {
                 SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(Tier::Pro, true),
                 SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(Tier::Ultra, true),
             ],
-            [4_544, 4_544, 7_040, 10_752, 14_336]
+            [4_608, 4_608, 6_976, 10_240, 13_376]
         );
         let (buf, n) = make_lite_bin_bytes();
         let bytes = &buf[..n];

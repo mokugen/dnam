@@ -82,21 +82,17 @@ const _: () = assert!(core::mem::align_of::<OpNPreV4HotState>() == 4);
 const _: () = assert!(core::mem::size_of::<OpNPreV4Hoisted>() == 40);
 const _: () = assert!(core::mem::align_of::<OpNPreV4Hoisted>() == 4);
 
-/// Computes the 32-bit `Q0.32` `Op-N[Pre]` v4.0 ZOH phase increment from log-frequency ratio
-/// `log2_rho_zoh` (`<= 0.0` at `48 kHz`), effective hold depth `z_h_eff in [0.0, 1.0]`, and cold
-/// host ratio `rho_vm = 48_000.0 / f_{s,vm}` (`ref[dsp.op-n.bitcrusher.zoh-phase]`).
+/// Shared `Q0.32` ZOH phase-increment computation from resolved clock ratio `rho_zoh`,
+/// effective hold depth `z_h_eff`, and host ratio `rho_vm = 48_000.0 / f_{s,vm}`.
+///
+/// Returns `0` (`1x` pass-through, `g_clk == 1.0`) iff `z_h_eff <= 0.0` or `rho_eff >= 1.0 - 1e-7`.
 #[inline(always)]
 #[must_use]
-pub fn compute_op_n_pre_v4_inc_q32(log2_rho_zoh: f32, z_h_eff: f32, rho_vm: f32) -> u32 {
+fn compute_op_n_pre_v4_inc_q32_from_rho(rho_zoh: f32, z_h_eff: f32, rho_vm: f32) -> u32 {
     let z_eff = clamp_nan_to(z_h_eff, 0.0, OP_N_PRE_V4_MAX_ZOH_HOLD_DEPTH, 0.0);
     if z_eff <= 0.0 {
         return 0;
     }
-    let rho_zoh = if log2_rho_zoh.is_finite() {
-        exp2_clamped16_f32(log2_rho_zoh)
-    } else {
-        1.0
-    };
     let rho_eff = clamp_nan_to(rho_zoh * rho_vm, OP_N_PRE_MIN_RHO_EFF, 1.0, 1.0);
     if rho_eff >= OP_N_PRE_FULL_PASS_THRESH {
         return 0;
@@ -105,6 +101,22 @@ pub fn compute_op_n_pre_v4_inc_q32(log2_rho_zoh: f32, z_h_eff: f32, rho_vm: f32)
     let t = scaled as u32;
     let f = scaled - (t as f32);
     t.saturating_add(u32::from(f >= 0.5)).max(1)
+}
+
+/// Computes the 32-bit `Q0.32` `Op-N[Pre]` v4.0 ZOH phase increment from log-frequency ratio
+/// `log2_rho_zoh` (`<= 0.0` at `48 kHz`), effective hold depth `z_h_eff in [0.0, 1.0]`, and cold
+/// host ratio `rho_vm = 48_000.0 / f_{s,vm}` (`ref[dsp.op-n.bitcrusher.zoh-phase]`).
+///
+/// Note: `inc_q32 == 0` encodes `1x` pass-through (`g_clk == 1.0`), never infinite freeze.
+#[inline(always)]
+#[must_use]
+pub fn compute_op_n_pre_v4_inc_q32(log2_rho_zoh: f32, z_h_eff: f32, rho_vm: f32) -> u32 {
+    let rho_zoh = if log2_rho_zoh.is_finite() {
+        exp2_clamped16_f32(log2_rho_zoh)
+    } else {
+        1.0
+    };
+    compute_op_n_pre_v4_inc_q32_from_rho(rho_zoh, z_h_eff, rho_vm)
 }
 
 /// Evaluates the `4`-FMA globally $C^1$-continuous Hermite deadzone staircase quantizer
@@ -162,6 +174,8 @@ impl OpNPreV4Hoisted {
 
     /// Clamps `ControlBus`-modulated targets and hoists `d_scale`, `delta_step`, `deadzone_edge`,
     /// `w_half_inv = 2.0 * rcp_pos_nr3(w)`, and `inc_q32` (`0 FDIV`).
+    ///
+    /// Note: `inc_q32 == 0` encodes `1x` pass-through (`g_clk == 1.0`), never infinite freeze.
     #[inline(always)]
     #[must_use]
     pub fn from_params(
@@ -179,6 +193,51 @@ impl OpNPreV4Hoisted {
         let s_q_c = clamp_nan_to(s_q, 0.0, 1.0, 0.0);
         let kappa_c = clamp_nan_to(kappa_h, 0.0, 1.0, 0.0);
         let inc_q32 = compute_op_n_pre_v4_inc_q32(log2_rho_zoh, z_h_eff, rho_vm);
+        let d_scale = exp2_clamped16_f32(beta);
+        let delta_step = exp2_clamped16_f32(-beta);
+        let w = (1.0 - s_q_c).max(OP_N_PRE_MIN_DEADZONE_WIDTH);
+        let deadzone_edge = 0.5 - 0.5 * w;
+        let w_half_inv = 2.0 * GpuVec4::splat(w).rcp_pos_nr3().to_array()[0];
+        Self {
+            inc_q32,
+            gamma_bc: gamma,
+            beta_q: beta,
+            zoh_hold_depth_eff: z_h_eff,
+            s_q: s_q_c,
+            kappa_h: kappa_c,
+            d_scale,
+            delta_step,
+            deadzone_edge,
+            w_half_inv,
+        }
+    }
+
+    /// Clamps `ControlBus`-modulated targets using fixed 48 kHz hold depth `zoh_hold_depth` and
+    /// ZOH-rescaled effective hold depth `zoh_hold_depth_eff in [0.0, 1.0]`
+    /// (`ref[dsp.op-n.bitcrusher.zoh-phase]`).
+    ///
+    /// Note: `inc_q32 == 0` encodes `1x` pass-through (`g_clk == 1.0`). When `zoh_hold_depth == 1.0`,
+    /// `zoh_hold_depth_eff` reaches `1.0` (`-325+ dB` hard hold for `kappa_h == 1.0`) while the
+    /// coupled wire clock ratio `rho_zoh = 1.0 - min(zoh_hold_depth, OP_N_PRE_MAX_ZOH_HOLD_DEPTH)`
+    /// stays floored at `1e-4` (`~4.8 Hz`, rate-invariant across `44.1..192 kHz`).
+    #[inline(always)]
+    #[must_use]
+    pub fn from_params_with_zoh_depth(
+        gamma_bc: f32,
+        zoh_hold_depth: f32,
+        zoh_hold_depth_eff: f32,
+        beta_q: f32,
+        s_q: f32,
+        kappa_h: f32,
+        rho_vm: f32,
+    ) -> Self {
+        let gamma = clamp_nan_to(gamma_bc, 0.0, 1.0, 0.0);
+        let z_h_clk = clamp_nan_to(zoh_hold_depth, 0.0, super::OP_N_PRE_MAX_ZOH_HOLD_DEPTH, 0.0);
+        let z_h_eff = clamp_nan_to(zoh_hold_depth_eff, 0.0, OP_N_PRE_V4_MAX_ZOH_HOLD_DEPTH, 0.0);
+        let beta = clamp_nan_to(beta_q, 0.0, OP_N_PRE_MAX_BETA_Q, 0.0);
+        let s_q_c = clamp_nan_to(s_q, 0.0, 1.0, 0.0);
+        let kappa_c = clamp_nan_to(kappa_h, 0.0, 1.0, 0.0);
+        let inc_q32 = compute_op_n_pre_v4_inc_q32_from_rho(1.0 - z_h_clk, z_h_eff, rho_vm);
         let d_scale = exp2_clamped16_f32(beta);
         let delta_step = exp2_clamped16_f32(-beta);
         let w = (1.0 - s_q_c).max(OP_N_PRE_MIN_DEADZONE_WIDTH);
@@ -546,5 +605,56 @@ mod tests {
         let (qb_l, qb_r) = st_beta0.step_stereo(0.375, -0.625, &beta0);
         assert_eq!(qb_l.to_bits(), 0.375_f32.to_bits());
         assert_eq!(qb_r.to_bits(), (-0.625_f32).to_bits());
+
+        // `from_params_with_zoh_depth` aligns with `from_params` at matching clock ratios and
+        // preserves active rate-invariant ~4.8 Hz clock floor + hard `-325+ dB` hold at `z_h = 1.0`.
+        let h_zoh =
+            OpNPreV4Hoisted::from_params_with_zoh_depth(1.0, 0.5, 1.0, 4.0, 0.75, 0.5, 0.25);
+        assert_eq!(h_zoh.inc_q32, 0x2000_0000);
+        assert_eq!(
+            h_zoh.inc_q32,
+            OpNPreV4Hoisted::from_params(1.0, 1.0, -1.0, 4.0, 0.75, 0.5, 0.25).inc_q32
+        );
+        assert_eq!(
+            OpNPreV4Hoisted::from_params_with_zoh_depth(1.0, 0.75, 1.0, 4.0, 0.75, 0.5, 0.5)
+                .inc_q32,
+            OpNPreV4Hoisted::from_params(1.0, 1.0, -2.0, 4.0, 0.75, 0.5, 0.5).inc_q32
+        );
+        assert_eq!(h_zoh.zoh_hold_depth_eff, 1.0);
+        assert_eq!(h_zoh.kappa_h, 0.5);
+        assert_eq!(
+            OpNPreV4Hoisted::from_params_with_zoh_depth(1.0, 0.5, 0.0, 4.0, 1.0, 0.0, 1.0).inc_q32,
+            0
+        );
+
+        for (rho_vm, expected_inc) in [
+            (1.0_f32, 429_568_u32),
+            (0.5_f32, 214_784_u32),
+            (0.25_f32, 107_392_u32),
+        ] {
+            let full =
+                OpNPreV4Hoisted::from_params_with_zoh_depth(0.0, 1.0, 1.0, 0.0, 1.0, 1.0, rho_vm);
+            assert_eq!(full.inc_q32, expected_inc);
+            assert_eq!(full.zoh_hold_depth_eff, 1.0);
+            assert_ne!(full.inc_q32, 0);
+        }
+        let h_full = OpNPreV4Hoisted::from_params_with_zoh_depth(0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0);
+        let mut st_full = OpNPreV4HotState::zero();
+        let mut hold_err2 = 0.0_f64;
+        let mut hold_ref2 = 0.0_f64;
+        let mut id_held = 0.0_f64;
+        let mut id_phase = 0_u32;
+        for n in 0..16 {
+            let x = (0.29 * (n as f64) + 0.1).sin() as f32;
+            let (yl, _) = st_full.step_stereo(x, x, &h_full);
+            let next_p = id_phase.wrapping_add(h_full.inc_q32);
+            if next_p < id_phase {
+                id_held = f64::from(x);
+            }
+            id_phase = next_p;
+            hold_err2 += (f64::from(yl) - id_held).powi(2);
+            hold_ref2 += id_held * id_held;
+        }
+        assert!(hold_err2 == 0.0 || 10.0 * (hold_err2 / hold_ref2).log10() <= -325.0);
     }
 }

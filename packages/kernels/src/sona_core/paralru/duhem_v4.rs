@@ -163,6 +163,65 @@ pub fn step_paralru_duhem_v4_stereo8<S: StereoVec8>(
     v_new
 }
 
+/// Pre-broadcasted `StereoVec8` half-vector coefficients for chunk-hoisted Selective-Duhem
+/// `ParaLRU` v4 execution (`ref[dsp.op-n.core.matryoshka-blocks]`).
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct ParaLruDuhemHoistedCoeffs<V: KernelVec4> {
+    pub a_rel: V,
+    pub a_atk: V,
+    pub kap_one_minus_eta: V,
+    pub gam: V,
+    pub eta: V,
+    pub one_minus_eta: V,
+}
+
+/// Chunk-hoisted smooth Selective-Duhem `ParaLRU` stereo step using pre-broadcasted `StereoVec8`
+/// registers (`0-ULP` bit-identical to [`step_paralru_duhem_v4_stereo8`]).
+#[inline(always)]
+pub(crate) fn step_paralru_duhem_v4_hoisted_stereo8<S: StereoVec8>(
+    u_rect: S,
+    flux_inc: S,
+    v_state: &mut S,
+    coeffs: &ParaLruDuhemHoistedCoeffs<S::Half>,
+) -> S {
+    let zero_h = S::Half::zero();
+    let zero = S::zero();
+    let one = S::splat(1.0);
+    let neg_one = S::splat(-1.0);
+
+    let flux_abs = flux_inc
+        .flush_recursive_state()
+        .abs()
+        .min(S::splat(MAX_DUHEM_FLUX_ABS));
+    let duhem_mod = S::select_le_half(coeffs.gam, zero_h, zero, flux_abs.mul_half(coeffs.gam));
+    let denom = one.add(duhem_mod);
+    let inv_denom = S::select_le(duhem_mod, zero, one, denom.rcp_ge1_nr2());
+    let rho = one.fms_half(coeffs.a_atk, inv_denom).clamp(zero, one);
+
+    let d = v_state.mul_half(coeffs.a_rel);
+    let z = u_rect.fms_half(coeffs.kap_one_minus_eta, d);
+    let z_bar = z.clamp(neg_one, one);
+    let z_bar2 = z_bar.mul(z_bar);
+    let psi_1 = z_bar.mul(one.fms(S::splat(ONE_THIRD_F32), z_bar2));
+    let (phi_rect, _) = soft_rect_quartic_stereo8(z);
+    let phi_eta = S::select_le_half(
+        coeffs.eta,
+        zero_h,
+        phi_rect,
+        phi_rect
+            .mul_half(coeffs.one_minus_eta)
+            .fma_half(coeffs.eta, psi_1),
+    );
+    let keep = one.fms_half(coeffs.eta, rho);
+    let v_new = keep
+        .mul(d)
+        .fma(rho, phi_eta)
+        .flush_recursive_state()
+        .add(zero);
+    *v_state = v_new;
+    v_new
+}
+
 /// Steps `valid_len.min(N)` stereo frames through smooth SONA v4.0 Selective-Duhem `ParaLRU` +
 /// stereo linking (`0-ULP` parity with [`step_paralru_duhem_v4_stereo8`]).
 #[inline]

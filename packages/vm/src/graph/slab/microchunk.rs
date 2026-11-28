@@ -19,7 +19,7 @@ use crate::types::VmError;
 
 use super::layout::SonaHotSlab;
 use convolver_chunk::step_convolver_frame;
-use core_step::{step_core_subsample, step_op_p_1x};
+use core_step::step_core_subsample;
 use telemetry::{BlockTelemetry, finalize_frame_output_with_telem};
 
 pub use core_step::evaluate_matryoshka_core_quads;
@@ -78,10 +78,12 @@ fn step_transport_top_via_slab<B: GraphBackend>(
     Ok(reads)
 }
 
-#[inline(always)]
+#[cfg_attr(feature = "profile-stages", inline(never))]
+#[cfg_attr(not(feature = "profile-stages"), inline(always))]
 fn step_transport_top_chunk4_via_slab<B: GraphBackend>(
     slab: &mut SonaHotSlab<'_, B>,
-) -> Result<[[QuadTopRead; TRANSPORT_MAX_QUADS]; 4], VmError> {
+    reads_4: &mut [[QuadTopRead; TRANSPORT_MAX_QUADS]; 4],
+) -> Result<(), VmError> {
     let cold = &mut slab.cold.as_mut_slice()[0];
     let active_q = cold.active_transport_quads.min(TRANSPORT_MAX_QUADS);
     let quad_refs = [
@@ -90,7 +92,6 @@ fn step_transport_top_chunk4_via_slab<B: GraphBackend>(
         &mut slab.pro_delta.transport_quad2,
         &mut slab.ultra_delta.transport_quad3,
     ];
-    let mut reads_4 = [[QuadTopRead::default(); TRANSPORT_MAX_QUADS]; 4];
     for q in 0..active_q {
         let ring = resolve_quad_ring(
             q,
@@ -107,7 +108,7 @@ fn step_transport_top_chunk4_via_slab<B: GraphBackend>(
             reads_4[f][q] = q_reads[f];
         }
     }
-    Ok(reads_4)
+    Ok(())
 }
 
 pub(super) struct TransportEndFrameOut {
@@ -178,22 +179,13 @@ fn step_post_sensory_with_reads<B: GraphBackend>(
     u_sense_r: f32,
     tel: &mut BlockTelemetry,
 ) -> Result<(f32, f32), VmError> {
-    let op_p_1x = step_op_p_1x(slab, u_sense_l, u_sense_r);
-    tel.last_op_p_iq_lr = op_p_1x.iq_lr;
-    tel.last_op_p_feat = op_p_1x.feat;
     let wet_scale = eval_crossbar_wet_scale(slab.cold().latched_stage_params[15]);
     let op_t_gain = slab.cold().base_op_t_gain * wet_scale;
     let (t_cb_l, t_cb_r) = eval_op_t_crossbar_taps(slab, reads, op_t_gain);
     let (s0_l, s0_r) = (u_sense_l + t_cb_l, u_sense_r + t_cb_r);
 
-    let (d_scale, delta_step) = (
-        slab.cold().op_n_pre_hoisted.d_scale,
-        slab.cold().op_n_pre_hoisted.delta_step,
-    );
-    let (ux_l, ux_r) = slab
-        .lite
-        .op_n_pre
-        .step_stereo(s0_l, s0_r, d_scale, delta_step);
+    let op_n_hoisted = slab.cold().op_n_pre_hoisted;
+    let (ux_l, ux_r) = slab.lite.op_n_pre.step_stereo(s0_l, s0_r, &op_n_hoisted);
     tel.last_in = [ux_l, ux_r];
 
     let (m_core, is_master) = {
@@ -212,25 +204,25 @@ fn step_post_sensory_with_reads<B: GraphBackend>(
     let [pre_l, pre_r, dir_l, dir_r] = match (is_master, m_core) {
         (false, 2) => {
             let up = slab.lite.live_os.upsample_stereo(ux_l, ux_r);
-            let s0 = step_core_subsample(slab, &op_p_1x, 2, 0, (up[0][0], up[0][1]));
-            let s1 = step_core_subsample(slab, &op_p_1x, 2, 1, (up[1][0], up[1][1]));
+            let s0 = step_core_subsample(slab, m_core, (up[0][0], up[0][1]), tel);
+            let s1 = step_core_subsample(slab, m_core, (up[1][0], up[1][1]), tel);
             slab.lite.live_os.downsample_4ch::<B>(s0, s1)
         }
         (true, 4) => {
             let up = slab.cold_mut().master_os.upsample_1x_to_4x(ux_l, ux_r);
             let mut sub = [[0.0_f32; 4]; 4];
             for s in 0..4 {
-                sub[s] = step_core_subsample(slab, &op_p_1x, 4, s, (up[s][0], up[s][1]));
+                sub[s] = step_core_subsample(slab, m_core, (up[s][0], up[s][1]), tel);
             }
             slab.cold_mut().master_os.downsample_4x_to_1x::<B>(sub)
         }
         (true, 2) => {
             let up = slab.cold_mut().master_os.upsample_1x_to_2x(ux_l, ux_r);
-            let s0 = step_core_subsample(slab, &op_p_1x, 2, 0, (up[0][0], up[0][1]));
-            let s1 = step_core_subsample(slab, &op_p_1x, 2, 1, (up[1][0], up[1][1]));
+            let s0 = step_core_subsample(slab, m_core, (up[0][0], up[0][1]), tel);
+            let s1 = step_core_subsample(slab, m_core, (up[1][0], up[1][1]), tel);
             slab.cold_mut().master_os.downsample_2x_to_1x::<B>([s0, s1])
         }
-        _ => step_core_subsample(slab, &op_p_1x, 1, 0, (ux_l, ux_r)),
+        _ => step_core_subsample(slab, m_core, (ux_l, ux_r), tel),
     };
     tel.last_s2_dir = [pre_l, pre_r, dir_l, dir_r];
 

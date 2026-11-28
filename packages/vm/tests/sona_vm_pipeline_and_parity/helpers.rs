@@ -113,6 +113,9 @@ pub(crate) fn make_core_quad(q: usize) -> CoreQuadWire {
             [U16::new(0); 4]
         },
         c_u_fp16: fp16_arr([0.20, 0.18, 0.20, 0.22]),
+        g0_fp16: fp16_arr([1.0; 4]),
+        g_inf_fp16: fp16_arr([1.0; 4]),
+        out_gain_fp16: fp16_arr([1.0; 4]),
         wavefolder_mix_fp16: [
             U16::new(pack_wf_mix_and_rect_sign_fp16(0.04, 1.0)),
             U16::new(pack_wf_mix_and_rect_sign_fp16(0.03, 1.0)),

@@ -8,12 +8,16 @@
 
 use core::mem::{align_of, size_of};
 
-use dnam_kernels::{KautzQuadState, algebraic_unit_rotor_f32, step_kautz_quad_stereo8};
+use dnam_kernels::{
+    KautzQuadState, StereoVec8, algebraic_unit_rotor_f32, fp16_to_f32, scrub_and_flush_f32_bits,
+    step_kautz_quad_stereo8,
+};
 
 use crate::bin::arena_wire::KautzSoaBlockWire;
 use crate::math::{
     MathBackend, SimdVec4, clamp_finite_f32, const_abs_f32, const_abs_f64, exp2_signed_oct_f32,
-    powf_f64, rcp_nr6_f64, rsqrt_nr3_vec4, sanitize_finite_f32, sqrt_f64,
+    flush_recursive_state_f32, powf_f64, rcp_nr6_f64, round_half_away_f64, rsqrt_nr3_vec4,
+    sanitize_finite_f32, sqrt_f64,
 };
 use crate::types::VmError;
 
@@ -110,6 +114,46 @@ pub struct KautzStereoBank4 {
 const _: () = assert!(size_of::<KautzStereoBank4>() == 176);
 const _: () = assert!(align_of::<KautzStereoBank4>() == 16);
 
+/// Steps one stereo frame on hoisted [`KautzQuadState`] with per-pair `4`-lane inputs
+/// `(u_l[0..4], u_r[0..4])`, enabling register-resident `4`-frame chunk loops with `0-ULP` parity
+/// against [`KautzStereoBank4::step_stereo_lanes`].
+#[inline(always)]
+pub fn step_kautz_quad_lanes_stereo8<B: MathBackend>(
+    ks: &mut KautzQuadState<B::Vec4>,
+    u_l: [f32; 4],
+    u_r: [f32; 4],
+) -> (f32, f32) {
+    let ul_v = B::Vec4::load(&u_l.map(scrub_and_flush_f32_bits));
+    let ur_v = B::Vec4::load(&u_r.map(scrub_and_flush_f32_bits));
+    let x = B::Stereo8::from_lr(ul_v, ur_v);
+    let z_re = B::Stereo8::from_lr(ks.z_re_l, ks.z_re_r).flush_recursive_state();
+    let z_im = B::Stereo8::from_lr(ks.z_im_l, ks.z_im_r).flush_recursive_state();
+    let alpha_re = B::Stereo8::broadcast_half(ks.alpha_re);
+    let alpha_im = B::Stereo8::broadcast_half(ks.alpha_im);
+    let b_re = B::Stereo8::broadcast_half(ks.b_re);
+    let c_re = B::Stereo8::from_lr(ks.c_re_l, ks.c_re_r);
+    let c_im = B::Stereo8::from_lr(ks.c_im_l, ks.c_im_r);
+
+    let next_re = b_re
+        .mul(x)
+        .fma(alpha_re, z_re)
+        .fms(alpha_im, z_im)
+        .flush_recursive_state();
+    let next_im = alpha_re
+        .mul(z_im)
+        .fma(alpha_im, z_re)
+        .flush_recursive_state();
+    (ks.z_re_l, ks.z_re_r) = next_re.into_lr();
+    (ks.z_im_l, ks.z_im_r) = next_im.into_lr();
+
+    let modal = c_re.mul(next_re).fms(c_im, next_im);
+    let (sum_l, sum_r) = modal.horizontal_sum_lr();
+    (
+        flush_recursive_state_f32(2.0 * sum_l),
+        flush_recursive_state_f32(2.0 * sum_r),
+    )
+}
+
 impl KautzStereoBank4 {
     /// Zeroes both Left and Right stereo modal states while preserving coefficients.
     #[inline]
@@ -152,6 +196,21 @@ impl KautzStereoBank4 {
     pub fn step_stereo<B: MathBackend>(&mut self, x_l: f32, x_r: f32) -> (f32, f32) {
         let mut ks = self.to_kernel_state::<B>();
         let out = step_kautz_quad_stereo8::<B::Stereo8>(&mut ks, x_l, x_r);
+        self.store_kernel_state::<B>(&ks);
+        out
+    }
+
+    /// Steps one stereo frame with per-pair `4`-lane inputs `(u_l[0..4], u_r[0..4])`, enabling
+    /// per-pair `onset_delay_samp` lookback and stereo cross-feed `c_cross` with `0-ULP` parity
+    /// against [`Self::step_stereo`] when `u_l == [x_l; 4]` and `u_r == [x_r; 4]`.
+    #[inline(always)]
+    pub fn step_stereo_lanes<B: MathBackend>(
+        &mut self,
+        u_l: [f32; 4],
+        u_r: [f32; 4],
+    ) -> (f32, f32) {
+        let mut ks = self.to_kernel_state::<B>();
+        let out = step_kautz_quad_lanes_stereo8::<B>(&mut ks, u_l, u_r);
         self.store_kernel_state::<B>(&ks);
         out
     }
@@ -212,6 +271,10 @@ pub struct KautzColdSlewState {
     pub host_b_gamma: [f32; MAX_KAUTZ_PAIRS],
     /// Precomputed `1.0 / max(1.0 - r_host^2, 1e-7)` for division-free `3 kHz` orthonormal rescale.
     pub host_inv_1mr2: [f32; MAX_KAUTZ_PAIRS],
+    /// ZOH-rescaled per-pair onset delays in `[0, 1_023]` host samples (`KautzSoaBlockWire[16..24]`).
+    pub onset_delay_samp: [[u16; 4]; MAX_KAUTZ_BANKS],
+    /// Stereo cross-coupling onset gains per pair (`KautzSoaBlockWire[24..32]`).
+    pub c_cross: [[f32; 4]; MAX_KAUTZ_BANKS],
     /// Previous `3 kHz` `oct` control slot value.
     pub last_oct: f32,
     /// Previous `3 kHz` `damp` control slot value.
@@ -229,6 +292,8 @@ impl Default for KautzColdSlewState {
             host_poles: [(KAUTZ_R_MIN, 0.0); MAX_KAUTZ_PAIRS],
             host_b_gamma: [0.0; MAX_KAUTZ_PAIRS],
             host_inv_1mr2: [1.0; MAX_KAUTZ_PAIRS],
+            onset_delay_samp: [[0; 4]; MAX_KAUTZ_BANKS],
+            c_cross: [[0.0; 4]; MAX_KAUTZ_BANKS],
             last_oct: 0.0,
             last_damp: 0.0,
             prev_oct: 0.0,
@@ -360,10 +425,21 @@ pub fn hydrate_kautz_slice_and_zoh(
         return Err(VmError::InvalidSampleRate);
     }
     let is_48k = const_abs_f64(rho_vm - 1.0) < RHO_UNITY_EPS_F64;
+    let inv_rho = rcp_nr6_f64(rho_vm);
 
     for (blk_idx, blk) in blocks.iter().enumerate() {
         let bank = &mut banks[blk_idx];
         for lane in 0..4 {
+            let onset_48k = blk.onset_delay_samp[lane].get().min(1_023);
+            let onset_host = if is_48k {
+                onset_48k
+            } else {
+                (round_half_away_f64(f64::from(onset_48k) * inv_rho) as usize).min(1_023) as u16
+            };
+            slew.onset_delay_samp[blk_idx][lane] = onset_host;
+            slew.c_cross[blk_idx][lane] =
+                clamp_finite_f32(fp16_to_f32(blk.c_cross_fp16[lane].get()), -2.0, 2.0, 0.0);
+
             let m = blk_idx * 4 + lane;
             let r_raw = blk.r_low[lane].get();
             let r_base_48k = clamp_finite_f32(r_raw, 0.0, KAUTZ_R_MAX, 0.0);

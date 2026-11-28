@@ -4,7 +4,8 @@
 #![forbid(unsafe_code)]
 
 use dnam_kernels::{
-    MAX_PARALRU_R_F32, OP_N_PRE_MAX_BETA_Q, OP_N_PRE_MAX_ZOH_HOLD_DEPTH, OpNPreHoisted,
+    DC_BLOCKER_5HZ_48K_F32, ErSparseBankHot, MAX_PARALRU_R_F32, OP_N_PRE_MAX_BETA_Q,
+    OP_N_PRE_V4_MAX_ZOH_HOLD_DEPTH, OpNPreV4Hoisted, T1_PLUS_DEFAULT_SUB_LPF_96K_F32, T1PlusParams,
 };
 use zerocopy::byteorder::little_endian::{F32, U16};
 
@@ -13,13 +14,14 @@ use crate::bin::{
     DNBN_FLAG_WET_POLARITY_INV, DnamBinView, OpNPreBaseWire, SONA_META_OS_EXT_PRESENT,
 };
 use crate::graph::GraphBackend;
+use crate::graph::convolver::high_sr::hydrate_er_sparse_bank_wire;
 use crate::graph::convolver::kautz::{
     KautzPrefixOverride, MAX_KAUTZ_BANKS, MAX_KAUTZ_PAIRS, hydrate_kautz_slice_and_zoh,
 };
 use crate::graph::zoh::{ZohRateContext, rescale_paralru_lane};
 use crate::math::{
-    clamp_finite_f32, const_abs_f64, f32_to_fp16, fp16_to_f32, powf_f64, rescale_tpt_svf_g_zoh,
-    sanitize_finite_f32,
+    clamp_finite_f32, const_abs_f64, f32_to_fp16, fp16_to_f32, powf_f64, rescale_real_pole_zoh,
+    rescale_tpt_svf_g_zoh, sanitize_finite_f32,
 };
 use crate::types::{Tier, VmError};
 
@@ -76,16 +78,23 @@ const _: () = assert!(
 );
 const _: () = assert!(ULTRA_CTRL_ADAA_END == 80 && ULTRA_CTRL_LRU_END == 160);
 
-/// Computes hoisted [`OpNPreHoisted`] parameters with ZOH hold-depth exponentiation
-/// `z_h_eff = z_h^rho_vm` (`0` when `z_h <= 0`, exact `z_h` when `|rho_vm - 1.0| < 1e-12`).
+/// Computes hoisted [`OpNPreV4Hoisted`] parameters with ZOH hold-depth exponentiation
+/// `z_h_eff = z_h^rho_vm` (`0` when `z_h <= 0`, `1.0` when `z_h >= 1.0`, exact `z_h` when
+/// `|rho_vm - 1.0| < 1e-12`).
+///
+/// Note: `z_h >= 1.0` preserves full `-325+ dB` hold depth (`z_h_eff == 1.0`) while flooring the
+/// coupled ZOH clock ratio at `1.0 - OP_N_PRE_MAX_ZOH_HOLD_DEPTH` (`1e-4`, `~4.8 Hz`
+/// rate-invariant across `44.1..192 kHz`); `inc_q32 == 0` always means `1x` pass-through.
 #[inline]
 pub(crate) fn compute_op_n_pre_hoisted(
     gamma_bc: f32,
     zoh_hold_depth: f32,
     beta_q: f32,
+    s_q: f32,
+    kappa_h: f32,
     rho_vm: f32,
-) -> OpNPreHoisted {
-    let z_h = clamp_finite_f32(zoh_hold_depth, 0.0, OP_N_PRE_MAX_ZOH_HOLD_DEPTH, 0.0);
+) -> OpNPreV4Hoisted {
+    let z_h = clamp_finite_f32(zoh_hold_depth, 0.0, OP_N_PRE_V4_MAX_ZOH_HOLD_DEPTH, 0.0);
     let rho = if rho_vm.is_finite() && rho_vm > 0.0 {
         rho_vm
     } else {
@@ -93,20 +102,22 @@ pub(crate) fn compute_op_n_pre_hoisted(
     };
     let z_h_eff = if z_h <= 0.0 {
         0.0
+    } else if z_h >= OP_N_PRE_V4_MAX_ZOH_HOLD_DEPTH {
+        OP_N_PRE_V4_MAX_ZOH_HOLD_DEPTH
     } else if const_abs_f64(f64::from(rho) - 1.0) < RHO_UNITY_EPS_F64 {
         z_h
     } else {
-        (powf_f64(f64::from(z_h), f64::from(rho)) as f32).clamp(0.0, OP_N_PRE_MAX_ZOH_HOLD_DEPTH)
+        (powf_f64(f64::from(z_h), f64::from(rho)) as f32).clamp(0.0, OP_N_PRE_V4_MAX_ZOH_HOLD_DEPTH)
     };
-    OpNPreHoisted::from_params_with_zoh_depth(gamma_bc, z_h, z_h_eff, beta_q, rho)
+    OpNPreV4Hoisted::from_params_with_zoh_depth(gamma_bc, z_h, z_h_eff, beta_q, s_q, kappa_h, rho)
 }
 
-fn pack_fir_tiles(dst: &mut [[[f32; 4]; 4]], src: &[f32]) {
+fn pack_fir_tiles_fp16(dst: &mut [[[u16; 4]; 4]], src: &[f32]) {
     for (t, tile) in dst.iter_mut().enumerate() {
         let base = t * 16;
         for g in 0..4 {
             for l in 0..4 {
-                tile[g][l] = src[base + g * 4 + l];
+                tile[g][l] = f32_to_fp16(src[base + g * 4 + l]);
             }
         }
     }
@@ -204,34 +215,121 @@ pub(super) fn apply_tier_weights_and_rescale<B: GraphBackend>(
         (powf_f64(f64::from(ro), zoh.rho_vm) as f32).clamp(0.0, RO_POLE_MAX_EFFECTIVE)
     };
     slab.lite.tank_dry_mix_eff_fp16 = f32_to_fp16(slab.cold().base_tank_dry_mix);
+    let (wire_er_lite, wire_er_full, wire_cb, meta_flags, base_op_n) = {
+        let cold = slab.cold();
+        (
+            cold.wire_er_lite,
+            cold.wire_er_full,
+            cold.wire_crossbar,
+            cold.meta_flags,
+            cold.base_op_n_pre,
+        )
+    };
+    slab.lite.er_sparse_lite = hydrate_er_sparse_bank_wire(&wire_er_lite, zoh.rho_vm);
+    slab.full_delta.er_sparse_full = if tier >= Tier::Full {
+        hydrate_er_sparse_bank_wire(&wire_er_full, zoh.rho_vm)
+    } else {
+        ErSparseBankHot::zero()
+    };
+
+    let op_p_active = (meta_flags & SONA_META_OS_EXT_PRESENT) != 0;
+    let pole_trk_48k = if op_p_active {
+        clamp_finite_f32(wire_cb.op_p_pole_trk.get(), 0.0, MAX_PARALRU_R_F32, 0.0)
+    } else {
+        0.0
+    };
+    let t1_plus_params = T1PlusParams {
+        pole_trk: if pole_trk_48k <= 0.0 {
+            0.0
+        } else {
+            rescale_real_pole_zoh(pole_trk_48k, zoh.rho_core)
+        },
+        pole_env_dc: rescale_real_pole_zoh(DC_BLOCKER_5HZ_48K_F32, zoh.rho_core),
+        pole_sub: rescale_real_pole_zoh(
+            T1_PLUS_DEFAULT_SUB_LPF_96K_F32,
+            96_000.0 * zoh.inv_f_s_core(),
+        ),
+        alpha_oct: if op_p_active {
+            clamp_finite_f32(
+                fp16_to_f32(wire_cb.op_p_alpha_oct_fp16.get()),
+                -4.0,
+                4.0,
+                0.0,
+            )
+        } else {
+            0.0
+        },
+        beta_oc2: if op_p_active {
+            clamp_finite_f32(
+                fp16_to_f32(wire_cb.op_p_beta_oc2_fp16.get()),
+                -4.0,
+                4.0,
+                0.0,
+            )
+        } else {
+            0.0
+        },
+        stereo_mix: if op_p_active {
+            clamp_finite_f32(
+                fp16_to_f32(wire_cb.op_p_stereo_mix_fp16.get()),
+                -4.0,
+                4.0,
+                0.0,
+            )
+        } else {
+            0.0
+        },
+        sub_band_mix: if op_p_active {
+            clamp_finite_f32(
+                fp16_to_f32(wire_cb.op_p_sub_band_mix_fp16.get()),
+                -4.0,
+                4.0,
+                0.0,
+            )
+        } else {
+            0.0
+        },
+    };
+    let op_n_pre_hoisted = compute_op_n_pre_hoisted(
+        base_op_n.gamma_bc.get(),
+        base_op_n.zoh_hold_depth.get(),
+        fp16_to_f32(base_op_n.beta_q_fp16.get()),
+        1.0,
+        fp16_to_f32(base_op_n.kappa_h_fp16.get()),
+        zoh.rho_vm as f32,
+    );
+    slab.lite.op_n_pre.apply_hoisted(&op_n_pre_hoisted);
+
     let cold = slab.cold_mut();
+    cold.t1_plus_params = t1_plus_params;
+    cold.op_n_pre_hoisted = op_n_pre_hoisted;
     cold.active_kautz_blocks = active_banks;
     cold.active_transport_quads = t_idx + 1;
 
     let (fir_l, fir_r) = (slab.cold().tier_fir_l[t_idx], slab.cold().tier_fir_r[t_idx]);
-    pack_fir_tiles(&mut slab.lite.fir_weights_l, &fir_l[0..LITE_FIR_END]);
-    pack_fir_tiles(&mut slab.lite.fir_weights_r, &fir_r[0..LITE_FIR_END]);
-    pack_fir_tiles(
+    pack_fir_tiles_fp16(&mut slab.lite.fir_weights_l, &fir_l[0..LITE_FIR_END]);
+    pack_fir_tiles_fp16(&mut slab.lite.fir_weights_r, &fir_r[0..LITE_FIR_END]);
+    pack_fir_tiles_fp16(
         &mut slab.full_delta.fir_weights_l_full,
         &fir_l[LITE_FIR_END..FULL_FIR_END],
     );
-    pack_fir_tiles(
+    pack_fir_tiles_fp16(
         &mut slab.full_delta.fir_weights_r_full,
         &fir_r[LITE_FIR_END..FULL_FIR_END],
     );
-    pack_fir_tiles(
+    pack_fir_tiles_fp16(
         &mut slab.pro_delta.fir_weights_l_pro,
         &fir_l[FULL_FIR_END..PRO_FIR_END],
     );
-    pack_fir_tiles(
+    pack_fir_tiles_fp16(
         &mut slab.pro_delta.fir_weights_r_pro,
         &fir_r[FULL_FIR_END..PRO_FIR_END],
     );
-    pack_fir_tiles(
+    pack_fir_tiles_fp16(
         &mut slab.ultra_delta.fir_weights_l_ultra,
         &fir_l[PRO_FIR_END..ULTRA_FIR_END],
     );
-    pack_fir_tiles(
+    pack_fir_tiles_fp16(
         &mut slab.ultra_delta.fir_weights_r_ultra,
         &fir_r[PRO_FIR_END..ULTRA_FIR_END],
     );
@@ -270,6 +368,10 @@ pub(super) fn apply_tier_weights_and_rescale<B: GraphBackend>(
     for b in 0..active_banks {
         *slab.kautz_bank_mut(b) = banks_tmp[b];
     }
+    crate::graph::slab::microchunk::core_step::lin_bypass::refresh_quad_lin_bypass_mask(slab);
+    crate::graph::slab::layout::refresh_core_static_cache(slab);
+    crate::graph::slab::layout::refresh_sensory_regs_cache(slab);
+    slab.cold_mut().core_cache.hoist_initialized = false;
     Ok(())
 }
 
@@ -334,7 +436,7 @@ pub(super) fn populate_crossbar_and_core_quads<B: GraphBackend>(
             zoh_hold_depth: F32::new(clamp_finite_f32(
                 cb.op_n_pre_base.zoh_hold_depth.get(),
                 0.0,
-                OP_N_PRE_MAX_ZOH_HOLD_DEPTH,
+                OP_N_PRE_V4_MAX_ZOH_HOLD_DEPTH,
                 0.0,
             )),
             beta_q_fp16: U16::new(f32_to_fp16(clamp_finite_f32(
@@ -359,8 +461,6 @@ pub(super) fn populate_crossbar_and_core_quads<B: GraphBackend>(
         }
     };
     slab.lite.live_os.reset();
-    slab.lite.op_p_prev_iq_lr = [0.0; 4];
-    slab.lite.op_p_prev_feat = [0.0; 4];
 
     let cold = slab.cold_mut();
     cold.wire_crossbar = *cb;
@@ -371,6 +471,8 @@ pub(super) fn populate_crossbar_and_core_quads<B: GraphBackend>(
         op_n_pre_base.gamma_bc.get(),
         op_n_pre_base.zoh_hold_depth.get(),
         fp16_to_f32(op_n_pre_base.beta_q_fp16.get()),
+        1.0,
+        fp16_to_f32(op_n_pre_base.kappa_h_fp16.get()),
         1.0,
     );
     cold.base_op_p_gain = op_p_gain;
@@ -433,6 +535,7 @@ pub(super) fn populate_crossbar_and_core_quads<B: GraphBackend>(
     {
         let bits = w.get();
         slab.cold_mut().stage_latent_mods_fp16[i] = match i {
+            24..40 => clamp_finite_fp16(bits, -8.0, 8.0, 0.0),
             STAGE_LATENT_QUAD_ADAA_START..STAGE_LATENT_QUAD_ADAA_END => {
                 clamp_finite_fp16(bits, -1.5, 1.5, 0.0)
             }
@@ -476,11 +579,19 @@ mod tests {
             "tan(pi/8) expected ~0.4142, got {g2}"
         );
 
-        let unity = compute_op_n_pre_hoisted(0.75, 0.5, 4.0, 1.0);
+        let unity = compute_op_n_pre_hoisted(0.75, 0.5, 4.0, 1.0, 0.25, 1.0);
         assert_eq!(unity.zoh_hold_depth_eff, 0.5);
-        let up2x = compute_op_n_pre_hoisted(0.75, 0.5, 4.0, 0.5);
+        assert_eq!(unity.kappa_h, 0.25);
+        let up2x = compute_op_n_pre_hoisted(0.75, 0.5, 4.0, 1.0, 0.0, 0.5);
         assert!((up2x.zoh_hold_depth_eff - core::f32::consts::FRAC_1_SQRT_2).abs() < 1.0e-5);
-        let zero = compute_op_n_pre_hoisted(0.75, 0.0, 4.0, 0.5);
+        let zero = compute_op_n_pre_hoisted(0.75, 0.0, 4.0, 1.0, 0.0, 0.5);
         assert_eq!((zero.zoh_hold_depth_eff, zero.inc_q32), (0.0, 0));
+        let full_hold = compute_op_n_pre_hoisted(0.75, 1.0, 4.0, 1.0, 1.0, 0.5);
+        assert_eq!(full_hold.zoh_hold_depth_eff, 1.0);
+        assert_eq!(
+            full_hold.inc_q32,
+            dnam_kernels::compute_op_n_pre_inc_q32(dnam_kernels::OP_N_PRE_MAX_ZOH_HOLD_DEPTH, 0.5)
+        );
+        assert_eq!(full_hold.inc_q32, 214_784);
     }
 }
