@@ -37,6 +37,7 @@ const HEAVY_CAPTURE_KEYS = [
  *   sources: string,
  *   profile: "cov" | "default",
  *   allFeatures: boolean,
+ *   features: string,
  *   bins: boolean,
  *   mode: "bins" | "sharded-capture",
  *   minLines: number,
@@ -120,6 +121,7 @@ function parseCliArgs(argv) {
         sources: { type: "string" },
         profile: { type: "string", default: "cov" },
         "all-features": { type: "boolean", default: false },
+        features: { type: "string", default: "" },
         bins: { type: "boolean", default: false },
         mode: { type: "string", default: "bins" },
         "min-lines": { type: "string" },
@@ -134,6 +136,7 @@ function parseCliArgs(argv) {
   const vals = parsed.values;
   const pkg = typeof vals["package"] === "string" ? vals["package"].trim() : "";
   const sources = typeof vals["sources"] === "string" ? vals["sources"].trim() : "";
+  const features = typeof vals["features"] === "string" ? vals["features"].trim() : "";
   const profile = typeof vals["profile"] === "string" ? vals["profile"] : "cov";
   const mode = typeof vals["mode"] === "string" ? vals["mode"] : "bins";
   const thresholdRaw =
@@ -156,7 +159,7 @@ function parseCliArgs(argv) {
     minLines > 100
   ) {
     console.error(
-      "Usage: node scripts/rust-coverage.mjs --package <crate> --sources <dir> [--profile cov|default] [--all-features] [--bins] [--mode bins|sharded-capture] [--min-lines 95]",
+      "Usage: node scripts/rust-coverage.mjs --package <crate> --sources <dir> [--profile cov|default] [--all-features] [--features <csv>] [--bins] [--mode bins|sharded-capture] [--min-lines 95]",
     );
     process.exit(2);
   }
@@ -166,6 +169,7 @@ function parseCliArgs(argv) {
     sources,
     profile,
     allFeatures: Boolean(vals["all-features"]),
+    features,
     bins: Boolean(vals["bins"]),
     mode,
     minLines,
@@ -529,6 +533,8 @@ async function main() {
   cargoArgs.push("--package", opts.pkg);
   if (opts.allFeatures) {
     cargoArgs.push("--all-features");
+  } else if (opts.features.length > 0) {
+    cargoArgs.push("--features", opts.features);
   }
   cargoArgs.push("--lib");
   if (opts.bins) {

@@ -15,6 +15,11 @@ path = "src/lib.rs"
 [features]
 default = ["gpu-wgpu"]
 gpu-wgpu = ["dep:wgpu", "dep:pollster"]
+profile-stages = []
+hotpath = ["hotpath/hotpath"]
+hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
+hotpath-callgrind = ["hotpath", "hotpath/hotpath-callgrind"]
+hotpath-cpu = ["hotpath", "hotpath/hotpath-cpu"]
 
 [dependencies]
 dnam-kernels.workspace = true
@@ -25,7 +30,13 @@ wgpu = { workspace = true, optional = true }
 pollster = { workspace = true, optional = true }
 
 [dev-dependencies]
+criterion.workspace = true
+hotpath = { workspace = true, features = ["criterion-0-5"] }
 proptest.workspace = true
+
+[[bench]]
+name = "bench_train"
+harness = false
 
 [lints]
 workspace = true

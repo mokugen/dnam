@@ -57,7 +57,8 @@ fn all_within_envelope_bits(slice: &[f32], limit_bits: u32) -> bool {
     true
 }
 
-#[inline(always)]
+#[cfg_attr(feature = "profile-stages", inline(never))]
+#[cfg_attr(not(feature = "profile-stages"), inline(always))]
 pub(crate) fn apply_host_post_mix(
     vm_wet_pol_inv: bool,
     mono_out: bool,

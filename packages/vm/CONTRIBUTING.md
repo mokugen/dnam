@@ -32,6 +32,7 @@ cargo check -p dnam-vm --no-default-features --features alloc
 cargo check -p dnam-vm --no-default-features --target wasm32-unknown-unknown
 moon run vm:coverage
 moon run vm:bench
+moon run vm:profile
 moon check tests
 ```
 

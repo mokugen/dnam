@@ -188,6 +188,7 @@ tasks:
       - "/Cargo.lock"
       - "/packages/kernels/Cargo.toml"
       - "/packages/kernels/src/**/*"
+      - "/scripts/samply-summary.mjs"
       - "/scripts/vm-profile.mjs"
     options:
       cache: false

@@ -4,8 +4,8 @@
 //! and `< 0.2 ms` `export_runtime_dnam` emission.
 
 use std::collections::BTreeMap;
+use std::hint::black_box;
 
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use dnam_capture::CORESET_FP32_FRAMES_PER_STEM;
 use dnam_capture::proj::{
     DnamProjManifest, ProjChunkInput, ProjChunkKind, StemProvenance, StmcTrajectoryWindow,
@@ -19,6 +19,7 @@ use dnam_capture::solver::{
 };
 use dnam_capture::stimulus::{AdaptiveStimulusController, StimulusConfig, encode_coreset_fp32};
 use dnam_capture::targets::StemResponse;
+use hotpath::criterion::{Criterion, criterion_group, criterion_main};
 use zerocopy::IntoBytes;
 use zerocopy::byteorder::little_endian::U32;
 

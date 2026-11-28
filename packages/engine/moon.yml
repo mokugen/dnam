@@ -251,3 +251,40 @@ tasks:
       runInCI: false
     tags:
       - "bench"
+
+  profile:
+    type: "run"
+    command: "node"
+    args:
+      - "scripts/rust-profile.mjs"
+      - "--package"
+      - "dnam-engine"
+      - "--bench"
+      - "realtime_wcet"
+      - "--features"
+      - "profile-stages"
+      - "--harness"
+      - "custom"
+      - "--mode"
+      - "both"
+      - "--hotpath-alloc"
+    inputs:
+      - "Cargo.toml"
+      - "src/**/*"
+      - "tests/**/*"
+      - "benches/**/*"
+      - "/Cargo.toml"
+      - "/Cargo.lock"
+      - "/packages/kernels/Cargo.toml"
+      - "/packages/kernels/src/**/*"
+      - "/packages/vm/Cargo.toml"
+      - "/packages/vm/src/**/*"
+      - "/scripts/rust-profile.mjs"
+      - "/scripts/samply-summary.mjs"
+    options:
+      cache: false
+      mutex: "cargo"
+      runFromWorkspaceRoot: true
+      runInCI: false
+    tags:
+      - "bench"

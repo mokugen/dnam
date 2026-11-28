@@ -56,7 +56,7 @@ tasks:
       - "format"
 
   lint:
-    script: "cargo clippy --package dnam-capture --all-targets --all-features -- -D warnings && cargo clippy --package dnam-capture --target wasm32-unknown-unknown --all-features -- -D warnings"
+    script: "cargo clippy --package dnam-capture --all-targets --features solver,wasm-solver,gpu-wgpu -- -D warnings && cargo clippy --package dnam-capture --target wasm32-unknown-unknown --features solver,wasm-solver,gpu-wgpu -- -D warnings"
     inputs:
       - "Cargo.toml"
       - "src/**/*"
@@ -82,13 +82,7 @@ tasks:
       - "lint"
 
   typecheck:
-    command: "cargo"
-    args:
-      - "check"
-      - "--package"
-      - "dnam-capture"
-      - "--all-targets"
-      - "--all-features"
+    script: "cargo check --package dnam-capture --all-targets --features solver,wasm-solver,gpu-wgpu && cargo check --package dnam-capture --benches --features hotpath-alloc"
     inputs:
       - "Cargo.toml"
       - "src/**/*"
@@ -147,7 +141,8 @@ tasks:
       - "--"
       - "--package"
       - "dnam-capture"
-      - "--all-features"
+      - "--features"
+      - "solver,wasm-solver,gpu-wgpu"
     inputs:
       - "Cargo.toml"
       - "src/**/*"
@@ -183,7 +178,8 @@ tasks:
       - "dnam-capture"
       - "--sources"
       - "packages/capture/src"
-      - "--all-features"
+      - "--features"
+      - "solver,wasm-solver,gpu-wgpu"
       - "--mode"
       - "sharded-capture"
     inputs:
@@ -218,7 +214,8 @@ tasks:
       - "test"
       - "--package"
       - "dnam-capture"
-      - "--all-features"
+      - "--features"
+      - "solver,wasm-solver,gpu-wgpu"
       - "--release"
       - "--"
       - "--ignored"
@@ -272,6 +269,43 @@ tasks:
     options:
       cache: false
       mutex: "cargo"
+      runInCI: false
+    tags:
+      - "bench"
+
+  profile:
+    type: "run"
+    command: "node"
+    args:
+      - "scripts/rust-profile.mjs"
+      - "--package"
+      - "dnam-capture"
+      - "--bench"
+      - "bench_capture"
+      - "--features"
+      - "solver,gpu-wgpu"
+    inputs:
+      - "Cargo.toml"
+      - "src/**/*"
+      - "benches/**/*"
+      - "/Cargo.toml"
+      - "/Cargo.lock"
+      - "/scripts/rust-profile.mjs"
+      - "/scripts/samply-summary.mjs"
+      - "/packages/kernels/Cargo.toml"
+      - "/packages/kernels/src/**/*"
+      - "/packages/vm/Cargo.toml"
+      - "/packages/vm/src/**/*"
+      - "/packages/engine/Cargo.toml"
+      - "/packages/engine/src/**/*"
+      - "/packages/train/Cargo.toml"
+      - "/packages/train/src/**/*"
+      - "/packages/fixtures/Cargo.toml"
+      - "/packages/fixtures/src/**/*"
+    options:
+      cache: false
+      mutex: "cargo"
+      runFromWorkspaceRoot: true
       runInCI: false
     tags:
       - "bench"

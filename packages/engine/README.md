@@ -76,7 +76,8 @@ cargo bench -p dnam-engine --bench realtime_wcet
 cargo bench -p dnam-engine --bench pipeline
 cargo bench -p dnam-engine --bench container_and_provenance
 
-# Profiling with hotpath-rs (--profile profiling)
+# Profiling with hotpath-rs & samply (--profile profiling)
+moon run engine:profile
 HOTPATH_LIMIT=0 HOTPATH_CRITERION_ITERATIONS=500 \
   cargo bench -p dnam-engine --profile profiling --bench pipeline --features hotpath-alloc \
   -- --test --exact "process_block_128/ARM64 NEON/ultra"

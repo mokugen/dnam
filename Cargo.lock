@@ -1390,6 +1390,7 @@ dependencies = [
  "dnam-kernels",
  "dnam-train",
  "dnam-vm",
+ "hotpath",
  "postcard",
  "proptest",
  "serde",
@@ -1474,8 +1475,10 @@ dependencies = [
 name = "dnam-train"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "dnam-kernels",
  "dnam-vm",
+ "hotpath",
  "pollster",
  "proptest",
  "sha2",

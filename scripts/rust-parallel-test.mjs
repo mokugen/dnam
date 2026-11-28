@@ -13,7 +13,7 @@ import { parseArgs } from "node:util";
 const CHILD_KILL_GRACE_MS = 2_000;
 
 /**
- * @typedef {{ pkg: string, allFeatures: boolean, bins: boolean }} ParallelTestOptions
+ * @typedef {{ pkg: string, allFeatures: boolean, features: string, bins: boolean }} ParallelTestOptions
  */
 
 /** @type {Set<import("node:child_process").ChildProcess>} */
@@ -86,6 +86,7 @@ function parseCliArgs(argv) {
       options: {
         package: { type: "string" },
         "all-features": { type: "boolean", default: false },
+        features: { type: "string", default: "" },
         bins: { type: "boolean", default: false },
       },
     });
@@ -96,9 +97,10 @@ function parseCliArgs(argv) {
 
   const vals = parsed.values;
   const pkg = typeof vals["package"] === "string" ? vals["package"].trim() : "";
+  const features = typeof vals["features"] === "string" ? vals["features"].trim() : "";
   if (pkg.length === 0) {
     console.error(
-      "Usage: node scripts/rust-parallel-test.mjs --package <crate> [--all-features] [--bins]",
+      "Usage: node scripts/rust-parallel-test.mjs --package <crate> [--all-features] [--features <csv>] [--bins]",
     );
     process.exit(2);
   }
@@ -106,6 +108,7 @@ function parseCliArgs(argv) {
   return {
     pkg,
     allFeatures: Boolean(vals["all-features"]),
+    features,
     bins: Boolean(vals["bins"]),
   };
 }
@@ -191,6 +194,8 @@ async function main() {
   const cargoArgs = ["test", "--package", opts.pkg];
   if (opts.allFeatures) {
     cargoArgs.push("--all-features");
+  } else if (opts.features.length > 0) {
+    cargoArgs.push("--features", opts.features);
   }
   cargoArgs.push("--lib");
   if (opts.bins) {

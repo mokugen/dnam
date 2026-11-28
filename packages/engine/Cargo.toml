@@ -27,6 +27,7 @@ hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
 hotpath-callgrind = ["hotpath", "hotpath/hotpath-callgrind"]
 hotpath-cpu = ["hotpath", "hotpath/hotpath-cpu"]
 hotpath-cloud = ["hotpath", "hotpath/hotpath-cloud"]
+profile-stages = ["dnam-vm/profile-stages"]
 
 [dependencies]
 dnam-kernels.workspace = true

@@ -15,6 +15,10 @@ default = ["solver"]
 solver = []
 wasm-solver = []
 gpu-wgpu = ["dnam-train/gpu-wgpu"]
+hotpath = ["dep:hotpath", "hotpath/hotpath", "dnam-engine/hotpath"]
+hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc", "dnam-engine/hotpath-alloc"]
+hotpath-callgrind = ["hotpath", "hotpath/hotpath-callgrind", "dnam-engine/hotpath-callgrind"]
+hotpath-cpu = ["hotpath", "hotpath/hotpath-cpu", "dnam-engine/hotpath-cpu"]
 
 [dependencies]
 dnam-kernels.workspace = true
@@ -25,6 +29,7 @@ zerocopy = { workspace = true, features = ["std"] }
 serde = { workspace = true, features = ["std", "derive"] }
 serde_json = { workspace = true, features = ["std"] }
 sha2.workspace = true
+hotpath = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 postcard.workspace = true
@@ -32,6 +37,7 @@ postcard.workspace = true
 [dev-dependencies]
 criterion.workspace = true
 dnam-fixtures.workspace = true
+hotpath = { workspace = true, features = ["criterion-0-5"] }
 proptest.workspace = true
 
 [[bench]]

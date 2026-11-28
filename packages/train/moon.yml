@@ -44,6 +44,7 @@ tasks:
       - "Cargo.toml"
       - "src/**/*"
       - "tests/**/*"
+      - "benches/**/*"
       - "/Cargo.toml"
     tags:
       - "quality"
@@ -63,6 +64,7 @@ tasks:
       - "Cargo.toml"
       - "src/**/*"
       - "tests/**/*"
+      - "benches/**/*"
       - "/Cargo.toml"
       - "/Cargo.lock"
       - "/packages/kernels/Cargo.toml"
@@ -87,6 +89,7 @@ tasks:
       - "Cargo.toml"
       - "src/**/*"
       - "tests/**/*"
+      - "benches/**/*"
       - "/Cargo.toml"
       - "/Cargo.lock"
       - "/packages/kernels/Cargo.toml"
@@ -175,3 +178,60 @@ tasks:
       runInCI: "skip"
     tags:
       - "coverage"
+
+  bench:
+    type: "run"
+    command: "cargo"
+    args:
+      - "bench"
+      - "--package"
+      - "dnam-train"
+    inputs:
+      - "Cargo.toml"
+      - "src/**/*"
+      - "benches/**/*"
+      - "/Cargo.toml"
+      - "/Cargo.lock"
+      - "/packages/kernels/Cargo.toml"
+      - "/packages/kernels/src/**/*"
+      - "/packages/vm/Cargo.toml"
+      - "/packages/vm/src/**/*"
+      - "/tools/sona-shaders/wgsl/**/*"
+    options:
+      cache: false
+      mutex: "cargo"
+      runInCI: false
+    tags:
+      - "bench"
+
+  profile:
+    type: "run"
+    command: "node"
+    args:
+      - "scripts/rust-profile.mjs"
+      - "--package"
+      - "dnam-train"
+      - "--bench"
+      - "bench_train"
+      - "--features"
+      - "profile-stages"
+    inputs:
+      - "Cargo.toml"
+      - "src/**/*"
+      - "benches/**/*"
+      - "/Cargo.toml"
+      - "/Cargo.lock"
+      - "/scripts/rust-profile.mjs"
+      - "/scripts/samply-summary.mjs"
+      - "/packages/kernels/Cargo.toml"
+      - "/packages/kernels/src/**/*"
+      - "/packages/vm/Cargo.toml"
+      - "/packages/vm/src/**/*"
+      - "/tools/sona-shaders/wgsl/**/*"
+    options:
+      cache: false
+      mutex: "cargo"
+      runFromWorkspaceRoot: true
+      runInCI: false
+    tags:
+      - "bench"
