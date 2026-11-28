@@ -46,8 +46,8 @@ These cognitive and process standards are mandatory for every research, design, 
    - **Hard 2-Strike Stop:** If **2 consecutive attempts** fail to achieve the predicted delta (or regress another metric), **STOP editing immediately**, run the 5-layer root-cause audit above, and escalate structural blockers to the user instead of looping.
    - **Banned Smells:** Zero fixture/control-name heuristics (`REQ-1.6`/`1.9`), zero penalty-stacking over broken gradients, zero multi-minute qualification captures used as a printf debugger, and zero loosening of spec thresholds.
 
-7. **Spec-First ADRs & Canonical Documentation Hygiene (`docs/CONTRIBUTING.md`):**
-   - Update `docs/adr/` (`docs/templates/adr_template.md`, sequential `ADR-NNNN`, descriptive candidate names, `git mv NNNN-superseded-*.md` or terse `## Amendment Appendix`) and SSOT `docs/specs/` **before** changing contracts.
+7. **Spec-First ADRs, Self-Descriptive Naming & Canonical Documentation Hygiene (`docs/CONTRIBUTING.md`):**
+   - Update `docs/adr/` (`docs/templates/adr_template.md`, sequential `ADR-NNNN`, self-descriptive architectural names per `.agents/rules/descriptive-naming.md` restricting any contextual comparison shorthand strictly to immediately adjacent `docs/adr/` trade-off blocks, `git mv NNNN-superseded-*.md` or terse `## Amendment Appendix`) and SSOT `docs/specs/` **before** changing contracts.
    - Run `moon check tests` after every doc or `AGENTS.md` edit (clean-room separation in the 16 domain specs, zero raw `$` in Markdown tables, GitHub MathJax escapes, strict inline code pill ban in `docs/specs/`, prose `<= 650` chars / list `<= 240` chars, standalone `r[...]` / `verify[...]` rules, single root `AGENTS.md` `< 5,000 B` budget with zero nested `AGENTS.md` files, and required `<pkg>/CONTRIBUTING.md` guides).
 
 8. **Small Atomic Commits & Persistent Task Ledger:**
