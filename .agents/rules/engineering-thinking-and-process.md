@@ -28,7 +28,7 @@ These cognitive and process standards are mandatory for every research, design, 
      - *Physics, Sign & Causality:* Gain/sag polarity, group delay and phase dispersion, stage ordering, and sample-rate invariance (`44.1..192 kHz`).
      - *Cross-Cutting Invariants:* Determinism, live tier switching (`REQ-5.4`), `4×` offline bounce parity (`REQ-5.5`), `f32 → fp16` watermark survival (`REQ-8.5`), `64 KiB` L1D (`REQ-6.1`), `15.5 KiB` GPU SRAM (`REQ-4.2`), and `0 FDIV/FSQRT/IDIV/libm` (`REQ-6.2`).
      - *Optimization Geometry:* Check gradient conditioning, transform saturation, Hessian nullspaces, and hard-clamp dead zones—an operator that works forward but poisons gradients is broken.
-     - *Honest Cost Accounting:* Measure actual hot-loop bytes, cold-RAM spills, instructions, and GPU barriers; never ignore spills or move goalposts.
+     - *Honest Cost Accounting:* Measure actual hot-loop bytes, cold-RAM spills, instructions, allocations, GPU barriers, and `--profile profiling` CPU profiles (`samply`, `hotpath` / `hotpath-samply`, `moon run js:profile` per `.agents/rules/profiling-and-performance.md`); never guess bottlenecks from source reading alone, ignore spills, or move goalposts.
 
 4. **Zoom Out When Complexity Accretes (Structural Simplicity Over Local Patches):**
    - When fixing a failure demands special cases, compensating penalties, or multi-file workarounds, step back one architectural level and ask *what wrong abstraction, missing invariance, or dead indirection is making the simple solution hard*.
@@ -59,6 +59,6 @@ These cognitive and process standards are mandatory for every research, design, 
    - Climb from cheapest to most expensive verification; never jump to slow all-tier captures until lower tiers pass:
      - **`T0` (`< 5 s`):** Unit + `proptest!` micro-oracles, central FD (`rel_err < 1e-6`), `CPU ↔ WebGPU` parity, `REQ-7.2 ±1e9` fuzz, `0 FDIV/FSQRT/IDIV/libm` disassembly.
      - **`T1` (`< 30 s`):** Single-tier `Lite` `L1` fast-loop canary (`QualifyConfig::fast_self_test`).
-     - **`T2`:** Nested `Lite ⊂ Full ⊂ Pro ⊂ Ultra` `L1 → L2` monotonicity, `STAT uplo='U'`, live tier switching (`REQ-5.4`), `4×` bounce parity (`REQ-5.5`), L1D & WCET budgets (`REQ-6.1`).
+     - **`T2`:** Nested `Lite ⊂ Full ⊂ Pro ⊂ Ultra` `L1 → L2` monotonicity, `STAT uplo='U'`, live tier switching (`REQ-5.4`), `4×` bounce parity (`REQ-5.5`), L1D & WCET budgets (`REQ-6.1`, verified via `--profile profiling` `samply`/`hotpath` profiles + `realtime_wcet` per `.agents/rules/profiling-and-performance.md`).
      - **`T3`:** Stratified fixture waves running `L1` first (`DNAM_DIAG_STOP_AFTER_L2`) → `L2` → `L3`, committing cleanly every 1–2 certified fixtures.
      - **`T4`:** Full `CPU ↔ wgpu`, multi-SR (`44.1..192 kHz`), `REQ-8.5` watermark survival, `>= 95%` coverage, `moon check --all`, and Dual Clean-Room Critic sign-off.
