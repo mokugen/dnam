@@ -54,9 +54,7 @@ fn bench_container_and_zoh(c: &mut Criterion) {
             let rescaled = ZohRateContext::compute(
                 black_box(48_000.0),
                 black_box(96_000.0),
-                Tier::Full,
-                true,
-                false,
+                dnam_vm::RenderMode::Live,
             )
             .unwrap();
             black_box(rescaled.k_ctrl)

@@ -35,33 +35,28 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
         &mut self.patchbay
     }
 
-    /// Sets the active multi-port [`IoRoutingMode`] across live and bounce patchbays.
+    /// Sets the active multi-port [`IoRoutingMode`].
     #[inline]
     pub fn set_routing_mode(&mut self, mode: IoRoutingMode) {
         self.patchbay.set_routing_mode(mode);
-        self.bounce_patchbay.set_routing_mode(mode);
     }
 
     /// Configures WDW dry center tap selection (`PreSpatialCore` vs `DirectDry`).
     #[inline]
     pub fn set_wdw_mode(&mut self, mode: WdwDryTapMode) {
         self.patchbay.set_wdw_mode(mode);
-        self.bounce_patchbay.set_wdw_mode(mode);
     }
 
-    /// Enables or disables WDW output routing across live and bounce patchbays.
+    /// Enables or disables WDW output routing.
     #[inline]
     pub fn set_wdw_enabled(&mut self, enabled: bool) {
         self.patchbay.set_wdw_enabled(enabled);
-        self.bounce_patchbay.set_wdw_enabled(enabled);
     }
 
     /// Configures external FX return fractional latency delays in active VM samples.
     #[inline]
     pub fn configure_return_alignment(&mut self, delay_l_samples: f32, delay_r_samples: f32) {
         self.patchbay
-            .configure_return_alignment(delay_l_samples, delay_r_samples);
-        self.bounce_patchbay
             .configure_return_alignment(delay_l_samples, delay_r_samples);
     }
 
@@ -75,8 +70,6 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
         delta_r_48k: f32,
     ) {
         self.patchbay
-            .configure_parallel_alignment(mode, enabled, delta_l_48k, delta_r_48k);
-        self.bounce_patchbay
             .configure_parallel_alignment(mode, enabled, delta_l_48k, delta_r_48k);
     }
 
@@ -94,31 +87,9 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
         self.bounce_vm.set_op_t_write_enable(locked);
     }
 
-    /// Enables or disables optional live Ornstein–Uhlenbeck analog drift (`false` by default).
-    #[inline]
-    pub fn set_live_analog_drift(&mut self, enabled: bool) {
-        self.vm.set_live_analog_drift_enabled(enabled);
-    }
-
-    /// Returns whether live Ornstein–Uhlenbeck analog drift is enabled.
-    #[inline]
-    pub fn live_analog_drift_enabled(&self) -> bool {
-        self.vm
-            .slab()
-            .cold()
-            .ctrl_bus
-            .as_ref()
-            .is_some_and(|b| b.live_analog_drift_enabled)
-    }
-
     #[inline]
     pub(crate) const fn tempo_total_frames(&self) -> u64 {
         self.tempo_state.total_frames
-    }
-
-    #[inline]
-    pub(crate) fn tier_os2x(&self) -> [bool; 4] {
-        self.vm.slab().cold().tier_os2x
     }
 
     #[inline]
@@ -133,25 +104,14 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
         sample_rate_hz: u32,
         offline_bounce: bool,
     ) -> dnam_vm::ZohRateContext {
-        let tier = if self.preview_mode {
-            crate::types::Tier::Lite
-        } else if offline_bounce && self.maximize_tier_on_bounce {
-            self.max_available_tier.min(self.max_supported_tier)
-        } else {
-            self.tier
-                .min(self.max_available_tier)
-                .min(self.max_supported_tier)
-        };
         let cold = self.vm.slab().cold();
-        let os2x = cold.tier_os2x[tier.index()];
-        dnam_vm::ZohRateContext::compute(
-            cold.zoh.reference_rate_hz,
-            sample_rate_hz as f32,
-            tier,
-            os2x,
-            offline_bounce,
-        )
-        .unwrap_or(cold.zoh)
+        let mode = if offline_bounce {
+            dnam_vm::RenderMode::Master
+        } else {
+            dnam_vm::RenderMode::Live
+        };
+        dnam_vm::ZohRateContext::compute(cold.zoh.reference_rate_hz, sample_rate_hz as f32, mode)
+            .unwrap_or(cold.zoh)
     }
 
     /// Builds a wait-free-compatible [`DnamTelemetrySnapshot`] from `self.vm`, `patchbay`, and

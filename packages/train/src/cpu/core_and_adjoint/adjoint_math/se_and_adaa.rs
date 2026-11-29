@@ -23,7 +23,7 @@ const SE_RCP_FLOOR: f32 = 1.0e-30;
 const _: () = assert!(G_PRE_V_ABS_MAX * G_PRE_V_ABS_MAX == G_PRE_E_MAX);
 
 #[derive(Copy, Clone, Default)]
-pub(in crate::cpu::core_and_adjoint) struct GPreTerms {
+pub(crate) struct GPreTerms {
     pub g_pre: f32,
     pub e: f32,
     pub de: f32,
@@ -128,9 +128,7 @@ fn eval_se_bus_gains_4(
 }
 
 #[inline]
-pub(in crate::cpu::core_and_adjoint) fn needs_b_staging(
-    params: &CoreQuadV4ParamsStereo4<GpuVec4>,
-) -> bool {
+pub(crate) fn needs_b_staging(params: &CoreQuadV4ParamsStereo4<GpuVec4>) -> bool {
     let lm = params.lin_mix.to_array();
     let og = params.out_gain.to_array();
     for j in 0..4 {
@@ -525,7 +523,7 @@ pub(super) fn eval_se_and_adaa_frame_pullback(
 }
 
 /// Computes `b_all_{l,r}[frame] = g_se * a_odd_wf` for one tile when `needs_b_staging` is true.
-pub(in crate::cpu::core_and_adjoint) fn stage_b_all_for_tile(
+pub(crate) fn stage_b_all_for_tile(
     params: &CoreQuadV4ParamsStereo4<GpuVec4>,
     lane_frames: &[Vec<LaneForwardFrame>; 4],
     feature_outputs: &[Vec<[f32; 4]>],

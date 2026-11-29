@@ -331,17 +331,17 @@ mod tests {
 
     #[test]
     fn test_for_tier_exact_dimensions_masks_sentinels_and_discrete_invariance() {
-        let expected_base = [612_usize, 1_314, 2_028, 2_830];
-        let expected_ext = [637_usize, 1_359, 2_101, 2_927];
-        // Base f32 counts per tier:
-        // Block0: {1,2,3,4}*4*3 = 12/24/36/48; Blocks1..3: {3,4,5,6}*4*3 = 36/48/60/72 -> core f32: 48/72/96/120
-        // Tiles: {3,13,23,35}*16 = 48/208/368/560; Sensory: 12; Crossbar: 4; OpNPre: 3;
+        let expected_base = [708_usize, 1_314, 2_072, 2_922];
+        let expected_ext = [733_usize, 1_359, 2_145, 3_019];
+        // Base f32 counts per tier (`[3,3,2,2]` Ultra block distribution):
+        // Block0: {1,2,2,3}*4*3 = 12/24/24/36; Blocks1..3: {3,4,6,7}*4*3 = 36/48/72/84 -> core f32: 48/72/96/120
+        // Tiles: {5,13,24,37}*16 = 80/208/384/592; Sensory: 12; Crossbar: 4; OpNPre: 3;
         // Kautz poles + ro_pole: 17/25/49/65; OpT f32: {1,2,3,4}*13 = 13/26/39/52.
         let expected_base_f32 = [
-            48 + 48 + 12 + 4 + 3 + 17 + 13,
+            48 + 80 + 12 + 4 + 3 + 17 + 13,
             72 + 208 + 12 + 4 + 3 + 25 + 26,
-            96 + 368 + 12 + 4 + 3 + 49 + 39,
-            120 + 560 + 12 + 4 + 3 + 65 + 52,
+            96 + 384 + 12 + 4 + 3 + 49 + 39,
+            120 + 592 + 12 + 4 + 3 + 65 + 52,
         ];
         // Extras f32 count = only cautz.b_gamma (8/12/24/32); opt_to_lr/wet_tap/tank_dry_mix are fp16!
         let expected_ext_f32_extra = [8_usize, 12, 24, 32];
@@ -434,16 +434,16 @@ mod tests {
     #[test]
     fn test_theta_arena_partition_masks_scales_and_safe_lower_tier_grad_write() {
         let base_counts = [
-            [612_usize, 0, 0, 0, 0],
-            [612, 702, 0, 0, 0],
-            [612, 702, 714, 0, 0],
-            [612, 702, 714, 802, 0],
+            [708_usize, 0, 0, 0, 0],
+            [708, 606, 0, 0, 0],
+            [708, 606, 758, 0, 0],
+            [708, 606, 758, 850, 0],
         ];
         let ext_counts = [
-            [637_usize, 0, 0, 0, 0],
-            [637, 722, 0, 0, 0],
-            [637, 722, 742, 0, 0],
-            [637, 722, 742, 826, 0],
+            [733_usize, 0, 0, 0, 0],
+            [733, 626, 0, 0, 0],
+            [733, 626, 786, 0, 0],
+            [733, 626, 786, 874, 0],
         ];
         for ti in 0..4 {
             for (include_ext, expected) in [(false, base_counts[ti]), (true, ext_counts[ti])] {

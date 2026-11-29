@@ -23,10 +23,22 @@ pub fn evaluate_readout_spectral_magnitudes(
     sample_rate_hz: f64,
     num_freqs: usize,
 ) -> Vec<f64> {
-    let ro = if ro_pole_48k.is_finite() {
+    let ro_48k = if ro_pole_48k.is_finite() {
         ro_pole_48k.clamp(0.0, MAX_RO_POLE_48K_F64)
     } else {
         0.0
+    };
+    let sr = if sample_rate_hz.is_finite() && sample_rate_hz > 0.0 {
+        sample_rate_hz
+    } else {
+        48_000.0
+    };
+    let ro = if ro_48k <= 0.0 {
+        0.0
+    } else if (sr - 48_000.0).abs() <= 1.0e-6 {
+        ro_48k
+    } else {
+        ro_48k.powf(48_000.0 / sr).clamp(0.0, MAX_RO_POLE_48K_F64)
     };
     let g_dir = gains.first().copied().unwrap_or(0.0)
         + gains.get(2..).map_or(0.0, |tail| tail.iter().sum::<f64>());
@@ -35,8 +47,8 @@ pub fn evaluate_readout_spectral_magnitudes(
     let mut mags = Vec::with_capacity(n_f);
     for k in 0..n_f {
         let frac = (k as f64) / ((n_f - 1) as f64);
-        let f_hz = 20.0 * (sample_rate_hz * 0.45 / 20.0).powf(frac);
-        let w = 2.0 * PI * f_hz / sample_rate_hz;
+        let f_hz = 20.0 * (sr * 0.45 / 20.0).powf(frac);
+        let w = 2.0 * PI * f_hz / sr;
         let (s, c) = w.sin_cos();
         let nr = ro * (1.0 - c);
         let ni = ro * s;

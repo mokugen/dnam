@@ -20,16 +20,13 @@ pub use align::{
 };
 
 use dnam_kernels::scrub_and_flush_f32_bits;
-use dnam_vm::OFFLINE_BOUNCE_PDC_SAMPLES;
 
 const MAX_SCATTER_GAIN_F32: f32 = 4.0;
 const MAX_MS_WIDTH_F32: f32 = 2.0;
-const DRY_PDC_RING_CAPACITY: usize = 16;
+const DRY_PDC_RING_CAPACITY: usize = 64;
 const DRY_PDC_RING_MASK: usize = DRY_PDC_RING_CAPACITY - 1;
 
-const _: () = assert!(
-    DRY_PDC_RING_CAPACITY.is_power_of_two() && OFFLINE_BOUNCE_PDC_SAMPLES < DRY_PDC_RING_CAPACITY
-);
+const _: () = assert!(DRY_PDC_RING_CAPACITY.is_power_of_two() && 37 < DRY_PDC_RING_CAPACITY);
 
 /// Wet-Dry-Wet (`WDW`) center dry tap mode (`ref[dsp.router.wdw-contract]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -133,7 +130,7 @@ pub struct HostShellPatchbay {
     dry_pdc_ring: [f32; DRY_PDC_RING_CAPACITY],
     dry_pdc_ptr: usize,
     fs_vm_hz: f64,
-    offline_bounce: bool,
+    vm_latency_samples: usize,
 }
 
 impl Default for HostShellPatchbay {
@@ -168,17 +165,13 @@ impl HostShellPatchbay {
             dry_pdc_ring: [0.0; DRY_PDC_RING_CAPACITY],
             dry_pdc_ptr: 0,
             fs_vm_hz: 48_000.0,
-            offline_bounce: false,
+            vm_latency_samples: 0,
         }
     }
 
     #[inline(always)]
     const fn host_rate_hz(&self) -> f64 {
-        if self.offline_bounce {
-            0.25 * self.fs_vm_hz
-        } else {
-            self.fs_vm_hz
-        }
+        self.fs_vm_hz
     }
 
     /// Clamps `ms_width` to `[0.0, 2.0]`, returning `1.0` for non-finite inputs.
@@ -304,9 +297,9 @@ impl HostShellPatchbay {
         self.parallel_align_l.set_mode(mode);
         self.parallel_align_r.set_mode(mode);
         self.parallel_align_l
-            .reconfigure_host_rate(fs_host, self.offline_bounce);
+            .reconfigure_host_rate(fs_host, self.vm_latency_samples);
         self.parallel_align_r
-            .reconfigure_host_rate(fs_host, self.offline_bounce);
+            .reconfigure_host_rate(fs_host, self.vm_latency_samples);
     }
 
     /// Enables or disables parallel-path Kaiser/Catmull-Rom alignment on the direct dry tap.
@@ -340,9 +333,9 @@ impl HostShellPatchbay {
         self.parallel_align_l.set_mode(mode);
         self.parallel_align_r.set_mode(mode);
         self.parallel_align_l
-            .set_delta_48k_host(delta_l_48k, fs_host, self.offline_bounce);
+            .set_delta_48k_host(delta_l_48k, fs_host, self.vm_latency_samples);
         self.parallel_align_r
-            .set_delta_48k_host(delta_r_48k, fs_host, self.offline_bounce);
+            .set_delta_48k_host(delta_r_48k, fs_host, self.vm_latency_samples);
         self.parallel_align_enabled = enabled;
     }
 
@@ -356,37 +349,31 @@ impl HostShellPatchbay {
         self.dry_pdc_ptr = 0;
     }
 
-    /// Reconfigures return and parallel alignment lines for `(fs_vm_hz, offline_bounce)`
+    /// Reconfigures return and parallel alignment lines for `(fs_host_hz, vm_latency_samples)`
     /// (`0` heap allocs, `0 FDIV`, `0 FSQRT`, `0 IDIV`, `0 libm`).
-    pub fn reconfigure_sample_rate(&mut self, fs_vm_hz: f64, offline_bounce: bool) {
-        if !fs_vm_hz.is_finite() || fs_vm_hz <= 0.0 {
+    pub fn reconfigure_sample_rate(&mut self, fs_host_hz: f64, vm_latency_samples: usize) {
+        if !fs_host_hz.is_finite() || fs_host_hz <= 0.0 {
             return;
         }
-        self.fs_vm_hz = fs_vm_hz;
-        self.offline_bounce = offline_bounce;
-        let fs_host = if offline_bounce {
-            0.25 * fs_vm_hz
-        } else {
-            fs_vm_hz
-        };
-        self.return_align_l.reconfigure_sample_rate(fs_host);
-        self.return_align_r.reconfigure_sample_rate(fs_host);
+        self.fs_vm_hz = fs_host_hz;
+        self.vm_latency_samples = vm_latency_samples;
+        self.return_align_l.reconfigure_sample_rate(fs_host_hz);
+        self.return_align_r.reconfigure_sample_rate(fs_host_hz);
         self.parallel_align_l
-            .reconfigure_host_rate(fs_host, offline_bounce);
+            .reconfigure_host_rate(fs_host_hz, vm_latency_samples);
         self.parallel_align_r
-            .reconfigure_host_rate(fs_host, offline_bounce);
+            .reconfigure_host_rate(fs_host_hz, vm_latency_samples);
     }
 
-    /// Returns total host-sample PDC for the current parallel alignment and bounce settings.
+    /// Returns total host-sample PDC for the current parallel alignment and VM latency settings.
     #[inline]
     #[must_use]
     pub const fn pdc_host_samples(&self) -> usize {
         if self.parallel_align_enabled {
-            self.parallel_align_l.pdc_host_samples(self.offline_bounce)
-        } else if self.offline_bounce {
-            OFFLINE_BOUNCE_PDC_SAMPLES
+            self.parallel_align_l
+                .pdc_host_samples(self.vm_latency_samples)
         } else {
-            0
+            self.vm_latency_samples
         }
     }
 
@@ -423,16 +410,20 @@ impl HostShellPatchbay {
 
         let raw_dry_tap = 0.5 * (inst_l + inst_r);
         self.dry_pdc_ring[self.dry_pdc_ptr] = raw_dry_tap;
-        let delayed_dry_tap = self.dry_pdc_ring[(self.dry_pdc_ptr + DRY_PDC_RING_CAPACITY
-            - OFFLINE_BOUNCE_PDC_SAMPLES)
-            & DRY_PDC_RING_MASK];
+        let pdc = if self.vm_latency_samples < DRY_PDC_RING_CAPACITY {
+            self.vm_latency_samples
+        } else {
+            DRY_PDC_RING_CAPACITY - 1
+        };
+        let delayed_dry_tap =
+            self.dry_pdc_ring[(self.dry_pdc_ptr + DRY_PDC_RING_CAPACITY - pdc) & DRY_PDC_RING_MASK];
         self.dry_pdc_ptr = (self.dry_pdc_ptr + 1) & DRY_PDC_RING_MASK;
 
         let dry_tap = if self.parallel_align_enabled {
             let dl = self.parallel_align_l.step(inst_l);
             let dr = self.parallel_align_r.step(inst_r);
             0.5 * (dl + dr)
-        } else if self.offline_bounce {
+        } else if self.vm_latency_samples > 0 {
             delayed_dry_tap
         } else {
             raw_dry_tap
@@ -634,16 +625,16 @@ mod tests {
         assert!((dir_ports[2] - exp_l).abs() < 1.0e-6);
         assert!((dir_ports[3] - exp_r).abs() < 1.0e-6);
 
-        // Parallel alignment 4x offline bounce (43 host PDC) + 48k-anchored 1x host return alignment ZOH.
+        // Parallel alignment Master (31 + 31 = 62 host PDC at 192 kHz) + 48k-anchored 1x host return alignment ZOH.
         patchbay.set_alignment_mode(ParallelAlignmentMode::FullBand64Tap);
         patchbay.configure_parallel_alignment(ParallelAlignmentMode::FullBand64Tap, true, 0.0, 0.0);
         patchbay.configure_return_alignment_48k(8.0, 8.0);
-        patchbay.reconfigure_sample_rate(192_000.0, true);
-        assert_eq!(patchbay.pdc_host_samples(), 43);
-        assert!((patchbay.return_align_l.delay_samples() - 8.0).abs() < 1.0e-5);
+        patchbay.reconfigure_sample_rate(192_000.0, 31);
+        assert_eq!(patchbay.pdc_host_samples(), 62);
+        assert!((patchbay.return_align_l.delay_samples() - 32.0).abs() < 1.0e-5);
 
-        patchbay.reconfigure_sample_rate(88_200.0, false);
-        assert_eq!(patchbay.pdc_host_samples(), 31);
+        patchbay.reconfigure_sample_rate(88_200.0, 7);
+        assert_eq!(patchbay.pdc_host_samples(), 38);
         patchbay.configure_parallel_alignment(
             ParallelAlignmentMode::LowLatency16Tap,
             true,
@@ -651,53 +642,53 @@ mod tests {
             1.5,
         );
         assert!(patchbay.parallel_align_l.kaiser_active());
-        assert_eq!(patchbay.pdc_host_samples(), 7);
+        assert_eq!(patchbay.pdc_host_samples(), 14);
         patchbay.reset();
 
         // Non-finite sample rate leaves existing alignment setup untouched.
-        patchbay.reconfigure_sample_rate(0.0, false);
-        assert_eq!(patchbay.pdc_host_samples(), 7);
+        patchbay.reconfigure_sample_rate(0.0, 0);
+        assert_eq!(patchbay.pdc_host_samples(), 14);
         patchbay.set_parallel_alignment_enabled(false);
-        assert_eq!(patchbay.pdc_host_samples(), 0);
+        assert_eq!(patchbay.pdc_host_samples(), 7);
     }
 
     #[test]
-    fn test_patchbay_direct_dry_and_parallel_align_4x_bounce_dirac_pdc() {
+    fn test_patchbay_direct_dry_and_parallel_align_master_dirac_pdc() {
         let mut pb = HostShellPatchbay::new();
         pb.set_routing_mode(IoRoutingMode::WetDryWet);
         pb.set_wdw_mode(WdwDryTapMode::DirectDry);
-        pb.reconfigure_sample_rate(192_000.0, true);
-        assert_eq!(pb.pdc_host_samples(), OFFLINE_BOUNCE_PDC_SAMPLES);
+        pb.reconfigure_sample_rate(96_000.0, 37);
+        assert_eq!(pb.pdc_host_samples(), 37);
 
-        let mut unaligned = [0.0_f32; 32];
+        let mut unaligned = [0.0_f32; 48];
         for (i, slot) in unaligned.iter_mut().enumerate() {
             let x = if i == 0 { 1.0 } else { 0.0 };
             let (_, _, dry_tap) = pb.route_pre_vm([x, x, 0.0, 0.0]);
             *slot = dry_tap;
         }
-        assert_eq!(unaligned[12], 1.0);
+        assert_eq!(unaligned[37], 1.0);
         assert!(
             unaligned
                 .iter()
                 .enumerate()
-                .all(|(i, &v)| (i == 12) || v == 0.0)
+                .all(|(i, &v)| (i == 37) || v == 0.0)
         );
 
         pb.reset();
         pb.configure_parallel_alignment(ParallelAlignmentMode::FullBand64Tap, true, 0.0, 0.0);
-        assert_eq!(pb.pdc_host_samples(), 43);
-        let mut aligned = [0.0_f32; 64];
+        assert_eq!(pb.pdc_host_samples(), 68);
+        let mut aligned = [0.0_f32; 80];
         for (i, slot) in aligned.iter_mut().enumerate() {
             let x = if i == 0 { 1.0 } else { 0.0 };
             let (_, _, dry_tap) = pb.route_pre_vm([x, x, 0.0, 0.0]);
             *slot = dry_tap;
         }
-        assert_eq!(aligned[43], 1.0);
+        assert_eq!(aligned[68], 1.0);
         assert!(
             aligned
                 .iter()
                 .enumerate()
-                .all(|(i, &v)| (i == 43) || v == 0.0)
+                .all(|(i, &v)| (i == 68) || v == 0.0)
         );
     }
 

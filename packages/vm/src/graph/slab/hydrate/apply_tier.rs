@@ -127,6 +127,18 @@ fn pack_fir_tiles_fp16(dst: &mut [[[u16; 4]; 4]], src: &[f32]) {
     }
 }
 
+#[inline]
+fn compute_hp_lp_pole(ro_pole_48k: f32, rho_core: f64) -> f32 {
+    let ro = clamp_finite_f32(ro_pole_48k, 0.0, MAX_PARALRU_R_F32, 0.0);
+    if ro <= 0.0 {
+        0.0
+    } else if const_abs_f64(rho_core - 1.0) < RHO_UNITY_EPS_F64 {
+        ro.clamp(0.0, RO_POLE_MAX_EFFECTIVE)
+    } else {
+        (powf_f64(f64::from(ro), rho_core) as f32).clamp(0.0, RO_POLE_MAX_EFFECTIVE)
+    }
+}
+
 pub(super) fn apply_tier_weights_and_rescale<B: GraphBackend>(
     slab: &mut SonaHotSlab<'_, B>,
     tier: Tier,
@@ -223,14 +235,7 @@ pub(super) fn apply_tier_weights_and_rescale<B: GraphBackend>(
     slab.cold_mut().front_svf_active_mask = front_mask;
     slab.set_flag(FLAG_FRONT_SVF_ACTIVE, front_mask != 0);
 
-    let ro = clamp_finite_f32(slab.cold().ro_pole_48k, 0.0, MAX_PARALRU_R_F32, 0.0);
-    slab.lite.hp_lp_pole = if ro <= 0.0 {
-        0.0
-    } else if const_abs_f64(zoh.rho_vm - 1.0) < RHO_UNITY_EPS_F64 {
-        ro.clamp(0.0, RO_POLE_MAX_EFFECTIVE)
-    } else {
-        (powf_f64(f64::from(ro), zoh.rho_vm) as f32).clamp(0.0, RO_POLE_MAX_EFFECTIVE)
-    };
+    slab.lite.hp_lp_pole = compute_hp_lp_pole(slab.cold().ro_pole_48k, zoh.rho_core);
     slab.lite.tank_dry_mix_eff_fp16 = f32_to_fp16(slab.cold().base_tank_dry_mix);
     let (wire_er_lite, wire_er_full, wire_cb, meta_flags, base_op_n) = {
         let cold = slab.cold();
@@ -495,6 +500,7 @@ pub(super) fn rescale_core_blocks_zoh_for_mode<B: GraphBackend>(
         },
     };
     slab.cold_mut().t1_plus_params = t1_plus_params;
+    slab.lite.hp_lp_pole = compute_hp_lp_pole(slab.cold().ro_pole_48k, zoh.rho_core);
 }
 
 /// Synchronizes per-quad crossbar tap masks and exact `D_os` latency subtraction across

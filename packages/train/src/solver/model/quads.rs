@@ -2,10 +2,10 @@
 //! `KautzPair`, and `Op-T` `TransportQuad` (`ref[dsp.op-n.core.matryoshka-blocks]`).
 
 use dnam_kernels::{
-    CoreQuadParamsStereo4, CoreQuadV4ParamsStereo4, GpuVec4, KernelVec4, MAX_ADAA_DRIVE,
+    CoreQuadV4ParamsStereo4, FP16_FINITE_MAX_F32, GpuVec4, KernelVec4, MAX_ADAA_DRIVE,
     MAX_G_PRE_GAIN, MAX_GLU_MIX, MAX_LRU_BIAS_DRIVE, MAX_OUT_GAIN, MAX_PARALRU_DUHEM_GAMMA_F32,
-    MAX_PARALRU_R_F32, MAX_SVF_K_NL, MIN_TPT_G, SonaParaLruDuhemCoeffs4, SonaToneFolded3,
-    SonaToneFoldedBlock0, SonaToneWeights4, TptSvfCoeffs4,
+    MAX_PARALRU_R_F32, MAX_SONA_TILES_V4, MAX_SVF_K_NL, MIN_TPT_G, SonaParaLruDuhemCoeffs4,
+    SonaToneFolded3, SonaToneFoldedBlock0, SonaToneWeights4, TptSvfCoeffs4,
 };
 use dnam_vm::math::{TANK_DC_BLOCKER_48K_F32, rescale_real_pole_zoh, rescale_tpt_svf_g_zoh};
 use dnam_vm::rescale_paralru_lane;
@@ -14,8 +14,8 @@ use crate::control::stability::MIN_DELAY_CROSSBAR_SAMP;
 
 /// Number of `CoreQuad` blocks in Ultra (`10` quads = `40` stereo lanes).
 pub const NUM_CORE_QUADS_ULTRA: usize = 10;
-/// Total inter-block tile pairs in Ultra (`3 + 10 + 10 + 12 = 35`).
-pub const NUM_INTER_BLOCK_TILES_ULTRA: usize = 35;
+/// Total inter-block tile pairs in Ultra (`5 + 8 + 11 + 13 = 37`).
+pub const NUM_INTER_BLOCK_TILES_ULTRA: usize = MAX_SONA_TILES_V4;
 /// Early FIR tap capacity in Ultra (`32 + 16 + 48 + 32 = 128`).
 pub const NUM_FIR_TAPS_ULTRA: usize = 128;
 /// Kautz modal pole-pair capacity in Ultra (`8 + 4 + 12 + 8 = 32`).
@@ -123,109 +123,6 @@ impl Default for CoreQuadF64 {
 }
 
 impl CoreQuadF64 {
-    /// Converts `self` into `32-bit` GPU/CPU uniform params for `block_idx`, strictly masking
-    /// `svf_k_nl` to `0.0` on linear Blocks `1..=3` (`ref[dsp.op-n.core.tpt-tone-basis]`).
-    #[must_use]
-    pub fn to_kernel_params_for_block(&self, block_idx: u32) -> CoreQuadParamsStereo4<GpuVec4> {
-        #[inline]
-        fn clamp_f32_finite(v: f64, lo: f32, hi: f32, fallback: f32) -> f32 {
-            if v.is_finite() {
-                (v as f32).clamp(lo, hi)
-            } else {
-                fallback
-            }
-        }
-        let g = GpuVec4::from_array(
-            self.svf_g
-                .map(|v| clamp_f32_finite(v, MIN_TPT_G, 64.0, 0.125)),
-        );
-        let k = GpuVec4::from_array(
-            self.svf_k
-                .map(|v| clamp_f32_finite(v, 0.0, 8.0, core::f32::consts::FRAC_1_SQRT_2)),
-        );
-        let svf_k_nl = if block_idx == 0 {
-            GpuVec4::from_array(
-                self.svf_k_nl
-                    .map(|v| clamp_f32_finite(v, 0.0, MAX_SVF_K_NL, 0.0)),
-            )
-        } else {
-            GpuVec4::from_array([0.0; 4])
-        };
-        CoreQuadParamsStereo4 {
-            svf: TptSvfCoeffs4::from_gk(g, k),
-            tone: SonaToneWeights4 {
-                lp: GpuVec4::from_array(
-                    self.tone_lp.map(|v| clamp_f32_finite(v, -16.0, 16.0, 0.0)),
-                ),
-                bp: GpuVec4::from_array(
-                    self.tone_bp.map(|v| clamp_f32_finite(v, -16.0, 16.0, 0.0)),
-                ),
-                hp: GpuVec4::from_array(
-                    self.tone_hp.map(|v| clamp_f32_finite(v, -16.0, 16.0, 0.0)),
-                ),
-                ap: GpuVec4::from_array(
-                    self.tone_ap.map(|v| clamp_f32_finite(v, -16.0, 16.0, 0.0)),
-                ),
-                dir: GpuVec4::from_array(
-                    self.tone_dir.map(|v| clamp_f32_finite(v, -16.0, 16.0, 0.0)),
-                ),
-            },
-            lru: SonaParaLruDuhemCoeffs4 {
-                alpha_rel: GpuVec4::from_array(
-                    self.lru_alpha_rel
-                        .map(|v| clamp_f32_finite(v, 0.0, MAX_PARALRU_R_F32, 0.995)),
-                ),
-                alpha_atk: GpuVec4::from_array(
-                    self.lru_alpha_atk
-                        .map(|v| clamp_f32_finite(v, 0.0, 1.0, 0.25)),
-                ),
-                kappa: GpuVec4::from_array(
-                    self.lru_kappa.map(|v| clamp_f32_finite(v, 0.0, 1.0, 0.0)),
-                ),
-                gamma_duhem: GpuVec4::from_array(
-                    self.lru_duhem_gamma
-                        .map(|v| clamp_f32_finite(v, 0.0, MAX_PARALRU_DUHEM_GAMMA_F32, 0.0)),
-                ),
-                signed_mix: GpuVec4::from_array(
-                    self.lru_signed_mix
-                        .map(|v| clamp_f32_finite(v, 0.0, 1.0, 0.0)),
-                ),
-                stereo_link: GpuVec4::from_array(
-                    self.lru_stereo_link
-                        .map(|v| clamp_f32_finite(v, 0.0, 1.0, 0.0)),
-                ),
-            },
-            two_svf_g: g.mul(GpuVec4::from_array([2.0; 4])),
-            svf_k_nl,
-            rect_sign: GpuVec4::from_array(
-                self.rect_sign
-                    .map(|v| if v.is_finite() && v < 0.0 { -1.0 } else { 1.0 }),
-            ),
-            sag_depth: GpuVec4::from_array(
-                self.sag_depth.map(|v| clamp_f32_finite(v, -8.0, 8.0, 0.0)),
-            ),
-            adaa_drive: GpuVec4::from_array(
-                self.adaa_drive
-                    .map(|v| clamp_f32_finite(v, -32.0, 32.0, 0.0)),
-            ),
-            lru_bias_drive: GpuVec4::from_array(
-                self.lru_bias_drive
-                    .map(|v| clamp_f32_finite(v, -16.0, 16.0, 0.0)),
-            ),
-            wavefolder_mix: GpuVec4::from_array(
-                self.wavefolder_mix
-                    .map(|v| clamp_f32_finite(v, 0.0, 1.0, 0.0)),
-            ),
-            glu_mix: GpuVec4::from_array(self.glu_mix.map(|v| clamp_f32_finite(v, -4.0, 4.0, 0.0))),
-        }
-    }
-
-    /// Converts `self` into the single-source `32-bit` GPU/CPU Block 0 `CoreQuadParamsStereo4<GpuVec4>`.
-    #[must_use]
-    pub fn to_kernel_params(&self) -> CoreQuadParamsStereo4<GpuVec4> {
-        self.to_kernel_params_for_block(0)
-    }
-
     /// Converts `self` into `32-bit` `SONA v4.0` GPU/CPU uniform params for `block_idx`, folding
     /// the 5-tap tone weights into [`SonaToneFoldedBlock0`] (Block `0`) or [`SonaToneFolded3`]
     /// lifted with `c_kbp = 0.0` (Blocks `1..=3`), and masking `svf_k_nl` to `0.0` on Blocks `1..=3`.
@@ -312,12 +209,17 @@ impl CoreQuadF64 {
                 self.g_inf
                     .map(|v| clamp_f32_finite(v, 0.0, MAX_G_PRE_GAIN, 1.0)),
             ),
-            d_pre: GpuVec4::from_array(self.d_pre.map(|v| clamp_f32_finite(v, 0.0, 1.0e12, 0.0))),
+            d_pre: GpuVec4::from_array(
+                self.d_pre
+                    .map(|v| clamp_f32_finite(v, 0.0, FP16_FINITE_MAX_F32, 0.0)),
+            ),
             se_w_sq: GpuVec4::from_array(
-                self.se_w_sq.map(|v| clamp_f32_finite(v, 0.0, 1.0e6, 0.0)),
+                self.se_w_sq
+                    .map(|v| clamp_f32_finite(v, 0.0, FP16_FINITE_MAX_F32, 0.0)),
             ),
             se_d_bus: GpuVec4::from_array(
-                self.se_d_bus.map(|v| clamp_f32_finite(v, 0.0, 1.0e12, 0.0)),
+                self.se_d_bus
+                    .map(|v| clamp_f32_finite(v, 0.0, FP16_FINITE_MAX_F32, 0.0)),
             ),
             adaa_drive: GpuVec4::from_array(
                 self.adaa_drive
@@ -341,6 +243,12 @@ impl CoreQuadF64 {
                     .map(|v| clamp_f32_finite(v, -MAX_OUT_GAIN, MAX_OUT_GAIN, 1.0)),
             ),
         }
+    }
+
+    /// Converts `self` into the single-source `32-bit` GPU/CPU Block 0 [`CoreQuadV4ParamsStereo4`].
+    #[must_use]
+    pub fn to_v4_kernel_params(&self) -> CoreQuadV4ParamsStereo4<GpuVec4> {
+        self.to_v4_kernel_params_for_block(0)
     }
 
     /// Rescales `CoreQuadF64` from reference `1x` parameters to execution rate ratio `rho_core`
@@ -464,13 +372,58 @@ impl Default for InterBlockTileF64 {
     }
 }
 
+/// `Block-0 Matched Front SVF Pre-Bank` `f64` parameters (`3` quads paired with Block `0`,
+/// `ref[dsp.op-n.core.matryoshka-blocks]`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrontSvfF64 {
+    /// 48 kHz prewarped `TPT-SVF` tangent gains `[1e-5, 64.0]`.
+    pub front_svf_g: [f64; 4],
+    /// Fixed linear `TPT-SVF` damping `k` (`[0.0, 8.0]`).
+    pub front_svf_k: [f64; 4],
+    /// Folded 3-tap lowpass weights `c_lp` (`[-16.0, 16.0]`).
+    pub front_c_lp: [f64; 4],
+    /// Folded 3-tap bandpass weights `c_bp` (`[-16.0, 16.0]`).
+    pub front_c_bp: [f64; 4],
+    /// Folded 3-tap direct bypass weights `c_u` (`[-16.0, 16.0]`).
+    pub front_c_u: [f64; 4],
+}
+
+impl Default for FrontSvfF64 {
+    fn default() -> Self {
+        Self {
+            front_svf_g: [0.25; 4],
+            front_svf_k: [core::f64::consts::FRAC_1_SQRT_2; 4],
+            front_c_lp: [0.0; 4],
+            front_c_bp: [0.0; 4],
+            front_c_u: [1.0; 4],
+        }
+    }
+}
+
+/// `8`-tap `2x2` MIMO sparse early-reflection bank (`ref[container.dnam.tier-prefix]`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ErSparseBank8F64 {
+    /// 48 kHz base integer tap delays in `[0, 1020]`.
+    pub tap_delay_48k: [u16; 8],
+    /// Left-to-left MIMO gains.
+    pub tap_gain_ll: [f64; 8],
+    /// Right-to-left MIMO gains.
+    pub tap_gain_lr: [f64; 8],
+    /// Left-to-right MIMO gains.
+    pub tap_gain_rl: [f64; 8],
+    /// Right-to-right MIMO gains.
+    pub tap_gain_rr: [f64; 8],
+}
+
 /// Continuous complex Kautz conjugate modal pole pair + stereo residues (`ref[dsp.op-m.kautz.coupled-form]`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct KautzPairF64 {
-    /// Real radial anchor `r_low` in `[0.0, 0.9995]`.
+    /// Base radial anchor `r_base_48k` in `[0.0, 0.9995]`.
     pub r_low: f64,
-    /// Radial spread delta (`r_base = r_low + 0.5 * dr`).
-    pub dr: f64,
+    /// Per-pair integer onset delay in `[0, 1023]` @ `48 kHz`.
+    pub onset_delay_samp: u16,
+    /// Stereo cross-coupling modal gain.
+    pub c_cross: f64,
     /// Carrier frequency `theta` in radians/sample (`48 kHz`).
     pub theta: f64,
     /// Input coupling `b_gamma`.
@@ -488,11 +441,11 @@ pub struct KautzPairF64 {
 /// 4-lane `Op-T` recurrent transport block (`ref[dsp.op-t.ring.declaration]`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TransportQuadF64 {
-    /// Nominal per-lane fractional delays (`>= 5.0` crossbar-coupled samples).
+    /// Nominal per-lane fractional delays (`>= 5.0`, or `>= 42.0` when crossbar-coupled).
     pub delay_samples: [f64; 4],
     /// Grain/pitch ramp spans in samples.
     pub ramp_spans_samples: [f64; 4],
-    /// Loop attenuation scalar (`[0.0, 0.999]`).
+    /// Loop attenuation scalar (`[-0.999, 0.999]`).
     pub g_loop: f64,
     /// DC blocker pole (`TANK_DC_BLOCKER_48K`).
     pub r_dc: f64,
@@ -500,7 +453,7 @@ pub struct TransportQuadF64 {
     pub damp_pole: f64,
     /// LFO rate in Hz (`[0.0, 16.0]`).
     pub lfo_rate_hz: f64,
-    /// Pitch/grain ramp rate in Hz (`[-16.0, 16.0]`).
+    /// Pitch/grain ramp rate in Hz (`[-64.0, 64.0]`).
     pub ramp_rate_hz: f64,
     /// Per-lane LFO initial phase offsets (`Q0.16`, upper 16 bits of `Q0.32`).
     pub lfo_phase_off_q16: [u16; 4],
@@ -520,7 +473,7 @@ pub struct TransportQuadF64 {
     pub allpass_delays: [u8; 4],
     /// Givens rotation feedback mixing angle in radians (`[-pi, pi]`).
     pub fb_psi: f64,
-    /// Cubic feedback knee `sigma_sat` (`[1e-3, 0.984375]`).
+    /// Cubic feedback knee `sigma_sat` (`[1e-3, 4.0]`).
     pub sigma_knee: f64,
     /// Passive continuous recirculation mix `[0.0, 1.0]`.
     pub freeze_mix: f64,
@@ -530,6 +483,24 @@ pub struct TransportQuadF64 {
     pub scat_psi: f64,
     /// Use external large f32 ring buffer (`ext_ring_pow2_frames >= 7`).
     pub ext_f32: bool,
+    /// `v4.0` extension: per-lane LFO rate multipliers (`[1.0; 4]` canonical).
+    pub lfo_rate_ratio: [f64; 4],
+    /// `v4.0` extension: causal lower-triangular series matrix `M_series`.
+    pub m_series: [f64; 6],
+    /// `v4.0` extension: per-lane tap feedback/crossfeed modulation (`[1.0; 4]` canonical).
+    pub m_tap: [f64; 4],
+    /// `v4.0` extension: passive feedback rotation parameter `alpha` (`1.0` canonical).
+    pub m_fb_alpha: f64,
+    /// `v4.0` extension: passive feedback parameter `beta` (`0.0` canonical).
+    pub m_fb_beta: f64,
+    /// `v4.0` extension: loop amplitude modulation depth (`0.0` canonical).
+    pub am_depth: f64,
+    /// `v4.0` extension: asymmetric even-harmonic saturation blend (`0.0` canonical).
+    pub eta_even: f64,
+    /// `v4.0` extension: sum-bus feedback coupling `alpha_sum_fb` (`0.0` canonical).
+    pub alpha_sum_fb: f64,
+    /// `v4.0` extension: orthonormal freeze crossmix `freeze_ortho_mix` (`0.0` canonical).
+    pub freeze_ortho_mix: f64,
 }
 
 impl Default for TransportQuadF64 {
@@ -556,6 +527,15 @@ impl Default for TransportQuadF64 {
             window_depth: 0.0,
             scat_psi: 0.0,
             ext_f32: false,
+            lfo_rate_ratio: [1.0; 4],
+            m_series: [0.0; 6],
+            m_tap: [1.0; 4],
+            m_fb_alpha: 1.0,
+            m_fb_beta: 0.0,
+            am_depth: 0.0,
+            eta_even: 0.0,
+            alpha_sum_fb: 0.0,
+            freeze_ortho_mix: 0.0,
         }
     }
 }
@@ -571,11 +551,11 @@ mod tests {
             svf_k_nl: [1.5, 22.0, -0.5, f64::NAN],
             ..CoreQuadF64::default()
         };
-        let p0 = q.to_kernel_params_for_block(0);
+        let p0 = q.to_v4_kernel_params_for_block(0);
         assert_eq!(p0.svf_k_nl.to_array(), [1.5, MAX_SVF_K_NL, 0.0, 0.0]);
-        let p1 = q.to_kernel_params_for_block(1);
+        let p1 = q.to_v4_kernel_params_for_block(1);
         assert_eq!(p1.svf_k_nl.to_array(), [0.0; 4]);
-        assert_eq!(q.to_kernel_params().svf_k_nl, p0.svf_k_nl);
+        assert_eq!(q.to_v4_kernel_params().svf_k_nl, p0.svf_k_nl);
 
         let rescaled = q.rescaled_for_rho(0.5);
         assert_eq!(&rescaled.svf_k_nl[..3], &q.svf_k_nl[..3]);
@@ -604,11 +584,15 @@ mod tests {
             lru_bias_drive: [f64::NAN; 4],
             wavefolder_mix: [f64::NAN; 4],
             glu_mix: [f64::NAN; 4],
+            d_pre: [1.0e12; 4],
+            se_w_sq: [1.0e6; 4],
+            se_d_bus: [1.0e12; 4],
             ..CoreQuadF64::default()
         };
-        let p_clean = q_poison.to_kernel_params_for_block(0);
-        assert!(p_clean.tone.lp.to_array().iter().all(|v| v.is_finite()));
-        assert_eq!(p_clean.tone.lp.to_array()[1..3], [-16.0, 16.0]);
+        let p_clean = q_poison.to_v4_kernel_params_for_block(0);
+        assert!(p_clean.tone.c_lp.to_array().iter().all(|v| v.is_finite()));
+        assert!(p_clean.tone.c_bp.to_array().iter().all(|v| v.is_finite()));
+        assert!(p_clean.tone.c_u.to_array().iter().all(|v| v.is_finite()));
         assert!(p_clean.svf.k.to_array().iter().all(|v| v.is_finite()));
         assert!(
             p_clean
@@ -621,5 +605,8 @@ mod tests {
         assert_eq!(p_clean.rect_sign.to_array(), [1.0, -1.0, 1.0, 1.0]);
         assert!(p_clean.adaa_drive.to_array().iter().all(|v| v.is_finite()));
         assert!(p_clean.glu_mix.to_array().iter().all(|v| v.is_finite()));
+        assert_eq!(p_clean.d_pre.to_array(), [FP16_FINITE_MAX_F32; 4]);
+        assert_eq!(p_clean.se_w_sq.to_array(), [FP16_FINITE_MAX_F32; 4]);
+        assert_eq!(p_clean.se_d_bus.to_array(), [FP16_FINITE_MAX_F32; 4]);
     }
 }

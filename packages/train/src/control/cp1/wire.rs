@@ -48,8 +48,9 @@ fn serialize_cp1_slot_ultra(slot: &Cp1ContributorSlot, out: &mut Vec<F32>) {
     }
 }
 
-/// Packs `slots` either inline inside [`Arena0ControlBusWire`]/[`Arena3ControlBusWire`] (`<= 8`
-/// slots within `576 B` / `2,112 B`) or into an exact zero-padded-free `"CP1\0"` overflow stream.
+/// Packs `slots` either inline inside [`Arena0ControlBusWire::gra_lite`] /
+/// [`Arena3ControlBusWire::gra_ultra_delta`] (`<= 8` slots within `576 B` / `2,112 B`) or into
+/// an exact `"CP1\0"` overflow stream.
 pub fn pack_cp1_slots_into_wire(
     slots: &[Cp1ContributorSlot],
     num_controls: usize,
@@ -58,8 +59,8 @@ pub fn pack_cp1_slots_into_wire(
     a3_cb: &mut Arena3ControlBusWire,
 ) -> Result<Vec<u8>, TrainError> {
     a0_cb.cp1_dir = Cp1InlineDirWire::new_zeroed();
-    a0_cb.cp1_base.fill(0);
-    a3_cb.cp1_ultra.fill(0);
+    a0_cb.gra_lite.fill(0);
+    a3_cb.gra_ultra_delta.fill(0);
 
     if num_controls > MAX_NUM_CONTROLS || slots.len() > MAX_EXACT_CONTRIBUTORS {
         return Err(TrainError::InvalidControlSpec {
@@ -127,13 +128,13 @@ pub fn pack_cp1_slots_into_wire(
             let mut bw = Vec::with_capacity(9 * usize::from(s.lanes) + 4);
             serialize_cp1_slot_base(s, &mut bw);
             let bslice = bw.as_bytes();
-            a0_cb.cp1_base[base_off..base_off + bslice.len()].copy_from_slice(bslice);
+            a0_cb.gra_lite[base_off..base_off + bslice.len()].copy_from_slice(bslice);
             base_off += bslice.len();
             if has_ultra {
                 let mut uw = Vec::with_capacity(8 * usize::from(s.lanes) + 4);
                 serialize_cp1_slot_ultra(s, &mut uw);
                 let uslice = uw.as_bytes();
-                a3_cb.cp1_ultra[ultra_off..ultra_off + uslice.len()].copy_from_slice(uslice);
+                a3_cb.gra_ultra_delta[ultra_off..ultra_off + uslice.len()].copy_from_slice(uslice);
                 ultra_off += uslice.len();
             }
         }

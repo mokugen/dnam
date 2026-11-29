@@ -1,28 +1,32 @@
 //! Reverse-time frame-interleaved BPTT over [`CausalLoopBuffers`] into [`Pass2FullGrads`].
 
-use dnam_kernels::{KernelVec4, StereoVec8, TINY_CROSSING_EPS};
-use dnam_vm::{SONA_CORE_QUAD_BLOCK_AND_LOCAL, SONA_ULTRA_QUAD_TRAVERSAL_ORDER};
+use dnam_kernels::{
+    CoreQuadV4ParamsStereo4, GpuVec4, KernelVec4, SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL,
+    SONA_V4_ULTRA_QUAD_TRAVERSAL_ORDER, StereoVec8, TINY_CROSSING_EPS,
+};
 
-use crate::gpu::abi::{FEATURE_VEC4_STRIDE, TILE_FRAMES};
+use crate::cpu::core_and_adjoint::adjoint_math::{
+    LaneForwardFrame, QuadLaneParams, ReverseCarry, ReverseStepContext, TileGradAccum, flush_zero,
+    needs_b_staging, stage_b_all_for_tile, step_lane_forward_v4, step_lane_reverse_v4,
+};
+use crate::cpu::core_and_adjoint::{read_checkpoint, write_lane_param_grads};
+use crate::gpu::abi::{FEATURE_VEC4_STRIDE, QUAD_PARAMS_VEC4_STRIDE, TILE_FRAMES};
 
 use super::super::super::model::SonaModelF64;
 use super::super::super::model::cascade::sanitize_unit_f64;
-use super::super::super::model::v3_core_bridge::{
-    FwdFrameState, LaneParams, ReverseCarry, ReverseStepContext, TileGradAccum,
-    V3_QUAD_PARAMS_VEC4_STRIDE, flush_zero, pack_v3_core_quad_params, read_v3_checkpoint,
-    step_lane_forward, step_lane_reverse, v3_quad_param_slots, write_v3_lane_param_grads,
-};
 use super::super::adjoints::KautzChannelReverseState;
-use super::super::crossbar::assemble_crossbar_adjoint;
+use super::super::crossbar::CrossbarReverseStream;
 use super::super::eval::core_adj::{
     CoreInputBackpropCtx, CoreInputBackpropOut, Pass2FullGrads, active_tiles_for_quads,
-    add_tile_param_grads_to_quad, backprop_core_input_frame, finalize_core_quad_zoh,
+    add_v4_tile_param_grads_to_quad, backprop_core_input_frame, finalize_core_quad_zoh,
 };
 use super::super::op_n_pre::OpNPreFrameSample;
 use super::super::op_t_quad::adjoint::OpTQuadReverseState;
 use super::super::sensory::eval_sensory_quad_and_adjoint;
 use super::CausalLoopBuffers;
 use super::os2x::Os2xReverseState;
+
+type StagedTileB = Option<Vec<([f32; 4], [f32; 4])>>;
 
 struct CoreSubframePullback<'a> {
     model: &'a SonaModelF64,
@@ -32,8 +36,9 @@ struct CoreSubframePullback<'a> {
     n_core: usize,
     tile_base: usize,
     active_tiles: usize,
-    kp_list: &'a [(bool, [LaneParams; 4])],
-    tile_fwd: &'a [Vec<[FwdFrameState; TILE_FRAMES]>],
+    kp_list: &'a [(bool, CoreQuadV4ParamsStereo4<GpuVec4>, [QuadLaneParams; 4])],
+    tile_fwd: &'a [[Vec<LaneForwardFrame>; 4]],
+    staged_tiles: &'a [StagedTileB],
     carries: &'a mut [[ReverseCarry; 4]; 10],
     tile_acc: &'a mut [[TileGradAccum; 4]; 10],
     d_feats: &'a mut [[f32; 4]],
@@ -107,30 +112,34 @@ fn pullback_core_subframe(
         }
     }
 
-    for &q in SONA_ULTRA_QUAD_TRAVERSAL_ORDER.iter().rev() {
+    for &q in SONA_V4_ULTRA_QUAD_TRAVERSAL_ORDER.iter().rev() {
         if q >= q_count {
             continue;
         }
         let is_phs = ctx.kp_list[q].0;
+        let params = &ctx.kp_list[q].1;
+        let b_staged = ctx.staged_tiles[q].as_ref().map(|s| s[local_sub]);
         let mut gin_l = [0.0_f32; 4];
         let mut gin_r = [0.0_f32; 4];
         for c in 0..4 {
             let step_ctx = ReverseStepContext {
                 d_loss_d_features: ctx.d_feats,
                 feature_outputs: &buf.feature_outputs,
+                params,
+                lp: &ctx.kp_list[q].2[c],
                 q_global: q,
                 num_frames: n_core,
                 c,
                 tiny_eps: TINY_CROSSING_EPS,
+                is_phs,
             };
-            let (dul, dur) = step_lane_reverse(
+            let (dul, dur) = step_lane_reverse_v4(
                 &step_ctx,
                 &ctx.tile_fwd[q][c][local_sub],
-                &ctx.kp_list[q].1[c],
                 sub_t,
+                b_staged,
                 &mut ctx.carries[q][c],
                 &mut ctx.tile_acc[q][c],
-                is_phs,
             );
             gin_l[c] = dul;
             gin_r[c] = dur;
@@ -196,44 +205,49 @@ pub(crate) fn assemble_causal_loop_adjoint(
     gl: &[f64],
     gr: &[f64],
 ) -> Pass2FullGrads {
-    let n = buf.pred_l.len();
+    let n = buf.pred_l.len().min(gl.len()).min(gr.len());
+    let n_eff = buf.ux_l.len();
     let q_count = buf.q_count;
     let active_tiles = active_tiles_for_quads(q_count);
     let mut grads = Pass2FullGrads::with_dims(q_count, buf.active_k);
-    if n == 0 {
+    if n == 0 || n_eff == 0 {
         return grads;
     }
+    let mut gl_pad = vec![0.0_f64; buf.os_lat];
+    gl_pad.extend_from_slice(&gl[..n]);
+    gl_pad.resize(n_eff, 0.0);
+    let mut gr_pad = vec![0.0_f64; buf.os_lat];
+    gr_pad.extend_from_slice(&gr[..n]);
+    gr_pad.resize(n_eff, 0.0);
     let os2x = buf.os2x;
-    let n_core = if os2x { 2 * n } else { n };
+    let n_core = if os2x { 2 * n_eff } else { n_eff };
     let cux_l: &[f64] = if os2x { &buf.core_ux_l } else { &buf.ux_l };
     let cux_r: &[f64] = if os2x { &buf.core_ux_r } else { &buf.ux_r };
 
     let kp_list: Vec<_> = (0..q_count)
         .map(|q| {
-            let block_idx = SONA_CORE_QUAD_BLOCK_AND_LOCAL[q].0 as u32;
+            let block_idx = SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL[q].0 as u32;
             let kp = model.core_quads[q]
                 .rescaled_for_rho(buf.rho_core)
-                .to_kernel_params_for_block(block_idx);
-            let qp = pack_v3_core_quad_params(&kp);
-            let lps: [LaneParams; 4] = core::array::from_fn(|c| {
-                LaneParams::extract(&kp, qp[v3_quad_param_slots::SVF_G], c)
-            });
-            (block_idx == 0, lps)
+                .to_v4_kernel_params_for_block(block_idx);
+            let lps: [QuadLaneParams; 4] =
+                core::array::from_fn(|c| QuadLaneParams::extract(&kp, c));
+            (block_idx == 0, kp, lps)
         })
         .collect();
 
-    let mut gx_tank_l = vec![0.0_f64; n];
-    let mut gx_tank_r = vec![0.0_f64; n];
-    let mut d_onset_l = vec![0.0_f64; n];
-    let mut d_onset_r = vec![0.0_f64; n];
+    let mut gx_tank_l = vec![0.0_f64; n_eff];
+    let mut gx_tank_r = vec![0.0_f64; n_eff];
+    let mut d_onset_l = vec![0.0_f64; n_eff];
+    let mut d_onset_r = vec![0.0_f64; n_eff];
     let mut d_feats = vec![[0.0_f32; 4]; q_count * n_core * FEATURE_VEC4_STRIDE];
     let mut d_cb_l = vec![[0.0_f64; 4]; q_count * n_core];
     let mut d_cb_r = vec![[0.0_f64; 4]; q_count * n_core];
-    let mut d_s0_l = vec![0.0_f64; n];
-    let mut d_s0_r = vec![0.0_f64; n];
+    let mut d_s0_l = vec![0.0_f64; n_eff];
+    let mut d_s0_r = vec![0.0_f64; n_eff];
 
     let mut opt_rev: Vec<Option<OpTQuadReverseState>> = (0..buf.active_opt_quads)
-        .map(|q| buf.opt_active[q].then(|| OpTQuadReverseState::new(n)))
+        .map(|q| buf.opt_active[q].then(|| OpTQuadReverseState::new(n_eff)))
         .collect();
     let mut kautz_rev_l = KautzChannelReverseState::new(buf.active_k);
     let mut kautz_rev_r = KautzChannelReverseState::new(buf.active_k);
@@ -241,13 +255,9 @@ pub(crate) fn assemble_causal_loop_adjoint(
     let mut op_n_adj_next = [0.0_f64; 2];
     let mut ro_adj_next = [0.0_f64; 2];
     let mut ro_d_p = 0.0_f64;
-    let mut os2x_rev = Os2xReverseState::new(
-        model.os_up_quad_coeff,
-        model.os_dec_c_prev1,
-        model.os_dec_c0,
-    );
+    let mut os2x_rev = Os2xReverseState::new();
+    let mut cb_rev = CrossbarReverseStream::new(model, &buf.cb_trace);
     let num_tiles = n_core.div_ceil(TILE_FRAMES);
-    let mut tile_fwd = vec![vec![[FwdFrameState::default(); TILE_FRAMES]; 4]; q_count];
 
     for tile in (0..num_tiles).rev() {
         let tile_base = tile * TILE_FRAMES;
@@ -255,32 +265,59 @@ pub(crate) fn assemble_causal_loop_adjoint(
         if valid_len == 0 {
             continue;
         }
+        let mut tile_fwd: Vec<[Vec<LaneForwardFrame>; 4]> = Vec::with_capacity(q_count);
+        let mut staged_tiles: Vec<StagedTileB> = Vec::with_capacity(q_count);
         for q in 0..q_count {
-            let ckpt = read_v3_checkpoint(&buf.tile_checkpoints, q, num_tiles, tile);
-            let (s1_l, s1_r) = ckpt.svf_s1.into_lr();
-            let (s2_l, s2_r) = ckpt.svf_s2.into_lr();
-            let (v_l, v_r) = ckpt.lru_v.into_lr();
-            let (ap_l, ap_r) = ckpt.adaa_prev.into_lr();
+            let ckpt = read_checkpoint(&buf.tile_checkpoints, q, num_tiles, tile);
+            let (s1_l, s1_r) = ckpt.block.svf_s1.into_lr();
+            let (s2_l, s2_r) = ckpt.block.svf_s2.into_lr();
+            let (v_l, v_r) = ckpt.block.lru_v.into_lr();
+            let (ap_l, ap_r) = ckpt.block.adaa_prev.into_lr();
+            let (sl1_l, sl1_r) = ckpt.svf_lin_s1.into_lr();
+            let (sl2_l, sl2_r) = ckpt.svf_lin_s2.into_lr();
             let (s1la, s1ra) = (s1_l.to_array(), s1_r.to_array());
             let (s2la, s2ra) = (s2_l.to_array(), s2_r.to_array());
             let (vla, vra) = (v_l.to_array(), v_r.to_array());
             let (apla, apra) = (ap_l.to_array(), ap_r.to_array());
+            let (sl1la, sl1ra) = (sl1_l.to_array(), sl1_r.to_array());
+            let (sl2la, sl2ra) = (sl2_l.to_array(), sl2_r.to_array());
             let is_phs = kp_list[q].0;
-            for c in 0..4 {
-                let lp = &kp_list[q].1[c];
+            let q_params = &kp_list[q].1;
+            let lane_frames: [Vec<LaneForwardFrame>; 4] = core::array::from_fn(|c| {
+                let lp = &kp_list[q].2[c];
                 let (svf_c, lru_c) = (lp.svf_coeffs(), lp.lru_coeffs());
                 let mut lane_state = [
-                    s1la[c], s2la[c], s1ra[c], s2ra[c], vla[c], vra[c], apla[c], apra[c],
+                    s1la[c], s2la[c], s1ra[c], s2ra[c], vla[c], vra[c], apla[c], apra[c], sl1la[c],
+                    sl2la[c], sl1ra[c], sl2ra[c],
                 ];
-                for local_t in 0..valid_len {
-                    let sub_t = tile_base + local_t;
-                    let in_base = (q * n_core + sub_t) * 2;
-                    let u_l = flush_zero(buf.core_inputs[in_base][c]);
-                    let u_r = flush_zero(buf.core_inputs[in_base + 1][c]);
-                    tile_fwd[q][c][local_t] =
-                        step_lane_forward(lp, &svf_c, &lru_c, u_l, u_r, &mut lane_state, is_phs);
-                }
-            }
+                (0..valid_len)
+                    .map(|local_t| {
+                        let sub_t = tile_base + local_t;
+                        let in_base = (q * n_core + sub_t) * 2;
+                        let u_l = flush_zero(buf.core_inputs[in_base][c]);
+                        let u_r = flush_zero(buf.core_inputs[in_base + 1][c]);
+                        step_lane_forward_v4(lp, &svf_c, &lru_c, u_l, u_r, &mut lane_state, is_phs)
+                    })
+                    .collect()
+            });
+            let staged = if needs_b_staging(q_params) {
+                let tile_feats: Vec<Vec<[f32; 4]>> = (0..valid_len)
+                    .map(|local_t| {
+                        let fb = (q * n_core + tile_base + local_t) * FEATURE_VEC4_STRIDE;
+                        vec![buf.feature_outputs[fb], buf.feature_outputs[fb + 1]]
+                    })
+                    .collect();
+                Some(stage_b_all_for_tile(
+                    q_params,
+                    &lane_frames,
+                    &tile_feats,
+                    TINY_CROSSING_EPS,
+                ))
+            } else {
+                None
+            };
+            tile_fwd.push(lane_frames);
+            staged_tiles.push(staged);
         }
 
         let mut tile_acc = [[TileGradAccum::default(); 4]; 10];
@@ -299,6 +336,7 @@ pub(crate) fn assemble_causal_loop_adjoint(
             active_tiles,
             kp_list: &kp_list,
             tile_fwd: &tile_fwd,
+            staged_tiles: &staged_tiles,
             carries: &mut carries,
             tile_acc: &mut tile_acc,
             d_feats: &mut d_feats,
@@ -311,16 +349,17 @@ pub(crate) fn assemble_causal_loop_adjoint(
 
         for t in (t_lo..t_hi).rev() {
             if buf.dry_mix_open {
-                core_ctx.grads.d_tank_dry_mix += gl[t] * buf.x_tank_l[t] + gr[t] * buf.x_tank_r[t];
+                core_ctx.grads.d_tank_dry_mix +=
+                    gl_pad[t] * buf.x_tank_l[t] + gr_pad[t] * buf.x_tank_r[t];
             }
             if buf.wet_scale_open {
                 core_ctx.grads.d_op_t_wet_scale +=
-                    gl[t] * buf.op_t_wet_l[t] + gr[t] * buf.op_t_wet_r[t];
+                    gl_pad[t] * buf.op_t_wet_l[t] + gr_pad[t] * buf.op_t_wet_r[t];
             }
-            let mut g_tank_l = buf.dry_mix * gl[t];
-            let mut g_tank_r = buf.dry_mix * gr[t];
-            let gl_wet_t = buf.wet_scale * gl[t];
-            let gr_wet_t = buf.wet_scale * gr[t];
+            let mut g_tank_l = buf.dry_mix * gl_pad[t];
+            let mut g_tank_r = buf.dry_mix * gr_pad[t];
+            let gl_wet_t = buf.wet_scale * gl_pad[t];
+            let gr_wet_t = buf.wet_scale * gr_pad[t];
 
             let mut d_vr_end = [[0.0_f64; 4]; 4];
             let mut d_rwin_freeze = [[0.0_f64; 4]; 4];
@@ -350,21 +389,50 @@ pub(crate) fn assemble_causal_loop_adjoint(
             d_onset_r[t] =
                 kautz_rev_r.step_reverse_frame(&buf.kautz_r, t, buf.onset_pre_r[t], g_tank_r);
 
-            let mut g_pre_l = if t + 16 < n { d_onset_l[t + 16] } else { 0.0 };
-            let mut g_pre_r = if t + 16 < n { d_onset_r[t + 16] } else { 0.0 };
-            for k in 0..buf.active_fir.min(n - t) {
-                g_pre_l += model.fir_l[k] * gx_tank_l[t + k];
-                g_pre_r += model.fir_r[k] * gx_tank_r[t + k];
+            let mut g_pre_l = d_onset_l[t];
+            let mut g_pre_r = d_onset_r[t];
+            let eff_fir_len = buf.eff_fir_l.len().min(buf.eff_fir_r.len());
+            for k in 0..eff_fir_len.min(n_eff - t) {
+                g_pre_l += buf.eff_fir_l[k] * gx_tank_l[t + k];
+                g_pre_r += buf.eff_fir_r[k] * gx_tank_r[t + k];
             }
 
             let g_1x = [g_pre_l, g_pre_r, g_tank_l, g_tank_r];
             let [g_ux_l, g_ux_r] = if os2x {
                 let (g_sub1, g_sub0) = os2x_rev.split_decimator(g_1x);
-                let gc1 = pullback_core_subframe(&mut core_ctx, 2 * t + 1, g_sub1);
-                let gc0 = pullback_core_subframe(&mut core_ctx, 2 * t, g_sub0);
+                let mut gc1 = pullback_core_subframe(&mut core_ctx, 2 * t + 1, g_sub1);
+                let (cl1, cr1) = cb_rev.step_reverse_subframe(
+                    model,
+                    &buf.cb_trace,
+                    2 * t + 1,
+                    core_ctx.d_cb_l,
+                    core_ctx.d_cb_r,
+                );
+                gc1[0] += cl1;
+                gc1[1] += cr1;
+                let mut gc0 = pullback_core_subframe(&mut core_ctx, 2 * t, g_sub0);
+                let (cl0, cr0) = cb_rev.step_reverse_subframe(
+                    model,
+                    &buf.cb_trace,
+                    2 * t,
+                    core_ctx.d_cb_l,
+                    core_ctx.d_cb_r,
+                );
+                gc0[0] += cl0;
+                gc0[1] += cr0;
                 os2x_rev.pullback_upsampler(gc0, gc1)
             } else {
-                pullback_core_subframe(&mut core_ctx, t, g_1x)
+                let mut gc = pullback_core_subframe(&mut core_ctx, t, g_1x);
+                let (cl, cr) = cb_rev.step_reverse_subframe(
+                    model,
+                    &buf.cb_trace,
+                    t,
+                    core_ctx.d_cb_l,
+                    core_ctx.d_cb_r,
+                );
+                gc[0] += cl;
+                gc[1] += cr;
+                gc
             };
 
             let hp_p_l = if t > 0 { buf.op_n_held_l[t - 1] } else { 0.0 };
@@ -423,27 +491,31 @@ pub(crate) fn assemble_causal_loop_adjoint(
                 if let (Some(rev), Some(fwd)) =
                     (opt_rev[q_opt].as_mut(), buf.opt_fwd[q_opt].as_ref())
                 {
-                    let d_vr_tot = core::array::from_fn(|k| d_vr_end[q_opt][k] + d_vr_cb[k]);
-                    rev.reverse_top_of_frame_read(fwd, t, d_vr_tot, d_rwin_freeze[q_opt]);
+                    rev.reverse_top_of_frame_read(
+                        fwd,
+                        t,
+                        [d_vr_end[q_opt], d_vr_cb],
+                        d_rwin_freeze[q_opt],
+                    );
                 }
             }
         }
 
-        let mut pg_buf = [[0.0_f32; 4]; V3_QUAD_PARAMS_VEC4_STRIDE];
+        let mut pg_buf = [[0.0_f32; 4]; QUAD_PARAMS_VEC4_STRIDE];
         for q in 0..q_count {
-            let block_idx = SONA_CORE_QUAD_BLOCK_AND_LOCAL[q].0 as u32;
+            let block_idx = SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL[q].0 as u32;
             let is_phs = block_idx == 0;
             for c in 0..4 {
-                write_v3_lane_param_grads(
+                write_lane_param_grads(
                     &mut pg_buf,
                     0,
                     c,
-                    &kp_list[q].1[c],
+                    &kp_list[q].2[c],
                     &tile_acc[q][c],
                     is_phs,
                 );
             }
-            add_tile_param_grads_to_quad(
+            add_v4_tile_param_grads_to_quad(
                 &model.core_quads[q],
                 block_idx,
                 &pg_buf,
@@ -478,31 +550,19 @@ pub(crate) fn assemble_causal_loop_adjoint(
         }
     }
 
-    let mut d_u_sense_l = vec![0.0_f64; n];
-    let mut d_u_sense_r = vec![0.0_f64; n];
-    let mut cb_grads = assemble_crossbar_adjoint(
-        model,
-        &buf.cb_trace,
-        &d_cb_l,
-        &d_cb_r,
-        Some(&mut d_u_sense_l),
-        Some(&mut d_u_sense_r),
-    );
+    let mut cb_grads = cb_rev.into_grads();
     cb_grads.d_crossbar_op_gains[1] += grads.crossbar.d_crossbar_op_gains[1];
     cb_grads.d_opt_to_lr = grads.crossbar.d_opt_to_lr;
     grads.crossbar = cb_grads;
 
-    for t in 0..n {
-        d_u_sense_l[t] += d_s0_l[t];
-        d_u_sense_r[t] += d_s0_r[t];
-    }
-    let (_, _, sense_grads) = eval_sensory_quad_and_adjoint(
-        model,
-        &in_l[..n],
-        &in_r[..n],
-        Some((&d_u_sense_l, &d_u_sense_r)),
-        None,
-    );
+    let mut in_pad_l = Vec::with_capacity(n_eff);
+    in_pad_l.extend_from_slice(&in_l[..n]);
+    in_pad_l.resize(n_eff, 0.0);
+    let mut in_pad_r = Vec::with_capacity(n_eff);
+    in_pad_r.extend_from_slice(&in_r[..n]);
+    in_pad_r.resize(n_eff, 0.0);
+    let (_, _, sense_grads) =
+        eval_sensory_quad_and_adjoint(model, &in_pad_l, &in_pad_r, Some((&d_s0_l, &d_s0_r)), None);
     grads.sensory = sense_grads;
     grads
 }

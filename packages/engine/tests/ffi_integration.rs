@@ -16,7 +16,7 @@ use dnam_engine::ffi::{
     dnam_engine_set_maximize_tier_on_bounce, dnam_engine_set_offline_bounce,
     dnam_engine_set_sample_rate, dnam_engine_set_tier,
 };
-use dnam_engine::{DnamTelemetrySnapshot, OFFLINE_BOUNCE_PDC_SAMPLES, Tier};
+use dnam_engine::{DnamTelemetrySnapshot, Tier};
 
 /// verify[sdk.rust.c-abi-and-host-handle]
 #[test]
@@ -103,12 +103,9 @@ fn test_c_abi_ffi_lifecycle_and_null_pointer_safety() {
         dnam_engine_set_max_supported_tier(capped_handle, 2);
         dnam_engine_set_maximize_tier_on_bounce(capped_handle, true);
         dnam_engine_set_offline_bounce(capped_handle, true);
-        assert_eq!(
-            dnam_engine_get_latency_samples(capped_handle),
-            OFFLINE_BOUNCE_PDC_SAMPLES
-        );
+        assert_eq!(dnam_engine_get_latency_samples(capped_handle), 37);
         dnam_engine_set_offline_bounce(capped_handle, false);
-        assert_eq!(dnam_engine_get_latency_samples(capped_handle), 0);
+        assert_eq!(dnam_engine_get_latency_samples(capped_handle), 7);
         dnam_engine_destroy(capped_handle);
 
         let handle = dnam_engine_create_from_bytes(container.as_ptr(), container.len(), 2, 48_000);

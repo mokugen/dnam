@@ -359,8 +359,8 @@ pub(crate) fn build_spatial_test_dnam_container_with_dnbn_polarity(
     a0.core_quads[0].svf_g = [0.28; 4].map(F32::new);
     a0.core_quads[0].svf_k_fp16 = [U16::new(f32_to_fp16(0.707)); 4];
     a0.core_quads[0].adaa_drive_fp16 = [U16::new(f32_to_fp16(1.2)); 4];
-    a0.core_quads[0].tone_lp_fp16 = [U16::new(f32_to_fp16(0.4)); 4];
-    a0.core_quads[0].tone_dir_fp16 = [U16::new(f32_to_fp16(0.8)); 4];
+    a0.core_quads[0].c_lp_fp16 = [U16::new(f32_to_fp16(0.4)); 4];
+    a0.core_quads[0].c_u_fp16 = [U16::new(f32_to_fp16(0.8)); 4];
     a0.core_quads[0].lru_alpha_rel = [0.2; 4].map(F32::new);
     a0.core_quads[0].lru_alpha_atk = [0.9; 4].map(F32::new);
     a0.core_quads[0].lru_kappa_fp16 = [U16::new(f32_to_fp16(0.25)); 4];

@@ -16,10 +16,10 @@ pub use wire::{
     DEFAULT_MAX_MUTABLE_CAPACITY, DMU1_HEADER_SIZE, DMUE_FOOTER_SIZE, DcrcAuthRecord,
     DcrcAuthRecordWire, DeclaredDelayHistory, Dmu1HeaderWire, DmueFooterWire, DnamDirectoryWire,
     DnamPreambleWire, SonaCellDescWire, StructuredConditionalBound, StructuredConditionalCurve,
-    SwitchControlSpec, V3_DIRECTORY_SIZE, V3_HEADER_OFFSET, V3_PREAMBLE_SIZE, V3ContainerBuildSpec,
-    V3ContainerLayout, align64_u64, append_dmue_mutable_suffix, build_dmu1_mutable_frame,
-    build_v3_dnam_container_with_dbin, build_v3_dnam_container_with_profile,
-    build_v3_open_dnam_container, compute_v3_open_retained_prefix_sha256,
+    SwitchControlSpec, V4_DIRECTORY_SIZE, V4_HEADER_OFFSET, V4_PREAMBLE_SIZE, V4ContainerBuildSpec,
+    V4ContainerLayout, align64_u64, append_dmue_mutable_suffix, build_dmu1_mutable_frame,
+    build_v4_dnam_container_with_dbin, build_v4_dnam_container_with_profile,
+    build_v4_open_dnam_container, compute_v4_open_retained_prefix_sha256,
     cp1_contributor_record_bytes, decode_cp1_contributor_stream,
     decode_cp1_contributor_stream_into_slice, decode_cp1_shared_stream_into_slice,
     encode_cp1_shared_stream, encode_domain_field, eval_ui_midpoint_power_skew,
@@ -27,14 +27,14 @@ pub use wire::{
     parse_dcrc_record, parse_strict_json_object_bytes, parse_structured_conditional_bounds,
     parse_structured_conditional_curves, project_immutable_header_value,
     resolve_conditional_safe_interval, select_conditional_calibration_curve, serialize_jcs_value,
-    strip_v3_open_dnam_container, validate_canonical_jcs_header_bytes,
+    strip_v4_open_dnam_container, validate_canonical_jcs_header_bytes,
     validate_convolver_tier_slices, validate_delay_histories, validate_delay_history_entries,
-    validate_dmu1_frame_no_alloc, validate_mutable_json_schema, validate_v3_dnam_layout_no_alloc,
-    validate_v3_dnam_layout_with_max_profile, validate_v3_dnam_layout_with_max_profile_no_alloc,
-    validate_v3_open_dnam_layout,
+    validate_dmu1_frame_no_alloc, validate_mutable_json_schema, validate_v4_dnam_layout_no_alloc,
+    validate_v4_dnam_layout_with_max_profile, validate_v4_dnam_layout_with_max_profile_no_alloc,
+    validate_v4_open_dnam_layout,
 };
 pub(crate) use wire::{
-    ContainerWireError, parse_dcrc_record_rt, validate_v3_dnam_layout_no_alloc_rt,
+    ContainerWireError, parse_dcrc_record_rt, validate_v4_dnam_layout_no_alloc_rt,
 };
 
 #[cfg(feature = "crypto")]
@@ -54,47 +54,47 @@ pub(crate) use view::{extract_dnam_bin_rt, map_vm_error, map_vm_error_rt};
 /// Magic bytes for a `.dnam` deployment model container (`0x4D414E44` little-endian).
 pub const DNAM_MAGIC: [u8; 4] = *b"DNAM";
 
-/// Current container major version (`3`).
-pub const CONTAINER_VERSION_MAJOR: u16 = 3;
+/// Current container major version (`4`).
+pub const CONTAINER_VERSION_MAJOR: u16 = 4;
 
 /// Current container minor version (`0`).
 pub const CONTAINER_VERSION_MINOR: u16 = 0;
 
-/// Fixed byte length of `Arena 0 (Lite)` (`72 × 64 B = 4,608 B`).
+/// Fixed byte length of `Arena 0 (Lite)` (`85 × 64 B = 5,440 B`).
 pub const ARENA_OFFSET_LITE_END: u32 = dnam_vm::bin::ARENA_TIER_BYTES[0] as u32;
 
-/// Fixed cumulative byte end of `Arena 0..1 (Full)` (`124 × 64 B = 7,936 B`).
+/// Fixed cumulative byte end of `Arena 0..1 (Full)` (`139 × 64 B = 8,896 B`).
 pub const ARENA_OFFSET_FULL_END: u32 = dnam_vm::bin::ARENA_TIER_BYTES[1] as u32;
 
-/// Fixed cumulative byte end of `Arena 0..2 (Pro)` (`248 × 64 B = 15,872 B`).
+/// Fixed cumulative byte end of `Arena 0..2 (Pro)` (`269 × 64 B = 17,216 B`).
 pub const ARENA_OFFSET_PRO_END: u32 = dnam_vm::bin::ARENA_TIER_BYTES[2] as u32;
 
-/// Fixed cumulative byte end of `Arena 0..3 (Ultra)` (`480 × 64 B = 30,720 B`).
+/// Fixed cumulative byte end of `Arena 0..3 (Ultra)` (`476 × 64 B = 30,464 B`).
 pub const ARENA_OFFSET_ULTRA_END: u32 = dnam_vm::bin::ARENA_TIER_BYTES[3] as u32;
 
-/// End of `Arena 0 (Lite)` in 64-byte cache lines (`72`).
+/// End of `Arena 0 (Lite)` in 64-byte cache lines (`85`).
 pub const ARENA_LITE_END_CL: u16 = (ARENA_OFFSET_LITE_END / 64) as u16;
 
-/// End of `Arena 0..1 (Full)` in 64-byte cache lines (`124`).
+/// End of `Arena 0..1 (Full)` in 64-byte cache lines (`139`).
 pub const ARENA_FULL_END_CL: u16 = (ARENA_OFFSET_FULL_END / 64) as u16;
 
-/// End of `Arena 0..2 (Pro)` in 64-byte cache lines (`248`).
+/// End of `Arena 0..2 (Pro)` in 64-byte cache lines (`269`).
 pub const ARENA_PRO_END_CL: u16 = (ARENA_OFFSET_PRO_END / 64) as u16;
 
-/// End of `Arena 0..3 (Ultra)` in 64-byte cache lines (`480`).
+/// End of `Arena 0..3 (Ultra)` in 64-byte cache lines (`476`).
 pub const ARENA_ULTRA_END_CL: u16 = (ARENA_OFFSET_ULTRA_END / 64) as u16;
 
-const _: () = assert!(ARENA_LITE_END_CL == 72);
-const _: () = assert!(ARENA_FULL_END_CL == 124);
-const _: () = assert!(ARENA_PRO_END_CL == 248);
-const _: () = assert!(ARENA_ULTRA_END_CL == 480);
-const _: () = assert!(ARENA_OFFSET_LITE_END == 4_608);
-const _: () = assert!(ARENA_OFFSET_FULL_END == 7_936);
-const _: () = assert!(ARENA_OFFSET_PRO_END == 15_872);
-const _: () = assert!(ARENA_OFFSET_ULTRA_END == 30_720);
-const _: () = assert!(ARENA_FULL_END_CL == ARENA_LITE_END_CL + 52);
-const _: () = assert!(ARENA_PRO_END_CL == ARENA_FULL_END_CL + 124);
-const _: () = assert!(ARENA_ULTRA_END_CL == ARENA_PRO_END_CL + 232);
+const _: () = assert!(ARENA_LITE_END_CL == 85);
+const _: () = assert!(ARENA_FULL_END_CL == 139);
+const _: () = assert!(ARENA_PRO_END_CL == 269);
+const _: () = assert!(ARENA_ULTRA_END_CL == 476);
+const _: () = assert!(ARENA_OFFSET_LITE_END == 5_440);
+const _: () = assert!(ARENA_OFFSET_FULL_END == 8_896);
+const _: () = assert!(ARENA_OFFSET_PRO_END == 17_216);
+const _: () = assert!(ARENA_OFFSET_ULTRA_END == 30_464);
+const _: () = assert!(ARENA_FULL_END_CL == ARENA_LITE_END_CL + 54);
+const _: () = assert!(ARENA_PRO_END_CL == ARENA_FULL_END_CL + 130);
+const _: () = assert!(ARENA_ULTRA_END_CL == ARENA_PRO_END_CL + 207);
 
 // ============================================================================
 // Preamble Flag Bits (`flags: u16`)

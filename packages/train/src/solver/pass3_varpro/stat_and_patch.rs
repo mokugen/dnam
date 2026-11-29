@@ -241,7 +241,6 @@ fn patch_model_readouts_weighted_cholesky_inner(
     let mut rhs_r_acc = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     let mut y_sq_l_acc = [0.0_f64; 4];
     let mut y_sq_r_acc = [0.0_f64; 4];
-    let mut lite_1x_acc: Option<StereoGramRhs> = None;
     let mut tier_opt_acc: [Option<StereoGramRhs>; 3] = [None, None, None];
     let mut single_stem_fset: Option<(StereoFeatureSet, f64, usize)> = None;
     let mut used_stems = 0_usize;
@@ -349,48 +348,6 @@ fn patch_model_readouts_weighted_cholesky_inner(
             }
         }
 
-        if let (Some(fl), Some(fr), Some(tl), Some(tr)) = (
-            fset.lite_1x_l_post.as_mut(),
-            fset.lite_1x_r_post.as_mut(),
-            fset.lite_1x_tgts_l_post.as_ref(),
-            fset.lite_1x_tgts_r_post.as_ref(),
-        ) {
-            let d0 = fset.dims[0];
-            let h1_l = eval_hp_post_for_ro(
-                model,
-                &fset.lite_1x_raw_l,
-                None,
-                model.ro_pole_48k,
-                w,
-                false,
-                1,
-            );
-            let h1_r = eval_hp_post_for_ro(
-                model,
-                &fset.lite_1x_raw_r,
-                None,
-                model.ro_pole_48k,
-                w,
-                true,
-                1,
-            );
-            fl[m..(2 * m)].copy_from_slice(&h1_l);
-            fr[m..(2 * m)].copy_from_slice(&h1_r);
-            let step_1x = assemble_stereo_gram_rhs(
-                runner,
-                &StereoGramFeatures {
-                    feats_l: fl,
-                    feats_r: fr,
-                    tgts_l: tl,
-                    tgts_r: tr,
-                    num_frames: m,
-                    dim: d0,
-                    force_wide192,
-                },
-            )?;
-            accumulate_weighted_stereo_gram_rhs(&mut lite_1x_acc, &step_1x, weight);
-        }
-
         for ti in 0..3 {
             let dim_t = fset.dims[ti];
             let (raw_l_2x, raw_r_2x) = (fset.raw_l_2x.as_deref(), fset.raw_r_2x.as_deref());
@@ -450,7 +407,7 @@ fn patch_model_readouts_weighted_cholesky_inner(
     };
 
     let has_upper_opt = has_upper_tier_wet_op_t(model);
-    if !model.oversample_upper_tiers_2x && !has_upper_opt {
+    if !has_upper_opt {
         let d_ultra = dims[3];
         let (w0_l, w0_r, is_broadband) = pack_existing_weights_for_tier(model, active_fir_taps, 3);
         let zero_anchor_u = w0_l.iter().chain(&w0_r).all(|&v| v == 0.0);
@@ -543,80 +500,64 @@ fn patch_model_readouts_weighted_cholesky_inner(
     for (ti, &dim_t) in dims.iter().enumerate() {
         let packed_len = uplo_u_packed_len(dim_t);
         let (w0_l, w0_r, is_broadband) = pack_existing_weights_for_tier(model, active_fir_taps, ti);
-        let use_1x = ti == 0 && lite_1x_acc.is_some();
-        let use_tier_opt = !use_1x && ti < 3 && tier_opt_acc[ti].is_some();
-        let (mut sol_l, mut sol_r, gl_use, gr_use) = if use_1x && let Some(ref acc_1x) = lite_1x_acc
-        {
-            (
-                solve_anchored_uplo_u(&acc_1x.gram_l, &acc_1x.rhs_l, &w0_l, &is_broadband, dim_t)?,
-                solve_anchored_uplo_u(&acc_1x.gram_r, &acc_1x.rhs_r, &w0_r, &is_broadband, dim_t)?,
-                acc_1x.gram_l.as_slice(),
-                acc_1x.gram_r.as_slice(),
-            )
-        } else if use_tier_opt && let Some(ref acc_opt) = tier_opt_acc[ti] {
-            (
-                solve_anchored_uplo_u(
-                    &acc_opt.gram_l,
-                    &acc_opt.rhs_l,
-                    &w0_l,
-                    &is_broadband,
-                    dim_t,
-                )?,
-                solve_anchored_uplo_u(
-                    &acc_opt.gram_r,
-                    &acc_opt.rhs_r,
-                    &w0_r,
-                    &is_broadband,
-                    dim_t,
-                )?,
-                acc_opt.gram_l.as_slice(),
-                acc_opt.gram_r.as_slice(),
-            )
-        } else {
-            (
-                solve_anchored_uplo_u(
-                    &gram_l_acc[..packed_len],
-                    &rhs_l_acc[ti],
-                    &w0_l,
-                    &is_broadband,
-                    dim_t,
-                )?,
-                solve_anchored_uplo_u(
-                    &gram_r_acc[..packed_len],
-                    &rhs_r_acc[ti],
-                    &w0_r,
-                    &is_broadband,
-                    dim_t,
-                )?,
-                &gram_l_acc[..packed_len],
-                &gram_r_acc[..packed_len],
-            )
-        };
-        if let Some((ref fset, sw, sm)) = single_stem_fset {
-            let (fl, tl, fr, tr) = if use_1x
-                && let (Some(f1l), Some(t1l), Some(f1r), Some(t1r)) = (
-                    fset.lite_1x_l_post.as_deref(),
-                    fset.lite_1x_tgts_l_post.as_deref(),
-                    fset.lite_1x_r_post.as_deref(),
-                    fset.lite_1x_tgts_r_post.as_deref(),
-                ) {
-                (f1l, t1l, f1r, t1r)
-            } else if use_tier_opt && let Some((ref fl_t, ref fr_t)) = fset.tier_opt_feats_post[ti]
-            {
+        let use_tier_opt = ti < 3 && tier_opt_acc[ti].is_some();
+        let (mut sol_l, mut sol_r, gl_use, gr_use) =
+            if use_tier_opt && let Some(ref acc_opt) = tier_opt_acc[ti] {
                 (
-                    fl_t.as_slice(),
-                    fset.tier_tgts_l(ti),
-                    fr_t.as_slice(),
-                    fset.tier_tgts_r(ti),
+                    solve_anchored_uplo_u(
+                        &acc_opt.gram_l,
+                        &acc_opt.rhs_l,
+                        &w0_l,
+                        &is_broadband,
+                        dim_t,
+                    )?,
+                    solve_anchored_uplo_u(
+                        &acc_opt.gram_r,
+                        &acc_opt.rhs_r,
+                        &w0_r,
+                        &is_broadband,
+                        dim_t,
+                    )?,
+                    acc_opt.gram_l.as_slice(),
+                    acc_opt.gram_r.as_slice(),
                 )
             } else {
                 (
-                    fset.feats_l_post.as_slice(),
-                    fset.tier_tgts_l(ti),
-                    fset.feats_r_post.as_slice(),
-                    fset.tier_tgts_r(ti),
+                    solve_anchored_uplo_u(
+                        &gram_l_acc[..packed_len],
+                        &rhs_l_acc[ti],
+                        &w0_l,
+                        &is_broadband,
+                        dim_t,
+                    )?,
+                    solve_anchored_uplo_u(
+                        &gram_r_acc[..packed_len],
+                        &rhs_r_acc[ti],
+                        &w0_r,
+                        &is_broadband,
+                        dim_t,
+                    )?,
+                    &gram_l_acc[..packed_len],
+                    &gram_r_acc[..packed_len],
                 )
             };
+        if let Some((ref fset, sw, sm)) = single_stem_fset {
+            let (fl, tl, fr, tr) =
+                if use_tier_opt && let Some((ref fl_t, ref fr_t)) = fset.tier_opt_feats_post[ti] {
+                    (
+                        fl_t.as_slice(),
+                        fset.tier_tgts_l(ti),
+                        fr_t.as_slice(),
+                        fset.tier_tgts_r(ti),
+                    )
+                } else {
+                    (
+                        fset.feats_l_post.as_slice(),
+                        fset.tier_tgts_l(ti),
+                        fset.feats_r_post.as_slice(),
+                        fset.tier_tgts_r(ti),
+                    )
+                };
             refine_stereo_ozaki_if_single_stem(
                 &mut sol_l,
                 &mut sol_r,
@@ -660,7 +601,7 @@ fn patch_model_readouts_weighted_cholesky_inner(
         }
         model.tier_overrides[ti] = Some(Box::new(pfx));
     }
-    if model.oversample_upper_tiers_2x || dims[3] > dims[0] || has_upper_opt {
+    if dims[3] > dims[0] || has_upper_opt {
         model.prefix_override_needed = [false, true, true, true];
     }
 
@@ -735,11 +676,16 @@ mod tests {
         let bin = encode_model_to_dnam_bin(&model, Pass5EmitConfig::default()).unwrap();
         let mut vm =
             SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin, Tier::Ultra, 48_000.0).unwrap();
-        let x32: Vec<f32> = x.iter().map(|&v| v as f32).collect();
-        let (mut ol, mut or) = (vec![0.0_f32; n], vec![0.0_f32; n]);
+        let lat = vm.get_latency_samples();
+        let mut x32: Vec<f32> = x.iter().map(|&v| v as f32).collect();
+        x32.resize(n + lat, 0.0);
+        let (mut ol, mut or) = (vec![0.0_f32; n + lat], vec![0.0_f32; n + lat]);
         vm.process_block(&x32, &x32, &mut ol, &mut or).unwrap();
         let err: f64 = (64..n)
-            .map(|t| (tgt_l[t] - f64::from(ol[t])).powi(2) + (tgt_r[t] - f64::from(or[t])).powi(2))
+            .map(|t| {
+                (tgt_l[t] - f64::from(ol[lat + t])).powi(2)
+                    + (tgt_r[t] - f64::from(or[lat + t])).powi(2)
+            })
             .sum::<f64>();
         assert!(err < 1.0e-3, "patched err={err}");
 
@@ -758,11 +704,16 @@ mod tests {
         for tier in [Tier::Lite, Tier::Ultra] {
             let mut vm2 =
                 SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin_2x, tier, 48_000.0).unwrap();
-            let (mut ol2, mut or2) = (vec![0.0_f32; n], vec![0.0_f32; n]);
-            vm2.process_block(&x32, &x32, &mut ol2, &mut or2).unwrap();
+            let lat2 = vm2.get_latency_samples();
+            let mut x32_2 = x.iter().map(|&v| v as f32).collect::<Vec<f32>>();
+            x32_2.resize(n + lat2, 0.0);
+            let (mut ol2, mut or2) = (vec![0.0_f32; n + lat2], vec![0.0_f32; n + lat2]);
+            vm2.process_block(&x32_2, &x32_2, &mut ol2, &mut or2)
+                .unwrap();
             let err2: f64 = (64..n)
                 .map(|t| {
-                    (tgt_l[t] - f64::from(ol2[t])).powi(2) + (tgt_r[t] - f64::from(or2[t])).powi(2)
+                    (tgt_l[t] - f64::from(ol2[lat2 + t])).powi(2)
+                        + (tgt_r[t] - f64::from(or2[lat2 + t])).powi(2)
                 })
                 .sum::<f64>();
             let sig2: f64 = (64..n)

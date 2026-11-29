@@ -5,9 +5,9 @@
 //! polarity requires no change to `svf_k_nl_fp16`), and optional `C^2` wavefolder satisfy
 //! $g(-x) = -g(x)$ at analytical equilibrium $+0.0$, even-activation `adaa_even` satisfies
 //! $g_e(-x) = +g_e(x)$, and decoupled `1D` `ParaLRU` commutes with input polarity conjugation when
-//! `rect_sign` (bit 15 of `wavefolder_mix_fp16`) flips, flipping any active Matryoshka lane
+//! `CoreQuadWire::rect_sign_mask` bit `l` flips, flipping any active Matryoshka lane
 //! $i \in \{0,\dots,39\}$ by $s_i \in \{-1, +1\}$ across `in_mid_weight_fp16`,
-//! `in_side_weight_fp16`, `lru_bias_drive_fp16`, `wavefolder_mix_fp16` bit-15 `rect_sign`, cyclic
+//! `in_side_weight_fp16`, `lru_bias_drive_fp16`, `rect_sign_mask`, cyclic
 //! `glu_mix_fp16`, crossbar (`op_p_to_core`, `phasor_to_core`), inter-block `4x4` spatial tiles,
 //! and `LinearReadout` `odd` weights preserves **bit-exact `0.000000 ULP`** audio parity across
 //! `Lite..Ultra`.
@@ -56,13 +56,13 @@ fn flip_fp16_wire(slot: &mut U16, sign: f32) {
     }
 }
 
-/// Unconditionally toggles bit 15 (`rect_sign`) of `wavefolder_mix_fp16` (including
-/// `0x0000 <-> 0x8000`) when `sign < 0.0`, preserving zero-magnitude rectification conjugation at
-/// `0-ULP` without touching `svf_k_nl_fp16`.
+/// Toggles `CoreQuadWire::rect_sign_mask` bit `lane` (`0..4`) when `sign < 0.0`, preserving
+/// zero-magnitude rectification conjugation at `0-ULP` without touching `svf_k_nl_fp16` or
+/// unsigned `wavefolder_mix_fp16`.
 #[inline]
-fn flip_wavefolder_rect_sign_bit_fp16(slot: &mut U16, sign: f32) {
+fn flip_rect_sign_mask_bit(rect_sign_mask: &mut U16, lane: usize, sign: f32) {
     if sign < 0.0 {
-        *slot = U16::new(slot.get() ^ SIGN_BIT_FP16);
+        *rect_sign_mask = U16::new(rect_sign_mask.get() ^ (1_u16 << lane));
     }
 }
 
@@ -73,7 +73,7 @@ fn flip_core_quad_wire(qw: &mut CoreQuadWire, global_g: usize, s: &[f32; SONA_TO
         flip_fp16_wire(&mut qw.in_mid_weight_fp16[l], sign);
         flip_fp16_wire(&mut qw.in_side_weight_fp16[l], sign);
         flip_fp16_wire(&mut qw.lru_bias_drive_fp16[l], sign);
-        flip_wavefolder_rect_sign_bit_fp16(&mut qw.wavefolder_mix_fp16[l], sign);
+        flip_rect_sign_mask_bit(&mut qw.rect_sign_mask, l, sign);
         flip_fp16_wire(&mut qw.glu_mix_fp16[l], sign * sign_next);
     }
 }
@@ -168,7 +168,7 @@ pub fn apply_sona_sign_gauge_watermark(arena: &mut [u8], signs: &[f32]) -> Resul
 
     let actual_len = arena.len();
 
-    // 1. Arena 0 (`Lite`): core quads 0..4, tiles 0..3, Lite crossbar slots, Lite readout odd weights
+    // 1. Arena 0 (`Lite`): core quads 0..4, tiles 0..5, Lite crossbar slots, Lite readout odd weights
     {
         let (a0, _) =
             Arena0LiteWire::mut_from_prefix(arena).map_err(|_| DnamError::BufferTooSmall {
@@ -186,13 +186,13 @@ pub fn apply_sona_sign_gauge_watermark(arena: &mut [u8], signs: &[f32]) -> Resul
                 flip_fp16_wire(&mut a0.linear_readout_lite.w_ro_fp16[192 + g * 4 + l], sign);
             }
         }
-        for t in 0..3 {
+        for t in 0..5 {
             flip_sona_tile_wire(&mut a0.tiles[t], t, &s);
         }
         flip_ro_odd_lanes(&mut a0.linear_readout_lite.w_ro_fp16[..192], 16, &s);
     }
 
-    // 2. Arena 1 (`Full`): core quads 4..6, tiles 3..13, Full crossbar (0..6), Full readout (0..24)
+    // 2. Arena 1 (`Full`): core quads 4..6, tiles 5..13, Full crossbar (0..6), Full readout (0..24)
     if max_tiers >= 2 {
         let (a1, _) = Arena1FullDeltaWire::mut_from_prefix(&mut arena[ARENA_LITE_BYTES..])
             .map_err(|_| DnamError::BufferTooSmall {
@@ -202,8 +202,8 @@ pub fn apply_sona_sign_gauge_watermark(arena: &mut [u8], signs: &[f32]) -> Resul
         for i in 0..2 {
             flip_core_quad_wire(&mut a1.core_quads[i], 4 + i, &s);
         }
-        for i in 0..10 {
-            flip_sona_tile_wire(&mut a1.tiles[i], 3 + i, &s);
+        for i in 0..8 {
+            flip_sona_tile_wire(&mut a1.tiles[i], 5 + i, &s);
         }
         flip_crossbar_active_groups(&mut a1.crossbar_full, 6, &s);
         flip_ro_odd_lanes(
@@ -213,7 +213,7 @@ pub fn apply_sona_sign_gauge_watermark(arena: &mut [u8], signs: &[f32]) -> Resul
         );
     }
 
-    // 3. Arena 2 (`Pro`): core quads 6..8, tiles 13..23, Pro crossbar (0..8), Pro readout (0..32)
+    // 3. Arena 2 (`Pro`): core quads 6..8, tiles 13..24, Pro crossbar (0..8), Pro readout (0..32)
     if max_tiers >= 3 {
         let (a2, _) =
             Arena2ProDeltaWire::mut_from_prefix(&mut arena[ARENA_FULL_BYTES..]).map_err(|_| {
@@ -225,14 +225,14 @@ pub fn apply_sona_sign_gauge_watermark(arena: &mut [u8], signs: &[f32]) -> Resul
         for i in 0..2 {
             flip_core_quad_wire(&mut a2.core_quads[i], 6 + i, &s);
         }
-        for i in 0..10 {
+        for i in 0..11 {
             flip_sona_tile_wire(&mut a2.tiles[i], 13 + i, &s);
         }
         flip_crossbar_active_groups(&mut a2.crossbar_pro, 8, &s);
         flip_ro_odd_lanes(&mut a2.linear_readout_pro.w_ro_and_mods_fp16[..384], 32, &s);
     }
 
-    // 4. Arena 3 (`Ultra`): core quads 8..10, tiles 23..35, Ultra crossbar (0..10), Ultra readout (0..40)
+    // 4. Arena 3 (`Ultra`): core quads 8..10, tiles 24..37, Ultra crossbar (0..10), Ultra readout (0..40)
     if max_tiers >= 4 {
         let (a3, _) = Arena3UltraDeltaWire::mut_from_prefix(&mut arena[ARENA_PRO_BYTES..])
             .map_err(|_| DnamError::BufferTooSmall {
@@ -242,8 +242,8 @@ pub fn apply_sona_sign_gauge_watermark(arena: &mut [u8], signs: &[f32]) -> Resul
         for i in 0..2 {
             flip_core_quad_wire(&mut a3.core_quads[i], 8 + i, &s);
         }
-        for i in 0..12 {
-            flip_sona_tile_wire(&mut a3.tiles[i], 23 + i, &s);
+        for i in 0..13 {
+            flip_sona_tile_wire(&mut a3.tiles[i], 24 + i, &s);
         }
         flip_crossbar_active_groups(&mut a3.crossbar_ultra, 10, &s);
         flip_ro_odd_lanes(
@@ -271,6 +271,7 @@ mod tests {
     use zerocopy::{FromZeros, IntoBytes};
 
     fn populate_test_core_quad(qw: &mut CoreQuadWire, g: usize) {
+        let mut rect_mask = 0_u16;
         for l in 0..4 {
             let s = if ((g + l) & 1) == 0 { 1.0 } else { -1.0 };
             qw.svf_g[l] = F32::new(0.14 + 0.02 * ((g + l) as f32));
@@ -280,14 +281,15 @@ mod tests {
             qw.lru_kappa_fp16[l] = U16::new(f32_to_fp16(0.35));
             qw.adaa_drive_fp16[l] = U16::new(f32_to_fp16(0.8 + 0.1 * (l as f32)));
             qw.lru_bias_drive_fp16[l] = U16::new(f32_to_fp16(0.15 * s));
-            qw.tone_lp_fp16[l] = U16::new(f32_to_fp16(0.45));
-            qw.tone_bp_fp16[l] = U16::new(f32_to_fp16(0.25 * s));
-            qw.tone_dir_fp16[l] = U16::new(f32_to_fp16(0.30));
-            qw.sag_depth_fp16[l] = U16::new(f32_to_fp16(0.18));
+            qw.c_lp_fp16[l] = U16::new(f32_to_fp16(0.45));
+            qw.c_bp_fp16[l] = U16::new(f32_to_fp16(0.25));
+            qw.c_u_fp16[l] = U16::new(f32_to_fp16(0.30));
             let wf = if (l & 1) == 0 { 0.25 } else { 0.0 };
-            qw.wavefolder_mix_fp16[l] =
-                U16::new(dnam_kernels::pack_wf_mix_and_rect_sign_fp16(wf, s));
-            if matches!(g, 0 | 4 | 6 | 8) {
+            qw.wavefolder_mix_fp16[l] = U16::new(f32_to_fp16(wf));
+            if s < 0.0 {
+                rect_mask |= 1_u16 << l;
+            }
+            if matches!(g, 0 | 4 | 8) {
                 qw.svf_k_nl_fp16[l] = U16::new(f32_to_fp16(1.2 + 0.15 * (l as f32)));
             }
             qw.in_mid_weight_fp16[l] = U16::new(f32_to_fp16((0.35 - 0.02 * (g as f32)) * s));
@@ -295,6 +297,7 @@ mod tests {
             qw.glu_mix_fp16[l] =
                 U16::new(f32_to_fp16(if (l & 1) == 0 { 0.35 * s } else { -0.25 * s }));
         }
+        qw.rect_sign_mask = U16::new(rect_mask);
     }
 
     fn populate_test_tile(tw: &mut SonaInterBlockTilePairWire, ti: usize) {
@@ -330,7 +333,7 @@ mod tests {
     fn populate_test_kautz(blk: &mut KautzSoaBlockWire) {
         for l in 0..4 {
             blk.r_low[l] = F32::new(0.90);
-            blk.dr[l] = F32::new(0.02);
+            blk.onset_delay_samp[l] = U16::new(2);
             blk.theta[l] = F32::new(0.25 + 0.1 * (l as f32));
             blk.b_gamma[l] = F32::new(0.35);
             blk.c_re_l[l] = F32::new(0.14);
@@ -365,7 +368,7 @@ mod tests {
                 a0.linear_readout_lite.w_ro_fp16[192 + g * 4 + l] = U16::new(f32_to_fp16(0.09 * s));
             }
         }
-        for t in 0..3 {
+        for t in 0..5 {
             populate_test_tile(&mut a0.tiles[t], t);
         }
         for tap in 0..32 {
@@ -383,8 +386,8 @@ mod tests {
         for i in 0..2 {
             populate_test_core_quad(&mut a1.core_quads[i], 4 + i);
         }
-        for i in 0..10 {
-            populate_test_tile(&mut a1.tiles[i], 3 + i);
+        for i in 0..8 {
+            populate_test_tile(&mut a1.tiles[i], 5 + i);
         }
         for g in 0..6 {
             for l in 0..4 {
@@ -401,7 +404,7 @@ mod tests {
         for i in 0..2 {
             populate_test_core_quad(&mut a2.core_quads[i], 6 + i);
         }
-        for i in 0..10 {
+        for i in 0..11 {
             populate_test_tile(&mut a2.tiles[i], 13 + i);
         }
         for g in 0..8 {
@@ -421,8 +424,8 @@ mod tests {
         for i in 0..2 {
             populate_test_core_quad(&mut a3.core_quads[i], 8 + i);
         }
-        for i in 0..12 {
-            populate_test_tile(&mut a3.tiles[i], 23 + i);
+        for i in 0..13 {
+            populate_test_tile(&mut a3.tiles[i], 24 + i);
         }
         for g in 0..10 {
             for l in 0..4 {
@@ -634,9 +637,8 @@ mod tests {
             qw.lru_signed_mix_fp16[l] = U16::new(f32_to_fp16(0.5));
             qw.in_mid_weight_fp16[l] = U16::new(f32_to_fp16(0.35 - 0.02 * (g as f32)));
             qw.adaa_drive_fp16[l] = U16::new(f32_to_fp16(1.2));
-            qw.sag_depth_fp16[l] = U16::new(f32_to_fp16(0.3));
-            qw.tone_dir_fp16[l] = U16::new(f32_to_fp16(0.6));
-            if matches!(g, 0 | 4 | 6 | 8) {
+            qw.c_u_fp16[l] = U16::new(f32_to_fp16(0.6));
+            if matches!(g, 0 | 4 | 8) {
                 qw.svf_k_nl_fp16[l] = U16::new(f32_to_fp16(1.5));
             }
             assert_eq!(qw.wavefolder_mix_fp16[l].get(), 0x0000);
@@ -645,14 +647,14 @@ mod tests {
 
     #[test]
     fn test_sona_sign_gauge_zero_rect_sign_preserves_zero_ulp_across_tiers_and_double_flip() {
-        for bits in [0x0000_u16, 0x8000, 0x3400, 0xB400] {
-            let mut slot = U16::new(bits);
-            flip_wavefolder_rect_sign_bit_fp16(&mut slot, -1.0);
-            assert_eq!(slot.get(), bits ^ SIGN_BIT_FP16);
-            flip_wavefolder_rect_sign_bit_fp16(&mut slot, -1.0);
-            assert_eq!(slot.get(), bits);
-            flip_wavefolder_rect_sign_bit_fp16(&mut slot, -1.0);
-            assert_eq!(slot.get(), bits ^ SIGN_BIT_FP16);
+        for bits in [0x0000_u16, 0x0005, 0x000A, 0x000F] {
+            let mut mask = U16::new(bits);
+            for lane in 0..4 {
+                flip_rect_sign_mask_bit(&mut mask, lane, -1.0);
+                assert_eq!(mask.get(), bits ^ (1_u16 << lane));
+                flip_rect_sign_mask_bit(&mut mask, lane, -1.0);
+                assert_eq!(mask.get(), bits);
+            }
         }
 
         let mut a0 = DnamBinBuildInput::default_arena0_lite();
@@ -699,17 +701,18 @@ mod tests {
 
         let (f1_a0, _) = Arena0LiteWire::ref_from_prefix(&flip1).unwrap();
         let (f2_a0, _) = Arena0LiteWire::ref_from_prefix(&flip2).unwrap();
+        let mut expected_mask = 0_u16;
         for l in 0..4 {
-            let expected1 = if signs[l] < 0.0 {
-                SIGN_BIT_FP16
-            } else {
-                0x0000
-            };
-            assert_eq!(f1_a0.core_quads[0].wavefolder_mix_fp16[l].get(), expected1);
+            if signs[l] < 0.0 {
+                expected_mask |= 1_u16 << l;
+            }
+            assert_eq!(f1_a0.core_quads[0].wavefolder_mix_fp16[l].get(), 0x0000);
             assert_eq!(f2_a0.core_quads[0].wavefolder_mix_fp16[l].get(), 0x0000);
             assert_eq!(f1_a0.core_quads[0].svf_k_nl_fp16[l].get(), f32_to_fp16(1.5));
             assert_eq!(f2_a0.core_quads[0].svf_k_nl_fp16[l].get(), f32_to_fp16(1.5));
         }
+        assert_eq!(f1_a0.core_quads[0].rect_sign_mask.get(), expected_mask);
+        assert_eq!(f2_a0.core_quads[0].rect_sign_mask.get(), 0x0000);
 
         let in_l: alloc::vec::Vec<f32> =
             (0..64).map(|i| 0.35 * ((i as f32) * 0.13).sin()).collect();

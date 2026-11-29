@@ -9,8 +9,8 @@ use dnam_vm::bin::DnamBinView;
 use dnam_vm::control::{ControlClampDescriptor, Cp1ContributorSlot};
 
 use super::super::wire::{
-    ContainerWireError, V3_PREAMBLE_SIZE, decode_cp1_shared_stream_into_slice,
-    parse_dcrc_record_rt, validate_v3_dnam_layout_no_alloc_rt,
+    ContainerWireError, V4_PREAMBLE_SIZE, decode_cp1_shared_stream_into_slice,
+    parse_dcrc_record_rt, validate_v4_dnam_layout_no_alloc_rt,
 };
 use super::super::{DNAM_MAGIC, FLAG_ENCRYPTED_ARENA, crc32c_update};
 use crate::schema::DnamError;
@@ -72,9 +72,9 @@ pub(crate) fn map_vm_error_rt(err: VmError) -> ContainerWireError {
 pub(crate) fn extract_dnam_bin_rt(
     bytes: &[u8],
 ) -> Result<(&[u8], DnamBinView<'_>), ContainerWireError> {
-    if bytes.len() < V3_PREAMBLE_SIZE {
+    if bytes.len() < V4_PREAMBLE_SIZE {
         return Err(ContainerWireError::BufferTooSmall {
-            expected: V3_PREAMBLE_SIZE,
+            expected: V4_PREAMBLE_SIZE,
             actual: bytes.len(),
         });
     }
@@ -86,7 +86,7 @@ pub(crate) fn extract_dnam_bin_rt(
     if bytes[8] != 0 {
         return Err(ContainerWireError::EncryptedArenaRequiresDeviceKey);
     }
-    let layout = validate_v3_dnam_layout_no_alloc_rt(bytes)?;
+    let layout = validate_v4_dnam_layout_no_alloc_rt(bytes)?;
     let (dbin_off, dbin_prefix_len) = layout.dbin_extent;
     if dbin_prefix_len == 0 {
         return Err(ContainerWireError::SchemaStatic(
@@ -361,9 +361,9 @@ mod tests {
         a0.crossbar.cell_desc.tier_flags = zerocopy::byteorder::little_endian::U16::new(0x000F);
         a0.control_bus_lite.cp1_dir.cp1_dir_count = zerocopy::byteorder::little_endian::U16::new(1);
         a0.control_bus_lite.cp1_dir.entries[0] = [0, 3, 0xFF];
-        let mut w = [zerocopy::byteorder::little_endian::F32::new(0.0); 34];
+        let mut w = [zerocopy::byteorder::little_endian::F32::new(0.0); 31];
         w[0] = zerocopy::byteorder::little_endian::F32::new(0.25);
-        a0.control_bus_lite.cp1_base[..w.as_bytes().len()].copy_from_slice(w.as_bytes());
+        a0.control_bus_lite.gra_lite[..w.as_bytes().len()].copy_from_slice(w.as_bytes());
         let ctrl = ControlClampDescriptor::range(0.0, 10.0, 5.0, 3, [0.0, -1.0, 1.0]).to_wire();
         let dbin = encode_dnam_bin(&DnamBinBuildInput {
             reference_sample_rate_hz: 48_000,

@@ -5,6 +5,9 @@ use zerocopy::FromBytes;
 use zerocopy::byteorder::little_endian::F32;
 
 use super::{STAGE3_KAUTZ_BLOCKS_PER_TIER, kautz_soa_byte_offset, max_tiers_for_arena_len};
+use crate::container::ARENA_OFFSET_LITE_END;
+#[cfg(test)]
+use crate::container::ARENA_OFFSET_ULTRA_END;
 use crate::provenance::sha256::sha256_digest;
 use crate::schema::{DnamError, cold_sqrt_f64};
 use dnam_vm::bin::KautzSoaBlockWire;
@@ -66,7 +69,7 @@ pub fn apply_phase_coding_watermark(
     let max_tiers = max_tiers_for_arena_len(arena.len());
     if max_tiers == 0 {
         return Err(DnamError::BufferTooSmall {
-            expected: 4_608,
+            expected: ARENA_OFFSET_LITE_END as usize,
             actual: arena.len(),
         });
     }
@@ -107,7 +110,7 @@ pub fn score_phase_coding_arena(
     let max_tiers = max_tiers_for_arena_len(shared_len);
     if max_tiers == 0 {
         return Err(DnamError::BufferTooSmall {
-            expected: 4_608,
+            expected: ARENA_OFFSET_LITE_END as usize,
             actual: shared_len,
         });
     }
@@ -215,7 +218,7 @@ mod tests {
         assert!(score_phase_coding_arena(&short, &short, &[0x11; 32]).is_err());
         assert!(score_phase_coding_blackbox(&[0.1; 2], &[0.1; 2], &[0x11; 32]).is_err());
 
-        let mut master = alloc::vec![0u8; 30_720];
+        let mut master = alloc::vec![0u8; ARENA_OFFSET_ULTRA_END as usize];
         let mut master_angles = alloc::vec::Vec::with_capacity(32);
         for tier in 0..4 {
             for blk in 0..STAGE3_KAUTZ_BLOCKS_PER_TIER[tier] {
@@ -256,7 +259,7 @@ mod tests {
 
         // Near-boundary angles must snap into [0.2, 0.8] guard band before ±step_rad perturbation
         // so quantize_pole_angle_1e2 remains invariant inside [0.11, 0.89] of the same 0.01 bin.
-        let mut guard_arena = alloc::vec![0u8; 4_608];
+        let mut guard_arena = alloc::vec![0u8; ARENA_OFFSET_LITE_END as usize];
         {
             let base = kautz_soa_byte_offset(0, 0);
             let (blk, _) = KautzSoaBlockWire::mut_from_prefix(&mut guard_arena[base..]).unwrap();

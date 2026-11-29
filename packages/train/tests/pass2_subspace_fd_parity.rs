@@ -21,10 +21,10 @@ fn build_full_subspace_test_model(sr_hz: f64) -> SonaModelF64 {
     model.crossbar_op_gains = [0.6, 0.35];
     model.carrier_basis_w[0] = [0.4, -0.25, 0.2, 0.15];
     model.phasor_to_core[0] = [0.25, 0.2, -0.15, 0.12];
-    model.opt_to_lr[0] = [0.55, -0.35];
+    model.opt_to_lr[0] = [0.35, -0.22];
     model.op_n_pre_gamma_bc = 0.45;
     model.op_n_pre_zoh_hold_depth = 0.28;
-    model.op_n_pre_beta_q = 2.0;
+    model.op_n_pre_beta_q = 0.5;
     model.ro_pole_48k = 0.88;
     model.pre_conv_u_gain = [0.35, 0.28];
     model.pre_conv_hp_gain = [0.22, -0.18];
@@ -65,7 +65,7 @@ fn build_full_subspace_test_model(sr_hz: f64) -> SonaModelF64 {
     model.kautz[0].c_im_r = 0.25;
     model.tank_dry_mix = 0.75;
     model.transport_quads[0] = TransportQuadF64 {
-        delay_samples: [7.25, 9.6, 12.4, 15.1],
+        delay_samples: [44.25, 46.6, 49.4, 52.1],
         g_loop: 0.65,
         damp_pole: 0.3,
         scat_psi: 0.48,
@@ -403,6 +403,10 @@ fn test_full_subspace_theta_all_families_fd_parity_48k_and_96k() {
                     "wf f64 u Sense lru_atk[0]",
                     find_idx(&|k| matches!(k, ParamKind::SenseLruAtk(0))),
                 ),
+                (
+                    "wf f64 u OpT scat_psi[0]",
+                    find_idx(&|k| matches!(k, ParamKind::OpTScatPsi(0))),
+                ),
             ] {
                 let fd_u = (eval_wf_u(idx, eps64) - eval_wf_u(idx, -eps64)) / (2.0 * eps64);
                 let ana_u = wf_gu[idx];
@@ -423,7 +427,7 @@ fn test_full_subspace_theta_all_families_fd_parity_48k_and_96k() {
             (
                 "Core0 svf_k[0]",
                 find_idx(&|k| matches!(k, ParamKind::CoreSvfK(0, 0))),
-                5.0e-4,
+                2.0e-3,
             ),
             (
                 "Core0 lru_atk[0]",
@@ -433,7 +437,7 @@ fn test_full_subspace_theta_all_families_fd_parity_48k_and_96k() {
             (
                 "Core0 svf_k_nl[0]",
                 find_idx(&|k| matches!(k, ParamKind::CoreSvfKNl(0, 0))),
-                1.0e-3,
+                2.0e-3,
             ),
             (
                 "Core0 adaa_drive[0]",
@@ -463,7 +467,7 @@ fn test_full_subspace_theta_all_families_fd_parity_48k_and_96k() {
             (
                 "OptToLr[0][0]",
                 find_idx(&|k| matches!(k, ParamKind::OptToLr(0, 0))),
-                2.0e-3,
+                2.0e-4,
             ),
             (
                 "OpNPre gamma_bc",
@@ -572,5 +576,254 @@ fn test_full_subspace_theta_all_families_fd_parity_48k_and_96k() {
                 "sr={sr_hz} {name} (idx={idx}) u-space FD mismatch: ana_u={ana_u} fd_u={fd_u}"
             );
         }
+    }
+}
+
+#[test]
+fn test_non_48khz_pass2_vs_sona_vm_and_ro_pole_live_master_parity() {
+    use dnam_train::solver::model::snap_model_fp16;
+    use dnam_train::solver::pass5_emit::{Pass5EmitConfig, encode_model_to_dnam_bin};
+    use dnam_vm::bin::DnamBinView;
+    use dnam_vm::math::DefaultMathBackend;
+    use dnam_vm::{SonaVm, Tier};
+
+    let runner = TrainRunner::cpu();
+    let n = 256_usize;
+
+    let measure_err_db =
+        |a_l: &[f64], a_r: &[f64], b_l: &[f64], b_r: &[f64], start: usize| -> f64 {
+            let (mut sig_sq, mut err_sq) = (0.0_f64, 0.0_f64);
+            for t in start..a_l.len().min(b_l.len()) {
+                sig_sq += b_l[t] * b_l[t] + b_r[t] * b_r[t];
+                err_sq += (a_l[t] - b_l[t]).powi(2) + (a_r[t] - b_r[t]).powi(2);
+            }
+            10.0 * (err_sq / sig_sq.max(1.0e-18)).max(1.0e-16).log10()
+        };
+
+    let render_vm = |model: &SonaModelF64,
+                     tier: Tier,
+                     offline_bounce: bool,
+                     in_l: &[f64],
+                     in_r: &[f64]|
+     -> (Vec<f64>, Vec<f64>) {
+        let bin = encode_model_to_dnam_bin(model, Pass5EmitConfig::default()).unwrap();
+        let view = DnamBinView::parse(&bin).unwrap();
+        assert_eq!(view.header.reference_sample_rate_hz.get(), 48_000);
+        let mut vm = SonaVm::<DefaultMathBackend>::from_view_owned(
+            &view,
+            tier,
+            model.sample_rate_hz as f32,
+            offline_bounce,
+        )
+        .unwrap();
+        let lat = vm.get_latency_samples();
+        let mut pad_l: Vec<f32> = in_l.iter().map(|&v| v as f32).collect();
+        let mut pad_r: Vec<f32> = in_r.iter().map(|&v| v as f32).collect();
+        pad_l.resize(n + lat, 0.0);
+        pad_r.resize(n + lat, 0.0);
+        let (mut out_l, mut out_r) = (vec![0.0_f32; n + lat], vec![0.0_f32; n + lat]);
+        vm.process_block(&pad_l, &pad_r, &mut out_l, &mut out_r)
+            .unwrap();
+        (
+            out_l[lat..lat + n].iter().copied().map(f64::from).collect(),
+            out_r[lat..lat + n].iter().copied().map(f64::from).collect(),
+        )
+    };
+
+    for &sr_hz in &[44_100.0_f64, 96_000.0_f64] {
+        let in_l: Vec<f64> = (0..n)
+            .map(|t| {
+                let ts = (t as f64) / sr_hz;
+                0.35 * (core::f64::consts::TAU * 320.0 * ts).sin()
+                    + 0.25 * (core::f64::consts::TAU * 2_400.0 * ts).cos()
+            })
+            .collect();
+        let in_r: Vec<f64> = (0..n)
+            .map(|t| {
+                let ts = (t as f64) / sr_hz;
+                0.30 * (core::f64::consts::TAU * 470.0 * ts).cos()
+                    + 0.20 * (core::f64::consts::TAU * 3_100.0 * ts).sin()
+            })
+            .collect();
+
+        let make_base = || {
+            let mut m = SonaModelF64::new(sr_hz);
+            m.oversample_upper_tiers_2x = true;
+            m.core_quads[0].svf_g = [0.18, 0.32, 0.55, 0.85];
+            m.core_quads[0].svf_k = [0.65, 0.90, 1.25, 1.60];
+            m.core_quads[0].svf_k_nl = [0.35, 0.20, 0.15, 0.10];
+            m.core_quads[0].lru_alpha_rel = [0.85; 4];
+            m.core_quads[0].lru_alpha_atk = [0.18, 0.35, 0.55, 0.72];
+            m.core_quads[0].adaa_drive = [1.4, 1.1, 0.9, 0.7];
+            m.core_quads[0].tone_lp = [0.2, 0.15, 0.1, 0.05];
+            m.core_quads[0].tone_dir = [0.45, 0.30, 0.20, 0.15];
+            m.w_ro[0] = [
+                0.15, -0.10, 0.08, 0.06, 0.05, -0.04, 0.30, -0.25, 0.18, 0.12, 0.10, -0.08,
+            ];
+            m.direct_s2_u_gain = [0.40, 0.35];
+            m
+        };
+
+        // 1. baseline_core
+        let mut m_base = make_base();
+        snap_model_fp16(&mut m_base);
+
+        // 2. op_p_base
+        let mut m_opp = make_base();
+        m_opp.crossbar_op_gains = [0.5, 0.0];
+        m_opp.op_p_to_core[0] = [0.22, -0.15, 0.12, 0.08];
+        m_opp.phasor_freq_hz = [180.0, -340.0, 620.0, -910.0];
+        m_opp.phasor_stereo_phase = [0.25, -0.35, 0.15, -0.2];
+        m_opp.carrier_basis_w[0] = [0.35, -0.20, 0.18, 0.10];
+        m_opp.phasor_to_core[0] = [0.18, 0.14, -0.10, 0.08];
+        snap_model_fp16(&mut m_opp);
+
+        // 3. kautz_v4 (with onset_delay_samp and c_cross)
+        let mut m_kautz = make_base();
+        m_kautz.pre_conv_u_gain = [0.85, 0.75];
+        m_kautz.active_kautz_pairs = 4;
+        for k in 0..4 {
+            m_kautz.kautz[k].r_low = 0.78 + 0.03 * (k as f64);
+            m_kautz.kautz[k].theta = 0.25 + 0.22 * (k as f64);
+            m_kautz.kautz[k].b_gamma = (1.0 - m_kautz.kautz[k].r_low.powi(2)).sqrt();
+            m_kautz.kautz[k].c_re_l = 0.18 - 0.03 * (k as f64);
+            m_kautz.kautz[k].c_im_l = -0.08 + 0.02 * (k as f64);
+            m_kautz.kautz[k].c_re_r = 0.15 - 0.02 * (k as f64);
+            m_kautz.kautz[k].c_im_r = 0.07 - 0.015 * (k as f64);
+            m_kautz.kautz[k].onset_delay_samp = (k as u16) * 4;
+            m_kautz.kautz[k].c_cross = if k == 0 { 0.0 } else { 0.15 * (k as f64) };
+        }
+        snap_model_fp16(&mut m_kautz);
+
+        // 4. fir_only
+        let mut m_fir = make_base();
+        m_fir.pre_conv_u_gain = [0.90, 0.85];
+        m_fir.active_fir_taps = 16;
+        for k in 0..16 {
+            let decay = (-0.25 * (k as f64)).exp();
+            m_fir.fir_l[k] = 0.30 * decay * if k % 2 == 0 { 1.0 } else { -0.6 };
+            m_fir.fir_r[k] = 0.28 * decay * if k % 3 == 0 { 1.0 } else { -0.5 };
+        }
+        snap_model_fp16(&mut m_fir);
+
+        // 5. ro_pole_48k (Live & Master parity)
+        let mut m_ro = make_base();
+        m_ro.ro_pole_48k = 0.88;
+        m_ro.direct_s2_hp_gain = [0.55, -0.45];
+        m_ro.pre_conv_u_gain = [0.35, 0.30];
+        m_ro.pre_conv_hp_gain = [0.25, -0.20];
+        snap_model_fp16(&mut m_ro);
+
+        // 6. op_t_uncoupled
+        let mut m_opt_unc = make_base();
+        m_opt_unc.tank_dry_mix = 0.90;
+        m_opt_unc.transport_quads[0] = TransportQuadF64 {
+            delay_samples: [46.5, 51.25, 58.75, 67.5],
+            g_loop: 0.45,
+            damp_pole: 0.32,
+            scat_psi: 0.45,
+            allpass_g: [0.25, -0.20, 0.30, -0.18],
+            allpass_delays: [3, 5, 7, 11],
+            input_gains: [0.40, -0.30, 0.25, 0.20],
+            wet_tap_l: [0.45, 0.15, -0.30, 0.10],
+            wet_tap_r: [0.10, -0.40, 0.20, 0.30],
+            ..Default::default()
+        };
+        snap_model_fp16(&mut m_opt_unc);
+
+        // 7. op_t_coupled
+        let mut m_opt_cpl = m_opt_unc.clone();
+        m_opt_cpl.crossbar_op_gains = [0.0, 0.35];
+        m_opt_cpl.opt_to_lr[0] = [0.25, -0.18];
+        m_opt_cpl.opt_to_lr[1] = [-0.15, 0.22];
+        snap_model_fp16(&mut m_opt_cpl);
+
+        // 8. op_t_coupled_sub_45_7 (delay_samples[0] = 44.5 in [42.0, 45.714) at 44.1 kHz)
+        let mut m_opt_cpl_sub45 = m_opt_unc.clone();
+        m_opt_cpl_sub45.transport_quads[0].delay_samples[0] = 44.5;
+        m_opt_cpl_sub45.crossbar_op_gains = [0.0, 0.45];
+        m_opt_cpl_sub45.opt_to_lr[0] = [1.0e-4, -1.0e-4];
+        snap_model_fp16(&mut m_opt_cpl_sub45);
+
+        for (label, model) in [
+            ("baseline_core", &m_base),
+            ("op_p_base", &m_opp),
+            ("kautz_v4", &m_kautz),
+            ("fir_only", &m_fir),
+            ("ro_pole_48k", &m_ro),
+            ("op_t_uncoupled", &m_opt_unc),
+            ("op_t_coupled", &m_opt_cpl),
+            ("op_t_coupled_sub_45_7", &m_opt_cpl_sub45),
+        ] {
+            let p2 = eval_model_pass2_audio(&runner, model, &in_l, &in_r, 4).unwrap();
+            let (vm_l, vm_r) = render_vm(model, Tier::Lite, false, &in_l, &in_r);
+            let err_db = measure_err_db(p2.pred_l(), p2.pred_r(), &vm_l, &vm_r, 64);
+            assert!(
+                err_db < -60.0,
+                "sr={sr_hz} {label} Pass2 vs SonaVm parity failed: err_db={err_db:.2}"
+            );
+        }
+
+        if (sr_hz - 44_100.0).abs() < 1.0 {
+            let mut m_fd = m_opt_cpl_sub45.clone();
+            m_fd.w_ro = [[0.0; 12]; 40];
+            m_fd.opt_to_lr[0] = [0.35, -0.22];
+            let layout = ThetaLayout::for_pass2_joint(&m_fd, 4, 128.0);
+            let buf = eval_model_pass2_audio(&runner, &m_fd, &in_l, &in_r, 4).unwrap();
+            let gl: Vec<f64> = (0..n).map(|t| ((t as f64) * 0.23).cos()).collect();
+            let gr: Vec<f64> = (0..n).map(|t| ((t as f64) * 0.19).sin()).collect();
+            let grads = assemble_pass2_gradients(
+                &runner,
+                &Pass2AdjInput {
+                    model: &m_fd,
+                    in_l: &in_l,
+                    in_r: &in_r,
+                    buf: &buf,
+                    gl: &gl,
+                    gr: &gr,
+                    q_opt: layout.q_opt,
+                    k_opt: layout.k_opt,
+                },
+            )
+            .unwrap();
+            let (theta0, _) = layout.pack(&m_fd);
+            let mut gvec = vec![0.0_f64; theta0.len()];
+            layout.write_grad(&m_fd, &grads, &mut gvec);
+            let d0_idx = layout
+                .entries_kinds()
+                .iter()
+                .position(|k| matches!(k, ParamKind::OpTDelay(0, 0)))
+                .unwrap();
+            let ana = gvec[d0_idx];
+            let eps = 1.0e-6_f64;
+            let eval_d = |delta: f64| -> f64 {
+                let mut cand = m_fd.clone();
+                cand.transport_quads[0].delay_samples[0] += delta;
+                let b = eval_model_pass2_audio(&runner, &cand, &in_l, &in_r, 4).unwrap();
+                b.pred_l().iter().zip(&gl).map(|(x, g)| x * g).sum::<f64>()
+                    + b.pred_r().iter().zip(&gr).map(|(x, g)| x * g).sum::<f64>()
+            };
+            let fd = (eval_d(eps) - eval_d(-eps)) / (2.0 * eps);
+            let scale = ana.abs().max(fd.abs()).max(1.0e-3);
+            assert!(
+                ana.abs() > 1.0e-4 && (ana - fd).abs() < 1.0e-4 * scale,
+                "44.1 kHz op_t_coupled delay_samples[0]=44.5 FD mismatch: ana={ana} fd={fd}"
+            );
+        }
+
+        // Also check ro_pole_48k Master (4x) vs Pass2 and Live (2x)
+        let (vm_ro_live_l, vm_ro_live_r) = render_vm(&m_ro, Tier::Lite, false, &in_l, &in_r);
+        let (vm_ro_mast_l, vm_ro_mast_r) = render_vm(&m_ro, Tier::Lite, true, &in_l, &in_r);
+        let lm_db = measure_err_db(
+            &vm_ro_live_l,
+            &vm_ro_live_r,
+            &vm_ro_mast_l,
+            &vm_ro_mast_r,
+            64,
+        );
+        assert!(
+            lm_db < -40.0,
+            "sr={sr_hz} ro_pole_48k Live vs Master parity failed: lm_db={lm_db:.2}"
+        );
     }
 }

@@ -3,12 +3,12 @@
 
 use alloc::vec::Vec;
 
-use dnam_vm::ZohRateContext;
 use dnam_vm::control::ControlClampDescriptor;
 use dnam_vm::math::BackendKind;
+use dnam_vm::{RenderMode, ZohRateContext};
 
 use crate::dynamic::DynamicDnamEngine;
-use crate::engine::{OFFLINE_BOUNCE_PDC_SAMPLES, TempoSyncState, apply_calibrated_control_role};
+use crate::engine::{TempoSyncState, apply_calibrated_control_role};
 use crate::host::telemetry::RawTelemetryRecord;
 use crate::provenance::VerificationStatus;
 use crate::schema::{DnamJsonHeader, DnamProtectionProfile};
@@ -41,7 +41,6 @@ pub struct AcceptedStateShadow {
     pub(crate) stereo_out: bool,
     pub(crate) tail_time_ms: f32,
     pub(crate) ref_sample_rate_hz: f32,
-    pub(crate) tier_os2x: [bool; 4],
     pub(crate) sample_rate_hz: u32,
     pub(crate) zoh: ZohRateContext,
     pub(crate) tier: Tier,
@@ -104,7 +103,6 @@ impl AcceptedStateShadow {
             stereo_out: engine.preamble().is_stereo_out(),
             tail_time_ms: engine.preamble().tail_time_ms,
             ref_sample_rate_hz: engine.ref_sample_rate_hz(),
-            tier_os2x: engine.tier_os2x(),
             sample_rate_hz: engine.sample_rate_hz(),
             zoh: *engine.zoh(),
             tier: engine.tier(),
@@ -224,10 +222,19 @@ impl AcceptedStateShadow {
     /// Returns the current Plugin Delay Compensation (`PDC`) latency in host samples.
     #[inline]
     pub const fn latency_samples(&self) -> usize {
-        if self.offline_bounce {
-            OFFLINE_BOUNCE_PDC_SAMPLES
+        self.zoh.os_latency_samples
+    }
+
+    pub(crate) fn recompute_zoh(&mut self) {
+        let mode = if self.offline_bounce {
+            RenderMode::Master
         } else {
-            0
+            RenderMode::Live
+        };
+        if let Ok(new_zoh) =
+            ZohRateContext::compute(self.ref_sample_rate_hz, self.sample_rate_hz as f32, mode)
+        {
+            self.zoh = new_zoh;
         }
     }
 
@@ -533,7 +540,7 @@ mod tests {
         assert_eq!(shadow.effective_tier(), Tier::Lite);
         assert!(!shadow.offline_bounce());
         assert!(shadow.maximize_tier_on_bounce());
-        assert_eq!(shadow.latency_samples(), 0);
+        assert_eq!(shadow.latency_samples(), 7);
         assert_eq!(shadow.sample_rate_hz(), 48_000);
         let _ = shadow.zoh();
         assert_eq!(shadow.bypass_state(), (false, false));
@@ -557,16 +564,17 @@ mod tests {
 
         // Bounce effective tier & latency
         shadow.offline_bounce = true;
+        shadow.recompute_zoh();
         shadow.maximize_tier_on_bounce = true;
         assert_eq!(shadow.effective_tier(), Tier::Ultra);
-        assert_eq!(shadow.latency_samples(), OFFLINE_BOUNCE_PDC_SAMPLES);
+        assert_eq!(shadow.latency_samples(), 37);
 
         // Overlay telemetry & fallback snapshot
         let base_rec = RawTelemetryRecord::from_engine(&engine, 1);
         let overlaid = shadow.overlay_telemetry(base_rec, 99);
         assert_eq!(overlaid.causal_epoch, 99);
         assert_eq!(overlaid.snapshot.active_tier, Tier::Ultra as u8);
-        assert_eq!(overlaid.latency_samples, OFFLINE_BOUNCE_PDC_SAMPLES);
+        assert_eq!(overlaid.latency_samples, 37);
 
         let fb = shadow.to_fallback_snapshot(77, true);
         assert_eq!(fb.epoch, 77);

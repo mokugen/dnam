@@ -7,7 +7,7 @@ use dnam_vm::graph::slab::ctrl_latch::latch_immediate_at_init_or_reset;
 
 use crate::container::{
     CONTAINER_VERSION_MAJOR, CONTAINER_VERSION_MINOR, ContainerWireError, DNAM_MAGIC, DnamPreamble,
-    extract_dnam_bin_rt, parse_dcrc_record_rt, validate_v3_dnam_layout_no_alloc_rt,
+    extract_dnam_bin_rt, parse_dcrc_record_rt, validate_v4_dnam_layout_no_alloc_rt,
 };
 use crate::engine::{DnamEngine, EngineBackend};
 use crate::schema::{DnamError, DnamProtectionProfile};
@@ -39,7 +39,7 @@ pub(super) fn validate_reload_frame_rt(
     if preamble.is_encrypted_arena() || bytes[8] > 0 {
         return Err(ContainerWireError::EncryptedArenaRequiresDeviceKey);
     }
-    let layout = validate_v3_dnam_layout_no_alloc_rt(bytes)?;
+    let layout = validate_v4_dnam_layout_no_alloc_rt(bytes)?;
     let auth_slice = &bytes[layout.auth_extent.0..layout.auth_extent.0 + layout.auth_extent.1];
     let has_dcrc = if let Some(dcrc) = parse_dcrc_record_rt(auth_slice)? {
         let calc_hdr_crc = crate::container::crc32c_update(0, &bytes[..layout.auth_extent.0]);
@@ -203,7 +203,7 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
                 self.offline_bounce,
             )
             .map_err(map_vm_reload_err)?;
-        let bounce_sr = sample_rate_hz.min(96_000) as f32;
+        let bounce_sr = sample_rate_hz as f32;
         self.bounce_vm
             .check_reload_capacity(&bin_view, bounce_tier, bounce_sr, true)
             .map_err(map_vm_reload_err)?;
@@ -244,14 +244,9 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
 
         let live_zoh = self.vm.slab().cold().zoh;
         self.patchbay
-            .reconfigure_sample_rate(live_zoh.f_s_vm, live_zoh.is_bounce_4x);
+            .reconfigure_sample_rate(live_zoh.f_s_vm, self.vm.get_latency_samples());
         self.patchbay.set_ms_width(1.0);
         self.patchbay.reset();
-        let bounce_zoh = self.bounce_vm.slab().cold().zoh;
-        self.bounce_patchbay
-            .reconfigure_sample_rate(bounce_zoh.f_s_vm, bounce_zoh.is_bounce_4x);
-        self.bounce_patchbay.set_ms_width(1.0);
-        self.bounce_patchbay.reset();
         self.preview_guard.prepare(sample_rate_hz as f32);
         self.tempo_state.sample_rate_hz = sample_rate_hz;
         self.configure_host_mix_and_leveling(flags.default_blend, 0.0, true);
@@ -285,7 +280,7 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
 mod tests {
     use super::*;
     use crate::container::{
-        DnamContainerView, build_dnam_container_from_dnam_bin, build_v3_open_dnam_container,
+        DnamContainerView, build_dnam_container_from_dnam_bin, build_v4_open_dnam_container,
         strip_container_to_tier,
     };
     use crate::provenance::DefaultCryptoProvider;
@@ -297,7 +292,7 @@ mod tests {
     use alloc::collections::BTreeMap;
     use alloc::string::String;
     use alloc::vec;
-    use dnam_vm::bin::{DnamBinView, PIPE_CANONICAL_V3_SONA};
+    use dnam_vm::bin::{DnamBinView, PIPE_CANONICAL_V4_SONA};
     use dnam_vm::control::Cp1ContributorSlot;
     use dnam_vm::math::ScalarBackend;
     use dnam_vm::types::Tier as VmTier;
@@ -354,7 +349,7 @@ mod tests {
         assert_eq!(engine.tier(), Tier::Ultra);
         assert_eq!(
             engine.vm.slab().cold().wire_crossbar.pipeline_flags.get(),
-            PIPE_CANONICAL_V3_SONA
+            PIPE_CANONICAL_V4_SONA
         );
 
         let mut small_engine =
@@ -403,7 +398,7 @@ mod tests {
         assert!((borrowed.telemetry_snapshot().mix_wet_gain - (-0.25)).abs() < 1e-4);
 
         let bad_arena = vec![0u8; crate::container::ARENA_OFFSET_LITE_END as usize];
-        let bad_json_container = build_v3_open_dnam_container(
+        let bad_json_container = build_v4_open_dnam_container(
             b"{not valid json",
             &[0u8; 64],
             &[0u8; 64],

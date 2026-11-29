@@ -244,16 +244,26 @@ fn eval_vm_objective_with_reuse(
         }
     });
     vm.reset_with_latched_stage_targets(&st32, z32);
-    let mut out_l32 = vec![0.0_f32; n];
-    let mut out_r32 = vec![0.0_f32; n];
-    vm.process_block(
-        &ctx.in_l32[..n],
-        &ctx.in_r32[..n],
-        &mut out_l32,
-        &mut out_r32,
-    )?;
-    let pred_l: Vec<f64> = out_l32.into_iter().map(f64::from).collect();
-    let pred_r: Vec<f64> = out_r32.into_iter().map(f64::from).collect();
+    let lat = vm.get_latency_samples();
+    let mut in_pad_l = Vec::with_capacity(n + lat);
+    in_pad_l.extend_from_slice(&ctx.in_l32[..n]);
+    in_pad_l.resize(n + lat, 0.0);
+    let mut in_pad_r = Vec::with_capacity(n + lat);
+    in_pad_r.extend_from_slice(&ctx.in_r32[..n]);
+    in_pad_r.resize(n + lat, 0.0);
+    let mut out_l32 = vec![0.0_f32; n + lat];
+    let mut out_r32 = vec![0.0_f32; n + lat];
+    vm.process_block(&in_pad_l, &in_pad_r, &mut out_l32, &mut out_r32)?;
+    let pred_l: Vec<f64> = out_l32[lat..lat + n]
+        .iter()
+        .copied()
+        .map(f64::from)
+        .collect();
+    let pred_r: Vec<f64> = out_r32[lat..lat + n]
+        .iter()
+        .copied()
+        .map(f64::from)
+        .collect();
     let bd =
         ctx.loss_eval
             .eval_and_adjoint_with_weights(&pred_l, &pred_r, ctx.weights, None, None)?;

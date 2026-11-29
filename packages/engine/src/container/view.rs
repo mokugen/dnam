@@ -24,9 +24,9 @@ use crate::types::Tier;
 
 use super::preamble::DnamPreamble;
 use super::wire::{
-    CP1_MAGIC, DnamPreambleWire, V3_PREAMBLE_SIZE, decode_cp1_shared_stream_into_slice,
+    CP1_MAGIC, DnamPreambleWire, V4_PREAMBLE_SIZE, decode_cp1_shared_stream_into_slice,
     parse_and_validate_dmu1_frame, parse_dcrc_record, parse_strict_json_object_bytes,
-    validate_v3_dnam_layout_with_max_profile_no_alloc,
+    validate_v4_dnam_layout_with_max_profile_no_alloc,
 };
 use super::{
     CONTAINER_VERSION_MAJOR, CONTAINER_VERSION_MINOR, DNAM_MAGIC, FLAG_ENCRYPTED_ARENA,
@@ -194,7 +194,7 @@ impl<'a> DnamContainerView<'a> {
     ) -> Result<Self, DnamError> {
         let Ok((pw, _)) = DnamPreambleWire::read_from_prefix(bytes) else {
             return Err(DnamError::BufferTooSmall {
-                expected: V3_PREAMBLE_SIZE,
+                expected: V4_PREAMBLE_SIZE,
                 actual: bytes.len(),
             });
         };
@@ -211,7 +211,7 @@ impl<'a> DnamContainerView<'a> {
             });
         }
 
-        let layout = validate_v3_dnam_layout_with_max_profile_no_alloc(bytes, 2)?;
+        let layout = validate_v4_dnam_layout_with_max_profile_no_alloc(bytes, 2)?;
         let auth_slice = &bytes[layout.auth_extent.0..layout.auth_extent.0 + layout.auth_extent.1];
         let maybe_dcrc = parse_dcrc_record(auth_slice)?;
         if let Some(dcrc) = maybe_dcrc {
@@ -415,7 +415,7 @@ mod tests {
         ARENA_OFFSET_FULL_END, ARENA_OFFSET_LITE_END, ARENA_OFFSET_PRO_END, ARENA_OFFSET_ULTRA_END,
     };
     use super::*;
-    use crate::container::validate_v3_open_dnam_layout;
+    use crate::container::validate_v4_open_dnam_layout;
     use crate::provenance::DefaultCryptoProvider;
     use crate::schema::{
         ControlBusConfig, DatasetProvenance, IoConfig, LinearReadoutConfig, ModalConvolverConfig,
@@ -435,14 +435,11 @@ mod tests {
             kautz_modes: kautz,
             tank_lines: tank,
             head_svd_rank: rank,
-            loudness_lufs: -20.5,
-            output_trim_db: 0.0,
-            validation_esr_db: -42.0,
             arena_end_byte_offset: end_off,
-            prefix_crc32c: 0,
+            ..crate::schema::io_and_tiers::default_pro_tier_profile()
         };
         DnamJsonHeader {
-            version: "3.0.0".to_string(),
+            version: "4.0.0".to_string(),
             container_kind: "dnam".to_string(),
             architecture: "sona".to_string(),
             sample_rate_train_hz: 48_000,
@@ -519,7 +516,7 @@ mod tests {
             ARENA_OFFSET_PRO_END as usize
         );
 
-        let layout = validate_v3_open_dnam_layout(&ultra_bytes).unwrap();
+        let layout = validate_v4_open_dnam_layout(&ultra_bytes).unwrap();
         ultra_bytes[layout.header_extent.0] ^= 0xFF;
         assert!(DnamContainerView::from_bytes(&ultra_bytes, &crypto).is_err());
         ultra_bytes[layout.header_extent.0] ^= 0xFF;
@@ -740,7 +737,7 @@ mod tests {
         // 7. v3 DAU1 auth_kind=1 enforces pinned marketplace_pubkey on CryptoProvider
         #[cfg(feature = "crypto")]
         {
-            use crate::container::wire::build_v3_open_dnam_container;
+            use crate::container::wire::build_v4_open_dnam_container;
             use crate::provenance::{
                 Dau1Envelope, RustCryptoProvider, build_buyer_receipt_v1,
                 build_creator_manifest_v1, build_plaintext_shared_v1,
@@ -772,7 +769,7 @@ mod tests {
             .to_bytes()
             .unwrap();
             let probe =
-                build_v3_open_dnam_container(&v3_hdr_json, &[0u8; 64], &dummy_dau, &tiers, None, 1)
+                build_v4_open_dnam_container(&v3_hdr_json, &[0u8; 64], &dummy_dau, &tiers, None, 1)
                     .unwrap();
             let shared_f = build_plaintext_shared_v1(&probe[0..64], &probe[64..192], &[0u8; 64]);
             let m_pfxs = compute_plaintext_prefixes_v1(
@@ -807,7 +804,7 @@ mod tests {
             .to_bytes()
             .unwrap();
             let signed_v3 =
-                build_v3_open_dnam_container(&v3_hdr_json, &[0u8; 64], &real_dau, &tiers, None, 1)
+                build_v4_open_dnam_container(&v3_hdr_json, &[0u8; 64], &real_dau, &tiers, None, 1)
                     .unwrap();
             let pinned_ok = RustCryptoProvider::new().with_marketplace_pubkey(m_pk);
             let pinned_bad = RustCryptoProvider::new().with_marketplace_pubkey([0x99u8; 32]);
@@ -836,7 +833,7 @@ mod tests {
             let mono_json = serde_json::to_vec(&mono_hdr).unwrap();
             let mono_hdr_sha = sha256_digest(&mono_json);
             let mono_probe =
-                build_v3_open_dnam_container(&mono_json, &[0u8; 64], &dummy_dau, &tiers, None, 1)
+                build_v4_open_dnam_container(&mono_json, &[0u8; 64], &dummy_dau, &tiers, None, 1)
                     .unwrap();
             let mono_shared =
                 build_plaintext_shared_v1(&mono_probe[0..64], &mono_probe[64..192], &[0u8; 64]);
@@ -876,7 +873,7 @@ mod tests {
             .to_bytes()
             .unwrap();
             let mono_v3 =
-                build_v3_open_dnam_container(&mono_json, &[0u8; 64], &mono_dau, &tiers, None, 1)
+                build_v4_open_dnam_container(&mono_json, &[0u8; 64], &mono_dau, &tiers, None, 1)
                     .unwrap();
             let mono_view = DnamContainerView::from_bytes(&mono_v3, &pinned_ok).unwrap();
             assert!(!mono_view.preamble.is_stereo_out());

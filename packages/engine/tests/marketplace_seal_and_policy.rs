@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use arena_builder::{build_sona_container_from_header_options, build_sona_header};
 use dnam_engine::container::{
     ARENA_OFFSET_FULL_END, DnamContainerView, DnamPreambleWire, extract_dnam_bin,
-    validate_v3_dnam_layout_with_max_profile,
+    validate_v4_dnam_layout_with_max_profile,
 };
 use dnam_engine::provenance::{
     DNSL_MAGIC, Dme1HeaderWire, DnslDirectoryWire, DnslPreambleWire, RustCryptoProvider,
@@ -123,7 +123,7 @@ fn test_dnam_seal_dnsl_envelope_oem_certificate_and_distribution_policy() {
 
     let (_, _, inner_dnam_bytes) =
         build_sona_container_from_header_options(&mut header, Tier::Ultra, false, false, true, &[]);
-    let inner_layout = validate_v3_dnam_layout_with_max_profile(&inner_dnam_bytes, 1).unwrap();
+    let inner_layout = validate_v4_dnam_layout_with_max_profile(&inner_dnam_bytes, 1).unwrap();
     assert!(inner_layout.dbin_extent.1 > 0);
     let inner_dbin_prefix = inner_dnam_bytes
         [inner_layout.dbin_extent.0..inner_layout.dbin_extent.0 + inner_layout.dbin_extent.1]
@@ -187,7 +187,7 @@ fn test_dnam_seal_dnsl_envelope_oem_certificate_and_distribution_policy() {
     let unsealed_inner = unseal_dnam_container(&sealed_bytes, &crypto).unwrap();
     let (unsealed_preamble, _) = DnamPreambleWire::ref_from_prefix(&unsealed_inner).unwrap();
     assert_eq!(&unsealed_preamble.magic, b"DNAM");
-    assert_eq!(unsealed_preamble.version_major.get(), 3);
+    assert_eq!(unsealed_preamble.version_major.get(), 4);
     let recovered_dbin = extract_dnam_bin(&unsealed_inner).unwrap();
     let _ = DnamBinView::parse(recovered_dbin).unwrap();
 

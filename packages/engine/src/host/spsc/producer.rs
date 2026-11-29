@@ -5,8 +5,6 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use core::sync::atomic::{Ordering, fence};
 
-use dnam_vm::ZohRateContext;
-
 use crate::dynamic::DynamicDnamEngine;
 use crate::engine::{TempoSyncState, resolve_preset_batch_by_id};
 use crate::schema::{DnamError, TempoSubdivision};
@@ -376,6 +374,12 @@ impl ControlProducer {
         Ok(())
     }
 
+    /// Updates only the shadow BPM after an out-of-band audio-thread beat-phase sync.
+    #[inline]
+    pub(crate) fn set_tempo_bpm_shadow_only(&mut self, bpm: f32) {
+        self.shadow.tempo_state.set_bpm(bpm);
+    }
+
     /// Synchronizes tempo-calibrated controls to `bpm` and optional `subdivision_override`.
     pub fn sync_tempo(
         &mut self,
@@ -517,24 +521,14 @@ impl ControlProducer {
         );
     }
 
-    /// Enables or disables $4\times$ oversampled Offline Bounce mode via Lane 2.
+    /// Enables or disables `RenderMode::Master` Offline Bounce mode via Lane 2.
     pub fn set_offline_bounce(&mut self, enabled: bool) {
         if self.shadow.offline_bounce == enabled {
             return;
         }
         let epoch = self.allocate_epoch();
         self.shadow.offline_bounce = enabled;
-        let eff_tier = self.shadow.effective_tier();
-        let tier_os2x = self.shadow.tier_os2x[eff_tier as usize];
-        if let Ok(new_zoh) = ZohRateContext::compute(
-            self.shadow.ref_sample_rate_hz,
-            self.shadow.sample_rate_hz as f32,
-            eff_tier,
-            tier_os2x,
-            enabled,
-        ) {
-            self.shadow.zoh = new_zoh;
-        }
+        self.shadow.recompute_zoh();
         self.push_lane2_or_latch(epoch, ControlCommand::SetOfflineBounce { enabled });
     }
 

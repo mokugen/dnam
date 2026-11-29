@@ -28,7 +28,7 @@ pub(crate) fn quantize_pole_angle_1e2(theta: f64) -> f64 {
 /// Extracts the 224-dimensional prefix-composable gauge-invariant structural hash vector $\mathbf{f}_{\text{struct}} \in \mathbb{R}^{224}$.
 ///
 /// Ordered strictly by tier $t \in \{0, 1, 2, 3\}$ (`[56*t .. 56*(t+1)]`):
-/// - `[0..16]`: modal/Kautz invariant composite pole signatures $r_{\text{low},b,c} + 0.5\,\Delta r_{b,c} + 0.1\,\lfloor\theta_{0,b,c}\rceil_{10^{-2}}$,
+/// - `[0..16]`: modal/Kautz invariant composite pole signatures $r_{\text{low},b,c} + 0.1\,\lfloor\theta_{0,b,c}\rceil_{10^{-2}}$,
 /// - `[16..32]`: gauge-invariant real products $I_{\text{real},b,c} = b_{\gamma,b,c} \cdot (c_{\text{real},L,b,c} + c_{\text{real},R,b,c})$,
 /// - `[32..48]`: gauge-invariant imaginary products $I_{\text{imag},b,c} = b_{\gamma,b,c} \cdot (c_{\text{imag},L,b,c} + c_{\text{imag},R,b,c})$,
 /// - `[48..52]`: 4 `TransportQuadWire::delay_samples` invariants for tier $t$ (IEEE-754 `f32le` widened to `f64`, `0.0` when non-finite),
@@ -64,7 +64,6 @@ pub fn extract_structural_hash_224d(arena: &[u8]) -> Result<[f64; STRUCTURAL_HAS
             for lane in 0..4 {
                 let ch_in_tier = blk * 4 + lane;
                 let r_low = f64::from(k_blk.r_low[lane].get());
-                let dr = f64::from(k_blk.dr[lane].get());
                 let theta = quantize_pole_angle_1e2(f64::from(k_blk.theta[lane].get()));
                 let b_gamma = f64::from(k_blk.b_gamma[lane].get());
                 let c_re_l = f64::from(k_blk.c_re_l[lane].get());
@@ -72,7 +71,7 @@ pub fn extract_structural_hash_224d(arena: &[u8]) -> Result<[f64; STRUCTURAL_HAS
                 let c_re_r = f64::from(k_blk.c_re_r[lane].get());
                 let c_im_r = f64::from(k_blk.c_im_r[lane].get());
 
-                vec224[t_base + ch_in_tier] = r_low + 0.5 * dr + 0.1 * theta;
+                vec224[t_base + ch_in_tier] = r_low + 0.1 * theta;
                 vec224[t_base + 16 + ch_in_tier] = b_gamma * (c_re_l + c_re_r);
                 vec224[t_base + 32 + ch_in_tier] = b_gamma * (c_im_l + c_im_r);
             }

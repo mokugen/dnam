@@ -117,8 +117,8 @@ fn reconstruct_pre_conv_stereo(
 
     if buf.os2x {
         (
-            downsample_lane_2x_f64(&core_pre_l, view.os_dec_c_prev1, view.os_dec_c0),
-            downsample_lane_2x_f64(&core_pre_r, view.os_dec_c_prev1, view.os_dec_c0),
+            downsample_lane_2x_f64(&core_pre_l),
+            downsample_lane_2x_f64(&core_pre_r),
         )
     } else {
         (core_pre_l, core_pre_r)
@@ -136,7 +136,10 @@ fn solve_channel_readouts(
     let ti = tier_idx.min(3);
     let q_count = TIER_QUADS[ti];
     let n = ctx.pairs.aligned_len();
+    let lat = buf.os_lat;
+    let n_eff = n + lat;
     let w = ctx.warmup.min(n.saturating_sub(1));
+    let w_eff = w + lat;
     let m = n - w;
     let ch = usize::from(is_right);
     let dry_mix = sanitize_unit_f64(view.tank_dry_mix, -2.0, 2.0, 1.0);
@@ -167,14 +170,14 @@ fn solve_channel_readouts(
 
     let to_1x = |core_sig: &[f64]| -> Vec<f64> {
         if buf.os2x {
-            downsample_lane_2x_f64(core_sig, view.os_dec_c_prev1, view.os_dec_c0)
+            downsample_lane_2x_f64(core_sig)
         } else {
             core_sig.to_vec()
         }
     };
     let mut push_base_col = |sig_1x: &[f64], scale: f64, old_val: f64| {
         let col_idx = base_anchors.len();
-        for &v in &sig_1x[w..n] {
+        for &v in &sig_1x[w_eff..n_eff] {
             base_feats.push((scale * v) as f32);
         }
         base_anchors.push((col_idx, old_val));
@@ -228,23 +231,24 @@ fn solve_channel_readouts(
             pre_conv_ch,
             existing_fir,
             active_fir,
-            (w, n, dry_mix),
+            (w_eff, n_eff, dry_mix),
         );
         if !active_k_indices.is_empty() {
-            let onset = if is_right {
-                &buf.onset_pre_r[..n]
-            } else {
-                &buf.onset_pre_l[..n]
-            };
-            let modes =
-                extract_kautz_basis_modes(view, onset, active_k_cap, &active_k_indices, is_right);
+            let modes = extract_kautz_basis_modes(
+                view,
+                &buf.onset_pre_l[..n_eff],
+                &buf.onset_pre_r[..n_eff],
+                active_k_cap,
+                &active_k_indices,
+                is_right,
+            );
             append_kautz_cols(
                 &mut base_feats,
                 &mut base_anchors,
                 view,
                 &modes,
                 &active_k_indices,
-                (w, n, dry_mix, is_right),
+                (w_eff, n_eff, dry_mix, is_right),
             );
         }
         let sol = solve_ls_column_system(
@@ -277,12 +281,14 @@ fn solve_channel_readouts(
 
     // Two-stage onset-decoupled solve: Stage 1 solves onset FIR[0..16] + delayed Kautz so
     // FIR[16..] cannot absorb modal pole energy; Stage 2 solves FIR[0..active_fir] on the residual.
-    let onset = if is_right {
-        &buf.onset_pre_r[..n]
-    } else {
-        &buf.onset_pre_l[..n]
-    };
-    let modes = extract_kautz_basis_modes(view, onset, active_k_cap, &active_k_indices, is_right);
+    let modes = extract_kautz_basis_modes(
+        view,
+        &buf.onset_pre_l[..n_eff],
+        &buf.onset_pre_r[..n_eff],
+        active_k_cap,
+        &active_k_indices,
+        is_right,
+    );
 
     let mut stage1_feats = base_feats.clone();
     let mut stage1_anchors = base_anchors.clone();
@@ -293,7 +299,7 @@ fn solve_channel_readouts(
         pre_conv_ch,
         existing_fir,
         s1_fir,
-        (w, n, dry_mix),
+        (w_eff, n_eff, dry_mix),
     );
     append_kautz_cols(
         &mut stage1_feats,
@@ -301,7 +307,7 @@ fn solve_channel_readouts(
         view,
         &modes,
         &active_k_indices,
-        (w, n, dry_mix, is_right),
+        (w_eff, n_eff, dry_mix, is_right),
     );
     let s1_dim = base_dim + s1_fir + 2 * active_k_indices.len();
     let sol1 = solve_ls_column_system(
@@ -322,7 +328,7 @@ fn solve_channel_readouts(
 
     let res_tgts_f32: Vec<f32> = (0..m)
         .map(|i| {
-            let t = w + i;
+            let t = w_eff + i;
             let mut k_sum = 0.0_f64;
             for pos in 0..active_k_indices.len() {
                 k_sum +=
@@ -338,7 +344,7 @@ fn solve_channel_readouts(
         pre_conv_ch,
         existing_fir,
         active_fir,
-        (w, n, dry_mix),
+        (w_eff, n_eff, dry_mix),
     );
     let s2_dim = base_dim + active_fir;
     let sol2 = solve_ls_column_system(

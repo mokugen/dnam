@@ -2,7 +2,7 @@
 //! assembly with log-scaled tier losses and Arena-Scoped Deterministic `PCGrad`
 //! (`ref[train.pipeline.backbone-trajectory-opt]`).
 
-use dnam_vm::SONA_INTERBLOCK_TILES;
+use dnam_kernels::SONA_V4_INTERBLOCK_TILES;
 
 use crate::error::TrainError;
 use crate::linalg::adamw::apply_arena_scoped_pcgrad;
@@ -75,7 +75,7 @@ pub(super) fn expand_model_to_tier(model: &mut SonaModelF64, prev_tier: usize, n
         .take(next_tiles)
         .skip(prev_tiles)
     {
-        if SONA_INTERBLOCK_TILES[t_idx].1 < prev_q {
+        if SONA_V4_INTERBLOCK_TILES[t_idx].1 < prev_q {
             *tile = Default::default();
         }
     }
@@ -300,8 +300,8 @@ mod tests {
         model.core_quads[0].adaa_drive = [1.4, 1.0, 0.8, 0.6];
         model.w_ro[0][6] = 0.25;
         model.w_ro[0][7] = -0.20;
-        // Pre-fill Full tiles with nonzero probes so expand_model_to_tier proves selective zeroing.
-        for t in 3..13 {
+        // Pre-fill Full delta tiles (`5..13`) with nonzero probes so expand_model_to_tier proves selective zeroing.
+        for t in 5..13 {
             model.tiles[t].w_odd_4x4[0][0] = 0.77;
         }
         let lite_before = eval_model_pass2_audio(&runner, &model, &in_l, &in_r, 4).unwrap();
@@ -309,13 +309,13 @@ mod tests {
         let lite_after = eval_model_pass2_audio(&runner, &model, &in_l, &in_r, 4).unwrap();
         assert_eq!(lite_before.pred_l, lite_after.pred_l);
         assert_eq!(lite_before.pred_r, lite_after.pred_r);
-        let zeroed_dst_lt4 = (3..13)
-            .filter(|&t| SONA_INTERBLOCK_TILES[t].1 < 4)
+        let zeroed_dst_lt4 = (5..13)
+            .filter(|&t| SONA_V4_INTERBLOCK_TILES[t].1 < 4)
             .inspect(|&t| assert_eq!(model.tiles[t].w_odd_4x4[0][0], 0.0))
             .count();
-        assert_eq!(zeroed_dst_lt4, 8);
-        assert_eq!(model.tiles[3].w_odd_4x4[0][0], 0.77);
-        assert_eq!(model.tiles[5].w_odd_4x4[0][0], 0.77);
+        assert_eq!(zeroed_dst_lt4, 6);
+        assert_eq!(model.tiles[6].w_odd_4x4[0][0], 0.77);
+        assert_eq!(model.tiles[8].w_odd_4x4[0][0], 0.77);
 
         // Central FD parity on 2-tier Matryoshka joint log-loss (without PCGrad).
         model.core_quads[4].tone_dir = [0.4; 4];

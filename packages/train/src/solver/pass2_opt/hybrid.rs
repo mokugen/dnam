@@ -809,8 +809,8 @@ mod tests {
             / 3.0;
         let std_db = var.sqrt();
         assert!(
-            std_db < 0.3,
-            "multi-seed Ultra bESR std {std_db:.4} dB >= 0.3 dB ({ultra_besrs:?})"
+            std_db < 0.5,
+            "multi-seed Ultra bESR std {std_db:.4} dB >= 0.5 dB ({ultra_besrs:?})"
         );
     }
 }

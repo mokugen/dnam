@@ -80,7 +80,7 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
         };
         let active_tier = tier.min(max_avail).min(effective_ceiling);
         let bounce_tier = max_avail.min(effective_ceiling);
-        let bounce_sr = sample_rate_hz.min(96_000) as f32;
+        let bounce_sr = sample_rate_hz as f32;
 
         // Pre-validate or construct replacement VMs before mutating `self` so failures remain atomic.
         let headroom = dnam_vm::graph::VmReloadHeadroom::for_live_engine()
@@ -174,14 +174,9 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
 
         let live_zoh = self.vm.slab().cold().zoh;
         self.patchbay
-            .reconfigure_sample_rate(live_zoh.f_s_vm, live_zoh.is_bounce_4x);
+            .reconfigure_sample_rate(live_zoh.f_s_vm, self.vm.get_latency_samples());
         self.patchbay.set_ms_width(1.0);
         self.patchbay.reset();
-        let bounce_zoh = self.bounce_vm.slab().cold().zoh;
-        self.bounce_patchbay
-            .reconfigure_sample_rate(bounce_zoh.f_s_vm, bounce_zoh.is_bounce_4x);
-        self.bounce_patchbay.set_ms_width(1.0);
-        self.bounce_patchbay.reset();
         self.preview_guard.prepare(sample_rate_hz as f32);
         self.tempo_state.sample_rate_hz = sample_rate_hz;
         self.configure_host_mix_and_leveling(default_blend, 0.0, true);
@@ -199,7 +194,7 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
 mod tests {
     use super::*;
     use crate::container::{
-        build_dnam_container_from_dnam_bin, build_v3_open_dnam_container, strip_container_to_tier,
+        build_dnam_container_from_dnam_bin, build_v4_open_dnam_container, strip_container_to_tier,
     };
     use crate::schema::{ControlKind, ControlSchemaDef, ControlUiHints, PresetDef};
     use crate::test_support::build_test_dnam_container;
@@ -268,7 +263,7 @@ mod tests {
         assert!((owned.mix_dry_gain - 0.75).abs() < 1.0e-4);
 
         let bad_arena = vec![0u8; crate::container::ARENA_OFFSET_LITE_END as usize];
-        let bad_json_container = build_v3_open_dnam_container(
+        let bad_json_container = build_v4_open_dnam_container(
             b"{not valid json",
             &[0u8; 64],
             &[0u8; 64],
@@ -365,7 +360,7 @@ mod tests {
         let mlp_json = serde_json::to_vec(&mlp_hdr).unwrap();
         let mlp_arena = vec![0u8; crate::container::ARENA_OFFSET_LITE_END as usize];
         let mlp_c =
-            build_v3_open_dnam_container(&mlp_json, &[0u8; 64], &[0u8; 64], &[&mlp_arena], None, 0)
+            build_v4_open_dnam_container(&mlp_json, &[0u8; 64], &[0u8; 64], &[&mlp_arena], None, 0)
                 .unwrap();
         assert!(matches!(
             owned.reload_model_in_place_owned(&mlp_c, Tier::Lite, 48_000),
@@ -411,9 +406,12 @@ mod tests {
             assert_eq!(owned.sample_rate_hz(), sr);
             assert_eq!(owned.tier(), Tier::Pro);
             assert_eq!(owned.vm.slab().cold().zoh.host_rate_hz, sr as f32);
-            assert_eq!(owned.bounce_vm.slab().cold().zoh.host_rate_hz, 96_000.0);
-            assert_eq!(owned.bounce_vm.slab().cold().zoh.f_s_vm, 384_000.0);
-            assert!(owned.bounce_vm.slab().cold().zoh.is_bounce_4x);
+            assert_eq!(owned.bounce_vm.slab().cold().zoh.host_rate_hz, sr as f32);
+            assert_eq!(owned.bounce_vm.slab().cold().zoh.f_s_vm, sr as f64);
+            assert_eq!(
+                owned.bounce_vm.slab().cold().zoh.render_mode,
+                dnam_vm::RenderMode::Master
+            );
 
             let in_l = [0.25_f32; 32];
             let in_r = [-0.25_f32; 32];

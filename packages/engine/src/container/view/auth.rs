@@ -11,7 +11,7 @@ use crate::schema::{DnamError, DnamJsonHeader, DnamProtectionProfile};
 use crate::types::Tier;
 
 use super::super::preamble::DnamPreamble;
-use super::super::wire::{ContainerWireError, V3ContainerLayout};
+use super::super::wire::{ContainerWireError, V4ContainerLayout};
 use super::DnamContainerView;
 use super::{FLAG_HAS_FULL_DELTA, FLAG_HAS_PRO_DELTA, FLAG_HAS_ULTRA_DELTA, crc32c_update};
 
@@ -53,7 +53,7 @@ pub(super) struct Dau1VerifyContext<'a> {
     pub(super) auth_slice: &'a [u8],
     pub(super) json_slice: &'a [u8],
     pub(super) shared_slice: &'a [u8],
-    pub(super) layout: &'a V3ContainerLayout,
+    pub(super) layout: &'a V4ContainerLayout,
     pub(super) header: &'a DnamJsonHeader,
     pub(super) preamble_has_signatures: bool,
     pub(super) retained_tier: Tier,
@@ -397,7 +397,7 @@ mod tests {
             };
             let env_creator_bytes = env_creator.to_bytes().unwrap();
 
-            let mut layout = V3ContainerLayout {
+            let mut layout = V4ContainerLayout {
                 magic: *b"DNAM",
                 protection_profile: 0,
                 auth_kind: 1, // mismatch with env.auth_kind = 0
@@ -591,7 +591,7 @@ mod tests {
                 marketplace_signature: Some([0u8; 64]),
             };
             let env_bytes = env_buyer.to_bytes().unwrap();
-            let mut layout = V3ContainerLayout {
+            let mut layout = V4ContainerLayout {
                 magic: *b"DNAM",
                 protection_profile: 0,
                 auth_kind: 1,

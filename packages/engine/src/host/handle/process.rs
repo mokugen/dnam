@@ -1,10 +1,11 @@
 //! Sub-block audio rendering (`process_*`) and offline bounce (`render_offline_bounce*`)
 //! for [`DnamHostHandle`] (`ref[dsp.ctrl.op-m.spsc-ingress]`, `ref[arch.telemetry.seqlock-publication]`).
 
-use crate::engine::OFFLINE_BOUNCE_PDC_SAMPLES;
 use crate::host::telemetry::RawTelemetryRecord;
 
 use super::{DEFAULT_HOST_SUBBLOCK_FRAMES, DnamHostHandle};
+
+const MAX_BOUNCE_PDC_SCRATCH: usize = 64;
 
 impl DnamHostHandle {
     /// Processes a stereo audio buffer (`Stereo -> Stereo`), draining SPSC control updates and
@@ -295,12 +296,83 @@ impl DnamHostHandle {
             .min(right_in.len())
             .min(left_out.len())
             .min(right_out.len());
-        let pdc = OFFLINE_BOUNCE_PDC_SAMPLES;
-        let mut sink_l = [0.0_f32; OFFLINE_BOUNCE_PDC_SAMPLES];
-        let mut sink_r = [0.0_f32; OFFLINE_BOUNCE_PDC_SAMPLES];
+        let pdc = audio_ctx
+            .swap_audio
+            .engine()
+            .latency_samples()
+            .min(MAX_BOUNCE_PDC_SCRATCH);
+        let mut sink_l = [0.0_f32; MAX_BOUNCE_PDC_SCRATCH];
+        let mut sink_r = [0.0_f32; MAX_BOUNCE_PDC_SCRATCH];
+        let zeros = [0.0_f32; MAX_BOUNCE_PDC_SCRATCH];
 
-        if n <= pdc {
-            let zeros = [0.0_f32; OFFLINE_BOUNCE_PDC_SAMPLES];
+        if pdc == 0 {
+            let mut cur_max = prev_max;
+            let mut cur_bounce = prev_bounce;
+            let mut offset = 0_usize;
+            while offset < n {
+                let end = (offset + DEFAULT_HOST_SUBBLOCK_FRAMES).min(n);
+                let swap_epoch = audio_ctx.swap_audio.poll_swap_epoch();
+                if let Some(ep) = swap_epoch {
+                    audio_ctx.consumer.advance_causal_epoch(ep);
+                    cur_max = audio_ctx.swap_audio.engine().maximize_tier_on_bounce();
+                    cur_bounce = audio_ctx.swap_audio.engine().offline_bounce();
+                    non_bounce_zoh = *audio_ctx.swap_audio.engine().zoh();
+                }
+                if swap_epoch.is_some() || audio_ctx.consumer.has_pending() {
+                    let ctx = &mut *audio_ctx;
+                    let (_, overrides) = ctx
+                        .consumer
+                        .drain_into_tracking_bounce(ctx.swap_audio.engine_mut());
+                    if let Some(m) = overrides.maximize_tier_on_bounce {
+                        cur_max = m;
+                    }
+                    if let Some(b) = overrides.offline_bounce {
+                        cur_bounce = b;
+                    }
+                    let bounce_max_t = maximize_tier.unwrap_or(cur_max);
+                    audio_ctx
+                        .swap_audio
+                        .engine_mut()
+                        .set_maximize_tier_on_bounce(bounce_max_t);
+                    audio_ctx.swap_audio.engine_mut().set_offline_bounce(true);
+                }
+                audio_ctx.swap_audio.engine_mut().process_block(
+                    &left_in[offset..end],
+                    &right_in[offset..end],
+                    &mut left_out[offset..end],
+                    &mut right_out[offset..end],
+                );
+                {
+                    let ctx = &mut *audio_ctx;
+                    ctx.consumer.publish_total_frames(ctx.swap_audio.engine());
+                }
+                let mut rec = RawTelemetryRecord::from_engine(
+                    audio_ctx.swap_audio.engine(),
+                    audio_ctx.consumer.drained_causal_epoch(),
+                );
+                rec.offline_bounce = cur_bounce;
+                rec.snapshot.offline_bounce = u8::from(cur_bounce);
+                rec.maximize_tier_on_bounce = cur_max;
+                if !cur_bounce {
+                    rec.zoh = non_bounce_zoh;
+                    rec.snapshot.control_decimation_host = non_bounce_zoh.k_ctrl as u16;
+                    rec.latency_samples = non_bounce_zoh.os_latency_samples;
+                    rec.snapshot.latency_samples = non_bounce_zoh.os_latency_samples as u32;
+                }
+                let eff_tier = if cur_bounce && cur_max {
+                    rec.max_available_tier.min(rec.max_supported_tier)
+                } else {
+                    rec.requested_tier
+                        .min(rec.max_available_tier)
+                        .min(rec.max_supported_tier)
+                };
+                rec.snapshot.active_tier = eff_tier as u8;
+                audio_ctx.telemetry_writer.publish(rec);
+                offset = end;
+            }
+            prev_max = cur_max;
+            prev_bounce = cur_bounce;
+        } else if n <= pdc {
             audio_ctx.swap_audio.engine_mut().process_block(
                 &left_in[..n],
                 &right_in[..n],
@@ -326,8 +398,8 @@ impl DnamHostHandle {
             audio_ctx.swap_audio.engine_mut().process_block(
                 &left_in[..pdc],
                 &right_in[..pdc],
-                &mut sink_l,
-                &mut sink_r,
+                &mut sink_l[..pdc],
+                &mut sink_r[..pdc],
             );
             let body_len = n - pdc;
             let mut cur_max = prev_max;
@@ -377,15 +449,11 @@ impl DnamHostHandle {
                 rec.offline_bounce = cur_bounce;
                 rec.snapshot.offline_bounce = u8::from(cur_bounce);
                 rec.maximize_tier_on_bounce = cur_max;
-                rec.latency_samples = if cur_bounce {
-                    OFFLINE_BOUNCE_PDC_SAMPLES
-                } else {
-                    0
-                };
-                rec.snapshot.latency_samples = rec.latency_samples as u32;
                 if !cur_bounce {
                     rec.zoh = non_bounce_zoh;
                     rec.snapshot.control_decimation_host = non_bounce_zoh.k_ctrl as u16;
+                    rec.latency_samples = non_bounce_zoh.os_latency_samples;
+                    rec.snapshot.latency_samples = non_bounce_zoh.os_latency_samples as u32;
                 }
                 let eff_tier = if cur_bounce && cur_max {
                     rec.max_available_tier.min(rec.max_supported_tier)
@@ -398,10 +466,9 @@ impl DnamHostHandle {
                 audio_ctx.telemetry_writer.publish(rec);
                 offset = end;
             }
-            let zeros = [0.0_f32; OFFLINE_BOUNCE_PDC_SAMPLES];
             audio_ctx.swap_audio.engine_mut().process_block(
-                &zeros,
-                &zeros,
+                &zeros[..pdc],
+                &zeros[..pdc],
                 &mut left_out[body_len..n],
                 &mut right_out[body_len..n],
             );

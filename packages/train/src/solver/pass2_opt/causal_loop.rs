@@ -21,9 +21,11 @@ use super::op_t_quad::is_op_t_quad_active;
 pub(crate) struct CausalLoopBuffers {
     pub q_count: usize,
     pub os2x: bool,
+    pub os_lat: usize,
     pub active_opt_quads: usize,
     pub active_k: usize,
-    pub active_fir: usize,
+    pub eff_fir_l: Vec<f64>,
+    pub eff_fir_r: Vec<f64>,
     pub op_t_gain: f64,
     pub op_t_gain_open: bool,
     pub dry_mix: f64,
@@ -86,14 +88,8 @@ pub(crate) fn is_op_t_crossbar_coupled(model: &SonaModelF64, active_quads: usize
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpu::abi::FEATURE_VEC4_STRIDE;
     use crate::runner::TrainRunner;
     use crate::solver::model::TransportQuadF64;
-    use crate::solver::model::cascade::run_causal_core_cascade_stereo;
-    use crate::solver::pass2_opt::op_n_pre::eval_op_n_pre_and_adjoint;
-    use crate::solver::pass2_opt::op_t_quad::{
-        OpTQuadAdjointSlices, eval_op_t_quad_stereo_and_adjoint,
-    };
 
     fn base_coupled_model(sr_hz: f64) -> SonaModelF64 {
         let mut m = SonaModelF64::new(sr_hz);
@@ -154,7 +150,7 @@ mod tests {
         }
         m.tank_dry_mix = 0.72;
         m.transport_quads[0] = TransportQuadF64 {
-            delay_samples: [6.4, 8.8, 11.3, 14.7],
+            delay_samples: [44.4, 46.8, 49.3, 52.7],
             ramp_spans_samples: [1.5, 2.2, 1.1, 1.8],
             g_loop: 0.62,
             r_dc: 0.985,
@@ -204,84 +200,32 @@ mod tests {
         let cl_grad = assemble_causal_loop_adjoint(&dag_m, &in_l, &in_r, &cl_buf, &gl, &gr);
 
         let runner = TrainRunner::cpu();
-        let (ux_l, _) = eval_op_n_pre_and_adjoint(
-            &in_l,
-            dag_m.op_n_pre_gamma_bc,
-            dag_m.op_n_pre_zoh_hold_depth,
-            dag_m.op_n_pre_beta_q,
-            dag_m.sample_rate_hz,
-            None,
-            None,
-        );
-        let (ux_r, _) = eval_op_n_pre_and_adjoint(
-            &in_r,
-            dag_m.op_n_pre_gamma_bc,
-            dag_m.op_n_pre_zoh_hold_depth,
-            dag_m.op_n_pre_beta_q,
-            dag_m.sample_rate_hz,
-            None,
-            None,
-        );
-        let cas =
-            run_causal_core_cascade_stereo(&runner, &dag_m, &ux_l, &ux_r, 2, 1.0, true).unwrap();
-        let mut pre_l = vec![0.0_f64; n];
-        let mut pre_r = vec![0.0_f64; n];
-        let mut xt_l = vec![0.0_f64; n];
-        let mut xt_r = vec![0.0_f64; n];
+        let dag_buf = crate::solver::pass2_opt::eval::eval_model_pass2_audio(
+            &runner, &dag_m, &in_l, &in_r, 2,
+        )
+        .unwrap();
+        let dag_grad = crate::solver::pass2_opt::eval::assemble_pass2_gradients(
+            &runner,
+            &crate::solver::pass2_opt::eval::Pass2AdjInput {
+                model: &dag_m,
+                in_l: &in_l,
+                in_r: &in_r,
+                buf: &dag_buf,
+                gl: &gl,
+                gr: &gr,
+                q_opt: 2,
+                k_opt: 0,
+            },
+        )
+        .unwrap();
         for t in 0..n {
-            pre_l[t] = dag_m.pre_conv_u_gain[0] * ux_l[t];
-            pre_r[t] = dag_m.pre_conv_u_gain[1] * ux_r[t];
-            xt_l[t] = dag_m.direct_s2_u_gain[0] * ux_l[t];
-            xt_r[t] = dag_m.direct_s2_u_gain[1] * ux_r[t];
-            for q in 0..2 {
-                let fb = (q * n + t) * FEATURE_VEC4_STRIDE;
-                for k in 0..4 {
-                    let r = &dag_m.w_ro[q * 4 + k];
-                    pre_l[t] += r[0] * f64::from(cas.feature_outputs[fb + 2][k])
-                        + r[2] * f64::from(cas.feature_outputs[fb + 4][k])
-                        + r[4] * f64::from(cas.feature_outputs[fb][k]);
-                    pre_r[t] += r[1] * f64::from(cas.feature_outputs[fb + 3][k])
-                        + r[3] * f64::from(cas.feature_outputs[fb + 5][k])
-                        + r[5] * f64::from(cas.feature_outputs[fb + 1][k]);
-                    xt_l[t] += r[6] * f64::from(cas.feature_outputs[fb + 2][k])
-                        + r[8] * f64::from(cas.feature_outputs[fb + 4][k])
-                        + r[10] * f64::from(cas.feature_outputs[fb][k]);
-                    xt_r[t] += r[7] * f64::from(cas.feature_outputs[fb + 3][k])
-                        + r[9] * f64::from(cas.feature_outputs[fb + 5][k])
-                        + r[11] * f64::from(cas.feature_outputs[fb + 1][k]);
-                }
-            }
-            for k in 0..4.min(t + 1) {
-                xt_l[t] += dag_m.fir_l[k] * pre_l[t - k];
-                xt_r[t] += dag_m.fir_r[k] * pre_r[t - k];
-            }
+            assert!((cl_buf.pred_l[t] - dag_buf.pred_l[t]).abs() < 1.0e-5);
+            assert!((cl_buf.pred_r[t] - dag_buf.pred_r[t]).abs() < 1.0e-5);
         }
-        let (tl, tr, _) = eval_op_t_quad_stereo_and_adjoint(
-            &xt_l,
-            &xt_r,
-            &dag_m.transport_quads[0],
-            48_000.0,
-            None,
+        assert!(
+            (cl_grad.op_t[0].d_delay_samples[0] - dag_grad.op_t[0].d_delay_samples[0]).abs()
+                < 1.0e-5
         );
-        for t in 0..n {
-            assert!((cl_buf.pred_l[t] - (dag_m.tank_dry_mix * xt_l[t] + tl[t])).abs() < 1.0e-5);
-            assert!((cl_buf.pred_r[t] - (dag_m.tank_dry_mix * xt_r[t] + tr[t])).abs() < 1.0e-5);
-        }
-        let mut dag_gx_l: Vec<f64> = gl.iter().map(|&v| dag_m.tank_dry_mix * v).collect();
-        let mut dag_gx_r: Vec<f64> = gr.iter().map(|&v| dag_m.tank_dry_mix * v).collect();
-        let (_, _, dag_opt) = eval_op_t_quad_stereo_and_adjoint(
-            &xt_l,
-            &xt_r,
-            &dag_m.transport_quads[0],
-            48_000.0,
-            Some(OpTQuadAdjointSlices {
-                d_out_l: &gl,
-                d_out_r: &gr,
-                grad_x_l: Some(&mut dag_gx_l),
-                grad_x_r: Some(&mut dag_gx_r),
-            }),
-        );
-        assert!((cl_grad.op_t[0].d_delay_samples[0] - dag_opt.d_delay_samples[0]).abs() < 1.0e-5);
 
         let mut failures = Vec::new();
         // 2a. Pure-f64 coupled loop verification (CoreQuad readouts 0 so zero f32 rounding jitter) at < 1e-4.
@@ -467,7 +411,7 @@ mod tests {
 
     #[test]
     fn test_causal_loop_one_sided_zero_coupling_escapes_match_central_fd() {
-        let n = 128_usize;
+        let n = 256_usize;
         let in_l: Vec<f64> = (0..n).map(|t| 0.4 * ((t as f64) * 0.11).sin()).collect();
         let in_r: Vec<f64> = (0..n).map(|t| -0.35 * ((t as f64) * 0.17).cos()).collect();
         let gl: Vec<f64> = (0..n).map(|t| ((t as f64) * 0.23).cos()).collect();
@@ -490,7 +434,7 @@ mod tests {
         assert!(is_op_t_crossbar_coupled(&gain_only, 2));
         let buf_a = eval_causal_loop_forward(&gain_only, &in_l, &in_r, 2, true);
         let grad_a = assemble_causal_loop_adjoint(&gain_only, &in_l, &in_r, &buf_a, &gl, &gr);
-        let (mut mp, mut mm) = (gain_only.clone(), gain_only);
+        let (mut mp, mut mm) = (gain_only.clone(), gain_only.clone());
         mp.opt_to_lr[0][0] += eps;
         mm.opt_to_lr[0][0] -= eps;
         let fd_a = (obj(
@@ -501,10 +445,29 @@ mod tests {
             &eval_causal_loop_forward(&mm, &in_l, &in_r, 2, false).pred_r,
         )) / (2.0 * eps);
         let ana_a = grad_a.crossbar.d_opt_to_lr[0][0];
-        assert!(ana_a.abs() > 1.0e-4, "expected non-zero escape d_opt_to_lr");
         assert!(
-            (ana_a - fd_a).abs() < 1.0e-4 * ana_a.abs().max(fd_a.abs()).max(1.0e-3),
-            "ana={ana_a} fd={fd_a}"
+            ana_a.abs() > 1.0e-4 && ana_a * fd_a > 0.0,
+            "expected non-zero same-sign escape d_opt_to_lr: ana={ana_a} fd={fd_a}"
+        );
+        // Once lane 0 escapes exact zero (`cb_tap_mask = 0x1` matches SonaVm), FD matches tightly.
+        let mut gain_esc = gain_only;
+        gain_esc.opt_to_lr[0][0] = 1.0e-4;
+        let buf_esc = eval_causal_loop_forward(&gain_esc, &in_l, &in_r, 2, true);
+        let grad_esc = assemble_causal_loop_adjoint(&gain_esc, &in_l, &in_r, &buf_esc, &gl, &gr);
+        let (mut mpe, mut mme) = (gain_esc.clone(), gain_esc);
+        mpe.opt_to_lr[0][0] += eps;
+        mme.opt_to_lr[0][0] -= eps;
+        let fd_esc = (obj(
+            &eval_causal_loop_forward(&mpe, &in_l, &in_r, 2, false).pred_l,
+            &eval_causal_loop_forward(&mpe, &in_l, &in_r, 2, false).pred_r,
+        ) - obj(
+            &eval_causal_loop_forward(&mme, &in_l, &in_r, 2, false).pred_l,
+            &eval_causal_loop_forward(&mme, &in_l, &in_r, 2, false).pred_r,
+        )) / (2.0 * eps);
+        let ana_esc = grad_esc.crossbar.d_opt_to_lr[0][0];
+        assert!(
+            (ana_esc - fd_esc).abs() < 1.0e-4 * ana_esc.abs().max(fd_esc.abs()).max(1.0e-3),
+            "ana_esc={ana_esc} fd_esc={fd_esc}"
         );
 
         // Case B: crossbar_op_gains[1] == 0, opt_to_lr != 0 -> non-zero d_crossbar_op_gains[1] matches FD.
@@ -584,18 +547,21 @@ mod tests {
         let mut vm =
             SonaVm::<DefaultMathBackend>::from_view_owned(&view, Tier::Full, sr as f32, false)
                 .unwrap();
-        let in_l32: Vec<f32> = in_l.iter().map(|&v| v as f32).collect();
-        let in_r32: Vec<f32> = in_r.iter().map(|&v| v as f32).collect();
-        let (mut vm_l, mut vm_r) = (vec![0.0_f32; n], vec![0.0_f32; n]);
-        vm.process_block(&in_l32, &in_r32, &mut vm_l, &mut vm_r)
+        let lat = vm.get_latency_samples();
+        let mut in_pad_l32: Vec<f32> = in_l.iter().map(|&v| v as f32).collect();
+        in_pad_l32.resize(n + lat, 0.0);
+        let mut in_pad_r32: Vec<f32> = in_r.iter().map(|&v| v as f32).collect();
+        in_pad_r32.resize(n + lat, 0.0);
+        let (mut vm_l, mut vm_r) = (vec![0.0_f32; n + lat], vec![0.0_f32; n + lat]);
+        vm.process_block(&in_pad_l32, &in_pad_r32, &mut vm_l, &mut vm_r)
             .unwrap();
 
         let buf = eval_causal_loop_forward(&model, &in_l, &in_r, 6, true);
         assert!(buf.os2x);
-        assert_eq!(buf.core_ux_l.len(), 2 * n);
+        assert_eq!(buf.core_ux_l.len(), 2 * (n + buf.os_lat));
         let (mut sig_sq, mut err_sq) = (0.0_f64, 0.0_f64);
         for t in 16..n {
-            let (vl, vr) = (f64::from(vm_l[t]), f64::from(vm_r[t]));
+            let (vl, vr) = (f64::from(vm_l[lat + t]), f64::from(vm_r[lat + t]));
             sig_sq += vl * vl + vr * vr;
             err_sq += (buf.pred_l[t] - vl).powi(2) + (buf.pred_r[t] - vr).powi(2);
         }

@@ -3,22 +3,20 @@
 //! (`ref[train.pipeline.backbone-trajectory-opt]`, `ref[dsp.op-t.ring.declaration]`).
 
 use dnam_kernels::{
-    CoreQuadParamsStereo4, GpuVec4, InterleavedStereo8, KernelVec4, SonaBlockStateStereo8,
-    StereoVec8, step_core_quad_phs_stereo8, step_core_quad_stereo8,
+    CORE_OS_LIVE_LATENCY_1X, CoreQuadV4Block0StateStereo8, CoreQuadV4ParamsStereo4, GpuVec4,
+    InterleavedStereo8, KernelVec4, SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL,
+    SONA_V4_ULTRA_QUAD_TRAVERSAL_ORDER, StereoVec8, step_core_quad_v4_phs_stereo8,
+    step_core_quad_v4_stereo8,
 };
-use dnam_vm::{SONA_CORE_QUAD_BLOCK_AND_LOCAL, SONA_ULTRA_QUAD_TRAVERSAL_ORDER};
 
-use crate::gpu::abi::{FEATURE_VEC4_STRIDE, TILE_FRAMES};
+use crate::cpu::core_and_adjoint::adjoint_math::flush_zero;
+use crate::cpu::core_and_adjoint::{canon_vec4, write_checkpoint};
+use crate::gpu::abi::{FEATURE_VEC4_STRIDE, TILE_CKPT_VEC4_STRIDE, TILE_FRAMES};
 
 use super::super::super::model::cascade::sanitize_unit_f64;
-use super::super::super::model::v3_core_bridge::{
-    V3_TILE_CKPT_VEC4_STRIDE, canon_vec4, flush_zero, write_v3_checkpoint,
-};
 use super::super::super::model::{NUM_FIR_TAPS_ULTRA, SonaModelF64};
 use super::super::adjoints::{KautzChannelStepper, RoPoleResolved};
-use super::super::crossbar::{
-    eval_crossbar_forward, eval_crossbar_forward_os2x, step_opt_crossbar_taps_and_adjoint,
-};
+use super::super::crossbar::{CrossbarForwardStream, step_opt_crossbar_taps_and_adjoint};
 use super::super::eval::core_adj::{
     active_opt_quads_for_core_quads, active_tiles_for_quads, collect_incoming_tiles,
 };
@@ -39,8 +37,6 @@ pub(crate) fn eval_causal_loop_forward(
 ) -> CausalLoopBuffers {
     let n = in_l.len().min(in_r.len());
     let q_count = active_quads.clamp(1, 10);
-    let os2x = model.oversample_upper_tiers_2x && q_count > 4;
-    let n_core = if os2x { 2 * n } else { n };
     let active_opt_quads = active_opt_quads_for_core_quads(q_count);
     let active_tiles = active_tiles_for_quads(q_count);
     let include_stereo_phase = q_count > 4;
@@ -49,15 +45,40 @@ pub(crate) fn eval_causal_loop_forward(
     } else {
         48_000.0
     };
+    let os2x = sr <= 192_000.0;
+    let os_lat = if os2x { CORE_OS_LIVE_LATENCY_1X } else { 0 };
+    let n_eff = n + os_lat;
+    let n_core = if os2x { 2 * n_eff } else { n_eff };
     let rho_1x = 48_000.0 / sr.max(8_000.0);
     let rho_core = if os2x { 0.5 * rho_1x } else { rho_1x };
 
+    let mut in_pad_l = Vec::with_capacity(n_eff);
+    in_pad_l.extend_from_slice(&in_l[..n]);
+    in_pad_l.resize(n_eff, 0.0);
+    let mut in_pad_r = Vec::with_capacity(n_eff);
+    in_pad_r.extend_from_slice(&in_r[..n]);
+    in_pad_r.resize(n_eff, 0.0);
+
     let (u_sense_l, u_sense_r, _) =
-        eval_sensory_quad_and_adjoint(model, &in_l[..n], &in_r[..n], None, None);
-    let cb_trace = if os2x {
-        eval_crossbar_forward_os2x(model, &u_sense_l, &u_sense_r, q_count, include_stereo_phase)
+        eval_sensory_quad_and_adjoint(model, &in_pad_l, &in_pad_r, None, None);
+    let sr_core = if os2x { 2.0 * sr } else { sr };
+    let mut cb_stream = CrossbarForwardStream::new(
+        model,
+        q_count,
+        include_stereo_phase,
+        sr_core,
+        n_core,
+        record_trace,
+    );
+    let mut cb_by_frame_l = if record_trace && cb_stream.active {
+        vec![[0.0_f64; 4]; n_core * q_count]
     } else {
-        eval_crossbar_forward(model, &u_sense_l, &u_sense_r, q_count, include_stereo_phase)
+        Vec::new()
+    };
+    let mut cb_by_frame_r = if record_trace && cb_stream.active {
+        vec![[0.0_f64; 4]; n_core * q_count]
+    } else {
+        Vec::new()
     };
 
     let op_t_gain_raw = model.crossbar_op_gains[1];
@@ -84,6 +105,9 @@ pub(crate) fn eval_causal_loop_forward(
     );
     let ro_resolved = RoPoleResolved::new(model.ro_pole_48k, rho_core);
     let active_fir = model.active_fir_taps.min(NUM_FIR_TAPS_ULTRA);
+    let (eff_fir_l, eff_fir_r) =
+        super::super::eval::resolve_host_fir_kernels(model, active_fir, q_count, sr);
+    let eff_fir_len = eff_fir_l.len().min(eff_fir_r.len());
     let active_k = model.active_kautz_pairs.min(model.kautz.len());
 
     let mut opt_active = [false; 4];
@@ -92,23 +116,34 @@ pub(crate) fn eval_causal_loop_forward(
             let active = is_op_t_quad_active(&model.transport_quads[q]);
             opt_active[q] = active;
             active.then(|| {
-                let p = OpTResolvedParams::from_quad_with_wet_dc(
+                let mut cb_tap_mask: u8 = 0;
+                let mut d_os_tap = [0.0_f64; 4];
+                for k in 0..4 {
+                    let [wl, wr] = opt_to_lr_san[q * 4 + k];
+                    if wl.abs() > 0.0 || wr.abs() > 0.0 {
+                        cb_tap_mask |= 1_u8 << k;
+                        d_os_tap[k] = os_lat as f64;
+                    }
+                }
+                let p = OpTResolvedParams::from_quad_with_os(
                     &model.transport_quads[q],
                     sr,
-                    n,
+                    n_eff,
                     model.dc_blocker_pole_5hz,
+                    cb_tap_mask,
+                    d_os_tap,
                 );
-                OpTQuadStepState::new(p, n, record_trace)
+                OpTQuadStepState::new(p, n_eff, record_trace)
             })
         })
         .collect();
 
-    let kparams: Vec<CoreQuadParamsStereo4<GpuVec4>> = (0..q_count)
+    let kparams: Vec<CoreQuadV4ParamsStereo4<GpuVec4>> = (0..q_count)
         .map(|q| {
-            let block_idx = SONA_CORE_QUAD_BLOCK_AND_LOCAL[q].0 as u32;
+            let block_idx = SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL[q].0 as u32;
             model.core_quads[q]
                 .rescaled_for_rho(rho_core)
-                .to_kernel_params_for_block(block_idx)
+                .to_v4_kernel_params_for_block(block_idx)
         })
         .collect();
     let in_mids: Vec<[f64; 4]> = (0..q_count)
@@ -127,18 +162,18 @@ pub(crate) fn eval_causal_loop_forward(
         .collect();
     let mut quad_done = [false; 10];
     let mut incoming_per_q: Vec<_> = (0..q_count).map(|_| Vec::new()).collect();
-    for &q in &SONA_ULTRA_QUAD_TRAVERSAL_ORDER {
+    for &q in &SONA_V4_ULTRA_QUAD_TRAVERSAL_ORDER {
         if q < q_count {
             incoming_per_q[q] = collect_incoming_tiles(model, q, q_count, active_tiles, &quad_done);
             quad_done[q] = true;
         }
     }
-    let mut quad_states: Vec<SonaBlockStateStereo8<InterleavedStereo8<GpuVec4>>> =
-        vec![SonaBlockStateStereo8::zero(); q_count];
+    let mut quad_states: Vec<CoreQuadV4Block0StateStereo8<InterleavedStereo8<GpuVec4>>> =
+        vec![CoreQuadV4Block0StateStereo8::zero(); q_count];
 
     let num_tiles = n_core.div_ceil(TILE_FRAMES);
     let ckpt_per_quad = if record_trace {
-        num_tiles * V3_TILE_CKPT_VEC4_STRIDE
+        num_tiles * TILE_CKPT_VEC4_STRIDE
     } else {
         0
     };
@@ -150,36 +185,38 @@ pub(crate) fn eval_causal_loop_forward(
     let mut tile_checkpoints = vec![[0.0_f32; 4]; q_count * ckpt_per_quad];
     let mut feature_outputs = vec![[0.0_f32; 4]; q_count * n_core * FEATURE_VEC4_STRIDE];
 
-    let mut kautz_l = KautzChannelStepper::new(
+    let mut kautz_l = KautzChannelStepper::new_at_sample_rate(
         &model.kautz[..active_k],
         false,
-        if record_trace { n } else { 0 },
+        if record_trace { n_eff } else { 0 },
+        sr,
     );
-    let mut kautz_r = KautzChannelStepper::new(
+    let mut kautz_r = KautzChannelStepper::new_at_sample_rate(
         &model.kautz[..active_k],
         true,
-        if record_trace { n } else { 0 },
+        if record_trace { n_eff } else { 0 },
+        sr,
     );
 
-    let mut pred_l = vec![0.0_f64; n];
-    let mut pred_r = vec![0.0_f64; n];
-    let mut op_t_wet_l = vec![0.0_f64; if record_trace { n } else { 0 }];
-    let mut op_t_wet_r = vec![0.0_f64; if record_trace { n } else { 0 }];
-    let mut s0_l = Vec::with_capacity(if record_trace { n } else { 0 });
-    let mut s0_r = Vec::with_capacity(if record_trace { n } else { 0 });
-    let mut ux_l = Vec::with_capacity(n);
-    let mut ux_r = Vec::with_capacity(n);
+    let mut full_l = vec![0.0_f64; n_eff];
+    let mut full_r = vec![0.0_f64; n_eff];
+    let mut op_t_wet_l = vec![0.0_f64; if record_trace { n_eff } else { 0 }];
+    let mut op_t_wet_r = vec![0.0_f64; if record_trace { n_eff } else { 0 }];
+    let mut s0_l = Vec::with_capacity(if record_trace { n_eff } else { 0 });
+    let mut s0_r = Vec::with_capacity(if record_trace { n_eff } else { 0 });
+    let mut ux_l = Vec::with_capacity(n_eff);
+    let mut ux_r = Vec::with_capacity(n_eff);
     let cap_core = if record_trace && os2x { n_core } else { 0 };
     let mut core_ux_l = Vec::with_capacity(cap_core);
     let mut core_ux_r = Vec::with_capacity(cap_core);
-    let mut pre_conv_l = vec![0.0_f64; n];
-    let mut pre_conv_r = vec![0.0_f64; n];
-    let mut onset_pre_l = vec![0.0_f64; n];
-    let mut onset_pre_r = vec![0.0_f64; n];
-    let mut x_tank_l = vec![0.0_f64; n];
-    let mut x_tank_r = vec![0.0_f64; n];
+    let mut pre_conv_l = vec![0.0_f64; n_eff];
+    let mut pre_conv_r = vec![0.0_f64; n_eff];
+    let mut onset_pre_l = vec![0.0_f64; n_eff];
+    let mut onset_pre_r = vec![0.0_f64; n_eff];
+    let mut x_tank_l = vec![0.0_f64; n_eff];
+    let mut x_tank_r = vec![0.0_f64; n_eff];
 
-    let cap_t = if record_trace { n } else { 0 };
+    let cap_t = if record_trace { n_eff } else { 0 };
     let cap_ro = if record_trace { n_core } else { 0 };
     let mut op_n_held_l = Vec::with_capacity(cap_t);
     let mut op_n_held_r = Vec::with_capacity(cap_t);
@@ -193,26 +230,26 @@ pub(crate) fn eval_causal_loop_forward(
 
     let (mut op_n_prev_l, mut op_n_prev_r) = (0.0_f64, 0.0_f64);
     let (mut ro_prev_l, mut ro_prev_r) = (0.0_f64, 0.0_f64);
-    let mut os_up = Os2xUpsampler::new(model.os_up_quad_coeff);
-    let mut os_dec = Os2xDecimator::new(model.os_dec_c_prev1, model.os_dec_c0);
+    let mut os_up = Os2xUpsampler::new();
+    let mut os_dec = Os2xDecimator::new();
 
     let (pc_l, pc_r) = (model.pre_conv_u_gain[0], model.pre_conv_u_gain[1]);
     let (pc_hp_l, pc_hp_r) = (model.pre_conv_hp_gain[0], model.pre_conv_hp_gain[1]);
     let (dir_l, dir_r) = (model.direct_s2_u_gain[0], model.direct_s2_u_gain[1]);
     let (dir_hp_l, dir_hp_r) = (model.direct_s2_hp_gain[0], model.direct_s2_hp_gain[1]);
 
-    for t in 0..n {
+    for t in 0..n_eff {
         let mut tops = [None, None, None, None];
-        let mut v_reads = [[0.0_f64; 4]; 4];
+        let mut cb_v_reads = [[0.0_f64; 4]; 4];
         for q_opt in 0..active_opt_quads {
             if let Some(ref st) = opt_fwd[q_opt] {
                 let top = st.step_top_of_frame_read();
-                v_reads[q_opt] = top.v_read;
+                cb_v_reads[q_opt] = top.cb_v_read;
                 tops[q_opt] = Some(top);
             }
         }
         let (t_cb_l, t_cb_r) = step_opt_crossbar_taps_and_adjoint(
-            &v_reads,
+            &cb_v_reads,
             &opt_to_lr_san,
             op_t_gain,
             active_opt_quads,
@@ -235,7 +272,7 @@ pub(crate) fn eval_causal_loop_forward(
             op_n_dg_l.push(dg_l);
             op_n_gclk_r.push(gclk_r);
             op_n_dg_r.push(dg_r);
-            v_reads_hist.push(v_reads);
+            v_reads_hist.push(cb_v_reads);
         }
 
         let mut step_core_subframe = |sub_t: usize, cuxl: f64, cuxr: f64| -> [f64; 4] {
@@ -251,7 +288,7 @@ pub(crate) fn eval_causal_loop_forward(
                 if sub_t.is_multiple_of(TILE_FRAMES) {
                     let tile = sub_t / TILE_FRAMES;
                     for q in 0..q_count {
-                        write_v3_checkpoint(
+                        write_checkpoint(
                             &mut tile_checkpoints,
                             q,
                             num_tiles,
@@ -267,23 +304,36 @@ pub(crate) fn eval_causal_loop_forward(
             let mid = 0.5 * (ul_s + ur_s);
             let side = 0.5 * (ul_s - ur_s);
 
+            let mut cb_sub_l = [[0.0_f64; 4]; 10];
+            let mut cb_sub_r = [[0.0_f64; 4]; 10];
+            cb_stream.step_subframe(
+                model,
+                cuxl,
+                cuxr,
+                &mut cb_sub_l[..q_count],
+                &mut cb_sub_r[..q_count],
+                record_trace,
+            );
+            if record_trace && cb_stream.active {
+                let f_off = sub_t * q_count;
+                cb_by_frame_l[f_off..f_off + q_count].copy_from_slice(&cb_sub_l[..q_count]);
+                cb_by_frame_r[f_off..f_off + q_count].copy_from_slice(&cb_sub_r[..q_count]);
+            }
+
             let mut sub_bus_l = pc_l * cuxl + pc_hp_l * hpl_t;
             let mut sub_bus_r = pc_r * cuxr + pc_hp_r * hpr_t;
             let mut sub_tank_l = dir_l * cuxl + dir_hp_l * hpl_t;
             let mut sub_tank_r = dir_r * cuxr + dir_hp_r * hpr_t;
 
-            for &q in &SONA_ULTRA_QUAD_TRAVERSAL_ORDER {
+            for &q in &SONA_V4_ULTRA_QUAD_TRAVERSAL_ORDER {
                 if q >= q_count {
                     continue;
                 }
-                let cb_idx = q * n_core + sub_t;
                 let mut acc_l = [0.0_f64; 4];
                 let mut acc_r = [0.0_f64; 4];
                 for d in 0..4 {
-                    acc_l[d] =
-                        in_mids[q][d] * mid + in_sides[q][d] * side + cb_trace.cb_add_l[cb_idx][d];
-                    acc_r[d] =
-                        in_mids[q][d] * mid - in_sides[q][d] * side + cb_trace.cb_add_r[cb_idx][d];
+                    acc_l[d] = in_mids[q][d] * mid + in_sides[q][d] * side + cb_sub_l[q][d];
+                    acc_r[d] = in_mids[q][d] * mid - in_sides[q][d] * side + cb_sub_r[q][d];
                 }
                 for inc in &incoming_per_q[q] {
                     let fbase = (inc.src_q * n_core + sub_t) * FEATURE_VEC4_STRIDE;
@@ -316,15 +366,15 @@ pub(crate) fn eval_causal_loop_forward(
                     GpuVec4::from_array(in_l_f32.map(flush_zero)),
                     GpuVec4::from_array(in_r_f32.map(flush_zero)),
                 );
-                let is_phs = SONA_CORE_QUAD_BLOCK_AND_LOCAL[q].0 == 0;
+                let is_phs = SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL[q].0 == 0;
                 let out = if is_phs {
-                    step_core_quad_phs_stereo8(u_vec, &mut quad_states[q], &kparams[q])
+                    step_core_quad_v4_phs_stereo8(u_vec, &mut quad_states[q], &kparams[q])
                 } else {
-                    step_core_quad_stereo8(u_vec, &mut quad_states[q], &kparams[q])
+                    step_core_quad_v4_stereo8(u_vec, &mut quad_states[q].block, &kparams[q])
                 };
                 let (vl, vr) = out.lru_state.into_lr();
-                let (ol, or_) = out.adaa_odd.into_lr();
-                let (el, er) = out.adaa_even.into_lr();
+                let (ol, or_) = out.o_tilde.into_lr();
+                let (el, er) = out.e_tilde.into_lr();
                 let (vl_a, vr_a) = (canon_vec4(vl), canon_vec4(vr));
                 let (ol_a, or_a) = (canon_vec4(ol), canon_vec4(or_));
                 let (el_a, er_a) = (canon_vec4(el), canon_vec4(er));
@@ -365,12 +415,12 @@ pub(crate) fn eval_causal_loop_forward(
 
         pre_conv_l[t] = bus_l;
         pre_conv_r[t] = bus_r;
-        for k in 0..active_fir.min(t + 1) {
-            tank_l += model.fir_l[k] * pre_conv_l[t - k];
-            tank_r += model.fir_r[k] * pre_conv_r[t - k];
+        for k in 0..eff_fir_len.min(t + 1) {
+            tank_l += eff_fir_l[k] * pre_conv_l[t - k];
+            tank_r += eff_fir_r[k] * pre_conv_r[t - k];
         }
-        let on_l = if t >= 16 { pre_conv_l[t - 16] } else { 0.0 };
-        let on_r = if t >= 16 { pre_conv_r[t - 16] } else { 0.0 };
+        let on_l = bus_l;
+        let on_r = bus_r;
         onset_pre_l[t] = on_l;
         onset_pre_r[t] = on_r;
         tank_l += kautz_l.step_forward_frame(on_l, record_trace);
@@ -390,16 +440,21 @@ pub(crate) fn eval_causal_loop_forward(
             op_t_wet_l[t] = wet_l;
             op_t_wet_r[t] = wet_r;
         }
-        pred_l[t] = dry_mix * tank_l + wet_scale * wet_l;
-        pred_r[t] = dry_mix * tank_r + wet_scale * wet_r;
+        full_l[t] = dry_mix * tank_l + wet_scale * wet_l;
+        full_r[t] = dry_mix * tank_r + wet_scale * wet_r;
     }
+    let cb_trace = cb_stream.finish_trace(&cb_by_frame_l, &cb_by_frame_r);
+    let pred_l = full_l[os_lat..os_lat + n].to_vec();
+    let pred_r = full_r[os_lat..os_lat + n].to_vec();
 
     CausalLoopBuffers {
         q_count,
         os2x,
+        os_lat,
         active_opt_quads,
         active_k,
-        active_fir,
+        eff_fir_l,
+        eff_fir_r,
         op_t_gain,
         op_t_gain_open,
         dry_mix,

@@ -398,6 +398,7 @@ mod tests {
         let tgt_r = tgt_l.clone();
 
         let mut model = SonaModelF64::new(sr);
+        model.ro_pole_48k = 0.85;
         model.active_fir_taps = 64;
         model.active_kautz_pairs = 16;
         model.direct_s2_u_gain = [0.55, 0.55];
@@ -595,7 +596,7 @@ mod tests {
         assert!(check_adjacent_tier_monotone(&cf.tier_reports));
         assert_eq!(s0_model.prefix_override_needed, [false; 4]);
 
-        // Verify 32-pole / 35-tile Full -> Pro inversion preserves Ultra tiles[13..23] and Kautz[12..32].
+        // Verify 32-pole / 37-tile Full -> Pro inversion preserves Ultra tiles[13..24] and Kautz[12..32].
         let mut tile_model = model;
         tile_model.active_fir_taps = 128;
         tile_model.active_kautz_pairs = 32;
@@ -699,7 +700,7 @@ mod tests {
         model.direct_s2_u_gain = [0.25, 0.25];
         model.fir_l[100] = 0.08;
         model.fir_r[100] = 0.08;
-        model.tiles[23].w_odd_4x4[0][0] = 0.05;
+        model.tiles[24].w_odd_4x4[0][0] = 0.05;
         model.w_ro[32][6] = 0.12;
         for k in 0..32 {
             model.kautz[k].r_low = 0.87;
@@ -729,7 +730,7 @@ mod tests {
         let final_cert = run_monotone_test(&mut model, &in_l, &in_r, &tgt_l, &tgt_r, cfg);
         assert!(check_adjacent_tier_monotone(&final_cert.tier_reports));
         assert!(model.kautz[24].c_re_l.abs() > 0.0);
-        assert!(model.tiles[23].w_odd_4x4[0][0].abs() > 0.0);
+        assert!(model.tiles[24].w_odd_4x4[0][0].abs() > 0.0);
         assert!(final_cert.tier_reports[3].besr_db < final_cert.tier_reports[0].besr_db);
     }
 
@@ -749,7 +750,7 @@ mod tests {
         model.direct_s2_u_gain = [0.25, 0.25];
         model.fir_l[100] = 0.08;
         model.fir_r[100] = 0.08;
-        model.tiles[23].w_odd_4x4[0][0] = 0.05;
+        model.tiles[24].w_odd_4x4[0][0] = 0.05;
         model.w_ro[32][6] = 0.12;
         for k in 0..32 {
             model.kautz[k].r_low = 0.87;
@@ -785,7 +786,7 @@ mod tests {
         let final_cert = run_monotone_test(&mut model, &in_l, &in_r, &tgt_l, &tgt_r, cfg);
         assert!(check_adjacent_tier_monotone(&final_cert.tier_reports));
         assert!(model.kautz[24].c_re_l.abs() > 0.0);
-        assert!(model.tiles[23].w_odd_4x4[0][0].abs() > 0.0);
+        assert!(model.tiles[24].w_odd_4x4[0][0].abs() > 0.0);
         assert!(
             final_cert.tier_reports[3].besr_db < final_cert.tier_reports[0].besr_db - 1.0,
             "Ultra must retain meaningful gain over Lite after Stage D fallback + Stage A/B retry: lite={:.2} ultra={:.2}",

@@ -101,13 +101,18 @@ pub(super) fn render_single_tier(
     let n = in_l32.len().min(in_r32.len());
     let slice = strip_dnam_bin_to_tier(dnam_bin, tier)?;
     let mut vm = SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(slice, tier, sr_hz)?;
-    let (mut ol, mut or) = (vec![0.0_f32; n], vec![0.0_f32; n]);
-    vm.process_block(&in_l32[..n], &in_r32[..n], &mut ol, &mut or)?;
+    let lat = vm.get_latency_samples();
+    let mut pad_l = in_l32[..n].to_vec();
+    pad_l.resize(n + lat, 0.0);
+    let mut pad_r = in_r32[..n].to_vec();
+    pad_r.resize(n + lat, 0.0);
+    let (mut ol, mut or) = (vec![0.0_f32; n + lat], vec![0.0_f32; n + lat]);
+    vm.process_block(&pad_l, &pad_r, &mut ol, &mut or)?;
     Ok((
         slice.to_vec(),
         (
-            ol.into_iter().map(f64::from).collect(),
-            or.into_iter().map(f64::from).collect(),
+            ol[lat..lat + n].iter().copied().map(f64::from).collect(),
+            or[lat..lat + n].iter().copied().map(f64::from).collect(),
         ),
     ))
 }
@@ -221,9 +226,9 @@ pub(super) fn zero_tier_delta_weights(model: &mut SonaModelF64, tier_idx: usize)
     }
     model.prefix_override_needed[tier_idx] = model.prefix_override_needed[tier_idx - 1];
     let (lane_range, fir_range, kautz_range, tile_range) = match tier_idx {
-        1 => (16..24, 32..48, 8..12, 3..13),
-        2 => (24..32, 48..96, 12..24, 13..23),
-        3 => (32..40, 96..128, 24..32, 23..35),
+        1 => (16..24, 32..48, 8..12, 5..13),
+        2 => (24..32, 48..96, 12..24, 13..24),
+        3 => (32..40, 96..128, 24..32, 24..37),
         _ => return,
     };
     for lane in &mut model.w_ro[lane_range.clone()] {

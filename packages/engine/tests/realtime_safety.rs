@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arena_builder::build_sona_container_from_header_options;
 use dnam_engine::container::{
-    ARENA_OFFSET_LITE_END, V3ContainerBuildSpec, build_v3_dnam_container_with_dbin,
+    ARENA_OFFSET_LITE_END, V4ContainerBuildSpec, build_v4_dnam_container_with_dbin,
 };
 use dnam_engine::ffi::{
     dnam_engine_create_from_bytes, dnam_engine_destroy, dnam_engine_get_latency_samples,
@@ -240,7 +240,7 @@ fn test_zero_heap_allocations_in_all_realtime_paths_and_embedded_scratch_loader(
     let (hdr_wire, _) = DnamBinHeaderWire::read_from_prefix(&template_dbin).unwrap();
     let arena0_off = hdr_wire.arena0_offset.get() as usize;
     let empty_lite_arena = vec![0u8; ARENA_OFFSET_LITE_END as usize];
-    let bad_json_container = build_v3_dnam_container_with_dbin(&V3ContainerBuildSpec {
+    let bad_json_container = build_v4_dnam_container_with_dbin(&V4ContainerBuildSpec {
         protection_profile: 0,
         header_bytes: br#"{"broken": "#,
         shared_bytes: &[],

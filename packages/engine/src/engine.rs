@@ -35,9 +35,6 @@ pub(crate) use presets::{
 pub use process::DnamAudioIo;
 pub use tempo::TempoSyncState;
 
-/// Fixed offline `4x` bounce linear-phase FIR latency in host samples (`12`, `dnam-vm`).
-pub const OFFLINE_BOUNCE_PDC_SAMPLES: usize = dnam_vm::OFFLINE_BOUNCE_PDC_SAMPLES;
-
 /// Composite SIMD backend trait required by [`DnamEngine`] across all VM and DSP stages.
 pub trait EngineBackend: dnam_vm::GraphBackend {}
 
@@ -112,7 +109,6 @@ pub struct DnamEngine<'a, B: EngineBackend = dnam_vm::DefaultMathBackend> {
     pub(crate) vm: alloc::boxed::Box<SonaVm<'static, B>>,
     pub(crate) bounce_vm: alloc::boxed::Box<SonaVm<'static, B>>,
     pub(crate) patchbay: HostShellPatchbay,
-    pub(crate) bounce_patchbay: HostShellPatchbay,
     pub mix_dry_gain: f32,
     pub mix_wet_gain: f32,
 }
@@ -293,8 +289,8 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
         if self.vm.slab().lite.tier != eff {
             let _ = self.vm.switch_tier(eff);
             let zoh = self.vm.slab().cold().zoh;
-            self.patchbay
-                .reconfigure_sample_rate(zoh.f_s_vm, zoh.is_bounce_4x);
+            let pdc = self.vm.get_latency_samples();
+            self.patchbay.reconfigure_sample_rate(zoh.f_s_vm, pdc);
         }
     }
 
@@ -586,7 +582,6 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
     #[inline]
     pub fn set_stereo_width(&mut self, width: f32) {
         self.patchbay.set_ms_width(width);
-        self.bounce_patchbay.set_ms_width(width);
     }
 
     /// Alias matching [`HostShellPatchbay::set_ms_width`].
@@ -641,15 +636,14 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
     ) -> usize {
         self.tempo_state.set_bpm(bpm);
         let Some(hdr) = self.header() else {
-            return if subdivision_override.is_none() {
-                let updated = self.vm.apply_tempo_bpm(self.tempo_state.current_bpm);
-                if updated > 0 {
-                    self.sync_immediate_control_state();
-                }
-                updated
-            } else {
-                0
-            };
+            let sub_idx = subdivision_override.map(|s| s as u8);
+            let updated = self
+                .vm
+                .apply_tempo_bpm_with_subdiv(self.tempo_state.current_bpm, sub_idx);
+            if updated > 0 {
+                self.sync_immediate_control_state();
+            }
+            return updated;
         };
         let mut updates = [(0usize, 0.0f32); 256];
         let mut tempo_clamp_mask = 0u16;
@@ -678,6 +672,25 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
         let bpm = self.tempo_state.register_tap();
         let count = self.sync_tempo(bpm, subdivision_override, fold_octave);
         (bpm, count)
+    }
+
+    /// Synchronizes live `"TSYN"` `Q64`/`Q32` phase locking from host beat position and BPM
+    /// (`ref[dsp.tempo.q64-q32-phase]`).
+    #[inline]
+    pub fn sync_transport_beat_phase(
+        &mut self,
+        beat_pos: f64,
+        bpm: f32,
+        subdivision_override: Option<TempoSubdivision>,
+        phase_offset_q32: u32,
+        jump_policy: dnam_vm::control::TransportJumpPolicy,
+    ) -> u32 {
+        if bpm.is_finite() {
+            self.tempo_state.set_bpm(bpm);
+        }
+        let sub_idx = subdivision_override.map(|s| s as u8);
+        self.vm
+            .sync_transport_beat_phase(beat_pos, bpm, sub_idx, phase_offset_q32, jump_policy)
     }
 
     /// Sets the active host tempo in BPM without modifying control values.

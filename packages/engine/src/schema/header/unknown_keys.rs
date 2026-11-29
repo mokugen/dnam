@@ -22,6 +22,7 @@ const REJECTED_LEGACY_KEYS: &[&str] = &[
     "supports_freeze",
     "freeze_mutes_dry",
     "freeze_latch",
+    "lfo_harmonics",
 ];
 
 fn is_skipped_optional_field(parent_key: Option<&str>, key: &str, v_in: &Value) -> bool {

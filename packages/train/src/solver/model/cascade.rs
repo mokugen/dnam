@@ -1,19 +1,19 @@
-//! Causal `SONA_ULTRA_QUAD_TRAVERSAL_ORDER` stereo core cascade with `InterBlockTile` coupling,
-//! ZOH rate rescaling, and `2×` poly-quad oversampling/decimation matching `dnam-vm`
+//! Causal `SONA_V4_ULTRA_QUAD_TRAVERSAL_ORDER` stereo core cascade with `InterBlockTile`
+//! coupling, ZOH rate rescaling, and `2×` `HbFir15` oversampling/decimation matching `dnam-vm`
 //! (`ref[dsp.op-n.core.matryoshka-blocks]`, `ref[dsp.zoh.core-paralru]`).
 
-use dnam_kernels::{SOFT_RECT_EPS, TINY_CROSSING_EPS};
-use dnam_vm::{SONA_CORE_QUAD_BLOCK_AND_LOCAL, SONA_INTERBLOCK_TILES};
+use dnam_kernels::{
+    HB15_DN_ODD_TAPS_OUTER, HB15_HIST_LEN, HB15_ODD_DELAY_LEN, HB15_ODD_TAPS_OUTER, SOFT_RECT_EPS,
+    SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL, SONA_V4_INTERBLOCK_TILES, SONA_V4_TILE_COUNTS,
+    TINY_CROSSING_EPS,
+};
 
 use crate::error::TrainError;
-use crate::gpu::abi::{CORE_INPUT_VEC4_STRIDE, TILE_DESC_VEC4_STRIDE};
-use crate::runner::TrainRunner;
+use crate::gpu::abi::{CORE_INPUT_VEC4_STRIDE, QUAD_PARAMS_VEC4_STRIDE, TILE_DESC_VEC4_STRIDE};
 use crate::runner::types::{WaveCoreCascadeInput, pack_tile_descriptor};
+use crate::runner::{TrainRunner, pack_core_quad_params};
 
 use super::SonaModelF64;
-use super::v3_core_bridge::{
-    V3_QUAD_PARAMS_VEC4_STRIDE, pack_v3_core_quad_params, run_v3_wave_core_cascade,
-};
 
 /// Output returned by [`run_causal_core_cascade_stereo`].
 #[derive(Clone, Debug)]
@@ -32,74 +32,106 @@ pub(crate) fn sanitize_unit_f64(v: f64, lo: f64, hi: f64, fallback: f64) -> f64 
     }
 }
 
-/// Upsamples `1x` stereo `(x_l, x_r)` into `2x` length using the exact causal polynomial
-/// interpolation law of `dnam_vm::graph::oversample::SonaStereoOversampler2x` (`aa_mix = 0`).
+#[inline]
+const fn hb15_sym_taps_f64(outer: [f32; 4]) -> [f64; 8] {
+    [
+        outer[0] as f64,
+        outer[1] as f64,
+        outer[2] as f64,
+        outer[3] as f64,
+        outer[3] as f64,
+        outer[2] as f64,
+        outer[1] as f64,
+        outer[0] as f64,
+    ]
+}
+
+const HB15_UP_TAPS_F64: [f64; 8] = hb15_sym_taps_f64(HB15_ODD_TAPS_OUTER);
+const HB15_DN_TAPS_F64: [f64; 8] = hb15_sym_taps_f64(HB15_DN_ODD_TAPS_OUTER);
+const _: () = assert!(HB15_HIST_LEN == 7 && HB15_ODD_DELAY_LEN == 4);
+
+/// Upsamples `1x` stereo `(x_l, x_r)` into `2x` length using the exact `15`-tap symmetric
+/// linear-phase `HbFir15` upsampler (`eval_hb15_upsample_stereo`, `CORE_OS_LIVE_LATENCY_1X = 7`).
 #[must_use]
-pub(crate) fn upsample_stereo_2x_f64(
-    x_l: &[f64],
-    x_r: &[f64],
-    up_quad_coeff: f64,
-) -> (Vec<f64>, Vec<f64>) {
+pub(crate) fn upsample_stereo_2x_f64(x_l: &[f64], x_r: &[f64]) -> (Vec<f64>, Vec<f64>) {
     let n = x_l.len().min(x_r.len());
-    let coeff = sanitize_unit_f64(up_quad_coeff, -0.20, 0.05, -0.125);
     let mut up_l = Vec::with_capacity(n * 2);
     let mut up_r = Vec::with_capacity(n * 2);
-    let (mut prev1_l, mut prev2_l) = (0.0_f64, 0.0_f64);
-    let (mut prev1_r, mut prev2_r) = (0.0_f64, 0.0_f64);
+    let mut hist_l = [0.0_f64; HB15_HIST_LEN];
+    let mut hist_r = [0.0_f64; HB15_HIST_LEN];
+    let t = HB15_ODD_TAPS_OUTER.map(f64::from);
     for i in 0..n {
         let xl = sanitize_unit_f64(x_l[i], -1.0e6, 1.0e6, 0.0);
         let xr = sanitize_unit_f64(x_r[i], -1.0e6, 1.0e6, 0.0);
-        let d2_l = xl - 2.0 * prev1_l + prev2_l;
-        let d2_r = xr - 2.0 * prev1_r + prev2_r;
-        let sub0_l = 0.5 * xl + 0.5 * prev1_l + coeff * d2_l;
-        let sub0_r = 0.5 * xr + 0.5 * prev1_r + coeff * d2_r;
-        prev2_l = prev1_l;
-        prev1_l = xl;
-        prev2_r = prev1_r;
-        prev1_r = xr;
-        up_l.push(sub0_l);
-        up_l.push(xl);
-        up_r.push(sub0_r);
-        up_r.push(xr);
+        let s0_l = t[0] * (xl + hist_l[6])
+            + t[1] * (hist_l[0] + hist_l[5])
+            + t[2] * (hist_l[1] + hist_l[4])
+            + t[3] * (hist_l[2] + hist_l[3]);
+        let s0_r = t[0] * (xr + hist_r[6])
+            + t[1] * (hist_r[0] + hist_r[5])
+            + t[2] * (hist_r[1] + hist_r[4])
+            + t[3] * (hist_r[2] + hist_r[3]);
+        up_l.push(s0_l);
+        up_l.push(hist_l[2]);
+        up_r.push(s0_r);
+        up_r.push(hist_r[2]);
+        for idx in (1..HB15_HIST_LEN).rev() {
+            hist_l[idx] = hist_l[idx - 1];
+            hist_r[idx] = hist_r[idx - 1];
+        }
+        hist_l[0] = xl;
+        hist_r[0] = xr;
     }
     (up_l, up_r)
 }
 
-/// Decimates one `2x` stream (`2 * n` samples) back to `1x` (`n` samples) using the causal
-/// 3-tap decimator of `dnam_vm::graph::oversample::SonaStereoOversampler2x` (`dec_aa_mix = 0`).
+/// Decimates one `2x` stream (`2 * n` samples) back to `1x` (`n` samples) using the exact `15`-tap
+/// symmetric linear-phase `HbFir15` downsampler (`eval_hb15_downsample_stereo`).
 #[must_use]
-pub(crate) fn downsample_lane_2x_f64(sig_2x: &[f64], dec_c_prev1: f64, dec_c0: f64) -> Vec<f64> {
+pub(crate) fn downsample_lane_2x_f64(sig_2x: &[f64]) -> Vec<f64> {
     let n = sig_2x.len() / 2;
-    let c_prev1 = sanitize_unit_f64(dec_c_prev1, 0.0, 0.28, 0.15);
-    let c0 = sanitize_unit_f64(dec_c0, 0.0, 0.55, 0.50);
-    let c1 = 1.0 - c_prev1 - c0;
     let mut out = Vec::with_capacity(n);
-    let mut prev1 = 0.0_f64;
+    let mut even_hist = [0.0_f64; HB15_HIST_LEN];
+    let mut odd_delay = [0.0_f64; HB15_ODD_DELAY_LEN];
+    let d = HB15_DN_ODD_TAPS_OUTER.map(f64::from);
     for i in 0..n {
         let sub0 = sig_2x[2 * i];
         let sub1 = sig_2x[2 * i + 1];
-        out.push(c_prev1 * prev1 + c0 * sub0 + c1 * sub1);
-        prev1 = sub1;
+        let odd_delayed = odd_delay[HB15_ODD_DELAY_LEN - 1];
+        let y = 0.5 * odd_delayed
+            + d[0] * (sub0 + even_hist[6])
+            + d[1] * (even_hist[0] + even_hist[5])
+            + d[2] * (even_hist[1] + even_hist[4])
+            + d[3] * (even_hist[2] + even_hist[3]);
+        out.push(y);
+        for idx in (1..HB15_HIST_LEN).rev() {
+            even_hist[idx] = even_hist[idx - 1];
+        }
+        even_hist[0] = sub0;
+        for idx in (1..HB15_ODD_DELAY_LEN).rev() {
+            odd_delay[idx] = odd_delay[idx - 1];
+        }
+        odd_delay[0] = sub1;
     }
     out
 }
 
-/// Exact linear adjoint (transpose) of `upsample_stereo_2x_f64` for a single channel: maps `2x`
+/// Exact linear adjoint (transpose) of [`upsample_stereo_2x_f64`] for a single channel: maps `2x`
 /// core sensitivities (`len = 2 * n`) back to `1x` post-`Op-N[Pre]` sensitivities (`len = n`).
 #[must_use]
-pub(crate) fn upsample_lane_2x_adjoint_f64(d_sig_2x: &[f64], up_quad_coeff: f64) -> Vec<f64> {
-    let coeff = sanitize_unit_f64(up_quad_coeff, -0.20, 0.05, -0.125);
+pub(crate) fn upsample_lane_2x_adjoint_f64(d_sig_2x: &[f64]) -> Vec<f64> {
     let n = d_sig_2x.len() / 2;
     let mut out = vec![0.0_f64; n];
     for t in 0..n {
         let d0 = d_sig_2x[2 * t];
         let d1 = d_sig_2x[2 * t + 1];
-        out[t] += d1 + (0.5 + coeff) * d0;
-        if t >= 1 {
-            out[t - 1] += (0.5 - 2.0 * coeff) * d0;
+        if t >= 3 {
+            out[t - 3] += d1;
         }
-        if t >= 2 {
-            out[t - 2] += coeff * d0;
+        for (k, &wk) in HB15_UP_TAPS_F64.iter().enumerate() {
+            if t >= k {
+                out[t - k] += wk * d0;
+            }
         }
     }
     out
@@ -108,21 +140,17 @@ pub(crate) fn upsample_lane_2x_adjoint_f64(d_sig_2x: &[f64], up_quad_coeff: f64)
 /// Exact linear adjoint (transpose) of [`downsample_lane_2x_f64`]: maps `1x` core readout/bus
 /// sensitivities (`len = n`) back to `2x` sub-sample sensitivities (`len = 2 * n`).
 #[must_use]
-pub(crate) fn downsample_lane_2x_adjoint_f64(
-    d_sig_1x: &[f64],
-    dec_c_prev1: f64,
-    dec_c0: f64,
-) -> Vec<f64> {
-    let c_p1 = sanitize_unit_f64(dec_c_prev1, 0.0, 0.28, 0.15);
-    let c0 = sanitize_unit_f64(dec_c0, 0.0, 0.55, 0.50);
-    let c1 = 1.0 - c_p1 - c0;
+pub(crate) fn downsample_lane_2x_adjoint_f64(d_sig_1x: &[f64]) -> Vec<f64> {
     let n = d_sig_1x.len();
     let mut out = vec![0.0_f64; n * 2];
     for (t, &d) in d_sig_1x.iter().enumerate() {
-        out[2 * t] += c0 * d;
-        out[2 * t + 1] += c1 * d;
-        if t >= 1 {
-            out[2 * (t - 1) + 1] += c_p1 * d;
+        if t >= HB15_ODD_DELAY_LEN {
+            out[2 * (t - HB15_ODD_DELAY_LEN) + 1] += 0.5 * d;
+        }
+        for (k, &dk) in HB15_DN_TAPS_F64.iter().enumerate() {
+            if t >= k {
+                out[2 * (t - k)] += dk * d;
+            }
         }
     }
     out
@@ -166,28 +194,28 @@ pub(crate) struct CascadeCrossbarSpec<'a> {
     pub crossbar_add: Option<CrossbarInjection<'a>>,
 }
 
-/// Packs ZOH-rescaled `CoreQuad` parameters (`q_count * 25`) and active causal
-/// `SONA_INTERBLOCK_TILES` descriptors (`active_tiles * 13`) for wave-batched GPU/CPU cascade and
-/// adjoint execution.
+/// Packs ZOH-rescaled `CoreQuad` parameters (`q_count * 28`) and active causal
+/// `SONA_V4_INTERBLOCK_TILES` descriptors (`active_tiles * 13`) for wave-batched GPU/CPU cascade
+/// and adjoint execution.
 pub(crate) fn pack_wave_quads_and_tiles(
     model: &SonaModelF64,
     q_count: usize,
     active_tiles: usize,
     rho_core: f64,
 ) -> (Vec<[f32; 4]>, Vec<[f32; 4]>) {
-    let mut quad_params = Vec::with_capacity(q_count * V3_QUAD_PARAMS_VEC4_STRIDE);
+    let mut quad_params = Vec::with_capacity(q_count * QUAD_PARAMS_VEC4_STRIDE);
     for q in 0..q_count {
-        let block_idx = SONA_CORE_QUAD_BLOCK_AND_LOCAL[q].0 as u32;
+        let block_idx = SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL[q].0 as u32;
         let quad = model.core_quads[q].rescaled_for_rho(rho_core);
-        quad_params.extend_from_slice(&pack_v3_core_quad_params(
-            &quad.to_kernel_params_for_block(block_idx),
+        quad_params.extend_from_slice(&pack_core_quad_params(
+            &quad.to_v4_kernel_params_for_block(block_idx),
         ));
     }
 
     let mut tile_descriptors = Vec::with_capacity(active_tiles * TILE_DESC_VEC4_STRIDE);
-    for (tile_idx, &(src_q, dst_q)) in SONA_INTERBLOCK_TILES[..active_tiles].iter().enumerate() {
-        let src_block = SONA_CORE_QUAD_BLOCK_AND_LOCAL[src_q].0 as u32;
-        let dst_block = SONA_CORE_QUAD_BLOCK_AND_LOCAL[dst_q].0 as u32;
+    for (tile_idx, &(src_q, dst_q)) in SONA_V4_INTERBLOCK_TILES[..active_tiles].iter().enumerate() {
+        let src_block = SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL[src_q].0 as u32;
+        let dst_block = SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL[dst_q].0 as u32;
         let (wo, we, wl) = if src_q < q_count && dst_q < q_count {
             let tile = &model.tiles[tile_idx];
             let mut wo = [[0.0_f32; 4]; 4];
@@ -244,10 +272,10 @@ pub(crate) fn run_causal_core_cascade_with_crossbar(
     }
     let q_count = active_quads.clamp(1, super::NUM_CORE_QUADS_ULTRA);
     let active_tiles = match q_count {
-        0..=4 => 3_usize,
-        5..=6 => 13_usize,
-        7..=8 => 23_usize,
-        _ => 35_usize,
+        0..=4 => SONA_V4_TILE_COUNTS[0],
+        5..=6 => SONA_V4_TILE_COUNTS[1],
+        7..=8 => SONA_V4_TILE_COUNTS[2],
+        _ => SONA_V4_TILE_COUNTS[3],
     };
 
     let mut base_core_inputs = vec![[0.0_f32; 4]; q_count * n * CORE_INPUT_VEC4_STRIDE];
@@ -283,8 +311,7 @@ pub(crate) fn run_causal_core_cascade_with_crossbar(
 
     let (quad_params, tile_descriptors) =
         pack_wave_quads_and_tiles(model, q_count, active_tiles, rho_core);
-    let _ = runner;
-    let wave = run_v3_wave_core_cascade(&WaveCoreCascadeInput {
+    let wave = runner.run_wave_core_cascade(&WaveCoreCascadeInput {
         num_frames: n,
         num_quads: q_count,
         num_stems: 1,
@@ -323,10 +350,10 @@ mod tests {
         // Tile 0 connects quad 0 -> quad 1: quad 1 input must incorporate quad 0 odd output.
         assert!((out.core_inputs[64 * 2 + 20][0] - out.core_inputs[20][0]).abs() > 1.0e-5);
 
-        let (up_l, up_r) = upsample_stereo_2x_f64(&x_l, &x_r, -0.125);
+        let (up_l, up_r) = upsample_stereo_2x_f64(&x_l, &x_r);
         assert_eq!(up_l.len(), 128);
         assert_eq!(up_r.len(), 128);
-        let dec = downsample_lane_2x_f64(&up_l, 0.15, 0.50);
+        let dec = downsample_lane_2x_f64(&up_l);
         assert_eq!(dec.len(), 64);
         assert!(dec.iter().all(|v| v.is_finite()));
 
@@ -334,13 +361,13 @@ mod tests {
         let y_2x: Vec<f64> = (0..128)
             .map(|i| 0.4 * ((i as f64) * 0.23).cos() - 0.15 * ((i as f64) * 0.07).sin())
             .collect();
-        let adj_up = upsample_lane_2x_adjoint_f64(&y_2x, -0.125);
+        let adj_up = upsample_lane_2x_adjoint_f64(&y_2x);
         let lhs_up: f64 = up_l.iter().zip(&y_2x).map(|(a, b)| a * b).sum();
         let rhs_up: f64 = x_l.iter().zip(&adj_up).map(|(a, b)| a * b).sum();
         assert!((lhs_up - rhs_up).abs() < 1.0e-13, "up {lhs_up} vs {rhs_up}");
 
-        let dec_x = downsample_lane_2x_f64(&y_2x, 0.15, 0.50);
-        let adj_dec = downsample_lane_2x_adjoint_f64(&x_r, 0.15, 0.50);
+        let dec_x = downsample_lane_2x_f64(&y_2x);
+        let adj_dec = downsample_lane_2x_adjoint_f64(&x_r);
         let lhs_dec: f64 = dec_x.iter().zip(&x_r).map(|(a, b)| a * b).sum();
         let rhs_dec: f64 = y_2x.iter().zip(&adj_dec).map(|(a, b)| a * b).sum();
         assert!(

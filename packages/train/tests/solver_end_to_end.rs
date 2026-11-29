@@ -140,15 +140,19 @@ fn run_vm_block(
     in_l: &[f64],
     in_r: &[f64],
 ) -> (Vec<f64>, Vec<f64>) {
-    let in_l32: Vec<f32> = in_l.iter().map(|&v| v as f32).collect();
-    let in_r32: Vec<f32> = in_r.iter().map(|&v| v as f32).collect();
-    let mut out_l = vec![0.0_f32; in_l32.len()];
-    let mut out_r = vec![0.0_f32; in_r32.len()];
+    let n = in_l.len().min(in_r.len());
+    let lat = vm.get_latency_samples();
+    let mut in_l32: Vec<f32> = in_l[..n].iter().map(|&v| v as f32).collect();
+    let mut in_r32: Vec<f32> = in_r[..n].iter().map(|&v| v as f32).collect();
+    in_l32.resize(n + lat, 0.0);
+    in_r32.resize(n + lat, 0.0);
+    let mut out_l = vec![0.0_f32; n + lat];
+    let mut out_r = vec![0.0_f32; n + lat];
     vm.process_block(&in_l32, &in_r32, &mut out_l, &mut out_r)
         .expect("process_block");
     (
-        out_l.into_iter().map(f64::from).collect(),
-        out_r.into_iter().map(f64::from).collect(),
+        out_l[lat..lat + n].iter().copied().map(f64::from).collect(),
+        out_r[lat..lat + n].iter().copied().map(f64::from).collect(),
     )
 }
 
@@ -212,9 +216,9 @@ fn eval_test3_analytical_targets(
     let mut sud = [0.0_f64; STAGE_TARGET_SLOTS];
     st[0] = 0.25 * norm2 + 0.15 * norm0;
     st[2] = 0.30 * norm0;
+    st[6] = 0.45 * norm0;
+    st[13] = 0.20 * norm2;
     st[15] = 0.35 * norm0;
-    st[26] = 0.45 * norm0;
-    st[30] = 0.20 * norm2;
     sud[0] = 0.08 * norm0;
     (st, sud)
 }
@@ -479,7 +483,7 @@ fn test_phase_b_coupled_controls_cp1_cext_tsyn_level3_intermediate_and_wgpu_pari
     let view = DnamBinView::parse(&res_cpu.pass5.dnam_bin).unwrap();
     assert_eq!(view.control_descriptors.len(), 10);
     assert!(view.cp1_overflow.starts_with(&CP1_STREAM_MAGIC));
-    assert!(view.cext.is_some());
+    assert!(view.cext.is_none());
     assert_eq!(view.tsyn_entries.len(), 1);
 
     // Exact 0-ULP StarCenter invariance at default control point (5.0, sw=0, 5.0).
@@ -558,9 +562,11 @@ fn test_phase_b_coupled_controls_cp1_cext_tsyn_level3_intermediate_and_wgpu_pari
         for &(slot, exp) in &[
             (0, st_e[0] + sud_e[0]),
             (2, st_e[2]),
+            (6, st_e[6]),
+            (13, st_e[13]),
             (15, st_e[15]),
-            (26, st_e[26]),
-            (30, st_e[30]),
+            (26, 0.0),
+            (30, 0.0),
         ] {
             assert!(
                 (f64::from(got[slot]) - exp).abs() < 2.5e-2,

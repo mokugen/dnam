@@ -1,14 +1,12 @@
-//! Lobatto `CP1` ANOVA + Rank-4/8 Factorization Machine fitting, `32`-slot `W_ctrl` +
-//! `"CEXT"` + `"TSYN"` parameter solver, and `zerocopy` inline vs `"CP1\0"` overflow packing
+//! Lobatto `CP1` ANOVA + Rank-4/8 Factorization Machine fitting, `16`-slot `W_ctrl` +
+//! `"TSYN"` parameter solver, and `zerocopy` inline vs `"CP1\0"` overflow packing
 //! (`ref[dsp.ctrl.accum.cp1-scaling]`, `ref[dsp.ctrl.dispatch.modulation-laws]`).
 
 mod fit;
 mod subspace;
 mod wire;
 
-use dnam_vm::bin::{
-    Arena0ControlBusWire, Arena3ControlBusWire, CextDispatchWire, TempoSyncEntryWire,
-};
+use dnam_vm::bin::{Arena0ControlBusWire, Arena3ControlBusWire, TempoSyncEntryWire};
 use dnam_vm::control::STAGE_TARGET_SLOTS;
 
 pub use fit::{fit_and_pack_cp1, fit_and_pack_cp1_audited};
@@ -62,13 +60,11 @@ impl Default for Cp1FitConfig {
 pub struct Cp1WireBundle {
     /// Populated inline `Arena0ControlBusWire`.
     pub arena0_cb: Arena0ControlBusWire,
-    /// Populated `Arena3ControlBusWire` (Ultra `U_int`, `W_ctrl_ultra`, `cp1_ultra`).
+    /// Populated `Arena3ControlBusWire` (Ultra `U_int`, `W_ctrl_ultra`, inline `cp1_ultra`).
     pub arena3_cb: Arena3ControlBusWire,
-    /// Optional `"CEXT"` dispatch matrix for extended `stage_targets[16..31]`.
-    pub cext: Option<CextDispatchWire>,
     /// Pure-binary `"TSYN"` rows matching rate/period range controls.
     pub tsyn: Vec<TempoSyncEntryWire>,
-    /// Non-empty `"CP1\0"` overflow stream when inline directory/payload limits are exceeded.
+    /// Non-empty `"CP1\0"` and/or `"GRA\0"` overflow stream when inline limits are exceeded.
     pub cp1_overflow: Vec<u8>,
     /// Decoded contributor count (`inline` or `"CP1\0"`).
     pub contributor_count: usize,

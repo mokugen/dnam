@@ -18,7 +18,7 @@ const _: () = assert!(
 
 use super::super::super::model::cascade::sanitize_unit_f64;
 use super::super::super::model::{SonaModelF64, TierReadoutPrefixF64};
-use super::super::adjoints::KautzChannelStepper;
+use super::super::adjoints::{KautzChannelStepper, kautz_host_onset_delay};
 
 #[derive(Clone, Debug)]
 pub(super) struct ChannelReadoutSol {
@@ -208,29 +208,73 @@ pub(super) fn append_fir_cols(
 
 pub(super) fn extract_kautz_basis_modes(
     view: &SonaModelF64,
-    onset: &[f64],
+    pre_l: &[f64],
+    pre_r: &[f64],
     active_k_cap: usize,
     active_k_indices: &[usize],
     is_right: bool,
 ) -> Vec<(Vec<f64>, Vec<f64>)> {
-    let n = onset.len();
-    let mut stepper = KautzChannelStepper::new(&view.kautz[..active_k_cap], is_right, n);
-    for &ut in onset {
-        let _ = stepper.step_forward_frame(ut, true);
-    }
-    let (sr_hist, si_hist) = stepper.state_history();
-    active_k_indices
-        .iter()
-        .map(|&k| {
+    let n = pre_l.len().min(pre_r.len());
+    let mut out: Vec<(Vec<f64>, Vec<f64>)> = vec![(Vec::new(), Vec::new()); active_k_indices.len()];
+    let mut done = vec![false; active_k_indices.len()];
+    let mut onset = vec![0.0_f64; n];
+    for i in 0..active_k_indices.len() {
+        if done[i] {
+            continue;
+        }
+        let k0 = active_k_indices[i];
+        let d = kautz_host_onset_delay(view.kautz[k0].onset_delay_samp, view.sample_rate_hz);
+        let cc = if view.kautz[k0].c_cross.is_finite() {
+            view.kautz[k0].c_cross.clamp(-2.0, 2.0)
+        } else {
+            0.0
+        };
+        let mut grp_pos = Vec::new();
+        let mut grp_pairs = Vec::new();
+        for j in i..active_k_indices.len() {
+            if done[j] {
+                continue;
+            }
+            let kj = active_k_indices[j];
+            let dj = kautz_host_onset_delay(view.kautz[kj].onset_delay_samp, view.sample_rate_hz);
+            let ccj = if view.kautz[kj].c_cross.is_finite() {
+                view.kautz[kj].c_cross.clamp(-2.0, 2.0)
+            } else {
+                0.0
+            };
+            if dj == d && (ccj - cc).abs() <= 1.0e-12 {
+                done[j] = true;
+                grp_pos.push(j);
+                grp_pairs.push(view.kautz[kj]);
+            }
+        }
+        onset[..d.min(n)].fill(0.0);
+        for t in d..n {
+            onset[t] = if is_right {
+                pre_r[t - d] + cc * pre_l[t - d]
+            } else {
+                pre_l[t - d] + cc * pre_r[t - d]
+            };
+        }
+        let m_grp = grp_pairs.len();
+        let mut stepper =
+            KautzChannelStepper::new_at_sample_rate(&grp_pairs, is_right, n, view.sample_rate_hz);
+        for &ut in &onset {
+            let _ = stepper.step_forward_frame(ut, true);
+        }
+        let (sr_hist, si_hist) = stepper.state_history();
+        for (p_idx, &pos) in grp_pos.iter().enumerate() {
             let mut mode_re = Vec::with_capacity(n);
             let mut mode_im = Vec::with_capacity(n);
             for t in 0..n {
-                mode_re.push(sr_hist[t * active_k_cap + k]);
-                mode_im.push(si_hist[t * active_k_cap + k]);
+                mode_re.push(sr_hist[t * m_grp + p_idx]);
+                mode_im.push(si_hist[t * m_grp + p_idx]);
             }
-            (mode_re, mode_im)
-        })
-        .collect()
+            out[pos] = (mode_re, mode_im);
+        }
+    }
+    let _ = active_k_cap;
+    out
 }
 
 pub(super) fn append_kautz_cols(

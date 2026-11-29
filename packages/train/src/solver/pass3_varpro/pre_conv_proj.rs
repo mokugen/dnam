@@ -14,7 +14,7 @@ use super::super::pass1_probe::kautz_fit::{
     KautzFitInputs, append_log_octave_h2_candidates, estimate_physical_kautz_r_ceil,
     fit_early_fir_taps, fit_joint_kautz_bank, residual_after_fir,
 };
-use super::super::pass2_opt::crossbar::{eval_crossbar_forward, eval_crossbar_forward_os2x};
+use super::super::pass2_opt::crossbar::eval_crossbar_forward_os2x;
 use super::features::{build_pre_conv_bus, eval_pass3_frontend_1x};
 use super::{
     Pass3InnerOutcome, Pass3VarProReport, StereoVarProPairs,
@@ -113,83 +113,88 @@ pub(super) fn maybe_refine_with_pre_conv_projection(
         return Ok(cur_report);
     }
 
-    let (u_sense_l, u_sense_r, ux_l, ux_r) = eval_pass3_frontend_1x(&cand, &in_l[..n], &in_r[..n]);
+    let os_lat = dnam_kernels::CORE_OS_LIVE_LATENCY_1X;
+    let n_eff = n + os_lat;
+    let mut in_pad_l = in_l[..n].to_vec();
+    in_pad_l.resize(n_eff, 0.0);
+    let mut in_pad_r = in_r[..n].to_vec();
+    in_pad_r.resize(n_eff, 0.0);
+    let (u_sense_l, u_sense_r, ux_l, ux_r) = eval_pass3_frontend_1x(&cand, &in_pad_l, &in_pad_r);
     let rho_1x = 48_000.0 / cand.sample_rate_hz.max(8_000.0);
-    let cb_1x = eval_crossbar_forward(&cand, &u_sense_l, &u_sense_r, 4, false);
+    let (up_l, up_r) = upsample_stereo_2x_f64(&ux_l, &ux_r);
+    let rho_2x = 0.5 * rho_1x;
+    let cb_2x = eval_crossbar_forward_os2x(&cand, &u_sense_l, &u_sense_r, 4, false);
     let cas_1x = run_causal_core_cascade_with_crossbar(
         runner,
         &cand,
-        &ux_l,
-        &ux_r,
+        &up_l,
+        &up_r,
         CascadeCrossbarSpec {
             active_quads: 4,
-            rho_core: rho_1x,
+            rho_core: rho_2x,
             write_checkpoints: false,
-            crossbar_add: cb_1x
+            crossbar_add: cb_2x
                 .active
-                .then_some((cb_1x.cb_add_l.as_slice(), cb_1x.cb_add_r.as_slice())),
+                .then_some((cb_2x.cb_add_l.as_slice(), cb_2x.cb_add_r.as_slice())),
         },
     )?;
     cand.pre_conv_u_gain = [0.0, 0.0];
     let saved_pc_hp = cand.pre_conv_hp_gain;
     cand.pre_conv_hp_gain = [0.0, 0.0];
-    let (core_only_l, core_only_r) = build_pre_conv_bus(
+    let (core_only_pad_l, core_only_pad_r) = build_pre_conv_bus(
         &cand,
-        &ux_l,
-        &ux_r,
+        &up_l,
+        &up_r,
         &cas_1x.feature_outputs,
         4,
-        rho_1x,
-        false,
+        rho_2x,
+        true,
     );
-    let rms_core_only = post_warmup_stereo_rms(&core_only_l, &core_only_r, w, n);
+    let rms_core_only = post_warmup_stereo_rms(
+        &core_only_pad_l[os_lat..n_eff],
+        &core_only_pad_r[os_lat..n_eff],
+        w,
+        n,
+    );
     if rms_core_only < 0.15 * tgt_var.sqrt() {
         return Ok(cur_report);
     }
     cand.pre_conv_u_gain = lite_dir;
     cand.pre_conv_hp_gain = saved_pc_hp;
 
-    let (bus_ux_l, bus_ux_r, bus_feats, bus_quads, bus_rho, bus_is_2x) =
-        if cand.oversample_upper_tiers_2x {
-            let (up_l, up_r) = upsample_stereo_2x_f64(&ux_l, &ux_r, cand.os_up_quad_coeff);
-            let rho_2x = 0.5 * rho_1x;
-            let cb_2x = eval_crossbar_forward_os2x(&cand, &u_sense_l, &u_sense_r, 10, true);
-            let cas_2x = run_causal_core_cascade_with_crossbar(
-                runner,
-                &cand,
-                &up_l,
-                &up_r,
-                CascadeCrossbarSpec {
-                    active_quads: 10,
-                    rho_core: rho_2x,
-                    write_checkpoints: false,
-                    crossbar_add: cb_2x
-                        .active
-                        .then_some((cb_2x.cb_add_l.as_slice(), cb_2x.cb_add_r.as_slice())),
-                },
-            )?;
-            (up_l, up_r, cas_2x.feature_outputs, 10_usize, rho_2x, true)
-        } else {
-            (
-                ux_l.clone(),
-                ux_r.clone(),
-                cas_1x.feature_outputs,
-                4_usize,
-                rho_1x,
-                false,
-            )
-        };
-    let (pre_raw_l, pre_raw_r) = build_pre_conv_bus(
-        &cand, &bus_ux_l, &bus_ux_r, &bus_feats, bus_quads, bus_rho, bus_is_2x,
+    let cb_ultra = eval_crossbar_forward_os2x(&cand, &u_sense_l, &u_sense_r, 10, true);
+    let cas_2x = run_causal_core_cascade_with_crossbar(
+        runner,
+        &cand,
+        &up_l,
+        &up_r,
+        CascadeCrossbarSpec {
+            active_quads: 10,
+            rho_core: rho_2x,
+            write_checkpoints: false,
+            crossbar_add: cb_ultra
+                .active
+                .then_some((cb_ultra.cb_add_l.as_slice(), cb_ultra.cb_add_r.as_slice())),
+        },
+    )?;
+    let (pre_raw_pad_l, pre_raw_pad_r) = build_pre_conv_bus(
+        &cand,
+        &up_l,
+        &up_r,
+        &cas_2x.feature_outputs,
+        10,
+        rho_2x,
+        true,
     );
+    let (pre_raw_l, pre_raw_r) = (&pre_raw_pad_l[os_lat..n_eff], &pre_raw_pad_r[os_lat..n_eff]);
 
-    let rms_ux = post_warmup_stereo_rms(&ux_l, &ux_r, w, n);
-    let rms_pre = post_warmup_stereo_rms(&pre_raw_l, &pre_raw_r, w, n);
+    let rms_ux = post_warmup_stereo_rms(&ux_l[..n], &ux_r[..n], w, n);
+    let rms_pre = post_warmup_stereo_rms(pre_raw_l, pre_raw_r, w, n);
     if rms_ux <= 1.0e-12 || rms_pre <= 1.0e-12 {
         return Ok(cur_report);
     }
-    let peak_ux = post_warmup_stereo_peak(&ux_l, &ux_r, w, n);
-    let peak_pre = post_warmup_stereo_peak(&pre_raw_l, &pre_raw_r, w, n);
+    let peak_ux = post_warmup_stereo_peak(&ux_l[..n], &ux_r[..n], w, n);
+    let peak_pre = post_warmup_stereo_peak(pre_raw_l, pre_raw_r, w, n);
     let peak_ratio = if peak_pre > 1.0e-12 {
         peak_ux / peak_pre
     } else {
@@ -205,8 +210,18 @@ pub(super) fn maybe_refine_with_pre_conv_projection(
         }
     }
 
-    let (pre_l, pre_r) = build_pre_conv_bus(
-        &cand, &bus_ux_l, &bus_ux_r, &bus_feats, bus_quads, bus_rho, bus_is_2x,
+    let (pre_pad_l, pre_pad_r) = build_pre_conv_bus(
+        &cand,
+        &up_l,
+        &up_r,
+        &cas_2x.feature_outputs,
+        10,
+        rho_2x,
+        true,
+    );
+    let (pre_l, pre_r) = (
+        pre_pad_l[os_lat..n_eff].to_vec(),
+        pre_pad_r[os_lat..n_eff].to_vec(),
     );
     if post_warmup_stereo_rms(&pre_l, &pre_r, w, n) <= 1.0e-12 {
         return Ok(cur_report);
@@ -301,10 +316,12 @@ mod tests {
         let slice = strip_dnam_bin_to_tier(&full_bin, tier).unwrap();
         let mut vm =
             SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(slice, tier, 48_000.0).unwrap();
-        let in32: Vec<f32> = in_l.iter().map(|&x| x as f32).collect();
+        let lat = vm.get_latency_samples();
+        let mut in32: Vec<f32> = in_l.iter().map(|&x| x as f32).collect();
+        in32.resize(in_l.len() + lat, 0.0);
         let (mut ol, mut or) = (vec![0.0_f32; in32.len()], vec![0.0_f32; in32.len()]);
         vm.process_block(&in32, &in32, &mut ol, &mut or).unwrap();
-        let sq: f64 = ol[w..]
+        let sq: f64 = ol[lat + w..]
             .iter()
             .zip(&tgt_l[w..])
             .map(|(&y, &t)| {
@@ -312,7 +329,7 @@ mod tests {
                 d * d
             })
             .sum();
-        sq / (in32.len().saturating_sub(w).max(1) as f64)
+        sq / (in_l.len().saturating_sub(w).max(1) as f64)
     }
 
     #[test]

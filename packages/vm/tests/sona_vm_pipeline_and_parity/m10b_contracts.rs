@@ -293,19 +293,16 @@ fn test_m10b_ro_pole_48k_zoh_sample_rate_invariance() {
     // Compare hp_lp_pole ZOH scaling across 44.1 / 48 / 96 kHz and Table 4 cold clamping.
     for &fs in &[44_100.0_f32, 48_000.0, 96_000.0] {
         let vm = SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin, Tier::Lite, fs).unwrap();
-        let rho_core = if (fs - 48_000.0).abs() < 1.0 {
-            1.0_f64
-        } else {
-            48_000.0_f64 / f64::from(fs)
-        };
+        let zoh = vm.slab().cold().zoh;
+        let rho_core = zoh.rho_core;
         let expected_pole = powf_f64(f64::from(ro_48k), rho_core) as f32;
         assert!(
             (vm.slab().lite.hp_lp_pole - expected_pole).abs() < 1.0e-5,
             "fs={fs} pole={} vs expected={expected_pole}",
             vm.slab().lite.hp_lp_pole
         );
-        // Physical decay exponent over 10 ms (= fs * 0.01 samples) matches across sample rates.
-        let n_10ms = 0.01_f64 * f64::from(fs);
+        // Physical decay exponent over 10 ms (= f_s_core * 0.01 samples) matches across sample rates.
+        let n_10ms = 0.01_f64 * zoh.f_s_core;
         let gain_10ms = f64::from(vm.slab().lite.hp_lp_pole).powf(n_10ms);
         let ref_10ms = f64::from(ro_48k).powf(480.0);
         assert!((gain_10ms - ref_10ms).abs() < 1.0e-3);
@@ -369,6 +366,75 @@ fn test_m10b_ro_pole_48k_zoh_sample_rate_invariance() {
         SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin_max, Tier::Lite, 96_000.0).unwrap();
     assert_eq!(vm_max.slab().cold().ro_pole_48k, MAX_PARALRU_R_F32);
     assert!(vm_max.slab().lite.hp_lp_pole <= MAX_PARALRU_R_F32);
+}
+
+#[test]
+fn test_m10b_ro_pole_48k_live_vs_master_cutoff_parity() {
+    use dnam_vm::RenderMode;
+
+    let mut a0 = DnamBinBuildInput::default_arena0_lite();
+    a0.linear_readout_lite.direct_s2_hp_gain = le_f32([1.0, 1.0]);
+    a0.control_bus_lite.tank_dry_mix_fp16 = fp16_val(1.0);
+    let bin = encode_lite_fixture(&a0, DNBN_FLAG_STEREO_OUT, 0.85_f32, &[], None);
+    let view = DnamBinView::parse(&bin).unwrap();
+
+    let n = 512_usize;
+    let sr = 48_000.0_f64;
+    let in_l: Vec<f32> = (0..n)
+        .map(|t| 0.5 * (core::f64::consts::TAU * 4_000.0 * (t as f64) / sr).sin() as f32)
+        .collect();
+    let in_r = in_l.clone();
+
+    let mut vm_live =
+        SonaVm::<DefaultMathBackend>::from_view_owned(&view, Tier::Lite, sr as f32, false).unwrap();
+    let mut vm_master =
+        SonaVm::<DefaultMathBackend>::from_view_owned(&view, Tier::Lite, sr as f32, true).unwrap();
+    let mut vm_switched =
+        SonaVm::<DefaultMathBackend>::from_view_owned(&view, Tier::Lite, sr as f32, false).unwrap();
+    vm_switched.set_render_mode(RenderMode::Master).unwrap();
+    assert_eq!(
+        vm_switched.slab().lite.hp_lp_pole.to_bits(),
+        vm_master.slab().lite.hp_lp_pole.to_bits()
+    );
+    assert!(
+        (vm_live.slab().lite.hp_lp_pole - 0.85_f32.sqrt()).abs() < 1.0e-5,
+        "Live pole={}",
+        vm_live.slab().lite.hp_lp_pole
+    );
+    assert!(
+        (vm_master.slab().lite.hp_lp_pole - 0.85_f32.powf(0.25)).abs() < 1.0e-5,
+        "Master pole={}",
+        vm_master.slab().lite.hp_lp_pole
+    );
+
+    let lat_l = vm_live.get_latency_samples();
+    let lat_m = vm_master.get_latency_samples();
+    let mut pad_in_l = in_l.clone();
+    pad_in_l.resize(n + lat_m, 0.0);
+    let mut pad_in_r = in_r.clone();
+    pad_in_r.resize(n + lat_m, 0.0);
+
+    let (mut out_ll, mut out_lr) = (vec![0.0_f32; n + lat_m], vec![0.0_f32; n + lat_m]);
+    let (mut out_ml, mut out_mr) = (vec![0.0_f32; n + lat_m], vec![0.0_f32; n + lat_m]);
+    vm_live
+        .process_block(&pad_in_l, &pad_in_r, &mut out_ll, &mut out_lr)
+        .unwrap();
+    vm_master
+        .process_block(&pad_in_l, &pad_in_r, &mut out_ml, &mut out_mr)
+        .unwrap();
+
+    let (mut sig_sq, mut err_sq) = (0.0_f64, 0.0_f64);
+    for t in 128..n {
+        let vl = f64::from(out_ll[lat_l + t]);
+        let vm = f64::from(out_ml[lat_m + t]);
+        sig_sq += vm * vm;
+        err_sq += (vl - vm).powi(2);
+    }
+    let diff_db = 10.0 * (err_sq / sig_sq.max(1.0e-18)).max(1.0e-16).log10();
+    assert!(
+        diff_db < -40.0,
+        "Live vs Master ro_pole_48k=0.85 @ 4kHz must not have 1-octave shift: diff_db={diff_db}"
+    );
 }
 
 /// verify[dsp.router.mid-side-input]

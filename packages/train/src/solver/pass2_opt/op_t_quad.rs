@@ -282,12 +282,12 @@ pub(crate) fn eval_op_t_quad_with_cb(
         if let Some(ref mut gxr) = adj_s.grad_x_r {
             gxr[t] += gx_r;
         }
-        let d_vr_tot = if let Some(cb) = d_v_read_cb {
-            core::array::from_fn(|k| d_vr_end[k] + cb[t][k])
+        let d_vr_cb = if let Some(cb) = d_v_read_cb {
+            cb[t]
         } else {
-            d_vr_end
+            [0.0; 4]
         };
-        rev.reverse_top_of_frame_read(&fwd, t, d_vr_tot, d_rwin_freeze);
+        rev.reverse_top_of_frame_read(&fwd, t, [d_vr_end, d_vr_cb], d_rwin_freeze);
     }
     let grads = rev.finalize(&fwd);
     (out_l, out_r, grads)
@@ -386,6 +386,7 @@ mod tests {
             window_depth: 0.40,
             scat_psi: 0.32,
             ext_f32: false,
+            ..Default::default()
         };
 
         for &sr in &[48_000.0_f64, 96_000.0_f64] {
@@ -521,5 +522,104 @@ mod tests {
             None,
         );
         assert!(dl.iter().chain(&dr).all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn test_op_t_coupled_44_1khz_sub_45_7_host_clamp_and_fd_parity() {
+        let sr = 44_100.0_f64;
+        let scale = sr / 48_000.0;
+        let tq = TransportQuadF64 {
+            delay_samples: [44.5, 48.25, 53.75, 59.5],
+            g_loop: 0.45,
+            damp_pole: 0.30,
+            scat_psi: 0.32,
+            allpass_g: [0.25, -0.20, 0.30, -0.18],
+            allpass_delays: [3, 5, 7, 11],
+            input_gains: [0.50, -0.35, 0.25, 0.20],
+            wet_tap_l: [0.45, 0.15, -0.30, 0.10],
+            wet_tap_r: [0.10, -0.40, 0.20, 0.30],
+            ..Default::default()
+        };
+        let n = 160_usize;
+        let dc_5hz = f64::from(dnam_vm::math::DC_BLOCKER_5HZ_48K_F32);
+        let p = OpTResolvedParams::from_quad_with_os(&tq, sr, n, dc_5hz, 0x1, [7.0, 0.0, 0.0, 0.0]);
+        assert!(
+            (p.d_eff[0] - 44.5 * scale).abs() < 1.0e-12,
+            "44.1 kHz host delay must clamp to tau_min=5.0, got {}",
+            p.d_eff[0]
+        );
+        assert!(
+            p.d_open[0],
+            "44.5 in (42.0, 48_000) and > 5.0 must stay open"
+        );
+
+        let mut tq_edge = tq;
+        tq_edge.delay_samples[0] = 42.0;
+        let p_edge = OpTResolvedParams::from_quad_with_os(
+            &tq_edge,
+            sr,
+            n,
+            dc_5hz,
+            0x1,
+            [7.0, 0.0, 0.0, 0.0],
+        );
+        assert!((p_edge.d_eff[0] - 42.0 * scale).abs() < 1.0e-12);
+        assert!(!p_edge.d_open[0]);
+
+        let in_l: Vec<f64> = (0..n).map(|t| 0.40 * ((t as f64) * 0.11).sin()).collect();
+        let in_r: Vec<f64> = (0..n).map(|t| -0.35 * ((t as f64) * 0.17).cos()).collect();
+        let d_out_l: Vec<f64> = (0..n).map(|t| ((t as f64) * 0.23).cos()).collect();
+        let d_out_r: Vec<f64> = (0..n).map(|t| ((t as f64) * 0.19).sin()).collect();
+
+        // Coupled-quad path with `need_dual = true` (`cb_tap_mask = 0x1`, `d_os_tap[0] = 7.0`).
+        let mut fwd = OpTQuadStepState::new(p, n, true);
+        let mut cb_v = Vec::with_capacity(n);
+        let (mut yl, mut yr) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        for t in 0..n {
+            let top = fwd.step_top_of_frame_read();
+            cb_v.push(top.cb_v_read);
+            let (l, r) = fwd.step_end_of_frame_write(&top, in_l[t], in_r[t]);
+            yl.push(l);
+            yr.push(r);
+        }
+        let cb_w = [0.35_f64, -0.22, 0.18, 0.12];
+        let mut rev = OpTQuadReverseState::new(n);
+        for t in (0..n).rev() {
+            let (d_vr_end, d_rwf, _, _) =
+                rev.reverse_end_of_frame_write(&fwd, t, in_l[t], in_r[t], d_out_l[t], d_out_r[t]);
+            let d_vr_cb = core::array::from_fn(|k| cb_w[k] * d_out_l[t]);
+            rev.reverse_top_of_frame_read(&fwd, t, [d_vr_end, d_vr_cb], d_rwf);
+        }
+        let grads = rev.finalize(&fwd);
+        let eval_cb_obj = |cand: &TransportQuadF64| -> f64 {
+            let pc = OpTResolvedParams::from_quad_with_os(
+                cand,
+                sr,
+                n,
+                dc_5hz,
+                0x1,
+                [7.0, 0.0, 0.0, 0.0],
+            );
+            let mut st = OpTQuadStepState::new(pc, n, false);
+            let mut acc = 0.0;
+            for t in 0..n {
+                let top = st.step_top_of_frame_read();
+                let (l, r) = st.step_end_of_frame_write(&top, in_l[t], in_r[t]);
+                let cb_dot: f64 = (0..4).map(|k| cb_w[k] * top.cb_v_read[k]).sum();
+                acc += (l + cb_dot) * d_out_l[t] + r * d_out_r[t];
+            }
+            acc
+        };
+        let eps = 1.0e-6_f64;
+        let (mut tp, mut tm) = (tq, tq);
+        tp.delay_samples[0] += eps;
+        tm.delay_samples[0] -= eps;
+        let fd = (eval_cb_obj(&tp) - eval_cb_obj(&tm)) / (2.0 * eps);
+        assert_fd(
+            "44.1 kHz delay_samples[0] < 45.714",
+            grads.d_delay_samples[0],
+            fd,
+        );
+        assert!(grads.d_delay_samples[0].abs() > 1.0e-4);
     }
 }

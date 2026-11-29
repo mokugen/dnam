@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 #![allow(dead_code)]
-//! Shared Layer 1 `SONA` (`v3.0`) container and `.dnam-bin` fixture builders for engine tests and benches.
+//! Shared Layer 1 `SONA` (`v4.0`) container and `.dnam-bin` fixture builders for engine tests and benches.
 
 use std::collections::BTreeMap;
 
@@ -14,16 +14,15 @@ use dnam_engine::schema::{
     ControlCalibration, ControlCalibrationRole, ControlKind, ControlSchemaDef, ControlUiHints,
     DnamJsonHeader, PresetDef, TempoSubdivision,
 };
-use dnam_kernels::{TANK_MAX_SIGMA_SAT_FP16, f32_to_fp16, pack_wf_mix_and_rect_sign_fp16};
+use dnam_kernels::{TANK_MAX_SIGMA_SAT_FP16, f32_to_fp16};
 use dnam_vm::bin::{
     ARENA_TIER_BYTES, Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire,
     Arena3UltraDeltaWire, CONVOLVER_KAUTZ_BLOCKS_PER_TIER, CextDispatchWire, DNBN_FLAG_AUTO_UNITY,
     DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT, DNBN_FLAG_WET_POLARITY_INV, DNBN_VERSION_MAJOR,
-    DnamBinBuildInput, DnamBinHeaderWire, KautzSoaBlockWire, PIPE_CANONICAL_V3_SONA,
-    SONA_CELL_MAGIC, SONA_META_CORE_MODS_PRESENT, SONA_META_OS_EXT_PRESENT, SONA_META_OS2X,
-    SONA_META_SENSORY_QUAD, SONA_META_TIER_OS_EXPLICIT, SONA_META_TRANSPORT_LFO,
-    SONA_META_TRANSPORT_TAP_GAINS, SonaCrossbarBlockWire, SonaInterBlockTilePairWire,
-    TempoSyncEntryWire, TransportQuadWire, encode_dnam_bin,
+    DnamBinBuildInput, DnamBinHeaderWire, KautzSoaBlockWire, PIPE_CANONICAL_V4_SONA,
+    SONA_CELL_MAGIC, SONA_META_OS_EXT_PRESENT, SONA_META_OS2X, SONA_META_SENSORY_QUAD,
+    SONA_META_TRANSPORT_LFO, SONA_META_TRANSPORT_TAP_GAINS, SonaCrossbarBlockWire,
+    SonaInterBlockTilePairWire, TempoSyncEntryWire, TransportQuadWire, encode_dnam_bin,
 };
 use dnam_vm::control::Cp1ContributorSlot;
 use zerocopy::byteorder::little_endian::{F32, U16, U32};
@@ -117,7 +116,7 @@ pub fn build_sona_header() -> DnamJsonHeader {
     let preset = PresetDef {
         id: "tight_lead".to_string(),
         name: "Tight Lead".to_string(),
-        description: Some("SONA v3.0 test preset".to_string()),
+        description: Some("SONA v4.0 test preset".to_string()),
         controls: preset_ctrls,
         user_metadata: BTreeMap::new(),
     };
@@ -141,12 +140,14 @@ fn fill_core_quad(quad: &mut dnam_vm::bin::CoreQuadWire, g: usize, linear_s2: bo
         quad.lru_kappa_fp16[l] = U16::new(f32_to_fp16(if linear_s2 { 0.0 } else { 0.35 }));
         quad.adaa_drive_fp16[l] = U16::new(f32_to_fp16(if linear_s2 { 0.0 } else { 0.65 }));
         quad.lru_bias_drive_fp16[l] = U16::new(f32_to_fp16(if linear_s2 { 0.0 } else { 0.04 }));
-        quad.tone_lp_fp16[l] = U16::new(f32_to_fp16(0.20));
-        quad.tone_bp_fp16[l] = U16::new(f32_to_fp16(0.10));
-        quad.tone_dir_fp16[l] = U16::new(f32_to_fp16(0.70));
-        quad.sag_depth_fp16[l] = U16::new(f32_to_fp16(if linear_s2 { 0.0 } else { 0.20 }));
+        quad.c_lp_fp16[l] = U16::new(f32_to_fp16(0.20));
+        quad.c_bp_fp16[l] = U16::new(f32_to_fp16(0.10));
+        quad.c_u_fp16[l] = U16::new(f32_to_fp16(0.70));
+        quad.g0_fp16[l] = U16::new(f32_to_fp16(1.0));
+        quad.g_inf_fp16[l] = U16::new(f32_to_fp16(1.0));
+        quad.out_gain_fp16[l] = U16::new(f32_to_fp16(1.0));
         let wf = if linear_s2 { 0.0 } else { 0.08 };
-        quad.wavefolder_mix_fp16[l] = U16::new(pack_wf_mix_and_rect_sign_fp16(wf, 1.0));
+        quad.wavefolder_mix_fp16[l] = U16::new(f32_to_fp16(wf));
         let in_w = if l == 0 {
             0.70 + 0.02 * (g as f32)
         } else {
@@ -178,7 +179,7 @@ fn fill_kautz_block(blk: &mut KautzSoaBlockWire, blk_global: usize) {
     for lane in 0..4 {
         let ch = blk_global * 4 + lane;
         blk.r_low[lane] = F32::new(0.90 + 0.004 * (lane as f32));
-        blk.dr[lane] = F32::new(0.02);
+        blk.onset_delay_samp[lane] = U16::new(2);
         blk.theta[lane] = F32::new(0.10 + 0.05 * ((ch % 8) as f32));
         blk.b_gamma[lane] = F32::new(0.35 + 0.005 * (ch as f32));
         blk.c_re_l[lane] = F32::new(0.15);
@@ -249,11 +250,8 @@ fn populate_inline_control_bus(
 ) {
     let cb = &mut a0.control_bus_lite;
     cb.lfo_dphi_train = [F32::new(0.002), F32::new(0.005)];
-    cb.sigma_drift = F32::new(0.05);
-    cb.rho_drift_train = F32::new(0.999);
     cb.lfo_skew_fp16 = [U16::new(f32_to_fp16(0.25)), U16::new(f32_to_fp16(-0.25))];
     cb.tank_dry_mix_fp16 = U16::new(f32_to_fp16(0.90));
-    cb.ou_to_z_stage_fp16 = [f32_to_fp16(0.05); 4].map(U16::new);
     cb.trust_radius_mh = F32::new(2.5);
     cb.rho_head_and_ctrl_tail[0] = F32::new(2.5);
     for i in 24..32 {
@@ -261,7 +259,7 @@ fn populate_inline_control_bus(
     }
 
     for r in 0..4 {
-        for c in 0..8 {
+        for c in 0..4 {
             cb.u_int_base[r][c] = F32::new(0.05);
         }
     }
@@ -276,11 +274,9 @@ fn populate_inline_control_bus(
             a3.control_bus_ultra_delta.w_ctrl_ultra[r][c] = F32::new(0.18);
         }
     }
-    for b in 0..3 {
-        for r in 0..4 {
-            for c in 0..8 {
-                a3.control_bus_ultra_delta.u_int_ultra[b][r][c] = F32::new(0.15);
-            }
+    for r in 0..4 {
+        for c in 0..4 {
+            a3.control_bus_ultra_delta.u_int_ultra[r][c] = F32::new(0.15);
         }
     }
     for i in 0..160 {
@@ -288,8 +284,6 @@ fn populate_inline_control_bus(
         a3.control_bus_ultra_delta.stage_latent_ctrl_ultra_fp16[i] =
             U16::new(f32_to_fp16(if linear_s2 { 0.0 } else { sign }));
     }
-    a3.control_bus_ultra_delta.stage_latent_ctrl_ultra_fp16[160..164]
-        .copy_from_slice(&[f32_to_fp16(0.42); 4].map(U16::new));
 
     if !populate_cp1_inline || controls.is_empty() {
         return;
@@ -297,8 +291,8 @@ fn populate_inline_control_bus(
     let dir_count = controls.len().min(3);
     cb.cp1_dir.cp1_dir_count = U16::new(dir_count as u16);
     if let (Ok(base_f32), Ok(ultra_f32)) = (
-        <[F32]>::mut_from_bytes(&mut cb.cp1_base),
-        <[F32]>::mut_from_bytes(&mut a3.control_bus_ultra_delta.cp1_ultra),
+        <[F32]>::mut_from_bytes(&mut cb.gra_lite),
+        <[F32]>::mut_from_bytes(&mut a3.control_bus_ultra_delta.gra_ultra_delta),
     ) {
         let mut b_cur = 0usize;
         let mut u_cur = 0usize;
@@ -340,13 +334,10 @@ pub fn build_sona_wires(
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
     let tier_mask = (1_u16 << (max_tier as usize + 1)) - 1;
     let meta_flags = SONA_META_OS2X
-        | SONA_META_TIER_OS_EXPLICIT
         | SONA_META_OS_EXT_PRESENT
-        | SONA_META_CORE_MODS_PRESENT
         | SONA_META_TRANSPORT_TAP_GAINS
         | SONA_META_SENSORY_QUAD
-        | SONA_META_TRANSPORT_LFO
-        | 0b1110;
+        | SONA_META_TRANSPORT_LFO;
     a0.crossbar.sense_svf_g = [0.22; 4].map(F32::new);
     a0.crossbar.sense_lru_alpha_rel = [0.90; 4].map(F32::new);
     a0.crossbar.sense_lru_alpha_atk = [0.05; 4].map(F32::new);
@@ -360,7 +351,7 @@ pub fn build_sona_wires(
     a0.crossbar.sense_vca_w_fp16 = [f32_to_fp16(0.3); 4].map(U16::new);
     a0.crossbar.crossbar_op_gains_fp16 = [f32_to_fp16(0.15), f32_to_fp16(0.10)].map(U16::new);
     a0.crossbar.tier_gain_trim = [1.0, 0.99, 0.98, 0.97].map(F32::new);
-    a0.crossbar.pipeline_flags = U32::new(PIPE_CANONICAL_V3_SONA);
+    a0.crossbar.pipeline_flags = U32::new(PIPE_CANONICAL_V4_SONA);
     a0.crossbar.sona_meta_flags = U32::new(meta_flags);
     a0.crossbar.phasor_freq_hz = [0.6, 1.3, 0.25, 0.0].map(F32::new);
     a0.crossbar.phasor_init_phase_q32 = [0x1000_0000, 0x2000_0000, 0, 0].map(U32::new);
@@ -412,6 +403,10 @@ pub fn build_sona_wires(
     blk_global += 1;
     fill_transport_quad(&mut a1.transport_full, 1, mute_s4_taps);
     fill_ro_odd_words(&mut a1.linear_readout_full.w_ro_and_mods_fp16[..288], 24, 1);
+    a1.linear_readout_full.w_ro_and_mods_fp16[288] = U16::new(f32_to_fp16(0.15));
+    a1.linear_readout_full.w_ro_and_mods_fp16[289] = U16::new(f32_to_fp16(-0.12));
+    a1.linear_readout_full.w_ro_and_mods_fp16[292] = U16::new(f32_to_fp16(0.10));
+    a1.linear_readout_full.w_ro_and_mods_fp16[293] = U16::new(f32_to_fp16(0.08));
 
     let mut a2 = Arena2ProDeltaWire::new_zeroed();
     for (i, quad) in a2.core_quads.iter_mut().enumerate() {
@@ -431,6 +426,10 @@ pub fn build_sona_wires(
     }
     fill_transport_quad(&mut a2.transport_pro[0], 2, mute_s4_taps);
     fill_ro_odd_words(&mut a2.linear_readout_pro.w_ro_and_mods_fp16[..384], 32, 2);
+    a2.linear_readout_pro.w_ro_and_mods_fp16[384] = U16::new(f32_to_fp16(0.15));
+    a2.linear_readout_pro.w_ro_and_mods_fp16[385] = U16::new(f32_to_fp16(-0.12));
+    a2.linear_readout_pro.w_ro_and_mods_fp16[388] = U16::new(f32_to_fp16(0.10));
+    a2.linear_readout_pro.w_ro_and_mods_fp16[389] = U16::new(f32_to_fp16(0.08));
 
     let mut a3 = Arena3UltraDeltaWire::new_zeroed();
     for (i, quad) in a3.core_quads.iter_mut().enumerate() {
@@ -440,9 +439,6 @@ pub fn build_sona_wires(
         fill_tile(tile, linear_s2);
     }
     fill_crossbar_block(&mut a3.crossbar_ultra, 10, 4.0);
-    for k in 0..8 {
-        a3.stage_latent_core_mods_fp16[k * 128] = U16::new(f32_to_fp16(0.25));
-    }
     for t in 0..32 {
         a3.conv_fir_ultra.fir_l[t] = F32::new(0.012 * (((t + 3) % 5) as f32 - 2.0));
         a3.conv_fir_ultra.fir_r[t] = F32::new(0.012 * (((t + 4) % 5) as f32 - 2.0));
@@ -458,6 +454,10 @@ pub fn build_sona_wires(
         40,
         3,
     );
+    a3.linear_readout_ultra.w_ro_and_mods_fp16[480] = U16::new(f32_to_fp16(0.15));
+    a3.linear_readout_ultra.w_ro_and_mods_fp16[481] = U16::new(f32_to_fp16(-0.12));
+    a3.linear_readout_ultra.w_ro_and_mods_fp16[484] = U16::new(f32_to_fp16(0.10));
+    a3.linear_readout_ultra.w_ro_and_mods_fp16[485] = U16::new(f32_to_fp16(0.08));
 
     populate_inline_control_bus(&mut a0, &mut a3, controls, populate_cp1_inline, linear_s2);
     (a0, a1, a2, a3)
@@ -590,7 +590,7 @@ pub fn build_sona_container_from_header_options(
     max_tier: Tier,
     linear_s2: bool,
     mute_s4_taps: bool,
-    include_cext: bool,
+    _include_cext: bool,
     cp1_overflow: &[Cp1ContributorSlot],
 ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let (a0, a1, a2, a3) = build_sona_wires(
@@ -601,12 +601,11 @@ pub fn build_sona_container_from_header_options(
         cp1_overflow.is_empty(),
     );
     let full_arena = assemble_arena_bytes(&a0, &a1, &a2, &a3);
-    let cext = include_cext.then(build_cext_dispatch);
     let dbin = build_dnam_bin_from_header_wires(
         header,
         max_tier,
         (&a0, Some(&a1), Some(&a2), Some(&a3)),
-        cext.as_ref(),
+        None,
         cp1_overflow,
     );
     let container = build_dnam_container_from_dnam_bin(header, &dbin).expect("valid hybrid .dnam");
@@ -624,7 +623,7 @@ pub fn build_sona_extended_container(linear_s2: bool, mute_s4_taps: bool) -> Vec
         Tier::Ultra,
         linear_s2,
         mute_s4_taps,
-        true,
+        false,
         &[],
     )
     .2
@@ -632,8 +631,14 @@ pub fn build_sona_extended_container(linear_s2: bool, mute_s4_taps: bool) -> Vec
 
 pub fn build_populated_sona_container() -> (DnamJsonHeader, Vec<u8>, Vec<u8>) {
     let mut header = build_sona_header();
-    let (arena, _dbin, container) =
-        build_sona_container_from_header_options(&mut header, Tier::Ultra, false, false, true, &[]);
+    let (arena, _dbin, container) = build_sona_container_from_header_options(
+        &mut header,
+        Tier::Ultra,
+        false,
+        false,
+        false,
+        &[],
+    );
     (header, arena, container)
 }
 
@@ -698,9 +703,9 @@ pub fn build_creator_dau1_container_from_dnam_bin(
     with_dmu1_presets: bool,
 ) -> (Vec<u8>, Vec<[u8; 32]>, [u8; 64]) {
     use dnam_engine::container::{
-        DEFAULT_DMU1_TRAILER_CAPACITY, V3_HEADER_OFFSET, V3_PREAMBLE_SIZE, V3ContainerBuildSpec,
-        build_dmu1_mutable_frame, build_v3_dnam_container_with_dbin,
-        validate_v3_dnam_layout_with_max_profile,
+        DEFAULT_DMU1_TRAILER_CAPACITY, V4_HEADER_OFFSET, V4_PREAMBLE_SIZE, V4ContainerBuildSpec,
+        build_dmu1_mutable_frame, build_v4_dnam_container_with_dbin,
+        validate_v4_dnam_layout_with_max_profile,
     };
     use dnam_engine::provenance::{
         Dau1Envelope, RustCryptoProvider, build_creator_manifest_v1,
@@ -756,7 +761,7 @@ pub fn build_creator_dau1_container_from_dnam_bin(
         marketplace_signature: None,
     };
     let dummy_auth = dummy_dau.to_bytes().expect("dummy dau");
-    let mut out = build_v3_dnam_container_with_dbin(&V3ContainerBuildSpec {
+    let mut out = build_v4_dnam_container_with_dbin(&V4ContainerBuildSpec {
         protection_profile: 0,
         header_bytes: &hdr_bytes,
         shared_bytes: &[],
@@ -768,10 +773,10 @@ pub fn build_creator_dau1_container_from_dnam_bin(
     })
     .expect("build creator dau1 container");
 
-    let layout = validate_v3_dnam_layout_with_max_profile(&out, 1).expect("valid dau1 layout");
+    let layout = validate_v4_dnam_layout_with_max_profile(&out, 1).expect("valid dau1 layout");
     let shared_master = build_plaintext_shared_v1_with_dbin(
-        &out[..V3_PREAMBLE_SIZE],
-        &out[V3_PREAMBLE_SIZE..V3_HEADER_OFFSET],
+        &out[..V4_PREAMBLE_SIZE],
+        &out[V4_PREAMBLE_SIZE..V4_HEADER_OFFSET],
         &[],
         &out[layout.dbin_extent.0..layout.dbin_extent.0 + layout.dbin_extent.1],
     );

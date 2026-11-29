@@ -167,7 +167,8 @@ mod tests {
         model.active_kautz_pairs = 1;
         model.kautz[0] = KautzPairF64 {
             r_low: r,
-            dr: 0.0,
+            onset_delay_samp: 16,
+            c_cross: 0.0,
             theta: th,
             b_gamma: bg,
             c_re_l: 0.28,

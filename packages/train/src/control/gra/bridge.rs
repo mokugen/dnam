@@ -2,7 +2,10 @@
 //! targets without modifying `v3` `hoist_stage_targets_onto_model`, plus clamp-accurate reverse
 //! pullback (`ref[dsp.ctrl.gra.rational-and-entmax]`).
 
-use dnam_kernels::{MAX_OUT_GAIN, MAX_PARALRU_DUHEM_GAMMA_F32, MIN_TPT_G, TANK_MAX_G_LIN_F32};
+use dnam_kernels::{
+    MAX_OUT_GAIN, MAX_PARALRU_DUHEM_GAMMA_F32, MIN_TPT_G, SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL,
+    TANK_MAX_G_LIN_F32,
+};
 
 use crate::solver::model::{CoreQuadF64, TransportQuadF64};
 
@@ -30,7 +33,7 @@ impl GraCoreOpTBridge {
         let g_scale = 2.0_f64.powf(g_oct);
         let k_delta = gra.stage_targets[1].clamp(-0.8, 1.5);
         for (q, cq) in out_core.iter_mut().enumerate() {
-            let block_idx = dnam_vm::SONA_CORE_QUAD_BLOCK_AND_LOCAL[q].0;
+            let block_idx = SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL[q].0;
             let adaa_oct = gra.stage_targets[2 + block_idx].clamp(-1.5, 1.5);
             let adaa_scale = 2.0_f64.powf(adaa_oct);
             let lru_bias_d = gra.stage_targets[6 + block_idx].clamp(-2.0, 2.0);
@@ -104,7 +107,7 @@ impl GraCoreOpTBridge {
         let k_delta_open = gra.stage_targets[1] > -0.8 && gra.stage_targets[1] < 1.5;
 
         for (q, (bc, dc)) in base_core.iter().zip(d_core).enumerate() {
-            let block_idx = dnam_vm::SONA_CORE_QUAD_BLOCK_AND_LOCAL[q].0;
+            let block_idx = SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL[q].0;
             let adaa_oct = gra.stage_targets[2 + block_idx].clamp(-1.5, 1.5);
             let adaa_scale = 2.0_f64.powf(adaa_oct);
             let adaa_open =
@@ -289,6 +292,7 @@ mod tests {
             lfo_phase_off_q16: [0; 4],
             ramp_phase_off_q16: [0; 4],
             ext_f32: false,
+            ..TransportQuadF64::default()
         }
     }
 
@@ -564,6 +568,7 @@ mod tests {
             lfo_phase_off_q16: [0; 4],
             ramp_phase_off_q16: [0; 4],
             ext_f32: false,
+            ..TransportQuadF64::default()
         }; 4];
         let d_core_zero = [CoreQuadF64 {
             svf_g: [0.0; 4],

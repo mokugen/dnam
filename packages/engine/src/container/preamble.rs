@@ -12,7 +12,7 @@ use crate::types::Tier;
 
 use super::wire::{
     CP1_MAGIC, ContainerWireError, DMU1_HEADER_SIZE, DMUE_FOOTER_SIZE, DnamPreambleWire,
-    V3_HEADER_OFFSET, V3_PREAMBLE_SIZE, parse_dcrc_record_rt, validate_v3_directory_extents_rt,
+    V4_HEADER_OFFSET, V4_PREAMBLE_SIZE, parse_dcrc_record_rt, validate_v4_directory_extents_rt,
 };
 use super::{
     CONTAINER_VERSION_MAJOR, CONTAINER_VERSION_MINOR, DNAM_MAGIC, FLAG_ENCRYPTED_ARENA,
@@ -21,7 +21,7 @@ use super::{
 };
 
 /// Minimum byte length of a valid `v3.0` `.dnam` container (`192 + 18 + 16 = 226 B`).
-const MIN_V3_CONTAINER_BYTES: usize = V3_HEADER_OFFSET + DMU1_HEADER_SIZE + 2 + DMUE_FOOTER_SIZE;
+const MIN_V4_CONTAINER_BYTES: usize = V4_HEADER_OFFSET + DMU1_HEADER_SIZE + 2 + DMUE_FOOTER_SIZE;
 
 /// Logical preamble descriptor (`#[repr(C, align(64))]`) summarizing a validated
 /// `v3.0` (`"sona"`) `.dnam` container without heap allocation (`2` cache lines = `128 B`).
@@ -115,7 +115,7 @@ impl DnamPreamble {
     pub(crate) fn from_bytes_rt(bytes: &[u8]) -> Result<Self, ContainerWireError> {
         let Ok((pw, _)) = DnamPreambleWire::read_from_prefix(bytes) else {
             return Err(ContainerWireError::BufferTooSmall {
-                expected: V3_PREAMBLE_SIZE,
+                expected: V4_PREAMBLE_SIZE,
                 actual: bytes.len(),
             });
         };
@@ -131,9 +131,9 @@ impl DnamPreamble {
                 minor: version_minor,
             });
         }
-        if bytes.len() < MIN_V3_CONTAINER_BYTES {
+        if bytes.len() < MIN_V4_CONTAINER_BYTES {
             return Err(ContainerWireError::BufferTooSmall {
-                expected: MIN_V3_CONTAINER_BYTES,
+                expected: MIN_V4_CONTAINER_BYTES,
                 actual: bytes.len(),
             });
         }
@@ -152,10 +152,10 @@ impl DnamPreamble {
             || sample_rate_train_hz != 48_000
             || pw.reserved_pad.iter().any(|&b| b != 0)
         {
-            return Err(ContainerWireError::SchemaStatic("invalid v3 preamble"));
+            return Err(ContainerWireError::SchemaStatic("invalid v4 preamble"));
         }
 
-        let dir = validate_v3_directory_extents_rt(bytes, maximum)?;
+        let dir = validate_v4_directory_extents_rt(bytes, maximum)?;
         let retained_tier = dir.retained_tier;
         let tier_start = dir.tier_start;
         let retained_end = dir.tier_ends[retained_tier as usize];
@@ -410,16 +410,16 @@ mod tests {
         let mut p = DnamPreamble::from_bytes(&container).unwrap();
         assert_eq!(size_of::<DnamPreamble>(), 128);
         assert_eq!(align_of::<DnamPreamble>(), 64);
-        assert_eq!(p.version_major, 3);
+        assert_eq!(p.version_major, 4);
         assert_eq!(p.version_minor, 0);
         assert_eq!(p.highest_tier(), Tier::Ultra);
         assert_eq!(p.dbin_offset, 0);
         assert_eq!(p.dbin_prefix_bytes, 0);
         assert_eq!(p.crc_dbin_prefix, 0);
-        assert_eq!(p.arena_lite_end_cl, 72);
-        assert_eq!(p.arena_full_end_cl, 124);
-        assert_eq!(p.arena_pro_end_cl, 248);
-        assert_eq!(p.arena_ultra_end_cl, 480);
+        assert_eq!(p.arena_lite_end_cl, 85);
+        assert_eq!(p.arena_full_end_cl, 139);
+        assert_eq!(p.arena_pro_end_cl, 269);
+        assert_eq!(p.arena_ultra_end_cl, 476);
         assert_eq!(p.to_bytes()[0..4], DNAM_MAGIC);
 
         // Non-zero crc_dbin_prefix when dbin_prefix_bytes == 0 must fail closed.
@@ -439,10 +439,10 @@ mod tests {
         assert_eq!(p.crc32c_for_tier(Tier::Full), 22);
         assert_eq!(p.crc32c_for_tier(Tier::Pro), 33);
         assert_eq!(p.crc32c_for_tier(Tier::Ultra), 44);
-        assert_eq!(p.arena_end_for_tier(Tier::Lite), 72 * 64);
-        assert_eq!(p.arena_end_for_tier(Tier::Full), 124 * 64);
-        assert_eq!(p.arena_end_for_tier(Tier::Pro), 248 * 64);
-        assert_eq!(p.arena_end_for_tier(Tier::Ultra), 480 * 64);
+        assert_eq!(p.arena_end_for_tier(Tier::Lite), 85 * 64);
+        assert_eq!(p.arena_end_for_tier(Tier::Full), 139 * 64);
+        assert_eq!(p.arena_end_for_tier(Tier::Pro), 269 * 64);
+        assert_eq!(p.arena_end_for_tier(Tier::Ultra), 476 * 64);
 
         // Scan CP1 shared controls until sentinel or CP1 magic
         let mut shared_buf = vec![0u8; 64];

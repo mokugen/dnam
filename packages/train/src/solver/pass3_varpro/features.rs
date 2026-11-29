@@ -4,6 +4,8 @@
 
 mod helpers;
 
+use dnam_kernels::CORE_OS_LIVE_LATENCY_1X;
+
 use crate::control::stability::MAX_RO_POLE_48K_F64;
 use crate::error::TrainError;
 use crate::runner::TrainRunner;
@@ -13,10 +15,10 @@ use super::super::model::cascade::{
     upsample_stereo_2x_f64,
 };
 use super::super::model::{NUM_FIR_TAPS_ULTRA, SonaModelF64};
-use super::super::pass2_opt::crossbar::{eval_crossbar_forward, eval_crossbar_forward_os2x};
+use super::super::pass2_opt::crossbar::eval_crossbar_forward_at_rate;
 use super::super::pass2_opt::op_t_quad::has_wet_op_t_output;
 use super::super::pass2_opt::sensory::eval_sensory_quad_and_adjoint;
-use super::super::pass2_opt::{eval_kautz_modal_channel_and_adjoint, eval_op_n_pre_and_adjoint};
+use super::super::pass2_opt::{eval_kautz_bank_stereo_v4_and_adjoint, eval_op_n_pre_and_adjoint};
 
 pub(super) use helpers::{
     apply_op_t_series_channel_bank, eval_highpass_pole, unpack_weights_into_prefix,
@@ -112,13 +114,6 @@ fn subtract_modal_contributions_per_tier(
         );
     }
 
-    let mut on_l = vec![0.0_f64; n];
-    let mut on_r = vec![0.0_f64; n];
-    if n > 16 {
-        on_l[16..n].copy_from_slice(&pre_conv_l[..(n - 16)]);
-        on_r[16..n].copy_from_slice(&pre_conv_r[..(n - 16)]);
-    }
-
     let mut raw_l = [
         vec![0.0_f64; n],
         vec![0.0_f64; n],
@@ -141,17 +136,11 @@ fn subtract_modal_contributions_per_tier(
             hi_r[0].copy_from_slice(&lo_r[ti - 1]);
         }
         if cur_cap > prev_cap {
-            let (dl, _) = eval_kautz_modal_channel_and_adjoint(
-                &on_l,
+            let (dl, dr, _) = eval_kautz_bank_stereo_v4_and_adjoint(
+                &pre_conv_l[..n],
+                &pre_conv_r[..n],
                 &model.kautz[prev_cap..cur_cap],
-                false,
-                None,
-                None,
-            );
-            let (dr, _) = eval_kautz_modal_channel_and_adjoint(
-                &on_r,
-                &model.kautz[prev_cap..cur_cap],
-                true,
+                model.sample_rate_hz,
                 None,
                 None,
             );
@@ -240,8 +229,8 @@ pub(super) fn build_pre_conv_bus(
     }
     if is_2x {
         (
-            downsample_lane_2x_f64(&pre_l, model.os_dec_c_prev1, model.os_dec_c0),
-            downsample_lane_2x_f64(&pre_r, model.os_dec_c_prev1, model.os_dec_c0),
+            downsample_lane_2x_f64(&pre_l),
+            downsample_lane_2x_f64(&pre_r),
         )
     } else {
         (pre_l, pre_r)
@@ -268,7 +257,6 @@ fn extract_channel_tier_matrix(model: &SonaModelF64, spec: &ExtractMatrixSpec<'_
     let total_dim = spec.tier_dims[spec.max_tier_idx];
     let active_opt = (spec.max_tier_idx + 1).clamp(1, 4);
     let op_t = is_op_t_active_up_to(model, active_opt);
-    let (dec_p1, dec_c0) = (model.os_dec_c_prev1, model.os_dec_c0);
     let mut feats_post = vec![0.0_f32; total_dim * m];
 
     let write_col = |feats: &mut [f32], col_idx: usize, full_col: &[f64]| {
@@ -324,7 +312,7 @@ fn extract_channel_tier_matrix(model: &SonaModelF64, spec: &ExtractMatrixSpec<'_
                             )
                         })
                         .collect();
-                    downsample_lane_2x_f64(&s2x, dec_p1, dec_c0)
+                    downsample_lane_2x_f64(&s2x)
                 } else {
                     (0..n)
                         .map(|t| {
@@ -434,7 +422,7 @@ fn build_tier_opt_feats_post(
         return [None, None, None];
     }
     core::array::from_fn(|ti| {
-        if (ti == 0 && model.oversample_upper_tiers_2x) || !has_higher_tier_wet_op_t(model, ti) {
+        if !has_higher_tier_wet_op_t(model, ti) {
             None
         } else {
             Some(extract_stereo_tier_matrices(model, base, ti))
@@ -528,7 +516,23 @@ pub(super) fn build_pass3_feature_sets(
         snap_pc_fp16(model.pre_conv_hp_gain[1]),
     ];
 
-    let (u_sense_l, u_sense_r, ux_l, ux_r) = eval_pass3_frontend_1x(model, &in_l[..n], &in_r[..n]);
+    let os_lat = CORE_OS_LIVE_LATENCY_1X;
+    let n_eff = n + os_lat;
+    let w_eff = w + os_lat;
+    let mut in_pad_l = Vec::with_capacity(n_eff);
+    in_pad_l.extend_from_slice(&in_l[..n]);
+    in_pad_l.resize(n_eff, 0.0);
+    let mut in_pad_r = Vec::with_capacity(n_eff);
+    in_pad_r.extend_from_slice(&in_r[..n]);
+    in_pad_r.resize(n_eff, 0.0);
+    let mut tgt_pad_l = Vec::with_capacity(n_eff);
+    tgt_pad_l.resize(os_lat, 0.0);
+    tgt_pad_l.extend_from_slice(&target_l[..n]);
+    let mut tgt_pad_r = Vec::with_capacity(n_eff);
+    tgt_pad_r.resize(os_lat, 0.0);
+    tgt_pad_r.extend_from_slice(&target_r[..n]);
+
+    let (_u_sense_l, _u_sense_r, ux_l, ux_r) = eval_pass3_frontend_1x(model, &in_pad_l, &in_pad_r);
 
     let lite_fir = active_taps.min(32);
     let full_fir = active_taps.saturating_sub(32).min(16);
@@ -540,211 +544,89 @@ pub(super) fn build_pass3_feature_sets(
     let d_ultra = d_pro + 8 * 3 + ultra_fir;
     let dims = [d_lite, d_full, d_pro, d_ultra];
 
-    let tgts_post_fn = |adj: &[f64]| adj[w..n].iter().map(|&v| v as f32).collect::<Vec<f32>>();
+    let tgts_post_fn = |adj: &[f64]| {
+        adj[w_eff..n_eff]
+            .iter()
+            .map(|&v| v as f32)
+            .collect::<Vec<f32>>()
+    };
     let rho_1x = 48_000.0 / model.sample_rate_hz.max(8_000.0);
     let skip_cascade = options.suppress_post_core_lane_mask == u64::MAX
         && model.w_ro.iter().all(|r| r[0..6].iter().all(|&v| v == 0.0));
 
-    if model.oversample_upper_tiers_2x {
-        let cas_1x_feats = if skip_cascade {
-            Vec::new()
-        } else {
-            let cb_1x = eval_crossbar_forward(model, &u_sense_l, &u_sense_r, 4, false);
-            run_causal_core_cascade_with_crossbar(
-                runner,
-                model,
-                &ux_l,
-                &ux_r,
-                CascadeCrossbarSpec {
-                    active_quads: 4,
-                    rho_core: rho_1x,
-                    write_checkpoints: false,
-                    crossbar_add: cb_1x
-                        .active
-                        .then_some((cb_1x.cb_add_l.as_slice(), cb_1x.cb_add_r.as_slice())),
-                },
-            )?
-            .feature_outputs
-        };
-        let (pre_1x_l, pre_1x_r) =
-            build_pre_conv_bus(model, &ux_l, &ux_r, &cas_1x_feats, 4, rho_1x, false);
-        let (adj_1x_l, adj_1x_r) =
-            subtract_modal_contributions_per_tier(model, &pre_1x_l, &pre_1x_r, target_l, target_r);
-        let lite_1x_l_post = Some(extract_channel_tier_matrix(
-            model,
-            &ExtractMatrixSpec {
-                ux_base: &ux_l,
-                pre_conv_chan: &pre_1x_l,
-                cascade_feats: &cas_1x_feats,
-                cascade_frames: n,
-                is_2x: false,
-                is_right: false,
-                tier_dims: dims,
-                max_tier_idx: 0,
-                w,
-                active_taps,
-                options,
-            },
-        ));
-        let lite_1x_r_post = Some(extract_channel_tier_matrix(
-            model,
-            &ExtractMatrixSpec {
-                ux_base: &ux_r,
-                pre_conv_chan: &pre_1x_r,
-                cascade_feats: &cas_1x_feats,
-                cascade_frames: n,
-                is_2x: false,
-                is_right: true,
-                tier_dims: dims,
-                max_tier_idx: 0,
-                w,
-                active_taps,
-                options,
-            },
-        ));
-
-        let (up_l, up_r) = upsample_stereo_2x_f64(&ux_l, &ux_r, model.os_up_quad_coeff);
-        let dec_ux_l = downsample_lane_2x_f64(&up_l, model.os_dec_c_prev1, model.os_dec_c0);
-        let dec_ux_r = downsample_lane_2x_f64(&up_r, model.os_dec_c_prev1, model.os_dec_c0);
-        let rho_2x = 0.5 * rho_1x;
-        let cas_2x_feats = if skip_cascade {
-            Vec::new()
-        } else {
-            let cb_2x = eval_crossbar_forward_os2x(model, &u_sense_l, &u_sense_r, 10, true);
-            run_causal_core_cascade_with_crossbar(
-                runner,
-                model,
-                &up_l,
-                &up_r,
-                CascadeCrossbarSpec {
-                    active_quads: 10,
-                    rho_core: rho_2x,
-                    write_checkpoints: false,
-                    crossbar_add: cb_2x
-                        .active
-                        .then_some((cb_2x.cb_add_l.as_slice(), cb_2x.cb_add_r.as_slice())),
-                },
-            )?
-            .feature_outputs
-        };
-        let (pre_2x_l, pre_2x_r) =
-            build_pre_conv_bus(model, &up_l, &up_r, &cas_2x_feats, 10, rho_2x, true);
-        let (adj_tgt_l, adj_tgt_r) =
-            subtract_modal_contributions_per_tier(model, &pre_2x_l, &pre_2x_r, target_l, target_r);
-
-        let upper_base = StereoExtractBase {
-            ux_l: &dec_ux_l,
-            ux_r: &dec_ux_r,
-            pre_l: &pre_2x_l,
-            pre_r: &pre_2x_r,
-            cascade_feats: &cas_2x_feats,
-            cascade_frames: 2 * n,
-            is_2x: true,
-            tier_dims: dims,
-            w,
-            active_taps,
-            options,
-        };
-        let (feats_l_post, feats_r_post) = extract_stereo_tier_matrices(model, &upper_base, 3);
-        let tier_opt_feats_post = build_tier_opt_feats_post(model, &upper_base);
-        Ok(StereoFeatureSet {
-            dims,
-            active_fir_taps: active_taps,
-            pc_gain,
-            raw_l_col0: dec_ux_l,
-            raw_r_col0: dec_ux_r,
-            raw_l_2x: Some(up_l),
-            raw_r_2x: Some(up_r),
-            feats_l_post,
-            feats_r_post,
-            tgts_l_post: tgts_post_fn(&adj_tgt_l[3]),
-            tgts_r_post: tgts_post_fn(&adj_tgt_r[3]),
-            tier_tgts_l_prefix: [
-                tgts_post_fn(&adj_1x_l[0]),
-                tgts_post_fn(&adj_tgt_l[1]),
-                tgts_post_fn(&adj_tgt_l[2]),
-            ],
-            tier_tgts_r_prefix: [
-                tgts_post_fn(&adj_1x_r[0]),
-                tgts_post_fn(&adj_tgt_r[1]),
-                tgts_post_fn(&adj_tgt_r[2]),
-            ],
-            tier_opt_feats_post,
-            lite_1x_l_post,
-            lite_1x_r_post,
-            lite_1x_tgts_l_post: Some(tgts_post_fn(&adj_1x_l[0])),
-            lite_1x_tgts_r_post: Some(tgts_post_fn(&adj_1x_r[0])),
-            lite_1x_raw_l: ux_l,
-            lite_1x_raw_r: ux_r,
-        })
+    let (up_l, up_r) = upsample_stereo_2x_f64(&ux_l, &ux_r);
+    let dec_ux_l = downsample_lane_2x_f64(&up_l);
+    let dec_ux_r = downsample_lane_2x_f64(&up_r);
+    let rho_2x = 0.5 * rho_1x;
+    let cas_2x_feats = if skip_cascade {
+        Vec::new()
     } else {
-        let cas_feats = if skip_cascade {
-            Vec::new()
-        } else {
-            let cb = eval_crossbar_forward(model, &u_sense_l, &u_sense_r, 10, true);
-            run_causal_core_cascade_with_crossbar(
-                runner,
-                model,
-                &ux_l,
-                &ux_r,
-                CascadeCrossbarSpec {
-                    active_quads: 10,
-                    rho_core: rho_1x,
-                    write_checkpoints: false,
-                    crossbar_add: cb
-                        .active
-                        .then_some((cb.cb_add_l.as_slice(), cb.cb_add_r.as_slice())),
-                },
-            )?
-            .feature_outputs
-        };
-        let (pre_l, pre_r) = build_pre_conv_bus(model, &ux_l, &ux_r, &cas_feats, 10, rho_1x, false);
-        let (adj_tgt_l, adj_tgt_r) =
-            subtract_modal_contributions_per_tier(model, &pre_l, &pre_r, target_l, target_r);
-        let base_1x = StereoExtractBase {
-            ux_l: &ux_l,
-            ux_r: &ux_r,
-            pre_l: &pre_l,
-            pre_r: &pre_r,
-            cascade_feats: &cas_feats,
-            cascade_frames: n,
-            is_2x: false,
-            tier_dims: dims,
-            w,
-            active_taps,
-            options,
-        };
-        let (feats_l_post, feats_r_post) = extract_stereo_tier_matrices(model, &base_1x, 3);
-        let tier_opt_feats_post = build_tier_opt_feats_post(model, &base_1x);
-        Ok(StereoFeatureSet {
-            dims,
-            active_fir_taps: active_taps,
-            pc_gain,
-            raw_l_col0: ux_l.clone(),
-            raw_r_col0: ux_r.clone(),
-            raw_l_2x: None,
-            raw_r_2x: None,
-            feats_l_post,
-            feats_r_post,
-            tgts_l_post: tgts_post_fn(&adj_tgt_l[3]),
-            tgts_r_post: tgts_post_fn(&adj_tgt_r[3]),
-            tier_tgts_l_prefix: [
-                tgts_post_fn(&adj_tgt_l[0]),
-                tgts_post_fn(&adj_tgt_l[1]),
-                tgts_post_fn(&adj_tgt_l[2]),
-            ],
-            tier_tgts_r_prefix: [
-                tgts_post_fn(&adj_tgt_r[0]),
-                tgts_post_fn(&adj_tgt_r[1]),
-                tgts_post_fn(&adj_tgt_r[2]),
-            ],
-            tier_opt_feats_post,
-            lite_1x_l_post: None,
-            lite_1x_r_post: None,
-            lite_1x_tgts_l_post: None,
-            lite_1x_tgts_r_post: None,
-            lite_1x_raw_l: ux_l,
-            lite_1x_raw_r: ux_r,
-        })
-    }
+        let sr_2x = 2.0 * model.sample_rate_hz.max(8_000.0);
+        let cb_2x = eval_crossbar_forward_at_rate(model, &up_l, &up_r, 10, true, sr_2x);
+        run_causal_core_cascade_with_crossbar(
+            runner,
+            model,
+            &up_l,
+            &up_r,
+            CascadeCrossbarSpec {
+                active_quads: 10,
+                rho_core: rho_2x,
+                write_checkpoints: false,
+                crossbar_add: cb_2x
+                    .active
+                    .then_some((cb_2x.cb_add_l.as_slice(), cb_2x.cb_add_r.as_slice())),
+            },
+        )?
+        .feature_outputs
+    };
+    let (pre_2x_l, pre_2x_r) =
+        build_pre_conv_bus(model, &up_l, &up_r, &cas_2x_feats, 10, rho_2x, true);
+    let (adj_tgt_l, adj_tgt_r) =
+        subtract_modal_contributions_per_tier(model, &pre_2x_l, &pre_2x_r, &tgt_pad_l, &tgt_pad_r);
+
+    let upper_base = StereoExtractBase {
+        ux_l: &dec_ux_l,
+        ux_r: &dec_ux_r,
+        pre_l: &pre_2x_l,
+        pre_r: &pre_2x_r,
+        cascade_feats: &cas_2x_feats,
+        cascade_frames: 2 * n_eff,
+        is_2x: true,
+        tier_dims: dims,
+        w: w_eff,
+        active_taps,
+        options,
+    };
+    let (feats_l_post, feats_r_post) = extract_stereo_tier_matrices(model, &upper_base, 3);
+    let tier_opt_feats_post = build_tier_opt_feats_post(model, &upper_base);
+    Ok(StereoFeatureSet {
+        dims,
+        active_fir_taps: active_taps,
+        pc_gain,
+        raw_l_col0: dec_ux_l,
+        raw_r_col0: dec_ux_r,
+        raw_l_2x: Some(up_l),
+        raw_r_2x: Some(up_r),
+        feats_l_post,
+        feats_r_post,
+        tgts_l_post: tgts_post_fn(&adj_tgt_l[3]),
+        tgts_r_post: tgts_post_fn(&adj_tgt_r[3]),
+        tier_tgts_l_prefix: [
+            tgts_post_fn(&adj_tgt_l[0]),
+            tgts_post_fn(&adj_tgt_l[1]),
+            tgts_post_fn(&adj_tgt_l[2]),
+        ],
+        tier_tgts_r_prefix: [
+            tgts_post_fn(&adj_tgt_r[0]),
+            tgts_post_fn(&adj_tgt_r[1]),
+            tgts_post_fn(&adj_tgt_r[2]),
+        ],
+        tier_opt_feats_post,
+        lite_1x_l_post: None,
+        lite_1x_r_post: None,
+        lite_1x_tgts_l_post: None,
+        lite_1x_tgts_r_post: None,
+        lite_1x_raw_l: ux_l,
+        lite_1x_raw_r: ux_r,
+    })
 }

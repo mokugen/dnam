@@ -1,12 +1,14 @@
 //! Reverse decoder converting validated Layer 0 `.dnam-bin` (`"DNBN"`) wire payloads back into
 //! [`SonaModelF64`] (`ref[container.dnam.vm-binary]`, `ref[container.dnam.tier-prefix]`).
 
-use dnam_kernels::{f32_to_fp16, fp16_to_f32, unpack_wf_mix_and_rect_sign_fp16};
+use dnam_kernels::{f32_to_fp16, fp16_to_f32};
 use dnam_vm::bin::{
     Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, CoreQuadWire,
-    DnamBinView, KautzSoaBlockWire, SONA_META_CONVOLVER_PREFIX_OVERRIDES, SONA_META_OS2X,
-    SonaInterBlockTilePairWire, TRANSPORT_FLAG_EXT_F32, TransportQuadWire,
+    DnamBinView, ErSparseBank8Wire, FrontSvfWire, KautzSoaBlockWire,
+    SONA_META_CONVOLVER_PREFIX_OVERRIDES, SONA_META_OS2X, SonaInterBlockTilePairWire,
+    TRANSPORT_FLAG_EXT_F32, TransportQuadWire,
 };
+use dnam_vm::control::bus::load::wire_gra::extract_overflow_gra_slice;
 use zerocopy::FromZeros;
 
 use crate::control::clamp::Phase1ClampOutput;
@@ -14,8 +16,8 @@ use crate::control::cp1::Cp1WireBundle;
 use crate::error::TrainError;
 
 use super::super::model::{
-    CoreQuadF64, InterBlockTileF64, KautzPairF64, SonaModelF64, SonaStageLatentModsF64,
-    TierReadoutPrefixF64, TransportQuadF64,
+    CoreQuadF64, ErSparseBank8F64, FrontSvfF64, InterBlockTileF64, KautzPairF64, SonaModelF64,
+    SonaStageLatentModsF64, TierReadoutPrefixF64, TransportQuadF64,
 };
 use super::pack::readouts::PrefixOverrideWireDecode;
 
@@ -26,6 +28,7 @@ fn fp16_f64(bits: u16) -> f64 {
 
 fn unpack_core_quad_wire(w: &CoreQuadWire) -> CoreQuadF64 {
     let mut q = CoreQuadF64::default();
+    let mask = w.rect_sign_mask.get();
     for l in 0..4 {
         q.svf_g[l] = f64::from(w.svf_g[l].get());
         q.lru_alpha_rel[l] = f64::from(w.lru_alpha_rel[l].get());
@@ -34,15 +37,29 @@ fn unpack_core_quad_wire(w: &CoreQuadWire) -> CoreQuadF64 {
         q.lru_kappa[l] = fp16_f64(w.lru_kappa_fp16[l].get());
         q.adaa_drive[l] = fp16_f64(w.adaa_drive_fp16[l].get());
         q.lru_bias_drive[l] = fp16_f64(w.lru_bias_drive_fp16[l].get());
-        q.tone_lp[l] = fp16_f64(w.tone_lp_fp16[l].get());
-        q.tone_bp[l] = fp16_f64(w.tone_bp_fp16[l].get());
-        q.tone_hp[l] = fp16_f64(w.tone_hp_fp16[l].get());
-        q.tone_ap[l] = fp16_f64(w.tone_ap_fp16[l].get());
-        q.tone_dir[l] = fp16_f64(w.tone_dir_fp16[l].get());
-        q.sag_depth[l] = fp16_f64(w.sag_depth_fp16[l].get());
-        let (wf, rs) = unpack_wf_mix_and_rect_sign_fp16(w.wavefolder_mix_fp16[l].get());
-        q.wavefolder_mix[l] = f64::from(wf);
-        q.rect_sign[l] = f64::from(rs);
+        let c_lp = fp16_f64(w.c_lp_fp16[l].get());
+        let c_bp = fp16_f64(w.c_bp_fp16[l].get());
+        let c_kbp = fp16_f64(w.c_kbp_fp16[l].get());
+        let c_u = fp16_f64(w.c_u_fp16[l].get());
+        q.tone_lp[l] = c_lp;
+        q.tone_bp[l] = c_bp;
+        q.tone_hp[l] = 0.0;
+        q.tone_ap[l] = -0.5 * c_kbp;
+        q.tone_dir[l] = c_u + 0.5 * c_kbp;
+        q.sag_depth[l] = 0.0;
+        q.g0[l] = fp16_f64(w.g0_fp16[l].get());
+        q.g_inf[l] = fp16_f64(w.g_inf_fp16[l].get());
+        q.wavefolder_mix[l] = fp16_f64(w.wavefolder_mix_fp16[l].get() & 0x7FFF);
+        q.rect_sign[l] = if (mask & (1_u16 << l)) != 0 {
+            -1.0
+        } else {
+            1.0
+        };
+        q.d_pre[l] = fp16_f64(w.d_pre_fp16[l].get());
+        q.lin_mix[l] = fp16_f64(w.lin_mix_fp16[l].get());
+        q.se_w_sq[l] = fp16_f64(w.se_w_sq_fp16[l].get());
+        q.se_d_bus[l] = fp16_f64(w.se_d_bus_fp16[l].get());
+        q.out_gain[l] = fp16_f64(w.out_gain_fp16[l].get());
         q.in_mid_weight[l] = fp16_f64(w.in_mid_weight_fp16[l].get());
         q.in_side_weight[l] = fp16_f64(w.in_side_weight_fp16[l].get());
         q.lru_stereo_link[l] = fp16_f64(w.lru_stereo_link_fp16[l].get());
@@ -52,6 +69,30 @@ fn unpack_core_quad_wire(w: &CoreQuadWire) -> CoreQuadF64 {
         q.svf_k_nl[l] = fp16_f64(w.svf_k_nl_fp16[l].get());
     }
     q
+}
+
+fn unpack_front_svf_wire(w: &FrontSvfWire) -> FrontSvfF64 {
+    let mut f = FrontSvfF64::default();
+    for l in 0..4 {
+        f.front_svf_g[l] = f64::from(w.front_svf_g[l].get());
+        f.front_svf_k[l] = fp16_f64(w.front_svf_k_fp16[l].get());
+        f.front_c_lp[l] = fp16_f64(w.front_c_lp_fp16[l].get());
+        f.front_c_bp[l] = fp16_f64(w.front_c_bp_fp16[l].get());
+        f.front_c_u[l] = fp16_f64(w.front_c_u_fp16[l].get());
+    }
+    f
+}
+
+fn unpack_er_sparse_wire(w: &ErSparseBank8Wire) -> ErSparseBank8F64 {
+    let mut er = ErSparseBank8F64::default();
+    for i in 0..8 {
+        er.tap_delay_48k[i] = w.tap_delay_48k[i].get();
+        er.tap_gain_ll[i] = fp16_f64(w.tap_gain_ll_fp16[i].get());
+        er.tap_gain_lr[i] = fp16_f64(w.tap_gain_lr_fp16[i].get());
+        er.tap_gain_rl[i] = fp16_f64(w.tap_gain_rl_fp16[i].get());
+        er.tap_gain_rr[i] = fp16_f64(w.tap_gain_rr_fp16[i].get());
+    }
+    er
 }
 
 fn unpack_tile_wire(w: &SonaInterBlockTilePairWire) -> InterBlockTileF64 {
@@ -74,7 +115,8 @@ fn unpack_kautz_block(
 ) {
     for (i, kp) in dst.iter_mut().take(4).enumerate() {
         kp.r_low = f64::from(blk.r_low[i].get());
-        kp.dr = f64::from(blk.dr[i].get());
+        kp.onset_delay_samp = blk.onset_delay_samp[i].get();
+        kp.c_cross = fp16_f64(blk.c_cross_fp16[i].get());
         kp.theta = f64::from(blk.theta[i].get());
         kp.b_gamma = f64::from(blk.b_gamma[i].get());
         kp.c_re_l = f64::from(blk.c_re_l[i].get());
@@ -119,6 +161,30 @@ fn unpack_transport_quad(w: &TransportQuadWire) -> TransportQuadF64 {
     t.freeze_mix = fp16_f64(w.freeze_mix_fp16.get());
     t.window_depth = fp16_f64(w.window_depth_fp16.get());
     t.ext_f32 = (w.flags & TRANSPORT_FLAG_EXT_F32) != 0;
+    let ext_nonzero = w.lfo_rate_ratio_fp16.iter().any(|v| v.get() != 0)
+        || w.m_series_fp16.iter().any(|v| v.get() != 0)
+        || w.m_tap_fp16.iter().any(|v| v.get() != 0)
+        || w.m_fb_alpha_fp16.get() != 0
+        || w.m_fb_beta_fp16.get() != 0
+        || w.am_depth_fp16.get() != 0
+        || w.eta_even_fp16.get() != 0
+        || w.alpha_sum_fb_fp16.get() != 0
+        || w.freeze_ortho_mix_fp16.get() != 0;
+    if ext_nonzero {
+        for i in 0..4 {
+            t.lfo_rate_ratio[i] = fp16_f64(w.lfo_rate_ratio_fp16[i].get());
+            t.m_tap[i] = fp16_f64(w.m_tap_fp16[i].get());
+        }
+        for i in 0..6 {
+            t.m_series[i] = fp16_f64(w.m_series_fp16[i].get());
+        }
+        t.m_fb_alpha = fp16_f64(w.m_fb_alpha_fp16.get());
+        t.m_fb_beta = fp16_f64(w.m_fb_beta_fp16.get());
+        t.am_depth = fp16_f64(w.am_depth_fp16.get());
+        t.eta_even = fp16_f64(w.eta_even_fp16.get());
+        t.alpha_sum_fb = fp16_f64(w.alpha_sum_fb_fp16.get());
+        t.freeze_ortho_mix = fp16_f64(w.freeze_ortho_mix_fp16.get());
+    }
     t
 }
 
@@ -338,9 +404,6 @@ pub fn decode_dnam_bin_to_model(dnam_bin: &[u8]) -> Result<SonaModelF64, TrainEr
     let meta = a0.crossbar.sona_meta_flags.get();
     model.oversample_upper_tiers_2x = (meta & SONA_META_OS2X) != 0;
     let emit_pfx = (meta & SONA_META_CONVOLVER_PREFIX_OVERRIDES) != 0;
-    model.os_up_quad_coeff = f64::from(a0.crossbar.os_up_quad_coeff.get());
-    model.os_dec_c_prev1 = f64::from(a0.crossbar.os_dec_c_prev1.get());
-    model.os_dec_c0 = f64::from(a0.crossbar.os_dec_c0.get());
 
     for i in 0..4 {
         model.sense_svf_g[i] = f64::from(a0.crossbar.sense_svf_g[i].get());
@@ -358,13 +421,25 @@ pub fn decode_dnam_bin_to_model(dnam_bin: &[u8]) -> Result<SonaModelF64, TrainEr
         model.phasor_freq_hz[i] = f64::from(a0.crossbar.phasor_freq_hz[i].get());
         model.phasor_init_phase_q32[i] = a0.crossbar.phasor_init_phase_q32[i].get();
     }
+    model.sense_vca_theta_lin = f64::from(a0.crossbar.sense_vca_theta_lin.get());
+    model.sense_vca_c_knee = f64::from(a0.crossbar.sense_vca_c_knee.get());
+    model.op_p_pole_trk = f64::from(a0.crossbar.op_p_pole_trk.get());
+    model.sense_vca_b_makeup = fp16_f64(a0.crossbar.sense_vca_b_makeup_fp16.get());
+    model.sense_vca_s_slope = fp16_f64(a0.crossbar.sense_vca_s_slope_fp16.get());
+    model.sense_vca_l_scale = fp16_f64(a0.crossbar.sense_vca_l_scale_fp16.get());
+    model.sense_peak_rms_mix = fp16_f64(a0.crossbar.sense_peak_rms_mix_fp16.get());
+    model.op_p_alpha_oct = fp16_f64(a0.crossbar.op_p_alpha_oct_fp16.get());
+    model.op_p_beta_oc2 = fp16_f64(a0.crossbar.op_p_beta_oc2_fp16.get());
+    model.op_p_stereo_mix = fp16_f64(a0.crossbar.op_p_stereo_mix_fp16.get());
+    model.op_p_sub_band_mix = fp16_f64(a0.crossbar.op_p_sub_band_mix_fp16.get());
     model.crossbar_op_gains = [
         fp16_f64(a0.crossbar.crossbar_op_gains_fp16[0].get()),
         fp16_f64(a0.crossbar.crossbar_op_gains_fp16[1].get()),
     ];
     model.op_n_pre_gamma_bc = f64::from(a0.crossbar.op_n_pre_base.gamma_bc.get());
     model.op_n_pre_zoh_hold_depth = f64::from(a0.crossbar.op_n_pre_base.zoh_hold_depth.get());
-    model.op_n_pre_beta_q = f64::from(a0.crossbar.op_n_pre_base.beta_q.get());
+    model.op_n_pre_beta_q = fp16_f64(a0.crossbar.op_n_pre_base.beta_q_fp16.get());
+    model.op_n_pre_kappa_h = fp16_f64(a0.crossbar.op_n_pre_base.kappa_h_fp16.get());
     for i in 0..3 {
         for j in 0..4 {
             model.carrier_basis_w[i][j] = fp16_f64(a0.crossbar.carrier_basis_w_fp16[i][j].get());
@@ -388,9 +463,11 @@ pub fn decode_dnam_bin_to_model(dnam_bin: &[u8]) -> Result<SonaModelF64, TrainEr
             ))),
         ];
     }
-    for i in 0..3 {
+    for i in 0..5 {
         model.tiles[i] = unpack_tile_wire(&a0.tiles[i]);
     }
+    model.front_svf[0] = unpack_front_svf_wire(&a0.front_svf_lite);
+    model.er_sparse[0] = unpack_er_sparse_wire(&a0.conv_er_lite);
     model.transport_quads[0] = unpack_transport_quad(&a0.transport_lite);
     let raw_dry_mix = a0.control_bus_lite.tank_dry_mix_fp16.get();
     model.tank_dry_mix = if raw_dry_mix == 0 {
@@ -424,16 +501,18 @@ pub fn decode_dnam_bin_to_model(dnam_bin: &[u8]) -> Result<SonaModelF64, TrainEr
         for q in 0..2 {
             model.core_quads[4 + q] = unpack_core_quad_wire(&a1.core_quads[q]);
         }
-        for i in 0..10 {
-            model.tiles[3 + i] = unpack_tile_wire(&a1.tiles[i]);
+        for i in 0..8 {
+            model.tiles[5 + i] = unpack_tile_wire(&a1.tiles[i]);
         }
+        model.front_svf[1] = unpack_front_svf_wire(&a1.front_svf_full);
+        model.er_sparse[1] = unpack_er_sparse_wire(&a1.conv_er_full);
         model.transport_quads[1] = unpack_transport_quad(&a1.transport_full);
     }
     if let Some(a2) = view.arena2 {
         for q in 0..2 {
             model.core_quads[6 + q] = unpack_core_quad_wire(&a2.core_quads[q]);
         }
-        for i in 0..10 {
+        for i in 0..11 {
             model.tiles[13 + i] = unpack_tile_wire(&a2.tiles[i]);
         }
         model.transport_quads[2] = unpack_transport_quad(&a2.transport_pro[0]);
@@ -442,9 +521,10 @@ pub fn decode_dnam_bin_to_model(dnam_bin: &[u8]) -> Result<SonaModelF64, TrainEr
         for q in 0..2 {
             model.core_quads[8 + q] = unpack_core_quad_wire(&a3.core_quads[q]);
         }
-        for i in 0..12 {
-            model.tiles[23 + i] = unpack_tile_wire(&a3.tiles[i]);
+        for i in 0..13 {
+            model.tiles[24 + i] = unpack_tile_wire(&a3.tiles[i]);
         }
+        model.front_svf[2] = unpack_front_svf_wire(&a3.front_svf_ultra);
         model.transport_quads[3] = unpack_transport_quad(&a3.transport_ultra[0]);
     }
 
@@ -503,7 +583,8 @@ pub fn decode_dnam_bin_to_model(dnam_bin: &[u8]) -> Result<SonaModelF64, TrainEr
         .iter()
         .rposition(|k| {
             k.r_low != 0.0
-                || k.dr != 0.0
+                || k.onset_delay_samp != 0
+                || k.c_cross != 0.0
                 || k.b_gamma != 0.0
                 || k.c_re_l != 0.0
                 || k.c_im_l != 0.0
@@ -541,23 +622,17 @@ pub fn decode_dnam_bin_to_model(dnam_bin: &[u8]) -> Result<SonaModelF64, TrainEr
     let has_cb = inline_cnt > 0
         || !view.cp1_overflow.is_empty()
         || !view.tsyn_entries.is_empty()
-        || view.cext.is_some()
+        || extract_overflow_gra_slice(view.cp1_overflow).is_some()
+        || cb.reserved_gra_scalars[..4] == *b"GRA0"
         || cb.w_ctrl.iter().flatten().any(|v| v.get() != 0.0)
         || cb.u_int_base.iter().flatten().any(|v| v.get() != 0.0)
         || cb.lfo_dphi_train.iter().any(|v| v.get() != 0.0)
         || cb.lfo_skew_fp16.iter().any(|v| v.get() != 0)
-        || cb.ou_to_z_stage_fp16.iter().any(|v| v.get() != 0)
-        || cb.sigma_drift.get() != 0.0
         || view.arena3.is_some_and(|a3_w| {
             let a3_cb = &a3_w.control_bus_ultra_delta;
             a3_cb.w_ctrl_ultra.iter().flatten().any(|v| v.get() != 0.0)
-                || a3_cb
-                    .u_int_ultra
-                    .iter()
-                    .flatten()
-                    .flatten()
-                    .any(|v| v.get() != 0.0)
-                || a3_cb.stage_latent_ctrl_ultra_fp16[..164]
+                || a3_cb.u_int_ultra.iter().flatten().any(|v| v.get() != 0.0)
+                || a3_cb.stage_latent_ctrl_ultra_fp16[..160]
                     .iter()
                     .any(|v| v.get() != 0)
         });
@@ -567,7 +642,6 @@ pub fn decode_dnam_bin_to_model(dnam_bin: &[u8]) -> Result<SonaModelF64, TrainEr
             arena3_cb: view
                 .arena3
                 .map_or_else(ZeroedExt::zeroed_arena3_cb, |w| w.control_bus_ultra_delta),
-            cext: view.cext.copied(),
             tsyn: view.tsyn_entries.to_vec(),
             cp1_overflow: view.cp1_overflow.to_vec(),
             contributor_count: inline_cnt.max(view.control_descriptors.len()),
@@ -678,11 +752,8 @@ mod tests {
     }
 
     #[test]
-    fn test_stage_latent_mods_control_bus_and_cext_zero_ulp_roundtrip() {
-        use dnam_vm::bin::{
-            Arena0ControlBusWire, Arena3ControlBusWire, CextDispatchWire,
-            SONA_META_CORE_MODS_PRESENT,
-        };
+    fn test_stage_latent_mods_control_bus_and_gra_zero_ulp_roundtrip() {
+        use dnam_vm::bin::{Arena0ControlBusWire, Arena3ControlBusWire, SONA_META_GRA_CONTROL_BUS};
         use zerocopy::byteorder::little_endian::{F32, U16};
 
         let mut model = SonaModelF64::new(48_000.0);
@@ -704,24 +775,10 @@ mod tests {
         model.stage_latent_mods.block_lru_bias_lite[1][3] = -0.75;
         model.stage_latent_mods.group_adaa_scale_ultra[6][9] = 0.875;
         model.stage_latent_mods.group_lru_bias_ultra[7][4] = -1.5;
-        model.stage_latent_mods.ou_to_z_stage_ultra = [0.25, -0.5, 0.75, -1.0];
-        let mut core_mods = Box::new([[0.0_f32; 120]; 8]);
-        core_mods[0][0] = 0.5;
-        core_mods[4][41] = -0.25;
-        core_mods[7][119] = 1.25;
-        model.stage_latent_mods.core_mods_ultra = Some(core_mods);
 
         let mut a0_cb = Arena0ControlBusWire::new_zeroed();
         a0_cb.lfo_dphi_train = [F32::new(0.0125), F32::new(0.03125)];
-        a0_cb.sigma_drift = F32::new(0.05);
-        a0_cb.rho_drift_train = F32::new(0.995);
         a0_cb.lfo_skew_fp16 = [U16::new(f32_to_fp16(0.25)), U16::new(f32_to_fp16(-0.5))];
-        a0_cb.ou_to_z_stage_fp16 = [
-            U16::new(f32_to_fp16(0.125)),
-            U16::new(f32_to_fp16(-0.25)),
-            0.into(),
-            0.into(),
-        ];
         a0_cb.trust_radius_mh = F32::new(2.5);
         a0_cb.rho_head_and_ctrl_tail[0] = F32::new(2.5);
         a0_cb.w_ctrl[0][8] = F32::new(0.375);
@@ -730,16 +787,27 @@ mod tests {
         let mut a3_cb = Arena3ControlBusWire::new_zeroed();
         a3_cb.w_ctrl_ultra[2][3] = F32::new(0.1875);
 
-        let mut cext = CextDispatchWire::new_zeroed();
-        cext.w_ctrl_ext[0][4] = F32::new(0.25);
-        cext.w_ctrl_ext[6][10] = F32::new(-0.5);
+        let mut gra =
+            crate::control::gra::GraParams::zeros(crate::control::gra::GraTierProfile::Lite, 1);
+        gra.w_in[0][0] = 0.5;
+        gra.w_num[1][0] = 1.0;
+        gra.v_proto[1][0] = 0.25;
+        gra.enforce_structural_invariants();
+        let mut ov = Vec::new();
+        crate::control::gra::wire::pack_gra_into_wire(
+            Some(&gra),
+            None,
+            &mut a0_cb,
+            &mut a3_cb,
+            &mut ov,
+        )
+        .unwrap();
 
         model.control_bus = Some(Cp1WireBundle {
             arena0_cb: a0_cb,
             arena3_cb: a3_cb,
-            cext: Some(cext),
             tsyn: Vec::new(),
-            cp1_overflow: Vec::new(),
+            cp1_overflow: ov,
             contributor_count: 0,
             distinct_controls: 0,
         });
@@ -747,10 +815,10 @@ mod tests {
         let bin1 = encode_model_to_dnam_bin(&model, Pass5EmitConfig::default()).unwrap();
         let view1 = DnamBinView::parse(&bin1).unwrap();
         assert_ne!(
-            view1.arena0.crossbar.sona_meta_flags.get() & SONA_META_CORE_MODS_PRESENT,
+            view1.arena0.crossbar.sona_meta_flags.get() & SONA_META_GRA_CONTROL_BUS,
             0
         );
-        assert!(view1.cext.is_some());
+        assert!(view1.cext.is_none());
 
         let decoded = decode_dnam_bin_to_model(&bin1).unwrap();
         assert_eq!(decoded.stage_latent_mods, model.stage_latent_mods);
@@ -758,12 +826,11 @@ mod tests {
         assert_eq!(dec_cb.arena0_cb.lfo_dphi_train, a0_cb.lfo_dphi_train);
         assert_eq!(dec_cb.arena0_cb.lfo_skew_fp16, a0_cb.lfo_skew_fp16);
         assert_eq!(
-            dec_cb.arena0_cb.ou_to_z_stage_fp16,
-            a0_cb.ou_to_z_stage_fp16
+            dec_cb.arena0_cb.reserved_gra_scalars,
+            a0_cb.reserved_gra_scalars
         );
         assert_eq!(dec_cb.arena0_cb.w_ctrl[0][8].get(), 0.375);
         assert_eq!(dec_cb.arena3_cb.w_ctrl_ultra[2][3].get(), 0.1875);
-        assert_eq!(dec_cb.cext.unwrap().w_ctrl_ext[6][10].get(), -0.5);
 
         let bin2 = encode_model_to_dnam_bin(&decoded, Pass5EmitConfig::default()).unwrap();
         assert_eq!(bin1, bin2);

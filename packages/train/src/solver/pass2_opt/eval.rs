@@ -6,6 +6,8 @@
 mod adjoint;
 pub(super) mod core_adj;
 
+use dnam_kernels::CORE_OS_LIVE_LATENCY_1X;
+
 use crate::error::TrainError;
 use crate::gpu::abi::FEATURE_VEC4_STRIDE;
 use crate::runner::TrainRunner;
@@ -15,9 +17,10 @@ use super::super::model::cascade::{
     run_causal_core_cascade_with_crossbar, sanitize_unit_f64, upsample_stereo_2x_f64,
 };
 use super::super::model::{NUM_FIR_TAPS_ULTRA, SonaModelF64};
-use super::adjoints::{eval_kautz_modal_channel_and_adjoint, eval_ro_pole_hp_and_adjoint};
+use super::adjoints::eval_kautz_bank_stereo_v4_and_adjoint;
+use super::adjoints::eval_ro_pole_hp_and_adjoint;
 use super::causal_loop::{CausalLoopBuffers, eval_causal_loop_forward, is_op_t_crossbar_coupled};
-use super::crossbar::{CrossbarForwardTrace, eval_crossbar_forward, eval_crossbar_forward_os2x};
+use super::crossbar::{CrossbarForwardTrace, eval_crossbar_forward_at_rate};
 use super::op_n_pre::eval_op_n_pre_and_adjoint;
 use super::op_t_quad::eval_op_t_bank_stereo_and_adjoint;
 use super::sensory::eval_sensory_quad_and_adjoint;
@@ -29,6 +32,7 @@ pub use core_adj::Pass2FullGrads as Pass2ParamGrads;
 /// Forward intermediates cached during Pass-2 evaluation for exact reverse-time BPTT.
 pub struct Pass2EvalBuffers {
     pub(super) os2x: bool,
+    pub(super) os_lat: usize,
     pub(super) u_sense_l: Vec<f64>,
     pub(super) u_sense_r: Vec<f64>,
     pub(super) cb_trace: CrossbarForwardTrace,
@@ -44,6 +48,8 @@ pub struct Pass2EvalBuffers {
     pub(super) x_tank_r: Vec<f64>,
     pub(super) op_t_wet_l: Vec<f64>,
     pub(super) op_t_wet_r: Vec<f64>,
+    pub(super) eff_fir_l: Vec<f64>,
+    pub(super) eff_fir_r: Vec<f64>,
     pub(crate) pred_l: Vec<f64>,
     pub(crate) pred_r: Vec<f64>,
     pub(super) cascade: CausalCascadeOutput,
@@ -73,13 +79,62 @@ impl core::fmt::Debug for Pass2EvalBuffers {
     }
 }
 
-#[inline]
-fn delay16_slice(sig: &[f64]) -> Vec<f64> {
-    let mut out = vec![0.0_f64; sig.len()];
-    if sig.len() > 16 {
-        out[16..].copy_from_slice(&sig[..(sig.len() - 16)]);
+/// Resolves the host-rate early FIR impulse responses `(eff_fir_l, eff_fir_r)` matching
+/// `dnam_vm::ConvolverHighSrFirExt` when `sample_rate_hz != 48_000.0`.
+pub(super) fn resolve_host_fir_kernels(
+    model: &SonaModelF64,
+    active_fir: usize,
+    active_quads: usize,
+    sample_rate_hz: f64,
+) -> (Vec<f64>, Vec<f64>) {
+    let taps = active_fir.min(NUM_FIR_TAPS_ULTRA);
+    if taps == 0 {
+        return (Vec::new(), Vec::new());
     }
-    out
+    let sr = if sample_rate_hz.is_finite() && sample_rate_hz > 0.0 {
+        sample_rate_hz
+    } else {
+        48_000.0
+    };
+    if (sr - 48_000.0).abs() <= 1.0e-6 {
+        return (model.fir_l[..taps].to_vec(), model.fir_r[..taps].to_vec());
+    }
+    let tier_taps = match active_quads {
+        0..=4 => 32,
+        5..=6 => 48,
+        7..=8 => 96,
+        _ => NUM_FIR_TAPS_ULTRA,
+    };
+    let prep_len = taps.max(tier_taps);
+    let mut fir_l_32 = vec![0.0_f32; prep_len];
+    let mut fir_r_32 = vec![0.0_f32; prep_len];
+    for i in 0..taps {
+        fir_l_32[i] = model.fir_l[i] as f32;
+        fir_r_32[i] = model.fir_r[i] as f32;
+    }
+    let Ok(mut ext) = dnam_vm::ConvolverHighSrFirExt::new_owned_for_rate(sr, false) else {
+        return (model.fir_l[..taps].to_vec(), model.fir_r[..taps].to_vec());
+    };
+    if ext.prepare(&fir_l_32, &fir_r_32, sr, false).is_err() {
+        return (model.fir_l[..taps].to_vec(), model.fir_r[..taps].to_vec());
+    }
+    let ir_len = match ext.mode() {
+        dnam_vm::ConvolverHighSrMode::Native48k => {
+            return (model.fir_l[..taps].to_vec(), model.fir_r[..taps].to_vec());
+        }
+        dnam_vm::ConvolverHighSrMode::CaseB => ext.out_len().max(64),
+        dnam_vm::ConvolverHighSrMode::HighSrKaiser
+        | dnam_vm::ConvolverHighSrMode::CatmullRomFallback => ext.out_len(),
+    };
+    let mut h_l = Vec::with_capacity(ir_len);
+    let mut h_r = Vec::with_capacity(ir_len);
+    for t in 0..ir_len {
+        let x = if t == 0 { 1.0_f32 } else { 0.0_f32 };
+        let ((el, er), _) = ext.step_frame(x, x);
+        h_l.push(f64::from(el));
+        h_r.push(f64::from(er));
+    }
+    (h_l, h_r)
 }
 
 /// Evaluates causal Pass-2 forward audio across all `SONA` subsystems, caching [`Pass2EvalBuffers`].
@@ -113,6 +168,7 @@ pub fn eval_model_pass2_audio(
         };
         return Ok(Pass2EvalBuffers {
             os2x: false,
+            os_lat: 0,
             u_sense_l: Vec::new(),
             u_sense_r: Vec::new(),
             cb_trace: cb_dummy,
@@ -128,6 +184,8 @@ pub fn eval_model_pass2_audio(
             x_tank_r: Vec::new(),
             op_t_wet_l: Vec::new(),
             op_t_wet_r: Vec::new(),
+            eff_fir_l: Vec::new(),
+            eff_fir_r: Vec::new(),
             pred_l: cl.pred_l.clone(),
             pred_r: cl.pred_r.clone(),
             cascade: CausalCascadeOutput {
@@ -139,15 +197,18 @@ pub fn eval_model_pass2_audio(
         });
     }
 
+    let os2x = model.sample_rate_hz <= 192_000.0;
+    let os_lat = if os2x { CORE_OS_LIVE_LATENCY_1X } else { 0 };
+    let n_eff = n + os_lat;
+    let mut in_pad_l = Vec::with_capacity(n_eff);
+    in_pad_l.extend_from_slice(&in_l[..n]);
+    in_pad_l.resize(n_eff, 0.0);
+    let mut in_pad_r = Vec::with_capacity(n_eff);
+    in_pad_r.extend_from_slice(&in_r[..n]);
+    in_pad_r.resize(n_eff, 0.0);
+
     let (u_sense_l, u_sense_r, _) =
-        eval_sensory_quad_and_adjoint(model, &in_l[..n], &in_r[..n], None, None);
-    let include_stereo_phase = q_count > 4;
-    let os2x = model.oversample_upper_tiers_2x && q_count > 4;
-    let cb_trace = if os2x {
-        eval_crossbar_forward_os2x(model, &u_sense_l, &u_sense_r, q_count, include_stereo_phase)
-    } else {
-        eval_crossbar_forward(model, &u_sense_l, &u_sense_r, q_count, include_stereo_phase)
-    };
+        eval_sensory_quad_and_adjoint(model, &in_pad_l, &in_pad_r, None, None);
 
     let (ux_l, _) = eval_op_n_pre_and_adjoint(
         &u_sense_l,
@@ -169,7 +230,7 @@ pub fn eval_model_pass2_audio(
     );
 
     let (core_ux_l, core_ux_r) = if os2x {
-        upsample_stereo_2x_f64(&ux_l, &ux_r, model.os_up_quad_coeff)
+        upsample_stereo_2x_f64(&ux_l, &ux_r)
     } else {
         (Vec::new(), Vec::new())
     };
@@ -179,6 +240,21 @@ pub fn eval_model_pass2_audio(
         (&ux_l, &ux_r)
     };
     let n_core = c_ux_l_ref.len();
+    let include_stereo_phase = q_count > 4;
+    let sr_base = if model.sample_rate_hz.is_finite() && model.sample_rate_hz > 0.0 {
+        model.sample_rate_hz
+    } else {
+        48_000.0
+    };
+    let sr_core = if os2x { 2.0 * sr_base } else { sr_base };
+    let cb_trace = eval_crossbar_forward_at_rate(
+        model,
+        c_ux_l_ref,
+        c_ux_r_ref,
+        q_count,
+        include_stereo_phase,
+        sr_core,
+    );
 
     let rho_1x = 48_000.0 / model.sample_rate_hz.max(8_000.0);
     let rho_core = if os2x { 0.5 * rho_1x } else { rho_1x };
@@ -249,47 +325,43 @@ pub fn eval_model_pass2_audio(
 
     let (pre_conv_l, pre_conv_r, mut x_tank_l, mut x_tank_r) = if os2x {
         (
-            downsample_lane_2x_f64(&core_pre_l, model.os_dec_c_prev1, model.os_dec_c0),
-            downsample_lane_2x_f64(&core_pre_r, model.os_dec_c_prev1, model.os_dec_c0),
-            downsample_lane_2x_f64(&core_dir_l, model.os_dec_c_prev1, model.os_dec_c0),
-            downsample_lane_2x_f64(&core_dir_r, model.os_dec_c_prev1, model.os_dec_c0),
+            downsample_lane_2x_f64(&core_pre_l),
+            downsample_lane_2x_f64(&core_pre_r),
+            downsample_lane_2x_f64(&core_dir_l),
+            downsample_lane_2x_f64(&core_dir_r),
         )
     } else {
         (core_pre_l, core_pre_r, core_dir_l, core_dir_r)
     };
 
     let active_fir = model.active_fir_taps.min(NUM_FIR_TAPS_ULTRA);
-    if active_fir > 0 {
-        for t in 0..n {
+    let (eff_fir_l, eff_fir_r) = resolve_host_fir_kernels(model, active_fir, q_count, sr_base);
+    let eff_fir_len = eff_fir_l.len().min(eff_fir_r.len());
+    if eff_fir_len > 0 {
+        for t in 0..n_eff {
             let (mut fl, mut fr) = (0.0_f64, 0.0_f64);
-            for k in 0..active_fir.min(t + 1) {
-                fl += model.fir_l[k] * pre_conv_l[t - k];
-                fr += model.fir_r[k] * pre_conv_r[t - k];
+            for k in 0..eff_fir_len.min(t + 1) {
+                fl += eff_fir_l[k] * pre_conv_l[t - k];
+                fr += eff_fir_r[k] * pre_conv_r[t - k];
             }
             x_tank_l[t] += fl;
             x_tank_r[t] += fr;
         }
     }
 
-    let onset_pre_l = delay16_slice(&pre_conv_l);
-    let onset_pre_r = delay16_slice(&pre_conv_r);
+    let onset_pre_l = pre_conv_l;
+    let onset_pre_r = pre_conv_r;
     let active_k = model.active_kautz_pairs.min(model.kautz.len());
     if active_k > 0 {
-        let (kl, _) = eval_kautz_modal_channel_and_adjoint(
+        let (kl, kr, _) = eval_kautz_bank_stereo_v4_and_adjoint(
             &onset_pre_l,
-            &model.kautz[..active_k],
-            false,
-            None,
-            None,
-        );
-        let (kr, _) = eval_kautz_modal_channel_and_adjoint(
             &onset_pre_r,
             &model.kautz[..active_k],
-            true,
+            model.sample_rate_hz,
             None,
             None,
         );
-        for t in 0..n {
+        for t in 0..n_eff {
             x_tank_l[t] += kl[t];
             x_tank_r[t] += kr[t];
         }
@@ -297,8 +369,8 @@ pub fn eval_model_pass2_audio(
 
     let dry_mix = sanitize_unit_f64(model.tank_dry_mix, -2.0, 2.0, 1.0);
     let wet_scale = sanitize_unit_f64(model.op_t_wet_scale, 0.0, 2.0, 1.0);
-    let mut pred_l: Vec<f64> = x_tank_l.iter().map(|&v| dry_mix * v).collect();
-    let mut pred_r: Vec<f64> = x_tank_r.iter().map(|&v| dry_mix * v).collect();
+    let mut full_l: Vec<f64> = x_tank_l.iter().map(|&v| dry_mix * v).collect();
+    let mut full_r: Vec<f64> = x_tank_r.iter().map(|&v| dry_mix * v).collect();
     let active_opt = active_opt_quads_for_core_quads(q_count);
     let (op_t_wet_l, op_t_wet_r, _) = eval_op_t_bank_stereo_and_adjoint(
         &x_tank_l,
@@ -309,13 +381,16 @@ pub fn eval_model_pass2_audio(
         model.dc_blocker_pole_5hz,
         None,
     );
-    for t in 0..n {
-        pred_l[t] += wet_scale * op_t_wet_l[t];
-        pred_r[t] += wet_scale * op_t_wet_r[t];
+    for t in 0..n_eff {
+        full_l[t] += wet_scale * op_t_wet_l[t];
+        full_r[t] += wet_scale * op_t_wet_r[t];
     }
+    let pred_l = full_l[os_lat..os_lat + n].to_vec();
+    let pred_r = full_r[os_lat..os_lat + n].to_vec();
 
     Ok(Pass2EvalBuffers {
         os2x,
+        os_lat,
         u_sense_l,
         u_sense_r,
         cb_trace,
@@ -331,6 +406,8 @@ pub fn eval_model_pass2_audio(
         x_tank_r,
         op_t_wet_l,
         op_t_wet_r,
+        eff_fir_l,
+        eff_fir_r,
         pred_l,
         pred_r,
         cascade,
@@ -417,14 +494,19 @@ mod tests {
             let mut vm =
                 SonaVm::<DefaultMathBackend>::from_view_owned(&view, tier, sr as f32, false)
                     .unwrap();
-            let (mut vm_l, mut vm_r) = (vec![0.0_f32; n], vec![0.0_f32; n]);
-            vm.process_block(&in_l32, &in_r32, &mut vm_l, &mut vm_r)
+            let lat = vm.get_latency_samples();
+            let mut in_pad_l = in_l32.clone();
+            in_pad_l.resize(n + lat, 0.0);
+            let mut in_pad_r = in_r32.clone();
+            in_pad_r.resize(n + lat, 0.0);
+            let (mut vm_l, mut vm_r) = (vec![0.0_f32; n + lat], vec![0.0_f32; n + lat]);
+            vm.process_block(&in_pad_l, &in_pad_r, &mut vm_l, &mut vm_r)
                 .unwrap();
             let buf = eval_model_pass2_audio(&runner, &model, &in_l, &in_r, q_count).unwrap();
-            assert_eq!(buf.os2x, q_count > 4);
+            assert!(buf.os2x);
             let (mut sig_sq, mut err_sq) = (0.0_f64, 0.0_f64);
             for t in 16..n {
-                let (vl, vr) = (f64::from(vm_l[t]), f64::from(vm_r[t]));
+                let (vl, vr) = (f64::from(vm_l[lat + t]), f64::from(vm_r[lat + t]));
                 sig_sq += vl * vl + vr * vr;
                 err_sq += (buf.pred_l[t] - vl).powi(2) + (buf.pred_r[t] - vr).powi(2);
             }

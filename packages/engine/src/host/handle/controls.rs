@@ -215,6 +215,33 @@ impl DnamHostHandle {
         res
     }
 
+    /// Synchronizes live `"TSYN"` `Q64`/`Q32` phase locking from host beat position and BPM.
+    pub fn sync_transport_beat_phase(
+        &self,
+        beat_pos: f64,
+        bpm: f32,
+        subdivision_override: Option<TempoSubdivision>,
+        phase_offset_q32: u32,
+        jump_policy: dnam_vm::control::TransportJumpPolicy,
+    ) -> u32 {
+        let mut audio_ctx = self.audio.lock();
+        let mut prod = self.producer.lock();
+        audio_ctx.poll_and_drain();
+        let synced = audio_ctx.swap_audio.engine_mut().sync_transport_beat_phase(
+            beat_pos,
+            bpm,
+            subdivision_override,
+            phase_offset_q32,
+            jump_policy,
+        );
+        if bpm.is_finite() {
+            prod.producer.set_tempo_bpm_shadow_only(bpm);
+        }
+        audio_ctx.publish_telemetry();
+        prod.publish_shadow_telemetry(&self.audio_telemetry_reader);
+        synced
+    }
+
     /// Applies a named preset atomically (`ref[dsp.ctrl.switch.conditional-batch]`) without
     /// blocking on an active audio block.
     pub fn apply_preset(&self, preset_id: &str) -> Result<(), DnamError> {

@@ -4,7 +4,6 @@
 #![forbid(unsafe_code)]
 
 use dnam_kernels::catmull_rom_hermite_f32;
-use dnam_vm::OFFLINE_BOUNCE_PDC_SAMPLES;
 use dnam_vm::math::{
     F64_INT_EXACT_THRESHOLD, IEEE754_F64_EXP_ALL_ONES, IEEE754_F64_EXP_BIAS,
     IEEE754_F64_MANTISSA_BITS, IEEE754_F64_MAX_NORMAL_BIASED_EXP, IEEE754_F64_RSQRT_SEED,
@@ -269,8 +268,11 @@ const _: () = assert!(
     ParallelAlignmentMode::FullBand64Tap
         .timing_at_oversampling(4, 0.0)
         .2
-        == 43
+        == 31
 );
+const _: () = assert!(ParallelAlignmentMode::FullBand64Tap.pdc_host_samples(7) == 38);
+const _: () = assert!(ParallelAlignmentMode::FullBand64Tap.pdc_host_samples(37) == 68);
+const _: () = assert!(ParallelAlignmentMode::FullBand64Tap.pdc_host_samples(31) == 62);
 const _: () = assert!(ParallelAlignmentMode::FullBand64Tap.required_history_samples(4) == 157);
 
 impl ParallelAlignmentMode {
@@ -307,9 +309,8 @@ impl ParallelAlignmentMode {
         }
     }
 
-    /// Returns `(base_offset_b, effective_delay_samples, combined_pdc_host_samples)` at oversampling
-    /// factor `oversampling` (`1` or `4`, `ref[dsp.router.parallel-alignment]`,
-    /// `ref[arch.bounce.oversampling]`).
+    /// Returns `(base_offset_b, effective_delay_samples, centering_offset_g)` at oversampling
+    /// factor `oversampling` (`ref[dsp.router.parallel-alignment]`).
     #[inline]
     #[must_use]
     pub const fn timing_at_oversampling(
@@ -321,12 +322,7 @@ impl ParallelAlignmentMode {
         let g = self.centering_offset_host_samples();
         let b = (m - 1) * g;
         let d_eff = (m * g) as f64 + delta_samples_eff;
-        let pdc_host = if m == 4 {
-            g + OFFLINE_BOUNCE_PDC_SAMPLES
-        } else {
-            g
-        };
-        (b, d_eff, pdc_host)
+        (b, d_eff, g)
     }
 
     /// Returns minimum per-channel history samples required (`B + K`; `157` at `4x` `FullBand64Tap`).
@@ -338,12 +334,12 @@ impl ParallelAlignmentMode {
         (m - 1) * g + self.tap_count()
     }
 
-    /// Returns combined host-sample PDC (`g` live, `g + 12` under `4x` offline bounce).
+    /// Returns combined host-sample PDC (`G + vm_latency_samples`: e.g., `38` Live, `68` or `62` Master
+    /// under `FullBand64Tap`).
     #[inline]
     #[must_use]
-    pub const fn pdc_host_samples(self, offline_bounce: bool) -> usize {
-        let m = if offline_bounce { 4 } else { 1 };
-        self.timing_at_oversampling(m, 0.0).2
+    pub const fn pdc_host_samples(self, vm_latency_samples: usize) -> usize {
+        self.centering_offset_host_samples() + vm_latency_samples
     }
 }
 
@@ -404,21 +400,23 @@ mod tests {
             ParallelAlignmentMode::MinLatency4Tap.centering_offset_host_samples(),
             1
         );
+        assert_eq!(ParallelAlignmentMode::MinLatency4Tap.pdc_host_samples(0), 1);
+        assert_eq!(ParallelAlignmentMode::FullBand64Tap.pdc_host_samples(7), 38);
         assert_eq!(
-            ParallelAlignmentMode::MinLatency4Tap.pdc_host_samples(false),
-            1
+            ParallelAlignmentMode::FullBand64Tap.pdc_host_samples(37),
+            68
         );
         assert_eq!(
-            ParallelAlignmentMode::FullBand64Tap.pdc_host_samples(true),
-            43
+            ParallelAlignmentMode::FullBand64Tap.pdc_host_samples(31),
+            62
         );
         assert_eq!(ParallelAlignmentMode::MinLatency4Tap.kaiser_beta(), 0.0);
 
-        let (b_4x, d_eff_4x, pdc_4x) =
+        let (b_4x, d_eff_4x, g_full) =
             ParallelAlignmentMode::FullBand64Tap.timing_at_oversampling(4, 5.5);
         assert_eq!(b_4x, 93);
         assert!((d_eff_4x - 129.5).abs() < 1.0e-12);
-        assert_eq!(pdc_4x, 43);
+        assert_eq!(g_full, 31);
         assert_eq!(
             ParallelAlignmentMode::FullBand64Tap.required_history_samples(4),
             157

@@ -128,10 +128,16 @@ const A3_S4_1: usize = ARENA_PRO_BYTES
 const A3_KAUTZ: usize = ARENA_PRO_BYTES + offset_of!(Arena3UltraDeltaWire, conv_kautz_ultra);
 const A3_RO: usize = ARENA_PRO_BYTES + offset_of!(Arena3UltraDeltaWire, linear_readout_ultra);
 const A3_CTRL: usize = ARENA_PRO_BYTES + offset_of!(Arena3UltraDeltaWire, control_bus_ultra_delta);
-const A3_OU_Z_ULTRA_START: usize = A3_CTRL
+const A3_LATENT_CTRL_RECLAIMED_START: usize = A3_CTRL
     + offset_of!(Arena3ControlBusWire, stage_latent_ctrl_ultra_fp16)
     + 160 * core::mem::size_of::<u16>();
-const A3_OU_Z_ULTRA_END: usize = A3_OU_Z_ULTRA_START + 4 * core::mem::size_of::<u16>();
+const A3_LATENT_CTRL_RECLAIMED_END: usize =
+    A3_LATENT_CTRL_RECLAIMED_START + 4 * core::mem::size_of::<u16>();
+const A0_GRA_LITE_START: usize =
+    offset_of!(Arena0LiteWire, control_bus_lite) + offset_of!(Arena0ControlBusWire, gra_lite);
+const A0_GRA_LITE_END: usize = A0_GRA_LITE_START + 768;
+const A3_GRA_ULTRA_START: usize = A3_CTRL + offset_of!(Arena3ControlBusWire, gra_ultra_delta);
+const A3_GRA_ULTRA_END: usize = A3_GRA_ULTRA_START + 2_432;
 
 /// Complete disjoint Role B `F32` carrier spans across `Arena 0..3` (`2,447` floats total).
 pub(crate) const TARDOS_F32_SPANS: &[TardosSpan] = &[
@@ -357,7 +363,7 @@ pub(crate) const TARDOS_FP16_SPANS: &[TardosSpan] = &[
         is_w_ctrl_role_b: false,
     },
     // Tier 3 (Arena 3): 4,139..5,871 (1,732 Role B U16; excludes b_gamma[584..608], core_mods,
-    // and `ou_to_z_stage_ultra_fp16[4]` at `stage_latent_ctrl_ultra_fp16[160..164]`)
+    // and the reclaimed [160..164] gap in `stage_latent_ctrl_ultra_fp16`)
     TardosSpan {
         tier: 3,
         start_idx: 4_139,
@@ -465,26 +471,56 @@ const _: () = assert!(check_spans_disjoint(
 const _: () = assert!(spans_exclude_byte_range(
     TARDOS_F32_SPANS,
     4,
-    A3_OU_Z_ULTRA_START,
-    A3_OU_Z_ULTRA_END,
+    A3_LATENT_CTRL_RECLAIMED_START,
+    A3_LATENT_CTRL_RECLAIMED_END,
 ));
 const _: () = assert!(spans_exclude_byte_range(
     TARDOS_FP16_SPANS,
     2,
-    A3_OU_Z_ULTRA_START,
-    A3_OU_Z_ULTRA_END,
+    A3_LATENT_CTRL_RECLAIMED_START,
+    A3_LATENT_CTRL_RECLAIMED_END,
 ));
-const _: () = assert!(A0_WCTRL == 3_456);
-const _: () = assert!(A0_TAIL + 4 == 4_484);
-const _: () = assert!(A0_TAIL + 4 + 23 * 4 == 4_576);
-const _: () = assert!(A1_RO == 6_912);
-const _: () = assert!(A2_PRO_RES == 9_856);
-const _: () = assert!(A2_RO == 13_568);
-const _: () = assert!(A3_ULTRA_RES == 20_096);
-const _: () = assert!(A3_RO == 23_296);
-const _: () = assert!(A3_CTRL == 26_880);
-const _: () = assert!(A3_OU_Z_ULTRA_START == 29_952);
-const _: () = assert!(A3_OU_Z_ULTRA_END == 29_960);
+const _: () = assert!(spans_exclude_byte_range(
+    TARDOS_F32_SPANS,
+    4,
+    A0_GRA_LITE_START,
+    A0_GRA_LITE_END,
+));
+const _: () = assert!(spans_exclude_byte_range(
+    TARDOS_FP16_SPANS,
+    2,
+    A0_GRA_LITE_START,
+    A0_GRA_LITE_END,
+));
+const _: () = assert!(spans_exclude_byte_range(
+    TARDOS_F32_SPANS,
+    4,
+    A3_GRA_ULTRA_START,
+    A3_GRA_ULTRA_END,
+));
+const _: () = assert!(spans_exclude_byte_range(
+    TARDOS_FP16_SPANS,
+    2,
+    A3_GRA_ULTRA_START,
+    A3_GRA_ULTRA_END,
+));
+const _: () = assert!(
+    ARENA_LITE_BYTES == 5_440
+        && ARENA_FULL_BYTES == 8_896
+        && ARENA_PRO_BYTES == 17_216
+        && ARENA_ULTRA_BYTES == 30_464
+);
+const _: () = assert!(A0_WCTRL.is_multiple_of(64) && A0_WCTRL < ARENA_LITE_BYTES);
+const _: () = assert!(A0_TAIL + 4 + 23 * 4 <= ARENA_LITE_BYTES);
+const _: () = assert!(A1_RO.is_multiple_of(64) && A1_RO < ARENA_FULL_BYTES);
+const _: () =
+    assert!(A2_PRO_RES.is_multiple_of(4) && A2_RO.is_multiple_of(64) && A2_RO < ARENA_PRO_BYTES);
+const _: () = assert!(
+    A3_ULTRA_RES.is_multiple_of(4)
+        && A3_RO.is_multiple_of(64)
+        && A3_CTRL.is_multiple_of(64)
+        && A3_LATENT_CTRL_RECLAIMED_END <= ARENA_ULTRA_BYTES
+);
 
 #[cfg(test)]
 mod tests {
@@ -502,14 +538,14 @@ mod tests {
         assert!(spans_exclude_byte_range(
             f32_spans,
             4,
-            A3_OU_Z_ULTRA_START,
-            A3_OU_Z_ULTRA_END,
+            A3_LATENT_CTRL_RECLAIMED_START,
+            A3_LATENT_CTRL_RECLAIMED_END,
         ));
         assert!(spans_exclude_byte_range(
             fp16_spans,
             2,
-            A3_OU_Z_ULTRA_START,
-            A3_OU_Z_ULTRA_END,
+            A3_LATENT_CTRL_RECLAIMED_START,
+            A3_LATENT_CTRL_RECLAIMED_END,
         ));
         assert!(!check_spans_disjoint(f32_spans, 4, ARENA_LITE_BYTES));
 

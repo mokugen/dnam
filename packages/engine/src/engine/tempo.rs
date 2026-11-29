@@ -294,11 +294,6 @@ mod tests {
         assert_eq!(engine.preamble().num_controls, 2);
         assert_eq!(engine.verification_status(), &VerificationStatus::Unsigned);
 
-        assert!(!engine.live_analog_drift_enabled());
-        engine.set_live_analog_drift(true);
-        assert!(engine.live_analog_drift_enabled());
-        engine.set_live_analog_drift(false);
-
         engine.apply_preset("lead_boost").unwrap();
         assert!(engine.apply_preset("missing").is_err());
 
@@ -532,5 +527,142 @@ mod tests {
             &mut r_out,
         );
         assert_eq!(l_out, [0.25, -0.5, 0.75, -0.25]);
+    }
+
+    #[test]
+    fn test_sync_tempo_without_header_tsyn_subdivision_override_and_beat_phase() {
+        use crate::DynamicDnamEngine;
+        use crate::container::build_dnam_container_from_dnam_bin;
+        use crate::host::DnamHostHandle;
+        use dnam_vm::bin::{
+            Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, DNBN_FLAG_STEREO_OUT,
+            DnamBinBuildInput, TempoSyncEntryWire, encode_dnam_bin,
+        };
+        use dnam_vm::control::TransportJumpPolicy;
+        use zerocopy::FromZeros;
+        use zerocopy::byteorder::little_endian::{F32, U16, U32};
+
+        let mut header = DnamJsonHeader::default_reference();
+        header.io_config.capabilities.tempo_sync_capable = true;
+        header.controls_schema = alloc::vec![ControlSchemaDef {
+            id: String::from("delay_ms"),
+            name: String::from("Delay"),
+            kind: ControlKind::Range,
+            unit: Some(String::from("ms")),
+            lobatto_degree: Some(2),
+            anchor_nodes_norm: Some(alloc::vec![0.0, -1.0, 1.0]),
+            declared_range: Some([20.0, 1000.0]),
+            safe_clamped_range: Some([20.0, 1000.0]),
+            default: serde_json::json!(200.0),
+            conditional_bounds: alloc::vec![],
+            represented_switch_options: None,
+            declared_options: None,
+            active_options: None,
+            clamp_warning: None,
+            calibration: Some(ControlCalibration {
+                role: ControlCalibrationRole::DelayTimeMs,
+                lobatto_physical_anchors: Some([20.0, 510.0, 1000.0]),
+                conditional_physical_anchors: alloc::vec![],
+                tempo_sync_default_subdivision: Some(TempoSubdivision::Quarter),
+            }),
+            ui_hints: ControlUiHints::default(),
+            user_metadata: BTreeMap::new(),
+        }];
+        let descriptors = header.compile_clamp_descriptors().unwrap();
+        let wire_ctrls: alloc::vec::Vec<_> = descriptors.iter().map(|d| d.to_wire()).collect();
+        let mut a0 = DnamBinBuildInput::default_arena0_lite();
+        a0.crossbar.cell_desc.tier_flags = U16::new(0x000F);
+        let a1 = Arena1FullDeltaWire::new_zeroed();
+        let a2 = Arena2ProDeltaWire::new_zeroed();
+        let a3 = Arena3UltraDeltaWire::new_zeroed();
+        let tsyn = [TempoSyncEntryWire {
+            ctrl_idx: U16::new(0),
+            switch_ctrl_idx: U16::new(0),
+            switch_opt_idx: 0,
+            has_switch_cond: 0,
+            mode: 0,
+            default_subdiv: TempoSubdivision::Quarter as u8,
+            flags: U32::new(0),
+            div_ratio: F32::new(1.0),
+            bpm_factor: F32::new(1.0),
+            lobatto_anchors: [20.0, 510.0, 1000.0].map(F32::new),
+            declared_min: F32::new(20.0),
+            declared_max: F32::new(1000.0),
+        }];
+        let dbin = encode_dnam_bin(&DnamBinBuildInput {
+            reference_sample_rate_hz: header.sample_rate_train_hz,
+            header_flags: DNBN_FLAG_STEREO_OUT,
+            ext_ring_pow2_frames: 0,
+            ext_ring_lines: 0,
+            ext_ring_format: 0,
+            declared_max_delay_48k: 128,
+            dc_blocker_pole_5hz: header.transport.dc_blocker_pole,
+            tail_time_ms: header.io_config.tail_time_ms,
+            ro_pole_48k: header.linear_readout.ro_pole_48k,
+            switch_xfade_samples: header.transport.switch_xfade_samples,
+            content_hash_prefix: [0; 8],
+            controls: &wire_ctrls,
+            cp1_overflow: &[],
+            tsyn: &tsyn,
+            cext: None,
+            arena0: &a0,
+            arena1: Some(&a1),
+            arena2: Some(&a2),
+            arena3: Some(&a3),
+        })
+        .unwrap();
+        let container = build_dnam_container_from_dnam_bin(&mut header, &dbin).unwrap();
+
+        // Reload into preallocated engine so header() is None and TSYN handles tempo sync.
+        let mut engine = DnamEngine::<ScalarBackend>::with_max_capacity();
+        engine
+            .reload_model_in_place(&container, Tier::Lite, 48_000)
+            .unwrap();
+        assert!(engine.header().is_none());
+
+        assert_eq!(engine.sync_tempo(120.0, None, false), 1);
+        assert!(
+            (engine.clamped_control_values()[0] - 500.0).abs() < 1.0,
+            "Quarter at 120 BPM should resolve to 500 ms, got {}",
+            engine.clamped_control_values()[0]
+        );
+
+        assert_eq!(
+            engine.sync_tempo(120.0, Some(TempoSubdivision::Eighth), false),
+            1
+        );
+        assert!(
+            (engine.clamped_control_values()[0] - 250.0).abs() < 1.0,
+            "Eighth override without header should resolve to 250 ms, got {}",
+            engine.clamped_control_values()[0]
+        );
+
+        let _ = engine.sync_transport_beat_phase(
+            1.25,
+            132.0,
+            Some(TempoSubdivision::Eighth),
+            0,
+            TransportJumpPolicy::ImmediatePhaseLock,
+        );
+        assert!((engine.telemetry_snapshot().tempo_bpm - 132.0).abs() < 1.0e-3);
+
+        let mut dyn_eng = DynamicDnamEngine::from_bytes(&container, Tier::Lite, 48_000).unwrap();
+        let _ = dyn_eng.sync_transport_beat_phase(
+            2.5,
+            140.0,
+            Some(TempoSubdivision::Quarter),
+            0,
+            TransportJumpPolicy::SmoothRelock,
+        );
+
+        let host = DnamHostHandle::from_bytes_owned(&container, Tier::Lite, 48_000).unwrap();
+        let _ = host.sync_transport_beat_phase(
+            3.0,
+            128.0,
+            Some(TempoSubdivision::Sixteenth),
+            0,
+            TransportJumpPolicy::ImmediatePhaseLock,
+        );
+        assert!((host.telemetry_snapshot().tempo_bpm - 128.0).abs() < 1.0e-3);
     }
 }

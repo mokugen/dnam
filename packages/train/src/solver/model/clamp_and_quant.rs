@@ -5,15 +5,14 @@
 use core::f64::consts::PI;
 
 use dnam_kernels::{
-    MAX_PARALRU_DUHEM_GAMMA_F32, MAX_PARALRU_R_F32, MAX_SVF_K_NL, MIN_TPT_G, TANK_MAX_G_LIN_F32,
-    TANK_MAX_SIGMA_SAT_F32, TANK_MAX_SIGMA_SAT_FP16, f32_to_fp16, fp16_to_f32,
-    pack_wf_mix_and_rect_sign_fp16, unpack_wf_mix_and_rect_sign_fp16,
+    FP16_FINITE_MAX_F32, MAX_PARALRU_DUHEM_GAMMA_F32, MAX_PARALRU_R_F32, MAX_SVF_K_NL, MIN_TPT_G,
+    SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL, TANK_MAX_G_LIN_F32, TANK_MAX_SIGMA_SAT_F32,
+    TANK_MAX_SIGMA_SAT_FP16, f32_to_fp16, fp16_to_f32,
 };
-use dnam_vm::SONA_CORE_QUAD_BLOCK_AND_LOCAL;
 use dnam_vm::math::TANK_DC_BLOCKER_48K_F32;
 
 use crate::control::stability::{
-    MAX_RO_POLE_48K_F32, MAX_RO_POLE_48K_F64, MIN_DELAY_CROSSBAR_SAMP,
+    MAX_RO_POLE_48K_F32, MAX_RO_POLE_48K_F64, MIN_DELAY_CROSSBAR_SAMP, MIN_DELAY_CROSSBAR_V4_SAMP,
 };
 
 use super::SonaModelF64;
@@ -90,9 +89,10 @@ fn clamp_core_quad_f64(q: &mut CoreQuadF64, is_block0: bool) {
             f64::from(dnam_kernels::MAX_G_PRE_GAIN),
             1.0,
         );
-        q.d_pre[l] = sanitize_clamp(q.d_pre[l], 0.0, 1.0e12, 0.0);
-        q.se_w_sq[l] = sanitize_clamp(q.se_w_sq[l], 0.0, 1.0e6, 0.0);
-        q.se_d_bus[l] = sanitize_clamp(q.se_d_bus[l], 0.0, 1.0e12, 0.0);
+        let fp16_max = f64::from(FP16_FINITE_MAX_F32);
+        q.d_pre[l] = sanitize_clamp(q.d_pre[l], 0.0, fp16_max, 0.0);
+        q.se_w_sq[l] = sanitize_clamp(q.se_w_sq[l], 0.0, fp16_max, 0.0);
+        q.se_d_bus[l] = sanitize_clamp(q.se_d_bus[l], 0.0, fp16_max, 0.0);
         q.lin_mix[l] = sanitize_clamp(q.lin_mix[l], 0.0, 1.0, 0.0);
         q.out_gain[l] = sanitize_clamp(
             q.out_gain[l],
@@ -132,16 +132,6 @@ fn clamp_prefix_f64(pfx: &mut TierReadoutPrefixF64) {
     }
 }
 
-#[inline]
-fn fold_kautz_r_low_with_dr(r_low: f64, dr: f64) -> f64 {
-    let dr_pos = if dr.is_finite() && dr > 0.0 { dr } else { 0.0 };
-    if r_low.is_finite() {
-        r_low + 0.5 * dr_pos
-    } else {
-        0.0
-    }
-}
-
 /// Enforces all canonical Table-4 bounds across `SonaModelF64` (including Block 0 `svf_k_nl` and
 /// zeroed `svf_k_nl` on Blocks 1..3, plus `Op-T` `scat_psi`).
 pub(super) fn clamp_model_stability_bounds(model: &mut SonaModelF64, crossbar_coupled: bool) {
@@ -149,10 +139,8 @@ pub(super) fn clamp_model_stability_bounds(model: &mut SonaModelF64, crossbar_co
     model.op_n_pre_gamma_bc = sanitize_clamp(model.op_n_pre_gamma_bc, 0.0, 1.0, 0.0);
     model.op_n_pre_zoh_hold_depth = sanitize_clamp(model.op_n_pre_zoh_hold_depth, 0.0, 0.9999, 0.0);
     model.op_n_pre_beta_q = sanitize_clamp(model.op_n_pre_beta_q, 0.0, 16.0, 0.0);
+    model.op_n_pre_kappa_h = sanitize_clamp(model.op_n_pre_kappa_h, 0.0, 1.0, 0.0);
     model.tank_dry_mix = sanitize_clamp(model.tank_dry_mix, -2.0, 2.0, 1.0);
-    model.os_up_quad_coeff = sanitize_clamp(model.os_up_quad_coeff, -0.20, 0.05, -0.125);
-    model.os_dec_c_prev1 = sanitize_clamp(model.os_dec_c_prev1, 0.0, 0.28, 0.15);
-    model.os_dec_c0 = sanitize_clamp(model.os_dec_c0, 0.0, 0.55, 0.50);
     for t in &mut model.tier_gain_trim {
         *t = sanitize_clamp(*t, 0.0625, 16.0, 1.0);
     }
@@ -166,11 +154,45 @@ pub(super) fn clamp_model_stability_bounds(model: &mut SonaModelF64, crossbar_co
         }
     }
     for (q_idx, q) in model.core_quads.iter_mut().enumerate() {
-        let is_block0 = SONA_CORE_QUAD_BLOCK_AND_LOCAL[q_idx].0 == 0;
+        let is_block0 = SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL[q_idx].0 == 0;
         clamp_core_quad_f64(q, is_block0);
     }
     let g_lo = f64::from(MIN_TPT_G);
     let r_hi = f64::from(MAX_PARALRU_R_F32);
+    for fs in &mut model.front_svf {
+        for l in 0..4 {
+            fs.front_svf_g[l] = sanitize_clamp(fs.front_svf_g[l], g_lo, 64.0, 0.25);
+            fs.front_svf_k[l] = sanitize_clamp(
+                fs.front_svf_k[l],
+                0.0,
+                8.0,
+                core::f64::consts::FRAC_1_SQRT_2,
+            );
+            fs.front_c_lp[l] = sanitize_clamp(fs.front_c_lp[l], -16.0, 16.0, 0.0);
+            fs.front_c_bp[l] = sanitize_clamp(fs.front_c_bp[l], -16.0, 16.0, 0.0);
+            fs.front_c_u[l] = sanitize_clamp(fs.front_c_u[l], -16.0, 16.0, 1.0);
+        }
+    }
+    for er in &mut model.er_sparse {
+        for i in 0..8 {
+            er.tap_delay_48k[i] = er.tap_delay_48k[i].min(1020);
+            er.tap_gain_ll[i] = sanitize_clamp(er.tap_gain_ll[i], -16.0, 16.0, 0.0);
+            er.tap_gain_lr[i] = sanitize_clamp(er.tap_gain_lr[i], -16.0, 16.0, 0.0);
+            er.tap_gain_rl[i] = sanitize_clamp(er.tap_gain_rl[i], -16.0, 16.0, 0.0);
+            er.tap_gain_rr[i] = sanitize_clamp(er.tap_gain_rr[i], -16.0, 16.0, 0.0);
+        }
+    }
+    model.sense_vca_theta_lin = sanitize_clamp(model.sense_vca_theta_lin, 0.0, 64.0, 0.0);
+    model.sense_vca_c_knee = sanitize_clamp(model.sense_vca_c_knee, 1.0e-6, 16.0, 1.0);
+    model.sense_vca_b_makeup = sanitize_clamp(model.sense_vca_b_makeup, -5.0, 4.0, 0.0);
+    model.sense_vca_s_slope = sanitize_clamp(model.sense_vca_s_slope, 0.0, 4.0, 0.0);
+    model.sense_vca_l_scale = sanitize_clamp(model.sense_vca_l_scale, -16.0, 16.0, 0.0);
+    model.sense_peak_rms_mix = sanitize_clamp(model.sense_peak_rms_mix, 0.0, 1.0, 0.0);
+    model.op_p_pole_trk = sanitize_clamp(model.op_p_pole_trk, 0.0, r_hi, 0.0);
+    model.op_p_alpha_oct = sanitize_clamp(model.op_p_alpha_oct, -4.0, 4.0, 0.0);
+    model.op_p_beta_oc2 = sanitize_clamp(model.op_p_beta_oc2, -4.0, 4.0, 0.0);
+    model.op_p_stereo_mix = sanitize_clamp(model.op_p_stereo_mix, -4.0, 4.0, 0.0);
+    model.op_p_sub_band_mix = sanitize_clamp(model.op_p_sub_band_mix, -4.0, 4.0, 0.0);
     let sr = sanitize_clamp(model.sample_rate_hz, 44_100.0, 96_000.0, 48_000.0);
     let phasor_lim = 0.49 * sr;
     for i in 0..4 {
@@ -237,10 +259,16 @@ pub(super) fn clamp_model_stability_bounds(model: &mut SonaModelF64, crossbar_co
     };
     let g_loop_max = f64::from(TANK_MAX_G_LIN_F32);
     let r_dc_fallback = f64::from(TANK_DC_BLOCKER_48K_F32);
-    for tq in &mut model.transport_quads {
+    for (q, tq) in model.transport_quads.iter_mut().enumerate() {
         for k in 0..4 {
+            let [wl, wr] = model.opt_to_lr[q * 4 + k];
+            let lane_floor = if wl.abs() > 0.0 || wr.abs() > 0.0 {
+                MIN_DELAY_CROSSBAR_V4_SAMP
+            } else {
+                tau_floor
+            };
             tq.delay_samples[k] =
-                sanitize_clamp(tq.delay_samples[k], tau_floor, 48_000.0, tau_floor);
+                sanitize_clamp(tq.delay_samples[k], lane_floor, 48_000.0, lane_floor);
             tq.ramp_spans_samples[k] = sanitize_clamp(tq.ramp_spans_samples[k], 0.0, 48_000.0, 0.0);
             tq.lfo_depths[k] = sanitize_clamp(tq.lfo_depths[k], 0.0, 512.0, 0.0);
             tq.input_gains[k] = sanitize_clamp(tq.input_gains[k], -2.0, 2.0, 0.0);
@@ -252,22 +280,35 @@ pub(super) fn clamp_model_stability_bounds(model: &mut SonaModelF64, crossbar_co
         tq.r_dc = sanitize_clamp(tq.r_dc, 0.95, f64::from(MAX_PARALRU_R_F32), r_dc_fallback);
         tq.damp_pole = sanitize_clamp(tq.damp_pole, 0.0, 0.9995, 0.0);
         tq.lfo_rate_hz = sanitize_clamp(tq.lfo_rate_hz, 0.0, 16.0, 0.0);
-        tq.ramp_rate_hz = sanitize_clamp(tq.ramp_rate_hz, -16.0, 16.0, 0.0);
+        tq.ramp_rate_hz = sanitize_clamp(tq.ramp_rate_hz, -64.0, 64.0, 0.0);
         tq.fb_psi = sanitize_clamp(tq.fb_psi, -PI, PI, 0.0);
         tq.scat_psi = sanitize_clamp(tq.scat_psi, -PI, PI, 0.0);
         tq.sigma_knee = sanitize_clamp(tq.sigma_knee, 1.0e-3, 0.984_375, 0.984_375);
         tq.freeze_mix = sanitize_clamp(tq.freeze_mix, 0.0, 0.999, 0.0);
         tq.window_depth = sanitize_clamp(tq.window_depth, 0.0, 1.0, 0.0);
+        for k in 0..4 {
+            tq.lfo_rate_ratio[k] = sanitize_clamp(tq.lfo_rate_ratio[k], 0.0, 16.0, 1.0);
+            tq.m_tap[k] = sanitize_clamp(tq.m_tap[k], -4.0, 4.0, 1.0);
+        }
+        for cell in &mut tq.m_series {
+            *cell = sanitize_clamp(*cell, -4.0, 4.0, 0.0);
+        }
+        tq.m_fb_alpha = sanitize_clamp(tq.m_fb_alpha, -1.0, 1.0, 1.0);
+        tq.m_fb_beta = sanitize_clamp(tq.m_fb_beta, -PI, PI, 0.0);
+        tq.am_depth = sanitize_clamp(tq.am_depth, 0.0, 1.0, 0.0);
+        tq.eta_even = sanitize_clamp(tq.eta_even, -1.0, 1.0, 0.0);
+        tq.alpha_sum_fb = sanitize_clamp(tq.alpha_sum_fb, -1.0, 1.0, 0.0);
+        tq.freeze_ortho_mix = sanitize_clamp(tq.freeze_ortho_mix, 0.0, 1.0, 0.0);
     }
     let theta_max = f64::from(core::f32::consts::PI - 1.0e-4);
     for k in &mut model.kautz {
-        let r_raw = fold_kautz_r_low_with_dr(k.r_low, k.dr);
-        k.r_low = if !r_raw.is_finite() || r_raw <= 0.0 {
+        k.r_low = if !k.r_low.is_finite() || k.r_low <= 0.0 {
             0.0
         } else {
-            r_raw.clamp(0.25, 0.9995)
+            k.r_low.clamp(0.25, 0.9995)
         };
-        k.dr = 0.0;
+        k.onset_delay_samp = k.onset_delay_samp.min(1023);
+        k.c_cross = sanitize_clamp(k.c_cross, -8.0, 8.0, 0.0);
         k.theta = sanitize_clamp(k.theta, 0.0, theta_max, 0.0);
         k.b_gamma = sanitize_clamp(k.b_gamma, 0.0, 8.0, 0.0);
         k.c_re_l = sanitize_clamp(k.c_re_l, -8.0, 8.0, 0.0);
@@ -303,7 +344,7 @@ pub fn snap_non_readout_fp16(model: &mut SonaModelF64) {
     let pi_f32 = core::f32::consts::PI;
 
     for (q_idx, q) in model.core_quads.iter_mut().enumerate() {
-        let is_block0 = SONA_CORE_QUAD_BLOCK_AND_LOCAL[q_idx].0 == 0;
+        let is_block0 = SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL[q_idx].0 == 0;
         for l in 0..4 {
             q.svf_g[l] = snap_f32(q.svf_g[l], MIN_TPT_G, 64.0, 0.125);
             q.lru_alpha_rel[l] = snap_f32(q.lru_alpha_rel[l], 0.0, r_hi, 0.995);
@@ -342,20 +383,12 @@ pub fn snap_non_readout_fp16(model: &mut SonaModelF64) {
                 1.0,
             );
 
-            let wf = if q.wavefolder_mix[l].is_finite() {
-                (q.wavefolder_mix[l] as f32).clamp(0.0, 1.0)
+            q.wavefolder_mix[l] = snap_fp16(q.wavefolder_mix[l], 0.0, 1.0, 0.0);
+            q.rect_sign[l] = if q.rect_sign[l].is_finite() && q.rect_sign[l] < 0.0 {
+                -1.0
             } else {
-                0.0
+                1.0
             };
-            let rs = if q.rect_sign[l].is_finite() && q.rect_sign[l] < 0.0 {
-                -1.0_f32
-            } else {
-                1.0_f32
-            };
-            let (wf_q, rs_q) =
-                unpack_wf_mix_and_rect_sign_fp16(pack_wf_mix_and_rect_sign_fp16(wf, rs));
-            q.wavefolder_mix[l] = f64::from(wf_q);
-            q.rect_sign[l] = f64::from(rs_q);
         }
     }
 
@@ -371,23 +404,76 @@ pub fn snap_non_readout_fp16(model: &mut SonaModelF64) {
 
     model.op_n_pre_gamma_bc = snap_f32(model.op_n_pre_gamma_bc, 0.0, 1.0, 0.0);
     model.op_n_pre_zoh_hold_depth = snap_f32(model.op_n_pre_zoh_hold_depth, 0.0, 0.9999, 0.0);
-    model.op_n_pre_beta_q = snap_f32(model.op_n_pre_beta_q, 0.0, 16.0, 0.0);
+    model.op_n_pre_beta_q = snap_fp16(model.op_n_pre_beta_q, 0.0, 16.0, 0.0);
+    model.op_n_pre_kappa_h = snap_fp16(model.op_n_pre_kappa_h, 0.0, 1.0, 0.0);
 
-    for tq in &mut model.transport_quads {
+    for fs in &mut model.front_svf {
+        for l in 0..4 {
+            fs.front_svf_g[l] = snap_f32(fs.front_svf_g[l], MIN_TPT_G, 64.0, 0.25);
+            fs.front_svf_k[l] = snap_fp16(fs.front_svf_k[l], 0.0, 8.0, sqrt_half);
+            fs.front_c_lp[l] = snap_fp16(fs.front_c_lp[l], -16.0, 16.0, 0.0);
+            fs.front_c_bp[l] = snap_fp16(fs.front_c_bp[l], -16.0, 16.0, 0.0);
+            fs.front_c_u[l] = snap_fp16(fs.front_c_u[l], -16.0, 16.0, 1.0);
+        }
+    }
+    for er in &mut model.er_sparse {
+        for i in 0..8 {
+            er.tap_delay_48k[i] = er.tap_delay_48k[i].min(1020);
+            er.tap_gain_ll[i] = snap_fp16(er.tap_gain_ll[i], -16.0, 16.0, 0.0);
+            er.tap_gain_lr[i] = snap_fp16(er.tap_gain_lr[i], -16.0, 16.0, 0.0);
+            er.tap_gain_rl[i] = snap_fp16(er.tap_gain_rl[i], -16.0, 16.0, 0.0);
+            er.tap_gain_rr[i] = snap_fp16(er.tap_gain_rr[i], -16.0, 16.0, 0.0);
+        }
+    }
+    model.sense_vca_theta_lin = snap_f32(model.sense_vca_theta_lin, 0.0, 64.0, 0.0);
+    model.sense_vca_c_knee = snap_f32(model.sense_vca_c_knee, 1.0e-6, 16.0, 1.0);
+    model.sense_vca_b_makeup = snap_fp16(model.sense_vca_b_makeup, -5.0, 4.0, 0.0);
+    model.sense_vca_s_slope = snap_fp16(model.sense_vca_s_slope, 0.0, 4.0, 0.0);
+    model.sense_vca_l_scale = snap_fp16(model.sense_vca_l_scale, -16.0, 16.0, 0.0);
+    model.sense_peak_rms_mix = snap_fp16(model.sense_peak_rms_mix, 0.0, 1.0, 0.0);
+    model.op_p_pole_trk = snap_f32(model.op_p_pole_trk, 0.0, r_hi, 0.0);
+    model.op_p_alpha_oct = snap_fp16(model.op_p_alpha_oct, -4.0, 4.0, 0.0);
+    model.op_p_beta_oc2 = snap_fp16(model.op_p_beta_oc2, -4.0, 4.0, 0.0);
+    model.op_p_stereo_mix = snap_fp16(model.op_p_stereo_mix, -4.0, 4.0, 0.0);
+    model.op_p_sub_band_mix = snap_fp16(model.op_p_sub_band_mix, -4.0, 4.0, 0.0);
+
+    for (q, tq) in model.transport_quads.iter_mut().enumerate() {
         for k in 0..4 {
-            tq.delay_samples[k] = snap_f32(tq.delay_samples[k], 5.0, 48_000.0, 16.0);
+            let [wl, wr] = model.opt_to_lr[q * 4 + k];
+            let lane_floor = if wl.abs() > 0.0 || wr.abs() > 0.0 {
+                MIN_DELAY_CROSSBAR_V4_SAMP as f32
+            } else {
+                5.0
+            };
+            tq.delay_samples[k] = snap_f32(
+                tq.delay_samples[k],
+                lane_floor,
+                48_000.0,
+                lane_floor.max(16.0),
+            );
             tq.ramp_spans_samples[k] = snap_f32(tq.ramp_spans_samples[k], 0.0, 48_000.0, 0.0);
             tq.lfo_depths[k] = snap_fp16(tq.lfo_depths[k], 0.0, 512.0, 0.0);
             tq.input_gains[k] = snap_fp16(tq.input_gains[k], -2.0, 2.0, 0.0);
             tq.wet_tap_l[k] = snap_fp16(tq.wet_tap_l[k], -2.0, 2.0, 0.0);
             tq.wet_tap_r[k] = snap_fp16(tq.wet_tap_r[k], -2.0, 2.0, 0.0);
             tq.allpass_g[k] = snap_fp16(tq.allpass_g[k], -0.75, 0.75, 0.0);
+            tq.lfo_rate_ratio[k] = snap_fp16(tq.lfo_rate_ratio[k], 0.0, 16.0, 1.0);
+            tq.m_tap[k] = snap_fp16(tq.m_tap[k], -4.0, 4.0, 1.0);
         }
+        for cell in &mut tq.m_series {
+            *cell = snap_fp16(*cell, -4.0, 4.0, 0.0);
+        }
+        tq.m_fb_alpha = snap_fp16(tq.m_fb_alpha, -1.0, 1.0, 1.0);
+        tq.m_fb_beta = snap_fp16(tq.m_fb_beta, -pi_f32, pi_f32, 0.0);
+        tq.am_depth = snap_fp16(tq.am_depth, 0.0, 1.0, 0.0);
+        tq.eta_even = snap_fp16(tq.eta_even, -1.0, 1.0, 0.0);
+        tq.alpha_sum_fb = snap_fp16(tq.alpha_sum_fb, -1.0, 1.0, 0.0);
+        tq.freeze_ortho_mix = snap_fp16(tq.freeze_ortho_mix, 0.0, 1.0, 0.0);
         tq.g_loop = snap_f32(tq.g_loop, 0.0, TANK_MAX_G_LIN_F32, 0.0);
         tq.r_dc = snap_f32(tq.r_dc, 0.95, MAX_PARALRU_R_F32, TANK_DC_BLOCKER_48K_F32);
         tq.damp_pole = snap_f32(tq.damp_pole, 0.0, 0.9995, 0.0);
         tq.lfo_rate_hz = snap_f32(tq.lfo_rate_hz, 0.0, 16.0, 0.0);
-        tq.ramp_rate_hz = snap_f32(tq.ramp_rate_hz, -16.0, 16.0, 0.0);
+        tq.ramp_rate_hz = snap_f32(tq.ramp_rate_hz, -64.0, 64.0, 0.0);
         tq.fb_psi = snap_fp16(tq.fb_psi, -pi_f32, pi_f32, 0.0);
         tq.scat_psi = snap_fp16(tq.scat_psi, -pi_f32, pi_f32, 0.0);
         let sk_clamped = if tq.sigma_knee.is_finite() {
@@ -458,9 +544,6 @@ pub fn snap_non_readout_fp16(model: &mut SonaModelF64) {
         TANK_DC_BLOCKER_48K_F32,
     );
     model.tank_dry_mix = snap_fp16(model.tank_dry_mix, -2.0, 2.0, 1.0);
-    model.os_up_quad_coeff = snap_f32(model.os_up_quad_coeff, -0.20, 0.05, -0.125);
-    model.os_dec_c_prev1 = snap_f32(model.os_dec_c_prev1, 0.0, 0.28, 0.15);
-    model.os_dec_c0 = snap_f32(model.os_dec_c0, 0.0, 0.55, 0.50);
 }
 
 /// Snaps every non-readout and Pass-2 readout/convolver parameter in `SonaModelF64` to its exact
@@ -485,14 +568,14 @@ pub fn snap_model_fp16(model: &mut SonaModelF64) {
     }
     let theta_hi = core::f32::consts::PI - 1.0e-4;
     for kp in &mut model.kautz {
-        let r_raw = fold_kautz_r_low_with_dr(kp.r_low, kp.dr);
-        let r = if !r_raw.is_finite() || r_raw <= 0.0 {
+        let r = if !kp.r_low.is_finite() || kp.r_low <= 0.0 {
             0.0
         } else {
-            (r_raw as f32).clamp(0.25, 0.9995)
+            (kp.r_low as f32).clamp(0.25, 0.9995)
         };
         kp.r_low = f64::from(r);
-        kp.dr = 0.0;
+        kp.onset_delay_samp = kp.onset_delay_samp.min(1023);
+        kp.c_cross = snap_fp16(kp.c_cross, -8.0, 8.0, 0.0);
         kp.theta = snap_f32(kp.theta, 0.0, theta_hi, 0.0);
         kp.b_gamma = snap_f32(kp.b_gamma, 0.0, 8.0, 0.0);
         kp.c_re_l = snap_f32(kp.c_re_l, -8.0, 8.0, 0.0);
@@ -526,12 +609,11 @@ mod tests {
         assert!(model.core_quads[0].wavefolder_mix[3] == 1.0);
         assert!(model.core_quads[0].svf_k_nl[0] > 0.0);
         assert_eq!(model.core_quads[0].svf_k_nl[3], f64::from(MAX_SVF_K_NL));
-        for q_idx in [1_usize, 2, 3, 5, 7, 9] {
+        for q_idx in [1_usize, 2, 3, 5, 6, 7, 9] {
             assert_eq!(model.core_quads[q_idx].svf_k_nl, [0.0; 4]);
         }
-        // Blocks 0 quads 4, 6, 8 preserve clamped svf_k_nl as Block 0 members.
+        // Blocks 0 quads 4, 8 preserve clamped svf_k_nl as Block 0 members.
         assert!(model.core_quads[4].svf_k_nl[0] > 0.0);
-        assert!(model.core_quads[6].svf_k_nl[0] > 0.0);
         assert!(model.core_quads[8].svf_k_nl[0] > 0.0);
         assert!(model.transport_quads[0].sigma_knee <= 0.984_375);
 
@@ -548,10 +630,8 @@ mod tests {
         mod_m.transport_quads[0].r_dc = 0.985;
         mod_m.transport_quads[0].freeze_mix = 1.0;
         mod_m.kautz[0].r_low = 0.10;
-        mod_m.kautz[0].dr = 0.12;
         mod_m.kautz[1].r_low = 0.0;
-        mod_m.kautz[2].r_low = 0.86;
-        mod_m.kautz[2].dr = 0.002;
+        mod_m.kautz[2].r_low = 0.861;
         mod_m.sense_vca_w = [999.0, -999.0, f64::NAN, 12.0];
         mod_m.tiles[0].w_odd_4x4[0][0] = 16.0;
         snap_model_fp16(&mut mod_m);
@@ -560,10 +640,8 @@ mod tests {
         assert!((mod_m.transport_quads[0].r_dc - 0.985).abs() < 1.0e-6);
         assert!(mod_m.transport_quads[0].freeze_mix <= 0.999);
         assert_eq!(mod_m.kautz[0].r_low, 0.25);
-        assert_eq!(mod_m.kautz[0].dr, 0.0);
         assert_eq!(mod_m.kautz[1].r_low, 0.0);
         assert_eq!(mod_m.kautz[2].r_low, f64::from(0.861_f32));
-        assert_eq!(mod_m.kautz[2].dr, 0.0);
         assert_eq!(mod_m.sense_vca_w[0], 512.0);
         assert_eq!(mod_m.sense_vca_w[1], -512.0);
         assert_eq!(mod_m.tiles[0].w_odd_4x4[0][0], 8.0);

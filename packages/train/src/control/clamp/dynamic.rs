@@ -227,7 +227,7 @@ pub struct ExtremeCornerDcReport {
 }
 
 /// Computes the per-slot worst-case dynamic L1 excursion `delta_r = sum_{j=0..8} |w_dyn[r, j]| * m_max[j]`
-/// over columns `8..16` of `w_ctrl` and optional `"CEXT"` `w_ctrl_ext` (`ref[train.audit.phase3.clamp-dynamic]`).
+/// over columns `8..16` of `w_ctrl` and active `GRA` dynamic gate rows (`ref[train.audit.phase3.clamp-dynamic]`).
 #[must_use]
 pub fn compute_dynamic_excursion_bounds_32(view: &DnamBinView<'_>) -> [f64; STAGE_TARGET_SLOTS] {
     let decode_skew_abs = |raw_bits: u16| -> f64 {
@@ -255,12 +255,41 @@ pub fn compute_dynamic_excursion_bounds_32(view: &DnamBinView<'_>) -> [f64; STAG
     };
 
     let mut delta = [0.0_f64; STAGE_TARGET_SLOTS];
-    for (r, d) in delta.iter_mut().enumerate().take(16) {
-        *d = row_l1(&view.arena0.control_bus_lite.w_ctrl[r]);
-    }
-    if let Some(cext) = view.cext {
-        for r in 0..15 {
-            delta[16 + r] = row_l1(&cext.w_ctrl_ext[r]);
+    let mut gra_base =
+        dnam_vm::control::gra::GraBaseWeights::zeros(dnam_vm::control::gra::GraTierProfile::Lite);
+    let mut gra_ultra =
+        dnam_vm::control::gra::GraUltraWeights::zeros(dnam_vm::control::gra::GraTierProfile::Ultra);
+    let mut has_ultra = false;
+    let gra_ok = dnam_vm::control::bus::load::wire_gra::decode_gra_weights(
+        &view.arena0.control_bus_lite,
+        view.arena3.map(|a3| &a3.control_bus_ultra_delta),
+        view.cp1_overflow,
+        &mut gra_base,
+        &mut gra_ultra,
+        &mut has_ultra,
+    )
+    .is_ok();
+    if gra_ok && (gra_base.active || (has_ultra && gra_ultra.active)) {
+        let dyn_rows = if has_ultra && gra_ultra.active {
+            &gra_ultra.dyn_gate.dyn_to_out
+        } else {
+            &gra_base.dyn_gate.dyn_to_out
+        };
+        for (r, d) in delta.iter_mut().enumerate() {
+            let mut sum = 0.0_f64;
+            for j in 0..8 {
+                let w = f64::from(dyn_rows[r][j]);
+                if !w.is_finite() {
+                    sum = f64::INFINITY;
+                    break;
+                }
+                sum += w.abs() * m_max[j];
+            }
+            *d = sum;
+        }
+    } else {
+        for (r, d) in delta.iter_mut().enumerate().take(16) {
+            *d = row_l1(&view.arena0.control_bus_lite.w_ctrl[r]);
         }
     }
     delta[31] = 0.0;
@@ -309,15 +338,15 @@ pub fn eval_static_control_bus_targets(
     let static_z_stage = [q1[0], q1[1], q1[2], q1[3], qu[0], qu[1], qu[2], qu[3]];
 
     let mut targets = [0.0_f64; STAGE_TARGET_SLOTS];
-    for (r, slot_out) in targets.iter_mut().enumerate().take(16) {
-        let wu = is_ultra.then_some(&bus.w_ctrl_ultra[r]);
-        *slot_out = eval_row_static(&bus.w_ctrl[r], wu, &q0, &q1, is_ultra.then_some(&qu));
-    }
-    if bus.cext_present {
-        for r in 0..15 {
-            let wu = is_ultra.then_some(&bus.w_ctrl_ultra_ext[r]);
-            targets[16 + r] =
-                eval_row_static(&bus.w_ctrl_ext[r], wu, &q0, &q1, is_ultra.then_some(&qu));
+    let use_gra = (is_ultra && bus.gra_has_ultra && bus.gra_ultra.active) || bus.gra_base.active;
+    if use_gra && bus.gra_cache.valid {
+        for (slot, dst) in targets.iter_mut().enumerate() {
+            *dst = f64::from(bus.gra_cache.static_flat[slot]);
+        }
+    } else {
+        for (r, slot_out) in targets.iter_mut().enumerate().take(16) {
+            let wu = is_ultra.then_some(&bus.w_ctrl_ultra[r]);
+            *slot_out = eval_row_static(&bus.w_ctrl[r], wu, &q0, &q1, is_ultra.then_some(&qu));
         }
     }
     targets[31] = 0.0;
@@ -498,7 +527,6 @@ mod tests {
     fn build_clean_ultra_dnam_bin(dc_carrier: bool) -> Vec<u8> {
         let mut model = SonaModelF64::new(48_000.0);
         model.ro_pole_48k = 0.99;
-        model.stage_latent_mods.core_mods_ultra = Some(Box::new([[0.05; 120]; 8]));
         for tq in &mut model.transport_quads {
             tq.delay_samples = [32.0; 4];
             tq.g_loop = 0.5;
@@ -536,21 +564,11 @@ mod tests {
             [U16::new(f32_to_fp16(0.5)), U16::new(f32_to_fp16(-0.25))];
         a0.control_bus_lite.w_ctrl[13][8] = F32::new(0.1);
         a0.control_bus_lite.w_ctrl[13][12] = F32::new(-0.2);
-        let cext = view_owned.cext.copied().map(|mut c| {
-            c.w_ctrl_ext[5][10] = F32::new(-0.08);
-            c
-        });
         view_owned.arena0 = &a0;
-        if let Some(ref c) = cext {
-            view_owned.cext = Some(c);
-        }
 
         let delta = compute_dynamic_excursion_bounds_32(&view_owned);
         assert!((delta[13] - (0.1 * 1.5 + 0.2 * 1.0)).abs() < 1.0e-6);
         assert_eq!(delta[31], 0.0);
-        if cext.is_some() {
-            assert!((delta[21] - 0.08 * 1.25).abs() < 1.0e-6);
-        }
 
         let mut bus = ControlBus::<DefaultMathBackend>::from_dnam_bin_owned(
             &view_owned,

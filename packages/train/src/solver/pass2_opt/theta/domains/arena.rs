@@ -16,9 +16,9 @@ const fn core_quad_arena(q: usize) -> u8 {
 #[inline]
 const fn tile_arena(t: usize) -> u8 {
     match t {
-        0..=2 => 0,
-        3..=12 => 1,
-        13..=22 => 2,
+        0..=4 => 0,
+        5..=12 => 1,
+        13..=23 => 2,
         _ => 3,
     }
 }
@@ -45,13 +45,13 @@ const _: () = assert!(
 );
 const _: () = assert!(
     tile_arena(0) == 0
-        && tile_arena(2) == 0
-        && tile_arena(3) == 1
+        && tile_arena(4) == 0
+        && tile_arena(5) == 1
         && tile_arena(12) == 1
         && tile_arena(13) == 2
-        && tile_arena(22) == 2
-        && tile_arena(23) == 3
-        && tile_arena(34) == 3
+        && tile_arena(23) == 2
+        && tile_arena(24) == 3
+        && tile_arena(36) == 3
 );
 const _: () = assert!(
     kautz_arena(0) == 0

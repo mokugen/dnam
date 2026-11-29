@@ -95,6 +95,7 @@ impl<'a> DynamicDnamEngine<'a> {
     }
 
     /// Sets the host ceiling [`Tier`].
+    #[inline(never)]
     pub fn set_max_supported_tier(&mut self, max_tier: Tier) {
         dispatch_engine!(self, e => e.set_max_supported_tier(max_tier))
     }
@@ -105,13 +106,14 @@ impl<'a> DynamicDnamEngine<'a> {
         dispatch_engine!(self, e => e.effective_tier())
     }
 
-    /// Returns `true` when `4x` oversampled Offline Bounce mode is active.
+    /// Returns `true` when `RenderMode::Master` Offline Bounce mode is active.
     #[inline]
     pub const fn offline_bounce(&self) -> bool {
         dispatch_engine!(self, e => e.offline_bounce())
     }
 
-    /// Enables or disables Offline Bounce mode (`4x` polyphase oversampling, `12`-sample PDC).
+    /// Enables or disables Offline Bounce mode (`RenderMode::Master`, `37`/`31`/`0`-sample PDC).
+    #[inline(never)]
     pub fn set_offline_bounce(&mut self, enabled: bool) {
         dispatch_engine!(self, e => e.set_offline_bounce(enabled))
     }
@@ -123,6 +125,7 @@ impl<'a> DynamicDnamEngine<'a> {
     }
 
     /// Enables or disables automatic tier maximization during Offline Bounce.
+    #[inline(never)]
     pub fn set_maximize_tier_on_bounce(&mut self, enabled: bool) {
         dispatch_engine!(self, e => e.set_maximize_tier_on_bounce(enabled))
     }
@@ -133,8 +136,9 @@ impl<'a> DynamicDnamEngine<'a> {
         dispatch_engine!(self, e => e.latency_samples())
     }
 
-    /// Renders a complete stereo buffer in isolated Offline Bounce mode, stripping the 12-sample
-    /// PDC lead-in while preserving live recursive state on `self`.
+    /// Renders a complete stereo buffer in isolated Offline Bounce mode, stripping the
+    /// `RenderMode::Master` PDC lead-in while preserving live recursive state on `self`.
+    #[inline(never)]
     pub fn render_offline_bounce(
         &mut self,
         left_in: &[f32],
@@ -227,6 +231,7 @@ impl<'a> DynamicDnamEngine<'a> {
     }
 
     /// Selects the host shell multi-port routing mode.
+    #[inline(never)]
     pub fn set_routing_mode(&mut self, mode: IoRoutingMode) {
         dispatch_engine!(self, e => e.set_routing_mode(mode))
     }
@@ -260,25 +265,15 @@ impl<'a> DynamicDnamEngine<'a> {
     }
 
     /// Sets or clears bit 2 (`QUAD_FLAG_HOST_WRITE_LOCK`) across all active `TransportQuad`s.
+    #[inline(never)]
     pub fn set_quad_write_enable(&mut self, locked: bool) {
         dispatch_engine!(self, e => e.set_quad_write_enable(locked))
     }
 
     /// Sets or clears host-direct `Op-T` parameter lock.
+    #[inline(never)]
     pub fn set_op_t_write_enable(&mut self, locked: bool) {
         dispatch_engine!(self, e => e.set_op_t_write_enable(locked))
-    }
-
-    /// Enables or disables live Ornstein–Uhlenbeck analog drift.
-    #[inline]
-    pub fn set_live_analog_drift(&mut self, enabled: bool) {
-        dispatch_engine!(self, e => e.set_live_analog_drift(enabled))
-    }
-
-    /// Returns whether live Ornstein–Uhlenbeck analog drift is enabled.
-    #[inline]
-    pub fn live_analog_drift_enabled(&self) -> bool {
-        dispatch_engine!(self, e => e.live_analog_drift_enabled())
     }
 
     /// Sets bypass state and spillover trails behavior.
@@ -294,6 +289,7 @@ impl<'a> DynamicDnamEngine<'a> {
     }
 
     /// Sets post-VM M/S stereo width clamped to `[0.0, 2.0]`.
+    #[inline(never)]
     pub fn set_stereo_width(&mut self, width: f32) {
         dispatch_engine!(self, e => e.set_stereo_width(width))
     }
@@ -350,6 +346,25 @@ impl<'a> DynamicDnamEngine<'a> {
         fold_octave: bool,
     ) -> (f32, usize) {
         dispatch_engine!(self, e => e.register_tap_tempo(subdivision_override, fold_octave))
+    }
+
+    /// Synchronizes live `"TSYN"` `Q64`/`Q32` phase locking from host beat position and BPM.
+    #[inline]
+    pub fn sync_transport_beat_phase(
+        &mut self,
+        beat_pos: f64,
+        bpm: f32,
+        subdivision_override: Option<TempoSubdivision>,
+        phase_offset_q32: u32,
+        jump_policy: dnam_vm::control::TransportJumpPolicy,
+    ) -> u32 {
+        dispatch_engine!(self, e => e.sync_transport_beat_phase(
+            beat_pos,
+            bpm,
+            subdivision_override,
+            phase_offset_q32,
+            jump_policy,
+        ))
     }
 
     /// Applies a preset by string identifier.
@@ -478,7 +493,7 @@ impl<'a> DynamicDnamEngine<'a> {
         dispatch_engine!(self, e => e.step_frame_sona(in_l, in_r, mono_only))
     }
 
-    /// Hot-swaps a new canonical `v3.0` `"sona"` `.dnam` model in-place without heap allocations
+    /// Hot-swaps a new canonical `v4.0` `"sona"` `.dnam` model in-place without heap allocations
     /// (`bytes` must live for `'a`).
     pub fn reload_model_in_place(
         &mut self,
@@ -509,11 +524,6 @@ impl<'a> DynamicDnamEngine<'a> {
     #[inline]
     pub(crate) fn tempo_total_frames(&self) -> u64 {
         dispatch_engine!(self, e => e.tempo_total_frames())
-    }
-
-    #[inline]
-    pub(crate) fn tier_os2x(&self) -> [bool; 4] {
-        dispatch_engine!(self, e => e.tier_os2x())
     }
 
     #[inline]
@@ -576,9 +586,9 @@ mod tests {
             dyn_eng.set_max_supported_tier(Tier::Full);
             dyn_eng.set_offline_bounce(true);
             assert!(dyn_eng.offline_bounce());
-            assert_eq!(dyn_eng.latency_samples(), 12);
+            assert_eq!(dyn_eng.latency_samples(), 37);
             dyn_eng.set_offline_bounce(false);
-            assert_eq!(dyn_eng.latency_samples(), 0);
+            assert_eq!(dyn_eng.latency_samples(), 7);
             dyn_eng.set_maximize_tier_on_bounce(true);
             assert!(dyn_eng.maximize_tier_on_bounce());
             assert_eq!(dyn_eng.effective_tier(), Tier::Lite);

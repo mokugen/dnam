@@ -7,7 +7,7 @@ use dnam_kernels::{
 };
 use dnam_vm::bin::{
     Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, CoreQuadWire,
-    DNBN_FLAG_STEREO_OUT, DnamBinView, KautzSoaBlockWire, SonaCrossbarBlockWire,
+    DNBN_FLAG_STEREO_OUT, DnamBinView, FrontSvfWire, KautzSoaBlockWire, SonaCrossbarBlockWire,
     TRANSPORT_FLAG_EXT_F32, TransportQuadWire,
 };
 use dnam_vm::control::STAGE_TARGET_SLOTS;
@@ -85,11 +85,39 @@ fn clamp_core_quad_wire(cq: &mut CoreQuadWire, is_block0: bool) {
         cq.lru_alpha_rel[l] = clamp_f32_wire(cq.lru_alpha_rel[l], 0.0, MAX_PARALRU_R_F32, 0.0);
         cq.lru_alpha_atk[l] = clamp_f32_wire(cq.lru_alpha_atk[l], 0.0, 1.0, 0.0);
         cq.glu_mix_fp16[l] = clamp_fp16_wire(cq.glu_mix_fp16[l], -4.0, 4.0, 0.0);
+        cq.wavefolder_mix_fp16[l] = clamp_fp16_wire(
+            U16::new(cq.wavefolder_mix_fp16[l].get() & 0x7FFF),
+            0.0,
+            1.0,
+            0.0,
+        );
+        cq.c_kbp_fp16[l] = if is_block0 {
+            clamp_fp16_wire(cq.c_kbp_fp16[l], -16.0, 16.0, 0.0)
+        } else {
+            U16::new(0)
+        };
         cq.svf_k_nl_fp16[l] = if is_block0 {
             clamp_fp16_wire(cq.svf_k_nl_fp16[l], 0.0, MAX_SVF_K_NL, 0.0)
         } else {
             U16::new(0)
         };
+    }
+    cq.rect_sign_mask = U16::new(cq.rect_sign_mask.get() & 0x000F);
+    cq.reserved_rect_pad = [U16::new(0); 3];
+}
+
+fn clamp_front_svf_wire(svf: &mut FrontSvfWire) {
+    for l in 0..4 {
+        svf.front_svf_g[l] = clamp_f32_wire(svf.front_svf_g[l], MIN_TPT_G, 64.0, 0.25);
+        svf.front_svf_k_fp16[l] = clamp_fp16_wire(
+            svf.front_svf_k_fp16[l],
+            0.0,
+            8.0,
+            core::f32::consts::FRAC_1_SQRT_2,
+        );
+        svf.front_c_lp_fp16[l] = clamp_fp16_wire(svf.front_c_lp_fp16[l], -16.0, 16.0, 0.0);
+        svf.front_c_bp_fp16[l] = clamp_fp16_wire(svf.front_c_bp_fp16[l], -16.0, 16.0, 0.0);
+        svf.front_c_u_fp16[l] = clamp_fp16_wire(svf.front_c_u_fp16[l], -16.0, 16.0, 0.0);
     }
 }
 
@@ -103,14 +131,8 @@ fn clamp_kautz_block_wire(kb: &mut KautzSoaBlockWire) {
             0.0
         };
         kb.r_low[l] = F32::new(rl_c);
-        let dr = kb.dr[l].get();
-        let max_dr = (0.9995 - rl_c).max(0.0);
-        let dr_c = if dr.is_finite() {
-            dr.clamp(0.0, max_dr)
-        } else {
-            0.0
-        };
-        kb.dr[l] = F32::new(dr_c);
+        kb.onset_delay_samp[l] = U16::new(kb.onset_delay_samp[l].get().min(1_023));
+        kb.c_cross_fp16[l] = clamp_fp16_wire(kb.c_cross_fp16[l], -8.0, 8.0, 0.0);
         kb.theta[l] = clamp_f32_wire(kb.theta[l], 0.0, theta_hi, 0.0);
         let bg = kb.b_gamma[l].get();
         kb.b_gamma[l] = F32::new(if bg.is_finite() { bg.max(0.0) } else { 0.0 });
@@ -138,8 +160,10 @@ pub fn enforce_arena0_stability_invariants(a0: &mut Arena0LiteWire, ro_pole_48k:
     let pre = &mut a0.crossbar.op_n_pre_base;
     pre.gamma_bc = clamp_f32_wire(pre.gamma_bc, 0.0, 1.0, 0.0);
     pre.zoh_hold_depth = clamp_f32_wire(pre.zoh_hold_depth, 0.0, OP_N_PRE_MAX_ZOH_HOLD_DEPTH, 0.0);
-    pre.beta_q = clamp_f32_wire(pre.beta_q, 0.0, OP_N_PRE_MAX_BETA_Q, 0.0);
+    pre.beta_q_fp16 = clamp_fp16_wire(pre.beta_q_fp16, 0.0, OP_N_PRE_MAX_BETA_Q, 0.0);
+    pre.kappa_h_fp16 = clamp_fp16_wire(pre.kappa_h_fp16, 0.0, 1.0, 0.0);
 
+    clamp_front_svf_wire(&mut a0.front_svf_lite);
     for (idx, cq) in a0.core_quads.iter_mut().enumerate() {
         clamp_core_quad_wire(cq, idx == 0);
     }
@@ -149,13 +173,6 @@ pub fn enforce_arena0_stability_invariants(a0: &mut Arena0LiteWire, ro_pole_48k:
 
     a0.control_bus_lite.tank_dry_mix_fp16 =
         clamp_fp16_wire(a0.control_bus_lite.tank_dry_mix_fp16, -2.0, 2.0, 1.0);
-    let rho_drift = a0.control_bus_lite.rho_drift_train.get();
-    let clamped_rho = if rho_drift.is_finite() && rho_drift > 0.0 {
-        rho_drift.clamp(f32::MIN_POSITIVE, 0.9999)
-    } else {
-        0.999
-    };
-    a0.control_bus_lite.rho_drift_train = F32::new(clamped_rho);
     let trust = a0.control_bus_lite.trust_radius_mh.get();
     let clamped_trust = if trust.is_finite() && trust > 0.0 {
         trust.clamp(0.01, 16.0)
@@ -167,8 +184,9 @@ pub fn enforce_arena0_stability_invariants(a0: &mut Arena0LiteWire, ro_pole_48k:
 }
 
 /// Clamps `Arena0..Arena3` Table-4 stability invariants, Block 0 `{0,4,6,8}` vs zeroed
-/// Blocks `1..3` `{1,2,3,5,7,9}` `svf_k_nl_fp16`, delta transport `scat_psi_fp16`/`flags`/`reserved`,
-/// delta Kautz poles, and delta crossbar reserved slots (`ref[train.audit.phase2.clamp-rail]`).
+/// Blocks `1..3` `{1,2,3,5,7,9}` `svf_k_nl_fp16`/`c_kbp_fp16`, front SVFs, delta transport
+/// `scat_psi_fp16`/`flags`/`reserved`, delta Kautz poles, and delta crossbar reserved slots
+/// (`ref[train.audit.phase2.clamp-rail]`).
 pub fn enforce_arena_block0_k_nl_and_clamp(
     a0: &mut Arena0LiteWire,
     a1: Option<&mut Arena1FullDeltaWire>,
@@ -178,6 +196,7 @@ pub fn enforce_arena_block0_k_nl_and_clamp(
 ) {
     enforce_arena0_stability_invariants(a0, ro_pole_48k);
     if let Some(a1) = a1 {
+        clamp_front_svf_wire(&mut a1.front_svf_full);
         clamp_core_quad_wire(&mut a1.core_quads[0], true);
         clamp_core_quad_wire(&mut a1.core_quads[1], false);
         clamp_transport_quad_wire(&mut a1.transport_full);
@@ -185,7 +204,7 @@ pub fn enforce_arena_block0_k_nl_and_clamp(
         clamp_crossbar_block_wire(&mut a1.crossbar_full);
     }
     if let Some(a2) = a2 {
-        clamp_core_quad_wire(&mut a2.core_quads[0], true);
+        clamp_core_quad_wire(&mut a2.core_quads[0], false);
         clamp_core_quad_wire(&mut a2.core_quads[1], false);
         clamp_transport_quad_wire(&mut a2.transport_pro[0]);
         for kb in &mut a2.conv_kautz_pro {
@@ -194,6 +213,7 @@ pub fn enforce_arena_block0_k_nl_and_clamp(
         clamp_crossbar_block_wire(&mut a2.crossbar_pro);
     }
     if let Some(a3) = a3 {
+        clamp_front_svf_wire(&mut a3.front_svf_ultra);
         clamp_core_quad_wire(&mut a3.core_quads[0], true);
         clamp_core_quad_wire(&mut a3.core_quads[1], false);
         clamp_transport_quad_wire(&mut a3.transport_ultra[0]);
@@ -384,10 +404,9 @@ mod tests {
         let mut a0_rdc = a0_safe;
         a0_rdc.transport_lite.r_dc = F32::new(0.985);
         a0_rdc.transport_lite.sigma_knee_fp16 = U16::new(0xFC00);
-        a0_rdc.conv_kautz_lite[0].r_low[0] = F32::new(0.5);
-        a0_rdc.conv_kautz_lite[0].dr[0] = F32::new(0.999);
-        a0_rdc.conv_kautz_lite[0].r_low[1] = F32::new(0.5);
-        a0_rdc.conv_kautz_lite[0].dr[1] = F32::new(-0.2);
+        a0_rdc.conv_kautz_lite[0].r_low[0] = F32::new(1.05);
+        a0_rdc.conv_kautz_lite[0].onset_delay_samp[0] = U16::new(2_000);
+        a0_rdc.conv_kautz_lite[0].c_cross_fp16[0] = U16::new(f32_to_fp16(12.0));
         enforce_arena0_stability_invariants(&mut a0_rdc, &mut ro_p);
         assert_eq!(a0_rdc.transport_lite.r_dc.get(), 0.985);
         assert_eq!(
@@ -395,8 +414,9 @@ mod tests {
             TANK_MAX_SIGMA_SAT_FP16
         );
         let kb0 = &a0_rdc.conv_kautz_lite[0];
-        assert!(kb0.dr[0].get() >= 0.0 && kb0.r_low[0].get() + kb0.dr[0].get() <= 0.9995 + 1e-6);
-        assert_eq!(kb0.dr[1].get(), 0.0);
+        assert!((kb0.r_low[0].get() - 0.9995).abs() < 1.0e-6);
+        assert_eq!(kb0.onset_delay_samp[0].get(), 1_023);
+        assert_eq!(fp16_to_f32(kb0.c_cross_fp16[0].get()), 8.0);
 
         let mut a0_hot = a0_safe;
         a0_hot.linear_readout_lite.direct_s2_u_gain = [F32::new(12.0), F32::new(12.0)];
@@ -480,8 +500,7 @@ mod tests {
         a1.transport_full.flags = 0x0001 | TRANSPORT_FLAG_EXT_F32;
         a1.transport_full.reserved = 77;
         a1.transport_full.sigma_knee_fp16 = U16::new(0xFC00);
-        a1.conv_kautz_full.r_low[0] = F32::new(0.95);
-        a1.conv_kautz_full.dr[0] = F32::new(0.25);
+        a1.conv_kautz_full.r_low[0] = F32::new(1.02);
         a1.crossbar_full.phasor_stereo_phase_fp16 = [U16::new(f32_to_fp16(9.0)); 8];
         a1.crossbar_full.crossbar_reserved_fp16 = [U16::new(0x3C00); 8];
 
@@ -511,7 +530,7 @@ mod tests {
         assert_eq!(a0.transport_lite.scat_psi_fp16.get(), 0x0000);
         assert_eq!(a0.control_bus_lite.tank_dry_mix_fp16.get(), 0x0000);
 
-        // Block 0 quads {4, 6, 8} clamped; Blocks 1..3 {5, 7, 9} zeroed across Arena1..3.
+        // Block 0 quads {0, 4, 8} clamped; Blocks 1..3 {1..3, 5, 6, 7, 9} zeroed across Arena1..3.
         assert_eq!(a1.core_quads[0].svf_k_nl_fp16[0].get(), 0x0000);
         assert_eq!(
             fp16_to_f32(a1.core_quads[0].svf_k_nl_fp16[1].get()),
@@ -527,7 +546,7 @@ mod tests {
             a1.transport_full.sigma_knee_fp16.get(),
             TANK_MAX_SIGMA_SAT_FP16
         );
-        assert!(a1.conv_kautz_full.r_low[0].get() + a1.conv_kautz_full.dr[0].get() <= 0.99951);
+        assert!(a1.conv_kautz_full.r_low[0].get() <= 0.99951);
         assert_eq!(
             a1.crossbar_full.phasor_stereo_phase_fp16[4..8]
                 .iter()
@@ -540,10 +559,7 @@ mod tests {
             [0; 8]
         );
 
-        assert_eq!(
-            fp16_to_f32(a2.core_quads[0].svf_k_nl_fp16[0].get()),
-            MAX_SVF_K_NL
-        );
+        assert_eq!(a2.core_quads[0].svf_k_nl_fp16.map(U16::get), [0; 4]);
         assert_eq!(a2.core_quads[1].svf_k_nl_fp16.map(U16::get), [0; 4]);
         assert_eq!(a2.transport_pro[0].flags, 0);
         assert!(a2.conv_kautz_pro[1].theta[2].get() < core::f32::consts::PI);

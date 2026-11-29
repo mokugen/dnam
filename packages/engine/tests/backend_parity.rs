@@ -60,9 +60,11 @@ fn test_cross_backend_parity_and_4_io_topologies() {
             .iter()
             .zip(out_dr.iter())
             .fold(0.0_f32, |acc, (&a, &b)| acc.max((a - b).abs()));
+        let tol_l = 1e-4 * out_sl.iter().fold(1.0_f32, |acc, &v| acc.max(v.abs()));
+        let tol_r = 1e-4 * out_sr.iter().fold(1.0_f32, |acc, &v| acc.max(v.abs()));
         assert!(
-            max_err_l < 1e-4 && max_err_r < 1e-4 && out_sl.iter().any(|&v| v.abs() > 1e-5),
-            "Backend parity mismatch on {tier:?}: max_err_l={max_err_l:e}, max_err_r={max_err_r:e}"
+            max_err_l < tol_l && max_err_r < tol_r && out_sl.iter().any(|&v| v.abs() > 1e-5),
+            "Backend parity mismatch on {tier:?}: max_err_l={max_err_l:e} (tol={tol_l:e}), max_err_r={max_err_r:e} (tol={tol_r:e})"
         );
 
         #[cfg(target_arch = "aarch64")]
@@ -111,8 +113,8 @@ fn test_cross_backend_parity_and_4_io_topologies() {
                     .zip(out_arch_r.drain(..))
                     .fold(0.0_f32, |acc, (&a, b)| acc.max((a - b).abs()));
                 assert!(
-                    err_l < 1e-4 && err_r < 1e-4,
-                    "ARM {label} parity mismatch on {tier:?}: err_l={err_l:e}, err_r={err_r:e}"
+                    err_l < tol_l && err_r < tol_r,
+                    "ARM {label} parity mismatch on {tier:?}: err_l={err_l:e} (tol={tol_l:e}), err_r={err_r:e} (tol={tol_r:e})"
                 );
             }
         }
@@ -162,7 +164,7 @@ fn test_cross_backend_parity_and_4_io_topologies() {
                     .iter()
                     .zip(eng_x86_r.drain(..))
                     .fold(0.0_f32, |acc, (&a, b)| acc.max((a - b).abs()));
-                assert!(err_l < 1e-4 && err_r < 1e-4);
+                assert!(err_l < tol_l && err_r < tol_r);
             }
         }
 

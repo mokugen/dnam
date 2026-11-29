@@ -1,13 +1,12 @@
-//! Canonical `CP1` Lobatto ANOVA, exact-subtraction Rank-4/8 FM regression, and 31-slot
-//! orthogonal latent dispatch factorization into `W_ctrl` / `"CEXT"` / `W_ctrl_ultra`
+//! Canonical `CP1` Lobatto ANOVA, exact-subtraction Rank-4/8 FM regression, and `16`-slot
+//! orthogonal latent dispatch factorization into `W_ctrl` / `W_ctrl_ultra`
 //! (`ref[dsp.ctrl.accum.anova-fm]`, `ref[dsp.ctrl.dispatch.matrix]`,
 //! `ref[dsp.ctrl.calib.variance-gating]`).
 
 mod ultra;
 
 use dnam_vm::bin::{
-    Arena0ControlBusWire, Arena3ControlBusWire, CextDispatchWire, ControlClampDescriptorWire,
-    TempoSyncEntryWire,
+    Arena0ControlBusWire, Arena3ControlBusWire, ControlClampDescriptorWire, TempoSyncEntryWire,
 };
 use dnam_vm::control::STAGE_TARGET_SLOTS;
 use dnam_vm::control::cp1::Cp1ContributorSlot;
@@ -232,7 +231,6 @@ fn fit_and_pack_cp1_inner(
 
     let mut a0_cb = Arena0ControlBusWire::new_zeroed();
     let mut a3_cb = Arena3ControlBusWire::new_zeroed();
-    a0_cb.rho_drift_train = F32::new(0.999);
     a0_cb.trust_radius_mh = F32::new(config.trust_radius_mh.clamp(0.01, 16.0));
     a0_cb.rho_head_and_ctrl_tail[0] = a0_cb.trust_radius_mh;
 
@@ -291,7 +289,7 @@ fn fit_and_pack_cp1_inner(
         );
         for f in 0..RANK_BASE_FM {
             if let Some(row) = u_int_fit.get(f) {
-                for d in 0..8 {
+                for d in 0..4 {
                     let w = row[d] as f32;
                     a0_cb.u_int_base[f][d] = F32::new(w);
                     for (i, fm_row) in fm.iter().enumerate() {
@@ -305,25 +303,11 @@ fn fit_and_pack_cp1_inner(
         None
     };
 
-    let mut cext_wire = CextDispatchWire::new_zeroed();
-    let mut need_cext = false;
-    for (s_idx, row) in w_static.iter().enumerate() {
+    for (s_idx, row) in w_static.iter().take(16).enumerate() {
         for c in 0..RANK_STATIC_LATENT {
-            let w = row[c] as f32;
-            if s_idx < 16 {
-                a0_cb.w_ctrl[s_idx][c] = F32::new(w);
-            } else if c >= 4 {
-                if w.abs() > 1.0e-7 {
-                    need_cext = true;
-                }
-                cext_wire.w_ctrl_ext[s_idx - 16][c] = F32::new(w);
-            }
+            a0_cb.w_ctrl[s_idx][c] = F32::new(row[c] as f32);
         }
     }
-    for row in &mut cext_wire.w_ctrl_ext {
-        row[..4].fill(F32::new(0.0));
-    }
-    cext_wire.w_ctrl_ext[15].fill(F32::new(0.0));
 
     if config.fit_ultra {
         let inp = UltraFitInputs {
@@ -343,8 +327,6 @@ fn fit_and_pack_cp1_inner(
         let mut out = UltraFitOutputs {
             slots: &mut slots,
             a3_cb: &mut a3_cb,
-            cext_wire: &mut cext_wire,
-            need_cext: &mut need_cext,
         };
         fit_ultra_dispatch_and_fm(&inp, &mut out);
     }
@@ -355,7 +337,6 @@ fn fit_and_pack_cp1_inner(
     Ok(Cp1WireBundle {
         arena0_cb: a0_cb,
         arena3_cb: a3_cb,
-        cext: need_cext.then_some(cext_wire),
         tsyn: tsyn_rows.to_vec(),
         cp1_overflow,
         contributor_count: slots.len(),
@@ -456,14 +437,11 @@ mod tests {
                 .flatten()
                 .all(|w| w.get() == 0.0)
         );
-        let cext1 = res1.cext.as_ref().unwrap();
         for r in 0..16 {
             for c in 8..16 {
                 assert_eq!(res1.arena0_cb.w_ctrl[r][c].get(), 0.0);
-                assert_eq!(cext1.w_ctrl_ext[r][c].get(), 0.0);
             }
         }
-        assert!(cext1.w_ctrl_ext[15].iter().all(|w| w.get() == 0.0));
 
         let mut a0_1 = DnamBinBuildInput::default_arena0_lite();
         a0_1.control_bus_lite = res1.arena0_cb;
@@ -484,7 +462,7 @@ mod tests {
             controls: &phase1.wire_descriptors,
             cp1_overflow: &res1.cp1_overflow,
             tsyn: &res1.tsyn,
-            cext: res1.cext.as_ref(),
+            cext: None,
             arena0: &a0_1,
             arena1: None,
             arena2: None,
@@ -535,7 +513,6 @@ mod tests {
             fit_and_pack_cp1_audited(&specs10, &p1_10, &samps10, &tsyn, Cp1FitConfig::default())
                 .unwrap();
         assert!(res10.cp1_overflow.starts_with(&CP1_STREAM_MAGIC));
-        assert!(res10.cext.is_some());
         let mut decoded10 = [Cp1ContributorSlot::zero(); 16];
         let m10 = decode_cp1_contributors(
             &res10.arena0_cb,
@@ -673,7 +650,7 @@ mod tests {
             controls: &phase1.wire_descriptors,
             cp1_overflow: &res.cp1_overflow,
             tsyn: &res.tsyn,
-            cext: res.cext.as_ref(),
+            cext: None,
             arena0: &a0,
             arena1: None,
             arena2: None,
@@ -696,7 +673,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cext_cols04_zero_and_so4_rotation_invariance() {
+    fn test_so4_rotation_invariance() {
         let specs: Vec<ControlSpec> = (0..3).map(|_| make_range_spec(-1.0, 1.0)).collect();
         let mut samps = Vec::new();
         for a in [-1.0_f32, 0.0, 1.0] {
@@ -706,10 +683,6 @@ mod tests {
                     st[0] = 0.4 * f64::from(a) + 0.15 * f64::from(a * b);
                     st[1] = -0.3 * f64::from(b);
                     st[2] = 0.25 * f64::from(c);
-                    st[16] = 0.5 * f64::from(a);
-                    st[18] = -0.6 * f64::from(b) + 0.2 * f64::from(a * c);
-                    st[22] = 0.35 * f64::from(c);
-                    st[30] = 0.45 * f64::from(a) - 0.25 * f64::from(c);
                     st[31] = 12.0; // must be ignored/zeroed
                     samps.push(Cp1ControlSample {
                         phys_controls: vec![a, b, c],
@@ -723,16 +696,8 @@ mod tests {
         let phase1 = audit_phase1_controls(&specs, &StageStabilityConstraint::default()).unwrap();
         let res = fit_and_pack_cp1_audited(&specs, &phase1, &samps, &[], Cp1FitConfig::default())
             .unwrap();
-        let cext = res.cext.expect("cext present");
-        for r in 0..16 {
-            for col in 0..4 {
-                assert_eq!(cext.w_ctrl_ext[r][col].get(), 0.0);
-            }
-        }
-        assert!(cext.w_ctrl_ext[15].iter().all(|v| v.get() == 0.0));
-        assert!(cext.w_ctrl_ultra_ext[15].iter().all(|v| v.get() == 0.0));
 
-        // Rotate z_head[0..4] in Arena0 without touching `"CEXT"` -> stage_targets[0..32] invariant!
+        // Rotate z_head[0..4] in Arena0 -> stage_targets[0..16] invariant!
         let make_bin = |cb: &Arena0ControlBusWire, a3_cb: &Arena3ControlBusWire| {
             let mut a0 = DnamBinBuildInput::default_arena0_lite();
             a0.crossbar.cell_desc.tier_flags = zerocopy::byteorder::little_endian::U16::new(0x000F);
@@ -758,7 +723,7 @@ mod tests {
                 controls: &phase1.wire_descriptors,
                 cp1_overflow: &res.cp1_overflow,
                 tsyn: &res.tsyn,
-                cext: Some(&cext),
+                cext: None,
                 arena0: &a0,
                 arena1: Some(&a1),
                 arena2: Some(&a2),

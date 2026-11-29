@@ -1,4 +1,4 @@
-//! Declarative `#[repr(C)]` `zerocopy` wire structs for `.dnam` `v3.0` (`"sona"`) binary headers,
+//! Declarative `#[repr(C)]` `zerocopy` wire structs for `.dnam` `v4.0` (`"sona"`) binary headers,
 //! directories, mutable frames, and `DCRC` records (`ref[sdk.rust.zerocopy-wire-structs]`,
 //! `ref[container.dnam.preamble-directory]`, `ref[container.dnam.mutable-frame]`).
 
@@ -10,11 +10,11 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 pub use dnam_vm::bin::SonaCellDescWire;
 
 /// Fixed 64-byte preamble size (`0..64`, `ref[container.dnam.preamble-directory]`).
-pub const V3_PREAMBLE_SIZE: usize = 64;
+pub const V4_PREAMBLE_SIZE: usize = 64;
 /// Fixed 128-byte directory size (`64..192`, `ref[container.dnam.preamble-directory]`).
-pub const V3_DIRECTORY_SIZE: usize = 128;
+pub const V4_DIRECTORY_SIZE: usize = 128;
 /// Fixed offset where the immutable JSON header begins (`192`, `ref[container.dnam.preamble-directory]`).
-pub const V3_HEADER_OFFSET: usize = V3_PREAMBLE_SIZE + V3_DIRECTORY_SIZE;
+pub const V4_HEADER_OFFSET: usize = V4_PREAMBLE_SIZE + V4_DIRECTORY_SIZE;
 /// Fixed 16-byte `DMU1` mutable frame header size (`ref[container.dnam.mutable-frame]`).
 pub const DMU1_HEADER_SIZE: usize = 16;
 /// Fixed 16-byte `DMUE` mutable footer size (`ref[container.dnam.mutable-frame]`).
@@ -30,7 +30,7 @@ pub const DCRC_RECORD_SIZE: usize = 64;
 pub struct DnamPreambleWire {
     /// ASCII container magic (`b"DNAM"` or `b"DNSL"`).
     pub magic: [u8; 4],
-    /// Wire container major version (`3`).
+    /// Wire container major version (`4`).
     pub version_major: U16,
     /// Wire container minor version (`0`).
     pub version_minor: U16,
@@ -48,7 +48,7 @@ pub struct DnamPreambleWire {
     pub reserved_pad: [u8; 48],
 }
 
-const _: () = assert!(size_of::<DnamPreambleWire>() == V3_PREAMBLE_SIZE);
+const _: () = assert!(size_of::<DnamPreambleWire>() == V4_PREAMBLE_SIZE);
 const _: () = assert!(align_of::<DnamPreambleWire>() == 64);
 
 /// Region 2: Fixed `128 B` directory table (`64..192`).
@@ -81,7 +81,7 @@ pub struct DnamDirectoryWire {
     pub reserved_tail: [u8; 24],
 }
 
-const _: () = assert!(size_of::<DnamDirectoryWire>() == V3_DIRECTORY_SIZE);
+const _: () = assert!(size_of::<DnamDirectoryWire>() == V4_DIRECTORY_SIZE);
 const _: () = assert!(align_of::<DnamDirectoryWire>() == 1);
 const _: () = assert!(offset_of!(DnamDirectoryWire, dbin_offset) == 48);
 const _: () = assert!(offset_of!(DnamDirectoryWire, dbin_prefix_bytes) == 56);
@@ -159,8 +159,8 @@ mod tests {
     fn test_zerocopy_container_wire_struct_roundtrips() {
         let preamble = DnamPreambleWire {
             magic: *b"DNAM",
-            version_major: U16::new(3),
-            version_minor: U16::new(0),
+            version_major: U16::new(crate::container::CONTAINER_VERSION_MAJOR),
+            version_minor: U16::new(crate::container::CONTAINER_VERSION_MINOR),
             protection_profile: 0,
             auth_kind: 1,
             maximum_tier: 3,
@@ -172,8 +172,9 @@ mod tests {
         assert!(tail.is_empty());
         assert_eq!(decoded, preamble);
 
+        let tier_start = 576_u64;
         let dir = DnamDirectoryWire {
-            immutable_header_offset: U64::new(V3_HEADER_OFFSET as u64),
+            immutable_header_offset: U64::new(V4_HEADER_OFFSET as u64),
             immutable_header_length: U64::new(256),
             shared_binary_offset: U64::new(448),
             shared_binary_length: U64::new(64),
@@ -181,12 +182,12 @@ mod tests {
             authentication_envelope_length: U64::new(64),
             dbin_offset: U64::new(0),
             dbin_prefix_bytes: U64::new(0),
-            tier_start: U64::new(576),
+            tier_start: U64::new(tier_start),
             original_tier_ends: [
-                U64::new(5_184),
-                U64::new(8_512),
-                U64::new(16_448),
-                U64::new(31_296),
+                U64::new(tier_start + crate::container::ARENA_OFFSET_LITE_END as u64),
+                U64::new(tier_start + crate::container::ARENA_OFFSET_FULL_END as u64),
+                U64::new(tier_start + crate::container::ARENA_OFFSET_PRO_END as u64),
+                U64::new(tier_start + crate::container::ARENA_OFFSET_ULTRA_END as u64),
             ],
             reserved_tail: [0; 24],
         };

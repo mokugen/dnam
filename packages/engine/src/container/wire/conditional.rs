@@ -326,7 +326,7 @@ pub fn eval_ui_midpoint_power_skew(
 mod spec_tests {
     use super::*;
     use crate::container::{
-        build_v3_open_dnam_container, strip_v3_open_dnam_container, validate_v3_open_dnam_layout,
+        build_v4_open_dnam_container, strip_v4_open_dnam_container, validate_v4_open_dnam_layout,
     };
     use alloc::vec;
     use proptest::prelude::*;
@@ -485,7 +485,7 @@ mod spec_tests {
         /// verify[container.dnam.mutable-frame]
         /// verify[container.dnam.metadata-ui-hints]
         #[test]
-        fn prop_v3_container_stripping_dmu1_and_ui_power_skew_bijection(
+        fn prop_v4_container_stripping_dmu1_and_ui_power_skew_bijection(
             cls in prop::array::uniform4(1usize..=4usize),
             target_tier in 0u8..=3u8,
             x_min in -100.0_f64..0.0_f64,
@@ -497,7 +497,7 @@ mod spec_tests {
             let s1 = vec![0x22u8; cls[1] * 64];
             let s2 = vec![0x33u8; cls[2] * 64];
             let s3 = vec![0x44u8; cls[3] * 64];
-            let container = build_v3_open_dnam_container(
+            let container = build_v4_open_dnam_container(
                 b"{\"schema_version\":\"3.0\"}",
                 &[0u8; 64],
                 b"DAU1-TEST",
@@ -505,8 +505,8 @@ mod spec_tests {
                 None,
                 0,
             ).unwrap();
-            let stripped = strip_v3_open_dnam_container(&container, target_tier).unwrap();
-            let layout = validate_v3_open_dnam_layout(&stripped).unwrap();
+            let stripped = strip_v4_open_dnam_container(&container, target_tier).unwrap();
+            let layout = validate_v4_open_dnam_layout(&stripped).unwrap();
             prop_assert_eq!(layout.retained_tier, target_tier);
 
             let x_max = x_min + span;

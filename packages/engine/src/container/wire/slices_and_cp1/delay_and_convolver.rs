@@ -354,7 +354,7 @@ mod tests {
         legacy.owner = "transport".to_string();
         assert!(validate_delay_history_entries(&[legacy], 0).is_ok());
 
-        let lite_tier = [0u8; 4_608];
+        let lite_tier = [0u8; crate::container::ARENA_OFFSET_LITE_END as usize];
         assert!(validate_convolver_tier_slices(0, &lite_tier, 1_408, 256, 1_664, 256).is_ok());
         assert!(validate_convolver_tier_slices(0, &lite_tier, 1_408, 256, 1_536, 256).is_err());
     }

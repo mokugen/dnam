@@ -1,18 +1,24 @@
-//! Native $C^\infty$ 3-parameter `Op-N[Pre]` raised-cosine track-and-hold + Fourier staircase
-//! quantizer surrogate and exact reverse-time BPTT adjoints matching
-//! `dnam_kernels::sona_core::op_n_pre` (`ref[dsp.op-n.bitcrusher.zoh-phase]`,
-//! `ref[dsp.op-n.bitcrusher.quantizer]`, `ref[train.pipeline.backbone-trajectory-opt]`).
+//! Native $C^1$ Hermite `Op-N[Pre]` v4.0 (`quantize -> wet blend -> Q0.32 raised-cosine ZOH`)
+//! evaluator and exact reverse-time BPTT adjoints matching
+//! `dnam_kernels::sona_core::op_n_pre::v4` (`ref[dsp.op-n.bitcrusher.quantizer]`,
+//! `ref[dsp.op-n.bitcrusher.zoh-phase]`, `ref[dsp.op-n.bitcrusher.surrogate]`,
+//! `ref[train.pipeline.backbone-trajectory-opt]`).
 
 use core::f64::consts::{LN_2, TAU};
 
 use dnam_kernels::{
     OP_N_PRE_BETA_BYPASS_EPS, OP_N_PRE_FULL_PASS_THRESH, OP_N_PRE_MAX_BETA_Q,
-    OP_N_PRE_MAX_ZOH_HOLD_DEPTH, OP_N_PRE_MIN_RHO_EFF, OP_N_PRE_QUANT_CLAMP_F32,
+    OP_N_PRE_MAX_ZOH_HOLD_DEPTH, OP_N_PRE_MIN_DEADZONE_WIDTH, OP_N_PRE_MIN_RHO_EFF,
+    OP_N_PRE_QUANT_CLAMP_F32,
 };
 
 /// Hard safety limit enforcing `Op-N[Pre]` quantizer clipping `[-100, 100]`.
 const OP_N_CLIP_F64: f64 = OP_N_PRE_QUANT_CLAMP_F32 as f64;
+const DEADZONE_WIDTH_F64: f64 = OP_N_PRE_MIN_DEADZONE_WIDTH as f64;
+const DEADZONE_EDGE_F64: f64 = 0.5 - 0.5 * DEADZONE_WIDTH_F64;
+const DEADZONE_W_HALF_INV_F64: f64 = 2.0 / DEADZONE_WIDTH_F64;
 const _: () = assert!(OP_N_CLIP_F64 == 100.0);
+const _: () = assert!(DEADZONE_WIDTH_F64 == 1.0 / 4_096.0);
 
 /// Parameter gradients returned by [`eval_op_n_pre_and_adjoint`] (unscaled wrt `N`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -60,7 +66,6 @@ pub(super) struct OpNPreResolved {
     beta_open: bool,
     d_scale: f64,
     delta_step: f64,
-    inv_tau: f64,
 }
 
 impl OpNPreResolved {
@@ -120,7 +125,37 @@ impl OpNPreResolved {
             beta_open,
             d_scale,
             delta_step,
-            inv_tau: 1.0 / TAU,
+        }
+    }
+
+    #[inline]
+    fn eval_quantize_and_derivs(&self, xt: f64) -> (f64, f64, f64) {
+        let x_clip = xt.clamp(-OP_N_CLIP_F64, OP_N_CLIP_F64);
+        let in_clip = xt.abs() < OP_N_CLIP_F64;
+        if self.bypass_beta {
+            (x_clip, if in_clip { 1.0 } else { 0.0 }, 0.0)
+        } else {
+            let v = x_clip * self.d_scale;
+            let k = v.floor();
+            let f = v - k;
+            let n = if f >= 0.5 { k + 1.0 } else { k };
+            let r = (v - n).clamp(-0.5, 0.5);
+            let t = ((r.abs() - DEADZONE_EDGE_F64) * DEADZONE_W_HALF_INV_F64).clamp(0.0, 1.0);
+            let h = (t * t) * (1.5 - t);
+            let sgn_h = if r >= 0.0 { h } else { -h };
+            let q = self.delta_step * (n + sgn_h);
+            let du_dr = if t > 0.0 && t < 1.0 {
+                3.0 * t * (1.0 - t) * DEADZONE_W_HALF_INV_F64
+            } else {
+                0.0
+            };
+            let dq_dx = if in_clip { du_dr } else { 0.0 };
+            let dq_dbeta = if self.beta_open {
+                LN_2 * (x_clip * du_dr - q)
+            } else {
+                0.0
+            };
+            (q, dq_dx, dq_dbeta)
         }
     }
 
@@ -131,8 +166,18 @@ impl OpNPreResolved {
         xt: f64,
         held_prev: &mut f64,
     ) -> (f64, f64, f64, f64) {
+        let q_wet = if self.gamma <= 0.0 {
+            xt
+        } else {
+            let (q_t, _, _) = self.eval_quantize_and_derivs(xt);
+            xt + self.gamma * (q_t - xt)
+        };
+        if self.gamma <= 0.0 && self.z_h <= 0.0 {
+            *held_prev = xt;
+            return (xt, xt, 1.0, 0.0);
+        }
         let (g_clk, dg_dzh) = if self.clock_active {
-            // `OpNPreHotState::step_clock_gain` advances phase_q32 *before* reading `cos(phi)`.
+            // `OpNPreV4HotState::step_clock_gain` advances phase_q32 *before* reading `cos(phi)`.
             let phi = TAU * ((t + 1) as f64) * self.rho_eff;
             let (sin_p, cos_p) = phi.sin_cos();
             let u = 0.5 * (1.0 + cos_p);
@@ -147,18 +192,9 @@ impl OpNPreResolved {
         } else {
             (1.0, 0.0)
         };
-        let h_t = (1.0 - g_clk) * *held_prev + g_clk * xt;
+        let h_t = (1.0 - g_clk) * *held_prev + g_clk * q_wet;
         *held_prev = h_t;
-        let q_t = if self.gamma <= 0.0 {
-            xt
-        } else if self.bypass_beta {
-            h_t.clamp(-OP_N_CLIP_F64, OP_N_CLIP_F64)
-        } else {
-            let hc = h_t.clamp(-OP_N_CLIP_F64, OP_N_CLIP_F64);
-            hc - (self.delta_step * self.inv_tau) * (TAU * self.d_scale * hc).sin()
-        };
-        let y_t = (1.0 - self.gamma) * xt + self.gamma * q_t;
-        (y_t, h_t, g_clk, dg_dzh)
+        (h_t, h_t, g_clk, dg_dzh)
     }
 
     #[inline]
@@ -171,43 +207,29 @@ impl OpNPreResolved {
         let OpNPreFrameSample {
             dy,
             xt,
-            ht,
+            ht: _ht,
             h_prev,
             g_clk,
             dg_dzh,
         } = frame;
-        let (q_t, dq_dh, dq_dbeta) = if self.bypass_beta {
-            let hc = ht.clamp(-OP_N_CLIP_F64, OP_N_CLIP_F64);
-            let dh = if ht.abs() < OP_N_CLIP_F64 { 1.0 } else { 0.0 };
-            (hc, dh, 0.0)
+        let (q_t, dq_dx, dq_dbeta) = self.eval_quantize_and_derivs(xt);
+        let q_wet = if self.gamma <= 0.0 {
+            xt
         } else {
-            let hc = ht.clamp(-OP_N_CLIP_F64, OP_N_CLIP_F64);
-            let (s, c) = (TAU * self.d_scale * hc).sin_cos();
-            let qt = hc - (self.delta_step * self.inv_tau) * s;
-            let dh = if ht.abs() < OP_N_CLIP_F64 {
-                1.0 - c
-            } else {
-                0.0
-            };
-            let db = if self.beta_open {
-                LN_2 * ((self.delta_step * self.inv_tau) * s - hc * c)
-            } else {
-                0.0
-            };
-            (qt, dh, db)
+            xt + self.gamma * (q_t - xt)
         };
-        grads.d_gamma_bc += dy * (q_t - xt);
-        grads.d_beta_q += dy * self.gamma * dq_dbeta;
-        let adj_h = dy * self.gamma * dq_dh + *adj_h_next;
-        grads.d_zoh_hold_depth += adj_h * (xt - h_prev) * dg_dzh;
+        let adj_h = dy + *adj_h_next;
+        grads.d_zoh_hold_depth += adj_h * (q_wet - h_prev) * dg_dzh;
         *adj_h_next = (1.0 - g_clk) * adj_h;
-        dy * (1.0 - self.gamma) + adj_h * g_clk
+        let adj_qwet = adj_h * g_clk;
+        grads.d_gamma_bc += adj_qwet * (q_t - xt);
+        grads.d_beta_q += adj_qwet * self.gamma * dq_dbeta;
+        adj_qwet * ((1.0 - self.gamma) + self.gamma * dq_dx)
     }
 }
 
-/// Evaluates single-channel `Op-N[Pre]` (1-indexed raised-cosine track-and-hold `zoh_hold_depth` ->
-/// `beta_q <= 1e-6` bypass or smooth $C^\infty$ Fourier staircase -> `gamma_bc` wet blend) and
-/// optionally accumulates reverse-time BPTT parameter and input gradients.
+/// Evaluates single-channel `Op-N[Pre]` v4.0 (`quantize -> gamma_bc wet blend -> Q0.32 ZOH`)
+/// and optionally accumulates reverse-time BPTT parameter and input gradients.
 pub fn eval_op_n_pre_and_adjoint(
     input: &[f64],
     gamma_bc: f64,
@@ -280,7 +302,7 @@ pub fn eval_op_n_pre_and_adjoint(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dnam_kernels::{OP_N_PRE_MAX_BETA_Q, OpNPreHotState};
+    use dnam_kernels::{OP_N_PRE_MAX_BETA_Q, OpNPreV4Hoisted, OpNPreV4HotState};
 
     #[test]
     fn test_op_n_pre_vm_bypass_parity_and_3param_central_fd() {
@@ -292,18 +314,29 @@ mod tests {
         let d_out: Vec<f64> = (0..n).map(|t| ((t as f64) * 0.17).cos()).collect();
         let obj = |v: &[f64]| -> f64 { v.iter().zip(&d_out).map(|(a, b)| a * b).sum() };
 
-        // 1. VM beta_q <= 1e-6 bypass parity (no Fourier ripple added when beta_q == 0.0).
-        let (y_byp, _) = eval_op_n_pre_and_adjoint(&x, 0.75, 0.42, 0.0, 48_000.0, None, None);
-        let mut kern = OpNPreHotState::zero();
-        let hoisted = dnam_kernels::OpNPreHoisted::from_params(0.75, 0.42, 0.0, 1.0);
-        kern.apply_hoisted(hoisted);
-        let mut max_vm_diff = 0.0_f64;
-        for (t, &xt) in x.iter().enumerate() {
-            let (yl, _) =
-                kern.step_stereo(xt as f32, xt as f32, hoisted.d_scale, hoisted.delta_step);
-            max_vm_diff = max_vm_diff.max((f64::from(yl) - y_byp[t]).abs());
+        // 1. VM v4 bypass & Hermite quantizer parity against `OpNPreV4HotState`.
+        for &(gamma, zoh, beta) in &[(0.75, 0.42, 0.0), (0.55, 0.32, 2.4)] {
+            let (y_v4, _) = eval_op_n_pre_and_adjoint(&x, gamma, zoh, beta, 48_000.0, None, None);
+            let mut kern = OpNPreV4HotState::zero();
+            let hoisted = OpNPreV4Hoisted::from_params_with_zoh_depth(
+                gamma as f32,
+                zoh as f32,
+                zoh as f32,
+                beta as f32,
+                1.0,
+                0.0,
+                1.0,
+            );
+            let mut max_vm_diff = 0.0_f64;
+            for (t, &xt) in x.iter().enumerate() {
+                let (yl, _) = kern.step_stereo(xt as f32, xt as f32, &hoisted);
+                max_vm_diff = max_vm_diff.max((f64::from(yl) - y_v4[t]).abs());
+            }
+            assert!(
+                max_vm_diff < 5.0e-5,
+                "v4 VM parity diff={max_vm_diff} for ({gamma}, {zoh}, {beta})"
+            );
         }
-        assert!(max_vm_diff < 5.0e-5, "bypass VM parity diff={max_vm_diff}");
 
         // 2. Exact central-FD checks on all 3 Op-N[Pre] parameters + input frames at 96 kHz and 48 kHz.
         for &(gamma, zoh, beta, rate) in &[(0.65, 0.48, 2.75, sr), (0.55, 0.62, 3.1, 48_000.0)] {

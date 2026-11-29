@@ -6,7 +6,7 @@
 //! 3. Multi-candidate `(1, num_candidates, 1)` `inner_opt_step` (`AdamW` + `grad_clip_norm` + `ste_fp16`
 //!    across transforms `0..=5`, and `L-SSBroyden` `m=16` multi-step `tau_k` parity).
 //! 4. High-`alpha_rel = 0.999` cross-block streamed `adjoint_scan_256` seam + `FUSED_FLAG_FIXED_POINT_SCAN`.
-//! 5. Ultra `10`-quad `35`-tile `run_wave_core_cascade` + `run_wave_core_adjoint` (resident +
+//! 5. Ultra `10`-quad `37`-tile `run_wave_core_cascade` + `run_wave_core_adjoint` (resident +
 //!    `> WAVE_STREAMING_MAX_FRAMES` streamed), GPU central-FD tile weight check, and `GpuTrainArena`
 //!    zero-growth reuse + `DESKTOP_CAPSULE_BUDGET_BYTES` invariant.
 
@@ -644,7 +644,7 @@ fn test_wgpu_ultra_wave_cascade_adjoint_resident_streamed_and_arena_reuse() {
     }
     let tile_desc = build_wave_descriptors(active_tiles, 0.05);
 
-    // 1. Resident Ultra (300 frames, 10 quads, 35 tiles) CPU parity + GPU central-FD tile weight verification
+    // 1. Resident Ultra (300 frames, 10 quads, 37 tiles) CPU parity + GPU central-FD tile weight verification
     let res_frames = 300_usize;
     let res_in = fill_core_inputs(num_quads, res_frames, 0.30);
     let fwd_cpu = cpu

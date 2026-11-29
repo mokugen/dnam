@@ -36,9 +36,7 @@ const FRAC_SNAP_EPS: f64 = 1.0e-6;
 
 const _: () = assert!(RETURN_ALIGN_CAPACITY.is_power_of_two() && RETURN_ALIGN_CAPACITY >= 157);
 const _: () = assert!(PARALLEL_ALIGN_CAPACITY.is_power_of_two() && PARALLEL_ALIGN_CAPACITY >= 157);
-const _: () = assert!(
-    PARALLEL_ALIGN_CAPACITY >= KAISER_FULL_BAND_TAPS + crate::engine::OFFLINE_BOUNCE_PDC_SAMPLES
-);
+const _: () = assert!(PARALLEL_ALIGN_CAPACITY >= KAISER_FULL_BAND_TAPS + 37);
 
 #[inline(always)]
 fn clamp_finite_f32_nonneg(val: f32, hi: f32) -> f32 {
@@ -363,35 +361,30 @@ impl ParallelAlignLine {
     }
 
     /// Sets `48 kHz`-anchored arrival delta and updates `1x` host-rate alignment for
-    /// `(fs_host_hz, offline_bounce)`.
+    /// `(fs_host_hz, vm_latency_samples)`.
     #[inline]
     pub fn set_delta_48k_host(
         &mut self,
         delta_48k_samples: f32,
         fs_host_hz: f64,
-        offline_bounce: bool,
+        vm_latency_samples: usize,
     ) {
         self.delta_48k_samples = if delta_48k_samples.is_finite() {
             delta_48k_samples.max(0.0)
         } else {
             0.0
         };
-        self.reconfigure_host_rate(fs_host_hz, offline_bounce);
+        self.reconfigure_host_rate(fs_host_hz, vm_latency_samples);
     }
 
-    /// Recomputes `1x` host-rate alignment (`M = 1`, `B = 0`) including the `12`-host-sample
-    /// offline `4x` bounce VM PDC offset (`0 FDIV`, `0 FSQRT`, `0 IDIV`, `0 libm`, `0` allocs).
-    pub fn reconfigure_host_rate(&mut self, fs_host_hz: f64, offline_bounce: bool) {
+    /// Recomputes `1x` host-rate alignment (`M = 1`, `B = 0`) compensating `vm_latency_samples`
+    /// (`7`/`0` in `Live`, `37`/`31`/`0` in `Master`; `0 FDIV`, `0 FSQRT`, `0 IDIV`, `0 libm`, `0` allocs).
+    pub fn reconfigure_host_rate(&mut self, fs_host_hz: f64, vm_latency_samples: usize) {
         if !fs_host_hz.is_finite() || fs_host_hz <= 0.0 {
             return;
         }
-        let pdc_offset = if offline_bounce {
-            crate::engine::OFFLINE_BOUNCE_PDC_SAMPLES as f64
-        } else {
-            0.0
-        };
-        let delta_host =
-            f64::from(self.delta_48k_samples) * fs_host_hz * INV_48000_F64 + pdc_offset;
+        let delta_host = f64::from(self.delta_48k_samples) * fs_host_hz * INV_48000_F64
+            + (vm_latency_samples as f64);
         self.configure(1, delta_host as f32);
     }
 
@@ -431,11 +424,11 @@ impl ParallelAlignLine {
             + f64::from(self.delta_samples_eff)
     }
 
-    /// Returns combined host-sample PDC (`G` live, `G + 12` under `4x` bounce).
+    /// Returns combined host-sample PDC (`G + vm_latency_samples`).
     #[inline]
     #[must_use]
-    pub const fn pdc_host_samples(&self, offline_bounce: bool) -> usize {
-        self.mode.pdc_host_samples(offline_bounce)
+    pub const fn pdc_host_samples(&self, vm_latency_samples: usize) -> usize {
+        self.mode.pdc_host_samples(vm_latency_samples)
     }
 
     /// Advances the alignment line by one effective-rate sample (`0 FDIV`, `0 FSQRT`, `0 IDIV`, `0 libm`).
@@ -562,7 +555,7 @@ mod tests {
         assert_eq!(line.base_offset_b(), 93);
         assert!(!line.kaiser_active());
         assert!((line.effective_delay_samples() - 124.0).abs() < 1.0e-12);
-        assert_eq!(line.pdc_host_samples(true), 43);
+        assert_eq!(line.pdc_host_samples(37), 68);
 
         for n in 0..160 {
             let x = if n == 0 { 1.0 } else { 0.0 };
@@ -613,16 +606,16 @@ mod tests {
 
     /// verify[dsp.router.parallel-alignment]
     #[test]
-    fn test_parallel_align_line_host_rate_4x_bounce_pdc() {
+    fn test_parallel_align_line_host_rate_master_pdc() {
         let mut line = ParallelAlignLine::new(ParallelAlignmentMode::FullBand64Tap);
-        line.set_delta_48k_host(0.0, 48_000.0, true);
+        line.set_delta_48k_host(0.0, 48_000.0, 37);
         assert_eq!(line.oversampling(), 1);
         assert_eq!(line.base_offset_b(), 0);
-        assert_eq!(line.pdc_host_samples(true), 43);
-        assert!((line.effective_delay_samples() - 43.0).abs() < 1.0e-12);
-        for n in 0..64 {
+        assert_eq!(line.pdc_host_samples(37), 68);
+        assert!((line.effective_delay_samples() - 68.0).abs() < 1.0e-12);
+        for n in 0..80 {
             let y = line.step(if n == 0 { 1.0 } else { 0.0 });
-            if n == 43 {
+            if n == 68 {
                 assert_eq!(y, 1.0);
             } else {
                 assert_eq!(y, 0.0);
@@ -630,12 +623,12 @@ mod tests {
         }
 
         line.reset();
-        line.set_delta_48k_host(1.5, 96_000.0, true);
+        line.set_delta_48k_host(1.5, 96_000.0, 37);
         assert_eq!(line.oversampling(), 1);
         assert!(!line.kaiser_active());
-        assert!((line.effective_delay_samples() - 46.0).abs() < 1.0e-5);
-        line.reconfigure_host_rate(f64::NAN, false);
-        assert!((line.effective_delay_samples() - 46.0).abs() < 1.0e-5);
+        assert!((line.effective_delay_samples() - 71.0).abs() < 1.0e-5);
+        line.reconfigure_host_rate(f64::NAN, 0);
+        assert!((line.effective_delay_samples() - 71.0).abs() < 1.0e-5);
     }
 
     proptest! {

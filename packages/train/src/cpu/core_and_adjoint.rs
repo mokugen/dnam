@@ -4,7 +4,7 @@
 //! `ref[train.pipeline.isomorphism-parity]`).
 
 mod adjoint;
-mod adjoint_math;
+pub(crate) mod adjoint_math;
 mod forward;
 mod streamed;
 
@@ -114,7 +114,7 @@ pub(super) fn unpack_all_quads(
     Ok(out)
 }
 
-pub(super) fn write_lane_param_grads(
+pub(crate) fn write_lane_param_grads(
     out_grads: &mut [[f32; 4]],
     pg_base: usize,
     c: usize,

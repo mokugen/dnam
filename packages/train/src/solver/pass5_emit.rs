@@ -256,7 +256,10 @@ mod tests {
         let view = DnamBinView::parse(&res.dnam_bin).unwrap();
         let mf = view.arena0.crossbar.sona_meta_flags.get();
         assert_ne!(mf & SONA_META_CONVOLVER_PREFIX_OVERRIDES, 0);
-        assert_eq!(res.stripped_tiers[0].len(), 128 + 4_608);
+        assert_eq!(
+            res.stripped_tiers[0].len(),
+            128 + core::mem::size_of::<dnam_vm::bin::Arena0LiteWire>()
+        );
         assert_eq!(res.stripped_tiers[3].len(), res.dnam_bin.len());
         for t in 0..3 {
             assert!(
@@ -308,7 +311,7 @@ mod tests {
         let lite_bytes = strip_dnam_bin_to_tier(&bin, Tier::Lite).unwrap();
         let view_lite = DnamBinView::parse(lite_bytes).unwrap();
         let mut h = Sha256::new();
-        h.update(b"DNAM-BIN-CONTENT-V3\0");
+        h.update(b"DNAM-BIN-CONTENT-V4\0");
         h.update(view_lite.arena0.as_bytes());
         let expected_hash: [u8; 32] = h.finalize().into();
         assert_eq!(

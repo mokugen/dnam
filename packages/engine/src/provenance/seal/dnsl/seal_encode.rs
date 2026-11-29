@@ -14,7 +14,7 @@ use super::{
 use crate::container::{
     DEFAULT_DMU1_TRAILER_CAPACITY, DmueFooterWire, DnamDirectoryWire, align64_u64,
     build_dmu1_mutable_frame, encode_domain_field, parse_and_validate_dmu1_frame,
-    validate_v3_dnam_layout_with_max_profile,
+    validate_v4_dnam_layout_with_max_profile,
 };
 use crate::provenance::provider::RustCryptoProvider;
 use crate::provenance::security::{
@@ -661,7 +661,7 @@ pub fn seal_dnam_container(
         ));
     }
 
-    let layout = validate_v3_dnam_layout_with_max_profile(inner_dnam_bytes, 2)?;
+    let layout = validate_v4_dnam_layout_with_max_profile(inner_dnam_bytes, 2)?;
     let header_slice =
         &inner_dnam_bytes[layout.header_extent.0..layout.header_extent.0 + layout.header_extent.1];
     let mut inner_header = DnamJsonHeader::from_json_slice(header_slice)

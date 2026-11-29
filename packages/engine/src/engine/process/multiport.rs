@@ -282,11 +282,11 @@ mod tests {
     use crate::types::Tier;
     use dnam_vm::bin::{
         Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, DNBN_FLAG_STEREO_OUT,
-        DnamBinBuildInput, SONA_META_TIER_OS_EXPLICIT, encode_dnam_bin,
+        DnamBinBuildInput, encode_dnam_bin,
     };
     use dnam_vm::math::ScalarBackend;
     use zerocopy::FromZeros;
-    use zerocopy::byteorder::little_endian::{F32, U16, U32};
+    use zerocopy::byteorder::little_endian::{F32, U16};
 
     #[test]
     fn test_4cm_wdw_sidechain_and_bypass_routing() {
@@ -398,9 +398,9 @@ mod tests {
             DnamEngine::<ScalarBackend>::from_bytes(&container, Tier::Lite, 48_000).unwrap();
         eng_4x.set_wdw_mode(WdwDryTapMode::DirectDry);
         eng_4x.set_offline_bounce(true);
-        let dc_in = [0.5_f32; 32];
+        let dc_in = [0.5_f32; 48];
         let (mut wdw_l_4x, mut wdw_r_4x, mut wdw_dry_4x) =
-            ([0.0_f32; 32], [0.0_f32; 32], [0.0_f32; 32]);
+            ([0.0_f32; 48], [0.0_f32; 48], [0.0_f32; 48]);
         eng_4x.process_block_wdw(
             &dc_in,
             &dc_in,
@@ -409,17 +409,13 @@ mod tests {
             &mut wdw_dry_4x,
         );
         assert!(wdw_dry_4x.iter().all(|v| v.is_finite()));
-        assert!((wdw_dry_4x[31] - 0.5).abs() < 0.05);
+        assert!((wdw_dry_4x[47] - 0.5).abs() < 0.05);
     }
 
     #[test]
     fn test_live_telemetry_peaks_op_n_drive_pole_radius_and_multi_quad_loop_gain() {
         let mut a0 = DnamBinBuildInput::default_arena0_lite();
         a0.crossbar.cell_desc.tier_flags = U16::new(0x000F);
-        a0.crossbar.sona_meta_flags = U32::new(
-            (a0.crossbar.sona_meta_flags.get() & !0x0F) | SONA_META_TIER_OS_EXPLICIT | 0b0010,
-        );
-        a0.crossbar.cell_desc.cell_flags = a0.crossbar.sona_meta_flags;
         a0.linear_readout_lite.direct_s2_u_gain = [F32::new(1.0), F32::new(1.0)];
         a0.transport_lite.g_loop = F32::new(0.25);
 
@@ -533,7 +529,12 @@ mod tests {
             assert!((dc - core_dry[i]).abs() < 1.0e-6);
             assert!((wl - core_l[i]).abs() < 1.0e-6);
             assert!((wr - core_r[i]).abs() < 1.0e-6);
-            assert!((dir_dry[i] - 0.5 * (in_l[i] + in_r[i])).abs() < 1.0e-6);
+            let expected_dry = if i < 7 {
+                0.0
+            } else {
+                0.5 * (in_l[i - 7] + in_r[i - 7])
+            };
+            assert!((dir_dry[i] - expected_dry).abs() < 1.0e-6);
         }
         assert!(
             core_l
@@ -582,16 +583,16 @@ mod tests {
             DnamEngine::<ScalarBackend>::from_bytes(&container, Tier::Lite, 48_000).unwrap();
         eng_unaligned.set_wdw_mode(WdwDryTapMode::DirectDry);
         eng_unaligned.set_offline_bounce(true);
-        assert_eq!(eng_unaligned.latency_samples(), 12);
+        assert_eq!(eng_unaligned.latency_samples(), 37);
 
-        let mut imp_l = [0.0_f32; 64];
-        let mut imp_r = [0.0_f32; 64];
+        let mut imp_l = [0.0_f32; 96];
+        let mut imp_r = [0.0_f32; 96];
         imp_l[0] = 1.0;
         imp_r[0] = 1.0;
-        let (mut wl, mut wr, mut dry) = ([0.0_f32; 64], [0.0_f32; 64], [0.0_f32; 64]);
+        let (mut wl, mut wr, mut dry) = ([0.0_f32; 96], [0.0_f32; 96], [0.0_f32; 96]);
         eng_unaligned.process_block_wdw(&imp_l, &imp_r, &mut wl, &mut wr, &mut dry);
-        assert_eq!(dry[12], 1.0);
-        assert!(dry.iter().enumerate().all(|(i, &v)| (i == 12) || v == 0.0));
+        assert_eq!(dry[37], 1.0);
+        assert!(dry.iter().enumerate().all(|(i, &v)| (i == 37) || v == 0.0));
 
         let mut eng_aligned =
             DnamEngine::<ScalarBackend>::from_bytes(&container, Tier::Lite, 48_000).unwrap();
@@ -603,11 +604,11 @@ mod tests {
             0.0,
             0.0,
         );
-        assert_eq!(eng_aligned.latency_samples(), 43);
-        let (mut wl2, mut wr2, mut dry2) = ([0.0_f32; 64], [0.0_f32; 64], [0.0_f32; 64]);
+        assert_eq!(eng_aligned.latency_samples(), 68);
+        let (mut wl2, mut wr2, mut dry2) = ([0.0_f32; 96], [0.0_f32; 96], [0.0_f32; 96]);
         eng_aligned.process_block_wdw(&imp_l, &imp_r, &mut wl2, &mut wr2, &mut dry2);
-        assert_eq!(dry2[43], 1.0);
-        assert!(dry2.iter().enumerate().all(|(i, &v)| (i == 43) || v == 0.0));
+        assert_eq!(dry2[68], 1.0);
+        assert!(dry2.iter().enumerate().all(|(i, &v)| (i == 68) || v == 0.0));
     }
 
     #[test]
@@ -644,7 +645,8 @@ mod tests {
                 assert!((l2[i] - 0.4 * l1[i]).abs() < 1.0e-5);
                 assert!((r2[i] - 0.4 * r1[i]).abs() < 1.0e-5);
                 if mode == WdwDryTapMode::DirectDry {
-                    assert!((d2[i] - 0.2).abs() < 1.0e-6);
+                    let expected_dry = if i < 7 { 0.0 } else { 0.2 };
+                    assert!((d2[i] - expected_dry).abs() < 1.0e-6);
                 }
             }
 
@@ -667,41 +669,42 @@ mod tests {
                 if mode == WdwDryTapMode::DirectDry {
                     assert!((td_in[i] - 0.2).abs() < 1.0e-6);
                 } else {
-                    assert!((td_in[i] - (0.2 + td_z[i])).abs() < 1.0e-5);
+                    let expected_dry = if i < 7 { 0.0 } else { 0.2 };
+                    assert!((td_in[i] - (expected_dry + td_z[i])).abs() < 1.0e-5);
                 }
             }
 
             // Hard bypass: wet L/R are strictly 0.0 and dry_center carries aligned dry signal
-            // (draining the 12-sample prior block tail before the frame-12 impulse peak).
+            // (draining the 37-sample prior block tail before the frame-37 impulse peak).
             e_half.set_bypass(true, false);
             e_half.set_offline_bounce(true);
-            let mut imp = [0.0_f32; 24];
+            let mut imp = [0.0_f32; 48];
             imp[0] = 1.0;
-            let (mut hl, mut hr, mut hd) = ([0.0_f32; 24], [0.0_f32; 24], [0.0_f32; 24]);
+            let (mut hl, mut hr, mut hd) = ([0.0_f32; 48], [0.0_f32; 48], [0.0_f32; 48]);
             e_half.process_block_wdw(&imp, &imp, &mut hl, &mut hr, &mut hd);
             assert!(hl.iter().all(|&v| v == 0.0));
             assert!(hr.iter().all(|&v| v == 0.0));
-            assert!(hd[..12].iter().all(|&v| (v - 0.2).abs() < 1.0e-6));
-            assert_eq!(hd[12], 1.0);
-            assert!(hd[13..].iter().all(|&v| v == 0.0));
+            assert!(hd[..37].iter().all(|&v| (v - 0.2).abs() < 1.0e-6));
+            assert_eq!(hd[37], 1.0);
+            assert!(hd[38..].iter().all(|&v| v == 0.0));
 
             e_half.reset_to_dc_equilibrium();
             e_half.process_block_wdw(&imp, &imp, &mut hl, &mut hr, &mut hd);
-            assert_eq!(hd[12], 1.0);
-            assert!(hd.iter().enumerate().all(|(i, &v)| (i == 12) || v == 0.0));
+            assert_eq!(hd[37], 1.0);
+            assert!(hd.iter().enumerate().all(|(i, &v)| (i == 37) || v == 0.0));
         }
 
-        // DirectDry delay ring advances during trails bypass at 4x bounce.
+        // DirectDry delay ring advances during trails bypass in Master mode (PDC = 37).
         let mut e_trails_bounce =
             DnamEngine::<ScalarBackend>::from_bytes(&c_half, Tier::Lite, 48_000).unwrap();
         e_trails_bounce.set_wdw_mode(WdwDryTapMode::DirectDry);
         e_trails_bounce.set_offline_bounce(true);
         e_trails_bounce.set_bypass(true, true);
-        let mut imp = [0.0_f32; 24];
+        let mut imp = [0.0_f32; 48];
         imp[0] = 1.0;
-        let (mut wl, mut wr, mut dry) = ([0.0_f32; 24], [0.0_f32; 24], [0.0_f32; 24]);
+        let (mut wl, mut wr, mut dry) = ([0.0_f32; 48], [0.0_f32; 48], [0.0_f32; 48]);
         e_trails_bounce.process_block_wdw(&imp, &imp, &mut wl, &mut wr, &mut dry);
-        assert_eq!(dry[12], 1.0);
+        assert_eq!(dry[37], 1.0);
     }
 
     #[test]

@@ -108,7 +108,7 @@ mod tests {
             "controls_schema": [{"id": "drive", "user_metadata": {"note": 1}}],
             "stems_registry": [{"id": "s1", "user_metadata": {"tag": "warm"}}],
         });
-        project_immutable_header_for_schema_version(&mut val, SchemaVersion::V3_0_0).unwrap();
+        project_immutable_header_for_schema_version(&mut val, SchemaVersion::V4_0_0).unwrap();
         assert!(val.get("presets").is_none());
         assert!(val.get("user_metadata").is_none());
         assert!(val["controls_schema"][0].get("user_metadata").is_none());

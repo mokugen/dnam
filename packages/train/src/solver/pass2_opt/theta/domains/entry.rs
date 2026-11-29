@@ -202,10 +202,8 @@ impl ThetaEntry {
             ParamKind::KautzRLow(k) => {
                 if !kautz_mask[k] || m.kautz[k].r_low <= 0.0 || !m.kautz[k].r_low.is_finite() {
                     m.kautz[k].r_low = 0.0;
-                    m.kautz[k].dr = 0.0;
                 } else {
                     m.kautz[k].r_low = clamped;
-                    m.kautz[k].dr = 0.0;
                 }
             }
             ParamKind::KautzTheta(k) => m.kautz[k].theta = clamped,

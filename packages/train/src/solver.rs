@@ -324,8 +324,7 @@ pub fn solve_sona_model_with_pass1(
             .take(model.active_kautz_pairs.min(16))
             .enumerate()
         {
-            poles[i] =
-                quantize_kautz_pole_q8(kp.r_low + 0.5 * kp.dr, kp.theta, dataset.sample_rate_hz);
+            poles[i] = quantize_kautz_pole_q8(kp.r_low, kp.theta, dataset.sample_rate_hz);
         }
         let q20 = match (
             Welch33TargetCache::new(&dataset.target_l[..n], warmup, dataset.sample_rate_hz),

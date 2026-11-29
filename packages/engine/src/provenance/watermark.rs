@@ -8,7 +8,7 @@ use dnam_kernels::{f32_to_fp16, fp16_to_f32};
 use dnam_vm::bin::{
     ARENA_TIER_BYTES, Arena0LiteWire, Arena3UltraDeltaWire, Cp1InlineDirWire, KautzSoaBlockWire,
     LINEAR_READOUT_BASES, LinearReadoutFullWire, LinearReadoutProWire, LinearReadoutUltraWire,
-    PIPE_FLAG_V3_MATRYOSHKA, PIPE_MAGIC_HI, PIPE_MAGIC_MASK, SONA_META_CONVOLVER_PREFIX_OVERRIDES,
+    PIPE_FLAG_V4_MATRYOSHKA, PIPE_MAGIC_HI, PIPE_MAGIC_MASK, SONA_META_CONVOLVER_PREFIX_OVERRIDES,
 };
 use dnam_vm::control::Cp1ContributorSlot;
 use zerocopy::byteorder::little_endian::{F32, U16};
@@ -270,7 +270,7 @@ pub fn apply_isometric_gauge_watermark(
         let pf = a0.crossbar.pipeline_flags.get();
         let mf = a0.crossbar.sona_meta_flags.get();
         (pf & PIPE_MAGIC_MASK) == PIPE_MAGIC_HI
-            && (pf & PIPE_FLAG_V3_MATRYOSHKA) != 0
+            && (pf & PIPE_FLAG_V4_MATRYOSHKA) != 0
             && (mf & SONA_META_CONVOLVER_PREFIX_OVERRIDES) != 0
     });
     if has_prefix_overrides {
@@ -302,13 +302,12 @@ pub fn apply_isometric_gauge_watermark(
         let cb = &mut a0.control_bus_lite;
         let cp1_dir = cb.cp1_dir;
         let cp1_count = cp1_dir.cp1_dir_count.get() as usize;
-        if let Ok(cp1_words) = <[F32]>::mut_from_bytes(&mut cb.cp1_base) {
+        if let Ok(cp1_words) = <[F32]>::mut_from_bytes(&mut cb.gra_lite) {
             if cb.u_int_base.as_bytes().iter().all(|&b| b == 0)
                 && cp1_inline_v_base_nonzero(cp1_words, &cp1_dir)
             {
                 for r in 0..4 {
                     cb.u_int_base[r][r] = F32::new(1.0);
-                    cb.u_int_base[r][4 + r] = F32::new(1.0);
                 }
             }
             if (1..=8).contains(&cp1_count) && cp1_dir.flags.get() == 0 {
@@ -342,7 +341,7 @@ pub fn apply_isometric_gauge_watermark(
     {
         for r in 0..4 {
             rotate_row_4_f32(
-                &mut a3.control_bus_ultra_delta.u_int_ultra[0][r][..4],
+                &mut a3.control_bus_ultra_delta.u_int_ultra[r][..4],
                 q_buyer_4x4,
             );
         }
@@ -542,17 +541,13 @@ mod tests {
             z_unrot > 15.0,
             "Q_buyer^-1 Tardos Z-score too low: {z_unrot:.2}"
         );
-        // Verify u_int_ultra Block 1..2 remain unrotated (Block 0 only)
+        // Verify GRA ultra weights remain untouched under SO(4) Q_buyer rotation
         let (a3_orig, _) = Arena3UltraDeltaWire::ref_from_prefix(&b1[ARENA_PRO_BYTES..]).unwrap();
         let (a3_rot, _) =
             Arena3UltraDeltaWire::ref_from_prefix(&rotated_b1[ARENA_PRO_BYTES..]).unwrap();
         assert_eq!(
-            a3_orig.control_bus_ultra_delta.u_int_ultra[1],
-            a3_rot.control_bus_ultra_delta.u_int_ultra[1]
-        );
-        assert_eq!(
-            a3_orig.control_bus_ultra_delta.u_int_ultra[2],
-            a3_rot.control_bus_ultra_delta.u_int_ultra[2]
+            a3_orig.control_bus_ultra_delta.gra_ultra_delta,
+            a3_rot.control_bus_ultra_delta.gra_ultra_delta
         );
 
         // Phase coding & 224-D structural hash checks
@@ -696,7 +691,7 @@ mod tests {
         let mut lite = alloc::vec![0u8; ARENA_LITE_BYTES];
         {
             let (a0, _) = Arena0LiteWire::mut_from_prefix(&mut lite).unwrap();
-            a0.crossbar.pipeline_flags = LeU32::new(PIPE_MAGIC_HI | PIPE_FLAG_V3_MATRYOSHKA);
+            a0.crossbar.pipeline_flags = LeU32::new(PIPE_MAGIC_HI | PIPE_FLAG_V4_MATRYOSHKA);
             a0.crossbar.sona_meta_flags = LeU32::new(SONA_META_CONVOLVER_PREFIX_OVERRIDES);
             a0.control_bus_lite.cp1_dir = Cp1InlineDirWire {
                 cp1_dir_count: LeU16::new(2),
@@ -705,17 +700,17 @@ mod tests {
             };
             a0.control_bus_lite.cp1_dir.entries[0] = [0, 1, 0xFF];
             a0.control_bus_lite.cp1_dir.entries[1] = [1, 2, 0xFF];
-            let words = <[LeF32]>::mut_from_bytes(&mut a0.control_bus_lite.cp1_base).unwrap();
+            let words = <[LeF32]>::mut_from_bytes(&mut a0.control_bus_lite.gra_lite).unwrap();
             words[13 + 18] = LeF32::new(1.5);
         }
         apply_isometric_gauge_watermark(&mut lite, &[1.25; KAUTZ_TOTAL_CHANNELS], &q_rot).unwrap();
         let (a0_check, _) = Arena0LiteWire::ref_from_prefix(&lite).unwrap();
-        assert!((a0_check.control_bus_lite.u_int_base[0][4].get() - 1.0).abs() < 1e-6);
+        assert!((a0_check.control_bus_lite.u_int_base[0][1].get() + 1.0).abs() < 1e-6);
 
         // Inline CP1 with all-zero v_base, then invalid lanes (0) hitting break
         {
             let (a0, _) = Arena0LiteWire::mut_from_prefix(&mut lite).unwrap();
-            a0.control_bus_lite.cp1_base.fill(0);
+            a0.control_bus_lite.gra_lite.fill(0);
             a0.control_bus_lite.cp1_dir.cp1_dir_count = LeU16::new(1);
         }
         apply_isometric_gauge_watermark(&mut lite, &[1.0; KAUTZ_TOTAL_CHANNELS], &q_rot).unwrap();
@@ -729,7 +724,7 @@ mod tests {
         let mut ultra = alloc::vec![0u8; ARENA_ULTRA_BYTES];
         {
             let (a0, _) = Arena0LiteWire::mut_from_prefix(&mut ultra).unwrap();
-            a0.crossbar.pipeline_flags = LeU32::new(PIPE_MAGIC_HI | PIPE_FLAG_V3_MATRYOSHKA);
+            a0.crossbar.pipeline_flags = LeU32::new(PIPE_MAGIC_HI | PIPE_FLAG_V4_MATRYOSHKA);
             a0.crossbar.sona_meta_flags = LeU32::new(SONA_META_CONVOLVER_PREFIX_OVERRIDES);
         }
         let half = U16::new(f32_to_fp16(0.5));

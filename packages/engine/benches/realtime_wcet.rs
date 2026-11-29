@@ -160,9 +160,10 @@ fn bench_wcet_tail_latency<B: EngineBackend>(container: &[u8], tier: Tier, label
     print_wcet_stats(label, &mut latencies_us);
 }
 
-fn bench_sona_vm_row(dbin: &[u8], tier: Tier, os2x: bool, label: &str) {
+fn bench_sona_vm_row(dbin: &[u8], tier: Tier, mode: dnam_vm::RenderMode, label: &str) {
     let _ftz = FtzDazGuard::new();
     let mut vm = SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(dbin, tier, 48_000.0).unwrap();
+    vm.set_render_mode(mode).unwrap();
     let in_l = [0.22_f32; 128];
     let in_r = [-0.18_f32; 128];
     let mut out_l = [0.0_f32; 128];
@@ -192,7 +193,10 @@ fn bench_sona_vm_row(dbin: &[u8], tier: Tier, os2x: bool, label: &str) {
     let budget_ns = 1_000_000_000.0 / 48_000.0;
     let x_rt = budget_ns / ns_per_sample;
     let cpu_pct = (ns_per_sample / budget_ns) * 100.0;
-    let hot_b = SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(tier, os2x);
+    let hot_b = SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(
+        tier,
+        matches!(mode, dnam_vm::RenderMode::Master),
+    );
     let tier_ceiling = tier.expected_arena_bytes();
     assert!(
         hot_b <= tier_ceiling,
@@ -235,9 +239,9 @@ fn bench_sona_vm_chain_wcet_row(dbin: &[u8], tier: Tier, instances: usize, label
 fn main() {
     let container_full = make_bench_container();
     let dbin = extract_dnam_bin(container_full.as_bytes()).unwrap();
-    let v3_only = std::env::args().any(|a| a == "v3_core");
+    let sona_only = std::env::args().any(|a| a == "sona_core");
 
-    if !v3_only {
+    if !sona_only {
         let iters = 1_000;
         let crypto = DefaultCryptoProvider::default();
         let t_load = Instant::now();
@@ -348,24 +352,50 @@ fn main() {
 
     let core_bytes = core::mem::size_of::<SonaHotSlab<'_, DefaultMathBackend>>();
     println!(
-        " DNAM SONA v3.0 Layer 0 VM Slab Throughput (48 kHz, 128-Sample Blocks, sizeof(SonaHotSlab)={core_bytes} B)"
+        " DNAM SONA v4.0 Layer 0 VM Slab Throughput (48 kHz, 128-Sample Blocks, sizeof(SonaHotSlab)={core_bytes} B)"
     );
     println!(
         "| {:<32} | {:>9} | {:>13} | {:>11} | {:>8} |",
-        "SONA Tier & OS Mode", "HotBytes", "Latency/Frame", "x Real-Time", "CPU Load"
+        "SONA Tier & RenderMode", "HotBytes", "Latency/Frame", "x Real-Time", "CPU Load"
     );
     println!(
         "|----------------------------------|-----------|---------------|-------------|----------|"
     );
-    bench_sona_vm_row(dbin, Tier::Lite, false, "SONA Lite (1x, C=16)");
-    bench_sona_vm_row(dbin, Tier::Full, true, "SONA Full (2x, C=24)");
-    bench_sona_vm_row(dbin, Tier::Pro, true, "SONA Pro (2x, C=32)");
-    bench_sona_vm_row(dbin, Tier::Ultra, true, "SONA Ultra (2x, C=40)");
+    bench_sona_vm_row(
+        dbin,
+        Tier::Lite,
+        dnam_vm::RenderMode::Live,
+        "SONA Lite (Live 2x, C=16)",
+    );
+    bench_sona_vm_row(
+        dbin,
+        Tier::Full,
+        dnam_vm::RenderMode::Live,
+        "SONA Full (Live 2x, C=24)",
+    );
+    bench_sona_vm_row(
+        dbin,
+        Tier::Pro,
+        dnam_vm::RenderMode::Live,
+        "SONA Pro (Live 2x, C=32)",
+    );
+    bench_sona_vm_row(
+        dbin,
+        Tier::Ultra,
+        dnam_vm::RenderMode::Live,
+        "SONA Ultra (Live 2x, C=40)",
+    );
+    bench_sona_vm_row(
+        dbin,
+        Tier::Ultra,
+        dnam_vm::RenderMode::Master,
+        "SONA Ultra (Master 4x, C=40)",
+    );
     println!(
         "|------------------------------|-------------|-------------|-------------|-------------|-----------|"
     );
-    bench_sona_vm_chain_wcet_row(dbin, Tier::Lite, 14, "14x Lite (1x)");
-    bench_sona_vm_chain_wcet_row(dbin, Tier::Full, 8, "8x Full (2x)");
-    bench_sona_vm_chain_wcet_row(dbin, Tier::Pro, 4, "4x Pro (2x)");
-    bench_sona_vm_chain_wcet_row(dbin, Tier::Ultra, 2, "2x Ultra (2x)");
+    bench_sona_vm_chain_wcet_row(dbin, Tier::Lite, 14, "14x Lite (Live 2x)");
+    bench_sona_vm_chain_wcet_row(dbin, Tier::Full, 8, "8x Full (Live 2x)");
+    bench_sona_vm_chain_wcet_row(dbin, Tier::Pro, 4, "4x Pro (Live 2x)");
+    bench_sona_vm_chain_wcet_row(dbin, Tier::Ultra, 2, "2x Ultra (Live 2x)");
 }

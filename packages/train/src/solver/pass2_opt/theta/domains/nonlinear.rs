@@ -5,10 +5,10 @@
 use core::f64::consts::{FRAC_1_PI, PI};
 
 use dnam_kernels::{
-    MAX_G_PRE_GAIN, MAX_OUT_GAIN, MAX_PARALRU_DUHEM_GAMMA_F32, MAX_PARALRU_R_F32, MAX_SVF_K_NL,
-    MIN_TPT_G, OP_N_PRE_MAX_BETA_Q, OP_N_PRE_MAX_ZOH_HOLD_DEPTH, TANK_MAX_G_LIN_F32,
+    FP16_FINITE_MAX_F32, MAX_G_PRE_GAIN, MAX_OUT_GAIN, MAX_PARALRU_DUHEM_GAMMA_F32,
+    MAX_PARALRU_R_F32, MAX_SVF_K_NL, MIN_TPT_G, OP_N_PRE_MAX_BETA_Q, OP_N_PRE_MAX_ZOH_HOLD_DEPTH,
+    SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL, TANK_MAX_G_LIN_F32,
 };
-use dnam_vm::SONA_CORE_QUAD_BLOCK_AND_LOCAL;
 
 use crate::control::stability::{MAX_RO_POLE_48K_F64, MIN_DELAY_CROSSBAR_SAMP};
 use crate::linalg::lbfgs::ParamBoundSpec;
@@ -58,7 +58,7 @@ pub(super) fn v4_core_quad_bounds() -> [ParamBoundSpec; 4] {
         },
         ParamBoundSpec::AsinhBoxNonNeg {
             scale: 1.0,
-            limit: 1.0e6,
+            limit: f64::from(FP16_FINITE_MAX_F32),
         },
         ParamBoundSpec::Box { lo: 0.0, hi: 1.0 },
         ParamBoundSpec::AsinhBoxSym {
@@ -136,7 +136,7 @@ fn append_core_quad_entries(entries: &mut Vec<ThetaEntry>, q_count: usize) {
     };
 
     for q in 0..q_count {
-        let is_block0 = SONA_CORE_QUAD_BLOCK_AND_LOCAL[q].0 == 0;
+        let is_block0 = SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL[q].0 == 0;
         for l in 0..4 {
             entries.push(ThetaEntry::f32(ParamKind::CoreSvfG(q, l), svf_g_box));
             entries.push(ThetaEntry::f32(ParamKind::CoreLruRel(q, l), rel_clog));

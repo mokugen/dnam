@@ -53,8 +53,9 @@ const RT_ROOT_EXACT_OR_SUBSTRS: &[&str] = &[
     "sona_vm_process_block_default",
     "sona_vm_step_frame_default",
     "sona_vm_step_control_tick_default",
+    "sona_vm_apply_tempo_bpm_with_subdiv_default",
+    "sona_vm_sync_transport_beat_phase_default",
     "step_frame_sona",
-    "step_frame_4x_sona",
     "process_block_sona",
     "DynamicSonaVm>::",
     "ControlBus",
@@ -151,8 +152,9 @@ fn is_realtime_root_symbol(sym: &str) -> bool {
         );
     let vm_or_kernel = sym.contains("sona_vm_process_")
         || sym.contains("sona_vm_step_")
+        || sym.contains("sona_vm_apply_tempo_bpm_with_subdiv_default")
+        || sym.contains("sona_vm_sync_transport_beat_phase_default")
         || sym.contains("step_frame_sona")
-        || sym.contains("step_frame_4x_sona")
         || sym.contains("process_block_sona")
         || sym.contains("sona_graph_")
         || (sym.contains("DynamicSonaVm>::")
@@ -467,8 +469,9 @@ fn test_release_disassembly_zero_pipeline_stalls_and_nondeterministic_calls() {
         "sona_vm_process_block_default",
         "sona_vm_step_frame_default",
         "sona_vm_step_control_tick_default",
+        "sona_vm_apply_tempo_bpm_with_subdiv_default",
+        "sona_vm_sync_transport_beat_phase_default",
         "step_frame_sona",
-        "step_frame_4x_sona",
         "process_block_sona",
         "sona_graph_eval_core_quads_default",
         "sona_graph_convolver_chunk_default",

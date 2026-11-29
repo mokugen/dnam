@@ -693,7 +693,9 @@ mod tests {
         for i in 0..24 {
             let wet_ff_l = l_ff[i] - dry_l;
             let wet_ff_r = r_ff[i] - dry_r;
-            assert!(wet_ff_l.abs() > 1.0e-4);
+            if i >= 8 {
+                assert!(wet_ff_l.abs() > 1.0e-4);
+            }
             for (l_inv, r_inv) in [(&l_tf, &r_tf), (&l_ft, &r_ft), (&l_tt, &r_tt)] {
                 assert!((l_inv[i] - (dry_l - wet_ff_l)).abs() < 1.0e-5);
                 assert!((r_inv[i] - (dry_r - wet_ff_r)).abs() < 1.0e-5);

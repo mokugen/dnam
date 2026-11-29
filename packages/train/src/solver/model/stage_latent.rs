@@ -1,9 +1,8 @@
-//! Host `f64`/`f32` representation and bounded wire serialization helpers for `SONA v3.0`
-//! stage-latent sensitivity tables (`stage_latent_mods_fp16`, `stage_latent_ctrl_ultra_fp16`, and
-//! `SONA_META_CORE_MODS_PRESENT` `stage_latent_core_mods_fp16`).
+//! Host `f64`/`f32` representation and bounded wire serialization helpers for `SONA v4.0`
+//! stage-latent sensitivity tables (`stage_latent_mods_fp16` and `stage_latent_ctrl_ultra_fp16`).
 
 use dnam_kernels::{f32_to_fp16, fp16_to_f32};
-use dnam_vm::bin::{Arena0LiteWire, Arena3UltraDeltaWire, SONA_META_CORE_MODS_PRESENT};
+use dnam_vm::bin::{Arena0LiteWire, Arena3UltraDeltaWire};
 use zerocopy::byteorder::little_endian::U16;
 
 /// Maximum magnitude allowed for global stage latent mods (`stage_latent_mods_fp16[8..48]`).
@@ -12,10 +11,6 @@ pub const STAGE_LATENT_GLOBAL_MODS_MAX: f32 = 8.0;
 pub const STAGE_LATENT_ADAA_SCALE_MAX: f32 = 1.5;
 /// Maximum magnitude allowed for ParaLRU bias shift latent mods (`[-2.0, 2.0]`).
 pub const STAGE_LATENT_LRU_BIAS_MAX: f32 = 2.0;
-/// Maximum magnitude allowed for `ou_to_z_stage_ultra_fp16` (`[-4.0, 4.0]`).
-pub const STAGE_LATENT_OU_ULTRA_MAX: f32 = 4.0;
-/// Maximum magnitude allowed for `stage_latent_core_mods_fp16` active entries (`[-4.0, 4.0]`).
-pub const STAGE_LATENT_CORE_MODS_MAX: f32 = 4.0;
 
 /// Number of global stage sensitivity vectors stored in `stage_latent_mods_fp16[8..48]`.
 pub const STAGE_LATENT_GLOBAL_MOD_COUNT: usize = 5;
@@ -32,18 +27,12 @@ pub const STAGE_LATENT_LITE_LRU_START: usize = STAGE_LATENT_LITE_ADAA_START + 16
 pub const STAGE_LATENT_ULTRA_ADAA_START: usize = 0;
 /// Start offset of Ultra `[8][10]` per-quad ParaLRU bias mods inside `stage_latent_ctrl_ultra_fp16`.
 pub const STAGE_LATENT_ULTRA_LRU_START: usize = STAGE_LATENT_ULTRA_ADAA_START + 8 * 10;
-/// Start offset of Ultra `ou_to_z_stage_ultra_fp16[4]` inside `stage_latent_ctrl_ultra_fp16`.
-pub const STAGE_LATENT_ULTRA_OU_START: usize = STAGE_LATENT_ULTRA_LRU_START + 8 * 10;
-/// Active prefix length of `stage_latent_ctrl_ultra_fp16` (`[0..164]`).
-pub const STAGE_LATENT_ULTRA_ACTIVE_END: usize = STAGE_LATENT_ULTRA_OU_START + 4;
-/// Active column width per row in `stage_latent_core_mods_fp16` (`40 * 3 = 120`; `120..128` zeroed).
-pub const STAGE_LATENT_CORE_MODS_COLS: usize = 120;
-/// Row stride of `stage_latent_core_mods_fp16`.
-pub const STAGE_LATENT_CORE_MODS_STRIDE: usize = 128;
+/// Active prefix length of `stage_latent_ctrl_ultra_fp16` (`[0..160]`; `[160..164]` retired zero).
+pub const STAGE_LATENT_ULTRA_ACTIVE_END: usize = STAGE_LATENT_ULTRA_LRU_START + 8 * 10;
 
 const _: () = assert!(STAGE_LATENT_GLOBAL_MODS_END == 48);
 const _: () = assert!(STAGE_LATENT_LITE_LRU_START + 16 == 80);
-const _: () = assert!(STAGE_LATENT_ULTRA_ACTIVE_END == 164);
+const _: () = assert!(STAGE_LATENT_ULTRA_ACTIVE_END == 160);
 
 #[inline]
 fn clamp_fp16_bits(val: f32, lo: f32, hi: f32) -> U16 {
@@ -82,11 +71,6 @@ pub struct SonaStageLatentModsF64 {
     pub group_adaa_scale_ultra: [[f32; 10]; 8],
     /// Ultra (`D_s = 8`) per-quad ParaLRU bias shift mods (`stage_latent_ctrl_ultra_fp16[80..160]`).
     pub group_lru_bias_ultra: [[f32; 10]; 8],
-    /// Ultra `eff_z_stage[4..8]` OU noise sensitivity (`stage_latent_ctrl_ultra_fp16[160..164]`).
-    pub ou_to_z_stage_ultra: [f32; 4],
-    /// Optional `Ultra` per-lane `[8][120]` core mods (`stage_latent_core_mods_fp16[0..1024]`,
-    /// `[0..40] dg`, `[40..80] dk`, `[80..120] dw`; cols `120..128` strictly zero).
-    pub core_mods_ultra: Option<Box<[[f32; STAGE_LATENT_CORE_MODS_COLS]; 8]>>,
 }
 
 impl Default for SonaStageLatentModsF64 {
@@ -98,25 +82,12 @@ impl Default for SonaStageLatentModsF64 {
             block_lru_bias_lite: [[0.0_f32; 4]; 4],
             group_adaa_scale_ultra: [[0.0_f32; 10]; 8],
             group_lru_bias_ultra: [[0.0_f32; 10]; 8],
-            ou_to_z_stage_ultra: [0.0_f32; 4],
-            core_mods_ultra: None,
         }
     }
 }
 
 impl SonaStageLatentModsF64 {
-    /// Returns `true` when `core_mods_ultra` contains at least one nonzero quantized `fp16` weight.
-    #[must_use]
-    pub fn has_active_core_mods(&self) -> bool {
-        let Some(rows) = self.core_mods_ultra.as_deref() else {
-            return false;
-        };
-        rows.iter().flatten().any(|&v| {
-            clamp_fp16_bits(v, -STAGE_LATENT_CORE_MODS_MAX, STAGE_LATENT_CORE_MODS_MAX).get() != 0
-        })
-    }
-
-    /// Returns `true` when any Ultra control-mod or OU sensitivity (`[0..164]`) is nonzero after
+    /// Returns `true` when any Ultra control-mod sensitivity (`[0..160]`) is nonzero after
     /// bounded `fp16` quantization.
     #[must_use]
     pub fn has_ultra_ctrl_mods(&self) -> bool {
@@ -126,14 +97,11 @@ impl SonaStageLatentModsF64 {
         let any_lru = self.group_lru_bias_ultra.iter().flatten().any(|&v| {
             clamp_fp16_bits(v, -STAGE_LATENT_LRU_BIAS_MAX, STAGE_LATENT_LRU_BIAS_MAX).get() != 0
         });
-        let any_ou = self.ou_to_z_stage_ultra.iter().any(|&v| {
-            clamp_fp16_bits(v, -STAGE_LATENT_OU_ULTRA_MAX, STAGE_LATENT_OU_ULTRA_MAX).get() != 0
-        });
-        any_adaa || any_lru || any_ou
+        any_adaa || any_lru
     }
 
     /// Clamps all continuous fields strictly onto normative VM limits (`[-8.0, 8.0]`,
-    /// `[-1.5, 1.5]`, `[-2.0, 2.0]`, and `[-4.0, 4.0]`).
+    /// `[-1.5, 1.5]`, and `[-2.0, 2.0]`).
     pub fn clamp_bounds(&mut self) {
         let clamp_slice = |s: &mut [f32], lo: f32, hi: f32| {
             for v in s {
@@ -170,16 +138,6 @@ impl SonaStageLatentModsF64 {
         }
         for row in &mut self.group_lru_bias_ultra {
             clamp_slice(row, -STAGE_LATENT_LRU_BIAS_MAX, STAGE_LATENT_LRU_BIAS_MAX);
-        }
-        clamp_slice(
-            &mut self.ou_to_z_stage_ultra,
-            -STAGE_LATENT_OU_ULTRA_MAX,
-            STAGE_LATENT_OU_ULTRA_MAX,
-        );
-        if let Some(rows) = self.core_mods_ultra.as_deref_mut() {
-            for row in rows.iter_mut() {
-                clamp_slice(row, -STAGE_LATENT_CORE_MODS_MAX, STAGE_LATENT_CORE_MODS_MAX);
-            }
         }
     }
 
@@ -218,9 +176,9 @@ impl SonaStageLatentModsF64 {
         }
     }
 
-    /// Writes `stage_latent_ctrl_ultra_fp16[0..164]` (preserving pre-existing `[0..164]` when
-    /// `preserve_existing_ctrl_if_empty` is `true` and `self` is empty, always zeroing `[164..256]`)
-    /// plus `stage_latent_core_mods_fp16[0..1024]` (zeroing trailing columns `120..128`) into `a3`.
+    /// Writes `stage_latent_ctrl_ultra_fp16[0..160]` (preserving pre-existing `[0..160]` when
+    /// `preserve_existing_ctrl_if_empty` is `true` and `self` is empty, always zeroing `[160..256]`)
+    /// into `a3`.
     pub fn pack_ultra_into_arena3(
         &self,
         a3: &mut Arena3UltraDeltaWire,
@@ -243,29 +201,10 @@ impl SonaStageLatentModsF64 {
                     );
                 }
             }
-            for k in 0..4 {
-                ctrl[STAGE_LATENT_ULTRA_OU_START + k] = clamp_fp16_bits(
-                    self.ou_to_z_stage_ultra[k],
-                    -STAGE_LATENT_OU_ULTRA_MAX,
-                    STAGE_LATENT_OU_ULTRA_MAX,
-                );
-            }
-        }
-
-        a3.stage_latent_core_mods_fp16.fill(U16::new(0));
-        if self.has_active_core_mods()
-            && let Some(rows) = self.core_mods_ultra.as_deref()
-        {
-            for (d, row) in rows.iter().enumerate() {
-                for (c, &w) in row.iter().enumerate() {
-                    a3.stage_latent_core_mods_fp16[d * STAGE_LATENT_CORE_MODS_STRIDE + c] =
-                        clamp_fp16_bits(w, -STAGE_LATENT_CORE_MODS_MAX, STAGE_LATENT_CORE_MODS_MAX);
-                }
-            }
         }
     }
 
-    /// Decodes wire `stage_latent_mods_fp16`, optional `Arena3`, and `sona_meta_flags` into `Self`.
+    /// Decodes wire `stage_latent_mods_fp16` and optional `Arena3` into `Self`.
     #[must_use]
     pub fn decode_from_wires(a0: &Arena0LiteWire, a3: Option<&Arena3UltraDeltaWire>) -> Self {
         let mut out = Self::default();
@@ -317,33 +256,6 @@ impl SonaStageLatentModsF64 {
                     );
                 }
             }
-            for k in 0..4 {
-                out.ou_to_z_stage_ultra[k] = decode_fp16_clamped(
-                    u_mods[STAGE_LATENT_ULTRA_OU_START + k],
-                    -STAGE_LATENT_OU_ULTRA_MAX,
-                    STAGE_LATENT_OU_ULTRA_MAX,
-                );
-            }
-            if (a0.crossbar.sona_meta_flags.get() & SONA_META_CORE_MODS_PRESENT) != 0 {
-                let mut rows = Box::new([[0.0_f32; STAGE_LATENT_CORE_MODS_COLS]; 8]);
-                let mut any_nz = false;
-                for (d, row) in rows.iter_mut().enumerate() {
-                    for (c, dst) in row.iter_mut().enumerate() {
-                        let v = decode_fp16_clamped(
-                            a3_w.stage_latent_core_mods_fp16[d * STAGE_LATENT_CORE_MODS_STRIDE + c],
-                            -STAGE_LATENT_CORE_MODS_MAX,
-                            STAGE_LATENT_CORE_MODS_MAX,
-                        );
-                        if v != 0.0 {
-                            any_nz = true;
-                        }
-                        *dst = v;
-                    }
-                }
-                if any_nz {
-                    out.core_mods_ultra = Some(rows);
-                }
-            }
         }
         out
     }
@@ -366,22 +278,13 @@ mod tests {
         mods.block_lru_bias_lite[3][1] = -9.0;
         mods.group_adaa_scale_ultra[6][9] = 1.25;
         mods.group_lru_bias_ultra[7][8] = -1.75;
-        mods.ou_to_z_stage_ultra[2] = 10.0;
-        let mut core = Box::new([[0.0_f32; 120]; 8]);
-        core[5][119] = -8.0;
-        mods.core_mods_ultra = Some(core);
-        assert!(mods.has_active_core_mods());
         assert!(mods.has_ultra_ctrl_mods());
         mods.clamp_bounds();
         assert_eq!(mods.global_stage_mods[0][0], 8.0);
         assert_eq!(mods.block_adaa_scale_lite[1][2], 1.5);
         assert_eq!(mods.block_lru_bias_lite[3][1], -2.0);
-        assert_eq!(mods.ou_to_z_stage_ultra[2], 4.0);
-        assert_eq!(mods.core_mods_ultra.as_ref().unwrap()[5][119], -4.0);
 
         let mut a0 = Arena0LiteWire::new_zeroed();
-        a0.crossbar.sona_meta_flags =
-            zerocopy::byteorder::little_endian::U32::new(SONA_META_CORE_MODS_PRESENT);
         let mut a3 = Arena3UltraDeltaWire::new_zeroed();
         mods.pack_lite_into_wire(&mut a0.linear_readout_lite.stage_latent_mods_fp16);
         mods.pack_ultra_into_arena3(&mut a3, false);
@@ -392,9 +295,15 @@ mod tests {
         let empty = SonaStageLatentModsF64::default();
         empty.pack_ultra_into_arena3(&mut a3, true);
         assert_ne!(
-            a3.control_bus_ultra_delta.stage_latent_ctrl_ultra_fp16[162].get(),
+            a3.control_bus_ultra_delta.stage_latent_ctrl_ultra_fp16
+                [STAGE_LATENT_ULTRA_LRU_START + 78]
+                .get(),
             0
         );
-        assert!(a3.stage_latent_core_mods_fp16.iter().all(|w| w.get() == 0));
+        assert!(
+            a3.control_bus_ultra_delta.stage_latent_ctrl_ultra_fp16[160..]
+                .iter()
+                .all(|w| w.get() == 0)
+        );
     }
 }

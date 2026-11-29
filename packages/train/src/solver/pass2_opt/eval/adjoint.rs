@@ -3,22 +3,20 @@
 //! `CoreQuad` + `InterBlockTile` cascade, `Op-N[Pre]`, `Op-P` Crossbar, and `SensoryQuad`
 //! (`ref[train.pipeline.backbone-trajectory-opt]`).
 
-use dnam_kernels::{SOFT_RECT_EPS, TINY_CROSSING_EPS};
-use dnam_vm::SONA_CORE_QUAD_BLOCK_AND_LOCAL;
+use dnam_kernels::{SOFT_RECT_EPS, SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL, TINY_CROSSING_EPS};
 
 use crate::error::TrainError;
-use crate::gpu::abi::{CORE_INPUT_VEC4_STRIDE, FEATURE_VEC4_STRIDE, TILE_FRAMES};
+use crate::gpu::abi::{
+    CORE_INPUT_VEC4_STRIDE, FEATURE_VEC4_STRIDE, QUAD_PARAMS_VEC4_STRIDE, TILE_FRAMES,
+};
 use crate::runner::TrainRunner;
 use crate::runner::types::WaveCoreAdjointInput;
 
+use super::super::super::model::SonaModelF64;
 use super::super::super::model::cascade::{
     downsample_lane_2x_adjoint_f64, pack_wave_quads_and_tiles, upsample_lane_2x_adjoint_f64,
 };
-use super::super::super::model::v3_core_bridge::{
-    V3_QUAD_PARAMS_VEC4_STRIDE, run_v3_wave_core_adjoint,
-};
-use super::super::super::model::{NUM_FIR_TAPS_ULTRA, SonaModelF64};
-use super::super::adjoints::{eval_kautz_modal_channel_and_adjoint, eval_ro_pole_hp_and_adjoint};
+use super::super::adjoints::{eval_kautz_bank_stereo_v4_and_adjoint, eval_ro_pole_hp_and_adjoint};
 use super::super::causal_loop::assemble_causal_loop_adjoint;
 use super::super::crossbar::assemble_crossbar_adjoint;
 use super::super::op_n_pre::eval_op_n_pre_and_adjoint;
@@ -27,7 +25,7 @@ use super::super::sensory::eval_sensory_quad_and_adjoint;
 use super::Pass2EvalBuffers;
 use super::core_adj::{
     Pass2FullGrads as Pass2ParamGrads, active_opt_quads_for_core_quads, active_tiles_for_quads,
-    add_tile_param_grads_to_quad, add_wave_tile_weight_grads, backprop_local_core_input_frame,
+    add_v4_tile_param_grads_to_quad, add_wave_tile_weight_grads, backprop_local_core_input_frame,
     finalize_core_quad_zoh,
 };
 
@@ -56,7 +54,7 @@ pub struct Pass2AdjInput<'a> {
 
 /// Assembles complete Pass-2 reverse-time parameter gradients across all `SONA` stages.
 pub fn assemble_pass2_gradients(
-    _runner: &TrainRunner,
+    runner: &TrainRunner,
     inp: &Pass2AdjInput<'_>,
 ) -> Result<Pass2ParamGrads, TrainError> {
     let Pass2AdjInput {
@@ -73,7 +71,9 @@ pub fn assemble_pass2_gradients(
         return Ok(assemble_causal_loop_adjoint(model, in_l, in_r, cl, gl, gr));
     }
 
-    let n = buf.ux_l.len();
+    let n = buf.pred_l.len().min(gl.len()).min(gr.len());
+    let n_eff = buf.x_tank_l.len();
+    let lat = buf.os_lat;
     let c_ux_l_ref: &[f64] = if buf.os2x { &buf.core_ux_l } else { &buf.ux_l };
     let c_ux_r_ref: &[f64] = if buf.os2x { &buf.core_ux_r } else { &buf.ux_r };
     let n_core = c_ux_l_ref.len();
@@ -86,29 +86,36 @@ pub fn assemble_pass2_gradients(
     let active_opt = active_opt_quads_for_core_quads(q_count);
     let active_k = model.active_kautz_pairs.min(model.kautz.len());
     let mut grads = Pass2ParamGrads::with_dims(q_opt.max(q_count), k_opt.max(active_k));
-    if n == 0 {
+    if n == 0 || n_eff == 0 {
         return Ok(grads);
     }
+
+    let mut gl_pad = vec![0.0_f64; lat];
+    gl_pad.extend_from_slice(&gl[..n]);
+    gl_pad.resize(n_eff, 0.0);
+    let mut gr_pad = vec![0.0_f64; lat];
+    gr_pad.extend_from_slice(&gr[..n]);
+    gr_pad.resize(n_eff, 0.0);
 
     let num_tiles = n_core.div_ceil(TILE_FRAMES);
     let dry_mix = sanitize_unit_f64(model.tank_dry_mix, -2.0, 2.0, 1.0);
     let wet_scale = sanitize_unit_f64(model.op_t_wet_scale, 0.0, 2.0, 1.0);
     if model.tank_dry_mix.is_finite() && model.tank_dry_mix.abs() < 2.0 {
-        for t in 0..n {
-            grads.d_tank_dry_mix += gl[t] * buf.x_tank_l[t] + gr[t] * buf.x_tank_r[t];
+        for t in 0..n_eff {
+            grads.d_tank_dry_mix += gl_pad[t] * buf.x_tank_l[t] + gr_pad[t] * buf.x_tank_r[t];
         }
     }
     if model.op_t_wet_scale.is_finite() && model.op_t_wet_scale >= 0.0 && model.op_t_wet_scale < 2.0
     {
-        for t in 0..n {
-            grads.d_op_t_wet_scale += gl[t] * buf.op_t_wet_l[t] + gr[t] * buf.op_t_wet_r[t];
+        for t in 0..n_eff {
+            grads.d_op_t_wet_scale += gl_pad[t] * buf.op_t_wet_l[t] + gr_pad[t] * buf.op_t_wet_r[t];
         }
     }
 
-    let mut gx_l: Vec<f64> = gl.iter().map(|&v| dry_mix * v).collect();
-    let mut gx_r: Vec<f64> = gr.iter().map(|&v| dry_mix * v).collect();
-    let gl_wet: Vec<f64> = gl.iter().map(|&v| wet_scale * v).collect();
-    let gr_wet: Vec<f64> = gr.iter().map(|&v| wet_scale * v).collect();
+    let mut gx_l: Vec<f64> = gl_pad.iter().map(|&v| dry_mix * v).collect();
+    let mut gx_r: Vec<f64> = gr_pad.iter().map(|&v| dry_mix * v).collect();
+    let gl_wet: Vec<f64> = gl_pad.iter().map(|&v| wet_scale * v).collect();
+    let gr_wet: Vec<f64> = gr_pad.iter().map(|&v| wet_scale * v).collect();
     let (_, _, d_op_t) = eval_op_t_bank_stereo_and_adjoint(
         &buf.x_tank_l,
         &buf.x_tank_r,
@@ -125,59 +132,38 @@ pub fn assemble_pass2_gradients(
     );
     grads.op_t = d_op_t;
 
-    let mut gx_pre_l = vec![0.0_f64; n];
-    let mut gx_pre_r = vec![0.0_f64; n];
-    let active_fir = model.active_fir_taps.min(NUM_FIR_TAPS_ULTRA);
-    if active_fir > 0 {
-        for t in 0..n {
+    let mut gx_pre_l = vec![0.0_f64; n_eff];
+    let mut gx_pre_r = vec![0.0_f64; n_eff];
+    let eff_fir_len = buf.eff_fir_l.len().min(buf.eff_fir_r.len());
+    if eff_fir_len > 0 {
+        for t in 0..n_eff {
             let (gl_t, gr_t) = (gx_l[t], gx_r[t]);
-            for k in 0..active_fir.min(t + 1) {
-                gx_pre_l[t - k] += model.fir_l[k] * gl_t;
-                gx_pre_r[t - k] += model.fir_r[k] * gr_t;
+            for k in 0..eff_fir_len.min(t + 1) {
+                gx_pre_l[t - k] += buf.eff_fir_l[k] * gl_t;
+                gx_pre_r[t - k] += buf.eff_fir_r[k] * gr_t;
             }
         }
     }
 
     if active_k > 0 {
-        let mut g_onset_l = vec![0.0_f64; n];
-        let mut g_onset_r = vec![0.0_f64; n];
-        let (_, k_gl) = eval_kautz_modal_channel_and_adjoint(
+        let (_, _, k_grads) = eval_kautz_bank_stereo_v4_and_adjoint(
             &buf.onset_pre_l,
-            &model.kautz[..active_k],
-            false,
-            Some(&gx_l),
-            Some(&mut g_onset_l),
-        );
-        let (_, k_gr) = eval_kautz_modal_channel_and_adjoint(
             &buf.onset_pre_r,
             &model.kautz[..active_k],
-            true,
-            Some(&gx_r),
-            Some(&mut g_onset_r),
+            model.sample_rate_hz,
+            Some((&gx_l, &gx_r)),
+            Some((&mut gx_pre_l, &mut gx_pre_r)),
         );
-        for k in 0..active_k.min(grads.d_kautz.len()) {
-            grads.d_kautz[k] = [
-                k_gl[k][0] + k_gr[k][0],
-                k_gl[k][1] + k_gr[k][1],
-                k_gl[k][2] + k_gr[k][2],
-                k_gl[k][3],
-                k_gl[k][4],
-                k_gr[k][3],
-                k_gr[k][4],
-            ];
-        }
-        for t in 16..n {
-            gx_pre_l[t - 16] += g_onset_l[t];
-            gx_pre_r[t - 16] += g_onset_r[t];
-        }
+        let k_copy = active_k.min(grads.d_kautz.len());
+        grads.d_kautz[..k_copy].copy_from_slice(&k_grads[..k_copy]);
     }
 
     let (g_core_dir_l, g_core_dir_r, g_core_pre_l, g_core_pre_r) = if buf.os2x {
         (
-            downsample_lane_2x_adjoint_f64(&gx_l, model.os_dec_c_prev1, model.os_dec_c0),
-            downsample_lane_2x_adjoint_f64(&gx_r, model.os_dec_c_prev1, model.os_dec_c0),
-            downsample_lane_2x_adjoint_f64(&gx_pre_l, model.os_dec_c_prev1, model.os_dec_c0),
-            downsample_lane_2x_adjoint_f64(&gx_pre_r, model.os_dec_c_prev1, model.os_dec_c0),
+            downsample_lane_2x_adjoint_f64(&gx_l),
+            downsample_lane_2x_adjoint_f64(&gx_r),
+            downsample_lane_2x_adjoint_f64(&gx_pre_l),
+            downsample_lane_2x_adjoint_f64(&gx_pre_r),
         )
     } else {
         (gx_l, gx_r, gx_pre_l, gx_pre_r)
@@ -259,7 +245,7 @@ pub fn assemble_pass2_gradients(
 
     let (quad_params, tile_descriptors) =
         pack_wave_quads_and_tiles(model, q_count, active_tiles_topo, rho_core);
-    let wave_adj = run_v3_wave_core_adjoint(&WaveCoreAdjointInput {
+    let wave_adj = runner.run_wave_core_adjoint(&WaveCoreAdjointInput {
         num_frames: n_core,
         num_quads: q_count,
         num_stems: 1,
@@ -282,13 +268,13 @@ pub fn assemble_pass2_gradients(
     );
 
     for q in 0..q_count {
-        let block_idx = SONA_CORE_QUAD_BLOCK_AND_LOCAL[q].0 as u32;
+        let block_idx = SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL[q].0 as u32;
         for tile in 0..num_tiles {
-            add_tile_param_grads_to_quad(
+            add_v4_tile_param_grads_to_quad(
                 &model.core_quads[q],
                 block_idx,
                 &wave_adj.param_grads,
-                (q * num_tiles + tile) * V3_QUAD_PARAMS_VEC4_STRIDE,
+                (q * num_tiles + tile) * QUAD_PARAMS_VEC4_STRIDE,
                 &mut grads.core_quads[q],
             );
         }
@@ -336,17 +322,34 @@ pub fn assemble_pass2_gradients(
     );
     grads.d_ro_pole_48k = d_ro_l + d_ro_r;
 
+    if buf.cb_trace.active {
+        let mut d_cux_l = vec![0.0_f64; n_core];
+        let mut d_cux_r = vec![0.0_f64; n_core];
+        grads.crossbar = assemble_crossbar_adjoint(
+            model,
+            &buf.cb_trace,
+            &d_cb_l,
+            &d_cb_r,
+            Some(&mut d_cux_l),
+            Some(&mut d_cux_r),
+        );
+        for t in 0..n_core {
+            g_core_ux_l[t] += d_cux_l[t];
+            g_core_ux_r[t] += d_cux_r[t];
+        }
+    }
+
     let (gx_ux_l, gx_ux_r) = if buf.os2x {
         (
-            upsample_lane_2x_adjoint_f64(&g_core_ux_l, model.os_up_quad_coeff),
-            upsample_lane_2x_adjoint_f64(&g_core_ux_r, model.os_up_quad_coeff),
+            upsample_lane_2x_adjoint_f64(&g_core_ux_l),
+            upsample_lane_2x_adjoint_f64(&g_core_ux_r),
         )
     } else {
         (g_core_ux_l, g_core_ux_r)
     };
 
-    let mut d_s0_l = vec![0.0_f64; n];
-    let mut d_s0_r = vec![0.0_f64; n];
+    let mut d_s0_l = vec![0.0_f64; n_eff];
+    let mut d_s0_r = vec![0.0_f64; n_eff];
     let (_, op_nl) = eval_op_n_pre_and_adjoint(
         &buf.u_sense_l,
         model.op_n_pre_gamma_bc,
@@ -368,29 +371,14 @@ pub fn assemble_pass2_gradients(
     grads.op_n_pre = op_nl;
     grads.op_n_pre.accumulate(op_nr);
 
-    let mut d_u_sense_l = vec![0.0_f64; n];
-    let mut d_u_sense_r = vec![0.0_f64; n];
-    if buf.cb_trace.active {
-        grads.crossbar = assemble_crossbar_adjoint(
-            model,
-            &buf.cb_trace,
-            &d_cb_l,
-            &d_cb_r,
-            Some(&mut d_u_sense_l),
-            Some(&mut d_u_sense_r),
-        );
-    }
-    for t in 0..n {
-        d_u_sense_l[t] += d_s0_l[t];
-        d_u_sense_r[t] += d_s0_r[t];
-    }
-    let (_, _, sense_grads) = eval_sensory_quad_and_adjoint(
-        model,
-        &in_l[..n],
-        &in_r[..n],
-        Some((&d_u_sense_l, &d_u_sense_r)),
-        None,
-    );
+    let mut in_pad_l = Vec::with_capacity(n_eff);
+    in_pad_l.extend_from_slice(&in_l[..n]);
+    in_pad_l.resize(n_eff, 0.0);
+    let mut in_pad_r = Vec::with_capacity(n_eff);
+    in_pad_r.extend_from_slice(&in_r[..n]);
+    in_pad_r.resize(n_eff, 0.0);
+    let (_, _, sense_grads) =
+        eval_sensory_quad_and_adjoint(model, &in_pad_l, &in_pad_r, Some((&d_s0_l, &d_s0_r)), None);
     grads.sensory = sense_grads;
 
     Ok(grads)

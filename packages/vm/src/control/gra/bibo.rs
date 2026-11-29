@@ -11,8 +11,8 @@ use crate::math::{clamp_finite_f32, recip_nr3_pos_f32, rsqrt_nr3_f32};
 use super::entmax::GRA_MAX_M;
 use super::eval::GraWeights;
 use super::{
-    GRA_MAX_D, GRA_NUM_EDGES, GRA_NUM_OP_T_MODS, GRA_OUT_DELTA_DIM, PADE_DEN_MIN,
-    STAGE_TARGET_SLOTS_COUNT, TRUST_RAD_MAX, TRUST_RAD_MIN,
+    GRA_MAX_D, GRA_MAX_H, GRA_MAX_R_PADE, GRA_MAX_XI, GRA_NUM_EDGES, GRA_NUM_OP_T_MODS,
+    GRA_OUT_DELTA_DIM, PADE_DEN_MIN, STAGE_TARGET_SLOTS_COUNT, TRUST_RAD_MAX, TRUST_RAD_MIN,
 };
 
 const UPPER_SLACK_F32: f32 = 1.000_01_f32;
@@ -143,6 +143,11 @@ fn blockwise_cauchy_schwarz_norm_f32(row: &[f32], d: usize) -> f32 {
     sum
 }
 
+#[inline]
+fn slice_all_finite(vals: &[f32]) -> bool {
+    vals.iter().all(|v| v.is_finite())
+}
+
 /// Audits global BIBO stability across all `3^P` control-space corners in `O(P + M)` time
 /// (`0 FDIV`, `0 FSQRT`, `!alloc`, `ref[dsp.ctrl.gra.bibo-convex-hull]`).
 #[must_use]
@@ -157,43 +162,70 @@ pub fn audit_gra_bibo_hull_f32<
     max_q2: [f32; 4],
     max_q3: [f32; 4],
 ) -> GraBiboReportF32 {
-    let (d_prof, _, m_prof, _) = weights.profile.dims();
+    let (d_prof, h_prof, m_prof, r_prof) = weights.profile.dims();
     let d = d_prof.min(D_CAP).min(GRA_MAX_D);
+    let h = h_prof.min(H_CAP).min(GRA_MAX_H);
     let m = m_prof.min(M_CAP).min(GRA_MAX_M);
+    let r_pade = r_prof.min(R_CAP).min(GRA_MAX_R_PADE);
+    let xi_dim = usize::from(weights.xi_dim).min(GRA_MAX_XI);
+
+    let mut all_inputs_finite = weights.trust_radius.is_finite()
+        && weights.anchor_margin.is_finite()
+        && weights.dyn_gate.alpha_up.is_finite()
+        && weights.dyn_gate.alpha_dn.is_finite()
+        && slice_all_finite(&weights.dyn_gate.lfo_rate_knob[..d]);
+    for row in 0..d {
+        all_inputs_finite &= slice_all_finite(&weights.w_in[row][..xi_dim])
+            && slice_all_finite(&weights.w_o[row][..h]);
+    }
+    for row in 0..h {
+        all_inputs_finite &=
+            slice_all_finite(&weights.w_g[row][..d]) && slice_all_finite(&weights.w_v[row][..d]);
+    }
+    for r in 0..r_pade {
+        all_inputs_finite &= slice_all_finite(&weights.w_den[r][..d]);
+    }
+
     let r_trust = clamp_finite_f32(weights.trust_radius, TRUST_RAD_MIN, TRUST_RAD_MAX, 2.0);
     let rho_max = recip_nr3_pos_f32(1.0_f32 + PADE_DEN_MIN) * UPPER_SLACK_F32;
 
     let mut y_rat_bound = [0.0_f32; GRA_MAX_M];
     for k in 0..m {
+        all_inputs_finite &= slice_all_finite(&weights.w_num[k][..d]);
         let bnorm = blockwise_cauchy_schwarz_norm_f32(&weights.w_num[k], d);
         y_rat_bound[k] = rho_max * bnorm * r_trust;
     }
 
     let mut dyn_bound = [0.0_f32; 8];
     for i in 0..4 {
+        all_inputs_finite &= slice_all_finite(&weights.dyn_gate.w_knob_lfo[i][..d])
+            && slice_all_finite(&weights.dyn_gate.w_knob_env[i][..d])
+            && weights.dyn_gate.w_lfo_base[i].is_finite()
+            && weights.dyn_gate.w_env_base[i].is_finite()
+            && max_q2[i].is_finite()
+            && max_q3[i].is_finite()
+            && weights.dyn_gate.env_pade_den[i].is_finite();
+
         let q2_gain = weights.dyn_gate.w_lfo_base[i].abs()
             + blockwise_cauchy_schwarz_norm_f32(&weights.dyn_gate.w_knob_lfo[i], d) * r_trust;
-        let q2_lim = if max_q2[i].is_finite() {
-            max_q2[i].abs()
+        dyn_bound[i] = if max_q2[i].is_finite() {
+            q2_gain * max_q2[i].abs()
         } else {
-            0.0_f32
+            f32::NAN
         };
-        dyn_bound[i] = q2_gain * q2_lim;
 
         let q3_gain = weights.dyn_gate.w_env_base[i].abs()
             + blockwise_cauchy_schwarz_norm_f32(&weights.dyn_gate.w_knob_env[i], d) * r_trust;
-        let q3_lim = if max_q3[i].is_finite() {
-            max_q3[i].abs()
+        dyn_bound[4 + i] = if max_q3[i].is_finite() && weights.dyn_gate.env_pade_den[i].is_finite()
+        {
+            let q3_lim = max_q3[i].abs();
+            let d_env = weights.dyn_gate.env_pade_den[i].max(0.0_f32);
+            let q3_pade_bnd =
+                q3_lim * recip_nr3_pos_f32(1.0_f32 + d_env * q3_lim) * UPPER_SLACK_F32;
+            q3_gain * q3_pade_bnd
         } else {
-            0.0_f32
+            f32::NAN
         };
-        let d_env = if weights.dyn_gate.env_pade_den[i].is_finite() {
-            weights.dyn_gate.env_pade_den[i].max(0.0_f32)
-        } else {
-            0.0_f32
-        };
-        let q3_pade_bnd = q3_lim * recip_nr3_pos_f32(1.0_f32 + d_env * q3_lim) * UPPER_SLACK_F32;
-        dyn_bound[4 + i] = q3_gain * q3_pade_bnd;
     }
 
     let mut attn_min = [0.0_f32; GRA_OUT_DELTA_DIM];
@@ -204,6 +236,8 @@ pub fn audit_gra_bibo_hull_f32<
     let mut violating_count = 0_usize;
 
     for r in 0..GRA_OUT_DELTA_DIM {
+        all_inputs_finite &= slice_all_finite(&weights.w_rat_direct[r][..m])
+            && slice_all_finite(&weights.dyn_gate.dyn_to_out[r]);
         let mut lo = 0.0_f32;
         let mut hi = 0.0_f32;
         let mut finite = weights.v_proto[0][r].is_finite();
@@ -239,7 +273,7 @@ pub fn audit_gra_bibo_hull_f32<
         total_min[r] = t_lo;
         total_max[r] = t_hi;
 
-        let ok = if !t_lo.is_finite() || !t_hi.is_finite() {
+        let ok = if !all_inputs_finite || !t_lo.is_finite() || !t_hi.is_finite() {
             false
         } else if r < STAGE_TARGET_SLOTS_COUNT {
             t_lo >= bounds.min[r] && t_hi <= bounds.max[r]
@@ -259,7 +293,7 @@ pub fn audit_gra_bibo_hull_f32<
     }
 
     GraBiboReportF32 {
-        is_bibo_safe: violating_count == 0,
+        is_bibo_safe: all_inputs_finite && violating_count == 0,
         y_rat_bound,
         attn_min,
         attn_max,
@@ -432,5 +466,94 @@ mod tests {
             prop_assert!(out.slot31_lr[1] >= report.total_min[32]);
             prop_assert!(out.slot31_lr[1] <= report.total_max[32]);
         });
+    }
+
+    #[test]
+    fn test_bibo_hull_rejects_non_finite_weights_and_dynamic_bounds() {
+        let base = sample_bounded_weights(GraTierProfile::Lite, 4);
+        let bounds = GraStageTargetBoundsF32::canonical_v4(5.0);
+        let q2_ok = [1.0_f32; 4];
+        let q3_ok = [1.5_f32; 4];
+
+        type MutFn = fn(&mut GraWeights<8, 8, 8, 4>);
+        let cases: [(&str, MutFn, [f32; 4], [f32; 4]); 13] = [
+            ("nan_w_den", |w| w.w_den[0][0] = f32::NAN, q2_ok, q3_ok),
+            ("inf_w_in", |w| w.w_in[0][0] = f32::INFINITY, q2_ok, q3_ok),
+            ("nan_w_g", |w| w.w_g[1][2] = f32::NAN, q2_ok, q3_ok),
+            (
+                "neg_inf_w_v",
+                |w| w.w_v[2][1] = f32::NEG_INFINITY,
+                q2_ok,
+                q3_ok,
+            ),
+            ("nan_w_o", |w| w.w_o[3][0] = f32::NAN, q2_ok, q3_ok),
+            (
+                "nan_w_num_no_rat_direct",
+                |w| {
+                    w.has_rat_direct = false;
+                    w.w_num[0][0] = f32::NAN;
+                },
+                q2_ok,
+                q3_ok,
+            ),
+            (
+                "inf_w_num_no_rat_direct",
+                |w| {
+                    w.has_rat_direct = false;
+                    w.w_num[0][0] = f32::INFINITY;
+                },
+                q2_ok,
+                q3_ok,
+            ),
+            (
+                "neg_inf_w_num_no_rat_direct",
+                |w| {
+                    w.has_rat_direct = false;
+                    w.w_num[0][0] = f32::NEG_INFINITY;
+                },
+                q2_ok,
+                q3_ok,
+            ),
+            (
+                "nan_w_rat_direct_no_rat_direct",
+                |w| {
+                    w.has_rat_direct = false;
+                    w.w_rat_direct[0][0] = f32::NAN;
+                },
+                q2_ok,
+                q3_ok,
+            ),
+            (
+                "inf_dyn_to_out",
+                |w| w.dyn_gate.dyn_to_out[0][0] = f32::INFINITY,
+                [0.0; 4],
+                [0.0; 4],
+            ),
+            (
+                "nan_env_pade_den",
+                |w| w.dyn_gate.env_pade_den[1] = f32::NAN,
+                q2_ok,
+                q3_ok,
+            ),
+            (
+                "nan_max_q2",
+                |w| w.dyn_gate.dyn_to_out = [[0.0; 8]; GRA_OUT_DELTA_DIM],
+                [1.0, f32::NAN, 1.0, 1.0],
+                q3_ok,
+            ),
+            (
+                "inf_max_q3",
+                |w| w.dyn_gate.dyn_to_out = [[0.0; 8]; GRA_OUT_DELTA_DIM],
+                q2_ok,
+                [1.5, 1.5, f32::INFINITY, 1.5],
+            ),
+        ];
+        for (label, mutate_w, q2, q3) in cases {
+            let mut w = base;
+            mutate_w(&mut w);
+            let rep = audit_gra_bibo_hull_f32(&w, &bounds, q2, q3);
+            assert!(!rep.is_bibo_safe, "{label} must fail BIBO audit");
+            assert_eq!(rep.violating_count, GRA_OUT_DELTA_DIM, "{label}");
+        }
     }
 }

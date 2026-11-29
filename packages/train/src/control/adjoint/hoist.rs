@@ -6,12 +6,12 @@
 use core::f64::consts::{LN_2, PI};
 
 use dnam_kernels::{
-    MIN_TPT_G, OP_N_PRE_MAX_BETA_Q, OP_N_PRE_MAX_ZOH_HOLD_DEPTH, TANK_MAX_G_LIN_F32,
+    MIN_TPT_G, OP_N_PRE_MAX_BETA_Q, OP_N_PRE_MAX_ZOH_HOLD_DEPTH, SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL,
+    TANK_MAX_G_LIN_F32,
 };
+use dnam_vm::Tier;
 use dnam_vm::control::STAGE_TARGET_SLOTS;
-use dnam_vm::{SONA_CORE_QUAD_BLOCK_AND_LOCAL, Tier};
 
-use crate::control::stability::MIN_DELAY_CROSSBAR_SAMP;
 use crate::solver::model::{
     NUM_CORE_QUADS_ULTRA, NUM_KAUTZ_PAIRS_ULTRA, SonaModelF64, SonaStageLatentModsF64,
 };
@@ -21,7 +21,6 @@ use crate::solver::pass2_opt::is_op_t_crossbar_coupled;
 const STAGE_LATENT_GLOBAL_MAX_F64: f64 = 8.0;
 const STAGE_LATENT_ADAA_MAX_F64: f64 = 1.5;
 const STAGE_LATENT_LRU_MAX_F64: f64 = 2.0;
-const STAGE_LATENT_CORE_MAX_F64: f64 = 4.0;
 const KAUTZ_R_MIN_F64: f64 = 0.25;
 const KAUTZ_R_MAX_F64: f64 = 0.9995;
 const KAUTZ_THETA_MIN_F64: f64 = 1.0e-4;
@@ -55,7 +54,6 @@ pub struct HoistedStageTargets {
     pub(super) global_open: [bool; 5],
     pub(super) dsvf_g_dg_oct: [[f64; 4]; NUM_CORE_QUADS_ULTRA],
     pub(super) svf_k_open: [[bool; 4]; NUM_CORE_QUADS_ULTRA],
-    pub(super) wf_open: [[bool; 4]; NUM_CORE_QUADS_ULTRA],
     pub(super) core_adaa_deriv: [[f64; 4]; NUM_CORE_QUADS_ULTRA],
     pub(super) core_lru_sign: [[f64; 4]; NUM_CORE_QUADS_ULTRA],
     pub(super) block_adaa_open: [bool; 4],
@@ -178,14 +176,14 @@ pub fn hoist_stage_targets_onto_model(
             blk_adaa[b] = th_a_raw.clamp(-1.5, 1.5).exp2();
             blk_lru[b] = th_l_raw.clamp(-2.0, 2.0);
         }
-        for (q, &(blk, _)) in SONA_CORE_QUAD_BLOCK_AND_LOCAL.iter().enumerate() {
+        for (q, &(blk, _)) in SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL.iter().enumerate() {
             quad_adaa_scale[q] = blk_adaa[blk];
             quad_lru_bias[q] = blk_lru[blk];
             quad_adaa_open[q] = block_adaa_open[blk];
             quad_lru_open[q] = block_lru_open[blk];
         }
     } else {
-        for (q, &(blk, _)) in SONA_CORE_QUAD_BLOCK_AND_LOCAL.iter().enumerate() {
+        for (q, &(blk, _)) in SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL.iter().enumerate() {
             let mut sum_a = 0.0_f64;
             let mut sum_l = 0.0_f64;
             for k in 0..8 {
@@ -205,11 +203,8 @@ pub fn hoist_stage_targets_onto_model(
         }
     }
 
-    let z_nonzero = z.iter().any(|&v| v != 0.0);
-    let core_rows = mods.core_mods_ultra.as_deref().filter(|_| is_ultra);
     let mut dsvf_g_dg_oct = [[0.0_f64; 4]; NUM_CORE_QUADS_ULTRA];
     let mut svf_k_open = [[false; 4]; NUM_CORE_QUADS_ULTRA];
-    let mut wf_open = [[false; 4]; NUM_CORE_QUADS_ULTRA];
     let mut core_adaa_deriv = [[0.0_f64; 4]; NUM_CORE_QUADS_ULTRA];
     let mut core_lru_sign = [[0.0_f64; 4]; NUM_CORE_QUADS_ULTRA];
 
@@ -218,26 +213,7 @@ pub fn hoist_stage_targets_onto_model(
         let bq = &base.core_quads[q];
         let mq = &mut model.core_quads[q];
         for l in 0..4 {
-            let lane_idx = q * 4 + l;
-            let (mut dg, mut dk, mut dw) = (0.0_f64, 0.0_f64, 0.0_f64);
-            if let Some(rows) = core_rows
-                && z_nonzero
-            {
-                for k in 0..8 {
-                    let zk = z[k];
-                    if zk != 0.0 {
-                        let w_dg = clean_f64(f64::from(rows[k][lane_idx]))
-                            .clamp(-STAGE_LATENT_CORE_MAX_F64, STAGE_LATENT_CORE_MAX_F64);
-                        let w_dk = clean_f64(f64::from(rows[k][40 + lane_idx]))
-                            .clamp(-STAGE_LATENT_CORE_MAX_F64, STAGE_LATENT_CORE_MAX_F64);
-                        let w_dw = clean_f64(f64::from(rows[k][80 + lane_idx]))
-                            .clamp(-STAGE_LATENT_CORE_MAX_F64, STAGE_LATENT_CORE_MAX_F64);
-                        dg += w_dg * zk;
-                        dk += w_dk * zk;
-                        dw += w_dw * zk;
-                    }
-                }
-            }
+            let (dg, dk) = (0.0_f64, 0.0_f64);
             let g_oct_l_raw = g_oct_glob + dg;
             let g_oct_l = g_oct_l_raw.clamp(-3.0, 3.0);
             let g_scale_l = g_oct_l.exp2();
@@ -253,10 +229,7 @@ pub fn hoist_stage_targets_onto_model(
             mq.svf_k[l] = k_raw.clamp(0.0, 8.0);
             svf_k_open[q][l] = k_raw > 0.0 && k_raw < 8.0;
 
-            let base_wf = clean_f64(bq.wavefolder_mix[l]).clamp(0.0, 1.0);
-            let wf_raw = base_wf + dw;
-            mq.wavefolder_mix[l] = wf_raw.clamp(0.0, 1.0);
-            wf_open[q][l] = wf_raw > 0.0 && wf_raw < 1.0;
+            mq.wavefolder_mix[l] = clean_f64(bq.wavefolder_mix[l]).clamp(0.0, 1.0);
 
             let base_adaa = clean_f64(bq.adaa_drive[l]).clamp(-32.0, 32.0);
             let adaa_raw = base_adaa * quad_adaa_scale[q];
@@ -287,16 +260,7 @@ pub fn hoist_stage_targets_onto_model(
     let mut kautz_dth_dkoct = [0.0_f64; NUM_KAUTZ_PAIRS_ULTRA];
     for m in 0..active_k {
         let bk = &base.kautz[m];
-        let dr_pos = if bk.dr.is_finite() && bk.dr > 0.0 {
-            bk.dr
-        } else {
-            0.0
-        };
-        let r_sum = if bk.r_low.is_finite() {
-            bk.r_low + 0.5 * dr_pos
-        } else {
-            0.0
-        };
+        let r_sum = if bk.r_low.is_finite() { bk.r_low } else { 0.0 };
         if r_sum <= 0.0 || !bk.b_gamma.is_finite() || bk.b_gamma <= 0.0 {
             continue;
         }
@@ -314,7 +278,6 @@ pub fn hoist_stage_targets_onto_model(
         let ratio = (omr2.max(1.0e-7) * inv_denom).sqrt();
         let mk = &mut model.kautz[m];
         mk.r_low = r_eff;
-        mk.dr = 0.0;
         mk.b_gamma = bk.b_gamma * ratio;
         if r_open && omr2 > 1.0e-7 && ratio > 0.0 {
             kautz_dbg_dr_eff[m] = bk.b_gamma * (-r_eff * inv_denom / ratio);
@@ -355,7 +318,7 @@ pub fn hoist_stage_targets_onto_model(
     // Slots 12..=25 (`Op-T` + stage dry mix slot 22).
     let coupled = is_op_t_crossbar_coupled(&model, q_count);
     let delay_floor = if coupled {
-        MIN_DELAY_CROSSBAR_SAMP
+        crate::control::stability::MIN_DELAY_CROSSBAR_V4_SAMP
     } else {
         4.0
     };
@@ -493,7 +456,6 @@ pub fn hoist_stage_targets_onto_model(
         global_open,
         dsvf_g_dg_oct,
         svf_k_open,
-        wf_open,
         core_adaa_deriv,
         core_lru_sign,
         block_adaa_open,
@@ -542,18 +504,12 @@ pub(crate) fn pullback_stage_targets_and_latent_grads(
     let q_count = hoisted.tier.simd_groups().min(grads.core_quads.len());
     let active_opt = active_opt_quads(q_count);
 
-    let mut core_rows_grad = if is_ultra && base.stage_latent_mods.core_mods_ultra.is_some() {
-        Some(Box::new([[0.0_f32; 120]; 8]))
-    } else {
-        None
-    };
-
     let mut d_g_oct_global = 0.0_f64;
     let mut d_k_del_global = 0.0_f64;
 
     for q in 0..q_count {
         let gq = &grads.core_quads[q];
-        let blk = SONA_CORE_QUAD_BLOCK_AND_LOCAL[q].0;
+        let blk = SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL[q].0;
         let (mut d_th_a_q, mut d_th_l_q) = (0.0_f64, 0.0_f64);
         for l in 0..4 {
             let d_g_oct_l = gq.svf_g[l] * hoisted.dsvf_g_dg_oct[q][l];
@@ -565,24 +521,6 @@ pub(crate) fn pullback_stage_targets_and_latent_grads(
                 0.0
             };
             d_k_del_global += d_k_l;
-
-            let d_w_l = if hoisted.wf_open[q][l] {
-                gq.wavefolder_mix[l]
-            } else {
-                0.0
-            };
-
-            if let Some(ref mut rows) = core_rows_grad {
-                let lane_idx = q * 4 + l;
-                for k in 0..8 {
-                    let zk = z[k];
-                    if zk != 0.0 {
-                        rows[k][lane_idx] += (d_g_oct_l * zk) as f32;
-                        rows[k][40 + lane_idx] += (d_k_l * zk) as f32;
-                        rows[k][80 + lane_idx] += (d_w_l * zk) as f32;
-                    }
-                }
-            }
 
             d_th_a_q += gq.adaa_drive[l] * hoisted.core_adaa_deriv[q][l];
             d_th_l_q += gq.lru_bias_drive[l] * hoisted.core_lru_sign[q][l];
@@ -613,7 +551,6 @@ pub(crate) fn pullback_stage_targets_and_latent_grads(
             }
         }
     }
-    out.d_latent_mods.core_mods_ultra = core_rows_grad;
 
     if hoisted.global_open[0] {
         out.d_stage_targets[0] += d_g_oct_global;

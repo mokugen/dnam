@@ -9,7 +9,7 @@ mod directory;
 mod mutable_frame;
 
 pub(crate) use directory::{
-    ContainerWireError, parse_dcrc_record_rt, validate_v3_directory_extents_rt,
+    ContainerWireError, parse_dcrc_record_rt, validate_v4_directory_extents_rt,
 };
 pub use directory::{DcrcAuthRecord, parse_dcrc_record};
 pub(crate) use mutable_frame::validate_dmu1_frame_rt;
@@ -25,8 +25,8 @@ use zerocopy::byteorder::little_endian::{U16, U32, U64};
 use zerocopy::{FromBytes, IntoBytes};
 
 use super::structs::{
-    DMUE_FOOTER_SIZE, DmueFooterWire, DnamDirectoryWire, DnamPreambleWire, V3_HEADER_OFFSET,
-    V3_PREAMBLE_SIZE,
+    DMUE_FOOTER_SIZE, DmueFooterWire, DnamDirectoryWire, DnamPreambleWire, V4_HEADER_OFFSET,
+    V4_PREAMBLE_SIZE,
 };
 use crate::container::{CONTAINER_VERSION_MAJOR, CONTAINER_VERSION_MINOR, DNAM_MAGIC};
 use crate::provenance::sha256_digest;
@@ -63,7 +63,7 @@ pub const fn align64_u64(value: u64) -> Option<u64> {
 
 /// Validated `v3.0` (`"sona"`) `.dnam` layout (`ref[container.dnam.open-layout]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct V3ContainerLayout {
+pub struct V4ContainerLayout {
     pub magic: [u8; 4],
     pub protection_profile: u8,
     pub auth_kind: u8,
@@ -82,7 +82,7 @@ pub struct V3ContainerLayout {
 /// Parameters for building a canonical `v3.0` (`"sona"`) `.dnam` container with an optional
 /// verbatim embedded Layer 0 `.dnam-bin` prefix (`dbin_prefix_bytes`).
 #[derive(Clone, Copy, Debug)]
-pub struct V3ContainerBuildSpec<'a> {
+pub struct V4ContainerBuildSpec<'a> {
     pub protection_profile: u8,
     pub header_bytes: &'a [u8],
     pub shared_bytes: &'a [u8],
@@ -96,8 +96,8 @@ pub struct V3ContainerBuildSpec<'a> {
 /// Builds a canonical `v3.0` (`"sona"`) `.dnam` container with an optional embedded Layer 0
 /// `.dnam-bin` prefix (`dbin_prefix_bytes`). When `dbin_prefix_bytes` is non-empty, `shared_bytes`
 /// must be empty and `[dbin_offset..tier_start)` holds the `64 B`-aligned verbatim prefix.
-pub fn build_v3_dnam_container_with_dbin(
-    spec: &V3ContainerBuildSpec<'_>,
+pub fn build_v4_dnam_container_with_dbin(
+    spec: &V4ContainerBuildSpec<'_>,
 ) -> Result<Vec<u8>, DnamError> {
     reject_if(
         spec.protection_profile > 2
@@ -106,7 +106,7 @@ pub fn build_v3_dnam_container_with_dbin(
             || spec.tier_slices.is_empty()
             || spec.tier_slices.len() > 4
             || spec.auth_kind > 1,
-        "invalid v3 container inputs",
+        "invalid v4 container inputs",
     )?;
     if !spec.dbin_prefix_bytes.is_empty() {
         reject_if(
@@ -124,7 +124,7 @@ pub fn build_v3_dnam_container_with_dbin(
             "tier slice must be non-empty and 64-byte aligned",
         )?;
     }
-    let header_offset = V3_HEADER_OFFSET as u64;
+    let header_offset = V4_HEADER_OFFSET as u64;
     let header_len = spec.header_bytes.len() as u64;
     let shared_offset = header_offset
         .checked_add(header_len)
@@ -194,7 +194,7 @@ pub fn build_v3_dnam_container_with_dbin(
         ],
         reserved_tail: [0u8; 24],
     };
-    let _ = directory.write_to_prefix(&mut out[V3_PREAMBLE_SIZE..]);
+    let _ = directory.write_to_prefix(&mut out[V4_PREAMBLE_SIZE..]);
 
     let h_off = header_offset as usize;
     out[h_off..h_off + spec.header_bytes.len()].copy_from_slice(spec.header_bytes);
@@ -227,7 +227,7 @@ pub fn build_v3_dnam_container_with_dbin(
 
 /// Builds a canonical `v3.0` (`"sona"`) `.dnam` container (`magic = b"DNAM"`, `version = (3, 0)`)
 /// with an explicit `protection_profile` (`0 = Open`, `1 = DeviceAllowlisted`, `2 = EnclaveSealed`).
-pub fn build_v3_dnam_container_with_profile(
+pub fn build_v4_dnam_container_with_profile(
     protection_profile: u8,
     header_bytes: &[u8],
     shared_bytes: &[u8],
@@ -236,7 +236,7 @@ pub fn build_v3_dnam_container_with_profile(
     mutable_frame_bytes: Option<&[u8]>,
     auth_kind: u8,
 ) -> Result<Vec<u8>, DnamError> {
-    build_v3_dnam_container_with_dbin(&V3ContainerBuildSpec {
+    build_v4_dnam_container_with_dbin(&V4ContainerBuildSpec {
         protection_profile,
         header_bytes,
         shared_bytes,
@@ -250,7 +250,7 @@ pub fn build_v3_dnam_container_with_profile(
 
 /// Builds a canonical `v3.0` (`"sona"`) Open `.dnam` container (`magic = b"DNAM"`, `version = (3, 0)`,
 /// `ref[container.dnam.open-layout]`).
-pub fn build_v3_open_dnam_container(
+pub fn build_v4_open_dnam_container(
     header_bytes: &[u8],
     shared_bytes: &[u8],
     auth_bytes: &[u8],
@@ -258,7 +258,7 @@ pub fn build_v3_open_dnam_container(
     mutable_frame_bytes: Option<&[u8]>,
     auth_kind: u8,
 ) -> Result<Vec<u8>, DnamError> {
-    build_v3_dnam_container_with_profile(
+    build_v4_dnam_container_with_profile(
         0,
         header_bytes,
         shared_bytes,
@@ -280,14 +280,14 @@ pub fn append_dmue_mutable_suffix(container_prefix: &mut Vec<u8>, mutable_frame:
     container_prefix.extend_from_slice(footer.as_bytes());
 }
 
-fn validate_v3_prefix_and_dir_rt(
+fn validate_v4_prefix_and_dir_rt(
     data: &[u8],
     max_profile: u8,
-) -> Result<(V3ContainerLayout, usize, usize), ContainerWireError> {
+) -> Result<(V4ContainerLayout, usize, usize), ContainerWireError> {
     if max_profile > 2 {
         return Err(ContainerWireError::SchemaStatic("invalid max_profile"));
     }
-    if data.len() < V3_HEADER_OFFSET {
+    if data.len() < V4_HEADER_OFFSET {
         return Err(ContainerWireError::SchemaStatic("short structure"));
     }
     let (preamble, _) = DnamPreambleWire::read_from_prefix(data)
@@ -315,9 +315,9 @@ fn validate_v3_prefix_and_dir_rt(
         return Err(ContainerWireError::SchemaStatic("invalid preamble"));
     }
 
-    let dir = validate_v3_directory_extents_rt(data, maximum)?;
+    let dir = validate_v4_directory_extents_rt(data, maximum)?;
     Ok((
-        V3ContainerLayout {
+        V4ContainerLayout {
             magic: preamble.magic,
             protection_profile: profile,
             auth_kind,
@@ -338,20 +338,20 @@ fn validate_v3_prefix_and_dir_rt(
 }
 
 /// Zero-drop-glue (`Copy` error) `v3.0` Open `.dnam` physical layout validator for real-time paths.
-pub(crate) fn validate_v3_dnam_layout_no_alloc_rt(
+pub(crate) fn validate_v4_dnam_layout_no_alloc_rt(
     data: &[u8],
-) -> Result<V3ContainerLayout, ContainerWireError> {
-    let (layout, mut_start, mut_end) = validate_v3_prefix_and_dir_rt(data, 0)?;
+) -> Result<V4ContainerLayout, ContainerWireError> {
+    let (layout, mut_start, mut_end) = validate_v4_prefix_and_dir_rt(data, 0)?;
     validate_dmu1_frame_rt(&data[mut_start..mut_end])?;
     Ok(layout)
 }
 
 /// Validates a `v3.0` (`"sona"`) `.dnam` container's physical layout up to `max_profile` (`0..=2`) without heap allocation.
-pub fn validate_v3_dnam_layout_with_max_profile_no_alloc(
+pub fn validate_v4_dnam_layout_with_max_profile_no_alloc(
     data: &[u8],
     max_profile: u8,
-) -> Result<V3ContainerLayout, DnamError> {
-    let (layout, mut_start, mut_end) = validate_v3_prefix_and_dir_rt(data, max_profile)
+) -> Result<V4ContainerLayout, DnamError> {
+    let (layout, mut_start, mut_end) = validate_v4_prefix_and_dir_rt(data, max_profile)
         .map_err(ContainerWireError::into_dnam_error)?;
     let mutable_frame = &data[mut_start..mut_end];
     if layout.protection_profile == 0 {
@@ -366,30 +366,30 @@ pub fn validate_v3_dnam_layout_with_max_profile_no_alloc(
 
 /// Validates a `v3.0` Open `.dnam` container's physical layout without heap allocation (`ref[container.dnam.open-layout]`,
 /// `ref[container.dnam.preamble-directory]`, `ref[container.dnam.mutable-frame]`).
-pub fn validate_v3_dnam_layout_no_alloc(data: &[u8]) -> Result<V3ContainerLayout, DnamError> {
-    validate_v3_dnam_layout_no_alloc_rt(data).map_err(ContainerWireError::into_dnam_error)
+pub fn validate_v4_dnam_layout_no_alloc(data: &[u8]) -> Result<V4ContainerLayout, DnamError> {
+    validate_v4_dnam_layout_no_alloc_rt(data).map_err(ContainerWireError::into_dnam_error)
 }
 
 /// Validates a `v3.0` `.dnam` container's physical layout and strict RFC 8259 `DMU1` mutable JSON object up to `max_profile`.
-pub fn validate_v3_dnam_layout_with_max_profile(
+pub fn validate_v4_dnam_layout_with_max_profile(
     data: &[u8],
     max_profile: u8,
-) -> Result<V3ContainerLayout, DnamError> {
-    let layout = validate_v3_dnam_layout_with_max_profile_no_alloc(data, max_profile)?;
+) -> Result<V4ContainerLayout, DnamError> {
+    let layout = validate_v4_dnam_layout_with_max_profile_no_alloc(data, max_profile)?;
     parse_and_validate_dmu1_frame(&data[layout.mutable_extent.0..data.len() - DMUE_FOOTER_SIZE])?;
     Ok(layout)
 }
 
 /// Validates a `v3.0` Open `.dnam` container's physical layout (`ref[container.dnam.open-layout]`,
 /// `ref[container.dnam.preamble-directory]`, `ref[container.dnam.mutable-frame]`).
-pub fn validate_v3_open_dnam_layout(data: &[u8]) -> Result<V3ContainerLayout, DnamError> {
-    validate_v3_dnam_layout_with_max_profile(data, 0)
+pub fn validate_v4_open_dnam_layout(data: &[u8]) -> Result<V4ContainerLayout, DnamError> {
+    validate_v4_dnam_layout_with_max_profile(data, 0)
 }
 
 /// Strips a validated `v3.0` Open `.dnam` container to `target_tier <= retained_tier` without re-signing
 /// (`ref[container.dnam.open-layout]`, `ref[container.dnam.tier-prefix]`).
-pub fn strip_v3_open_dnam_container(data: &[u8], target_tier: u8) -> Result<Vec<u8>, DnamError> {
-    let layout = validate_v3_open_dnam_layout(data)?;
+pub fn strip_v4_open_dnam_container(data: &[u8], target_tier: u8) -> Result<Vec<u8>, DnamError> {
+    let layout = validate_v4_open_dnam_layout(data)?;
     reject_if(target_tier > layout.retained_tier, "invalid strip tier")?;
     let tier_end = layout.tier_ends[target_tier as usize];
     let mutable_offset = layout.mutable_extent.0;
@@ -401,21 +401,21 @@ pub fn strip_v3_open_dnam_container(data: &[u8], target_tier: u8) -> Result<Vec<
 
 /// Computes the cumulative SHA-256 prefix digest of the retained tier in a `v3.0` Open `.dnam` container
 /// under `domain` (e.g. `b"DNAM-MASTER-PREFIX-V1"`, `ref[container.dnam.open-layout]`, `ref[sec.sig.prefix-delegation]`).
-pub fn compute_v3_open_retained_prefix_sha256(
+pub fn compute_v4_open_retained_prefix_sha256(
     data: &[u8],
     domain: &[u8],
 ) -> Result<[u8; 32], DnamError> {
-    let layout = validate_v3_open_dnam_layout(data)?;
+    let layout = validate_v4_open_dnam_layout(data)?;
     let (h_off, h_len) = layout.header_extent;
     let (s_off, s_len) = layout.shared_extent;
     let header_sha = sha256_digest(&data[h_off..h_off + h_len]);
 
     let mut shared = Vec::new();
     shared.extend_from_slice(&encode_domain_field("domain", b"DNAM-PLAINTEXT-SHARED-V1"));
-    shared.extend_from_slice(&encode_domain_field("preamble", &data[..V3_PREAMBLE_SIZE]));
+    shared.extend_from_slice(&encode_domain_field("preamble", &data[..V4_PREAMBLE_SIZE]));
     shared.extend_from_slice(&encode_domain_field(
         "directory",
-        &data[V3_PREAMBLE_SIZE..V3_HEADER_OFFSET],
+        &data[V4_PREAMBLE_SIZE..V4_HEADER_OFFSET],
     ));
     shared.extend_from_slice(&encode_domain_field(
         "shared_model_binary",
@@ -459,7 +459,7 @@ mod spec_tests {
     /// Verifies `.dnam` `v3.0` (`"sona"`) 64B preamble, 128B directory, 64B-aligned regions, tier
     /// stripping across `Lite..Ultra`, and prefix commitment invariance under mutable suffix edits.
     #[test]
-    fn test_v3_open_dnam_framing_preamble_directory_and_tier_stripping() {
+    fn test_v4_open_dnam_framing_preamble_directory_and_tier_stripping() {
         assert_eq!(&DNAM_MAGIC, b"DNAM");
         assert_eq!(&DNSL_MAGIC, b"DNSL");
 
@@ -470,8 +470,8 @@ mod spec_tests {
         let dmu1 = build_dmu1_mutable_frame(br#"{"user_metadata":{"tag":"v1"}}"#, 64).unwrap();
 
         let container =
-            build_v3_open_dnam_container(header, &shared, &auth, &tiers, Some(&dmu1), 0).unwrap();
-        let layout = validate_v3_open_dnam_layout(&container).unwrap();
+            build_v4_open_dnam_container(header, &shared, &auth, &tiers, Some(&dmu1), 0).unwrap();
+        let layout = validate_v4_open_dnam_layout(&container).unwrap();
         assert_eq!(layout.magic, *b"DNAM");
         assert_eq!(layout.protection_profile, 0);
         assert_eq!(layout.auth_kind, 0);
@@ -485,8 +485,8 @@ mod spec_tests {
 
         // Stripping to each tier 0..=3 preserves the original preamble, directory, and tier prefix digest
         for target_tier in 0..=3u8 {
-            let stripped = strip_v3_open_dnam_container(&container, target_tier).unwrap();
-            let s_layout = validate_v3_open_dnam_layout(&stripped).unwrap();
+            let stripped = strip_v4_open_dnam_container(&container, target_tier).unwrap();
+            let s_layout = validate_v4_open_dnam_layout(&stripped).unwrap();
             assert_eq!(s_layout.maximum_tier, 3);
             assert_eq!(s_layout.retained_tier, target_tier);
             assert_eq!(s_layout.tier_ends, layout.tier_ends);
@@ -496,10 +496,10 @@ mod spec_tests {
                 stripped[..s_layout.tier_ends[target_tier as usize]].to_vec();
             let dmu2 = build_dmu1_mutable_frame(br#"{"user_metadata":{"tag":"v3"}}"#, 64).unwrap();
             append_dmue_mutable_suffix(&mut with_new_mutable, &dmu2);
-            let d1 = compute_v3_open_retained_prefix_sha256(&stripped, b"DNAM-MASTER-PREFIX-V1")
+            let d1 = compute_v4_open_retained_prefix_sha256(&stripped, b"DNAM-MASTER-PREFIX-V1")
                 .unwrap();
             let d2 =
-                compute_v3_open_retained_prefix_sha256(&with_new_mutable, b"DNAM-MASTER-PREFIX-V1")
+                compute_v4_open_retained_prefix_sha256(&with_new_mutable, b"DNAM-MASTER-PREFIX-V1")
                     .unwrap();
             assert_eq!(d1, d2);
         }
@@ -508,18 +508,18 @@ mod spec_tests {
         let mut legacy_v2 = container.clone();
         legacy_v2[4..6].copy_from_slice(U16::new(2).as_bytes());
         assert!(matches!(
-            validate_v3_open_dnam_layout(&legacy_v2),
+            validate_v4_open_dnam_layout(&legacy_v2),
             Err(DnamError::UnsupportedVersion { major: 2, minor: 0 })
         ));
 
         // Tampering with preamble padding, sample rate, or alignment padding is rejected
         let mut bad_rate = container.clone();
         bad_rate[12..16].copy_from_slice(U32::new(44_100).as_bytes());
-        assert!(validate_v3_open_dnam_layout(&bad_rate).is_err());
+        assert!(validate_v4_open_dnam_layout(&bad_rate).is_err());
 
         let mut bad_pad = container.clone();
         bad_pad[192 + header.len()] = 1;
-        assert!(validate_v3_open_dnam_layout(&bad_pad).is_err());
+        assert!(validate_v4_open_dnam_layout(&bad_pad).is_err());
     }
 
     /// verify[container.dnam.mutable-frame]
@@ -624,7 +624,7 @@ mod tests {
     use core::hint::black_box;
 
     #[test]
-    fn test_v3_layout_wire_errors_dcrc_and_dme1_branches() {
+    fn test_v4_layout_wire_errors_dcrc_and_dme1_branches() {
         assert!(matches!(
             ContainerWireError::EncryptedArenaRequiresDeviceKey.into_dnam_error(),
             DnamError::EncryptedArenaRequiresDeviceKey
@@ -651,12 +651,12 @@ mod tests {
         assert!(parse_dcrc_record(&dcrc).is_err());
 
         assert!(
-            build_v3_dnam_container_with_profile(3, b"{}", b"", &[0; 32], &[&[0; 64]], None, 0)
+            build_v4_dnam_container_with_profile(3, b"{}", b"", &[0; 32], &[&[0; 64]], None, 0)
                 .is_err()
         );
-        assert!(build_v3_open_dnam_container(b"{}", b"", &[0; 32], &[&[0; 63]], None, 0).is_err());
+        assert!(build_v4_open_dnam_container(b"{}", b"", &[0; 32], &[&[0; 63]], None, 0).is_err());
         assert!(
-            build_v3_dnam_container_with_dbin(&V3ContainerBuildSpec {
+            build_v4_dnam_container_with_dbin(&V4ContainerBuildSpec {
                 protection_profile: 0,
                 header_bytes: b"{}",
                 shared_bytes: &[0; 64],
@@ -669,7 +669,7 @@ mod tests {
             .is_err()
         );
         assert!(
-            build_v3_dnam_container_with_dbin(&V3ContainerBuildSpec {
+            build_v4_dnam_container_with_dbin(&V4ContainerBuildSpec {
                 protection_profile: 0,
                 header_bytes: b"{}",
                 shared_bytes: b"",
@@ -682,7 +682,7 @@ mod tests {
             .is_err()
         );
 
-        let dbin_c = build_v3_dnam_container_with_dbin(&V3ContainerBuildSpec {
+        let dbin_c = build_v4_dnam_container_with_dbin(&V4ContainerBuildSpec {
             protection_profile: 0,
             header_bytes: b"{}",
             shared_bytes: b"",
@@ -693,7 +693,7 @@ mod tests {
             auth_kind: 0,
         })
         .unwrap();
-        let dbin_layout = validate_v3_dnam_layout_no_alloc(&dbin_c).unwrap();
+        let dbin_layout = validate_v4_dnam_layout_no_alloc(&dbin_c).unwrap();
         assert_eq!(dbin_layout.shared_extent.1, 0);
         assert_eq!(dbin_layout.dbin_extent.1, 128);
         assert_eq!(
@@ -703,12 +703,12 @@ mod tests {
         // Setting shared_binary_length > 0 alongside dbin_prefix_bytes > 0 must fail closed
         let mut bad_dual = dbin_c.clone();
         bad_dual[64 + 24..64 + 32].copy_from_slice(U64::new(64).as_bytes());
-        assert!(validate_v3_dnam_layout_no_alloc(&bad_dual).is_err());
+        assert!(validate_v4_dnam_layout_no_alloc(&bad_dual).is_err());
 
-        let c = build_v3_open_dnam_container(b"{}", b"", &[0; 32], &[&[0; 64]], None, 0).unwrap();
-        assert!(validate_v3_dnam_layout_no_alloc(&c).is_ok());
-        assert!(validate_v3_dnam_layout_with_max_profile_no_alloc(&c, 3).is_err());
-        assert!(validate_v3_dnam_layout_no_alloc(&c[..192]).is_err());
+        let c = build_v4_open_dnam_container(b"{}", b"", &[0; 32], &[&[0; 64]], None, 0).unwrap();
+        assert!(validate_v4_dnam_layout_no_alloc(&c).is_ok());
+        assert!(validate_v4_dnam_layout_with_max_profile_no_alloc(&c, 3).is_err());
+        assert!(validate_v4_dnam_layout_no_alloc(&c[..192]).is_err());
 
         for (off, patch) in [
             (0usize, b"XXXX".as_slice()),
@@ -722,13 +722,13 @@ mod tests {
         ] {
             let mut bad = c.clone();
             bad[off..off + patch.len()].copy_from_slice(patch);
-            assert!(validate_v3_dnam_layout_no_alloc(&bad).is_err());
+            assert!(validate_v4_dnam_layout_no_alloc(&bad).is_err());
         }
 
         let mut dme1 = vec![0u8; 170];
         let dme_hdr = Dme1HeaderWire::new(1, 1, 70).unwrap().to_bytes();
         dme1[..20].copy_from_slice(&dme_hdr);
-        let sealed_c = build_v3_dnam_container_with_profile(
+        let sealed_c = build_v4_dnam_container_with_profile(
             1,
             b"{}",
             b"",
@@ -738,6 +738,6 @@ mod tests {
             0,
         )
         .unwrap();
-        assert!(validate_v3_dnam_layout_with_max_profile_no_alloc(&sealed_c, 1).is_ok());
+        assert!(validate_v4_dnam_layout_with_max_profile_no_alloc(&sealed_c, 1).is_ok());
     }
 }

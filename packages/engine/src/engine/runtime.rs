@@ -59,6 +59,51 @@ pub(crate) fn build_default_identity_dnam_bin(max_tier: Tier) -> alloc::vec::Vec
     .expect("default identity .dnam-bin encodes validly")
 }
 
+/// Computes exact per-model `Op-T` perimeter ring and Schroeder headroom up to `384 kHz`
+/// so cold `from_bytes*` loads support wait-free `set_sample_rate_rt` across `44.1..=384 kHz`.
+fn compute_model_384k_transport_headroom(
+    bin_view: &DnamBinView<'_>,
+    max_tier: Tier,
+) -> VmReloadHeadroom {
+    let ref_hz = f64::from(bin_view.header.reference_sample_rate_hz.get());
+    let rho_384k = if ref_hz.is_finite() && ref_hz > 0.0 {
+        ref_hz * dnam_vm::math::rcp_nr6_f64(384_000.0)
+    } else {
+        48_000.0 * dnam_vm::math::rcp_nr6_f64(384_000.0)
+    };
+    let decl_max = bin_view.runtime_meta.declared_max_delay_48k.get();
+    let pow2 = bin_view.runtime_meta.ext_ring_pow2_frames;
+    let wires = [
+        Some(&bin_view.arena0.transport_lite),
+        bin_view.arena1.map(|a| &a.transport_full),
+        bin_view.arena2.map(|a| &a.transport_pro[0]),
+        bin_view.arena3.map(|a| &a.transport_ultra[0]),
+    ];
+    let mut max_fp16_frames = 0_usize;
+    let mut max_f32_frames = 0_usize;
+    let mut max_schroeder_f32 = 0_usize;
+    for (q, wire_opt) in wires.iter().enumerate().take(max_tier.index() + 1) {
+        if let Some(wire) = wire_opt {
+            let (has_ext, cap) =
+                dnam_vm::graph::compute_quad_ext_requirements(wire, q, rho_384k, decl_max, pow2);
+            if has_ext {
+                if (wire.flags & dnam_vm::bin::TRANSPORT_FLAG_EXT_F32) != 0 {
+                    max_f32_frames = max_f32_frames.max(cap);
+                } else {
+                    max_fp16_frames = max_fp16_frames.max(cap);
+                }
+            }
+            let (_, _, _, sch_len) = dnam_vm::graph::compute_schroeder_requirements(wire, rho_384k);
+            max_schroeder_f32 = max_schroeder_f32.max(sch_len);
+        }
+    }
+    VmReloadHeadroom::zero().with_transport_headroom(
+        max_fp16_frames,
+        max_f32_frames,
+        max_schroeder_f32,
+    )
+}
+
 /// Cold container loader shared across all [`DnamEngine`] `.dnam`, `.dnam-seal`, and `.dnam-prev`
 /// constructors.
 pub(crate) fn load_engine_with_options<B: EngineBackend, C: CryptoProvider>(
@@ -102,11 +147,12 @@ pub(crate) fn load_engine_with_options<B: EngineBackend, C: CryptoProvider>(
     let max_available_tier = bin_view.retained_tier.min(effective_ceiling);
     let active_tier = tier.min(max_available_tier);
     let bounce_tier = max_available_tier;
-    let bounce_sr_hz = sample_rate_hz.min(96_000);
+    let bounce_sr_hz = sample_rate_hz;
 
-    // Exact capacity on `from_bytes*` keeps small-tier instances tight unless `with_max_capacity()`
-    // was explicitly requested.
-    let headroom = VmReloadHeadroom::zero();
+    // Size Op-T perimeter rings for this container up to 384 kHz so zero-allocation
+    // `set_sample_rate` / `dnam_engine_set_sample_rate` switches across `44.1..=384 kHz` succeed
+    // without over-allocating unused tiers or unbounded transport capacity.
+    let headroom = compute_model_384k_transport_headroom(&bin_view, max_available_tier);
     let mut vm = alloc::boxed::Box::new(
         SonaVm::<B>::from_view_owned_with_headroom(
             &bin_view,
@@ -132,10 +178,7 @@ pub(crate) fn load_engine_with_options<B: EngineBackend, C: CryptoProvider>(
 
     let mut patchbay = HostShellPatchbay::new();
     let live_zoh = vm.slab().cold().zoh;
-    patchbay.reconfigure_sample_rate(live_zoh.f_s_vm, live_zoh.is_bounce_4x);
-    let mut bounce_patchbay = HostShellPatchbay::new();
-    let bounce_zoh = bounce_vm.slab().cold().zoh;
-    bounce_patchbay.reconfigure_sample_rate(bounce_zoh.f_s_vm, bounce_zoh.is_bounce_4x);
+    patchbay.reconfigure_sample_rate(live_zoh.f_s_vm, vm.get_latency_samples());
 
     let single_input = view.header.io_config.inputs == 1;
     let default_blend = view.header.io_config.capabilities.default_blend;
@@ -174,7 +217,6 @@ pub(crate) fn load_engine_with_options<B: EngineBackend, C: CryptoProvider>(
         vm,
         bounce_vm,
         patchbay,
-        bounce_patchbay,
         mix_dry_gain: 0.0,
         mix_wet_gain: 1.0,
     };
@@ -252,9 +294,7 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
             dbin_prefix_bytes: 0,
         };
         let mut patchbay = HostShellPatchbay::new();
-        patchbay.reconfigure_sample_rate(48_000.0, false);
-        let mut bounce_patchbay = HostShellPatchbay::new();
-        bounce_patchbay.reconfigure_sample_rate(192_000.0, true);
+        patchbay.reconfigure_sample_rate(48_000.0, vm.get_latency_samples());
         Self {
             _marker: core::marker::PhantomData,
             preamble,
@@ -283,7 +323,6 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
             vm,
             bounce_vm,
             patchbay,
-            bounce_patchbay,
             mix_dry_gain: 0.0,
             mix_wet_gain: 1.0,
         }
@@ -311,16 +350,12 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
         self.vm
             .retime_sample_rate(sr)
             .map_err(crate::container::map_vm_error_rt)?;
-        let bounce_sr = sample_rate_hz.min(96_000) as f32;
         self.bounce_vm
-            .retime_sample_rate(bounce_sr)
+            .retime_sample_rate(sr)
             .map_err(crate::container::map_vm_error_rt)?;
         let live_zoh = self.vm.slab().cold().zoh;
         self.patchbay
-            .reconfigure_sample_rate(live_zoh.f_s_vm, live_zoh.is_bounce_4x);
-        let bounce_zoh = self.bounce_vm.slab().cold().zoh;
-        self.bounce_patchbay
-            .reconfigure_sample_rate(bounce_zoh.f_s_vm, bounce_zoh.is_bounce_4x);
+            .reconfigure_sample_rate(live_zoh.f_s_vm, self.vm.get_latency_samples());
         self.preview_guard.prepare(sr);
         self.tempo_state.sample_rate_hz = sample_rate_hz;
         Ok(())
@@ -443,26 +478,24 @@ mod tests {
         let mut engine =
             DnamEngine::<ScalarBackend>::from_bytes(&container, Tier::Lite, 48_000).unwrap();
         engine.patchbay.configure_return_alignment_48k(4.0, 4.0);
-        engine
-            .bounce_patchbay
-            .configure_return_alignment_48k(4.0, 4.0);
         assert!((engine.patchbay.return_align_l.delay_samples() - 4.0).abs() < 1.0e-5);
-        assert!((engine.bounce_patchbay.return_align_l.delay_samples() - 4.0).abs() < 1.0e-5);
 
         engine.set_sample_rate(192_000).unwrap();
         let live_zoh = engine.vm.slab().cold().zoh;
         let bounce_zoh = engine.bounce_vm.slab().cold().zoh;
         assert_eq!(live_zoh.host_rate_hz, 192_000.0);
         assert_eq!(live_zoh.f_s_vm, 192_000.0);
-        assert_eq!(bounce_zoh.host_rate_hz, 96_000.0);
-        assert_eq!(bounce_zoh.f_s_vm, 384_000.0);
-        assert!(bounce_zoh.is_bounce_4x);
+        assert_eq!(live_zoh.render_mode, dnam_vm::RenderMode::Live);
+        assert_eq!(engine.vm.get_latency_samples(), 7);
+        assert_eq!(bounce_zoh.host_rate_hz, 192_000.0);
+        assert_eq!(bounce_zoh.f_s_vm, 192_000.0);
+        assert_eq!(bounce_zoh.render_mode, dnam_vm::RenderMode::Master);
+        assert_eq!(engine.bounce_vm.get_latency_samples(), 31);
         assert!((engine.patchbay.return_align_l.delay_samples() - 16.0).abs() < 1.0e-4);
-        assert!((engine.bounce_patchbay.return_align_l.delay_samples() - 8.0).abs() < 1.0e-4);
 
-        let in_l = [0.2_f32; 32];
-        let in_r = [-0.2_f32; 32];
-        let (mut out_l, mut out_r) = ([0.0_f32; 32], [0.0_f32; 32]);
+        let in_l = [0.2_f32; 48];
+        let in_r = [-0.2_f32; 48];
+        let (mut out_l, mut out_r) = ([0.0_f32; 48], [0.0_f32; 48]);
         engine.render_offline_bounce(&in_l, &in_r, &mut out_l, &mut out_r);
         assert!(out_l.iter().all(|v| v.is_finite()) && out_r.iter().all(|v| v.is_finite()));
     }

@@ -20,7 +20,7 @@ use arena_builder::{
 use dnam_engine::container::{
     ARENA_OFFSET_FULL_END, ARENA_OFFSET_LITE_END, ARENA_OFFSET_PRO_END, DnamContainerView,
     StructuredConditionalBound, extract_dnam_bin, strip_container_to_tier, update_header_in_place,
-    validate_v3_dnam_layout_with_max_profile,
+    validate_v4_dnam_layout_with_max_profile,
 };
 use dnam_engine::provenance::{
     Dau1Envelope, PHASE_CODING_MAX_RAD, RustCryptoProvider, STAGE3_KAUTZ_BLOCKS_PER_TIER,
@@ -42,8 +42,8 @@ use dnam_engine::schema::{
 use dnam_engine::{DnamEngine, Tier};
 use dnam_kernels::{f32_to_fp16, fp16_to_f32};
 use dnam_vm::bin::{
-    ARENA_TIER_BYTES, Arena0LiteWire, DnamBinView, SONA_META_CONVOLVER_PREFIX_OVERRIDES,
-    TRANSPORT_DELAY_BASES, TransportQuadWire,
+    ARENA_TIER_BYTES, Arena0LiteWire, Arena3ControlBusWire, Arena3UltraDeltaWire, DnamBinView,
+    SONA_META_CONVOLVER_PREFIX_OVERRIDES, TRANSPORT_DELAY_BASES, TransportQuadWire,
 };
 use dnam_vm::math::DefaultMathBackend;
 use zerocopy::byteorder::little_endian::{F32, U16, U32};
@@ -369,8 +369,8 @@ fn test_marketplace_provenance_enclave_encryption_and_gauge_audio_equivalence() 
         "SONA_META_CONVOLVER_PREFIX_OVERRIDES audio diff={ov_audio_diff}"
     );
 
-    // 3. Verify 5,807 Role B Tardos coordinates (with ou_to_z_stage_ultra_fp16[4] at 29_952..29_960
-    //    untouched) + 4-buyer collusion survival + DAU1/DCRC buyer re-framing preserving L_master!
+    // 3. Verify 5,807 Role B Tardos coordinates (with Arena3ControlBusWire::stage_latent_ctrl_ultra_fp16[160..164]
+    //    reclaimed bytes untouched) + 4-buyer collusion survival + DAU1/DCRC buyer re-framing preserving L_master!
     let mut role_a_count = 0usize;
     let mut role_b_count = 0usize;
     let n_f32 = for_each_tardos_f32_offset_up_to(master_arena.len(), |idx, _| {
@@ -391,7 +391,13 @@ fn test_marketplace_provenance_enclave_encryption_and_gauge_audio_equivalence() 
     assert_eq!(n_f32 + n_fp16, 5_807);
     assert_eq!(role_b_count, 5_807);
 
-    let ou_z_slice_before = master_arena[29_952..29_960].to_vec();
+    let reclaimed_ctrl_start = ARENA_TIER_BYTES[2]
+        + core::mem::offset_of!(Arena3UltraDeltaWire, control_bus_ultra_delta)
+        + core::mem::offset_of!(Arena3ControlBusWire, stage_latent_ctrl_ultra_fp16)
+        + 160 * core::mem::size_of::<u16>();
+    let reclaimed_ctrl_end = reclaimed_ctrl_start + 4 * core::mem::size_of::<u16>();
+    let reclaimed_ctrl_slice_before =
+        master_arena[reclaimed_ctrl_start..reclaimed_ctrl_end].to_vec();
     let colluder_ids = ["lic_017", "lic_042", "lic_108", "lic_163"];
     let mut colluder_arenas = Vec::new();
     let mut colluder_codes = Vec::new();
@@ -399,7 +405,10 @@ fn test_marketplace_provenance_enclave_encryption_and_gauge_audio_equivalence() 
         let code = generate_tardos_code_7680(&mp_secret, "tape_echo_v1", cid);
         let mut a = master_arena.clone();
         apply_tardos_watermark_7680(&mut a, &code, 2e-3).unwrap();
-        assert_eq!(&a[29_952..29_960], ou_z_slice_before.as_slice());
+        assert_eq!(
+            &a[reclaimed_ctrl_start..reclaimed_ctrl_end],
+            reclaimed_ctrl_slice_before.as_slice()
+        );
         colluder_arenas.push(a);
         colluder_codes.push(code);
     }
@@ -448,7 +457,7 @@ fn test_marketplace_provenance_enclave_encryption_and_gauge_audio_equivalence() 
         br#"{"license":"personal","tier":"ultra"}"#,
     )
     .unwrap();
-    let dau_layout = validate_v3_dnam_layout_with_max_profile(&dau_buyer, 1).unwrap();
+    let dau_layout = validate_v4_dnam_layout_with_max_profile(&dau_buyer, 1).unwrap();
     let parsed_dau = Dau1Envelope::from_bytes(
         &dau_buyer[dau_layout.auth_extent.0..dau_layout.auth_extent.0 + dau_layout.auth_extent.1],
     )
@@ -635,9 +644,11 @@ fn test_marketplace_provenance_enclave_encryption_and_gauge_audio_equivalence() 
             .unwrap();
     assert!(prev_eng.is_preview_mode());
     assert_eq!(prev_eng.effective_tier(), Tier::Lite);
-    let mut imp = [0.0_f32; 64];
-    imp[0] = 0.85;
-    let (mut pl, mut pr) = ([0.0_f32; 64], [0.0_f32; 64]);
-    prev_eng.process_block(&imp, &imp, &mut pl, &mut pr);
+    let mut probe_sine = [0.0_f32; 1536];
+    for (i, s) in probe_sine.iter_mut().enumerate() {
+        *s = 0.5 * (2.0 * core::f32::consts::PI * 1000.0 * (i as f32) / 48_000.0).sin();
+    }
+    let (mut pl, mut pr) = ([0.0_f32; 1536], [0.0_f32; 1536]);
+    prev_eng.process_block(&probe_sine, &probe_sine, &mut pl, &mut pr);
     assert!(prev_eng.preview_guard().poison_level() > 0.0);
 }

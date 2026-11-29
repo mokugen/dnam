@@ -22,7 +22,7 @@ pub use conditional::*;
 pub use jcs::*;
 pub use layout::*;
 pub(crate) use layout::{
-    ContainerWireError, parse_dcrc_record_rt, validate_v3_dnam_layout_no_alloc_rt,
+    ContainerWireError, parse_dcrc_record_rt, validate_v4_dnam_layout_no_alloc_rt,
 };
 pub use slices_and_cp1::*;
 pub use structs::*;

@@ -13,6 +13,7 @@ pub mod entmax;
 pub mod forward;
 pub mod model;
 pub mod ramp;
+pub mod wire;
 
 pub use adjoint::{GraOutputsGrad, GraParamGrads, pullback_gra};
 pub use bibo::{GraBiboReport, audit_gra_bibo_hull};
@@ -109,7 +110,6 @@ mod tests {
                 lfo_rate_target: 0.0,
                 is_dirty: true,
                 has_internal_modulators: false,
-                is_analog_drift_active: false,
             }],
             &[0.0; GRA_RAMP_VEC_LEN],
             0.0,

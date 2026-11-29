@@ -16,9 +16,9 @@ pub const DNSL_WIRE_MAGIC: [u8; 4] = *b"DNSL";
 pub const DNPL_WIRE_MAGIC: [u8; 4] = *b"DNPL";
 /// Canonical magic bytes for `DME1` encrypted mutable frames.
 pub const DME1_WIRE_MAGIC: [u8; 4] = *b"DME1";
-/// Canonical `v3.0` container wire major version.
-pub const DRM_WIRE_VERSION_MAJOR: u16 = 3;
-/// Canonical `v3.0` container wire minor version.
+/// Canonical `v4.0` container wire major version.
+pub const DRM_WIRE_VERSION_MAJOR: u16 = 4;
+/// Canonical `v4.0` container wire minor version.
 pub const DRM_WIRE_VERSION_MINOR: u16 = 0;
 
 /// Fixed 64-byte `DNSL` public preamble (`#[repr(C, align(64))]`, `ref[sec.drm.dnsl-public-framing]`).
@@ -27,7 +27,7 @@ pub const DRM_WIRE_VERSION_MINOR: u16 = 0;
 pub struct DnslPreambleWire {
     /// Magic bytes (`b"DNSL"`).
     pub magic: [u8; 4],
-    /// Wire major version (`3`).
+    /// Wire major version (`4`).
     pub version_major: U16,
     /// Wire minor version (`0`).
     pub version_minor: U16,
@@ -46,7 +46,7 @@ const _: () = assert!(offset_of!(DnslPreambleWire, protection_profile) == 8);
 const _: () = assert!(offset_of!(DnslPreambleWire, reserved) == 10);
 
 impl DnslPreambleWire {
-    /// Constructs a canonical `v3.0` `DnslPreambleWire` for `EnclaveSealed` (`profile = 2`).
+    /// Constructs a canonical `v4.0` `DnslPreambleWire` for `EnclaveSealed` (`profile = 2`).
     pub fn new(maximum_tier: u8) -> Result<Self, DnamError> {
         reject_if(maximum_tier > 3, "unsupported DNSL maximum_tier")?;
         Ok(Self {
@@ -202,7 +202,7 @@ const _: () = assert!(offset_of!(DnplPreambleWire, sample_rate_train_hz) == 12);
 const _: () = assert!(offset_of!(DnplPreambleWire, reserved) == 16);
 
 impl DnplPreambleWire {
-    /// Constructs a canonical `v3.0` `DnplPreambleWire` (`SR = 48_000 Hz`).
+    /// Constructs a canonical `v4.0` `DnplPreambleWire` (`SR = 48_000 Hz`).
     pub fn new(
         protection_profile: u8,
         authentication_kind: u8,
@@ -409,10 +409,10 @@ mod tests {
             shared_record_offset: U64::new(768),
             shared_ciphertext_length: U64::new(64),
             original_tier_ends: [
-                U64::new(4_608),
-                U64::new(7_936),
-                U64::new(15_872),
-                U64::new(30_720),
+                U64::new(crate::container::ARENA_OFFSET_LITE_END as u64),
+                U64::new(crate::container::ARENA_OFFSET_FULL_END as u64),
+                U64::new(crate::container::ARENA_OFFSET_PRO_END as u64),
+                U64::new(crate::container::ARENA_OFFSET_ULTRA_END as u64),
             ],
             reserved: [0u8; 32],
         };
@@ -431,10 +431,10 @@ mod tests {
             shared_record_offset: U64::new(1_088),
             shared_ciphertext_length: U64::new(64),
             original_tier_ends: [
-                U64::new(4_608),
-                U64::new(7_936),
-                U64::new(15_872),
-                U64::new(30_720),
+                U64::new(crate::container::ARENA_OFFSET_LITE_END as u64),
+                U64::new(crate::container::ARENA_OFFSET_FULL_END as u64),
+                U64::new(crate::container::ARENA_OFFSET_PRO_END as u64),
+                U64::new(crate::container::ARENA_OFFSET_ULTRA_END as u64),
             ],
             logical_metadata_sha256: [0xABu8; 32],
         };
@@ -475,7 +475,12 @@ mod tests {
                 authentication_length: U64::new(128),
                 shared_record_offset: U64::new(576),
                 shared_ciphertext_length: U64::new(64),
-                original_tier_ends: [U64::new(4_608), U64::new(7_936), U64::new(15_872), U64::new(30_720)],
+                original_tier_ends: [
+                    U64::new(crate::container::ARENA_OFFSET_LITE_END as u64),
+                    U64::new(crate::container::ARENA_OFFSET_FULL_END as u64),
+                    U64::new(crate::container::ARENA_OFFSET_PRO_END as u64),
+                    U64::new(crate::container::ARENA_OFFSET_ULTRA_END as u64),
+                ],
                 logical_metadata_sha256: logical_sha,
             };
             prop_assert_eq!(InnerDirectoryWire::from_bytes(inner.as_bytes()).unwrap(), &inner);

@@ -2,22 +2,22 @@
 //! Kautz modal banks, `LinearReadout` leak-pole HP (`ro_pole_48k`), and legacy 1-lane `Op-T`
 //! helpers (`ref[train.pipeline.backbone-trajectory-opt]`).
 
+mod kautz;
+
+pub(super) use kautz::{KautzChannelReverseState, KautzChannelStepper};
+pub(crate) use kautz::{eval_kautz_bank_stereo_v4_and_adjoint, kautz_host_onset_delay};
+pub use kautz::{eval_kautz_modal_and_adjoint, eval_kautz_modal_channel_and_adjoint};
+
 use dnam_kernels::TANK_MAX_G_LIN_F32;
 use dnam_vm::math::TANK_DC_BLOCKER_48K_F32;
 
 use crate::control::stability::{MAX_RO_POLE_48K_F64, MIN_DELAY_CROSSBAR_SAMP};
 
+#[cfg(test)]
 use super::super::model::KautzPairF64;
 use super::op_t_quad::{
     blend_catmull_rom_with_derivs, cubic_soft_sat_and_deriv, half_alpha_cubic_and_deriv,
 };
-
-/// Minimum active Kautz pole radius enforced by `dnam-vm` runtime hydration.
-const KAUTZ_R_MIN: f64 = 0.25;
-/// Maximum stable Kautz pole radius enforced by `dnam-vm` runtime hydration.
-const KAUTZ_R_MAX: f64 = 0.9995;
-
-const _: () = assert!(KAUTZ_R_MIN > 0.0 && KAUTZ_R_MIN < KAUTZ_R_MAX && KAUTZ_R_MAX < 1.0);
 
 /// Pre-resolved ZOH `LinearReadout` leak pole `p = ro_pole_48k^rho_core` and sensitivity `dp/dro`.
 #[derive(Clone, Copy, Debug)]
@@ -131,238 +131,6 @@ pub(super) fn eval_ro_pole_hp_and_adjoint(
         }
     }
     (hp, d_p * resolved.dp_dro)
-}
-
-#[derive(Clone, Copy)]
-struct KautzResolvedPair {
-    active: bool,
-    r: f64,
-    st: f64,
-    ct: f64,
-    ar: f64,
-    ai: f64,
-    bg: f64,
-    c_re: f64,
-    c_im: f64,
-}
-
-impl KautzResolvedPair {
-    fn new(pair: &KautzPairF64, is_right: bool) -> Self {
-        let r_raw = pair.r_low + 0.5 * pair.dr;
-        if !r_raw.is_finite() || r_raw <= 0.0 || !pair.b_gamma.is_finite() || pair.b_gamma <= 0.0 {
-            return Self {
-                active: false,
-                r: 0.0,
-                st: 0.0,
-                ct: 1.0,
-                ar: 0.0,
-                ai: 0.0,
-                bg: 0.0,
-                c_re: 0.0,
-                c_im: 0.0,
-            };
-        }
-        let r = r_raw.clamp(KAUTZ_R_MIN, KAUTZ_R_MAX);
-        let (st, ct) = pair.theta.sin_cos();
-        let (c_re, c_im) = if is_right {
-            (pair.c_re_r, pair.c_im_r)
-        } else {
-            (pair.c_re_l, pair.c_im_l)
-        };
-        Self {
-            active: true,
-            r,
-            st,
-            ct,
-            ar: r * ct,
-            ai: r * st,
-            bg: pair.b_gamma,
-            c_re,
-            c_im,
-        }
-    }
-}
-
-/// Stateful per-frame Kautz modal channel evaluator with optional state trajectory recording.
-pub(super) struct KautzChannelStepper {
-    pairs: Vec<KautzResolvedPair>,
-    sr: Vec<f64>,
-    si: Vec<f64>,
-    sr_hist: Vec<f64>,
-    si_hist: Vec<f64>,
-}
-
-impl KautzChannelStepper {
-    #[must_use]
-    pub(super) fn new(pairs: &[KautzPairF64], is_right: bool, cap_frames: usize) -> Self {
-        let m = pairs.len();
-        let resolved = pairs
-            .iter()
-            .map(|p| KautzResolvedPair::new(p, is_right))
-            .collect();
-        Self {
-            pairs: resolved,
-            sr: vec![0.0_f64; m],
-            si: vec![0.0_f64; m],
-            sr_hist: Vec::with_capacity(cap_frames * m),
-            si_hist: Vec::with_capacity(cap_frames * m),
-        }
-    }
-
-    #[inline]
-    pub(super) fn step_forward_frame(&mut self, u_t: f64, record_trace: bool) -> f64 {
-        let mut y_t = 0.0_f64;
-        for (k, p) in self.pairs.iter().enumerate() {
-            if !p.active {
-                if record_trace {
-                    self.sr_hist.push(0.0);
-                    self.si_hist.push(0.0);
-                }
-                continue;
-            }
-            let nr = p.ar * self.sr[k] - p.ai * self.si[k] + p.bg * u_t;
-            let ni = p.ai * self.sr[k] + p.ar * self.si[k];
-            self.sr[k] = nr;
-            self.si[k] = ni;
-            if record_trace {
-                self.sr_hist.push(nr);
-                self.si_hist.push(ni);
-            }
-            y_t += 2.0 * (p.c_re * nr - p.c_im * ni);
-        }
-        y_t
-    }
-
-    /// Returns recorded `(sr_hist, si_hist)` trajectories packed as `[t * m + k]`.
-    #[inline]
-    #[must_use]
-    pub(super) fn state_history(&self) -> (&[f64], &[f64]) {
-        (&self.sr_hist, &self.si_hist)
-    }
-}
-
-/// Reverse-time frame-by-frame adjoint accumulator paired with [`KautzChannelStepper`].
-pub(super) struct KautzChannelReverseState {
-    lam_r: Vec<f64>,
-    lam_i: Vec<f64>,
-    d_ar: Vec<f64>,
-    d_ai: Vec<f64>,
-    d_bg: Vec<f64>,
-    d_cre: Vec<f64>,
-    d_cim: Vec<f64>,
-}
-
-impl KautzChannelReverseState {
-    #[must_use]
-    pub(super) fn new(m: usize) -> Self {
-        Self {
-            lam_r: vec![0.0_f64; m],
-            lam_i: vec![0.0_f64; m],
-            d_ar: vec![0.0_f64; m],
-            d_ai: vec![0.0_f64; m],
-            d_bg: vec![0.0_f64; m],
-            d_cre: vec![0.0_f64; m],
-            d_cim: vec![0.0_f64; m],
-        }
-    }
-
-    #[inline]
-    pub(super) fn step_reverse_frame(
-        &mut self,
-        fwd: &KautzChannelStepper,
-        t: usize,
-        u_t: f64,
-        d_out_t: f64,
-    ) -> f64 {
-        let m = fwd.pairs.len();
-        let dt2 = 2.0 * d_out_t;
-        let mut gu_t = 0.0_f64;
-        let cur_base = t * m;
-        for (k, p) in fwd.pairs.iter().enumerate() {
-            if !p.active {
-                continue;
-            }
-            let cur_r = fwd.sr_hist[cur_base + k];
-            let cur_i = fwd.si_hist[cur_base + k];
-            let (prev_r, prev_i) = if t > 0 {
-                let prev_base = (t - 1) * m;
-                (fwd.sr_hist[prev_base + k], fwd.si_hist[prev_base + k])
-            } else {
-                (0.0, 0.0)
-            };
-            self.d_cre[k] += dt2 * cur_r;
-            self.d_cim[k] -= dt2 * cur_i;
-            let adj_r = dt2 * p.c_re + self.lam_r[k];
-            let adj_i = -dt2 * p.c_im + self.lam_i[k];
-            gu_t += p.bg * adj_r;
-            self.d_bg[k] += adj_r * u_t;
-            self.d_ar[k] += adj_r * prev_r + adj_i * prev_i;
-            self.d_ai[k] += adj_i * prev_r - adj_r * prev_i;
-            self.lam_r[k] = p.ar * adj_r + p.ai * adj_i;
-            self.lam_i[k] = -p.ai * adj_r + p.ar * adj_i;
-        }
-        gu_t
-    }
-
-    #[must_use]
-    pub(super) fn finalize(&self, fwd: &KautzChannelStepper) -> Vec<[f64; 5]> {
-        fwd.pairs
-            .iter()
-            .enumerate()
-            .map(|(k, p)| {
-                if !p.active {
-                    [0.0; 5]
-                } else {
-                    let d_r = self.d_ar[k] * p.ct + self.d_ai[k] * p.st;
-                    let d_theta = -self.d_ar[k] * p.r * p.st + self.d_ai[k] * p.r * p.ct;
-                    [d_r, d_theta, self.d_bg[k], self.d_cre[k], self.d_cim[k]]
-                }
-            })
-            .collect()
-    }
-}
-
-/// Evaluates one stereo channel (`is_right = false -> L`, `true -> R`) of complex conjugate Kautz
-/// resonators `kautz[0..count]` using exact runtime readout `2.0 * (c_re * sr - c_im * si)`,
-/// returning reverse-time gradients `[d_r, d_theta, d_b_gamma, d_c_re, d_c_im]`.
-pub fn eval_kautz_modal_channel_and_adjoint(
-    u: &[f64],
-    pairs: &[KautzPairF64],
-    is_right: bool,
-    d_out_opt: Option<&[f64]>,
-    mut grad_u_opt: Option<&mut [f64]>,
-) -> (Vec<f64>, Vec<[f64; 5]>) {
-    let n = u.len();
-    let m = pairs.len();
-    let record = d_out_opt.is_some();
-    let mut stepper = KautzChannelStepper::new(pairs, is_right, if record { n } else { 0 });
-    let mut y = vec![0.0_f64; n];
-    for t in 0..n {
-        y[t] = stepper.step_forward_frame(u[t], record);
-    }
-
-    let Some(d_out) = d_out_opt else {
-        return (y, vec![[0.0_f64; 5]; m]);
-    };
-    let mut rev = KautzChannelReverseState::new(m);
-    for t in (0..n).rev() {
-        let gu_t = rev.step_reverse_frame(&stepper, t, u[t], d_out[t]);
-        if let Some(gu) = grad_u_opt.as_deref_mut() {
-            gu[t] += gu_t;
-        }
-    }
-    (y, rev.finalize(&stepper))
-}
-
-/// Evaluates the Left-channel complex conjugate Kautz modal bank via [`eval_kautz_modal_channel_and_adjoint`].
-#[inline]
-pub fn eval_kautz_modal_and_adjoint(
-    u: &[f64],
-    pairs: &[KautzPairF64],
-    d_out_opt: Option<&[f64]>,
-    grad_u_opt: Option<&mut [f64]>,
-) -> (Vec<f64>, Vec<[f64; 5]>) {
-    eval_kautz_modal_channel_and_adjoint(u, pairs, false, d_out_opt, grad_u_opt)
 }
 
 /// Evaluates causal single-lane fractional `Op-T` recurrent delay/damping/feedback transport
@@ -556,7 +324,8 @@ mod tests {
         // 2. Kautz Right-channel (c_re_r, c_im_r, r_low, theta, b_gamma) FD parity.
         let pairs = [KautzPairF64 {
             r_low: 0.88,
-            dr: 0.04,
+            onset_delay_samp: 0,
+            c_cross: 0.0,
             theta: 0.37,
             b_gamma: 0.75,
             c_re_l: 0.5,

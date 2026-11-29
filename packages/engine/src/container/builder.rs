@@ -15,10 +15,10 @@ use crate::schema::{DnamError, DnamJsonHeader, SchemaOptionExt, SchemaVersion, r
 
 use super::wire::{
     DCRC_RECORD_SIZE, DEFAULT_DMU1_TRAILER_CAPACITY, DMU1_HEADER_SIZE, DcrcAuthRecord,
-    DnamDirectoryWire, V3_HEADER_OFFSET, V3_PREAMBLE_SIZE, V3ContainerBuildSpec,
-    build_dmu1_mutable_frame, build_v3_dnam_container_with_dbin, encode_cp1_shared_stream,
+    DnamDirectoryWire, V4_HEADER_OFFSET, V4_PREAMBLE_SIZE, V4ContainerBuildSpec,
+    build_dmu1_mutable_frame, build_v4_dnam_container_with_dbin, encode_cp1_shared_stream,
     parse_strict_json_object_bytes, validate_mutable_json_schema,
-    validate_v3_dnam_layout_with_max_profile,
+    validate_v4_dnam_layout_with_max_profile,
 };
 use super::{
     ARENA_OFFSET_FULL_END, ARENA_OFFSET_LITE_END, ARENA_OFFSET_PRO_END, ARENA_OFFSET_ULTRA_END,
@@ -213,9 +213,15 @@ fn build_dnam_container_inner(
             &stored_arena_bytes[pro_end..ultra_end],
         ],
         _ => {
-            return Err(DnamError::SchemaValidationError(
-                "runtime .dnam arena must equal canonical Lite (4,608 B), Full (7,936 B), Pro (15,872 B), or Ultra (30,720 B)".to_string(),
-            ));
+            const _: () = assert!(
+                ARENA_OFFSET_LITE_END == 5_440
+                    && ARENA_OFFSET_FULL_END == 8_896
+                    && ARENA_OFFSET_PRO_END == 17_216
+                    && ARENA_OFFSET_ULTRA_END == 30_464
+            );
+            return Err(DnamError::SchemaValidationError(alloc::format!(
+                "runtime .dnam arena must equal canonical Lite ({lite_end} B), Full ({full_end} B), Pro ({pro_end} B), or Ultra ({ultra_end} B)"
+            )));
         }
     };
 
@@ -317,7 +323,7 @@ fn build_dnam_container_inner(
     }
 
     let placeholder_auth = [0u8; DCRC_RECORD_SIZE];
-    let mut container = build_v3_dnam_container_with_dbin(&V3ContainerBuildSpec {
+    let mut container = build_v4_dnam_container_with_dbin(&V4ContainerBuildSpec {
         protection_profile,
         header_bytes: &region3_bytes,
         shared_bytes: &shared_bytes,
@@ -328,7 +334,7 @@ fn build_dnam_container_inner(
         auth_kind: 0,
     })?;
 
-    let dir = DnamDirectoryWire::ref_from_bytes(&container[V3_PREAMBLE_SIZE..V3_HEADER_OFFSET])
+    let dir = DnamDirectoryWire::ref_from_bytes(&container[V4_PREAMBLE_SIZE..V4_HEADER_OFFSET])
         .ok()
         .or_schema_err("invalid v3 directory")?;
     let auth_offset = dir.authentication_envelope_offset.get() as usize;
@@ -360,7 +366,7 @@ pub fn update_header_in_place(
     container_bytes: &mut [u8],
     new_header: &DnamJsonHeader,
 ) -> Result<(), DnamError> {
-    let layout = validate_v3_dnam_layout_with_max_profile(container_bytes, 1)?;
+    let layout = validate_v4_dnam_layout_with_max_profile(container_bytes, 1)?;
     new_header.validate()?;
 
     let existing_json_slice =
@@ -574,11 +580,13 @@ mod tests {
             crate::container::extract_dnam_bin(&hybrid).unwrap(),
             dnam_bin.as_slice()
         );
+        let lite_end = crate::container::ARENA_OFFSET_LITE_END as usize;
+        let lite_zeros = alloc::vec![0u8; lite_end];
         assert!(
-            build_dnam_container_with_dbin(&mut hdr, &[0; 4608], &[0; 4608], &[], false).is_err()
+            build_dnam_container_with_dbin(&mut hdr, &lite_zeros, &lite_zeros, &[], false).is_err()
         );
         assert!(
-            build_dnam_container_with_dbin(&mut hdr, &[0; 4608], &[0; 4608], &[0; 65], false)
+            build_dnam_container_with_dbin(&mut hdr, &lite_zeros, &lite_zeros, &[0; 65], false)
                 .is_err()
         );
     }

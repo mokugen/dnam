@@ -3,17 +3,14 @@
 
 use dnam_kernels::{TANK_MAX_G_LIN_F32, TANK_MAX_SIGMA_SAT_FP16, fp16_to_f32};
 use dnam_vm::Tier;
-use dnam_vm::bin::{
-    DnamBinView, KautzSoaBlockWire, SONA_META_CORE_MODS_PRESENT, TransportQuadWire,
-};
+use dnam_vm::bin::{DnamBinView, KautzSoaBlockWire, TransportQuadWire};
 use dnam_vm::control::STAGE_TARGET_SLOTS;
 
 use crate::solver::model::stage_latent::{
-    STAGE_LATENT_ADAA_SCALE_MAX, STAGE_LATENT_CORE_MODS_COLS, STAGE_LATENT_CORE_MODS_MAX,
-    STAGE_LATENT_CORE_MODS_STRIDE, STAGE_LATENT_GLOBAL_MOD_COUNT, STAGE_LATENT_GLOBAL_MODS_MAX,
+    STAGE_LATENT_ADAA_SCALE_MAX, STAGE_LATENT_GLOBAL_MOD_COUNT, STAGE_LATENT_GLOBAL_MODS_MAX,
     STAGE_LATENT_GLOBAL_MODS_START, STAGE_LATENT_LITE_ADAA_START, STAGE_LATENT_LITE_LRU_START,
-    STAGE_LATENT_LRU_BIAS_MAX, STAGE_LATENT_OU_ULTRA_MAX, STAGE_LATENT_ULTRA_ADAA_START,
-    STAGE_LATENT_ULTRA_LRU_START, STAGE_LATENT_ULTRA_OU_START,
+    STAGE_LATENT_LRU_BIAS_MAX, STAGE_LATENT_ULTRA_ACTIVE_END, STAGE_LATENT_ULTRA_ADAA_START,
+    STAGE_LATENT_ULTRA_LRU_START,
 };
 
 use super::{
@@ -100,9 +97,8 @@ pub(super) fn check_kautz_blocks(
         for l in 0..4 {
             let mode_index = blk_idx * 4 + l;
             let rl = f64::from(kb.r_low[l].get());
-            let dr = f64::from(kb.dr[l].get());
             let bg = f64::from(kb.b_gamma[l].get());
-            if !rl.is_finite() || !dr.is_finite() || !bg.is_finite() {
+            if !rl.is_finite() || !bg.is_finite() {
                 violations.push(DynamicCornerViolation::KautzPoleRadius {
                     mode_index,
                     r_eff: f64::NAN,
@@ -110,19 +106,16 @@ pub(super) fn check_kautz_blocks(
                 });
                 continue;
             }
-            let dr_pos = dr.max(0.0);
-            let r_base = rl + 0.5 * dr_pos;
-            let r_high = rl + dr_pos;
-            if r_base > 0.0 && bg > 0.0 {
-                let r_eff = 1.0 - (1.0 - r_base) * pow_damp;
+            if rl > 0.0 && bg > 0.0 {
+                let r_eff = 1.0 - (1.0 - rl) * pow_damp;
                 if r_eff.is_finite() {
-                    max_r = max_r.max(r_eff).max(r_high);
+                    max_r = max_r.max(r_eff).max(rl);
                 }
-                if !r_eff.is_finite() || !r_high.is_finite() || r_high > r_lim || r_eff > r_lim {
-                    let reported = if !r_high.is_finite() || (r_eff.is_finite() && r_high > r_eff) {
-                        r_high
-                    } else {
+                if !r_eff.is_finite() || rl > r_lim || r_eff > r_lim {
+                    let reported = if r_eff.is_finite() && r_eff > rl {
                         r_eff
+                    } else {
+                        rl
                     };
                     violations.push(DynamicCornerViolation::KautzPoleRadius {
                         mode_index,
@@ -340,7 +333,7 @@ pub(super) fn check_stage_latent_wire_tables(
     for (idx, w) in u_ctrl
         .iter()
         .enumerate()
-        .take(STAGE_LATENT_ULTRA_OU_START)
+        .take(STAGE_LATENT_ULTRA_ACTIVE_END)
         .skip(STAGE_LATENT_ULTRA_LRU_START)
     {
         let v = fp16_to_f32(w.get());
@@ -351,18 +344,7 @@ pub(super) fn check_stage_latent_wire_tables(
     for (idx, w) in u_ctrl
         .iter()
         .enumerate()
-        .take(STAGE_LATENT_ULTRA_OU_START + 4)
-        .skip(STAGE_LATENT_ULTRA_OU_START)
-    {
-        let v = fp16_to_f32(w.get());
-        if !v.is_finite() || v.abs() > STAGE_LATENT_OU_ULTRA_MAX {
-            push_bad(violations, "stage_latent_ctrl_ultra_fp16", idx, v);
-        }
-    }
-    for (idx, w) in u_ctrl
-        .iter()
-        .enumerate()
-        .skip(STAGE_LATENT_ULTRA_OU_START + 4)
+        .skip(STAGE_LATENT_ULTRA_ACTIVE_END)
     {
         let raw = w.get();
         if raw != 0 {
@@ -374,40 +356,15 @@ pub(super) fn check_stage_latent_wire_tables(
             );
         }
     }
-
-    if (view.arena0.crossbar.sona_meta_flags.get() & SONA_META_CORE_MODS_PRESENT) != 0 {
-        for k in 0..8 {
-            let row_base = k * STAGE_LATENT_CORE_MODS_STRIDE;
-            for c in 0..STAGE_LATENT_CORE_MODS_COLS {
-                let idx = row_base + c;
-                let v = fp16_to_f32(a3.stage_latent_core_mods_fp16[idx].get());
-                if !v.is_finite() || v.abs() > STAGE_LATENT_CORE_MODS_MAX {
-                    push_bad(violations, "stage_latent_core_mods_fp16", idx, v);
-                }
-            }
-            for c in STAGE_LATENT_CORE_MODS_COLS..STAGE_LATENT_CORE_MODS_STRIDE {
-                let idx = row_base + c;
-                let raw = a3.stage_latent_core_mods_fp16[idx].get();
-                if raw != 0 {
-                    push_bad(
-                        violations,
-                        "stage_latent_core_mods_fp16",
-                        idx,
-                        fp16_to_f32(raw),
-                    );
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use dnam_kernels::{TANK_MAX_SIGMA_SAT_FP16, f32_to_fp16};
     use dnam_vm::Tier;
-    use dnam_vm::bin::{DnamBinView, SONA_META_CORE_MODS_PRESENT};
+    use dnam_vm::bin::DnamBinView;
     use dnam_vm::control::STAGE_TARGET_SLOTS;
-    use zerocopy::byteorder::little_endian::{F32, U16, U32};
+    use zerocopy::byteorder::little_endian::{F32, U16};
 
     use crate::solver::model::SonaModelF64;
     use crate::solver::pass5_emit::{Pass5EmitConfig, encode_model_to_dnam_bin};
@@ -417,7 +374,6 @@ mod tests {
     #[test]
     fn test_wire_check_helpers_and_panama_exclusion_classification() {
         let mut model = SonaModelF64::new(48_000.0);
-        model.stage_latent_mods.core_mods_ultra = Some(Box::new([[0.05; 120]; 8]));
         for tq in &mut model.transport_quads {
             tq.delay_samples = [12.0; 4];
             tq.g_loop = 0.5;
@@ -439,9 +395,7 @@ mod tests {
         a0.transport_lite.freeze_mix_fp16 = U16::new(f32_to_fp16(1.5));
         a0.transport_lite.window_depth_fp16 = U16::new(f32_to_fp16(-0.2));
         a0.linear_readout_lite.stage_latent_mods_fp16[10] = U16::new(f32_to_fp16(99.0));
-        a0.crossbar.sona_meta_flags = U32::new(SONA_META_CORE_MODS_PRESENT);
         let mut a3 = *base_view.arena3.unwrap();
-        a3.stage_latent_core_mods_fp16[121] = U16::new(f32_to_fp16(0.5));
         a3.control_bus_ultra_delta.stage_latent_ctrl_ultra_fp16[170] = U16::new(f32_to_fp16(0.5));
 
         let mut view = base_view;
@@ -488,16 +442,6 @@ mod tests {
                     ..
                 }
             ) && !x.is_panama_exclusion()
-        }));
-        assert!(v.iter().any(|x| {
-            matches!(
-                x,
-                DynamicCornerViolation::StageLatentTableBound {
-                    table: "stage_latent_core_mods_fp16",
-                    index: 121,
-                    ..
-                }
-            )
         }));
         assert!(v.iter().any(|x| {
             matches!(

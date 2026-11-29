@@ -667,7 +667,7 @@ mod tests {
 
         let codebook = generate_tardos_code_7680(&[0u8; 32], "model-x", "lic-y");
         assert_eq!(codebook.as_ref().len(), TARDOS_CASCADE_WEIGHTS);
-        // Verify 5,871..7,680 tail (and 29_952..29_960 ou_to_z_stage_ultra_fp16[4]) is strictly 0.0
+        // Verify 5,871..7,680 tail (and the reclaimed [160..164] gap in stage_latent_ctrl_ultra_fp16) is strictly 0.0
         for idx in 5_871..TARDOS_CASCADE_WEIGHTS {
             assert_eq!(codebook.chips[idx], 0.0);
             assert_eq!(codebook.accusation_weights[idx], 0.0);

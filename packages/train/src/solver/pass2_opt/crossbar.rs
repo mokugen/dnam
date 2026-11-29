@@ -3,7 +3,12 @@
 //! crossbar / `opt_to_lr` adjoints (`ref[dsp.op-m.hilbert.lattice]`, `ref[dsp.op-m.rotor.q0-192-lfo]`,
 //! `ref[train.pipeline.backbone-trajectory-opt]`).
 
+mod stream;
 mod t1;
+
+pub(crate) use stream::{
+    CrossbarForwardStream, CrossbarReverseStream, eval_crossbar_forward_at_rate,
+};
 
 use core::f64::consts::{PI, TAU};
 
@@ -180,6 +185,7 @@ fn reverse_dc_blocker_f64(pole: f64, gain: f64, d_out: &[f64], grad_in: &mut [f6
 
 /// Evaluates Top-of-Frame `Op-P` + signed `Q0.32` phasors + 3-basis carrier injection into
 /// `q_count` `CoreQuad`s from `u_sense_l/r`, caching linear `H1` coefficients for exact BPTT.
+#[cfg(test)]
 pub(crate) fn eval_crossbar_forward(
     model: &SonaModelF64,
     u_sense_l: &[f64],

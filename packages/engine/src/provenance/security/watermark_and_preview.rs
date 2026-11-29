@@ -195,7 +195,7 @@ pub fn derive_watermark_seed_hmac_sha256(
 /// Extracts the gauge-invariant cabinet tier-local fingerprint component (`120` `f64` values in
 /// `Lite`/`Ultra`, `60` in `Full`, `180` in `Pro`; `120 / 180 / 360 / 480` cumulative values across
 /// `Lite` / `Full` / `Pro` / `Ultra`, `ref[sec.anticlone.cabinet-fingerprint]`):
-/// `[b_early_L[0..K_fir-1], b_early_R[0..K_fir-1], (r_low, dr, floor_1e2(theta), b_gamma*c_re_l, b_gamma*c_im_l, b_gamma*c_re_r, b_gamma*c_im_r) x M_tier]`.
+/// `[b_early_L[0..K_fir-1], b_early_R[0..K_fir-1], (r_low, f64(onset_delay_samp_u16), floor_1e2(theta), b_gamma*c_re_l, b_gamma*c_im_l, b_gamma*c_re_r, b_gamma*c_im_r) x M_tier]`.
 pub fn extract_cabinet_tier_fingerprint_component(
     early_fir_bytes: &[u8],
     kautz_modal_bytes: &[u8],
@@ -223,19 +223,19 @@ pub fn extract_cabinet_tier_fingerprint_component(
     for block in kautz_blocks {
         for lane in 0..4 {
             let r_low = f64::from(block.r_low[lane].get());
-            let dr = f64::from(block.dr[lane].get());
+            let onset_delay = f64::from(block.onset_delay_samp[lane].get());
             let theta = f64::from(block.theta[lane].get());
             let b_gamma = f64::from(block.b_gamma[lane].get());
             let c_re_l = f64::from(block.c_re_l[lane].get());
             let c_im_l = f64::from(block.c_im_l[lane].get());
             let c_re_r = f64::from(block.c_re_r[lane].get());
             let c_im_r = f64::from(block.c_im_r[lane].get());
-            for v in [r_low, dr, theta, b_gamma, c_re_l, c_im_l, c_re_r, c_im_r] {
+            for v in [r_low, theta, b_gamma, c_re_l, c_im_l, c_re_r, c_im_r] {
                 reject_if(!v.is_finite(), "nonfinite modal value")?;
             }
             let items = [
                 r_low,
-                dr,
+                onset_delay,
                 crate::provenance::fingerprint::quantize_pole_angle_1e2(theta),
                 b_gamma * c_re_l,
                 b_gamma * c_im_l,
@@ -468,7 +468,7 @@ mod spec_tests {
                 }
             };
             set4(&mut kw.r_low, [0.9, 0.91, 0.92, 0.93]);
-            set4(&mut kw.dr, [0.02, 0.02, 0.02, 0.02]);
+            kw.onset_delay_samp = [zerocopy::byteorder::little_endian::U16::new(2); 4];
             set4(&mut kw.theta, [0.1, 0.2, 0.3, 0.4]);
             set4(&mut kw.b_gamma, [0.5 * eta; 4]);
             set4(

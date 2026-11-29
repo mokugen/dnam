@@ -172,7 +172,12 @@ pub fn build_marketplace_receipt_signing_message(
     Ok(msg)
 }
 
-const TIER_END_OFFSETS: [usize; 4] = [4_608, 7_936, 15_872, 30_720];
+const TIER_END_OFFSETS: [usize; 4] = [
+    crate::container::ARENA_OFFSET_LITE_END as usize,
+    crate::container::ARENA_OFFSET_FULL_END as usize,
+    crate::container::ARENA_OFFSET_PRO_END as usize,
+    crate::container::ARENA_OFFSET_ULTRA_END as usize,
+];
 
 type VerifiedCreatorDigests = ([u8; 32], [u8; 32], [u8; 32]);
 
@@ -633,12 +638,18 @@ mod tests {
             assert!(verify_container_provenance(&h1, true, &[0u8; 64], &crypto).is_err());
 
             // Test tier_arena_sha256 prefix verification and mismatch on creator-only signed container
-            let full_arena = [0x42u8; 30_720];
+            let full_arena = [0x42u8; crate::container::ARENA_OFFSET_ULTRA_END as usize];
             let full_arena_sha = sha256_digest(&full_arena);
             let tier_shas = [
-                encode_hex(&sha256_digest(&full_arena[..4_608])),
-                encode_hex(&sha256_digest(&full_arena[..7_936])),
-                encode_hex(&sha256_digest(&full_arena[..15_872])),
+                encode_hex(&sha256_digest(
+                    &full_arena[..crate::container::ARENA_OFFSET_LITE_END as usize],
+                )),
+                encode_hex(&sha256_digest(
+                    &full_arena[..crate::container::ARENA_OFFSET_FULL_END as usize],
+                )),
+                encode_hex(&sha256_digest(
+                    &full_arena[..crate::container::ARENA_OFFSET_PRO_END as usize],
+                )),
                 encode_hex(&full_arena_sha),
             ];
             let msg_full = build_creator_signing_message_for_tiers(
@@ -659,8 +670,24 @@ mod tests {
                 },
                 marketplace_receipt: None,
             });
-            assert!(verify_container_provenance(&h1, true, &full_arena[..7_936], &crypto).is_ok());
-            assert!(verify_container_provenance(&h1, true, &[0u8; 7_936], &crypto).is_err());
+            assert!(
+                verify_container_provenance(
+                    &h1,
+                    true,
+                    &full_arena[..crate::container::ARENA_OFFSET_FULL_END as usize],
+                    &crypto
+                )
+                .is_ok()
+            );
+            assert!(
+                verify_container_provenance(
+                    &h1,
+                    true,
+                    &[0u8; crate::container::ARENA_OFFSET_FULL_END as usize],
+                    &crypto
+                )
+                .is_err()
+            );
 
             // Test marketplace_receipt error branches: buyer_tier_arena_sha256 mismatch,
             // buyer_arena_sha256 mismatch, and unauthorized local_device_id_hash
@@ -687,7 +714,15 @@ mod tests {
             h1.metadata.signatures.as_mut().unwrap().marketplace_receipt = Some(rcpt.clone());
 
             // 1. buyer_tier_arena_sha256 mismatch on prefix
-            assert!(verify_container_provenance(&h1, true, &[0u8; 7_936], &crypto).is_err());
+            assert!(
+                verify_container_provenance(
+                    &h1,
+                    true,
+                    &[0u8; crate::container::ARENA_OFFSET_FULL_END as usize],
+                    &crypto
+                )
+                .is_err()
+            );
 
             // 2. buyer_arena_sha256 mismatch when buyer_tier_arena_sha256 is None
             rcpt.buyer_tier_arena_sha256 = None;
@@ -709,16 +744,16 @@ mod tests {
             assert!(h_future.validate().is_err());
             assert!(compute_immutable_header_sha256(&h_future).is_err());
             assert!(
-                compute_immutable_header_sha256_for_version(&h1, SchemaVersion::new(4, 0, 0))
+                compute_immutable_header_sha256_for_version(&h1, SchemaVersion::new(5, 0, 0))
                     .is_err()
             );
 
             // SchemaVersion parsing and preamble matching
-            let v3 = SchemaVersion::parse("3.0.0").unwrap();
-            assert_eq!(v3, SchemaVersion::V3_0_0);
-            assert!(v3.is_supported());
-            assert!(v3.ensure_matches_preamble(3, 0).is_ok());
-            assert!(v3.ensure_matches_preamble(3, 1).is_err());
+            let v4 = SchemaVersion::parse("4.0.0").unwrap();
+            assert_eq!(v4, SchemaVersion::V4_0_0);
+            assert!(v4.is_supported());
+            assert!(v4.ensure_matches_preamble(4, 0).is_ok());
+            assert!(v4.ensure_matches_preamble(4, 1).is_err());
             assert!(SchemaVersion::parse("invalid").is_err());
             assert!(SchemaVersion::parse("3.0.0.1").is_err());
 

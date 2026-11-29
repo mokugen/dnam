@@ -20,11 +20,11 @@ use zerocopy::byteorder::little_endian::U32;
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::container::{
-    DCRC_RECORD_SIZE, DcrcAuthRecord, V3ContainerBuildSpec, build_v3_dnam_container_with_dbin,
-    crc32c_update, parse_dcrc_record, validate_v3_dnam_layout_with_max_profile,
+    DCRC_RECORD_SIZE, DcrcAuthRecord, V4ContainerBuildSpec, build_v4_dnam_container_with_dbin,
+    crc32c_update, parse_dcrc_record, validate_v4_dnam_layout_with_max_profile,
 };
 #[cfg(feature = "crypto")]
-use crate::container::{V3_HEADER_OFFSET, V3_PREAMBLE_SIZE};
+use crate::container::{V4_HEADER_OFFSET, V4_PREAMBLE_SIZE};
 #[cfg(feature = "crypto")]
 use crate::provenance::RustCryptoProvider;
 #[cfg(feature = "crypto")]
@@ -122,7 +122,7 @@ pub fn reframe_buyer_container_with_dbin(
     container_bytes: &[u8],
     watermarked_arena: &[u8],
 ) -> Result<Vec<u8>, DnamError> {
-    let layout = validate_v3_dnam_layout_with_max_profile(container_bytes, 0)?;
+    let layout = validate_v4_dnam_layout_with_max_profile(container_bytes, 0)?;
     reject_if(
         layout.dbin_extent.1 < 128,
         "reframe_buyer_container_with_dbin requires non-empty dbin_prefix",
@@ -155,7 +155,7 @@ pub fn reframe_buyer_container_with_dbin(
     });
 
     let placeholder = [0u8; DCRC_RECORD_SIZE];
-    let mut out = build_v3_dnam_container_with_dbin(&V3ContainerBuildSpec {
+    let mut out = build_v4_dnam_container_with_dbin(&V4ContainerBuildSpec {
         protection_profile: layout.protection_profile,
         header_bytes: hdr_slice,
         shared_bytes: shared_slice,
@@ -165,7 +165,7 @@ pub fn reframe_buyer_container_with_dbin(
         mutable_frame_bytes: mutable_frame,
         auth_kind: layout.auth_kind,
     })?;
-    let out_layout = validate_v3_dnam_layout_with_max_profile(&out, 0)?;
+    let out_layout = validate_v4_dnam_layout_with_max_profile(&out, 0)?;
     stamp_dcrc_after_build(
         &mut out,
         &template,
@@ -190,7 +190,7 @@ pub fn reframe_buyer_dau1_container_with_dbin(
     marketplace_seed_ed25519: &[u8; 32],
     policy_bytes: &[u8],
 ) -> Result<Vec<u8>, DnamError> {
-    let layout = validate_v3_dnam_layout_with_max_profile(container_bytes, 1)?;
+    let layout = validate_v4_dnam_layout_with_max_profile(container_bytes, 1)?;
     reject_if(
         layout.dbin_extent.1 < 128,
         "reframe_buyer_dau1_container_with_dbin requires non-empty dbin_prefix",
@@ -230,7 +230,7 @@ pub fn reframe_buyer_dau1_container_with_dbin(
         &container_bytes[layout.mutable_extent.0..layout.mutable_extent.0 + layout.mutable_extent.1]
     });
 
-    let mut out = build_v3_dnam_container_with_dbin(&V3ContainerBuildSpec {
+    let mut out = build_v4_dnam_container_with_dbin(&V4ContainerBuildSpec {
         protection_profile: layout.protection_profile,
         header_bytes: hdr_slice,
         shared_bytes: shared_slice,
@@ -240,12 +240,12 @@ pub fn reframe_buyer_dau1_container_with_dbin(
         mutable_frame_bytes: mutable_frame,
         auth_kind: 1,
     })?;
-    let out_layout = validate_v3_dnam_layout_with_max_profile(&out, 1)?;
+    let out_layout = validate_v4_dnam_layout_with_max_profile(&out, 1)?;
     let out_dbin_off = out_layout.dbin_extent.0;
     let out_dbin_len = out_layout.dbin_extent.1;
     let shared_framing = build_plaintext_shared_v1_with_dbin(
-        &out[..V3_PREAMBLE_SIZE],
-        &out[V3_PREAMBLE_SIZE..V3_HEADER_OFFSET],
+        &out[..V4_PREAMBLE_SIZE],
+        &out[V4_PREAMBLE_SIZE..V4_HEADER_OFFSET],
         shared_slice,
         &out[out_dbin_off..out_dbin_off + out_dbin_len],
     );
@@ -296,8 +296,8 @@ mod tests {
     use crate::provenance::{DefaultCryptoProvider, VerificationStatus};
     use crate::schema::DnamJsonHeader;
     use dnam_vm::bin::{
-        Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, DnamBinBuildInput,
-        DnamBinView, encode_dnam_bin,
+        Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3ControlBusWire, Arena3UltraDeltaWire,
+        DnamBinBuildInput, DnamBinView, encode_dnam_bin,
     };
     use zerocopy::FromZeros;
 
@@ -336,22 +336,27 @@ mod tests {
         let master_bin = build_ultra_dnam_bin();
         let mut hdr = DnamJsonHeader::default_reference();
         let master_container = build_dnam_container_from_dnam_bin(&mut hdr, &master_bin).unwrap();
-        let layout = validate_v3_dnam_layout_with_max_profile(&master_container, 1).unwrap();
+        let layout = validate_v4_dnam_layout_with_max_profile(&master_container, 1).unwrap();
         let mut arena = master_container[layout.tier_start..layout.tier_ends[3]].to_vec();
 
-        // Populate `ou_to_z_stage_ultra_fp16[4]` at 29_952..29_960 and confirm Tardos leaves it unchanged.
-        let ou_z_bytes = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
-        arena[29_952..29_960].copy_from_slice(&ou_z_bytes);
+        // Confirm reclaimed `stage_latent_ctrl_ultra_fp16[160..164]` starts zeroed and Tardos leaves it untouched.
+        let reclaimed_start = ARENA_TIER_BYTES[2]
+            + core::mem::offset_of!(Arena3UltraDeltaWire, control_bus_ultra_delta)
+            + core::mem::offset_of!(Arena3ControlBusWire, stage_latent_ctrl_ultra_fp16)
+            + 160 * core::mem::size_of::<u16>();
+        let reclaimed_end = reclaimed_start + 4 * core::mem::size_of::<u16>();
+        let reclaimed_bytes = [0u8; 8];
+        assert_eq!(&arena[reclaimed_start..reclaimed_end], &reclaimed_bytes);
         let master_dbin_prefix = master_container
             [layout.dbin_extent.0..layout.dbin_extent.0 + layout.dbin_extent.1]
             .to_vec();
 
         let code = generate_tardos_code_7680(&[0x42; 32], "m-reframe", "lic-reframe");
         apply_tardos_watermark_7680(&mut arena, &code, 1e-3).unwrap();
-        assert_eq!(&arena[29_952..29_960], &ou_z_bytes);
+        assert_eq!(&arena[reclaimed_start..reclaimed_end], &reclaimed_bytes);
 
         let reframed = reframe_buyer_container_with_dbin(&master_container, &arena).unwrap();
-        let out_layout = validate_v3_dnam_layout_with_max_profile(&reframed, 1).unwrap();
+        let out_layout = validate_v4_dnam_layout_with_max_profile(&reframed, 1).unwrap();
         // Buyer dbin_prefix payload outside header CRCs is verbatim equal to master_dbin_prefix.
         assert_eq!(
             &reframed[out_layout.dbin_extent.0 + 64
@@ -409,7 +414,7 @@ mod tests {
             marketplace_signature: None,
         };
         let dummy_auth = dummy_dau.to_bytes().unwrap();
-        let mut master_container = build_v3_dnam_container_with_dbin(&V3ContainerBuildSpec {
+        let mut master_container = build_v4_dnam_container_with_dbin(&V4ContainerBuildSpec {
             protection_profile: 0,
             header_bytes: &hdr_bytes,
             shared_bytes: &[],
@@ -420,10 +425,10 @@ mod tests {
             auth_kind: 0,
         })
         .unwrap();
-        let m_layout = validate_v3_dnam_layout_with_max_profile(&master_container, 1).unwrap();
+        let m_layout = validate_v4_dnam_layout_with_max_profile(&master_container, 1).unwrap();
         let shared_master = build_plaintext_shared_v1_with_dbin(
-            &master_container[..V3_PREAMBLE_SIZE],
-            &master_container[V3_PREAMBLE_SIZE..V3_HEADER_OFFSET],
+            &master_container[..V4_PREAMBLE_SIZE],
+            &master_container[V4_PREAMBLE_SIZE..V4_HEADER_OFFSET],
             &[],
             &master_container
                 [m_layout.dbin_extent.0..m_layout.dbin_extent.0 + m_layout.dbin_extent.1],
@@ -461,7 +466,7 @@ mod tests {
         )
         .unwrap();
 
-        let b_layout = validate_v3_dnam_layout_with_max_profile(&buyer_container, 1).unwrap();
+        let b_layout = validate_v4_dnam_layout_with_max_profile(&buyer_container, 1).unwrap();
         let b_dau = Dau1Envelope::from_bytes(
             &buyer_container
                 [b_layout.auth_extent.0..b_layout.auth_extent.0 + b_layout.auth_extent.1],
@@ -518,7 +523,7 @@ mod tests {
 
         // 3. `protection_profile == 0` with `FLAG_ENCRYPTED_ARENA` in DCRC `flags_hint` fails closed.
         let mut flag_enc_only = open_container;
-        let layout = validate_v3_dnam_layout_with_max_profile(&flag_enc_only, 0).unwrap();
+        let layout = validate_v4_dnam_layout_with_max_profile(&flag_enc_only, 0).unwrap();
         let (dcrc_wire, _) =
             DcrcAuthRecordWire::mut_from_prefix(&mut flag_enc_only[layout.auth_extent.0..])
                 .unwrap();

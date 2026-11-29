@@ -126,7 +126,7 @@ mod tests {
             controls: &p1.wire_descriptors,
             cp1_overflow: &cp1.cp1_overflow,
             tsyn: &cp1.tsyn,
-            cext: cp1.cext.as_ref(),
+            cext: None,
             arena0: &a0,
             arena1: None,
             arena2: None,

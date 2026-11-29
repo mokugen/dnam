@@ -344,7 +344,7 @@ mod tests {
                 _ => dqr[probe_t],
             };
 
-            let eps = 1.0e-6_f64;
+            let eps = 1.0e-5_f64;
             let (mut p_iq, mut m_iq) = (iq_1x.clone(), iq_1x);
             p_iq[probe_t][probe_k] += eps;
             m_iq[probe_t][probe_k] -= eps;

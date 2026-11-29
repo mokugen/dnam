@@ -11,7 +11,7 @@ use crate::types::Tier;
 use dnam_vm::bin::DnamBinView;
 
 use super::view::map_vm_error;
-use super::wire::{V3_PREAMBLE_SIZE, parse_dcrc_record, validate_v3_dnam_layout_with_max_profile};
+use super::wire::{V4_PREAMBLE_SIZE, parse_dcrc_record, validate_v4_dnam_layout_with_max_profile};
 use super::{DNAM_MAGIC, FLAG_ENCRYPTED_ARENA, crc32c_update};
 
 const fn tier_region_name(tier_idx: usize) -> &'static str {
@@ -32,9 +32,9 @@ pub fn strip_container_to_tier(
     container_bytes: &[u8],
     max_tier: Tier,
 ) -> Result<Vec<u8>, DnamError> {
-    if container_bytes.len() < V3_PREAMBLE_SIZE {
+    if container_bytes.len() < V4_PREAMBLE_SIZE {
         return Err(DnamError::BufferTooSmall {
-            expected: V3_PREAMBLE_SIZE,
+            expected: V4_PREAMBLE_SIZE,
             actual: container_bytes.len(),
         });
     }
@@ -43,7 +43,7 @@ pub fn strip_container_to_tier(
             "strip_container_to_tier only applies to runtime .dnam containers".to_string(),
         ));
     }
-    let layout = validate_v3_dnam_layout_with_max_profile(container_bytes, 1)?;
+    let layout = validate_v4_dnam_layout_with_max_profile(container_bytes, 1)?;
     let auth_slice =
         &container_bytes[layout.auth_extent.0..layout.auth_extent.0 + layout.auth_extent.1];
     let maybe_dcrc = parse_dcrc_record(auth_slice)?;
@@ -198,7 +198,7 @@ mod tests {
     }
 
     fn assert_dcrc_tier_tamper_fails_closed(container: &[u8]) {
-        let layout = validate_v3_dnam_layout_with_max_profile(container, 1).unwrap();
+        let layout = validate_v4_dnam_layout_with_max_profile(container, 1).unwrap();
         let expected_regions = ["arena_lite", "arena_full", "arena_pro", "arena_ultra"];
         let tiers = [Tier::Lite, Tier::Full, Tier::Pro, Tier::Ultra];
 
@@ -261,7 +261,7 @@ mod tests {
 
         // Corrupted header prefix must trigger header Crc32cMismatch
         let mut corrupt_hdr = container.clone();
-        corrupt_hdr[crate::container::V3_HEADER_OFFSET] ^= 0x01;
+        corrupt_hdr[crate::container::V4_HEADER_OFFSET] ^= 0x01;
         assert!(matches!(
             strip_container_to_tier(&corrupt_hdr, Tier::Lite),
             Err(DnamError::Crc32cMismatch {
@@ -278,14 +278,14 @@ mod tests {
         let arena = vec![0x2Cu8; ARENA_OFFSET_ULTRA_END as usize];
         let shared_container =
             build_dnam_container(&mut shared_hdr, &arena, &arena, false).unwrap();
-        let shared_layout = validate_v3_dnam_layout_with_max_profile(&shared_container, 0).unwrap();
+        let shared_layout = validate_v4_dnam_layout_with_max_profile(&shared_container, 0).unwrap();
         assert!(shared_layout.shared_extent.1 > 0);
         assert_eq!(shared_layout.dbin_extent.1, 0);
         assert_dcrc_tier_tamper_fails_closed(&shared_container);
 
         // 2. Hybrid container carrying embedded `.dnam-bin` (`dbin_prefix_bytes > 0`)
         let hybrid_container = make_hybrid_ultra_container();
-        let hybrid_layout = validate_v3_dnam_layout_with_max_profile(&hybrid_container, 0).unwrap();
+        let hybrid_layout = validate_v4_dnam_layout_with_max_profile(&hybrid_container, 0).unwrap();
         assert_eq!(hybrid_layout.shared_extent.1, 0);
         assert!(hybrid_layout.dbin_extent.1 > 0);
         assert!(strip_container_to_tier(&hybrid_container, Tier::Lite).is_ok());
@@ -338,7 +338,7 @@ mod tests {
         let plaintext_arena = vec![0x11u8; ARENA_OFFSET_ULTRA_END as usize];
         let enc_arena = vec![0x7Eu8; ARENA_OFFSET_ULTRA_END as usize];
         let mut c = build_dnam_container(&mut hdr, &plaintext_arena, &enc_arena, true).unwrap();
-        let layout = validate_v3_dnam_layout_with_max_profile(&c, 1).unwrap();
+        let layout = validate_v4_dnam_layout_with_max_profile(&c, 1).unwrap();
         assert_eq!(layout.protection_profile, 1);
 
         // Clear FLAG_ENCRYPTED_ARENA from DCRC flags_hint; arena_nonce_96 in Region 3 must still engage encrypted mode.

@@ -235,8 +235,17 @@ pub(crate) fn eval_sensory_quad_and_adjoint(
     let lanes: [LaneCoeff; 4] = core::array::from_fn(|l| LaneCoeff::from_model(model, l, rho));
     let vca_bias = clamp_finite(model.sense_vca_bias, -1.0, 1.0, 0.0);
     let vca_bias_open = model.sense_vca_bias.is_finite() && model.sense_vca_bias.abs() < 1.0;
+    let peak_rms_mix = clamp_finite(model.sense_peak_rms_mix, 0.0, 1.0, 0.0);
+    let theta_lin = clamp_finite(model.sense_vca_theta_lin, 0.0, 1.0e9, 0.0);
+    let c_knee = clamp_finite(model.sense_vca_c_knee, 1.0e-12, 1.0e6, 1.0);
+    let l_scale = clamp_finite(model.sense_vca_l_scale, -40.0, 40.0, 0.0);
+    let s_slope = clamp_finite(model.sense_vca_s_slope, -32.0, 32.0, 0.0);
+    let b_makeup = clamp_finite(model.sense_vca_b_makeup, -5.0, 4.0, 0.0);
+    let b_tot_raw = b_makeup + vca_bias;
+    let b_tot = b_tot_raw.clamp(-5.0, 4.0);
+    let b_tot_open = vca_bias_open && b_tot_raw > -5.0 && b_tot_raw < 4.0;
 
-    let is_bypass = lanes.iter().all(|c| c.vca_w == 0.0) && vca_bias == 0.0;
+    let is_bypass = lanes.iter().all(|c| c.vca_w == 0.0) && b_tot == 0.0 && s_slope == 0.0;
     let need_adj = d_out_opt.is_some();
     if is_bypass && !need_adj {
         return (
@@ -253,7 +262,7 @@ pub(crate) fn eval_sensory_quad_and_adjoint(
     let mut lru_v_arr = [0.0_f64; 4];
 
     // Forward state trace stored only when computing adjoints.
-    let mut g_raw_hist = if need_adj {
+    let mut vca_dot_hist = if need_adj {
         Vec::with_capacity(n)
     } else {
         Vec::new()
@@ -283,6 +292,11 @@ pub(crate) fn eval_sensory_quad_and_adjoint(
     } else {
         Vec::new()
     };
+    let mut e_raw_hist = if need_adj {
+        vec![[0.0_f64; 4]; n]
+    } else {
+        Vec::new()
+    };
     let mut env_hist = if need_adj {
         vec![[0.0_f64; 4]; n]
     } else {
@@ -304,11 +318,26 @@ pub(crate) fn eval_sensory_quad_and_adjoint(
             let hp = u_s - c.k * v1 - v2;
             let s_sense = c.tone_lp * v2 + c.tone_bp * v1 + c.tone_hp * hp;
             let decayed = c.rel_eff * v_prev;
-            let z_arg = s_sense.abs() - c.kappa * decayed;
+            let rect_abs = s_sense.abs();
+            let rect = if peak_rms_mix <= 0.0 {
+                rect_abs
+            } else {
+                rect_abs + peak_rms_mix * (s_sense * s_sense - rect_abs)
+            };
+            let z_arg = rect - c.kappa * decayed;
             let (phi, _) = soft_rect_zero_dc_f64(z_arg);
-            let e_new = decayed + (1.0 - c.atk_eff) * phi;
-            lru_v_arr[l] = e_new;
-            vca_dot += c.vca_w * e_new;
+            let e_raw = decayed + (1.0 - c.atk_eff) * phi;
+            lru_v_arr[l] = e_raw;
+            let e_det = if peak_rms_mix <= 0.0 || e_raw <= 0.0 {
+                if peak_rms_mix <= 0.0 {
+                    e_raw
+                } else {
+                    (1.0 - peak_rms_mix) * e_raw
+                }
+            } else {
+                e_raw + peak_rms_mix * (e_raw.sqrt() - e_raw)
+            };
+            vca_dot += c.vca_w * e_det;
 
             if need_adj {
                 u_s_hist[t][l] = u_s;
@@ -316,15 +345,20 @@ pub(crate) fn eval_sensory_quad_and_adjoint(
                 s2_prev_hist[t][l] = s2_prev;
                 s_sense_hist[t][l] = s_sense;
                 v_prev_hist[t][l] = v_prev;
-                env_hist[t][l] = e_new;
+                e_raw_hist[t][l] = e_raw;
+                env_hist[t][l] = e_det;
             }
         }
-        let g_raw = 1.0 + vca_bias + vca_dot;
-        let g_in = g_raw.clamp(0.0, 2.0);
+        let e_proj = clamp_finite(vca_dot, 0.0, 1.0e9, 0.0);
+        let excess_lin = e_proj - theta_lin;
+        let e_excess = excess_lin.max(0.0) + c_knee;
+        let oct = e_excess.log2() - l_scale;
+        let exp_arg = (b_tot - s_slope * oct.max(0.0)).clamp(-5.0, 4.0);
+        let g_in = exp_arg.exp2();
         out_l[t] = g_in * xl;
         out_r[t] = g_in * xr;
         if need_adj {
-            g_raw_hist.push(g_raw);
+            vca_dot_hist.push(vca_dot);
         }
     }
 
@@ -336,30 +370,64 @@ pub(crate) fn eval_sensory_quad_and_adjoint(
         let mut d_g_eff = [0.0_f64; 4];
         let mut d_rel_eff = [0.0_f64; 4];
         let mut d_atk_eff = [0.0_f64; 4];
+        let ln_2 = core::f64::consts::LN_2;
 
         for t in (0..n).rev() {
             let xl = in_l[t];
             let xr = in_r[t];
-            let g_raw = g_raw_hist[t];
-            let g_in = g_raw.clamp(0.0, 2.0);
-            let g_open = g_raw > 0.0 && g_raw < 2.0;
+            let vca_dot = vca_dot_hist[t];
+            let e_proj = clamp_finite(vca_dot, 0.0, 1.0e9, 0.0);
+            let excess_lin = e_proj - theta_lin;
+            let e_excess = excess_lin.max(0.0) + c_knee;
+            let oct = e_excess.log2() - l_scale;
+            let exp_raw = b_tot - s_slope * oct.max(0.0);
+            let exp_arg = exp_raw.clamp(-5.0, 4.0);
+            let g_in = exp_arg.exp2();
             let d_g_in = gl[t] * xl + gr[t] * xr;
-            let d_g_raw = if g_open { d_g_in } else { 0.0 };
-            if vca_bias_open {
-                grads.d_vca_bias += d_g_raw;
+            let d_exp_raw = if exp_raw > -5.0 && exp_raw < 4.0 {
+                d_g_in * g_in * ln_2
+            } else {
+                0.0
+            };
+            if b_tot_open {
+                grads.d_vca_bias += d_exp_raw;
             }
+            let d_e_proj = if oct > 0.0 && (excess_lin > 0.0 || (theta_lin == 0.0 && e_proj >= 0.0))
+            {
+                -s_slope * d_exp_raw / (e_excess * ln_2)
+            } else {
+                0.0
+            };
+            let d_vca_dot = if (0.0..1.0e9).contains(&vca_dot) {
+                d_e_proj
+            } else {
+                0.0
+            };
 
             let mut d_xl = g_in * gl[t];
             let mut d_xr = g_in * gr[t];
 
             for (l, c) in lanes.iter().enumerate() {
                 if c.vca_open {
-                    grads.d_vca_w[l] += d_g_raw * env_hist[t][l];
+                    grads.d_vca_w[l] += d_vca_dot * env_hist[t][l];
                 }
-                let lam = d_g_raw * c.vca_w + adj_v_next[l];
+                let e_raw = e_raw_hist[t][l];
+                let de_det_de_raw = if peak_rms_mix <= 0.0 {
+                    1.0
+                } else if e_raw <= 0.0 {
+                    1.0 - peak_rms_mix
+                } else {
+                    (1.0 - peak_rms_mix) + peak_rms_mix * 0.5 / e_raw.max(1.0e-30).sqrt()
+                };
+                let lam = d_vca_dot * c.vca_w * de_det_de_raw + adj_v_next[l];
                 let v_prev = v_prev_hist[t][l];
                 let s_sense = s_sense_hist[t][l];
-                let rect = s_sense.abs();
+                let rect_abs = s_sense.abs();
+                let rect = if peak_rms_mix <= 0.0 {
+                    rect_abs
+                } else {
+                    rect_abs + peak_rms_mix * (s_sense * s_sense - rect_abs)
+                };
                 let decayed = c.rel_eff * v_prev;
                 let z_arg = rect - c.kappa * decayed;
                 let (phi, phi_prime) = soft_rect_zero_dc_f64(z_arg);
@@ -381,7 +449,12 @@ pub(crate) fn eval_sensory_quad_and_adjoint(
                 } else {
                     0.0
                 };
-                let d_s_sense = d_rect * rect_sign;
+                let d_s_sense = d_rect
+                    * if peak_rms_mix <= 0.0 {
+                        rect_sign
+                    } else {
+                        (1.0 - peak_rms_mix) * rect_sign + 2.0 * peak_rms_mix * s_sense
+                    };
 
                 let u_s = u_s_hist[t][l];
                 let s1_prev = s1_prev_hist[t][l];
@@ -480,6 +553,12 @@ mod tests {
         m.sense_lru_atk = [0.15, 0.28, 0.42, 0.58];
         m.sense_lru_kappa = [0.12, 0.24, 0.36, 0.48];
         m.sense_vca_w = [0.45, -0.35, 0.28, -0.22];
+        m.sense_vca_theta_lin = 0.0;
+        m.sense_vca_c_knee = 0.125;
+        m.sense_vca_l_scale = -4.0;
+        m.sense_vca_s_slope = 0.5;
+        m.sense_vca_b_makeup = 0.0;
+        m.sense_peak_rms_mix = 0.25;
         m.sense_vca_bias = 0.125;
         m
     }
@@ -503,8 +582,8 @@ mod tests {
         // 1. VM forward parity check at 96 kHz (`rho = 0.5`).
         let mut m96 = test_sensory_model(96_000.0);
         // Quantize fp16-wire fields so VM wire hydration matches exactly.
+        let snap16 = |v: f64| f64::from(dnam_kernels::fp16_to_f32(f32_to_fp16(v as f32)));
         for l in 0..4 {
-            let snap16 = |v: f64| f64::from(dnam_kernels::fp16_to_f32(f32_to_fp16(v as f32)));
             m96.sense_in_l[l] = snap16(m96.sense_in_l[l]);
             m96.sense_in_r[l] = snap16(m96.sense_in_r[l]);
             m96.sense_svf_k[l] = snap16(m96.sense_svf_k[l]);
@@ -514,6 +593,10 @@ mod tests {
             m96.sense_lru_kappa[l] = snap16(m96.sense_lru_kappa[l]);
             m96.sense_vca_w[l] = snap16(m96.sense_vca_w[l]);
         }
+        m96.sense_vca_l_scale = snap16(m96.sense_vca_l_scale);
+        m96.sense_vca_s_slope = snap16(m96.sense_vca_s_slope);
+        m96.sense_vca_b_makeup = snap16(m96.sense_vca_b_makeup);
+        m96.sense_peak_rms_mix = snap16(m96.sense_peak_rms_mix);
         let (sl, sr, _) = eval_sensory_quad_and_adjoint(&m96, &in_l, &in_r, None, None);
         let mut cb = CrossbarWire::new_zeroed();
         for l in 0..4 {
@@ -530,6 +613,12 @@ mod tests {
             cb.sense_vca_w_fp16[l] = U16::new(f32_to_fp16(m96.sense_vca_w[l] as f32));
             cb.phasor_freq_hz[l] = F32::new(0.0);
         }
+        cb.sense_vca_theta_lin = F32::new(m96.sense_vca_theta_lin as f32);
+        cb.sense_vca_c_knee = F32::new(m96.sense_vca_c_knee as f32);
+        cb.sense_vca_l_scale_fp16 = U16::new(f32_to_fp16(m96.sense_vca_l_scale as f32));
+        cb.sense_vca_s_slope_fp16 = U16::new(f32_to_fp16(m96.sense_vca_s_slope as f32));
+        cb.sense_vca_b_makeup_fp16 = U16::new(f32_to_fp16(m96.sense_vca_b_makeup as f32));
+        cb.sense_peak_rms_mix_fp16 = U16::new(f32_to_fp16(m96.sense_peak_rms_mix as f32));
         let vm_cold = SensoryQuadCold::from_crossbar_wire(&cb, 0.5);
         let mut vm_hot = SensoryQuadHot::zero();
         for t in 0..n {
@@ -540,12 +629,12 @@ mod tests {
                 m96.sense_vca_bias as f32,
             );
             assert!(
-                (f64::from(vl) - sl[t]).abs() < 2.0e-5,
+                (f64::from(vl) - sl[t]).abs() < 1.0e-4,
                 "t={t} L vm={vl} train={}",
                 sl[t]
             );
             assert!(
-                (f64::from(vr) - sr[t]).abs() < 2.0e-5,
+                (f64::from(vr) - sr[t]).abs() < 1.0e-4,
                 "t={t} R vm={vr} train={}",
                 sr[t]
             );

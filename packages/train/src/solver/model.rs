@@ -1,18 +1,17 @@
-//! Double-precision (`f64`) universal `SONA v3.0` state container ([`SonaModelF64`]),
+//! Double-precision (`f64`) universal `SONA v4.0` state container ([`SonaModelF64`]),
 //! rate-ratio ZOH rescaling, causal quad cascade, stability clamping, wire quantization
-//! snapping, and GPU/CPU [`dnam_kernels::CoreQuadParamsStereo4`] packing.
+//! snapping, and GPU/CPU [`dnam_kernels::CoreQuadV4ParamsStereo4`] packing.
 
 pub(crate) mod cascade;
 mod clamp_and_quant;
 mod quads;
 pub mod stage_latent;
-pub(crate) mod v3_core_bridge;
 
 pub use clamp_and_quant::{snap_model_fp16, snap_non_readout_fp16};
 pub use quads::{
-    CoreQuadF64, InterBlockTileF64, KautzPairF64, NUM_CORE_QUADS_ULTRA, NUM_FIR_TAPS_ULTRA,
-    NUM_INTER_BLOCK_TILES_ULTRA, NUM_KAUTZ_PAIRS_ULTRA, NUM_TRANSPORT_QUADS_ULTRA,
-    TierReadoutPrefixF64, TransportQuadF64,
+    CoreQuadF64, ErSparseBank8F64, FrontSvfF64, InterBlockTileF64, KautzPairF64,
+    NUM_CORE_QUADS_ULTRA, NUM_FIR_TAPS_ULTRA, NUM_INTER_BLOCK_TILES_ULTRA, NUM_KAUTZ_PAIRS_ULTRA,
+    NUM_TRANSPORT_QUADS_ULTRA, TierReadoutPrefixF64, TransportQuadF64,
 };
 pub use stage_latent::SonaStageLatentModsF64;
 
@@ -26,21 +25,27 @@ use crate::runner::pack_core_quad_params;
 
 use clamp_and_quant::{clamp_model_stability_bounds, sanitize_clamp};
 
-/// Complete universal 4-tier causally nested `SONA v3.0` model in host `binary64`.
+/// Complete universal 4-tier causally nested `SONA v4.0` model in host `binary64`.
 #[derive(Clone, Debug)]
 pub struct SonaModelF64 {
     /// Reference training sample rate in Hz (`48_000.0` canonical).
     pub sample_rate_hz: f64,
     /// 10 Ultra causally nested `CoreQuad` blocks (`0..4` Lite, `4..6` Full, `6..8` Pro, `8..10` Ultra).
     pub core_quads: [CoreQuadF64; NUM_CORE_QUADS_ULTRA],
-    /// 35 inter-block coupling tile pairs (`0..3` Lite, `3..13` Full, `13..23` Pro, `23..35` Ultra).
+    /// 37 inter-block coupling tile pairs (`0..5` Lite, `5..13` Full, `13..24` Pro, `24..37` Ultra).
     pub tiles: [InterBlockTileF64; NUM_INTER_BLOCK_TILES_ULTRA],
     /// `Op-N[Pre]` wet bitcrush depth `[0.0, 1.0]`.
     pub op_n_pre_gamma_bc: f64,
     /// `Op-N[Pre]` ZOH hold depth `[0.0, 0.9999]`.
     pub op_n_pre_zoh_hold_depth: f64,
-    /// `Op-N[Pre]` quantizer sharpness `beta_q` (`[0.0, 16.0]`).
+    /// `Op-N[Pre]` quantizer depth `beta_q` (`[0.0, 16.0]`).
     pub op_n_pre_beta_q: f64,
+    /// `Op-N[Pre]` v4 quantizer edge sharpness `kappa_h` (`[0.0, 1.0]`).
+    pub op_n_pre_kappa_h: f64,
+    /// Block-0 matched front linear SVF pre-banks `[Lite/Q0, Full/Q4, Ultra/Q8]`.
+    pub front_svf: [FrontSvfF64; 3],
+    /// Sparse 8-tap `2x2` MIMO early-reflection banks `[Lite, Full+]`.
+    pub er_sparse: [ErSparseBank8F64; 2],
     /// Crossbar `Op-P` and `Op-T` feed gains `[op_p, op_t]`.
     pub crossbar_op_gains: [f64; 2],
     /// Top-of-frame `Q0.32` phasor frequencies in Hz `[4]`.
@@ -105,6 +110,28 @@ pub struct SonaModelF64 {
     pub sense_tone_bp: [f64; 4],
     /// `SensoryQuad` TPT-SVF high-pass weights `[-16.0, 16.0]`.
     pub sense_tone_hp: [f64; 4],
+    /// `SensoryQuad` Log-Knee VCA threshold `theta_lin` (`>= 0.0`).
+    pub sense_vca_theta_lin: f64,
+    /// `SensoryQuad` Log-Knee VCA knee softness `c_knee` (`>= 1e-6`, `1.0` default).
+    pub sense_vca_c_knee: f64,
+    /// `SensoryQuad` Log-Knee VCA makeup `b_makeup` (`[-5.0, 4.0]` octaves).
+    pub sense_vca_b_makeup: f64,
+    /// `SensoryQuad` Log-Knee VCA slope `s_slope` (`[0.0, 4.0]`).
+    pub sense_vca_s_slope: f64,
+    /// `SensoryQuad` Log-Knee VCA level scale `l_scale` (`[-16.0, 16.0]`).
+    pub sense_vca_l_scale: f64,
+    /// `SensoryQuad` peak-vs-RMS detector mix (`[0.0, 1.0]`).
+    pub sense_peak_rms_mix: f64,
+    /// `Op-P` v4 `T1+` tracker lowpass pole `g_trk` (`[0.0, MAX_PARALRU_R]`).
+    pub op_p_pole_trk: f64,
+    /// `Op-P` v4 `T1+` subharmonic octave mix (`[-4.0, 4.0]`).
+    pub op_p_alpha_oct: f64,
+    /// `Op-P` v4 `T1+` second-octave mix (`[-4.0, 4.0]`).
+    pub op_p_beta_oc2: f64,
+    /// `Op-P` v4 `T1+` stereo two-band crossover mix (`[-4.0, 4.0]`).
+    pub op_p_stereo_mix: f64,
+    /// `Op-P` v4 `T1+` sub-band rect/soft-square mix (`[-4.0, 4.0]`).
+    pub op_p_sub_band_mix: f64,
     /// Crossbar `Op-P` -> core weights `[10][4]`.
     pub op_p_to_core: [[f64; 4]; NUM_CORE_QUADS_ULTRA],
     /// Crossbar `Q0.32` phasor -> core drive weights `[10][4]`.
@@ -115,20 +142,14 @@ pub struct SonaModelF64 {
     pub phasor_stereo_phase: [f64; 4],
     /// Stage-level `Op-T` dry pass-through mix `[-2.0, 2.0]` (`1.0` canonical).
     pub tank_dry_mix: f64,
-    /// Run `Full/Pro/Ultra` at `2×` core oversampling while keeping `Lite` at `1×`.
+    /// Legacy tier-oversampling parsimony flag (`SONA v4.0` executes all tiers at `2×` `HbFir15`).
     pub oversample_upper_tiers_2x: bool,
-    /// `2×` upsampler quadratic interpolation coefficient (`-0.125` canonical).
-    pub os_up_quad_coeff: f64,
-    /// `2×` decimator `x[n-1]` weight (`0.15` canonical).
-    pub os_dec_c_prev1: f64,
-    /// `2×` decimator `x[n]` weight (`0.50` canonical).
-    pub os_dec_c0: f64,
     /// Independent Pass-3 per-tier readout + convolver prefix overrides `[Lite..Ultra]`.
     pub tier_overrides: [Option<Box<TierReadoutPrefixF64>>; 4],
     /// Per-tier flags indicating whether `SONA_META_CONVOLVER_PREFIX_OVERRIDES` is needed.
     pub prefix_override_needed: [bool; 4],
     /// Trainable `stage_latent_mods_fp16`, `stage_latent_ctrl_ultra_fp16`, and
-    /// `SONA_META_CORE_MODS_PRESENT` `stage_latent_core_mods_fp16` sensitivity tables.
+    /// `stage_latent_mods_fp16` / `stage_latent_ctrl_ultra_fp16` sensitivity tables.
     pub stage_latent_mods: SonaStageLatentModsF64,
     /// Runtime-only `SensoryQuad` slot-30 threshold bias (`[-1.0, 1.0]`, not wire-serialized).
     pub sense_vca_bias: f64,
@@ -154,6 +175,9 @@ impl SonaModelF64 {
             op_n_pre_gamma_bc: 0.0,
             op_n_pre_zoh_hold_depth: 0.0,
             op_n_pre_beta_q: 0.0,
+            op_n_pre_kappa_h: 0.0,
+            front_svf: [FrontSvfF64::default(); 3],
+            er_sparse: [ErSparseBank8F64::default(); 2],
             crossbar_op_gains: [0.0; 2],
             phasor_freq_hz: [0.0; 4],
             phasor_init_phase_q32: [0; 4],
@@ -186,15 +210,23 @@ impl SonaModelF64 {
             sense_tone_lp: [1.0; 4],
             sense_tone_bp: [0.0; 4],
             sense_tone_hp: [0.0; 4],
+            sense_vca_theta_lin: 0.0,
+            sense_vca_c_knee: 1.0,
+            sense_vca_b_makeup: 0.0,
+            sense_vca_s_slope: 0.0,
+            sense_vca_l_scale: 0.0,
+            sense_peak_rms_mix: 0.0,
+            op_p_pole_trk: 0.0,
+            op_p_alpha_oct: 0.0,
+            op_p_beta_oc2: 0.0,
+            op_p_stereo_mix: 0.0,
+            op_p_sub_band_mix: 0.0,
             op_p_to_core: [[0.0; 4]; NUM_CORE_QUADS_ULTRA],
             phasor_to_core: [[0.0; 4]; NUM_CORE_QUADS_ULTRA],
             opt_to_lr: [[0.0; 2]; 16],
             phasor_stereo_phase: [0.0; 4],
             tank_dry_mix: 1.0,
             oversample_upper_tiers_2x: true,
-            os_up_quad_coeff: -0.125,
-            os_dec_c_prev1: 0.15,
-            os_dec_c0: 0.50,
             tier_overrides: [None, None, None, None],
             prefix_override_needed: [false; 4],
             stage_latent_mods: SonaStageLatentModsF64::default(),

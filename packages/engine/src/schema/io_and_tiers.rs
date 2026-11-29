@@ -164,11 +164,21 @@ impl Default for IoConfig {
     }
 }
 
+pub const fn default_oversample_factor() -> u8 {
+    2
+}
+pub const fn default_tier_er_sparse_taps() -> u8 {
+    8
+}
+
 pub fn default_pro_tier_profile() -> TierProfile {
     TierProfile {
         feature_bus_dim: 192,
         channels: 32,
+        tiles: 24,
+        oversample_factor: 2,
         early_fir_taps: 96,
+        er_sparse_taps: 16,
         kautz_modes: 24,
         tank_lines: 12,
         head_svd_rank: 4,
@@ -184,14 +194,14 @@ pub fn default_pro_tier_profile() -> TierProfile {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SlimmableTiersConfig {
-    /// `Lite` (`4,608 B`) tier profile.
+    /// `Lite` (`5,440 B`) tier profile.
     pub lite: TierProfile,
-    /// `Full` (`7,936 B`) tier profile.
+    /// `Full` (`8,896 B`) tier profile.
     pub full: TierProfile,
-    /// `Pro` (`15,872 B`) tier profile.
+    /// `Pro` (`17,216 B`) tier profile.
     #[serde(default = "default_pro_tier_profile")]
     pub pro: TierProfile,
-    /// `Ultra` (`30,720 B`) tier profile.
+    /// `Ultra` (`30,464 B`) tier profile.
     pub ultra: TierProfile,
 }
 
@@ -204,9 +214,18 @@ pub struct TierProfile {
     pub feature_bus_dim: u16,
     /// Active `SONA` core lanes ($C \in \{16, 24, 32, 40\}$).
     pub channels: u8,
+    /// Cumulative active `SONA` tiles (`5 | 13 | 24 | 37`).
+    #[serde(default)]
+    pub tiles: u8,
+    /// Core oversampling factor (`2` base Live, `4` Master core).
+    #[serde(default = "default_oversample_factor")]
+    pub oversample_factor: u8,
     /// Active `ModalConvolver` direct SIMD early-reflection FIR taps ($M_{\text{early}} \in \{32, 48, 96, 128\}$).
     #[serde(default)]
     pub early_fir_taps: u8,
+    /// Active `ErSparseBank` sparse MIMO early-reflection taps (`8 | 16`).
+    #[serde(default = "default_tier_er_sparse_taps")]
+    pub er_sparse_taps: u8,
     /// Active `ModalConvolver` orthonormal Kautz modal bank pole pairs ($M_{\text{kautz}} \in \{8, 12, 24, 32\}$).
     #[serde(default)]
     pub kautz_modes: u8,

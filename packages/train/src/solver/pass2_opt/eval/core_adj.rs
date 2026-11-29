@@ -3,15 +3,14 @@
 //! (`ref[train.pipeline.backbone-trajectory-opt]`).
 
 use dnam_kernels::{
-    MAX_ADAA_DRIVE, MAX_G_PRE_GAIN, MAX_GLU_MIX, MAX_LRU_BIAS_DRIVE, MAX_OUT_GAIN, MAX_SVF_K_NL,
-    MIN_TPT_G,
+    FP16_FINITE_MAX_F32, MAX_ADAA_DRIVE, MAX_G_PRE_GAIN, MAX_GLU_MIX, MAX_LRU_BIAS_DRIVE,
+    MAX_OUT_GAIN, MAX_SVF_K_NL, MIN_TPT_G, SONA_V4_INTERBLOCK_TILES, SONA_V4_TILE_COUNTS,
+    SONA_V4_ULTRA_QUAD_TRAVERSAL_ORDER,
 };
-use dnam_vm::{SONA_INTERBLOCK_TILES, SONA_ULTRA_QUAD_TRAVERSAL_ORDER};
 
 use crate::gpu::abi::{FEATURE_VEC4_STRIDE, TILE_WEIGHT_GRAD_FLOATS, quad_param_slots};
 
 use super::super::super::model::cascade::sanitize_unit_f64;
-use super::super::super::model::v3_core_bridge::v3_quad_param_slots;
 use super::super::super::model::{CoreQuadF64, SonaModelF64};
 use super::super::crossbar::CrossbarGrads;
 use super::super::op_n_pre::OpNPreGrads;
@@ -28,15 +27,15 @@ pub(crate) struct IncomingTileStep {
     pub wl: [[f64; 4]; 4],
 }
 
-/// Returns active `SONA_INTERBLOCK_TILES` count `(3 / 13 / 23 / 35)` for `q_count` `CoreQuad`s.
+/// Returns active `SONA_V4_INTERBLOCK_TILES` count `(5 / 13 / 24 / 37)` for `q_count` `CoreQuad`s.
 #[inline]
 #[must_use]
 pub(crate) const fn active_tiles_for_quads(q_count: usize) -> usize {
     match q_count {
-        0..=4 => 3,
-        5..=6 => 13,
-        7..=8 => 23,
-        _ => 35,
+        0..=4 => SONA_V4_TILE_COUNTS[0],
+        5..=6 => SONA_V4_TILE_COUNTS[1],
+        7..=8 => SONA_V4_TILE_COUNTS[2],
+        _ => SONA_V4_TILE_COUNTS[3],
     }
 }
 
@@ -144,70 +143,9 @@ impl Pass2FullGrads {
     }
 }
 
-/// Accumulates all non-derived `V3_QUAD_PARAMS_VEC4_STRIDE` slots for `tile` (`pg_base = tile * 25`)
-/// across all `4` lanes of quad `q`, respecting clamp boundaries and Block 0 `svf_k_nl` gating.
-pub(crate) fn add_tile_param_grads_to_quad(
-    quad: &CoreQuadF64,
-    block_idx: u32,
-    tile_grads: &[[f32; 4]],
-    pg_base: usize,
-    dst: &mut Pass2CoreQuadGrads,
-) {
-    let slot_val = |slot: usize, c: usize| -> f64 { f64::from(tile_grads[pg_base + slot][c]) };
-    let open_abs = |v: f64, limit: f64| -> bool { v.is_finite() && v.abs() < limit };
-    let open_range = |v: f64, lo: f64, hi: f64| -> bool { v.is_finite() && v >= lo && v < hi };
-
-    for c in 0..4 {
-        if open_range(quad.svf_g[c], f64::from(MIN_TPT_G), 64.0) {
-            dst.svf_g[c] += slot_val(v3_quad_param_slots::SVF_G, c);
-        }
-        if open_range(quad.svf_k[c], 0.0, 8.0) {
-            dst.svf_k[c] += slot_val(v3_quad_param_slots::SVF_K, c);
-        }
-        if block_idx == 0 && open_range(quad.svf_k_nl[c], 0.0, f64::from(MAX_SVF_K_NL)) {
-            dst.svf_k_nl[c] += slot_val(v3_quad_param_slots::SVF_K_NL, c);
-        }
-        if open_abs(quad.tone_lp[c], 16.0) {
-            dst.tone_lp[c] += slot_val(v3_quad_param_slots::TONE_LP, c);
-        }
-        if open_abs(quad.tone_bp[c], 16.0) {
-            dst.tone_bp[c] += slot_val(v3_quad_param_slots::TONE_BP, c);
-        }
-        if open_abs(quad.tone_hp[c], 16.0) {
-            dst.tone_hp[c] += slot_val(v3_quad_param_slots::TONE_HP, c);
-        }
-        if open_abs(quad.tone_ap[c], 16.0) {
-            dst.tone_ap[c] += slot_val(v3_quad_param_slots::TONE_AP, c);
-        }
-        if open_abs(quad.tone_dir[c], 16.0) {
-            dst.tone_dir[c] += slot_val(v3_quad_param_slots::TONE_DIR, c);
-        }
-        dst.lru_alpha_rel[c] += slot_val(v3_quad_param_slots::LRU_ALPHA_REL, c);
-        dst.lru_alpha_atk[c] += slot_val(v3_quad_param_slots::LRU_ALPHA_ATK, c);
-        dst.lru_kappa[c] += slot_val(v3_quad_param_slots::LRU_KAPPA, c);
-        dst.lru_duhem_gamma[c] += slot_val(v3_quad_param_slots::LRU_GAMMA_DUHEM, c);
-        dst.lru_signed_mix[c] += slot_val(v3_quad_param_slots::LRU_SIGNED_MIX, c);
-        dst.lru_stereo_link[c] += slot_val(v3_quad_param_slots::LRU_STEREO_LINK, c);
-        if open_abs(quad.sag_depth[c], 8.0) {
-            dst.sag_depth[c] += slot_val(v3_quad_param_slots::SAG_DEPTH, c);
-        }
-        if open_abs(quad.adaa_drive[c], 32.0) {
-            dst.adaa_drive[c] += slot_val(v3_quad_param_slots::ADAA_DRIVE, c);
-        }
-        if open_abs(quad.lru_bias_drive[c], 16.0) {
-            dst.lru_bias_drive[c] += slot_val(v3_quad_param_slots::LRU_BIAS_DRIVE, c);
-        }
-        dst.wavefolder_mix[c] += slot_val(v3_quad_param_slots::WAVEFOLDER_MIX, c);
-        if open_abs(quad.glu_mix[c], 4.0) {
-            dst.glu_mix[c] += slot_val(v3_quad_param_slots::GLU_MIX, c);
-        }
-    }
-}
-
 /// Accumulates all non-derived `SONA v4.0` `QUAD_PARAMS_VEC4_STRIDE` (`28 × Vec4`) slots for
 /// `tile`, pulling folded `TONE_C_{LP,BP,KBP,U}` back via the exact transpose Jacobian into
 /// `(tone_lp, tone_bp, tone_hp, tone_ap, tone_dir)` and (on Blocks `1..=3`) `svf_k`.
-#[allow(dead_code)]
 pub(crate) fn add_v4_tile_param_grads_to_quad(
     quad: &CoreQuadF64,
     block_idx: u32,
@@ -282,13 +220,14 @@ pub(crate) fn add_v4_tile_param_grads_to_quad(
         if open_range(quad.g_inf[c], 0.0, f64::from(MAX_G_PRE_GAIN)) {
             dst.g_inf[c] += slot_val(quad_param_slots::G_INF, c);
         }
-        if open_range(quad.d_pre[c], 0.0, 1.0e12) {
+        let fp16_max = f64::from(FP16_FINITE_MAX_F32);
+        if open_range(quad.d_pre[c], 0.0, fp16_max) {
             dst.d_pre[c] += slot_val(quad_param_slots::D_PRE, c);
         }
-        if open_range(quad.se_w_sq[c], 0.0, 1.0e6) {
+        if open_range(quad.se_w_sq[c], 0.0, fp16_max) {
             dst.se_w_sq[c] += slot_val(quad_param_slots::SE_W_SQ, c);
         }
-        if open_range(quad.se_d_bus[c], 0.0, 1.0e12) {
+        if open_range(quad.se_d_bus[c], 0.0, fp16_max) {
             dst.se_d_bus[c] += slot_val(quad_param_slots::SE_D_BUS, c);
         }
         if open_abs(quad.adaa_drive[c], f64::from(MAX_ADAA_DRIVE)) {
@@ -328,7 +267,7 @@ pub(crate) fn finalize_core_quad_zoh(
 }
 
 /// Collects all non-zero incoming causal `InterBlockTile`s `(src_q -> dst_q)` for `q`, verifying
-/// `SONA_ULTRA_QUAD_TRAVERSAL_ORDER` topological precedence in debug builds.
+/// `SONA_V4_ULTRA_QUAD_TRAVERSAL_ORDER` topological precedence in debug builds.
 pub(crate) fn collect_incoming_tiles(
     model: &SonaModelF64,
     dst_q: usize,
@@ -337,7 +276,9 @@ pub(crate) fn collect_incoming_tiles(
     quad_done: &[bool],
 ) -> Vec<IncomingTileStep> {
     let mut out = Vec::new();
-    for (tile_idx, &(src_q, target_q)) in SONA_INTERBLOCK_TILES[..active_tiles].iter().enumerate() {
+    for (tile_idx, &(src_q, target_q)) in
+        SONA_V4_INTERBLOCK_TILES[..active_tiles].iter().enumerate()
+    {
         if target_q != dst_q || src_q >= q_count {
             continue;
         }
@@ -367,7 +308,7 @@ pub(crate) fn collect_incoming_tiles(
             out.push(IncomingTileStep { src_q, wo, we, wl });
         }
     }
-    let _ = SONA_ULTRA_QUAD_TRAVERSAL_ORDER;
+    let _ = SONA_V4_ULTRA_QUAD_TRAVERSAL_ORDER;
     out
 }
 
@@ -405,7 +346,7 @@ pub(crate) fn add_wave_tile_weight_grads(
     flat_grads: &[f32],
     d_tiles: &mut [Pass2TileGrads],
 ) {
-    for (tile_idx, &(src_q, dst_q)) in SONA_INTERBLOCK_TILES[..active_tiles].iter().enumerate() {
+    for (tile_idx, &(src_q, dst_q)) in SONA_V4_INTERBLOCK_TILES[..active_tiles].iter().enumerate() {
         if src_q >= q_count || dst_q >= q_count || tile_idx >= d_tiles.len() {
             continue;
         }
@@ -508,7 +449,7 @@ pub(crate) fn backprop_core_input_frame(
         model, q, t, n, ux_l_t, ux_r_t, gin_l, gin_r, d_quad, d_cb_opt,
     );
 
-    for (tile_idx, &(src_q, dst_q)) in SONA_INTERBLOCK_TILES[..active_tiles].iter().enumerate() {
+    for (tile_idx, &(src_q, dst_q)) in SONA_V4_INTERBLOCK_TILES[..active_tiles].iter().enumerate() {
         if dst_q != q || src_q >= q_count {
             continue;
         }

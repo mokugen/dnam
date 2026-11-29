@@ -1,14 +1,16 @@
-//! Isolated offline-bounce toggling and PDC-stripped rendering over `bounce_vm` + `bounce_patchbay`.
+//! Isolated offline-bounce toggling and PDC-stripped rendering over `bounce_vm`.
 
 use dnam_vm::graph::slab::ctrl_latch::latch_immediate_at_init_or_reset;
 
 use super::super::process::{StereoShellParams, process_stereo_vm_block};
-use super::super::{DnamEngine, EngineBackend, OFFLINE_BOUNCE_PDC_SAMPLES};
+use super::super::{DnamEngine, EngineBackend};
 use crate::types::Tier;
 
+const MAX_BOUNCE_PDC_SCRATCH: usize = 64;
+
 impl<'a, B: EngineBackend> DnamEngine<'a, B> {
-    /// Reconfigures ZOH parameters for a live/offline-bounce transition without wiping
-    /// recursive DSP state or control values (`0` heap allocations).
+    /// Reconfigures `RenderMode` (`Live` vs `Master`) without wiping recursive DSP state or
+    /// control values (`0` heap allocations).
     #[inline]
     pub(crate) fn reconfigure_for_bounce_toggle(&mut self) -> bool {
         if self.vm.set_offline_bounce(self.offline_bounce).is_err() {
@@ -19,15 +21,15 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
             return false;
         }
         let zoh = self.vm.slab().cold().zoh;
-        self.patchbay
-            .reconfigure_sample_rate(zoh.f_s_vm, zoh.is_bounce_4x);
+        let pdc = self.vm.get_latency_samples();
+        self.patchbay.reconfigure_sample_rate(zoh.f_s_vm, pdc);
         self.sync_immediate_control_state();
         true
     }
 
-    /// Renders a complete stereo buffer in isolated Offline Bounce mode, stripping the 12-sample
-    /// PDC lead-in while preserving all live [`SonaVm`], [`HostShellPatchbay`], tempo, and preview
-    /// state on `self` (`0` runtime heap allocations).
+    /// Renders a complete stereo buffer in isolated `RenderMode::Master` mode, stripping the
+    /// active core-oversampler PDC lead-in while preserving all live [`SonaVm`],
+    /// [`HostShellPatchbay`], tempo, and preview state on `self` (`0` runtime heap allocations).
     pub fn render_offline_bounce(
         &mut self,
         left_in: &[f32],
@@ -45,9 +47,13 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
                 .min(self.max_supported_tier)
         };
 
-        self.bounce_vm.reset();
         let _ = self.bounce_vm.set_offline_bounce(true);
+        let target_sr = self.tempo_state.sample_rate_hz as f32;
+        if (self.bounce_vm.slab().cold().zoh.host_rate_hz - target_sr).abs() > 0.5 {
+            let _ = self.bounce_vm.retime_sample_rate(target_sr);
+        }
         let _ = self.bounce_vm.switch_tier(bounce_tier);
+        self.bounce_vm.reset();
 
         // Copy live physical control positions into isolated bounce VM (`0` mutation on live VM).
         if let (Some(live_bus), Some(bounce_bus)) = (
@@ -64,24 +70,18 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
         }
         latch_immediate_at_init_or_reset(self.bounce_vm.slab_mut());
 
-        let bzoh = self.bounce_vm.slab().cold().zoh;
-        self.bounce_patchbay.ms_width = self.patchbay.ms_width;
-        self.bounce_patchbay.routing_mode = self.patchbay.routing_mode;
-        self.bounce_patchbay.wdw_mode = self.patchbay.wdw_mode;
-        self.bounce_patchbay.wdw_enabled = self.patchbay.wdw_enabled;
-        self.bounce_patchbay
-            .reconfigure_sample_rate(bzoh.f_s_vm, bzoh.is_bounce_4x);
-        self.bounce_patchbay.reset();
-
         let n = left_in
             .len()
             .min(right_in.len())
             .min(left_out.len())
             .min(right_out.len());
-        let pdc = OFFLINE_BOUNCE_PDC_SAMPLES;
-        let mut sink_l = [0.0_f32; OFFLINE_BOUNCE_PDC_SAMPLES];
-        let mut sink_r = [0.0_f32; OFFLINE_BOUNCE_PDC_SAMPLES];
-        let zeros = [0.0_f32; OFFLINE_BOUNCE_PDC_SAMPLES];
+        let pdc = self
+            .bounce_vm
+            .get_latency_samples()
+            .min(MAX_BOUNCE_PDC_SCRATCH);
+        let mut sink_l = [0.0_f32; MAX_BOUNCE_PDC_SCRATCH];
+        let mut sink_r = [0.0_f32; MAX_BOUNCE_PDC_SCRATCH];
+        let zeros = [0.0_f32; MAX_BOUNCE_PDC_SCRATCH];
 
         let mut bounce_preview_guard = self.preview_guard.clone();
         if self.preview_mode {
@@ -93,7 +93,7 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
             bypassed: self.bypassed,
             trails_enabled: self.trails_enabled,
             single_input: self.single_input,
-            stereo_width: self.bounce_patchbay.ms_width,
+            stereo_width: self.patchbay.ms_width,
             mix_dry_gain: self.mix_dry_gain,
             mix_wet_gain: self.mix_wet_gain,
             wet_polarity_inverted: self.json_wet_polarity_inverted(),
@@ -107,7 +107,16 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
             last_block_max_drive: &mut dummy_drive,
         };
 
-        if n <= pdc {
+        if pdc == 0 {
+            process_stereo_vm_block(
+                &mut self.bounce_vm,
+                &left_in[..n],
+                &right_in[..n],
+                &mut left_out[..n],
+                &mut right_out[..n],
+                &mut params,
+            );
+        } else if n <= pdc {
             process_stereo_vm_block(
                 &mut self.bounce_vm,
                 &left_in[..n],
@@ -140,8 +149,8 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
                 &mut self.bounce_vm,
                 &left_in[..pdc],
                 &right_in[..pdc],
-                &mut sink_l,
-                &mut sink_r,
+                &mut sink_l[..pdc],
+                &mut sink_r[..pdc],
                 &mut params,
             );
             let body_len = n - pdc;
@@ -155,8 +164,8 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
             );
             process_stereo_vm_block(
                 &mut self.bounce_vm,
-                &zeros,
-                &zeros,
+                &zeros[..pdc],
+                &zeros[..pdc],
                 &mut left_out[body_len..n],
                 &mut right_out[body_len..n],
                 &mut params,
@@ -190,11 +199,14 @@ mod tests {
         ref_engine.process_block(&in_l, &in_r, &mut ref_l1, &mut ref_r1);
 
         let tick_before = engine.vm.slab().lite.sample_tick;
-        let (mut b_l, mut b_r) = ([0.0_f32; 32], [0.0_f32; 32]);
-        engine.render_offline_bounce(&in_l, &in_r, &mut b_l, &mut b_r);
+        let (mut b_l, mut b_r) = ([0.0_f32; 64], [0.0_f32; 64]);
+        let in_l64 = [0.2_f32; 64];
+        let in_r64 = [-0.15_f32; 64];
+        engine.render_offline_bounce(&in_l64, &in_r64, &mut b_l, &mut b_r);
         assert_eq!(engine.vm.slab().lite.sample_tick, tick_before);
         assert!(!engine.offline_bounce);
-        assert!(!engine.zoh().is_bounce_4x);
+        assert_eq!(engine.zoh().render_mode, dnam_vm::RenderMode::Live);
+        assert_eq!(engine.latency_samples(), 7);
         assert!(b_l.iter().all(|v| v.is_finite()) && b_r.iter().all(|v| v.is_finite()));
 
         let (mut out_l2, mut out_r2) = ([0.0_f32; 32], [0.0_f32; 32]);
@@ -207,11 +219,11 @@ mod tests {
         }
 
         engine.set_offline_bounce(true);
-        assert!(engine.zoh().is_bounce_4x);
-        assert_eq!(engine.latency_samples(), OFFLINE_BOUNCE_PDC_SAMPLES);
+        assert_eq!(engine.zoh().render_mode, dnam_vm::RenderMode::Master);
+        assert_eq!(engine.latency_samples(), 37);
         engine.set_offline_bounce(false);
-        assert!(!engine.zoh().is_bounce_4x);
-        assert_eq!(engine.latency_samples(), 0);
+        assert_eq!(engine.zoh().render_mode, dnam_vm::RenderMode::Live);
+        assert_eq!(engine.latency_samples(), 7);
     }
 
     #[test]
@@ -247,6 +259,205 @@ mod tests {
             assert!((r_tf[i] + r_ff[i]).abs() < 1.0e-5);
             assert!((r_ft[i] + r_ff[i]).abs() < 1.0e-5);
             assert!((r_tt[i] + r_ff[i]).abs() < 1.0e-5);
+        }
+    }
+
+    #[test]
+    fn test_render_offline_bounce_384k_pdc_zero_and_192k_master_mode() {
+        use crate::host::DnamHostHandle;
+        use crate::test_support::build_spatial_test_dnam_container_with_dnbn_polarity;
+
+        let mut header = DnamJsonHeader::default_reference();
+        let container =
+            build_spatial_test_dnam_container_with_dnbn_polarity(&mut header, Tier::Lite, false);
+
+        for (sr_hz, expected_live_pdc, expected_master_pdc) in [
+            (192_000_u32, 7_usize, 31_usize),
+            (384_000_u32, 0_usize, 0_usize),
+        ] {
+            let mut eng =
+                DnamEngine::<ScalarBackend>::from_bytes(&container, Tier::Lite, sr_hz).unwrap();
+            let mut master_ref =
+                DnamEngine::<ScalarBackend>::from_bytes(&container, Tier::Lite, sr_hz).unwrap();
+            assert_eq!(eng.latency_samples(), expected_live_pdc);
+            master_ref.set_offline_bounce(true);
+            assert_eq!(master_ref.latency_samples(), expected_master_pdc);
+            assert_eq!(master_ref.zoh().render_mode, dnam_vm::RenderMode::Master);
+
+            let in_l: alloc::vec::Vec<f32> = (0..128)
+                .map(|i| {
+                    0.4 * (2.0 * core::f32::consts::PI * 1_000.0 * (i as f32) / (sr_hz as f32))
+                        .sin()
+                })
+                .collect();
+            let in_r: alloc::vec::Vec<f32> = (0..128)
+                .map(|i| {
+                    -0.3 * (2.0 * core::f32::consts::PI * 1_000.0 * (i as f32) / (sr_hz as f32))
+                        .cos()
+                })
+                .collect();
+            let (mut b_l, mut b_r) = (alloc::vec![0.0_f32; 128], alloc::vec![0.0_f32; 128]);
+            let (mut r_l, mut r_r) = (alloc::vec![0.0_f32; 128], alloc::vec![0.0_f32; 128]);
+            eng.render_offline_bounce(&in_l, &in_r, &mut b_l, &mut b_r);
+            master_ref.process_block(&in_l, &in_r, &mut r_l, &mut r_r);
+            assert!(b_l.iter().any(|&v| v.abs() > 1.0e-5));
+            let pdc = expected_master_pdc;
+            for i in 0..(128 - pdc) {
+                assert_eq!(b_l[i].to_bits(), r_l[i + pdc].to_bits());
+                assert_eq!(b_r[i].to_bits(), r_r[i + pdc].to_bits());
+            }
+            assert_eq!(eng.latency_samples(), expected_live_pdc);
+        }
+
+        let host_384k = DnamHostHandle::from_bytes_owned(&container, Tier::Lite, 384_000).unwrap();
+        assert_eq!(host_384k.latency_samples(), 0);
+        let in_l = [0.25_f32; 64];
+        let in_r = [-0.15_f32; 64];
+        let (mut hl, mut hr) = ([0.0_f32; 64], [0.0_f32; 64]);
+        host_384k.render_offline_bounce(&in_l, &in_r, &mut hl, &mut hr);
+        assert!(hl.iter().any(|&v| v.abs() > 1.0e-5) && hr.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn test_render_offline_bounce_first_call_tier_downgrade_zero_ulp_vs_master_vm() {
+        use crate::container::build_dnam_container_from_dnam_bin;
+        use crate::extract_dnam_bin;
+        use dnam_kernels::f32_to_fp16;
+        use dnam_vm::SonaVm;
+        use dnam_vm::bin::{
+            Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, DNBN_FLAG_STEREO_OUT,
+            DnamBinBuildInput, DnamBinView, encode_dnam_bin,
+        };
+        use zerocopy::FromZeros;
+        use zerocopy::byteorder::little_endian::{F32, U16};
+
+        let mut hdr = DnamJsonHeader::default_reference();
+        hdr.io_config.tail_time_ms = 120.0;
+        hdr.io_config.capabilities.default_blend = 1.0;
+        hdr.io_config.leveling.auto_unity_enabled = false;
+        hdr.linear_readout.ro_pole_48k = 0.99;
+
+        let mut a0 = DnamBinBuildInput::default_arena0_lite();
+        a0.crossbar.cell_desc.tier_flags = U16::new(0x000F);
+        a0.core_quads[0].in_mid_weight_fp16 =
+            [0.6, 0.3, 0.0, 0.0].map(|v| U16::new(f32_to_fp16(v)));
+        a0.core_quads[0].in_side_weight_fp16 =
+            [0.25, -0.15, 0.0, 0.0].map(|v| U16::new(f32_to_fp16(v)));
+        a0.core_quads[0].svf_g = [0.28; 4].map(F32::new);
+        a0.core_quads[0].svf_k_fp16 = [U16::new(f32_to_fp16(0.707)); 4];
+        a0.core_quads[0].adaa_drive_fp16 = [U16::new(f32_to_fp16(1.2)); 4];
+        a0.core_quads[0].c_lp_fp16 = [U16::new(f32_to_fp16(0.4)); 4];
+        a0.core_quads[0].c_u_fp16 = [U16::new(f32_to_fp16(0.8)); 4];
+        a0.core_quads[0].lru_alpha_rel = [0.2; 4].map(F32::new);
+        a0.core_quads[0].lru_alpha_atk = [0.9; 4].map(F32::new);
+        a0.core_quads[0].lru_kappa_fp16 = [U16::new(f32_to_fp16(0.25)); 4];
+        a0.conv_fir_lite.fir_l[0] = F32::new(0.75);
+        a0.conv_fir_lite.fir_r[0] = F32::new(0.65);
+        a0.linear_readout_lite.direct_s2_u_gain = [F32::new(0.8), F32::new(0.7)];
+        a0.linear_readout_lite.w_ro_fp16[0] = U16::new(f32_to_fp16(0.4));
+        a0.linear_readout_lite.w_ro_fp16[1] = U16::new(f32_to_fp16(0.3));
+        a0.transport_lite.delay_samples = [42.5, 48.0, 56.0, 64.0].map(F32::new);
+        a0.transport_lite.g_loop = F32::new(0.55);
+        a0.transport_lite.input_gains_fp16 =
+            [0.5, 0.35, -0.25, 0.3].map(|v| U16::new(f32_to_fp16(v)));
+        a0.transport_lite.wet_tap_l_fp16 =
+            [0.4, -0.25, 0.3, 0.15].map(|v| U16::new(f32_to_fp16(v)));
+        a0.transport_lite.wet_tap_r_fp16 =
+            [-0.25, 0.45, 0.15, 0.3].map(|v| U16::new(f32_to_fp16(v)));
+        a0.control_bus_lite.tank_dry_mix_fp16 = U16::new(f32_to_fp16(0.75));
+
+        let mut a1 = Arena1FullDeltaWire::new_zeroed();
+        a1.core_quads[0].svf_g = [0.22; 4].map(F32::new);
+        let mut a2 = Arena2ProDeltaWire::new_zeroed();
+        a2.core_quads[0].svf_g = [0.31; 4].map(F32::new);
+        let mut a3 = Arena3UltraDeltaWire::new_zeroed();
+        a3.core_quads[0].svf_g = [0.19; 4].map(F32::new);
+
+        let dbin = encode_dnam_bin(&DnamBinBuildInput {
+            reference_sample_rate_hz: 48_000,
+            header_flags: DNBN_FLAG_STEREO_OUT,
+            ext_ring_pow2_frames: 0,
+            ext_ring_lines: 0,
+            ext_ring_format: 0,
+            declared_max_delay_48k: 128,
+            dc_blocker_pole_5hz: hdr.transport.dc_blocker_pole,
+            tail_time_ms: hdr.io_config.tail_time_ms,
+            ro_pole_48k: hdr.linear_readout.ro_pole_48k,
+            switch_xfade_samples: hdr.transport.switch_xfade_samples,
+            content_hash_prefix: [0; 8],
+            controls: &[],
+            cp1_overflow: &[],
+            tsyn: &[],
+            cext: None,
+            arena0: &a0,
+            arena1: Some(&a1),
+            arena2: Some(&a2),
+            arena3: Some(&a3),
+        })
+        .unwrap();
+        let dnam_bytes = build_dnam_container_from_dnam_bin(&mut hdr, &dbin).unwrap();
+        let bin_view = DnamBinView::parse(extract_dnam_bin(&dnam_bytes).unwrap()).unwrap();
+
+        for (sr_hz, expected_pdc) in [(44_100_u32, 37_usize), (384_000_u32, 0_usize)] {
+            let mut eng =
+                DnamEngine::<ScalarBackend>::from_bytes(&dnam_bytes, Tier::Lite, sr_hz).unwrap();
+            assert_eq!(eng.max_available_tier(), Tier::Ultra);
+            eng.set_maximize_tier_on_bounce(false);
+
+            let n = 128_usize;
+            let in_l: alloc::vec::Vec<f32> = (0..n)
+                .map(|i| {
+                    0.45 * (2.0 * core::f32::consts::PI * 1_000.0 * (i as f32) / (sr_hz as f32))
+                        .sin()
+                })
+                .collect();
+            let in_r: alloc::vec::Vec<f32> = (0..n)
+                .map(|i| {
+                    -0.35
+                        * (2.0 * core::f32::consts::PI * 1_000.0 * (i as f32) / (sr_hz as f32))
+                            .cos()
+                })
+                .collect();
+            let (mut b_l, mut b_r) = (alloc::vec![0.0_f32; n], alloc::vec![0.0_f32; n]);
+            eng.render_offline_bounce(&in_l, &in_r, &mut b_l, &mut b_r);
+            assert!(b_l[..48].iter().any(|&v| v.abs() > 1.0e-4));
+
+            let mut ref_vm =
+                SonaVm::<ScalarBackend>::from_view_owned(&bin_view, Tier::Lite, sr_hz as f32, true)
+                    .unwrap();
+            let pdc = ref_vm.get_latency_samples();
+            assert_eq!(pdc, expected_pdc);
+            let mut pad_in_l = in_l.clone();
+            let mut pad_in_r = in_r.clone();
+            pad_in_l.resize(n + pdc, 0.0);
+            pad_in_r.resize(n + pdc, 0.0);
+            let (mut vm_l, mut vm_r) =
+                (alloc::vec![0.0_f32; n + pdc], alloc::vec![0.0_f32; n + pdc]);
+            ref_vm
+                .process_block(&pad_in_l, &pad_in_r, &mut vm_l, &mut vm_r)
+                .unwrap();
+
+            let mut max_diff = 0.0_f32;
+            for i in 0..n {
+                max_diff = max_diff
+                    .max((b_l[i] - vm_l[i + pdc]).abs())
+                    .max((b_r[i] - vm_r[i + pdc]).abs());
+                assert_eq!(
+                    b_l[i].to_bits(),
+                    vm_l[i + pdc].to_bits(),
+                    "sr={sr_hz} sample {i} L mismatch: bounce={} vm={}",
+                    b_l[i],
+                    vm_l[i + pdc]
+                );
+                assert_eq!(
+                    b_r[i].to_bits(),
+                    vm_r[i + pdc].to_bits(),
+                    "sr={sr_hz} sample {i} R mismatch: bounce={} vm={}",
+                    b_r[i],
+                    vm_r[i + pdc]
+                );
+            }
+            assert_eq!(max_diff, 0.0);
         }
     }
 }

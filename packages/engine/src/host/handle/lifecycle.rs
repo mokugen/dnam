@@ -198,7 +198,7 @@ impl DnamHostHandle {
         prod.publish_shadow_telemetry(&self.audio_telemetry_reader);
     }
 
-    /// Returns the current Plugin Delay Compensation (`PDC`) latency in host samples (`0` or `12`) wait-free.
+    /// Returns the current Plugin Delay Compensation (`PDC`) latency in host samples wait-free.
     #[inline]
     pub fn latency_samples(&self) -> usize {
         self.telemetry_record().latency_samples
@@ -271,7 +271,6 @@ impl DnamHostHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::OFFLINE_BOUNCE_PDC_SAMPLES;
     use crate::schema::DnamJsonHeader;
     use crate::test_support::build_test_dnam_container;
     use alloc::vec::Vec;
@@ -329,7 +328,7 @@ mod tests {
         host.set_maximize_tier_on_bounce(false);
         assert!(host.offline_bounce());
         assert!(!host.maximize_tier_on_bounce());
-        assert_eq!(host.latency_samples(), OFFLINE_BOUNCE_PDC_SAMPLES);
+        assert_eq!(host.latency_samples(), 37);
 
         host.set_sample_rate(96_000).unwrap();
         assert_eq!(host.sample_rate_hz(), 96_000);
@@ -385,7 +384,7 @@ mod tests {
             prop_assert_eq!(host.maximize_tier_on_bounce(), max_on_bounce);
             prop_assert_eq!(
                 host.latency_samples(),
-                if bounce { OFFLINE_BOUNCE_PDC_SAMPLES } else { 0 }
+                if bounce { 37 } else { 7 }
             );
         }
     }

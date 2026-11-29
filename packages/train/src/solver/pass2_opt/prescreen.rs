@@ -705,7 +705,14 @@ mod tests {
         assert_eq!(distinct.len(), 4, "top-k candidates must be distinct seeds");
         assert!(cands.windows(2).all(|w| w[0].loss <= w[1].loss + 1.0e-12));
 
-        // Exact Pass-1 FIR model must win/retain low loss cleanly.
+        // Exact Pass-1 FIR model must win/retain low loss cleanly (taper end to avoid OS pad step).
+        let mut fir_in_l = in_l.clone();
+        let mut fir_in_r = in_r.clone();
+        for k in 0..16 {
+            let w = 0.5 * (1.0 + (core::f64::consts::PI * ((k + 1) as f64) / 16.0).cos());
+            fir_in_l[n - 16 + k] *= w;
+            fir_in_r[n - 16 + k] *= w;
+        }
         let mut fir_model = SonaModelF64::new(48_000.0);
         fir_model.direct_s2_u_gain = [0.0; 2];
         fir_model.active_fir_taps = 2;
@@ -715,17 +722,17 @@ mod tests {
         let mut fir_tgt_l = vec![0.0_f64; n];
         let mut fir_tgt_r = vec![0.0_f64; n];
         for t in 0..n {
-            let xl_p = if t > 0 { in_l[t - 1] } else { 0.0 };
-            let xr_p = if t > 0 { in_r[t - 1] } else { 0.0 };
-            fir_tgt_l[t] = 0.6 * in_l[t] - 0.25 * xl_p;
-            fir_tgt_r[t] = 0.5 * in_r[t] + 0.2 * xr_p;
+            let xl_p = if t > 0 { fir_in_l[t - 1] } else { 0.0 };
+            let xr_p = if t > 0 { fir_in_r[t - 1] } else { 0.0 };
+            fir_tgt_l[t] = 0.6 * fir_in_l[t] - 0.25 * xl_p;
+            fir_tgt_r[t] = 0.5 * fir_in_r[t] + 0.2 * xr_p;
         }
         let fir_cands = prescreen_top_k_diverse(
             &runner,
             &fir_model,
             StereoTrainingPairs {
-                in_l: &in_l,
-                in_r: &in_r,
+                in_l: &fir_in_l,
+                in_r: &fir_in_r,
                 target_l: &fir_tgt_l,
                 target_r: &fir_tgt_r,
             },

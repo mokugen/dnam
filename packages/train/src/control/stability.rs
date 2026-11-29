@@ -13,9 +13,9 @@ pub use rail_and_arena::{
 };
 
 use dnam_kernels::{
-    MAX_LOOP_GAIN_F32, MAX_PARALRU_DUHEM_GAMMA_F32, MAX_PARALRU_R_F32, MIN_SAG_GAIN, MIN_TPT_G,
-    OP_N_PRE_MAX_BETA_Q, OP_N_PRE_MAX_ZOH_HOLD_DEPTH, OP_N_PRE_MIN_RHO_EFF, TANK_MAX_G_LIN_F32,
-    TANK_MAX_SIGMA_SAT_F32, TANK_MAX_V_CEIL_F32,
+    CORE_OS_MASTER_4X_LATENCY_1X, MAX_LOOP_GAIN_F32, MAX_PARALRU_DUHEM_GAMMA_F32,
+    MAX_PARALRU_R_F32, MIN_SAG_GAIN, MIN_TPT_G, OP_N_PRE_MAX_BETA_Q, OP_N_PRE_MAX_ZOH_HOLD_DEPTH,
+    OP_N_PRE_MIN_RHO_EFF, TANK_MAX_G_LIN_F32, TANK_MAX_SIGMA_SAT_F32, TANK_MAX_V_CEIL_F32,
 };
 use dnam_vm::control::STAGE_TARGET_SLOTS;
 
@@ -26,6 +26,11 @@ const _: () = assert!(MAX_RO_POLE_48K_F32.to_bits() == 0x3F7F_FFAC);
 pub const MAX_RO_POLE_48K_F64: f64 = MAX_RO_POLE_48K_F32 as f64;
 /// Minimum causal delay in samples inside top-of-frame crossbar blocks (`ref[dsp.op-t.ring.declaration]`).
 pub const MIN_DELAY_CROSSBAR_SAMP: f64 = 5.0;
+/// Minimum `SONA v4.0` `Op-T` base delay when `opt_to_lr` crossbar feedback is active so
+/// `Master 4x` PDC (`37` samples) leaves `tau_cb >= 5.0` (`5.0 + 37.0 = 42.0`).
+pub const MIN_DELAY_CROSSBAR_V4_SAMP: f64 =
+    MIN_DELAY_CROSSBAR_SAMP + (CORE_OS_MASTER_4X_LATENCY_1X as f64);
+const _: () = assert!(MIN_DELAY_CROSSBAR_V4_SAMP == 42.0);
 /// Minimum causal delay in samples for standalone `Op-T` blocks.
 pub const MIN_DELAY_STANDALONE_SAMP: f64 = 4.0;
 /// Maximum `PolyADAA1` octave shift in `[-1.5, +1.5]`.

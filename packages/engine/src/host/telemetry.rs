@@ -9,8 +9,8 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering, fence};
 
-use dnam_vm::ZohRateContext;
 use dnam_vm::math::BackendKind;
+use dnam_vm::{CoreOversampler, RenderMode, ZohRateContext};
 
 use crate::dynamic::DynamicDnamEngine;
 use crate::types::{DnamTelemetrySnapshot, TELEMETRY_CONTROL_SLOTS, Tier};
@@ -23,8 +23,7 @@ const MAX_SEQLOCK_READ_RETRIES: usize = 64;
 
 const FLAG_MAXIMIZE_TIER_ON_BOUNCE: u8 = 1 << 0;
 const FLAG_TRAILS_ENABLED: u8 = 1 << 1;
-const FLAG_ZOH_OS2X: u8 = 1 << 2;
-const FLAG_ZOH_BOUNCE_4X: u8 = 1 << 3;
+const FLAG_ZOH_RENDER_MASTER: u8 = 1 << 2;
 
 #[inline]
 const fn backend_to_u8(kind: BackendKind) -> u8 {
@@ -185,11 +184,8 @@ impl RawTelemetryRecord {
         if self.trails_enabled {
             flags |= FLAG_TRAILS_ENABLED;
         }
-        if self.zoh.os2x_active {
-            flags |= FLAG_ZOH_OS2X;
-        }
-        if self.zoh.is_bounce_4x {
-            flags |= FLAG_ZOH_BOUNCE_4X;
+        if matches!(self.zoh.render_mode, RenderMode::Master) {
+            flags |= FLAG_ZOH_RENDER_MASTER;
         }
         let meta_hi = (self.num_controls as u32)
             | ((backend_to_u8(self.backend_kind) as u32) << 8)
@@ -251,9 +247,15 @@ impl RawTelemetryRecord {
         let requested_tier = Tier::from_u8(((meta_hi >> 16) & 0xFF) as u8);
         let flags = ((meta_hi >> 24) & 0xFF) as u8;
 
-        let os2x_active = (flags & FLAG_ZOH_OS2X) != 0;
-        let is_bounce_4x = (flags & FLAG_ZOH_BOUNCE_4X) != 0;
-        let f_s_core = if os2x_active { 2.0 * f_s_vm } else { f_s_vm };
+        let render_mode = if (flags & FLAG_ZOH_RENDER_MASTER) != 0 {
+            RenderMode::Master
+        } else {
+            RenderMode::Live
+        };
+        let (m_core, os_latency_samples) =
+            CoreOversampler::resolve_m_core_and_pdc(render_mode, f_s_vm);
+        let f_s_core = (m_core as f64) * f_s_vm;
+        let inv_k_ctrl_f32 = dnam_vm::math::rcp_nr6_f64(k_ctrl_u32 as f64) as f32;
 
         Self {
             snapshot: DnamTelemetrySnapshot {
@@ -286,13 +288,15 @@ impl RawTelemetryRecord {
             zoh: ZohRateContext {
                 reference_rate_hz,
                 host_rate_hz,
+                render_mode,
                 f_s_vm,
                 rho_vm,
-                os2x_active,
+                m_core,
+                os_latency_samples,
                 f_s_core,
                 rho_core,
                 k_ctrl: k_ctrl_u32 as usize,
-                is_bounce_4x,
+                inv_k_ctrl_f32,
             },
             stereo_width,
             current_bpm: tempo_bpm,
@@ -458,7 +462,7 @@ mod tests {
                 verification_status: 2,
                 active_clamp_mask: 0x05A5,
                 control_decimation_host: 16,
-                latency_samples: 12,
+                latency_samples: 37,
                 sample_rate_hz: 96_000,
                 saturation_flags: 7,
                 mix_dry_gain: 0.25,
@@ -477,10 +481,10 @@ mod tests {
                     15.0, 16.0,
                 ],
             },
-            zoh: ZohRateContext::compute(48_000.0, 96_000.0, Tier::Pro, false, true).unwrap(),
+            zoh: ZohRateContext::compute(48_000.0, 96_000.0, RenderMode::Master).unwrap(),
             stereo_width: 1.25,
             current_bpm: 128.5,
-            latency_samples: 12,
+            latency_samples: 37,
             num_controls: 6,
             backend_kind: BackendKind::Neon,
             sample_rate_hz: 96_000,
@@ -588,12 +592,12 @@ mod tests {
             // verify[arch.telemetry.seqlock-publication]
             let mut rec = sample_record();
             let offline_bounce = (flags_bits & 1) != 0;
-            let os2x_active = (flags_bits & 8) != 0;
-            let host_sr_hz = if offline_bounce {
-                sample_rate_hz.min(96_000)
+            let render_mode = if offline_bounce {
+                RenderMode::Master
             } else {
-                sample_rate_hz
+                RenderMode::Live
             };
+            let host_sr_hz = sample_rate_hz;
             rec.snapshot.active_tier = active_tier;
             rec.snapshot.max_available_tier = max_avail_tier;
             rec.snapshot.max_supported_tier = max_sup_tier;
@@ -612,14 +616,7 @@ mod tests {
             rec.snapshot.max_pole_radius = max_pole_radius;
             rec.snapshot.max_effective_loop_gain = max_effective_loop_gain;
             rec.snapshot.tail_time_ms = tail_time_ms;
-            rec.zoh = ZohRateContext::compute(
-                48_000.0,
-                host_sr_hz as f32,
-                Tier::from_u8(active_tier),
-                os2x_active,
-                offline_bounce,
-            )
-            .unwrap();
+            rec.zoh = ZohRateContext::compute(48_000.0, host_sr_hz as f32, render_mode).unwrap();
             rec.stereo_width = stereo_width;
             rec.current_bpm = current_bpm;
             rec.latency_samples = latency_samples as usize;

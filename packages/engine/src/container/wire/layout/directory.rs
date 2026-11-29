@@ -6,7 +6,7 @@ use zerocopy::{FromBytes, IntoBytes};
 
 use super::super::structs::{
     DCRC_MAGIC, DCRC_RECORD_SIZE, DMU1_HEADER_SIZE, DMUE_FOOTER_SIZE, DcrcAuthRecordWire,
-    DmueFooterWire, DnamDirectoryWire, V3_HEADER_OFFSET, V3_PREAMBLE_SIZE,
+    DmueFooterWire, DnamDirectoryWire, V4_HEADER_OFFSET, V4_PREAMBLE_SIZE,
 };
 use super::{DEFAULT_MAX_MUTABLE_CAPACITY, align64_u64};
 use crate::schema::DnamError;
@@ -159,14 +159,14 @@ fn check_zero_pad(data: &[u8], start: u64, end: u64) -> Result<(), ContainerWire
 
 /// Validates a 128-byte [`DnamDirectoryWire`], region monotonicity, optional `dbin_prefix`, zero
 /// alignment padding, tier bounds, and trailing `DMUE` footer without heap allocation.
-pub(crate) fn validate_v3_directory_extents_rt(
+pub(crate) fn validate_v4_directory_extents_rt(
     data: &[u8],
     maximum: u8,
 ) -> Result<ValidatedDirectoryExtents, ContainerWireError> {
-    if data.len() < V3_HEADER_OFFSET {
+    if data.len() < V4_HEADER_OFFSET {
         return Err(ContainerWireError::SchemaStatic("short structure"));
     }
-    let dir = DnamDirectoryWire::ref_from_bytes(&data[V3_PREAMBLE_SIZE..V3_HEADER_OFFSET])
+    let dir = DnamDirectoryWire::ref_from_bytes(&data[V4_PREAMBLE_SIZE..V4_HEADER_OFFSET])
         .map_err(|_| ContainerWireError::SchemaStatic("invalid directory"))?;
     let header_offset = dir.immutable_header_offset.get();
     let header_length = dir.immutable_header_length.get();
@@ -180,7 +180,7 @@ pub(crate) fn validate_v3_directory_extents_rt(
     let ends_u64 = dir.original_tier_ends.map(U64::get);
 
     if dir.reserved_tail.iter().any(|&b| b != 0)
-        || header_offset != (V3_HEADER_OFFSET as u64)
+        || header_offset != (V4_HEADER_OFFSET as u64)
         || header_length == 0
         || auth_length == 0
     {
@@ -266,7 +266,7 @@ pub(crate) fn validate_v3_directory_extents_rt(
         }
     }
 
-    if data.len() < V3_HEADER_OFFSET + DMUE_FOOTER_SIZE {
+    if data.len() < V4_HEADER_OFFSET + DMUE_FOOTER_SIZE {
         return Err(ContainerWireError::SchemaStatic("invalid mutable trailer"));
     }
     let footer = DmueFooterWire::ref_from_bytes(&data[data.len() - DMUE_FOOTER_SIZE..])

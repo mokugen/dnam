@@ -466,7 +466,8 @@ fn solve_joint_kautz_candidates(
         survivors.push((
             KautzPairF64 {
                 r_low: r_eff,
-                dr: 0.0,
+                onset_delay_samp: 16,
+                c_cross: 0.0,
                 theta: th_eff,
                 b_gamma,
                 c_re_l: cl_re,

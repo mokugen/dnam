@@ -73,8 +73,6 @@ pub struct GraRampTickInput {
     pub is_dirty: bool,
     /// Whether internal LFO/envelope modulators are active.
     pub has_internal_modulators: bool,
-    /// Whether live OU analog drift is active.
-    pub is_analog_drift_active: bool,
 }
 
 impl Default for GraRampTickInput {
@@ -84,7 +82,6 @@ impl Default for GraRampTickInput {
             lfo_rate_target: 0.0,
             is_dirty: false,
             has_internal_modulators: false,
-            is_analog_drift_active: false,
         }
     }
 }
@@ -139,10 +136,7 @@ pub fn eval_micro_ramp_trajectory(
     let mut ramp_chunks_remaining = 0_usize;
 
     for tick in ticks {
-        let active = tick.is_dirty
-            || ramp_chunks_remaining > 0
-            || tick.has_internal_modulators
-            || tick.is_analog_drift_active;
+        let active = tick.is_dirty || ramp_chunks_remaining > 0 || tick.has_internal_modulators;
         if !active {
             idle_skipped_ticks += 1;
             traces.push(TickTrace {
@@ -338,21 +332,18 @@ mod tests {
                 lfo_rate_target: 1.4,
                 is_dirty: true,
                 has_internal_modulators: false,
-                is_analog_drift_active: false,
             },
             GraRampTickInput {
                 target: t1,
                 lfo_rate_target: 1.4,
                 is_dirty: false,
                 has_internal_modulators: false,
-                is_analog_drift_active: false,
             },
             GraRampTickInput {
                 target: t2,
                 lfo_rate_target: 0.3,
                 is_dirty: true,
                 has_internal_modulators: true,
-                is_analog_drift_active: false,
             },
         ];
 

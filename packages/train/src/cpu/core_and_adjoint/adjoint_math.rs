@@ -22,7 +22,7 @@ use phs_svf::{
 };
 use se_and_adaa::{GPreTerms, eval_g_pre_terms_f32, eval_se_and_adaa_frame_pullback};
 
-pub(super) use se_and_adaa::{needs_b_staging, stage_b_all_for_tile};
+pub(crate) use se_and_adaa::{needs_b_staging, stage_b_all_for_tile};
 
 use crate::gpu::abi::QUAD_PARAMS_VEC4_STRIDE;
 

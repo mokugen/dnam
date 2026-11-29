@@ -124,7 +124,7 @@ pub(super) fn sweep_ro_pole_48k_joint_stereo(
             continue;
         };
         if ro > 0.0 {
-            let fir0_off = 2 + 16 * 3;
+            let fir0_off = 2 + 40 * 3;
             let fir0_l = if fset.active_fir_taps > 0 {
                 wl.get(fir0_off).copied().unwrap_or(0.0)
             } else {

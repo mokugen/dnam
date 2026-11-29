@@ -159,21 +159,28 @@ impl OpTQuadReverseState {
         (d_vr_end, d_rwin_freeze, d_x_l, d_x_r)
     }
 
-    /// Backprops Top-of-Frame read `v_read` (end + crossbar feedback) through `R_odd`,
-    /// Schroeder allpass, `R_even`, Hermite-Hann diagonal window, and time-varying Catmull-Rom.
+    /// Backprops Top-of-Frame reads `d_v_reads = [d_v_read_end, d_cb_v_read]` through `R_odd`,
+    /// Schroeder allpass / stateless `SO(4)`, `R_even`, Hermite-Hann diagonal window, and
+    /// time-varying Catmull-Rom (with `d_os_tap` dual read support).
     pub(crate) fn reverse_top_of_frame_read(
         &mut self,
         fwd: &OpTQuadStepState,
         t: usize,
-        d_v_read_total: [f64; 4],
+        d_v_reads: [[f64; 4]; 2],
         d_r_win_freeze: [f64; 4],
     ) {
         let p = &fwd.p;
         let top = &fwd.frames[t].top;
-        let tf = t as f64;
-        let ramp_active = p.ramp_rate_hz.abs() > 1.0e-6;
+        let [d_vr_end, d_vr_cb] = d_v_reads;
+        let (d_vr_primary, stateless_cb) = if !p.need_dual && p.cb_tap_mask != 0 && p.has_any_ap {
+            (d_vr_end, true)
+        } else if !p.need_dual {
+            (core::array::from_fn(|k| d_vr_end[k] + d_vr_cb[k]), false)
+        } else {
+            (d_vr_end, false)
+        };
 
-        let g_y1_t = apply_so4_odd_transpose_f64(d_v_read_total, p.c_scat, p.s_scat);
+        let g_y1_t = apply_so4_odd_transpose_f64(d_vr_primary, p.c_scat, p.s_scat);
         let mut g_x1_t = [0.0_f64; 4];
         for k in 0..4 {
             let d_ap = p.ap_delays[k];
@@ -196,88 +203,142 @@ impl OpTQuadReverseState {
                 g_x1_t[k] = g_y1_t[k];
             }
         }
-        self.d_theta_scat += so4_theta_grad_f64(d_v_read_total, top.v_read, g_x1_t, top.x1);
-        let g_r_win_scat = apply_so4_even_transpose_f64(g_x1_t, p.c_scat, p.s_scat);
+        self.d_theta_scat += so4_theta_grad_f64(d_vr_primary, top.v_read, g_x1_t, top.x1);
+        let mut g_r_win_scat = apply_so4_even_transpose_f64(g_x1_t, p.c_scat, p.s_scat);
+
+        if stateless_cb {
+            let g_cb_x1 = apply_so4_odd_transpose_f64(d_vr_cb, p.c_scat, p.s_scat);
+            self.d_theta_scat += so4_theta_grad_f64(d_vr_cb, top.cb_v_read, g_cb_x1, top.cb_x1);
+            let g_cb_rwin = apply_so4_even_transpose_f64(g_cb_x1, p.c_scat, p.s_scat);
+            for k in 0..4 {
+                g_r_win_scat[k] += g_cb_rwin[k];
+            }
+        }
 
         for k in 0..4 {
             let d_rwin = d_r_win_freeze[k] + g_r_win_scat[k];
-            let d_win_w = d_rwin * top.r_raw[k];
-            let d_h_win = d_win_w * top.mu_win[k];
+            self.pullback_r_win_lane(fwd, t, k, d_rwin, false);
+        }
+
+        if p.need_dual {
+            let g_cb_x1 = apply_so4_odd_transpose_f64(d_vr_cb, p.c_scat, p.s_scat);
+            self.d_theta_scat += so4_theta_grad_f64(d_vr_cb, top.cb_v_read, g_cb_x1, top.cb_x1);
+            let g_cb_rwin = apply_so4_even_transpose_f64(g_cb_x1, p.c_scat, p.s_scat);
+            for k in 0..4 {
+                self.pullback_r_win_lane(fwd, t, k, g_cb_rwin[k], true);
+            }
+        }
+    }
+
+    fn pullback_r_win_lane(
+        &mut self,
+        fwd: &OpTQuadStepState,
+        t: usize,
+        k: usize,
+        d_rwin: f64,
+        is_cb_dual: bool,
+    ) {
+        if d_rwin == 0.0 {
+            return;
+        }
+        let p = &fwd.p;
+        let top = &fwd.frames[t].top;
+        let (r_raw, d_half_v, d_tau_vread, tau_open, dk, mu) = if is_cb_dual {
+            (
+                top.cb_r_raw[k],
+                top.cb_d_half_v[k],
+                top.cb_d_tau_vread[k],
+                top.cb_tau_open[k],
+                top.cb_d_int[k],
+                top.cb_mu_frac[k],
+            )
+        } else {
+            (
+                top.r_raw[k],
+                top.d_half_v[k],
+                top.d_tau_vread[k],
+                top.tau_open[k],
+                top.d_int[k],
+                top.mu_frac[k],
+            )
+        };
+        let tf = t as f64;
+        let ramp_active = p.ramp_rate_hz.abs() > 1.0e-6;
+
+        let d_win_w = d_rwin * r_raw;
+        let d_h_win = d_win_w * top.mu_win[k];
+        if p.ramp_rate_open {
+            self.grads.d_ramp_rate_hz +=
+                d_h_win * top.dh_du_tri[k] * top.du_dphi_tri[k] * (tf / p.sr);
+        }
+        let d_mu_win = d_win_w * (top.h_win[k] - 1.0);
+        let cg = top.click_guard_raw[k].clamp(0.0, 1.0);
+        let wd_dominates = p.window_depth >= cg;
+        let cg_dominates = cg > p.window_depth;
+        if wd_dominates && p.window_depth_open {
+            self.grads.d_window_depth += d_mu_win;
+        } else if cg_dominates
+            && ramp_active
+            && top.click_guard_raw[k] > 0.0
+            && top.click_guard_raw[k] < 1.0
+        {
+            let sgn = if p.span_tap[k] >= 0.0 { 1.0 } else { -1.0 };
+            let d_span_tap_cg = d_mu_win * 4.0 * sgn;
+            if p.span_open[k] {
+                self.grads.d_ramp_spans_samples[k] += d_span_tap_cg * p.scale * p.taper;
+            }
+            if p.mu_freeze_open {
+                self.grads.d_freeze_mix += -d_span_tap_cg * p.span_hyd[k];
+            }
+        }
+
+        let d_rraw = d_rwin * top.win_w[k];
+        self.d_half_alpha += d_rraw * d_half_v;
+        if tau_open {
+            let d_tau = d_rraw * d_tau_vread;
+            if p.d_open[k] {
+                self.grads.d_delay_samples[k] += d_tau * p.scale;
+            }
+            if p.lfo_d_open[k] {
+                self.grads.d_lfo_depths[k] += d_tau * p.scale * p.taper * top.s_lfo[k];
+            }
+            if p.lfo_rate_open {
+                self.grads.d_lfo_rate_hz +=
+                    d_tau * p.lfo_d_eff[k] * top.c_lfo[k] * TAU * (tf / p.sr);
+            }
+            if p.span_open[k] {
+                self.grads.d_ramp_spans_samples[k] +=
+                    d_tau * p.scale * p.taper * (top.phi_ramp[k] - 0.5);
+            }
             if p.ramp_rate_open {
-                self.grads.d_ramp_rate_hz +=
-                    d_h_win * top.dh_du_tri[k] * top.du_dphi_tri[k] * (tf / p.sr);
+                self.grads.d_ramp_rate_hz += d_tau * p.span_tap[k] * (tf / p.sr);
             }
-            let d_mu_win = d_win_w * (top.h_win[k] - 1.0);
-            let cg = top.click_guard_raw[k].clamp(0.0, 1.0);
-            let wd_dominates = p.window_depth >= cg;
-            let cg_dominates = cg > p.window_depth;
-            if wd_dominates && p.window_depth_open {
-                self.grads.d_window_depth += d_mu_win;
-            } else if cg_dominates
-                && ramp_active
-                && top.click_guard_raw[k] > 0.0
-                && top.click_guard_raw[k] < 1.0
-            {
-                let sgn = if p.span_tap[k] >= 0.0 { 1.0 } else { -1.0 };
-                let d_span_tap_cg = d_mu_win * 4.0 * sgn;
-                if p.span_open[k] {
-                    self.grads.d_ramp_spans_samples[k] += d_span_tap_cg * p.scale * p.taper;
-                }
-                if p.mu_freeze_open {
-                    self.grads.d_freeze_mix += -d_span_tap_cg * p.span_hyd[k];
-                }
+            if p.mu_freeze_open {
+                let lfo_un = p.lfo_d_eff[k] / p.taper.max(1.0e-12);
+                self.grads.d_freeze_mix +=
+                    -d_tau * (lfo_un * top.s_lfo[k] + p.span_hyd[k] * (top.phi_ramp[k] - 0.5));
             }
+        }
 
-            let d_rraw = d_rwin * top.win_w[k];
-            self.d_half_alpha += d_rraw * top.d_half_v[k];
-            if top.tau_open[k] {
-                let d_tau = d_rraw * top.d_tau_vread[k];
-                if p.d_open[k] {
-                    self.grads.d_delay_samples[k] += d_tau * p.scale;
-                }
-                if p.lfo_d_open[k] {
-                    self.grads.d_lfo_depths[k] += d_tau * p.scale * p.taper * top.s_lfo[k];
-                }
-                if p.lfo_rate_open {
-                    self.grads.d_lfo_rate_hz +=
-                        d_tau * p.lfo_d_eff[k] * top.c_lfo[k] * TAU * (tf / p.sr);
-                }
-                if p.span_open[k] {
-                    self.grads.d_ramp_spans_samples[k] +=
-                        d_tau * p.scale * p.taper * (top.phi_ramp[k] - 0.5);
-                }
-                if p.ramp_rate_open {
-                    self.grads.d_ramp_rate_hz += d_tau * p.span_tap[k] * (tf / p.sr);
-                }
-                if p.mu_freeze_open {
-                    let lfo_un = p.lfo_d_eff[k] / p.taper.max(1.0e-12);
-                    self.grads.d_freeze_mix +=
-                        -d_tau * (lfo_un * top.s_lfo[k] + p.span_hyd[k] * (top.phi_ramp[k] - 0.5));
-                }
-            }
-
-            let dk = top.d_int[k];
-            let mu = top.mu_frac[k];
-            let omt = 1.0 - mu;
-            let ac = p.half_alpha * mu * omt;
-            let w_taps = [
-                -ac * omt,
-                omt + ac * (2.0 * omt - mu),
-                mu + ac * (2.0 * mu - omt),
-                -ac * mu,
-            ];
-            if t + 1 >= dk && t + 1 - dk < self.adj_w.len() {
-                self.adj_w[t + 1 - dk][k] += d_rraw * w_taps[0];
-            }
-            if t >= dk {
-                self.adj_w[t - dk][k] += d_rraw * w_taps[1];
-            }
-            if t > dk {
-                self.adj_w[t - dk - 1][k] += d_rraw * w_taps[2];
-            }
-            if t >= dk + 2 {
-                self.adj_w[t - dk - 2][k] += d_rraw * w_taps[3];
-            }
+        let omt = 1.0 - mu;
+        let ac = p.half_alpha * mu * omt;
+        let w_taps = [
+            -ac * omt,
+            omt + ac * (2.0 * omt - mu),
+            mu + ac * (2.0 * mu - omt),
+            -ac * mu,
+        ];
+        if t + 1 >= dk && t + 1 - dk < self.adj_w.len() {
+            self.adj_w[t + 1 - dk][k] += d_rraw * w_taps[0];
+        }
+        if t >= dk {
+            self.adj_w[t - dk][k] += d_rraw * w_taps[1];
+        }
+        if t > dk {
+            self.adj_w[t - dk - 1][k] += d_rraw * w_taps[2];
+        }
+        if t >= dk + 2 {
+            self.adj_w[t - dk - 2][k] += d_rraw * w_taps[3];
         }
     }
 

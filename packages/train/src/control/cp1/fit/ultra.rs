@@ -1,6 +1,6 @@
 //! Ultra `W_ctrl_ultra` + Rank-8 FM delta fitting split from [`super`] (`< 900` LOC ceiling).
 
-use dnam_vm::bin::{Arena0ControlBusWire, Arena3ControlBusWire, CextDispatchWire};
+use dnam_vm::bin::{Arena0ControlBusWire, Arena3ControlBusWire};
 use dnam_vm::control::cp1::Cp1ContributorSlot;
 use dnam_vm::control::descriptor::ControlClampDescriptor;
 use zerocopy::byteorder::little_endian::F32;
@@ -12,7 +12,6 @@ use super::super::subspace::{
 };
 use super::Cp1FitConfig;
 
-const UINT_ULTRA_BLOCKS: usize = 3;
 const ULTRA_SUBSPACE_MIN_REL_ERR: f64 = 1.0e-2;
 const _: () = assert!(ULTRA_SUBSPACE_MIN_REL_ERR > 0.0 && ULTRA_SUBSPACE_MIN_REL_ERR < 0.25);
 
@@ -34,8 +33,6 @@ pub(super) struct UltraFitInputs<'a> {
 pub(super) struct UltraFitOutputs<'a> {
     pub slots: &'a mut [Cp1ContributorSlot],
     pub a3_cb: &'a mut Arena3ControlBusWire,
-    pub cext_wire: &'a mut CextDispatchWire,
-    pub need_cext: &'a mut bool,
 }
 
 pub(super) fn fit_ultra_dispatch_and_fm(inp: &UltraFitInputs<'_>, out: &mut UltraFitOutputs<'_>) {
@@ -50,17 +47,11 @@ pub(super) fn fit_ultra_dispatch_and_fm(inp: &UltraFitInputs<'_>, out: &mut Ultr
     let mut target_u_res = vec![vec![0.0_f64; ACTIVE_DISPATCH_SLOTS]; n_obs];
     let (mut tgt_sq, mut subspace_err_sq) = (0.0_f64, 0.0_f64);
     for i in 0..n_obs {
-        for r in 0..ACTIVE_DISPATCH_SLOTS {
+        for r in 0..16.min(ACTIVE_DISPATCH_SLOTS) {
             let mut base_pred = 0.0_f64;
             let mut sub_pred = 0.0_f64;
-            let col_start = if r < 16 { 0 } else { 4 };
-            for c in col_start..RANK_STATIC_LATENT {
-                let w = if r < 16 {
-                    inp.a0_cb.w_ctrl[r][c].get()
-                } else {
-                    out.cext_wire.w_ctrl_ext[r - 16][c].get()
-                };
-                let wf = f64::from(w);
+            for c in 0..RANK_STATIC_LATENT {
+                let wf = f64::from(inp.a0_cb.w_ctrl[r][c].get());
                 base_pred += inp.z_base_hat[i][c] * wf;
                 sub_pred += inp.z_base_target[i][c] * wf;
             }
@@ -77,7 +68,6 @@ pub(super) fn fit_ultra_dispatch_and_fm(inp: &UltraFitInputs<'_>, out: &mut Ultr
         && !has_active_fm
         && subspace_err_sq <= ULTRA_SUBSPACE_MIN_REL_ERR * tgt_sq.max(1.0e-18)
     {
-        out.cext_wire.w_ctrl_ultra_ext[15].fill(F32::new(0.0));
         return;
     }
 
@@ -97,7 +87,7 @@ pub(super) fn fit_ultra_dispatch_and_fm(inp: &UltraFitInputs<'_>, out: &mut Ultr
         }
     }
 
-    if let Some(fm_base) = inp.fm_pair_base {
+    if inp.fm_pair_base.is_some() {
         let mut z_u8_res = vec![vec![0.0_f64; 8]; n_obs];
         let mut z_base_res = vec![vec![0.0_f64; 8]; n_obs];
         let mut z_joint_target = Vec::with_capacity(n_obs);
@@ -124,49 +114,21 @@ pub(super) fn fit_ultra_dispatch_and_fm(inp: &UltraFitInputs<'_>, out: &mut Ultr
             inp.config.l2_reg,
             true,
         );
-        let mut fm_joint = Vec::with_capacity(n_obs);
-        for i in 0..n_obs {
-            let mut row = Vec::with_capacity(2 * RANK_BASE_FM);
-            row.extend_from_slice(&fm_base[i]);
-            row.extend_from_slice(&fm_ultra[i]);
-            fm_joint.push(row);
-        }
 
         let fm_reg = inp.config.l2_reg.max(1.0e-5);
         let u0_fit = solve_ols_ridge_uplo(&fm_ultra, &z_base_res, fm_reg);
-        let u12_fit = solve_ols_ridge_uplo(&fm_joint, &z_u8_res, fm_reg);
-        let _ = UINT_ULTRA_BLOCKS;
         for f in 0..RANK_BASE_FM {
             if let Some(r0) = u0_fit.get(f) {
-                for d in 0..8 {
-                    out.a3_cb.u_int_ultra[0][f][d] = F32::new(r0[d] as f32);
-                }
-            }
-            if let Some(r1) = u12_fit.get(f) {
-                for d in 0..8 {
-                    out.a3_cb.u_int_ultra[1][f][d] = F32::new(r1[d] as f32);
-                }
-            }
-            if let Some(r2) = u12_fit.get(RANK_BASE_FM + f) {
-                for d in 0..8 {
-                    out.a3_cb.u_int_ultra[2][f][d] = F32::new(r2[d] as f32);
+                for d in 0..4 {
+                    out.a3_cb.u_int_ultra[f][d] = F32::new(r0[d] as f32);
                 }
             }
         }
     }
 
-    out.cext_wire.w_ctrl_ultra_ext[15].fill(F32::new(0.0));
-    for (s_idx, row) in w_ultra_31.iter().enumerate() {
+    for (s_idx, row) in w_ultra_31.iter().take(16).enumerate() {
         for c in 0..RANK_ULTRA_LATENT {
-            let w = row[c] as f32;
-            if s_idx < 16 {
-                out.a3_cb.w_ctrl_ultra[s_idx][c] = F32::new(w);
-            } else {
-                if w.abs() > 1.0e-7 {
-                    *out.need_cext = true;
-                }
-                out.cext_wire.w_ctrl_ultra_ext[s_idx - 16][c] = F32::new(w);
-            }
+            out.a3_cb.w_ctrl_ultra[s_idx][c] = F32::new(row[c] as f32);
         }
     }
 }
@@ -211,8 +173,6 @@ mod tests {
         let zero_u = vec![vec![0.0; ACTIVE_DISPATCH_SLOTS]; 3];
         let mut slots = vec![Cp1ContributorSlot::default()];
         let mut a3_cb = Arena3ControlBusWire::new_zeroed();
-        let mut cext_wire = CextDispatchWire::new_zeroed();
-        let mut need_cext = false;
 
         fit_ultra_dispatch_and_fm(
             &UltraFitInputs {
@@ -232,8 +192,6 @@ mod tests {
             &mut UltraFitOutputs {
                 slots: &mut slots,
                 a3_cb: &mut a3_cb,
-                cext_wire: &mut cext_wire,
-                need_cext: &mut need_cext,
             },
         );
         assert!(
@@ -272,8 +230,6 @@ mod tests {
             &mut UltraFitOutputs {
                 slots: &mut slots,
                 a3_cb: &mut a3_cb,
-                cext_wire: &mut cext_wire,
-                need_cext: &mut need_cext,
             },
         );
         assert!(
@@ -306,8 +262,6 @@ mod tests {
             &mut UltraFitOutputs {
                 slots: &mut slots,
                 a3_cb: &mut a3_cb,
-                cext_wire: &mut cext_wire,
-                need_cext: &mut need_cext,
             },
         );
         assert!(
@@ -338,8 +292,6 @@ mod tests {
             &mut UltraFitOutputs {
                 slots: &mut slots,
                 a3_cb: &mut a3_cb_exp,
-                cext_wire: &mut cext_wire,
-                need_cext: &mut need_cext,
             },
         );
         assert!(
