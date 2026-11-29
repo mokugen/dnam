@@ -12,6 +12,7 @@ import { describe, expect, it } from "vitest";
 import {
   ADR_DIR,
   ADR_TOKEN_RE,
+  checkEngineScopeEntry,
   collectSourceRefTokens,
   collectSpecRules,
   collectTestVerifyTokens,
@@ -33,7 +34,6 @@ import {
   SPEC_RULE_DEF_RE,
   SPEC_VERIFY_TOKEN_RE,
   SPECS_DIR,
-  type SpecScopeRuleEntry,
   stripCode,
   stripFencedCodeBlocks,
   stripRustCommentsAndStrings,
@@ -551,33 +551,6 @@ function collectSpecLanguageLeaks(
   }
 }
 
-function checkEngineScopeEntry(
-  ruleId: string,
-  entry: SpecScopeRuleEntry,
-  actualVerifies: ReadonlyMap<string, Set<string>>,
-  errors: string[],
-): void {
-  if (entry.scope !== "engine" && entry.scope !== "out-of-scope") {
-    errors.push(`r[${ruleId}]: invalid scope '${entry.scope}'`);
-    return;
-  }
-  if (entry.scope === "out-of-scope") {
-    if (!(entry.reason ?? "").trim()) {
-      errors.push(`r[${ruleId}]: scope='out-of-scope' requires non-empty reason`);
-    }
-    const found = actualVerifies.get(ruleId);
-    if (found) {
-      errors.push(
-        `r[${ruleId}]: out-of-scope but verified in engine: ${Array.from(found).sort().join(", ")}`,
-      );
-    }
-    return;
-  }
-  if ((actualVerifies.get(ruleId)?.size ?? 0) === 0) {
-    errors.push(`r[${ruleId}]: scope='engine', but no verify[${ruleId}] in packages/engine`);
-  }
-}
-
 describe("DNAM Documentation Registry, Rules, ADRs & Traceability Guardrails", () => {
   it("test_three_layer_docs_directory_structure", () => {
     expect(fs.existsSync(path.join(DOCS_DIR, "index.md"))).toBe(true);
@@ -789,11 +762,15 @@ describe("DNAM Documentation Registry, Rules, ADRs & Traceability Guardrails", (
   });
 
   it("test_spec_rules_verified_in_tests", () => {
-    const specFirstPendingVerifyRules: ReadonlySet<string> = new Set([
-      "train.pipeline.offline-attention",
-      "train.pipeline.qualification-pyramid",
-      "train.capture.attention-and-qualification",
-    ]);
+    const specFirstPendingVerifyRules: ReadonlySet<string> = new Set(
+      [
+        "train.pipeline.offline-attention,train.pipeline.qualification-pyramid",
+        "train.capture.attention-and-qualification,qual.uatt.erblet-frame",
+        "qual.uatt.repeatability,qual.uatt.eight-domains,qual.advisory.non-blocking",
+        "qual.tiers.stratification,dsp.ctrl.lfo.quad-bank,dsp.tempo.polyrhythmic-lock",
+        "dsp.ctrl.dispatch.per-block-svf-and-slots,dsp.op-t.lfo.lane-binding",
+      ].flatMap((group) => group.split(",")),
+    );
     const rules = collectSpecRules();
     const verifiedIds = new Set(collectTestVerifyTokens().map(([ruleId]) => ruleId));
     for (const pendingId of specFirstPendingVerifyRules) {
@@ -839,11 +816,20 @@ describe("DNAM Documentation Registry, Rules, ADRs & Traceability Guardrails", (
       }
     }
 
+    const engineSpecFirstPendingVerifyRules = new Set(["qual.advisory.non-blocking"]);
+    for (const pid of engineSpecFirstPendingVerifyRules) {
+      expect(rulesMap.get(pid)?.scope, `pending engine rule ${pid}`).toBe("engine");
+    }
     const errors: string[] = [];
-    for (const [ruleId, entry] of Array.from(rulesMap.entries()).sort(([a], [b]) =>
-      a.localeCompare(b),
-    )) {
-      checkEngineScopeEntry(ruleId, entry, actualVerifies, errors);
+    const sorted = Array.from(rulesMap.entries()).sort(([a], [b]) => a.localeCompare(b));
+    for (const [ruleId, entry] of sorted) {
+      checkEngineScopeEntry(
+        ruleId,
+        entry,
+        actualVerifies,
+        engineSpecFirstPendingVerifyRules,
+        errors,
+      );
     }
     expect(errors).toEqual([]);
   });

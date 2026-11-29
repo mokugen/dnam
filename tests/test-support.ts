@@ -666,3 +666,40 @@ export function computeRustCfgTestLineMask(braceLines: readonly string[]): boole
   }
   return mask;
 }
+
+export function checkEngineScopeEntry(
+  ruleId: string,
+  entry: SpecScopeRuleEntry,
+  actualVerifies: ReadonlyMap<string, Set<string>>,
+  pendingEngineVerify: ReadonlySet<string>,
+  errors: string[],
+): void {
+  if (entry.scope !== "engine" && entry.scope !== "out-of-scope") {
+    errors.push(`r[${ruleId}]: invalid scope '${entry.scope}'`);
+    return;
+  }
+  if (entry.scope === "out-of-scope") {
+    if (!(entry.reason ?? "").trim()) {
+      errors.push(`r[${ruleId}]: scope='out-of-scope' requires non-empty reason`);
+    }
+    const found = actualVerifies.get(ruleId);
+    if (found) {
+      errors.push(
+        `r[${ruleId}]: out-of-scope but verified in engine: ${Array.from(found).sort().join(", ")}`,
+      );
+    }
+    return;
+  }
+  const hasVerify = (actualVerifies.get(ruleId)?.size ?? 0) > 0;
+  if (pendingEngineVerify.has(ruleId)) {
+    if (hasVerify) {
+      errors.push(
+        `r[${ruleId}]: verified in engine; remove from engineSpecFirstPendingVerifyRules`,
+      );
+    }
+    return;
+  }
+  if (!hasVerify) {
+    errors.push(`r[${ruleId}]: scope='engine', but no verify[${ruleId}] in packages/engine`);
+  }
+}

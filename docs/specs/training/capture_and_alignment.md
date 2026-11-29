@@ -23,11 +23,13 @@ adrs:
   - ADR-0024
   - ADR-0025
   - ADR-0026
+  - ADR-0027
+  - ADR-0028
 ---
 
 # Hardware Excitation, Multi-Mic Calibration & Router Alignment
 
-This specification defines the universal hardware excitation schedule, two-step converter calibration, multi-regime sub-sample latency alignment, capture-side offline attention seeding, and white-box or grey-box distillation contracts for SONA v4.0. It fulfills [REQ-1.5–REQ-1.9, REQ-4.3, REQ-7.2, REQ-7.3](../../requirements/system_goals_and_requirements.md), [sona_architecture.md](../architecture/sona_architecture.md), [ADR-0016](../../adr/0016-codesigned-disjoint-comb-stimulus-and-null-homing-capture.md), [ADR-0018](../../adr/0018-signal-chain-fixtures-crate-and-whitebox-distillation.md), [ADR-0020](../../adr/0020-modular-monorepo-and-dnam-proj-container.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [ADR-0024](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md), [ADR-0025](../../adr/0025-unified-runtime-and-non-causal-trainer-attention.md), and [ADR-0026](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md).
+This specification defines universal hardware excitation, two-step converter calibration, multi-regime alignment, capture-side attention seeding, and white-box or grey-box distillation for SONA v4.0. It fulfills [REQ-1.5–REQ-1.9, REQ-4.3, REQ-7.2, REQ-7.3](../../requirements/system_goals_and_requirements.md), [sona_architecture.md](../architecture/sona_architecture.md), [ADR-0016](../../adr/0016-codesigned-disjoint-comb-stimulus-and-null-homing-capture.md), [ADR-0018](../../adr/0018-signal-chain-fixtures-crate-and-whitebox-distillation.md), [ADR-0020](../../adr/0020-modular-monorepo-and-dnam-proj-container.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [ADR-0024](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md), [ADR-0025](../../adr/0025-unified-runtime-and-non-causal-trainer-attention.md), [ADR-0026](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md), [ADR-0027](../../adr/0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md), and [ADR-0028](../../adr/0028-unified-quad-lfo-control-bus-and-op-t-binding.md).
 
 ---
 
@@ -97,7 +99,9 @@ The identification solver lowers that write-hold trajectory purely from input/ou
 
 Hardware capture pairs an open-loop Two-Tier Schoukens–Pintelon 4-regime fullband excitation with the closed-loop 96 ms (4,608-sample) feedback-adaptive disjoint-comb safeguard loop (`Laws 0.A–0.F` and `Laws 1–3`, [ADR-0016](../../adr/0016-codesigned-disjoint-comb-stimulus-and-null-homing-capture.md), REQ-1.6).
 
-During active StarCenter capture (`s = 0`), capture streams a full 8.0–12.0 s (384,000–576,000 frames at 48 kHz) 4-regime waveform into transient `SPCM` storage to identify the Best Linear Approximation (`BLA`), separate even/odd nonlinear distortions (`bla_mag_33_db`, `even_dist_ratio_db`, `odd_dist_ratio_db`), and apply global RMS normalization so `#5` `SSM-LFO` modulation amplitude estimates remain level-invariant.
+During active StarCenter capture (s = 0), capture streams a full 8.0–12.0 s (384,000–576,000 frames at 48 kHz) 4-regime waveform into transient `SPCM` storage to identify the Best Linear Approximation (`BLA`), separate even/odd nonlinear distortions (`bla_mag_33_db`, `even_dist_ratio_db`, `odd_dist_ratio_db`), and apply global RMS normalization for `#5` modulation extraction (`ADR-0028`).
+
+Nominal and quiet (-24 to -36 dBFS) repeatability probe bursts repeat `R = 3` identical passes to establish the device `<= 1.0 dB` repeatability guard (`ref[qual.uatt.repeatability]`), while incoherent `StarCenter` homing verifies magnitude-spectral LTAS and envelope repeatability without penalizing free-running LFO phase (`ADR-0027`).
 
 It simultaneously preserves at least 32,768-frame macro-windows for `#3` macro `EnvOT` / `TF-Sinkhorn` decay alignment while estimating Law 0.A-gated noise variance and Energy Decay Curve reverberation times, persisting `noise_var_33_lin`, `edc_t60_s`, and `law0a_ltv_flag` inside manifest `extracted_physics` (`ref[container.proj.jcs-manifest]`).
 
@@ -160,10 +164,11 @@ Capture pipelines directly feed Mechanisms `#2–#7` without cross-device pretra
 
 | Capture/Attention Interface | Normative Telemetry & Qualification Contract |
 | :--- | :--- |
-| **`#2` Causal Delay Seeding & `HB-FIR` Compensation** | Provides aligned causal onset telemetry, subtracts active Live `D_os` (7) before two-phase delay dictionary lookup across 5..24,000 samples, and serializes crossbar taps with `tau_eff >= 42.0` |
+| **`#2` Causal Delay Seeding & `HB-FIR` Compensation** | Provides aligned causal onset telemetry, subtracts active Live `D_os` (7) before two-phase 524,288-point FFT GCC-PHAT delay dictionary lookup across 5..240,000 samples (5.0 s at 48 kHz), and serializes crossbar taps with `tau_eff >= 42.0` |
 | **`#3` Macro-Window Persistence (`>= 32,768` fr)** | Retains `>= 32,768`-frame macro-windows in `INPC`/`STMC` and live tail extensions so macro `EnvOT` and `TF-Sinkhorn` capture long ambient decays and optical release curves |
 | **`#4` 54-D `NW-PANAMA` Active Corner Selection** | Extracts 54-D physical/modulation telemetry (38-D base + 16-D harmonic/spectral/modulation descriptors) validated under `N_int >= 2` LOOCV to schedule high-uncertainty corners inside `<= 100`-stem budgets |
-| **`#5` Level-Invariant 34-Feature `SSM-LFO` Extraction** | Applies global RMS normalization across aligned returns before extracting 34 dual-peak modulation features so bipolar ±64 Hz shimmer/Doppler sign (+1.5 Hz) remains immune to pad/gain scaling |
+| **`#5` Level-Invariant `SSM-LFO` Quad-Bus Extraction** | Applies 4-pole 25 Hz anti-aliasing filtering and global RMS normalization across aligned returns before extracting up to 4 modulation peaks across 4 observables (dry-subtracted broadband log-energy Δlog E, 4-band spectral contrast, signed ILD, signed lag-1 ITD) for Pass 4 Log-`u8` inertia fitting (`tau_up`, `tau_dn`) and ±64 Hz shimmer detection |
 | **`#6` `Perceiver IO` & `OOD` Blind Holdout (`#6`)** | Supplies `INPC`/`STMC` capsules to Top-`K = 4` basin screening and reserves held-out blind corner sweeps (`OOD` `#6`) for `T4` qualification audits without leaking into `ControlBus` fits |
-| **`#7` Cross-Stem Contrastive `FiLM` Disentanglement Telemetry** | Extracts cross-stem difference descriptors `[33 Gabor ΔS, 16 staircase ΔD, 16 env ΔE]` across `StarCenter` and `K_rep = min(S - 1, 12)` non-`StarCenter` control stems (`wg_y = K_rep`) so Pass 2B computes similarity `C_{s,s'}`, jointly optimizes `θ_base + δφ_s` (`δφ_0 ≡ 0`) to expel knob-varying spectra from static FIR into `CoreQuad` lanes and activate unvisited switch modes, and applies tapered `1.5-entmax` `L_disent` |
+| **`#7` Cross-Stem Contrastive `FiLM` Disentanglement Telemetry** | Extracts cross-stem difference descriptors `[36 ERB ΔS, 16 staircase ΔD, 16 env ΔE]` across `StarCenter` and `K_rep = min(S - 1, 12)` non-`StarCenter` control stems (`wg_y = K_rep`) so Pass 2B computes similarity `C_{s,s'}`, jointly optimizes `θ_base + δφ_s` (`δφ_0 ≡ 0`) to expel knob-varying spectra from static FIR into `CoreQuad` lanes and activate unvisited switch modes, and applies tapered `1.5-entmax` `L_disent` |
+| **Creator Advisory UX (`FidelityAdvisoryReport`)** | Surfaces progressive, plain-English capture guidance (e.g., quiet noise-floor, analog harmonic spread, extreme delay tail, or phase repeatability advisories) without blocking export or signing (`ADR-0027`) |
 | **Five-Tier Pyramid (`T0..T4`) Mapping** | Capture invariants, `CALB` pad math, and causal onset alignment gate `T0`/`T1`; single-effect and coupled/multi-rate synthetic fixtures (32..192 kHz, `DNWB`) gate `T2`/`T3`; physical blind `OOD` hardware captures gate `T4` |

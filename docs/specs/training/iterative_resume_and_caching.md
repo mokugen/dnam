@@ -92,13 +92,13 @@ Every registered stem entry binds dry/wet PCM SHA-256 digests, sample rate, bit 
 
 `r[train.resume.old-stem-nonregression]`
 
-Expanding a `.dnam-proj` vault with additional knob settings or discrete switch positions (with StarCenter anchored at Mode-0) preserves StarCenter to 0 ULP under Path 1 and maintains previously captured stem `bESR` within tier certification tolerances without tone drift (REQ-3.1).
+Expanding a `.dnam-proj` vault with additional knob settings or discrete switch positions (with StarCenter anchored at Mode-0) preserves StarCenter to 0 ULP under Path 1 and maintains previously captured stem UATT fidelity within tier certification tolerances without tone drift (REQ-3.1).
 
 ### 1.3 Bounded Windowed & 2-D Streamed Statistics Refresh
 
 `r[train.resume.windowed-refresh]`
 
-When target weighting (LTAS or bESR crossover parameters) or upstream coefficients change during full re-pooling or raw `SPCM` replay, the 2-D `RESIDENT_BATCHED` / `STREAMED` planner (`ref[train.pipeline.webgpu-scans-and-ozaki]`) tiles execution across <= 128 MiB GPU storage bindings.
+When target weighting (ERBlet tone or repeatability tolerances) or upstream coefficients change during full re-pooling or raw `SPCM` replay, the 2-D `RESIDENT_BATCHED` / `STREAMED` planner (`ref[train.pipeline.webgpu-scans-and-ozaki]`) tiles execution across <= 128 MiB GPU storage bindings.
 
 Desktop worker memory stays at <= 1.5 GiB inside the 1–2 GiB WebGPU worker ceiling, <= 512 MiB for WASM/portable CPU SIMD fallback, and within a configurable 4–8 GiB raw host ceiling (REQ-4.3), verifying the replayed `DNAM-GRAM-INPUT-V3` digest before committing updated `STAT` and `WGHT` chunks.
 

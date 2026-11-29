@@ -17,6 +17,7 @@ adrs:
   - ADR-0022
   - ADR-0024
   - ADR-0026
+  - ADR-0028
 ---
 
 # Op-M: Universal `TPT-SVF` Scan, Symplectic Modal, `Op-P` Hilbert/Tracker & Kautz Operator
@@ -28,7 +29,7 @@ This specification defines Op-M (Modal and Linear State-Space) along with the in
 3. Input-only Op-P v4 analytic basis executing natively at `f_{s,core}` (6-section H1 Hilbert lattice, learned 1-pole pre-T1 LPF `g_trk`, 8-feature T1+ tracker, and decoupled crossbar gates).
 4. ModalConvolver v4 (Kaiser polyphase high-SR FIR up to 192 kHz at `f_{s,vm} == f_{s,host}`, `ErSparseBank` MIMO early taps, 2-basis `fp16` FIR voicing morph, and shared-pole Kautz banks with per-bank onset/cross-feed).
 
-For requirements and architectural context, see [sona_architecture.md](../architecture/sona_architecture.md) and [REQ-1.2, REQ-1.3, REQ-2.5, REQ-6.2](../../requirements/system_goals_and_requirements.md). For mathematical derivations and counterexamples, see [ADR-0005](../../adr/0005-contractive-rotor-hilbert-and-t1-tracker.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [ADR-0024](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md), and [ADR-0026](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md).
+For requirements and architectural context, see [sona_architecture.md](../architecture/sona_architecture.md) and [REQ-1.2, REQ-1.3, REQ-2.5, REQ-6.2](../../requirements/system_goals_and_requirements.md). For mathematical derivations and counterexamples, see [ADR-0005](../../adr/0005-contractive-rotor-hilbert-and-t1-tracker.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [ADR-0024](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md), [ADR-0026](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md), and [ADR-0028](../../adr/0028-unified-quad-lfo-control-bus-and-op-t-binding.md).
 
 ---
 
@@ -130,7 +131,8 @@ Cold/Rate Setup:
   if mag_bits == 0: mag = [0, 0, 0]; else mag = round_even((m * K) >> (64 - e))  // 5 x u64 product -> [u64; 3]
 
 Cold Init & reset():
-  lfo_phases_q192[j] = [0, 0, 0]; lfo_phasors[j] = [1.0, 0.0]   // q2 resets to [1.0 + beta_0, 0.0, 1.0 + beta_1, 0.0] via lfo_skew_fp16
+  for j in 0..4:
+    lfo_phases_q192[j] = [0, 0, 0]; lfo_phasors[j] = [1.0, 0.0]   // q2[0..8] via lfo_skew_fp16[0..2] + lfo_skew_ext_fp16[0..2]
 
 Per K_ctrl Tick (Pure-32-Bit Rotor, Zero f64 VM Math):
   if mag_bits == 0: hold lfo_phases_q192[j]; (c, s) = lfo_phasors[j]
@@ -549,7 +551,7 @@ Here $r_{\mathrm{ceil}} = 0.9950$ during 3 kHz runtime retuning and $0.9995$ in 
 
 `r[dsp.op-m.kautz.pole-extraction]`
 
-Modal extraction first initializes acoustic eigenmode frequencies logarithmically across 40–4,500 Hz via OMP, then refines continuous Kautz radii and angles $(r_m, \theta_m)$ via `i32` Ozaki Gauss-Newton and `L-BFGS` polish beyond dictionary quantization (bESR delta under 0.01 dB/epoch). Shared pole dynamics pair with independent L/R residues $c_{m,L}, c_{m,R}$ while preserving lower-tier prefixes.
+Modal extraction first initializes acoustic eigenmode frequencies logarithmically across 40–4,500 Hz via OMP, then refines continuous Kautz radii and angles $(r_m, \theta_m)$ via `i32` Ozaki Gauss-Newton and `L-BFGS` polish beyond dictionary quantization (loss delta under 0.01 dB/epoch). Shared pole dynamics pair with independent L/R residues $c_{m,L}, c_{m,R}$ while preserving lower-tier prefixes.
 
 ---
 
@@ -569,6 +571,6 @@ For high sample rates where $48{,}000 < f_{s,\text{vm}} \le 192{,}000\text{ Hz}$
 
 `r[dsp.op-m.ctrl.engine]`
 
-At every 4-frame-aligned `K_ctrl` control boundary (`K_ctrl(44.1 kHz) = 16`, `gcd(16, 4) = 4`), Op-M[Ctrl] steps the two Q0.192 control LFO accumulators with asymmetric inertia slew and live TSYN beat-phase locking via §1.2.4, emitting skewed quadrature `q2` (`lfo_skew_fp16`). At the same boundary it latches 16-sample CIC-boxcar anti-aliased SensoryQuad ParaLRU envelopes into `env_states` (`q3`, zero-initialized when standalone).
+At every 4-frame-aligned `K_ctrl` control boundary (`K_ctrl = 16` at 44.1/48 kHz), Op-M[Ctrl] steps the four Q0.192 control LFO accumulators with Log-u8 asymmetric inertia slew and polyrhythmic TSYN beat-phase locking via §1.2.4, emitting skewed quadrature `q2` and exporting `lfo_phase_q32` and `lfo_inc_vm_q32` for Op-T 48 kHz lane binding (`ADR-0028`). At the same boundary it latches 16-sample CIC-boxcar anti-aliased SensoryQuad ParaLRU envelopes into `env_states` (`q3`, zero-initialized when standalone).
 
 Inside ControlBus v4 (`GRA`), bilinear knob-by-modulator gates combine `q2` and `q3` with anchored 1.5-Entmax prototype regimes and SwiGLU + Padé-[1/1] projections. This emits 4-frame micro-ramped `stage_targets[0..32]` (slot 29 phasor rate, slot 30 log-knee VCA bias, slot 31 L/R differential quadrature AM), `z_stage[0..8]`, `z_head[0..8]`, 6 routing gates `g_edge[0..6]`, and per-quad Op-T deltas `op_t_q[0..16]` ([parametric_control_bus.md §1.1](parametric_control_bus.md#11-op-mctrl-3-khz-4-lane-symplectic-complex--ballistic-engine), [router_and_crossbar_topology.md §2.6](router_and_crossbar_topology.md#26-sensoryquad-op-mnsense-sensing-bank--input-vca)).

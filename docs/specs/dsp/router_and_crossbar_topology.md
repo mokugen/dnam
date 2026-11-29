@@ -44,7 +44,7 @@ For architectural background and derivations, see [sona_architecture.md](../arch
 flowchart TD
     subgraph ControlPlaneGroup ["3 kHz / 4-Frame ControlBus v4 (GRA, 6,336 B Reclaimed, 0 Static MACs)"]
         CtrlSrc["CP1 + SO(4)-Isolated z_head[0..4] + SwiGLU + Padé-[1/1]"] --> OpN["Anchored 1.5-Entmax Prototypes (A.1) + O(P+M) BIBO"]
-        EnvLfo["CIC-16 SensoryQuad q3 + Inertia/TSYN LFOs q2 + Bilinear Gate"] --> CtrlDispatch["4-Frame Micro-Ramp (K_ctrl = 16 @ 44.1/48 kHz)<br/>stage_targets(32) w/ Slot 31 L/R + z_stage(8) + z_head(8) + g_edge(6) + op_t_q(16)"]
+        EnvLfo["CIC-16 SensoryQuad q3 + Inertia/TSYN Quad-LFO q2 + Bilinear Gate"] --> CtrlDispatch["4-Frame Micro-Ramp (K_ctrl = 16 @ 44.1/48 kHz)<br/>stage_targets(32) w/ Slot 31 L/R + z_stage(8) + z_head(8) + g_edge(6) + op_t_q(16)"]
         OpN --> CtrlDispatch
     end
 
@@ -301,12 +301,12 @@ Runtime Quad-Major execution (`SONA_BLOCK_QUAD_SLOTS = [[0, 4, 8, -], [1, 5, 9, 
 | Pro `[2, 2, 2, 2]` | 8 quads (32 lanes) | 24 (6 edge weights) | Live 2× / Master 4× | 8+2 quads (40 modes) | 10,304 B <= 16,384 B (Core-only multirate to 384 kHz) |
 | Ultra `[3, 3, 2, 2]` | 10 quads (40 lanes) | 37 (`MAX_OUTGOING_PER_QUAD = 7`) | Live 2× / Master 4× | 10+3 quads (52 modes) | 13,568 B <= 32,768 B (Core-only multirate to 384 kHz) |
 
-Cold init and reset clear deterministic dynamic modulator state (`lfo_phases_q192`, `env_states`) and any active Master `delta_D_up` ring with skewed unity cosine `q2`, evaluate static GRA dispatch ahead of frame 0, and snap `current_stage_params` directly to `stage_targets`:
+Cold init and reset clear deterministic dynamic modulator state (`lfo_phases_q192`, `rate_delta_state`, `env_states`) and any active Master `delta_D_up` ring with skewed unity cosine `q2`, evaluate static GRA dispatch ahead of frame 0, and snap `current_stage_params` directly to `stage_targets`:
 
 ```text
-Init/Reset: lfo_phases_q192 = [[0; 3]; 2], lfo_phasors = [[1.0, 0.0], [1.0, 0.0]], env_states = [0.0; 4], delta_D_up_ring = [0.0; 4]
-Dispatch:   q2 = [1.0 + beta_0, 0.0, 1.0 + beta_1, 0.0], q3 = [0.0; 4] -> GRA -> stage_targets[0..32], g_edge[0..6], op_t_q[0..16]
-Activity:   has_internal_modulators = ((lfo_angle_bits[0] & 0x7FFF_FFFF) != 0) || ((lfo_angle_bits[1] & 0x7FFF_FFFF) != 0) || any_nonzero_gra_q2_q3_path
+Init/Reset: lfo_phases_q192 = [[0; 3]; 4], lfo_phasors = [[1.0, 0.0]; 4], rate_delta_state = [0.0; 4], env_states = [0.0; 4], delta_D_up_ring = [0.0; 4]
+Dispatch:   q2 = [1.0 + beta_0, 0.0, ..., 1.0 + beta_3, 0.0] (8-D q_lfo), q3 = [0.0; 4] -> GRA -> stage_targets[0..32], z_stage[0..8], z_head[0..8], g_edge[0..6], op_t_q[0..16]
+Activity:   has_internal_modulators = any_{j in 0..4} ((lfo_active_mask & (1 << j)) != 0 && (((lfo_angle_bits[j] & 0x7FFF_FFFF) != 0) || (rate_delta_state[j] != 0.0))) || any_nonzero_gra_q2_q3_path
 ```
 
 At frame 0 and every `K_ctrl` (`4 * max(2, round(f_{s,vm} / 12_000.0))`, giving 16 at 44.1/48 kHz) VM frames (`ctrl_sub_counter == 0`), ControlBus v4 runs GRA when active (skipping with 0 static MACs when idle). Because `gcd(K_ctrl, 4) == 4` at every sample rate, 4-frame microchunk boundaries synchronize cleanly.
@@ -356,7 +356,7 @@ When `f_{s,vm} > 48,000` Hz (capped at 192,000 Hz for `f_{s,vm} == f_{s,host}`),
 | :--- | :--- |
 | Inline Ring & Per-Quad Routing | `M = 4 * P_Q` lines (`P_Q` in `{1..4}`) read at Top-of-Frame Crossbar (`tau_eff >= 42.0`, `tau_ring_cb = tau_eff - D_os >= 5.0`, self-FB `tau_min = 5.0`, 4-frame micro-chunks) and written at frame end using 64-frame (512 B) `fp16` inline Quad 0 (`has_ext[0]` if `delay > 56.0` or `req_frames[0] > 64`) plus `QuadCtrlRoute` (`op_t_q[0..16]`) and per-tap Hermite-5 / ±64 Hz ramp attention ([op_t_transport.md §1.1](op_t_transport.md#11-exact-sized-delay-histories-and-branchless-wrap)) |
 | Partitioned Schroeder Diffusers | `4 quads × 4 lanes = 16` Schroeder all-pass stages inside passive `SO(4)` `Q(scat_psi)` (`abs(a_diff) <= 0.75`), stepped before tap weight and loop write with `(1 - mu_freeze)` tapering of `allpass_g` and `scat_psi` ([op_t_transport.md §3.1](op_t_transport.md#31-memory-partitioning--rate-aware-capacity)) |
-| Convex `M_fb`, `M_series` & Shimmer | Passive norm-contractive cross-quad feedback matrix `M_fb(alpha, beta)` (`‖M_fb‖₂ <= 1`, convex hull of orthogonal `H_4(1)` and `cos(beta) I_4 + sin(beta) J_{2×2}`), causal `M_series`, `alpha_sum_fb`, quadrature stereo AM (`lfo_rate_ratio_fp16[4]`), and `eta_even` octave shimmer with `V_ceil = 4.0` |
+| Convex `M_fb`, `M_series` & Shimmer | Passive norm-contractive cross-quad feedback matrix `M_fb(alpha, beta)` (`‖M_fb‖₂ <= 1`, convex hull of orthogonal `H_4(1)` and `cos(beta) I_4 + sin(beta) J_{2×2}`), causal `M_series`, `alpha_sum_fb`, quadrature stereo AM (`lfo_rate_ratio_fp16[4]` plus `lfo_lane_src_packed` 48 kHz `ControlBus` LFO binding), and `eta_even` octave shimmer with `V_ceil = 4.0` |
 | Bipolar Loop Limiter & Unitary Freeze | Bipolar feedback slope `g_loop` in `[-0.9990, +0.9990]`, unified `sigma_sat` cubic limiter (`||G_loop|| < 1`), wired 3-phase B-spline modulation, and passive unitary `H_4(1)` `freeze_mix` hold with 0.25 delay slew |
 
 On each quadrant $u \in [0, 1]$, $P(u) = c_1 u - c_3 u^3 + c_5 u^5$ satisfies $c_1 = \pi/2$, $c_3 = \pi - 5/2$, $c_5 = \pi/2 - 3/2$. Cold external Quad 0 allocation activates iff `q > 0 || (quad_wire_flags[0] & 0x02) != 0 || max_k(wire_delay_48k[0][k] * scale) > 56.0 || ceil(max_k((delay + 0.5 * abs(ramp_span) + lfo_depth) * scale)) + 6 > 64 || ext_ring_pow2_frames >= 7` ([op_t_transport.md §1.1.1](op_t_transport.md#111-ring-declaration-unified-4-lane-quad-wire--active-hot-state)), keeping audio paths purely branchless bitmasks (`& (cap - 1)`).

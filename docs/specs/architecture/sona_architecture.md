@@ -35,6 +35,8 @@ adrs:
   - ADR-0024
   - ADR-0025
   - ADR-0026
+  - ADR-0027
+  - ADR-0028
 ---
 
 # State-Space Operator Neural Architecture (SONA) System Overview
@@ -77,7 +79,7 @@ All four tiers (Lite, Full, Pro, Ultra) evaluate `CoreOversampler` with $M_{\mat
 
 Cold load precomputes base Front SVF Pre-Bank and core `TPT-SVF` poles $g_{\mathrm{host}} = \tan(\pi f_c / f_{s,\mathrm{core}})$, `k_base = 1/Q`, `SensoryQuad` v4 SVF/ParaLRU ZOH scaling, continuous-time `ComplementLog` decay rates, Kaiser polyphase high-SR FIR taps (scoped to host rates `<= 192 kHz`), and `ro_pole_48k` readout decay (`hp_lp_pole`).
 
-Each `K_ctrl` tick updates deterministic ControlBus GRA (SwiGLU + Padé-[1/1] + anchored 1.5-Entmax), inertia slew, 2× Q0.192 skewed LFOs, live `TSYN` lock, CIC-16 `SensoryQuad` `q3`, native `Op-P` Q0.32 phasors, and 4-frame micro-ramp targets ([router_and_crossbar_topology.md](../dsp/router_and_crossbar_topology.md)), with `Master` delaying core-bound snapshots through a cold 4-slot microchunk delay ring (`delta_D_up = 16`).
+Each `K_ctrl` tick updates deterministic ControlBus GRA (SwiGLU + Padé-[1/1] + anchored 1.5-Entmax), Log-u8 inertia slew, 4× Q0.192 skewed LFOs (`lfo_lane_src_packed` to Op-T), live TSYN lock, CIC-16 SensoryQuad `q3`, native Op-P Q0.32 phasors, and 4-frame micro-ramp targets ([router_and_crossbar_topology.md](../dsp/router_and_crossbar_topology.md)), with Master delaying core snapshots through a cold 4-slot microchunk ring (`delta_D_up = 16`).
 
 #### 1.1.3 Pillar 3: Self-Contained 2,048 B `GRA` Control Arena & Tier-Local Projections
 
@@ -85,7 +87,7 @@ Each `K_ctrl` tick updates deterministic ControlBus GRA (SwiGLU + Padé-[1/1] + 
 
 SONA v4.0 supports $P \ge 0$ physical controls with clamp descriptors, `GRA` 2,048 B arena weights, `TSYN` tempo tables, compact `fp16` `W_ro,0` (`REQ-8.5`), and split `W_ro_head` stored inside the Layer 0 container per [dnam_binary_format.md](../containers/dnam_binary_format.md), reclaiming 6,336 B of redundant v3 control/routing slabs plus 24 B from retired drift scalars without altering Tardos or `SO(4)` watermark bounds.
 
-All tiers use the unified 20-D GRA input (`[z_ctl, q1, q2, q3, c_user]` with `O(P + M)` convex-hull BIBO certification) emitting `z_stage[0..8]`, `z_head[0..8]`, `g_edge[0..6]`, `op_t_q[0..16]`, `stage_targets[0..32]`, and `slot 31 L/R` stereo AM modulation ([parametric_control_bus.md §2.3](../dsp/parametric_control_bus.md#23-o1-additive-latent-sufficient-statistic-control-scaling)).
+All tiers use the unified 24-D GRA input (`[z_ctl(4), q1(4), q2(8), q3(4), c_user(4)]` with 4 Q0.192 LFOs, 12-channel `[q_lfo(8), q_env(4)]` dynamic basis, and `O(P + M)` convex-hull BIBO certification) emitting `z_stage`, `z_head`, `g_edge[0..6]`, `op_t_q[0..16]`, `stage_targets[0..32]`, and slot 31 L/R stereo AM modulation ([parametric_control_bus.md §2.3](../dsp/parametric_control_bus.md#23-o1-additive-latent-sufficient-statistic-control-scaling)).
 
 #### 1.1.4 Pillar 4: Universal Trainable & Data-Programmable Black-Box Runtime (REQ-1.9)
 
@@ -161,13 +163,13 @@ Host parameter updates apply at the control boundary in timestamp order, with DA
 sequenceDiagram
     autonumber
     participant Host as Host Engine Shell (8-Port 4CM/WDW Patchbay)
-    participant CtrlM as Op-M[Ctrl] (CIC-16 q3 & Q0.192 LFOs)
+    participant CtrlM as Op-M[Ctrl] (CIC-16 q3 & 4x Q0.192 LFOs)
     participant CtrlN as ControlBus v4 GRA (2,048 B Arena)
     participant Audio as Pure 2x2 VM (Crossbar, HB-FIR, Core, Modal, Op-T)
 
     Host->>CtrlM: Latch SensoryQuad v4 CIC-16 e[0..4] at K_ctrl (16 @ 44.1/48k)
-    CtrlM->>CtrlM: Advance 2x Q0.192 LFOs (live TSYN lock) & q3
-    CtrlM->>CtrlN: Emit z_in = [z_ctl, q1, q2, q3, c_user] (20-D)
+    CtrlM->>CtrlM: Advance 4x Q0.192 LFOs (Log-u8 inertia + TSYN lock) & q3
+    CtrlM->>CtrlN: Emit z_in = [z_ctl, q1, q2, q3, c_user] (24-D)
     alt Controls dirty, TSYN active, or modulators active
         CtrlN->>CtrlN: Evaluate SwiGLU + Pade-[1/1] + anchored 1.5-Entmax + inertia
         CtrlN->>Audio: Emit stage_targets(32), z_stage(8), z_head(8), g_edge(6), op_t_q(16)
@@ -183,7 +185,7 @@ sequenceDiagram
 Cold init and `reset()` zero dynamic modulators and `env_states`, set `lfo_phasors` to unit identity, evaluate `GRA` with skewed identity `q2` and zeroed `q3`, pre-fill any Master 4-slot cold control delay ring (`delta_D_up = 16`), and snap `current_stage_params = stage_targets` ahead of frame 0:
 
 ```text
-lfo_phases_q192 = [[0; 3]; 2],  lfo_phasors = [[1.0, 0.0], [1.0, 0.0]],  env_states = [0.0; 4]
+lfo_phases_q192 = [[0; 3]; 4],  lfo_phasors = [[1.0, 0.0]; 4],  rate_delta_state = [0.0; 4],  env_states = [0.0; 4]
 ctrl_sub_counter = 0,  sample_tick = 0,  current_stage_params = stage_targets,  deltas = [0.0; 32]
 ```
 
@@ -411,7 +413,7 @@ Arena 1..3 hold incremental deltas for Full, Pro, and Ultra, with analytical con
 | **4-Block Matryoshka Core + Front SVF** | `[1, 1, 1, 1]` + 1 Front SVF (4+1 quads, 5 tiles) @ 2× Live / 4× Master | `[2, 2, 1, 1]` + 2 Front SVF (6+2 quads, 13 tiles) @ 2× Live / 4× Master | `[2, 2, 2, 2]` + 2 Front SVF (8+2 quads, 24 tiles) @ 2× Live / 4× Master | `[3, 3, 2, 2]` + 3 Front SVF (10+3 quads, 37 tiles) @ 2× Live / 4× Master |
 | **`ModalConvolver` v4 (FIR + `ErSparse` + Kautz)** | 32 FIR + 8 ErSparse (cold) + 8 Kautz pairs | 48 FIR + 16 ErSparse (cold) + 12 Kautz pairs | 96 FIR + 16 ErSparse (cold) + 24 Kautz pairs | 128 FIR + 16 ErSparse (cold) + 32 Kautz pairs |
 | **`Op-T` v4 (`TransportQuad`) & Diffusion** | 1 quad (64-frame / 512 B inline Quad 0 + opt. ext) | 2 quads + `M_fb`/`M_series` + 8 Schroeder | 3 quads + `M_fb`/`M_series` + shimmer + 12 Schroeder | 4 quads + `M_fb`/`M_series` + 16 Schroeder (<= 192 kHz) + unitary freeze |
-| **Control Bus Architecture (`GRA`)** | Deterministic 2,048 B `GRA` (`20-D -> [32, 8, 8, 6, 16]`) | Unified `GRA` + Tier Deltas | Unified `GRA` + Tier Deltas | Unified `GRA` + Tier Deltas (+24 B reclaimed, `W_ro` `fp16` `REQ-8.5`) |
+| **Control Bus Architecture (`GRA`)** | Deterministic 2,048 B `GRA` (`24-D -> [32, 8, 8, 6, 16]`, 12-ch `[q_lfo(8), q_env(4)]`) | Unified `GRA` + Tier Deltas | Unified `GRA` + Tier Deltas | Unified `GRA` + Tier Deltas (+24 B reclaimed, `W_ro` `fp16` `REQ-8.5`) |
 
 ### 2.2 Hardware & DSP Benchmark Summary
 
@@ -442,7 +444,7 @@ Satisfying `REQ-5.1` and `REQ-6.1` while verified via timing percentiles and mac
 
 Operator shapes stay compile-time fixed across all captured models with zero dynamic loop counters or runtime operator scaling. Fixing shapes preserves full compiler loop unrolling and SIMD register pinning, keeps 14× serial Lite instances inside 63.00 KiB L1D, locks tier offsets, and keeps GPU compute workgroups branch-free.
 
-Solver capacity (`<= 15.0 KiB` SRAM `pass0` binary-tree fusion, GL/Möbius `ParaLRU` scans, 32-bit Ozaki reductions, offline 8M–16M non-causal Perceiver IO teacher workers using 1–2 GiB WebGPU or 512 MiB WASM CPU fallback per `REQ-4.3`, and Kautz/Op-T polish) invests solely into quality (`|ΔbESR| < 0.01 dB/epoch`), never stopping at §4 floors (`ref[qual.tiers.floors-not-stopping-criteria]`).
+Solver capacity (`<= 15.0 KiB` SRAM `pass0` binary-tree fusion, GL/Möbius `ParaLRU` scans, 32-bit Ozaki reductions, offline 8M–16M non-causal Perceiver IO teacher workers using 1–2 GiB WebGPU or 512 MiB WASM CPU fallback per `REQ-4.3`, and Kautz/Op-T polish) invests solely into quality (`|ΔUATT| < 0.01 dB/epoch`), never stopping at §4 floors (`ref[qual.tiers.floors-not-stopping-criteria]`).
 
 ### 2.3 State RAM Audit: Lite Budget
 
@@ -515,7 +517,7 @@ SONA separates multi-port physical studio routing (8-Port Patchbay and post-VM M
 ```mermaid
 flowchart TD
     subgraph ControlBusGroup ["ControlBus v4 GRA (2,048 B Arena, K_ctrl = 16 @ 44.1/48k)"]
-        CtrlSrc["z_ctl(4) + q1(4) + q2(4) + q3(4) + c_user(4) -> 20-D Input"] --> OpN["GRA: SwiGLU + Pade-[1/1] + Anchored 1.5-Entmax<br/>+ O(P+M) Convex-Hull BIBO + Inertia + TSYN"]
+        CtrlSrc["z_ctl(4) + q1(4) + q2(8) + q3(4) + c_user(4) -> 24-D Input"] --> OpN["GRA: SwiGLU + Pade-[1/1] + Anchored 1.5-Entmax<br/>+ O(P+M) Convex-Hull BIBO + Inertia + TSYN"]
         OpN --> CtrlDispatch["4-Frame Micro-Ramp Outputs (alpha_chunk = 0.25)<br/>stage_targets(32), z_stage(8), z_head(8), g_edge(6), op_t_q(16), Slot 31 L/R"]
     end
 
@@ -739,7 +741,7 @@ It additionally serializes Op-T v4 (`tau_eff >= 42.0` crossbar / `tau_min = 5.0`
 
 The Split-Precision 32-Bit WebGPU and 64-Bit Host VarPro Pipeline ([webgpu_and_varpro_solver.md](../training/webgpu_and_varpro_solver.md)) executes five passes: Pass 1 runs once over the full active coreset (or 8.0–12.0 s StarCenter `SPCM`) via O(N log N) Toeplitz FIR, 0.9992-seeded Kautz OMP, and soft GCC-PHAT/cepstrum Op-T seeding alongside native 2× Op-P precomputation.
 
-Pass 2 optimizes the full nonlinear subspace via Phase 2A Sobol Top-K, Phase 2B chunked TBPTT AdamW under a cosine MR-IIR / Gabor / SpecOT / SegESR / bESR / IF+GD / LTAS / UltrasonicHinge homotopy (co-trained on desktop worker nodes with 8M–16M non-causal Perceiver IO teacher/OOD generalization using 1–2 GiB WebGPU or 512 MiB WASM CPU fallback per `REQ-4.3` & [ADR-0025](../../adr/0025-unified-runtime-and-non-causal-trainer-attention.md)), Phase 2C 16,384-frame streamed L-SSBroyden, and Phase 2D QAT.
+Pass 2 optimizes the full nonlinear subspace via Phase 2A Sobol Top-K, Phase 2B chunked TBPTT AdamW under a cosine `UattLossEvaluator` homotopy (Minimum-Phase 36-ERB ERBlet complex/mag, `#1 2D-RBA 36×4`, `#3 EnvOT` / `64×32 TF-Sinkhorn`, `5-View Skew`, Diagonal Bispectrum, ERB 1D `SpecOT`, and Subsonic/Ultrasonic/Zwicker; co-trained with 8M–16M non-causal Perceiver IO teacher/OOD generalization using 1–2 GiB WebGPU or 512 MiB WASM CPU fallback per `REQ-4.3` & [ADR-0025](../../adr/0025-unified-runtime-and-non-causal-trainer-attention.md)), Phase 2C 16,384-frame streamed L-SSBroyden, and Phase 2D QAT.
 
 Execution runs inside persistent `GpuTrainArena` allocations using `pass0` binary-tree reductions (`<= 15.0 KiB` SRAM), 8-thread split smooth `ParaLRU` (`kappa*(1 - eta) == 0`) with GL/Möbius scan backward (`<= 8.68e-6` error across 4,096 samples), `tile_mix_fwd_adj`, and 2D split-64 Ozaki reductions.
 
@@ -788,7 +790,7 @@ Execution-ordered cache-locked working sets (4,608 B Lite 2× = 4,600 B active +
 | **`REQ-1`** | **Model Classes & Accuracy** | Top-of-Frame Crossbar (`SensoryQuad` v4, `Op-N[Pre]` v4, 2-mode `CoreOversampler`, native `Op-P` v4, `Op-T` `tau_eff >= 42.0` / self-FB `tau_min = 5.0`) + Quad-Major `CoreQuad`s + `ModalConvolver` v4 (`<= 192 kHz`) + `Op-T` v4. | [op_t_transport.md](../dsp/op_t_transport.md), [op_m_modal_kautz.md](../dsp/op_m_modal_kautz.md), [op_n_paralru_and_polyadaa.md](../dsp/op_n_paralru_and_polyadaa.md) |
 | **`REQ-1.5`** | **Full-Rig Multi-Control Modeling** | Self-contained 2,048 B `ControlBus` v4 `GRA` (`[stage_targets(32), z_stage(8), z_head(8), g_edge(6), op_t_q(16)]`, `slot 31 L/R` stereo AM) + 4-frame micro-ramp (`K_ctrl = 16` @ 44.1/48 kHz). | [parametric_control_bus.md](../dsp/parametric_control_bus.md), [webgpu_and_varpro_solver.md](../training/webgpu_and_varpro_solver.md) |
 | **`REQ-1.9`** | **Universal Black-Box Runtime & Solver** | Fixed unconditional tier basis parameterized strictly by learned weights (`ref[arch.pillars.universal-black-box]`, `ref[repo.code.universal-black-box]`), zero white-box sub-circuits, zero bypass flags, and data-driven ID. | [sona_architecture.md §1.1](#11-four-foundational-pillars-of-sona), [project_and_documentation_quality.md §1](project_and_documentation_quality.md#1-static-type-safety--package-import-boundaries) |
-| **`REQ-2`** | **Quality, Control Bus & Tempo Sync** | Per-output noise-adjusted bESR, MR-IIR, 33-band LTAS, SegESR (§4 floors surpassed to `\|ΔbESR\| < 0.01 dB/epoch` per `ref[qual.tiers.floors-not-stopping-criteria]`), and `O(P+M)` convex-hull BIBO clamping. | [psychoacoustic_quality_and_tiers.md](psychoacoustic_quality_and_tiers.md), [control_space_audit.md](../training/control_space_audit.md) |
+| **`REQ-2`** | **Quality, Control Bus & Tempo Sync** | 8-Domain UATT perceptual metrics (`MinPhaseErbletBank` + non-blocking `FidelityAdvisoryReport`, §4 floors surpassed to `\|ΔUATT\| < 0.01 dB/epoch` per `ref[qual.tiers.floors-not-stopping-criteria]`), Quad-LFO ControlBus, and `O(P+M)` convex-hull BIBO clamping. | [psychoacoustic_quality_and_tiers.md](psychoacoustic_quality_and_tiers.md), [control_space_audit.md](../training/control_space_audit.md) |
 | **`REQ-2.5`** | **MIDI / Host Tempo Sync** | 20–400 BPM `Q64`/`Q32` physical `PeriodMs`/`FrequencyHz` tempo tracking (`TSYN` rows + live tempo lock + 3 Lobatto anchors, unconditional `K_ctrl` cadence). | [parametric_control_bus.md §7](../dsp/parametric_control_bus.md#7-host-midi-and-tap-tempo-synchronization-req-25) |
 | **`REQ-3`** | **Capture Vault Editing & Capsule Persistence** | Single-file `.dnam-proj` (`DNPJ`), 2.0–2.5 s 32-bit float `INPC`/`STMC` capsules, `STAT` `uplo='U'` slices + cached trajectories, HTTP Range sync, and Two-Path Vault editing. | [iterative_resume_and_caching.md](../training/iterative_resume_and_caching.md), [project_container_format.md](../containers/project_container_format.md) |
 | **`REQ-4`** | **Portable 32-Bit WebGPU + 64-Bit Host Training** | Single-source portable kernels + compiled GPU shaders, `<= 15.0 KiB` SRAM (`pass0` binary-tree), GL/Möbius backward (`<= 8.68e-6`), desktop 8M–16M non-causal `Perceiver IO` teacher (1–2 GiB GPU / 512 MiB WASM per `REQ-4.3`), and Ozaki + VarPro. | [webgpu_and_varpro_solver.md §3](../training/webgpu_and_varpro_solver.md#3-wide-significand-gram-contraction--cross-platform-accuracy) |
@@ -807,7 +809,7 @@ The tables below index every canonical specification and active architectural de
 
 | Domain | Specification | Scope & Primary Subsystems |
 | :--- | :--- | :--- |
-| **Architecture** | [psychoacoustic_quality_and_tiers.md](psychoacoustic_quality_and_tiers.md) | Noise-adjusted bESR, MR-IIR, LTAS, SegESR, and 4-tier quality floors (`ref[qual.tiers.floors-not-stopping-criteria]`, 18-archetype black-box summary). |
+| **Architecture** | [psychoacoustic_quality_and_tiers.md](psychoacoustic_quality_and_tiers.md) | 8-Domain UATT perceptual metrics (`MinPhaseErbletBank`, `5-View Skew`, Diagonal Bispectrum, non-blocking creator advisories), `min_certified_tier` stratification (`ref[qual.tiers.floors-not-stopping-criteria]`). |
 | **Architecture** | [project_and_documentation_quality.md](project_and_documentation_quality.md) | Repository 5-layer diamond code boundaries, strict typing, modular decomposition, constant evaluation, black-box purity, and documentation guardrails (`r[repo.*]`). |
 | **Real-Time DSP** | [op_t_transport.md](../dsp/op_t_transport.md) | `Op-T` v4 (`tau_eff >= 42.0` crossbar / `tau_min = 5.0` self-FB, 64-fr Quad 0 + ext `1× f_host`, per-quad routing, convex `M_fb`, bipolar `g_loop`, causal `M_series`, ±64 Hz ramp, 3-phase B-spline, quad AM, shimmer, unitary freeze). |
 | **Real-Time DSP** | [op_m_modal_kautz.md](../dsp/op_m_modal_kautz.md) | Modulated `TPT-SVF`, native `Op-P` v4 (`128 B H1`, `g_trk` LPF, 8-feat `T1+`, decoupled gates), `ModalConvolver` v4 (FIR, 2-basis morph, `ErSparseBank`, Kaiser high-SR `<= 192 kHz`, onset Kautz). |
@@ -825,7 +827,7 @@ The tables below index every canonical specification and active architectural de
 
 | Active ADR | Decision Topic |
 | :--- | :--- |
-| [ADR-0003](../../adr/0003-band-balanced-besr-and-noise-qualification.md) | Band-balanced bESR and noise-floor qualification |
+| [ADR-0003](../../adr/0003-band-balanced-besr-and-noise-qualification.md) | Historical noise-floor qualification superseded into 8-Domain UATT & ERBlet (`ADR-0027`) |
 | [ADR-0005](../../adr/0005-contractive-rotor-hilbert-and-t1-tracker.md) | Contractive rotor, Hilbert H1 lattice, and T1 tracker |
 | [ADR-0006](../../adr/0006-model-declared-delays-and-tank-feedback-guard.md) | Model-declared delays and tank feedback guard |
 | [ADR-0007](../../adr/0007-exact-integer-control-bus-and-tempo-inversion.md) | Exact-integer control bus and tempo inversion |
@@ -841,3 +843,5 @@ The tables below index every canonical specification and active architectural de
 | [ADR-0024](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md) | SONA v4.0 kernel refinements, 15-tap HB-FIR, perimeter v4, and ControlBus GRA |
 | [ADR-0025](../../adr/0025-unified-runtime-and-non-causal-trainer-attention.md) | Unified runtime and non-causal Perceiver IO trainer attention |
 | [ADR-0026](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md) | Core-Only 2-mode multirate (`Live`/`Master` + `Box2`), latency-invariant `tau_eff >= 42.0` crossbar, and deterministic ControlBus GRA |
+| [ADR-0027](../../adr/0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md) | Minimum-phase 36-ERB ERBlet, 8-Domain UATT perceptual metrics, non-blocking creator advisories, and `min_certified_tier` stratification |
+| [ADR-0028](../../adr/0028-unified-quad-lfo-control-bus-and-op-t-binding.md) | Unified Quad-LFO `ControlBus` (4× Q0.192, Log-`u8` inertia, polyrhythmic `TSYN` lock), 48 kHz `Op-T` binding, and 5.0 s / 240,000-sample `Op-T` range |

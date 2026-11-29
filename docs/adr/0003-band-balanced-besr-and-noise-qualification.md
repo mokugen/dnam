@@ -14,7 +14,7 @@ requirements:
 
 # ADR-0003: Floor-Regularized Band-Balanced `bESR` & Rectangular Noise Qualification
 
-This record justifies the perceptual quality evaluation framework in [`../specs/architecture/psychoacoustic_quality_and_tiers.md`](../specs/architecture/psychoacoustic_quality_and_tiers.md) fulfilling [`REQ-2.1`–`REQ-2.3`](../requirements/system_goals_and_requirements.md#3-goal-2--perceptual-studio-quality-besr-parametric-control--quiet-stem-handling).
+This record justifies the historical band-balanced perceptual quality evaluation framework in [`../specs/architecture/psychoacoustic_quality_and_tiers.md`](../specs/architecture/psychoacoustic_quality_and_tiers.md) fulfilling [`REQ-2.1`–`REQ-2.3`](../requirements/system_goals_and_requirements.md#3-goal-2--perceptual-studio-quality-parametric-control--quiet-stem-handling).
 
 ## 1. Context: Why Plain Broadband `ESR` and Fixed High-Pass Pre-Emphasis Fail
 
@@ -39,3 +39,9 @@ Similarly, a 1st-order (`-6 dB/oct`) high-pass filter at `2.5 kHz` attenuates `8
 ## 3. Statistical Noise-Floor & Calibration Profiles
 
 For uniform quantizer step $\Delta = R_{\text{FS}} / 2^{B-1}$, quantizer variance is $\sigma_q^2 = \Delta^2 / 12$; finite-sample variance intervals use Gaussian, Hoeffding, or Empirical-Bernstein concentration bounds.
+
+---
+
+## Amendment Appendix
+
+- **2026-11-29T23:00:00Z:** Amended by [`ADR-0027`](0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md) to replace the legacy 4-metric / 8-loss evaluation role (`bESR`, `MR-IIR`, 33-band `LTAS`, `SegESR`) with the shared Paired Real-FFT + Minimum-Phase 36-band ERBlet Tight Frame (`8-Domain UATT` unified training loss, internal CI ceilings, and strictly non-blocking creator advisory `TierFidelityProfile`), while carrying forward per-output evaluation, label-free `R = 3` `+1.0 dB` empirical repeatability calibration, and `1.0 dB` chi-squared floor guards.

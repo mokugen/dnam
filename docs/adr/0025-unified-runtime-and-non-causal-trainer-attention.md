@@ -114,3 +114,9 @@ To match `SONA v4.0`'s expanded core and batched multi-stem training within stri
    - **Mobile-Constrained `1.43M int8` `Perceiver IO` Warm-Starter & Unchecked Neural Seed Override:** Rejected because the web trainer targets desktop workstations (`REQ-4.3`), not mobile handsets, and unchecked neural override violates `REQ-1.9` out-of-distribution guarantees.
    - **Unfloored Max-Norm `RBA`, Coarse Log-Only Delay Dictionary & `4,096`-Frame `EnvOT`:** Rejected because silent-band leakage crushes transients, log-only taps miss `1,566..3,000`-sample echo peaks, and `85 ms` windows truncate `250 ms` echo tails.
    - **Pure `StarCenter` Static-FIR Pass 2 Without Cross-Stem Contrastive FiLM Disentanglement:** Rejected because tone stacks and clean/dirty parallel paths collapse into non-parametric static FIR weights before `ControlBus` optimization begins.
+
+---
+
+## Amendment Appendix
+
+- **2026-11-29T23:00:00Z:** Amended by [`ADR-0027`](0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md) and [`ADR-0028`](0028-unified-quad-lfo-control-bus-and-op-t-binding.md): replaced the legacy 8-loss training objective with the unified `Min-Phase 36-ERB ERBlet` + `8-Domain UATT` loss (`#1` `36×4` 2D-RBA, `#3` `64×32` macro EnvOT/TF-Sinkhorn, `5-View` Domain 2b skewness, Domain 4 Phase-Invariant Diagonal Bispectrum), expanded `#2` post-CoreQuad GCC-PHAT to `240,000` lags (`524,288`-pt FFT, `5.0 s`), upgraded `#5` to a 4-pole `25 Hz` AA LPF + 4-observable (`Δlog E`, contrast, `ILD`, lag-1 `ITD`) up to 4-peak extractor + Pass 4 `(tau_up, tau_dn)` Log-`u8` inertia fitter, updated `#7` descriptors from Gabor to ERB-aligned spectral deltas, and added Pass 2 gauge-free `f_lane[0..4]` + differentiable `ControlBus` Quad-LFO optimization with automatic `lfo_lane_src` binding.

@@ -15,6 +15,7 @@ adrs:
   - ADR-0022
   - ADR-0024
   - ADR-0026
+  - ADR-0028
 ---
 
 # Op-T: Universal Transport, Granular Windowing & All-Pass Diffusion Operator
@@ -23,7 +24,9 @@ This specification defines Op-T (Transport), governing causal top-of-frame fract
 
 Op-T additionally specifies bounded-history coercive feedback loops with passive convex `M_fb`, bipolar `g_loop`, causal series coupling `M_series`, per-quad `ControlBus` routing, shimmer, unitary freeze, and fused `SO(4)` paraunitary Schroeder diffusion ([sona_architecture.md](../architecture/sona_architecture.md), [REQ-1.4, REQ-6.2](../../requirements/system_goals_and_requirements.md)).
 
-Every SONA Op-T read executes at `f_{s,vm} == f_{s,host}` inside a unified continuous 4-lane Top-of-Frame Causal Operator Crossbar pipeline before the `CoreOversampler` and 4-block Matryoshka core, while coercive loop writes update delay rings at frame end. This unified placement expresses pre-drive chorus, polyrhythmic rotary modulation with quadrature AM, and reverb-into-fuzz chains alongside post-core tape/BBD echoes, granular pitch shifters, barberpole sweeps, and shimmer/unitary holds strictly via learned weights ([ADR-0006](../../adr/0006-model-declared-delays-and-tank-feedback-guard.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [ADR-0024](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md), [ADR-0026](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md)).
+Every SONA Op-T read executes at `f_{s,vm} == f_{s,host}` inside a unified continuous 4-lane Top-of-Frame Causal Operator Crossbar pipeline before the `CoreOversampler` and 4-block Matryoshka core, while coercive loop writes update delay rings at frame end.
+
+This placement expresses pre-drive chorus, polyrhythmic rotary modulation with quadrature AM and per-lane 48 kHz ControlBus LFO binding, and reverb-into-fuzz chains alongside post-core echoes up to 5.0 s (240,000 samples @ 48 kHz), granular shifters, barberpole sweeps, and shimmer holds via learned weights ([ADR-0006](../../adr/0006-model-declared-delays-and-tank-feedback-guard.md), [ADR-0022..0028](../../adr/0028-unified-quad-lfo-control-bus-and-op-t-binding.md)).
 
 ---
 
@@ -51,7 +54,7 @@ Op-T separates standalone arbitrary-length delay lines with block max-tree feedb
 
 In compact `TransportQuad`s, Quad 0 places short lines (such as primes `[53]` and up to 56 samples) inline inside the 64-byte-aligned hot working set as 64 frame-major `fp16` vectors (512 B = 8 cache lines, fitting Lite 2× inside 4,608 B active-hot L1D), requiring zero heap allocations when `max_delay <= 56` and `req_frames[0] <= 64`.
 
-Longer lines (up to 48,000 reference samples at 48 kHz executing unconditionally at `f_{s,vm} == f_{s,host} <= 192 kHz`, capping 1 s expansion at 262,144 frames with up to 524,288 power-of-two capacity for longer tails without 384 kHz perimeter inflation) allocate power-of-two cold external delay buffers during load (`cap >= 128`) and wrap via bitmask `& (cap - 1)` with zero division.
+Longer lines (up to 240,000 reference samples, or 5.0 s at 48 kHz, executing unconditionally at `f_{s,vm} == f_{s,host} <= 192 kHz`, reaching 960,000 frames at 192 kHz within up to 1,048,576 = 2^20 power-of-two capacity without 384 kHz perimeter inflation or extra cold RAM on shorter delays) allocate power-of-two cold external delay buffers during load (`cap >= 128`) and wrap via bitmask `& (cap - 1)` with zero division.
 
 | Tier Profile | Quads | Delay Lines (M) | Inline Quad 0 (Hot Working Set) | Cold External Buffer Format |
 | :--- | :---: | :---: | :--- | :--- |
@@ -60,12 +63,12 @@ Longer lines (up to 48,000 reference samples at 48 kHz executing unconditionally
 | Pro | 3 | 12 | 64 frames `fp16` (512 B = 8 CL) | Optional `"fp16"` or `"f32"` (2 B or 4 B) |
 | Ultra | 4 | 16 | 64 frames `fp16` (512 B = 8 CL) | Optional `"fp16"` or `"f32"` (2 B or 4 B) |
 
-Each `TransportQuad` is serialized in the tier arena as a 128-byte little-endian descriptor (bytes 0..128) encoding 32-bit float delays and ramp spans, bipolar loop feedback, damping poles, half-precision modulation gains, `freeze_mix_fp16`, 48 kHz Schroeder delays, and mode-free flags. Op-T v4 per-quad extensions supply `M_fb` mixing (alpha, beta), lfo_rate_ratio_fp16[4], am_depth, eta_even, alpha_sum_fb, freeze_ortho_mix, and lower-triangular `M_series` ([dnam_binary_format.md](../containers/dnam_binary_format.md)):
+Each `TransportQuad` serializes in the tier arena as a 192-byte little-endian descriptor (128-byte base plus 64-byte v4 extension) encoding delays, ramp spans, bipolar feedback, damping poles, modulation gains, `freeze_mix_fp16`, Schroeder delays, `M_fb`, `M_series`, alpha_sum_fb, eta_even, freeze_ortho_mix, and `lfo_lane_src_packed` at bytes 168..170 (`reserved_v4_ext[0]`, +0 B growth) ([dnam_binary_format.md](../containers/dnam_binary_format.md)):
 
 | Wire Offset | Bytes | LE Type | Field Name | Clean-Room Role & Cold-Load Constraint |
 | :---: | :---: | :--- | :--- | :--- |
-| 0..16 | 16 | `f32le[4]` | `delay_samples[4]` | 48 kHz base per-lane delays (`[5.0, 48,000.0]` on self-feedback `TransportQuad`s; serialized `tau_eff` in `[42.0, 48,000.0]` on crossbar taps) |
-| 16..32 | 16 | `f32le[4]` | `ramp_spans_samples[4]` | 48 kHz base ramp spans per lane (`f32` avoids `fp16` overflow at `<= 192 kHz` host rates; modulatable via `ControlBus`) |
+| 0..16 | 16 | `f32le[4]` | `delay_samples[4]` | 48 kHz base per-lane delays (`[5.0, 240,000.0]` on self-feedback `TransportQuad`s; serialized `tau_eff` in `[42.0, 240,000.0]` on crossbar taps) |
+| 16..32 | 16 | `f32le[4]` | `ramp_spans_samples[4]` | 48 kHz base ramp spans per lane decoupled at `<= 48,000.0` (1.0 s @ 48 kHz; `f32` avoids `fp16` overflow at `<= 192 kHz`; modulatable via ControlBus) |
 | 32..56 | 24 | 6 × `f32le` | `g_loop`, `r_dc`, `damp_pole`, `lfo_rate_hz`, `ramp_rate_hz`, `reserved_52_56` | Bipolar loop feedback in `[-0.9990, +0.9990]`, 5 Hz DC pole, HF damp pole, LFO rate `[0, 16]` Hz, ramp rate `[-64.0, +64.0]` Hz, and reserved 0.0 at 52..56 |
 | 56..112 | 56 | 7 × `u16le[4]` | `lfo_depths_fp16[4]`, `lfo_phase_off_q16[4]`, `ramp_phase_off_q16[4]`, `input_gains_fp16[4]`, `wet_tap_l_fp16[4]`, `wet_tap_r_fp16[4]`, `allpass_g_fp16[4]` | Per-lane LFO depths/offsets, ramp phase offsets, injection gains, L/R wet tap gains, and Schroeder `allpass_g` in `[-0.75, 0.75]` |
 | 112..122 | 10 | 5 × `u16le` | `fb_psi_fp16`, `sigma_knee_fp16`, `freeze_mix_fp16`, `window_depth_fp16`, `scat_psi_fp16` | Givens rotation, unified loop limiter ceiling, passive `freeze_mix`, window depth, and `SO(4)` paraunitary scattering angle `[-pi, +pi]` (default 0.0) |
@@ -80,7 +83,7 @@ At runtime, each pure-wet active `TransportQuad` occupies a 216-byte 8-byte-alig
 | 0..64 | 64 | 16 × `f32` | `dc_x_prev[4]`, `dc_y_prev[4]`, `damp_state[4]`, `wet_dc_x[2]`, `wet_dc_y[2]` | 2-state Direct-Form I loop DC blockers, per-lane HF damp state, and stereo wet DC blockers |
 | 64..96 | 32 | 8 × `f32` | `delay_samples[4]`, `ramp_spans_samples[4]` | Effective-rate base delays and ramp spans |
 | 96..144 | 48 | 5 × 32-bit + 7 × `f32` | `write_ptr: u32`, `lfo_phase_q32: u32`, `lfo_inc_q32: u32`, `ramp_phase_q32: u32`, `ramp_inc_q32: i32`, `g_loop`, `r_dc`, `damp_pole`, `current_psi`, `cos_psi`, `sin_psi`, `wet_dc_pole` | Backward write cursor, LFO/ramp accumulators, loop/wet DC and damp poles, and cached Givens `(cos, sin)` |
-| 144..216 | 72 | `u16`/`u8` + pad | `we_hold_off[4]: u16` (inline hold offset; 32-bit counters in cold storage when `HAS_EXT`), `lfo_phase_off_q16[4]`, `ramp_phase_off_q16[4]`, `lfo_depths_fp16[4]`, `input_gains_fp16[4]`, `wet_tap_l_fp16[4]`, `wet_tap_r_fp16[4]`, 6 scalar `fp16` (`window_depth_fp16`, `freeze_mix_fp16`, `sigma_sat_fp16`, `inv_sigma_23_fp16`, `half_alpha_cubic_fp16`, `base_psi_fp16`), `flags: u8`, `_pad8: u8`, `_pad16: u16` | Hold offsets, per-lane Q16/`fp16` gains, scalar `fp16` params (`inv_sigma_23 = 2/(3*sigma_sat)`), and `flags` (`bit 0 = 0` reserved, `bit 1 = HAS_EXT`, `bit 2 = HOST_WRITE_LOCK`, bits 3..7 = 0) |
+| 144..216 | 72 | `u16`/`u8` + src | `we_hold_off[4]: u16` (inline hold offset; 32-bit counters in cold storage when `HAS_EXT`), `lfo_phase_off_q16[4]`, `ramp_phase_off_q16[4]`, `lfo_depths_fp16[4]`, `input_gains_fp16[4]`, `wet_tap_l_fp16[4]`, `wet_tap_r_fp16[4]`, 6 scalar `fp16` (`window_depth_fp16`, `freeze_mix_fp16`, `sigma_sat_fp16`, `inv_sigma_23_fp16`, `half_alpha_cubic_fp16`, `base_psi_fp16`), `flags: u8`, `_pad8: u8`, `lfo_lane_src_packed: u16` | Hold offsets, per-lane Q16/`fp16` gains, scalar `fp16` params (`inv_sigma_23 = 2/(3*sigma_sat)`), `flags` (`bit 0 = 0` reserved, `bit 1 = HAS_EXT`, `bit 2 = HOST_WRITE_LOCK`, bits 3..7 = 0), and `lfo_lane_src_packed` at bytes 214..216 (+0 B hot growth) |
 
 All active crossbar and TransportQuad blocks execute at `f_{s,vm} == f_{s,host}` (`rho_vm = 48_000.0 / f_{s,vm}`), enforcing `tau_eff >= 42.0` (`tau_ring_cb = tau_eff - D_os >= 5.0`) on crossbar taps and tau_min = 5.0 (`delay_int >= 5`) on self-feedback TransportQuads so 4-tap Catmull-Rom accesses remain at least 4 samples behind the newest frame in each 4-frame micro-chunk (`i_m1 = write_idx + 1 - delay_int <= write_idx - 4`). This preserves 0-ULP equivalence between 1-frame and 4-frame stepping (`ref[dsp.op-t.ring.q0-32-pointer]`), while standalone rings allow `tau >= 4.0`.
 
@@ -91,7 +94,7 @@ req_frames[q] = ceil(max_k((wire_delay_48k[q][k] + 0.5 * abs(wire_ramp_span_48k[
 dbrm_pow2_cap = (ext_ring_pow2_frames >= 7) ? (1 << ext_ring_pow2_frames) : 0
 decl_scaled   = ceil(f64(declared_max_delay_48k) * scale) + 8
 has_ext[q]    = (q > 0) || ((quad_wire_flags[0] & 0x02) != 0) || (max_k(wire_delay_48k[0][k] * scale) > 56.0) || (req_frames[0] > 64) || (ext_ring_pow2_frames >= 7)
-cap[q]        = !has_ext[q] ? 64 : clamp(next_pow2(max(128, req_frames[q], decl_scaled, dbrm_pow2_cap)), 128, 524_288)
+cap[q]        = !has_ext[q] ? 64 : clamp(next_pow2(max(128, req_frames[q], decl_scaled, dbrm_pow2_cap)), 128, 1_048_576)
 ```
 
 When `!has_ext[0]`, Quad 0 uses the 64-frame (512 B) inline `fp16` hot ring (0 B cold storage). Whenever `has_ext[q]` is true (always for expansion quads `q >= 1` on Full..Ultra, or when Quad 0 exceeds inline limits or selects `ext_f32`), cold load provisions `cap[q] >= 128` power-of-two frames in element format `(quad_wire_flags[q] & 0x02) != 0 ? f32 : fp16` (failing closed if caller-provided fixed arenas are undersized).
@@ -100,8 +103,8 @@ Active `TransportQuad` blocks rescale and clamp runtime parameters at cold load 
 
 | Parameter | Clamped Cold-Load Domain | Notes & Invariants |
 | :--- | :--- | :--- |
-| `delay_samples[0..4]` | `[5.0, max_tau]` self-FB; `[42.0 - D_os, max_tau]` crossbar (`[4.0, max_tau]` standalone) | ZOH-rescaled by `1 / rho_vm` from 48 kHz (`[5.0, 48,000.0]` self-FB or `[42.0, 48,000.0]` crossbar); `max_tau = cap - 3` if modulated else `cap - 2` |
-| `ramp_spans_samples[0..4]` | `[0.0, max_span]` samples | ZOH-rescaled by `1 / rho_vm` on cold load and modulatable via `ControlBus` `ramp_span_scale[q]`; `max_span = max(0.0, max_tau - 5.0)` |
+| `delay_samples[0..4]` | `[5.0, max_tau]` self-FB; `[42.0 - D_os, max_tau]` crossbar (`[4.0, max_tau]` standalone) | ZOH-rescaled by `1 / rho_vm` from 48 kHz (`[5.0, 240,000.0]` self-FB or `[42.0, 240,000.0]` crossbar); `max_tau = cap - 3` if modulated else `cap - 2` |
+| `ramp_spans_samples[0..4]` | `[0.0, min(48_000.0 / rho_vm, max_span)]` samples | ZOH-rescaled by `1 / rho_vm` from `[0.0, 48,000.0]` decoupled ramp-span cap on cold load and modulatable via `ramp_span_scale[q]`; `max_span = max(0.0, max_tau - 5.0)` |
 | `allpass_delays[0..4]` | `[0, 4,096]` samples (`<= 192 kHz`) | 48 kHz `u8 <= 255`; 0 sets `A_k` to unity with `y_1,k = x_1,k` and zero cold ring accesses while `R_even`/`R_odd` still run whenever not in full hold, with `[0; 4]` allocating 0 B cold ring RAM; nonzero lengths expand via `max(1, round(D_48k / rho_vm))` |
 | `allpass_g_fp16[0..4]` | `[-0.75, 0.75]` | Per-lane Schroeder all-pass coefficients tapered by `(1 - mu_freeze)` during feedback recirculation |
 | `g_loop` | `[-MAX_LOOP_GAIN_F32, +MAX_LOOP_GAIN_F32]` | Bipolar signed gain bounded by `±0x3F7F_BE76` (±0.9990) with `|g_loop_eff|` clamped by pitch-down energy limit (§2) |
@@ -368,6 +371,16 @@ To prevent multi-effect modulation collisions across `P_Q` active quads (such as
 | **Causal Series Coupling (`M_series`)** | Strictly lower-triangular `M_series[q_dst][q_src]` (`0 <= q_src < q_dst < P_Q`) feeding `y_{wet,q_src}` into quad `q_dst` input | Acyclic by construction (zero algebraic loops); models BBD → FDN, Chorus → Rotary, and Shifter → FDN |
 | **Post-Sum Feedback (`alpha_sum_fb`)** | Feeds normalized post-sum wet signal back into active quad loop injection (`|alpha_sum_fb| <= 0.5`) | Enables dual-grain regeneration without window-boundary amplitude holes |
 
+### 1.6 Per-Lane 48 kHz LFO Source Binding & Chebyshev-2 Skew
+
+`r[dsp.op-t.lfo.lane-binding]`
+
+Each `TransportQuad` lane selects either its local 48 kHz oscillator (nibble 0) or one of the four ControlBus `Q0.192` oscillators (nibbles 1..=4 mapped to LFO 0..3) through `lfo_lane_src_packed` at bytes 168..170 of the 192 B binary record (`reserved_v4_ext[0]`). Nibbles above 4 fail container validation immediately at load time.
+
+When bound to ControlBus LFO `j`, each 3 kHz (`K_ctrl`) control boundary latches `lfo_inc_lanes_q32[k] = round(lfo_inc_vm_q32[j] * ratio[k])`, snaps `lfo_phase_lanes_q32[k]` with `lfo_phase_off_q16[k] << 16` when `ratio[k] == 1.0`, and latches `lfo_lane_skew[k] = lfo_skew[j]`, inheriting polyrhythmic host tempo lock and speed inertia (`ADR-0028`).
+
+At 48 kHz (`f_{s,vm}`) host audio rate, every lane advances `lfo_phase_lanes_q32[k]` per sample by `lfo_inc_lanes_q32[k]` and evaluates quadrature via `eval_q32_quadrature_f32`, applying per-lane Chebyshev-2 skew `c_mod[k] = c[k] + beta_k * (2.0 * c[k]^2 - 1.0)` bounded cleanly inside `[5.0, max_tau]` when `lfo_lane_skew[k] != 0.0`; unbound lanes integrate `lfo_rate_ratio_fp16[k]` at 48 kHz independently.
+
 ---
 
 ## 2. Unified Continuous 4-Lane Windowing & Partition-of-Unity Regimes
@@ -513,7 +526,7 @@ Here $\mathbf{g}_{\mathbf{x}_1}$ and $\partial\mathcal{L}/\partial a_{\mathrm{di
 
 `r[dsp.op-t.ducking.vca]`
 
-In the SONA VM, compact 128 B wire / 216 B active-hot TransportQuads execute strictly pure-wet without per-quad VCA state (§1.1.1), routing ducking, gating, and sidechain expansion uniformly through SensoryQuad plus `ControlBus` slots 15 and 23 while stage `tank_dry_mix_fp16` (slot 22) blends direct pass-through ahead of `mono_out`.
+In the SONA VM, compact 192 B wire / 216 B active-hot TransportQuads execute strictly pure-wet without per-quad VCA state (§1.1.1), routing ducking, gating, and sidechain expansion uniformly through SensoryQuad plus `ControlBus` slots 15 and 23 while stage `tank_dry_mix_fp16` (slot 22) blends direct pass-through ahead of `mono_out`.
 
 Standalone generalized ducking VCA operators implement the 5-parameter `(tau_attack, tau_release, theta_duck, kappa_duck, g_duck_min)` formulation over `x_sidechain = 0.5 * (abs(in_l) + abs(in_r))`:
 

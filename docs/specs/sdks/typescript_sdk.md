@@ -32,13 +32,15 @@ adrs:
   - ADR-0024
   - ADR-0025
   - ADR-0026
+  - ADR-0027
+  - ADR-0028
 ---
 
 # TypeScript SDK (`@dnam-project/dnam`): Idiomatic TypeScript 7 Interface, Dual-Target N-API v10 + WASM SIMD128 Runtime, WebGPU Trainer & WebAudio Contract
 
 This specification defines the normative architecture, feature-module layout, TypeScript 7 typing and Biome hygiene rules, dual-target N-API v10 plus WebAssembly SIMD128 runtime invariants, WebGPU trainer driver, WebAudio `AudioWorklet` bridge, and native behavioral parity contracts for `@dnam-project/dnam` ([JavaScript SDK README](../../../packages/js/README.md)).
 
-The TypeScript SDK consumes the native runtime engine and shared mathematical kernels defined in the [Rust Implementation Specification](rust_sdk.md) for SONA v4.0 ([SONA architecture](../architecture/sona_architecture.md)). Design rationales and concurrency trade-offs appear in [`ADR-0013`](../../adr/0013-typescript-sdk-architecture-and-dual-target-runtime.md), [`ADR-0015`](../../adr/0015-realtime-host-concurrency-spsc-and-telemetry-seqlock.md), [`ADR-0022`](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [`ADR-0024`](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md), [`ADR-0025`](../../adr/0025-unified-runtime-and-non-causal-trainer-attention.md), and [`ADR-0026`](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md).
+The TypeScript SDK consumes the native runtime engine and shared mathematical kernels defined in the [Rust Implementation Specification](rust_sdk.md) for SONA v4.0 ([SONA architecture](../architecture/sona_architecture.md)). Rationales appear in [`ADR-0013`](../../adr/0013-typescript-sdk-architecture-and-dual-target-runtime.md), [`ADR-0015`](../../adr/0015-realtime-host-concurrency-spsc-and-telemetry-seqlock.md), [`ADR-0022`](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [`ADR-0024`](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md), [`ADR-0025`](../../adr/0025-unified-runtime-and-non-causal-trainer-attention.md), [`ADR-0026`](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md), [`ADR-0027`](../../adr/0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md), and [`ADR-0028`](../../adr/0028-unified-quad-lfo-control-bus-and-op-t-binding.md).
 
 ---
 
@@ -310,10 +312,20 @@ Mirrored definitions cover header metadata, I/O capabilities, slimmable tier pro
 | :--- | :--- | :--- |
 | Layer 0 `.dnam-bin` VM preamble (`"DNBN"` / `"DBRM"` / `"TSYN"`, `cext_len == 0`) | `DnamBinHeader`, `DnamBinRuntimeMeta`, `TempoSyncEntry` | Fixed-VM binary header, active-hot metadata (`128 <= shared_controls <= TSYN <= arena0_offset`), and tempo-sync `subdivision_override` table |
 | Top-level header & `metadata` (`"4.0.0"`, `"sona"`, 48000 Hz, `"dnam" \| "preview"`) | `ModelHeader`, `ModelMetadata` | Discriminants (`"4.0.0"`, `"sona"`, 48000 Hz, `"dnam" \| "preview"`), identity, and attribution |
-| `io_config`, `capabilities`, `leveling`, `slimmable_tiers` | `IoConfig`, `ModelCapabilities`, `LevelingConfig`, `SlimmableTiersConfig`, `TierProfile` | Channel topology, capabilities (without dedicated freeze flags), auto-unity leveling, and per-tier arena profiles (`[1,1,1,1]..[3,3,2,2]`) |
-| `crossbar_and_sensory`, `modal_convolver`, `transport`, `linear_readout`, `control_bus` | `CrossbarSensoryConfig`, `ModalConvolverConfig`, `TransportConfig`, `LinearReadoutConfig`, `ControlBusConfig` | `SensoryQuad` (Log-Knee VCA `[-5.0, +4.0]` octaves), `ModalConvolver` (`ErSparseBank` 8/16, `ro_pole_48k` optional), `Op-T v4` (`V_ceil = 4.0`), split `W_ro_head`, and 3 kHz `GRA` control bus (`K_ctrl = 16`) |
+| `io_config`, `capabilities`, `leveling`, `slimmable_tiers` | `IoConfig`, `ModelCapabilities`, `LevelingConfig`, `SlimmableTiersConfig`, `TierProfile`, `TierFidelityProfile`, `FidelityAdvisoryReport` | Channel topology, capabilities (without dedicated freeze flags), auto-unity leveling, per-tier arena profiles (`[1,1,1,1]..[3,3,2,2]`), optional `fidelityProfile?: TierFidelityProfile` (`schema_version = 1`), and non-blocking 8-Domain UATT advisories |
+| `crossbar_and_sensory`, `modal_convolver`, `transport`, `linear_readout`, `control_bus` | `CrossbarSensoryConfig`, `ModalConvolverConfig`, `TransportConfig`, `LinearReadoutConfig`, `ControlBusConfig` | `SensoryQuad` (Log-Knee VCA `[-5.0, +4.0]` octaves), `ModalConvolver` (`ErSparseBank` 8/16, `ro_pole_48k` optional), `Op-T v4` (`V_ceil = 4.0`, `lfoLaneSrcPacked`), split `W_ro_head`, and 3 kHz `GRA` control bus (`K_ctrl = 16`, `lfoOscillators: 2 \| 4`) |
 | `delay_histories`, `tensor_directory`, `controls_schema`, `presets` | `DelayHistoryEntry`, `TensorSliceEntry`, `ParameterDescriptor`, `ParameterCalibration`, `ParameterUiHints`, `Preset` | Delay capacities (`owner: "transport" \| "crossbar"`), 64 B-aligned tensor slices, 10 calibration roles, macro controls, and factory presets |
 | `metadata.signatures`, `authorized_devices`, `royalty_splits`, `distribution_policy`, `provenance` | `ModelSignatures`, `CreatorSignature`, `MarketplaceReceipt`, `AuthorizedDevice`, `RoyaltySplit`, `DistributionPolicy`, `DatasetProvenance`, `OemDeviceCertificate` | Cryptographic provenance, distribution policies, receipts, and OEM device certs |
+
+`TierProfile.fidelityProfile?: TierFidelityProfile` (`schemaVersion: 1`) and `FidelityAdvisoryReport` preserve strict `camelCase` JCS parity with [dnam_binary_format.md §5](../containers/dnam_binary_format.md#5-canonical-dnam-json-header-schema):
+
+| TypeScript Interface | Exact `camelCase` Members & Non-Blocking Contract |
+| :--- | :--- |
+| `TierFidelityProfile` | `{ readonly schemaVersion: 1; readonly tone: TierToneFidelity; readonly waveshape: TierWaveshapeFidelity; readonly dynamics: TierDynamicsFidelity; readonly modulationAm: TierModulationAmFidelity; readonly pitchMotion: TierPitchMotionFidelity; readonly stereo: TierStereoFidelity; readonly phaseLockDb: number; readonly artifacts: TierArtifactsFidelity; readonly repeatability: TierRepeatabilityFidelity; readonly meetsReferenceProfile: boolean }` |
+| `TierToneFidelity` & `TierWaveshapeFidelity` | `TierToneFidelity`: `{ ltasMaxDb, zoneWorstDb, zoneRmsDb: readonly [number, number, number, number], worstErbHz }`; `TierWaveshapeFidelity`: `{ harmFineDb, skewAmpErr, skewSlopeErr }` |
+| `TierDynamicsFidelity`, `TierModulationAmFidelity` & `TierPitchMotionFidelity` | `TierDynamicsFidelity`: `{ envRmsDb, crestErrDb }`; `TierModulationAmFidelity`: `{ amSlowDb, amRoughDb }`; `TierPitchMotionFidelity`: `{ fmVibCents, fmDetuneCents, spin2dDb }` |
+| `TierStereoFidelity`, `TierArtifactsFidelity` & `TierRepeatabilityFidelity` | `TierStereoFidelity`: `{ icErr, tailIcErr, ipdErr, ildStatDb, ildModDb }`; `TierArtifactsFidelity`: `{ subsonicDb, aliasZwickerDb, aliasPeakHz, ultrasonicDb }`; `TierRepeatabilityFidelity`: `{ phaseCoherence, envRepeatDb }` |
+| `FidelityAdvisoryReport` & `FidelityAdvisoryCallout` | `{ readonly schemaVersion: number; readonly meetsReferenceProfile: boolean; readonly hasHardwareRepeatabilityNotice?: boolean; readonly callouts: readonly FidelityAdvisoryCallout[]; readonly domains?: TierFidelityProfile }`, with callouts `{ domain, severity: "info" \| "notice" \| "advisory", title, message, metricValue, referenceValue, actionHint?: string }` (informational only; never blocks signing or publishing) |
 
 `decodeHeader(wireJson)` and `encodeHeader(header)` delegate validation and default population directly to the native schema validator ([Rust Implementation Specification](rust_sdk.md)), returning deeply frozen camelCase `ModelHeader` values or canonical snake_case wire JSON.
 

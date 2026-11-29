@@ -1300,6 +1300,43 @@ scope = "engine"
 [rules."dsp.ctrl.dispatch.sparse-and-active-ramps"]
 scope = "engine"
 
+# ==============================================================================
+# ADR-0027 & ADR-0028: Min-Phase ERBlet UATT Metrics & Unified Quad-LFO ControlBus
+# ==============================================================================
+[rules."qual.uatt.erblet-frame"]
+scope = "out-of-scope"
+reason = "Spec-first ADR-0027 ERBlet perceptual frame owned by dnam-train/dnam-capture (implemented in C4.1/C4.2)"
 
+[rules."qual.uatt.repeatability"]
+scope = "out-of-scope"
+reason = "Spec-first ADR-0027 hardware repeatability guard owned by dnam-capture/dnam-train (implemented in C4.1/C4.2)"
+
+[rules."qual.uatt.eight-domains"]
+scope = "out-of-scope"
+reason = "Spec-first ADR-0027 8-Domain UATT perceptual evaluation owned by dnam-train/dnam-capture (implemented in C4.1/C4.2)"
+
+[rules."qual.advisory.non-blocking"]
+scope = "engine"
+reason = "Spec-first ADR-0027 non-blocking TierFidelityProfile and FidelityAdvisoryReport owned by dnam-engine/@dnam-project/dnam (implemented and verified in C4.2)"
+
+[rules."qual.tiers.stratification"]
+scope = "out-of-scope"
+reason = "Spec-first ADR-0027 oracle-backed min_certified_tier stratification owned by dnam-fixtures/dnam-train (implemented in C4.4)"
+
+[rules."dsp.ctrl.lfo.quad-bank"]
+scope = "out-of-scope"
+reason = "Spec-first ADR-0028 Quad-LFO ControlBus bank and Log-u8 inertia owned by dnam-vm (implemented in C4.0b)"
+
+[rules."dsp.ctrl.dispatch.per-block-svf-and-slots"]
+scope = "out-of-scope"
+reason = "Spec-first ADR-0028 67-slot dynamic dispatch and per-block z_stage SVF scaling owned by dnam-vm (implemented in C4.0b)"
+
+[rules."dsp.tempo.polyrhythmic-lock"]
+scope = "out-of-scope"
+reason = "Spec-first ADR-0028 HostTempoPhaseLock polyrhythmic locking owned by dnam-vm/dnam-engine (implemented in C4.0b)"
+
+[rules."dsp.op-t.lfo.lane-binding"]
+scope = "out-of-scope"
+reason = "Spec-first ADR-0028 per-lane 48 kHz ControlBus LFO binding owned by dnam-vm (implemented in C4.0b)"
 
 

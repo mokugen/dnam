@@ -18,13 +18,14 @@ adrs:
   - ADR-0020
   - ADR-0022
   - ADR-0024
+  - ADR-0027
 ---
 
 # Single-File Cloud-Ready Project & Capture Vault Container (`.dnam-proj` / `DNPJ`)
 
 This specification defines the `.dnam-proj` (`"DNPJ"`, v4.0, `"architecture": "sona"`) Project & Capture Vault Binary Format using packed little-endian 64 B-aligned binary records.
 
-It pairs with [dnam_binary_format.md](dnam_binary_format.md) and `DNWB` white-box pipe headers (64-byte `DNWB` Header, wire framing version 1) to fulfill [REQ-3.1–REQ-3.3, REQ-5.3, REQ-8.1, REQ-8.2, REQ-8.8](../../requirements/system_goals_and_requirements.md), [ADR-0020](../../adr/0020-modular-monorepo-and-dnam-proj-container.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), and [ADR-0024](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md).
+It pairs with [dnam_binary_format.md](dnam_binary_format.md) and `DNWB` white-box pipe headers (64-byte `DNWB` Header, wire framing version 1) to fulfill [REQ-3.1–REQ-3.3, REQ-5.3, REQ-8.1, REQ-8.2, REQ-8.8](../../requirements/system_goals_and_requirements.md), [ADR-0020](../../adr/0020-modular-monorepo-and-dnam-proj-container.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [ADR-0024](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md), and [ADR-0027](../../adr/0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md).
 
 ---
 
@@ -144,13 +145,15 @@ Every chunk payload must also satisfy matching CRC-32C and SHA-256 digests over 
 | `DNWB` | 26..28 | 2 | `u16le` | `flags`: `1<<0 STRUCTURED_V1`, `1<<1 HAS_TRAJECTORIES`, `1<<2 HAS_FREEZE_WINDOW` (white-box fixture hold interval lowered to data-driven `ControlBus` `freeze_mix` slot 16 targets during training), bits 8..11 = `ch_mask` (`popcount(ch_mask)` matches active channels) |
 | `DNWB` | 28..36 | 8 | `u64le` | `payload_byte_len`: `<= MAX_DNWB_PAYLOAD_BYTES` = 64 MiB (67,108,864 B); followed by request (`u16le stem_id_len \|\| stem_id \|\| f32le[ctrl] \|\| u8[sw] \|\| f32le[ch*frames] \|\| opt. (u16le traj_count \|\| f32le[traj_count*frames]) \|\| opt. u64le[2] hold_window`) or response (`u16le stem_id_len \|\| stem_id \|\| f32le[out_ch*frames] \|\| internal_nodes`) |
 | `DNWB` | 36..64 | 28 | `u8[28]` | `reserved`: All `0x00` |
-| `DNPR` (256 B) | 0..64 | 64 | `16 × u32le` | Words 0..16: `w[0..7]` (`w[0] seq` odd=writing/even=consistent, `w[1] status\|phase<<8\|tier<<16\|permille<<20`, `w[2] step\|total<<16`, `w[3] stg_step\|stg_total<<16`, `w[4] best_loss f32`, `w[5] mr_iir f32`, `w[6] clamped_ctrls\|vis<<16`), `w[7..11] tier_besr_db[4]`, `w[11..15] tier_ltas_db[4]`, `w[15] = PROGRESS_MAGIC_DNPR = 0x444E_5052` |
-| `DNPR` | 64..256 | 192 | `48 × u32le` | Words 16..64: 16..32 `target_wave_i8[64]`, 32..48 `model_wave_i8[64]`, 48..56 `ltas_error_q20_i8[32]` (0.05 dB/step, ±6.35 dB), 56..64 `kautz_poles_q8[16]` (`16 × (r_u8, f_u8)`) |
+| `DNPR` (256 B) | 0..64 | 64 | `16 × u32le` | Words 0..16: `w[0..7]` (`w[0] seq` odd=writing/even=consistent, `w[1] status\|phase<<8\|tier<<16\|permille<<20`, `w[2] step\|total<<16`, `w[3] stg_step\|stg_total<<16`, `w[4] best_loss f32`, `w[5] phase_lock_db / dyn_env_db f32`, `w[6] clamped_ctrls\|vis<<16`), `w[7..11] tier_besr_db[4]` (per-tier `PhaseLock_dB` / `Dyn_env`), `w[11..15] tier_ltas_db[4]` (per-tier ERB `LTAS_max`), `w[15] = PROGRESS_MAGIC_DNPR = 0x444E_5052` |
+| `DNPR` | 64..256 | 192 | `48 × u32le` | Words 16..64: 16..32 `target_wave_i8[64]`, 32..48 `model_wave_i8[64]`, 48..56 `ltas_error_q20_i8[32]` (0.05 dB/step via `b_erb(i)` from 36 ERB bands, ±6.35 dB), 56..64 `kautz_poles_q8[16]` (`16 × (r_u8, f_u8)`) |
 | WAV `RIFF` | 0..12 | 12 | `4+u32le+4` | `"RIFF" \|\| riff_size u32le (>= 4, <= len-8) \|\| "WAVE"`, followed by even-padded `(id[4], len u32le, body[len], opt pad0)` chunks |
 | WAV `fmt ` | 0..16+ | >= 16 | LE fields | `audio_format` (1 = PCM, 3 = IEEE Float, `0xFFFE` = `WAVE_FORMAT_EXTENSIBLE` >= 40 B, `cbSize >= 22`), `channels >= 1`, `sample_rate_hz >= 1`, `avg_bytes_per_sec == sample_rate_hz * block_align`, `block_align == channels * container_bytes`, `bits_per_sample`: Int12 (2 B via `0xFFFE`), Int16 (2 B), Int24 (3 B), Int32 (4 B), Float32 (4 B, `SubFormat` 1/3 + `KSDATAFORMAT_SUBTYPE_TAIL`) |
 | WAV `data` | 0..8+ | `4+u32le+N` | PCM/`f32le` | Must follow `fmt ` chunk; finite Float32, exact multiple of `channels * container_bytes` bytes |
 
-Inside `DNPR` telemetry words 48..64, `ltas_error_q20_i8[32]` (bytes 192..224) quantizes `10 * log10((P_model[b] + floor) / (P_tgt[b] + floor)) * 20` clamped to `[-127, 127]` (0.05 dB/step over ±6.35 dB).
+Inside `DNPR` telemetry words 48..64, `ltas_error_q20_i8[32]` (bytes 192..224) preserves exact 256 B byte layout while carrying signed 0.05 dB ERBlet spectral deviations `10 * log10((P_model[b_erb(i)] + floor) / (P_tgt[b_erb(i)] + floor)) * 20` clamped to `[-127, 127]` (±6.35 dB), paired with UATT `PhaseLock_dB` / `Dyn_env` and ERB `LTAS_max` in words 5 and 7..15 (`ADR-0027`).
+
+Each slot i in 0..32 maps deterministically from the 36 Glasberg–Moore ERBlet bands (0..36 across `[20 Hz, min(20,000 Hz, 0.48 f_s)]`) via integer nearest-index projection `b_erb(i) = floor((i * 35 + 15) / 31)`, spanning endpoints 0..35 monotonically and aligning 1:1 with the UI's four EQ display groups (0..8 Bass, 8..18 Mids, 18..26 Presence, 26..32 Air).
 
 Words 56..64 (bytes 224..256) encode `kautz_poles_q8[16]` as `(r_u8, f_u8)` pairs where `r_u8 = round(clamp((r - 0.5) / 0.5, 0, 1) * 255)` and `f_u8 = round(clamp(ln(clamp(theta * sr / (2 * pi), 20, 20000) / 20) / ln(1000), 0, 1) * 255)`.
 
@@ -165,7 +168,7 @@ The manifest slice at `[manifest_offset .. manifest_offset + manifest_len)` stor
 | Envelope & Nested `base` Header | `version = "4.0.0"`, `container_kind = "dnam-proj"`, `base` (v4.0 JSON header with `base.container_kind = "dnam"`, `base.architecture = "sona"`) | Shares the exact validated v4.0 `"sona"` JSON header schema (`ref[container.dnam.jcs-header-schema]`). |
 | `project_meta`, `rig_routing` & `calibration_summary` | `project_meta.{project_id, rig_notes, updated_at}`, `rig_routing.{sample_rate_device_hz, bit_depth, input_channels, output_channels, reamp_send_channel}`, `calibration_summary` | Tracks project identity, native hardware rate (8..384 kHz), bit depth (`int12`, `int16`, `int24`, `int32`, `float32`), and 64-byte `CALB` v4 telemetry. |
 | `stems_registry` | Ordered `StemRegistryEntry` list (`stem_id`, `chunk_id`, `enabled`, `is_star_center`, `controls_meta`, `provenance`, `user_metadata`, `extracted_physics`) | Binds each stem's `chunk_id` (`u16` `STMC` `stem_index`), SHA-256 dry/wet `<f4` PCM provenance, and `DNAM-GRAM-INPUT-V3` fingerprint (REQ-3.2); optional `extracted_physics` carries the 12 physical descriptor fields defined below under strict unknown-key rejection. |
-| `audit_report` & `solver_telemetry` | `audit_report` (`AuditReport`), `solver_telemetry.{active_stem_count, total_solve_ms, tier_esr_db}` | Persists `O(P+M)` convex-hull BIBO clamps, deterministic 54-D `NW-PANAMA` corner recommendations inside `audit_report.prescriptions` (zero manifest key additions), and 4-tier ESR certification metrics across incremental vault edits. |
+| `audit_report` & `solver_telemetry` | `audit_report` (`AuditReport`), `solver_telemetry.{active_stem_count, total_solve_ms, tier_esr_db, fidelity_advisory?}` | Persists `O(P+M)` convex-hull BIBO clamps, deterministic 54-D `NW-PANAMA` recommendations inside `audit_report.prescriptions`, 4-tier ESR plus optional non-blocking `fidelity_advisory` (`FidelityAdvisoryReport` / `TierFidelityProfile` schema in [dnam_binary_format.md §5](dnam_binary_format.md#5-canonical-dnam-json-header-schema) and [psychoacoustic_quality_and_tiers.md §3](../architecture/psychoacoustic_quality_and_tiers.md#3-hard-safety-gates-vs-non-blocking-creator-advisory), never blocking vault export or signing) |
 
 Under `stems_registry[*].extracted_physics`, strict JCS schema decoding retains `delays_ms`, `lfo_freqs_hz`, and `decay_gains_lin` (number arrays, empty default), `detected_grain_size_ms` and `detected_pitch_shift_semitones` (numbers, 0.0 default), and adds seven optional defaulting capture fields:
 
