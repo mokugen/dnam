@@ -7,10 +7,10 @@ use napi_derive::napi;
 use crate::core::container::{
     build_dmu1_frame_core, build_dnam_container_core, build_reference_container_core,
     canonicalize_jcs_core, crc32c_compute_core, pack_uplo_u_f64_into_core, parse_dmu1_frame_core,
-    parse_schema_version_core, strip_container_to_tier_core, strip_v2_open_dnam_container_core,
+    parse_schema_version_core, strip_container_to_tier_core, strip_v4_open_dnam_container_core,
     unpack_uplo_u_f64_into_core, update_header_in_place_core, uplo_u_packed_len_core,
     validate_and_normalize_header_core, validate_container_with_key_core,
-    validate_v2_open_dnam_layout_core,
+    validate_v4_open_dnam_layout_core,
 };
 use crate::napi::{MutF64Slice, napi_err};
 
@@ -110,12 +110,10 @@ pub fn validate_container_with_key_native(
 
 #[napi]
 pub fn build_reference_container_native(
-    supports_freeze: Option<bool>,
     inputs: Option<u8>,
     output_mode: Option<String>,
 ) -> Result<Uint8Array> {
     let bytes = build_reference_container_core(
-        supports_freeze.unwrap_or(true),
         inputs.unwrap_or(2),
         output_mode.as_deref().unwrap_or("stereo"),
     )
@@ -205,16 +203,16 @@ pub fn parse_dmu1_frame_native(frame_bytes: Uint8Array) -> Result<String> {
 }
 
 #[napi]
-pub fn validate_v2_open_dnam_layout_native(container_bytes: Uint8Array) -> Result<String> {
-    validate_v2_open_dnam_layout_core(&container_bytes).map_err(napi_err)
+pub fn validate_v4_open_dnam_layout_native(container_bytes: Uint8Array) -> Result<String> {
+    validate_v4_open_dnam_layout_core(&container_bytes).map_err(napi_err)
 }
 
 #[napi]
-pub fn strip_v2_open_dnam_container_native(
+pub fn strip_v4_open_dnam_container_native(
     container_bytes: Uint8Array,
     target_tier: u8,
 ) -> Result<Uint8Array> {
-    strip_v2_open_dnam_container_core(&container_bytes, target_tier)
+    strip_v4_open_dnam_container_core(&container_bytes, target_tier)
         .map(Uint8Array::new)
         .map_err(napi_err)
 }

@@ -91,8 +91,10 @@ describe("Public API surface, 0-ULP behavioral parity, WASM denormals & performa
       "isDnamError",
       "parseSchemaVersion",
       "protectionProfiles",
+      "renderModes",
       "subdivisions",
       "tiers",
+      "transportJumpPolicies",
       "uploUPackedLength",
     ]);
   });

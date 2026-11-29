@@ -110,26 +110,16 @@ pub extern "C" fn dnam_wasm_control_space_to_normalized(
 pub extern "C" fn dnam_wasm_compute_zoh(
     sample_rate_train_hz: u32,
     sample_rate_host_hz: u32,
-    r_ac_train: f32,
-    r_dc_train: f32,
-    tau_ref_train: f32,
-    switch_xfade_train: u32,
-    out9_ptr: usize,
+    render_mode_code: u8,
+    out11_ptr: usize,
 ) -> i32 {
-    if out9_ptr == 0 {
-        return set_error("[DNAM-VALIDATION] null out9_ptr".to_string());
+    if out11_ptr == 0 {
+        return set_error("[DNAM-VALIDATION] null out11_ptr".to_string());
     }
-    match compute_zoh_core(
-        sample_rate_train_hz,
-        sample_rate_host_hz,
-        r_ac_train,
-        r_dc_train,
-        tau_ref_train,
-        switch_xfade_train,
-    ) {
+    match compute_zoh_core(sample_rate_train_hz, sample_rate_host_hz, render_mode_code) {
         Ok(arr) => {
-            if !write_f64_slice(out9_ptr, &arr) {
-                return set_error("[DNAM-VALIDATION] invalid out9_ptr".to_string());
+            if !write_f64_slice(out11_ptr, &arr) {
+                return set_error("[DNAM-VALIDATION] invalid out11_ptr".to_string());
             }
             0
         }

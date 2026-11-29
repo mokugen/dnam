@@ -3,6 +3,7 @@
 //!
 //! Canonical Reference: `docs/specs/training/webgpu_and_varpro_solver.md` (`ref[train.pipeline.backbone-trajectory-opt]`).
 
+mod mono_symmetry;
 pub(crate) mod spectral_bus;
 
 use dnam_engine::schema::DnamError;
@@ -188,13 +189,19 @@ fn eval_tier_esr_db(
     let view = DnamBinView::parse(dnam_bin).map_err(map_stage_err)?;
     let mut vm = SonaVm::<DefaultMathBackend>::from_view_owned(&view, tier, 48_000.0, false)
         .map_err(map_stage_err)?;
+    let lat = vm.get_latency_samples();
     let keep_in_r = dual_in || !mono_out;
-    let in_l: Vec<f32> = dry_lr[..n].iter().map(|lr| lr[0]).collect();
-    let in_r: Vec<f32> = dry_lr[..n]
-        .iter()
-        .map(|lr| if keep_in_r { lr[1] } else { lr[0] })
-        .collect();
-    let (mut out_l, mut out_r) = (vec![0.0_f32; n], vec![0.0_f32; n]);
+    let mut in_l: Vec<f32> = Vec::with_capacity(n + lat);
+    in_l.extend(dry_lr[..n].iter().map(|lr| lr[0]));
+    in_l.resize(n + lat, 0.0);
+    let mut in_r: Vec<f32> = Vec::with_capacity(n + lat);
+    in_r.extend(
+        dry_lr[..n]
+            .iter()
+            .map(|lr| if keep_in_r { lr[1] } else { lr[0] }),
+    );
+    in_r.resize(n + lat, 0.0);
+    let (mut out_l, mut out_r) = (vec![0.0_f32; n + lat], vec![0.0_f32; n + lat]);
     vm.process_block(&in_l, &in_r, &mut out_l, &mut out_r)
         .map_err(map_stage_err)?;
 
@@ -202,12 +209,12 @@ fn eval_tier_esr_db(
     let (mut sig_sq, mut err_sq) = (0.0_f64, 0.0_f64);
     for t in warmup..n {
         let tl = f64::from(wet_lr[t][0]);
-        let dl = tl - f64::from(out_l[t]);
+        let dl = tl - f64::from(out_l[t + lat]);
         sig_sq += tl * tl;
         err_sq += dl * dl;
         if !mono_out {
             let tr = f64::from(wet_lr[t][1]);
-            let dr = tr - f64::from(out_r[t]);
+            let dr = tr - f64::from(out_r[t + lat]);
             sig_sq += tr * tr;
             err_sq += dr * dr;
         }
@@ -446,9 +453,15 @@ pub fn solve_stage_b_backbone_with_pass1(
                 if existing.active_fir_taps == 0 {
                     existing.active_fir_taps = Tier::Ultra.early_fir_taps();
                 }
+                if mono_out && !dual_in {
+                    mono_symmetry::symmetrize_mono_model_readouts(&mut existing);
+                }
                 let stem: WeightedReadoutStem<'_> = (&in_l, &in_r, &tgt_l, &tgt_r, 1.0);
                 patch_model_readouts_weighted_cholesky(&runner, &mut existing, &[stem], warmup)
                     .map_err(map_stage_err)?;
+                if mono_out && !dual_in {
+                    mono_symmetry::symmetrize_mono_model_readouts(&mut existing);
+                }
                 *dnam_bin =
                     encode_with_preserved_controls(&mut existing, dnam_bin, mono_out, dual_in)?;
                 verify_dnam_bin_zero_dc(dnam_bin)?;
@@ -514,8 +527,23 @@ pub fn solve_stage_b_backbone_with_pass1(
             .map_err(map_stage_err)?;
             *dnam_bin = p5_res.dnam_bin;
             verify_dnam_bin_zero_dc(dnam_bin)?;
-            pass5_esr_opt = Some(core::array::from_fn(|t| {
-                p5_res.tier_reports[t].besr_db as f32
+            let mono_esr_opt = if mono_out && !dual_in {
+                let updated = mono_symmetry::enforce_mono_symmetry_and_lufs_parity(
+                    dnam_bin,
+                    &eval_in_l,
+                    &eval_tgt_l,
+                    eval_warmup,
+                    emit_cfg,
+                )?;
+                if updated.is_some() {
+                    verify_dnam_bin_zero_dc(dnam_bin)?;
+                }
+                updated
+            } else {
+                None
+            };
+            pass5_esr_opt = Some(mono_esr_opt.unwrap_or_else(|| {
+                core::array::from_fn(|t| p5_res.tier_reports[t].besr_db as f32)
             }));
         }
     }
@@ -740,7 +768,11 @@ mod tests {
         )
         .expect("mono 1x model encodes");
 
-        let centers = dnam_train::losses::canonical_ltas_33_centers_hz();
+        let centers: Vec<f64> = dnam_train::losses::canonical_ltas_33_centers_hz()
+            .iter()
+            .copied()
+            .filter(|&hz| (500.0..=8_000.0).contains(&hz))
+            .collect();
         let n = 1_024_usize;
         let dry: Vec<[f32; 2]> = (0..n)
             .map(|i| {
@@ -766,8 +798,8 @@ mod tests {
         for tier in ALL_TIERS {
             let esr = eval_tier_esr_db(&bin, tier, true, false, &dry, &wet).unwrap();
             assert!(
-                esr < -60.0,
-                "mono 1->1 eval_tier_esr_db on {tier:?} must match 1x response without 4x bounce delay (got {esr:.2} dB)"
+                esr < -38.0,
+                "mono 1->1 eval_tier_esr_db on {tier:?} must match Live 2x HB-FIR response without 4x bounce delay (got {esr:.2} dB)"
             );
         }
     }

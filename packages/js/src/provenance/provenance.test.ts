@@ -8,6 +8,7 @@ import "../node.js";
 
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
+import { Engine } from "../engine/engine.js";
 import { DnamError } from "../errors.js";
 import { withDriver } from "../internal/native/load.js";
 import { loadNodeDriverSync, loadNodeWasmDriverSync } from "../internal/native/napi.js";
@@ -33,7 +34,7 @@ import {
   encodeRecordDirectory,
   enforcePolicy,
   evaluateAnticlonePolicy,
-  extractStage3Fingerprint,
+  extractCabinetFingerprint,
   extractStructuralHash,
   generateTardosCode,
   hexToBytes,
@@ -111,11 +112,11 @@ describe("Provenance, Sealing, Envelopes & Watermarking", () => {
         );
 
         // 2. Dual-mechanism buyer watermarking + structural hash
-        const kappa64 = new Float32Array(64).fill(1.0);
+        const kappa32 = new Float32Array(32).fill(1.0);
         const qIdentity4x4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
         const gaugeArena = applyGaugeWatermark({
           arenaBytes: baseModel.arenaBytes,
-          kappa64,
+          kappa32,
           qBuyer4x4: qIdentity4x4,
         });
         const tardosCode = generateTardosCode({
@@ -141,12 +142,12 @@ describe("Provenance, Sealing, Envelopes & Watermarking", () => {
         expect(hashMaster.length).toBe(224);
         expect(structuralCosineSimilarity(hashMaster, hashGauge)).toBeCloseTo(1.0, 6);
 
-        const stage3Fp = extractStage3Fingerprint({
-          earlyFir128b: new Uint8Array(128),
+        const cabinetFp = extractCabinetFingerprint({
+          earlyFirBytes: new Uint8Array(256),
           kautzModalBytes: new Uint8Array(256),
           addedModes: 8,
         });
-        expect(stage3Fp.length).toBe(88);
+        expect(cabinetFp.length).toBe(120);
 
         const wmSeedHex = deriveWatermarkSeed({
           key32: mktSeed,
@@ -179,14 +180,58 @@ describe("Provenance, Sealing, Envelopes & Watermarking", () => {
           royaltySplits: splits,
           includeBuyerTierPrefixes: true,
         });
-        using mktModel = Model.build(mktHdr, buyerArena, { hasSignatures: true });
+        using mktModel = Model.build(mktHdr, buyerArena, {
+          hasSignatures: true,
+          trustedMarketplacePubkeyHex: mktPubkeyHex,
+        });
         const mktRes = verify(mktModel, {
           trustedMarketplacePubkeyHex: mktPubkeyHex,
         });
         expect(mktRes.status).toBe("marketplace_verified");
 
+        using mktLite = mktModel.withMaxTier("lite");
+        expect(mktLite.maxTier).toBe("lite");
+        expect(mktLite.tierArenas.full).toBeUndefined();
+        expect(verify(mktLite, { trustedMarketplacePubkeyHex: mktPubkeyHex }).status).toBe(
+          "marketplace_verified",
+        );
+
+        using mktEdited = mktModel.withHeader((hdr) => ({
+          ...hdr,
+          userMetadata: { note: "updated" },
+        }));
+        expect(mktEdited.header.userMetadata["note"]).toBe("updated");
+        expect(verify(mktEdited, { trustedMarketplacePubkeyHex: mktPubkeyHex }).status).toBe(
+          "marketplace_verified",
+        );
+
+        using mktReloaded = Model.from(mktModel.toBytes(), {
+          trustedMarketplacePubkeyHex: mktPubkeyHex,
+        });
+        using mktReloadedLite = mktReloaded.withMaxTier("lite");
+        using mktReloadedEdited = mktReloaded.withHeader((hdr) => ({
+          ...hdr,
+          userMetadata: { note: "reloaded" },
+        }));
+        expect(verify(mktReloadedLite, { trustedMarketplacePubkeyHex: mktPubkeyHex }).status).toBe(
+          "marketplace_verified",
+        );
+        expect(
+          verify(mktReloadedEdited, { trustedMarketplacePubkeyHex: mktPubkeyHex }).status,
+        ).toBe("marketplace_verified");
+        expect(mktReloadedEdited.header.userMetadata["note"]).toBe("reloaded");
+
+        expect(() =>
+          mktModel.withMaxTier("lite", { trustedMarketplacePubkeyHex: "00".repeat(32) }),
+        ).toThrow(DnamError);
+        expect(() =>
+          mktModel.withHeader((hdr) => ({ ...hdr, userMetadata: { note: "bad" } }), {
+            trustedMarketplacePubkeyHex: "00".repeat(32),
+          }),
+        ).toThrow(DnamError);
+
         const creatorMsg = buildCreatorSigningMessage("11".repeat(32), "22".repeat(32));
-        expect(creatorMsg.byteLength).toBe(64);
+        expect(creatorMsg.byteLength).toBe(172);
         const mktReceipt = mktHdr.metadata.signatures?.marketplaceReceipt;
         expect(mktReceipt).toBeDefined();
         if (mktReceipt) {
@@ -253,6 +298,81 @@ describe("Provenance, Sealing, Envelopes & Watermarking", () => {
           trustedMarketplacePubkeyHex: mktPubkeyHex,
         });
         expect(unsealedModel.name).toBe(mktModel.name);
+
+        using unsealedLite = unsealedModel.withMaxTier("lite");
+        using unsealedEdited = unsealedModel.withHeader((hdr) => ({
+          ...hdr,
+          userMetadata: { note: "unsealed_edit" },
+        }));
+        expect(verify(unsealedLite, { trustedMarketplacePubkeyHex: mktPubkeyHex }).status).toBe(
+          "marketplace_verified",
+        );
+        expect(verify(unsealedEdited, { trustedMarketplacePubkeyHex: mktPubkeyHex }).status).toBe(
+          "marketplace_verified",
+        );
+        expect(unsealedEdited.header.userMetadata["note"]).toBe("unsealed_edit");
+
+        // 4b. Device-allowlisted encrypted-arena Model: #loadOptions retention, defensive
+        // deviceSecret copy, protectionProfile routing in withMaxTier, negative wrong-key, dispose()
+        const encHdr = signMarketplaceReceipt({
+          header: creatorSignedHdr,
+          buyerArena,
+          marketplaceSeed: mktSeed,
+          marketplaceId: "dnam.store",
+          licenseId: "0192f6c0-0000-7000-8000-000000000002",
+          buyerHash: "bb".repeat(32),
+          licenseTier: "commercial_studio",
+          encryptionMode: "x25519_chacha20_arena",
+          arenaNonce96: bytesToHex(nonce12),
+          ephemeralPubkeyX25519: x25519PublicKey(ephSecret),
+          authorizedDevices: [
+            {
+              oemVendor: "darkglass",
+              modelCode: "anagram_rk3582",
+              deviceIdHash,
+              wrappedCek,
+            },
+          ],
+          royaltySplits: splits,
+          includeBuyerTierPrefixes: true,
+        });
+        const encryptedArenaBytes = chacha20XorArena({
+          arenaBytes: buyerArena,
+          key: cek,
+          nonce12,
+        });
+        const localSecretCopy = deviceSecret.slice();
+        const encModel = Model.build(encHdr, buyerArena, {
+          encryptedArenaBytes,
+          hasSignatures: true,
+          deviceIdHash,
+          deviceSecret: localSecretCopy,
+          trustedMarketplacePubkeyHex: mktPubkeyHex,
+        });
+        localSecretCopy.fill(0);
+
+        expect(encModel.protectionProfile).toBe("device_allowlisted");
+        using encLite = encModel.withMaxTier("lite");
+        using encEdited = encModel.withHeader((hdr) => ({
+          ...hdr,
+          userMetadata: { note: "enc_edit" },
+        }));
+        expect(encLite.maxTier).toBe("lite");
+        expect(encLite.tierArenas.full).toBeUndefined();
+        expect(encEdited.header.userMetadata["note"]).toBe("enc_edit");
+        expect(verify(encLite, { trustedMarketplacePubkeyHex: mktPubkeyHex }).status).toBe(
+          "marketplace_verified",
+        );
+        expect(verify(encEdited, { trustedMarketplacePubkeyHex: mktPubkeyHex }).status).toBe(
+          "marketplace_verified",
+        );
+
+        expect(() =>
+          encModel.withMaxTier("lite", { deviceSecret: new Uint8Array(32).fill(0x99) }),
+        ).toThrow(DnamError);
+
+        encModel.dispose();
+        expect(() => encModel.withMaxTier("lite")).toThrow(DnamError);
 
         // 5. Policy, Anti-cloning gate, DAU1/DME1/DMU1, HPKE slots, Record Dir, Preview containment
         enforcePolicy(baseModel, "open");
@@ -327,6 +447,185 @@ describe("Provenance, Sealing, Envelopes & Watermarking", () => {
         expect(() => parseDme1Plaintext(new Uint8Array([1, 2, 3]), ["aa".repeat(32)])).toThrow(
           DnamError,
         );
+      });
+    },
+  );
+
+  it.each(["napi", "wasm"] as const)(
+    "forwards Model #loadOptions into createEngine, new Engine, and Engine.reload on %s driver",
+    (driverKind) => {
+      // verify[sdk.ts.provenance.security-and-drm]
+      const driver = driverKind === "napi" ? loadNodeDriverSync() : loadNodeWasmDriverSync();
+      withDriver(driver, () => {
+        using baseModel = Model.reference();
+        const creatorSeed = new Uint8Array(32).fill(0x11);
+        const mktSeed = new Uint8Array(32).fill(0x22);
+        const oemSeed = new Uint8Array(32).fill(0x33);
+        const deviceSecret = new Uint8Array(32).fill(0x44);
+        const ephSecret = new Uint8Array(32).fill(0x55);
+        const cek = new Uint8Array(32).fill(0x66);
+        const nonce12 = new Uint8Array(12).fill(0x77);
+        const mktPubkeyHex = ed25519PublicKey(mktSeed);
+        const oemPubkeyHex = ed25519PublicKey(oemSeed);
+        const devicePubkeyBytes = hexToBytes(x25519PublicKey(deviceSecret));
+        const deviceIdHash = "aa".repeat(16);
+
+        const creatorSignedHdr = signCreatorHeader({
+          header: baseModel.header,
+          masterArena: baseModel.arenaBytes,
+          creatorSeed,
+          signerId: "did:web:dnam.audio:creators:alice",
+          includeTierPrefixes: true,
+        });
+        const buyerArena = applyTardosWatermark({
+          arenaBytes: baseModel.arenaBytes,
+          code7680: generateTardosCode({
+            marketplaceSecret: mktSeed,
+            modelId: "model-engine-01",
+            licenseId: "lic-engine-01",
+          }),
+          epsilon: 1e-4,
+        });
+        const splits = [
+          { recipientId: "alice", role: "amp_capture", shareBps: 7_000 },
+          { recipientId: "bob", role: "ir_cabinet", shareBps: 3_000 },
+        ] as const;
+
+        const mktHdr = signMarketplaceReceipt({
+          header: creatorSignedHdr,
+          buyerArena,
+          marketplaceSeed: mktSeed,
+          marketplaceId: "dnam.store",
+          licenseId: "0192f6c0-0000-7000-8000-000000000003",
+          buyerHash: "bb".repeat(32),
+          licenseTier: "commercial_studio",
+          royaltySplits: splits,
+          includeBuyerTierPrefixes: true,
+        });
+        using mktModel = Model.build(mktHdr, buyerArena, {
+          hasSignatures: true,
+          trustedMarketplacePubkeyHex: mktPubkeyHex,
+        });
+        using mktLite = mktModel.withMaxTier("lite");
+
+        const cert = signDeviceCertificate({
+          oemSeed,
+          oemVendor: "darkglass",
+          modelCode: "anagram_rk3582",
+          deviceIdHash,
+          pubkeyX25519: devicePubkeyBytes,
+        });
+        const sealedBytes = seal(mktModel, {
+          recipientCertificates: [cert],
+          trustedOemPubkeysHex: { darkglass: oemPubkeyHex },
+          marketplaceSeed: mktSeed,
+          ephemeralSecret: ephSecret,
+          cek,
+          nonce12,
+        });
+        using unsealedModel = unseal(sealedBytes, {
+          deviceIdHash,
+          deviceSecret,
+          trustedMarketplacePubkeyHex: mktPubkeyHex,
+        });
+
+        const wrappedCek = wrapDeviceCek({
+          ephemeralSecret: ephSecret,
+          devicePubkey: devicePubkeyBytes,
+          deviceIdHash,
+          cek,
+        });
+        const encHdr = signMarketplaceReceipt({
+          header: creatorSignedHdr,
+          buyerArena,
+          marketplaceSeed: mktSeed,
+          marketplaceId: "dnam.store",
+          licenseId: "0192f6c0-0000-7000-8000-000000000004",
+          buyerHash: "bb".repeat(32),
+          licenseTier: "commercial_studio",
+          encryptionMode: "x25519_chacha20_arena",
+          arenaNonce96: bytesToHex(nonce12),
+          ephemeralPubkeyX25519: x25519PublicKey(ephSecret),
+          authorizedDevices: [
+            {
+              oemVendor: "darkglass",
+              modelCode: "anagram_rk3582",
+              deviceIdHash,
+              wrappedCek,
+            },
+          ],
+          royaltySplits: splits,
+          includeBuyerTierPrefixes: true,
+        });
+        const encryptedArenaBytes = chacha20XorArena({
+          arenaBytes: buyerArena,
+          key: cek,
+          nonce12,
+        });
+        const secretCopy = deviceSecret.slice();
+        using encModel = Model.build(encHdr, buyerArena, {
+          encryptedArenaBytes,
+          hasSignatures: true,
+          deviceIdHash,
+          deviceSecret: secretCopy,
+          trustedMarketplacePubkeyHex: mktPubkeyHex,
+        });
+        secretCopy.fill(0);
+
+        const inL = new Float32Array(128);
+        const inR = new Float32Array(128);
+        for (let i = 0; i < 128; i++) {
+          inL[i] = Math.sin(i * 0.13) * 0.25;
+          inR[i] = Math.cos(i * 0.09) * 0.25;
+        }
+        const maxAudioDiff = (a: readonly Float32Array[], b: readonly Float32Array[]): number => {
+          let peak = 0;
+          for (let ch = 0; ch < 2; ch++) {
+            const ca = a[ch];
+            const cb = b[ch];
+            if (!ca || !cb) {
+              continue;
+            }
+            for (let i = 0; i < ca.length; i++) {
+              peak = Math.max(peak, Math.abs((ca[i] ?? 0) - (cb[i] ?? 0)));
+            }
+          }
+          return peak;
+        };
+
+        using mktEngine = mktModel.createEngine({ tier: "lite", sampleRate: 48_000 });
+        using directEngine = new Engine(mktModel, { tier: "lite", sampleRate: 48_000 });
+        using mktLiteEngine = mktLite.createEngine({ tier: "lite", sampleRate: 48_000 });
+        using unsealedEngine = unsealedModel.createEngine({ tier: "lite", sampleRate: 48_000 });
+        using encEngine = encModel.createEngine({ tier: "lite", sampleRate: 48_000 });
+
+        const refOut = mktEngine.process([inL, inR]);
+        expect(maxAudioDiff(refOut, directEngine.process([inL, inR]))).toBe(0);
+        expect(maxAudioDiff(refOut, mktLiteEngine.process([inL, inR]))).toBe(0);
+        expect(maxAudioDiff(refOut, unsealedEngine.process([inL, inR]))).toBe(0);
+        expect(maxAudioDiff(refOut, encEngine.process([inL, inR]))).toBe(0);
+
+        using unsignedModel = Model.from(baseModel.toBytes());
+        using reloadedEngine = unsignedModel.createEngine({ tier: "lite", sampleRate: 48_000 });
+        reloadedEngine.reload(mktLite, { tier: "lite", sampleRate: 48_000 });
+        expect(maxAudioDiff(refOut, reloadedEngine.process([inL, inR]))).toBe(0);
+
+        reloadedEngine.reload(encModel, { tier: "lite", sampleRate: 48_000 });
+        expect(maxAudioDiff(refOut, reloadedEngine.process([inL, inR]))).toBe(0);
+
+        // Fail-closed on wrong trust / wrong deviceSecret overrides
+        expect(() =>
+          mktModel.createEngine({ tier: "lite", trustedMarketplacePubkeyHex: "00".repeat(32) }),
+        ).toThrow(DnamError);
+        expect(() =>
+          encModel.createEngine({ tier: "lite", deviceSecret: new Uint8Array(32).fill(0x99) }),
+        ).toThrow(DnamError);
+        expect(() =>
+          reloadedEngine.reload(mktLite, { trustedMarketplacePubkeyHex: "00".repeat(32) }),
+        ).toThrow(DnamError);
+        expect(() =>
+          reloadedEngine.reload(encModel, { deviceSecret: new Uint8Array(32).fill(0x99) }),
+        ).toThrow(DnamError);
       });
     },
   );

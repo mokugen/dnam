@@ -145,14 +145,15 @@ pub fn write_inline_cp1_if_fits(arena: &mut [u8], cp1_slots: &[Cp1ContributorSlo
     };
     let a0_cb = &mut a0.control_bus_lite;
     a0_cb.cp1_dir = Cp1InlineDirWire::new_zeroed();
-    a0_cb.cp1_base.fill(0);
+    a0_cb.reserved_gra_scalars.fill(0);
+    a0_cb.gra_lite.fill(0);
 
     let mut scratch_a3 = Arena3ControlBusWire::new_zeroed();
     let a3_cb = ultra_buf
         .and_then(|u| Arena3UltraDeltaWire::mut_from_prefix(u).ok())
         .map(|(a3, _)| &mut a3.control_bus_ultra_delta)
         .unwrap_or(&mut scratch_a3);
-    a3_cb.cp1_ultra.fill(0);
+    a3_cb.gra_ultra_delta.fill(0);
 
     if cp1_slots.is_empty() {
         return;
@@ -175,8 +176,9 @@ pub fn write_inline_cp1_if_fits(arena: &mut [u8], cp1_slots: &[Cp1ContributorSlo
     let packed = pack_cp1_slots_into_wire(cp1_slots, num_controls, has_ultra, a0_cb, a3_cb);
     if !matches!(packed, Ok(ref overflow) if overflow.is_empty()) {
         a0_cb.cp1_dir = Cp1InlineDirWire::new_zeroed();
-        a0_cb.cp1_base.fill(0);
-        a3_cb.cp1_ultra.fill(0);
+        a0_cb.reserved_gra_scalars.fill(0);
+        a0_cb.gra_lite.fill(0);
+        a3_cb.gra_ultra_delta.fill(0);
     }
 }
 

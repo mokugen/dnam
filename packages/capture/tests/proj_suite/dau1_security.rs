@@ -12,7 +12,7 @@ use dnam_capture::whitebox::{DnwbCommand, FaustRunner, SpiceRunner, write_dnwb_s
 use dnam_capture::{DistillationTarget, StemResponse, StemStimulus, StimulusFrame};
 use dnam_engine::container::{
     DnamContainerView, build_dmu1_mutable_frame, build_dnam_container_from_dnam_bin,
-    build_v3_open_dnam_container,
+    build_v4_open_dnam_container,
 };
 use dnam_engine::provenance::{
     Dau1Envelope, DefaultCryptoProvider, RustCryptoProvider, VerificationStatus,
@@ -185,7 +185,7 @@ fn build_dnam_proj_container_with_crypto_unchecked(
     dir_bytes.extend_from_slice(&e1.to_bytes());
     let mut pre = DnamProjPreamble {
         magic: dnam_capture::proj::DNPJ_MAGIC,
-        version_major: 3,
+        version_major: dnam_capture::proj::PROJ_VERSION_MAJOR,
         version_minor: 0,
         lifecycle_flags: (1 << 4) | (1 << 5) | (1 << 6),
         chunk_count: 2,
@@ -254,7 +254,7 @@ fn test_v2_dau1_relocated_buyer_tier_distribution_policy_and_dmu1_schema_merges(
     let t3 = vec![0x44u8; ARENA_TIER_BYTES[3] - ARENA_TIER_BYTES[2]];
 
     let unsigned_dnam =
-        build_v3_open_dnam_container(&hdr_json, &shared_1ctrl, &[0u8; 64], &[&t0], None, 0)
+        build_v4_open_dnam_container(&hdr_json, &shared_1ctrl, &[0u8; 64], &[&t0], None, 0)
             .unwrap();
     let unsigned_view =
         DnamContainerView::from_bytes(&unsigned_dnam, &DefaultCryptoProvider::default()).unwrap();
@@ -265,14 +265,14 @@ fn test_v2_dau1_relocated_buyer_tier_distribution_policy_and_dmu1_schema_merges(
     assert!(!unsigned_view.preamble.has_signatures());
 
     let bad_ak1 =
-        build_v3_open_dnam_container(&hdr_json, &shared_1ctrl, &[0u8; 64], &[&t0], None, 1)
+        build_v4_open_dnam_container(&hdr_json, &shared_1ctrl, &[0u8; 64], &[&t0], None, 1)
             .unwrap();
     assert!(DnamContainerView::from_bytes(&bad_ak1, &DefaultCryptoProvider::default()).is_err());
 
     let mut tampered_dau1 = vec![0u8; 160];
     tampered_dau1[0..8].copy_from_slice(b"DAU1\x09\x00\x00\x00");
     let bad_dau1 =
-        build_v3_open_dnam_container(&hdr_json, &shared_1ctrl, &tampered_dau1, &[&t0], None, 0)
+        build_v4_open_dnam_container(&hdr_json, &shared_1ctrl, &tampered_dau1, &[&t0], None, 0)
             .unwrap();
     assert!(DnamContainerView::from_bytes(&bad_dau1, &DefaultCryptoProvider::default()).is_err());
 
@@ -282,7 +282,7 @@ fn test_v2_dau1_relocated_buyer_tier_distribution_policy_and_dmu1_schema_merges(
     let m_pk = RustCryptoProvider::ed25519_pubkey_from_seed(&m_seed);
     let hdr_sha = sha256_digest(&hdr_json);
 
-    let master_probe = build_v3_open_dnam_container(
+    let master_probe = build_v4_open_dnam_container(
         &hdr_json,
         &shared_1ctrl,
         &[0u8; 174],
@@ -318,7 +318,7 @@ fn test_v2_dau1_relocated_buyer_tier_distribution_policy_and_dmu1_schema_merges(
     }
     .to_bytes()
     .unwrap();
-    let buyer_probe = build_v3_open_dnam_container(
+    let buyer_probe = build_v4_open_dnam_container(
         &hdr_json,
         &shared_1ctrl,
         &probe_env_bytes,
@@ -359,7 +359,7 @@ fn test_v2_dau1_relocated_buyer_tier_distribution_policy_and_dmu1_schema_merges(
         128,
     )
     .unwrap();
-    let reloc_dnam = build_v3_open_dnam_container(
+    let reloc_dnam = build_v4_open_dnam_container(
         &hdr_json,
         &shared_1ctrl,
         &env_reloc.to_bytes().unwrap(),
@@ -390,7 +390,7 @@ fn test_v2_dau1_relocated_buyer_tier_distribution_policy_and_dmu1_schema_merges(
     ));
 
     let bad_dmu = build_dmu1_mutable_frame(br#"{"evil_unknown":1}"#, 48).unwrap();
-    let bad_dmu_dnam = build_v3_open_dnam_container(
+    let bad_dmu_dnam = build_v4_open_dnam_container(
         &hdr_json,
         &shared_1ctrl,
         &[0u8; 64],
@@ -406,7 +406,7 @@ fn test_v2_dau1_relocated_buyer_tier_distribution_policy_and_dmu1_schema_merges(
         allowed_protection_profiles: vec![DnamProtectionProfile::EnclaveSealed],
         allowed_oem_vendors: Vec::new(),
     });
-    let illegal_open_dnam = build_v3_open_dnam_container(
+    let illegal_open_dnam = build_v4_open_dnam_container(
         &enclave_hdr.to_json_vec().unwrap(),
         &shared_1ctrl,
         &[0u8; 64],

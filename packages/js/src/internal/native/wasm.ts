@@ -31,12 +31,12 @@ import {
   wasmParseDmu1Frame,
   wasmParseSchemaVersion,
   wasmStripContainerToTier,
-  wasmStripV2OpenDnamContainer,
+  wasmStripV4OpenDnamContainer,
   wasmUnpackUploUF64Into,
   wasmUpdateHeaderInPlace,
   wasmValidateAndNormalizeHeader,
   wasmValidateContainer,
-  wasmValidateV2OpenDnamLayout,
+  wasmValidateV4OpenDnamLayout,
 } from "./wasm/container.js";
 import type { RawWasmExports } from "./wasm/exports.js";
 import { WasmControlSpaceHandle, WasmEngineHandle } from "./wasm/handles.js";
@@ -112,7 +112,7 @@ import {
   wasmApplyIsometricGaugeWatermark,
   wasmApplyTardosWatermark,
   wasmDeriveWatermarkSeedHex,
-  wasmExtractStage3Fingerprint,
+  wasmExtractCabinetFingerprint,
   wasmExtractStructuralHash,
   wasmGenerateTardosCode,
   wasmScoreTardosWatermark,
@@ -143,15 +143,36 @@ export class WasmDriver implements NativeDriver {
   createEngine(options: CreateNativeEngineOptions): NativeEngineHandle {
     const backendCode = backendToCode(options.backend);
     const ptr = this.#mem.withBytes(options.containerBytes, (cPtr, cLen) =>
-      this.#mem.exports.dnam_wasm_engine_create(
-        cPtr,
-        cLen,
-        options.tier,
-        options.sampleRateHz,
-        backendCode,
-        options.maxSupportedTier ?? -1,
-        options.offlineBounce ? 1 : 0,
-        options.maximizeTierOnBounce === false ? 0 : 1,
+      this.#mem.withString(options.deviceIdHash, (idPtr, idLen) =>
+        this.#mem.withBytes(options.deviceSecret, (secPtr, secLen) =>
+          this.#mem.withString(options.trustedMarketplacePubkeyHex, (mktPtr, mktLen) => {
+            try {
+              const argsPtr = this.#mem.smallU32Ptr;
+              const u32 = this.#mem.u32();
+              const base = argsPtr >>> 2;
+              u32[base] = cPtr >>> 0;
+              u32[base + 1] = cLen >>> 0;
+              u32[base + 2] = options.sampleRateHz >>> 0;
+              u32[base + 3] = idPtr >>> 0;
+              u32[base + 4] = idLen >>> 0;
+              u32[base + 5] = secPtr >>> 0;
+              u32[base + 6] = secLen >>> 0;
+              u32[base + 7] = mktPtr >>> 0;
+              u32[base + 8] = mktLen >>> 0;
+              u32[base + 9] = (options.maxSupportedTier ?? -1) | 0;
+              const u8 = this.#mem.u8();
+              u8[argsPtr + 40] = options.tier & 0xff;
+              u8[argsPtr + 41] = backendCode & 0xff;
+              u8[argsPtr + 42] = options.offlineBounce ? 1 : 0;
+              u8[argsPtr + 43] = options.maximizeTierOnBounce === false ? 0 : 1;
+              return this.#mem.exports.dnam_wasm_engine_create(argsPtr);
+            } finally {
+              if (secPtr !== 0 && secLen > 0) {
+                this.#mem.u8().fill(0, secPtr, secPtr + secLen);
+              }
+            }
+          }),
+        ),
       ),
     );
     if (ptr === 0) {
@@ -222,14 +243,14 @@ export class WasmDriver implements NativeDriver {
     return wasmParseDmu1Frame(this.#mem, ...args);
   }
 
-  validateV2OpenDnamLayout(...args: Parameters<NativeDriver["validateV2OpenDnamLayout"]>): string {
-    return wasmValidateV2OpenDnamLayout(this.#mem, ...args);
+  validateV4OpenDnamLayout(...args: Parameters<NativeDriver["validateV4OpenDnamLayout"]>): string {
+    return wasmValidateV4OpenDnamLayout(this.#mem, ...args);
   }
 
-  stripV2OpenDnamContainer(
-    ...args: Parameters<NativeDriver["stripV2OpenDnamContainer"]>
+  stripV4OpenDnamContainer(
+    ...args: Parameters<NativeDriver["stripV4OpenDnamContainer"]>
   ): Uint8Array {
-    return wasmStripV2OpenDnamContainer(this.#mem, ...args);
+    return wasmStripV4OpenDnamContainer(this.#mem, ...args);
   }
 
   uploUPackedLen(nDim: number): number {
@@ -450,10 +471,10 @@ export class WasmDriver implements NativeDriver {
     return wasmDeriveWatermarkSeedHex(this.#mem, ...args);
   }
 
-  extractStage3Fingerprint(
-    ...args: Parameters<NativeDriver["extractStage3Fingerprint"]>
+  extractCabinetFingerprint(
+    ...args: Parameters<NativeDriver["extractCabinetFingerprint"]>
   ): Float64Array {
-    return wasmExtractStage3Fingerprint(this.#mem, ...args);
+    return wasmExtractCabinetFingerprint(this.#mem, ...args);
   }
 
   catmullRomHermite(sM1: number, s0: number, s1: number, s2: number, mu: number): number {

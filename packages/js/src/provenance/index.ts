@@ -66,7 +66,7 @@ export {
   applyGaugeWatermark,
   applyTardosWatermark,
   deriveWatermarkSeed,
-  extractStage3Fingerprint,
+  extractCabinetFingerprint,
   extractStructuralHash,
   generateTardosCode,
   scoreTardosWatermark,

@@ -10,13 +10,19 @@ import { DnamError } from "../errors.js";
 import {
   coerceAudioChannels,
   coerceBackend,
+  coerceSubdivision,
   coerceTierIndex,
   tierFromIndex,
 } from "../internal/coerce.js";
 import { registerDisposable } from "../internal/handle.js";
 import { type NativeEngineHandle, TELEMETRY_F64_LEN } from "../internal/native/driver.js";
 import { getActiveDriver } from "../internal/native/load.js";
-import { type Model, registerModelEngineFactory } from "../model/model.js";
+import {
+  cloneModelLoadOptions,
+  type Model,
+  type ModelLoadOptions,
+  registerModelEngineFactory,
+} from "../model/model.js";
 import { ControlSpace } from "../parameters/clamp.js";
 import type { ParameterBackend } from "../parameters/parameter.js";
 import { ParameterMap } from "../parameters/parameter-map.js";
@@ -31,6 +37,7 @@ import type {
   Subdivision,
   Tier,
   TierInput,
+  TransportJumpPolicy,
 } from "../types.js";
 import {
   averageStereoToMono,
@@ -38,14 +45,14 @@ import {
   resolveOutputBuffers,
   validateOutputBuffers,
 } from "./io-buffers.js";
-import { type BypassOptions, createStateScope, type FreezeOptions } from "./state-scopes.js";
+import { type BypassOptions, createStateScope } from "./state-scopes.js";
 import { createEngineTransformStream, type StreamOptions } from "./stream.js";
 import { decodeTelemetryF64, type TelemetrySnapshot } from "./telemetry.js";
 
 /**
  * Options for `new Engine(model, options)` and `model.createEngine(options)`.
  */
-export interface EngineOptions {
+export interface EngineOptions extends ModelLoadOptions {
   readonly sampleRate?: number;
   readonly tier?: TierInput | string;
   readonly backend?: Backend | string;
@@ -118,7 +125,7 @@ export interface BounceOptions {
 /**
  * Options for `engine.reload(model, options)`.
  */
-export interface ReloadOptions {
+export interface ReloadOptions extends ModelLoadOptions {
   readonly tier?: TierInput | string;
   readonly sampleRate?: number;
 }
@@ -168,17 +175,32 @@ export class Engine<TParams extends ParameterValueMap = Record<string, number | 
     const backendStr = coerceBackend(options?.backend ?? "auto");
 
     const driver = getActiveDriver();
-    const handle = driver.createEngine({
-      containerBytes: model.toBytes(),
-      tier: tierIdx,
-      sampleRateHz,
-      backend: backendStr,
-      ...(maxTierIdx !== undefined ? { maxSupportedTier: maxTierIdx } : {}),
-      ...(options?.offlineBounce !== undefined ? { offlineBounce: options.offlineBounce } : {}),
-      ...(options?.maximizeTierOnBounce !== undefined
-        ? { maximizeTierOnBounce: options.maximizeTierOnBounce }
-        : {}),
-    });
+    const resolvedAuth = cloneModelLoadOptions(model, options);
+    let handle: NativeEngineHandle;
+    try {
+      handle = driver.createEngine({
+        containerBytes: model.toBytes(),
+        tier: tierIdx,
+        sampleRateHz,
+        backend: backendStr,
+        ...(maxTierIdx !== undefined ? { maxSupportedTier: maxTierIdx } : {}),
+        ...(options?.offlineBounce !== undefined ? { offlineBounce: options.offlineBounce } : {}),
+        ...(options?.maximizeTierOnBounce !== undefined
+          ? { maximizeTierOnBounce: options.maximizeTierOnBounce }
+          : {}),
+        ...(resolvedAuth?.deviceIdHash !== undefined
+          ? { deviceIdHash: resolvedAuth.deviceIdHash }
+          : {}),
+        ...(resolvedAuth?.deviceSecret !== undefined
+          ? { deviceSecret: resolvedAuth.deviceSecret }
+          : {}),
+        ...(resolvedAuth?.trustedMarketplacePubkeyHex !== undefined
+          ? { trustedMarketplacePubkeyHex: resolvedAuth.trustedMarketplacePubkeyHex }
+          : {}),
+      });
+    } finally {
+      resolvedAuth?.deviceSecret?.fill(0);
+    }
 
     this.#handle = handle;
     this.#controlSpace = ControlSpace.from<TParams>(model);
@@ -355,14 +377,15 @@ export class Engine<TParams extends ParameterValueMap = Record<string, number | 
   }
 
   /**
-   * Algorithmic lookahead latency in samples (`0` in real-time mode, `12` in `4x` bounce mode).
+   * Algorithmic lookahead latency in samples (`7` in Live real-time mode; `37` @ `44.1..96 kHz`,
+   * `31` @ `176.4/192 kHz`, `0` @ `352.8/384 kHz` in Master bounce mode).
    */
   get latencySamples(): number {
     return this.#ensureHandle().latencySamples();
   }
 
   /**
-   * Whether `4x` polyphase offline bounce mode is enabled.
+   * Whether linear-phase polyphase oversampled offline bounce mode is enabled.
    */
   get offlineBounce(): boolean {
     return this.#ensureHandle().offlineBounce();
@@ -384,17 +407,24 @@ export class Engine<TParams extends ParameterValueMap = Record<string, number | 
   }
 
   /**
-   * Whether the loaded model supports Stage IV captured hardware freeze.
+   * Synchronizes host transport beat position (`beatPos`, `bpm`, optional `subdivision`,
+   * `phaseOffsetQ32`, and `jumpPolicy`) into the LFO / transport clock and returns the count of
+   * updated parameters.
    */
-  get supportsFreeze(): boolean {
-    return this.#ensureHandle().supportsFreeze();
-  }
-
-  /**
-   * Whether Stage IV hardware freeze is currently engaged.
-   */
-  get isFrozen(): boolean {
-    return this.#ensureHandle().isFrozen();
+  syncTransportBeatPhase(options: {
+    readonly beatPos: number;
+    readonly bpm: number;
+    readonly subdivision?: Subdivision | string;
+    readonly phaseOffsetQ32?: number;
+    readonly jumpPolicy?: TransportJumpPolicy;
+  }): number {
+    return this.#ensureHandle().syncTransportBeatPhase(
+      options.beatPos,
+      options.bpm,
+      options.subdivision !== undefined ? coerceSubdivision(options.subdivision) : undefined,
+      options.phaseOffsetQ32 ?? 0,
+      options.jumpPolicy,
+    );
   }
 
   /**
@@ -499,72 +529,18 @@ export class Engine<TParams extends ParameterValueMap = Record<string, number | 
   }
 
   /**
-   * Sets the Stage IV captured hardware freeze state directly.
-   */
-  setFreeze(frozen: boolean, options?: FreezeOptions): this {
-    const h = this.#ensureHandle();
-    if (frozen && !h.supportsFreeze()) {
-      throw new DnamError(
-        "ERR_DNAM_PARAMETER",
-        `Model '${this.#model.name}' does not support Stage IV hardware freeze`,
-      );
-    }
-    if (options?.amount !== undefined) {
-      h.setFreezeAmount(options.amount);
-    }
-    h.setFreeze(frozen);
-    return this;
-  }
-
-  /**
-   * Engages Stage IV captured hardware freeze and returns a `StateScope` that restores the prior
-   * freeze state when `.restore()` or `using` (`[Symbol.dispose]()`) completes
-   * (`ref[sdk.ts.api.disposable-scopes]`).
-   */
-  freeze(options?: FreezeOptions): StateScope {
-    const h = this.#ensureHandle();
-    if (!h.supportsFreeze()) {
-      throw new DnamError(
-        "ERR_DNAM_PARAMETER",
-        `Model '${this.#model.name}' does not support Stage IV hardware freeze`,
-      );
-    }
-    const prevFrozen = h.isFrozen();
-    h.setFreezeAmount(options?.amount ?? 1.0);
-    h.setFreeze(true);
-    return createStateScope(() => {
-      if (!this.#disposed) {
-        this.#handle.setFreeze(prevFrozen);
-      }
-    });
-  }
-
-  /**
-   * Executes `fn` while Stage IV hardware freeze is engaged and restores the prior freeze state
-   * in a `finally` block.
-   */
-  withFreeze<T>(optionsOrFn: FreezeOptions | (() => T), maybeFn?: () => T): T {
-    const options = typeof optionsOrFn === "function" ? undefined : optionsOrFn;
-    const fn = typeof optionsOrFn === "function" ? optionsOrFn : maybeFn;
-    if (!fn) {
-      throw new DnamError("ERR_DNAM_VALIDATION", "withFreeze requires a callback function");
-    }
-    const scope = this.freeze(options);
-    try {
-      return fn();
-    } finally {
-      scope.restore();
-    }
-  }
-
-  /**
    * Hot-swaps a new `Model` in-place (`reload_model_in_place_owned`).
    */
   reload(model: Model<TParams>, options?: ReloadOptions): this {
     const h = this.#ensureHandle();
     const tierIdx = options?.tier !== undefined ? coerceTierIndex(options.tier) : undefined;
     const sr = options?.sampleRate !== undefined ? Math.round(options.sampleRate) : undefined;
-    h.reload(model.toBytes(), tierIdx, sr);
+    const resolvedAuth = cloneModelLoadOptions(model, options);
+    try {
+      h.reload(model.toBytes(), tierIdx, sr, resolvedAuth);
+    } finally {
+      resolvedAuth?.deviceSecret?.fill(0);
+    }
     this.#controlSpace.dispose();
     this.#model = model;
     this.#controlSpace = ControlSpace.from<TParams>(model);
@@ -699,8 +675,9 @@ export class Engine<TParams extends ParameterValueMap = Record<string, number | 
   }
 
   /**
-   * Executes `4x` linear-phase polyphase oversampled offline bounce with automatic `12`-sample
-   * PDC lead-in stripping (`ref[arch.bounce.oversampling]`, `ref[sdk.ts.engine.streaming-and-render]`).
+   * Executes linear-phase polyphase oversampled offline bounce (`HB63`/`HB23` `2x`/`4x` stages)
+   * with automatic PDC lead-in stripping (`ref[arch.bounce.oversampling]`,
+   * `ref[sdk.ts.engine.streaming-and-render]`).
    */
   bounce(input: AudioInput, options?: BounceOptions): Float32Array[] {
     const h = this.#ensureHandle();

@@ -14,9 +14,8 @@ use dnam_kernels::{MAX_PARALRU_R_F32, fp16_to_f32};
 use dnam_vm::SonaVm;
 use dnam_vm::bin::{
     ARENA_TIER_BYTES, Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire,
-    Arena3UltraDeltaWire, CextDispatchWire, DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT,
-    DnamBinBuildInput, DnamBinView, TRANSPORT_FLAG_EXT_F32, TempoSyncEntryWire, TransportQuadWire,
-    encode_dnam_bin,
+    Arena3UltraDeltaWire, DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT, DnamBinBuildInput,
+    DnamBinView, TRANSPORT_FLAG_EXT_F32, TempoSyncEntryWire, TransportQuadWire, encode_dnam_bin,
 };
 use dnam_vm::control::Cp1ContributorSlot;
 use dnam_vm::math::DefaultMathBackend;
@@ -174,7 +173,7 @@ pub(crate) fn compile_tsyn_entries_from_schema(
     rows
 }
 
-/// Compiles raw `SONA v3.0` `Arena 0..3` bytes (`4,608 / 7,936 / 15,872 / 30,720 B`) and `CP1`
+/// Compiles raw `SONA v4.0` `Arena 0..3` bytes (`4,608 / 7,936 / 15,872 / 30,720 B`) and `CP1`
 /// slots into a validated Layer 0 `.dnam-bin` (`"DNBN"`) image (or returns a pre-encoded `.dnam-bin`).
 pub(crate) fn compile_arena_and_cp1_to_dnam_bin(
     manifest: &DnamProjManifest,
@@ -182,23 +181,16 @@ pub(crate) fn compile_arena_and_cp1_to_dnam_bin(
     cp1_contributors: &[Cp1ContributorSlot],
 ) -> Result<Vec<u8>, DnamError> {
     let tsyn = compile_tsyn_entries_from_schema(manifest);
-    compile_arena_and_cp1_with_ext_to_dnam_bin(
-        manifest,
-        arena_or_dbin,
-        cp1_contributors,
-        &tsyn,
-        None,
-    )
+    compile_arena_and_cp1_with_ext_to_dnam_bin(manifest, arena_or_dbin, cp1_contributors, &tsyn)
 }
 
-/// Compiles raw `SONA v3.0` `Arena 0..3` bytes, `CP1` slots, optional `"TSYN"` tempo rows, and
-/// optional `"CEXT"` dispatch matrix into a validated Layer 0 `.dnam-bin` (`"DNBN"`) image.
+/// Compiles raw `SONA v4.0` `Arena 0..3` bytes, `CP1` slots, and optional `"TSYN"` tempo rows
+/// into a validated Layer 0 `.dnam-bin` (`"DNBN"`) image.
 pub(crate) fn compile_arena_and_cp1_with_ext_to_dnam_bin(
     manifest: &DnamProjManifest,
     arena_or_dbin: &[u8],
     cp1_contributors: &[Cp1ContributorSlot],
     tsyn: &[TempoSyncEntryWire],
-    cext: Option<&CextDispatchWire>,
 ) -> Result<Vec<u8>, DnamError> {
     if arena_or_dbin.len() >= 4 && &arena_or_dbin[0..4] == b"DNBN" {
         let _ = DnamBinView::parse(arena_or_dbin).map_err(map_vm_err)?;
@@ -297,7 +289,7 @@ pub(crate) fn compile_arena_and_cp1_with_ext_to_dnam_bin(
     };
 
     let mut hasher = Sha256::new();
-    hasher.update(b"DNAM-BIN-CONTENT-V3\0");
+    hasher.update(b"DNAM-BIN-CONTENT-V4\0");
     hasher.update(a0.as_bytes());
     let digest: [u8; 32] = hasher.finalize().into();
     let mut prefix8 = [0_u8; 8];
@@ -333,7 +325,7 @@ pub(crate) fn compile_arena_and_cp1_with_ext_to_dnam_bin(
         controls: &wire_descs,
         cp1_overflow: &cp1_overflow,
         tsyn,
-        cext,
+        cext: None,
         arena0: a0,
         arena1: a1,
         arena2: a2,
@@ -346,11 +338,12 @@ pub(crate) fn compile_arena_and_cp1_with_ext_to_dnam_bin(
 mod tests {
     use super::*;
     use dnam_kernels::f32_to_fp16;
-    use zerocopy::FromZeros;
+    use dnam_vm::control::bus::load::wire_gra::{decode_gra_weights, encode_inline_gra0_lite};
+    use dnam_vm::{GRA_OUT_DELTA_DIM, GraBaseWeights, GraTierProfile, GraUltraWeights};
     use zerocopy::byteorder::little_endian::{F32, U16};
 
     #[test]
-    fn test_quad_max_samples_and_compile_with_tsyn_cext_roundtrip() {
+    fn test_quad_max_samples_and_compile_with_tsyn_gra_roundtrip() {
         let mut a0 = DnamBinBuildInput::default_arena0_lite();
         a0.transport_lite.delay_samples = [F32::new(80.0); 4];
         a0.transport_lite.ramp_spans_samples = [
@@ -398,18 +391,17 @@ mod tests {
             true,
         )
         .expect("tsyn row builds");
-        let mut cext = CextDispatchWire::new_zeroed();
-        cext.w_ctrl_ext[0][4] = F32::new(0.25);
-        cext.w_ctrl_ext[6][10] = F32::new(-0.5);
+        let mut gra = GraBaseWeights::zeros(GraTierProfile::Lite);
+        gra.active = true;
+        gra.xi_dim = 1;
+        gra.v_proto[1][4] = 0.25;
+        gra.v_proto[1][10] = -0.5;
+        encode_inline_gra0_lite(&gra, GRA_OUT_DELTA_DIM, false, &mut a0.control_bus_lite)
+            .expect("inline GRA0 encodes");
 
-        let dbin = compile_arena_and_cp1_with_ext_to_dnam_bin(
-            &manifest,
-            a0.as_bytes(),
-            &[],
-            &[tsyn_row],
-            Some(&cext),
-        )
-        .expect("compile with tsyn + cext should succeed");
+        let dbin =
+            compile_arena_and_cp1_with_ext_to_dnam_bin(&manifest, a0.as_bytes(), &[], &[tsyn_row])
+                .expect("compile with tsyn + gra should succeed");
 
         let dbin_schema_tsyn = compile_arena_and_cp1_to_dnam_bin(&manifest, a0.as_bytes(), &[])
             .expect("compile with schema tsyn should succeed");
@@ -425,9 +417,21 @@ mod tests {
         assert_eq!(view.runtime_meta.ext_ring_pow2_frames, 8);
         assert_eq!(view.tsyn_entries.len(), 1);
         assert_eq!(view.tsyn_entries[0].ctrl_idx.get(), 0);
-        let parsed_cext = view.cext.expect("cext preserved");
-        assert_eq!(parsed_cext.w_ctrl_ext[0][4].get(), 0.25);
-        assert_eq!(parsed_cext.w_ctrl_ext[6][10].get(), -0.5);
+        let mut dec_base = GraBaseWeights::zeros(GraTierProfile::Lite);
+        let mut dec_ultra = GraUltraWeights::zeros(GraTierProfile::Ultra);
+        let mut has_ultra = false;
+        decode_gra_weights(
+            &view.arena0.control_bus_lite,
+            None,
+            view.cp1_overflow,
+            &mut dec_base,
+            &mut dec_ultra,
+            &mut has_ultra,
+        )
+        .expect("inline GRA0 decodes");
+        assert!(!has_ultra);
+        assert_eq!(dec_base.v_proto[1][4], 0.25);
+        assert_eq!(dec_base.v_proto[1][10], -0.5);
 
         let mut hdr = manifest.base.clone();
         sync_manifest_transport_delay_history(&mut hdr, &dbin);

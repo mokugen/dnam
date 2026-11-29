@@ -1,4 +1,4 @@
-//! Target-agnostic v2 cryptographic provenance, `Ed25519`/`X25519` signing, `.dnam-seal` (`DNSL`)
+//! Target-agnostic cryptographic provenance, `Ed25519`/`X25519` signing, `.dnam-seal` (`DNSL`)
 //! HPKE sealing, `DAU1`/`DME1` marketplace framing, preview containment, and dual-mechanism
 //! buyer watermarking (`ref[sdk.ts.provenance.security-and-drm]`).
 
@@ -17,7 +17,7 @@ use dnam_engine::provenance::{
     compute_preview_single_control_window, decode_hex_array, derive_watermark_seed_hmac_sha256,
     encode_hex, encode_hpke_slot_vector, encode_recipient_key_ids, encode_record_directory,
     enforce_distribution_policy, evaluate_anticlone_revocation_policy,
-    extract_stage3_tier_fingerprint_component, extract_structural_hash_224d,
+    extract_cabinet_tier_fingerprint_component, extract_structural_hash_224d,
     generate_tardos_code_7680, hmac_sha256, parse_dme1_decrypted_plaintext, parse_hpke_slot_vector,
     parse_recipient_key_ids, parse_record_directory, score_tardos_watermark_7680, sha256_digest,
     structural_cosine_similarity, validate_license_tier_and_royalty_splits,
@@ -751,11 +751,11 @@ pub fn derive_watermark_seed_hex_core(
     Ok(encode_hex(&seed))
 }
 
-pub fn extract_stage3_fingerprint_core(
-    early_fir_128b: &[u8],
+pub fn extract_cabinet_fingerprint_core(
+    early_fir_bytes: &[u8],
     kautz_modal_bytes: &[u8],
     added_modes: usize,
 ) -> Result<Vec<f64>, String> {
-    extract_stage3_tier_fingerprint_component(early_fir_128b, kautz_modal_bytes, added_modes)
+    extract_cabinet_tier_fingerprint_component(early_fir_bytes, kautz_modal_bytes, added_modes)
         .map_err(|e| format_tagged_dnam_error(&e))
 }

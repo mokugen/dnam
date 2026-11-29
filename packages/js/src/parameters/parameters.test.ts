@@ -133,8 +133,13 @@ describe("Parameters, ControlSpace & Tempo", () => {
           sampleRateHostHz: 96_000,
         });
         expect(zoh.sampleRateHostHz).toBe(96_000);
-        expect(zoh.rhoSr).toBeCloseTo(0.5, 6);
-        expect(zoh.controlDecimationHost).toBe(32);
+        expect(zoh.renderMode).toBe("live");
+        expect(zoh.fsVm).toBe(96_000);
+        expect(zoh.rhoVm).toBeCloseTo(0.5, 6);
+        expect(zoh.mCore).toBe(2);
+        expect(zoh.osLatencySamples).toBe(7);
+        expect(zoh.fsCore).toBe(192_000);
+        expect(zoh.kCtrl).toBe(32);
 
         const phase = subdivisionPhase({
           beatMod12: 0,
@@ -221,9 +226,10 @@ describe("Parameters, ControlSpace & Tempo", () => {
             sampleRateTrainHz: 48_000,
             sampleRateHostHz: hostSr,
           });
-          expect(zoh.rhoSr).toBeCloseTo(48_000 / hostSr, 5);
-          expect(zoh.rAcHost).toBeGreaterThan(0);
-          expect(zoh.rAcHost).toBeLessThan(1);
+          expect(zoh.fsVm).toBe(hostSr);
+          expect(zoh.rhoVm).toBeCloseTo(48_000 / zoh.fsVm, 5);
+          expect(zoh.mCore).toBeGreaterThanOrEqual(1);
+          expect(zoh.invKCtrlF32).toBeCloseTo(1 / zoh.kCtrl, 5);
 
           const ph = subdivisionPhase({
             beatMod12,

@@ -28,11 +28,10 @@ export function napiValidateContainer(
 
 export function napiBuildReferenceContainer(
   addon: RawNapiAddon,
-  supportsFreeze: boolean,
   inputs: number,
   outputMode: string,
 ): Uint8Array {
-  return callNapi(() => addon.buildReferenceContainerNative(supportsFreeze, inputs, outputMode));
+  return callNapi(() => addon.buildReferenceContainerNative(inputs, outputMode));
 }
 
 export function napiBuildDnamContainer(
@@ -59,20 +58,10 @@ export function napiComputeZoh(
   addon: RawNapiAddon,
   sampleRateTrainHz: number,
   sampleRateHostHz: number,
-  rAcTrain: number,
-  rDcTrain: number,
-  tauRefTrain: number,
-  switchXfadeTrain: number,
+  renderModeCode: number,
 ): Float64Array {
   return callNapi(() =>
-    addon.computeZohNative(
-      sampleRateTrainHz,
-      sampleRateHostHz,
-      rAcTrain,
-      rDcTrain,
-      tauRefTrain,
-      switchXfadeTrain,
-    ),
+    addon.computeZohNative(sampleRateTrainHz, sampleRateHostHz, renderModeCode),
   );
 }
 

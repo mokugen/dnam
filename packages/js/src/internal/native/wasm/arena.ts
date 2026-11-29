@@ -40,7 +40,7 @@ export class WasmMemoryArena {
   #f64View: Float64Array | undefined;
   #u32View: Uint32Array | undefined;
 
-  // Persistent small scratch region for telemetry (56 f64 = 448 B) + control values (256 f32 = 1024 B)
+  // Persistent small scratch region for telemetry (58 f64 = 464 B) + control values (256 f32 = 1024 B)
   readonly smallF64Ptr: number;
   readonly smallF32Ptr: number;
   readonly smallU32Ptr: number;

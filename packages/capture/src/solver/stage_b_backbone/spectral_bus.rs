@@ -1,14 +1,16 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs, missing_debug_implementations)]
 //! 100% data-driven universal spectral control bus (`TPT-SVF` partition-of-unity `LP`/`BP`/`HP` +
-//! `tone_dir` across dedicated `Arena 0` `PolyADAA1` lanes into `pre_conv` with zero unmodulated
+//! `c_u` across dedicated `Arena 0` `PolyADAA1` lanes into `pre_conv` with zero unmodulated
 //! bypass) for parametric EQ, tone, and voicing controls discovered strictly from off-center
 //! `STMC` wet audio divergence (`REQ-1.6`, `REQ-1.9`).
 
-use std::collections::BTreeMap;
+mod pivot;
+
+pub(crate) use pivot::detect_offcenter_spectral_pivot_hz;
+use pivot::{MAX_PIVOT_HZ, MIN_PIVOT_HZ};
 
 use dnam_engine::schema::DnamError;
-use dnam_train::losses::{Welch33TargetCache, canonical_ltas_33_centers_hz};
 use dnam_train::{
     CoreQuadF64, InterBlockTileF64, NUM_CORE_QUADS_ULTRA, Pass3VarProOptions, Pass3VarProReport,
     Pass5EmitConfig, SonaModelF64, StereoTrainingPairs, TrainRunner, encode_model_to_dnam_bin,
@@ -16,16 +18,7 @@ use dnam_train::{
 };
 use dnam_vm::math::DefaultMathBackend;
 use dnam_vm::{SONA_INTERBLOCK_TILES, SonaVm, Tier};
-use zerocopy::FromBytes;
 
-use crate::proj::STMC_FLAG_STEREO;
-use crate::proj::directory::StmcHeader128BWire;
-use crate::proj::schema::DnamProjManifest;
-use crate::solver::{canonical_besr_warmup, decode_coreset_lr};
-
-const MIN_PIVOT_HZ: f64 = 300.0;
-const MAX_PIVOT_HZ: f64 = 6_500.0;
-const MIN_SPECTRAL_SHAPE_SPREAD_DB: f64 = 0.75;
 const DEDICATED_ADAA_DRIVE: f64 = 1.0 / 32.0;
 const DEDICATED_PRE_DIR_WEIGHT: f64 = -24.0;
 const DEDICATED_PRE_BAND_WEIGHT: f64 = 48.0;
@@ -36,7 +29,6 @@ const HYBRID_OS2X_MIN_IMPROVE_DB: f64 = 2.0;
 const HYBRID_OS2X_MAX_LITE_REGRESS_DB: f64 = 0.5;
 const PURE_BUS_PARSIMONY_MARGIN_DB: f64 = 1.0;
 
-const _: () = assert!(MIN_PIVOT_HZ < MAX_PIVOT_HZ);
 const _: () = assert!(
     DEDICATED_ADAA_DRIVE > 0.0
         && DEDICATED_ADAA_DRIVE <= 0.125
@@ -55,162 +47,6 @@ const _: () = assert!(
 #[inline]
 fn map_err(err: impl core::fmt::Display) -> DnamError {
     DnamError::SchemaValidationError(format!("{err}"))
-}
-
-fn mid_channel_f64(lr: &[[f32; 2]]) -> Vec<f64> {
-    lr.iter()
-        .map(|&[l, r]| 0.5 * (f64::from(l) + f64::from(r)))
-        .collect()
-}
-
-fn eval_slice_divergence(
-    slice_mid: &[f64],
-    star_db: &[f64; 33],
-    peak_star_db: f64,
-    centers: &[f64; 33],
-) -> Option<(f64, f64, f64)> {
-    let n = slice_mid.len();
-    if n < 512 {
-        return None;
-    }
-    let warmup = canonical_besr_warmup(n).min(n / 4);
-    let cache = Welch33TargetCache::new(slice_mid, warmup, 48_000.0).ok()?;
-    let mut act_bands = Vec::with_capacity(33);
-    for b in 0..33 {
-        if centers[b] >= 60.0 && centers[b] <= 14_000.0 && star_db[b] > peak_star_db - 45.0 {
-            let db = 10.0 * cache.tgt_band_p[b].max(1.0e-24).log10();
-            act_bands.push((b, db - star_db[b]));
-        }
-    }
-    if act_bands.len() < 4 {
-        return None;
-    }
-    let mean_delta = act_bands.iter().map(|&(_, d)| d).sum::<f64>() / (act_bands.len() as f64);
-    let residuals: Vec<(usize, f64)> = act_bands
-        .iter()
-        .map(|&(b, d)| (b, d - mean_delta))
-        .collect();
-    let rms_db =
-        (residuals.iter().map(|&(_, r)| r * r).sum::<f64>() / (residuals.len() as f64)).sqrt();
-    if rms_db < MIN_SPECTRAL_SHAPE_SPREAD_DB {
-        return Some((rms_db, 0.0, 0.0));
-    }
-    let (mut sum_w, mut sum_w_logf) = (0.0_f64, 0.0_f64);
-    for pair in residuals.windows(2) {
-        let (b0, r0) = pair[0];
-        let (b1, r1) = pair[1];
-        let w = (r1 - r0).powi(2);
-        sum_w += w;
-        sum_w_logf += w * 0.5 * (centers[b0].ln() + centers[b1].ln());
-    }
-    Some((rms_db, sum_w, sum_w_logf))
-}
-
-fn compute_star_slice_db(
-    star_mid: &[f64],
-    range: core::ops::Range<usize>,
-) -> Option<([f64; 33], f64)> {
-    let slice = star_mid.get(range)?;
-    let n = slice.len();
-    if n < 512 {
-        return None;
-    }
-    let warmup = canonical_besr_warmup(n).min(n / 4);
-    let cache = Welch33TargetCache::new(slice, warmup, 48_000.0).ok()?;
-    let db: [f64; 33] = core::array::from_fn(|b| 10.0 * cache.tgt_band_p[b].max(1.0e-24).log10());
-    let peak = db.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    Some((db, peak))
-}
-
-/// Detects whether enabled non-`StarCenter` stems in `stmc_by_id` exhibit statistically
-/// significant gain-normalized spectral-shape divergence (`>= 0.75 dB` RMS across active Welch-33
-/// bands) vs `star_wet_lr`, returning the slope-weighted log-frequency pivot in `[300, 6500] Hz`.
-/// Strictly audio-driven with zero fixture, device, or control-name heuristics (`REQ-1.6`, `REQ-1.9`).
-#[must_use]
-pub(crate) fn detect_offcenter_spectral_pivot_hz(
-    manifest: &DnamProjManifest,
-    stmc_by_id: &BTreeMap<u32, Vec<u8>>,
-    star_wet_lr: &[[f32; 2]],
-    active_frames: usize,
-) -> Option<f64> {
-    if manifest.base.controls_schema.is_empty() || star_wet_lr.len() < 1_024 {
-        return None;
-    }
-    let star_n = if active_frames == 0 {
-        star_wet_lr.len()
-    } else {
-        active_frames.min(star_wet_lr.len())
-    };
-    if star_n < 1_024 {
-        return None;
-    }
-    let star_mid = mid_channel_f64(&star_wet_lr[..star_n]);
-    let centers = canonical_ltas_33_centers_hz();
-    type StarSliceLtas = ([f64; 33], f64);
-    let mut star_slice_cache: BTreeMap<(usize, usize), Option<StarSliceLtas>> = BTreeMap::new();
-
-    let mut max_rms_db = 0.0_f64;
-    let (mut total_w, mut total_w_logf) = (0.0_f64, 0.0_f64);
-    for stem in manifest
-        .stems_registry
-        .iter()
-        .filter(|s| s.enabled && !s.is_star_center)
-    {
-        let Some(stmc_bytes) = stmc_by_id.get(&stem.chunk_id) else {
-            continue;
-        };
-        if stmc_bytes.len() <= 4_800 {
-            continue;
-        }
-        let flags =
-            StmcHeader128BWire::ref_from_prefix(stmc_bytes).map_or(0, |(h, _)| h.flags.get());
-        let ch = if (flags & STMC_FLAG_STEREO) != 0 {
-            2
-        } else {
-            1
-        };
-        let wet_lr = decode_coreset_lr(&stmc_bytes[4_800..], ch);
-        let n_s = if active_frames == 0 {
-            wet_lr.len()
-        } else {
-            active_frames.min(wet_lr.len())
-        }
-        .min(star_n);
-        if n_s < 512 {
-            continue;
-        }
-        let stem_mid = mid_channel_f64(&wet_lr[..n_s]);
-        let mut ranges = Vec::with_capacity(3);
-        ranges.push(0..n_s);
-        if n_s >= 12_288 {
-            let third = n_s / 3;
-            ranges.push(0..third);
-            ranges.push((n_s - third)..n_s);
-        }
-        for r in ranges {
-            let star_slice = star_slice_cache
-                .entry((r.start, r.end))
-                .or_insert_with(|| compute_star_slice_db(&star_mid, r.clone()));
-            let Some((star_db, peak_star_db)) = star_slice.as_ref() else {
-                continue;
-            };
-            if let Some((rms_db, sw, sw_logf)) =
-                eval_slice_divergence(&stem_mid[r], star_db, *peak_star_db, &centers)
-            {
-                max_rms_db = max_rms_db.max(rms_db);
-                total_w += sw;
-                total_w_logf += sw_logf;
-            }
-        }
-    }
-
-    if max_rms_db < MIN_SPECTRAL_SHAPE_SPREAD_DB || total_w <= 1.0e-12 {
-        return None;
-    }
-    let pivot = (total_w_logf / total_w).exp();
-    pivot
-        .is_finite()
-        .then(|| pivot.clamp(MIN_PIVOT_HZ, MAX_PIVOT_HZ))
 }
 
 fn eval_vm_lite_ultra_esr_db(
@@ -238,13 +74,18 @@ fn eval_vm_lite_ultra_esr_db(
             model.sample_rate_hz as f32,
         )
         .map_err(map_err)?;
-        let (mut ol, mut or) = (vec![0.0_f32; n], vec![0.0_f32; n]);
-        vm.process_block(&in_l32, &in_r32, &mut ol, &mut or)
+        let lat = vm.get_latency_samples();
+        let mut pad_l = in_l32.clone();
+        pad_l.resize(n + lat, 0.0);
+        let mut pad_r = in_r32.clone();
+        pad_r.resize(n + lat, 0.0);
+        let (mut ol, mut or) = (vec![0.0_f32; n + lat], vec![0.0_f32; n + lat]);
+        vm.process_block(&pad_l, &pad_r, &mut ol, &mut or)
             .map_err(map_err)?;
         let (mut sig_sq, mut err_sq) = (0.0_f64, 0.0_f64);
         for t in warmup..n {
-            let dl = tgt_l[t] - f64::from(ol[t]);
-            let dr = tgt_r[t] - f64::from(or[t]);
+            let dl = tgt_l[t] - f64::from(ol[t + lat]);
+            let dr = tgt_r[t] - f64::from(or[t + lat]);
             sig_sq += tgt_l[t] * tgt_l[t] + tgt_r[t] * tgt_r[t];
             err_sq += dl * dl + dr * dr;
         }
@@ -299,10 +140,14 @@ fn configure_spectral_bus_lanes(
     }
 
     let mut lane_mask = if clear_non_bus_core { u64::MAX } else { 0_u64 };
-    let svf_g = (core::f64::consts::PI * pivot_hz.clamp(MIN_PIVOT_HZ, MAX_PIVOT_HZ)
-        / cand.sample_rate_hz.max(8_000.0))
-    .tan()
-    .clamp(1.0e-4, 4.0);
+    let core_sr_hz = if cand.sample_rate_hz <= 192_000.0 {
+        2.0 * cand.sample_rate_hz.max(8_000.0)
+    } else {
+        cand.sample_rate_hz
+    };
+    let svf_g = (core::f64::consts::PI * pivot_hz.clamp(MIN_PIVOT_HZ, MAX_PIVOT_HZ) / core_sr_hz)
+        .tan()
+        .clamp(1.0e-4, 4.0);
 
     for q in 0..4 {
         let l_q = if clear_non_bus_core {
@@ -360,12 +205,12 @@ fn configure_spectral_bus_lanes(
         } else {
             0.0
         };
-        cq.tone_hp[l_q] = if q == 3 { 1.0 } else { 0.0 };
+        cq.tone_hp[l_q] = if q == 0 { 1.0 } else { 0.0 };
         cq.tone_ap[l_q] = 0.0;
-        cq.tone_dir[l_q] = if q == 0 { 1.0 } else { 0.0 };
+        cq.tone_dir[l_q] = if q == 3 { 1.0 } else { 0.0 };
 
         cand.w_ro[q * 4 + l_q] = [0.0; 12];
-        let w_pre = if q == 0 {
+        let w_pre = if q == 3 {
             DEDICATED_PRE_DIR_WEIGHT
         } else {
             DEDICATED_PRE_BAND_WEIGHT
@@ -481,17 +326,19 @@ mod tests {
         try_split_bezout_3band_energies,
     };
     use crate::proj::directory::{StmcTrajectoryWindow, build_proj_stmc_capsule};
-    use crate::proj::schema::{StemProvenance, StemRegistryEntry};
+    use crate::proj::schema::{DnamProjManifest, StemProvenance, StemRegistryEntry};
     use crate::proj::{STMC_FLAG_ENABLED, STMC_FLAG_STAR_CENTER, STMC_FLAG_STEREO};
     use dnam_train::control::{
         StageTargetBounds, StageTargetSolveConfig, StageTargetSolveInput,
         solve_point_stage_targets_adjoint,
     };
+    use dnam_train::losses::canonical_ltas_33_centers_hz;
     use dnam_train::{
         CompositeLossConfig, CompositeLossWeights, SsBroydenConfig, run_pass1_probe,
         run_pass3_varpro_readout,
     };
     use dnam_vm::control::STAGE_TARGET_SLOTS;
+    use std::collections::BTreeMap;
     use std::f64::consts::TAU;
     use zerocopy::IntoBytes;
 
@@ -659,10 +506,10 @@ mod tests {
         assert_eq!(
             bus_w,
             [
+                DEDICATED_PRE_BAND_WEIGHT,
+                DEDICATED_PRE_BAND_WEIGHT,
+                DEDICATED_PRE_BAND_WEIGHT,
                 DEDICATED_PRE_DIR_WEIGHT,
-                DEDICATED_PRE_BAND_WEIGHT,
-                DEDICATED_PRE_BAND_WEIGHT,
-                DEDICATED_PRE_BAND_WEIGHT,
             ]
         );
 
@@ -676,22 +523,25 @@ mod tests {
         .unwrap();
         let in_l32: Vec<f32> = dry_lr.iter().map(|lr| lr[0]).collect();
 
-        // Sweeping block 3 ADAA slot t[5] alters HF tilt smoothly via SVF HP lane.
+        // Sweeping block 3 ADAA slot t[5] alters balance smoothly via dedicated direct bus lane.
         let mut st_dark = [0.0_f32; STAGE_TARGET_SLOTS];
         st_dark[5] = -1.2;
         let mut vm_dark =
             SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin_base, Tier::Lite, sr as f32)
                 .unwrap();
         vm_dark.reset_with_latched_stage_targets(&st_dark, &[0.0; 8]);
-        let (mut dl, mut dr) = (vec![0.0_f32; n], vec![0.0_f32; n]);
+        let lat_dark = vm_dark.get_latency_samples();
+        let mut in_dark = in_l32.clone();
+        in_dark.resize(n + lat_dark, 0.0);
+        let (mut dl, mut dr) = (vec![0.0_f32; n + lat_dark], vec![0.0_f32; n + lat_dark]);
         vm_dark
-            .process_block(&in_l32, &in_l32, &mut dl, &mut dr)
+            .process_block(&in_dark, &in_dark, &mut dl, &mut dr)
             .unwrap();
         let mut star_sq = 0.0_f64;
         let mut diff_sq = 0.0_f64;
         for t in 128..n {
             star_sq += tgt_l[t] * tgt_l[t];
-            diff_sq += (tgt_l[t] - f64::from(dl[t])).powi(2);
+            diff_sq += (tgt_l[t] - f64::from(dl[t + lat_dark])).powi(2);
         }
         let dark_diff_esr = 10.0 * (diff_sq / star_sq.max(1.0e-18)).max(1.0e-16).log10();
         assert!(
@@ -784,10 +634,10 @@ mod tests {
             barrier_weight: 0.0,
             l2_reg: 1.0e-6,
             opt: SsBroydenConfig {
-                max_iters: 20,
-                max_line_search: 5,
-                rel_tol: 1.0e-5,
-                patience: 3,
+                max_iters: 60,
+                max_line_search: 8,
+                rel_tol: 1.0e-6,
+                patience: 6,
                 ..SsBroydenConfig::default()
             },
             vm_micro_polish_iters: 0,
@@ -831,10 +681,17 @@ mod tests {
             let mut vm45 =
                 SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin45, tier, sr as f32).unwrap();
             vm45.reset_with_latched_stage_targets(&st32, &[0.0; 8]);
-            let (mut ol, mut or) = (vec![0.0_f32; n], vec![0.0_f32; n]);
-            vm45.process_block(&in_l32, &in_l32, &mut ol, &mut or)
+            let lat45 = vm45.get_latency_samples();
+            let mut in_pad = in_l32.clone();
+            in_pad.resize(n + lat45, 0.0);
+            let (mut ol, mut or) = (vec![0.0_f32; n + lat45], vec![0.0_f32; n + lat45]);
+            vm45.process_block(&in_pad, &in_pad, &mut ol, &mut or)
                 .unwrap();
-            let mdl_f64: Vec<f64> = ol.into_iter().map(f64::from).collect();
+            let mdl_f64: Vec<f64> = ol[lat45..lat45 + n]
+                .iter()
+                .copied()
+                .map(f64::from)
+                .collect();
             let (se, ee, ne) = try_split_bezout_3band_energies(&tgt_full, &mdl_f64, None, sr, 128)
                 .expect("3-band energies");
             let besr_rep = evaluate_besr_from_band_energies(se, ee, ne);

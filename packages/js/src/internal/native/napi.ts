@@ -74,18 +74,7 @@ export class NapiDriver implements NativeDriver {
   createEngine(options: CreateNativeEngineOptions): NativeEngineHandle {
     // Preserve exact coercion validation before invoking the native addon constructor.
     backendToCode(options.backend);
-    const raw = callNapi(
-      () =>
-        new this.#addon.NativeEngine(
-          options.containerBytes,
-          options.tier,
-          options.sampleRateHz,
-          options.backend,
-          options.maxSupportedTier,
-          options.offlineBounce,
-          options.maximizeTierOnBounce,
-        ),
-    );
+    const raw = callNapi(() => new this.#addon.NativeEngine(options));
     return new NapiEngineHandle(raw);
   }
 
@@ -146,14 +135,14 @@ export class NapiDriver implements NativeDriver {
     return callNapi(() => this.#addon.parseDmu1FrameNative(...args));
   }
 
-  validateV2OpenDnamLayout(...args: Parameters<NativeDriver["validateV2OpenDnamLayout"]>): string {
-    return callNapi(() => this.#addon.validateV2OpenDnamLayoutNative(...args));
+  validateV4OpenDnamLayout(...args: Parameters<NativeDriver["validateV4OpenDnamLayout"]>): string {
+    return callNapi(() => this.#addon.validateV4OpenDnamLayoutNative(...args));
   }
 
-  stripV2OpenDnamContainer(
-    ...args: Parameters<NativeDriver["stripV2OpenDnamContainer"]>
+  stripV4OpenDnamContainer(
+    ...args: Parameters<NativeDriver["stripV4OpenDnamContainer"]>
   ): Uint8Array {
-    return callNapi(() => this.#addon.stripV2OpenDnamContainerNative(...args));
+    return callNapi(() => this.#addon.stripV4OpenDnamContainerNative(...args));
   }
 
   uploUPackedLen(...args: Parameters<NativeDriver["uploUPackedLen"]>): number {
@@ -376,10 +365,10 @@ export class NapiDriver implements NativeDriver {
     return napiDeriveWatermarkSeedHex(this.#addon, ...args);
   }
 
-  extractStage3Fingerprint(
-    ...args: Parameters<NativeDriver["extractStage3Fingerprint"]>
+  extractCabinetFingerprint(
+    ...args: Parameters<NativeDriver["extractCabinetFingerprint"]>
   ): Float64Array {
-    return callNapi(() => this.#addon.extractStage3FingerprintNative(...args));
+    return callNapi(() => this.#addon.extractCabinetFingerprintNative(...args));
   }
 
   catmullRomHermite(...args: Parameters<NativeDriver["catmullRomHermite"]>): number {

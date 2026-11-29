@@ -12,7 +12,7 @@ use crate::core::provenance::{
     derive_watermark_seed_hex_core, ed25519_pubkey_hex_core, ed25519_sign_hex_core,
     encode_dau1_envelope_core, encode_hpke_slots_core, encode_recipient_key_ids_core,
     encode_record_directory_core, enforce_distribution_policy_core, evaluate_anticlone_policy_core,
-    extract_stage3_fingerprint_core, extract_structural_hash_core, generate_tardos_code_core,
+    extract_cabinet_fingerprint_core, extract_structural_hash_core, generate_tardos_code_core,
     hmac_sha256_hex_core, immutable_header_sha256_core, parse_dme1_plaintext_core,
     parse_hpke_slots_core, parse_recipient_key_ids_core, parse_record_directory_core,
     score_tardos_watermark_core, seal_container_core, sha256_hex_core, sign_creator_header_core,
@@ -480,12 +480,12 @@ pub fn derive_watermark_seed_hex_native(
 }
 
 #[napi]
-pub fn extract_stage3_fingerprint_native(
-    early_fir_128b: Uint8Array,
+pub fn extract_cabinet_fingerprint_native(
+    early_fir_bytes: Uint8Array,
     kautz_modal_bytes: Uint8Array,
     added_modes: u32,
 ) -> Result<Float64Array> {
-    extract_stage3_fingerprint_core(&early_fir_128b, &kautz_modal_bytes, added_modes as usize)
+    extract_cabinet_fingerprint_core(&early_fir_bytes, &kautz_modal_bytes, added_modes as usize)
         .map(Float64Array::new)
         .map_err(napi_err)
 }

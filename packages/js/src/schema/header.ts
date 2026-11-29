@@ -18,12 +18,11 @@ import type { ParameterDescriptor, Preset } from "./parameters.js";
 import type { ModelMetadata } from "./signatures.js";
 import type {
   ControlBusConfig,
-  RouterConfig,
-  Stage1PreFxConfig,
-  Stage2CascadeConfig,
-  Stage3CabinetKautzConfig,
-  Stage4SpatialTankConfig,
+  DelayHistoryEntry,
+  LinearReadoutConfig,
+  ModalConvolverConfig,
   TensorSliceEntry,
+  TransportConfig,
 } from "./stages.js";
 
 /**
@@ -62,16 +61,16 @@ export interface ModelHeader {
   readonly sampleRateTrainHz: number;
   readonly metadata: ModelMetadata;
   readonly userMetadata: Readonly<Record<string, unknown>>;
+  readonly stemUserMetadata: Readonly<Record<string, unknown>>;
   readonly ioConfig: IoConfig;
   readonly slimmableTiers: SlimmableTiersConfig;
   readonly controlsSchema: readonly ParameterDescriptor[];
   readonly presets: readonly Preset[];
   readonly controlBus: ControlBusConfig;
-  readonly stage0Router: RouterConfig;
-  readonly stage1Pre: Stage1PreFxConfig;
-  readonly stage2Cascade: Stage2CascadeConfig;
-  readonly stage3Cabinet: Stage3CabinetKautzConfig;
-  readonly stage4Tank: Stage4SpatialTankConfig;
+  readonly modalConvolver: ModalConvolverConfig;
+  readonly linearReadout: LinearReadoutConfig;
+  readonly transport: TransportConfig;
+  readonly delayHistories: readonly DelayHistoryEntry[];
   readonly tensorDirectory: Readonly<Record<string, TensorSliceEntry>>;
 }
 
@@ -101,7 +100,7 @@ function normalizeMetadataCamel(meta: unknown): void {
 
 function normalizeCalibrationCamel(calRec: Record<string, unknown>): void {
   setDefaultIfMissing(calRec, "lobattoPhysicalAnchors", null);
-  setDefaultIfMissing(calRec, "conditionalPhysicalAnchors", {});
+  setDefaultIfMissing(calRec, "conditionalPhysicalAnchors", []);
   setDefaultIfMissing(calRec, "tempoSyncDefaultSubdivision", null);
 }
 
@@ -114,6 +113,8 @@ function normalizeControlsCamel(ctrls: unknown): void {
       continue;
     }
     const cRec = ctrl as Record<string, unknown>;
+    setDefaultIfMissing(cRec, "conditionalBounds", []);
+    setDefaultIfMissing(cRec, "representedSwitchOptions", null);
     if (!("calibration" in cRec) || cRec["calibration"] === null) {
       cRec["calibration"] = null;
     } else if (typeof cRec["calibration"] === "object") {
@@ -123,6 +124,8 @@ function normalizeControlsCamel(ctrls: unknown): void {
 }
 
 function normalizeOptionalNullableFields(camel: Record<string, unknown>): void {
+  setDefaultIfMissing(camel, "stemUserMetadata", {});
+  setDefaultIfMissing(camel, "delayHistories", []);
   normalizeMetadataCamel(camel["metadata"]);
   normalizeControlsCamel(camel["controlsSchema"]);
   const tdir = camel["tensorDirectory"];

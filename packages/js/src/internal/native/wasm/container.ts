@@ -48,14 +48,11 @@ export function wasmValidateContainer(
 
 export function wasmBuildReferenceContainer(
   mem: WasmMemoryArena,
-  supportsFreeze: boolean,
   inputs: number,
   outputMode: string,
 ): Uint8Array {
   return mem.withString(outputMode, (mPtr, mLen) => {
-    mem.checkStatus(
-      mem.exports.dnam_wasm_build_reference_container(supportsFreeze ? 1 : 0, inputs, mPtr, mLen),
-    );
+    mem.checkStatus(mem.exports.dnam_wasm_build_reference_container(inputs, mPtr, mLen));
     return mem.readResultBytes();
   });
 }
@@ -176,23 +173,23 @@ export function wasmParseDmu1Frame(mem: WasmMemoryArena, frameBytes: Uint8Array)
   });
 }
 
-export function wasmValidateV2OpenDnamLayout(
+export function wasmValidateV4OpenDnamLayout(
   mem: WasmMemoryArena,
   containerBytes: Uint8Array,
 ): string {
   return mem.withBytes(containerBytes, (cPtr, cLen) => {
-    mem.checkStatus(mem.exports.dnam_wasm_validate_v2_open_dnam_layout(cPtr, cLen));
+    mem.checkStatus(mem.exports.dnam_wasm_validate_v4_open_dnam_layout(cPtr, cLen));
     return mem.readResultString();
   });
 }
 
-export function wasmStripV2OpenDnamContainer(
+export function wasmStripV4OpenDnamContainer(
   mem: WasmMemoryArena,
   containerBytes: Uint8Array,
   targetTier: number,
 ): Uint8Array {
   return mem.withBytes(containerBytes, (cPtr, cLen) => {
-    mem.checkStatus(mem.exports.dnam_wasm_strip_v2_open_dnam_container(cPtr, cLen, targetTier));
+    mem.checkStatus(mem.exports.dnam_wasm_strip_v4_open_dnam_container(cPtr, cLen, targetTier));
     return mem.readResultBytes();
   });
 }
@@ -233,24 +230,18 @@ export function wasmComputeZoh(
   mem: WasmMemoryArena,
   sampleRateTrainHz: number,
   sampleRateHostHz: number,
-  rAcTrain: number,
-  rDcTrain: number,
-  tauRefTrain: number,
-  switchXfadeTrain: number,
+  renderModeCode: number,
 ): Float64Array {
   mem.checkStatus(
     mem.exports.dnam_wasm_compute_zoh(
       sampleRateTrainHz,
       sampleRateHostHz,
-      rAcTrain,
-      rDcTrain,
-      tauRefTrain,
-      switchXfadeTrain,
+      renderModeCode,
       mem.smallF64Ptr,
     ),
   );
   const start = mem.smallF64Ptr >>> 3;
-  return mem.f64().slice(start, start + 9);
+  return mem.f64().slice(start, start + 11);
 }
 
 export function wasmEvalSubdivisionPhase(

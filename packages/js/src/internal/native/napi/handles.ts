@@ -8,7 +8,11 @@
 import { DnamError, fromNativeError } from "../../../errors.js";
 import type { ActiveBackend } from "../../../types.js";
 import { coerceBackend } from "../../coerce.js";
-import type { NativeControlSpaceHandle, NativeEngineHandle } from "../driver.js";
+import type {
+  NativeContainerAuthOptions,
+  NativeControlSpaceHandle,
+  NativeEngineHandle,
+} from "../driver.js";
 import type { RawNapiControlSpace, RawNapiEngine } from "./bindings.js";
 
 export function callNapi<T>(fn: () => T): T {
@@ -48,8 +52,13 @@ export class NapiEngineHandle implements NativeEngineHandle {
     return this.#raw;
   }
 
-  reload(containerBytes: Uint8Array, tier?: number, sampleRateHz?: number): void {
-    callNapi(() => this.#ensureAlive().reload(containerBytes, tier, sampleRateHz));
+  reload(
+    containerBytes: Uint8Array,
+    tier?: number,
+    sampleRateHz?: number,
+    auth?: NativeContainerAuthOptions,
+  ): void {
+    callNapi(() => this.#ensureAlive().reload(containerBytes, tier, sampleRateHz, auth));
   }
 
   backend(): ActiveBackend {
@@ -140,22 +149,6 @@ export class NapiEngineHandle implements NativeEngineHandle {
     callNapi(() => this.#ensureAlive().reset());
   }
 
-  supportsFreeze(): boolean {
-    return callNapi(() => this.#ensureAlive().supportsFreeze);
-  }
-
-  isFrozen(): boolean {
-    return callNapi(() => this.#ensureAlive().isFrozen);
-  }
-
-  setFreeze(freeze: boolean): void {
-    callNapi(() => this.#ensureAlive().setFreeze(freeze));
-  }
-
-  setFreezeAmount(alpha: number): void {
-    callNapi(() => this.#ensureAlive().setFreezeAmount(alpha));
-  }
-
   bypassState(): readonly [boolean, boolean] {
     const res = callNapi(() => this.#ensureAlive().bypassState());
     return [Boolean(res[0]), Boolean(res[1])];
@@ -193,6 +186,24 @@ export class NapiEngineHandle implements NativeEngineHandle {
   ): readonly [number, number] {
     const res = callNapi(() => this.#ensureAlive().registerTapTempo(subdivision, foldOctave));
     return [Number(res[0]), Number(res[1])];
+  }
+
+  syncTransportBeatPhase(
+    beatPos: number,
+    bpm: number,
+    subdivisionOverride: string | undefined,
+    phaseOffsetQ32: number,
+    jumpPolicy: string | undefined,
+  ): number {
+    return callNapi(() =>
+      this.#ensureAlive().syncTransportBeatPhase(
+        beatPos,
+        bpm,
+        subdivisionOverride,
+        phaseOffsetQ32,
+        jumpPolicy,
+      ),
+    );
   }
 
   applyPreset(presetId: string): void {

@@ -62,18 +62,12 @@ impl NativeControlSpace {
 pub fn compute_zoh_native(
     sample_rate_train_hz: u32,
     sample_rate_host_hz: u32,
-    r_ac_train: Option<f64>,
-    r_dc_train: Option<f64>,
-    tau_ref_train: Option<f64>,
-    switch_xfade_train: Option<u32>,
+    render_mode_code: Option<u8>,
 ) -> Result<Float64Array> {
     let arr = compute_zoh_core(
         sample_rate_train_hz,
         sample_rate_host_hz,
-        r_ac_train.unwrap_or(0.9993) as f32,
-        r_dc_train.unwrap_or(0.995) as f32,
-        tau_ref_train.unwrap_or(64.0) as f32,
-        switch_xfade_train.unwrap_or(128),
+        render_mode_code.unwrap_or(0),
     )
     .map_err(napi_err)?;
     Ok(Float64Array::new(arr.to_vec()))

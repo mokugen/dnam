@@ -15,24 +15,9 @@ export interface RawWasmExports extends WebAssembly.Exports {
   dnam_wasm_arena_ptr(): number;
   dnam_wasm_arena_len(): number;
 
-  dnam_wasm_engine_create(
-    containerPtr: number,
-    containerLen: number,
-    tier: number,
-    sampleRateHz: number,
-    backendCode: number,
-    maxSupportedTier: number,
-    offlineBounce: number,
-    maximizeTierOnBounce: number,
-  ): number;
+  dnam_wasm_engine_create(argsPtr: number): number;
   dnam_wasm_engine_free(ptr: number): void;
-  dnam_wasm_engine_reload(
-    ptr: number,
-    containerPtr: number,
-    containerLen: number,
-    tier: number,
-    sampleRateHz: number,
-  ): number;
+  dnam_wasm_engine_reload(ptr: number, argsPtr: number): number;
   dnam_wasm_engine_backend_code(ptr: number): number;
   dnam_wasm_engine_tier(ptr: number): number;
   dnam_wasm_engine_set_tier(ptr: number, tier: number): number;
@@ -61,10 +46,6 @@ export interface RawWasmExports extends WebAssembly.Exports {
   ): number;
   dnam_wasm_engine_reset_controls_to_defaults(ptr: number): void;
   dnam_wasm_engine_reset(ptr: number): void;
-  dnam_wasm_engine_supports_freeze(ptr: number): number;
-  dnam_wasm_engine_is_frozen(ptr: number): number;
-  dnam_wasm_engine_set_freeze(ptr: number, freeze: number): void;
-  dnam_wasm_engine_set_freeze_amount(ptr: number, alpha: number): void;
   dnam_wasm_engine_bypass_state(ptr: number): number;
   dnam_wasm_engine_set_bypass(ptr: number, bypassed: number, trails: number): void;
   dnam_wasm_engine_stereo_width(ptr: number): number;
@@ -89,6 +70,14 @@ export interface RawWasmExports extends WebAssembly.Exports {
     subLen: number,
     foldOctave: number,
     outBpmPtr: number,
+  ): number;
+  dnam_wasm_engine_sync_transport_beat_phase(
+    ptr: number,
+    argsPtr: number,
+    subPtr: number,
+    subLen: number,
+    policyPtr: number,
+    policyLen: number,
   ): number;
   dnam_wasm_engine_apply_preset(ptr: number, presetPtr: number, presetLen: number): number;
   dnam_wasm_engine_process_stereo_in_place(
@@ -156,11 +145,8 @@ export interface RawWasmExports extends WebAssembly.Exports {
   dnam_wasm_compute_zoh(
     srTrain: number,
     srHost: number,
-    rAc: number,
-    rDc: number,
-    tauRef: number,
-    switchXfade: number,
-    out9Ptr: number,
+    renderModeCode: number,
+    out11Ptr: number,
   ): number;
   dnam_wasm_control_stride_for_rate(sampleRateHz: number): number;
   dnam_wasm_control_tick_ratio(sampleRateHz: number): number;
@@ -194,12 +180,7 @@ export interface RawWasmExports extends WebAssembly.Exports {
     mktPtr: number,
     mktLen: number,
   ): number;
-  dnam_wasm_build_reference_container(
-    supportsFreeze: number,
-    inputs: number,
-    modePtr: number,
-    modeLen: number,
-  ): number;
+  dnam_wasm_build_reference_container(inputs: number, modePtr: number, modeLen: number): number;
   dnam_wasm_build_dnam_container(
     hdrPtr: number,
     hdrLen: number,
@@ -227,8 +208,8 @@ export interface RawWasmExports extends WebAssembly.Exports {
   ): number;
   dnam_wasm_build_dmu1_frame(jsonPtr: number, jsonLen: number, capacity: number): number;
   dnam_wasm_parse_dmu1_frame(framePtr: number, frameLen: number): number;
-  dnam_wasm_validate_v2_open_dnam_layout(cPtr: number, cLen: number): number;
-  dnam_wasm_strip_v2_open_dnam_container(cPtr: number, cLen: number, targetTier: number): number;
+  dnam_wasm_validate_v4_open_dnam_layout(cPtr: number, cLen: number): number;
+  dnam_wasm_strip_v4_open_dnam_container(cPtr: number, cLen: number, targetTier: number): number;
   dnam_wasm_uplo_u_packed_len(nDim: number): number;
   dnam_wasm_pack_uplo_u_f64_into(
     densePtr: number,
@@ -503,7 +484,7 @@ export interface RawWasmExports extends WebAssembly.Exports {
     buyerPtr: number,
     buyerLen: number,
   ): number;
-  dnam_wasm_extract_stage3_fingerprint(
+  dnam_wasm_extract_cabinet_fingerprint(
     firPtr: number,
     firLen: number,
     kautzPtr: number,

@@ -153,14 +153,21 @@ pub fn run_live_null_test_and_autopatch(
     let init_dbin = extract_dnam_bin(wght_slice)?;
 
     let n_frames = dry_l_48k.len();
+    let init_lat = engine.latency_samples();
     let mut m_init_l = Vec::with_capacity(n_frames);
     let mut m_init_r = Vec::with_capacity(n_frames);
-    for n in 0..n_frames {
-        let il = dry_l_48k[n];
-        let ir = dry_r_48k.as_ref().map_or(il, |r| r[n]);
+    for n in 0..(n_frames + init_lat) {
+        let il = if n < n_frames { dry_l_48k[n] } else { 0.0 };
+        let ir = if n < n_frames {
+            dry_r_48k.as_ref().map_or(il, |r| r[n])
+        } else {
+            0.0
+        };
         let [ml, mr] = engine.step_frame_sona(il, ir, false);
-        m_init_l.push(ml);
-        m_init_r.push(mr);
+        if n >= init_lat {
+            m_init_l.push(ml);
+            m_init_r.push(mr);
+        }
     }
 
     // Align hardware return directly against initial model output `m_init_l` when non-silent
@@ -386,12 +393,17 @@ pub fn run_live_null_test_and_autopatch(
             let mut vm =
                 SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(tier_slice, eff_tier, 48_000.0)
                     .map_err(|e| DnamError::SchemaValidationError(format!("{e}")))?;
-            let (mut ol, mut or) = (vec![0.0_f32; sn], vec![0.0_f32; sn]);
-            vm.process_block(&cal_in_l, &cal_in_r, &mut ol, &mut or)
+            let lat = vm.get_latency_samples();
+            let mut pad_in_l = cal_in_l.clone();
+            pad_in_l.resize(sn + lat, 0.0);
+            let mut pad_in_r = cal_in_r.clone();
+            pad_in_r.resize(sn + lat, 0.0);
+            let (mut ol, mut or) = (vec![0.0_f32; sn + lat], vec![0.0_f32; sn + lat]);
+            vm.process_block(&pad_in_l, &pad_in_r, &mut ol, &mut or)
                 .map_err(|e| DnamError::SchemaValidationError(format!("{e}")))?;
-            let post: Vec<[f32; 2]> = ol[warmup_cal..]
+            let post: Vec<[f32; 2]> = ol[warmup_cal + lat..sn + lat]
                 .iter()
-                .zip(&or[warmup_cal..])
+                .zip(&or[warmup_cal + lat..sn + lat])
                 .map(|(&l, &r)| [l, if mono_out { l } else { r }])
                 .collect();
             lufs[t_idx] = compute_integrated_lufs(&post, 48_000);
@@ -501,25 +513,33 @@ pub fn run_live_null_test_and_autopatch(
     for (p, &val) in star_ctrls.iter().enumerate() {
         engine.set_control_immediate(p, val);
     }
+    let post_lat = engine.latency_samples();
     let mut err_sq_post = 0.0_f64;
     let mut m_post_l = Vec::with_capacity(n_frames);
     let mut m_post_r = Vec::with_capacity(n_frames);
-    for n in 0..n_frames {
-        let il = dry_l_48k[n];
-        let ir = dry_r_48k.as_ref().map_or(il, |r| r[n]);
+    for n in 0..(n_frames + post_lat) {
+        let il = if n < n_frames { dry_l_48k[n] } else { 0.0 };
+        let ir = if n < n_frames {
+            dry_r_48k.as_ref().map_or(il, |r| r[n])
+        } else {
+            0.0
+        };
         let [ml, mr] = engine.step_frame_sona(il, ir, false);
-        m_post_l.push(ml);
-        m_post_r.push(mr);
-        let tl = y_hw_l.get(n).copied().unwrap_or(0.0);
-        let tr = y_hw_r
-            .as_ref()
-            .and_then(|r| r.get(n).copied())
-            .unwrap_or(tl);
-        let dl = f64::from(tl) - f64::from(ml);
-        err_sq_post += dl * dl;
-        if eval_stereo {
-            let dr = f64::from(tr) - f64::from(mr);
-            err_sq_post += dr * dr;
+        if n >= post_lat {
+            let idx = n - post_lat;
+            m_post_l.push(ml);
+            m_post_r.push(mr);
+            let tl = y_hw_l.get(idx).copied().unwrap_or(0.0);
+            let tr = y_hw_r
+                .as_ref()
+                .and_then(|r| r.get(idx).copied())
+                .unwrap_or(tl);
+            let dl = f64::from(tl) - f64::from(ml);
+            err_sq_post += dl * dl;
+            if eval_stereo {
+                let dr = f64::from(tr) - f64::from(mr);
+                err_sq_post += dr * dr;
+            }
         }
     }
     let post_esr_db = if sig_sq > 1.0e-18 {

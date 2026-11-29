@@ -12,11 +12,15 @@
 const SPECIAL_SNAKE_TO_CAMEL: Readonly<Record<string, string>> = {
   arena_nonce_96: "arenaNonce96",
   g_audio_uplo_u_f64: "gAudioUploUF64",
+  k_ctrl_44k1_48k: "kCtrl44k148k",
+  ro_pole_48k: "roPole48k",
 };
 
 const SPECIAL_CAMEL_TO_SNAKE: Readonly<Record<string, string>> = {
   arenaNonce96: "arena_nonce_96",
   gAudioUploUF64: "g_audio_uplo_u_f64",
+  kCtrl44k148k: "k_ctrl_44k1_48k",
+  roPole48k: "ro_pole_48k",
 };
 
 /**
@@ -26,15 +30,13 @@ const SPECIAL_CAMEL_TO_SNAKE: Readonly<Record<string, string>> = {
 const USER_KEY_MAP_FIELDS = new Set<string>([
   "user_metadata",
   "userMetadata",
+  "stem_user_metadata",
+  "stemUserMetadata",
   "controls",
   "controls_meta",
   "controlsMeta",
-  "conditional_min",
-  "conditionalMin",
-  "conditional_max",
-  "conditionalMax",
-  "conditional_physical_anchors",
-  "conditionalPhysicalAnchors",
+  "reference_samples",
+  "referenceSamples",
   "scale_labels",
   "scaleLabels",
   "option_labels",
@@ -159,16 +161,29 @@ function pruneMetadataWire(meta: unknown): void {
   }
 }
 
+function pruneEmptyMapField(rec: Record<string, unknown>, key: string): void {
+  const val = rec[key];
+  if (
+    val === null ||
+    val === undefined ||
+    (typeof val === "object" &&
+      !Array.isArray(val) &&
+      Object.keys(val as Record<string, unknown>).length === 0)
+  ) {
+    rec[key] = undefined;
+  }
+}
+
+function pruneEmptyArrayField(rec: Record<string, unknown>, key: string): void {
+  const val = rec[key];
+  if (val === null || val === undefined || (Array.isArray(val) && val.length === 0)) {
+    rec[key] = undefined;
+  }
+}
+
 function pruneCalibrationWire(calRec: Record<string, unknown>): void {
   pruneNullField(calRec, "lobatto_physical_anchors");
-  const condAnchors = calRec["conditional_physical_anchors"];
-  const emptyObj =
-    typeof condAnchors === "object" &&
-    condAnchors !== null &&
-    Object.keys(condAnchors as Record<string, unknown>).length === 0;
-  if (condAnchors === null || condAnchors === undefined || emptyObj) {
-    calRec["conditional_physical_anchors"] = undefined;
-  }
+  pruneEmptyArrayField(calRec, "conditional_physical_anchors");
   pruneNullField(calRec, "tempo_sync_default_subdivision");
 }
 
@@ -181,6 +196,16 @@ function pruneControlsWire(ctrls: unknown): void {
       continue;
     }
     const ctrlRec = ctrl as Record<string, unknown>;
+    pruneEmptyArrayField(ctrlRec, "conditional_bounds");
+    if (Array.isArray(ctrlRec["conditional_bounds"])) {
+      for (const bound of ctrlRec["conditional_bounds"] as unknown[]) {
+        if (bound !== null && typeof bound === "object") {
+          pruneNullField(bound as Record<string, unknown>, "min");
+          pruneNullField(bound as Record<string, unknown>, "max");
+        }
+      }
+    }
+    pruneNullField(ctrlRec, "represented_switch_options");
     const cal = ctrlRec["calibration"];
     if (cal === null || cal === undefined) {
       ctrlRec["calibration"] = undefined;
@@ -202,7 +227,9 @@ function pruneTensorSliceEntry(sl: Record<string, unknown>): void {
  */
 export function pruneRustSkipSerializingIf(raw: Record<string, unknown>): Record<string, unknown> {
   pruneMetadataWire(raw["metadata"]);
+  pruneEmptyMapField(raw, "stem_user_metadata");
   pruneControlsWire(raw["controls_schema"]);
+  pruneEmptyArrayField(raw, "delay_histories");
   const tdir = raw["tensor_directory"];
   if (tdir !== null && typeof tdir === "object") {
     for (const sl of Object.values(tdir as Record<string, unknown>)) {

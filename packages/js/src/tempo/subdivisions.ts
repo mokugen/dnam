@@ -5,19 +5,23 @@
  * @module
  */
 
+import type { RenderMode } from "../types.js";
+
 /**
- * Continuous-Time Zero-Order Hold (ZOH) sample-rate rescaled parameters (`ref[dsp.zoh.ctrl-stride]`).
+ * SONA v4.0 Two-Domain Zero-Order Hold (ZOH) sample-rate rescaled parameters (`ref[dsp.zoh.ctrl-stride]`).
  */
 export interface ZohParams {
+  readonly referenceRateHz: number;
   readonly sampleRateHostHz: number;
-  readonly rhoSr: number;
-  readonly controlDecimationHost: number;
-  readonly rhoCtrl: number;
-  readonly alphaRampHost: number;
-  readonly rAcHost: number;
-  readonly rDcHost: number;
-  readonly tauRefSamplesHost: number;
-  readonly switchXfadeSamplesHost: number;
+  readonly renderMode: RenderMode;
+  readonly fsVm: number;
+  readonly rhoVm: number;
+  readonly mCore: number;
+  readonly osLatencySamples: number;
+  readonly fsCore: number;
+  readonly rhoCore: number;
+  readonly kCtrl: number;
+  readonly invKCtrlF32: number;
 }
 
 /**

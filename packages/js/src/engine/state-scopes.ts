@@ -1,5 +1,5 @@
 /**
- * Dual-mode `StateScope` (`restore()` + `[Symbol.dispose]()`) for temporary bypass and freeze
+ * Dual-mode `StateScope` (`restore()` + `[Symbol.dispose]()`) for temporary bypass
  * (`ref[sdk.ts.api.disposable-scopes]`).
  *
  * @module
@@ -16,16 +16,6 @@ export interface BypassOptions {
    * engages hard bypass (`HardBypass`, `ref[arch.topology.spillover-trails]`).
    */
   readonly trails?: boolean;
-}
-
-/**
- * Options for `engine.freeze(options)` and `engine.withFreeze(options, fn)`.
- */
-export interface FreezeOptions {
-  /**
-   * Continuous Stage IV freeze blend amount $\alpha \in [0, 1]$ (`default = 1.0`).
-   */
-  readonly amount?: number;
 }
 
 /**

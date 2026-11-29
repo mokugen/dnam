@@ -170,7 +170,7 @@ fn test_case_08_three_layer_buyer_watermark_collusion_and_blackbox_phase_id() {
         controls: master_bin_view.control_descriptors,
         cp1_overflow: master_bin_view.cp1_overflow,
         tsyn: master_bin_view.tsyn_entries,
-        cext: master_bin_view.cext,
+        cext: None,
         arena0: a0,
         arena1: Some(a1),
         arena2: Some(a2),

@@ -1,6 +1,6 @@
 /**
  * Tests for `Engine` audio processing, topologies, `processAsync`, `render`, `bounce`,
- * `stream` (`TransformStream`), and `bypass`/`freeze` state scopes.
+ * `stream` (`TransformStream`), and `bypass` state scopes.
  */
 
 import "../node.js";
@@ -14,7 +14,7 @@ import { Model } from "../model/model.js";
 
 describe("Engine real-time processing, scopes, async & streaming", () => {
   it.each(["napi", "wasm"] as const)(
-    "processes all 4 I/O topologies, in-place buffers, presets, bypass/freeze scopes, and telemetry on %s",
+    "processes all 4 I/O topologies, in-place buffers, presets, bypass scopes, and telemetry on %s",
     (driverKind) => {
       // verify[sdk.ts.engine.zero-copy-and-async]
       // verify[sdk.ts.engine.streaming-and-render]
@@ -23,7 +23,6 @@ describe("Engine real-time processing, scopes, async & streaming", () => {
       withDriver(driver, () => {
         // 1. 2->2 stereo model
         using stereoModel = Model.reference({
-          supportsFreeze: true,
           inputs: 2,
           outputMode: "stereo",
         });
@@ -36,13 +35,14 @@ describe("Engine real-time processing, scopes, async & streaming", () => {
         expect(engine.maxAvailableTier).toBe("ultra");
         expect(engine.inputChannels).toBe(2);
         expect(engine.outputChannels).toBe(2);
-        expect(engine.latencySamples).toBe(0);
+        expect(engine.latencySamples).toBe(7);
 
         engine.offlineBounce = true;
         expect(engine.offlineBounce).toBe(true);
-        expect(engine.latencySamples).toBe(12);
+        expect(engine.latencySamples).toBe(37);
         engine.offlineBounce = false;
         expect(engine.offlineBounce).toBe(false);
+        expect(engine.latencySamples).toBe(7);
 
         engine.maximizeTierOnBounce = false;
         expect(engine.maximizeTierOnBounce).toBe(false);
@@ -111,26 +111,6 @@ describe("Engine real-time processing, scopes, async & streaming", () => {
         });
         expect(engine.isBypassed).toBe(false);
 
-        // Scoped freeze (`using` + `withFreeze`)
-        expect(engine.supportsFreeze).toBe(true);
-        expect(engine.isFrozen).toBe(false);
-        {
-          using _fScope = engine.freeze({ amount: 0.75 });
-          expect(engine.isFrozen).toBe(true);
-        }
-        expect(engine.isFrozen).toBe(false);
-
-        engine.withFreeze(() => {
-          expect(engine.isFrozen).toBe(true);
-        });
-        expect(engine.isFrozen).toBe(false);
-
-        // Unsupported freeze throws ERR_DNAM_PARAMETER
-        using noFreezeModel = Model.reference({ supportsFreeze: false });
-        using noFreezeEngine = noFreezeModel.createEngine();
-        expect(noFreezeEngine.supportsFreeze).toBe(false);
-        expect(() => noFreezeEngine.freeze()).toThrow(DnamError);
-
         // 1->1 and 2->1 mono output topologies
         using monoModel = Model.reference({ inputs: 1, outputMode: "mono" });
         using monoEngine = monoModel.createEngine();
@@ -152,10 +132,42 @@ describe("Engine real-time processing, scopes, async & streaming", () => {
         engine.setBypass(false);
         expect(engine.isBypassed).toBe(false);
 
-        engine.setFreeze(true, { amount: 0.5 });
-        expect(engine.isFrozen).toBe(true);
-        engine.setFreeze(false);
-        expect(engine.isFrozen).toBe(false);
+        const q32ImmediateEighth = engine.syncTransportBeatPhase({
+          beatPos: 0.25,
+          bpm: 120,
+          subdivision: "1/8",
+          phaseOffsetQ32: 0,
+          jumpPolicy: "immediate",
+        });
+        expect(q32ImmediateEighth).toBe(0x8000_0000);
+
+        const q32ImmediateOffset = engine.syncTransportBeatPhase({
+          beatPos: 0.5,
+          bpm: 120,
+          subdivision: "1/4",
+          phaseOffsetQ32: 0x4000_0000,
+          jumpPolicy: "immediate",
+        });
+        expect(q32ImmediateOffset).toBe(0xc000_0000);
+
+        const q32Smooth = engine.syncTransportBeatPhase({
+          beatPos: 0.25,
+          bpm: 120,
+          subdivision: "1/8",
+          phaseOffsetQ32: 0,
+          jumpPolicy: "smooth",
+        });
+        expect(Number.isInteger(q32Smooth)).toBe(true);
+        expect(q32Smooth).toBeGreaterThanOrEqual(0);
+        expect(q32Smooth).toBeLessThanOrEqual(0xffff_ffff);
+
+        expect(() =>
+          engine.syncTransportBeatPhase({
+            beatPos: 0.5,
+            bpm: 120,
+            jumpPolicy: "invalid_policy" as unknown as "smooth",
+          }),
+        ).toThrow(DnamError);
 
         const rendered = engine.render([inL, inR], {
           sampleRate: 96_000,
@@ -169,7 +181,16 @@ describe("Engine real-time processing, scopes, async & streaming", () => {
         const snap = engine.telemetry();
         expect(Object.isFrozen(snap)).toBe(true);
         expect(snap.sampleRateHz).toBe(96_000);
-        expect(snap.rhoSr).toBeCloseTo(0.5, 5);
+        expect(snap.renderMode).toBe("live");
+        expect(snap.offlineBounce).toBe(false);
+        expect(snap.fsVm).toBe(96_000);
+        expect(snap.rhoVm).toBeCloseTo(0.5, 5);
+        expect(snap.mCore).toBe(2);
+        expect(snap.osLatencySamples).toBe(7);
+        expect(snap.fsCore).toBe(192_000);
+        expect(snap.kCtrl).toBe(32);
+        expect(snap.invKCtrlF32).toBeCloseTo(1 / 32, 5);
+        expect(snap.latencySamples).toBe(7);
 
         // Reload in place
         engine.reload(stereoModel, { tier: "lite", sampleRate: 48_000 });
@@ -270,7 +291,7 @@ describe("Engine real-time processing, scopes, async & streaming", () => {
   it("property: fast-check verifies bounded stereo processing stability, zero-allocation output parity, and telemetry across arbitrary inputs", () => {
     // verify[sdk.ts.engine.zero-copy-and-async]
     // verify[sdk.ts.engine.behavioral-parity]
-    using model = Model.reference({ supportsFreeze: true, inputs: 2, outputMode: "stereo" });
+    using model = Model.reference({ inputs: 2, outputMode: "stereo" });
     using engine = model.createEngine({ sampleRate: 48_000, tier: "lite" });
 
     fc.assert(
@@ -287,14 +308,14 @@ describe("Engine real-time processing, scopes, async & streaming", () => {
             inR[i] = -(inL[i] ?? 0) * 0.8;
           }
 
-          engine.reset();
           engine.tier = tier;
+          engine.reset();
           engine.stereoWidth = width;
           engine.parameters.get("gain").setValue(gain, { immediate: true });
           const [allocL, allocR] = engine.process([inL, inR]);
 
-          engine.reset();
           engine.tier = tier;
+          engine.reset();
           engine.stereoWidth = width;
           engine.parameters.get("gain").setValue(gain, { immediate: true });
           const preL = new Float32Array(n);

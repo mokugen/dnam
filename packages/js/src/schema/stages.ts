@@ -1,6 +1,6 @@
 /**
- * TORA Stage 0–IV, Control Bus, and Tensor Directory interfaces
- * (`ref[sdk.ts.schema.camel-case-codec-parity]`).
+ * SONA v4.0 Control-Bus, Modal Convolver, Linear Readout, Transport, Delay History, and Tensor
+ * Directory interfaces (`ref[sdk.ts.schema.camel-case-codec-parity]`).
  *
  * Zero runtime JS dependencies; validated by native Rust `serde` (`dnam_engine::schema`).
  *
@@ -8,50 +8,36 @@
  */
 
 /**
- * Control-Bus configuration (`header.controlBus`).
+ * Control-Bus v4 (`GRA`) configuration (`header.controlBus`).
  */
 export interface ControlBusConfig {
   readonly envelopes: number;
   readonly lfoOscillators: number;
-  readonly lfoHarmonics: number;
   readonly fmInteractionRank: number;
+  readonly graHiddenDim: number;
+  readonly entmaxPrototypes: number;
   readonly modulationBusDim: number;
+  readonly kCtrl44k148k: number;
+  readonly microRampFrames: number;
   readonly headTrustRegionRadius: number;
 }
 
 /**
- * Stage 0 8-Port Matrix Router configuration (`header.stage0Router`).
+ * Early FIR + Orthonormal Kautz Modal Bank convolver configuration (`header.modalConvolver`).
  */
-export interface RouterConfig {
-  readonly inputPorts: number;
-  readonly outputPorts: number;
-  readonly subCrossoverHz: number;
-}
-
-/**
- * Stage I Pre-Dynamics and Tone Shaping configuration (`header.stage1Pre`).
- */
-export interface Stage1PreFxConfig {
-  readonly topologySelector: number;
-  readonly noiseGateEnabled: boolean;
-  readonly gateThresholdDb: number;
-}
-
-/**
- * Stage II Commuted Cascade configuration (`header.stage2Cascade`).
- */
-export interface Stage2CascadeConfig {
-  readonly numStages: number;
-  readonly adaaMode: string;
-  readonly acCouplingPole: number;
-}
-
-/**
- * Stage III Cabinet Early FIR + Kautz Modal Bank configuration (`header.stage3Cabinet`).
- */
-export interface Stage3CabinetKautzConfig {
+export interface ModalConvolverConfig {
   readonly firTaps: number;
+  readonly erSparseTaps: number;
+  readonly voicingMorphBases: number;
   readonly kautzModals: number;
+  readonly perBankKautzOnset: boolean;
+}
+
+/**
+ * Learned 48 kHz linear readout leak pole configuration (`header.linearReadout`).
+ */
+export interface LinearReadoutConfig {
+  readonly roPole48k: number;
 }
 
 /**
@@ -62,16 +48,31 @@ export const DEFAULT_ALLPASS_DELAYS: readonly number[] = Object.freeze([
 ]);
 
 /**
- * Stage IV Spatial Tank configuration (`header.stage4Tank`).
+ * Symmetric coercive `Op-T` Transport configuration (`header.transport`).
  */
-export interface Stage4SpatialTankConfig {
+export interface TransportConfig {
   readonly delayStorage: string;
   readonly interp: string;
+  readonly inlineQuad0Frames: number;
   readonly tzfReferenceTapSamples: number;
   readonly switchXfadeSamples: number;
   readonly allpassDelaysSamples: readonly number[];
   readonly dcBlockerPole: number;
   readonly loopCeiling: number;
+  readonly rampRateMaxHz: number;
+  readonly sigmaSatCeiling: number;
+}
+
+/**
+ * Non-RT delay-history buffer capacity declaration (`header.delayHistories[*]`).
+ */
+export interface DelayHistoryEntry {
+  readonly id: string;
+  readonly owner: string;
+  readonly kind: string;
+  readonly introducedTier: string;
+  readonly sampleFormat: string;
+  readonly referenceSamples: Readonly<Record<string, string>>;
 }
 
 /**

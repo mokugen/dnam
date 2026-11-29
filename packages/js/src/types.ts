@@ -76,6 +76,26 @@ export const protectionProfiles = ["open", "device_allowlisted", "enclave_sealed
 export type ProtectionProfile = (typeof protectionProfiles)[number];
 
 /**
+ * Core-only multirate oversampling mode (`Live` 2x `15`-tap `HB-FIR` vs `Master` 4x `63/23`-tap).
+ */
+export const renderModes = ["live", "master"] as const;
+
+/**
+ * Core-only multirate render mode literal (`"live" | "master"`).
+ */
+export type RenderMode = (typeof renderModes)[number];
+
+/**
+ * Transport in-play jump synchronization policy (`"smooth" | "immediate"`).
+ */
+export const transportJumpPolicies = ["smooth", "immediate"] as const;
+
+/**
+ * Transport in-play jump synchronization policy literal.
+ */
+export type TransportJumpPolicy = (typeof transportJumpPolicies)[number];
+
+/**
  * Planar multi-channel `Float32Array` audio block (`[mono]` or `[left, right]`).
  */
 export type AudioBlock = readonly Float32Array[];
@@ -87,8 +107,7 @@ export type AudioBlock = readonly Float32Array[];
 export type AudioInput = Float32Array | readonly Float32Array[];
 
 /**
- * Scoped state handle returned by `engine.bypass(...)` and `engine.freeze(...)`
- * (`ref[sdk.ts.api.disposable-scopes]`).
+ * Scoped state handle returned by `engine.bypass(...)` (`ref[sdk.ts.api.disposable-scopes]`).
  *
  * Supports both explicit `.restore()` and `using` (`[Symbol.dispose]()`).
  */

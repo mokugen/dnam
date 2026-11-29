@@ -235,9 +235,16 @@ fn eval_tiers_via_vm(
         let mut vm =
             SonaVm::<DefaultMathBackend>::from_view_owned(&view, eff_tier, 48_000.0, false)
                 .map_err(map_stage_err)?;
-        let (mut out_l, mut out_r) = (vec![0.0_f32; len], vec![0.0_f32; len]);
-        vm.process_block(&in_l, &in_r, &mut out_l, &mut out_r)
+        let lat = vm.get_latency_samples();
+        let mut pad_in_l = in_l.clone();
+        pad_in_l.resize(len + lat, 0.0);
+        let mut pad_in_r = in_r.clone();
+        pad_in_r.resize(len + lat, 0.0);
+        let (mut pad_out_l, mut pad_out_r) = (vec![0.0_f32; len + lat], vec![0.0_f32; len + lat]);
+        vm.process_block(&pad_in_l, &pad_in_r, &mut pad_out_l, &mut pad_out_r)
             .map_err(map_stage_err)?;
+        let out_l = &pad_out_l[lat..lat + len];
+        let out_r = &pad_out_r[lat..lat + len];
         let post: Vec<[f32; 2]> = out_l[warmup..]
             .iter()
             .zip(&out_r[warmup..])
@@ -246,7 +253,7 @@ fn eval_tiers_via_vm(
         tier_lufs[t_idx] = compute_integrated_lufs(&post, 48_000);
         if let Some(wet_slice) = star_wet_lr {
             tier_esr_db[t_idx] =
-                eval_tier_3band_besr_db(&out_l, &out_r, &wet_slice[..len], mono_out, warmup);
+                eval_tier_3band_besr_db(out_l, out_r, &wet_slice[..len], mono_out, warmup);
         }
     }
     Ok(())

@@ -37,6 +37,7 @@ export {
 } from "./io.js";
 export {
   type CalibrationRole,
+  type ConditionalSelector,
   calibrationRoles,
   type ParameterCalibration,
   type ParameterDescriptor,
@@ -44,6 +45,8 @@ export {
   type ParameterUiHints,
   type Preset,
   parameterKinds,
+  type StructuredConditionalBound,
+  type StructuredConditionalCurve,
 } from "./parameters.js";
 export type {
   AuthorizedDevice,
@@ -59,10 +62,9 @@ export type {
 export {
   type ControlBusConfig,
   DEFAULT_ALLPASS_DELAYS,
-  type RouterConfig,
-  type Stage1PreFxConfig,
-  type Stage2CascadeConfig,
-  type Stage3CabinetKautzConfig,
-  type Stage4SpatialTankConfig,
+  type DelayHistoryEntry,
+  type LinearReadoutConfig,
+  type ModalConvolverConfig,
   type TensorSliceEntry,
+  type TransportConfig,
 } from "./stages.js";

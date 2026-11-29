@@ -3,7 +3,7 @@
 
 use crate::core::provenance::{
     apply_isometric_gauge_watermark_core, apply_tardos_watermark_core,
-    derive_watermark_seed_hex_core, extract_stage3_fingerprint_core, extract_structural_hash_core,
+    derive_watermark_seed_hex_core, extract_cabinet_fingerprint_core, extract_structural_hash_core,
     generate_tardos_code_core, score_tardos_watermark_core, structural_cosine_similarity_core,
 };
 use crate::error::validation_err;
@@ -214,7 +214,7 @@ pub extern "C" fn dnam_wasm_derive_watermark_seed_hex(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn dnam_wasm_extract_stage3_fingerprint(
+pub extern "C" fn dnam_wasm_extract_cabinet_fingerprint(
     fir_ptr: usize,
     fir_len: usize,
     kautz_ptr: usize,
@@ -225,7 +225,7 @@ pub extern "C" fn dnam_wasm_extract_stage3_fingerprint(
 ) -> i32 {
     let fir = read_bytes(fir_ptr, fir_len);
     let kautz = read_bytes(kautz_ptr, kautz_len);
-    match extract_stage3_fingerprint_core(&fir, &kautz, added_modes) {
+    match extract_cabinet_fingerprint_core(&fir, &kautz, added_modes) {
         Ok(vec) => {
             let Some(ok) = with_f64_mut(out_ptr, out_cap, |out| {
                 if out.len() < vec.len() {
@@ -240,7 +240,7 @@ pub extern "C" fn dnam_wasm_extract_stage3_fingerprint(
                 vec.len() as i32
             } else {
                 set_error(validation_err(
-                    "out buffer too short for Stage III fingerprint",
+                    "out buffer too short for cabinet fingerprint",
                 ))
             }
         }

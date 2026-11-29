@@ -97,34 +97,31 @@ export class TempoController {
 }
 
 /**
- * Computes Continuous-Time Zero-Order Hold (ZOH) rescaled parameters (`ref[dsp.zoh.ctrl-stride]`).
+ * Computes SONA v4.0 Two-Domain Zero-Order Hold (ZOH) rescaled parameters (`ref[dsp.zoh.ctrl-stride]`).
  */
 export function computeZoh(options: {
   readonly sampleRateTrainHz: number;
   readonly sampleRateHostHz: number;
-  readonly rAcTrain?: number;
-  readonly rDcTrain?: number;
-  readonly tauRefTrain?: number;
-  readonly switchXfadeTrain?: number;
+  readonly renderMode?: "live" | "master";
 }): ZohParams {
+  const renderModeCode = options.renderMode === "master" ? 1 : 0;
   const arr = getActiveDriver().computeZoh(
     options.sampleRateTrainHz,
     options.sampleRateHostHz,
-    options.rAcTrain ?? 0.9993,
-    options.rDcTrain ?? 0.995,
-    options.tauRefTrain ?? 64.0,
-    options.switchXfadeTrain ?? 128,
+    renderModeCode,
   );
   return Object.freeze({
-    sampleRateHostHz: Number(arr[0]),
-    rhoSr: Number(arr[1]),
-    controlDecimationHost: Number(arr[2]),
-    rhoCtrl: Number(arr[3]),
-    alphaRampHost: Number(arr[4]),
-    rAcHost: Number(arr[5]),
-    rDcHost: Number(arr[6]),
-    tauRefSamplesHost: Number(arr[7]),
-    switchXfadeSamplesHost: Number(arr[8]),
+    referenceRateHz: Number(arr[0]),
+    sampleRateHostHz: Number(arr[1]),
+    renderMode: Math.round(Number(arr[2])) === 1 ? "master" : "live",
+    fsVm: Number(arr[3]),
+    rhoVm: Number(arr[4]),
+    mCore: Math.round(Number(arr[5])),
+    osLatencySamples: Math.round(Number(arr[6])),
+    fsCore: Number(arr[7]),
+    rhoCore: Number(arr[8]),
+    kCtrl: Math.round(Number(arr[9])),
+    invKCtrlF32: Number(arr[10]),
   });
 }
 

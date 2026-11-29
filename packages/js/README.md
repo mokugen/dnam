@@ -28,7 +28,7 @@ const RigSchema = defineModelTypes([
   { id: "delay_ms", type: "range" },
 ] as const);
 
-using model = Model.reference<typeof RigSchema.$infer>({ supportsFreeze: true });
+using model = Model.reference<typeof RigSchema.$infer>();
 using engine = model.createEngine({ sampleRate: 48_000, tier: "full" });
 
 // AudioParam-style parameter updates with automatic 3-Phase clamping
@@ -43,9 +43,9 @@ const leftOut = new Float32Array(128);
 const rightOut = new Float32Array(128);
 engine.process([leftIn, rightIn], { output: [leftOut, rightOut] });
 
-// Scoped Stage IV hardware freeze (`using` restores state on scope exit)
+// Scoped bypass with spillover trails (`using` restores state on scope exit)
 {
-  using _freeze = engine.freeze({ amount: 0.85 });
+  using _bypass = engine.bypass({ trails: true });
   engine.process([leftIn, rightIn], { output: [leftOut, rightOut] });
 }
 

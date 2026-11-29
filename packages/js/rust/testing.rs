@@ -10,15 +10,15 @@ use std::time::Instant;
 
 use dnam_engine::container::{
     ARENA_OFFSET_FULL_END, ARENA_OFFSET_LITE_END, ARENA_OFFSET_PRO_END, ARENA_OFFSET_ULTRA_END,
+    StructuredConditionalBound, StructuredConditionalCurve,
 };
 use dnam_engine::schema::{
     AuthorizedDevice, BlendMode, ControlBusConfig, ControlCalibration, ControlCalibrationRole,
     ControlKind, ControlSchemaDef, ControlUiHints, CreatorSignature, DatasetProvenance,
     DistributionPolicy, DnamError, DnamJsonHeader, DnamProtectionProfile, IoConfig, LevelingConfig,
-    LevelingMetric, MarketplaceReceipt, ModelCapabilities, ModelMetadata, ModelSignatures,
-    PresetDef, RouterConfig, RoyaltySplit, SlimmableTiersConfig, Stage1PreFxConfig,
-    Stage2CascadeConfig, Stage3CabinetKautzConfig, Stage4SpatialTankConfig, TempoSubdivision,
-    TensorSliceEntry, TierProfile,
+    LevelingMetric, LinearReadoutConfig, MarketplaceReceipt, ModalConvolverConfig,
+    ModelCapabilities, ModelMetadata, ModelSignatures, PresetDef, RoyaltySplit,
+    SlimmableTiersConfig, TempoSubdivision, TensorSliceEntry, TierProfile, TransportConfig,
 };
 use dnam_engine::{DynamicDnamEngine, Tier};
 use napi::bindgen_prelude::{Float32Array, Result, Uint8Array};
@@ -197,9 +197,9 @@ pub fn testing_reference_header_json(kind: Option<String>) -> Result<String> {
             .map_err(|e| napi_err(validation_err(e.to_string()))),
         "full" => {
             let full_header = DnamJsonHeader {
-                version: "2.0.0".to_string(),
+                version: "4.0.0".to_string(),
                 container_kind: "dnam".to_string(),
-                architecture: "DNAM_TORA".to_string(),
+                architecture: "sona".to_string(),
                 sample_rate_train_hz: 48_000,
                 metadata: ModelMetadata {
                     name: "Fully Populated Parity Model".to_string(),
@@ -274,6 +274,7 @@ pub fn testing_reference_header_json(kind: Option<String>) -> Result<String> {
                     }),
                 },
                 user_metadata: BTreeMap::from([("tag".to_string(), serde_json::json!("vintage"))]),
+                stem_user_metadata: BTreeMap::new(),
                 io_config: IoConfig {
                     inputs: 2,
                     output_mode: "stereo".to_string(),
@@ -285,8 +286,6 @@ pub fn testing_reference_header_json(kind: Option<String>) -> Result<String> {
                         wet_polarity_inverted: false,
                         supports_trails: true,
                         tempo_sync_capable: true,
-                        supports_freeze: true,
-                        freeze_mutes_dry: false,
                     },
                     leveling: LevelingConfig {
                         auto_unity_enabled: true,
@@ -301,9 +300,12 @@ pub fn testing_reference_header_json(kind: Option<String>) -> Result<String> {
                 slimmable_tiers: SlimmableTiersConfig {
                     lite: TierProfile {
                         feature_bus_dim: 64,
-                        channels: 4,
-                        early_fir_taps: 16,
-                        kautz_modes: 4,
+                        channels: 16,
+                        tiles: 5,
+                        oversample_factor: 2,
+                        early_fir_taps: 32,
+                        er_sparse_taps: 8,
+                        kautz_modes: 8,
                         tank_lines: 4,
                         head_svd_rank: 4,
                         loudness_lufs: -20.5,
@@ -314,9 +316,12 @@ pub fn testing_reference_header_json(kind: Option<String>) -> Result<String> {
                     },
                     full: TierProfile {
                         feature_bus_dim: 128,
-                        channels: 8,
-                        early_fir_taps: 32,
-                        kautz_modes: 8,
+                        channels: 24,
+                        tiles: 13,
+                        oversample_factor: 2,
+                        early_fir_taps: 48,
+                        er_sparse_taps: 8,
+                        kautz_modes: 12,
                         tank_lines: 8,
                         head_svd_rank: 4,
                         loudness_lufs: -20.5,
@@ -327,10 +332,13 @@ pub fn testing_reference_header_json(kind: Option<String>) -> Result<String> {
                     },
                     pro: TierProfile {
                         feature_bus_dim: 192,
-                        channels: 12,
-                        early_fir_taps: 48,
-                        kautz_modes: 16,
-                        tank_lines: 8,
+                        channels: 32,
+                        tiles: 24,
+                        oversample_factor: 2,
+                        early_fir_taps: 96,
+                        er_sparse_taps: 16,
+                        kautz_modes: 24,
+                        tank_lines: 12,
                         head_svd_rank: 4,
                         loudness_lufs: -20.5,
                         output_trim_db: 0.0,
@@ -340,8 +348,11 @@ pub fn testing_reference_header_json(kind: Option<String>) -> Result<String> {
                     },
                     ultra: TierProfile {
                         feature_bus_dim: 256,
-                        channels: 16,
-                        early_fir_taps: 64,
+                        channels: 40,
+                        tiles: 37,
+                        oversample_factor: 2,
+                        early_fir_taps: 128,
+                        er_sparse_taps: 16,
                         kautz_modes: 32,
                         tank_lines: 16,
                         head_svd_rank: 8,
@@ -363,18 +374,22 @@ pub fn testing_reference_header_json(kind: Option<String>) -> Result<String> {
                         declared_range: Some([10.0, 1000.0]),
                         safe_clamped_range: Some([20.0, 950.0]),
                         default: serde_json::json!(250.0),
-                        conditional_min: BTreeMap::from([("range_mode=short".to_string(), 20.0)]),
-                        conditional_max: BTreeMap::from([("range_mode=short".to_string(), 300.0)]),
+                        conditional_bounds: vec![StructuredConditionalBound {
+                            when: vec![("range_mode".to_string(), "short".to_string())],
+                            min: Some(20.0),
+                            max: Some(300.0),
+                        }],
+                        represented_switch_options: None,
                         declared_options: None,
                         active_options: None,
                         clamp_warning: Some("[CLAMP-RANGE] Safe range [20, 950] ms".to_string()),
                         calibration: Some(ControlCalibration {
                             role: ControlCalibrationRole::DelayTimeMs,
                             lobatto_physical_anchors: Some([20.0, 350.0, 950.0]),
-                            conditional_physical_anchors: BTreeMap::from([(
-                                "range_mode=short".to_string(),
-                                [20.0, 120.0, 300.0],
-                            )]),
+                            conditional_physical_anchors: vec![StructuredConditionalCurve {
+                                when: vec![("range_mode".to_string(), "short".to_string())],
+                                anchors: [20.0, 120.0, 300.0],
+                            }],
                             tempo_sync_default_subdivision: Some(TempoSubdivision::EighthDotted),
                         }),
                         ui_hints: ControlUiHints {
@@ -409,8 +424,8 @@ pub fn testing_reference_header_json(kind: Option<String>) -> Result<String> {
                         declared_range: None,
                         safe_clamped_range: None,
                         default: serde_json::json!("short"),
-                        conditional_min: BTreeMap::new(),
-                        conditional_max: BTreeMap::new(),
+                        conditional_bounds: Vec::new(),
+                        represented_switch_options: Some(vec![0, 1]),
                         declared_options: Some(vec!["short".to_string(), "long".to_string()]),
                         active_options: Some(vec!["short".to_string(), "long".to_string()]),
                         clamp_warning: None,
@@ -430,15 +445,13 @@ pub fn testing_reference_header_json(kind: Option<String>) -> Result<String> {
                     user_metadata: BTreeMap::new(),
                 }],
                 control_bus: ControlBusConfig::default(),
-                stage0_router: RouterConfig::default(),
-                stage1_pre: Stage1PreFxConfig::default(),
-                stage2_cascade: Stage2CascadeConfig::default(),
-                stage3_cabinet: Stage3CabinetKautzConfig::default(),
-                stage4_tank: Stage4SpatialTankConfig::default(),
+                modal_convolver: ModalConvolverConfig::default(),
+                linear_readout: LinearReadoutConfig::default(),
+                transport: TransportConfig::default(),
                 delay_histories: Vec::new(),
                 tensor_directory: BTreeMap::from([
                     (
-                        "stage3_early_fir".to_string(),
+                        "convolver_early_fir".to_string(),
                         TensorSliceEntry {
                             arena: 0,
                             dtype: "f32".to_string(),

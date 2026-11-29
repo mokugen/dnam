@@ -8,7 +8,7 @@
 
 import { Model } from "../dist/node.js";
 
-using model = Model.reference({ supportsFreeze: true });
+using model = Model.reference();
 console.log(
   `Loaded model: ${model.name} (maxTier=${model.maxTier}, sr=${String(model.sampleRateTrainHz)} Hz)`,
 );
@@ -27,9 +27,9 @@ const leftOut = new Float32Array(128);
 const rightOut = new Float32Array(128);
 engine.process([leftIn, rightIn], { output: [leftOut, rightOut] });
 
-// Scoped Stage IV hardware freeze (`using` automatically restores state on exit)
+// Scoped bypass with spillover trails (`using` automatically restores state on exit)
 {
-  using _freeze = engine.freeze({ amount: 0.85 });
+  using _bypass = engine.bypass({ trails: true });
   engine.process([leftIn, rightIn], { output: [leftOut, rightOut] });
 }
 

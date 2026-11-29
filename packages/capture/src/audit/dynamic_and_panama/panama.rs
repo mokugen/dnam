@@ -208,7 +208,7 @@ mod tests {
             controls: &ctrls,
             cp1_overflow: &[],
             tsyn: &[],
-            cext: v0.cext,
+            cext: None,
             arena0: v0.arena0,
             arena1: v0.arena1,
             arena2: v0.arena2,

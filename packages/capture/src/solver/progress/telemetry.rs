@@ -88,8 +88,7 @@ pub fn encode_kautz_poles_q8(model: &SonaModelF64, sr_hz: f64) -> [(u8, u8); 16]
     let n = model.active_kautz_pairs.min(16).min(model.kautz.len());
     for (idx, dst) in out.iter_mut().take(n).enumerate() {
         let kp = model.kautz[idx];
-        let r_base = kp.r_low + 0.5 * kp.dr;
-        let [rq, fq] = quantize_kautz_pole_q8(r_base, kp.theta, sr_hz);
+        let [rq, fq] = quantize_kautz_pole_q8(kp.r_low, kp.theta, sr_hz);
         *dst = (rq, fq);
     }
     out
@@ -153,14 +152,20 @@ pub fn emit_sona_visual_milestone(
     else {
         return;
     };
-    let mut ol = vec![0.0_f32; render_n];
-    let mut or = vec![0.0_f32; render_n];
+    let lat = vm.get_latency_samples();
+    let mut pad_l = in_l[..render_n].to_vec();
+    pad_l.resize(render_n + lat, 0.0);
+    let mut pad_r = in_r[..render_n].to_vec();
+    pad_r.resize(render_n + lat, 0.0);
+    let mut pad_ol = vec![0.0_f32; render_n + lat];
+    let mut pad_or = vec![0.0_f32; render_n + lat];
     if vm
-        .process_block(&in_l[..render_n], &in_r[..render_n], &mut ol, &mut or)
+        .process_block(&pad_l, &pad_r, &mut pad_ol, &mut pad_or)
         .is_err()
     {
         return;
     }
+    let ol = &pad_ol[lat..lat + render_n];
     let mut model_wave_i8 = [0_i8; 64];
     for (k, dst) in model_wave_i8.iter_mut().enumerate() {
         let idx = anchor.win_start + k * 2;
@@ -258,11 +263,15 @@ mod tests {
         let mut vm =
             SonaVm::<DefaultMathBackend>::from_view_owned(&view, Tier::Ultra, 48_000.0, false)
                 .expect("vm");
-        let (mut tgt_l, mut tgt_r) = (vec![0.0_f32; n], vec![0.0_f32; n]);
-        vm.process_block(&dry, &dry, &mut tgt_l, &mut tgt_r)
+        let lat = vm.get_latency_samples();
+        let mut pad_dry = dry.clone();
+        pad_dry.resize(n + lat, 0.0);
+        let (mut pad_tgt_l, mut pad_tgt_r) = (vec![0.0_f32; n + lat], vec![0.0_f32; n + lat]);
+        vm.process_block(&pad_dry, &pad_dry, &mut pad_tgt_l, &mut pad_tgt_r)
             .expect("render");
+        let tgt_l = &pad_tgt_l[lat..lat + n];
 
-        let anchor = VisualProbeAnchor::from_stereo_probe(&tgt_l, 256, 48_000.0).expect("anchor");
+        let anchor = VisualProbeAnchor::from_stereo_probe(tgt_l, 256, 48_000.0).expect("anchor");
         assert!(anchor.win_start >= 256);
 
         let slot = Arc::new(AtomicTrainerProgress::new());

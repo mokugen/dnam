@@ -14,7 +14,7 @@ use dnam_vm::math::DefaultMathBackend;
 use dnam_vm::{SonaVm, Tier};
 
 use super::super::map_stage_err;
-use super::{PASS4_ALL_ACTIVE_SLOTS, PointSolveInputs};
+use super::PointSolveInputs;
 use crate::metrics::{evaluate_besr_from_band_energies, try_split_bezout_3band_energies};
 
 const BROADBAND_MIN_BAND_FRAC: f64 = 1.0e-3;
@@ -32,12 +32,20 @@ pub(super) fn render_vm_with_stage_targets(
     }
     vm.reset_with_latched_stage_targets(&st32_f32, &[0.0_f32; 8]);
     let n = in_l.len().min(in_r.len());
-    let (mut out_l, mut out_r) = (vec![0.0_f32; n], vec![0.0_f32; n]);
-    vm.process_block(&in_l[..n], &in_r[..n], &mut out_l, &mut out_r)
+    let lat = vm.get_latency_samples();
+    let total = n + lat;
+    let mut ext_l = Vec::with_capacity(total);
+    ext_l.extend_from_slice(&in_l[..n]);
+    ext_l.resize(total, 0.0);
+    let mut ext_r = Vec::with_capacity(total);
+    ext_r.extend_from_slice(&in_r[..n]);
+    ext_r.resize(total, 0.0);
+    let (mut out_l, mut out_r) = (vec![0.0_f32; total], vec![0.0_f32; total]);
+    vm.process_block(&ext_l, &ext_r, &mut out_l, &mut out_r)
         .map_err(map_stage_err)?;
     Ok((
-        out_l.into_iter().map(f64::from).collect(),
-        out_r.into_iter().map(f64::from).collect(),
+        out_l[lat..total].iter().copied().map(f64::from).collect(),
+        out_r[lat..total].iter().copied().map(f64::from).collect(),
     ))
 }
 
@@ -276,7 +284,7 @@ pub(super) fn guard_lite_stage_base(
     for alpha in [0.75_f64, 0.5, 0.25, 0.125, 0.0] {
         let mut cand = [0.0_f64; STAGE_TARGET_SLOTS];
         if alpha > 0.0 {
-            for s in PASS4_ALL_ACTIVE_SLOTS {
+            for &s in ctx.inp.active_slots() {
                 cand[s] = (alpha * st_final[s]).clamp(ctx.inp.bounds.min[s], ctx.inp.bounds.max[s]);
             }
         }
@@ -304,7 +312,7 @@ pub(super) fn guard_lite_stage_base(
             .collect();
         let (lite_weights, lite_reg) = pass1_loss_and_reg(ctx.broadband_adj);
         let cfg = StageTargetSolveConfig {
-            active_slots: PASS4_ALL_ACTIVE_SLOTS.to_vec(),
+            active_slots: ctx.inp.active_slots().to_vec(),
             tier: Tier::Lite,
             warmup_frames: ctx.warmup_adj,
             loss_weights: lite_weights,
@@ -352,7 +360,7 @@ pub(super) fn guard_lite_stage_base(
         best_st = [0.0_f64; STAGE_TARGET_SLOTS];
     }
     let mut delta = [0.0_f64; STAGE_TARGET_SLOTS];
-    for s in PASS4_ALL_ACTIVE_SLOTS {
+    for &s in ctx.inp.active_slots() {
         delta[s] = st_final[s] - best_st[s];
     }
     Ok((best_st, Some(delta)))

@@ -1,6 +1,6 @@
 /**
  * Dual-mechanism buyer watermarking (Isometric Gauge + Coupled Tardos-7680), 224-D Gauge-Invariant
- * Structural Hash, Stage III tier-local fingerprint, and HMAC-SHA256 seed derivation
+ * Structural Hash, Cabinet tier-local fingerprint, and HMAC-SHA256 seed derivation
  * (`ref[sdk.ts.provenance.security-and-drm]`, `ref[sec.watermark.tardos-code]`,
  * `ref[sec.anticlone.cabinet-fingerprint]`).
  *
@@ -33,16 +33,16 @@ function toBytes(v: Uint8Array | string): Uint8Array {
 }
 
 /**
- * Applies Mechanism A (64-channel modal/Kautz reciprocal scaling + SO(4) SVD head rotation)
+ * Applies Mechanism A (32-channel modal/Kautz reciprocal scaling + SO(4) SVD head rotation)
  * to `arenaBytes` (`ref[sec.watermark.reciprocal-gauge]`).
  */
 export function applyGaugeWatermark(options: {
   readonly arenaBytes: Uint8Array | ArrayBuffer | ArrayBufferView;
-  readonly kappa64: Float32Array | readonly number[];
+  readonly kappa32: Float32Array | readonly number[];
   readonly qBuyer4x4: Float32Array | readonly number[];
 }): Uint8Array {
   const kappa =
-    options.kappa64 instanceof Float32Array ? options.kappa64 : new Float32Array(options.kappa64);
+    options.kappa32 instanceof Float32Array ? options.kappa32 : new Float32Array(options.kappa32);
   const q =
     options.qBuyer4x4 instanceof Float32Array
       ? options.qBuyer4x4
@@ -141,15 +141,16 @@ export function deriveWatermarkSeed(spec: WatermarkSeedSpec): string {
 }
 
 /**
- * Extracts the Stage III tier-local fingerprint component from `earlyFir128b` and `kautzModalBytes`.
+ * Extracts the Cabinet tier-local fingerprint component from `earlyFirBytes`
+ * (`earlyFirBytes.byteLength === addedModes * 32`) and `kautzModalBytes`.
  */
-export function extractStage3Fingerprint(options: {
-  readonly earlyFir128b: Uint8Array | ArrayBuffer | ArrayBufferView;
+export function extractCabinetFingerprint(options: {
+  readonly earlyFirBytes: Uint8Array | ArrayBuffer | ArrayBufferView;
   readonly kautzModalBytes: Uint8Array | ArrayBuffer | ArrayBufferView;
   readonly addedModes: number;
 }): Float64Array {
-  return getActiveDriver().extractStage3Fingerprint(
-    coerceBytes(options.earlyFir128b),
+  return getActiveDriver().extractCabinetFingerprint(
+    coerceBytes(options.earlyFirBytes),
     coerceBytes(options.kautzModalBytes),
     options.addedModes,
   );

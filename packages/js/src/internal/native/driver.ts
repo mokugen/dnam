@@ -10,7 +10,7 @@ import type { ActiveBackend } from "../../types.js";
 /**
  * Number of `f64` elements written by `NativeEngineHandle.telemetryInto`.
  */
-export const TELEMETRY_F64_LEN = 56;
+export const TELEMETRY_F64_LEN = 58;
 
 /**
  * Validated container metadata returned by `driver.validateContainer`.
@@ -50,9 +50,18 @@ export interface NativeValidatedContainerInfo {
 }
 
 /**
+ * Container verification and decryption credentials forwarded from `ModelLoadOptions`.
+ */
+export interface NativeContainerAuthOptions {
+  readonly deviceIdHash?: string;
+  readonly deviceSecret?: Uint8Array;
+  readonly trustedMarketplacePubkeyHex?: string;
+}
+
+/**
  * Options for instantiating a native engine handle.
  */
-export interface CreateNativeEngineOptions {
+export interface CreateNativeEngineOptions extends NativeContainerAuthOptions {
   readonly containerBytes: Uint8Array;
   readonly tier: number;
   readonly sampleRateHz: number;
@@ -66,7 +75,12 @@ export interface CreateNativeEngineOptions {
  * Stateful native engine handle (`DynamicDnamEngine<'static>`).
  */
 export interface NativeEngineHandle {
-  reload(containerBytes: Uint8Array, tier?: number, sampleRateHz?: number): void;
+  reload(
+    containerBytes: Uint8Array,
+    tier?: number,
+    sampleRateHz?: number,
+    auth?: NativeContainerAuthOptions,
+  ): void;
   backend(): ActiveBackend;
   tier(): number;
   setTier(tier: number): void;
@@ -89,10 +103,6 @@ export interface NativeEngineHandle {
   setControlsImmediateBatch(indices: readonly number[], values: readonly number[]): void;
   resetControlsToDefaults(): void;
   reset(): void;
-  supportsFreeze(): boolean;
-  isFrozen(): boolean;
-  setFreeze(freeze: boolean): void;
-  setFreezeAmount(alpha: number): void;
   bypassState(): readonly [boolean, boolean];
   setBypass(bypassed: boolean, trails: boolean): void;
   stereoWidth(): number;
@@ -101,6 +111,13 @@ export interface NativeEngineHandle {
   currentBpm(): number;
   syncTempo(bpm: number, subdivision: string | undefined, foldOctave: boolean): number;
   registerTapTempo(subdivision: string | undefined, foldOctave: boolean): readonly [number, number];
+  syncTransportBeatPhase(
+    beatPos: number,
+    bpm: number,
+    subdivisionOverride: string | undefined,
+    phaseOffsetQ32: number,
+    jumpPolicy: string | undefined,
+  ): number;
   applyPreset(presetId: string): void;
   processStereoInPlace(leftIo: Float32Array, rightIo: Float32Array): void;
   processStereo(
@@ -159,7 +176,7 @@ export interface NativeDriver {
     deviceSecret32?: Uint8Array,
     trustedMarketplacePubkeyHex?: string,
   ): NativeValidatedContainerInfo;
-  buildReferenceContainer(supportsFreeze: boolean, inputs: number, outputMode: string): Uint8Array;
+  buildReferenceContainer(inputs: number, outputMode: string): Uint8Array;
   buildDnamContainer(
     headerJson: string,
     arenaBytes: Uint8Array,
@@ -174,8 +191,8 @@ export interface NativeDriver {
   canonicalizeJcs(jsonStr: string, stripMutable?: boolean, rejectFloats?: boolean): string;
   buildDmu1Frame(mutableJsonBytes: Uint8Array, capacity: number): Uint8Array;
   parseDmu1Frame(frameBytes: Uint8Array): string;
-  validateV2OpenDnamLayout(containerBytes: Uint8Array): string;
-  stripV2OpenDnamContainer(containerBytes: Uint8Array, targetTier: number): Uint8Array;
+  validateV4OpenDnamLayout(containerBytes: Uint8Array): string;
+  stripV4OpenDnamContainer(containerBytes: Uint8Array, targetTier: number): Uint8Array;
   uploUPackedLen(nDim: number): number;
   packUploUF64Into(denseFlat: Float64Array, nDim: number, outPacked: Float64Array): void;
   unpackUploUF64Into(packedU: Float64Array, nTier: number, outDense: Float64Array): void;
@@ -184,10 +201,7 @@ export interface NativeDriver {
   computeZoh(
     sampleRateTrainHz: number,
     sampleRateHostHz: number,
-    rAcTrain: number,
-    rDcTrain: number,
-    tauRefTrain: number,
-    switchXfadeTrain: number,
+    renderModeCode: number,
   ): Float64Array;
   controlStrideForRate(sampleRateHz: number): number;
   controlTickRatio(sampleRateHz: number): number;
@@ -322,7 +336,7 @@ export interface NativeDriver {
   validateRoyaltySplits(licenseTier: string, royaltySplitsJson: string): void;
   applyIsometricGaugeWatermark(
     arenaBytes: Uint8Array,
-    kappa64: Float32Array,
+    kappa32: Float32Array,
     qBuyerFlat16: Float32Array,
   ): Uint8Array;
   generateTardosCode(
@@ -349,8 +363,8 @@ export interface NativeDriver {
     licenseId16?: Uint8Array,
     buyerId16?: Uint8Array,
   ): string;
-  extractStage3Fingerprint(
-    earlyFir128b: Uint8Array,
+  extractCabinetFingerprint(
+    earlyFirBytes: Uint8Array,
     kautzModalBytes: Uint8Array,
     addedModes: number,
   ): Float64Array;

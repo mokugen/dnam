@@ -41,7 +41,7 @@ const creatorHdr = signCreatorHeader({
 // 2. Dual-mechanism buyer watermark (Stage 0 Gauge + Stage II Tardos)
 const gaugeArena = applyGaugeWatermark({
   arenaBytes: baseModel.arenaBytes,
-  kappa64: new Float32Array(64).fill(1.0),
+  kappa32: new Float32Array(32).fill(1.0),
   qBuyer4x4: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]),
 });
 const tardosCode = generateTardosCode({
@@ -78,7 +78,10 @@ const mktHdr = signMarketplaceReceipt({
   licenseTier: "commercial_studio",
   royaltySplits: [{ recipientId: "studio-a", role: "amp_capture", shareBps: 10_000 }],
 });
-using mktModel = Model.build(mktHdr, buyerArena, { hasSignatures: true });
+using mktModel = Model.build(mktHdr, buyerArena, {
+  hasSignatures: true,
+  trustedMarketplacePubkeyHex: ed25519PublicKey(mktSeed),
+});
 
 const deviceIdHash = "aa".repeat(16);
 const cert = signDeviceCertificate({

@@ -110,11 +110,12 @@ describe("schema & error parity", () => {
     // verify[sdk.ts.api.literal-unions-and-options]
     for (const driver of [loadNodeDriverSync(), loadNodeWasmDriverSync()]) {
       withDriver(driver, () => {
-        const v20 = parseSchemaVersion("2.0.0");
-        expect(v20.semver).toBe("2.0.0");
-        expect(v20.isSupported).toBe(true);
-        expect(parseSchemaVersion("2.0").semver).toBe("2.0.0");
+        const v40 = parseSchemaVersion("4.0.0");
+        expect(v40.semver).toBe("4.0.0");
+        expect(v40.isSupported).toBe(true);
+        expect(parseSchemaVersion("4.0").semver).toBe("4.0.0");
         expect(parseSchemaVersion("1.1.0").isSupported).toBe(false);
+        expect(parseSchemaVersion("2.0.0").isSupported).toBe(false);
         expect(parseSchemaVersion("3.0.0").isSupported).toBe(false);
         expect(() => parseSchemaVersion("bad")).toThrow(DnamError);
         expect(() => parseSchemaVersion("1.x.0")).toThrow(DnamError);
@@ -140,7 +141,7 @@ describe("schema & error parity", () => {
       fc.property(
         fc.string({ minLength: 1, maxLength: 32 }),
         fc.string({ minLength: 1, maxLength: 24 }),
-        fc.constantFrom(44_100, 48_000, 88_200, 96_000),
+        fc.constant(48_000),
         (name, author, sampleRateTrainHz) => {
           const modified: typeof baseHeader = {
             ...baseHeader,
@@ -171,7 +172,7 @@ describe("schema & error parity", () => {
           expect(v.major).toBe(major);
           expect(v.minor).toBe(minor);
           expect(v.patch).toBe(patch);
-          expect(v.isSupported).toBe(major === 2 && minor === 0);
+          expect(v.isSupported).toBe(major === 4 && minor === 0);
         },
       ),
       { numRuns: 40 },

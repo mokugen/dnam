@@ -16,6 +16,7 @@ import {
   coerceSubdivision,
   coerceTier,
 } from "../internal/coerce.js";
+import { TELEMETRY_F64_LEN } from "../internal/native/driver.js";
 import { initWasm } from "../internal/native/load.js";
 import { readDistWasmBytes } from "../internal/native/napi.js";
 import {
@@ -28,8 +29,6 @@ import { Model } from "../model/model.js";
 import {
   CMD_BYPASS_CHANGE,
   CMD_BYPASSED,
-  CMD_FREEZE_CHANGE,
-  CMD_FROZEN,
   CMD_RESET,
   CMD_RESET_CONTROLS,
   CMD_TEMPO_CHANGE,
@@ -86,20 +85,18 @@ describe("WebAudio AudioWorklet Bridge (SAB + Atomics & MessagePort)", () => {
         CMD_BYPASS_CHANGE |
         CMD_BYPASSED |
         CMD_TRAILS |
-        CMD_FREEZE_CHANGE |
-        CMD_FROZEN |
         CMD_TIER_CHANGE |
         CMD_WIDTH_CHANGE |
         CMD_TEMPO_CHANGE,
       0,
-      { tier: 0, freezeAmount: 0.9, stereoWidth: 0.75, bpm: 130.0 },
+      { tier: 0, stereoWidth: 0.75, bpm: 130.0 },
     );
     processor.process([[inL]], [[outL]]); // mono 1->1 path
     processor.process([[inL]], [[outL, outR]]); // mono-to-stereo 1->2 path
     expect(processor.process([], [])).toBe(true);
     expect(processor.process([[]], [[]])).toBe(true);
 
-    const telBuf = new Float64Array(56);
+    const telBuf = new Float64Array(TELEMETRY_F64_LEN);
     shared.readTelemetryInto(telBuf);
     expect(telBuf[2]).toBe(48_000);
 
@@ -114,7 +111,6 @@ describe("WebAudio AudioWorklet Bridge (SAB + Atomics & MessagePort)", () => {
     onMessage?.({ data: { type: "apply-preset", presetId: "warm_slapback" } });
     onMessage?.({ data: { type: "apply-preset", presetId: "unknown_preset" } });
     onMessage?.({ data: { type: "set-bypass", bypassed: true, trails: true } });
-    onMessage?.({ data: { type: "set-freeze", frozen: true, amount: 0.8 } });
     onMessage?.({ data: { type: "set-tier", tier: 0 } });
     onMessage?.({ data: { type: "set-max-supported-tier", tier: 2 } });
     onMessage?.({ data: { type: "set-width", width: 0.5 } });
@@ -181,12 +177,6 @@ describe("WebAudio AudioWorklet Bridge (SAB + Atomics & MessagePort)", () => {
         expect(node.isBypassed).toBe(true);
       }
       expect(node.isBypassed).toBe(false);
-
-      {
-        using _f = node.freeze({ amount: 0.9 });
-        expect(node.isFrozen).toBe(true);
-      }
-      expect(node.isFrozen).toBe(false);
 
       node.tempo.set({ bpm: 125 });
       node.tempo.set({ bpm: 130, subdivision: "1/8." });
@@ -258,7 +248,7 @@ describe("WebAudio AudioWorklet Bridge (SAB + Atomics & MessagePort)", () => {
       node.addEventListener("telemetry", (ev) => {
         receivedEvent = (ev as CustomEvent<TelemetrySnapshot>).detail;
       });
-      const telPayload = new Float64Array(56);
+      const telPayload = new Float64Array(TELEMETRY_F64_LEN);
       telPayload[2] = 48_000;
       telPayload[32] = 6.25;
       lastCreatedWorkletNode?.port.onmessage?.({
@@ -316,7 +306,7 @@ describe("WebAudio AudioWorklet Bridge (SAB + Atomics & MessagePort)", () => {
     expect(sharedMod).toBeInstanceOf(WebAssembly.Module);
     expect(getCompiledWasmModule(true)).toBe(sharedMod);
 
-    using sharedModel = Model.reference({ supportsFreeze: true });
+    using sharedModel = Model.reference();
     expect(sharedModel.name.length).toBeGreaterThan(0);
     using sharedEngine = sharedModel.createEngine({ tier: "ultra", sampleRate: 192_000 });
     expect(customSharedMem.buffer.byteLength).toBeGreaterThanOrEqual(initialByteLength);
@@ -461,8 +451,8 @@ describe("WebAudio AudioWorklet Bridge (SAB + Atomics & MessagePort)", () => {
         fc.float({ min: -10.0, max: 10.0, noNaN: true }),
         fc.boolean(),
         fc.array(fc.double({ min: -1000.0, max: 1000.0, noNaN: true }), {
-          minLength: 56,
-          maxLength: 56,
+          minLength: TELEMETRY_F64_LEN,
+          maxLength: TELEMETRY_F64_LEN,
         }),
         (defaults, idxRaw, val, immediate, telValues) => {
           const defF32 = new Float32Array(defaults);
@@ -473,7 +463,7 @@ describe("WebAudio AudioWorklet Bridge (SAB + Atomics & MessagePort)", () => {
 
           const telIn = new Float64Array(telValues);
           shared.publishTelemetry(telIn, defF32.length);
-          const telOut = new Float64Array(56);
+          const telOut = new Float64Array(TELEMETRY_F64_LEN);
           shared.readTelemetryInto(telOut);
           expect(telOut).toEqual(telIn);
         },

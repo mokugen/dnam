@@ -32,10 +32,10 @@ describe("Model & GramMatrix", () => {
         expect(model.protectionProfile).toBe("open");
         expect(model.parameters.length).toBe(3);
         expect(model.presets.has("warm_slapback")).toBe(true);
-        expect(model.tierArenas.lite.byteLength).toBe(10_752);
-        expect(model.tierArenas.full?.byteLength).toBe(22_336);
-        expect(model.tierArenas.pro?.byteLength).toBe(36_224);
-        expect(model.tierArenas.ultra?.byteLength).toBe(64_000);
+        expect(model.tierArenas.lite.byteLength).toBe(5_440);
+        expect(model.tierArenas.full?.byteLength).toBe(8_896);
+        expect(model.tierArenas.pro?.byteLength).toBe(17_216);
+        expect(model.tierArenas.ultra?.byteLength).toBe(30_464);
 
         const renamed = model.withHeader((hdr) => ({
           ...hdr,
@@ -104,7 +104,7 @@ describe("Model & GramMatrix", () => {
   });
 
   it.each(["napi", "wasm"] as const)(
-    "validates canonical v2.0 Model layout, rejects non-DNAM magic, and packs GramMatrix on %s",
+    "validates canonical v4.0 Model layout, rejects non-DNAM magic, and packs GramMatrix on %s",
     (driverKind) => {
       // verify[sdk.ts.model.containers-and-gram]
       const driver = driverKind === "napi" ? loadNodeDriverSync() : loadNodeWasmDriverSync();
@@ -132,7 +132,7 @@ describe("Model & GramMatrix", () => {
         expect(() => GramMatrix.fromDense(dense4x4, 0)).toThrow(DnamError);
         expect(() => gram.toDense({ tierDimension: 99 })).toThrow(DnamError);
 
-        // Canonical v2.0 layout validation and invalid-buffer rejection
+        // Canonical v4.0 layout validation and invalid-buffer rejection
         expect(model.validateOpenLayout().retainedTier).toBe(3);
         expect(() => Model.from(new Uint8Array(64))).toThrow(DnamError);
       });
@@ -191,7 +191,7 @@ describe("Model & GramMatrix", () => {
         expect(stripped.maxTier).toBe(tier);
         using reloaded = Model.from(stripped.toBytes());
         expect(reloaded.maxTier).toBe(tier);
-        expect(reloaded.tierArenas.lite.byteLength).toBe(10_752);
+        expect(reloaded.tierArenas.lite.byteLength).toBe(5_440);
       }),
       { numRuns: 12 },
     );

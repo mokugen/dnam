@@ -335,7 +335,7 @@ fn test_engine_immediate_control_sync_reload_reset_and_tier_gain_trim() {
         controls: va.control_descriptors,
         cp1_overflow: va.cp1_overflow,
         tsyn: va.tsyn_entries,
-        cext: va.cext,
+        cext: None,
         arena0: &untrimmed_a0,
         arena1: va.arena1,
         arena2: va.arena2,
@@ -436,7 +436,7 @@ fn test_vault_path1_stride_autodetect_w_ctrl_preservation_and_with_options_apis(
     let mut a0_s = *vs.arena0;
     let mut a3_s = *vs.arena3.unwrap();
     a0_s.control_bus_lite.w_ctrl[0][8] = F32::new(0.42);
-    a3_s.control_bus_ultra_delta.u_int_ultra[0][0][3] = F32::new(-0.31);
+    a3_s.control_bus_ultra_delta.u_int_ultra[0][3] = F32::new(-0.31);
     let seed_dbin = encode_dnam_bin(&DnamBinBuildInput {
         reference_sample_rate_hz: vs.header.reference_sample_rate_hz.get(),
         header_flags: vs.header.flags.get(),
@@ -452,7 +452,7 @@ fn test_vault_path1_stride_autodetect_w_ctrl_preservation_and_with_options_apis(
         controls: vs.control_descriptors,
         cp1_overflow: vs.cp1_overflow,
         tsyn: vs.tsyn_entries,
-        cext: vs.cext,
+        cext: None,
         arena0: &a0_s,
         arena1: vs.arena1,
         arena2: vs.arena2,
@@ -520,7 +520,7 @@ fn test_vault_path1_stride_autodetect_w_ctrl_preservation_and_with_options_apis(
 
     assert_eq!(vp1.arena0.control_bus_lite.w_ctrl[0][8].get(), 0.42);
     assert_eq!(
-        vp1.arena3.unwrap().control_bus_ultra_delta.u_int_ultra[0][0][3].get(),
+        vp1.arena3.unwrap().control_bus_ultra_delta.u_int_ultra[0][3].get(),
         -0.31
     );
     assert_eq!(

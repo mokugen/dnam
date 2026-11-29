@@ -7,7 +7,7 @@
 
 import { GramMatrix, Model } from "../dist/node.js";
 
-using ultraModel = Model.reference({ supportsFreeze: true });
+using ultraModel = Model.reference();
 using liteModel = ultraModel.withMaxTier("lite");
 console.log(
   `Slimmed runtime Model: magic=${liteModel.preamble.magic}, maxTier=${liteModel.maxTier}, bytes=${String(liteModel.toBytes().byteLength)}`,

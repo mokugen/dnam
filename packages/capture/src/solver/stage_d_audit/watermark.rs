@@ -220,7 +220,7 @@ fn reencode_dbin_with_mutated_arena_and_cp1(
         controls: bin_view.control_descriptors,
         cp1_overflow,
         tsyn: bin_view.tsyn_entries,
-        cext: bin_view.cext,
+        cext: None,
         arena0: a0,
         arena1: a1,
         arena2: a2,
@@ -687,9 +687,10 @@ mod tests {
     }
 
     #[test]
-    fn test_watermarked_export_masks_active_stage_latent_knobs_and_preserves_cext() {
+    fn test_watermarked_export_masks_active_stage_latent_knobs_and_preserves_gra() {
         use dnam_kernels::f32_to_fp16;
-        use dnam_vm::bin::CextDispatchWire;
+        use dnam_vm::control::bus::load::wire_gra::encode_inline_gra0_lite;
+        use dnam_vm::{GRA_OUT_DELTA_DIM, GraBaseWeights, GraTierProfile};
         use zerocopy::byteorder::little_endian::U16;
 
         let mut model = SonaModelF64::new(48_000.0);
@@ -710,12 +711,13 @@ mod tests {
         a0.linear_readout_lite.stage_latent_mods_fp16[0..8].fill(val);
         a0.linear_readout_lite.stage_latent_mods_fp16[48..80].fill(val);
         a3.control_bus_ultra_delta.stage_latent_ctrl_ultra_fp16[0..160].fill(val);
-        let mut cext = CextDispatchWire {
-            w_ctrl_ext: [[F32::new(0.0); 16]; 16],
-            w_ctrl_ultra_ext: [[F32::new(0.0); 4]; 16],
-        };
-        cext.w_ctrl_ext[0][4] = F32::new(0.25);
-        cext.w_ctrl_ultra_ext[1][2] = F32::new(-0.125);
+        let mut gra = GraBaseWeights::zeros(GraTierProfile::Lite);
+        gra.active = true;
+        gra.xi_dim = 1;
+        gra.v_proto[1][4] = 0.25;
+        gra.v_proto[1][22] = -0.125;
+        encode_inline_gra0_lite(&gra, GRA_OUT_DELTA_DIM, false, &mut a0.control_bus_lite)
+            .expect("inline GRA0 encodes");
         let dnam_bin = encode_dnam_bin(&DnamBinBuildInput {
             reference_sample_rate_hz: bv.header.reference_sample_rate_hz.get(),
             header_flags: bv.header.flags.get(),
@@ -731,7 +733,7 @@ mod tests {
             controls: bv.control_descriptors,
             cp1_overflow: bv.cp1_overflow,
             tsyn: bv.tsyn_entries,
-            cext: Some(&cext),
+            cext: None,
             arena0: &a0,
             arena1: bv.arena1,
             arena2: bv.arena2,
@@ -741,7 +743,7 @@ mod tests {
 
         let mut manifest = DnamProjManifest::default_reference();
         let proj = build_dnam_proj_container_with_dnam_bin(&mut manifest, &[], &dnam_bin).unwrap();
-        let cfg = BuyerWatermarkConfig::new([0x42; 32], "test_v3", "lic_02", [0x22; 16]);
+        let cfg = BuyerWatermarkConfig::new([0x42; 32], "test_v4", "lic_02", [0x22; 16]);
         let wm_dnam = export_runtime_dnam_watermarked(&proj, &cfg, Some(Tier::Ultra)).unwrap();
         let master_dnam = export_runtime_dnam(&proj, Some(Tier::Ultra)).unwrap();
         let mv = DnamBinView::parse(extract_dnam_bin(&master_dnam).unwrap()).unwrap();
@@ -764,7 +766,14 @@ mod tests {
                 .control_bus_ultra_delta
                 .stage_latent_ctrl_ultra_fp16[0..160]
         );
-        assert_eq!(wv.cext.map(|c| c.as_bytes()), Some(cext.as_bytes()));
+        assert_eq!(
+            wv.arena0.control_bus_lite.reserved_gra_scalars,
+            mv.arena0.control_bus_lite.reserved_gra_scalars
+        );
+        assert_eq!(
+            wv.arena0.control_bus_lite.gra_lite,
+            mv.arena0.control_bus_lite.gra_lite
+        );
         let code = derive_buyer_tardos_codebook(&cfg);
         let z = score_tardos_watermark_7680(
             &assemble_arena_bytes_from_view(&mv),

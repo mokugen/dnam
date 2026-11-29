@@ -29,8 +29,6 @@ export const CMD_RESET = 1 << 0;
 export const CMD_BYPASS_CHANGE = 1 << 1;
 export const CMD_BYPASSED = 1 << 2;
 export const CMD_TRAILS = 1 << 3;
-export const CMD_FREEZE_CHANGE = 1 << 4;
-export const CMD_FROZEN = 1 << 5;
 export const CMD_TIER_CHANGE = 1 << 6;
 export const CMD_WIDTH_CHANGE = 1 << 7;
 export const CMD_TEMPO_CHANGE = 1 << 8;
@@ -38,11 +36,10 @@ export const CMD_RESET_CONTROLS = 1 << 9;
 
 // Float32 parameter & scalar slots (indices 16..48, bytes 64..192)
 const F32_PARAM_OFFSET = 16; // 16 slots: 16..32
-const F32_FREEZE_AMOUNT_IDX = 32;
 const F32_STEREO_WIDTH_IDX = 33;
 const F32_BPM_IDX = 34;
 
-// Float64 telemetry slots (indices 32..88, bytes 256..704)
+// Float64 telemetry slots (indices 32..90, bytes 256..720)
 const F64_TELEMETRY_OFFSET = 32;
 
 /**
@@ -94,11 +91,11 @@ export class WorkletSharedState {
     for (let i = 0; i < n; i++) {
       this.#f32[F32_PARAM_OFFSET + i] = defaultParams[i] ?? 0;
     }
-    this.#f32[F32_FREEZE_AMOUNT_IDX] = 1.0;
     this.#f32[F32_STEREO_WIDTH_IDX] = 1.0;
     this.#f32[F32_BPM_IDX] = 120.0;
     this.#f64[F64_TELEMETRY_OFFSET + 0] = initialTier;
     this.#f64[F64_TELEMETRY_OFFSET + 2] = initialSampleRate;
+    this.#f64[F64_TELEMETRY_OFFSET + 6] = 0; // renderMode = "live"
     this.#f64[F64_TELEMETRY_OFFSET + 8] = 1.0;
     this.#f64[F64_TELEMETRY_OFFSET + 9] = 120.0;
     Atomics.store(this.#i32, IDX_REQUESTED_TIER, initialTier);
@@ -171,16 +168,12 @@ export class WorkletSharedState {
     flagsToClear = 0,
     scalars?: {
       readonly tier?: number;
-      readonly freezeAmount?: number;
       readonly stereoWidth?: number;
       readonly bpm?: number;
     },
   ): void {
     if (scalars?.tier !== undefined) {
       Atomics.store(this.#i32, IDX_REQUESTED_TIER, scalars.tier);
-    }
-    if (scalars?.freezeAmount !== undefined) {
-      this.#f32[F32_FREEZE_AMOUNT_IDX] = scalars.freezeAmount;
     }
     if (scalars?.stereoWidth !== undefined) {
       this.#f32[F32_STEREO_WIDTH_IDX] = scalars.stereoWidth;
@@ -225,8 +218,6 @@ export class WorkletSharedState {
       resetControlsToDefaults(): void;
       reset(): void;
       setBypass(bypassed: boolean, trails: boolean): void;
-      setFreeze(frozen: boolean): void;
-      setFreezeAmount(amount: number): void;
       setTier(tier: number): void;
       setStereoWidth(width: number): void;
       syncTempo(bpm: number, sub: undefined, fold: boolean): number;
@@ -241,10 +232,6 @@ export class WorkletSharedState {
     }
     if ((cmd & CMD_BYPASS_CHANGE) !== 0) {
       target.setBypass((cmd & CMD_BYPASSED) !== 0, (cmd & CMD_TRAILS) !== 0);
-    }
-    if ((cmd & CMD_FREEZE_CHANGE) !== 0) {
-      target.setFreezeAmount(this.#f32[F32_FREEZE_AMOUNT_IDX] ?? 1.0);
-      target.setFreeze((cmd & CMD_FROZEN) !== 0);
     }
     if ((cmd & CMD_TIER_CHANGE) !== 0) {
       target.setTier(Atomics.load(this.#i32, IDX_REQUESTED_TIER));
@@ -266,8 +253,6 @@ export class WorkletSharedState {
     resetControlsToDefaults(): void;
     reset(): void;
     setBypass(bypassed: boolean, trails: boolean): void;
-    setFreeze(frozen: boolean): void;
-    setFreezeAmount(amount: number): void;
     setTier(tier: number): void;
     setStereoWidth(width: number): void;
     syncTempo(bpm: number, sub: undefined, fold: boolean): number;
@@ -290,34 +275,34 @@ export class WorkletSharedState {
   }
 
   /**
-   * Writer (audio thread): publishes a 56-slot `f64` telemetry snapshot using a seqlock.
+   * Writer (audio thread): publishes a 58-slot `f64` telemetry snapshot using a seqlock.
    */
-  publishTelemetry(telemetry56: Float64Array, numControls: number): void {
+  publishTelemetry(telemetry58: Float64Array, numControls: number): void {
     Atomics.add(this.#i32, IDX_TELEMETRY_SEQ, 1); // odd = writing
-    this.#f64.set(telemetry56.subarray(0, TELEMETRY_F64_LEN), F64_TELEMETRY_OFFSET);
+    this.#f64.set(telemetry58.subarray(0, TELEMETRY_F64_LEN), F64_TELEMETRY_OFFSET);
     const n = Math.min(16, numControls);
     for (let i = 0; i < n; i++) {
-      this.#f32[F32_PARAM_OFFSET + i] = telemetry56[32 + i] ?? 0;
+      this.#f32[F32_PARAM_OFFSET + i] = telemetry58[32 + i] ?? 0;
     }
-    Atomics.store(this.#i32, IDX_ACTIVE_CLAMP_MASK, (telemetry56[10] ?? 0) >>> 0);
+    Atomics.store(this.#i32, IDX_ACTIVE_CLAMP_MASK, (telemetry58[10] ?? 0) >>> 0);
     Atomics.add(this.#i32, IDX_TELEMETRY_SEQ, 1); // even = consistent
   }
 
   /**
-   * Reader (main thread): reads a consistent 56-slot `f64` telemetry snapshot into `out56`.
+   * Reader (main thread): reads a consistent 58-slot `f64` telemetry snapshot into `out58`.
    */
-  readTelemetryInto(out56: Float64Array): void {
+  readTelemetryInto(out58: Float64Array): void {
     for (let attempt = 0; attempt < 4; attempt++) {
       const seq1 = Atomics.load(this.#i32, IDX_TELEMETRY_SEQ);
       if ((seq1 & 1) !== 0) {
         continue;
       }
-      out56.set(this.#f64.subarray(F64_TELEMETRY_OFFSET, F64_TELEMETRY_OFFSET + TELEMETRY_F64_LEN));
+      out58.set(this.#f64.subarray(F64_TELEMETRY_OFFSET, F64_TELEMETRY_OFFSET + TELEMETRY_F64_LEN));
       const seq2 = Atomics.load(this.#i32, IDX_TELEMETRY_SEQ);
       if (seq1 === seq2) {
         return;
       }
     }
-    out56.set(this.#f64.subarray(F64_TELEMETRY_OFFSET, F64_TELEMETRY_OFFSET + TELEMETRY_F64_LEN));
+    out58.set(this.#f64.subarray(F64_TELEMETRY_OFFSET, F64_TELEMETRY_OFFSET + TELEMETRY_F64_LEN));
   }
 }

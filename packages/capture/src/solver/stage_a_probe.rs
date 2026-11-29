@@ -87,14 +87,29 @@ pub fn has_populated_v3_backbone(dnam_bin: &[u8]) -> bool {
     let a0 = view.arena0;
     let core_active = a0.core_quads.iter().any(|q| {
         q.adaa_drive_fp16.iter().any(|w| w.get() != 0)
-            || q.tone_lp_fp16.iter().any(|w| w.get() != 0)
-            || q.tone_bp_fp16.iter().any(|w| w.get() != 0)
-            || q.tone_hp_fp16.iter().any(|w| w.get() != 0)
-            || q.tone_ap_fp16.iter().any(|w| w.get() != 0)
+            || q.c_lp_fp16.iter().any(|w| w.get() != 0)
+            || q.c_bp_fp16.iter().any(|w| w.get() != 0)
+            || q.c_kbp_fp16.iter().any(|w| w.get() != 0)
+            || q.c_u_fp16[1..].iter().any(|w| w.get() != 0)
+            || (q.c_u_fp16[0].get() != 0 && q.c_u_fp16[0].get() != 0x3C00)
             || q.lru_kappa_fp16.iter().any(|w| w.get() != 0)
             || q.wavefolder_mix_fp16.iter().any(|w| w.get() != 0)
             || q.svf_k_nl_fp16.iter().any(|w| w.get() != 0)
-    });
+    }) || a0
+        .front_svf_lite
+        .front_c_lp_fp16
+        .iter()
+        .any(|w| w.get() != 0)
+        || a0
+            .front_svf_lite
+            .front_c_bp_fp16
+            .iter()
+            .any(|w| w.get() != 0)
+        || a0
+            .front_svf_lite
+            .front_c_u_fp16
+            .iter()
+            .any(|w| w.get() != 0 && w.get() != 0x3C00);
     let tiles_active = a0
         .tiles
         .iter()

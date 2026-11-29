@@ -1,16 +1,12 @@
 /**
  * Main-thread WebAudio `DnamAudioNode<TParams>` controller exposing the exact same `ParameterMap`
- * (`node.parameters.get(id)`), `TempoController`, `bypass`/`freeze` scopes, and typed
+ * (`node.parameters.get(id)`), `TempoController`, `bypass` scopes, and typed
  * `"telemetry"` events as `Engine<TParams>` (`ref[sdk.ts.web-audio.realtime-bridge]`).
  *
  * @module
  */
 
-import {
-  type BypassOptions,
-  createStateScope,
-  type FreezeOptions,
-} from "../engine/state-scopes.js";
+import { type BypassOptions, createStateScope } from "../engine/state-scopes.js";
 import { decodeTelemetryF64, type TelemetrySnapshot } from "../engine/telemetry.js";
 import { DnamError } from "../errors.js";
 import {
@@ -43,8 +39,6 @@ import type {
 import {
   CMD_BYPASS_CHANGE,
   CMD_BYPASSED,
-  CMD_FREEZE_CHANGE,
-  CMD_FROZEN,
   CMD_RESET,
   CMD_RESET_CONTROLS,
   CMD_TEMPO_CHANGE,
@@ -149,7 +143,7 @@ function initNodeTelemetryScratch<TParams extends ParameterValueMap>(
   scratch[1] = 4; // wasm-simd128
   scratch[2] = sampleRate;
   scratch[3] = model.header.ioConfig.outputMode === "stereo" ? 1 : 0;
-  scratch[7] = model.header.ioConfig.capabilities.supportsFreeze ? 1 : 0;
+  scratch[6] = 0; // renderMode = "live"
   scratch[8] = 1.0;
   scratch[9] = 120.0;
   for (let i = 0; i < Math.min(16, defaultNumerics.length); i++) {
@@ -252,7 +246,6 @@ export class DnamAudioNode<TParams extends ParameterValueMap = Record<string, nu
   #maxSupportedTierIdx: number;
   #bypassed = false;
   #trails = true;
-  #frozen = false;
   #stereoWidth = 1.0;
   #bpm = 120.0;
   #disposed = false;
@@ -579,13 +572,6 @@ export class DnamAudioNode<TParams extends ParameterValueMap = Record<string, nu
   }
 
   /**
-   * Whether Stage IV hardware freeze is currently engaged.
-   */
-  get isFrozen(): boolean {
-    return this.#frozen;
-  }
-
-  /**
    * Applies a factory preset by ID.
    */
   applyPreset(presetId: string): this {
@@ -631,42 +617,6 @@ export class DnamAudioNode<TParams extends ParameterValueMap = Record<string, nu
     return createStateScope(() => {
       if (!this.#disposed) {
         this.setBypass(prevBypassed, { trails: prevTrails });
-      }
-    });
-  }
-
-  /**
-   * Sets the Stage IV captured hardware freeze state directly.
-   */
-  setFreeze(frozen: boolean, options?: FreezeOptions): this {
-    this.#ensureAlive();
-    if (frozen && !this.#model.header.ioConfig.capabilities.supportsFreeze) {
-      throw new DnamError(
-        "ERR_DNAM_PARAMETER",
-        `Model '${this.#model.name}' does not support Stage IV hardware freeze`,
-      );
-    }
-    this.#frozen = frozen;
-    const amount = options?.amount ?? 1.0;
-    if (this.#shared) {
-      const setBits = CMD_FREEZE_CHANGE | (frozen ? CMD_FROZEN : 0);
-      const clearBits = !frozen ? CMD_FROZEN : 0;
-      this.#shared.writeCommand(setBits, clearBits, { freezeAmount: amount });
-    } else {
-      this.#port.postMessage({ type: "set-freeze", frozen, amount });
-    }
-    return this;
-  }
-
-  /**
-   * Engages Stage IV hardware freeze and returns a `StateScope` (`restore()` + `[Symbol.dispose]()`).
-   */
-  freeze(options?: FreezeOptions): StateScope {
-    const prevFrozen = this.#frozen;
-    this.setFreeze(true, options);
-    return createStateScope(() => {
-      if (!this.#disposed) {
-        this.setFreeze(prevFrozen);
       }
     });
   }

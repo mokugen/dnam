@@ -91,11 +91,11 @@ fn test_stat_psd_diagonal_duplicate_json_keys_and_stmc_bijection_guards() {
     // 2. Strict JSON duplicate-key and UTF-8 BOM rejection in validate_and_normalize_json_str
     let base_json = serde_json::to_string(&DnamProjManifest::default_reference().base).unwrap();
     let dup_key_json = format!(
-        r#"{{"version":"3.0.0","version":"3.0.0","container_kind":"dnam-proj","base":{base_json}}}"#
+        r#"{{"version":"4.0.0","version":"4.0.0","container_kind":"dnam-proj","base":{base_json}}}"#
     );
     assert!(DnamProjManifest::validate_and_normalize_json_str(&dup_key_json).is_err());
     let bom_json = format!(
-        "\u{FEFF}{{\"version\":\"3.0.0\",\"container_kind\":\"dnam-proj\",\"base\":{base_json}}}"
+        "\u{FEFF}{{\"version\":\"4.0.0\",\"container_kind\":\"dnam-proj\",\"base\":{base_json}}}"
     );
     assert!(DnamProjManifest::validate_and_normalize_json_str(&bom_json).is_err());
 
@@ -626,7 +626,7 @@ fn test_compacted_replace_capture_and_grown_dmu1_export() {
     //    suffix cleanly up to the 4 KB DMU1 ceiling (while rejecting > 4,080 B with HeaderCapacityExceeded)!
     let orig_wght = v_replaced.chunk_slice(ProjChunkKind::Wght, 0).unwrap();
     let orig_layout =
-        dnam_engine::container::validate_v3_dnam_layout_with_max_profile(orig_wght, 1).unwrap();
+        dnam_engine::container::validate_v4_dnam_layout_with_max_profile(orig_wght, 1).unwrap();
     let mut compact_wght = orig_wght[..orig_layout.mutable_extent.0].to_vec();
     let dmu_48 = dnam_engine::container::build_dmu1_mutable_frame(b"{}", 48).unwrap();
     dnam_engine::container::append_dmue_mutable_suffix(&mut compact_wght, &dmu_48);

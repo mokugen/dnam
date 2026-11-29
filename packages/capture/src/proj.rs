@@ -55,8 +55,8 @@ pub const INPC_MAGIC: [u8; 4] = *b"INPC";
 /// Magic bytes for an `STMC` `StemCaptureRecord` capsule (`b"STMC"`).
 pub const STMC_MAGIC: [u8; 4] = *b"STMC";
 
-/// Canonical `.dnam-proj` major wire version (`3`).
-pub const PROJ_VERSION_MAJOR: u16 = 3;
+/// Canonical `.dnam-proj` major wire version (`4`).
+pub const PROJ_VERSION_MAJOR: u16 = 4;
 
 /// Canonical `.dnam-proj` minor wire version (`0`).
 pub const PROJ_VERSION_MINOR: u16 = 0;

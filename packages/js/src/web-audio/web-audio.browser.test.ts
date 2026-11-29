@@ -38,7 +38,7 @@ describe("Chromium Browser WASM (--import-memory / SharedArrayBuffer) & WebAudio
     expect(sharedMod).toBeInstanceOf(WebAssembly.Module);
     expect(getCompiledWasmModule(true)).toBe(sharedMod);
 
-    using model = Model.reference({ supportsFreeze: true });
+    using model = Model.reference();
     expect(model.name.length).toBeGreaterThan(0);
 
     using engine = model.createEngine({ tier: "full", sampleRate: 48_000 });
@@ -64,7 +64,7 @@ describe("Chromium Browser WASM (--import-memory / SharedArrayBuffer) & WebAudio
   it("executes DnamAudioNode + DnamAudioWorkletProcessor inside real Chromium OfflineAudioContext with shared and unshared WebAssembly.Memory", async () => {
     // verify[sdk.ts.web-audio.realtime-bridge]
     await initWasm();
-    using model = Model.reference({ supportsFreeze: true });
+    using model = Model.reference();
 
     // 1. Cross-thread shared: true WebAssembly.Memory + SharedArrayBuffer lock-free WorkletSharedState
     const offlineShared = new OfflineAudioContext(2, 128 * 12, 48_000);

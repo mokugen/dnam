@@ -152,12 +152,6 @@ export class DnamAudioWorkletProcessor extends BaseWorkletProcessor {
         case "set-bypass":
           this.#engine.setBypass(msg.bypassed, msg.trails);
           break;
-        case "set-freeze":
-          if (msg.amount !== undefined) {
-            this.#engine.setFreezeAmount(msg.amount);
-          }
-          this.#engine.setFreeze(msg.frozen);
-          break;
         case "set-tier":
           this.#engine.setTier(msg.tier);
           break;

@@ -1,12 +1,12 @@
 /**
- * Lock-free `TelemetrySnapshot` decoder from the 56-slot `Float64Array` engine buffer
+ * Lock-free `TelemetrySnapshot` decoder from the 58-slot `Float64Array` engine buffer
  * (`ref[sdk.ts.api.resources-and-data]`, `ref[arch.fp.range-saturation]`).
  *
  * @module
  */
 
 import { backendFromCode, tierFromIndex } from "../internal/coerce.js";
-import type { ActiveBackend, Tier } from "../types.js";
+import type { ActiveBackend, RenderMode, Tier } from "../types.js";
 
 /**
  * Decoded overflow or saturation bitmask flags (`overflowOrSaturationFlags`).
@@ -33,8 +33,8 @@ export interface TelemetrySnapshot {
   readonly stereoOut: boolean;
   readonly bypassed: boolean;
   readonly trailsEnabled: boolean;
-  readonly isFrozen: boolean;
-  readonly supportsFreeze: boolean;
+  readonly renderMode: RenderMode;
+  readonly offlineBounce: boolean;
   readonly stereoWidth: number;
   readonly currentBpm: number;
   readonly activeClampMask: number;
@@ -48,17 +48,19 @@ export interface TelemetrySnapshot {
   readonly lfoHarmonics: readonly [number, number, number, number, number, number, number, number];
   readonly clampedControls: readonly number[];
   readonly overflowFlags: OverflowFlags;
-  readonly rhoSr: number;
-  readonly rhoCtrl: number;
-  readonly alphaRampHost: number;
-  readonly rAcHost: number;
-  readonly rDcHost: number;
-  readonly tauRefSamplesHost: number;
-  readonly switchXfadeSamplesHost: number;
+  readonly fsVm: number;
+  readonly rhoVm: number;
+  readonly mCore: number;
+  readonly osLatencySamples: number;
+  readonly fsCore: number;
+  readonly rhoCore: number;
+  readonly kCtrl: number;
+  readonly invKCtrlF32: number;
+  readonly latencySamples: number;
 }
 
 /**
- * Decodes the 56-element `Float64Array` telemetry buffer into a deeply frozen `TelemetrySnapshot`.
+ * Decodes the 58-element `Float64Array` telemetry buffer into a deeply frozen `TelemetrySnapshot`.
  */
 export function decodeTelemetryF64(buf: Float64Array, numControls = 16): TelemetrySnapshot {
   const tierIdx = Math.min(3, Math.max(0, Math.round(Number(buf[0]))));
@@ -113,8 +115,8 @@ export function decodeTelemetryF64(buf: Float64Array, numControls = 16): Telemet
     stereoOut: Number(buf[3]) !== 0,
     bypassed: Number(buf[4]) !== 0,
     trailsEnabled: Number(buf[5]) !== 0,
-    isFrozen: Number(buf[6]) !== 0,
-    supportsFreeze: Number(buf[7]) !== 0,
+    renderMode: Math.round(Number(buf[6])) === 1 ? "master" : "live",
+    offlineBounce: Number(buf[7]) !== 0,
     stereoWidth: Number(buf[8]),
     currentBpm: Number(buf[9]),
     activeClampMask: Number(buf[10]) >>> 0,
@@ -128,12 +130,14 @@ export function decodeTelemetryF64(buf: Float64Array, numControls = 16): Telemet
     lfoHarmonics,
     clampedControls: Object.freeze(clampedControls),
     overflowFlags,
-    rhoSr: Number(buf[49]),
-    rhoCtrl: Number(buf[50]),
-    alphaRampHost: Number(buf[51]),
-    rAcHost: Number(buf[52]),
-    rDcHost: Number(buf[53]),
-    tauRefSamplesHost: Number(buf[54]),
-    switchXfadeSamplesHost: Math.round(Number(buf[55])),
+    fsVm: Number(buf[49]),
+    rhoVm: Number(buf[50]),
+    mCore: Math.round(Number(buf[51])),
+    osLatencySamples: Math.round(Number(buf[52])),
+    fsCore: Number(buf[53]),
+    rhoCore: Number(buf[54]),
+    kCtrl: Math.round(Number(buf[55])),
+    invKCtrlF32: Number(buf[56]),
+    latencySamples: Math.round(Number(buf[57])),
   });
 }

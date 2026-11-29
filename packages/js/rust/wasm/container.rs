@@ -4,10 +4,10 @@
 use crate::core::container::{
     build_dmu1_frame_core, build_dnam_container_core, build_reference_container_core,
     canonicalize_jcs_core, crc32c_compute_core, pack_uplo_u_f64_into_core, parse_dmu1_frame_core,
-    parse_schema_version_core, strip_container_to_tier_core, strip_v2_open_dnam_container_core,
+    parse_schema_version_core, strip_container_to_tier_core, strip_v4_open_dnam_container_core,
     unpack_uplo_u_f64_into_core, update_header_in_place_core, uplo_u_packed_len_core,
     validate_and_normalize_header_core, validate_container_with_key_core,
-    validate_v2_open_dnam_layout_core,
+    validate_v4_open_dnam_layout_core,
 };
 use crate::error::validation_err;
 use crate::wasm::abi::{
@@ -88,7 +88,6 @@ pub extern "C" fn dnam_wasm_validate_container_with_key(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn dnam_wasm_build_reference_container(
-    supports_freeze: u8,
     inputs: u8,
     out_mode_ptr: usize,
     out_mode_len: usize,
@@ -97,7 +96,7 @@ pub extern "C" fn dnam_wasm_build_reference_container(
         Ok(s) => s,
         Err(msg) => return set_error(msg),
     };
-    match build_reference_container_core(supports_freeze != 0, inputs, &mode) {
+    match build_reference_container_core(inputs, &mode) {
         Ok(bytes) => set_result(bytes),
         Err(msg) => set_error(msg),
     }
@@ -238,25 +237,25 @@ pub extern "C" fn dnam_wasm_parse_dmu1_frame(frame_ptr: usize, frame_len: usize)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn dnam_wasm_validate_v2_open_dnam_layout(
+pub extern "C" fn dnam_wasm_validate_v4_open_dnam_layout(
     container_ptr: usize,
     container_len: usize,
 ) -> i32 {
     let container = read_bytes(container_ptr, container_len);
-    match validate_v2_open_dnam_layout_core(&container) {
+    match validate_v4_open_dnam_layout_core(&container) {
         Ok(s) => set_result(s.into_bytes()),
         Err(msg) => set_error(msg),
     }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn dnam_wasm_strip_v2_open_dnam_container(
+pub extern "C" fn dnam_wasm_strip_v4_open_dnam_container(
     container_ptr: usize,
     container_len: usize,
     target_tier: u8,
 ) -> i32 {
     let container = read_bytes(container_ptr, container_len);
-    match strip_v2_open_dnam_container_core(&container, target_tier) {
+    match strip_v4_open_dnam_container_core(&container, target_tier) {
         Ok(bytes) => set_result(bytes),
         Err(msg) => set_error(msg),
     }

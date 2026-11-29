@@ -21,7 +21,6 @@ export const calibrationRoles = [
   "crossover_hz",
   "stereo_mode",
   "stereo_width",
-  "freeze_latch",
   "grain_size_ms",
   "grain_pitch_semitones",
   "grain_spray",
@@ -33,12 +32,37 @@ export const calibrationRoles = [
 export type CalibrationRole = (typeof calibrationRoles)[number];
 
 /**
+ * Switch selector predicate in `conditionalBounds` and `conditionalPhysicalAnchors`.
+ */
+export interface ConditionalSelector {
+  readonly controlId: string;
+  readonly optionId: string;
+}
+
+/**
+ * Switch-conditioned safety bound rule (`controlsSchema[*].conditionalBounds[*]`).
+ */
+export interface StructuredConditionalBound {
+  readonly when: readonly ConditionalSelector[];
+  readonly min?: number | null;
+  readonly max?: number | null;
+}
+
+/**
+ * Switch-conditioned 3-point Lobatto calibration curve (`calibration.conditionalPhysicalAnchors[*]`).
+ */
+export interface StructuredConditionalCurve {
+  readonly when: readonly ConditionalSelector[];
+  readonly anchors: readonly [number, number, number];
+}
+
+/**
  * Physical calibration and MIDI tempo-sync metadata for a parameter (`controlsSchema[*].calibration`).
  */
 export interface ParameterCalibration {
   readonly role: CalibrationRole;
   readonly lobattoPhysicalAnchors: readonly [number, number, number] | null;
-  readonly conditionalPhysicalAnchors: Readonly<Record<string, readonly [number, number, number]>>;
+  readonly conditionalPhysicalAnchors: readonly StructuredConditionalCurve[];
   readonly tempoSyncDefaultSubdivision: Subdivision | null;
 }
 
@@ -83,8 +107,8 @@ export interface ParameterDescriptor {
   readonly declaredRange: readonly [number, number] | null;
   readonly safeClampedRange: readonly [number, number] | null;
   readonly default: number | string;
-  readonly conditionalMin: Readonly<Record<string, number>>;
-  readonly conditionalMax: Readonly<Record<string, number>>;
+  readonly conditionalBounds: readonly StructuredConditionalBound[];
+  readonly representedSwitchOptions: readonly number[] | null;
   readonly declaredOptions: readonly string[] | null;
   readonly activeOptions: readonly string[] | null;
   readonly clampWarning: string | null;

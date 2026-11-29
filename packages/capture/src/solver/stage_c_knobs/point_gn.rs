@@ -27,6 +27,9 @@ pub(super) const PASS4_ALL_ACTIVE_SLOTS: [usize; 31] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
     26, 27, 28, 29, 30,
 ];
+/// Base `16` `W_ctrl` dispatch slots (`0..15`) packed by `fit_and_pack_cp1_audited`.
+pub(super) const PASS4_BASE16_ACTIVE_SLOTS: [usize; 16] =
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
 const BROADBAND_GAIN_DRIVE_SLOTS: [usize; 2] = [22, 30];
 const MAX_ADJOINT_CORE_FRAMES: usize = 2_048;
@@ -59,11 +62,23 @@ pub(super) struct PointSolveInputs<'a> {
     pub max_tier: Tier,
     pub mono_out: bool,
     pub dual_in: bool,
+    pub dispatch_base16_only: bool,
     pub dry_win: &'a [[f32; 2]],
     pub wet_win: &'a [[f32; 2]],
     pub phys_controls: Vec<f32>,
     pub specs: &'a [ControlSpec],
     pub bank: &'a FourBandTptBank,
+}
+
+impl PointSolveInputs<'_> {
+    #[inline]
+    pub(super) fn active_slots(&self) -> &'static [usize] {
+        if self.dispatch_base16_only {
+            &PASS4_BASE16_ACTIVE_SLOTS
+        } else {
+            &PASS4_ALL_ACTIVE_SLOTS
+        }
+    }
 }
 
 /// Persistent reusable `SonaVm` instances (`0` re-parses across control points and passes).
@@ -166,8 +181,8 @@ fn refine_full_slots_pass1_and_pass2(
     let pass0_explained_bulk = cur.mse <= PASS0_PARSIMONY_REL_RESID * adj.mse_ultra_zero;
     let pass0_already_good =
         pass0_explained_bulk && cur.mse <= PASS0_PARSIMONY_NESR * score_ctx.target_msq.max(1.0e-18);
-    let clean_broadband_seed = adj.broadband_adj && !pass0_already_good;
-    let (p1_max_iters, p1_max_ls, p1_patience, p1_init_st) = if clean_broadband_seed {
+    let clean_zero_seed = inp.dispatch_base16_only || (adj.broadband_adj && !pass0_already_good);
+    let (p1_max_iters, p1_max_ls, p1_patience, p1_init_st) = if clean_zero_seed {
         (32, 6, 4, [0.0_f64; STAGE_TARGET_SLOTS])
     } else {
         (
@@ -178,8 +193,9 @@ fn refine_full_slots_pass1_and_pass2(
         )
     };
     let (p1_weights, p1_reg) = pass1_loss_and_reg(adj.broadband_adj);
+    let active_slots = inp.active_slots().to_vec();
     let pass1_cfg = StageTargetSolveConfig {
-        active_slots: PASS4_ALL_ACTIVE_SLOTS.to_vec(),
+        active_slots: active_slots.clone(),
         tier: inp.max_tier,
         warmup_frames: adj.warmup_adj,
         loss_weights: p1_weights,
@@ -309,7 +325,7 @@ fn refine_full_slots_pass1_and_pass2(
             }
         };
         let pass2_cfg = StageTargetSolveConfig {
-            active_slots: PASS4_ALL_ACTIVE_SLOTS.to_vec(),
+            active_slots,
             tier: inp.max_tier,
             warmup_frames: adj.warmup_adj,
             loss_weights: p2_weights,
@@ -451,19 +467,18 @@ pub(super) fn solve_point_cp1_sample(
         broadband_adj,
     };
 
-    let cur = run_pass0_broadband_scale(
-        &inp,
-        vms.vm_ultra,
-        &score_ctx,
-        &adj_slices,
-        AdjointStageState {
-            st: zero_st,
-            l: su0,
-            r: sr_u0,
-            mse: mse_ultra_zero,
-            score: score_ultra_zero,
-        },
-    )?;
+    let zero_state = AdjointStageState {
+        st: zero_st,
+        l: su0,
+        r: sr_u0,
+        mse: mse_ultra_zero,
+        score: score_ultra_zero,
+    };
+    let cur = if inp.dispatch_base16_only {
+        zero_state
+    } else {
+        run_pass0_broadband_scale(&inp, vms.vm_ultra, &score_ctx, &adj_slices, zero_state)?
+    };
 
     let tgt_scale = target_msq.max(1.0e-18);
     let pass0_explained_nearly_all = cur.mse <= PASS0_EARLY_EXIT_REL_RESID * mse_ultra_zero;
@@ -515,7 +530,7 @@ mod tests {
     use std::f64::consts::TAU;
 
     #[test]
-    fn test_solve_point_cp1_sample_recovers_extended_cext_slot_with_persistent_vm() {
+    fn test_solve_point_cp1_sample_recovers_extended_gra_slot_with_persistent_vm() {
         let mut model = SonaModelF64::new(48_000.0);
         model.oversample_upper_tiers_2x = false;
         model.active_fir_taps = 4;
@@ -532,7 +547,7 @@ mod tests {
 
         let mut teacher_targets = [0.0_f64; STAGE_TARGET_SLOTS];
         teacher_targets[0] = 0.4;
-        teacher_targets[22] = 0.6; // `"CEXT"` slot: op_t_dry_mix_mod!
+        teacher_targets[22] = 0.6; // Extended `GRA` slot: `op_t_dry_mix_mod`.
         let hoisted =
             hoist_stage_targets_onto_model(&model, &teacher_targets, &[0.0; 8], Tier::Ultra);
 
@@ -554,11 +569,20 @@ mod tests {
         let mut vm_teach =
             SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&dbin_teacher, Tier::Ultra, 48_000.0)
                 .unwrap();
-        let (mut wl, mut wr) = (vec![0.0_f32; n], vec![0.0_f32; n]);
+        let lat = vm_teach.get_latency_samples();
+        let mut ext_l = in_l.clone();
+        ext_l.resize(n + lat, 0.0);
+        let mut ext_r = in_r.clone();
+        ext_r.resize(n + lat, 0.0);
+        let (mut wl, mut wr) = (vec![0.0_f32; n + lat], vec![0.0_f32; n + lat]);
         vm_teach
-            .process_block(&in_l, &in_r, &mut wl, &mut wr)
+            .process_block(&ext_l, &ext_r, &mut wl, &mut wr)
             .unwrap();
-        let wet_lr: Vec<[f32; 2]> = wl.into_iter().zip(wr).map(|(l, r)| [l, r]).collect();
+        let wet_lr: Vec<[f32; 2]> = wl[lat..lat + n]
+            .iter()
+            .zip(&wr[lat..lat + n])
+            .map(|(&l, &r)| [l, r])
+            .collect();
 
         let ultra_slice = strip_dnam_bin_to_tier(&dbin_base, Tier::Ultra).unwrap();
         let lite_slice = strip_dnam_bin_to_tier(&dbin_base, Tier::Lite).unwrap();
@@ -601,6 +625,7 @@ mod tests {
                 max_tier: Tier::Ultra,
                 mono_out: false,
                 dual_in: true,
+                dispatch_base16_only: false,
                 dry_win: &dry_lr,
                 wet_win: &wet_lr,
                 phys_controls: vec![1.0],
@@ -616,7 +641,7 @@ mod tests {
             samp.stage_targets_base[22] + samp.stage_targets_ultra_delta.map_or(0.0, |d| d[22]);
         assert!(
             eff_22 > 0.25,
-            "expected positive slot 22 CEXT recovery, got {eff_22}"
+            "expected positive slot 22 GRA recovery, got {eff_22}"
         );
     }
 }

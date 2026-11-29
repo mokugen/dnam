@@ -59,6 +59,7 @@ export default defineConfig(({ mode }) => {
       },
     },
     test: {
+      fileParallelism: false,
       projects: [
         {
           extends: true,

@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 
 use dnam_engine::memory::CacheLine64;
-use zerocopy::{FromBytes, IntoBytes};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 use crate::core::control::ControlSpaceCore;
 use crate::core::engine::EngineCore;
@@ -273,6 +273,24 @@ pub(crate) fn read_f64_vec(ptr: usize, len: usize) -> Vec<f64> {
             }
         }
         Vec::new()
+    })
+}
+
+#[inline]
+pub(crate) fn read_struct<T: FromBytes + KnownLayout + Immutable>(ptr: usize) -> Option<T> {
+    let len = core::mem::size_of::<T>();
+    if len == 0 || ptr == 0 {
+        return None;
+    }
+    ALLOC_TABLE.with(|table| {
+        let slots = table.borrow();
+        for slot in slots.iter() {
+            if slot.contains_range(ptr, len) {
+                let rel = ptr - slot.base;
+                return T::read_from_bytes(&slot.as_bytes()[rel..rel + len]).ok();
+            }
+        }
+        None
     })
 }
 
@@ -807,5 +825,44 @@ mod tests {
         dnam_wasm_dealloc(ptr, 256, 64);
         dnam_wasm_dealloc(ptr2, 128, 64);
         assert!(read_f32_vec(ptr, 4).is_empty());
+    }
+
+    #[test]
+    fn test_read_struct_bounds_and_unaligned_little_endian() {
+        #[derive(
+            Debug,
+            Clone,
+            Copy,
+            PartialEq,
+            zerocopy::FromBytes,
+            zerocopy::KnownLayout,
+            zerocopy::Immutable,
+            zerocopy::Unaligned,
+        )]
+        #[repr(C)]
+        struct SampleArgs {
+            beat_pos: zerocopy::little_endian::F64,
+            bpm: zerocopy::little_endian::F32,
+            phase_q32: zerocopy::little_endian::U32,
+        }
+
+        assert!(read_struct::<SampleArgs>(0).is_none());
+
+        let ptr = dnam_wasm_alloc(64, 64);
+        assert_ne!(ptr, 0);
+        assert!(write_f64(ptr, 0.25));
+        assert!(write_f32(ptr + 8, 128.5));
+        assert!(write_u32_slice(ptr + 12, &[0x8000_0000_u32]));
+
+        let parsed = read_struct::<SampleArgs>(ptr).expect("valid 16B struct in ALLOC_TABLE");
+        assert!((parsed.beat_pos.get() - 0.25).abs() < f64::EPSILON);
+        assert!((parsed.bpm.get() - 128.5).abs() < f32::EPSILON);
+        assert_eq!(parsed.phase_q32.get(), 0x8000_0000_u32);
+
+        // Tail boundary: reading 16B at offset 52 exceeds 64B slot
+        assert!(read_struct::<SampleArgs>(ptr + 52).is_none());
+
+        dnam_wasm_dealloc(ptr, 64, 64);
+        assert!(read_struct::<SampleArgs>(ptr).is_none());
     }
 }

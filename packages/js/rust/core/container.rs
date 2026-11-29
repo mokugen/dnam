@@ -6,17 +6,27 @@ use std::collections::BTreeMap;
 use dnam_capture::proj::{pack_uplo_u_f64, unpack_uplo_u_f64, uplo_u_packed_len};
 use dnam_engine::Tier;
 use dnam_engine::container::{
-    ARENA_OFFSET_ULTRA_END, DnamContainerView, DnamPreamble, build_dmu1_mutable_frame,
-    build_dnam_container, build_dnam_container_with_cp1, crc32c_compute,
+    DnamContainerView, DnamPreamble, StructuredConditionalBound, build_dmu1_mutable_frame,
+    build_dnam_container, build_dnam_container_from_dnam_bin, build_dnam_container_with_cp1,
+    build_dnam_container_with_dbin, crc32c_compute, extract_dnam_bin,
     parse_and_validate_dmu1_frame, project_immutable_header_value, serialize_jcs_value,
-    strip_container_to_tier, strip_v2_open_dnam_container, update_header_in_place,
-    validate_v2_open_dnam_layout,
+    strip_container_to_tier, strip_v4_open_dnam_container, update_header_in_place,
+    validate_v4_open_dnam_layout,
 };
 use dnam_engine::provenance::{RustCryptoProvider, decode_hex_array};
 use dnam_engine::schema::{
     ControlCalibration, ControlCalibrationRole, ControlKind, ControlSchemaDef, ControlUiHints,
     DnamJsonHeader, PresetDef, SchemaVersion, TempoSubdivision,
 };
+use dnam_vm::bin::{
+    ARENA0_LITE_BYTES, ARENA1_FULL_CUMULATIVE_BYTES, ARENA2_PRO_CUMULATIVE_BYTES,
+    ARENA3_ULTRA_CUMULATIVE_BYTES, Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire,
+    Arena3UltraDeltaWire, DNBN_FLAG_AUTO_UNITY, DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT,
+    DNBN_FLAG_WET_POLARITY_INV, DnamBinBuildInput, DnamBinView, PIPE_MAGIC_HI, PIPE_MAGIC_MASK,
+    TempoSyncEntryWire, encode_dnam_bin,
+};
+use zerocopy::byteorder::little_endian::{F32, U16, U32};
+use zerocopy::{FromBytes, FromZeros};
 
 use crate::error::{format_tagged_dnam_error, validation_err};
 
@@ -31,21 +41,23 @@ pub struct ValidatedContainerInfo {
     pub arena_bytes: Vec<u8>,
 }
 
-pub fn validate_container_with_key_core(
-    container_bytes: &[u8],
+pub(crate) fn build_crypto_provider(
     device_id_hash: Option<&str>,
     device_secret_32: Option<&[u8]>,
     trusted_marketplace_pubkey_hex: Option<&str>,
-) -> Result<ValidatedContainerInfo, String> {
+) -> Result<RustCryptoProvider, String> {
     let mut crypto = RustCryptoProvider::new();
-    if let (Some(id), Some(sec)) = (device_id_hash, device_secret_32)
-        && !id.is_empty()
+    if let Some(sec) = device_secret_32
         && !sec.is_empty()
     {
         let sec_arr: &[u8; 32] = sec.try_into().map_err(|_| {
             validation_err(format!("deviceSecret must be 32 bytes, got {}", sec.len()))
         })?;
-        crypto = crypto.with_device_key(id, *sec_arr);
+        if let Some(id) = device_id_hash
+            && !id.is_empty()
+        {
+            crypto = crypto.with_device_key(id, *sec_arr);
+        }
     }
     if let Some(mkt_pk_hex) = trusted_marketplace_pubkey_hex
         && !mkt_pk_hex.is_empty()
@@ -54,6 +66,20 @@ pub fn validate_container_with_key_core(
             decode_hex_array::<32>(mkt_pk_hex).map_err(|e| format_tagged_dnam_error(&e))?;
         crypto = crypto.with_marketplace_pubkey(mkt_pk);
     }
+    Ok(crypto)
+}
+
+pub fn validate_container_with_key_core(
+    container_bytes: &[u8],
+    device_id_hash: Option<&str>,
+    device_secret_32: Option<&[u8]>,
+    trusted_marketplace_pubkey_hex: Option<&str>,
+) -> Result<ValidatedContainerInfo, String> {
+    let crypto = build_crypto_provider(
+        device_id_hash,
+        device_secret_32,
+        trusted_marketplace_pubkey_hex,
+    )?;
     let view = DnamContainerView::from_bytes(container_bytes, &crypto)
         .map_err(|e| format_tagged_dnam_error(&e))?;
     let header_json = view
@@ -71,16 +97,9 @@ pub fn validate_container_with_key_core(
     })
 }
 
-pub(crate) fn populate_reference_controls_and_arena(
-    header: &mut DnamJsonHeader,
-    supports_freeze: bool,
-) -> Result<Vec<u8>, String> {
-    header.io_config.capabilities.supports_freeze = supports_freeze;
+pub(crate) fn populate_reference_controls_and_header(header: &mut DnamJsonHeader) {
     header.io_config.capabilities.supports_trails = true;
     header.io_config.capabilities.tempo_sync_capable = true;
-
-    let mut cond_max = BTreeMap::new();
-    cond_max.insert("boost=on".to_string(), 8.0_f32);
 
     header.controls_schema = vec![
         ControlSchemaDef {
@@ -93,8 +112,12 @@ pub(crate) fn populate_reference_controls_and_arena(
             declared_range: Some([0.0, 10.0]),
             safe_clamped_range: Some([0.0, 9.5]),
             default: serde_json::json!(5.0),
-            conditional_min: BTreeMap::new(),
-            conditional_max: cond_max,
+            conditional_bounds: vec![StructuredConditionalBound {
+                when: vec![("boost".to_string(), "on".to_string())],
+                min: None,
+                max: Some(8.0),
+            }],
+            represented_switch_options: None,
             declared_options: None,
             active_options: None,
             clamp_warning: Some(
@@ -127,8 +150,8 @@ pub(crate) fn populate_reference_controls_and_arena(
             declared_range: None,
             safe_clamped_range: None,
             default: serde_json::json!("off"),
-            conditional_min: BTreeMap::new(),
-            conditional_max: BTreeMap::new(),
+            conditional_bounds: Vec::new(),
+            represented_switch_options: None,
             declared_options: Some(vec![
                 "off".to_string(),
                 "on".to_string(),
@@ -155,8 +178,8 @@ pub(crate) fn populate_reference_controls_and_arena(
             declared_range: Some([20.0, 1000.0]),
             safe_clamped_range: Some([20.0, 1000.0]),
             default: serde_json::json!(250.0),
-            conditional_min: BTreeMap::new(),
-            conditional_max: BTreeMap::new(),
+            conditional_bounds: Vec::new(),
+            represented_switch_options: None,
             declared_options: None,
             active_options: None,
             clamp_warning: None,
@@ -169,7 +192,7 @@ pub(crate) fn populate_reference_controls_and_arena(
             calibration: Some(ControlCalibration {
                 role: ControlCalibrationRole::DelayTimeMs,
                 lobatto_physical_anchors: Some([20.0, 350.0, 1000.0]),
-                conditional_physical_anchors: BTreeMap::new(),
+                conditional_physical_anchors: Vec::new(),
                 tempo_sync_default_subdivision: Some(TempoSubdivision::Eighth),
             }),
             user_metadata: BTreeMap::new(),
@@ -186,34 +209,100 @@ pub(crate) fn populate_reference_controls_and_arena(
         controls: preset_controls,
         user_metadata: BTreeMap::new(),
     }];
+}
 
-    let mut arena = vec![0u8; ARENA_OFFSET_ULTRA_END as usize];
-    arena[116..120].copy_from_slice(&0.5_f32.to_le_bytes());
-    arena[120..124].copy_from_slice(&0.5_f32.to_le_bytes());
-    arena[124..128].copy_from_slice(&0.9993_f32.to_le_bytes());
-    arena[0..4].copy_from_slice(&1.0_f32.to_le_bytes());
-    arena[20..24].copy_from_slice(&1.0_f32.to_le_bytes());
-    arena[4224..4228].copy_from_slice(&0.25_f32.to_le_bytes());
-    arena[4416..4420].copy_from_slice(&0.25_f32.to_le_bytes());
-    arena[4480..4484].copy_from_slice(&0.25_f32.to_le_bytes());
+fn compile_tsyn_entries(header: &DnamJsonHeader) -> Vec<TempoSyncEntryWire> {
+    let mut entries = Vec::new();
+    for (idx, ctrl) in header.controls_schema.iter().enumerate() {
+        let Some(cal) = &ctrl.calibration else {
+            continue;
+        };
+        let mode = match cal.role {
+            ControlCalibrationRole::DelayTimeMs | ControlCalibrationRole::GrainSizeMs => 0_u8,
+            ControlCalibrationRole::LfoRateHz => 1_u8,
+            _ => continue,
+        };
+        let Some(anchors) = cal.lobatto_physical_anchors else {
+            continue;
+        };
+        let [decl_min, decl_max] = ctrl.declared_range.unwrap_or([anchors[0], anchors[2]]);
+        let subdiv = cal
+            .tempo_sync_default_subdivision
+            .unwrap_or(TempoSubdivision::Quarter) as u8;
+        entries.push(TempoSyncEntryWire {
+            ctrl_idx: U16::new(idx as u16),
+            switch_ctrl_idx: U16::new(0),
+            switch_opt_idx: 0,
+            has_switch_cond: 0,
+            mode,
+            default_subdiv: subdiv,
+            flags: U32::new(0),
+            div_ratio: F32::new(1.0),
+            bpm_factor: F32::new(1.0),
+            lobatto_anchors: anchors.map(F32::new),
+            declared_min: F32::new(decl_min),
+            declared_max: F32::new(decl_max),
+        });
+    }
+    entries
+}
 
+fn dnbn_header_flags_for(header: &DnamJsonHeader) -> u16 {
+    let mut flags = 0_u16;
+    if header.io_config.inputs == 1 {
+        flags |= DNBN_FLAG_SINGLE_INPUT;
+    }
+    if header.io_config.output_mode != "mono" {
+        flags |= DNBN_FLAG_STEREO_OUT;
+    }
+    if header.io_config.capabilities.wet_polarity_inverted {
+        flags |= DNBN_FLAG_WET_POLARITY_INV;
+    }
+    if header.io_config.leveling.auto_unity_enabled {
+        flags |= DNBN_FLAG_AUTO_UNITY;
+    }
+    flags
+}
+
+fn encode_v4_dnam_bin_from_arenas(
+    header: &DnamJsonHeader,
+    a0: &Arena0LiteWire,
+    a1: Option<&Arena1FullDeltaWire>,
+    a2: Option<&Arena2ProDeltaWire>,
+    a3: Option<&Arena3UltraDeltaWire>,
+) -> Result<Vec<u8>, String> {
     let descriptors = header
         .compile_clamp_descriptors()
         .map_err(|e| format_tagged_dnam_error(&e))?;
-    for (idx, desc) in descriptors.iter().enumerate() {
-        let off = 8_512 + idx * 64;
-        if off + 64 <= arena.len() {
-            arena[off..off + 64].copy_from_slice(&desc.to_bytes());
-        }
-    }
-    Ok(arena)
+    let wire_ctrls: Vec<_> = descriptors.iter().map(|d| d.to_wire()).collect();
+    let tsyn = compile_tsyn_entries(header);
+    encode_dnam_bin(&DnamBinBuildInput {
+        reference_sample_rate_hz: header.sample_rate_train_hz,
+        header_flags: dnbn_header_flags_for(header),
+        ext_ring_pow2_frames: 0,
+        ext_ring_lines: 0,
+        ext_ring_format: 0,
+        declared_max_delay_48k: 128,
+        dc_blocker_pole_5hz: header.transport.dc_blocker_pole,
+        tail_time_ms: header.io_config.tail_time_ms,
+        ro_pole_48k: header.linear_readout.ro_pole_48k,
+        switch_xfade_samples: header.transport.switch_xfade_samples,
+        content_hash_prefix: [0; 8],
+        controls: &wire_ctrls,
+        cp1_overflow: &[],
+        tsyn: &tsyn,
+        cext: None,
+        arena0: a0,
+        arena1: a1,
+        arena2: a2,
+        arena3: a3,
+    })
+    .map_err(|e| validation_err(format!("failed to encode v4 .dnam-bin: {e:?}")))
 }
 
-pub fn build_reference_container_core(
-    supports_freeze: bool,
-    inputs: u8,
-    output_mode: &str,
-) -> Result<Vec<u8>, String> {
+pub fn build_reference_container_core(inputs: u8, output_mode: &str) -> Result<Vec<u8>, String> {
+    use zerocopy::IntoBytes;
+
     if inputs != 1 && inputs != 2 {
         return Err(validation_err(format!(
             "inputs must be 1 or 2, got {inputs}"
@@ -227,9 +316,104 @@ pub fn build_reference_container_core(
     let mut header = DnamJsonHeader::default_reference();
     header.io_config.inputs = inputs;
     header.io_config.output_mode = output_mode.to_string();
-    let arena = populate_reference_controls_and_arena(&mut header, supports_freeze)?;
-    build_dnam_container(&mut header, &arena, &arena, false)
-        .map_err(|e| format_tagged_dnam_error(&e))
+    populate_reference_controls_and_header(&mut header);
+
+    let mut a0 = DnamBinBuildInput::default_arena0_lite();
+    a0.crossbar.cell_desc.tier_flags = U16::new(0x000F);
+    a0.linear_readout_lite.direct_s2_u_gain = [F32::new(1.0), F32::new(1.0)];
+    a0.conv_kautz_lite[0].r_low[0] = F32::new(0.5);
+    a0.conv_kautz_lite[0].theta[0] = F32::new(0.25);
+    a0.control_bus_lite.cp1_dir.cp1_dir_count = U16::new(1);
+    a0.control_bus_lite.cp1_dir.entries[0] = [0, 2, 0xFF];
+    // 2 lanes -> 4 * (9 * 2 + 4) = 88 bytes (22 F32 words) inside Arena0ControlBusWire::gra_lite.
+    let mut cp1_words = [F32::new(0.0); 22];
+    cp1_words[0] = F32::new(0.25);
+    a0.control_bus_lite.gra_lite[..cp1_words.as_bytes().len()]
+        .copy_from_slice(cp1_words.as_bytes());
+
+    let mut a1 = Arena1FullDeltaWire::new_zeroed();
+    let mut a2 = Arena2ProDeltaWire::new_zeroed();
+    let mut a3 = Arena3UltraDeltaWire::new_zeroed();
+    const READOUT_WEIGHTS_PER_LANE: usize = 12;
+    let unity_fp16 = U16::new(dnam_vm::math::f32_to_fp16(1.0));
+    let full_ro_base = Tier::Full.channels() * READOUT_WEIGHTS_PER_LANE;
+    a1.linear_readout_full.w_ro_and_mods_fp16[full_ro_base + 4] = unity_fp16;
+    a1.linear_readout_full.w_ro_and_mods_fp16[full_ro_base + 5] = unity_fp16;
+    let pro_ro_base = Tier::Pro.channels() * READOUT_WEIGHTS_PER_LANE;
+    a2.linear_readout_pro.w_ro_and_mods_fp16[pro_ro_base + 4] = unity_fp16;
+    a2.linear_readout_pro.w_ro_and_mods_fp16[pro_ro_base + 5] = unity_fp16;
+    let ultra_ro_base = Tier::Ultra.channels() * READOUT_WEIGHTS_PER_LANE;
+    a3.linear_readout_ultra.w_ro_and_mods_fp16[ultra_ro_base + 4] = unity_fp16;
+    a3.linear_readout_ultra.w_ro_and_mods_fp16[ultra_ro_base + 5] = unity_fp16;
+    let dbin = encode_v4_dnam_bin_from_arenas(&header, &a0, Some(&a1), Some(&a2), Some(&a3))?;
+    build_dnam_container_from_dnam_bin(&mut header, &dbin).map_err(|e| format_tagged_dnam_error(&e))
+}
+
+fn try_build_hybrid_v4_container(
+    header: &mut DnamJsonHeader,
+    arena_bytes: &[u8],
+    encrypted_arena_bytes: Option<&[u8]>,
+) -> Result<Option<Vec<u8>>, String> {
+    let max_tier: u8 = match arena_bytes.len() {
+        ARENA0_LITE_BYTES => 0,
+        ARENA1_FULL_CUMULATIVE_BYTES => 1,
+        ARENA2_PRO_CUMULATIVE_BYTES => 2,
+        ARENA3_ULTRA_CUMULATIVE_BYTES => 3,
+        _ => return Ok(None),
+    };
+    let Ok((a0, _)) = Arena0LiteWire::ref_from_prefix(arena_bytes) else {
+        return Ok(None);
+    };
+    let expected_tier_flags = (1_u16 << (max_tier + 1)) - 1;
+    if (a0.crossbar.pipeline_flags.get() & PIPE_MAGIC_MASK) != PIPE_MAGIC_HI
+        || a0.crossbar.cell_desc.tier_flags.get() != expected_tier_flags
+    {
+        return Ok(None);
+    }
+    let a1 = if max_tier >= 1 {
+        Some(
+            Arena1FullDeltaWire::ref_from_bytes(
+                &arena_bytes[ARENA0_LITE_BYTES..ARENA1_FULL_CUMULATIVE_BYTES],
+            )
+            .map_err(|_| validation_err("invalid Arena1FullDeltaWire slice"))?,
+        )
+    } else {
+        None
+    };
+    let a2 = if max_tier >= 2 {
+        Some(
+            Arena2ProDeltaWire::ref_from_bytes(
+                &arena_bytes[ARENA1_FULL_CUMULATIVE_BYTES..ARENA2_PRO_CUMULATIVE_BYTES],
+            )
+            .map_err(|_| validation_err("invalid Arena2ProDeltaWire slice"))?,
+        )
+    } else {
+        None
+    };
+    let a3 = if max_tier >= 3 {
+        Some(
+            Arena3UltraDeltaWire::ref_from_bytes(
+                &arena_bytes[ARENA2_PRO_CUMULATIVE_BYTES..ARENA3_ULTRA_CUMULATIVE_BYTES],
+            )
+            .map_err(|_| validation_err("invalid Arena3UltraDeltaWire slice"))?,
+        )
+    } else {
+        None
+    };
+    let dbin = encode_v4_dnam_bin_from_arenas(header, a0, a1, a2, a3)?;
+    let container = if let Some(enc_arena) = encrypted_arena_bytes {
+        let dbin_view = DnamBinView::parse(&dbin)
+            .map_err(|e| validation_err(format!("failed to parse encoded v4 .dnam-bin: {e:?}")))?;
+        let arena0_off = dbin_view.header.arena0_offset.get() as usize;
+        let dbin_prefix = &dbin[..arena0_off];
+        let plain_arena = &dbin[arena0_off..];
+        build_dnam_container_with_dbin(header, plain_arena, enc_arena, dbin_prefix, true)
+            .map_err(|e| format_tagged_dnam_error(&e))?
+    } else {
+        build_dnam_container_from_dnam_bin(header, &dbin)
+            .map_err(|e| format_tagged_dnam_error(&e))?
+    };
+    Ok(Some(container))
 }
 
 pub fn build_dnam_container_core(
@@ -244,26 +428,20 @@ pub fn build_dnam_container_core(
         .validate()
         .map_err(|e| format_tagged_dnam_error(&e))?;
 
-    let is_encrypted = encrypted_arena_bytes.is_some();
-    let mut stored_arena = encrypted_arena_bytes.unwrap_or(arena_bytes).to_vec();
-    if !is_encrypted
-        && stored_arena.len() >= 9_024
-        && !header.controls_schema.is_empty()
-        && stored_arena[8_512..8_516] == [0, 0, 0, 0]
-        && let Ok(descriptors) = header.compile_clamp_descriptors()
+    if let Some(hybrid) =
+        try_build_hybrid_v4_container(&mut header, arena_bytes, encrypted_arena_bytes)?
     {
-        for (idx, desc) in descriptors.iter().take(8).enumerate() {
-            let off = 8_512 + idx * 64;
-            stored_arena[off..off + 64].copy_from_slice(&desc.to_bytes());
-        }
+        return Ok(hybrid);
     }
 
+    let is_encrypted = encrypted_arena_bytes.is_some();
+    let stored_arena = encrypted_arena_bytes.unwrap_or(arena_bytes);
     let crc_src = if is_encrypted {
         arena_bytes
     } else {
-        &stored_arena
+        stored_arena
     };
-    build_dnam_container(&mut header, crc_src, &stored_arena, is_encrypted)
+    build_dnam_container(&mut header, crc_src, stored_arena, is_encrypted)
         .map_err(|e| format_tagged_dnam_error(&e))
 }
 
@@ -280,7 +458,7 @@ pub fn update_header_in_place_core(
             if container_bytes.starts_with(b"DNSL") {
                 return Err(format_tagged_dnam_error(&in_place_err));
             }
-            let Ok(layout) = validate_v2_open_dnam_layout(container_bytes) else {
+            let Ok(layout) = validate_v4_open_dnam_layout(container_bytes) else {
                 return Err(format_tagged_dnam_error(&in_place_err));
             };
             let auth_slice =
@@ -296,6 +474,10 @@ pub fn update_header_in_place_core(
                 .map_err(|e| format_tagged_dnam_error(&e))?;
             if existing_view.header.metadata.signatures.is_some() {
                 return Err(format_tagged_dnam_error(&in_place_err));
+            }
+            if let Ok(dbin_slice) = extract_dnam_bin(container_bytes) {
+                return build_dnam_container_from_dnam_bin(&mut new_header, dbin_slice)
+                    .map_err(|e| format_tagged_dnam_error(&e));
             }
             let arena = existing_view.arena_storage.as_bytes();
             build_dnam_container_with_cp1(
@@ -371,9 +553,9 @@ pub fn parse_dmu1_frame_core(frame_bytes: &[u8]) -> Result<String, String> {
     serde_json::to_string(&val).map_err(|e| validation_err(e.to_string()))
 }
 
-pub fn validate_v2_open_dnam_layout_core(container_bytes: &[u8]) -> Result<String, String> {
+pub fn validate_v4_open_dnam_layout_core(container_bytes: &[u8]) -> Result<String, String> {
     let layout =
-        validate_v2_open_dnam_layout(container_bytes).map_err(|e| format_tagged_dnam_error(&e))?;
+        validate_v4_open_dnam_layout(container_bytes).map_err(|e| format_tagged_dnam_error(&e))?;
     let val = serde_json::json!({
         "protectionProfile": layout.protection_profile,
         "authKind": layout.auth_kind,
@@ -383,6 +565,7 @@ pub fn validate_v2_open_dnam_layout_core(container_bytes: &[u8]) -> Result<Strin
         "headerExtent": [layout.header_extent.0, layout.header_extent.1],
         "sharedExtent": [layout.shared_extent.0, layout.shared_extent.1],
         "authExtent": [layout.auth_extent.0, layout.auth_extent.1],
+        "dbinExtent": [layout.dbin_extent.0, layout.dbin_extent.1],
         "tierStart": layout.tier_start,
         "tierEnds": layout.tier_ends,
         "mutableExtent": [layout.mutable_extent.0, layout.mutable_extent.1],
@@ -390,11 +573,11 @@ pub fn validate_v2_open_dnam_layout_core(container_bytes: &[u8]) -> Result<Strin
     serde_json::to_string(&val).map_err(|e| validation_err(e.to_string()))
 }
 
-pub fn strip_v2_open_dnam_container_core(
+pub fn strip_v4_open_dnam_container_core(
     container_bytes: &[u8],
     target_tier: u8,
 ) -> Result<Vec<u8>, String> {
-    strip_v2_open_dnam_container(container_bytes, target_tier)
+    strip_v4_open_dnam_container(container_bytes, target_tier)
         .map_err(|e| format_tagged_dnam_error(&e))
 }
 

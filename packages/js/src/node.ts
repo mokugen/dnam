@@ -22,7 +22,7 @@ export {
   type ReloadOptions,
   type RenderOptions,
 } from "./engine/engine.js";
-export type { BypassOptions, FreezeOptions } from "./engine/state-scopes.js";
+export type { BypassOptions } from "./engine/state-scopes.js";
 export type { StreamOptions } from "./engine/stream.js";
 export type { OverflowFlags, TelemetrySnapshot } from "./engine/telemetry.js";
 export {
@@ -43,7 +43,7 @@ export {
   Model,
   type ModelLoadOptions,
   type ReferenceModelOptions,
-  type V2OpenLayoutInfo,
+  type V4OpenLayoutInfo,
 } from "./model/model.js";
 export type { PreambleInfo, TierArenas } from "./model/preamble.js";
 export {
@@ -89,10 +89,14 @@ export {
   backends,
   type ProtectionProfile,
   protectionProfiles,
+  type RenderMode,
+  renderModes,
   type StateScope,
   type Subdivision,
   subdivisions,
   type Tier,
   type TierInput,
+  type TransportJumpPolicy,
   tiers,
+  transportJumpPolicies,
 } from "./types.js";

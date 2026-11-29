@@ -4,10 +4,25 @@
  * @module
  */
 
-import type { NativeValidatedContainerInfo } from "../driver.js";
+import type { NativeContainerAuthOptions, NativeValidatedContainerInfo } from "../driver.js";
+
+export interface RawNapiEngineCreateOptions extends NativeContainerAuthOptions {
+  readonly containerBytes: Uint8Array;
+  readonly tier: number;
+  readonly sampleRateHz: number;
+  readonly backend?: string;
+  readonly maxSupportedTier?: number;
+  readonly offlineBounce?: boolean;
+  readonly maximizeTierOnBounce?: boolean;
+}
 
 export interface RawNapiEngine {
-  reload(containerBytes: Uint8Array, tier?: number, sampleRateHz?: number): void;
+  reload(
+    containerBytes: Uint8Array,
+    tier?: number,
+    sampleRateHz?: number,
+    auth?: NativeContainerAuthOptions,
+  ): void;
   readonly backend: string;
   readonly tier: number;
   setTier(tier: number): void;
@@ -31,10 +46,6 @@ export interface RawNapiEngine {
   setControlsImmediateBatch(indices: number[], values: number[]): void;
   resetControlsToDefaults(): void;
   reset(): void;
-  readonly supportsFreeze: boolean;
-  readonly isFrozen: boolean;
-  setFreeze(freeze: boolean): void;
-  setFreezeAmount(alpha: number): void;
   bypassState(): boolean[];
   setBypass(bypassed: boolean, trails: boolean): void;
   readonly stereoWidth: number;
@@ -43,6 +54,13 @@ export interface RawNapiEngine {
   readonly currentBpm: number;
   syncTempo(bpm: number, subdivision?: string, foldOctave?: boolean): number;
   registerTapTempo(subdivision?: string, foldOctave?: boolean): number[];
+  syncTransportBeatPhase(
+    beatPos: number,
+    bpm: number,
+    subdivisionOverride?: string,
+    phaseOffsetQ32?: number,
+    jumpPolicy?: string,
+  ): number;
   applyPreset(presetId: string): void;
   processStereoInPlace(leftIo: Float32Array, rightIo: Float32Array): void;
   processStereo(
@@ -123,15 +141,7 @@ export interface NativeTestingBindings {
 }
 
 export interface RawNapiAddon extends NativeTestingBindings {
-  NativeEngine: new (
-    containerBytes: Uint8Array,
-    tier: number,
-    sampleRateHz: number,
-    backend?: string,
-    maxSupportedTier?: number,
-    offlineBounce?: boolean,
-    maximizeTierOnBounce?: boolean,
-  ) => RawNapiEngine;
+  NativeEngine: new (options: RawNapiEngineCreateOptions) => RawNapiEngine;
   NativeControlSpace: new (headerJson: string) => RawNapiControlSpace;
   validateContainerWithKeyNative(
     containerBytes: Uint8Array,
@@ -139,11 +149,7 @@ export interface RawNapiAddon extends NativeTestingBindings {
     deviceSecret32?: Uint8Array,
     trustedMarketplacePubkeyHex?: string,
   ): NativeValidatedContainerInfo;
-  buildReferenceContainerNative(
-    supportsFreeze?: boolean,
-    inputs?: number,
-    outputMode?: string,
-  ): Uint8Array;
+  buildReferenceContainerNative(inputs?: number, outputMode?: string): Uint8Array;
   buildDnamContainerNative(
     headerJson: string,
     arenaBytes: Uint8Array,
@@ -158,18 +164,15 @@ export interface RawNapiAddon extends NativeTestingBindings {
   canonicalizeJcsNative(jsonStr: string, stripMutable?: boolean, rejectFloats?: boolean): string;
   buildDmu1FrameNative(mutableJsonBytes: Uint8Array, capacity: number): Uint8Array;
   parseDmu1FrameNative(frameBytes: Uint8Array): string;
-  validateV2OpenDnamLayoutNative(containerBytes: Uint8Array): string;
-  stripV2OpenDnamContainerNative(containerBytes: Uint8Array, targetTier: number): Uint8Array;
+  validateV4OpenDnamLayoutNative(containerBytes: Uint8Array): string;
+  stripV4OpenDnamContainerNative(containerBytes: Uint8Array, targetTier: number): Uint8Array;
   uploUPackedLenNative(nDim: number): number;
   packUploUF64IntoNative(denseFlat: Float64Array, nDim: number, outPacked: Float64Array): void;
   unpackUploUF64IntoNative(packedU: Float64Array, nTier: number, outDense: Float64Array): void;
   computeZohNative(
     sampleRateTrainHz: number,
     sampleRateHostHz: number,
-    rAcTrain?: number,
-    rDcTrain?: number,
-    tauRefTrain?: number,
-    switchXfadeTrain?: number,
+    renderModeCode?: number,
   ): Float64Array;
   controlStrideForRateNative(sampleRateHz: number): number;
   controlTickRatioNative(sampleRateHz: number): number;
@@ -337,8 +340,8 @@ export interface RawNapiAddon extends NativeTestingBindings {
     licenseId16?: Uint8Array,
     buyerId16?: Uint8Array,
   ): string;
-  extractStage3FingerprintNative(
-    earlyFir128b: Uint8Array,
+  extractCabinetFingerprintNative(
+    earlyFirBytes: Uint8Array,
     kautzModalBytes: Uint8Array,
     addedModes: number,
   ): Float64Array;

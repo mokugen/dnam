@@ -8,7 +8,7 @@ use dnam_engine::Tier;
 use dnam_engine::container::{
     DEFAULT_DMU1_TRAILER_CAPACITY, DMU1_HEADER_SIZE, DnamContainerView, align64_u64,
     append_dmue_mutable_suffix, build_dmu1_mutable_frame, extract_dnam_bin,
-    strip_container_to_tier, update_header_in_place, validate_v3_dnam_layout_with_max_profile,
+    strip_container_to_tier, update_header_in_place, validate_v4_dnam_layout_with_max_profile,
 };
 use dnam_engine::provenance::{CryptoProvider, DefaultCryptoProvider, enforce_distribution_policy};
 use dnam_engine::schema::{DnamError, DnamJsonHeader};
@@ -25,7 +25,7 @@ fn grow_open_dnam_dmu1_suffix<C: CryptoProvider>(
     crypto: &C,
 ) -> Result<(), DnamError> {
     merged_hdr.validate()?;
-    let layout = validate_v3_dnam_layout_with_max_profile(out_dnam, 1)?;
+    let layout = validate_v4_dnam_layout_with_max_profile(out_dnam, 1)?;
     let mut dmu_obj = serde_json::Map::new();
     if !merged_hdr.presets.is_empty() {
         dmu_obj.insert(

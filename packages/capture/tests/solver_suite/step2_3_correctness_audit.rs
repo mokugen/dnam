@@ -15,9 +15,8 @@ use dnam_capture::proj::{
 };
 use dnam_capture::solver::{
     SolverOptions, StageAConfig, StageDAuditOptions, Wide192Accum, accumulate_uplo_u_wide192,
-    compute_integrated_lufs, contract_256d_gram_tiled_wide192, finalize_stage_d_and_audit,
-    run_stage_a_physics_probe, solve_stage_b_backbone, solve_stage_c_knobs, uplo_u_index,
-    uplo_u_packed_len,
+    contract_256d_gram_tiled_wide192, finalize_stage_d_and_audit, run_stage_a_physics_probe,
+    solve_stage_b_backbone, solve_stage_c_knobs, uplo_u_index, uplo_u_packed_len,
 };
 use dnam_capture::stimulus::{compute_stmc_psd_88_and_spectral_4096, encode_coreset_fp32};
 use dnam_engine::container::build_dnam_container_from_dnam_bin;
@@ -334,10 +333,16 @@ fn test_non_centered_star_control_and_dynamic_w_ctrl_isomorphism_and_repool() {
     let render_at = |eng: &mut DnamEngine<'_, DefaultMathBackend>, ctrl_val: f32| -> Vec<f32> {
         eng.reset_to_dc_equilibrium();
         eng.set_control_immediate(0, ctrl_val);
-        dry_mono
-            .iter()
-            .map(|&x| eng.step_frame_sona(x, x, true)[0])
-            .collect()
+        let lat = eng.latency_samples();
+        let mut out = Vec::with_capacity(dry_mono.len());
+        for i in 0..(dry_mono.len() + lat) {
+            let x = if i < dry_mono.len() { dry_mono[i] } else { 0.0 };
+            let frame = eng.step_frame_sona(x, x, true);
+            if i >= lat {
+                out.push(frame[0]);
+            }
+        }
+        out
     };
     let wet_star = render_at(&mut gt_eng, 8.0);
     let wet_lo = render_at(&mut gt_eng, 6.0);
@@ -444,14 +449,18 @@ fn test_non_centered_star_control_and_dynamic_w_ctrl_isomorphism_and_repool() {
         let mut e = DnamEngine::<DefaultMathBackend>::from_bytes_owned(&b, tier, 48_000).unwrap();
         e.reset_to_dc_equilibrium();
         e.set_control_immediate(0, 8.0);
-        for &x in &dry_mono[..128] {
-            let _ = e.step_frame_sona(x, x, true);
+        let lat = e.latency_samples();
+        let mut out_l = Vec::with_capacity(1_024);
+        let mut out_r = Vec::with_capacity(1_024);
+        for i in 0..(1_024 + lat) {
+            let x = if i < 1_024 { dry_mono[i] } else { 0.0 };
+            let frame = e.step_frame_sona(x, x, true);
+            if i >= lat {
+                out_l.push(f64::from(frame[0]));
+                out_r.push(f64::from(frame[1]));
+            }
         }
-        let out: Vec<[f32; 2]> = dry_mono[128..640]
-            .iter()
-            .map(|&x| e.step_frame_sona(x, x, true))
-            .collect();
-        lufs[t_idx] = compute_integrated_lufs(&out, 48_000) as f32;
+        lufs[t_idx] = dnam_train::compute_itu_bs1770_lufs(&out_l, &out_r, 48_000.0, 256) as f32;
     }
     assert!(lufs[3] > -55.0);
     for &lu in &lufs {

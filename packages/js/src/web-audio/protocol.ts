@@ -43,7 +43,6 @@ export type WorkletInboundMessage =
   | { readonly type: "reset" }
   | { readonly type: "apply-preset"; readonly presetId: string }
   | { readonly type: "set-bypass"; readonly bypassed: boolean; readonly trails: boolean }
-  | { readonly type: "set-freeze"; readonly frozen: boolean; readonly amount?: number }
   | { readonly type: "set-tier"; readonly tier: number }
   | { readonly type: "set-max-supported-tier"; readonly tier: number }
   | { readonly type: "set-width"; readonly width: number }

@@ -25,6 +25,8 @@ let engineFactory:
     ) => Engine<TParams>)
   | undefined;
 
+const modelLoadOptionsStore = new WeakMap<object, ModelLoadOptions>();
+
 /**
  * Internal registration hook invoked by `src/engine/engine.ts` to keep `src/model/` acyclic.
  */
@@ -35,6 +37,18 @@ export function registerModelEngineFactory(
   ) => Engine<TParams>,
 ): void {
   engineFactory = factory;
+}
+
+/**
+ * Package-internal helper invoked by `src/engine/engine.ts` to read a defensive copy of a
+ * `Model`'s retained `ModelLoadOptions` (merged with optional overrides) without exposing
+ * `#loadOptions` on the public `Model` surface.
+ */
+export function cloneModelLoadOptions<TParams extends ParameterValueMap>(
+  model: Model<TParams>,
+  override?: ModelLoadOptions,
+): ModelLoadOptions | undefined {
+  return sanitizeLoadOptions(mergeLoadOptions(modelLoadOptionsStore.get(model), override));
 }
 
 /**
@@ -50,7 +64,6 @@ export interface ModelLoadOptions {
  * Options for `Model.reference(options)`.
  */
 export interface ReferenceModelOptions {
-  readonly supportsFreeze?: boolean;
   readonly inputs?: 1 | 2;
   readonly outputMode?: "mono" | "stereo";
 }
@@ -58,15 +71,15 @@ export interface ReferenceModelOptions {
 /**
  * Options for `Model.build(header, arenaBytes, options)`.
  */
-export interface BuildModelOptions {
+export interface BuildModelOptions extends ModelLoadOptions {
   readonly encryptedArenaBytes?: Uint8Array;
   readonly hasSignatures?: boolean;
 }
 
 /**
- * Validated `.dnam` v2.0 open container directory layout (`validateOpenLayout()`).
+ * Validated `.dnam` v4.0 open container directory layout (`validateOpenLayout()`).
  */
-export interface V2OpenLayoutInfo {
+export interface V4OpenLayoutInfo {
   readonly protectionProfile: number;
   readonly authKind: number;
   readonly maximumTier: number;
@@ -75,6 +88,7 @@ export interface V2OpenLayoutInfo {
   readonly headerExtent: readonly [number, number];
   readonly sharedExtent: readonly [number, number];
   readonly authExtent: readonly [number, number];
+  readonly dbinExtent: readonly [number, number];
   readonly tierStart: number;
   readonly tierEnds: readonly number[];
   readonly mutableExtent: readonly [number, number];
@@ -85,6 +99,56 @@ export interface V2OpenLayoutInfo {
  */
 export function crc32c(data: Uint8Array | ArrayBuffer | ArrayBufferView): number {
   return getActiveDriver().crc32c(coerceBytes(data));
+}
+
+function sanitizeLoadOptions(options?: ModelLoadOptions): ModelLoadOptions | undefined {
+  if (!options) {
+    return undefined;
+  }
+  const deviceIdHash = options.deviceIdHash;
+  const deviceSecret = options.deviceSecret?.slice();
+  const trustedMarketplacePubkeyHex = options.trustedMarketplacePubkeyHex;
+  if (
+    deviceIdHash === undefined &&
+    deviceSecret === undefined &&
+    trustedMarketplacePubkeyHex === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    ...(deviceIdHash !== undefined ? { deviceIdHash } : {}),
+    ...(deviceSecret !== undefined ? { deviceSecret } : {}),
+    ...(trustedMarketplacePubkeyHex !== undefined ? { trustedMarketplacePubkeyHex } : {}),
+  };
+}
+
+function mergeLoadOptions(
+  base: ModelLoadOptions | undefined,
+  override: ModelLoadOptions | undefined,
+): ModelLoadOptions | undefined {
+  if (!override) {
+    return base;
+  }
+  if (!base) {
+    return sanitizeLoadOptions(override);
+  }
+  const deviceIdHash = override.deviceIdHash ?? base.deviceIdHash;
+  const deviceSecret =
+    override.deviceSecret !== undefined ? override.deviceSecret.slice() : base.deviceSecret;
+  const trustedMarketplacePubkeyHex =
+    override.trustedMarketplacePubkeyHex ?? base.trustedMarketplacePubkeyHex;
+  if (
+    deviceIdHash === undefined &&
+    deviceSecret === undefined &&
+    trustedMarketplacePubkeyHex === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    ...(deviceIdHash !== undefined ? { deviceIdHash } : {}),
+    ...(deviceSecret !== undefined ? { deviceSecret } : {}),
+    ...(trustedMarketplacePubkeyHex !== undefined ? { trustedMarketplacePubkeyHex } : {}),
+  };
 }
 
 /**
@@ -105,18 +169,20 @@ export class Model<TParams extends ParameterValueMap = Record<string, number | s
   readonly #rawHeaderJson: string;
   readonly #preamble: PreambleInfo;
   readonly #tierArenas: TierArenas;
+  readonly #loadOptions: ModelLoadOptions | undefined;
   #header: ModelHeader | undefined;
   #presetsMap: ReadonlyMap<string, Preset> | undefined;
   readonly #release: () => void;
   #disposed = false;
 
   private constructor(bytes: Uint8Array, options?: ModelLoadOptions) {
+    const sanitized = sanitizeLoadOptions(options);
     const driver = getActiveDriver();
     const info = driver.validateContainer(
       bytes,
-      options?.deviceIdHash,
-      options?.deviceSecret,
-      options?.trustedMarketplacePubkeyHex,
+      sanitized?.deviceIdHash,
+      sanitized?.deviceSecret,
+      sanitized?.trustedMarketplacePubkeyHex,
     );
     const { preamble, tierArenas } = extractPreambleAndArenas(info);
     this.#bytes = bytes.slice();
@@ -124,8 +190,14 @@ export class Model<TParams extends ParameterValueMap = Record<string, number | s
     this.#rawHeaderJson = info.headerJson;
     this.#preamble = preamble;
     this.#tierArenas = tierArenas;
+    this.#loadOptions = sanitized;
+    if (sanitized) {
+      modelLoadOptionsStore.set(this, sanitized);
+    }
     this.#release = registerDisposable(this, () => {
       this.#disposed = true;
+      this.#loadOptions?.deviceSecret?.fill(0);
+      modelLoadOptionsStore.delete(this);
     });
   }
 
@@ -163,7 +235,6 @@ export class Model<TParams extends ParameterValueMap = Record<string, number | s
     },
   >(options?: ReferenceModelOptions): Model<TParams> {
     const bytes = getActiveDriver().buildReferenceContainer(
-      options?.supportsFreeze ?? true,
       options?.inputs ?? 2,
       options?.outputMode ?? "stereo",
     );
@@ -185,7 +256,7 @@ export class Model<TParams extends ParameterValueMap = Record<string, number | s
       options?.encryptedArenaBytes,
       options?.hasSignatures ?? false,
     );
-    return new Model<TParams>(bytes);
+    return new Model<TParams>(bytes, options);
   }
 
   #ensureAlive(): void {
@@ -305,45 +376,44 @@ export class Model<TParams extends ParameterValueMap = Record<string, number | s
    */
   withHeader(
     headerOrUpdater: ModelHeader | ((current: ModelHeader) => ModelHeader),
+    options?: ModelLoadOptions,
   ): Model<TParams> {
     this.#ensureAlive();
     const nextHeader =
       typeof headerOrUpdater === "function" ? headerOrUpdater(this.header) : headerOrUpdater;
     const nextJson = encodeHeader(nextHeader);
     const updatedBytes = getActiveDriver().updateHeaderInPlace(this.#bytes, nextJson);
-    return new Model<TParams>(updatedBytes);
+    return new Model<TParams>(updatedBytes, mergeLoadOptions(this.#loadOptions, options));
   }
 
   /**
    * Returns a new `Model` stripped down to `maxTier` (`"lite" | "full" | "pro" | "ultra"`)
    * without invalidating prefix-committed signatures (`ref[container.dnam.tier-prefix]`).
    */
-  withMaxTier(maxTier: TierInput | string): Model<TParams> {
+  withMaxTier(maxTier: TierInput | string, options?: ModelLoadOptions): Model<TParams> {
     this.#ensureAlive();
     const tierIdx = coerceTierIndex(maxTier);
+    const resolvedOptions = mergeLoadOptions(this.#loadOptions, options);
     if (
       this.#bytes.length >= 64 &&
       this.#preamble.magic === "DNAM" &&
-      this.#preamble.versionMajor === 2 &&
-      this.#bytes[16] === 0 &&
-      this.#bytes[17] === 0 &&
-      this.#bytes[18] === 0 &&
-      this.#bytes[19] === 0
+      this.#preamble.versionMajor === 4 &&
+      this.#preamble.protectionProfile === "open"
     ) {
-      const strippedV2 = getActiveDriver().stripV2OpenDnamContainer(this.#bytes, tierIdx);
-      return new Model<TParams>(strippedV2);
+      const strippedV4 = getActiveDriver().stripV4OpenDnamContainer(this.#bytes, tierIdx);
+      return new Model<TParams>(strippedV4, resolvedOptions);
     }
     const stripped = getActiveDriver().stripContainerToTier(this.#bytes, tierIdx);
-    return new Model<TParams>(stripped);
+    return new Model<TParams>(stripped, resolvedOptions);
   }
 
   /**
-   * Validates the v2.0 Open `.dnam` container directory layout when `versionMajor === 2`.
+   * Validates the v4.0 Open `.dnam` container directory layout when `versionMajor === 4`.
    */
-  validateOpenLayout(): V2OpenLayoutInfo {
+  validateOpenLayout(): V4OpenLayoutInfo {
     this.#ensureAlive();
-    const jsonStr = getActiveDriver().validateV2OpenDnamLayout(this.#bytes);
-    return Object.freeze(JSON.parse(jsonStr) as V2OpenLayoutInfo);
+    const jsonStr = getActiveDriver().validateV4OpenDnamLayout(this.#bytes);
+    return Object.freeze(JSON.parse(jsonStr) as V4OpenLayoutInfo);
   }
 
   /**

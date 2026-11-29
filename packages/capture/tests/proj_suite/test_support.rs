@@ -57,13 +57,13 @@ pub(super) fn build_test_dnam_from_header(
         a0.crossbar.carrier_basis_w_fp16[0] = [one; 4];
         a0.core_quads[0].adaa_drive_fp16 = [one; 4];
         a0.core_quads[0].lru_bias_drive_fp16 = [bias; 4];
-        a0.core_quads[0].tone_dir_fp16 = [one; 4];
+        a0.core_quads[0].c_u_fp16 = [one; 4];
         a0.linear_readout_lite.w_ro_fp16[..192].fill(half);
         a0.linear_readout_lite.w_ro_fp16[192..208].fill(one);
         a3.crossbar_ultra.phasor_to_core_fp16.fill([one; 4]);
         a3.core_quads[0].adaa_drive_fp16 = [one; 4];
         a3.core_quads[0].lru_bias_drive_fp16 = [bias; 4];
-        a3.core_quads[0].tone_dir_fp16 = [one; 4];
+        a3.core_quads[0].c_u_fp16 = [one; 4];
         a3.linear_readout_ultra.w_ro_and_mods_fp16[..480].fill(half);
     }
     let compiled = hdr.compile_clamp_descriptors().expect("compile clamps");

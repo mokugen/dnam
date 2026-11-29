@@ -78,7 +78,13 @@ export function unseal(
     devSec,
     options?.trustedMarketplacePubkeyHex,
   );
-  return Model.from(innerBytes);
+  return Model.from(innerBytes, {
+    ...(options?.deviceIdHash !== undefined ? { deviceIdHash: options.deviceIdHash } : {}),
+    ...(devSec !== undefined ? { deviceSecret: devSec } : {}),
+    ...(options?.trustedMarketplacePubkeyHex !== undefined
+      ? { trustedMarketplacePubkeyHex: options.trustedMarketplacePubkeyHex }
+      : {}),
+  });
 }
 
 /**

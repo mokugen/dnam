@@ -429,6 +429,7 @@ pub fn solve_stage_c_knobs(
                     max_tier,
                     mono_out,
                     dual_in,
+                    dispatch_base16_only: true,
                     dry_win: dry_slice,
                     wet_win: &pt.wet_lr,
                     phys_controls: pt.phys_controls,

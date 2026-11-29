@@ -276,8 +276,13 @@ fn inspect_pre_clamp_stability(view: &DnamBinView<'_>) -> (bool, bool) {
     for kb in &view.arena0.conv_kautz_lite {
         for i in 0..4 {
             let rl = kb.r_low[i].get();
-            let dr = kb.dr[i].get();
-            if !rl.is_finite() || !dr.is_finite() || !(0.0..=0.9995).contains(&(rl + 0.5 * dr)) {
+            let onset = kb.onset_delay_samp[i].get();
+            let cross = fp16_to_f32(kb.c_cross_fp16[i].get());
+            if !rl.is_finite()
+                || !(0.0..=0.9995).contains(&rl)
+                || onset > 1023
+                || !cross.is_finite()
+            {
                 stab_viol = true;
             }
         }
@@ -646,7 +651,7 @@ fn run_3phase_audit_inner(
             controls: view.control_descriptors,
             cp1_overflow: view.cp1_overflow,
             tsyn: view.tsyn_entries,
-            cext: view.cext,
+            cext: None,
             arena0: &a0,
             arena1: a1.as_ref(),
             arena2: a2.as_ref(),
@@ -766,7 +771,7 @@ mod tests {
             controls: view.control_descriptors,
             cp1_overflow: view.cp1_overflow,
             tsyn: view.tsyn_entries,
-            cext: view.cext,
+            cext: None,
             arena0: &a0,
             arena1: view.arena1,
             arena2: view.arena2,

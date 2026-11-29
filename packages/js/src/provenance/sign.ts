@@ -20,7 +20,8 @@ import type {
 import { hexToBytes } from "./keys.js";
 
 /**
- * Builds the canonical `Ed25519` creator signing message (`immutable_header_sha256 || master_arena_sha256`).
+ * Builds the canonical domain-separated `Ed25519` creator signing message
+ * (`"DNAM-CREATOR-MANIFEST-V1"` over `immutable_header_sha256` and `master_arena_sha256`).
  */
 export function buildCreatorSigningMessage(
   immutableHeaderSha256Hex: string,

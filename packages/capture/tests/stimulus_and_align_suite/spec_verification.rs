@@ -643,7 +643,6 @@ fn test_oracles_01_02_03_and_cases_08_09_19_engine_trainer_harnesses() {
     model.active_kautz_pairs = 32;
     for (idx, kp) in model.kautz.iter_mut().enumerate() {
         kp.r_low = 0.90;
-        kp.dr = 0.04;
         kp.theta = 0.14 + 0.085 * (idx as f64);
         kp.b_gamma = 0.35;
         kp.c_re_l = 0.25;
@@ -799,7 +798,7 @@ fn test_oracles_01_02_03_and_cases_08_09_19_engine_trainer_harnesses() {
 
     let mut proj_manifest = DnamProjManifest::default_reference();
     proj_manifest.base = header.clone();
-    proj_manifest.base.version = "3.0.0".to_string();
+    proj_manifest.base.version = "4.0.0".to_string();
     proj_manifest.base.container_kind = "dnam".to_string();
     let proj_bytes = build_dnam_proj_container_with_cp1(
         &mut proj_manifest,

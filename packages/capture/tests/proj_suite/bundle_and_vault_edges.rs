@@ -482,7 +482,7 @@ fn test_forged_header_crc_and_bijection_tamper_rejections() {
     let minimal_json = serde_json::json!({ "base": base_val }).to_string();
     let norm = DnamProjManifest::validate_and_normalize_json_str(&minimal_json).unwrap();
     assert!(norm.contains(r#""container_kind":"dnam-proj""#));
-    assert!(norm.contains(r#""version":"3.0.0""#));
+    assert!(norm.contains(r#""version":"4.0.0""#));
 
     let recompute_hdr_crc = |buf: &mut [u8]| {
         let pre = DnamProjPreamble::from_bytes(&buf[..64]).unwrap();

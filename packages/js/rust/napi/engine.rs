@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use napi::bindgen_prelude::{AsyncTask, Env, Float32Array, Result, Task, Uint8Array};
 use napi_derive::napi;
 
-use crate::core::engine::{EngineCore, TELEMETRY_F64_LEN, backend_kind_str, parse_backend_kind};
+use crate::core::engine::{
+    ContainerAuthTrustOptions, EngineCore, EngineCreateParams, TELEMETRY_F64_LEN, backend_kind_str,
+    parse_backend_kind,
+};
 use crate::error::{busy_err, validation_err};
 use crate::napi::{MutF32Slice, MutF64Slice, napi_err};
 
@@ -91,29 +94,69 @@ impl NativeEngine {
     }
 }
 
+#[napi(object)]
+pub struct NapiContainerAuthOptions {
+    pub device_id_hash: Option<String>,
+    pub device_secret: Option<Uint8Array>,
+    pub trusted_marketplace_pubkey_hex: Option<String>,
+}
+
+impl std::fmt::Debug for NapiContainerAuthOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NapiContainerAuthOptions")
+            .field("has_device_id_hash", &self.device_id_hash.is_some())
+            .field("has_device_secret", &self.device_secret.is_some())
+            .field(
+                "has_trusted_marketplace_pubkey_hex",
+                &self.trusted_marketplace_pubkey_hex.is_some(),
+            )
+            .finish()
+    }
+}
+
+#[napi(object)]
+pub struct NapiEngineCreateOptions {
+    pub container_bytes: Uint8Array,
+    pub tier: u8,
+    pub sample_rate_hz: u32,
+    pub backend: Option<String>,
+    pub max_supported_tier: Option<u8>,
+    pub offline_bounce: Option<bool>,
+    pub maximize_tier_on_bounce: Option<bool>,
+    pub device_id_hash: Option<String>,
+    pub device_secret: Option<Uint8Array>,
+    pub trusted_marketplace_pubkey_hex: Option<String>,
+}
+
+impl std::fmt::Debug for NapiEngineCreateOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NapiEngineCreateOptions")
+            .field("tier", &self.tier)
+            .field("sample_rate_hz", &self.sample_rate_hz)
+            .finish()
+    }
+}
+
 #[napi]
 impl NativeEngine {
     #[napi(constructor)]
-    pub fn new(
-        container_bytes: Uint8Array,
-        tier: u8,
-        sample_rate_hz: u32,
-        backend: Option<String>,
-        max_supported_tier: Option<u8>,
-        offline_bounce: Option<bool>,
-        maximize_tier_on_bounce: Option<bool>,
-    ) -> Result<Self> {
+    pub fn new(options: NapiEngineCreateOptions) -> Result<Self> {
         let backend_enum =
-            parse_backend_kind(backend.as_deref().unwrap_or("auto")).map_err(napi_err)?;
-        let core = EngineCore::new(
-            &container_bytes,
-            tier,
-            sample_rate_hz,
-            backend_enum,
-            max_supported_tier,
-            offline_bounce.unwrap_or(false),
-            maximize_tier_on_bounce.unwrap_or(true),
-        )
+            parse_backend_kind(options.backend.as_deref().unwrap_or("auto")).map_err(napi_err)?;
+        let core = EngineCore::new(EngineCreateParams {
+            container_bytes: &options.container_bytes,
+            tier: options.tier,
+            sample_rate_hz: options.sample_rate_hz,
+            backend: backend_enum,
+            max_supported_tier: options.max_supported_tier,
+            offline_bounce: options.offline_bounce.unwrap_or(false),
+            maximize_tier_on_bounce: options.maximize_tier_on_bounce.unwrap_or(true),
+            auth: ContainerAuthTrustOptions {
+                device_id_hash: options.device_id_hash.as_deref(),
+                device_secret_32: options.device_secret.as_deref(),
+                trusted_marketplace_pubkey_hex: options.trusted_marketplace_pubkey_hex.as_deref(),
+            },
+        })
         .map_err(napi_err)?;
         Ok(Self {
             core,
@@ -127,10 +170,22 @@ impl NativeEngine {
         container_bytes: Uint8Array,
         tier: Option<u8>,
         sample_rate_hz: Option<u32>,
+        auth: Option<NapiContainerAuthOptions>,
     ) -> Result<()> {
-        self.core
-            .reload(&container_bytes, tier, sample_rate_hz)
-            .map_err(napi_err)
+        let core = self.ensure_audio_idle()?;
+        let auth_ref = auth.as_ref();
+        core.reload(
+            &container_bytes,
+            tier,
+            sample_rate_hz,
+            ContainerAuthTrustOptions {
+                device_id_hash: auth_ref.and_then(|a| a.device_id_hash.as_deref()),
+                device_secret_32: auth_ref.and_then(|a| a.device_secret.as_deref()),
+                trusted_marketplace_pubkey_hex: auth_ref
+                    .and_then(|a| a.trusted_marketplace_pubkey_hex.as_deref()),
+            },
+        )
+        .map_err(napi_err)
     }
 
     #[napi(getter)]
@@ -273,28 +328,6 @@ impl NativeEngine {
         Ok(())
     }
 
-    #[napi(getter)]
-    pub fn supports_freeze(&self) -> Result<bool> {
-        Ok(self.core.supports_freeze())
-    }
-
-    #[napi(getter)]
-    pub fn is_frozen(&self) -> Result<bool> {
-        Ok(self.core.is_frozen())
-    }
-
-    #[napi]
-    pub fn set_freeze(&self, freeze: bool) -> Result<()> {
-        self.core.set_freeze(freeze);
-        Ok(())
-    }
-
-    #[napi]
-    pub fn set_freeze_amount(&self, alpha: f64) -> Result<()> {
-        self.core.set_freeze_amount(alpha as f32);
-        Ok(())
-    }
-
     #[napi]
     pub fn bypass_state(&self) -> Result<Vec<bool>> {
         let (b, t) = self.core.bypass_state();
@@ -366,6 +399,26 @@ impl NativeEngine {
             .register_tap_tempo(subdivision.as_deref(), fold_octave.unwrap_or(false))
             .map_err(napi_err)?;
         Ok(vec![f64::from(bpm), count as f64])
+    }
+
+    #[napi]
+    pub fn sync_transport_beat_phase(
+        &self,
+        beat_pos: f64,
+        bpm: f64,
+        subdivision_override: Option<String>,
+        phase_offset_q32: Option<u32>,
+        jump_policy: Option<String>,
+    ) -> Result<u32> {
+        self.core
+            .sync_transport_beat_phase(
+                beat_pos,
+                bpm as f32,
+                subdivision_override.as_deref(),
+                phase_offset_q32.unwrap_or(0),
+                jump_policy.as_deref(),
+            )
+            .map_err(napi_err)
     }
 
     #[napi]

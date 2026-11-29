@@ -9,6 +9,7 @@ import { DnamError } from "../../../errors.js";
 import type { ActiveBackend } from "../../../types.js";
 import { backendFromCode } from "../../coerce.js";
 import {
+  type NativeContainerAuthOptions,
   type NativeControlSpaceHandle,
   type NativeEngineHandle,
   TELEMETRY_F64_LEN,
@@ -43,13 +44,41 @@ export class WasmEngineHandle implements NativeEngineHandle {
     return ptr;
   }
 
-  reload(containerBytes: Uint8Array, tier?: number, sampleRateHz?: number): void {
+  reload(
+    containerBytes: Uint8Array,
+    tier?: number,
+    sampleRateHz?: number,
+    auth?: NativeContainerAuthOptions,
+  ): void {
     const ptr = this.#ensurePtr();
-    this.#mem.withBytes(containerBytes, (cPtr, cLen) => {
-      this.#mem.checkStatus(
-        this.#mem.exports.dnam_wasm_engine_reload(ptr, cPtr, cLen, tier ?? -1, sampleRateHz ?? 0),
-      );
-    });
+    this.#mem.withBytes(containerBytes, (cPtr, cLen) =>
+      this.#mem.withString(auth?.deviceIdHash, (idPtr, idLen) =>
+        this.#mem.withBytes(auth?.deviceSecret, (secPtr, secLen) =>
+          this.#mem.withString(auth?.trustedMarketplacePubkeyHex, (mktPtr, mktLen) => {
+            try {
+              const argsPtr = this.#mem.smallU32Ptr;
+              const u32 = this.#mem.u32();
+              const base = argsPtr >>> 2;
+              u32[base] = cPtr >>> 0;
+              u32[base + 1] = cLen >>> 0;
+              u32[base + 2] = (sampleRateHz ?? 0) >>> 0;
+              u32[base + 3] = (tier ?? -1) | 0;
+              u32[base + 4] = idPtr >>> 0;
+              u32[base + 5] = idLen >>> 0;
+              u32[base + 6] = secPtr >>> 0;
+              u32[base + 7] = secLen >>> 0;
+              u32[base + 8] = mktPtr >>> 0;
+              u32[base + 9] = mktLen >>> 0;
+              this.#mem.checkStatus(this.#mem.exports.dnam_wasm_engine_reload(ptr, argsPtr));
+            } finally {
+              if (secPtr !== 0 && secLen > 0) {
+                this.#mem.u8().fill(0, secPtr, secPtr + secLen);
+              }
+            }
+          }),
+        ),
+      ),
+    );
   }
 
   backend(): ActiveBackend {
@@ -181,22 +210,6 @@ export class WasmEngineHandle implements NativeEngineHandle {
     this.#mem.exports.dnam_wasm_engine_reset(this.#ensurePtr());
   }
 
-  supportsFreeze(): boolean {
-    return this.#mem.exports.dnam_wasm_engine_supports_freeze(this.#ensurePtr()) !== 0;
-  }
-
-  isFrozen(): boolean {
-    return this.#mem.exports.dnam_wasm_engine_is_frozen(this.#ensurePtr()) !== 0;
-  }
-
-  setFreeze(freeze: boolean): void {
-    this.#mem.exports.dnam_wasm_engine_set_freeze(this.#ensurePtr(), freeze ? 1 : 0);
-  }
-
-  setFreezeAmount(alpha: number): void {
-    this.#mem.exports.dnam_wasm_engine_set_freeze_amount(this.#ensurePtr(), alpha);
-  }
-
   bypassState(): readonly [boolean, boolean] {
     const bits = this.#mem.exports.dnam_wasm_engine_bypass_state(this.#ensurePtr());
     return [(bits & 1) !== 0, (bits & 2) !== 0];
@@ -258,6 +271,37 @@ export class WasmEngineHandle implements NativeEngineHandle {
       const bpm = this.#mem.f32()[this.#mem.smallF32Ptr >>> 2] ?? 120;
       return [bpm, count] as const;
     });
+  }
+
+  syncTransportBeatPhase(
+    beatPos: number,
+    bpm: number,
+    subdivisionOverride: string | undefined,
+    phaseOffsetQ32: number,
+    jumpPolicy: string | undefined,
+  ): number {
+    const ptr = this.#ensurePtr();
+    return this.#mem.withString(subdivisionOverride, (sPtr, sLen) =>
+      this.#mem.withString(jumpPolicy, (pPtr, pLen) => {
+        const argsPtr = this.#mem.smallF64Ptr;
+        this.#mem.f64()[argsPtr >>> 3] = beatPos;
+        this.#mem.f32()[(argsPtr >>> 2) + 2] = bpm;
+        this.#mem.u32()[(argsPtr >>> 2) + 3] = phaseOffsetQ32 >>> 0;
+        this.#mem.checkStatus(
+          this.#mem.exports.dnam_wasm_engine_sync_transport_beat_phase(
+            ptr,
+            argsPtr,
+            sPtr,
+            sLen,
+            pPtr,
+            pLen,
+          ),
+        );
+        const res = this.#mem.readResultBytes();
+        const dv = new DataView(res.buffer, res.byteOffset, res.byteLength);
+        return dv.getUint32(0, true);
+      }),
+    );
   }
 
   applyPreset(presetId: string): void {

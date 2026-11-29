@@ -2,13 +2,15 @@
 //! calibration inversion (`ref[sdk.ts.parameters.audio-param-semantics]`,
 //! `ref[sdk.ts.model.containers-and-gram]`).
 
-use dnam_engine::container::ZohRescaledParams;
-use dnam_engine::control::{
-    CANONICAL_SUBDIVISION_RATIOS, ControlClampDescriptor, control_stride_for_rate,
-    control_tick_ratio, eval_3node_calibration_f64, eval_q32_subdivision_phase,
-    invert_tempo_physical_calibration, subdivision_q32_to_phasor,
-};
 use dnam_engine::schema::{DnamJsonHeader, TempoSubdivision};
+use dnam_vm::control::{
+    ControlClampDescriptor, control_stride_for_rate, control_tick_ratio,
+    eval_3node_calibration_f64, subdivision_phase_q32,
+};
+use dnam_vm::graph::{RenderMode, ZohRateContext};
+use dnam_vm::math::{
+    f32_bits_at_rank, f32_rank_of_bits, normalize_declared_range_bits, q32_phase_to_phasor,
+};
 
 use crate::error::{control_err, format_tagged_dnam_error, validation_err};
 
@@ -121,41 +123,50 @@ impl ControlSpaceCore {
 pub fn compute_zoh_core(
     sample_rate_train_hz: u32,
     sample_rate_host_hz: u32,
-    r_ac_train: f32,
-    r_dc_train: f32,
-    tau_ref_train: f32,
-    switch_xfade_train: u32,
-) -> Result<[f64; 9], String> {
-    let zoh = ZohRescaledParams::compute(
-        sample_rate_train_hz,
-        sample_rate_host_hz,
-        r_ac_train,
-        r_dc_train,
-        tau_ref_train,
-        switch_xfade_train,
+    render_mode_code: u8,
+) -> Result<[f64; 11], String> {
+    let mode = match render_mode_code {
+        0 => RenderMode::Live,
+        1 => RenderMode::Master,
+        other => return Err(validation_err(format!("Unknown renderMode code: {other}"))),
+    };
+    let zoh = ZohRateContext::compute(
+        sample_rate_train_hz as f32,
+        sample_rate_host_hz as f32,
+        mode,
     )
-    .map_err(|e| format_tagged_dnam_error(&e))?;
+    .map_err(|_| {
+        validation_err(format!(
+            "Invalid sample rate pair ({sample_rate_train_hz} Hz -> {sample_rate_host_hz} Hz)"
+        ))
+    })?;
     Ok([
-        f64::from(zoh.sample_rate_host_hz),
-        zoh.rho_sr,
-        zoh.control_decimation_host as f64,
-        zoh.rho_ctrl,
-        f64::from(zoh.alpha_ramp_host),
-        f64::from(zoh.r_ac_host),
-        f64::from(zoh.r_dc_host),
-        f64::from(zoh.tau_ref_samples_host),
-        f64::from(zoh.switch_xfade_samples_host),
+        f64::from(zoh.reference_rate_hz),
+        f64::from(zoh.host_rate_hz),
+        if matches!(zoh.render_mode, RenderMode::Master) {
+            1.0
+        } else {
+            0.0
+        },
+        zoh.f_s_vm,
+        zoh.rho_vm,
+        zoh.m_core as f64,
+        zoh.os_latency_samples as f64,
+        zoh.f_s_core,
+        zoh.rho_core,
+        zoh.k_ctrl as f64,
+        f64::from(zoh.inv_k_ctrl_f32),
     ])
 }
 
 #[inline]
 pub fn control_stride_for_rate_core(sample_rate_hz: u32) -> u32 {
-    control_stride_for_rate(sample_rate_hz)
+    control_stride_for_rate(sample_rate_hz as f32)
 }
 
 #[inline]
 pub fn control_tick_ratio_core(sample_rate_hz: u32) -> f64 {
-    control_tick_ratio(sample_rate_hz)
+    control_tick_ratio(sample_rate_hz as f32, 48_000.0)
 }
 
 pub fn eval_subdivision_phase_core(
@@ -164,24 +175,21 @@ pub fn eval_subdivision_phase_core(
     subdivision: &str,
     offset_q32: u32,
 ) -> Result<(u32, f32, f32), String> {
+    if beat_mod12 >= 12 {
+        return Err(validation_err(format!(
+            "Invalid beatMod12={beat_mod12} (expected 0..12)"
+        )));
+    }
     let sub = TempoSubdivision::from_str_label(subdivision)
         .ok_or_else(|| validation_err(format!("Unknown tempo subdivision '{subdivision}'")))?;
-    let idx = TempoSubdivision::ALL
-        .iter()
-        .position(|&s| s == sub)
-        .unwrap_or(4);
-    let ratio = CANONICAL_SUBDIVISION_RATIOS[idx];
-    let q32 = eval_q32_subdivision_phase(beat_mod12, within_beat_q32, ratio, offset_q32)
-        .ok_or_else(|| {
-            validation_err(format!("Invalid beatMod12={beat_mod12} (expected 0..12)"))
-        })?;
-    let (cos_phi, sin_phi) = subdivision_q32_to_phasor(q32);
+    let q32 = subdivision_phase_q32(beat_mod12, within_beat_q32, sub as u8, offset_q32);
+    let (cos_phi, sin_phi) = q32_phase_to_phasor(q32);
     Ok((q32, cos_phi, sin_phi))
 }
 
 #[inline]
 pub fn eval_3node_calibration_core(anchors: [f64; 3], u: f64) -> f64 {
-    eval_3node_calibration_f64(anchors, u)
+    eval_3node_calibration_f64([anchors[0] as f32, anchors[1] as f32, anchors[2] as f32], u)
 }
 
 pub fn invert_tempo_calibration_core(
@@ -191,19 +199,86 @@ pub fn invert_tempo_calibration_core(
     target: f64,
     flush_subnormals: bool,
 ) -> Result<[f64; 5], String> {
-    let res = invert_tempo_physical_calibration(
-        declared_range,
-        safe_range,
-        anchors,
-        target,
-        flush_subnormals,
-    )
-    .ok_or_else(|| validation_err("invalid calibration range or non-finite target"))?;
+    let (decl_min, decl_max) = declared_range;
+    let (safe_min, safe_max) = safe_range;
+    if !decl_min.is_finite()
+        || !decl_max.is_finite()
+        || !safe_min.is_finite()
+        || !safe_max.is_finite()
+        || !target.is_finite()
+        || !anchors.iter().all(|v| v.is_finite())
+        || decl_max <= decl_min
+        || safe_max <= safe_min
+    {
+        return Err(validation_err(
+            "invalid calibration range or non-finite target",
+        ));
+    }
+
+    let eff_min = decl_min.max(safe_min);
+    let eff_max = decl_max.min(safe_max);
+    if eff_max < eff_min {
+        return Err(validation_err(
+            "safe calibration range does not intersect declared range",
+        ));
+    }
+
+    let mut lo_rank = f32_rank_of_bits(eff_min.to_bits(), flush_subnormals)
+        .ok()
+        .flatten()
+        .ok_or_else(|| validation_err("invalid lower calibration bound"))?;
+    let mut hi_rank = f32_rank_of_bits(eff_max.to_bits(), flush_subnormals)
+        .ok()
+        .flatten()
+        .ok_or_else(|| validation_err("invalid upper calibration bound"))?;
+    if lo_rank > hi_rank {
+        core::mem::swap(&mut lo_rank, &mut hi_rank);
+    }
+
+    let anchors_f32 = [anchors[0] as f32, anchors[1] as f32, anchors[2] as f32];
+    let eval_at_rank = |rank: u64| -> Option<(f32, f32, f64)> {
+        let bits = f32_bits_at_rank(rank, flush_subnormals)?;
+        let phys = f32::from_bits(bits);
+        let norm = normalize_declared_range_bits(decl_min.to_bits(), decl_max.to_bits(), bits)?;
+        let val = eval_3node_calibration_f64(anchors_f32, f64::from(norm));
+        Some((phys, norm, val))
+    };
+
+    let (_, _, v_lo) =
+        eval_at_rank(lo_rank).ok_or_else(|| validation_err("calibration rank eval failed"))?;
+    let (_, _, v_hi) =
+        eval_at_rank(hi_rank).ok_or_else(|| validation_err("calibration rank eval failed"))?;
+    let ascending = v_hi >= v_lo;
+
+    let mut steps = 0_u32;
+    while hi_rank.saturating_sub(lo_rank) > 1 && steps < 32 {
+        let mid_rank = lo_rank + ((hi_rank - lo_rank) >> 1);
+        let (_, _, v_mid) =
+            eval_at_rank(mid_rank).ok_or_else(|| validation_err("calibration rank eval failed"))?;
+        steps += 1;
+        if (ascending && v_mid < target) || (!ascending && v_mid > target) {
+            lo_rank = mid_rank;
+        } else {
+            hi_rank = mid_rank;
+        }
+    }
+
+    let (p_lo, n_lo, r_lo) =
+        eval_at_rank(lo_rank).ok_or_else(|| validation_err("calibration rank eval failed"))?;
+    let (p_hi, n_hi, r_hi) =
+        eval_at_rank(hi_rank).ok_or_else(|| validation_err("calibration rank eval failed"))?;
+    let d_lo = (r_lo - target).abs();
+    let d_hi = (r_hi - target).abs();
+    let (phys, norm, realized, residual) = if d_lo <= d_hi {
+        (p_lo, n_lo, r_lo, d_lo)
+    } else {
+        (p_hi, n_hi, r_hi, d_hi)
+    };
     Ok([
-        f64::from(res.physical_f32),
-        f64::from(res.normalized_f32),
-        res.realized_value,
-        res.residual,
-        f64::from(res.search_steps.0),
+        f64::from(phys),
+        f64::from(norm),
+        realized,
+        residual,
+        f64::from(steps),
     ])
 }

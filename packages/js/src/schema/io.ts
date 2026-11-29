@@ -36,8 +36,6 @@ export interface ModelCapabilities {
   readonly wetPolarityInverted: boolean;
   readonly supportsTrails: boolean;
   readonly tempoSyncCapable: boolean;
-  readonly supportsFreeze: boolean;
-  readonly freezeMutesDry: boolean;
 }
 
 /**
@@ -71,7 +69,10 @@ export interface IoConfig {
 export interface TierProfile {
   readonly featureBusDim: number;
   readonly channels: number;
+  readonly tiles: number;
+  readonly oversampleFactor: number;
   readonly earlyFirTaps: number;
+  readonly erSparseTaps: number;
   readonly kautzModes: number;
   readonly tankLines: number;
   readonly headSvdRank: number;
