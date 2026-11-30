@@ -1,0 +1,509 @@
+//! Differentiable UATT perceptual terms (1..=5):
+//! 1. `phase_lock` (Domain 7 coherence-gated waveform + Domain 8 `< 20 Hz` / `> 20 kHz` OOB excess)
+//! 2. `ltas_erb` (Domain 1 `36 x 4` ERB × Zone + `#1 2D-RBA`)
+//! 3. `harm_fine` (Domain 2a ~12 Hz narrowband log-power residual)
+//! 4. `skew_5view` (Domain 2b `(1 - gamma^2)`-gated `5-View` `Skew_amp + Skew_slope`)
+//! 5. `dyn_env` (Domain 3 ERBlet envelope + Zone-3 `logsumexp` soft crest)
+
+use crate::error::TrainError;
+use crate::losses::fft::PairedFftWorkspace;
+use crate::losses::noise_floor::{smooth_excess_sq, snr_weight};
+use crate::perceptual::erblet::{
+    ErbletStereoGrads, ErbletStereoOutputs, MinPhaseErbletBank, N_ERB_BANDS,
+};
+use crate::perceptual::loss::cache::{UattLossCache, soft_crest_from_pows};
+use crate::perceptual::rba::{N_ZONES, RBA_CELLS, RbaConfig, RbaWorkspace, rba_loss_and_vjp};
+use crate::perceptual::registers::{RegisterBank, RegisterWorkspace, eval_5view_skew_loss_and_vjp};
+
+/// Evaluates Domain 7 coherence-gated waveform `PhaseLock` + Domain 8 `< 20 Hz` / `> 20 kHz` OOB excess
+/// on global spectra `out.spec_{l,r}` with exact VJP wrt `grads.spec_{l,r}`.
+#[must_use]
+pub fn eval_phase_lock_and_oob_vjp(
+    cache: &UattLossCache,
+    out: &ErbletStereoOutputs,
+    w_phase: f64,
+    w_oob: f64,
+    mut grads_opt: Option<&mut ErbletStereoGrads>,
+) -> f64 {
+    let mut tot = 0.0_f64;
+    let bin_noise = cache.glob_bin_noise;
+
+    if w_phase != 0.0 && !cache.glob_inband_bins.is_empty() {
+        let mut reg_err = [0.0_f64; 3];
+        for (idx, &k) in cache.glob_inband_bins.iter().enumerate() {
+            let r = cache.glob_inband_region[idx];
+            let dl_re = out.spec_l_re[k] - cache.glob_spec_l_re[k];
+            let dl_im = out.spec_l_im[k] - cache.glob_spec_l_im[k];
+            let pe = if cache.is_stereo {
+                let dr_re = out.spec_r_re[k] - cache.glob_spec_r_re[k];
+                let dr_im = out.spec_r_im[k] - cache.glob_spec_r_im[k];
+                0.5 * (dl_re * dl_re + dl_im * dl_im + dr_re * dr_re + dr_im * dr_im)
+            } else {
+                dl_re * dl_re + dl_im * dl_im
+            };
+            reg_err[r] += pe;
+        }
+        let mut reg_ws = [0.0_f64; 3];
+        let mut w_sum = 0.0_f64;
+        for r in 0..3 {
+            if cache.glob_region_bins[r] > 0 && cache.glob_region_sig[r] > 0.0 {
+                let n_r = (cache.glob_region_bins[r] as f64) * bin_noise;
+                let ws = snr_weight(cache.glob_region_sig[r], n_r);
+                reg_ws[r] = ws;
+                w_sum += ws;
+            }
+        }
+        let inv_w = if w_sum > 1.0e-12 { 1.0 / w_sum } else { 0.0 };
+        if inv_w > 0.0 {
+            let mut reg_g = [0.0_f64; 3];
+            for r in 0..3 {
+                if reg_ws[r] <= 0.0 {
+                    continue;
+                }
+                let n_r = (cache.glob_region_bins[r] as f64) * bin_noise;
+                let denom = (cache.glob_region_sig[r] + n_r).max(1.0e-18);
+                let res_sq = reg_err[r] / denom;
+                let rel_noise = if cache.has_external_noise {
+                    (n_r / denom).min(0.25)
+                } else {
+                    0.0
+                };
+                let (ex, dex) = smooth_excess_sq(res_sq, rel_noise);
+                let c = w_phase * inv_w * reg_ws[r];
+                tot += c * ex;
+                reg_g[r] = c * dex / denom;
+            }
+            if let Some(g) = grads_opt.as_deref_mut() {
+                for (idx, &k) in cache.glob_inband_bins.iter().enumerate() {
+                    let g_res = reg_g[cache.glob_inband_region[idx]];
+                    if g_res == 0.0 {
+                        continue;
+                    }
+                    let dl_re = out.spec_l_re[k] - cache.glob_spec_l_re[k];
+                    let dl_im = out.spec_l_im[k] - cache.glob_spec_l_im[k];
+                    if cache.is_stereo {
+                        let dr_re = out.spec_r_re[k] - cache.glob_spec_r_re[k];
+                        let dr_im = out.spec_r_im[k] - cache.glob_spec_r_im[k];
+                        g.spec_l_re[k] += g_res * dl_re;
+                        g.spec_l_im[k] += g_res * dl_im;
+                        g.spec_r_re[k] += g_res * dr_re;
+                        g.spec_r_im[k] += g_res * dr_im;
+                    } else {
+                        g.spec_l_re[k] += 2.0 * g_res * dl_re;
+                        g.spec_l_im[k] += 2.0 * g_res * dl_im;
+                    }
+                }
+            }
+        }
+    }
+
+    if w_oob != 0.0 {
+        let need_grad = grads_opt.is_some();
+        if !cache.glob_oob_bins.is_empty() {
+            let inv_oob = 1.0 / (cache.glob_oob_bins.len() as f64);
+            for &k in &cache.glob_oob_bins {
+                let pl = out.spec_l_re[k] * out.spec_l_re[k] + out.spec_l_im[k] * out.spec_l_im[k];
+                let pr = out.spec_r_re[k] * out.spec_r_re[k] + out.spec_r_im[k] * out.spec_r_im[k];
+                let pm = 0.5 * (pl + pr);
+                let thr = (cache.glob_pow_tgt[k]
+                    + if cache.has_external_noise {
+                        bin_noise
+                    } else {
+                        0.0
+                    })
+                .max(bin_noise)
+                .max(1.0e-18);
+                if pm > thr {
+                    let norm = (cache.glob_pow_tgt[k] + cache.glob_oob_scale)
+                        .max(bin_noise)
+                        .max(1.0e-18);
+                    let d = (pm - thr) / norm;
+                    let denom_d = 1.0 + d;
+                    let ex = (d * d) / denom_d;
+                    let c = w_oob * inv_oob;
+                    tot += c * ex;
+                    if need_grad && let Some(g) = grads_opt.as_deref_mut() {
+                        let dex_dd = d * (d + 2.0) / (denom_d * denom_d);
+                        let g_pm = c * dex_dd / norm;
+                        g.spec_l_re[k] += g_pm * out.spec_l_re[k];
+                        g.spec_l_im[k] += g_pm * out.spec_l_im[k];
+                        g.spec_r_re[k] += g_pm * out.spec_r_re[k];
+                        g.spec_r_im[k] += g_pm * out.spec_r_im[k];
+                    }
+                }
+            }
+        }
+        if !cache.glob_stopband_bins.is_empty() {
+            let inv_stop = 1.0 / (cache.glob_stopband_bins.len() as f64);
+            let c_stop = w_oob * inv_stop;
+            for &(k, thr, norm) in &cache.glob_stopband_bins {
+                let pl = out.spec_l_re[k] * out.spec_l_re[k] + out.spec_l_im[k] * out.spec_l_im[k];
+                let pr = out.spec_r_re[k] * out.spec_r_re[k] + out.spec_r_im[k] * out.spec_r_im[k];
+                let pm = 0.5 * (pl + pr);
+                if pm > thr {
+                    let d = (pm - thr) / norm;
+                    let denom_d = 1.0 + d;
+                    let ex = (d * d) / denom_d;
+                    tot += c_stop * ex;
+                    if need_grad && let Some(g) = grads_opt.as_deref_mut() {
+                        let dex_dd = d * (d + 2.0) / (denom_d * denom_d);
+                        let g_pm = c_stop * dex_dd / norm;
+                        g.spec_l_re[k] += g_pm * out.spec_l_re[k];
+                        g.spec_l_im[k] += g_pm * out.spec_l_im[k];
+                        g.spec_r_re[k] += g_pm * out.spec_r_re[k];
+                        g.spec_r_im[k] += g_pm * out.spec_r_im[k];
+                    }
+                }
+            }
+        }
+    }
+
+    tot
+}
+
+/// Evaluates Domain 1 `36 x 4` ERB × Zone log-energy loss + `#1 2D-RBA` attention loss with
+/// exact VJP into `grads.bands_{l,r}`. Returns `(ltas_loss, rba_loss, rba_weights)`.
+pub fn eval_ltas_and_rba_vjp(
+    bank: &MinPhaseErbletBank,
+    cache: &UattLossCache,
+    out: &ErbletStereoOutputs,
+    rba_cfg: RbaConfig,
+    weights: (f64, f64),
+    rba_ws: &mut RbaWorkspace,
+    grads_opt: Option<&mut ErbletStereoGrads>,
+) -> Result<(f64, f64, [f64; RBA_CELLS]), TrainError> {
+    let (w_ltas, w_rba) = weights;
+    if w_ltas == 0.0 && w_rba == 0.0 {
+        return Ok((0.0, 0.0, [0.0; RBA_CELLS]));
+    }
+    let nb = bank.bands.len().min(N_ERB_BANDS);
+    let mut err_cells = [0.0_f64; RBA_CELLS];
+    let mut deriv_cells = [0.0_f64; RBA_CELLS];
+    let mut cell_em = [0.0_f64; RBA_CELLS];
+    let mut cell_w = [0.0_f64; RBA_CELLS];
+
+    for b_idx in 0..nb {
+        let b = &bank.bands[b_idx];
+        let mp = b.m_phys;
+        let bc = &cache.bands[b_idx];
+        let f_zones = &cache.band_frame_zone[b_idx];
+        let (mlr, mli) = (&out.bands_l_re[b_idx], &out.bands_l_im[b_idx]);
+        let (mrr, mri) = (&out.bands_r_re[b_idx], &out.bands_r_im[b_idx]);
+
+        let mut e_m_sum = [0.0_f64; N_ZONES];
+        for m in 0..mp {
+            let z = f_zones[m];
+            let pm = 0.5 * (mlr[m] * mlr[m] + mli[m] * mli[m] + mrr[m] * mrr[m] + mri[m] * mri[m]);
+            e_m_sum[z] += pm;
+        }
+        for z in 0..N_ZONES {
+            let c = b_idx * N_ZONES + z;
+            let cnt = cache.cell_counts[c];
+            if cnt <= 0.0 {
+                continue;
+            }
+            let em = e_m_sum[z] / cnt;
+            let et = cache.cell_target_e[c];
+            let nf = cache.cell_noise_e[c];
+            cell_em[c] = em;
+            let dl = (em + nf).ln() - (et + nf).ln();
+            let tol = cache.cell_excess_tol(nf / (et + nf));
+            let (ex, dex) = smooth_excess_sq(dl * dl, tol);
+            err_cells[c] = ex;
+            deriv_cells[c] = 2.0 * dl * dex / (em + nf);
+            cell_w[c] = bc.w_snr * snr_weight(et, nf);
+        }
+    }
+
+    let w_sum: f64 = cell_w.iter().sum();
+    let inv_w = if w_sum > 1.0e-12 { 1.0 / w_sum } else { 0.0 };
+    let mut l_ltas = 0.0_f64;
+    let mut g_cell = [0.0_f64; RBA_CELLS];
+    for c in 0..RBA_CELLS {
+        let coeff = w_ltas * inv_w * cell_w[c];
+        l_ltas += coeff * err_cells[c];
+        g_cell[c] += coeff;
+    }
+
+    let mut l_rba = 0.0_f64;
+    let mut rba_alphas = [0.0_f64; RBA_CELLS];
+    if w_rba != 0.0 {
+        let mean_y = (cache.cell_target_e.iter().map(|&v| v.max(0.0)).sum::<f64>()
+            / (RBA_CELLS as f64))
+            .max(1.0e-18);
+        let inv_mean_y = 1.0 / mean_y;
+        let mut err_rba = [0.0_f64; RBA_CELLS];
+        for c in 0..RBA_CELLS {
+            err_rba[c] = cache.cell_target_e[c] * err_cells[c];
+        }
+        let mut g_err_rba = [0.0_f64; RBA_CELLS];
+        let (r_val, alphas) = rba_loss_and_vjp(
+            &err_rba,
+            &cache.cell_target_e,
+            &cache.cell_noise_e,
+            rba_cfg,
+            rba_ws,
+            if grads_opt.is_some() {
+                Some(&mut g_err_rba)
+            } else {
+                None
+            },
+        )?;
+        l_rba = w_rba * r_val * inv_mean_y;
+        rba_alphas = alphas;
+        if grads_opt.is_some() {
+            let scale = w_rba * inv_mean_y;
+            for c in 0..RBA_CELLS {
+                g_cell[c] += scale * g_err_rba[c] * cache.cell_target_e[c];
+            }
+        }
+    }
+
+    if let Some(grads) = grads_opt {
+        for b_idx in 0..nb {
+            let b = &bank.bands[b_idx];
+            let mp = b.m_phys;
+            let f_zones = &cache.band_frame_zone[b_idx];
+            let (mlr, mli) = (&out.bands_l_re[b_idx], &out.bands_l_im[b_idx]);
+            let (mrr, mri) = (&out.bands_r_re[b_idx], &out.bands_r_im[b_idx]);
+            let (gmlr, gmli) = (&mut grads.bands_l_re[b_idx], &mut grads.bands_l_im[b_idx]);
+            let (gmrr, gmri) = (&mut grads.bands_r_re[b_idx], &mut grads.bands_r_im[b_idx]);
+            for m in 0..mp {
+                let c = b_idx * N_ZONES + f_zones[m];
+                let cnt = cache.cell_counts[c];
+                if cnt > 0.0 && g_cell[c] != 0.0 {
+                    let g_pm = g_cell[c] * deriv_cells[c] / cnt;
+                    gmlr[m] += g_pm * mlr[m];
+                    gmli[m] += g_pm * mli[m];
+                    gmrr[m] += g_pm * mrr[m];
+                    gmri[m] += g_pm * mri[m];
+                }
+            }
+        }
+    }
+
+    Ok((l_ltas, l_rba, rba_alphas))
+}
+
+/// Evaluates Domain 2a excited `~12 Hz` narrowband log-power residual + exact VJP into `grads.spec`.
+#[must_use]
+pub fn eval_harm_fine_vjp(
+    cache: &UattLossCache,
+    out: &ErbletStereoOutputs,
+    weight: f64,
+    mut grads_opt: Option<&mut ErbletStereoGrads>,
+) -> f64 {
+    if weight == 0.0 || cache.harm_groups.is_empty() {
+        return 0.0;
+    }
+    let w_tot: f64 = cache.harm_groups.iter().map(|g| g.3).sum();
+    if w_tot <= 1.0e-12 {
+        return 0.0;
+    }
+    let inv_w = 1.0 / w_tot;
+    let bin_noise = cache.glob_bin_noise;
+    let mut tot = 0.0_f64;
+
+    for &(k0, k1, pt_g, ws) in &cache.harm_groups {
+        let mut pm_g = 0.0_f64;
+        for k in k0..k1 {
+            let pl = out.spec_l_re[k] * out.spec_l_re[k] + out.spec_l_im[k] * out.spec_l_im[k];
+            let pr = out.spec_r_re[k] * out.spec_r_re[k] + out.spec_r_im[k] * out.spec_r_im[k];
+            pm_g += 0.5 * (pl + pr);
+        }
+        let ng = bin_noise * ((k1 - k0) as f64);
+        let dl = (pm_g + ng).ln() - (pt_g + ng).ln();
+        let tol = cache.cell_excess_tol(ng / (pt_g + ng));
+        let (ex, dex) = smooth_excess_sq(dl * dl, tol);
+        let c = weight * inv_w * ws;
+        tot += c * ex;
+        if let Some(g) = grads_opt.as_deref_mut() {
+            let g_pm = c * 2.0 * dl * dex / (pm_g + ng);
+            for k in k0..k1 {
+                g.spec_l_re[k] += g_pm * out.spec_l_re[k];
+                g.spec_l_im[k] += g_pm * out.spec_l_im[k];
+                g.spec_r_re[k] += g_pm * out.spec_r_re[k];
+                g.spec_r_im[k] += g_pm * out.spec_r_im[k];
+            }
+        }
+    }
+    tot
+}
+
+/// Evaluates Domain 2b `(1 - gamma^2)`-gated `5-View` `Skew_amp + Skew_slope` on active Mid
+/// waveform with exact VJP split into `(grad_time_l, grad_time_r)` and `grads.spec_{l,r}`.
+pub fn eval_skew_5view_vjp(
+    banks: (&MinPhaseErbletBank, &RegisterBank),
+    cache: &UattLossCache,
+    model_lr: (&[f64], &[f64]),
+    out: &ErbletStereoOutputs,
+    weight: f64,
+    work: (&mut RegisterWorkspace, &mut PairedFftWorkspace),
+    mut grads_spec_opt: Option<(&mut ErbletStereoGrads, &mut [f64], &mut [f64])>,
+) -> Result<f64, TrainError> {
+    let (bank, reg_bank) = banks;
+    let (ws, fft_ws) = work;
+    if weight == 0.0 || cache.sig_len < 4 {
+        return Ok(0.0);
+    }
+    let eff_w = weight * cache.skew_gate;
+    let sig_len = cache.sig_len;
+    let half = bank.n_fft / 2 + 1;
+    let (ml, mr) = model_lr;
+    let mut mid_t = vec![0.0_f64; sig_len];
+    let mut mid_re = vec![0.0_f64; half];
+    let mut mid_im = vec![0.0_f64; half];
+    for i in 0..sig_len {
+        mid_t[i] = 0.5 * (ml[i] + mr[i]);
+    }
+    for k in 0..half {
+        mid_re[k] = 0.5 * (out.spec_l_re[k] + out.spec_r_re[k]);
+        mid_im[k] = 0.5 * (out.spec_l_im[k] + out.spec_r_im[k]);
+    }
+
+    let need_grad = grads_spec_opt.is_some();
+    let mut g_mid_t = if need_grad {
+        vec![0.0_f64; sig_len]
+    } else {
+        Vec::new()
+    };
+    let mut g_mid_re = if need_grad {
+        vec![0.0_f64; half]
+    } else {
+        Vec::new()
+    };
+    let mut g_mid_im = if need_grad {
+        vec![0.0_f64; half]
+    } else {
+        Vec::new()
+    };
+
+    let l_val = eval_5view_skew_loss_and_vjp(
+        reg_bank,
+        (&bank.plan_global, fft_ws),
+        (&mid_t, &mid_re, &mid_im),
+        &cache.active_mask,
+        (&cache.tgt_skew_amp, &cache.tgt_skew_slope),
+        (eff_w, ws),
+        if need_grad {
+            Some((&mut g_mid_t, &mut g_mid_re, &mut g_mid_im))
+        } else {
+            None
+        },
+    )?;
+
+    if let Some((grads, g_tl, g_tr)) = grads_spec_opt.as_mut() {
+        for i in 0..sig_len {
+            let gt = 0.5 * g_mid_t[i];
+            g_tl[i] += gt;
+            g_tr[i] += gt;
+        }
+        for k in 0..half {
+            let gr = 0.5 * g_mid_re[k];
+            let gi = 0.5 * g_mid_im[k];
+            grads.spec_l_re[k] += gr;
+            grads.spec_l_im[k] += gi;
+            grads.spec_r_re[k] += gr;
+            grads.spec_r_im[k] += gi;
+        }
+    }
+    Ok(l_val)
+}
+
+/// Evaluates Domain 3 ERBlet log-envelope dynamics + Zone-3 `logsumexp` soft crest with exact VJP.
+#[must_use]
+pub fn eval_dyn_env_and_crest_vjp(
+    bank: &MinPhaseErbletBank,
+    cache: &UattLossCache,
+    model_lr: (&[f64], &[f64]),
+    out: &ErbletStereoOutputs,
+    weight: f64,
+    mut grads_opt: Option<(&mut ErbletStereoGrads, &mut [f64], &mut [f64])>,
+) -> f64 {
+    if weight == 0.0 {
+        return 0.0;
+    }
+    let nb = bank.bands.len();
+    let w_sum: f64 = cache.bands.iter().map(|b| b.w_snr).sum();
+    let inv_w = if w_sum > 1.0e-12 { 1.0 / w_sum } else { 0.0 };
+    let mut tot = 0.0_f64;
+
+    if inv_w > 0.0 {
+        let w_env = 0.85 * weight;
+        for b_idx in 0..nb {
+            let bc = &cache.bands[b_idx];
+            if bc.w_snr <= 0.0 {
+                continue;
+            }
+            let mp = bank.bands[b_idx].m_phys;
+            let inv_mp = 1.0 / (mp.max(1) as f64);
+            let coeff = w_env * inv_w * bc.w_snr * inv_mp;
+            let (mlr, mli) = (&out.bands_l_re[b_idx], &out.bands_l_im[b_idx]);
+            let (mrr, mri) = (&out.bands_r_re[b_idx], &out.bands_r_im[b_idx]);
+            for m in 0..mp {
+                let frame_w = bc.pow_tgt[m] / (bc.pow_tgt[m] + 100.0 * bc.band_floor);
+                if frame_w <= 1.0e-3 {
+                    continue;
+                }
+                let pm =
+                    0.5 * (mlr[m] * mlr[m] + mli[m] * mli[m] + mrr[m] * mrr[m] + mri[m] * mri[m]);
+                let dl = (pm + bc.band_floor).ln() - bc.log_pow_tgt[m];
+                let tol = cache.cell_excess_tol(bc.band_floor / (bc.pow_tgt[m] + bc.band_floor));
+                let (ex, dex) = smooth_excess_sq(dl * dl, tol);
+                let c_m = coeff * frame_w;
+                tot += c_m * ex;
+                if let Some((grads, _, _)) = grads_opt.as_mut() {
+                    let g_pm = c_m * 2.0 * dl * dex / (pm + bc.band_floor);
+                    grads.bands_l_re[b_idx][m] += g_pm * mlr[m];
+                    grads.bands_l_im[b_idx][m] += g_pm * mli[m];
+                    grads.bands_r_re[b_idx][m] += g_pm * mrr[m];
+                    grads.bands_r_im[b_idx][m] += g_pm * mri[m];
+                }
+            }
+        }
+    }
+
+    if cache.has_zone3 {
+        let (ml, mr) = model_lr;
+        let z3_idx: Vec<usize> = (0..cache.sig_len)
+            .filter(|&i| cache.sample_zone[i] == 3)
+            .collect();
+        let z3_pows: Vec<f64> = z3_idx
+            .iter()
+            .map(|&i| 0.5 * (ml[i] * ml[i] + mr[i] * mr[i]))
+            .collect();
+        let crest_m = soft_crest_from_pows(&z3_pows);
+        let diff = crest_m - cache.zone3_crest_tgt;
+        let w_c = 0.15 * weight;
+        tot += 0.5 * w_c * diff * diff;
+        if let Some((_, g_tl, g_tr)) = grads_opt.as_mut() {
+            let eps = 1.0e-12_f64;
+            let alpha = 4.0_f64;
+            let mut mx = f64::NEG_INFINITY;
+            let mut mean_p = 0.0_f64;
+            for &p in &z3_pows {
+                let lp = (p + eps).ln();
+                if lp > mx {
+                    mx = lp;
+                }
+                mean_p += p;
+            }
+            let k_len = z3_pows.len() as f64;
+            mean_p = (mean_p / k_len) + eps;
+            let mut sum_exp = 0.0_f64;
+            for &p in &z3_pows {
+                sum_exp += (alpha * ((p + eps).ln() - mx)).exp();
+            }
+            let g_crest = w_c * diff;
+            for (pos, &i) in z3_idx.iter().enumerate() {
+                let p = z3_pows[pos];
+                let w = (alpha * ((p + eps).ln() - mx)).exp() / sum_exp;
+                let g_p = g_crest * (w / (p + eps) - 1.0 / (k_len * mean_p));
+                g_tl[i] += g_p * ml[i];
+                g_tr[i] += g_p * mr[i];
+            }
+        }
+    }
+
+    tot
+}

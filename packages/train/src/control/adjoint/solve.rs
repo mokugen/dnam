@@ -1,5 +1,5 @@
 //! Differentiable 31-slot stage-target optimization (`eval_stage_targets_loss_and_grad`,
-//! `solve_point_stage_targets_adjoint`) using `Pass2` adjoints + `CompositeLossEvaluator` +
+//! `solve_point_stage_targets_adjoint`) using `Pass2` adjoints + [`SharedUattLossEvaluator`] +
 //! `SsBroydenState` + optional zero-alloc persistent `SonaVm` micro-polish, plus streaming
 //! `3 kHz` VM trajectory evaluation (`eval_control_trajectory_3khz_vm`).
 
@@ -10,8 +10,10 @@ use dnam_vm::math::DefaultMathBackend;
 use crate::control::stability::{StageTargetBounds, eval_corner_barrier_loss_and_grad};
 use crate::error::TrainError;
 use crate::linalg::{OptResult, ParamBoundSpec, SsBroydenConfig, SsBroydenState};
-use crate::losses::{
-    CompositeLossBreakdown, CompositeLossConfig, CompositeLossEvaluator, CompositeLossWeights,
+use crate::losses::ltas::{LtasLossMode, Welch33TargetCache, eval_ltas_loss_and_adjoint};
+use crate::losses::{CompositeLossConfig, CompositeLossWeights};
+use crate::perceptual::loss::{
+    SharedUattLossEvaluator, UattLossBreakdown, UattLossConfig, UattLossWeights,
 };
 use crate::runner::TrainRunner;
 use crate::solver::model::SonaModelF64;
@@ -27,8 +29,8 @@ use super::hoist::{
 /// Evaluation result returned by [`eval_stage_targets_loss_and_grad`].
 #[derive(Clone, Debug)]
 pub struct StageTargetEvalResult {
-    /// Perceptual composite loss breakdown across all active terms.
-    pub breakdown: CompositeLossBreakdown,
+    /// Perceptual UATT loss breakdown across all active terms.
+    pub breakdown: UattLossBreakdown,
     /// Analytical gradients wrt `stage_targets[0..32]` and `SonaStageLatentModsF64`, if requested.
     pub grads: Option<StageTargetAndLatentGrads>,
 }
@@ -42,7 +44,7 @@ pub struct StageTargetSolveConfig {
     pub tier: Tier,
     /// Pre-roll warmup frames excluded from loss scoring.
     pub warmup_frames: usize,
-    /// Multi-objective weights passed to [`CompositeLossEvaluator`].
+    /// Multi-objective weights projected internally onto [`UattLossWeights`].
     pub loss_weights: CompositeLossWeights,
     /// Smooth logarithmic corner barrier weight on `StageTargetBounds`.
     pub barrier_weight: f64,
@@ -105,10 +107,10 @@ pub struct StageTargetEvalContext<'a> {
     pub in_l: &'a [f64],
     /// Right reference/stimulus channel in `f64`.
     pub in_r: &'a [f64],
-    /// Configured composite perceptual loss evaluator.
-    pub loss_eval: &'a CompositeLossEvaluator,
-    /// Active composite loss scalar weights.
-    pub weights: CompositeLossWeights,
+    /// Configured UATT perceptual loss evaluator.
+    pub loss_eval: &'a SharedUattLossEvaluator,
+    /// Active UATT perceptual loss scalar weights.
+    pub weights: UattLossWeights,
 }
 
 impl core::fmt::Debug for StageTargetEvalContext<'_> {
@@ -156,8 +158,8 @@ impl core::fmt::Debug for StageTargetSolveInput<'_> {
 
 #[derive(Clone, Copy)]
 struct VmObjectiveCtx<'a> {
-    loss_eval: &'a CompositeLossEvaluator,
-    weights: CompositeLossWeights,
+    loss_eval: &'a SharedUattLossEvaluator,
+    weights: UattLossWeights,
     bounds: &'a StageTargetBounds,
     barrier_weight: f64,
     l2_reg: f64,
@@ -165,7 +167,7 @@ struct VmObjectiveCtx<'a> {
     in_r32: &'a [f32],
 }
 
-/// Evaluates [`CompositeLossEvaluator`] and (optionally) exact reverse-mode gradients wrt
+/// Evaluates [`SharedUattLossEvaluator`] and (optionally) exact reverse-mode gradients wrt
 /// `stage_targets[0..32]` and `SonaStageLatentModsF64` via [`eval_model_pass2_audio`] +
 /// [`assemble_pass2_gradients`].
 pub fn eval_stage_targets_loss_and_grad(
@@ -188,10 +190,10 @@ pub fn eval_stage_targets_loss_and_grad(
     let (breakdown, grads) = if compute_grad {
         let mut gl = vec![0.0_f64; n];
         let mut gr = vec![0.0_f64; n];
-        let bd = ctx.loss_eval.eval_and_adjoint_with_weights(
+        let bd = ctx.loss_eval.eval_and_adjoint(
             &buf.pred_l,
             &buf.pred_r,
-            ctx.weights,
+            &ctx.weights,
             Some(&mut gl),
             Some(&mut gr),
         )?;
@@ -216,16 +218,88 @@ pub fn eval_stage_targets_loss_and_grad(
             pullback_stage_targets_and_latent_grads(ctx.base, &hoisted, z_stage, &p2_grads);
         (bd, Some(st_grads))
     } else {
-        let bd = ctx.loss_eval.eval_and_adjoint_with_weights(
-            &buf.pred_l,
-            &buf.pred_r,
-            ctx.weights,
-            None,
-            None,
-        )?;
+        let bd =
+            ctx.loss_eval
+                .eval_and_adjoint(&buf.pred_l, &buf.pred_r, &ctx.weights, None, None)?;
         (bd, None)
     };
 
+    Ok(StageTargetEvalResult { breakdown, grads })
+}
+
+fn eval_stage_targets_with_ltas_compat(
+    ctx: &StageTargetEvalContext<'_>,
+    stage_targets: &[f64; STAGE_TARGET_SLOTS],
+    z_stage: &[f64; 8],
+    ltas_pair: (&Welch33TargetCache, &Welch33TargetCache),
+    w_ltas: f64,
+    compute_grad: bool,
+) -> Result<StageTargetEvalResult, TrainError> {
+    let n = ctx.in_l.len().min(ctx.in_r.len());
+    let q_count = ctx.tier.simd_groups();
+    let hoisted = hoist_stage_targets_onto_model(ctx.base, stage_targets, z_stage, ctx.tier);
+    let buf = eval_model_pass2_audio(
+        ctx.runner,
+        &hoisted.model,
+        &ctx.in_l[..n],
+        &ctx.in_r[..n],
+        q_count,
+    )?;
+    let mode = LtasLossMode::LogSumExpMinimax {
+        beta: 4.0,
+        goal_db: 0.20,
+    };
+    let (breakdown, grads) = if compute_grad {
+        let mut gl = vec![0.0_f64; n];
+        let mut gr = vec![0.0_f64; n];
+        let mut bd = ctx.loss_eval.eval_and_adjoint(
+            &buf.pred_l,
+            &buf.pred_r,
+            &ctx.weights,
+            Some(&mut gl),
+            Some(&mut gr),
+        )?;
+        let mut g_ltas_l = vec![0.0_f64; n];
+        let mut g_ltas_r = vec![0.0_f64; n];
+        let val_l =
+            eval_ltas_loss_and_adjoint(ltas_pair.0, &buf.pred_l, mode, 0.0, Some(&mut g_ltas_l));
+        let val_r =
+            eval_ltas_loss_and_adjoint(ltas_pair.1, &buf.pred_r, mode, 0.0, Some(&mut g_ltas_r));
+        let scale = 0.5 * w_ltas;
+        for i in 0..n {
+            gl[i] += scale * g_ltas_l[i];
+            gr[i] += scale * g_ltas_r[i];
+        }
+        bd.total += scale * (val_l + val_r);
+        let active_k = hoisted
+            .model
+            .active_kautz_pairs
+            .min(hoisted.model.kautz.len());
+        let p2_grads = assemble_pass2_gradients(
+            ctx.runner,
+            &Pass2AdjInput {
+                model: &hoisted.model,
+                in_l: &ctx.in_l[..n],
+                in_r: &ctx.in_r[..n],
+                buf: &buf,
+                gl: &gl,
+                gr: &gr,
+                q_opt: q_count,
+                k_opt: active_k,
+            },
+        )?;
+        let st_grads =
+            pullback_stage_targets_and_latent_grads(ctx.base, &hoisted, z_stage, &p2_grads);
+        (bd, Some(st_grads))
+    } else {
+        let mut bd =
+            ctx.loss_eval
+                .eval_and_adjoint(&buf.pred_l, &buf.pred_r, &ctx.weights, None, None)?;
+        let val_l = eval_ltas_loss_and_adjoint(ltas_pair.0, &buf.pred_l, mode, 0.0, None);
+        let val_r = eval_ltas_loss_and_adjoint(ltas_pair.1, &buf.pred_r, mode, 0.0, None);
+        bd.total += 0.5 * w_ltas * (val_l + val_r);
+        (bd, None)
+    };
     Ok(StageTargetEvalResult { breakdown, grads })
 }
 
@@ -264,9 +338,9 @@ fn eval_vm_objective_with_reuse(
         .copied()
         .map(f64::from)
         .collect();
-    let bd =
-        ctx.loss_eval
-            .eval_and_adjoint_with_weights(&pred_l, &pred_r, ctx.weights, None, None)?;
+    let bd = ctx
+        .loss_eval
+        .eval_and_adjoint(&pred_l, &pred_r, &ctx.weights, None, None)?;
     let (bar, _) = eval_corner_barrier_loss_and_grad(st, ctx.bounds, ctx.barrier_weight, None);
     let l2: f64 = st[..STAGE_TARGET_SLOTS - 1]
         .iter()
@@ -307,21 +381,30 @@ pub fn solve_point_stage_targets_adjoint(
         });
     }
 
-    let loss_cfg = CompositeLossConfig {
-        sample_rate_hz: base.sample_rate_hz,
-        warmup_frames: config.warmup_frames,
-        w_besr: config.loss_weights.w_besr,
-        w_mr_iir: config.loss_weights.w_mr_iir,
-        w_spec_ot: config.loss_weights.w_spec_ot,
-        w_gabor: config.loss_weights.w_gabor,
-        w_if_gd: config.loss_weights.w_if_gd,
-        w_ltas: config.loss_weights.w_ltas,
-        w_seg_esr: config.loss_weights.w_seg_esr,
-        w_nyquist: config.loss_weights.w_nyquist,
-        w_mse: config.loss_weights.w_mse,
-        ..CompositeLossConfig::default()
+    let w_ltas = config.loss_weights.w_ltas.max(0.0);
+    let mut uatt_weights = config.loss_weights.to_uatt_weights();
+    let ltas_pair = if w_ltas > 0.0 {
+        uatt_weights.w_ltas_erb = 0.0;
+        Some((
+            Welch33TargetCache::new(&target_l[..n], config.warmup_frames, base.sample_rate_hz)?,
+            Welch33TargetCache::new(&target_r[..n], config.warmup_frames, base.sample_rate_hz)?,
+        ))
+    } else {
+        None
     };
-    let loss_eval = CompositeLossEvaluator::new(&target_l[..n], &target_r[..n], loss_cfg)?;
+    let dry_guide: Vec<f64> = (0..n).map(|i| 0.5 * (in_l[i] + in_r[i])).collect();
+    let loss_eval = SharedUattLossEvaluator::new(
+        &dry_guide,
+        &target_l[..n],
+        &target_r[..n],
+        UattLossConfig {
+            sample_rate_hz: base.sample_rate_hz,
+            warmup: config.warmup_frames,
+            is_stereo: false,
+            weights: uatt_weights,
+            ..UattLossConfig::default()
+        },
+    )?;
 
     let mut opt_slots = Vec::new();
     let mut param_bounds = Vec::new();
@@ -374,7 +457,7 @@ pub fn solve_point_stage_targets_adjoint(
         in_l: &in_l[..n],
         in_r: &in_r[..n],
         loss_eval: &loss_eval,
-        weights: config.loss_weights,
+        weights: uatt_weights,
     };
 
     if opt_slots.is_empty() {
@@ -414,7 +497,18 @@ pub fn solve_point_stage_targets_adjoint(
             cur[STAGE_TARGET_SLOTS - 1] = 0.0;
 
             let need_grad = gx_opt.is_some();
-            let ev = eval_stage_targets_loss_and_grad(&eval_ctx, &cur, z_stage, need_grad)?;
+            let ev = if let Some((ref ltas_l, ref ltas_r)) = ltas_pair {
+                eval_stage_targets_with_ltas_compat(
+                    &eval_ctx,
+                    &cur,
+                    z_stage,
+                    (ltas_l, ltas_r),
+                    w_ltas,
+                    need_grad,
+                )?
+            } else {
+                eval_stage_targets_loss_and_grad(&eval_ctx, &cur, z_stage, need_grad)?
+            };
             let (bar_loss, _) = eval_corner_barrier_loss_and_grad(
                 &cur,
                 bounds,
@@ -457,7 +551,7 @@ pub fn solve_point_stage_targets_adjoint(
         });
         let vm_ctx = VmObjectiveCtx {
             loss_eval: &loss_eval,
-            weights: config.loss_weights,
+            weights: uatt_weights,
             bounds,
             barrier_weight: config.barrier_weight,
             l2_reg,

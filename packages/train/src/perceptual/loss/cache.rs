@@ -1,0 +1,606 @@
+//! Target-side precomputed perceptual caches for [`super::UattLossEvaluator`].
+
+use crate::error::TrainError;
+use crate::losses::fft::PairedFftWorkspace;
+use crate::perceptual::env_ot::{TF_SINKHORN_CELLS, downsample_erblet_to_tf64x32};
+use crate::perceptual::erblet::{
+    ErbletStereoOutputs, ErbletWorkspace, MinPhaseErbletBank, N_ERB_BANDS, layouts::hz_to_erb,
+};
+use crate::perceptual::loss::bispectrum::BispectrumBandPlan;
+use crate::perceptual::rba::{N_ZONES, RBA_CELLS};
+use crate::perceptual::registers::{
+    N_REGISTERS, RegisterBank, RegisterWorkspace, compute_5view_skews,
+};
+use crate::perceptual::uatt::domains::narrowband_group_count;
+use crate::perceptual::uatt::repeatability::{ACTIVE_FLOOR_REL_SQ, DryGuide};
+
+/// Per-band precomputed target quantities for ERBlet perceptual losses.
+#[derive(Clone, Debug)]
+pub struct BandTargetCache {
+    /// Target frame power `0.5 * (|L|^2 + |R|^2)` `[0..m_phys]`.
+    pub pow_tgt: Vec<f64>,
+    /// Target frame log-power `ln(pow_tgt + band_floor)` `[0..m_phys]`.
+    pub log_pow_tgt: Vec<f64>,
+    /// Per-band thermal/noise floor scaled to band bandwidth.
+    pub band_floor: f64,
+    /// Per-band SNR attenuation weight `W_snr in [0, 1]`.
+    pub w_snr: f64,
+    /// Modulation spectrum plan shared across target and model.
+    pub mod_plan: BispectrumBandPlan,
+    /// Maximum modulation FFT bin (`<= 150 Hz`).
+    pub k_mod_max: usize,
+    /// Target modulation spectrum magnitudes `sqrt(|M[k]|^2 + eps)` `[0..k_mod_max]`.
+    pub mod_mag_tgt: Vec<f64>,
+    /// Target diagonal bispectrum `[0..mod_plan.k_lim]`.
+    pub bisp_tgt: Vec<f64>,
+    /// Target normalized IF phasor `(cos, sin, gate)` per frame `[0..m_phys]`.
+    pub if_phasor_tgt: Vec<(f64, f64, f64)>,
+    /// Target complex stereo cross-coherence `(cr_norm, ci_norm)`.
+    pub stereo_coh_tgt: (f64, f64),
+    /// Target per-frame ILD `ln((pl + floor) / (pr + floor))` `[0..m_phys]`.
+    pub ild_tgt: Vec<f64>,
+    /// Band mean energy for Spin-2D normalization.
+    pub mean_pow_tgt: f64,
+}
+
+/// Complete target cache precomputed once per target `(dry_guide, target_l, target_r)` clip.
+#[derive(Clone, Debug)]
+pub struct UattLossCache {
+    /// Physical un-warmed signal length (`sig_len`).
+    pub sig_len: usize,
+    /// Global target FFT bin power `0.5 * (|L|^2 + |R|^2)`.
+    pub glob_pow_tgt: Vec<f64>,
+    /// Global target Left real spectrum.
+    pub glob_spec_l_re: Vec<f64>,
+    /// Global target Left imag spectrum.
+    pub glob_spec_l_im: Vec<f64>,
+    /// Global target Right real spectrum.
+    pub glob_spec_r_re: Vec<f64>,
+    /// Global target Right imag spectrum.
+    pub glob_spec_r_im: Vec<f64>,
+    /// Global target coherence `[0..half]` (`coh_r > 0.15` mask gate for Domain 7).
+    pub glob_coh: Vec<f64>,
+    /// Domain 7 coherence-active bins inside `[20 Hz .. min(20 kHz, 0.49*fs)]`.
+    pub glob_inband_bins: Vec<usize>,
+    /// Macro-region index (`0`: `<250 Hz`, `1`: `250..2500 Hz`, `2`: `>=2500 Hz`) parallel to `glob_inband_bins`.
+    pub glob_inband_region: Vec<usize>,
+    /// Precomputed target power sum across each Domain 7 macro-region `[3]`.
+    pub glob_region_sig: [f64; 3],
+    /// Precomputed FFT bin count in each Domain 7 macro-region `[3]`.
+    pub glob_region_bins: [usize; 3],
+    /// Domain 8 subsonic (`< 20 Hz`) and ultrasonic (`> 20 kHz`) bin indices.
+    pub glob_oob_bins: Vec<usize>,
+    /// Domain 8 audible stopband `(bin, thr, norm)` entries (`Zwicker` masking guard for unexcited `20..20 kHz` bins).
+    pub glob_stopband_bins: Vec<(usize, f64, f64)>,
+    /// Per-bin Domain 8 normalization scale (`-30 dB` of total audible target power / `n_oob`).
+    pub glob_oob_scale: f64,
+    /// Global FFT bin noise power floor.
+    pub glob_bin_noise: f64,
+    /// Narrowband `~12 Hz` bucket assignments `[k_start..k_end)` for Domain 2a.
+    pub harm_groups: Vec<(usize, usize, f64, f64)>,
+    /// Precomputed target `5-View` `(skew_amp, skew_slope)` on active Mid waveform.
+    pub tgt_skew_amp: [f64; N_REGISTERS],
+    /// Precomputed target `5-View` slope skewness.
+    pub tgt_skew_slope: [f64; N_REGISTERS],
+    /// `5-View` global coherence gate `(1 - mean_coh^2).max(0.05)`.
+    pub skew_gate: f64,
+    /// Active sample mask `[0..sig_len]` (`1.0` on `Zone >= 1`, all `1.0` if no active zone).
+    pub active_mask: Vec<f64>,
+    /// Per-sample zone index `0..=3` `[0..sig_len]`.
+    pub sample_zone: Vec<usize>,
+    /// Target Zone-3 `logsumexp` soft-crest scalar.
+    pub zone3_crest_tgt: f64,
+    /// Whether any Zone-3 samples exist for crest evaluation.
+    pub has_zone3: bool,
+    /// Per-band caches `[36]`.
+    pub bands: Vec<BandTargetCache>,
+    /// Per-band frame zone index `[36][m_phys]`.
+    pub band_frame_zone: Vec<Vec<usize>>,
+    /// Per-band frame active mask (`1.0` if zone >= 1 or fallback) `[36][m_phys]`.
+    pub band_frame_mask: Vec<Vec<f64>>,
+    /// `36 x 4` cell target mean energy `[RBA_CELLS]`.
+    pub cell_target_e: [f64; RBA_CELLS],
+    /// `36 x 4` cell noise floor `[RBA_CELLS]`.
+    pub cell_noise_e: [f64; RBA_CELLS],
+    /// `36 x 4` cell frame counts `[RBA_CELLS]`.
+    pub cell_counts: [f64; RBA_CELLS],
+    /// Global target ERB band total energy `[36]` for 1D `SpecOT`.
+    pub erb_pow_tgt: [f64; N_ERB_BANDS],
+    /// Global target normalized `64 x 32` `TF-Sinkhorn` mass grid (`len = 2048`).
+    pub tf_tgt_grid: Vec<f64>,
+    /// Precomputed `OT(q, q)` self-transport scalar for debiased `TF-Sinkhorn`.
+    pub tf_ot_qq: Option<f64>,
+    /// Whether stereo metrics are enabled (`L != R` / dual-channel capture).
+    pub is_stereo: bool,
+    /// Total target global power floor `sig_len * floor`.
+    pub active_rms_sq: f64,
+    /// Whether an external measured noise floor was supplied (`external_noise_sq > 0.0`).
+    pub has_external_noise: bool,
+    /// Spin-2D cross-band lag flux target `F_tgt[(b * 3 + (lag - 1)) * max_m + m]`.
+    pub spin_flux_tgt: Vec<f64>,
+    /// Max `m_phys` across bands for indexing `spin_flux_tgt`.
+    pub max_m_phys: usize,
+}
+
+impl UattLossCache {
+    /// Builds [`UattLossCache`] for `(dry_guide, target_l, target_r)` matching `bank`.
+    pub fn build(
+        bank: &MinPhaseErbletBank,
+        reg_bank: &RegisterBank,
+        guide: &DryGuide,
+        target_l: &[f64],
+        target_r: &[f64],
+        external_noise_sq: f64,
+        is_stereo: bool,
+    ) -> Result<Self, TrainError> {
+        let sig_len = bank.sig_len;
+        let half = bank.n_fft / 2 + 1;
+        let mut ws = ErbletWorkspace::new(bank);
+        let mut out = ErbletStereoOutputs::new(bank);
+        bank.forward_stereo(target_l, target_r, &mut ws, &mut out)?;
+
+        let e_sum = target_l.iter().map(|&v| v * v).sum::<f64>()
+            + target_r.iter().map(|&v| v * v).sum::<f64>();
+        let active_rms_sq = (e_sum / ((2 * sig_len).max(1) as f64)).max(1.0e-18);
+        let base_floor = (active_rms_sq * ACTIVE_FLOOR_REL_SQ)
+            .max(external_noise_sq.max(0.0))
+            .max(1.0e-18);
+        let glob_bin_noise = base_floor * (bank.n_fft as f64);
+
+        let mut glob_pow_tgt = vec![0.0_f64; half];
+        for k in 0..half {
+            let pl = out.spec_l_re[k] * out.spec_l_re[k] + out.spec_l_im[k] * out.spec_l_im[k];
+            let pr = out.spec_r_re[k] * out.spec_r_re[k] + out.spec_r_im[k] * out.spec_r_im[k];
+            glob_pow_tgt[k] = 0.5 * (pl + pr);
+        }
+
+        // Compute spectral coherence proxy vs local complex smoothness & classify in-band vs OOB bins.
+        let mut glob_coh = vec![0.0_f64; half];
+        let mut glob_inband_bins = Vec::new();
+        let mut glob_inband_region = Vec::new();
+        let mut glob_region_sig = [0.0_f64; 3];
+        let mut glob_region_bins = [0_usize; 3];
+        let mut glob_oob_bins = Vec::new();
+        let df = bank.sample_rate_hz / (bank.n_fft as f64);
+        let f_hi = 20_000.0_f64.min(0.49 * bank.sample_rate_hz);
+
+        // Local 3-bin coherence on target spectrum.
+        for k in 1..(half - 1) {
+            let mut cross_re = 0.0_f64;
+            let mut cross_im = 0.0_f64;
+            let mut p_sum = 0.0_f64;
+            for kk in k.saturating_sub(1)..=(k + 1).min(half - 1) {
+                let lr = out.spec_l_re[kk];
+                let li = out.spec_l_im[kk];
+                let rr = out.spec_r_re[kk];
+                let ri = out.spec_r_im[kk];
+                cross_re += lr * lr - li * li + rr * rr - ri * ri;
+                cross_im += 2.0 * (lr * li + rr * ri);
+                p_sum += glob_pow_tgt[kk];
+            }
+            let norm = (cross_re * cross_re + cross_im * cross_im).sqrt();
+            let raw_c = if p_sum > glob_bin_noise {
+                (norm / (2.0 * p_sum + 1.0e-18)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            // Always allow coherent tonal bins with clear energy above noise floor.
+            let coh = if glob_pow_tgt[k] > 4.0 * glob_bin_noise {
+                raw_c.max(0.5)
+            } else {
+                0.0
+            };
+            glob_coh[k] = coh;
+
+            let f = (k as f64) * df;
+            if f < 20.0 || f > f_hi {
+                glob_oob_bins.push(k);
+            } else if coh > 0.15 {
+                let r = if f < 250.0 {
+                    0
+                } else if f < 2_500.0 {
+                    1
+                } else {
+                    2
+                };
+                glob_inband_bins.push(k);
+                glob_inband_region.push(r);
+                glob_region_sig[r] += glob_pow_tgt[k];
+                glob_region_bins[r] += 1;
+            }
+        }
+
+        // Harmonic 12 Hz groups (`> -30 dB` relative to peak group power per Domain 2a spec).
+        let n_grp = narrowband_group_count(bank.sample_rate_hz).max(1);
+        let mut raw_groups = Vec::with_capacity(n_grp);
+        let step_hz = (f_hi - 20.0).max(12.0) / (n_grp as f64);
+        let mut peak_pt_g = 0.0_f64;
+        for g in 0..n_grp {
+            let f0 = 20.0 + (g as f64) * step_hz;
+            let f1 = 20.0 + ((g + 1) as f64) * step_hz;
+            let k0 = ((f0 / df).ceil() as usize).clamp(1, half - 1);
+            let k1 = ((f1 / df).ceil() as usize).clamp(k0, half);
+            if k0 < k1 {
+                let pt_g: f64 = glob_pow_tgt[k0..k1].iter().sum();
+                let ng = glob_bin_noise * ((k1 - k0) as f64);
+                let w_s = if pt_g > ng {
+                    (pt_g - ng) / (pt_g + 1.0e-18)
+                } else {
+                    0.0
+                };
+                if w_s > 0.05 {
+                    peak_pt_g = peak_pt_g.max(pt_g);
+                    raw_groups.push((k0, k1, pt_g, w_s));
+                }
+            }
+        }
+        let mut harm_groups: Vec<(usize, usize, f64, f64)> = raw_groups
+            .iter()
+            .copied()
+            .filter(|&(_, _, pt_g, _)| pt_g >= 1.0e-3 * peak_pt_g)
+            .collect();
+        if harm_groups.is_empty() {
+            harm_groups = raw_groups;
+        }
+
+        // Active mask & sample zones.
+        let mut raw_mask = guide.active_sample_mask(sig_len);
+        let act_sum: f64 = raw_mask.iter().sum();
+        if act_sum < 4.0 {
+            raw_mask.fill(1.0);
+        }
+        let sample_zone: Vec<usize> = (0..sig_len).map(|i| guide.at_sample(i).1).collect();
+        let z3_vals: Vec<f64> = (0..sig_len)
+            .filter(|&i| sample_zone[i] == 3)
+            .map(|i| 0.5 * (target_l[i] * target_l[i] + target_r[i] * target_r[i]))
+            .collect();
+        let has_zone3 = z3_vals.len() >= 8;
+        let zone3_crest_tgt = if has_zone3 {
+            soft_crest_from_pows(&z3_vals)
+        } else {
+            0.0
+        };
+
+        // 5-View target skews on Mid waveform.
+        let mut mid_tgt = vec![0.0_f64; sig_len];
+        let mut mid_re = vec![0.0_f64; half];
+        let mut mid_im = vec![0.0_f64; half];
+        for i in 0..sig_len {
+            mid_tgt[i] = 0.5 * (target_l[i] + target_r[i]);
+        }
+        for k in 0..half {
+            mid_re[k] = 0.5 * (out.spec_l_re[k] + out.spec_r_re[k]);
+            mid_im[k] = 0.5 * (out.spec_l_im[k] + out.spec_r_im[k]);
+        }
+        let mut reg_ws = RegisterWorkspace::new(reg_bank);
+        let (tgt_skew_amp, tgt_skew_slope) = compute_5view_skews(
+            reg_bank,
+            &bank.plan_global,
+            &mid_tgt,
+            &mid_re,
+            &mid_im,
+            &raw_mask,
+            &mut reg_ws,
+        )?;
+        let mean_coh = if glob_inband_bins.is_empty() {
+            0.0
+        } else {
+            glob_inband_bins.iter().map(|&k| glob_coh[k]).sum::<f64>()
+                / (glob_inband_bins.len() as f64)
+        };
+        let skew_gate = (1.0 - 0.5 * mean_coh * mean_coh).clamp(0.1, 1.0);
+
+        // Per-band caches + 36x4 cells.
+        let mut bands = Vec::with_capacity(bank.bands.len());
+        let mut band_frame_zone = Vec::with_capacity(bank.bands.len());
+        let mut band_frame_mask = Vec::with_capacity(bank.bands.len());
+        let mut cell_target_e = [0.0_f64; RBA_CELLS];
+        let mut cell_noise_e = [0.0_f64; RBA_CELLS];
+        let mut cell_counts = [0.0_f64; RBA_CELLS];
+        let mut erb_pow_tgt = [0.0_f64; N_ERB_BANDS];
+        let mut max_m_phys = 0_usize;
+
+        for (b_idx, b) in bank.bands.iter().enumerate() {
+            let mp = b.m_phys;
+            max_m_phys = max_m_phys.max(mp);
+            let samp_per_fr = (bank.n_fft as f64) / (b.m_time as f64);
+            let band_floor = base_floor * samp_per_fr;
+
+            let (tlr, tli) = (&out.bands_l_re[b_idx], &out.bands_l_im[b_idx]);
+            let (trr, tri) = (&out.bands_r_re[b_idx], &out.bands_r_im[b_idx]);
+
+            let mut pow_tgt = vec![0.0_f64; mp];
+            let mut log_pow_tgt = vec![0.0_f64; mp];
+            let mut ild_tgt = vec![0.0_f64; mp];
+            let mut if_phasor_tgt = vec![(1.0_f64, 0.0_f64, 0.0_f64); mp];
+            let mut f_zone = vec![0_usize; mp];
+            let mut f_mask = vec![0.0_f64; mp];
+
+            let mut e_band = 0.0_f64;
+            let (mut cr_s, mut ci_s, mut pl_s, mut pr_s) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+
+            for m in 0..mp {
+                let samp = (((m as f64) + 0.5) * samp_per_fr) as usize;
+                let z = guide.at_sample(samp.min(sig_len - 1)).1;
+                f_zone[m] = z;
+                f_mask[m] = if z >= 1 { 1.0 } else { 0.0 };
+
+                let ptl = tlr[m] * tlr[m] + tli[m] * tli[m];
+                let ptr = trr[m] * trr[m] + tri[m] * tri[m];
+                let pt = 0.5 * (ptl + ptr);
+                pow_tgt[m] = pt;
+                log_pow_tgt[m] = (pt + band_floor).ln();
+                ild_tgt[m] = ((ptl + band_floor) / (ptr + band_floor)).ln();
+                e_band += pt;
+
+                let cell = b_idx * N_ZONES + z;
+                cell_target_e[cell] += pt;
+                cell_noise_e[cell] += band_floor;
+                cell_counts[cell] += 1.0;
+
+                cr_s += tlr[m] * trr[m] + tli[m] * tri[m];
+                ci_s += tli[m] * trr[m] - tlr[m] * tri[m];
+                pl_s += ptl;
+                pr_s += ptr;
+
+                if m > 0 {
+                    let dr = tlr[m] * tlr[m - 1]
+                        + tli[m] * tli[m - 1]
+                        + trr[m] * trr[m - 1]
+                        + tri[m] * tri[m - 1];
+                    let di = tli[m] * tlr[m - 1] - tlr[m] * tli[m - 1] + tri[m] * trr[m - 1]
+                        - trr[m] * tri[m - 1];
+                    let norm = (dr * dr + di * di + band_floor * band_floor).sqrt();
+                    let p_pair = 0.5 * (pt + pow_tgt[m - 1]);
+                    let gate = p_pair / (p_pair + band_floor);
+                    if_phasor_tgt[m] = (dr / norm, di / norm, gate);
+                }
+            }
+            if f_mask.iter().sum::<f64>() < 4.0 {
+                f_mask.fill(1.0);
+            }
+            for m in 0..mp {
+                f_mask[m] *= pow_tgt[m] / (pow_tgt[m] + 100.0 * band_floor);
+            }
+            for z in 0..N_ZONES {
+                let c = b_idx * N_ZONES + z;
+                if cell_counts[c] > 0.0 {
+                    cell_target_e[c] /= cell_counts[c];
+                    cell_noise_e[c] /= cell_counts[c];
+                }
+            }
+            erb_pow_tgt[b_idx] = e_band;
+
+            let band_n = band_floor * (mp as f64);
+            let w_snr = if e_band > band_n {
+                ((e_band - band_n) / (e_band + 1.0e-18)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+
+            let mod_plan = BispectrumBandPlan::new(mp, b.fs_band_hz, 25.0)?;
+            let mut mod_ws = PairedFftWorkspace::new(mod_plan.n_fft);
+            let mod_half = mod_plan.n_fft / 2 + 1;
+            let mut m_re = vec![0.0_f64; mod_half];
+            let mut m_im = vec![0.0_f64; mod_half];
+            let mod_env_floor =
+                band_floor.max(1.0e-4 * ((e_band / (mp.max(1) as f64)) + band_floor));
+            let env_db: Vec<f64> = pow_tgt
+                .iter()
+                .map(|&p| 10.0 * (p + mod_env_floor).log10())
+                .collect();
+            let mod_wsum =
+                mod_plan.forward_spectrum(&env_db, &f_mask, &mut mod_ws, &mut m_re, &mut m_im);
+            let mod_norm = (2.0 / mod_wsum.max(1.0e-12)).sqrt();
+
+            let df_m = b.fs_band_hz.max(1.0) / (mod_plan.n_fft as f64);
+            let k_mod_max = ((150.0 / df_m).floor() as usize).clamp(1, mod_half - 1);
+            let mut mod_mag_tgt = Vec::with_capacity(k_mod_max);
+            for k in 1..=k_mod_max {
+                mod_mag_tgt
+                    .push(mod_norm * (m_re[k] * m_re[k] + m_im[k] * m_im[k] + 1.0e-6).sqrt());
+            }
+            let mut bisp_tgt = vec![0.0_f64; mod_plan.k_lim];
+            if mod_plan.k_lim > 0 {
+                mod_plan.diagonal_bispectrum(&m_re, &m_im, &mut bisp_tgt);
+            }
+
+            let denom_coh = ((pl_s + band_floor) * (pr_s + band_floor)).sqrt();
+            let stereo_coh_tgt = (cr_s / denom_coh, ci_s / denom_coh);
+
+            bands.push(BandTargetCache {
+                pow_tgt,
+                log_pow_tgt,
+                band_floor,
+                w_snr,
+                mod_plan,
+                k_mod_max,
+                mod_mag_tgt,
+                bisp_tgt,
+                if_phasor_tgt,
+                stereo_coh_tgt,
+                ild_tgt,
+                mean_pow_tgt: (e_band / (mp.max(1) as f64)) + band_floor,
+            });
+            band_frame_zone.push(f_zone);
+            band_frame_mask.push(f_mask);
+        }
+
+        let glob_peak_band = erb_pow_tgt
+            .iter()
+            .copied()
+            .fold(0.0_f64, f64::max)
+            .max(1.0e-18);
+        for (b_idx, bc) in bands.iter_mut().enumerate() {
+            let e_b = erb_pow_tgt[b_idx];
+            bc.w_snr *= e_b / (e_b + 1.0e-4 * glob_peak_band);
+        }
+
+        // Precompute target Spin-2D cross-band antisymmetric lag flux for b in 0..nb-1, lag in 1..=3.
+        let nb = bands.len();
+        let spin_floor =
+            1.0e-3 * (bands.iter().map(|b| b.mean_pow_tgt).sum::<f64>() / (nb.max(1) as f64));
+        let mut spin_flux_tgt = vec![0.0_f64; nb.saturating_sub(1) * 3 * max_m_phys];
+        for b_idx in 0..nb.saturating_sub(1) {
+            let mp = bands[b_idx]
+                .pow_tgt
+                .len()
+                .min(bands[b_idx + 1].pow_tgt.len());
+            let inv_a = 1.0 / (bands[b_idx].mean_pow_tgt + spin_floor);
+            let inv_b = 1.0 / (bands[b_idx + 1].mean_pow_tgt + spin_floor);
+            for lag in 1..=3 {
+                if mp <= lag {
+                    continue;
+                }
+                for m in lag..mp {
+                    let fa = bands[b_idx].pow_tgt[m] * inv_a;
+                    let fa_prev = bands[b_idx].pow_tgt[m - lag] * inv_a;
+                    let fb = bands[b_idx + 1].pow_tgt[m] * inv_b;
+                    let fb_prev = bands[b_idx + 1].pow_tgt[m - lag] * inv_b;
+                    let idx = (b_idx * 3 + (lag - 1)) * max_m_phys + m;
+                    spin_flux_tgt[idx] = fa * fb_prev - fa_prev * fb;
+                }
+            }
+        }
+
+        let mut tf_tgt_grid = vec![0.0_f64; TF_SINKHORN_CELLS];
+        if bands.len() == N_ERB_BANDS {
+            let refs: Vec<&[f64]> = bands.iter().map(|b| b.pow_tgt.as_slice()).collect();
+            let mp_vec: Vec<usize> = bank.bands.iter().map(|b| b.m_phys).collect();
+            downsample_erblet_to_tf64x32(&refs, &mp_vec, &mut tf_tgt_grid)?;
+        }
+
+        let n_oob_f = glob_oob_bins.len().max(1) as f64;
+        let aud_tot_sig: f64 = glob_region_sig.iter().sum();
+        let glob_oob_scale = (1.0e-3 * aud_tot_sig / n_oob_f)
+            .max(glob_bin_noise)
+            .max(1.0e-18);
+
+        // Domain 8 audible stopband Zwicker masking guard for unexcited `20 Hz..f_hi` bins.
+        let mut erb_p_fft = [0.0_f64; N_ERB_BANDS];
+        for (b_idx, dst) in erb_p_fft.iter_mut().enumerate().take(nb) {
+            *dst = erb_pow_tgt[b_idx] * (bank.n_fft as f64) * 0.5;
+        }
+        let mut aud_peak = 0.0_f64;
+        let mut stop_candidates = Vec::new();
+        for k in 1..(half - 1) {
+            let f = (k as f64) * df;
+            if f >= 20.0 && f <= f_hi {
+                let pt = glob_pow_tgt[k];
+                if pt > aud_peak {
+                    aud_peak = pt;
+                }
+                if glob_coh[k] <= 0.15 {
+                    stop_candidates.push((k, f, pt));
+                }
+            }
+        }
+        let abs_mask_floor = (aud_peak * 3.162_277_660_168_379_e-8).max(glob_bin_noise);
+        let stop_cnt = stop_candidates.len().max(1) as f64;
+        let stop_scale = (1.0e-4 * aud_tot_sig / stop_cnt)
+            .max(glob_bin_noise)
+            .max(1.0e-18);
+        let ext_noise_bin = if external_noise_sq > 0.0 {
+            glob_bin_noise
+        } else {
+            0.0
+        };
+        let mut glob_stopband_bins = Vec::with_capacity(stop_candidates.len());
+        for (k, f, pt) in stop_candidates {
+            let eg = hz_to_erb(f);
+            let mut mask_p = abs_mask_floor;
+            let bw_erb = 24.7 * (0.00437 * f + 1.0);
+            let bin_frac = (df / bw_erb).min(1.0);
+            for b_idx in 0..nb {
+                let dz = eg - bank.bands[b_idx].erb_center;
+                let spread_db = if dz >= 0.0 { -10.0 * dz } else { 27.0 * dz };
+                if spread_db > -65.0 {
+                    mask_p +=
+                        erb_p_fft[b_idx] * bin_frac * 10.0_f64.powf((spread_db - 18.0) / 10.0);
+                }
+            }
+            let thr = (pt + mask_p + ext_noise_bin)
+                .max(glob_bin_noise)
+                .max(1.0e-18);
+            let norm = (thr + stop_scale).max(1.0e-18);
+            glob_stopband_bins.push((k, thr, norm));
+        }
+
+        Ok(Self {
+            sig_len,
+            glob_pow_tgt,
+            glob_spec_l_re: out.spec_l_re,
+            glob_spec_l_im: out.spec_l_im,
+            glob_spec_r_re: out.spec_r_re,
+            glob_spec_r_im: out.spec_r_im,
+            glob_coh,
+            glob_inband_bins,
+            glob_inband_region,
+            glob_region_sig,
+            glob_region_bins,
+            glob_oob_bins,
+            glob_stopband_bins,
+            glob_oob_scale,
+            glob_bin_noise,
+            harm_groups,
+            tgt_skew_amp,
+            tgt_skew_slope,
+            skew_gate,
+            active_mask: raw_mask,
+            sample_zone,
+            zone3_crest_tgt,
+            has_zone3,
+            bands,
+            band_frame_zone,
+            band_frame_mask,
+            cell_target_e,
+            cell_noise_e,
+            cell_counts,
+            erb_pow_tgt,
+            tf_tgt_grid,
+            tf_ot_qq: None,
+            is_stereo,
+            active_rms_sq,
+            has_external_noise: external_noise_sq > 0.0,
+            spin_flux_tgt,
+            max_m_phys,
+        })
+    }
+
+    /// Computes thermal-hiss excess threshold for a normalized noise fraction.
+    #[inline]
+    #[must_use]
+    pub fn cell_excess_tol(&self, noise_val: f64) -> f64 {
+        if !self.has_external_noise || !noise_val.is_finite() || noise_val <= 1.0e-3 {
+            0.0
+        } else {
+            noise_val
+        }
+    }
+}
+
+/// Computes $C^\infty$ `logsumexp` soft peak-to-mean crest ratio in natural log power.
+#[must_use]
+pub fn soft_crest_from_pows(pows: &[f64]) -> f64 {
+    if pows.is_empty() {
+        return 0.0;
+    }
+    let eps = 1.0e-12_f64;
+    let alpha = 4.0_f64;
+    let mut mx = f64::NEG_INFINITY;
+    let mut mean_p = 0.0_f64;
+    for &p in pows {
+        let lp = (p + eps).ln();
+        if lp > mx {
+            mx = lp;
+        }
+        mean_p += p;
+    }
+    mean_p = (mean_p / (pows.len() as f64)) + eps;
+    let sum_exp: f64 = pows
+        .iter()
+        .map(|&p| (alpha * ((p + eps).ln() - mx)).exp())
+        .sum();
+    let soft_max_ln = mx + (sum_exp / (pows.len() as f64)).ln() / alpha;
+    soft_max_ln - mean_p.ln()
+}

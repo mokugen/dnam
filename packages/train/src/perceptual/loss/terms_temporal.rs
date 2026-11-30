@@ -1,0 +1,568 @@
+//! Differentiable UATT perceptual terms (6..=9):
+//! 6. `mod_am` (Domain 4 `0.75..150 Hz` ERBlet modulation FFT) + Domain 4c Diagonal Bispectrum
+//! 7. `fm_spin` (Domain 5 ERBlet IF phasor + `Spin ±` antisymmetric cross-band lag flux)
+//! 8. `stereo` (Domain 6 complex cross-coherence `IC/IPD` + active-frame `ILD`)
+//! 9. `env_ot` (`#3 EnvOT` 36-band temporal W1 + ERB 1D `SpecOT` + optional `64x32 TF-Sinkhorn`)
+
+use crate::error::TrainError;
+use crate::losses::fft::{PairedFftWorkspace, paired_real_backward_unwindowed};
+use crate::losses::noise_floor::smooth_excess_sq;
+use crate::perceptual::env_ot::{
+    TF_SINKHORN_CELLS, TfSinkhornPlan, downsample_erblet_to_tf64x32, env_ot_band_loss_and_vjp,
+    pullback_tf64x32_to_erblet,
+};
+use crate::perceptual::erblet::{
+    ErbletStereoGrads, ErbletStereoOutputs, MinPhaseErbletBank, N_ERB_BANDS,
+};
+use crate::perceptual::loss::bispectrum::eval_band_bispectrum_loss_and_vjp;
+use crate::perceptual::loss::cache::UattLossCache;
+
+/// Evaluates Domain 4a/b `0.75..150 Hz` ERBlet modulation FFT loss and Domain 4c Diagonal
+/// Bispectrum loss with exact VJP into `grads.bands_{l,r}`. Returns `(l_mod_am, l_bispectrum)`.
+pub fn eval_mod_am_and_bisp_vjp(
+    bank: &MinPhaseErbletBank,
+    cache: &UattLossCache,
+    out: &ErbletStereoOutputs,
+    w_mod_am: f64,
+    w_bispectrum: f64,
+    mut grads_opt: Option<&mut ErbletStereoGrads>,
+) -> Result<(f64, f64), TrainError> {
+    if w_mod_am == 0.0 && w_bispectrum == 0.0 {
+        return Ok((0.0, 0.0));
+    }
+    let nb = bank.bands.len();
+    let w_sum: f64 = cache.bands.iter().map(|b| b.w_snr).sum();
+    let inv_w = if w_sum > 1.0e-12 { 1.0 / w_sum } else { 0.0 };
+    if inv_w <= 0.0 {
+        return Ok((0.0, 0.0));
+    }
+
+    let mut tot_mod = 0.0_f64;
+    let mut tot_bisp = 0.0_f64;
+
+    for b_idx in 0..nb {
+        let bc = &cache.bands[b_idx];
+        if bc.w_snr <= 0.0 {
+            continue;
+        }
+        let mp = bank.bands[b_idx].m_phys;
+        if mp < 4 {
+            continue;
+        }
+        let (mlr, mli) = (&out.bands_l_re[b_idx], &out.bands_l_im[b_idx]);
+        let (mrr, mri) = (&out.bands_r_re[b_idx], &out.bands_r_im[b_idx]);
+        let mask = &cache.band_frame_mask[b_idx];
+
+        if w_mod_am != 0.0 {
+            let bp = &bc.mod_plan;
+            let mod_env_floor = bc.band_floor.max(1.0e-4 * bc.mean_pow_tgt);
+            let mut pow_s = vec![0.0_f64; mp];
+            let mut env_db = vec![0.0_f64; mp];
+            for m in 0..mp {
+                let pm =
+                    0.5 * (mlr[m] * mlr[m] + mli[m] * mli[m] + mrr[m] * mrr[m] + mri[m] * mri[m]);
+                pow_s[m] = pm + mod_env_floor;
+                env_db[m] = 10.0 * pow_s[m].log10();
+            }
+
+            let mut mod_ws = PairedFftWorkspace::new(bp.n_fft);
+            let half = bp.n_fft / 2 + 1;
+            let mut spec_re = vec![0.0_f64; half];
+            let mut spec_im = vec![0.0_f64; half];
+            let wsum = bp.forward_spectrum(&env_db, mask, &mut mod_ws, &mut spec_re, &mut spec_im);
+            let mod_norm = (2.0 / wsum.max(1.0e-12)).sqrt();
+
+            let inv_k = 1.0 / (bc.k_mod_max.max(1) as f64);
+            let coeff = w_mod_am * inv_w * bc.w_snr * inv_k;
+            let mut g_re = vec![0.0_f64; half];
+            let mut g_im = vec![0.0_f64; half];
+            let need_grad = grads_opt.is_some();
+
+            for (pos, &tgt_mag) in bc.mod_mag_tgt.iter().enumerate() {
+                let k = pos + 1;
+                let (re, im) = (spec_re[k], spec_im[k]);
+                let raw_mag = (re * re + im * im + 1.0e-6).sqrt();
+                let mag = mod_norm * raw_mag;
+                let diff = mag - tgt_mag;
+                let tol = cache.cell_excess_tol(bc.band_floor / (bc.mean_pow_tgt + 1.0e-18));
+                let (ex, dex) = smooth_excess_sq(diff * diff, tol);
+                tot_mod += coeff * ex;
+                if need_grad {
+                    let g_mag = coeff * mod_norm * 2.0 * diff * dex / raw_mag;
+                    g_re[k] += g_mag * re;
+                    g_im[k] += g_mag * im;
+                }
+            }
+
+            if let Some(grads) = grads_opt.as_deref_mut() {
+                let mut g_xw = vec![0.0_f64; mp];
+                paired_real_backward_unwindowed(
+                    &bp.plan,
+                    (&g_re, &g_im),
+                    None,
+                    &mut mod_ws,
+                    &mut g_xw,
+                    None,
+                );
+                let mut dmean = 0.0_f64;
+                let mut wm = vec![0.0_f64; mp];
+                for i in 0..mp {
+                    let wmi = bp.window[i] * mask[i];
+                    wm[i] = wmi;
+                    dmean -= g_xw[i] * wmi;
+                }
+                let scale_log = 10.0 / core::f64::consts::LN_10;
+                for i in 0..mp {
+                    let g_env = wm[i] * (g_xw[i] + dmean / wsum);
+                    let g_pm = g_env * scale_log / pow_s[i];
+                    grads.bands_l_re[b_idx][i] += g_pm * mlr[i];
+                    grads.bands_l_im[b_idx][i] += g_pm * mli[i];
+                    grads.bands_r_re[b_idx][i] += g_pm * mrr[i];
+                    grads.bands_r_im[b_idx][i] += g_pm * mri[i];
+                }
+            }
+        }
+
+        if w_bispectrum != 0.0 && bc.mod_plan.k_lim > 0 {
+            let b_w = w_bispectrum * inv_w * bc.w_snr;
+            let grad_b = grads_opt.as_deref_mut().map(|g| {
+                (
+                    g.bands_l_re[b_idx].as_mut_slice(),
+                    g.bands_l_im[b_idx].as_mut_slice(),
+                    g.bands_r_re[b_idx].as_mut_slice(),
+                    g.bands_r_im[b_idx].as_mut_slice(),
+                )
+            });
+            tot_bisp += eval_band_bispectrum_loss_and_vjp(
+                &bc.mod_plan,
+                (mlr, mli, mrr, mri),
+                mask,
+                &bc.bisp_tgt,
+                bc.band_floor,
+                b_w,
+                grad_b,
+            )?;
+        }
+    }
+
+    Ok((tot_mod, tot_bisp))
+}
+
+/// Evaluates Domain 5 ERBlet normalized IF phasor + `Spin ±` antisymmetric cross-band lag flux
+/// with exact VJP into `grads.bands_{l,r}`.
+#[must_use]
+pub fn eval_fm_spin_vjp(
+    bank: &MinPhaseErbletBank,
+    cache: &UattLossCache,
+    out: &ErbletStereoOutputs,
+    weight: f64,
+    mut grads_opt: Option<&mut ErbletStereoGrads>,
+) -> f64 {
+    if weight == 0.0 {
+        return 0.0;
+    }
+    let nb = bank.bands.len();
+    let w_sum: f64 = cache.bands.iter().map(|b| b.w_snr).sum();
+    let inv_w = if w_sum > 1.0e-12 { 1.0 / w_sum } else { 0.0 };
+    if inv_w <= 0.0 {
+        return 0.0;
+    }
+
+    let mut tot = 0.0_f64;
+    let w_if = 0.6 * weight;
+    let w_spin = 0.4 * weight;
+
+    for b_idx in 0..nb {
+        let bc = &cache.bands[b_idx];
+        if bc.w_snr <= 0.0 {
+            continue;
+        }
+        let mp = bank.bands[b_idx].m_phys;
+        if mp < 2 {
+            continue;
+        }
+        let coeff = w_if * inv_w * bc.w_snr / ((mp - 1) as f64);
+        let (mlr, mli) = (&out.bands_l_re[b_idx], &out.bands_l_im[b_idx]);
+        let (mrr, mri) = (&out.bands_r_re[b_idx], &out.bands_r_im[b_idx]);
+        let eps2 = bc.band_floor * bc.band_floor;
+
+        for m in 1..mp {
+            let (tr, ti, gate) = bc.if_phasor_tgt[m];
+            if gate <= 0.0 {
+                continue;
+            }
+            let cr = mlr[m] * mlr[m - 1]
+                + mli[m] * mli[m - 1]
+                + mrr[m] * mrr[m - 1]
+                + mri[m] * mri[m - 1];
+            let ci = mli[m] * mlr[m - 1] - mlr[m] * mli[m - 1] + mri[m] * mrr[m - 1]
+                - mrr[m] * mri[m - 1];
+            let norm_sq = cr * cr + ci * ci + eps2;
+            let norm = norm_sq.sqrt();
+            let ur = cr / norm;
+            let ui = ci / norm;
+            let dur = ur - tr;
+            let dui = ui - ti;
+            let d_sq = dur * dur + dui * dui;
+            let (ex, dex) = smooth_excess_sq(d_sq, 0.0);
+            let c_m = coeff * gate;
+            tot += c_m * ex;
+
+            if let Some(g) = grads_opt.as_deref_mut() {
+                let g_ur = c_m * dex * 2.0 * dur;
+                let g_ui = c_m * dex * 2.0 * dui;
+                let inv_norm3 = 1.0 / (norm_sq * norm);
+                let g_cr = (g_ur * (ci * ci + eps2) - g_ui * cr * ci) * inv_norm3;
+                let g_ci = (g_ui * (cr * cr + eps2) - g_ur * cr * ci) * inv_norm3;
+
+                g.bands_l_re[b_idx][m] += g_cr * mlr[m - 1] - g_ci * mli[m - 1];
+                g.bands_l_im[b_idx][m] += g_cr * mli[m - 1] + g_ci * mlr[m - 1];
+                g.bands_l_re[b_idx][m - 1] += g_cr * mlr[m] + g_ci * mli[m];
+                g.bands_l_im[b_idx][m - 1] += g_cr * mli[m] - g_ci * mlr[m];
+
+                g.bands_r_re[b_idx][m] += g_cr * mrr[m - 1] - g_ci * mri[m - 1];
+                g.bands_r_im[b_idx][m] += g_cr * mri[m - 1] + g_ci * mrr[m - 1];
+                g.bands_r_re[b_idx][m - 1] += g_cr * mrr[m] + g_ci * mri[m];
+                g.bands_r_im[b_idx][m - 1] += g_cr * mri[m] - g_ci * mrr[m];
+            }
+        }
+    }
+
+    if nb >= 2 && cache.max_m_phys >= 2 {
+        let pairs = (nb - 1) as f64;
+        let spin_floor =
+            1.0e-3 * (cache.bands.iter().map(|b| b.mean_pow_tgt).sum::<f64>() / (nb.max(1) as f64));
+        let need_grad = grads_opt.is_some();
+        let mut mean_m = vec![0.0_f64; nb];
+        let mut norm_f: Vec<Vec<f64>> = vec![Vec::new(); nb];
+        let mut g_norm: Vec<Vec<f64>> = if need_grad {
+            vec![Vec::new(); nb]
+        } else {
+            Vec::new()
+        };
+        for b_idx in 0..nb {
+            let mp = bank.bands[b_idx].m_phys;
+            let mut sum_p = 0.0_f64;
+            let mut ps = Vec::with_capacity(mp);
+            for m in 0..mp {
+                let p = band_frame_pow(out, b_idx, m);
+                sum_p += p;
+                ps.push(p);
+            }
+            let den = (sum_p / (mp.max(1) as f64)) + cache.bands[b_idx].band_floor + spin_floor;
+            let inv = 1.0 / den.max(1.0e-18);
+            mean_m[b_idx] = inv;
+            for p in &mut ps {
+                *p *= inv;
+            }
+            norm_f[b_idx] = ps;
+            if need_grad {
+                g_norm[b_idx] = vec![0.0_f64; mp];
+            }
+        }
+        for b_idx in 0..(nb - 1) {
+            let wa = cache.bands[b_idx].w_snr;
+            let wb = cache.bands[b_idx + 1].w_snr;
+            let w_ab = (wa * wb).sqrt();
+            if w_ab <= 0.05 {
+                continue;
+            }
+            let mp = bank.bands[b_idx].m_phys.min(bank.bands[b_idx + 1].m_phys);
+            for lag in 1..=3 {
+                if mp <= lag {
+                    continue;
+                }
+                let coeff = (w_spin * w_ab) / (pairs * 3.0 * ((mp - lag) as f64));
+                for m in lag..mp {
+                    let fa = norm_f[b_idx][m];
+                    let fa_prev = norm_f[b_idx][m - lag];
+                    let fb = norm_f[b_idx + 1][m];
+                    let fb_prev = norm_f[b_idx + 1][m - lag];
+                    let flux = fa * fb_prev - fa_prev * fb;
+                    let idx = (b_idx * 3 + (lag - 1)) * cache.max_m_phys + m;
+                    let diff = flux - cache.spin_flux_tgt[idx];
+                    let (ex, dex) = smooth_excess_sq(diff * diff, 0.0);
+                    tot += coeff * ex;
+                    if need_grad {
+                        let g_f = coeff * 2.0 * diff * dex;
+                        g_norm[b_idx][m] += g_f * fb_prev;
+                        g_norm[b_idx][m - lag] -= g_f * fb;
+                        g_norm[b_idx + 1][m - lag] += g_f * fa;
+                        g_norm[b_idx + 1][m] -= g_f * fa_prev;
+                    }
+                }
+            }
+        }
+        if let Some(g) = grads_opt {
+            for b_idx in 0..nb {
+                let mp = bank.bands[b_idx].m_phys;
+                if mp == 0 {
+                    continue;
+                }
+                let inv = mean_m[b_idx];
+                let mut dot = 0.0_f64;
+                for m in 0..mp {
+                    dot += g_norm[b_idx][m] * norm_f[b_idx][m];
+                }
+                let mean_dot = dot / (mp as f64);
+                for m in 0..mp {
+                    let g_p = inv * (g_norm[b_idx][m] - mean_dot);
+                    if g_p != 0.0 {
+                        accum_pow_grad(out, g, b_idx, m, g_p);
+                    }
+                }
+            }
+        }
+    }
+
+    tot
+}
+
+/// Evaluates Domain 6 signed complex stereo cross-coherence `IC/IPD` + active `ILD` with exact VJP.
+#[must_use]
+pub fn eval_stereo_vjp(
+    bank: &MinPhaseErbletBank,
+    cache: &UattLossCache,
+    out: &ErbletStereoOutputs,
+    weight: f64,
+    mut grads_opt: Option<&mut ErbletStereoGrads>,
+) -> f64 {
+    if !cache.is_stereo || weight == 0.0 {
+        return 0.0;
+    }
+    let nb = bank.bands.len();
+    let w_sum: f64 = cache.bands.iter().map(|b| b.w_snr).sum();
+    let inv_w = if w_sum > 1.0e-12 { 1.0 / w_sum } else { 0.0 };
+    if inv_w <= 0.0 {
+        return 0.0;
+    }
+
+    let mut tot = 0.0_f64;
+    let w_coh = 0.6 * weight;
+    let w_ild = 0.4 * weight;
+
+    for b_idx in 0..nb {
+        let bc = &cache.bands[b_idx];
+        if bc.w_snr <= 0.0 {
+            continue;
+        }
+        let mp = bank.bands[b_idx].m_phys;
+        let (mlr, mli) = (&out.bands_l_re[b_idx], &out.bands_l_im[b_idx]);
+        let (mrr, mri) = (&out.bands_r_re[b_idx], &out.bands_r_im[b_idx]);
+
+        let (mut cr_s, mut ci_s, mut pl_s, mut pr_s) =
+            (0.0_f64, 0.0_f64, bc.band_floor, bc.band_floor);
+        let inv_mp = 1.0 / (mp.max(1) as f64);
+        let coeff_ild = w_ild * inv_w * bc.w_snr * inv_mp;
+
+        for m in 0..mp {
+            let pml = mlr[m] * mlr[m] + mli[m] * mli[m];
+            let pmr = mrr[m] * mrr[m] + mri[m] * mri[m];
+            cr_s += mlr[m] * mrr[m] + mli[m] * mri[m];
+            ci_s += mli[m] * mrr[m] - mlr[m] * mri[m];
+            pl_s += pml;
+            pr_s += pmr;
+
+            let frame_w = bc.pow_tgt[m] / (bc.pow_tgt[m] + 100.0 * bc.band_floor);
+            if frame_w > 1.0e-3 {
+                let ild_m = ((pml + bc.band_floor) / (pmr + bc.band_floor)).ln();
+                let diff = ild_m - bc.ild_tgt[m];
+                let (ex, dex) = smooth_excess_sq(diff * diff, 0.0);
+                let c_m = coeff_ild * frame_w;
+                tot += c_m * ex;
+                if let Some(g) = grads_opt.as_deref_mut() {
+                    let g_ild = c_m * 2.0 * diff * dex;
+                    let g_pl = g_ild / (pml + bc.band_floor);
+                    let g_pr = -g_ild / (pmr + bc.band_floor);
+                    g.bands_l_re[b_idx][m] += 2.0 * g_pl * mlr[m];
+                    g.bands_l_im[b_idx][m] += 2.0 * g_pl * mli[m];
+                    g.bands_r_re[b_idx][m] += 2.0 * g_pr * mrr[m];
+                    g.bands_r_im[b_idx][m] += 2.0 * g_pr * mri[m];
+                }
+            }
+        }
+
+        let denom = (pl_s * pr_s).sqrt();
+        let ur = cr_s / denom;
+        let ui = ci_s / denom;
+        let dur = ur - bc.stereo_coh_tgt.0;
+        let dui = ui - bc.stereo_coh_tgt.1;
+        let (ex_c, dex_c) = smooth_excess_sq(dur * dur + dui * dui, 0.0);
+        let coeff_coh = w_coh * inv_w * bc.w_snr;
+        tot += coeff_coh * ex_c;
+
+        if let Some(g) = grads_opt.as_deref_mut() {
+            let g_ur = coeff_coh * dex_c * 2.0 * dur;
+            let g_ui = coeff_coh * dex_c * 2.0 * dui;
+            let g_cr = g_ur / denom;
+            let g_ci = g_ui / denom;
+            let dot_u = g_ur * ur + g_ui * ui;
+            let g_pl = -0.5 * dot_u / pl_s;
+            let g_pr = -0.5 * dot_u / pr_s;
+            for m in 0..mp {
+                g.bands_l_re[b_idx][m] += 2.0 * g_pl * mlr[m] + g_cr * mrr[m] - g_ci * mri[m];
+                g.bands_l_im[b_idx][m] += 2.0 * g_pl * mli[m] + g_cr * mri[m] + g_ci * mrr[m];
+                g.bands_r_re[b_idx][m] += 2.0 * g_pr * mrr[m] + g_cr * mlr[m] + g_ci * mli[m];
+                g.bands_r_im[b_idx][m] += 2.0 * g_pr * mri[m] + g_cr * mli[m] - g_ci * mlr[m];
+            }
+        }
+    }
+
+    tot
+}
+
+/// Evaluates `#3 EnvOT` (36-band temporal W1) + ERB 1D `SpecOT` + optional separable `64x32 TF-Sinkhorn`
+/// with exact VJP into `grads.bands_{l,r}`. Returns `(l_env_ot, l_tf_sinkhorn)`.
+pub fn eval_env_ot_and_sinkhorn_vjp(
+    bank: &MinPhaseErbletBank,
+    cache: &mut UattLossCache,
+    out: &ErbletStereoOutputs,
+    tf_plan: Option<&TfSinkhornPlan>,
+    weights: (f64, f64),
+    mut grads_opt: Option<&mut ErbletStereoGrads>,
+) -> Result<(f64, f64), TrainError> {
+    let (w_env_ot, w_tf_sinkhorn) = weights;
+    if w_env_ot == 0.0 && w_tf_sinkhorn == 0.0 {
+        return Ok((0.0, 0.0));
+    }
+    let nb = bank.bands.len();
+    let w_sum: f64 = cache.bands.iter().map(|b| b.w_snr).sum();
+    let inv_w = if w_sum > 1.0e-12 { 1.0 / w_sum } else { 0.0 };
+    let need_grad = grads_opt.is_some();
+
+    let mut band_pows: Vec<Vec<f64>> = Vec::with_capacity(nb);
+    let mut erb_m = [0.0_f64; N_ERB_BANDS];
+    for b_idx in 0..nb {
+        let mp = bank.bands[b_idx].m_phys;
+        let mut pvec = Vec::with_capacity(mp);
+        let mut sum_e = 0.0_f64;
+        for m in 0..mp {
+            let pm = band_frame_pow(out, b_idx, m);
+            pvec.push(pm);
+            sum_e += pm;
+        }
+        if b_idx < N_ERB_BANDS {
+            erb_m[b_idx] = sum_e;
+        }
+        band_pows.push(pvec);
+    }
+
+    let mut tot_env = 0.0_f64;
+    if w_env_ot != 0.0 && inv_w > 0.0 {
+        let w_temporal = 0.7 * w_env_ot;
+        let w_spec1d = 0.3 * w_env_ot;
+        for b_idx in 0..nb {
+            let bc = &cache.bands[b_idx];
+            if bc.w_snr <= 0.0 {
+                continue;
+            }
+            let mp = bank.bands[b_idx].m_phys;
+            let coeff = w_temporal * inv_w * bc.w_snr;
+            let mut g_pm = if need_grad {
+                vec![0.0_f64; mp]
+            } else {
+                Vec::new()
+            };
+            let w1 = env_ot_band_loss_and_vjp(
+                &band_pows[b_idx],
+                &bc.pow_tgt,
+                0.05,
+                if need_grad { Some(&mut g_pm) } else { None },
+            )?;
+            tot_env += coeff * w1;
+            if let Some(g) = grads_opt.as_deref_mut() {
+                for (m, &gp) in g_pm.iter().enumerate() {
+                    accum_pow_grad(out, g, b_idx, m, coeff * gp);
+                }
+            }
+        }
+
+        if nb == N_ERB_BANDS {
+            let mut g_erb = if need_grad {
+                vec![0.0_f64; N_ERB_BANDS]
+            } else {
+                Vec::new()
+            };
+            let spec_w1 = env_ot_band_loss_and_vjp(
+                &erb_m,
+                &cache.erb_pow_tgt,
+                0.05,
+                if need_grad { Some(&mut g_erb) } else { None },
+            )?;
+            tot_env += w_spec1d * spec_w1;
+            if let Some(g) = grads_opt.as_deref_mut() {
+                for (b_idx, &ge) in g_erb.iter().enumerate() {
+                    let mp = bank.bands[b_idx].m_phys;
+                    let c = w_spec1d * ge;
+                    for m in 0..mp {
+                        accum_pow_grad(out, g, b_idx, m, c);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut tot_tf = 0.0_f64;
+    if w_tf_sinkhorn != 0.0
+        && nb == N_ERB_BANDS
+        && let Some(plan) = tf_plan
+        && cache.tf_tgt_grid.len() == TF_SINKHORN_CELLS
+    {
+        let refs: Vec<&[f64]> = band_pows.iter().map(Vec::as_slice).collect();
+        let mp_vec: Vec<usize> = bank.bands.iter().map(|b| b.m_phys).collect();
+        let mut grid_m = vec![0.0_f64; TF_SINKHORN_CELLS];
+        downsample_erblet_to_tf64x32(&refs, &mp_vec, &mut grid_m)?;
+        let mut g_grid = if need_grad {
+            vec![0.0_f64; TF_SINKHORN_CELLS]
+        } else {
+            Vec::new()
+        };
+        let (div, ot_qq) = plan.sinkhorn_divergence_and_vjp(
+            &grid_m,
+            &cache.tf_tgt_grid,
+            cache.tf_ot_qq,
+            if need_grad { Some(&mut g_grid) } else { None },
+        )?;
+        cache.tf_ot_qq = Some(ot_qq);
+        tot_tf = w_tf_sinkhorn * div;
+
+        if let Some(g) = grads_opt {
+            let mut g_bands: Vec<Vec<f64>> = mp_vec.iter().map(|&mp| vec![0.0_f64; mp]).collect();
+            {
+                let mut g_refs: Vec<&mut [f64]> =
+                    g_bands.iter_mut().map(Vec::as_mut_slice).collect();
+                pullback_tf64x32_to_erblet(&g_grid, &mp_vec, &mut g_refs)?;
+            }
+            for (b_idx, gb) in g_bands.iter().enumerate() {
+                for (m, &gp) in gb.iter().enumerate() {
+                    accum_pow_grad(out, g, b_idx, m, w_tf_sinkhorn * gp);
+                }
+            }
+        }
+    }
+
+    Ok((tot_env, tot_tf))
+}
+
+#[inline]
+fn band_frame_pow(out: &ErbletStereoOutputs, b_idx: usize, m: usize) -> f64 {
+    let mlr = out.bands_l_re[b_idx][m];
+    let mli = out.bands_l_im[b_idx][m];
+    let mrr = out.bands_r_re[b_idx][m];
+    let mri = out.bands_r_im[b_idx][m];
+    0.5 * (mlr * mlr + mli * mli + mrr * mrr + mri * mri)
+}
+
+#[inline]
+fn accum_pow_grad(
+    out: &ErbletStereoOutputs,
+    g: &mut ErbletStereoGrads,
+    b_idx: usize,
+    m: usize,
+    g_pm: f64,
+) {
+    g.bands_l_re[b_idx][m] += g_pm * out.bands_l_re[b_idx][m];
+    g.bands_l_im[b_idx][m] += g_pm * out.bands_l_im[b_idx][m];
+    g.bands_r_re[b_idx][m] += g_pm * out.bands_r_re[b_idx][m];
+    g.bands_r_im[b_idx][m] += g_pm * out.bands_r_im[b_idx][m];
+}

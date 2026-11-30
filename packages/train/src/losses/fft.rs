@@ -234,13 +234,18 @@ pub fn compute_welch_seg_starts(len_post: usize, win_cap: usize) -> (usize, Vec<
     (seg_len, starts)
 }
 
-pub(crate) struct PairedFftWorkspace {
+/// Reusable complex scratch workspace for [`paired_real_forward_unwindowed`] and
+/// [`paired_real_backward_unwindowed`].
+#[derive(Clone, Debug)]
+pub struct PairedFftWorkspace {
     pub(crate) fft_re: Vec<f64>,
     pub(crate) fft_im: Vec<f64>,
 }
 
 impl PairedFftWorkspace {
-    pub(crate) fn new(n_fft: usize) -> Self {
+    /// Allocates a complex FFT workspace sized for `n_fft`.
+    #[must_use]
+    pub fn new(n_fft: usize) -> Self {
         Self {
             fft_re: vec![0.0_f64; n_fft],
             fft_im: vec![0.0_f64; n_fft],
@@ -342,6 +347,99 @@ pub(crate) fn paired_real_backward_adjoint(
         let len1 = win.len().min(dy1.len()).min(n_fft);
         for i in 0..len1 {
             dy1[i] += win[i] * ws.fft_im[i];
+        }
+    }
+}
+
+/// Evaluates unwindowed zero-padded forward DFT of up to two real signals packed as `s0 + i * s1`,
+/// returning one-sided spectra (`len = n_fft / 2 + 1`).
+pub(crate) fn paired_real_forward_unwindowed(
+    plan: &Radix2FftPlan,
+    s0: &[f64],
+    s1_opt: Option<&[f64]>,
+    ws: &mut PairedFftWorkspace,
+    out0: (&mut [f64], &mut [f64]),
+    mut out1: Option<(&mut [f64], &mut [f64])>,
+) {
+    let n_fft = plan.n_fft;
+    ws.fft_re[..n_fft].fill(0.0);
+    ws.fft_im[..n_fft].fill(0.0);
+    let len0 = s0.len().min(n_fft);
+    ws.fft_re[..len0].copy_from_slice(&s0[..len0]);
+    if let Some(s1) = s1_opt {
+        let len1 = s1.len().min(n_fft);
+        ws.fft_im[..len1].copy_from_slice(&s1[..len1]);
+    }
+    plan.fft_in_place(&mut ws.fft_re, &mut ws.fft_im);
+
+    let half = n_fft / 2;
+    for k in 0..=half {
+        let (r0, i0, r1, i1) = if k == 0 || k == half {
+            (ws.fft_re[k], 0.0, ws.fft_im[k], 0.0)
+        } else {
+            let nk = n_fft - k;
+            (
+                0.5 * (ws.fft_re[k] + ws.fft_re[nk]),
+                0.5 * (ws.fft_im[k] - ws.fft_im[nk]),
+                0.5 * (ws.fft_im[k] + ws.fft_im[nk]),
+                0.5 * (ws.fft_re[nk] - ws.fft_re[k]),
+            )
+        };
+        out0.0[k] = r0;
+        out0.1[k] = i0;
+        if let Some((ref mut r1_out, ref mut i1_out)) = out1 {
+            r1_out[k] = r1;
+            i1_out[k] = i1;
+        }
+    }
+}
+
+/// Evaluates unwindowed reverse-mode real time-domain adjoint from one-sided frequency-domain
+/// gradients `(g_re, g_im)` (`len = n_fft / 2 + 1`) accumulating into `(dy0, dy1_opt)`.
+pub(crate) fn paired_real_backward_unwindowed(
+    plan: &Radix2FftPlan,
+    g0: (&[f64], &[f64]),
+    g1_opt: Option<(&[f64], &[f64])>,
+    ws: &mut PairedFftWorkspace,
+    dy0: &mut [f64],
+    mut dy1_opt: Option<&mut [f64]>,
+) {
+    let n_fft = plan.n_fft;
+    let half = n_fft / 2;
+    ws.fft_re[..n_fft].fill(0.0);
+    ws.fft_im[..n_fft].fill(0.0);
+
+    ws.fft_re[0] = g0.0[0];
+    ws.fft_re[half] = g0.0[half];
+    if let Some((g1_re, _)) = g1_opt {
+        ws.fft_im[0] = g1_re[0];
+        ws.fft_im[half] = g1_re[half];
+    }
+    for k in 1..half {
+        let z0_re = 0.5 * g0.0[k];
+        let z0_im = -0.5 * g0.1[k];
+        let (z1_re, z1_im) = if let Some((g1_re, g1_im)) = g1_opt {
+            (0.5 * g1_re[k], -0.5 * g1_im[k])
+        } else {
+            (0.0, 0.0)
+        };
+        let nk = n_fft - k;
+        ws.fft_re[k] = z0_re - z1_im;
+        ws.fft_im[k] = z0_im + z1_re;
+        ws.fft_re[nk] = z0_re + z1_im;
+        ws.fft_im[nk] = -z0_im + z1_re;
+    }
+
+    plan.fft_in_place(&mut ws.fft_re, &mut ws.fft_im);
+
+    let len0 = dy0.len().min(n_fft);
+    for i in 0..len0 {
+        dy0[i] += ws.fft_re[i];
+    }
+    if let Some(ref mut dy1) = dy1_opt {
+        let len1 = dy1.len().min(n_fft);
+        for i in 0..len1 {
+            dy1[i] += ws.fft_im[i];
         }
     }
 }

@@ -537,8 +537,8 @@ mod tests {
             lite_ov.fir_r[10] += 0.12;
         }
         if let Some(ref mut full_ov) = model.tier_overrides[1] {
-            full_ov.fir_l[40] += 0.35;
-            full_ov.fir_r[40] += 0.35;
+            full_ov.fir_l[40] += 1.80;
+            full_ov.fir_r[40] += 1.80;
         }
         let (_init_bin, _init_bundle, init_cert) =
             re_eval(&mut model, &in_l, &in_r, &tgt_l, &tgt_r, 64, cfg).unwrap();
@@ -774,9 +774,9 @@ mod tests {
             std_ov.w_ro[10][6] += 0.35;
         }
         if let Some(ref mut full_ov) = model.tier_overrides[2] {
-            full_ov.kautz_c_re_l[0] += 0.55;
-            full_ov.kautz_c_re_r[0] += 0.55;
-            full_ov.w_ro[10][6] += 0.40;
+            full_ov.kautz_c_re_l[0] += 0.90;
+            full_ov.kautz_c_re_r[0] += 0.90;
+            full_ov.w_ro[10][6] += 0.65;
         }
         let (_, _, init_cert) = re_eval(&mut model, &in_l, &in_r, &tgt_l, &tgt_r, 64, cfg).unwrap();
         assert!(!init_cert.pair_monotone[1]);

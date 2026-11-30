@@ -2,7 +2,7 @@
 //! (`ref[train.pipeline.backbone-trajectory-opt]`, `REQ-1.9`).
 
 use crate::error::TrainError;
-use crate::losses::CompositeLossWeights;
+use crate::perceptual::loss::UattLossWeights;
 
 use super::super::super::model::SonaModelF64;
 use super::super::prescreen::{prescreen_top_k_diverse, seed_pass1_inert_defaults};
@@ -16,7 +16,7 @@ pub(super) fn run_phase2a(
     base_model: &SonaModelF64,
 ) -> Result<(SonaModelF64, usize, bool), TrainError> {
     let use_joint = ctx.config.use_progressive_matryoshka && ctx.max_tier > 0;
-    let weights_final = CompositeLossWeights::homotopy_at(1.0);
+    let weights_final = UattLossWeights::homotopy_at(1.0);
     let pure_linear_pass1 = is_pure_linear_pass1_model(base_model);
     let pre_lin_check = if pure_linear_pass1 {
         let mut lin_base = base_model.clone();
@@ -117,7 +117,7 @@ pub(super) fn run_phase2a(
 mod tests {
     use core::f64::consts::TAU;
 
-    use crate::losses::{CompositeLossConfig, CompositeLossEvaluator};
+    use crate::perceptual::loss::{SharedUattLossEvaluator, UattLossConfig};
     use crate::runner::TrainRunner;
     use crate::solver::model::{KautzPairF64, StereoTrainingPairs, TransportQuadF64};
     use crate::solver::pass1_probe::synth_kautz_unit_mode;
@@ -196,15 +196,14 @@ mod tests {
         let tgt_l: Vec<f64> = base_sig.iter().zip(&wet_l).map(|(&b, &w)| b + w).collect();
         let tgt_r: Vec<f64> = base_sig.iter().zip(&wet_r).map(|(&b, &w)| b + w).collect();
 
-        let loss_eval = CompositeLossEvaluator::new_for_homotopy(
+        let loss_eval = SharedUattLossEvaluator::new_with_noise_pair(
             &tgt_l,
             &tgt_r,
             None,
-            None,
-            CompositeLossConfig {
+            UattLossConfig {
                 sample_rate_hz: sr,
-                warmup_frames: warmup,
-                ..CompositeLossConfig::default()
+                warmup,
+                ..UattLossConfig::default()
             },
         )
         .unwrap();
@@ -242,7 +241,7 @@ mod tests {
         };
 
         let base_m =
-            eval_full_capsule_metrics(&hctx, &model, true, CompositeLossWeights::homotopy_at(1.0))
+            eval_full_capsule_metrics(&hctx, &model, true, UattLossWeights::homotopy_at(1.0))
                 .unwrap();
         assert!(
             base_m.0 < 0.0,

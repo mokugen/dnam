@@ -9,9 +9,48 @@ pub const EXCESS_TAU_FRAC: f64 = 0.05;
 /// Minimum softplus smoothing temperature floor (`1e-12`).
 pub const EXCESS_TAU_MIN: f64 = 1.0e-12;
 
+#[inline]
+const fn const_abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+const fn const_exp_f64(x: f64) -> f64 {
+    let scaled = x * 0.0625;
+    let mut term = 1.0_f64;
+    let mut sum = 1.0_f64;
+    let mut n = 1_u32;
+    while n <= 20 {
+        term *= scaled / (n as f64);
+        sum += term;
+        n += 1;
+    }
+    let s2 = sum * sum;
+    let s4 = s2 * s2;
+    let s8 = s4 * s4;
+    s8 * s8
+}
+
+/// Canonical `+1.0 dB` power factor $10^{0.1}$ (`ref[qual.uatt.repeatability]`).
+pub const ONE_DB_POWER_FACTOR: f64 = const_exp_f64(0.1 * core::f64::consts::LN_10);
+
 const _: () = assert!(SNR_EPS > 0.0);
 const _: () = assert!(EXCESS_TAU_FRAC > 0.0 && EXCESS_TAU_FRAC < 1.0);
 const _: () = assert!(EXCESS_TAU_MIN > 0.0);
+const _: () = assert!(
+    const_abs_f64(
+        ONE_DB_POWER_FACTOR
+            * ONE_DB_POWER_FACTOR
+            * ONE_DB_POWER_FACTOR
+            * ONE_DB_POWER_FACTOR
+            * ONE_DB_POWER_FACTOR
+            * ONE_DB_POWER_FACTOR
+            * ONE_DB_POWER_FACTOR
+            * ONE_DB_POWER_FACTOR
+            * ONE_DB_POWER_FACTOR
+            * ONE_DB_POWER_FACTOR
+            - 10.0
+    ) < 1.0e-12
+);
 
 /// Computes the band/scale SNR attenuation weight
 /// `W_snr = max(0, target_energy - noise_energy) / (target_energy + SNR_EPS)`

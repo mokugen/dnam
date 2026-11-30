@@ -6,12 +6,11 @@ mod mode_eval;
 
 use crate::error::TrainError;
 
-use super::bezout::ONE_DB_POWER_FACTOR;
 use super::fft::{
     PairedFftWorkspace, Radix2FftPlan, build_hann_window, compute_welch_seg_starts,
     paired_real_backward_adjoint, paired_real_forward_spectra,
 };
-use super::noise_floor::snr_weight;
+use super::noise_floor::{ONE_DB_POWER_FACTOR, snr_weight};
 use mode_eval::{eval_ltas_mode_terms, nyquist_hinge_loss_and_deriv};
 
 type WelchPowerResult = ([f64; 33], f64, Vec<(Vec<f64>, Vec<f64>)>);

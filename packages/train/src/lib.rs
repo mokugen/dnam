@@ -19,6 +19,8 @@ pub mod linalg;
 pub mod losses;
 pub mod math;
 #[forbid(unsafe_code)]
+pub mod perceptual;
+#[forbid(unsafe_code)]
 pub mod planner;
 #[forbid(unsafe_code)]
 pub mod runner;
@@ -71,34 +73,37 @@ pub use linalg::{
     OptResult, ParamBoundSpec, ScaledCoordSpace, SsBroydenConfig, SsBroydenState, TwoLoopLbfgs,
     WhitenedLbfgs, apply_arena_scoped_pcgrad, assemble_ozaki_normal_equations,
     checked_uplo_u_packed_len, cosine_lr_with_warmup, diag_precond_f32_from_jac,
-    factorize_uplo_u_cholesky, solve_emr_mm_cholesky, solve_factorized_uplo_u,
+    entmax15_forward_into, entmax15_vjp_into, factorize_uplo_u_cholesky, log_softmax_into,
+    log_softmax_vjp_into, logsumexp, solve_emr_mm_cholesky, solve_factorized_uplo_u,
     solve_factorized_uplo_u_2ch, solve_ltas_newton_kkt, solve_nested_tier_prefix_schur,
     solve_uplo_adaptive_ridge, solve_uplo_norm_bounded, solve_uplo_u_cholesky,
     solve_uplo_u_cholesky_2ch, step_runner_inner_opt, step_runner_inner_opt_precond, symv_uplo_u,
 };
 pub use losses::{
-    AnalyticGaborBank, BESR_WORST_BAND_OFFSET_DB, BesrChannelReport, BesrIntervalBounds,
-    BesrIntervalDecision, BesrJointIntervalBounds, BesrLossSpec, Bezout7FilterBank,
     CompositeLossBreakdown, CompositeLossConfig, CompositeLossEvaluator, CompositeLossWeights,
-    EXCESS_TAU_FRAC, EXCESS_TAU_MIN, GaborBandKernel, GaborTargetCache, IfGdTargetCache, K_GABOR,
-    LtasChannelReport, LtasInterval, LtasLossMode, MrIirTargetCache, NoiseQualification,
-    ONE_DB_POWER_FACTOR, Radix2FftPlan, SNR_EPS, SegEsrTargetCache, SpecOtTargetCache,
-    TierCertificationReport, TierQualityFloors, Welch33TargetCache, build_hann_window,
-    canonical_ltas_33_centers_hz, canonical_ltas_33_intervals_hz, certify_tier_audio,
-    check_adjacent_tier_monotone, compute_besr_channel, compute_ltas_channel,
-    compute_mr_iir_channel, compute_seg_esr_channel_db, compute_welch_seg_starts,
-    eval_gabor_loss_and_adjoint, eval_if_gd_loss_and_adjoint, eval_ltas_and_nyquist_fused,
-    eval_ltas_loss_and_adjoint, eval_mr_iir_loss_and_adjoint, eval_nyquist_hinge_and_adjoint,
-    eval_runner_gabor_bezout_bridge, eval_seg_esr_cached_and_adjoint,
-    eval_seg_esr_loss_and_adjoint, eval_spec_ot_loss_and_adjoint, evaluate_joint_interval_besr,
-    evaluate_noise_qualified_besr, evaluate_uncertain_floor_besr, is_tier_pair_monotone,
-    smooth_excess_sq, snr_weight,
+    EXCESS_TAU_FRAC, EXCESS_TAU_MIN, LtasChannelReport, LtasInterval, LtasLossMode,
+    ONE_DB_POWER_FACTOR, Radix2FftPlan, SNR_EPS, TierCertificationReport, TierQualityFloors,
+    Welch33TargetCache, build_hann_window, canonical_ltas_33_centers_hz,
+    canonical_ltas_33_intervals_hz, certify_tier_audio, certify_tier_audio_with_gaps,
+    check_adjacent_tier_monotone, compute_ltas_channel, compute_welch_seg_starts,
+    eval_ltas_and_nyquist_fused, eval_ltas_loss_and_adjoint, eval_nyquist_hinge_and_adjoint,
+    is_tier_pair_monotone, smooth_excess_sq, snr_weight,
 };
 pub use math::{
     BackendKind, CpuSimdFeatures, CpuSimdLevel, DefaultMathBackend, DynamicTrainer, MathBackend,
     ScalarBackend, ScalarF64Vec2, SimdF64Vec2, SimdVec4, TrainerMathBackend, TrainerTask,
     detect_best_backend, detect_cpu_simd, detect_cpu_simd_features, dispatch_trainer,
     warm_simd_feature_caches,
+};
+pub use perceptual::{
+    ACTIVE_FLOOR_REL_SQ, ErbletStereoGrads, ErbletStereoOutputs, ErbletWorkspace,
+    MinPhaseErbletBank, N_ERB_BANDS, N_REGISTERS, N_ZONES, PLUS_ONE_DB_SAFETY_LINEAR, RBA_CELLS,
+    RbaConfig, RbaWorkspace, RegisterBank, RegisterWorkspace, SharedUattLossEvaluator,
+    TfSinkhornConfig, TfSinkhornPlan, TierFidelityProfile, UattDomainMetrics, UattEvaluator,
+    UattLossBreakdown, UattLossConfig, UattLossEvaluator, UattLossWeights, UattThresholds,
+    UattTierSummary, check_uatt_adjacent_monotone, compute_rba_weights, dnpr_erb_bin_index,
+    env_ot_band_loss_and_vjp, is_uatt_pair_monotone, project_36erb_to_dnpr_q20_i8,
+    rba_loss_and_vjp,
 };
 pub use planner::{
     BROWSER_WEBGPU_BUDGET_BYTES, CPU_WASM_BUDGET_BYTES, CoreScanBindingFootprints, CoreScanPlan,

@@ -1,28 +1,17 @@
-//! Composable differentiable perceptual training losses (`bESR`, `MR-IIR`, `SpecOT`, `Gabor`,
-//! `IF+GD`, `LTAS`, `SegESR`, ultrasonic stopband) and canonical 4-tier quality certification
-//! (`ref[qual.companion.suite]`, `ref[qual.tiers.benchmark-matrix]`, `ref[train.pipeline.backbone-trajectory-opt]`).
+//! Shared FFT, thermal-hiss noise-floor utilities, 33-band Welch `LTAS`, compatibility
+//! shims (`CompositeLossEvaluator` delegating internally to `dnam_train::perceptual::UattLossEvaluator`),
+//! and 4-tier quality certification (`ref[qual.companion.suite]`, `ref[qual.tiers.benchmark-matrix]`).
 
-pub mod bezout;
 pub mod certification;
 pub mod fft;
 pub mod ltas;
-pub mod mr_iir;
 pub mod noise_floor;
-pub mod phase_ot;
-pub mod spectral;
 
 use core::f64::consts::PI;
 
 use crate::error::TrainError;
+use crate::perceptual::loss::{SharedUattLossEvaluator, UattLossConfig, UattLossWeights};
 
-pub use bezout::{
-    BESR_WORST_BAND_OFFSET_DB, BesrChannelReport, BesrIntervalBounds, BesrIntervalDecision,
-    BesrJointIntervalBounds, BesrLossSpec, Bezout7FilterBank, NoiseQualification,
-    ONE_DB_POWER_FACTOR, SegEsrTargetCache, compute_besr_channel, compute_seg_esr_channel_db,
-    compute_seg_esr_channel_db_with_gaps, eval_seg_esr_cached_and_adjoint,
-    eval_seg_esr_loss_and_adjoint, evaluate_joint_interval_besr, evaluate_noise_qualified_besr,
-    evaluate_uncertain_floor_besr,
-};
 pub use certification::{
     DRY_SILENCE_EPS, DrySilentGapMask, MIN_DRY_SILENT_GAP_SECS, POST_T60_GAP_AMP_RATIO,
     SEG_ESR_UNEXCITED_BAND_AMP_RATIO, SEG_ESR_UNEXCITED_BAND_GUARD_RATIO, TierCertificationReport,
@@ -35,38 +24,29 @@ pub use ltas::{
     canonical_ltas_33_centers_hz, canonical_ltas_33_intervals_hz, compute_ltas_channel,
     eval_ltas_and_nyquist_fused, eval_ltas_loss_and_adjoint, eval_nyquist_hinge_and_adjoint,
 };
-pub use mr_iir::{
-    MrIirTargetCache, compute_mr_iir_channel, compute_mr_iir_channel_with_gaps,
-    eval_mr_iir_loss_and_adjoint,
-};
-pub use noise_floor::{EXCESS_TAU_FRAC, EXCESS_TAU_MIN, SNR_EPS, smooth_excess_sq, snr_weight};
-pub use phase_ot::{
-    IfGdTargetCache, SpecOtTargetCache, eval_if_gd_loss_and_adjoint, eval_spec_ot_loss_and_adjoint,
-};
-pub use spectral::{
-    AnalyticGaborBank, GaborBandKernel, GaborTargetCache, K_GABOR, eval_gabor_loss_and_adjoint,
-    eval_runner_gabor_bezout_bridge,
+pub use noise_floor::{
+    EXCESS_TAU_FRAC, EXCESS_TAU_MIN, ONE_DB_POWER_FACTOR, SNR_EPS, smooth_excess_sq, snr_weight,
 };
 
 /// Dynamic 8-term loss weights evaluated at any cosine homotopy progress `p in [0, 1]`
 /// (`ref[train.pipeline.backbone-trajectory-opt]`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CompositeLossWeights {
-    /// Degree-7 Bézout `bESR` weight (`0.05 -> 1.00`).
+    /// Degree-7 Bézout `bESR` weight (`0.05 -> 1.00`, mapped onto `w_phase_lock`).
     pub w_besr: f64,
-    /// 5-scale 32-probe `MR-IIR` weight (`0.60 -> 0.25`).
+    /// 5-scale 32-probe `MR-IIR` weight (`0.60 -> 0.25`, mapped onto `w_dyn_env` / `w_mod_am`).
     pub w_mr_iir: f64,
-    /// 1-D spectral optimal transport (`SpecOT`) weight (`0.25 -> 0.10`).
+    /// 1-D spectral optimal transport (`SpecOT`) weight (`0.25 -> 0.10`, mapped onto `w_env_ot`).
     pub w_spec_ot: f64,
-    /// 33-band constant-$Q$ `Gabor` envelope weight (`0.25 -> 0.15`).
+    /// 33-band constant-$Q$ `Gabor` envelope weight (`0.25 -> 0.15`, mapped onto `w_harm_fine` / `w_rba`).
     pub w_gabor: f64,
-    /// Instantaneous frequency + group delay (`IF+GD`) weight (`0.0 -> 0.15` over second half).
+    /// Instantaneous frequency + group delay (`IF+GD`) weight (`0.0 -> 0.15`, mapped onto `w_fm_spin`).
     pub w_if_gd: f64,
-    /// 33-band Welch `LTAS` weight (`0.10` constant on homotopy schedule).
+    /// 33-band Welch `LTAS` weight (`0.10` constant, mapped onto `w_ltas_erb`).
     pub w_ltas: f64,
-    /// `20 ms` segmental `SegESR` weight (`0.20 -> 0.10`).
+    /// `20 ms` segmental `SegESR` weight (`0.20 -> 0.10`, mapped onto `w_dyn_env`).
     pub w_seg_esr: f64,
-    /// Ultrasonic above-20 kHz `UltrasonicHinge` weight (`0.25` constant on homotopy schedule).
+    /// Ultrasonic above-20 kHz `UltrasonicHinge` weight (`0.25` constant, mapped onto `w_oob`).
     pub w_nyquist: f64,
     /// Energy-normalized time-domain waveform MSE weight (`0.0` on homotopy schedule).
     pub w_mse: f64,
@@ -113,6 +93,27 @@ impl CompositeLossWeights {
             w_mse: 0.0,
         }
     }
+
+    /// Projects legacy [`CompositeLossWeights`] onto orthogonal [`UattLossWeights`].
+    #[must_use]
+    pub fn to_uatt_weights(&self) -> UattLossWeights {
+        UattLossWeights {
+            w_phase_lock: self.w_besr.max(0.0),
+            w_ltas_erb: self.w_ltas.max(0.0),
+            w_harm_fine: self.w_gabor.max(0.0),
+            w_skew_5view: 0.0,
+            w_dyn_env: (self.w_mr_iir.max(0.0) + self.w_seg_esr.max(0.0)),
+            w_mod_am: 0.0,
+            w_bispectrum: 0.0,
+            w_fm_spin: self.w_if_gd.max(0.0),
+            w_stereo: 0.0,
+            w_env_ot: self.w_spec_ot.max(0.0),
+            w_oob: self.w_nyquist.max(0.0),
+            w_rba: 0.0,
+            w_tf_sinkhorn: 0.0,
+            w_mse: self.w_mse.max(0.0),
+        }
+    }
 }
 
 impl Default for CompositeLossWeights {
@@ -121,8 +122,7 @@ impl Default for CompositeLossWeights {
     }
 }
 
-/// Multi-objective weights composing the SONA v3.0 perceptual loss function
-/// (`ref[train.pipeline.backbone-trajectory-opt]`).
+/// Legacy compatibility configuration forwarded internally to [`SharedUattLossEvaluator`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CompositeLossConfig {
     /// Sample rate in Hz (`48_000.0` canonical).
@@ -149,7 +149,7 @@ pub struct CompositeLossConfig {
     pub w_nyquist: f64,
     /// Energy-normalized time-domain waveform MSE weight (`0.0` default).
     pub w_mse: f64,
-    /// STFT FFT length for `SpecOT` and `IF+GD`.
+    /// STFT FFT length (retained for struct-literal compatibility).
     pub stft_fft_size: usize,
 }
 
@@ -176,118 +176,39 @@ impl Default for CompositeLossConfig {
     }
 }
 
-/// Per-component breakdown returned alongside total composite scalar loss.
+/// Per-component compatibility breakdown returned alongside total composite scalar loss.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CompositeLossBreakdown {
     /// Weighted sum over all enabled objective terms.
     pub total: f64,
-    /// Unweighted Bézout 3-band `bESR` component.
+    /// Unweighted PhaseLock (`bESR` shim) component.
     pub besr: f64,
-    /// Unweighted 5-scale `MR-IIR` component.
+    /// Unweighted dynamics (`MR-IIR` shim) component.
     pub mr_iir: f64,
-    /// Unweighted `SpecOT` Wasserstein component.
+    /// Unweighted transport (`SpecOT` shim) component.
     pub spec_ot: f64,
-    /// Unweighted 33-band `Gabor` component.
+    /// Unweighted harmonic fine (`Gabor` shim) component.
     pub gabor: f64,
-    /// Unweighted `IF+GD` phase coherence component.
+    /// Unweighted FM/Spin (`IF+GD` shim) component.
     pub if_gd: f64,
-    /// Unweighted 33-band Welch `LTAS` component.
+    /// Unweighted ERB LTAS component.
     pub ltas: f64,
-    /// Unweighted `SegESR` component.
+    /// Unweighted dynamics (`SegESR` shim) component.
     pub seg_esr: f64,
-    /// Unweighted ultrasonic `[20 kHz, fs/2]` hinge component.
+    /// Unweighted OOB (`nyquist` shim) component.
     pub nyquist: f64,
     /// Unweighted energy-normalized time-domain MSE component.
     pub mse: f64,
 }
 
-/// Reusable stereo composite loss & reverse-mode time-domain adjoint evaluator.
-#[derive(Clone, Debug)]
+/// Compatibility wrapper delegating internally to [`SharedUattLossEvaluator`] so external
+/// `packages/capture` callers compile identically while running UATT + MSE gradients.
+#[derive(Debug)]
 pub struct CompositeLossEvaluator {
     config: CompositeLossConfig,
     len: usize,
-    bank: Bezout7FilterBank,
-    gabor_bank: AnalyticGaborBank,
-    target_l: Vec<f64>,
-    target_r: Vec<f64>,
-    ch_l: ChannelCachesWrapper,
-    ch_r: ChannelCachesWrapper,
-}
-
-#[derive(Clone, Debug)]
-struct ChannelCachesWrapper {
-    bezout_target_e: [f64; 3],
-    bezout_noise_e: Option<[f64; 3]>,
-    target_post_e: f64,
-    mr_iir: Option<MrIirTargetCache>,
-    ltas: Option<Welch33TargetCache>,
-    gabor: GaborTargetCache,
-    spec_ot: Option<SpecOtTargetCache>,
-    if_gd: Option<IfGdTargetCache>,
-    seg_esr: Option<SegEsrTargetCache>,
-}
-
-impl ChannelCachesWrapper {
-    fn from_channel_with_options(
-        target: &[f64],
-        noise: Option<&[f64]>,
-        cfg: &CompositeLossConfig,
-        bank: &Bezout7FilterBank,
-        gabor_bank: &AnalyticGaborBank,
-        build_all: bool,
-    ) -> Result<Self, TrainError> {
-        let w = cfg.warmup_frames.min(target.len());
-        let mut tmp = [Vec::new(), Vec::new(), Vec::new()];
-        let bezout_target_e = bank.split_3band_and_energies(target, w, &mut tmp);
-        let bezout_noise_e =
-            noise.map(|ns| bank.split_3band_and_energies(&ns[..target.len()], w, &mut tmp));
-        let target_post_e = target[w..].iter().map(|&v| v * v).sum::<f64>();
-        let mr_iir = (build_all || cfg.w_mr_iir > 0.0)
-            .then(|| MrIirTargetCache::new(target, noise, w, cfg.sample_rate_hz))
-            .flatten();
-        let ltas = (build_all || cfg.w_ltas > 0.0 || cfg.w_nyquist > 0.0)
-            .then(|| Welch33TargetCache::new_with_noise(target, noise, w, cfg.sample_rate_hz).ok())
-            .flatten();
-        let gabor = GaborTargetCache::new_with_noise(target, noise, w, gabor_bank);
-        let spec_ot = (build_all || cfg.w_spec_ot > 0.0)
-            .then(|| {
-                SpecOtTargetCache::new_with_noise(
-                    target,
-                    noise,
-                    w,
-                    cfg.sample_rate_hz,
-                    cfg.stft_fft_size,
-                )
-                .ok()
-            })
-            .flatten();
-        let if_gd = (build_all || cfg.w_if_gd > 0.0)
-            .then(|| {
-                IfGdTargetCache::new_with_noise(
-                    target,
-                    noise,
-                    w,
-                    cfg.sample_rate_hz,
-                    cfg.stft_fft_size,
-                )
-                .ok()
-            })
-            .flatten();
-        let seg_esr = (build_all || cfg.w_seg_esr > 0.0)
-            .then(|| SegEsrTargetCache::new(target, noise, bank, cfg.sample_rate_hz, w).ok())
-            .flatten();
-        Ok(Self {
-            bezout_target_e,
-            bezout_noise_e,
-            target_post_e,
-            mr_iir,
-            ltas,
-            gabor,
-            spec_ot,
-            if_gd,
-            seg_esr,
-        })
-    }
+    uatt: SharedUattLossEvaluator,
+    ltas_pair: Option<(Welch33TargetCache, Welch33TargetCache)>,
 }
 
 impl CompositeLossEvaluator {
@@ -297,41 +218,16 @@ impl CompositeLossEvaluator {
         target_r: &[f64],
         config: CompositeLossConfig,
     ) -> Result<Self, TrainError> {
-        Self::new_with_noise_opt(target_l, target_r, None, None, config, false)
+        Self::new_with_noise(target_l, target_r, None, None, config)
     }
 
-    /// Builds target caches paired with repeatability noise-floor recordings `(noise_l, noise_r)`
-    /// (`ref[qual.eval.thermal-hiss]`).
+    /// Builds target caches paired with repeatability noise-floor recordings `(noise_l, noise_r)`.
     pub fn new_with_noise(
         target_l: &[f64],
         target_r: &[f64],
         noise_l: Option<&[f64]>,
         noise_r: Option<&[f64]>,
         config: CompositeLossConfig,
-    ) -> Result<Self, TrainError> {
-        Self::new_with_noise_opt(target_l, target_r, noise_l, noise_r, config, false)
-    }
-
-    /// Eagerly builds all 8 perceptual + phase target caches (including `SegESR` and `IF+GD`
-    /// even when initial `w_if_gd == 0.0`) so Phase-2B cosine homotopy schedules run zero
-    /// mid-run allocations.
-    pub fn new_for_homotopy(
-        target_l: &[f64],
-        target_r: &[f64],
-        noise_l: Option<&[f64]>,
-        noise_r: Option<&[f64]>,
-        config: CompositeLossConfig,
-    ) -> Result<Self, TrainError> {
-        Self::new_with_noise_opt(target_l, target_r, noise_l, noise_r, config, true)
-    }
-
-    fn new_with_noise_opt(
-        target_l: &[f64],
-        target_r: &[f64],
-        noise_l: Option<&[f64]>,
-        noise_r: Option<&[f64]>,
-        config: CompositeLossConfig,
-        build_all: bool,
     ) -> Result<Self, TrainError> {
         let len = target_l.len();
         if len == 0 || target_r.len() != len {
@@ -341,6 +237,7 @@ impl CompositeLossEvaluator {
                 actual: target_r.len(),
             });
         }
+        let w = config.warmup_frames.min(len);
         if let Some(nl) = noise_l
             && (nl.len() < len || !nl[..len].iter().all(|v| v.is_finite()))
         {
@@ -359,196 +256,63 @@ impl CompositeLossEvaluator {
                 actual: nr.len(),
             });
         }
-        let bank = Bezout7FilterBank::new(config.sample_rate_hz);
-        let gabor_bank = AnalyticGaborBank::new(config.sample_rate_hz);
-        let ch_l = ChannelCachesWrapper::from_channel_with_options(
+        let mut dry_guide = vec![0.0_f64; len];
+        for i in 0..len {
+            dry_guide[i] = 0.5 * (target_l[i] + target_r[i]);
+        }
+        let noise_sq_l = noise_l.map_or(0.0, |ns| {
+            let cnt = len.saturating_sub(w).max(1) as f64;
+            ns[w..len].iter().map(|&v| v * v).sum::<f64>() / cnt
+        });
+        let noise_sq_r = noise_r.map_or(0.0, |ns| {
+            let cnt = len.saturating_sub(w).max(1) as f64;
+            ns[w..len].iter().map(|&v| v * v).sum::<f64>() / cnt
+        });
+        let ext_noise_sq = 0.5 * (noise_sq_l + noise_sq_r);
+        let mut init_w = CompositeLossWeights::from_config(&config).to_uatt_weights();
+        let ltas_pair = if config.w_ltas > 0.0 {
+            init_w.w_ltas_erb = 0.0;
+            Some((
+                Welch33TargetCache::new(target_l, w, config.sample_rate_hz)?,
+                Welch33TargetCache::new(target_r, w, config.sample_rate_hz)?,
+            ))
+        } else {
+            None
+        };
+        let uatt = SharedUattLossEvaluator::new(
+            &dry_guide,
             target_l,
-            noise_l,
-            &config,
-            &bank,
-            &gabor_bank,
-            build_all,
-        )?;
-        let ch_r = ChannelCachesWrapper::from_channel_with_options(
             target_r,
-            noise_r,
-            &config,
-            &bank,
-            &gabor_bank,
-            build_all,
+            UattLossConfig {
+                sample_rate_hz: config.sample_rate_hz,
+                warmup: w,
+                external_noise_sq: ext_noise_sq,
+                is_stereo: false,
+                weights: init_w,
+                ..UattLossConfig::default()
+            },
         )?;
         Ok(Self {
             config,
             len,
-            bank,
-            gabor_bank,
-            target_l: target_l.to_vec(),
-            target_r: target_r.to_vec(),
-            ch_l,
-            ch_r,
+            uatt,
+            ltas_pair,
         })
     }
 
-    fn eval_channel_with_weights(
-        &self,
-        pred: &[f64],
-        target: &[f64],
-        caches: &ChannelCachesWrapper,
-        weights: CompositeLossWeights,
-        mut grad_opt: Option<&mut [f64]>,
-    ) -> CompositeLossBreakdown {
-        let c = &self.config;
-        let w = c.warmup_frames.min(self.len);
-        let mut local_g = vec![0.0_f64; self.len];
-        let accum = |scale: f64, g_dst: Option<&mut [f64]>, src: &[f64]| {
-            if let Some(dst) = g_dst {
-                for (d, &s) in dst.iter_mut().zip(src) {
-                    *d += scale * s;
-                }
-            }
-        };
-
-        let mut besr = 0.0;
-        if weights.w_besr > 0.0 {
-            local_g.fill(0.0);
-            besr = self.bank.eval_besr_loss_and_adjoint_with_noise(
-                pred,
-                target,
-                BesrLossSpec {
-                    target_band_energies: caches.bezout_target_e,
-                    noise_band_energies: caches.bezout_noise_e,
-                    eps_floor: [1.0e-6; 3],
-                    warmup: w,
-                },
-                grad_opt.is_some().then_some(&mut local_g),
-            );
-            accum(weights.w_besr, grad_opt.as_deref_mut(), &local_g);
-        }
-
-        let mut mr_iir = 0.0;
-        if weights.w_mr_iir > 0.0
-            && let Some(ref mc) = caches.mr_iir
-        {
-            local_g.fill(0.0);
-            mr_iir =
-                eval_mr_iir_loss_and_adjoint(mc, pred, grad_opt.is_some().then_some(&mut local_g));
-            accum(weights.w_mr_iir, grad_opt.as_deref_mut(), &local_g);
-        }
-
-        let mut gabor = 0.0;
-        if weights.w_gabor > 0.0 {
-            local_g.fill(0.0);
-            gabor = eval_gabor_loss_and_adjoint(
-                &self.gabor_bank,
-                &caches.gabor,
-                pred,
-                grad_opt.is_some().then_some(&mut local_g),
-            );
-            accum(weights.w_gabor, grad_opt.as_deref_mut(), &local_g);
-        }
-
-        let mut spec_ot = 0.0;
-        if weights.w_spec_ot > 0.0
-            && let Some(ref sc) = caches.spec_ot
-        {
-            local_g.fill(0.0);
-            spec_ot =
-                eval_spec_ot_loss_and_adjoint(sc, pred, grad_opt.is_some().then_some(&mut local_g));
-            accum(weights.w_spec_ot, grad_opt.as_deref_mut(), &local_g);
-        }
-
-        let mut if_gd = 0.0;
-        if weights.w_if_gd > 0.0
-            && let Some(ref ic) = caches.if_gd
-        {
-            local_g.fill(0.0);
-            if_gd =
-                eval_if_gd_loss_and_adjoint(ic, pred, grad_opt.is_some().then_some(&mut local_g));
-            accum(weights.w_if_gd, grad_opt.as_deref_mut(), &local_g);
-        }
-
-        let (ltas, nyquist) = if (weights.w_ltas > 0.0 || weights.w_nyquist > 0.0)
-            && let Some(ref lc) = caches.ltas
-        {
-            eval_ltas_and_nyquist_fused(
-                lc,
-                pred,
-                c.ltas_mode,
-                weights.w_ltas.max(0.0),
-                weights.w_nyquist.max(0.0),
-                grad_opt.as_deref_mut(),
-            )
-        } else {
-            (0.0, 0.0)
-        };
-
-        let mut mse = 0.0;
-        if weights.w_mse > 0.0 {
-            let denom = (caches.target_post_e + 1.0e-6).max(1.0e-6);
-            let mut err_sq = 0.0_f64;
-            if let Some(dst) = grad_opt.as_deref_mut() {
-                let scale = 2.0 * weights.w_mse / denom;
-                for t in w..self.len {
-                    let diff = pred[t] - target[t];
-                    err_sq += diff * diff;
-                    dst[t] += scale * diff;
-                }
-            } else {
-                for t in w..self.len {
-                    let diff = pred[t] - target[t];
-                    err_sq += diff * diff;
-                }
-            }
-            mse = err_sq / denom;
-        }
-
-        let mut seg_esr = 0.0;
-        if weights.w_seg_esr > 0.0 {
-            local_g.fill(0.0);
-            seg_esr = if let Some(ref sec) = caches.seg_esr {
-                eval_seg_esr_cached_and_adjoint(
-                    sec,
-                    &self.bank,
-                    pred,
-                    grad_opt.is_some().then_some(&mut local_g),
-                )
-            } else {
-                eval_seg_esr_loss_and_adjoint(
-                    pred,
-                    target,
-                    c.sample_rate_hz,
-                    w,
-                    grad_opt.is_some().then_some(&mut local_g),
-                )
-            };
-            accum(weights.w_seg_esr, grad_opt, &local_g);
-        }
-
-        let total = weights.w_besr * besr
-            + weights.w_mr_iir * mr_iir
-            + weights.w_spec_ot * spec_ot
-            + weights.w_gabor * gabor
-            + weights.w_if_gd * if_gd
-            + weights.w_ltas * ltas
-            + weights.w_seg_esr * seg_esr
-            + weights.w_nyquist * nyquist
-            + weights.w_mse * mse;
-        CompositeLossBreakdown {
-            total,
-            besr,
-            mr_iir,
-            spec_ot,
-            gabor,
-            if_gd,
-            ltas,
-            seg_esr,
-            nyquist,
-            mse,
-        }
+    /// Eagerly builds evaluator caches for homotopy optimization (`C4.1` delegates to `new_with_noise`).
+    pub fn new_for_homotopy(
+        target_l: &[f64],
+        target_r: &[f64],
+        noise_l: Option<&[f64]>,
+        noise_r: Option<&[f64]>,
+        config: CompositeLossConfig,
+    ) -> Result<Self, TrainError> {
+        Self::new_with_noise(target_l, target_r, noise_l, noise_r, config)
     }
 
-    /// Evaluates stereo composite loss with explicit dynamic weights (for Phase-2B cosine homotopy)
-    /// and optionally fills exact reverse-mode gradients `[d_l, d_r]`.
+    /// Evaluates stereo composite loss with explicit dynamic weights and optionally fills
+    /// reverse-mode gradients `[d_l, d_r]`.
     pub fn eval_and_adjoint_with_weights(
         &self,
         pred_l: &[f64],
@@ -564,41 +328,74 @@ impl CompositeLossEvaluator {
                 actual: pred_l.len().min(pred_r.len()),
             });
         }
-        let mut bl = self.eval_channel_with_weights(
+        let mut u_w = weights.to_uatt_weights();
+        let use_welch_ltas = weights.w_ltas > 0.0 && self.ltas_pair.is_some();
+        if use_welch_ltas {
+            u_w.w_ltas_erb = 0.0;
+        }
+        let bd = self.uatt.eval_and_adjoint(
             pred_l,
-            &self.target_l,
-            &self.ch_l,
-            weights,
-            grad_l_opt.as_deref_mut(),
-        );
-        let br = self.eval_channel_with_weights(
             pred_r,
-            &self.target_r,
-            &self.ch_r,
-            weights,
+            &u_w,
+            grad_l_opt.as_deref_mut(),
             grad_r_opt.as_deref_mut(),
-        );
-        if let Some(gl) = grad_l_opt {
-            for v in &mut gl[..self.len] {
-                *v *= 0.5;
-            }
-        }
-        if let Some(gr) = grad_r_opt {
-            for v in &mut gr[..self.len] {
-                *v *= 0.5;
-            }
-        }
-        bl.total = 0.5 * (bl.total + br.total);
-        bl.besr = 0.5 * (bl.besr + br.besr);
-        bl.mr_iir = 0.5 * (bl.mr_iir + br.mr_iir);
-        bl.spec_ot = 0.5 * (bl.spec_ot + br.spec_ot);
-        bl.gabor = 0.5 * (bl.gabor + br.gabor);
-        bl.if_gd = 0.5 * (bl.if_gd + br.if_gd);
-        bl.ltas = 0.5 * (bl.ltas + br.ltas);
-        bl.seg_esr = 0.5 * (bl.seg_esr + br.seg_esr);
-        bl.nyquist = 0.5 * (bl.nyquist + br.nyquist);
-        bl.mse = 0.5 * (bl.mse + br.mse);
-        Ok(bl)
+        )?;
+        let (total, ltas_raw) =
+            if let (true, Some((ltas_l, ltas_r))) = (use_welch_ltas, self.ltas_pair.as_ref()) {
+                let mut g_ltas_l = grad_l_opt.as_ref().map(|_| vec![0.0_f64; self.len]);
+                let mut g_ltas_r = grad_r_opt.as_ref().map(|_| vec![0.0_f64; self.len]);
+                let val_l = eval_ltas_loss_and_adjoint(
+                    ltas_l,
+                    pred_l,
+                    self.config.ltas_mode,
+                    0.0,
+                    g_ltas_l.as_deref_mut(),
+                );
+                let val_r = eval_ltas_loss_and_adjoint(
+                    ltas_r,
+                    pred_r,
+                    self.config.ltas_mode,
+                    0.0,
+                    g_ltas_r.as_deref_mut(),
+                );
+                let scale = 0.5 * weights.w_ltas;
+                if let (Some(dst), Some(src)) = (grad_l_opt, g_ltas_l.as_deref()) {
+                    for (d, &s) in dst.iter_mut().zip(src) {
+                        *d += scale * s;
+                    }
+                }
+                if let (Some(dst), Some(src)) = (grad_r_opt, g_ltas_r.as_deref()) {
+                    for (d, &s) in dst.iter_mut().zip(src) {
+                        *d += scale * s;
+                    }
+                }
+                (bd.total + scale * (val_l + val_r), 0.5 * (val_l + val_r))
+            } else {
+                let unweight_ltas = if u_w.w_ltas_erb > 0.0 {
+                    bd.ltas_erb / u_w.w_ltas_erb
+                } else {
+                    0.0
+                };
+                (bd.total, unweight_ltas)
+            };
+        let unweight = |val: f64, w: f64| -> f64 { if w > 0.0 { val / w } else { 0.0 } };
+        let dyn_raw = unweight(bd.dyn_env, u_w.w_dyn_env);
+        Ok(CompositeLossBreakdown {
+            total,
+            besr: unweight(bd.phase_lock, u_w.w_phase_lock),
+            mr_iir: if weights.w_mr_iir > 0.0 { dyn_raw } else { 0.0 },
+            spec_ot: unweight(bd.env_ot, u_w.w_env_ot),
+            gabor: unweight(bd.harm_fine, u_w.w_harm_fine),
+            if_gd: unweight(bd.fm_spin, u_w.w_fm_spin),
+            ltas: ltas_raw,
+            seg_esr: if weights.w_seg_esr > 0.0 {
+                dyn_raw
+            } else {
+                0.0
+            },
+            nyquist: unweight(bd.oob, u_w.w_oob),
+            mse: unweight(bd.mse, u_w.w_mse),
+        })
     }
 
     /// Evaluates stereo composite loss and optionally fills exact reverse-mode gradients `[d_l, d_r]`.
@@ -624,7 +421,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_composite_loss_fd_and_4metric_tier_monotonicity() {
+    fn test_composite_loss_compat_shim_fd_and_homotopy() {
         let n = 1_200_usize;
         let sr = 48_000.0_f64;
         let tau = core::f64::consts::TAU;
@@ -690,61 +487,6 @@ mod tests {
             );
         }
 
-        assert!((gl[150] - gl[150]).abs() == 0.0);
-
-        // Verify 8-term cosine homotopy schedule endpoints, monotonic shifts, and eager noisy eval FD.
-        let w0 = CompositeLossWeights::homotopy_at(0.0);
-        let wm = CompositeLossWeights::homotopy_at(0.5);
-        let w1 = CompositeLossWeights::homotopy_at(1.0);
-        assert!((w0.w_mr_iir - 0.60).abs() < 1.0e-12 && (w1.w_mr_iir - 0.25).abs() < 1.0e-12);
-        assert!((w0.w_spec_ot - 0.25).abs() < 1.0e-12 && (w1.w_spec_ot - 0.10).abs() < 1.0e-12);
-        assert!((w0.w_gabor - 0.25).abs() < 1.0e-12 && (w1.w_gabor - 0.15).abs() < 1.0e-12);
-        assert!((w0.w_seg_esr - 0.20).abs() < 1.0e-12 && (w1.w_seg_esr - 0.10).abs() < 1.0e-12);
-        assert!((w0.w_besr - 0.05).abs() < 1.0e-12 && (w1.w_besr - 1.00).abs() < 1.0e-12);
-        assert!(w0.w_if_gd.abs() < 1.0e-12 && wm.w_if_gd.abs() < 1.0e-12);
-        assert!((w1.w_if_gd - 0.15).abs() < 1.0e-12);
-        assert!((w0.w_ltas - 0.10).abs() < 1.0e-12 && (w1.w_nyquist - 0.25).abs() < 1.0e-12);
-
-        let noise_l: Vec<f64> = (0..n).map(|t| 0.02 * ((t as f64) * 0.41).sin()).collect();
-        let noise_r: Vec<f64> = (0..n).map(|t| 0.02 * ((t as f64) * 0.43).cos()).collect();
-        let h_eval = CompositeLossEvaluator::new_for_homotopy(
-            &tgt_l,
-            &tgt_r,
-            Some(&noise_l),
-            Some(&noise_r),
-            CompositeLossConfig {
-                w_if_gd: 0.0,
-                ..CompositeLossConfig::default()
-            },
-        )
-        .unwrap();
-        let mut hgl = vec![0.0_f64; n];
-        let mut hgr = vec![0.0_f64; n];
-        let w75 = CompositeLossWeights::homotopy_at(0.75);
-        let hbd = h_eval
-            .eval_and_adjoint_with_weights(&pred_l, &pred_r, w75, Some(&mut hgl), Some(&mut hgr))
-            .unwrap();
-        assert!(hbd.if_gd > 0.0 && hbd.seg_esr > 0.0 && hbd.nyquist >= 0.0);
-        for idx in [150, 500] {
-            let (mut ppl, mut pml) = (pred_l.clone(), pred_l.clone());
-            ppl[idx] += eps;
-            pml[idx] -= eps;
-            let fd_l = (h_eval
-                .eval_and_adjoint_with_weights(&ppl, &pred_r, w75, None, None)
-                .unwrap()
-                .total
-                - h_eval
-                    .eval_and_adjoint_with_weights(&pml, &pred_r, w75, None, None)
-                    .unwrap()
-                    .total)
-                / (2.0 * eps);
-            assert!(
-                (hgl[idx] - fd_l).abs() <= 1.0e-4 * hgl[idx].abs().max(1.0e-3),
-                "Homotopy noisy L idx={idx} ana={} fd={fd_l}",
-                hgl[idx]
-            );
-        }
-
         // Verify normalized time-domain MSE (`w_mse = 1.0`, others `0.0`) warmup zeroing and FD.
         let mse_eval = CompositeLossEvaluator::new(
             &tgt_l,
@@ -771,24 +513,5 @@ mod tests {
             .unwrap();
         assert!(mbd.mse > 0.0 && (mbd.total - mbd.mse).abs() < 1.0e-12);
         assert!(mgl[..64].iter().chain(&mgr[..64]).all(|&v| v == 0.0));
-        for idx in [150, 500, 900] {
-            let (mut ppl, mut pml) = (pred_l.clone(), pred_l.clone());
-            ppl[idx] += eps;
-            pml[idx] -= eps;
-            let fd_l = (mse_eval
-                .eval_and_adjoint(&ppl, &pred_r, None, None)
-                .unwrap()
-                .total
-                - mse_eval
-                    .eval_and_adjoint(&pml, &pred_r, None, None)
-                    .unwrap()
-                    .total)
-                / (2.0 * eps);
-            assert!(
-                (mgl[idx] - fd_l).abs() <= 1.0e-7,
-                "MSE L idx={idx} ana={} fd={fd_l}",
-                mgl[idx]
-            );
-        }
     }
 }

@@ -17,7 +17,7 @@ pub use solve::{
 mod tests {
     use super::*;
     use crate::control::stability::StageTargetBounds;
-    use crate::losses::{CompositeLossConfig, CompositeLossEvaluator, CompositeLossWeights};
+    use crate::perceptual::loss::{SharedUattLossEvaluator, UattLossConfig, UattLossWeights};
     use crate::runner::TrainRunner;
     use crate::solver::model::{KautzPairF64, SonaModelF64};
     use crate::solver::pass5_emit::{Pass5EmitConfig, encode_model_to_dnam_bin};
@@ -168,35 +168,36 @@ mod tests {
             .enumerate()
             .map(|(i, &v)| 0.68 * v - 0.03 * ((i as f64) * 0.23).sin())
             .collect();
-        let loss_eval = CompositeLossEvaluator::new(
+        let dry_guide: Vec<f64> = (0..n).map(|i| 0.5 * (in_l[i] + in_r[i])).collect();
+        let weights = UattLossWeights {
+            w_phase_lock: 1.0,
+            w_ltas_erb: 0.25,
+            w_harm_fine: 0.15,
+            w_skew_5view: 0.0,
+            w_dyn_env: 0.25,
+            w_mod_am: 0.0,
+            w_bispectrum: 0.0,
+            w_fm_spin: 0.0,
+            w_stereo: 0.0,
+            w_env_ot: 0.0,
+            w_oob: 0.10,
+            w_rba: 0.0,
+            w_tf_sinkhorn: 0.0,
+            w_mse: 0.0,
+        };
+        let loss_eval = SharedUattLossEvaluator::new(
+            &dry_guide,
             &target_l,
             &target_r,
-            CompositeLossConfig {
+            UattLossConfig {
                 sample_rate_hz: sr,
-                warmup_frames: 24,
-                w_besr: 1.0,
-                w_mr_iir: 0.35,
-                w_spec_ot: 0.0,
-                w_gabor: 0.15,
-                w_if_gd: 0.0,
-                w_ltas: 0.10,
-                w_seg_esr: 0.15,
-                w_nyquist: 0.10,
-                ..CompositeLossConfig::default()
+                warmup: 24,
+                is_stereo: false,
+                weights,
+                ..UattLossConfig::default()
             },
         )
         .unwrap();
-        let weights = CompositeLossWeights::from_config(&CompositeLossConfig {
-            w_besr: 1.0,
-            w_mr_iir: 0.35,
-            w_spec_ot: 0.0,
-            w_gabor: 0.15,
-            w_if_gd: 0.0,
-            w_ltas: 0.10,
-            w_seg_esr: 0.15,
-            w_nyquist: 0.10,
-            ..CompositeLossConfig::default()
-        });
 
         // Isolated non-cancelling Block 0 PHS & Block 1 Linear `slot = 1` (`svf_k`) accuracy check.
         for (label, target_q, k_nl) in [

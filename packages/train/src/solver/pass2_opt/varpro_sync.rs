@@ -6,7 +6,7 @@ mod basis;
 
 use crate::error::TrainError;
 use crate::gpu::abi::FEATURE_VEC4_STRIDE;
-use crate::losses::{CompositeLossEvaluator, CompositeLossWeights};
+use crate::perceptual::loss::{SharedUattLossEvaluator, UattLossWeights};
 use crate::runner::TrainRunner;
 
 use super::super::model::cascade::{downsample_lane_2x_f64, sanitize_unit_f64};
@@ -25,8 +25,8 @@ use basis::{
 pub(super) struct VarProSyncCtx<'a> {
     pub runner: &'a TrainRunner,
     pub pairs: StereoTrainingPairs<'a>,
-    pub loss_eval: &'a CompositeLossEvaluator,
-    pub weights: CompositeLossWeights,
+    pub loss_eval: &'a SharedUattLossEvaluator,
+    pub weights: UattLossWeights,
     pub warmup: usize,
 }
 
@@ -404,7 +404,7 @@ pub(super) fn refresh_tier_readouts_varpro(
     }
     let prev_loss = ctx
         .loss_eval
-        .eval_and_adjoint_with_weights(&base_buf.pred_l, &base_buf.pred_r, ctx.weights, None, None)?
+        .eval_and_adjoint(&base_buf.pred_l, &base_buf.pred_r, &ctx.weights, None, None)?
         .total;
     if !prev_loss.is_finite() {
         return Ok(false);
@@ -434,13 +434,7 @@ pub(super) fn refresh_tier_readouts_varpro(
         )?;
         let cand_loss = ctx
             .loss_eval
-            .eval_and_adjoint_with_weights(
-                &cand_buf.pred_l,
-                &cand_buf.pred_r,
-                ctx.weights,
-                None,
-                None,
-            )?
+            .eval_and_adjoint(&cand_buf.pred_l, &cand_buf.pred_r, &ctx.weights, None, None)?
             .total;
         if cand_loss.is_finite() && cand_loss <= prev_loss {
             *model = cand_model;
@@ -453,7 +447,7 @@ pub(super) fn refresh_tier_readouts_varpro(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::losses::CompositeLossConfig;
+    use crate::perceptual::loss::UattLossConfig;
 
     #[test]
     fn test_varpro_sync_recovers_1x_2x_linear_fir_kautz_and_gates_op_t() {
@@ -500,17 +494,18 @@ mod tests {
         oracle.kautz[0].c_re_r = -0.18;
         oracle.kautz[0].c_im_r = 0.22;
 
+        use crate::perceptual::loss::UattLossConfig;
+
         for (tier_idx, q_count) in [(0_usize, 4_usize), (1_usize, 6_usize)] {
             let tgt_buf = eval_model_pass2_audio(&runner, &oracle, &in_l, &in_r, q_count).unwrap();
-            let loss_eval = CompositeLossEvaluator::new_for_homotopy(
+            let loss_eval = SharedUattLossEvaluator::new_with_noise_pair(
                 &tgt_buf.pred_l,
                 &tgt_buf.pred_r,
                 None,
-                None,
-                CompositeLossConfig {
+                UattLossConfig {
                     sample_rate_hz: 48_000.0,
-                    warmup_frames: warmup,
-                    ..CompositeLossConfig::default()
+                    warmup,
+                    ..UattLossConfig::default()
                 },
             )
             .unwrap();
@@ -523,7 +518,7 @@ mod tests {
                     target_r: &tgt_buf.pred_r,
                 },
                 loss_eval: &loss_eval,
-                weights: CompositeLossWeights::homotopy_at(1.0),
+                weights: UattLossWeights::homotopy_at(1.0),
                 warmup,
             };
 
@@ -541,13 +536,7 @@ mod tests {
             assert!(accepted, "tier {tier_idx} VarPro refresh should accept");
             let post_buf = eval_model_pass2_audio(&runner, &fitted, &in_l, &in_r, q_count).unwrap();
             let post_bd = loss_eval
-                .eval_and_adjoint_with_weights(
-                    &post_buf.pred_l,
-                    &post_buf.pred_r,
-                    ctx.weights,
-                    None,
-                    None,
-                )
+                .eval_and_adjoint(&post_buf.pred_l, &post_buf.pred_r, &ctx.weights, None, None)
                 .unwrap();
             let l2_num: f64 = post_buf.pred_l[warmup..]
                 .iter()
@@ -561,17 +550,17 @@ mod tests {
                 .max(1.0e-12);
             assert!(
                 post_bd.total < 1.0e-3 && (l2_num / l2_den) < 5.0e-6,
-                "tier {tier_idx} VarPro failed: total={} besr={} (esr_l={:.3e}) mr_iir={} spec_ot={} gabor={} ltas={} if_gd={} seg_esr={} nyq={} | c_re_l={} (ora={}) c_im_l={} (ora={})",
+                "tier {tier_idx} VarPro failed: total={} phase_lock={} (esr_l={:.3e}) ltas_erb={} harm_fine={} dyn_env={} fm_spin={} env_ot={} oob={} rba={} | c_re_l={} (ora={}) c_im_l={} (ora={})",
                 post_bd.total,
-                post_bd.besr,
+                post_bd.phase_lock,
                 l2_num / l2_den,
-                post_bd.mr_iir,
-                post_bd.spec_ot,
-                post_bd.gabor,
-                post_bd.ltas,
-                post_bd.if_gd,
-                post_bd.seg_esr,
-                post_bd.nyquist,
+                post_bd.ltas_erb,
+                post_bd.harm_fine,
+                post_bd.dyn_env,
+                post_bd.fm_spin,
+                post_bd.env_ot,
+                post_bd.oob,
+                post_bd.rba,
                 fitted.kautz[0].c_re_l,
                 oracle.kautz[0].c_re_l,
                 fitted.kautz[0].c_im_l,
@@ -587,10 +576,10 @@ mod tests {
             let second_buf =
                 eval_model_pass2_audio(&runner, &fitted, &in_l, &in_r, q_count).unwrap();
             let second_loss = loss_eval
-                .eval_and_adjoint_with_weights(
+                .eval_and_adjoint(
                     &second_buf.pred_l,
                     &second_buf.pred_r,
-                    ctx.weights,
+                    &ctx.weights,
                     None,
                     None,
                 )
@@ -604,15 +593,14 @@ mod tests {
         coupled.transport_quads[0].g_loop = 0.4;
         coupled.transport_quads[0].wet_tap_l = [0.5, 0.0, 0.0, 0.0];
         let tgt_c = eval_model_pass2_audio(&runner, &coupled, &in_l, &in_r, 4).unwrap();
-        let loss_c = CompositeLossEvaluator::new_for_homotopy(
+        let loss_c = SharedUattLossEvaluator::new_with_noise_pair(
             &tgt_c.pred_l,
             &tgt_c.pred_r,
             None,
-            None,
-            CompositeLossConfig {
+            UattLossConfig {
                 sample_rate_hz: 48_000.0,
-                warmup_frames: warmup,
-                ..CompositeLossConfig::default()
+                warmup,
+                ..UattLossConfig::default()
             },
         )
         .unwrap();
@@ -625,7 +613,7 @@ mod tests {
                 target_r: &tgt_c.pred_r,
             },
             loss_eval: &loss_c,
-            weights: CompositeLossWeights::homotopy_at(1.0),
+            weights: UattLossWeights::homotopy_at(1.0),
             warmup,
         };
         assert!(!refresh_tier_readouts_varpro(&ctx_c, &mut coupled, 0, true).unwrap());
@@ -693,15 +681,14 @@ mod tests {
             oracle.kautz[k].c_re_r = c_re;
         }
         let tgt_buf = eval_model_pass2_audio(&runner, &oracle, &in_l, &in_r, 6).unwrap();
-        let loss_eval = CompositeLossEvaluator::new_for_homotopy(
+        let loss_eval = SharedUattLossEvaluator::new_with_noise_pair(
             &tgt_buf.pred_l,
             &tgt_buf.pred_r,
             None,
-            None,
-            CompositeLossConfig {
+            UattLossConfig {
                 sample_rate_hz: 48_000.0,
-                warmup_frames: warmup,
-                ..CompositeLossConfig::default()
+                warmup,
+                ..UattLossConfig::default()
             },
         )
         .unwrap();
@@ -714,7 +701,7 @@ mod tests {
                 target_r: &tgt_buf.pred_r,
             },
             loss_eval: &loss_eval,
-            weights: CompositeLossWeights::homotopy_at(1.0),
+            weights: UattLossWeights::homotopy_at(1.0),
             warmup,
         };
 

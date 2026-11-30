@@ -1,0 +1,359 @@
+//! Unified Auditory Target Fidelity (`8-Domain UATT`) evaluator combining `MinPhaseErbletBank`,
+//! `5-View` Multi-Register asymmetry, `R = 3` repeatability baselines, and `TierFidelityProfile`
+//! (`ref[qual.uatt.eight-domains]`, `ref[qual.uatt.repeatability]`).
+
+pub mod domains;
+pub mod repeatability;
+pub mod summary;
+
+use dnam_vm::Tier;
+
+use crate::error::TrainError;
+use crate::perceptual::erblet::{ErbletStereoOutputs, ErbletWorkspace, MinPhaseErbletBank};
+use crate::perceptual::registers::{RegisterBank, RegisterWorkspace};
+use domains::{aggregate_domain_metrics, eval_raw_pair_metrics};
+use repeatability::{DryGuide, RepeatabilityBaseline};
+use summary::UattSummary;
+
+pub use domains::UattDomainMetrics;
+pub use repeatability::{
+    ACTIVE_FLOOR_REL_SQ, DryGuide as UattDryGuide, PLUS_ONE_DB_SAFETY_LINEAR,
+    RepeatabilityBaseline as UattRepeatabilityBaseline,
+};
+pub use summary::{
+    TierArtifactsFidelity, TierDynamicsFidelity, TierFidelityProfile, TierModulationAmFidelity,
+    TierPitchMotionFidelity, TierRepeatabilityFidelity, TierStereoFidelity, TierToneFidelity,
+    TierWaveshapeFidelity, UattSummary as UattTierSummary, UattThresholds,
+    check_uatt_adjacent_monotone, is_uatt_pair_monotone, project_36erb_to_dnpr_q20_i8,
+};
+
+/// Reusable 8-Domain UATT perceptual evaluator bound to a target `(dry, target_l, target_r)`
+/// and optional `R = 3` repeatability baseline.
+#[derive(Clone, Debug)]
+pub struct UattEvaluator {
+    bank: MinPhaseErbletBank,
+    reg_bank: RegisterBank,
+    guide: DryGuide,
+    baseline: RepeatabilityBaseline,
+    target_l: Vec<f64>,
+    target_r: Vec<f64>,
+    target_out: ErbletStereoOutputs,
+    is_stereo: bool,
+}
+
+impl UattEvaluator {
+    /// Builds a deterministic [`UattEvaluator`] from `(dry_guide, target_l, target_r)`.
+    pub fn new(
+        dry_guide: &[f64],
+        target_l: &[f64],
+        target_r: &[f64],
+        sample_rate_hz: f64,
+        external_noise_sq: f64,
+        is_stereo: bool,
+    ) -> Result<Self, TrainError> {
+        let len = target_l.len();
+        if len == 0 || target_r.len() != len || dry_guide.len() != len {
+            return Err(TrainError::InvalidDimensions {
+                context: "UattEvaluator::new",
+                expected: len.max(1),
+                actual: target_r.len().min(dry_guide.len()),
+            });
+        }
+        let bank = MinPhaseErbletBank::new(len, sample_rate_hz)?;
+        let reg_bank = RegisterBank::new(len, bank.n_fft, sample_rate_hz)?;
+        let guide = DryGuide::new(dry_guide, sample_rate_hz);
+        let energy_sum = target_l.iter().map(|&v| v * v).sum::<f64>()
+            + target_r.iter().map(|&v| v * v).sum::<f64>();
+        let active_rms = (energy_sum / ((2 * len) as f64)).sqrt().max(1.0e-9);
+        let baseline =
+            RepeatabilityBaseline::deterministic(active_rms, sample_rate_hz, external_noise_sq);
+        let mut ws = ErbletWorkspace::new(&bank);
+        let mut target_out = ErbletStereoOutputs::new(&bank);
+        bank.forward_stereo(target_l, target_r, &mut ws, &mut target_out)?;
+        Ok(Self {
+            bank,
+            reg_bank,
+            guide,
+            baseline,
+            target_l: target_l.to_vec(),
+            target_r: target_r.to_vec(),
+            target_out,
+            is_stereo,
+        })
+    }
+
+    /// Builds a repeatability-calibrated [`UattEvaluator`] from `R = 3` nominal + optional quiet runs.
+    pub fn with_r3_repeatability(
+        dry_guide: &[f64],
+        nominal_runs: &[(&[f64], &[f64]); 3],
+        quiet_runs: Option<&[(&[f64], &[f64]); 3]>,
+        sample_rate_hz: f64,
+        external_noise_sq: f64,
+        is_stereo: bool,
+    ) -> Result<Self, TrainError> {
+        let len = nominal_runs[0].0.len();
+        if len == 0 || dry_guide.len() != len {
+            return Err(TrainError::InvalidDimensions {
+                context: "UattEvaluator::with_r3_repeatability",
+                expected: len.max(1),
+                actual: dry_guide.len(),
+            });
+        }
+        let bank = MinPhaseErbletBank::new(len, sample_rate_hz)?;
+        let reg_bank = RegisterBank::new(len, bank.n_fft, sample_rate_hz)?;
+        let guide = DryGuide::new(dry_guide, sample_rate_hz);
+        let baseline = RepeatabilityBaseline::from_r3_runs(
+            &bank,
+            &reg_bank,
+            &guide,
+            nominal_runs,
+            quiet_runs,
+            external_noise_sq,
+        )?;
+        let mut ws = ErbletWorkspace::new(&bank);
+        let mut target_out = ErbletStereoOutputs::new(&bank);
+        bank.forward_stereo(
+            nominal_runs[0].0,
+            nominal_runs[0].1,
+            &mut ws,
+            &mut target_out,
+        )?;
+        Ok(Self {
+            bank,
+            reg_bank,
+            guide,
+            baseline,
+            target_l: nominal_runs[0].0.to_vec(),
+            target_r: nominal_runs[0].1.to_vec(),
+            target_out,
+            is_stereo,
+        })
+    }
+
+    /// Returns the calibrated repeatability baseline.
+    #[inline]
+    #[must_use]
+    pub const fn baseline(&self) -> &RepeatabilityBaseline {
+        &self.baseline
+    }
+
+    /// Evaluates all 8 perceptual domains for `(model_l, model_r)` at `tier`.
+    pub fn evaluate(
+        &self,
+        tier: Tier,
+        model_l: &[f64],
+        model_r: &[f64],
+        is_holdout: bool,
+    ) -> Result<UattSummary, TrainError> {
+        if model_l.len() != self.bank.sig_len || model_r.len() != self.bank.sig_len {
+            return Err(TrainError::InvalidDimensions {
+                context: "UattEvaluator::evaluate",
+                expected: self.bank.sig_len,
+                actual: model_l.len().min(model_r.len()),
+            });
+        }
+        let mut ws = ErbletWorkspace::new(&self.bank);
+        let mut reg_ws = RegisterWorkspace::new(&self.reg_bank);
+        let mut model_out = ErbletStereoOutputs::new(&self.bank);
+        self.bank
+            .forward_stereo(model_l, model_r, &mut ws, &mut model_out)?;
+        let raw = eval_raw_pair_metrics(
+            &self.bank,
+            (&self.reg_bank, &mut reg_ws),
+            &self.guide,
+            (&self.target_out, &model_out),
+            (&self.target_l, &self.target_r),
+            (model_l, model_r),
+            (
+                self.baseline.active_perceptual_floor_sq,
+                Some(&self.baseline),
+            ),
+        )?;
+        let domains = aggregate_domain_metrics(&self.bank, &raw, &self.baseline);
+        Ok(UattSummary::from_domains(
+            tier,
+            domains,
+            self.baseline.mean_gamma_phase,
+            self.baseline.env_repeat_db,
+            self.is_stereo,
+            is_holdout,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::f64::consts::PI;
+
+    use super::*;
+
+    fn build_test_stimulus(n: usize, sr: f64) -> Vec<f64> {
+        let freqs = [82.41, 164.81, 329.63, 659.25, 1318.5, 2637.0];
+        let dur = (n as f64) / sr;
+        (0..n)
+            .map(|i| {
+                let t = (i as f64) / sr;
+                let frac = t / dur.max(1.0e-6);
+                let env = if frac < 0.45 {
+                    0.9
+                } else if frac < 0.78 {
+                    0.25
+                } else {
+                    0.06
+                };
+                let s: f64 = freqs
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &f)| (1.0 / ((k + 1) as f64)) * (2.0 * PI * f * t).sin())
+                    .sum();
+                env * s * 0.35
+            })
+            .collect()
+    }
+
+    // verify[qual.uatt.eight-domains]
+    #[test]
+    fn test_uatt_eight_domains_polarity_itd_subsonic_alias_and_incoherent_rotary() {
+        let sr = 48_000.0_f64;
+        let n = 32_768_usize;
+        let dry = build_test_stimulus(n, sr);
+        let amp: Vec<f64> = dry.iter().map(|&v| (1.6 * v).tanh() * 0.75).collect();
+
+        // 1. Deterministic clean amp: identical passes, 180-deg flip triggers +6.0 dB PhaseLock,
+        //    10 Hz subsonic triggers Domain 8 Subsonic, L<->R ITD swap triggers Domain 6 IPD.
+        let mut lag_r = vec![0.0_f64; n];
+        lag_r[24..].copy_from_slice(&amp[..n - 24]);
+        let eval_det = UattEvaluator::new(&dry, &amp, &lag_r, sr, 0.0, true).unwrap();
+        let s_id = eval_det.evaluate(Tier::Ultra, &amp, &lag_r, false).unwrap();
+        assert!(s_id.meets_reference_profile);
+        assert!(s_id.domains.phase_lock_db <= -110.0);
+
+        let inv_l: Vec<f64> = amp.iter().map(|&v| -v).collect();
+        let inv_r: Vec<f64> = lag_r.iter().map(|&v| -v).collect();
+        let s_flip = eval_det
+            .evaluate(Tier::Ultra, &inv_l, &inv_r, false)
+            .unwrap();
+        assert!(
+            s_flip.domains.phase_lock_db > 5.0,
+            "polarity flip PhaseLock={}",
+            s_flip.domains.phase_lock_db
+        );
+
+        let s_swap = eval_det.evaluate(Tier::Ultra, &lag_r, &amp, false).unwrap();
+        assert!(
+            s_swap.domains.stereo_ipd_err > 0.3,
+            "L<->R ITD swap IPD={}",
+            s_swap.domains.stereo_ipd_err
+        );
+
+        let amp_sub: Vec<f64> = amp
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| v + 0.08 * (2.0 * PI * 10.0 * (i as f64) / sr).sin())
+            .collect();
+        let eval_mono = UattEvaluator::new(&dry, &amp, &amp, sr, 0.0, false).unwrap();
+        let s_sub = eval_mono
+            .evaluate(Tier::Ultra, &amp_sub, &amp_sub, false)
+            .unwrap();
+        assert!(
+            s_sub.domains.subsonic_db > 8.0,
+            "10 Hz subsonic={}",
+            s_sub.domains.subsonic_db
+        );
+
+        // 2. -45 dB spurious tone @ 7.31 kHz caught by Domain 8 Zwicker aliasing with exact peak Hz.
+        let alias_amp: Vec<f64> = amp
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| v + 0.01 * (2.0 * PI * 7_310.0 * (i as f64) / sr).sin())
+            .collect();
+        let s_alias = eval_mono
+            .evaluate(Tier::Ultra, &alias_amp, &alias_amp, false)
+            .unwrap();
+        assert!(
+            s_alias.domains.alias_zwicker_db > 5.0
+                && (s_alias.domains.alias_peak_hz - 7_310.0).abs() < 100.0,
+            "alias={} dB @ {} Hz",
+            s_alias.domains.alias_zwicker_db,
+            s_alias.domains.alias_peak_hz
+        );
+
+        // 3. Free-running rotary R=3 repeatability: random phase relaxes PhaseLock to -120 dB
+        //    while catching mono collapse (`L == R`) via Domain 6 stereo metrics.
+        let rotary = |ph0: f64, mono: bool| -> (Vec<f64>, Vec<f64>) {
+            let mut l = Vec::with_capacity(n);
+            let mut r = Vec::with_capacity(n);
+            for (i, &v) in dry.iter().enumerate() {
+                let ph = 2.0 * PI * 6.0 * (i as f64) / sr + ph0;
+                let gl = 0.62 + 0.38 * ph.cos();
+                let gr = if mono { gl } else { 0.62 + 0.38 * ph.sin() };
+                l.push(gl * v);
+                r.push(gr * v);
+            }
+            (l, r)
+        };
+        let (r1l, r1r) = rotary(0.2, false);
+        let (r2l, r2r) = rotary(2.3, false);
+        let (r3l, r3r) = rotary(4.4, false);
+        let (r4l, r4r) = rotary(5.7, false);
+        let (rml, rmr) = rotary(1.1, true);
+        let eval_rot = UattEvaluator::with_r3_repeatability(
+            &dry,
+            &[(&r1l, &r1r), (&r2l, &r2r), (&r3l, &r3r)],
+            None,
+            sr,
+            0.0,
+            true,
+        )
+        .unwrap();
+        let s_rot_ok = eval_rot.evaluate(Tier::Ultra, &r4l, &r4r, false).unwrap();
+        assert_eq!(s_rot_ok.domains.phase_lock_db, -120.0);
+        let s_rot_mono = eval_rot.evaluate(Tier::Ultra, &rml, &rmr, false).unwrap();
+        assert!(
+            s_rot_mono.domains.stereo_ild_mod_db > 1.0 || s_rot_mono.domains.stereo_ipd_err > 0.1,
+            "mono collapse missed: ild_mod={} ipd={}",
+            s_rot_mono.domains.stereo_ild_mod_db,
+            s_rot_mono.domains.stereo_ipd_err
+        );
+
+        // 4. Steep narrowband burst (`600 Hz` only): unexcited macro stopbands with
+        //    sub--40 dB residual must not corrupt `phase_lock_db`, while `> -40 dB` leakage flags.
+        let bp_tgt: Vec<f64> = (0..n)
+            .map(|i| {
+                let win = 0.5 * (1.0 - (2.0 * PI * (i as f64) / ((n - 1) as f64)).cos());
+                0.5 * win * (2.0 * PI * 600.0 * (i as f64) / sr).sin()
+            })
+            .collect();
+        let bp_good: Vec<f64> = bp_tgt
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| 0.99 * v + 1.0e-3 * (2.0 * PI * 120.0 * (i as f64) / sr).sin())
+            .collect();
+        let bp_leak: Vec<f64> = bp_tgt
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| v + 0.08 * (2.0 * PI * 120.0 * (i as f64) / sr).sin())
+            .collect();
+        let eval_bp = UattEvaluator::new(&bp_tgt, &bp_tgt, &bp_tgt, sr, 0.0, false).unwrap();
+        let s_bp_good = eval_bp
+            .evaluate(Tier::Ultra, &bp_good, &bp_good, false)
+            .unwrap();
+        assert!(
+            s_bp_good.domains.phase_lock_db < -35.0
+                && s_bp_good.domains.macro_phase_lock_db[0] <= -119.0,
+            "bp_good phase_lock={} macro={:?}",
+            s_bp_good.domains.phase_lock_db,
+            s_bp_good.domains.macro_phase_lock_db
+        );
+        let s_bp_leak = eval_bp
+            .evaluate(Tier::Ultra, &bp_leak, &bp_leak, false)
+            .unwrap();
+        assert!(
+            s_bp_leak.domains.phase_lock_db > 10.0
+                && s_bp_leak.domains.macro_phase_lock_db[0] > 10.0,
+            "bp_leak missed: phase_lock={} macro={:?}",
+            s_bp_leak.domains.phase_lock_db,
+            s_bp_leak.domains.macro_phase_lock_db
+        );
+    }
+}

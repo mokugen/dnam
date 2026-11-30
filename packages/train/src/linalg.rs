@@ -4,6 +4,7 @@
 pub mod adamw;
 pub mod cholesky;
 pub mod coords;
+pub mod entmax;
 pub mod lbfgs;
 pub mod spectral_kkt;
 pub mod ssbroyden;
@@ -17,6 +18,10 @@ pub use cholesky::{
     solve_uplo_u_cholesky_2ch, symv_uplo_u,
 };
 pub use coords::{OptResult, ParamBoundSpec, ScaledCoordSpace};
+pub use entmax::{
+    Entmax15Result, entmax15_forward, entmax15_forward_into, entmax15_vjp_into, log_softmax_into,
+    log_softmax_vjp_into, logsumexp,
+};
 pub use lbfgs::{
     LbfgsConfig, LbfgsResult, TwoLoopLbfgs, WhitenedLbfgs, diag_precond_f32_from_jac,
     step_runner_inner_opt, step_runner_inner_opt_precond,

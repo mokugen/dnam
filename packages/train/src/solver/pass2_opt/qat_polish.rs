@@ -6,7 +6,7 @@
 use crate::error::TrainError;
 use crate::linalg::adamw::{AdamWConfig, AdamWState, cosine_lr_with_warmup};
 use crate::linalg::coords::ScaledCoordSpace;
-use crate::losses::{CompositeLossEvaluator, CompositeLossWeights};
+use crate::perceptual::loss::{SharedUattLossEvaluator, UattLossWeights};
 use crate::runner::TrainRunner;
 
 use super::super::model::{
@@ -33,8 +33,8 @@ pub(super) fn run_pass2_ste_qat_polish(
     runner: &TrainRunner,
     model: &mut SonaModelF64,
     pairs: &StereoTrainingPairs<'_>,
-    loss_eval: &CompositeLossEvaluator,
-    weights: CompositeLossWeights,
+    loss_eval: &SharedUattLossEvaluator,
+    weights: UattLossWeights,
     layout: &ThetaLayout,
     config: Pass2OptConfig,
 ) -> Result<QatPolishOutcome, TrainError> {
@@ -49,25 +49,19 @@ pub(super) fn run_pass2_ste_qat_polish(
     let mut gl = vec![0.0_f64; n];
     let mut gr = vec![0.0_f64; n];
     let base_bd = if steps > 0 {
-        loss_eval.eval_and_adjoint_with_weights(
+        loss_eval.eval_and_adjoint(
             &base_buf.pred_l,
             &base_buf.pred_r,
-            weights,
+            &weights,
             Some(&mut gl),
             Some(&mut gr),
         )?
     } else {
-        loss_eval.eval_and_adjoint_with_weights(
-            &base_buf.pred_l,
-            &base_buf.pred_r,
-            weights,
-            None,
-            None,
-        )?
+        loss_eval.eval_and_adjoint(&base_buf.pred_l, &base_buf.pred_r, &weights, None, None)?
     };
     let baseline_loss = base_bd.total;
     let mut best_loss = baseline_loss;
-    let mut best_besr_db = 10.0 * base_bd.besr.max(1.0e-12).log10();
+    let mut best_besr_db = 10.0 * base_bd.phase_lock.max(1.0e-12).log10();
 
     if steps == 0 || !layout.is_fp16_wire.iter().any(|&is_fp16| is_fp16) || layout.dim() == 0 {
         return Ok(QatPolishOutcome {
@@ -140,25 +134,19 @@ pub(super) fn run_pass2_ste_qat_polish(
         let bd = if need_grad {
             gl.fill(0.0);
             gr.fill(0.0);
-            loss_eval.eval_and_adjoint_with_weights(
+            loss_eval.eval_and_adjoint(
                 &next_buf.pred_l,
                 &next_buf.pred_r,
-                weights,
+                &weights,
                 Some(&mut gl),
                 Some(&mut gr),
             )?
         } else {
-            loss_eval.eval_and_adjoint_with_weights(
-                &next_buf.pred_l,
-                &next_buf.pred_r,
-                weights,
-                None,
-                None,
-            )?
+            loss_eval.eval_and_adjoint(&next_buf.pred_l, &next_buf.pred_r, &weights, None, None)?
         };
         if bd.total.is_finite() && bd.total < best_loss {
             best_loss = bd.total;
-            best_besr_db = 10.0 * bd.besr.max(1.0e-12).log10();
+            best_besr_db = 10.0 * bd.phase_lock.max(1.0e-12).log10();
             best_model = work_model.clone();
         }
         current_buf = next_buf;
@@ -179,7 +167,7 @@ pub(super) fn run_pass2_ste_qat_polish(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::losses::CompositeLossConfig;
+    use crate::perceptual::loss::UattLossConfig;
 
     #[test]
     fn test_ste_qat_polish_zero_steps_noop_monotone_non_regression_and_fp16_idempotent() {
@@ -189,13 +177,14 @@ mod tests {
         let in_r: Vec<f64> = (0..n).map(|t| 0.35 * ((t as f64) * 0.11).cos()).collect();
         let tgt_l: Vec<f64> = in_l.iter().map(|&v| 0.8 * v).collect();
         let tgt_r: Vec<f64> = in_r.iter().map(|&v| 0.65 * v).collect();
-        let loss_eval = CompositeLossEvaluator::new(
+        let loss_eval = SharedUattLossEvaluator::new_with_noise_pair(
             &tgt_l,
             &tgt_r,
-            CompositeLossConfig {
+            None,
+            UattLossConfig {
                 sample_rate_hz: 48_000.0,
-                warmup_frames: 16,
-                ..CompositeLossConfig::default()
+                warmup: 16,
+                ..UattLossConfig::default()
             },
         )
         .unwrap();
@@ -214,7 +203,7 @@ mod tests {
             target_l: &tgt_l,
             target_r: &tgt_r,
         };
-        let w = CompositeLossWeights::homotopy_at(1.0);
+        let w = UattLossWeights::homotopy_at(1.0);
 
         let mut m_noop = base.clone();
         let cfg0 = Pass2OptConfig {

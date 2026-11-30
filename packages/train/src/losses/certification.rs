@@ -4,12 +4,9 @@
 use dnam_vm::Tier;
 
 use crate::error::TrainError;
+use crate::perceptual::UattEvaluator;
 
-use super::bezout::{
-    compute_besr_channel, compute_seg_esr_channel_db_with_gaps, evaluate_noise_qualified_besr,
-};
 use super::ltas::{Welch33TargetCache, compute_ltas_channel};
-use super::mr_iir::{MrIirTargetCache, compute_mr_iir_channel_with_gaps};
 
 /// Schroeder `T60` (`-60 dB`) amplitude completion threshold $10^{-60/20} = 10^{-3}$ relative to
 /// active target RMS used to detect dead-silent post-decay interiors inside dry-silent gaps.
@@ -232,8 +229,92 @@ pub struct TierCertificationReport {
     pub meets_floor: bool,
 }
 
-/// Evaluates all 4 canonical metrics (`bESR`, `MR-IIR`, `LTAS`, `SegESR`) for a single tier output
-/// channel, optionally gating noiseless post-`T60` dry-silent gaps via `gap_mask`.
+fn eval_seg_esr_with_gaps_db(
+    pred: &[f64],
+    target: &[f64],
+    noise: Option<&[f64]>,
+    sample_rate_hz: f64,
+    warmup: usize,
+    eff_gaps: Option<&DrySilentGapMask>,
+) -> f64 {
+    let n = pred.len().min(target.len());
+    if n <= warmup {
+        return f64::INFINITY;
+    }
+    if let Some(gaps) = eff_gaps {
+        let gap_ceil = POST_T60_GAP_AMP_RATIO * gaps.active_target_rms;
+        for &(s, e) in &gaps.spans {
+            let ss = s.max(warmup).min(n);
+            let ee = e.min(n);
+            if ee > ss {
+                let p_rms =
+                    (pred[ss..ee].iter().map(|&v| v * v).sum::<f64>() / ((ee - ss) as f64)).sqrt();
+                if !p_rms.is_finite() || p_rms > gap_ceil {
+                    return f64::INFINITY;
+                }
+            }
+        }
+    }
+
+    let win = ((0.020 * sample_rate_hz).round() as usize).max(16);
+    let hop = (win / 2).max(8);
+    let mut sum_db = 0.0_f64;
+    let mut w_tot = 0.0_f64;
+    let mut start = warmup;
+    while start < n {
+        let end = (start + win).min(n);
+        if end - start < 8 {
+            break;
+        }
+        if let Some(gaps) = eff_gaps
+            && gaps.overlap_span(start, end).is_some()
+        {
+            start += hop;
+            continue;
+        }
+        let mut tgt_e = 0.0_f64;
+        let mut err_e = 0.0_f64;
+        for i in start..end {
+            let y = target[i];
+            let e = pred[i] - y;
+            tgt_e += y * y;
+            err_e += e * e;
+        }
+        let noise_e = noise.map_or(0.0, |ns| {
+            let ee = end.min(ns.len());
+            ns[start..ee].iter().map(|&v| v * v).sum::<f64>()
+        });
+        if noise.is_none() && tgt_e <= 1.0e-18 {
+            if err_e > 0.0 {
+                return f64::INFINITY;
+            }
+            start += hop;
+            continue;
+        }
+        let adj_err = (err_e - noise_e).max(0.0);
+        let denom = (tgt_e + noise_e).max(1.0e-18);
+        let frame_db = 10.0 * (adj_err / denom).max(1.0e-12).log10();
+        let w = tgt_e;
+        sum_db += w * frame_db;
+        w_tot += w;
+        start += hop;
+    }
+    if w_tot <= 0.0 {
+        let post_tgt_rms =
+            (target[warmup..n].iter().map(|&v| v * v).sum::<f64>() / ((n - warmup) as f64)).sqrt();
+        let post_pred_rms =
+            (pred[warmup..n].iter().map(|&v| v * v).sum::<f64>() / ((n - warmup) as f64)).sqrt();
+        if noise.is_none() && post_tgt_rms <= 1.0e-12 && post_pred_rms > 1.0e-12 {
+            return f64::INFINITY;
+        }
+        return -120.0;
+    }
+    sum_db / w_tot
+}
+
+/// Evaluates tier audio fidelity (`UATT` PhaseLock/Tone/Dynamics + 33-band Welch `LTAS` + `SegESR`)
+/// for a single tier output channel, optionally gating noiseless post-`T60` dry-silent gaps via
+/// `gap_mask`.
 pub fn certify_tier_audio_with_gaps(
     tier: Tier,
     pred: &[f64],
@@ -256,17 +337,10 @@ pub fn certify_tier_audio_with_gaps(
     } else {
         gap_mask.filter(|g| !g.is_empty())
     };
-    let besr_rep = compute_besr_channel(&pred[..n], &target[..n], noise, sample_rate_hz, warmup);
     let floors = TierQualityFloors::for_tier(tier);
-    let nq =
-        evaluate_noise_qualified_besr(&besr_rep, floors.per_band_besr_db, floors.composite_besr_db);
-    let mr_iir = MrIirTargetCache::new(&target[..n], noise, warmup, sample_rate_hz)
-        .map_or(f64::INFINITY, |c| {
-            compute_mr_iir_channel_with_gaps(&c, &pred[..n], noise, eff_gaps)
-        });
     let ltas_cache = Welch33TargetCache::new(&target[..n], warmup, sample_rate_hz)?;
     let ltas_rep = compute_ltas_channel(&ltas_cache, &pred[..n], noise);
-    let seg_esr_db = compute_seg_esr_channel_db_with_gaps(
+    let seg_esr_db = eval_seg_esr_with_gaps_db(
         &pred[..n],
         &target[..n],
         noise,
@@ -274,14 +348,53 @@ pub fn certify_tier_audio_with_gaps(
         warmup,
         eff_gaps,
     );
-    let meets_floor = nq.passes
+    if seg_esr_db.is_infinite() {
+        return Ok(TierCertificationReport {
+            tier,
+            besr_db: 0.0,
+            band_besr_db: [0.0; 3],
+            mr_iir: f64::INFINITY,
+            ltas_max_db: ltas_rep.max_adj_deviation_db,
+            seg_esr_db,
+            excluded_bands: ltas_rep.excluded_bands,
+            excluded_band_residuals: ltas_rep.residual_band_power,
+            meets_floor: false,
+        });
+    }
+
+    let noise_sq = noise.map_or(0.0, |ns| {
+        let len = n.min(ns.len());
+        if len <= warmup {
+            0.0
+        } else {
+            ns[warmup..len].iter().map(|&v| v * v).sum::<f64>() / ((len - warmup) as f64)
+        }
+    });
+    let eval = UattEvaluator::new(
+        &target[warmup..n],
+        &target[warmup..n],
+        &target[warmup..n],
+        sample_rate_hz,
+        noise_sq,
+        false,
+    )?;
+    let summary = eval.evaluate(tier, &pred[warmup..n], &pred[warmup..n], false)?;
+    let besr_db = summary.domains.phase_lock_db;
+    let band_besr_db = summary.domains.macro_phase_lock_db;
+    let mr_iir = (0.05 * summary.domains.dyn_env_db + 0.02 * summary.domains.tone_ltas_db).max(0.0);
+    let band_ok = band_besr_db
+        .iter()
+        .zip(floors.per_band_besr_db)
+        .all(|(&val, ceil)| val <= ceil);
+    let meets_floor = besr_db <= floors.composite_besr_db
+        && band_ok
         && !ltas_rep.excluded_band_guard_failed
         && ltas_rep.max_adj_deviation_db <= floors.max_ltas_db;
 
     Ok(TierCertificationReport {
         tier,
-        besr_db: besr_rep.besr_db,
-        band_besr_db: besr_rep.band_esr_db,
+        besr_db,
+        band_besr_db,
         mr_iir,
         ltas_max_db: ltas_rep.max_adj_deviation_db,
         seg_esr_db,

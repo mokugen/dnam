@@ -4,7 +4,7 @@
 //! `ComplementLog` `lru_alpha_atk`, `LogBox` `svf_k`, `log(fc/fs)` `svf_g`) across `48 kHz`
 //! and `96 kHz` (`ref[train.pipeline.backbone-trajectory-opt]`).
 
-use dnam_train::losses::{CompositeLossConfig, CompositeLossEvaluator};
+use dnam_train::perceptual::loss::{SharedUattLossEvaluator, UattLossConfig, UattLossWeights};
 use dnam_train::solver::pass2_opt::eval::{
     Pass2AdjInput, assemble_pass2_gradients, eval_model_pass2_audio,
 };
@@ -103,13 +103,18 @@ fn test_full_subspace_theta_all_families_fd_parity_48k_and_96k() {
 
     for &sr_hz in &[48_000.0_f64, 96_000.0_f64] {
         let model = build_full_subspace_test_model(sr_hz);
-        let loss_eval = CompositeLossEvaluator::new(
+        let dry_guide: Vec<f64> = (0..n).map(|i| 0.5 * (in_l[i] + in_r[i])).collect();
+        let u_w = UattLossWeights::homotopy_at(1.0);
+        let loss_eval = SharedUattLossEvaluator::new(
+            &dry_guide,
             &tgt_l,
             &tgt_r,
-            CompositeLossConfig {
+            UattLossConfig {
                 sample_rate_hz: sr_hz,
-                warmup_frames: 16,
-                ..CompositeLossConfig::default()
+                warmup: 16,
+                is_stereo: false,
+                weights: u_w,
+                ..UattLossConfig::default()
             },
         )
         .unwrap();
@@ -118,7 +123,13 @@ fn test_full_subspace_theta_all_families_fd_parity_48k_and_96k() {
         let mut gl = vec![0.0; n];
         let mut gr = vec![0.0; n];
         let _ = loss_eval
-            .eval_and_adjoint(buf.pred_l(), buf.pred_r(), Some(&mut gl), Some(&mut gr))
+            .eval_and_adjoint(
+                buf.pred_l(),
+                buf.pred_r(),
+                &u_w,
+                Some(&mut gl),
+                Some(&mut gr),
+            )
             .unwrap();
         let grads = assemble_pass2_gradients(
             &runner,
@@ -146,7 +157,7 @@ fn test_full_subspace_theta_all_families_fd_parity_48k_and_96k() {
             layout.unpack(&t, &mut cand);
             let b = eval_model_pass2_audio(&runner, &cand, &in_l, &in_r, 2).unwrap();
             loss_eval
-                .eval_and_adjoint(b.pred_l(), b.pred_r(), None, None)
+                .eval_and_adjoint(b.pred_l(), b.pred_r(), &u_w, None, None)
                 .unwrap()
                 .total
         };
@@ -181,6 +192,7 @@ fn test_full_subspace_theta_all_families_fd_parity_48k_and_96k() {
                 .eval_and_adjoint(
                     f64_buf.pred_l(),
                     f64_buf.pred_r(),
+                    &u_w,
                     Some(&mut f64_gl),
                     Some(&mut f64_gr),
                 )
@@ -209,7 +221,7 @@ fn test_full_subspace_theta_all_families_fd_parity_48k_and_96k() {
                 layout.unpack(&t, &mut cand);
                 let b = eval_model_pass2_audio(&runner, &cand, &in_l, &in_r, 2).unwrap();
                 loss_eval
-                    .eval_and_adjoint(b.pred_l(), b.pred_r(), None, None)
+                    .eval_and_adjoint(b.pred_l(), b.pred_r(), &u_w, None, None)
                     .unwrap()
                     .total
             };
@@ -277,6 +289,7 @@ fn test_full_subspace_theta_all_families_fd_parity_48k_and_96k() {
                 .eval_and_adjoint(
                     pure64_buf.pred_l(),
                     pure64_buf.pred_r(),
+                    &u_w,
                     Some(&mut p64_gl),
                     Some(&mut p64_gr),
                 )
@@ -322,7 +335,7 @@ fn test_full_subspace_theta_all_families_fd_parity_48k_and_96k() {
                 layout.unpack(&xv, &mut cand);
                 let b = eval_model_pass2_audio(&runner, &cand, &in_l, &in_r, 2).unwrap();
                 loss_eval
-                    .eval_and_adjoint(b.pred_l(), b.pred_r(), None, None)
+                    .eval_and_adjoint(b.pred_l(), b.pred_r(), &u_w, None, None)
                     .unwrap()
                     .total
             };
@@ -531,7 +544,7 @@ fn test_full_subspace_theta_all_families_fd_parity_48k_and_96k() {
             layout.unpack(&xv, &mut cand);
             let b = eval_model_pass2_audio(&runner, &cand, &in_l, &in_r, 2).unwrap();
             loss_eval
-                .eval_and_adjoint(b.pred_l(), b.pred_r(), None, None)
+                .eval_and_adjoint(b.pred_l(), b.pred_r(), &u_w, None, None)
                 .unwrap()
                 .total
         };

@@ -8,7 +8,7 @@ use dnam_vm::Tier;
 use crate::error::TrainError;
 use crate::linalg::adamw::{AdamWConfig, AdamWState, cosine_lr_with_warmup};
 use crate::linalg::coords::ScaledCoordSpace;
-use crate::losses::{CompositeLossConfig, CompositeLossEvaluator, CompositeLossWeights};
+use crate::perceptual::loss::{SharedUattLossEvaluator, UattLossConfig, UattLossWeights};
 use crate::runner::TrainRunner;
 
 use super::super::super::model::{
@@ -31,7 +31,7 @@ pub(super) struct HybridCtx<'a> {
     pub runner: &'a TrainRunner,
     pub pairs: StereoTrainingPairs<'a>,
     pub noise_pair: Option<(&'a [f64], &'a [f64])>,
-    pub full_loss: &'a CompositeLossEvaluator,
+    pub full_loss: &'a SharedUattLossEvaluator,
     pub config: Pass2OptConfig,
     pub warmup: usize,
     pub max_tau: f64,
@@ -45,7 +45,7 @@ pub(super) struct WindowEval {
     pub start: usize,
     pub end: usize,
     pub warmup: usize,
-    pub loss_eval: Option<CompositeLossEvaluator>,
+    pub loss_eval: Option<SharedUattLossEvaluator>,
 }
 
 impl WindowEval {
@@ -60,8 +60,8 @@ impl WindowEval {
 
     pub(super) fn loss<'a>(
         &'a self,
-        full_loss: &'a CompositeLossEvaluator,
-    ) -> &'a CompositeLossEvaluator {
+        full_loss: &'a SharedUattLossEvaluator,
+    ) -> &'a SharedUattLossEvaluator {
         self.loss_eval.as_ref().unwrap_or(full_loss)
     }
 
@@ -83,17 +83,17 @@ fn build_window_at(ctx: &HybridCtx<'_>, start: usize, wl: usize) -> Result<Windo
     }
     let end = start + wl;
     let w_warmup = ctx.warmup.min(wl / 4);
-    let nl = ctx.noise_pair.map(|(l, _)| &l[start..end]);
-    let nr = ctx.noise_pair.map(|(_, r)| &r[start..end]);
-    let eval = CompositeLossEvaluator::new_for_homotopy(
+    let noise_win = ctx
+        .noise_pair
+        .map(|(l, r)| (&l[start..end], &r[start..end]));
+    let eval = SharedUattLossEvaluator::new_with_noise_pair(
         &ctx.pairs.target_l[start..end],
         &ctx.pairs.target_r[start..end],
-        nl,
-        nr,
-        CompositeLossConfig {
+        noise_win,
+        UattLossConfig {
             sample_rate_hz: ctx.config.sample_rate_hz,
-            warmup_frames: w_warmup,
-            ..CompositeLossConfig::default()
+            warmup: w_warmup,
+            ..UattLossConfig::default()
         },
     )?;
     Ok(WindowEval {
@@ -246,7 +246,7 @@ pub(super) fn eval_tier_prefix_metrics(
     model: &SonaModelF64,
     eval_ti: usize,
     use_joint: bool,
-    weights: CompositeLossWeights,
+    weights: UattLossWeights,
 ) -> Result<(f64, f64, f64), TrainError> {
     let ti = eval_ti.min(3);
     if use_joint && ti > 0 {
@@ -288,19 +288,15 @@ pub(super) fn eval_tier_prefix_metrics(
         &ctx.pairs.in_r[..n],
         q_t,
     )?;
-    let bd = ctx.full_loss.eval_and_adjoint_with_weights(
-        &buf.pred_l,
-        &buf.pred_r,
-        weights,
-        None,
-        None,
-    )?;
+    let bd = ctx
+        .full_loss
+        .eval_and_adjoint(&buf.pred_l, &buf.pred_r, &weights, None, None)?;
     let total = if bd.total.is_finite() {
         bd.total
     } else {
         f64::INFINITY
     };
-    let besr_db = 10.0 * bd.besr.max(1.0e-12).log10();
+    let besr_db = 10.0 * bd.phase_lock.max(1.0e-12).log10();
     Ok((total, total, besr_db))
 }
 
@@ -309,7 +305,7 @@ pub(super) fn eval_full_capsule_metrics(
     ctx: &HybridCtx<'_>,
     model: &SonaModelF64,
     use_joint: bool,
-    weights: CompositeLossWeights,
+    weights: UattLossWeights,
 ) -> Result<(f64, f64, f64), TrainError> {
     eval_tier_prefix_metrics(ctx, model, ctx.max_tier, use_joint, weights)
 }
@@ -317,7 +313,7 @@ pub(super) fn eval_full_capsule_metrics(
 fn refresh_tier_range_varpro(
     ctx: &HybridCtx<'_>,
     win_opt: Option<&WindowEval>,
-    weights: CompositeLossWeights,
+    weights: UattLossWeights,
     model: &mut SonaModelF64,
     tier_range: RangeInclusive<usize>,
     sync_max_tier: bool,
@@ -343,7 +339,7 @@ fn refresh_tier_range_varpro(
 pub(super) fn refresh_active_tiers_varpro(
     ctx: &HybridCtx<'_>,
     win_opt: Option<&WindowEval>,
-    weights: CompositeLossWeights,
+    weights: UattLossWeights,
     model: &mut SonaModelF64,
     highest_ti: usize,
     use_joint: bool,
@@ -354,7 +350,7 @@ pub(super) fn refresh_active_tiers_varpro(
 
 pub(super) fn refresh_lower_tiers_varpro_full(
     ctx: &HybridCtx<'_>,
-    weights: CompositeLossWeights,
+    weights: UattLossWeights,
     model: &mut SonaModelF64,
 ) -> Result<(), TrainError> {
     if ctx.max_tier == 0 {
@@ -379,7 +375,7 @@ pub(super) fn run_phase2d_guarded_qat(
 
     let n = ctx.pairs.aligned_len();
     let use_joint = ctx.config.use_progressive_matryoshka && max_tier > 0;
-    let weights_final = CompositeLossWeights::homotopy_at(1.0);
+    let weights_final = UattLossWeights::homotopy_at(1.0);
     let mut pre_qat_snapped = work_model.clone();
     snap_non_readout_fp16(&mut pre_qat_snapped);
     let pre_qat_full = eval_full_capsule_metrics(ctx, &pre_qat_snapped, use_joint, weights_final)?;
@@ -488,7 +484,7 @@ pub(super) fn eval_single_tier_with_grad(
     ctx: &HybridCtx<'_>,
     win: &WindowEval,
     model: &SonaModelF64,
-    weights: CompositeLossWeights,
+    weights: UattLossWeights,
     grad_layout: Option<&ThetaLayout>,
     tier_idx: usize,
 ) -> Result<(f64, Vec<f64>), TrainError> {
@@ -511,15 +507,15 @@ pub(super) fn eval_single_tier_with_grad(
         Vec::new()
     };
     let bd = if need_grad {
-        loss_eval.eval_and_adjoint_with_weights(
+        loss_eval.eval_and_adjoint(
             &buf.pred_l,
             &buf.pred_r,
-            weights,
+            &weights,
             Some(&mut gl),
             Some(&mut gr),
         )?
     } else {
-        loss_eval.eval_and_adjoint_with_weights(&buf.pred_l, &buf.pred_r, weights, None, None)?
+        loss_eval.eval_and_adjoint(&buf.pred_l, &buf.pred_r, &weights, None, None)?
     };
     let mut gx = Vec::new();
     if let Some(layout) = grad_layout {
@@ -601,7 +597,7 @@ pub(super) fn explore_candidate_short(
         grad_clip_norm: 10.0,
         ..AdamWConfig::default()
     };
-    let w_expl = CompositeLossWeights::homotopy_at(0.25);
+    let w_expl = UattLossWeights::homotopy_at(0.25);
 
     let mut work = cand.clone();
     let mut best_model = cand.clone();
@@ -730,15 +726,14 @@ mod tests {
             active_quads: 6,
             ..Pass2OptConfig::default()
         };
-        let full_loss = CompositeLossEvaluator::new_for_homotopy(
+        let full_loss = SharedUattLossEvaluator::new_with_noise_pair(
             &tgt_l,
             &tgt_r,
-            Some(&noise),
-            Some(&noise),
-            CompositeLossConfig {
+            Some((&noise, &noise)),
+            UattLossConfig {
                 sample_rate_hz: cfg.sample_rate_hz,
-                warmup_frames: cfg.warmup_frames,
-                ..CompositeLossConfig::default()
+                warmup: cfg.warmup_frames,
+                ..UattLossConfig::default()
             },
         )
         .unwrap();
@@ -778,7 +773,7 @@ mod tests {
         model.core_quads[0].tone_dir = [0.6; 4];
         model.w_ro[0][6] = 0.25;
         model.w_ro[0][7] = -0.20;
-        let w1 = CompositeLossWeights::homotopy_at(1.0);
+        let w1 = UattLossWeights::homotopy_at(1.0);
         let (acc_s, l_s, b_s) = eval_full_capsule_metrics(&ctx, &model, false, w1).unwrap();
         let (acc_j, l_j, b_j) = eval_full_capsule_metrics(&ctx, &model, true, w1).unwrap();
         assert!(acc_s.is_finite() && l_s.is_finite() && b_s.is_finite());

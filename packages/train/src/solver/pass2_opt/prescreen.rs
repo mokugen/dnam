@@ -7,7 +7,7 @@ use dnam_kernels::MIN_TPT_G;
 
 use crate::error::TrainError;
 use crate::gpu::abi::{PRESCREEN_SEED_PARAM_STRIDE, PrescreenUniforms, TILE_FRAMES};
-use crate::losses::{CompositeLossConfig, CompositeLossEvaluator, CompositeLossWeights};
+use crate::perceptual::loss::{SharedUattLossEvaluator, UattLossConfig, UattLossWeights};
 use crate::runner::{PrescreenInput, TrainRunner};
 
 use super::super::model::{CoreQuadF64, SonaModelF64, StereoTrainingPairs};
@@ -566,20 +566,18 @@ pub(super) fn prescreen_top_k_diverse(
         target_l: &pairs.target_l[win_start..win_end],
         target_r: &pairs.target_r[win_start..win_end],
     };
-    let noise_l = noise_pair.map(|(nl, _)| &nl[win_start..win_end]);
-    let noise_r = noise_pair.map(|(_, nr)| &nr[win_start..win_end]);
-    let prefix_loss = CompositeLossEvaluator::new_for_homotopy(
+    let noise_win = noise_pair.map(|(nl, nr)| (&nl[win_start..win_end], &nr[win_start..win_end]));
+    let prefix_loss = SharedUattLossEvaluator::new_with_noise_pair(
         prefix_pairs.target_l,
         prefix_pairs.target_r,
-        noise_l,
-        noise_r,
-        CompositeLossConfig {
+        noise_win,
+        UattLossConfig {
             sample_rate_hz: config.sample_rate_hz,
-            warmup_frames: prefix_warmup,
-            ..CompositeLossConfig::default()
+            warmup: prefix_warmup,
+            ..UattLossConfig::default()
         },
     )?;
-    let w0 = CompositeLossWeights::homotopy_at(0.0);
+    let w0 = UattLossWeights::homotopy_at(0.0);
     let has_pass1_modal = base_model.active_fir_taps > 0 || base_model.active_kautz_pairs > 0;
     let w_ro0_was_zero =
         base_model.w_ro[0][6].abs() < 1.0e-9 && base_model.w_ro[0][7].abs() < 1.0e-9;
@@ -606,7 +604,7 @@ pub(super) fn prescreen_top_k_diverse(
         let buf =
             eval_model_pass2_audio(runner, &view, prefix_pairs.in_l, prefix_pairs.in_r, q_count)?;
         let loss = prefix_loss
-            .eval_and_adjoint_with_weights(&buf.pred_l, &buf.pred_r, w0, None, None)?
+            .eval_and_adjoint(&buf.pred_l, &buf.pred_r, &w0, None, None)?
             .total;
         out.push(PrescreenCandidate {
             model: cand,
@@ -631,7 +629,7 @@ pub(super) fn prescreen_top_k_diverse(
         let buf =
             eval_model_pass2_audio(runner, &view, prefix_pairs.in_l, prefix_pairs.in_r, q_count)?;
         let loss = prefix_loss
-            .eval_and_adjoint_with_weights(&buf.pred_l, &buf.pred_r, w0, None, None)?
+            .eval_and_adjoint(&buf.pred_l, &buf.pred_r, &w0, None, None)?
             .total;
         if loss.is_finite() {
             let _ = refresh_tier_readouts_varpro(&ctx, &mut baseline, eval_ti, sync_top)?;
@@ -644,7 +642,7 @@ pub(super) fn prescreen_top_k_diverse(
                 q_count,
             )?;
             let b_loss = prefix_loss
-                .eval_and_adjoint_with_weights(&b_buf.pred_l, &b_buf.pred_r, w0, None, None)?
+                .eval_and_adjoint(&b_buf.pred_l, &b_buf.pred_r, &w0, None, None)?
                 .total;
             let (keep_model, keep_loss) = if b_loss.is_finite() && b_loss < loss {
                 (baseline, b_loss)
