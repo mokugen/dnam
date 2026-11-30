@@ -191,11 +191,17 @@ impl Q0_192Phase {
         Some(())
     }
 
+    /// Extracts the top 32 bits (`Q0.32` phase angle in `[0, 1)` turns) of this `Q0.192` phase.
+    #[inline(always)]
+    #[must_use]
+    pub const fn top_q32(self) -> u32 {
+        (self.words[2] >> 32) as u32
+    }
+
     /// Maps the top 32 bits of the `Q0.192` phase to a unit phasor `(cos, sin)`.
     #[inline]
     pub fn to_phasor(self) -> (f32, f32) {
-        let q32 = (self.words[2] >> 32) as u32;
-        q32_phase_to_phasor(q32)
+        q32_phase_to_phasor(self.top_q32())
     }
 }
 

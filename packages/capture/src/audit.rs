@@ -568,7 +568,7 @@ fn run_3phase_audit_inner(
         .map(|d| f64::from(d.get()))
         .filter(|v| v.is_finite())
         .fold(f64::INFINITY, f64::min)
-        .clamp(5.0, 48_000.0);
+        .clamp(5.0, 240_000.0);
     let max_delay_excursion = a0
         .transport_lite
         .lfo_depths_fp16

@@ -7,10 +7,12 @@ use crate::control::exact_int::{ExactIntFactorAccumulator, ExactIntMainAccumulat
 use crate::control::gra::{GRA_MAX_XI, canonicalize_zero_f32};
 use crate::control::{ControlClampDescriptor, Cp1ContributorSlot};
 use crate::math::{
-    IEEE754_F32_ABS_MASK, IEEE754_F32_SIGN_MASK, MAX_ROTOR_ANGLE_F32_BITS, Q0_192Phase,
-    const_abs_f32, flush_subnormal_f32_bits, sanitize_finite_f32, step_lfo_phasor_zero_hold,
-    trust_clip_outward_4d,
+    IEEE754_F32_ABS_MASK, IEEE754_F32_SIGN_MASK, MAX_ROTOR_ANGLE_F32_BITS, MathBackend,
+    Q0_192Phase, const_abs_f32, exp2_signed_oct_f32, flush_subnormal_f32_bits, sanitize_finite_f32,
+    step_lfo_phasor_zero_hold, trust_clip_outward_4d,
 };
+
+use super::state::ControlBus;
 
 #[inline]
 fn contributor_basis_and_scalar(
@@ -193,6 +195,7 @@ pub(crate) fn eval_skewed_lfo_q2(lfo_phasors: &[[f32; 2]; 2], lfo_skew: &[f32; 2
 }
 
 /// Advances both `Q0.192` LFOs and evaluates skewed `q2` (`ref[dsp.ctrl.modulators.dynamic]`).
+#[cfg(test)]
 #[inline]
 pub(crate) fn step_lfos_and_skewed_q2(
     lfo_phases_q192: &mut [Q0_192Phase; 2],
@@ -220,6 +223,147 @@ pub(crate) fn step_lfos_and_skewed_q2(
         }
     }
     eval_skewed_lfo_q2(lfo_phasors, lfo_skew)
+}
+
+/// Evaluates Chebyshev-2 skewed LFO control pairs across all `4` oscillators (`(q2_01, q2_23)`).
+#[inline(always)]
+pub(crate) fn eval_skewed_lfo_q2_quad(
+    lfo_phasors: &[[f32; 2]; 4],
+    lfo_skew: &[f32; 4],
+    active_mask: u8,
+) -> ([f32; 4], [f32; 4]) {
+    let mut out = [0.0_f32; 8];
+    for j in 0..4 {
+        if (active_mask & (1 << j)) == 0 {
+            continue;
+        }
+        let c = lfo_phasors[j][0];
+        let s = lfo_phasors[j][1];
+        out[2 * j] = canonicalize_zero_f32(c + lfo_skew[j] * (2.0 * c * c - 1.0));
+        out[2 * j + 1] = canonicalize_zero_f32(s);
+    }
+    (
+        [out[0], out[1], out[2], out[3]],
+        [out[4], out[5], out[6], out[7]],
+    )
+}
+
+#[inline(always)]
+fn step_single_q0_192_oscillator(
+    phase_q192: &mut Q0_192Phase,
+    phasor: &mut [f32; 2],
+    angle_bits: u32,
+) {
+    let abs_bits = angle_bits & IEEE754_F32_ABS_MASK;
+    if abs_bits != 0 {
+        let clamped_bits =
+            (angle_bits & IEEE754_F32_SIGN_MASK) | abs_bits.min(MAX_ROTOR_ANGLE_F32_BITS);
+        if phase_q192.step_angle_bits(clamped_bits).is_some() {
+            let (c, s) = phase_q192.to_phasor();
+            *phasor = [c, s];
+        } else {
+            let theta = f32::from_bits(clamped_bits);
+            if let Some((re, im)) = step_lfo_phasor_zero_hold(phasor[0], phasor[1], theta) {
+                *phasor = [re, im];
+            }
+        }
+    }
+}
+
+/// Advances either the legacy `2`-oscillator pair or the unified `4`-oscillator Quad-LFO bank
+/// with `0`-ns inactive bit gating, Log-`u8` asymmetric inertia, linear-Hz/`0.0 Hz` Brake vs.
+/// octave mode, causal lower-triangular LFO-FM, and `Q0.32` `Op-T` export (`ref[dsp.ctrl.lfo.quad-bank]`).
+#[inline(always)]
+pub(crate) fn step_lfos_quad_bank(
+    bus: &mut ControlBus<'_, impl MathBackend>,
+) -> ([f32; 4], [f32; 4]) {
+    if !bus.quad_lfo_mode {
+        for j in 0..2 {
+            let locked = bus.tempo_lock.active && (bus.tempo_lock.lock_mask & (1 << j)) != 0;
+            if !locked {
+                step_single_q0_192_oscillator(
+                    &mut bus.lfo_phases_q192[j],
+                    &mut bus.lfo_phasors[j],
+                    bus.lfo_dphi_host_bits[j],
+                );
+                bus.lfo_phase_q32[j] = bus.lfo_phases_q192[j].top_q32();
+                bus.lfo_inc_vm_q32[j] = bus.legacy_lfo_inc_vm_q32[j];
+            }
+        }
+        let q01 = eval_skewed_lfo_q2(
+            &[bus.lfo_phasors[0], bus.lfo_phasors[1]],
+            &[bus.lfo_skew[0], bus.lfo_skew[1]],
+        );
+        return (q01, [0.0; 4]);
+    }
+
+    let knob_targets = [
+        bus.gra_cache.lfo_rate_target,
+        bus.gra_cache.lfo_rate_targets_ext[0],
+        bus.gra_cache.lfo_rate_targets_ext[1],
+        bus.gra_cache.lfo_rate_targets_ext[2],
+    ];
+    let max_ang = f32::from_bits(MAX_ROTOR_ANGLE_F32_BITS);
+    let mut q_all = [0.0_f32; 8];
+
+    for j in 0..4 {
+        if (bus.lfo_active_mask & (1 << j)) == 0 {
+            bus.lfo_inc_vm_q32[j] = 0;
+            bus.lfo_phase_q32[j] = bus.lfo_phases_q192[j].top_q32();
+            continue;
+        }
+        let locked = bus.tempo_lock.active && (bus.tempo_lock.lock_mask & (1 << j)) != 0;
+        if !locked {
+            let fm = match j {
+                0 => 0.0_f32,
+                1 => bus.w_lfo_fm_lt[0] * q_all[0],
+                2 => bus.w_lfo_fm_lt[1] * q_all[0] + bus.w_lfo_fm_lt[2] * q_all[2],
+                _ => {
+                    bus.w_lfo_fm_lt[3] * q_all[0]
+                        + bus.w_lfo_fm_lt[4] * q_all[2]
+                        + bus.w_lfo_fm_lt[5] * q_all[4]
+                }
+            };
+            let target = (knob_targets[j] + fm).clamp(-16.0_f32, 16.0_f32);
+            let prev = bus.lfo_rate_delta_state[j];
+            let alpha = if target >= prev {
+                bus.lfo_alpha_up_eff[j]
+            } else {
+                bus.lfo_alpha_dn_eff[j]
+            };
+            let state_next = canonicalize_zero_f32(prev + alpha * (target - prev));
+            bus.lfo_rate_delta_state[j] = state_next;
+
+            let f_curr = if (bus.lfo_rate_oct_mask & (1 << j)) == 0 {
+                (bus.lfo_base_hz[j] + state_next).clamp(0.0_f32, 16.0_f32)
+            } else {
+                (bus.lfo_base_hz[j] * exp2_signed_oct_f32(state_next.clamp(-4.0_f32, 4.0_f32)))
+                    .clamp(0.0_f32, 16.0_f32)
+            };
+
+            if f_curr > 0.0_f32 {
+                let theta = ((f64::from(f_curr) * bus.ctrl_dt_2pi_f64) as f32).min(max_ang);
+                step_single_q0_192_oscillator(
+                    &mut bus.lfo_phases_q192[j],
+                    &mut bus.lfo_phasors[j],
+                    theta.to_bits(),
+                );
+                bus.lfo_inc_vm_q32[j] = (f64::from(f_curr) * bus.inv_fs_vm_q32 + 0.5) as u32;
+            } else {
+                bus.lfo_inc_vm_q32[j] = 0;
+            }
+            bus.lfo_phase_q32[j] = bus.lfo_phases_q192[j].top_q32();
+        }
+        let c = bus.lfo_phasors[j][0];
+        let s = bus.lfo_phasors[j][1];
+        q_all[2 * j] = canonicalize_zero_f32(c + bus.lfo_skew[j] * (2.0 * c * c - 1.0));
+        q_all[2 * j + 1] = canonicalize_zero_f32(s);
+    }
+
+    (
+        [q_all[0], q_all[1], q_all[2], q_all[3]],
+        [q_all[4], q_all[5], q_all[6], q_all[7]],
+    )
 }
 
 /// Latches 4-band `SensoryQuad` envelopes `env_states[0..4]` into `q3`, flushing non-finite,
@@ -301,6 +445,28 @@ pub(crate) fn compute_has_internal_modulators(
             .any(|v| (v.to_bits() & IEEE754_F32_ABS_MASK) != 0)
     });
     lfo_nonzero || w_dyn_nonzero || gra_dyn_active || tempo_lock_active
+}
+
+/// Quad-LFO aware modulator activity predicate (`0`-MAC fast-exit when inactive).
+#[inline]
+pub(crate) fn compute_has_internal_modulators_quad(
+    quad_lfo_mode: bool,
+    lfo_active_mask: u8,
+    lfo_base_hz: &[f32; 4],
+    lfo_angle_bits: &[u32; 2],
+    w_ctrl: &[[f32; 16]; 16],
+    gra_dyn_active: bool,
+    tempo_lock_active: bool,
+) -> bool {
+    let quad_lfo_nonzero =
+        quad_lfo_mode && (0..4).any(|j| (lfo_active_mask & (1 << j)) != 0 && lfo_base_hz[j] > 0.0);
+    quad_lfo_nonzero
+        || compute_has_internal_modulators(
+            lfo_angle_bits,
+            w_ctrl,
+            gra_dyn_active,
+            tempo_lock_active,
+        )
 }
 
 #[cfg(test)]

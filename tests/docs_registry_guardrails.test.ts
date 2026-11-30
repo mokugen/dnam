@@ -767,8 +767,7 @@ describe("DNAM Documentation Registry, Rules, ADRs & Traceability Guardrails", (
         "train.pipeline.offline-attention,train.pipeline.qualification-pyramid",
         "train.capture.attention-and-qualification,qual.uatt.erblet-frame",
         "qual.uatt.repeatability,qual.uatt.eight-domains,qual.advisory.non-blocking",
-        "qual.tiers.stratification,dsp.ctrl.lfo.quad-bank,dsp.tempo.polyrhythmic-lock",
-        "dsp.ctrl.dispatch.per-block-svf-and-slots,dsp.op-t.lfo.lane-binding",
+        "qual.tiers.stratification",
       ].flatMap((group) => group.split(",")),
     );
     const rules = collectSpecRules();

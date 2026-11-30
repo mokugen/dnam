@@ -11,8 +11,11 @@ use crate::bin::header::{
 use crate::types::{Tier, VmError};
 
 fn validate_quad(quad: &TransportQuadWire) -> Result<bool, VmError> {
+    let packed = quad.lfo_lane_src_packed.get();
+    let valid_nibbles = (0..4).all(|k| ((packed >> (k * 4)) & 0x0F) <= 4);
     if (quad.flags & !TRANSPORT_FLAG_EXT_F32) != 0
         || quad.reserved != 0
+        || !valid_nibbles
         || !quad.reserved_v4_ext.iter().all(|v| v.get() == 0)
     {
         return Err(VmError::InvalidArenaHeader);

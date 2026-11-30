@@ -66,10 +66,10 @@ pub(super) fn validate_prefix_header(
     if num_controls > MAX_NUM_CONTROLS {
         return Err(VmError::InvalidControlDescriptor);
     }
-    if !(meta.ext_ring_pow2_frames == 0 || (7..=19).contains(&meta.ext_ring_pow2_frames))
+    if !(meta.ext_ring_pow2_frames == 0 || (7..=20).contains(&meta.ext_ring_pow2_frames))
         || meta.ext_ring_lines > 16
         || meta.ext_ring_format > 1
-        || meta.declared_max_delay_48k.get() > 48_000
+        || meta.declared_max_delay_48k.get() > 240_000
     {
         return Err(VmError::InvalidHeaderFlagsOrReserved);
     }

@@ -45,14 +45,28 @@ const fn build_subdiv_freq_ratio_f64() -> [f64; 12] {
     out
 }
 
+const fn build_subdiv_hz_per_bpm_f64() -> [f64; 12] {
+    let mut out = [0.0_f64; 12];
+    let mut i = 0;
+    while i < 12 {
+        let (a_s, b_s) = CANONICAL_SUBDIVISION_RATIOS[i];
+        out[i] = (b_s as f64) / (60.0 * (a_s as f64));
+        i += 1;
+    }
+    out
+}
+
 /// Compile-time period ratios `r_sub = a_s / b_s` (beats per cycle) across all 12 subdivisions.
 pub const CANONICAL_SUBDIV_PERIOD_BEATS_F64: [f64; 12] = build_subdiv_period_beats_f64();
 /// Compile-time frequency ratios `1 / r_sub = b_s / a_s` (cycles per beat) across all 12 subdivisions.
 pub const CANONICAL_SUBDIV_FREQ_RATIO_F64: [f64; 12] = build_subdiv_freq_ratio_f64();
+/// Compile-time `Hz / BPM` conversion factors `b_s / (60.0 * a_s)` across all 12 subdivisions.
+pub const CANONICAL_SUBDIV_HZ_PER_BPM_F64: [f64; 12] = build_subdiv_hz_per_bpm_f64();
 /// Default quarter-note (`1/4` = `(1, 1)`) index in [`CANONICAL_SUBDIVISION_RATIOS`].
 pub const CANONICAL_SUBDIV_QUARTER_IDX: u8 = 4;
 
 const _: () = assert!((CANONICAL_SUBDIV_PERIOD_BEATS_F64[4] - 1.0).abs() == 0.0);
+const _: () = assert!(const_abs_f64(CANONICAL_SUBDIV_HZ_PER_BPM_F64[4] - (1.0 / 60.0)) < 1.0e-15);
 const _: () = assert!((CANONICAL_SUBDIV_FREQ_RATIO_F64[7] - 2.0).abs() == 0.0);
 const _: () = assert!((CANONICAL_SUBDIV_PERIOD_BEATS_F64[10] - 0.25).abs() == 0.0);
 

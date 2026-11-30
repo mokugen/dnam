@@ -241,7 +241,7 @@ impl TransportQuadHotCompact {
         let max_tau = (cap - if is_cold_mod { 3 } else { 2 }) as f32;
         let max_span = (max_tau - 5.0).max(0.0);
         for k in 0..4 {
-            let d_w = clamp_finite_f32(wire.delay_samples[k].get(), 5.0, 48_000.0, 5.0);
+            let d_w = clamp_finite_f32(wire.delay_samples[k].get(), 5.0, 240_000.0, 5.0);
             let s_w = clamp_finite_f32(wire.ramp_spans_samples[k].get(), 0.0, 48_000.0, 0.0);
             self.delay_samples[k] = ((f64::from(d_w) * scale) as f32).clamp(5.0, max_tau);
             self.ramp_spans_samples[k] = ((f64::from(s_w) * scale) as f32).clamp(0.0, max_span);
@@ -311,7 +311,8 @@ impl TransportQuadHotCompact {
             f32_to_fp16(compute_half_alpha_cubic_f32(g_eff_cold, freeze_q));
 
         self.flags = if has_ext { QUAD_FLAG_HAS_EXT } else { 0 };
-        (self._pad8, self._pad16) = (0, 0);
+        self._pad8 = 0;
+        self.lfo_lane_src_packed = wire.lfo_lane_src_packed.get();
         let (_, base_allpass_g, _, _) = compute_schroeder_requirements(wire, cfg.rho_vm);
         let has_wet_taps = self.wet_tap_l_fp16.iter().any(|&w| (w & 0x7FFF) != 0)
             || self.wet_tap_r_fp16.iter().any(|&w| (w & 0x7FFF) != 0);

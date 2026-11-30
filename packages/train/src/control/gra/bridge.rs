@@ -77,7 +77,7 @@ impl GraCoreOpTBridge {
             for l in 0..4 {
                 tq.delay_samples[l] = (tq.delay_samples[l] * delay_scale * q_delay_scale
                     + gra.stage_targets[12])
-                    .clamp(5.0, 48_000.0);
+                    .clamp(5.0, 240_000.0);
                 tq.lfo_depths[l] = (tq.lfo_depths[l] * lfo_depth_scale).clamp(0.0, 512.0);
                 tq.input_gains[l] = (tq.input_gains[l] * in_gain_scale).clamp(-2.0, 2.0);
                 tq.allpass_g[l] = (tq.allpass_g[l] + gra.stage_targets[25]).clamp(-0.75, 0.75);
@@ -204,7 +204,7 @@ impl GraCoreOpTBridge {
             for l in 0..4 {
                 let scaled_d = bo.delay_samples[l] * delay_scale * q_delay_scale;
                 let raw_delay = scaled_d + gra.stage_targets[12];
-                if raw_delay > 5.0 && raw_delay < 48_000.0 {
+                if raw_delay > 5.0 && raw_delay < 240_000.0 {
                     if t17_open {
                         grad.d_stage_targets[17] += do_.delay_samples[l] * scaled_d * ln2;
                     }
@@ -496,16 +496,16 @@ mod tests {
 
         // 2. Output clamps on `out_opt` while `stage_targets` / `op_t_q` are strictly interior!
         let opt_out_clamp = [TransportQuadF64 {
-            delay_samples: [50_000.0; 4], // > 48_000.0
-            g_loop: 0.9,                  // + 0.3 = 1.2 > g_loop_max
-            fb_psi: 3.1,                  // + 0.5 > PI
-            freeze_mix: 0.95,             // + 0.2 > 0.999
-            ramp_rate_hz: -60.0,          // - 10.0 < -64.0
-            lfo_rate_hz: 15.5,            // + 1.0 > 16.0
-            damp_pole: 0.98,              // + 0.1 > damp_max
-            window_depth: 0.95,           // + 0.2 > 1.0
-            lfo_depths: [600.0; 4],       // > 512.0
-            input_gains: [-2.5; 4],       // < -2.0
+            delay_samples: [250_000.0; 4], // > 240_000.0
+            g_loop: 0.9,                   // + 0.3 = 1.2 > g_loop_max
+            fb_psi: 3.1,                   // + 0.5 > PI
+            freeze_mix: 0.95,              // + 0.2 > 0.999
+            ramp_rate_hz: -60.0,           // - 10.0 < -64.0
+            lfo_rate_hz: 15.5,             // + 1.0 > 16.0
+            damp_pole: 0.98,               // + 0.1 > damp_max
+            window_depth: 0.95,            // + 0.2 > 1.0
+            lfo_depths: [600.0; 4],        // > 512.0
+            input_gains: [-2.5; 4],        // < -2.0
             allpass_g: [0.7, -0.7, 0.7, -0.7],
             ..TransportQuadF64::default()
         }; 4];

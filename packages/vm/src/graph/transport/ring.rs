@@ -30,11 +30,13 @@ pub const TRANSPORT_INLINE_QUAD0_CAP: usize = 64;
 /// Minimum external quad delay ring capacity (`128` frames).
 pub const TRANSPORT_MIN_EXT_CAP: usize = 128;
 
-/// Maximum external quad delay ring capacity covering `8×` `48,000` sample lines (`524,288`).
-pub const TRANSPORT_MAX_EXT_CAP: usize = 524_288;
+/// Maximum external quad delay ring capacity covering `5.0 s` (`240,000`) @ `4x` `192 kHz`
+/// (`2^20 = 1,048,576` frames).
+pub const TRANSPORT_MAX_EXT_CAP: usize = 1_048_576;
 
-const MAX_EXT_POW2_SHIFT: u8 = 19;
-const MAX_WIRE_DELAY_48K: f64 = 48_000.0;
+const MAX_EXT_POW2_SHIFT: u8 = 20;
+const MAX_WIRE_DELAY_48K: f64 = 240_000.0;
+const MAX_WIRE_RAMP_SPAN_48K: f64 = 48_000.0;
 const MIN_WIRE_DELAY_48K: f64 = 5.0;
 const MAX_LFO_DEPTH_48K: f64 = 512.0;
 const FP16_MAX_FINITE_BITS: u32 = FP16_MAX_FINITE_F32.to_bits();
@@ -106,7 +108,7 @@ pub fn compute_quad_ext_requirements(
         };
         let raw_s = quad.ramp_spans_samples[k].get();
         let span = if raw_s.is_finite() {
-            const_abs_f64(f64::from(raw_s)).min(MAX_WIRE_DELAY_48K)
+            const_abs_f64(f64::from(raw_s)).min(MAX_WIRE_RAMP_SPAN_48K)
         } else {
             0.0
         };

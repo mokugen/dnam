@@ -192,8 +192,17 @@ impl TransportQuadHotCompact {
                 runtime.lfo_phase_lanes_q32[k] = lfo_ph.wrapping_add(runtime.lfo_inc_lanes_q32[k]);
             }
             let (ck, sk) = eval_q32_quadrature_f32(lfo_ph);
-            c_lfo[k] = ck;
-            s_lfo[k] = sk;
+            let beta = runtime.lfo_lane_skew[k];
+            let (c_out, s_out) = if beta != 0.0_f32 {
+                (
+                    ck + beta * (2.0_f32 * ck * ck - 1.0_f32),
+                    sk + beta * (2.0_f32 * ck * sk),
+                )
+            } else {
+                (ck, sk)
+            };
+            c_lfo[k] = c_out;
+            s_lfo[k] = s_out;
 
             let ramp_ph = ramp_base.wrapping_add(u32::from(self.ramp_phase_off_q16[k]) << 16);
             ramp_phs[k] = ramp_ph;
@@ -218,8 +227,12 @@ impl TransportQuadHotCompact {
             );
             runtime.d_curr[k] = next_d;
 
-            let tau_eff =
-                next_d + eff.lfo_depths_eff[k] * sk + c.tapered_spans[k] * (phi_ramp - 0.5);
+            let tau_eff = clamp_finite_f32(
+                next_d + eff.lfo_depths_eff[k] * s_out + c.tapered_spans[k] * (phi_ramp - 0.5),
+                5.0,
+                c.max_tau,
+                5.0,
+            );
             let tau_primary = if c.sub_d_os_in_v_read {
                 clamp_finite_f32(tau_eff - eff.d_os_tap[k], 5.0, c.max_tau, 5.0)
             } else {

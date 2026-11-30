@@ -149,7 +149,7 @@ fn test_3phase_audit_ultra_modes_5_to_8_stage1_stage4_and_head_only_mode() {
     a0.conv_kautz_lite[0].r_low[0] = F32::new(1.05);
     a0.transport_lite.g_loop = F32::new(1.25);
     a0.transport_lite.delay_samples[0] = F32::new(1.0);
-    a3.transport_ultra[0].delay_samples[0] = F32::new(60_000.0);
+    a3.transport_ultra[0].delay_samples[0] = F32::new(260_000.0);
     a0.linear_readout_lite.direct_s2_u_gain = [F32::new(40.0), F32::new(40.0)];
 
     let mut dbin = encode_dnam_bin(&DnamBinBuildInput {
@@ -188,9 +188,9 @@ fn test_3phase_audit_ultra_modes_5_to_8_stage1_stage4_and_head_only_mode() {
     let full_v = DnamBinView::parse(&dbin).unwrap();
     assert!(full_v.arena0.conv_kautz_lite[0].r_low[0].get() <= 0.9995);
     assert!(full_v.arena0.transport_lite.g_loop.get().abs() <= 0.9990);
-    assert!((5.0..=48_000.0).contains(&full_v.arena0.transport_lite.delay_samples[0].get()));
+    assert!((5.0..=240_000.0).contains(&full_v.arena0.transport_lite.delay_samples[0].get()));
     assert!(
-        (5.0..=48_000.0)
+        (5.0..=240_000.0)
             .contains(&full_v.arena3.unwrap().transport_ultra[0].delay_samples[0].get())
     );
     assert!(full_v.arena0.linear_readout_lite.direct_s2_u_gain[0].get() < 10.0);

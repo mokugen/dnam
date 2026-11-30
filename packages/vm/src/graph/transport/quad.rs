@@ -68,7 +68,8 @@ pub struct TransportQuadHotCompact {
     pub base_psi_fp16: u16,
     pub flags: u8,
     pub _pad8: u8,
-    pub _pad16: u16,
+    /// Packed 4-bit per-lane LFO source selector (`0 = local`, `1..=4 = ControlBus LFO 0..3`).
+    pub lfo_lane_src_packed: u16,
 }
 
 const _: () = assert!(core::mem::size_of::<TransportQuadHotCompact>() == 216);
@@ -81,6 +82,7 @@ const _: () = assert!(core::mem::offset_of!(TransportQuadHotCompact, freeze_mix_
 const _: () = assert!(core::mem::offset_of!(TransportQuadHotCompact, sigma_sat_fp16) == 204);
 const _: () = assert!(core::mem::offset_of!(TransportQuadHotCompact, inv_sigma_23_fp16) == 206);
 const _: () = assert!(core::mem::offset_of!(TransportQuadHotCompact, flags) == 212);
+const _: () = assert!(core::mem::offset_of!(TransportQuadHotCompact, lfo_lane_src_packed) == 214);
 
 impl Default for TransportQuadHotCompact {
     fn default() -> Self {
@@ -119,7 +121,7 @@ impl Default for TransportQuadHotCompact {
             base_psi_fp16: 0,
             flags: 0,
             _pad8: 0,
-            _pad16: 0,
+            lfo_lane_src_packed: 0,
         }
     }
 }
@@ -147,6 +149,8 @@ pub struct QuadColdRuntime {
     pub lfo_phase_lanes_q32: [u32; 4],
     /// Per-lane Q0.32 LFO phase increments (`lfo_inc_base * lfo_rate_ratio[k]`).
     pub lfo_inc_lanes_q32: [u32; 4],
+    /// Per-lane Chebyshev-2 LFO skew latched from bound `ControlBus` LFOs (`0.0` when local).
+    pub lfo_lane_skew: [f32; 4],
 }
 
 impl Default for QuadColdRuntime {
@@ -157,6 +161,7 @@ impl Default for QuadColdRuntime {
             eta_lpf_state: [0.0; 4],
             lfo_phase_lanes_q32: [0; 4],
             lfo_inc_lanes_q32: [0; 4],
+            lfo_lane_skew: [0.0; 4],
         }
     }
 }
@@ -167,6 +172,7 @@ impl QuadColdRuntime {
     pub fn init_from_quad_and_meta(&mut self, quad: &TransportQuadHotCompact, meta: &QuadColdMeta) {
         self.d_curr = quad.delay_samples;
         self.eta_lpf_state = [0.0; 4];
+        self.lfo_lane_skew = [0.0; 4];
         self.reset_phases(quad);
         self.lfo_inc_lanes_q32 = quad.compute_lfo_inc_lanes_q32(meta);
     }
@@ -467,7 +473,7 @@ impl QuadStepResult {
 pub enum QuadRingMut<'a, 'b> {
     /// Inline `Quad 0` `128 × fp16[4]` buffer (`1,024 B`).
     Inline(&'a mut [[u16; 4]; TRANSPORT_INLINE_QUAD0_CAP]),
-    /// External cold [`TransportExtRing`] (`128..=524_288` frames in `fp16` or `f32`).
+    /// External cold [`TransportExtRing`] (`128..=1_048_576` frames in `fp16` or `f32`).
     Ext(&'a mut TransportExtRing<'b>),
 }
 

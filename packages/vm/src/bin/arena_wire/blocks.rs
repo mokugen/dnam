@@ -433,14 +433,19 @@ pub struct TransportQuadWire {
     pub alpha_sum_fb_fp16: U16,
     /// v4 extension (`166..168`): orthonormal freeze crossmix `freeze_ortho_mix` (`fp16`).
     pub freeze_ortho_mix_fp16: U16,
-    /// v4 extension (`168..192`): reserved zero tail.
-    pub reserved_v4_ext: [U16; 12],
+    /// v4 extension (`168..170`): packed 4-bit per-lane `Op-T` LFO source selectors (`0 = local`,
+    /// `1..=4 = ControlBus LFO 0..3`, `> 4` rejected; `ref[dsp.op-t.lfo.lane-binding]`).
+    pub lfo_lane_src_packed: U16,
+    /// v4 extension (`170..192`): reserved zero tail.
+    pub reserved_v4_ext: [U16; 11],
 }
 
 const _: () = assert!(size_of::<TransportQuadWire>() == 192);
 const _: () = assert!(align_of::<TransportQuadWire>() == 1);
 const _: () = assert!(offset_of!(TransportQuadWire, lfo_rate_ratio_fp16) == 128);
 const _: () = assert!(offset_of!(TransportQuadWire, m_series_fp16) == 136);
+const _: () = assert!(offset_of!(TransportQuadWire, lfo_lane_src_packed) == 168);
+const _: () = assert!(offset_of!(TransportQuadWire, reserved_v4_ext) == 170);
 
 /// `640 B` (`10 CL`) Lite half-precision readout and stage-latent block (`REQ-8.5` Tardos span).
 #[repr(C)]

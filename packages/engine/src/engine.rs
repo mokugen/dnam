@@ -693,6 +693,32 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
             .sync_transport_beat_phase(beat_pos, bpm, sub_idx, phase_offset_q32, jump_policy)
     }
 
+    /// Synchronizes live polyrhythmic `"TSYN"` `Q64`/`Q32` phase locking across up to `4`
+    /// `ControlBus` oscillators (`lock_mask` bits `0..4`, `ref[dsp.tempo.polyrhythmic-lock]`).
+    #[inline]
+    pub fn sync_transport_beat_phases_poly(
+        &mut self,
+        beat_pos: f64,
+        bpm: f32,
+        subdivs: [Option<TempoSubdivision>; 4],
+        lock_mask: u8,
+        phase_offsets_q32: [u32; 4],
+        jump_policy: dnam_vm::control::TransportJumpPolicy,
+    ) -> [u32; 4] {
+        if bpm.is_finite() {
+            self.tempo_state.set_bpm(bpm);
+        }
+        let sub_indices = subdivs.map(|opt| opt.map(|s| s as u8));
+        self.vm.sync_transport_beat_phases_poly(
+            beat_pos,
+            bpm,
+            sub_indices,
+            lock_mask,
+            phase_offsets_q32,
+            jump_policy,
+        )
+    }
+
     /// Sets the active host tempo in BPM without modifying control values.
     #[inline]
     pub fn set_bpm(&mut self, bpm: f32) {

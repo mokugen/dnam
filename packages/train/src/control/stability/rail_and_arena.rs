@@ -43,7 +43,7 @@ fn clamp_fp16_wire(w: U16, lo: f32, hi: f32, fallback: f32) -> U16 {
 
 fn clamp_transport_quad_wire(t: &mut TransportQuadWire) {
     for d in &mut t.delay_samples {
-        *d = clamp_f32_wire(*d, 5.0, 48_000.0, 5.0);
+        *d = clamp_f32_wire(*d, 5.0, 240_000.0, 5.0);
     }
     t.g_loop = clamp_f32_wire(t.g_loop, 0.0, TANK_MAX_G_LIN_F32, 0.0);
     t.r_dc = clamp_f32_wire(

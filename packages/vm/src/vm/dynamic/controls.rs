@@ -109,6 +109,28 @@ impl DynamicSonaVm {
         }
     }
 
+    /// Applies `"TSYN"` tempo sync rows at `bpm` with per-oscillator polyrhythmic subdivisions.
+    #[inline(never)]
+    pub fn apply_tempo_bpm_with_subdivs(&mut self, bpm: f32, subdivs: [Option<u8>; 4]) -> usize {
+        match self {
+            Self::Scalar(vm) => vm.apply_tempo_bpm_with_subdivs(bpm, subdivs),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmNeon(vm) => vm.apply_tempo_bpm_with_subdivs(bpm, subdivs),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmSve2(vm) => vm.apply_tempo_bpm_with_subdivs(bpm, subdivs),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmSme(vm) => vm.apply_tempo_bpm_with_subdivs(bpm, subdivs),
+            #[cfg(target_arch = "x86_64")]
+            Self::X86Sse2(vm) => vm.apply_tempo_bpm_with_subdivs(bpm, subdivs),
+            #[cfg(target_arch = "x86_64")]
+            Self::X86Sse42(vm) => vm.apply_tempo_bpm_with_subdivs(bpm, subdivs),
+            #[cfg(target_arch = "x86_64")]
+            Self::X86Avx2Fma(vm) => vm.apply_tempo_bpm_with_subdivs(bpm, subdivs),
+            #[cfg(target_arch = "wasm32")]
+            Self::WasmSimd128(vm) => vm.apply_tempo_bpm_with_subdivs(bpm, subdivs),
+        }
+    }
+
     /// Synchronizes live `TSYN` `Q64`/`Q32` phase locking from host beat position and BPM.
     #[inline(never)]
     pub fn sync_transport_beat_phase(
@@ -181,6 +203,93 @@ impl DynamicSonaVm {
                 bpm,
                 subdivision_override,
                 phase_offset_q32,
+                jump_policy,
+            ),
+        }
+    }
+
+    /// Synchronizes live polyrhythmic `TSYN` `Q64`/`Q32` phase locking across all `4`
+    /// `ControlBus` oscillators (`lock_mask` bits `0..4`).
+    #[inline(never)]
+    pub fn sync_transport_beat_phases_poly(
+        &mut self,
+        beat_pos: f64,
+        bpm: f32,
+        subdivs: [Option<u8>; 4],
+        lock_mask: u8,
+        phase_offsets_q32: [u32; 4],
+        jump_policy: crate::control::TransportJumpPolicy,
+    ) -> [u32; 4] {
+        match self {
+            Self::Scalar(vm) => vm.sync_transport_beat_phases_poly(
+                beat_pos,
+                bpm,
+                subdivs,
+                lock_mask,
+                phase_offsets_q32,
+                jump_policy,
+            ),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmNeon(vm) => vm.sync_transport_beat_phases_poly(
+                beat_pos,
+                bpm,
+                subdivs,
+                lock_mask,
+                phase_offsets_q32,
+                jump_policy,
+            ),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmSve2(vm) => vm.sync_transport_beat_phases_poly(
+                beat_pos,
+                bpm,
+                subdivs,
+                lock_mask,
+                phase_offsets_q32,
+                jump_policy,
+            ),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmSme(vm) => vm.sync_transport_beat_phases_poly(
+                beat_pos,
+                bpm,
+                subdivs,
+                lock_mask,
+                phase_offsets_q32,
+                jump_policy,
+            ),
+            #[cfg(target_arch = "x86_64")]
+            Self::X86Sse2(vm) => vm.sync_transport_beat_phases_poly(
+                beat_pos,
+                bpm,
+                subdivs,
+                lock_mask,
+                phase_offsets_q32,
+                jump_policy,
+            ),
+            #[cfg(target_arch = "x86_64")]
+            Self::X86Sse42(vm) => vm.sync_transport_beat_phases_poly(
+                beat_pos,
+                bpm,
+                subdivs,
+                lock_mask,
+                phase_offsets_q32,
+                jump_policy,
+            ),
+            #[cfg(target_arch = "x86_64")]
+            Self::X86Avx2Fma(vm) => vm.sync_transport_beat_phases_poly(
+                beat_pos,
+                bpm,
+                subdivs,
+                lock_mask,
+                phase_offsets_q32,
+                jump_policy,
+            ),
+            #[cfg(target_arch = "wasm32")]
+            Self::WasmSimd128(vm) => vm.sync_transport_beat_phases_poly(
+                beat_pos,
+                bpm,
+                subdivs,
+                lock_mask,
+                phase_offsets_q32,
                 jump_policy,
             ),
         }

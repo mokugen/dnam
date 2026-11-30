@@ -35,13 +35,13 @@ pub struct DnamBinBuildInput<'a> {
     pub reference_sample_rate_hz: u32,
     /// Optional `DNBN` header flags (bits `0..=3` overwritten from highest present tier).
     pub header_flags: u16,
-    /// External delay ring `log2` frames (`0` or `7..=19`).
+    /// External delay ring `log2` frames (`0` or `7..=20`).
     pub ext_ring_pow2_frames: u8,
     /// External delay line count (`0..=16`).
     pub ext_ring_lines: u8,
     /// External sample format (`0 = fp16`, `1 = f32`).
     pub ext_ring_format: u8,
-    /// Declared `48 kHz` max `Op-T` transport tank delay (`<= 48_000`).
+    /// Declared `48 kHz` max `Op-T` transport tank delay (`<= 240_000`).
     pub declared_max_delay_48k: u32,
     /// `5 Hz` wet DC blocker pole (`48 kHz`).
     pub dc_blocker_pole_5hz: f32,

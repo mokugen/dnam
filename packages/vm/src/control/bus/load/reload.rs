@@ -183,7 +183,7 @@ mod tests {
         assert_eq!(bus.num_controls, 2);
         assert_eq!(bus.tsyn_count, 1);
         assert_eq!(bus.base_tank_dry_mix(), 0.75);
-        assert_eq!(bus.lfo_skew, [0.5, 0.0]);
+        assert_eq!(bus.lfo_skew, [0.5, 0.0, 0.0, 0.0]);
         assert_eq!(bus.apply_tempo_bpm(120.0), 1);
 
         bus.reload_from_dnam_bin_in_place(&view_a, Tier::Lite, 48_000.0)

@@ -14,8 +14,8 @@ use crate::math::MathBackend;
 use crate::types::VmError;
 
 pub use dispatch::{
-    QuadCtrlRoute, TransportModSlots, apply_transport_mod_slots, latch_quad_nonslew_targets,
-    tick_quad_3khz, tick_transport_3khz,
+    QuadCtrlRoute, TransportModSlots, apply_transport_mod_slots, latch_bound_lfo_lanes_3khz,
+    latch_quad_nonslew_targets, tick_quad_3khz, tick_transport_3khz,
 };
 pub use quad::{
     QuadColdMeta, QuadColdRuntime, QuadEffectiveTargets, QuadHydrateConfig, QuadRingMut,

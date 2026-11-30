@@ -349,11 +349,11 @@ pub fn hoist_stage_targets_onto_model(
         let bt = &base.transport_quads[q];
         let mt = &mut model.transport_quads[q];
         for l in 0..4 {
-            let d_base = clean_f64(bt.delay_samples[l]).clamp(delay_floor, 48_000.0);
+            let d_base = clean_f64(bt.delay_samples[l]).clamp(delay_floor, 240_000.0);
             let d_scaled = d_base * delay_scale;
             let d_raw = d_scaled + t[12];
-            mt.delay_samples[l] = d_raw.clamp(delay_floor, 48_000.0);
-            if d_raw > delay_floor && d_raw < 48_000.0 {
+            mt.delay_samples[l] = d_raw.clamp(delay_floor, 240_000.0);
+            if d_raw > delay_floor && d_raw < 240_000.0 {
                 d_delay_dt12[q][l] = 1.0;
                 if delay_scale_open {
                     d_delay_dt17[q][l] = d_scaled * LN_2;

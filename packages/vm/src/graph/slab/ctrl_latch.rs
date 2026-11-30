@@ -15,13 +15,14 @@ use crate::control::bus::laws::{
 use crate::graph::GraphBackend;
 use crate::graph::convolver::kautz::{MAX_KAUTZ_BANKS, retune_kautz_banks_3khz};
 use crate::graph::transport::{
-    QuadCtrlRoute, TRANSPORT_MAX_QUADS, TransportModSlots, latch_quad_nonslew_targets,
+    QuadCtrlRoute, TRANSPORT_MAX_QUADS, TransportModSlots, latch_bound_lfo_lanes_3khz,
+    latch_quad_nonslew_targets,
 };
 use crate::math::{clamp_finite_f32, exp2_signed_oct_f32, f32_to_fp16, fp16_to_f32};
 use crate::types::Tier;
 
 use super::hydrate::apply_tier::compute_op_n_pre_hoisted;
-use super::layout::SonaHotSlab;
+use super::layout::{SONA_CORE_QUAD_BLOCK_AND_LOCAL, SonaHotSlab};
 
 const PSI_SLEW_MAX_RAD: f32 = 0.25;
 
@@ -135,10 +136,19 @@ pub(crate) fn hoist_core_quads_and_readouts_inline<B: GraphBackend>(slab: &mut S
     if svf_gk_dirty {
         let dims = slab.lite.tier.stage_latent_dim();
         let cold = slab.cold_mut();
-        let svf_g_oct = eval_svf_g_oct(t[0], &cold.stage_latent_mods_fp16[8..16], &z, dims);
-        let svf_k_delta = eval_svf_k_delta(t[1], &cold.stage_latent_mods_fp16[16..24], &z, dims);
-        cold.lane_g_scale.fill(exp2_signed_oct_f32(svf_g_oct));
-        cold.lane_k_delta.fill(svf_k_delta);
+        let svf_g_base = eval_svf_g_oct(t[0], &cold.stage_latent_mods_fp16[8..16], &z, dims);
+        let svf_k_base = eval_svf_k_delta(t[1], &cold.stage_latent_mods_fp16[16..24], &z, dims);
+        let mut blk_g = [1.0_f32; 4];
+        let mut blk_k = [0.0_f32; 4];
+        for b in 0..4 {
+            blk_g[b] = exp2_signed_oct_f32(clamp_finite_f32(svf_g_base + z[b], -4.0, 4.0, 0.0));
+            blk_k[b] = clamp_finite_f32(svf_k_base + z[4 + b], -0.8, 1.5, 0.0);
+        }
+        for (q, &(blk, _)) in SONA_CORE_QUAD_BLOCK_AND_LOCAL.iter().enumerate() {
+            let l0 = q * 4;
+            cold.lane_g_scale[l0..l0 + 4].fill(blk_g[blk]);
+            cold.lane_k_delta[l0..l0 + 4].fill(blk_k[blk]);
+        }
     }
 
     if adaa_lru_dirty {
@@ -246,6 +256,11 @@ fn step_control_tick_3khz_inner<B: GraphBackend>(
         *slab.kautz_bank_mut(b) = banks_tmp[b];
     }
 
+    let bound_lfo = slab
+        .cold()
+        .ctrl_bus
+        .as_ref()
+        .map(|bus| (bus.lfo_phase_q32, bus.lfo_inc_vm_q32, bus.lfo_skew));
     let active_q = slab.cold().active_transport_quads.min(TRANSPORT_MAX_QUADS);
     for q in 0..active_q {
         let mut quad = *slab.transport_quad_hot(q);
@@ -253,6 +268,10 @@ fn step_control_tick_3khz_inner<B: GraphBackend>(
             let cold = slab.cold_mut();
             let meta = &cold.transport_quad_meta[q];
             let eff = &mut cold.transport_quad_eff[q];
+            let rt = &mut cold.transport_quad_runtime[q];
+            if let Some((ref phases, ref incs, ref skews)) = bound_lfo {
+                latch_bound_lfo_lanes_3khz(&quad, meta, phases, incs, skews, rt);
+            }
             let target_psi = eval_transport_target_psi(meta.base_psi, tank_psi_delta);
             if immediate_snap {
                 quad.current_psi = target_psi;

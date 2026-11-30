@@ -1325,18 +1325,18 @@ reason = "Spec-first ADR-0027 oracle-backed min_certified_tier stratification ow
 
 [rules."dsp.ctrl.lfo.quad-bank"]
 scope = "out-of-scope"
-reason = "Spec-first ADR-0028 Quad-LFO ControlBus bank and Log-u8 inertia owned by dnam-vm (implemented in C4.0b)"
+reason = "Owned and verified by packages/vm (ADR-0028 Quad-LFO ControlBus bank and Log-u8 inertia)"
 
 [rules."dsp.ctrl.dispatch.per-block-svf-and-slots"]
 scope = "out-of-scope"
-reason = "Spec-first ADR-0028 67-slot dynamic dispatch and per-block z_stage SVF scaling owned by dnam-vm (implemented in C4.0b)"
+reason = "Owned and verified by packages/vm (ADR-0028 67-slot dynamic dispatch and per-block z_stage SVF scaling)"
 
 [rules."dsp.tempo.polyrhythmic-lock"]
 scope = "out-of-scope"
-reason = "Spec-first ADR-0028 HostTempoPhaseLock polyrhythmic locking owned by dnam-vm/dnam-engine (implemented in C4.0b)"
+reason = "Owned and verified by packages/vm (ADR-0028 HostTempoPhaseLock polyrhythmic locking)"
 
 [rules."dsp.op-t.lfo.lane-binding"]
 scope = "out-of-scope"
-reason = "Spec-first ADR-0028 per-lane 48 kHz ControlBus LFO binding owned by dnam-vm (implemented in C4.0b)"
+reason = "Owned and verified by packages/vm (ADR-0028 per-lane 48 kHz ControlBus LFO binding)"
 
 

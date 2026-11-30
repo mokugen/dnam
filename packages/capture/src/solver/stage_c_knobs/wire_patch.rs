@@ -204,7 +204,7 @@ pub(super) fn extract_view_delay_and_g_loop(view: &DnamBinView<'_>, tier: Tier) 
         .clamp(0.0, 0.9990);
     (
         if min_tau.is_finite() {
-            min_tau.clamp(MIN_DELAY_CROSSBAR_SAMP, 48_000.0)
+            min_tau.clamp(MIN_DELAY_CROSSBAR_SAMP, 240_000.0)
         } else {
             16.0
         },

@@ -125,9 +125,23 @@ fn retain_vm_realtime_roots() {
     core::hint::black_box::<fn(&mut DynamicSonaVm, f32, Option<u8>) -> usize>(
         DynamicSonaVm::apply_tempo_bpm_with_subdiv,
     );
+    core::hint::black_box::<fn(&mut DynamicSonaVm, f32, [Option<u8>; 4]) -> usize>(
+        DynamicSonaVm::apply_tempo_bpm_with_subdivs,
+    );
     core::hint::black_box::<
         fn(&mut DynamicSonaVm, f64, f32, Option<u8>, u32, dnam_vm::TransportJumpPolicy) -> u32,
     >(DynamicSonaVm::sync_transport_beat_phase);
+    core::hint::black_box::<
+        fn(
+            &mut DynamicSonaVm,
+            f64,
+            f32,
+            [Option<u8>; 4],
+            u8,
+            [u32; 4],
+            dnam_vm::TransportJumpPolicy,
+        ) -> [u32; 4],
+    >(DynamicSonaVm::sync_transport_beat_phases_poly);
     core::hint::black_box::<fn(&mut DynamicSonaVm, dnam_vm::Tier) -> Result<(), VmError>>(
         DynamicSonaVm::switch_tier,
     );
@@ -337,7 +351,8 @@ const EXACT_OR_SUBSTR_ROOTS: &[&str] = &[
     "DynamicSonaVm>::set_offline_bounce",
     "DynamicSonaVm>::retime_sample_rate",
     "DynamicSonaVm>::reset",
-    "step_lfos_and_skewed_q2",
+    "DynamicSonaVm>::apply_tempo_bpm_with_subdivs",
+    "DynamicSonaVm>::sync_transport_beat_phases_poly",
     "evaluate_static_cp1_latents",
     "latch_immediate_at_init_or_reset",
     "sona_vm_apply_tempo_bpm_with_subdiv_default",
@@ -608,7 +623,6 @@ fn test_vm_release_disassembly_zero_pipeline_stalls_and_nondeterministic_calls()
         "set_op_t_write_enable",
         "step_control_tick_3khz",
         "hoist_core_quads_and_readouts",
-        "step_lfos_and_skewed_q2",
         "DynamicSonaVm>::process_block",
         "DynamicSonaVm>::process_tick16_const",
         "DynamicSonaVm>::step_frame",
@@ -619,7 +633,9 @@ fn test_vm_release_disassembly_zero_pipeline_stalls_and_nondeterministic_calls()
         "DynamicSonaVm>::set_controls_batch",
         "DynamicSonaVm>::apply_tempo_bpm",
         "DynamicSonaVm>::apply_tempo_bpm_with_subdiv",
+        "DynamicSonaVm>::apply_tempo_bpm_with_subdivs",
         "DynamicSonaVm>::sync_transport_beat_phase",
+        "DynamicSonaVm>::sync_transport_beat_phases_poly",
         "DynamicSonaVm>::switch_tier",
         "DynamicSonaVm>::set_render_mode",
         "DynamicSonaVm>::set_offline_bounce",

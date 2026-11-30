@@ -139,7 +139,9 @@ impl OpTResolvedParams {
             }
         });
         let max_floor = tau_floor.iter().copied().fold(tau_min, f64::max);
-        let max_tau = (n_frames as f64).max(max_floor + 4.0).min(48_000.0 * scale);
+        let max_tau = (n_frames as f64)
+            .max(max_floor + 4.0)
+            .min(240_000.0 * scale);
         let max_span = (max_tau - tau_min).max(0.0);
 
         let freeze_raw = if tq.freeze_mix.is_finite() {
@@ -166,7 +168,7 @@ impl OpTResolvedParams {
         for k in 0..4 {
             let floor_k = tau_floor[k];
             let d_w = if tq.delay_samples[k].is_finite() {
-                tq.delay_samples[k].clamp(floor_k, 48_000.0)
+                tq.delay_samples[k].clamp(floor_k, 240_000.0)
             } else {
                 floor_k
             };
@@ -174,7 +176,7 @@ impl OpTResolvedParams {
             d_eff[k] = d_s.clamp(tau_min, max_tau);
             d_open[k] = tq.delay_samples[k].is_finite()
                 && tq.delay_samples[k] > floor_k
-                && tq.delay_samples[k] < 48_000.0
+                && tq.delay_samples[k] < 240_000.0
                 && d_s > tau_min
                 && d_s < max_tau;
 

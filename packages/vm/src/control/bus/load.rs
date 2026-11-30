@@ -268,11 +268,26 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
         self.ctrl_basis_4 = [0.0; 4];
         self.z_head_ultra = [0.0; 4];
         self.z_stage_ultra = [0.0; 4];
-        self.lfo_phases_q192 = [Q0_192Phase::ZERO; 2];
+        self.lfo_phases_q192 = [Q0_192Phase::ZERO; 4];
         self.lfo_dphi_host_bits = [0; 2];
         self.lfo_dphi_train = decoded.lfo_dphi_train;
-        self.lfo_phasors = [[1.0, 0.0]; 2];
-        self.lfo_skew = decoded.lfo_skew;
+        self.lfo_phasors = [[1.0, 0.0]; 4];
+        self.lfo_skew = [decoded.lfo_skew[0], decoded.lfo_skew[1], 0.0, 0.0];
+        self.lfo_base_hz = [0.0; 4];
+        self.lfo_active_mask = 0x03;
+        self.lfo_rate_oct_mask = 0;
+        self.quad_lfo_mode = false;
+        self.w_lfo_fm_lt = [0.0; 6];
+        self.lfo_alpha_up_3k = [0.5; 4];
+        self.lfo_alpha_dn_3k = [0.25; 4];
+        self.lfo_alpha_up_eff = [0.5; 4];
+        self.lfo_alpha_dn_eff = [0.25; 4];
+        self.lfo_rate_delta_state = [0.0; 4];
+        self.lfo_phase_q32 = [0; 4];
+        self.lfo_inc_vm_q32 = [0; 4];
+        self.ctrl_dt_2pi_f64 = 0.0;
+        self.inv_fs_vm_q32 = 0.0;
+        self.legacy_lfo_inc_vm_q32 = [0; 2];
         self.gra_lfo_rate_state = 0.0;
         self.env_states = [0.0; 4];
         self.base_tank_dry_mix = decoded.base_tank_dry_mix;
@@ -303,6 +318,7 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
         self.gra_cache.invalidate();
         self.exact_fm_base = [ExactIntFactorAccumulator::new(counts.contributors); 4];
         self.exact_fm_ultra = [ExactIntFactorAccumulator::new(counts.contributors); 4];
+        self.sync_active_gra_lfo_config();
         self.configure_sample_rate(self.host_sample_rate_hz);
         self.reset();
     }
@@ -347,11 +363,26 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
             ctrl_basis_4: [0.0; 4],
             z_head_ultra: [0.0; 4],
             z_stage_ultra: [0.0; 4],
-            lfo_phases_q192: [Q0_192Phase::ZERO; 2],
+            lfo_phases_q192: [Q0_192Phase::ZERO; 4],
             lfo_dphi_host_bits: [0; 2],
             lfo_dphi_train: [0.0; 2],
-            lfo_phasors: [[1.0, 0.0]; 2],
-            lfo_skew: [0.0; 2],
+            lfo_phasors: [[1.0, 0.0]; 4],
+            lfo_skew: [0.0; 4],
+            lfo_base_hz: [0.0; 4],
+            lfo_active_mask: 0x03,
+            lfo_rate_oct_mask: 0,
+            quad_lfo_mode: false,
+            w_lfo_fm_lt: [0.0; 6],
+            lfo_alpha_up_3k: [0.5; 4],
+            lfo_alpha_dn_3k: [0.25; 4],
+            lfo_alpha_up_eff: [0.5; 4],
+            lfo_alpha_dn_eff: [0.25; 4],
+            lfo_rate_delta_state: [0.0; 4],
+            lfo_phase_q32: [0; 4],
+            lfo_inc_vm_q32: [0; 4],
+            ctrl_dt_2pi_f64: 0.0,
+            inv_fs_vm_q32: 0.0,
+            legacy_lfo_inc_vm_q32: [0; 2],
             gra_lfo_rate_state: 0.0,
             env_states: [0.0; 4],
             base_tank_dry_mix: 1.0,
@@ -518,6 +549,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bus.base_tank_dry_mix(), 0.75);
-        assert_eq!(bus.lfo_skew, [0.5, -1.0]);
+        assert_eq!(bus.lfo_skew, [0.5, -1.0, 0.0, 0.0]);
     }
 }

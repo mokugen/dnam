@@ -132,7 +132,7 @@ pub struct DnamBinRuntimeMetaWire {
     pub cext_offset: U32,
     /// Strictly `0` or `1,280`.
     pub cext_len: U32,
-    /// External delay ring log2 frames (`0` or `7..=19`).
+    /// External delay ring log2 frames (`0` or `7..=20`).
     pub ext_ring_pow2_frames: u8,
     /// External delay line count (`0..=16`).
     pub ext_ring_lines: u8,
@@ -140,7 +140,7 @@ pub struct DnamBinRuntimeMetaWire {
     pub ext_ring_format: u8,
     /// Reserved byte (`0`).
     pub reserved0: u8,
-    /// Declared `48 kHz` `Op-T` transport tank delay ceiling (`<= 48_000`).
+    /// Declared `48 kHz` `Op-T` transport tank delay ceiling (`<= 240_000`).
     pub declared_max_delay_48k: U32,
     /// `5 Hz` wet DC blocker pole (`48 kHz`).
     pub dc_blocker_pole_5hz: F32,

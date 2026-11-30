@@ -48,8 +48,8 @@ impl StageTargetBounds {
         max[10] = 1.5;
         min[11] = -1.5;
         max[11] = 1.5;
-        min[12] = -(48_000.0 - eff_delay_min).max(1.0);
-        max[12] = 48_000.0;
+        min[12] = -(240_000.0 - eff_delay_min).max(1.0);
+        max[12] = 240_000.0;
         // Bipolar `Op-T` loop gain delta `[-1.998, +1.998]`.
         min[13] = -1.998;
         max[13] = 1.998;

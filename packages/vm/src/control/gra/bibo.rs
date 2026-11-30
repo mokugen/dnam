@@ -34,7 +34,7 @@ impl GraStageTargetBoundsF32 {
         } else {
             5.0
         };
-        let delay_neg = -(48_000.0 - floor);
+        let delay_neg = -(240_000.0 - floor);
         let mut min = [0.0_f32; STAGE_TARGET_SLOTS_COUNT];
         let mut max = [0.0_f32; STAGE_TARGET_SLOTS_COUNT];
         min[0] = -3.0;
@@ -62,7 +62,7 @@ impl GraStageTargetBoundsF32 {
         min[11] = -1.5;
         max[11] = 1.5;
         min[12] = if delay_neg < -1.0 { delay_neg } else { -1.0 };
-        max[12] = 48_000.0;
+        max[12] = 240_000.0;
         min[13] = -1.998;
         max[13] = 1.998;
         min[14] = -PI;
@@ -148,10 +148,23 @@ fn slice_all_finite(vals: &[f32]) -> bool {
     vals.iter().all(|v| v.is_finite())
 }
 
-/// Audits global BIBO stability across all `3^P` control-space corners in `O(P + M)` time
-/// (`0 FDIV`, `0 FSQRT`, `!alloc`, `ref[dsp.ctrl.gra.bibo-convex-hull]`).
+/// Computes analytical `|q2|` bounds `(max_q2_01, max_q2_23)` from Chebyshev-2 skew parameters
+/// across the Quad-LFO bank (`|c_mod| <= 1 + |skew|`, `|s_mod| <= 1 + |skew|`).
 #[must_use]
-pub fn audit_gra_bibo_hull_f32<
+pub fn quad_lfo_q2_bounds(lfo_skew: [f32; 4]) -> ([f32; 4], [f32; 4]) {
+    let s = lfo_skew.map(|v| clamp_finite_f32(v, -1.0, 1.0, 0.0).abs());
+    (
+        [1.0 + s[0], 1.0 + s[0], 1.0 + s[1], 1.0 + s[1]],
+        [1.0 + s[2], 1.0 + s[2], 1.0 + s[3], 1.0 + s[3]],
+    )
+}
+
+/// Audits global BIBO stability across all `3^P` control-space corners in `O(P + M)` time
+/// over the full `12`-channel dynamic basis (`8` LFO quadrature channels across `4` oscillators +
+/// `4` Padé-gated envelopes) and all `67` delta outputs (`0 FDIV`, `0 FSQRT`, `!alloc`,
+/// `ref[dsp.ctrl.gra.bibo-convex-hull]`).
+#[must_use]
+pub fn audit_gra_bibo_hull_12ch_f32<
     const D_CAP: usize,
     const H_CAP: usize,
     const M_CAP: usize,
@@ -159,7 +172,8 @@ pub fn audit_gra_bibo_hull_f32<
 >(
     weights: &GraWeights<D_CAP, H_CAP, M_CAP, R_CAP>,
     bounds: &GraStageTargetBoundsF32,
-    max_q2: [f32; 4],
+    max_q2_01: [f32; 4],
+    max_q2_23: [f32; 4],
     max_q3: [f32; 4],
 ) -> GraBiboReportF32 {
     let (d_prof, h_prof, m_prof, r_prof) = weights.profile.dims();
@@ -169,11 +183,20 @@ pub fn audit_gra_bibo_hull_f32<
     let r_pade = r_prof.min(R_CAP).min(GRA_MAX_R_PADE);
     let xi_dim = usize::from(weights.xi_dim).min(GRA_MAX_XI);
 
+    let quad_ext = weights.dyn_gate.quad_lfo_active;
     let mut all_inputs_finite = weights.trust_radius.is_finite()
         && weights.anchor_margin.is_finite()
         && weights.dyn_gate.alpha_up.is_finite()
         && weights.dyn_gate.alpha_dn.is_finite()
         && slice_all_finite(&weights.dyn_gate.lfo_rate_knob[..d]);
+    if quad_ext {
+        for j in 0..3 {
+            all_inputs_finite &= slice_all_finite(&weights.dyn_gate.lfo_rate_knobs_ext[j][..d]);
+        }
+        all_inputs_finite &= slice_all_finite(&weights.dyn_gate.lfo_alpha_up_3k)
+            && slice_all_finite(&weights.dyn_gate.lfo_alpha_dn_3k)
+            && slice_all_finite(&weights.dyn_gate.lfo_fm_lt);
+    }
     for row in 0..d {
         all_inputs_finite &= slice_all_finite(&weights.w_in[row][..xi_dim])
             && slice_all_finite(&weights.w_o[row][..h]);
@@ -197,22 +220,37 @@ pub fn audit_gra_bibo_hull_f32<
     }
 
     let mut dyn_bound = [0.0_f32; 8];
+    let mut dyn_bound_ext = [0.0_f32; 4];
     for i in 0..4 {
         all_inputs_finite &= slice_all_finite(&weights.dyn_gate.w_knob_lfo[i][..d])
             && slice_all_finite(&weights.dyn_gate.w_knob_env[i][..d])
             && weights.dyn_gate.w_lfo_base[i].is_finite()
             && weights.dyn_gate.w_env_base[i].is_finite()
-            && max_q2[i].is_finite()
+            && max_q2_01[i].is_finite()
             && max_q3[i].is_finite()
             && weights.dyn_gate.env_pade_den[i].is_finite();
 
         let q2_gain = weights.dyn_gate.w_lfo_base[i].abs()
             + blockwise_cauchy_schwarz_norm_f32(&weights.dyn_gate.w_knob_lfo[i], d) * r_trust;
-        dyn_bound[i] = if max_q2[i].is_finite() {
-            q2_gain * max_q2[i].abs()
+        dyn_bound[i] = if max_q2_01[i].is_finite() {
+            q2_gain * max_q2_01[i].abs()
         } else {
             f32::NAN
         };
+
+        if quad_ext {
+            all_inputs_finite &= slice_all_finite(&weights.dyn_gate.w_knob_lfo_ext[i][..d])
+                && weights.dyn_gate.w_lfo_base_ext[i].is_finite()
+                && max_q2_23[i].is_finite();
+            let q2e_gain = weights.dyn_gate.w_lfo_base_ext[i].abs()
+                + blockwise_cauchy_schwarz_norm_f32(&weights.dyn_gate.w_knob_lfo_ext[i], d)
+                    * r_trust;
+            dyn_bound_ext[i] = if max_q2_23[i].is_finite() {
+                q2e_gain * max_q2_23[i].abs()
+            } else {
+                f32::NAN
+            };
+        }
 
         let q3_gain = weights.dyn_gate.w_env_base[i].abs()
             + blockwise_cauchy_schwarz_norm_f32(&weights.dyn_gate.w_knob_env[i], d) * r_trust;
@@ -238,6 +276,9 @@ pub fn audit_gra_bibo_hull_f32<
     for r in 0..GRA_OUT_DELTA_DIM {
         all_inputs_finite &= slice_all_finite(&weights.w_rat_direct[r][..m])
             && slice_all_finite(&weights.dyn_gate.dyn_to_out[r]);
+        if quad_ext {
+            all_inputs_finite &= slice_all_finite(&weights.dyn_gate.dyn_to_out_lfo_ext[r]);
+        }
         let mut lo = 0.0_f32;
         let mut hi = 0.0_f32;
         let mut finite = weights.v_proto[0][r].is_finite();
@@ -266,6 +307,11 @@ pub fn audit_gra_bibo_hull_f32<
         let mut dyn_bnd = 0.0_f32;
         for (j, &db) in dyn_bound.iter().enumerate() {
             dyn_bnd += weights.dyn_gate.dyn_to_out[r][j].abs() * db;
+        }
+        if quad_ext {
+            for (j, &db) in dyn_bound_ext.iter().enumerate() {
+                dyn_bnd += weights.dyn_gate.dyn_to_out_lfo_ext[r][j].abs() * db;
+            }
         }
 
         let t_lo = lo - rat_bnd - dyn_bnd;
@@ -302,6 +348,30 @@ pub fn audit_gra_bibo_hull_f32<
         violating_slots,
         violating_count,
     }
+}
+
+/// Evaluates analytical `O(P + M)` global BIBO hull across `8` base dynamic channels (plus
+/// extended LFO `2..3` channels derived from `lfo_skew_ext` whenever `quad_lfo_active` is set).
+#[must_use]
+pub fn audit_gra_bibo_hull_f32<
+    const D_CAP: usize,
+    const H_CAP: usize,
+    const M_CAP: usize,
+    const R_CAP: usize,
+>(
+    weights: &GraWeights<D_CAP, H_CAP, M_CAP, R_CAP>,
+    bounds: &GraStageTargetBoundsF32,
+    max_q2: [f32; 4],
+    max_q3: [f32; 4],
+) -> GraBiboReportF32 {
+    let max_q2_23 = if weights.dyn_gate.quad_lfo_active {
+        let s2 = clamp_finite_f32(weights.dyn_gate.lfo_skew_ext[0], -1.0, 1.0, 0.0).abs();
+        let s3 = clamp_finite_f32(weights.dyn_gate.lfo_skew_ext[1], -1.0, 1.0, 0.0).abs();
+        [1.0 + s2, 1.0 + s2, 1.0 + s3, 1.0 + s3]
+    } else {
+        [0.0; 4]
+    };
+    audit_gra_bibo_hull_12ch_f32(weights, bounds, max_q2, max_q2_23, max_q3)
 }
 
 #[cfg(test)]

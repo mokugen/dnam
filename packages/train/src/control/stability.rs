@@ -114,8 +114,8 @@ impl StageTargetBounds {
         max[11] = 1.5;
 
         // Slots 12..16: Op-T transport (`tank_delay_mod`, `tank_gain_mod`, `tank_psi_delta`, `crossbar_wet_mod`).
-        min[12] = -(48_000.0 - eff_delay_min).max(1.0);
-        max[12] = 48_000.0;
+        min[12] = -(240_000.0 - eff_delay_min).max(1.0);
+        max[12] = 240_000.0;
         min[13] = -1.0;
         max[13] = f64::from(TANK_MAX_G_LIN_F32);
         min[14] = -PI;
@@ -250,8 +250,8 @@ impl SonaCoreStabilityParams {
         if !self.delay_samples.is_finite() || self.delay_samples < delay_min {
             self.delay_samples = delay_min;
             modified = true;
-        } else if self.delay_samples > 48_000.0 {
-            self.delay_samples = 48_000.0;
+        } else if self.delay_samples > 240_000.0 {
+            self.delay_samples = 240_000.0;
             modified = true;
         }
 

@@ -52,14 +52,15 @@ pub use const_eval::{
     IEEE754_F64_MANTISSA_MASK, IEEE754_F64_MAX_NORMAL_BIASED_EXP, IEEE754_F64_RSQRT_SEED,
     IEEE754_F64_SIGN_MASK, IEEE754_FP16_ABS_MASK, IEEE754_FP16_EXP_ALL_ONES, IEEE754_FP16_EXP_BIAS,
     IEEE754_FP16_EXP_MASK, IEEE754_FP16_MANTISSA_BITS, IEEE754_FP16_MANTISSA_MASK,
-    IEEE754_FP16_MAX_FINITE_BITS, IEEE754_FP16_SIGN_MASK, LITE_SPEC, MAX_LOOP_GAIN_F32,
-    MAX_PARALRU_R_F32, PRO_SPEC, Q32_SCALE_F64, SonaTierSpec, TANK_DC_BLOCKER_48K_F32,
-    TANK_MAX_G_LIN_BITS_DERIVED, TANK_MAX_V_CEIL_BITS_DERIVED, ULTRA_SPEC, clamp_finite_f32,
-    const_abs_f32, const_abs_f64, const_c1_clamped_tanh_coeffs, const_dc_blocker_pole_bits,
-    const_dc_blocker_pole_f32, const_f32_pow2, const_f32_rcp_chebyshev_seed, const_f64_pow2,
+    IEEE754_FP16_MAX_FINITE_BITS, IEEE754_FP16_SIGN_MASK, LITE_SPEC, LOG_INERTIA_ALPHA_3K_LUT,
+    MAX_LOOP_GAIN_F32, MAX_PARALRU_R_F32, PRO_SPEC, Q32_SCALE_F64, SonaTierSpec,
+    TANK_DC_BLOCKER_48K_F32, TANK_MAX_G_LIN_BITS_DERIVED, TANK_MAX_V_CEIL_BITS_DERIVED, ULTRA_SPEC,
+    build_log_inertia_alpha_3k_lut, clamp_finite_f32, const_abs_f32, const_abs_f64,
+    const_c1_clamped_tanh_coeffs, const_dc_blocker_pole_bits, const_dc_blocker_pole_f32,
+    const_exp2_f64, const_f32_pow2, const_f32_rcp_chebyshev_seed, const_f64_pow2,
     const_hermite5_quarter_sine_coeffs, const_inv_factorial_f64, const_max_f32_bits_le,
     const_max_f32_bits_le_ratio, const_sin_cos_f64, const_sin_f64, const_sqrt_f64, const_tan_f64,
-    const_taylor_inv_fact_f32, sanitize_finite_f32,
+    const_taylor_inv_fact_f32, hydrate_inertia_alpha_from_3k_f64, sanitize_finite_f32,
 };
 pub use crc32c::{Crc32cBackend, crc32c, crc32c_slice, crc32c_software_slice};
 pub use detect::{

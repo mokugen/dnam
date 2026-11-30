@@ -13,12 +13,13 @@ pub mod tick;
 
 use crate::control::gra::eval_gra_static_stages;
 use crate::control::tempo::{
-    TransportJumpPolicy, TsynValueBuffers, apply_tsyn_table_with_subdiv, beat_pos_to_mod12_q32,
-    subdivision_phase_q32,
+    CANONICAL_SUBDIV_HZ_PER_BPM_F64, TransportJumpPolicy, TsynValueBuffers,
+    apply_tsyn_table_with_subdiv, beat_pos_to_mod12_q32, subdivision_phase_q32,
 };
 use crate::math::{
     DefaultMathBackend, IEEE754_F32_ABS_MASK, MAX_ROTOR_ANGLE_F32_BITS, MathBackend, Q0_192Phase,
-    clamp_finite_f32, q32_phase_to_phasor, rcp_nr6_f64, round_f64,
+    Q32_SCALE_F64, clamp_finite_f32, exp2_signed_oct_f32, hydrate_inertia_alpha_from_3k_f64,
+    q32_phase_to_phasor, rcp_nr6_f64, round_f64,
 };
 use crate::types::{Tier, VmError};
 
@@ -31,8 +32,8 @@ pub use state::{
     ControlBus, ControlBusBacking, ControlTsynBacking, GraRampBank, HostTempoPhaseLock,
 };
 use tick::{
-    StaticEvalInputs, StaticEvalOutputs, compute_has_internal_modulators, eval_skewed_lfo_q2,
-    evaluate_static_cp1_latents, fill_unrotated_xi_basis,
+    StaticEvalInputs, StaticEvalOutputs, compute_has_internal_modulators_quad, eval_skewed_lfo_q2,
+    eval_skewed_lfo_q2_quad, evaluate_static_cp1_latents, fill_unrotated_xi_basis,
 };
 
 /// Alias for the compile-time best [`ControlBus`] backend on the target ISA.
@@ -51,23 +52,177 @@ pub(crate) fn any_gra_dyn_weights<
         return false;
     }
     let dg = &w.dyn_gate;
-    dg.w_lfo_base.iter().any(|&v| v != 0.0)
+    let quad_ext = dg.quad_lfo_active
+        && (dg.w_lfo_base_ext.iter().any(|&v| v != 0.0)
+            || dg
+                .w_knob_lfo_ext
+                .iter()
+                .any(|r| r.iter().any(|&v| v != 0.0))
+            || dg
+                .lfo_rate_knobs_ext
+                .iter()
+                .any(|r| r.iter().any(|&v| v != 0.0))
+            || dg.lfo_fm_lt.iter().any(|&v| v != 0.0)
+            || dg
+                .dyn_to_out_lfo_ext
+                .iter()
+                .any(|r| r.iter().any(|&v| v != 0.0)));
+    quad_ext
+        || dg.w_lfo_base.iter().any(|&v| v != 0.0)
         || dg.w_env_base.iter().any(|&v| v != 0.0)
         || dg.w_knob_lfo.iter().any(|r| r.iter().any(|&v| v != 0.0))
         || dg.w_knob_env.iter().any(|r| r.iter().any(|&v| v != 0.0))
         || dg.lfo_rate_knob.iter().any(|&v| v != 0.0)
+        || dg.dyn_to_out.iter().any(|r| r.iter().any(|&v| v != 0.0))
 }
 
 impl<'a, B: MathBackend> ControlBus<'a, B> {
     pub(crate) fn refresh_internal_modulators(&mut self) {
         let gra_dyn_active = any_gra_dyn_weights(&self.gra_base)
             || (self.gra_has_ultra && any_gra_dyn_weights(&self.gra_ultra));
-        self.has_internal_modulators = compute_has_internal_modulators(
+        self.has_internal_modulators = compute_has_internal_modulators_quad(
+            self.quad_lfo_mode,
+            self.lfo_active_mask,
+            &self.lfo_base_hz,
             &self.lfo_dphi_host_bits,
             &self.w_ctrl,
             gra_dyn_active,
             self.tempo_lock.active,
         );
+    }
+
+    /// Synchronizes Quad-LFO / Log-`u8` configuration from the currently active `GRA` profile
+    /// without disturbing running `lfo_phases_q192` or `lfo_rate_delta_state` (`REQ-5.4`).
+    pub(crate) fn sync_active_gra_lfo_config(&mut self) {
+        let use_ultra =
+            matches!(self.tier, Tier::Ultra) && self.gra_has_ultra && self.gra_ultra.active;
+        let (quad_active, ext_dphi, ext_skew, up_3k, dn_3k, active_mask, oct_mask, fm_lt) =
+            if use_ultra {
+                let dg = &self.gra_ultra.dyn_gate;
+                (
+                    dg.quad_lfo_active,
+                    dg.lfo_dphi_train_ext,
+                    dg.lfo_skew_ext,
+                    dg.lfo_alpha_up_3k,
+                    dg.lfo_alpha_dn_3k,
+                    dg.lfo_active_mask,
+                    dg.lfo_rate_oct_mask,
+                    dg.lfo_fm_lt,
+                )
+            } else if self.gra_base.active {
+                let dg = &self.gra_base.dyn_gate;
+                (
+                    dg.quad_lfo_active,
+                    dg.lfo_dphi_train_ext,
+                    dg.lfo_skew_ext,
+                    dg.lfo_alpha_up_3k,
+                    dg.lfo_alpha_dn_3k,
+                    dg.lfo_active_mask,
+                    dg.lfo_rate_oct_mask,
+                    dg.lfo_fm_lt,
+                )
+            } else {
+                (
+                    false, [0.0; 2], [0.0; 2], [0.5; 4], [0.25; 4], 0x03, 0, [0.0; 6],
+                )
+            };
+
+        self.quad_lfo_mode = quad_active;
+        self.lfo_alpha_up_3k = up_3k;
+        self.lfo_alpha_dn_3k = dn_3k;
+        if quad_active {
+            self.lfo_skew[2] = ext_skew[0];
+            self.lfo_skew[3] = ext_skew[1];
+            self.lfo_active_mask = active_mask & 0x0F;
+            self.lfo_rate_oct_mask = oct_mask & 0x0F;
+            self.w_lfo_fm_lt = fm_lt;
+
+            let fs_ref = if self.ref_sample_rate_hz.is_finite() && self.ref_sample_rate_hz > 1.0 {
+                f64::from(self.ref_sample_rate_hz)
+            } else {
+                48_000.0
+            };
+            let k_ref = f64::from(control_stride_for_rate(fs_ref as f32));
+            let rad_to_hz = fs_ref * rcp_nr6_f64(core::f64::consts::TAU * k_ref);
+            let trains = [
+                self.lfo_dphi_train[0],
+                self.lfo_dphi_train[1],
+                ext_dphi[0],
+                ext_dphi[1],
+            ];
+            for j in 0..4 {
+                self.lfo_base_hz[j] = if trains[j].is_finite() && trains[j] > 0.0 {
+                    (f64::from(trains[j]) * rad_to_hz).clamp(0.0, 16.0) as f32
+                } else {
+                    0.0
+                };
+            }
+        } else {
+            self.lfo_skew[2] = 0.0;
+            self.lfo_skew[3] = 0.0;
+            self.lfo_active_mask = 0x03;
+            self.lfo_rate_oct_mask = 0;
+            self.w_lfo_fm_lt = [0.0; 6];
+            self.lfo_base_hz = [0.0; 4];
+        }
+        self.hydrate_lfo_rates_and_alphas_cold();
+    }
+
+    pub(crate) fn hydrate_lfo_rates_and_alphas_cold(&mut self) {
+        let fs = if self.host_sample_rate_hz.is_finite() && self.host_sample_rate_hz > 1.0 {
+            f64::from(self.host_sample_rate_hz)
+        } else {
+            48_000.0
+        };
+        let stride = self.ctrl_stride.max(4);
+        let inv_fs = rcp_nr6_f64(fs);
+        let f_ctrl_hz = (fs * rcp_nr6_f64(f64::from(stride))) as f32;
+        self.inv_fs_vm_q32 = Q32_SCALE_F64 * inv_fs;
+        self.ctrl_dt_2pi_f64 = core::f64::consts::TAU * f64::from(stride) * inv_fs;
+
+        for j in 0..4 {
+            self.lfo_alpha_up_eff[j] =
+                hydrate_inertia_alpha_from_3k_f64(self.lfo_alpha_up_3k[j], f_ctrl_hz);
+            self.lfo_alpha_dn_eff[j] =
+                hydrate_inertia_alpha_from_3k_f64(self.lfo_alpha_dn_3k[j], f_ctrl_hz);
+        }
+
+        let dphi_to_q32 = Q32_SCALE_F64 * rcp_nr6_f64(core::f64::consts::TAU * f64::from(stride));
+        for j in 0..2 {
+            let dphi = f32::from_bits(self.lfo_dphi_host_bits[j]);
+            let q = round_f64(f64::from(dphi) * dphi_to_q32) as i64;
+            self.legacy_lfo_inc_vm_q32[j] = (q as i32) as u32;
+        }
+
+        let bpm_f64 = f64::from(self.tempo_lock.bpm);
+        for j in 0..4 {
+            if self.tempo_lock.active && (self.tempo_lock.lock_mask & (1 << j)) != 0 {
+                let sub = usize::from(self.tempo_lock.subdiv_idx[j].min(11));
+                let hz = bpm_f64 * CANONICAL_SUBDIV_HZ_PER_BPM_F64[sub];
+                self.lfo_inc_vm_q32[j] = (hz * self.inv_fs_vm_q32 + 0.5) as u32;
+            } else if self.quad_lfo_mode {
+                if (self.lfo_active_mask & (1 << j)) == 0 {
+                    self.lfo_inc_vm_q32[j] = 0;
+                } else {
+                    let s = self.lfo_rate_delta_state[j];
+                    let f_curr = if (self.lfo_rate_oct_mask & (1 << j)) == 0 {
+                        (self.lfo_base_hz[j] + s).clamp(0.0, 16.0)
+                    } else {
+                        (self.lfo_base_hz[j] * exp2_signed_oct_f32(s.clamp(-4.0, 4.0)))
+                            .clamp(0.0, 16.0)
+                    };
+                    self.lfo_inc_vm_q32[j] = if f_curr > 0.0 {
+                        (f64::from(f_curr) * self.inv_fs_vm_q32 + 0.5) as u32
+                    } else {
+                        0
+                    };
+                }
+            } else if j < 2 {
+                self.lfo_inc_vm_q32[j] = self.legacy_lfo_inc_vm_q32[j];
+            } else {
+                self.lfo_inc_vm_q32[j] = 0;
+            }
+        }
     }
 
     pub(crate) fn configure_sample_rate(&mut self, sample_rate_hz: f32) {
@@ -88,6 +243,7 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
                 self.lfo_dphi_host_bits[i] = scaled.clamp(-max_ang, max_ang).to_bits();
             }
         }
+        self.hydrate_lfo_rates_and_alphas_cold();
         self.refresh_internal_modulators();
         self.alpha_ramp = micro_ramp_alpha_chunk(stride);
     }
@@ -113,6 +269,8 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
     #[inline]
     pub fn mark_dirty_for_tier_switch(&mut self, to_tier: Tier) {
         self.tier = to_tier;
+        self.sync_active_gra_lfo_config();
+        self.refresh_internal_modulators();
         self.gra_cache.invalidate();
         self.is_dirty = true;
     }
@@ -130,22 +288,36 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
         for acc in &mut self.exact_fm_ultra {
             acc.reset();
         }
-        self.lfo_phases_q192 = [Q0_192Phase::ZERO; 2];
-        self.lfo_phasors = [[1.0, 0.0]; 2];
+        self.lfo_phases_q192 = [Q0_192Phase::ZERO; 4];
+        self.lfo_phasors = [[1.0, 0.0]; 4];
+        self.lfo_phase_q32 = [0; 4];
         self.gra_lfo_rate_state = 0.0;
+        self.lfo_rate_delta_state = [0.0; 4];
         self.env_states = [0.0; 4];
         self.tempo_lock.active = false;
+        self.tempo_lock.lock_mask = 0;
         self.tempo_lock.beat_mod12 = 0;
         self.tempo_lock.within_beat_q32 = 0;
-        self.tempo_lock.locked_phase_q32 = 0;
-        self.tempo_lock.target_phase_q32 = 0;
+        self.tempo_lock.locked_phase_q32 = [0; 4];
+        self.tempo_lock.target_phase_q32 = [0; 4];
+        self.hydrate_lfo_rates_and_alphas_cold();
         self.gra_cache.invalidate();
         self.ctrl_sub_counter = 0;
         self.is_dirty = true;
 
         self.clamp_and_eval_static_if_dirty();
-        let q2_init = eval_skewed_lfo_q2(&self.lfo_phasors, &self.lfo_skew);
-        eval_dispatch_into_ramp_targets(self, &q2_init);
+        let (q2_01, q2_23) = if self.quad_lfo_mode {
+            eval_skewed_lfo_q2_quad(&self.lfo_phasors, &self.lfo_skew, self.lfo_active_mask)
+        } else {
+            (
+                eval_skewed_lfo_q2(
+                    &[self.lfo_phasors[0], self.lfo_phasors[1]],
+                    &[self.lfo_skew[0], self.lfo_skew[1]],
+                ),
+                [0.0; 4],
+            )
+        };
+        eval_dispatch_into_ramp_targets(self, &q2_01, &q2_23);
         self.ramp_bank.snap_to_target();
         self.current_stage_params
             .copy_from_slice(&self.ramp_bank.current[0..32]);
@@ -193,13 +365,23 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
         bpm: f32,
         subdivision_override: Option<u8>,
     ) -> usize {
+        self.apply_tempo_bpm_with_subdivs(bpm, [subdivision_override, None, None, None])
+    }
+
+    /// Applies matching `"TSYN"` table rows at `bpm` with per-oscillator polyrhythmic
+    /// subdivision overrides (`subdivs[0..4]`, `0..=11`, `ref[dsp.tempo.polyrhythmic-lock]`).
+    pub fn apply_tempo_bpm_with_subdivs(&mut self, bpm: f32, subdivs: [Option<u8>; 4]) -> usize {
         self.tempo_lock.bpm = clamp_finite_f32(bpm, 20.0, 400.0, 120.0);
-        if let Some(sub) = subdivision_override {
-            self.tempo_lock.subdiv_idx = sub.min(11);
+        let mut any_sub = false;
+        for (slot, maybe_sub) in self.tempo_lock.subdiv_idx.iter_mut().zip(subdivs.iter()) {
+            if let Some(sub) = maybe_sub {
+                *slot = (*sub).min(11);
+                any_sub = true;
+            }
         }
         let n_tsyn = self.tsyn_count;
         if n_tsyn == 0 {
-            if subdivision_override.is_some() {
+            if any_sub {
                 self.gra_cache.invalidate();
                 self.is_dirty = true;
             }
@@ -217,18 +399,18 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
             &self.backing.descriptors[..p],
             &self.backing.active_switch_options[..p],
             bpm,
-            subdivision_override,
+            subdivs[0],
             &mut out_bufs,
         );
-        if updated > 0 || subdivision_override.is_some() {
+        if updated > 0 || any_sub {
             self.gra_cache.invalidate();
             self.is_dirty = true;
         }
         updated
     }
 
-    /// Synchronizes live `TSYN` `Q64`/`Q32` phase locking from host beat position, tempo BPM,
-    /// optional canonical subdivision (`0..=11`), phase offset, and jump policy
+    /// Synchronizes live `TSYN` `Q64`/`Q32` phase locking on LFO `0` from host beat position,
+    /// tempo BPM, optional canonical subdivision (`0..=11`), phase offset, and jump policy
     /// (`ref[dsp.tempo.q64-q32-phase]`, `ref[dsp.tempo.transport-jump]`).
     pub fn sync_transport_beat_phase(
         &mut self,
@@ -238,38 +420,78 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
         phase_offset_q32: u32,
         jump_policy: TransportJumpPolicy,
     ) -> u32 {
+        let mask = self.tempo_lock.lock_mask | 0x01;
+        let mut offsets = self.tempo_lock.phase_offset_q32;
+        offsets[0] = phase_offset_q32;
+        let locked = self.sync_transport_beat_phases_poly(
+            beat_pos,
+            bpm,
+            [subdivision_override, None, None, None],
+            mask,
+            offsets,
+            jump_policy,
+        );
+        locked[0]
+    }
+
+    /// Synchronizes live polyrhythmic `TSYN` `Q64`/`Q32` phase locking independently across up to
+    /// `4` oscillators selected by `lock_mask` (`bits 0..4`, `ref[dsp.tempo.polyrhythmic-lock]`).
+    pub fn sync_transport_beat_phases_poly(
+        &mut self,
+        beat_pos: f64,
+        bpm: f32,
+        subdivs: [Option<u8>; 4],
+        lock_mask: u8,
+        phase_offsets_q32: [u32; 4],
+        jump_policy: TransportJumpPolicy,
+    ) -> [u32; 4] {
         self.tempo_lock.pulse_counter = self.tempo_lock.pulse_counter.wrapping_add(1);
         let pulse_ts = self.tempo_lock.pulse_counter;
         let _ = self.tempo_lock.clock_tracker.pulse(pulse_ts);
 
         let (beat_mod12, within_beat_q32) = beat_pos_to_mod12_q32(beat_pos);
-        let subdiv_idx = subdivision_override.map_or(self.tempo_lock.subdiv_idx, |s| s.min(11));
-        let target_q32 =
-            subdivision_phase_q32(beat_mod12, within_beat_q32, subdiv_idx, phase_offset_q32);
-
-        self.tempo_lock.active = true;
+        let clamped_mask = lock_mask & 0x0F;
+        self.tempo_lock.active = clamped_mask != 0;
+        self.tempo_lock.lock_mask = clamped_mask;
         self.tempo_lock.beat_mod12 = beat_mod12;
         self.tempo_lock.within_beat_q32 = within_beat_q32;
-        self.tempo_lock.subdiv_idx = subdiv_idx;
-        self.tempo_lock.phase_offset_q32 = phase_offset_q32;
         self.tempo_lock.jump_policy = jump_policy;
-        self.tempo_lock.target_phase_q32 = target_q32;
-        self.tempo_lock.locked_phase_q32 = match jump_policy {
-            TransportJumpPolicy::ImmediatePhaseLock => target_q32,
-            TransportJumpPolicy::SmoothRelock => crate::control::tempo::smooth_relock_q32_tick(
-                self.tempo_lock.locked_phase_q32,
-                0,
-                target_q32,
-                self.tempo_lock.max_relock_corr_q32,
-            ),
-        };
-        let (c, s) = q32_phase_to_phasor(self.tempo_lock.locked_phase_q32);
-        self.lfo_phasors[0] = [c, s];
-        self.lfo_phases_q192[0] = Q0_192Phase {
-            words: [0, 0, u64::from(self.tempo_lock.locked_phase_q32) << 32],
-        };
 
-        let _ = self.apply_tempo_bpm_with_subdiv(bpm, subdivision_override);
+        let clamped_bpm = clamp_finite_f32(bpm, 20.0, 400.0, 120.0);
+        let inv_fs_q32 = self.inv_fs_vm_q32;
+        for j in 0..4 {
+            if (clamped_mask & (1 << j)) == 0 {
+                continue;
+            }
+            let subdiv_idx = subdivs[j].map_or(self.tempo_lock.subdiv_idx[j], |s| s.min(11));
+            let phase_off = phase_offsets_q32[j];
+            let target_q32 =
+                subdivision_phase_q32(beat_mod12, within_beat_q32, subdiv_idx, phase_off);
+            self.tempo_lock.subdiv_idx[j] = subdiv_idx;
+            self.tempo_lock.phase_offset_q32[j] = phase_off;
+            self.tempo_lock.target_phase_q32[j] = target_q32;
+            self.tempo_lock.locked_phase_q32[j] = match jump_policy {
+                TransportJumpPolicy::ImmediatePhaseLock => target_q32,
+                TransportJumpPolicy::SmoothRelock => crate::control::tempo::smooth_relock_q32_tick(
+                    self.tempo_lock.locked_phase_q32[j],
+                    0,
+                    target_q32,
+                    self.tempo_lock.max_relock_corr_q32,
+                ),
+            };
+            let locked_q32 = self.tempo_lock.locked_phase_q32[j];
+            let (c, s) = q32_phase_to_phasor(locked_q32);
+            self.lfo_phasors[j] = [c, s];
+            self.lfo_phases_q192[j] = Q0_192Phase {
+                words: [0, 0, u64::from(locked_q32) << 32],
+            };
+            self.lfo_phase_q32[j] = locked_q32;
+            let hz =
+                f64::from(clamped_bpm) * CANONICAL_SUBDIV_HZ_PER_BPM_F64[usize::from(subdiv_idx)];
+            self.lfo_inc_vm_q32[j] = (hz * inv_fs_q32 + 0.5) as u32;
+        }
+
+        let _ = self.apply_tempo_bpm_with_subdivs(bpm, subdivs);
         self.refresh_internal_modulators();
         self.is_dirty = true;
         self.tempo_lock.locked_phase_q32
@@ -433,8 +655,18 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
     /// immediately (used after initialization/reset/reload).
     pub fn eval_static_and_snap_if_dirty(&mut self) {
         self.clamp_and_eval_static_if_dirty();
-        let q2_now = eval_skewed_lfo_q2(&self.lfo_phasors, &self.lfo_skew);
-        eval_dispatch_into_ramp_targets(self, &q2_now);
+        let (q2_01, q2_23) = if self.quad_lfo_mode {
+            eval_skewed_lfo_q2_quad(&self.lfo_phasors, &self.lfo_skew, self.lfo_active_mask)
+        } else {
+            (
+                eval_skewed_lfo_q2(
+                    &[self.lfo_phasors[0], self.lfo_phasors[1]],
+                    &[self.lfo_skew[0], self.lfo_skew[1]],
+                ),
+                [0.0; 4],
+            )
+        };
+        eval_dispatch_into_ramp_targets(self, &q2_01, &q2_23);
         self.ramp_bank.snap_to_target();
         self.current_stage_params
             .copy_from_slice(&self.ramp_bank.current[0..32]);

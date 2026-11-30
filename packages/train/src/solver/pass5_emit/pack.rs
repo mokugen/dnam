@@ -287,7 +287,7 @@ pub fn encode_model_to_dnam_bin(
         let mut max_tot = 5.0_f64;
         for k in 0..4 {
             let d = if tq.delay_samples[k].is_finite() {
-                tq.delay_samples[k].clamp(5.0, 48_000.0)
+                tq.delay_samples[k].clamp(5.0, 240_000.0)
             } else {
                 16.0
             };
@@ -314,13 +314,13 @@ pub fn encode_model_to_dnam_bin(
         max_delay_48k_f = max_delay_48k_f.max(md);
         max_total_48k = max_total_48k.max(mt);
     }
-    let max_delay_48k = max_delay_48k_f.ceil().clamp(16.0, 48_000.0) as u32;
-    let req_frames_48k = (max_total_48k.ceil().clamp(16.0, 524_288.0) as u32) + 6;
+    let max_delay_48k = max_delay_48k_f.ceil().clamp(16.0, 240_000.0) as u32;
+    let req_frames_48k = (max_total_48k.ceil().clamp(16.0, 1_048_576.0) as u32) + 6;
     let need_ext_q0 = ((a0.transport_lite.flags & TRANSPORT_FLAG_EXT_F32) != 0)
         || max_delay_q0 > 120.0
-        || ((max_total_q0.ceil().clamp(16.0, 48_000.0) as u32) + 6) > 128;
+        || ((max_total_q0.ceil().clamp(16.0, 240_000.0) as u32) + 6) > 128;
     let ext_pow2 = if need_ext_q0 || any_ext_f32 || req_frames_48k > 128 {
-        (req_frames_48k.max(256).next_power_of_two().trailing_zeros() as u8).clamp(8, 19)
+        (req_frames_48k.max(256).next_power_of_two().trailing_zeros() as u8).clamp(8, 20)
     } else {
         7_u8
     };

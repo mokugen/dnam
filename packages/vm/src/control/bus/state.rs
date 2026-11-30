@@ -328,7 +328,8 @@ impl GraRampBank {
     }
 }
 
-/// Live `TSYN` `Q64`/`Q32` host transport phase-locking state (`ref[dsp.tempo.q64-q32-phase]`).
+/// Live polyrhythmic `TSYN` `Q64`/`Q32` host transport phase-locking state across all `4`
+/// `ControlBus` oscillators (`ref[dsp.tempo.q64-q32-phase]`, `ref[dsp.tempo.polyrhythmic-lock]`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HostTempoPhaseLock {
     pub active: bool,
@@ -339,10 +340,16 @@ pub struct HostTempoPhaseLock {
     pub bpm: f32,
     pub beat_mod12: u8,
     pub within_beat_q32: u32,
-    pub subdiv_idx: u8,
-    pub phase_offset_q32: u32,
-    pub locked_phase_q32: u32,
-    pub target_phase_q32: u32,
+    /// Bitmask of oscillators (`bits 0..4`) locked to host beat subdivisions.
+    pub lock_mask: u8,
+    /// Per-oscillator canonical subdivision index (`0..=11`).
+    pub subdiv_idx: [u8; 4],
+    /// Per-oscillator `Q0.32` beat phase offset.
+    pub phase_offset_q32: [u32; 4],
+    /// Per-oscillator smoothed/locked `Q0.32` host phase.
+    pub locked_phase_q32: [u32; 4],
+    /// Per-oscillator target `Q0.32` host phase.
+    pub target_phase_q32: [u32; 4],
     pub jump_policy: TransportJumpPolicy,
     pub max_relock_corr_q32: u32,
 }
@@ -367,10 +374,11 @@ impl HostTempoPhaseLock {
             bpm: 120.0,
             beat_mod12: 0,
             within_beat_q32: 0,
-            subdiv_idx: CANONICAL_SUBDIV_QUARTER_IDX,
-            phase_offset_q32: 0,
-            locked_phase_q32: 0,
-            target_phase_q32: 0,
+            lock_mask: 0,
+            subdiv_idx: [CANONICAL_SUBDIV_QUARTER_IDX; 4],
+            phase_offset_q32: [0; 4],
+            locked_phase_q32: [0; 4],
+            target_phase_q32: [0; 4],
             jump_policy: TransportJumpPolicy::SmoothRelock,
             max_relock_corr_q32: 0x0800_0000,
         }
@@ -406,16 +414,46 @@ pub struct ControlBus<'a, B: MathBackend> {
     pub z_head_ultra: [f32; 4],
     /// Ultra unrotated stage sensitivity coordinates `[4..8]`.
     pub z_stage_ultra: [f32; 4],
-    /// Two `Q0.192` fixed-point LFO phase accumulators.
-    pub lfo_phases_q192: [Q0_192Phase; 2],
-    /// Host-rate-scaled `f32` LFO increments as raw IEEE-754 bits.
+    /// Four `Q0.192` fixed-point LFO phase accumulators (`ref[dsp.ctrl.lfo.quad-bank]`).
+    pub lfo_phases_q192: [Q0_192Phase; 4],
+    /// Legacy host-rate-scaled `f32` LFO increments as raw IEEE-754 bits for oscillators `0..2`.
     pub lfo_dphi_host_bits: [u32; 2],
-    /// Wire reference `3 kHz` LFO increments `[f32; 2]`.
+    /// Wire reference `3 kHz` LFO increments `[f32; 2]` for oscillators `0..2`.
     pub lfo_dphi_train: [f32; 2],
-    /// Unit phasor state `[[cos, sin]; 2]`.
-    pub lfo_phasors: [[f32; 2]; 2],
-    /// Chebyshev-2 LFO skew parameters `[-1.0, 1.0]` for LFO 0 and LFO 1.
-    pub lfo_skew: [f32; 2],
+    /// Unit phasor state `[[cos, sin]; 4]`.
+    pub lfo_phasors: [[f32; 2]; 4],
+    /// Chebyshev-2 LFO skew parameters `[-1.0, 1.0]` across oscillators `0..3`.
+    pub lfo_skew: [f32; 4],
+    /// Quad-LFO base oscillator rates in Hz (`[0.0, 16.0]`) across oscillators `0..3`.
+    pub lfo_base_hz: [f32; 4],
+    /// Active oscillator bitmask (`bits 0..4`, `0`-ns idle skip for disabled bits).
+    pub lfo_active_mask: u8,
+    /// Per-LFO modulation mode bitmask (`0 = linear-Hz/0.0 Hz Brake`, `1 = octave`).
+    pub lfo_rate_oct_mask: u8,
+    /// True when the loaded `GRA` model runs the unified Quad-LFO bank.
+    pub quad_lfo_mode: bool,
+    /// Strictly lower-triangular `4x4` causal LFO-FM weights `[w10, w20, w21, w30, w31, w32]`.
+    pub w_lfo_fm_lt: [f32; 6],
+    /// Nominal `3 kHz` inertia attack coefficients cached across sample-rate changes.
+    pub lfo_alpha_up_3k: [f32; 4],
+    /// Nominal `3 kHz` inertia release coefficients cached across sample-rate changes.
+    pub lfo_alpha_dn_3k: [f32; 4],
+    /// Sample-rate-invariant attack coefficients hydrated from `lfo_alpha_up_3k`.
+    pub lfo_alpha_up_eff: [f32; 4],
+    /// Sample-rate-invariant release coefficients hydrated from `lfo_alpha_dn_3k`.
+    pub lfo_alpha_dn_eff: [f32; 4],
+    /// Asymmetric inertia rate modulation state (`0.0` at `reset()` for `0-ULP` startup).
+    pub lfo_rate_delta_state: [f32; 4],
+    /// Exported `Q0.32` host-rate phases for `Op-T` `48 kHz` lane coherence (`0..3`).
+    pub lfo_phase_q32: [u32; 4],
+    /// Exported `Q0.32` per-host-sample increments for `Op-T` `48 kHz` bound lanes (`0..3`).
+    pub lfo_inc_vm_q32: [u32; 4],
+    /// Precomputed `2 * pi * ctrl_stride / host_sample_rate_hz` in `f64` (`0 FDIV` in RT tick).
+    pub ctrl_dt_2pi_f64: f64,
+    /// Precomputed `2^32 / host_sample_rate_hz` in `f64` (`0 FDIV` in RT tick).
+    pub inv_fs_vm_q32: f64,
+    /// Cached per-host-sample `Q0.32` increments for legacy non-Quad-LFO oscillators `0..2`.
+    pub legacy_lfo_inc_vm_q32: [u32; 2],
     /// Asymmetric inertia LFO rate slew state carried between `K_ctrl` ticks.
     pub gra_lfo_rate_state: f32,
     /// Latched 4-band `SensoryQuad` envelope vector `[e_0, e_1, e_2, e_3]` (`q3`).

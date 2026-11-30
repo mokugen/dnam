@@ -59,19 +59,26 @@ pub(crate) fn build_default_identity_dnam_bin(max_tier: Tier) -> alloc::vec::Vec
     .expect("default identity .dnam-bin encodes validly")
 }
 
-/// Computes exact per-model `Op-T` perimeter ring and Schroeder headroom up to `384 kHz`
-/// so cold `from_bytes*` loads support wait-free `set_sample_rate_rt` across `44.1..=384 kHz`.
+/// Computes exact per-model `Op-T` perimeter ring and Schroeder headroom (`<= 192 kHz` for
+/// `5.0 s` `> 48,000`-sample models so `48 kHz` loads avoid `8x` inflation, or up to `384 kHz` for
+/// `<= 48,000`-sample models) so `set_sample_rate_rt` stays wait-free across admissible rates.
 fn compute_model_384k_transport_headroom(
     bin_view: &DnamBinView<'_>,
     max_tier: Tier,
+    sample_rate_hz: u32,
 ) -> VmReloadHeadroom {
     let ref_hz = f64::from(bin_view.header.reference_sample_rate_hz.get());
-    let rho_384k = if ref_hz.is_finite() && ref_hz > 0.0 {
-        ref_hz * dnam_vm::math::rcp_nr6_f64(384_000.0)
-    } else {
-        48_000.0 * dnam_vm::math::rcp_nr6_f64(384_000.0)
-    };
     let decl_max = bin_view.runtime_meta.declared_max_delay_48k.get();
+    let headroom_hz = if decl_max > 48_000 {
+        f64::from(sample_rate_hz).max(192_000.0)
+    } else {
+        f64::from(sample_rate_hz).max(384_000.0)
+    };
+    let rho_headroom = if ref_hz.is_finite() && ref_hz > 0.0 {
+        ref_hz * dnam_vm::math::rcp_nr6_f64(headroom_hz)
+    } else {
+        48_000.0 * dnam_vm::math::rcp_nr6_f64(headroom_hz)
+    };
     let pow2 = bin_view.runtime_meta.ext_ring_pow2_frames;
     let wires = [
         Some(&bin_view.arena0.transport_lite),
@@ -84,8 +91,13 @@ fn compute_model_384k_transport_headroom(
     let mut max_schroeder_f32 = 0_usize;
     for (q, wire_opt) in wires.iter().enumerate().take(max_tier.index() + 1) {
         if let Some(wire) = wire_opt {
-            let (has_ext, cap) =
-                dnam_vm::graph::compute_quad_ext_requirements(wire, q, rho_384k, decl_max, pow2);
+            let (has_ext, cap) = dnam_vm::graph::compute_quad_ext_requirements(
+                wire,
+                q,
+                rho_headroom,
+                decl_max,
+                pow2,
+            );
             if has_ext {
                 if (wire.flags & dnam_vm::bin::TRANSPORT_FLAG_EXT_F32) != 0 {
                     max_f32_frames = max_f32_frames.max(cap);
@@ -93,7 +105,8 @@ fn compute_model_384k_transport_headroom(
                     max_fp16_frames = max_fp16_frames.max(cap);
                 }
             }
-            let (_, _, _, sch_len) = dnam_vm::graph::compute_schroeder_requirements(wire, rho_384k);
+            let (_, _, _, sch_len) =
+                dnam_vm::graph::compute_schroeder_requirements(wire, rho_headroom);
             max_schroeder_f32 = max_schroeder_f32.max(sch_len);
         }
     }
@@ -152,7 +165,8 @@ pub(crate) fn load_engine_with_options<B: EngineBackend, C: CryptoProvider>(
     // Size Op-T perimeter rings for this container up to 384 kHz so zero-allocation
     // `set_sample_rate` / `dnam_engine_set_sample_rate` switches across `44.1..=384 kHz` succeed
     // without over-allocating unused tiers or unbounded transport capacity.
-    let headroom = compute_model_384k_transport_headroom(&bin_view, max_available_tier);
+    let headroom =
+        compute_model_384k_transport_headroom(&bin_view, max_available_tier, sample_rate_hz);
     let mut vm = alloc::boxed::Box::new(
         SonaVm::<B>::from_view_owned_with_headroom(
             &bin_view,

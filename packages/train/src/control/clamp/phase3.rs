@@ -98,11 +98,11 @@ pub fn audit_phase3_dynamic_and_head_gain(
     } else {
         MIN_DELAY_STANDALONE_SAMP
     };
-    let mut tightened_min = input.min_delay_samples.clamp(delay_floor, 48_000.0);
+    let mut tightened_min = input.min_delay_samples.clamp(delay_floor, 240_000.0);
     let mut exc = input.max_delay_excursion.abs();
     if tightened_min - exc < delay_floor {
         let req_min = delay_floor + exc;
-        if req_min <= 48_000.0 {
+        if req_min <= 240_000.0 {
             tightened_min = req_min;
         } else {
             exc = (tightened_min - delay_floor).max(0.0);

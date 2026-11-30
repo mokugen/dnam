@@ -11,13 +11,16 @@ pub mod eval;
 use crate::math::{clamp_finite_f32, exp2_signed_oct_f32};
 use crate::types::Tier;
 
-pub use bibo::{GraBiboReportF32, GraStageTargetBoundsF32, audit_gra_bibo_hull_f32};
+pub use bibo::{
+    GraBiboReportF32, GraStageTargetBoundsF32, audit_gra_bibo_hull_12ch_f32,
+    audit_gra_bibo_hull_f32, quad_lfo_q2_bounds,
+};
 pub use entmax::{
     GRA_MAX_M, INV_K_F32, SORT_NET_8, SORT_NET_16, canonicalize_zero_f32, entmax15_forward_f32,
 };
 pub use eval::{
     GraDynGateWeights, GraOutputsF32, GraStaticCache, GraWeights, eval_gra_dynamic_stage,
-    eval_gra_forward_cached, eval_gra_static_stages, sigma_poly_f32,
+    eval_gra_dynamic_stage_12ch, eval_gra_forward_cached, eval_gra_static_stages, sigma_poly_f32,
 };
 
 /// `32` base `stage_targets` slots (`slot 31` carries Left differential stereo AM delta).
@@ -45,8 +48,11 @@ pub const GRA_OUT_DELTA_DIM: usize = STAGE_TARGET_SLOTS_COUNT
     + GRA_Z_HEAD_UNROTATED_DIM
     + GRA_NUM_EDGES
     + GRA_NUM_OP_T_MODS;
-/// Wire-active Stage 4 dynamic target row count (`stage_targets[0..32] + slot31_r + z_stage[0..8] = 41`).
-pub const GRA_DYN_WIRE_SLOTS: usize = STAGE_TARGET_SLOTS_COUNT + 1 + GRA_Z_STAGE_DIM;
+/// Legacy Stage 4 dynamic target row count (`stage_targets[0..32] + slot31_r + z_stage[0..8] = 41`).
+pub const GRA_LEGACY_DYN_WIRE_SLOTS: usize = STAGE_TARGET_SLOTS_COUNT + 1 + GRA_Z_STAGE_DIM;
+/// Wire-active Stage 4 dynamic target row count across the full `67`-delta vector
+/// (`stage_targets[0..32] + slot31_r + z_stage[0..8] + z_head[4..8] + g_edge[0..6] + op_t_q[0..16] = 67`).
+pub const GRA_DYN_WIRE_SLOTS: usize = GRA_OUT_DELTA_DIM;
 /// Full micro-ramp target vector length (`67` GRA deltas + `4` `SO(4)` `z_head[0..4]` = `71`).
 pub const GRA_RAMP_VEC_LEN: usize = GRA_OUT_DELTA_DIM + 4;
 /// `16`-byte aligned micro-ramp storage lane count (`72` floats = `18 x 4` SIMD lanes).
@@ -60,7 +66,8 @@ pub const ANCHOR_MARGIN_MIN: f32 = 1.0;
 pub const ANCHOR_MARGIN_MAX: f32 = 16.0;
 
 const _: () = assert!(GRA_OUT_DELTA_DIM == 67);
-const _: () = assert!(GRA_DYN_WIRE_SLOTS == 41);
+const _: () = assert!(GRA_LEGACY_DYN_WIRE_SLOTS == 41);
+const _: () = assert!(GRA_DYN_WIRE_SLOTS == 67);
 const _: () = assert!(GRA_RAMP_VEC_LEN == 71);
 const _: () = assert!(GRA_RAMP_ALIGNED_LEN == 72 && GRA_RAMP_ALIGNED_LEN.is_multiple_of(4));
 const _: () = assert!(1.0_f32 + PADE_DEN_MIN >= 0.25_f32);

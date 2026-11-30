@@ -241,7 +241,15 @@ pub fn latch_quad_nonslew_targets(
         lfo_active_depth,
         meta.inv_fs_vm,
     );
-    runtime.lfo_inc_lanes_q32 = quad.compute_lfo_inc_lanes_q32(meta);
+    let local_incs = quad.compute_lfo_inc_lanes_q32(meta);
+    let packed = quad.lfo_lane_src_packed;
+    for k in 0..4 {
+        let src = (packed >> (k * 4)) & 0x0F;
+        if src == 0 {
+            runtime.lfo_inc_lanes_q32[k] = local_incs[k];
+            runtime.lfo_lane_skew[k] = 0.0;
+        }
+    }
 
     let damp_delta =
         sanitize_finite_f32(slots.op_t_damp_pole_delta) + sanitize_finite_f32(route.damp_delta);
@@ -360,6 +368,41 @@ pub fn tick_quad_3khz(
     (quad.cos_psi, quad.sin_psi) = algebraic_unit_rotor_f32(quad.current_psi);
 
     latch_quad_nonslew_targets(quad, meta, slots, route, rings, eff, runtime);
+}
+
+/// Latches bound `ControlBus` LFO increments, snapped `Q0.32` phases (when `ratio == 1.0`), and
+/// Chebyshev-2 skew into `Op-T` lanes (`src in 1..=4`) strictly on `3 kHz` / init boundaries
+/// (`0-ns` skip when `lfo_lane_src_packed == 0`, `ref[dsp.op-t.lfo.lane-binding]`).
+#[inline(always)]
+pub fn latch_bound_lfo_lanes_3khz(
+    quad: &TransportQuadHotCompact,
+    meta: &QuadColdMeta,
+    lfo_phase_q32: &[u32; 4],
+    lfo_inc_vm_q32: &[u32; 4],
+    lfo_skew: &[f32; 4],
+    runtime: &mut QuadColdRuntime,
+) {
+    let packed = quad.lfo_lane_src_packed;
+    if packed == 0 {
+        return;
+    }
+    for k in 0..4 {
+        let src = (packed >> (k * 4)) & 0x0F;
+        if (1..=4).contains(&src) {
+            let j = usize::from(src - 1);
+            let ratio = meta.base_lfo_rate_ratio[k];
+            if (ratio - 1.0_f32).abs() <= 1.0e-6 {
+                runtime.lfo_inc_lanes_q32[k] = lfo_inc_vm_q32[j];
+                runtime.lfo_phase_lanes_q32[k] =
+                    lfo_phase_q32[j].wrapping_add(u32::from(quad.lfo_phase_off_q16[k]) << 16);
+            } else {
+                let scaled = (f64::from(lfo_inc_vm_q32[j]) * f64::from(ratio))
+                    .clamp(0.0, f64::from(u32::MAX));
+                runtime.lfo_inc_lanes_q32[k] = (scaled + 0.5) as u32;
+            }
+            runtime.lfo_lane_skew[k] = lfo_skew[j];
+        }
+    }
 }
 
 /// Applies `3 kHz` `ControlBus` modulation uniformly across all `p_q` active transport quads.

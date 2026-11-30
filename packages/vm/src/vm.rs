@@ -302,6 +302,21 @@ impl<'a, B: GraphBackend> SonaVm<'a, B> {
         }
     }
 
+    /// Evaluates active `"TSYN"` tempo-sync mappings at `bpm` with per-oscillator polyrhythmic
+    /// subdivision overrides (`subdivs[0..4]`, `0..=11`, `0 FDIV`).
+    pub fn apply_tempo_bpm_with_subdivs(&mut self, bpm: f32, subdivs: [Option<u8>; 4]) -> usize {
+        if !bpm.is_finite() {
+            self.slab.cold_mut().saturation_flags |= saturation_flags::INVALID_NONFINITE;
+            return 0;
+        }
+        let cold = self.slab.cold_mut();
+        if let Some(bus) = cold.ctrl_bus.as_mut() {
+            bus.apply_tempo_bpm_with_subdivs(bpm, subdivs)
+        } else {
+            0
+        }
+    }
+
     /// Synchronizes live `TSYN` `Q64`/`Q32` phase locking from host beat position and BPM.
     pub fn sync_transport_beat_phase(
         &mut self,
@@ -326,6 +341,36 @@ impl<'a, B: GraphBackend> SonaVm<'a, B> {
             )
         } else {
             0
+        }
+    }
+
+    /// Synchronizes live polyrhythmic `TSYN` `Q64`/`Q32` phase locking across all `4`
+    /// `ControlBus` oscillators (`lock_mask` bits `0..4`, `ref[dsp.tempo.polyrhythmic-lock]`).
+    pub fn sync_transport_beat_phases_poly(
+        &mut self,
+        beat_pos: f64,
+        bpm: f32,
+        subdivs: [Option<u8>; 4],
+        lock_mask: u8,
+        phase_offsets_q32: [u32; 4],
+        jump_policy: crate::control::TransportJumpPolicy,
+    ) -> [u32; 4] {
+        if !beat_pos.is_finite() || !bpm.is_finite() {
+            self.slab.cold_mut().saturation_flags |= saturation_flags::INVALID_NONFINITE;
+            return [0; 4];
+        }
+        let cold = self.slab.cold_mut();
+        if let Some(bus) = cold.ctrl_bus.as_mut() {
+            bus.sync_transport_beat_phases_poly(
+                beat_pos,
+                bpm,
+                subdivs,
+                lock_mask,
+                phase_offsets_q32,
+                jump_policy,
+            )
+        } else {
+            [0; 4]
         }
     }
 

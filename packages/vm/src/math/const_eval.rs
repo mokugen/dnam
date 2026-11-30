@@ -261,6 +261,101 @@ const _: () = assert!(const_abs_f64(TANH_R4[1] - 11.0 / 19_200.0) < 1.0e-15);
 const _: () = assert!(const_abs_f64(TANH_R4[2] - 87.0 / 200.0) < 1.0e-15);
 const _: () = assert!(const_abs_f64(TANH_R4[3] - 47.0 / 3_840.0) < 1.0e-15);
 
+/// Nominal `ControlBus` sample rate in `Hz` (`48 kHz / 16 = 3 kHz`).
+pub const CTRL_NOMINAL_RATE_HZ_F64: f64 = 3_000.0;
+
+/// Minimum `log2(alpha_3k)` exponent for the quantized log-inertia LUT (`-16` octaves = `1 / 65536`).
+pub const LOG_INERTIA_MIN_LOG2: f64 = -16.0;
+
+/// Compile-time `2^x` in IEEE-754 `binary64` via integer-exponent bit splitting and degree-18
+/// Taylor evaluation on `|r| <= ln(2)/2` (`< 2e-16` relative error for `x in [-512, 512]`).
+#[must_use]
+pub const fn const_exp2_f64(x: f64) -> f64 {
+    if !x.is_finite() {
+        return if x > 0.0 { f64::INFINITY } else { 0.0 };
+    }
+    if x < -512.0 {
+        return 0.0;
+    }
+    if x > 512.0 {
+        return f64::INFINITY;
+    }
+    let k = if x >= 0.0 {
+        (x + 0.5) as i32
+    } else {
+        (x - 0.5) as i32
+    };
+    let frac = x - (k as f64);
+    let r = frac * core::f64::consts::LN_2;
+    let mut term = 1.0_f64;
+    let mut sum = 1.0_f64;
+    let mut n = 1_u32;
+    while n <= 18 {
+        term = term * r / (n as f64);
+        sum += term;
+        n += 1;
+    }
+    const_f64_pow2(k) * sum
+}
+
+/// Builds the 256-entry `3 kHz` log-inertia smoothing LUT
+/// `alpha_3k[q] = 2^(-16 * (255 - q) / 255)` in pure `const fn` `f64`
+/// (`docs/specs/dsp/parametric_control_bus.md`, `ref[dsp.ctrl.lfo.quad-bank]`).
+#[must_use]
+pub const fn build_log_inertia_alpha_3k_lut() -> [f32; 256] {
+    let mut lut = [0.0_f32; 256];
+    let mut q = 0_usize;
+    while q < 256 {
+        let exp = LOG_INERTIA_MIN_LOG2 * ((255 - q) as f64) / 255.0;
+        lut[q] = const_exp2_f64(exp) as f32;
+        q += 1;
+    }
+    lut
+}
+
+/// Pre-evaluated 256-entry `3 kHz` log-inertia smoothing coefficient table (`[2^-16, 1.0]`).
+pub const LOG_INERTIA_ALPHA_3K_LUT: [f32; 256] = build_log_inertia_alpha_3k_lut();
+
+const _: () = assert!(LOG_INERTIA_ALPHA_3K_LUT[0] == (1.0 / 65_536.0) as f32);
+const _: () = assert!(LOG_INERTIA_ALPHA_3K_LUT[255] == 1.0);
+const _: () = assert!(
+    const_abs_f64(LOG_INERTIA_ALPHA_3K_LUT[128] as f64 - const_exp2_f64(-16.0 * 127.0 / 255.0))
+        < 1.0e-6
+);
+const _: () = {
+    let mut i = 1_usize;
+    while i < 256 {
+        assert!(LOG_INERTIA_ALPHA_3K_LUT[i] > LOG_INERTIA_ALPHA_3K_LUT[i - 1]);
+        i += 1;
+    }
+};
+
+/// Hydrates a sample-rate-invariant one-pole smoothing coefficient from nominal `3 kHz`
+/// `alpha_3k` to control rate `f_ctrl_hz` (`1 - (1 - alpha_3k)^(3000 / f_ctrl_hz)`), computed
+/// cleanly in cold `f64` using `init_math::{powf_f64, rcp_nr6_f64}` (zero `FDIV`/`libm`).
+#[must_use]
+pub fn hydrate_inertia_alpha_from_3k_f64(alpha_3k: f32, f_ctrl_hz: f32) -> f32 {
+    if !alpha_3k.is_finite() || alpha_3k <= 0.0 {
+        return 0.0;
+    }
+    if alpha_3k >= 1.0 {
+        return 1.0;
+    }
+    if !f_ctrl_hz.is_finite() || f_ctrl_hz <= 0.0 {
+        return alpha_3k;
+    }
+    let decay_3k = 1.0_f64 - f64::from(alpha_3k);
+    if decay_3k <= 0.0 {
+        return 1.0;
+    }
+    if decay_3k >= 1.0 {
+        return 0.0;
+    }
+    let ratio = CTRL_NOMINAL_RATE_HZ_F64 * super::init_math::rcp_nr6_f64(f64::from(f_ctrl_hz));
+    let decay_eff = super::init_math::powf_f64(decay_3k, ratio);
+    (1.0_f64 - decay_eff).clamp(0.0, 1.0) as f32
+}
+
 #[cfg(test)]
 mod tests {
     use core::hint::black_box;
@@ -323,6 +418,29 @@ mod tests {
             const_dc_blocker_pole_f32(black_box(5.0), black_box(48_000.0)).to_bits(),
             0x3F7F_D51F
         );
+        assert_eq!(LOG_INERTIA_ALPHA_3K_LUT[0], 1.0_f32 / 65_536.0);
+        assert_eq!(LOG_INERTIA_ALPHA_3K_LUT[255], 1.0_f32);
+        // Sample-rate invariance across 44.1 kHz, 48 kHz, 96 kHz, and 192 kHz for 500 ms inertia.
+        let alpha_3k = LOG_INERTIA_ALPHA_3K_LUT[150];
+        let mut prev = 0.0_f32;
+        for &fs in &[44_100.0_f32, 48_000.0, 96_000.0, 192_000.0] {
+            let f_ctrl = fs / 16.0;
+            let a_eff = hydrate_inertia_alpha_from_3k_f64(alpha_3k, f_ctrl);
+            let ticks_half_sec = (0.5 * f_ctrl).round() as usize;
+            let mut y = 0.0_f64;
+            for _ in 0..ticks_half_sec {
+                y += f64::from(a_eff) * (1.0 - y);
+            }
+            if prev > 0.0 {
+                assert!(
+                    (y as f32 - prev).abs() < 2.0e-3,
+                    "fs={fs}: y={y}, prev={prev}"
+                );
+            }
+            prev = y as f32;
+        }
+        assert_eq!(hydrate_inertia_alpha_from_3k_f64(1.0, 12_000.0), 1.0);
+        assert_eq!(hydrate_inertia_alpha_from_3k_f64(0.0, 12_000.0), 0.0);
     }
 
     proptest! {

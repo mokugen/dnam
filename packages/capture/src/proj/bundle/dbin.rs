@@ -270,15 +270,15 @@ pub(crate) fn compile_arena_and_cp1_with_ext_to_dnam_bin(
         .map(|q| quad_max_samples_48k(q))
         .max()
         .unwrap_or(16)
-        .clamp(16, 524_288) as u32;
+        .clamp(16, 1_048_576) as u32;
     let max_delay_48k = quads
         .iter()
         .flat_map(|q| q.delay_samples.iter().map(|d| d.get()))
         .fold(16.0_f32, f32::max)
         .ceil()
-        .clamp(16.0, 48_000.0) as u32;
+        .clamp(16.0, 240_000.0) as u32;
     let ext_pow2 = if any_ext || max_req > 128 {
-        (max_req.max(256).next_power_of_two().trailing_zeros() as u8).clamp(8, 19)
+        (max_req.max(256).next_power_of_two().trailing_zeros() as u8).clamp(8, 20)
     } else {
         0
     };

@@ -5,6 +5,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod dynamic;
+pub mod types;
+
+pub use dynamic::{eval_gra_dynamic_stage, eval_gra_dynamic_stage_12ch};
+pub use types::{GraDynGateWeights, GraOutputsF32, GraStaticCache, GraWeights};
+
 use crate::math::{
     MathBackend, SimdVec4, clamp_finite_f32, recip_nr3_pos_vec4, sanitize_finite_f32,
     trust_clip_outward_4d,
@@ -12,9 +18,8 @@ use crate::math::{
 
 use super::entmax::{GRA_MAX_M, canonicalize_zero_f32, entmax15_forward_f32};
 use super::{
-    ANCHOR_MARGIN_MAX, ANCHOR_MARGIN_MIN, GRA_MAX_D, GRA_MAX_XI, GRA_NUM_EDGES, GRA_NUM_OP_T_MODS,
-    GRA_OUT_DELTA_DIM, GRA_Z_HEAD_UNROTATED_DIM, GRA_Z_STAGE_DIM, GraTierProfile, PADE_DEN_MAX,
-    PADE_DEN_MIN, STAGE_TARGET_SLOTS_COUNT, TRUST_RAD_MAX, TRUST_RAD_MIN,
+    ANCHOR_MARGIN_MAX, ANCHOR_MARGIN_MIN, GRA_MAX_D, GRA_MAX_XI, PADE_DEN_MAX, PADE_DEN_MIN,
+    TRUST_RAD_MAX, TRUST_RAD_MIN,
 };
 
 /// Smooth cubic step polynomial `sigma_poly(x) = clamp(0.125*x + 0.5, 0, 1)^2 * (3 - 2*u)`
@@ -25,213 +30,6 @@ pub fn sigma_poly_f32(x: f32) -> f32 {
     let x_safe = sanitize_finite_f32(x);
     let u = (0.125_f32 * x_safe + 0.5_f32).clamp(0.0_f32, 1.0_f32);
     u * u * (3.0_f32 - 2.0_f32 * u)
-}
-
-/// Bilinear dynamic/inertia gate weights (`Stage 4`) stored cleanly without heap allocation.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GraDynGateWeights<const D_CAP: usize> {
-    pub w_lfo_base: [f32; 4],
-    pub w_knob_lfo: [[f32; D_CAP]; 4],
-    pub lfo_rate_knob: [f32; D_CAP],
-    pub alpha_up: f32,
-    pub alpha_dn: f32,
-    pub w_env_base: [f32; 4],
-    pub w_knob_env: [[f32; D_CAP]; 4],
-    pub env_pade_den: [f32; 4],
-    pub dyn_to_out: [[f32; 8]; GRA_OUT_DELTA_DIM],
-}
-
-impl<const D_CAP: usize> Default for GraDynGateWeights<D_CAP> {
-    fn default() -> Self {
-        Self::zeros()
-    }
-}
-
-impl<const D_CAP: usize> GraDynGateWeights<D_CAP> {
-    /// Returns zero-initialized identity/no-op dynamic gate weights.
-    #[must_use]
-    pub const fn zeros() -> Self {
-        Self {
-            w_lfo_base: [0.0; 4],
-            w_knob_lfo: [[0.0; D_CAP]; 4],
-            lfo_rate_knob: [0.0; D_CAP],
-            alpha_up: 0.5,
-            alpha_dn: 0.25,
-            w_env_base: [0.0; 4],
-            w_knob_env: [[0.0; D_CAP]; 4],
-            env_pade_den: [0.0; 4],
-            dyn_to_out: [[0.0; 8]; GRA_OUT_DELTA_DIM],
-        }
-    }
-}
-
-/// Complete `#![no_std]` `ControlBus v4 (GRA)` weights parameterized by tier storage capacity.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GraWeights<
-    const D_CAP: usize,
-    const H_CAP: usize,
-    const M_CAP: usize,
-    const R_CAP: usize,
-> {
-    pub active: bool,
-    pub profile: GraTierProfile,
-    pub xi_dim: u8,
-    pub trust_radius: f32,
-    pub anchor_margin: f32,
-    pub has_rat_direct: bool,
-    pub w_in: [[f32; GRA_MAX_XI]; D_CAP],
-    pub w_g: [[f32; D_CAP]; H_CAP],
-    pub w_v: [[f32; D_CAP]; H_CAP],
-    pub w_o: [[f32; H_CAP]; D_CAP],
-    pub w_den: [[f32; D_CAP]; R_CAP],
-    pub w_num: [[f32; D_CAP]; M_CAP],
-    pub v_proto: [[f32; GRA_OUT_DELTA_DIM]; M_CAP],
-    pub w_rat_direct: [[f32; M_CAP]; GRA_OUT_DELTA_DIM],
-    pub dyn_gate: GraDynGateWeights<D_CAP>,
-}
-
-impl<const D_CAP: usize, const H_CAP: usize, const M_CAP: usize, const R_CAP: usize> Default
-    for GraWeights<D_CAP, H_CAP, M_CAP, R_CAP>
-{
-    fn default() -> Self {
-        Self::zeros(GraTierProfile::Lite)
-    }
-}
-
-impl<const D_CAP: usize, const H_CAP: usize, const M_CAP: usize, const R_CAP: usize>
-    GraWeights<D_CAP, H_CAP, M_CAP, R_CAP>
-{
-    /// Constructs an inactive zero/identity parameter block for `profile`.
-    #[must_use]
-    pub const fn zeros(profile: GraTierProfile) -> Self {
-        Self {
-            active: false,
-            profile,
-            xi_dim: 0,
-            trust_radius: 2.0,
-            anchor_margin: 1.0,
-            has_rat_direct: false,
-            w_in: [[0.0; GRA_MAX_XI]; D_CAP],
-            w_g: [[0.0; D_CAP]; H_CAP],
-            w_v: [[0.0; D_CAP]; H_CAP],
-            w_o: [[0.0; H_CAP]; D_CAP],
-            w_den: [[0.0; D_CAP]; R_CAP],
-            w_num: [[0.0; D_CAP]; M_CAP],
-            v_proto: [[0.0; GRA_OUT_DELTA_DIM]; M_CAP],
-            w_rat_direct: [[0.0; M_CAP]; GRA_OUT_DELTA_DIM],
-            dyn_gate: GraDynGateWeights::zeros(),
-        }
-    }
-
-    /// Resets weights in place to inactive zero/no-op state without large stack moves.
-    pub fn clear(&mut self, profile: GraTierProfile) {
-        self.active = false;
-        self.profile = profile;
-        self.xi_dim = 0;
-        self.trust_radius = 2.0;
-        self.anchor_margin = 1.0;
-        self.has_rat_direct = false;
-        self.w_in.fill([0.0; GRA_MAX_XI]);
-        self.w_g.fill([0.0; D_CAP]);
-        self.w_v.fill([0.0; D_CAP]);
-        self.w_o.fill([0.0; H_CAP]);
-        self.w_den.fill([0.0; D_CAP]);
-        self.w_num.fill([0.0; D_CAP]);
-        self.v_proto.fill([0.0; GRA_OUT_DELTA_DIM]);
-        self.w_rat_direct.fill([0.0; M_CAP]);
-        self.dyn_gate = GraDynGateWeights::zeros();
-    }
-
-    /// Enforces `V_proto[0] == 0.0` (`StarCenter` anchor invariant) and finite parameter bounds.
-    pub fn enforce_anchor_invariant(&mut self) {
-        self.v_proto[0] = [0.0; GRA_OUT_DELTA_DIM];
-        self.trust_radius =
-            clamp_finite_f32(self.trust_radius, TRUST_RAD_MIN, TRUST_RAD_MAX, 2.0_f32);
-        self.anchor_margin = clamp_finite_f32(
-            self.anchor_margin,
-            ANCHOR_MARGIN_MIN,
-            ANCHOR_MARGIN_MAX,
-            1.0_f32,
-        );
-        self.dyn_gate.alpha_up = clamp_finite_f32(self.dyn_gate.alpha_up, 1.0e-5, 1.0, 0.5);
-        self.dyn_gate.alpha_dn = clamp_finite_f32(self.dyn_gate.alpha_dn, 1.0e-5, 1.0, 0.25);
-        for den in &mut self.dyn_gate.env_pade_den {
-            *den = clamp_finite_f32(*den, 0.0, 64.0, 0.0);
-        }
-    }
-}
-
-/// Cached static output of `GRA` Stages 1–3 (`0` MACs when `!is_dirty`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GraStaticCache {
-    pub valid: bool,
-    pub h1: [f32; GRA_MAX_D],
-    pub static_flat: [f32; GRA_OUT_DELTA_DIM],
-    pub lfo_rate_target: f32,
-    pub q2_gain_base: [f32; 4],
-    pub q3_gain_base: [f32; 4],
-}
-
-impl Default for GraStaticCache {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl GraStaticCache {
-    /// Returns an invalidated empty static cache.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            valid: false,
-            h1: [0.0; GRA_MAX_D],
-            static_flat: [0.0; GRA_OUT_DELTA_DIM],
-            lfo_rate_target: 0.0,
-            q2_gain_base: [0.0; 4],
-            q3_gain_base: [0.0; 4],
-        }
-    }
-
-    /// Invalidates cached Stage 1–3 outputs so the next control boundary recomputes them.
-    #[inline]
-    pub fn invalidate(&mut self) {
-        self.valid = false;
-    }
-}
-
-/// Unpacked `67`-delta `GRA` forward output + next LFO rate state (`binary32`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GraOutputsF32 {
-    pub stage_targets: [f32; STAGE_TARGET_SLOTS_COUNT],
-    pub slot31_lr: [f32; 2],
-    pub z_stage: [f32; GRA_Z_STAGE_DIM],
-    pub z_head_4_8: [f32; GRA_Z_HEAD_UNROTATED_DIM],
-    pub g_edge: [f32; GRA_NUM_EDGES],
-    pub op_t_q: [f32; GRA_NUM_OP_T_MODS],
-    pub lfo_rate_next: f32,
-}
-
-impl GraOutputsF32 {
-    /// Unpacks a flat `67`-delta slice (`[stage_targets(32), slot31_r(1), z_stage(8),
-    /// z_head[4..8](4), g_edge(6), op_t_q(16)]`) into typed output slices.
-    #[must_use]
-    pub fn from_flat(flat: &[f32; GRA_OUT_DELTA_DIM], lfo_rate_next: f32) -> Self {
-        let mut out = Self {
-            stage_targets: [0.0; STAGE_TARGET_SLOTS_COUNT],
-            slot31_lr: [flat[31], flat[32]],
-            z_stage: [0.0; GRA_Z_STAGE_DIM],
-            z_head_4_8: [0.0; GRA_Z_HEAD_UNROTATED_DIM],
-            g_edge: [0.0; GRA_NUM_EDGES],
-            op_t_q: [0.0; GRA_NUM_OP_T_MODS],
-            lfo_rate_next,
-        };
-        out.stage_targets.copy_from_slice(&flat[0..32]);
-        out.z_stage.copy_from_slice(&flat[33..41]);
-        out.z_head_4_8.copy_from_slice(&flat[41..45]);
-        out.g_edge.copy_from_slice(&flat[45..51]);
-        out.op_t_q.copy_from_slice(&flat[51..67]);
-        out
-    }
 }
 
 /// Evaluates `GRA` Stages 1–3 (unrotated `W_in * xi`, `SwiGLU` + `4-D` outward trust clip,
@@ -267,7 +65,6 @@ pub fn eval_gra_static_stages<
         xi[i] = canonicalize_zero_f32(sanitize_finite_f32(v));
     }
 
-    // Stage 1: h_0 = W_in * xi (isolated from SO(4) rotated z_head[0..4]).
     let mut h0 = [0.0_f32; GRA_MAX_D];
     for row in 0..d {
         let mut acc = 0.0_f32;
@@ -277,7 +74,6 @@ pub fn eval_gra_static_stages<
         h0[row] = canonicalize_zero_f32(acc);
     }
 
-    // Stage 2a: Zero-anchored SwiGLU + residual + 4-D outward trust clip.
     let mut a = [0.0_f32; 16];
     for row in 0..h {
         let mut g_acc = 0.0_f32;
@@ -307,7 +103,6 @@ pub fn eval_gra_static_stages<
         }
     }
 
-    // Stage 2b: Smooth Padé-[1/1] (`1 + d_r >= 0.25`) evaluated via `recip_nr3_pos_vec4`.
     let mut rho = [1.0_f32; 8];
     let r_blocks = r_pade.div_ceil(4);
     for rb in 0..r_blocks {
@@ -343,7 +138,6 @@ pub fn eval_gra_static_stages<
         y_rat[k] = canonicalize_zero_f32(n_acc * rho[grp]);
     }
 
-    // Stage 3: Anchored `1.5-Entmax` prototypes (`V_proto[0] == 0.0`).
     let mut scores = [0.0_f32; GRA_MAX_M];
     scores[0] = 2.0_f32 * anchor_margin + y_rat[0];
     scores[1..m].copy_from_slice(&y_rat[1..m]);
@@ -377,56 +171,27 @@ pub fn eval_gra_static_stages<
         cache.q2_gain_base[i] = canonicalize_zero_f32(g2);
         cache.q3_gain_base[i] = canonicalize_zero_f32(g3);
     }
+    if weights.dyn_gate.quad_lfo_active {
+        for j in 0..3 {
+            let mut rt = 0.0_f32;
+            for col in 0..d {
+                rt += weights.dyn_gate.lfo_rate_knobs_ext[j][col] * h1[col];
+            }
+            cache.lfo_rate_targets_ext[j] = canonicalize_zero_f32(rt);
+        }
+        for i in 0..4 {
+            let mut g2e = weights.dyn_gate.w_lfo_base_ext[i];
+            for col in 0..d {
+                g2e += weights.dyn_gate.w_knob_lfo_ext[i][col] * h1[col];
+            }
+            cache.q2_gain_base_ext[i] = canonicalize_zero_f32(g2e);
+        }
+    } else {
+        cache.lfo_rate_targets_ext = [0.0; 3];
+        cache.q2_gain_base_ext = [0.0; 4];
+    }
     cache.h1 = h1;
     cache.valid = true;
-}
-
-/// Evaluates Stage 4 dynamic/inertia modulation over `cache` (`0` MACs in Stages 1–3).
-#[must_use]
-pub fn eval_gra_dynamic_stage<B: MathBackend, const D_CAP: usize>(
-    dyn_gate: &GraDynGateWeights<D_CAP>,
-    cache: &GraStaticCache,
-    q2: [f32; 4],
-    q3: [f32; 4],
-    lfo_rate_prev: f32,
-) -> GraOutputsF32 {
-    let q2s = q2.map(|v| canonicalize_zero_f32(sanitize_finite_f32(v)));
-    let q3s = q3.map(|v| canonicalize_zero_f32(sanitize_finite_f32(v)));
-    let rate_prev = canonicalize_zero_f32(sanitize_finite_f32(lfo_rate_prev));
-
-    let alpha_up = clamp_finite_f32(dyn_gate.alpha_up, 1.0e-5, 1.0, 0.5);
-    let alpha_dn = clamp_finite_f32(dyn_gate.alpha_dn, 1.0e-5, 1.0, 0.25);
-    let alpha_slew = if cache.lfo_rate_target >= rate_prev {
-        alpha_up
-    } else {
-        alpha_dn
-    };
-    let lfo_rate_next =
-        canonicalize_zero_f32(rate_prev + alpha_slew * (cache.lfo_rate_target - rate_prev));
-
-    let q3_den = [
-        1.0_f32 + dyn_gate.env_pade_den[0].max(0.0) * q3s[0].abs(),
-        1.0_f32 + dyn_gate.env_pade_den[1].max(0.0) * q3s[1].abs(),
-        1.0_f32 + dyn_gate.env_pade_den[2].max(0.0) * q3s[2].abs(),
-        1.0_f32 + dyn_gate.env_pade_den[3].max(0.0) * q3s[3].abs(),
-    ];
-    let q3_inv_den = recip_nr3_pos_vec4::<B>(B::Vec4::from_array(q3_den)).to_array();
-    let mut dyn_vec = [0.0_f32; 8];
-    for i in 0..4 {
-        dyn_vec[i] = canonicalize_zero_f32(cache.q2_gain_base[i] * q2s[i]);
-        dyn_vec[4 + i] = canonicalize_zero_f32(cache.q3_gain_base[i] * q3s[i] * q3_inv_den[i]);
-    }
-
-    let mut flat = cache.static_flat;
-    for (out_idx, dst) in flat.iter_mut().enumerate() {
-        let mut acc = *dst;
-        for (j, &dv) in dyn_vec.iter().enumerate() {
-            acc += dyn_gate.dyn_to_out[out_idx][j] * dv;
-        }
-        *dst = canonicalize_zero_f32(acc);
-    }
-
-    GraOutputsF32::from_flat(&flat, lfo_rate_next)
 }
 
 /// Evaluates full `GRA` forward pass (recomputing Stages 1–3 only when `!cache.valid`).
@@ -456,6 +221,7 @@ pub fn eval_gra_forward_cached<
 mod tests {
     use proptest::prelude::*;
 
+    use super::super::{GRA_OUT_DELTA_DIM, GraTierProfile};
     use super::*;
     use crate::math::ScalarBackend;
 
@@ -717,7 +483,6 @@ mod tests {
                 true,
                 &mut cache,
             );
-            // Exact 0-ULP StarCenter with zeroed w_lfo_base / w_env_base and non-zero modulators!
             for v in out_star.stage_targets {
                 assert_eq!(v.to_bits(), 0);
             }
@@ -738,7 +503,6 @@ mod tests {
             }
             assert_eq!(out_star.lfo_rate_next.to_bits(), 0);
 
-            // Active off-center point: verify Padé denominator bound and static cache skip match!
             let xi_active = [0.75, -0.5, 1.0, -0.25, 0.3, -0.8, 0.15, 0.6];
             let out_dirty = eval_gra_forward_cached::<ScalarBackend, 16, 16, 16, 8>(
                 &w,
@@ -749,8 +513,6 @@ mod tests {
                 true,
                 &mut cache,
             );
-            // Calling with corrupted xi while `is_dirty == false` MUST skip Stages 1-3 (`0` MACs)
-            // and produce bit-identical output when dynamic inputs match!
             let xi_ignored = [9.0_f32; 8];
             let out_cached = eval_gra_forward_cached::<ScalarBackend, 16, 16, 16, 8>(
                 &w,
