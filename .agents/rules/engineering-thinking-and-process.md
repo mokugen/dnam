@@ -57,7 +57,7 @@ These cognitive and process standards are mandatory for every research, design, 
    - Enforce disk-space and cache hygiene at commit/phase boundaries per `.agents/rules/disk-space-and-cache-hygiene.md` (prune `target/llvm-cov-target` and `target/profiling` after checks, remove retired git worktrees immediately, and keep `>= 50 GiB` free).
 
 9. **Fail-Fast Tiered Verification (`T0 → T1 → T2 → T3 → T4`):**
-   - Climb from cheapest to most expensive verification; never jump to slow all-tier captures until lower tiers pass:
+   - Climb from cheapest to most expensive verification and separate fast functional/coverage suites from opt-in multi-minute E2E/qualification runs per `.agents/rules/fast-tests-and-coverage-hygiene.md`; never jump to slow all-tier captures until lower tiers pass:
      - **`T0` (`< 5 s`):** Unit + `proptest!` micro-oracles, central FD (`rel_err < 1e-6`), `CPU ↔ WebGPU` parity, `REQ-7.2 ±1e9` fuzz, `0 FDIV/FSQRT/IDIV/libm` disassembly.
      - **`T1` (`< 30 s`):** Single-tier `Lite` `L1` fast-loop canary (`QualifyConfig::fast_self_test`).
      - **`T2`:** Nested `Lite ⊂ Full ⊂ Pro ⊂ Ultra` `L1 → L2` monotonicity, `STAT uplo='U'`, live tier switching (`REQ-5.4`), `4×` bounce parity (`REQ-5.5`), L1D & WCET budgets (`REQ-6.1`, verified via `--profile profiling` `samply`/`hotpath` profiles + `realtime_wcet` per `.agents/rules/profiling-and-performance.md`).
