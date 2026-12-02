@@ -5,8 +5,9 @@
 use dnam_kernels::{KernelVec4, SOFT_RECT_EPS, StereoVec8, TINY_CROSSING_EPS};
 
 use super::adjoint_math::{
-    LaneForwardFrame, QuadLaneParams, ReverseCarry, ReverseStepContext, TileGradAccum, flush_zero,
-    needs_b_staging, stage_b_all_for_tile, step_lane_forward_v4, step_lane_reverse_v4,
+    LaneForwardFrame, QuadLaneParams, QuadStage3TileInput, ReverseCarry, ReverseStepContext,
+    Stage3LanePre, TileGradAccum, eval_quad_stage3_for_tile_into, flush_zero, needs_b_staging,
+    step_lane_forward_v4, step_lane_reverse_v4_with_stage3,
 };
 use super::{read_checkpoint, unpack_all_quads, write_lane_param_grads};
 use crate::error::TrainError;
@@ -76,6 +77,10 @@ pub fn run_adjoint_scan_cpu(input: &AdjointScanInput<'_>) -> Result<AdjointScanO
         TINY_CROSSING_EPS
     };
 
+    let mut lane_frames: [Vec<LaneForwardFrame>; 4] =
+        core::array::from_fn(|_| Vec::with_capacity(TILE_FRAMES));
+    let mut stage3_tile_buf: Vec<[Stage3LanePre; 4]> = Vec::with_capacity(TILE_FRAMES);
+
     for stem in 0..num_stems {
         for q_local in 0..wg_x {
             let quad_idx = resolve_quad_idx(u.block_idx, q_local, num_quads);
@@ -121,7 +126,7 @@ pub fn run_adjoint_scan_cpu(input: &AdjointScanInput<'_>) -> Result<AdjointScanO
                 let (s1ll, s1lr) = ckpt.svf_lin_s1.into_lr();
                 let (s2ll, s2lr) = ckpt.svf_lin_s2.into_lr();
 
-                let lane_frames: [Vec<LaneForwardFrame>; 4] = core::array::from_fn(|c| {
+                for c in 0..4 {
                     let lp = &lps[c];
                     let svf_c = lp.svf_coeffs();
                     let lru_c = lp.lru_coeffs();
@@ -139,42 +144,40 @@ pub fn run_adjoint_scan_cpu(input: &AdjointScanInput<'_>) -> Result<AdjointScanO
                         s1lr.to_array()[c],
                         s2lr.to_array()[c],
                     ];
-                    (0..valid_len)
-                        .map(|local_t| {
-                            let frame = tile_base + local_t;
-                            let in_base = (q_global * num_frames + frame) * CORE_INPUT_VEC4_STRIDE;
-                            let u_l = flush_zero(input.core_inputs[in_base][c]);
-                            let u_r = flush_zero(input.core_inputs[in_base + 1][c]);
-                            step_lane_forward_v4(
-                                lp,
-                                &svf_c,
-                                &lru_c,
-                                u_l,
-                                u_r,
-                                &mut lane_state,
-                                is_phs,
-                            )
-                        })
-                        .collect()
-                });
+                    let frames = &mut lane_frames[c];
+                    frames.clear();
+                    for local_t in 0..valid_len {
+                        let frame = tile_base + local_t;
+                        let in_base = (q_global * num_frames + frame) * CORE_INPUT_VEC4_STRIDE;
+                        let u_l = flush_zero(input.core_inputs[in_base][c]);
+                        let u_r = flush_zero(input.core_inputs[in_base + 1][c]);
+                        frames.push(step_lane_forward_v4(
+                            lp,
+                            &svf_c,
+                            &lru_c,
+                            u_l,
+                            u_r,
+                            &mut lane_state,
+                            is_phs,
+                        ));
+                    }
+                }
 
-                let staged_tile: Option<Vec<([f32; 4], [f32; 4])>> = if stage_b {
-                    let tile_feats: Vec<Vec<[f32; 4]>> = (0..valid_len)
-                        .map(|local_t| {
-                            let fb =
-                                (q_global * num_frames + tile_base + local_t) * FEATURE_VEC4_STRIDE;
-                            vec![input.feature_outputs[fb], input.feature_outputs[fb + 1]]
-                        })
-                        .collect();
-                    Some(stage_b_all_for_tile(
-                        q_params,
-                        &lane_frames,
-                        &tile_feats,
+                eval_quad_stage3_for_tile_into(
+                    &QuadStage3TileInput {
+                        params: q_params,
+                        lps: &lps,
+                        lane_frames: &lane_frames,
+                        feature_outputs: input.feature_outputs,
+                        d_loss_d_features: input.d_loss_d_features,
+                        q_global,
+                        num_frames,
+                        tile_base,
                         tiny_eps,
-                    ))
-                } else {
-                    None
-                };
+                        stage_b,
+                    },
+                    &mut stage3_tile_buf,
+                );
 
                 for c in 0..4 {
                     let ctx = ReverseStepContext {
@@ -191,12 +194,11 @@ pub fn run_adjoint_scan_cpu(input: &AdjointScanInput<'_>) -> Result<AdjointScanO
                     let mut acc = TileGradAccum::default();
                     for local_t in (0..valid_len).rev() {
                         let frame = tile_base + local_t;
-                        let b_staged = staged_tile.as_ref().map(|s| s[local_t]);
-                        let (du_l, du_r) = step_lane_reverse_v4(
+                        let (du_l, du_r) = step_lane_reverse_v4_with_stage3(
                             &ctx,
                             &lane_frames[c][local_t],
                             frame,
-                            b_staged,
+                            &stage3_tile_buf[local_t][c],
                             &mut carries[c],
                             &mut acc,
                         );

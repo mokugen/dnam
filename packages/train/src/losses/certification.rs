@@ -4,7 +4,7 @@
 use dnam_vm::Tier;
 
 use crate::error::TrainError;
-use crate::perceptual::UattEvaluator;
+use crate::perceptual::UattCertTargetCache;
 
 use super::ltas::{Welch33TargetCache, compute_ltas_channel};
 
@@ -312,22 +312,130 @@ fn eval_seg_esr_with_gaps_db(
     sum_db / w_tot
 }
 
-/// Evaluates tier audio fidelity (`UATT` PhaseLock/Tone/Dynamics + 33-band Welch `LTAS` + `SegESR`)
-/// for a single tier output channel, optionally gating noiseless post-`T60` dry-silent gaps via
-/// `gap_mask`.
-pub fn certify_tier_audio_with_gaps(
+/// Precomputed single-channel certification caches (`Welch33TargetCache` + `UattCertTargetCache`).
+#[derive(Clone, Debug)]
+pub struct ChannelCertTargetCache {
+    /// Precomputed 33-band Welch LTAS target cache.
+    pub ltas: Welch33TargetCache,
+    /// Precomputed fast ERBlet/UATT target certification cache.
+    pub uatt: UattCertTargetCache,
+}
+
+impl ChannelCertTargetCache {
+    /// Builds a single-channel certification cache bound to `target[..n]` and `warmup`.
+    pub fn new(
+        target: &[f64],
+        noise: Option<&[f64]>,
+        sample_rate_hz: f64,
+        warmup: usize,
+    ) -> Result<Self, TrainError> {
+        let n = target.len();
+        if n <= warmup {
+            return Err(TrainError::InvalidDimensions {
+                context: "ChannelCertTargetCache::new",
+                expected: warmup + 1,
+                actual: n,
+            });
+        }
+        let noise_sq = noise.map_or(0.0, |ns| {
+            let len = n.min(ns.len());
+            if len <= warmup {
+                0.0
+            } else {
+                ns[warmup..len].iter().map(|&v| v * v).sum::<f64>() / ((len - warmup) as f64)
+            }
+        });
+        let ltas = Welch33TargetCache::new(target, warmup, sample_rate_hz)?;
+        let uatt = UattCertTargetCache::new(
+            &target[warmup..n],
+            &target[warmup..n],
+            &target[warmup..n],
+            sample_rate_hz,
+            noise_sq,
+        )?;
+        Ok(Self { ltas, uatt })
+    }
+}
+
+/// Precomputed stereo target certification cache reused across all tiers and monotone repair loops.
+#[derive(Clone, Debug)]
+pub struct StereoCertTargetCache {
+    /// Precomputed left/mono channel certification cache.
+    pub left: ChannelCertTargetCache,
+    /// Optional right channel cache (`None` when `target_r == target_l`).
+    pub right: Option<ChannelCertTargetCache>,
+    /// Number of aligned samples covered by the cache.
+    pub n: usize,
+    /// Sample rate in Hz.
+    pub sample_rate_hz: f64,
+    /// Warmup prefix sample count skipped by metric accumulators.
+    pub warmup: usize,
+}
+
+impl StereoCertTargetCache {
+    /// Builds a stereo certification cache, sharing channel 0 when `target_l == target_r`.
+    pub fn new(
+        target_l: &[f64],
+        target_r: &[f64],
+        noise: Option<&[f64]>,
+        sample_rate_hz: f64,
+        warmup: usize,
+    ) -> Result<Self, TrainError> {
+        let n = target_l.len().min(target_r.len());
+        if n <= warmup {
+            return Err(TrainError::InvalidDimensions {
+                context: "StereoCertTargetCache::new",
+                expected: warmup + 1,
+                actual: n,
+            });
+        }
+        let left = ChannelCertTargetCache::new(&target_l[..n], noise, sample_rate_hz, warmup)?;
+        let right = if target_l[..n] == target_r[..n] {
+            None
+        } else {
+            Some(ChannelCertTargetCache::new(
+                &target_r[..n],
+                noise,
+                sample_rate_hz,
+                warmup,
+            )?)
+        };
+        Ok(Self {
+            left,
+            right,
+            n,
+            sample_rate_hz,
+            warmup,
+        })
+    }
+
+    /// Builds a mono certification cache (`right == None`, reused for channel 0).
+    pub fn new_mono(
+        target: &[f64],
+        noise: Option<&[f64]>,
+        sample_rate_hz: f64,
+        warmup: usize,
+    ) -> Result<Self, TrainError> {
+        Self::new(target, target, noise, sample_rate_hz, warmup)
+    }
+}
+
+/// Evaluates tier audio fidelity for channel `channel` (`0 = L`, `1 = R`) reusing a precomputed
+/// [`StereoCertTargetCache`] without rebuilding target FFT plans or target `Erblet` transforms.
+pub fn certify_tier_audio_with_cache(
+    cache: &mut StereoCertTargetCache,
     tier: Tier,
+    channel: usize,
     pred: &[f64],
     target: &[f64],
     noise: Option<&[f64]>,
-    sample_rate_hz: f64,
-    warmup: usize,
     gap_mask: Option<&DrySilentGapMask>,
 ) -> Result<TierCertificationReport, TrainError> {
-    let n = pred.len().min(target.len());
+    let n = pred.len().min(target.len()).min(cache.n);
+    let warmup = cache.warmup;
     if n <= warmup {
         return Err(TrainError::InvalidDimensions {
-            context: "certify_tier_audio",
+            context: "certify_tier_audio_with_cache",
             expected: warmup + 1,
             actual: n,
         });
@@ -338,13 +446,17 @@ pub fn certify_tier_audio_with_gaps(
         gap_mask.filter(|g| !g.is_empty())
     };
     let floors = TierQualityFloors::for_tier(tier);
-    let ltas_cache = Welch33TargetCache::new(&target[..n], warmup, sample_rate_hz)?;
-    let ltas_rep = compute_ltas_channel(&ltas_cache, &pred[..n], noise);
+    let ch_cache = if channel == 1 {
+        cache.right.as_mut().unwrap_or(&mut cache.left)
+    } else {
+        &mut cache.left
+    };
+    let ltas_rep = compute_ltas_channel(&ch_cache.ltas, &pred[..n], noise);
     let seg_esr_db = eval_seg_esr_with_gaps_db(
         &pred[..n],
         &target[..n],
         noise,
-        sample_rate_hz,
+        cache.sample_rate_hz,
         warmup,
         eff_gaps,
     );
@@ -362,26 +474,12 @@ pub fn certify_tier_audio_with_gaps(
         });
     }
 
-    let noise_sq = noise.map_or(0.0, |ns| {
-        let len = n.min(ns.len());
-        if len <= warmup {
-            0.0
-        } else {
-            ns[warmup..len].iter().map(|&v| v * v).sum::<f64>() / ((len - warmup) as f64)
-        }
-    });
-    let eval = UattEvaluator::new(
-        &target[warmup..n],
-        &target[warmup..n],
-        &target[warmup..n],
-        sample_rate_hz,
-        noise_sq,
-        false,
-    )?;
-    let summary = eval.evaluate(tier, &pred[warmup..n], &pred[warmup..n], false)?;
-    let besr_db = summary.domains.phase_lock_db;
-    let band_besr_db = summary.domains.macro_phase_lock_db;
-    let mr_iir = (0.05 * summary.domains.dyn_env_db + 0.02 * summary.domains.tone_ltas_db).max(0.0);
+    let fast = ch_cache
+        .uatt
+        .eval_fast_cert_cached(&pred[warmup..n], &pred[warmup..n])?;
+    let besr_db = fast.phase_lock_db;
+    let band_besr_db = fast.macro_phase_lock_db;
+    let mr_iir = (0.05 * fast.dyn_env_db + 0.02 * fast.tone_ltas_db).max(0.0);
     let band_ok = band_besr_db
         .iter()
         .zip(floors.per_band_besr_db)
@@ -402,6 +500,38 @@ pub fn certify_tier_audio_with_gaps(
         excluded_band_residuals: ltas_rep.residual_band_power,
         meets_floor,
     })
+}
+
+/// Evaluates tier audio fidelity (`UATT` PhaseLock/Tone/Dynamics + 33-band Welch `LTAS` + `SegESR`)
+/// for a single tier output channel, optionally gating noiseless post-`T60` dry-silent gaps via
+/// `gap_mask`.
+pub fn certify_tier_audio_with_gaps(
+    tier: Tier,
+    pred: &[f64],
+    target: &[f64],
+    noise: Option<&[f64]>,
+    sample_rate_hz: f64,
+    warmup: usize,
+    gap_mask: Option<&DrySilentGapMask>,
+) -> Result<TierCertificationReport, TrainError> {
+    let n = pred.len().min(target.len());
+    if n <= warmup {
+        return Err(TrainError::InvalidDimensions {
+            context: "certify_tier_audio",
+            expected: warmup + 1,
+            actual: n,
+        });
+    }
+    let mut cache = StereoCertTargetCache::new_mono(&target[..n], noise, sample_rate_hz, warmup)?;
+    certify_tier_audio_with_cache(
+        &mut cache,
+        tier,
+        0,
+        &pred[..n],
+        &target[..n],
+        noise,
+        gap_mask,
+    )
 }
 
 /// Evaluates all 4 canonical metrics (`bESR`, `MR-IIR`, `LTAS`, `SegESR`) for a single tier output channel.
@@ -645,5 +775,44 @@ mod tests {
         }
         let genuine_tail_mask = DrySilentGapMask::detect(&dry, &genuine_tail_tgt, warmup, sr);
         assert!(genuine_tail_mask.spans.is_empty());
+
+        let pred_r: Vec<f64> = (0..n)
+            .map(|i| 0.45 * (tau * 220.0 * (i as f64) / sr).sin())
+            .collect();
+        let tgt_r: Vec<f64> = (0..n)
+            .map(|i| 0.50 * (tau * 220.0 * (i as f64) / sr).sin())
+            .collect();
+        let mut cache = StereoCertTargetCache::new(&target, &tgt_r, None, sr, warmup).unwrap();
+        let cached_l = certify_tier_audio_with_cache(
+            &mut cache,
+            Tier::Pro,
+            0,
+            &pred_dc_tail,
+            &target,
+            None,
+            Some(&mask),
+        )
+        .unwrap();
+        let cached_r =
+            certify_tier_audio_with_cache(&mut cache, Tier::Pro, 1, &pred_r, &tgt_r, None, None)
+                .unwrap();
+        let uncached_l = certify_tier_audio_with_gaps(
+            Tier::Pro,
+            &pred_dc_tail,
+            &target,
+            None,
+            sr,
+            warmup,
+            Some(&mask),
+        )
+        .unwrap();
+        let uncached_r =
+            certify_tier_audio_with_gaps(Tier::Pro, &pred_r, &tgt_r, None, sr, warmup, None)
+                .unwrap();
+        assert!((cached_l.besr_db - uncached_l.besr_db).abs() < 1.0e-12);
+        assert!((cached_l.mr_iir - uncached_l.mr_iir).abs() < 1.0e-12);
+        assert!((cached_l.ltas_max_db - uncached_l.ltas_max_db).abs() < 1.0e-12);
+        assert!((cached_r.besr_db - uncached_r.besr_db).abs() < 1.0e-12);
+        assert!((cached_r.mr_iir - uncached_r.mr_iir).abs() < 1.0e-12);
     }
 }

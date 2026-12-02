@@ -133,6 +133,8 @@ pub(super) fn check_transport_quads(
     quads: &[(usize, &TransportQuadWire)],
     static_targets: &[f64; STAGE_TARGET_SLOTS],
     delta_32: &[f64; STAGE_TARGET_SLOTS],
+    op_t_q_static: &[f64; 16],
+    op_t_q_delta: &[f64; 16],
     tau_floor: f64,
     violations: &mut Vec<DynamicCornerViolation>,
 ) -> (f64, f64, f64, f64) {
@@ -151,7 +153,14 @@ pub(super) fn check_transport_quads(
     let ap_lim = f64::from(DYNAMIC_ALLPASS_G_MAX);
 
     for &(quad_index, q) in quads {
-        let damp_eff = f64::from(q.damp_pole.get()) + static_targets[21] + delta_32[21];
+        let q_base = (quad_index.min(3)) * 4;
+        let q_oct_min = (op_t_q_static[q_base] - op_t_q_delta[q_base]).clamp(-1.5, 1.5);
+        let q_delay_scale = 2.0_f64.powf(q_oct_min);
+        let q_g_lo = op_t_q_static[q_base + 1] - op_t_q_delta[q_base + 1];
+        let q_g_hi = op_t_q_static[q_base + 1] + op_t_q_delta[q_base + 1];
+        let q_damp_hi = op_t_q_static[q_base + 2] + op_t_q_delta[q_base + 2];
+
+        let damp_eff = f64::from(q.damp_pole.get()) + static_targets[21] + delta_32[21] + q_damp_hi;
         if !damp_eff.is_finite() || damp_eff > damp_lim {
             violations.push(DynamicCornerViolation::TransportDampPole {
                 quad_index,
@@ -161,15 +170,15 @@ pub(super) fn check_transport_quads(
         }
 
         let g_base = q.g_loop.get();
-        if !g_base.is_finite() || g_base < 0.0 || g_base > TANK_MAX_G_LIN_F32 {
+        if !g_base.is_finite() || g_base < -TANK_MAX_G_LIN_F32 || g_base > TANK_MAX_G_LIN_F32 {
             violations.push(DynamicCornerViolation::TransportBaseLoopGain {
                 quad_index,
                 g_base,
                 max_allowed: TANK_MAX_G_LIN_F32,
             });
         }
-        let g_lo = f64::from(g_base) + static_targets[13] - delta_32[13];
-        let g_hi = f64::from(g_base) + static_targets[13] + delta_32[13];
+        let g_lo = f64::from(g_base) + static_targets[13] - delta_32[13] + q_g_lo;
+        let g_hi = f64::from(g_base) + static_targets[13] + delta_32[13] + q_g_hi;
         if g_lo.is_finite() && g_hi.is_finite() {
             if !seen_any {
                 min_g = g_lo;
@@ -180,7 +189,7 @@ pub(super) fn check_transport_quads(
                 max_g = max_g.max(g_hi);
             }
         }
-        if !g_lo.is_finite() || !g_hi.is_finite() || g_lo < 0.0 || g_hi > g_lim {
+        if !g_lo.is_finite() || !g_hi.is_finite() || g_lo < -g_lim || g_hi > g_lim {
             violations.push(DynamicCornerViolation::TransportLoopGain {
                 quad_index,
                 g_lo,
@@ -227,7 +236,7 @@ pub(super) fn check_transport_quads(
             let d_nom = f64::from(q.delay_samples[lane].get());
             let d_lfo = f64::from(fp16_to_f32(q.lfo_depths_fp16[lane].get()));
             let s_span = f64::from(q.ramp_spans_samples[lane].get());
-            let tau_min = d_nom * delay_scale + (static_targets[12] - delta_32[12])
+            let tau_min = d_nom * delay_scale * q_delay_scale + (static_targets[12] - delta_32[12])
                 - d_lfo.abs() * lfo_scale
                 - 0.5 * s_span.abs();
             if tau_min.is_finite() {
@@ -411,7 +420,8 @@ mod tests {
         assert_eq!(quads.len(), 4);
         let t = [0.0_f64; STAGE_TARGET_SLOTS];
         let d = [0.0_f64; STAGE_TARGET_SLOTS];
-        check_transport_quads(&quads, &t, &d, 5.0, &mut v);
+        let op_t_z = [0.0_f64; 16];
+        check_transport_quads(&quads, &t, &d, &op_t_z, &op_t_z, 5.0, &mut v);
         check_stage_latent_wire_tables(&view, Tier::Ultra, &mut v);
 
         assert!(v.iter().any(|x| {

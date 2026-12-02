@@ -2,7 +2,7 @@
 //! SONA v4.0, `ref[dsp.op-n.core.matryoshka-blocks]`, `ref[dsp.op-n.commuted.dc-equilibrium]`)
 //! and legacy `sqrt`-based v3 rectifier (`soft_rect_zero_dc_*`).
 
-use crate::simd::{GpuVec4, KernelVec4, StereoVec8};
+use crate::simd::{GpuVec4, KernelVec4, StereoVec8, const_abs_f32};
 
 /// Smoothing radius `epsilon` (`1.0e-3`) for `soft_rect_quartic_*` and `soft_rect_zero_dc_*`.
 pub const SOFT_RECT_EPS: f32 = 1.0e-3;
@@ -76,12 +76,20 @@ pub fn soft_rect_quartic_stereo8<S: StereoVec8>(z: S) -> (S, S) {
     (phi, phi_prime)
 }
 
-/// Scalar `f32` wrapper over [`soft_rect_quartic_vec4`] for CPU/GPU scalar scans (`0 FDIV`, `0 FSQRT`).
+/// Pure-scalar `f32` evaluation of `soft_rect_quartic` (`0 FDIV`, `0 FSQRT`, `0-ULP` parity
+/// with [`soft_rect_quartic_vec4`]).
 #[inline(always)]
 #[must_use]
 pub fn soft_rect_quartic_f32(z: f32) -> (f32, f32) {
-    let (phi, phi_prime) = soft_rect_quartic_vec4(GpuVec4::splat(z));
-    (phi.to_array()[0], phi_prime.to_array()[0])
+    let z_safe = if const_abs_f32(z) <= f32::MAX { z } else { 0.0 };
+    let t = (z_safe * SOFT_RECT_INV_TWO_EPS).clamp(0.0, 1.0);
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let spline = SOFT_RECT_EPS * (t3 * (2.0 - t));
+    let linear = (z_safe - SOFT_RECT_TWO_EPS).max(0.0);
+    let phi = (spline + linear) + 0.0;
+    let phi_prime = t2 * (3.0 - 2.0 * t) + 0.0;
+    (phi, phi_prime)
 }
 
 /// Evaluates the v3 zero-DC smooth rectifier `phi(z) = 0.5 * (z + sqrt(z^2 + eps^2) - eps)` and its

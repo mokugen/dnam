@@ -436,6 +436,7 @@ mod tests {
             tank_lines: tank,
             head_svd_rank: rank,
             arena_end_byte_offset: end_off,
+            fidelity_profile: None,
             ..crate::schema::io_and_tiers::default_pro_tier_profile()
         };
         DnamJsonHeader {

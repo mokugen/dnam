@@ -169,7 +169,8 @@ fn unpack_transport_quad(w: &TransportQuadWire) -> TransportQuadF64 {
         || w.am_depth_fp16.get() != 0
         || w.eta_even_fp16.get() != 0
         || w.alpha_sum_fb_fp16.get() != 0
-        || w.freeze_ortho_mix_fp16.get() != 0;
+        || w.freeze_ortho_mix_fp16.get() != 0
+        || w.lfo_lane_src_packed.get() != 0;
     if ext_nonzero {
         for i in 0..4 {
             t.lfo_rate_ratio[i] = fp16_f64(w.lfo_rate_ratio_fp16[i].get());
@@ -184,6 +185,8 @@ fn unpack_transport_quad(w: &TransportQuadWire) -> TransportQuadF64 {
         t.eta_even = fp16_f64(w.eta_even_fp16.get());
         t.alpha_sum_fb = fp16_f64(w.alpha_sum_fb_fp16.get());
         t.freeze_ortho_mix = fp16_f64(w.freeze_ortho_mix_fp16.get());
+        t.lfo_lane_src_packed =
+            TransportQuadF64::sanitize_lfo_lane_src_packed(w.lfo_lane_src_packed.get());
     }
     t
 }

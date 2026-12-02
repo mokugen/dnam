@@ -110,6 +110,7 @@ pub(crate) fn eval_causal_loop_forward(
     let eff_fir_len = eff_fir_l.len().min(eff_fir_r.len());
     let active_k = model.active_kautz_pairs.min(model.kautz.len());
 
+    let cb_lfo_ctx = model.extract_cb_lfo_context();
     let mut opt_active = [false; 4];
     let mut opt_fwd: Vec<Option<OpTQuadStepState>> = (0..active_opt_quads)
         .map(|q| {
@@ -125,13 +126,12 @@ pub(crate) fn eval_causal_loop_forward(
                         d_os_tap[k] = os_lat as f64;
                     }
                 }
-                let p = OpTResolvedParams::from_quad_with_os(
+                let p = OpTResolvedParams::from_quad_with_os_and_cb(
                     &model.transport_quads[q],
                     sr,
                     n_eff,
                     model.dc_blocker_pole_5hz,
-                    cb_tap_mask,
-                    d_os_tap,
+                    (cb_tap_mask, d_os_tap, &cb_lfo_ctx),
                 );
                 OpTQuadStepState::new(p, n_eff, record_trace)
             })

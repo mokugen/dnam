@@ -137,6 +137,8 @@ pub enum ParamKind {
     OpTDampPole(usize),
     /// `TransportQuad[q].lfo_rate_hz`.
     OpTLfoRate(usize),
+    /// `TransportQuad[q].lfo_rate_ratio[lane]`.
+    OpTLfoRateRatio(usize, usize),
     /// `TransportQuad[q].ramp_rate_hz`.
     OpTRampRate(usize),
     /// `TransportQuad[q].lfo_depths[lane]`.

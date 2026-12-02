@@ -84,6 +84,23 @@ impl UattLossWeights {
             && self.w_tf_sinkhorn == 0.0
     }
 
+    /// Returns `true` when any weight requires the 36-band ERBlet subband forward/backward FFTs
+    /// (`false` when only `w_phase_lock`, `w_oob`, `w_harm_fine`, `w_skew_5view`, and/or `w_mse`
+    /// are non-zero).
+    #[inline]
+    #[must_use]
+    pub fn needs_bands(&self) -> bool {
+        self.w_ltas_erb != 0.0
+            || self.w_dyn_env != 0.0
+            || self.w_mod_am != 0.0
+            || self.w_bispectrum != 0.0
+            || self.w_fm_spin != 0.0
+            || self.w_stereo != 0.0
+            || self.w_env_ot != 0.0
+            || self.w_rba != 0.0
+            || self.w_tf_sinkhorn != 0.0
+    }
+
     /// Evaluates a smooth cosine homotopy schedule across UATT domains at `progress in [0, 1]`.
     #[must_use]
     pub fn homotopy_at(progress: f64) -> Self {
@@ -274,5 +291,77 @@ impl SharedUattLossEvaluator {
             context: "SharedUattLossEvaluator::eval_and_adjoint(mutex poisoned)",
         })?;
         guard.eval_and_adjoint(model_l, model_r, weights, grad_l_out, grad_r_out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_shared_uatt_evaluator_noise_pair_and_mse_only_paths() {
+        let n = 256_usize;
+        let tl: Vec<f64> = (0..n).map(|i| 0.4 * ((i as f64) * 0.05).sin()).collect();
+        let tr: Vec<f64> = (0..n).map(|i| 0.35 * ((i as f64) * 0.06).cos()).collect();
+        let ml: Vec<f64> = tl.iter().map(|&v| 0.9 * v + 0.02).collect();
+        let mr: Vec<f64> = tr.iter().map(|&v| 1.05 * v - 0.01).collect();
+
+        assert!(matches!(
+            SharedUattLossEvaluator::new_with_noise_pair(
+                &tl,
+                &tr[..n - 1],
+                None,
+                UattLossConfig::default()
+            ),
+            Err(TrainError::InvalidDimensions { .. })
+        ));
+        let bad_noise = vec![f64::NAN; n];
+        assert!(matches!(
+            SharedUattLossEvaluator::new_with_noise_pair(
+                &tl,
+                &tr,
+                Some((&bad_noise, &tl)),
+                UattLossConfig::default(),
+            ),
+            Err(TrainError::InvalidDimensions { .. })
+        ));
+        let noise_l = vec![1.0e-3_f64; n];
+        let noise_r = vec![1.0e-3_f64; n];
+        let shared = SharedUattLossEvaluator::new_with_noise_pair(
+            &tl,
+            &tr,
+            Some((&noise_l, &noise_r)),
+            UattLossConfig {
+                warmup: 16,
+                ..UattLossConfig::default()
+            },
+        )
+        .expect("shared with noise pair");
+        assert_eq!(shared.total_len(), n);
+
+        let mut gl = vec![0.0_f64; n];
+        let mut gr = vec![0.0_f64; n];
+        let bd_zero = shared
+            .eval_and_adjoint(
+                &ml,
+                &mr,
+                &UattLossWeights::zero(),
+                Some(&mut gl),
+                Some(&mut gr),
+            )
+            .expect("zero weights");
+        assert_eq!(bd_zero.total, 0.0);
+        assert!(gl.iter().all(|&v| v == 0.0));
+
+        let w_mse = UattLossWeights {
+            w_mse: 1.0,
+            ..UattLossWeights::zero()
+        };
+        assert!(w_mse.is_mse_only() && !w_mse.needs_bands());
+        let bd_mse = shared
+            .eval_and_adjoint(&ml, &mr, &w_mse, Some(&mut gl), Some(&mut gr))
+            .expect("mse only");
+        assert!(bd_mse.mse > 0.0 && (bd_mse.total - bd_mse.mse).abs() < 1e-12);
+        assert!(gl[16..].iter().any(|&v| v != 0.0));
     }
 }

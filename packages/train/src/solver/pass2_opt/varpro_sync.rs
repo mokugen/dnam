@@ -13,7 +13,9 @@ use super::super::model::cascade::{downsample_lane_2x_f64, sanitize_unit_f64};
 use super::super::model::{NUM_FIR_TAPS_ULTRA, SonaModelF64, StereoTrainingPairs};
 use super::causal_loop::is_op_t_crossbar_coupled;
 use super::eval::core_adj::active_opt_quads_for_core_quads;
-use super::eval::{Pass2EvalBuffers, eval_model_pass2_audio};
+#[cfg(test)]
+use super::eval::eval_model_pass2_audio;
+use super::eval::{Pass2EvalBuffers, eval_model_pass2_audio_with_checkpoints};
 use super::op_t_quad::has_wet_op_t_output;
 use super::theta::{TIER_FIR_TAPS, TIER_KAUTZ, TIER_QUADS};
 use basis::{
@@ -392,12 +394,13 @@ pub(super) fn refresh_tier_readouts_varpro(
     }
 
     let base_view = materialize_tier_view(model, ti);
-    let base_buf = eval_model_pass2_audio(
+    let base_buf = eval_model_pass2_audio_with_checkpoints(
         ctx.runner,
         &base_view,
         &ctx.pairs.in_l[..n],
         &ctx.pairs.in_r[..n],
         q_count,
+        false,
     )?;
     if base_buf.causal_loop.is_some() {
         return Ok(false);
@@ -425,12 +428,13 @@ pub(super) fn refresh_tier_readouts_varpro(
             alpha,
         );
         let cand_view = materialize_tier_view(&cand_model, ti);
-        let cand_buf = eval_model_pass2_audio(
+        let cand_buf = eval_model_pass2_audio_with_checkpoints(
             ctx.runner,
             &cand_view,
             &ctx.pairs.in_l[..n],
             &ctx.pairs.in_r[..n],
             q_count,
+            false,
         )?;
         let cand_loss = ctx
             .loss_eval

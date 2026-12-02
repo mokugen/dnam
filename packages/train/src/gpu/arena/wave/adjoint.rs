@@ -157,7 +157,7 @@ pub(in super::super) fn run_wave_core_adjoint(
     let (stem_group, block_frames) = if resident {
         (num_stems, num_frames)
     } else {
-        let bf = choose_stream_frames(num_frames, |f| {
+        let bf = choose_stream_frames(WAVE_STREAMING_MAX_FRAMES, num_frames, |f| {
             adjoint_chunk_fits(
                 &st_guard,
                 1,

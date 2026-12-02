@@ -1,3 +1,4 @@
+import type { FidelityAdvisoryReport } from "@dnam-project/dnam/schema";
 import { Lock } from "lucide-react";
 import { useId } from "react";
 import {
@@ -8,11 +9,15 @@ import {
 } from "../../host/trainer-progress.js";
 import { DNAM_MODEL_TIER_LABELS, DNAM_MODEL_TIERS, type DnamModelTier } from "../../host/types.js";
 import { cn } from "../../lib/utils.js";
+import { FidelityAdvisoryPanel } from "./FidelityAdvisoryPanel.js";
 
 export interface TrainingFitVisualizerProps {
   readonly frame?: TrainerProgressFrame | null | undefined;
   readonly status?: TrainingStatusName | undefined;
   readonly progressFraction?: number | undefined;
+  readonly advisory?: FidelityAdvisoryReport | null | undefined;
+  readonly onAuditionCompare?: (() => void) | undefined;
+  readonly onExportAnyway?: (() => void) | undefined;
 }
 
 interface EqBandGroup {
@@ -144,6 +149,9 @@ export function TrainingFitVisualizer({
   frame,
   status,
   progressFraction,
+  advisory,
+  onAuditionCompare,
+  onExportAnyway,
 }: TrainingFitVisualizerProps) {
   const waveTitleId = useId();
   const effectiveStatus: TrainingStatusName = frame?.status ?? status ?? "idle";
@@ -253,7 +261,7 @@ export function TrainingFitVisualizer({
                   "rounded border px-2 py-0.5 font-mono text-xs",
                   ready
                     ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
-                    : "border-slate-800 bg-slate-900 text-slate-500",
+                    : "border-slate-800 bg-slate-900 text-slate-400",
                 )}
               >
                 {DNAM_MODEL_TIER_LABELS[tier]}
@@ -262,6 +270,14 @@ export function TrainingFitVisualizer({
           })}
         </div>
       </div>
+
+      {advisory ? (
+        <FidelityAdvisoryPanel
+          report={advisory}
+          onAuditionCompare={onAuditionCompare}
+          onExportAnyway={onExportAnyway}
+        />
+      ) : null}
     </div>
   );
 }

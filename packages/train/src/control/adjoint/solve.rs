@@ -11,14 +11,16 @@ use crate::control::stability::{StageTargetBounds, eval_corner_barrier_loss_and_
 use crate::error::TrainError;
 use crate::linalg::{OptResult, ParamBoundSpec, SsBroydenConfig, SsBroydenState};
 use crate::losses::ltas::{LtasLossMode, Welch33TargetCache, eval_ltas_loss_and_adjoint};
+use crate::losses::noise_floor::smooth_excess_sq;
 use crate::losses::{CompositeLossConfig, CompositeLossWeights};
 use crate::perceptual::loss::{
     SharedUattLossEvaluator, UattLossBreakdown, UattLossConfig, UattLossWeights,
 };
+use crate::perceptual::rba::RBA_CELLS;
 use crate::runner::TrainRunner;
 use crate::solver::model::SonaModelF64;
 use crate::solver::pass2_opt::eval::{
-    Pass2AdjInput, assemble_pass2_gradients, eval_model_pass2_audio,
+    Pass2AdjInput, assemble_pass2_gradients, eval_model_pass2_audio_with_checkpoints,
 };
 
 use super::hoist::{
@@ -156,9 +158,114 @@ impl core::fmt::Debug for StageTargetSolveInput<'_> {
     }
 }
 
+enum TargetLossBackend {
+    Full(Box<SharedUattLossEvaluator>),
+    MseOnly {
+        target_l: Vec<f64>,
+        target_r: Vec<f64>,
+        warmup: usize,
+        active_rms_sq: f64,
+        external_noise_sq: f64,
+    },
+}
+
+impl TargetLossBackend {
+    fn eval_and_adjoint(
+        &self,
+        model_l: &[f64],
+        model_r: &[f64],
+        weights: &UattLossWeights,
+        grad_l_out: Option<&mut [f64]>,
+        grad_r_out: Option<&mut [f64]>,
+    ) -> Result<UattLossBreakdown, TrainError> {
+        match self {
+            Self::Full(ev) => {
+                ev.eval_and_adjoint(model_l, model_r, weights, grad_l_out, grad_r_out)
+            }
+            Self::MseOnly {
+                target_l,
+                target_r,
+                warmup,
+                active_rms_sq,
+                external_noise_sq,
+            } => {
+                let sig_len = target_l.len().min(target_r.len());
+                let w = *warmup;
+                let total_len = w + sig_len;
+                let ml = &model_l[w..total_len];
+                let mr = &model_r[w..total_len];
+                let mut mse = 0.0_f64;
+                if let Some(gl) = grad_l_out {
+                    gl.fill(0.0);
+                    if weights.w_mse != 0.0 {
+                        let denom = active_rms_sq * (sig_len as f64);
+                        let sum_sq: f64 = (0..sig_len)
+                            .map(|i| {
+                                let dl = ml[i] - target_l[i];
+                                let dr = mr[i] - target_r[i];
+                                0.5 * (dl * dl + dr * dr)
+                            })
+                            .sum();
+                        let (ex, dex) =
+                            smooth_excess_sq(sum_sq / denom, external_noise_sq / active_rms_sq);
+                        mse = weights.w_mse * ex;
+                        let g_c = weights.w_mse * dex / denom;
+                        for i in 0..sig_len {
+                            gl[w + i] = g_c * (ml[i] - target_l[i]);
+                        }
+                        if let Some(gr) = grad_r_out {
+                            gr.fill(0.0);
+                            for i in 0..sig_len {
+                                gr[w + i] = g_c * (mr[i] - target_r[i]);
+                            }
+                        }
+                    } else if let Some(gr) = grad_r_out {
+                        gr.fill(0.0);
+                    }
+                } else {
+                    if let Some(gr) = grad_r_out {
+                        gr.fill(0.0);
+                    }
+                    if weights.w_mse != 0.0 {
+                        let denom = active_rms_sq * (sig_len as f64);
+                        let sum_sq: f64 = (0..sig_len)
+                            .map(|i| {
+                                let dl = ml[i] - target_l[i];
+                                let dr = mr[i] - target_r[i];
+                                0.5 * (dl * dl + dr * dr)
+                            })
+                            .sum();
+                        let (ex, _) =
+                            smooth_excess_sq(sum_sq / denom, external_noise_sq / active_rms_sq);
+                        mse = weights.w_mse * ex;
+                    }
+                }
+                Ok(UattLossBreakdown {
+                    phase_lock: 0.0,
+                    ltas_erb: 0.0,
+                    harm_fine: 0.0,
+                    skew_5view: 0.0,
+                    dyn_env: 0.0,
+                    mod_am: 0.0,
+                    bispectrum: 0.0,
+                    fm_spin: 0.0,
+                    stereo: 0.0,
+                    env_ot: 0.0,
+                    oob: 0.0,
+                    rba: 0.0,
+                    tf_sinkhorn: 0.0,
+                    mse,
+                    total: mse,
+                    rba_weights: [0.0; RBA_CELLS],
+                })
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct VmObjectiveCtx<'a> {
-    loss_eval: &'a SharedUattLossEvaluator,
+    loss_eval: &'a TargetLossBackend,
     weights: UattLossWeights,
     bounds: &'a StageTargetBounds,
     barrier_weight: f64,
@@ -179,12 +286,13 @@ pub fn eval_stage_targets_loss_and_grad(
     let n = ctx.in_l.len().min(ctx.in_r.len());
     let q_count = ctx.tier.simd_groups();
     let hoisted = hoist_stage_targets_onto_model(ctx.base, stage_targets, z_stage, ctx.tier);
-    let buf = eval_model_pass2_audio(
+    let buf = eval_model_pass2_audio_with_checkpoints(
         ctx.runner,
         &hoisted.model,
         &ctx.in_l[..n],
         &ctx.in_r[..n],
         q_count,
+        compute_grad,
     )?;
 
     let (breakdown, grads) = if compute_grad {
@@ -238,12 +346,13 @@ fn eval_stage_targets_with_ltas_compat(
     let n = ctx.in_l.len().min(ctx.in_r.len());
     let q_count = ctx.tier.simd_groups();
     let hoisted = hoist_stage_targets_onto_model(ctx.base, stage_targets, z_stage, ctx.tier);
-    let buf = eval_model_pass2_audio(
+    let buf = eval_model_pass2_audio_with_checkpoints(
         ctx.runner,
         &hoisted.model,
         &ctx.in_l[..n],
         &ctx.in_r[..n],
         q_count,
+        compute_grad,
     )?;
     let mode = LtasLossMode::LogSumExpMinimax {
         beta: 4.0,
@@ -392,19 +501,34 @@ pub fn solve_point_stage_targets_adjoint(
     } else {
         None
     };
-    let dry_guide: Vec<f64> = (0..n).map(|i| 0.5 * (in_l[i] + in_r[i])).collect();
-    let loss_eval = SharedUattLossEvaluator::new(
-        &dry_guide,
-        &target_l[..n],
-        &target_r[..n],
-        UattLossConfig {
-            sample_rate_hz: base.sample_rate_hz,
+    let loss_backend = if uatt_weights.is_mse_only() && ltas_pair.is_none() {
+        let tl = &target_l[config.warmup_frames..n];
+        let tr = &target_r[config.warmup_frames..n];
+        let sig_len = tl.len();
+        let e_sum = tl.iter().map(|&v| v * v).sum::<f64>() + tr.iter().map(|&v| v * v).sum::<f64>();
+        let active_rms_sq = (e_sum / ((2 * sig_len).max(1) as f64)).max(1.0e-18);
+        TargetLossBackend::MseOnly {
+            target_l: tl.to_vec(),
+            target_r: tr.to_vec(),
             warmup: config.warmup_frames,
-            is_stereo: false,
-            weights: uatt_weights,
-            ..UattLossConfig::default()
-        },
-    )?;
+            active_rms_sq,
+            external_noise_sq: 0.0,
+        }
+    } else {
+        let dry_guide: Vec<f64> = (0..n).map(|i| 0.5 * (in_l[i] + in_r[i])).collect();
+        TargetLossBackend::Full(Box::new(SharedUattLossEvaluator::new(
+            &dry_guide,
+            &target_l[..n],
+            &target_r[..n],
+            UattLossConfig {
+                sample_rate_hz: base.sample_rate_hz,
+                warmup: config.warmup_frames,
+                is_stereo: false,
+                weights: uatt_weights,
+                ..UattLossConfig::default()
+            },
+        )?))
+    };
 
     let mut opt_slots = Vec::new();
     let mut param_bounds = Vec::new();
@@ -450,21 +574,48 @@ pub fn solve_point_stage_targets_adjoint(
         };
     }
 
-    let eval_ctx = StageTargetEvalContext {
-        runner,
-        base,
-        tier: config.tier,
-        in_l: &in_l[..n],
-        in_r: &in_r[..n],
-        loss_eval: &loss_eval,
-        weights: uatt_weights,
-    };
-
     if opt_slots.is_empty() {
-        let res = eval_stage_targets_loss_and_grad(&eval_ctx, &base_targets, z_stage, false)?;
+        let mut res = match &loss_backend {
+            TargetLossBackend::Full(ev) => {
+                let eval_ctx = StageTargetEvalContext {
+                    runner,
+                    base,
+                    tier: config.tier,
+                    in_l: &in_l[..n],
+                    in_r: &in_r[..n],
+                    loss_eval: ev,
+                    weights: uatt_weights,
+                };
+                eval_stage_targets_loss_and_grad(&eval_ctx, &base_targets, z_stage, false)?
+            }
+            mse_backend @ TargetLossBackend::MseOnly { .. } => {
+                let q_count = config.tier.simd_groups();
+                let hoisted =
+                    hoist_stage_targets_onto_model(base, &base_targets, z_stage, config.tier);
+                let buf = eval_model_pass2_audio_with_checkpoints(
+                    runner,
+                    &hoisted.model,
+                    &in_l[..n],
+                    &in_r[..n],
+                    q_count,
+                    false,
+                )?;
+                StageTargetEvalResult {
+                    breakdown: mse_backend.eval_and_adjoint(
+                        &buf.pred_l,
+                        &buf.pred_r,
+                        &uatt_weights,
+                        None,
+                        None,
+                    )?,
+                    grads: None,
+                }
+            }
+        };
         let (bar, _) =
             eval_corner_barrier_loss_and_grad(&base_targets, bounds, config.barrier_weight, None);
         let loss = res.breakdown.total + bar;
+        let _ = &mut res;
         return Ok(StageTargetSolveReport {
             stage_targets: base_targets,
             initial_loss: loss,
@@ -497,17 +648,89 @@ pub fn solve_point_stage_targets_adjoint(
             cur[STAGE_TARGET_SLOTS - 1] = 0.0;
 
             let need_grad = gx_opt.is_some();
-            let ev = if let Some((ref ltas_l, ref ltas_r)) = ltas_pair {
-                eval_stage_targets_with_ltas_compat(
-                    &eval_ctx,
-                    &cur,
-                    z_stage,
-                    (ltas_l, ltas_r),
-                    w_ltas,
-                    need_grad,
-                )?
-            } else {
-                eval_stage_targets_loss_and_grad(&eval_ctx, &cur, z_stage, need_grad)?
+            let ev = match &loss_backend {
+                TargetLossBackend::Full(ev_full) => {
+                    let eval_ctx = StageTargetEvalContext {
+                        runner,
+                        base,
+                        tier: config.tier,
+                        in_l: &in_l[..n],
+                        in_r: &in_r[..n],
+                        loss_eval: ev_full,
+                        weights: uatt_weights,
+                    };
+                    if let Some((ref ltas_l, ref ltas_r)) = ltas_pair {
+                        eval_stage_targets_with_ltas_compat(
+                            &eval_ctx,
+                            &cur,
+                            z_stage,
+                            (ltas_l, ltas_r),
+                            w_ltas,
+                            need_grad,
+                        )?
+                    } else {
+                        eval_stage_targets_loss_and_grad(&eval_ctx, &cur, z_stage, need_grad)?
+                    }
+                }
+                mse_backend @ TargetLossBackend::MseOnly { .. } => {
+                    let q_count = config.tier.simd_groups();
+                    let hoisted = hoist_stage_targets_onto_model(base, &cur, z_stage, config.tier);
+                    let buf = eval_model_pass2_audio_with_checkpoints(
+                        runner,
+                        &hoisted.model,
+                        &in_l[..n],
+                        &in_r[..n],
+                        q_count,
+                        need_grad,
+                    )?;
+                    if need_grad {
+                        let mut gl = vec![0.0_f64; n];
+                        let mut gr = vec![0.0_f64; n];
+                        let bd = mse_backend.eval_and_adjoint(
+                            &buf.pred_l,
+                            &buf.pred_r,
+                            &uatt_weights,
+                            Some(&mut gl),
+                            Some(&mut gr),
+                        )?;
+                        let active_k = hoisted
+                            .model
+                            .active_kautz_pairs
+                            .min(hoisted.model.kautz.len());
+                        let p2_grads = assemble_pass2_gradients(
+                            runner,
+                            &Pass2AdjInput {
+                                model: &hoisted.model,
+                                in_l: &in_l[..n],
+                                in_r: &in_r[..n],
+                                buf: &buf,
+                                gl: &gl,
+                                gr: &gr,
+                                q_opt: q_count,
+                                k_opt: active_k,
+                            },
+                        )?;
+                        let st_grads = pullback_stage_targets_and_latent_grads(
+                            base, &hoisted, z_stage, &p2_grads,
+                        );
+                        StageTargetEvalResult {
+                            breakdown: bd,
+                            grads: Some(st_grads),
+                        }
+                    } else {
+                        let bd = mse_backend.eval_and_adjoint(
+                            &buf.pred_l,
+                            &buf.pred_r,
+                            &uatt_weights,
+                            None,
+                            None,
+                        )?;
+                        StageTargetEvalResult {
+                            breakdown: bd,
+                            grads: None,
+                        }
+                    }
+                }
             };
             let (bar_loss, _) = eval_corner_barrier_loss_and_grad(
                 &cur,
@@ -550,7 +773,7 @@ pub fn solve_point_stage_targets_adjoint(
             }
         });
         let vm_ctx = VmObjectiveCtx {
-            loss_eval: &loss_eval,
+            loss_eval: &loss_backend,
             weights: uatt_weights,
             bounds,
             barrier_weight: config.barrier_weight,

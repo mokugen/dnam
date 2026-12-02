@@ -226,143 +226,196 @@ impl UattLossEvaluator {
             });
         }
 
-        self.bank
-            .forward_stereo(ml, mr, &mut self.erblet_ws, &mut self.out)?;
+        let need_bands = weights.needs_bands();
+        if need_bands {
+            self.bank
+                .forward_stereo(ml, mr, &mut self.erblet_ws, &mut self.out)?;
+        } else {
+            self.bank
+                .forward_global_stereo(ml, mr, &mut self.erblet_ws, &mut self.out)?;
+        }
 
         if need_grad {
-            self.grads.zero();
+            self.grads.spec_l_re.fill(0.0);
+            self.grads.spec_l_im.fill(0.0);
+            self.grads.spec_r_re.fill(0.0);
+            self.grads.spec_r_im.fill(0.0);
+            if need_bands {
+                for b in 0..self.grads.bands_l_re.len() {
+                    self.grads.bands_l_re[b].fill(0.0);
+                    self.grads.bands_l_im[b].fill(0.0);
+                    self.grads.bands_r_re[b].fill(0.0);
+                    self.grads.bands_r_im[b].fill(0.0);
+                }
+            }
             self.tmp_grad_l.fill(0.0);
             self.tmp_grad_r.fill(0.0);
         }
 
-        let phase_lock = eval_phase_lock_and_oob_vjp(
-            &self.cache,
-            &self.out,
-            weights.w_phase_lock,
-            weights.w_oob,
-            if need_grad {
-                Some(&mut self.grads)
-            } else {
-                None
-            },
-        );
-        // Extract OOB separately when both are requested so breakdown stays exact:
-        let (phase_lock_only, oob_only) = if weights.w_phase_lock != 0.0 && weights.w_oob != 0.0 {
-            let p_only = eval_phase_lock_and_oob_vjp(
+        let (phase_lock_only, oob_only) = if weights.w_phase_lock != 0.0 || weights.w_oob != 0.0 {
+            let phase_lock = eval_phase_lock_and_oob_vjp(
                 &self.cache,
                 &self.out,
                 weights.w_phase_lock,
-                0.0,
-                None,
+                weights.w_oob,
+                if need_grad {
+                    Some(&mut self.grads)
+                } else {
+                    None
+                },
             );
-            (p_only, phase_lock - p_only)
-        } else if weights.w_phase_lock != 0.0 {
-            (phase_lock, 0.0)
+            // Extract OOB separately when both are requested so breakdown stays exact:
+            if weights.w_phase_lock != 0.0 && weights.w_oob != 0.0 {
+                let p_only = eval_phase_lock_and_oob_vjp(
+                    &self.cache,
+                    &self.out,
+                    weights.w_phase_lock,
+                    0.0,
+                    None,
+                );
+                (p_only, phase_lock - p_only)
+            } else if weights.w_phase_lock != 0.0 {
+                (phase_lock, 0.0)
+            } else {
+                (0.0, phase_lock)
+            }
         } else {
-            (0.0, phase_lock)
+            (0.0, 0.0)
         };
 
-        let (ltas_erb, rba, rba_weights) = eval_ltas_and_rba_vjp(
-            &self.bank,
-            &self.cache,
-            &self.out,
-            self.cfg.rba,
-            (weights.w_ltas_erb, weights.w_rba),
-            &mut self.rba_ws,
-            if need_grad {
-                Some(&mut self.grads)
-            } else {
-                None
-            },
-        )?;
+        let (ltas_erb, rba, rba_weights) = if weights.w_ltas_erb != 0.0 || weights.w_rba != 0.0 {
+            eval_ltas_and_rba_vjp(
+                &self.bank,
+                &self.cache,
+                &self.out,
+                self.cfg.rba,
+                (weights.w_ltas_erb, weights.w_rba),
+                &mut self.rba_ws,
+                if need_grad {
+                    Some(&mut self.grads)
+                } else {
+                    None
+                },
+            )?
+        } else {
+            (0.0, 0.0, [0.0; RBA_CELLS])
+        };
 
-        let harm_fine = eval_harm_fine_vjp(
-            &self.cache,
-            &self.out,
-            weights.w_harm_fine,
-            if need_grad {
-                Some(&mut self.grads)
-            } else {
-                None
-            },
-        );
+        let harm_fine = if weights.w_harm_fine != 0.0 {
+            eval_harm_fine_vjp(
+                &self.cache,
+                &self.out,
+                weights.w_harm_fine,
+                if need_grad {
+                    Some(&mut self.grads)
+                } else {
+                    None
+                },
+            )
+        } else {
+            0.0
+        };
 
-        let skew_5view = eval_skew_5view_vjp(
-            (&self.bank, &self.reg_bank),
-            &self.cache,
-            (ml, mr),
-            &self.out,
-            weights.w_skew_5view,
-            (&mut self.reg_ws, &mut self.erblet_ws.fft_ws),
-            if need_grad {
-                Some((&mut self.grads, &mut self.tmp_grad_l, &mut self.tmp_grad_r))
-            } else {
-                None
-            },
-        )?;
+        let skew_5view = if weights.w_skew_5view != 0.0 {
+            eval_skew_5view_vjp(
+                (&self.bank, &self.reg_bank),
+                &self.cache,
+                (ml, mr),
+                &self.out,
+                weights.w_skew_5view,
+                (&mut self.reg_ws, &mut self.erblet_ws.fft_ws),
+                if need_grad {
+                    Some((&mut self.grads, &mut self.tmp_grad_l, &mut self.tmp_grad_r))
+                } else {
+                    None
+                },
+            )?
+        } else {
+            0.0
+        };
 
-        let dyn_env = eval_dyn_env_and_crest_vjp(
-            &self.bank,
-            &self.cache,
-            (ml, mr),
-            &self.out,
-            weights.w_dyn_env,
-            if need_grad {
-                Some((&mut self.grads, &mut self.tmp_grad_l, &mut self.tmp_grad_r))
-            } else {
-                None
-            },
-        );
+        let dyn_env = if weights.w_dyn_env != 0.0 {
+            eval_dyn_env_and_crest_vjp(
+                &self.bank,
+                &self.cache,
+                (ml, mr),
+                &self.out,
+                weights.w_dyn_env,
+                if need_grad {
+                    Some((&mut self.grads, &mut self.tmp_grad_l, &mut self.tmp_grad_r))
+                } else {
+                    None
+                },
+            )
+        } else {
+            0.0
+        };
 
-        let (mod_am, bispectrum) = eval_mod_am_and_bisp_vjp(
-            &self.bank,
-            &self.cache,
-            &self.out,
-            weights.w_mod_am,
-            weights.w_bispectrum,
-            if need_grad {
-                Some(&mut self.grads)
-            } else {
-                None
-            },
-        )?;
+        let (mod_am, bispectrum) = if weights.w_mod_am != 0.0 || weights.w_bispectrum != 0.0 {
+            eval_mod_am_and_bisp_vjp(
+                &self.bank,
+                &self.cache,
+                &self.out,
+                weights.w_mod_am,
+                weights.w_bispectrum,
+                if need_grad {
+                    Some(&mut self.grads)
+                } else {
+                    None
+                },
+            )?
+        } else {
+            (0.0, 0.0)
+        };
 
-        let fm_spin = eval_fm_spin_vjp(
-            &self.bank,
-            &self.cache,
-            &self.out,
-            weights.w_fm_spin,
-            if need_grad {
-                Some(&mut self.grads)
-            } else {
-                None
-            },
-        );
+        let fm_spin = if weights.w_fm_spin != 0.0 {
+            eval_fm_spin_vjp(
+                &self.bank,
+                &self.cache,
+                &self.out,
+                weights.w_fm_spin,
+                if need_grad {
+                    Some(&mut self.grads)
+                } else {
+                    None
+                },
+            )
+        } else {
+            0.0
+        };
 
-        let stereo = eval_stereo_vjp(
-            &self.bank,
-            &self.cache,
-            &self.out,
-            weights.w_stereo,
-            if need_grad {
-                Some(&mut self.grads)
-            } else {
-                None
-            },
-        );
+        let stereo = if weights.w_stereo != 0.0 {
+            eval_stereo_vjp(
+                &self.bank,
+                &self.cache,
+                &self.out,
+                weights.w_stereo,
+                if need_grad {
+                    Some(&mut self.grads)
+                } else {
+                    None
+                },
+            )
+        } else {
+            0.0
+        };
 
-        let (env_ot, tf_sinkhorn) = eval_env_ot_and_sinkhorn_vjp(
-            &self.bank,
-            &mut self.cache,
-            &self.out,
-            Some(&self.tf_plan),
-            (weights.w_env_ot, weights.w_tf_sinkhorn),
-            if need_grad {
-                Some(&mut self.grads)
-            } else {
-                None
-            },
-        )?;
+        let (env_ot, tf_sinkhorn) = if weights.w_env_ot != 0.0 || weights.w_tf_sinkhorn != 0.0 {
+            eval_env_ot_and_sinkhorn_vjp(
+                &self.bank,
+                &mut self.cache,
+                &self.out,
+                Some(&self.tf_plan),
+                (weights.w_env_ot, weights.w_tf_sinkhorn),
+                if need_grad {
+                    Some(&mut self.grads)
+                } else {
+                    None
+                },
+            )?
+        } else {
+            (0.0, 0.0)
+        };
 
         let mut mse = 0.0_f64;
         if weights.w_mse != 0.0 {
@@ -391,12 +444,21 @@ impl UattLossEvaluator {
         if need_grad {
             let mut back_l = vec![0.0_f64; self.sig_len];
             let mut back_r = vec![0.0_f64; self.sig_len];
-            self.bank.backward_stereo(
-                &self.grads,
-                &mut self.erblet_ws,
-                &mut back_l,
-                &mut back_r,
-            )?;
+            if need_bands {
+                self.bank.backward_stereo(
+                    &self.grads,
+                    &mut self.erblet_ws,
+                    &mut back_l,
+                    &mut back_r,
+                )?;
+            } else {
+                self.bank.backward_global_stereo(
+                    &self.grads,
+                    &mut self.erblet_ws,
+                    &mut back_l,
+                    &mut back_r,
+                )?;
+            }
             if let Some(gl) = grad_l_out {
                 for i in 0..self.sig_len {
                     gl[self.warmup + i] = back_l[i] + self.tmp_grad_l[i];
@@ -735,5 +797,55 @@ mod tests {
                 if len == 128 { "short_128" } else { "short_192" },
             );
         }
+    }
+
+    #[test]
+    fn test_uatt_global_only_and_dimension_guards() {
+        let n = 512_usize;
+        let sr = 48_000.0_f64;
+        let (dry, tl, tr) = make_asym_stereo_clip(n, sr, 0.7, 0.15);
+        let ml: Vec<f64> = tl.iter().map(|&v| 0.9 * v + 0.02).collect();
+        let mr: Vec<f64> = tr.iter().map(|&v| 1.05 * v - 0.01).collect();
+
+        let mut gl = vec![0.0_f64; n];
+        let mut gr = vec![0.0_f64; n];
+        let mut eval = UattLossEvaluator::new(
+            &dry,
+            &tl,
+            &tr,
+            UattLossConfig {
+                warmup: 16,
+                ..UattLossConfig::default()
+            },
+        )
+        .expect("eval");
+        let w_glob = UattLossWeights {
+            w_phase_lock: 1.0,
+            w_oob: 0.25,
+            ..UattLossWeights::zero()
+        };
+        assert!(!w_glob.is_mse_only() && !w_glob.needs_bands());
+        let bd_val_only = eval
+            .eval_and_adjoint(&ml, &mr, &w_glob, None, None)
+            .expect("global val only");
+        let bd_grad = eval
+            .eval_and_adjoint(&ml, &mr, &w_glob, Some(&mut gl), Some(&mut gr))
+            .expect("global grad");
+        assert!((bd_val_only.phase_lock - bd_grad.phase_lock).abs() < 1e-12);
+        assert!((bd_val_only.oob - bd_grad.oob).abs() < 1e-12);
+        verify_weights_fd(&mut eval, &ml, &mr, &w_glob, &[24, 200, 480], "global_only");
+
+        assert!(matches!(
+            eval.eval_and_adjoint(&ml[..n - 1], &mr, &w_glob, None, None),
+            Err(TrainError::InvalidDimensions { .. })
+        ));
+        assert!(matches!(
+            eval.eval_and_adjoint(&ml, &mr, &w_glob, Some(&mut gl[..n - 1]), None),
+            Err(TrainError::InvalidDimensions { .. })
+        ));
+        assert!(matches!(
+            eval.eval_and_adjoint(&ml, &mr, &w_glob, None, Some(&mut gr[..n - 1])),
+            Err(TrainError::InvalidDimensions { .. })
+        ));
     }
 }

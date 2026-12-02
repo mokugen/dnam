@@ -5,6 +5,8 @@
 use alloc::string::String;
 use serde::{Deserialize, Serialize};
 
+use super::fidelity::TierFidelityProfile;
+
 pub const fn default_true() -> bool {
     true
 }
@@ -187,6 +189,7 @@ pub fn default_pro_tier_profile() -> TierProfile {
         validation_esr_db: -48.0,
         arena_end_byte_offset: crate::container::ARENA_OFFSET_PRO_END,
         prefix_crc32c: 0,
+        fidelity_profile: None,
     }
 }
 
@@ -247,6 +250,9 @@ pub struct TierProfile {
     pub arena_end_byte_offset: u32,
     /// Castagnoli `CRC32C` over `arena[0 .. arena_end_byte_offset]`.
     pub prefix_crc32c: u32,
+    /// Optional non-blocking `8-Domain UATT` perceptual fidelity telemetry (`schema_version = 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fidelity_profile: Option<TierFidelityProfile>,
 }
 
 impl TierProfile {

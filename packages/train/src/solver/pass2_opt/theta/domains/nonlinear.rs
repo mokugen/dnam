@@ -338,12 +338,12 @@ fn append_modal_entries(entries: &mut Vec<ThetaEntry>, spec: &NonlinearSubspaceS
 fn append_op_t_entries(entries: &mut Vec<ThetaEntry>, spec: &NonlinearSubspaceSpec) {
     let unit_box = ParamBoundSpec::Box { lo: 0.0, hi: 1.0 };
     let angle_box = ParamBoundSpec::Box { lo: -PI, hi: PI };
-    let tone_box = ParamBoundSpec::AsinhBoxSym {
-        scale: 1.0,
-        limit: 16.0,
+    let ramp_rate_box = ParamBoundSpec::AsinhBoxSym {
+        scale: 2.0,
+        limit: 64.0,
     };
-    let tau_max = spec.max_tau.clamp(MIN_DELAY_CROSSBAR_SAMP + 1.0, 48_000.0);
-    let span_max = (tau_max - MIN_DELAY_CROSSBAR_SAMP).max(1.0);
+    let tau_max = spec.max_tau.clamp(MIN_DELAY_CROSSBAR_SAMP + 1.0, 240_000.0);
+    let span_max = (tau_max - MIN_DELAY_CROSSBAR_SAMP).clamp(1.0, 48_000.0);
     let delay_box = ParamBoundSpec::LogBox {
         lo: MIN_DELAY_CROSSBAR_SAMP,
         hi: tau_max,
@@ -352,9 +352,9 @@ fn append_op_t_entries(entries: &mut Vec<ThetaEntry>, spec: &NonlinearSubspaceSp
         scale: 32.0,
         limit: span_max,
     };
-    let gloop_box = ParamBoundSpec::ComplementLog {
-        lo_c: 1.0 - f64::from(TANK_MAX_G_LIN_F32),
-        hi_c: 1.0,
+    let gloop_box = ParamBoundSpec::AsinhBoxSym {
+        scale: 1.0,
+        limit: f64::from(TANK_MAX_G_LIN_F32),
     };
     let rdc_box = ParamBoundSpec::ComplementLog {
         lo_c: 1.0 - f64::from(MAX_PARALRU_R_F32),
@@ -405,6 +405,10 @@ fn append_op_t_entries(entries: &mut Vec<ThetaEntry>, spec: &NonlinearSubspaceSp
                 ParamKind::OpTLfoDepth(q, l),
                 lfo_depth_box,
             ));
+            entries.push(ThetaEntry::fp16(
+                ParamKind::OpTLfoRateRatio(q, l),
+                lfo_rate_box,
+            ));
             entries.push(ThetaEntry::fp16(ParamKind::OpTInputGain(q, l), tap_box));
             entries.push(ThetaEntry::fp16(ParamKind::OpTAllpassG(q, l), ap_box));
             if spec.include_extras {
@@ -416,7 +420,7 @@ fn append_op_t_entries(entries: &mut Vec<ThetaEntry>, spec: &NonlinearSubspaceSp
         entries.push(ThetaEntry::f32(ParamKind::OpTRDc(q), rdc_box));
         entries.push(ThetaEntry::f32(ParamKind::OpTDampPole(q), damp_box));
         entries.push(ThetaEntry::f32(ParamKind::OpTLfoRate(q), lfo_rate_box));
-        entries.push(ThetaEntry::f32(ParamKind::OpTRampRate(q), tone_box));
+        entries.push(ThetaEntry::f32(ParamKind::OpTRampRate(q), ramp_rate_box));
         entries.push(ThetaEntry::fp16(ParamKind::OpTFbPsi(q), angle_box));
         entries.push(ThetaEntry::fp16(ParamKind::OpTSigmaKnee(q), sigma_box));
         entries.push(ThetaEntry::fp16(ParamKind::OpTFreezeMix(q), freeze_box));
@@ -465,7 +469,7 @@ mod tests {
         };
         let zoh = append_nonlinear_entries(&mut entries, &spec);
         assert!(zoh.is_some());
-        assert_eq!(entries.len(), 637);
+        assert_eq!(entries.len(), 641);
 
         let check = |pred: fn(&ParamKind) -> bool| -> ParamBoundSpec {
             entries

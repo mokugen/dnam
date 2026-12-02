@@ -5,7 +5,8 @@
 
 use dnam_kernels::{
     CoreQuadV4ParamsStereo4, G_PRE_E_MAX, GpuVec4, KernelVec4, MAX_GLU_MIX, MAX_OUT_GAIN,
-    SE_BUS_ABS_MAX, canonicalize_zero_f32_bits, eval_alg_adaa1_backward_f32, eval_alg_adaa1_vec4,
+    SE_BUS_ABS_MAX, canonicalize_zero_f32_bits, eval_alg_adaa1_backward_f32, eval_alg_adaa1_f32,
+    scalar_rcp_ge1_nr2_f32, scalar_rcp_pos_nr2_f32,
 };
 
 use super::adaa_derivs::eval_c2_wf_odd_with_derivs;
@@ -41,7 +42,7 @@ pub(super) fn eval_g_pre_terms_f32(v_eff: f32, lp: &QuadLaneParams) -> GPreTerms
     let inv_den = if de <= 0.0 {
         1.0
     } else {
-        GpuVec4::splat(1.0 + de).rcp_ge1_nr2().to_array()[0]
+        scalar_rcp_ge1_nr2_f32(1.0 + de)
     };
     let g_pre = if de <= 0.0 {
         lp.g0
@@ -61,19 +62,18 @@ pub(super) fn eval_g_pre_terms_f32(v_eff: f32, lp: &QuadLaneParams) -> GPreTerms
 }
 
 #[inline(always)]
-fn eval_alg_adaa1_scalar_pair(r_prev_safe: f32, r_curr_safe: f32) -> (f32, f32) {
-    let (odd, even, _) =
-        eval_alg_adaa1_vec4(GpuVec4::splat(r_prev_safe), GpuVec4::splat(r_curr_safe));
-    (odd.to_array()[0], even.to_array()[0])
+pub(super) fn eval_alg_adaa1_scalar_pair(r_prev_safe: f32, r_curr_safe: f32) -> (f32, f32) {
+    let (odd, even, _) = eval_alg_adaa1_f32(r_prev_safe, r_curr_safe);
+    (odd, even)
 }
 
 #[inline(always)]
 fn rcp_pos_f32(x: f32) -> f32 {
-    GpuVec4::splat(x.max(SE_RCP_FLOOR)).rcp_pos_nr2().to_array()[0]
+    scalar_rcp_pos_nr2_f32(x.max(SE_RCP_FLOOR))
 }
 
 #[inline(always)]
-fn eval_se_bus_gains_4(
+pub(super) fn eval_se_bus_gains_4(
     v_eff: [f32; 4],
     se_w_sq: [f32; 4],
     se_d_bus: [f32; 4],
@@ -112,16 +112,12 @@ fn eval_se_bus_gains_4(
         };
     }
 
-    let inv = GpuVec4::splat(1.0)
-        .add(GpuVec4::from_array(bt))
-        .rcp_ge1_nr2()
-        .to_array();
     let mut g_se = [1.0_f32; 4];
     for j in 0..4 {
         g_se[j] = if bt[j] <= 0.0 {
             1.0
         } else {
-            clamp_range_safe(inv[j], 0.0, 1.0)
+            clamp_range_safe(scalar_rcp_ge1_nr2_f32(1.0 + bt[j]), 0.0, 1.0)
         };
     }
     (g_se, p_bus, bt_open_mask, w_open_mask, d_open_mask)
@@ -143,175 +139,251 @@ pub(crate) fn needs_b_staging(params: &CoreQuadV4ParamsStereo4<GpuVec4>) -> bool
 }
 
 #[inline(always)]
-fn is_glu_zero(params: &CoreQuadV4ParamsStereo4<GpuVec4>) -> bool {
+pub(super) fn is_glu_zero(params: &CoreQuadV4ParamsStereo4<GpuVec4>) -> bool {
     let gm = params.glu_mix.to_array();
     gm.iter()
         .all(|&v| clamp_range_safe(v, -MAX_GLU_MIX, MAX_GLU_MIX) == 0.0)
 }
 
 #[derive(Copy, Clone, Default)]
-struct ChannelStage3Out {
-    adj_odd_wf: f32,
-    adj_even: f32,
-    adj_g_pre_tone_lin: f32,
-    adj_veff_se: f32,
-    grad_se_w_sq: f32,
-    grad_se_d_bus: f32,
-    grad_lin_mix: f32,
-    grad_glu_mix: f32,
-    grad_out_gain: f32,
+pub(super) struct ChannelStage3Out {
+    pub adj_odd_wf: f32,
+    pub adj_even: f32,
+    pub adj_g_pre_tone_lin: f32,
+    pub adj_veff_se: f32,
+    pub grad_se_w_sq: f32,
+    pub grad_se_d_bus: f32,
+    pub grad_lin_mix: f32,
+    pub grad_glu_mix: f32,
+    pub grad_out_gain: f32,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Copy, Clone)]
+pub(super) struct QuadSeGluWeights {
+    pub w_arr: [f32; 4],
+    pub d_arr: [f32; 4],
+    pub lin_arr: [f32; 4],
+    pub glu_arr: [f32; 4],
+    pub og_arr: [f32; 4],
+    pub glu_zero: bool,
+}
+
+impl QuadSeGluWeights {
+    #[inline]
+    pub(super) fn from_params(params: &CoreQuadV4ParamsStereo4<GpuVec4>) -> Self {
+        Self {
+            w_arr: params.se_w_sq.to_array(),
+            d_arr: params.se_d_bus.to_array(),
+            lin_arr: params.lin_mix.to_array(),
+            glu_arr: params.glu_mix.to_array(),
+            og_arr: params.out_gain.to_array(),
+            glu_zero: is_glu_zero(params),
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub(super) struct QuadSeGluFrame {
+    pub ve_4: [f32; 4],
+    pub o_arr: [f32; 4],
+    pub e_arr: [f32; 4],
+    pub dlo_arr: [f32; 4],
+    pub dle_arr: [f32; 4],
+    pub a_odd_wf_4: Option<[f32; 4]>,
+}
+
+#[derive(Copy, Clone)]
+pub(super) struct LaneSeGluInputs<'a> {
+    pub c: usize,
+    pub ve_c: f32,
+    pub dlo_c: f32,
+    pub dle_c: f32,
+    pub lp: &'a QuadLaneParams,
+    pub a_odd_wf_c: f32,
+    pub a_even_c: f32,
+    pub g_pre_c: f32,
+    pub tone_c: f32,
+    pub glu_zero: bool,
+}
+
+#[derive(Copy, Clone, Default)]
+pub(super) struct QuadChannelSeGluPre {
+    pub g_se: [f32; 4],
+    pub p_bus: f32,
+    pub bt_open_mask: u32,
+    pub w_open_mask: u32,
+    pub d_open_mask: u32,
+    pub w_arr: [f32; 4],
+    pub b: [f32; 4],
+    pub adj_inner: [f32; 4],
+    pub adj_glu_term: [f32; 4],
+    pub dl_gse: [f32; 4],
+    pub sum_dg_dpbus: f32,
+}
+
+impl QuadChannelSeGluPre {
+    #[inline]
+    pub(super) fn compute(frame: &QuadSeGluFrame, weights: &QuadSeGluWeights) -> Self {
+        let (g_se, p_bus, bt_open_mask, w_open_mask, d_open_mask) =
+            eval_se_bus_gains_4(frame.ve_4, weights.w_arr, weights.d_arr);
+        let mut b = [0.0_f32; 4];
+        if let Some(a_4) = frame.a_odd_wf_4 {
+            for j in 0..4 {
+                b[j] = g_se[j] * a_4[j];
+            }
+        } else {
+            for j in 0..4 {
+                let og = clamp_range_safe(weights.og_arr[j], -MAX_OUT_GAIN, MAX_OUT_GAIN);
+                let inv_og = rcp_pos_f32(og.abs());
+                let signed_inv = if og < 0.0 { -inv_og } else { inv_og };
+                b[j] = frame.o_arr[j] * signed_inv;
+            }
+        }
+
+        let mut adj_inner = [0.0_f32; 4];
+        let mut adj_glu_term = [0.0_f32; 4];
+        for j in 0..4 {
+            let og_j = clamp_range_safe(weights.og_arr[j], -MAX_OUT_GAIN, MAX_OUT_GAIN);
+            let one_m_lin_j = 1.0 - clamp_range_safe(weights.lin_arr[j], 0.0, 1.0);
+            let gm_j = clamp_range_safe(weights.glu_arr[j], -MAX_GLU_MIX, MAX_GLU_MIX);
+            adj_inner[j] = frame.dle_arr[j] * og_j * one_m_lin_j;
+            adj_glu_term[j] = adj_inner[j] * gm_j;
+        }
+
+        let mut dl_gse = [0.0_f32; 4];
+        let mut sum_dg_dpbus = 0.0_f32;
+        for j in 0..4 {
+            let j_prev = (j + 3) & 3;
+            let glu_cross = if weights.glu_zero {
+                0.0
+            } else {
+                adj_glu_term[j_prev] * b[j_prev] * b[j]
+            };
+            let dl_gse_j =
+                (frame.dlo_arr[j] * frame.o_arr[j] + frame.dle_arr[j] * frame.e_arr[j] + glu_cross)
+                    * rcp_pos_f32(g_se[j]);
+            dl_gse[j] = dl_gse_j;
+            if (bt_open_mask & (1_u32 << j)) != 0 {
+                let d_j = clamp_nonneg_safe(weights.d_arr[j], MAX_NONNEG_MOD_SCALE);
+                sum_dg_dpbus += dl_gse_j * (-g_se[j] * g_se[j] * d_j);
+            }
+        }
+
+        Self {
+            g_se,
+            p_bus,
+            bt_open_mask,
+            w_open_mask,
+            d_open_mask,
+            w_arr: weights.w_arr,
+            b,
+            adj_inner,
+            adj_glu_term,
+            dl_gse,
+            sum_dg_dpbus,
+        }
+    }
+
+    #[inline]
+    pub(super) fn lane_out(&self, inp: &LaneSeGluInputs<'_>) -> ChannelStage3Out {
+        let c = inp.c;
+        let lp = inp.lp;
+        let ve_clean = flush_zero(inp.ve_c);
+        let va_c = clamp_nonneg_safe(ve_clean.abs(), SE_BUS_ABS_MAX);
+        let grad_se_w_sq = if (self.w_open_mask & (1_u32 << c)) != 0 {
+            self.sum_dg_dpbus * va_c
+        } else {
+            0.0
+        };
+        let grad_se_d_bus =
+            if (self.d_open_mask & (1_u32 << c)) != 0 && (self.bt_open_mask & (1_u32 << c)) != 0 {
+                self.dl_gse[c] * (-self.g_se[c] * self.g_se[c] * self.p_bus)
+            } else {
+                0.0
+            };
+        let v_abs_open = is_finite_f32(ve_clean) && ve_clean.abs() < SE_BUS_ABS_MAX;
+        let sign_v = if ve_clean > 0.0 {
+            1.0
+        } else if ve_clean < 0.0 {
+            -1.0
+        } else {
+            0.0
+        };
+        let w_sq_c = clamp_nonneg_safe(self.w_arr[c], MAX_NONNEG_MOD_SCALE);
+        let adj_veff_se = if v_abs_open {
+            self.sum_dg_dpbus * w_sq_c * sign_v
+        } else {
+            0.0
+        };
+
+        let c_next = (c + 1) & 3;
+        let c_prev = (c + 3) & 3;
+        let b_c = self.g_se[c] * inp.a_odd_wf_c;
+        let adj_b_c = if inp.glu_zero {
+            0.0
+        } else {
+            self.adj_glu_term[c] * self.b[c_next] + self.adj_glu_term[c_prev] * self.b[c_prev]
+        };
+        let adj_o_pre_c = inp.dlo_c * lp.out_gain * self.g_se[c];
+        let adj_odd_wf = adj_o_pre_c * (1.0 - lp.lin_mix) + adj_b_c * self.g_se[c];
+        let adj_even = self.adj_inner[c] * self.g_se[c];
+        let adj_g_pre_tone_lin = adj_o_pre_c * lp.lin_mix;
+
+        let gp_tone = inp.g_pre_c * inp.tone_c;
+        let o_pre_c = (1.0 - lp.lin_mix) * inp.a_odd_wf_c + lp.lin_mix * gp_tone;
+        let inner_c = self.g_se[c] * inp.a_even_c
+            + if inp.glu_zero {
+                0.0
+            } else {
+                lp.glu_mix * (b_c * self.b[c_next])
+            };
+
+        let grad_out_gain = if lp.out_open {
+            inp.dlo_c * self.g_se[c] * o_pre_c + inp.dle_c * (1.0 - lp.lin_mix) * inner_c
+        } else {
+            0.0
+        };
+        let grad_lin_mix = if lp.lin_open {
+            adj_o_pre_c * (gp_tone - inp.a_odd_wf_c) - inp.dle_c * lp.out_gain * inner_c
+        } else {
+            0.0
+        };
+        let grad_glu_mix = if lp.glu_open {
+            self.adj_inner[c] * (b_c * self.b[c_next])
+        } else {
+            0.0
+        };
+
+        ChannelStage3Out {
+            adj_odd_wf,
+            adj_even,
+            adj_g_pre_tone_lin,
+            adj_veff_se,
+            grad_se_w_sq,
+            grad_se_d_bus,
+            grad_lin_mix,
+            grad_glu_mix,
+            grad_out_gain,
+        }
+    }
+}
+
 #[inline]
 fn eval_channel_se_glu_out_pullback(
-    ve_4: [f32; 4],
-    o_arr: [f32; 4],
-    e_arr: [f32; 4],
-    dlo_arr: [f32; 4],
-    dle_arr: [f32; 4],
-    b_staged_arr: [f32; 4],
-    params: &CoreQuadV4ParamsStereo4<GpuVec4>,
-    lp: &QuadLaneParams,
-    c: usize,
-    a_odd_wf_c: f32,
-    a_even_c: f32,
-    g_pre_c: f32,
-    tone_c: f32,
-    glu_zero: bool,
-    stage_b: bool,
+    frame: &QuadSeGluFrame,
+    weights: &QuadSeGluWeights,
+    b_staged_arr: Option<[f32; 4]>,
+    lane_inp: &LaneSeGluInputs<'_>,
 ) -> ChannelStage3Out {
-    let w_arr = params.se_w_sq.to_array();
-    let d_arr = params.se_d_bus.to_array();
-    let (g_se, p_bus, bt_open_mask, w_open_mask, d_open_mask) =
-        eval_se_bus_gains_4(ve_4, w_arr, d_arr);
-
-    let lin_arr = params.lin_mix.to_array();
-    let glu_arr = params.glu_mix.to_array();
-    let og_arr = params.out_gain.to_array();
-
-    let mut b = [0.0_f32; 4];
-    if stage_b {
-        b = b_staged_arr;
-    } else {
-        for j in 0..4 {
-            let og = clamp_range_safe(og_arr[j], -MAX_OUT_GAIN, MAX_OUT_GAIN);
-            let inv_og = rcp_pos_f32(og.abs());
-            let signed_inv = if og < 0.0 { -inv_og } else { inv_og };
-            b[j] = o_arr[j] * signed_inv;
-        }
+    let mut pre = QuadChannelSeGluPre::compute(frame, weights);
+    if let Some(b_arr) = b_staged_arr {
+        pre.b = b_arr;
     }
-
-    let mut adj_inner = [0.0_f32; 4];
-    let mut adj_glu_term = [0.0_f32; 4];
-    for j in 0..4 {
-        let og_j = clamp_range_safe(og_arr[j], -MAX_OUT_GAIN, MAX_OUT_GAIN);
-        let one_m_lin_j = 1.0 - clamp_range_safe(lin_arr[j], 0.0, 1.0);
-        let gm_j = clamp_range_safe(glu_arr[j], -MAX_GLU_MIX, MAX_GLU_MIX);
-        adj_inner[j] = dle_arr[j] * og_j * one_m_lin_j;
-        adj_glu_term[j] = adj_inner[j] * gm_j;
-    }
-
-    let mut dl_gse_c = 0.0_f32;
-    let mut sum_dg_dpbus = 0.0_f32;
-    for j in 0..4 {
-        let j_prev = (j + 3) & 3;
-        let glu_cross = if glu_zero {
-            0.0
-        } else {
-            adj_glu_term[j_prev] * b[j_prev] * b[j]
-        };
-        let dl_gse_j =
-            (dlo_arr[j] * o_arr[j] + dle_arr[j] * e_arr[j] + glu_cross) * rcp_pos_f32(g_se[j]);
-        if j == c {
-            dl_gse_c = dl_gse_j;
-        }
-        if (bt_open_mask & (1_u32 << j)) != 0 {
-            let d_j = clamp_nonneg_safe(d_arr[j], MAX_NONNEG_MOD_SCALE);
-            sum_dg_dpbus += dl_gse_j * (-g_se[j] * g_se[j] * d_j);
-        }
-    }
-
-    let ve_clean = flush_zero(ve_4[c]);
-    let va_c = clamp_nonneg_safe(ve_clean.abs(), SE_BUS_ABS_MAX);
-    let grad_se_w_sq = if (w_open_mask & (1_u32 << c)) != 0 {
-        sum_dg_dpbus * va_c
-    } else {
-        0.0
-    };
-    let grad_se_d_bus = if (d_open_mask & (1_u32 << c)) != 0 && (bt_open_mask & (1_u32 << c)) != 0 {
-        dl_gse_c * (-g_se[c] * g_se[c] * p_bus)
-    } else {
-        0.0
-    };
-    let v_abs_open = is_finite_f32(ve_clean) && ve_clean.abs() < SE_BUS_ABS_MAX;
-    let sign_v = if ve_clean > 0.0 {
-        1.0
-    } else if ve_clean < 0.0 {
-        -1.0
-    } else {
-        0.0
-    };
-    let w_sq_c = clamp_nonneg_safe(w_arr[c], MAX_NONNEG_MOD_SCALE);
-    let adj_veff_se = if v_abs_open {
-        sum_dg_dpbus * w_sq_c * sign_v
-    } else {
-        0.0
-    };
-
-    let c_next = (c + 1) & 3;
-    let c_prev = (c + 3) & 3;
-    let b_c = g_se[c] * a_odd_wf_c;
-    let adj_b_c = if glu_zero {
-        0.0
-    } else {
-        adj_glu_term[c] * b[c_next] + adj_glu_term[c_prev] * b[c_prev]
-    };
-    let adj_o_pre_c = dlo_arr[c] * lp.out_gain * g_se[c];
-    let adj_odd_wf = adj_o_pre_c * (1.0 - lp.lin_mix) + adj_b_c * g_se[c];
-    let adj_even = adj_inner[c] * g_se[c];
-    let adj_g_pre_tone_lin = adj_o_pre_c * lp.lin_mix;
-
-    let gp_tone = g_pre_c * tone_c;
-    let o_pre_c = (1.0 - lp.lin_mix) * a_odd_wf_c + lp.lin_mix * gp_tone;
-    let inner_c = g_se[c] * a_even_c
-        + if glu_zero {
-            0.0
-        } else {
-            lp.glu_mix * (b_c * b[c_next])
-        };
-
-    let grad_out_gain = if lp.out_open {
-        dlo_arr[c] * g_se[c] * o_pre_c + dle_arr[c] * (1.0 - lp.lin_mix) * inner_c
-    } else {
-        0.0
-    };
-    let grad_lin_mix = if lp.lin_open {
-        adj_o_pre_c * (gp_tone - a_odd_wf_c) - dle_arr[c] * lp.out_gain * inner_c
-    } else {
-        0.0
-    };
-    let grad_glu_mix = if lp.glu_open {
-        adj_inner[c] * (b_c * b[c_next])
-    } else {
-        0.0
-    };
-
-    ChannelStage3Out {
-        adj_odd_wf,
-        adj_even,
-        adj_g_pre_tone_lin,
-        adj_veff_se,
-        grad_se_w_sq,
-        grad_se_d_bus,
-        grad_lin_mix,
-        grad_glu_mix,
-        grad_out_gain,
-    }
+    pre.lane_out(lane_inp)
 }
 
 #[inline(always)]
-fn eval_g_pre_grads_and_dv(
+pub(super) fn eval_g_pre_grads_and_dv(
     gp: &GPreTerms,
     lp: &QuadLaneParams,
     adj_g_pre: f32,
@@ -369,20 +441,19 @@ pub(super) struct SeAndNonlinPullback {
 
 /// Evaluates Stage-3 pullback across one frame, returning `adj_r_prev` (pre-carry) and parameter
 /// gradients. Caller sums `adj_r_curr + carry_adj_r_next` and applies `r_curr_open` mask!
-#[allow(clippy::too_many_arguments)]
 pub(super) fn eval_se_and_adaa_frame_pullback(
     ctx: &ReverseStepContext<'_>,
-    params: &CoreQuadV4ParamsStereo4<GpuVec4>,
-    lp: &QuadLaneParams,
     fwd: &LaneForwardFrame,
     b_staged: Option<([f32; 4], [f32; 4])>,
     frame: usize,
     adj_r_next: (f32, f32),
 ) -> SeAndNonlinPullback {
     let c = ctx.c;
-    let glu_zero = is_glu_zero(params);
-    let stage_b = b_staged.is_some();
-    let (b_staged_l, b_staged_r) = b_staged.unwrap_or(([0.0; 4], [0.0; 4]));
+    let params = ctx.params;
+    let lp = ctx.lp;
+    let weights = QuadSeGluWeights::from_params(params);
+    let b_staged_l = b_staged.map(|b| b.0);
+    let b_staged_r = b_staged.map(|b| b.1);
     let one_minus_wf = 1.0 - lp.wf_mix;
 
     let (odd_l, even_l) = eval_alg_adaa1_scalar_pair(fwd.r_prev_l, fwd.r_curr_l);
@@ -407,39 +478,55 @@ pub(super) fn eval_se_and_adaa_frame_pullback(
     let e_l = ctx.feature_outputs[feat_base + 4];
     let e_r = ctx.feature_outputs[feat_base + 5];
 
+    let frame_l = QuadSeGluFrame {
+        ve_4: ve_l,
+        o_arr: o_l,
+        e_arr: e_l,
+        dlo_arr: dl_o_l,
+        dle_arr: dl_e_l,
+        a_odd_wf_4: None,
+    };
+    let frame_r = QuadSeGluFrame {
+        ve_4: ve_r,
+        o_arr: o_r,
+        e_arr: e_r,
+        dlo_arr: dl_o_r,
+        dle_arr: dl_e_r,
+        a_odd_wf_4: None,
+    };
     let st3_l = eval_channel_se_glu_out_pullback(
-        ve_l,
-        o_l,
-        e_l,
-        dl_o_l,
-        dl_e_l,
+        &frame_l,
+        &weights,
         b_staged_l,
-        params,
-        lp,
-        c,
-        a_odd_wf_l,
-        even_l,
-        fwd.g_pre_l.g_pre,
-        fwd.tone_l,
-        glu_zero,
-        stage_b,
+        &LaneSeGluInputs {
+            c,
+            ve_c: ve_l[c],
+            dlo_c: dl_o_l[c],
+            dle_c: dl_e_l[c],
+            lp,
+            a_odd_wf_c: a_odd_wf_l,
+            a_even_c: even_l,
+            g_pre_c: fwd.g_pre_l.g_pre,
+            tone_c: fwd.tone_l,
+            glu_zero: weights.glu_zero,
+        },
     );
     let st3_r = eval_channel_se_glu_out_pullback(
-        ve_r,
-        o_r,
-        e_r,
-        dl_o_r,
-        dl_e_r,
+        &frame_r,
+        &weights,
         b_staged_r,
-        params,
-        lp,
-        c,
-        a_odd_wf_r,
-        even_r,
-        fwd.g_pre_r.g_pre,
-        fwd.tone_r,
-        glu_zero,
-        stage_b,
+        &LaneSeGluInputs {
+            c,
+            ve_c: ve_r[c],
+            dlo_c: dl_o_r[c],
+            dle_c: dl_e_r[c],
+            lp,
+            a_odd_wf_c: a_odd_wf_r,
+            a_even_c: even_r,
+            g_pre_c: fwd.g_pre_r.g_pre,
+            tone_c: fwd.tone_r,
+            glu_zero: weights.glu_zero,
+        },
     );
 
     let dl = eval_alg_adaa1_backward_f32(fwd.r_prev_l, fwd.r_curr_l);
@@ -500,7 +587,7 @@ pub(super) fn eval_se_and_adaa_frame_pullback(
         0.0
     };
 
-    let _ = canonicalize_zero_f32_bits;
+    let _ = (canonicalize_zero_f32_bits, CORE_INPUT_VEC4_STRIDE);
     SeAndNonlinPullback {
         adj_r_prev_l,
         adj_r_prev_r,
@@ -520,40 +607,6 @@ pub(super) fn eval_se_and_adaa_frame_pullback(
         grad_glu_mix: st3_l.grad_glu_mix + st3_r.grad_glu_mix,
         grad_out_gain: st3_l.grad_out_gain + st3_r.grad_out_gain,
     }
-}
-
-/// Computes `b_all_{l,r}[frame] = g_se * a_odd_wf` for one tile when `needs_b_staging` is true.
-pub(crate) fn stage_b_all_for_tile(
-    params: &CoreQuadV4ParamsStereo4<GpuVec4>,
-    lane_frames: &[Vec<LaneForwardFrame>; 4],
-    feature_outputs: &[Vec<[f32; 4]>],
-    tiny_eps: f32,
-) -> Vec<([f32; 4], [f32; 4])> {
-    let len = lane_frames[0].len();
-    let mut out = vec![([0.0_f32; 4], [0.0_f32; 4]); len];
-    let w_arr = params.se_w_sq.to_array();
-    let d_arr = params.se_d_bus.to_array();
-    let wf_arr = params.wavefolder_mix.to_array();
-    for local_t in 0..len {
-        let ve_l = feature_outputs[local_t][0];
-        let ve_r = feature_outputs[local_t][1];
-        let (g_se_l, _, _, _, _) = eval_se_bus_gains_4(ve_l, w_arr, d_arr);
-        let (g_se_r, _, _, _, _) = eval_se_bus_gains_4(ve_r, w_arr, d_arr);
-        for c in 0..4 {
-            let fwd = &lane_frames[c][local_t];
-            let wf_c = clamp_range_safe(wf_arr[c], 0.0, 1.0);
-            let (odd_l, _) = eval_alg_adaa1_scalar_pair(fwd.r_prev_l, fwd.r_curr_l);
-            let (odd_r, _) = eval_alg_adaa1_scalar_pair(fwd.r_prev_r, fwd.r_curr_r);
-            let wf_l = eval_c2_wf_odd_with_derivs(fwd.r_prev_l, fwd.r_curr_l, tiny_eps).wf_odd;
-            let wf_r = eval_c2_wf_odd_with_derivs(fwd.r_prev_r, fwd.r_curr_r, tiny_eps).wf_odd;
-            let a_l = (1.0 - wf_c) * odd_l + wf_c * wf_l;
-            let a_r = (1.0 - wf_c) * odd_r + wf_c * wf_r;
-            out[local_t].0[c] = g_se_l[c] * a_l;
-            out[local_t].1[c] = g_se_r[c] * a_r;
-        }
-    }
-    let _ = CORE_INPUT_VEC4_STRIDE;
-    out
 }
 
 #[cfg(test)]

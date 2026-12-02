@@ -301,16 +301,11 @@ pub(crate) fn assemble_causal_loop_adjoint(
                     .collect()
             });
             let staged = if needs_b_staging(q_params) {
-                let tile_feats: Vec<Vec<[f32; 4]>> = (0..valid_len)
-                    .map(|local_t| {
-                        let fb = (q * n_core + tile_base + local_t) * FEATURE_VEC4_STRIDE;
-                        vec![buf.feature_outputs[fb], buf.feature_outputs[fb + 1]]
-                    })
-                    .collect();
+                let tile_fb = (q * n_core + tile_base) * FEATURE_VEC4_STRIDE;
                 Some(stage_b_all_for_tile(
                     q_params,
                     &lane_frames,
-                    &tile_feats,
+                    &buf.feature_outputs[tile_fb..],
                     TINY_CROSSING_EPS,
                 ))
             } else {

@@ -1,7 +1,7 @@
 //! `O(log2 N)` reverse-time inclusive suffix adjoint scan for smooth non-saturating SONA v4.0
 //! Selective-Duhem `ParaLRU` (`ref[dsp.op-n.core.matryoshka-blocks]`).
 
-use crate::simd::{GpuVec4, KernelVec4, MAX_DUHEM_FLUX_ABS, scrub_and_flush_f32_bits};
+use crate::simd::{MAX_DUHEM_FLUX_ABS, scalar_rcp_ge1_nr2_f32, scrub_and_flush_f32_bits};
 
 use super::super::ONE_THIRD_F32;
 use super::super::adjoint::{compose_paralru_adjoint_scan, parallel_suffix_scan};
@@ -48,7 +48,7 @@ fn eval_duhem_v4_step_terms(
     let inv_denom = if duhem_mod <= 0.0 {
         1.0
     } else {
-        GpuVec4::splat(1.0 + duhem_mod).rcp_ge1_nr2().to_array()[0]
+        scalar_rcp_ge1_nr2_f32(1.0 + duhem_mod)
     };
     let rho = (1.0 - params.alpha_atk * inv_denom).clamp(0.0, 1.0);
     let d_rho_d_mod = params.alpha_atk * inv_denom * inv_denom;

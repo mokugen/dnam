@@ -129,8 +129,8 @@ mod tests {
     use crate::proj::schema::{AuditReport, StemProvenance, StemRegistryEntry};
     use crate::proj::vault::initialize_backbone_dnam_bin_if_needed;
     use dnam_engine::schema::{ControlSchemaDef, ControlUiHints};
+    use dnam_train::PANAMA_TARGET_DIM;
     use dnam_vm::bin::{ControlClampDescriptorWire, DnamBinBuildInput, encode_dnam_bin};
-    use dnam_vm::control::STAGE_TARGET_SLOTS;
 
     fn mk_range_wire(min: f32, max: f32, def: f32) -> ControlClampDescriptorWire {
         let mut d = ControlClampDescriptor::empty();
@@ -216,21 +216,21 @@ mod tests {
         })
         .unwrap();
 
-        let mut t_d = [0.0_f64; STAGE_TARGET_SLOTS];
+        let mut t_d = [0.0_f64; PANAMA_TARGET_DIM];
         t_d[0] = 0.8;
-        let mut t_t = [0.0_f64; STAGE_TARGET_SLOTS];
+        let mut t_t = [0.0_f64; PANAMA_TARGET_DIM];
         t_t[1] = 0.6;
-        let mut t_m = [0.0_f64; STAGE_TARGET_SLOTS];
+        let mut t_m = [0.0_f64; PANAMA_TARGET_DIM];
         t_m[0] = 0.9;
         t_m[1] = 0.7;
-        let mk_row = |id: &str, ctrls: Vec<f64>, tgt: [f64; STAGE_TARGET_SLOTS]| PanamaSampleRow {
+        let mk_row = |id: &str, ctrls: Vec<f64>, tgt: [f64; PANAMA_TARGET_DIM]| PanamaSampleRow {
             stem_id: id.into(),
             window_idx: 0,
             control_values: ctrls,
             stage_targets: tgt,
         };
         let rows = vec![
-            mk_row("s0", vec![0.0, 0.0], [0.0; STAGE_TARGET_SLOTS]),
+            mk_row("s0", vec![0.0, 0.0], [0.0; PANAMA_TARGET_DIM]),
             mk_row("s1", vec![10.0, 0.0], t_d),
             mk_row("s2", vec![0.0, 10.0], t_t),
             mk_row("s3", vec![5.0, 5.0], t_m),
@@ -239,6 +239,10 @@ mod tests {
         let out = append_panama_prescriptions(&mut manifest, &dbin, &rows)
             .unwrap()
             .unwrap();
+        assert!(
+            !out.prototype_seeds.is_empty(),
+            "expected non-empty prototype_seeds from 54-D PANAMA"
+        );
         let _ = append_panama_prescriptions(&mut manifest, &dbin, &rows).unwrap();
         let presc = &manifest.audit_report.as_ref().unwrap().prescriptions;
         assert!(presc.iter().any(|l| l == "[CLAMP-RANGE] 'x'"));

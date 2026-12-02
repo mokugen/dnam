@@ -15,8 +15,13 @@ pub use quads::{
 };
 pub use stage_latent::SonaStageLatentModsF64;
 
-use dnam_kernels::SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL;
+use dnam_kernels::{SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL, fp16_to_f32};
+use dnam_vm::control::bus::load::wire_gra::decode_gra_weights;
+use dnam_vm::control::{GraBaseWeights, GraTierProfile, GraUltraWeights, control_stride_for_rate};
 
+use super::pass2_opt::op_t_quad::{
+    CbLfoBindingCandidate, OpTCbLfoContext, match_op_t_lfo_lanes_to_control_bus,
+};
 use crate::control::clamp::{Phase1ClampOutput, StageStabilityConstraint};
 use crate::control::cp1::Cp1WireBundle;
 use crate::error::TrainError;
@@ -263,6 +268,166 @@ impl SonaModelF64 {
     pub fn clamp_all_stability_bounds(&mut self, crossbar_coupled: bool) {
         clamp_model_stability_bounds(self, crossbar_coupled);
     }
+
+    /// Extracts `ControlBus` Quad-LFO frequencies (`Hz`), Chebyshev-2 skews, and `3 kHz` control
+    /// stride for bound `Op-T` lane evaluation (`lfo_lane_src[k] in 1..=4`).
+    #[must_use]
+    pub fn extract_cb_lfo_context(&self) -> OpTCbLfoContext {
+        let Some(ref cb) = self.control_bus else {
+            return OpTCbLfoContext::default();
+        };
+        let mut gra_base = GraBaseWeights::zeros(GraTierProfile::Lite);
+        let mut gra_ultra = GraUltraWeights::zeros(GraTierProfile::Ultra);
+        let mut has_ultra = false;
+        let _ = decode_gra_weights(
+            &cb.arena0_cb,
+            Some(&cb.arena3_cb),
+            &cb.cp1_overflow,
+            &mut gra_base,
+            &mut gra_ultra,
+            &mut has_ultra,
+        );
+        let quad_active = gra_base.active && gra_base.dyn_gate.quad_lfo_active;
+        let rad_to_hz = 48_000.0_f64 / (core::f64::consts::TAU * 16.0);
+        let mut trains = [
+            cb.arena0_cb.lfo_dphi_train[0].get(),
+            cb.arena0_cb.lfo_dphi_train[1].get(),
+            0.0_f32,
+            0.0_f32,
+        ];
+        let mut skews = [
+            fp16_to_f32(cb.arena0_cb.lfo_skew_fp16[0].get()),
+            fp16_to_f32(cb.arena0_cb.lfo_skew_fp16[1].get()),
+            0.0_f32,
+            0.0_f32,
+        ];
+        let active_mask = if quad_active {
+            trains[2] = gra_base.dyn_gate.lfo_dphi_train_ext[0];
+            trains[3] = gra_base.dyn_gate.lfo_dphi_train_ext[1];
+            skews[2] = gra_base.dyn_gate.lfo_skew_ext[0];
+            skews[3] = gra_base.dyn_gate.lfo_skew_ext[1];
+            gra_base.dyn_gate.lfo_active_mask
+        } else {
+            0x03
+        };
+        let mut lfo_base_hz = [0.0_f64; 4];
+        let mut lfo_skew = [0.0_f64; 4];
+        for j in 0..4 {
+            if (active_mask & (1 << j)) != 0 && trains[j].is_finite() && trains[j] > 0.0 {
+                lfo_base_hz[j] = (f64::from(trains[j]) * rad_to_hz).clamp(0.0, 16.0);
+            }
+            if skews[j].is_finite() {
+                lfo_skew[j] = f64::from(skews[j]).clamp(-1.0, 1.0);
+            }
+        }
+        let has_controls = self
+            .control_audit
+            .as_ref()
+            .is_some_and(|a| !a.wire_descriptors.is_empty());
+        let any_lfo = lfo_base_hz.iter().any(|&f| f > 0.0);
+        let sr_f32 = if self.sample_rate_hz.is_finite() && self.sample_rate_hz > 0.0 {
+            self.sample_rate_hz as f32
+        } else {
+            48_000.0
+        };
+        let ctrl_stride_frames = if quad_active || gra_base.active || has_controls || any_lfo {
+            control_stride_for_rate(sr_f32) as usize
+        } else {
+            0
+        };
+        OpTCbLfoContext {
+            lfo_base_hz,
+            lfo_skew,
+            ctrl_stride_frames,
+        }
+    }
+
+    /// Extracts `ControlBus` LFO candidates (`0..4`) with eligibility flags indicating whether
+    /// each LFO drives SVF/AM/`g_edge` modulation rows or undergoes speed-switch inertia.
+    #[must_use]
+    pub fn extract_cb_lfo_binding_candidates(&self) -> [CbLfoBindingCandidate; 4] {
+        let ctx = self.extract_cb_lfo_context();
+        let Some(ref cb) = self.control_bus else {
+            return [CbLfoBindingCandidate::default(); 4];
+        };
+        let mut gra_base = GraBaseWeights::zeros(GraTierProfile::Lite);
+        let mut gra_ultra = GraUltraWeights::zeros(GraTierProfile::Ultra);
+        let mut has_ultra = false;
+        let _ = decode_gra_weights(
+            &cb.arena0_cb,
+            Some(&cb.arena3_cb),
+            &cb.cp1_overflow,
+            &mut gra_base,
+            &mut gra_ultra,
+            &mut has_ultra,
+        );
+        let mut out = [CbLfoBindingCandidate::default(); 4];
+        for j in 0..4 {
+            out[j].freq_hz = ctx.lfo_base_hz[j];
+            if ctx.lfo_base_hz[j] <= 0.0 {
+                continue;
+            }
+            let mut eligible = false;
+            if gra_base.active {
+                let dg = &gra_base.dyn_gate;
+                if dg.log_inertia_active
+                    && (dg.lfo_alpha_up_3k[j] < 1.0 - 1.0e-6
+                        || dg.lfo_alpha_dn_3k[j] < 1.0 - 1.0e-6)
+                {
+                    eligible = true;
+                }
+                let svf_am_gedge_rows = (0..=1).chain(31..=32).chain(33..41).chain(45..51);
+                for row in svf_am_gedge_rows {
+                    if j < 2 {
+                        let c0 = 2 * j;
+                        if dg.dyn_to_out[row][c0].abs() > 1.0e-7
+                            || dg.dyn_to_out[row][c0 + 1].abs() > 1.0e-7
+                        {
+                            eligible = true;
+                            break;
+                        }
+                    } else if dg.quad_lfo_active {
+                        let c0 = 2 * (j - 2);
+                        if dg.dyn_to_out_lfo_ext[row][c0].abs() > 1.0e-7
+                            || dg.dyn_to_out_lfo_ext[row][c0 + 1].abs() > 1.0e-7
+                        {
+                            eligible = true;
+                            break;
+                        }
+                    }
+                }
+            } else if j < 2 {
+                let c0 = 8 + 2 * j;
+                for &row in &[0_usize, 1] {
+                    if cb.arena0_cb.w_ctrl[row][c0].get().abs() > 1.0e-7
+                        || cb.arena0_cb.w_ctrl[row][c0 + 1].get().abs() > 1.0e-7
+                    {
+                        eligible = true;
+                        break;
+                    }
+                }
+            }
+            out[j].eligible_for_op_t_binding = eligible;
+        }
+        out
+    }
+
+    /// Automatically matches unbound `Op-T` LFO lanes (`lfo_lane_src_packed == 0`) against
+    /// eligible `ControlBus` LFOs within `0.08 Hz` (`OP_T_CB_LFO_MATCH_TOL_HZ`).
+    pub fn bind_op_t_lfo_lanes_to_control_bus(&mut self) -> [u16; NUM_TRANSPORT_QUADS_ULTRA] {
+        let candidates = self.extract_cb_lfo_binding_candidates();
+        let mut packed_out = [0_u16; NUM_TRANSPORT_QUADS_ULTRA];
+        for (q, tq) in self.transport_quads.iter_mut().enumerate() {
+            if tq.lfo_lane_src_packed == 0 {
+                packed_out[q] = match_op_t_lfo_lanes_to_control_bus(tq, &candidates);
+            } else {
+                tq.lfo_lane_src_packed =
+                    TransportQuadF64::sanitize_lfo_lane_src_packed(tq.lfo_lane_src_packed);
+                packed_out[q] = tq.lfo_lane_src_packed;
+            }
+        }
+        packed_out
+    }
 }
 
 /// Borrowed stereo training input/target slice bundle (`in_l, in_r, target_l, target_r`).
@@ -342,5 +507,71 @@ mod tests {
         assert_eq!(model.core_quads[0].svf_k_nl[0], f64::from(MAX_SVF_K_NL));
         assert_eq!(model.core_quads[1].svf_k_nl, [0.0; 4]);
         assert_eq!(model.tank_dry_mix, 1.0);
+    }
+
+    #[test]
+    fn test_auto_bind_op_t_lfo_lanes_to_control_bus_and_wire_canon() {
+        use crate::control::gra::model::{GraParams, GraTierProfile};
+        use crate::control::gra::wire::pack_gra_into_wire;
+        use crate::solver::pass5_emit::{
+            Pass5EmitConfig, decode_dnam_bin_to_model, encode_model_to_dnam_bin,
+        };
+        use dnam_kernels::f32_to_fp16;
+        use dnam_vm::bin::{Arena0ControlBusWire, Arena3ControlBusWire};
+        use zerocopy::FromZeros;
+        use zerocopy::byteorder::little_endian::{F32, U16};
+
+        let mut gra = GraParams::zeros(GraTierProfile::Lite, 4);
+        gra.dyn_gate.quad_lfo_active = true;
+        gra.dyn_gate.log_inertia_active = true;
+        gra.dyn_gate.lfo_active_mask = 0x0F;
+        gra.dyn_gate.lfo_alpha_up_3k = [0.5, 1.0, 0.25, 1.0];
+        gra.dyn_gate.lfo_alpha_dn_3k = [0.5, 1.0, 0.25, 1.0];
+        let hz_to_dphi = |hz: f64| -> f64 { hz * core::f64::consts::TAU * 16.0 / 48_000.0 };
+        gra.dyn_gate.lfo_dphi_train_ext = [hz_to_dphi(3.2), hz_to_dphi(7.5)];
+        gra.dyn_gate.lfo_skew_ext = [0.4, -0.35];
+        // LFO 0 modulates SVF (row 0); LFO 2 has inertia (< 1.0); LFO 1 & 3 are ineligible.
+        gra.dyn_gate.dyn_to_out[0][0] = 0.25;
+
+        let mut a0_cb = Arena0ControlBusWire::new_zeroed();
+        a0_cb.lfo_dphi_train = [
+            F32::new(hz_to_dphi(1.4) as f32),
+            F32::new(hz_to_dphi(5.0) as f32),
+        ];
+        a0_cb.lfo_skew_fp16 = [U16::new(f32_to_fp16(0.25)), U16::new(f32_to_fp16(0.0))];
+        let mut a3_cb = Arena3ControlBusWire::new_zeroed();
+        let mut overflow = Vec::new();
+        pack_gra_into_wire(Some(&gra), None, &mut a0_cb, &mut a3_cb, &mut overflow).unwrap();
+
+        let mut model = SonaModelF64::new(48_000.0);
+        model.control_bus = Some(crate::control::cp1::Cp1WireBundle {
+            arena0_cb: a0_cb,
+            arena3_cb: a3_cb,
+            tsyn: Vec::new(),
+            cp1_overflow: overflow,
+            contributor_count: 0,
+            distinct_controls: 0,
+        });
+        // Lane 0: 1.44 Hz (within 0.08 Hz of LFO 0 = 1.4 Hz, eligible) -> bind 1
+        // Lane 1: 5.0 Hz (matches LFO 1, NOT eligible) -> stay local 0
+        // Lane 2: 3.16 Hz (within 0.08 Hz of LFO 2 = 3.2 Hz, eligible via inertia) -> bind 3
+        // Lane 3: 7.5 Hz (matches LFO 3, NOT eligible) -> stay local 0
+        model.transport_quads[0].lfo_rate_hz = 7.5;
+        model.transport_quads[0].lfo_rate_ratio = [1.44 / 7.5, 5.0 / 7.5, 3.16 / 7.5, 1.0];
+        model.transport_quads[0].lfo_depths = [2.0; 4];
+
+        let packed = model.bind_op_t_lfo_lanes_to_control_bus();
+        // Nibbles: lane 0 = 1, lane 1 = 0, lane 2 = 3, lane 3 = 0 => 0x0301
+        assert_eq!(packed[0], 0x0301);
+        assert_eq!(model.transport_quads[0].lfo_rate_ratio[0], 1.0);
+        assert_eq!(model.transport_quads[0].lfo_rate_ratio[2], 1.0);
+
+        let bin = encode_model_to_dnam_bin(&model, Pass5EmitConfig::default()).unwrap();
+        let decoded = decode_dnam_bin_to_model(&bin).unwrap();
+        assert_eq!(decoded.transport_quads[0].lfo_lane_src_packed, 0x0301);
+        // Local lanes canonicalized: max(5.0, 7.5) = 7.5 Hz, ratio[1] = 5.0 / 7.5, ratio[3] = 1.0.
+        assert!((decoded.transport_quads[0].lfo_rate_hz - 7.5).abs() < 1.0e-5);
+        assert!((decoded.transport_quads[0].lfo_rate_ratio[1] - (5.0 / 7.5)).abs() < 1.0e-3);
+        assert!((decoded.transport_quads[0].lfo_rate_ratio[3] - 1.0).abs() < 1.0e-3);
     }
 }

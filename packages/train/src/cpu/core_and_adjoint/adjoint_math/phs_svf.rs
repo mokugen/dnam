@@ -4,9 +4,9 @@
 
 use dnam_kernels::{
     GpuVec4, KernelVec4, MIN_TPT_G, PhsPredCorrPassBCoeffs, PhsPredCorrStepContext, SVF_PHS_E_MAX,
-    TptAdjointElem, TptSvfCoeffs4, apply_tpt_adjoint, eval_phs_pred_corr_pass_b_coeffs,
-    eval_phs_pred_corr_step_adjoint, phs_pred_corr_pass_a_adjoint_elem,
-    phs_pred_corr_pass_b_adjoint_elem, step_tpt_svf_vec4,
+    TptAdjointElem, TptSvfCoeffs4, apply_tpt_adjoint, canonicalize_zero_f32_bits,
+    eval_phs_pred_corr_pass_b_coeffs, eval_phs_pred_corr_step_adjoint,
+    phs_pred_corr_pass_a_adjoint_elem, phs_pred_corr_pass_b_adjoint_elem, scalar_rcp_ge1_nr2_f32,
 };
 
 use super::duhem::DuhemTonePullback;
@@ -14,16 +14,20 @@ use super::{LaneForwardFrame, QuadLaneParams, ReverseCarry, TileGradAccum};
 use crate::gpu::abi::quad_param_slots;
 
 /// Computes `(a1_lin, a2_lin, a3_lin)` for Block `0` Predictor-Corrector Pass A strictly from
-/// `(SVF_G, SVF_K)` via `TptSvfCoeffs4::from_gk`, matching `dnam_kernels` (`0-ULP`).
+/// `(SVF_G, SVF_K)` via scalar `scalar_rcp_ge1_nr2_f32` (`0-ULP` parity with `TptSvfCoeffs4::from_gk`).
 #[inline(always)]
 pub(super) fn phs_pass_a_lin_coeffs(lp: &QuadLaneParams) -> (f32, f32, f32) {
     let g_safe = lp.svf_g.max(MIN_TPT_G);
     let k_safe = lp.k.max(0.0);
-    let c = TptSvfCoeffs4::from_gk(GpuVec4::splat(g_safe), GpuVec4::splat(k_safe));
-    (c.a1.to_array()[0], c.a2.to_array()[0], c.a3.to_array()[0])
+    let denom = 1.0 + g_safe * (g_safe + k_safe);
+    let a1 = scalar_rcp_ge1_nr2_f32(denom);
+    let a2 = g_safe * a1;
+    let a3 = g_safe * a2;
+    (a1, a2, a3)
 }
 
-/// Evaluates scalar linear `TPT-SVF` step via `dnam_kernels::step_tpt_svf_vec4`, returning `(lp, bp)`.
+/// Evaluates scalar linear `TPT-SVF` step (`0-ULP` parity with `dnam_kernels::step_tpt_svf_vec4`),
+/// returning `(lp, bp)`.
 #[inline(always)]
 pub(super) fn eval_tpt_svf_lp_bp_scalar(
     u: f32,
@@ -31,10 +35,14 @@ pub(super) fn eval_tpt_svf_lp_bp_scalar(
     s2_prev: f32,
     svf: &TptSvfCoeffs4<GpuVec4>,
 ) -> (f32, f32) {
-    let mut s1 = GpuVec4::splat(s1_prev);
-    let mut s2 = GpuVec4::splat(s2_prev);
-    let out = step_tpt_svf_vec4(GpuVec4::splat(u), &mut s1, &mut s2, svf);
-    (out.lp.to_array()[0], out.bp.to_array()[0])
+    let a1 = svf.a1.to_array()[0];
+    let a2 = svf.a2.to_array()[0];
+    let a3 = svf.a3.to_array()[0];
+    let v3 = u - s2_prev;
+    let v1 = a1 * s1_prev + a2 * v3;
+    let v2 = s2_prev + a2 * s1_prev + a3 * v3;
+    let _ = canonicalize_zero_f32_bits;
+    (v2, v1)
 }
 
 #[inline(always)]

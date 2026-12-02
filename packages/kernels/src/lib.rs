@@ -90,8 +90,10 @@ pub use simd::{
     eval_unified_log_knee_vca_vec4, exp2_clamped5_f32, exp2_clamped16_f32, f32_to_fp16,
     f32_to_fp16_u32, fast_log2_f32, fast_log2_vec4, flush_subnormal_f32_bits, fp16_to_f32,
     fp16_u32_to_f32, is_matryoshka_monotonic, os2x_midpoint_f32x4, os2x_midpoint_vec4,
-    pack_fp16x2_u32, pack_wf_mix_and_rect_sign_fp16, scrub_and_flush_f32_bits, unpack_fp16x2_u32,
-    unpack_wf_mix_and_rect_sign_fp16, verify_tier_spec,
+    pack_fp16x2_u32, pack_wf_mix_and_rect_sign_fp16, scalar_rcp_ge1_nr2_f32,
+    scalar_rcp_ge1_nr3_f32, scalar_rcp_pos_nr2_f32, scalar_rsqrt_pos_nr3_f32,
+    scrub_and_flush_f32_bits, unpack_fp16x2_u32, unpack_wf_mix_and_rect_sign_fp16,
+    verify_tier_spec,
 };
 pub use sona_core::{
     AlgAdaa1BackwardOut, AlgAdaa1EndpointStereo8, CORE_OS_LIVE_LATENCY_1X,

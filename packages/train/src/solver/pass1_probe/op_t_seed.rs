@@ -12,11 +12,14 @@ use super::super::pass2_opt::op_t_quad::{
     eval_op_t_bank_stereo_and_adjoint, eval_op_t_quad_stereo_and_adjoint,
 };
 use super::telemetry_init::Pass1PhysicsHint;
-use peaks::{GCC_WIN_CAP, GccPeakStats, detect_gcc_phat_cepstrum_peaks};
+use peaks::{
+    GCC_LS_EVAL_CAP, GCC_MAX_FFT_LEN, GccPeakStats, detect_gcc_phat_cepstrum_peaks,
+    scaled_gcc_max_lag,
+};
 
 const OPT_MAX_QUADS: usize = 4;
 const _: () = assert!(OPT_MAX_QUADS == 4);
-const _: () = assert!(GCC_WIN_CAP.is_power_of_two());
+const _: () = assert!(GCC_MAX_FFT_LEN.is_power_of_two() && GCC_LS_EVAL_CAP.is_power_of_two());
 
 /// Seeded `Op-T` diagnostics + updated target with confirmed comb contribution removed.
 pub(super) struct OpTSeedOutcome {
@@ -137,6 +140,7 @@ pub(super) fn seed_soft_op_t_quads(
     }
 
     let max_lag = ((n.saturating_sub(start)) / 2).min(4_096);
+    let gcc_max_lag = scaled_gcc_max_lag(n.saturating_sub(start), sample_rate_hz);
     let res_fir_l_e: f64 = res_fir_l[start..n].iter().map(|v| v * v).sum();
     let res_fir_r_e: f64 = res_fir_r[start..n].iter().map(|v| v * v).sum();
 
@@ -235,7 +239,7 @@ pub(super) fn seed_soft_op_t_quads(
         excess_mod_cv,
         env_corr,
         hf_ratio,
-    } = detect_gcc_phat_cepstrum_peaks(input_l, input_r, res_fir_l, res_fir_r, start, max_lag);
+    } = detect_gcc_phat_cepstrum_peaks(input_l, input_r, res_fir_l, res_fir_r, start, gcc_max_lag);
     let res_frac = (res_fir_tot_e / tgt_tot_e).clamp(0.0, 1.0);
     let pos_hint = |opt: Option<f64>| opt.filter(|&v| v.is_finite() && v > 0.0);
     let has_hint = hint
@@ -243,6 +247,12 @@ pub(super) fn seed_soft_op_t_quads(
             pos_hint(h.delay_ms)
                 .or_else(|| pos_hint(h.rt60_s))
                 .or_else(|| pos_hint(h.modulation_rate_hz))
+                .or_else(|| {
+                    h.lfo_freqs_hz
+                        .iter()
+                        .copied()
+                        .find(|&f| f.is_finite() && f > 0.0)
+                })
         })
         .is_some();
     let has_echo_prominence = top_lag >= 32
@@ -288,14 +298,25 @@ pub(super) fn seed_soft_op_t_quads(
     let hint_delay_samp = hint
         .and_then(|h| h.delay_ms)
         .filter(|&d| d.is_finite() && d > 0.0)
-        .map(|d| (d * 1.0e-3 * sample_rate_hz).clamp(MIN_DELAY_CROSSBAR_SAMP, 48_000.0));
+        .map(|d| (d * 1.0e-3 * sample_rate_hz).clamp(MIN_DELAY_CROSSBAR_SAMP, 240_000.0));
     let hint_rt60 = hint
         .and_then(|h| h.rt60_s)
         .filter(|&t| t.is_finite() && t > 0.0);
+    let hint_lfo_freqs = hint.map_or([0.0; 4], |h| {
+        h.lfo_freqs_hz.map(|f| {
+            if f.is_finite() && f > 0.0 {
+                f.clamp(0.0, 16.0)
+            } else {
+                0.0
+            }
+        })
+    });
+    let hint_lfo_max = hint_lfo_freqs.iter().copied().fold(0.0_f64, f64::max);
     let hint_mod = hint
         .and_then(|h| h.modulation_rate_hz)
         .filter(|&r| r.is_finite() && r > 0.0)
-        .map(|r| r.clamp(0.0, 16.0));
+        .map(|r| r.clamp(0.0, 16.0))
+        .or_else(|| (hint_lfo_max > 0.0).then_some(hint_lfo_max));
 
     let default_delays = [
         37.0_f64, 53.0, 79.0, 107.0, 151.0, 211.0, 293.0, 389.0, 521.0, 709.0, 953.0, 1_297.0,
@@ -321,7 +342,7 @@ pub(super) fn seed_soft_op_t_quads(
             break;
         }
         let d_clamped = def_d
-            .min(max_lag.max(64) as f64)
+            .min(gcc_max_lag.max(64) as f64)
             .max(MIN_DELAY_CROSSBAR_SAMP);
         if delays[..d_idx]
             .iter()
@@ -373,6 +394,13 @@ pub(super) fn seed_soft_op_t_quads(
         tq.scat_psi = sign * 0.20;
         tq.lfo_phase_off_q16 = [0, 16_384, 32_768, 49_152];
         tq.lfo_rate_hz = lfo_rate;
+        if hint_lfo_max > 0.0 && lfo_rate > 1.0e-9 {
+            for (lane, &f_k) in hint_lfo_freqs.iter().enumerate() {
+                if f_k > 0.0 {
+                    tq.lfo_rate_ratio[lane] = (f_k / lfo_rate).clamp(0.0, 16.0);
+                }
+            }
+        }
         tq.lfo_depths = [
             lfo_depth,
             1.15 * lfo_depth,
@@ -390,7 +418,12 @@ pub(super) fn seed_soft_op_t_quads(
         tq.ext_f32 = d4.iter().any(|&d| d > 120.0);
     }
 
-    let win_eval = n.min(start + GCC_WIN_CAP);
+    let eval_cap = if top_lag > GCC_LS_EVAL_CAP / 2 {
+        GCC_MAX_FFT_LEN
+    } else {
+        GCC_LS_EVAL_CAP
+    };
+    let win_eval = n.min(start + eval_cap);
     let (op_l, op_r, _) = eval_op_t_bank_stereo_and_adjoint(
         &input_l[..win_eval],
         &input_r[..win_eval],

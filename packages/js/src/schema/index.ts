@@ -17,6 +17,21 @@ export {
   wireToCamelObject,
 } from "./case-codec.js";
 export {
+  type FidelityAdvisoryCallout,
+  type FidelityAdvisoryReport,
+  type FidelityAdvisorySeverity,
+  fidelityAdvisorySeverities,
+  type TierArtifactsFidelity,
+  type TierDynamicsFidelity,
+  type TierFidelityProfile,
+  type TierModulationAmFidelity,
+  type TierPitchMotionFidelity,
+  type TierRepeatabilityFidelity,
+  type TierStereoFidelity,
+  type TierToneFidelity,
+  type TierWaveshapeFidelity,
+} from "./fidelity.js";
+export {
   decodeHeader,
   encodeHeader,
   headerToJcs,

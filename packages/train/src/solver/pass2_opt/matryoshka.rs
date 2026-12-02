@@ -12,7 +12,11 @@ use crate::runner::TrainRunner;
 
 use super::super::model::{SonaModelF64, StereoTrainingPairs};
 use super::eval::core_adj::active_tiles_for_quads;
-use super::eval::{Pass2AdjInput, assemble_pass2_gradients, eval_model_pass2_audio};
+#[cfg(test)]
+use super::eval::eval_model_pass2_audio;
+use super::eval::{
+    Pass2AdjInput, assemble_pass2_gradients, eval_model_pass2_audio_with_checkpoints,
+};
 use super::theta::{TIER_FIR_TAPS, TIER_KAUTZ, TIER_QUADS, ThetaLayout};
 use super::varpro_sync::materialize_tier_view;
 
@@ -167,12 +171,13 @@ pub(super) fn eval_joint_matryoshka_and_grad(
         let view = materialize_tier_view(model, ti);
         let q_t = TIER_QUADS[ti];
         let k_t = view.active_kautz_pairs.min(TIER_KAUTZ[ti]);
-        let buf = eval_model_pass2_audio(
+        let buf = eval_model_pass2_audio_with_checkpoints(
             ctx.runner,
             &view,
             &ctx.pairs.in_l[..n],
             &ctx.pairs.in_r[..n],
             q_t,
+            need_grad,
         )?;
         let bd = if need_grad {
             gl.fill(0.0);

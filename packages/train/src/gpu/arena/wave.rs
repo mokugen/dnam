@@ -22,8 +22,17 @@ use super::{
     finish_readbacks,
 };
 use crate::error::TrainError;
-use crate::planner::WAVE_STREAMING_MAX_FRAMES;
+use crate::planner::{MAX_WEBGPU_BINDING_BYTES, WAVE_STREAMING_MAX_FRAMES};
 use crate::runner::types::{WaveCoreCascadeInput, WaveCoreCascadeOutput};
+
+/// Maximum frames per chunk for forward-only (`!write_checkpoints`) wave cascades (`512` tiles =
+/// `131,072` frames; `10`-quad `feature_outputs` = `120 MiB <= 128 MiB`), cutting `wgpu` staging
+/// roundtrips from `~8` down to `1` on full-coreset solves.
+const WAVE_STREAMING_FORWARD_NO_CKPT_MAX_FRAMES: usize = WAVE_STREAMING_MAX_FRAMES;
+const _: () = assert!(
+    (10 * WAVE_STREAMING_FORWARD_NO_CKPT_MAX_FRAMES * FEATURE_VEC4_STRIDE * 16) as u64
+        <= MAX_WEBGPU_BINDING_BYTES
+);
 
 #[derive(Clone, Copy)]
 struct StemFrameSpan {
@@ -108,7 +117,10 @@ pub(super) fn cascade_chunk_fits(
         (&st.tile_checkpoints, ckpt_bytes),
         (&st.feature_outputs, feat_bytes),
         (&st.dummy_tiny, 16),
-        (&st.readbacks[0], in_bytes),
+        (
+            &st.readbacks[0],
+            if spec.write_checkpoints { in_bytes } else { 0 },
+        ),
         (&st.readbacks[1], feat_bytes),
         (&st.tile_descriptors, 0),
         (&st.readbacks[2], 0),
@@ -129,8 +141,8 @@ pub(super) fn cascade_chunk_fits(
     max_single <= limits.cap_bytes && total <= limits.budget_bytes
 }
 
-fn choose_stream_frames<F: Fn(usize) -> bool>(max_req: usize, fits: F) -> usize {
-    let mut frames = WAVE_STREAMING_MAX_FRAMES.min(max_req);
+fn choose_stream_frames<F: Fn(usize) -> bool>(max_cap: usize, max_req: usize, fits: F) -> usize {
+    let mut frames = max_cap.min(max_req);
     frames = frames.div_ceil(TILE_FRAMES) * TILE_FRAMES;
     while frames > TILE_FRAMES && !fits(frames) {
         frames = (frames / 2 / TILE_FRAMES).max(1) * TILE_FRAMES;
@@ -199,7 +211,12 @@ pub(super) fn run_wave_core_cascade(
     let dev = ctx.device();
     let queue = ctx.queue();
     let mut st_guard = arena.lock_state();
-    let resident = num_frames <= WAVE_STREAMING_MAX_FRAMES
+    let stream_cap = if input.write_checkpoints {
+        WAVE_STREAMING_MAX_FRAMES
+    } else {
+        WAVE_STREAMING_FORWARD_NO_CKPT_MAX_FRAMES
+    };
+    let resident = num_frames <= stream_cap
         && cascade_chunk_fits(
             &st_guard,
             CascadeChunkSpec {
@@ -216,7 +233,7 @@ pub(super) fn run_wave_core_cascade(
     let (stem_group, block_frames) = if resident {
         (num_stems, num_frames)
     } else {
-        let bf = choose_stream_frames(num_frames, |f| {
+        let bf = choose_stream_frames(stream_cap, num_frames, |f| {
             let cf = f.min(num_frames);
             let multi = num_frames > cf;
             cascade_chunk_fits(
@@ -236,7 +253,12 @@ pub(super) fn run_wave_core_cascade(
         (1, bf)
     };
 
-    let mut out_in = vec![[0.0_f32; 4]; total_q * num_frames * CORE_INPUT_VEC4_STRIDE];
+    let need_in_rb = input.write_checkpoints;
+    let mut out_in = if need_in_rb {
+        vec![[0.0_f32; 4]; total_q * num_frames * CORE_INPUT_VEC4_STRIDE]
+    } else {
+        Vec::new()
+    };
     let mut out_feat = vec![[0.0_f32; 4]; total_q * num_frames * FEATURE_VEC4_STRIDE];
     let mut out_ckpt = if input.write_checkpoints {
         vec![[0.0_f32; 4]; total_q * num_tiles * TILE_CKPT_VEC4_STRIDE]
@@ -406,15 +428,19 @@ pub(super) fn run_wave_core_cascade(
                     cap_bytes: cap,
                     budget_bytes: budget,
                 };
-                let rb_in = encode_readback_copy(
-                    dev,
-                    &mut encoder,
-                    &b_in,
-                    &mut st.readbacks[0],
-                    in_bytes,
-                    limits,
-                    &mut st.allocated_bytes,
-                )?;
+                let mut rbs = Vec::with_capacity(3);
+                if need_in_rb {
+                    let rb_in = encode_readback_copy(
+                        dev,
+                        &mut encoder,
+                        &b_in,
+                        &mut st.readbacks[0],
+                        in_bytes,
+                        limits,
+                        &mut st.allocated_bytes,
+                    )?;
+                    rbs.push(rb_in);
+                }
                 let rb_feat = encode_readback_copy(
                     dev,
                     &mut encoder,
@@ -424,7 +450,7 @@ pub(super) fn run_wave_core_cascade(
                     limits,
                     &mut st.allocated_bytes,
                 )?;
-                let mut rbs = vec![rb_in, rb_feat];
+                rbs.push(rb_feat);
                 if need_ckpt_rb {
                     let rb_ckpt = encode_readback_copy(
                         dev,
@@ -441,9 +467,14 @@ pub(super) fn run_wave_core_cascade(
             };
 
             let read = finish_readbacks(ctx, encoder, staging, &st_guard)?;
-            let chunk_in = read_vec4_vec(&read[0])?;
-            let chunk_feat = read_vec4_vec(&read[1])?;
-            store_stem_frame_chunk(&mut out_in, &chunk_in, span_in, local_frames);
+            let mut rb_idx = 0_usize;
+            if need_in_rb {
+                let chunk_in = read_vec4_vec(&read[rb_idx])?;
+                rb_idx += 1;
+                store_stem_frame_chunk(&mut out_in, &chunk_in, span_in, local_frames);
+            }
+            let chunk_feat = read_vec4_vec(&read[rb_idx])?;
+            rb_idx += 1;
             store_stem_frame_chunk(
                 &mut out_feat,
                 &chunk_feat,
@@ -455,7 +486,7 @@ pub(super) fn run_wave_core_cascade(
             );
 
             if need_ckpt_rb {
-                let chunk_ckpts = read_vec4_vec(&read[2])?;
+                let chunk_ckpts = read_vec4_vec(&read[rb_idx])?;
                 let local_tile_off = usize::from(has_prev);
                 let tile_base = frame_start / TILE_FRAMES;
                 let q_off = stem_start * num_quads;

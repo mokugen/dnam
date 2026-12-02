@@ -10,10 +10,12 @@ import {
   PROGRESS_WIRE_WORDS,
   parseTrainerProgressBytes,
   parseTrainerProgressWords,
+  readTierPhaseLockDb,
   readTrainerProgressShared,
   type TrainerProgressFrame,
   type TrainerProgressSource,
   useTrainerProgress,
+  WORD_FLAGS,
   WORD_MAGIC,
   WORD_SEQ,
 } from "./trainer-progress.js";
@@ -203,5 +205,79 @@ describe("256 B DNPR trainer progress reader & seqlock", () => {
     await render(<DynamicProgressHarness nextBytes={nextBytes} sab={sab} shared={shared} />);
     await expect.element(page.getByTestId("hook-seq")).toHaveTextContent("4");
     await expect.element(page.getByTestId("hook-permille")).toHaveTextContent("880");
+  });
+
+  it("handles edge encodings, fallback getters, non-finite inputs, and null/direct hook sources", async () => {
+    const base = makeSampleFrame({
+      activeTier: null,
+      targetWaveI8: [],
+      modelWaveI8: [],
+      ltasErrorQ20: [],
+      progressPermille: 1200,
+    });
+    const encoded = encodeTrainerProgressBytes(base);
+    const decoded = parseTrainerProgressBytes(encoded);
+    expect(decoded?.activeTier).toBeNull();
+    expect(decoded?.progressPermille).toBe(1000);
+    expect(decoded?.targetWaveI8.length).toBe(64);
+    expect(decoded?.modelWaveI8.length).toBe(64);
+    expect(decoded?.ltasErrorQ20.length).toBe(32);
+    expect(readTierPhaseLockDb(base)).toEqual(base.tierBesrDb);
+
+    // Unknown status/phase/tier codes in flags word safely fall back.
+    const words = new Uint32Array(PROGRESS_WIRE_WORDS);
+    words[WORD_MAGIC] = PROGRESS_MAGIC_DNPR;
+    words[WORD_FLAGS] = 0xfe | (0xfe << 8) | (0x0f << 16);
+    const fallbackFrame = parseTrainerProgressWords(words);
+    expect(fallbackFrame?.status).toBe("idle");
+    expect(fallbackFrame?.phase).toBe("idle");
+    expect(fallbackFrame?.activeTier).toBeNull();
+    expect(parseTrainerProgressWords(new Uint32Array(4))).toBeNull();
+
+    expect(
+      computeToneMatchPercent(
+        makeSampleFrame({
+          activeTier: "ultra",
+          tierBesrDb: [-20, -24, Number.NaN, Number.NaN],
+          bestLoss: 0.01,
+        }),
+      ),
+    ).toBeGreaterThan(93);
+    expect(
+      computeToneMatchPercent(
+        makeSampleFrame({
+          activeTier: null,
+          tierBesrDb: [Number.NaN, Number.NaN, Number.NaN, Number.NaN],
+          bestLoss: -1,
+        }),
+      ),
+    ).toBeNull();
+
+    const uint32Shared = new Uint32Array(encoded.buffer.slice(0));
+    const screen = await render(
+      <div>
+        <div data-testid="null-src">
+          <ProgressHookProbe source={null} />
+        </div>
+        <div data-testid="direct-src">
+          <ProgressHookProbe source={makeSampleFrame({ seq: 14, progressPermille: 500 })} />
+        </div>
+        <div data-testid="fn-null">
+          <ProgressHookProbe source={() => null} />
+        </div>
+        <div data-testid="fn-bytes">
+          <ProgressHookProbe source={() => encoded} />
+        </div>
+        <div data-testid="u32-src">
+          <ProgressHookProbe source={uint32Shared} />
+        </div>
+      </div>,
+    );
+
+    await expect.element(screen.getByTestId("null-src")).toHaveTextContent("none0");
+    await expect.element(screen.getByTestId("direct-src")).toHaveTextContent("14500");
+    await expect.element(screen.getByTestId("fn-null")).toHaveTextContent("none0");
+    await expect.element(screen.getByTestId("fn-bytes")).toHaveTextContent("421000");
+    await expect.element(screen.getByTestId("u32-src")).toHaveTextContent("421000");
   });
 });

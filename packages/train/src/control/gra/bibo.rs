@@ -130,14 +130,62 @@ fn blockwise_cauchy_schwarz_norm(row: &[f64], d: usize) -> f64 {
     sum
 }
 
-/// Certifies `GRA` global BIBO stability across all `3^P` control-space corners in `O(P + M)` time
-/// using blockwise Cauchy–Schwarz bounds on `h_1` (`||h_{1,b}||_2 <= R_trust`) + `1 + d_r >= 0.25`
-/// (`rho_r <= 4.0`) + `1.5-Entmax` convex hull (`V_0 == 0.0`) + bilinear dynamic bounds.
+/// Computes the `12`-channel dynamic basis worst-case magnitude envelope `m_max[0..12]`
+/// (`[q2_0..q2_3(4), q2_4..q2_7(4), q3_pade_0..q3_pade_3(4)]`).
 #[must_use]
-pub fn audit_gra_bibo_hull(
+pub fn gra_dyn_12ch_max_bounds(
+    params: &GraParams,
+    max_q2_01: [f64; 4],
+    max_q2_23: [f64; 4],
+    max_q3: [f64; 4],
+) -> [f64; 12] {
+    let (d, _, _, _) = params.profile.dims();
+    let (r_trust, _) = params.sanitized_scalars();
+    let mut m_max = [0.0_f64; 12];
+    for i in 0..4 {
+        let q2_gain_bnd = params.dyn_gate.w_lfo_base[i].abs()
+            + blockwise_cauchy_schwarz_norm(&params.dyn_gate.w_knob_lfo[i], d) * r_trust;
+        let q2_lim = if max_q2_01[i].is_finite() {
+            max_q2_01[i].abs()
+        } else {
+            0.0
+        };
+        m_max[i] = q2_gain_bnd * q2_lim;
+
+        if params.dyn_gate.quad_lfo_active {
+            let q2_ext_gain_bnd = params.dyn_gate.w_lfo_base_ext[i].abs()
+                + blockwise_cauchy_schwarz_norm(&params.dyn_gate.w_knob_lfo_ext[i], d) * r_trust;
+            let q2_ext_lim = if max_q2_23[i].is_finite() {
+                max_q2_23[i].abs()
+            } else {
+                0.0
+            };
+            m_max[4 + i] = q2_ext_gain_bnd * q2_ext_lim;
+        }
+
+        let q3_gain_bnd = params.dyn_gate.w_env_base[i].abs()
+            + blockwise_cauchy_schwarz_norm(&params.dyn_gate.w_knob_env[i], d) * r_trust;
+        let q3_lim = if max_q3[i].is_finite() {
+            max_q3[i].abs()
+        } else {
+            0.0
+        };
+        let d_env = params.dyn_gate.env_pade_den[i].max(0.0);
+        let q3_pade_bnd = q3_lim / (1.0 + d_env * q3_lim);
+        m_max[8 + i] = q3_gain_bnd * q3_pade_bnd;
+    }
+    m_max
+}
+
+/// Certifies `GRA` global BIBO stability across all `3^P` control-space corners in `O(P + M)` time
+/// over the full `12`-channel dynamic basis (`8` LFO quadrature channels across `4` oscillators +
+/// `4` Padé-gated envelopes) and all `67` delta outputs (`ref[dsp.ctrl.gra.bibo-convex-hull]`).
+#[must_use]
+pub fn audit_gra_bibo_hull_12ch(
     params: &GraParams,
     stage_bounds: &StageTargetBounds,
-    max_q2: [f64; 4],
+    max_q2_01: [f64; 4],
+    max_q2_23: [f64; 4],
     max_q3: [f64; 4],
 ) -> GraBiboReport {
     let (d, _, m, _) = params.profile.dims();
@@ -150,28 +198,8 @@ pub fn audit_gra_bibo_hull(
         *dst = rho_max * bnorm * r_trust;
     }
 
-    let mut dyn_bound = [0.0_f64; 8];
-    for i in 0..4 {
-        let q2_gain_bnd = params.dyn_gate.w_lfo_base[i].abs()
-            + blockwise_cauchy_schwarz_norm(&params.dyn_gate.w_knob_lfo[i], d) * r_trust;
-        let q2_lim = if max_q2[i].is_finite() {
-            max_q2[i].abs()
-        } else {
-            0.0
-        };
-        dyn_bound[i] = q2_gain_bnd * q2_lim;
-
-        let q3_gain_bnd = params.dyn_gate.w_env_base[i].abs()
-            + blockwise_cauchy_schwarz_norm(&params.dyn_gate.w_knob_env[i], d) * r_trust;
-        let q3_lim = if max_q3[i].is_finite() {
-            max_q3[i].abs()
-        } else {
-            0.0
-        };
-        let d_env = params.dyn_gate.env_pade_den[i].max(0.0);
-        let q3_pade_bnd = q3_lim / (1.0 + d_env * q3_lim);
-        dyn_bound[4 + i] = q3_gain_bnd * q3_pade_bnd;
-    }
+    let m_max = gra_dyn_12ch_max_bounds(params, max_q2_01, max_q2_23, max_q3);
+    let quad_ext = params.dyn_gate.quad_lfo_active;
 
     let mut attn_min = [0.0_f64; GRA_OUT_DELTA_DIM];
     let mut attn_max = [0.0_f64; GRA_OUT_DELTA_DIM];
@@ -205,8 +233,12 @@ pub fn audit_gra_bibo_hull(
             rat_dir_bnd += params.w_rat_direct[r][k].abs() * y_rat_bound[k];
         }
         let mut dyn_out_bnd = 0.0_f64;
-        for j in 0..8 {
-            dyn_out_bnd += params.dyn_gate.dyn_to_out[r][j].abs() * dyn_bound[j];
+        for j in 0..4 {
+            dyn_out_bnd += params.dyn_gate.dyn_to_out[r][j].abs() * m_max[j];
+            dyn_out_bnd += params.dyn_gate.dyn_to_out[r][4 + j].abs() * m_max[8 + j];
+            if quad_ext {
+                dyn_out_bnd += params.dyn_gate.dyn_to_out_lfo_ext[r][j].abs() * m_max[4 + j];
+            }
         }
         let t_lo = lo - rat_dir_bnd - dyn_out_bnd;
         let t_hi = hi + rat_dir_bnd + dyn_out_bnd;
@@ -242,6 +274,19 @@ pub fn audit_gra_bibo_hull(
         total_max,
         violating_slots,
     }
+}
+
+/// Certifies `GRA` global BIBO stability across all `3^P` control-space corners in `O(P + M)` time
+/// using blockwise Cauchy–Schwarz bounds on `h_1` (`||h_{1,b}||_2 <= R_trust`) + `1 + d_r >= 0.25`
+/// (`rho_r <= 4.0`) + `1.5-Entmax` convex hull (`V_0 == 0.0`) + bilinear dynamic bounds.
+#[must_use]
+pub fn audit_gra_bibo_hull(
+    params: &GraParams,
+    stage_bounds: &StageTargetBounds,
+    max_q2: [f64; 4],
+    max_q3: [f64; 4],
+) -> GraBiboReport {
+    audit_gra_bibo_hull_12ch(params, stage_bounds, max_q2, [0.0; 4], max_q3)
 }
 
 #[cfg(test)]

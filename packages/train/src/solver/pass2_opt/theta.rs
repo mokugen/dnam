@@ -331,8 +331,8 @@ mod tests {
 
     #[test]
     fn test_for_tier_exact_dimensions_masks_sentinels_and_discrete_invariance() {
-        let expected_base = [708_usize, 1_314, 2_072, 2_922];
-        let expected_ext = [733_usize, 1_359, 2_145, 3_019];
+        let expected_base = [712_usize, 1_322, 2_084, 2_938];
+        let expected_ext = [737_usize, 1_367, 2_157, 3_035];
         // Base f32 counts per tier (`[3,3,2,2]` Ultra block distribution):
         // Block0: {1,2,2,3}*4*3 = 12/24/24/36; Blocks1..3: {3,4,6,7}*4*3 = 36/48/72/84 -> core f32: 48/72/96/120
         // Tiles: {5,13,24,37}*16 = 80/208/384/592; Sensory: 12; Crossbar: 4; OpNPre: 3;
@@ -434,16 +434,16 @@ mod tests {
     #[test]
     fn test_theta_arena_partition_masks_scales_and_safe_lower_tier_grad_write() {
         let base_counts = [
-            [708_usize, 0, 0, 0, 0],
-            [708, 606, 0, 0, 0],
-            [708, 606, 758, 0, 0],
-            [708, 606, 758, 850, 0],
+            [712_usize, 0, 0, 0, 0],
+            [712, 610, 0, 0, 0],
+            [712, 610, 762, 0, 0],
+            [712, 610, 762, 854, 0],
         ];
         let ext_counts = [
-            [733_usize, 0, 0, 0, 0],
-            [733, 626, 0, 0, 0],
-            [733, 626, 786, 0, 0],
-            [733, 626, 786, 874, 0],
+            [737_usize, 0, 0, 0, 0],
+            [737, 630, 0, 0, 0],
+            [737, 630, 790, 0, 0],
+            [737, 630, 790, 878, 0],
         ];
         for ti in 0..4 {
             for (include_ext, expected) in [(false, base_counts[ti]), (true, ext_counts[ti])] {

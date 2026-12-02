@@ -22,7 +22,10 @@ pub use clamp::{
     MAX_GAIN_6DB_LIN, MAX_GAIN_IDEMPOTENT, Phase1ClampOutput, Phase3AuditInput, Phase3AuditReport,
     StageStabilityConstraint, ZERO_DC_CORNER_FRAMES, ZERO_DC_CORNER_MAX_ABS, audit_phase1_controls,
     audit_phase3_dynamic_and_head_gain, check_corner_dynamic_stability,
-    compute_dynamic_excursion_bounds_32, eval_static_control_bus_targets,
+    check_corner_dynamic_stability_67, compute_dynamic_excursion_bounds_32,
+    compute_dynamic_excursion_bounds_32_for_tier, compute_dynamic_excursion_bounds_67,
+    compute_dynamic_excursion_bounds_67_for_tier, compute_gra_weights_excursion_bounds_67,
+    eval_static_control_bus_targets, eval_static_control_bus_targets_67,
     evaluate_readout_spectral_magnitudes, verify_extreme_corners_zero_dc_256,
 };
 pub use cp1::{
@@ -33,9 +36,10 @@ pub use cp1::{
 pub use panama::{
     PANAMA_COND_BOUND_TOL, PANAMA_DELTA_TOL, PANAMA_ENSEMBLE_SIZE, PANAMA_EXCLUSION_DINF,
     PANAMA_FULL_GRID_MAX_PVAR, PANAMA_GAMMA_LEV, PANAMA_LAMBDA_CP1, PANAMA_LAMBDA_MULTS,
-    PANAMA_MAX_RECOMMENDATIONS, PANAMA_MIN_SIGMA2, PANAMA_TOP_TRIPLES_COUNT, PanamaControlDesc,
-    PanamaControlKind, PanamaCornerScore, PanamaInput, PanamaOutput, PanamaSampleRow,
-    compute_stems_key_sha256, recommend_panama_corners,
+    PANAMA_MAX_PROTOTYPE_SEEDS, PANAMA_MAX_RECOMMENDATIONS, PANAMA_MIN_SIGMA2, PANAMA_TARGET_DIM,
+    PANAMA_TOP_TRIPLES_COUNT, PanamaControlDesc, PanamaControlKind, PanamaCornerScore, PanamaInput,
+    PanamaOutput, PanamaPrototypeSeed, PanamaSampleRow, compute_stems_key_sha256,
+    recommend_panama_corners,
 };
 pub use stability::{
     CORNER_BARRIER_FLOOR, MAX_RO_POLE_48K_F32, MAX_RO_POLE_48K_F64, MIN_DELAY_CROSSBAR_SAMP,

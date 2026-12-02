@@ -248,7 +248,7 @@ pub(crate) fn build_feedforward_quad_template(
             && lag.is_finite()
             && lag >= MIN_DELAY_CROSSBAR_SAMP
         {
-            tq.delay_samples[lane] = lag.clamp(MIN_DELAY_CROSSBAR_SAMP, 48_000.0);
+            tq.delay_samples[lane] = lag.clamp(MIN_DELAY_CROSSBAR_SAMP, 240_000.0);
             tq.input_gains[lane] = 1.0;
             active[lane] = true;
         }
@@ -258,7 +258,7 @@ pub(crate) fn build_feedforward_quad_template(
             && lag.is_finite()
             && lag >= MIN_DELAY_CROSSBAR_SAMP
         {
-            tq.delay_samples[lane] = lag.clamp(MIN_DELAY_CROSSBAR_SAMP, 48_000.0);
+            tq.delay_samples[lane] = lag.clamp(MIN_DELAY_CROSSBAR_SAMP, 240_000.0);
             tq.input_gains[lane] = 1.0;
             active[lane] = true;
         }
@@ -365,7 +365,7 @@ fn eval_single_lane_unit_wet(
         ..TransportQuadF64::default()
     };
     let lane = usize::from(is_right_lane);
-    tq.delay_samples[lane] = delay.clamp(MIN_DELAY_CROSSBAR_SAMP, 48_000.0);
+    tq.delay_samples[lane] = delay.clamp(MIN_DELAY_CROSSBAR_SAMP, 240_000.0);
     tq.input_gains[lane] = 1.0;
     if is_right_lane {
         tq.wet_tap_r[lane] = 1.0;

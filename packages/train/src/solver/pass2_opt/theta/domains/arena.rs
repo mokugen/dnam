@@ -134,6 +134,7 @@ impl ParamKind {
             | Self::OpTRDc(q)
             | Self::OpTDampPole(q)
             | Self::OpTLfoRate(q)
+            | Self::OpTLfoRateRatio(q, _)
             | Self::OpTRampRate(q)
             | Self::OpTLfoDepth(q, _)
             | Self::OpTInputGain(q, _)

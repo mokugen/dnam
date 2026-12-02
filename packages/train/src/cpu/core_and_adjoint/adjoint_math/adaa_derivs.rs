@@ -4,7 +4,7 @@
 //! `ref[dsp.op-n.wavefolder.cubic-c2]`).
 
 use dnam_kernels::{
-    GpuVec4, KernelVec4, TINY_CROSSING_EPS, canonicalize_zero_f32_bits, const_f32_pow2,
+    TINY_CROSSING_EPS, canonicalize_zero_f32_bits, const_f32_pow2, scalar_rcp_pos_nr2_f32,
 };
 
 use super::is_finite_f32;
@@ -65,9 +65,9 @@ fn sat_wf_odd_point_value(x: f32) -> f32 {
 fn rcp_crossing_dist(dist: f32) -> f32 {
     if dist < TINY_CROSSING_EPS {
         let d_safe = dist.max(TINY_CROSSING_DENOM_FLOOR);
-        GpuVec4::splat(d_safe * TWO_POW_64).rcp_pos_nr2().to_array()[0] * TWO_POW_64
+        scalar_rcp_pos_nr2_f32(d_safe * TWO_POW_64) * TWO_POW_64
     } else {
-        GpuVec4::splat(dist).rcp_pos_nr2().to_array()[0]
+        scalar_rcp_pos_nr2_f32(dist)
     }
 }
 
@@ -132,7 +132,7 @@ pub(super) fn eval_c2_wf_odd_with_derivs(
 
 #[cfg(test)]
 mod tests {
-    use dnam_kernels::eval_c2_wavefolder_adaa_vec4;
+    use dnam_kernels::{GpuVec4, KernelVec4, eval_c2_wavefolder_adaa_vec4};
 
     use super::*;
 

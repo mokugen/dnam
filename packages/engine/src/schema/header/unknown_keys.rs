@@ -33,6 +33,7 @@ fn is_skipped_optional_field(parent_key: Option<&str>, key: &str, v_in: &Value) 
         | (Some("marketplace_receipt"), "buyer_tier_arena_sha256")
         | (Some("controls_schema"), "calibration" | "represented_switch_options")
         | (Some("calibration"), "lobatto_physical_anchors" | "tempo_sync_default_subdivision")
+        | (Some("lite" | "full" | "pro" | "ultra"), "fidelity_profile")
         | (Some("stems_registry"), "extracted_physics")
         | (
             Some("tensor_directory_entry" | "g_audio_uplo_u_f64" | "c_audio_tier_f64"),

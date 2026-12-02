@@ -4,6 +4,7 @@
 //! rotation, Householder mixing, loop damping, loop DC blocking, `freeze_mix` recirculation,
 //! and 5 Hz stereo wet DC blocking (`ref[dsp.op-t.reader.catmull-rom]`).
 
+pub(crate) mod fast;
 mod resolve;
 
 use core::f64::consts::TAU;
@@ -14,6 +15,9 @@ use crate::control::stability::MIN_DELAY_CROSSBAR_SAMP;
 
 use super::{
     apply_so4_even_f64, apply_so4_odd_f64, blend_catmull_rom_with_derivs, cubic_soft_sat_and_deriv,
+};
+pub(crate) use fast::{
+    OpTForwardWorkspace, OpTModSchedule, OpTOutTarget, eval_op_t_quad_forward_into,
 };
 pub(crate) use resolve::OpTResolvedParams;
 
@@ -47,7 +51,8 @@ pub(crate) struct OpTTopRead {
     pub du_dphi_tri: [f64; 4],
     pub dh_du_tri: [f64; 4],
     pub s_lfo: [f64; 4],
-    pub c_lfo: [f64; 4],
+    pub s_lfo_raw: [f64; 4],
+    pub c_lfo_raw: [f64; 4],
     pub phi_ramp: [f64; 4],
 }
 
@@ -140,12 +145,19 @@ impl OpTQuadStepState {
         let ramp_active = p.ramp_rate_hz.abs() > 1.0e-6;
 
         for k in 0..4 {
-            let (s_lfo, c_lfo) = if p.lfo_static {
-                (p.s_lfo_const[k], p.c_lfo_const[k])
+            let (s_lfo, s_lfo_raw, c_lfo_raw) = if p.lfo_lane_static[k] {
+                (p.s_lfo_const[k], p.s_lfo_raw_const[k], p.c_lfo_raw_const[k])
             } else {
-                let lfo_ph =
-                    tf * p.lfo_rate_hz / p.sr + f64::from(p.lfo_phase_off_q16[k]) / 65_536.0;
-                (TAU * lfo_ph).sin_cos()
+                let lfo_ph = (tf + p.cb_phase_lead_frames[k]) * p.lfo_lane_hz[k] / p.sr
+                    + f64::from(p.lfo_phase_off_q16[k]) / 65_536.0;
+                let (s_raw, c_raw) = (TAU * lfo_ph).sin_cos();
+                let beta = if (1..=4).contains(&p.lfo_lane_src[k]) {
+                    p.cb_lfo_skew[usize::from(p.lfo_lane_src[k] - 1)]
+                } else {
+                    0.0
+                };
+                let s_skewed = s_raw + beta * (2.0 * c_raw * s_raw);
+                (s_skewed, s_raw, c_raw)
             };
             let (phi_ramp, h_win, dh_du, du_dphi, cg_raw, mu_win, win_w) = if p.ramp_static {
                 (
@@ -220,7 +232,8 @@ impl OpTQuadStepState {
             tr.du_dphi_tri[k] = du_dphi;
             tr.dh_du_tri[k] = dh_du;
             tr.s_lfo[k] = s_lfo;
-            tr.c_lfo[k] = c_lfo;
+            tr.s_lfo_raw[k] = s_lfo_raw;
+            tr.c_lfo_raw[k] = c_lfo_raw;
             tr.phi_ramp[k] = phi_ramp;
         }
 
@@ -362,5 +375,220 @@ impl OpTQuadStepState {
     pub(crate) fn preview_wet_output(&self, top: &OpTTopRead) -> (f64, f64) {
         let (_, _, yl, yr, _, _) = self.eval_wet_raw_and_dc(top);
         (yl, yr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::control::cp1::Cp1WireBundle;
+    use crate::control::gra::model::{GraParams, GraTierProfile};
+    use crate::control::gra::wire::pack_gra_into_wire;
+    use crate::runner::TrainRunner;
+    use crate::solver::model::{SonaModelF64, snap_model_fp16};
+    use crate::solver::pass2_opt::eval::eval_model_pass2_audio;
+    use crate::solver::pass5_emit::{Pass5EmitConfig, encode_model_to_dnam_bin};
+    use dnam_kernels::f32_to_fp16;
+    use dnam_vm::bin::{Arena0ControlBusWire, Arena3ControlBusWire, DnamBinView};
+    use dnam_vm::math::DefaultMathBackend;
+    use dnam_vm::{SonaVm, Tier};
+    use zerocopy::FromZeros;
+    use zerocopy::byteorder::little_endian::{F32, U16};
+
+    #[test]
+    fn test_op_t_quad_matches_sona_vm_for_local_ratios_bipolar_g_loop_and_bound_cb_lfo() {
+        let n = 128_usize;
+        let sr = 48_000.0_f64;
+        let in_l: Vec<f64> = (0..n).map(|t| 0.40 * ((t as f64) * 0.11).sin()).collect();
+        let in_r: Vec<f64> = (0..n).map(|t| -0.35 * ((t as f64) * 0.17).cos()).collect();
+        let in_l32: Vec<f32> = in_l.iter().map(|&v| v as f32).collect();
+        let in_r32: Vec<f32> = in_r.iter().map(|&v| v as f32).collect();
+        let runner = TrainRunner::cpu();
+
+        // 0. Sanity: static delay-only Op-T parity vs SonaVm.
+        {
+            let mut m0 = SonaModelF64::new(sr);
+            m0.oversample_upper_tiers_2x = true;
+            m0.direct_s2_u_gain = [1.0, 1.0];
+            m0.tank_dry_mix = 0.0;
+            let t0 = &mut m0.transport_quads[0];
+            t0.delay_samples = [19.5, 29.25, 37.75, 43.125];
+            t0.g_loop = -0.78;
+            t0.input_gains = [0.6, -0.4, 0.35, -0.25];
+            t0.wet_tap_l = [0.7, 0.2, -0.4, 0.15];
+            t0.wet_tap_r = [-0.15, 0.65, 0.25, -0.35];
+            t0.ext_f32 = true;
+            snap_model_fp16(&mut m0);
+            let b0 = encode_model_to_dnam_bin(&m0, Pass5EmitConfig::default()).unwrap();
+            let v0 = DnamBinView::parse(&b0).unwrap();
+            let mut vm0 =
+                SonaVm::<DefaultMathBackend>::from_view_owned(&v0, Tier::Lite, sr as f32, false)
+                    .unwrap();
+            let lat0 = vm0.get_latency_samples();
+            let mut i0l = in_l32.clone();
+            i0l.resize(n + lat0, 0.0);
+            let mut i0r = in_r32.clone();
+            i0r.resize(n + lat0, 0.0);
+            let mut o0l = vec![0.0_f32; n + lat0];
+            let mut o0r = vec![0.0_f32; n + lat0];
+            vm0.process_block(&i0l, &i0r, &mut o0l, &mut o0r).unwrap();
+            let p0 = eval_model_pass2_audio(&runner, &m0, &in_l, &in_r, 4).unwrap();
+            let mut max_diff = 0.0_f64;
+            let mut max_t = 0_usize;
+            for t in 16..n {
+                let d = (f64::from(o0l[lat0 + t]) - p0.pred_l()[t]).abs();
+                if d > max_diff {
+                    max_diff = d;
+                    max_t = t;
+                }
+            }
+            assert!(
+                max_diff < 2.0e-5,
+                "static L max_diff={max_diff} at t={max_t}: vm_slice={:?} p2_slice={:?}",
+                &o0l[lat0 + max_t.saturating_sub(2)..(lat0 + max_t + 3).min(o0l.len())],
+                &p0.pred_l()[max_t.saturating_sub(2)..(max_t + 3).min(n)],
+            );
+        }
+
+        // 1. Local multi-rate LFO ratios + bipolar g_loop < 0 + negative wide ramp rate (-48 Hz).
+        let mut model_local = SonaModelF64::new(sr);
+        model_local.oversample_upper_tiers_2x = true;
+        model_local.direct_s2_u_gain = [1.0, 1.0];
+        model_local.tank_dry_mix = 0.0;
+        let tq = &mut model_local.transport_quads[0];
+        tq.delay_samples = [19.5, 29.25, 37.75, 43.125];
+        tq.ramp_spans_samples = [6.0, 4.0, 8.0, 5.0];
+        tq.g_loop = -0.78;
+        tq.damp_pole = 0.25;
+        tq.lfo_rate_hz = 4.5;
+        tq.lfo_rate_ratio = [1.0, 0.5, 0.25, 0.75];
+        tq.ramp_rate_hz = -48.0;
+        tq.lfo_depths = [2.5, 1.75, 3.0, 1.25];
+        tq.input_gains = [0.6, -0.4, 0.35, -0.25];
+        tq.wet_tap_l = [0.7, 0.2, -0.4, 0.15];
+        tq.wet_tap_r = [-0.15, 0.65, 0.25, -0.35];
+        tq.allpass_delays = [3, 5, 7, 11];
+        tq.allpass_g = [0.25, -0.20, 0.30, -0.15];
+        tq.lfo_phase_off_q16 = [0, 16_384, 32_768, 49_152];
+        tq.ramp_phase_off_q16 = [0, 32_768, 16_384, 49_152];
+        tq.window_depth = 0.5;
+        tq.scat_psi = 0.35;
+        tq.ext_f32 = true;
+        snap_model_fp16(&mut model_local);
+
+        let bin_local = encode_model_to_dnam_bin(&model_local, Pass5EmitConfig::default()).unwrap();
+        let view_local = DnamBinView::parse(&bin_local).unwrap();
+        let mut vm_local = SonaVm::<DefaultMathBackend>::from_view_owned(
+            &view_local,
+            Tier::Lite,
+            sr as f32,
+            false,
+        )
+        .unwrap();
+        let lat_local = vm_local.get_latency_samples();
+        let mut in_pad_l = in_l32.clone();
+        in_pad_l.resize(n + lat_local, 0.0);
+        let mut in_pad_r = in_r32.clone();
+        in_pad_r.resize(n + lat_local, 0.0);
+        let mut vm_l = vec![0.0_f32; n + lat_local];
+        let mut vm_r = vec![0.0_f32; n + lat_local];
+        vm_local
+            .process_block(&in_pad_l, &in_pad_r, &mut vm_l, &mut vm_r)
+            .unwrap();
+        let p2_local = eval_model_pass2_audio(&runner, &model_local, &in_l, &in_r, 4).unwrap();
+        for t in 16..n {
+            assert!(
+                (f64::from(vm_l[lat_local + t]) - p2_local.pred_l()[t]).abs() < 2.0e-5,
+                "local L mismatch at {t}: vm={} p2={} vm_slice={:?} p2_slice={:?}",
+                vm_l[lat_local + t],
+                p2_local.pred_l()[t],
+                &vm_l[lat_local + 16..lat_local + 32],
+                &p2_local.pred_l()[16..32],
+            );
+            assert!(
+                (f64::from(vm_r[lat_local + t]) - p2_local.pred_r()[t]).abs() < 2.0e-5,
+                "local R mismatch at {t}: vm={} p2={}",
+                vm_r[lat_local + t],
+                p2_local.pred_r()[t]
+            );
+        }
+
+        // 2. Bound ControlBus Quad-LFO (`lfo_lane_src_packed = 0x4321`) + Chebyshev-2 skew parity.
+        let mut gra = GraParams::zeros(GraTierProfile::Lite, 4);
+        gra.dyn_gate.quad_lfo_active = true;
+        gra.dyn_gate.lfo_active_mask = 0x0F;
+        let hz_to_dphi = |hz: f64| -> f64 { hz * core::f64::consts::TAU * 16.0 / 48_000.0 };
+        gra.dyn_gate.lfo_dphi_train_ext = [hz_to_dphi(4.2), hz_to_dphi(6.8)];
+        gra.dyn_gate.lfo_skew_ext = [0.40, -0.35];
+
+        let mut a0_cb = Arena0ControlBusWire::new_zeroed();
+        a0_cb.lfo_dphi_train = [
+            F32::new(hz_to_dphi(1.8) as f32),
+            F32::new(hz_to_dphi(3.1) as f32),
+        ];
+        a0_cb.lfo_skew_fp16 = [U16::new(f32_to_fp16(0.35)), U16::new(f32_to_fp16(-0.45))];
+        a0_cb.tank_dry_mix_fp16 = U16::new(0);
+        let mut a3_cb = Arena3ControlBusWire::new_zeroed();
+        let mut overflow = Vec::new();
+        pack_gra_into_wire(Some(&gra), None, &mut a0_cb, &mut a3_cb, &mut overflow).unwrap();
+
+        let mut model_bound = SonaModelF64::new(sr);
+        model_bound.oversample_upper_tiers_2x = true;
+        model_bound.direct_s2_u_gain = [1.0, 1.0];
+        model_bound.tank_dry_mix = 0.0;
+        model_bound.control_bus = Some(Cp1WireBundle {
+            arena0_cb: a0_cb,
+            arena3_cb: a3_cb,
+            tsyn: Vec::new(),
+            cp1_overflow: overflow,
+            contributor_count: 0,
+            distinct_controls: 0,
+        });
+        let tb = &mut model_bound.transport_quads[0];
+        tb.delay_samples = [21.5, 31.25, 41.75, 53.5];
+        tb.g_loop = -0.65;
+        tb.lfo_depths = [2.4, 2.0, 2.8, 1.6];
+        tb.lfo_rate_ratio = [1.0; 4];
+        tb.lfo_lane_src_packed = 0x4321;
+        tb.input_gains = [0.55, -0.42, 0.38, -0.27];
+        tb.wet_tap_l = [0.65, 0.22, -0.45, 0.18];
+        tb.wet_tap_r = [0.14, -0.58, 0.26, 0.41];
+        tb.lfo_phase_off_q16 = [0, 16_384, 32_768, 49_152];
+        tb.ext_f32 = true;
+        snap_model_fp16(&mut model_bound);
+
+        let bin_bound = encode_model_to_dnam_bin(&model_bound, Pass5EmitConfig::default()).unwrap();
+        let view_bound = DnamBinView::parse(&bin_bound).unwrap();
+        let mut vm_bound = SonaVm::<DefaultMathBackend>::from_view_owned(
+            &view_bound,
+            Tier::Lite,
+            sr as f32,
+            false,
+        )
+        .unwrap();
+        let lat_bound = vm_bound.get_latency_samples();
+        let mut in_pad_bl = in_l32;
+        in_pad_bl.resize(n + lat_bound, 0.0);
+        let mut in_pad_br = in_r32;
+        in_pad_br.resize(n + lat_bound, 0.0);
+        let mut vm_bl = vec![0.0_f32; n + lat_bound];
+        let mut vm_br = vec![0.0_f32; n + lat_bound];
+        vm_bound
+            .process_block(&in_pad_bl, &in_pad_br, &mut vm_bl, &mut vm_br)
+            .unwrap();
+        let p2_bound = eval_model_pass2_audio(&runner, &model_bound, &in_l, &in_r, 4).unwrap();
+        for t in 16..n {
+            assert!(
+                (f64::from(vm_bl[lat_bound + t]) - p2_bound.pred_l()[t]).abs() < 5.0e-5,
+                "bound L mismatch at {t}: vm={} p2={}",
+                vm_bl[lat_bound + t],
+                p2_bound.pred_l()[t]
+            );
+            assert!(
+                (f64::from(vm_br[lat_bound + t]) - p2_bound.pred_r()[t]).abs() < 5.0e-5,
+                "bound R mismatch at {t}: vm={} p2={}",
+                vm_br[lat_bound + t],
+                p2_bound.pred_r()[t]
+            );
+        }
     }
 }

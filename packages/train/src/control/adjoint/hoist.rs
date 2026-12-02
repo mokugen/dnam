@@ -380,9 +380,9 @@ pub fn hoist_stage_targets_onto_model(
         }
 
         let g_max = f64::from(TANK_MAX_G_LIN_F32);
-        let g_raw = clean_f64(bt.g_loop).clamp(0.0, g_max) + t[13];
-        mt.g_loop = g_raw.clamp(0.0, g_max);
-        g_loop_open[q] = g_raw > 0.0 && g_raw < g_max;
+        let g_raw = clean_f64(bt.g_loop).clamp(-g_max, g_max) + t[13];
+        mt.g_loop = g_raw.clamp(-g_max, g_max);
+        g_loop_open[q] = g_raw.abs() < g_max;
 
         let psi_raw = clean_f64(bt.fb_psi).clamp(-PI, PI) + psi_delta;
         mt.fb_psi = psi_raw.clamp(-PI, PI);
@@ -392,9 +392,9 @@ pub fn hoist_stage_targets_onto_model(
         mt.freeze_mix = frz_raw.clamp(0.0, FREEZE_MAX_F64);
         freeze_open[q] = frz_raw > 0.0 && frz_raw < FREEZE_MAX_F64;
 
-        let rr_raw = clean_f64(bt.ramp_rate_hz).clamp(-16.0, 16.0) + t[18];
-        mt.ramp_rate_hz = rr_raw.clamp(-16.0, 16.0);
-        ramp_rate_open[q] = rr_raw.abs() < 16.0;
+        let rr_raw = clean_f64(bt.ramp_rate_hz).clamp(-64.0, 64.0) + t[18];
+        mt.ramp_rate_hz = rr_raw.clamp(-64.0, 64.0);
+        ramp_rate_open[q] = rr_raw.abs() < 64.0;
 
         let lr_raw = clean_f64(bt.lfo_rate_hz).clamp(0.0, 16.0) + t[19];
         mt.lfo_rate_hz = lr_raw.clamp(0.0, 16.0);

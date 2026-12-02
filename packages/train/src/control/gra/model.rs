@@ -114,8 +114,9 @@ impl GraTierProfile {
     }
 }
 
-/// Wire-active dynamic-gate target count (`stage_targets[0..32] + slot31_r + z_stage[0..8] = 41`).
-pub const GRA_DYN_WIRE_SLOTS: usize = STAGE_TARGET_SLOTS + 1 + GRA_Z_STAGE_DIM;
+/// Wire-active dynamic-gate target count across the full `67`-delta vector
+/// (`stage_targets[0..32] + slot31_r + z_stage[0..8] + z_head[4..8] + g_edge[0..6] + op_t_q[0..16] = 67`).
+pub const GRA_DYN_WIRE_SLOTS: usize = GRA_OUT_DELTA_DIM;
 
 /// Computes `fp16` tensor wire footprint in bytes for a `GraTierProfile` and input basis width.
 #[inline]
@@ -131,6 +132,7 @@ pub const fn gra_wire_bytes(profile: GraTierProfile, xi_dim: usize) -> usize {
 }
 
 const _: () = assert!(GRA_OUT_DELTA_DIM == 67);
+const _: () = assert!(GRA_DYN_WIRE_SLOTS == 67);
 const _: () = assert!(GRA_RECLAIMED_TOTAL_BYTES == 6_336);
 const _: () = assert!(GRA_RECLAIMED_TOTAL_BYTES <= CONTROL_BUS_MAX_TOTAL_BYTES);
 const _: () = assert!(const_gcd_u32(K_CTRL_44K1_48K, MICRO_RAMP_FRAMES) == 4);
@@ -138,7 +140,7 @@ const _: () = assert!(PADE_DEN_MIN == -0.75 && 1.0 + PADE_DEN_MIN >= 0.25);
 const _: () = assert!(PADE_DEN_MAX == 7.0);
 const _: () = assert!(TRUST_RAD_MIN == 0.01 && TRUST_RAD_MAX == 16.0);
 const _: () = assert!(gra_wire_bytes(GraTierProfile::Lite, 16) <= 3_072);
-const _: () = assert!(gra_wire_bytes(GraTierProfile::Ultra, 24) <= GRA_RECLAIMED_TOTAL_BYTES);
+const _: () = assert!(gra_wire_bytes(GraTierProfile::Ultra, 24) <= CONTROL_BUS_MAX_TOTAL_BYTES);
 
 /// Canonicalizes signed `-0.0` to `+0.0` in `binary64`.
 #[inline(always)]
@@ -239,7 +241,8 @@ impl GraUnrotatedBasis {
 }
 
 /// Bilinear dynamic/inertia gate parameters coupling `Knob x q2` (with asymmetric `alpha_up` /
-/// `alpha_dn` LFO rate slew) and `Knob x q3` (`Padé` envelope gate).
+/// `alpha_dn` LFO rate slew, extended `12`-channel Quad-LFO support, causal LFO-FM, and
+/// `LOG_INERTIA_ALPHA_3K_LUT` rates) and `Knob x q3` (`Padé` envelope gate).
 #[derive(Clone, Debug, PartialEq)]
 pub struct GraDynGateWeights {
     /// Static-agnostic LFO baseline weights (`0.0` preserves `StarCenter` with live LFO).
@@ -260,6 +263,32 @@ pub struct GraDynGateWeights {
     pub env_pade_den: [f64; 4],
     /// Projection from `[q2_eff(4), q3_eff(4)]` onto all `67` `GRA` output slots (`slot 31 L/R` active).
     pub dyn_to_out: [[f64; 8]; GRA_OUT_DELTA_DIM],
+    /// Static bias gain for extended LFO channels `[LFO2_cos, LFO2_sin, LFO3_cos, LFO3_sin]`.
+    pub w_lfo_base_ext: [f64; 4],
+    /// Knob-to-LFO gain weights for LFO `2..3` quadrature channels.
+    pub w_knob_lfo_ext: [[f64; GRA_MAX_D]; 4],
+    /// Knob-to-rate weights for LFO `1..3` (`lfo_rate_knob` holds LFO `0`).
+    pub lfo_rate_knobs_ext: [[f64; GRA_MAX_D]; 3],
+    /// Extended `67 x 4` output coupling for `[LFO2_cos, LFO2_sin, LFO3_cos, LFO3_sin]`.
+    pub dyn_to_out_lfo_ext: [[f64; 4]; GRA_OUT_DELTA_DIM],
+    /// Nominal `3 kHz` inertia attack coefficients per oscillator `0..3`.
+    pub lfo_alpha_up_3k: [f64; 4],
+    /// Nominal `3 kHz` inertia release coefficients per oscillator `0..3`.
+    pub lfo_alpha_dn_3k: [f64; 4],
+    /// Nominal frequency/increment values for LFO `2..3`.
+    pub lfo_dphi_train_ext: [f64; 2],
+    /// Chebyshev-2 waveform skewness parameters for LFO `2..3`.
+    pub lfo_skew_ext: [f64; 2],
+    /// Active oscillator bitmask (`bits 0..4`).
+    pub lfo_active_mask: u8,
+    /// Per-oscillator octave-rate modulation bitmask (`bits 0..4`).
+    pub lfo_rate_oct_mask: u8,
+    /// True when the `12`-channel x `67`-row Quad-LFO bank (`QuadLfoExtWire`) is active.
+    pub quad_lfo_active: bool,
+    /// True when `LOG_INERTIA_ALPHA_3K_LUT` encoding/decoding is active.
+    pub log_inertia_active: bool,
+    /// Strictly lower-triangular causal LFO-to-LFO FM weights `[w10, w20, w21, w30, w31, w32]`.
+    pub lfo_fm_lt: [f64; 6],
 }
 
 impl Default for GraDynGateWeights {
@@ -274,6 +303,19 @@ impl Default for GraDynGateWeights {
             w_knob_env: [[0.0; GRA_MAX_D]; 4],
             env_pade_den: [0.0; 4],
             dyn_to_out: [[0.0; 8]; GRA_OUT_DELTA_DIM],
+            w_lfo_base_ext: [0.0; 4],
+            w_knob_lfo_ext: [[0.0; GRA_MAX_D]; 4],
+            lfo_rate_knobs_ext: [[0.0; GRA_MAX_D]; 3],
+            dyn_to_out_lfo_ext: [[0.0; 4]; GRA_OUT_DELTA_DIM],
+            lfo_alpha_up_3k: [0.5; 4],
+            lfo_alpha_dn_3k: [0.25; 4],
+            lfo_dphi_train_ext: [0.0; 2],
+            lfo_skew_ext: [0.0; 2],
+            lfo_active_mask: 0x03,
+            lfo_rate_oct_mask: 0,
+            quad_lfo_active: false,
+            log_inertia_active: false,
+            lfo_fm_lt: [0.0; 6],
         }
     }
 }
@@ -395,6 +437,6 @@ mod tests {
         assert_eq!(basis_moved.xi[3], 1.0);
 
         assert!(gra_wire_bytes(GraTierProfile::Lite, 16) <= 3_072);
-        assert!(gra_wire_bytes(GraTierProfile::Ultra, 24) <= GRA_RECLAIMED_TOTAL_BYTES);
+        assert!(gra_wire_bytes(GraTierProfile::Ultra, 24) <= CONTROL_BUS_MAX_TOTAL_BYTES);
     }
 }

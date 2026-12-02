@@ -267,16 +267,30 @@ pub(super) fn clamp_model_stability_bounds(model: &mut SonaModelF64, crossbar_co
             } else {
                 tau_floor
             };
-            tq.delay_samples[k] =
-                sanitize_clamp(tq.delay_samples[k], lane_floor, 48_000.0, lane_floor);
             tq.ramp_spans_samples[k] = sanitize_clamp(tq.ramp_spans_samples[k], 0.0, 48_000.0, 0.0);
             tq.lfo_depths[k] = sanitize_clamp(tq.lfo_depths[k], 0.0, 512.0, 0.0);
+            let req_d = lane_floor + tq.lfo_depths[k].abs() + 0.5 * tq.ramp_spans_samples[k].abs();
+            tq.delay_samples[k] =
+                sanitize_clamp(tq.delay_samples[k], lane_floor, 240_000.0, lane_floor);
+            if tq.delay_samples[k] < req_d {
+                if req_d <= 240_000.0 {
+                    tq.delay_samples[k] = req_d;
+                } else {
+                    tq.lfo_depths[k] =
+                        (tq.delay_samples[k] - lane_floor - 0.5 * tq.ramp_spans_samples[k].abs())
+                            .clamp(0.0, 512.0);
+                    let max_span = ((tq.delay_samples[k] - lane_floor - tq.lfo_depths[k].abs())
+                        * 2.0)
+                        .clamp(0.0, 48_000.0);
+                    tq.ramp_spans_samples[k] = tq.ramp_spans_samples[k].min(max_span);
+                }
+            }
             tq.input_gains[k] = sanitize_clamp(tq.input_gains[k], -2.0, 2.0, 0.0);
             tq.wet_tap_l[k] = sanitize_clamp(tq.wet_tap_l[k], -2.0, 2.0, 0.0);
             tq.wet_tap_r[k] = sanitize_clamp(tq.wet_tap_r[k], -2.0, 2.0, 0.0);
             tq.allpass_g[k] = sanitize_clamp(tq.allpass_g[k], -0.75, 0.75, 0.0);
         }
-        tq.g_loop = sanitize_clamp(tq.g_loop, 0.0, g_loop_max, 0.0);
+        tq.g_loop = sanitize_clamp(tq.g_loop, -g_loop_max, g_loop_max, 0.0);
         tq.r_dc = sanitize_clamp(tq.r_dc, 0.95, f64::from(MAX_PARALRU_R_F32), r_dc_fallback);
         tq.damp_pole = sanitize_clamp(tq.damp_pole, 0.0, 0.9995, 0.0);
         tq.lfo_rate_hz = sanitize_clamp(tq.lfo_rate_hz, 0.0, 16.0, 0.0);
@@ -299,6 +313,8 @@ pub(super) fn clamp_model_stability_bounds(model: &mut SonaModelF64, crossbar_co
         tq.eta_even = sanitize_clamp(tq.eta_even, -1.0, 1.0, 0.0);
         tq.alpha_sum_fb = sanitize_clamp(tq.alpha_sum_fb, -1.0, 1.0, 0.0);
         tq.freeze_ortho_mix = sanitize_clamp(tq.freeze_ortho_mix, 0.0, 1.0, 0.0);
+        tq.lfo_lane_src_packed =
+            super::TransportQuadF64::sanitize_lfo_lane_src_packed(tq.lfo_lane_src_packed);
     }
     let theta_max = f64::from(core::f32::consts::PI - 1.0e-4);
     for k in &mut model.kautz {
@@ -445,14 +461,30 @@ pub fn snap_non_readout_fp16(model: &mut SonaModelF64) {
             } else {
                 5.0
             };
-            tq.delay_samples[k] = snap_f32(
+            let d_f32 = snap_f32(
                 tq.delay_samples[k],
                 lane_floor,
-                48_000.0,
+                240_000.0,
                 lane_floor.max(16.0),
-            );
-            tq.ramp_spans_samples[k] = snap_f32(tq.ramp_spans_samples[k], 0.0, 48_000.0, 0.0);
-            tq.lfo_depths[k] = snap_fp16(tq.lfo_depths[k], 0.0, 512.0, 0.0);
+            ) as f32;
+            let s_f32 = snap_f32(tq.ramp_spans_samples[k], 0.0, 48_000.0, 0.0) as f32;
+            let lfo_f32 = snap_fp16(tq.lfo_depths[k], 0.0, 512.0, 0.0) as f32;
+            let lfo_bits_raw = if lfo_f32 == 0.0 {
+                0
+            } else {
+                f32_to_fp16(lfo_f32)
+            };
+            let (d_q, s_q, lfo_q) =
+                crate::control::stability::enforce_post_quant_transport_delay_floor(
+                    d_f32,
+                    s_f32,
+                    lfo_bits_raw,
+                    f64::from(lane_floor),
+                );
+            tq.delay_samples[k] = f64::from(d_q);
+            tq.ramp_spans_samples[k] = f64::from(s_q);
+            let lfo_val = fp16_to_f32(lfo_q);
+            tq.lfo_depths[k] = f64::from(if lfo_val == 0.0 { 0.0 } else { lfo_val });
             tq.input_gains[k] = snap_fp16(tq.input_gains[k], -2.0, 2.0, 0.0);
             tq.wet_tap_l[k] = snap_fp16(tq.wet_tap_l[k], -2.0, 2.0, 0.0);
             tq.wet_tap_r[k] = snap_fp16(tq.wet_tap_r[k], -2.0, 2.0, 0.0);
@@ -469,7 +501,9 @@ pub fn snap_non_readout_fp16(model: &mut SonaModelF64) {
         tq.eta_even = snap_fp16(tq.eta_even, -1.0, 1.0, 0.0);
         tq.alpha_sum_fb = snap_fp16(tq.alpha_sum_fb, -1.0, 1.0, 0.0);
         tq.freeze_ortho_mix = snap_fp16(tq.freeze_ortho_mix, 0.0, 1.0, 0.0);
-        tq.g_loop = snap_f32(tq.g_loop, 0.0, TANK_MAX_G_LIN_F32, 0.0);
+        tq.lfo_lane_src_packed =
+            super::TransportQuadF64::sanitize_lfo_lane_src_packed(tq.lfo_lane_src_packed);
+        tq.g_loop = snap_f32(tq.g_loop, -TANK_MAX_G_LIN_F32, TANK_MAX_G_LIN_F32, 0.0);
         tq.r_dc = snap_f32(tq.r_dc, 0.95, MAX_PARALRU_R_F32, TANK_DC_BLOCKER_48K_F32);
         tq.damp_pole = snap_f32(tq.damp_pole, 0.0, 0.9995, 0.0);
         tq.lfo_rate_hz = snap_f32(tq.lfo_rate_hz, 0.0, 16.0, 0.0);

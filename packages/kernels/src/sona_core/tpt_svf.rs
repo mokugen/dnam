@@ -2,7 +2,7 @@
 //! `ref[dsp.op-n.core.stereo-simd]`), division-free pure-`f32` bilinear prewarping,
 //! and forward/adjoint `2x2` associative scan operators.
 
-use crate::simd::{GpuVec4, KernelVec4, StereoVec8, const_taylor_inv_fact_f32};
+use crate::simd::{KernelVec4, StereoVec8, const_taylor_inv_fact_f32};
 
 pub mod phs;
 pub mod scans;
@@ -135,7 +135,7 @@ pub fn prewarp_tan_pi_f_over_fs_f32(f_over_fs: f32) -> f32 {
     let c = 1.0 + z * (COS_C1 + z * (COS_C2 + z * (COS_C3 + z * (COS_C4 + z * COS_C5))));
 
     let (num, den) = if lower_octant { (s, c) } else { (c, s) };
-    let inv_den = GpuVec4::splat(den).rcp_pos_nr3().to_array()[0];
+    let inv_den = crate::simd::scalar_rcp_pos_nr3_f32(den);
     num * inv_den
 }
 
@@ -203,7 +203,7 @@ pub fn step_tpt_svf_stereo8<S: StereoVec8>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::simd::InterleavedStereo8;
+    use crate::simd::{GpuVec4, InterleavedStereo8};
     use proptest::prelude::*;
 
     #[test]

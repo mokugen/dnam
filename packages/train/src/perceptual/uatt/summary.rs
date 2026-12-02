@@ -408,6 +408,10 @@ pub fn is_uatt_pair_monotone(lo: &UattSummary, hi: &UattSummary) -> bool {
         h.dyn_env_db,
         l.harm_fine_db,
         h.harm_fine_db,
+        l.skew_amp_err,
+        h.skew_amp_err,
+        l.skew_slope_err,
+        h.skew_slope_err,
         l.phase_lock_db,
         h.phase_lock_db,
     ];
@@ -418,6 +422,8 @@ pub fn is_uatt_pair_monotone(lo: &UattSummary, hi: &UattSummary) -> bool {
         && h.tone_zmax_db <= l.tone_zmax_db
         && h.dyn_env_db <= l.dyn_env_db
         && h.harm_fine_db <= l.harm_fine_db
+        && h.skew_amp_err <= l.skew_amp_err
+        && h.skew_slope_err <= l.skew_slope_err
         && h.phase_lock_db <= l.phase_lock_db
 }
 
@@ -509,5 +515,24 @@ mod tests {
             UattSummary::from_domains(tiers[i], d, 1.0, 0.0, true, false)
         });
         assert!(check_uatt_adjacent_monotone(&sums));
+
+        let mut bad_skew_amp = sums.clone();
+        bad_skew_amp[1].domains.skew_amp_err = bad_skew_amp[0].domains.skew_amp_err + 0.05;
+        assert!(!is_uatt_pair_monotone(&bad_skew_amp[0], &bad_skew_amp[1]));
+        assert!(!check_uatt_adjacent_monotone(&bad_skew_amp));
+
+        let mut bad_skew_slope = sums.clone();
+        bad_skew_slope[1].domains.skew_slope_err = bad_skew_slope[0].domains.skew_slope_err + 0.10;
+        assert!(!is_uatt_pair_monotone(
+            &bad_skew_slope[0],
+            &bad_skew_slope[1]
+        ));
+
+        let mut nan_skew = sums;
+        nan_skew[1].domains.skew_amp_err = f64::NAN;
+        assert!(!is_uatt_pair_monotone(&nan_skew[0], &nan_skew[1]));
+        nan_skew[1].domains.skew_amp_err = 0.0;
+        nan_skew[0].domains.skew_slope_err = f64::NAN;
+        assert!(!is_uatt_pair_monotone(&nan_skew[0], &nan_skew[1]));
     }
 }

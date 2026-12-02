@@ -34,7 +34,7 @@ pub use uatt::{
     ACTIVE_FLOOR_REL_SQ, PLUS_ONE_DB_SAFETY_LINEAR, TierArtifactsFidelity, TierDynamicsFidelity,
     TierFidelityProfile, TierModulationAmFidelity, TierPitchMotionFidelity,
     TierRepeatabilityFidelity, TierStereoFidelity, TierToneFidelity, TierWaveshapeFidelity,
-    UattDomainMetrics, UattDryGuide, UattEvaluator, UattRepeatabilityBaseline, UattThresholds,
-    UattTierSummary, check_uatt_adjacent_monotone, is_uatt_pair_monotone,
-    project_36erb_to_dnpr_q20_i8,
+    UattCertTargetCache, UattDomainMetrics, UattDryGuide, UattEvalWorkspace, UattEvaluator,
+    UattFastCertMetrics, UattRepeatabilityBaseline, UattThresholds, UattTierSummary,
+    check_uatt_adjacent_monotone, is_uatt_pair_monotone, project_36erb_to_dnpr_q20_i8,
 };

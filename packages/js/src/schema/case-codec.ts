@@ -14,6 +14,7 @@ const SPECIAL_SNAKE_TO_CAMEL: Readonly<Record<string, string>> = {
   g_audio_uplo_u_f64: "gAudioUploUF64",
   k_ctrl_44k1_48k: "kCtrl44k148k",
   ro_pole_48k: "roPole48k",
+  spin_2d_db: "spin2dDb",
 };
 
 const SPECIAL_CAMEL_TO_SNAKE: Readonly<Record<string, string>> = {
@@ -21,6 +22,7 @@ const SPECIAL_CAMEL_TO_SNAKE: Readonly<Record<string, string>> = {
   gAudioUploUF64: "g_audio_uplo_u_f64",
   kCtrl44k148k: "k_ctrl_44k1_48k",
   roPole48k: "ro_pole_48k",
+  spin2dDb: "spin_2d_db",
 };
 
 /**
@@ -230,6 +232,16 @@ export function pruneRustSkipSerializingIf(raw: Record<string, unknown>): Record
   pruneEmptyMapField(raw, "stem_user_metadata");
   pruneControlsWire(raw["controls_schema"]);
   pruneEmptyArrayField(raw, "delay_histories");
+  const tiers = raw["slimmable_tiers"];
+  if (tiers !== null && typeof tiers === "object") {
+    const tiersRec = tiers as Record<string, unknown>;
+    for (const tierKey of ["lite", "full", "pro", "ultra"]) {
+      const tierObj = tiersRec[tierKey];
+      if (tierObj !== null && typeof tierObj === "object") {
+        pruneNullField(tierObj as Record<string, unknown>, "fidelity_profile");
+      }
+    }
+  }
   const tdir = raw["tensor_directory"];
   if (tdir !== null && typeof tdir === "object") {
     for (const sl of Object.values(tdir as Record<string, unknown>)) {

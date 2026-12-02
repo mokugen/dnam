@@ -2,14 +2,13 @@
 //! `[STAB-ZERO-DC]` runtime verification (`ref[train.audit.phase3.clamp-dynamic]`,
 //! `ref[train.audit.phase3.numeric-envelope]`, `docs/specs/training/control_space_audit.md`).
 
+mod bounds;
 mod checks;
 
-use dnam_kernels::{
-    OP_N_PRE_MAX_ZOH_HOLD_DEPTH, TANK_MAX_G_LIN_F32, TANK_MAX_SIGMA_SAT_FP16, fp16_to_f32,
-};
+use dnam_kernels::{OP_N_PRE_MAX_ZOH_HOLD_DEPTH, TANK_MAX_G_LIN_F32, TANK_MAX_SIGMA_SAT_FP16};
 use dnam_vm::bin::DnamBinView;
 use dnam_vm::control::bus::laws::stage_latent_dot_fp16;
-use dnam_vm::control::{ControlBus, STAGE_TARGET_SLOTS};
+use dnam_vm::control::{GRA_OUT_DELTA_DIM, STAGE_TARGET_SLOTS};
 use dnam_vm::math::DefaultMathBackend;
 use dnam_vm::{SonaVm, Tier};
 
@@ -18,6 +17,13 @@ use crate::control::stability::{
 };
 use crate::error::TrainError;
 
+use bounds::has_active_gra_for_tier;
+pub use bounds::{
+    compute_dynamic_excursion_bounds_32, compute_dynamic_excursion_bounds_32_for_tier,
+    compute_dynamic_excursion_bounds_67, compute_dynamic_excursion_bounds_67_for_tier,
+    compute_gra_weights_excursion_bounds_67, eval_static_control_bus_targets,
+    eval_static_control_bus_targets_67,
+};
 use checks::{
     check_kautz_blocks, check_stage_latent_wire_tables, check_transport_quads,
     collect_active_transport_quads, collect_kautz_blocks,
@@ -175,6 +181,20 @@ pub enum DynamicCornerViolation {
         /// Decoded `fp16` value.
         value: f32,
     },
+    /// Extended `GRA` row (`32..67`: `slot31_r`, `z_stage`, `z_head[4..8]`, `g_edge`, `op_t_q`)
+    /// exited canonical BIBO bounds under `[CLAMP-DYNAMIC]`.
+    GraExtendedRowBound {
+        /// `GRA` flat output row (`32..67`).
+        row: usize,
+        /// Worst-case lower excursion `static_r - delta_r`.
+        lo: f64,
+        /// Worst-case upper excursion `static_r + delta_r`.
+        hi: f64,
+        /// Permitted lower interval bound.
+        min_allowed: f64,
+        /// Permitted upper interval bound.
+        max_allowed: f64,
+    },
 }
 
 impl DynamicCornerViolation {
@@ -226,142 +246,16 @@ pub struct ExtremeCornerDcReport {
     pub passed: bool,
 }
 
-/// Computes the per-slot worst-case dynamic L1 excursion `delta_r = sum_{j=0..8} |w_dyn[r, j]| * m_max[j]`
-/// over columns `8..16` of `w_ctrl` and active `GRA` dynamic gate rows (`ref[train.audit.phase3.clamp-dynamic]`).
+/// Checks Phase-3 `[CLAMP-DYNAMIC]` stability and wire invariants across all `67` `GRA` output
+/// rows (`0..32` stage targets, `32` `slot31_r`, `33..45` `z_stage`/`z_head[4..8]`, `45..51` `g_edge`,
+/// `51..67` `op_t_q`) for one corner (`ref[train.audit.phase3.clamp-dynamic]`).
 #[must_use]
-pub fn compute_dynamic_excursion_bounds_32(view: &DnamBinView<'_>) -> [f64; STAGE_TARGET_SLOTS] {
-    let decode_skew_abs = |raw_bits: u16| -> f64 {
-        let v = fp16_to_f32(raw_bits);
-        if v.is_finite() {
-            f64::from(v.clamp(-1.0, 1.0)).abs()
-        } else {
-            0.0
-        }
-    };
-    let beta0 = decode_skew_abs(view.arena0.control_bus_lite.lfo_skew_fp16[0].get());
-    let beta1 = decode_skew_abs(view.arena0.control_bus_lite.lfo_skew_fp16[1].get());
-    let m_max = [1.0 + beta0, 1.0, 1.0 + beta1, 1.0, 1.0, 1.0, 1.0, 1.0];
-
-    let row_l1 = |row: &[zerocopy::byteorder::little_endian::F32; 16]| -> f64 {
-        let mut sum = 0.0_f64;
-        for j in 0..8 {
-            let w = f64::from(row[8 + j].get());
-            if !w.is_finite() {
-                return f64::INFINITY;
-            }
-            sum += w.abs() * m_max[j];
-        }
-        sum
-    };
-
-    let mut delta = [0.0_f64; STAGE_TARGET_SLOTS];
-    let mut gra_base =
-        dnam_vm::control::gra::GraBaseWeights::zeros(dnam_vm::control::gra::GraTierProfile::Lite);
-    let mut gra_ultra =
-        dnam_vm::control::gra::GraUltraWeights::zeros(dnam_vm::control::gra::GraTierProfile::Ultra);
-    let mut has_ultra = false;
-    let gra_ok = dnam_vm::control::bus::load::wire_gra::decode_gra_weights(
-        &view.arena0.control_bus_lite,
-        view.arena3.map(|a3| &a3.control_bus_ultra_delta),
-        view.cp1_overflow,
-        &mut gra_base,
-        &mut gra_ultra,
-        &mut has_ultra,
-    )
-    .is_ok();
-    if gra_ok && (gra_base.active || (has_ultra && gra_ultra.active)) {
-        let dyn_rows = if has_ultra && gra_ultra.active {
-            &gra_ultra.dyn_gate.dyn_to_out
-        } else {
-            &gra_base.dyn_gate.dyn_to_out
-        };
-        for (r, d) in delta.iter_mut().enumerate() {
-            let mut sum = 0.0_f64;
-            for j in 0..8 {
-                let w = f64::from(dyn_rows[r][j]);
-                if !w.is_finite() {
-                    sum = f64::INFINITY;
-                    break;
-                }
-                sum += w.abs() * m_max[j];
-            }
-            *d = sum;
-        }
-    } else {
-        for (r, d) in delta.iter_mut().enumerate().take(16) {
-            *d = row_l1(&view.arena0.control_bus_lite.w_ctrl[r]);
-        }
-    }
-    delta[31] = 0.0;
-    delta
-}
-
-#[inline]
-fn eval_row_static(
-    w_row: &[f32; 16],
-    w_ultra_row: Option<&[f32; 4]>,
-    q0: &[f32; 4],
-    q1: &[f32; 4],
-    qu: Option<&[f32; 4]>,
-) -> f64 {
-    let mut v = [0.0_f32; 4];
-    for lane in 0..4 {
-        let s0 = w_row[lane] * q0[lane];
-        let s1 = w_row[4 + lane] * q1[lane];
-        let su = match (w_ultra_row, qu) {
-            (Some(wu), Some(u)) => wu[lane] * u[lane],
-            _ => 0.0_f32,
-        };
-        v[lane] = (s0 + s1) + su;
-    }
-    f64::from((v[0] + v[1]) + (v[2] + v[3]))
-}
-
-/// Evaluates purely static `ControlBus(u)` dispatch targets (`q2 = q3 = ou = 0`, zero resting LFO
-/// leakage) and static 8-D stage sensitivity vector (`static_z_stage`) on `bus` (`ref[train.audit.phase3.clamp-dynamic]`).
-pub fn eval_static_control_bus_targets(
-    bus: &mut ControlBus<'_, DefaultMathBackend>,
-    updates: &[(usize, f32)],
-) -> Result<([f64; STAGE_TARGET_SLOTS], [f32; 8]), TrainError> {
-    bus.set_controls_batch(updates)?;
-    bus.is_dirty = true;
-    bus.clamp_and_eval_static_if_dirty();
-
-    let q0 = bus.z_head;
-    let q1 = bus.ctrl_basis_4;
-    let is_ultra = matches!(bus.tier, Tier::Ultra);
-    let qu = if is_ultra {
-        bus.z_stage_ultra
-    } else {
-        [0.0_f32; 4]
-    };
-    let static_z_stage = [q1[0], q1[1], q1[2], q1[3], qu[0], qu[1], qu[2], qu[3]];
-
-    let mut targets = [0.0_f64; STAGE_TARGET_SLOTS];
-    let use_gra = (is_ultra && bus.gra_has_ultra && bus.gra_ultra.active) || bus.gra_base.active;
-    if use_gra && bus.gra_cache.valid {
-        for (slot, dst) in targets.iter_mut().enumerate() {
-            *dst = f64::from(bus.gra_cache.static_flat[slot]);
-        }
-    } else {
-        for (r, slot_out) in targets.iter_mut().enumerate().take(16) {
-            let wu = is_ultra.then_some(&bus.w_ctrl_ultra[r]);
-            *slot_out = eval_row_static(&bus.w_ctrl[r], wu, &q0, &q1, is_ultra.then_some(&qu));
-        }
-    }
-    targets[31] = 0.0;
-    Ok((targets, static_z_stage))
-}
-
-/// Checks Phase-3 `[CLAMP-DYNAMIC]` stability and wire invariants for one corner's static
-/// `stage_targets` and `static_z_stage` (`ref[train.audit.phase3.clamp-dynamic]`).
-#[must_use]
-pub fn check_corner_dynamic_stability(
+pub fn check_corner_dynamic_stability_67(
     view: &DnamBinView<'_>,
     tier: Tier,
-    static_targets: &[f64; STAGE_TARGET_SLOTS],
+    static_67: &[f64; GRA_OUT_DELTA_DIM],
     static_z_stage: &[f32; 8],
-    delta_32: &[f64; STAGE_TARGET_SLOTS],
+    delta_67: &[f64; GRA_OUT_DELTA_DIM],
     crossbar_coupled: bool,
 ) -> DynamicCornerAuditReport {
     let mut violations = Vec::new();
@@ -383,6 +277,11 @@ pub fn check_corner_dynamic_stability(
     };
     let bounds = StageTargetBounds::canonical(crossbar_coupled, eff_base_delay);
 
+    let mut static_targets = [0.0_f64; STAGE_TARGET_SLOTS];
+    static_targets.copy_from_slice(&static_67[..STAGE_TARGET_SLOTS]);
+    let mut delta_32 = [0.0_f64; STAGE_TARGET_SLOTS];
+    delta_32.copy_from_slice(&delta_67[..STAGE_TARGET_SLOTS]);
+
     for (slot, &val) in static_targets.iter().enumerate().take(31) {
         if !val.is_finite() || val < bounds.min[slot] || val > bounds.max[slot] {
             violations.push(DynamicCornerViolation::RawStageTargetBound {
@@ -393,13 +292,49 @@ pub fn check_corner_dynamic_stability(
             });
         }
     }
-    if !static_targets[31].is_finite() || static_targets[31].abs() > 0.0 {
+    let gra_active = has_active_gra_for_tier(view, tier);
+    if gra_active {
+        let lo31 = static_67[31] - delta_67[31];
+        let hi31 = static_67[31] + delta_67[31];
+        if !lo31.is_finite() || !hi31.is_finite() || lo31 < bounds.min[31] || hi31 > bounds.max[31]
+        {
+            violations.push(DynamicCornerViolation::RawStageTargetBound {
+                slot: 31,
+                value: if hi31.abs() >= lo31.abs() { hi31 } else { lo31 },
+                lo: bounds.min[31],
+                hi: bounds.max[31],
+            });
+        }
+    } else if !static_targets[31].is_finite() || static_targets[31].abs() > 0.0 {
         violations.push(DynamicCornerViolation::RawStageTargetBound {
             slot: 31,
             value: static_targets[31],
             lo: 0.0,
             hi: 0.0,
         });
+    }
+
+    for row in STAGE_TARGET_SLOTS..GRA_OUT_DELTA_DIM {
+        let lo = static_67[row] - delta_67[row];
+        let hi = static_67[row] + delta_67[row];
+        let (min_allowed, max_allowed) = if row == 32 {
+            (bounds.min[31], bounds.max[31])
+        } else if (45..51).contains(&row) {
+            (-1.0, 1.0)
+        } else if (51..67).contains(&row) {
+            (-4.0, 4.0)
+        } else {
+            (-16.0, 16.0)
+        };
+        if !lo.is_finite() || !hi.is_finite() || lo < min_allowed || hi > max_allowed {
+            violations.push(DynamicCornerViolation::GraExtendedRowBound {
+                row,
+                lo,
+                hi,
+                min_allowed,
+                max_allowed,
+            });
+        }
     }
 
     let mods_u16 = view
@@ -414,10 +349,16 @@ pub fn check_corner_dynamic_stability(
     let kautz_blocks = collect_kautz_blocks(view, tier);
     let max_kautz_r = check_kautz_blocks(&kautz_blocks, damp_min, &mut violations);
 
+    let mut op_t_q_static = [0.0_f64; 16];
+    op_t_q_static.copy_from_slice(&static_67[51..67]);
+    let mut op_t_q_delta = [0.0_f64; 16];
+    op_t_q_delta.copy_from_slice(&delta_67[51..67]);
     let (min_tau_samples, max_g_loop, min_g_loop, max_abs_allpass_g) = check_transport_quads(
         &active_quads,
-        static_targets,
-        delta_32,
+        &static_targets,
+        &delta_32,
+        &op_t_q_static,
+        &op_t_q_delta,
         tau_floor,
         &mut violations,
     );
@@ -461,6 +402,40 @@ pub fn check_corner_dynamic_stability(
         max_abs_allpass_g,
         violations,
     }
+}
+
+/// Checks Phase-3 `[CLAMP-DYNAMIC]` stability and wire invariants for one corner's static
+/// `stage_targets` and `static_z_stage` (`ref[train.audit.phase3.clamp-dynamic]`).
+#[must_use]
+pub fn check_corner_dynamic_stability(
+    view: &DnamBinView<'_>,
+    tier: Tier,
+    static_targets: &[f64; STAGE_TARGET_SLOTS],
+    static_z_stage: &[f32; 8],
+    delta_32: &[f64; STAGE_TARGET_SLOTS],
+    crossbar_coupled: bool,
+) -> DynamicCornerAuditReport {
+    let mut static_67 = [0.0_f64; GRA_OUT_DELTA_DIM];
+    static_67[..STAGE_TARGET_SLOTS].copy_from_slice(static_targets);
+    let mut delta_67 = compute_dynamic_excursion_bounds_67_for_tier(view, tier);
+    let matches_wire_delta = delta_32
+        .iter()
+        .zip(delta_67[..STAGE_TARGET_SLOTS].iter())
+        .all(|(a, b)| (a - b).abs() <= 1.0e-12);
+    let any_delta_32 = delta_32.iter().any(|&v| v != 0.0);
+    if !any_delta_32 && !matches_wire_delta {
+        delta_67 = [0.0_f64; GRA_OUT_DELTA_DIM];
+    } else {
+        delta_67[..STAGE_TARGET_SLOTS].copy_from_slice(delta_32);
+    }
+    check_corner_dynamic_stability_67(
+        view,
+        tier,
+        &static_67,
+        static_z_stage,
+        &delta_67,
+        crossbar_coupled,
+    )
 }
 
 /// Evaluates `ZERO_DC_CORNER_FRAMES` (`256`) zero-input frames per extreme valid knob corner on a
@@ -640,5 +615,101 @@ mod tests {
         assert!(!dc_fail.passed);
         assert_eq!(dc_fail.failing_corners.len(), 1);
         assert!(dc_fail.max_abs_dc > ZERO_DC_CORNER_MAX_ABS);
+    }
+
+    #[test]
+    fn test_quad_lfo_ext_2_3_and_gra_rows_32_67_caught_by_clamp_dynamic() {
+        use dnam_vm::control::bus::load::wire_gra::encode_overflow_gra_stream_into;
+        use dnam_vm::control::{GraBaseWeights, GraTierProfile};
+
+        let bytes = build_clean_ultra_dnam_bin(false);
+        let v0 = DnamBinView::parse(&bytes).unwrap();
+        let a0 = *v0.arena0;
+
+        let mut gra = GraBaseWeights::zeros(GraTierProfile::Lite);
+        gra.active = true;
+        gra.xi_dim = 1;
+        gra.dyn_gate.quad_lfo_active = true;
+        gra.dyn_gate.lfo_active_mask = 0x0F;
+        gra.dyn_gate.w_lfo_base_ext = [1.0; 4];
+        gra.dyn_gate.lfo_skew_ext = [0.5, -0.25];
+        // LFO 2 (channel 0: max 1 + |0.5| = 1.5) drives row 13 (`g_loop`) into violation:
+        // g_base=0.5, + 0.4 * 1.5 = +1.1 > 0.9990.
+        gra.dyn_gate.dyn_to_out_lfo_ext[13][0] = 0.4;
+        // LFO 3 (channel 2: max 1 + |-0.25| = 1.25) drives row 51 (`op_t_q[0].delay_oct`):
+        // scale = 2^(-1.5) = 0.35355 * 32.0 -> still >= 5, so drive row 46 (`g_edge[1]`) > 1.0
+        // and row 52 (`op_t_q[0].g_delta`) to also violate `g_loop` when row 13 is cleared!
+        gra.dyn_gate.dyn_to_out_lfo_ext[46][2] = 0.9;
+        gra.dyn_gate.dyn_to_out_lfo_ext[52][2] = 0.45;
+
+        let mut overflow = vec![0_u8; 4096];
+        let ov_len = encode_overflow_gra_stream_into(Some(&gra), None, &mut overflow).unwrap();
+        let mut view = DnamBinView::parse(&bytes).unwrap();
+        view.arena0 = &a0;
+        view.cp1_overflow = &overflow[..ov_len];
+
+        let d32 = compute_dynamic_excursion_bounds_32(&view);
+        assert!((d32[13] - 0.6).abs() < 1.0e-3, "d32[13]={}", d32[13]);
+        let d67 = compute_dynamic_excursion_bounds_67(&view);
+        assert!((d67[46] - 0.9 * 1.25).abs() < 1.5e-3);
+        assert!((d67[52] - 0.45 * 1.25).abs() < 1.5e-3);
+
+        let t_zero = [0.0_f64; STAGE_TARGET_SLOTS];
+        let z_zero = [0.0_f32; 8];
+        let rep = check_corner_dynamic_stability(&view, Tier::Lite, &t_zero, &z_zero, &d32, true);
+        assert!(!rep.passed);
+        assert!(
+            rep.violations
+                .iter()
+                .any(|v| matches!(v, DynamicCornerViolation::TransportLoopGain { .. })),
+            "expected TransportLoopGain from LFO 2..3, got {:?}",
+            rep.violations
+        );
+        assert!(
+            rep.violations.iter().any(|v| matches!(
+                v,
+                DynamicCornerViolation::GraExtendedRowBound { row: 46, .. }
+            )),
+            "expected GraExtendedRowBound(46) from LFO 3, got {:?}",
+            rep.violations
+        );
+
+        // Clear row 13 (`w_ctrl[13]` / `dyn_to_out[13]`) and row 46; verify `op_t_q` row 51
+        // (`delay_oct` driven by LFO 2 via `dyn_to_out_lfo_ext[51][0]`) still triggers `TransportDelayFloor`
+        // when base delay is near 8.0 (`8.0 * 2^(-1.5) = 2.83 < 5.0`).
+        gra.dyn_gate.dyn_to_out_lfo_ext[13] = [0.0; 4];
+        gra.dyn_gate.dyn_to_out_lfo_ext[46] = [0.0; 4];
+        gra.dyn_gate.dyn_to_out_lfo_ext[52] = [0.0; 4];
+        gra.dyn_gate.dyn_to_out_lfo_ext[51][0] = 1.0;
+        let mut model_near = SonaModelF64::new(48_000.0);
+        model_near.transport_quads[0].delay_samples = [8.0; 4];
+        let bytes_near = encode_model_to_dnam_bin(
+            &model_near,
+            Pass5EmitConfig {
+                calibrate_lufs_trims: false,
+                ..Pass5EmitConfig::default()
+            },
+        )
+        .unwrap();
+        let ov_len2 = encode_overflow_gra_stream_into(Some(&gra), None, &mut overflow).unwrap();
+        let mut view_near = DnamBinView::parse(&bytes_near).unwrap();
+        view_near.cp1_overflow = &overflow[..ov_len2];
+        let d32_near = compute_dynamic_excursion_bounds_32(&view_near);
+        let rep_near = check_corner_dynamic_stability(
+            &view_near,
+            Tier::Lite,
+            &t_zero,
+            &z_zero,
+            &d32_near,
+            true,
+        );
+        assert!(
+            rep_near
+                .violations
+                .iter()
+                .any(|v| matches!(v, DynamicCornerViolation::TransportDelayFloor { .. })),
+            "expected TransportDelayFloor via op_t_q[0] driven by LFO 2, got {:?}",
+            rep_near.violations
+        );
     }
 }

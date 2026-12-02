@@ -21,6 +21,7 @@ pub(in super::super) fn is_feedforward_only_op_t_quad(tq: &TransportQuadF64) -> 
         && tq.allpass_delays == [0; 4]
         && tq.lfo_depths.iter().all(|&v| v.abs() <= 1.0e-12)
         && tq.ramp_spans_samples.iter().all(|&v| v.abs() <= 1.0e-12)
+        && tq.lfo_lane_src_packed == 0
 }
 
 /// Computes `(active_opt_quads, opt_feedforward_only_mask)` for `max_opt_quads` active slots.
@@ -92,6 +93,7 @@ mod tests {
             k,
             ParamKind::OpTGLoop(_)
                 | ParamKind::OpTLfoRate(_)
+                | ParamKind::OpTLfoRateRatio(_, _)
                 | ParamKind::OpTRampRate(_)
                 | ParamKind::OpTLfoDepth(_, _)
                 | ParamKind::OpTRampSpan(_, _)

@@ -71,7 +71,7 @@ pub(in super::super) fn append_linear_modal_transport_entries(
         }
     }
 
-    let tau_max = max_tau.clamp(MIN_DELAY_CROSSBAR_SAMP + 1.0, 48_000.0);
+    let tau_max = max_tau.clamp(MIN_DELAY_CROSSBAR_SAMP + 1.0, 240_000.0);
     let delay_box = ParamBoundSpec::LogBox {
         lo: MIN_DELAY_CROSSBAR_SAMP,
         hi: tau_max,
@@ -82,9 +82,9 @@ pub(in super::super) fn append_linear_modal_transport_entries(
     };
     let unit_box = ParamBoundSpec::Box { lo: 0.0, hi: 1.0 };
     let angle_box = ParamBoundSpec::Box { lo: -PI, hi: PI };
-    let gloop_box = ParamBoundSpec::ComplementLog {
-        lo_c: 1.0 - f64::from(dnam_kernels::TANK_MAX_G_LIN_F32),
-        hi_c: 1.0,
+    let gloop_box = ParamBoundSpec::AsinhBoxSym {
+        scale: 1.0,
+        limit: f64::from(dnam_kernels::TANK_MAX_G_LIN_F32),
     };
     let rdc_box = ParamBoundSpec::ComplementLog {
         lo_c: 1.0 - f64::from(dnam_kernels::MAX_PARALRU_R_F32),
@@ -94,7 +94,7 @@ pub(in super::super) fn append_linear_modal_transport_entries(
         lo_c: 1.0 - 0.9995,
         hi_c: 1.0,
     };
-    let span_max = (tau_max - MIN_DELAY_CROSSBAR_SAMP).max(1.0);
+    let span_max = (tau_max - MIN_DELAY_CROSSBAR_SAMP).clamp(1.0, 48_000.0);
     let span_box = ParamBoundSpec::AsinhBoxNonNeg {
         scale: 32.0,
         limit: span_max,
@@ -107,9 +107,9 @@ pub(in super::super) fn append_linear_modal_transport_entries(
         scale: 4.0,
         limit: 512.0,
     };
-    let tone_box = ParamBoundSpec::AsinhBoxSym {
-        scale: 1.0,
-        limit: 16.0,
+    let ramp_rate_box = ParamBoundSpec::AsinhBoxSym {
+        scale: 2.0,
+        limit: 64.0,
     };
     let ap_box = ParamBoundSpec::Box {
         lo: -0.75,
@@ -140,6 +140,10 @@ pub(in super::super) fn append_linear_modal_transport_entries(
                 ParamKind::OpTLfoDepth(q, l),
                 lfo_depth_box,
             ));
+            entries.push(ThetaEntry::fp16(
+                ParamKind::OpTLfoRateRatio(q, l),
+                lfo_rate_box,
+            ));
             entries.push(ThetaEntry::fp16(ParamKind::OpTInputGain(q, l), tap_box));
             entries.push(ThetaEntry::fp16(ParamKind::OpTAllpassG(q, l), ap_box));
             if include_extras {
@@ -151,7 +155,7 @@ pub(in super::super) fn append_linear_modal_transport_entries(
         entries.push(ThetaEntry::f32(ParamKind::OpTRDc(q), rdc_box));
         entries.push(ThetaEntry::f32(ParamKind::OpTDampPole(q), damp_box));
         entries.push(ThetaEntry::f32(ParamKind::OpTLfoRate(q), lfo_rate_box));
-        entries.push(ThetaEntry::f32(ParamKind::OpTRampRate(q), tone_box));
+        entries.push(ThetaEntry::f32(ParamKind::OpTRampRate(q), ramp_rate_box));
         entries.push(ThetaEntry::fp16(ParamKind::OpTFbPsi(q), angle_box));
         entries.push(ThetaEntry::fp16(ParamKind::OpTSigmaKnee(q), sigma_box));
         entries.push(ThetaEntry::fp16(ParamKind::OpTFreezeMix(q), freeze_box));

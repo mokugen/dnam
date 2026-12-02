@@ -89,35 +89,31 @@ if (!existsSync(wasmSrcPath)) {
   throw new Error(`Expected WASM binary at ${wasmSrcPath}`);
 }
 
-if (targetMode === "debug") {
-  // Fast debug target: skip `wasm-opt` and copy directly
-  copyFileSync(wasmSrcPath, destWasmPath);
-} else {
-  // Release & Profiling targets: optimize via Binaryen `wasm-opt` with identical `-O1` codegen
-  const localWasmOptJs = join(pkgDir, "node_modules", "binaryen", "bin", "wasm-opt");
-  const wasmOptFlags = [
-    "-O1",
-    "--strip-dwarf",
-    ...(targetMode === "profiling" ? ["--debuginfo"] : ["--strip-producers"]),
-    "--enable-simd",
-    "--enable-bulk-memory",
-    "--enable-nontrapping-float-to-int",
-    "--enable-sign-ext",
-    "--enable-mutable-globals",
-    "-o",
-    destWasmPath,
-    wasmSrcPath,
-  ];
+// Optimize via Binaryen `wasm-opt` (`-O1`) across all targets so `dnam.wasm` stays under
+// Chromium's 8 MiB synchronous main-thread `WebAssembly.Instance` ceiling.
+const localWasmOptJs = join(pkgDir, "node_modules", "binaryen", "bin", "wasm-opt");
+const wasmOptFlags = [
+  "-O1",
+  "--strip-dwarf",
+  ...(targetMode === "release" ? ["--strip-producers"] : ["--debuginfo"]),
+  "--enable-simd",
+  "--enable-bulk-memory",
+  "--enable-nontrapping-float-to-int",
+  "--enable-sign-ext",
+  "--enable-mutable-globals",
+  "-o",
+  destWasmPath,
+  wasmSrcPath,
+];
 
-  if (existsSync(localWasmOptJs)) {
-    execFileSync(process.execPath, [localWasmOptJs, ...wasmOptFlags], {
-      cwd: pkgDir,
-      stdio: "inherit",
-    });
-  } else {
-    execFileSync("wasm-opt", wasmOptFlags, {
-      cwd: pkgDir,
-      stdio: "inherit",
-    });
-  }
+if (existsSync(localWasmOptJs)) {
+  execFileSync(process.execPath, [localWasmOptJs, ...wasmOptFlags], {
+    cwd: pkgDir,
+    stdio: "inherit",
+  });
+} else {
+  execFileSync("wasm-opt", wasmOptFlags, {
+    cwd: pkgDir,
+    stdio: "inherit",
+  });
 }

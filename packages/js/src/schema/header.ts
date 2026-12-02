@@ -128,6 +128,16 @@ function normalizeOptionalNullableFields(camel: Record<string, unknown>): void {
   setDefaultIfMissing(camel, "delayHistories", []);
   normalizeMetadataCamel(camel["metadata"]);
   normalizeControlsCamel(camel["controlsSchema"]);
+  const tiers = camel["slimmableTiers"];
+  if (tiers !== null && typeof tiers === "object") {
+    const tiersRec = tiers as Record<string, unknown>;
+    for (const tierKey of ["lite", "full", "pro", "ultra"]) {
+      const tierObj = tiersRec[tierKey];
+      if (tierObj !== null && typeof tierObj === "object") {
+        setDefaultIfMissing(tierObj as Record<string, unknown>, "fidelityProfile", null);
+      }
+    }
+  }
   const tdir = camel["tensorDirectory"];
   if (tdir !== null && typeof tdir === "object") {
     for (const sl of Object.values(tdir as Record<string, unknown>)) {

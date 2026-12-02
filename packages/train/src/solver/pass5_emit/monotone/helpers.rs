@@ -1,21 +1,25 @@
 //! Pure helpers for non-destructive Pass-5 adjacent-tier monotone enforcement
 //! (`ref[train.pipeline.host-parity-and-export]`, `ref[qual.tiers.benchmark-matrix]`).
 
+use core::cell::RefCell;
+
 use dnam_kernels::{f32_to_fp16, fp16_to_f32};
 use dnam_vm::Tier;
 use dnam_vm::bin::{DnamBinView, strip_dnam_bin_to_tier};
 
 use crate::error::TrainError;
-use crate::losses::{DrySilentGapMask, TierCertificationReport};
+use crate::losses::{DrySilentGapMask, StereoCertTargetCache, TierCertificationReport};
 
 use super::super::super::model::{
     NUM_FIR_TAPS_ULTRA, NUM_KAUTZ_PAIRS_ULTRA, SonaModelF64, TierReadoutPrefixF64,
 };
 use super::super::Pass5EmitConfig;
 use super::super::certify::{
-    MAX_INTER_TIER_LU_DRIFT, StereoCertBundle, StereoRender, TierRenderBundle,
-    calibrate_lufs_trims_from_renders, certify_all_tier_renders_stereo, certify_single_tier_stereo,
-    compute_itu_bs1770_lufs, recompute_pair_monotone, render_all_tiers, render_single_tier,
+    MAX_INTER_TIER_LU_DRIFT, RenderTierScratch, StereoCertBundle, StereoRender, TierRenderBundle,
+    calibrate_lufs_trims_from_renders, certify_all_tier_renders_stereo_with_cache,
+    certify_single_tier_stereo_with_cache, compute_itu_bs1770_lufs, raw_render_safe_to_scale,
+    recompute_pair_monotone, render_all_tiers_with_scratch, render_single_tier_with_scratch,
+    scale_raw_render_in_place_f32,
 };
 use super::super::pack::encode_model_to_dnam_bin;
 
@@ -26,13 +30,44 @@ pub(super) const TIER_FIRS: [usize; 4] = [32, 48, 96, 128];
 pub(super) const TIER_KAUTZ: [usize; 4] = [8, 12, 24, 32];
 
 pub(in crate::solver::pass5_emit) struct MonotoneEvalCtx<'a> {
-    pub in_l: &'a [f64],
-    pub in_r: &'a [f64],
+    pub in_l32: Vec<f32>,
+    pub in_r32: Vec<f32>,
     pub target_l: &'a [f64],
     pub target_r: &'a [f64],
     pub warmup: usize,
     pub gap_masks: &'a [DrySilentGapMask; 2],
     pub config: Pass5EmitConfig,
+    pub cert_cache: RefCell<StereoCertTargetCache>,
+    pub render_scratch: RefCell<RenderTierScratch>,
+}
+
+impl<'a> MonotoneEvalCtx<'a> {
+    #[cfg(test)]
+    pub(in crate::solver::pass5_emit) fn new(
+        inputs: (&'a [f64], &'a [f64]),
+        targets: (&'a [f64], &'a [f64]),
+        warmup: usize,
+        gap_masks: &'a [DrySilentGapMask; 2],
+        config: Pass5EmitConfig,
+        sample_rate_hz: f64,
+    ) -> Result<Self, TrainError> {
+        let (in_l, in_r) = inputs;
+        let (target_l, target_r) = targets;
+        let n = in_l.len().min(in_r.len());
+        let cert_cache =
+            StereoCertTargetCache::new(target_l, target_r, None, sample_rate_hz, warmup)?;
+        Ok(Self {
+            in_l32: in_l[..n].iter().map(|&v| v as f32).collect(),
+            in_r32: in_r[..n].iter().map(|&v| v as f32).collect(),
+            target_l,
+            target_r,
+            warmup,
+            gap_masks,
+            config,
+            cert_cache: RefCell::new(cert_cache),
+            render_scratch: RefCell::new(RenderTierScratch::default()),
+        })
+    }
 }
 
 pub(in crate::solver::pass5_emit) struct MonotoneState {
@@ -389,6 +424,80 @@ pub(super) fn tier_lufs_and_trim_ok(
     true
 }
 
+#[inline]
+fn exact_packed_trim_f32(val: f64) -> f32 {
+    if val.is_finite() {
+        (val as f32).clamp(0.0625, 16.0)
+    } else {
+        1.0
+    }
+}
+
+pub(in crate::solver::pass5_emit) fn re_eval_with_ctx(
+    model: &mut SonaModelF64,
+    eval: &MonotoneEvalCtx<'_>,
+) -> Result<(Vec<u8>, TierRenderBundle, StereoCertBundle), TrainError> {
+    let MonotoneEvalCtx {
+        ref in_l32,
+        ref in_r32,
+        target_l,
+        target_r,
+        warmup,
+        gap_masks,
+        config,
+        ref cert_cache,
+        ref render_scratch,
+        ..
+    } = *eval;
+    let sr_f32 = model.sample_rate_hz as f32;
+    let mut scratch = render_scratch.borrow_mut();
+    let raw_bundle = if config.calibrate_lufs_trims {
+        model.tier_gain_trim = [1.0; 4];
+        let mid_bin = encode_model_to_dnam_bin(model, config)?;
+        let mid_bundle =
+            render_all_tiers_with_scratch(&mid_bin, in_l32, in_r32, sr_f32, &mut scratch)?;
+        calibrate_lufs_trims_from_renders(model, &mid_bundle.renders, warmup);
+        Some(mid_bundle)
+    } else {
+        None
+    };
+    let final_bin = encode_model_to_dnam_bin(model, config)?;
+    let _ = DnamBinView::parse(&final_bin)?;
+    let final_bundle = if let Some(mut bdl) = raw_bundle {
+        for k in 0..4 {
+            let trim_f32 = exact_packed_trim_f32(model.tier_gain_trim[k]);
+            bdl.stripped[k] = strip_dnam_bin_to_tier(&final_bin, TIERS[k])?.to_vec();
+            if raw_render_safe_to_scale(&bdl.renders[k], trim_f32) {
+                scale_raw_render_in_place_f32(&mut bdl.renders[k], trim_f32);
+            } else {
+                let (slice, render) = render_single_tier_with_scratch(
+                    &final_bin,
+                    TIERS[k],
+                    in_l32,
+                    in_r32,
+                    sr_f32,
+                    &mut scratch,
+                )?;
+                bdl.stripped[k] = slice;
+                bdl.renders[k] = render;
+            }
+        }
+        bdl
+    } else {
+        render_all_tiers_with_scratch(&final_bin, in_l32, in_r32, sr_f32, &mut scratch)?
+    };
+    let mut cache = cert_cache.borrow_mut();
+    let cert = certify_all_tier_renders_stereo_with_cache(
+        &mut cache,
+        &final_bundle.renders,
+        target_l,
+        target_r,
+        Some(gap_masks),
+    )?;
+    Ok((final_bin, final_bundle, cert))
+}
+
+#[cfg(test)]
 pub(super) fn re_eval(
     model: &mut SonaModelF64,
     in_l: &[f64],
@@ -398,34 +507,16 @@ pub(super) fn re_eval(
     warmup: usize,
     config: Pass5EmitConfig,
 ) -> Result<(Vec<u8>, TierRenderBundle, StereoCertBundle), TrainError> {
-    let sr_f32 = model.sample_rate_hz as f32;
-    model.tier_gain_trim = [1.0; 4];
-    if config.calibrate_lufs_trims {
-        let mid_bin = encode_model_to_dnam_bin(model, config)?;
-        let mid_bundle = render_all_tiers(&mid_bin, in_l, in_r, sr_f32)?;
-        calibrate_lufs_trims_from_renders(model, &mid_bundle.renders, warmup);
-    }
-    let final_bin = encode_model_to_dnam_bin(model, config)?;
-    let _ = DnamBinView::parse(&final_bin)?;
-    let final_bundle = render_all_tiers(&final_bin, in_l, in_r, sr_f32)?;
-    let n = in_l
-        .len()
-        .min(in_r.len())
-        .min(target_l.len())
-        .min(target_r.len());
-    let gap_masks = [
-        DrySilentGapMask::detect(&in_l[..n], &target_l[..n], warmup, model.sample_rate_hz),
-        DrySilentGapMask::detect(&in_r[..n], &target_r[..n], warmup, model.sample_rate_hz),
-    ];
-    let cert = certify_all_tier_renders_stereo(
-        &final_bundle.renders,
-        target_l,
-        target_r,
-        model.sample_rate_hz,
+    let gaps = [DrySilentGapMask::default(), DrySilentGapMask::default()];
+    let eval = MonotoneEvalCtx::new(
+        (in_l, in_r),
+        (target_l, target_r),
         warmup,
-        Some(&gap_masks),
+        &gaps,
+        config,
+        model.sample_rate_hz,
     )?;
-    Ok((final_bin, final_bundle, cert))
+    re_eval_with_ctx(model, &eval)
 }
 
 #[inline]
@@ -517,20 +608,22 @@ pub(super) fn re_eval_dirty(
     }
 
     let MonotoneEvalCtx {
-        in_l,
-        in_r,
+        ref in_l32,
+        ref in_r32,
         target_l,
         target_r,
         warmup,
         gap_masks,
         config,
+        ref cert_cache,
+        ref render_scratch,
+        ..
     } = *eval;
     let sr_f64 = model.sample_rate_hz;
     let sr_f32 = sr_f64 as f32;
-    let n = in_l.len().min(in_r.len());
-    let in_l32: Vec<f32> = in_l[..n].iter().map(|&v| v as f32).collect();
-    let in_r32: Vec<f32> = in_r[..n].iter().map(|&v| v as f32).collect();
+    let mut scratch = render_scratch.borrow_mut();
 
+    let mut raw_renders: [Option<StereoRender>; 4] = Default::default();
     if config.calibrate_lufs_trims {
         for (k, trim) in model.tier_gain_trim.iter_mut().enumerate() {
             if (eff_mask & (1_u8 << k)) != 0 {
@@ -539,9 +632,17 @@ pub(super) fn re_eval_dirty(
         }
         let mid_bin = encode_model_to_dnam_bin(model, config)?;
         let lufs_ultra = if (eff_mask & (1_u8 << 3)) != 0 {
-            let (_, render_u) =
-                render_single_tier(&mid_bin, Tier::Ultra, &in_l32, &in_r32, sr_f32)?;
-            compute_itu_bs1770_lufs(&render_u.0, &render_u.1, sr_f64, warmup)
+            let (_, render_u) = render_single_tier_with_scratch(
+                &mid_bin,
+                Tier::Ultra,
+                in_l32,
+                in_r32,
+                sr_f32,
+                &mut scratch,
+            )?;
+            let lufs_u = compute_itu_bs1770_lufs(&render_u.0, &render_u.1, sr_f64, warmup);
+            raw_renders[3] = Some(render_u);
+            lufs_u
         } else {
             prev.cert.tier_lufs[3]
         };
@@ -550,13 +651,20 @@ pub(super) fn re_eval_dirty(
                 if (eff_mask & (1_u8 << k)) == 0 {
                     continue;
                 }
-                let (_, render_k) =
-                    render_single_tier(&mid_bin, TIERS[k], &in_l32, &in_r32, sr_f32)?;
+                let (_, render_k) = render_single_tier_with_scratch(
+                    &mid_bin,
+                    TIERS[k],
+                    in_l32,
+                    in_r32,
+                    sr_f32,
+                    &mut scratch,
+                )?;
                 let lufs_k = compute_itu_bs1770_lufs(&render_k.0, &render_k.1, sr_f64, warmup);
                 if lufs_k > -100.0 {
                     let delta_lu = (lufs_ultra - lufs_k).clamp(-12.0, 12.0);
                     model.tier_gain_trim[k] = 10.0_f64.powf(delta_lu / 20.0).clamp(0.0625, 16.0);
                 }
+                raw_renders[k] = Some(render_k);
             }
         }
     }
@@ -566,18 +674,34 @@ pub(super) fn re_eval_dirty(
 
     let mut cert = prev.cert.clone();
     let mut dirty_renders: [Option<(Vec<f64>, Vec<f64>)>; 4] = Default::default();
+    let mut cache = cert_cache.borrow_mut();
     for k in 0..4 {
         if (eff_mask & (1_u8 << k)) == 0 {
             continue;
         }
-        let (_, render) = render_single_tier(&final_bin, TIERS[k], &in_l32, &in_r32, sr_f32)?;
-        let (lufs, worst, rep_l, rep_r) = certify_single_tier_stereo(
+        let trim_f32 = exact_packed_trim_f32(model.tier_gain_trim[k]);
+        let render = if let Some(mut raw) = raw_renders[k].take()
+            && raw_render_safe_to_scale(&raw, trim_f32)
+        {
+            scale_raw_render_in_place_f32(&mut raw, trim_f32);
+            raw
+        } else {
+            render_single_tier_with_scratch(
+                &final_bin,
+                TIERS[k],
+                in_l32,
+                in_r32,
+                sr_f32,
+                &mut scratch,
+            )?
+            .1
+        };
+        let (lufs, worst, rep_l, rep_r) = certify_single_tier_stereo_with_cache(
+            &mut cache,
             TIERS[k],
             &render,
             target_l,
             target_r,
-            sr_f64,
-            warmup,
             Some(gap_masks),
         )?;
         cert.tier_lufs[k] = lufs;
@@ -659,15 +783,15 @@ mod tests {
         materialize_tier_overrides(&mut base);
         let cfg = Pass5EmitConfig::default();
         let gap_masks = [DrySilentGapMask::default(), DrySilentGapMask::default()];
-        let eval = MonotoneEvalCtx {
-            in_l: &in_l,
-            in_r: &in_r,
-            target_l: &tgt_l,
-            target_r: &tgt_r,
-            warmup: 64,
-            gap_masks: &gap_masks,
-            config: cfg,
-        };
+        let eval = MonotoneEvalCtx::new(
+            (&in_l, &in_r),
+            (&tgt_l, &tgt_r),
+            64,
+            &gap_masks,
+            cfg,
+            base.sample_rate_hz,
+        )
+        .unwrap();
         let (init_bin, init_bdl, init_cert) =
             re_eval(&mut base, &in_l, &in_r, &tgt_l, &tgt_r, 64, cfg).unwrap();
         let mut state = MonotoneState {

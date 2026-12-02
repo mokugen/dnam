@@ -20,7 +20,9 @@ use super::super::adjoints::{eval_kautz_bank_stereo_v4_and_adjoint, eval_ro_pole
 use super::super::causal_loop::assemble_causal_loop_adjoint;
 use super::super::crossbar::assemble_crossbar_adjoint;
 use super::super::op_n_pre::eval_op_n_pre_and_adjoint;
-use super::super::op_t_quad::{OpTQuadAdjointSlices, eval_op_t_bank_stereo_and_adjoint};
+use super::super::op_t_quad::{
+    OpTBankEvalSpec, OpTQuadAdjointSlices, eval_op_t_bank_stereo_with_cb_lfo_and_adjoint,
+};
 use super::super::sensory::eval_sensory_quad_and_adjoint;
 use super::Pass2EvalBuffers;
 use super::core_adj::{
@@ -116,13 +118,16 @@ pub fn assemble_pass2_gradients(
     let mut gx_r: Vec<f64> = gr_pad.iter().map(|&v| dry_mix * v).collect();
     let gl_wet: Vec<f64> = gl_pad.iter().map(|&v| wet_scale * v).collect();
     let gr_wet: Vec<f64> = gr_pad.iter().map(|&v| wet_scale * v).collect();
-    let (_, _, d_op_t) = eval_op_t_bank_stereo_and_adjoint(
-        &buf.x_tank_l,
-        &buf.x_tank_r,
+    let cb_lfo_ctx = model.extract_cb_lfo_context();
+    let (_, _, d_op_t) = eval_op_t_bank_stereo_with_cb_lfo_and_adjoint(
+        (&buf.x_tank_l, &buf.x_tank_r),
         &model.transport_quads,
-        active_opt,
-        model.sample_rate_hz,
-        model.dc_blocker_pole_5hz,
+        OpTBankEvalSpec {
+            active_quads: active_opt,
+            sample_rate_hz: model.sample_rate_hz,
+            wet_dc_pole_48k: model.dc_blocker_pole_5hz,
+            cb_lfo: &cb_lfo_ctx,
+        },
         Some(OpTQuadAdjointSlices {
             d_out_l: &gl_wet,
             d_out_r: &gr_wet,

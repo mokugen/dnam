@@ -313,6 +313,7 @@ pub fn testing_reference_header_json(kind: Option<String>) -> Result<String> {
                         validation_esr_db: -42.0,
                         arena_end_byte_offset: ARENA_OFFSET_LITE_END,
                         prefix_crc32c: 101,
+                        fidelity_profile: None,
                     },
                     full: TierProfile {
                         feature_bus_dim: 128,
@@ -329,6 +330,7 @@ pub fn testing_reference_header_json(kind: Option<String>) -> Result<String> {
                         validation_esr_db: -46.0,
                         arena_end_byte_offset: ARENA_OFFSET_FULL_END,
                         prefix_crc32c: 202,
+                        fidelity_profile: None,
                     },
                     pro: TierProfile {
                         feature_bus_dim: 192,
@@ -345,6 +347,7 @@ pub fn testing_reference_header_json(kind: Option<String>) -> Result<String> {
                         validation_esr_db: -49.0,
                         arena_end_byte_offset: ARENA_OFFSET_PRO_END,
                         prefix_crc32c: 303,
+                        fidelity_profile: None,
                     },
                     ultra: TierProfile {
                         feature_bus_dim: 256,
@@ -361,6 +364,7 @@ pub fn testing_reference_header_json(kind: Option<String>) -> Result<String> {
                         validation_esr_db: -52.0,
                         arena_end_byte_offset: ARENA_OFFSET_ULTRA_END,
                         prefix_crc32c: 404,
+                        fidelity_profile: None,
                     },
                 },
                 controls_schema: vec![

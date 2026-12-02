@@ -153,7 +153,8 @@ pub fn eval_op_t_transport_and_adjoint(
         MIN_DELAY_CROSSBAR_SAMP,
         (n.saturating_sub(3) as f64).max(MIN_DELAY_CROSSBAR_SAMP),
     );
-    let gl = g_loop.clamp(0.0, f64::from(TANK_MAX_G_LIN_F32));
+    let g_max = f64::from(TANK_MAX_G_LIN_F32);
+    let gl = g_loop.clamp(-g_max, g_max);
     let dp = damp_pole.clamp(0.0, 0.9995);
     let one_m_dp = 1.0 - dp;
     let sigma_sat = 0.984_375_f64;

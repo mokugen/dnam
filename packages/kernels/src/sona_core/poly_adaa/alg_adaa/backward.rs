@@ -3,7 +3,7 @@
 //! Gauss-Legendre quadrature (`0 FDIV`, `0 FSQRT`, `0 f64`, `0` dynamic indexing,
 //! `ref[dsp.op-n.polyadaa.rail-crossing]`, `ref[repo.code.constant-eval-and-derivations]`).
 
-use crate::simd::{GpuVec4, KernelVec4, const_abs_f32};
+use crate::simd::{const_abs_f32, scalar_rcp_ge1_nr3_f32, scalar_rsqrt_pos_nr3_f32};
 
 use super::scrub_clamped_alg_endpoint_f32;
 
@@ -69,12 +69,12 @@ pub struct AlgAdaa1BackwardOut {
 
 #[inline(always)]
 fn rsqrt_nr3_f32(x: f32) -> f32 {
-    GpuVec4::splat(x).rsqrt_pos_nr3().to_array()[0]
+    scalar_rsqrt_pos_nr3_f32(x)
 }
 
 #[inline(always)]
 fn rcp_ge1_nr3_f32(x: f32) -> f32 {
-    GpuVec4::splat(x).rcp_ge1_nr3().to_array()[0]
+    scalar_rcp_ge1_nr3_f32(x)
 }
 
 #[inline(always)]

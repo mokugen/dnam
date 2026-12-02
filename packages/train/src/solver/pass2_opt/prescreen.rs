@@ -12,7 +12,7 @@ use crate::runner::{PrescreenInput, TrainRunner};
 
 use super::super::model::{CoreQuadF64, SonaModelF64, StereoTrainingPairs};
 use super::Pass2OptConfig;
-use super::eval::eval_model_pass2_audio;
+use super::eval::eval_model_pass2_audio_with_checkpoints;
 use super::theta::TIER_QUADS;
 use super::varpro_sync::{VarProSyncCtx, materialize_tier_view, refresh_tier_readouts_varpro};
 
@@ -601,8 +601,14 @@ pub(super) fn prescreen_top_k_diverse(
             cand.w_ro[0][7] = init_w;
         }
         let view = materialize_tier_view(&cand, eval_ti);
-        let buf =
-            eval_model_pass2_audio(runner, &view, prefix_pairs.in_l, prefix_pairs.in_r, q_count)?;
+        let buf = eval_model_pass2_audio_with_checkpoints(
+            runner,
+            &view,
+            prefix_pairs.in_l,
+            prefix_pairs.in_r,
+            q_count,
+            false,
+        )?;
         let loss = prefix_loss
             .eval_and_adjoint(&buf.pred_l, &buf.pred_r, &w0, None, None)?
             .total;
@@ -626,20 +632,27 @@ pub(super) fn prescreen_top_k_diverse(
         );
         let mut baseline = seeded_base.clone();
         let view = materialize_tier_view(&baseline, eval_ti);
-        let buf =
-            eval_model_pass2_audio(runner, &view, prefix_pairs.in_l, prefix_pairs.in_r, q_count)?;
+        let buf = eval_model_pass2_audio_with_checkpoints(
+            runner,
+            &view,
+            prefix_pairs.in_l,
+            prefix_pairs.in_r,
+            q_count,
+            false,
+        )?;
         let loss = prefix_loss
             .eval_and_adjoint(&buf.pred_l, &buf.pred_r, &w0, None, None)?
             .total;
         if loss.is_finite() {
             let _ = refresh_tier_readouts_varpro(&ctx, &mut baseline, eval_ti, sync_top)?;
             let b_view = materialize_tier_view(&baseline, eval_ti);
-            let b_buf = eval_model_pass2_audio(
+            let b_buf = eval_model_pass2_audio_with_checkpoints(
                 runner,
                 &b_view,
                 prefix_pairs.in_l,
                 prefix_pairs.in_r,
                 q_count,
+                false,
             )?;
             let b_loss = prefix_loss
                 .eval_and_adjoint(&b_buf.pred_l, &b_buf.pred_r, &w0, None, None)?

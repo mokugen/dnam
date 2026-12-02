@@ -2,7 +2,7 @@
 //! and `zerocopy` byte decoding (`ref[train.pipeline.webgpu-scans-and-ozaki]`).
 
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
-use zerocopy::{FromBytes, Immutable, IntoBytes};
+use zerocopy::{Immutable, IntoBytes};
 
 use crate::error::TrainError;
 
@@ -18,66 +18,56 @@ pub(crate) fn as_bytes<T: IntoBytes + Immutable>(slice: &[T]) -> &[u8] {
 
 /// Decodes a `zerocopy` `[f32; 4]` vector from mapped GPU bytes (`0` manual `from_le_bytes`).
 pub(crate) fn read_vec4_vec(bytes: &[u8]) -> Result<Vec<[f32; 4]>, TrainError> {
-    let (chunks, rem) = bytes.as_chunks::<16>();
-    if !rem.is_empty() {
+    if !bytes.len().is_multiple_of(16) {
         return Err(TrainError::GpuBufferMapFailed(
             "unaligned [f32; 4] readback",
         ));
     }
-    Ok(chunks
-        .iter()
-        .filter_map(|c| <[f32; 4]>::read_from_bytes(c).ok())
-        .collect())
+    let mut out = vec![[0.0_f32; 4]; bytes.len() / 16];
+    out.as_mut_bytes().copy_from_slice(bytes);
+    Ok(out)
 }
 
 /// Decodes a `zerocopy` `[f32; 2]` vector from mapped GPU bytes.
 pub(crate) fn read_vec2_vec(bytes: &[u8]) -> Result<Vec<[f32; 2]>, TrainError> {
-    let (chunks, rem) = bytes.as_chunks::<8>();
-    if !rem.is_empty() {
+    if !bytes.len().is_multiple_of(8) {
         return Err(TrainError::GpuBufferMapFailed(
             "unaligned [f32; 2] readback",
         ));
     }
-    Ok(chunks
-        .iter()
-        .filter_map(|c| <[f32; 2]>::read_from_bytes(c).ok())
-        .collect())
+    let mut out = vec![[0.0_f32; 2]; bytes.len() / 8];
+    out.as_mut_bytes().copy_from_slice(bytes);
+    Ok(out)
 }
 
 /// Decodes a `zerocopy` `f32` vector from mapped GPU bytes.
 pub(crate) fn read_f32_vec(bytes: &[u8]) -> Result<Vec<f32>, TrainError> {
-    let (chunks, rem) = bytes.as_chunks::<4>();
-    if !rem.is_empty() {
+    if !bytes.len().is_multiple_of(4) {
         return Err(TrainError::GpuBufferMapFailed("unaligned f32 readback"));
     }
-    Ok(chunks
-        .iter()
-        .filter_map(|c| f32::read_from_bytes(c).ok())
-        .collect())
+    let mut out = vec![0.0_f32; bytes.len() / 4];
+    out.as_mut_bytes().copy_from_slice(bytes);
+    Ok(out)
 }
 
 /// Decodes a `zerocopy` `i32` vector from mapped GPU bytes.
 pub(crate) fn read_i32_vec(bytes: &[u8]) -> Result<Vec<i32>, TrainError> {
-    let (chunks, rem) = bytes.as_chunks::<4>();
-    if !rem.is_empty() {
+    if !bytes.len().is_multiple_of(4) {
         return Err(TrainError::GpuBufferMapFailed("unaligned i32 readback"));
     }
-    Ok(chunks
-        .iter()
-        .filter_map(|c| i32::read_from_bytes(c).ok())
-        .collect())
+    let mut out = vec![0_i32; bytes.len() / 4];
+    out.as_mut_bytes().copy_from_slice(bytes);
+    Ok(out)
 }
 
 /// Decodes a `zerocopy` `u32` vector from mapped GPU bytes.
 pub(crate) fn read_u32_vec(bytes: &[u8]) -> Result<Vec<u32>, TrainError> {
-    let (chunks, rem) = bytes.as_chunks::<4>();
-    if !rem.is_empty() {
+    if !bytes.len().is_multiple_of(4) {
         return Err(TrainError::GpuBufferMapFailed("unaligned u32 readback"));
     }
-    Ok(chunks
-        .iter()
-        .filter_map(|c| u32::read_from_bytes(c).ok())
-        .collect())
+    let mut out = vec![0_u32; bytes.len() / 4];
+    out.as_mut_bytes().copy_from_slice(bytes);
+    Ok(out)
 }
 
 /// Allocates a 4-byte-aligned GPU storage buffer (`>= 16 B` so empty slices bind safely).
@@ -171,6 +161,12 @@ mod tests {
 
     #[test]
     fn test_dispatch_readback_alignment_and_binding_cap_errors() {
+        assert_eq!(as_bytes(&[1.0_f32, 2.0_f32]).len(), 8);
+        assert_eq!(read_vec4_vec(&[0_u8; 16]).unwrap(), vec![[0.0_f32; 4]]);
+        assert_eq!(read_vec2_vec(&[0_u8; 8]).unwrap(), vec![[0.0_f32; 2]]);
+        assert_eq!(read_f32_vec(&[0_u8; 4]).unwrap(), vec![0.0_f32]);
+        assert_eq!(read_i32_vec(&[0_u8; 4]).unwrap(), vec![0_i32]);
+        assert_eq!(read_u32_vec(&[0_u8; 4]).unwrap(), vec![0_u32]);
         assert!(matches!(
             read_vec4_vec(&[0_u8; 3]),
             Err(TrainError::GpuBufferMapFailed(_))
@@ -185,6 +181,10 @@ mod tests {
         ));
         assert!(matches!(
             read_i32_vec(&[0_u8; 3]),
+            Err(TrainError::GpuBufferMapFailed(_))
+        ));
+        assert!(matches!(
+            read_u32_vec(&[0_u8; 3]),
             Err(TrainError::GpuBufferMapFailed(_))
         ));
         if let Ok(ctx) = WgpuContext::try_new() {

@@ -340,6 +340,41 @@ impl MinPhaseErbletBank {
         &self.band_plans[self.bands[band_idx].plan_idx].1
     }
 
+    /// Evaluates only the paired global forward FFT into `out.spec_{l,r}`, skipping the `36`
+    /// critically decimated ERBlet subband IFFTs when only global spectral terms are active.
+    pub fn forward_global_stereo(
+        &self,
+        left: &[f64],
+        right: &[f64],
+        ws: &mut ErbletWorkspace,
+        out: &mut ErbletStereoOutputs,
+    ) -> Result<(), TrainError> {
+        if left.len() != self.sig_len || right.len() != self.sig_len {
+            return Err(TrainError::InvalidDimensions {
+                context: "MinPhaseErbletBank::forward_global_stereo(signal)",
+                expected: self.sig_len,
+                actual: left.len().min(right.len()),
+            });
+        }
+        let half = self.n_fft / 2 + 1;
+        if out.spec_l_re.len() != half || ws.fft_ws.fft_re.len() != self.n_fft {
+            return Err(TrainError::InvalidDimensions {
+                context: "MinPhaseErbletBank::forward_global_stereo(workspace/out)",
+                expected: self.n_fft,
+                actual: out.spec_l_re.len(),
+            });
+        }
+        paired_real_forward_unwindowed(
+            &self.plan_global,
+            left,
+            Some(right),
+            &mut ws.fft_ws,
+            (&mut out.spec_l_re, &mut out.spec_l_im),
+            Some((&mut out.spec_r_re, &mut out.spec_r_im)),
+        );
+        Ok(())
+    }
+
     /// Evaluates one paired global FFT + 36 critically decimated stereo analytic ERBlet subbands.
     pub fn forward_stereo(
         &self,
@@ -478,6 +513,43 @@ impl MinPhaseErbletBank {
             &self.plan_global,
             (&ws.grad_xl_re, &ws.grad_xl_im),
             Some((&ws.grad_xr_re, &ws.grad_xr_im)),
+            &mut ws.fft_ws,
+            grad_l_out,
+            Some(grad_r_out),
+        );
+        Ok(())
+    }
+
+    /// Reverse-mode adjoint mapping global-spectrum gradients only (`grads.spec_{l,r}`) into
+    /// `(grad_l_out, grad_r_out)`, skipping all `36` subband FFTs when `!weights.needs_bands()`.
+    pub fn backward_global_stereo(
+        &self,
+        grads: &ErbletStereoGrads,
+        ws: &mut ErbletWorkspace,
+        grad_l_out: &mut [f64],
+        grad_r_out: &mut [f64],
+    ) -> Result<(), TrainError> {
+        if grad_l_out.len() != self.sig_len || grad_r_out.len() != self.sig_len {
+            return Err(TrainError::InvalidDimensions {
+                context: "MinPhaseErbletBank::backward_global_stereo(grad_out)",
+                expected: self.sig_len,
+                actual: grad_l_out.len().min(grad_r_out.len()),
+            });
+        }
+        let half = self.n_fft / 2 + 1;
+        if grads.spec_l_re.len() != half || ws.grad_xl_re.len() != half {
+            return Err(TrainError::InvalidDimensions {
+                context: "MinPhaseErbletBank::backward_global_stereo(grads/workspace)",
+                expected: half,
+                actual: grads.spec_l_re.len(),
+            });
+        }
+        grad_l_out.fill(0.0);
+        grad_r_out.fill(0.0);
+        paired_real_backward_unwindowed(
+            &self.plan_global,
+            (&grads.spec_l_re, &grads.spec_l_im),
+            Some((&grads.spec_r_re, &grads.spec_r_im)),
             &mut ws.fft_ws,
             grad_l_out,
             Some(grad_r_out),
@@ -657,5 +729,83 @@ mod tests {
                 "sig_len={sig_len}: linear adjoint mismatch lhs={lhs} rhs={rhs} rel={rel:.3e}"
             );
         }
+    }
+
+    #[test]
+    fn test_min_phase_erblet_global_only_parity_and_dimension_guards() {
+        let sig_len = 256_usize;
+        let bank = MinPhaseErbletBank::new(sig_len, 48_000.0).unwrap();
+        let mut ws = ErbletWorkspace::new(&bank);
+        let mut out_full = ErbletStereoOutputs::new(&bank);
+        let mut out_global = ErbletStereoOutputs::new(&bank);
+        let mut grads = ErbletStereoGrads::new(&bank);
+        let mut rng = 0x5EED_CAFE_BABE_1234_u64;
+        let xl: Vec<f64> = (0..sig_len).map(|_| next_u64(&mut rng)).collect();
+        let xr: Vec<f64> = (0..sig_len).map(|_| next_u64(&mut rng)).collect();
+
+        bank.forward_stereo(&xl, &xr, &mut ws, &mut out_full)
+            .unwrap();
+        bank.forward_global_stereo(&xl, &xr, &mut ws, &mut out_global)
+            .unwrap();
+        assert_eq!(out_global.spec_l_re, out_full.spec_l_re);
+        assert_eq!(out_global.spec_l_im, out_full.spec_l_im);
+        assert_eq!(out_global.spec_r_re, out_full.spec_r_re);
+        assert_eq!(out_global.spec_r_im, out_full.spec_r_im);
+
+        for k in 0..grads.spec_l_re.len() {
+            grads.spec_l_re[k] = next_u64(&mut rng);
+            grads.spec_l_im[k] = next_u64(&mut rng);
+            grads.spec_r_re[k] = next_u64(&mut rng);
+            grads.spec_r_im[k] = next_u64(&mut rng);
+        }
+        let mut gl_full = vec![0.0_f64; sig_len];
+        let mut gr_full = vec![0.0_f64; sig_len];
+        let mut gl_glob = vec![0.0_f64; sig_len];
+        let mut gr_glob = vec![0.0_f64; sig_len];
+        bank.backward_stereo(&grads, &mut ws, &mut gl_full, &mut gr_full)
+            .unwrap();
+        bank.backward_global_stereo(&grads, &mut ws, &mut gl_glob, &mut gr_glob)
+            .unwrap();
+        assert_eq!(gl_glob, gl_full);
+        assert_eq!(gr_glob, gr_full);
+
+        // Dimension error guards across both full-band and global-only paths.
+        let short_sig = vec![0.0_f64; sig_len - 1];
+        assert!(matches!(
+            bank.forward_global_stereo(&short_sig, &xr, &mut ws, &mut out_global),
+            Err(TrainError::InvalidDimensions { .. })
+        ));
+        assert!(matches!(
+            bank.forward_stereo(&short_sig, &xr, &mut ws, &mut out_full),
+            Err(TrainError::InvalidDimensions { .. })
+        ));
+        assert!(matches!(
+            bank.backward_stereo(&grads, &mut ws, &mut vec![0.0; sig_len - 1], &mut gr_full),
+            Err(TrainError::InvalidDimensions { .. })
+        ));
+        assert!(matches!(
+            bank.backward_global_stereo(&grads, &mut ws, &mut vec![0.0; sig_len - 1], &mut gr_glob),
+            Err(TrainError::InvalidDimensions { .. })
+        ));
+
+        out_global.spec_l_re.clear();
+        assert!(matches!(
+            bank.forward_global_stereo(&xl, &xr, &mut ws, &mut out_global),
+            Err(TrainError::InvalidDimensions { .. })
+        ));
+        out_full.spec_l_re.clear();
+        assert!(matches!(
+            bank.forward_stereo(&xl, &xr, &mut ws, &mut out_full),
+            Err(TrainError::InvalidDimensions { .. })
+        ));
+        grads.spec_l_re.clear();
+        assert!(matches!(
+            bank.backward_stereo(&grads, &mut ws, &mut gl_full, &mut gr_full),
+            Err(TrainError::InvalidDimensions { .. })
+        ));
+        assert!(matches!(
+            bank.backward_global_stereo(&grads, &mut ws, &mut gl_glob, &mut gr_glob),
+            Err(TrainError::InvalidDimensions { .. })
+        ));
     }
 }

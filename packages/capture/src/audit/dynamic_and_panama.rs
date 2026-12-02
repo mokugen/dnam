@@ -13,12 +13,13 @@ pub use panama::append_panama_prescriptions;
 
 use dnam_engine::schema::DnamError;
 use dnam_train::{
-    DynamicCornerViolation, check_corner_dynamic_stability, compute_dynamic_excursion_bounds_32,
-    eval_static_control_bus_targets, verify_extreme_corners_zero_dc_256,
+    DynamicCornerViolation, check_corner_dynamic_stability_67,
+    compute_dynamic_excursion_bounds_67_for_tier, eval_static_control_bus_targets_67,
+    verify_extreme_corners_zero_dc_256,
 };
 use dnam_vm::Tier;
 use dnam_vm::bin::DnamBinView;
-use dnam_vm::control::ControlBus;
+use dnam_vm::control::{ControlBus, GRA_OUT_DELTA_DIM};
 use dnam_vm::math::DefaultMathBackend;
 
 use crate::proj::schema::DnamProjManifest;
@@ -50,6 +51,7 @@ fn push_unique_tag(tags: &mut Vec<String>, tag: &str) {
 #[derive(Default)]
 struct ViolationSlots {
     slot_mask: u32,
+    gra_ext_mask: u64,
     scale_global_stage_latent: bool,
     contract_slot31_and_all_gra: bool,
     scale_all_stage_latent: bool,
@@ -66,18 +68,32 @@ fn collect_violation_slots(violations: &[DynamicCornerViolation]) -> ViolationSl
                     out.contract_slot31_and_all_gra = true;
                 }
             }
+            DynamicCornerViolation::GraExtendedRowBound { row, .. } => {
+                if (32..GRA_OUT_DELTA_DIM).contains(&row) {
+                    out.gra_ext_mask |= 1_u64 << (row - 32);
+                }
+            }
             DynamicCornerViolation::KautzPoleRadius { .. } => {
                 out.slot_mask |= 1_u32 << 11;
                 out.scale_global_stage_latent = true;
             }
-            DynamicCornerViolation::TransportDampPole { .. } => {
+            DynamicCornerViolation::TransportDampPole { quad_index, .. } => {
                 out.slot_mask |= 1_u32 << 21;
+                if quad_index < 4 {
+                    out.gra_ext_mask |= 1_u64 << (51 + quad_index * 4 + 2 - 32);
+                }
             }
-            DynamicCornerViolation::TransportDelayFloor { .. } => {
+            DynamicCornerViolation::TransportDelayFloor { quad_index, .. } => {
                 out.slot_mask |= (1_u32 << 12) | (1_u32 << 17) | (1_u32 << 20);
+                if quad_index < 4 {
+                    out.gra_ext_mask |= 1_u64 << (51 + quad_index * 4 - 32);
+                }
             }
-            DynamicCornerViolation::TransportLoopGain { .. } => {
+            DynamicCornerViolation::TransportLoopGain { quad_index, .. } => {
                 out.slot_mask |= 1_u32 << 13;
+                if quad_index < 4 {
+                    out.gra_ext_mask |= 1_u64 << (51 + quad_index * 4 + 1 - 32);
+                }
             }
             DynamicCornerViolation::TransportAllpassGain { .. } => {
                 out.slot_mask |= 1_u32 << 25;
@@ -114,23 +130,36 @@ pub fn audit_dynamic_corners_and_zero_dc(
         let view = DnamBinView::parse(dnam_bin).map_err(map_err)?;
         let n_ctrl = usize::from(view.header.num_controls.get());
         let corners = build_extreme_valid_corners(view.control_descriptors, n_ctrl);
-        let delta_32 = compute_dynamic_excursion_bounds_32(&view);
+        let mut delta_32_max = [0.0_f64; 32];
 
         let mut all_violations = Vec::new();
         let mut static_breach_mask = 0_u32;
         for tier in checked_tiers(view.retained_tier) {
+            let delta_67 = compute_dynamic_excursion_bounds_67_for_tier(&view, tier);
+            for (dst, &src) in delta_32_max.iter_mut().zip(delta_67[..32].iter()) {
+                if !dst.is_finite() || !src.is_finite() {
+                    *dst = f64::INFINITY;
+                } else {
+                    *dst = (*dst).max(src);
+                }
+            }
             let mut bus =
                 ControlBus::<DefaultMathBackend>::from_dnam_bin_owned(&view, tier, 48_000.0)
                     .map_err(map_err)?;
             for corner in &corners {
                 let (static_t, static_z) =
-                    eval_static_control_bus_targets(&mut bus, corner).map_err(map_err)?;
-                let rep = check_corner_dynamic_stability(
-                    &view, tier, &static_t, &static_z, &delta_32, true,
+                    eval_static_control_bus_targets_67(&mut bus, corner).map_err(map_err)?;
+                let rep = check_corner_dynamic_stability_67(
+                    &view, tier, &static_t, &static_z, &delta_67, true,
                 );
                 if !rep.passed {
-                    let static_rep = check_corner_dynamic_stability(
-                        &view, tier, &static_t, &static_z, &[0.0; 32], true,
+                    let static_rep = check_corner_dynamic_stability_67(
+                        &view,
+                        tier,
+                        &static_t,
+                        &static_z,
+                        &[0.0; GRA_OUT_DELTA_DIM],
+                        true,
                     );
                     let static_slots = collect_violation_slots(&static_rep.violations);
                     static_breach_mask |= static_slots.slot_mask;
@@ -153,7 +182,7 @@ pub fn audit_dynamic_corners_and_zero_dc(
                 dnam_bin,
                 &slots,
                 static_breach_mask,
-                &delta_32,
+                &delta_32_max,
                 scale,
             )?;
             if contracted {
@@ -214,8 +243,11 @@ mod tests {
     use super::*;
     use crate::proj::vault::initialize_backbone_dnam_bin_if_needed;
     use dnam_kernels::fp16_to_f32;
+    use dnam_train::compute_dynamic_excursion_bounds_67;
     use dnam_vm::bin::{Arena0LiteWire, Arena3UltraDeltaWire, DnamBinBuildInput, encode_dnam_bin};
-    use dnam_vm::control::bus::load::wire_gra::{decode_gra_weights, encode_inline_gra0_lite};
+    use dnam_vm::control::bus::load::wire_gra::{
+        decode_gra_weights, encode_inline_gra0_lite, encode_overflow_gra_stream_into,
+    };
     use dnam_vm::control::{
         ControlClampDescriptor, GRA_OUT_DELTA_DIM, GraBaseWeights, GraUltraWeights,
     };
@@ -375,16 +407,16 @@ mod tests {
 
         let n_ctrl = usize::from(audited.header.num_controls.get());
         let corners = build_extreme_valid_corners(audited.control_descriptors, n_ctrl);
-        let delta_32 = compute_dynamic_excursion_bounds_32(&audited);
+        let delta_67 = compute_dynamic_excursion_bounds_67(&audited);
         for tier in [Tier::Lite, Tier::Ultra] {
             let mut bus =
                 ControlBus::<DefaultMathBackend>::from_dnam_bin_owned(&audited, tier, 48_000.0)
                     .unwrap();
             for corner in &corners {
                 let (static_t, static_z) =
-                    eval_static_control_bus_targets(&mut bus, corner).unwrap();
-                let rep = check_corner_dynamic_stability(
-                    &audited, tier, &static_t, &static_z, &delta_32, true,
+                    eval_static_control_bus_targets_67(&mut bus, corner).unwrap();
+                let rep = check_corner_dynamic_stability_67(
+                    &audited, tier, &static_t, &static_z, &delta_67, true,
                 );
                 assert!(rep.passed && rep.violations.is_empty());
             }
@@ -530,5 +562,85 @@ mod tests {
         let mut manifest = DnamProjManifest::default_reference();
         let err = audit_dynamic_corners_and_zero_dc(&mut manifest, &mut dbin, true).unwrap_err();
         assert!(format!("{err}").contains("[CLAMP-DYNAMIC]"));
+    }
+
+    #[test]
+    fn test_audit_dynamic_corners_contracts_lite_base_gra_when_ultra_is_small() {
+        let base_bin = initialize_backbone_dnam_bin_if_needed(None).unwrap();
+        let v0 = DnamBinView::parse(&base_bin).unwrap();
+        let mut a0 = *v0.arena0;
+        let a1 = *v0.arena1.unwrap();
+        let a2 = *v0.arena2.unwrap();
+        let a3 = *v0.arena3.unwrap();
+        a0.transport_lite.g_loop = F32::new(0.5);
+
+        let mut gra_base = mk_test_gra_base();
+        gra_base.dyn_gate.w_lfo_base[0] = 1.0;
+        gra_base.dyn_gate.dyn_to_out[13][0] = 0.8;
+
+        let mut gra_ultra = GraUltraWeights::zeros(GraTierProfile::Ultra);
+        gra_ultra.active = true;
+        gra_ultra.xi_dim = 1;
+        gra_ultra.w_in[0][0] = 2.0;
+        gra_ultra.w_g[0][0] = 2.0;
+        gra_ultra.w_v[0][0] = 2.0;
+        gra_ultra.w_o[0][0] = 2.0;
+        gra_ultra.w_num[1][0] = 4.0;
+        gra_ultra.dyn_gate.w_lfo_base[0] = 1.0;
+        gra_ultra.dyn_gate.dyn_to_out[13][0] = 0.1;
+
+        let mut d = ControlClampDescriptor::empty();
+        d.ctrl_kind = 0;
+        d.lobatto_degree = 3;
+        d.safe_min_base = 0.0;
+        d.safe_max_base = 1.0;
+        let ctrls = [d.to_wire()];
+        let mut overflow = vec![0_u8; 16_384];
+        let ov_len =
+            encode_overflow_gra_stream_into(Some(&gra_base), Some(&gra_ultra), &mut overflow)
+                .unwrap();
+        let mut dbin = encode_dnam_bin(&DnamBinBuildInput {
+            reference_sample_rate_hz: v0.header.reference_sample_rate_hz.get(),
+            header_flags: v0.header.flags.get(),
+            ext_ring_pow2_frames: v0.runtime_meta.ext_ring_pow2_frames,
+            ext_ring_lines: v0.runtime_meta.ext_ring_lines,
+            ext_ring_format: v0.runtime_meta.ext_ring_format,
+            declared_max_delay_48k: v0.runtime_meta.declared_max_delay_48k.get(),
+            dc_blocker_pole_5hz: v0.runtime_meta.dc_blocker_pole_5hz.get(),
+            tail_time_ms: v0.runtime_meta.tail_time_ms.get(),
+            ro_pole_48k: v0.runtime_meta.ro_pole_48k.get(),
+            switch_xfade_samples: v0.runtime_meta.switch_xfade_samples.get(),
+            content_hash_prefix: v0.runtime_meta.content_hash_prefix,
+            controls: &ctrls,
+            cp1_overflow: &overflow[..ov_len],
+            tsyn: &[],
+            cext: None,
+            arena0: &a0,
+            arena1: Some(&a1),
+            arena2: Some(&a2),
+            arena3: Some(&a3),
+        })
+        .unwrap();
+
+        let mut manifest = DnamProjManifest::default_reference();
+        audit_dynamic_corners_and_zero_dc(&mut manifest, &mut dbin, true).unwrap();
+
+        let audited = DnamBinView::parse(&dbin).unwrap();
+        let mut dec_base = GraBaseWeights::zeros(GraTierProfile::Lite);
+        let mut dec_ultra = GraUltraWeights::zeros(GraTierProfile::Ultra);
+        let mut has_ultra = false;
+        decode_gra_weights(
+            &audited.arena0.control_bus_lite,
+            audited.arena3.map(|w| &w.control_bus_ultra_delta),
+            audited.cp1_overflow,
+            &mut dec_base,
+            &mut dec_ultra,
+            &mut has_ultra,
+        )
+        .unwrap();
+        assert!(has_ultra);
+        assert!(dec_base.dyn_gate.dyn_to_out[13][0] < 0.8);
+        let ar = manifest.audit_report.as_ref().unwrap();
+        assert!(ar.phase3_clamps.iter().any(|t| t == "CLAMP-DYNAMIC"));
     }
 }

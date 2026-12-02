@@ -22,7 +22,7 @@ use super::adjoints::eval_ro_pole_hp_and_adjoint;
 use super::causal_loop::{CausalLoopBuffers, eval_causal_loop_forward, is_op_t_crossbar_coupled};
 use super::crossbar::{CrossbarForwardTrace, eval_crossbar_forward_at_rate};
 use super::op_n_pre::eval_op_n_pre_and_adjoint;
-use super::op_t_quad::eval_op_t_bank_stereo_and_adjoint;
+use super::op_t_quad::{OpTBankEvalSpec, eval_op_t_bank_stereo_with_cb_lfo_and_adjoint};
 use super::sensory::eval_sensory_quad_and_adjoint;
 use core_adj::active_opt_quads_for_core_quads;
 
@@ -145,11 +145,25 @@ pub fn eval_model_pass2_audio(
     in_r: &[f64],
     active_quads: usize,
 ) -> Result<Pass2EvalBuffers, TrainError> {
+    eval_model_pass2_audio_with_checkpoints(runner, model, in_l, in_r, active_quads, true)
+}
+
+/// Evaluates causal Pass-2 forward audio, optionally skipping `core_inputs` and
+/// `tile_checkpoints` readbacks when `write_checkpoints == false` (line-search / evaluation only).
+pub fn eval_model_pass2_audio_with_checkpoints(
+    runner: &TrainRunner,
+    model: &SonaModelF64,
+    in_l: &[f64],
+    in_r: &[f64],
+    active_quads: usize,
+    write_checkpoints: bool,
+) -> Result<Pass2EvalBuffers, TrainError> {
     let n = in_l.len().min(in_r.len());
     let q_count = active_quads.clamp(1, 10);
 
     if is_op_t_crossbar_coupled(model, q_count) {
-        let cl = eval_causal_loop_forward(model, &in_l[..n], &in_r[..n], q_count, true);
+        let cl =
+            eval_causal_loop_forward(model, &in_l[..n], &in_r[..n], q_count, write_checkpoints);
         let cb_dummy = CrossbarForwardTrace {
             n: 0,
             q_count,
@@ -274,7 +288,7 @@ pub fn eval_model_pass2_audio(
         CascadeCrossbarSpec {
             active_quads: q_count,
             rho_core,
-            write_checkpoints: true,
+            write_checkpoints,
             crossbar_add: cb_add,
         },
     )?;
@@ -372,13 +386,16 @@ pub fn eval_model_pass2_audio(
     let mut full_l: Vec<f64> = x_tank_l.iter().map(|&v| dry_mix * v).collect();
     let mut full_r: Vec<f64> = x_tank_r.iter().map(|&v| dry_mix * v).collect();
     let active_opt = active_opt_quads_for_core_quads(q_count);
-    let (op_t_wet_l, op_t_wet_r, _) = eval_op_t_bank_stereo_and_adjoint(
-        &x_tank_l,
-        &x_tank_r,
+    let cb_lfo_ctx = model.extract_cb_lfo_context();
+    let (op_t_wet_l, op_t_wet_r, _) = eval_op_t_bank_stereo_with_cb_lfo_and_adjoint(
+        (&x_tank_l, &x_tank_r),
         &model.transport_quads,
-        active_opt,
-        model.sample_rate_hz,
-        model.dc_blocker_pole_5hz,
+        OpTBankEvalSpec {
+            active_quads: active_opt,
+            sample_rate_hz: model.sample_rate_hz,
+            wet_dc_pole_48k: model.dc_blocker_pole_5hz,
+            cb_lfo: &cb_lfo_ctx,
+        },
         None,
     );
     for t in 0..n_eff {

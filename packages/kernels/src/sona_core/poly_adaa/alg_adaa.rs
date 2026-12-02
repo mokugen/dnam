@@ -6,7 +6,9 @@ pub mod backward;
 
 pub use backward::{AlgAdaa1BackwardOut, eval_alg_adaa1_backward_f32};
 
-use crate::simd::{GpuVec4, KernelVec4, StereoVec8};
+use crate::simd::{
+    KernelVec4, StereoVec8, const_abs_f32, scalar_rcp_ge1_nr3_f32, scalar_rsqrt_pos_nr3_f32,
+};
 
 pub use crate::simd::MAX_ALG_R;
 
@@ -44,11 +46,12 @@ pub fn scrub_clamped_alg_endpoint_stereo8<S: StereoVec8>(r: S) -> S {
         .add(zero)
 }
 
-/// Scalar `f32` wrapper over [`scrub_clamped_alg_endpoint_vec4`].
+/// Pure-scalar `f32` clamped endpoint scrub (`0-ULP` parity with [`scrub_clamped_alg_endpoint_vec4`]).
 #[inline(always)]
 #[must_use]
 pub fn scrub_clamped_alg_endpoint_f32(r: f32) -> f32 {
-    scrub_clamped_alg_endpoint_vec4(GpuVec4::splat(r)).to_array()[0]
+    let r_finite = if const_abs_f32(r) <= f32::MAX { r } else { 0.0 };
+    r_finite.clamp(-MAX_ALG_R, MAX_ALG_R) + 0.0
 }
 
 /// Evaluates clamped `AlgADAA1(0.5)` (`f(r) = r / sqrt(1 + r^2)`, `MAX_ALG_R = 4096.0`, `NR3`)
@@ -149,13 +152,45 @@ pub fn eval_alg_adaa1_stereo8<S: StereoVec8>(r_prev: S, r_curr: S) -> (S, S, S) 
     (odd, even, r_n)
 }
 
-/// Scalar `f32` wrapper over [`eval_alg_adaa1_vec4`] for CPU/GPU scalar scans (`0 FDIV`, `0 FSQRT`),
-/// returning `(odd, even, r_curr_safe)`.
+/// Pure-scalar `f32` evaluation of clamped `AlgADAA1(0.5)` (`0 FDIV`, `0 FSQRT`, `0-ULP` parity
+/// with [`eval_alg_adaa1_vec4`]), returning `(odd, even, r_curr_safe)`.
 #[inline(always)]
 #[must_use]
 pub fn eval_alg_adaa1_f32(r_prev: f32, r_curr: f32) -> (f32, f32, f32) {
-    let (odd, even, r_safe) = eval_alg_adaa1_vec4(GpuVec4::splat(r_prev), GpuVec4::splat(r_curr));
-    (odd.to_array()[0], even.to_array()[0], r_safe.to_array()[0])
+    let r_p = scrub_clamped_alg_endpoint_f32(r_prev);
+    let r_n = scrub_clamped_alg_endpoint_f32(r_curr);
+
+    let rn2 = r_n * r_n;
+    let rp2 = r_p * r_p;
+    let q_n = 1.0 + rn2;
+    let q_p = 1.0 + rp2;
+
+    let inv_s_n = scalar_rsqrt_pos_nr3_f32(q_n);
+    let inv_s_p = scalar_rsqrt_pos_nr3_f32(q_p);
+    let s_n = q_n * inv_s_n;
+    let s_p = q_p * inv_s_p;
+
+    let t_n = rn2 * scalar_rcp_ge1_nr3_f32(s_n + 1.0);
+    let t_p = rp2 * scalar_rcp_ge1_nr3_f32(s_p + 1.0);
+    let inv_sum = scalar_rcp_ge1_nr3_f32(s_n + s_p);
+
+    let raw_odd = (r_n + r_p) * inv_sum * (1.0 + 0.5 * (inv_s_n * inv_s_p));
+
+    let t_sum = t_n + t_p;
+    let t_prod = t_n * t_p;
+    let even_num = 2.0 * t_sum + t_sum * t_sum + t_prod * (1.0 + t_sum) + r_n * r_p;
+    let raw_even = even_num * inv_sum * inv_s_n * inv_s_p;
+
+    let max_abs = const_abs_f32(r_p).max(const_abs_f32(r_n));
+    let (odd, even) = if max_abs <= 0.0 {
+        (0.0, 0.0)
+    } else {
+        (
+            raw_odd.clamp(-1.0, 1.0) + 0.0,
+            raw_even.clamp(0.0, 1.0) + 0.0,
+        )
+    };
+    (odd, even, r_n)
 }
 
 /// Fused evaluation of clamped `AlgADAA1(0.5)` and odd-only $C^2$ wavefolder blend on 4 SIMD lanes
@@ -325,7 +360,7 @@ pub fn eval_alg_adaa1_with_wavefolder_cached_stereo8<S: StereoVec8>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::simd::InterleavedStereo8;
+    use crate::simd::{GpuVec4, InterleavedStereo8};
     use proptest::prelude::*;
 
     fn alg_antideriv_f64(r: f64) -> (f64, f64) {
@@ -513,6 +548,11 @@ mod tests {
             prop_assert_eq!(snr.to_array().map(f32::to_bits), nr.to_array().map(f32::to_bits));
 
             for i in 0..4 {
+                let (so, se, sn) = eval_alg_adaa1_f32(pl_a[i], cl_a[i]);
+                prop_assert_eq!(so.to_bits(), ol.to_array()[i].to_bits());
+                prop_assert_eq!(se.to_bits(), el.to_array()[i].to_bits());
+                prop_assert_eq!(sn.to_bits(), nl.to_array()[i].to_bits());
+
                 let (eo, ee) = alg_adaa1_oracle_f64(f64::from(pl_a[i]), f64::from(cl_a[i]));
                 prop_assert!((f64::from(ol.to_array()[i]) - eo).abs() <= 5.0e-7);
                 prop_assert!((f64::from(el.to_array()[i]) - ee).abs() <= 1.0e-6);

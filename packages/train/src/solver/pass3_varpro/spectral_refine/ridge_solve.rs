@@ -32,16 +32,27 @@ pub(in super::super) fn compute_channel_mse(
     tgts_post: &[f32],
     dim: usize,
 ) -> f64 {
+    const BLOCK: usize = 1024;
     let n = tgts_post.len();
     let m = n.max(1);
     let mut sq = 0.0_f64;
-    for (t, &tgt) in tgts_post.iter().enumerate() {
-        let mut pred = 0.0_f64;
+    let mut pred = [0.0_f64; BLOCK];
+    for t0 in (0..n).step_by(BLOCK) {
+        let len = (n - t0).min(BLOCK);
+        pred[..len].fill(0.0);
         for (c, &wc) in weights.iter().enumerate().take(dim) {
-            pred += wc * f64::from(feats_post[c * n + t]);
+            if wc == 0.0 {
+                continue;
+            }
+            let col = &feats_post[c * n + t0..c * n + t0 + len];
+            for (dst, &fv) in pred[..len].iter_mut().zip(col) {
+                *dst += wc * f64::from(fv);
+            }
         }
-        let d = f64::from(tgt) - pred;
-        sq += d * d;
+        for (&tgt, &p) in tgts_post[t0..t0 + len].iter().zip(&pred[..len]) {
+            let d = f64::from(tgt) - p;
+            sq += d * d;
+        }
     }
     sq / (m as f64)
 }
@@ -54,23 +65,34 @@ pub(in super::super) fn compute_channel_hf_mse(
     tgts_post: &[f32],
     dim: usize,
 ) -> f64 {
+    const BLOCK: usize = 1024;
     let n = tgts_post.len();
     if n < 2 {
         return 0.0;
     }
     let mut prev_err = 0.0_f64;
     let mut sq = 0.0_f64;
-    for (t, &tgt) in tgts_post.iter().enumerate() {
-        let mut pred = 0.0_f64;
+    let mut pred = [0.0_f64; BLOCK];
+    for t0 in (0..n).step_by(BLOCK) {
+        let len = (n - t0).min(BLOCK);
+        pred[..len].fill(0.0);
         for (c, &wc) in weights.iter().enumerate().take(dim) {
-            pred += wc * f64::from(feats_post[c * n + t]);
+            if wc == 0.0 {
+                continue;
+            }
+            let col = &feats_post[c * n + t0..c * n + t0 + len];
+            for (dst, &fv) in pred[..len].iter_mut().zip(col) {
+                *dst += wc * f64::from(fv);
+            }
         }
-        let err = f64::from(tgt) - pred;
-        if t > 0 {
-            let de = err - prev_err;
-            sq += de * de;
+        for (i, (&tgt, &p)) in tgts_post[t0..t0 + len].iter().zip(&pred[..len]).enumerate() {
+            let err = f64::from(tgt) - p;
+            if t0 + i > 0 {
+                let de = err - prev_err;
+                sq += de * de;
+            }
+            prev_err = err;
         }
-        prev_err = err;
     }
     sq / ((n - 1) as f64)
 }

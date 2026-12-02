@@ -20,10 +20,10 @@ use super::super::pass2_opt::op_t_quad::has_wet_op_t_output;
 use super::super::pass2_opt::sensory::eval_sensory_quad_and_adjoint;
 use super::super::pass2_opt::{eval_kautz_bank_stereo_v4_and_adjoint, eval_op_n_pre_and_adjoint};
 
+use helpers::{OpTSeriesPlan, TierColTarget};
 pub(super) use helpers::{
     apply_op_t_series_channel_bank, eval_highpass_pole, unpack_weights_into_prefix,
 };
-use helpers::{apply_op_t_stereo_bank, is_op_t_active_up_to, is_op_t_strictly_lti_up_to};
 
 /// Shared conjugate Kautz pair capacity per tier `[Lite, Full, Pro, Ultra]`.
 pub(super) const TIER_KAUTZ_CAPS: [usize; 4] = [8, 12, 24, 32];
@@ -94,6 +94,7 @@ impl StereoFeatureSet {
 
 fn subtract_modal_contributions_per_tier(
     model: &SonaModelF64,
+    plan: &mut OpTSeriesPlan,
     pre_conv_l: &[f64],
     pre_conv_r: &[f64],
     target_l: &[f64],
@@ -158,10 +159,12 @@ fn subtract_modal_contributions_per_tier(
     let mut last_eff: Option<(Vec<f64>, Vec<f64>)> = None;
     for ti in 0..4 {
         let active_opt = ti + 1;
-        if ti == 0 || caps[ti] != caps[ti - 1] || has_wet_op_t_output(&model.transport_quads[ti]) {
-            last_eff = Some(apply_op_t_stereo_bank(
-                model, &raw_l[ti], &raw_r[ti], active_opt,
-            ));
+        if ti == 0 || caps[ti] != caps[ti - 1] {
+            last_eff = Some(plan.eval_stereo_bank(&raw_l[ti], &raw_r[ti], active_opt));
+        } else if has_wet_op_t_output(&model.transport_quads[ti])
+            && let Some((ref mut eff_l, ref mut eff_r)) = last_eff
+        {
+            plan.add_stereo_quad_wet(ti, &raw_l[ti], &raw_r[ti], eff_l, eff_r);
         }
         if let Some((ref eff_l, ref eff_r)) = last_eff {
             for t in 0..n {
@@ -237,7 +240,7 @@ pub(super) fn build_pre_conv_bus(
     }
 }
 
-struct ExtractMatrixSpec<'a> {
+struct ExtractChannelSpec<'a> {
     ux_base: &'a [f64],
     pre_conv_chan: &'a [f64],
     cascade_feats: &'a [[f32; 4]],
@@ -245,119 +248,118 @@ struct ExtractMatrixSpec<'a> {
     is_2x: bool,
     is_right: bool,
     tier_dims: [usize; 4],
-    max_tier_idx: usize,
+    need_prefix_tiers: [bool; 3],
     w: usize,
     active_taps: usize,
     options: super::Pass3VarProOptions,
 }
 
-fn extract_channel_tier_matrix(model: &SonaModelF64, spec: &ExtractMatrixSpec<'_>) -> Vec<f32> {
+fn extract_channel_all_tiers(
+    plan: &mut OpTSeriesPlan,
+    spec: &ExtractChannelSpec<'_>,
+) -> (Vec<f32>, [Option<Vec<f32>>; 3]) {
     let n = spec.ux_base.len();
     let m = n - spec.w;
-    let total_dim = spec.tier_dims[spec.max_tier_idx];
-    let active_opt = (spec.max_tier_idx + 1).clamp(1, 4);
-    let op_t = is_op_t_active_up_to(model, active_opt);
-    let mut feats_post = vec![0.0_f32; total_dim * m];
+    let mut ultra_mat = vec![0.0_f32; spec.tier_dims[3] * m];
+    let mut prefix_mats: [Option<Vec<f32>>; 3] = core::array::from_fn(|ti| {
+        spec.need_prefix_tiers[ti].then(|| vec![0.0_f32; spec.tier_dims[ti] * m])
+    });
 
-    let write_col = |feats: &mut [f32], col_idx: usize, full_col: &[f64]| {
-        if col_idx >= total_dim {
-            return;
-        }
-        let filtered = if op_t || (model.tank_dry_mix - 1.0).abs() > 1.0e-12 {
-            apply_op_t_series_channel_bank(model, full_col, spec.is_right, active_opt)
-        } else {
-            full_col.to_vec()
+    {
+        let [m0, m1, m2] = &mut prefix_mats;
+        let mut tier_slices: [Option<&mut [f32]>; 4] = [
+            m0.as_deref_mut(),
+            m1.as_deref_mut(),
+            m2.as_deref_mut(),
+            Some(ultra_mat.as_mut_slice()),
+        ];
+        let mut dst_tiers = TierColTarget {
+            is_right: spec.is_right,
+            tier_dims: spec.tier_dims,
+            tier_mats: &mut tier_slices,
+            w: spec.w,
         };
-        for t in 0..m {
-            feats[col_idx * m + t] = filtered[spec.w + t] as f32;
+
+        if !spec.options.suppress_direct_s2_linear {
+            plan.eval_col_into_tiers(spec.ux_base, 0, &mut dst_tiers);
         }
-    };
+        // Col 1 is populated cleanly during `ro_pole_48k` joint sweep unless suppressed.
 
-    if !spec.options.suppress_direct_s2_linear {
-        write_col(&mut feats_post, 0, spec.ux_base);
-    }
-    // Col 1 is populated cleanly during `ro_pole_48k` joint sweep unless suppressed.
+        let lite_fir = spec.active_taps.min(32);
+        let full_fir = spec.active_taps.saturating_sub(32).min(16);
+        let pro_fir = spec.active_taps.saturating_sub(48).min(48);
+        let ultra_fir = spec.active_taps.saturating_sub(96).min(32);
+        let tier_defs = [
+            (0..16_usize, 0..lite_fir),
+            (16..24_usize, 32..(32 + full_fir)),
+            (24..32_usize, 48..(48 + pro_fir)),
+            (32..40_usize, 96..(96 + ultra_fir)),
+        ];
 
-    let lite_fir = spec.active_taps.min(32);
-    let full_fir = spec.active_taps.saturating_sub(32).min(16);
-    let pro_fir = spec.active_taps.saturating_sub(48).min(48);
-    let ultra_fir = spec.active_taps.saturating_sub(96).min(32);
-    let tier_defs = [
-        (0..16_usize, 0..lite_fir),
-        (16..24_usize, 32..(32 + full_fir)),
-        (24..32_usize, 48..(48 + pro_fir)),
-        (32..40_usize, 96..(96 + ultra_fir)),
-    ];
+        let pre_quad = if spec.active_taps > 0 {
+            plan.eval_channel_per_quad_on_signal(spec.pre_conv_chan, spec.is_right)
+        } else {
+            [None, None, None, None]
+        };
 
-    let mut col = 2_usize;
-    let lr_off = usize::from(spec.is_right);
-    for (ti, (lane_range, fir_range)) in tier_defs.into_iter().enumerate() {
-        if ti > spec.max_tier_idx {
-            break;
-        }
-        for l in lane_range {
-            if l < 64 && (spec.options.suppress_post_core_lane_mask & (1_u64 << l)) != 0 {
-                col += 3;
-                continue;
-            }
-            let q = l / 4;
-            let k = l % 4;
-            for sub_off in [2_usize, 4_usize, 0_usize] {
-                let raw_sig: Vec<f64> = if spec.is_2x {
-                    let s2x: Vec<f64> = (0..spec.cascade_frames)
-                        .map(|t| {
-                            f64::from(
+        let mut s2x_buf = if spec.is_2x {
+            vec![0.0_f64; spec.cascade_frames]
+        } else {
+            Vec::new()
+        };
+        let mut raw_sig_buf = vec![0.0_f64; n];
+        let mut col = 2_usize;
+        let lr_off = usize::from(spec.is_right);
+
+        for (lane_range, fir_range) in tier_defs {
+            for l in lane_range {
+                if l < 64 && (spec.options.suppress_post_core_lane_mask & (1_u64 << l)) != 0 {
+                    col += 3;
+                    continue;
+                }
+                let q = l / 4;
+                let k = l % 4;
+                for sub_off in [2_usize, 4_usize, 0_usize] {
+                    if spec.is_2x {
+                        let mut any_nz = false;
+                        for (t, dst) in s2x_buf.iter_mut().enumerate() {
+                            let val = f64::from(
                                 spec.cascade_feats
                                     [(q * spec.cascade_frames + t) * 6 + sub_off + lr_off][k],
-                            )
-                        })
-                        .collect();
-                    downsample_lane_2x_f64(&s2x)
-                } else {
-                    (0..n)
-                        .map(|t| {
-                            f64::from(spec.cascade_feats[(q * n + t) * 6 + sub_off + lr_off][k])
-                        })
-                        .collect()
-                };
-                write_col(&mut feats_post, col, &raw_sig);
-                col += 1;
-            }
-        }
-        let pre_conv_lti_op_t = if !fir_range.is_empty()
-            && ((op_t && is_op_t_strictly_lti_up_to(model, active_opt))
-                || (!op_t && (model.tank_dry_mix - 1.0).abs() > 1.0e-12))
-        {
-            Some(apply_op_t_series_channel_bank(
-                model,
-                spec.pre_conv_chan,
-                spec.is_right,
-                active_opt,
-            ))
-        } else {
-            None
-        };
-        for k in fir_range {
-            if let Some(ref pre_filt) = pre_conv_lti_op_t {
-                if col < total_dim {
-                    for t in 0..m {
-                        let t_abs = spec.w + t;
-                        feats_post[col * m + t] = if t_abs >= k {
-                            pre_filt[t_abs - k] as f32
-                        } else {
-                            0.0_f32
-                        };
+                            );
+                            *dst = val;
+                            any_nz |= val != 0.0;
+                        }
+                        if any_nz {
+                            let dec = downsample_lane_2x_f64(&s2x_buf);
+                            plan.eval_col_into_tiers(&dec, col, &mut dst_tiers);
+                        }
+                    } else {
+                        let mut any_nz = false;
+                        for (t, dst) in raw_sig_buf.iter_mut().enumerate() {
+                            let val = f64::from(
+                                spec.cascade_feats[(q * n + t) * 6 + sub_off + lr_off][k],
+                            );
+                            *dst = val;
+                            any_nz |= val != 0.0;
+                        }
+                        if any_nz {
+                            plan.eval_col_into_tiers(&raw_sig_buf, col, &mut dst_tiers);
+                        }
                     }
+                    col += 1;
                 }
-            } else {
-                let mut tap_col = vec![0.0_f64; n];
-                tap_col[k..n].copy_from_slice(&spec.pre_conv_chan[..(n - k)]);
-                write_col(&mut feats_post, col, &tap_col);
             }
-            col += 1;
+            col = plan.fill_fir_taps_into_tiers(
+                spec.pre_conv_chan,
+                &pre_quad,
+                fir_range,
+                col,
+                &mut dst_tiers,
+            );
         }
     }
-    feats_post
+    (ultra_mat, prefix_mats)
 }
 
 struct StereoExtractBase<'a> {
@@ -374,14 +376,25 @@ struct StereoExtractBase<'a> {
     options: super::Pass3VarProOptions,
 }
 
-fn extract_stereo_tier_matrices(
+struct ExtractedStereoTiers {
+    feats_l_post: Vec<f32>,
+    feats_r_post: Vec<f32>,
+    tier_opt_feats_post: [Option<(Vec<f32>, Vec<f32>)>; 3],
+}
+
+fn extract_stereo_all_tier_matrices(
     model: &SonaModelF64,
+    plan: &mut OpTSeriesPlan,
     base: &StereoExtractBase<'_>,
-    max_tier_idx: usize,
-) -> (Vec<f32>, Vec<f32>) {
-    let fl = extract_channel_tier_matrix(
-        model,
-        &ExtractMatrixSpec {
+) -> ExtractedStereoTiers {
+    let need_prefix_tiers = [
+        has_higher_tier_wet_op_t(model, 0),
+        has_higher_tier_wet_op_t(model, 1),
+        has_higher_tier_wet_op_t(model, 2),
+    ];
+    let (fl, [pl0, pl1, pl2]) = extract_channel_all_tiers(
+        plan,
+        &ExtractChannelSpec {
             ux_base: base.ux_l,
             pre_conv_chan: base.pre_l,
             cascade_feats: base.cascade_feats,
@@ -389,15 +402,15 @@ fn extract_stereo_tier_matrices(
             is_2x: base.is_2x,
             is_right: false,
             tier_dims: base.tier_dims,
-            max_tier_idx,
+            need_prefix_tiers,
             w: base.w,
             active_taps: base.active_taps,
             options: base.options,
         },
     );
-    let fr = extract_channel_tier_matrix(
-        model,
-        &ExtractMatrixSpec {
+    let (fr, [pr0, pr1, pr2]) = extract_channel_all_tiers(
+        plan,
+        &ExtractChannelSpec {
             ux_base: base.ux_r,
             pre_conv_chan: base.pre_r,
             cascade_feats: base.cascade_feats,
@@ -405,29 +418,18 @@ fn extract_stereo_tier_matrices(
             is_2x: base.is_2x,
             is_right: true,
             tier_dims: base.tier_dims,
-            max_tier_idx,
+            need_prefix_tiers,
             w: base.w,
             active_taps: base.active_taps,
             options: base.options,
         },
     );
-    (fl, fr)
-}
-
-fn build_tier_opt_feats_post(
-    model: &SonaModelF64,
-    base: &StereoExtractBase<'_>,
-) -> [Option<(Vec<f32>, Vec<f32>)>; 3] {
-    if !has_upper_tier_wet_op_t(model) {
-        return [None, None, None];
+    let tier_opt_feats_post = [pl0.zip(pr0), pl1.zip(pr1), pl2.zip(pr2)];
+    ExtractedStereoTiers {
+        feats_l_post: fl,
+        feats_r_post: fr,
+        tier_opt_feats_post,
     }
-    core::array::from_fn(|ti| {
-        if !has_higher_tier_wet_op_t(model, ti) {
-            None
-        } else {
-            Some(extract_stereo_tier_matrices(model, base, ti))
-        }
-    })
 }
 
 /// Evaluates the shared `1x` Pass-3 front-end (`SensoryQuad` -> `Op-N[Pre]`) returning
@@ -581,8 +583,15 @@ pub(super) fn build_pass3_feature_sets(
     };
     let (pre_2x_l, pre_2x_r) =
         build_pre_conv_bus(model, &up_l, &up_r, &cas_2x_feats, 10, rho_2x, true);
-    let (adj_tgt_l, adj_tgt_r) =
-        subtract_modal_contributions_per_tier(model, &pre_2x_l, &pre_2x_r, &tgt_pad_l, &tgt_pad_r);
+    let mut opt_plan = OpTSeriesPlan::new(model, n_eff);
+    let (adj_tgt_l, adj_tgt_r) = subtract_modal_contributions_per_tier(
+        model,
+        &mut opt_plan,
+        &pre_2x_l,
+        &pre_2x_r,
+        &tgt_pad_l,
+        &tgt_pad_r,
+    );
 
     let upper_base = StereoExtractBase {
         ux_l: &dec_ux_l,
@@ -597,8 +606,11 @@ pub(super) fn build_pass3_feature_sets(
         active_taps,
         options,
     };
-    let (feats_l_post, feats_r_post) = extract_stereo_tier_matrices(model, &upper_base, 3);
-    let tier_opt_feats_post = build_tier_opt_feats_post(model, &upper_base);
+    let ExtractedStereoTiers {
+        feats_l_post,
+        feats_r_post,
+        tier_opt_feats_post,
+    } = extract_stereo_all_tier_matrices(model, &mut opt_plan, &upper_base);
     Ok(StereoFeatureSet {
         dims,
         active_fir_taps: active_taps,

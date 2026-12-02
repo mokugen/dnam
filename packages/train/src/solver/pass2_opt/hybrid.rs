@@ -330,7 +330,11 @@ fn run_phase2c_ssbroyden(
     let use_joint = ctx.config.use_progressive_matryoshka && final_ti > 0;
     let weights = UattLossWeights::homotopy_at(1.0);
     let n = ctx.pairs.aligned_len();
-    let block_len = if ctx.fast_mode { n } else { n.min(4_096) };
+    let block_len = if ctx.fast_mode {
+        n.min(2_048)
+    } else {
+        n.min(4_096)
+    };
     let max_blocks = if ctx.fast_mode {
         1
     } else if linear_only {

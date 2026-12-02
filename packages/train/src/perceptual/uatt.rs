@@ -2,6 +2,7 @@
 //! `5-View` Multi-Register asymmetry, `R = 3` repeatability baselines, and `TierFidelityProfile`
 //! (`ref[qual.uatt.eight-domains]`, `ref[qual.uatt.repeatability]`).
 
+pub mod cert_cache;
 pub mod domains;
 pub mod repeatability;
 pub mod summary;
@@ -9,11 +10,15 @@ pub mod summary;
 use dnam_vm::Tier;
 
 use crate::error::TrainError;
-use crate::perceptual::erblet::{ErbletStereoOutputs, ErbletWorkspace, MinPhaseErbletBank};
+use crate::perceptual::erblet::{
+    ErbletStereoOutputs, ErbletWorkspace, MinPhaseErbletBank, N_ERB_BANDS,
+};
 use crate::perceptual::registers::{RegisterBank, RegisterWorkspace};
 use domains::{aggregate_domain_metrics, eval_raw_pair_metrics};
 use repeatability::{DryGuide, RepeatabilityBaseline};
 use summary::UattSummary;
+
+pub use cert_cache::{UattCertTargetCache, UattFastCertMetrics};
 
 pub use domains::UattDomainMetrics;
 pub use repeatability::{
@@ -39,6 +44,17 @@ pub struct UattEvaluator {
     target_r: Vec<f64>,
     target_out: ErbletStereoOutputs,
     is_stereo: bool,
+}
+
+/// Reusable zero-allocation scratch workspace for [`UattEvaluator`].
+#[derive(Clone, Debug)]
+pub struct UattEvalWorkspace {
+    /// Scratch FFT/filterbank workspace for [`MinPhaseErbletBank`].
+    pub erblet: ErbletWorkspace,
+    /// Scratch register workspace for 5-view skewness passes.
+    pub register: RegisterWorkspace,
+    /// Reusable stereo ERBlet output buffer for model predictions.
+    pub model_out: ErbletStereoOutputs,
 }
 
 impl UattEvaluator {
@@ -137,13 +153,24 @@ impl UattEvaluator {
         &self.baseline
     }
 
-    /// Evaluates all 8 perceptual domains for `(model_l, model_r)` at `tier`.
-    pub fn evaluate(
+    /// Allocates a reusable [`UattEvalWorkspace`] matched to this evaluator's FFT/band geometry.
+    #[must_use]
+    pub fn new_workspace(&self) -> UattEvalWorkspace {
+        UattEvalWorkspace {
+            erblet: ErbletWorkspace::new(&self.bank),
+            register: RegisterWorkspace::new(&self.reg_bank),
+            model_out: ErbletStereoOutputs::new(&self.bank),
+        }
+    }
+
+    /// Evaluates all 8 perceptual domains for `(model_l, model_r)` at `tier` reusing `ws`.
+    pub fn evaluate_with_workspace(
         &self,
         tier: Tier,
         model_l: &[f64],
         model_r: &[f64],
         is_holdout: bool,
+        ws: &mut UattEvalWorkspace,
     ) -> Result<UattSummary, TrainError> {
         if model_l.len() != self.bank.sig_len || model_r.len() != self.bank.sig_len {
             return Err(TrainError::InvalidDimensions {
@@ -152,16 +179,13 @@ impl UattEvaluator {
                 actual: model_l.len().min(model_r.len()),
             });
         }
-        let mut ws = ErbletWorkspace::new(&self.bank);
-        let mut reg_ws = RegisterWorkspace::new(&self.reg_bank);
-        let mut model_out = ErbletStereoOutputs::new(&self.bank);
         self.bank
-            .forward_stereo(model_l, model_r, &mut ws, &mut model_out)?;
+            .forward_stereo(model_l, model_r, &mut ws.erblet, &mut ws.model_out)?;
         let raw = eval_raw_pair_metrics(
             &self.bank,
-            (&self.reg_bank, &mut reg_ws),
+            (&self.reg_bank, &mut ws.register),
             &self.guide,
-            (&self.target_out, &model_out),
+            (&self.target_out, &ws.model_out),
             (&self.target_l, &self.target_r),
             (model_l, model_r),
             (
@@ -178,6 +202,56 @@ impl UattEvaluator {
             self.is_stereo,
             is_holdout,
         ))
+    }
+
+    /// Evaluates total `36`-band ERB power for `(model_l, model_r)` reusing `ws` (for `DNPR` telemetry).
+    pub fn evaluate_model_erb_power(
+        &self,
+        model_l: &[f64],
+        model_r: &[f64],
+        ws: &mut UattEvalWorkspace,
+    ) -> Result<[f64; N_ERB_BANDS], TrainError> {
+        if model_l.len() != self.bank.sig_len || model_r.len() != self.bank.sig_len {
+            return Err(TrainError::InvalidDimensions {
+                context: "UattEvaluator::evaluate_model_erb_power",
+                expected: self.bank.sig_len,
+                actual: model_l.len().min(model_r.len()),
+            });
+        }
+        self.bank
+            .forward_stereo(model_l, model_r, &mut ws.erblet, &mut ws.model_out)?;
+        let nb = self.bank.bands.len().min(N_ERB_BANDS);
+        let mut glob_pm = [0.0_f64; N_ERB_BANDS];
+        for (b_idx, dst) in glob_pm.iter_mut().enumerate().take(nb) {
+            let mp = self.bank.bands[b_idx].m_phys;
+            let (mlr, mli) = (
+                &ws.model_out.bands_l_re[b_idx],
+                &ws.model_out.bands_l_im[b_idx],
+            );
+            let (mrr, mri) = (
+                &ws.model_out.bands_r_re[b_idx],
+                &ws.model_out.bands_r_im[b_idx],
+            );
+            let mut acc = 0.0_f64;
+            for m in 0..mp {
+                acc +=
+                    0.5 * (mlr[m] * mlr[m] + mli[m] * mli[m] + mrr[m] * mrr[m] + mri[m] * mri[m]);
+            }
+            *dst = acc;
+        }
+        Ok(glob_pm)
+    }
+
+    /// Evaluates all 8 perceptual domains for `(model_l, model_r)` at `tier`.
+    pub fn evaluate(
+        &self,
+        tier: Tier,
+        model_l: &[f64],
+        model_r: &[f64],
+        is_holdout: bool,
+    ) -> Result<UattSummary, TrainError> {
+        let mut ws = self.new_workspace();
+        self.evaluate_with_workspace(tier, model_l, model_r, is_holdout, &mut ws)
     }
 }
 

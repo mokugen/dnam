@@ -95,6 +95,13 @@ fn scale_gra_row_dyn_gate<
             changed = true;
         }
     }
+    for j in 0..4 {
+        let v = gra.dyn_gate.dyn_to_out_lfo_ext[row][j];
+        if v != 0.0 || !v.is_finite() {
+            gra.dyn_gate.dyn_to_out_lfo_ext[row][j] = if v.is_finite() { v * scale } else { 0.0 };
+            changed = true;
+        }
+    }
     changed
 }
 
@@ -290,6 +297,23 @@ pub(super) fn contract_dynamic_violation_slots(
             }
         }
         changed |= w_ctrl_changed || gra_slot_changed;
+    }
+
+    if gra_active && slots.gra_ext_mask != 0 {
+        for row in 32..GRA_OUT_DELTA_DIM {
+            if (slots.gra_ext_mask & (1_u64 << (row - 32))) == 0 {
+                continue;
+            }
+            let dyn_only = scale_gra_row_dyn_gate(&mut gra_base, row, scale)
+                | (has_ultra_gra && scale_gra_row_dyn_gate(&mut gra_ultra, row, scale));
+            gra_changed |= dyn_only;
+            if !dyn_only {
+                gra_changed |= scale_gra_row_static(&mut gra_base, row, scale);
+                if has_ultra_gra {
+                    gra_changed |= scale_gra_row_static(&mut gra_ultra, row, scale);
+                }
+            }
+        }
     }
 
     if (slots.scale_global_stage_latent && !changed && !gra_changed) || slots.scale_all_stage_latent
@@ -515,6 +539,7 @@ mod tests {
 
         let slots = ViolationSlots {
             slot_mask: 1_u32 << 4,
+            gra_ext_mask: 0,
             scale_global_stage_latent: false,
             contract_slot31_and_all_gra: true,
             scale_all_stage_latent: false,
@@ -619,6 +644,7 @@ mod tests {
         gra_base.w_o[0][0] = 2.0;
         gra_base.w_num[1][0] = 4.0;
         gra_base.v_proto[1][13] = 0.25;
+        gra_base.dyn_gate.w_lfo_base[0] = 1.0;
         gra_base.dyn_gate.dyn_to_out[13][0] = 2.0;
 
         let mut gra_ultra = GraUltraWeights::zeros(GraTierProfile::Ultra);
@@ -630,6 +656,7 @@ mod tests {
         gra_ultra.w_o[0][0] = 2.0;
         gra_ultra.w_num[1][0] = 4.0;
         gra_ultra.v_proto[1][13] = 0.25;
+        gra_ultra.dyn_gate.w_lfo_base[0] = 1.0;
         gra_ultra.dyn_gate.dyn_to_out[13][0] = 2.0;
 
         let overflow = reencode_gra_into_wire(&[], &mut a0, &gra_base, &gra_ultra, true).unwrap();
@@ -674,11 +701,13 @@ mod tests {
 
         assert_corners_stable_for_lite_and_ultra(&audited);
 
-        // Also verify zero-base-g_loop case (`g_lo < 0` requires full `dyn_to_out -> 0.0` contraction).
-        a0.transport_lite.g_loop = F32::new(0.0);
-        a1.transport_full.g_loop = F32::new(0.0);
-        a2.transport_pro[0].g_loop = F32::new(0.0);
-        a3.transport_ultra[0].g_loop = F32::new(0.0);
+        // Also verify rail-saturated base `g_loop = TANK_MAX_G_LIN_F32` case (`0` dynamic headroom
+        // requires full `dyn_to_out -> 0.0` contraction under bipolar `[-g_lim, +g_lim]`).
+        let rail_g = dnam_kernels::TANK_MAX_G_LIN_F32;
+        a0.transport_lite.g_loop = F32::new(rail_g);
+        a1.transport_full.g_loop = F32::new(rail_g);
+        a2.transport_pro[0].g_loop = F32::new(rail_g);
+        a3.transport_ultra[0].g_loop = F32::new(rail_g);
         gra_base.v_proto[1][13] = 0.0;
         gra_ultra.v_proto[1][13] = 0.0;
         let overflow_zero =
@@ -778,7 +807,9 @@ mod tests {
                 gra_base.w_v[0][0] = 2.0;
                 gra_base.w_o[0][0] = 2.0;
                 gra_base.w_num[1][0] = 4.0;
+                gra_base.dyn_gate.w_lfo_base[0] = 1.0;
                 gra_base.dyn_gate.dyn_to_out[13][0] = 2.0;
+                gra_ultra.dyn_gate.w_lfo_base[0] = 1.0;
                 gra_ultra.dyn_gate.dyn_to_out[13][0] = 2.0;
             } else {
                 a0.control_bus_lite.w_ctrl[13][0] = F32::new(2.5);

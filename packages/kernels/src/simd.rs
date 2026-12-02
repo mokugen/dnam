@@ -102,6 +102,46 @@ const fn const_rsqrt_nr3_f32(d: f32) -> f32 {
     y2 * (1.5 - half_d * (y2 * y2))
 }
 
+/// Pure-scalar positive reciprocal `1.0 / d` (`d >= 1.0`, 2 NR steps, `0-ULP` parity with
+/// `GpuVec4::splat(d).rcp_ge1_nr2()`).
+#[inline(always)]
+#[must_use]
+pub const fn scalar_rcp_ge1_nr2_f32(d: f32) -> f32 {
+    const_rcp_nr2_f32(d)
+}
+
+/// Pure-scalar positive reciprocal `1.0 / d` (`d >= 1.0`, 3 NR steps, `0-ULP` parity with
+/// `GpuVec4::splat(d).rcp_ge1_nr3()`).
+#[inline(always)]
+#[must_use]
+pub const fn scalar_rcp_ge1_nr3_f32(d: f32) -> f32 {
+    const_rcp_nr3_f32(d)
+}
+
+/// Pure-scalar clamped positive reciprocal `1.0 / max(d, 1e-6)` (2 NR steps, `0-ULP` parity with
+/// `GpuVec4::splat(d).rcp_pos_nr2()`).
+#[inline(always)]
+#[must_use]
+pub fn scalar_rcp_pos_nr2_f32(d: f32) -> f32 {
+    const_rcp_nr2_f32(d.max(1.0e-6))
+}
+
+/// Pure-scalar clamped positive reciprocal `1.0 / max(d, 1e-6)` (3 NR steps, `0-ULP` parity with
+/// `GpuVec4::splat(d).rcp_pos_nr3()`).
+#[inline(always)]
+#[must_use]
+pub fn scalar_rcp_pos_nr3_f32(d: f32) -> f32 {
+    const_rcp_nr3_f32(d.max(1.0e-6))
+}
+
+/// Pure-scalar clamped inverse square root `1.0 / sqrt(max(d, 1e-12))` (3 NR steps, `0-ULP`
+/// parity with `GpuVec4::splat(d).rsqrt_pos_nr3()`).
+#[inline(always)]
+#[must_use]
+pub fn scalar_rsqrt_pos_nr3_f32(d: f32) -> f32 {
+    const_rsqrt_nr3_f32(d.max(1.0e-12))
+}
+
 const _: () = assert!(EXP2_C2 > 0.240 && EXP2_C2 < 0.241);
 const _: () = assert!(EXP2_C3 > 0.055 && EXP2_C3 < 0.056);
 const _: () = assert!(EXP2_C4 > 0.009 && EXP2_C4 < 0.010);

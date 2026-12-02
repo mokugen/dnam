@@ -4,8 +4,28 @@
 use crate::control::stability::MIN_DELAY_CROSSBAR_SAMP;
 use crate::losses::Radix2FftPlan;
 
-pub(super) const GCC_WIN_CAP: usize = 16_384;
-const _: () = assert!(GCC_WIN_CAP.is_power_of_two());
+pub(super) const GCC_MAX_LAG_48K: usize = 240_000;
+pub(super) const GCC_MAX_FFT_LEN: usize = 524_288;
+pub(super) const GCC_LS_EVAL_CAP: usize = 16_384;
+const _: () = assert!(
+    GCC_MAX_FFT_LEN.is_power_of_two()
+        && GCC_MAX_FFT_LEN > 2 * GCC_MAX_LAG_48K
+        && GCC_MAX_LAG_48K == 5 * 48_000
+        && GCC_LS_EVAL_CAP.is_power_of_two()
+);
+
+pub(super) fn scaled_gcc_max_lag(avail_samples: usize, sample_rate_hz: f64) -> usize {
+    let sr = if sample_rate_hz.is_finite() && sample_rate_hz >= 8_000.0 {
+        sample_rate_hz
+    } else {
+        48_000.0
+    };
+    let sr_lag = ((GCC_MAX_LAG_48K as f64) * (sr / 48_000.0)).round() as usize;
+    avail_samples
+        .saturating_sub(16)
+        .min(sr_lag)
+        .min(GCC_MAX_FFT_LEN / 2 - 1_024)
+}
 
 pub(super) struct GccPeakStats {
     pub peaks: Vec<(f64, f64)>,
@@ -132,10 +152,25 @@ pub(super) fn detect_gcc_phat_cepstrum_peaks(
     max_lag: usize,
 ) -> GccPeakStats {
     let n = in_l.len().min(in_r.len()).min(res_l.len()).min(res_r.len());
-    let win_n = n.saturating_sub(start).min(GCC_WIN_CAP);
+    let avail = n.saturating_sub(start);
     let lag_lo = MIN_DELAY_CROSSBAR_SAMP as usize;
-    let lag_hi = max_lag.min(win_n / 2).max(lag_lo);
-    if win_n < lag_lo + 16 {
+    let lag_hi = max_lag
+        .min(avail.saturating_sub(16))
+        .min(GCC_MAX_FFT_LEN / 2 - 1_024);
+    if avail < lag_lo + 16 || lag_hi < lag_lo {
+        return GccPeakStats {
+            peaks: Vec::new(),
+            top_lag: 0,
+            phat_z: 0.0,
+            dry_rho_at_top_lag: 0.0,
+            res_xy_rho_at_top_lag: 0.0,
+            excess_mod_cv: 0.0,
+            env_corr: 0.0,
+            hf_ratio: 0.0,
+        };
+    }
+    let win_n = avail.min(GCC_MAX_FFT_LEN - lag_hi);
+    if win_n < lag_lo + 16 || lag_hi >= win_n {
         return GccPeakStats {
             peaks: Vec::new(),
             top_lag: 0,
@@ -148,7 +183,7 @@ pub(super) fn detect_gcc_phat_cepstrum_peaks(
         };
     }
 
-    let l_fft = (2 * win_n).next_power_of_two();
+    let l_fft = (win_n + lag_hi).next_power_of_two().min(GCC_MAX_FFT_LEN);
     let Ok(plan) = Radix2FftPlan::new(l_fft) else {
         return GccPeakStats {
             peaks: Vec::new(),
@@ -374,5 +409,35 @@ mod tests {
             lfo_cv > 0.18 && lfo_corr < 0.65,
             "stationary noise + 1.2 Hz chorus should trigger mod stats: cv={lfo_cv}, corr={lfo_corr}"
         );
+    }
+
+    #[test]
+    fn test_gcc_phat_recovers_200k_sample_delay_without_oom() {
+        let n = 250_000_usize;
+        let delay = 200_000_usize;
+        let mut dry = vec![0.0_f64; n];
+        let mut rng_state = 0x9e37_79b9_7f4a_7c15_u64;
+        for dst in &mut dry {
+            rng_state = rng_state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *dst = ((rng_state >> 32) as f64) / (u32::MAX as f64) * 2.0 - 1.0;
+        }
+        let mut echo_res = vec![0.0_f64; n];
+        for t in delay..n {
+            echo_res[t] = 0.45 * dry[t - delay];
+        }
+        let max_lag = scaled_gcc_max_lag(n, 48_000.0);
+        assert!(max_lag >= delay);
+        let stats = detect_gcc_phat_cepstrum_peaks(&dry, &dry, &echo_res, &echo_res, 0, max_lag);
+        assert_eq!(stats.top_lag, delay);
+        assert!(
+            stats.phat_z > 6.5,
+            "200k delay Z-score too low: {}",
+            stats.phat_z
+        );
+
+        let sr192_lag = scaled_gcc_max_lag(400_000, 192_000.0);
+        assert!(sr192_lag <= GCC_MAX_FFT_LEN / 2 - 1_024);
     }
 }

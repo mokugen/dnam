@@ -179,6 +179,7 @@ impl GraOutputsF32 {
 pub struct GraCache {
     pub(crate) xi: [f64; GRA_MAX_XI],
     pub(crate) q2: [f64; 4],
+    pub(crate) q2_23: [f64; 4],
     pub(crate) q3: [f64; 4],
     pub(crate) lfo_rate_prev: f64,
     pub(crate) h0: [f64; GRA_MAX_D],
@@ -200,10 +201,12 @@ pub struct GraCache {
     pub(crate) lfo_rate_target: f64,
     pub(crate) lfo_rate_alpha: f64,
     pub(crate) q2_gain: [f64; 4],
+    pub(crate) q2_gain_ext: [f64; 4],
     pub(crate) q3_gain: [f64; 4],
     pub(crate) q3_inv_den: [f64; 4],
     pub(crate) q3_pade: [f64; 4],
     pub(crate) dyn_vec: [f64; 8],
+    pub(crate) dyn_vec_ext: [f64; 4],
 }
 
 impl Default for GraCache {
@@ -211,6 +214,7 @@ impl Default for GraCache {
         Self {
             xi: [0.0; GRA_MAX_XI],
             q2: [0.0; 4],
+            q2_23: [0.0; 4],
             q3: [0.0; 4],
             lfo_rate_prev: 0.0,
             h0: [0.0; GRA_MAX_D],
@@ -232,20 +236,24 @@ impl Default for GraCache {
             lfo_rate_target: 0.0,
             lfo_rate_alpha: 0.5,
             q2_gain: [0.0; 4],
+            q2_gain_ext: [0.0; 4],
             q3_gain: [0.0; 4],
             q3_inv_den: [1.0; 4],
             q3_pade: [0.0; 4],
             dyn_vec: [0.0; 8],
+            dyn_vec_ext: [0.0; 4],
         }
     }
 }
 
-/// Evaluates differentiable `binary64` `ControlBus v4 (GRA)` forward pass and records [`GraCache`].
+/// Evaluates differentiable `binary64` `ControlBus v4 (GRA)` forward pass over the full `12`-channel
+/// Quad-LFO dynamic basis (`q2_01`, `q2_23`, `q3`) and records [`GraCache`].
 #[must_use]
-pub fn eval_gra_forward(
+pub fn eval_gra_forward_12ch(
     params: &GraParams,
     xi_slice: &[f64],
-    q2: [f64; 4],
+    q2_01: [f64; 4],
+    q2_23: [f64; 4],
     q3: [f64; 4],
     lfo_rate_prev: f64,
 ) -> (GraOutputs, GraCache) {
@@ -259,7 +267,8 @@ pub fn eval_gra_forward(
         cache.xi[i] = canonicalize_zero_f64(if v.is_finite() { v } else { 0.0 });
     }
     for i in 0..4 {
-        cache.q2[i] = canonicalize_zero_f64(if q2[i].is_finite() { q2[i] } else { 0.0 });
+        cache.q2[i] = canonicalize_zero_f64(if q2_01[i].is_finite() { q2_01[i] } else { 0.0 });
+        cache.q2_23[i] = canonicalize_zero_f64(if q2_23[i].is_finite() { q2_23[i] } else { 0.0 });
         cache.q3[i] = canonicalize_zero_f64(if q3[i].is_finite() { q3[i] } else { 0.0 });
     }
     cache.lfo_rate_prev = canonicalize_zero_f64(if lfo_rate_prev.is_finite() {
@@ -350,12 +359,12 @@ pub fn eval_gra_forward(
     }
     cache.lfo_rate_target = canonicalize_zero_f64(rate_target);
     let alpha_up = if params.dyn_gate.alpha_up.is_finite() {
-        params.dyn_gate.alpha_up.clamp(1.0e-5, 1.0)
+        params.dyn_gate.alpha_up.clamp(1.0e-7, 1.0)
     } else {
         0.5
     };
     let alpha_dn = if params.dyn_gate.alpha_dn.is_finite() {
-        params.dyn_gate.alpha_dn.clamp(1.0e-5, 1.0)
+        params.dyn_gate.alpha_dn.clamp(1.0e-7, 1.0)
     } else {
         0.25
     };
@@ -367,6 +376,7 @@ pub fn eval_gra_forward(
     cache.lfo_rate_alpha = alpha_slew;
     let lfo_rate_next = cache.lfo_rate_prev + alpha_slew * (rate_target - cache.lfo_rate_prev);
 
+    let quad_ext = params.dyn_gate.quad_lfo_active;
     for i in 0..4 {
         let mut g2 = params.dyn_gate.w_lfo_base[i];
         let mut g3 = params.dyn_gate.w_env_base[i];
@@ -383,6 +393,15 @@ pub fn eval_gra_forward(
         cache.q3_pade[i] = canonicalize_zero_f64(pade_q3);
         cache.dyn_vec[i] = canonicalize_zero_f64(g2 * cache.q2[i]);
         cache.dyn_vec[4 + i] = canonicalize_zero_f64(g3 * pade_q3);
+
+        if quad_ext {
+            let mut g2_ext = params.dyn_gate.w_lfo_base_ext[i];
+            for col in 0..d {
+                g2_ext += params.dyn_gate.w_knob_lfo_ext[i][col] * cache.h1[col];
+            }
+            cache.q2_gain_ext[i] = canonicalize_zero_f64(g2_ext);
+            cache.dyn_vec_ext[i] = canonicalize_zero_f64(g2_ext * cache.q2_23[i]);
+        }
     }
 
     // Assemble all 67 output deltas (`V_proto[0] == 0.0` ensures `0-ULP StarCenter` when `xi == 0`).
@@ -398,17 +417,36 @@ pub fn eval_gra_forward(
         for j in 0..8 {
             acc += params.dyn_gate.dyn_to_out[out_idx][j] * cache.dyn_vec[j];
         }
+        if quad_ext {
+            for j in 0..4 {
+                acc += params.dyn_gate.dyn_to_out_lfo_ext[out_idx][j] * cache.dyn_vec_ext[j];
+            }
+        }
         *dst = canonicalize_zero_f64(acc);
     }
     (GraOutputs::from_flat(&flat, lfo_rate_next), cache)
 }
 
-/// Runtime `binary32` mirror of [`eval_gra_forward`] (`0 FDIV`, `0 FSQRT`, `0-ULP StarCenter`).
+/// Evaluates differentiable `binary64` `ControlBus v4 (GRA)` forward pass and records [`GraCache`].
 #[must_use]
-pub fn eval_gra_f32_mirror(
+pub fn eval_gra_forward(
+    params: &GraParams,
+    xi_slice: &[f64],
+    q2: [f64; 4],
+    q3: [f64; 4],
+    lfo_rate_prev: f64,
+) -> (GraOutputs, GraCache) {
+    eval_gra_forward_12ch(params, xi_slice, q2, [0.0; 4], q3, lfo_rate_prev)
+}
+
+/// Runtime `binary32` `12`-channel mirror of [`eval_gra_forward_12ch`] (`0 FDIV`, `0 FSQRT`,
+/// `0-ULP StarCenter`).
+#[must_use]
+pub fn eval_gra_f32_mirror_12ch(
     params: &GraParams,
     xi_slice: &[f32],
-    q2: [f32; 4],
+    q2_01: [f32; 4],
+    q2_23: [f32; 4],
     q3: [f32; 4],
     lfo_rate_prev: f32,
 ) -> GraOutputsF32 {
@@ -422,7 +460,8 @@ pub fn eval_gra_f32_mirror(
     for i in 0..xi_dim {
         xi[i] = canonicalize_zero_f32(sanitize_finite_f32(xi_slice.get(i).copied().unwrap_or(0.0)));
     }
-    let q2s = q2.map(|v| canonicalize_zero_f32(sanitize_finite_f32(v)));
+    let q2s = q2_01.map(|v| canonicalize_zero_f32(sanitize_finite_f32(v)));
+    let q2es = q2_23.map(|v| canonicalize_zero_f32(sanitize_finite_f32(v)));
     let q3s = q3.map(|v| canonicalize_zero_f32(sanitize_finite_f32(v)));
     let rate_prev = canonicalize_zero_f32(sanitize_finite_f32(lfo_rate_prev));
 
@@ -494,12 +533,12 @@ pub fn eval_gra_f32_mirror(
         rate_target += (params.dyn_gate.lfo_rate_knob[col] as f32) * h1[col];
     }
     let alpha_up = if params.dyn_gate.alpha_up.is_finite() {
-        (params.dyn_gate.alpha_up as f32).clamp(1.0e-5, 1.0)
+        (params.dyn_gate.alpha_up as f32).clamp(1.0e-7, 1.0)
     } else {
         0.5_f32
     };
     let alpha_dn = if params.dyn_gate.alpha_dn.is_finite() {
-        (params.dyn_gate.alpha_dn as f32).clamp(1.0e-5, 1.0)
+        (params.dyn_gate.alpha_dn as f32).clamp(1.0e-7, 1.0)
     } else {
         0.25_f32
     };
@@ -510,7 +549,9 @@ pub fn eval_gra_f32_mirror(
     };
     let lfo_rate_next = canonicalize_zero_f32(rate_prev + alpha_slew * (rate_target - rate_prev));
 
+    let quad_ext = params.dyn_gate.quad_lfo_active;
     let mut dyn_vec = [0.0_f32; 8];
+    let mut dyn_vec_ext = [0.0_f32; 4];
     for i in 0..4 {
         let mut g2 = params.dyn_gate.w_lfo_base[i] as f32;
         let mut g3 = params.dyn_gate.w_env_base[i] as f32;
@@ -522,6 +563,14 @@ pub fn eval_gra_f32_mirror(
         let inv_den = recip_nr3_pos_f32(1.0_f32 + d_env * q3s[i].abs());
         dyn_vec[i] = canonicalize_zero_f32(g2 * q2s[i]);
         dyn_vec[4 + i] = canonicalize_zero_f32(g3 * q3s[i] * inv_den);
+
+        if quad_ext {
+            let mut g2_ext = params.dyn_gate.w_lfo_base_ext[i] as f32;
+            for col in 0..d {
+                g2_ext += (params.dyn_gate.w_knob_lfo_ext[i][col] as f32) * h1[col];
+            }
+            dyn_vec_ext[i] = canonicalize_zero_f32(g2_ext * q2es[i]);
+        }
     }
 
     let mut flat = [0.0_f32; GRA_OUT_DELTA_DIM];
@@ -535,6 +584,11 @@ pub fn eval_gra_f32_mirror(
         }
         for j in 0..8 {
             acc += (params.dyn_gate.dyn_to_out[out_idx][j] as f32) * dyn_vec[j];
+        }
+        if quad_ext {
+            for j in 0..4 {
+                acc += (params.dyn_gate.dyn_to_out_lfo_ext[out_idx][j] as f32) * dyn_vec_ext[j];
+            }
         }
         *dst = canonicalize_zero_f32(acc);
     }
@@ -554,6 +608,18 @@ pub fn eval_gra_f32_mirror(
     out.g_edge.copy_from_slice(&flat[45..51]);
     out.op_t_q.copy_from_slice(&flat[51..67]);
     out
+}
+
+/// Runtime `binary32` mirror of [`eval_gra_forward`] (`0 FDIV`, `0 FSQRT`, `0-ULP StarCenter`).
+#[must_use]
+pub fn eval_gra_f32_mirror(
+    params: &GraParams,
+    xi_slice: &[f32],
+    q2: [f32; 4],
+    q3: [f32; 4],
+    lfo_rate_prev: f32,
+) -> GraOutputsF32 {
+    eval_gra_f32_mirror_12ch(params, xi_slice, q2, [0.0; 4], q3, lfo_rate_prev)
 }
 
 #[cfg(test)]
@@ -659,5 +725,67 @@ mod tests {
             assert!((sp + sm - 1.0).abs() < 1.0e-15);
             assert!(((g * sp - (-g) * sm) - g).abs() < 1.0e-14);
         }
+    }
+
+    #[test]
+    fn test_eval_gra_forward_12ch_matches_vm_dynamic_stage_12ch() {
+        use dnam_vm::control::gra::{
+            GraStaticCache, eval_gra_dynamic_stage_12ch, eval_gra_static_stages,
+        };
+        use dnam_vm::math::ScalarBackend;
+
+        use crate::control::gra::wire::gra_params_to_vm_base;
+
+        let mut p = sample_params(GraTierProfile::Lite, 4);
+        p.dyn_gate.quad_lfo_active = true;
+        p.dyn_gate.log_inertia_active = true;
+        p.dyn_gate.w_lfo_base_ext = [0.2, -0.15, 0.3, -0.25];
+        p.dyn_gate.w_knob_lfo_ext[0][0] = 0.25;
+        p.dyn_gate.w_knob_lfo_ext[2][1] = -0.35;
+        p.dyn_gate.dyn_to_out_lfo_ext[18][0] = 0.4;
+        p.dyn_gate.dyn_to_out_lfo_ext[51][2] = -0.6;
+        p.dyn_gate.dyn_to_out_lfo_ext[66][3] = 0.5;
+        p.enforce_structural_invariants();
+
+        let xi = [0.4_f64, -0.3, 0.2, 0.1];
+        let q2_01 = [0.5_f64, -0.25, 0.15, -0.4];
+        let q2_23 = [-0.6_f64, 0.35, -0.2, 0.8];
+        let q3 = [0.25_f64, 0.5, 0.1, 0.75];
+        let (out64, _) = eval_gra_forward_12ch(&p, &xi, q2_01, q2_23, q3, 0.125);
+        let out32 = eval_gra_f32_mirror_12ch(
+            &p,
+            &xi.map(|v| v as f32),
+            q2_01.map(|v| v as f32),
+            q2_23.map(|v| v as f32),
+            q3.map(|v| v as f32),
+            0.125_f32,
+        );
+
+        let vm_w = gra_params_to_vm_base(&p);
+        let mut cache = GraStaticCache::new();
+        eval_gra_static_stages::<ScalarBackend, 8, 8, 8, 4>(
+            &vm_w,
+            &xi.map(|v| v as f32),
+            &mut cache,
+        );
+        let vm_out = eval_gra_dynamic_stage_12ch::<ScalarBackend, 8>(
+            &vm_w.dyn_gate,
+            &cache,
+            q2_01.map(|v| v as f32),
+            q2_23.map(|v| v as f32),
+            q3.map(|v| v as f32),
+            0.125_f32,
+        );
+
+        for slot in 0..32 {
+            assert!(
+                (f64::from(vm_out.stage_targets[slot]) - out64.stage_targets[slot]).abs() < 2.0e-5
+            );
+            assert!((vm_out.stage_targets[slot] - out32.stage_targets[slot]).abs() < 1.0e-6);
+        }
+        for i in 0..16 {
+            assert!((f64::from(vm_out.op_t_q[i]) - out64.op_t_q[i]).abs() < 2.0e-5);
+        }
+        assert!((f64::from(vm_out.lfo_rate_next) - out64.lfo_rate_next).abs() < 1.0e-6);
     }
 }

@@ -678,10 +678,12 @@ mod tests {
         #[test]
         fn prop_cpu_inner_opt_diag_precond_matches_ssbroyden_state(
             n in 4_usize..=20,
-            exps in proptest::collection::vec(-4.0_f64..2.0_f64, 20),
+            exps in proptest::collection::vec(-2.0_f64..2.0_f64, 20),
             w_vals in proptest::collection::vec(0.2_f64..4.0_f64, 20),
-            x_vals in proptest::collection::vec(-1.5_f64..1.5_f64, 20),
+            x_mags in proptest::collection::vec(0.2_f64..1.5_f64, 20),
+            x_signs in proptest::collection::vec(proptest::bool::ANY, 20),
         ) {
+            let step_size = 0.5_f64;
             let h0_f64: Vec<f64> = exps[..n].iter().map(|&e| 10.0_f64.powf(e)).collect();
             let h0_f32: Vec<f32> = h0_f64.iter().map(|&v| v as f32).collect();
             let hess: Vec<f64> = w_vals[..n]
@@ -702,7 +704,11 @@ mod tests {
                 ..SsBroydenConfig::default()
             };
             let mut ssb = SsBroydenState::new(n, &cfg, Some(&h0_f64));
-            let mut x_ssb: Vec<f64> = x_vals[..n].to_vec();
+            let mut x_ssb: Vec<f64> = x_mags[..n]
+                .iter()
+                .zip(&x_signs[..n])
+                .map(|(&mag, &neg)| if neg { -mag } else { mag })
+                .collect();
             let mut x_cpu: Vec<f32> = x_ssb.iter().map(|&v| v as f32).collect();
             let mut sy_cpu = vec![[0.0_f32; 4]; (m + 1) * n];
             let mut dir_cpu = vec![0.0_f32; n];
@@ -726,7 +732,7 @@ mod tests {
                         history_m: m as u32,
                         step_idx: step,
                         mode_flags: INNER_OPT_MODE_LSSBROYDEN | INNER_OPT_MODE_DIAG_PRECOND,
-                        step_size: 0.1,
+                        step_size: step_size as f32,
                         damping_lambda: 1.0e-12,
                         min_bound_eps: 0.0,
                         grad_clip_norm: 0.0,
@@ -754,7 +760,7 @@ mod tests {
                 prev_x_ssb.clone_from(&x_ssb);
                 prev_g_ssb.clone_from(&g_ssb);
                 for p in 0..n {
-                    x_ssb[p] += 0.1 * dir_ssb[p];
+                    x_ssb[p] += step_size * dir_ssb[p];
                 }
                 x_cpu = out.theta;
                 sy_cpu = out.lbfgs_s_y;

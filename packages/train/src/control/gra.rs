@@ -16,23 +16,25 @@ pub mod ramp;
 pub mod wire;
 
 pub use adjoint::{GraOutputsGrad, GraParamGrads, pullback_gra};
-pub use bibo::{GraBiboReport, audit_gra_bibo_hull};
+pub use bibo::{
+    GraBiboReport, audit_gra_bibo_hull, audit_gra_bibo_hull_12ch, gra_dyn_12ch_max_bounds,
+};
 pub use bridge::GraCoreOpTBridge;
 pub use entmax::{
     Entmax15Output, INV_K_F32, INV_K_F64, SORT_NET_8, SORT_NET_16, entmax15_forward_f32_mirror,
     entmax15_forward_f64, entmax15_vjp_scores,
 };
 pub use forward::{
-    GraCache, GraOutputs, GraOutputsF32, eval_gra_f32_mirror, eval_gra_forward, sigma_poly_f32,
-    sigma_poly_f64, trust_clip_4d_f64,
+    GraCache, GraOutputs, GraOutputsF32, eval_gra_f32_mirror, eval_gra_f32_mirror_12ch,
+    eval_gra_forward, eval_gra_forward_12ch, sigma_poly_f32, sigma_poly_f64, trust_clip_4d_f64,
 };
 pub use model::{
-    CONTROL_BUS_MAX_TOTAL_BYTES, GRA_MAX_D, GRA_MAX_H, GRA_MAX_M, GRA_MAX_R_PADE, GRA_MAX_XI,
-    GRA_NUM_EDGES, GRA_NUM_OP_T_MODS, GRA_OUT_DELTA_DIM, GRA_RECLAIMED_TOTAL_BYTES, GRA_Z_HEAD_DIM,
-    GRA_Z_HEAD_UNROTATED_DIM, GRA_Z_STAGE_DIM, GraDynGateWeights, GraParams, GraTierProfile,
-    GraUnrotatedBasis, K_CTRL_44K1_48K, MICRO_RAMP_FRAMES, PADE_DEN_MAX, PADE_DEN_MIN,
-    TRUST_RAD_DEFAULT, TRUST_RAD_MAX, TRUST_RAD_MIN, canonicalize_zero_f32, canonicalize_zero_f64,
-    gra_wire_bytes,
+    CONTROL_BUS_MAX_TOTAL_BYTES, GRA_DYN_WIRE_SLOTS, GRA_MAX_D, GRA_MAX_H, GRA_MAX_M,
+    GRA_MAX_R_PADE, GRA_MAX_XI, GRA_NUM_EDGES, GRA_NUM_OP_T_MODS, GRA_OUT_DELTA_DIM,
+    GRA_RECLAIMED_TOTAL_BYTES, GRA_Z_HEAD_DIM, GRA_Z_HEAD_UNROTATED_DIM, GRA_Z_STAGE_DIM,
+    GraDynGateWeights, GraParams, GraTierProfile, GraUnrotatedBasis, K_CTRL_44K1_48K,
+    MICRO_RAMP_FRAMES, PADE_DEN_MAX, PADE_DEN_MIN, TRUST_RAD_DEFAULT, TRUST_RAD_MAX, TRUST_RAD_MIN,
+    canonicalize_zero_f32, canonicalize_zero_f64, gra_wire_bytes,
 };
 pub use ramp::{
     GRA_RAMP_VEC_LEN, GraRampGrads, GraRampTickInput, GraRampTrajectory,

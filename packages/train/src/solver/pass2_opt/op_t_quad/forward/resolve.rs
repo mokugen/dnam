@@ -10,7 +10,7 @@ use dnam_vm::math::{DC_BLOCKER_5HZ_48K_F32, TANK_DC_BLOCKER_48K_F32};
 use crate::control::stability::{MIN_DELAY_CROSSBAR_SAMP, MIN_DELAY_CROSSBAR_V4_SAMP};
 
 use super::super::super::super::model::TransportQuadF64;
-use super::super::half_alpha_cubic_and_deriv;
+use super::super::{OpTCbLfoContext, half_alpha_cubic_and_deriv};
 
 const R_DC_MIN: f64 = 0.95;
 const R_DC_MAX: f64 = dnam_kernels::MAX_PARALRU_R_F32 as f64;
@@ -44,6 +44,16 @@ pub(crate) struct OpTResolvedParams {
     pub lfo_d_open: [bool; 4],
     pub lfo_rate_hz: f64,
     pub lfo_rate_open: bool,
+    pub lfo_lane_src: [u8; 4],
+    pub lfo_rate_ratio: [f64; 4],
+    pub lfo_rate_ratio_open: [bool; 4],
+    pub lfo_lane_hz: [f64; 4],
+    pub lfo_lane_hz_open: [bool; 4],
+    pub cb_lfo_hz: [f64; 4],
+    pub cb_lfo_hz_open: [bool; 4],
+    pub cb_lfo_skew: [f64; 4],
+    pub cb_lfo_skew_open: [bool; 4],
+    pub cb_phase_lead_frames: [f64; 4],
     pub ramp_rate_hz: f64,
     pub ramp_rate_open: bool,
     pub lfo_phase_off_q16: [u16; 4],
@@ -77,9 +87,10 @@ pub(crate) struct OpTResolvedParams {
     pub scat_open: bool,
     pub window_depth: f64,
     pub window_depth_open: bool,
-    pub lfo_static: bool,
+    pub lfo_lane_static: [bool; 4],
     pub s_lfo_const: [f64; 4],
-    pub c_lfo_const: [f64; 4],
+    pub s_lfo_raw_const: [f64; 4],
+    pub c_lfo_raw_const: [f64; 4],
     pub ramp_static: bool,
     pub phi_ramp_const: [f64; 4],
     pub du_dphi_const: [f64; 4],
@@ -102,6 +113,21 @@ pub(crate) struct OpTResolvedParams {
     pub need_dual: bool,
     pub sub_d_os_in_v_read: bool,
     pub has_any_ap: bool,
+    pub tau_const_lane: [bool; 4],
+    pub all_tau_const: bool,
+    pub dk_const: [usize; 4],
+    pub mu_const: [f64; 4],
+    pub win_w_eff_const: [f64; 4],
+    pub max_dk_bound: usize,
+    pub zero_g_loop: bool,
+    pub zero_damp: bool,
+    pub zero_freeze: bool,
+    pub zero_fb_psi: bool,
+    pub zero_half_alpha: bool,
+    pub any_in_l: bool,
+    pub any_in_r: bool,
+    pub any_wet_l: bool,
+    pub any_wet_r: bool,
 }
 
 impl OpTResolvedParams {
@@ -122,6 +148,24 @@ impl OpTResolvedParams {
         cb_tap_mask: u8,
         d_os_tap: [f64; 4],
     ) -> Self {
+        let cb_default = OpTCbLfoContext::default();
+        Self::from_quad_with_os_and_cb(
+            tq,
+            sample_rate_hz,
+            n_frames,
+            wet_dc_pole_48k,
+            (cb_tap_mask, d_os_tap, &cb_default),
+        )
+    }
+
+    pub(crate) fn from_quad_with_os_and_cb(
+        tq: &TransportQuadF64,
+        sample_rate_hz: f64,
+        n_frames: usize,
+        wet_dc_pole_48k: f64,
+        cb_os: (u8, [f64; 4], &OpTCbLfoContext),
+    ) -> Self {
+        let (cb_tap_mask, d_os_tap, cb_lfo) = cb_os;
         let sr = if sample_rate_hz.is_finite() && sample_rate_hz > 0.0 {
             sample_rate_hz
         } else {
@@ -221,20 +265,69 @@ impl OpTResolvedParams {
         };
         let lfo_rate_open =
             tq.lfo_rate_hz.is_finite() && tq.lfo_rate_hz >= 0.0 && tq.lfo_rate_hz < 16.0;
+        let mut lfo_lane_src = [0_u8; 4];
+        let mut lfo_rate_ratio = [1.0_f64; 4];
+        let mut lfo_rate_ratio_open = [false; 4];
+        let mut lfo_lane_hz = [0.0_f64; 4];
+        let mut lfo_lane_hz_open = [false; 4];
+        let mut cb_lfo_hz = [0.0_f64; 4];
+        let mut cb_lfo_hz_open = [false; 4];
+        let mut cb_lfo_skew = [0.0_f64; 4];
+        let mut cb_lfo_skew_open = [false; 4];
+        let mut cb_phase_lead_frames = [0.0_f64; 4];
+        for j in 0..4 {
+            let hz_raw = cb_lfo.lfo_base_hz[j];
+            cb_lfo_hz[j] = if hz_raw.is_finite() {
+                hz_raw.clamp(0.0, 16.0)
+            } else {
+                0.0
+            };
+            cb_lfo_hz_open[j] = hz_raw.is_finite() && (0.0..16.0).contains(&hz_raw);
+            let sk_raw = cb_lfo.lfo_skew[j];
+            cb_lfo_skew[j] = if sk_raw.is_finite() {
+                sk_raw.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            cb_lfo_skew_open[j] = sk_raw.is_finite() && sk_raw.abs() < 1.0;
+        }
+        for k in 0..4 {
+            let src = tq.lfo_lane_src(k);
+            lfo_lane_src[k] = src;
+            let r_raw = tq.lfo_rate_ratio[k];
+            let ratio = if r_raw.is_finite() {
+                r_raw.clamp(0.0, 16.0)
+            } else {
+                1.0
+            };
+            lfo_rate_ratio[k] = ratio;
+            lfo_rate_ratio_open[k] = r_raw.is_finite() && (0.0..16.0).contains(&r_raw);
+            let base_hz = if (1..=4).contains(&src) {
+                if (ratio - 1.0).abs() <= 1.0e-6 {
+                    cb_phase_lead_frames[k] = cb_lfo.ctrl_stride_frames as f64;
+                }
+                cb_lfo_hz[usize::from(src - 1)]
+            } else {
+                lfo_rate_hz
+            };
+            let f_raw = base_hz * ratio;
+            lfo_lane_hz[k] = f_raw.clamp(0.0, 16.0);
+            lfo_lane_hz_open[k] = f_raw <= 16.0;
+        }
         let ramp_rate_hz = if tq.ramp_rate_hz.is_finite() {
-            tq.ramp_rate_hz.clamp(-16.0, 16.0)
+            tq.ramp_rate_hz.clamp(-64.0, 64.0)
         } else {
             0.0
         };
-        let ramp_rate_open = tq.ramp_rate_hz.is_finite() && tq.ramp_rate_hz.abs() < 16.0;
+        let ramp_rate_open = tq.ramp_rate_hz.is_finite() && tq.ramp_rate_hz.abs() < 64.0;
 
         let g_max = f64::from(TANK_MAX_G_LIN_F32);
         let g_loop = if tq.g_loop.is_finite() {
-            tq.g_loop.clamp(0.0, g_max)
+            tq.g_loop.clamp(-g_max, g_max)
         } else {
             0.0
         };
-        let g_loop_open = tq.g_loop.is_finite() && tq.g_loop >= 0.0 && tq.g_loop < g_max;
+        let g_loop_open = tq.g_loop.is_finite() && tq.g_loop.abs() < g_max;
 
         let ramp_frac = ramp_rate_hz / sr;
         let mut nu_arr = [0.0_f64; 4];
@@ -267,24 +360,27 @@ impl OpTResolvedParams {
             (1.0 - max_nu.min(MAX_PITCH_DOWN_U_SUB)).max(0.0).sqrt()
         };
         let g_eff_raw = g_loop * sqrt_u;
-        let g_loop_eff = g_eff_raw.clamp(0.0, g_max);
-        let dg_loop_eff_dg_base = if g_loop_open && g_eff_raw < g_max {
+        let g_loop_eff = g_eff_raw.clamp(-g_max, g_max);
+        let dg_loop_eff_dg_base = if g_loop_open && g_eff_raw.abs() < g_max {
             sqrt_u
         } else {
             0.0
         };
-        let d_g_loop_eff_d_max_nu =
-            if max_nu > 0.0 && max_nu < MAX_PITCH_DOWN_NU && sqrt_u > 1.0e-9 && g_eff_raw < g_max {
-                -0.5 * g_loop / sqrt_u
-            } else {
-                0.0
-            };
+        let d_g_loop_eff_d_max_nu = if max_nu > 0.0
+            && max_nu < MAX_PITCH_DOWN_NU
+            && sqrt_u > 1.0e-9
+            && g_eff_raw.abs() < g_max
+        {
+            -0.5 * g_loop / sqrt_u
+        } else {
+            0.0
+        };
 
         let (half_alpha, d_half_dg_eff) = half_alpha_cubic_and_deriv(g_loop_eff, mu_freeze);
         let alpha_cubic_only = if taper > 1.0e-12 {
             half_alpha / taper
         } else {
-            let g_clamped = g_loop_eff.max(0.5);
+            let g_clamped = g_loop_eff.abs().max(0.5);
             0.5 * ((0.9992_f64 / g_clamped - 1.0) * 4.0).clamp(0.0, 1.0)
         };
         let d_half_d_mu = if mu_freeze_open {
@@ -400,10 +496,11 @@ impl OpTResolvedParams {
         let window_depth_open =
             tq.window_depth.is_finite() && tq.window_depth >= 0.0 && tq.window_depth < 1.0;
 
-        let lfo_static = lfo_rate_hz == 0.0;
+        let lfo_lane_static = lfo_lane_hz.map(|f| f == 0.0);
         let ramp_static = ramp_rate_hz == 0.0;
+        let mut s_lfo_raw_const = [0.0_f64; 4];
+        let mut c_lfo_raw_const = [1.0_f64; 4];
         let mut s_lfo_const = [0.0_f64; 4];
-        let mut c_lfo_const = [1.0_f64; 4];
         let mut phi_ramp_const = [0.0_f64; 4];
         let mut du_dphi_const = [2.0_f64; 4];
         let mut h_win_const = [0.0_f64; 4];
@@ -413,7 +510,15 @@ impl OpTResolvedParams {
         let mut win_w_const = [1.0_f64; 4];
         for k in 0..4 {
             let lfo_ph = f64::from(tq.lfo_phase_off_q16[k]) / 65_536.0;
-            (s_lfo_const[k], c_lfo_const[k]) = (TAU * lfo_ph).sin_cos();
+            let (sr_0, cr_0) = (TAU * lfo_ph).sin_cos();
+            s_lfo_raw_const[k] = sr_0;
+            c_lfo_raw_const[k] = cr_0;
+            let beta = if (1..=4).contains(&lfo_lane_src[k]) {
+                cb_lfo_skew[usize::from(lfo_lane_src[k] - 1)]
+            } else {
+                0.0
+            };
+            s_lfo_const[k] = sr_0 + beta * (2.0 * cr_0 * sr_0);
             let phi_r = (f64::from(tq.ramp_phase_off_q16[k]) / 65_536.0).rem_euclid(1.0);
             let (u_tri, du_dp) = if phi_r <= 0.5 {
                 (2.0 * phi_r, 2.0)
@@ -463,6 +568,54 @@ impl OpTResolvedParams {
         let sub_d_os_in_v_read = has_cb && !need_dual;
         let has_any_ap = ap_delays.iter().any(|&d| d > 0);
 
+        let tau_const_lane: [bool; 4] = core::array::from_fn(|k| {
+            (lfo_lane_static[k] || lfo_d_eff[k] == 0.0)
+                && (ramp_static || (span_tap[k] == 0.0 && window_depth == 0.0))
+        });
+        let all_tau_const = tau_const_lane.iter().all(|&b| b);
+        let mut dk_const = [MIN_DELAY_CROSSBAR_SAMP as usize; 4];
+        let mut mu_const = [0.0_f64; 4];
+        let mut win_w_eff_const = [1.0_f64; 4];
+        let mut max_dk_bound = MIN_DELAY_CROSSBAR_SAMP as usize;
+        for k in 0..4 {
+            let tau_raw_k = d_eff[k]
+                + (if lfo_d_eff[k] == 0.0 {
+                    0.0
+                } else {
+                    lfo_d_eff[k] * s_lfo_const[k]
+                })
+                + (if span_tap[k] == 0.0 {
+                    0.0
+                } else {
+                    span_tap[k] * (phi_ramp_const[k] - 0.5)
+                });
+            let tau_prim_k = if sub_d_os_in_v_read {
+                (tau_raw_k - d_os_tap[k]).clamp(MIN_DELAY_CROSSBAR_SAMP, max_tau)
+            } else {
+                tau_raw_k.clamp(MIN_DELAY_CROSSBAR_SAMP, max_tau)
+            };
+            let dk_k = (tau_prim_k.floor() as usize).max(MIN_DELAY_CROSSBAR_SAMP as usize);
+            dk_const[k] = dk_k;
+            mu_const[k] = (tau_prim_k - (dk_k as f64)).clamp(0.0, 1.0);
+            win_w_eff_const[k] = if ramp_static { win_w_const[k] } else { 1.0 };
+
+            let tau_upper_k = (d_eff[k] + 2.0 * lfo_d_eff[k].abs() + 0.5 * span_tap[k].abs())
+                .clamp(MIN_DELAY_CROSSBAR_SAMP, max_tau);
+            let dk_upper_k = (tau_upper_k.floor() as usize).max(MIN_DELAY_CROSSBAR_SAMP as usize);
+            if dk_upper_k > max_dk_bound {
+                max_dk_bound = dk_upper_k;
+            }
+        }
+        let zero_g_loop = g_loop_eff == 0.0;
+        let zero_damp = damp_eff == 0.0;
+        let zero_freeze = mu_freeze == 0.0;
+        let zero_fb_psi = (cos_psi - 1.0).abs() <= 1.0e-15 && sin_psi == 0.0;
+        let zero_half_alpha = half_alpha == 0.0;
+        let any_in_l = input_gains[0] != 0.0 || input_gains[2] != 0.0;
+        let any_in_r = input_gains[1] != 0.0 || input_gains[3] != 0.0;
+        let any_wet_l = wet_tap_l.iter().any(|&v| v != 0.0);
+        let any_wet_r = wet_tap_r.iter().any(|&v| v != 0.0);
+
         Self {
             sr,
             scale,
@@ -476,6 +629,16 @@ impl OpTResolvedParams {
             lfo_d_open,
             lfo_rate_hz,
             lfo_rate_open,
+            lfo_lane_src,
+            lfo_rate_ratio,
+            lfo_rate_ratio_open,
+            lfo_lane_hz,
+            lfo_lane_hz_open,
+            cb_lfo_hz,
+            cb_lfo_hz_open,
+            cb_lfo_skew,
+            cb_lfo_skew_open,
+            cb_phase_lead_frames,
             ramp_rate_hz,
             ramp_rate_open,
             lfo_phase_off_q16: tq.lfo_phase_off_q16,
@@ -509,9 +672,10 @@ impl OpTResolvedParams {
             scat_open,
             window_depth,
             window_depth_open,
-            lfo_static,
+            lfo_lane_static,
             s_lfo_const,
-            c_lfo_const,
+            s_lfo_raw_const,
+            c_lfo_raw_const,
             ramp_static,
             phi_ramp_const,
             du_dphi_const,
@@ -534,6 +698,21 @@ impl OpTResolvedParams {
             need_dual,
             sub_d_os_in_v_read,
             has_any_ap,
+            tau_const_lane,
+            all_tau_const,
+            dk_const,
+            mu_const,
+            win_w_eff_const,
+            max_dk_bound,
+            zero_g_loop,
+            zero_damp,
+            zero_freeze,
+            zero_fb_psi,
+            zero_half_alpha,
+            any_in_l,
+            any_in_r,
+            any_wet_l,
+            any_wet_r,
         }
     }
 }

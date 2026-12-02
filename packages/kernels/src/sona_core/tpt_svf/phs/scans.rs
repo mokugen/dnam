@@ -6,7 +6,7 @@
 //! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, zero `FDIV`/`FSQRT`/`IDIV`/`libm`,
 //! and `spirv-unknown-naga-wgsl`-clean.
 
-use crate::simd::{GpuVec4, KernelVec4};
+use crate::simd::{GpuVec4, KernelVec4, scalar_rcp_ge1_nr2_f32};
 
 use super::super::{MIN_TPT_G, TptAdjointElem, TptScanElem, TptSvfCoeffs4};
 use super::SVF_PHS_E_MAX;
@@ -43,7 +43,7 @@ pub fn eval_phs_pred_corr_pass_b_coeffs(
     };
     let k_eff = k_safe + k_nl_safe * e;
     let denom = 1.0 + g_safe * (g_safe + k_eff);
-    let a1 = GpuVec4::splat(denom).rcp_ge1_nr2().to_array()[0];
+    let a1 = scalar_rcp_ge1_nr2_f32(denom);
     let a2 = g_safe * a1;
     let a3 = g_safe * a2;
     PhsPredCorrPassBCoeffs {

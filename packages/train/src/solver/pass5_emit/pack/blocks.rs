@@ -187,31 +187,47 @@ pub(super) fn pack_kautz_block(
     b
 }
 
-/// Packs one [`TransportQuadF64`] into [`TransportQuadWire`], writing continuous `scat_psi_fp16`,
-/// unconditional `allpass_delays`, and zeroed bit-0 `flags`.
-pub(super) fn pack_transport_quad_wire(t: &TransportQuadF64) -> TransportQuadWire {
+/// Packs one [`TransportQuadF64`] into [`TransportQuadWire`] while guaranteeing
+/// `d - |lfo_depth| - 0.5 * |ramp_span| >= lane_floors[lane]` after `f32`/`fp16` quantization.
+pub(super) fn pack_transport_quad_wire_with_floors(
+    t: &TransportQuadF64,
+    lane_floors: [f64; 4],
+) -> TransportQuadWire {
+    let mut t_canon = *t;
+    t_canon.canonicalize_lfo_rate_and_ratios();
+    let t = &t_canon;
     let mut w = TransportQuadWire::new_zeroed();
     let mut need_ext_f32 = t.ext_f32;
     for i in 0..4 {
-        let d = sanitize_clamp_f32(t.delay_samples[i], 5.0, 48_000.0, 16.0);
+        let floor = lane_floors[i].clamp(5.0, 240_000.0);
+        let d_raw = sanitize_clamp_f32(t.delay_samples[i], floor as f32, 240_000.0, 16.0);
+        let s_raw = sanitize_clamp_f32(t.ramp_spans_samples[i], 0.0, 48_000.0, 0.0);
+        let lfo_bits_raw = fp16_clamped(t.lfo_depths[i], 0.0, 512.0, 0.0).get();
+        let (d, s_span, lfo_bits) =
+            crate::control::stability::enforce_post_quant_transport_delay_floor(
+                d_raw,
+                s_raw,
+                lfo_bits_raw,
+                floor,
+            );
         if d > 120.0 {
             need_ext_f32 = true;
         }
         w.delay_samples[i] = F32::new(d);
-        w.ramp_spans_samples[i] = F32::new(sanitize_clamp_f32(
-            t.ramp_spans_samples[i],
-            0.0,
-            48_000.0,
-            0.0,
-        ));
-        w.lfo_depths_fp16[i] = fp16_clamped(t.lfo_depths[i], 0.0, 512.0, 0.0);
+        w.ramp_spans_samples[i] = F32::new(s_span);
+        w.lfo_depths_fp16[i] = U16::new(lfo_bits);
         w.input_gains_fp16[i] = fp16_clamped(t.input_gains[i], -2.0, 2.0, 0.0);
         w.wet_tap_l_fp16[i] = fp16_clamped(t.wet_tap_l[i], -2.0, 2.0, 0.0);
         w.wet_tap_r_fp16[i] = fp16_clamped(t.wet_tap_r[i], -2.0, 2.0, 0.0);
         w.allpass_g_fp16[i] = fp16_clamped(t.allpass_g[i], -0.75, 0.75, 0.0);
     }
     w.allpass_delays = t.allpass_delays;
-    w.g_loop = F32::new(sanitize_clamp_f32(t.g_loop, 0.0, TANK_MAX_G_LIN_F32, 0.0));
+    w.g_loop = F32::new(sanitize_clamp_f32(
+        t.g_loop,
+        -TANK_MAX_G_LIN_F32,
+        TANK_MAX_G_LIN_F32,
+        0.0,
+    ));
     w.r_dc = F32::new(sanitize_clamp_f32(
         t.r_dc,
         0.95,
@@ -222,7 +238,7 @@ pub(super) fn pack_transport_quad_wire(t: &TransportQuadF64) -> TransportQuadWir
     w.lfo_rate_hz = F32::new(sanitize_clamp_f32(t.lfo_rate_hz, 0.0, 16.0, 0.0));
     w.lfo_phase_off_q16 = t.lfo_phase_off_q16.map(U16::new);
     w.ramp_phase_off_q16 = t.ramp_phase_off_q16.map(U16::new);
-    w.ramp_rate_hz = F32::new(sanitize_clamp_f32(t.ramp_rate_hz, -16.0, 16.0, 0.0));
+    w.ramp_rate_hz = F32::new(sanitize_clamp_f32(t.ramp_rate_hz, -64.0, 64.0, 0.0));
     w.fb_psi_fp16 = fp16_clamped(t.fb_psi, -core::f32::consts::PI, core::f32::consts::PI, 0.0);
     w.scat_psi_fp16 = fp16_clamped(
         t.scat_psi,
@@ -250,7 +266,8 @@ pub(super) fn pack_transport_quad_wire(t: &TransportQuadF64) -> TransportQuadWir
         && t.am_depth == 0.0
         && t.eta_even == 0.0
         && t.alpha_sum_fb == 0.0
-        && t.freeze_ortho_mix == 0.0;
+        && t.freeze_ortho_mix == 0.0
+        && t.lfo_lane_src_packed == 0;
     if !is_neutral_v4_ext {
         for i in 0..4 {
             w.lfo_rate_ratio_fp16[i] = fp16_clamped(t.lfo_rate_ratio[i], 0.0, 16.0, 1.0);
@@ -265,6 +282,7 @@ pub(super) fn pack_transport_quad_wire(t: &TransportQuadF64) -> TransportQuadWir
         w.eta_even_fp16 = fp16_clamped(t.eta_even, -1.0, 1.0, 0.0);
         w.alpha_sum_fb_fp16 = fp16_clamped(t.alpha_sum_fb, -4.0, 4.0, 0.0);
         w.freeze_ortho_mix_fp16 = fp16_clamped(t.freeze_ortho_mix, -1.0, 1.0, 0.0);
+        w.lfo_lane_src_packed = U16::new(t.lfo_lane_src_packed);
     }
     w
 }

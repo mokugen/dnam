@@ -292,6 +292,7 @@ impl DnamJsonHeader {
                     validation_esr_db: -40.0,
                     arena_end_byte_offset: crate::container::ARENA_OFFSET_LITE_END,
                     prefix_crc32c: 0,
+                    fidelity_profile: None,
                 },
                 full: TierProfile {
                     feature_bus_dim: 128,
@@ -308,6 +309,7 @@ impl DnamJsonHeader {
                     validation_esr_db: -45.0,
                     arena_end_byte_offset: crate::container::ARENA_OFFSET_FULL_END,
                     prefix_crc32c: 0,
+                    fidelity_profile: None,
                 },
                 pro: TierProfile {
                     feature_bus_dim: 192,
@@ -324,6 +326,7 @@ impl DnamJsonHeader {
                     validation_esr_db: -48.0,
                     arena_end_byte_offset: crate::container::ARENA_OFFSET_PRO_END,
                     prefix_crc32c: 0,
+                    fidelity_profile: None,
                 },
                 ultra: TierProfile {
                     feature_bus_dim: 256,
@@ -340,6 +343,7 @@ impl DnamJsonHeader {
                     validation_esr_db: -52.0,
                     arena_end_byte_offset: crate::container::ARENA_OFFSET_ULTRA_END,
                     prefix_crc32c: 0,
+                    fidelity_profile: None,
                 },
             },
             controls_schema: Vec::new(),
@@ -408,6 +412,17 @@ impl DnamJsonHeader {
             self.slimmable_tiers.pro.arena_end_byte_offset,
             self.slimmable_tiers.ultra.arena_end_byte_offset,
         ];
+        for profile in [
+            &self.slimmable_tiers.lite.fidelity_profile,
+            &self.slimmable_tiers.full.fidelity_profile,
+            &self.slimmable_tiers.pro.fidelity_profile,
+            &self.slimmable_tiers.ultra.fidelity_profile,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            profile.validate()?;
+        }
         for entry in self.tensor_directory.values() {
             if entry.arena > 3 {
                 return Err(DnamError::SchemaValidationError(alloc::format!(

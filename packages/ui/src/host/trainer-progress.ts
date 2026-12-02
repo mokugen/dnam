@@ -17,7 +17,9 @@ export const WORD_STAGE_STEPS = WORD_STEPS + 1;
 export const WORD_BEST_LOSS = WORD_STAGE_STEPS + 1;
 export const WORD_MR_IIR = WORD_BEST_LOSS + 1;
 export const WORD_VIS_META = WORD_MR_IIR + 1;
+/** Word offset (`7..10`) for per-tier `[Lite, Full, Pro, Ultra]` coherence-weighted `phaseLockDb` (`Dyn_env` fallback when incoherent). */
 export const WORD_TIER_BESR = WORD_VIS_META + 1;
+/** Word offset (`11..14`) for per-tier `[Lite, Full, Pro, Ultra]` 36-ERB `LTAS_max` deviation in dB. */
 export const WORD_TIER_LTAS = WORD_TIER_BESR + 4;
 export const WORD_MAGIC = WORD_TIER_LTAS + 4;
 export const WORD_TARGET_WAVE_WORDS = 64 / 4;
@@ -25,6 +27,7 @@ export const WORD_TARGET_WAVE = WORD_MAGIC + 1;
 export const WORD_MODEL_WAVE_WORDS = 64 / 4;
 export const WORD_MODEL_WAVE = WORD_TARGET_WAVE + WORD_TARGET_WAVE_WORDS;
 export const WORD_LTAS_ERR_WORDS = 32 / 4;
+/** Word offset (`48..55`) for `32` signed `Q20 i8` ERBlet spectral residual slots (`0.05 dB` steps, `±6.35 dB`). */
 export const WORD_LTAS_ERR = WORD_MODEL_WAVE + WORD_MODEL_WAVE_WORDS;
 export const WORD_KAUTZ_POLES_WORDS = 16 / 2;
 export const WORD_KAUTZ_POLES = WORD_LTAS_ERR + WORD_LTAS_ERR_WORDS;
@@ -70,7 +73,9 @@ export interface TrainerProgressFrame {
   readonly stageTotalSteps: number;
   readonly bestLoss: number;
   readonly mrIirLoss: number;
+  /** Per-tier `[Lite, Full, Pro, Ultra]` coherence-weighted `phaseLockDb` (`Dyn_env` fallback when incoherent; legacy `WORD_TIER_BESR` slot). */
   readonly tierBesrDb: readonly [number, number, number, number];
+  /** Per-tier `[Lite, Full, Pro, Ultra]` 36-ERB `LTAS_max` deviation in dB (`WORD_TIER_LTAS` slot). */
   readonly tierLtasDb: readonly [number, number, number, number];
   /** Normalized `[-1, 1]` peak-window target waveform (`64` samples). */
   readonly targetWave: readonly number[];
@@ -80,12 +85,26 @@ export interface TrainerProgressFrame {
   readonly targetWaveI8: readonly number[];
   /** Signed `i8` model waveform samples (`[-127, 127]`) for lossless wire re-encoding. */
   readonly modelWaveI8: readonly number[];
-  /** Signed `i8` LTAS error samples in `0.05 dB` steps (`±6.35 dB`, `32` bands). */
+  /** Signed `i8` 32-slot ERBlet spectral residual samples in `0.05 dB` steps (`±6.35 dB`, `WORD_LTAS_ERR` slot). */
   readonly ltasErrorQ20: readonly number[];
-  /** `32`-band `1/3`-octave spectral deviation in decibels. */
+  /** `32`-slot ERBlet spectral deviation in decibels (`ltasErrorQ20 * 0.05`). */
   readonly ltasErrorDb: readonly number[];
   /** `16` shared Kautz pole positions decoded from normalized quantization bytes. */
   readonly kautzPoles: readonly KautzPolePoint[];
+}
+
+/** Semantic UI labels for `DNPR` `256 B` slots mapped from `8-Domain UATT` telemetry. */
+export const DNPR_TELEMETRY_LABELS = {
+  phaseLockDb: "Phase Lock",
+  ltasMaxDb: "Spectral Balance",
+  erbletResidual32: "32-Band ERBlet Residual",
+} as const;
+
+/** Reads per-tier `phaseLockDb` (`Dyn_env` fallback when incoherent) from `WORD_TIER_BESR`. */
+export function readTierPhaseLockDb(
+  frame: TrainerProgressFrame,
+): readonly [number, number, number, number] {
+  return frame.tierBesrDb;
 }
 
 export type TrainerProgressSource =

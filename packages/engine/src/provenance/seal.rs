@@ -365,4 +365,118 @@ mod tests {
             unsealed_inner.dbin_prefix.len() as u64
         );
     }
+
+    #[cfg(feature = "crypto")]
+    #[test]
+    fn test_non_reference_fidelity_profile_never_blocks_signing_sealing_stripping_or_loading() {
+        // verify[qual.advisory.non-blocking]
+        use crate::container::{
+            DnamContainerView, build_dnam_container_from_dnam_bin, extract_dnam_bin,
+            strip_container_to_tier,
+        };
+        use crate::engine::DnamEngine;
+        use crate::provenance::{RustCryptoProvider, VerificationStatus, sign_creator_header_json};
+        use crate::schema::TierFidelityProfile;
+        use crate::test_support::build_test_dnam_container;
+        use crate::types::Tier;
+        use dnam_vm::bin::DnamBinView;
+        use dnam_vm::math::ScalarBackend;
+
+        let mut advisory_profile = TierFidelityProfile::default();
+        advisory_profile.tone.ltas_max_db = 1.45;
+        advisory_profile.tone.zone_worst_db = 2.3;
+        advisory_profile.tone.worst_erb_hz = 2800.0;
+        advisory_profile.waveshape.skew_amp_err = 0.72;
+        advisory_profile.artifacts.alias_zwicker_db = 11.2;
+        advisory_profile.artifacts.alias_peak_hz = 7300.0;
+        advisory_profile.meets_reference_profile = false;
+
+        let mut hdr = DnamJsonHeader::default_reference();
+        hdr.slimmable_tiers.lite.fidelity_profile = Some(advisory_profile);
+        hdr.slimmable_tiers.full.fidelity_profile = Some(advisory_profile);
+        hdr.slimmable_tiers.pro.fidelity_profile = Some(advisory_profile);
+        hdr.slimmable_tiers.ultra.fidelity_profile = Some(advisory_profile);
+
+        let unsigned_dnam = build_test_dnam_container(&mut hdr, Tier::Ultra, true);
+        let dbin = extract_dnam_bin(&unsigned_dnam).unwrap();
+        let bin_view = DnamBinView::parse(dbin).unwrap();
+        let arena_slice = &dbin[bin_view.header.arena0_offset.get() as usize..];
+
+        let creator_seed = [41u8; 32];
+        let signed_json = sign_creator_header_json(
+            &hdr.to_json_string().unwrap(),
+            arena_slice,
+            &creator_seed,
+            "did:web:advisory-creator",
+            true,
+        )
+        .unwrap();
+        let mut signed_hdr = DnamJsonHeader::from_json_str(&signed_json).unwrap();
+        let signed_dnam = build_dnam_container_from_dnam_bin(&mut signed_hdr, dbin).unwrap();
+
+        let oem_seed = [51u8; 32];
+        let oem_pk = RustCryptoProvider::ed25519_pubkey_from_seed(&oem_seed);
+        let dev_sk = [52u8; 32];
+        let dev_pk = RustCryptoProvider::x25519_pubkey_from_secret(&dev_sk);
+        let dev_id = "2122232425262728292a2b2c2d2e2f30";
+        let cert = RustCryptoProvider::sign_oem_device_certificate(
+            &oem_seed,
+            "darkglass",
+            "anagram",
+            dev_id,
+            &dev_pk,
+        )
+        .unwrap();
+        let trusted = [("darkglass", oem_pk)];
+        let mp_seed = [61u8; 32];
+        let mp_pk = RustCryptoProvider::ed25519_pubkey_from_seed(&mp_seed);
+        let crypto = RustCryptoProvider::new()
+            .with_device_key(dev_id, dev_sk)
+            .with_marketplace_pubkey(mp_pk);
+
+        let sealed = seal_dnam_container(
+            &signed_dnam,
+            &[cert],
+            &trusted,
+            &mp_seed,
+            &[62u8; 32],
+            &[64u8; 32],
+            &[63u8; 12],
+        )
+        .unwrap();
+
+        let stripped_full = strip_container_to_tier(&signed_dnam, Tier::Full).unwrap();
+        let stripped_view = DnamContainerView::from_bytes(&stripped_full, &crypto).unwrap();
+        assert_eq!(
+            stripped_view
+                .header
+                .slimmable_tiers
+                .full
+                .fidelity_profile
+                .map(|p| p.meets_reference_profile),
+            Some(false)
+        );
+        let _stripped_engine =
+            DnamEngine::<ScalarBackend>::from_bytes_owned(&stripped_full, Tier::Full, 48_000)
+                .unwrap();
+
+        let unsealed_dnam = unseal_dnam_container(&sealed, &crypto).unwrap();
+        let unsealed_view = DnamContainerView::from_bytes(&unsealed_dnam, &crypto).unwrap();
+        assert!(matches!(
+            unsealed_view.verification_status,
+            VerificationStatus::CreatorVerified { .. }
+        ));
+        for profile in [
+            unsealed_view.header.slimmable_tiers.lite.fidelity_profile,
+            unsealed_view.header.slimmable_tiers.full.fidelity_profile,
+            unsealed_view.header.slimmable_tiers.pro.fidelity_profile,
+            unsealed_view.header.slimmable_tiers.ultra.fidelity_profile,
+        ] {
+            assert_eq!(profile, Some(advisory_profile));
+        }
+
+        let _unsealed_engine =
+            DnamEngine::<ScalarBackend>::from_bytes_owned(&unsealed_dnam, Tier::Ultra, 48_000)
+                .unwrap();
+    }
 }

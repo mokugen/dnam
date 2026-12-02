@@ -12,20 +12,22 @@ pub use certify::{MAX_INTER_TIER_LU_DRIFT, compute_itu_bs1770_lufs};
 pub use pack::encode_model_to_dnam_bin;
 pub use unpack::decode_dnam_bin_to_model;
 
+use core::cell::RefCell;
+
 use dnam_vm::Tier;
-use dnam_vm::bin::DnamBinView;
 
 use crate::control::stability::run_phase2_rail_burst;
 use crate::error::TrainError;
-use crate::losses::{DrySilentGapMask, TierCertificationReport, check_adjacent_tier_monotone};
+use crate::losses::{
+    DrySilentGapMask, StereoCertTargetCache, TierCertificationReport, check_adjacent_tier_monotone,
+};
 use crate::wide_gram::hash_gram_input_v3_f32;
 
 use super::model::SonaModelF64;
-use certify::{
-    apply_full_quad_phase3_audit, calibrate_lufs_trims_from_renders,
-    certify_all_tier_renders_stereo, render_all_tiers,
+use certify::{RenderTierScratch, apply_full_quad_phase3_audit};
+use monotone::{
+    MonotoneEvalCtx, MonotoneState, enforce_monotone_tiers_non_destructive, re_eval_with_ctx,
 };
-use monotone::{MonotoneEvalCtx, MonotoneState, enforce_monotone_tiers_non_destructive};
 
 /// Configuration for Pass-5 `.dnam-bin` serialization, LUFS calibration, and final certification.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -99,42 +101,36 @@ pub fn run_pass5_emit_and_certify_with_digest(
         });
     }
 
+    if model.control_bus.is_some() {
+        let _ = model.bind_op_t_lfo_lanes_to_control_bus();
+    }
     let head_gain_scale = apply_full_quad_phase3_audit(model)?;
     let sr_f32 = model.sample_rate_hz as f32;
 
-    if config.calibrate_lufs_trims {
-        model.tier_gain_trim = [1.0; 4];
-        let raw_bin = encode_model_to_dnam_bin(model, config)?;
-        let _ = DnamBinView::parse(&raw_bin)?;
-        let raw_bundle = render_all_tiers(&raw_bin, &in_l[..n], &in_r[..n], sr_f32)?;
-        calibrate_lufs_trims_from_renders(model, &raw_bundle.renders, warmup);
-    }
-
-    let final_bin = encode_model_to_dnam_bin(model, config)?;
-    let _ = DnamBinView::parse(&final_bin)?;
-    let final_bundle = render_all_tiers(&final_bin, &in_l[..n], &in_r[..n], sr_f32)?;
+    let in_l32: Vec<f32> = in_l[..n].iter().map(|&v| v as f32).collect();
+    let in_r32: Vec<f32> = in_r[..n].iter().map(|&v| v as f32).collect();
     let gap_masks = [
         DrySilentGapMask::detect(&in_l[..n], &target_l[..n], warmup, model.sample_rate_hz),
         DrySilentGapMask::detect(&in_r[..n], &target_r[..n], warmup, model.sample_rate_hz),
     ];
-    let cert = certify_all_tier_renders_stereo(
-        &final_bundle.renders,
-        &target_l[..n],
-        &target_r[..n],
-        model.sample_rate_hz,
-        warmup,
-        Some(&gap_masks),
-    )?;
-
     let monotone_eval = MonotoneEvalCtx {
-        in_l: &in_l[..n],
-        in_r: &in_r[..n],
+        in_l32,
+        in_r32,
         target_l: &target_l[..n],
         target_r: &target_r[..n],
         warmup,
         gap_masks: &gap_masks,
         config,
+        cert_cache: RefCell::new(StereoCertTargetCache::new(
+            &target_l[..n],
+            &target_r[..n],
+            None,
+            model.sample_rate_hz,
+            warmup,
+        )?),
+        render_scratch: RefCell::new(RenderTierScratch::default()),
     };
+    let (final_bin, final_bundle, cert) = re_eval_with_ctx(model, &monotone_eval)?;
     let MonotoneState {
         final_bin,
         final_bundle,
@@ -205,7 +201,7 @@ pub fn run_pass5_emit_and_certify(
 
 #[cfg(test)]
 mod tests {
-    use dnam_vm::bin::{SONA_META_CONVOLVER_PREFIX_OVERRIDES, strip_dnam_bin_to_tier};
+    use dnam_vm::bin::{DnamBinView, SONA_META_CONVOLVER_PREFIX_OVERRIDES, strip_dnam_bin_to_tier};
     use dnam_vm::math::fp16_to_f32;
     use sha2::{Digest, Sha256};
     use zerocopy::IntoBytes;

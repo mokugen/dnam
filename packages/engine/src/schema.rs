@@ -8,6 +8,7 @@
 
 pub mod controls;
 pub mod error;
+pub mod fidelity;
 pub mod header;
 pub mod io_and_tiers;
 pub mod json_wire;
@@ -22,6 +23,12 @@ pub use controls::{
 };
 pub use error::{
     DnamError, SchemaOptionExt, cold_exp_f64, cold_ln_f64, cold_pow_f64, cold_sqrt_f64, reject_if,
+};
+pub use fidelity::{
+    FIDELITY_SCHEMA_VERSION, FidelityAdvisoryCallout, FidelityAdvisoryReport,
+    FidelityAdvisorySeverity, TierArtifactsFidelity, TierDynamicsFidelity, TierFidelityProfile,
+    TierModulationAmFidelity, TierPitchMotionFidelity, TierRepeatabilityFidelity,
+    TierStereoFidelity, TierToneFidelity, TierWaveshapeFidelity,
 };
 pub use header::{
     BlendMode, ControlBusConfig, DelayHistoryEntry, DnamJsonHeader, IoConfig, LevelingConfig,

@@ -124,8 +124,8 @@ pub fn eval_micro_ramp_trajectory(
     let k_ctrl = k_ctrl_for_sample_rate(sample_rate_hz);
     let chunks_per_tick = (k_ctrl / MICRO_RAMP_FRAMES).max(1) as usize;
     let alpha_chunk = alpha_chunk_for_sample_rate(sample_rate_hz);
-    let a_up = alpha_up.clamp(1.0e-5, 1.0);
-    let a_dn = alpha_dn.clamp(1.0e-5, 1.0);
+    let a_up = alpha_up.clamp(1.0e-7, 1.0);
+    let a_dn = alpha_dn.clamp(1.0e-7, 1.0);
 
     let mut curr = *init_state;
     let mut lfo_rate = init_lfo_rate;

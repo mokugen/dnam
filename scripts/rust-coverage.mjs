@@ -1,13 +1,24 @@
 // @ts-check
 /**
  * Shared parallel LLVM coverage runner for Rust crates in the DNAM monorepo.
- * Compiles instrumented test binaries once via `cargo llvm-cov --no-report`,
- * executes binaries or sharded test jobs concurrently, merges scoped `.profraw`
+ * Uses a single-package `RUSTC_WRAPPER` so only `--package` compiles with
+ * `-C instrument-coverage` while dependencies stay uninstrumented at full opt,
+ * executes binaries or LPT-sharded test jobs concurrently, merges `.profraw`
  * files via `llvm-profdata`, prints `llvm-cov report`, and enforces `--min-lines`.
  */
 
 import { execFileSync, spawn } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, rmSync, statSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,20 +26,38 @@ import { parseArgs } from "node:util";
 
 const MAX_STDIO_BUFFER_BYTES = 64 * 1024 * 1024;
 const CHILD_KILL_GRACE_MS = 2_000;
-const PROJ_NAMED_PREFIXES = ["adversarial_regressions::", "bundle_and_vault_edges::", "security::"];
 
 const HEAVY_CAPTURE_KEYS = [
   "mode1_streaming",
-  "mode2_batch_96khz",
-  "chains_and_watermarks",
   "48k_window",
+  "strided_bezout",
+  "coupled_hadamard",
+  "routing_topologies",
+  "mode0_shortcut",
+  "trails_switch",
+  "zero_name_heuristic",
+  "hadamard",
+  "two_path_capture_vault",
+  "oracle_01",
+  "oracle_02",
+  "oracle_03",
+  "compacted_star_center",
+  "compacted_replace_capture",
+  "p12_mode_a",
+  "case_26_sixteen_stem",
+  "cases_09_18_schoukens",
+  "multirate_bitdepth",
+  "step2_3_correctness_audit",
   "silent_muted",
   "steep_",
+  "mode2_batch",
+  "m25_00",
+  "spec_verification",
+  "chains_and_watermarks",
   "live_null",
-  "multirate_bitdepth",
   "case_09",
-  "routing_topologies",
   "adversaries_and_topologies",
+  "lfo_skew",
 ];
 
 /**
@@ -203,24 +232,28 @@ function resolveLlvmTools() {
 }
 
 /**
- * Spawns a subprocess, registers it for signal cleanup, and rejects on spawn error.
+ * Spawns a subprocess with separate stdout/stderr capture, registering it for signal cleanup.
  * @param {string} cmd
  * @param {string[]} args
  * @param {string} cwd
- * @returns {Promise<{ code: number, output: string }>}
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {Promise<{ code: number, stdout: string, stderr: string }>}
  */
-function runCommandCombined(cmd, args, cwd) {
+function runCommandSeparated(cmd, args, cwd, env = process.env) {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, {
       cwd,
+      env,
       stdio: ["ignore", "pipe", "pipe"],
     });
     GLOBAL_ACTIVE_CHILDREN.add(child);
     /** @type {Buffer[]} */
-    const chunks = [];
+    const outChunks = [];
+    /** @type {Buffer[]} */
+    const errChunks = [];
     let settled = false;
-    child.stdout.on("data", (chunk) => chunks.push(chunk));
-    child.stderr.on("data", (chunk) => chunks.push(chunk));
+    child.stdout.on("data", (chunk) => outChunks.push(chunk));
+    child.stderr.on("data", (chunk) => errChunks.push(chunk));
     child.once("error", (err) => {
       GLOBAL_ACTIVE_CHILDREN.delete(child);
       if (!settled) {
@@ -234,7 +267,8 @@ function runCommandCombined(cmd, args, cwd) {
         settled = true;
         resolve({
           code: code ?? 1,
-          output: Buffer.concat(chunks).toString("utf8"),
+          stdout: Buffer.concat(outChunks).toString("utf8"),
+          stderr: Buffer.concat(errChunks).toString("utf8"),
         });
       }
     });
@@ -367,28 +401,139 @@ async function runPool(jobs, maxWorkers, env, cwd) {
 }
 
 /**
- * Extracts space-safe executable paths printed by `cargo llvm-cov --no-report`.
- * @param {string} output
- * @param {string} repoRoot
- * @returns {string[]}
+ * Extracts the exact Cargo package name from Cargo's `package_id` field across both modern
+ * PackageIdSpec URLs (`path+file://...#<name>@<ver>` or `.../<dir>#<ver>`) and legacy strings
+ * (`<name> <ver> (...)`).
+ * @param {string} packageId
+ * @returns {string}
  */
-function extractTestBinaries(output, repoRoot) {
+function extractCargoPackageName(packageId) {
+  const hashIdx = packageId.indexOf("#");
+  if (hashIdx >= 0) {
+    const fragment = packageId.slice(hashIdx + 1);
+    const atIdx = fragment.indexOf("@");
+    if (atIdx > 0) {
+      return fragment.slice(0, atIdx);
+    }
+    const base = packageId.slice(0, hashIdx);
+    const lastSlash = base.lastIndexOf("/");
+    return lastSlash >= 0 ? base.slice(lastSlash + 1) : base;
+  }
+  const spaceIdx = packageId.search(/\s/);
+  return spaceIdx >= 0 ? packageId.slice(0, spaceIdx) : packageId;
+}
+
+/**
+ * Collects unique compiled test binary paths and non-test package bin executables
+ * (for `CARGO_BIN_EXE_*` coverage) from `cargo test --no-run --message-format=json`.
+ * @param {string} stdout
+ * @param {string} pkg
+ * @returns {{ bins: string[], extraObjects: string[] }}
+ */
+function collectTestExecutables(stdout, pkg) {
   /** @type {string[]} */
   const bins = [];
+  /** @type {string[]} */
+  const extraObjects = [];
   /** @type {Set<string>} */
   const seen = new Set();
-  for (const match of output.matchAll(/^\s*(?:Running|Executable)\s+[^\n]*\(([^)\r\n]+)\)\s*$/gm)) {
-    const raw = match[1]?.trim();
-    if (!raw || raw.endsWith(".rs")) {
+  for (const line of stdout.split(/\r?\n/)) {
+    if (!line.startsWith("{")) {
       continue;
     }
-    const abs = path.isAbsolute(raw) ? raw : path.join(repoRoot, raw);
-    if (!seen.has(abs) && existsSync(abs) && statSync(abs).isFile()) {
-      seen.add(abs);
-      bins.push(abs);
+    /** @type {{ reason?: string, package_id?: string, executable?: unknown, profile?: { test?: boolean }, target?: { kind?: string[] } }} */
+    const obj = JSON.parse(line);
+    const exe = obj.executable;
+    if (
+      obj.reason !== "compiler-artifact" ||
+      typeof exe !== "string" ||
+      seen.has(exe) ||
+      !existsSync(exe)
+    ) {
+      continue;
+    }
+    if (obj.profile?.test) {
+      seen.add(exe);
+      bins.push(exe);
+    } else if (
+      Array.isArray(obj.target?.kind) &&
+      obj.target.kind.includes("bin") &&
+      extractCargoPackageName(String(obj.package_id ?? "")) === pkg
+    ) {
+      seen.add(exe);
+      extraObjects.push(exe);
     }
   }
-  return bins;
+  return { bins, extraObjects };
+}
+
+/**
+ * Ensures `profDir/.cov-rustc-wrapper.sh` exists and cleans prior instrumented crate artifacts
+ * when switching the active single-package coverage target for `profileKey`.
+ * @param {string} profDir
+ * @param {string} pkg
+ * @param {"cov" | "default"} profileKey
+ * @param {string} repoRoot
+ * @returns {Promise<string>}
+ */
+async function prepareSinglePackageWrapper(profDir, pkg, profileKey, repoRoot) {
+  const wrapperPath = path.join(profDir, ".cov-rustc-wrapper.sh");
+  const script = [
+    "#!/bin/sh",
+    'case " $* " in',
+    '  *" --crate-type proc-macro "*|*" --crate-type=proc-macro "*|*" --crate-name build_script_build "*|*" --crate-name=build_script_build "*|*" -vV "*|*" --print "*)',
+    '    exec "$@"',
+    "    ;;",
+    "esac",
+    'if [ -n "$DNAM_COV_TARGET_PKG" ] && [ "$CARGO_PKG_NAME" = "$DNAM_COV_TARGET_PKG" ]; then',
+    '  exec "$@" -C instrument-coverage --cfg=coverage "--check-cfg=cfg(coverage)"',
+    "fi",
+    'exec "$@"',
+    "",
+  ].join("\n");
+  writeFileSync(wrapperPath, script, "utf8");
+  chmodSync(wrapperPath, 0o755);
+
+  const markerPath = path.join(profDir, `.cov-active-pkg-${profileKey}`);
+  const prevPkg = existsSync(markerPath) ? readFileSync(markerPath, "utf8").trim() : "";
+  const cargoProfile = profileKey === "cov" ? "cov" : "dev";
+
+  if (prevPkg.length === 0) {
+    await runCommandSeparated(
+      "cargo",
+      ["clean", "--target-dir", profDir, "--profile", cargoProfile],
+      repoRoot,
+    );
+    if (profileKey === "default") {
+      await runCommandSeparated(
+        "cargo",
+        ["clean", "--target-dir", profDir, "--profile", "test"],
+        repoRoot,
+      );
+    }
+  } else if (prevPkg !== pkg) {
+    const cleanTargeted = await runCommandSeparated(
+      "cargo",
+      ["clean", "--target-dir", profDir, "--profile", cargoProfile, "-p", prevPkg, "-p", pkg],
+      repoRoot,
+    );
+    if (profileKey === "default") {
+      await runCommandSeparated(
+        "cargo",
+        ["clean", "--target-dir", profDir, "--profile", "test", "-p", prevPkg, "-p", pkg],
+        repoRoot,
+      );
+    }
+    if (cleanTargeted.code !== 0) {
+      await runCommandSeparated(
+        "cargo",
+        ["clean", "--target-dir", profDir, "--profile", cargoProfile],
+        repoRoot,
+      );
+    }
+  }
+  writeFileSync(markerPath, `${pkg}\n`, "utf8");
+  return wrapperPath;
 }
 
 /**
@@ -433,12 +578,10 @@ function buildJobs(bins, opts, repoRoot) {
 
   /** @type {CoverageJob[]} */
   const libJobs = [];
-  /** @type {CoverageJob[]} */
-  const heavyJobs = [];
+  /** @type {Array<{ priority: number, job: CoverageJob }>} */
+  const heavyTagged = [];
   /** @type {CoverageJob[]} */
   const midJobs = [];
-  /** @type {CoverageJob[]} */
-  const projJobs = [];
 
   for (const bin of bins) {
     const name = path.basename(bin);
@@ -446,26 +589,44 @@ function buildJobs(bins, opts, repoRoot) {
       libJobs.push(
         { label: "lib:v3_varpro", cmd: [bin, "solver::v3_varpro::", "--test-threads=1"] },
         {
-          label: "lib:solver_core",
-          cmd: [bin, "solver::", "--skip", "solver::v3_varpro::", "--test-threads=1"],
-        },
-        { label: "lib:non_solver", cmd: [bin, "--skip", "solver::", "--test-threads=1"] },
-      );
-      continue;
-    }
-    if (name.includes("proj_suite")) {
-      const skipArgs = PROJ_NAMED_PREFIXES.flatMap((prefix) => ["--skip", prefix]);
-      projJobs.push(
-        { label: "proj:adversarial", cmd: [bin, "adversarial_regressions::", "--test-threads=1"] },
-        { label: "proj:bundle_vault", cmd: [bin, "bundle_and_vault_edges::", "--test-threads=1"] },
-        { label: "proj:dau1_security", cmd: [bin, "dau1_security::", "--test-threads=1"] },
-        {
-          label: "proj:security",
-          cmd: [bin, "security::", "--skip", "dau1_security::", "--test-threads=1"],
+          label: "lib:solver_stage_b",
+          cmd: [bin, "solver::stage_b_backbone::", "--test-threads=1"],
         },
         {
-          label: "proj:other",
-          cmd: [bin, ...skipArgs, "--skip", "dau1_security::", "--test-threads=1"],
+          label: "lib:solver_stage_c",
+          cmd: [bin, "solver::stage_c_knobs::", "--test-threads=1"],
+        },
+        {
+          label: "lib:solver_other",
+          cmd: [
+            bin,
+            "solver::",
+            "--skip",
+            "solver::v3_varpro::",
+            "--skip",
+            "solver::stage_b_backbone::",
+            "--skip",
+            "solver::stage_c_knobs::",
+            "--test-threads=1",
+          ],
+        },
+        { label: "lib:stimulus_batch", cmd: [bin, "stimulus::batch::", "--test-threads=1"] },
+        { label: "lib:stimulus_pipeline", cmd: [bin, "stimulus::pipeline::", "--test-threads=1"] },
+        {
+          label: "lib:stimulus_other",
+          cmd: [
+            bin,
+            "stimulus::",
+            "--skip",
+            "stimulus::batch::",
+            "--skip",
+            "stimulus::pipeline::",
+            "--test-threads=1",
+          ],
+        },
+        {
+          label: "lib:non_stimulus",
+          cmd: [bin, "--skip", "solver::", "--skip", "stimulus::", "--test-threads=1"],
         },
       );
       continue;
@@ -482,14 +643,16 @@ function buildJobs(bins, opts, repoRoot) {
         label: testName,
         cmd: [bin, "--exact", testName, "--test-threads=1"],
       };
-      if (HEAVY_CAPTURE_KEYS.some((key) => testName.includes(key))) {
-        heavyJobs.push(entry);
+      const keyIdx = HEAVY_CAPTURE_KEYS.findIndex((key) => testName.includes(key));
+      if (keyIdx >= 0) {
+        heavyTagged.push({ priority: keyIdx, job: entry });
       } else {
         midJobs.push(entry);
       }
     }
   }
-  return [...libJobs, ...heavyJobs, ...projJobs, ...midJobs];
+  heavyTagged.sort((a, b) => a.priority - b.priority);
+  return [...heavyTagged.map((item) => item.job), ...libJobs, ...midJobs];
 }
 
 /**
@@ -526,7 +689,8 @@ async function main() {
     (name) => (name.startsWith(profPrefix) && name.endsWith(".profraw")) || name === profdataFile,
   );
 
-  const cargoArgs = ["llvm-cov"];
+  const wrapperPath = await prepareSinglePackageWrapper(profDir, opts.pkg, opts.profile, repoRoot);
+  const cargoArgs = ["test", "--target-dir", profDir];
   if (opts.profile !== "default") {
     cargoArgs.push("--profile", opts.profile);
   }
@@ -540,19 +704,25 @@ async function main() {
   if (opts.bins) {
     cargoArgs.push("--bins");
   }
-  cargoArgs.push("--tests", "--no-report", "--", "--exact", "__none__");
+  cargoArgs.push("--tests", "--no-run", "--message-format=json");
 
-  const buildRes = await runCommandCombined("cargo", cargoArgs, repoRoot);
+  const buildEnv = {
+    ...process.env,
+    RUSTC_WRAPPER: wrapperPath,
+    DNAM_COV_TARGET_PKG: opts.pkg,
+    CARGO_INCREMENTAL: "0",
+  };
+  const buildRes = await runCommandSeparated("cargo", cargoArgs, repoRoot, buildEnv);
   if (buildRes.code !== 0) {
-    process.stderr.write(buildRes.output);
+    process.stderr.write(buildRes.stderr);
     process.exitCode = buildRes.code;
     return;
   }
 
-  const bins = extractTestBinaries(buildRes.output, repoRoot);
+  const { bins, extraObjects } = collectTestExecutables(buildRes.stdout, opts.pkg);
   const firstBin = bins[0];
   if (!firstBin) {
-    process.stderr.write(buildRes.output);
+    process.stderr.write(buildRes.stderr);
     throw new Error(`No instrumented ${opts.pkg} test binaries found`);
   }
 
@@ -593,7 +763,10 @@ async function main() {
     stdio: "inherit",
     maxBuffer: MAX_STDIO_BUFFER_BYTES,
   });
-  const objectArgs = [firstBin, ...bins.slice(1).map((bin) => `--object=${bin}`)];
+  const objectArgs = [
+    firstBin,
+    ...[...bins.slice(1), ...extraObjects].map((bin) => `--object=${bin}`),
+  ];
   execFileSync(
     llvmCov,
     ["report", `--instr-profile=${profdataPath}`, ...objectArgs, "--sources", srcDir],

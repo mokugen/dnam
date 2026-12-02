@@ -12,7 +12,11 @@ use crate::wide_gram::uplo_u_index;
 
 use super::candidates::{AxisKind, VaryingAxis, round_half_away_i64};
 use super::chacha::ChaCha20Stream;
-use super::{PANAMA_ENSEMBLE_SIZE, PANAMA_GAMMA_LEV, PANAMA_LAMBDA_CP1, PANAMA_LAMBDA_MULTS};
+use super::whitening::PanamaWhiteningMetric;
+use super::{
+    PANAMA_ENSEMBLE_SIZE, PANAMA_GAMMA_LEV, PANAMA_LAMBDA_CP1, PANAMA_LAMBDA_MULTS,
+    PANAMA_TARGET_DIM,
+};
 
 pub(super) fn compute_main_effect_dim(axes: &[VaryingAxis]) -> usize {
     axes.iter()
@@ -74,14 +78,14 @@ pub(super) struct EnsembleFitCtx<'a> {
     pub anchor_rhs: &'a [f64],
     pub interior_indices: &'a [usize],
     pub psi_rows: &'a [Vec<f64>],
-    pub targets: &'a [[f64; 31]],
-    pub w_sens: &'a [f64; 31],
+    pub targets: &'a [[f64; PANAMA_TARGET_DIM]],
+    pub w_sens: &'a [f64; PANAMA_TARGET_DIM],
     pub stems_key: &'a str,
 }
 
 pub(super) fn fit_ensemble_members(
     ctx: &EnsembleFitCtx<'_>,
-) -> Result<Vec<Vec<[f64; 31]>>, TrainError> {
+) -> Result<Vec<Vec<[f64; PANAMA_TARGET_DIM]>>, TrainError> {
     let axes_dim = ctx.axes_dim;
     let packed_len = ctx.anchor_gram.len();
     let n_int = ctx.interior_indices.len();
@@ -90,7 +94,7 @@ pub(super) fn fit_ensemble_members(
     for (m, &mult) in PANAMA_LAMBDA_MULTS.iter().enumerate() {
         let mut g_m = ctx.anchor_gram.to_vec();
         let mut r_m = ctx.anchor_rhs.to_vec();
-        if n_int > 0 {
+        if n_int >= 2 {
             let mut hasher = Sha256::new();
             hasher.update(b"DNAM-PANAMA-V1:");
             hasher.update(ctx.stems_key.as_bytes());
@@ -115,7 +119,7 @@ pub(super) fn fit_ensemble_members(
                         g_m[uplo_u_index(i, j)] += pi * pj;
                     }
                 }
-                for r in 0..31 {
+                for r in 0..PANAMA_TARGET_DIM {
                     let tr = tgt[r] * wt;
                     if tr != 0.0 {
                         let base = r * axes_dim;
@@ -128,8 +132,8 @@ pub(super) fn fit_ensemble_members(
         }
         debug_assert_eq!(g_m.len(), packed_len);
         let r_factor = factorize_uplo_u_cholesky(axes_dim, &g_m, mult * PANAMA_LAMBDA_CP1)?;
-        let mut weights_by_col = vec![[0.0_f64; 31]; axes_dim];
-        for r in 0..31 {
+        let mut weights_by_col = vec![[0.0_f64; PANAMA_TARGET_DIM]; axes_dim];
+        for r in 0..PANAMA_TARGET_DIM {
             if ctx.w_sens[r] == 0.0 {
                 continue;
             }
@@ -148,24 +152,25 @@ pub(super) fn fit_ensemble_members(
 pub(super) fn score_candidate_sigma2(
     axes: &[VaryingAxis],
     cand_var: &[f64],
-    members: &[Vec<[f64; 31]>],
-    w_sens: &[f64; 31],
+    members: &[Vec<[f64; PANAMA_TARGET_DIM]>],
+    w_sens: &[f64; PANAMA_TARGET_DIM],
+    metric: &PanamaWhiteningMetric,
     r0_factor: &[f64],
 ) -> Result<f64, TrainError> {
     let psi_c = eval_main_effect_psi(axes, cand_var);
     let m_f64 = PANAMA_ENSEMBLE_SIZE as f64;
-    let mut pred = [[0.0_f64; 31]; PANAMA_ENSEMBLE_SIZE];
-    let mut mean_t = [0.0_f64; 31];
+    let mut pred = [[0.0_f64; PANAMA_TARGET_DIM]; PANAMA_ENSEMBLE_SIZE];
+    let mut mean_t = [0.0_f64; PANAMA_TARGET_DIM];
     for (m, weights) in members.iter().enumerate() {
         for (c, &pc) in psi_c.iter().enumerate() {
             if pc == 0.0 {
                 continue;
             }
-            for r in 0..31 {
+            for r in 0..PANAMA_TARGET_DIM {
                 pred[m][r] += weights[c][r] * pc;
             }
         }
-        for r in 0..31 {
+        for r in 0..PANAMA_TARGET_DIM {
             mean_t[r] += pred[m][r];
         }
     }
@@ -175,10 +180,11 @@ pub(super) fn score_candidate_sigma2(
 
     let mut ens_var = 0.0_f64;
     for row in &pred {
-        for r in 0..31 {
-            let d = w_sens[r] * (row[r] - mean_t[r]);
-            ens_var += d * d;
+        let mut diff = [0.0_f64; PANAMA_TARGET_DIM];
+        for r in 0..PANAMA_TARGET_DIM {
+            diff[r] = w_sens[r] * (row[r] - mean_t[r]);
         }
+        ens_var += metric.quadratic_form(&diff)?;
     }
     ens_var /= (PANAMA_ENSEMBLE_SIZE - 1) as f64;
 

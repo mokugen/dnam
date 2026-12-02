@@ -3,7 +3,7 @@
 //! `tools/sona-shaders`'s `core_math/adaa_deriv.rs` and `adjoint_core/pullback.rs`.
 
 use dnam_kernels::{
-    GpuVec4, KernelVec4, MAX_DUHEM_FLUX_ABS, ONE_THIRD_F32, canonicalize_zero_f32_bits,
+    MAX_DUHEM_FLUX_ABS, ONE_THIRD_F32, canonicalize_zero_f32_bits, scalar_rcp_ge1_nr2_f32,
     soft_rect_quartic_f32,
 };
 
@@ -55,7 +55,7 @@ pub(super) fn eval_duhem_step_terms(
     let inv_denom = if duhem_mod <= 0.0 {
         1.0
     } else {
-        GpuVec4::splat(1.0 + duhem_mod).rcp_ge1_nr2().to_array()[0]
+        scalar_rcp_ge1_nr2_f32(1.0 + duhem_mod)
     };
     let rho = clamp_nonneg_safe(1.0 - alpha_atk * inv_denom, 1.0);
     let d_rho_d_mod = alpha_atk * inv_denom * inv_denom;

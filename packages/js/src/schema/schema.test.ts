@@ -23,6 +23,7 @@ import {
   encodeHeader,
   headerToJcs,
   parseSchemaVersion,
+  type TierFidelityProfile,
 } from "./index.js";
 
 describe("schema & error parity", () => {
@@ -131,6 +132,98 @@ describe("schema & error parity", () => {
         expect(DEFAULT_ALLPASS_DELAYS).toHaveLength(16);
       });
     }
+  });
+
+  it("preserves Rust <-> TS <-> WASM JCS parity for omitted and populated TierFidelityProfile", () => {
+    // verify[sdk.ts.schema.camel-case-codec-parity]
+    // verify[qual.advisory.non-blocking]
+    const testing = getTestingBindings();
+    const referenceJson = testing.testingReferenceHeaderJson("default");
+    const sampleProfile: TierFidelityProfile = {
+      schemaVersion: 1,
+      tone: {
+        ltasMaxDb: 1.35,
+        zoneWorstDb: 2.1,
+        zoneRmsDb: [1.8, 2.1, 0.4, 0.5],
+        worstErbHz: 2800,
+      },
+      waveshape: {
+        harmFineDb: 1.9,
+        skewAmpErr: 0.73,
+        skewSlopeErr: 0.21,
+      },
+      dynamics: {
+        envRmsDb: 0.9,
+        crestErrDb: 0.45,
+      },
+      modulationAm: {
+        amSlowDb: 0.3,
+        amRoughDb: 1.8,
+      },
+      pitchMotion: {
+        fmVibCents: 22,
+        fmDetuneCents: 1.5,
+        spin2dDb: 0.12,
+      },
+      stereo: {
+        icErr: 0.04,
+        tailIcErr: 0.17,
+        ipdErr: 0.03,
+        ildStatDb: 0.2,
+        ildModDb: 5.6,
+      },
+      phaseLockDb: -120,
+      artifacts: {
+        subsonicDb: 0,
+        aliasZwickerDb: 13.4,
+        aliasPeakHz: 7300,
+        ultrasonicDb: 0,
+      },
+      repeatability: {
+        phaseCoherence: 0.12,
+        envRepeatDb: 1.4,
+      },
+      meetsReferenceProfile: false,
+    };
+
+    const jcsOmittedByDriver: string[] = [];
+    const jcsPopulatedByDriver: string[] = [];
+    for (const driver of [loadNodeDriverSync(), loadNodeWasmDriverSync()]) {
+      withDriver(driver, () => {
+        const omittedHeader = decodeHeader(referenceJson);
+        expect(omittedHeader.slimmableTiers.lite.fidelityProfile).toBeNull();
+        const omittedWire = encodeHeader(omittedHeader);
+        expect(omittedWire).not.toContain("fidelity_profile");
+        const omittedJcs = headerToJcs(omittedHeader, { projectImmutable: true });
+        expect(omittedJcs).toBe(canonicalJson(referenceJson, { projectImmutable: true }));
+        expect(immutableHeaderSha256(omittedHeader)).toBe(immutableHeaderSha256(referenceJson));
+        jcsOmittedByDriver.push(omittedJcs);
+
+        const populatedHeader = {
+          ...omittedHeader,
+          slimmableTiers: {
+            ...omittedHeader.slimmableTiers,
+            lite: {
+              ...omittedHeader.slimmableTiers.lite,
+              fidelityProfile: sampleProfile,
+            },
+          },
+        };
+        const populatedWire = encodeHeader(populatedHeader);
+        expect(populatedWire).toContain('"spin_2d_db"');
+        expect(populatedWire).toContain('"meets_reference_profile":false');
+        const decodedPopulated = decodeHeader(populatedWire);
+        expect(decodedPopulated.slimmableTiers.lite.fidelityProfile).toEqual(sampleProfile);
+        expect(decodedPopulated.slimmableTiers.full.fidelityProfile).toBeNull();
+        const populatedJcs = headerToJcs(decodedPopulated, { projectImmutable: true });
+        expect(populatedJcs).toBe(canonicalJson(populatedWire, { projectImmutable: true }));
+        expect(immutableHeaderSha256(decodedPopulated)).toBe(immutableHeaderSha256(populatedWire));
+        jcsPopulatedByDriver.push(populatedJcs);
+      });
+    }
+    expect(jcsOmittedByDriver[0]).toBe(jcsOmittedByDriver[1]);
+    expect(jcsPopulatedByDriver[0]).toBe(jcsPopulatedByDriver[1]);
+    expect(jcsPopulatedByDriver[0]).not.toBe(jcsOmittedByDriver[0]);
   });
 
   it("property: fast-check verifies camelCase/snakeCase codec, SchemaVersion, and JCS header roundtrips", () => {

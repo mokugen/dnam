@@ -6,6 +6,7 @@ mod adaa_derivs;
 mod duhem;
 mod phs_svf;
 mod se_and_adaa;
+mod se_and_adaa_quad;
 
 use dnam_kernels::{
     CoreQuadV4ParamsStereo4, GpuVec4, KernelVec4, MAX_ADAA_DRIVE, MAX_ALG_R, MAX_G_PRE_GAIN,
@@ -20,9 +21,15 @@ use phs_svf::{
     build_tpt_adjoint_elem, eval_tpt_svf_lp_bp_scalar, phs_pass_a_lin_coeffs,
     step_phs_pred_corr_reverse,
 };
-use se_and_adaa::{GPreTerms, eval_g_pre_terms_f32, eval_se_and_adaa_frame_pullback};
+use se_and_adaa::{
+    GPreTerms, SeAndNonlinPullback, eval_g_pre_terms_f32, eval_se_and_adaa_frame_pullback,
+};
+use se_and_adaa_quad::finish_se_and_adaa_pullback_from_pre;
 
-pub(crate) use se_and_adaa::{needs_b_staging, stage_b_all_for_tile};
+pub(crate) use se_and_adaa::needs_b_staging;
+pub(crate) use se_and_adaa_quad::{
+    QuadStage3TileInput, Stage3LanePre, eval_quad_stage3_for_tile_into, stage_b_all_for_tile,
+};
 
 use crate::gpu::abi::QUAD_PARAMS_VEC4_STRIDE;
 
@@ -511,18 +518,47 @@ pub(crate) fn step_lane_reverse_v4(
     carry: &mut ReverseCarry,
     acc: &mut TileGradAccum,
 ) -> (f32, f32) {
-    let params = ctx.params;
-    let lp = ctx.lp;
-    let is_phs = ctx.is_phs;
     let nonlin = eval_se_and_adaa_frame_pullback(
         ctx,
-        params,
-        lp,
         fwd,
         b_staged,
         frame,
         (carry.adj_r_next_l, carry.adj_r_next_r),
     );
+    step_lane_reverse_v4_with_nonlin(ctx.lp, fwd, nonlin, ctx.is_phs, carry, acc)
+}
+
+pub(crate) fn step_lane_reverse_v4_with_stage3(
+    ctx: &ReverseStepContext<'_>,
+    fwd: &LaneForwardFrame,
+    frame: usize,
+    pre: &Stage3LanePre,
+    carry: &mut ReverseCarry,
+    acc: &mut TileGradAccum,
+) -> (f32, f32) {
+    let feat_base = (ctx.q_global * ctx.num_frames + frame) * crate::gpu::abi::FEATURE_VEC4_STRIDE;
+    let dl_ve_l_c = ctx.d_loss_d_features[feat_base][ctx.c];
+    let dl_ve_r_c = ctx.d_loss_d_features[feat_base + 1][ctx.c];
+    let nonlin = finish_se_and_adaa_pullback_from_pre(
+        pre,
+        ctx.lp,
+        fwd,
+        dl_ve_l_c,
+        dl_ve_r_c,
+        (carry.adj_r_next_l, carry.adj_r_next_r),
+    );
+    step_lane_reverse_v4_with_nonlin(ctx.lp, fwd, nonlin, ctx.is_phs, carry, acc)
+}
+
+#[inline(always)]
+fn step_lane_reverse_v4_with_nonlin(
+    lp: &QuadLaneParams,
+    fwd: &LaneForwardFrame,
+    nonlin: SeAndNonlinPullback,
+    is_phs: bool,
+    carry: &mut ReverseCarry,
+    acc: &mut TileGradAccum,
+) -> (f32, f32) {
     carry.adj_r_next_l = nonlin.adj_r_prev_l;
     carry.adj_r_next_r = nonlin.adj_r_prev_r;
 

@@ -33,7 +33,7 @@ use super::super::model::{SonaModelF64, TransportQuadF64};
 use super::Pass5EmitConfig;
 use blocks::{
     fp16_clamped, pack_core_quad_wire, pack_crossbar_block_wire, pack_er_sparse_wire,
-    pack_front_svf_wire, pack_kautz_block, pack_tile_wire, pack_transport_quad_wire,
+    pack_front_svf_wire, pack_kautz_block, pack_tile_wire, pack_transport_quad_wire_with_floors,
 };
 use readouts::{LITE_OPT_TO_LR_OFFSET, pack_tier_readouts};
 
@@ -255,11 +255,13 @@ pub fn encode_model_to_dnam_bin(
     a3.conv_kautz_ultra[0] = pack_kautz_block(&model.kautz[24..28], ult_pfx, 24);
     a3.conv_kautz_ultra[1] = pack_kautz_block(&model.kautz[28..32], ult_pfx, 28);
 
-    let pack_opt_q = |q: usize| -> TransportQuadF64 {
+    let pack_opt_q = |q: usize| -> (TransportQuadF64, [f64; 4]) {
         let mut tq = model.transport_quads[q];
+        let mut floors = [5.0_f64; 4];
         for lane in 0..4 {
             let opt = model.opt_to_lr[q * 4 + lane];
             if opt[0].abs() > 0.0 || opt[1].abs() > 0.0 {
+                floors[lane] = MIN_DELAY_CROSSBAR_V4_SAMP;
                 let d = if tq.delay_samples[lane].is_finite() {
                     tq.delay_samples[lane].max(MIN_DELAY_CROSSBAR_V4_SAMP)
                 } else {
@@ -268,13 +270,16 @@ pub fn encode_model_to_dnam_bin(
                 tq.delay_samples[lane] = d;
             }
         }
-        tq
+        (tq, floors)
     };
-    let packed_opt_quads = [pack_opt_q(0), pack_opt_q(1), pack_opt_q(2), pack_opt_q(3)];
-    a0.transport_lite = pack_transport_quad_wire(&packed_opt_quads[0]);
-    a1.transport_full = pack_transport_quad_wire(&packed_opt_quads[1]);
-    a2.transport_pro[0] = pack_transport_quad_wire(&packed_opt_quads[2]);
-    a3.transport_ultra[0] = pack_transport_quad_wire(&packed_opt_quads[3]);
+    let (tq0, fl0) = pack_opt_q(0);
+    let (tq1, fl1) = pack_opt_q(1);
+    let (tq2, fl2) = pack_opt_q(2);
+    let (tq3, fl3) = pack_opt_q(3);
+    a0.transport_lite = pack_transport_quad_wire_with_floors(&tq0, fl0);
+    a1.transport_full = pack_transport_quad_wire_with_floors(&tq1, fl1);
+    a2.transport_pro[0] = pack_transport_quad_wire_with_floors(&tq2, fl2);
+    a3.transport_ultra[0] = pack_transport_quad_wire_with_floors(&tq3, fl3);
 
     let any_ext_f32 = ((a0.transport_lite.flags
         | a1.transport_full.flags
@@ -282,35 +287,27 @@ pub fn encode_model_to_dnam_bin(
         | a3.transport_ultra[0].flags)
         & TRANSPORT_FLAG_EXT_F32)
         != 0;
-    let quad_max_total = |tq: &TransportQuadF64| -> (f64, f64) {
+    let quad_max_total_wire = |tw: &dnam_vm::bin::TransportQuadWire| -> (f64, f64) {
         let mut max_d = 5.0_f64;
         let mut max_tot = 5.0_f64;
         for k in 0..4 {
-            let d = if tq.delay_samples[k].is_finite() {
-                tq.delay_samples[k].clamp(5.0, 240_000.0)
-            } else {
-                16.0
-            };
-            let span = if tq.ramp_spans_samples[k].is_finite() {
-                tq.ramp_spans_samples[k].clamp(0.0, 48_000.0)
-            } else {
-                0.0
-            };
-            let lfo = if tq.lfo_depths[k].is_finite() {
-                tq.lfo_depths[k].clamp(0.0, 512.0)
-            } else {
-                0.0
-            };
+            let d = f64::from(tw.delay_samples[k].get()).clamp(5.0, 240_000.0);
+            let span = f64::from(tw.ramp_spans_samples[k].get()).clamp(0.0, 48_000.0);
+            let lfo = f64::from(fp16_to_f32(tw.lfo_depths_fp16[k].get())).clamp(0.0, 512.0);
             max_d = max_d.max(d);
             max_tot = max_tot.max(d + 0.5 * span + lfo);
         }
         (max_d, max_tot)
     };
-    let (max_delay_q0, max_total_q0) = quad_max_total(&packed_opt_quads[0]);
+    let (max_delay_q0, max_total_q0) = quad_max_total_wire(&a0.transport_lite);
     let mut max_delay_48k_f = max_delay_q0;
     let mut max_total_48k = max_total_q0;
-    for tq in &packed_opt_quads[1..] {
-        let (md, mt) = quad_max_total(tq);
+    for tw in [
+        &a1.transport_full,
+        &a2.transport_pro[0],
+        &a3.transport_ultra[0],
+    ] {
+        let (md, mt) = quad_max_total_wire(tw);
         max_delay_48k_f = max_delay_48k_f.max(md);
         max_total_48k = max_total_48k.max(mt);
     }
@@ -479,5 +476,53 @@ mod tests {
         vm.process_block(&[0.0_f32; 32], &[0.0_f32; 32], &mut out_l, &mut out_r)
             .unwrap();
         assert!(out_l.iter().chain(&out_r).all(|v| v.to_bits() == 0));
+    }
+
+    #[test]
+    fn test_encode_model_enforces_post_quant_transport_delay_floor_boundary_rounding() {
+        let mut model = SonaModelF64::new(48_000.0);
+        // Lane 0: continuous margin is >= 5.0 (133.01 - 128.0 - 0.5*0.02 == 5.0),
+        // but f32 quantization of delay_samples drops naive tau_min below 5.0 (~4.9999947).
+        model.transport_quads[0].delay_samples[0] = 133.01;
+        model.transport_quads[0].lfo_depths[0] = 128.0;
+        model.transport_quads[0].ramp_spans_samples[0] = 0.02;
+
+        // Lane 3: fp16 rounding up of lfo_depth (16.008 -> 16.015625) drops naive tau_min < 5.0.
+        model.transport_quads[0].delay_samples[3] = 21.008;
+        model.transport_quads[0].lfo_depths[3] = 16.008;
+        model.transport_quads[0].ramp_spans_samples[3] = 0.0;
+
+        // Quad 1 lane 1 (crossbar-coupled): continuous >= 42.0, naive fp16 rounds down < 42.0.
+        model.opt_to_lr[5] = [0.25, 0.0];
+        model.transport_quads[1].delay_samples[1] = 58.008;
+        model.transport_quads[1].lfo_depths[1] = 16.008;
+        model.transport_quads[1].ramp_spans_samples[1] = 0.0;
+
+        let bin = encode_model_to_dnam_bin(&model, Pass5EmitConfig::default()).unwrap();
+        let view = DnamBinView::parse(&bin).unwrap();
+        let d67 = crate::control::clamp::compute_dynamic_excursion_bounds_67(&view);
+        let rep = crate::control::clamp::check_corner_dynamic_stability_67(
+            &view,
+            Tier::Ultra,
+            &[0.0; 67],
+            &[0.0; 8],
+            &d67,
+            true,
+        );
+        assert!(
+            rep.violations.is_empty(),
+            "unexpected violations: {:?}",
+            rep.violations
+        );
+        assert!(rep.min_tau_samples >= 5.0);
+
+        let tw1 = &view.arena1.unwrap().transport_full;
+        let d_cb = f64::from(tw1.delay_samples[1].get());
+        let lfo_cb = f64::from(fp16_to_f32(tw1.lfo_depths_fp16[1].get())).abs();
+        let span_cb = f64::from(tw1.ramp_spans_samples[1].get()).abs();
+        assert!(
+            d_cb - lfo_cb - 0.5 * span_cb >= MIN_DELAY_CROSSBAR_V4_SAMP,
+            "crossbar-used lane tau_min dropped below 42.0"
+        );
     }
 }

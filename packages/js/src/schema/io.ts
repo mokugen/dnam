@@ -7,6 +7,8 @@
  * @module
  */
 
+import type { TierFidelityProfile } from "./fidelity.js";
+
 /**
  * Host dry/wet blend capability modes (`"none" | "host_parallel" | "modeled_control"`).
  */
@@ -81,6 +83,7 @@ export interface TierProfile {
   readonly validationEsrDb: number;
   readonly arenaEndByteOffset: number;
   readonly prefixCrc32c: number;
+  readonly fidelityProfile?: TierFidelityProfile | null;
 }
 
 /**

@@ -7,6 +7,7 @@ use core::f64::consts::PI;
 
 mod rail_and_arena;
 
+pub(crate) use rail_and_arena::enforce_post_quant_transport_delay_floor;
 pub use rail_and_arena::{
     RailBurstReport, check_preact_occupancy, enforce_arena_block0_k_nl_and_clamp,
     enforce_arena0_stability_invariants, run_phase2_rail_burst, run_phase2_rail_burst_reuse,
@@ -128,8 +129,8 @@ impl StageTargetBounds {
         max[16] = 1.0; // `op_t_freeze_mix_delta`
         min[17] = -3.0;
         max[17] = 3.0; // `op_t_delay_scale_oct`
-        min[18] = -16.0;
-        max[18] = 16.0; // `op_t_ramp_rate_hz_delta`
+        min[18] = -64.0;
+        max[18] = 64.0; // `op_t_ramp_rate_hz_delta`
         min[19] = -16.0;
         max[19] = 16.0; // `op_t_lfo_rate_hz_delta`
         min[20] = -4.0;
@@ -261,7 +262,12 @@ impl SonaCoreStabilityParams {
             MAX_LOOP_GAIN_F32,
             &mut modified,
         );
-        clamp_f32(&mut self.tank_g_lin, 0.0, TANK_MAX_G_LIN_F32, &mut modified);
+        clamp_f32(
+            &mut self.tank_g_lin,
+            -TANK_MAX_G_LIN_F32,
+            TANK_MAX_G_LIN_F32,
+            &mut modified,
+        );
         clamp_f32(
             &mut self.tank_sigma_sat,
             1.0e-3,
@@ -585,5 +591,13 @@ mod tests {
         assert!(b_ok.is_finite() && b_ok < 1.0);
         assert!(b_neg > 1.0e4 && b_neg_glin > 1.0e4 && b_over > 1.0e4);
         assert_eq!(b_nan, 1.0e6);
+
+        let mut p_neg = p;
+        p_neg.tank_g_lin = -0.85;
+        assert!(!p_neg.clamp_in_place(true));
+        assert_eq!(p_neg.tank_g_lin, -0.85);
+        p_neg.tank_g_lin = -1.2;
+        assert!(p_neg.clamp_in_place(true));
+        assert_eq!(p_neg.tank_g_lin, -TANK_MAX_G_LIN_F32);
     }
 }

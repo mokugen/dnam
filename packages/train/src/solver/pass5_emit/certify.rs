@@ -15,7 +15,8 @@ use crate::control::clamp::{
 use crate::control::stability::{MAX_RO_POLE_48K_F32, MAX_RO_POLE_48K_F64};
 use crate::error::TrainError;
 use crate::losses::{
-    DrySilentGapMask, TierCertificationReport, certify_tier_audio_with_gaps, is_tier_pair_monotone,
+    DrySilentGapMask, StereoCertTargetCache, TierCertificationReport,
+    certify_tier_audio_with_cache, is_tier_pair_monotone,
 };
 
 use super::super::model::{InterBlockTileF64, SonaModelF64, TierReadoutPrefixF64};
@@ -90,33 +91,111 @@ pub fn compute_itu_bs1770_lufs(sig_l: &[f64], sig_r: &[f64], sr_hz: f64, warmup:
     (-0.691 + 10.0 * mean_pow.log10()).max(-120.0)
 }
 
-/// Renders one stripped tier (`Lite..Ultra`) through `SonaVm` and returns `(stripped_bin, (out_l, out_r))`.
-pub(super) fn render_single_tier(
+/// Reusable scratch buffers for [`render_single_tier_with_scratch`] eliminating per-candidate
+/// audio vector reallocations in Pass-5 monotone repair loops.
+#[derive(Default)]
+pub(super) struct RenderTierScratch {
+    pad_l: Vec<f32>,
+    pad_r: Vec<f32>,
+    out_l: Vec<f32>,
+    out_r: Vec<f32>,
+}
+
+/// Checks whether a `trim == 1.0` raw `SonaVm` render `(sig_l, sig_r)` scales identically in `f32`
+/// under `trim_f32` without triggering `sanitize_output_sample` `±1e9` clamping or `< 1e-18` flush.
+#[inline]
+pub(super) fn raw_render_safe_to_scale(render: &StereoRender, trim_f32: f32) -> bool {
+    if !trim_f32.is_finite() || trim_f32 <= 0.0 {
+        return false;
+    }
+    let scale = trim_f32.abs();
+    render.0.iter().chain(render.1.iter()).all(|&v| {
+        v.is_finite() && {
+            let a = (v as f32).abs();
+            let s = a * scale;
+            s < 1.0e8 && (a == 0.0 || s > 1.0e-12)
+        }
+    })
+}
+
+/// Scales a `trim == 1.0` raw `SonaVm` render in-place by exact `f32` `trim_f32` (`0-ULP` parity
+/// with `BlockTelemetry` end-of-frame `out *= eff_trim`).
+#[inline]
+pub(super) fn scale_raw_render_in_place_f32(render: &mut StereoRender, trim_f32: f32) {
+    for v in &mut render.0 {
+        *v = f64::from((*v as f32) * trim_f32);
+    }
+    for v in &mut render.1 {
+        *v = f64::from((*v as f32) * trim_f32);
+    }
+}
+
+/// Renders one stripped tier (`Lite..Ultra`) through `SonaVm` using caller scratch buffers.
+pub(super) fn render_single_tier_with_scratch(
     dnam_bin: &[u8],
     tier: Tier,
     in_l32: &[f32],
     in_r32: &[f32],
     sr_hz: f32,
+    scratch: &mut RenderTierScratch,
 ) -> Result<(Vec<u8>, StereoRender), TrainError> {
     let n = in_l32.len().min(in_r32.len());
     let slice = strip_dnam_bin_to_tier(dnam_bin, tier)?;
     let mut vm = SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(slice, tier, sr_hz)?;
     let lat = vm.get_latency_samples();
-    let mut pad_l = in_l32[..n].to_vec();
-    pad_l.resize(n + lat, 0.0);
-    let mut pad_r = in_r32[..n].to_vec();
-    pad_r.resize(n + lat, 0.0);
-    let (mut ol, mut or) = (vec![0.0_f32; n + lat], vec![0.0_f32; n + lat]);
-    vm.process_block(&pad_l, &pad_r, &mut ol, &mut or)?;
+    let total = n + lat;
+    scratch.pad_l.clear();
+    scratch.pad_l.extend_from_slice(&in_l32[..n]);
+    scratch.pad_l.resize(total, 0.0);
+    scratch.pad_r.clear();
+    scratch.pad_r.extend_from_slice(&in_r32[..n]);
+    scratch.pad_r.resize(total, 0.0);
+    scratch.out_l.resize(total, 0.0);
+    scratch.out_r.resize(total, 0.0);
+    vm.process_block(
+        &scratch.pad_l,
+        &scratch.pad_r,
+        &mut scratch.out_l,
+        &mut scratch.out_r,
+    )?;
     Ok((
         slice.to_vec(),
         (
-            ol[lat..lat + n].iter().copied().map(f64::from).collect(),
-            or[lat..lat + n].iter().copied().map(f64::from).collect(),
+            scratch.out_l[lat..lat + n]
+                .iter()
+                .copied()
+                .map(f64::from)
+                .collect(),
+            scratch.out_r[lat..lat + n]
+                .iter()
+                .copied()
+                .map(f64::from)
+                .collect(),
         ),
     ))
 }
 
+pub(super) fn render_all_tiers_with_scratch(
+    dnam_bin: &[u8],
+    in_l32: &[f32],
+    in_r32: &[f32],
+    sr_hz: f32,
+    scratch: &mut RenderTierScratch,
+) -> Result<TierRenderBundle, TrainError> {
+    let tiers = [Tier::Lite, Tier::Full, Tier::Pro, Tier::Ultra];
+    let mut stripped = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut renders: [(Vec<f64>, Vec<f64>); 4] = Default::default();
+
+    for (i, &tier) in tiers.iter().enumerate() {
+        let (slice, render) =
+            render_single_tier_with_scratch(dnam_bin, tier, in_l32, in_r32, sr_hz, scratch)?;
+        stripped[i] = slice;
+        renders[i] = render;
+    }
+    Ok(TierRenderBundle { stripped, renders })
+}
+
+#[cfg(test)]
 pub(super) fn render_all_tiers(
     dnam_bin: &[u8],
     in_l: &[f64],
@@ -126,16 +205,8 @@ pub(super) fn render_all_tiers(
     let n = in_l.len().min(in_r.len());
     let in_l32: Vec<f32> = in_l[..n].iter().map(|&v| v as f32).collect();
     let in_r32: Vec<f32> = in_r[..n].iter().map(|&v| v as f32).collect();
-    let tiers = [Tier::Lite, Tier::Full, Tier::Pro, Tier::Ultra];
-    let mut stripped = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-    let mut renders: [(Vec<f64>, Vec<f64>); 4] = Default::default();
-
-    for (i, &tier) in tiers.iter().enumerate() {
-        let (slice, render) = render_single_tier(dnam_bin, tier, &in_l32, &in_r32, sr_hz)?;
-        stripped[i] = slice;
-        renders[i] = render;
-    }
-    Ok(TierRenderBundle { stripped, renders })
+    let mut scratch = RenderTierScratch::default();
+    render_all_tiers_with_scratch(dnam_bin, &in_l32, &in_r32, sr_hz, &mut scratch)
 }
 
 #[inline]
@@ -333,13 +404,12 @@ fn worst_stereo_report(
     }
 }
 
-pub(super) fn certify_single_tier_stereo(
+pub(super) fn certify_single_tier_stereo_with_cache(
+    cache: &mut StereoCertTargetCache,
     tier: Tier,
     render: &(Vec<f64>, Vec<f64>),
     target_l: &[f64],
     target_r: &[f64],
-    sr_hz: f64,
-    warmup: usize,
     gap_masks: Option<&[DrySilentGapMask; 2]>,
 ) -> Result<
     (
@@ -350,16 +420,16 @@ pub(super) fn certify_single_tier_stereo(
     ),
     TrainError,
 > {
-    let n = target_l.len().min(target_r.len());
-    let lufs = compute_itu_bs1770_lufs(&render.0, &render.1, sr_hz, warmup);
+    let n = target_l.len().min(target_r.len()).min(cache.n);
+    let lufs = compute_itu_bs1770_lufs(&render.0, &render.1, cache.sample_rate_hz, cache.warmup);
     let mask_l = gap_masks.map(|m| &m[0]);
     let mask_r = gap_masks.map(|m| &m[1]);
     let rep_l =
-        certify_tier_audio_with_gaps(tier, &render.0, &target_l[..n], None, sr_hz, warmup, mask_l)?;
+        certify_tier_audio_with_cache(cache, tier, 0, &render.0, &target_l[..n], None, mask_l)?;
     let rep_r = if render.0 == render.1 && target_l[..n] == target_r[..n] && mask_l == mask_r {
         rep_l
     } else {
-        certify_tier_audio_with_gaps(tier, &render.1, &target_r[..n], None, sr_hz, warmup, mask_r)?
+        certify_tier_audio_with_cache(cache, tier, 1, &render.1, &target_r[..n], None, mask_r)?
     };
     Ok((lufs, worst_stereo_report(rep_l, rep_r), rep_l, rep_r))
 }
@@ -377,12 +447,11 @@ pub(super) fn recompute_pair_monotone(
     pair_monotone
 }
 
-pub(super) fn certify_all_tier_renders_stereo(
+pub(super) fn certify_all_tier_renders_stereo_with_cache(
+    cache: &mut StereoCertTargetCache,
     renders: &[(Vec<f64>, Vec<f64>); 4],
     target_l: &[f64],
     target_r: &[f64],
-    sr_hz: f64,
-    warmup: usize,
     gap_masks: Option<&[DrySilentGapMask; 2]>,
 ) -> Result<StereoCertBundle, TrainError> {
     let mut tier_lufs = [0.0_f64; 4];
@@ -393,13 +462,12 @@ pub(super) fn certify_all_tier_renders_stereo(
         .into_iter()
         .enumerate()
     {
-        let (lufs, worst, rep_l, rep_r) = certify_single_tier_stereo(
+        let (lufs, worst, rep_l, rep_r) = certify_single_tier_stereo_with_cache(
+            cache,
             tier,
             &renders[i],
             target_l,
             target_r,
-            sr_hz,
-            warmup,
             gap_masks,
         )?;
         tier_lufs[i] = lufs;
@@ -491,7 +559,7 @@ pub(super) fn apply_full_quad_phase3_audit(model: &mut SonaModelF64) -> Result<f
         .flat_map(|t| t.delay_samples)
         .filter(|v| v.is_finite())
         .fold(f64::INFINITY, f64::min)
-        .clamp(5.0, 48_000.0);
+        .clamp(5.0, 240_000.0);
     let max_delay_excursion = model
         .transport_quads
         .iter()
@@ -507,7 +575,7 @@ pub(super) fn apply_full_quad_phase3_audit(model: &mut SonaModelF64) -> Result<f
     let max_tank_g_excursion = model
         .transport_quads
         .iter()
-        .map(|t| t.g_loop)
+        .map(|t| t.g_loop.abs())
         .filter(|v| v.is_finite())
         .fold(0.0_f64, f64::max);
 
@@ -526,13 +594,26 @@ pub(super) fn apply_full_quad_phase3_audit(model: &mut SonaModelF64) -> Result<f
     };
     let p3_rep = audit_phase3_dynamic_and_head_gain(&mut p3_in)?;
 
-    for tq in &mut model.transport_quads {
-        tq.g_loop = tq.g_loop.min(p3_in.max_tank_g_excursion);
-        for d in &mut tq.delay_samples {
-            *d = d.max(p3_rep.tightened_min_delay);
-        }
-        for lfo in &mut tq.lfo_depths {
-            *lfo = lfo.clamp(0.0, p3_rep.clamped_delay_excursion.min(512.0));
+    for (q, tq) in model.transport_quads.iter_mut().enumerate() {
+        tq.g_loop = tq
+            .g_loop
+            .clamp(-p3_in.max_tank_g_excursion, p3_in.max_tank_g_excursion);
+        for k in 0..4 {
+            let [wl, wr] = model.opt_to_lr[q * 4 + k];
+            let lane_floor = if wl.abs() > 0.0 || wr.abs() > 0.0 {
+                crate::control::stability::MIN_DELAY_CROSSBAR_V4_SAMP
+            } else {
+                p3_rep.tightened_min_delay
+            };
+            tq.lfo_depths[k] =
+                tq.lfo_depths[k].clamp(0.0, p3_rep.clamped_delay_excursion.min(512.0));
+            tq.ramp_spans_samples[k] = tq.ramp_spans_samples[k].clamp(0.0, 48_000.0);
+            let req_d =
+                (lane_floor + tq.lfo_depths[k].abs() + 0.5 * tq.ramp_spans_samples[k].abs())
+                    .clamp(lane_floor, 240_000.0);
+            tq.delay_samples[k] = tq.delay_samples[k]
+                .max(p3_rep.tightened_min_delay)
+                .max(req_d);
         }
     }
     if p3_rep.head_gain_scale < 1.0 {

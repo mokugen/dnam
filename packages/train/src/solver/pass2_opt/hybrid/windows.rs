@@ -18,7 +18,9 @@ use super::super::super::progress::{
     AtomicDnprProgress, ProgressMetrics, TrainingPhase, TrainingStatus,
 };
 use super::super::Pass2OptConfig;
-use super::super::eval::{Pass2AdjInput, assemble_pass2_gradients, eval_model_pass2_audio};
+use super::super::eval::{
+    Pass2AdjInput, assemble_pass2_gradients, eval_model_pass2_audio_with_checkpoints,
+};
 use super::super::matryoshka::{MatryoshkaEvalCtx, eval_joint_matryoshka_and_grad};
 use super::super::prescreen::pick_representative_window_start;
 use super::super::qat_polish::run_pass2_ste_qat_polish;
@@ -281,12 +283,13 @@ pub(super) fn eval_tier_prefix_metrics(
     let n = ctx.pairs.aligned_len();
     let q_t = TIER_QUADS[ti];
     let view = materialize_tier_view(model, ti);
-    let buf = eval_model_pass2_audio(
+    let buf = eval_model_pass2_audio_with_checkpoints(
         ctx.runner,
         &view,
         &ctx.pairs.in_l[..n],
         &ctx.pairs.in_r[..n],
         q_t,
+        false,
     )?;
     let bd = ctx
         .full_loss
@@ -495,7 +498,14 @@ pub(super) fn eval_single_tier_with_grad(
     let ti = tier_idx.min(3);
     let q_t = TIER_QUADS[ti];
     let view = materialize_tier_view(model, ti);
-    let buf = eval_model_pass2_audio(ctx.runner, &view, &pairs.in_l[..n], &pairs.in_r[..n], q_t)?;
+    let buf = eval_model_pass2_audio_with_checkpoints(
+        ctx.runner,
+        &view,
+        &pairs.in_l[..n],
+        &pairs.in_r[..n],
+        q_t,
+        need_grad,
+    )?;
     let mut gl = if need_grad {
         vec![0.0_f64; n]
     } else {

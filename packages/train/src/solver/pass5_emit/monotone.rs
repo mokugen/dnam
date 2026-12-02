@@ -16,10 +16,10 @@ use super::super::model::{SonaModelF64, TierReadoutPrefixF64};
 use super::certify::zero_tier_delta_weights;
 use helpers::{
     DirtyEvalResult, RepairBaseline, blend_override_toward, commit_dirty_eval, floors_intact,
-    materialize_tier_overrides, others_intact, pair_deficit_score, pass_count, re_eval,
-    re_eval_dirty, snap_override_fp16_slice, tier_lufs_and_trim_ok, zero_tier_delta_readouts_only,
+    materialize_tier_overrides, others_intact, pair_deficit_score, pass_count, re_eval_dirty,
+    snap_override_fp16_slice, tier_lufs_and_trim_ok, zero_tier_delta_readouts_only,
 };
-pub(super) use helpers::{MonotoneEvalCtx, MonotoneState};
+pub(super) use helpers::{MonotoneEvalCtx, MonotoneState, re_eval_with_ctx};
 use stage_b::try_stage_b_bottom_up;
 use stage0::try_stage_0_fp32_w_ro_only;
 
@@ -29,7 +29,7 @@ fn try_stage_a_blend(
     base: &RepairBaseline<'_>,
     state: &mut MonotoneState,
 ) -> bool {
-    let MonotoneEvalCtx { config, .. } = *eval;
+    let config = eval.config;
     let mut any_changed = false;
     for t in 1..=3 {
         if state.cert.pair_monotone[t] {
@@ -123,15 +123,7 @@ fn try_stage_c_readout_fallback(
     orig_overrides: &[TierReadoutPrefixF64; 4],
     state: &mut MonotoneState,
 ) -> bool {
-    let MonotoneEvalCtx {
-        in_l,
-        in_r,
-        target_l,
-        target_r,
-        warmup,
-        config,
-        ..
-    } = *eval;
+    let config = eval.config;
     let mut any_changed = false;
     if state.cert.tier_reports[3].besr_db >= state.cert.tier_reports[0].besr_db - 0.5 {
         return false;
@@ -159,15 +151,7 @@ fn try_stage_c_readout_fallback(
         cand_model.tier_overrides[t] = Some(Box::new(lo_src));
         zero_tier_delta_readouts_only(&mut cand_model, t);
 
-        let Ok((b, bdl, c)) = re_eval(
-            &mut cand_model,
-            in_l,
-            in_r,
-            target_l,
-            target_r,
-            warmup,
-            config,
-        ) else {
+        let Ok((b, bdl, c)) = re_eval_with_ctx(&mut cand_model, eval) else {
             continue;
         };
         let improves = pass_count(&c) > pass_count(&state.cert)
@@ -213,26 +197,10 @@ pub(super) fn enforce_monotone_tiers_non_destructive(
         });
     }
 
-    let MonotoneEvalCtx {
-        in_l,
-        in_r,
-        target_l,
-        target_r,
-        warmup,
-        config,
-        ..
-    } = *eval;
+    let _ = eval.config;
     materialize_tier_overrides(model);
     let mut best_model = model.clone();
-    if let Ok((b, bdl, c)) = re_eval(
-        &mut best_model,
-        in_l,
-        in_r,
-        target_l,
-        target_r,
-        warmup,
-        config,
-    ) {
+    if let Ok((b, bdl, c)) = re_eval_with_ctx(&mut best_model, eval) {
         *model = best_model;
         state.final_bin = b;
         state.final_bundle = bdl;
@@ -297,7 +265,7 @@ pub(super) fn enforce_monotone_tiers_non_destructive(
         if !changed {
             break;
         }
-        let (b, bdl, c) = re_eval(model, in_l, in_r, target_l, target_r, warmup, config)?;
+        let (b, bdl, c) = re_eval_with_ctx(model, eval)?;
         state.final_bin = b;
         state.final_bundle = bdl;
         state.cert = c;
@@ -342,7 +310,7 @@ mod tests {
     use super::*;
     use crate::losses::check_adjacent_tier_monotone;
     use crate::solver::pass5_emit::encode_model_to_dnam_bin;
-    use helpers::materialize_w_ro_only_overrides;
+    use helpers::{materialize_w_ro_only_overrides, re_eval};
 
     fn run_monotone_test(
         model: &mut SonaModelF64,
@@ -356,17 +324,16 @@ mod tests {
             crate::losses::DrySilentGapMask::detect(in_l, target_l, 64, model.sample_rate_hz),
             crate::losses::DrySilentGapMask::detect(in_r, target_r, 64, model.sample_rate_hz),
         ];
-        let eval = MonotoneEvalCtx {
-            in_l,
-            in_r,
-            target_l,
-            target_r,
-            warmup: 64,
-            gap_masks: &gap_masks,
+        let eval = MonotoneEvalCtx::new(
+            (in_l, in_r),
+            (target_l, target_r),
+            64,
+            &gap_masks,
             config,
-        };
-        let (final_bin, final_bundle, cert) =
-            re_eval(model, in_l, in_r, target_l, target_r, 64, config).unwrap();
+            model.sample_rate_hz,
+        )
+        .unwrap();
+        let (final_bin, final_bundle, cert) = re_eval_with_ctx(model, &eval).unwrap();
         enforce_monotone_tiers_non_destructive(
             model,
             &eval,

@@ -41,11 +41,78 @@ fn clamp_fp16_wire(w: U16, lo: f32, hi: f32, fallback: f32) -> U16 {
     U16::new(f32_to_fp16(if clamped == 0.0 { 0.0 } else { clamped }))
 }
 
-fn clamp_transport_quad_wire(t: &mut TransportQuadWire) {
-    for d in &mut t.delay_samples {
-        *d = clamp_f32_wire(*d, 5.0, 240_000.0, 5.0);
+/// Adjusts quantized `(delay_samples, ramp_spans_samples, lfo_depth_bits)` so
+/// `f64::from(d) - f64::from(fp16_to_f32(lfo_bits)).abs() - 0.5 * f64::from(s).abs() >= lane_floor`
+/// holds strictly after `f32`/`fp16` quantization (`ref[train.audit.phase3.clamp-dynamic]`).
+pub(crate) fn enforce_post_quant_transport_delay_floor(
+    delay_samples: f32,
+    ramp_spans_samples: f32,
+    lfo_depth_bits: u16,
+    lane_floor: f64,
+) -> (f32, f32, u16) {
+    let floor_f64 = lane_floor.clamp(5.0, 240_000.0);
+    let floor_f32 = floor_f64 as f32;
+    let mut d = if delay_samples.is_finite() {
+        delay_samples.clamp(floor_f32, 240_000.0)
+    } else {
+        floor_f32.max(16.0)
+    };
+    let mut s = if ramp_spans_samples.is_finite() {
+        ramp_spans_samples.clamp(0.0, 48_000.0)
+    } else {
+        0.0
+    };
+    let lfo_f32 = fp16_to_f32(lfo_depth_bits);
+    let mut lfo_bits = if lfo_f32.is_finite() {
+        let clamped = lfo_f32.clamp(0.0, 512.0);
+        if clamped == 0.0 {
+            0
+        } else {
+            f32_to_fp16(clamped)
+        }
+    } else {
+        0
+    };
+    let margin_ok = |dv: f32, sv: f32, lb: u16| -> bool {
+        let dl = f64::from(fp16_to_f32(lb)).abs();
+        f64::from(dv) - dl - 0.5 * f64::from(sv).abs() >= floor_f64
+    };
+    if !margin_ok(d, s, lfo_bits) {
+        let dl = f64::from(fp16_to_f32(lfo_bits)).abs();
+        let req = floor_f64 + dl + 0.5 * f64::from(s).abs();
+        if req <= 240_000.0 {
+            d = (req as f32).clamp(floor_f32, 240_000.0);
+            while !margin_ok(d, s, lfo_bits) && d < 240_000.0 {
+                d = f32::from_bits(d.to_bits() + 1);
+            }
+        }
+        if !margin_ok(d, s, lfo_bits) {
+            while !margin_ok(d, s, lfo_bits) && lfo_bits > 0 {
+                lfo_bits -= 1;
+            }
+            if !margin_ok(d, s, lfo_bits) {
+                let max_s = ((f64::from(d) - floor_f64) * 2.0).max(0.0);
+                s = (max_s as f32).clamp(0.0, 48_000.0);
+                while !margin_ok(d, s, lfo_bits) && s > 0.0 {
+                    s = f32::from_bits(s.to_bits() - 1);
+                }
+            }
+        }
     }
-    t.g_loop = clamp_f32_wire(t.g_loop, 0.0, TANK_MAX_G_LIN_F32, 0.0);
+    (d, s, lfo_bits)
+}
+
+fn clamp_transport_quad_wire(t: &mut TransportQuadWire) {
+    for lane in 0..4 {
+        let d_c = clamp_f32_wire(t.delay_samples[lane], 5.0, 240_000.0, 5.0).get();
+        let s_c = clamp_f32_wire(t.ramp_spans_samples[lane], 0.0, 48_000.0, 0.0).get();
+        let lfo_c = clamp_fp16_wire(t.lfo_depths_fp16[lane], 0.0, 512.0, 0.0).get();
+        let (d_q, s_q, lfo_q) = enforce_post_quant_transport_delay_floor(d_c, s_c, lfo_c, 5.0);
+        t.delay_samples[lane] = F32::new(d_q);
+        t.ramp_spans_samples[lane] = F32::new(s_q);
+        t.lfo_depths_fp16[lane] = U16::new(lfo_q);
+    }
+    t.g_loop = clamp_f32_wire(t.g_loop, -TANK_MAX_G_LIN_F32, TANK_MAX_G_LIN_F32, 0.0);
     t.r_dc = clamp_f32_wire(
         t.r_dc,
         0.95,
@@ -54,10 +121,7 @@ fn clamp_transport_quad_wire(t: &mut TransportQuadWire) {
     );
     t.damp_pole = clamp_f32_wire(t.damp_pole, 0.0, 0.9995, 0.0);
     t.lfo_rate_hz = clamp_f32_wire(t.lfo_rate_hz, 0.0, 16.0, 0.0);
-    t.ramp_rate_hz = clamp_f32_wire(t.ramp_rate_hz, -16.0, 16.0, 0.0);
-    for ld in &mut t.lfo_depths_fp16 {
-        *ld = clamp_fp16_wire(*ld, 0.0, 512.0, 0.0);
-    }
+    t.ramp_rate_hz = clamp_f32_wire(t.ramp_rate_hz, -64.0, 64.0, 0.0);
     for ag in &mut t.allpass_g_fp16 {
         *ag = clamp_fp16_wire(*ag, -0.75, 0.75, 0.0);
     }
@@ -74,6 +138,11 @@ fn clamp_transport_quad_wire(t: &mut TransportQuadWire) {
         -core::f32::consts::PI,
         core::f32::consts::PI,
         0.0,
+    );
+    t.lfo_lane_src_packed = U16::new(
+        crate::solver::model::TransportQuadF64::sanitize_lfo_lane_src_packed(
+            t.lfo_lane_src_packed.get(),
+        ),
     );
     t.flags &= TRANSPORT_FLAG_EXT_F32;
     t.reserved = 0;
@@ -517,6 +586,8 @@ mod tests {
         a3.core_quads[1].svf_k_nl_fp16 = [U16::new(0x8000); 4];
         a3.transport_ultra[0].scat_psi_fp16 = U16::new(0x7E00);
         a3.transport_ultra[0].flags = 0x0005;
+        a0.transport_lite.lfo_lane_src_packed = U16::new(0xF531);
+        a1.transport_full.lfo_lane_src_packed = U16::new(0x4321);
         a3.conv_kautz_ultra[1].b_gamma[0] = F32::new(-3.0);
         a3.crossbar_ultra.phasor_stereo_phase_fp16[6] = U16::new(0x3C00);
 
@@ -572,6 +643,8 @@ mod tests {
         assert_eq!(a3.core_quads[1].svf_k_nl_fp16.map(U16::get), [0; 4]);
         assert_eq!(a3.transport_ultra[0].scat_psi_fp16.get(), 0x0000);
         assert_eq!(a3.transport_ultra[0].flags, 0);
+        assert_eq!(a0.transport_lite.lfo_lane_src_packed.get(), 0x0031);
+        assert_eq!(a1.transport_full.lfo_lane_src_packed.get(), 0x4321);
         assert_eq!(a3.conv_kautz_ultra[1].b_gamma[0].get(), 0.0);
         assert_eq!(a3.crossbar_ultra.phasor_stereo_phase_fp16[6].get(), 0x0000);
     }

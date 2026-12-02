@@ -35,6 +35,8 @@ pub struct Pass1PhysicsHint {
     pub even_odd_asymmetry: Option<f64>,
     /// Detected LFO / chorus modulation rate in Hz.
     pub modulation_rate_hz: Option<f64>,
+    /// Multi-oscillator LFO modulation frequencies in Hz (`[0.0; 4]` when unused).
+    pub lfo_freqs_hz: [f64; 4],
     /// Estimated repeatability noise floor in dBFS.
     pub noise_floor_db: Option<f64>,
     /// Whether significant true-stereo decorrelation was measured.

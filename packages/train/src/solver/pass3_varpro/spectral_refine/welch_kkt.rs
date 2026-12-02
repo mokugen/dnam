@@ -75,13 +75,19 @@ pub(super) fn eval_total_pred_welch33_tilt_db(
     if m == 0 || dim == 0 || welch.len != m || feats_post.len() < dim.saturating_mul(m) {
         return (0.0, [0.0; 33], Vec::new());
     }
-    let mut pred = vec![0.0_f64; m];
-    for t in 0..m {
-        let mut p = f64::from(raw_target_post[t]) - f64::from(tgts_post[t]);
-        for (c, &wc) in weights.iter().enumerate() {
-            p += wc * f64::from(feats_post[c * m + t]);
+    let mut pred: Vec<f64> = raw_target_post[..m]
+        .iter()
+        .zip(&tgts_post[..m])
+        .map(|(&raw, &tgt)| f64::from(raw) - f64::from(tgt))
+        .collect();
+    for (c, &wc) in weights.iter().enumerate() {
+        if wc == 0.0 {
+            continue;
         }
-        pred[t] = p;
+        let col = &feats_post[c * m..(c + 1) * m];
+        for (dst, &fv) in pred.iter_mut().zip(col) {
+            *dst += wc * f64::from(fv);
+        }
     }
     let (band_p, win_specs) = welch.eval_pred_band_powers_and_spectra(&pred, retain_spectra);
     let mut max_tilt = 0.0_f64;

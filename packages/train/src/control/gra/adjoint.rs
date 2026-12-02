@@ -71,8 +71,10 @@ pub struct GraParamGrads {
     pub d_dyn_gate: GraDynGateWeights,
     /// Gradient wrt unrotated basis `xi` (`d_u_norm` pulls back through Lobatto derivative).
     pub d_xi: [f64; GRA_MAX_XI],
-    /// Gradient wrt LFO quadrature `q2`.
+    /// Gradient wrt LFO quadrature `q2` (`LFO 0..1`).
     pub d_q2: [f64; 4],
+    /// Gradient wrt extended Quad-LFO quadrature `q2_23` (`LFO 2..3`).
+    pub d_q2_23: [f64; 4],
     /// Gradient wrt `SensoryQuad` envelope `q3`.
     pub d_q3: [f64; 4],
     /// Gradient wrt `lfo_rate_prev`.
@@ -93,10 +95,13 @@ impl Default for GraParamGrads {
             d_dyn_gate: GraDynGateWeights {
                 alpha_up: 0.0,
                 alpha_dn: 0.0,
+                lfo_alpha_up_3k: [0.0; 4],
+                lfo_alpha_dn_3k: [0.0; 4],
                 ..GraDynGateWeights::default()
             },
             d_xi: [0.0; GRA_MAX_XI],
             d_q2: [0.0; 4],
+            d_q2_23: [0.0; 4],
             d_q3: [0.0; 4],
             d_lfo_rate_prev: 0.0,
         }
@@ -111,11 +116,13 @@ pub fn pullback_gra(params: &GraParams, cache: &GraCache, d_out: &GraOutputsGrad
     let (r_trust, _) = params.sanitized_scalars();
     let mut grads = GraParamGrads::default();
     let d_flat = d_out.to_flat();
+    let quad_ext = params.dyn_gate.quad_lfo_active;
 
-    // 1. Pull back output assembly -> d_probs, d_y_rat, d_dyn_vec.
+    // 1. Pull back output assembly -> d_probs, d_y_rat, d_dyn_vec, d_dyn_vec_ext.
     let mut d_probs = [0.0_f64; GRA_MAX_M];
     let mut d_y_rat = [0.0_f64; GRA_MAX_M];
     let mut d_dyn_vec = [0.0_f64; 8];
+    let mut d_dyn_vec_ext = [0.0_f64; 4];
     for (out_idx, &df) in d_flat.iter().enumerate() {
         if df == 0.0 {
             continue;
@@ -132,9 +139,15 @@ pub fn pullback_gra(params: &GraParams, cache: &GraCache, d_out: &GraOutputsGrad
             grads.d_dyn_gate.dyn_to_out[out_idx][j] += df * cache.dyn_vec[j];
             d_dyn_vec[j] += df * params.dyn_gate.dyn_to_out[out_idx][j];
         }
+        if quad_ext {
+            for j in 0..4 {
+                grads.d_dyn_gate.dyn_to_out_lfo_ext[out_idx][j] += df * cache.dyn_vec_ext[j];
+                d_dyn_vec_ext[j] += df * params.dyn_gate.dyn_to_out_lfo_ext[out_idx][j];
+            }
+        }
     }
 
-    // 2. Dynamic / inertia gate reverse pass -> d_h1, d_q2, d_q3, d_lfo_rate_prev.
+    // 2. Dynamic / inertia gate reverse pass -> d_h1, d_q2, d_q2_23, d_q3, d_lfo_rate_prev.
     let mut d_h1 = [0.0_f64; GRA_MAX_D];
     let d_rate_next = d_out.d_lfo_rate_next;
     let alpha_slew = cache.lfo_rate_alpha;
@@ -142,10 +155,10 @@ pub fn pullback_gra(params: &GraParams, cache: &GraCache, d_out: &GraOutputsGrad
     let d_rate_target = alpha_slew * d_rate_next;
     let rate_diff = cache.lfo_rate_target - cache.lfo_rate_prev;
     if rate_diff >= 0.0 {
-        if params.dyn_gate.alpha_up > 1.0e-5 && params.dyn_gate.alpha_up < 1.0 {
+        if params.dyn_gate.alpha_up > 1.0e-7 && params.dyn_gate.alpha_up < 1.0 {
             grads.d_dyn_gate.alpha_up += d_rate_next * rate_diff;
         }
-    } else if params.dyn_gate.alpha_dn > 1.0e-5 && params.dyn_gate.alpha_dn < 1.0 {
+    } else if params.dyn_gate.alpha_dn > 1.0e-7 && params.dyn_gate.alpha_dn < 1.0 {
         grads.d_dyn_gate.alpha_dn += d_rate_next * rate_diff;
     }
     for col in 0..d {
@@ -161,6 +174,17 @@ pub fn pullback_gra(params: &GraParams, cache: &GraCache, d_out: &GraOutputsGrad
         for col in 0..d {
             grads.d_dyn_gate.w_knob_lfo[i][col] += d_q2_gain * cache.h1[col];
             d_h1[col] += d_q2_gain * params.dyn_gate.w_knob_lfo[i][col];
+        }
+
+        if quad_ext {
+            let d_q2e_eff = d_dyn_vec_ext[i];
+            let d_q2e_gain = d_q2e_eff * cache.q2_23[i];
+            grads.d_q2_23[i] = d_q2e_eff * cache.q2_gain_ext[i];
+            grads.d_dyn_gate.w_lfo_base_ext[i] += d_q2e_gain;
+            for col in 0..d {
+                grads.d_dyn_gate.w_knob_lfo_ext[i][col] += d_q2e_gain * cache.h1[col];
+                d_h1[col] += d_q2e_gain * params.dyn_gate.w_knob_lfo_ext[i][col];
+            }
         }
 
         let d_q3_eff = d_dyn_vec[4 + i];
@@ -484,11 +508,13 @@ mod tests {
         for (prev_rate, alpha_up, alpha_dn) in [
             (-5.0, 1.0, 0.25),
             (-5.0, 1.5, 0.25),
-            (-5.0, 1.0e-5, 0.25),
+            (-5.0, 1.0e-7, 0.25),
+            (-5.0, 1.0e-8, 0.25),
             (-5.0, 0.0, 0.25),
             (5.0, 0.65, 1.0),
             (5.0, 0.65, 1.5),
-            (5.0, 0.65, 1.0e-5),
+            (5.0, 0.65, 1.0e-7),
+            (5.0, 0.65, 1.0e-8),
             (5.0, 0.65, 0.0),
         ] {
             let mut params = build_active_params(GraTierProfile::Lite, 6, 8.0);
@@ -509,6 +535,8 @@ mod tests {
             q2_0 in -0.5_f64..0.5_f64,
             q3_0 in 0.05_f64..0.8_f64,
         ) {
+            use crate::control::gra::model::{PADE_DEN_MAX, PADE_DEN_MIN};
+
             let params = build_active_params(GraTierProfile::Lite, 4, 8.0);
             let xi = [xi0, xi1, 0.2, -0.15];
             let q2 = [q2_0, 0.1, -0.2, 0.05];
@@ -521,6 +549,35 @@ mod tests {
             d_out.d_lfo_rate_next = 0.3;
 
             let (_, cache) = eval_gra_forward(&params, &xi, q2, q3, 0.0);
+            // Keep random inputs strictly inside smooth interiors away from `eps = 1e-6` kinks.
+            let (d, h, m, r_pade) = params.profile.dims();
+            let (r_trust, anchor_margin) = params.sanitized_scalars();
+            prop_assume!((cache.lfo_rate_target - cache.lfo_rate_prev).abs() > 1.0e-4);
+            for r in 0..r_pade {
+                prop_assume!((cache.d_raw[r] - PADE_DEN_MIN).abs() > 1.0e-4);
+                prop_assume!((cache.d_raw[r] - PADE_DEN_MAX).abs() > 1.0e-4);
+            }
+            for row in 0..h {
+                let t_raw = 0.5 + 0.125 * cache.g[row];
+                prop_assume!(t_raw.abs() > 1.0e-4 && (t_raw - 1.0).abs() > 1.0e-4);
+            }
+            for b in 0..(d / 4) {
+                let base = b * 4;
+                let norm2 = cache.u1[base] * cache.u1[base]
+                    + cache.u1[base + 1] * cache.u1[base + 1]
+                    + cache.u1[base + 2] * cache.u1[base + 2]
+                    + cache.u1[base + 3] * cache.u1[base + 3];
+                prop_assume!((norm2.sqrt() - r_trust).abs() > 1.0e-4);
+            }
+            for k in 0..m {
+                let score = if k == 0 {
+                    2.0 * anchor_margin + cache.y_rat[0]
+                } else {
+                    cache.y_rat[k]
+                };
+                prop_assume!((0.5 * score - cache.entmax.tau).abs() > 1.0e-4);
+            }
+
             let grads = pullback_gra(&params, &cache, &d_out);
             let eps = 1.0e-6_f64;
             let eval_loss = |x_in: [f64; 4]| -> f64 {
@@ -539,5 +596,91 @@ mod tests {
                 (grads.d_xi[0] - fd0).abs() < 1.0e-5 * grads.d_xi[0].abs().max(fd0.abs()).max(1.0)
             );
         }
+    }
+
+    #[test]
+    fn test_pullback_gra_12ch_quad_lfo_central_fd_rel_err() {
+        use crate::control::gra::forward::eval_gra_forward_12ch;
+
+        let mut params = build_active_params(GraTierProfile::Lite, 4, 8.0);
+        params.dyn_gate.quad_lfo_active = true;
+        params.dyn_gate.w_lfo_base_ext = [0.18, -0.14, 0.25, -0.22];
+        params.dyn_gate.w_knob_lfo_ext[0][0] = 0.22;
+        params.dyn_gate.w_knob_lfo_ext[2][1] = -0.31;
+        params.dyn_gate.dyn_to_out_lfo_ext[18][0] = 0.45;
+        params.dyn_gate.dyn_to_out_lfo_ext[51][2] = -0.55;
+        params.dyn_gate.dyn_to_out_lfo_ext[66][3] = 0.35;
+
+        let xi = [0.35_f64, -0.22, 0.14, -0.09];
+        let q2_01 = [0.4_f64, -0.2, 0.15, 0.3];
+        let q2_23 = [-0.45_f64, 0.25, -0.35, 0.5];
+        let q3 = [0.3_f64, 0.2, 0.1, 0.4];
+        let prev = 0.05;
+
+        let mut d_out = GraOutputsGrad::default();
+        d_out.d_stage_targets[18] = 0.9;
+        d_out.d_op_t_q[0] = -0.7;
+        d_out.d_op_t_q[15] = 0.6;
+        d_out.d_lfo_rate_next = 0.25;
+
+        let eval_loss = |p: &GraParams, x: &[f64; 4], q_ext: [f64; 4]| -> f64 {
+            let (o, _) = eval_gra_forward_12ch(p, x, q2_01, q_ext, q3, prev);
+            o.stage_targets[18] * d_out.d_stage_targets[18]
+                + o.op_t_q[0] * d_out.d_op_t_q[0]
+                + o.op_t_q[15] * d_out.d_op_t_q[15]
+                + o.lfo_rate_next * d_out.d_lfo_rate_next
+        };
+
+        let (_, cache) = eval_gra_forward_12ch(&params, &xi, q2_01, q2_23, q3, prev);
+        let grads = pullback_gra(&params, &cache, &d_out);
+        let eps = 1.0e-6_f64;
+
+        let check_rel = |ana: f64, plus: f64, minus: f64, label: &str| {
+            let fd = (plus - minus) / (2.0 * eps);
+            let rel = (ana - fd).abs() / ana.abs().max(fd.abs()).max(1.0e-9);
+            assert!(rel < 1.0e-6, "{label}: ana={ana} fd={fd} rel={rel}");
+        };
+
+        for idx in 0..4 {
+            let (mut q_p, mut q_m) = (q2_23, q2_23);
+            q_p[idx] += eps;
+            q_m[idx] -= eps;
+            check_rel(
+                grads.d_q2_23[idx],
+                eval_loss(&params, &xi, q_p),
+                eval_loss(&params, &xi, q_m),
+                "d_q2_23",
+            );
+
+            let (mut p_p, mut p_m) = (params.clone(), params.clone());
+            p_p.dyn_gate.w_lfo_base_ext[idx] += eps;
+            p_m.dyn_gate.w_lfo_base_ext[idx] -= eps;
+            check_rel(
+                grads.d_dyn_gate.w_lfo_base_ext[idx],
+                eval_loss(&p_p, &xi, q2_23),
+                eval_loss(&p_m, &xi, q2_23),
+                "w_lfo_base_ext",
+            );
+        }
+
+        let (mut p_p, mut p_m) = (params.clone(), params.clone());
+        p_p.dyn_gate.w_knob_lfo_ext[2][1] += eps;
+        p_m.dyn_gate.w_knob_lfo_ext[2][1] -= eps;
+        check_rel(
+            grads.d_dyn_gate.w_knob_lfo_ext[2][1],
+            eval_loss(&p_p, &xi, q2_23),
+            eval_loss(&p_m, &xi, q2_23),
+            "w_knob_lfo_ext",
+        );
+
+        let (mut x_p, mut x_m) = (xi, xi);
+        x_p[1] += eps;
+        x_m[1] -= eps;
+        check_rel(
+            grads.d_xi[1],
+            eval_loss(&params, &x_p, q2_23),
+            eval_loss(&params, &x_m, q2_23),
+            "d_xi_ext",
+        );
     }
 }

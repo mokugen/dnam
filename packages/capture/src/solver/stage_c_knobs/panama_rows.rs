@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 
 use dnam_engine::schema::DnamError;
 use dnam_train::{
-    CP1_DELAY_VARIANCE_GATE_SAMPLES2, PanamaSampleRow, eval_control_trajectory_3khz_vm,
-    eval_static_control_bus_targets,
+    CP1_DELAY_VARIANCE_GATE_SAMPLES2, PANAMA_TARGET_DIM, PanamaSampleRow,
+    eval_control_trajectory_3khz_vm, eval_static_control_bus_targets,
 };
 use dnam_vm::bin::DnamBinView;
 use dnam_vm::control::{ControlBus, STAGE_TARGET_SLOTS};
@@ -23,6 +23,30 @@ use super::{map_stage_err, parse_stem_control_values, star_center_control_values
 use crate::proj::capsules::verify_proj_stmc_capsule;
 use crate::proj::schema::DnamProjManifest;
 use crate::proj::{STMC_FLAG_MODE_A_SWEEP, STMC_FLAG_STEREO};
+
+/// Builds a `54-D` (`PANAMA_TARGET_DIM`) feature row from `32` static `stage_targets` slots,
+/// `6` `g_edge` crossover gains (`bus.gra_cache.static_flat[45..51]`), and `16` zero-padded
+/// pre-`C4.3` SVD readout dimensions (`38..54`).
+#[inline]
+fn assemble_panama_54d_targets(
+    bus: &ControlBus<'_, DefaultMathBackend>,
+    st32: [f64; STAGE_TARGET_SLOTS],
+) -> [f64; PANAMA_TARGET_DIM] {
+    let mut out = [0.0_f64; PANAMA_TARGET_DIM];
+    out[..STAGE_TARGET_SLOTS].copy_from_slice(&st32);
+    if bus.gra_cache.valid && (bus.gra_base.active || bus.gra_ultra.active) {
+        for (dst, &src) in out[STAGE_TARGET_SLOTS..38]
+            .iter_mut()
+            .zip(&bus.gra_cache.static_flat[45..51])
+        {
+            let v = f64::from(src);
+            if v.is_finite() {
+                *dst = v;
+            }
+        }
+    }
+    out
+}
 
 /// Assembles sorted Pass-4 `(stem_id, window_idx)` sample rows across all enabled stems
 /// (stationary + synchronous `M_max` `MODE_A_SWEEP`) from the fitted static `ControlBus`, zeroing
@@ -70,8 +94,9 @@ pub(super) fn build_panama_sample_rows_from_fitted_bus(
             let sched = build_mode_a_sweep_schedule(&sv.windows, &base_meta);
             for (window_idx, ctrl_vec) in sample_synchronous_m_max_controls(&sched, n_active) {
                 let updates: Vec<(usize, f32)> = ctrl_vec.iter().copied().enumerate().collect();
-                let (targets, _) =
+                let (st32, _) =
                     eval_static_control_bus_targets(&mut bus, &updates).map_err(map_stage_err)?;
+                let targets = assemble_panama_54d_targets(&bus, st32);
                 rows.push(PanamaSampleRow {
                     stem_id: stem.stem_id.clone(),
                     window_idx,
@@ -81,8 +106,9 @@ pub(super) fn build_panama_sample_rows_from_fitted_bus(
             }
         } else {
             let updates: Vec<(usize, f32)> = base_meta.iter().copied().enumerate().collect();
-            let (targets, _) =
+            let (st32, _) =
                 eval_static_control_bus_targets(&mut bus, &updates).map_err(map_stage_err)?;
+            let targets = assemble_panama_54d_targets(&bus, st32);
             rows.push(PanamaSampleRow {
                 stem_id: stem.stem_id.clone(),
                 window_idx: 0,

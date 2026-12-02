@@ -5,8 +5,8 @@ use super::super::super::model::{SonaModelF64, TierReadoutPrefixF64};
 use super::super::certify::{StereoCertBundle, TierRenderBundle};
 use super::helpers::{
     MonotoneEvalCtx, MonotoneState, blend_w_ro_and_direct_only, commit_dirty_eval,
-    damp_w_ro_and_direct_only, materialize_w_ro_only_overrides, others_intact, re_eval,
-    re_eval_dirty, strict_besr_preserved, tier_lufs_and_trim_ok,
+    damp_w_ro_and_direct_only, materialize_w_ro_only_overrides, others_intact, re_eval_dirty,
+    re_eval_with_ctx, strict_besr_preserved, tier_lufs_and_trim_ok,
 };
 
 pub(super) fn try_stage_0_fp32_w_ro_only(
@@ -15,23 +15,13 @@ pub(super) fn try_stage_0_fp32_w_ro_only(
     orig_trims: &[f64; 4],
     cert: &StereoCertBundle,
 ) -> Option<(Vec<u8>, TierRenderBundle, StereoCertBundle)> {
-    let MonotoneEvalCtx {
-        in_l,
-        in_r,
-        target_l,
-        target_r,
-        warmup,
-        config,
-        ..
-    } = *eval;
+    let config = eval.config;
     if model.prefix_override_needed[1..].iter().any(|&v| v) {
         return None;
     }
     let mut cand = model.clone();
     materialize_w_ro_only_overrides(&mut cand);
-    let Ok((c_bin, c_bdl, c_cert)) =
-        re_eval(&mut cand, in_l, in_r, target_l, target_r, warmup, config)
-    else {
+    let Ok((c_bin, c_bdl, c_cert)) = re_eval_with_ctx(&mut cand, eval) else {
         return None;
     };
     let mut c_state = MonotoneState {
