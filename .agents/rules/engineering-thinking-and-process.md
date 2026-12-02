@@ -30,9 +30,11 @@ These cognitive and process standards are mandatory for every research, design, 
      - *Optimization Geometry:* Check gradient conditioning, transform saturation, Hessian nullspaces, and hard-clamp dead zones—an operator that works forward but poisons gradients is broken.
      - *Honest Cost Accounting:* Measure actual hot-loop bytes, cold-RAM spills, instructions, allocations, GPU barriers, and `--profile profiling` CPU profiles (`samply`, `hotpath` / `hotpath-samply`, `moon run js:profile` per `.agents/rules/profiling-and-performance.md`); never guess bottlenecks from source reading alone, ignore spills, or move goalposts.
 
-4. **Zoom Out When Complexity Accretes (Structural Simplicity Over Local Patches):**
-   - When fixing a failure demands special cases, compensating penalties, or multi-file workarounds, step back one architectural level and ask *what wrong abstraction, missing invariance, or dead indirection is making the simple solution hard*.
-   - Prefer unifying algebraic identities and deleting dead code/bytes over bolting on extra stages. Actively reject sunk-cost attachment: archive or discard a failing branch cleanly rather than piling patch `#3` onto patch `#2`.
+4. **Zoom Out When Complexity Accretes (Replace Broken Abstractions Over Local Patches):**
+   - **Concrete Accretion Triggers:** Immediately stop local patching and step back one architectural level whenever fixing a case requires adding special-case branches, guard flags, compensating penalties, magic threshold tweaks (e.g., nudging tolerances or adding frequency/range exclusion windows), or whenever fixing one perturbation regresses a previously passing sibling case.
+   - **Replace the Underlying Formulation, Not Its Thresholds:** Ask *what wrong estimator, missing physical invariance, sequential approximation, or dead indirection is making the simple solution hard*, and replace it with a unifying algebraic formulation (e.g., an exact joint solve over greedy sequential peeling, or a physical stationarity invariance over arbitrary frequency brackets) rather than rewriting the same brittle algorithm in fewer lines.
+   - **Check the System Role Before Grinding Submodule Edge Cases:** Verify the contract required by downstream consumers (e.g., a Pass-1 initializer feeding a joint differentiable optimizer vs. a final end-to-end certification gate) before sinking cycles into isolated exact-oracle perfection that the system architecture does not need.
+   - Prefer deleting dead code/bytes and archiving a failing branch cleanly over sunk-cost patch stacking.
 
 5. **Epistemic Rigor & Zero Rationalization:**
    - Strictly distinguish **measured facts** (direct command/test output) from **analytical derivations** and **untested assumptions**. Never present an unmeasured estimate as verified.
@@ -40,10 +42,11 @@ These cognitive and process standards are mandatory for every research, design, 
 
 ## Part II — How to Execute (Anti-Loop, Spec-First, Atomic Commits & Tiered Gates)
 
-6. **Oracle Ceiling First & Max-2-Attempt Circuit Breaker:**
+6. **Oracle Ceiling First, Frozen Spec-Grounded Gates & Max-2-Attempt Circuit Breaker:**
    - Prove via a standalone oracle or synthetic self-distillation that the VM clears the target gate by `>= 6 dB` before tuning any optimizer or loss weight.
    - Log `(Hypothesis | < 60 s Diagnostic | Predicted Quantitative Delta)` before every non-trivial fix.
-   - **Hard 2-Strike Stop:** If **2 consecutive attempts** fail to achieve the predicted delta (or regress another metric), **STOP editing immediately**, run the 5-layer root-cause audit above, and escalate structural blockers to the user instead of looping.
+   - **Hard 2-Strike Stop (Single-Agent & Multi-Agent Waves):** If **2 consecutive fix attempts or fix→verify waves** on the same defect cluster fail to achieve the predicted delta (or regress a sibling case), **STOP editing and STOP dispatching another fix wave immediately**. Run a written 5-layer root-cause + architectural zoom-out audit (Rule #4) and escalate structural, algorithmic, or acceptance-bar blockers to the user instead of looping.
+   - **Frozen Spec-Grounded Verification (No Moving Goalposts & No Weakened Self-Tests):** Lock verification criteria to documented spec contracts, real pipeline invariants, and representative perturbation regimes *before* implementation—never expand out-of-spec synthetic torture matrices wave-over-wave to fabricate new rejections (record newly discovered spec gaps as separate follow-up issues or ADRs instead). Conversely, workers' inner-loop self-tests must mirror the actual repository fixtures and physical regimes under test rather than simplified surrogates that hide real failure modes.
    - **Banned Smells:** Zero fixture/control-name heuristics (`REQ-1.6`/`1.9`), zero penalty-stacking over broken gradients, zero temporary `println!`/`eprintln!`/`dbg!`/`console.log` printf debugging or multi-minute qualification captures used to trace state (use real debuggers—`lldb`/`lldb-mcp`/`rust-lldb`, `node inspect`/`--inspect-brk`, and Playwright Inspector/MCP/`playwright-cli`—per `.agents/rules/debugger-first-diagnostics.md`), and zero loosening of spec thresholds.
 
 7. **Spec-First ADRs, Self-Descriptive Naming & Canonical Documentation Hygiene (`docs/CONTRIBUTING.md`):**
@@ -51,7 +54,7 @@ These cognitive and process standards are mandatory for every research, design, 
    - Run `moon check tests` after every doc or `AGENTS.md` edit (clean-room separation in the 16 domain specs, zero raw `$` in Markdown tables, GitHub MathJax escapes, strict inline code pill ban in `docs/specs/`, prose `<= 650` chars / list `<= 240` chars, standalone `r[...]` / `verify[...]` rules, single root `AGENTS.md` `< 5,000 B` budget with zero nested `AGENTS.md` files, and required `<pkg>/CONTRIBUTING.md` guides).
 
 8. **Small Atomic Commits & Persistent Task Ledger:**
-   - Keep each commit to **1 cohesive concern/layer** (`~150–450` net prod LOC, `<= 600` max excluding generated `.wgsl`; every file `< 900` LOC per `modular-decomposition.md`).
+   - Keep each commit to **1 cohesive concern/layer** (`~150–450` net prod LOC, `<= 600` max excluding generated `.wgsl`; every file `< 900` LOC per `.agents/rules/modular-decomposition.md`, without imposing arbitrary fixed multi-file module LOC or file-count caps). Never bundle an unresolved high-risk algorithmic submodule with unrelated completed changes across multiple crates—land verified independent slices cleanly so one hard problem cannot hold the campaign hostage.
    - Run `moon check <touched-pkgs>`, `moon check tests` (when docs/structure change), and `>= 95%` coverage on touched crates, then commit **immediately** with `git commit -s`. Never accumulate sprawling cross-crate dirty trees.
    - Maintain a persistent `task_ledger.md` artifact on multi-step campaigns (locked decisions, atomic commit queue + SHAs, exact numeric metric ledger, 2-strike attempt log, and failed-hypothesis graveyard).
    - Enforce disk-space and cache hygiene at commit/phase boundaries per `.agents/rules/disk-space-and-cache-hygiene.md` (prune `target/llvm-cov-target` and `target/profiling` after checks, remove retired git worktrees immediately, and keep `>= 50 GiB` free).
