@@ -143,6 +143,27 @@ impl SolverOptions {
             rep_profiles: None,
         }
     }
+
+    /// Returns fast threshold-stop solver options (`target_slack_milli_db = 0`,
+    /// `max_polish_iters = 1`) for unit and contract integration tests verifying plumbing,
+    /// schema, security, and invariants without multi-minute diminishing-returns loops.
+    #[must_use]
+    pub const fn fast_threshold_stop() -> Self {
+        Self {
+            stage_a: StageAConfig {
+                preserve_existing_backbone: false,
+                vp_gn_steps: 2,
+            },
+            gram_frame_stride: 4,
+            clear_dynamic_w_ctrl: true,
+            quality_mode: SolverQualityMode::ThresholdStop {
+                target_slack_milli_db: 0,
+                max_polish_iters: 1,
+            },
+            backend_preference: ComputeBackendPreference::Auto,
+            rep_profiles: None,
+        }
+    }
 }
 
 use dnam_engine::Tier;
@@ -267,9 +288,36 @@ pub fn accumulate_uplo_u_gram_and_cross(
     }
 }
 
+const fn const_bezout7_lp_coeffs() -> [f64; 4] {
+    const fn binom(n: u32, k: u32) -> u32 {
+        let mut num = 1_u32;
+        let mut den = 1_u32;
+        let mut i = 0_u32;
+        while i < k {
+            num *= n - i;
+            den *= i + 1;
+            i += 1;
+        }
+        num / den
+    }
+    let inv_beta44 = (7 * binom(6, 3)) as f64;
+    [
+        inv_beta44 * (binom(3, 0) as f64) / 4.0,
+        -inv_beta44 * (binom(3, 1) as f64) / 5.0,
+        inv_beta44 * (binom(3, 2) as f64) / 6.0,
+        -inv_beta44 * (binom(3, 3) as f64) / 7.0,
+    ]
+}
+
+const BEZOUT7_LP_COEFFS: [f64; 4] = const_bezout7_lp_coeffs();
+const _: () = assert!(
+    BEZOUT7_LP_COEFFS[0] + BEZOUT7_LP_COEFFS[1] + BEZOUT7_LP_COEFFS[2] + BEZOUT7_LP_COEFFS[3]
+        == 1.0
+);
+
 #[inline]
 fn eval_bezout_degree7_poly(h: f64) -> f64 {
-    let c = crate::metrics::BEZOUT7_LP_COEFFS;
+    let c = BEZOUT7_LP_COEFFS;
     let u = if h.is_finite() {
         h.clamp(0.0, 1.0)
     } else {

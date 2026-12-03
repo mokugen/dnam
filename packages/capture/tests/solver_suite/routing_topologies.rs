@@ -3,6 +3,7 @@
 
 use dnam_capture::DistillationTarget;
 use dnam_capture::proj::DnamProjManifest;
+use dnam_capture::solver::SolverQualityMode;
 use dnam_capture::stimulus::{AdaptiveTrainingOptions, TopologyProbeMode, train_adaptive_target};
 use dnam_engine::{DnamAudioIo, DnamEngine, Tier};
 use dnam_fixtures::{
@@ -86,6 +87,11 @@ fn distill_topology_bytes(
             prefer_mode_b: true,
             max_frames_per_stem: 1,
             run_live_null_test: false,
+            coreset_frames_48k: dnam_capture::CORESET_FP32_MIN_FRAMES_PER_STEM,
+            quality_mode: SolverQualityMode::ThresholdStop {
+                target_slack_milli_db: 0,
+                max_polish_iters: 1,
+            },
             ..AdaptiveTrainingOptions::default()
         },
     )

@@ -577,6 +577,7 @@ fn test_cases_09_18_schoukens_regimes_bla_even_odd_law0a_edc_and_topologies() {
 }
 
 #[test]
+#[ignore = "full Tier-1 SPCM +45ppm train_adaptive_target E2E; run via moon run capture:qualify"]
 fn test_cases_19_25_spcm_tier1_compaction_recapture_sweeps_and_e2e() {
     // Cases #19-#25: Mono1To1 E2E (SPCM Tier-1 9.0s -> 2.5s compaction, +45 ppm, Switch stem
     // without 8,192/72k cap, strict STMC_FLAG_STEREO mismatch/length guards + Path-1 recapture).

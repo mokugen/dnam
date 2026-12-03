@@ -202,7 +202,8 @@ pub struct AuditReport {
     pub prescriptions: Vec<String>,
 }
 
-/// Analytical `VarPro` solver timing and per-tier ESR telemetry stored in [`DnamProjManifest`].
+/// Analytical `VarPro` solver timing, per-tier ESR telemetry, and optional non-blocking
+/// creator fidelity advisory stored in [`DnamProjManifest`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SolverTelemetrySummary {
@@ -212,6 +213,9 @@ pub struct SolverTelemetrySummary {
     pub total_solve_ms: f32,
     /// Per-tier (`[Lite, Full, Pro, Ultra]`) validation ESR in dB.
     pub tier_esr_db: [f32; 4],
+    /// Optional non-blocking plain-English creator fidelity advisory (`r[qual.advisory.non-blocking]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fidelity_advisory: Option<dnam_engine::schema::FidelityAdvisoryReport>,
 }
 
 /// Canonical Region 2 UTF-8 JCS Project Manifest for `.dnam-proj` (`DNPJ`, `version == "3.0.0"`).
@@ -409,18 +413,76 @@ impl DnamProjManifest {
             ));
         }
 
-        if let Some(ref tel) = self.solver_telemetry
-            && (!tel.total_solve_ms.is_finite()
+        if let Some(ref tel) = self.solver_telemetry {
+            if !tel.total_solve_ms.is_finite()
                 || tel.total_solve_ms < 0.0
-                || tel.tier_esr_db.iter().any(|v| !v.is_finite()))
-        {
-            return Err(DnamError::SchemaValidationError(
-                "solver_telemetry contains non-finite or negative value".to_string(),
-            ));
+                || tel.tier_esr_db.iter().any(|v| !v.is_finite())
+            {
+                return Err(DnamError::SchemaValidationError(
+                    "solver_telemetry contains non-finite or negative value".to_string(),
+                ));
+            }
+            if let Some(ref advisory) = tel.fidelity_advisory {
+                advisory.validate()?;
+            }
         }
         Ok(())
     }
+}
 
+fn is_jcs_number_fixed_point(f: f64) -> bool {
+    let Ok(num_s) = serde_json::to_string(&f) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&num_s) else {
+        return false;
+    };
+    val.as_f64()
+        .is_some_and(|rt| serde_json::to_string(&rt).is_ok_and(|rt_s| rt_s == num_s))
+}
+
+fn stabilize_jcs_float_fixed_points(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::Number(n) => {
+            if n.as_i64().is_none()
+                && n.as_u64().is_none()
+                && let Some(f) = n.as_f64()
+                && f.is_finite()
+                && !is_jcs_number_fixed_point(f)
+            {
+                let base_bits = f.to_bits();
+                for delta in 1_u64..=64 {
+                    for cand_bits in [
+                        base_bits.saturating_add(delta),
+                        base_bits.saturating_sub(delta),
+                    ] {
+                        let cand = f64::from_bits(cand_bits);
+                        if cand.is_finite()
+                            && is_jcs_number_fixed_point(cand)
+                            && let Some(new_num) = serde_json::Number::from_f64(cand)
+                        {
+                            *n = new_num;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                stabilize_jcs_float_fixed_points(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values_mut() {
+                stabilize_jcs_float_fixed_points(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+impl DnamProjManifest {
     /// Serializes this manifest to canonical RFC 8785 JCS UTF-8 bytes after validating invariants.
     pub fn to_jcs_bytes(&self) -> Result<Vec<u8>, DnamError> {
         let mut normalized = self.clone();
@@ -434,9 +496,11 @@ impl DnamProjManifest {
         normalized.validate()?;
         let raw_bytes = serde_json::to_vec(&normalized)
             .map_err(|e| DnamError::InvalidJsonHeader(e.to_string()))?;
-        let val = parse_strict_json_object_bytes(&raw_bytes)?;
+        let mut val = parse_strict_json_object_bytes(&raw_bytes)?;
+        stabilize_jcs_float_fixed_points(&mut val);
         let jcs_pass1 = serialize_jcs_value(&val, false)?;
-        let val2 = parse_strict_json_object_bytes(jcs_pass1.as_bytes())?;
+        let mut val2 = parse_strict_json_object_bytes(jcs_pass1.as_bytes())?;
+        stabilize_jcs_float_fixed_points(&mut val2);
         let jcs = serialize_jcs_value(&val2, false)?;
         Ok(jcs.into_bytes())
     }
@@ -577,5 +641,13 @@ mod tests {
         check_bad(&|ep| ep.odd_dist_ratio_db = f32::NEG_INFINITY);
         check_bad(&|ep| ep.coreset_regime_offsets = [1, 10, 20, 30, 40]);
         check_bad(&|ep| ep.coreset_regime_offsets = [0, 50, 40, 80, 96_000]);
+
+        let raw = br#"{"ic_err":1.8200548e-16}"#;
+        let mut v1 = parse_strict_json_object_bytes(raw).unwrap();
+        stabilize_jcs_float_fixed_points(&mut v1);
+        let p1 = serialize_jcs_value(&v1, false).unwrap();
+        let v2 = parse_strict_json_object_bytes(p1.as_bytes()).unwrap();
+        let p2 = serialize_jcs_value(&v2, false).unwrap();
+        assert_eq!(p1, p2, "stabilized float must converge: p1={p1}, p2={p2}");
     }
 }

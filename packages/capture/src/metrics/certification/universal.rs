@@ -1,610 +1,352 @@
 #![forbid(unsafe_code)]
-//! Universal Label-Free 4-Metric Certification (`r[qual.besr.noise-subtracted]`,
-//! `r[qual.eval.metric-scope]`, `r[qual.tiers.benchmark-matrix]`).
+//! Universal Label-Free `8-Domain UATT` Certification (`metrics::certification::universal`).
 //!
-//! Applies ONE uniform quality contract across every target without `ArchetypeFamily` quality
-//! carve-outs, parameterizing repeatability floors solely from `TargetRepeatabilityProfile`.
+//! Applies ONE uniform perceptual contract across every target without `ArchetypeFamily`
+//! carve-outs, parameterizing repeatability baselines strictly from [`TargetRepeatabilityProfile`]
+//! (`ref[qual.uatt.eight-domains]`, `ref[qual.uatt.repeatability]`).
 
 use dnam_engine::Tier;
+use dnam_train::error::TrainError;
+use dnam_train::perceptual::{UattDomainMetrics, UattEvaluator, UattTierSummary};
 
-use super::super::companion::{DrySilentGapMask, LtasTargetCache, MrIirTargetCache};
-use super::super::{
-    ArchetypeFamily, MultiRateSegEsrSlice, TargetRepeatabilityProfile, TierQualityThresholds,
-    compute_mr_iir_loss_with_gaps, compute_multirate_seg_esr_with_gaps_db,
-    evaluate_besr_from_band_energies, evaluate_ltas_33band_report, evaluate_noise_qualified_besr,
-    split_bezout_3band_energies,
-};
-use super::PerceptualCertificationSummary;
-use super::scope::bezout_3band_balance_within_db;
+use super::super::repeatability::{TargetRepeatabilityProfile, apply_chi_guard_excess};
 
-fn build_profile_noise_trace(profile: &TargetRepeatabilityProfile, len: usize) -> Option<Vec<f64>> {
-    if !profile.noise_rms.is_finite() || profile.noise_rms <= 0.0 || len == 0 {
-        return None;
-    }
-    let sigma = profile.noise_rms;
-    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
-    let mut trace = Vec::with_capacity(len);
-    for _ in 0..len {
-        state = state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        let u = ((state >> 11) as f64) / ((1_u64 << 53) as f64) * 2.0 - 1.0;
-        trace.push(u * sigma * 3.0_f64.sqrt());
-    }
-    Some(trace)
-}
-
-struct UniversalEvalCtx<'a> {
-    ltas_cache: Option<&'a mut LtasTargetCache>,
-    mr_cache: Option<&'a MrIirTargetCache>,
-    prev_ch: Option<&'a PerceptualCertificationSummary>,
-    dry_gap_mask: Option<&'a DrySilentGapMask>,
-}
-
-fn eval_universal_core_inner(
-    tier: Tier,
-    signals: (&[f64], &[f64], Option<&[f64]>),
+/// Applies a calibrated [`TargetRepeatabilityProfile`] (from `R = 3` probes) to raw
+/// [`UattDomainMetrics`] evaluated on an arbitrary `L1`/`L2`/`L3` signal.
+#[must_use]
+pub fn apply_repeatability_profile_to_domains(
+    mut domains: UattDomainMetrics,
     profile: &TargetRepeatabilityProfile,
-    sample_rate_hz: f64,
-    warmup_samples: usize,
-    ctx: UniversalEvalCtx<'_>,
-) -> (PerceptualCertificationSummary, bool) {
-    let (target, model, noise_opt) = signals;
-    let th = TierQualityThresholds::for_tier(tier);
-    let owned_noise = if noise_opt.is_none() {
-        build_profile_noise_trace(profile, target.len())
-    } else {
-        None
-    };
-    let eff_noise = noise_opt.or(owned_noise.as_deref());
-    let eff_gaps = if eff_noise.is_some() {
-        None
-    } else {
-        ctx.dry_gap_mask.filter(|g| !g.is_empty())
-    };
+) -> UattDomainMetrics {
+    if !profile.is_incoherent() {
+        return domains;
+    }
+    domains.tone_ltas_db = apply_chi_guard_excess(domains.tone_ltas_db, profile.tone_ltas_rep_db);
+    domains.tone_zmax_db = apply_chi_guard_excess(domains.tone_zmax_db, profile.tone_zmax_rep_db);
+    for z in 0..4 {
+        domains.tone_zones[z] =
+            apply_chi_guard_excess(domains.tone_zones[z], profile.tone_zmax_rep_db);
+    }
+    domains.harm_fine_db = apply_chi_guard_excess(domains.harm_fine_db, profile.harm_fine_rep_db);
+    domains.skew_amp_err = apply_chi_guard_excess(domains.skew_amp_err, profile.skew_amp_rep);
+    domains.skew_slope_err = apply_chi_guard_excess(domains.skew_slope_err, profile.skew_slope_rep);
+    domains.dyn_env_db = apply_chi_guard_excess(domains.dyn_env_db, profile.dyn_env_rep_db);
+    domains.crest_err_db = apply_chi_guard_excess(domains.crest_err_db, profile.crest_rep_db);
+    domains.am_slow_db = apply_chi_guard_excess(domains.am_slow_db, profile.am_slow_rep_db);
+    domains.am_rough_db = apply_chi_guard_excess(domains.am_rough_db, profile.am_rough_rep_db);
+    domains.fm_vib_cents = apply_chi_guard_excess(domains.fm_vib_cents, profile.fm_vib_rep_cents);
+    domains.fm_detune_cents =
+        apply_chi_guard_excess(domains.fm_detune_cents, profile.fm_detune_rep_cents);
+    domains.spin_2d_db = apply_chi_guard_excess(domains.spin_2d_db, profile.spin_2d_rep_db);
+    domains.stereo_ic_err = apply_chi_guard_excess(domains.stereo_ic_err, profile.ic_rep);
+    domains.stereo_tail_ic_err =
+        apply_chi_guard_excess(domains.stereo_tail_ic_err, profile.tail_ic_rep);
+    domains.stereo_ipd_err = apply_chi_guard_excess(domains.stereo_ipd_err, profile.ipd_rep);
+    domains.stereo_ild_stat_db =
+        apply_chi_guard_excess(domains.stereo_ild_stat_db, profile.ild_stat_rep_db);
+    domains.stereo_ild_mod_db =
+        apply_chi_guard_excess(domains.stereo_ild_mod_db, profile.ild_mod_rep_db);
 
-    let (sig_e, err_e, nse_e) =
-        split_bezout_3band_energies(target, model, eff_noise, sample_rate_hz, warmup_samples);
-    let mut floor_e = nse_e;
-    for b in 0..3 {
-        let inc_r = profile.band_inc_ratio[b];
-        if inc_r.is_finite() && inc_r >= 0.0 && sig_e[b].is_finite() {
-            floor_e[b] += inc_r * sig_e[b];
-        } else {
-            floor_e[b] = f64::NAN;
+    for r in 0..3 {
+        if !profile.reg_coherent[r] {
+            domains.macro_phase_lock_db[r] = -120.0;
         }
     }
+    if profile.phase_coherence <= 0.15 {
+        domains.phase_lock_db = -120.0;
+        domains.macro_phase_lock_db = [-120.0; 3];
+    }
+    domains
+}
 
-    let besr_rep = evaluate_besr_from_band_energies(sig_e, err_e, floor_e);
-    let besr_qual =
-        evaluate_noise_qualified_besr(&besr_rep, th.per_band_besr_db, th.composite_besr_db);
-    let unseen_relax_db = th.unseen_control_besr_db - th.composite_besr_db;
-    let unseen_band_goals = th.per_band_besr_db.map(|g| g + unseen_relax_db);
-    let unseen_qual =
-        evaluate_noise_qualified_besr(&besr_rep, unseen_band_goals, th.unseen_control_besr_db);
+/// Inputs for universal 8-Domain UATT single-tier evaluation.
+#[derive(Clone, Copy, Debug)]
+pub struct UniversalUattEvalSpec<'a> {
+    /// Target tier (`Lite`, `Full`, `Pro`, `Ultra`).
+    pub tier: Tier,
+    /// Dry input guide (`L` or mid).
+    pub dry: &'a [f64],
+    /// Target left channel.
+    pub target_l: &'a [f64],
+    /// Target right channel (pass `target_l` for mono).
+    pub target_r: &'a [f64],
+    /// Model left channel.
+    pub model_l: &'a [f64],
+    /// Model right channel (pass `model_l` for mono).
+    pub model_r: &'a [f64],
+    /// Repeatability profile calibrated from `R = 3` probes.
+    pub profile: &'a TargetRepeatabilityProfile,
+    /// Sample rate in Hz.
+    pub sample_rate_hz: f64,
+    /// Warmup samples to skip.
+    pub warmup_samples: usize,
+    /// True when evaluating true stereo output (`1->2` / `2->2`).
+    pub is_stereo: bool,
+    /// True on unseen holdout evaluation (`1.5x` LTAS and holdout phase-lock ceilings).
+    pub is_holdout: bool,
+}
 
-    let valid_slice = target.len() == model.len()
-        && warmup_samples < target.len()
-        && !target.is_empty()
-        && eff_noise.is_none_or(|ns| ns.len() >= target.len());
-    let (tgt_post, mdl_post, nse_post) = if valid_slice {
-        (
-            &target[warmup_samples..],
-            &model[warmup_samples..],
-            eff_noise.and_then(|ns| ns.get(warmup_samples..target.len())),
-        )
-    } else {
-        (&[][..], &[][..], None)
-    };
+/// Evaluates all 8 perceptual domains via [`UattEvaluator`] for a single tier using `profile`.
+pub fn certify_uatt_universal(
+    spec: UniversalUattEvalSpec<'_>,
+) -> Result<UattTierSummary, TrainError> {
+    let n = spec
+        .dry
+        .len()
+        .min(spec.target_l.len())
+        .min(spec.target_r.len())
+        .min(spec.model_l.len())
+        .min(spec.model_r.len());
+    if n <= spec.warmup_samples + 8 {
+        return Err(TrainError::InvalidDimensions {
+            context: "certify_uatt_universal",
+            expected: spec.warmup_samples + 9,
+            actual: n,
+        });
+    }
+    let w = spec.warmup_samples;
+    let eval = UattEvaluator::new(
+        &spec.dry[w..n],
+        &spec.target_l[w..n],
+        &spec.target_r[w..n],
+        spec.sample_rate_hz,
+        spec.profile.effective_noise_sq(),
+        spec.is_stereo,
+    )?;
+    let raw = eval.evaluate(
+        spec.tier,
+        &spec.model_l[w..n],
+        &spec.model_r[w..n],
+        spec.is_holdout,
+    )?;
+    if !spec.profile.is_incoherent() {
+        return Ok(raw);
+    }
+    let domains = apply_repeatability_profile_to_domains(raw.domains, spec.profile);
+    Ok(UattTierSummary::from_domains(
+        spec.tier,
+        domains,
+        spec.profile.phase_coherence,
+        spec.profile.env_repeat_db,
+        spec.is_stereo,
+        spec.is_holdout,
+    ))
+}
 
-    let ltas_rep = match (valid_slice, ctx.ltas_cache) {
-        (true, Some(lc)) => lc.eval_model(mdl_post),
-        _ => evaluate_ltas_33band_report(tgt_post, mdl_post, nse_post, sample_rate_hz, true),
-    };
-    let (seg_esr_db, seg_active_count, seg_valid) = compute_multirate_seg_esr_with_gaps_db(
-        &[MultiRateSegEsrSlice {
-            sample_rate_hz,
-            target: tgt_post,
-            model: mdl_post,
-            noise: nse_post,
-        }],
-        profile.env_inc_ratio,
-        eff_gaps,
-        warmup_samples,
-    );
+/// Parameters for [`certify_uatt_all_tiers_universal`].
+#[derive(Clone, Copy, Debug)]
+pub struct UniversalAllTiersUattSpec<'a> {
+    /// Dry input guide (`L` or mid).
+    pub dry: &'a [f64],
+    /// Target left channel.
+    pub target_l: &'a [f64],
+    /// Target right channel (pass `target_l` for mono).
+    pub target_r: &'a [f64],
+    /// Stereo model renders `[Lite, Full, Pro, Ultra]`.
+    pub models_lr: &'a [(&'a [f64], &'a [f64]); 4],
+    /// Repeatability profile calibrated from `R = 3` probes.
+    pub profile: &'a TargetRepeatabilityProfile,
+    /// Sample rate in Hz.
+    pub sample_rate_hz: f64,
+    /// Warmup samples to skip.
+    pub warmup_samples: usize,
+    /// True when evaluating true stereo output (`1->2` / `2->2`).
+    pub is_stereo: bool,
+    /// True on unseen holdout evaluation.
+    pub is_holdout: bool,
+}
 
-    let (mr_iir, prescreen_rejected) = if let Some(p) = ctx.prev_ch {
-        let valid_db = |x: f64| !x.is_nan() && x < f64::INFINITY;
-        let ok = valid_db(besr_rep.besr_db)
-            && besr_rep.band_esr_db.iter().copied().all(valid_db)
-            && valid_db(seg_esr_db)
-            && ltas_rep.max_adj_deviation_db.is_finite()
-            && ltas_rep.max_adj_deviation_db >= 0.0
-            && besr_rep.besr_db <= p.raw_besr_db
-            && (0..3).all(|b| besr_rep.band_esr_db[b] <= p.band_esr_db[b])
-            && ltas_rep.max_adj_deviation_db <= p.ltas_max_db
-            && seg_esr_db <= p.seg_esr_db
-            && ltas_rep.excluded_bands == p.ltas_excluded_bands;
-        if !ok {
-            (p.mr_iir + 1.0, true)
-        } else {
-            let mr = if eff_gaps.is_none()
-                && let Some(mc) = ctx.mr_cache
-            {
-                mc.eval_model(model)
-            } else {
-                compute_mr_iir_loss_with_gaps(
-                    target,
-                    model,
-                    eff_noise,
-                    sample_rate_hz,
-                    warmup_samples,
-                    eff_gaps,
-                )
-            };
-            (mr, false)
-        }
-    } else {
-        let mr = if eff_gaps.is_none()
-            && let Some(mc) = ctx.mr_cache
-        {
-            mc.eval_model(model)
-        } else {
-            compute_mr_iir_loss_with_gaps(
-                target,
-                model,
-                eff_noise,
-                sample_rate_hz,
-                warmup_samples,
-                eff_gaps,
+/// Evaluates all 4 tiers (`[Lite, Full, Pro, Ultra]`) reusing a single [`UattEvaluator`] and
+/// [`UattEvalWorkspace`] across all tiers (eliminating redundant FFT/filterbank construction).
+pub fn certify_uatt_all_tiers_universal(
+    spec: UniversalAllTiersUattSpec<'_>,
+) -> Result<[UattTierSummary; 4], TrainError> {
+    let mut n = spec
+        .dry
+        .len()
+        .min(spec.target_l.len())
+        .min(spec.target_r.len());
+    for &(ml, mr) in spec.models_lr {
+        n = n.min(ml.len()).min(mr.len());
+    }
+    if n <= spec.warmup_samples + 8 {
+        return Err(TrainError::InvalidDimensions {
+            context: "certify_uatt_all_tiers_universal",
+            expected: spec.warmup_samples + 9,
+            actual: n,
+        });
+    }
+    let w = spec.warmup_samples;
+    let eval = UattEvaluator::new(
+        &spec.dry[w..n],
+        &spec.target_l[w..n],
+        &spec.target_r[w..n],
+        spec.sample_rate_hz,
+        spec.profile.effective_noise_sq(),
+        spec.is_stereo,
+    )?;
+    let mut ws = eval.new_workspace();
+    let tiers = [Tier::Lite, Tier::Full, Tier::Pro, Tier::Ultra];
+    let mut out = Vec::with_capacity(4);
+    for (idx, &tier) in tiers.iter().enumerate() {
+        let (ml, mr) = spec.models_lr[idx];
+        let raw =
+            eval.evaluate_with_workspace(tier, &ml[w..n], &mr[w..n], spec.is_holdout, &mut ws)?;
+        let summary = if spec.profile.is_incoherent() {
+            let domains = apply_repeatability_profile_to_domains(raw.domains, spec.profile);
+            UattTierSummary::from_domains(
+                tier,
+                domains,
+                spec.profile.phase_coherence,
+                spec.profile.env_repeat_db,
+                spec.is_stereo,
+                spec.is_holdout,
             )
+        } else {
+            raw
         };
-        (mr, false)
-    };
-
-    let companion_valid = !prescreen_rejected
-        && mr_iir.is_finite()
-        && mr_iir >= 0.0
-        && ltas_rep.available
-        && !ltas_rep.excluded_band_guard_failed
-        && seg_valid
-        && seg_active_count > 0
-        && !seg_esr_db.is_nan()
-        && seg_esr_db < f64::INFINITY;
-
-    let passes_target =
-        companion_valid && ltas_rep.max_adj_deviation_db <= th.max_ltas_db && besr_qual.passes;
-    let passes_hard_ceiling = companion_valid
-        && ltas_rep.max_adj_deviation_db <= th.max_ltas_db * 1.5
-        && unseen_qual.passes;
-
-    let summary = PerceptualCertificationSummary {
-        family: ArchetypeFamily::CleanPedalPreamp,
-        tier,
-        raw_besr_db: besr_rep.besr_db,
-        besr_db: besr_qual.qualified_besr_db,
-        band_esr_db: besr_rep.band_esr_db,
-        qualified_band_mask: besr_qual.qualified_band_mask,
-        mr_iir,
-        ltas_max_db: ltas_rep.max_adj_deviation_db,
-        ltas_unadjusted_max_db: ltas_rep.max_unadjusted_deviation_db,
-        ltas_excluded_bands: ltas_rep.excluded_bands,
-        ltas_residual_band_power: ltas_rep.residual_band_power,
-        seg_esr_db,
-        passes_target,
-        passes_hard_ceiling,
-    };
-    (summary, unseen_qual.passes)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn eval_universal_core(
-    tier: Tier,
-    target: &[f64],
-    model: &[f64],
-    noise_opt: Option<&[f64]>,
-    profile: &TargetRepeatabilityProfile,
-    sample_rate_hz: f64,
-    warmup_samples: usize,
-    ltas_cache: Option<&mut LtasTargetCache>,
-    mr_cache: Option<&MrIirTargetCache>,
-    prev_ch: Option<&PerceptualCertificationSummary>,
-) -> PerceptualCertificationSummary {
-    eval_universal_core_inner(
-        tier,
-        (target, model, noise_opt),
-        profile,
-        sample_rate_hz,
-        warmup_samples,
-        UniversalEvalCtx {
-            ltas_cache,
-            mr_cache,
-            prev_ch,
-            dry_gap_mask: None,
-        },
-    )
-    .0
-}
-
-/// Evaluates all 4 perceptual metrics universally with zero `ArchetypeFamily` carve-outs
-/// (`r[qual.besr.noise-subtracted]`, `r[qual.eval.metric-scope]`, `r[qual.tiers.benchmark-matrix]`).
-#[must_use]
-pub fn certify_4metric_universal(
-    tier: Tier,
-    target: &[f64],
-    model: &[f64],
-    profile: &TargetRepeatabilityProfile,
-    sample_rate_hz: f64,
-    warmup_samples: usize,
-) -> PerceptualCertificationSummary {
-    eval_universal_core(
-        tier,
-        target,
-        model,
-        None,
-        profile,
-        sample_rate_hz,
-        warmup_samples,
-        None,
-        None,
-        None,
-    )
-}
-
-/// Evaluates all 4 perceptual metrics universally across a multi-regime waveform while gating
-/// noiseless post-`T60` dead-silent gaps detected strictly from `(dry, target)` (`profile.noise_rms == 0`).
-#[must_use]
-pub fn certify_4metric_universal_with_dry_gaps(
-    tier: Tier,
-    dry: &[f64],
-    target: &[f64],
-    model: &[f64],
-    profile: &TargetRepeatabilityProfile,
-    sample_rate_hz: f64,
-    warmup_samples: usize,
-) -> PerceptualCertificationSummary {
-    let gap_mask = if profile.noise_rms.is_finite() && profile.noise_rms > 0.0 {
-        DrySilentGapMask::default()
-    } else {
-        DrySilentGapMask::detect(dry, target, warmup_samples, sample_rate_hz)
-    };
-    let mask_opt = (!gap_mask.is_empty()).then_some(&gap_mask);
-    eval_universal_core_inner(
-        tier,
-        (target, model, None),
-        profile,
-        sample_rate_hz,
-        warmup_samples,
-        UniversalEvalCtx {
-            ltas_cache: None,
-            mr_cache: None,
-            prev_ch: None,
-            dry_gap_mask: mask_opt,
-        },
-    )
-    .0
-}
-
-fn eval_holdout_from_summary(
-    tier: Tier,
-    summary: &PerceptualCertificationSummary,
-    target: &[f64],
-    model: &[f64],
-    profile: &TargetRepeatabilityProfile,
-    sample_rate_hz: f64,
-    warmup_samples: usize,
-) -> (f64, bool) {
-    let valid_core = !summary.mr_iir.is_nan()
-        && summary.mr_iir >= 0.0
-        && summary.mr_iir < f64::INFINITY
-        && !summary.seg_esr_db.is_nan()
-        && summary.seg_esr_db < f64::INFINITY
-        && !summary.raw_besr_db.is_nan()
-        && summary.raw_besr_db < f64::INFINITY;
-    if !valid_core {
-        return (summary.besr_db, false);
+        out.push(summary);
     }
-
-    let has_incoherent_band = summary.qualified_band_mask.iter().any(|&q| q)
-        || profile.band_inc_ratio.iter().any(|&r| r > 0.0);
-    if !has_incoherent_band {
-        let th = TierQualityThresholds::for_tier(tier);
-        let pass = !summary.besr_db.is_nan() && summary.besr_db <= th.unseen_control_besr_db;
-        return (summary.besr_db, pass);
-    }
-    if summary.passes_hard_ceiling {
-        return (summary.besr_db, true);
-    }
-    let env_ok = summary.mr_iir <= 1.20 && summary.seg_esr_db <= 6.0;
-    let bal_ok = env_ok
-        && bezout_3band_balance_within_db(target, model, sample_rate_hz, warmup_samples, 1.75);
-    (summary.besr_db, bal_ok)
-}
-
-/// Evaluates unseen holdout certification universally using `profile` (`(reported_besr_db, pass)`).
-/// Sparse multi-tone holdout stems omit full-band `33`-band `LTAS`; when any band qualifies via
-/// repeatability flooring, also verifies `MR-IIR <= 1.0`, `SegESR <= 3.0 dB`, and `<= 1.75 dB`
-/// 3-band spectral balance (`r[qual.eval.metric-scope]`).
-#[must_use]
-pub fn certify_holdout_universal(
-    tier: Tier,
-    target: &[f64],
-    model: &[f64],
-    profile: &TargetRepeatabilityProfile,
-    sample_rate_hz: f64,
-    warmup_samples: usize,
-) -> (f64, bool) {
-    let summary = eval_universal_core(
-        tier,
-        target,
-        model,
-        None,
-        profile,
-        sample_rate_hz,
-        warmup_samples,
-        None,
-        None,
-        None,
-    );
-    eval_holdout_from_summary(
-        tier,
-        &summary,
-        target,
-        model,
-        profile,
-        sample_rate_hz,
-        warmup_samples,
-    )
-}
-
-/// Variant of [`certify_holdout_universal`] that gates noiseless post-`T60` dry-silent gaps detected
-/// strictly from `(dry, target)` while still enforcing the `-60 dB` residual guard across every gap.
-#[must_use]
-pub fn certify_holdout_universal_with_dry_gaps(
-    tier: Tier,
-    dry: &[f64],
-    target: &[f64],
-    model: &[f64],
-    profile: &TargetRepeatabilityProfile,
-    sample_rate_hz: f64,
-    warmup_samples: usize,
-) -> (f64, bool) {
-    let summary = certify_4metric_universal_with_dry_gaps(
-        tier,
-        dry,
-        target,
-        model,
-        profile,
-        sample_rate_hz,
-        warmup_samples,
-    );
-    eval_holdout_from_summary(
-        tier,
-        &summary,
-        target,
-        model,
-        profile,
-        sample_rate_hz,
-        warmup_samples,
-    )
+    out.try_into().map_err(|_| TrainError::InvalidDimensions {
+        context: "certify_uatt_all_tiers_universal",
+        expected: 4,
+        actual: 0,
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use core::f64::consts::PI;
+
     use super::*;
-    use std::f64::consts::PI;
+    use dnam_train::perceptual::check_uatt_adjacent_monotone;
 
     #[test]
-    fn test_universal_certification_deterministic_vs_incoherent_profiles() {
+    fn test_universal_uatt_all_tiers_and_incoherent_repeatability_profile() {
         let sr = 48_000.0;
-        let n = 20_000;
-        let centers = crate::metrics::canonical_ltas_33_centers_hz();
-        let amp = 0.25 / (centers.len() as f64).sqrt();
-        let mut tgt = vec![0.0_f64; n];
-        let mut mod_mdl = vec![0.0_f64; n];
-        for (k, &fc) in centers.iter().enumerate() {
-            let phase0 = 0.37 * (k as f64);
-            let delta = if fc < 350.0 {
-                0.01
-            } else if fc < 2_200.0 {
-                0.40
-            } else {
-                1.20
-            };
-            for i in 0..n {
-                let w = 2.0 * PI * fc * (i as f64) / sr + phase0;
-                tgt[i] += amp * w.sin();
-                mod_mdl[i] += amp * (w + delta).sin();
-            }
-        }
-        let good_mdl: Vec<f64> = tgt.iter().map(|&v| v * 0.9995).collect();
-        let prof_det = TargetRepeatabilityProfile::deterministic();
-        let s_det = certify_4metric_universal(Tier::Ultra, &tgt, &good_mdl, &prof_det, sr, 128);
-        assert!(s_det.passes_target && s_det.passes_hard_ceiling);
-        let (h_db, h_ok) =
-            certify_holdout_universal(Tier::Ultra, &tgt, &good_mdl, &prof_det, sr, 128);
-        assert!(h_ok && h_db < -60.0);
-
-        let fail_det = certify_4metric_universal(Tier::Ultra, &tgt, &mod_mdl, &prof_det, sr, 128);
-        assert!(!fail_det.passes_target);
-
-        let prof_inc = TargetRepeatabilityProfile {
-            band_inc_ratio: [0.02, 0.25, 1.4],
-            env_inc_ratio: [0.02, 0.05, 0.10],
-            noise_rms: 0.0,
-        };
-        let pass_inc = certify_4metric_universal(Tier::Ultra, &tgt, &mod_mdl, &prof_inc, sr, 128);
-        assert!(pass_inc.passes_target && pass_inc.passes_hard_ceiling);
-        let (_, hold_inc_ok) =
-            certify_holdout_universal(Tier::Ultra, &tgt, &mod_mdl, &prof_inc, sr, 128);
-        assert!(hold_inc_ok);
-    }
-
-    #[test]
-    fn test_universal_caches_noise_prescreen_and_holdout_branches() {
-        let sr = 48_000.0;
-        let n = 12_000;
-        let tgt: Vec<f64> = (0..n)
-            .map(|i| 0.2 * (2.0 * PI * 400.0 * (i as f64) / sr).sin())
+        let n = 16_384;
+        let dry: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = (i as f64) / sr;
+                0.35 * ((2.0 * PI * 110.0 * t).sin() + 0.5 * (2.0 * PI * 880.0 * t).sin())
+            })
             .collect();
-        let good: Vec<f64> = tgt.iter().map(|&v| v * 0.999).collect();
-        let prof_noisy = TargetRepeatabilityProfile::deterministic().with_noise_rms(1.0e-5);
+        let tgt: Vec<f64> = dry.iter().map(|&v| (1.5 * v).tanh() * 0.75).collect();
+        let scales = [0.95_f64, 0.98, 0.995, 0.999];
+        let models: Vec<Vec<f64>> = scales
+            .iter()
+            .map(|&s| tgt.iter().map(|&v| v * s).collect())
+            .collect();
+        let pairs: [(&[f64], &[f64]); 4] = [
+            (&models[0], &models[0]),
+            (&models[1], &models[1]),
+            (&models[2], &models[2]),
+            (&models[3], &models[3]),
+        ];
+        let det = TargetRepeatabilityProfile::deterministic();
+        let summaries = certify_uatt_all_tiers_universal(UniversalAllTiersUattSpec {
+            dry: &dry,
+            target_l: &tgt,
+            target_r: &tgt,
+            models_lr: &pairs,
+            profile: &det,
+            sample_rate_hz: sr,
+            warmup_samples: 128,
+            is_stereo: false,
+            is_holdout: false,
+        })
+        .unwrap();
+        assert!(check_uatt_adjacent_monotone(&summaries));
+        assert!(summaries[3].meets_reference_profile);
 
-        let mut ltas_cache = LtasTargetCache::new(&tgt[128..], sr, 20_000.0).unwrap();
-        let mr_cache = MrIirTargetCache::new(&tgt, sr, 128).unwrap();
-        let base_s = certify_4metric_universal(Tier::Pro, &tgt, &good, &prof_noisy, sr, 128);
-        let cached_s = eval_universal_core(
-            Tier::Pro,
-            &tgt,
-            &good,
-            None,
-            &prof_noisy,
-            sr,
-            128,
-            Some(&mut ltas_cache),
-            Some(&mr_cache),
-            Some(&base_s),
+        // Phase-shifted incoherent target relaxes PhaseLock when profile.phase_coherence <= 0.15.
+        let shifted: Vec<f64> = tgt.iter().map(|&v| -v).collect();
+        let mut inc_prof = TargetRepeatabilityProfile::deterministic();
+        inc_prof.phase_coherence = 0.05;
+        inc_prof.reg_coherent = [false; 3];
+        let s_inc = certify_uatt_universal(UniversalUattEvalSpec {
+            tier: Tier::Ultra,
+            dry: &dry,
+            target_l: &tgt,
+            target_r: &tgt,
+            model_l: &shifted,
+            model_r: &shifted,
+            profile: &inc_prof,
+            sample_rate_hz: sr,
+            warmup_samples: 128,
+            is_stereo: false,
+            is_holdout: false,
+        })
+        .unwrap();
+        assert_eq!(s_inc.domains.phase_lock_db, -120.0);
+        assert_eq!(s_inc.phase_coherence, 0.05);
+
+        // Error guards on short buffers for both single-tier and all-tier evaluators.
+        assert!(
+            certify_uatt_universal(UniversalUattEvalSpec {
+                tier: Tier::Lite,
+                dry: &dry[..100],
+                target_l: &tgt[..100],
+                target_r: &tgt[..100],
+                model_l: &tgt[..100],
+                model_r: &tgt[..100],
+                profile: &det,
+                sample_rate_hz: sr,
+                warmup_samples: 128,
+                is_stereo: false,
+                is_holdout: false,
+            })
+            .is_err()
         );
-        assert!(cached_s.mr_iir.is_finite());
-
-        // Prescreen rejection when `prev_ch` strictly outperforms candidate (`raw_besr_db` worse).
-        let mut strict_prev = base_s.clone();
-        strict_prev.raw_besr_db = -120.0;
-        let mut ltas_cache2 = LtasTargetCache::new(&tgt[128..], sr, 20_000.0).unwrap();
-        let rej_s = eval_universal_core(
-            Tier::Pro,
-            &tgt,
-            &good,
-            None,
-            &prof_noisy,
-            sr,
-            128,
-            Some(&mut ltas_cache2),
-            Some(&mr_cache),
-            Some(&strict_prev),
+        assert!(
+            certify_uatt_all_tiers_universal(UniversalAllTiersUattSpec {
+                dry: &dry[..100],
+                target_l: &tgt[..100],
+                target_r: &tgt[..100],
+                models_lr: &pairs,
+                profile: &det,
+                sample_rate_hz: sr,
+                warmup_samples: 128,
+                is_stereo: false,
+                is_holdout: false,
+            })
+            .is_err()
         );
-        assert!(!rej_s.passes_target && rej_s.mr_iir == strict_prev.mr_iir + 1.0);
 
-        // Invalid `band_inc_ratio` and mismatched slice fail cleanly.
-        let mut bad_prof = TargetRepeatabilityProfile::deterministic();
-        bad_prof.band_inc_ratio = [f64::NAN; 3];
-        let bad_s = certify_4metric_universal(Tier::Lite, &tgt, &good, &bad_prof, sr, 128);
-        assert!(!bad_s.passes_target);
+        // Coherent single-tier early return & all-tiers incoherent partial-region masking.
+        let s_coh = certify_uatt_universal(UniversalUattEvalSpec {
+            tier: Tier::Ultra,
+            dry: &dry,
+            target_l: &tgt,
+            target_r: &tgt,
+            model_l: &models[3],
+            model_r: &models[3],
+            profile: &det,
+            sample_rate_hz: sr,
+            warmup_samples: 128,
+            is_stereo: false,
+            is_holdout: false,
+        })
+        .unwrap();
+        assert!(s_coh.meets_reference_profile);
 
-        let (_, hold_invalid) =
-            certify_holdout_universal(Tier::Lite, &tgt, &good[..n - 10], &prof_noisy, sr, 128);
-        assert!(!hold_invalid);
-
-        // Incoherent holdout where `passes_hard_ceiling` fails exercises `env_ok && balance_within_db`.
-        let scaled_bad: Vec<f64> = tgt.iter().map(|&v| v * 0.5).collect();
-        let prof_inc_hold = TargetRepeatabilityProfile {
-            band_inc_ratio: [0.05, 0.05, 0.05],
-            env_inc_ratio: [0.0, 0.0, 0.0],
-            noise_rms: 0.0,
-        };
-        let (_, hold_fail_bal) =
-            certify_holdout_universal(Tier::Ultra, &tgt, &scaled_bad, &prof_inc_hold, sr, 128);
-        assert!(!hold_fail_bal);
-    }
-
-    #[test]
-    fn test_universal_dry_silent_gap_certification_and_guards() {
-        let sr = 48_000.0;
-        let n = 20_000;
-        let warmup = 128;
-        let centers = crate::metrics::canonical_ltas_33_centers_hz();
-        let amp = 0.25 / (centers.len() as f64).sqrt();
-        let mut dry = vec![0.0_f64; n];
-        let mut tgt = vec![0.0_f64; n];
-        for i in 0..n {
-            if !(3_200..15_200).contains(&i) {
-                let mut s = 0.0;
-                for (k, &fc) in centers.iter().enumerate() {
-                    s += amp * (2.0 * PI * fc * (i as f64) / sr + 0.29 * (k as f64)).sin();
-                }
-                dry[i] = s;
-                tgt[i] = 0.85 * s;
-            }
-        }
-        let mut mdl_dc_tail = tgt.clone();
-        for (i, slot) in mdl_dc_tail.iter_mut().enumerate().take(15_200).skip(3_200) {
-            *slot = 2.0e-6 * (-((i - 3_200) as f64) / 2_400.0).exp();
-        }
-        let prof_det = TargetRepeatabilityProfile::deterministic();
-        let raw_fail =
-            certify_4metric_universal(Tier::Ultra, &tgt, &mdl_dc_tail, &prof_det, sr, warmup);
-        assert!(!raw_fail.passes_target && raw_fail.seg_esr_db.is_infinite());
-
-        let gap_ok = certify_4metric_universal_with_dry_gaps(
-            Tier::Ultra,
-            &dry,
-            &tgt,
-            &mdl_dc_tail,
-            &prof_det,
-            sr,
-            warmup,
-        );
-        assert!(gap_ok.passes_target && gap_ok.seg_esr_db.is_finite() && gap_ok.mr_iir < 0.05);
-
-        let mut mdl_ring = tgt.clone();
-        for (i, slot) in mdl_ring.iter_mut().enumerate().take(15_000).skip(3_400) {
-            *slot = 1.0e-2 * (2.0 * PI * 750.0 * (i as f64) / sr).sin();
-        }
-        let ring_fail = certify_4metric_universal_with_dry_gaps(
-            Tier::Ultra,
-            &dry,
-            &tgt,
-            &mdl_ring,
-            &prof_det,
-            sr,
-            warmup,
-        );
-        assert!(!ring_fail.passes_target && ring_fail.seg_esr_db.is_infinite());
-        assert!(ring_fail.mr_iir.is_infinite());
-
-        let muted = vec![0.0_f64; n];
-        let muted_fail = certify_4metric_universal_with_dry_gaps(
-            Tier::Ultra,
-            &dry,
-            &muted,
-            &mdl_dc_tail,
-            &prof_det,
-            sr,
-            warmup,
-        );
-        assert!(!muted_fail.passes_target && muted_fail.seg_esr_db.is_infinite());
-
-        let prof_noisy = TargetRepeatabilityProfile::deterministic().with_noise_rms(2.0e-4);
-        let noisy_ok = certify_4metric_universal_with_dry_gaps(
-            Tier::Ultra,
-            &dry,
-            &tgt,
-            &mdl_dc_tail,
-            &prof_noisy,
-            sr,
-            warmup,
-        );
-        assert!(noisy_ok.passes_target && noisy_ok.mr_iir.is_finite());
-
-        let (hold_gap_db, hold_gap_ok) = certify_holdout_universal_with_dry_gaps(
-            Tier::Ultra,
-            &dry,
-            &tgt,
-            &mdl_dc_tail,
-            &prof_det,
-            sr,
-            warmup,
-        );
-        assert!(hold_gap_ok && hold_gap_db < -34.0);
-        let (_, hold_ring_ok) = certify_holdout_universal_with_dry_gaps(
-            Tier::Ultra,
-            &dry,
-            &tgt,
-            &mdl_ring,
-            &prof_det,
-            sr,
-            warmup,
-        );
-        assert!(!hold_ring_ok);
+        let mut part_inc = TargetRepeatabilityProfile::deterministic();
+        part_inc.phase_coherence = 0.50;
+        part_inc.reg_coherent = [true, false, true];
+        part_inc.env_repeat_db = 0.25;
+        let all_inc = certify_uatt_all_tiers_universal(UniversalAllTiersUattSpec {
+            dry: &dry,
+            target_l: &tgt,
+            target_r: &tgt,
+            models_lr: &pairs,
+            profile: &part_inc,
+            sample_rate_hz: sr,
+            warmup_samples: 128,
+            is_stereo: true,
+            is_holdout: true,
+        })
+        .unwrap();
+        assert_eq!(all_inc[0].domains.macro_phase_lock_db[1], -120.0);
+        assert!(all_inc[3].domains.phase_lock_db > -120.0);
     }
 }

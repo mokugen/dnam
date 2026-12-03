@@ -448,9 +448,19 @@ pub fn parse_proj_manifest_range(range_bytes: &[u8]) -> Result<ParsedProjManifes
     let raw_val = parse_strict_json_object_bytes(manifest_bytes)?;
     let canonical_jcs = serialize_jcs_value(&raw_val, false)?;
     if manifest_bytes != canonical_jcs.as_bytes() {
-        return Err(DnamError::InvalidJsonHeader(
-            "noncanonical RFC 8785 JCS manifest in .dnam-proj".to_string(),
-        ));
+        let diff_pos = manifest_bytes
+            .iter()
+            .zip(canonical_jcs.as_bytes())
+            .position(|(a, b)| a != b)
+            .unwrap_or_else(|| manifest_bytes.len().min(canonical_jcs.len()));
+        let lo = diff_pos.saturating_sub(40);
+        let hi_m = (diff_pos + 60).min(manifest_bytes.len());
+        let hi_c = (diff_pos + 60).min(canonical_jcs.len());
+        return Err(DnamError::InvalidJsonHeader(format!(
+            "noncanonical RFC 8785 JCS manifest in .dnam-proj at byte {diff_pos}: wire='{}' vs canonical='{}'",
+            String::from_utf8_lossy(&manifest_bytes[lo..hi_m]),
+            String::from_utf8_lossy(&canonical_jcs.as_bytes()[lo..hi_c]),
+        )));
     }
     let manifest: DnamProjManifest = serde_json::from_slice(manifest_bytes)
         .map_err(|e| DnamError::SchemaValidationError(e.to_string()))?;

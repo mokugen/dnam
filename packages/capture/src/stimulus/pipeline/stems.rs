@@ -154,3 +154,98 @@ pub(super) fn run_single_closed_loop_stem(
     let tilt = spectral_tilt_from_stmc_4096(&spec.spectral_summary_4096);
     Ok((inpc, spec, warnings, tilt, lag, pol))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::targets::StimulusFrame;
+
+    struct PassThroughTarget;
+    impl DistillationTarget for PassThroughTarget {
+        fn reset_state(&mut self) {}
+        fn render_stem(&mut self, stim: &StemStimulus) -> Result<StemResponse, DnamError> {
+            Ok(StemResponse {
+                stem_id: stim.stem_id.clone(),
+                sample_rate_hz: stim.sample_rate_hz,
+                out_1: stim.in_1.iter().map(|&v| 0.6 * v).collect(),
+                out_2: stim
+                    .in_2
+                    .as_ref()
+                    .map(|r| r.iter().map(|&v| 0.5 * v).collect()),
+                out_3: None,
+                out_4: None,
+                internal_nodes: BTreeMap::new(),
+            })
+        }
+        fn render_frame(&mut self, frame: &StimulusFrame) -> Result<StemResponse, DnamError> {
+            Ok(StemResponse {
+                stem_id: format!("f_{}", frame.frame_index),
+                sample_rate_hz: frame.sample_rate_hz,
+                out_1: frame.in_1.iter().map(|&v| 0.6 * v).collect(),
+                out_2: frame
+                    .in_2
+                    .as_ref()
+                    .map(|r| r.iter().map(|&v| 0.5 * v).collect()),
+                out_3: None,
+                out_4: None,
+                internal_nodes: BTreeMap::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn test_pipeline_stems_spectral_tilt_endpoint_probe_and_closed_loop() {
+        let mut bad_bytes = [0_u8; 4_096];
+        for (i, chunk) in bad_bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let v = if i == 10 { 2.0_f32 } else { 0.0_f32 };
+            *chunk = v.to_le_bytes();
+        }
+        assert!(spectral_tilt_from_stmc_4096(&bad_bytes) > 0.0);
+
+        let mut tgt = PassThroughTarget;
+        let dry: Vec<f32> = (0..1_024)
+            .map(|i| 0.2 * ((i as f32) * 0.07).sin())
+            .collect();
+        let (out_l, out_r) = render_endpoint_probe_48k(
+            &mut tgt,
+            &dry,
+            44_100,
+            TopologyProbeMode::TrueStereo2To2,
+            &[0.5],
+        )
+        .unwrap();
+        assert_eq!(out_l.len(), dry.len());
+        assert_eq!(out_r.as_ref().map(Vec::len), Some(dry.len()));
+
+        let (_, out_4cm_r) = render_endpoint_probe_48k(
+            &mut tgt,
+            &dry,
+            48_000,
+            TopologyProbeMode::FourCableMethod4Cm,
+            &[],
+        )
+        .unwrap();
+        assert!(out_4cm_r.is_none());
+
+        let cfg = StimulusConfig {
+            stem_id: "star_center".to_string(),
+            sample_rate_hz: 48_000,
+            topology_mode: TopologyProbeMode::TrueStereo2To2,
+            max_frames: 6,
+            max_tail_frames: 1,
+            ..StimulusConfig::default()
+        };
+        let (inpc, spec, _warns, tilt, _lag, pol) = run_single_closed_loop_stem(
+            &mut tgt,
+            cfg,
+            true,
+            BTreeMap::new(),
+            None,
+            Some((&dry, &out_l, out_r.as_deref(), &[8, 24])),
+        )
+        .unwrap();
+        assert!(!inpc.is_empty());
+        assert!(spec.extracted_physics.is_some());
+        assert!(tilt.is_finite() && !pol);
+    }
+}

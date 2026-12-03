@@ -22,9 +22,7 @@ use zerocopy::byteorder::little_endian::F64;
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::align::{estimate_multiregime_alignment, realign_fractional_kaiser64};
-use crate::metrics::{
-    evaluate_besr_from_band_energies, evaluate_ltas_33band_report, try_split_bezout_3band_energies,
-};
+use crate::metrics::UattCertTargetCache;
 use crate::proj::bundle::{
     DnamProjView, ProjChunkInput, build_dnam_proj_container_with_dnam_bin, compact_to_capsules,
     export_runtime_dnam, verify_dnam_bin_zero_dc,
@@ -553,78 +551,46 @@ pub fn run_live_null_test_and_autopatch(
     } else {
         0
     };
-    let eval_oos_besr = |ml: &[f32], mr: &[f32]| -> Option<f64> {
-        let tl64: Vec<f64> = (0..n_frames)
-            .map(|i| f64::from(y_hw_l.get(i).copied().unwrap_or(0.0)))
-            .collect();
-        let ml64: Vec<f64> = ml.iter().map(|&v| f64::from(v)).collect();
-        let (sl, el, nl) = try_split_bezout_3band_energies(&tl64, &ml64, None, 48_000.0, warmup)?;
-        let rl = evaluate_besr_from_band_energies(sl, el, nl);
-        let dl = rl.valid.then_some(rl.besr_db);
-        if !eval_stereo {
-            return dl;
-        }
-        let tr64: Vec<f64> = (0..n_frames)
-            .map(|i| {
-                f64::from(
-                    y_hw_r
-                        .as_ref()
-                        .and_then(|r| r.get(i).copied())
-                        .unwrap_or_else(|| y_hw_l.get(i).copied().unwrap_or(0.0)),
-                )
-            })
-            .collect();
-        let mr64: Vec<f64> = mr.iter().map(|&v| f64::from(v)).collect();
-        let (sr, er, nr) = try_split_bezout_3band_energies(&tr64, &mr64, None, 48_000.0, warmup)?;
-        let rr = evaluate_besr_from_band_energies(sr, er, nr);
-        match (dl, rr.valid.then_some(rr.besr_db)) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        }
-    };
-    let oos_besr_pre = eval_oos_besr(&m_init_l, &m_init_r);
-    let oos_besr_post = eval_oos_besr(&m_post_l, &m_post_r);
-    let oos_besr_ok = match (oos_besr_pre, oos_besr_post) {
-        (Some(pre_b), Some(post_b)) => post_b <= pre_b + 0.02,
-        _ => true,
-    };
-    let eval_oos_ltas = |ml: &[f32], mr: &[f32]| -> Option<f64> {
-        if n_frames <= warmup + 16 {
-            return None;
-        }
+    let (oos_besr_ok, oos_ltas_ok) = if n_frames > warmup + 16 {
         let tl64: Vec<f64> = (warmup..n_frames)
             .map(|i| f64::from(y_hw_l.get(i).copied().unwrap_or(0.0)))
             .collect();
-        let ml64: Vec<f64> = ml[warmup..n_frames].iter().map(|&v| f64::from(v)).collect();
-        let rl = evaluate_ltas_33band_report(&tl64, &ml64, None, 48_000.0, true);
-        let dl = rl.available.then_some(rl.max_adj_deviation_db);
-        if !eval_stereo {
-            return dl;
+        let tr64: Vec<f64> = if eval_stereo {
+            (warmup..n_frames)
+                .map(|i| {
+                    f64::from(
+                        y_hw_r
+                            .as_ref()
+                            .and_then(|r| r.get(i).copied())
+                            .unwrap_or_else(|| y_hw_l.get(i).copied().unwrap_or(0.0)),
+                    )
+                })
+                .collect()
+        } else {
+            tl64.clone()
+        };
+        let mut cache_opt = UattCertTargetCache::new(&tl64, &tl64, &tr64, 48_000.0, 0.0).ok();
+        let mut eval_pair = |ml: &[f32], mr: &[f32]| -> Option<(f64, f64)> {
+            let c = cache_opt.as_mut()?;
+            let ml64: Vec<f64> = ml[warmup..n_frames].iter().map(|&v| f64::from(v)).collect();
+            let mr64: Vec<f64> = if eval_stereo {
+                mr[warmup..n_frames].iter().map(|&v| f64::from(v)).collect()
+            } else {
+                ml64.clone()
+            };
+            let fast = c.eval_fast_cert_cached(&ml64, &mr64).ok()?;
+            Some((fast.phase_lock_db, fast.tone_ltas_db))
+        };
+        let pre = eval_pair(&m_init_l, &m_init_r);
+        let post = eval_pair(&m_post_l, &m_post_r);
+        match (pre, post) {
+            (Some((pre_b, pre_l)), Some((post_b, post_l))) => {
+                (post_b <= pre_b + 0.02, post_l <= pre_l + 0.03)
+            }
+            _ => (true, true),
         }
-        let tr64: Vec<f64> = (warmup..n_frames)
-            .map(|i| {
-                f64::from(
-                    y_hw_r
-                        .as_ref()
-                        .and_then(|r| r.get(i).copied())
-                        .unwrap_or_else(|| y_hw_l.get(i).copied().unwrap_or(0.0)),
-                )
-            })
-            .collect();
-        let mr64: Vec<f64> = mr[warmup..n_frames].iter().map(|&v| f64::from(v)).collect();
-        let rr = evaluate_ltas_33band_report(&tr64, &mr64, None, 48_000.0, true);
-        match (dl, rr.available.then_some(rr.max_adj_deviation_db)) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        }
-    };
-    let oos_ltas_pre = eval_oos_ltas(&m_init_l, &m_init_r);
-    let oos_ltas_post = eval_oos_ltas(&m_post_l, &m_post_r);
-    let oos_ltas_ok = match (oos_ltas_pre, oos_ltas_post) {
-        (Some(pre_l), Some(post_l)) => post_l <= pre_l + 0.03,
-        _ => true,
+    } else {
+        (true, true)
     };
     let coreset_lufs_ok = post_coreset_lufs
         .is_none_or(|lufs| lufs[3] <= -100.0 || (0..3).all(|t| (lufs[t] - lufs[3]).abs() <= 0.05));
@@ -743,5 +709,123 @@ mod tests {
         let (_, _, rep_patch) =
             run_live_null_test_and_autopatch(&proj, &mut tgt_stereo, -120.0).unwrap();
         assert!(rep_patch.reload_in_place_verified && rep_patch.pre_patch_null_esr_db.is_finite());
+    }
+
+    #[test]
+    fn test_live_null_test_with_inpc_stmc_stat_lufs_calibration_and_apply() {
+        use crate::CORESET_FP32_FRAMES_PER_STEM;
+        use crate::proj::directory::{
+            StmcTrajectoryWindow, build_proj_inpc_capsule, build_proj_stmc_capsule,
+        };
+        use crate::proj::schema::{SolverTelemetrySummary, StemProvenance, StemRegistryEntry};
+        use crate::proj::vault::initialize_backbone_dnam_bin_if_needed;
+        use crate::proj::{STMC_FLAG_ENABLED, STMC_FLAG_STAR_CENTER};
+        use zerocopy::byteorder::little_endian::F32 as Zf32;
+
+        struct ScaledLinearTarget(f32);
+        impl DistillationTarget for ScaledLinearTarget {
+            fn reset_state(&mut self) {}
+            fn render_stem(&mut self, stimulus: &StemStimulus) -> Result<StemResponse, DnamError> {
+                let out_1: Vec<f32> = stimulus.in_1.iter().map(|&x| self.0 * x).collect();
+                Ok(StemResponse {
+                    stem_id: stimulus.stem_id.clone(),
+                    sample_rate_hz: stimulus.sample_rate_hz,
+                    out_1,
+                    out_2: None,
+                    out_3: None,
+                    out_4: None,
+                    internal_nodes: BTreeMap::new(),
+                })
+            }
+        }
+
+        let dnam_bin = initialize_backbone_dnam_bin_if_needed(None).unwrap();
+        let n_core = CORESET_FP32_FRAMES_PER_STEM;
+        let seed = deterministic_seed_256(0x1122_3344);
+        let (dry_core, _) = synthesize_a5_musical_transient_coreset(&seed, n_core, 1, 48_000);
+        let wet_core: Vec<f32> = dry_core.iter().map(|&x| 0.72 * x).collect();
+        let dry_bytes: Vec<u8> = dry_core
+            .iter()
+            .map(|&v| Zf32::new(v))
+            .collect::<Vec<_>>()
+            .as_bytes()
+            .to_vec();
+        let wet_bytes: Vec<u8> = wet_core
+            .iter()
+            .map(|&v| Zf32::new(v))
+            .collect::<Vec<_>>()
+            .as_bytes()
+            .to_vec();
+        let inpc = build_proj_inpc_capsule(1, &seed, &[0u8; 320], &dry_bytes).unwrap();
+        let stmc = build_proj_stmc_capsule(
+            0,
+            STMC_FLAG_ENABLED | STMC_FLAG_STAR_CENTER,
+            1.0,
+            0.0,
+            &[0u8; 88],
+            0,
+            &[StmcTrajectoryWindow {
+                control_id: 0,
+                ctrl_kind: 0,
+                active_opt: 0,
+                u_phys: 0.0,
+                window_weight: 1.0,
+                emr_velocity: 0.0,
+            }],
+            &[0u8; 4_096],
+            &wet_bytes,
+        )
+        .unwrap();
+        let stat_bytes = vec![0u8; PROJ_STAT_BYTES_ULTRA];
+        let mut m = DnamProjManifest::default_reference();
+        m.base.io_config.output_mode = "mono".into();
+        m.rig_routing.sample_rate_device_hz = 48_000;
+        m.solver_telemetry = Some(SolverTelemetrySummary {
+            active_stem_count: 1,
+            total_solve_ms: 1.0,
+            tier_esr_db: [-20.0; 4],
+            fidelity_advisory: None,
+        });
+        m.stems_registry.push(StemRegistryEntry {
+            stem_id: "star_center".into(),
+            chunk_id: 0,
+            enabled: true,
+            is_star_center: true,
+            controls_meta: BTreeMap::new(),
+            provenance: StemProvenance {
+                input_pcm_sha256: "0".repeat(64),
+                target_pcm_sha256: "0".repeat(64),
+                num_frames: n_core as u64,
+            },
+            user_metadata: BTreeMap::new(),
+            extracted_physics: None,
+        });
+        let proj = build_dnam_proj_container_with_dnam_bin(
+            &mut m,
+            &[
+                ProjChunkInput {
+                    kind: ProjChunkKind::Inpc,
+                    chunk_id: 0,
+                    payload: inpc,
+                },
+                ProjChunkInput {
+                    kind: ProjChunkKind::Stmc,
+                    chunk_id: 0,
+                    payload: stmc,
+                },
+                ProjChunkInput {
+                    kind: ProjChunkKind::Stat,
+                    chunk_id: 0,
+                    payload: stat_bytes,
+                },
+            ],
+            &dnam_bin,
+        )
+        .unwrap();
+
+        let mut tgt = ScaledLinearTarget(0.72);
+        let (_, _, rep) = run_live_null_test_and_autopatch(&proj, &mut tgt, -120.0).unwrap();
+        assert!(rep.reload_in_place_verified);
+        assert!(rep.post_patch_null_esr_db <= rep.pre_patch_null_esr_db + 1.0);
     }
 }

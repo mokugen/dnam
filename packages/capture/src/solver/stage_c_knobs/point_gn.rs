@@ -113,7 +113,7 @@ struct AdjWindowSlices<'a> {
 fn run_pass0_broadband_scale(
     inp: &PointSolveInputs<'_>,
     vm_ultra: &mut SonaVm<'_, DefaultMathBackend>,
-    score_ctx: &WindowScoreCtx<'_>,
+    score_ctx: &mut WindowScoreCtx<'_>,
     adj: &AdjWindowSlices<'_>,
     zero_state: AdjointStageState,
 ) -> Result<AdjointStageState, DnamError> {
@@ -174,7 +174,7 @@ fn run_pass0_broadband_scale(
 fn refine_full_slots_pass1_and_pass2(
     inp: &PointSolveInputs<'_>,
     vms: &mut PointSolveVms<'_, '_>,
-    score_ctx: &WindowScoreCtx<'_>,
+    score_ctx: &mut WindowScoreCtx<'_>,
     adj: &AdjWindowSlices<'_>,
     mut cur: AdjointStageState,
 ) -> Result<[f64; STAGE_TARGET_SLOTS], DnamError> {
@@ -413,19 +413,35 @@ pub(super) fn solve_point_cp1_sample(
     let tgt_gn = pack_post_warmup(&wet_l, &wet_r, warmup, inp.mono_out);
     let target_msq = vec_mean_square(&tgt_gn);
     let broadband_full = is_broadband_dry_window(&in_l64, warmup);
-    let score_ctx = WindowScoreCtx {
+    let cert_cache = if broadband_full && wet_l.len() > warmup + 8 {
+        let tgt_r = if inp.mono_out {
+            &wet_l[warmup..n]
+        } else {
+            &wet_r[warmup..n]
+        };
+        crate::metrics::UattCertTargetCache::new(
+            &wet_l[warmup..n],
+            &wet_l[warmup..n],
+            tgt_r,
+            48_000.0,
+            0.0,
+        )
+        .ok()
+    } else {
+        None
+    };
+    let mut score_ctx = WindowScoreCtx {
         wet_l: &wet_l,
-        wet_r: &wet_r,
         tgt_gn: &tgt_gn,
         warmup,
         mono_out: inp.mono_out,
         target_msq,
-        is_broadband: broadband_full,
+        cert_cache,
     };
 
     let (su0, sr_u0) = render_vm_with_stage_targets(vms.vm_ultra, &in_l32, &in_r32, &zero_st)?;
     let y_star_u = mid_signal(&su0, &sr_u0);
-    let (mse_ultra_zero, score_ultra_zero) = eval_vm_window_score(&score_ctx, &su0, &sr_u0);
+    let (mse_ultra_zero, score_ultra_zero) = eval_vm_window_score(&mut score_ctx, &su0, &sr_u0);
 
     let (sl0, sr0) = render_vm_with_stage_targets(vms.vm_lite, &in_l32, &in_r32, &zero_st)?;
     let y_star_l = mid_signal(&sl0, &sr0);
@@ -477,7 +493,7 @@ pub(super) fn solve_point_cp1_sample(
     let cur = if inp.dispatch_base16_only {
         zero_state
     } else {
-        run_pass0_broadband_scale(&inp, vms.vm_ultra, &score_ctx, &adj_slices, zero_state)?
+        run_pass0_broadband_scale(&inp, vms.vm_ultra, &mut score_ctx, &adj_slices, zero_state)?
     };
 
     let tgt_scale = target_msq.max(1.0e-18);
@@ -488,7 +504,7 @@ pub(super) fn solve_point_cp1_sample(
     let st_final = if keep_pass0 {
         cur.st
     } else {
-        refine_full_slots_pass1_and_pass2(&inp, vms, &score_ctx, &adj_slices, cur)?
+        refine_full_slots_pass1_and_pass2(&inp, vms, &mut score_ctx, &adj_slices, cur)?
     };
 
     let (st_base, st_ultra_delta) = {

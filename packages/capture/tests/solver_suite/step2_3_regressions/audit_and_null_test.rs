@@ -280,6 +280,7 @@ impl DistillationTarget for SimpleTanhTarget {
 }
 
 #[test]
+#[ignore = "full E2E live null test autopatch capture; run via moon run capture:qualify"]
 fn test_live_null_test_autopatch_with_role_b_gauge_and_noisy_blackbox_phase_id() {
     // verify[train.pipeline.host-parity-and-export]
     let crypto = DefaultCryptoProvider::default();
@@ -435,6 +436,7 @@ fn verify_whitebox_exported_audio(label: &str, proj_bytes: &[u8]) {
 }
 
 #[test]
+#[ignore = "full E2E Faust white-box distillation; run via moon run capture:qualify"]
 fn test_tier4_whitebox_faust_runner_varpro_distillation() {
     // verify[train.pipeline.physics-probe]
     // verify[train.pipeline.fixtures-matrix]
@@ -460,6 +462,7 @@ fn test_tier4_whitebox_faust_runner_varpro_distillation() {
 }
 
 #[test]
+#[ignore = "full E2E SPICE white-box distillation; run via moon run capture:qualify"]
 fn test_tier4_whitebox_spice_runner_varpro_distillation() {
     // verify[train.pipeline.physics-probe]
     // verify[train.pipeline.fixtures-matrix]

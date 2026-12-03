@@ -14,9 +14,11 @@ use dnam_capture::proj::{
     verify_dnam_bin_zero_dc,
 };
 use dnam_capture::solver::{
-    SolverOptions, StageAConfig, StageDAuditOptions, Wide192Accum, accumulate_uplo_u_wide192,
+    SolverOptions, SolverQualityMode, StageAConfig, StageBSolveConfig, StageDAuditOptions,
+    TrainerProgressHandle, Wide192Accum, accumulate_uplo_u_wide192,
     contract_256d_gram_tiled_wide192, finalize_stage_d_and_audit, run_stage_a_physics_probe,
-    solve_stage_b_backbone, solve_stage_c_knobs, uplo_u_index, uplo_u_packed_len,
+    solve_stage_b_backbone, solve_stage_b_backbone_with_progress, solve_stage_c_knobs,
+    uplo_u_index, uplo_u_packed_len,
 };
 use dnam_capture::stimulus::{compute_stmc_psd_88_and_spectral_4096, encode_coreset_fp32};
 use dnam_engine::container::build_dnam_container_from_dnam_bin;
@@ -437,7 +439,7 @@ fn test_non_centered_star_control_and_dynamic_w_ctrl_isomorphism_and_repool() {
         &proj2,
         "star",
         make_spec("star", true, star_meta, &wet_scaled, make_win(8.0)),
-        SolverOptions::default(),
+        SolverOptions::fast_threshold_stop(),
     )
     .unwrap();
     let mut lufs = [0.0_f32; 4];
@@ -549,8 +551,24 @@ fn test_strided_bezout_gram_inner_product_consistency() {
                 vp_gn_steps: 1,
             },
         );
-        let sb =
-            solve_stage_b_backbone(&man, &mut dbin, &pulse_dry, &pulse_wet, 0, 4, false).unwrap();
+        let sb = solve_stage_b_backbone_with_progress(
+            &man,
+            &mut dbin,
+            &pulse_dry,
+            &pulse_wet,
+            0,
+            StageBSolveConfig {
+                gram_frame_stride: 4,
+                preserve_existing_backbone: false,
+                quality_mode: SolverQualityMode::ThresholdStop {
+                    target_slack_milli_db: 0,
+                    max_polish_iters: 1,
+                },
+                ..StageBSolveConfig::default()
+            },
+            &TrainerProgressHandle::default(),
+        )
+        .unwrap();
         assert_eq!(sb.stat_bytes.len(), PROJ_STAT_BYTES_ULTRA);
         assert_eq!(sb.packed_gram_256.len(), uplo_u_packed_len(256));
         let stat_words = <[F64]>::ref_from_bytes(&sb.stat_bytes).unwrap();
@@ -631,7 +649,22 @@ fn test_48k_window_lifting_selects_broadband_segment() {
             vp_gn_steps: 2,
         },
     );
-    let sb48 = solve_stage_b_backbone(&man48, &mut dbin48, &dry_lr, &wet_lr, 0, 4, false).unwrap();
+    let sb48 = solve_stage_b_backbone_with_progress(
+        &man48,
+        &mut dbin48,
+        &dry_lr,
+        &wet_lr,
+        0,
+        StageBSolveConfig {
+            quality_mode: SolverQualityMode::ThresholdStop {
+                target_slack_milli_db: 0,
+                max_polish_iters: 1,
+            },
+            ..StageBSolveConfig::default()
+        },
+        &TrainerProgressHandle::default(),
+    )
+    .unwrap();
     let sd48 = finalize_stage_d_and_audit(
         &mut man48,
         &mut dbin48,
@@ -687,7 +720,22 @@ fn assert_steep_lti_filter_besr(label: &str, dry: &[[f32; 2]], wet: &[[f32; 2]])
         "{label} high-passed target must lower Stage-0 sub crossover <= 105 Hz, got {}",
         sa.crossover_hz
     );
-    let sb = solve_stage_b_backbone(&man, &mut dbin, dry, wet, 0, 4, false).unwrap();
+    let sb = solve_stage_b_backbone_with_progress(
+        &man,
+        &mut dbin,
+        dry,
+        wet,
+        0,
+        StageBSolveConfig {
+            quality_mode: SolverQualityMode::ThresholdStop {
+                target_slack_milli_db: 0,
+                max_polish_iters: 1,
+            },
+            ..StageBSolveConfig::default()
+        },
+        &TrainerProgressHandle::default(),
+    )
+    .unwrap();
     let sd = finalize_stage_d_and_audit(
         &mut man,
         &mut dbin,
@@ -731,7 +779,22 @@ fn test_silent_muted_target_besr_safety() {
             vp_gn_steps: 1,
         },
     );
-    let sb0 = solve_stage_b_backbone(&man0, &mut dbin0, &dry, &zero_wet, 0, 4, false).unwrap();
+    let sb0 = solve_stage_b_backbone_with_progress(
+        &man0,
+        &mut dbin0,
+        &dry,
+        &zero_wet,
+        0,
+        StageBSolveConfig {
+            quality_mode: SolverQualityMode::ThresholdStop {
+                target_slack_milli_db: 0,
+                max_polish_iters: 1,
+            },
+            ..StageBSolveConfig::default()
+        },
+        &TrainerProgressHandle::default(),
+    )
+    .unwrap();
     let sd0 = finalize_stage_d_and_audit(
         &mut man0,
         &mut dbin0,

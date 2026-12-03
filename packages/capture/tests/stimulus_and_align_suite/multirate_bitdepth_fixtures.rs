@@ -3,10 +3,7 @@
 //! `Int24`, `Int32`, `Float32`), 12-chain + 14-decorator `BlackBoxModel`, canonical `48 kHz`
 //! zero-phase resampling, and live large-payload `DNWB` subprocess verification suite for `dnam-capture`.
 
-use dnam_capture::metrics::{
-    ArchetypeFamily, MultiRateSegEsrSlice, certify_4metric_with_bit_depth,
-    compute_multirate_seg_esr_db, evaluate_ltas_33band_report,
-};
+use dnam_capture::metrics::{BitDepthUattCertSpec, UattEvaluator, certify_uatt_with_bit_depth};
 use dnam_capture::whitebox::{FaustRunner, SPICE_CAUSAL_DELAY_SAMPLES, SpiceRunner};
 use dnam_capture::{
     CANONICAL_TRAINER_SAMPLE_RATE_HZ, CaptureBitDepth, DistillationTarget, StemResponse,
@@ -683,35 +680,44 @@ fn test_trainer_multi_sample_rate_and_5_bit_depth_device_certification() {
                 .map(f64::from)
                 .collect();
 
-            let cert = certify_4metric_with_bit_depth(
-                ArchetypeFamily::CleanPedalPreamp,
-                Tier::Pro,
-                &dut_out,
-                &clean_out,
-                cap_depth,
-                0.0,
-                f64::from(sr),
-                64,
-            );
+            let dry_v: Vec<f64> = stim.in_1.iter().copied().map(f64::from).collect();
+            let cert = certify_uatt_with_bit_depth(BitDepthUattCertSpec {
+                tier: Tier::Pro,
+                dry: &dry_v,
+                target_l: &dut_out,
+                target_r: &dut_out,
+                model_l: &clean_out,
+                model_r: &clean_out,
+                bit_depth: cap_depth,
+                analog_floor_rms: 0.0,
+                sample_rate_hz: f64::from(sr),
+                warmup_samples: 64,
+                is_stereo: false,
+            })
+            .expect("uatt bit depth cert");
             assert!(
-                cert.passes_target && cert.passes_hard_ceiling,
-                "Native device sr={sr} depth={fx_depth:?} failed Pro certification: {cert:?}"
+                cert.profile.meets_reference_profile,
+                "Native device sr={sr} depth={fx_depth:?} failed Pro UATT certification: {cert:?}"
             );
 
             if fx_depth == FixtureBitDepth::Int12 {
                 // Genuine +2.5 dB gain mismatch must STILL be rejected even with 12-bit noise qualification!
                 let bad_model: Vec<f64> = clean_out.iter().map(|&v| v * 1.3335).collect();
-                let bad_cert = certify_4metric_with_bit_depth(
-                    ArchetypeFamily::CleanPedalPreamp,
-                    Tier::Pro,
-                    &dut_out,
-                    &bad_model,
-                    cap_depth,
-                    0.0,
-                    f64::from(sr),
-                    64,
-                );
-                assert!(!bad_cert.passes_target);
+                let bad_cert = certify_uatt_with_bit_depth(BitDepthUattCertSpec {
+                    tier: Tier::Pro,
+                    dry: &dry_v,
+                    target_l: &dut_out,
+                    target_r: &dut_out,
+                    model_l: &bad_model,
+                    model_r: &bad_model,
+                    bit_depth: cap_depth,
+                    analog_floor_rms: 0.0,
+                    sample_rate_hz: f64::from(sr),
+                    warmup_samples: 64,
+                    is_stereo: false,
+                })
+                .expect("uatt bad bit depth cert");
+                assert!(!bad_cert.profile.meets_reference_profile);
             }
         }
     }
@@ -757,18 +763,24 @@ fn test_trainer_multi_sample_rate_and_5_bit_depth_device_certification() {
             assert_eq!(resp.out_1.len(), n_48k);
 
             let dut_48k: Vec<f64> = resp.out_1.into_iter().map(f64::from).collect();
-            let cert = certify_4metric_with_bit_depth(
-                ArchetypeFamily::CleanPedalPreamp,
-                Tier::Pro,
-                &dut_48k,
-                &ref_48k,
-                dut.device_bit_depth(),
-                1.0e-6,
-                f64::from(CANONICAL_TRAINER_SAMPLE_RATE_HZ),
-                256,
-            );
+            let dry_48k_f64: Vec<f64> =
+                canonical_stim.in_1.iter().copied().map(f64::from).collect();
+            let cert = certify_uatt_with_bit_depth(BitDepthUattCertSpec {
+                tier: Tier::Pro,
+                dry: &dry_48k_f64,
+                target_l: &dut_48k,
+                target_r: &dut_48k,
+                model_l: &ref_48k,
+                model_r: &ref_48k,
+                bit_depth: dut.device_bit_depth(),
+                analog_floor_rms: 1.0e-6,
+                sample_rate_hz: f64::from(CANONICAL_TRAINER_SAMPLE_RATE_HZ),
+                warmup_samples: 256,
+                is_stereo: false,
+            })
+            .expect("canonical 48k uatt cert");
             assert!(
-                cert.passes_target && cert.passes_hard_ceiling,
+                cert.profile.meets_reference_profile,
                 "Canonical 48 kHz <-> {dev_sr} Hz resampled device ({fx_depth:?}) failed Pro certification: {cert:?}"
             );
         }
@@ -804,14 +816,9 @@ fn test_trainer_multi_sample_rate_and_5_bit_depth_device_certification() {
         .map(f64::from)
         .collect();
     let mdl_v: Vec<f64> = out_v.iter().map(|&v| v * 0.995).collect();
-    let ltas_v = evaluate_ltas_33band_report(&out_v, &mdl_v, None, f64::from(sr_vintage), false);
-    assert!(ltas_v.available && !ltas_v.excluded_band_guard_failed && ltas_v.active_band_count > 0);
-    assert!(ltas_v.max_adj_deviation_db < 0.2);
-    let (seg_v_db, seg_v_cnt, seg_v_ok) = compute_multirate_seg_esr_db(&[MultiRateSegEsrSlice {
-        sample_rate_hz: f64::from(sr_vintage),
-        target: &out_v,
-        model: &mdl_v,
-        noise: None,
-    }]);
-    assert!(seg_v_ok && seg_v_cnt > 0 && seg_v_db < -40.0);
+    let dry_v_32: Vec<f64> = stim_v.in_1.iter().copied().map(f64::from).collect();
+    let uatt_v = UattEvaluator::new(&dry_v_32, &out_v, &out_v, f64::from(sr_vintage), 0.0, false)
+        .and_then(|ev| ev.evaluate(Tier::Pro, &mdl_v, &mdl_v, false))
+        .expect("vintage 32k uatt");
+    assert!(uatt_v.domains.tone_ltas_db < 0.2 && uatt_v.domains.phase_lock_db < -40.0);
 }

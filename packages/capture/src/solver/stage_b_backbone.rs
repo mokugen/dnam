@@ -300,11 +300,11 @@ fn emit_stage_b_milestone(
     progress: &TrainerProgressHandle,
     model: &SonaModelF64,
     dry_lr: &[[f32; 2]],
-    anchor: &Option<VisualProbeAnchor>,
+    anchor: &mut Option<VisualProbeAnchor>,
     permille: u16,
     step: u32,
 ) {
-    if let Some(a) = anchor {
+    if let Some(a) = anchor.as_mut() {
         let m = a.render_len.min(dry_lr.len());
         let in_l: Vec<f32> = dry_lr[..m].iter().map(|lr| lr[0]).collect();
         let in_r: Vec<f32> = dry_lr[..m].iter().map(|lr| lr[1]).collect();
@@ -433,7 +433,7 @@ pub fn solve_stage_b_backbone_with_pass1(
     if active_samples > warmup + 1 {
         let (in_l, in_r, tgt_l, tgt_r) =
             build_stereo_buffers(dry_lr, wet_lr, mono_out, dual_in, active_samples);
-        let anchor = if progress.is_active() {
+        let mut anchor = if progress.is_active() {
             let wet_l_f32: Vec<f32> = wet_lr[..active_samples].iter().map(|lr| lr[0]).collect();
             VisualProbeAnchor::from_stereo_probe(&wet_l_f32, warmup, 48_000.0)
         } else {
@@ -474,7 +474,7 @@ pub fn solve_stage_b_backbone_with_pass1(
                     .map_err(map_stage_err)?
                     .1
             };
-            emit_stage_b_milestone(progress, &model, dry_lr, &anchor, 250, 1);
+            emit_stage_b_milestone(progress, &model, dry_lr, &mut anchor, 250, 1);
 
             let pairs = StereoTrainingPairs {
                 in_l: &in_l,
@@ -496,7 +496,7 @@ pub fn solve_stage_b_backbone_with_pass1(
                 run_pass3_varpro_readout(&runner, &mut model, &in_l, &in_r, &tgt_l, &tgt_r, warmup)
                     .map_err(map_stage_err)?;
             }
-            emit_stage_b_milestone(progress, &model, dry_lr, &anchor, 900, 2);
+            emit_stage_b_milestone(progress, &model, dry_lr, &mut anchor, 900, 2);
 
             *dnam_bin = encode_with_preserved_controls(&mut model, dnam_bin, mono_out, dual_in)?;
             verify_dnam_bin_zero_dc(dnam_bin)?;

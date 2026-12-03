@@ -12,7 +12,9 @@ mod cp1_and_vault;
 use std::collections::BTreeMap;
 
 use dnam_capture::CORESET_FP32_FRAMES_PER_STEM;
-use dnam_capture::metrics::{evaluate_besr_from_band_energies, split_bezout_3band_energies};
+use dnam_capture::metrics::{
+    BESR_WORST_BAND_OFFSET_DB, UattEvaluator, evaluate_besr_from_band_energies,
+};
 use dnam_capture::proj::{
     DnamProjManifest, PROJ_STAT_BYTES_ULTRA, StemProvenance, StmcTrajectoryWindow,
     VaultCaptureSpec, add_capture_with_options, build_dnam_proj_container_with_dnam_bin,
@@ -470,17 +472,28 @@ pub(super) fn esr_db_stereo(target: &[[f32; 2]], pred: &[[f32; 2]]) -> f64 {
 }
 
 pub(super) fn besr_3band_stereo_db(target: &[[f32; 2]], pred: &[[f32; 2]]) -> (f64, [f64; 3]) {
-    let ch_rep = |ch: usize| {
-        let t: Vec<f64> = target.iter().map(|v| f64::from(v[ch])).collect();
-        let p: Vec<f64> = pred.iter().map(|v| f64::from(v[ch])).collect();
-        let (s, e, n) = split_bezout_3band_energies(&t, &p, None, 48_000.0, 512);
-        evaluate_besr_from_band_energies(s, e, n)
+    let n = target.len().min(pred.len());
+    let w = 512.min(n.saturating_sub(16));
+    let tl: Vec<f64> = target[w..n].iter().map(|v| f64::from(v[0])).collect();
+    let tr: Vec<f64> = target[w..n].iter().map(|v| f64::from(v[1])).collect();
+    let ml: Vec<f64> = pred[w..n].iter().map(|v| f64::from(v[0])).collect();
+    let mr: Vec<f64> = pred[w..n].iter().map(|v| f64::from(v[1])).collect();
+    let dry: Vec<f64> = tl.iter().zip(&tr).map(|(&l, &r)| 0.5 * (l + r)).collect();
+    if let Ok(eval) = UattEvaluator::new(&dry, &tl, &tr, 48_000.0, 0.0, true)
+        && let Ok(sum) = eval.evaluate(Tier::Ultra, &ml, &mr, false)
+    {
+        return (sum.domains.phase_lock_db, sum.domains.macro_phase_lock_db);
+    }
+    let ch_esr = |ch: usize| {
+        let t: Vec<f64> = target[w..n].iter().map(|v| f64::from(v[ch])).collect();
+        let p: Vec<f64> = pred[w..n].iter().map(|v| f64::from(v[ch])).collect();
+        let sig: f64 = t.iter().map(|&v| v * v).sum();
+        let err: f64 = t.iter().zip(&p).map(|(&a, &b)| (a - b) * (a - b)).sum();
+        evaluate_besr_from_band_energies([sig; 3], [err; 3], [0.0; 3]).besr_db
+            - BESR_WORST_BAND_OFFSET_DB
     };
-    let (rl, rr) = (ch_rep(0), ch_rep(1));
-    (
-        rl.besr_db.max(rr.besr_db),
-        std::array::from_fn(|b| rl.band_esr_db[b].max(rr.band_esr_db[b])),
-    )
+    let db = ch_esr(0).max(ch_esr(1));
+    (db, [db; 3])
 }
 
 pub(super) fn interleave_lr(frames: &[[f32; 2]]) -> Vec<f32> {

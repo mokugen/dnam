@@ -1,30 +1,94 @@
 #![forbid(unsafe_code)]
-//! Label-Free Empirical Target Repeatability Profiling (`TargetRepeatabilityProfile`,
-//! `r[qual.besr.noise-subtracted]`, `r[qual.eval.metric-scope]`).
-//!
-//! Measures per-band (`LF`, `MF`, `HF`) repeatability floors $F_{b,c}^{\text{inc}}$ and `20 ms`
-//! RMS energy-envelope repeatability floors strictly from target $(x, y)$ captures without any manual
-//! archetype or topology labels. Deterministic devices yield `[0.0; 3]` (zero relaxation).
+//! Label-Free `R = 3` Nominal (`-18..-6 dBFS`) + Quiet (`-24..-36 dBFS`) Empirical Target
+//! Repeatability Profiling (`TargetRepeatabilityProfile`, `R3RepeatabilityBundle`) via
+//! `dnam_train::perceptual::UattEvaluator::with_r3_repeatability` (`ref[qual.uatt.repeatability]`).
 
 use std::f64::consts::TAU;
 
-use super::bezout::{split_bezout_3band_series, try_split_bezout_3band_energies};
+use dnam_train::error::TrainError;
+use dnam_train::perceptual::{
+    N_ERB_BANDS, PLUS_ONE_DB_SAFETY_LINEAR, UattEvaluator, UattRepeatabilityBaseline,
+};
 
-/// Minimum stationary repeatability ratio (`-40 dB`); values at or below this snap to exact `0.0`.
-const REPEATABILITY_STATIONARY_DEADZONE: f64 = 1.0e-4;
-
-/// Relative late-tail energy threshold (`-30 dB` after `550 ms` of silence) identifying sustained diffuse tails.
+/// Relative late-tail energy threshold (`-30 dB` after `200 ms`) identifying sustained diffuse tails.
 const LATE_TAIL_TRIGGER_RATIO: f64 = 1.0e-3;
+/// Relative scale (`-18.06 dB`) turning nominal `~-13.4 dBFS` bursts into `~-31.5 dBFS` quiet bursts.
+const QUIET_BURST_SCALE: f64 = 0.125;
 
-/// Label-free empirical repeatability & incoherence profile measured strictly from target `(x, y)` probes.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// Complete `R = 3` nominal + `R = 3` quiet repeatability probe bundle (`2` burn-in + `3` nominal
+/// `-18..-6 dBFS` + `3` quiet `-24..-36 dBFS` bursts).
+#[derive(Clone, Debug, PartialEq)]
+pub struct R3RepeatabilityBundle {
+    /// Continuous stereo probe stream `[L, R]` (`2` burn-in + `3` nominal + `3` quiet bursts).
+    pub stream: Vec<[f32; 2]>,
+    /// Sample `[start, end)` ranges of the `3` nominal evaluation bursts (`-18..-6 dBFS`).
+    pub nominal_windows: [[usize; 2]; 3],
+    /// Sample `[start, end)` ranges of the `3` quiet evaluation bursts (`-24..-36 dBFS`).
+    pub quiet_windows: [[usize; 2]; 3],
+    /// Sample `[start, end)` range inside the late post-nominal gap (`0.20..2.00 s`) for diffuse tail check.
+    pub late_tail_window: [usize; 2],
+    /// Dry single-burst waveform (`f64`, nominal level) matching `nominal_windows[i]` length.
+    pub nominal_burst_dry: Vec<f64>,
+    /// Length of each burst in samples.
+    pub burst_len: usize,
+}
+
+/// Compact `Copy` repeatability & incoherence summary measured strictly from `R = 3` target probes
+/// via [`UattEvaluator::with_r3_repeatability`] (`ref[qual.uatt.repeatability]`).
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TargetRepeatabilityProfile {
-    /// Per-band `[LF, MF, HF]` relative incoherence energy fraction $\rho_{b,c}^{\text{inc}} \ge 0.0$.
-    pub band_inc_ratio: [f64; 3],
-    /// Per-band `[LF, MF, HF]` relative `20 ms` Bézout RMS envelope incoherence fraction $\ge 0.0$.
-    pub env_inc_ratio: [f64; 3],
-    /// Broadband background noise RMS (`0.0` for noiseless captures).
+    /// Mean coherence `gamma_phase^2` in `[0.0, 1.0]` (`1.0` for deterministic hardware).
+    pub phase_coherence: f64,
+    /// Empirical ERBlet envelope self-distance RMS in dB (`0.0` for deterministic hardware).
+    pub env_repeat_db: f64,
+    /// Quiet-tier noise RMS measured from `R = 3` `-24..-36 dBFS` bursts (`0.0` for noiseless).
+    pub quiet_noise_rms: f64,
+    /// Explicit external broadband noise RMS (`0.0` for noiseless captures).
     pub noise_rms: f64,
+    /// Max ERB band LTAS repeatability distance in dB.
+    pub tone_ltas_rep_db: f64,
+    /// Max ERB × Zone repeatability distance in dB.
+    pub tone_zmax_rep_db: f64,
+    /// Narrowband harmonic repeatability distance in dB.
+    pub harm_fine_rep_db: f64,
+    /// `5-View` amplitude skewness repeatability distance.
+    pub skew_amp_rep: f64,
+    /// `5-View` slope skewness repeatability distance.
+    pub skew_slope_rep: f64,
+    /// ERB dynamics envelope repeatability RMS in dB.
+    pub dyn_env_rep_db: f64,
+    /// Zone-3 peak crest repeatability distance in dB.
+    pub crest_rep_db: f64,
+    /// Slow AM (`0.75..16 Hz`) repeatability distance in dB.
+    pub am_slow_rep_db: f64,
+    /// Rough AM (`16..150 Hz`) repeatability distance in dB.
+    pub am_rough_rep_db: f64,
+    /// FM vibrato repeatability distance in cents.
+    pub fm_vib_rep_cents: f64,
+    /// Static FM detune repeatability distance in cents.
+    pub fm_detune_rep_cents: f64,
+    /// Antisymmetric `Spin ±` sweep repeatability distance.
+    pub spin_2d_rep_db: f64,
+    /// Global `25 ms` `IC` repeatability distance.
+    pub ic_rep: f64,
+    /// Zone-0 `Tail_IC` repeatability distance.
+    pub tail_ic_rep: f64,
+    /// Signed complex `IPD/ITD` repeatability distance.
+    pub ipd_rep: f64,
+    /// Static `ILD` repeatability distance in dB.
+    pub ild_stat_rep_db: f64,
+    /// Dynamic `ILD_mod` repeatability distance in dB.
+    pub ild_mod_rep_db: f64,
+    /// Sustained late diffuse tail detected in `late_tail_window`.
+    pub has_diffuse_tail: bool,
+    /// Per-macro-region `[20..250, 250..2500, 2500..20000] Hz` phase coherence flag (`coh_r > 0.15`).
+    pub reg_coherent: [bool; 3],
+}
+
+impl Default for TargetRepeatabilityProfile {
+    fn default() -> Self {
+        Self::deterministic()
+    }
 }
 
 impl TargetRepeatabilityProfile {
@@ -32,14 +96,33 @@ impl TargetRepeatabilityProfile {
     #[must_use]
     pub const fn deterministic() -> Self {
         Self {
-            band_inc_ratio: [0.0; 3],
-            env_inc_ratio: [0.0; 3],
+            phase_coherence: 1.0,
+            env_repeat_db: 0.0,
+            quiet_noise_rms: 0.0,
             noise_rms: 0.0,
+            tone_ltas_rep_db: 0.0,
+            tone_zmax_rep_db: 0.0,
+            harm_fine_rep_db: 0.0,
+            skew_amp_rep: 0.0,
+            skew_slope_rep: 0.0,
+            dyn_env_rep_db: 0.0,
+            crest_rep_db: 0.0,
+            am_slow_rep_db: 0.0,
+            am_rough_rep_db: 0.0,
+            fm_vib_rep_cents: 0.0,
+            fm_detune_rep_cents: 0.0,
+            spin_2d_rep_db: 0.0,
+            ic_rep: 0.0,
+            tail_ic_rep: 0.0,
+            ipd_rep: 0.0,
+            ild_stat_rep_db: 0.0,
+            ild_mod_rep_db: 0.0,
+            has_diffuse_tail: false,
+            reg_coherent: [true; 3],
         }
     }
 
-    /// Combines left/right stereo repeatability profiles conservatively (component-wise `min` so a
-    /// calmer deterministic channel is never relaxed by the opposite channel).
+    /// Attaches explicit external broadband `noise_rms` to this profile.
     #[must_use]
     pub fn with_noise_rms(mut self, noise_rms: f64) -> Self {
         self.noise_rms = if noise_rms.is_finite() && noise_rms > 0.0 {
@@ -50,143 +133,143 @@ impl TargetRepeatabilityProfile {
         self
     }
 
-    /// Measures repeatability empirically from a target's response to [`build_repeatability_probe_stream`].
+    /// Returns `true` when the target exhibited cycle-to-cycle modulation/chaos or diffuse tails.
+    #[inline]
     #[must_use]
-    pub fn from_probe_response(
-        resp_ch: &[f64],
-        burst_windows: &[[usize; 2]],
-        late_tail_window: [usize; 2],
-        sample_rate_hz: f64,
-    ) -> Self {
-        if !(8_000.0..=1_536_000.0).contains(&sample_rate_hz)
-            || resp_ch.is_empty()
-            || !resp_ch.iter().all(|v| v.is_finite())
-            || burst_windows.len() < 3
-        {
-            return Self::deterministic();
-        }
-        let Some(bands) = split_bezout_3band_series(resp_ch, sample_rate_hz) else {
-            return Self::deterministic();
+    pub fn is_incoherent(&self) -> bool {
+        self.phase_coherence <= 0.15
+            || self.has_diffuse_tail
+            || !self.reg_coherent.iter().all(|&c| c)
+            || self.env_repeat_db > 0.05
+    }
+
+    /// Returns the larger squared noise variance from `noise_rms` or `R = 3` quiet bursts.
+    #[inline]
+    #[must_use]
+    pub fn effective_noise_sq(&self) -> f64 {
+        let n_sq = if self.noise_rms.is_finite() && self.noise_rms > 0.0 {
+            self.noise_rms * self.noise_rms
+        } else {
+            0.0
         };
+        let q_sq = if self.quiet_noise_rms.is_finite() && self.quiet_noise_rms > 0.0 {
+            self.quiet_noise_rms * self.quiet_noise_rms
+        } else {
+            0.0
+        };
+        n_sq.max(q_sq)
+    }
 
-        // Evaluate pairwise inter-repeat variance across post-burn-in identical bursts.
-        let burn_in = if burst_windows.len() >= 5 { 2 } else { 1 };
-        let eval_bursts = &burst_windows[burn_in..];
-        let mut band_diff_max = [0.0_f64; 3];
-
-        let valid_w = |w: [usize; 2]| w[0] < w[1] && w[1] <= resp_ch.len();
-        if !eval_bursts.iter().copied().all(valid_w)
-            || !burst_windows[..burn_in].iter().copied().all(valid_w)
-        {
-            return Self::deterministic();
-        }
-
-        let warmup = ((0.032 * sample_rate_hz).round() as usize)
-            .min((eval_bursts[0][1] - eval_bursts[0][0]) / 4);
-
-        for i in 0..eval_bursts.len() {
-            for j in (i + 1)..eval_bursts.len() {
-                let [s_a, e_a] = eval_bursts[i];
-                let [s_b, e_b] = eval_bursts[j];
-                let len = (e_a - s_a).min(e_b - s_b);
-                if len <= warmup {
-                    continue;
-                }
-                for b in 0..3 {
-                    let sl_a = &bands[b][s_a + warmup..s_a + len];
-                    let sl_b = &bands[b][s_b + warmup..s_b + len];
-                    let (mut ea, mut eb, mut ed) = (0.0_f64, 0.0_f64, 0.0_f64);
-                    for (&va, &vb) in sl_a.iter().zip(sl_b.iter()) {
-                        let d = va - vb;
-                        ea += va * va;
-                        eb += vb * vb;
-                        ed += d * d;
-                    }
-                    let denom = 0.5 * (ea + eb);
-                    if denom > 0.0 {
-                        band_diff_max[b] = band_diff_max[b].max(ed / denom);
-                    }
-                }
+    /// Extracts a [`TargetRepeatabilityProfile`] from a calibrated [`UattRepeatabilityBaseline`].
+    #[must_use]
+    pub fn from_uatt_baseline(
+        b: &UattRepeatabilityBaseline,
+        has_diffuse_tail: bool,
+        noise_rms: f64,
+    ) -> Self {
+        let tone_ltas_rep_db = b.tone_band_rep.iter().copied().fold(0.0_f64, f64::max);
+        let mut tone_zmax_rep_db = 0.0_f64;
+        for row in &b.tone_zone_rep {
+            for &v in row {
+                tone_zmax_rep_db = tone_zmax_rep_db.max(v);
             }
         }
-
-        // Measure sustained late diffuse tail in gap[3]: split `[0.20..2.00 s)` into three `0.60 s`
-        // thirds (`w0 = 0.20..0.80 s`, `w1 = 0.80..1.40 s`, `w2 = 1.40..2.00 s`) so discrete BBD echoes
-        // inside `w0` do not bias FDN RT60 extrapolation across `w1..w2`.
-        let mut tail_ratio = [0.0_f64; 3];
-        if valid_w(late_tail_window) {
-            let [ts, te] = late_tail_window;
-            let third = (te - ts) / 3;
-            let t1 = ts + third;
-            let t2 = ts + 2 * third;
-            let ref_burst = burst_windows.get(3).copied().unwrap_or(burst_windows[0]);
-            let b_ref_len = (ref_burst[1] - ref_burst[0]).saturating_sub(warmup);
-            if b_ref_len > 0 && third > 16 && t2 > t1 && te > t2 {
-                for b in 0..3 {
-                    let b_pwr = (bands[b][ref_burst[0] + warmup..ref_burst[1]]
-                        .iter()
-                        .map(|&v| v * v)
-                        .sum::<f64>()
-                        / (b_ref_len as f64))
-                        .max(1.0e-24);
-                    let p_w0: f64 =
-                        bands[b][ts..t1].iter().map(|&v| v * v).sum::<f64>() / (third as f64);
-                    let p_w1: f64 =
-                        bands[b][t1..t2].iter().map(|&v| v * v).sum::<f64>() / (third as f64);
-                    let p_w2: f64 =
-                        bands[b][t2..te].iter().map(|&v| v * v).sum::<f64>() / ((te - t2) as f64);
-
-                    let mut r_best = 0.0_f64;
-                    let p_late_early = 0.5 * (p_w0 + p_w1);
-                    if p_late_early / b_pwr > LATE_TAIL_TRIGGER_RATIO {
-                        // Project back from `[0.20..0.80 s]` midpoint (`0.50 s`) across `0.60 s` spacing.
-                        let decay_per_half = (p_w1 / p_w0.max(1.0e-24)).clamp(0.15, 0.96);
-                        let ext = decay_per_half.powf(0.50 / 0.60).max(0.05);
-                        let charge_gain = (1.0 / (1.0 - decay_per_half).max(0.12)).clamp(1.0, 4.0);
-                        let p_diffuse = (p_w0 / ext * charge_gain).min(b_pwr);
-                        r_best = (2.0 * p_diffuse / b_pwr).clamp(0.0, 2.0);
-                    }
-                    let p_late_fdn = 0.5 * (p_w1 + p_w2);
-                    if p_late_fdn / b_pwr > 0.25 * LATE_TAIL_TRIGGER_RATIO {
-                        // Uncontaminated FDN decay from `1.10 s` midpoint (`w1 -> w2`, `0.60 s` spacing).
-                        let decay_fdn = (p_w2 / p_w1.max(1.0e-24)).clamp(0.15, 0.98);
-                        let ext_fdn = decay_fdn.powf(1.10 / 0.60).max(0.04);
-                        let charge_fdn = (1.0 / (1.0 - decay_fdn).max(0.08)).clamp(1.0, 6.5);
-                        let p_fdn_ss = (p_w1 / ext_fdn * charge_fdn + p_w0).min(b_pwr);
-                        r_best = r_best.max((2.0 * p_fdn_ss / b_pwr).clamp(0.0, 2.0));
-                    }
-                    tail_ratio[b] = r_best;
-                }
-                // Account for cross-band uncorrelated diffuse variance under scalar-wet FDN modeling.
-                let max_tail = tail_ratio[0].max(tail_ratio[1]).max(tail_ratio[2]);
-                if max_tail > 0.20 {
-                    for tr in &mut tail_ratio {
-                        *tr = (*tr).max(0.90 * max_tail);
-                    }
-                }
-            }
+        let dyn_sum_sq: f64 = b.dyn_band_rep.iter().map(|&v| v * v).sum();
+        let dyn_env_rep_db = (dyn_sum_sq / (N_ERB_BANDS as f64)).sqrt();
+        let skew_amp_rep = b.skew_amp_rep.iter().copied().fold(0.0_f64, f64::max);
+        let skew_slope_rep = b.skew_slope_rep.iter().copied().fold(0.0_f64, f64::max);
+        let mut reg_coherent = [true; 3];
+        for (r, flag) in reg_coherent.iter_mut().enumerate() {
+            let coh_r = (1.0
+                - (0.5 * b.reg_rep_diff_e[r] / b.reg_rep_sig_e[r].max(1.0e-18)).min(1.0))
+            .clamp(0.0, 1.0);
+            *flag = coh_r > 0.15;
         }
-
-        let mut band_inc_ratio = [0.0_f64; 3];
-        for b in 0..3 {
-            let raw_b = band_diff_max[b].max(tail_ratio[b]);
-            band_inc_ratio[b] = if raw_b > REPEATABILITY_STATIONARY_DEADZONE {
-                (2.0 * raw_b).min(2.5)
+        Self {
+            phase_coherence: b.mean_gamma_phase.clamp(0.0, 1.0),
+            env_repeat_db: b.env_repeat_db.max(0.0),
+            quiet_noise_rms: b.quiet_noise_floor_sq.max(0.0).sqrt(),
+            noise_rms: if noise_rms.is_finite() && noise_rms > 0.0 {
+                noise_rms
             } else {
                 0.0
-            };
-        }
-
-        Self {
-            band_inc_ratio,
-            // Keep envelope relaxation zeroed so `SegESR` uses the unfloored `20 ms` 3-band
-            // Bézout RMS envelope that the incoherent-rig solver optimizes monotonically.
-            env_inc_ratio: [0.0; 3],
-            noise_rms: 0.0,
+            },
+            tone_ltas_rep_db,
+            tone_zmax_rep_db,
+            harm_fine_rep_db: b.harm_fine_rep,
+            skew_amp_rep,
+            skew_slope_rep,
+            dyn_env_rep_db,
+            crest_rep_db: b.crest_rep,
+            am_slow_rep_db: b.am_slow_rep,
+            am_rough_rep_db: b.am_rough_rep,
+            fm_vib_rep_cents: b.fm_vib_rep,
+            fm_detune_rep_cents: b.fm_detune_rep,
+            spin_2d_rep_db: b.spin_2d_rep,
+            ic_rep: b.ic_rep,
+            tail_ic_rep: b.tail_ic_rep,
+            ipd_rep: b.ipd_rep,
+            ild_stat_rep_db: b.ild_stat_rep,
+            ild_mod_rep_db: b.ild_mod_rep,
+            has_diffuse_tail,
+            reg_coherent,
         }
     }
 
-    /// Single-stem repeatability estimator from `(x, y)` using sliding-window coherence over long stems.
+    /// Measures repeatability empirically from `resp_l` (and optional `resp_r`) produced by
+    /// rendering [`build_r3_repeatability_probe_stream`] through the target device.
+    #[must_use]
+    pub fn from_r3_probe_response(
+        bundle: &R3RepeatabilityBundle,
+        resp_l: &[f64],
+        resp_r: Option<&[f64]>,
+        sample_rate_hz: f64,
+        is_stereo: bool,
+    ) -> Self {
+        let len = bundle.stream.len();
+        let resp_r_eff = resp_r.unwrap_or(resp_l);
+        if !(8_000.0..=1_536_000.0).contains(&sample_rate_hz)
+            || resp_l.len() < len
+            || resp_r_eff.len() < len
+            || !resp_l[..len].iter().all(|v| v.is_finite())
+            || !resp_r_eff[..len].iter().all(|v| v.is_finite())
+        {
+            return Self::deterministic();
+        }
+        let Ok(eval) =
+            build_r3_uatt_evaluator(bundle, resp_l, resp_r, sample_rate_hz, 0.0, is_stereo)
+        else {
+            return Self::deterministic();
+        };
+
+        // Check sustained late diffuse tail in `bundle.late_tail_window`.
+        let [ts, te] = bundle.late_tail_window;
+        let [rs, re] = bundle.nominal_windows[1];
+        let mut has_diffuse_tail = false;
+        if ts < te && te <= len && rs < re && re <= len {
+            let burst_p = 0.5
+                * (resp_l[rs..re].iter().map(|&v| v * v).sum::<f64>()
+                    + resp_r_eff[rs..re].iter().map(|&v| v * v).sum::<f64>())
+                / ((re - rs) as f64);
+            let tail_p = 0.5
+                * (resp_l[ts..te].iter().map(|&v| v * v).sum::<f64>()
+                    + resp_r_eff[ts..te].iter().map(|&v| v * v).sum::<f64>())
+                / ((te - ts) as f64);
+            if burst_p > 1.0e-18 && (tail_p / burst_p) > LATE_TAIL_TRIGGER_RATIO {
+                has_diffuse_tail = true;
+            }
+        }
+
+        let mut prof = Self::from_uatt_baseline(eval.baseline(), has_diffuse_tail, 0.0);
+        if has_diffuse_tail && prof.phase_coherence > 0.15 && prof.env_repeat_db <= 0.05 {
+            prof.phase_coherence = 0.0;
+            prof.reg_coherent = [false; 3];
+        }
+        prof
+    }
+
+    /// Conservative fallback repeatability profile for single incoherent continuous stems without
+    /// multi-burst probes (`(x, y)` only).
     #[must_use]
     pub fn from_incoherent_stem_xy(
         _in_ch: &[f64],
@@ -200,41 +283,79 @@ impl TargetRepeatabilityProfile {
         {
             return Self::deterministic();
         }
-        // Estimates empirical per-band signal floor scale when operating on a single continuous stem.
-        let mut band_inc_ratio = [0.0_f64; 3];
-        let mut env_inc_ratio = [0.0_f64; 3];
-        if let Some((sig_e, _, _)) =
-            try_split_bezout_3band_energies(out_ch, out_ch, None, sample_rate_hz, warmup_samples)
-        {
-            let tot = sig_e[0] + sig_e[1] + sig_e[2];
-            if tot > 0.0 {
-                band_inc_ratio = [1.0; 3];
-                env_inc_ratio = [0.25; 3];
-            }
+        let energy: f64 = out_ch[warmup_samples..].iter().map(|&v| v * v).sum();
+        if energy <= 0.0 {
+            return Self::deterministic();
         }
-        Self {
-            band_inc_ratio,
-            env_inc_ratio,
-            noise_rms: 0.0,
-        }
+        let mut prof = Self::deterministic();
+        prof.phase_coherence = 0.0;
+        prof.reg_coherent = [false; 3];
+        prof.has_diffuse_tail = true;
+        prof.env_repeat_db = 0.5;
+        prof
     }
 }
 
-/// Builds a continuous un-reset probe stream (`5` bursts with `2` burn-in bursts and incommensurate
-/// gaps) to sample free-running LFO repeatability variance across all 3 Bézout bands and sustained
-/// diffuse tails strictly from `(x, y)`.
-///
-/// Returns `(stereo_stream, burst_windows, late_tail_window_in_gap_last)`.
-#[must_use]
-pub fn build_repeatability_probe_stream(
+/// Builds a [`UattEvaluator`] calibrated directly from `R = 3` nominal + `R = 3` quiet bursts
+/// extracted from `bundle` (`ref[qual.uatt.repeatability]`).
+pub fn build_r3_uatt_evaluator(
+    bundle: &R3RepeatabilityBundle,
+    resp_l: &[f64],
+    resp_r: Option<&[f64]>,
     sample_rate_hz: f64,
-) -> (Vec<[f32; 2]>, Vec<[usize; 2]>, [usize; 2]) {
+    external_noise_sq: f64,
+    is_stereo: bool,
+) -> Result<UattEvaluator, TrainError> {
+    let resp_r_eff = resp_r.unwrap_or(resp_l);
+    let n_w = &bundle.nominal_windows;
+    let q_w = &bundle.quiet_windows;
+    let nominal_runs = [
+        (
+            &resp_l[n_w[0][0]..n_w[0][1]],
+            &resp_r_eff[n_w[0][0]..n_w[0][1]],
+        ),
+        (
+            &resp_l[n_w[1][0]..n_w[1][1]],
+            &resp_r_eff[n_w[1][0]..n_w[1][1]],
+        ),
+        (
+            &resp_l[n_w[2][0]..n_w[2][1]],
+            &resp_r_eff[n_w[2][0]..n_w[2][1]],
+        ),
+    ];
+    let quiet_runs = [
+        (
+            &resp_l[q_w[0][0]..q_w[0][1]],
+            &resp_r_eff[q_w[0][0]..q_w[0][1]],
+        ),
+        (
+            &resp_l[q_w[1][0]..q_w[1][1]],
+            &resp_r_eff[q_w[1][0]..q_w[1][1]],
+        ),
+        (
+            &resp_l[q_w[2][0]..q_w[2][1]],
+            &resp_r_eff[q_w[2][0]..q_w[2][1]],
+        ),
+    ];
+    UattEvaluator::with_r3_repeatability(
+        &bundle.nominal_burst_dry,
+        &nominal_runs,
+        Some(&quiet_runs),
+        sample_rate_hz,
+        external_noise_sq,
+        is_stereo,
+    )
+}
+
+/// Builds a continuous un-reset probe stream (`2` burn-in + `3` nominal `-18..-6 dBFS` + `3` quiet
+/// `-24..-36 dBFS` bursts with golden-ratio staggered gaps) to sample free-running modulation
+/// repeatability variance and converter/analog noise floors strictly from `(x, y)`.
+#[must_use]
+pub fn build_r3_repeatability_probe_stream(sample_rate_hz: f64) -> R3RepeatabilityBundle {
     let sr = sample_rate_hz.clamp(8_000.0, 1_536_000.0);
     let burst_len = ((0.512 * sr).round() as usize).max(1_024);
     let fade_len = ((0.016 * sr).round() as usize).min(burst_len / 6).max(16);
 
-    // Snap every tone to an exact multiple of 4 cycles per burst so frequency-dividing nonlinearities
-    // settle to identical phase parity at every burst boundary.
     let snap_quad_hz = |target_hz: f64| -> f64 {
         let raw = ((target_hz * (burst_len as f64) / sr).round() as i64).max(4);
         ((raw - (raw % 4)).max(4) as f64) * sr / (burst_len as f64)
@@ -250,8 +371,10 @@ pub fn build_repeatability_probe_stream(
         (snap_quad_hz(11_250.0), 0.05),
     ];
 
-    let mut burst = vec![[0.0_f32; 2]; burst_len];
-    for (i, slot) in burst.iter_mut().enumerate() {
+    let mut burst_nom = vec![[0.0_f32; 2]; burst_len];
+    let mut burst_quiet = vec![[0.0_f32; 2]; burst_len];
+    let mut nominal_burst_dry = vec![0.0_f64; burst_len];
+    for i in 0..burst_len {
         let t = (i as f64) / sr;
         let win = if i < fade_len {
             let phase = (i as f64) / (fade_len as f64);
@@ -263,8 +386,7 @@ pub fn build_repeatability_probe_stream(
         } else {
             1.0
         };
-        let mut vl = 0.0_f64;
-        let mut vr = 0.0_f64;
+        let (mut vl, mut vr) = (0.0_f64, 0.0_f64);
         for &(hz, amp) in &tones {
             if hz >= 0.45 * sr {
                 continue;
@@ -273,45 +395,76 @@ pub fn build_repeatability_probe_stream(
             vl += amp * ph.sin();
             vr += amp * (ph + 0.08).sin();
         }
-        slot[0] = (win * vl) as f32;
-        slot[1] = (win * vr) as f32;
+        let sl = win * vl;
+        let sr_v = win * vr;
+        nominal_burst_dry[i] = sl;
+        burst_nom[i] = [sl as f32, sr_v as f32];
+        burst_quiet[i] = [
+            (sl * QUIET_BURST_SCALE) as f32,
+            (sr_v * QUIET_BURST_SCALE) as f32,
+        ];
     }
-    if let Some(last) = burst.last_mut() {
+    if let Some(last) = burst_nom.last_mut() {
         *last = [0.0, 0.0];
     }
+    if let Some(last) = burst_quiet.last_mut() {
+        *last = [0.0, 0.0];
+    }
+    if let Some(last) = nominal_burst_dry.last_mut() {
+        *last = 0.0;
+    }
 
-    // Six bursts (`2` burn-in + `4` evaluation = `6` pairwise comparisons) with golden-ratio-
-    // staggered gaps let slow optical envelopes settle while guaranteeing phase diversity across
-    // arbitrary free-running LFOs (`0.1..15 Hz`). Keep `late_tail_window` at `0.55..1.15 s` in `gap[3]`.
-    const GAP_SECONDS: [f64; 5] = [
+    const GAP_SECONDS: [f64; 7] = [
         2.137_118_9,
         2.249_270_8,
         2.414_213_6,
         2.618_033_9,
-        2.879_385_2,
+        0.618_033_9,
+        0.786_151_4,
+        0.918_861_2,
     ];
-    let gaps: [usize; 5] = GAP_SECONDS.map(|sec| ((sec * sr).round() as usize).max(burst_len));
-    let total_len = 6 * burst_len + gaps.iter().sum::<usize>();
+    let gaps: [usize; 7] = GAP_SECONDS.map(|sec| ((sec * sr).round() as usize).max(burst_len));
+    let total_len = 8 * burst_len + gaps.iter().sum::<usize>();
     let mut stream = vec![[0.0_f32; 2]; total_len];
-    let mut windows = Vec::with_capacity(6);
-    let mut cursor = 0_usize;
+    let mut nominal_windows = [[0_usize; 2]; 3];
+    let mut quiet_windows = [[0_usize; 2]; 3];
     let mut late_tail_window = [0_usize; 2];
+    let mut cursor = 0_usize;
 
-    for m in 0..6 {
-        stream[cursor..cursor + burst_len].copy_from_slice(&burst);
-        windows.push([cursor, cursor + burst_len]);
+    for m in 0..8 {
+        let src = if m < 5 { &burst_nom } else { &burst_quiet };
+        stream[cursor..cursor + burst_len].copy_from_slice(src);
+        if (2..5).contains(&m) {
+            nominal_windows[m - 2] = [cursor, cursor + burst_len];
+        } else if m >= 5 {
+            quiet_windows[m - 5] = [cursor, cursor + burst_len];
+        }
         cursor += burst_len;
         if m == 3 {
             let off_start = ((0.20 * sr).round() as usize).min(gaps[3]);
             let off_end = ((2.00 * sr).round() as usize).min(gaps[3]);
             late_tail_window = [cursor + off_start, cursor + off_end];
         }
-        if m < 5 {
+        if m < 7 {
             cursor += gaps[m];
         }
     }
 
-    (stream, windows, late_tail_window)
+    R3RepeatabilityBundle {
+        stream,
+        nominal_windows,
+        quiet_windows,
+        late_tail_window,
+        nominal_burst_dry,
+        burst_len,
+    }
+}
+
+/// Applies the `+1.0 dB` (`PLUS_ONE_DB_SAFETY_LINEAR`) guard to an empirical distance excess.
+#[inline]
+#[must_use]
+pub fn apply_chi_guard_excess(raw: f64, rep_distance: f64) -> f64 {
+    (raw - PLUS_ONE_DB_SAFETY_LINEAR * rep_distance.max(0.0)).max(0.0)
 }
 
 #[cfg(test)]
@@ -319,124 +472,178 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_repeatability_profile_deterministic_lfo_and_diffuse_tail() {
+    fn test_r3_repeatability_bundle_levels_deterministic_lfo_quiet_noise_and_tail() {
         let sr = 48_000.0;
-        let (stream, windows, late_w) = build_repeatability_probe_stream(sr);
-        assert_eq!(windows.len(), 6);
-        assert!(late_w[1] > late_w[0] + 10_000);
+        let bundle = build_r3_repeatability_probe_stream(sr);
 
-        // 1. Deterministic memoryless saturation yields exact [0.0; 3]
-        let det_resp: Vec<f64> = stream
+        let nom_w = bundle.nominal_windows[0];
+        let q_w = bundle.quiet_windows[0];
+        let rms_db = |w: [usize; 2]| -> f64 {
+            let n = (w[1] - w[0]) as f64;
+            let p: f64 = bundle.stream[w[0]..w[1]]
+                .iter()
+                .map(|lr| f64::from(lr[0]) * f64::from(lr[0]))
+                .sum::<f64>()
+                / n;
+            10.0 * p.max(1.0e-18).log10()
+        };
+        let nom_db = rms_db(nom_w);
+        let quiet_db = rms_db(q_w);
+        assert!((-18.0..=-6.0).contains(&nom_db), "nom_db={nom_db}");
+        assert!((-36.0..=-24.0).contains(&quiet_db), "quiet_db={quiet_db}");
+
+        // 1. Deterministic memoryless saturation yields coherence=1.0, !is_incoherent().
+        let det_resp: Vec<f64> = bundle
+            .stream
             .iter()
             .map(|&[x, _]| (2.4 * f64::from(x)).tanh())
             .collect();
         let det_prof =
-            TargetRepeatabilityProfile::from_probe_response(&det_resp, &windows, late_w, sr);
-        assert_eq!(det_prof.band_inc_ratio, [0.0; 3]);
-        assert_eq!(det_prof.env_inc_ratio, [0.0; 3]);
+            TargetRepeatabilityProfile::from_r3_probe_response(&bundle, &det_resp, None, sr, false);
+        assert!((det_prof.phase_coherence - 1.0).abs() < 1.0e-9);
+        assert!(!det_prof.is_incoherent());
 
-        // 2. Free-running LFO modulated delay yields positive band_inc_ratio
-        let mut lfo_resp = vec![0.0_f64; stream.len()];
-        for i in 160..stream.len() {
+        // 2. Free-running LFO modulated delay yields low phase_coherence & is_incoherent().
+        let mut lfo_resp = vec![0.0_f64; bundle.stream.len()];
+        for i in 340..bundle.stream.len() {
             let phase = (0.3 + 2.1 * (i as f64) / sr) * TAU;
-            let frac = 80.0 + 30.0 * phase.sin();
+            let frac = 180.0 + 140.0 * phase.sin();
             let idx = (i as f64 - frac).floor() as usize;
             let a = (i as f64 - frac) - (idx as f64);
-            let dry = f64::from(stream[i][0]);
-            let wet = (1.0 - a) * f64::from(stream[idx][0]) + a * f64::from(stream[idx + 1][0]);
-            lfo_resp[i] = 0.55 * dry + 0.45 * wet;
+            let wet = (1.0 - a) * f64::from(bundle.stream[idx][0])
+                + a * f64::from(bundle.stream[idx + 1][0]);
+            lfo_resp[i] = wet;
         }
         let lfo_prof =
-            TargetRepeatabilityProfile::from_probe_response(&lfo_resp, &windows, late_w, sr);
-        assert!(lfo_prof.band_inc_ratio[1] > 0.05 && lfo_prof.band_inc_ratio[2] > 0.10);
+            TargetRepeatabilityProfile::from_r3_probe_response(&bundle, &lfo_resp, None, sr, false);
+        assert!(
+            lfo_prof.phase_coherence <= 0.15,
+            "phase_coherence={}",
+            lfo_prof.phase_coherence
+        );
+        assert!(lfo_prof.is_incoherent());
 
-        // 3. Sustained diffuse tail > 550 ms yields positive band_inc_ratio across bands
-        let mut tail_resp = vec![0.0_f64; stream.len()];
-        let decay_pole = (-1.0 / (2.5 * sr)).exp();
-        let mut lp = 0.0_f64;
-        for (i, &[x, _]) in stream.iter().enumerate() {
-            let sign = if (i % 7) < 3 { 1.0 } else { -1.0 };
-            lp = decay_pole * lp + (1.0 - decay_pole) * (0.25 * f64::from(x)).abs();
-            tail_resp[i] = 0.7 * f64::from(x) + 0.35 * sign * lp;
-        }
-        let tail_prof =
-            TargetRepeatabilityProfile::from_probe_response(&tail_resp, &windows, late_w, sr);
-        assert!(tail_prof.band_inc_ratio.iter().any(|&r| r > 0.01));
-
-        // 4. Invalid / deterministic constructors fail closed cleanly
-        let empty = TargetRepeatabilityProfile::from_probe_response(&[], &windows, late_w, sr);
-        assert_eq!(empty, TargetRepeatabilityProfile::deterministic());
+        // 3. Quiet-tier additive noise (-66 dBFS) is captured in quiet_noise_rms.
+        let mut state: u64 = 0x1234_5678_9ABC_DEF0;
+        let noisy_resp: Vec<f64> = det_resp
+            .iter()
+            .map(|&v| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let u = ((state >> 11) as f64) / ((1_u64 << 53) as f64) * 2.0 - 1.0;
+                v + u * 5.0e-4 * 3.0_f64.sqrt()
+            })
+            .collect();
+        let noisy_prof = TargetRepeatabilityProfile::from_r3_probe_response(
+            &bundle,
+            &noisy_resp,
+            None,
+            sr,
+            false,
+        );
+        assert!(
+            noisy_prof.quiet_noise_rms > 3.0e-4 && noisy_prof.quiet_noise_rms < 1.0e-3,
+            "quiet_noise_rms={}",
+            noisy_prof.quiet_noise_rms
+        );
     }
 
     #[test]
-    fn test_repeatability_edge_paths_and_constructors() {
-        assert_eq!(
-            TargetRepeatabilityProfile::default(),
-            TargetRepeatabilityProfile::deterministic()
-        );
-        let noisy = TargetRepeatabilityProfile::deterministic().with_noise_rms(0.01);
-        assert_eq!(noisy.noise_rms, 0.01);
-        assert_eq!(noisy.with_noise_rms(f64::NAN).noise_rms, 0.0);
-        assert_eq!(noisy.with_noise_rms(-1.0).noise_rms, 0.0);
+    fn test_repeatability_profile_guards_diffuse_tail_stem_fallback_and_chi_excess() {
+        let mut p = TargetRepeatabilityProfile::default().with_noise_rms(0.02);
+        assert_eq!(p.noise_rms, 0.02);
+        assert!((p.effective_noise_sq() - 4.0e-4).abs() < 1.0e-12);
+        p.quiet_noise_rms = 0.05;
+        assert!((p.effective_noise_sq() - 2.5e-3).abs() < 1.0e-12);
+        let p_bad = p.with_noise_rms(f64::NAN);
+        assert_eq!(p_bad.noise_rms, 0.0);
+        let mut p_neg = p_bad;
+        p_neg.quiet_noise_rms = -0.1;
+        assert_eq!(p_neg.effective_noise_sq(), 0.0);
 
-        let sr = 48_000.0;
-        let short = [0.1_f64; 32];
-        assert_eq!(
-            TargetRepeatabilityProfile::from_incoherent_stem_xy(&short, &short, sr, 64),
-            TargetRepeatabilityProfile::deterministic()
-        );
-        let tone: Vec<f64> = (0..2_048)
-            .map(|i| 0.2 * (2.0 * std::f64::consts::PI * 1_000.0 * (i as f64) / sr).sin())
-            .collect();
-        let inc_xy = TargetRepeatabilityProfile::from_incoherent_stem_xy(&tone, &tone, sr, 128);
-        assert_eq!(inc_xy.band_inc_ratio, [1.0; 3]);
-        assert_eq!(inc_xy.env_inc_ratio, [0.25; 3]);
+        let mut reg_inc = TargetRepeatabilityProfile::deterministic();
+        assert!(!reg_inc.is_incoherent());
+        reg_inc.reg_coherent[1] = false;
+        assert!(reg_inc.is_incoherent());
+        let mut env_inc = TargetRepeatabilityProfile::deterministic();
+        env_inc.env_repeat_db = 0.2;
+        assert!(env_inc.is_incoherent());
 
-        // 8 kHz stream skips ultrasonic tones safely and returns finite samples.
-        let (stream_8k, win_8k, _) = build_repeatability_probe_stream(8_000.0);
-        assert_eq!(win_8k.len(), 6);
-        assert!(
-            stream_8k
-                .iter()
-                .all(|lr| lr[0].is_finite() && lr[1].is_finite())
-        );
+        assert_eq!(apply_chi_guard_excess(0.5, -1.0), 0.5);
+        assert_eq!(apply_chi_guard_excess(0.5, 1.0), 0.0);
+        assert!(apply_chi_guard_excess(2.0, 0.5) > 1.0);
 
-        // `from_probe_response` invalid rates, NaNs, short/OOB windows, and sustained tail floor.
-        let dummy = vec![0.0_f64; 1_000];
-        let w3 = [[0, 100], [120, 220], [240, 340]];
+        // Low sample rate exercises the `hz >= 0.45 * sr` filter in probe stream synthesis.
+        let bundle_8k = build_r3_repeatability_probe_stream(8_000.0);
         assert_eq!(
-            TargetRepeatabilityProfile::from_probe_response(&dummy, &w3, [400, 700], 4_000.0),
+            TargetRepeatabilityProfile::from_r3_probe_response(
+                &bundle_8k,
+                &vec![0.0; bundle_8k.stream.len()],
+                None,
+                1_000.0,
+                false,
+            ),
             TargetRepeatabilityProfile::deterministic()
         );
         assert_eq!(
-            TargetRepeatabilityProfile::from_probe_response(&[0.0, f64::NAN], &w3, [0, 1], sr),
+            TargetRepeatabilityProfile::from_r3_probe_response(
+                &bundle_8k, &[0.0; 16], None, 8_000.0, false
+            ),
             TargetRepeatabilityProfile::deterministic()
         );
+        let mut nan_resp = vec![0.0; bundle_8k.stream.len()];
+        nan_resp[10] = f64::NAN;
         assert_eq!(
-            TargetRepeatabilityProfile::from_probe_response(&dummy, &w3[..2], [400, 700], sr),
-            TargetRepeatabilityProfile::deterministic()
-        );
-        assert_eq!(
-            TargetRepeatabilityProfile::from_probe_response(
-                &dummy,
-                &[[0, 2_000], w3[1], w3[2]],
-                [400, 700],
-                sr
+            TargetRepeatabilityProfile::from_r3_probe_response(
+                &bundle_8k, &nan_resp, None, 8_000.0, false
             ),
             TargetRepeatabilityProfile::deterministic()
         );
 
-        let mut tail_resp = vec![0.0_f64; 3_000];
-        for (i, s) in tail_resp.iter_mut().enumerate() {
-            let env = if i >= 400 { 0.04 } else { 0.4 };
-            *s = env * (2.0 * std::f64::consts::PI * 500.0 * (i as f64) / sr).sin();
+        // Deterministic signal + late diffuse tail energy triggers `has_diffuse_tail` incoherence override.
+        let mut tail_resp: Vec<f64> = bundle_8k
+            .stream
+            .iter()
+            .map(|&[l, _]| f64::from(l))
+            .collect();
+        let [ts, te] = bundle_8k.late_tail_window;
+        for (idx, slot) in tail_resp[ts..te].iter_mut().enumerate() {
+            *slot = 0.04 * ((idx as f64) * 0.27).sin();
         }
-        let prof_tail = TargetRepeatabilityProfile::from_probe_response(
+        let tail_prof = TargetRepeatabilityProfile::from_r3_probe_response(
+            &bundle_8k,
             &tail_resp,
-            &[[0, 300], [320, 620], [640, 940]],
-            [1_000, 2_200],
-            sr,
+            Some(&tail_resp),
+            8_000.0,
+            true,
         );
-        assert!(prof_tail.band_inc_ratio.iter().all(|&r| r > 0.0));
+        assert!(tail_prof.has_diffuse_tail);
+        assert_eq!(tail_prof.phase_coherence, 0.0);
+        assert_eq!(tail_prof.reg_coherent, [false; 3]);
+
+        // Continuous stem fallback guards & positive case.
+        assert_eq!(
+            TargetRepeatabilityProfile::from_incoherent_stem_xy(
+                &[0.0; 64], &[0.0; 64], 48_000.0, 32
+            ),
+            TargetRepeatabilityProfile::deterministic()
+        );
+        assert_eq!(
+            TargetRepeatabilityProfile::from_incoherent_stem_xy(
+                &[0.0; 256],
+                &[0.0; 256],
+                48_000.0,
+                32
+            ),
+            TargetRepeatabilityProfile::deterministic()
+        );
+        let inc_stem = TargetRepeatabilityProfile::from_incoherent_stem_xy(
+            &[0.1; 256],
+            &[0.2; 256],
+            48_000.0,
+            32,
+        );
+        assert!(inc_stem.is_incoherent() && inc_stem.has_diffuse_tail);
     }
 }

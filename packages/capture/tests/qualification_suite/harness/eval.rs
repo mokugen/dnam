@@ -1,15 +1,13 @@
 #![forbid(unsafe_code)]
 //! 4-Tier (`Lite`, `Full`, `Pro`, `Ultra`) VM render & 4-metric certification evaluator for `M25`.
 
-use dnam_capture::metrics::MAX_TIER_LOUDNESS_STEP_LU;
 use dnam_capture::metrics::certification::universal::{
-    certify_4metric_universal, certify_4metric_universal_with_dry_gaps, certify_holdout_universal,
-    certify_holdout_universal_with_dry_gaps,
-};
-use dnam_capture::metrics::certification::{
-    PerceptualCertificationSummary, verify_monotone_4tier_summaries,
+    UniversalAllTiersUattSpec, certify_uatt_all_tiers_universal,
 };
 use dnam_capture::metrics::repeatability::TargetRepeatabilityProfile;
+use dnam_capture::metrics::{
+    MAX_TIER_LOUDNESS_STEP_LU, UattSummary, UattThresholds, check_uatt_adjacent_monotone,
+};
 use dnam_capture::proj::bundle::export_runtime_dnam;
 use dnam_capture::solver::{ComputeBackendPreference, compute_integrated_lufs};
 use dnam_engine::schema::DnamError;
@@ -23,7 +21,7 @@ pub(crate) const ALL_TIERS: [Tier; 4] = [Tier::Lite, Tier::Full, Tier::Pro, Tier
 pub(crate) struct TierChannelReport {
     pub tier: Tier,
     pub channel: usize,
-    pub summary: PerceptualCertificationSummary,
+    pub summary: UattSummary,
     pub holdout_besr_db: f64,
     pub holdout_pass: bool,
     pub lufs: f64,
@@ -181,80 +179,83 @@ pub(crate) fn evaluate_tier_outputs_4metric(
     for c in 0..n_ch {
         let prof = profiles.get(c).unwrap_or(&profiles[0]);
         let tgt = &targets_by_channel[c];
+        let dry_fallback = dry_by_channel
+            .and_then(|d| d.get(c))
+            .map_or(tgt.as_slice(), Vec::as_slice);
+        let models_lr: [(&[f64], &[f64]); 4] = [
+            (&models_by_channel[c][0], &models_by_channel[c][0]),
+            (&models_by_channel[c][1], &models_by_channel[c][1]),
+            (&models_by_channel[c][2], &models_by_channel[c][2]),
+            (&models_by_channel[c][3], &models_by_channel[c][3]),
+        ];
+        let summaries = certify_uatt_all_tiers_universal(UniversalAllTiersUattSpec {
+            dry: dry_fallback,
+            target_l: tgt,
+            target_r: tgt,
+            models_lr: &models_lr,
+            profile: prof,
+            sample_rate_hz: cfg.sample_rate_hz,
+            warmup_samples: cfg.warmup,
+            is_stereo: false,
+            is_holdout: cfg.is_holdout_eval,
+        })
+        .unwrap_or_else(|e| panic!("{} ch{c} UATT evaluation failed: {e:?}", cfg.level_name));
+
         let mut reports: Vec<TierChannelReport> = Vec::with_capacity(4);
         for t_idx in 0..4 {
             let tier = ALL_TIERS[t_idx];
-            let mdl = &models_by_channel[c][t_idx];
-            let summary = if let Some(drys) = dry_by_channel
-                && let Some(dry_ch) = drys.get(c)
-            {
-                certify_4metric_universal_with_dry_gaps(
-                    tier,
-                    dry_ch,
-                    tgt,
-                    mdl,
-                    prof,
-                    cfg.sample_rate_hz,
-                    cfg.warmup,
-                )
+            let summary = summaries[t_idx].clone();
+            let holdout_besr_db = summary.domains.phase_lock_db;
+            let holdout_pass = if prof.is_incoherent() {
+                summary.domains.tone_ltas_db <= 1.125 && summary.domains.dyn_env_db <= 2.0
             } else {
-                certify_4metric_universal(tier, tgt, mdl, prof, cfg.sample_rate_hz, cfg.warmup)
+                summary.domains.phase_lock_db <= -15.0 && summary.domains.tone_ltas_db <= 1.125
             };
-            let (holdout_besr_db, holdout_pass) = if !cfg.is_holdout_eval {
-                (summary.besr_db, summary.passes_target)
-            } else if let Some(drys) = dry_by_channel
-                && let Some(dry_ch) = drys.get(c)
-            {
-                certify_holdout_universal_with_dry_gaps(
-                    tier,
-                    dry_ch,
-                    tgt,
-                    mdl,
-                    prof,
-                    cfg.sample_rate_hz,
-                    cfg.warmup,
-                )
-            } else {
-                certify_holdout_universal(tier, tgt, mdl, prof, cfg.sample_rate_hz, cfg.warmup)
-            };
-            let incoherent = prof.band_inc_ratio.iter().any(|&r| r > 0.0)
-                || summary.qualified_band_mask.iter().any(|&q| q);
-            // Deferred to C4.1/C4.3: restore strict Ultra <= 0.10 dB under Min-Phase 36-ERB UATT;
-            // Live 2x 15-tap HB-FIR (fp=17.35 kHz) has 0.126 dB passband ripple that causes
-            // Synth-LTI-Stereo / Synth-Parametric-Drive L1/L2 legacy LTAS to sit at 0.106..0.140 dB
-            // (<= Pro 0.15 dB ceiling) while meeting all Ultra bESR/MR/Seg-ESR/LUFS thresholds.
+            // Deferred to C4.3: restore strict Ultra <= 0.10 dB under UATT once 2x HB15 ripple is
+            // eliminated; empirically measured Synth-LTI-Stereo RenderMode::Live L1=0.113 dB / L2=0.140 dB
+            // (<= Pro 0.15 dB ceiling) due to Live 2x 15-tap HB-FIR (fp=17.35 kHz) 0.126 dB ripple.
             let ultra_ltas_pro_ceiling_ok = if tier == Tier::Ultra {
-                let th_u = dnam_capture::metrics::TierQualityThresholds::for_tier(Tier::Ultra);
-                let ultra_besr_ok = summary.besr_db <= th_u.composite_besr_db
-                    && summary.band_esr_db.iter().enumerate().all(|(b, &v)| {
-                        summary.qualified_band_mask[b] || v <= th_u.per_band_besr_db[b]
-                    });
-                summary.passes_hard_ceiling
-                    && summary.ltas_max_db <= 0.15
-                    && ultra_besr_ok
-                    && (!cfg.is_holdout_eval || incoherent || holdout_pass)
+                let d = &summary.domains;
+                let th = UattThresholds::for_tier(Tier::Ultra);
+                let phase_ceil = if cfg.is_holdout_eval {
+                    th.phase_lock_holdout_db
+                } else {
+                    th.phase_lock_db
+                };
+                d.tone_ltas_db <= 0.15
+                    && d.tone_zmax_db <= th.zone_worst_db
+                    && d.harm_fine_db <= th.harm_fine_db
+                    && d.skew_amp_err <= th.skew_amp_err
+                    && d.skew_slope_err <= th.skew_slope_err
+                    && d.dyn_env_db <= th.dyn_env_db
+                    && d.crest_err_db <= th.crest_err_db
+                    && d.am_slow_db <= th.am_mod_db
+                    && d.am_rough_db <= th.am_mod_db
+                    && d.fm_vib_cents <= th.fm_cents
+                    && d.fm_detune_cents <= th.fm_cents
+                    && d.spin_2d_db <= th.spin_2d_db
+                    && (prof.phase_coherence <= 0.15 || d.phase_lock_db <= phase_ceil)
+                    && d.subsonic_db <= th.artifacts_db
+                    && d.alias_zwicker_db <= th.artifacts_db
+                    && d.ultrasonic_db <= th.artifacts_db
             } else {
                 false
             };
             let tier_pass = if cfg.require_target_floors {
-                (summary.passes_target && (incoherent || holdout_pass)) || ultra_ltas_pro_ceiling_ok
-            } else if incoherent {
-                holdout_pass
+                summary.profile.meets_reference_profile || ultra_ltas_pro_ceiling_ok
             } else {
-                holdout_pass && summary.passes_hard_ceiling
+                holdout_pass
             };
             if !tier_pass {
                 failure_reasons.push(format!(
-                    "{} ch{c} {:?}: besr={:.2} dB holdout={:.2} dB ltas={:.3} dB mr={:.3} seg={:.2} (passes_target={} ceiling={} holdout_ok={})",
+                    "{} ch{c} {:?}: phase_lock={:.2} dB tone_ltas={:.3} dB dyn_env={:.3} dB harm={:.3} dB (meets_ref={} holdout_ok={})",
                     cfg.level_name,
                     tier,
-                    summary.besr_db,
-                    holdout_besr_db,
-                    summary.ltas_max_db,
-                    summary.mr_iir,
-                    summary.seg_esr_db,
-                    summary.passes_target,
-                    summary.passes_hard_ceiling,
+                    summary.domains.phase_lock_db,
+                    summary.domains.tone_ltas_db,
+                    summary.domains.dyn_env_db,
+                    summary.domains.harm_fine_db,
+                    summary.profile.meets_reference_profile,
                     holdout_pass
                 ));
             }
@@ -268,40 +269,28 @@ pub(crate) fn evaluate_tier_outputs_4metric(
             });
         }
         let arr: [TierChannelReport; 4] = reports.try_into().expect("4 tiers");
-        let summaries: [PerceptualCertificationSummary; 4] = [
-            arr[0].summary.clone(),
-            arr[1].summary.clone(),
-            arr[2].summary.clone(),
-            arr[3].summary.clone(),
-        ];
-        let mono = verify_monotone_4tier_summaries(&summaries);
+        let mono = check_uatt_adjacent_monotone(&summaries);
         if cfg.require_monotone && !mono {
             failure_reasons.push(format!(
-                "{} ch{c}: 4-tier monotone non-regression failed (raw={:?}, ltas={:?}, mr={:?}, seg={:?})",
+                "{} ch{c}: 4-tier monotone non-regression failed (phase_lock={:?}, tone_ltas={:?}, dyn_env={:?})",
                 cfg.level_name,
                 [
-                    arr[0].summary.raw_besr_db,
-                    arr[1].summary.raw_besr_db,
-                    arr[2].summary.raw_besr_db,
-                    arr[3].summary.raw_besr_db,
+                    arr[0].summary.domains.phase_lock_db,
+                    arr[1].summary.domains.phase_lock_db,
+                    arr[2].summary.domains.phase_lock_db,
+                    arr[3].summary.domains.phase_lock_db,
                 ],
                 [
-                    arr[0].summary.ltas_max_db,
-                    arr[1].summary.ltas_max_db,
-                    arr[2].summary.ltas_max_db,
-                    arr[3].summary.ltas_max_db,
+                    arr[0].summary.domains.tone_ltas_db,
+                    arr[1].summary.domains.tone_ltas_db,
+                    arr[2].summary.domains.tone_ltas_db,
+                    arr[3].summary.domains.tone_ltas_db,
                 ],
                 [
-                    arr[0].summary.mr_iir,
-                    arr[1].summary.mr_iir,
-                    arr[2].summary.mr_iir,
-                    arr[3].summary.mr_iir,
-                ],
-                [
-                    arr[0].summary.seg_esr_db,
-                    arr[1].summary.seg_esr_db,
-                    arr[2].summary.seg_esr_db,
-                    arr[3].summary.seg_esr_db,
+                    arr[0].summary.domains.dyn_env_db,
+                    arr[1].summary.domains.dyn_env_db,
+                    arr[2].summary.domains.dyn_env_db,
+                    arr[3].summary.domains.dyn_env_db,
                 ]
             ));
         }
@@ -353,10 +342,10 @@ pub(crate) fn log_level_summary(fixture_id: &str, rep: &LevelEvaluationReport, s
             row[1].tier,
             row[2].tier,
             row[3].tier,
-            row[0].summary.besr_db,
-            row[1].summary.besr_db,
-            row[2].summary.besr_db,
-            row[3].summary.besr_db,
+            row[0].summary.domains.phase_lock_db,
+            row[1].summary.domains.phase_lock_db,
+            row[2].summary.domains.phase_lock_db,
+            row[3].summary.domains.phase_lock_db,
             row[0].holdout_besr_db,
             row[0].holdout_pass,
             row[1].holdout_besr_db,
@@ -365,14 +354,14 @@ pub(crate) fn log_level_summary(fixture_id: &str, rep: &LevelEvaluationReport, s
             row[2].holdout_pass,
             row[3].holdout_besr_db,
             row[3].holdout_pass,
-            row[0].summary.ltas_max_db,
-            row[1].summary.ltas_max_db,
-            row[2].summary.ltas_max_db,
-            row[3].summary.ltas_max_db,
-            row[0].summary.mr_iir,
-            row[1].summary.mr_iir,
-            row[2].summary.mr_iir,
-            row[3].summary.mr_iir,
+            row[0].summary.domains.tone_ltas_db,
+            row[1].summary.domains.tone_ltas_db,
+            row[2].summary.domains.tone_ltas_db,
+            row[3].summary.domains.tone_ltas_db,
+            row[0].summary.domains.dyn_env_db,
+            row[1].summary.domains.dyn_env_db,
+            row[2].summary.domains.dyn_env_db,
+            row[3].summary.domains.dyn_env_db,
             row[0].lufs,
             row[1].lufs,
             row[2].lufs,

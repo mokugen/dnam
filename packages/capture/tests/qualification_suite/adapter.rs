@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use dnam_capture::metrics::repeatability::{
-    TargetRepeatabilityProfile, build_repeatability_probe_stream,
+    TargetRepeatabilityProfile, build_r3_repeatability_probe_stream,
 };
 use dnam_capture::proj::DnamProjManifest;
 use dnam_capture::realign_fractional_kaiser64;
@@ -332,13 +332,13 @@ pub(crate) fn measure_empirical_repeatability_at_setting<M: BlackBoxModel>(
     ctrls: &[f32],
     align: (f64, f64, bool, bool),
 ) -> [TargetRepeatabilityProfile; 2] {
-    let (probe_dry, probe_windows, late_tail_window) = build_repeatability_probe_stream(48_000.0);
-    let in_1: Vec<f32> = probe_dry.iter().map(|lr| lr[0]).collect();
+    let bundle = build_r3_repeatability_probe_stream(48_000.0);
+    let in_1: Vec<f32> = bundle.stream.iter().map(|lr| lr[0]).collect();
     let need_stereo_in = matches!(
         topology,
         TopologyProbeMode::TrueStereo2To2 | TopologyProbeMode::DualInToMono2To1
     );
-    let in_2 = need_stereo_in.then(|| probe_dry.iter().map(|lr| lr[1]).collect());
+    let in_2 = need_stereo_in.then(|| bundle.stream.iter().map(|lr| lr[1]).collect());
     let resp = adapter
         .render_stem(&StemStimulus {
             stem_id: "qualify_repeatability_probe".to_string(),
@@ -355,21 +355,12 @@ pub(crate) fn measure_empirical_repeatability_at_setting<M: BlackBoxModel>(
     let (lag, ppm, inv_l, inv_r) = align;
     let al_l = realign_fractional_kaiser64(&resp.out_1, lag, ppm, inv_l);
     let wl: Vec<f64> = al_l.into_iter().map(f64::from).collect();
-    let prof_l = TargetRepeatabilityProfile::from_probe_response(
-        &wl,
-        &probe_windows,
-        late_tail_window,
-        48_000.0,
-    );
+    let prof_l =
+        TargetRepeatabilityProfile::from_r3_probe_response(&bundle, &wl, None, 48_000.0, false);
     let prof_r = resp.out_2.as_deref().map_or(prof_l, |o2| {
         let al_r = realign_fractional_kaiser64(o2, lag, ppm, inv_r);
         let wr: Vec<f64> = al_r.into_iter().map(f64::from).collect();
-        TargetRepeatabilityProfile::from_probe_response(
-            &wr,
-            &probe_windows,
-            late_tail_window,
-            48_000.0,
-        )
+        TargetRepeatabilityProfile::from_r3_probe_response(&bundle, &wr, None, 48_000.0, false)
     });
     [prof_l, prof_r]
 }

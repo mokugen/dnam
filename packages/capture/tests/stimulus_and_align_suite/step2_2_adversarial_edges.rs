@@ -21,12 +21,13 @@ use dnam_capture::proj::{
     DnamProjManifest, DnamProjView, INPC_MONO_BYTES, INPC_STEREO_BYTES, ProjChunkKind,
     decode_proj_inpc_f32, decode_proj_stmc_f32, verify_proj_inpc_capsule, verify_proj_stmc_capsule,
 };
+use dnam_capture::solver::{SolverOptions, SolverQualityMode};
 use dnam_capture::stimulus::{
     AdaptiveStimulusController, AdaptiveTrainingOptions, BatchStimulusOptions, CaptureWarning,
     ExcitationBranch, KnobAcousticClass, LtvRegime, PEDESTAL_BIN_MONO, StimulusConfig,
     TopologyProbeMode, build_disjoint_comb_schedule, build_orthogonal_hadamard_diagonals,
     classify_knob_from_endpoint_probe, generate_stimulus_batch, solve_from_responses,
-    train_adaptive_target,
+    solve_from_responses_with_options, train_adaptive_target,
 };
 use dnam_capture::{
     CORESET_FP32_STEREO_BYTES, DistillationTarget, StemResponse, StemStimulus, StimulusFrame,
@@ -313,6 +314,72 @@ fn test_envelope_svf_ltv_regime_warning_and_two_level_pole_zoom() {
 }
 
 #[test]
+fn test_hadamard_law4d_early_stop_and_orthogonal_diagonals_fast_contract() {
+    use dnam_capture::stimulus::HadamardLaw4dTracker;
+
+    let diags = build_orthogonal_hadamard_diagonals(&[0, 1, 2, 3], &[0.3, 0.3, 0.3, 0.3]);
+    assert_eq!(
+        diags.len(),
+        2,
+        "must cap at <= 2 orthogonal Hadamard diagonals"
+    );
+    let dot: f32 = diags[0]
+        .iter()
+        .zip(&diags[1])
+        .map(|(&(_, s0), &(_, s1))| s0 * s1)
+        .sum();
+    assert!(
+        dot.abs() < 1.0e-6,
+        "Hadamard sign vectors must be orthogonal"
+    );
+
+    let mut tracker = HadamardLaw4dTracker::default();
+    for step in 0..HadamardLaw4dTracker::MIN_HADAMARD_FRAMES {
+        let stop = tracker.observe_frame(1.0e-6);
+        assert_eq!(stop, step + 1 == HadamardLaw4dTracker::MIN_HADAMARD_FRAMES);
+    }
+
+    let mut target = SeparableTwoKnobTarget;
+    let mut ctrl = AdaptiveStimulusController::new(StimulusConfig {
+        stem_id: "hadamard_diag_0".to_string(),
+        control_values: vec![0.0, 0.0],
+        sweep_end_control_values: Some(vec![1.0, 1.0]),
+        max_frames: 12,
+        max_tail_frames: 0,
+        ..StimulusConfig::default()
+    });
+    let mut last_resp = None;
+    while let Some(fr) = ctrl.next_frame(last_resp.as_ref()) {
+        last_resp = Some(target.render_frame(&fr).unwrap());
+    }
+    let meta = BTreeMap::from([
+        ("treble_gain".to_string(), serde_json::json!(1.0)),
+        ("bass_gain".to_string(), serde_json::json!(1.0)),
+    ]);
+    let (inpc_bytes, spec) = ctrl.seal_inpc_and_vault_spec(false, meta).unwrap();
+    let inpc = verify_proj_inpc_capsule(&inpc_bytes).unwrap();
+    let (dry_l, _) = decode_proj_inpc_f32(&inpc);
+    let wet_l: Vec<f32> = spec
+        .wet_coreset_fp32
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
+        .collect();
+    assert_eq!(wet_l.len(), dry_l.len());
+    let dot_dw: f64 = dry_l
+        .iter()
+        .zip(&wet_l)
+        .map(|(&d, &w)| f64::from(d) * f64::from(w))
+        .sum();
+    let ed: f64 = dry_l.iter().map(|&d| f64::from(d).powi(2)).sum();
+    let ew: f64 = wet_l.iter().map(|&w| f64::from(w).powi(2)).sum();
+    let coh = dot_dw / (ed * ew).sqrt().max(1.0e-18);
+    assert!(coh > 0.75, "Hadamard STMC coreset coherence={coh:.3}");
+}
+
+#[test]
+#[ignore = "multi-minute Mode-1 spectral-bus Hadamard solver E2E; run via moon run capture:qualify"]
 fn test_hadamard_law4d_early_stop_seals_matched_a5_coreset_and_orthogonal_diagonals() {
     // 1. Verify P = 4 coupled controls produce <= 2 orthogonal Walsh-Hadamard diagonals
     let diags = build_orthogonal_hadamard_diagonals(&[0, 1, 2, 3], &[0.3, 0.3, 0.3, 0.3]);
@@ -345,6 +412,11 @@ fn test_hadamard_law4d_early_stop_seals_matched_a5_coreset_and_orthogonal_diagon
         &AdaptiveTrainingOptions {
             max_frames_per_stem: 18,
             run_live_null_test: false,
+            coreset_frames_48k: dnam_capture::CORESET_FP32_MIN_FRAMES_PER_STEM,
+            quality_mode: SolverQualityMode::ThresholdStop {
+                target_slack_milli_db: 0,
+                max_polish_iters: 1,
+            },
             ..AdaptiveTrainingOptions::default()
         },
     )
@@ -455,6 +527,11 @@ fn test_zero_name_heuristic_delay_knob_probing_and_signal_probe_classification()
             prefer_mode_b: false,
             max_frames_per_stem: 2,
             run_live_null_test: false,
+            coreset_frames_48k: dnam_capture::CORESET_FP32_MIN_FRAMES_PER_STEM,
+            quality_mode: SolverQualityMode::ThresholdStop {
+                target_slack_milli_db: 0,
+                max_polish_iters: 1,
+            },
             ..AdaptiveTrainingOptions::default()
         },
     )
@@ -523,8 +600,13 @@ fn test_trails_switch_and_freeze_window_capture_mode2() {
             target.render_stem(s).unwrap()
         })
         .collect();
-    let solved = solve_from_responses(manifest, &[(&batch, &resps)], None)
-        .expect("Mode 2 solve with trails switch");
+    let solved = solve_from_responses_with_options(
+        manifest,
+        &[(&batch, &resps)],
+        None,
+        SolverOptions::fast_threshold_stop(),
+    )
+    .expect("Mode 2 solve with trails switch");
     let crypto = DefaultCryptoProvider::default();
     let v2 = DnamProjView::from_bytes(&solved.proj_bytes, &crypto).unwrap();
     let f_reg = v2
@@ -548,6 +630,11 @@ fn test_trails_switch_capture_mode1() {
             prefer_mode_b: true,
             max_frames_per_stem: 1,
             run_live_null_test: false,
+            coreset_frames_48k: dnam_capture::CORESET_FP32_MIN_FRAMES_PER_STEM,
+            quality_mode: SolverQualityMode::ThresholdStop {
+                target_slack_milli_db: 0,
+                max_polish_iters: 1,
+            },
             ..AdaptiveTrainingOptions::default()
         },
     )
@@ -564,6 +651,7 @@ fn test_trails_switch_capture_mode1() {
 }
 
 #[test]
+#[ignore = "full 96 kHz Mode 2 dual convergence solve; run via moon run capture:qualify"]
 fn test_mode2_batch_96khz_switches_mode_b_controls_and_bulk_latency_alignment() {
     let mut manifest = DnamProjManifest::default_reference();
     manifest.base.controls_schema = vec![

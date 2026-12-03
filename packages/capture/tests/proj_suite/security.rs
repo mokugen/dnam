@@ -15,14 +15,15 @@ use dnam_capture::proj::{
     PROJ_FLAG_HAS_RAW_STEMS, PROJ_FLAG_HAS_WGHT, PROJ_STAT_BYTES_ULTRA, ProjChunkInput,
     ProjChunkKind, STMC_FLAG_ENABLED, STMC_FLAG_MODE_A_SWEEP, STMC_FLAG_STAR_CENTER,
     STMC_FLAG_STEREO, STMC_MONO_BYTES, STMC_STEREO_BYTES, StemProvenance, StemRegistryEntry,
-    StmcTrajectoryWindow, VaultCaptureSpec, add_capture, build_dnam_proj_container,
+    StmcTrajectoryWindow, VaultCaptureSpec, add_capture_with_options, build_dnam_proj_container,
     build_dnam_proj_container_with_cp1, build_proj_inpc_capsule, build_proj_stmc_capsule,
-    compact_to_capsules, export_runtime_dnam, parse_proj_manifest_range, remove_capture,
-    replace_capture, set_capture_enabled, set_stmc_capsule_enabled_flag, verify_proj_inpc_capsule,
-    verify_proj_stat_uplo_u, verify_proj_stmc_capsule,
+    compact_to_capsules, export_runtime_dnam, parse_proj_manifest_range,
+    remove_capture_with_options, replace_capture_with_options, set_capture_enabled_with_options,
+    set_stmc_capsule_enabled_flag, verify_proj_inpc_capsule, verify_proj_stat_uplo_u,
+    verify_proj_stmc_capsule,
 };
 use dnam_capture::{
-    CORESET_FP32_FRAMES_PER_STEM, CaptureBitDepth, DistillationTarget, StemStimulus,
+    CORESET_FP32_FRAMES_PER_STEM, CaptureBitDepth, DistillationTarget, SolverOptions, StemStimulus,
 };
 
 fn fp32_bytes(samples: &[f32]) -> Vec<u8> {
@@ -459,7 +460,8 @@ fn test_two_path_capture_vault_editing_and_wav_subsample_alignment() {
         emr_velocity: 0.0,
     };
 
-    let proj_s0 = add_capture(
+    let fast_opts = SolverOptions::fast_threshold_stop();
+    let proj_s0 = add_capture_with_options(
         &empty_proj,
         VaultCaptureSpec {
             stem_id: String::from("star_0"),
@@ -487,6 +489,7 @@ fn test_two_path_capture_vault_editing_and_wav_subsample_alignment() {
             optional_spcm: Some(make_spcm_chunk(&wet_0[..256])),
         },
         Some(&inpc_0),
+        SolverOptions::default(),
     )
     .unwrap();
 
@@ -558,7 +561,7 @@ fn test_two_path_capture_vault_editing_and_wav_subsample_alignment() {
         window_weight: 1.0,
         emr_velocity: 0.0,
     };
-    let proj_s0_s1 = add_capture(
+    let proj_s0_s1 = add_capture_with_options(
         &proj_s0,
         VaultCaptureSpec {
             stem_id: String::from("off_1"),
@@ -586,6 +589,7 @@ fn test_two_path_capture_vault_editing_and_wav_subsample_alignment() {
             optional_spcm: None,
         },
         None,
+        fast_opts,
     )
     .unwrap();
     let view_s0_s1 = DnamProjView::from_bytes(&proj_s0_s1, &crypto).unwrap();
@@ -701,10 +705,11 @@ fn test_two_path_capture_vault_editing_and_wav_subsample_alignment() {
     );
 
     // Duplicate stem_id or missing stem_id must fail closed
-    assert!(remove_capture(&proj_s0_s1, "missing_stem").is_err());
+    assert!(remove_capture_with_options(&proj_s0_s1, "missing_stem", fast_opts).is_err());
 
     // Disabling off_1 tightens safe_clamped_range back to [5.0, 5.0] and active_options to ["Clean"]
-    let proj_off1_disabled = set_capture_enabled(&proj_s0_s1, "off_1", false).unwrap();
+    let proj_off1_disabled =
+        set_capture_enabled_with_options(&proj_s0_s1, "off_1", false, fast_opts).unwrap();
     let view_disabled = DnamProjView::from_bytes(&proj_off1_disabled, &crypto).unwrap();
     assert_eq!(
         view_disabled.manifest.base.controls_schema[0].safe_clamped_range,
@@ -716,8 +721,9 @@ fn test_two_path_capture_vault_editing_and_wav_subsample_alignment() {
     );
 
     // Re-enabling off_1 widens back to [5.0, 8.0], then removing off_1 leaves star_0 cleanly
-    let proj_reenabled = set_capture_enabled(&proj_off1_disabled, "off_1", true).unwrap();
-    let proj_removed = remove_capture(&proj_reenabled, "off_1").unwrap();
+    let proj_reenabled =
+        set_capture_enabled_with_options(&proj_off1_disabled, "off_1", true, fast_opts).unwrap();
+    let proj_removed = remove_capture_with_options(&proj_reenabled, "off_1", fast_opts).unwrap();
     let view_removed = DnamProjView::from_bytes(&proj_removed, &crypto).unwrap();
     assert_eq!(view_removed.manifest.stems_registry.len(), 1);
 
@@ -731,7 +737,7 @@ fn test_two_path_capture_vault_editing_and_wav_subsample_alignment() {
         window_weight: 1.0,
         emr_velocity: 0.0,
     };
-    let proj_replaced = replace_capture(
+    let proj_replaced = replace_capture_with_options(
         &proj_removed,
         "star_0",
         VaultCaptureSpec {
@@ -759,6 +765,7 @@ fn test_two_path_capture_vault_editing_and_wav_subsample_alignment() {
             wet_coreset_fp32: fp32_bytes(&wet_0_new),
             optional_spcm: None,
         },
+        fast_opts,
     )
     .unwrap();
     let view_replaced = DnamProjView::from_bytes(&proj_replaced, &crypto).unwrap();

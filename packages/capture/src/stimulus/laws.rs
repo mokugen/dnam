@@ -6,7 +6,7 @@
 //! Canonical Reference: `docs/specs/training/capture_and_alignment.md`
 //! (`ref[train.capture.excitation.codesigned]`, `ref[train.capture.planner.schedule]`).
 
-use crate::metrics::canonical_ltas_33_centers_hz;
+use dnam_train::losses::canonical_ltas_33_centers_hz;
 
 use super::fft::{CYCLIC_WINDOW_SAMPLES, DisjointCombSchedule, PEDESTAL_BIN_MONO, rfft_bins};
 use super::waveforms::ActivePrimitiveKind;

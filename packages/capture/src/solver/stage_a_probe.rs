@@ -251,10 +251,18 @@ pub fn pass1_hint_from_manifest(manifest: &DnamProjManifest) -> Pass1PhysicsHint
                 }
             }
         }
-        if (!has_schoukens || ep.law0a_ltv_flag)
-            && let Some(&r) = ep.lfo_freqs_hz.iter().find(|&&v| v.is_finite() && v > 0.0)
-        {
-            hint.modulation_rate_hz = Some(f64::from(r));
+        if !has_schoukens || ep.law0a_ltv_flag {
+            let mut slot = 0usize;
+            for &r in &ep.lfo_freqs_hz {
+                let rf = f64::from(r);
+                if rf.is_finite() && rf > 0.0 && slot < 4 {
+                    hint.lfo_freqs_hz[slot] = rf;
+                    slot += 1;
+                }
+            }
+            if hint.lfo_freqs_hz[0] > 0.0 {
+                hint.modulation_rate_hz = Some(hint.lfo_freqs_hz[0]);
+            }
         }
         if ep.edc_t60_s.is_finite() {
             if ep.edc_t60_s > 0.0 {

@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 
 use dnam_capture::proj::{DnamProjManifest, DnamProjView, ProjChunkKind};
+use dnam_capture::solver::SolverQualityMode;
 use dnam_capture::stimulus::{
     AdaptiveTrainingOptions, BatchStimulusOptions, TopologyProbeMode, generate_stimulus_batch,
     run_live_null_test_and_autopatch, solve_from_responses, train_adaptive_target,
@@ -92,6 +93,7 @@ impl DistillationTarget for StereoRightMismatchTarget {
 }
 
 #[test]
+#[ignore = "full 2x Mode-2 live-null stereo rollback E2E; run via moon run capture:qualify"]
 fn test_live_null_test_stereo_out2_sensitivity_stat_preservation_and_nonstationary_rollback() {
     let mut manifest = DnamProjManifest::default_reference();
     manifest.base.io_config.inputs = 1;
@@ -217,6 +219,11 @@ fn test_mode1_streaming_prefer_mode_b_stationary_stops() {
             run_live_null_test: false,
             null_test_autopatch_threshold_db: -60.0,
             calb: Some(super::dual_mode_and_align::sample_calb()),
+            coreset_frames_48k: dnam_capture::CORESET_FP32_MIN_FRAMES_PER_STEM,
+            quality_mode: SolverQualityMode::ThresholdStop {
+                target_slack_milli_db: 0,
+                max_polish_iters: 1,
+            },
             ..AdaptiveTrainingOptions::default()
         },
     )

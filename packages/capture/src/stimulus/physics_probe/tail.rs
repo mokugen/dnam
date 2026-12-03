@@ -163,43 +163,10 @@ fn estimate_rt60_ms(env_ms: &[f64], comb_rms: f64) -> f64 {
     }
 }
 
-/// Estimates dominant LFO rate (`Hz`) and modulation depth across `1 ms` RMS envelope bins.
+/// Estimates dominant LFO rate (`Hz`) and modulation depth across `1 ms` RMS envelope bins via
+/// [`super::lfo_tracker::estimate_lfo_modulation_1khz`].
 pub(super) fn estimate_lfo_modulation(env_ms: &[f64]) -> (f64, f64) {
-    if env_ms.len() < 200 {
-        return (0.0, 0.0);
-    }
-    let mean = (env_ms.iter().sum::<f64>() / (env_ms.len() as f64)).max(1.0e-9);
-    let norm: Vec<f64> = env_ms.iter().map(|&e| (e / mean) - 1.0).collect();
-    let var: f64 = norm.iter().map(|&x| x * x).sum::<f64>() / (norm.len() as f64);
-    let depth = var.sqrt().clamp(0.0, 1.0);
-    if depth < 0.04 {
-        return (0.0, depth);
-    }
-    let (mut best_hz, mut best_pow, mut sum_pow, mut count, mut hz) =
-        (0.0_f64, 0.0_f64, 0.0_f64, 0usize, 0.4_f64);
-    while hz <= 14.0 {
-        let (mut re, mut im) = (0.0_f64, 0.0_f64);
-        let w = 2.0 * std::f64::consts::PI * hz * 1.0e-3;
-        for (t, &x) in norm.iter().enumerate() {
-            let (s, c) = (w * (t as f64)).sin_cos();
-            re += x * c;
-            im += x * s;
-        }
-        let p = re * re + im * im;
-        if p > best_pow {
-            best_pow = p;
-            best_hz = hz;
-        }
-        sum_pow += p;
-        count += 1;
-        hz += 0.25;
-    }
-    let avg_pow = sum_pow / (count.max(1) as f64);
-    if best_pow > 2.8 * avg_pow {
-        (best_hz, depth)
-    } else {
-        (0.0, depth)
-    }
+    super::lfo_tracker::estimate_lfo_modulation_1khz(env_ms)
 }
 
 /// Detects short slapback/doubler reflections (`1.5..22 ms`) and stereo chorus LFO modulation.

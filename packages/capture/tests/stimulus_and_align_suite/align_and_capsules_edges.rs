@@ -286,6 +286,7 @@ fn test_proj_manifest_schema_validation_and_jcs_edges() {
         active_stem_count: 1,
         total_solve_ms: -0.5,
         tier_esr_db: [-40.0; 4],
+        fidelity_advisory: None,
     });
     assert!(m.validate().is_err());
 
@@ -660,10 +661,11 @@ impl dnam_capture::DistillationTarget for CoupledTiltTarget {
 fn test_coupled_hadamard_diagonals_stereo_pad_and_batch_guards() {
     use dnam_capture::DistillationTarget;
     use dnam_capture::align::generate_mic_pad_probe_400ms;
+    use dnam_capture::solver::SolverOptions;
     use dnam_capture::stimulus::{
         AdaptiveStimulusController, AdaptiveTrainingOptions, BatchStimulusOptions, StimulusConfig,
         TopologyProbeMode, generate_refinement_stimulus_batch, generate_stimulus_batch,
-        recapture_clipped_stem, solve_from_responses, train_adaptive_target,
+        recapture_clipped_stem_with_options, solve_from_responses, train_adaptive_target,
     };
     use dnam_engine::schema::ControlSchemaDef;
 
@@ -696,6 +698,11 @@ fn test_coupled_hadamard_diagonals_stereo_pad_and_batch_guards() {
             prefer_mode_b: true,
             max_frames_per_stem: 2,
             run_live_null_test: false,
+            coreset_frames_48k: dnam_capture::CORESET_FP32_MIN_FRAMES_PER_STEM,
+            quality_mode: dnam_capture::solver::SolverQualityMode::ThresholdStop {
+                target_slack_milli_db: 0,
+                max_polish_iters: 1,
+            },
             ..AdaptiveTrainingOptions::default()
         },
     )
@@ -721,12 +728,13 @@ fn test_coupled_hadamard_diagonals_stereo_pad_and_batch_guards() {
     meta.insert("treble_tilt".to_string(), serde_json::json!(0.5));
     let (_, st_spec) = ctrl_st.seal_inpc_and_vault_spec(false, meta).unwrap();
     assert_eq!(st_spec.wet_coreset_fp32.len(), CORESET_FP32_STEREO_BYTES);
-    let (_, st_cal) = recapture_clipped_stem(
+    let (_, st_cal) = recapture_clipped_stem_with_options(
         &rep.proj_bytes,
         "stop_ctrl_0_1",
         &probe,
         &padded_probe,
         st_spec,
+        SolverOptions::fast_threshold_stop(),
     )
     .expect("stereo pad recapture");
     assert!((st_cal.pad_attenuation_db - (-10.0)).abs() <= 0.1);

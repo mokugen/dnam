@@ -333,6 +333,7 @@ fn verify_decorator_resilience<M: BlackBoxModel>(label: &str, model: M) -> Vec<u
 }
 
 #[test]
+#[ignore = "full 4-tier hardware fault decorator E2E; run via moon run capture:qualify"]
 fn test_hardware_fault_decorator_01_tube_thermal_solver_resilience() {
     // verify[train.pipeline.fixtures-matrix]
     let _ = verify_decorator_resilience(
@@ -542,16 +543,19 @@ fn assert_case_09_multirate_sr(capture_sr: u32) {
 }
 
 #[test]
+#[ignore = "full 4-tier multirate 44.1 kHz E2E capture; run via moon run capture:qualify"]
 fn test_case_09_multirate_44k1() {
     assert_case_09_multirate_sr(44_100);
 }
 
 #[test]
+#[ignore = "full 4-tier multirate 96 kHz + 4x bounce E2E capture; run via moon run capture:qualify"]
 fn test_case_09_multirate_96k_and_4x_bounce() {
     assert_case_09_multirate_sr(96_000);
 }
 
 #[test]
+#[ignore = "full 4-tier polarity/DC/fuzz E2E capture; run via moon run capture:qualify"]
 fn test_case_11_polarity_dc_offset_and_extreme_overdrive_numerical_envelope() {
     let proj_bytes = verify_decorator_resilience(
         "case11_polarity_dc_fuzz",
@@ -621,3 +625,8 @@ fn test_case_11_polarity_dc_offset_and_extreme_overdrive_numerical_envelope() {
         );
     }
 }
+
+#[path = "adversaries_and_topologies/lfo_brake_and_beat_e2e.rs"]
+mod lfo_brake_and_beat_e2e;
+#[path = "adversaries_and_topologies/lfo_skew_e2e.rs"]
+pub(crate) mod lfo_skew_e2e;

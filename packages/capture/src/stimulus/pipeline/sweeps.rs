@@ -564,6 +564,23 @@ mod tests {
                 internal_nodes: BTreeMap::new(),
             })
         }
+
+        fn render_frame(
+            &mut self,
+            frame: &crate::targets::StimulusFrame,
+        ) -> Result<StemResponse, DnamError> {
+            self.render_stem(&crate::targets::StemStimulus {
+                stem_id: format!("f_{}", frame.frame_index),
+                sample_rate_hz: frame.sample_rate_hz,
+                in_1: frame.in_1.clone(),
+                in_2: frame.in_2.clone(),
+                in_3: frame.in_3.clone(),
+                in_4: frame.in_4.clone(),
+                control_values: frame.control_values.clone(),
+                control_trajectories: frame.control_trajectories.clone(),
+                freeze_transition_window: None,
+            })
+        }
     }
 
     fn mk_range(id: &str, default_val: f32) -> ControlSchemaDef {
@@ -693,5 +710,103 @@ mod tests {
         )
         .unwrap();
         assert_eq!((had_b.len(), run_b), (1, 1));
+    }
+
+    #[test]
+    fn test_closed_loop_sweeps_stops_and_switches_without_fullband() {
+        let mut manifest = DnamProjManifest::default_reference();
+        manifest.base.controls_schema = vec![
+            mk_range("a", 0.50),
+            ControlSchemaDef {
+                id: "mode".to_string(),
+                name: "Mode".to_string(),
+                kind: ControlKind::Switch,
+                unit: None,
+                lobatto_degree: None,
+                anchor_nodes_norm: None,
+                declared_range: None,
+                safe_clamped_range: None,
+                default: serde_json::json!(0),
+                conditional_bounds: Vec::new(),
+                represented_switch_options: None,
+                declared_options: Some(vec!["Clean".to_string(), "Drive".to_string()]),
+                active_options: Some(vec!["Clean".to_string(), "Drive".to_string()]),
+                clamp_warning: None,
+                calibration: None,
+                ui_hints: ControlUiHints::default(),
+                user_metadata: BTreeMap::new(),
+            },
+        ];
+        let seed_256 = deterministic_seed_256(0x7002);
+        let probe_sched = build_disjoint_comb_schedule(
+            48_000,
+            false,
+            Some(PEDESTAL_BIN_MONO),
+            &BTreeSet::new(),
+            &[],
+        );
+        let amps: Vec<(usize, f64)> = probe_sched.carrier_bins.iter().map(|&b| (b, 1.0)).collect();
+        let mut probe_dry = synthesize_cyclic_comb_frame(
+            &amps,
+            Some(PEDESTAL_BIN_MONO),
+            0.05,
+            0.16,
+            ADC_PEAK_GOVERNOR_FS,
+            &[0.0; 64],
+        )
+        .samples;
+        probe_dry.resize(10 * ADAPTIVE_FRAME_SAMPLES, 0.0);
+        let mut target = GainTarget;
+        let base_ctrls = [0.50_f32, 0.0];
+        let (star_probe_wet_l, _) = render_endpoint_probe_48k(
+            &mut target,
+            &probe_dry,
+            48_000,
+            crate::stimulus::laws::TopologyProbeMode::Mono1To1,
+            &base_ctrls,
+        )
+        .unwrap();
+        let opts_cl = AdaptiveTrainingOptions {
+            max_frames_per_stem: 6,
+            fixed_duration: true,
+            prefer_mode_b: false,
+            ..Default::default()
+        };
+        let ctx_cl = SweepCaptureContext {
+            manifest: &manifest,
+            options: &opts_cl,
+            base_ctrls: &base_ctrls,
+            seed_256: &seed_256,
+            probe_sched: &probe_sched,
+            probe_dry_l_48k: &probe_dry,
+            star_probe_wet_l: &star_probe_wet_l,
+            full_dry_pair: &None,
+            full_dry_aux: &None,
+            shared_align_stereo: SharedStemAlignment {
+                lag_samples: 0.0,
+                clock_drift_ppm: 0.0,
+                invert_l: false,
+                invert_r: false,
+            },
+            shared_align: Some((0.0, false)),
+            star_tilt: 0.0,
+            noise_floor_dbfs: -100.0,
+        };
+        let sw_cl = capture_range_and_switch_stems(&mut target, &ctx_cl).unwrap();
+        assert_eq!(sw_cl.specs.len(), 2);
+
+        let opts_b = AdaptiveTrainingOptions {
+            prefer_mode_b: true,
+            ..opts_cl
+        };
+        let sw_b = capture_range_and_switch_stems(
+            &mut target,
+            &SweepCaptureContext {
+                options: &opts_b,
+                ..ctx_cl
+            },
+        )
+        .unwrap();
+        assert_eq!(sw_b.specs.len(), 3);
     }
 }

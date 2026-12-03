@@ -366,7 +366,21 @@ mod tests {
             Ok(StemResponse {
                 stem_id: s.stem_id.clone(),
                 sample_rate_hz: s.sample_rate_hz,
-                out_1: s.in_1.clone(),
+                out_1: s.in_1.iter().map(|&x| 0.8 * x).collect(),
+                out_2: None,
+                out_3: None,
+                out_4: None,
+                internal_nodes: BTreeMap::new(),
+            })
+        }
+        fn render_frame(
+            &mut self,
+            f: &crate::targets::StimulusFrame,
+        ) -> Result<StemResponse, DnamError> {
+            Ok(StemResponse {
+                stem_id: format!("frame_{}", f.frame_index),
+                sample_rate_hz: f.sample_rate_hz,
+                out_1: f.in_1.iter().map(|&x| 0.8 * x).collect(),
                 out_2: None,
                 out_3: None,
                 out_4: None,
@@ -376,15 +390,40 @@ mod tests {
     }
 
     #[test]
-    fn test_train_adaptive_target_rejects_invalid_sample_rate() {
+    fn test_train_adaptive_target_rejects_invalid_sample_rate_and_runs_closed_loop_calb() {
         let mut target = DummyTarget;
-        let opts = AdaptiveTrainingOptions {
+        let bad = AdaptiveTrainingOptions {
             sample_rate_hz: 4_000,
             ..Default::default()
         };
         assert!(matches!(
-            train_adaptive_target(DnamProjManifest::default_reference(), &mut target, &opts),
+            train_adaptive_target(DnamProjManifest::default_reference(), &mut target, &bad),
             Err(DnamError::InvalidSampleRate(4_000))
         ));
+
+        let calb = CalbChunk64B {
+            sample_rate_device_hz: 48_000,
+            bit_depth_code: 4,
+            polarity_inverted: false,
+            loopback_lag_samples: 0.0,
+            signed_gain: 1.0,
+            input_reference_dbfs: -18.0,
+            noise_floor_dbfs: -100.0,
+        };
+        let opts = AdaptiveTrainingOptions {
+            max_frames_per_stem: 2,
+            run_live_null_test: false,
+            calb: Some(calb),
+            quality_mode: SolverQualityMode::ThresholdStop {
+                target_slack_milli_db: 0,
+                max_polish_iters: 1,
+            },
+            ..Default::default()
+        };
+        let rep = train_adaptive_target(DnamProjManifest::default_reference(), &mut target, &opts)
+            .unwrap();
+        assert_eq!(rep.stem_count, 1);
+        assert!(rep.null_test.is_none());
+        assert!(!rep.runtime_dnam_bytes.is_empty());
     }
 }

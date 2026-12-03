@@ -8,12 +8,13 @@ use dnam_capture::proj::{
     CalbChunk64B, DnamProjManifest, DnamProjPreamble, DnamProjView, PROJ_AUTH_RECORD_BYTES,
     PROJ_FLAG_COMPACTED_CAPSULES, PROJ_FLAG_HAS_CALIBRATION, ProjAuthRecord, ProjChunkDirEntry,
     ProjChunkInput, ProjChunkKind, StemProvenance, StmcTrajectoryWindow, VaultCaptureSpec,
-    add_capture, attach_proj_auth_signature, build_dnam_proj_container,
+    add_capture_with_options, attach_proj_auth_signature, build_dnam_proj_container,
     build_dnam_proj_container_with_cp1, build_proj_inpc_capsule, compact_to_capsules,
-    compute_proj_header_crc32c, export_runtime_dnam, parse_proj_manifest_range, remove_capture,
-    replace_capture, set_capture_enabled, verify_dnam_bin_zero_dc,
+    compute_proj_header_crc32c, export_runtime_dnam, parse_proj_manifest_range,
+    remove_capture_with_options, replace_capture_with_options, set_capture_enabled_with_options,
+    verify_dnam_bin_zero_dc,
 };
-use dnam_capture::{CORESET_FP32_FRAMES_PER_STEM, CORESET_FP32_MONO_BYTES};
+use dnam_capture::{CORESET_FP32_FRAMES_PER_STEM, CORESET_FP32_MONO_BYTES, SolverOptions};
 use dnam_train::{Pass5EmitConfig, SonaModelF64, encode_model_to_dnam_bin};
 
 fn fp32_bytes(samples: &[f32]) -> Vec<u8> {
@@ -375,63 +376,71 @@ fn mk_stereo_vault_spec(
 #[test]
 fn test_proj_vault_stereo_add_and_mutation_errors() {
     let (_crypto, empty_proj, inpc_stereo, stereo_fp32, _) = setup_stereo_vault_fixture();
+    let fast_opts = SolverOptions::fast_threshold_stop();
     assert!(
-        add_capture(
+        add_capture_with_options(
             &empty_proj,
             mk_stereo_vault_spec(&stereo_fp32, "s0", true, 5.0, true),
-            None
+            None,
+            fast_opts
         )
         .is_err()
     );
 
-    let p1 = add_capture(
+    let p1 = add_capture_with_options(
         &empty_proj,
         mk_stereo_vault_spec(&stereo_fp32, "s0", true, 5.0, true),
         Some(&inpc_stereo),
+        fast_opts,
     )
     .unwrap();
 
     assert!(
-        add_capture(
+        add_capture_with_options(
             &p1,
             mk_stereo_vault_spec(&stereo_fp32, "s0", false, 2.0, false),
-            None
+            None,
+            fast_opts
         )
         .is_err()
     );
-    assert!(remove_capture(&p1, "missing_id").is_err());
+    assert!(remove_capture_with_options(&p1, "missing_id", fast_opts).is_err());
     assert!(
-        replace_capture(
+        replace_capture_with_options(
             &p1,
             "missing_id",
-            mk_stereo_vault_spec(&stereo_fp32, "x", false, 2.0, false)
+            mk_stereo_vault_spec(&stereo_fp32, "x", false, 2.0, false),
+            fast_opts
         )
         .is_err()
     );
-    assert!(set_capture_enabled(&p1, "missing_id", false).is_err());
+    assert!(set_capture_enabled_with_options(&p1, "missing_id", false, fast_opts).is_err());
 }
 
 #[test]
 fn test_proj_vault_star_promotion_and_mute_unmute() {
     let (crypto, empty_proj, inpc_stereo, stereo_fp32, _) = setup_stereo_vault_fixture();
-    let p1 = add_capture(
+    let fast_opts = SolverOptions::fast_threshold_stop();
+    let p1 = add_capture_with_options(
         &empty_proj,
         mk_stereo_vault_spec(&stereo_fp32, "s0", true, 5.0, true),
         Some(&inpc_stereo),
+        fast_opts,
     )
     .unwrap();
-    let p2 = add_capture(
+    let p2 = add_capture_with_options(
         &p1,
         mk_stereo_vault_spec(&stereo_fp32, "s1", true, 8.0, false),
         None,
+        fast_opts,
     )
     .unwrap();
     let v2 = DnamProjView::from_bytes(&p2, &crypto).unwrap();
     assert!(!v2.manifest.stems_registry[0].is_star_center);
     assert!(v2.manifest.stems_registry[1].is_star_center);
 
-    let p2_muted = set_capture_enabled(&p2, "s1", false).unwrap();
-    let p2_unmuted = set_capture_enabled(&p2_muted, "s1", true).unwrap();
+    let p2_muted = set_capture_enabled_with_options(&p2, "s1", false, fast_opts).unwrap();
+    let p2_unmuted = set_capture_enabled_with_options(&p2_muted, "s1", true, fast_opts).unwrap();
     let v_unmuted = DnamProjView::from_bytes(&p2_unmuted, &crypto).unwrap();
     assert!(v_unmuted.manifest.stems_registry[1].enabled);
 }
@@ -439,32 +448,36 @@ fn test_proj_vault_star_promotion_and_mute_unmute() {
 #[test]
 fn test_proj_vault_replace_and_remove_to_empty() {
     let (crypto, empty_proj, inpc_stereo, stereo_fp32, _) = setup_stereo_vault_fixture();
-    let p1 = add_capture(
+    let fast_opts = SolverOptions::fast_threshold_stop();
+    let p1 = add_capture_with_options(
         &empty_proj,
         mk_stereo_vault_spec(&stereo_fp32, "s0", true, 5.0, true),
         Some(&inpc_stereo),
+        fast_opts,
     )
     .unwrap();
-    let p2 = add_capture(
+    let p2 = add_capture_with_options(
         &p1,
         mk_stereo_vault_spec(&stereo_fp32, "s1", false, 2.0, false),
         None,
+        fast_opts,
     )
     .unwrap();
 
-    let p3 = replace_capture(
+    let p3 = replace_capture_with_options(
         &p2,
         "s1",
         mk_stereo_vault_spec(&stereo_fp32, "s1_rep", true, 9.0, false),
+        fast_opts,
     )
     .unwrap();
 
-    let p4 = remove_capture(&p3, "s1_rep").unwrap();
+    let p4 = remove_capture_with_options(&p3, "s1_rep", fast_opts).unwrap();
     let v4 = DnamProjView::from_bytes(&p4, &crypto).unwrap();
     assert_eq!(v4.manifest.stems_registry.len(), 1);
     assert!(v4.manifest.stems_registry[0].is_star_center);
 
-    let p_empty = remove_capture(&p4, "s0").unwrap();
+    let p_empty = remove_capture_with_options(&p4, "s0", fast_opts).unwrap();
     let v_empty = DnamProjView::from_bytes(&p_empty, &crypto).unwrap();
     assert!(v_empty.manifest.stems_registry.is_empty());
     assert_ne!(

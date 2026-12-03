@@ -14,8 +14,8 @@ use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 
 use dnam_capture::metrics::{
-    TargetRepeatabilityProfile, canonical_ltas_33_centers_hz, certify_4metric_universal,
-    verify_monotone_4tier_summaries,
+    TargetRepeatabilityProfile, UniversalUattEvalSpec, canonical_ltas_33_centers_hz,
+    certify_uatt_universal, check_uatt_adjacent_monotone,
 };
 use dnam_capture::proj::{
     DnamProjManifest, DnamProjView, ProjChunkKind, STMC_FLAG_WET_POLARITY_INVERTED,
@@ -361,23 +361,41 @@ fn verify_blind_nondefault_fit<M: BlackBoxModel>(
         let (mut ol, mut or_) = (vec![0.0_f32; dry.len()], vec![0.0_f32; dry.len()]);
         vm.process_block(&dry, &dry, &mut ol, &mut or_).unwrap();
         let mdl64: Vec<f64> = ol.iter().map(|&v| f64::from(v)).collect();
-        sums.push(certify_4metric_universal(
-            tier, &tgt64, &mdl64, &prof, 48_000.0, warmup,
-        ));
+        let dry64: Vec<f64> = dry.iter().map(|&v| f64::from(v)).collect();
+        sums.push(
+            certify_uatt_universal(UniversalUattEvalSpec {
+                tier,
+                dry: &dry64,
+                target_l: &tgt64,
+                target_r: &tgt64,
+                model_l: &mdl64,
+                model_r: &mdl64,
+                profile: &prof,
+                sample_rate_hz: 48_000.0,
+                warmup_samples: warmup,
+                is_stereo: false,
+                is_holdout: false,
+            })
+            .expect("uatt universal"),
+        );
     }
     let arr: [_; 4] = sums.try_into().unwrap();
     assert!(
-        verify_monotone_4tier_summaries(&arr),
+        check_uatt_adjacent_monotone(&arr),
         "{label} blind non-default fit failed 4-tier monotonicity: {arr:#?}"
     );
     assert!(
-        arr[3].besr_db <= min_ultra_besr_db,
-        "{label} blind non-default Ultra bESR {:.2} dB missed {min_ultra_besr_db:.2} dB",
-        arr[3].besr_db
+        arr[3].domains.phase_lock_db <= min_ultra_besr_db,
+        "{label} blind non-default Ultra phase_lock {:.2} dB missed {min_ultra_besr_db:.2} dB",
+        arr[3].domains.phase_lock_db
     );
     println!(
-        "[BLIND-NONDEFAULT] {label}: bESR=[{:.2}, {:.2}, {:.2}, {:.2}] LTAS(Ultra)={:.3} dB",
-        arr[0].besr_db, arr[1].besr_db, arr[2].besr_db, arr[3].besr_db, arr[3].ltas_max_db
+        "[BLIND-NONDEFAULT] {label}: phase_lock=[{:.2}, {:.2}, {:.2}, {:.2}] tone_ltas(Ultra)={:.3} dB",
+        arr[0].domains.phase_lock_db,
+        arr[1].domains.phase_lock_db,
+        arr[2].domains.phase_lock_db,
+        arr[3].domains.phase_lock_db,
+        arr[3].domains.tone_ltas_db
     );
 }
 
@@ -542,14 +560,21 @@ fn validate_unrecorded_settings<M: BlackBoxModel>(
                 .map(|&x| f64::from(eng.step_frame_sona(x, x, true)[0]))
                 .collect();
             let esr_frozen = broadband_esr_db(&actual_aligned, &frozen_mdl, warmup);
-            let frozen_sum = certify_4metric_universal(
+            let eval_dry64: Vec<f64> = eval_dry.iter().map(|&v| f64::from(v)).collect();
+            let frozen_sum = certify_uatt_universal(UniversalUattEvalSpec {
                 tier,
-                &actual_aligned,
-                &frozen_mdl,
-                &prof,
-                48_000.0,
-                warmup,
-            );
+                dry: &eval_dry64,
+                target_l: &actual_aligned,
+                target_r: &actual_aligned,
+                model_l: &frozen_mdl,
+                model_r: &frozen_mdl,
+                profile: &prof,
+                sample_rate_hz: 48_000.0,
+                warmup_samples: warmup,
+                is_stereo: false,
+                is_holdout: true,
+            })
+            .expect("uatt frozen");
             let e_frz: f64 = frozen_mdl[warmup..].iter().map(|v| v * v).sum();
             let frozen_rms_diff_db = (10.0 * ((e_frz + 1.0e-15) / (e_act + 1.0e-15)).log10()).abs();
 
@@ -562,28 +587,34 @@ fn validate_unrecorded_settings<M: BlackBoxModel>(
                 .map(|&x| f64::from(eng.step_frame_sona(x, x, true)[0]))
                 .collect();
             let esr_unrec = broadband_esr_db(&actual_aligned, &unrec_mdl, warmup);
-            let sum = certify_4metric_universal(
+            let sum = certify_uatt_universal(UniversalUattEvalSpec {
                 tier,
-                &actual_aligned,
-                &unrec_mdl,
-                &prof,
-                48_000.0,
-                warmup,
-            );
+                dry: &eval_dry64,
+                target_l: &actual_aligned,
+                target_r: &actual_aligned,
+                model_l: &unrec_mdl,
+                model_r: &unrec_mdl,
+                profile: &prof,
+                sample_rate_hz: 48_000.0,
+                warmup_samples: warmup,
+                is_stereo: false,
+                is_holdout: true,
+            })
+            .expect("uatt unrec");
             assert!(
-                sum.besr_db.is_finite() && sum.ltas_max_db.is_finite(),
+                sum.domains.phase_lock_db.is_finite() && sum.domains.tone_ltas_db.is_finite(),
                 "{label} {tag} {t_name} produced non-finite metrics against actual chain"
             );
             let e_mdl: f64 = unrec_mdl[warmup..].iter().map(|v| v * v).sum();
             let rms_diff_db = (10.0 * ((e_mdl + 1.0e-15) / (e_act + 1.0e-15)).log10()).abs();
             println!(
-                "[UNREC-VAL] {label} [{tag}] {t_name}: Unrec ESR={esr_unrec:.2} dB vs Frozen ESR={esr_frozen:.2} dB | bESR={:.2} vs {:.2} dB | dRMS={rms_diff_db:.2} (Frz {frozen_rms_diff_db:.2}) dB | Unrec LTAS={:.3} vs Frozen LTAS={:.3} dB | Unrec MR={:.3} vs Frozen MR={:.3}",
-                sum.besr_db,
-                frozen_sum.besr_db,
-                sum.ltas_max_db,
-                frozen_sum.ltas_max_db,
-                sum.mr_iir,
-                frozen_sum.mr_iir
+                "[UNREC-VAL] {label} [{tag}] {t_name}: Unrec ESR={esr_unrec:.2} dB vs Frozen ESR={esr_frozen:.2} dB | phase_lock={:.2} vs {:.2} dB | dRMS={rms_diff_db:.2} (Frz {frozen_rms_diff_db:.2}) dB | Unrec LTAS={:.3} vs Frozen LTAS={:.3} dB | Unrec Env={:.3} vs Frozen Env={:.3} dB",
+                sum.domains.phase_lock_db,
+                frozen_sum.domains.phase_lock_db,
+                sum.domains.tone_ltas_db,
+                frozen_sum.domains.tone_ltas_db,
+                sum.domains.dyn_env_db,
+                frozen_sum.domains.dyn_env_db
             );
             if rms_diff_db > 6.0 {
                 failures.push(format!(
@@ -591,18 +622,18 @@ fn validate_unrecorded_settings<M: BlackBoxModel>(
                 ));
             }
             let improves = (esr_unrec + 0.15 < esr_frozen)
-                || (sum.besr_db + 0.15 < frozen_sum.besr_db)
-                || (sum.mr_iir + 0.005 < frozen_sum.mr_iir
+                || (sum.domains.phase_lock_db + 0.15 < frozen_sum.domains.phase_lock_db)
+                || (sum.domains.dyn_env_db + 0.05 < frozen_sum.domains.dyn_env_db
                     && rms_diff_db <= frozen_rms_diff_db + 0.5);
             if !improves {
                 failures.push(format!(
-                    "{label} [{tag}] {t_name} at unrecorded setting did not improve over frozen StarCenter vs actual chain! (ESR {esr_unrec:.2} vs {esr_frozen:.2} dB, bESR {:.2} vs {:.2} dB, dRMS {rms_diff_db:.2} vs {frozen_rms_diff_db:.2} dB, LTAS {:.3} vs {:.3} dB, MR {:.3} vs {:.3})",
-                    sum.besr_db,
-                    frozen_sum.besr_db,
-                    sum.ltas_max_db,
-                    frozen_sum.ltas_max_db,
-                    sum.mr_iir,
-                    frozen_sum.mr_iir
+                    "{label} [{tag}] {t_name} at unrecorded setting did not improve over frozen StarCenter vs actual chain! (ESR {esr_unrec:.2} vs {esr_frozen:.2} dB, phase_lock {:.2} vs {:.2} dB, dRMS {rms_diff_db:.2} vs {frozen_rms_diff_db:.2} dB, LTAS {:.3} vs {:.3} dB, Env {:.3} vs {:.3} dB)",
+                    sum.domains.phase_lock_db,
+                    frozen_sum.domains.phase_lock_db,
+                    sum.domains.tone_ltas_db,
+                    frozen_sum.domains.tone_ltas_db,
+                    sum.domains.dyn_env_db,
+                    frozen_sum.domains.dyn_env_db
                 ));
             }
         }

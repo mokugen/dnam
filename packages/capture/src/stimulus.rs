@@ -10,7 +10,8 @@ pub mod batch;
 pub mod fft;
 pub mod laws;
 pub mod null_test;
-pub(crate) mod physics_probe;
+#[doc(hidden)]
+pub mod physics_probe;
 pub mod pipeline;
 pub mod safeguards;
 pub mod sealing;
@@ -31,8 +32,9 @@ use sealing::CORESET_A5_FRAMES_48K;
 
 pub use batch::{
     BatchSolveReport, BatchStimulusOptions, generate_refinement_stimulus_batch,
-    generate_stimulus_batch, recapture_clipped_stem, solve_from_responses,
-    solve_from_responses_with_progress,
+    generate_stimulus_batch, recapture_clipped_stem, recapture_clipped_stem_with_options,
+    solve_from_responses, solve_from_responses_with_options,
+    solve_from_responses_with_options_and_progress, solve_from_responses_with_progress,
 };
 pub use fft::{
     ADAPTIVE_FRAME_SAMPLES, ADC_PEAK_GOVERNOR_FS, CYCLIC_PREFIX_SAMPLES, CYCLIC_WINDOW_SAMPLES,

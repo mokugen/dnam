@@ -15,7 +15,8 @@ pub use watermark::{
     identify_pole_angles_blackbox_from_audio, render_blackbox_probe_response,
 };
 
-use dnam_engine::schema::DnamError;
+use dnam_engine::schema::{DnamError, FidelityAdvisoryReport};
+use dnam_train::perceptual::{UattEvaluator, UattTierSummary};
 use dnam_train::{
     Pass5EmitConfig, compute_itu_bs1770_lufs, decode_dnam_bin_to_model, run_pass5_emit_and_certify,
 };
@@ -24,7 +25,7 @@ use dnam_vm::math::DefaultMathBackend;
 use dnam_vm::{SonaVm, Tier};
 
 use crate::audit::{run_full_3phase_arena_audit, run_head_only_3phase_arena_audit};
-use crate::metrics::{evaluate_besr_from_band_energies, try_split_bezout_3band_energies};
+use crate::metrics::{build_fidelity_advisory_report, to_engine_tier_fidelity_profile};
 use crate::proj::bundle::sync_manifest_transport_delay_history;
 use crate::proj::schema::{DnamProjManifest, SolverTelemetrySummary};
 use crate::proj::verify_dnam_bin_zero_dc;
@@ -159,42 +160,6 @@ fn eval_rendered_esr_db(
     }
 }
 
-fn eval_tier_3band_besr_db(
-    out_l: &[f32],
-    out_r: &[f32],
-    wet_lr: &[[f32; 2]],
-    mono_out: bool,
-    warmup: usize,
-) -> f32 {
-    let n = out_l.len().min(out_r.len()).min(wet_lr.len());
-    if n <= warmup + 8 {
-        return eval_rendered_esr_db(out_l, out_r, wet_lr, mono_out, warmup);
-    }
-    let tgt_l: Vec<f64> = wet_lr[..n].iter().map(|lr| f64::from(lr[0])).collect();
-    let mdl_l: Vec<f64> = out_l[..n].iter().map(|&v| f64::from(v)).collect();
-    if let Some((sl, el, nl)) =
-        try_split_bezout_3band_energies(&tgt_l, &mdl_l, None, 48_000.0, warmup)
-    {
-        let rep_l = evaluate_besr_from_band_energies(sl, el, nl);
-        if rep_l.valid {
-            if mono_out {
-                return rep_l.besr_db as f32;
-            }
-            let tgt_r: Vec<f64> = wet_lr[..n].iter().map(|lr| f64::from(lr[1])).collect();
-            let mdl_r: Vec<f64> = out_r[..n].iter().map(|&v| f64::from(v)).collect();
-            if let Some((sr, er, nr)) =
-                try_split_bezout_3band_energies(&tgt_r, &mdl_r, None, 48_000.0, warmup)
-            {
-                let rep_r = evaluate_besr_from_band_energies(sr, er, nr);
-                if rep_r.valid {
-                    return rep_l.besr_db.max(rep_r.besr_db) as f32;
-                }
-            }
-        }
-    }
-    eval_rendered_esr_db(out_l, out_r, wet_lr, mono_out, warmup)
-}
-
 struct VmEvalInputs<'a> {
     dry_lr: &'a [[f32; 2]],
     star_wet_lr: Option<&'a [[f32; 2]]>,
@@ -209,7 +174,7 @@ fn eval_tiers_via_vm(
     inputs: &VmEvalInputs<'_>,
     tier_lufs: &mut [f64; 4],
     tier_esr_db: &mut [f32; 4],
-) -> Result<(), DnamError> {
+) -> Result<Option<[UattTierSummary; 4]>, DnamError> {
     let VmEvalInputs {
         dry_lr,
         star_wet_lr,
@@ -225,6 +190,31 @@ fn eval_tiers_via_vm(
         .iter()
         .map(|lr| if keep_in_r { lr[1] } else { lr[0] })
         .collect();
+    let uatt_ctx = if let Some(wet_slice) = star_wet_lr
+        && len > warmup + 8
+    {
+        let dry_mid: Vec<f64> = in_l[warmup..len]
+            .iter()
+            .zip(&in_r[warmup..len])
+            .map(|(&l, &r)| 0.5 * (f64::from(l) + f64::from(r)))
+            .collect();
+        let tgt_l: Vec<f64> = wet_slice[warmup..len]
+            .iter()
+            .map(|lr| f64::from(lr[0]))
+            .collect();
+        let tgt_r: Vec<f64> = wet_slice[warmup..len]
+            .iter()
+            .map(|lr| f64::from(if mono_out { lr[0] } else { lr[1] }))
+            .collect();
+        let eval = UattEvaluator::new(&dry_mid, &tgt_l, &tgt_r, 48_000.0, 0.0, !mono_out)
+            .map_err(map_stage_err)?;
+        let ws = eval.new_workspace();
+        Some((eval, ws))
+    } else {
+        None
+    };
+    let mut uatt_ctx = uatt_ctx;
+    let mut summaries = Vec::with_capacity(4);
     let max_t = view.retained_tier;
     for (t_idx, &tier) in ALL_TIERS.iter().enumerate() {
         let eff_tier = if tier.index() <= max_t.index() {
@@ -251,12 +241,24 @@ fn eval_tiers_via_vm(
             .map(|(&l, &r)| [l, if mono_out { l } else { r }])
             .collect();
         tier_lufs[t_idx] = compute_integrated_lufs(&post, 48_000);
-        if let Some(wet_slice) = star_wet_lr {
+        if let Some((ref eval, ref mut ws)) = uatt_ctx {
+            let mdl_l: Vec<f64> = out_l[warmup..len].iter().map(|&v| f64::from(v)).collect();
+            let mdl_r: Vec<f64> = if mono_out {
+                mdl_l.clone()
+            } else {
+                out_r[warmup..len].iter().map(|&v| f64::from(v)).collect()
+            };
+            let summary = eval
+                .evaluate_with_workspace(tier, &mdl_l, &mdl_r, false, ws)
+                .map_err(map_stage_err)?;
+            tier_esr_db[t_idx] = summary.domains.phase_lock_db as f32;
+            summaries.push(summary);
+        } else if let Some(wet_slice) = star_wet_lr {
             tier_esr_db[t_idx] =
-                eval_tier_3band_besr_db(out_l, out_r, &wet_slice[..len], mono_out, warmup);
+                eval_rendered_esr_db(out_l, out_r, &wet_slice[..len], mono_out, warmup);
         }
     }
-    Ok(())
+    Ok(<[UattTierSummary; 4]>::try_from(summaries).ok())
 }
 
 /// Input slices and options for [`finalize_stage_d_and_audit_with_panama_rows`].
@@ -313,6 +315,7 @@ pub fn finalize_stage_d_and_audit_with_panama_rows(
 
     let mut tier_lufs = [-120.0_f64; 4];
     let mut tier_esr_db = fallback_esr.unwrap_or([0.0; 4]);
+    let mut uatt_summaries: Option<[UattTierSummary; 4]> = None;
 
     if audit_opts.reemit_pass5_backbone
         && let Some(wet_slice) = star_wet_lr
@@ -348,11 +351,37 @@ pub fn finalize_stage_d_and_audit_with_panama_rows(
         for (t, rep) in res.tier_reports.iter().enumerate() {
             tier_esr_db[t] = rep.besr_db as f32;
         }
+        let dry_mid: Vec<f64> = in_l[warmup..n_eval]
+            .iter()
+            .zip(&in_r[warmup..n_eval])
+            .map(|(&l, &r)| 0.5 * (l + r))
+            .collect();
+        let eval = UattEvaluator::new(
+            &dry_mid,
+            &tgt_l[warmup..n_eval],
+            &tgt_r[warmup..n_eval],
+            48_000.0,
+            0.0,
+            !mono_out,
+        )
+        .map_err(map_stage_err)?;
+        let mut ws = eval.new_workspace();
+        let mut tier_vec = Vec::with_capacity(4);
+        for (t_idx, &tier) in ALL_TIERS.iter().enumerate() {
+            let (ref ml, ref mr) = res.vm_renders[t_idx];
+            let end = ml.len().min(mr.len()).min(n_eval);
+            let s = eval
+                .evaluate_with_workspace(tier, &ml[warmup..end], &mr[warmup..end], false, &mut ws)
+                .map_err(map_stage_err)?;
+            tier_esr_db[t_idx] = s.domains.phase_lock_db as f32;
+            tier_vec.push(s);
+        }
+        uatt_summaries = <[UattTierSummary; 4]>::try_from(tier_vec).ok();
     } else {
         let eval_len = n_eval;
         let eval_warmup = canonical_besr_warmup(eval_len).min(eval_len.saturating_sub(1));
         if eval_len > eval_warmup + 8 {
-            eval_tiers_via_vm(
+            uatt_summaries = eval_tiers_via_vm(
                 dnam_bin,
                 &VmEvalInputs {
                     dry_lr,
@@ -377,12 +406,31 @@ pub fn finalize_stage_d_and_audit_with_panama_rows(
     sync_manifest_transport_delay_history(&mut manifest.base, dnam_bin);
     verify_dnam_bin_zero_dc(dnam_bin)?;
 
+    let fidelity_advisory: Option<FidelityAdvisoryReport> =
+        if let Some(ref summaries) = uatt_summaries {
+            manifest.base.slimmable_tiers.lite.fidelity_profile =
+                Some(to_engine_tier_fidelity_profile(&summaries[0]));
+            manifest.base.slimmable_tiers.full.fidelity_profile =
+                Some(to_engine_tier_fidelity_profile(&summaries[1]));
+            manifest.base.slimmable_tiers.pro.fidelity_profile =
+                Some(to_engine_tier_fidelity_profile(&summaries[2]));
+            manifest.base.slimmable_tiers.ultra.fidelity_profile =
+                Some(to_engine_tier_fidelity_profile(&summaries[3]));
+            let ref_tier = DnamBinView::parse(dnam_bin)
+                .map_err(map_stage_err)?
+                .retained_tier;
+            Some(build_fidelity_advisory_report(summaries, ref_tier))
+        } else {
+            None
+        };
+
     let stage_d_ms = elapsed_ms_since(timer);
     let active_stem_count = manifest.stems_registry.iter().filter(|s| s.enabled).count() as u32;
     manifest.solver_telemetry = Some(SolverTelemetrySummary {
         active_stem_count,
         total_solve_ms: (prior_solve_ms + stage_d_ms).max(0.0),
         tier_esr_db,
+        fidelity_advisory,
     });
 
     Ok(StageDSolveOutput {
@@ -480,10 +528,6 @@ mod tests {
             eval_rendered_esr_db(&[0.2; 16], &[0.2; 16], &[[0.0; 2]; 16], true, 4),
             0.0
         );
-        assert_eq!(
-            eval_tier_3band_besr_db(&[0.0; 16], &[0.0; 16], &[[0.0; 2]; 16], true, 12),
-            -120.0
-        );
 
         let mut manifest = DnamProjManifest::default_reference();
         assert!(
@@ -524,5 +568,65 @@ mod tests {
         .unwrap();
         assert!(out.tier_esr_db.iter().all(|v| v.is_finite()));
         assert!(manifest.solver_telemetry.as_ref().unwrap().total_solve_ms >= 1.0);
+    }
+
+    #[test]
+    fn test_non_blocking_uatt_advisory_in_stage_d_and_export() {
+        // verify[qual.advisory.non-blocking]
+        let mut dnam_bin = initialize_backbone_dnam_bin_if_needed(None).expect("neutral dnam-bin");
+        let mut manifest = DnamProjManifest::default_reference();
+        let n = 4_096usize;
+        let dry: Vec<[f32; 2]> = (0..n)
+            .map(|i| {
+                let t = (i as f64) / 48_000.0;
+                let s = (0.18 * (TAU * 220.0 * t).sin() + 0.12 * (TAU * 1_100.0 * t).sin()) as f32;
+                [s, s]
+            })
+            .collect();
+        // Intentionally strongly altered target so the neutral model misses reference thresholds.
+        let mismatched_wet: Vec<[f32; 2]> = (0..n)
+            .map(|i| {
+                let t = (i as f64) / 48_000.0;
+                let s = (0.45 * (TAU * 660.0 * t).sin() + 0.30 * (TAU * 4_500.0 * t).sin()) as f32;
+                [s, -s]
+            })
+            .collect();
+        finalize_stage_d_and_audit(
+            &mut manifest,
+            &mut dnam_bin,
+            &dry,
+            Some(&mismatched_wet),
+            None,
+            1.0,
+            StageDAuditOptions::PATH1_HEAD_ONLY,
+        )
+        .expect("diverging perceptual advisory must NEVER fail Stage D");
+
+        let advisory = manifest
+            .solver_telemetry
+            .as_ref()
+            .and_then(|t| t.fidelity_advisory.as_ref())
+            .expect("Stage D must populate fidelity_advisory");
+        assert!(!advisory.meets_reference_profile);
+        assert!(!advisory.callouts.is_empty());
+        assert!(
+            manifest
+                .base
+                .slimmable_tiers
+                .ultra
+                .fidelity_profile
+                .as_ref()
+                .is_some_and(|p| !p.meets_reference_profile)
+        );
+
+        let proj = crate::proj::bundle::build_dnam_proj_container_with_dnam_bin(
+            &mut manifest,
+            &[],
+            &dnam_bin,
+        )
+        .expect("project container build succeeds with non-reference advisory");
+        let exported = crate::proj::bundle::export_runtime_dnam(&proj, None)
+            .expect("export_runtime_dnam succeeds when meets_reference_profile == false");
+        assert!(!exported.is_empty());
     }
 }

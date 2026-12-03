@@ -18,9 +18,11 @@ pub use super::calibration::{
     ACOUSTIC_NULL_HOMING_MAX_DB, CALB_STIMULUS_SAMPLES_48K, DecayTailDecision,
     DifferentialPadCalibration, LIVE_DECAY_TAIL_MARGIN_DB, LoopbackCalibrationReport,
     MIC_PAD_PROBE_SAMPLES_48K, NullHomingReport, THERMAL_RECOVERY_MAX_DB, ThermalRecoveryReport,
-    calibrate_loopback_calb, evaluate_acoustic_null_homing, evaluate_live_decay_tail,
-    evaluate_thermal_recovery_gate, generate_calb_loopback_stimulus, generate_mic_pad_probe_400ms,
-    measure_differential_pad_ratio, rescale_padded_stem,
+    calibrate_loopback_calb, evaluate_acoustic_null_homing,
+    evaluate_acoustic_null_homing_with_coherence, evaluate_live_decay_tail,
+    evaluate_thermal_recovery_gate, evaluate_thermal_recovery_gate_with_coherence,
+    generate_calb_loopback_stimulus, generate_mic_pad_probe_400ms, measure_differential_pad_ratio,
+    rescale_padded_stem,
 };
 pub use hybrid_parabolic::{
     HYBRID_SUBSAMPLE_MAX_DELTA, PARABOLIC_PLATEAU_EPS, constrain_subsample_around_coarse,
@@ -760,5 +762,56 @@ mod tests {
                 est.clock_drift_ppm
             );
         }
+    }
+
+    #[test]
+    fn test_regimes_nonfinite_kaiser_leading_edge_low_coh_and_hp_dispersive_branches() {
+        assert_eq!(
+            realign_fractional_kaiser64(&[0.5, -0.25], f64::NAN, f64::NAN, false),
+            vec![0.5, -0.25]
+        );
+        assert!(estimate_leading_edge_polarity(
+            &[0.0, 0.0, 1.0, 0.0],
+            &[0.0, 0.0, -0.4, 0.0],
+            0
+        ));
+        assert!(!estimate_leading_edge_polarity(
+            &[0.0, 0.0, 1.0, 0.0],
+            &[0.0, 0.0, 0.4, 0.0],
+            20
+        ));
+
+        // Smooth bandlimited dry/wet with delayed low-band triggers second_diff_hp_wavefront fallback
+        // and tau_coarse_opt guard inside detect_dispersive_wavefront.
+        let n = 4_096;
+        let mut dry = vec![0.0_f32; n];
+        let mut wet = vec![0.0_f32; n];
+        for i in 256..n - 256 {
+            let t = (i as f64) / 48_000.0;
+            dry[i] = (0.5 * (std::f64::consts::TAU * 120.0 * t).sin()
+                + 0.05 * (std::f64::consts::TAU * 3_200.0 * t).sin()) as f32;
+            let t_del = ((i.saturating_sub(12)) as f64) / 48_000.0;
+            wet[i] = (0.5 * (std::f64::consts::TAU * 120.0 * t_del).sin()
+                + 0.05 * (std::f64::consts::TAU * 3_200.0 * t).sin()) as f32;
+        }
+        let disp_hp =
+            estimate_hybrid_multiregime_alignment(&dry, &wet, 48_000, 64, Some(0.0), false)
+                .unwrap();
+        assert!(disp_hp.total_lag_samples.is_finite());
+
+        // Low linear coherence (< 0.12) via square-law `x^2` exercises `estimate_leading_edge_polarity`.
+        let (d_sq, _) = crate::stimulus::waveforms::synthesize_a5_musical_transient_coreset(
+            &[0x42_u8; 256],
+            12_000,
+            1,
+            48_000,
+        );
+        let w_sq: Vec<f32> = realign_fractional_kaiser64(&d_sq, -12.0, 0.0, false)
+            .into_iter()
+            .map(|x| x * x)
+            .collect();
+        let low_coh =
+            estimate_hybrid_multiregime_alignment(&d_sq, &w_sq, 48_000, 64, None, false).unwrap();
+        assert_eq!(low_coh.regime, AlignmentRegime::NonlinearEnvelopeFallback);
     }
 }

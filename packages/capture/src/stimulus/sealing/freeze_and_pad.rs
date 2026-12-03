@@ -14,10 +14,11 @@ use crate::align::{
 use crate::proj::STMC_FLAG_STEREO;
 use crate::proj::bundle::DnamProjView;
 use crate::proj::directory::{ProjChunkKind, verify_proj_stmc_capsule};
-use crate::proj::vault::{VaultCaptureSpec, replace_capture};
+use crate::proj::vault::{VaultCaptureSpec, replace_capture_with_options};
 use crate::resampler::{
     resample_48k_to_arbitrary_rate, resample_arbitrary_rate_to_48k, resampled_frame_len,
 };
+use crate::solver::SolverOptions;
 use crate::{CORESET_FP32_MAX_FRAMES_PER_STEM, CORESET_FP32_MIN_FRAMES_PER_STEM};
 
 #[cfg(test)]
@@ -231,7 +232,26 @@ pub fn recapture_clipped_stem(
     stem_id: &str,
     prev_unpadded_probe_400ms: &[f32],
     new_padded_probe_400ms: &[f32],
+    padded_capture: VaultCaptureSpec,
+) -> Result<(Vec<u8>, DifferentialPadCalibration), DnamError> {
+    recapture_clipped_stem_with_options(
+        proj_bytes,
+        stem_id,
+        prev_unpadded_probe_400ms,
+        new_padded_probe_400ms,
+        padded_capture,
+        SolverOptions::default(),
+    )
+}
+
+/// Variant of [`recapture_clipped_stem`] accepting explicit [`SolverOptions`].
+pub fn recapture_clipped_stem_with_options(
+    proj_bytes: &[u8],
+    stem_id: &str,
+    prev_unpadded_probe_400ms: &[f32],
+    new_padded_probe_400ms: &[f32],
     mut padded_capture: VaultCaptureSpec,
+    solver_options: SolverOptions,
 ) -> Result<(Vec<u8>, DifferentialPadCalibration), DnamError> {
     let pad_cal =
         measure_differential_pad_ratio(prev_unpadded_probe_400ms, new_padded_probe_400ms, 128)
@@ -327,7 +347,8 @@ pub fn recapture_clipped_stem(
         );
     }
 
-    let updated_proj = replace_capture(proj_bytes, stem_id, padded_capture)?;
+    let updated_proj =
+        replace_capture_with_options(proj_bytes, stem_id, padded_capture, solver_options)?;
     Ok((updated_proj, pad_cal))
 }
 
@@ -338,7 +359,7 @@ mod tests {
     use dnam_engine::schema::{ControlKind, ControlSchemaDef, ControlUiHints};
     use serde_json::json;
 
-    use crate::proj::bundle::build_dnam_proj_container;
+    use crate::proj::bundle::build_dnam_proj_container_with_dnam_bin;
     use crate::proj::directory::StmcTrajectoryWindow;
     use crate::proj::schema::DnamProjManifest;
     use crate::proj::vault::add_capture_with_options;
@@ -349,6 +370,16 @@ mod tests {
     use super::super::controls::build_controls_meta_map;
     use super::super::{StemSealRequest, seal_coresets_to_inpc_and_vault_with_override};
     use super::*;
+
+    fn build_identity_proj_for_recapture(mut manifest: DnamProjManifest) -> Vec<u8> {
+        let mut model = dnam_train::SonaModelF64::new(48_000.0);
+        model.core_quads[0].tone_lp[0] = 1.0e-4;
+        model.direct_s2_u_gain = [1.0, 1.0];
+        let dbin =
+            dnam_train::encode_model_to_dnam_bin(&model, dnam_train::Pass5EmitConfig::default())
+                .unwrap();
+        build_dnam_proj_container_with_dnam_bin(&mut manifest, &[], &dbin).unwrap()
+    }
 
     #[test]
     fn test_resample_and_normalize_channels() {
@@ -476,7 +507,7 @@ mod tests {
         )
         .unwrap();
 
-        let empty_proj = build_dnam_proj_container(&manifest, &[]).unwrap();
+        let empty_proj = build_identity_proj_for_recapture(manifest.clone());
         let proj_mono = add_capture_with_options(
             &empty_proj,
             spec_mono.clone(),
@@ -499,12 +530,13 @@ mod tests {
             .is_err()
         );
 
-        let (re_mono, cal_mono) = recapture_clipped_stem(
+        let (re_mono, cal_mono) = recapture_clipped_stem_with_options(
             &proj_mono,
             "clip_stem",
             &probe_unpadded,
             &probe_padded,
             spec_mono,
+            SolverOptions::preserve_backbone(),
         )
         .unwrap();
         assert!((cal_mono.pad_gain_linear - 0.316_227_76).abs() < 1.0e-3);
@@ -530,7 +562,7 @@ mod tests {
             Some((0.0, false)),
         )
         .unwrap();
-        let empty_st = build_dnam_proj_container(&manifest, &[]).unwrap();
+        let empty_st = build_identity_proj_for_recapture(manifest);
         let proj_st = add_capture_with_options(
             &empty_st,
             spec_stereo.clone(),
@@ -538,12 +570,13 @@ mod tests {
             SolverOptions::preserve_backbone(),
         )
         .unwrap();
-        let (re_st, cal_st) = recapture_clipped_stem(
+        let (re_st, cal_st) = recapture_clipped_stem_with_options(
             &proj_st,
             "clip_stem",
             &probe_unpadded,
             &probe_padded,
             spec_stereo,
+            SolverOptions::preserve_backbone(),
         )
         .unwrap();
         assert!((cal_st.pad_gain_linear - 0.316_227_76).abs() < 1.0e-3);
@@ -577,7 +610,7 @@ mod tests {
             &encode_coreset_fp32_with_frames(n_25s, &dry_25s_l, Some(&dry_25s_r)),
         )
         .unwrap();
-        let empty_25s = build_dnam_proj_container(&manifest, &[]).unwrap();
+        let empty_25s = build_identity_proj_for_recapture(manifest.clone());
         let star_spec = spec_for_recapture_25s("star_0", true, n_25s, &dry_25s_l, Some(&dry_25s_r));
         let proj_star = add_capture_with_options(
             &empty_25s,
@@ -625,12 +658,13 @@ mod tests {
         );
         cap_25s_padded.windows[0].u_phys = 0.8;
         cap_25s_padded.controls_meta = build_controls_meta_map(&manifest, &[0.8], &BTreeMap::new());
-        let (re_25s, cal_25s) = recapture_clipped_stem(
+        let (re_25s, cal_25s) = recapture_clipped_stem_with_options(
             &proj_25s,
             "clip_stem",
             &probe_unpadded,
             &probe_padded,
             cap_25s_padded,
+            SolverOptions::preserve_backbone(),
         )
         .unwrap();
         assert!((cal_25s.pad_gain_linear - 0.316_227_76).abs() < 1.0e-3);

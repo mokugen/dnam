@@ -25,9 +25,10 @@ pub use align::{
     encode_wav_32bit_float, encode_wav_32bit_int, encode_wav_with_bit_depth,
     estimate_hybrid_multiregime_alignment, estimate_multiregime_alignment,
     estimate_ppm_clock_drift, estimate_subsample_lag_and_gain, evaluate_acoustic_null_homing,
-    evaluate_live_decay_tail, evaluate_thermal_recovery_gate, generate_calb_loopback_stimulus,
-    generate_mic_pad_probe_400ms, measure_differential_pad_ratio, realign_fractional_kaiser64,
-    rescale_padded_stem,
+    evaluate_acoustic_null_homing_with_coherence, evaluate_live_decay_tail,
+    evaluate_thermal_recovery_gate, evaluate_thermal_recovery_gate_with_coherence,
+    generate_calb_loopback_stimulus, generate_mic_pad_probe_400ms, measure_differential_pad_ratio,
+    realign_fractional_kaiser64, rescale_padded_stem,
 };
 pub use resampler::{
     CANONICAL_TRAINER_SAMPLE_RATE_HZ, resample_48k_to_arbitrary_rate, resample_arbitrary_rate,
@@ -65,7 +66,8 @@ pub use stimulus::{
     AdaptiveStimulusController, AdaptiveTrainingOptions, AdaptiveTrainingReport, BatchSolveReport,
     BatchStimulusOptions, CaptureWarning, LiveNullTestReport, StimulusConfig, TopologyProbeMode,
     generate_refinement_stimulus_batch, generate_stimulus_batch, recapture_clipped_stem,
-    run_live_null_test_and_autopatch, solve_from_responses, solve_from_responses_with_progress,
+    run_live_null_test_and_autopatch, solve_from_responses, solve_from_responses_with_options,
+    solve_from_responses_with_options_and_progress, solve_from_responses_with_progress,
     train_adaptive_target, train_adaptive_target_with_progress,
 };
 pub use targets::{

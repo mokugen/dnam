@@ -194,7 +194,7 @@ pub(super) fn find_whitened_lag_peaks(
     let wd: Vec<f32> = (1..n).map(|i| dst[i] - 0.94 * dst[i - 1]).collect();
     let wdry: Vec<f32> = (1..n).map(|i| dry_src[i] - 0.94 * dry_src[i - 1]).collect();
     let (mut bs, mut be) = (0usize, 0.0_f64);
-    for st in (0..w.len().saturating_sub(29_800)).step_by(2_048) {
+    for st in (0..w.len().saturating_sub(4_856)).step_by(2_048) {
         let e: f64 = w[st..st + 4_096]
             .iter()
             .map(|&x| f64::from(x) * f64::from(x))
@@ -205,7 +205,7 @@ pub(super) fn find_whitened_lag_peaks(
         }
     }
     let mlen = 4_096.min(w.len().saturating_sub(bs));
-    let max_lag = 28_800.min(wd.len().saturating_sub(bs + mlen));
+    let max_lag = 240_000.min(wd.len().saturating_sub(bs + mlen));
     if be <= 1.0e-8 || mlen < 2_048 || max_lag <= 760 {
         return Vec::new();
     }
@@ -398,6 +398,24 @@ mod tests {
         let w_peaks = find_whitened_lag_peaks(&dry_full, &src, &dst);
         assert!(!w_peaks.is_empty());
         assert!((w_peaks[0].0 - (echo_lag as f64)).abs() < 4.0);
+
+        // 5.0 s / 240,000-lag extension: verify a 3.0 s (144,000-sample) echo is recovered cleanly.
+        let long_len = 160_000_usize;
+        let dry_long = make_prng_signal(0x13_57_24_68, long_len);
+        let mut src_long = vec![0.0_f32; long_len];
+        src_long[1_000..5_500].copy_from_slice(&src_burst);
+        let mut dst_long = src_long.clone();
+        let long_lag = 144_000_usize;
+        for i in long_lag..long_len {
+            dst_long[i] += 0.50 * src_long[i - long_lag];
+        }
+        let long_peaks = find_whitened_lag_peaks(&dry_long, &src_long, &dst_long);
+        assert!(
+            long_peaks
+                .iter()
+                .any(|p| (p.0 - (long_lag as f64)).abs() < 8.0),
+            "expected 3.0 s (144,000-sample) echo peak, got {long_peaks:?}"
+        );
     }
 
     #[test]

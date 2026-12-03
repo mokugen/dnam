@@ -1,14 +1,12 @@
 #![forbid(unsafe_code)]
-//! Live Waveform, 32-Band Spectral Error & 16-Pole Kautz Annealing Telemetry (`solver::progress::telemetry`).
+//! Live Waveform, 32-Band ERBlet Spectral Error & 16-Pole Kautz Annealing Telemetry
+//! (`solver::progress::telemetry`).
 //!
 //! Invoked strictly at coarse training boundaries when `TrainerProgressHandle::is_active()` is `true`
 //! (`0` allocations and `0` CPU cycles when no UI listener/seqlock is attached).
 
-use dnam_train::losses::{Welch33TargetCache, compute_ltas_channel};
-use dnam_train::{
-    Pass5EmitConfig, SonaModelF64, encode_model_to_dnam_bin, quantize_kautz_pole_q8,
-    quantize_ltas_error_q20_i8,
-};
+use dnam_train::perceptual::{UattCertTargetCache, project_36erb_to_dnpr_q20_i8};
+use dnam_train::{Pass5EmitConfig, SonaModelF64, encode_model_to_dnam_bin, quantize_kautz_pole_q8};
 use dnam_vm::bin::DnamBinView;
 use dnam_vm::math::DefaultMathBackend;
 use dnam_vm::{SonaVm, Tier};
@@ -19,16 +17,27 @@ const MAX_PROBE_PREFIX_SAMPLES: usize = 16_384;
 const WAVE_WINDOW_SAMPLES: usize = 128;
 const _: () = assert!(WAVE_WINDOW_SAMPLES <= MAX_PROBE_PREFIX_SAMPLES);
 
-/// Precomputed peak-transient window and target Welch-33 spectral reference for live UI scopes.
+/// Precomputed peak-transient window and target Min-Phase 36-ERB reference for live UI scopes.
 #[derive(Clone, Debug)]
 pub struct VisualProbeAnchor {
+    /// Start index of peak-transient 128-sample window.
     pub win_start: usize,
+    /// Total prefix sample length.
     pub render_len: usize,
+    /// Peak normalization multiplier (`127 / peak`).
     pub inv_peak: f64,
+    /// Quantized target waveform slice (`64` decimated samples).
     pub target_wave_i8: [i8; 64],
+    /// Post-warmup target `f64` samples (`warmup..render_len`).
     pub tgt_l_f64: Vec<f64>,
-    pub welch_l: Welch33TargetCache,
+    /// Warmup frame count skipped at prefix start.
+    pub warmup: usize,
+    /// Sample rate in Hz.
     pub sr_hz: f64,
+    /// Cached `UattCertTargetCache` for fast ERBlet band powers, `phase_lock_db`, `tone_ltas_db`, and `dyn_env_db`.
+    pub uatt_cache: UattCertTargetCache,
+    /// Active floor power for `project_36erb_to_dnpr_q20_i8`.
+    pub floor_power: f64,
 }
 
 impl VisualProbeAnchor {
@@ -66,17 +75,21 @@ impl VisualProbeAnchor {
             *dst = (s * inv_peak).round().clamp(-127.0, 127.0) as i8;
         }
         let tgt_l_f64: Vec<f64> = tgt_l[..render_len].iter().map(|&v| f64::from(v)).collect();
-        let w_spec = warmup.min(render_len / 2);
+        let w_spec = warmup.min(render_len.saturating_sub(16));
         let sr = sr_hz.max(8_000.0);
-        let welch_l = Welch33TargetCache::new(&tgt_l_f64, w_spec, sr).ok()?;
+        let post_tgt = &tgt_l_f64[w_spec..render_len];
+        let uatt_cache = UattCertTargetCache::new(post_tgt, post_tgt, post_tgt, sr, 0.0).ok()?;
+        let floor_power = uatt_cache.baseline().active_perceptual_floor_sq;
         Some(Self {
             win_start: best_start,
             render_len,
             inv_peak,
             target_wave_i8,
             tgt_l_f64,
-            welch_l,
+            warmup: w_spec,
             sr_hz: sr,
+            uatt_cache,
+            floor_power,
         })
     }
 }
@@ -94,18 +107,28 @@ pub fn encode_kautz_poles_q8(model: &SonaModelF64, sr_hz: f64) -> [(u8, u8); 16]
     out
 }
 
-/// Computes `32`-band base-10 `1/3`-octave error in `0.05 dB` units (`[-127, 127]`).
+/// Computes `32`-band ERBlet spectral error in `0.05 dB` `Q20 i8` units (`[-127, 127]`) alongside
+/// `(tone_ltas_db, phase_lock_db, dyn_env_db)`.
 #[must_use]
-pub fn compute_ltas_error_q20_i8(
-    welch: &Welch33TargetCache,
-    sr_hz: f64,
+pub fn compute_erb_telemetry_q20_i8(
+    cache: &mut UattCertTargetCache,
+    warmup: usize,
     out_l: &[f64],
-) -> ([i8; 32], f32) {
-    let report = compute_ltas_channel(welch, out_l, None);
-    let pred_p = Welch33TargetCache::new(out_l, welch.warmup.min(out_l.len() / 2), sr_hz)
-        .map_or([0.0_f64; 33], |c| c.tgt_band_p);
-    let q = quantize_ltas_error_q20_i8(&pred_p, &welch.tgt_band_p, welch.floor);
-    (q, report.max_adj_deviation_db as f32)
+    floor_power: f64,
+) -> ([i8; 32], f32, f32, f32) {
+    let n = out_l.len();
+    let post = if n > warmup { &out_l[warmup..n] } else { out_l };
+    let Ok(fast) = cache.eval_fast_cert_cached(post, post) else {
+        return ([0; 32], f32::NAN, f32::NAN, f32::NAN);
+    };
+    let q =
+        project_36erb_to_dnpr_q20_i8(&fast.model_erb_power, &fast.target_erb_power, floor_power);
+    (
+        q,
+        fast.tone_ltas_db as f32,
+        fast.phase_lock_db as f32,
+        fast.dyn_env_db as f32,
+    )
 }
 
 /// Scalar metadata describing a visual milestone snapshot.
@@ -130,7 +153,7 @@ pub fn emit_sona_visual_milestone(
     model: &SonaModelF64,
     in_l: &[f32],
     in_r: &[f32],
-    anchor: &VisualProbeAnchor,
+    anchor: &mut VisualProbeAnchor,
     meta: VisualMilestoneMeta,
 ) {
     if !handle.is_active() {
@@ -173,9 +196,14 @@ pub fn emit_sona_visual_milestone(
         *dst = (v * anchor.inv_peak).round().clamp(-127.0, 127.0) as i8;
     }
     let out_f64: Vec<f64> = ol.iter().map(|&v| f64::from(v)).collect();
-    let (ltas_error_q20_i8, meas_ltas) =
-        compute_ltas_error_q20_i8(&anchor.welch_l, anchor.sr_hz, &out_f64);
-    let w_eval = anchor.welch_l.warmup.min(render_n);
+    let (ltas_error_q20_i8, meas_ltas, meas_phase_lock, meas_dyn_env) =
+        compute_erb_telemetry_q20_i8(
+            &mut anchor.uatt_cache,
+            anchor.warmup,
+            &out_f64,
+            anchor.floor_power,
+        );
+    let w_eval = anchor.warmup.min(render_n);
     let (mut sig_sq, mut err_sq) = (0.0_f64, 0.0_f64);
     for t in w_eval..render_n {
         let y = anchor.tgt_l_f64[t];
@@ -183,16 +211,11 @@ pub fn emit_sona_visual_milestone(
         sig_sq += y * y;
         err_sq += d * d;
     }
-    let prefix_esr_db = if sig_sq > 1.0e-18 {
-        (10.0 * (err_sq / sig_sq).max(1.0e-12).log10()) as f32
-    } else {
-        f32::NAN
-    };
     let mut tier_besr_db = meta.tier_besr_db;
     let mut tier_ltas_db = meta.tier_ltas_db;
     let t_idx = meta.tier.index();
-    if !tier_besr_db[t_idx].is_finite() {
-        tier_besr_db[t_idx] = prefix_esr_db;
+    if !tier_besr_db[t_idx].is_finite() && meas_phase_lock.is_finite() {
+        tier_besr_db[t_idx] = meas_phase_lock;
     }
     if !tier_ltas_db[t_idx].is_finite() && meas_ltas.is_finite() {
         tier_ltas_db[t_idx] = meas_ltas;
@@ -203,6 +226,11 @@ pub fn emit_sona_visual_milestone(
         (err_sq / sig_sq) as f32
     } else {
         0.0
+    };
+    let dyn_env_slot = if meta.mr_iir_loss.is_finite() {
+        meta.mr_iir_loss
+    } else {
+        meas_dyn_env
     };
 
     handle.emit(&TrainerProgressSnapshot {
@@ -217,7 +245,7 @@ pub fn emit_sona_visual_milestone(
         stage_step: meta.stage_step,
         stage_total_steps: meta.stage_total_steps,
         best_loss,
-        mr_iir_loss: meta.mr_iir_loss,
+        mr_iir_loss: dyn_env_slot,
         tier_besr_db,
         tier_ltas_db,
         target_wave_i8: anchor.target_wave_i8,
@@ -271,7 +299,8 @@ mod tests {
             .expect("render");
         let tgt_l = &pad_tgt_l[lat..lat + n];
 
-        let anchor = VisualProbeAnchor::from_stereo_probe(tgt_l, 256, 48_000.0).expect("anchor");
+        let mut anchor =
+            VisualProbeAnchor::from_stereo_probe(tgt_l, 256, 48_000.0).expect("anchor");
         assert!(anchor.win_start >= 256);
 
         let slot = Arc::new(AtomicTrainerProgress::new());
@@ -281,7 +310,7 @@ mod tests {
             &model,
             &dry,
             &dry,
-            &anchor,
+            &mut anchor,
             VisualMilestoneMeta {
                 phase: TrainingPhase::StageBBackbone,
                 permille: 450,

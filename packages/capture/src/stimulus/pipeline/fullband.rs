@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use dnam_engine::schema::DnamError;
 
 use crate::align::realign_fractional_kaiser64;
-use crate::metrics::{TargetRepeatabilityProfile, build_repeatability_probe_stream};
+use crate::metrics::{TargetRepeatabilityProfile, build_r3_repeatability_probe_stream};
 use crate::proj::directory::StmcTrajectoryWindow;
 use crate::proj::schema::ExtractedPhysics;
 use crate::proj::vault::VaultCaptureSpec;
@@ -213,22 +213,97 @@ pub(super) fn compute_star_schoukens_physics(
         )
     };
 
-    let mut base = physics_probe::extract_star_physics_from_audio(
-        &inputs.coreset_dry_l[..coreset_probe_len],
-        inputs
-            .coreset_dry_r
-            .map(|r| &r[..coreset_probe_len.min(r.len())]),
-        &inputs.coreset_wet_l[..coreset_probe_len],
-        inputs
-            .coreset_wet_r
-            .map(|r| &r[..coreset_probe_len.min(r.len())]),
-        &inputs.probe_comb_dry_l[..comb_len],
-        &inputs.probe_comb_wet_l[..comb_len],
-        inputs.probe_comb_wet_r.map(|r| &r[..comb_len.min(r.len())]),
-        tail_l,
-        tail_r,
-        inputs.probe_carrier_bins,
-    );
+    let full_core_len = inputs.coreset_dry_l.len().min(inputs.coreset_wet_l.len());
+    let mut r1_cat_dry = Vec::new();
+    let mut r1_cat_wet_l = Vec::new();
+    let mut r1_cat_wet_r = Vec::new();
+    let (lfo_probe_dry_l, lfo_probe_wet_l, lfo_probe_wet_r) = if full_core_len >= 4 * 48_000 {
+        (
+            Some(&inputs.coreset_dry_l[..full_core_len]),
+            Some(&inputs.coreset_wet_l[..full_core_len]),
+            inputs
+                .coreset_wet_r
+                .filter(|r| r.len() >= full_core_len)
+                .map(|r| &r[..full_core_len]),
+        )
+    } else if !inputs.r1_dry_period_l.is_empty() && !inputs.r1_settled_periods_l.is_empty() {
+        let p_len = inputs.r1_dry_period_l.len();
+        let total_r1: usize = inputs
+            .r1_settled_periods_l
+            .iter()
+            .map(|p| p.len().min(p_len))
+            .sum();
+        if total_r1 >= 48_000.max(full_core_len) {
+            r1_cat_dry.reserve(total_r1);
+            r1_cat_wet_l.reserve(total_r1);
+            let has_r = inputs
+                .r1_settled_periods_r
+                .is_some_and(|rs| rs.len() == inputs.r1_settled_periods_l.len());
+            if has_r {
+                r1_cat_wet_r.reserve(total_r1);
+            }
+            for (idx, wl_p) in inputs.r1_settled_periods_l.iter().enumerate() {
+                let n_p = wl_p.len().min(p_len);
+                r1_cat_dry.extend_from_slice(&inputs.r1_dry_period_l[..n_p]);
+                r1_cat_wet_l.extend_from_slice(&wl_p[..n_p]);
+                if let Some(wr_ps) = inputs.r1_settled_periods_r
+                    && has_r
+                    && wr_ps[idx].len() >= n_p
+                {
+                    r1_cat_wet_r.extend_from_slice(&wr_ps[idx][..n_p]);
+                }
+            }
+            (
+                Some(r1_cat_dry.as_slice()),
+                Some(r1_cat_wet_l.as_slice()),
+                (has_r && r1_cat_wet_r.len() == r1_cat_wet_l.len())
+                    .then_some(r1_cat_wet_r.as_slice()),
+            )
+        } else if full_core_len > coreset_probe_len {
+            (
+                Some(&inputs.coreset_dry_l[..full_core_len]),
+                Some(&inputs.coreset_wet_l[..full_core_len]),
+                inputs
+                    .coreset_wet_r
+                    .filter(|r| r.len() >= full_core_len)
+                    .map(|r| &r[..full_core_len]),
+            )
+        } else {
+            (None, None, None)
+        }
+    } else if full_core_len > coreset_probe_len {
+        (
+            Some(&inputs.coreset_dry_l[..full_core_len]),
+            Some(&inputs.coreset_wet_l[..full_core_len]),
+            inputs
+                .coreset_wet_r
+                .filter(|r| r.len() >= full_core_len)
+                .map(|r| &r[..full_core_len]),
+        )
+    } else {
+        (None, None, None)
+    };
+
+    let mut base =
+        physics_probe::extract_star_physics_from_input(&physics_probe::StarAudioProbeInput {
+            coreset_dry_l: &inputs.coreset_dry_l[..coreset_probe_len],
+            coreset_dry_r: inputs
+                .coreset_dry_r
+                .map(|r| &r[..coreset_probe_len.min(r.len())]),
+            coreset_wet_l: &inputs.coreset_wet_l[..coreset_probe_len],
+            coreset_wet_r: inputs
+                .coreset_wet_r
+                .map(|r| &r[..coreset_probe_len.min(r.len())]),
+            comb_dry_l: &inputs.probe_comb_dry_l[..comb_len],
+            comb_wet_l: &inputs.probe_comb_wet_l[..comb_len],
+            comb_wet_r: inputs.probe_comb_wet_r.map(|r| &r[..comb_len.min(r.len())]),
+            tail_wet_l: tail_l,
+            tail_wet_r: tail_r,
+            lfo_probe_dry_l,
+            lfo_probe_wet_l,
+            lfo_probe_wet_r,
+            carrier_bins: inputs.probe_carrier_bins,
+        });
 
     let sp = analyze_schoukens_pintelon_physics(
         inputs.plan,
@@ -351,8 +426,8 @@ pub(super) fn render_and_seal_fullband_stem(
     Ok((inpc, spec))
 }
 
-/// Renders [`build_repeatability_probe_stream`] through `target` and measures empirical per-band
-/// repeatability floors (`TargetRepeatabilityProfile`) strictly from `(x, y)` probes.
+/// Renders [`build_r3_repeatability_probe_stream`] through `target` and measures empirical `R = 3`
+/// nominal + quiet repeatability floors (`TargetRepeatabilityProfile`) strictly from `(x, y)` probes.
 pub(super) fn probe_target_repeatability_profiles(
     target: &mut dyn DistillationTarget,
     sample_rate_hz: u32,
@@ -361,9 +436,9 @@ pub(super) fn probe_target_repeatability_profiles(
     shared_align: SharedStemAlignment,
 ) -> Result<[TargetRepeatabilityProfile; 2], DnamError> {
     let sr = sample_rate_hz.clamp(8_000, 384_000);
-    let (rep_dry, rep_windows, rep_late_w) = build_repeatability_probe_stream(48_000.0);
-    let dry_l: Vec<f32> = rep_dry.iter().map(|lr| lr[0]).collect();
-    let dry_r: Vec<f32> = rep_dry.iter().map(|lr| lr[1]).collect();
+    let rep_bundle = build_r3_repeatability_probe_stream(48_000.0);
+    let dry_l: Vec<f32> = rep_bundle.stream.iter().map(|lr| lr[0]).collect();
+    let dry_r: Vec<f32> = rep_bundle.stream.iter().map(|lr| lr[1]).collect();
     let need_stereo = matches!(
         topology_mode,
         TopologyProbeMode::TrueStereo2To2 | TopologyProbeMode::DualInToMono2To1
@@ -388,19 +463,25 @@ pub(super) fn probe_target_repeatability_profiles(
         shared_align.invert_l,
     );
     let wl: Vec<f64> = al_l.iter().map(|&v| f64::from(v)).collect();
-    let prof_l =
-        TargetRepeatabilityProfile::from_probe_response(&wl, &rep_windows, rep_late_w, 48_000.0);
-    let prof_r = wet_r_48k.as_deref().map_or(prof_l, |o2| {
-        let al_r = realign_fractional_kaiser64(
+    let wr_opt = wet_r_48k.as_deref().map(|o2| {
+        realign_fractional_kaiser64(
             o2,
             shared_align.lag_samples,
             shared_align.clock_drift_ppm,
             shared_align.invert_r,
-        );
-        let wr: Vec<f64> = al_r.iter().map(|&v| f64::from(v)).collect();
-        TargetRepeatabilityProfile::from_probe_response(&wr, &rep_windows, rep_late_w, 48_000.0)
+        )
+        .into_iter()
+        .map(f64::from)
+        .collect::<Vec<f64>>()
     });
-    Ok([prof_l, prof_r])
+    let prof = TargetRepeatabilityProfile::from_r3_probe_response(
+        &rep_bundle,
+        &wl,
+        wr_opt.as_deref(),
+        48_000.0,
+        wr_opt.is_some(),
+    );
+    Ok([prof, prof])
 }
 
 #[cfg(test)]

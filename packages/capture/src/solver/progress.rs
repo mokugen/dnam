@@ -2,8 +2,8 @@
 //! Hybrid Lock-Free `256 B` Seqlock Polling & Coarse-Grained Push Telemetry (`solver::progress`).
 //!
 //! Emits trainer milestones and compact realtime fitting snapshots (`64`-sample peak-transient
-//! waveform scope, `32`-band `1/3`-octave spectral error curve, `16` shared Kautz poles, and
-//! 4-tier certification metrics) at coarse solver boundaries (`0` inner-loop overhead).
+//! waveform scope, `32`-band ERBlet `Q20` spectral error curve, `16` shared Kautz poles, and
+//! 4-tier `UATT` `phase_lock_db`/`tone_ltas_db` metrics) at coarse solver boundaries (`0` inner-loop overhead).
 
 pub mod telemetry;
 

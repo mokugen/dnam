@@ -34,8 +34,8 @@ pub(crate) use controls::{
     TrajectoryInterpSpec, build_controls_meta_map, control_declared_bounds, default_control_vector,
     interpolate_frame_trajectories,
 };
-pub use freeze_and_pad::recapture_clipped_stem;
 pub(crate) use freeze_and_pad::{normalize_stem_channel_to_48k, resample_48k_channels_to_sr};
+pub use freeze_and_pad::{recapture_clipped_stem, recapture_clipped_stem_with_options};
 
 /// `250 ms` (`12,000` samples at `48 kHz`) active `A5` coreset span inside streaming handoff frames.
 pub(crate) const CORESET_A5_FRAMES_48K: usize = 12_000;

@@ -321,10 +321,6 @@ pub(super) fn try_apply_spectral_control_bus_pass3(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::metrics::{
-        evaluate_besr_from_band_energies, evaluate_ltas_33band_report,
-        try_split_bezout_3band_energies,
-    };
     use crate::proj::directory::{StmcTrajectoryWindow, build_proj_stmc_capsule};
     use crate::proj::schema::{DnamProjManifest, StemProvenance, StemRegistryEntry};
     use crate::proj::{STMC_FLAG_ENABLED, STMC_FLAG_STAR_CENTER, STMC_FLAG_STEREO};
@@ -333,6 +329,7 @@ mod tests {
         solve_point_stage_targets_adjoint,
     };
     use dnam_train::losses::canonical_ltas_33_centers_hz;
+    use dnam_train::perceptual::UattEvaluator;
     use dnam_train::{
         CompositeLossConfig, CompositeLossWeights, SsBroydenConfig, run_pass1_probe,
         run_pass3_varpro_readout,
@@ -677,6 +674,16 @@ mod tests {
             *dst = if src.is_finite() { src as f32 } else { 0.0 };
         }
         let tgt_full: Vec<f64> = pole45_wet.iter().map(|lr| f64::from(lr[0])).collect();
+        let dry_f64: Vec<f64> = in_l32.iter().copied().map(f64::from).collect();
+        let uatt_eval = UattEvaluator::new(
+            &dry_f64[128..],
+            &tgt_full[128..],
+            &tgt_full[128..],
+            sr,
+            0.0,
+            false,
+        )
+        .expect("uatt evaluator");
         for tier in [Tier::Lite, Tier::Ultra] {
             let mut vm45 =
                 SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin45, tier, sr as f32).unwrap();
@@ -692,16 +699,14 @@ mod tests {
                 .copied()
                 .map(f64::from)
                 .collect();
-            let (se, ee, ne) = try_split_bezout_3band_energies(&tgt_full, &mdl_f64, None, sr, 128)
-                .expect("3-band energies");
-            let besr_rep = evaluate_besr_from_band_energies(se, ee, ne);
-            let ltas_rep =
-                evaluate_ltas_33band_report(&tgt_full[128..], &mdl_f64[128..], None, sr, true);
+            let rep = uatt_eval
+                .evaluate(tier, &mdl_f64[128..], &mdl_f64[128..], false)
+                .expect("uatt eval");
             assert!(
-                besr_rep.besr_db < -24.0 && ltas_rep.max_adj_deviation_db < 0.5,
-                "expected zero-bypass pre_conv bus on {tier:?} to solve pole=0.45 LP cleanly, got bESR={:.2} dB, LTAS={:.3} dB",
-                besr_rep.besr_db,
-                ltas_rep.max_adj_deviation_db
+                rep.domains.phase_lock_db < -24.0 && rep.domains.tone_ltas_db < 0.5,
+                "expected zero-bypass pre_conv bus on {tier:?} to solve pole=0.45 LP cleanly, got phase_lock={:.2} dB, tone_ltas={:.3} dB",
+                rep.domains.phase_lock_db,
+                rep.domains.tone_ltas_db
             );
         }
     }

@@ -78,3 +78,14 @@ Code audits and `f32`/`f64` numerical oracles uncovered seven coupled structural
    - **Dual-LFO Fixed-Pairwise Bus with `1.0 s` Transport Cap:** Rejected due to `85 ms` linear-`u8` ceiling, coupled quad-lane speedups, `12 kHz` Doppler staircase noise, and missed multi-second ambient echoes.
    - **Driving `Op-T` Delay Lines Directly at `3 kHz` / `12 kHz` Microchunks Without `48 kHz` Binding:** Rejected because `12 kHz` stepping introduces `-24.34..-6.28 dB` Doppler staircase distortion on `4 kHz` tones.
    - **Magnitude-Only Envelope FFT Without Phase-Invariant Diagonal Bispectrum:** Rejected because `|FFT(env)|` is invariant to waveform time-reversal and flipped both `±beta` skew signs (`[-0.633, +0.326]` vs `[+0.650, -0.350]`).
+
+---
+
+## Amendment Appendix
+
+### 2026-12-03 — Single 4.0 s Periodic Multisine LFO Probe, Synchronous P-Averaging & Harmonic-Manifold GLRT/BIC
+
+- **Why the stimulus and tracker were simplified:** Decoupling an aperiodic 4.0 s noise+tone prefix from a trailing 1.667 s periodic suffix added capture time and still required ~25 coupled heuristic thresholds (`mc`, tiered SNR gates, retroactive eviction) across modulated delay combs and static TI boundaries.
+- **Periodic broadband multisine (`P = 1,024`, `46.875 Hz`):** Replaced the split prefix+suffix probe with a single 4.0 s (`192,000`-sample at `48 kHz`, resampled `44.1..192 kHz`) `P = 1,024`-periodic band-balanced spread-phase multisine (`93.75..10,968.75 Hz`, `A_k = k^-0.45`, `CF <= 1.6`, `128`-sample Hann fade-in/out) preserving `LFO_PROBE_START_48K = 78_336` and `INPC` byte layout (`384,640` / `768,640 B`). All static LTI and nonlinear intermodulation products fall strictly on `k * 46.875 Hz`, turning the settled interior into its own exact static-TI proof.
+- **Synchronous `P`-averaging, incoherent stereo `O2`, mains & Haas guards:** Added `P = 1,024` boxcar averaging ahead of the 4-pole `25 Hz` Butterworth AA LPF (`-136..-208 dB` static nulling) plus aperiodic fallback, `0.5 * (E_L,b + E_R,b)` stereo band power (preventing `wl * wr` comb cross-terms), `76,800`-sample (`1.60 s` LCM of `46.875`, `50`, and `60 Hz`) orthogonal mains projection (`50..300 Hz`), and aperiodic `coreset` L-R lag handoff (`|lag| <= 480` standalone fallback) preventing `mod 1,024` Haas wrap-around.
+- **Unified Harmonic-Manifold GLRT + BIC/MDL (`alpha <= 1e-5`):** Replaced ad-hoc pruning ladders with joint harmonic+intermodulation GLRT + BIC/MDL model selection scoped strictly to `ADR-0028` Pass-1 initialization, leaving Pass-2 `f_lane[0..4]` + tapered group-L1 to refine or prune lanes.

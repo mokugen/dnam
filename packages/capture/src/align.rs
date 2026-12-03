@@ -22,10 +22,11 @@ pub use regimes::{
     PPM_QUARTER_MIN_COHERENCE, PpmDriftEstimate, THERMAL_RECOVERY_MAX_DB, ThermalRecoveryReport,
     calibrate_loopback_calb, constrain_subsample_around_coarse,
     estimate_hybrid_multiregime_alignment, estimate_multiregime_alignment,
-    estimate_ppm_clock_drift, evaluate_acoustic_null_homing, evaluate_live_decay_tail,
-    evaluate_thermal_recovery_gate, generate_calb_loopback_stimulus, generate_mic_pad_probe_400ms,
-    measure_differential_pad_ratio, parabolic_peak_offset, realign_fractional_kaiser64,
-    rescale_padded_stem,
+    estimate_ppm_clock_drift, evaluate_acoustic_null_homing,
+    evaluate_acoustic_null_homing_with_coherence, evaluate_live_decay_tail,
+    evaluate_thermal_recovery_gate, evaluate_thermal_recovery_gate_with_coherence,
+    generate_calb_loopback_stimulus, generate_mic_pad_probe_400ms, measure_differential_pad_ratio,
+    parabolic_peak_offset, realign_fractional_kaiser64, rescale_padded_stem,
 };
 pub use wav_codec::{
     decode_wav_bytes, encode_wav_12bit, encode_wav_16bit, encode_wav_24bit, encode_wav_32bit_float,

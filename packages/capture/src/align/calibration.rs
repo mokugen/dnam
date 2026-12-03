@@ -389,6 +389,70 @@ pub fn evaluate_acoustic_null_homing(
     })
 }
 
+/// Evaluates live `< 0.05 dB` acoustic null homing when returning a physical knob to `StarCenter`,
+/// switching to phase-invariant `ERBlet` `tone_ltas_db` / `dyn_env_db` comparison when
+/// `phase_coherence <= 0.15` (chaotic fuzz / free-running LFO / diffuse tail) while preserving
+/// exact sample-aligned null homing when `phase_coherence > 0.15`
+/// (`ref[train.capture.planner.null-homing]`).
+pub fn evaluate_acoustic_null_homing_with_coherence(
+    star_center_ref_wet: &[f32],
+    live_probe_wet: &[f32],
+    noise_floor_rms: f64,
+    phase_coherence: f64,
+) -> Result<NullHomingReport, AlignError> {
+    if !phase_coherence.is_finite() || phase_coherence > 0.15 {
+        return evaluate_acoustic_null_homing(star_center_ref_wet, live_probe_wet, noise_floor_rms);
+    }
+    let n = star_center_ref_wet.len().min(live_probe_wet.len());
+    if n < 64 {
+        return evaluate_acoustic_null_homing(star_center_ref_wet, live_probe_wet, noise_floor_rms);
+    }
+    let ref64: Vec<f64> = star_center_ref_wet[..n]
+        .iter()
+        .map(|&v| f64::from(v))
+        .collect();
+    let live64: Vec<f64> = live_probe_wet[..n].iter().map(|&v| f64::from(v)).collect();
+    let e_ref: f64 = ref64.iter().map(|&v| v * v).sum();
+    let e_live: f64 = live64.iter().map(|&v| v * v).sum();
+    if !e_ref.is_finite() || !e_live.is_finite() || e_ref <= 1.0e-18 {
+        return Err(AlignError::InvalidAlignmentInput(
+            "star_center_ref_wet has near-zero energy".to_string(),
+        ));
+    }
+    let ext_noise_sq = if noise_floor_rms.is_finite() && noise_floor_rms > 0.0 {
+        noise_floor_rms * noise_floor_rms
+    } else {
+        0.0
+    };
+    let mut cache = dnam_train::perceptual::UattCertTargetCache::new(
+        &ref64,
+        &ref64,
+        &ref64,
+        48_000.0,
+        ext_noise_sq,
+    )
+    .map_err(|e| AlignError::InvalidAlignmentInput(format!("{e}")))?;
+    let fast = cache
+        .eval_fast_cert_cached(&live64, &live64)
+        .map_err(|e| AlignError::InvalidAlignmentInput(format!("{e}")))?;
+    let gain_delta_db = 10.0 * (e_live.max(1.0e-30) / e_ref).log10();
+    let error_db = fast
+        .tone_ltas_db
+        .max(fast.dyn_env_db)
+        .max(gain_delta_db.abs());
+    let residual_esr_db = if error_db <= 1.0e-6 {
+        -120.0
+    } else {
+        20.0 * (10.0_f64.powf(error_db / 20.0) - 1.0).max(1.0e-6).log10()
+    };
+    Ok(NullHomingReport {
+        homed: error_db < ACOUSTIC_NULL_HOMING_MAX_DB,
+        error_db,
+        gain_delta_db,
+        residual_esr_db,
+    })
+}
+
 /// Evaluates the pre-stem `<= 0.15 dB` thermal/sag recovery gate back to `StarCenter`
 /// (`ref[train.capture.planner.null-homing]`).
 pub fn evaluate_thermal_recovery_gate(
@@ -398,6 +462,27 @@ pub fn evaluate_thermal_recovery_gate(
 ) -> Result<ThermalRecoveryReport, AlignError> {
     let report =
         evaluate_acoustic_null_homing(star_center_ref_wet, current_return_wet, noise_floor_rms)?;
+    Ok(ThermalRecoveryReport {
+        recovered: report.error_db <= THERMAL_RECOVERY_MAX_DB,
+        drift_db: report.error_db,
+    })
+}
+
+/// Evaluates the pre-stem `<= 0.15 dB` thermal/sag recovery gate back to `StarCenter`, using the
+/// phase-invariant ERBlet `tone_ltas_db` / `dyn_env_db` fallback when `phase_coherence <= 0.15`
+/// (`ref[train.capture.planner.null-homing]`).
+pub fn evaluate_thermal_recovery_gate_with_coherence(
+    star_center_ref_wet: &[f32],
+    current_return_wet: &[f32],
+    noise_floor_rms: f64,
+    phase_coherence: f64,
+) -> Result<ThermalRecoveryReport, AlignError> {
+    let report = evaluate_acoustic_null_homing_with_coherence(
+        star_center_ref_wet,
+        current_return_wet,
+        noise_floor_rms,
+        phase_coherence,
+    )?;
     Ok(ThermalRecoveryReport {
         recovered: report.error_db <= THERMAL_RECOVERY_MAX_DB,
         drift_db: report.error_db,
@@ -453,5 +538,37 @@ pub fn evaluate_live_decay_tail(
             tail_rms_dbfs,
             target_dbfs,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_coherence_gated_null_homing_and_thermal_recovery() {
+        let sr = 48_000.0;
+        let n = 4_096;
+        let ref_sig: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = (i as f64) / sr;
+                (0.35 * (2.0 * PI * 220.0 * t).sin() + 0.25 * (2.0 * PI * 1_100.0 * t).sin()) as f32
+            })
+            .collect();
+        // Phase-shifted (polarity-flipped) equal-tone probe: fails deterministic homing,
+        // passes phase-invariant ERBlet homing when phase_coherence <= 0.15.
+        let flipped: Vec<f32> = ref_sig.iter().map(|&v| -v).collect();
+        let det_rep =
+            evaluate_acoustic_null_homing_with_coherence(&ref_sig, &flipped, 0.0, 1.0).unwrap();
+        assert!(!det_rep.homed);
+        let inc_rep =
+            evaluate_acoustic_null_homing_with_coherence(&ref_sig, &flipped, 0.0, 0.05).unwrap();
+        assert!(inc_rep.homed && inc_rep.error_db < ACOUSTIC_NULL_HOMING_MAX_DB);
+
+        // Gain drift (+1.0 dB) still fails even in incoherent mode.
+        let drifted: Vec<f32> = flipped.iter().map(|&v| v * 1.122).collect();
+        let th_fail =
+            evaluate_thermal_recovery_gate_with_coherence(&ref_sig, &drifted, 0.0, 0.05).unwrap();
+        assert!(!th_fail.recovered && th_fail.drift_db > 0.8);
     }
 }

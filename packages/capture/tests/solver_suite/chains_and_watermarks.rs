@@ -12,7 +12,7 @@ mod watermark_case08;
 
 use std::collections::BTreeMap;
 
-use dnam_capture::metrics::{evaluate_besr_from_band_energies, split_bezout_3band_energies};
+use dnam_capture::metrics::UattEvaluator;
 use dnam_capture::proj::{
     DnamProjManifest, DnamProjView, PROJ_STAT_BYTES_ULTRA, ProjChunkKind, decode_proj_inpc_f32,
     decode_proj_stmc_f32, export_runtime_dnam, verify_proj_inpc_capsule, verify_proj_stmc_capsule,
@@ -455,6 +455,29 @@ pub(super) fn verify_chain_distillation<M: BlackBoxModel>(
         .iter()
         .map(|v| f64::from(v[1]))
         .collect();
+    let dry_mid_f64: Vec<f64> = dry_coreset_lr[warmup..n_common]
+        .iter()
+        .map(|&[l, r]| {
+            if mono_only {
+                f64::from(l)
+            } else {
+                0.5 * (f64::from(l) + f64::from(r))
+            }
+        })
+        .collect();
+    let uatt_eval = UattEvaluator::new(
+        &dry_mid_f64,
+        &tgt_l_f64[warmup..n_common],
+        if mono_only {
+            &tgt_l_f64[warmup..n_common]
+        } else {
+            &tgt_r_f64[warmup..n_common]
+        },
+        48_000.0,
+        0.0,
+        !mono_only,
+    )
+    .expect("uatt evaluator for live coreset");
     let mut live_coreset_lufs = [0.0_f32; 4];
     let mut live_tier_besr_db = [0.0_f64; 4];
     let mut live_tier_bands_db = [[0.0_f64; 3]; 4];
@@ -476,26 +499,23 @@ pub(super) fn verify_chain_distillation<M: BlackBoxModel>(
         live_coreset_lufs[t_idx] =
             compute_integrated_lufs(&rendered_all[warmup..n_common], 48_000) as f32;
 
-        let mdl_l: Vec<f64> = rendered_all.iter().map(|v| f64::from(v[0])).collect();
-        let (sl, el, nl) = split_bezout_3band_energies(&tgt_l_f64, &mdl_l, None, 48_000.0, warmup);
-        let rep_l = evaluate_besr_from_band_energies(sl, el, nl);
-        assert!(rep_l.valid, "{chain_id} {tier:?} Left 3-band bESR invalid");
-        if mono_only {
-            live_tier_besr_db[t_idx] = rep_l.besr_db;
-            live_tier_bands_db[t_idx] = rep_l.band_esr_db;
+        let mdl_l: Vec<f64> = rendered_all[warmup..n_common]
+            .iter()
+            .map(|v| f64::from(v[0]))
+            .collect();
+        let mdl_r: Vec<f64> = if mono_only {
+            mdl_l.clone()
         } else {
-            let mdl_r: Vec<f64> = rendered_all.iter().map(|v| f64::from(v[1])).collect();
-            let (sr, er, nr) =
-                split_bezout_3band_energies(&tgt_r_f64, &mdl_r, None, 48_000.0, warmup);
-            let rep_r = evaluate_besr_from_band_energies(sr, er, nr);
-            assert!(rep_r.valid, "{chain_id} {tier:?} Right 3-band bESR invalid");
-            live_tier_besr_db[t_idx] = rep_l.besr_db.max(rep_r.besr_db);
-            live_tier_bands_db[t_idx] = [
-                rep_l.band_esr_db[0].max(rep_r.band_esr_db[0]),
-                rep_l.band_esr_db[1].max(rep_r.band_esr_db[1]),
-                rep_l.band_esr_db[2].max(rep_r.band_esr_db[2]),
-            ];
-        }
+            rendered_all[warmup..n_common]
+                .iter()
+                .map(|v| f64::from(v[1]))
+                .collect()
+        };
+        let summary = uatt_eval
+            .evaluate(tier, &mdl_l, &mdl_r, false)
+            .unwrap_or_else(|e| panic!("{chain_id} {tier:?} UATT failed: {e:?}"));
+        live_tier_besr_db[t_idx] = summary.domains.phase_lock_db;
+        live_tier_bands_db[t_idx] = summary.domains.macro_phase_lock_db;
     }
     for t_idx in 0..4 {
         assert!(

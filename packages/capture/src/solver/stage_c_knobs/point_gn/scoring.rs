@@ -15,7 +15,7 @@ use dnam_vm::{SonaVm, Tier};
 
 use super::super::map_stage_err;
 use super::PointSolveInputs;
-use crate::metrics::{evaluate_besr_from_band_energies, try_split_bezout_3band_energies};
+use crate::metrics::UattCertTargetCache;
 
 const BROADBAND_MIN_BAND_FRAC: f64 = 1.0e-3;
 const _: () = assert!(BROADBAND_MIN_BAND_FRAC > 0.0 && BROADBAND_MIN_BAND_FRAC < 0.1);
@@ -177,25 +177,63 @@ pub(super) struct LiteGuardCtx<'a> {
 
 pub(super) struct WindowScoreCtx<'a> {
     pub(super) wet_l: &'a [f64],
-    pub(super) wet_r: &'a [f64],
     pub(super) tgt_gn: &'a [f64],
     pub(super) warmup: usize,
     pub(super) mono_out: bool,
     pub(super) target_msq: f64,
-    pub(super) is_broadband: bool,
+    pub(super) cert_cache: Option<UattCertTargetCache>,
 }
 
+/// Zero-allocation 3-band 2nd-order TPT-SVF crossover energy check classifying whether a dry
+/// window carries sufficient LF (`< 250 Hz`), MF (`250..2500 Hz`), and HF (`>= 2500 Hz`) energy.
 pub(super) fn is_broadband_dry_window(in_l: &[f64], warmup: usize) -> bool {
-    let Some((sig_e, _, _)) = try_split_bezout_3band_energies(in_l, in_l, None, 48_000.0, warmup)
-    else {
+    if in_l.len() <= warmup + 8 {
         return false;
-    };
-    let tot = sig_e[0] + sig_e[1] + sig_e[2];
-    tot > 1.0e-12 && sig_e[0].min(sig_e[1]).min(sig_e[2]) >= BROADBAND_MIN_BAND_FRAC * tot
+    }
+    let g_lo = (core::f64::consts::PI * 250.0 / 48_000.0).tan();
+    let r2 = core::f64::consts::SQRT_2;
+    let a1_lo = 1.0 / (1.0 + g_lo * (g_lo + r2));
+    let a2_lo = g_lo * a1_lo;
+    let a3_lo = g_lo * a2_lo;
+
+    let g_hi = (core::f64::consts::PI * 2_500.0 / 48_000.0).tan();
+    let a1_hi = 1.0 / (1.0 + g_hi * (g_hi + r2));
+    let a2_hi = g_hi * a1_hi;
+    let a3_hi = g_hi * a2_hi;
+
+    let (mut s1_lo, mut s2_lo) = (0.0_f64, 0.0_f64);
+    let (mut s1_hi, mut s2_hi) = (0.0_f64, 0.0_f64);
+    let (mut lf, mut mf, mut hf) = (0.0_f64, 0.0_f64, 0.0_f64);
+
+    for (idx, &x) in in_l.iter().enumerate() {
+        let v3_lo = x - s2_lo;
+        let v1_lo = a1_lo * s1_lo + a2_lo * v3_lo;
+        let v2_lo = s2_lo + a2_lo * s1_lo + a3_lo * v3_lo;
+        s1_lo = 2.0 * v1_lo - s1_lo;
+        s2_lo = 2.0 * v2_lo - s2_lo;
+        let lp_lo = v2_lo;
+        let rem_hi = x - r2 * v1_lo - lp_lo;
+
+        let v3_hi = rem_hi - s2_hi;
+        let v1_hi = a1_hi * s1_hi + a2_hi * v3_hi;
+        let v2_hi = s2_hi + a2_hi * s1_hi + a3_hi * v3_hi;
+        s1_hi = 2.0 * v1_hi - s1_hi;
+        s2_hi = 2.0 * v2_hi - s2_hi;
+        let mid_bp = v2_hi;
+        let hi_out = rem_hi - r2 * v1_hi - mid_bp;
+
+        if idx >= warmup {
+            lf += lp_lo * lp_lo;
+            mf += mid_bp * mid_bp;
+            hf += hi_out * hi_out;
+        }
+    }
+    let tot = lf + mf + hf;
+    tot > 1.0e-12 && lf.min(mf).min(hf) >= BROADBAND_MIN_BAND_FRAC * tot
 }
 
 pub(super) fn eval_vm_window_score(
-    ctx: &WindowScoreCtx<'_>,
+    ctx: &mut WindowScoreCtx<'_>,
     mdl_l: &[f64],
     mdl_r: &[f64],
 ) -> (f64, f64) {
@@ -204,33 +242,32 @@ pub(super) fn eval_vm_window_score(
         ctx.tgt_gn,
     );
     let nesr = mse / ctx.target_msq.max(1.0e-18);
-    if !ctx.is_broadband {
-        return (mse, nesr);
-    }
-    let Some((sl, el, nl)) =
-        try_split_bezout_3band_energies(ctx.wet_l, mdl_l, None, 48_000.0, ctx.warmup)
-    else {
+    let Some(ref mut cache) = ctx.cert_cache else {
         return (mse, nesr);
     };
-    let rep_l = evaluate_besr_from_band_energies(sl, el, nl);
-    if !rep_l.valid || rep_l.besr_db.is_nan() {
+    if ctx.wet_l.len() <= ctx.warmup + 8 || mdl_l.len() < ctx.wet_l.len() {
         return (mse, nesr);
     }
-    let mut besr_db = rep_l.besr_db;
-    if !ctx.mono_out {
-        let Some((sr, er, nr)) =
-            try_split_bezout_3band_energies(ctx.wet_r, mdl_r, None, 48_000.0, ctx.warmup)
-        else {
-            return (mse, nesr);
-        };
-        let rep_r = evaluate_besr_from_band_energies(sr, er, nr);
-        if !rep_r.valid || rep_r.besr_db.is_nan() {
-            return (mse, nesr);
-        }
-        besr_db = besr_db.max(rep_r.besr_db);
-    }
-    if besr_db == f64::INFINITY {
-        return (mse, f64::INFINITY);
+    let n = ctx.wet_l.len().min(mdl_l.len());
+    let w = ctx.warmup;
+    let mdl_r_sl = if ctx.mono_out {
+        &mdl_l[w..n]
+    } else {
+        &mdl_r[w..n]
+    };
+    let Ok(fast) = cache.eval_fast_cert_cached(&mdl_l[w..n], mdl_r_sl) else {
+        return (mse, nesr);
+    };
+    let besr_db = fast.phase_lock_db;
+    if !besr_db.is_finite() {
+        return (
+            mse,
+            if besr_db > 0.0 {
+                f64::INFINITY
+            } else {
+                0.5 * nesr
+            },
+        );
     }
     let besr_lin = if besr_db <= -120.0 {
         0.0
@@ -443,31 +480,36 @@ mod tests {
         assert!(!is_broadband_dry_window(&narrow, warmup));
 
         let wet_half: Vec<f64> = broad.iter().map(|&v| 0.5 * v).collect();
-        let ctx_broad = WindowScoreCtx {
+        let mut ctx_broad = WindowScoreCtx {
             wet_l: &broad,
-            wet_r: &broad,
             tgt_gn: &broad[warmup..],
             warmup,
             mono_out: true,
             target_msq: vec_mean_square(&broad[warmup..]),
-            is_broadband: true,
+            cert_cache: UattCertTargetCache::new(
+                &broad[warmup..],
+                &broad[warmup..],
+                &broad[warmup..],
+                sr,
+                0.0,
+            )
+            .ok(),
         };
-        let (mse_perf, sc_perf) = eval_vm_window_score(&ctx_broad, &broad, &broad);
+        let (mse_perf, sc_perf) = eval_vm_window_score(&mut ctx_broad, &broad, &broad);
         assert!(mse_perf < 1.0e-16 && sc_perf < 1.0e-11);
-        let (mse_half, sc_half) = eval_vm_window_score(&ctx_broad, &wet_half, &wet_half);
+        let (mse_half, sc_half) = eval_vm_window_score(&mut ctx_broad, &wet_half, &wet_half);
         assert!(mse_half > 0.0 && sc_half > sc_perf);
 
-        let ctx_narrow = WindowScoreCtx {
+        let mut ctx_narrow = WindowScoreCtx {
             wet_l: &narrow,
-            wet_r: &narrow,
             tgt_gn: &narrow[warmup..],
             warmup,
             mono_out: true,
             target_msq: vec_mean_square(&narrow[warmup..]),
-            is_broadband: false,
+            cert_cache: None,
         };
         let (nmse, nsc) = eval_vm_window_score(
-            &ctx_narrow,
+            &mut ctx_narrow,
             &narrow.iter().map(|&v| 0.5 * v).collect::<Vec<_>>(),
             &narrow,
         );

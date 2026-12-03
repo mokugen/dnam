@@ -7,6 +7,7 @@
 //! - `docs/specs/dsp/parametric_control_bus.md` (`ref[dsp.ctrl.accum.cp1-scaling]`, `ref[dsp.ctrl.accum.anova-fm]`)
 
 mod collect;
+pub(crate) mod lfo_inertia;
 mod panama_rows;
 mod point_gn;
 mod sweep_windows;
@@ -34,7 +35,10 @@ use self::panama_rows::{
     build_panama_sample_rows_from_fitted_bus, eval_mode_a_sweep_3khz_trajectory_mse,
 };
 use self::point_gn::{PointSolveInputs, PointSolveVms, solve_point_cp1_sample};
-use self::wire_patch::{extract_view_delay_and_g_loop, patch_dnam_bin_control_bus};
+use self::wire_patch::{
+    extract_view_delay_and_g_loop, patch_dnam_bin_control_bus,
+    patch_lfo_skew_and_inertia_into_dnam_bin,
+};
 use crate::proj::capsules::StmcTrajectoryWindow;
 use crate::proj::schema::DnamProjManifest;
 use crate::stimulus::sealing::CORESET_A5_FRAMES_48K;
@@ -315,6 +319,72 @@ fn build_control_specs_from_observations(
         .collect()
 }
 
+fn collect_manifest_lfo_skew_and_brake(manifest: &DnamProjManifest) -> ([f32; 4], [f32; 4], bool) {
+    let mut freqs = [0.0_f32; 4];
+    let mut skews = [0.0_f32; 4];
+    let mut brake = false;
+    let ordered = manifest
+        .stems_registry
+        .iter()
+        .filter(|s| s.enabled && s.is_star_center)
+        .chain(
+            manifest
+                .stems_registry
+                .iter()
+                .filter(|s| s.enabled && !s.is_star_center),
+        );
+    for s in ordered {
+        if let Some(ref ep) = s.extracted_physics {
+            for (idx, &f) in ep.lfo_freqs_hz.iter().enumerate().take(4) {
+                if freqs[idx] <= 0.0 && f.is_finite() && f > 0.15 {
+                    freqs[idx] = f;
+                }
+            }
+        }
+        for (idx, key) in [
+            "phys_lfo_skew_0",
+            "phys_lfo_skew_1",
+            "phys_lfo_skew_2",
+            "phys_lfo_skew_3",
+        ]
+        .iter()
+        .enumerate()
+        {
+            if skews[idx] == 0.0
+                && let Some(val) = s.user_metadata.get(*key).and_then(|v| v.as_f64())
+                && val.is_finite()
+                && val.abs() > 1.0e-4
+            {
+                skews[idx] = val as f32;
+            }
+        }
+        if s.user_metadata
+            .get("phys_lfo_brake")
+            .and_then(|v| v.as_f64())
+            .is_some_and(|v| v >= 0.5)
+        {
+            brake = true;
+        }
+    }
+    (freqs, skews, brake)
+}
+
+fn apply_manifest_lfo_skew_and_brake_fallback(
+    manifest: &DnamProjManifest,
+    dnam_bin: &mut Vec<u8>,
+) -> Result<(), DnamError> {
+    let (stem_lfos, stem_skews, brake) = collect_manifest_lfo_skew_and_brake(manifest);
+    let mut inertia_fit = lfo_inertia::StageCLfoInertiaFit::default();
+    if brake {
+        let a_dn = lfo_inertia::alpha_3k_from_tau_seconds(0.8);
+        let q_dn = lfo_inertia::quantize_alpha_3k_to_q8(a_dn);
+        inertia_fit.alpha_dn_q8 = [q_dn; 4];
+        inertia_fit.alpha_dn_3k = [dnam_vm::math::LOG_INERTIA_ALPHA_3K_LUT[usize::from(q_dn)]; 4];
+        inertia_fit.brake_to_zero_detected[0] = true;
+    }
+    patch_lfo_skew_and_inertia_into_dnam_bin(dnam_bin, &stem_lfos, &stem_skews, Some(&inertia_fit))
+}
+
 /// Runs Stage C (`Parallel Multi-Knob & Switch Conditioning`), solving all `31` active dispatch
 /// slots, `CP1`, `"CEXT"`, `U_int`, `W_ctrl`, and Pass-4 `PANAMA` sample rows while guaranteeing
 /// bit-exact `0-ULP` invariance at `StarCenter` (`REQ-4.2`).
@@ -337,6 +407,7 @@ pub fn solve_stage_c_knobs(
 
     if manifest.base.controls_schema.is_empty() {
         let slots = patch_dnam_bin_control_bus(dnam_bin, None, None, clear_dynamic_w_ctrl)?;
+        apply_manifest_lfo_skew_and_brake_fallback(manifest, dnam_bin)?;
         return Ok(StageCKnobsOutput {
             elapsed_ms: elapsed_ms_since(timer),
             cp1_slots: slots,
@@ -378,6 +449,7 @@ pub fn solve_stage_c_knobs(
     if collected.pending.is_empty() || dry_lr.is_empty() {
         let slots =
             patch_dnam_bin_control_bus(dnam_bin, Some(&phase1), None, clear_dynamic_w_ctrl)?;
+        apply_manifest_lfo_skew_and_brake_fallback(manifest, dnam_bin)?;
         let panama_sample_rows = build_panama_sample_rows_from_fitted_bus(
             manifest,
             dnam_bin,
@@ -463,7 +535,8 @@ pub fn solve_stage_c_knobs(
         clear_dynamic_w_ctrl,
     )?;
 
-    if !collected.mode_a_sweeps.is_empty() && !dry_lr.is_empty() {
+    let (stem_lfos, stem_skews, brake) = collect_manifest_lfo_skew_and_brake(manifest);
+    let inertia_fit = if !collected.mode_a_sweeps.is_empty() && !dry_lr.is_empty() {
         let post_view = DnamBinView::parse(dnam_bin).map_err(map_stage_err)?;
         let mut vm_sweep =
             SonaVm::<DefaultMathBackend>::from_view_owned(&post_view, max_tier, 48_000.0, false)
@@ -479,7 +552,28 @@ pub fn solve_stage_c_knobs(
                 dual_in,
             )?;
         }
+        lfo_inertia::fit_stage_c_lfo_inertia_from_sweeps(
+            &collected.mode_a_sweeps,
+            dry_lr,
+            &stem_lfos,
+        )
+    } else {
+        None
+    };
+    let mut eff_inertia = inertia_fit.unwrap_or_default();
+    if inertia_fit.is_none() && brake {
+        let a_dn = lfo_inertia::alpha_3k_from_tau_seconds(0.8);
+        let q_dn = lfo_inertia::quantize_alpha_3k_to_q8(a_dn);
+        eff_inertia.alpha_dn_q8 = [q_dn; 4];
+        eff_inertia.alpha_dn_3k = [dnam_vm::math::LOG_INERTIA_ALPHA_3K_LUT[usize::from(q_dn)]; 4];
+        eff_inertia.brake_to_zero_detected[0] = true;
     }
+    patch_lfo_skew_and_inertia_into_dnam_bin(
+        dnam_bin,
+        &stem_lfos,
+        &stem_skews,
+        Some(&eff_inertia),
+    )?;
 
     let panama_sample_rows = build_panama_sample_rows_from_fitted_bus(
         manifest,

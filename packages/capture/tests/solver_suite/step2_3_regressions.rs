@@ -9,9 +9,9 @@ use std::collections::BTreeMap;
 
 use dnam_capture::proj::{
     DnamProjManifest, DnamProjView, ProjChunkKind, StemProvenance, StmcTrajectoryWindow,
-    VaultCaptureSpec, add_capture, add_capture_with_options,
-    build_dnam_proj_container_with_dnam_bin, build_proj_inpc_capsule, remove_capture_with_options,
-    replace_capture_with_options, set_capture_enabled_with_options,
+    VaultCaptureSpec, add_capture_with_options, build_dnam_proj_container_with_dnam_bin,
+    build_proj_inpc_capsule, remove_capture_with_options, replace_capture_with_options,
+    set_capture_enabled_with_options,
 };
 use dnam_capture::solver::{
     SolverOptions, StageAConfig, contract_256d_gram_tiled_wide192, run_stage_a_physics_probe,
@@ -509,7 +509,13 @@ fn test_vault_path1_stride_autodetect_w_ctrl_preservation_and_with_options_apis(
             emr_velocity: 0.0,
         }],
     );
-    let proj_p1 = add_capture(&proj_p2, off_spec.clone(), None).unwrap();
+    let proj_p1 = add_capture_with_options(
+        &proj_p2,
+        off_spec.clone(),
+        None,
+        SolverOptions::preserve_backbone(),
+    )
+    .unwrap();
 
     let v_p2 = DnamProjView::from_bytes(&proj_p2, &crypto).unwrap();
     let v_p1 = DnamProjView::from_bytes(&proj_p1, &crypto).unwrap();

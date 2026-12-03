@@ -773,5 +773,70 @@ mod tests {
             read_dnwb_stimulus_request_dyn(&mut Cursor::new(&ok_wire[..ok_wire.len() - 4]))
                 .is_err()
         );
+
+        // Postcard control/meta error paths (`DNWB_FLAG_POSTCARD_CTRL`).
+        let mut pc_wire = Vec::new();
+        let pc_hdr = write_dnwb_stimulus_request_dyn(
+            &mut pc_wire,
+            DnwbCommand::RenderStem,
+            &mk_stim(2, false),
+            &[1],
+            true,
+        )
+        .unwrap();
+        let mut pc_extra = pc_wire.clone();
+        pc_extra.extend_from_slice(&[0u8; 4]);
+        let mut h_pc_extra = pc_hdr;
+        h_pc_extra.payload_byte_len += 4;
+        pc_extra[..64].copy_from_slice(&h_pc_extra.to_bytes());
+        assert!(read_dnwb_stimulus_request_dyn(&mut Cursor::new(&pc_extra)).is_err());
+
+        let mut h_pc_mismatch = pc_hdr;
+        h_pc_mismatch.num_controls = 1;
+        let mut pc_mismatch = h_pc_mismatch.to_bytes().to_vec();
+        pc_mismatch.extend_from_slice(&pc_wire[64..]);
+        assert!(read_dnwb_stimulus_request_dyn(&mut Cursor::new(&pc_mismatch)).is_err());
+
+        let bad_pc_meta = DnwbPostcardRequestMeta {
+            stem_id: String::from("bad_frz"),
+            control_values: vec![0.25, 0.75],
+            switch_options: vec![1],
+            has_trajectories: false,
+            freeze_transition_window: Some([5, 2]),
+        };
+        let meta_bytes = postcard::to_allocvec(&bad_pc_meta).unwrap();
+        let mut bad_pc_payload = (meta_bytes.len() as u32).to_le_bytes().to_vec();
+        bad_pc_payload.extend_from_slice(&meta_bytes);
+        push_f32_slice_wire(&mut bad_pc_payload, &[0.1, 0.2]);
+        let mut h_bad_pc = pc_hdr;
+        h_bad_pc.flags =
+            DNWB_FLAG_STRUCTURED_V1 | DNWB_FLAG_POSTCARD_CTRL | (1 << DNWB_CHANNEL_MASK_SHIFT);
+        h_bad_pc.payload_byte_len = bad_pc_payload.len() as u64;
+        let mut pkt_bad_pc = h_bad_pc.to_bytes().to_vec();
+        pkt_bad_pc.extend_from_slice(&bad_pc_payload);
+        assert!(read_dnwb_stimulus_request_dyn(&mut Cursor::new(&pkt_bad_pc)).is_err());
+
+        // Legacy (flags = 0) wire decoding path.
+        let mut leg_payload = Vec::new();
+        push_f32_slice_wire(&mut leg_payload, &[0.1, 0.2]);
+        let leg_hdr = DnwbHeader64B {
+            magic: DNWB_MAGIC,
+            version: DNWB_VERSION,
+            command: DnwbCommand::RenderFrame,
+            sample_rate_hz: 48_000,
+            num_frames: 2,
+            num_input_channels: 1,
+            num_output_channels: 1,
+            num_controls: 0,
+            num_switches: 0,
+            num_internal_nodes: 0,
+            flags: 0,
+            payload_byte_len: leg_payload.len() as u64,
+        };
+        let mut leg_pkt = leg_hdr.to_bytes().to_vec();
+        leg_pkt.extend_from_slice(&leg_payload);
+        let (_, leg_stim, _) = read_dnwb_stimulus_request_dyn(&mut Cursor::new(&leg_pkt)).unwrap();
+        assert_eq!(leg_stim.stem_id, "dnwb_stem");
+        assert_eq!(leg_stim.in_1, vec![0.1, 0.2]);
     }
 }

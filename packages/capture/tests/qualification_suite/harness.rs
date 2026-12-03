@@ -9,7 +9,9 @@ pub(crate) use eval::{
     evaluate_tier_outputs_4metric, log_level_summary, render_dnam_tiers,
 };
 
-use dnam_capture::metrics::certification::universal::certify_4metric_universal;
+use dnam_capture::metrics::certification::universal::{
+    UniversalUattEvalSpec, certify_uatt_universal,
+};
 use dnam_capture::proj::STMC_FLAG_WET_POLARITY_INVERTED;
 use dnam_capture::proj::bundle::{DnamProjView, export_runtime_dnam};
 use dnam_capture::proj::capsules::{
@@ -258,9 +260,7 @@ where
             star_align.invert_r,
         ),
     );
-    let is_passive_l1 = star_profiles
-        .iter()
-        .all(|p| p.band_inc_ratio.iter().all(|&r| r == 0.0));
+    let is_passive_l1 = star_profiles.iter().all(|p| !p.is_incoherent());
 
     // Level 1 (In-Sample Fixed StarCenter)
     let inpc_view =
@@ -509,15 +509,22 @@ where
             } else {
                 l3_star_profiles
             };
-            let frozen_ultra = certify_4metric_universal(
-                Tier::Ultra,
-                &l3_targets[0],
-                &frozen_render.models_by_channel[0][3],
-                &prof_for_setting[0],
-                48_000.0,
-                warmup_l3,
-            )
-            .besr_db;
+            let frozen_ultra = certify_uatt_universal(UniversalUattEvalSpec {
+                tier: Tier::Ultra,
+                dry: &l3_dry[0],
+                target_l: &l3_targets[0],
+                target_r: &l3_targets[0],
+                model_l: &frozen_render.models_by_channel[0][3],
+                model_r: &frozen_render.models_by_channel[0][3],
+                profile: &prof_for_setting[0],
+                sample_rate_hz: 48_000.0,
+                warmup_samples: warmup_l3,
+                is_stereo: false,
+                is_holdout: true,
+            })
+            .expect("frozen uatt")
+            .domains
+            .phase_lock_db;
             let l3_render = render_dnam_tiers(
                 &l3_train.proj_bytes,
                 n_out,

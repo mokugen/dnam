@@ -600,6 +600,7 @@ fn test_theorem_4_6_control_classes_pole_tracker_and_hadamard_pruning() {
 }
 
 #[test]
+#[ignore = "full Mode-1 streaming + autopatch + recapture E2E; run via moon run capture:qualify"]
 fn test_mode1_streaming_live_null_test_autopatch_and_mic_pad_recapture() {
     // verify[train.capture.planner.schedule]
     // verify[train.capture.calib.clean-pad]
@@ -628,7 +629,7 @@ fn test_mode1_streaming_live_null_test_autopatch_and_mic_pad_recapture() {
     let max_patch_ms = if under_llvm_cov { 30_000.0 } else { 10_000.0 };
     assert!(
         nt.autopatch_elapsed_ms.is_finite() && nt.autopatch_elapsed_ms < max_patch_ms,
-        "STAT patch took {:.3} ms (relaxed M22/M25 ceiling {max_patch_ms} ms)",
+        "STAT patch took {:.3} ms (ceiling {max_patch_ms} ms)",
         nt.autopatch_elapsed_ms
     );
     assert!(nt.post_patch_null_esr_db <= nt.pre_patch_null_esr_db + 0.05);
@@ -710,6 +711,7 @@ fn test_mode1_streaming_live_null_test_autopatch_and_mic_pad_recapture() {
 }
 
 #[test]
+#[ignore = "full Mode-2 1-or-2-pass refinement E2E; run via moon run capture:qualify"]
 fn test_mode2_sans_io_batch_1_or_2_pass_and_refinement_triggers() {
     let mut manifest = DnamProjManifest::default_reference();
     manifest.base.controls_schema = vec![make_range_control("drive", 0.0, 1.0, 0.5)];

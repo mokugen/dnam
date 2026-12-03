@@ -8,10 +8,11 @@ use std::collections::BTreeMap;
 use dnam_capture::CORESET_FP32_FRAMES_PER_STEM;
 use dnam_capture::proj::{
     DnamProjManifest, DnamProjView, PROJ_FLAG_COMPACTED_CAPSULES, PROJ_FLAG_HAS_RAW_STEMS,
-    ProjChunkKind, StmcTrajectoryWindow, add_capture, build_dnam_proj_container,
+    ProjChunkKind, StmcTrajectoryWindow, add_capture_with_options, build_dnam_proj_container,
     build_dnam_proj_container_with_dnam_bin, build_proj_inpc_capsule, compact_to_capsules,
-    export_runtime_dnam, parse_proj_manifest_range, remove_capture, replace_capture,
-    set_capture_enabled, solve_captures_batch_with_options,
+    export_runtime_dnam, parse_proj_manifest_range, remove_capture_with_options,
+    replace_capture_with_options, set_capture_enabled_with_options,
+    solve_captures_batch_with_options,
 };
 use dnam_capture::solver::{SolverOptions, star_center_control_values};
 use dnam_capture::stimulus::encode_coreset_fp32;
@@ -303,7 +304,9 @@ fn test_oracle_03_zero_wav_dnam_proj_vault_fastpath_and_clamping() {
         vec![stmc_win(0, 0, 0xFF, 5.0)],
         Some(spcm_raw),
     );
-    let proj_with_spcm = add_capture(&empty_proj, star_spec, Some(&inpc)).unwrap();
+    let fast_opts = SolverOptions::fast_threshold_stop();
+    let proj_with_spcm =
+        add_capture_with_options(&empty_proj, star_spec, Some(&inpc), fast_opts).unwrap();
     assert!(proj_with_spcm.len() > 65_536);
 
     let view_spcm = DnamProjView::from_bytes(&proj_with_spcm, &crypto).unwrap();
@@ -348,7 +351,7 @@ fn test_oracle_03_zero_wav_dnam_proj_vault_fastpath_and_clamping() {
         vec![stmc_win(0, 0, 0xFF, 9.0)],
         None,
     );
-    let proj_added = add_capture(&compacted, off_spec, None).unwrap();
+    let proj_added = add_capture_with_options(&compacted, off_spec, None, fast_opts).unwrap();
     let added_view = DnamProjView::from_bytes(&proj_added, &crypto).unwrap();
     let added_schema = &added_view.manifest.base.controls_schema;
     assert_eq!(added_schema[0].safe_clamped_range, Some([5.0, 9.0]));
@@ -361,7 +364,8 @@ fn test_oracle_03_zero_wav_dnam_proj_vault_fastpath_and_clamping() {
         render_stereo_dnam(&dnam_added, Tier::Ultra, &dry[..512], &star_ctrls);
     assert_0_ulp_stereo(&audio_star_orig, &audio_star_after_add, "Path 1 StarCenter");
 
-    let proj_muted = set_capture_enabled(&proj_added, "off_lead_9", false).unwrap();
+    let proj_muted =
+        set_capture_enabled_with_options(&proj_added, "off_lead_9", false, fast_opts).unwrap();
     let muted_view = DnamProjView::from_bytes(&proj_muted, &crypto).unwrap();
     let muted_schema = &muted_view.manifest.base.controls_schema;
     assert_eq!(muted_schema[0].safe_clamped_range, Some([5.0, 5.0]));
@@ -369,7 +373,7 @@ fn test_oracle_03_zero_wav_dnam_proj_vault_fastpath_and_clamping() {
         muted_schema[1].active_options,
         Some(vec!["Clean".to_string()])
     );
-    let proj_removed = remove_capture(&proj_muted, "off_lead_9").unwrap();
+    let proj_removed = remove_capture_with_options(&proj_muted, "off_lead_9", fast_opts).unwrap();
 
     let wet_star_2: Vec<f32> = dry.iter().flat_map(|&x| [0.55 * x, -0.45 * x]).collect();
     let rep_spec = make_vault_spec(
@@ -381,7 +385,8 @@ fn test_oracle_03_zero_wav_dnam_proj_vault_fastpath_and_clamping() {
         vec![stmc_win(0, 0, 0xFF, 3.0)],
         None,
     );
-    let proj_rep = replace_capture(&proj_removed, "star_0", rep_spec).unwrap();
+    let proj_rep =
+        replace_capture_with_options(&proj_removed, "star_0", rep_spec, fast_opts).unwrap();
     let rep_view = DnamProjView::from_bytes(&proj_rep, &crypto).unwrap();
     assert_ne!(
         rep_view.chunk_slice(ProjChunkKind::Stat, 0).unwrap(),

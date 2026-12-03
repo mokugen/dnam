@@ -143,6 +143,8 @@ tasks:
       - "dnam-capture"
       - "--features"
       - "solver,wasm-solver,gpu-wgpu"
+      - "--mode"
+      - "sharded-capture"
     inputs:
       - "Cargo.toml"
       - "src/**/*"

@@ -7,26 +7,48 @@
 //! delay-line echoes, LFO modulation rates, and reverb decay (`ExtractedPhysics`) without any
 //! control-name or fixture heuristics.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::proj::schema::ExtractedPhysics;
 
-use super::fft::{
-    ADAPTIVE_FRAME_SAMPLES, CYCLIC_PREFIX_SAMPLES, CYCLIC_WINDOW_SAMPLES, Complex64,
-    fft_radix2_in_place, rfft_bins,
-};
+use super::fft::{Complex64, fft_radix2_in_place};
+pub(crate) mod comb_and_dyn;
 pub(crate) mod echo_peaks;
+pub(crate) mod lfo_tracker;
 pub(crate) mod tail;
 
+use self::comb_and_dyn::{analyze_comb_spectrum, analyze_coreset_dynamics};
+use self::lfo_tracker::{
+    LfoProbeSegments, estimate_coreset_stereo_lag_lr, extract_multi_observable_lfos,
+};
 use self::tail::{DecayTailInput, analyze_decay_tail, detect_short_delay_and_chorus_lfo};
 
 const SR_48K: f64 = 48_000.0;
 
 /// Full signal-driven `StarCenter` physics bundle attached to `.dnam-proj` `stems_registry`.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct StarPhysicsAnalysis {
+pub struct StarPhysicsAnalysis {
     pub extracted: ExtractedPhysics,
     pub metadata: BTreeMap<String, serde_json::Value>,
+}
+
+/// Bundled aligned/raw `48 kHz` audio segments for [`extract_star_physics_from_input`].
+#[derive(Debug, Clone, Copy)]
+pub struct StarAudioProbeInput<'a> {
+    pub coreset_dry_l: &'a [f32],
+    pub coreset_dry_r: Option<&'a [f32]>,
+    pub coreset_wet_l: &'a [f32],
+    pub coreset_wet_r: Option<&'a [f32]>,
+    pub comb_dry_l: &'a [f32],
+    pub comb_wet_l: &'a [f32],
+    pub comb_wet_r: Option<&'a [f32]>,
+    pub tail_wet_l: &'a [f32],
+    pub tail_wet_r: Option<&'a [f32]>,
+    /// Optional sustained (`>= 4.0 s`) broadband probe slices for high-resolution LFO tracking.
+    pub lfo_probe_dry_l: Option<&'a [f32]>,
+    pub lfo_probe_wet_l: Option<&'a [f32]>,
+    pub lfo_probe_wet_r: Option<&'a [f32]>,
+    pub carrier_bins: &'a [usize],
 }
 
 /// Computes `StarPhysicsAnalysis` purely from aligned/raw 48 kHz dry & wet audio buffers.
@@ -43,6 +65,41 @@ pub(crate) fn extract_star_physics_from_audio(
     tail_wet_r: Option<&[f32]>,
     carrier_bins: &[usize],
 ) -> StarPhysicsAnalysis {
+    extract_star_physics_from_input(&StarAudioProbeInput {
+        coreset_dry_l,
+        coreset_dry_r,
+        coreset_wet_l,
+        coreset_wet_r,
+        comb_dry_l,
+        comb_wet_l,
+        comb_wet_r,
+        tail_wet_l,
+        tail_wet_r,
+        lfo_probe_dry_l: None,
+        lfo_probe_wet_l: None,
+        lfo_probe_wet_r: None,
+        carrier_bins,
+    })
+}
+
+/// Computes `StarPhysicsAnalysis` purely from structured `48 kHz` audio buffers including an
+/// optional sustained (`>= 4.0 s`) LFO probe segment.
+pub fn extract_star_physics_from_input(inp: &StarAudioProbeInput<'_>) -> StarPhysicsAnalysis {
+    let StarAudioProbeInput {
+        coreset_dry_l,
+        coreset_dry_r,
+        coreset_wet_l,
+        coreset_wet_r,
+        comb_dry_l,
+        comb_wet_l,
+        comb_wet_r,
+        tail_wet_l,
+        tail_wet_r,
+        lfo_probe_dry_l,
+        lfo_probe_wet_l,
+        lfo_probe_wet_r,
+        carrier_bins,
+    } = *inp;
     let mut meta = BTreeMap::new();
 
     // 1. Align coreset wet to dry within +/- 384 samples for clean coherence/dynamics comparison.
@@ -77,17 +134,53 @@ pub(crate) fn extract_star_physics_from_audio(
         comb_hf_ratio: spec.mid_hf_ratio,
     });
 
-    // 5. Short-delay (1.5..22 ms) reflection & comb/coreset stereo LFO detection.
+    // 5. Short-delay (1.5..22 ms) reflection & 4-observable multi-LFO extraction (`0.15..16 Hz`),
+    //    routing the sustained `>= 4.0 s` probe slice whenever available (`<= 0.25 Hz` resolution).
     let (short_delay_ms, short_delay_gain, chorus_lfo_hz, chorus_lfo_depth) =
         detect_short_delay_and_chorus_lfo(dc_l, wc_l, coreset_wet_r, comb_wet_l, comb_wet_r);
-    let eff_lfo_hz = if tail_stats.lfo_hz > 0.15 {
-        tail_stats.lfo_hz
-    } else if stereo_diff > 0.05 && chorus_lfo_hz > 0.15 {
-        chorus_lfo_hz
+    let (lfo_dry_l, lfo_wet_l, lfo_wet_r) = if let (Some(ld), Some(lw)) =
+        (lfo_probe_dry_l, lfo_probe_wet_l)
+        && ld.len().min(lw.len()) >= 4_800
+    {
+        let (adl, awl) = aligned_slices(ld, lw, lag);
+        let awr = lfo_probe_wet_r.map(|r| aligned_slices(ld, r, lag).1);
+        (adl, awl, awr)
     } else {
-        0.0
+        (dc_l, wc_l, coreset_wet_r)
     };
-    let eff_lfo_depth = if tail_stats.lfo_hz > 0.15 {
+    let haas_lag_hint =
+        coreset_wet_r.and_then(|wr| estimate_coreset_stereo_lag_lr(coreset_wet_l, wr));
+    let lfo_multi = extract_multi_observable_lfos(&LfoProbeSegments {
+        dc_l: lfo_dry_l,
+        wc_l: lfo_wet_l,
+        coreset_wet_r: lfo_wet_r,
+        haas_lag_hint,
+        comb_dry_l,
+        comb_wet_l,
+        comb_wet_r,
+        tail_wet_l,
+        tail_wet_r,
+        tail_energy_ratio: tail_stats.tail_energy_ratio,
+    });
+    let mut lfo_rates_raw = lfo_multi.lfo_freqs_hz.clone();
+    if !lfo_multi.analyzed && lfo_rates_raw.is_empty() {
+        let legacy_hz = if tail_stats.lfo_hz > 0.15 {
+            tail_stats.lfo_hz
+        } else if stereo_diff > 0.05 && chorus_lfo_hz > 0.15 {
+            chorus_lfo_hz
+        } else {
+            0.0
+        };
+        if legacy_hz > 0.15 {
+            lfo_rates_raw.push(legacy_hz);
+        }
+    }
+    let eff_lfo_hz = lfo_rates_raw.first().copied().unwrap_or(0.0);
+    let eff_lfo_depth = if lfo_multi.primary_depth > 0.0 {
+        lfo_multi.primary_depth
+    } else if lfo_multi.analyzed {
+        0.0
+    } else if tail_stats.lfo_hz > 0.15 {
         tail_stats.lfo_depth
     } else if stereo_diff > 0.05 && chorus_lfo_hz > 0.15 {
         chorus_lfo_depth.max(tail_stats.lfo_depth)
@@ -116,11 +209,12 @@ pub(crate) fn extract_star_physics_from_audio(
             0.0
         }
     };
-    let lfo_freqs_hz = if eff_lfo_hz > 0.15 {
-        vec![r3(eff_lfo_hz as f32)]
-    } else {
-        Vec::new()
-    };
+    let lfo_freqs_hz: Vec<f32> = lfo_rates_raw
+        .iter()
+        .take(4)
+        .filter(|&&v| v.is_finite() && v > 0.15)
+        .map(|&v| r3(v as f32))
+        .collect();
 
     let extracted = ExtractedPhysics {
         delays_ms: tail_stats.delays_ms.iter().map(|&v| r3(v)).collect(),
@@ -160,6 +254,22 @@ pub(crate) fn extract_star_physics_from_audio(
         ("phys_shimmer_score", tail_stats.shimmer_score),
         ("phys_lfo_depth", eff_lfo_depth),
         ("phys_lfo_hz", eff_lfo_hz),
+        ("phys_lfo_skew_0", lfo_multi.lfo_skew[0]),
+        ("phys_lfo_skew_1", lfo_multi.lfo_skew[1]),
+        ("phys_lfo_skew_2", lfo_multi.lfo_skew[2]),
+        ("phys_lfo_skew_3", lfo_multi.lfo_skew[3]),
+        (
+            "phys_lfo_brake",
+            if lfo_multi.brake_detected { 1.0 } else { 0.0 },
+        ),
+        (
+            "phys_tsyn_polyrhythm",
+            if lfo_multi.tsyn_polyrhythm_detected {
+                1.0
+            } else {
+                0.0
+            },
+        ),
         ("phys_pingpong_asym", tail_stats.pingpong_asym),
         ("phys_short_delay_ms", short_delay_ms),
         ("phys_short_delay_gain", short_delay_gain),
@@ -181,16 +291,6 @@ fn insert_f64(map: &mut BTreeMap<String, serde_json::Value>, key: &str, val: f64
         0.0
     };
     map.insert(key.to_string(), serde_json::json!(clean));
-}
-
-fn slice_periodic(buf: &[f32], win_len: usize) -> Option<&[f32]> {
-    if buf.len() >= ADAPTIVE_FRAME_SAMPLES {
-        Some(&buf[CYCLIC_PREFIX_SAMPLES..ADAPTIVE_FRAME_SAMPLES])
-    } else if buf.len() >= win_len {
-        Some(&buf[..win_len])
-    } else {
-        None
-    }
 }
 
 fn estimate_best_lag(dry: &[f32], wet: &[f32], max_lag: usize) -> isize {
@@ -324,301 +424,9 @@ fn compute_stereo_diff_ratio(
     }
 }
 
-#[derive(Default)]
-struct CombSpectrumStats {
-    odd_harm_ratio: f64,
-    even_harm_ratio: f64,
-    subharm_ratio: f64,
-    sideband_ratio: f64,
-    ringmod_hz: f64,
-    pre_hpf_hz: f64,
-    pre_lpf_hz: f64,
-    sub_bass_db: f64,
-    spectral_q: f64,
-    mid_gain: f64,
-    mid_hf_ratio: f64,
-}
-
-fn analyze_comb_spectrum(
-    comb_dry: &[f32],
-    comb_wet: &[f32],
-    carrier_bins: &[usize],
-) -> CombSpectrumStats {
-    let win_len = CYCLIC_WINDOW_SAMPLES;
-    let (Some(d_win), Some(w_win)) = (
-        slice_periodic(comb_dry, win_len),
-        slice_periodic(comb_wet, win_len),
-    ) else {
-        return CombSpectrumStats {
-            pre_lpf_hz: 20_000.0,
-            mid_gain: 1.0,
-            mid_hf_ratio: 1.0,
-            ..Default::default()
-        };
-    };
-
-    let d_bins = rfft_bins(d_win);
-    let w_bins = rfft_bins(w_win);
-    let carrier_set: BTreeSet<usize> = carrier_bins.iter().copied().collect();
-
-    let mut p_car = 0.0_f64;
-    let mut p_odd = 0.0_f64;
-    let mut p_even = 0.0_f64;
-    let mut p_sub = 0.0_f64;
-    let mut p_sb = 0.0_f64;
-    let mut p_mid = 0.0_f64;
-    let mut p_hf = 0.0_f64;
-
-    let max_bin = d_bins.len().min(w_bins.len());
-    let mut quad_even_set = vec![false; max_bin];
-    for (idx, &ci) in carrier_bins.iter().enumerate() {
-        if 2 * ci < max_bin {
-            quad_even_set[2 * ci] = true;
-        }
-        for &cj in &carrier_bins[idx..] {
-            let sum = ci + cj;
-            if sum < max_bin {
-                quad_even_set[sum] = true;
-            }
-            let diff = ci.abs_diff(cj);
-            if diff >= 2 && diff < max_bin {
-                quad_even_set[diff] = true;
-            }
-        }
-    }
-
-    let mut transfer: Vec<(f64, f64)> = Vec::new();
-    for k in 2..max_bin {
-        let dp = d_bins[k].re * d_bins[k].re + d_bins[k].im * d_bins[k].im;
-        let wp = w_bins[k].re * w_bins[k].re + w_bins[k].im * w_bins[k].im;
-        let freq = (k as f64) * SR_48K / (win_len as f64);
-
-        if (300.0..=1_500.0).contains(&freq) {
-            p_mid += wp;
-        }
-        if freq >= 2_500.0 {
-            p_hf += wp;
-        }
-
-        let is_carrier = carrier_set.contains(&k) || k == 8 || k == 16;
-        let near_carrier = carrier_bins.iter().any(|&c| c != k && k.abs_diff(c) <= 4);
-
-        if is_carrier && dp > 1.0e-12 {
-            p_car += wp;
-            transfer.push((freq, (wp / dp).sqrt()));
-        } else if near_carrier {
-            p_sb += wp;
-        } else if quad_even_set[k] {
-            p_even += wp;
-            if k <= 13 && dp < 1.0e-10 {
-                p_sub += wp;
-            }
-        } else {
-            p_odd += wp;
-            if k <= 13 && dp < 1.0e-10 {
-                p_sub += wp;
-            }
-        }
-    }
-
-    let p_tot = (p_car + p_odd + p_even + p_sb).max(1.0e-18);
-    let band_avg_gain = |f_lo: f64, f_hi: f64| -> f64 {
-        let mut s = 0.0_f64;
-        let mut c = 0usize;
-        for &(f, g) in &transfer {
-            if f >= f_lo && f <= f_hi {
-                s += g;
-                c += 1;
-            }
-        }
-        if c > 0 { s / (c as f64) } else { 0.0 }
-    };
-
-    let mid_gain = band_avg_gain(250.0, 1_200.0).max(1.0e-6);
-    let sub_gain = band_avg_gain(30.0, 110.0);
-    let sub_bass_db = if sub_gain > 1.0e-9 {
-        20.0 * (sub_gain / mid_gain).log10()
-    } else {
-        -40.0
-    };
-
-    let mut pre_hpf_hz = 0.0_f64;
-    for &(f, g) in &transfer {
-        if f <= 500.0 && g < 0.707 * mid_gain {
-            pre_hpf_hz = f;
-        }
-    }
-    let mut pre_lpf_hz = 20_000.0_f64;
-    for &(f, g) in &transfer {
-        if f >= 1_200.0 && g < 0.5 * mid_gain {
-            pre_lpf_hz = f;
-            break;
-        }
-    }
-
-    let mut mid_gains: Vec<f64> = transfer
-        .iter()
-        .filter(|&&(f, _)| (150.0..=6_000.0).contains(&f))
-        .map(|&(_, g)| g)
-        .collect();
-    let spectral_q = if mid_gains.len() >= 3 {
-        let max_g = mid_gains.iter().copied().fold(0.0_f64, f64::max);
-        mid_gains.sort_by(f64::total_cmp);
-        let med_g = mid_gains[mid_gains.len() / 2].max(1.0e-6);
-        (max_g / med_g).clamp(1.0, 25.0)
-    } else {
-        1.0
-    };
-
-    let mut best_dk = 0usize;
-    let mut best_sym_sum = 0.0_f64;
-    for dk in 5..=64_usize {
-        if dk % 8 == 0 || dk % 17 == 0 {
-            continue;
-        }
-        let mut sym_sum = 0.0_f64;
-        let mut hits = 0usize;
-        for &c in carrier_bins {
-            if c > dk + 1
-                && c + dk < d_bins.len()
-                && !carrier_set.contains(&(c - dk))
-                && !carrier_set.contains(&(c + dk))
-            {
-                let p_lo =
-                    w_bins[c - dk].re * w_bins[c - dk].re + w_bins[c - dk].im * w_bins[c - dk].im;
-                let p_hi =
-                    w_bins[c + dk].re * w_bins[c + dk].re + w_bins[c + dk].im * w_bins[c + dk].im;
-                let sym = p_lo.min(p_hi);
-                if sym > 1.0e-9 {
-                    sym_sum += sym;
-                    hits += 1;
-                }
-            }
-        }
-        if hits >= 2 && sym_sum > best_sym_sum {
-            best_sym_sum = sym_sum;
-            best_dk = dk;
-        }
-    }
-    let sideband_ratio = ((2.0 * best_sym_sum) / (p_car + 1.0e-18)).sqrt();
-    let ringmod_hz = if sideband_ratio > 0.12 && best_dk > 0 {
-        (best_dk as f64) * SR_48K / (win_len as f64)
-    } else {
-        0.0
-    };
-
-    CombSpectrumStats {
-        odd_harm_ratio: (p_odd / p_tot).sqrt(),
-        even_harm_ratio: (p_even / p_tot).sqrt(),
-        subharm_ratio: (p_sub / p_tot).sqrt(),
-        sideband_ratio,
-        ringmod_hz,
-        pre_hpf_hz,
-        pre_lpf_hz,
-        sub_bass_db,
-        spectral_q,
-        mid_gain,
-        mid_hf_ratio: (p_hf / p_mid.max(1.0e-18)).sqrt(),
-    }
-}
-
-#[derive(Default)]
-struct CoresetDynStats {
-    gate_ratio: f64,
-    comp_ratio: f64,
-    env_bright_shift: f64,
-}
-
-fn analyze_coreset_dynamics(dry: &[f32], wet: &[f32]) -> CoresetDynStats {
-    let blk = 256_usize;
-    let n = dry.len().min(wet.len());
-    if n < blk * 4 {
-        return CoresetDynStats {
-            gate_ratio: 1.0,
-            comp_ratio: 1.0,
-            env_bright_shift: 1.0,
-        };
-    }
-    // 1-pole midband bandpass (350 Hz HPF + 3,200 Hz LPF) decouples tone EQ from gain dynamics.
-    let r_hp = (-std::f64::consts::TAU * 350.0 / 48_000.0).exp();
-    let r_lp = (-std::f64::consts::TAU * 3_200.0 / 48_000.0).exp();
-    let (mut hp_d, mut prev_d, mut lp_d) = (0.0_f64, 0.0_f64, 0.0_f64);
-    let (mut hp_w, mut prev_w_bp, mut lp_w) = (0.0_f64, 0.0_f64, 0.0_f64);
-    let (mut prev_d1, mut prev_d2) = (0.0_f64, 0.0_f64);
-    let (mut quiet_sust, mut quiet_all, mut mid_g, mut loud_g) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let (mut loud_hf, mut quiet_hf) = (Vec::new(), Vec::new());
-    for off in (0..=n - blk).step_by(blk) {
-        let (mut d_bp_e, mut w_bp_e, mut w_e, mut w_hf, mut prev_w) =
-            (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, f64::from(wet[off]));
-        for i in 0..blk {
-            let (d, w) = (f64::from(dry[off + i]), f64::from(wet[off + i]));
-            hp_d = r_hp * (hp_d + d - prev_d);
-            prev_d = d;
-            lp_d = r_lp * lp_d + (1.0 - r_lp) * hp_d;
-            hp_w = r_hp * (hp_w + w - prev_w_bp);
-            prev_w_bp = w;
-            lp_w = r_lp * lp_w + (1.0 - r_lp) * hp_w;
-            d_bp_e += lp_d * lp_d;
-            w_bp_e += lp_w * lp_w;
-            w_e += w * w;
-            w_hf += (w - prev_w) * (w - prev_w);
-            prev_w = w;
-        }
-        let d_rms = (d_bp_e / (blk as f64)).sqrt();
-        let w_rms = (w_bp_e / (blk as f64)).sqrt();
-        let bright = (w_hf / (w_e + 1.0e-18)).sqrt();
-        if d_rms >= 1.5e-3 {
-            let g = w_rms / d_rms;
-            if d_rms >= 0.095 {
-                loud_g.push(g);
-                loud_hf.push(bright);
-            } else if d_rms >= 0.032 {
-                mid_g.push(g);
-                quiet_hf.push(bright);
-            } else if (0.0025..0.022).contains(&d_rms) {
-                quiet_all.push(g);
-                quiet_hf.push(bright);
-                if prev_d1 < 0.028 && prev_d2 < 0.035 {
-                    quiet_sust.push(g);
-                }
-            }
-        }
-        prev_d2 = prev_d1;
-        prev_d1 = d_rms;
-    }
-    let median_or = |v: &mut [f64], def: f64| -> f64 {
-        if v.is_empty() {
-            return def;
-        }
-        v.sort_by(f64::total_cmp);
-        v[v.len() / 2]
-    };
-    let loud_med = median_or(&mut loud_g, 1.0).max(1.0e-6);
-    let mid_med = median_or(&mut mid_g, loud_med).max(1.0e-6);
-    let quiet_med = if !quiet_sust.is_empty() {
-        median_or(&mut quiet_sust, mid_med)
-    } else {
-        median_or(&mut quiet_all, mid_med)
-    };
-    let mean_or = |v: &[f64], def: f64| -> f64 {
-        if v.is_empty() {
-            def
-        } else {
-            v.iter().sum::<f64>() / (v.len() as f64)
-        }
-    };
-    let loud_b = mean_or(&loud_hf, 1.0);
-    let quiet_b = mean_or(&quiet_hf, loud_b).max(1.0e-4);
-    CoresetDynStats {
-        gate_ratio: (quiet_med / mid_med.max(loud_med)).clamp(0.0, 2.0),
-        comp_ratio: (loud_med / mid_med).clamp(0.0, 2.0),
-        env_bright_shift: (loud_b / quiet_b).clamp(0.1, 10.0),
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::fft::{ADAPTIVE_FRAME_SAMPLES, CYCLIC_WINDOW_SAMPLES};
     use super::*;
 
     #[test]
@@ -659,11 +467,6 @@ mod tests {
             .collect();
         assert!(compute_stereo_diff_ratio(&l, Some(&r), &l, Some(&r), &l, Some(&r)) > 0.0);
 
-        let short_comb = analyze_comb_spectrum(&[0.0; 64], &[0.0; 64], &[8]);
-        assert_eq!(short_comb.pre_lpf_hz, 20_000.0);
-        let short_dyn = analyze_coreset_dynamics(&[0.1; 128], &[0.1; 128]);
-        assert_eq!(short_dyn.gate_ratio, 1.0);
-
         // Multi-level coreset bursts exercise loud/mid/quiet dynamic buckets; periodic comb exercises
         // subharmonic, HPF/LPF transfer slope, and ring-mod sideband estimation.
         let mut dry = vec![0.0_f32; ADAPTIVE_FRAME_SAMPLES];
@@ -700,5 +503,203 @@ mod tests {
         );
         assert!(res.metadata.contains_key("phys_coherence"));
         assert!(res.metadata.contains_key("phys_sideband_ratio"));
+    }
+
+    #[test]
+    fn test_static_hardclip_tilt_haas_beats_do_not_trigger_legacy_chorus_lfo_fallback() {
+        let render_rig = |dry: &[f32], lfo_hz: Option<f64>| -> (Vec<f32>, Vec<f32>) {
+            let k = (core::f64::consts::PI * 400.0 / SR_48K).tan();
+            let k2 = k * k;
+            let d = 1.0 + k * core::f64::consts::SQRT_2 + k2;
+            let (b0, b1, b2, a1, a2) = (
+                1.0 / d,
+                -2.0 / d,
+                1.0 / d,
+                2.0 * (k2 - 1.0) / d,
+                (1.0 - k * core::f64::consts::SQRT_2 + k2) / d,
+            );
+            let (mut z1, mut z2) = (0.0_f64, 0.0_f64);
+            let mut ring = [0.0_f64; 64];
+            let mut wp = 0_usize;
+            let mut wl = Vec::with_capacity(dry.len());
+            let mut wr = Vec::with_capacity(dry.len());
+            for (i, &x32) in dry.iter().enumerate() {
+                let am = lfo_hz.map_or(1.0, |hz| {
+                    1.0 + 0.35 * (core::f64::consts::TAU * hz * (i as f64) / SR_48K).sin()
+                });
+                let nl = (3.6 * f64::from(x32) + 0.06).clamp(-0.32, 0.41) * am;
+                let hp = b0 * nl + z1;
+                z1 = b1 * nl - a1 * hp + z2;
+                z2 = b2 * nl - a2 * hp;
+                ring[wp] = hp;
+                let r_del = ring[(wp + 64 - 37) % 64];
+                wp = (wp + 1) % 64;
+                wl.push((0.75 * nl) as f32);
+                wr.push((0.75 * r_del) as f32);
+            }
+            (wl, wr)
+        };
+
+        let make_probe = |len: usize, f1: f64, f2: f64| -> Vec<f32> {
+            let mut s = 0x9E37_79B9_7F4A_7C15_u64;
+            (0..len)
+                .map(|i| {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    let bb = (((s >> 40) as f64) / ((1_u32 << 24) as f64) - 0.5) * 0.35;
+                    let t = (i as f64) / SR_48K;
+                    let chord = 0.11 * (core::f64::consts::TAU * f1 * t).sin()
+                        + 0.11 * (core::f64::consts::TAU * f2 * t).sin();
+                    (bb + chord) as f32
+                })
+                .collect()
+        };
+
+        for (f1, f2) in [(440.0, 446.5), (440.0, 450.0)] {
+            let dry = make_probe(4 * 48_000, f1, f2);
+            let (wl, wr) = render_rig(&dry, None);
+            let cs = &dry[..13_824];
+            let (cwl, cwr) = (&wl[..13_824], &wr[..13_824]);
+            let phys_with_probe = extract_star_physics_from_input(&StarAudioProbeInput {
+                coreset_dry_l: cs,
+                coreset_dry_r: Some(cs),
+                coreset_wet_l: cwl,
+                coreset_wet_r: Some(cwr),
+                comb_dry_l: &dry[..4_608],
+                comb_wet_l: &wl[..4_608],
+                comb_wet_r: Some(&wr[..4_608]),
+                tail_wet_l: &[0.0; 1_024],
+                tail_wet_r: None,
+                lfo_probe_dry_l: Some(&dry),
+                lfo_probe_wet_l: Some(&wl),
+                lfo_probe_wet_r: Some(&wr),
+                carrier_bins: &[23, 57],
+            });
+            assert!(
+                phys_with_probe.extracted.lfo_freqs_hz.is_empty(),
+                "beat ({f1},{f2}) emitted {:?}",
+                phys_with_probe.extracted.lfo_freqs_hz
+            );
+            assert_eq!(phys_with_probe.metadata["phys_lfo_hz"], 0.0);
+            assert_eq!(phys_with_probe.metadata["phys_lfo_depth"], 0.0);
+
+            let phys_coreset_only = extract_star_physics_from_audio(
+                cs,
+                Some(cs),
+                cwl,
+                Some(cwr),
+                &dry[..4_608],
+                &wl[..4_608],
+                Some(&wr[..4_608]),
+                &[0.0; 1_024],
+                None,
+                &[23, 57],
+            );
+            assert!(phys_coreset_only.extracted.lfo_freqs_hz.is_empty());
+            assert_eq!(phys_coreset_only.metadata["phys_lfo_hz"], 0.0);
+        }
+
+        // Genuine 1.3 Hz LFO on the same asymmetric HardClip + tilt + 37-Haas + 6.5 Hz beat survives.
+        let dry_lfo = make_probe(4 * 48_000, 440.0, 446.5);
+        let (wl_lfo, wr_lfo) = render_rig(&dry_lfo, Some(1.3));
+        let phys_lfo = extract_star_physics_from_input(&StarAudioProbeInput {
+            coreset_dry_l: &dry_lfo[..13_824],
+            coreset_dry_r: Some(&dry_lfo[..13_824]),
+            coreset_wet_l: &wl_lfo[..13_824],
+            coreset_wet_r: Some(&wr_lfo[..13_824]),
+            comb_dry_l: &dry_lfo[..4_608],
+            comb_wet_l: &wl_lfo[..4_608],
+            comb_wet_r: Some(&wr_lfo[..4_608]),
+            tail_wet_l: &[0.0; 1_024],
+            tail_wet_r: None,
+            lfo_probe_dry_l: Some(&dry_lfo),
+            lfo_probe_wet_l: Some(&wl_lfo),
+            lfo_probe_wet_r: Some(&wr_lfo),
+            carrier_bins: &[23, 57],
+        });
+        assert!(
+            phys_lfo
+                .extracted
+                .lfo_freqs_hz
+                .iter()
+                .any(|&f| (f - 1.3).abs() < 0.2),
+            "expected 1.3 Hz LFO, got {:?}",
+            phys_lfo.extracted.lfo_freqs_hz
+        );
+        assert!(
+            phys_lfo
+                .extracted
+                .lfo_freqs_hz
+                .iter()
+                .all(|&f| (f - 6.5).abs() > 0.3 && (f - 6.65).abs() > 0.2)
+        );
+    }
+
+    #[test]
+    fn test_physics_probe_legacy_fallback_when_insufficient_audio_and_pitch_branches() {
+        // When `#5 lfo_tracker` cannot analyze any `>= 4,800`-sample segment (short coreset/comb_dry,
+        // no lfo_probe, silent tail), legacy comb stereo chorus fallback still activates if >= 9,600.
+        let n_comb = 14_400;
+        let comb_wl: Vec<f32> = (0..n_comb)
+            .map(|i| 0.35 * (core::f32::consts::TAU * 520.0 * (i as f32) / 48_000.0).sin())
+            .collect();
+        let comb_wr: Vec<f32> = (0..n_comb)
+            .map(|i| {
+                let env = 0.5 + 0.4 * (core::f32::consts::TAU * 2.4 * (i as f32) / 48_000.0).sin();
+                comb_wl[i] * (1.0 - env)
+            })
+            .collect();
+        let short_cs = [0.2_f32; 2_048];
+        let fallback_res = extract_star_physics_from_audio(
+            &short_cs,
+            Some(&short_cs),
+            &short_cs,
+            Some(&short_cs),
+            &short_cs,
+            &comb_wl,
+            Some(&comb_wr),
+            &[0.0; 1_024],
+            None,
+            &[23],
+        );
+        assert!(
+            fallback_res
+                .extracted
+                .lfo_freqs_hz
+                .iter()
+                .any(|&f| (f - 2.4).abs() < 0.4),
+            "expected legacy chorus fallback ~2.4 Hz, got {:?}",
+            fallback_res.extracted.lfo_freqs_hz
+        );
+        assert!(
+            fallback_res.metadata["phys_lfo_depth"]
+                .as_f64()
+                .unwrap_or(0.0)
+                > 0.0
+        );
+
+        // Shimmer +12 semitones branch when Nyquist-bright tail exceeds comb HF ratio.
+        let n_comb_per = ADAPTIVE_FRAME_SAMPLES;
+        let comb_d: Vec<f32> = (0..n_comb_per)
+            .map(|i| 0.4 * ((i as f32) * 0.05).sin())
+            .collect();
+        let tail_shim: Vec<f32> = (0..14_400)
+            .map(|i| if i % 2 == 0 { 0.25 } else { -0.25 })
+            .collect();
+        let shim = extract_star_physics_from_audio(
+            &comb_d,
+            None,
+            &comb_d,
+            None,
+            &comb_d,
+            &comb_d,
+            None,
+            &tail_shim,
+            None,
+            &[23],
+        );
+        assert_eq!(shim.extracted.detected_pitch_shift_semitones, 12.0);
+        assert_eq!(shim.extracted.detected_grain_size_ms, 24.0);
     }
 }

@@ -12,9 +12,9 @@
 use std::collections::BTreeSet;
 
 use crate::CANONICAL_TRAINER_SAMPLE_RATE_HZ;
-use crate::metrics::canonical_ltas_33_intervals_hz;
 use crate::proj::schema::ExtractedPhysics;
 use crate::stimulus::fft::{Complex64, rfft_bins};
+use dnam_train::losses::canonical_ltas_33_intervals_hz;
 
 use super::edc::compute_schroeder_edc_t60_s;
 use super::regimes::OddRandomMultisinePlan;

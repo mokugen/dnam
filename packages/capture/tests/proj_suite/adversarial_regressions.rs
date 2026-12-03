@@ -9,13 +9,14 @@ use dnam_capture::align::compute_pcm_sha256;
 use dnam_capture::proj::{
     DnamProjManifest, DnamProjView, PROJ_FLAG_COMPACTED_CAPSULES, PROJ_FLAG_HAS_STAT,
     PROJ_STAT_BYTES_LITE, ProjChunkInput, ProjChunkKind, STMC_FLAG_ENABLED, STMC_FLAG_STAR_CENTER,
-    StemProvenance, StemRegistryEntry, StmcTrajectoryWindow, VaultCaptureSpec, add_capture,
-    build_dnam_proj_container, build_proj_inpc_capsule, build_proj_stmc_capsule,
-    compact_to_capsules, export_runtime_dnam, parse_proj_manifest_range, replace_capture,
-    set_capture_enabled, verify_proj_stat_uplo_u, verify_proj_stmc_capsule,
+    StemProvenance, StemRegistryEntry, StmcTrajectoryWindow, VaultCaptureSpec,
+    add_capture_with_options, build_dnam_proj_container, build_proj_inpc_capsule,
+    build_proj_stmc_capsule, compact_to_capsules, export_runtime_dnam, parse_proj_manifest_range,
+    replace_capture_with_options, set_capture_enabled_with_options, verify_proj_stat_uplo_u,
+    verify_proj_stmc_capsule,
 };
 use dnam_capture::solver::uplo_u_index;
-use dnam_capture::{CORESET_FP32_FRAMES_PER_STEM, CORESET_FP32_MONO_BYTES};
+use dnam_capture::{CORESET_FP32_FRAMES_PER_STEM, CORESET_FP32_MONO_BYTES, SolverOptions};
 use dnam_engine::Tier;
 use dnam_engine::container::DnamContainerView;
 use dnam_engine::provenance::DefaultCryptoProvider;
@@ -279,7 +280,7 @@ fn test_p12_mode_a_r36_sweep_and_large_64kb_two_step_http_range() {
     }
     assert_eq!(windows.len(), 36);
 
-    let proj_p12 = add_capture(
+    let proj_p12 = add_capture_with_options(
         &empty_proj,
         VaultCaptureSpec {
             stem_id: String::from("mode_a_sweep_0"),
@@ -304,6 +305,7 @@ fn test_p12_mode_a_r36_sweep_and_large_64kb_two_step_http_range() {
             optional_spcm: None,
         },
         Some(&inpc),
+        SolverOptions::fast_threshold_stop(),
     )
     .unwrap();
 
@@ -413,7 +415,8 @@ fn build_compacted_star_and_sweep_fixture() -> (DefaultCryptoProvider, Vec<f32>,
     sched[8..12].copy_from_slice(&1_024_u32.to_le_bytes());
     let inpc = build_proj_inpc_capsule(1, &[0x55; 256], &sched, &fp32_bytes(&dry)).unwrap();
 
-    let p1 = add_capture(
+    let fast_opts = SolverOptions::fast_threshold_stop();
+    let p1 = add_capture_with_options(
         &empty_proj,
         VaultCaptureSpec {
             stem_id: String::from("star_0"),
@@ -445,11 +448,12 @@ fn build_compacted_star_and_sweep_fixture() -> (DefaultCryptoProvider, Vec<f32>,
             optional_spcm: Some(make_spcm_chunk(&wet_star[..256])),
         },
         Some(&inpc),
+        fast_opts,
     )
     .unwrap();
 
     // sweep_1 carries gain [2.0, 9.0] ONLY in STMC windows (empty controls_meta)
-    let p2 = add_capture(
+    let p2 = add_capture_with_options(
         &p1,
         VaultCaptureSpec {
             stem_id: String::from("sweep_1"),
@@ -491,6 +495,7 @@ fn build_compacted_star_and_sweep_fixture() -> (DefaultCryptoProvider, Vec<f32>,
             optional_spcm: Some(make_spcm_chunk(&wet_alt[..256])),
         },
         None,
+        fast_opts,
     )
     .unwrap();
 
@@ -515,7 +520,9 @@ fn test_compacted_star_center_mute_promote_and_all_muted() {
 
     // 1. Muting active StarCenter ("star_0") must preserve PROJ_FLAG_COMPACTED_CAPSULES,
     //    promote "sweep_1" to StarCenter (in both manifest and STMC flags), and recompute STAT!
-    let p_star_muted = set_capture_enabled(&compacted, "star_0", false).unwrap();
+    let fast_opts = SolverOptions::fast_threshold_stop();
+    let p_star_muted =
+        set_capture_enabled_with_options(&compacted, "star_0", false, fast_opts).unwrap();
     let v_star_muted = DnamProjView::from_bytes(&p_star_muted, &crypto).unwrap();
     assert_ne!(
         v_star_muted.preamble.lifecycle_flags & PROJ_FLAG_COMPACTED_CAPSULES,
@@ -533,7 +540,8 @@ fn test_compacted_star_center_mute_promote_and_all_muted() {
     );
 
     // 2. Muting ALL stems ("sweep_1" as well) must clear STAT and zero Mode-0 WGHT!
-    let p_all_muted = set_capture_enabled(&p_star_muted, "sweep_1", false).unwrap();
+    let p_all_muted =
+        set_capture_enabled_with_options(&p_star_muted, "sweep_1", false, fast_opts).unwrap();
     let v_all_muted = DnamProjView::from_bytes(&p_all_muted, &crypto).unwrap();
     assert_eq!(v_all_muted.preamble.lifecycle_flags & PROJ_FLAG_HAS_STAT, 0);
     assert!(v_all_muted.chunk_slice(ProjChunkKind::Stat, 0).is_none());
@@ -554,8 +562,10 @@ fn test_compacted_star_center_mute_promote_and_all_muted() {
     );
 
     // 3. Re-enabling "star_0" promotes it back to active StarCenter and restores STAT; then re-enable "sweep_1"
-    let p_star_back = set_capture_enabled(&p_all_muted, "star_0", true).unwrap();
-    let p_both_back = set_capture_enabled(&p_star_back, "sweep_1", true).unwrap();
+    let p_star_back =
+        set_capture_enabled_with_options(&p_all_muted, "star_0", true, fast_opts).unwrap();
+    let p_both_back =
+        set_capture_enabled_with_options(&p_star_back, "sweep_1", true, fast_opts).unwrap();
     let v_both_back = DnamProjView::from_bytes(&p_both_back, &crypto).unwrap();
     assert_eq!(
         v_both_back.manifest.base.controls_schema[0].safe_clamped_range,
@@ -601,10 +611,14 @@ fn test_compacted_replace_capture_and_grown_dmu1_export() {
         wet_coreset_fp32: fp32_bytes(&wet_alt),
         optional_spcm: None,
     };
-    assert!(replace_capture(&compacted, "sweep_1", tone_spec.clone()).is_err());
+    let fast_opts = SolverOptions::fast_threshold_stop();
+    assert!(
+        replace_capture_with_options(&compacted, "sweep_1", tone_spec.clone(), fast_opts).is_err()
+    );
 
     tone_spec.stem_id = String::from("tone_1");
-    let p_replaced = replace_capture(&compacted, "sweep_1", tone_spec).unwrap();
+    let p_replaced =
+        replace_capture_with_options(&compacted, "sweep_1", tone_spec, fast_opts).unwrap();
     let v_replaced = DnamProjView::from_bytes(&p_replaced, &crypto).unwrap();
     assert_eq!(
         v_replaced.manifest.base.controls_schema[0].safe_clamped_range,

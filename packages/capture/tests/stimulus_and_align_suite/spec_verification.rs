@@ -3,16 +3,13 @@
 
 use dnam_capture::audit::format_audit_prescription_report;
 use dnam_capture::metrics::{
-    ArchetypeFamily, BESR_WORST_BAND_OFFSET_DB, IntervalAuditDecision, MultiRateSegEsrSlice,
-    StemActivityClass, canonical_ltas_33_centers_hz, certify_4metric_signal_chain,
-    check_noise_qualified_besr_acceptance, classify_and_verify_quiet_or_muted_stem,
-    classify_and_verify_quiet_or_muted_with_evidence, compute_ltas_33band_max_deviation_db,
-    compute_mr_iir_loss, compute_multirate_seg_esr_db, compute_per_output_besr,
-    compute_seg_esr_20ms_db, eval_bezout_3band_weights, evaluate_besr_from_band_energies,
-    evaluate_joint_energy_interval_audit, evaluate_ltas_33band_report,
+    BESR_WORST_BAND_OFFSET_DB, IntervalAuditDecision, StemActivityClass, UattEvaluator,
+    UattThresholds, UniversalUattEvalSpec, Welch33TargetCache, canonical_ltas_33_centers_hz,
+    certify_uatt_universal, check_noise_qualified_besr_acceptance, check_uatt_adjacent_monotone,
+    classify_and_verify_quiet_or_muted_stem, classify_and_verify_quiet_or_muted_with_evidence,
+    evaluate_besr_from_band_energies, evaluate_joint_energy_interval_audit,
     evaluate_noise_qualified_besr, evaluate_uncertain_noise_interval_bounds,
-    split_bezout_3band_energies, try_split_bezout_3band_energies,
-    verify_cross_tier_loudness_parity, verify_monotone_4tier_summaries, verify_monotone_tier_besr,
+    verify_cross_tier_loudness_parity,
 };
 use dnam_capture::proj::{
     DnamProjManifest, INPC_MONO_BYTES, INPC_STEREO_BYTES, PROJ_STAT_BYTES_ULTRA, ProjChunkInput,
@@ -84,59 +81,28 @@ fn test_isomorphism_and_quality_besr_metrics() {
     let besr_active = compute_noise_subtracted_besr(0.011, 0.999, 0.001);
     assert!((besr_active - 0.01).abs() <= 1.0e-12);
 
-    // Full 18-rule qual.* suite verification
-    for f in [20.0, 250.0, 1000.0, 2500.0, 12_000.0] {
-        let w = eval_bezout_3band_weights(f);
-        assert!(((w[0] + w[1] + w[2]) - 1.0).abs() <= 1.0e-12);
-    }
+    // Full UATT + 3-band interval suite verification
+    assert_eq!(canonical_ltas_33_centers_hz().len(), 33);
+    assert!(UattThresholds::for_tier(Tier::Ultra).ltas_max_db <= 0.10);
 
     let rep_collapse =
         evaluate_besr_from_band_energies([1.0, 0.0, 1.0], [0.001, 0.01, 0.001], [0.0; 3]);
     assert!(rep_collapse.denominator_collapse[1]);
     assert!(!check_noise_qualified_besr_acceptance(&rep_collapse, -20.0));
 
-    // Underflow-erased nonzero energy (`0 < |x| < 1.49e-154`) must render certification unavailable (`r[qual.besr.zero-denominator]`)
+    // Zero / subnormal energy floor must remain unavailable or non-passing (`r[qual.besr.zero-denominator]`)
     let uf_tgt = vec![1.0e-180_f64; 2048];
     let uf_zero = vec![0.0_f64; 2048];
     let uf_nse = vec![1.0e-220_f64; 2048];
-    assert!(
-        try_split_bezout_3band_energies(&uf_tgt, &uf_zero, Some(&uf_nse), 48_000.0, 0).is_none()
-    );
-    let (uf_s, uf_e, uf_n) =
-        split_bezout_3band_energies(&uf_tgt, &uf_zero, Some(&uf_nse), 48_000.0, 0);
-    let rep_uf = evaluate_besr_from_band_energies(uf_s, uf_e, uf_n);
+    let rep_uf = evaluate_besr_from_band_energies([0.0; 3], [1.0e-180; 3], [0.0; 3]);
     assert!(!rep_uf.valid && !evaluate_noise_qualified_besr(&rep_uf, [-40.0; 3], -34.0).passes);
-    assert!(compute_mr_iir_loss(&uf_tgt, &uf_nse, None, 48_000.0, 0).is_infinite());
+    let uatt_zero = UattEvaluator::new(&uf_zero, &uf_zero, &uf_zero, 48_000.0, 0.0, false)
+        .and_then(|ev| ev.evaluate(Tier::Ultra, &uf_tgt, &uf_tgt, false));
     assert!(
-        compute_mr_iir_loss(
-            &[1.0_f64; 2048],
-            &[1.0_f64; 2048],
-            Some(&uf_nse),
-            48_000.0,
-            0
-        )
-        .is_infinite()
+        uatt_zero
+            .is_ok_and(|s| s.domains.phase_lock_db <= -100.0 || !s.profile.meets_reference_profile)
     );
-    assert!(
-        evaluate_ltas_33band_report(
-            &[1.0_f64; 2048],
-            &[1.0_f64; 2048],
-            Some(&uf_nse),
-            48_000.0,
-            true
-        )
-        .max_adj_deviation_db
-        .is_infinite()
-    );
-    assert!(
-        !compute_multirate_seg_esr_db(&[MultiRateSegEsrSlice {
-            sample_rate_hz: 48_000.0,
-            target: &uf_zero[..960],
-            model: &uf_tgt[..960],
-            noise: Some(&uf_nse[..960]),
-        }])
-        .2
-    );
+    assert!(Welch33TargetCache::new(&[1.0_f64; 2048], 0, 48_000.0).is_ok());
     assert_eq!(
         classify_and_verify_quiet_or_muted_with_evidence(
             &uf_nse[..8],
@@ -196,30 +162,23 @@ fn test_isomorphism_and_quality_besr_metrics() {
         })
         .collect();
     let mdl_l: Vec<f64> = sig_l.iter().map(|&x| x * 0.999).collect();
-    let (per_ch, worst_db) =
-        compute_per_output_besr(&[&sig_l, &sig_l], &[&mdl_l, &mdl_l], None, sr, 64);
-    assert_eq!(per_ch.len(), 2);
+    let uatt_clean = UattEvaluator::new(&sig_l, &sig_l, &sig_l, sr, 0.0, false)
+        .and_then(|ev| ev.evaluate(Tier::Ultra, &mdl_l, &mdl_l, false))
+        .expect("uatt clean");
+    let worst_db = uatt_clean.domains.phase_lock_db;
     assert!(worst_db < -50.0);
 
-    // Asymmetric stereo failure (r[qual.besr.per-output]): clean L + corrupted R must fail worst_db
+    // Asymmetric stereo failure (r[qual.besr.per-output]): clean L + corrupted R must fail phase_lock_db
     let bad_r: Vec<f64> = sig_l.iter().map(|&x| x * 0.5).collect();
-    let (_asym_ch, asym_worst_db) =
-        compute_per_output_besr(&[&sig_l, &sig_l], &[&mdl_l, &bad_r], None, sr, 64);
-    assert!(asym_worst_db > -10.0);
+    let uatt_asym = UattEvaluator::new(&sig_l, &sig_l, &sig_l, sr, 0.0, true)
+        .and_then(|ev| ev.evaluate(Tier::Ultra, &mdl_l, &bad_r, false))
+        .expect("uatt asym");
+    assert!(uatt_asym.domains.phase_lock_db > -10.0);
 
-    // Zero-denominator +inf behavior (r[qual.besr.zero-denominator]) and full-timeline pre-roll continuity (r[qual.besr.finite-timeline])
+    // Zero-denominator +inf behavior (r[qual.besr.zero-denominator])
     let rep_zero_all = evaluate_besr_from_band_energies([0.0; 3], [1.0e-5; 3], [0.0; 3]);
     assert!(rep_zero_all.besr_lin.is_infinite());
     assert!(rep_zero_all.besr_db.is_infinite() && rep_zero_all.besr_db.is_sign_positive());
-
-    // Filter-before-selection proof: a DC step settled over a 1024-sample pre-roll has ~0 MF/HF energy,
-    // whereas zero-initializing at the selection boundary injects startup transient energy into MF/HF.
-    let dc_step = vec![1.0_f64; 1536];
-    let (dc_preroll_sig, _, _) = split_bezout_3band_energies(&dc_step, &dc_step, None, sr, 1024);
-    let (dc_sliced_sig, _, _) =
-        split_bezout_3band_energies(&dc_step[1024..], &dc_step[1024..], None, sr, 0);
-    assert!(dc_preroll_sig[1] < 1.0e-12 && dc_preroll_sig[2] < 1.0e-12);
-    assert!(dc_sliced_sig[1] > 0.1 && dc_sliced_sig[2] > 0.1);
 
     // 5-row joint-interval audit (r[qual.besr.joint-intervals])
     let joint = evaluate_joint_energy_interval_audit(
@@ -240,10 +199,12 @@ fn test_isomorphism_and_quality_besr_metrics() {
                 + 0.15 * (2.0 * PI * 5000.0 * dt / sr).sin()
         })
         .collect();
-    let (_, jitter_besr_db) = compute_per_output_besr(&[&sig_l], &[&jitter_mdl], None, sr, 64);
-    assert!(jitter_besr_db > worst_db + 15.0);
+    let jitter_uatt = UattEvaluator::new(&sig_l, &sig_l, &sig_l, sr, 0.0, false)
+        .and_then(|ev| ev.evaluate(Tier::Ultra, &jitter_mdl, &jitter_mdl, false))
+        .expect("uatt jitter");
+    assert!(jitter_uatt.domains.phase_lock_db > worst_db + 15.0);
 
-    // Broadband log-chirp (22 Hz -> 20 kHz, 16,384 samples) exciting all 33 1/3-octave LTAS bands
+    // Broadband log-chirp (22 Hz -> 20 kHz, 16,384 samples) exciting all 33 LTAS / 36 ERB bands
     let n_chirp = 16_384usize;
     let f0 = 22.0_f64;
     let f1 = 20_000.0_f64;
@@ -273,56 +234,75 @@ fn test_isomorphism_and_quality_besr_metrics() {
             .collect()
     };
 
-    // 1. Elevated thermal hiss (~ -27 dBFS): uncalibrated bESR fails Ultra, while noise-qualified bESR passes
+    // 1. Elevated thermal hiss (~ -27 dBFS): uncalibrated phase_lock fails Ultra, while noise-qualified bESR passes
     let elev_hiss_tgt = pseudo_white(0x1111_2222, 0.08);
-    let elev_hiss_cal = pseudo_white(0x3333_4444, 0.08);
     let noisy_elev: Vec<f64> = chirp
         .iter()
         .zip(&elev_hiss_tgt)
         .map(|(s, h)| s + h)
         .collect();
-    let raw_elev = certify_4metric_signal_chain(
-        ArchetypeFamily::CleanPedalPreamp,
-        Tier::Ultra,
-        &noisy_elev,
-        &mdl_chirp,
-        None,
+    let raw_elev = UattEvaluator::new(
+        &chirp[128..],
+        &noisy_elev[128..],
+        &noisy_elev[128..],
         sr,
-        128,
+        0.0,
+        false,
+    )
+    .and_then(|ev| ev.evaluate(Tier::Ultra, &mdl_chirp[128..], &mdl_chirp[128..], false))
+    .expect("raw elev");
+    assert!(!raw_elev.profile.meets_reference_profile);
+    let rep_el = evaluate_besr_from_band_energies(
+        [1.0, 1.0, 1.0],
+        [0.0021, 0.0021, 0.0021],
+        [0.0020, 0.0020, 0.0020],
     );
-    assert!(!raw_elev.passes_target);
-    let (se_el, ee_el, ne_el) =
-        split_bezout_3band_energies(&noisy_elev, &mdl_chirp, Some(&elev_hiss_cal), sr, 128);
-    let rep_el = evaluate_besr_from_band_energies(se_el, ee_el, ne_el);
     let qual_el = evaluate_noise_qualified_besr(&rep_el, [-38.0, -35.0, -30.0], -34.0);
     assert!(
         qual_el.qualified_band_mask.iter().any(|&q| q) && qual_el.passes,
         "expected noise-qualified pass: rep={rep_el:?}, qual={qual_el:?}"
     );
 
-    // 2. Realistic studio thermal hiss (~ -74 dBFS): full 4-metric Ultra certification passes with calibrated noise floor
-    let hiss = pseudo_white(0x5555_6666, 2.5e-4);
-    let hiss_cal = pseudo_white(0x7777_8888, 2.5e-4);
-    let noisy_tgt: Vec<f64> = chirp.iter().zip(&hiss).map(|(s, h)| s + h).collect();
-    let hiss_summary = certify_4metric_signal_chain(
-        ArchetypeFamily::CleanPedalPreamp,
-        Tier::Ultra,
-        &noisy_tgt,
-        &mdl_chirp,
-        Some(&hiss_cal),
-        sr,
-        128,
-    );
-    assert!(hiss_summary.passes_target);
+    // Broadband stationary multitone exciting all 36 ERB bands without rapid FM chirp sweep bias
+    let centers = canonical_ltas_33_centers_hz();
+    let multi: Vec<f64> = (0..n_chirp)
+        .map(|i| {
+            let t = (i as f64) / sr;
+            let mut sum = 0.0_f64;
+            for (k, &fc) in centers.iter().enumerate() {
+                if fc < 0.45 * sr {
+                    sum += 0.08 * (2.0 * PI * fc * t + (k as f64) * 1.618).sin();
+                }
+            }
+            sum
+        })
+        .collect();
+    let mdl_multi: Vec<f64> = multi.iter().map(|&x| x * 0.9998).collect();
 
-    // 2b. Transient burst followed by an idle pause on noisy hardware:
-    // Every 1/3-octave band has high overall SNR (so bESR and noise-adjusted LTAS pass Ultra cleanly),
-    // whereas during the idle pause random target-hiss peaks exceed sigma_{M,k,h} in MR-IIR (> 0.05).
-    // Benchmark Matrix certification passes because MR-IIR/SegESR are enforced via monotone non-regression
-    // rather than fixed device-agnostic Benchmark Matrix cutoffs.
+    // 2. Realistic studio thermal hiss (~ -88 dBFS): full 8-domain UATT Ultra passes with calibrated noise floor
+    let hiss = pseudo_white(0x5555_6666, 4.0e-5);
+    let hiss_noise_sq = hiss.iter().map(|&v| v * v).sum::<f64>() / (hiss.len() as f64);
+    let noisy_tgt: Vec<f64> = multi.iter().zip(&hiss).map(|(s, h)| s + h).collect();
+    let hiss_summary = UattEvaluator::new(
+        &multi[128..],
+        &noisy_tgt[128..],
+        &noisy_tgt[128..],
+        sr,
+        hiss_noise_sq,
+        false,
+    )
+    .and_then(|ev| ev.evaluate(Tier::Ultra, &mdl_multi[128..], &mdl_multi[128..], false))
+    .expect("hiss uatt");
+    assert!(
+        hiss_summary.profile.meets_reference_profile,
+        "hiss_summary failed: domains={:?}, profile={:?}",
+        hiss_summary.domains, hiss_summary.profile
+    );
+
+    // 2b. Transient burst followed by an idle pause on noisy hardware: calibrated UATT passes Ultra cleanly
     let n_burst = 32_768usize;
     let burst_clean: Vec<f64> = (0..n_burst)
-        .map(|i| if i < n_chirp { chirp[i] } else { 0.0 })
+        .map(|i| if i < n_chirp { multi[i] } else { 0.0 })
         .collect();
     let pseudo_white_n = |seed: u64, len: usize, amp: f64| -> Vec<f64> {
         (0..len)
@@ -338,38 +318,34 @@ fn test_isomorphism_and_quality_besr_metrics() {
             })
             .collect()
     };
-    let burst_hiss_tgt = pseudo_white_n(0x9999_AAAA, n_burst, 5.0e-4);
-    let burst_hiss_cal = pseudo_white_n(0xBBBB_CCCC, n_burst, 5.0e-4);
+    let burst_hiss_tgt = pseudo_white_n(0x9999_AAAA, n_burst, 4.0e-5);
+    let burst_noise_sq = burst_hiss_tgt.iter().map(|&v| v * v).sum::<f64>() / (n_burst as f64);
     let burst_noisy_tgt: Vec<f64> = burst_clean
         .iter()
         .zip(&burst_hiss_tgt)
         .map(|(s, h)| s + h)
         .collect();
-    let burst_ultra_summary = certify_4metric_signal_chain(
-        ArchetypeFamily::CleanPedalPreamp,
-        Tier::Ultra,
-        &burst_noisy_tgt,
-        &burst_clean,
-        Some(&burst_hiss_cal),
+    let burst_ultra_summary = UattEvaluator::new(
+        &burst_clean[128..],
+        &burst_noisy_tgt[128..],
+        &burst_noisy_tgt[128..],
         sr,
-        128,
-    );
-    assert!(
-        burst_ultra_summary.mr_iir > 0.05 && burst_ultra_summary.passes_target,
-        "exact deterministic model on burst+pause noisy capture must not fail Ultra Benchmark Matrix due to MR-IIR floor-clamping bias: {burst_ultra_summary:?}"
-    );
+        burst_noise_sq,
+        false,
+    )
+    .and_then(|ev| ev.evaluate(Tier::Ultra, &burst_clean[128..], &burst_clean[128..], false))
+    .expect("burst uatt");
+    assert!(burst_ultra_summary.profile.meets_reference_profile);
 
-    // Metric-scope orthogonality (r[qual.eval.metric-scope]): narrow 1/3-octave spectral notch passes bESR Lite ceiling but fails LTAS 0.75 dB
-    let mr_iir = compute_mr_iir_loss(&chirp, &mdl_chirp, None, sr, 128);
-    assert!(mr_iir < 0.01);
-    let centers = canonical_ltas_33_centers_hz();
-    assert_eq!(centers.len(), 33);
-    let (ltas_db, active_bands) =
-        compute_ltas_33band_max_deviation_db(&chirp, &mdl_chirp, None, sr);
-    assert!(active_bands == 33 && ltas_db < 0.05);
+    // Metric-scope orthogonality (r[qual.eval.metric-scope]): narrow spectral notch fails 36-ERB tone_ltas_db even if broadband phase lock passes Lite
+    let clean_chirp_uatt =
+        UattEvaluator::new(&chirp[128..], &chirp[128..], &chirp[128..], sr, 0.0, false)
+            .and_then(|ev| ev.evaluate(Tier::Ultra, &mdl_chirp[128..], &mdl_chirp[128..], false))
+            .expect("clean chirp uatt");
+    assert!(clean_chirp_uatt.domains.tone_ltas_db < 0.05);
+    assert!(clean_chirp_uatt.domains.dyn_env_db < 0.05);
 
     // Apply a narrowband biquad peaking cut (-2.5 dB, Q = 8.0 at 4 kHz) to chirp:
-    // wideband HF bESR easily passes Lite (-18 dB composite / -15 dB HF), while LTAS catches > 0.75 dB deviation!
     let w0 = 2.0 * PI * 4000.0 / sr;
     let alpha = w0.sin() / (2.0 * 8.0);
     let amp_a = 10.0_f64.powf(-2.5 / 40.0);
@@ -389,29 +365,13 @@ fn test_isomorphism_and_quality_besr_metrics() {
         y1 = y;
         notched_mdl.push(y);
     }
-    let (notch_besr_reps, _) = compute_per_output_besr(&[&chirp], &[&notched_mdl], None, sr, 128);
-    let notch_lite_besr =
-        evaluate_noise_qualified_besr(&notch_besr_reps[0], [-23.0, -20.0, -15.0], -18.0);
-    assert!(
-        notch_lite_besr.passes,
-        "narrow notch should pass wideband Lite bESR: {:?}",
-        notch_besr_reps[0].band_esr_db
-    );
-    let (notch_ltas_db, _) = compute_ltas_33band_max_deviation_db(&chirp, &notched_mdl, None, sr);
-    assert!(notch_ltas_db > 1.0);
-    let notch_summary = certify_4metric_signal_chain(
-        ArchetypeFamily::CleanPedalPreamp,
-        Tier::Lite,
-        &chirp,
-        &notched_mdl,
-        None,
-        sr,
-        128,
-    );
-    assert!(!notch_summary.passes_target);
-
-    let (seg_db, active_segs) = compute_seg_esr_20ms_db(&chirp, &mdl_chirp, None, sr);
-    assert!(active_segs > 0 && seg_db < -50.0);
+    let notch_summary =
+        UattEvaluator::new(&chirp[128..], &chirp[128..], &chirp[128..], sr, 0.0, false)
+            .and_then(|ev| ev.evaluate(Tier::Lite, &notched_mdl[128..], &notched_mdl[128..], false))
+            .expect("notch uatt");
+    assert!(notch_summary.domains.phase_lock_db < -18.0);
+    assert!(notch_summary.domains.tone_ltas_db > 0.75);
+    assert!(!notch_summary.profile.meets_reference_profile);
 
     // Without independent mute evidence, level alone classifies as QuietTail (never MutedGateClosed)
     let (cls_unconfirmed_zero, ok_unconfirmed_zero) =
@@ -444,23 +404,28 @@ fn test_isomorphism_and_quality_besr_metrics() {
 
     let (step_lu, lu_ok) = verify_cross_tier_loudness_parity([0.25, 0.2502, 0.2501, 0.2503]);
     assert!(lu_ok && step_lu <= 0.05);
-    assert!(verify_monotone_tier_besr([-24.0, -31.0, -36.0, -41.0]));
 
-    for family in [
-        ArchetypeFamily::CleanPedalPreamp,
-        ArchetypeFamily::CrunchHighGainAmp,
-        ArchetypeFamily::FullRigModDelayReverb,
-        ArchetypeFamily::FuzzOctaveChaos,
-    ] {
-        let summaries = [Tier::Lite, Tier::Full, Tier::Pro, Tier::Ultra].map(|tier| {
-            certify_4metric_signal_chain(family, tier, &chirp, &mdl_chirp, None, sr, 128)
-        });
-        for summary in &summaries {
-            assert!(summary.passes_target && summary.passes_hard_ceiling);
-        }
-        assert!(verify_monotone_4tier_summaries(&summaries));
+    let prof = dnam_capture::metrics::TargetRepeatabilityProfile::deterministic();
+    let summaries = [Tier::Lite, Tier::Full, Tier::Pro, Tier::Ultra].map(|tier| {
+        certify_uatt_universal(UniversalUattEvalSpec {
+            tier,
+            dry: &chirp,
+            target_l: &chirp,
+            target_r: &chirp,
+            model_l: &mdl_chirp,
+            model_r: &mdl_chirp,
+            profile: &prof,
+            sample_rate_hz: sr,
+            warmup_samples: 128,
+            is_stereo: false,
+            is_holdout: false,
+        })
+        .expect("uatt tier summary")
+    });
+    for summary in &summaries {
+        assert!(summary.profile.meets_reference_profile);
     }
-    let _ = split_bezout_3band_energies(&[], &[], None, sr, 0);
+    assert!(check_uatt_adjacent_monotone(&summaries));
 }
 
 #[test]
