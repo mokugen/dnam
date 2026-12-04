@@ -330,10 +330,7 @@ mod tests {
     };
     use dnam_train::losses::canonical_ltas_33_centers_hz;
     use dnam_train::perceptual::UattEvaluator;
-    use dnam_train::{
-        CompositeLossConfig, CompositeLossWeights, SsBroydenConfig, run_pass1_probe,
-        run_pass3_varpro_readout,
-    };
+    use dnam_train::{SsBroydenConfig, UattLossWeights, run_pass1_probe, run_pass3_varpro_readout};
     use dnam_vm::control::STAGE_TARGET_SLOTS;
     use std::collections::BTreeMap;
     use std::f64::consts::TAU;
@@ -616,18 +613,13 @@ mod tests {
             active_slots: (0..31).collect(),
             tier: Tier::Ultra,
             warmup_frames: 128,
-            loss_weights: CompositeLossWeights::from_config(&CompositeLossConfig {
-                w_besr: 0.45,
-                w_mr_iir: 0.0,
-                w_spec_ot: 0.0,
-                w_gabor: 0.0,
-                w_if_gd: 0.0,
-                w_ltas: 0.15,
-                w_seg_esr: 0.0,
-                w_nyquist: 0.0,
+            loss_weights: UattLossWeights {
+                w_phase_lock: 0.45,
+                w_ltas_erb: 4.0,
+                w_rba: 4.0,
                 w_mse: 0.40,
-                ..CompositeLossConfig::default()
-            }),
+                ..UattLossWeights::zero()
+            },
             barrier_weight: 0.0,
             l2_reg: 1.0e-6,
             opt: SsBroydenConfig {

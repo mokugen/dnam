@@ -23,17 +23,6 @@ impl TrainerMathBackend for ArmSve2Backend {
     fn gram_sym_block4_f64(cols: [&[f64]; 4]) -> [f64; 10] {
         NeonBackend::gram_sym_block4_f64(cols)
     }
-
-    #[inline]
-    fn advance_bezout7_lp_dim_f64(
-        fb: &[f32; 256],
-        dim: usize,
-        r: f64,
-        omr: f64,
-        u: &mut [[f64; 256]; 7],
-    ) {
-        NeonBackend::advance_bezout7_lp_dim_f64(fb, dim, r, omr, u);
-    }
 }
 
 impl TrainerMathBackend for ArmSmeBackend {
@@ -52,17 +41,6 @@ impl TrainerMathBackend for ArmSmeBackend {
     #[inline]
     fn gram_sym_block4_f64(cols: [&[f64]; 4]) -> [f64; 10] {
         NeonBackend::gram_sym_block4_f64(cols)
-    }
-
-    #[inline]
-    fn advance_bezout7_lp_dim_f64(
-        fb: &[f32; 256],
-        dim: usize,
-        r: f64,
-        omr: f64,
-        u: &mut [[f64; 256]; 7],
-    ) {
-        NeonBackend::advance_bezout7_lp_dim_f64(fb, dim, r, omr, u);
     }
 }
 

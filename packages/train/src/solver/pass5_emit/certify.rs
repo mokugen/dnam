@@ -393,9 +393,8 @@ fn worst_stereo_report(
             l.band_besr_db[1].max(r.band_besr_db[1]),
             l.band_besr_db[2].max(r.band_besr_db[2]),
         ],
-        mr_iir: l.mr_iir.max(r.mr_iir),
+        dyn_env_db: l.dyn_env_db.max(r.dyn_env_db),
         ltas_max_db: l.ltas_max_db.max(r.ltas_max_db),
-        seg_esr_db: l.seg_esr_db.max(r.seg_esr_db),
         excluded_bands: core::array::from_fn(|b| l.excluded_bands[b] && r.excluded_bands[b]),
         excluded_band_residuals: core::array::from_fn(|b| {
             l.excluded_band_residuals[b].max(r.excluded_band_residuals[b])

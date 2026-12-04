@@ -162,7 +162,7 @@ export function InteractiveStudioRoot() {
                     ? "Sweep 2: Kronecker .dnam-proj Vault & 3-Phase Audit"
                     : "Sweep 2: Joint Full-Rig Kronecker Polish",
                 esrLoss: Number((0.0025 * (40 / nextEpoch)).toFixed(5)),
-                mrIirLoss: Number((0.012 * (40 / nextEpoch)).toFixed(5)),
+                dynEnvDb: Number((0.012 * (40 / nextEpoch)).toFixed(5)),
                 maxRgLruRadius: 0.9914,
                 ufdnSpectralNorm: 0.9999,
               },

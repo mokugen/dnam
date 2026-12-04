@@ -186,7 +186,6 @@ pub fn default_pro_tier_profile() -> TierProfile {
         head_svd_rank: 4,
         loudness_lufs: -20.5,
         output_trim_db: 0.0,
-        validation_esr_db: -48.0,
         arena_end_byte_offset: crate::container::ARENA_OFFSET_PRO_END,
         prefix_crc32c: 0,
         fidelity_profile: None,
@@ -243,9 +242,6 @@ pub struct TierProfile {
     /// Linear output loudness trim in dB (`0.0` default).
     #[serde(default)]
     pub output_trim_db: f32,
-    /// Validation Error-to-Signal Ratio (ESR) in dB.
-    #[serde(default)]
-    pub validation_esr_db: f32,
     /// End byte offset of this tier's cumulative prefix relative to `arena_offset_start`.
     pub arena_end_byte_offset: u32,
     /// Castagnoli `CRC32C` over `arena[0 .. arena_end_byte_offset]`.

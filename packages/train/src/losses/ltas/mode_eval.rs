@@ -1,5 +1,5 @@
 //! Welch 33-band LTAS mode objectives and ultrasonic `[20 kHz, fs/2]` hinge derivatives
-//! (`ref[qual.companion.ltas]`, `ref[train.pipeline.backbone-trajectory-opt]`).
+//! (`ref[train.pipeline.nested-varpro-schur]`, `ref[train.pipeline.backbone-trajectory-opt]`).
 
 use core::f64::consts::LN_10;
 

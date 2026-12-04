@@ -23,7 +23,7 @@ export interface TrainingEpochPoint {
   readonly totalEpochs: number;
   readonly stage: string;
   readonly esrLoss: number;
-  readonly mrIirLoss: number;
+  readonly dynEnvDb: number;
   readonly maxRgLruRadius: number;
   readonly ufdnSpectralNorm: number;
 }

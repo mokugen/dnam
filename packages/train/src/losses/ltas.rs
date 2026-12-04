@@ -1,6 +1,6 @@
 //! 33-band base-10 1/3-octave noise-adjusted `LTAS` certification metric, Welch-33 LTAS
 //! loss (`L2Huber`, `HingeMaxDb`, `LogSumExpMinimax`), ultrasonic `[20 kHz, fs/2]` hinge, and
-//! exact reverse-mode FFT adjoints (`ref[qual.companion.ltas]`).
+//! exact reverse-mode FFT adjoints (`ref[train.pipeline.nested-varpro-schur]`).
 
 mod mode_eval;
 
@@ -58,7 +58,7 @@ impl LtasInterval {
 }
 
 /// Returns the canonical 33-band base-10 1/3-octave intervals over `[20 Hz, 20,000 Hz]`
-/// (`ref[qual.companion.ltas]`: 21 Sub/Low-Mid `[20, 2000)`, 11 HF `[2000, 18000]`, 1 Upper Air `(18000, 20000]`).
+/// (`ref[train.pipeline.nested-varpro-schur]`: 21 Sub/Low-Mid `[20, 2000)`, 11 HF `[2000, 18000]`, 1 Upper Air `(18000, 20000]`).
 #[must_use]
 pub fn canonical_ltas_33_intervals_hz() -> [LtasInterval; 33] {
     let edge = |num: i32| -> f64 { 1000.0 * 10.0_f64.powf(f64::from(num) / 20.0) };
@@ -410,7 +410,7 @@ pub enum LtasLossMode {
     },
 }
 
-/// Normative 33-band noise-adjusted LTAS report (`ref[qual.companion.ltas]`).
+/// Normative 33-band noise-adjusted LTAS report (`ref[train.pipeline.nested-varpro-schur]`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct LtasChannelReport {
     /// Maximum absolute noise-adjusted band deviation `D^adj_{max,c}` (dB).
@@ -423,7 +423,7 @@ pub struct LtasChannelReport {
     pub residual_band_power: [f64; 33],
 }
 
-/// Evaluates normative noise-adjusted 33-band LTAS deviation (`ref[qual.companion.ltas]`).
+/// Evaluates normative noise-adjusted 33-band LTAS deviation (`ref[train.pipeline.nested-varpro-schur]`).
 #[must_use]
 pub fn compute_ltas_channel(
     cache: &Welch33TargetCache,

@@ -10,9 +10,7 @@ use dnam_vm::math::DefaultMathBackend;
 use crate::control::stability::{StageTargetBounds, eval_corner_barrier_loss_and_grad};
 use crate::error::TrainError;
 use crate::linalg::{OptResult, ParamBoundSpec, SsBroydenConfig, SsBroydenState};
-use crate::losses::ltas::{LtasLossMode, Welch33TargetCache, eval_ltas_loss_and_adjoint};
 use crate::losses::noise_floor::smooth_excess_sq;
-use crate::losses::{CompositeLossConfig, CompositeLossWeights};
 use crate::perceptual::loss::{
     SharedUattLossEvaluator, UattLossBreakdown, UattLossConfig, UattLossWeights,
 };
@@ -46,8 +44,8 @@ pub struct StageTargetSolveConfig {
     pub tier: Tier,
     /// Pre-roll warmup frames excluded from loss scoring.
     pub warmup_frames: usize,
-    /// Multi-objective weights projected internally onto [`UattLossWeights`].
-    pub loss_weights: CompositeLossWeights,
+    /// Multi-objective UATT perceptual loss weights.
+    pub loss_weights: UattLossWeights,
     /// Smooth logarithmic corner barrier weight on `StageTargetBounds`.
     pub barrier_weight: f64,
     /// Quadratic L2 regularization weight anchoring `stage_targets` toward `0.0`.
@@ -66,7 +64,7 @@ impl Default for StageTargetSolveConfig {
             active_slots: (0..(STAGE_TARGET_SLOTS - 1)).collect(),
             tier: Tier::Ultra,
             warmup_frames: 64,
-            loss_weights: CompositeLossWeights::from_config(&CompositeLossConfig::default()),
+            loss_weights: UattLossWeights::default(),
             barrier_weight: 1.0e-4,
             l2_reg: 1.0e-5,
             opt: SsBroydenConfig {
@@ -335,83 +333,6 @@ pub fn eval_stage_targets_loss_and_grad(
     Ok(StageTargetEvalResult { breakdown, grads })
 }
 
-fn eval_stage_targets_with_ltas_compat(
-    ctx: &StageTargetEvalContext<'_>,
-    stage_targets: &[f64; STAGE_TARGET_SLOTS],
-    z_stage: &[f64; 8],
-    ltas_pair: (&Welch33TargetCache, &Welch33TargetCache),
-    w_ltas: f64,
-    compute_grad: bool,
-) -> Result<StageTargetEvalResult, TrainError> {
-    let n = ctx.in_l.len().min(ctx.in_r.len());
-    let q_count = ctx.tier.simd_groups();
-    let hoisted = hoist_stage_targets_onto_model(ctx.base, stage_targets, z_stage, ctx.tier);
-    let buf = eval_model_pass2_audio_with_checkpoints(
-        ctx.runner,
-        &hoisted.model,
-        &ctx.in_l[..n],
-        &ctx.in_r[..n],
-        q_count,
-        compute_grad,
-    )?;
-    let mode = LtasLossMode::LogSumExpMinimax {
-        beta: 4.0,
-        goal_db: 0.20,
-    };
-    let (breakdown, grads) = if compute_grad {
-        let mut gl = vec![0.0_f64; n];
-        let mut gr = vec![0.0_f64; n];
-        let mut bd = ctx.loss_eval.eval_and_adjoint(
-            &buf.pred_l,
-            &buf.pred_r,
-            &ctx.weights,
-            Some(&mut gl),
-            Some(&mut gr),
-        )?;
-        let mut g_ltas_l = vec![0.0_f64; n];
-        let mut g_ltas_r = vec![0.0_f64; n];
-        let val_l =
-            eval_ltas_loss_and_adjoint(ltas_pair.0, &buf.pred_l, mode, 0.0, Some(&mut g_ltas_l));
-        let val_r =
-            eval_ltas_loss_and_adjoint(ltas_pair.1, &buf.pred_r, mode, 0.0, Some(&mut g_ltas_r));
-        let scale = 0.5 * w_ltas;
-        for i in 0..n {
-            gl[i] += scale * g_ltas_l[i];
-            gr[i] += scale * g_ltas_r[i];
-        }
-        bd.total += scale * (val_l + val_r);
-        let active_k = hoisted
-            .model
-            .active_kautz_pairs
-            .min(hoisted.model.kautz.len());
-        let p2_grads = assemble_pass2_gradients(
-            ctx.runner,
-            &Pass2AdjInput {
-                model: &hoisted.model,
-                in_l: &ctx.in_l[..n],
-                in_r: &ctx.in_r[..n],
-                buf: &buf,
-                gl: &gl,
-                gr: &gr,
-                q_opt: q_count,
-                k_opt: active_k,
-            },
-        )?;
-        let st_grads =
-            pullback_stage_targets_and_latent_grads(ctx.base, &hoisted, z_stage, &p2_grads);
-        (bd, Some(st_grads))
-    } else {
-        let mut bd =
-            ctx.loss_eval
-                .eval_and_adjoint(&buf.pred_l, &buf.pred_r, &ctx.weights, None, None)?;
-        let val_l = eval_ltas_loss_and_adjoint(ltas_pair.0, &buf.pred_l, mode, 0.0, None);
-        let val_r = eval_ltas_loss_and_adjoint(ltas_pair.1, &buf.pred_r, mode, 0.0, None);
-        bd.total += 0.5 * w_ltas * (val_l + val_r);
-        (bd, None)
-    };
-    Ok(StageTargetEvalResult { breakdown, grads })
-}
-
 fn eval_vm_objective_with_reuse(
     vm: &mut dnam_vm::SonaVm<'_, DefaultMathBackend>,
     ctx: &VmObjectiveCtx<'_>,
@@ -459,7 +380,7 @@ fn eval_vm_objective_with_reuse(
 }
 
 /// Optimizes bounded `stage_targets[0..31]` against `(target_l, target_r)` via reverse-mode
-/// `Pass2` adjoints + `CompositeLossEvaluator` + `SsBroydenState` + optional zero-alloc persistent
+/// `Pass2` adjoints + [`SharedUattLossEvaluator`] + `SsBroydenState` + optional zero-alloc persistent
 /// `SonaVm` coordinate micro-polish (`ref[train.pipeline.control-projection-fit]`).
 pub fn solve_point_stage_targets_adjoint(
     input: &StageTargetSolveInput<'_>,
@@ -490,18 +411,8 @@ pub fn solve_point_stage_targets_adjoint(
         });
     }
 
-    let w_ltas = config.loss_weights.w_ltas.max(0.0);
-    let mut uatt_weights = config.loss_weights.to_uatt_weights();
-    let ltas_pair = if w_ltas > 0.0 {
-        uatt_weights.w_ltas_erb = 0.0;
-        Some((
-            Welch33TargetCache::new(&target_l[..n], config.warmup_frames, base.sample_rate_hz)?,
-            Welch33TargetCache::new(&target_r[..n], config.warmup_frames, base.sample_rate_hz)?,
-        ))
-    } else {
-        None
-    };
-    let loss_backend = if uatt_weights.is_mse_only() && ltas_pair.is_none() {
+    let uatt_weights = config.loss_weights;
+    let loss_backend = if uatt_weights.is_mse_only() {
         let tl = &target_l[config.warmup_frames..n];
         let tr = &target_r[config.warmup_frames..n];
         let sig_len = tl.len();
@@ -659,18 +570,7 @@ pub fn solve_point_stage_targets_adjoint(
                         loss_eval: ev_full,
                         weights: uatt_weights,
                     };
-                    if let Some((ref ltas_l, ref ltas_r)) = ltas_pair {
-                        eval_stage_targets_with_ltas_compat(
-                            &eval_ctx,
-                            &cur,
-                            z_stage,
-                            (ltas_l, ltas_r),
-                            w_ltas,
-                            need_grad,
-                        )?
-                    } else {
-                        eval_stage_targets_loss_and_grad(&eval_ctx, &cur, z_stage, need_grad)?
-                    }
+                    eval_stage_targets_loss_and_grad(&eval_ctx, &cur, z_stage, need_grad)?
                 }
                 mse_backend @ TargetLossBackend::MseOnly { .. } => {
                     let q_count = config.tier.simd_groups();

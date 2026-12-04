@@ -47,7 +47,7 @@ function makeSampleFrame(overrides?: Partial<TrainerProgressFrame>): TrainerProg
     stageStep: 4,
     stageTotalSteps: 6,
     bestLoss: 0.0025,
-    mrIirLoss: 0.018,
+    dynEnvDb: 0.018,
     tierBesrDb: [-18.5, -22.0, -26.4, Number.NaN],
     tierLtasDb: [0.65, 0.35, 0.14, Number.NaN],
     targetWave: targetWaveI8.map((v) => v / 127),
@@ -115,6 +115,7 @@ describe("256 B DNPR trainer progress reader & seqlock", () => {
     expect(parsed?.targetWaveI8).toEqual(sample.targetWaveI8);
     expect(parsed?.modelWaveI8).toEqual(sample.modelWaveI8);
     expect(parsed?.ltasErrorQ20).toEqual(sample.ltasErrorQ20);
+    expect(parsed?.dynEnvDb).toBeCloseTo(0.018, 4);
     expect(parsed?.kautzPoles[0]?.rU8).toBe(sample.kautzPoles[0]?.rU8);
     expect(parsed?.kautzPoles[15]?.fU8).toBe(sample.kautzPoles[15]?.fU8);
     expect(parsed?.tierBesrDb[2]).toBeCloseTo(-26.4, 3);

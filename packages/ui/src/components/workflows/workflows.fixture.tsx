@@ -22,7 +22,7 @@ function TrainingTimelineFixture() {
             totalEpochs: 40,
             stage: "Sweep 2: Joint Full-Rig Kronecker Polish",
             esrLoss: 0.00412,
-            mrIirLoss: 0.0184,
+            dynEnvDb: 0.0184,
             maxRgLruRadius: 0.9932,
             ufdnSpectralNorm: 0.9998,
           },

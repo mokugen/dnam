@@ -37,7 +37,7 @@ const DEFAULT_SAMPLE_FRAME: TrainerProgressFrame = (() => {
     stageStep: 4,
     stageTotalSteps: 6,
     bestLoss: 0.0018,
-    mrIirLoss: 0.0142,
+    dynEnvDb: 0.0142,
     tierBesrDb: [-21.4, -27.8, -33.2, -36.5],
     tierLtasDb: [0.42, 0.19, 0.08, 0.04],
     targetWave: targetWaveI8.map((v) => v / 127),
@@ -105,10 +105,11 @@ export function TrainerTelemetryVisualizer({ frame }: TrainerTelemetryVisualizer
         <div>
           <div className="flex items-center gap-2">
             <Activity className="size-4 text-cyan-400" />
-            <CardTitle>Trainer Internals: 32-Band LTAS &amp; 16-Pole Kautz Diagnostics</CardTitle>
+            <CardTitle>Trainer Internals: 32-Band ERBlet &amp; 16-Pole Kautz Diagnostics</CardTitle>
           </div>
           <CardDescription>
-            256 B DNPR Seqlock Telemetry (bESR, 1/3-Octave LTAS Error, MR-IIR, Shared Kautz Map)
+            256 B DNPR Seqlock Telemetry (Phase Lock, 32-Band ERBlet Deviation, Dyn Env, Shared
+            Kautz Map)
           </CardDescription>
         </div>
         <Badge variant="control">
@@ -120,11 +121,11 @@ export function TrainerTelemetryVisualizer({ frame }: TrainerTelemetryVisualizer
         <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
           <div className="rounded border border-slate-800 bg-slate-950/70 p-2.5">
             <div className="mb-1 flex items-center justify-between font-mono text-xs text-slate-300">
-              <span>32-Band 1/3-Octave LTAS Error</span>
+              <span>32-Band ERBlet Deviation</span>
               <span className="text-cyan-300">±6.35 dB</span>
             </div>
             <svg aria-labelledby={spectrumTitleId} className="h-24 w-full" viewBox="0 0 320 96">
-              <title id={spectrumTitleId}>32-Band 1/3-Octave LTAS Error Spectrum</title>
+              <title id={spectrumTitleId}>32-Band ERBlet Deviation Spectrum</title>
               <line x1="0" x2="320" y1="48" y2="48" stroke="#334155" strokeWidth="1" />
               {ltasBars.map((bar) => (
                 <rect
@@ -193,7 +194,7 @@ export function TrainerTelemetryVisualizer({ frame }: TrainerTelemetryVisualizer
 
           <div className="grid grid-cols-2 gap-2 font-mono text-xs sm:grid-cols-4">
             <div className="rounded border border-slate-800 bg-slate-950/70 px-2.5 py-1.5">
-              <span className="text-slate-400">bESR: </span>
+              <span className="text-slate-400">Phase Lock: </span>
               <span className="text-emerald-300">
                 {formatDbMetric(effectiveFrame.tierBesrDb[selectedIdx])}
               </span>
@@ -205,10 +206,10 @@ export function TrainerTelemetryVisualizer({ frame }: TrainerTelemetryVisualizer
               </span>
             </div>
             <div className="rounded border border-slate-800 bg-slate-950/70 px-2.5 py-1.5">
-              <span className="text-slate-400">MR-IIR: </span>
+              <span className="text-slate-400">Dyn Env: </span>
               <span className="text-amber-300">
-                {Number.isFinite(effectiveFrame.mrIirLoss)
-                  ? effectiveFrame.mrIirLoss.toFixed(4)
+                {Number.isFinite(effectiveFrame.dynEnvDb)
+                  ? effectiveFrame.dynEnvDb.toFixed(4)
                   : "--"}
               </span>
             </div>

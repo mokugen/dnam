@@ -137,11 +137,11 @@ pub struct DnprProgressWire {
     pub stage_counters: U32,
     /// Current best composite training loss.
     pub best_loss: F32,
-    /// Current MR-IIR time-frequency loss.
-    pub mr_iir: F32,
+    /// Current UATT dynamic envelope excess in dB (`Dyn_env`).
+    pub dyn_env_db: F32,
     /// `clamped_controls (u16) | (has_visual_frame << 16)`.
     pub clamped_and_vis: U32,
-    /// Per-tier Bezout bESR metrics in dB (`[Lite, Full, Pro, Ultra]`; `NaN` until computed).
+    /// Per-tier UATT `PhaseLock_dB` metrics in dB (`[Lite, Full, Pro, Ultra]`; `NaN` until computed).
     pub tier_besr_db: [F32; 4],
     /// Per-tier 33-band LTAS max deviations in dB (`[Lite, Full, Pro, Ultra]`; `NaN` until computed).
     pub tier_ltas_db: [F32; 4],
@@ -164,7 +164,7 @@ const _: () = assert!(offset_of!(DnprProgressWire, packed_state) == 4);
 const _: () = assert!(offset_of!(DnprProgressWire, step_counters) == 8);
 const _: () = assert!(offset_of!(DnprProgressWire, stage_counters) == 12);
 const _: () = assert!(offset_of!(DnprProgressWire, best_loss) == 16);
-const _: () = assert!(offset_of!(DnprProgressWire, mr_iir) == 20);
+const _: () = assert!(offset_of!(DnprProgressWire, dyn_env_db) == 20);
 const _: () = assert!(offset_of!(DnprProgressWire, clamped_and_vis) == 24);
 const _: () = assert!(offset_of!(DnprProgressWire, tier_besr_db) == 28);
 const _: () = assert!(offset_of!(DnprProgressWire, tier_ltas_db) == 44);
@@ -184,7 +184,7 @@ impl DnprProgressWire {
             step_counters: U32::new(0),
             stage_counters: U32::new(0),
             best_loss: F32::new(f32::NAN),
-            mr_iir: F32::new(f32::NAN),
+            dyn_env_db: F32::new(f32::NAN),
             clamped_and_vis: U32::new(0),
             tier_besr_db: [F32::new(f32::NAN); 4],
             tier_ltas_db: [F32::new(f32::NAN); 4],
@@ -270,8 +270,8 @@ pub struct ProgressMetrics {
     pub stage_total_steps: u32,
     /// Current best composite scalar training loss.
     pub best_loss: f64,
-    /// Current MR-IIR multi-resolution loss.
-    pub mr_iir: f64,
+    /// Current UATT dynamic envelope excess in dB (`Dyn_env`).
+    pub dyn_env_db: f64,
     /// Count of clamped/locked physical controls reported by Phase-1 audit.
     pub clamped_controls: u16,
     /// Whether visual waveform/spectrum/pole telemetry scopes are populated.
@@ -302,7 +302,7 @@ impl Default for ProgressMetrics {
             stage_step: 0,
             stage_total_steps: 0,
             best_loss: f64::NAN,
-            mr_iir: f64::NAN,
+            dyn_env_db: f64::NAN,
             clamped_controls: 0,
             has_visual_frame: false,
             tier_besr_db: [f32::NAN; 4],
@@ -335,7 +335,7 @@ impl ProgressMetrics {
             step_counters: U32::new(step_counters),
             stage_counters: U32::new(stage_counters),
             best_loss: F32::new(self.best_loss as f32),
-            mr_iir: F32::new(self.mr_iir as f32),
+            dyn_env_db: F32::new(self.dyn_env_db as f32),
             clamped_and_vis: U32::new(clamped_and_vis),
             tier_besr_db: self.tier_besr_db.map(F32::new),
             tier_ltas_db: self.tier_ltas_db.map(F32::new),
@@ -499,7 +499,7 @@ mod tests {
             stage_step: 2,
             stage_total_steps: 4,
             best_loss: 0.015,
-            mr_iir: 0.012,
+            dyn_env_db: 0.012,
             clamped_controls: 1,
             has_visual_frame: true,
             tier_besr_db: [-21.0, -25.0, -29.0, -34.0],

@@ -19,7 +19,6 @@ requirements:
   - REQ-5.6
   - REQ-6.1
 adrs:
-  - ADR-0003
   - ADR-0016
   - ADR-0022
   - ADR-0024
@@ -31,7 +30,7 @@ adrs:
 
 This specification defines the **8-Domain Unified Auditory Target Fidelity (`UATT`)** evaluation framework built on a shared Paired Real-FFT and Minimum-Phase 36-band ERBlet Tight Frame, label-free repeatability baselines (`R = 3`), the governance boundary separating mandatory safety gates from strictly non-blocking creator advisories, and internal SONA v4.0 4-tier (Lite, Full, Pro, and Ultra) qualification ceilings under Core-Only 2-mode multirate rendering (`Live` and `Master`) for **Dynamic Neural Audio Modeler (DNAM)**.
 
-For overarching system goals and hardware budgets, see the [system goals and requirements](../../requirements/system_goals_and_requirements.md). For perceptual design rationales and rejected alternatives, see [ADR-0027](../../adr/0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md) and [ADR-0003](../../adr/0003-band-balanced-besr-and-noise-qualification.md); for SONA v4.0 tier sizing, 2-mode core oversampling, and optimization budgets, see [sona_architecture.md §2.2](sona_architecture.md#22-hardware--dsp-benchmark-summary), [ADR-0024](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md), and [ADR-0026](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md).
+For overarching system goals and hardware budgets, see the [system goals and requirements](../../requirements/system_goals_and_requirements.md). For perceptual design rationales and rejected alternatives, see [ADR-0027](../../adr/0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md); for SONA v4.0 tier sizing, 2-mode core oversampling, and optimization budgets, see [sona_architecture.md §2.2](sona_architecture.md#22-hardware--dsp-benchmark-summary), [ADR-0024](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md), and [ADR-0026](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md).
 
 ---
 
@@ -139,7 +138,7 @@ DNAM cleanly partitions mandatory physical/container safety enforcement from non
 | Governance Boundary | Enforced Surface & Creator Contract |
 | :--- | :--- |
 | **Mandatory Safety Gates (Blocking)** | Three-phase Control-Space Audit bounds (`BIBO`, Lyapunov, `H2`, `[STAB-ZERO-DC]`), `REQ-7.2 ±1e9` finite rail safety, 64 B wire framing / CRC-32C / Ed25519 digests, and auto inter-tier loudness trim (`<= 0.05 LU`, `REQ-5.4`) enforce fail-closed rejection. |
-| **Creator Advisory (0 B `.dnam-bin`)** | Layer 0 `.dnam-bin` carries zero perceptual score payload (0 B overhead); Layer 1 `.dnam` `TierProfile` retains `validation_esr_db` and adds optional `fidelity_profile` (`schema_version = 1`) with 8-domain telemetry and `meets_reference_profile` per the canonical JCS schema ([dnam_binary_format.md §5](../containers/dnam_binary_format.md#5-canonical-dnam-json-header-schema), [project_container_format.md §1.2](../containers/project_container_format.md#12-rfc-8785-jcs-project-manifest)). |
+| **Creator Advisory (0 B `.dnam-bin`)** | Layer 0 `.dnam-bin` carries zero perceptual score payload (0 B overhead); Layer 1 `.dnam` `TierProfile` carries optional `fidelity_profile` (`schema_version = 1`) with 8-domain telemetry and `meets_reference_profile` per the canonical JCS schema ([dnam_binary_format.md §5](../containers/dnam_binary_format.md#5-canonical-dnam-json-header-schema), [project_container_format.md §1.2](../containers/project_container_format.md#12-rfc-8785-jcs-project-manifest)). |
 | **Progressive Plain-English UX** | Host tools emit `FidelityAdvisoryReport` plain-English callouts strictly for diverged domains alongside an expandable 8-domain breakdown, Target vs. Model A/B auditioning, and Export / Publish Anyway, never blocking signing or publishing. |
 
 ---
@@ -182,87 +181,3 @@ Waiving a lower tier purely from a failed blind capture run without a standalone
 The 8-Domain UATT ceilings above (`PhaseLock` <= -18 / -23 / -30 / -34 dB, `LTAS_max` <= 0.75 / 0.35 / 0.15 / 0.10 dB, and Domains 1b–8 bounds) are minimum internal CI qualification floors, never solver stopping criteria or early-exit threshold stops (`REQ-2.1`, `REQ-5.2`).
 
 SONA maximizes per-tier perceptual fidelity inside the fixed compile-time hardware and 64 KiB L1D budgets (`ref[arch.tiers.maximize-quality-within-budget]`, [sona_architecture.md §2.2](sona_architecture.md#22-hardware--dsp-benchmark-summary)) via asymptotic diminishing-returns convergence (`|ΔUATT| < 0.01 dB/epoch` across full 2.0–2.5 s capsules, 64–128-seed exploration, and continuous Kautz pole and Op-T lag polish), subject to adjacent-tier monotone non-regression.
-
----
-
-## 5. Transitional Legacy Companion Compatibility
-
-The rule anchors below preserve backward traceability for legacy `bESR`, `MR-IIR`, 33-band LTAS, and 20 ms `SegESR` companion checks strictly during the Phase 4 transition until canonical Min-Phase ERBlet 8-Domain UATT modules replace them cleanly.
-
-### 5.1 Legacy 4th-Order Bezout Crossover Anchor
-
-`r[qual.besr.bezout-crossover]`
-
-Transitional legacy companion rule: partitions spectra into LF (20–250 Hz), MF (250 Hz–2.5 kHz), and HF (2.5–18 kHz) using the causal degree-7 Bezout identity $H_{\text{LF}} + H_{\text{MF}} + H_{\text{HF}} \equiv I$ until retired in favor of `ref[qual.uatt.erblet-frame]`.
-
-### 5.2 Legacy Bezout Filter Response Anchor
-
-`r[qual.besr.filter-response]`
-
-Transitional legacy companion rule: documents overlapping Bezout branch passbands (`+9.33 / +9.19 dB` near crossover) solely for offline legacy diagnostics and never inside the runtime DSP VM (`ref[dsp.router.lr4-crossover]`).
-
-### 5.3 Legacy Noise-Subtracted Band Ratio Anchor
-
-`r[qual.besr.noise-subtracted]`
-
-Transitional legacy companion rule: computes noise-subtracted `ESR_{b,c}` against repeatability floor $F_{b,c} = F_{b,c}^{\text{noise}} + F_{b,c}^{\text{inc}}$ bounded within $10\log_{10}(3) \approx 4.77\text{ dB}$ of the worst Bezout band (`ref[qual.uatt.repeatability]`).
-
-### 5.4 Legacy Zero-Denominator Rule Anchor
-
-`r[qual.besr.zero-denominator]`
-
-Transitional legacy companion rule: evaluates zero-denominator band ratios to 0 when residual energy vanishes and $+\infty$ otherwise while rejecting missing floor evidence as unavailable.
-
-### 5.5 Legacy Per-Output Evaluation Anchor
-
-`r[qual.besr.per-output]`
-
-Transitional legacy companion rule: evaluates every applicable output channel $c$ independently so pooled stereo averages never mask single-channel failures (`ref[qual.uatt.eight-domains]`).
-
-### 5.6 Legacy Noise-Limited Composite Acceptance Anchor
-
-`r[qual.besr.noise-qualified]`
-
-Transitional legacy companion rule: zeroes qualifying noise-limited bands where $F_{b,c} > 0$, target SNR lies below goal, and residual sits within +1.0 dB of floor while preserving the divisor of 3.
-
-### 5.7 Legacy Finite-Timeline Filtering Anchor
-
-`r[qual.besr.finite-timeline]`
-
-Transitional legacy companion rule: initializes Bezout band filters from zero state across the aligned pre-roll timeline before extracting selected frames and matched floor energy.
-
-### 5.8 Legacy Uncertain Noise-Floor Anchor
-
-`r[qual.besr.uncertain-floor]`
-
-Transitional legacy companion rule: brackets conservative pass/fail decisions at simultaneous noise-floor bounds $0 \le L_{b,c} \le F_{b,c} \le U_{b,c}$, reporting unavailable when endpoints disagree.
-
-### 5.9 Legacy Joint Energy-Interval Bounds Anchor
-
-`r[qual.besr.joint-intervals]`
-
-Transitional legacy companion rule: evaluates rectangular interval bounds $r_{\pm}$ and $c_{\pm}$ across $(F_{\mp}, R_{\pm})$ including interior qualification discontinuities where $Y g$ crosses $F$.
-
-### 5.10 Legacy Companion Metric Suite Anchor
-
-`r[qual.companion.suite]`
-
-Transitional legacy companion rule: groups legacy `MR-IIR`, 33-band LTAS, and 20 ms `SegESR` diagnostics pending full 8-Domain UATT migration (`ref[qual.uatt.eight-domains]`).
-
-### 5.11 Legacy Measured `MR-IIR` Anchor
-
-`r[qual.companion.mr-iir]`
-
-Transitional legacy companion rule: evaluates 5-scale $M \in \lbrace 256..4096 \rbrace$ 32-probe log-spaced 2nd-order IIR resonators with scale-matched noise clamping and `DrySilentGapMask` exclusion.
-
-### 5.12 Legacy Noise-Adjusted 33-Band LTAS Anchor
-
-`r[qual.companion.ltas]`
-
-Transitional legacy companion rule: evaluates maximum noise-adjusted 1/3-octave Welch PSD deviation over 33 base-10 bands (20 Hz–20 kHz) with +1.0 dB floor exclusion.
-
-### 5.13 Legacy Segmental `SegESR` Anchor
-
-`r[qual.companion.seg-esr]`
-
-Transitional legacy companion rule: evaluates duration-weighted 20 ms 3-band Bezout RMS energy-envelope ratios across active frames (`ref[qual.uatt.eight-domains]`).

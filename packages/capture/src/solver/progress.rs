@@ -131,8 +131,8 @@ pub struct TrainerProgressSnapshot {
     pub stage_step: u32,
     pub stage_total_steps: u32,
     pub best_loss: f32,
-    pub mr_iir_loss: f32,
-    /// Per-tier `[Lite, Full, Pro, Ultra]` `bESR` in dB (`NaN` until measured).
+    pub dyn_env_db: f32,
+    /// Per-tier `[Lite, Full, Pro, Ultra]` `PhaseLock_dB` in dB (`NaN` until measured).
     pub tier_besr_db: [f32; 4],
     /// Per-tier `[Lite, Full, Pro, Ultra]` `LTAS` max deviation in dB (`NaN` until measured).
     pub tier_ltas_db: [f32; 4],
@@ -160,7 +160,7 @@ impl Default for TrainerProgressSnapshot {
             stage_step: 0,
             stage_total_steps: 0,
             best_loss: f32::NAN,
-            mr_iir_loss: f32::NAN,
+            dyn_env_db: f32::NAN,
             tier_besr_db: [f32::NAN; 4],
             tier_ltas_db: [f32::NAN; 4],
             target_wave_i8: [0; 64],
@@ -224,7 +224,7 @@ impl TrainerProgressSnapshot {
                 self.stage_step.min(0xFFFF) | (self.stage_total_steps.min(0xFFFF) << 16),
             ),
             best_loss: F32::new(self.best_loss),
-            mr_iir: F32::new(self.mr_iir_loss),
+            dyn_env_db: F32::new(self.dyn_env_db),
             clamped_and_vis: U32::new(
                 u32::from(self.clamped_controls)
                     | (u32::from(u8::from(self.has_visual_frame)) << 16),
@@ -268,7 +268,7 @@ impl TrainerProgressSnapshot {
                 stage_step: w3 & 0xFFFF,
                 stage_total_steps: (w3 >> 16) & 0xFFFF,
                 best_loss: wire.best_loss.get(),
-                mr_iir_loss: wire.mr_iir.get(),
+                dyn_env_db: wire.dyn_env_db.get(),
                 tier_besr_db: wire.tier_besr_db.map(F32::get),
                 tier_ltas_db: wire.tier_ltas_db.map(F32::get),
                 target_wave_i8: wire.target_wave_i8,
@@ -432,7 +432,7 @@ struct CachedProgressState {
     max_permille: u16,
     has_visual_frame: bool,
     best_loss: f32,
-    mr_iir_loss: f32,
+    dyn_env_db: f32,
     tier_besr_db: [f32; 4],
     tier_ltas_db: [f32; 4],
     target_wave_i8: [i8; 64],
@@ -447,7 +447,7 @@ impl Default for CachedProgressState {
             max_permille: 0,
             has_visual_frame: false,
             best_loss: f32::NAN,
-            mr_iir_loss: f32::NAN,
+            dyn_env_db: f32::NAN,
             tier_besr_db: [f32::NAN; 4],
             tier_ltas_db: [f32::NAN; 4],
             target_wave_i8: [0; 64],
@@ -623,10 +623,10 @@ impl TrainerProgressHandle {
             } else if c.best_loss.is_finite() {
                 out.best_loss = c.best_loss;
             }
-            if out.mr_iir_loss.is_finite() {
-                c.mr_iir_loss = out.mr_iir_loss;
-            } else if c.mr_iir_loss.is_finite() {
-                out.mr_iir_loss = c.mr_iir_loss;
+            if out.dyn_env_db.is_finite() {
+                c.dyn_env_db = out.dyn_env_db;
+            } else if c.dyn_env_db.is_finite() {
+                out.dyn_env_db = c.dyn_env_db;
             }
             for t in 0..4 {
                 if out.tier_besr_db[t].is_finite() {
@@ -669,7 +669,7 @@ mod tests {
             stage_step: 3,
             stage_total_steps: 6,
             best_loss: 0.0125,
-            mr_iir_loss: 0.285,
+            dyn_env_db: 0.285,
             tier_besr_db: [-21.5, -26.0, -32.25, -36.5],
             tier_ltas_db: [0.42, 0.21, 0.11, 0.06],
             target_wave_i8: [0; 64],

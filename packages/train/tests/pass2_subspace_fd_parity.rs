@@ -362,7 +362,7 @@ fn test_full_subspace_theta_all_families_fd_parity_48k_and_96k() {
                 );
             }
             // Also verify < 1e-7 pure-f64 u-space FD parity on direct waveform objective (isolating
-            // eval_model_pass2_audio + assemble_pass2_gradients + ScaledCoordSpace from CompositeLoss).
+            // eval_model_pass2_audio + assemble_pass2_gradients + ScaledCoordSpace from UattLossEvaluator).
             let wf_gl: Vec<f64> = (0..n).map(|t| 0.3 * ((t as f64) * 0.17).cos()).collect();
             let wf_gr: Vec<f64> = (0..n).map(|t| -0.25 * ((t as f64) * 0.23).sin()).collect();
             let wf_grads = assemble_pass2_gradients(

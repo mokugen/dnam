@@ -621,7 +621,7 @@ All matching `conditional_bounds` entries are intersected via inward `f32` round
 
 Standardized `metadata` records attribution (`name`, `author`, `description`, `license`, `created_at`, `input_reference_dbfs`) alongside per-tier `slimmable_tiers` telemetry.
 
-Per-tier telemetry tracks `loudness_lufs`, `output_trim_db`, and `validation_esr_db`, while content-addressed `provenance` pins `dataset_manifest_sha256`, `config_recipe_sha256`, and `epochs_trained`.
+Per-tier telemetry tracks `loudness_lufs`, `output_trim_db`, and optional `fidelity_profile`, while content-addressed `provenance` pins `dataset_manifest_sha256`, `config_recipe_sha256`, and `epochs_trained`.
 
 Model-level `io_config.capabilities` and `io_config.leveling` declare host parallel blend, wet polarity inversion, trails, tempo sync, and `rms_dbfs` or `k_weighted_lufs` auto-unity leveling (with zero dedicated freeze flags or freeze routing modes).
 
@@ -724,7 +724,7 @@ At runtime, mutable suffix entries from `DMU1` or `DME1` (§1.3) overlay these s
 | `IoConfig.leveling.unity_gain_offset_db` | `f32` | Default 0.0 | `reference_input_level_db - measured_default_output_level_db` |
 | `IoConfig.leveling.target_gain_db` | `f32` | Default 0.0 | Creator-configured target offset relative to unity (e.g., +3.0 dB boost) |
 | `IoConfig.leveling.calibrated_trim_db` | `f32` | Default 0.0 | Total trim applied (`unity_gain_offset_db + target_gain_db` if `auto_unity_enabled`, else `target_gain_db`) |
-| `SlimmableTiersConfig.{lite,full,pro,ultra}` | `TierProfile` | `lite`, `full`, `ultra` required; `pro` defaults to canonical `[2,2,2,2]` Pro profile | `{ feature_bus_dim: u16 (64..256), channels: u8 (16..40), tiles: u8 (5 \| 13 \| 24 \| 37), oversample_factor: u8 (2 base Live / 4 Master core), early_fir_taps: u8 (32..128), er_sparse_taps: u8 (8 \| 16), kautz_modes: u8 (8..32), tank_lines: u8 (4..16, historically termed transport_lines), head_svd_rank: u8 (4 \| 8), loudness_lufs: f32, output_trim_db: f32, validation_esr_db: f32, arena_end_byte_offset: u32, prefix_crc32c: u32, fidelity_profile?: TierFidelityProfile }`; `prefix_crc32c` is stripped prior to JCS digest, and optional `fidelity_profile` (`schema_version = 1`, 0 B `.dnam-bin` impact) carries non-blocking 8-Domain UATT perceptual metrics |
+| `SlimmableTiersConfig.{lite,full,pro,ultra}` | `TierProfile` | `lite`, `full`, `ultra` required; `pro` defaults to canonical `[2,2,2,2]` Pro profile | `{ feature_bus_dim: u16 (64..256), channels: u8 (16..40), tiles: u8 (5 \| 13 \| 24 \| 37), oversample_factor: u8 (2 base Live / 4 Master core), early_fir_taps: u8 (32..128), er_sparse_taps: u8 (8 \| 16), kautz_modes: u8 (8..32), tank_lines: u8 (4..16, historically termed transport_lines), head_svd_rank: u8 (4 \| 8), loudness_lufs: f32, output_trim_db: f32, arena_end_byte_offset: u32, prefix_crc32c: u32, fidelity_profile?: TierFidelityProfile }`; `prefix_crc32c` is stripped prior to JCS digest, and optional `fidelity_profile` (`schema_version = 1`, 0 B `.dnam-bin` impact) carries non-blocking 8-Domain UATT perceptual metrics |
 
 **2b. `TierFidelityProfile` (`schema_version = 1`) & `FidelityAdvisoryReport` (8-Domain UATT Advisory):**
 

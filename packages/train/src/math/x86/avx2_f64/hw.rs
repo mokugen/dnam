@@ -385,38 +385,3 @@ pub(super) fn avx_contract_tile_8x4_ieee_hw(
     }
     (out_a, out_b)
 }
-
-/// Strictly non-FMA (`enable = "avx"`, without `fma`) 4-wide Bézout cascade step (`0-ULP` parity).
-#[target_feature(enable = "avx")]
-#[inline]
-pub(super) fn avx_advance_bezout7_lp_dim_hw(
-    fb: &[f32; 256],
-    dim: usize,
-    r: f64,
-    omr: f64,
-    u: &mut [[f64; 256]; 7],
-) {
-    let bound = dim.min(256);
-    let chunks = bound / 4;
-    let (rv, omrv) = (_mm256_set1_pd(r), _mm256_set1_pd(omr));
-    for c in 0..chunks {
-        let d = c * 4;
-        // SAFETY: `d + 4 <= bound <= 256`.
-        let mut prev = unsafe { _mm256_cvtps_pd(_mm_loadu_ps(fb.as_ptr().add(d))) };
-        for st in u.iter_mut() {
-            // SAFETY: `d + 4 <= 256`.
-            unsafe {
-                let sv = _mm256_loadu_pd(st.as_ptr().add(d));
-                prev = _mm256_add_pd(_mm256_mul_pd(omrv, prev), _mm256_mul_pd(rv, sv));
-                _mm256_storeu_pd(st.as_mut_ptr().add(d), prev);
-            }
-        }
-    }
-    for d in (chunks * 4)..bound {
-        let mut prev = f64::from(fb[d]);
-        for st in u.iter_mut() {
-            prev = omr * prev + r * st[d];
-            st[d] = prev;
-        }
-    }
-}

@@ -338,7 +338,7 @@ fn eval_bezout_degree7_poly(h: f64) -> f64 {
 /// Evaluates the canonical degree-7 Binomial/Bézout 3-band partition
 /// $B_7(h) = 35 h^4 - 84 h^5 + 70 h^6 - 20 h^7$ ($B_7(h) + B_7(1 - h) \equiv 1$) across ordered
 /// normalized responses $h_1 = (1 - s)^2 \le h_2 = 1 - s^2$ and returns `(h_low, h_mid, h_high)`
-/// (`ref[qual.besr.bezout-crossover]`).
+/// for `STMC` capsule 88 B PSD summaries (`ref[container.proj.stmc-capsule]`).
 #[must_use]
 pub fn bezout_three_band_weights(s: f64) -> (f64, f64, f64) {
     let s_clamped = if s.is_finite() {
@@ -353,40 +353,6 @@ pub fn bezout_three_band_weights(s: f64) -> (f64, f64, f64) {
     let h_mid = (l2 - l1).max(0.0);
     let h_high = eval_bezout_degree7_poly(s_clamped * s_clamped);
     (h_low, h_mid, h_high)
-}
-
-/// Computes the canonical §1.2 sum-denominator noise-subtracted Error-to-Signal Ratio
-/// $\max(0, R - F) / (Y + F)$ with exact zero-denominator semantics (`0.0` when $Y + F = 0, R = 0$;
-/// `+inf` when $Y + F = 0, R > 0$ or on invalid inputs; `ref[qual.besr.noise-subtracted]`,
-/// `ref[qual.besr.zero-denominator]`).
-#[must_use]
-pub fn compute_noise_subtracted_besr(
-    err_energy: f64,
-    target_energy: f64,
-    noise_energy: f64,
-) -> f64 {
-    if !err_energy.is_finite()
-        || !target_energy.is_finite()
-        || !noise_energy.is_finite()
-        || err_energy < 0.0
-        || target_energy < 0.0
-        || noise_energy < 0.0
-    {
-        return f64::INFINITY;
-    }
-    let denom = target_energy + noise_energy;
-    if denom.is_finite() {
-        if denom > 0.0 {
-            (err_energy - noise_energy).max(0.0) / denom
-        } else if err_energy == 0.0 {
-            0.0
-        } else {
-            f64::INFINITY
-        }
-    } else {
-        let half_denom = 0.5 * target_energy + 0.5 * noise_energy;
-        (0.5 * err_energy - 0.5 * noise_energy).max(0.0) / half_denom
-    }
 }
 
 #[cfg(test)]
@@ -409,11 +375,6 @@ mod tests {
         assert!(solve_uplo_u_cholesky_2ch(&[1.0], &[[1.0, 0.0]], f64::NAN).is_err());
         assert!(solve_uplo_u_cholesky_2ch(&[0.0], &[[1.0e305, 0.0]], 1.0e-12).is_err());
         assert_eq!(bezout_three_band_weights(f64::NAN), (1.0, 0.0, 0.0));
-
-        assert_eq!(compute_noise_subtracted_besr(0.0, 0.0, 0.0), 0.0);
-        assert!(compute_noise_subtracted_besr(1.0e-15, 0.0, 0.0).is_infinite());
-        assert!(compute_noise_subtracted_besr(-1.0, 1.0, 0.0).is_infinite());
-        assert!((compute_noise_subtracted_besr(0.011, 0.999, 0.001) - 0.01).abs() <= 1.0e-15);
 
         // resolve_eval_active_len respects coreset_regime_offsets and trailing zero-pad trimming.
         let mut manifest = crate::proj::schema::DnamProjManifest::default_reference();

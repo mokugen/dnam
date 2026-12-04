@@ -323,7 +323,7 @@ fn emit_stage_b_milestone(
                 stage_total_steps: 2,
                 tier: Tier::Ultra,
                 best_loss: f32::NAN,
-                mr_iir_loss: f32::NAN,
+                dyn_env_db: f32::NAN,
                 tier_besr_db: [f32::NAN; 4],
                 tier_ltas_db: [f32::NAN; 4],
             },

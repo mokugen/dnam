@@ -1,5 +1,5 @@
 //! Pure-Rust IEEE-754 `f64` radix-4 / radix-2 FFT, inverse FFT, paired real-signal FFT
-//! packing, symmetric Hann windows, and Welch segmentation (`ref[qual.companion.ltas]`).
+//! packing, symmetric Hann windows, and Welch segmentation (`ref[qual.uatt.erblet-frame]`).
 
 use core::f64::consts::PI;
 
@@ -195,7 +195,7 @@ impl Radix2FftPlan {
 }
 
 /// Computes symmetric Hann window weights `w[i] = 0.5 * (1 - cos(2*pi*i/(win_len-1)))` and
-/// returns `(window, 1.0 / sum(w^2))` (`ref[qual.companion.ltas]`).
+/// returns `(window, 1.0 / sum(w^2))` (`ref[qual.uatt.erblet-frame]`).
 #[must_use]
 pub fn build_hann_window(seg_len: usize) -> (Vec<f64>, f64) {
     let mut win = vec![1.0_f64; seg_len];

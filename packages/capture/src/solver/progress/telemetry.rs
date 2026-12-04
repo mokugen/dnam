@@ -142,7 +142,7 @@ pub struct VisualMilestoneMeta {
     pub stage_total_steps: u32,
     pub tier: Tier,
     pub best_loss: f32,
-    pub mr_iir_loss: f32,
+    pub dyn_env_db: f32,
     pub tier_besr_db: [f32; 4],
     pub tier_ltas_db: [f32; 4],
 }
@@ -227,8 +227,8 @@ pub fn emit_sona_visual_milestone(
     } else {
         0.0
     };
-    let dyn_env_slot = if meta.mr_iir_loss.is_finite() {
-        meta.mr_iir_loss
+    let dyn_env_slot = if meta.dyn_env_db.is_finite() {
+        meta.dyn_env_db
     } else {
         meas_dyn_env
     };
@@ -245,7 +245,7 @@ pub fn emit_sona_visual_milestone(
         stage_step: meta.stage_step,
         stage_total_steps: meta.stage_total_steps,
         best_loss,
-        mr_iir_loss: dyn_env_slot,
+        dyn_env_db: dyn_env_slot,
         tier_besr_db,
         tier_ltas_db,
         target_wave_i8: anchor.target_wave_i8,
@@ -320,7 +320,7 @@ mod tests {
                 stage_total_steps: 5,
                 tier: Tier::Ultra,
                 best_loss: 0.01,
-                mr_iir_loss: f32::NAN,
+                dyn_env_db: f32::NAN,
                 tier_besr_db: [f32::NAN; 4],
                 tier_ltas_db: [f32::NAN; 4],
             },

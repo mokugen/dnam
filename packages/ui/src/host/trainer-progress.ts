@@ -15,8 +15,8 @@ export const WORD_FLAGS = WORD_SEQ + 1;
 export const WORD_STEPS = WORD_FLAGS + 1;
 export const WORD_STAGE_STEPS = WORD_STEPS + 1;
 export const WORD_BEST_LOSS = WORD_STAGE_STEPS + 1;
-export const WORD_MR_IIR = WORD_BEST_LOSS + 1;
-export const WORD_VIS_META = WORD_MR_IIR + 1;
+export const WORD_DYN_ENV = WORD_BEST_LOSS + 1;
+export const WORD_VIS_META = WORD_DYN_ENV + 1;
 /** Word offset (`7..10`) for per-tier `[Lite, Full, Pro, Ultra]` coherence-weighted `phaseLockDb` (`Dyn_env` fallback when incoherent). */
 export const WORD_TIER_BESR = WORD_VIS_META + 1;
 /** Word offset (`11..14`) for per-tier `[Lite, Full, Pro, Ultra]` 36-ERB `LTAS_max` deviation in dB. */
@@ -72,7 +72,7 @@ export interface TrainerProgressFrame {
   readonly stageStep: number;
   readonly stageTotalSteps: number;
   readonly bestLoss: number;
-  readonly mrIirLoss: number;
+  readonly dynEnvDb: number;
   /** Per-tier `[Lite, Full, Pro, Ultra]` coherence-weighted `phaseLockDb` (`Dyn_env` fallback when incoherent; legacy `WORD_TIER_BESR` slot). */
   readonly tierBesrDb: readonly [number, number, number, number];
   /** Per-tier `[Lite, Full, Pro, Ultra]` 36-ERB `LTAS_max` deviation in dB (`WORD_TIER_LTAS` slot). */
@@ -272,7 +272,7 @@ export function parseTrainerProgressWords(words: ArrayLike<number>): TrainerProg
     stageStep: stageWord & 0xffff,
     stageTotalSteps: (stageWord >>> 16) & 0xffff,
     bestLoss: u32ToF32(wordAt(words, WORD_BEST_LOSS)),
-    mrIirLoss: u32ToF32(wordAt(words, WORD_MR_IIR)),
+    dynEnvDb: u32ToF32(wordAt(words, WORD_DYN_ENV)),
     tierBesrDb,
     tierLtasDb,
     targetWave: tgtWave.normValues,
@@ -313,7 +313,7 @@ export function encodeTrainerProgressBytes(frame: TrainerProgressFrame): Uint8Ar
   words[WORD_STAGE_STEPS] =
     ((frame.stageStep & 0xffff) | ((frame.stageTotalSteps & 0xffff) << 16)) >>> 0;
   words[WORD_BEST_LOSS] = f32ToU32(frame.bestLoss);
-  words[WORD_MR_IIR] = f32ToU32(frame.mrIirLoss);
+  words[WORD_DYN_ENV] = f32ToU32(frame.dynEnvDb);
   words[WORD_VIS_META] =
     ((frame.clampedControls & 0xffff) | ((frame.hasVisualFrame ? 1 : 0) << 16)) >>> 0;
   for (let t = 0; t < 4; t += 1) {

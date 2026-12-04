@@ -39,42 +39,6 @@ reason = "Repository-wide Markdown link and anchor resolution guardrail verified
 # ==============================================================================
 # 2. Architecture: Psychoacoustic Quality & Tiers (`docs/specs/architecture/psychoacoustic_quality_and_tiers.md`)
 # ==============================================================================
-[rules."qual.besr.bezout-crossover"]
-scope = "out-of-scope"
-reason = "Offline psychoacoustic bESR qualification metric owned by packages/capture"
-
-[rules."qual.besr.filter-response"]
-scope = "out-of-scope"
-reason = "Offline psychoacoustic bESR filter-response qualification owned by packages/capture"
-
-[rules."qual.besr.noise-subtracted"]
-scope = "out-of-scope"
-reason = "Offline noise-subtracted bESR evaluator owned by packages/capture"
-
-[rules."qual.besr.zero-denominator"]
-scope = "out-of-scope"
-reason = "Offline bESR zero-denominator convention owned by packages/capture"
-
-[rules."qual.besr.per-output"]
-scope = "out-of-scope"
-reason = "Offline per-output bESR qualification rule owned by packages/capture"
-
-[rules."qual.besr.noise-qualified"]
-scope = "out-of-scope"
-reason = "Offline noise-qualified band gating owned by packages/capture"
-
-[rules."qual.besr.finite-timeline"]
-scope = "out-of-scope"
-reason = "Offline finite-timeline segmental frame evaluation owned by packages/capture"
-
-[rules."qual.besr.uncertain-floor"]
-scope = "out-of-scope"
-reason = "Offline conservative noise-floor interval evaluation owned by packages/capture"
-
-[rules."qual.besr.joint-intervals"]
-scope = "out-of-scope"
-reason = "Offline joint confidence interval qualification owned by packages/capture"
-
 [rules."qual.eval.jitter-floor"]
 scope = "out-of-scope"
 reason = "Offline hardware capture jitter floor qualification owned by packages/capture"
@@ -90,22 +54,6 @@ reason = "Offline evaluation metric scope separation owned by packages/capture"
 [rules."qual.eval.quiet-vs-muted"]
 scope = "out-of-scope"
 reason = "Offline quiet/autonomous/muted evaluation classification owned by packages/capture"
-
-[rules."qual.companion.suite"]
-scope = "out-of-scope"
-reason = "Offline companion psychoacoustic metric suite owned by packages/capture"
-
-[rules."qual.companion.mr-iir"]
-scope = "out-of-scope"
-reason = "Offline multi-resolution IIR resonator companion metric owned by packages/capture"
-
-[rules."qual.companion.ltas"]
-scope = "out-of-scope"
-reason = "Offline 33-band LTAS companion metric owned by packages/capture"
-
-[rules."qual.companion.seg-esr"]
-scope = "out-of-scope"
-reason = "Offline duration-weighted SegESR companion metric owned by packages/capture"
 
 [rules."qual.tiers.benchmark-matrix"]
 scope = "out-of-scope"

@@ -84,14 +84,14 @@ pub use linalg::{
     solve_uplo_u_cholesky_2ch, step_runner_inner_opt, step_runner_inner_opt_precond, symv_uplo_u,
 };
 pub use losses::{
-    CompositeLossBreakdown, CompositeLossConfig, CompositeLossEvaluator, CompositeLossWeights,
-    EXCESS_TAU_FRAC, EXCESS_TAU_MIN, LtasChannelReport, LtasInterval, LtasLossMode,
-    ONE_DB_POWER_FACTOR, Radix2FftPlan, SNR_EPS, StereoCertTargetCache, TierCertificationReport,
-    TierQualityFloors, Welch33TargetCache, build_hann_window, canonical_ltas_33_centers_hz,
+    DrySilentGapMask, EXCESS_TAU_FRAC, EXCESS_TAU_MIN, LtasChannelReport, LtasInterval,
+    LtasLossMode, ONE_DB_POWER_FACTOR, Radix2FftPlan, SNR_EPS, StereoCertTargetCache,
+    TierCertificationReport, Welch33TargetCache, build_hann_window, canonical_ltas_33_centers_hz,
     canonical_ltas_33_intervals_hz, certify_tier_audio, certify_tier_audio_with_cache,
     certify_tier_audio_with_gaps, check_adjacent_tier_monotone, compute_ltas_channel,
     compute_welch_seg_starts, eval_ltas_and_nyquist_fused, eval_ltas_loss_and_adjoint,
-    eval_nyquist_hinge_and_adjoint, is_tier_pair_monotone, smooth_excess_sq, snr_weight,
+    eval_nyquist_hinge_and_adjoint, has_dry_silent_gap_violation, is_tier_pair_monotone,
+    smooth_excess_sq, snr_weight,
 };
 pub use math::{
     BackendKind, CpuSimdFeatures, CpuSimdLevel, DefaultMathBackend, DynamicTrainer, MathBackend,

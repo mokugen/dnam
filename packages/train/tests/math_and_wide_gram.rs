@@ -25,11 +25,6 @@ fn test_math_backend_zero_ulp_non_fma_and_dynamic_dispatch() {
     }
     impl TrainerTask<[[f64; 4]; 4]> for BitParityTask {
         fn run<B: TrainerMathBackend>(self) -> [[f64; 4]; 4] {
-            let mut u1 = [[0.0_f64; 256]; 7];
-            let mut u2 = [[0.0_f64; 256]; 7];
-            let fb: [f32; 256] = core::array::from_fn(|i| ((i as f32) * 0.19).sin() * 0.5);
-            B::advance_bezout7_lp_dim_f64(&fb, 73, 0.94, 0.06, &mut u1);
-            B::advance_bezout7_lp_dim_f64(&fb, 73, 0.71, 0.29, &mut u2);
             B::contract_tile_4x4_ieee_f64(&self.fi, &self.wfj)
         }
     }

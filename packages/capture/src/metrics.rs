@@ -1,12 +1,11 @@
 #![forbid(unsafe_code)]
 //! Unified `8-Domain UATT` Perceptual Certification, Non-Blocking Creator Advisory,
-//! `R = 3` Repeatability Profiling & Generic 3-Band Interval Audits (`metrics`).
+//! and `R = 3` Repeatability Profiling (`metrics`).
 //!
 //! Canonical Reference: `docs/specs/architecture/psychoacoustic_quality_and_tiers.md` (`r[qual.*]`).
 
 pub mod advisory;
 pub mod certification;
-pub mod intervals;
 pub mod repeatability;
 
 pub use advisory::{build_fidelity_advisory_report, to_engine_tier_fidelity_profile};
@@ -24,12 +23,6 @@ pub use dnam_train::perceptual::{
     MinPhaseErbletBank, UattCertTargetCache, UattDomainMetrics, UattEvaluator, UattFastCertMetrics,
     UattThresholds, UattTierSummary as UattSummary, check_uatt_adjacent_monotone,
     is_uatt_pair_monotone, project_36erb_to_dnpr_q20_i8,
-};
-pub use intervals::{
-    BESR_WORST_BAND_OFFSET_DB, BesrReport, IntervalAuditDecision, JointIntervalAuditReport,
-    NoiseQualifiedBesrEvaluation, check_noise_qualified_besr_acceptance,
-    evaluate_besr_from_band_energies, evaluate_joint_energy_interval_audit,
-    evaluate_noise_qualified_besr, evaluate_uncertain_noise_interval_bounds,
 };
 pub use repeatability::{
     R3RepeatabilityBundle, TargetRepeatabilityProfile, apply_chi_guard_excess,

@@ -11,10 +11,8 @@ pub use universal::{
 
 use dnam_engine::Tier;
 use dnam_train::error::TrainError;
-use dnam_train::losses::{
-    ONE_DB_POWER_FACTOR, StereoCertTargetCache, certify_tier_audio_with_cache,
-};
-use dnam_train::perceptual::{UattEvaluator, UattTierSummary};
+use dnam_train::losses::ONE_DB_POWER_FACTOR;
+use dnam_train::perceptual::{UattCertTargetCache, UattEvaluator, UattThresholds, UattTierSummary};
 
 use super::{MAX_TIER_LOUDNESS_STEP_LU, StemActivityClass};
 use crate::targets::CaptureBitDepth;
@@ -188,26 +186,19 @@ pub fn certify_uatt_with_bit_depth(
     eval.evaluate(spec.tier, &spec.model_l[w..n], &spec.model_r[w..n], false)
 }
 
-/// Fast cached single-tier phase/LTAS check backed by [`StereoCertTargetCache`].
+/// Fast cached single-tier `8-Domain UATT` phase/tone/dynamics check backed by [`UattCertTargetCache`].
 pub fn certify_fast_cached_stereo(
-    cache: &mut StereoCertTargetCache,
+    cache: &mut UattCertTargetCache,
     tier: Tier,
     pred_l: &[f64],
     pred_r: &[f64],
-    target_l: &[f64],
-    target_r: &[f64],
 ) -> Result<(f64, f64, bool), TrainError> {
-    let rep_l = certify_tier_audio_with_cache(cache, tier, 0, pred_l, target_l, None, None)?;
-    let rep_r = if pred_l == pred_r && target_l == target_r {
-        rep_l
-    } else {
-        certify_tier_audio_with_cache(cache, tier, 1, pred_r, target_r, None, None)?
-    };
-    Ok((
-        rep_l.besr_db.max(rep_r.besr_db),
-        rep_l.ltas_max_db.max(rep_r.ltas_max_db),
-        rep_l.meets_floor && rep_r.meets_floor,
-    ))
+    let fast = cache.eval_fast_cert_cached(pred_l, pred_r)?;
+    let thresh = UattThresholds::for_tier(tier);
+    let ok = fast.phase_lock_db <= thresh.phase_lock_db
+        && fast.tone_ltas_db <= thresh.ltas_max_db
+        && fast.dyn_env_db <= thresh.dyn_env_db;
+    Ok((fast.phase_lock_db, fast.tone_ltas_db, ok))
 }
 
 #[cfg(test)]
@@ -261,9 +252,10 @@ mod tests {
         .unwrap();
         assert!(sum.meets_reference_profile);
 
-        let mut cache = StereoCertTargetCache::new(&dry, &dry, None, sr, 128).unwrap();
+        let mut cache =
+            UattCertTargetCache::new(&dry[128..], &dry[128..], &dry[128..], sr, 0.0).unwrap();
         let (phase_db, ltas_db, ok) =
-            certify_fast_cached_stereo(&mut cache, Tier::Pro, &mdl, &mdl, &dry, &dry).unwrap();
+            certify_fast_cached_stereo(&mut cache, Tier::Pro, &mdl[128..], &mdl[128..]).unwrap();
         assert!(ok && phase_db < -40.0 && ltas_db < 0.05);
 
         // Additional branch coverage: mismatch/non-finite/unconfirmed zero-noise, active with
@@ -321,9 +313,11 @@ mod tests {
             .is_err()
         );
         let mdl_r: Vec<f64> = dry.iter().map(|&v| v * 0.995).collect();
-        let mut st_cache = StereoCertTargetCache::new(&dry, &dry, Some(&dry), sr, 128).unwrap();
+        let mut st_cache =
+            UattCertTargetCache::new(&dry[128..], &dry[128..], &dry[128..], sr, 0.0).unwrap();
         let (st_phase, _, st_ok) =
-            certify_fast_cached_stereo(&mut st_cache, Tier::Pro, &mdl, &mdl_r, &dry, &dry).unwrap();
+            certify_fast_cached_stereo(&mut st_cache, Tier::Pro, &mdl[128..], &mdl_r[128..])
+                .unwrap();
         assert!(st_ok && st_phase < -35.0);
     }
 }

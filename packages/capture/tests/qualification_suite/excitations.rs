@@ -58,7 +58,7 @@ fn build_broadband_ltas_burst(num_frames: usize, phase_skew: f64) -> Vec<f32> {
 
 /// Builds a deterministic unseen `48 kHz` full-bandwidth holdout stimulus distinct from
 /// `Schoukens–Pintelon` training coresets, combining an unseen `A5` musical phrase (`50%`) with
-/// a `33`-band broadband burst/swell stream (`50%`) to excite `bESR`, `MR-IIR`, `LTAS`, and `SegESR`.
+/// a `33`-band broadband burst/swell stream (`50%`) to excite all `8-Domain UATT` metrics.
 #[must_use]
 pub(crate) fn build_unseen_holdout_excitation_48k(
     seed_tag: u64,

@@ -11,35 +11,6 @@ use f64_vec2::{load_vec2_quad, store_vec2_quad};
 
 use super::{BackendKind, MathBackend, ScalarBackend, detect_best_backend};
 
-const BEZOUT7_ORDER: usize = 7;
-
-const fn binomial_u64(n: usize, k: usize) -> u64 {
-    if k > n {
-        return 0;
-    }
-    let mut num = 1_u64;
-    let mut i = 0_usize;
-    while i < k {
-        num = num * ((n - i) as u64) / ((i + 1) as u64);
-        i += 1;
-    }
-    num
-}
-
-/// Compile-time derived degree-7 Bézout maximally flat smoothstep readout coefficients:
-/// $S_3(x) = 35 x^4 - 84 x^5 + 70 x^6 - 20 x^7$, where magnitude $|c_m| = \binom{7}{m+1} \binom{m}{3}$
-/// (`ref[repo.code.constant-eval-and-derivations]`).
-pub(crate) const BEZOUT7_C4: f64 = (binomial_u64(BEZOUT7_ORDER, 4) * binomial_u64(3, 3)) as f64;
-pub(crate) const BEZOUT7_C5: f64 = (binomial_u64(BEZOUT7_ORDER, 5) * binomial_u64(4, 3)) as f64;
-pub(crate) const BEZOUT7_C6: f64 = (binomial_u64(BEZOUT7_ORDER, 6) * binomial_u64(5, 3)) as f64;
-pub(crate) const BEZOUT7_C7: f64 = (binomial_u64(BEZOUT7_ORDER, 7) * binomial_u64(6, 3)) as f64;
-
-const _: () = assert!(BEZOUT7_C4 == 35.0);
-const _: () = assert!(BEZOUT7_C5 == 84.0);
-const _: () = assert!(BEZOUT7_C6 == 70.0);
-const _: () = assert!(BEZOUT7_C7 == 20.0);
-const _: () = assert!(BEZOUT7_C4 - BEZOUT7_C5 + BEZOUT7_C6 - BEZOUT7_C7 == 1.0);
-
 /// Level-1 double-precision trainer hardware abstraction extending [`MathBackend`].
 ///
 /// All default implementations operate in unrolled `Self::F64Vec2` SIMD registers, while
@@ -327,99 +298,6 @@ pub trait TrainerMathBackend: MathBackend {
         contract_tile_8x4_vec2_ieee::<Self::F64Vec2>(f_i0, f_i1, wf_j)
     }
 
-    /// Steps 7 cascaded 1-pole Bézout lowpass stages across `dim` (`<= 256`) features using
-    /// strict IEEE-754 non-fused `(omr * prev) + (r * st)` updates (`0-ULP` bit-identical).
-    #[inline]
-    fn advance_bezout7_lp_dim_f64(
-        fb: &[f32; 256],
-        dim: usize,
-        r: f64,
-        omr: f64,
-        u: &mut [[f64; 256]; 7],
-    ) {
-        let bound = dim.min(256);
-        let chunks = bound / 4;
-        let rv = Self::F64Vec2::splat(r);
-        let omrv = Self::F64Vec2::splat(omr);
-        for c in 0..chunks {
-            let d = c * 4;
-            let mut prev0 = Self::F64Vec2::from_f32_pair(fb[d], fb[d + 1]);
-            let mut prev1 = Self::F64Vec2::from_f32_pair(fb[d + 2], fb[d + 3]);
-            for st in u.iter_mut() {
-                let s0 = Self::F64Vec2::load(&[st[d], st[d + 1]]);
-                let s1 = Self::F64Vec2::load(&[st[d + 2], st[d + 3]]);
-                prev0 = omrv.mul(prev0).add(rv.mul(s0));
-                prev1 = omrv.mul(prev1).add(rv.mul(s1));
-                let out0 = prev0.to_array();
-                let out1 = prev1.to_array();
-                st[d] = out0[0];
-                st[d + 1] = out0[1];
-                st[d + 2] = out1[0];
-                st[d + 3] = out1[1];
-            }
-        }
-        for d in (chunks * 4)..bound {
-            let mut prev = f64::from(fb[d]);
-            for st in u.iter_mut() {
-                prev = omr * prev + r * st[d];
-                st[d] = prev;
-            }
-        }
-    }
-
-    /// Reads out degree-7 Bézout 3-band `[LF, MF, HF]` features (`f32`) from cascaded filter states.
-    #[inline]
-    fn readout_bezout7_bands_dim_f64(
-        fb: &[f32; 256],
-        dim: usize,
-        u1: &[[f64; 256]; 7],
-        u2: &[[f64; 256]; 7],
-        out_lf: &mut [f32; 256],
-        out_mf: &mut [f32; 256],
-        out_hf: &mut [f32; 256],
-    ) {
-        let bound = dim.min(256);
-        let c35 = Self::F64Vec2::splat(BEZOUT7_C4);
-        let c84 = Self::F64Vec2::splat(BEZOUT7_C5);
-        let c70 = Self::F64Vec2::splat(BEZOUT7_C6);
-        let c20 = Self::F64Vec2::splat(BEZOUT7_C7);
-        let chunks = bound / 2;
-        for c in 0..chunks {
-            let d = c * 2;
-            let xv = Self::F64Vec2::from_f32_pair(fb[d], fb[d + 1]);
-            let l1 = c35
-                .mul(Self::F64Vec2::load(&[u1[3][d], u1[3][d + 1]]))
-                .sub(c84.mul(Self::F64Vec2::load(&[u1[4][d], u1[4][d + 1]])))
-                .add(c70.mul(Self::F64Vec2::load(&[u1[5][d], u1[5][d + 1]])))
-                .sub(c20.mul(Self::F64Vec2::load(&[u1[6][d], u1[6][d + 1]])))
-                .to_array();
-            let l2 = c35
-                .mul(Self::F64Vec2::load(&[u2[3][d], u2[3][d + 1]]))
-                .sub(c84.mul(Self::F64Vec2::load(&[u2[4][d], u2[4][d + 1]])))
-                .add(c70.mul(Self::F64Vec2::load(&[u2[5][d], u2[5][d + 1]])))
-                .sub(c20.mul(Self::F64Vec2::load(&[u2[6][d], u2[6][d + 1]])))
-                .to_array();
-            let xa = xv.to_array();
-            out_lf[d] = l1[0] as f32;
-            out_lf[d + 1] = l1[1] as f32;
-            out_mf[d] = (l2[0] - l1[0]) as f32;
-            out_mf[d + 1] = (l2[1] - l1[1]) as f32;
-            out_hf[d] = (xa[0] - l2[0]) as f32;
-            out_hf[d + 1] = (xa[1] - l2[1]) as f32;
-        }
-        if (bound & 1) != 0 {
-            let d = bound - 1;
-            let x = f64::from(fb[d]);
-            let l250 = BEZOUT7_C4 * u1[3][d] - BEZOUT7_C5 * u1[4][d] + BEZOUT7_C6 * u1[5][d]
-                - BEZOUT7_C7 * u1[6][d];
-            let l2500 = BEZOUT7_C4 * u2[3][d] - BEZOUT7_C5 * u2[4][d] + BEZOUT7_C6 * u2[5][d]
-                - BEZOUT7_C7 * u2[6][d];
-            out_lf[d] = l250 as f32;
-            out_mf[d] = (l2500 - l250) as f32;
-            out_hf[d] = (x - l2500) as f32;
-        }
-    }
-
     /// Returns the runtime [`BackendKind`] associated with this trainer math backend.
     #[inline(always)]
     fn trainer_backend_kind() -> BackendKind {
@@ -615,34 +493,6 @@ mod tests {
                 bits_eq(&t4s[lj], &t4b[lj])
                     && bits_eq(&t8as[lj], &t8ab[lj])
                     && bits_eq(&t8bs[lj], &t8bb[lj])
-            );
-        }
-
-        let fb: [f32; 256] = core::array::from_fn(|idx| ((idx as f32) * 0.21).sin() * 0.4);
-        let (mut u1s, mut u1b) = ([[0.0_f64; 256]; 7], [[0.0_f64; 256]; 7]);
-        let (mut u2s, mut u2b) = ([[0.0_f64; 256]; 7], [[0.0_f64; 256]; 7]);
-        for _ in 0..3 {
-            ScalarBackend::advance_bezout7_lp_dim_f64(&fb, 65, 0.96, 0.04, &mut u1s);
-            B::advance_bezout7_lp_dim_f64(&fb, 65, 0.96, 0.04, &mut u1b);
-            ScalarBackend::advance_bezout7_lp_dim_f64(&fb, 65, 0.72, 0.28, &mut u2s);
-            B::advance_bezout7_lp_dim_f64(&fb, 65, 0.72, 0.28, &mut u2b);
-        }
-        for st in 0..7 {
-            assert!(
-                bits_eq(&u1s[st][..65], &u1b[st][..65]) && bits_eq(&u2s[st][..65], &u2b[st][..65])
-            );
-        }
-        let (mut lfs, mut mfs, mut hfs) = ([0.0_f32; 256], [0.0_f32; 256], [0.0_f32; 256]);
-        let (mut lfb, mut mfb, mut hfb) = ([0.0_f32; 256], [0.0_f32; 256], [0.0_f32; 256]);
-        ScalarBackend::readout_bezout7_bands_dim_f64(
-            &fb, 65, &u1s, &u2s, &mut lfs, &mut mfs, &mut hfs,
-        );
-        B::readout_bezout7_bands_dim_f64(&fb, 65, &u1b, &u2b, &mut lfb, &mut mfb, &mut hfb);
-        for d in 0..65 {
-            assert!(
-                lfs[d].to_bits() == lfb[d].to_bits()
-                    && mfs[d].to_bits() == mfb[d].to_bits()
-                    && hfs[d].to_bits() == hfb[d].to_bits()
             );
         }
     }

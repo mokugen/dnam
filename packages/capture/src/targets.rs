@@ -234,8 +234,8 @@ impl CaptureBitDepth {
     }
 
     /// Synthesizes a deterministic uniform `[-Δ/2, +Δ/2)` converter quantization floor trace of length
-    /// `num_samples` (`0.0` trace for `Float32`) for selection-matched `bESR` / `MR-IIR` / `LTAS` / `SegESR`
-    /// noise-floor calibration (`ref[qual.besr.finite-timeline]`, `ref[qual.besr.noise-qualified]`).
+    /// `num_samples` (`0.0` trace for `Float32`) for selection-matched `8-Domain UATT`
+    /// noise-floor calibration (`ref[qual.eval.thermal-hiss]`, `ref[qual.uatt.repeatability]`).
     #[must_use]
     pub fn synthesize_quantization_floor_trace(self, num_samples: usize, seed: u64) -> Vec<f64> {
         let step = self.lsb_step();
@@ -259,7 +259,7 @@ impl CaptureBitDepth {
     /// Synthesizes a wideband Rademacher $\pm \sigma_{\text{eff}}$ floor trace combining deterministic
     /// undithered mid-tread peak error $\Delta / 2$ with `analog_floor_rms` in quadrature
     /// ($\sigma_{\text{eff}} = \sqrt{(\Delta / 2)^2 + \sigma_{\text{analog}}^2}$), guaranteeing exact
-    /// frame-invariant RMS across short `20 ms` `SegESR` windows (`ref[qual.besr.noise-qualified]`).
+    /// frame-invariant RMS across short `20 ms` analysis windows (`ref[qual.eval.thermal-hiss]`).
     #[must_use]
     pub fn synthesize_undithered_floor_trace(
         self,

@@ -36,7 +36,7 @@ function buildPreviewFrame(
     stageStep: latest.epoch,
     stageTotalSteps: latest.totalEpochs,
     bestLoss: latest.esrLoss,
-    mrIirLoss: latest.mrIirLoss,
+    dynEnvDb: latest.dynEnvDb,
     tierBesrDb: [Number.NaN, Number.NaN, Number.NaN, Number.NaN],
     tierLtasDb: [Number.NaN, Number.NaN, Number.NaN, Number.NaN],
     targetWave: [],

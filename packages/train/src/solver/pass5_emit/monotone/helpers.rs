@@ -574,8 +574,7 @@ fn scalar_excess(lo: f64, hi: f64) -> f64 {
 fn channel_pair_deficit(lo: &TierCertificationReport, hi: &TierCertificationReport) -> f64 {
     let mut def = scalar_excess(lo.besr_db, hi.besr_db)
         + scalar_excess(lo.ltas_max_db, hi.ltas_max_db)
-        + scalar_excess(lo.mr_iir, hi.mr_iir)
-        + scalar_excess(lo.seg_esr_db, hi.seg_esr_db);
+        + scalar_excess(lo.dyn_env_db, hi.dyn_env_db);
     for b in 0..3 {
         def += scalar_excess(lo.band_besr_db[b], hi.band_besr_db[b]);
     }

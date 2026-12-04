@@ -4,7 +4,8 @@ title: "Min-Phase ERBlet Tight-Frame Metrics, 8-Domain UATT, and Non-Blocking Ad
 status: accepted
 version: "4.0.0"
 date: "2026-11-29"
-supersedes: []
+supersedes:
+  - ADR-0003
 superseded_by: null
 specs:
   - ../specs/architecture/psychoacoustic_quality_and_tiers.md
@@ -80,7 +81,7 @@ $$\mathrm{coh}_r = \mathrm{clamp}\left(1 - \frac{0.5 E_{\mathrm{rep},r}}{S_{\mat
 ## 3. Consequences & Evaluated R&D Alternatives
 
 1. **Positive Consequences:**
-   - **Single Canonical SSOT (`dnam_train::perceptual`):** Eliminates five redundant filterbanks in `packages/train/src/losses/` and duplicated metric code in `packages/capture/src/metrics/` (`bezout.rs`, `companion.rs`, `scope.rs`), while preserving `0 B` wire overhead in `.dnam-bin` and backward-compatible `validation_esr_db` + optional `fidelity_profile` in `.dnam` JCS.
+   - **Single Canonical SSOT (`dnam_train::perceptual`):** Eliminates five redundant filterbanks in `packages/train/src/losses/` and duplicated metric code in `packages/capture/src/metrics/` (`bezout.rs`, `companion.rs`, `scope.rs`), while preserving `0 B` wire overhead in `.dnam-bin` and replacing retired `validation_esr_db` with optional `fidelity_profile` in `.dnam` JCS (zero v4 backwards-compatibility shims).
    - **Complete Psychoacoustic Coverage (`REQ-2.1`, `REQ-2.2`):** Closes blind spots across input-level breakup (`Zone 0..3`), multiband waveform polarity (`5-View Skew_amp / Skew_slope`), crest dispersion, `0.75–150 Hz` AM/fuzz sputter, Diagonal Bispectrum LFO skew sign, `FM_Vib`/`FM_Detune`/`Spin ±`, stereo `IC`/`Tail_IC`/`IPD`/`ILD`, coherence-gated phase, and Zwicker-masked aliasing, verified across 22 adversarial scenarios and multi-rate `44.1..192 kHz` invariance.
    - **Creator Empowerment & Honest CI:** Creators always decide via plain-English domain callouts and A/B auditioning, while internal CI enforces strict per-tier ceilings and standalone-oracle-verified `min_certified_tier` stratification.
 2. **Evaluated & Rejected R&D Alternatives:**
@@ -88,3 +89,9 @@ $$\mathrm{coh}_r = \mathrm{clamp}\left(1 - \frac{0.5 E_{\mathrm{rep},r}}{S_{\mat
    - **Three-Scale Hann STFT (`256 / 1024 / 4096`) & Causal 4th-Order Gammatone IIR:** Rejected because STFT leaks `-6..-11.4 dB` acausal pre-ringing and collapses LF resolution, while Gammatone IIR lacks Parseval conservation and requires separate global FFT passes.
    - **Blocking Creator Export on Perceptual Thresholds:** Rejected because perceptual judgment belongs to the creator once hard safety, stability, wire-integrity, and loudness-trim gates pass.
    - **Fullband-Only Waveform Skewness:** Rejected because loud clean bass masks asymmetric upper-band fuzz (`0.047 / 0.014` fullband vs `2.848 / 1.413` across `4` uniform `~3.3`-oct logarithmic registers).
+
+---
+
+## Amendment Appendix
+
+- **2026-12-03T22:55:00Z (`C4.2b`):** Superseded [`ADR-0003`](0003-superseded-band-balanced-besr-and-noise-qualification.md) cleanly, retired all 13 transitional `qual.besr.*` and `qual.companion.*` rules (`psychoacoustic_quality_and_tiers.md §5`), and removed `validation_esr_db` / `validationEsrDb` from `.dnam` `TierProfile` with zero v4 backwards-compatibility shims, leaving `fidelity_profile` as the sole perceptual fidelity field.

@@ -8,7 +8,7 @@ use dnam_train::control::{
     ControlKindSpec, ControlSpec, StageTargetSolveConfig, StageTargetSolveInput,
     solve_point_stage_targets_adjoint,
 };
-use dnam_train::{CompositeLossConfig, CompositeLossWeights, SsBroydenConfig};
+use dnam_train::{SsBroydenConfig, UattLossWeights};
 use dnam_vm::control::STAGE_TARGET_SLOTS;
 use dnam_vm::math::DefaultMathBackend;
 use dnam_vm::{SonaVm, Tier};
@@ -278,21 +278,21 @@ pub(super) fn eval_vm_window_score(
 }
 
 #[inline]
-pub(super) fn pass1_loss_and_reg(broadband_adj: bool) -> (CompositeLossWeights, f64) {
+pub(super) fn pass1_loss_and_reg(broadband_adj: bool) -> (UattLossWeights, f64) {
     if broadband_adj {
         (
-            CompositeLossWeights {
+            UattLossWeights {
                 w_mse: 0.45,
-                w_besr: 0.55,
-                ..CompositeLossWeights::zero()
+                w_phase_lock: 0.55,
+                ..UattLossWeights::zero()
             },
             1.0e-6,
         )
     } else {
         (
-            CompositeLossWeights {
+            UattLossWeights {
                 w_mse: 1.0,
-                ..CompositeLossWeights::zero()
+                ..UattLossWeights::zero()
             },
             1.0e-5,
         )
@@ -401,27 +401,6 @@ pub(super) fn guard_lite_stage_base(
         delta[s] = st_final[s] - best_st[s];
     }
     Ok((best_st, Some(delta)))
-}
-
-pub(super) trait CompositeLossWeightsZero {
-    fn zero() -> Self;
-}
-
-impl CompositeLossWeightsZero for CompositeLossWeights {
-    fn zero() -> Self {
-        CompositeLossWeights::from_config(&CompositeLossConfig {
-            w_besr: 0.0,
-            w_mr_iir: 0.0,
-            w_spec_ot: 0.0,
-            w_gabor: 0.0,
-            w_if_gd: 0.0,
-            w_ltas: 0.0,
-            w_seg_esr: 0.0,
-            w_nyquist: 0.0,
-            w_mse: 0.0,
-            ..CompositeLossConfig::default()
-        })
-    }
 }
 
 #[cfg(test)]

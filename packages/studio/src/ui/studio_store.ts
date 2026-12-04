@@ -95,7 +95,7 @@ export const DEFAULT_STUDIO_VIEW_MODEL: StudioWorkspaceViewModel = {
         totalEpochs: 40,
         stage: "Sweep 2: Kronecker .dnam-proj Vault & 3-Phase Audit",
         esrLoss: 0.00294,
-        mrIirLoss: 0.0142,
+        dynEnvDb: 0.0142,
         maxRgLruRadius: 0.9912,
         ufdnSpectralNorm: 0.9999,
       },

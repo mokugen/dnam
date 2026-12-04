@@ -211,7 +211,7 @@ pub(super) fn build_representative_window(
 
 /// Maximum allowable `Ultra` `bESR` regression (in dB) when trading off composite perceptual
 /// terms across Pass-2 phase boundaries (`0.75 dB` prevents silence/stopband collapse while
-/// permitting genuine `LTAS`/`MR-IIR`/`Gabor` perceptual refinements).
+/// permitting genuine `8-Domain UATT` perceptual refinements).
 pub(super) const MAX_ULTRA_BESR_REGRESSION_DB: f64 = 0.75;
 const _: () = assert!(MAX_ULTRA_BESR_REGRESSION_DB > 0.0 && MAX_ULTRA_BESR_REGRESSION_DB <= 1.0);
 

@@ -9,17 +9,17 @@ use dnam_train::control::{
     ControlSpec, Cp1ControlSample, FourBandTptBank, StageTargetBounds, StageTargetSolveConfig,
     StageTargetSolveInput, solve_point_stage_targets_adjoint, solve_two_pass_four_band_wiener,
 };
-use dnam_train::{CompositeLossWeights, SonaModelF64, SsBroydenConfig, TrainRunner};
+use dnam_train::{SonaModelF64, SsBroydenConfig, TrainRunner, UattLossWeights};
 use dnam_vm::control::STAGE_TARGET_SLOTS;
 use dnam_vm::math::DefaultMathBackend;
 use dnam_vm::{SonaVm, Tier};
 
 use super::map_stage_err;
 use scoring::{
-    CompositeLossWeightsZero, LiteGuardCtx, WindowScoreCtx, eval_vm_window_score,
-    extract_switch_options, guard_lite_stage_base, inv_tier_trim, is_broadband_dry_window,
-    mid_signal, pack_post_warmup, pass1_loss_and_reg, render_vm_with_stage_targets,
-    select_adjoint_window, vec_mean_square, vec_mse, window_mean_square_stereo,
+    LiteGuardCtx, WindowScoreCtx, eval_vm_window_score, extract_switch_options,
+    guard_lite_stage_base, inv_tier_trim, is_broadband_dry_window, mid_signal, pack_post_warmup,
+    pass1_loss_and_reg, render_vm_with_stage_targets, select_adjoint_window, vec_mean_square,
+    vec_mse, window_mean_square_stereo,
 };
 
 /// All `31` active dispatch slots (`0..30`, slot `31` reserved `+0.0`).
@@ -121,9 +121,9 @@ fn run_pass0_broadband_scale(
         active_slots: BROADBAND_GAIN_DRIVE_SLOTS.to_vec(),
         tier: inp.max_tier,
         warmup_frames: adj.warmup_adj,
-        loss_weights: CompositeLossWeights {
+        loss_weights: UattLossWeights {
             w_mse: 1.0,
-            ..CompositeLossWeights::zero()
+            ..UattLossWeights::zero()
         },
         barrier_weight: 0.0,
         l2_reg: 1.0e-7,
@@ -310,18 +310,17 @@ fn refine_full_slots_pass1_and_pass2(
     let mut st_final = cur.st;
     if wr.pass2_triggered && (accept_p1 || !pass0_already_good) {
         let p2_weights = if adj.broadband_adj {
-            CompositeLossWeights {
+            UattLossWeights {
                 w_mse: 0.40,
-                w_besr: 0.40,
-                w_mr_iir: 0.20,
-                ..CompositeLossWeights::zero()
+                w_phase_lock: 0.40,
+                w_dyn_env: 0.20,
+                ..UattLossWeights::zero()
             }
         } else {
-            CompositeLossWeights {
+            UattLossWeights {
                 w_mse: 0.50,
-                w_mr_iir: 0.30,
-                w_seg_esr: 0.20,
-                ..CompositeLossWeights::zero()
+                w_dyn_env: 0.50,
+                ..UattLossWeights::zero()
             }
         };
         let pass2_cfg = StageTargetSolveConfig {

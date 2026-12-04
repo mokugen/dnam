@@ -1,5 +1,5 @@
 //! Differentiable `31`-slot `stage_targets` + `stage_latent_*` hoisting, `Pass2` +
-//! `CompositeLossEvaluator` reverse-mode pullback, bounded `SsBroydenState` + zero-alloc
+//! `SharedUattLossEvaluator` reverse-mode pullback, bounded `SsBroydenState` + zero-alloc
 //! persistent-`SonaVm` point solver, and streaming `3 kHz` VM trajectory evaluation
 //! (`ref[train.pipeline.control-projection-fit]`, `ref[dsp.ctrl.dispatch.modulation-laws]`).
 

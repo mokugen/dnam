@@ -20,7 +20,7 @@ describe("TrainerTelemetryVisualizer", () => {
       stageStep: 2,
       stageTotalSteps: 4,
       bestLoss: 0.0031,
-      mrIirLoss: 0.0215,
+      dynEnvDb: 0.0215,
       tierBesrDb: [-18.25, -24.75, Number.NaN, Number.NaN],
       tierLtasDb: [0.55, 0.22, Number.NaN, Number.NaN],
       targetWave: [],
@@ -41,6 +41,9 @@ describe("TrainerTelemetryVisualizer", () => {
 
     await expect.element(page.getByText(/seq=18/)).toBeVisible();
     await expect.element(page.getByText("-24.75 dB")).toBeVisible();
+    await expect.element(page.getByText("0.0215")).toBeVisible();
+    await expect.element(page.getByText(/Phase Lock:/).first()).toBeVisible();
+    await expect.element(page.getByText(/Dyn Env:/).first()).toBeVisible();
 
     const ultraButtons = page.getByRole("button", { name: "Ultra" });
     await userEvent.click(ultraButtons.nth(1));

@@ -10,7 +10,7 @@ use crate::perceptual::erblet::{
 use crate::perceptual::registers::{N_REGISTERS, RegisterBank, RegisterWorkspace};
 use crate::perceptual::uatt::domains::{eval_raw_pair_metrics, narrowband_group_count};
 
-/// Canonical `+1.0 dB` chi-squared sampling guard factor $10^{0.1} \approx 1.2589254$ (`ADR-0003`).
+/// Canonical `+1.0 dB` chi-squared sampling guard factor $10^{0.1} \approx 1.2589254$ (`ADR-0027`, `ref[qual.uatt.repeatability]`).
 pub const PLUS_ONE_DB_SAFETY_LINEAR: f64 = ONE_DB_POWER_FACTOR;
 
 /// Active perceptual floor relative to active RMS power (`10^-8 = -80 dB`).

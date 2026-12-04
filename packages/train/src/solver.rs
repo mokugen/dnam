@@ -347,7 +347,7 @@ pub fn solve_sona_model_with_pass1(
             stage_step: pass2.epochs_run as u32,
             stage_total_steps: config.pass2.max_epochs as u32,
             best_loss: pass2.best_loss,
-            mr_iir: u.mr_iir,
+            dyn_env_db: u.dyn_env_db,
             clamped_controls: clamped_ctrls,
             has_visual_frame: true,
             tier_besr_db,

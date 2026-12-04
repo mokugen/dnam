@@ -17,8 +17,8 @@ By linking [`dnam-engine`](../engine/README.md), [`dnam-train`](../train/README.
   - Buffer-in/buffer-out `Int12`/`Int16`/`Int24`/`Int32`/`Float32` WAV PCM encoding/decoding, `<f4` SHA-256 provenance hashing, Phase-0 `0.5s` `CALB` deconvolution, and `<= 0.02`-sample 4-regime Kaiser-sinc alignment (`CleanLinear`, `PolarityInverted`, `DispersiveAllPass`, `NonlinearEnvelopeFallback`, [`capture_and_alignment.md`](../../docs/specs/training/capture_and_alignment.md)).
 - **`32-Bit WebGPU` + Host-`f64` `VarPro` & `uplo='U'` `MM-Cholesky` Solver ([`src/solver.rs`](src/solver.rs)):**
   - `i32` Ozaki (`3×8`-bit slices) / `Wide192Accum` Gram accumulation (`uplo='U'`) and regularized `f64` `MM-Cholesky` + `33`-band `LTAS` KKT solver optimizing weights into the fixed compile-time `const` `SONA` tiers (`Lite ⊂ Full ⊂ Pro ⊂ Ultra` locked at `Gate 0b`, full `2.0–2.5 s` capsule trajectories, continuous `Kautz`/`Op-T` polish to `BestUntilDiminishingReturns`, [`webgpu_and_varpro_solver.md`](../../docs/specs/training/webgpu_and_varpro_solver.md)).
-- **4-Metric Psychoacoustic Certification, Resampler & `DNWB` White-Box Distillation ([`src/metrics.rs`](src/metrics.rs), [`src/resampler.rs`](src/resampler.rs), [`src/whitebox.rs`](src/whitebox.rs)):**
-  - Evaluates noise-qualified 3-band `bESR`, 5-scale $\times$ 32-probe resonator bank `MR-IIR`, 33-band `1/3`-octave Welch `LTAS`, and `SegESR`, plus zero-phase Kaiser-sinc `8..192 kHz` $\leftrightarrow$ `48 kHz` resampling and `64 B` `DNWB` (`FaustRunner`, `SpiceRunner`) pipe execution ([`ADR-0018`](../../docs/adr/0018-signal-chain-fixtures-crate-and-whitebox-distillation.md)).
+- **8-Domain `UATT` Perceptual Certification, Non-Blocking Advisory, Resampler & `DNWB` White-Box Distillation ([`src/metrics.rs`](src/metrics.rs), [`src/resampler.rs`](src/resampler.rs), [`src/whitebox.rs`](src/whitebox.rs)):**
+  - Evaluates the unified 8-Domain `UATT` suite on the shared Paired Real-FFT and Minimum-Phase 36-band `ERBlet` Tight Frame with `R = 3` repeatability baselines and non-blocking `FidelityAdvisoryReport` (`ADR-0027`), plus zero-phase Kaiser-sinc `8..192 kHz` $\leftrightarrow$ `48 kHz` resampling and `64 B` `DNWB` (`FaustRunner`, `SpiceRunner`) pipe execution ([`ADR-0018`](../../docs/adr/0018-signal-chain-fixtures-crate-and-whitebox-distillation.md)).
 
 ---
 
@@ -51,10 +51,11 @@ packages/capture/
 │   │   ├── capsules.rs         # CALB (64B + IR), INPC (24.6/48.6 KB), STMC (28.8/52.8 KB) & STAT
 │   │   ├── bundle.rs           # DnamProjView, builder, compact_to_capsules & export_runtime_dnam
 │   │   └── vault.rs            # Two-Path Capture Vault (add/remove/replace/set_capture_enabled)
-│   ├── metrics.rs              # Degree-7 Bezout 3-band bESR, noise qualification & interval audit
+│   ├── metrics.rs              # 8-Domain UATT certification, noise/repeatability & advisory exports
 │   ├── metrics/
-│   │   ├── companion.rs        # 5-scale 32-probe MR-IIR, 33-band 1/3-octave LTAS & SegESR
-│   │   └── certification.rs    # PerceptualCertificationSummary & 4-tier non-regression
+│   │   ├── advisory.rs         # Non-blocking plain-English creator FidelityAdvisoryReport
+│   │   ├── certification.rs    # Universal UATT certification, quiet/muted & loudness parity
+│   │   └── repeatability.rs    # R = 3 nominal + quiet repeatability profiling
 │   ├── whitebox.rs             # 64B DnwbHeader64B binary request/response wire framing
 │   ├── whitebox/
 │   │   ├── runners.rs          # SpiceRunner (adaptive ODE + PCHIP 4x + 309-tap Kaiser-sinc)

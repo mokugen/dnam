@@ -123,6 +123,13 @@ describe("schema & error parity", () => {
 
         expect(() => decodeHeader("{bad json")).toThrow(DnamError);
         expect(() => decodeHeader({ unknownField: 123 })).toThrow(DnamError);
+        const legacyRef = JSON.parse(
+          getTestingBindings().testingReferenceHeaderJson("default"),
+        ) as {
+          slimmable_tiers: { lite: Record<string, unknown> };
+        };
+        legacyRef.slimmable_tiers.lite["validation_esr_db"] = -42.0;
+        expect(() => decodeHeader(legacyRef)).toThrow(DnamError);
 
         // Canonical JCS edge cases & DEFAULT_ALLPASS_DELAYS
         expect(canonicalJson({ b: -0, a: [true, false, null] })).toBe(

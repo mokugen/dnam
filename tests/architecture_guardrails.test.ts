@@ -453,7 +453,19 @@ describe("DNAM Monorepo Boundaries, Black-Box Purity & Tooling Guardrails", () =
         "docs/specs/architecture/project_and_documentation_quality.md",
       ),
     ).toEqual([]);
-    expect(collectSpecRules().has("qual.companion.mr-iir")).toBe(true);
+    const specRules = collectSpecRules();
+    for (const uattRule of [
+      "qual.uatt.erblet-frame",
+      "qual.uatt.repeatability",
+      "qual.uatt.eight-domains",
+      "qual.advisory.non-blocking",
+    ]) {
+      expect(specRules.has(uattRule), `Missing r[${uattRule}]`).toBe(true);
+    }
+    const retiredQualRules = Array.from(specRules.keys()).filter(
+      (id) => id.startsWith("qual.besr.") || id.startsWith("qual.companion."),
+    );
+    expect(retiredQualRules).toEqual([]);
 
     const mrStftRe = /\bmr[-_]?stft\b/i;
     const mrStftHits = collectTreeMatches([DOCS_DIR, PACKAGES_DIR], scanExts, mrStftRe);

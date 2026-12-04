@@ -80,7 +80,6 @@ export interface TierProfile {
   readonly headSvdRank: number;
   readonly loudnessLufs: number;
   readonly outputTrimDb: number;
-  readonly validationEsrDb: number;
   readonly arenaEndByteOffset: number;
   readonly prefixCrc32c: number;
   readonly fidelityProfile?: TierFidelityProfile | null;

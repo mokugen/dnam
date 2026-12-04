@@ -1,9 +1,9 @@
 ---
 id: ADR-0003
 title: "Floor-Regularized Band-Balanced bESR & Rectangular Noise Qualification"
-status: accepted
+status: superseded
 supersedes: []
-superseded_by: null
+superseded_by: ADR-0027
 specs:
   - docs/specs/architecture/psychoacoustic_quality_and_tiers.md
 requirements:
@@ -13,6 +13,9 @@ requirements:
 ---
 
 # ADR-0003: Floor-Regularized Band-Balanced `bESR` & Rectangular Noise Qualification
+
+> [!NOTE]
+> **Superseded by [`ADR-0027`](0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md)** (`8-Domain UATT` & Minimum-Phase 36-band `ERBlet` Tight Frame; transitional `qual.besr.*` and `qual.companion.*` rules retired in `C4.2b`).
 
 This record justifies the historical band-balanced perceptual quality evaluation framework in [`../specs/architecture/psychoacoustic_quality_and_tiers.md`](../specs/architecture/psychoacoustic_quality_and_tiers.md) fulfilling [`REQ-2.1`–`REQ-2.3`](../requirements/system_goals_and_requirements.md#3-goal-2--perceptual-studio-quality-parametric-control--quiet-stem-handling).
 
@@ -34,7 +37,7 @@ Similarly, a 1st-order (`-6 dB/oct`) high-pass filter at `2.5 kHz` attenuates `8
 
 | Mechanism | Canonical Selection | Counterexample to Naive Formulation |
 | :--- | :--- | :--- |
-| **Repeatability-Floored `bESR`, `MR-IIR`, `LTAS` & 3-Band Envelope `SegESR` (`ref[qual.besr.noise-subtracted]`, `ref[qual.besr.joint-intervals]`, `ref[qual.companion.mr-iir]`, `ref[qual.companion.ltas]`, `ref[qual.companion.seg-esr]`)** | Per-output evaluation (`γ_hiss = 1.0`, sum denominator against label-free `TargetRepeatabilityProfile` floor `F_{b,c} = F^{noise}_{b,c} + F^{inc}_{b,c}` measured strictly from target `(x, y)` probes), 5-scale 32-probe unity-peak bandpass resonator bank `MR-IIR` (`M ∈ {256..4096}`), 33-band base-10 1/3-octave `LTAS` (`20 Hz–20 kHz` preserving `2–18 kHz` HF), duration-weighted `20 ms` 3-band Bézout RMS energy-envelope `SegESR`, and rectangular joint energy-interval qualification bounds. | Pooled stereo `bESR` or manual archetype carve-outs hide weak channels or distort cross-device comparability; arithmetic dB averaging turns one `-180 dB` frame + one `0 dB` frame into `-90 dB`; target-only endpoint checks miss interior qualification jumps when `Y g` crosses `F`. |
+| **Repeatability-Floored `bESR`, `MR-IIR`, `LTAS` & 3-Band Envelope `SegESR` (historical; replaced by `ref[qual.uatt.repeatability]`, `ref[qual.uatt.eight-domains]`)** | Per-output evaluation (`γ_hiss = 1.0`, sum denominator against label-free `TargetRepeatabilityProfile` floor `F_{b,c} = F^{noise}_{b,c} + F^{inc}_{b,c}` measured strictly from target `(x, y)` probes), 5-scale 32-probe unity-peak bandpass resonator bank `MR-IIR` (`M ∈ {256..4096}`), 33-band base-10 1/3-octave `LTAS` (`20 Hz–20 kHz` preserving `2–18 kHz` HF), duration-weighted `20 ms` 3-band Bézout RMS energy-envelope `SegESR`, and rectangular joint energy-interval qualification bounds. | Pooled stereo `bESR` or manual archetype carve-outs hide weak channels or distort cross-device comparability; arithmetic dB averaging turns one `-180 dB` frame + one `0 dB` frame into `-90 dB`; target-only endpoint checks miss interior qualification jumps when `Y g` crosses `F`. |
 
 ## 3. Statistical Noise-Floor & Calibration Profiles
 
@@ -45,3 +48,4 @@ For uniform quantizer step $\Delta = R_{\text{FS}} / 2^{B-1}$, quantizer varianc
 ## Amendment Appendix
 
 - **2026-11-29T23:00:00Z:** Amended by [`ADR-0027`](0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md) to replace the legacy 4-metric / 8-loss evaluation role (`bESR`, `MR-IIR`, 33-band `LTAS`, `SegESR`) with the shared Paired Real-FFT + Minimum-Phase 36-band ERBlet Tight Frame (`8-Domain UATT` unified training loss, internal CI ceilings, and strictly non-blocking creator advisory `TierFidelityProfile`), while carrying forward per-output evaluation, label-free `R = 3` `+1.0 dB` empirical repeatability calibration, and `1.0 dB` chi-squared floor guards.
+- **2026-12-03T22:55:00Z:** Marked `superseded` by [`ADR-0027`](0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md) (`C4.2b`) upon deleting the transitional `qual.besr.*` / `qual.companion.*` rules and legacy `validation_esr_db` container field, leaving zero v4 backwards-compatibility shims.

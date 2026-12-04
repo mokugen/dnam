@@ -21,9 +21,9 @@ pub(crate) use super::fir_toeplitz::{fit_early_fir_taps, residual_after_fir};
 pub(super) const MIN_PASS1_KAUTZ_R: f64 = 0.25;
 /// Maximum Kautz pole radius admitted by Pass-1 modal initialization (`ref[dsp.op-m.kautz.pole-extraction]`).
 pub(crate) const MAX_PASS1_KAUTZ_R: f64 = 0.9992;
-/// Minimum audible frequency boundary (Hz) for Pass-1/2 Kautz poles (`ref[qual.companion.ltas]`).
+/// Minimum audible frequency boundary (Hz) for Pass-1/2 Kautz poles (`ref[train.pipeline.physics-probe]`).
 pub(crate) const MIN_AUDIBLE_KAUTZ_HZ: f64 = 20.0;
-/// Maximum audible frequency ceiling (Hz) for Pass-1/2 Kautz poles (`ref[qual.companion.ltas]`).
+/// Maximum audible frequency ceiling (Hz) for Pass-1/2 Kautz poles (`ref[train.pipeline.physics-probe]`).
 pub(crate) const MAX_AUDIBLE_KAUTZ_HZ: f64 = 19_500.0;
 /// Maximum Nyquist fraction for Pass-1/2 Kautz poles.
 pub(crate) const MAX_AUDIBLE_KAUTZ_NYQ_FRAC: f64 = 0.42;

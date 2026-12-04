@@ -8,7 +8,6 @@ use dnam_capture::align::{
     compute_pcm_sha256, decode_wav_bytes, encode_wav_with_bit_depth,
     estimate_subsample_lag_and_gain,
 };
-use dnam_capture::metrics::{IntervalAuditDecision, evaluate_joint_energy_interval_audit};
 use dnam_capture::proj::{
     CalbChunk64B, DnamProjManifest, DnamProjView, ExtractedPhysics, INPC_MONO_BYTES,
     INPC_STEREO_BYTES, PROJ_FLAG_COMPACTED_CAPSULES, PROJ_FLAG_HAS_CALIBRATION,
@@ -812,55 +811,7 @@ fn test_decimator_pchip_interval_audit_and_freeze_latch_regressions() {
     );
     assert!((wide_lin[1] - 1.4).abs() < 1.0e-9);
 
-    // 3. 1-ULP IEEE-754 binade boundary & powf underflow/overflow in evaluate_joint_energy_interval_audit
-    let eps = f64::EPSILON;
-    let req_snr = 64.0 + 64.0 * eps;
-    let goal_db = -10.0 * req_snr.log10();
-    let audit = evaluate_joint_energy_interval_audit(
-        [[128.0 - 64.0 * eps; 2]; 3],
-        [[2.2; 2]; 3],
-        [[2.0 - 2.0 * eps; 2]; 3],
-        [goal_db; 3],
-        goal_db,
-    );
-    for b in 0..3 {
-        assert!(audit.qualified_bounds_lin[b][0] <= audit.qualified_bounds_lin[b][1]);
-    }
-    assert_eq!(
-        evaluate_joint_energy_interval_audit(
-            [[0.0, 0.0]; 3],
-            [[1.2e-6, 1.2e-6]; 3],
-            [[1.0e-6, 1.0e-6]; 3],
-            [3500.0; 3],
-            -20.0,
-        )
-        .decision,
-        IntervalAuditDecision::CertifiedPass
-    );
-    assert_eq!(
-        evaluate_joint_energy_interval_audit(
-            [[1.0e200, 1.0e200]; 3],
-            [[1.2e-120, 1.2e-120]; 3],
-            [[1.0e-120, 1.0e-120]; 3],
-            [-3500.0; 3],
-            -3500.0,
-        )
-        .decision,
-        IntervalAuditDecision::CertifiedPass
-    );
-    assert_eq!(
-        evaluate_joint_energy_interval_audit(
-            [[1.0, 1.0], [0.0, 0.0], [1.0, 1.0]],
-            [[0.0, 0.0], [1.0, 1.0], [0.0, 0.0]],
-            [[0.0, 0.0]; 3],
-            [3500.0; 3],
-            3500.0,
-        )
-        .decision,
-        IntervalAuditDecision::CertifiedFail
-    );
-
-    // 4. Calibrated control preserved across render_stem with freeze_transition_window
+    // 3. Calibrated control preserved across render_stem with freeze_transition_window
     let mut frz_hdr = DnamJsonHeader::default_reference();
     frz_hdr.io_config.capabilities.supports_trails = true;
     frz_hdr.controls_schema = vec![make_range_control("gain", 0.0, 10.0, 5.0)];

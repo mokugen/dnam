@@ -117,7 +117,7 @@ flowchart LR
 
 ## 3. Companion Subsystem ADRs
 
-- [`ADR-0003: Floor-Regularized Band-Balanced bESR & Rectangular Noise Qualification`](0003-band-balanced-besr-and-noise-qualification.md)
+- [`ADR-0003: Floor-Regularized Band-Balanced bESR & Rectangular Noise Qualification`](0003-superseded-band-balanced-besr-and-noise-qualification.md)
 - [`ADR-0004: Unclamped 6-Step PolyADAA Rail Crossing, C² Wavefolder & Fixed-Hertz ZOH Bitcrusher`](0004-superseded-division-free-polyadaa-and-c2-wavefolder.md)
 - [`ADR-0005: Quadrant-Reduced Contractive Rotor, H1 Hilbert Lattice, T1 Tracker & Stage III ZOH`](0005-contractive-rotor-hilbert-and-t1-tracker.md)
 - [`ADR-0006: Model-Declared fp16 Delay Histories, Centered Granular Pitch & Stage IV Feedback Guard`](0006-model-declared-delays-and-tank-feedback-guard.md)

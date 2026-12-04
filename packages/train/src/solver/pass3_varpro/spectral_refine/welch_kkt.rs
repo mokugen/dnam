@@ -1,5 +1,5 @@
 //! Full-capture `Welch-33` SQP-KKT spectral tilt refinement for Pass-3 `VarPro`
-//! (`ref[train.pipeline.nested-varpro-schur]`, `ref[qual.companion.ltas]`).
+//! (`ref[train.pipeline.nested-varpro-schur]`).
 
 use super::ridge_solve::{
     MAX_CANDIDATE_ABS_BEFORE_SNAP, MAX_READOUT_L1_NORM, MIN_RIDGE_ABS_FLOOR, compute_channel_mse,

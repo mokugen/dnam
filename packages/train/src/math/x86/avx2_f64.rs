@@ -1,13 +1,12 @@
 //! x86-64 `AVX2+FMA` [`TrainerMathBackend`] implementation with strict non-FMA `AVX`
-//! tile contractions and Bézout cascades (`ref[train.gram.wide192]`).
+//! tile contractions (`ref[train.gram.wide192]`).
 
 mod hw;
 
 use hw::{
-    avx_advance_bezout7_lp_dim_hw, avx_contract_tile_4x4_ieee_hw, avx_contract_tile_8x4_ieee_hw,
-    avx_scale_f64_hw, avx_sub_f32_to_f64_hw, avx2_axpy_f64_hw, avx2_axpy_pair_f64_hw,
-    avx2_dot_f64_hw, avx2_dot_pair_f64_hw, avx2_gram_sym_block4_hw, avx2_gram_tile_4x4_hw,
-    avx2_sum_sq_f64_hw,
+    avx_contract_tile_4x4_ieee_hw, avx_contract_tile_8x4_ieee_hw, avx_scale_f64_hw,
+    avx_sub_f32_to_f64_hw, avx2_axpy_f64_hw, avx2_axpy_pair_f64_hw, avx2_dot_f64_hw,
+    avx2_dot_pair_f64_hw, avx2_gram_sym_block4_hw, avx2_gram_tile_4x4_hw, avx2_sum_sq_f64_hw,
 };
 
 use super::sse_f64::Avx2FmaF64Vec2;
@@ -128,22 +127,6 @@ impl TrainerMathBackend for X86Avx2FmaBackend {
             unsafe { avx_contract_tile_8x4_ieee_hw(f_i0, f_i1, wf_j) }
         } else {
             X86Sse2Backend::contract_tile_8x4_ieee_f64(f_i0, f_i1, wf_j)
-        }
-    }
-
-    #[inline]
-    fn advance_bezout7_lp_dim_f64(
-        fb: &[f32; 256],
-        dim: usize,
-        r: f64,
-        omr: f64,
-        u: &mut [[f64; 256]; 7],
-    ) {
-        if Self::is_supported_cached() {
-            // SAFETY: Guarded by `Self::is_supported_cached()`.
-            unsafe { avx_advance_bezout7_lp_dim_hw(fb, dim, r, omr, u) }
-        } else {
-            X86Sse2Backend::advance_bezout7_lp_dim_f64(fb, dim, r, omr, u);
         }
     }
 }

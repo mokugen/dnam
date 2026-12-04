@@ -786,7 +786,7 @@ fn test_trainer_multi_sample_rate_and_5_bit_depth_device_certification() {
         }
     }
 
-    // 3. Sub-40 kHz vintage digital pedal (32 kHz, Int12) via canonical 48 kHz adapter & native passband LTAS/SegESR
+    // 3. Sub-40 kHz vintage digital pedal (32 kHz, Int12) via canonical 48 kHz adapter & native passband UATT
     let mut quirk_32k = BlackBoxDistillationAdapter::from_model(DigitalQuirksDecorator::new(
         Chain01SymmetricOd::with_format(32_000, FixtureBitDepth::Int12),
     ));

@@ -26,7 +26,7 @@ function makeLiveFitFrame(): TrainerProgressFrame {
     stageStep: 3,
     stageTotalSteps: 4,
     bestLoss: 0.001,
-    mrIirLoss: 0.012,
+    dynEnvDb: 0.012,
     tierBesrDb: [-19.2, -24.1, -28.0, Number.NaN],
     tierLtasDb: [0.5, 0.25, 0.11, Number.NaN],
     targetWave: targetWaveI8.map((v) => v / 127),

@@ -241,49 +241,6 @@ impl TrainerMathBackend for NeonBackend {
             out
         }
     }
-
-    #[inline]
-    fn advance_bezout7_lp_dim_f64(
-        fb: &[f32; 256],
-        dim: usize,
-        r: f64,
-        omr: f64,
-        u: &mut [[f64; 256]; 7],
-    ) {
-        let bound = dim.min(256);
-        let chunks = bound / 4;
-        // SAFETY: `aarch64` guarantees baseline NEON; separate `vmulq_f64` + `vaddq_f64` ensures `0-ULP` parity.
-        unsafe {
-            let rv = vdupq_n_f64(r);
-            let omrv = vdupq_n_f64(omr);
-            for c in 0..chunks {
-                let d = c * 4;
-                let fb4: float32x4_t =
-                    zerocopy::transmute!([fb[d], fb[d + 1], fb[d + 2], fb[d + 3]]);
-                let mut prev0 = vcvt_f64_f32(vget_low_f32(fb4));
-                let mut prev1 = vcvt_high_f64_f32(fb4);
-                for st in u.iter_mut() {
-                    let s0: float64x2_t = zerocopy::transmute!([st[d], st[d + 1]]);
-                    let s1: float64x2_t = zerocopy::transmute!([st[d + 2], st[d + 3]]);
-                    prev0 = vaddq_f64(vmulq_f64(omrv, prev0), vmulq_f64(rv, s0));
-                    prev1 = vaddq_f64(vmulq_f64(omrv, prev1), vmulq_f64(rv, s1));
-                    let out0: [f64; 2] = zerocopy::transmute!(prev0);
-                    let out1: [f64; 2] = zerocopy::transmute!(prev1);
-                    st[d] = out0[0];
-                    st[d + 1] = out0[1];
-                    st[d + 2] = out1[0];
-                    st[d + 3] = out1[1];
-                }
-            }
-        }
-        for d in (chunks * 4)..bound {
-            let mut prev = f64::from(fb[d]);
-            for st in u.iter_mut() {
-                prev = omr * prev + r * st[d];
-                st[d] = prev;
-            }
-        }
-    }
 }
 
 #[cfg(test)]

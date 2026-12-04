@@ -3,12 +3,9 @@
 
 use dnam_capture::audit::format_audit_prescription_report;
 use dnam_capture::metrics::{
-    BESR_WORST_BAND_OFFSET_DB, IntervalAuditDecision, StemActivityClass, UattEvaluator,
-    UattThresholds, UniversalUattEvalSpec, Welch33TargetCache, canonical_ltas_33_centers_hz,
-    certify_uatt_universal, check_noise_qualified_besr_acceptance, check_uatt_adjacent_monotone,
+    StemActivityClass, UattEvaluator, UattThresholds, UniversalUattEvalSpec, Welch33TargetCache,
+    canonical_ltas_33_centers_hz, certify_uatt_universal, check_uatt_adjacent_monotone,
     classify_and_verify_quiet_or_muted_stem, classify_and_verify_quiet_or_muted_with_evidence,
-    evaluate_besr_from_band_energies, evaluate_joint_energy_interval_audit,
-    evaluate_noise_qualified_besr, evaluate_uncertain_noise_interval_bounds,
     verify_cross_tier_loudness_parity,
 };
 use dnam_capture::proj::{
@@ -20,8 +17,8 @@ use dnam_capture::solver::stages::{
     AuditBounds, bitcrusher_smooth_surrogate, is_control_variance_active,
 };
 use dnam_capture::solver::{
-    accumulate_uplo_u_gram_and_cross, bezout_three_band_weights, compute_noise_subtracted_besr,
-    solve_uplo_u_cholesky_2ch, tier_feature_dimension, uplo_u_index, uplo_u_packed_len,
+    accumulate_uplo_u_gram_and_cross, bezout_three_band_weights, solve_uplo_u_cholesky_2ch,
+    tier_feature_dimension, uplo_u_index, uplo_u_packed_len,
 };
 use dnam_capture::{
     CORESET_FP32_FRAMES_PER_STEM, CORESET_FP32_MONO_BYTES, CORESET_FP32_STEREO_BYTES,
@@ -51,51 +48,30 @@ use std::f64::consts::PI;
 use zerocopy::{FromBytes, IntoBytes};
 
 #[test]
-fn test_isomorphism_and_quality_besr_metrics() {
+fn test_isomorphism_and_quality_uatt_metrics() {
     // verify[arch.isomorphism.two-sweep]
     // verify[arch.isomorphism.audit-wiring]
-    // verify[qual.besr.bezout-crossover]
-    // verify[qual.besr.filter-response]
-    // verify[qual.besr.noise-subtracted]
-    // verify[qual.besr.zero-denominator]
-    // verify[qual.besr.per-output]
-    // verify[qual.besr.noise-qualified]
-    // verify[qual.besr.finite-timeline]
-    // verify[qual.besr.uncertain-floor]
-    // verify[qual.besr.joint-intervals]
+    // verify[qual.uatt.erblet-frame]
+    // verify[qual.uatt.repeatability]
+    // verify[qual.uatt.eight-domains]
     // verify[qual.eval.jitter-floor]
     // verify[qual.eval.thermal-hiss]
     // verify[qual.eval.metric-scope]
     // verify[qual.eval.quiet-vs-muted]
-    // verify[qual.companion.suite]
-    // verify[qual.companion.mr-iir]
-    // verify[qual.companion.ltas]
-    // verify[qual.companion.seg-esr]
     // verify[qual.tiers.benchmark-matrix]
     for &s in &[0.0_f64, 0.25, 0.5, 0.75, 1.0] {
         let (low, mid, high) = bezout_three_band_weights(s);
         assert!(((low + mid + high) - 1.0).abs() <= 1.0e-14);
     }
-    let besr_quiet = compute_noise_subtracted_besr(1.0e-8, 1.0e-8, 1.0e-8);
-    assert_eq!(besr_quiet, 0.0);
-    let besr_active = compute_noise_subtracted_besr(0.011, 0.999, 0.001);
-    assert!((besr_active - 0.01).abs() <= 1.0e-12);
 
-    // Full UATT + 3-band interval suite verification
+    // Full 8-Domain UATT verification
     assert_eq!(canonical_ltas_33_centers_hz().len(), 33);
     assert!(UattThresholds::for_tier(Tier::Ultra).ltas_max_db <= 0.10);
 
-    let rep_collapse =
-        evaluate_besr_from_band_energies([1.0, 0.0, 1.0], [0.001, 0.01, 0.001], [0.0; 3]);
-    assert!(rep_collapse.denominator_collapse[1]);
-    assert!(!check_noise_qualified_besr_acceptance(&rep_collapse, -20.0));
-
-    // Zero / subnormal energy floor must remain unavailable or non-passing (`r[qual.besr.zero-denominator]`)
+    // Zero / subnormal energy floor must remain unavailable or non-passing
     let uf_tgt = vec![1.0e-180_f64; 2048];
     let uf_zero = vec![0.0_f64; 2048];
     let uf_nse = vec![1.0e-220_f64; 2048];
-    let rep_uf = evaluate_besr_from_band_energies([0.0; 3], [1.0e-180; 3], [0.0; 3]);
-    assert!(!rep_uf.valid && !evaluate_noise_qualified_besr(&rep_uf, [-40.0; 3], -34.0).passes);
     let uatt_zero = UattEvaluator::new(&uf_zero, &uf_zero, &uf_zero, 48_000.0, 0.0, false)
         .and_then(|ev| ev.evaluate(Tier::Ultra, &uf_tgt, &uf_tgt, false));
     assert!(
@@ -122,36 +98,6 @@ fn test_isomorphism_and_quality_besr_metrics() {
         (StemActivityClass::Unavailable, false)
     );
 
-    let rep_clean =
-        evaluate_besr_from_band_energies([1.0, 1.0, 1.0], [0.0001, 0.0002, 0.0003], [0.0; 3]);
-    assert!(rep_clean.worst_band_db <= rep_clean.besr_db + BESR_WORST_BAND_OFFSET_DB + 1.0e-9);
-    assert!(check_noise_qualified_besr_acceptance(&rep_clean, -30.0));
-
-    let (_, _, dec_pass) = evaluate_uncertain_noise_interval_bounds(
-        [1.0, 1.0, 1.0],
-        [0.0001, 0.0001, 0.0001],
-        [1.0e-6; 3],
-        -30.0,
-    );
-    assert_eq!(dec_pass, IntervalAuditDecision::CertifiedPass);
-    let (_, _, dec_fail) = evaluate_uncertain_noise_interval_bounds(
-        [1.0, 1.0, 1.0],
-        [0.2, 0.2, 0.2],
-        [1.0e-6; 3],
-        -30.0,
-    );
-    assert_eq!(dec_fail, IntervalAuditDecision::CertifiedFail);
-    let (_, _, dec_ind) = evaluate_uncertain_noise_interval_bounds(
-        [1.0, 1.0, 1.0],
-        [0.0015, 0.0015, 0.0015],
-        [0.002; 3],
-        -30.0,
-    );
-    assert_eq!(
-        dec_ind,
-        IntervalAuditDecision::IndeterminateRequiresQuieterCapture
-    );
-
     let sr = 48_000.0;
     let n = 4096usize;
     let sig_l: Vec<f64> = (0..n)
@@ -168,29 +114,14 @@ fn test_isomorphism_and_quality_besr_metrics() {
     let worst_db = uatt_clean.domains.phase_lock_db;
     assert!(worst_db < -50.0);
 
-    // Asymmetric stereo failure (r[qual.besr.per-output]): clean L + corrupted R must fail phase_lock_db
+    // Asymmetric stereo failure: clean L + corrupted R must fail phase_lock_db
     let bad_r: Vec<f64> = sig_l.iter().map(|&x| x * 0.5).collect();
     let uatt_asym = UattEvaluator::new(&sig_l, &sig_l, &sig_l, sr, 0.0, true)
         .and_then(|ev| ev.evaluate(Tier::Ultra, &mdl_l, &bad_r, false))
         .expect("uatt asym");
     assert!(uatt_asym.domains.phase_lock_db > -10.0);
 
-    // Zero-denominator +inf behavior (r[qual.besr.zero-denominator])
-    let rep_zero_all = evaluate_besr_from_band_energies([0.0; 3], [1.0e-5; 3], [0.0; 3]);
-    assert!(rep_zero_all.besr_lin.is_infinite());
-    assert!(rep_zero_all.besr_db.is_infinite() && rep_zero_all.besr_db.is_sign_positive());
-
-    // 5-row joint-interval audit (r[qual.besr.joint-intervals])
-    let joint = evaluate_joint_energy_interval_audit(
-        [[1.0, 1.0]; 3],
-        [[1.0e-4, 1.0e-4]; 3],
-        [[1.0e-6, 1.0e-6]; 3],
-        [-30.0; 3],
-        -30.0,
-    );
-    assert_eq!(joint.decision, IntervalAuditDecision::CertifiedPass);
-
-    // Jitter-floor sensitivity (r[qual.eval.jitter-floor]) & thermal-hiss noise-qualified pass (r[qual.eval.thermal-hiss])
+    // Jitter-floor sensitivity (r[qual.eval.jitter-floor]) & thermal-hiss repeatability pass (r[qual.eval.thermal-hiss])
     let jitter_mdl: Vec<f64> = (0..n)
         .map(|i| {
             let dt = (i as f64) + 0.05; // 50 milli-sample timing error degrades high-frequency phase
@@ -234,13 +165,17 @@ fn test_isomorphism_and_quality_besr_metrics() {
             .collect()
     };
 
-    // 1. Elevated thermal hiss (~ -27 dBFS): uncalibrated phase_lock fails Ultra, while noise-qualified bESR passes
+    // 1. Elevated thermal hiss (~ -27 dBFS): uncalibrated phase_lock fails Ultra, while R = 3 repeatability calibration compensates
     let elev_hiss_tgt = pseudo_white(0x1111_2222, 0.08);
+    let elev_hiss_1 = pseudo_white(0x3333_4444, 0.08);
+    let elev_hiss_2 = pseudo_white(0x5555_6666, 0.08);
     let noisy_elev: Vec<f64> = chirp
         .iter()
         .zip(&elev_hiss_tgt)
         .map(|(s, h)| s + h)
         .collect();
+    let noisy_elev_1: Vec<f64> = chirp.iter().zip(&elev_hiss_1).map(|(s, h)| s + h).collect();
+    let noisy_elev_2: Vec<f64> = chirp.iter().zip(&elev_hiss_2).map(|(s, h)| s + h).collect();
     let raw_elev = UattEvaluator::new(
         &chirp[128..],
         &noisy_elev[128..],
@@ -252,15 +187,25 @@ fn test_isomorphism_and_quality_besr_metrics() {
     .and_then(|ev| ev.evaluate(Tier::Ultra, &mdl_chirp[128..], &mdl_chirp[128..], false))
     .expect("raw elev");
     assert!(!raw_elev.profile.meets_reference_profile);
-    let rep_el = evaluate_besr_from_band_energies(
-        [1.0, 1.0, 1.0],
-        [0.0021, 0.0021, 0.0021],
-        [0.0020, 0.0020, 0.0020],
-    );
-    let qual_el = evaluate_noise_qualified_besr(&rep_el, [-38.0, -35.0, -30.0], -34.0);
+    let rep_elev = UattEvaluator::with_r3_repeatability(
+        &chirp[128..],
+        &[
+            (&noisy_elev[128..], &noisy_elev[128..]),
+            (&noisy_elev_1[128..], &noisy_elev_1[128..]),
+            (&noisy_elev_2[128..], &noisy_elev_2[128..]),
+        ],
+        None,
+        sr,
+        0.0,
+        false,
+    )
+    .and_then(|ev| ev.evaluate(Tier::Ultra, &mdl_chirp[128..], &mdl_chirp[128..], false))
+    .expect("r3 elev");
     assert!(
-        qual_el.qualified_band_mask.iter().any(|&q| q) && qual_el.passes,
-        "expected noise-qualified pass: rep={rep_el:?}, qual={qual_el:?}"
+        rep_elev.domains.phase_lock_db < raw_elev.domains.phase_lock_db,
+        "expected repeatability-compensated phase_lock ({}) < raw ({})",
+        rep_elev.domains.phase_lock_db,
+        raw_elev.domains.phase_lock_db
     );
 
     // Broadband stationary multitone exciting all 36 ERB bands without rapid FM chirp sweep bias
@@ -837,12 +782,9 @@ fn test_oracles_01_02_03_and_cases_08_09_19_engine_trainer_harnesses() {
 
 proptest! {
     #[test]
-    fn prop_trainer_gram_and_besr_invariants(
-        e_err in 0.0_f64..10.0_f64,
-        e_tgt in 0.001_f64..20.0_f64,
-        e_noise in 0.0_f64..0.5_f64,
-    ) {
-        let besr = compute_noise_subtracted_besr(e_err, e_tgt, e_noise);
-        prop_assert!(besr.is_finite() && besr >= 0.0);
+    fn prop_bezout_stmc_three_band_partition_sums_to_unity(s in 0.0_f64..=1.0_f64) {
+        let (low, mid, high) = bezout_three_band_weights(s);
+        prop_assert!(low >= 0.0 && mid >= 0.0 && high >= 0.0);
+        prop_assert!(((low + mid + high) - 1.0).abs() <= 1.0e-14);
     }
 }

@@ -12,9 +12,7 @@ mod cp1_and_vault;
 use std::collections::BTreeMap;
 
 use dnam_capture::CORESET_FP32_FRAMES_PER_STEM;
-use dnam_capture::metrics::{
-    BESR_WORST_BAND_OFFSET_DB, UattEvaluator, evaluate_besr_from_band_energies,
-};
+use dnam_capture::metrics::UattEvaluator;
 use dnam_capture::proj::{
     DnamProjManifest, PROJ_STAT_BYTES_ULTRA, StemProvenance, StmcTrajectoryWindow,
     VaultCaptureSpec, add_capture_with_options, build_dnam_proj_container_with_dnam_bin,
@@ -489,8 +487,11 @@ pub(super) fn besr_3band_stereo_db(target: &[[f32; 2]], pred: &[[f32; 2]]) -> (f
         let p: Vec<f64> = pred[w..n].iter().map(|v| f64::from(v[ch])).collect();
         let sig: f64 = t.iter().map(|&v| v * v).sum();
         let err: f64 = t.iter().zip(&p).map(|(&a, &b)| (a - b) * (a - b)).sum();
-        evaluate_besr_from_band_energies([sig; 3], [err; 3], [0.0; 3]).besr_db
-            - BESR_WORST_BAND_OFFSET_DB
+        if sig <= 0.0 {
+            if err <= 0.0 { -120.0 } else { 0.0 }
+        } else {
+            10.0 * (err / sig).max(1.0e-12).log10()
+        }
     };
     let db = ch_esr(0).max(ch_esr(1));
     (db, [db; 3])
