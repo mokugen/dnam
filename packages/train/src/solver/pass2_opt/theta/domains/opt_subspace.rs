@@ -2,10 +2,11 @@
 //! [`super::NonlinearSubspaceSpec`] (`ref[train.pipeline.backbone-trajectory-opt]`).
 
 use super::super::super::super::model::{SonaModelF64, TransportQuadF64};
+use super::super::super::op_t_quad::grads::m_series_slot;
 use super::super::super::op_t_quad::has_wet_op_t_output;
 
 /// Returns `true` when `tq` has active wet output and is strictly passive LTI feed-forward
-/// (zero feedback, zero modulation, zero scattering/allpass/freezing).
+/// (zero feedback, zero modulation, zero scattering/allpass/freezing/shimmer/coupling).
 #[inline]
 #[must_use]
 pub(in super::super) fn is_feedforward_only_op_t_quad(tq: &TransportQuadF64) -> bool {
@@ -22,6 +23,14 @@ pub(in super::super) fn is_feedforward_only_op_t_quad(tq: &TransportQuadF64) -> 
         && tq.lfo_depths.iter().all(|&v| v.abs() <= 1.0e-12)
         && tq.ramp_spans_samples.iter().all(|&v| v.abs() <= 1.0e-12)
         && tq.lfo_lane_src_packed == 0
+        && tq.m_tap.iter().all(|&v| (v - 1.0).abs() <= 1.0e-12)
+        && (tq.m_fb_alpha - 1.0).abs() <= 1.0e-12
+        && tq.m_fb_beta.abs() <= 1.0e-12
+        && tq.am_depth.abs() <= 1.0e-12
+        && tq.eta_even.abs() <= 1.0e-12
+        && tq.alpha_sum_fb.abs() <= 1.0e-12
+        && tq.freeze_ortho_mix.abs() <= 1.0e-12
+        && tq.m_series.iter().all(|&v| v.abs() <= 1.0e-12)
 }
 
 /// Computes `(active_opt_quads, opt_feedforward_only_mask)` for `max_opt_quads` active slots.
@@ -32,12 +41,14 @@ pub(in super::super) fn active_opt_quad_spec(
     let active_opt_quads = (0..max_opt_quads)
         .rev()
         .find(|&q| {
-            has_wet_op_t_output(&model.transport_quads[q])
-                || model.transport_quads[q].g_loop.abs() > 1.0e-9
-                || model.transport_quads[q]
-                    .input_gains
-                    .iter()
-                    .any(|&v| v.abs() > 1.0e-9)
+            let tq = &model.transport_quads[q];
+            has_wet_op_t_output(tq)
+                || tq.g_loop.abs() > 1.0e-9
+                || tq.input_gains.iter().any(|&v| v.abs() > 1.0e-9)
+                || tq.alpha_sum_fb.abs() > 1.0e-9
+                || (0..q).any(|src| {
+                    m_series_slot(q, src).is_some_and(|slot| tq.m_series[slot].abs() > 1.0e-9)
+                })
                 || model.opt_to_lr[(q * 4)..((q + 1) * 4)]
                     .iter()
                     .any(|row| row[0].abs() > 1.0e-9 || row[1].abs() > 1.0e-9)

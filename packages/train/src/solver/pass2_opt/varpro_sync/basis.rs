@@ -317,7 +317,7 @@ fn is_within_readout_bounds(sol: &[f64]) -> bool {
     l1_norm <= VARPRO_MAX_READOUT_L1_NORM
 }
 
-pub(super) fn solve_ls_column_system(
+pub(crate) fn solve_ls_column_system(
     runner: &TrainRunner,
     feats: &[f32],
     tgts_f32: &[f32],

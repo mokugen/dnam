@@ -3,6 +3,8 @@
 
 use dnam_kernels::{f32_to_fp16, fp16_to_f32};
 
+use crate::perceptual::uatt::UattFastCertMetrics;
+
 use super::super::model::{SonaModelF64, TierReadoutPrefixF64};
 use super::features::unpack_weights_into_prefix;
 use super::spectral_refine::{compute_channel_hf_mse, compute_channel_mse};
@@ -12,6 +14,8 @@ pub(super) struct TierGateCurrent {
     pub wl: Vec<f64>,
     pub wr: Vec<f64>,
     pub mse: f64,
+    pub ltas_db: f64,
+    pub uatt: Option<UattFastCertMetrics>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -19,6 +23,8 @@ pub(super) struct TierGatePrev<'a> {
     pub wl: &'a [f64],
     pub wr: &'a [f64],
     pub mse: f64,
+    pub ltas_db: f64,
+    pub uatt: Option<&'a UattFastCertMetrics>,
     pub same_basis: bool,
 }
 
@@ -28,24 +34,35 @@ pub(super) struct TierInheritanceDecision {
     pub wl: Vec<f64>,
     pub wr: Vec<f64>,
     pub mse: f64,
+    pub ltas_db: f64,
+    pub uatt: Option<UattFastCertMetrics>,
 }
 
+const INHERIT_HIGH_ACCURACY_PHASE_LOCK_DB: f64 = -40.0;
+const INHERIT_DEEP_FLOOR_PHASE_LOCK_DB: f64 = -50.0;
+const INHERIT_HIGH_ACCURACY_DYN_ENV_DB: f64 = 0.35;
+const INHERIT_DEEP_MIN_PHASE_DROP_DB: f64 = 3.01;
 const INHERIT_HIGH_ACCURACY_NESR_CEIL: f64 = 1.0e-4;
 const INHERIT_DEEP_FLOOR_NESR_CEIL: f64 = 1.0e-5;
 const INHERIT_DEEP_MIN_REL_DROP: f64 = 0.50;
 
 const _: () = assert!(
-    INHERIT_DEEP_FLOOR_NESR_CEIL > 0.0
+    INHERIT_DEEP_FLOOR_PHASE_LOCK_DB < INHERIT_HIGH_ACCURACY_PHASE_LOCK_DB
+        && INHERIT_HIGH_ACCURACY_PHASE_LOCK_DB < 0.0
+        && INHERIT_HIGH_ACCURACY_DYN_ENV_DB > 0.0
+        && INHERIT_DEEP_MIN_PHASE_DROP_DB > 0.5
+        && INHERIT_DEEP_FLOOR_NESR_CEIL > 0.0
         && INHERIT_DEEP_FLOOR_NESR_CEIL < INHERIT_HIGH_ACCURACY_NESR_CEIL
         && INHERIT_DEEP_MIN_REL_DROP > 0.08
         && INHERIT_DEEP_MIN_REL_DROP < 1.0
 );
 
 /// Complexity-penalized upper-tier gate: when adjacent tiers share the exact same underlying
-/// nonlinear/Kautz/OS basis and the lower tier already achieves high accuracy (`prev_nesr < 1e-4`),
-/// requires the extra upper-tier linear parameters to justify their complexity (`>= 50%` / `3 dB`
-/// residual drop below `-50 dB`, else `clamp(0.001 * delta_dim, 0.02, 0.08)`); otherwise inherits
-/// `prev` zero-padded into `dim_t` so holdout `L2`/`L3` metrics stay monotonically non-regressing.
+/// nonlinear/Kautz/OS basis and the lower tier already achieves high UATT fast-cert accuracy
+/// (`phase_lock_db <= -40 dB`, `dyn_env_db <= 0.35 dB`, `tone_ltas_db` within tier budget),
+/// requires extra upper-tier linear parameters to improve `phase_lock_db`, `tone_ltas_db`, or
+/// `dyn_env_db` beyond the complexity-scaled margin; otherwise inherits `prev` zero-padded into
+/// `dim_t` so holdout `L2`/`L3` metrics stay monotonically non-regressing.
 pub(super) fn maybe_inherit_prev_tier_weights(
     ti: usize,
     dim_t: usize,
@@ -53,7 +70,75 @@ pub(super) fn maybe_inherit_prev_tier_weights(
     cur: TierGateCurrent,
     prev: TierGatePrev<'_>,
 ) -> TierInheritanceDecision {
+    let ltas_budget = super::spectral_refine::TIER_LTAS_TILT_BUDGET_DB[ti.min(3)].min(0.08);
+    if let (Some(cu), Some(pu)) = (&cur.uatt, prev.uatt) {
+        let prev_fails_ltas = pu.tone_ltas_db.is_finite()
+            && cu.tone_ltas_db.is_finite()
+            && pu.tone_ltas_db > ltas_budget
+            && cu.tone_ltas_db < pu.tone_ltas_db - 0.01
+            && cu.phase_lock_db <= pu.phase_lock_db + 1.0
+            && cu.dyn_env_db <= pu.dyn_env_db + 0.05;
+        let prev_converged = pu.phase_lock_db.is_finite()
+            && pu.phase_lock_db <= INHERIT_HIGH_ACCURACY_PHASE_LOCK_DB
+            && pu.dyn_env_db.is_finite()
+            && pu.dyn_env_db <= INHERIT_HIGH_ACCURACY_DYN_ENV_DB
+            && pu.tone_ltas_db.is_finite()
+            && pu.tone_ltas_db <= ltas_budget.max(0.10);
+        let cur_finite = cu.phase_lock_db.is_finite()
+            && cu.tone_ltas_db.is_finite()
+            && cu.dyn_env_db.is_finite();
+        if prev.same_basis
+            && !prev_fails_ltas
+            && prev_converged
+            && cur_finite
+            && ti >= 1
+            && dim_t > prev.wl.len()
+            && prev.wl.len() == prev.wr.len()
+        {
+            let min_phase_drop_db = if pu.phase_lock_db <= INHERIT_DEEP_FLOOR_PHASE_LOCK_DB {
+                INHERIT_DEEP_MIN_PHASE_DROP_DB
+            } else {
+                (((dim_t - prev.wl.len()) as f64) * 0.004).clamp(0.09, 0.36)
+            };
+            let phase_improves = cu.phase_lock_db < pu.phase_lock_db - min_phase_drop_db;
+            let ltas_improves = cu.tone_ltas_db < pu.tone_ltas_db - 0.01
+                && cu.phase_lock_db <= pu.phase_lock_db + 0.5
+                && cu.dyn_env_db <= pu.dyn_env_db + 0.05;
+            let dyn_improves = cu.dyn_env_db < pu.dyn_env_db - 0.01
+                && cu.phase_lock_db <= pu.phase_lock_db + 0.5
+                && cu.tone_ltas_db <= pu.tone_ltas_db + 0.02;
+            if !(phase_improves || ltas_improves || dyn_improves) {
+                let mut wl = vec![0.0_f64; dim_t];
+                let mut wr = vec![0.0_f64; dim_t];
+                wl[..prev.wl.len()].copy_from_slice(prev.wl);
+                wr[..prev.wr.len()].copy_from_slice(prev.wr);
+                return TierInheritanceDecision {
+                    inherited: true,
+                    wl,
+                    wr,
+                    mse: prev.mse,
+                    ltas_db: prev.ltas_db,
+                    uatt: Some(pu.clone()),
+                };
+            }
+        }
+        return TierInheritanceDecision {
+            inherited: false,
+            wl: cur.wl,
+            wr: cur.wr,
+            mse: cur.mse,
+            ltas_db: cur.ltas_db,
+            uatt: cur.uatt,
+        };
+    }
+
+    let prev_fails_ltas = prev.ltas_db.is_finite()
+        && cur.ltas_db.is_finite()
+        && prev.ltas_db > ltas_budget
+        && cur.ltas_db < prev.ltas_db - 0.01
+        && cur.mse <= prev.mse * 1.25;
     if prev.same_basis
+        && !prev_fails_ltas
         && ti >= 1
         && dim_t > prev.wl.len()
         && prev.wl.len() == prev.wr.len()
@@ -79,6 +164,8 @@ pub(super) fn maybe_inherit_prev_tier_weights(
                     wl,
                     wr,
                     mse: prev.mse,
+                    ltas_db: prev.ltas_db,
+                    uatt: prev.uatt.cloned(),
                 };
             }
         }
@@ -88,6 +175,8 @@ pub(super) fn maybe_inherit_prev_tier_weights(
         wl: cur.wl,
         wr: cur.wr,
         mse: cur.mse,
+        ltas_db: cur.ltas_db,
+        uatt: cur.uatt,
     }
 }
 
@@ -146,7 +235,7 @@ pub(super) fn sync_inherited_prefix_fp16(
     }
 }
 
-pub(super) type PrevTierSol = (Vec<f64>, Vec<f64>, f64);
+pub(super) type PrevTierSol = (Vec<f64>, Vec<f64>, f64, f64, Option<UattFastCertMetrics>);
 
 #[derive(Debug)]
 pub(super) struct TierCommitState<'a> {
@@ -155,7 +244,7 @@ pub(super) struct TierCommitState<'a> {
     pub tier_hf_mse: &'a mut [f64; 2],
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct TierCommitCtx<'a> {
     pub ti: usize,
     pub dim_t: usize,
@@ -163,6 +252,8 @@ pub(super) struct TierCommitCtx<'a> {
     pub pc_gain: [f64; 2],
     pub emit_prefix_overrides: bool,
     pub same_basis: bool,
+    pub cur_ltas_db: f64,
+    pub cur_uatt: Option<UattFastCertMetrics>,
     pub fl_ref: &'a [f32],
     pub tl_ref: &'a [f32],
     pub fr_ref: &'a [f32],
@@ -197,8 +288,8 @@ pub(super) fn commit_tier_with_inheritance(
                 .sum::<f64>())
         / (ctx.tl_ref.len().max(1) as f64);
 
-    let (wl_final, wr_final, tier_mse_val, inherited) =
-        if let Some((ref pwl, ref pwr, pmse)) = *prev_sol {
+    let (wl_final, wr_final, tier_mse_val, tier_ltas_val, tier_uatt_val, inherited) =
+        if let Some((ref pwl, ref pwr, pmse, pltas, ref puatt)) = *prev_sol {
             let dec = maybe_inherit_prev_tier_weights(
                 ctx.ti,
                 ctx.dim_t,
@@ -207,17 +298,35 @@ pub(super) fn commit_tier_with_inheritance(
                     wl: wl_refined,
                     wr: wr_refined,
                     mse: cur_mse,
+                    ltas_db: ctx.cur_ltas_db,
+                    uatt: ctx.cur_uatt,
                 },
                 TierGatePrev {
                     wl: pwl,
                     wr: pwr,
                     mse: pmse,
+                    ltas_db: pltas,
+                    uatt: puatt.as_ref(),
                     same_basis: ctx.same_basis,
                 },
             );
-            (dec.wl, dec.wr, dec.mse, dec.inherited)
+            (
+                dec.wl,
+                dec.wr,
+                dec.mse,
+                dec.ltas_db,
+                dec.uatt,
+                dec.inherited,
+            )
         } else {
-            (wl_refined, wr_refined, cur_mse, false)
+            (
+                wl_refined,
+                wr_refined,
+                cur_mse,
+                ctx.cur_ltas_db,
+                ctx.cur_uatt,
+                false,
+            )
         };
 
     *tier_mse = tier_mse_val;
@@ -255,19 +364,37 @@ pub(super) fn commit_tier_with_inheritance(
         model.fir_r = pfx.fir_r;
     }
     model.tier_overrides[ctx.ti] = Some(Box::new(pfx));
-    *prev_sol = Some((wl_final, wr_final, tier_mse_val));
+    *prev_sol = Some((
+        wl_final,
+        wr_final,
+        tier_mse_val,
+        tier_ltas_val,
+        tier_uatt_val,
+    ));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn fast_cert(phase_lock_db: f64, tone_ltas_db: f64, dyn_env_db: f64) -> UattFastCertMetrics {
+        UattFastCertMetrics {
+            tone_ltas_db,
+            dyn_env_db,
+            phase_lock_db,
+            macro_phase_lock_db: [phase_lock_db; 3],
+            model_erb_power: [0.0; 36],
+            target_erb_power: [0.0; 36],
+        }
+    }
+
     #[test]
     fn test_tier_gate_inheritance_conditions_and_fp16_sync() {
         let prev_w = vec![1.0_f64; 100];
         let cur_w = vec![0.5_f64; 156];
 
-        // Regime [1e-5, 1e-4): requires min_rel_drop = clamp(0.001 * 56, 0.02, 0.08) = 5.6%.
+        // Regime [-50, -40] dB: delta_dim=56 requires min_phase_drop_db = clamp(0.004 * 56, 0.09, 0.36) = 0.224 dB.
+        let pu_mid = fast_cert(-43.0, 0.05, 0.05);
         let dec = maybe_inherit_prev_tier_weights(
             3,
             156,
@@ -275,12 +402,16 @@ mod tests {
             TierGateCurrent {
                 wl: cur_w.clone(),
                 wr: cur_w.clone(),
-                mse: 4.875e-5, // 2.5% drop < 5.6% min_rel_drop
+                mse: 4.875e-5,
+                ltas_db: 0.05,
+                uatt: Some(fast_cert(-43.11, 0.05, 0.05)), // 0.11 dB drop < 0.224 dB
             },
             TierGatePrev {
                 wl: &prev_w,
                 wr: &prev_w,
                 mse: 5.0e-5,
+                ltas_db: 0.05,
+                uatt: Some(&pu_mid),
                 same_basis: true,
             },
         );
@@ -290,7 +421,8 @@ mod tests {
         assert!(dec.wl[100..].iter().all(|&v| v == 0.0));
         assert_eq!(dec.mse, 5.0e-5);
 
-        // Regime < 1e-5 (deep floor < -50 dB): 29% drop inherits, 55% drop adopts new basis.
+        // Deep regime <= -50 dB: 1.5 dB drop < 3.01 dB inherits; 3.5 dB drop >= 3.01 dB adopts.
+        let pu_deep = fast_cert(-60.0, 0.05, 0.05);
         let dec_deep_inherit = maybe_inherit_prev_tier_weights(
             2,
             156,
@@ -298,12 +430,16 @@ mod tests {
             TierGateCurrent {
                 wl: cur_w.clone(),
                 wr: cur_w.clone(),
-                mse: 7.1e-7, // 29% drop < 50%
+                mse: 7.1e-7,
+                ltas_db: 0.05,
+                uatt: Some(fast_cert(-61.5, 0.05, 0.05)),
             },
             TierGatePrev {
                 wl: &prev_w,
                 wr: &prev_w,
                 mse: 1.0e-6,
+                ltas_db: 0.05,
+                uatt: Some(&pu_deep),
                 same_basis: true,
             },
         );
@@ -317,23 +453,69 @@ mod tests {
             TierGateCurrent {
                 wl: cur_w.clone(),
                 wr: cur_w.clone(),
-                mse: 4.5e-7, // 55% drop >= 50%
+                mse: 4.5e-7,
+                ltas_db: 0.05,
+                uatt: Some(fast_cert(-63.5, 0.05, 0.05)),
             },
             TierGatePrev {
                 wl: &prev_w,
                 wr: &prev_w,
                 mse: 1.0e-6,
+                ltas_db: 0.05,
+                uatt: Some(&pu_deep),
                 same_basis: true,
             },
         );
         assert!(!dec_deep_keep.inherited);
         assert_eq!(dec_deep_keep.mse, 4.5e-7);
 
-        // Does not trigger when prev_nesr >= 1e-4, improvement >= min_rel_drop in [1e-5, 1e-4), or !same_basis.
-        for (cur_mse, prev_mse, same_basis) in [
-            (9.75e-4, 1.0e-3, true),
-            (4.2e-5, 5.0e-5, true), // 16% drop in [1e-5, 1e-4)
-            (4.875e-5, 5.0e-5, false),
+        // When prev violates tier LTAS budget (0.14 dB > 0.08 dB) and cur strictly improves LTAS
+        // (0.04 dB) without degrading phase_lock/dyn_env, block inheritance.
+        let pu_bad_ltas = fast_cert(-60.0, 0.14, 0.05);
+        let dec_ltas_block = maybe_inherit_prev_tier_weights(
+            3,
+            156,
+            1.0,
+            TierGateCurrent {
+                wl: cur_w.clone(),
+                wr: cur_w.clone(),
+                mse: 1.08e-6,
+                ltas_db: 0.04,
+                uatt: Some(fast_cert(-59.7, 0.04, 0.05)),
+            },
+            TierGatePrev {
+                wl: &prev_w,
+                wr: &prev_w,
+                mse: 1.0e-6,
+                ltas_db: 0.14,
+                uatt: Some(&pu_bad_ltas),
+                same_basis: true,
+            },
+        );
+        assert!(!dec_ltas_block.inherited);
+
+        // Does not inherit when prev unconverged (> -40 dB), phase drops >= margin, dyn_env improves, or !same_basis.
+        for (cu, pu, same_basis) in [
+            (
+                fast_cert(-30.1, 0.05, 0.05),
+                fast_cert(-30.0, 0.05, 0.05),
+                true,
+            ),
+            (
+                fast_cert(-43.7, 0.05, 0.05),
+                fast_cert(-43.0, 0.05, 0.05),
+                true,
+            ),
+            (
+                fast_cert(-43.0, 0.05, 0.02),
+                fast_cert(-43.0, 0.05, 0.12),
+                true,
+            ),
+            (
+                fast_cert(-43.1, 0.05, 0.05),
+                fast_cert(-43.0, 0.05, 0.05),
+                false,
+            ),
         ] {
             let dec_no = maybe_inherit_prev_tier_weights(
                 3,
@@ -342,17 +524,21 @@ mod tests {
                 TierGateCurrent {
                     wl: cur_w.clone(),
                     wr: cur_w.clone(),
-                    mse: cur_mse,
+                    mse: 4.5e-5,
+                    ltas_db: cu.tone_ltas_db,
+                    uatt: Some(cu),
                 },
                 TierGatePrev {
                     wl: &prev_w,
                     wr: &prev_w,
-                    mse: prev_mse,
+                    mse: 5.0e-5,
+                    ltas_db: pu.tone_ltas_db,
+                    uatt: Some(&pu),
                     same_basis,
                 },
             );
             assert!(!dec_no.inherited);
-            assert_eq!(dec_no.mse, cur_mse);
+            assert_eq!(dec_no.mse, 4.5e-5);
         }
 
         // Verify fp16 synchronization aligns dual-band boundaries for ti==2 (16..48, 4..12) and ti==3 (32..96, 8..24).

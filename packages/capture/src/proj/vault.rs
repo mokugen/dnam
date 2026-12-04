@@ -385,6 +385,22 @@ pub(super) fn rebuild_vault_container_with_progress(
                     active_frames,
                 );
 
+            let (contrastive_stems, star_regime_offsets) = if stage_a_rep.preserved_backbone {
+                (Vec::new(), None)
+            } else {
+                (
+                    crate::solver::stage_b_backbone::contrastive_stems::collect_contrastive_offcenter_stems(
+                        &state.manifest,
+                        &state.stmc_by_id,
+                        active_frames,
+                    ),
+                    crate::solver::stage_b_backbone::contrastive_stems::extract_star_regime_offsets(
+                        &state.manifest,
+                        active_frames,
+                    ),
+                )
+            };
+
             // Stage B: Joint 4-Tier SONA Backbone, Pass-5 Certification & 256-D uplo='U' STAT Contraction
             let stage_b = solve_stage_b_backbone_with_pass1(
                 &state.manifest,
@@ -403,6 +419,8 @@ pub(super) fn rebuild_vault_container_with_progress(
                         finalize_pass5: true,
                     },
                     precomputed_pass1: pass1_res,
+                    contrastive_stems,
+                    star_regime_offsets,
                 },
                 &progress.subrange(120, 760),
             )?;

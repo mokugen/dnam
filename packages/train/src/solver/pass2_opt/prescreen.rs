@@ -137,7 +137,7 @@ fn set_octave_quad(quad: &mut CoreQuadF64, sr_hz: f64, spec: &OctaveQuadSpec) {
 /// device-agnostic multi-scale `TPT-SVF` + Selective-Duhem `ParaLRU` + sag/ADAA basis so all
 /// `40` lanes across `[Lite..Ultra]` offer diverse spectral, dynamic, and nonlinear bases
 /// (`REQ-1.9`, `ref[dsp.op-n.core.matryoshka-blocks]`).
-fn init_universal_multiscale_core_quads(model: &mut SonaModelF64, sr_hz: f64) {
+pub(super) fn init_universal_multiscale_core_quads(model: &mut SonaModelF64, sr_hz: f64) {
     let bp_split = [
         [1.0, 0.0, 0.0, 0.0],
         [0.0, 1.0, 1.0, 0.0],
@@ -356,6 +356,22 @@ pub(super) fn unpack_prescreen_seed(
     init_universal_multiscale_core_quads(model, sample_rate_hz);
 }
 
+pub(super) fn build_clean_broadband_polyadaa_candidate(
+    base_model: &SonaModelF64,
+    _sample_rate_hz: f64,
+) -> SonaModelF64 {
+    let mut cand = base_model.clone();
+    cand.w_ro = [[0.0; 12]; 40];
+    cand.tiles.fill(Default::default());
+    cand.core_quads.fill(CoreQuadF64::default());
+    let q0 = &mut cand.core_quads[0];
+    q0.tone_dir = [1.0; 4];
+    q0.adaa_drive = [0.25, 0.50, 1.0, 2.0];
+    cand.w_ro[0][6] = 0.15;
+    cand.w_ro[0][7] = 0.15;
+    cand
+}
+
 fn seed_feature_vec(seed_table: &[f32], s_idx: usize) -> [f64; 4] {
     let s =
         &seed_table[s_idx * PRESCREEN_SEED_PARAM_STRIDE..(s_idx + 1) * PRESCREEN_SEED_PARAM_STRIDE];
@@ -441,7 +457,19 @@ pub(super) fn pick_representative_window_start(
 /// Evaluates `config.num_prescreen_seeds` Sobol seeds via `runner.prescreen_population`, retains up
 /// to `top_k` diverse basins (alongside any Pass-1 modal baseline), scores each with fast prefix
 /// VarPro projection under `homotopy_at(0.0)`, and returns candidates sorted best-first.
+#[cfg(test)]
 pub(super) fn prescreen_top_k_diverse(
+    runner: &TrainRunner,
+    base_model: &SonaModelF64,
+    pairs: StereoTrainingPairs<'_>,
+    config: Pass2OptConfig,
+    top_k: usize,
+    noise_pair: Option<(&[f64], &[f64])>,
+) -> Result<Vec<PrescreenCandidate>, TrainError> {
+    prescreen_top_k_diverse_with_options(runner, base_model, pairs, config, top_k, noise_pair)
+}
+
+pub(super) fn prescreen_top_k_diverse_with_options(
     runner: &TrainRunner,
     base_model: &SonaModelF64,
     pairs: StereoTrainingPairs<'_>,
@@ -623,6 +651,12 @@ pub(super) fn prescreen_top_k_diverse(
         });
     }
 
+    let best_sobol = if has_pass1_modal {
+        out.iter().min_by(|a, b| a.loss.total_cmp(&b.loss)).cloned()
+    } else {
+        None
+    };
+
     if has_pass1_modal {
         let seeded_base = seed_pass1_inert_defaults(
             base_model,
@@ -671,7 +705,27 @@ pub(super) fn prescreen_top_k_diverse(
     }
 
     out.sort_by(|a, b| a.loss.total_cmp(&b.loss));
-    out.truncate(k_keep);
+    if has_pass1_modal && k_keep == 1 {
+        if let Some(sobol) = best_sobol {
+            let top_is_sobol = out.first().is_some_and(|top| {
+                top.seed_index == sobol.seed_index
+                    && top
+                        .model
+                        .w_ro
+                        .iter()
+                        .zip(&sobol.model.w_ro)
+                        .all(|(a, b)| a == b)
+            });
+            out.truncate(1);
+            if !top_is_sobol {
+                out.push(sobol);
+            }
+        } else {
+            out.truncate(k_keep);
+        }
+    } else {
+        out.truncate(k_keep);
+    }
     Ok(out)
 }
 

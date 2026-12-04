@@ -271,17 +271,22 @@ pub(super) fn pack_transport_quad_wire_with_floors(
     if !is_neutral_v4_ext {
         for i in 0..4 {
             w.lfo_rate_ratio_fp16[i] = fp16_clamped(t.lfo_rate_ratio[i], 0.0, 16.0, 1.0);
-            w.m_tap_fp16[i] = fp16_clamped(t.m_tap[i], -8.0, 8.0, 1.0);
+            w.m_tap_fp16[i] = fp16_clamped(t.m_tap[i], 0.0, 1.0, 1.0);
         }
         for i in 0..6 {
-            w.m_series_fp16[i] = fp16_clamped(t.m_series[i], -4.0, 4.0, 0.0);
+            w.m_series_fp16[i] = fp16_clamped(t.m_series[i], -2.0, 2.0, 0.0);
         }
-        w.m_fb_alpha_fp16 = fp16_clamped(t.m_fb_alpha, -1.0, 1.0, 1.0);
-        w.m_fb_beta_fp16 = fp16_clamped(t.m_fb_beta, -1.0, 1.0, 0.0);
-        w.am_depth_fp16 = fp16_clamped(t.am_depth, -4.0, 4.0, 0.0);
-        w.eta_even_fp16 = fp16_clamped(t.eta_even, -1.0, 1.0, 0.0);
-        w.alpha_sum_fb_fp16 = fp16_clamped(t.alpha_sum_fb, -4.0, 4.0, 0.0);
-        w.freeze_ortho_mix_fp16 = fp16_clamped(t.freeze_ortho_mix, -1.0, 1.0, 0.0);
+        w.m_fb_alpha_fp16 = fp16_clamped(t.m_fb_alpha, 0.0, 1.0, 1.0);
+        w.m_fb_beta_fp16 = fp16_clamped(
+            t.m_fb_beta,
+            -core::f32::consts::PI,
+            core::f32::consts::PI,
+            0.0,
+        );
+        w.am_depth_fp16 = fp16_clamped(t.am_depth, -1.0, 1.0, 0.0);
+        w.eta_even_fp16 = fp16_clamped(t.eta_even, -0.5, 0.5, 0.0);
+        w.alpha_sum_fb_fp16 = fp16_clamped(t.alpha_sum_fb, -0.5, 0.5, 0.0);
+        w.freeze_ortho_mix_fp16 = fp16_clamped(t.freeze_ortho_mix, 0.0, 1.0, 0.0);
         w.lfo_lane_src_packed = U16::new(t.lfo_lane_src_packed);
     }
     w

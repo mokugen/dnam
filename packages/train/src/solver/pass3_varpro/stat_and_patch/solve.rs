@@ -12,6 +12,7 @@ use crate::linalg::cholesky::{
 use crate::wide_gram::uplo_u_index;
 
 use super::super::super::model::{SonaModelF64, TierReadoutPrefixF64};
+use super::super::spectral_refine::{TIER_LTAS_TILT_BUDGET_DB, eval_total_pred_welch33_tilt_db};
 
 #[inline]
 fn snap_ro_fp16(v: f64) -> f64 {
@@ -305,6 +306,62 @@ pub(super) fn compute_col_rhs_f64(
                 .sum::<f64>()
         })
         .collect()
+}
+
+pub(super) struct LtasStemSnapshot {
+    pub feats_l: Vec<f32>,
+    pub feats_r: Vec<f32>,
+    pub tgts_l: Vec<f32>,
+    pub tgts_r: Vec<f32>,
+    pub raw_l64: Vec<f64>,
+    pub raw_r64: Vec<f64>,
+    pub num_frames: usize,
+    pub sr_hz: f64,
+}
+
+pub(super) fn nested_prefixes_ltas_monotone(
+    snap: &LtasStemSnapshot,
+    dims: &[usize; 4],
+    wl_snap: &[f64],
+    wr_snap: &[f64],
+) -> bool {
+    let (Ok(wl_c), Ok(wr_c)) = (
+        crate::losses::Welch33TargetCache::new(&snap.raw_l64, 0, snap.sr_hz),
+        crate::losses::Welch33TargetCache::new(&snap.raw_r64, 0, snap.sr_hz),
+    ) else {
+        return true;
+    };
+    let raw_l32: Vec<f32> = snap.raw_l64.iter().map(|&v| v as f32).collect();
+    let raw_r32: Vec<f32> = snap.raw_r64.iter().map(|&v| v as f32).collect();
+    let mut ltas_l = [0.0_f64; 4];
+    let mut ltas_r = [0.0_f64; 4];
+    for (ti, &dt) in dims.iter().enumerate() {
+        if snap.tgts_l.len() == snap.num_frames && snap.tgts_r.len() == snap.num_frames {
+            ltas_l[ti] = eval_total_pred_welch33_tilt_db(
+                &wl_c,
+                &raw_l32,
+                &snap.tgts_l,
+                &snap.feats_l,
+                &wl_snap[..dt],
+                false,
+            )
+            .0;
+            ltas_r[ti] = eval_total_pred_welch33_tilt_db(
+                &wr_c,
+                &raw_r32,
+                &snap.tgts_r,
+                &snap.feats_r,
+                &wr_snap[..dt],
+                false,
+            )
+            .0;
+        }
+    }
+    (1..4).all(|t| {
+        let bud = TIER_LTAS_TILT_BUDGET_DB[t];
+        ltas_l[t] <= (1.5 * ltas_l[t - 1]).max(bud) + 1.0e-6
+            && ltas_r[t] <= (1.5 * ltas_r[t - 1]).max(bud) + 1.0e-6
+    })
 }
 
 #[cfg(test)]

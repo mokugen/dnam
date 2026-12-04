@@ -411,17 +411,18 @@ pub fn certify_tier_audio_with_cache(
     let besr_db = fast.phase_lock_db;
     let band_besr_db = fast.macro_phase_lock_db;
     let dyn_env_db = fast.dyn_env_db;
+    let ltas_max_db = ltas_rep.max_adj_deviation_db.max(fast.tone_ltas_db);
     let meets_floor = besr_db <= thresh.phase_lock_db
         && dyn_env_db <= thresh.dyn_env_db
         && !ltas_rep.excluded_band_guard_failed
-        && ltas_rep.max_adj_deviation_db <= thresh.ltas_max_db;
+        && ltas_max_db <= thresh.ltas_max_db;
 
     Ok(TierCertificationReport {
         tier,
         besr_db,
         band_besr_db,
         dyn_env_db,
-        ltas_max_db: ltas_rep.max_adj_deviation_db,
+        ltas_max_db,
         excluded_bands: ltas_rep.excluded_bands,
         excluded_band_residuals: ltas_rep.residual_band_power,
         meets_floor,

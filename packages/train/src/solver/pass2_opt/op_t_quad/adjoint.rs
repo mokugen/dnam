@@ -6,7 +6,9 @@
 
 use core::f64::consts::TAU;
 
-use super::forward::OpTQuadStepState;
+mod read_pullback;
+
+use super::forward::{OpTQuadStepState, OpTResolvedParams};
 use super::{
     OpTQuadAdjointGrads, apply_so4_even_transpose_f64, apply_so4_odd_transpose_f64,
     so4_theta_grad_f64,
@@ -20,6 +22,7 @@ pub(crate) struct OpTQuadReverseState {
     pub adj_ydc_next: [f64; 4],
     pub adj_vd_next_dc: [f64; 4],
     pub adj_vd_next_dp: [f64; 4],
+    pub adj_eta_lpf_next: [f64; 4],
     pub adj_out_wet_next: [f64; 2],
     pub adj_raw_wet_next: [f64; 2],
     pub d_theta_scat: f64,
@@ -38,6 +41,7 @@ impl OpTQuadReverseState {
             adj_ydc_next: [0.0; 4],
             adj_vd_next_dc: [0.0; 4],
             adj_vd_next_dp: [0.0; 4],
+            adj_eta_lpf_next: [0.0; 4],
             adj_out_wet_next: [0.0; 2],
             adj_raw_wet_next: [0.0; 2],
             d_theta_scat: 0.0,
@@ -49,17 +53,36 @@ impl OpTQuadReverseState {
         }
     }
 
-    /// Backprops frame `t` End-of-Frame wet output + loop writeback, returning
-    /// `(d_v_read_end, d_r_win_freeze, d_x_l, d_x_r)`.
-    pub(crate) fn reverse_end_of_frame_write(
+    #[inline]
+    fn accum_lfo_freq_grad(&mut self, p: &OpTResolvedParams, k: usize, d_f_lane: f64) {
+        let src_k = p.lfo_lane_src[k];
+        if (1..=4).contains(&src_k) {
+            let j = usize::from(src_k - 1);
+            if p.cb_lfo_hz_open[j] {
+                self.grads.d_cb_lfo_hz[j] += d_f_lane * p.lfo_rate_ratio[k];
+            }
+            if p.lfo_rate_ratio_open[k] {
+                self.grads.d_lfo_rate_ratio[k] += d_f_lane * p.cb_lfo_hz[j];
+            }
+        } else {
+            if p.lfo_rate_open {
+                self.grads.d_lfo_rate_hz += d_f_lane * p.lfo_rate_ratio[k];
+            }
+            if p.lfo_rate_ratio_open[k] {
+                self.grads.d_lfo_rate_ratio[k] += d_f_lane * p.lfo_rate_hz;
+            }
+        }
+    }
+
+    /// Backprops frame `t` `Pass A` wet output sensitivity `(d_out_l, d_out_r)` into `d_v_read`,
+    /// wet taps, `m_tap`, `am_depth`, `fb_psi`, and bound LFO parameters.
+    pub(crate) fn reverse_wet_output(
         &mut self,
         fwd: &OpTQuadStepState,
         t: usize,
-        x_l: f64,
-        x_r: f64,
         d_out_l: f64,
         d_out_r: f64,
-    ) -> ([f64; 4], [f64; 4], f64, f64) {
+    ) -> [f64; 4] {
         let p = &fwd.p;
         let tr = &fwd.frames[t];
         let top = &tr.top;
@@ -79,26 +102,90 @@ impl OpTQuadReverseState {
                 + d_wr_raw * (p.cos_psi * tr.wl_sum - p.sin_psi * tr.wr_sum);
         }
 
-        let mut d_vr_end = [0.0_f64; 4];
+        let tf = t as f64;
+        let mut d_vr_wet = [0.0_f64; 4];
+        for k in 0..4 {
+            let am_l = 1.0 + p.am_depth * top.c_lfo[k];
+            let am_r = 1.0 + p.am_depth * top.s_lfo[k];
+            if p.wet_tap_l_open[k] {
+                self.grads.d_wet_tap_l[k] += d_wl_sum * (p.m_tap[k] * am_l * top.v_read[k]);
+            }
+            if p.wet_tap_r_open[k] {
+                self.grads.d_wet_tap_r[k] += d_wr_sum * (p.m_tap[k] * am_r * top.v_read[k]);
+            }
+            if p.m_tap_open[k] {
+                self.grads.d_m_tap[k] += d_wl_sum * (p.wet_tap_l[k] * am_l * top.v_read[k])
+                    + d_wr_sum * (p.wet_tap_r[k] * am_r * top.v_read[k]);
+            }
+            if p.am_depth_open {
+                self.grads.d_am_depth += d_wl_sum
+                    * (p.m_tap[k] * p.wet_tap_l[k] * top.c_lfo[k] * top.v_read[k])
+                    + d_wr_sum * (p.m_tap[k] * p.wet_tap_r[k] * top.s_lfo[k] * top.v_read[k]);
+            }
+            d_vr_wet[k] += d_wl_sum * (p.m_tap[k] * p.wet_tap_l[k] * am_l)
+                + d_wr_sum * (p.m_tap[k] * p.wet_tap_r[k] * am_r);
+
+            if p.am_depth != 0.0 {
+                let d_c_lfo = d_wl_sum * p.m_tap[k] * p.wet_tap_l[k] * p.am_depth * top.v_read[k];
+                let d_s_lfo = d_wr_sum * p.m_tap[k] * p.wet_tap_r[k] * p.am_depth * top.v_read[k];
+                if d_c_lfo != 0.0 || d_s_lfo != 0.0 {
+                    let src_k = p.lfo_lane_src[k];
+                    let (s_raw, c_raw) = (top.s_lfo_raw[k], top.c_lfo_raw[k]);
+                    let beta = if (1..=4).contains(&src_k) {
+                        let j = usize::from(src_k - 1);
+                        if p.cb_lfo_skew_open[j] {
+                            self.grads.d_cb_lfo_skew[j] += d_c_lfo * (2.0 * c_raw * c_raw - 1.0)
+                                + d_s_lfo * (2.0 * c_raw * s_raw);
+                        }
+                        p.cb_lfo_skew[j]
+                    } else {
+                        0.0
+                    };
+                    if p.lfo_lane_hz_open[k] && !p.lfo_lane_static[k] {
+                        let dc_dtheta = -s_raw - 4.0 * beta * c_raw * s_raw;
+                        let ds_dtheta = c_raw + 2.0 * beta * (c_raw * c_raw - s_raw * s_raw);
+                        let d_f_lane = (d_c_lfo * dc_dtheta + d_s_lfo * ds_dtheta)
+                            * TAU
+                            * ((tf + p.cb_phase_lead_frames[k]) / p.sr);
+                        self.accum_lfo_freq_grad(p, k, d_f_lane);
+                    }
+                }
+            }
+        }
+        d_vr_wet
+    }
+
+    /// Backprops frame `t` `Pass B` End-of-Frame loop writeback, returning
+    /// `(d_v_read_fb, d_r_win_freeze, d_x_l, d_x_r, d_s_sum_l, d_s_sum_r)`.
+    pub(crate) fn reverse_end_of_frame_feedback(
+        &mut self,
+        fwd: &OpTQuadStepState,
+        t: usize,
+        x_l: f64,
+        x_r: f64,
+    ) -> ([f64; 4], [f64; 4], f64, f64, f64, f64) {
+        let p = &fwd.p;
+        let tr = &fwd.frames[t];
+        let top = &tr.top;
+
+        let mut d_vr_fb = [0.0_f64; 4];
         let mut d_rwin_freeze = [0.0_f64; 4];
         let mut adj_vfb = [0.0_f64; 4];
         let xq = [x_l, x_r, x_l, x_r];
         let one_m_dp = 1.0 - p.damp_eff;
+        let half_r_win = 0.5 * (top.r_win[0] + top.r_win[1] + top.r_win[2] + top.r_win[3]);
+        let aw_sum: f64 = self.adj_w[t].iter().sum();
 
         for k in 0..4 {
-            if p.wet_tap_l_open[k] {
-                self.grads.d_wet_tap_l[k] += d_wl_sum * top.v_read[k];
-            }
-            if p.wet_tap_r_open[k] {
-                self.grads.d_wet_tap_r[k] += d_wr_sum * top.v_read[k];
-            }
-            d_vr_end[k] += d_wl_sum * p.wet_tap_l[k] + d_wr_sum * p.wet_tap_r[k];
-
             let aw = self.adj_w[t][k];
+            let r_hold = top.r_win[k] - p.freeze_ortho_mix * half_r_win;
             if p.mu_freeze_open {
-                self.grads.d_freeze_mix += aw * (top.r_win[k] - tr.y_dc[k]);
+                self.grads.d_freeze_mix += aw * (r_hold - tr.y_dc[k]);
             }
-            d_rwin_freeze[k] = p.mu_freeze * aw;
+            if p.freeze_ortho_mix_open {
+                self.grads.d_freeze_ortho_mix += -aw * p.mu_freeze * half_r_win;
+            }
+            d_rwin_freeze[k] = p.mu_freeze * (aw - 0.5 * p.freeze_ortho_mix * aw_sum);
 
             let adj_ydc = p.taper * aw + p.r_dc_eff * self.adj_ydc_next[k];
             self.adj_ydc_next[k] = adj_ydc;
@@ -128,14 +215,70 @@ impl OpTQuadReverseState {
         }
         let d_x_l = adj_vfb[0] * p.input_gains[0] + adj_vfb[2] * p.input_gains[2];
         let d_x_r = adj_vfb[1] * p.input_gains[1] + adj_vfb[3] * p.input_gains[3];
+        let d_s_sum_l = adj_vfb[0] + adj_vfb[2];
+        let d_s_sum_r = adj_vfb[1] + adj_vfb[3];
 
-        let half_adj = 0.5 * (adj_vfb[0] + adj_vfb[1] + adj_vfb[2] + adj_vfb[3]);
-        let a_rg = [
-            adj_vfb[0] - half_adj,
-            adj_vfb[1] - half_adj,
-            adj_vfb[2] - half_adj,
-            adj_vfb[3] - half_adj,
+        let mut a_vloop_eta = [0.0_f64; 4];
+        let one_m_eta = 1.0 - p.eta_lpf_pole;
+        for k in 0..4 {
+            let abs_v = tr.v_loop[k].abs();
+            if p.eta_even_open {
+                self.grads.d_eta_even += adj_vfb[k] * (abs_v - tr.eta_lpf_next[k]);
+            }
+            let adj_lpf = -p.eta_even * adj_vfb[k] + p.eta_lpf_pole * self.adj_eta_lpf_next[k];
+            self.adj_eta_lpf_next[k] = adj_lpf;
+            let adj_abs = p.eta_even * adj_vfb[k] + one_m_eta * adj_lpf;
+            let sgn = if tr.v_loop[k] > 0.0 {
+                1.0
+            } else if tr.v_loop[k] < 0.0 {
+                -1.0
+            } else {
+                0.0
+            };
+            a_vloop_eta[k] = adj_abs * sgn;
+        }
+
+        let r_giv = [
+            p.cos_psi * tr.v_loop[0] - p.sin_psi * tr.v_loop[1],
+            p.sin_psi * tr.v_loop[0] + p.cos_psi * tr.v_loop[1],
+            p.cos_psi * tr.v_loop[2] - p.sin_psi * tr.v_loop[3],
+            p.sin_psi * tr.v_loop[2] + p.cos_psi * tr.v_loop[3],
         ];
+        let half_rg = 0.5 * (r_giv[0] + r_giv[1] + r_giv[2] + r_giv[3]);
+        let a_rg = if p.m_fb_alpha >= 1.0 && !p.m_fb_alpha_open {
+            let half_adj = 0.5 * (adj_vfb[0] + adj_vfb[1] + adj_vfb[2] + adj_vfb[3]);
+            core::array::from_fn(|k| adj_vfb[k] - half_adj)
+        } else {
+            let h4: [f64; 4] = core::array::from_fn(|k| r_giv[k] - half_rg);
+            let rot = [
+                p.m_fb_cos_beta * r_giv[0] - p.m_fb_sin_beta * r_giv[1],
+                p.m_fb_sin_beta * r_giv[0] + p.m_fb_cos_beta * r_giv[1],
+                p.m_fb_cos_beta * r_giv[2] - p.m_fb_sin_beta * r_giv[3],
+                p.m_fb_sin_beta * r_giv[2] + p.m_fb_cos_beta * r_giv[3],
+            ];
+            if p.m_fb_alpha_open {
+                self.grads.d_m_fb_alpha +=
+                    (0..4).map(|k| adj_vfb[k] * (h4[k] - rot[k])).sum::<f64>();
+            }
+            let om_a = 1.0 - p.m_fb_alpha;
+            let a_h4: [f64; 4] = core::array::from_fn(|k| p.m_fb_alpha * adj_vfb[k]);
+            let a_rot: [f64; 4] = core::array::from_fn(|k| om_a * adj_vfb[k]);
+            if p.m_fb_beta_open {
+                self.grads.d_m_fb_beta += a_rot[0]
+                    * (-p.m_fb_sin_beta * r_giv[0] - p.m_fb_cos_beta * r_giv[1])
+                    + a_rot[1] * (p.m_fb_cos_beta * r_giv[0] - p.m_fb_sin_beta * r_giv[1])
+                    + a_rot[2] * (-p.m_fb_sin_beta * r_giv[2] - p.m_fb_cos_beta * r_giv[3])
+                    + a_rot[3] * (p.m_fb_cos_beta * r_giv[2] - p.m_fb_sin_beta * r_giv[3]);
+            }
+            let half_ah4 = 0.5 * (a_h4[0] + a_h4[1] + a_h4[2] + a_h4[3]);
+            [
+                (a_h4[0] - half_ah4) + (p.m_fb_cos_beta * a_rot[0] + p.m_fb_sin_beta * a_rot[1]),
+                (a_h4[1] - half_ah4) + (-p.m_fb_sin_beta * a_rot[0] + p.m_fb_cos_beta * a_rot[1]),
+                (a_h4[2] - half_ah4) + (p.m_fb_cos_beta * a_rot[2] + p.m_fb_sin_beta * a_rot[3]),
+                (a_h4[3] - half_ah4) + (-p.m_fb_sin_beta * a_rot[2] + p.m_fb_cos_beta * a_rot[3]),
+            ]
+        };
+
         if p.fb_psi_open {
             self.grads.d_fb_psi += a_rg[0] * (-p.sin_psi * tr.v_loop[0] - p.cos_psi * tr.v_loop[1])
                 + a_rg[1] * (p.cos_psi * tr.v_loop[0] - p.sin_psi * tr.v_loop[1])
@@ -143,10 +286,10 @@ impl OpTQuadReverseState {
                 + a_rg[3] * (p.cos_psi * tr.v_loop[2] - p.sin_psi * tr.v_loop[3]);
         }
         let a_vloop = [
-            p.cos_psi * a_rg[0] + p.sin_psi * a_rg[1],
-            -p.sin_psi * a_rg[0] + p.cos_psi * a_rg[1],
-            p.cos_psi * a_rg[2] + p.sin_psi * a_rg[3],
-            -p.sin_psi * a_rg[2] + p.cos_psi * a_rg[3],
+            p.cos_psi * a_rg[0] + p.sin_psi * a_rg[1] + a_vloop_eta[0],
+            -p.sin_psi * a_rg[0] + p.cos_psi * a_rg[1] + a_vloop_eta[1],
+            p.cos_psi * a_rg[2] + p.sin_psi * a_rg[3] + a_vloop_eta[2],
+            -p.sin_psi * a_rg[2] + p.cos_psi * a_rg[3] + a_vloop_eta[3],
         ];
 
         for k in 0..4 {
@@ -154,9 +297,29 @@ impl OpTQuadReverseState {
             if p.sigma_open {
                 self.grads.d_sigma_knee += a_vloop[k] * tr.d_loop_dsigma[k];
             }
-            d_vr_end[k] += a_vloop[k] * tr.d_loop_dv[k];
+            d_vr_fb[k] += a_vloop[k] * tr.d_loop_dv[k];
         }
-        (d_vr_end, d_rwin_freeze, d_x_l, d_x_r)
+        (d_vr_fb, d_rwin_freeze, d_x_l, d_x_r, d_s_sum_l, d_s_sum_r)
+    }
+
+    /// Backprops frame `t` End-of-Frame wet output + loop writeback, returning
+    /// `(d_v_read_end, d_r_win_freeze, d_x_l, d_x_r)`.
+    pub(crate) fn reverse_end_of_frame_write(
+        &mut self,
+        fwd: &OpTQuadStepState,
+        t: usize,
+        x_l: f64,
+        x_r: f64,
+        d_out_l: f64,
+        d_out_r: f64,
+    ) -> ([f64; 4], [f64; 4], f64, f64) {
+        let (mut d_vr, d_rwin_freeze, d_x_l, d_x_r, _, _) =
+            self.reverse_end_of_frame_feedback(fwd, t, x_l, x_r);
+        let d_vr_wet = self.reverse_wet_output(fwd, t, d_out_l, d_out_r);
+        for k in 0..4 {
+            d_vr[k] += d_vr_wet[k];
+        }
+        (d_vr, d_rwin_freeze, d_x_l, d_x_r)
     }
 
     /// Backprops Top-of-Frame reads `d_v_reads = [d_v_read_end, d_cb_v_read]` through `R_odd`,
@@ -228,182 +391,6 @@ impl OpTQuadReverseState {
                 self.pullback_r_win_lane(fwd, t, k, g_cb_rwin[k], true);
             }
         }
-    }
-
-    fn pullback_r_win_lane(
-        &mut self,
-        fwd: &OpTQuadStepState,
-        t: usize,
-        k: usize,
-        d_rwin: f64,
-        is_cb_dual: bool,
-    ) {
-        if d_rwin == 0.0 {
-            return;
-        }
-        let p = &fwd.p;
-        let top = &fwd.frames[t].top;
-        let (r_raw, d_half_v, d_tau_vread, tau_open, dk, mu) = if is_cb_dual {
-            (
-                top.cb_r_raw[k],
-                top.cb_d_half_v[k],
-                top.cb_d_tau_vread[k],
-                top.cb_tau_open[k],
-                top.cb_d_int[k],
-                top.cb_mu_frac[k],
-            )
-        } else {
-            (
-                top.r_raw[k],
-                top.d_half_v[k],
-                top.d_tau_vread[k],
-                top.tau_open[k],
-                top.d_int[k],
-                top.mu_frac[k],
-            )
-        };
-        let tf = t as f64;
-        let ramp_active = p.ramp_rate_hz.abs() > 1.0e-6;
-
-        let d_win_w = d_rwin * r_raw;
-        let d_h_win = d_win_w * top.mu_win[k];
-        if p.ramp_rate_open {
-            self.grads.d_ramp_rate_hz +=
-                d_h_win * top.dh_du_tri[k] * top.du_dphi_tri[k] * (tf / p.sr);
-        }
-        let d_mu_win = d_win_w * (top.h_win[k] - 1.0);
-        let cg = top.click_guard_raw[k].clamp(0.0, 1.0);
-        let wd_dominates = p.window_depth >= cg;
-        let cg_dominates = cg > p.window_depth;
-        if wd_dominates && p.window_depth_open {
-            self.grads.d_window_depth += d_mu_win;
-        } else if cg_dominates
-            && ramp_active
-            && top.click_guard_raw[k] > 0.0
-            && top.click_guard_raw[k] < 1.0
-        {
-            let sgn = if p.span_tap[k] >= 0.0 { 1.0 } else { -1.0 };
-            let d_span_tap_cg = d_mu_win * 4.0 * sgn;
-            if p.span_open[k] {
-                self.grads.d_ramp_spans_samples[k] += d_span_tap_cg * p.scale * p.taper;
-            }
-            if p.mu_freeze_open {
-                self.grads.d_freeze_mix += -d_span_tap_cg * p.span_hyd[k];
-            }
-        }
-
-        let d_rraw = d_rwin * top.win_w[k];
-        self.d_half_alpha += d_rraw * d_half_v;
-        if tau_open {
-            let d_tau = d_rraw * d_tau_vread;
-            if p.d_open[k] {
-                self.grads.d_delay_samples[k] += d_tau * p.scale;
-            }
-            if p.lfo_d_open[k] {
-                self.grads.d_lfo_depths[k] += d_tau * p.scale * p.taper * top.s_lfo[k];
-            }
-            let src_k = p.lfo_lane_src[k];
-            let (s_raw, c_raw) = (top.s_lfo_raw[k], top.c_lfo_raw[k]);
-            let beta = if (1..=4).contains(&src_k) {
-                let j = usize::from(src_k - 1);
-                if p.cb_lfo_skew_open[j] {
-                    self.grads.d_cb_lfo_skew[j] += d_tau * p.lfo_d_eff[k] * (2.0 * c_raw * s_raw);
-                }
-                p.cb_lfo_skew[j]
-            } else {
-                0.0
-            };
-            if p.lfo_lane_hz_open[k] && !p.lfo_lane_static[k] {
-                let ds_dtheta = c_raw + 2.0 * beta * (c_raw * c_raw - s_raw * s_raw);
-                let d_f_lane = d_tau
-                    * p.lfo_d_eff[k]
-                    * ds_dtheta
-                    * TAU
-                    * ((tf + p.cb_phase_lead_frames[k]) / p.sr);
-                if (1..=4).contains(&src_k) {
-                    let j = usize::from(src_k - 1);
-                    if p.cb_lfo_hz_open[j] {
-                        self.grads.d_cb_lfo_hz[j] += d_f_lane * p.lfo_rate_ratio[k];
-                    }
-                    if p.lfo_rate_ratio_open[k] {
-                        self.grads.d_lfo_rate_ratio[k] += d_f_lane * p.cb_lfo_hz[j];
-                    }
-                } else {
-                    if p.lfo_rate_open {
-                        self.grads.d_lfo_rate_hz += d_f_lane * p.lfo_rate_ratio[k];
-                    }
-                    if p.lfo_rate_ratio_open[k] {
-                        self.grads.d_lfo_rate_ratio[k] += d_f_lane * p.lfo_rate_hz;
-                    }
-                }
-            }
-            if p.span_open[k] {
-                self.grads.d_ramp_spans_samples[k] +=
-                    d_tau * p.scale * p.taper * (top.phi_ramp[k] - 0.5);
-            }
-            if p.ramp_rate_open {
-                self.grads.d_ramp_rate_hz += d_tau * p.span_tap[k] * (tf / p.sr);
-            }
-            if p.mu_freeze_open {
-                let lfo_un = p.lfo_d_eff[k] / p.taper.max(1.0e-12);
-                self.grads.d_freeze_mix +=
-                    -d_tau * (lfo_un * top.s_lfo[k] + p.span_hyd[k] * (top.phi_ramp[k] - 0.5));
-            }
-        }
-
-        let omt = 1.0 - mu;
-        let ac = p.half_alpha * mu * omt;
-        let w_taps = [
-            -ac * omt,
-            omt + ac * (2.0 * omt - mu),
-            mu + ac * (2.0 * mu - omt),
-            -ac * mu,
-        ];
-        if t + 1 >= dk && t + 1 - dk < self.adj_w.len() {
-            self.adj_w[t + 1 - dk][k] += d_rraw * w_taps[0];
-        }
-        if t >= dk {
-            self.adj_w[t - dk][k] += d_rraw * w_taps[1];
-        }
-        if t > dk {
-            self.adj_w[t - dk - 1][k] += d_rraw * w_taps[2];
-        }
-        if t >= dk + 2 {
-            self.adj_w[t - dk - 2][k] += d_rraw * w_taps[3];
-        }
-    }
-
-    pub(crate) fn finalize(mut self, fwd: &OpTQuadStepState) -> OpTQuadAdjointGrads {
-        let p = &fwd.p;
-        self.d_g_loop_eff += self.d_half_alpha * p.d_half_dg_eff;
-        if p.mu_freeze_open {
-            self.grads.d_freeze_mix += self.d_half_alpha * p.d_half_d_mu;
-        }
-        self.grads.d_g_loop += self.d_g_loop_eff * p.dg_loop_eff_dg_base;
-        let d_max_nu = self.d_g_loop_eff * p.d_g_loop_eff_d_max_nu;
-        if d_max_nu != 0.0 {
-            let ramp_frac = p.ramp_rate_hz / p.sr;
-            for k in 0..4 {
-                let w = p.max_nu_arg_ties[k];
-                if w > 0.0 {
-                    if p.span_open[k] {
-                        self.grads.d_ramp_spans_samples[k] += d_max_nu * w * p.scale * ramp_frac;
-                    }
-                    if p.ramp_rate_open {
-                        self.grads.d_ramp_rate_hz += d_max_nu * w * (p.span_hyd[k] / p.sr);
-                    }
-                }
-            }
-        }
-        if p.scat_open {
-            self.grads.d_scat_psi += self.d_theta_scat * p.taper;
-        }
-        if p.mu_freeze_open {
-            self.grads.d_freeze_mix += -self.d_theta_scat * p.scat_psi;
-        }
-        self.grads.d_r_dc += self.d_r_dc_eff * p.dr_dc_eff;
-        self.grads.d_damp_pole += self.d_damp_eff * p.ddamp_eff;
-        self.grads
     }
 }
 
@@ -635,5 +622,129 @@ mod tests {
             glong.d_delay_samples[0],
             (obj_l(&pl, &pr) - obj_l(&ml, &mr)) / (2.0 * eps_l),
         );
+    }
+
+    #[test]
+    fn test_op_t_v4_ext_fields_and_am_cb_lfo_central_fd_rel_err_1e6() {
+        let n = 220_usize;
+        let in_l: Vec<f64> = (0..n).map(|t| 0.42 * ((t as f64) * 0.13).sin()).collect();
+        let in_r: Vec<f64> = (0..n).map(|t| -0.37 * ((t as f64) * 0.19).cos()).collect();
+        let d_out_l: Vec<f64> = (0..n).map(|t| ((t as f64) * 0.29).cos()).collect();
+        let d_out_r: Vec<f64> = (0..n).map(|t| ((t as f64) * 0.17).sin()).collect();
+        let obj = |yl: &[f64], yr: &[f64]| -> f64 {
+            yl.iter().zip(&d_out_l).map(|(a, b)| a * b).sum::<f64>()
+                + yr.iter().zip(&d_out_r).map(|(a, b)| a * b).sum::<f64>()
+        };
+
+        let cb_ctx = OpTCbLfoContext {
+            lfo_base_hz: [2.5, 4.1, 0.0, 0.0],
+            lfo_skew: [0.35, -0.45, 0.0, 0.0],
+            ctrl_stride_frames: 16,
+        };
+        for &(sr, am_depth, eta_even) in
+            &[(48_000.0_f64, -0.65_f64, -0.32_f64), (96_000.0, 0.45, 0.28)]
+        {
+            let tq = TransportQuadF64 {
+                delay_samples: [8.4, 11.7, 15.2, 19.6],
+                ramp_spans_samples: [1.5, 2.2, 1.8, 2.5],
+                g_loop: -0.76,
+                r_dc: 0.985,
+                damp_pole: 0.30,
+                lfo_rate_hz: 3.8,
+                lfo_rate_ratio: [1.0, 1.0, 0.85, 1.25],
+                lfo_lane_src_packed: 0x0021,
+                ramp_rate_hz: 12.0,
+                lfo_depths: [0.0; 4], // Zero delay LFO -> tests pure quadrature AM LFO gradients!
+                input_gains: [0.55, -0.42, 0.38, -0.27],
+                wet_tap_l: [0.65, 0.22, -0.45, 0.18],
+                wet_tap_r: [0.14, -0.58, 0.26, 0.41],
+                allpass_g: [0.30, -0.22, 0.35, -0.28],
+                allpass_delays: [3, 5, 7, 11],
+                fb_psi: 0.34,
+                sigma_knee: 0.55,
+                freeze_mix: 0.35,
+                window_depth: 0.30,
+                scat_psi: 0.29,
+                m_tap: [0.85, 0.62, 0.91, 0.48],
+                m_fb_alpha: 0.58,
+                m_fb_beta: -1.65,
+                am_depth,
+                eta_even,
+                freeze_ortho_mix: 0.72,
+                ..Default::default()
+            };
+            let (_, _, g) = eval_op_t_quad_stereo_with_cb_lfo_and_adjoint(
+                &in_l,
+                &in_r,
+                &tq,
+                sr,
+                Some(OpTQuadAdjointSlices {
+                    d_out_l: &d_out_l,
+                    d_out_r: &d_out_r,
+                    grad_x_l: None,
+                    grad_x_r: None,
+                }),
+                &cb_ctx,
+            );
+            let eps = 1.0e-5_f64;
+            let check = |name: &str, ana: f64, edit: &dyn Fn(&mut TransportQuadF64, f64)| {
+                let (mut cp, mut cm) = (tq, tq);
+                edit(&mut cp, eps);
+                edit(&mut cm, -eps);
+                let (pl, pr, _) = eval_op_t_quad_stereo_with_cb_lfo_and_adjoint(
+                    &in_l, &in_r, &cp, sr, None, &cb_ctx,
+                );
+                let (ml, mr, _) = eval_op_t_quad_stereo_with_cb_lfo_and_adjoint(
+                    &in_l, &in_r, &cm, sr, None, &cb_ctx,
+                );
+                assert_rel_fd_1e6(
+                    &format!("sr={sr} {name}"),
+                    ana,
+                    (obj(&pl, &pr) - obj(&ml, &mr)) / (2.0 * eps),
+                );
+            };
+            for k in 0..4 {
+                check(&format!("m_tap[{k}]"), g.d_m_tap[k], &|c, d| {
+                    c.m_tap[k] += d
+                });
+            }
+            check("m_fb_alpha", g.d_m_fb_alpha, &|c, d| c.m_fb_alpha += d);
+            check("m_fb_beta", g.d_m_fb_beta, &|c, d| c.m_fb_beta += d);
+            check("am_depth", g.d_am_depth, &|c, d| c.am_depth += d);
+            check("eta_even", g.d_eta_even, &|c, d| c.eta_even += d);
+            check("freeze_ortho_mix", g.d_freeze_ortho_mix, &|c, d| {
+                c.freeze_ortho_mix += d
+            });
+            check("freeze_mix", g.d_freeze_mix, &|c, d| c.freeze_mix += d);
+            check("am lfo_rate_hz", g.d_lfo_rate_hz, &|c, d| {
+                c.lfo_rate_hz += d
+            });
+            for j in 0..2 {
+                let (mut cp, mut cm) = (cb_ctx, cb_ctx);
+                cp.lfo_base_hz[j] += eps;
+                cm.lfo_base_hz[j] -= eps;
+                let (pl, pr, _) =
+                    eval_op_t_quad_stereo_with_cb_lfo_and_adjoint(&in_l, &in_r, &tq, sr, None, &cp);
+                let (ml, mr, _) =
+                    eval_op_t_quad_stereo_with_cb_lfo_and_adjoint(&in_l, &in_r, &tq, sr, None, &cm);
+                assert_rel_fd_1e6(
+                    &format!("sr={sr} am cb_lfo_hz[{j}]"),
+                    g.d_cb_lfo_hz[j],
+                    (obj(&pl, &pr) - obj(&ml, &mr)) / (2.0 * eps),
+                );
+                let (mut sp, mut sm) = (cb_ctx, cb_ctx);
+                sp.lfo_skew[j] += eps;
+                sm.lfo_skew[j] -= eps;
+                let (pl, pr, _) =
+                    eval_op_t_quad_stereo_with_cb_lfo_and_adjoint(&in_l, &in_r, &tq, sr, None, &sp);
+                let (ml, mr, _) =
+                    eval_op_t_quad_stereo_with_cb_lfo_and_adjoint(&in_l, &in_r, &tq, sr, None, &sm);
+                assert_rel_fd_1e6(
+                    &format!("sr={sr} am cb_lfo_skew[{j}]"),
+                    g.d_cb_lfo_skew[j],
+                    (obj(&pl, &pr) - obj(&ml, &mr)) / (2.0 * eps),
+                );
+            }
+        }
     }
 }

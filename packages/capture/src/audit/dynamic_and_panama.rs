@@ -5,6 +5,7 @@
 
 mod contract;
 mod corners;
+mod gra_bibo;
 mod panama;
 
 use contract::{contract_all_control_excursions, contract_dynamic_violation_slots};
@@ -133,6 +134,7 @@ pub fn audit_dynamic_corners_and_zero_dc(
         let mut delta_32_max = [0.0_f64; 32];
 
         let mut all_violations = Vec::new();
+        let mut extra_bad_slots = Vec::new();
         let mut static_breach_mask = 0_u32;
         for tier in checked_tiers(view.retained_tier) {
             let delta_67 = compute_dynamic_excursion_bounds_67_for_tier(&view, tier);
@@ -142,6 +144,14 @@ pub fn audit_dynamic_corners_and_zero_dc(
                 } else {
                     *dst = (*dst).max(src);
                 }
+            }
+            if let Some(gra_res) = gra_bibo::audit_gra_tier_hull_if_active(&view, tier, 5.0, true)?
+            {
+                let static_slots = collect_violation_slots(&gra_res.static_violations);
+                static_breach_mask |= static_slots.slot_mask;
+                all_violations.extend(gra_res.all_violations);
+                extra_bad_slots.extend(gra_res.extra_violating_slots);
+                continue;
             }
             let mut bus =
                 ControlBus::<DefaultMathBackend>::from_dnam_bin_owned(&view, tier, 48_000.0)
@@ -168,11 +178,29 @@ pub fn audit_dynamic_corners_and_zero_dc(
             }
         }
 
-        if all_violations.is_empty() {
+        if all_violations.is_empty() && extra_bad_slots.is_empty() {
             break;
         }
         if iter < DYNAMIC_CONTRACT_MAX_ITERS {
-            let slots = collect_violation_slots(&all_violations);
+            let mut slots = collect_violation_slots(&all_violations);
+            for slot in extra_bad_slots {
+                match slot {
+                    0..=31 => slots.slot_mask |= 1_u32 << slot,
+                    32 => {
+                        slots.gra_ext_mask |= 1;
+                        slots.contract_slot31_and_all_gra = true;
+                    }
+                    33..=44 => {
+                        slots.gra_ext_mask |= 1_u64 << (slot - 32);
+                        slots.scale_global_stage_latent = true;
+                        slots.scale_all_stage_latent = true;
+                    }
+                    45..=66 => {
+                        slots.gra_ext_mask |= 1_u64 << (slot - 32);
+                    }
+                    _ => {}
+                }
+            }
             let scale = if iter + 1 < DYNAMIC_CONTRACT_MAX_ITERS {
                 0.5
             } else {
@@ -194,7 +222,7 @@ pub fn audit_dynamic_corners_and_zero_dc(
         return Err(DnamError::SchemaValidationError(format!(
             "[CLAMP-DYNAMIC] extreme-corner stability verification failed after contraction ({} violation(s): {:?})",
             all_violations.len(),
-            all_violations[0]
+            all_violations.first()
         )));
     }
 

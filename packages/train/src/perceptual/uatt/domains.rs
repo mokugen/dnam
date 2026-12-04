@@ -158,6 +158,11 @@ pub(crate) struct RawPairMetrics {
     pub target_erb_power: [f64; N_ERB_BANDS],
 }
 
+#[inline]
+fn wrap_pi(x: f64) -> f64 {
+    x - (2.0 * PI) * (x / (2.0 * PI)).round()
+}
+
 fn mod_spec_and_bisp(
     series: &[f64],
     mask: &[f64],
@@ -375,14 +380,10 @@ pub(crate) fn eval_raw_pair_metrics(
                 let dti = tli[m] * tlr[m - 1] - tlr[m] * tli[m - 1];
                 let dmr = mlr[m] * mlr[m - 1] + mli[m] * mli[m - 1];
                 let dmi = mli[m] * mlr[m - 1] - mlr[m] * mli[m - 1];
-                let mut ph_t = dti.atan2(dtr);
-                if ph_t < 0.0 {
-                    ph_t += 2.0 * PI;
-                }
-                let mut ph_m = dmi.atan2(dmr);
-                if ph_m < 0.0 {
-                    ph_m += 2.0 * PI;
-                }
+                let ph_c = (2.0 * PI * (b.fc_hz - (b.k_start as f64) * df) / fs_b).clamp(0.0, PI);
+                let ph_t = ph_c + wrap_pi(dti.atan2(dtr) - ph_c);
+                let d_phi = (dmi * dtr - dmr * dti).atan2(dmr * dtr + dmi * dti);
+                let ph_m = ph_t + d_phi;
                 let ft = (b.k_start as f64) * df + ph_t * fs_b / (2.0 * PI);
                 let fm = (b.k_start as f64) * df + ph_m * fs_b / (2.0 * PI);
                 let ct = 1200.0 * (ft / b.fc_hz).max(0.25).log2();

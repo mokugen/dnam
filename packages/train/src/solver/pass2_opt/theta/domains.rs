@@ -73,6 +73,16 @@ pub enum ParamKind {
     CoreInMid(usize, usize),
     /// `CoreQuad[q].in_side_weight[lane]`.
     CoreInSide(usize, usize),
+    /// `FrontSvf[front_idx].front_svf_g[lane]` (`front_idx in 0..3`).
+    FrontSvfG(usize, usize),
+    /// `FrontSvf[front_idx].front_svf_k[lane]` (`front_idx in 0..3`).
+    FrontSvfK(usize, usize),
+    /// `FrontSvf[front_idx].front_c_lp[lane]` (`front_idx in 0..3`).
+    FrontSvfCLp(usize, usize),
+    /// `FrontSvf[front_idx].front_c_bp[lane]` (`front_idx in 0..3`).
+    FrontSvfCBp(usize, usize),
+    /// `FrontSvf[front_idx].front_c_u[lane]` (`front_idx in 0..3`).
+    FrontSvfCU(usize, usize),
     /// `InterBlockTile[tile].w_odd_4x4[src][dst]`.
     TileOdd(usize, usize, usize),
     /// `InterBlockTile[tile].w_even_4x4[src][dst]`.
@@ -165,6 +175,22 @@ pub enum ParamKind {
     OpTWetTapL(usize, usize),
     /// `TransportQuad[q].wet_tap_r[lane]`.
     OpTWetTapR(usize, usize),
+    /// `TransportQuad[q].m_tap[lane]` (`[0, 1]`).
+    OpTMTap(usize, usize),
+    /// `TransportQuad[q].m_fb_alpha` (`[0, 1]`).
+    OpTMFbAlpha(usize),
+    /// `TransportQuad[q].m_fb_beta` (`[-PI, PI]`).
+    OpTMFbBeta(usize),
+    /// `TransportQuad[q].am_depth` (`[-1, 1]`).
+    OpTAmDepth(usize),
+    /// `TransportQuad[q].eta_even` (`[-0.5, 0.5]`).
+    OpTEtaEven(usize),
+    /// `TransportQuad[q].alpha_sum_fb` (`[-0.5, 0.5]`).
+    OpTAlphaSumFb(usize),
+    /// `TransportQuad[q].m_series[slot]` (`slot in 0..6`, `[-2, 2]`).
+    OpTMSeries(usize, usize),
+    /// `TransportQuad[q].freeze_ortho_mix` (`[0, 1]`).
+    OpTFreezeOrthoMix(usize),
     /// `SonaModelF64.tank_dry_mix`.
     TankDryMix,
     /// `LinearReadout` `w_ro[row][col]`.

@@ -100,6 +100,15 @@ impl ParamKind {
             | Self::CoreInSide(q, _)
             | Self::OpPToCore(q, _)
             | Self::PhasorToCore(q, _) => core_quad_arena(q),
+            Self::FrontSvfG(f, _)
+            | Self::FrontSvfK(f, _)
+            | Self::FrontSvfCLp(f, _)
+            | Self::FrontSvfCBp(f, _)
+            | Self::FrontSvfCU(f, _) => match f {
+                0 => 0,
+                1 => 1,
+                _ => 3,
+            },
             Self::TileOdd(t, _, _) | Self::TileEven(t, _, _) | Self::TileLru(t, _, _) => {
                 tile_arena(t)
             }
@@ -145,7 +154,15 @@ impl ParamKind {
             | Self::OpTWindowDepth(q)
             | Self::OpTScatPsi(q)
             | Self::OpTWetTapL(q, _)
-            | Self::OpTWetTapR(q, _) => {
+            | Self::OpTWetTapR(q, _)
+            | Self::OpTMTap(q, _)
+            | Self::OpTMFbAlpha(q)
+            | Self::OpTMFbBeta(q)
+            | Self::OpTAmDepth(q)
+            | Self::OpTEtaEven(q)
+            | Self::OpTAlphaSumFb(q)
+            | Self::OpTMSeries(q, _)
+            | Self::OpTFreezeOrthoMix(q) => {
                 if q > 3 {
                     3
                 } else {

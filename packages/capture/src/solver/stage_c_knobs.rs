@@ -18,23 +18,24 @@ pub(crate) use wire_patch::clear_dnam_bin_control_bus_state;
 use std::collections::{BTreeMap, BTreeSet};
 
 use dnam_engine::schema::{ControlKind, DnamError};
+use dnam_train::control::gra::{GraFitConfig, fit_and_pack_gra_audited};
 use dnam_train::control::{
-    ControlKindSpec, ControlSpec, Cp1FitConfig, FourBandTptBank, PanamaSampleRow,
-    StageStabilityConstraint, StageTargetBounds, audit_phase1_controls, fit_and_pack_cp1_audited,
+    ControlKindSpec, ControlSpec, FourBandTptBank, PanamaSampleRow, StageStabilityConstraint,
+    StageTargetBounds, audit_phase1_controls,
 };
 use dnam_train::{TrainRunner, decode_dnam_bin_to_model};
 use dnam_vm::bin::{DnamBinView, strip_dnam_bin_to_tier};
-use dnam_vm::control::Cp1ContributorSlot;
+use dnam_vm::control::{ControlBus, Cp1ContributorSlot};
 use dnam_vm::math::DefaultMathBackend;
 use dnam_vm::{SonaVm, Tier};
 use zerocopy::FromBytes;
 use zerocopy::byteorder::little_endian::F32;
 
-use self::collect::{collect_stage_c_points, ensure_star_center_anchor};
+use self::collect::{collect_stage_c_points, ensure_star_center_anchor_gra};
 use self::panama_rows::{
     build_panama_sample_rows_from_fitted_bus, eval_mode_a_sweep_3khz_trajectory_mse,
 };
-use self::point_gn::{PointSolveInputs, PointSolveVms, solve_point_cp1_sample};
+use self::point_gn::{GraPointSeed, PointSolveInputs, PointSolveVms, solve_point_gra_sample};
 use self::wire_patch::{
     extract_view_delay_and_g_loop, patch_dnam_bin_control_bus,
     patch_lfo_skew_and_inertia_into_dnam_bin,
@@ -465,7 +466,7 @@ pub fn solve_stage_c_knobs(
 
     let mono_out = manifest.base.io_config.output_mode == "mono";
     let dual_in = manifest.base.io_config.inputs >= 2;
-    let bounds = StageTargetBounds::canonical(true, min_base_delay);
+    let bounds = StageTargetBounds::canonical_v4(true, min_base_delay);
     let bank = FourBandTptBank::new(48_000.0);
     // Single-stem <= 2,048-frame Stage C adjoint steps run on CPU to avoid global WgpuRunner arena
     // lock & Metal readback serialization across concurrent captures and test threads.
@@ -479,6 +480,16 @@ pub fn solve_stage_c_knobs(
         let base_lite = decode_dnam_bin_to_model(lite_slice).map_err(map_stage_err)?;
         let ultra_view = DnamBinView::parse(ultra_slice).map_err(map_stage_err)?;
         let lite_view = DnamBinView::parse(lite_slice).map_err(map_stage_err)?;
+        let mut seed_bus = (ultra_view.header.num_controls.get() > 0)
+            .then(|| {
+                ControlBus::<DefaultMathBackend>::from_dnam_bin_owned(
+                    &ultra_view,
+                    max_tier,
+                    48_000.0,
+                )
+            })
+            .transpose()
+            .map_err(map_stage_err)?;
         let mut vm_ultra =
             SonaVm::<DefaultMathBackend>::from_view_owned(&ultra_view, max_tier, 48_000.0, false)
                 .map_err(map_stage_err)?;
@@ -492,7 +503,29 @@ pub fn solve_stage_c_knobs(
         };
         for pt in collected.pending {
             let dry_slice = &dry_lr[pt.dry_off..pt.dry_off + pt.len];
-            let sample = solve_point_cp1_sample(
+            let mut pt_seed = GraPointSeed::default();
+            if let Some(bus) = seed_bus.as_mut() {
+                for (c, &val) in pt.phys_controls.iter().enumerate() {
+                    let _ = bus.set_control_physical(c, val);
+                }
+                bus.eval_static_and_snap_if_dirty();
+                if bus.gra_cache.valid && (bus.gra_base.active || bus.gra_ultra.active) {
+                    for (i, dst) in pt_seed.z_stage.iter_mut().enumerate() {
+                        *dst = f64::from(bus.gra_cache.static_flat[33 + i]);
+                    }
+                    for (i, dst) in pt_seed.g_edge.iter_mut().enumerate() {
+                        *dst = f64::from(bus.gra_cache.static_flat[45 + i]);
+                    }
+                    for (i, dst) in pt_seed.op_t_q.iter_mut().enumerate() {
+                        *dst = f64::from(bus.gra_cache.static_flat[51 + i]);
+                    }
+                } else {
+                    for (i, dst) in pt_seed.z_stage.iter_mut().enumerate() {
+                        *dst = f64::from(bus.z_stage()[i]);
+                    }
+                }
+            }
+            let sample = solve_point_gra_sample(
                 PointSolveInputs {
                     runner: &runner,
                     base_ultra: &base_ultra,
@@ -501,29 +534,31 @@ pub fn solve_stage_c_knobs(
                     max_tier,
                     mono_out,
                     dual_in,
-                    dispatch_base16_only: true,
+                    dispatch_base16_only: false,
                     dry_win: dry_slice,
                     wet_win: &pt.wet_lr,
                     phys_controls: pt.phys_controls,
                     specs: &specs,
                     bank: &bank,
                 },
+                &pt_seed,
                 &mut vms,
             )?;
             samples.push(sample);
         }
     }
-    ensure_star_center_anchor(manifest, &base_ctrls, &specs, &mut samples);
+    ensure_star_center_anchor_gra(manifest, &base_ctrls, &specs, &mut samples);
 
     let bundle_opt = if samples.is_empty() {
         None
     } else {
-        let cfg = Cp1FitConfig {
+        let cfg = GraFitConfig {
             fit_ultra: max_tier == Tier::Ultra,
+            min_tau_samp: min_base_delay,
             ..Default::default()
         };
         Some(
-            fit_and_pack_cp1_audited(&specs, &phase1, &samples, &tsyn_existing, cfg)
+            fit_and_pack_gra_audited(&specs, &phase1, &samples, &tsyn_existing, cfg)
                 .map_err(map_stage_err)?,
         )
     };
@@ -531,7 +566,7 @@ pub fn solve_stage_c_knobs(
     let slots = patch_dnam_bin_control_bus(
         dnam_bin,
         Some(&phase1),
-        bundle_opt.as_ref(),
+        bundle_opt.as_ref().map(|b| &b.cp1),
         clear_dynamic_w_ctrl,
     )?;
 

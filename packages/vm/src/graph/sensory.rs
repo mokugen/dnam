@@ -37,6 +37,12 @@ pub(crate) const SENSE_VCA_L_SCALE_LIMIT: f32 = 40.0;
 pub(crate) const SENSE_VCA_SLOPE_LIMIT: f32 = 32.0;
 const SENSE_VCA_EPS_SQ: f32 = 1.0e-30;
 pub(crate) const RHO_UNITY_EPS_F64: f64 = 1.0e-12;
+/// `ControlBus` `q3[0..4]` normalized sensory envelope upper bound (`[0.0, 1.0]`,
+/// matching `GRA` `O(P+M)` BIBO `max_q3 = [1.0; 4]` while preserving raw `e_proj`
+/// headroom up to `LOG_VCA_MAX_ENV` on line 489).
+pub const CONTROL_BUS_ENV_MAX: f32 = 1.0;
+
+const _: () = assert!(CONTROL_BUS_ENV_MAX == 1.0);
 
 const _: () = assert!(
     SENSE_SVF_G_MIN > 0.0
@@ -103,14 +109,39 @@ impl SensoryQuadHot {
     pub fn flush_and_take_cic_q3(&mut self, inv_k_ctrl_f32: f32) -> [f32; 4] {
         let inv_k = clamp_finite_f32(inv_k_ctrl_f32, 0.0, 1.0, 0.0);
         let q3 = [
-            clamp_finite_f32(self.cic_acc[0] * inv_k, 0.0, LOG_VCA_MAX_ENV, 0.0),
-            clamp_finite_f32(self.cic_acc[1] * inv_k, 0.0, LOG_VCA_MAX_ENV, 0.0),
-            clamp_finite_f32(self.cic_acc[2] * inv_k, 0.0, LOG_VCA_MAX_ENV, 0.0),
-            clamp_finite_f32(self.cic_acc[3] * inv_k, 0.0, LOG_VCA_MAX_ENV, 0.0),
+            canonicalize_unit_env(clamp_finite_f32(
+                self.cic_acc[0] * inv_k,
+                0.0,
+                CONTROL_BUS_ENV_MAX,
+                0.0,
+            )),
+            canonicalize_unit_env(clamp_finite_f32(
+                self.cic_acc[1] * inv_k,
+                0.0,
+                CONTROL_BUS_ENV_MAX,
+                0.0,
+            )),
+            canonicalize_unit_env(clamp_finite_f32(
+                self.cic_acc[2] * inv_k,
+                0.0,
+                CONTROL_BUS_ENV_MAX,
+                0.0,
+            )),
+            canonicalize_unit_env(clamp_finite_f32(
+                self.cic_acc[3] * inv_k,
+                0.0,
+                CONTROL_BUS_ENV_MAX,
+                0.0,
+            )),
         ];
         self.cic_acc = [0.0; 4];
         q3
     }
+}
+
+#[inline(always)]
+pub(crate) fn canonicalize_unit_env(v: f32) -> f32 {
+    if v == 0.0 { 0.0 } else { v }
 }
 
 /// Compact hot `128 B` (`16 B`-aligned) `SensoryQuad` active parameters storing `svf_g_eff` /
@@ -784,5 +815,43 @@ mod tests {
             hot_ref.cic_acc.map(f32::to_bits),
             hot_regs.cic_acc.map(f32::to_bits)
         );
+    }
+
+    #[test]
+    fn test_flush_cic_q3_clamps_to_unit_interval_while_e_proj_keeps_log_vca_headroom() {
+        let mut hot = SensoryQuadHot::zero();
+        hot.cic_acc = [24.0, 1.0e9, -100.0, f32::NAN];
+        let q3_extreme = hot.flush_and_take_cic_q3(0.0625);
+        assert_eq!(q3_extreme, [1.0, 1.0, 0.0, 0.0]);
+        assert_eq!(hot.cic_acc.map(f32::to_bits), [0; 4]);
+
+        hot.cic_acc = [16.0, -0.0, 8.0, 100.0];
+        let q3_signed = hot.flush_and_take_cic_q3(0.0625);
+        assert_eq!(q3_signed[0], 1.0);
+        assert_eq!(q3_signed[1].to_bits(), 0);
+        assert_eq!(q3_signed[2], 0.5);
+        assert_eq!(q3_signed[3], 1.0);
+
+        let mut cb = CrossbarWire::new_zeroed();
+        cb.sense_svf_g = [0.5; 4].map(F32::new);
+        cb.sense_svf_k_fp16 = [0.707; 4].map(|v| U16::new(f32_to_fp16(v)));
+        cb.sense_in_l_fp16 = [1.0; 4].map(|v| U16::new(f32_to_fp16(v)));
+        cb.sense_tone_lp_fp16 = [1.0; 4].map(|v| U16::new(f32_to_fp16(v)));
+        cb.sense_lru_alpha_atk = [0.5; 4].map(F32::new);
+        cb.sense_lru_alpha_rel = [0.9; 4].map(F32::new);
+        cb.sense_vca_w_fp16 = [4.0; 4].map(|v| U16::new(f32_to_fp16(v)));
+        let cold = SensoryQuadCold::from_crossbar_wire(&cb, 1.0);
+        let params_hot = SensoryParamsHot::from_cold(&cold);
+        let regs = SensoryChunkRegs::<<DefaultMathBackend as MathBackend>::Vec4>::load::<
+            DefaultMathBackend,
+        >(&params_hot, &hot, cold.vca_params, cold.peak_rms_mix);
+        let mut regs_high = regs;
+        let mut e_high = 0.0_f32;
+        for _ in 0..8 {
+            e_high = regs_high.step_sensing_lane_only(16.0, 16.0);
+        }
+        assert!(e_high > CONTROL_BUS_ENV_MAX && e_high <= LOG_VCA_MAX_ENV);
+        let mut regs_neg = regs;
+        assert!(regs_neg.step_sensing_lane_only(-1.0e9, 1.0e9) <= LOG_VCA_MAX_ENV);
     }
 }

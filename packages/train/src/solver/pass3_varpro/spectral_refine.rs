@@ -5,6 +5,8 @@
 mod ridge_solve;
 mod welch_kkt;
 
+use core::cell::RefCell;
+
 use ridge_solve::{
     MAX_CANDIDATE_ABS_BEFORE_SNAP, MIN_RIDGE_ABS_FLOOR, build_scale_invariant_diag_ridge,
     within_6db_and_bounds,
@@ -12,13 +14,17 @@ use ridge_solve::{
 pub(super) use ridge_solve::{
     compute_channel_hf_mse, compute_channel_mse, solve_bounded_uplo_u, solve_diag_ridge_uplo_u,
 };
-use welch_kkt::{WelchSqpParams, eval_total_pred_welch33_tilt_db, polish_weights_welch33_sqp_kkt};
+use welch_kkt::{WelchSqpParams, polish_weights_welch33_sqp_kkt};
+pub(super) use welch_kkt::{
+    eval_total_pred_erb36_tilt_db, eval_total_pred_welch33_tilt_db, reconstruct_total_pred,
+};
 
 use crate::control::clamp::{MAX_GAIN_6DB_LIN, evaluate_readout_spectral_magnitudes};
 use crate::linalg::spectral_kkt::{
     EmrMmConfig, EmrSpectralProblem, LtasKktConfig, solve_emr_mm_cholesky, solve_ltas_newton_kkt,
 };
 use crate::losses::{Welch33TargetCache, canonical_ltas_33_centers_hz};
+use crate::perceptual::uatt::UattCertTargetCache;
 use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
 use super::gram_snap::{
@@ -28,10 +34,10 @@ use super::gram_snap::{
 
 /// Canonical per-tier 33-band LTAS max tilt limits `[Lite, Full, Pro, Ultra]` in dB
 /// (`ref[qual.tiers.floors-not-stopping-criteria]`).
-const TIER_LTAS_TILT_BUDGET_DB: [f64; 4] = [0.75, 0.35, 0.15, 0.10];
+pub(super) const TIER_LTAS_TILT_BUDGET_DB: [f64; 4] = [0.75, 0.35, 0.15, 0.10];
 /// Aspiration per-tier 33-band LTAS KKT polish targets so higher tiers actively polish residual
 /// HF ridge droop instead of stopping at hard floors (`ref[qual.tiers.floors-not-stopping-criteria]`).
-const TIER_LTAS_POLISH_TARGET_DB: [f64; 4] = [0.20, 0.05, 0.03, 0.02];
+const TIER_LTAS_POLISH_TARGET_DB: [f64; 4] = [0.08, 0.05, 0.03, 0.02];
 
 const _: () = assert!(
     TIER_LTAS_POLISH_TARGET_DB[0] > TIER_LTAS_POLISH_TARGET_DB[1]
@@ -49,6 +55,7 @@ pub(super) struct ChannelSpectralCtx<'a> {
     pub tgts_post: &'a [f32],
     pub raw_target_post: Option<&'a [f32]>,
     pub welch_cache: Option<&'a Welch33TargetCache>,
+    pub erb_cache: Option<&'a RefCell<UattCertTargetCache>>,
     pub sr_hz: f64,
     pub ro_pole_48k: f64,
     pub active_fir_taps: usize,
@@ -407,9 +414,22 @@ pub(super) fn refine_channel_tier_emr_and_ltas_kkt(
             &best_w,
             false,
         );
+        let cur_erb = ctx.erb_cache.map_or(0.0, |cell| {
+            eval_total_pred_erb36_tilt_db(
+                &mut cell.borrow_mut(),
+                raw_post,
+                ctx.tgts_post,
+                ctx.feats_post,
+                &best_w,
+            )
+            .0
+        });
+        let cur_eff = cur_wt.max(cur_erb);
         let budget_db = TIER_LTAS_TILT_BUDGET_DB[tier_idx];
-        let mse_limit = if cur_wt > budget_db {
+        let mse_limit = if cur_eff > budget_db {
             best_mse * 2.0 + 1.0e-12
+        } else if tier_idx >= 1 && cur_eff > TIER_LTAS_POLISH_TARGET_DB[0] {
+            best_mse * 1.35 + 1.0e-12
         } else {
             best_mse * 1.08 + 1.0e-12
         };
@@ -422,6 +442,7 @@ pub(super) fn refine_channel_tier_emr_and_ltas_kkt(
             tgts_post: ctx.tgts_post,
             raw_target_post: raw_post,
             welch,
+            erb_cache: ctx.erb_cache,
             sr_hz: ctx.sr_hz,
             ro_pole_48k: ctx.ro_pole_48k,
             budget_db,
@@ -434,7 +455,7 @@ pub(super) fn refine_channel_tier_emr_and_ltas_kkt(
             best_tilt = eval_max_tilt_db(&best_w);
             best_welch_tilt = Some(wt_sqp);
         } else {
-            best_welch_tilt = Some(cur_wt);
+            best_welch_tilt = Some(cur_eff);
         }
     }
 
@@ -492,6 +513,17 @@ pub(super) fn refine_channel_tier_emr_and_ltas_kkt(
                 false,
             )
             .0;
+            let snap_erb = ctx.erb_cache.map_or(0.0, |cell| {
+                eval_total_pred_erb36_tilt_db(
+                    &mut cell.borrow_mut(),
+                    raw_post,
+                    ctx.tgts_post,
+                    ctx.feats_post,
+                    &snapped,
+                )
+                .0
+            });
+            let snap_eff = snap_wt.max(snap_erb);
             let welch_budget = if base_wt <= TIER_LTAS_TILT_BUDGET_DB[tier_idx] {
                 (base_wt + 0.04).min(TIER_LTAS_TILT_BUDGET_DB[tier_idx])
             } else {
@@ -506,7 +538,18 @@ pub(super) fn refine_channel_tier_emr_and_ltas_kkt(
                 false,
             )
             .0;
-            snap_wt <= welch_budget || snap_wt <= fb_wt + 0.01
+            let fb_erb = ctx.erb_cache.map_or(0.0, |cell| {
+                eval_total_pred_erb36_tilt_db(
+                    &mut cell.borrow_mut(),
+                    raw_post,
+                    ctx.tgts_post,
+                    ctx.feats_post,
+                    &fallback,
+                )
+                .0
+            });
+            let fb_eff = fb_wt.max(fb_erb);
+            snap_eff <= welch_budget || snap_eff <= fb_eff + 0.01
         } else {
             true
         };
@@ -605,6 +648,7 @@ mod tests {
             tgts_post: &tgts,
             raw_target_post: None,
             welch_cache: None,
+            erb_cache: None,
             sr_hz: sr,
             ro_pole_48k: 0.0,
             active_fir_taps: 128,

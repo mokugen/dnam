@@ -430,4 +430,65 @@ mod tests {
             s_bp_leak.domains.macro_phase_lock_db
         );
     }
+
+    #[test]
+    fn test_fm_vib_continuous_across_band_edge_branch_cut() {
+        let sr = 48_000.0_f64;
+        let n = 48_000_usize;
+        // 334 Hz sits right on ERB band 8's lower k_start*df (~335 Hz) branch cut; under a
+        // -55 dB perturbation without genuine FM vibrato, Domain 5a FM_Vib must remain tiny.
+        let dry: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = (i as f64) / sr;
+                let env = 0.20 + 0.80 * (0.5 - 0.5 * (2.0 * PI * 0.7 * t).cos());
+                env * (0.28 * (2.0 * PI * 334.0 * t).sin() + 0.14 * (2.0 * PI * 451.0 * t).sin())
+            })
+            .collect();
+        let tgt: Vec<f64> = dry.iter().map(|&x| x - 0.04 * x * x * x).collect();
+        let mdl: Vec<f64> = tgt
+            .iter()
+            .enumerate()
+            .map(|(i, &y)| {
+                let t = (i as f64) / sr;
+                0.999 * y + 2.5e-4 * (2.0 * PI * 330.0 * t).cos()
+            })
+            .collect();
+        let ev = UattEvaluator::new(&dry, &tgt, &tgt, sr, 0.0, false).unwrap();
+        let sum = ev.evaluate(Tier::Ultra, &mdl, &mdl, false).unwrap();
+        assert!(
+            sum.domains.fm_vib_cents < 1.5,
+            "FM_Vib branch-cut spike across k_start*df: fm_vib={:.3} cents",
+            sum.domains.fm_vib_cents
+        );
+    }
+
+    #[test]
+    fn test_fm_vib_log_chirp_int16_44k1_relative_phase_no_branch_cut_spike() {
+        let sr = 44_100.0_f64;
+        let n = 16_384_usize;
+        let half_dur = 0.5 * (n as f64) / sr;
+        let f0 = 20.0_f64;
+        let f1 = 0.455 * sr;
+        let ln_ratio = (f1 / f0).ln();
+        let dry: Vec<f64> = (0..n)
+            .map(|i| {
+                let u = 2.0 * (i as f64) / (n as f64);
+                let s = if u <= 1.0 { u } else { 2.0 - u };
+                let phase = 2.0 * PI * f0 * half_dur * ((s * ln_ratio).exp() - 1.0) / ln_ratio;
+                f64::from((0.55 * phase.sin()) as f32)
+            })
+            .collect();
+        let clean: Vec<f64> = dry.iter().map(|&x| (2.5 * x).tanh() * 0.7).collect();
+        let tgt_int16: Vec<f64> = clean
+            .iter()
+            .map(|&y| (y * 32_767.0).round().clamp(-32_768.0, 32_767.0) / 32_768.0)
+            .collect();
+        let ev = UattEvaluator::new(&dry, &tgt_int16, &tgt_int16, sr, 0.0, false).unwrap();
+        let sum = ev.evaluate(Tier::Pro, &clean, &clean, false).unwrap();
+        assert!(
+            sum.domains.fm_vib_cents < 1.0,
+            "Int16 44.1 kHz log_chirp FM_Vib spike: fm_vib={:.3} cents",
+            sum.domains.fm_vib_cents
+        );
+    }
 }

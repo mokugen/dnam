@@ -10,6 +10,7 @@ pub mod adjoint;
 pub mod bibo;
 pub mod bridge;
 pub mod entmax;
+pub mod fit;
 pub mod forward;
 pub mod model;
 pub mod ramp;
@@ -24,6 +25,7 @@ pub use entmax::{
     Entmax15Output, INV_K_F32, INV_K_F64, SORT_NET_8, SORT_NET_16, entmax15_forward_f32_mirror,
     entmax15_forward_f64, entmax15_vjp_scores,
 };
+pub use fit::{GraControlSample, GraFitConfig, GraWireBundle, fit_and_pack_gra_audited};
 pub use forward::{
     GraCache, GraOutputs, GraOutputsF32, eval_gra_f32_mirror, eval_gra_f32_mirror_12ch,
     eval_gra_forward, eval_gra_forward_12ch, sigma_poly_f32, sigma_poly_f64, trust_clip_4d_f64,

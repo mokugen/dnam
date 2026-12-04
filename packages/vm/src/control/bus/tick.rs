@@ -6,10 +6,11 @@ use crate::control::cp1::{eval_uint_base_4x8, eval_uint_ultra_delta_3x4x8};
 use crate::control::exact_int::{ExactIntFactorAccumulator, ExactIntMainAccumulator};
 use crate::control::gra::{GRA_MAX_XI, canonicalize_zero_f32};
 use crate::control::{ControlClampDescriptor, Cp1ContributorSlot};
+use crate::graph::sensory::CONTROL_BUS_ENV_MAX;
 use crate::math::{
     IEEE754_F32_ABS_MASK, IEEE754_F32_SIGN_MASK, MAX_ROTOR_ANGLE_F32_BITS, MathBackend,
-    Q0_192Phase, const_abs_f32, exp2_signed_oct_f32, flush_subnormal_f32_bits, sanitize_finite_f32,
-    step_lfo_phasor_zero_hold, trust_clip_outward_4d,
+    Q0_192Phase, clamp_finite_f32, const_abs_f32, exp2_signed_oct_f32, flush_subnormal_f32_bits,
+    sanitize_finite_f32, step_lfo_phasor_zero_hold, trust_clip_outward_4d,
 };
 
 use super::state::ControlBus;
@@ -372,7 +373,12 @@ pub(crate) fn step_lfos_quad_bank(
 pub(crate) fn update_env_states(env_states: &mut [f32; 4], sensory_env: Option<[f32; 4]>) {
     let raw = sensory_env.unwrap_or([0.0; 4]);
     for i in 0..4 {
-        let v = flush_subnormal_f32_bits(sanitize_finite_f32(raw[i]));
+        let v = clamp_finite_f32(
+            flush_subnormal_f32_bits(sanitize_finite_f32(raw[i])),
+            0.0,
+            CONTROL_BUS_ENV_MAX,
+            0.0,
+        );
         env_states[i] = if v == 0.0 { 0.0 } else { v };
     }
 }
@@ -498,6 +504,9 @@ mod tests {
         assert_eq!(env[1].to_bits(), 0);
         assert_eq!(env[2].to_bits(), 0);
         assert_eq!(env[3].to_bits(), 0);
+
+        update_env_states(&mut env, Some([1.5, 1.0e9, -100.0, -1.0e9]));
+        assert_eq!(env, [1.0, 1.0, 0.0, 0.0]);
 
         let neg_dphi = (-0.25_f32).to_bits();
         let q2_neg =

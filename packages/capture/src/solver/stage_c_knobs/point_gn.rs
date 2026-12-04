@@ -5,10 +5,12 @@
 mod scoring;
 
 use dnam_engine::schema::DnamError;
+use dnam_train::control::gra::GraControlSample;
 use dnam_train::control::{
-    ControlSpec, Cp1ControlSample, FourBandTptBank, StageTargetBounds, StageTargetSolveConfig,
-    StageTargetSolveInput, solve_point_stage_targets_adjoint, solve_two_pass_four_band_wiener,
+    ControlSpec, FourBandTptBank, StageTargetBounds, StageTargetSolveConfig, StageTargetSolveInput,
+    solve_point_stage_targets_adjoint, solve_two_pass_four_band_wiener,
 };
+use dnam_train::perceptual::UattFastCertMetrics;
 use dnam_train::{SonaModelF64, SsBroydenConfig, TrainRunner, UattLossWeights};
 use dnam_vm::control::STAGE_TARGET_SLOTS;
 use dnam_vm::math::DefaultMathBackend;
@@ -16,10 +18,10 @@ use dnam_vm::{SonaVm, Tier};
 
 use super::map_stage_err;
 use scoring::{
-    LiteGuardCtx, WindowScoreCtx, eval_vm_window_score, extract_switch_options,
+    LiteGuardCtx, WindowScoreCtx, eval_vm_window_uatt, extract_switch_options,
     guard_lite_stage_base, inv_tier_trim, is_broadband_dry_window, mid_signal, pack_post_warmup,
-    pass1_loss_and_reg, render_vm_with_stage_targets, select_adjoint_window, vec_mean_square,
-    vec_mse, window_mean_square_stereo,
+    pass1_loss_and_reg, render_vm_with_stage_targets, screen_sensitive_slots_and_warm_seed,
+    select_adjoint_window, vec_mean_square, vec_mse, window_mean_square_stereo,
 };
 
 /// All `31` active dispatch slots (`0..30`, slot `31` reserved `+0.0`).
@@ -33,9 +35,9 @@ pub(super) const PASS4_BASE16_ACTIVE_SLOTS: [usize; 16] =
 
 const BROADBAND_GAIN_DRIVE_SLOTS: [usize; 2] = [22, 30];
 const MAX_ADJOINT_CORE_FRAMES: usize = 2_048;
-const PASS0_EARLY_EXIT_NESR: f64 = 2.5e-4;
-const PASS0_PARSIMONY_NESR: f64 = 2.5e-3;
-const PASS0_NARROWBAND_KEEP_NESR: f64 = 1.0e-3;
+const PASS0_PARSIMONY_PHASE_LOCK_DB: f64 = -26.0;
+const PASS0_PARSIMONY_LTAS_DB: f64 = 0.35;
+const PASS0_PARSIMONY_DYN_DB: f64 = 0.25;
 const PASS0_EARLY_EXIT_REL_RESID: f64 = 0.05;
 const PASS0_PARSIMONY_REL_RESID: f64 = 0.25;
 const PASS1_PARSIMONY_REL_IMPROVE: f64 = 0.70;
@@ -43,9 +45,9 @@ const _: () = assert!(MAX_ADJOINT_CORE_FRAMES == 2_048);
 const _: () = assert!(
     BROADBAND_GAIN_DRIVE_SLOTS[0] == 22
         && BROADBAND_GAIN_DRIVE_SLOTS[1] == 30
-        && PASS0_EARLY_EXIT_NESR > 0.0
-        && PASS0_EARLY_EXIT_NESR < PASS0_NARROWBAND_KEEP_NESR
-        && PASS0_NARROWBAND_KEEP_NESR < PASS0_PARSIMONY_NESR
+        && PASS0_PARSIMONY_PHASE_LOCK_DB < 0.0
+        && PASS0_PARSIMONY_LTAS_DB > 0.0
+        && PASS0_PARSIMONY_DYN_DB > 0.0
         && PASS0_EARLY_EXIT_REL_RESID > 0.0
         && PASS0_EARLY_EXIT_REL_RESID < PASS0_PARSIMONY_REL_RESID
         && PASS0_PARSIMONY_REL_RESID < 1.0
@@ -87,27 +89,50 @@ pub(super) struct PointSolveVms<'a, 'b> {
     pub vm_lite: &'a mut SonaVm<'b, DefaultMathBackend>,
 }
 
-struct AdjointStageState {
-    st: [f64; STAGE_TARGET_SLOTS],
-    l: Vec<f64>,
-    r: Vec<f64>,
-    mse: f64,
-    score: f64,
+/// ControlBus-evaluated `GRA` static latent context (`z_stage`, `g_edge`, `op_t_q`) for a point.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct GraPointSeed {
+    pub z_stage: [f64; 8],
+    pub g_edge: [f64; 6],
+    pub op_t_q: [f64; 16],
 }
 
-struct AdjWindowSlices<'a> {
-    in_l32: &'a [f32],
-    in_r32: &'a [f32],
-    in_l: &'a [f64],
-    in_r: &'a [f64],
-    tgt_l: &'a [f64],
-    tgt_r: &'a [f64],
-    wet_m: &'a [f64],
-    y_star_u: &'a [f64],
-    y_star_l: &'a [f64],
-    warmup_adj: usize,
-    mse_ultra_zero: f64,
-    broadband_adj: bool,
+pub(super) struct AdjointStageState {
+    pub(super) st: [f64; STAGE_TARGET_SLOTS],
+    pub(super) l: Vec<f64>,
+    pub(super) r: Vec<f64>,
+    pub(super) mse: f64,
+    pub(super) score: f64,
+    pub(super) uatt: Option<UattFastCertMetrics>,
+}
+
+fn pass0_uatt_parsimonious(cur: &AdjointStageState, adj: &AdjWindowSlices<'_>) -> bool {
+    if cur.mse > PASS0_PARSIMONY_REL_RESID * adj.mse_ultra_zero {
+        return false;
+    }
+    match &cur.uatt {
+        Some(u) => {
+            u.phase_lock_db <= PASS0_PARSIMONY_PHASE_LOCK_DB
+                && u.tone_ltas_db <= PASS0_PARSIMONY_LTAS_DB
+                && u.dyn_env_db <= PASS0_PARSIMONY_DYN_DB
+        }
+        None => cur.mse <= PASS0_EARLY_EXIT_REL_RESID * adj.mse_ultra_zero,
+    }
+}
+
+pub(super) struct AdjWindowSlices<'a> {
+    pub(super) in_l32: &'a [f32],
+    pub(super) in_r32: &'a [f32],
+    pub(super) in_l: &'a [f64],
+    pub(super) in_r: &'a [f64],
+    pub(super) tgt_l: &'a [f64],
+    pub(super) tgt_r: &'a [f64],
+    pub(super) wet_m: &'a [f64],
+    pub(super) y_star_u: &'a [f64],
+    pub(super) y_star_l: &'a [f64],
+    pub(super) warmup_adj: usize,
+    pub(super) mse_ultra_zero: f64,
+    pub(super) broadband_adj: bool,
 }
 
 fn run_pass0_broadband_scale(
@@ -115,6 +140,7 @@ fn run_pass0_broadband_scale(
     vm_ultra: &mut SonaVm<'_, DefaultMathBackend>,
     score_ctx: &mut WindowScoreCtx<'_>,
     adj: &AdjWindowSlices<'_>,
+    z_stage: &[f64; 8],
     zero_state: AdjointStageState,
 ) -> Result<AdjointStageState, DnamError> {
     let pass0_cfg = StageTargetSolveConfig {
@@ -146,7 +172,7 @@ fn run_pass0_broadband_scale(
             target_l: adj.tgt_l,
             target_r: adj.tgt_r,
             init_targets: &zero_state.st,
-            z_stage: &[0.0; 8],
+            z_stage,
             bounds: inp.bounds,
         },
         &pass0_cfg,
@@ -157,14 +183,15 @@ fn run_pass0_broadband_scale(
     let mut st0 = rep0.stage_targets;
     st0[STAGE_TARGET_SLOTS - 1] = 0.0;
     let (l0, r0) = render_vm_with_stage_targets(vm_ultra, adj.in_l32, adj.in_r32, &st0)?;
-    let (mse0, score0) = eval_vm_window_score(score_ctx, &l0, &r0);
-    if mse0 < zero_state.mse {
+    let (mse0, score0, uatt0) = eval_vm_window_uatt(score_ctx, &l0, &r0);
+    if score0 < zero_state.score || (score0 == zero_state.score && mse0 < zero_state.mse) {
         Ok(AdjointStageState {
             st: st0,
             l: l0,
             r: r0,
             mse: mse0,
             score: score0,
+            uatt: uatt0,
         })
     } else {
         Ok(zero_state)
@@ -176,14 +203,47 @@ fn refine_full_slots_pass1_and_pass2(
     vms: &mut PointSolveVms<'_, '_>,
     score_ctx: &mut WindowScoreCtx<'_>,
     adj: &AdjWindowSlices<'_>,
+    z_stage: &[f64; 8],
     mut cur: AdjointStageState,
 ) -> Result<[f64; STAGE_TARGET_SLOTS], DnamError> {
-    let pass0_explained_bulk = cur.mse <= PASS0_PARSIMONY_REL_RESID * adj.mse_ultra_zero;
-    let pass0_already_good =
-        pass0_explained_bulk && cur.mse <= PASS0_PARSIMONY_NESR * score_ctx.target_msq.max(1.0e-18);
+    let pass0_already_good = pass0_uatt_parsimonious(&cur, adj);
     let clean_zero_seed = inp.dispatch_base16_only || (adj.broadband_adj && !pass0_already_good);
+    let (p1_weights, p1_reg) = pass1_loss_and_reg(adj.broadband_adj);
+    let active_slots = inp.active_slots().to_vec();
+    let base_pass1_cfg = StageTargetSolveConfig {
+        active_slots: active_slots.clone(),
+        tier: inp.max_tier,
+        warmup_frames: adj.warmup_adj,
+        loss_weights: p1_weights,
+        barrier_weight: 0.0,
+        l2_reg: p1_reg,
+        opt: SsBroydenConfig {
+            max_iters: 32,
+            max_line_search: 6,
+            rel_tol: 1.0e-5,
+            patience: 4,
+            ..SsBroydenConfig::default()
+        },
+        vm_micro_polish_iters: 0,
+        ..StageTargetSolveConfig::default()
+    };
+    let (screened_slots, fam_warm_st, fam_cand_opt) = if clean_zero_seed {
+        screen_sensitive_slots_and_warm_seed(inp, vms, score_ctx, adj, z_stage, &base_pass1_cfg)
+    } else {
+        (active_slots, cur.st, None)
+    };
+    if let Some(fam_cand) = fam_cand_opt {
+        let beats_cur = if adj.broadband_adj {
+            fam_cand.score < cur.score && fam_cand.mse <= cur.mse * 1.35 + 1.0e-12
+        } else {
+            fam_cand.mse < cur.mse
+        };
+        if beats_cur {
+            cur = fam_cand;
+        }
+    }
     let (p1_max_iters, p1_max_ls, p1_patience, p1_init_st) = if clean_zero_seed {
-        (32, 6, 4, [0.0_f64; STAGE_TARGET_SLOTS])
+        (32, 6, 4, fam_warm_st)
     } else {
         (
             if adj.broadband_adj { 20 } else { 14 },
@@ -192,26 +252,13 @@ fn refine_full_slots_pass1_and_pass2(
             cur.st,
         )
     };
-    let (p1_weights, p1_reg) = pass1_loss_and_reg(adj.broadband_adj);
-    let active_slots = inp.active_slots().to_vec();
-    let pass1_cfg = StageTargetSolveConfig {
-        active_slots: active_slots.clone(),
-        tier: inp.max_tier,
-        warmup_frames: adj.warmup_adj,
-        loss_weights: p1_weights,
-        barrier_weight: 0.0,
-        l2_reg: p1_reg,
-        opt: SsBroydenConfig {
-            max_iters: p1_max_iters,
-            max_line_search: p1_max_ls,
-            rel_tol: 1.0e-5,
-            patience: p1_patience,
-            ..SsBroydenConfig::default()
-        },
-        vm_micro_polish_iters: 0,
-        ..StageTargetSolveConfig::default()
-    };
+    let mut pass1_cfg = base_pass1_cfg;
+    pass1_cfg.active_slots = screened_slots.clone();
+    pass1_cfg.opt.max_iters = p1_max_iters;
+    pass1_cfg.opt.max_line_search = p1_max_ls;
+    pass1_cfg.opt.patience = p1_patience;
 
+    let had_fam_warm = fam_warm_st.iter().any(|&v| v.abs() > 1.0e-12);
     let rep1 = solve_point_stage_targets_adjoint(
         &StageTargetSolveInput {
             runner: inp.runner,
@@ -221,7 +268,7 @@ fn refine_full_slots_pass1_and_pass2(
             target_l: adj.tgt_l,
             target_r: adj.tgt_r,
             init_targets: &p1_init_st,
-            z_stage: &[0.0; 8],
+            z_stage,
             bounds: inp.bounds,
         },
         &pass1_cfg,
@@ -238,9 +285,9 @@ fn refine_full_slots_pass1_and_pass2(
     st_pass1[STAGE_TARGET_SLOTS - 1] = 0.0;
     let (p1_l, p1_r) =
         render_vm_with_stage_targets(vms.vm_ultra, adj.in_l32, adj.in_r32, &st_pass1)?;
-    let (mse1, score1) = eval_vm_window_score(score_ctx, &p1_l, &p1_r);
+    let (mse1, score1, uatt1) = eval_vm_window_uatt(score_ctx, &p1_l, &p1_r);
     let accept_p1 = if adj.broadband_adj {
-        score1 < req_factor * cur.score && mse1 <= cur.mse * 1.15 + 1.0e-12
+        score1 < req_factor * cur.score && mse1 <= cur.mse * 1.35 + 1.0e-12
     } else {
         mse1 < req_factor * cur.mse
     };
@@ -251,8 +298,52 @@ fn refine_full_slots_pass1_and_pass2(
             r: p1_r,
             mse: mse1,
             score: score1,
+            uatt: uatt1,
         };
-    } else if !pass0_already_good && cur.mse >= adj.mse_ultra_zero {
+    }
+    if had_fam_warm && !pass0_uatt_parsimonious(&cur, adj) {
+        let cold_st = [0.0_f64; STAGE_TARGET_SLOTS];
+        if let Ok(rep_cold) = solve_point_stage_targets_adjoint(
+            &StageTargetSolveInput {
+                runner: inp.runner,
+                base: inp.base_ultra,
+                in_l: adj.in_l,
+                in_r: adj.in_r,
+                target_l: adj.tgt_l,
+                target_r: adj.tgt_r,
+                init_targets: &cold_st,
+                z_stage,
+                bounds: inp.bounds,
+            },
+            &pass1_cfg,
+            None,
+        ) {
+            let mut st_cold = rep_cold.stage_targets;
+            st_cold[STAGE_TARGET_SLOTS - 1] = 0.0;
+            if let Ok((cl, cr)) =
+                render_vm_with_stage_targets(vms.vm_ultra, adj.in_l32, adj.in_r32, &st_cold)
+            {
+                let (mse_c, score_c, uatt_c) = eval_vm_window_uatt(score_ctx, &cl, &cr);
+                let beats_cold = if adj.broadband_adj {
+                    score_c < req_factor * cur.score && mse_c <= cur.mse * 1.35 + 1.0e-12
+                } else {
+                    mse_c < req_factor * cur.mse
+                };
+                if beats_cold {
+                    st_pass1 = st_cold;
+                    cur = AdjointStageState {
+                        st: st_cold,
+                        l: cl,
+                        r: cr,
+                        mse: mse_c,
+                        score: score_c,
+                        uatt: uatt_c,
+                    };
+                }
+            }
+        }
+    }
+    if cur.score == score1 && !accept_p1 && !pass0_already_good && cur.mse >= adj.mse_ultra_zero {
         let mut polish_cfg = pass1_cfg;
         polish_cfg.opt.max_iters = 2;
         polish_cfg.opt.max_line_search = 2;
@@ -268,7 +359,7 @@ fn refine_full_slots_pass1_and_pass2(
                 target_l: adj.tgt_l,
                 target_r: adj.tgt_r,
                 init_targets: &st_pass1,
-                z_stage: &[0.0; 8],
+                z_stage,
                 bounds: inp.bounds,
             },
             &polish_cfg,
@@ -279,7 +370,7 @@ fn refine_full_slots_pass1_and_pass2(
             if let Ok((pl, pr)) =
                 render_vm_with_stage_targets(vms.vm_ultra, adj.in_l32, adj.in_r32, &pol_st)
             {
-                let (mse_pol, score_pol) = eval_vm_window_score(score_ctx, &pl, &pr);
+                let (mse_pol, score_pol, uatt_pol) = eval_vm_window_uatt(score_ctx, &pl, &pr);
                 if score_pol < cur.score && mse_pol < adj.mse_ultra_zero {
                     cur = AdjointStageState {
                         st: pol_st,
@@ -287,6 +378,7 @@ fn refine_full_slots_pass1_and_pass2(
                         r: pr,
                         mse: mse_pol,
                         score: score_pol,
+                        uatt: uatt_pol,
                     };
                 }
             }
@@ -313,6 +405,8 @@ fn refine_full_slots_pass1_and_pass2(
             UattLossWeights {
                 w_mse: 0.40,
                 w_phase_lock: 0.40,
+                w_ltas_erb: 2.0,
+                w_rba: 1.5,
                 w_dyn_env: 0.20,
                 ..UattLossWeights::zero()
             }
@@ -324,7 +418,7 @@ fn refine_full_slots_pass1_and_pass2(
             }
         };
         let pass2_cfg = StageTargetSolveConfig {
-            active_slots,
+            active_slots: screened_slots,
             tier: inp.max_tier,
             warmup_frames: adj.warmup_adj,
             loss_weights: p2_weights,
@@ -349,7 +443,7 @@ fn refine_full_slots_pass1_and_pass2(
                 target_l: adj.tgt_l,
                 target_r: adj.tgt_r,
                 init_targets: &cur.st,
-                z_stage: &[0.0; 8],
+                z_stage,
                 bounds: inp.bounds,
             },
             &pass2_cfg,
@@ -360,7 +454,7 @@ fn refine_full_slots_pass1_and_pass2(
             if let Ok((wl2, wr2)) =
                 render_vm_with_stage_targets(vms.vm_ultra, adj.in_l32, adj.in_r32, &rep2_st)
             {
-                let (mse_w, score_w) = eval_vm_window_score(score_ctx, &wl2, &wr2);
+                let (mse_w, score_w, _) = eval_vm_window_uatt(score_ctx, &wl2, &wr2);
                 if score_w < cur.score && mse_w <= cur.mse * 1.05 {
                     st_final = rep2_st;
                 }
@@ -370,13 +464,13 @@ fn refine_full_slots_pass1_and_pass2(
     Ok(st_final)
 }
 
-/// Solves bounded `31`-slot `stage_targets` (`slot 31 == +0.0`) for one Stage C point using
-/// parsimonious Pass-0 (`[22, 30]`) + bandwidth-aware reverse-mode adjoints + persistent `SonaVm`
-/// parity & two-pass 4-band Wiener recovery (`ref[train.pipeline.control-projection-fit]`).
-pub(super) fn solve_point_cp1_sample(
+/// Solves bounded `31`-slot `stage_targets` (`slot 31 == +0.0`) and preserves evaluated `GRA` latent
+/// context (`z_stage`, `g_edge`, `op_t_q`) for one Stage C calibration point.
+pub(super) fn solve_point_gra_sample(
     inp: PointSolveInputs<'_>,
+    seed: &GraPointSeed,
     vms: &mut PointSolveVms<'_, '_>,
-) -> Result<Cp1ControlSample, DnamError> {
+) -> Result<GraControlSample, DnamError> {
     let n = inp.dry_win.len().min(inp.wet_win.len());
     let keep_in_r = inp.dual_in || !inp.mono_out;
     let in_l32: Vec<f32> = inp.dry_win[..n].iter().map(|lr| lr[0]).collect();
@@ -402,11 +496,17 @@ pub(super) fn solve_point_cp1_sample(
     if n <= warmup + 8 || window_mean_square_stereo(&in_l64, &in_r64, warmup, n - warmup) <= 1.0e-12
     {
         let switch_options = extract_switch_options(inp.specs, &inp.phys_controls);
-        return Ok(Cp1ControlSample {
+        return Ok(GraControlSample {
             phys_controls: inp.phys_controls,
             switch_options,
             stage_targets_base: zero_st,
             stage_targets_ultra_delta: None,
+            z_stage_base: seed.z_stage,
+            z_stage_ultra_delta: None,
+            g_edge_base: seed.g_edge,
+            g_edge_ultra_delta: None,
+            op_t_q_base: seed.op_t_q,
+            op_t_q_ultra_delta: None,
         });
     }
     let tgt_gn = pack_post_warmup(&wet_l, &wet_r, warmup, inp.mono_out);
@@ -440,7 +540,8 @@ pub(super) fn solve_point_cp1_sample(
 
     let (su0, sr_u0) = render_vm_with_stage_targets(vms.vm_ultra, &in_l32, &in_r32, &zero_st)?;
     let y_star_u = mid_signal(&su0, &sr_u0);
-    let (mse_ultra_zero, score_ultra_zero) = eval_vm_window_score(&mut score_ctx, &su0, &sr_u0);
+    let (mse_ultra_zero, score_ultra_zero, uatt_ultra_zero) =
+        eval_vm_window_uatt(&mut score_ctx, &su0, &sr_u0);
 
     let (sl0, sr0) = render_vm_with_stage_targets(vms.vm_lite, &in_l32, &in_r32, &zero_st)?;
     let y_star_l = mid_signal(&sl0, &sr0);
@@ -448,11 +549,17 @@ pub(super) fn solve_point_cp1_sample(
 
     if mse_ultra_zero <= 1.0e-10 * target_msq.max(1.0e-18) {
         let switch_options = extract_switch_options(inp.specs, &inp.phys_controls);
-        return Ok(Cp1ControlSample {
+        return Ok(GraControlSample {
             phys_controls: inp.phys_controls,
             switch_options,
             stage_targets_base: zero_st,
             stage_targets_ultra_delta: None,
+            z_stage_base: seed.z_stage,
+            z_stage_ultra_delta: None,
+            g_edge_base: seed.g_edge,
+            g_edge_ultra_delta: None,
+            op_t_q_base: seed.op_t_q,
+            op_t_q_ultra_delta: None,
         });
     }
 
@@ -488,23 +595,29 @@ pub(super) fn solve_point_cp1_sample(
         r: sr_u0,
         mse: mse_ultra_zero,
         score: score_ultra_zero,
+        uatt: uatt_ultra_zero,
     };
     let cur = if inp.dispatch_base16_only {
         zero_state
     } else {
-        run_pass0_broadband_scale(&inp, vms.vm_ultra, &mut score_ctx, &adj_slices, zero_state)?
+        run_pass0_broadband_scale(
+            &inp,
+            vms.vm_ultra,
+            &mut score_ctx,
+            &adj_slices,
+            &seed.z_stage,
+            zero_state,
+        )?
     };
 
-    let tgt_scale = target_msq.max(1.0e-18);
-    let pass0_explained_nearly_all = cur.mse <= PASS0_EARLY_EXIT_REL_RESID * mse_ultra_zero;
-    let keep_pass0 = pass0_explained_nearly_all
-        && (cur.mse <= PASS0_EARLY_EXIT_NESR * tgt_scale
-            || (!broadband_adj && cur.mse <= PASS0_NARROWBAND_KEEP_NESR * tgt_scale));
-    let st_final = if keep_pass0 {
-        cur.st
-    } else {
-        refine_full_slots_pass1_and_pass2(&inp, vms, &mut score_ctx, &adj_slices, cur)?
-    };
+    let st_final = refine_full_slots_pass1_and_pass2(
+        &inp,
+        vms,
+        &mut score_ctx,
+        &adj_slices,
+        &seed.z_stage,
+        cur,
+    )?;
 
     let (st_base, st_ultra_delta) = {
         let lite_ctx = LiteGuardCtx {
@@ -528,11 +641,17 @@ pub(super) fn solve_point_cp1_sample(
 
     let switch_options = extract_switch_options(inp.specs, &inp.phys_controls);
 
-    Ok(Cp1ControlSample {
+    Ok(GraControlSample {
         phys_controls: inp.phys_controls,
         switch_options,
         stage_targets_base: st_base,
         stage_targets_ultra_delta: st_ultra_delta,
+        z_stage_base: seed.z_stage,
+        z_stage_ultra_delta: None,
+        g_edge_base: seed.g_edge,
+        g_edge_ultra_delta: None,
+        op_t_q_base: seed.op_t_q,
+        op_t_q_ultra_delta: None,
     })
 }
 
@@ -631,7 +750,7 @@ mod tests {
             vm_ultra: &mut vm_ultra,
             vm_lite: &mut vm_lite,
         };
-        let samp = solve_point_cp1_sample(
+        let samp = solve_point_gra_sample(
             PointSolveInputs {
                 runner: &runner,
                 base_ultra: &base_ultra,
@@ -647,6 +766,7 @@ mod tests {
                 specs: &specs,
                 bank: &bank,
             },
+            &GraPointSeed::default(),
             &mut vms,
         )
         .expect("31-slot adjoint sample solve should succeed");

@@ -6,6 +6,7 @@
 //!    paired with monotone-gated VarPro refresh and `BestUntilDiminishingReturns` stopping.
 //! 4. **Phase 2D:** Conditioned `u`-space STE `fp16` QAT polish under monotone non-regression.
 
+mod contrastive_film;
 mod phase2a;
 mod windows;
 
@@ -21,7 +22,7 @@ use dnam_vm::Tier;
 use super::super::model::{SonaModelF64, StereoTrainingPairs};
 use super::super::progress::AtomicDnprProgress;
 use super::matryoshka::{MatryoshkaEvalCtx, eval_joint_matryoshka_and_grad, expand_model_to_tier};
-use super::prescreen::tier_index_for_quads;
+use super::prescreen::{init_universal_multiscale_core_quads, tier_index_for_quads};
 use super::theta::{TIER_QUADS, has_active_op_t};
 use super::{DIMINISHING_RETURNS_DELTA_DB, Pass2OptConfig};
 use phase2a::run_phase2a;
@@ -30,6 +31,7 @@ use windows::{
     eval_single_tier_with_grad, eval_tier_prefix_metrics, is_pass2_metrics_acceptable,
     phase2_layout_for_tier, publish_progress, refresh_active_tiers_varpro,
     refresh_lower_tiers_varpro_full, run_phase2d_guarded_qat,
+    sync_tier_overrides_readouts_from_model,
 };
 
 /// Raw outcome of the hybrid Phase 2A–2D pipeline prior to timing annotation.
@@ -79,8 +81,8 @@ fn run_phase2b_progressive_adamw(
     let mut total_steps = if ctx.fast_mode {
         ctx.config
             .adamw_steps
-            .min(ctx.config.max_epochs.max(1) * 4)
-            .max(stages.len())
+            .min(ctx.config.max_epochs.max(2) * 4)
+            .max(stages.len() * 3)
     } else {
         ctx.config.adamw_steps.max(stages.len() * 4)
     };
@@ -96,8 +98,16 @@ fn run_phase2b_progressive_adamw(
     let initial_snapshot = model.clone();
 
     let adamw_cfg = AdamWConfig {
-        lr_max: 3.0e-3,
-        lr_min: 1.0e-4,
+        lr_max: if ctx.has_contrastive() {
+            3.0e-3
+        } else {
+            6.0e-3
+        },
+        lr_min: if ctx.has_contrastive() {
+            1.0e-4
+        } else {
+            5.0e-4
+        },
         warmup_steps: (total_steps / 10).min(4),
         beta1: 0.9,
         beta2: 0.999,
@@ -105,6 +115,15 @@ fn run_phase2b_progressive_adamw(
         weight_decay: 0.0,
         grad_clip_norm: 10.0,
     };
+
+    if !linear_only
+        && use_joint
+        && model.core_quads[1..]
+            .iter()
+            .all(|q| q.adaa_drive.iter().all(|&d| d.abs() < 1.0e-9))
+    {
+        init_universal_multiscale_core_quads(model, ctx.config.sample_rate_hz);
+    }
 
     let single_chunk = chunks.len() == 1;
     let mut global_step = 0_usize;
@@ -135,7 +154,7 @@ fn run_phase2b_progressive_adamw(
         let q_t = TIER_QUADS[stage_ti];
         let has_op_t = has_active_op_t(model, q_t);
         let include_extras = has_op_t || model.active_kautz_pairs > 0;
-        let include_readouts = has_op_t || linear_only;
+        let include_readouts = true;
         let layout = phase2_layout_for_tier(
             model,
             stage_ti,
@@ -173,6 +192,7 @@ fn run_phase2b_progressive_adamw(
 
             space.decode(&u, &mut x, &mut jac);
             layout.unpack(&x, &mut work_model);
+            sync_tier_overrides_readouts_from_model(&mut work_model, stage_ti);
             let step_loss = if use_joint && stage_ti > 0 {
                 let res = eval_joint_matryoshka_and_grad(
                     &MatryoshkaEvalCtx {
@@ -224,18 +244,22 @@ fn run_phase2b_progressive_adamw(
             if (local_step + 1) % refresh_every == 0 || local_step + 1 == stage_steps {
                 space.decode(&u, &mut x, &mut jac);
                 layout.unpack(&x, &mut work_model);
-                refresh_active_tiers_varpro(
-                    ctx,
-                    Some(win),
-                    weights,
-                    &mut work_model,
-                    stage_ti,
-                    use_joint,
-                )?;
-                adamw.reset_moments_mask(&ro_mask);
-                if include_readouts {
-                    let (re_x, _) = layout.pack(&work_model);
-                    space.encode(&re_x, &mut u);
+                sync_tier_overrides_readouts_from_model(&mut work_model, stage_ti);
+                let win_covers_signal = win.len() * 2 >= ctx.pairs.aligned_len();
+                if win_covers_signal {
+                    refresh_active_tiers_varpro(
+                        ctx,
+                        Some(win),
+                        weights,
+                        &mut work_model,
+                        stage_ti,
+                        use_joint,
+                    )?;
+                    adamw.reset_moments_mask(&ro_mask);
+                    if include_readouts {
+                        let (re_x, _) = layout.pack(&work_model);
+                        space.encode(&re_x, &mut u);
+                    }
                 }
                 let post_loss = if use_joint && stage_ti > 0 {
                     eval_joint_matryoshka_and_grad(
@@ -330,13 +354,9 @@ fn run_phase2c_ssbroyden(
     let use_joint = ctx.config.use_progressive_matryoshka && final_ti > 0;
     let weights = UattLossWeights::homotopy_at(1.0);
     let n = ctx.pairs.aligned_len();
-    let block_len = if ctx.fast_mode {
-        n.min(2_048)
-    } else {
-        n.min(4_096)
-    };
+    let block_len = n.min(4_096);
     let max_blocks = if ctx.fast_mode {
-        1
+        if n > 8_192 { 2 } else { 1 }
     } else if linear_only {
         ctx.config.max_epochs.div_ceil(4).clamp(1, 4)
     } else {
@@ -346,7 +366,7 @@ fn run_phase2c_ssbroyden(
     let iters_per_block = if ctx.fast_mode {
         ctx.config
             .ssbroyden_block_iters
-            .min(ctx.config.max_epochs.max(2))
+            .min(ctx.config.max_epochs.clamp(4, 6))
     } else {
         ctx.config.ssbroyden_block_iters.clamp(4, 25)
     };
@@ -367,7 +387,7 @@ fn run_phase2c_ssbroyden(
         let q_t = TIER_QUADS[final_ti];
         let has_op_t = has_active_op_t(&work_model, q_t);
         let include_extras = has_op_t || work_model.active_kautz_pairs > 0;
-        let include_readouts = has_op_t || linear_only;
+        let include_readouts = true;
         let layout = phase2_layout_for_tier(
             &work_model,
             final_ti,
@@ -404,6 +424,7 @@ fn run_phase2c_ssbroyden(
             &ssb_cfg,
             |cand_x, grad_opt| {
                 layout.unpack(cand_x, &mut cand_model);
+                sync_tier_overrides_readouts_from_model(&mut cand_model, final_ti);
                 if use_joint {
                     let out = eval_joint_matryoshka_and_grad(
                         &MatryoshkaEvalCtx {
@@ -443,7 +464,10 @@ fn run_phase2c_ssbroyden(
         *global_epochs += res.iters_run.max(1);
 
         layout.unpack(&res.best_params, &mut cand_model);
-        refresh_active_tiers_varpro(ctx, None, weights, &mut cand_model, final_ti, use_joint)?;
+        sync_tier_overrides_readouts_from_model(&mut cand_model, final_ti);
+        if !ctx.has_contrastive() {
+            refresh_active_tiers_varpro(ctx, None, weights, &mut cand_model, final_ti, use_joint)?;
+        }
         let (cand_obj, cand_loss, cand_besr_db) =
             eval_full_capsule_metrics(ctx, &cand_model, use_joint, weights)?;
         let accepted = is_pass2_metrics_acceptable(
@@ -497,6 +521,7 @@ pub(super) fn run_hybrid_pass2_optimize(
     model: &mut SonaModelF64,
     pairs: StereoTrainingPairs<'_>,
     noise_pair: Option<(&[f64], &[f64])>,
+    contrastive: Option<super::ContrastiveStemsSpec<'_>>,
     config: Pass2OptConfig,
     progress: Option<&AtomicDnprProgress>,
 ) -> Result<HybridRunOutcome, TrainError> {
@@ -546,14 +571,47 @@ pub(super) fn run_hybrid_pass2_optimize(
         max_tier,
         fast_mode,
         progress,
+        contrastive,
     };
 
     let (mut work_model, winning_seed_index, linear_only) = run_phase2a(&ctx, model)?;
     publish_progress(progress, 50, 0, 1, f64::INFINITY, Tier::Lite);
 
     let mut epochs_run = 0_usize;
-    let phase2b_metrics =
-        run_phase2b_progressive_adamw(&ctx, &mut work_model, &mut epochs_run, linear_only)?;
+    let film_ctx = if let Some(spec) = ctx.contrastive {
+        let n_aligned = ctx.pairs.aligned_len();
+        let sr = if work_model.sample_rate_hz.is_finite() && work_model.sample_rate_hz > 0.0 {
+            work_model.sample_rate_hz
+        } else {
+            48_000.0
+        };
+        let c_ctx = contrastive_film::ContrastiveFilmContext::from_specs(
+            &ctx.pairs.in_l[..n_aligned],
+            &ctx.pairs.in_r[..n_aligned],
+            &ctx.pairs.target_l[..n_aligned],
+            &ctx.pairs.target_r[..n_aligned],
+            &spec,
+            sr,
+            ctx.warmup,
+        )?;
+        if c_ctx.has_representatives() {
+            Some(c_ctx)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let phase2b_metrics = if let Some(ref c_ctx) = film_ctx {
+        contrastive_film::run_phase2b_contrastive_adamw(
+            &ctx,
+            c_ctx,
+            &mut work_model,
+            &mut epochs_run,
+        )?
+    } else {
+        run_phase2b_progressive_adamw(&ctx, &mut work_model, &mut epochs_run, linear_only)?
+    };
     let (phase2c_loss, phase2c_besr_db, converged) = run_phase2c_ssbroyden(
         &ctx,
         &mut work_model,

@@ -3,6 +3,7 @@
 //! `#3 EnvOT` / `TF-Sinkhorn`, and `R = 3` Repeatability Baselines
 //! (`ref[qual.uatt.erblet-frame]`, `ref[qual.uatt.repeatability]`, `ref[qual.uatt.eight-domains]`).
 
+pub mod contrastive_film;
 pub mod env_ot;
 pub mod erblet;
 pub mod loss;

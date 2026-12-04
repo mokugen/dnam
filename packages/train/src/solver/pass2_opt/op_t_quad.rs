@@ -3,144 +3,28 @@
 //! `ref[train.pipeline.backbone-trajectory-opt]`).
 
 pub(crate) mod adjoint;
+pub(crate) mod bank;
 pub(crate) mod forward;
+pub(crate) mod grads;
 
 use dnam_kernels::{TANK_MAX_G_LIN_F32, TANK_MAX_V_CEIL_F32};
 
 use super::super::model::TransportQuadF64;
 use adjoint::OpTQuadReverseState;
+pub(crate) use bank::{
+    OpTBankEvalSpec, eval_op_t_bank_stereo_and_adjoint,
+    eval_op_t_bank_stereo_with_cb_lfo_and_adjoint,
+};
 use forward::{
     OpTForwardWorkspace, OpTOutTarget, OpTQuadStepState, OpTResolvedParams,
     eval_op_t_quad_forward_into,
 };
+pub use grads::{
+    CbLfoBindingCandidate, OP_T_CB_LFO_MATCH_TOL_HZ, OpTCbLfoContext, OpTQuadAdjointGrads,
+    OpTQuadAdjointSlices, match_op_t_lfo_lanes_to_control_bus,
+};
 
-/// Exact `38`-parameter gradients for one [`TransportQuadF64`] in canonical wire/theta order.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct OpTQuadAdjointGrads {
-    /// Gradient wrt base delay lengths in 48 kHz samples (`4` lanes).
-    pub d_delay_samples: [f64; 4],
-    /// Gradient wrt ramp span widths in 48 kHz samples (`4` lanes).
-    pub d_ramp_spans_samples: [f64; 4],
-    /// Gradient wrt raw feedback loop gain.
-    pub d_g_loop: f64,
-    /// Gradient wrt loop DC blocker pole (`48 kHz`).
-    pub d_r_dc: f64,
-    /// Gradient wrt loop damping pole (`48 kHz`).
-    pub d_damp_pole: f64,
-    /// Gradient wrt modulation LFO frequency (`Hz`).
-    pub d_lfo_rate_hz: f64,
-    /// Gradient wrt grain/delay ramp frequency (`Hz`).
-    pub d_ramp_rate_hz: f64,
-    /// Gradient wrt LFO depth (`4` lanes).
-    pub d_lfo_depths: [f64; 4],
-    /// Gradient wrt loop injection gains (`4` lanes).
-    pub d_input_gains: [f64; 4],
-    /// Gradient wrt embedded Schroeder allpass coefficients (`4` lanes).
-    pub d_allpass_g: [f64; 4],
-    /// Gradient wrt Hadamard/SO(4) feedback rotation angle.
-    pub d_fb_psi: f64,
-    /// Gradient wrt cubic soft-saturator knee parameter.
-    pub d_sigma_knee: f64,
-    /// Gradient wrt freeze mix `[0, 0.999]`.
-    pub d_freeze_mix: f64,
-    /// Gradient wrt dual-tap window depth `[0, 1]`.
-    pub d_window_depth: f64,
-    /// Gradient wrt read/write paraunitary scattering angle.
-    pub d_scat_psi: f64,
-    /// Gradient wrt left wet output tap weights (`4` lanes).
-    pub d_wet_tap_l: [f64; 4],
-    /// Gradient wrt right wet output tap weights (`4` lanes).
-    pub d_wet_tap_r: [f64; 4],
-    /// Gradient wrt per-lane LFO rate multipliers (`4` lanes).
-    pub d_lfo_rate_ratio: [f64; 4],
-    /// Gradient wrt bound `ControlBus` LFO base frequencies (`4` LFOs, Hz).
-    pub d_cb_lfo_hz: [f64; 4],
-    /// Gradient wrt bound `ControlBus` LFO Chebyshev-2 skews (`4` LFOs, `[-1, 1]`).
-    pub d_cb_lfo_skew: [f64; 4],
-}
-
-/// Optional `ControlBus` Quad-LFO metadata supplied to `Op-T` evaluation for bound lanes
-/// (`lfo_lane_src[k] in 1..=4`, `ref[dsp.op-t.lfo.lane-binding]`).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct OpTCbLfoContext {
-    /// Base `ControlBus` LFO frequencies (`Hz` in `[0.0, 16.0]`) for LFOs `0..4`.
-    pub lfo_base_hz: [f64; 4],
-    /// Chebyshev-2 LFO skew parameters (`[-1.0, 1.0]`) for LFOs `0..4`.
-    pub lfo_skew: [f64; 4],
-    /// `3 kHz` control stride in host frames when `ControlBus` ticks at `t = 0` (`0` if inactive).
-    pub ctrl_stride_frames: usize,
-}
-
-/// Frequency-matching tolerance (`0.08 Hz`) for automatic `ControlBus` LFO lane binding (`ADR-0028 §4.2`).
-pub const OP_T_CB_LFO_MATCH_TOL_HZ: f64 = 0.08;
-
-/// Descriptor for one `ControlBus` LFO candidate evaluated by [`match_op_t_lfo_lanes_to_control_bus`].
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct CbLfoBindingCandidate {
-    /// Oscillator base rate in `Hz` (`[0.0, 16.0]`).
-    pub freq_hz: f64,
-    /// True when this `ControlBus` LFO also modulates SVF/AM/`g_edge` or undergoes Stage-C inertia.
-    pub eligible_for_op_t_binding: bool,
-}
-
-/// Matches active `Op-T` lane frequencies `f_lane[0..4]` to the closest eligible `ControlBus`
-/// LFO `j in 0..4` within [`OP_T_CB_LFO_MATCH_TOL_HZ`] (`0.08 Hz`), packing `(j + 1)` into
-/// `tq.lfo_lane_src_packed` and locking `tq.lfo_rate_ratio[k] = 1.0` for bound lanes.
-pub fn match_op_t_lfo_lanes_to_control_bus(
-    tq: &mut TransportQuadF64,
-    candidates: &[CbLfoBindingCandidate; 4],
-) -> u16 {
-    let cb_hz = candidates.map(|c| {
-        if c.freq_hz.is_finite() {
-            c.freq_hz.clamp(0.0, 16.0)
-        } else {
-            0.0
-        }
-    });
-    let mut packed = 0_u16;
-    for k in 0..4 {
-        if tq.lfo_depths[k].abs() <= 1.0e-12 {
-            continue;
-        }
-        let f_lane = tq.effective_lane_lfo_hz(k, &cb_hz);
-        if f_lane <= 0.0 {
-            continue;
-        }
-        let mut best: Option<(usize, f64)> = None;
-        for (j, cand) in candidates.iter().enumerate() {
-            if !cand.eligible_for_op_t_binding || cb_hz[j] <= 0.0 {
-                continue;
-            }
-            let diff = (f_lane - cb_hz[j]).abs();
-            if diff <= OP_T_CB_LFO_MATCH_TOL_HZ
-                && best.is_none_or(|(_, best_diff)| diff < best_diff - 1.0e-12)
-            {
-                best = Some((j, diff));
-            }
-        }
-        if let Some((j, _)) = best {
-            packed |= ((j as u16) + 1) << (k * 4);
-            tq.lfo_rate_ratio[k] = 1.0;
-        }
-    }
-    tq.lfo_lane_src_packed = TransportQuadF64::sanitize_lfo_lane_src_packed(packed);
-    tq.lfo_lane_src_packed
-}
-
-/// Optional reverse-time adjoint inputs and gradient destinations for `Op-T`.
-#[derive(Debug)]
-pub struct OpTQuadAdjointSlices<'a> {
-    /// Reverse sensitivity wrt left wet output `[0..n]`.
-    pub d_out_l: &'a [f64],
-    /// Reverse sensitivity wrt right wet output `[0..n]`.
-    pub d_out_r: &'a [f64],
-    /// Optional accumulator for reverse sensitivity wrt left input `[0..n]`.
-    pub grad_x_l: Option<&'a mut [f64]>,
-    /// Optional accumulator for reverse sensitivity wrt right input `[0..n]`.
-    pub grad_x_r: Option<&'a mut [f64]>,
-}
-
-/// Returns `true` when any delay/feedback/tap path on `tq` is active.
+/// Returns `true` when any delay/feedback/tap/coupling path on `tq` is active.
 #[inline]
 #[must_use]
 pub(crate) fn is_op_t_quad_active(tq: &TransportQuadF64) -> bool {
@@ -150,20 +34,21 @@ pub(crate) fn is_op_t_quad_active(tq: &TransportQuadF64) -> bool {
         .chain(&tq.wet_tap_l)
         .chain(&tq.wet_tap_r)
         .any(|&v| v.abs() > 1.0e-12);
-    any_inj_or_wet || tq.g_loop.abs() > 1.0e-12
+    any_inj_or_wet
+        || tq.g_loop.abs() > 1.0e-12
+        || tq.alpha_sum_fb.abs() > 1.0e-12
+        || tq.m_series.iter().any(|&v| v.abs() > 1.0e-12)
 }
 
 /// Returns `true` when `tq` has both a non-zero input injection gain and a non-zero stereo wet
-/// output tap, which is necessary and sufficient for non-zero forward wet output.
+/// output tap (scaled by `m_tap`), which is necessary for standalone uncoupled wet output.
 #[inline]
 #[must_use]
 pub(crate) fn has_wet_op_t_output(tq: &TransportQuadF64) -> bool {
     let has_in = tq.input_gains.iter().any(|&v| v.abs() > 1.0e-12);
-    let has_wet = tq
-        .wet_tap_l
-        .iter()
-        .chain(&tq.wet_tap_r)
-        .any(|&v| v.abs() > 1.0e-12);
+    let has_wet = (0..4).any(|k| {
+        tq.m_tap[k] != 0.0 && (tq.wet_tap_l[k].abs() > 1.0e-12 || tq.wet_tap_r[k].abs() > 1.0e-12)
+    });
     has_in && has_wet
 }
 
@@ -379,13 +264,13 @@ pub(crate) fn eval_op_t_quad_with_cb(
 }
 
 #[derive(Clone, Copy)]
-struct OpTQuadEvalCtx<'a> {
-    d_v_read_cb: Option<&'a [[f64; 4]]>,
-    wet_dc_pole_48k: f64,
-    cb_lfo: &'a OpTCbLfoContext,
+pub(super) struct OpTQuadEvalCtx<'a> {
+    pub(super) d_v_read_cb: Option<&'a [[f64; 4]]>,
+    pub(super) wet_dc_pole_48k: f64,
+    pub(super) cb_lfo: &'a OpTCbLfoContext,
 }
 
-fn eval_op_t_quad_with_cb_and_lfo(
+pub(super) fn eval_op_t_quad_with_cb_and_lfo(
     x_l: &[f64],
     x_r: &[f64],
     tq: &TransportQuadF64,
@@ -457,120 +342,6 @@ fn eval_op_t_quad_with_cb_and_lfo(
     }
     let grads = rev.finalize(&fwd);
     (out_l, out_r, grads)
-}
-
-/// Evaluates all `1..=active_quads` `TransportQuad`s in parallel (`Op-T` End-of-Frame summation)
-/// with optional joint reverse BPTT into `[OpTQuadAdjointGrads; 4]` and `(grad_x_l, grad_x_r)`.
-pub(crate) fn eval_op_t_bank_stereo_and_adjoint(
-    x_l: &[f64],
-    x_r: &[f64],
-    quads: &[TransportQuadF64; 4],
-    active_quads: usize,
-    sample_rate_hz: f64,
-    wet_dc_pole_48k: f64,
-    adj_opt: Option<OpTQuadAdjointSlices<'_>>,
-) -> (Vec<f64>, Vec<f64>, [OpTQuadAdjointGrads; 4]) {
-    let cb_default = OpTCbLfoContext::default();
-    eval_op_t_bank_stereo_with_cb_lfo_and_adjoint(
-        (x_l, x_r),
-        quads,
-        OpTBankEvalSpec {
-            active_quads,
-            sample_rate_hz,
-            wet_dc_pole_48k,
-            cb_lfo: &cb_default,
-        },
-        adj_opt,
-    )
-}
-
-/// Configuration for evaluating the `1..=4` `TransportQuad` bank with `ControlBus` Quad-LFOs.
-#[derive(Clone, Copy)]
-pub(crate) struct OpTBankEvalSpec<'a> {
-    pub active_quads: usize,
-    pub sample_rate_hz: f64,
-    pub wet_dc_pole_48k: f64,
-    pub cb_lfo: &'a OpTCbLfoContext,
-}
-
-/// Evaluates all `1..=active_quads` `TransportQuad`s in parallel with `ControlBus` Quad-LFO
-/// bindings (`OpTCbLfoContext`) and optional joint reverse BPTT.
-pub(crate) fn eval_op_t_bank_stereo_with_cb_lfo_and_adjoint(
-    inputs: (&[f64], &[f64]),
-    quads: &[TransportQuadF64; 4],
-    spec: OpTBankEvalSpec<'_>,
-    mut adj_opt: Option<OpTQuadAdjointSlices<'_>>,
-) -> (Vec<f64>, Vec<f64>, [OpTQuadAdjointGrads; 4]) {
-    let (x_l, x_r) = inputs;
-    let n = x_l.len().min(x_r.len());
-    let mut out_l = vec![0.0_f64; n];
-    let mut out_r = vec![0.0_f64; n];
-    let mut all_grads = [OpTQuadAdjointGrads::default(); 4];
-    if n == 0 {
-        return (out_l, out_r, all_grads);
-    }
-    if adj_opt.is_none() {
-        let mut ws = OpTForwardWorkspace::default();
-        for q in 0..spec.active_quads.min(4) {
-            if !has_wet_op_t_output(&quads[q]) {
-                continue;
-            }
-            let resolved = OpTResolvedParams::from_quad_with_os_and_cb(
-                &quads[q],
-                spec.sample_rate_hz,
-                n,
-                spec.wet_dc_pole_48k,
-                (0, [0.0; 4], spec.cb_lfo),
-            );
-            eval_op_t_quad_forward_into(
-                &resolved,
-                (Some(&x_l[..n]), Some(&x_r[..n])),
-                n,
-                None,
-                &mut ws,
-                OpTOutTarget::Stereo {
-                    out_l: &mut out_l,
-                    out_r: &mut out_r,
-                    add: true,
-                },
-            );
-        }
-        return (out_l, out_r, all_grads);
-    }
-    for q in 0..spec.active_quads.min(4) {
-        let active = if adj_opt.is_some() {
-            is_op_t_quad_active(&quads[q])
-        } else {
-            has_wet_op_t_output(&quads[q])
-        };
-        if !active {
-            continue;
-        }
-        let adj = adj_opt.as_mut().map(|a| OpTQuadAdjointSlices {
-            d_out_l: a.d_out_l,
-            d_out_r: a.d_out_r,
-            grad_x_l: a.grad_x_l.as_deref_mut().map(|s| &mut s[..n]),
-            grad_x_r: a.grad_x_r.as_deref_mut().map(|s| &mut s[..n]),
-        });
-        let (ql, qr, qg) = eval_op_t_quad_with_cb_and_lfo(
-            x_l,
-            x_r,
-            &quads[q],
-            spec.sample_rate_hz,
-            adj,
-            OpTQuadEvalCtx {
-                d_v_read_cb: None,
-                wet_dc_pole_48k: spec.wet_dc_pole_48k,
-                cb_lfo: spec.cb_lfo,
-            },
-        );
-        for t in 0..n {
-            out_l[t] += ql[t];
-            out_r[t] += qr[t];
-        }
-        all_grads[q] = qg;
-    }
-    (out_l, out_r, all_grads)
 }
 
 #[cfg(test)]

@@ -210,13 +210,20 @@ pub fn audit_gra_bibo_hull_12ch_f32<
     }
 
     let r_trust = clamp_finite_f32(weights.trust_radius, TRUST_RAD_MIN, TRUST_RAD_MAX, 2.0);
-    let rho_max = recip_nr3_pos_f32(1.0_f32 + PADE_DEN_MIN) * UPPER_SLACK_F32;
 
     let mut y_rat_bound = [0.0_f32; GRA_MAX_M];
     for k in 0..m {
         all_inputs_finite &= slice_all_finite(&weights.w_num[k][..d]);
+        let grp = weights.profile.pade_group(k);
+        let den_bnd = if grp < r_pade {
+            blockwise_cauchy_schwarz_norm_f32(&weights.w_den[grp], d) * r_trust
+        } else {
+            0.0_f32
+        };
+        let eff_den = (1.0_f32 - den_bnd).max(1.0_f32 + PADE_DEN_MIN);
+        let rho_grp_max = recip_nr3_pos_f32(eff_den) * UPPER_SLACK_F32;
         let bnorm = blockwise_cauchy_schwarz_norm_f32(&weights.w_num[k], d);
-        y_rat_bound[k] = rho_max * bnorm * r_trust;
+        y_rat_bound[k] = rho_grp_max * bnorm * r_trust;
     }
 
     let mut dyn_bound = [0.0_f32; 8];
@@ -625,5 +632,30 @@ mod tests {
             assert!(!rep.is_bibo_safe, "{label} must fail BIBO audit");
             assert_eq!(rep.violating_count, GRA_OUT_DELTA_DIM, "{label}");
         }
+    }
+
+    #[test]
+    fn test_bibo_hull_uses_exact_per_group_pade_denominator_bound() {
+        let mut w = GraWeights::<8, 8, 8, 4>::zeros(GraTierProfile::Lite);
+        w.active = true;
+        w.xi_dim = 2;
+        w.trust_radius = 1.0;
+        w.anchor_margin = 1.0;
+        w.has_rat_direct = true;
+        w.w_num[1][0] = 1.0;
+        w.w_num[2][1] = 1.0;
+        // `slot 1` min is `-0.8`: amplitude `0.5` is BIBO-safe at `rho = 1.0` when `w_den == 0`.
+        w.w_rat_direct[1][1] = -0.5;
+        let bounds = GraStageTargetBoundsF32::canonical_v4(5.0);
+        let rep_zero_den = audit_gra_bibo_hull_f32(&w, &bounds, [0.0; 4], [0.0; 4]);
+        assert!(rep_zero_den.is_bibo_safe);
+        assert!(rep_zero_den.y_rat_bound[1] <= 1.01);
+        assert!(rep_zero_den.y_rat_bound[2] <= 1.01);
+
+        // Raising `w_den` on group 1 widens `y_rat_bound[1]` (`grp == 1`) without inflating `y_rat_bound[2]` (`grp == 2`).
+        w.w_den[1][0] = 0.5;
+        let rep_grp1_den = audit_gra_bibo_hull_f32(&w, &bounds, [0.0; 4], [0.0; 4]);
+        assert!((rep_grp1_den.y_rat_bound[1] - 2.0).abs() < 0.02);
+        assert!(rep_grp1_den.y_rat_bound[2] <= 1.01);
     }
 }

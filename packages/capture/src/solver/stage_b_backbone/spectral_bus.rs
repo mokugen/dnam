@@ -5,29 +5,36 @@
 //! bypass) for parametric EQ, tone, and voicing controls discovered strictly from off-center
 //! `STMC` wet audio divergence (`REQ-1.6`, `REQ-1.9`).
 
+mod builder;
 mod pivot;
 
+use builder::{
+    SpectralBusCandSpec, eval_vm_lite_ultra_uatt, new_spectral_bus_uatt_cache,
+    solve_spectral_bus_candidate,
+};
 pub(crate) use pivot::detect_offcenter_spectral_pivot_hz;
+#[cfg(test)]
 use pivot::{MAX_PIVOT_HZ, MIN_PIVOT_HZ};
 
 use dnam_engine::schema::DnamError;
-use dnam_train::{
-    CoreQuadF64, InterBlockTileF64, NUM_CORE_QUADS_ULTRA, Pass3VarProOptions, Pass3VarProReport,
-    Pass5EmitConfig, SonaModelF64, StereoTrainingPairs, TrainRunner, encode_model_to_dnam_bin,
-    run_pass3_varpro_readout_with_options,
-};
-use dnam_vm::math::DefaultMathBackend;
-use dnam_vm::{SONA_INTERBLOCK_TILES, SonaVm, Tier};
+use dnam_train::perceptual::UattFastCertMetrics;
+use dnam_train::{SonaModelF64, StereoTrainingPairs, TrainRunner};
 
 const DEDICATED_ADAA_DRIVE: f64 = 1.0 / 32.0;
 const DEDICATED_PRE_DIR_WEIGHT: f64 = -24.0;
 const DEDICATED_PRE_BAND_WEIGHT: f64 = 48.0;
-const SPECTRAL_BUS_STAR_ESR_MAX_DB: f64 = -20.0;
-const PURE_SPECTRAL_BUS_SUFFICIENT_ESR_DB: f64 = -48.0;
-const HYBRID_OS2X_TRIGGER_ESR_DB: f64 = -38.0;
-const HYBRID_OS2X_MIN_IMPROVE_DB: f64 = 2.0;
-const HYBRID_OS2X_MAX_LITE_REGRESS_DB: f64 = 0.5;
-const PURE_BUS_PARSIMONY_MARGIN_DB: f64 = 1.0;
+const HYBRID_OS2X_MIN_PHASE_IMPROVE_DB: f64 = 1.0;
+const HYBRID_OS2X_MIN_LTAS_IMPROVE_DB: f64 = 0.03;
+const HYBRID_OS2X_MIN_DYN_IMPROVE_DB: f64 = 0.05;
+const HYBRID_OS2X_MAX_PHASE_REGRESS_DB: f64 = 0.5;
+const HYBRID_OS2X_MAX_LTAS_REGRESS_DB: f64 = 0.03;
+const HYBRID_OS2X_MAX_DYN_REGRESS_DB: f64 = 0.05;
+const PURE_PARSIMONY_PHASE_MARGIN_DB: f64 = 3.5;
+const PURE_PARSIMONY_LTAS_MARGIN_DB: f64 = 0.08;
+const PURE_PARSIMONY_DYN_MARGIN_DB: f64 = 0.08;
+const BASE_COMMIT_PHASE_REGRESS_DB: f64 = 2.0;
+const BASE_COMMIT_LTAS_REGRESS_DB: f64 = 0.08;
+const BASE_COMMIT_DYN_REGRESS_DB: f64 = 0.08;
 
 const _: () = assert!(
     DEDICATED_ADAA_DRIVE > 0.0
@@ -36,241 +43,119 @@ const _: () = assert!(
         && DEDICATED_PRE_DIR_WEIGHT >= -64.0
         && DEDICATED_PRE_BAND_WEIGHT == -2.0 * DEDICATED_PRE_DIR_WEIGHT
         && DEDICATED_PRE_BAND_WEIGHT <= 64.0
-        && PURE_SPECTRAL_BUS_SUFFICIENT_ESR_DB < HYBRID_OS2X_TRIGGER_ESR_DB
-        && HYBRID_OS2X_TRIGGER_ESR_DB < -34.0
-        && -34.0 < SPECTRAL_BUS_STAR_ESR_MAX_DB
-        && HYBRID_OS2X_MIN_IMPROVE_DB > 0.0
-        && HYBRID_OS2X_MAX_LITE_REGRESS_DB > 0.0
-        && PURE_BUS_PARSIMONY_MARGIN_DB > 0.0
+        && HYBRID_OS2X_MIN_PHASE_IMPROVE_DB > 0.0
+        && HYBRID_OS2X_MIN_LTAS_IMPROVE_DB > 0.0
+        && HYBRID_OS2X_MIN_DYN_IMPROVE_DB > 0.0
+        && HYBRID_OS2X_MAX_PHASE_REGRESS_DB > 0.0
+        && HYBRID_OS2X_MAX_LTAS_REGRESS_DB > 0.0
+        && HYBRID_OS2X_MAX_DYN_REGRESS_DB > 0.0
+        && PURE_PARSIMONY_PHASE_MARGIN_DB > 0.0
+        && PURE_PARSIMONY_LTAS_MARGIN_DB > 0.0
+        && PURE_PARSIMONY_DYN_MARGIN_DB > 0.0
+        && BASE_COMMIT_PHASE_REGRESS_DB > 0.0
+        && BASE_COMMIT_LTAS_REGRESS_DB > 0.0
+        && BASE_COMMIT_DYN_REGRESS_DB > 0.0
 );
 
 #[inline]
-fn map_err(err: impl core::fmt::Display) -> DnamError {
-    DnamError::SchemaValidationError(format!("{err}"))
+fn uatt_is_finite(m: &UattFastCertMetrics) -> bool {
+    m.phase_lock_db.is_finite() && m.tone_ltas_db.is_finite() && m.dyn_env_db.is_finite()
 }
 
-fn eval_vm_lite_ultra_esr_db(
-    model: &SonaModelF64,
-    pairs: &StereoTrainingPairs<'_>,
-    warmup: usize,
-) -> Result<[f64; 2], DnamError> {
-    let (in_l, in_r, tgt_l, tgt_r) = (pairs.in_l, pairs.in_r, pairs.target_l, pairs.target_r);
-    let n = in_l.len().min(in_r.len()).min(tgt_l.len()).min(tgt_r.len());
-    let bin = encode_model_to_dnam_bin(
-        model,
-        Pass5EmitConfig {
-            calibrate_lufs_trims: false,
-            ..Pass5EmitConfig::default()
-        },
-    )
-    .map_err(map_err)?;
-    let in_l32: Vec<f32> = in_l[..n].iter().map(|&v| v as f32).collect();
-    let in_r32: Vec<f32> = in_r[..n].iter().map(|&v| v as f32).collect();
-    let mut esrs = [0.0_f64; 2];
-    for (idx, tier) in [Tier::Lite, Tier::Ultra].into_iter().enumerate() {
-        let mut vm = SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(
-            &bin,
-            tier,
-            model.sample_rate_hz as f32,
+#[inline]
+fn uatt_pair_finite(pair: &[UattFastCertMetrics; 2]) -> bool {
+    uatt_is_finite(&pair[0]) && uatt_is_finite(&pair[1])
+}
+
+#[inline]
+fn tier_within_margin(
+    cand: &UattFastCertMetrics,
+    ref_m: &UattFastCertMetrics,
+    phase_tol: f64,
+    ltas_tol: f64,
+    dyn_tol: f64,
+) -> bool {
+    cand.phase_lock_db <= ref_m.phase_lock_db + phase_tol
+        && cand.tone_ltas_db <= ref_m.tone_ltas_db + ltas_tol
+        && cand.dyn_env_db <= ref_m.dyn_env_db + dyn_tol
+}
+
+#[inline]
+fn should_adopt_os2x(cand_2x: &[UattFastCertMetrics; 2], cur: &[UattFastCertMetrics; 2]) -> bool {
+    if !uatt_pair_finite(cand_2x) {
+        return false;
+    }
+    if !uatt_pair_finite(cur) {
+        return true;
+    }
+    let lite_safe = tier_within_margin(
+        &cand_2x[0],
+        &cur[0],
+        HYBRID_OS2X_MAX_PHASE_REGRESS_DB,
+        HYBRID_OS2X_MAX_LTAS_REGRESS_DB,
+        HYBRID_OS2X_MAX_DYN_REGRESS_DB,
+    );
+    let ultra_safe = tier_within_margin(
+        &cand_2x[1],
+        &cur[1],
+        HYBRID_OS2X_MAX_PHASE_REGRESS_DB,
+        HYBRID_OS2X_MAX_LTAS_REGRESS_DB,
+        HYBRID_OS2X_MAX_DYN_REGRESS_DB,
+    );
+    let ultra_improves = cand_2x[1].phase_lock_db
+        < cur[1].phase_lock_db - HYBRID_OS2X_MIN_PHASE_IMPROVE_DB
+        || cand_2x[1].tone_ltas_db < cur[1].tone_ltas_db - HYBRID_OS2X_MIN_LTAS_IMPROVE_DB
+        || cand_2x[1].dyn_env_db < cur[1].dyn_env_db - HYBRID_OS2X_MIN_DYN_IMPROVE_DB;
+    lite_safe && ultra_safe && ultra_improves
+}
+
+#[inline]
+fn should_prefer_pure(
+    cand1: &[UattFastCertMetrics; 2],
+    best_hybrid: &[UattFastCertMetrics; 2],
+) -> bool {
+    if !uatt_pair_finite(cand1) {
+        return false;
+    }
+    if !uatt_pair_finite(best_hybrid) {
+        return true;
+    }
+    (0..2).all(|t| {
+        tier_within_margin(
+            &cand1[t],
+            &best_hybrid[t],
+            PURE_PARSIMONY_PHASE_MARGIN_DB,
+            PURE_PARSIMONY_LTAS_MARGIN_DB,
+            PURE_PARSIMONY_DYN_MARGIN_DB,
         )
-        .map_err(map_err)?;
-        let lat = vm.get_latency_samples();
-        let mut pad_l = in_l32.clone();
-        pad_l.resize(n + lat, 0.0);
-        let mut pad_r = in_r32.clone();
-        pad_r.resize(n + lat, 0.0);
-        let (mut ol, mut or) = (vec![0.0_f32; n + lat], vec![0.0_f32; n + lat]);
-        vm.process_block(&pad_l, &pad_r, &mut ol, &mut or)
-            .map_err(map_err)?;
-        let (mut sig_sq, mut err_sq) = (0.0_f64, 0.0_f64);
-        for t in warmup..n {
-            let dl = tgt_l[t] - f64::from(ol[t + lat]);
-            let dr = tgt_r[t] - f64::from(or[t + lat]);
-            sig_sq += tgt_l[t] * tgt_l[t] + tgt_r[t] * tgt_r[t];
-            err_sq += dl * dl + dr * dr;
-        }
-        esrs[idx] = if sig_sq <= 1.0e-18 {
-            if err_sq <= 1.0e-18 { -120.0 } else { 0.0 }
-        } else {
-            10.0 * (err_sq / sig_sq).max(1.0e-16).log10()
-        };
-    }
-    Ok(esrs)
-}
-
-fn select_quietest_lane_in_quad(model: &SonaModelF64, q: usize) -> usize {
-    let mut best_l = 3_usize;
-    let mut best_score = f64::INFINITY;
-    for l in (0..4).rev() {
-        let lane_idx = q * 4 + l;
-        let w_sum: f64 = model.w_ro[lane_idx].iter().map(|v| v.abs()).sum();
-        let score = model.core_quads[q].adaa_drive[l].abs()
-            + model.core_quads[q].wavefolder_mix[l].abs()
-            + model.core_quads[q].lru_kappa[l].abs()
-            + w_sum;
-        if score < best_score {
-            best_score = score;
-            best_l = l;
-        }
-    }
-    best_l
-}
-
-fn configure_spectral_bus_lanes(
-    cand: &mut SonaModelF64,
-    pivot_hz: f64,
-    clear_non_bus_core: bool,
-) -> u64 {
-    cand.pre_conv_u_gain = [0.0, 0.0];
-    cand.pre_conv_hp_gain = [0.0, 0.0];
-    cand.direct_s2_u_gain = [0.0, 0.0];
-    cand.direct_s2_hp_gain = [0.0, 0.0];
-    cand.active_fir_taps = cand.active_fir_taps.max(Tier::Ultra.early_fir_taps());
-
-    if clear_non_bus_core {
-        cand.core_quads.fill(CoreQuadF64::default());
-        cand.tiles.fill(InterBlockTileF64::default());
-        cand.op_p_to_core = [[0.0; 4]; NUM_CORE_QUADS_ULTRA];
-        cand.phasor_to_core = [[0.0; 4]; NUM_CORE_QUADS_ULTRA];
-        cand.w_ro = [[0.0; 12]; 40];
-    } else {
-        for row in &mut cand.w_ro {
-            row[0..6].fill(0.0);
-        }
-    }
-
-    let mut lane_mask = if clear_non_bus_core { u64::MAX } else { 0_u64 };
-    let core_sr_hz = if cand.sample_rate_hz <= 192_000.0 {
-        2.0 * cand.sample_rate_hz.max(8_000.0)
-    } else {
-        cand.sample_rate_hz
-    };
-    let svf_g = (core::f64::consts::PI * pivot_hz.clamp(MIN_PIVOT_HZ, MAX_PIVOT_HZ) / core_sr_hz)
-        .tan()
-        .clamp(1.0e-4, 4.0);
-
-    for q in 0..4 {
-        let l_q = if clear_non_bus_core {
-            3
-        } else {
-            select_quietest_lane_in_quad(cand, q)
-        };
-        lane_mask |= 1_u64 << (q * 4 + l_q);
-
-        if !clear_non_bus_core {
-            for (tile_idx, &(src_q, dst_q)) in SONA_INTERBLOCK_TILES.iter().enumerate() {
-                if tile_idx >= cand.tiles.len() {
-                    break;
-                }
-                if src_q == q {
-                    cand.tiles[tile_idx].w_odd_4x4[l_q].fill(0.0);
-                    cand.tiles[tile_idx].w_even_4x4[l_q].fill(0.0);
-                    cand.tiles[tile_idx].w_lru_4x4[l_q].fill(0.0);
-                }
-                if dst_q == q {
-                    for row in 0..4 {
-                        cand.tiles[tile_idx].w_odd_4x4[row][l_q] = 0.0;
-                        cand.tiles[tile_idx].w_even_4x4[row][l_q] = 0.0;
-                        cand.tiles[tile_idx].w_lru_4x4[row][l_q] = 0.0;
-                    }
-                }
-            }
-            cand.op_p_to_core[q][l_q] = 0.0;
-            cand.phasor_to_core[q][l_q] = 0.0;
-        }
-
-        let cq = &mut cand.core_quads[q];
-        cq.svf_g[l_q] = svf_g;
-        cq.svf_k[l_q] = core::f64::consts::SQRT_2;
-        cq.svf_k_nl[l_q] = 0.0;
-        cq.sag_depth[l_q] = 0.0;
-        // Keep ParaLRU strictly zero (`v_eff == +0.0`) on dedicated linear EQ bus lanes so
-        // additive `stage_targets[6..=9]` bias never amplifies envelope DC through `w_ro = ±48`.
-        cq.lru_alpha_rel[l_q] = 0.0;
-        cq.lru_alpha_atk[l_q] = 1.0;
-        cq.lru_kappa[l_q] = 0.0;
-        cq.lru_bias_drive[l_q] = 0.0;
-        cq.wavefolder_mix[l_q] = 0.0;
-        cq.glu_mix[l_q] = 0.0;
-        cq.lru_duhem_gamma[l_q] = 0.0;
-        cq.lru_signed_mix[l_q] = 0.0;
-        cq.lru_stereo_link[l_q] = 0.0;
-        cq.rect_sign[l_q] = 1.0;
-        cq.in_mid_weight[l_q] = 1.0;
-        cq.in_side_weight[l_q] = 1.0;
-        cq.adaa_drive[l_q] = DEDICATED_ADAA_DRIVE;
-        cq.tone_lp[l_q] = if q == 1 { 1.0 } else { 0.0 };
-        cq.tone_bp[l_q] = if q == 2 {
-            core::f64::consts::SQRT_2
-        } else {
-            0.0
-        };
-        cq.tone_hp[l_q] = if q == 0 { 1.0 } else { 0.0 };
-        cq.tone_ap[l_q] = 0.0;
-        cq.tone_dir[l_q] = if q == 3 { 1.0 } else { 0.0 };
-
-        cand.w_ro[q * 4 + l_q] = [0.0; 12];
-        let w_pre = if q == 3 {
-            DEDICATED_PRE_DIR_WEIGHT
-        } else {
-            DEDICATED_PRE_BAND_WEIGHT
-        };
-        cand.w_ro[q * 4 + l_q][0] = w_pre;
-        cand.w_ro[q * 4 + l_q][1] = w_pre;
-    }
-
-    lane_mask
-}
-
-fn solve_spectral_bus_candidate(
-    runner: &TrainRunner,
-    base: &SonaModelF64,
-    pairs: &StereoTrainingPairs<'_>,
-    warmup: usize,
-    pivot_hz: f64,
-    clear_non_bus_core: bool,
-    os2x: bool,
-) -> Result<(SonaModelF64, [f64; 2]), DnamError> {
-    let mut cand = base.clone();
-    cand.oversample_upper_tiers_2x = os2x;
-    let lane_mask = configure_spectral_bus_lanes(&mut cand, pivot_hz, clear_non_bus_core);
-    cand.tier_overrides = [None, None, None, None];
-    cand.prefix_override_needed = [false; 4];
-
-    let _rep: Pass3VarProReport = run_pass3_varpro_readout_with_options(
-        runner,
-        &mut cand,
-        pairs,
-        warmup,
-        Pass3VarProOptions {
-            suppress_direct_s2_linear: true,
-            suppress_post_core_lane_mask: lane_mask,
-        },
-    )
-    .map_err(map_err)?;
-
-    let esrs = eval_vm_lite_ultra_esr_db(&cand, pairs, warmup)?;
-    Ok((cand, esrs))
+    })
 }
 
 #[inline]
-fn esrs_below(esrs: [f64; 2], max_db: f64) -> bool {
-    esrs[0].is_finite() && esrs[1].is_finite() && esrs[0] <= max_db && esrs[1] <= max_db
-}
-
-#[inline]
-fn should_adopt_os2x(cand_2x: [f64; 2], cur: [f64; 2]) -> bool {
-    cand_2x[1].is_finite()
-        && cand_2x[0].is_finite()
-        && (!cur[1].is_finite()
-            || (cand_2x[1] < cur[1] - HYBRID_OS2X_MIN_IMPROVE_DB
-                && cand_2x[0] <= cur[0] + HYBRID_OS2X_MAX_LITE_REGRESS_DB))
+fn should_commit_spectral_bus(
+    chosen: &[UattFastCertMetrics; 2],
+    base_uatt: &[UattFastCertMetrics; 2],
+) -> bool {
+    if !uatt_pair_finite(chosen) {
+        return false;
+    }
+    if !uatt_pair_finite(base_uatt) {
+        return true;
+    }
+    let lite_ok = chosen[0].phase_lock_db <= base_uatt[0].phase_lock_db.max(-20.0) + 6.0;
+    let ultra_ok = chosen[1].phase_lock_db
+        <= base_uatt[1].phase_lock_db.max(-24.0) + 2.0 * BASE_COMMIT_PHASE_REGRESS_DB
+        && chosen[1].tone_ltas_db
+            <= base_uatt[1].tone_ltas_db.max(0.20) + 3.0 * BASE_COMMIT_LTAS_REGRESS_DB
+        && chosen[1].dyn_env_db
+            <= base_uatt[1].dyn_env_db.max(0.25) + 3.0 * BASE_COMMIT_DYN_REGRESS_DB;
+    lite_ok && ultra_ok
 }
 
 /// Configures a 4-block `Arena 0` partition-of-unity `TPT-SVF` + `tone_dir` spectral control bus
-/// routed strictly into `pre_conv` (`w_ro[l][0..2]`) using a two-stage parsimonious solver:
-/// Stage 1 solves a clean `1×` pure `pre_conv` bus; Stage 2 falls back to hybrid nonlinear +
-/// spectral bus only when heavy nonlinearity exceeds pure bus (`REQ-1.6`, `REQ-1.9`).
+/// routed strictly into `pre_conv` (`w_ro[l][0..2]`) using a two-stage parsimonious solver over
+/// `UattCertTargetCache` (`phase_lock_db`, `tone_ltas_db`, `dyn_env_db` across `Lite` and `Ultra`,
+/// zero floor-based early exit per `r[qual.tiers.floors-not-stopping-criteria]`).
 pub(super) fn try_apply_spectral_control_bus_pass3(
     runner: &TrainRunner,
     model: &mut SonaModelF64,
@@ -278,39 +163,61 @@ pub(super) fn try_apply_spectral_control_bus_pass3(
     warmup: usize,
     pivot_hz: f64,
 ) -> Result<bool, DnamError> {
-    let (cand1, c1) =
-        solve_spectral_bus_candidate(runner, model, pairs, warmup, pivot_hz, true, false)?;
-    if esrs_below(c1, PURE_SPECTRAL_BUS_SUFFICIENT_ESR_DB) {
-        *model = cand1;
-        return Ok(true);
-    }
+    let mut cache = new_spectral_bus_uatt_cache(pairs, warmup, model.sample_rate_hz)?;
+    let base_uatt = eval_vm_lite_ultra_uatt(model, pairs, warmup, &mut cache)?;
 
-    let (cand2_1x, c2_1x) =
-        solve_spectral_bus_candidate(runner, model, pairs, warmup, pivot_hz, false, false)?;
-    let (mut best_hybrid, mut best_hybrid_esr) = (cand2_1x, c2_1x);
-    if model.oversample_upper_tiers_2x
-        && (!c2_1x[1].is_finite() || c2_1x[1] > HYBRID_OS2X_TRIGGER_ESR_DB)
-    {
-        let (cand2_2x, c2_2x) =
-            solve_spectral_bus_candidate(runner, model, pairs, warmup, pivot_hz, false, true)?;
-        if should_adopt_os2x(c2_2x, best_hybrid_esr) {
+    let (cand1, u1) = solve_spectral_bus_candidate(
+        runner,
+        model,
+        SpectralBusCandSpec {
+            pairs,
+            warmup,
+            pivot_hz,
+            clear_non_bus_core: true,
+            os2x: false,
+        },
+        &mut cache,
+    )?;
+
+    let (cand2_1x, u2_1x) = solve_spectral_bus_candidate(
+        runner,
+        model,
+        SpectralBusCandSpec {
+            pairs,
+            warmup,
+            pivot_hz,
+            clear_non_bus_core: false,
+            os2x: false,
+        },
+        &mut cache,
+    )?;
+    let (mut best_hybrid, mut best_hybrid_uatt) = (cand2_1x, u2_1x);
+    if model.oversample_upper_tiers_2x {
+        let (cand2_2x, u2_2x) = solve_spectral_bus_candidate(
+            runner,
+            model,
+            SpectralBusCandSpec {
+                pairs,
+                warmup,
+                pivot_hz,
+                clear_non_bus_core: false,
+                os2x: true,
+            },
+            &mut cache,
+        )?;
+        if should_adopt_os2x(&u2_2x, &best_hybrid_uatt) {
             best_hybrid = cand2_2x;
-            best_hybrid_esr = c2_2x;
+            best_hybrid_uatt = u2_2x;
         }
     }
 
-    let prefer_pure = c1[0].is_finite()
-        && c1[1].is_finite()
-        && (!esrs_below(best_hybrid_esr, SPECTRAL_BUS_STAR_ESR_MAX_DB)
-            || (c1[1] <= best_hybrid_esr[1] + PURE_BUS_PARSIMONY_MARGIN_DB
-                && c1[0] <= best_hybrid_esr[0] + PURE_BUS_PARSIMONY_MARGIN_DB));
-    let (chosen, chosen_esr) = if prefer_pure {
-        (cand1, c1)
+    let (chosen, chosen_uatt) = if should_prefer_pure(&u1, &best_hybrid_uatt) {
+        (cand1, u1)
     } else {
-        (best_hybrid, best_hybrid_esr)
+        (best_hybrid, best_hybrid_uatt)
     };
 
-    if esrs_below(chosen_esr, SPECTRAL_BUS_STAR_ESR_MAX_DB) {
+    if should_commit_spectral_bus(&chosen_uatt, &base_uatt) {
         *model = chosen;
         Ok(true)
     } else {
@@ -330,8 +237,13 @@ mod tests {
     };
     use dnam_train::losses::canonical_ltas_33_centers_hz;
     use dnam_train::perceptual::UattEvaluator;
-    use dnam_train::{SsBroydenConfig, UattLossWeights, run_pass1_probe, run_pass3_varpro_readout};
+    use dnam_train::{
+        Pass5EmitConfig, SsBroydenConfig, UattLossWeights, encode_model_to_dnam_bin,
+        run_pass1_probe, run_pass3_varpro_readout,
+    };
     use dnam_vm::control::STAGE_TARGET_SLOTS;
+    use dnam_vm::math::DefaultMathBackend;
+    use dnam_vm::{SonaVm, Tier};
     use std::collections::BTreeMap;
     use std::f64::consts::TAU;
     use zerocopy::IntoBytes;
@@ -484,8 +396,14 @@ mod tests {
         );
         assert_eq!(model.direct_s2_u_gain, [0.0, 0.0]);
         assert_eq!(model.pre_conv_u_gain, [0.0, 0.0]);
-        let [esr_l, esr_u] = eval_vm_lite_ultra_esr_db(&model, &pairs, 128).unwrap();
-        assert!(esr_l < -40.0 && esr_u < -40.0, "esr=({esr_l}, {esr_u})");
+        let mut cache = new_spectral_bus_uatt_cache(&pairs, 128, sr).unwrap();
+        let [m_l, m_u] = eval_vm_lite_ultra_uatt(&model, &pairs, 128, &mut cache).unwrap();
+        assert!(
+            m_l.phase_lock_db < -40.0 && m_u.phase_lock_db < -40.0,
+            "uatt=({:?}, {:?})",
+            m_l.phase_lock_db,
+            m_u.phase_lock_db
+        );
 
         // Verify exact zero-bypass weights and zeroed ParaLRU across dedicated Arena 0 bus lanes.
         let mut bus_w = [0.0_f64; 4];
@@ -745,7 +663,213 @@ mod tests {
             (model.core_quads[0].adaa_drive[0] - 3.0).abs() < 1.0e-9,
             "Stage 2 hybrid must preserve non-bus nonlinear lane adaa_drive"
         );
-        let [_esr_l, esr_u] = eval_vm_lite_ultra_esr_db(&model, &pairs, 128).unwrap();
-        assert!(esr_u < -20.0, "esr_u={esr_u}");
+        let mut cache = new_spectral_bus_uatt_cache(&pairs, 128, sr).unwrap();
+        let [_m_l, m_u] = eval_vm_lite_ultra_uatt(&model, &pairs, 128, &mut cache).unwrap();
+        assert!(
+            m_u.phase_lock_db < -20.0,
+            "phase_lock_u={}",
+            m_u.phase_lock_db
+        );
+    }
+
+    #[test]
+    fn test_spectral_bus_broadband_ltas_and_unseen_drive_switch_clearance() {
+        use dnam_train::solver::pass2_opt::{Pass2OptConfig, run_pass2_optimize};
+
+        let n = 4_096_usize;
+        let sr = 48_000.0_f64;
+        let mut dry = vec![0.0_f32; n];
+        let mut rng = 0x1234_5678_9ABC_DEF0_u64;
+        for (i, d) in dry.iter_mut().enumerate() {
+            let t = (i as f64) / sr;
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let white = ((rng >> 11) as f64 / ((1_u64 << 53) as f64)) * 2.0 - 1.0;
+            let s = 0.14 * white
+                + 0.18 * (TAU * 110.0 * t).sin()
+                + 0.12 * (TAU * 440.0 * t).sin()
+                + 0.10 * (TAU * 2_200.0 * t).sin()
+                + 0.08 * (TAU * 7_500.0 * t).sin();
+            let env = if i % 1024 < 512 { 1.0 } else { 0.25 };
+            *d = (s * env) as f32;
+        }
+        let render_synth = |u0: f64, sw: u8| -> Vec<f32> {
+            let gain = 0.65 + 0.25 * u0;
+            let mut lp = 0.0_f64;
+            dry.iter()
+                .map(|&x| {
+                    let g = gain * f64::from(x);
+                    let nl = g - 0.04 * g * g * g;
+                    let y = if sw == 1 {
+                        lp = 0.55 * nl + 0.45 * lp;
+                        lp
+                    } else {
+                        nl
+                    };
+                    y as f32
+                })
+                .collect()
+        };
+        let star_wet = render_synth(0.0, 0);
+        let sw_wet = render_synth(0.0, 1);
+        let u5_wet = render_synth(0.5, 0);
+        let unseen_sw_wet = render_synth(0.37, 1);
+
+        let in_l: Vec<f64> = dry.iter().map(|&x| f64::from(x)).collect();
+        let tgt_l: Vec<f64> = star_wet.iter().map(|&x| f64::from(x)).collect();
+        let pairs = StereoTrainingPairs {
+            in_l: &in_l,
+            in_r: &in_l,
+            target_l: &tgt_l,
+            target_r: &tgt_l,
+        };
+        let runner = TrainRunner::cpu();
+        let mut model = run_pass1_probe(&in_l, &in_l, &tgt_l, &tgt_l, sr, 256, 32)
+            .map_or_else(|_| SonaModelF64::new(sr), |p| p.1);
+        let _ = run_pass2_optimize(
+            &runner,
+            &mut model,
+            &pairs,
+            Pass2OptConfig {
+                warmup_frames: 256,
+                max_epochs: 2,
+                ..Pass2OptConfig::default()
+            },
+            None,
+        );
+        let mut cache = new_spectral_bus_uatt_cache(&pairs, 256, sr).unwrap();
+        let (cand1, _) = solve_spectral_bus_candidate(
+            &runner,
+            &model,
+            SpectralBusCandSpec {
+                pairs: &pairs,
+                warmup: 256,
+                pivot_hz: 4_500.0,
+                clear_non_bus_core: true,
+                os2x: false,
+            },
+            &mut cache,
+        )
+        .unwrap();
+
+        let sw_l: Vec<f64> = sw_wet.iter().map(|&x| f64::from(x)).collect();
+        let u5_l: Vec<f64> = u5_wet.iter().map(|&x| f64::from(x)).collect();
+        let unseen_l: Vec<f64> = unseen_sw_wet.iter().map(|&x| f64::from(x)).collect();
+        let cfg = StageTargetSolveConfig {
+            active_slots: (0..31).collect(),
+            tier: Tier::Ultra,
+            warmup_frames: 256,
+            loss_weights: UattLossWeights {
+                w_mse: 0.45,
+                w_phase_lock: 0.55,
+                w_ltas_erb: 2.5,
+                w_rba: 2.0,
+                ..UattLossWeights::zero()
+            },
+            barrier_weight: 0.0,
+            l2_reg: 1.0e-6,
+            opt: SsBroydenConfig {
+                max_iters: 32,
+                max_line_search: 6,
+                rel_tol: 1.0e-5,
+                patience: 4,
+                ..SsBroydenConfig::default()
+            },
+            vm_micro_polish_iters: 0,
+            ..StageTargetSolveConfig::default()
+        };
+        let bounds = StageTargetBounds::canonical(false, 16.0);
+        let rep_sw = solve_point_stage_targets_adjoint(
+            &StageTargetSolveInput {
+                runner: &runner,
+                base: &cand1,
+                in_l: &in_l[..2_048],
+                in_r: &in_l[..2_048],
+                target_l: &sw_l[..2_048],
+                target_r: &sw_l[..2_048],
+                init_targets: &[0.0; 32],
+                z_stage: &[0.0; 8],
+                bounds: &bounds,
+            },
+            &cfg,
+            None,
+        )
+        .unwrap();
+        let rep_u5 = solve_point_stage_targets_adjoint(
+            &StageTargetSolveInput {
+                runner: &runner,
+                base: &cand1,
+                in_l: &in_l[..2_048],
+                in_r: &in_l[..2_048],
+                target_l: &u5_l[..2_048],
+                target_r: &u5_l[..2_048],
+                init_targets: &[0.0; 32],
+                z_stage: &[0.0; 8],
+                bounds: &bounds,
+            },
+            &cfg,
+            None,
+        )
+        .unwrap();
+        let bin = encode_model_to_dnam_bin(
+            &cand1,
+            Pass5EmitConfig {
+                calibrate_lufs_trims: false,
+                ..Pass5EmitConfig::default()
+            },
+        )
+        .unwrap();
+        let mut st_sw = [0.0_f32; STAGE_TARGET_SLOTS];
+        let mut st_mix = [0.0_f32; STAGE_TARGET_SLOTS];
+        for i in 0..31 {
+            st_sw[i] = rep_sw.stage_targets[i] as f32;
+            st_mix[i] = (rep_sw.stage_targets[i] + 0.74 * rep_u5.stage_targets[i]) as f32;
+        }
+        let dry_f64: Vec<f64> = dry.iter().copied().map(f64::from).collect();
+        let uatt_sw =
+            UattEvaluator::new(&dry_f64[256..], &sw_l[256..], &sw_l[256..], sr, 0.0, false)
+                .unwrap();
+        let uatt_un = UattEvaluator::new(
+            &dry_f64[256..],
+            &unseen_l[256..],
+            &unseen_l[256..],
+            sr,
+            0.0,
+            false,
+        )
+        .unwrap();
+        let run_vm = |tier: Tier, st: &[f32; 32]| -> Vec<f64> {
+            let mut vm =
+                SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin, tier, sr as f32).unwrap();
+            vm.reset_with_latched_stage_targets(st, &[0.0; 8]);
+            let lat = vm.get_latency_samples();
+            let mut in_pad = dry.clone();
+            in_pad.resize(n + lat, 0.0);
+            let (mut ol, mut or) = (vec![0.0_f32; n + lat], vec![0.0_f32; n + lat]);
+            vm.process_block(&in_pad, &in_pad, &mut ol, &mut or)
+                .unwrap();
+            ol[lat..lat + n].iter().copied().map(f64::from).collect()
+        };
+        let sw_u_out = run_vm(Tier::Ultra, &st_sw);
+        let sw_u = uatt_sw
+            .evaluate(Tier::Ultra, &sw_u_out[256..], &sw_u_out[256..], false)
+            .unwrap();
+        assert!(
+            sw_u.domains.tone_ltas_db <= 0.50 && sw_u.domains.phase_lock_db <= -18.0,
+            "sw_u: {:?}",
+            sw_u.domains
+        );
+        for tier in [Tier::Lite, Tier::Full, Tier::Pro, Tier::Ultra] {
+            let out = run_vm(tier, &st_mix);
+            let un = uatt_un
+                .evaluate(tier, &out[256..], &out[256..], false)
+                .unwrap();
+            assert!(
+                un.domains.tone_ltas_db <= 1.125 && un.domains.phase_lock_db <= -18.0,
+                "{tier:?} unseen (u0=0.37, sw=1): {:?}",
+                un.domains
+            );
+        }
     }
 }

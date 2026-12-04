@@ -7,7 +7,7 @@ use dnam_kernels::{
     TANK_MAX_G_LIN_F32,
 };
 
-use crate::solver::model::{CoreQuadF64, TransportQuadF64};
+use crate::solver::model::{CoreQuadF64, FrontSvfF64, TransportQuadF64};
 
 use super::adjoint::GraOutputsGrad;
 use super::forward::GraOutputs;
@@ -224,6 +224,58 @@ impl GraCoreOpTBridge {
                 let raw_ap = bo.allpass_g[l] + gra.stage_targets[25];
                 if raw_ap > -0.75 && raw_ap < 0.75 {
                     grad.d_stage_targets[25] += do_.allpass_g[l];
+                }
+            }
+        }
+        grad
+    }
+
+    /// Applies `GRA` outputs onto `core_quads`, `front_svf` (`2^stage_targets[0]` lockstep scaling
+    /// on `front_svf_g`, zero `k_delta` shift), and `transport_quads`.
+    pub fn apply_to_core_and_opt_with_front_svf(
+        gra: &GraOutputs,
+        base_core: &[CoreQuadF64; 10],
+        base_front: &[FrontSvfF64; 3],
+        base_opt: &[TransportQuadF64; 4],
+        out_core: &mut [CoreQuadF64; 10],
+        out_front: &mut [FrontSvfF64; 3],
+        out_opt: &mut [TransportQuadF64; 4],
+    ) {
+        Self::apply_to_core_and_opt(gra, base_core, base_opt, out_core, out_opt);
+        *out_front = *base_front;
+        let g_oct = gra.stage_targets[0].clamp(-3.0, 3.0);
+        let g_scale = 2.0_f64.powf(g_oct);
+        for fs in out_front.iter_mut() {
+            for l in 0..4 {
+                fs.front_svf_g[l] = (fs.front_svf_g[l] * g_scale).clamp(f64::from(MIN_TPT_G), 64.0);
+            }
+        }
+    }
+
+    /// Pulls back `(d_core, d_front, d_opt)` gradients onto [`GraOutputsGrad`], including `1:1`
+    /// Block-0 lockstep sensitivity of `front_svf[0..3].front_svf_g` wrt `stage_targets[0]`.
+    #[must_use]
+    pub fn pullback_from_core_and_opt_with_front_svf(
+        gra: &GraOutputs,
+        base_core: &[CoreQuadF64; 10],
+        base_front: &[FrontSvfF64; 3],
+        base_opt: &[TransportQuadF64; 4],
+        d_core: &[CoreQuadF64; 10],
+        d_front: &[FrontSvfF64; 3],
+        d_opt: &[TransportQuadF64; 4],
+    ) -> GraOutputsGrad {
+        let mut grad = Self::pullback_from_core_and_opt(gra, base_core, base_opt, d_core, d_opt);
+        let g_oct_open = gra.stage_targets[0] > -3.0 && gra.stage_targets[0] < 3.0;
+        if g_oct_open {
+            let g_scale = 2.0_f64.powf(gra.stage_targets[0]);
+            let min_tpt_g = f64::from(MIN_TPT_G);
+            let ln2 = core::f64::consts::LN_2;
+            for (bf, df) in base_front.iter().zip(d_front) {
+                for l in 0..4 {
+                    let raw_svf_g = bf.front_svf_g[l] * g_scale;
+                    if raw_svf_g > min_tpt_g && raw_svf_g < 64.0 {
+                        grad.d_stage_targets[0] += df.front_svf_g[l] * raw_svf_g * ln2;
+                    }
                 }
             }
         }
@@ -612,6 +664,93 @@ mod tests {
             (ana_out.d_stage_targets[25] - fd_25).abs() < 1.0e-11,
             "ana={} fd={fd_25}",
             ana_out.d_stage_targets[25]
+        );
+    }
+
+    #[test]
+    fn test_gra_core_opt_bridge_with_front_svf_lockstep_and_fd() {
+        let base_core = [CoreQuadF64::default(); 10];
+        let base_opt = [TransportQuadF64::default(); 4];
+        let mut base_front = [FrontSvfF64::default(); 3];
+        for (s, fs) in base_front.iter_mut().enumerate() {
+            fs.front_svf_g = [0.25 + 0.1 * (s as f64), 0.5, 0.8, 1.2];
+            fs.front_svf_k = [0.707; 4];
+        }
+        base_front[2].front_svf_g[3] = 50.0; // saturates at upper clamp 64.0 when scaled up
+
+        let mut gra = GraOutputs::default();
+        gra.stage_targets[0] = 0.6;
+        gra.stage_targets[1] = 0.9; // k_delta must NOT shift front_svf_k
+
+        let (mut out_core, mut out_front, mut out_opt) = (
+            [CoreQuadF64::default(); 10],
+            [FrontSvfF64::default(); 3],
+            [TransportQuadF64::default(); 4],
+        );
+        GraCoreOpTBridge::apply_to_core_and_opt_with_front_svf(
+            &gra,
+            &base_core,
+            &base_front,
+            &base_opt,
+            &mut out_core,
+            &mut out_front,
+            &mut out_opt,
+        );
+        let g_scale = 2.0_f64.powf(0.6);
+        assert!((out_front[0].front_svf_g[0] - 0.25 * g_scale).abs() < 1.0e-12);
+        assert_eq!(out_front[2].front_svf_g[3], 64.0);
+        assert_eq!(out_front[0].front_svf_k, [0.707; 4]);
+
+        let mut d_core_zero = [CoreQuadF64::default(); 10];
+        for dc in &mut d_core_zero {
+            dc.svf_g = [0.0; 4];
+        }
+        let d_opt_zero = [TransportQuadF64::default(); 4];
+        let mut d_front = [FrontSvfF64::default(); 3];
+        for (s, df) in d_front.iter_mut().enumerate() {
+            df.front_svf_g = [0.4 + 0.2 * (s as f64), -0.3, 0.7, 1.1];
+        }
+        let ana = GraCoreOpTBridge::pullback_from_core_and_opt_with_front_svf(
+            &gra,
+            &base_core,
+            &base_front,
+            &base_opt,
+            &d_core_zero,
+            &d_front,
+            &d_opt_zero,
+        );
+        let eval_loss = |st0: f64| -> f64 {
+            let mut g = gra.clone();
+            g.stage_targets[0] = st0;
+            let (mut oc, mut of, mut oo) = (
+                [CoreQuadF64::default(); 10],
+                [FrontSvfF64::default(); 3],
+                [TransportQuadF64::default(); 4],
+            );
+            GraCoreOpTBridge::apply_to_core_and_opt_with_front_svf(
+                &g,
+                &base_core,
+                &base_front,
+                &base_opt,
+                &mut oc,
+                &mut of,
+                &mut oo,
+            );
+            of.iter()
+                .zip(&d_front)
+                .map(|(f, df)| {
+                    (0..4)
+                        .map(|l| f.front_svf_g[l] * df.front_svf_g[l])
+                        .sum::<f64>()
+                })
+                .sum()
+        };
+        let eps = 1.0e-5_f64;
+        let fd = (eval_loss(0.6 + eps) - eval_loss(0.6 - eps)) / (2.0 * eps);
+        assert!(
+            ana.d_stage_targets[0].abs() > 0.1 && (ana.d_stage_targets[0] - fd).abs() < 1.0e-9,
+            "front_svf bridge FD mismatch: ana={} fd={fd}",
+            ana.d_stage_targets[0]
         );
     }
 }

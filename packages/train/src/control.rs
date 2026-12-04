@@ -13,8 +13,9 @@ pub mod wiener;
 pub use adjoint::{
     HoistedStageTargets, StageTargetAndLatentGrads, StageTargetEvalContext, StageTargetEvalResult,
     StageTargetSolveConfig, StageTargetSolveInput, StageTargetSolveReport,
-    eval_control_trajectory_3khz_vm, eval_stage_targets_loss_and_grad,
-    hoist_stage_targets_onto_model, solve_point_stage_targets_adjoint,
+    eval_control_trajectory_3khz_vm, eval_point_stage_target_grad,
+    eval_stage_targets_loss_and_grad, hoist_stage_targets_onto_model,
+    solve_point_stage_targets_adjoint,
 };
 pub use clamp::{
     ControlKindSpec, ControlSpec, DYNAMIC_ALLPASS_G_MAX, DYNAMIC_DAMP_POLE_MAX, DYNAMIC_G_LOOP_MAX,

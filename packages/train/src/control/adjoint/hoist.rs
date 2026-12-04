@@ -12,6 +12,7 @@ use dnam_kernels::{
 use dnam_vm::Tier;
 use dnam_vm::control::STAGE_TARGET_SLOTS;
 
+use crate::solver::model::cascade::front_svf_count_for_quads;
 use crate::solver::model::{
     NUM_CORE_QUADS_ULTRA, NUM_KAUTZ_PAIRS_ULTRA, SonaModelF64, SonaStageLatentModsF64,
 };
@@ -53,6 +54,7 @@ pub struct HoistedStageTargets {
     pub tier: Tier,
     pub(super) global_open: [bool; 5],
     pub(super) dsvf_g_dg_oct: [[f64; 4]; NUM_CORE_QUADS_ULTRA],
+    pub(super) dfront_svf_g_dg_oct: [[f64; 4]; 3],
     pub(super) svf_k_open: [[bool; 4]; NUM_CORE_QUADS_ULTRA],
     pub(super) core_adaa_deriv: [[f64; 4]; NUM_CORE_QUADS_ULTRA],
     pub(super) core_lru_sign: [[f64; 4]; NUM_CORE_QUADS_ULTRA],
@@ -209,6 +211,22 @@ pub fn hoist_stage_targets_onto_model(
     let mut core_lru_sign = [[0.0_f64; 4]; NUM_CORE_QUADS_ULTRA];
 
     let g_min = f64::from(MIN_TPT_G);
+    let num_front = front_svf_count_for_quads(q_count).min(3);
+    let mut dfront_svf_g_dg_oct = [[0.0_f64; 4]; 3];
+    let front_scale_oct = g_oct_glob;
+    let front_scale = front_scale_oct.exp2();
+    for f in 0..num_front {
+        let bf = &base.front_svf[f];
+        let mf = &mut model.front_svf[f];
+        for l in 0..4 {
+            let base_fg = clean_f64(bf.front_svf_g[l]).clamp(g_min, 64.0);
+            let fg_raw = base_fg * front_scale;
+            mf.front_svf_g[l] = fg_raw.clamp(g_min, 64.0);
+            if global_open[0] && fg_raw > g_min && fg_raw < 64.0 {
+                dfront_svf_g_dg_oct[f][l] = base_fg * front_scale * LN_2;
+            }
+        }
+    }
     for q in 0..q_count {
         let bq = &base.core_quads[q];
         let mq = &mut model.core_quads[q];
@@ -455,6 +473,7 @@ pub fn hoist_stage_targets_onto_model(
         tier,
         global_open,
         dsvf_g_dg_oct,
+        dfront_svf_g_dg_oct,
         svf_k_open,
         core_adaa_deriv,
         core_lru_sign,
@@ -506,6 +525,13 @@ pub(crate) fn pullback_stage_targets_and_latent_grads(
 
     let mut d_g_oct_global = 0.0_f64;
     let mut d_k_del_global = 0.0_f64;
+    let num_front = front_svf_count_for_quads(q_count).min(3);
+    for f in 0..num_front {
+        let gf = &grads.front_svf[f];
+        for l in 0..4 {
+            d_g_oct_global += gf.front_svf_g[l] * hoisted.dfront_svf_g_dg_oct[f][l];
+        }
+    }
 
     for q in 0..q_count {
         let gq = &grads.core_quads[q];
@@ -675,4 +701,135 @@ pub(crate) fn pullback_stage_targets_and_latent_grads(
 
     out.d_stage_targets[STAGE_TARGET_SLOTS - 1] = 0.0;
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::perceptual::loss::{SharedUattLossEvaluator, UattLossConfig, UattLossWeights};
+    use crate::runner::TrainRunner;
+    use crate::solver::pass2_opt::eval::{
+        Pass2AdjInput, assemble_pass2_gradients, eval_model_pass2_audio_with_checkpoints,
+    };
+
+    #[test]
+    fn test_hoist_front_svf_lockstep_and_pullback_central_fd_parity() {
+        let sr = 48_000.0_f64;
+        let n = 256_usize;
+        let warmup = 32_usize;
+        let in_l: Vec<f64> = (0..n)
+            .map(|t| 0.28 * (core::f64::consts::TAU * 220.0 * (t as f64) / sr).sin())
+            .collect();
+        let in_r: Vec<f64> = (0..n)
+            .map(|t| 0.24 * (core::f64::consts::TAU * 330.0 * (t as f64) / sr).cos())
+            .collect();
+        let tgt_l: Vec<f64> = in_l.iter().map(|&x| 0.6 * x).collect();
+        let tgt_r: Vec<f64> = in_r.iter().map(|&x| 0.5 * x).collect();
+
+        let mut base = SonaModelF64::new(sr);
+        base.oversample_upper_tiers_2x = false;
+        for f in 0..3 {
+            base.front_svf[f].front_svf_g = [0.35, 0.55, 0.75, 0.95];
+            base.front_svf[f].front_svf_k = [0.65; 4];
+            base.front_svf[f].front_c_lp = [0.40; 4];
+            base.front_svf[f].front_c_bp = [-0.20; 4];
+            base.front_svf[f].front_c_u = [0.55; 4];
+        }
+        base.core_quads[0].svf_g = [0.30, 0.45, 0.60, 0.85];
+        base.core_quads[0].tone_dir = [0.80; 4];
+        base.core_quads[4].svf_g = [0.40, 0.50, 0.70, 0.90];
+        base.core_quads[4].tone_dir = [0.70; 4];
+        base.w_ro[0][6] = 0.35;
+        base.w_ro[16][6] = 0.25;
+        base.stage_latent_mods.global_stage_mods[0][0] = 0.25;
+
+        let mut stage_targets = [0.0_f64; STAGE_TARGET_SLOTS];
+        stage_targets[0] = 0.32;
+        let z_stage = [0.4, -0.2, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let runner = TrainRunner::cpu();
+        let loss_eval = SharedUattLossEvaluator::new_with_noise_pair(
+            &tgt_l,
+            &tgt_r,
+            None,
+            UattLossConfig {
+                sample_rate_hz: sr,
+                warmup,
+                ..UattLossConfig::default()
+            },
+        )
+        .unwrap();
+        let weights = UattLossWeights {
+            w_mse: 1.0,
+            ..UattLossWeights::zero()
+        };
+
+        let q_count = Tier::Ultra.simd_groups();
+        let hoisted = hoist_stage_targets_onto_model(&base, &stage_targets, &z_stage, Tier::Ultra);
+        assert!(
+            (hoisted.model.front_svf[2].front_svf_g[1]
+                - base.front_svf[2].front_svf_g[1] * (0.32_f64 + 0.25 * 0.4).exp2())
+            .abs()
+                < 1.0e-12
+        );
+
+        let buf = eval_model_pass2_audio_with_checkpoints(
+            &runner,
+            &hoisted.model,
+            &in_l,
+            &in_r,
+            q_count,
+            true,
+        )
+        .unwrap();
+        let mut gl = vec![0.0_f64; n];
+        let mut gr = vec![0.0_f64; n];
+        let _ = loss_eval
+            .eval_and_adjoint(
+                &buf.pred_l,
+                &buf.pred_r,
+                &weights,
+                Some(&mut gl),
+                Some(&mut gr),
+            )
+            .unwrap();
+        let p2_grads = assemble_pass2_gradients(
+            &runner,
+            &Pass2AdjInput {
+                model: &hoisted.model,
+                in_l: &in_l,
+                in_r: &in_r,
+                buf: &buf,
+                gl: &gl,
+                gr: &gr,
+                q_opt: q_count,
+                k_opt: 0,
+            },
+        )
+        .unwrap();
+        let st_grads =
+            pullback_stage_targets_and_latent_grads(&base, &hoisted, &z_stage, &p2_grads);
+
+        let eps = 1.0e-6_f64;
+        let eval_loss = |t0: f64| -> f64 {
+            let mut st = stage_targets;
+            st[0] = t0;
+            let h = hoist_stage_targets_onto_model(&base, &st, &z_stage, Tier::Ultra);
+            let b = eval_model_pass2_audio_with_checkpoints(
+                &runner, &h.model, &in_l, &in_r, q_count, false,
+            )
+            .unwrap();
+            loss_eval
+                .eval_and_adjoint(&b.pred_l, &b.pred_r, &weights, None, None)
+                .unwrap()
+                .total
+        };
+        let fd =
+            (eval_loss(stage_targets[0] + eps) - eval_loss(stage_targets[0] - eps)) / (2.0 * eps);
+        let ana = st_grads.d_stage_targets[0];
+        let rel = (ana - fd).abs() / ana.abs().max(fd.abs()).max(1.0e-9);
+        assert!(
+            rel < 1.0e-5,
+            "hoist front_svf FD mismatch: ana={ana} fd={fd} rel={rel}"
+        );
+    }
 }

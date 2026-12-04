@@ -3,18 +3,22 @@
 //! `CoreQuad` + `InterBlockTile` cascade, `Op-N[Pre]`, `Op-P` Crossbar, and `SensoryQuad`
 //! (`ref[train.pipeline.backbone-trajectory-opt]`).
 
-use dnam_kernels::{SOFT_RECT_EPS, SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL, TINY_CROSSING_EPS};
+use dnam_kernels::{
+    SOFT_RECT_EPS, SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL, SONA_V4_FRONT_SVF_SLOTS, TINY_CROSSING_EPS,
+};
 
 use crate::error::TrainError;
 use crate::gpu::abi::{
-    CORE_INPUT_VEC4_STRIDE, FEATURE_VEC4_STRIDE, QUAD_PARAMS_VEC4_STRIDE, TILE_FRAMES,
+    AdjointScanUniforms, BLOCK_IDX_DIRECT_LINEAR, CORE_INPUT_VEC4_STRIDE, FEATURE_VEC4_STRIDE,
+    QUAD_PARAMS_VEC4_STRIDE, TILE_FRAMES,
 };
 use crate::runner::TrainRunner;
-use crate::runner::types::WaveCoreAdjointInput;
+use crate::runner::types::{AdjointScanInput, WaveCoreAdjointInput};
 
 use super::super::super::model::SonaModelF64;
 use super::super::super::model::cascade::{
-    downsample_lane_2x_adjoint_f64, pack_wave_quads_and_tiles, upsample_lane_2x_adjoint_f64,
+    downsample_lane_2x_adjoint_f64, front_svf_count_for_quads, pack_front_svf_params,
+    pack_wave_quads_and_tiles, upsample_lane_2x_adjoint_f64,
 };
 use super::super::adjoints::{eval_kautz_bank_stereo_v4_and_adjoint, eval_ro_pole_hp_and_adjoint};
 use super::super::causal_loop::assemble_causal_loop_adjoint;
@@ -27,8 +31,8 @@ use super::super::sensory::eval_sensory_quad_and_adjoint;
 use super::Pass2EvalBuffers;
 use super::core_adj::{
     Pass2FullGrads as Pass2ParamGrads, active_opt_quads_for_core_quads, active_tiles_for_quads,
-    add_v4_tile_param_grads_to_quad, add_wave_tile_weight_grads, backprop_local_core_input_frame,
-    finalize_core_quad_zoh,
+    add_v4_front_svf_param_grads, add_v4_tile_param_grads_to_quad, add_wave_tile_weight_grads,
+    backprop_local_core_input_frame, finalize_core_quad_zoh, finalize_front_svf_zoh,
 };
 
 use super::super::super::model::cascade::sanitize_unit_f64;
@@ -272,6 +276,47 @@ pub fn assemble_pass2_gradients(
         &mut grads.tiles,
     );
 
+    let num_front = front_svf_count_for_quads(q_count).min(3);
+    let mut d_front_feats = vec![[0.0_f32; 4]; num_front * n_core * FEATURE_VEC4_STRIDE];
+    for (fi, &cq) in SONA_V4_FRONT_SVF_SLOTS[..num_front].iter().enumerate() {
+        for t in 0..n_core {
+            let in_idx = (cq * n_core + t) * CORE_INPUT_VEC4_STRIDE;
+            let f_idx = (fi * n_core + t) * FEATURE_VEC4_STRIDE;
+            d_front_feats[f_idx + 2] = wave_adj.d_loss_d_inputs[in_idx];
+            d_front_feats[f_idx + 3] = wave_adj.d_loss_d_inputs[in_idx + 1];
+        }
+    }
+    let front_params = pack_front_svf_params(model, num_front, rho_core);
+    let front_adj = runner.adjoint_scan_256(&AdjointScanInput {
+        uniforms: AdjointScanUniforms {
+            num_frames: n_core as u32,
+            num_tiles: num_tiles as u32,
+            num_quads: num_front as u32,
+            num_stems: 1,
+            pass_mode: 2,
+            soft_rect_eps: SOFT_RECT_EPS,
+            tiny_crossing_eps: TINY_CROSSING_EPS,
+            block_idx: BLOCK_IDX_DIRECT_LINEAR,
+        },
+        core_inputs: &buf.cascade.front_svf_inputs,
+        quad_params: &front_params,
+        tile_checkpoints: &buf.cascade.front_svf_checkpoints,
+        d_loss_d_features: &d_front_feats,
+        feature_outputs: &buf.cascade.front_svf_outputs,
+        exit_adj_boundary: None,
+    })?;
+    for fi in 0..num_front {
+        for tile in 0..num_tiles {
+            add_v4_front_svf_param_grads(
+                &model.front_svf[fi],
+                &front_adj.param_grads,
+                (fi * num_tiles + tile) * QUAD_PARAMS_VEC4_STRIDE,
+                &mut grads.front_svf[fi],
+            );
+        }
+        finalize_front_svf_zoh(&model.front_svf[fi], rho_core, &mut grads.front_svf[fi]);
+    }
+
     for q in 0..q_count {
         let block_idx = SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL[q].0 as u32;
         for tile in 0..num_tiles {
@@ -285,10 +330,23 @@ pub fn assemble_pass2_gradients(
         }
         finalize_core_quad_zoh(&model.core_quads[q], rho_core, &mut grads.core_quads[q]);
 
+        let front_slot = SONA_V4_FRONT_SVF_SLOTS[..num_front]
+            .iter()
+            .position(|&sq| sq == q);
         for t in 0..n_core {
-            let in_idx = (q * n_core + t) * CORE_INPUT_VEC4_STRIDE;
-            let gin_l = wave_adj.d_loss_d_inputs[in_idx];
-            let gin_r = wave_adj.d_loss_d_inputs[in_idx + 1];
+            let (gin_l, gin_r) = if let Some(fi) = front_slot {
+                let f_in_idx = (fi * n_core + t) * CORE_INPUT_VEC4_STRIDE;
+                (
+                    front_adj.d_loss_d_inputs[f_in_idx],
+                    front_adj.d_loss_d_inputs[f_in_idx + 1],
+                )
+            } else {
+                let in_idx = (q * n_core + t) * CORE_INPUT_VEC4_STRIDE;
+                (
+                    wave_adj.d_loss_d_inputs[in_idx],
+                    wave_adj.d_loss_d_inputs[in_idx + 1],
+                )
+            };
             let cb_opt = if buf.cb_trace.active {
                 Some((d_cb_l.as_mut_slice(), d_cb_r.as_mut_slice()))
             } else {

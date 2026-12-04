@@ -10,6 +10,7 @@ use crate::linalg::lbfgs::ParamBoundSpec;
 use super::super::super::super::model::SonaModelF64;
 use super::super::super::super::pass1_probe::kautz_fit::audible_kautz_theta_bounds;
 use super::super::super::eval::core_adj::active_opt_quads_for_core_quads;
+use super::super::super::op_t_quad::grads::m_series_slot;
 use super::super::{TIER_KAUTZ, TIER_QUADS};
 use super::opt_subspace::active_opt_quad_spec;
 use super::{ParamKind, ThetaEntry};
@@ -150,6 +151,7 @@ pub(in super::super) fn append_linear_modal_transport_entries(
                 entries.push(ThetaEntry::fp16(ParamKind::OpTWetTapL(q, l), tap_box));
                 entries.push(ThetaEntry::fp16(ParamKind::OpTWetTapR(q, l), tap_box));
             }
+            entries.push(ThetaEntry::fp16(ParamKind::OpTMTap(q, l), unit_box));
         }
         entries.push(ThetaEntry::f32(ParamKind::OpTGLoop(q), gloop_box));
         entries.push(ThetaEntry::f32(ParamKind::OpTRDc(q), rdc_box));
@@ -161,6 +163,29 @@ pub(in super::super) fn append_linear_modal_transport_entries(
         entries.push(ThetaEntry::fp16(ParamKind::OpTFreezeMix(q), freeze_box));
         entries.push(ThetaEntry::fp16(ParamKind::OpTWindowDepth(q), unit_box));
         entries.push(ThetaEntry::fp16(ParamKind::OpTScatPsi(q), angle_box));
+        entries.push(ThetaEntry::fp16(ParamKind::OpTMFbAlpha(q), unit_box));
+        entries.push(ThetaEntry::fp16(ParamKind::OpTMFbBeta(q), angle_box));
+        entries.push(ThetaEntry::fp16(
+            ParamKind::OpTAmDepth(q),
+            ParamBoundSpec::Box { lo: -1.0, hi: 1.0 },
+        ));
+        entries.push(ThetaEntry::fp16(
+            ParamKind::OpTEtaEven(q),
+            ParamBoundSpec::Box { lo: -0.5, hi: 0.5 },
+        ));
+        entries.push(ThetaEntry::fp16(
+            ParamKind::OpTAlphaSumFb(q),
+            ParamBoundSpec::Box { lo: -0.5, hi: 0.5 },
+        ));
+        entries.push(ThetaEntry::fp16(ParamKind::OpTFreezeOrthoMix(q), unit_box));
+        for src in 0..q {
+            if let Some(slot) = m_series_slot(q, src) {
+                entries.push(ThetaEntry::fp16(
+                    ParamKind::OpTMSeries(q, slot),
+                    ParamBoundSpec::Box { lo: -2.0, hi: 2.0 },
+                ));
+            }
+        }
     }
     if include_extras && active_opt_quads > 0 {
         entries.push(ThetaEntry::fp16(ParamKind::TankDryMix, tap_box));
@@ -227,6 +252,117 @@ mod tests {
                 | ParamKind::SenseSvfG(_)
                 | ParamKind::WReadout(_, _)
                 | ParamKind::OpTGLoop(_)
+        )));
+    }
+
+    #[test]
+    fn test_linear_modal_subspace_includes_full_modulated_and_series_op_t_params() {
+        let mut model = SonaModelF64::new(48_000.0);
+        model.active_kautz_pairs = 2;
+        model.kautz[0].r_low = 0.90;
+        model.kautz[0].theta = 0.25;
+        model.kautz[0].b_gamma = 0.40;
+        model.kautz[1].r_low = 0.0;
+        model.kautz[1].b_gamma = 0.0;
+
+        // Quad 0 and Quad 1 with active feedback, modulation, and series coupling (`m_series`)
+        // must expand the full non-feedforward `Op-T` parameter block.
+        model.transport_quads[0] = TransportQuadF64 {
+            delay_samples: [48.0, 96.0, 144.0, 192.0],
+            input_gains: [0.5; 4],
+            wet_tap_l: [0.25, 0.0, 0.25, 0.0],
+            wet_tap_r: [0.0, 0.25, 0.0, 0.25],
+            g_loop: 0.45,
+            lfo_rate_hz: 2.5,
+            ..TransportQuadF64::default()
+        };
+        model.transport_quads[1] = TransportQuadF64 {
+            delay_samples: [60.0, 120.0, 180.0, 240.0],
+            input_gains: [0.4; 4],
+            wet_tap_l: [0.2, 0.0, 0.2, 0.0],
+            wet_tap_r: [0.0, 0.2, 0.0, 0.2],
+            g_loop: 0.35,
+            m_series: [0.15, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ..TransportQuadF64::default()
+        };
+
+        let mut entries_full = Vec::new();
+        let (q_count, k_count, mask) = append_linear_modal_transport_entries(
+            &mut entries_full,
+            &model,
+            1,
+            true,
+            true,
+            1024.0,
+            0.9992,
+        );
+        assert_eq!(q_count, 6);
+        assert_eq!(k_count, 2);
+        assert!(mask[0] && !mask[1]);
+        assert!(
+            entries_full
+                .iter()
+                .any(|e| matches!(e.kind, ParamKind::OpTGLoop(0)))
+        );
+        assert!(
+            entries_full
+                .iter()
+                .any(|e| matches!(e.kind, ParamKind::OpTLfoRate(1)))
+        );
+        assert!(
+            entries_full
+                .iter()
+                .any(|e| matches!(e.kind, ParamKind::OpTAllpassG(0, 3)))
+        );
+        assert!(
+            entries_full
+                .iter()
+                .any(|e| matches!(e.kind, ParamKind::OpTMTap(1, 2)))
+        );
+        assert!(
+            entries_full
+                .iter()
+                .any(|e| matches!(e.kind, ParamKind::OpTMFbAlpha(0)))
+        );
+        assert!(
+            entries_full
+                .iter()
+                .any(|e| matches!(e.kind, ParamKind::OpTMSeries(1, 0)))
+        );
+        assert!(
+            entries_full
+                .iter()
+                .any(|e| matches!(e.kind, ParamKind::TankDryMix))
+        );
+        assert!(
+            entries_full
+                .iter()
+                .any(|e| matches!(e.kind, ParamKind::PreConvU(0)))
+        );
+        assert!(
+            entries_full
+                .iter()
+                .any(|e| matches!(e.kind, ParamKind::KautzCImR(1)))
+        );
+
+        // Without extras/readouts, KautzBGamma, OpTWetTap*, TankDryMix, and direct readouts are omitted.
+        let mut entries_min = Vec::new();
+        append_linear_modal_transport_entries(
+            &mut entries_min,
+            &model,
+            1,
+            false,
+            false,
+            1024.0,
+            0.9992,
+        );
+        assert!(!entries_min.iter().any(|e| matches!(
+            e.kind,
+            ParamKind::KautzBGamma(_)
+                | ParamKind::OpTWetTapL(_, _)
+                | ParamKind::OpTWetTapR(_, _)
+                | ParamKind::TankDryMix
+                | ParamKind::DirectS2U(_)
         )));
     }
 }

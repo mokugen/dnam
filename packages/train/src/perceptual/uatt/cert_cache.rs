@@ -8,7 +8,7 @@
 
 use crate::error::TrainError;
 use crate::perceptual::erblet::{
-    ErbletStereoOutputs, ErbletWorkspace, MinPhaseErbletBank, N_ERB_BANDS,
+    ErbletStereoGrads, ErbletStereoOutputs, ErbletWorkspace, MinPhaseErbletBank, N_ERB_BANDS,
 };
 
 use super::repeatability::{DryGuide, PLUS_ONE_DB_SAFETY_LINEAR, RepeatabilityBaseline};
@@ -48,6 +48,7 @@ pub struct UattCertTargetCache {
     target_pt_frames: Vec<Vec<f64>>,
     target_et_db: Vec<Vec<f64>>,
     k_bounds: [usize; 4],
+    grads_scratch: ErbletStereoGrads,
 }
 
 impl UattCertTargetCache {
@@ -152,6 +153,7 @@ impl UattCertTargetCache {
         k1 = k1.clamp(k0, k3);
         k2 = k2.clamp(k1, k3);
 
+        let grads_scratch = ErbletStereoGrads::new(&bank);
         Ok(Self {
             bank,
             guide,
@@ -167,6 +169,7 @@ impl UattCertTargetCache {
             target_pt_frames,
             target_et_db,
             k_bounds: [k0, k1, k2, k3],
+            grads_scratch,
         })
     }
 
@@ -196,6 +199,135 @@ impl UattCertTargetCache {
     #[must_use]
     pub const fn target_erb_power(&self) -> &[f64; N_ERB_BANDS] {
         &self.glob_pt
+    }
+
+    /// Returns whether ERB band `b_idx` (`0..36`) is excited above threshold.
+    #[inline]
+    #[must_use]
+    pub fn band_excited(&self, b_idx: usize) -> bool {
+        b_idx < self.bank.bands.len().min(N_ERB_BANDS) && self.excited[b_idx]
+    }
+
+    /// Returns target total band RMS `sqrt(glob_pt + bf_tot)` for ERB band `b_idx`.
+    #[inline]
+    #[must_use]
+    pub fn band_target_rms(&self, b_idx: usize) -> f64 {
+        let nb = self.bank.bands.len().min(N_ERB_BANDS);
+        if b_idx >= nb {
+            return 0.0;
+        }
+        let bf_tot = self.band_floors[b_idx] * (self.bank.bands[b_idx].m_phys as f64);
+        (self.glob_pt[b_idx] + bf_tot).sqrt()
+    }
+
+    /// Returns model total band RMS `sqrt(band_power + bf_tot)` for ERB band `b_idx`.
+    #[inline]
+    #[must_use]
+    pub fn band_model_rms(&self, b_idx: usize, band_power: f64) -> f64 {
+        let nb = self.bank.bands.len().min(N_ERB_BANDS);
+        if b_idx >= nb {
+            return 0.0;
+        }
+        let bf_tot = self.band_floors[b_idx] * (self.bank.bands[b_idx].m_phys as f64);
+        (band_power + bf_tot).sqrt()
+    }
+
+    /// Returns repeatability-baseline safety allowance `chi_sq * tone_band_rep[b_idx]` (in dB).
+    #[inline]
+    #[must_use]
+    pub fn band_rep_allowance_db(&self, b_idx: usize) -> f64 {
+        if b_idx >= N_ERB_BANDS {
+            return 0.0;
+        }
+        PLUS_ONE_DB_SAFETY_LINEAR * self.baseline.tone_band_rep[b_idx]
+    }
+
+    /// Evaluates exact `36-ERB` LTAS tone tilt (`tone_ltas_db`), band powers, and per-band
+    /// repeatability-adjusted tilts (`dB`) while retaining `self.model_out` for adjoints.
+    pub fn eval_erb36_tone_ltas_and_powers(
+        &mut self,
+        mdl_l: &[f64],
+        mdl_r: &[f64],
+    ) -> Result<(f64, [f64; N_ERB_BANDS], [f64; N_ERB_BANDS]), TrainError> {
+        if mdl_l.len() != self.bank.sig_len || mdl_r.len() != self.bank.sig_len {
+            return Err(TrainError::InvalidDimensions {
+                context: "UattCertTargetCache::eval_erb36_tone_ltas_and_powers",
+                expected: self.bank.sig_len,
+                actual: mdl_l.len().min(mdl_r.len()),
+            });
+        }
+        self.bank
+            .forward_stereo(mdl_l, mdl_r, &mut self.ws, &mut self.model_out)?;
+        let nb = self.bank.bands.len().min(N_ERB_BANDS);
+        let mut glob_pm = [0.0_f64; N_ERB_BANDS];
+        let mut band_tone_db = [0.0_f64; N_ERB_BANDS];
+        let mut max_tone_db = 0.0_f64;
+        for b_idx in 0..nb {
+            let mp = self.bank.bands[b_idx].m_phys;
+            let (mlr, mli) = (
+                &self.model_out.bands_l_re[b_idx],
+                &self.model_out.bands_l_im[b_idx],
+            );
+            let (mrr, mri) = (
+                &self.model_out.bands_r_re[b_idx],
+                &self.model_out.bands_r_im[b_idx],
+            );
+            let mut gm = 0.0_f64;
+            for m in 0..mp {
+                gm += 0.5 * (mlr[m] * mlr[m] + mli[m] * mli[m] + mrr[m] * mrr[m] + mri[m] * mri[m]);
+            }
+            glob_pm[b_idx] = gm;
+            if self.excited[b_idx] {
+                let bf_tot = self.band_floors[b_idx] * (mp as f64);
+                let raw_t = (10.0 * ((gm + bf_tot) / (self.glob_pt[b_idx] + bf_tot)).log10()).abs();
+                let tb = (raw_t - PLUS_ONE_DB_SAFETY_LINEAR * self.baseline.tone_band_rep[b_idx])
+                    .max(0.0);
+                band_tone_db[b_idx] = tb;
+                max_tone_db = max_tone_db.max(tb);
+            }
+        }
+        Ok((max_tone_db, glob_pm, band_tone_db))
+    }
+
+    /// Computes exact reverse-mode gradient of `sqrt(band_power + bf_tot)` wrt `(mdl_l, mdl_r)`
+    /// using the `model_out` cached by [`Self::eval_erb36_tone_ltas_and_powers`].
+    pub fn accum_erb36_band_rms_adjoint(
+        &mut self,
+        b_idx: usize,
+        band_power: f64,
+        grad_l_out: &mut [f64],
+        grad_r_out: &mut [f64],
+    ) -> Result<(), TrainError> {
+        let nb = self.bank.bands.len().min(N_ERB_BANDS);
+        if b_idx >= nb {
+            return Err(TrainError::InvalidDimensions {
+                context: "UattCertTargetCache::accum_erb36_band_rms_adjoint(band)",
+                expected: nb,
+                actual: b_idx,
+            });
+        }
+        self.grads_scratch.spec_l_re.fill(0.0);
+        self.grads_scratch.spec_l_im.fill(0.0);
+        self.grads_scratch.spec_r_re.fill(0.0);
+        self.grads_scratch.spec_r_im.fill(0.0);
+        for b in 0..self.bank.bands.len() {
+            self.grads_scratch.bands_l_re[b].fill(0.0);
+            self.grads_scratch.bands_l_im[b].fill(0.0);
+            self.grads_scratch.bands_r_re[b].fill(0.0);
+            self.grads_scratch.bands_r_im[b].fill(0.0);
+        }
+        let mp = self.bank.bands[b_idx].m_phys;
+        let bf_tot = self.band_floors[b_idx] * (mp as f64);
+        let r_b = (band_power + bf_tot).sqrt().max(1.0e-18);
+        let scale = 0.5 / r_b;
+        for m in 0..mp {
+            self.grads_scratch.bands_l_re[b_idx][m] = scale * self.model_out.bands_l_re[b_idx][m];
+            self.grads_scratch.bands_l_im[b_idx][m] = scale * self.model_out.bands_l_im[b_idx][m];
+            self.grads_scratch.bands_r_re[b_idx][m] = scale * self.model_out.bands_r_re[b_idx][m];
+            self.grads_scratch.bands_r_im[b_idx][m] = scale * self.model_out.bands_r_im[b_idx][m];
+        }
+        self.bank
+            .backward_stereo(&self.grads_scratch, &mut self.ws, grad_l_out, grad_r_out)
     }
 
     /// Evaluates fast certification metrics using the cached deterministic baseline (zero clone/alloc).
@@ -417,5 +549,128 @@ mod tests {
             assert!((fast.model_erb_power[b] - full.domains.model_erb_power[b]).abs() < 1.0e-12);
             assert!((fast.target_erb_power[b] - full.domains.target_erb_power[b]).abs() < 1.0e-12);
         }
+
+        // Verify `eval_erb36_tone_ltas_and_powers` + `accum_erb36_band_rms_adjoint` match central FD.
+        let mut mono_cache = UattCertTargetCache::new(&dry, &tgt_l, &tgt_l, sr, 0.0).unwrap();
+        let (ltas_36, pm_36, _) = mono_cache
+            .eval_erb36_tone_ltas_and_powers(&mdl_l, &mdl_l)
+            .unwrap();
+        let mono_fast = mono_cache.eval_fast_cert_cached(&mdl_l, &mdl_l).unwrap();
+        assert!((ltas_36 - mono_fast.tone_ltas_db).abs() < 1.0e-12);
+
+        let b_probe = (0..N_ERB_BANDS)
+            .find(|&b| mono_cache.band_excited(b) && pm_36[b] > 1.0e-8)
+            .unwrap();
+        let mut gl = vec![0.0_f64; n];
+        let mut gr = vec![0.0_f64; n];
+        mono_cache
+            .accum_erb36_band_rms_adjoint(b_probe, pm_36[b_probe], &mut gl, &mut gr)
+            .unwrap();
+        let tgt_rms = mono_cache.band_target_rms(b_probe);
+        assert!(tgt_rms > 0.0);
+        let bf_tot =
+            mono_cache.band_floors[b_probe] * (mono_cache.bank.bands[b_probe].m_phys as f64);
+        let eps = 1.0e-6_f64;
+        for &idx in &[123usize, 1_024, 4_096] {
+            let mut mp = mdl_l.clone();
+            let mut mm = mdl_l.clone();
+            mp[idx] += eps;
+            mm[idx] -= eps;
+            let (_, pp, _) = mono_cache
+                .eval_erb36_tone_ltas_and_powers(&mp, &mp)
+                .unwrap();
+            let (_, pm, _) = mono_cache
+                .eval_erb36_tone_ltas_and_powers(&mm, &mm)
+                .unwrap();
+            let fd = ((pp[b_probe] + bf_tot).sqrt() - (pm[b_probe] + bf_tot).sqrt()) / (2.0 * eps);
+            let ad = gl[idx] + gr[idx];
+            assert!(
+                (fd - ad).abs() <= 1.0e-6 * fd.abs().max(1.0e-9),
+                "idx={idx}: fd={fd} ad={ad}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_uatt_cert_cache_accessors_errors_and_unexcited_incoherent_branches() {
+        let sr = 48_000.0_f64;
+        let n = 4_096_usize;
+        let sig: Vec<f64> = (0..n)
+            .map(|i| 0.35 * (2.0 * PI * 440.0 * (i as f64) / sr).sin())
+            .collect();
+
+        // Dimension error branches on `new`, `eval_erb36_tone_ltas_and_powers`,
+        // `accum_erb36_band_rms_adjoint`, and `eval_fast_cert`.
+        assert!(matches!(
+            UattCertTargetCache::new(&[], &sig, &sig, sr, 0.0),
+            Err(TrainError::InvalidDimensions { .. })
+        ));
+        assert!(matches!(
+            UattCertTargetCache::new(&sig, &sig, &sig[..n - 1], sr, 0.0),
+            Err(TrainError::InvalidDimensions { .. })
+        ));
+        let mut cache = UattCertTargetCache::new(&sig, &sig, &sig, sr, 0.0).unwrap();
+        assert_eq!(cache.sig_len(), n);
+        assert!(cache.baseline().active_rms > 0.0);
+        assert!(!cache.guide().zone.is_empty());
+        assert_eq!(cache.target_erb_power().len(), N_ERB_BANDS);
+        assert!(!cache.band_excited(N_ERB_BANDS));
+        assert_eq!(cache.band_target_rms(N_ERB_BANDS), 0.0);
+        assert_eq!(cache.band_model_rms(N_ERB_BANDS, 1.0), 0.0);
+        assert!(cache.band_model_rms(0, 1.0) >= 1.0);
+        assert_eq!(cache.band_rep_allowance_db(N_ERB_BANDS), 0.0);
+        assert!(cache.band_rep_allowance_db(0) >= 0.0);
+
+        assert!(matches!(
+            cache.eval_erb36_tone_ltas_and_powers(&sig[..n - 1], &sig),
+            Err(TrainError::InvalidDimensions { .. })
+        ));
+        assert!(matches!(
+            cache.accum_erb36_band_rms_adjoint(
+                N_ERB_BANDS,
+                0.0,
+                &mut vec![0.0; n],
+                &mut vec![0.0; n]
+            ),
+            Err(TrainError::InvalidDimensions { .. })
+        ));
+        assert!(matches!(
+            cache.eval_fast_cert(&sig[..n - 1], &sig, None),
+            Err(TrainError::InvalidDimensions { .. })
+        ));
+
+        // `eval_fast_cert` with `rep_opt = None` and `Some(&baseline)`.
+        let f_none = cache.eval_fast_cert(&sig, &sig, None).unwrap();
+        let rep_clone = cache.baseline().clone();
+        let f_some = cache.eval_fast_cert(&sig, &sig, Some(&rep_clone)).unwrap();
+        assert!(f_none.tone_ltas_db <= 1.0e-12 && f_some.tone_ltas_db <= 1.0e-12);
+
+        // Silent target (`aud_sig_tot <= 1e-18`): exact zero model stays at -120 dB,
+        // non-zero model triggers 0.0 dB macro_phase_lock_db.
+        let zeros = vec![0.0_f64; n];
+        let mut silent_cache = UattCertTargetCache::new(&zeros, &zeros, &zeros, sr, 0.0).unwrap();
+        let s_zero = silent_cache.eval_fast_cert_cached(&zeros, &zeros).unwrap();
+        assert_eq!(s_zero.phase_lock_db, -120.0);
+        let s_leak = silent_cache.eval_fast_cert_cached(&sig, &sig).unwrap();
+        assert_eq!(s_leak.macro_phase_lock_db, [0.0; 3]);
+
+        // Unexcited macro stopband guard (440 Hz only -> regions 0 & 2 unexcited) + incoherent
+        // baseline (`coh_r <= 0.15` -> `phase_lock_db == -120.0`).
+        let leak_hi: Vec<f64> = sig
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| v + 0.05 * (2.0 * PI * 6_000.0 * (i as f64) / sr).sin())
+            .collect();
+        let f_unexc = cache.eval_fast_cert_cached(&leak_hi, &leak_hi).unwrap();
+        assert!(f_unexc.macro_phase_lock_db[2] > -120.0);
+
+        let mut incoh_rep = cache.baseline().clone();
+        incoh_rep.reg_rep_sig_e = [1.0; 3];
+        incoh_rep.reg_rep_diff_e = [2.0; 3];
+        let mut pure_sig_cache = UattCertTargetCache::new(&sig, &sig, &sig, sr, 0.0).unwrap();
+        let f_incoh = pure_sig_cache
+            .eval_fast_cert(&sig, &sig, Some(&incoh_rep))
+            .unwrap();
+        assert_eq!(f_incoh.phase_lock_db, -120.0);
     }
 }

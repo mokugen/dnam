@@ -400,6 +400,76 @@ impl Default for FrontSvfF64 {
     }
 }
 
+impl FrontSvfF64 {
+    /// Converts `self` into `32-bit` `BLOCK_IDX_DIRECT_LINEAR` kernel params for
+    /// `fused_core_scan_256` / `adjoint_scan_256`, applying `rescale_tpt_svf_g_zoh` to
+    /// `front_svf_g` at `rho_core` while preserving linear folded 3-tap readout (`lin_mix = 1.0`).
+    #[must_use]
+    pub fn to_direct_linear_kernel_params(
+        &self,
+        rho_core: f64,
+    ) -> CoreQuadV4ParamsStereo4<GpuVec4> {
+        #[inline]
+        fn clamp_f32_finite(v: f64, lo: f32, hi: f32, fallback: f32) -> f32 {
+            if v.is_finite() {
+                (v as f32).clamp(lo, hi)
+            } else {
+                fallback
+            }
+        }
+        let g = GpuVec4::from_array(self.front_svf_g.map(|v| {
+            let g_base = clamp_f32_finite(v, MIN_TPT_G, 64.0, 0.25);
+            rescale_tpt_svf_g_zoh(g_base, rho_core)
+        }));
+        let k = GpuVec4::from_array(
+            self.front_svf_k
+                .map(|v| clamp_f32_finite(v, 0.0, 8.0, core::f32::consts::FRAC_1_SQRT_2)),
+        );
+        let tone3 = SonaToneFolded3 {
+            c_lp: GpuVec4::from_array(
+                self.front_c_lp
+                    .map(|v| clamp_f32_finite(v, -16.0, 16.0, 0.0)),
+            ),
+            c_bp: GpuVec4::from_array(
+                self.front_c_bp
+                    .map(|v| clamp_f32_finite(v, -16.0, 16.0, 0.0)),
+            ),
+            c_u: GpuVec4::from_array(
+                self.front_c_u
+                    .map(|v| clamp_f32_finite(v, -16.0, 16.0, 1.0)),
+            ),
+        };
+        let zero4 = GpuVec4::from_array([0.0; 4]);
+        let one4 = GpuVec4::from_array([1.0; 4]);
+        CoreQuadV4ParamsStereo4 {
+            svf: TptSvfCoeffs4::from_gk(g, k),
+            tone: SonaToneFoldedBlock0::from_folded3(&tone3),
+            lru: SonaParaLruDuhemCoeffs4 {
+                alpha_rel: zero4,
+                alpha_atk: zero4,
+                kappa: zero4,
+                gamma_duhem: zero4,
+                signed_mix: zero4,
+                stereo_link: zero4,
+            },
+            two_svf_g: g.mul(GpuVec4::from_array([2.0; 4])),
+            svf_k_nl: zero4,
+            rect_sign: one4,
+            g0: one4,
+            g_inf: one4,
+            d_pre: zero4,
+            se_w_sq: zero4,
+            se_d_bus: zero4,
+            adaa_drive: zero4,
+            lru_bias_drive: zero4,
+            lin_mix: one4,
+            wavefolder_mix: zero4,
+            glu_mix: zero4,
+            out_gain: one4,
+        }
+    }
+}
+
 /// `8`-tap `2x2` MIMO sparse early-reflection bank (`ref[container.dnam.tier-prefix]`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ErSparseBank8F64 {

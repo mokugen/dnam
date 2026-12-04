@@ -17,7 +17,7 @@ use domains::{
 
 /// Canonical tier core-quad counts `[Lite, Full, Pro, Ultra]`, consumed by M21 per-tier
 /// progressive/Matryoshka scheduling and unit tests.
-pub(super) const TIER_QUADS: [usize; 4] = [4, 6, 8, 10];
+pub(crate) const TIER_QUADS: [usize; 4] = [4, 6, 8, 10];
 /// Canonical tier Kautz modal pair counts `[Lite, Full, Pro, Ultra]`, consumed by M21 per-tier
 /// progressive/Matryoshka scheduling and unit tests.
 pub(super) const TIER_KAUTZ: [usize; 4] = [8, 12, 24, 32];
@@ -60,6 +60,8 @@ pub(super) fn has_active_op_t(model: &SonaModelF64, q_count: usize) -> bool {
             || tq.input_gains.iter().any(|&v| v.abs() > 1.0e-9)
             || tq.wet_tap_l.iter().any(|&v| v.abs() > 1.0e-9)
             || tq.wet_tap_r.iter().any(|&v| v.abs() > 1.0e-9)
+            || tq.alpha_sum_fb.abs() > 1.0e-9
+            || tq.m_series.iter().any(|&v| v.abs() > 1.0e-9)
     }) || model.opt_to_lr[..(max_opt_quads * 4)]
         .iter()
         .any(|row| row[0].abs() > 1.0e-9 || row[1].abs() > 1.0e-9)
@@ -331,17 +333,18 @@ mod tests {
 
     #[test]
     fn test_for_tier_exact_dimensions_masks_sentinels_and_discrete_invariance() {
-        let expected_base = [712_usize, 1_322, 2_084, 2_938];
-        let expected_ext = [737_usize, 1_367, 2_157, 3_035];
+        let expected_base = [742_usize, 1_383, 2_157, 3_044];
+        let expected_ext = [767_usize, 1_428, 2_230, 3_141];
         // Base f32 counts per tier (`[3,3,2,2]` Ultra block distribution):
         // Block0: {1,2,2,3}*4*3 = 12/24/24/36; Blocks1..3: {3,4,6,7}*4*3 = 36/48/72/84 -> core f32: 48/72/96/120
-        // Tiles: {5,13,24,37}*16 = 80/208/384/592; Sensory: 12; Crossbar: 4; OpNPre: 3;
-        // Kautz poles + ro_pole: 17/25/49/65; OpT f32: {1,2,3,4}*13 = 13/26/39/52.
+        // FrontSvf f32: {1,2,2,3}*4 = 4/8/8/12; Tiles: {5,13,24,37}*16 = 80/208/384/592;
+        // Sensory: 12; Crossbar: 4; OpNPre: 3; Kautz poles + ro_pole: 17/25/49/65;
+        // OpT f32: {1,2,3,4}*13 = 13/26/39/52.
         let expected_base_f32 = [
-            48 + 80 + 12 + 4 + 3 + 17 + 13,
-            72 + 208 + 12 + 4 + 3 + 25 + 26,
-            96 + 384 + 12 + 4 + 3 + 49 + 39,
-            120 + 592 + 12 + 4 + 3 + 65 + 52,
+            48 + 4 + 80 + 12 + 4 + 3 + 17 + 13,
+            72 + 8 + 208 + 12 + 4 + 3 + 25 + 26,
+            96 + 8 + 384 + 12 + 4 + 3 + 49 + 39,
+            120 + 12 + 592 + 12 + 4 + 3 + 65 + 52,
         ];
         // Extras f32 count = only cautz.b_gamma (8/12/24/32); opt_to_lr/wet_tap/tank_dry_mix are fp16!
         let expected_ext_f32_extra = [8_usize, 12, 24, 32];
@@ -434,16 +437,16 @@ mod tests {
     #[test]
     fn test_theta_arena_partition_masks_scales_and_safe_lower_tier_grad_write() {
         let base_counts = [
-            [712_usize, 0, 0, 0, 0],
-            [712, 610, 0, 0, 0],
-            [712, 610, 762, 0, 0],
-            [712, 610, 762, 854, 0],
+            [742_usize, 0, 0, 0, 0],
+            [742, 641, 0, 0, 0],
+            [742, 641, 774, 0, 0],
+            [742, 641, 774, 887, 0],
         ];
         let ext_counts = [
-            [737_usize, 0, 0, 0, 0],
-            [737, 630, 0, 0, 0],
-            [737, 630, 790, 0, 0],
-            [737, 630, 790, 878, 0],
+            [767_usize, 0, 0, 0, 0],
+            [767, 661, 0, 0, 0],
+            [767, 661, 802, 0, 0],
+            [767, 661, 802, 911, 0],
         ];
         for ti in 0..4 {
             for (include_ext, expected) in [(false, base_counts[ti]), (true, ext_counts[ti])] {
@@ -546,5 +549,137 @@ mod tests {
         let mut out_grad = vec![99.0_f64; m_ultra_ro.dim()];
         m_ultra_ro.write_grad(&model, &lite_grads, &mut out_grad);
         assert!(out_grad.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn test_theta_front_svf_and_op_t_v4_bijection_and_grad_slots() {
+        let mut model = SonaModelF64::new(48_000.0);
+        model.crossbar_op_gains = [0.4, 0.5];
+        for q in 0..4 {
+            model.opt_to_lr[q] = [0.25, -0.18];
+            let tq = &mut model.transport_quads[q];
+            tq.m_tap = [0.9, 0.75, 0.6, 0.45];
+            tq.m_fb_alpha = 0.72;
+            tq.m_fb_beta = -0.84;
+            tq.am_depth = -0.35;
+            tq.eta_even = 0.22;
+            tq.alpha_sum_fb = -0.19;
+            tq.freeze_ortho_mix = 0.41;
+            tq.m_series = [0.11, -0.22, 0.33, -0.14, 0.25, -0.36];
+        }
+        for s in 0..3 {
+            let fs = &mut model.front_svf[s];
+            fs.front_svf_g = [0.35, 0.55, 0.75, 0.95];
+            fs.front_svf_k = [0.45, 0.65, 0.85, 1.05];
+            fs.front_c_lp = [0.2, -0.3, 0.4, 0.1];
+            fs.front_c_bp = [-0.15, 0.25, -0.35, 0.45];
+            fs.front_c_u = [0.5, 0.4, 0.3, 0.2];
+        }
+
+        let layout = ThetaLayout::for_pass2_joint(&model, 10, 128.0);
+        // FrontSvf[0] -> Arena 0, FrontSvf[1] -> Arena 1, FrontSvf[2] -> Arena 3 (none in Arena 2).
+        for (entry, kind) in layout.entries.iter().zip(layout.entries_kinds()) {
+            match kind {
+                ParamKind::FrontSvfG(0, _)
+                | ParamKind::FrontSvfK(0, _)
+                | ParamKind::FrontSvfCLp(0, _)
+                | ParamKind::FrontSvfCBp(0, _)
+                | ParamKind::FrontSvfCU(0, _) => assert_eq!(entry.kind.arena_id(), 0),
+                ParamKind::FrontSvfG(1, _)
+                | ParamKind::FrontSvfK(1, _)
+                | ParamKind::FrontSvfCLp(1, _)
+                | ParamKind::FrontSvfCBp(1, _)
+                | ParamKind::FrontSvfCU(1, _) => assert_eq!(entry.kind.arena_id(), 1),
+                ParamKind::FrontSvfG(2, _)
+                | ParamKind::FrontSvfK(2, _)
+                | ParamKind::FrontSvfCLp(2, _)
+                | ParamKind::FrontSvfCBp(2, _)
+                | ParamKind::FrontSvfCU(2, _) => assert_eq!(entry.kind.arena_id(), 3),
+                _ => {}
+            }
+        }
+        // Check `m_series` slot counts per Op-T quad: 0 on q=0, 1 on q=1, 2 on q=2, 3 on q=3.
+        for q in 0..4 {
+            let count = layout
+                .entries_kinds()
+                .iter()
+                .filter(|k| matches!(k, ParamKind::OpTMSeries(qq, _) if *qq == q))
+                .count();
+            assert_eq!(count, q, "m_series entry count mismatch on quad {q}");
+        }
+
+        let (theta, _bounds) = layout.pack(&model);
+        let mut unpacked = SonaModelF64::new(48_000.0);
+        unpacked.crossbar_op_gains = [0.4, 0.5];
+        unpacked.opt_to_lr = model.opt_to_lr;
+        layout.unpack(&theta, &mut unpacked);
+        for s in 0..3 {
+            for l in 0..4 {
+                assert!(
+                    (unpacked.front_svf[s].front_svf_g[l] - model.front_svf[s].front_svf_g[l])
+                        .abs()
+                        < 1.0e-12
+                );
+            }
+            assert_eq!(
+                unpacked.front_svf[s].front_svf_k,
+                model.front_svf[s].front_svf_k
+            );
+            assert_eq!(
+                unpacked.front_svf[s].front_c_lp,
+                model.front_svf[s].front_c_lp
+            );
+            assert_eq!(
+                unpacked.front_svf[s].front_c_bp,
+                model.front_svf[s].front_c_bp
+            );
+            assert_eq!(
+                unpacked.front_svf[s].front_c_u,
+                model.front_svf[s].front_c_u
+            );
+        }
+        for q in 0..4 {
+            let u = &unpacked.transport_quads[q];
+            let m = &model.transport_quads[q];
+            assert_eq!(u.m_tap, m.m_tap);
+            assert_eq!(u.m_fb_alpha, m.m_fb_alpha);
+            assert_eq!(u.m_fb_beta, m.m_fb_beta);
+            assert_eq!(u.am_depth, m.am_depth);
+            assert_eq!(u.eta_even, m.eta_even);
+            assert_eq!(u.alpha_sum_fb, m.alpha_sum_fb);
+            assert_eq!(u.freeze_ortho_mix, m.freeze_ortho_mix);
+            for src in 0..q {
+                let slot =
+                    crate::solver::pass2_opt::op_t_quad::grads::m_series_slot(q, src).unwrap();
+                assert_eq!(u.m_series[slot], m.m_series[slot]);
+            }
+        }
+
+        let mut grads = crate::solver::pass2_opt::eval::core_adj::Pass2FullGrads::with_dims(10, 4);
+        grads.front_svf[2].front_c_u[3] = 3.25;
+        grads.op_t[3].d_m_series[5] = -2.75;
+        grads.op_t[1].d_freeze_ortho_mix = 1.5;
+        grads.op_t[2].d_alpha_sum_fb = -0.875;
+        let mut gvec = vec![0.0_f64; layout.dim()];
+        layout.write_grad(&model, &grads, &mut gvec);
+        let pos = |pred: &dyn Fn(&ParamKind) -> bool| {
+            layout.entries_kinds().iter().position(pred).unwrap()
+        };
+        assert_eq!(
+            gvec[pos(&|k| matches!(k, ParamKind::FrontSvfCU(2, 3)))],
+            3.25
+        );
+        assert_eq!(
+            gvec[pos(&|k| matches!(k, ParamKind::OpTMSeries(3, 5)))],
+            -2.75
+        );
+        assert_eq!(
+            gvec[pos(&|k| matches!(k, ParamKind::OpTFreezeOrthoMix(1)))],
+            1.5
+        );
+        assert_eq!(
+            gvec[pos(&|k| matches!(k, ParamKind::OpTAlphaSumFb(2)))],
+            -0.875
+        );
     }
 }

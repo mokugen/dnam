@@ -2,7 +2,7 @@
 
 use dnam_kernels::{
     CoreQuadV4ParamsStereo4, GpuVec4, KernelVec4, SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL,
-    SONA_V4_ULTRA_QUAD_TRAVERSAL_ORDER, StereoVec8, TINY_CROSSING_EPS,
+    SONA_V4_FRONT_SVF_SLOTS, SONA_V4_ULTRA_QUAD_TRAVERSAL_ORDER, StereoVec8, TINY_CROSSING_EPS,
 };
 
 use crate::cpu::core_and_adjoint::adjoint_math::{
@@ -18,10 +18,12 @@ use super::super::adjoints::KautzChannelReverseState;
 use super::super::crossbar::CrossbarReverseStream;
 use super::super::eval::core_adj::{
     CoreInputBackpropCtx, CoreInputBackpropOut, Pass2FullGrads, active_tiles_for_quads,
-    add_v4_tile_param_grads_to_quad, backprop_core_input_frame, finalize_core_quad_zoh,
+    add_v4_front_svf_param_grads, add_v4_tile_param_grads_to_quad, backprop_core_input_frame,
+    finalize_core_quad_zoh, finalize_front_svf_zoh,
 };
 use super::super::op_n_pre::OpNPreFrameSample;
 use super::super::op_t_quad::adjoint::OpTQuadReverseState;
+use super::super::op_t_quad::bank::{OpTBankFrameRevIn, step_op_t_bank_frame_rev};
 use super::super::sensory::eval_sensory_quad_and_adjoint;
 use super::CausalLoopBuffers;
 use super::os2x::Os2xReverseState;
@@ -37,11 +39,16 @@ struct CoreSubframePullback<'a> {
     tile_base: usize,
     active_tiles: usize,
     kp_list: &'a [(bool, CoreQuadV4ParamsStereo4<GpuVec4>, [QuadLaneParams; 4])],
+    front_kp_list: &'a [(CoreQuadV4ParamsStereo4<GpuVec4>, [QuadLaneParams; 4])],
     tile_fwd: &'a [[Vec<LaneForwardFrame>; 4]],
+    front_tile_fwd: &'a [[Vec<LaneForwardFrame>; 4]],
     staged_tiles: &'a [StagedTileB],
     carries: &'a mut [[ReverseCarry; 4]; 10],
+    front_carries: &'a mut [[ReverseCarry; 4]; 3],
     tile_acc: &'a mut [[TileGradAccum; 4]; 10],
+    front_tile_acc: &'a mut [[TileGradAccum; 4]; 3],
     d_feats: &'a mut [[f32; 4]],
+    front_d_feats: &'a mut [[f32; 4]],
     d_cb_l: &'a mut [[f64; 4]],
     d_cb_r: &'a mut [[f64; 4]],
     ro_adj_next: &'a mut [f64; 2],
@@ -144,6 +151,41 @@ fn pullback_core_subframe(
             gin_l[c] = dul;
             gin_r[c] = dur;
         }
+        if let Some(fi) = SONA_V4_FRONT_SVF_SLOTS[..buf.num_front.min(3)]
+            .iter()
+            .position(|&sq| sq == q)
+        {
+            let ffbase = (fi * n_core + sub_t) * FEATURE_VEC4_STRIDE;
+            ctx.front_d_feats[ffbase + 2] = gin_l;
+            ctx.front_d_feats[ffbase + 3] = gin_r;
+            let mut f_gin_l = [0.0_f32; 4];
+            let mut f_gin_r = [0.0_f32; 4];
+            for c in 0..4 {
+                let f_step_ctx = ReverseStepContext {
+                    d_loss_d_features: ctx.front_d_feats,
+                    feature_outputs: &buf.front_outputs,
+                    params: &ctx.front_kp_list[fi].0,
+                    lp: &ctx.front_kp_list[fi].1[c],
+                    q_global: fi,
+                    num_frames: n_core,
+                    c,
+                    tiny_eps: TINY_CROSSING_EPS,
+                    is_phs: false,
+                };
+                let (dul, dur) = step_lane_reverse_v4(
+                    &f_step_ctx,
+                    &ctx.front_tile_fwd[fi][c][local_sub],
+                    sub_t,
+                    None,
+                    &mut ctx.front_carries[fi][c],
+                    &mut ctx.front_tile_acc[fi][c],
+                );
+                f_gin_l[c] = dul;
+                f_gin_r[c] = dur;
+            }
+            gin_l = f_gin_l;
+            gin_r = f_gin_r;
+        }
         let (add_l, add_r) = backprop_core_input_frame(
             &CoreInputBackpropCtx {
                 model,
@@ -235,23 +277,34 @@ pub(crate) fn assemble_causal_loop_adjoint(
             (block_idx == 0, kp, lps)
         })
         .collect();
+    let num_front = buf.num_front.min(3);
+    let front_kp_list: Vec<_> = (0..num_front)
+        .map(|fi| {
+            let kp = model.front_svf[fi].to_direct_linear_kernel_params(buf.rho_core);
+            let lps: [QuadLaneParams; 4] =
+                core::array::from_fn(|c| QuadLaneParams::extract(&kp, c));
+            (kp, lps)
+        })
+        .collect();
 
     let mut gx_tank_l = vec![0.0_f64; n_eff];
     let mut gx_tank_r = vec![0.0_f64; n_eff];
     let mut d_onset_l = vec![0.0_f64; n_eff];
     let mut d_onset_r = vec![0.0_f64; n_eff];
     let mut d_feats = vec![[0.0_f32; 4]; q_count * n_core * FEATURE_VEC4_STRIDE];
+    let mut front_d_feats = vec![[0.0_f32; 4]; num_front * n_core * FEATURE_VEC4_STRIDE];
     let mut d_cb_l = vec![[0.0_f64; 4]; q_count * n_core];
     let mut d_cb_r = vec![[0.0_f64; 4]; q_count * n_core];
     let mut d_s0_l = vec![0.0_f64; n_eff];
     let mut d_s0_r = vec![0.0_f64; n_eff];
 
-    let mut opt_rev: Vec<Option<OpTQuadReverseState>> = (0..buf.active_opt_quads)
-        .map(|q| buf.opt_active[q].then(|| OpTQuadReverseState::new(n_eff)))
-        .collect();
+    let mut opt_rev: [Option<OpTQuadReverseState>; 4] = core::array::from_fn(|q| {
+        (q < buf.active_opt_quads && buf.opt_active[q]).then(|| OpTQuadReverseState::new(n_eff))
+    });
     let mut kautz_rev_l = KautzChannelReverseState::new(buf.active_k);
     let mut kautz_rev_r = KautzChannelReverseState::new(buf.active_k);
     let mut carries = [[ReverseCarry::default(); 4]; 10];
+    let mut front_carries = [[ReverseCarry::default(); 4]; 3];
     let mut op_n_adj_next = [0.0_f64; 2];
     let mut ro_adj_next = [0.0_f64; 2];
     let mut ro_d_p = 0.0_f64;
@@ -315,7 +368,34 @@ pub(crate) fn assemble_causal_loop_adjoint(
             staged_tiles.push(staged);
         }
 
+        let mut front_tile_fwd: Vec<[Vec<LaneForwardFrame>; 4]> = Vec::with_capacity(num_front);
+        for fi in 0..num_front {
+            let ckpt = read_checkpoint(&buf.front_checkpoints, fi, num_tiles, tile);
+            let (s1_l, s1_r) = ckpt.block.svf_s1.into_lr();
+            let (s2_l, s2_r) = ckpt.block.svf_s2.into_lr();
+            let (s1la, s1ra) = (s1_l.to_array(), s1_r.to_array());
+            let (s2la, s2ra) = (s2_l.to_array(), s2_r.to_array());
+            let lane_frames: [Vec<LaneForwardFrame>; 4] = core::array::from_fn(|c| {
+                let lp = &front_kp_list[fi].1[c];
+                let (svf_c, lru_c) = (lp.svf_coeffs(), lp.lru_coeffs());
+                let mut lane_state = [
+                    s1la[c], s2la[c], s1ra[c], s2ra[c], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                ];
+                (0..valid_len)
+                    .map(|local_t| {
+                        let sub_t = tile_base + local_t;
+                        let in_base = (fi * n_core + sub_t) * 2;
+                        let u_l = flush_zero(buf.front_inputs[in_base][c]);
+                        let u_r = flush_zero(buf.front_inputs[in_base + 1][c]);
+                        step_lane_forward_v4(lp, &svf_c, &lru_c, u_l, u_r, &mut lane_state, false)
+                    })
+                    .collect()
+            });
+            front_tile_fwd.push(lane_frames);
+        }
+
         let mut tile_acc = [[TileGradAccum::default(); 4]; 10];
+        let mut front_tile_acc = [[TileGradAccum::default(); 4]; 3];
         let (t_lo, t_hi) = if os2x {
             (tile_base / 2, (tile_base + valid_len) / 2)
         } else {
@@ -330,11 +410,16 @@ pub(crate) fn assemble_causal_loop_adjoint(
             tile_base,
             active_tiles,
             kp_list: &kp_list,
+            front_kp_list: &front_kp_list,
             tile_fwd: &tile_fwd,
+            front_tile_fwd: &front_tile_fwd,
             staged_tiles: &staged_tiles,
             carries: &mut carries,
+            front_carries: &mut front_carries,
             tile_acc: &mut tile_acc,
+            front_tile_acc: &mut front_tile_acc,
             d_feats: &mut d_feats,
+            front_d_feats: &mut front_d_feats,
             d_cb_l: &mut d_cb_l,
             d_cb_r: &mut d_cb_r,
             ro_adj_next: &mut ro_adj_next,
@@ -356,26 +441,22 @@ pub(crate) fn assemble_causal_loop_adjoint(
             let gl_wet_t = buf.wet_scale * gl_pad[t];
             let gr_wet_t = buf.wet_scale * gr_pad[t];
 
-            let mut d_vr_end = [[0.0_f64; 4]; 4];
-            let mut d_rwin_freeze = [[0.0_f64; 4]; 4];
-            for q_opt in 0..buf.active_opt_quads {
-                if let (Some(rev), Some(fwd)) =
-                    (opt_rev[q_opt].as_mut(), buf.opt_fwd[q_opt].as_ref())
-                {
-                    let (vr_e, rwf, dxl, dxr) = rev.reverse_end_of_frame_write(
-                        fwd,
-                        t,
-                        buf.x_tank_l[t],
-                        buf.x_tank_r[t],
-                        gl_wet_t,
-                        gr_wet_t,
-                    );
-                    d_vr_end[q_opt] = vr_e;
-                    d_rwin_freeze[q_opt] = rwf;
-                    g_tank_l += dxl;
-                    g_tank_r += dxr;
-                }
-            }
+            let ([d_xt_l, d_xt_r], d_vr_end, d_rwin_freeze) = step_op_t_bank_frame_rev(
+                &mut opt_rev,
+                &OpTBankFrameRevIn {
+                    fwd: &buf.opt_fwd,
+                    active_q: buf.active_opt_quads,
+                    t,
+                    x_l: buf.x_tank_l[t],
+                    x_r: buf.x_tank_r[t],
+                    y_wet_t: buf.opt_y_wet_hist[t],
+                    mean_t: buf.opt_mean_hist[t],
+                    d_out_l: gl_wet_t,
+                    d_out_r: gr_wet_t,
+                },
+            );
+            g_tank_l += d_xt_l;
+            g_tank_r += d_xt_r;
             gx_tank_l[t] = g_tank_l;
             gx_tank_r[t] = g_tank_r;
 
@@ -518,10 +599,31 @@ pub(crate) fn assemble_causal_loop_adjoint(
                 &mut grads.core_quads[q],
             );
         }
+        for fi in 0..num_front {
+            for c in 0..4 {
+                write_lane_param_grads(
+                    &mut pg_buf,
+                    0,
+                    c,
+                    &front_kp_list[fi].1[c],
+                    &front_tile_acc[fi][c],
+                    false,
+                );
+            }
+            add_v4_front_svf_param_grads(
+                &model.front_svf[fi],
+                &pg_buf,
+                0,
+                &mut grads.front_svf[fi],
+            );
+        }
     }
 
     for q in 0..q_count {
         finalize_core_quad_zoh(&model.core_quads[q], buf.rho_core, &mut grads.core_quads[q]);
+    }
+    for fi in 0..num_front {
+        finalize_front_svf_zoh(&model.front_svf[fi], buf.rho_core, &mut grads.front_svf[fi]);
     }
     grads.d_ro_pole_48k = ro_d_p * buf.ro_resolved.dp_dro;
 

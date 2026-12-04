@@ -2,7 +2,11 @@
 //! readout weights during Pass-2 trajectory optimization, enforcing §2.2 Op-T separability and
 //! strict monotone composite-loss non-regression (`ref[train.pipeline.backbone-trajectory-opt]`).
 
-mod basis;
+pub(super) mod basis;
+mod residual;
+
+pub(super) use residual::optimize_varpro_orthogonal_core_readouts;
+use residual::try_linear_residual_varpro_preserving_w_ro;
 
 use crate::error::TrainError;
 use crate::gpu::abi::FEATURE_VEC4_STRIDE;
@@ -35,7 +39,10 @@ pub(super) struct VarProSyncCtx<'a> {
 /// Builds a tier-scoped view of `model`, capping active FIR/Kautz counts to `tier_idx`,
 /// zeroing `phasor_stereo_phase` at `Lite`, and overlaying any Pass-2/3 linear readout overrides.
 #[must_use]
-pub(super) fn materialize_tier_view(model: &SonaModelF64, tier_idx: usize) -> SonaModelF64 {
+pub(in crate::solver) fn materialize_tier_view(
+    model: &SonaModelF64,
+    tier_idx: usize,
+) -> SonaModelF64 {
     let ti = tier_idx.min(3);
     let q_count = TIER_QUADS[ti];
     let mut out = model.clone();
@@ -380,6 +387,16 @@ pub(super) fn refresh_tier_readouts_varpro(
     tier_idx: usize,
     sync_top_level: bool,
 ) -> Result<bool, TrainError> {
+    refresh_tier_readouts_varpro_with_options(ctx, model, tier_idx, sync_top_level, true)
+}
+
+pub(super) fn refresh_tier_readouts_varpro_with_options(
+    ctx: &VarProSyncCtx<'_>,
+    model: &mut SonaModelF64,
+    tier_idx: usize,
+    sync_top_level: bool,
+    allow_residual_fir_fallback: bool,
+) -> Result<bool, TrainError> {
     let ti = tier_idx.min(3);
     let q_count = TIER_QUADS[ti];
     let active_opt = active_opt_quads_for_core_quads(q_count);
@@ -417,6 +434,8 @@ pub(super) fn refresh_tier_readouts_varpro(
     let sol_l = solve_channel_readouts(ctx, &base_view, &base_buf, &pre_conv_l, false, ti)?;
     let sol_r = solve_channel_readouts(ctx, &base_view, &base_buf, &pre_conv_r, true, ti)?;
 
+    let mut best_loss = prev_loss;
+    let mut best_model: Option<SonaModelF64> = None;
     for alpha in [1.0_f64, 0.5, 0.25, 0.125] {
         let mut cand_model = model.clone();
         apply_readout_solution(
@@ -440,10 +459,37 @@ pub(super) fn refresh_tier_readouts_varpro(
             .loss_eval
             .eval_and_adjoint(&cand_buf.pred_l, &cand_buf.pred_r, &ctx.weights, None, None)?
             .total;
-        if cand_loss.is_finite() && cand_loss <= prev_loss {
-            *model = cand_model;
-            return Ok(true);
+        if cand_loss.is_finite() && cand_loss <= best_loss {
+            best_loss = cand_loss;
+            best_model = Some(cand_model);
         }
+    }
+    let base_w_ro_sq: f64 = base_view.w_ro[..(q_count * 4)]
+        .iter()
+        .flat_map(|row| row.iter())
+        .map(|&v| v * v)
+        .sum();
+    let std_w_ro_sq: f64 = best_model.as_ref().map_or(0.0, |m| {
+        let v = materialize_tier_view(m, ti);
+        v.w_ro[..(q_count * 4)]
+            .iter()
+            .flat_map(|row| row.iter())
+            .map(|&val| val * val)
+            .sum()
+    });
+    let blowup = std_w_ro_sq > 2.0 * base_w_ro_sq + 0.05;
+    if allow_residual_fir_fallback
+        && base_w_ro_sq > 1.0e-8
+        && (best_model.is_none() || std_w_ro_sq < 0.70 * base_w_ro_sq || blowup)
+        && let Some((res_loss, res_model)) =
+            try_linear_residual_varpro_preserving_w_ro(ctx, model, &base_view, ti, sync_top_level)?
+        && (res_loss <= best_loss || (blowup && res_loss <= prev_loss * 1.02))
+    {
+        best_model = Some(res_model);
+    }
+    if let Some(winning) = best_model {
+        *model = winning;
+        return Ok(true);
     }
     Ok(false)
 }
@@ -739,5 +785,112 @@ mod tests {
             .sum::<f64>()
             .max(1.0e-12);
         assert!(num / den < 5.0e-5, "residual esr too high: {}", num / den);
+    }
+
+    #[test]
+    fn test_orthogonal_pre_conv_recovers_delayed_lowpass_cubic() {
+        use crate::losses::canonical_ltas_33_centers_hz;
+        use crate::perceptual::loss::UattLossConfig;
+        use core::f64::consts::TAU;
+
+        let runner = TrainRunner::cpu();
+        let sr = 48_000.0_f64;
+        let n = 4_096_usize;
+        let warmup = 64_usize;
+        let centers = canonical_ltas_33_centers_hz();
+        let in_l: Vec<f64> = (0..n)
+            .map(|t| {
+                let sec = (t as f64) / sr;
+                let env = 0.25 + 0.75 * (0.5 - 0.5 * (TAU * 3.0 * sec).cos());
+                env * centers
+                    .iter()
+                    .enumerate()
+                    .map(|(b, &fc)| 0.09 * (TAU * fc * sec + 0.37 * (b as f64)).sin())
+                    .sum::<f64>()
+            })
+            .collect();
+        let in_r = in_l.clone();
+        let h_fir = [0.05_f64, 0.15, 0.30, 0.30, 0.15, 0.05];
+        let mut nl_l = vec![0.0_f64; n];
+        for t in 0..n {
+            let d = 0.65 * in_l[t];
+            nl_l[t] = d - 0.04 * d * d * d;
+        }
+        let mut tgt_l = vec![0.0_f64; n];
+        for t in 0..n {
+            for (k, &hk) in h_fir.iter().enumerate() {
+                if t >= k {
+                    tgt_l[t] += hk * nl_l[t - k];
+                }
+            }
+        }
+        let tgt_r = tgt_l.clone();
+        let loss_eval = SharedUattLossEvaluator::new_with_noise_pair(
+            &tgt_l,
+            &tgt_r,
+            None,
+            UattLossConfig {
+                sample_rate_hz: sr,
+                warmup,
+                ..UattLossConfig::default()
+            },
+        )
+        .unwrap();
+        let ctx = VarProSyncCtx {
+            runner: &runner,
+            pairs: StereoTrainingPairs {
+                in_l: &in_l,
+                in_r: &in_r,
+                target_l: &tgt_l,
+                target_r: &tgt_r,
+            },
+            loss_eval: &loss_eval,
+            weights: UattLossWeights::homotopy_at(1.0),
+            warmup,
+        };
+        let mut model = SonaModelF64::new(sr);
+        model.oversample_upper_tiers_2x = true;
+        model.pre_conv_u_gain = [1.0, 1.0];
+        model.active_fir_taps = 64;
+        model.fir_l[..h_fir.len()].copy_from_slice(&h_fir);
+        model.fir_r[..h_fir.len()].copy_from_slice(&h_fir);
+        model.core_quads[0].tone_dir = [1.0; 4];
+        model.core_quads[0].adaa_drive = [0.25, 0.50, 1.0, 2.0];
+        model.w_ro[0][6] = 0.15;
+        model.w_ro[0][7] = 0.15;
+
+        let pre_buf =
+            eval_model_pass2_audio_with_checkpoints(&runner, &model, &in_l, &in_r, 4, false)
+                .unwrap();
+        let pre_loss = loss_eval
+            .eval_and_adjoint(&pre_buf.pred_l, &pre_buf.pred_r, &ctx.weights, None, None)
+            .unwrap()
+            .total;
+        assert!(optimize_varpro_orthogonal_core_readouts(&ctx, &mut model, 3, true).unwrap());
+        let pre_after_ortho: f64 = (0..4).map(|r| model.w_ro[r][0].abs()).sum();
+        assert!(
+            pre_after_ortho > 0.005,
+            "expected pre_conv w_ro > 0.005, got pre_after_ortho={pre_after_ortho} (w0={:?}, dir0={:?})",
+            core::array::from_fn::<f64, 4, _>(|r| model.w_ro[r][0]),
+            core::array::from_fn::<f64, 4, _>(|r| model.w_ro[r][6]),
+        );
+        let post_buf =
+            eval_model_pass2_audio_with_checkpoints(&runner, &model, &in_l, &in_r, 4, false)
+                .unwrap();
+        let post_loss = loss_eval
+            .eval_and_adjoint(&post_buf.pred_l, &post_buf.pred_r, &ctx.weights, None, None)
+            .unwrap()
+            .total;
+        assert!(
+            post_loss < 0.25 * pre_loss,
+            "expected large pre_conv VarPro improvement: pre={pre_loss}, post={post_loss}"
+        );
+        assert!(refresh_tier_readouts_varpro(&ctx, &mut model, 3, true).unwrap());
+        let dir_after_refresh: f64 = (0..4).map(|r| model.w_ro[r][6].abs()).sum();
+        assert!(
+            dir_after_refresh < 0.25,
+            "expected blowup guard to prevent collinear direct_s2 inflation, got dir={:?}",
+            core::array::from_fn::<f64, 4, _>(|r| model.w_ro[r][6]),
+        );
     }
 }

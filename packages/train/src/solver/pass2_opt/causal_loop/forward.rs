@@ -4,7 +4,7 @@
 
 use dnam_kernels::{
     CORE_OS_LIVE_LATENCY_1X, CoreQuadV4Block0StateStereo8, CoreQuadV4ParamsStereo4, GpuVec4,
-    InterleavedStereo8, KernelVec4, SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL,
+    InterleavedStereo8, KernelVec4, SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL, SONA_V4_FRONT_SVF_SLOTS,
     SONA_V4_ULTRA_QUAD_TRAVERSAL_ORDER, StereoVec8, step_core_quad_v4_phs_stereo8,
     step_core_quad_v4_stereo8,
 };
@@ -13,7 +13,7 @@ use crate::cpu::core_and_adjoint::adjoint_math::flush_zero;
 use crate::cpu::core_and_adjoint::{canon_vec4, write_checkpoint};
 use crate::gpu::abi::{FEATURE_VEC4_STRIDE, TILE_CKPT_VEC4_STRIDE, TILE_FRAMES};
 
-use super::super::super::model::cascade::sanitize_unit_f64;
+use super::super::super::model::cascade::{front_svf_count_for_quads, sanitize_unit_f64};
 use super::super::super::model::{NUM_FIR_TAPS_ULTRA, SonaModelF64};
 use super::super::adjoints::{KautzChannelStepper, RoPoleResolved};
 use super::super::crossbar::{CrossbarForwardStream, step_opt_crossbar_taps_and_adjoint};
@@ -21,7 +21,8 @@ use super::super::eval::core_adj::{
     active_opt_quads_for_core_quads, active_tiles_for_quads, collect_incoming_tiles,
 };
 use super::super::op_n_pre::OpNPreResolved;
-use super::super::op_t_quad::forward::{OpTQuadStepState, OpTResolvedParams};
+use super::super::op_t_quad::bank::step_op_t_bank_frame_fwd;
+use super::super::op_t_quad::forward::{OpTQuadStepState, OpTResolvedParams, OpTTopRead};
 use super::super::op_t_quad::is_op_t_quad_active;
 use super::super::sensory::eval_sensory_quad_and_adjoint;
 use super::CausalLoopBuffers;
@@ -112,31 +113,32 @@ pub(crate) fn eval_causal_loop_forward(
 
     let cb_lfo_ctx = model.extract_cb_lfo_context();
     let mut opt_active = [false; 4];
-    let mut opt_fwd: Vec<Option<OpTQuadStepState>> = (0..active_opt_quads)
-        .map(|q| {
-            let active = is_op_t_quad_active(&model.transport_quads[q]);
-            opt_active[q] = active;
-            active.then(|| {
-                let mut cb_tap_mask: u8 = 0;
-                let mut d_os_tap = [0.0_f64; 4];
-                for k in 0..4 {
-                    let [wl, wr] = opt_to_lr_san[q * 4 + k];
-                    if wl.abs() > 0.0 || wr.abs() > 0.0 {
-                        cb_tap_mask |= 1_u8 << k;
-                        d_os_tap[k] = os_lat as f64;
-                    }
+    let mut opt_fwd: [Option<OpTQuadStepState>; 4] = core::array::from_fn(|q| {
+        if q >= active_opt_quads {
+            return None;
+        }
+        let active = is_op_t_quad_active(&model.transport_quads[q]);
+        opt_active[q] = active;
+        active.then(|| {
+            let mut cb_tap_mask: u8 = 0;
+            let mut d_os_tap = [0.0_f64; 4];
+            for k in 0..4 {
+                let [wl, wr] = opt_to_lr_san[q * 4 + k];
+                if wl.abs() > 0.0 || wr.abs() > 0.0 {
+                    cb_tap_mask |= 1_u8 << k;
+                    d_os_tap[k] = os_lat as f64;
                 }
-                let p = OpTResolvedParams::from_quad_with_os_and_cb(
-                    &model.transport_quads[q],
-                    sr,
-                    n_eff,
-                    model.dc_blocker_pole_5hz,
-                    (cb_tap_mask, d_os_tap, &cb_lfo_ctx),
-                );
-                OpTQuadStepState::new(p, n_eff, record_trace)
-            })
+            }
+            let p = OpTResolvedParams::from_quad_with_os_and_cb(
+                &model.transport_quads[q],
+                sr,
+                n_eff,
+                model.dc_blocker_pole_5hz,
+                (cb_tap_mask, d_os_tap, &cb_lfo_ctx),
+            );
+            OpTQuadStepState::new(p, n_eff, record_trace)
         })
-        .collect();
+    });
 
     let kparams: Vec<CoreQuadV4ParamsStereo4<GpuVec4>> = (0..q_count)
         .map(|q| {
@@ -170,6 +172,11 @@ pub(crate) fn eval_causal_loop_forward(
     }
     let mut quad_states: Vec<CoreQuadV4Block0StateStereo8<InterleavedStereo8<GpuVec4>>> =
         vec![CoreQuadV4Block0StateStereo8::zero(); q_count];
+    let num_front = front_svf_count_for_quads(q_count).min(3);
+    let front_kparams: [CoreQuadV4ParamsStereo4<GpuVec4>; 3] =
+        core::array::from_fn(|fi| model.front_svf[fi].to_direct_linear_kernel_params(rho_core));
+    let mut front_states: [CoreQuadV4Block0StateStereo8<InterleavedStereo8<GpuVec4>>; 3] =
+        [CoreQuadV4Block0StateStereo8::zero(); 3];
 
     let num_tiles = n_core.div_ceil(TILE_FRAMES);
     let ckpt_per_quad = if record_trace {
@@ -184,6 +191,17 @@ pub(crate) fn eval_causal_loop_forward(
     };
     let mut tile_checkpoints = vec![[0.0_f32; 4]; q_count * ckpt_per_quad];
     let mut feature_outputs = vec![[0.0_f32; 4]; q_count * n_core * FEATURE_VEC4_STRIDE];
+    let mut front_inputs = if record_trace {
+        vec![[0.0_f32; 4]; num_front * n_core * 2]
+    } else {
+        Vec::new()
+    };
+    let mut front_checkpoints = vec![[0.0_f32; 4]; num_front * ckpt_per_quad];
+    let mut front_outputs = if record_trace {
+        vec![[0.0_f32; 4]; num_front * n_core * FEATURE_VEC4_STRIDE]
+    } else {
+        Vec::new()
+    };
 
     let mut kautz_l = KautzChannelStepper::new_at_sample_rate(
         &model.kautz[..active_k],
@@ -227,6 +245,8 @@ pub(crate) fn eval_causal_loop_forward(
     let mut ro_lp_l = Vec::with_capacity(cap_ro);
     let mut ro_lp_r = Vec::with_capacity(cap_ro);
     let mut v_reads_hist = Vec::with_capacity(cap_t);
+    let mut opt_y_wet_hist = Vec::with_capacity(cap_t);
+    let mut opt_mean_hist = Vec::with_capacity(cap_t);
 
     let (mut op_n_prev_l, mut op_n_prev_r) = (0.0_f64, 0.0_f64);
     let (mut ro_prev_l, mut ro_prev_r) = (0.0_f64, 0.0_f64);
@@ -239,7 +259,7 @@ pub(crate) fn eval_causal_loop_forward(
     let (dir_hp_l, dir_hp_r) = (model.direct_s2_hp_gain[0], model.direct_s2_hp_gain[1]);
 
     for t in 0..n_eff {
-        let mut tops = [None, None, None, None];
+        let mut tops: [Option<OpTTopRead>; 4] = [None; 4];
         let mut cb_v_reads = [[0.0_f64; 4]; 4];
         for q_opt in 0..active_opt_quads {
             if let Some(ref st) = opt_fwd[q_opt] {
@@ -294,6 +314,15 @@ pub(crate) fn eval_causal_loop_forward(
                             num_tiles,
                             tile,
                             &quad_states[q],
+                        );
+                    }
+                    for fi in 0..num_front {
+                        write_checkpoint(
+                            &mut front_checkpoints,
+                            fi,
+                            num_tiles,
+                            tile,
+                            &front_states[fi],
                         );
                     }
                 }
@@ -355,8 +384,47 @@ pub(crate) fn eval_causal_loop_forward(
                         }
                     }
                 }
-                let in_l_f32 = acc_l.map(|v| v as f32);
-                let in_r_f32 = acc_r.map(|v| v as f32);
+                let mut in_l_f32 = acc_l.map(|v| v as f32);
+                let mut in_r_f32 = acc_r.map(|v| v as f32);
+                if let Some(fi) = SONA_V4_FRONT_SVF_SLOTS[..num_front]
+                    .iter()
+                    .position(|&sq| sq == q)
+                {
+                    if record_trace {
+                        let fi_idx = (fi * n_core + sub_t) * 2;
+                        front_inputs[fi_idx] = in_l_f32;
+                        front_inputs[fi_idx + 1] = in_r_f32;
+                    }
+                    let u_pre = InterleavedStereo8::from_lr(
+                        GpuVec4::from_array(in_l_f32.map(flush_zero)),
+                        GpuVec4::from_array(in_r_f32.map(flush_zero)),
+                    );
+                    let f_out = step_core_quad_v4_stereo8(
+                        u_pre,
+                        &mut front_states[fi].block,
+                        &front_kparams[fi],
+                    );
+                    let (f_vl, f_vr) = f_out.lru_state.into_lr();
+                    let (f_ol, f_or) = f_out.o_tilde.into_lr();
+                    let (f_el, f_er) = f_out.e_tilde.into_lr();
+                    let (fol_a, for_a) = (canon_vec4(f_ol), canon_vec4(f_or));
+                    if record_trace {
+                        let ffbase = (fi * n_core + sub_t) * FEATURE_VEC4_STRIDE;
+                        feature_outputs_write(
+                            &mut front_outputs[ffbase..ffbase + FEATURE_VEC4_STRIDE],
+                            [
+                                canon_vec4(f_vl),
+                                canon_vec4(f_vr),
+                                fol_a,
+                                for_a,
+                                canon_vec4(f_el),
+                                canon_vec4(f_er),
+                            ],
+                        );
+                    }
+                    in_l_f32 = fol_a;
+                    in_r_f32 = for_a;
+                }
                 if record_trace {
                     let in_idx = (q * n_core + sub_t) * 2;
                     core_inputs[in_idx] = in_l_f32;
@@ -428,17 +496,13 @@ pub(crate) fn eval_causal_loop_forward(
 
         x_tank_l[t] = tank_l;
         x_tank_r[t] = tank_r;
-        let (mut wet_l, mut wet_r) = (0.0_f64, 0.0_f64);
-        for q_opt in 0..active_opt_quads {
-            if let (Some(st), Some(top)) = (opt_fwd[q_opt].as_mut(), tops[q_opt].as_ref()) {
-                let (ql, qr) = st.step_end_of_frame_write(top, tank_l, tank_r);
-                wet_l += ql;
-                wet_r += qr;
-            }
-        }
+        let ([wet_l, wet_r], y_wet_t, mean_t) =
+            step_op_t_bank_frame_fwd(&mut opt_fwd, &tops, active_opt_quads, tank_l, tank_r);
         if record_trace {
             op_t_wet_l[t] = wet_l;
             op_t_wet_r[t] = wet_r;
+            opt_y_wet_hist.push(y_wet_t);
+            opt_mean_hist.push(mean_t);
         }
         full_l[t] = dry_mix * tank_l + wet_scale * wet_l;
         full_r[t] = dry_mix * tank_r + wet_scale * wet_r;
@@ -449,6 +513,7 @@ pub(crate) fn eval_causal_loop_forward(
 
     CausalLoopBuffers {
         q_count,
+        num_front,
         os2x,
         os_lat,
         active_opt_quads,
@@ -480,6 +545,9 @@ pub(crate) fn eval_causal_loop_forward(
         core_inputs,
         tile_checkpoints,
         feature_outputs,
+        front_inputs,
+        front_checkpoints,
+        front_outputs,
         op_n_resolved,
         op_n_held_l,
         op_n_held_r,
@@ -494,6 +562,13 @@ pub(crate) fn eval_causal_loop_forward(
         kautz_r,
         opt_active,
         opt_fwd,
+        opt_y_wet_hist,
+        opt_mean_hist,
         v_reads_hist,
     }
+}
+
+#[inline]
+fn feature_outputs_write(dst: &mut [[f32; 4]], vals: [[f32; 4]; FEATURE_VEC4_STRIDE]) {
+    dst.copy_from_slice(&vals);
 }

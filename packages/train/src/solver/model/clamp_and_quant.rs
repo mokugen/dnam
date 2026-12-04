@@ -302,16 +302,16 @@ pub(super) fn clamp_model_stability_bounds(model: &mut SonaModelF64, crossbar_co
         tq.window_depth = sanitize_clamp(tq.window_depth, 0.0, 1.0, 0.0);
         for k in 0..4 {
             tq.lfo_rate_ratio[k] = sanitize_clamp(tq.lfo_rate_ratio[k], 0.0, 16.0, 1.0);
-            tq.m_tap[k] = sanitize_clamp(tq.m_tap[k], -4.0, 4.0, 1.0);
+            tq.m_tap[k] = sanitize_clamp(tq.m_tap[k], 0.0, 1.0, 1.0);
         }
         for cell in &mut tq.m_series {
-            *cell = sanitize_clamp(*cell, -4.0, 4.0, 0.0);
+            *cell = sanitize_clamp(*cell, -2.0, 2.0, 0.0);
         }
-        tq.m_fb_alpha = sanitize_clamp(tq.m_fb_alpha, -1.0, 1.0, 1.0);
+        tq.m_fb_alpha = sanitize_clamp(tq.m_fb_alpha, 0.0, 1.0, 1.0);
         tq.m_fb_beta = sanitize_clamp(tq.m_fb_beta, -PI, PI, 0.0);
-        tq.am_depth = sanitize_clamp(tq.am_depth, 0.0, 1.0, 0.0);
-        tq.eta_even = sanitize_clamp(tq.eta_even, -1.0, 1.0, 0.0);
-        tq.alpha_sum_fb = sanitize_clamp(tq.alpha_sum_fb, -1.0, 1.0, 0.0);
+        tq.am_depth = sanitize_clamp(tq.am_depth, -1.0, 1.0, 0.0);
+        tq.eta_even = sanitize_clamp(tq.eta_even, -0.5, 0.5, 0.0);
+        tq.alpha_sum_fb = sanitize_clamp(tq.alpha_sum_fb, -0.5, 0.5, 0.0);
         tq.freeze_ortho_mix = sanitize_clamp(tq.freeze_ortho_mix, 0.0, 1.0, 0.0);
         tq.lfo_lane_src_packed =
             super::TransportQuadF64::sanitize_lfo_lane_src_packed(tq.lfo_lane_src_packed);
@@ -490,16 +490,16 @@ pub fn snap_non_readout_fp16(model: &mut SonaModelF64) {
             tq.wet_tap_r[k] = snap_fp16(tq.wet_tap_r[k], -2.0, 2.0, 0.0);
             tq.allpass_g[k] = snap_fp16(tq.allpass_g[k], -0.75, 0.75, 0.0);
             tq.lfo_rate_ratio[k] = snap_fp16(tq.lfo_rate_ratio[k], 0.0, 16.0, 1.0);
-            tq.m_tap[k] = snap_fp16(tq.m_tap[k], -4.0, 4.0, 1.0);
+            tq.m_tap[k] = snap_fp16(tq.m_tap[k], 0.0, 1.0, 1.0);
         }
         for cell in &mut tq.m_series {
-            *cell = snap_fp16(*cell, -4.0, 4.0, 0.0);
+            *cell = snap_fp16(*cell, -2.0, 2.0, 0.0);
         }
-        tq.m_fb_alpha = snap_fp16(tq.m_fb_alpha, -1.0, 1.0, 1.0);
+        tq.m_fb_alpha = snap_fp16(tq.m_fb_alpha, 0.0, 1.0, 1.0);
         tq.m_fb_beta = snap_fp16(tq.m_fb_beta, -pi_f32, pi_f32, 0.0);
-        tq.am_depth = snap_fp16(tq.am_depth, 0.0, 1.0, 0.0);
-        tq.eta_even = snap_fp16(tq.eta_even, -1.0, 1.0, 0.0);
-        tq.alpha_sum_fb = snap_fp16(tq.alpha_sum_fb, -1.0, 1.0, 0.0);
+        tq.am_depth = snap_fp16(tq.am_depth, -1.0, 1.0, 0.0);
+        tq.eta_even = snap_fp16(tq.eta_even, -0.5, 0.5, 0.0);
+        tq.alpha_sum_fb = snap_fp16(tq.alpha_sum_fb, -0.5, 0.5, 0.0);
         tq.freeze_ortho_mix = snap_fp16(tq.freeze_ortho_mix, 0.0, 1.0, 0.0);
         tq.lfo_lane_src_packed =
             super::TransportQuadF64::sanitize_lfo_lane_src_packed(tq.lfo_lane_src_packed);
@@ -679,5 +679,40 @@ mod tests {
         assert_eq!(mod_m.sense_vca_w[0], 512.0);
         assert_eq!(mod_m.sense_vca_w[1], -512.0);
         assert_eq!(mod_m.tiles[0].w_odd_4x4[0][0], 8.0);
+    }
+
+    #[test]
+    fn test_op_t_v4_bounds_match_vm_hydrate_exactly() {
+        let mut model = SonaModelF64::new(48_000.0);
+        let tq = &mut model.transport_quads[0];
+        tq.m_tap = [-0.25, 0.0, 0.5, 2.5];
+        tq.m_series = [-3.0, -2.0, -0.5, 0.5, 2.0, 3.0];
+        tq.m_fb_alpha = -0.3;
+        tq.m_fb_beta = -2.25;
+        tq.am_depth = -0.75;
+        tq.eta_even = -0.8;
+        tq.alpha_sum_fb = 0.9;
+        tq.freeze_ortho_mix = 1.4;
+
+        clamp_model_stability_bounds(&mut model, false);
+        let tq_c = &model.transport_quads[0];
+        assert_eq!(tq_c.m_tap, [0.0, 0.0, 0.5, 1.0]);
+        assert_eq!(tq_c.m_series, [-2.0, -2.0, -0.5, 0.5, 2.0, 2.0]);
+        assert_eq!(tq_c.m_fb_alpha, 0.0);
+        assert!((tq_c.m_fb_beta - (-2.25)).abs() < 1.0e-12);
+        assert_eq!(tq_c.am_depth, -0.75);
+        assert_eq!(tq_c.eta_even, -0.5);
+        assert_eq!(tq_c.alpha_sum_fb, 0.5);
+        assert_eq!(tq_c.freeze_ortho_mix, 1.0);
+
+        model.transport_quads[1].m_tap = [f64::NAN, 1.0, 1.0, 1.0];
+        model.transport_quads[1].am_depth = -1.5;
+        model.transport_quads[1].eta_even = 0.8;
+        model.transport_quads[1].alpha_sum_fb = -0.8;
+        snap_model_fp16(&mut model);
+        assert_eq!(model.transport_quads[1].m_tap[0], 1.0);
+        assert_eq!(model.transport_quads[1].am_depth, -1.0);
+        assert_eq!(model.transport_quads[1].eta_even, 0.5);
+        assert_eq!(model.transport_quads[1].alpha_sum_fb, -0.5);
     }
 }

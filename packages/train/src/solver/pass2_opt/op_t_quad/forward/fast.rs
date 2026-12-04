@@ -161,6 +161,25 @@ fn eval_lane_mod_at(
 }
 
 #[inline]
+fn eval_lane_lfo_cs(p: &OpTResolvedParams, tf: f64, k: usize) -> (f64, f64) {
+    if p.lfo_lane_static[k] {
+        return (p.c_lfo_const[k], p.s_lfo_const[k]);
+    }
+    let lfo_ph = (tf + p.cb_phase_lead_frames[k]) * p.lfo_lane_hz[k] / p.sr
+        + f64::from(p.lfo_phase_off_q16[k]) / 65_536.0;
+    let (s_raw, c_raw) = (TAU * lfo_ph).sin_cos();
+    let beta = if (1..=4).contains(&p.lfo_lane_src[k]) {
+        p.cb_lfo_skew[usize::from(p.lfo_lane_src[k] - 1)]
+    } else {
+        0.0
+    };
+    (
+        c_raw + beta * (2.0 * c_raw * c_raw - 1.0),
+        s_raw + beta * (2.0 * c_raw * s_raw),
+    )
+}
+
+#[inline]
 fn find_first_nonzero_frame(
     n: usize,
     x_l: Option<&[f64]>,
@@ -295,8 +314,10 @@ fn eval_loop_specialized<const FAST_MOD: bool, const ZERO_G: bool, const HAS_AP:
     let mut damp_state = [0.0_f64; 4];
     let mut dc_x_prev = [0.0_f64; 4];
     let mut dc_y_prev = [0.0_f64; 4];
+    let mut eta_lpf_state = [0.0_f64; 4];
     let mut wet_raw_prev = [0.0_f64; 2];
     let mut wet_out_prev = [0.0_f64; 2];
+    let one_m_eta = 1.0 - p.eta_lpf_pole;
 
     let ramp_active = p.ramp_rate_hz.abs() > 1.0e-6;
     let one_m_dp = 1.0 - p.damp_eff;
@@ -390,8 +411,8 @@ fn eval_loop_specialized<const FAST_MOD: bool, const ZERO_G: bool, const HAS_AP:
         };
         let v_read = apply_so4_odd_f64(y1, p.c_scat, p.s_scat);
 
-        let (r_giv, half_sum) = if ZERO_G {
-            ([0.0_f64; 4], 0.0_f64)
+        let fb_core = if ZERO_G {
+            [0.0_f64; 4]
         } else {
             let mut v_loop = [0.0_f64; 4];
             for k in 0..4 {
@@ -406,15 +427,40 @@ fn eval_loop_specialized<const FAST_MOD: bool, const ZERO_G: bool, const HAS_AP:
                 p.sin_psi * v_loop[2] + p.cos_psi * v_loop[3],
             ];
             let hs = 0.5 * (rg[0] + rg[1] + rg[2] + rg[3]);
-            (rg, hs)
+            let mut mfb = if p.m_fb_alpha >= 1.0 {
+                core::array::from_fn(|k| rg[k] - hs)
+            } else {
+                let rot = [
+                    p.m_fb_cos_beta * rg[0] - p.m_fb_sin_beta * rg[1],
+                    p.m_fb_sin_beta * rg[0] + p.m_fb_cos_beta * rg[1],
+                    p.m_fb_cos_beta * rg[2] - p.m_fb_sin_beta * rg[3],
+                    p.m_fb_sin_beta * rg[2] + p.m_fb_cos_beta * rg[3],
+                ];
+                let om_a = 1.0 - p.m_fb_alpha;
+                core::array::from_fn(|k| p.m_fb_alpha * (rg[k] - hs) + om_a * rot[k])
+            };
+            if p.eta_even != 0.0 {
+                for k in 0..4 {
+                    let abs_v = v_loop[k].abs();
+                    let lpf_n = one_m_eta * abs_v + p.eta_lpf_pole * eta_lpf_state[k];
+                    eta_lpf_state[k] = lpf_n;
+                    mfb[k] += p.eta_even * (abs_v - lpf_n);
+                }
+            }
+            mfb
         };
 
         let xl_t = ctx.x_l.map_or(0.0, |s| s[t]);
         let xr_t = ctx.x_r.map_or(0.0, |s| s[t]);
         let xq = [xl_t, xr_t, xl_t, xr_t];
+        let half_r_win = if !p.zero_freeze && p.freeze_ortho_mix != 0.0 {
+            0.5 * (r_win[0] + r_win[1] + r_win[2] + r_win[3])
+        } else {
+            0.0
+        };
         let mut wr_t = [0.0_f64; 4];
         for k in 0..4 {
-            let fb = (r_giv[k] - half_sum) + p.input_gains[k] * xq[k];
+            let fb = fb_core[k] + p.input_gains[k] * xq[k];
             let vd = if p.zero_damp {
                 fb
             } else {
@@ -428,10 +474,23 @@ fn eval_loop_specialized<const FAST_MOD: bool, const ZERO_G: bool, const HAS_AP:
             wr_t[k] = if p.zero_freeze {
                 ydc
             } else {
-                p.taper * ydc + p.mu_freeze * r_win[k]
+                let r_hold = r_win[k] - p.freeze_ortho_mix * half_r_win;
+                p.taper * ydc + p.mu_freeze * r_hold
             };
         }
         ring[t & ring_mask] = wr_t;
+
+        let (c_lfo, s_lfo) = if p.am_depth != 0.0 {
+            let tf = t as f64;
+            let mut cl = [1.0_f64; 4];
+            let mut sl = [0.0_f64; 4];
+            for k in 0..4 {
+                (cl[k], sl[k]) = eval_lane_lfo_cs(p, tf, k);
+            }
+            (cl, sl)
+        } else {
+            ([1.0_f64; 4], [0.0_f64; 4])
+        };
 
         match ctx.target {
             OpTOutTarget::Stereo {
@@ -442,8 +501,10 @@ fn eval_loop_specialized<const FAST_MOD: bool, const ZERO_G: bool, const HAS_AP:
                 let mut wl_sum = 0.0_f64;
                 let mut wr_sum = 0.0_f64;
                 for k in 0..4 {
-                    wl_sum += p.wet_tap_l[k] * v_read[k];
-                    wr_sum += p.wet_tap_r[k] * v_read[k];
+                    let am_l = 1.0 + p.am_depth * c_lfo[k];
+                    let am_r = 1.0 + p.am_depth * s_lfo[k];
+                    wl_sum += (p.m_tap[k] * p.wet_tap_l[k] * am_l) * v_read[k];
+                    wr_sum += (p.m_tap[k] * p.wet_tap_r[k] * am_r) * v_read[k];
                 }
                 let (wl_raw, wr_raw) = if p.zero_fb_psi {
                     (wl_sum, wr_sum)
@@ -474,14 +535,16 @@ fn eval_loop_specialized<const FAST_MOD: bool, const ZERO_G: bool, const HAS_AP:
             } => {
                 let mut wl_sum = 0.0_f64;
                 for k in 0..4 {
-                    wl_sum += p.wet_tap_l[k] * v_read[k];
+                    let am_l = 1.0 + p.am_depth * c_lfo[k];
+                    wl_sum += (p.m_tap[k] * p.wet_tap_l[k] * am_l) * v_read[k];
                 }
                 let wl_raw = if p.zero_fb_psi {
                     wl_sum
                 } else {
                     let mut wr_sum = 0.0_f64;
                     for k in 0..4 {
-                        wr_sum += p.wet_tap_r[k] * v_read[k];
+                        let am_r = 1.0 + p.am_depth * s_lfo[k];
+                        wr_sum += (p.m_tap[k] * p.wet_tap_r[k] * am_r) * v_read[k];
                     }
                     p.cos_psi * wl_sum - p.sin_psi * wr_sum
                 };
@@ -502,14 +565,16 @@ fn eval_loop_specialized<const FAST_MOD: bool, const ZERO_G: bool, const HAS_AP:
             } => {
                 let mut wr_sum = 0.0_f64;
                 for k in 0..4 {
-                    wr_sum += p.wet_tap_r[k] * v_read[k];
+                    let am_r = 1.0 + p.am_depth * s_lfo[k];
+                    wr_sum += (p.m_tap[k] * p.wet_tap_r[k] * am_r) * v_read[k];
                 }
                 let wr_raw = if p.zero_fb_psi {
                     wr_sum
                 } else {
                     let mut wl_sum = 0.0_f64;
                     for k in 0..4 {
-                        wl_sum += p.wet_tap_l[k] * v_read[k];
+                        let am_l = 1.0 + p.am_depth * c_lfo[k];
+                        wl_sum += (p.m_tap[k] * p.wet_tap_l[k] * am_l) * v_read[k];
                     }
                     p.sin_psi * wl_sum + p.cos_psi * wr_sum
                 };
@@ -622,6 +687,38 @@ mod tests {
                     freeze_mix: 0.25,
                     window_depth: 0.40,
                     scat_psi: 0.32,
+                    ..Default::default()
+                },
+            ),
+            (
+                "v4_ext_m_tap_am_m_fb_shimmer_freeze_ortho",
+                TransportQuadF64 {
+                    delay_samples: [8.4, 11.7, 15.2, 19.6],
+                    ramp_spans_samples: [1.5, 2.2, 1.8, 2.5],
+                    g_loop: -0.76,
+                    r_dc: 0.985,
+                    damp_pole: 0.30,
+                    lfo_rate_hz: 3.8,
+                    lfo_rate_ratio: [1.0, 1.0, 0.85, 1.25],
+                    lfo_lane_src_packed: 0x0021,
+                    ramp_rate_hz: 12.0,
+                    lfo_depths: [0.0; 4],
+                    input_gains: [0.55, -0.42, 0.38, -0.27],
+                    wet_tap_l: [0.65, 0.22, -0.45, 0.18],
+                    wet_tap_r: [0.14, -0.58, 0.26, 0.41],
+                    allpass_g: [0.30, -0.22, 0.35, -0.28],
+                    allpass_delays: [3, 5, 7, 11],
+                    fb_psi: 0.34,
+                    sigma_knee: 0.55,
+                    freeze_mix: 0.35,
+                    window_depth: 0.30,
+                    scat_psi: 0.29,
+                    m_tap: [0.85, 0.62, 0.91, 0.48],
+                    m_fb_alpha: 0.58,
+                    m_fb_beta: -1.65,
+                    am_depth: -0.65,
+                    eta_even: -0.32,
+                    freeze_ortho_mix: 0.72,
                     ..Default::default()
                 },
             ),

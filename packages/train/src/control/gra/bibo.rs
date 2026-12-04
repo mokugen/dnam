@@ -117,7 +117,7 @@ pub struct GraBiboReport {
 }
 
 #[inline]
-fn blockwise_cauchy_schwarz_norm(row: &[f64], d: usize) -> f64 {
+pub(super) fn blockwise_cauchy_schwarz_norm(row: &[f64], d: usize) -> f64 {
     let mut sum = 0.0_f64;
     for b in 0..(d / 4) {
         let base = b * 4;
@@ -188,14 +188,20 @@ pub fn audit_gra_bibo_hull_12ch(
     max_q2_23: [f64; 4],
     max_q3: [f64; 4],
 ) -> GraBiboReport {
-    let (d, _, m, _) = params.profile.dims();
+    let (d, _, m, r_pade) = params.profile.dims();
     let (r_trust, _) = params.sanitized_scalars();
-    let rho_max = 1.0 / (1.0 + PADE_DEN_MIN);
 
     let mut y_rat_bound = [0.0_f64; GRA_MAX_M];
     for (k, dst) in y_rat_bound.iter_mut().enumerate().take(m) {
+        let grp = params.profile.pade_group(k);
+        let den_bnd = if grp < r_pade {
+            blockwise_cauchy_schwarz_norm(&params.w_den[grp], d) * r_trust
+        } else {
+            0.0
+        };
+        let rho_grp_max = 1.0 / (1.0 - den_bnd).max(1.0 + PADE_DEN_MIN);
         let bnorm = blockwise_cauchy_schwarz_norm(&params.w_num[k], d);
-        *dst = rho_max * bnorm * r_trust;
+        *dst = rho_grp_max * bnorm * r_trust;
     }
 
     let m_max = gra_dyn_12ch_max_bounds(params, max_q2_01, max_q2_23, max_q3);

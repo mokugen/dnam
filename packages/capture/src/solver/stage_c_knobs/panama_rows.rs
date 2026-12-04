@@ -25,8 +25,8 @@ use crate::proj::schema::DnamProjManifest;
 use crate::proj::{STMC_FLAG_MODE_A_SWEEP, STMC_FLAG_STEREO};
 
 /// Builds a `54-D` (`PANAMA_TARGET_DIM`) feature row from `32` static `stage_targets` slots,
-/// `6` `g_edge` crossover gains (`bus.gra_cache.static_flat[45..51]`), and `16` zero-padded
-/// pre-`C4.3` SVD readout dimensions (`38..54`).
+/// `6` `g_edge` crossover gains (`bus.gra_cache.static_flat[45..51]`), and `16` `op_t_q` / `stage_latent`
+/// dimensions (`38..54`) with clean finite zero-variance fallback.
 #[inline]
 fn assemble_panama_54d_targets(
     bus: &ControlBus<'_, DefaultMathBackend>,
@@ -40,6 +40,39 @@ fn assemble_panama_54d_targets(
             .zip(&bus.gra_cache.static_flat[45..51])
         {
             let v = f64::from(src);
+            if v.is_finite() {
+                *dst = v;
+            }
+        }
+        let mut op_t_nonzero = false;
+        for (dst, &src) in out[38..PANAMA_TARGET_DIM]
+            .iter_mut()
+            .zip(&bus.gra_cache.static_flat[51..67])
+        {
+            let v = f64::from(src);
+            if v.is_finite() && v != 0.0 {
+                *dst = v;
+                op_t_nonzero = true;
+            }
+        }
+        if !op_t_nonzero {
+            for (idx, dst) in out[38..46].iter_mut().enumerate() {
+                let v = f64::from(bus.gra_cache.static_flat[33 + idx]);
+                if v.is_finite() {
+                    *dst = v;
+                }
+            }
+            for (idx, dst) in out[46..50].iter_mut().enumerate() {
+                let v = f64::from(bus.gra_cache.static_flat[41 + idx]);
+                if v.is_finite() {
+                    *dst = v;
+                }
+            }
+        }
+    } else {
+        let zs = bus.z_stage();
+        for (idx, dst) in out[38..46].iter_mut().enumerate() {
+            let v = f64::from(zs[idx]);
             if v.is_finite() {
                 *dst = v;
             }

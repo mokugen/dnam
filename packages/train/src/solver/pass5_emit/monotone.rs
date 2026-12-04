@@ -9,6 +9,7 @@
 mod helpers;
 mod stage0;
 mod stage_b;
+mod uatt_check;
 
 use crate::error::TrainError;
 
@@ -47,8 +48,12 @@ fn try_stage_a_blend(
             && state.cert.tier_reports[3].besr_db < state.cert.tier_reports[t - 1].besr_db - 1.0;
         let strictly_better =
             state.cert.tier_reports[t].besr_db < state.cert.tier_reports[t - 1].besr_db - 0.5;
-        let alphas: &[f64] = if strictly_better {
+        let alphas: &[f64] = if strictly_better && !ultra_beats_prev {
             &[0.98, 0.95, 0.90, 0.85, 0.78, 0.65, 0.50, 0.35]
+        } else if strictly_better {
+            &[
+                0.98, 0.95, 0.90, 0.85, 0.78, 0.65, 0.50, 0.35, 0.25, 0.10, 0.0,
+            ]
         } else {
             &[0.92, 0.85, 0.70, 0.50, 0.25, 0.10, 0.0]
         };
@@ -67,7 +72,10 @@ fn try_stage_a_blend(
             let c = &res.cert;
             let acc_ok = !strictly_better
                 || (c.tier_reports[t].besr_db <= base.besr[t] + 0.5
-                    && c.tier_reports[t].besr_db < c.tier_reports[t - 1].besr_db);
+                    && c.tier_reports[t].besr_db < c.tier_reports[t - 1].besr_db)
+                || (ultra_beats_prev
+                    && alpha < 0.35
+                    && c.tier_reports[t].besr_db <= c.tier_reports[t - 1].besr_db + 0.05);
             if c.pair_monotone[t]
                 && others_intact(&state.cert, c, t)
                 && floors_intact(&state.cert, c, t..=t)
@@ -81,7 +89,7 @@ fn try_stage_a_blend(
                 }
                 break;
             }
-            if !strictly_better && ultra_beats_prev {
+            if ultra_beats_prev {
                 let def = pair_deficit_score(&res.cert, t);
                 let ultra_ok = res.cert.tier_reports[3].besr_db <= base.besr[3] + 0.5
                     || (res.cert.tier_reports[3].besr_db < -50.0
@@ -184,7 +192,7 @@ pub(super) fn enforce_monotone_tiers_non_destructive(
     mut state: MonotoneState,
 ) -> Result<MonotoneState, TrainError> {
     if state.cert.pair_monotone[1..].iter().all(|&m| m) {
-        return Ok(state);
+        return uatt_check::repair_uatt_pair_violations(model, eval, state);
     }
 
     let orig_trims = model.tier_gain_trim;
@@ -250,16 +258,16 @@ pub(super) fn enforce_monotone_tiers_non_destructive(
         let mut changed = false;
         for t in 1..=3 {
             if !state.cert.pair_monotone[t] {
-                if pass == 0
-                    && t < 3
+                let ultra_beats_prev = t < 3
                     && state.cert.tier_reports[3].besr_db
-                        < state.cert.tier_reports[t - 1].besr_db - 1.0
-                {
+                        < state.cert.tier_reports[t - 1].besr_db - 1.0;
+                if ultra_beats_prev && (pass == 0 || t < 3) {
                     zero_tier_delta_readouts_only(model, t);
-                } else {
+                    changed = true;
+                } else if !ultra_beats_prev {
                     zero_tier_delta_weights(model, t);
+                    changed = true;
                 }
-                changed = true;
             }
         }
         if !changed {
@@ -300,7 +308,7 @@ pub(super) fn enforce_monotone_tiers_non_destructive(
         }
     }
 
-    Ok(state)
+    uatt_check::repair_uatt_pair_violations(model, eval, state)
 }
 
 #[cfg(test)]

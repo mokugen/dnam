@@ -5,6 +5,7 @@
 //! anchors introduce slight left/right readout asymmetry (`REQ-5.4`).
 
 use dnam_engine::schema::DnamError;
+use dnam_train::perceptual::UattCertTargetCache;
 use dnam_train::{
     Pass5EmitConfig, SonaModelF64, TierReadoutPrefixF64, compute_itu_bs1770_lufs,
     decode_dnam_bin_to_model, encode_model_to_dnam_bin,
@@ -150,6 +151,7 @@ fn eval_mono_tier_lufs_and_besr(
     in_mono: &[f64],
     tgt_mono: &[f64],
     warmup: usize,
+    uatt_cache: Option<&mut UattCertTargetCache>,
 ) -> Result<(f64, f32), DnamError> {
     let n = in_mono.len().min(tgt_mono.len());
     let mut vm = SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(dnam_bin, tier, 48_000.0)
@@ -167,17 +169,26 @@ fn eval_mono_tier_lufs_and_besr(
         .collect();
     let lufs = compute_itu_bs1770_lufs(&mono_out, &mono_out, 48_000.0, warmup);
 
-    let (mut sig_e, mut err_e) = (0.0_f64, 0.0_f64);
-    for t in warmup..n {
-        let tgt = tgt_mono[t];
-        let d = tgt - mono_out[t];
-        sig_e += tgt * tgt;
-        err_e += d * d;
-    }
-    let esr_db = if sig_e <= 1.0e-18 {
-        if err_e <= 1.0e-18 { -120.0 } else { 0.0 }
+    let esr_db = if n > warmup + 8 {
+        if let Some(cache) = uatt_cache {
+            cache
+                .eval_fast_cert_cached(&mono_out[warmup..n], &mono_out[warmup..n])
+                .map_or(0.0, |fast| fast.phase_lock_db as f32)
+        } else {
+            let mut local = UattCertTargetCache::new(
+                &in_mono[warmup..n],
+                &tgt_mono[warmup..n],
+                &tgt_mono[warmup..n],
+                48_000.0,
+                0.0,
+            )
+            .map_err(|e| DnamError::SchemaValidationError(format!("{e}")))?;
+            local
+                .eval_fast_cert_cached(&mono_out[warmup..n], &mono_out[warmup..n])
+                .map_or(0.0, |fast| fast.phase_lock_db as f32)
+        }
     } else {
-        (10.0 * (err_e / sig_e).max(1.0e-16).log10()) as f32
+        0.0
     };
     Ok((lufs, esr_db))
 }
@@ -191,12 +202,31 @@ pub(super) fn enforce_mono_symmetry_and_lufs_parity(
     eval_warmup: usize,
     emit_cfg: Pass5EmitConfig,
 ) -> Result<Option<[f32; 4]>, DnamError> {
+    let n = eval_in_mono.len().min(eval_tgt_mono.len());
+    let mut uatt_cache = if n > eval_warmup + 8 {
+        UattCertTargetCache::new(
+            &eval_in_mono[eval_warmup..n],
+            &eval_tgt_mono[eval_warmup..n],
+            &eval_tgt_mono[eval_warmup..n],
+            48_000.0,
+            0.0,
+        )
+        .ok()
+    } else {
+        None
+    };
     let mut model = decode_dnam_bin_to_model(dnam_bin)
         .map_err(|e| DnamError::SchemaValidationError(format!("{e}")))?;
     let mut lufs = [0.0_f64; 4];
     for (ti, &tier) in ALL_TIERS.iter().enumerate() {
-        let (lu, _) =
-            eval_mono_tier_lufs_and_besr(dnam_bin, tier, eval_in_mono, eval_tgt_mono, eval_warmup)?;
+        let (lu, _) = eval_mono_tier_lufs_and_besr(
+            dnam_bin,
+            tier,
+            eval_in_mono,
+            eval_tgt_mono,
+            eval_warmup,
+            uatt_cache.as_mut(),
+        )?;
         lufs[ti] = lu;
     }
     let lufs_drift = lufs[..3]
@@ -224,6 +254,7 @@ pub(super) fn enforce_mono_symmetry_and_lufs_parity(
         eval_in_mono,
         eval_tgt_mono,
         eval_warmup,
+        uatt_cache.as_mut(),
     )?;
     if lufs_u > -100.0 {
         for (ti, &tier) in ALL_TIERS[..3].iter().enumerate() {
@@ -233,6 +264,7 @@ pub(super) fn enforce_mono_symmetry_and_lufs_parity(
                 eval_in_mono,
                 eval_tgt_mono,
                 eval_warmup,
+                uatt_cache.as_mut(),
             )?;
             if lufs_t > -100.0 {
                 let delta_lu = (lufs_u - lufs_t).clamp(-12.0, 12.0);
@@ -252,6 +284,7 @@ pub(super) fn enforce_mono_symmetry_and_lufs_parity(
             eval_in_mono,
             eval_tgt_mono,
             eval_warmup,
+            uatt_cache.as_mut(),
         )?;
         esrs[ti] = esr_db;
     }
@@ -307,9 +340,10 @@ mod tests {
         assert!((repaired.w_ro[0][0] - repaired.w_ro[0][1]).abs() < 1.0e-5);
 
         let (lufs_lite, _) =
-            eval_mono_tier_lufs_and_besr(&bin, Tier::Lite, &eval_in, &eval_tgt, 128).unwrap();
+            eval_mono_tier_lufs_and_besr(&bin, Tier::Lite, &eval_in, &eval_tgt, 128, None).unwrap();
         let (lufs_ultra, _) =
-            eval_mono_tier_lufs_and_besr(&bin, Tier::Ultra, &eval_in, &eval_tgt, 128).unwrap();
+            eval_mono_tier_lufs_and_besr(&bin, Tier::Ultra, &eval_in, &eval_tgt, 128, None)
+                .unwrap();
         assert!(
             (lufs_lite - lufs_ultra).abs() <= MONO_LUFS_DRIFT_MAX_LU,
             "Lite={lufs_lite:.4} vs Ultra={lufs_ultra:.4} LUFS"

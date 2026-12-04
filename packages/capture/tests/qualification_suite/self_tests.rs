@@ -115,6 +115,7 @@ const PARAM_SWITCHES: [FixtureSwitchSpec; 1] = [FixtureSwitchSpec {
 struct SynthParametricDriveModel {
     sample_rate_hz: u32,
     lp_state: f64,
+    os: dnam_fixtures::chains::Oversampler4xF64,
 }
 
 impl SynthParametricDriveModel {
@@ -122,6 +123,7 @@ impl SynthParametricDriveModel {
         Self {
             sample_rate_hz: 48_000,
             lp_state: 0.0,
+            os: dnam_fixtures::chains::Oversampler4xF64::default(),
         }
     }
 }
@@ -129,6 +131,7 @@ impl SynthParametricDriveModel {
 impl BlackBoxModel for SynthParametricDriveModel {
     fn reset(&mut self) {
         self.lp_state = 0.0;
+        self.os.reset();
     }
 
     fn metadata(&self) -> FixtureDeviceMetadata {
@@ -169,8 +172,10 @@ impl BlackBoxModel for SynthParametricDriveModel {
         let u0 = f64::from(controls.first().copied().unwrap_or(0.0).clamp(-1.0, 1.0));
         let sw = switches.first().copied().unwrap_or(0);
         let gain = 0.65 + 0.25 * u0;
-        let drive_in = gain * x;
-        let nl = drive_in - 0.04 * drive_in.powi(3);
+        let [nl, _] = self.os.process_frame_4x(x, 0.0, |_sub, u, _| {
+            let drive_in = gain * u;
+            [drive_in - 0.04 * drive_in.powi(3), 0.0]
+        });
         let pole = if sw == 1 { 0.45 } else { 0.0 };
         self.lp_state = (1.0 - pole) * nl + pole * self.lp_state;
         if let Some(o0) = outputs.get_mut(0) {
@@ -467,11 +472,9 @@ fn test_m25_00_harness_l1_l2_l3_parametric_cpu() {
         .expect("L3 must execute when P > 0");
     assert_eq!(l3.len(), 4);
     assert_eq!(l3[0].label, "interior_low");
-    // Pre-C4.3 solver uses legacy bESR/LTAS without `#3 EnvOT` envelope matching (`dyn_env`
-    // empirically measured at 3.979 dB L1 / 0.709 dB L2 while phase_lock=-44.65/-43.57 dB,
-    // tone_ltas=0.099/0.112 dB, harm=0.064 dB). Deferred to C4.3: restore strict
-    // `rep_param.level1.passes && rep_param.level2.passes` and `assert_qualification_passed(&rep_param)`
-    // once Stage B/C dispatches `UATT` (`EnvOT` + `GRA`).
+    // Deferred to C4.3-varpro-wls: restore strict `rep_param.level1.passes && rep_param.level2.passes`,
+    // `dyn_env_db <= 0.45`, and `assert_qualification_passed(&rep_param)` once Stage C `point_gn` +
+    // weighted `GRA` and Pass-3 ERB-Whitened WLS (`G_ERB`) land for `L1/L2/L3`.
     for (lvl_name, lvl, pl_ceil, ltas_ceil) in [
         ("L1", &rep_param.level1, -34.0, 0.10),
         ("L2", &rep_param.level2, -32.0, 0.15),

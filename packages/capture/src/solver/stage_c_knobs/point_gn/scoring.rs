@@ -6,7 +6,7 @@
 use dnam_engine::schema::DnamError;
 use dnam_train::control::{
     ControlKindSpec, ControlSpec, StageTargetSolveConfig, StageTargetSolveInput,
-    solve_point_stage_targets_adjoint,
+    eval_point_stage_target_grad, solve_point_stage_targets_adjoint,
 };
 use dnam_train::{SsBroydenConfig, UattLossWeights};
 use dnam_vm::control::STAGE_TARGET_SLOTS;
@@ -14,10 +14,17 @@ use dnam_vm::math::DefaultMathBackend;
 use dnam_vm::{SonaVm, Tier};
 
 use super::super::map_stage_err;
-use super::PointSolveInputs;
-use crate::metrics::UattCertTargetCache;
+use super::{AdjWindowSlices, AdjointStageState, PointSolveInputs, PointSolveVms};
+use crate::metrics::{UattCertTargetCache, UattFastCertMetrics};
 
 const BROADBAND_MIN_BAND_FRAC: f64 = 1.0e-3;
+const STAGE_SENSITIVITY_MIN_GRAD: f64 = 1.0e-10;
+const FAMILY_SLOT_GROUPS: [&[usize]; 4] = [
+    &[10, 11],
+    &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+    &[12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25],
+    &[26, 27, 28, 29, 30],
+];
 const _: () = assert!(BROADBAND_MIN_BAND_FRAC > 0.0 && BROADBAND_MIN_BAND_FRAC < 0.1);
 
 pub(super) fn render_vm_with_stage_targets(
@@ -232,21 +239,21 @@ pub(super) fn is_broadband_dry_window(in_l: &[f64], warmup: usize) -> bool {
     tot > 1.0e-12 && lf.min(mf).min(hf) >= BROADBAND_MIN_BAND_FRAC * tot
 }
 
-pub(super) fn eval_vm_window_score(
+pub(super) fn eval_vm_window_uatt(
     ctx: &mut WindowScoreCtx<'_>,
     mdl_l: &[f64],
     mdl_r: &[f64],
-) -> (f64, f64) {
+) -> (f64, f64, Option<UattFastCertMetrics>) {
     let mse = vec_mse(
         &pack_post_warmup(mdl_l, mdl_r, ctx.warmup, ctx.mono_out),
         ctx.tgt_gn,
     );
     let nesr = mse / ctx.target_msq.max(1.0e-18);
     let Some(ref mut cache) = ctx.cert_cache else {
-        return (mse, nesr);
+        return (mse, nesr, None);
     };
     if ctx.wet_l.len() <= ctx.warmup + 8 || mdl_l.len() < ctx.wet_l.len() {
-        return (mse, nesr);
+        return (mse, nesr, None);
     }
     let n = ctx.wet_l.len().min(mdl_l.len());
     let w = ctx.warmup;
@@ -256,25 +263,40 @@ pub(super) fn eval_vm_window_score(
         &mdl_r[w..n]
     };
     let Ok(fast) = cache.eval_fast_cert_cached(&mdl_l[w..n], mdl_r_sl) else {
-        return (mse, nesr);
+        return (mse, nesr, None);
     };
     let besr_db = fast.phase_lock_db;
     if !besr_db.is_finite() {
-        return (
-            mse,
-            if besr_db > 0.0 {
-                f64::INFINITY
-            } else {
-                0.5 * nesr
-            },
-        );
+        let s = if besr_db > 0.0 { f64::INFINITY } else { nesr };
+        return (mse, s, Some(fast));
     }
     let besr_lin = if besr_db <= -120.0 {
         0.0
     } else {
         10.0_f64.powf(besr_db / 10.0)
     };
-    (mse, 0.5 * nesr + 0.5 * besr_lin)
+    let ltas_db = if fast.tone_ltas_db.is_finite() {
+        fast.tone_ltas_db.max(0.0)
+    } else {
+        24.0
+    };
+    let dyn_db = if fast.dyn_env_db.is_finite() {
+        fast.dyn_env_db.max(0.0)
+    } else {
+        24.0
+    };
+    let score = besr_lin + 0.005 * ltas_db * ltas_db + 0.01 * dyn_db * dyn_db;
+    (mse, score, Some(fast))
+}
+
+#[cfg(test)]
+pub(super) fn eval_vm_window_score(
+    ctx: &mut WindowScoreCtx<'_>,
+    mdl_l: &[f64],
+    mdl_r: &[f64],
+) -> (f64, f64) {
+    let (mse, score, _) = eval_vm_window_uatt(ctx, mdl_l, mdl_r);
+    (mse, score)
 }
 
 #[inline]
@@ -284,6 +306,8 @@ pub(super) fn pass1_loss_and_reg(broadband_adj: bool) -> (UattLossWeights, f64) 
             UattLossWeights {
                 w_mse: 0.45,
                 w_phase_lock: 0.55,
+                w_ltas_erb: 2.5,
+                w_rba: 2.0,
                 ..UattLossWeights::zero()
             },
             1.0e-6,
@@ -297,6 +321,141 @@ pub(super) fn pass1_loss_and_reg(broadband_adj: bool) -> (UattLossWeights, f64) 
             1.0e-5,
         )
     }
+}
+
+pub(super) fn screen_sensitive_slots_and_warm_seed(
+    inp: &PointSolveInputs<'_>,
+    vms: &mut PointSolveVms<'_, '_>,
+    score_ctx: &mut WindowScoreCtx<'_>,
+    adj: &AdjWindowSlices<'_>,
+    z_stage: &[f64; 8],
+    base_cfg: &StageTargetSolveConfig,
+) -> (
+    Vec<usize>,
+    [f64; STAGE_TARGET_SLOTS],
+    Option<AdjointStageState>,
+) {
+    let init_st = [0.0_f64; STAGE_TARGET_SLOTS];
+    let grad = eval_point_stage_target_grad(
+        &StageTargetSolveInput {
+            runner: inp.runner,
+            base: inp.base_ultra,
+            in_l: adj.in_l,
+            in_r: adj.in_r,
+            target_l: adj.tgt_l,
+            target_r: adj.tgt_r,
+            init_targets: &init_st,
+            z_stage,
+            bounds: inp.bounds,
+        },
+        base_cfg,
+    )
+    .unwrap_or([1.0_f64; STAGE_TARGET_SLOTS]);
+    let mut sens_slots: Vec<usize> = base_cfg
+        .active_slots
+        .iter()
+        .copied()
+        .filter(|&s| {
+            grad.get(s)
+                .copied()
+                .is_some_and(|g| g.is_finite() && g.abs() > STAGE_SENSITIVITY_MIN_GRAD)
+        })
+        .collect();
+    if sens_slots.is_empty() {
+        sens_slots = base_cfg.active_slots.clone();
+    }
+    if inp.dispatch_base16_only || sens_slots.len() <= 2 {
+        return (sens_slots, init_st, None);
+    }
+
+    let active_families: Vec<Vec<usize>> = FAMILY_SLOT_GROUPS
+        .iter()
+        .filter_map(|group| {
+            let slots: Vec<usize> = group
+                .iter()
+                .copied()
+                .filter(|s| sens_slots.contains(s))
+                .collect();
+            (!slots.is_empty()).then_some(slots)
+        })
+        .collect();
+    if active_families.len() < 2 {
+        return (sens_slots, init_st, None);
+    }
+
+    let mut best_state: Option<AdjointStageState> = None;
+    for fam_slots in active_families {
+        let mut fam_init = init_st;
+        if fam_slots.contains(&10) {
+            let mut best_probe_score = best_state.as_ref().map_or(f64::INFINITY, |s| s.score);
+            if let Ok((zl, zr)) =
+                render_vm_with_stage_targets(vms.vm_ultra, adj.in_l32, adj.in_r32, &init_st)
+            {
+                best_probe_score = eval_vm_window_uatt(score_ctx, &zl, &zr).1;
+            }
+            for &cand_k_oct in &[-0.45_f64, -0.24, -0.12, 0.12, 0.24, 0.45] {
+                let clamped = cand_k_oct.clamp(inp.bounds.min[10], inp.bounds.max[10]);
+                let mut cand_st = init_st;
+                cand_st[10] = clamped;
+                if let Ok((pl, pr)) =
+                    render_vm_with_stage_targets(vms.vm_ultra, adj.in_l32, adj.in_r32, &cand_st)
+                {
+                    let (_, sc, _) = eval_vm_window_uatt(score_ctx, &pl, &pr);
+                    if sc < best_probe_score {
+                        best_probe_score = sc;
+                        fam_init = cand_st;
+                    }
+                }
+            }
+        }
+        let mut fam_cfg = base_cfg.clone();
+        fam_cfg.active_slots = fam_slots;
+        fam_cfg.opt.max_iters = 12;
+        fam_cfg.opt.max_line_search = 4;
+        fam_cfg.opt.patience = 2;
+        if let Ok(rep) = solve_point_stage_targets_adjoint(
+            &StageTargetSolveInput {
+                runner: inp.runner,
+                base: inp.base_ultra,
+                in_l: adj.in_l,
+                in_r: adj.in_r,
+                target_l: adj.tgt_l,
+                target_r: adj.tgt_r,
+                init_targets: &fam_init,
+                z_stage,
+                bounds: inp.bounds,
+            },
+            &fam_cfg,
+            None,
+        ) {
+            let mut fam_st = rep.stage_targets;
+            fam_st[STAGE_TARGET_SLOTS - 1] = 0.0;
+            if let Ok((fl, fr)) =
+                render_vm_with_stage_targets(vms.vm_ultra, adj.in_l32, adj.in_r32, &fam_st)
+            {
+                let (mse_f, score_f, uatt_f) = eval_vm_window_uatt(score_ctx, &fl, &fr);
+                let improves = best_state.as_ref().is_none_or(|prev| {
+                    if adj.broadband_adj {
+                        score_f < prev.score && mse_f <= prev.mse * 1.15 + 1.0e-12
+                    } else {
+                        mse_f < prev.mse
+                    }
+                });
+                if improves {
+                    best_state = Some(AdjointStageState {
+                        st: fam_st,
+                        l: fl,
+                        r: fr,
+                        mse: mse_f,
+                        score: score_f,
+                        uatt: uatt_f,
+                    });
+                }
+            }
+        }
+    }
+    let warm_st = best_state.as_ref().map_or(init_st, |s| s.st);
+    (sens_slots, warm_st, best_state)
 }
 
 pub(super) fn guard_lite_stage_base(

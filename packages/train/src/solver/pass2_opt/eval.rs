@@ -206,6 +206,9 @@ pub fn eval_model_pass2_audio_with_checkpoints(
                 core_inputs: Vec::new(),
                 tile_checkpoints: Vec::new(),
                 feature_outputs: Vec::new(),
+                front_svf_inputs: Vec::new(),
+                front_svf_checkpoints: Vec::new(),
+                front_svf_outputs: Vec::new(),
             },
             causal_loop: Some(cl),
         });
@@ -605,6 +608,165 @@ mod tests {
                 (ana - fd).abs() < tol * scale,
                 "os2x {name}: ana={ana} fd={fd}"
             );
+        }
+    }
+
+    #[test]
+    fn test_front_svf_pre_bank_matches_sona_vm_and_central_fd_across_tiers_and_sample_rates() {
+        let runner = TrainRunner::cpu();
+        let n = 128_usize;
+        let in_l: Vec<f64> = (0..n).map(|t| 0.38 * ((t as f64) * 0.09).sin()).collect();
+        let in_r: Vec<f64> = (0..n).map(|t| 0.31 * ((t as f64) * 0.14).cos()).collect();
+        let in_l32: Vec<f32> = in_l.iter().map(|&v| v as f32).collect();
+        let in_r32: Vec<f32> = in_r.iter().map(|&v| v as f32).collect();
+
+        for &sr in &[44_100.0_f64, 48_000.0, 96_000.0, 192_000.0] {
+            let mut model = SonaModelF64::new(sr);
+            model.sample_rate_hz = sr;
+            model.oversample_upper_tiers_2x = true;
+            model.sense_in_l = [0.55, -0.25, 0.2, 0.15];
+            model.sense_in_r = [-0.2, 0.6, 0.15, -0.22];
+            model.sense_vca_w = [1.0, -0.6, 0.4, 0.25];
+            model.crossbar_op_gains = [0.45, 0.0];
+            model.op_p_to_core[0] = [0.22, -0.14, 0.12, 0.08];
+            model.op_p_to_core[4] = [-0.16, 0.20, 0.11, -0.07];
+            model.op_p_to_core[8] = [0.18, 0.12, -0.15, 0.09];
+            model.direct_s2_u_gain = [0.4, 0.35];
+            for s in 0..3 {
+                model.front_svf[s].front_svf_g = [0.35, 0.55, 0.85, 1.15];
+                model.front_svf[s].front_svf_k = [0.45, 0.65, 0.80, 1.05];
+                model.front_svf[s].front_c_lp = [0.30, -0.20, 0.15, 0.25];
+                model.front_svf[s].front_c_bp = [-0.15, 0.25, -0.18, 0.22];
+                model.front_svf[s].front_c_u = [0.40, 0.35, 0.28, 0.22];
+            }
+            for q in 0..10 {
+                model.core_quads[q].adaa_drive = [1.2, 0.9, 1.05, 0.85];
+                model.core_quads[q].tone_dir = [1.0; 4];
+                for lane in 0..4 {
+                    let row = q * 4 + lane;
+                    model.w_ro[row][6] = 0.14;
+                    model.w_ro[row][7] = 0.12;
+                    model.w_ro[row][0] = 0.08;
+                    model.w_ro[row][1] = 0.07;
+                }
+            }
+            snap_model_fp16(&mut model);
+
+            let bin = encode_model_to_dnam_bin(
+                &model,
+                Pass5EmitConfig {
+                    stereo_out: true,
+                    single_input: false,
+                    ..Pass5EmitConfig::default()
+                },
+            )
+            .unwrap();
+            let view = DnamBinView::parse(&bin).unwrap();
+            for (tier, q_count) in [
+                (Tier::Lite, 4),
+                (Tier::Full, 6),
+                (Tier::Pro, 8),
+                (Tier::Ultra, 10),
+            ] {
+                let mut vm =
+                    SonaVm::<DefaultMathBackend>::from_view_owned(&view, tier, sr as f32, false)
+                        .unwrap();
+                let lat = vm.get_latency_samples();
+                let mut in_pad_l = in_l32.clone();
+                in_pad_l.resize(n + lat, 0.0);
+                let mut in_pad_r = in_r32.clone();
+                in_pad_r.resize(n + lat, 0.0);
+                let (mut vm_l, mut vm_r) = (vec![0.0_f32; n + lat], vec![0.0_f32; n + lat]);
+                vm.process_block(&in_pad_l, &in_pad_r, &mut vm_l, &mut vm_r)
+                    .unwrap();
+                let buf = eval_model_pass2_audio(&runner, &model, &in_l, &in_r, q_count).unwrap();
+                let (mut sig_sq, mut err_sq) = (0.0_f64, 0.0_f64);
+                for t in 16..n {
+                    let (vl, vr) = (f64::from(vm_l[lat + t]), f64::from(vm_r[lat + t]));
+                    sig_sq += vl * vl + vr * vr;
+                    err_sq += (buf.pred_l[t] - vl).powi(2) + (buf.pred_r[t] - vr).powi(2);
+                }
+                let err_db = 10.0 * (err_sq / sig_sq.max(1.0e-18)).max(1.0e-16).log10();
+                assert!(
+                    err_db < -60.0,
+                    "sr={sr} tier={tier:?} front_svf VM parity err={err_db} dB"
+                );
+            }
+
+            if (sr - 48_000.0).abs() < 1.0 || (sr - 96_000.0).abs() < 1.0 {
+                let gl: Vec<f64> = (0..n).map(|t| ((t as f64) * 0.19).cos()).collect();
+                let gr: Vec<f64> = (0..n).map(|t| ((t as f64) * 0.23).sin()).collect();
+                let buf = eval_model_pass2_audio(&runner, &model, &in_l, &in_r, 10).unwrap();
+                let grads = assemble_pass2_gradients(
+                    &runner,
+                    &Pass2AdjInput {
+                        model: &model,
+                        in_l: &in_l,
+                        in_r: &in_r,
+                        buf: &buf,
+                        gl: &gl,
+                        gr: &gr,
+                        q_opt: 10,
+                        k_opt: 4,
+                    },
+                )
+                .unwrap();
+                let eval_fn = |m: &SonaModelF64| -> f64 {
+                    let b = eval_model_pass2_audio(&runner, m, &in_l, &in_r, 10).unwrap();
+                    b.pred_l.iter().zip(&gl).map(|(x, g)| x * g).sum::<f64>()
+                        + b.pred_r.iter().zip(&gr).map(|(x, g)| x * g).sum::<f64>()
+                };
+                let eps = 2.0e-3_f64;
+                type FrontSvfFdCheck = (&'static str, f64, fn(&mut SonaModelF64, f64));
+                let checks: [FrontSvfFdCheck; 5] = [
+                    (
+                        "front_svf[0].g[0]",
+                        grads.front_svf[0].front_svf_g[0],
+                        |m, d| {
+                            m.front_svf[0].front_svf_g[0] += d;
+                        },
+                    ),
+                    (
+                        "front_svf[1].k[1]",
+                        grads.front_svf[1].front_svf_k[1],
+                        |m, d| {
+                            m.front_svf[1].front_svf_k[1] += d;
+                        },
+                    ),
+                    (
+                        "front_svf[2].c_lp[0]",
+                        grads.front_svf[2].front_c_lp[0],
+                        |m, d| {
+                            m.front_svf[2].front_c_lp[0] += d;
+                        },
+                    ),
+                    (
+                        "front_svf[2].c_bp[2]",
+                        grads.front_svf[2].front_c_bp[2],
+                        |m, d| {
+                            m.front_svf[2].front_c_bp[2] += d;
+                        },
+                    ),
+                    (
+                        "front_svf[0].c_u[3]",
+                        grads.front_svf[0].front_c_u[3],
+                        |m, d| {
+                            m.front_svf[0].front_c_u[3] += d;
+                        },
+                    ),
+                ];
+                for (name, ana, mut_fn) in checks {
+                    let (mut mp, mut mm) = (model.clone(), model.clone());
+                    mut_fn(&mut mp, eps);
+                    mut_fn(&mut mm, -eps);
+                    let fd = (eval_fn(&mp) - eval_fn(&mm)) / (2.0 * eps);
+                    let scale = ana.abs().max(fd.abs()).max(1.0e-3);
+                    assert!(
+                        ana.abs() > 1.0e-5 && (ana - fd).abs() < 2.0e-2 * scale,
+                        "sr={sr} {name}: ana={ana} fd={fd}"
+                    );
+                }
+            }
         }
     }
 }

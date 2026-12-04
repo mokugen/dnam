@@ -16,9 +16,9 @@ use super::features::{
 };
 use super::gram_snap::{build_tier_col_wire_specs, snap_weights_gram_coordinate};
 use solve::{
-    OzakiStemChannel, StereoOzakiRefineCtx, compute_col_rhs_f64, eval_quad_error_channel,
-    pack_existing_weights_for_tier, refine_stereo_ozaki_if_single_stem,
-    snap_prefix_readout_weights, solve_anchored_uplo_u,
+    LtasStemSnapshot, OzakiStemChannel, StereoOzakiRefineCtx, compute_col_rhs_f64,
+    eval_quad_error_channel, nested_prefixes_ltas_monotone, pack_existing_weights_for_tier,
+    refine_stereo_ozaki_if_single_stem, snap_prefix_readout_weights, solve_anchored_uplo_u,
 };
 
 /// Borrowed stereo stem tuple `(in_l, in_r, target_l, target_r, weight)` passed to
@@ -243,6 +243,7 @@ fn patch_model_readouts_weighted_cholesky_inner(
     let mut y_sq_r_acc = [0.0_f64; 4];
     let mut tier_opt_acc: [Option<StereoGramRhs>; 3] = [None, None, None];
     let mut single_stem_fset: Option<(StereoFeatureSet, f64, usize)> = None;
+    let mut ltas_check_stem: Option<LtasStemSnapshot> = None;
     let mut used_stems = 0_usize;
 
     for &(in_l, in_r, tgt_l, tgt_r, weight) in stems {
@@ -389,6 +390,20 @@ fn patch_model_readouts_weighted_cholesky_inner(
         }
 
         used_stems += 1;
+        if used_stems == 1 && !has_upper_tier_wet_op_t(model) {
+            ltas_check_stem = Some(LtasStemSnapshot {
+                feats_l: fset.feats_l_post.clone(),
+                feats_r: fset.feats_r_post.clone(),
+                tgts_l: fset.tgts_l_post.clone(),
+                tgts_r: fset.tgts_r_post.clone(),
+                raw_l64: pairs.target_l[w..n].to_vec(),
+                raw_r64: pairs.target_r[w..n].to_vec(),
+                num_frames: m,
+                sr_hz: model.sample_rate_hz,
+            });
+        } else {
+            ltas_check_stem = None;
+        }
         if !force_wide192 {
             single_stem_fset = if used_stems == 1 {
                 Some((fset, weight, m))
@@ -453,25 +468,33 @@ fn patch_model_readouts_weighted_cholesky_inner(
                 &col_specs_nested,
             );
 
-            let err_nested: [f64; 4] = core::array::from_fn(|ti| {
+            let mut err_nested_l = [0.0_f64; 4];
+            let mut err_nested_r = [0.0_f64; 4];
+            for ti in 0..4 {
                 let dt = dims[ti];
                 let p_sub = uplo_u_packed_len(dt);
-                eval_quad_error_channel(
+                err_nested_l[ti] = eval_quad_error_channel(
                     &wl_snap[..dt],
                     &gram_l_acc[..p_sub],
                     &rhs_l_acc[ti],
                     y_sq_l_acc[ti],
-                ) + eval_quad_error_channel(
+                );
+                err_nested_r[ti] = eval_quad_error_channel(
                     &wr_snap[..dt],
                     &gram_r_acc[..p_sub],
                     &rhs_r_acc[ti],
                     y_sq_r_acc[ti],
-                )
+                );
+            }
+            let per_ch_err_mono = (1..4).all(|t| {
+                err_nested_l[t] <= err_nested_l[t - 1] + 1.0e-10
+                    && err_nested_r[t] <= err_nested_r[t - 1] + 1.0e-10
             });
-            if err_nested[3] <= err_nested[2] + 1.0e-10
-                && err_nested[2] <= err_nested[1] + 1.0e-10
-                && err_nested[1] <= err_nested[0] + 1.0e-10
-            {
+            let nested_ltas_ok = !per_ch_err_mono
+                || ltas_check_stem.as_ref().is_none_or(|snap| {
+                    nested_prefixes_ltas_monotone(snap, &dims, &wl_snap, &wr_snap)
+                });
+            if per_ch_err_mono && nested_ltas_ok {
                 let mut pfx = unpack_weights_into_prefix(
                     &wl_snap,
                     &wr_snap,

@@ -26,7 +26,7 @@ pub use stage_a_probe::{
     run_stage_a_physics_probe, run_stage_a_physics_probe_with_result,
 };
 pub use stage_b_backbone::{
-    StageBBackboneSpec, StageBOutputs, StageBSolveConfig, WeightedStemRef,
+    ContrastiveStemAudio, StageBBackboneSpec, StageBOutputs, StageBSolveConfig, WeightedStemRef,
     compute_v3_stat_chunk_bytes, serialize_v3_stat_chunk_ultra, solve_stage_b_backbone,
     solve_stage_b_backbone_with_pass1, solve_stage_b_backbone_with_progress,
 };

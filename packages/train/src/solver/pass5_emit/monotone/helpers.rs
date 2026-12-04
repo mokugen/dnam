@@ -343,33 +343,20 @@ pub(super) fn zero_tier_delta_readouts_only(model: &mut SonaModelF64, tier_idx: 
         2 => (24..32, 48..96, 12..24),
         _ => return,
     };
-    for lane in &mut model.w_ro[lane_range.clone()] {
-        *lane = [0.0; 12];
-    }
-    for k in fir_range.clone() {
-        model.fir_l[k] = 0.0;
-        model.fir_r[k] = 0.0;
-    }
-    for kz in &mut model.kautz[kautz_range.clone()] {
-        kz.c_re_l = 0.0;
-        kz.c_im_l = 0.0;
-        kz.c_re_r = 0.0;
-        kz.c_im_r = 0.0;
-    }
-    model.transport_quads[tier_idx].input_gains = [0.0; 4];
-    model.transport_quads[tier_idx].wet_tap_l = [0.0; 4];
-    model.transport_quads[tier_idx].wet_tap_r = [0.0; 4];
+    materialize_w_ro_only_overrides(model);
+    model.prefix_override_needed[tier_idx] = true;
+    model.tier_gain_trim[tier_idx] = model.tier_gain_trim[tier_idx - 1];
 
     if let Some(prev) = model.tier_overrides[tier_idx - 1].as_deref().cloned() {
-        let mut next = prev.clone();
+        let mut next = prev;
         for lane in &mut next.w_ro[lane_range] {
             *lane = [0.0; 12];
         }
-        for k in fir_range.clone() {
+        for k in fir_range {
             next.fir_l[k] = 0.0;
             next.fir_r[k] = 0.0;
         }
-        for k in kautz_range.clone() {
+        for k in kautz_range {
             next.kautz_c_re_l[k] = 0.0;
             next.kautz_c_im_l[k] = 0.0;
             next.kautz_c_re_r[k] = 0.0;

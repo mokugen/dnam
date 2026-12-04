@@ -5,7 +5,39 @@ use core::f64::consts::{FRAC_1_PI, PI};
 
 use dnam_kernels::{MAX_PARALRU_R_F32, MIN_TPT_G};
 
-use super::super::model::CoreQuadF64;
+use super::super::model::{CoreQuadF64, FrontSvfF64};
+
+#[inline]
+fn svf_g_zoh_deriv(svf_g: f64, rho: f64) -> f64 {
+    let g_min = f64::from(MIN_TPT_G);
+    if svf_g.is_finite() && svf_g > g_min && svf_g < 64.0 {
+        let r_eff = svf_g.atan() * FRAC_1_PI * rho;
+        if r_eff > 1.0e-5 && r_eff < 0.495 {
+            let g_eff = (PI * r_eff).tan();
+            return rho * (1.0 + g_eff * g_eff) / (1.0 + svf_g * svf_g);
+        }
+    }
+    0.0
+}
+
+/// Propagates `FrontSvfF64.front_svf_g` ZOH sensitivity under execution ratio `rho_core`.
+pub(super) fn apply_front_svf_zoh_jacobian(
+    front: &FrontSvfF64,
+    rho_core: f64,
+    g_svf_g: &mut [f64; 4],
+) {
+    let rho = if rho_core.is_finite() && rho_core > 0.0 {
+        rho_core.clamp(0.125, 8.0)
+    } else {
+        1.0
+    };
+    if (rho - 1.0).abs() <= 1.0e-12 {
+        return;
+    }
+    for c in 0..4 {
+        g_svf_g[c] *= svf_g_zoh_deriv(front.front_svf_g[c], rho);
+    }
+}
 
 pub(super) struct LaneZohParams {
     pub svf_g: f64,
@@ -49,19 +81,7 @@ pub(super) fn apply_lane_zoh_jacobian(params: LaneZohParams, grads: LaneZohGrads
     }
 
     // 1. Bilinear prewarped TPT-SVF g ZOH sensitivity.
-    let g_min = f64::from(MIN_TPT_G);
-    if svf_g.is_finite() && svf_g > g_min && svf_g < 64.0 {
-        let r_eff = svf_g.atan() * FRAC_1_PI * rho;
-        if r_eff > 1.0e-5 && r_eff < 0.495 {
-            let g_eff = (PI * r_eff).tan();
-            let dg_eff_dg = rho * (1.0 + g_eff * g_eff) / (1.0 + svf_g * svf_g);
-            *g_svf_g *= dg_eff_dg;
-        } else {
-            *g_svf_g = 0.0;
-        }
-    } else {
-        *g_svf_g = 0.0;
-    }
+    *g_svf_g *= svf_g_zoh_deriv(svf_g, rho);
 
     // 2. Selective-Duhem ParaLRU exact 3x3 Jacobian wrt reference (alpha_rel, alpha_atk, kappa).
     let r_max = f64::from(MAX_PARALRU_R_F32);

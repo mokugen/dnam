@@ -3,11 +3,16 @@
 
 use core::ops::RangeInclusive;
 
+mod explore;
+
+pub(super) use explore::{
+    explore_candidate_short, sync_tier_override_from_top_level,
+    sync_tier_overrides_readouts_from_model,
+};
+
 use dnam_vm::Tier;
 
 use crate::error::TrainError;
-use crate::linalg::adamw::{AdamWConfig, AdamWState, cosine_lr_with_warmup};
-use crate::linalg::coords::ScaledCoordSpace;
 use crate::perceptual::loss::{SharedUattLossEvaluator, UattLossConfig, UattLossWeights};
 use crate::runner::TrainRunner;
 
@@ -26,13 +31,14 @@ use super::super::prescreen::pick_representative_window_start;
 use super::super::qat_polish::run_pass2_ste_qat_polish;
 use super::super::theta::{TIER_FIR_TAPS, TIER_KAUTZ, TIER_QUADS, ThetaLayout, has_active_op_t};
 use super::super::varpro_sync::{
-    VarProSyncCtx, materialize_tier_view, refresh_tier_readouts_varpro,
+    VarProSyncCtx, materialize_tier_view, refresh_tier_readouts_varpro_with_options,
 };
 
 pub(super) struct HybridCtx<'a> {
     pub runner: &'a TrainRunner,
     pub pairs: StereoTrainingPairs<'a>,
     pub noise_pair: Option<(&'a [f64], &'a [f64])>,
+    pub contrastive: Option<crate::solver::pass2_opt::ContrastiveStemsSpec<'a>>,
     pub full_loss: &'a SharedUattLossEvaluator,
     pub config: Pass2OptConfig,
     pub warmup: usize,
@@ -41,6 +47,14 @@ pub(super) struct HybridCtx<'a> {
     pub max_tier: usize,
     pub fast_mode: bool,
     pub progress: Option<&'a AtomicDnprProgress>,
+}
+
+impl HybridCtx<'_> {
+    #[inline]
+    #[must_use]
+    pub(super) fn has_contrastive(&self) -> bool {
+        self.contrastive.is_some_and(|c| !c.stems.is_empty())
+    }
 }
 
 pub(super) struct WindowEval {
@@ -235,8 +249,13 @@ pub(super) fn is_pass2_metrics_acceptable(
         };
     let ultra_loss_ok =
         !use_joint || !baseline.1.is_finite() || cand.1 <= baseline.1 * 1.02 + 1.0e-12;
-    let ultra_besr_ok =
-        !baseline.2.is_finite() || cand.2 <= baseline.2 + MAX_ULTRA_BESR_REGRESSION_DB;
+    let obj_improved = !baseline.0.is_finite() || cand.0 < baseline.0;
+    let besr_cap = if obj_improved && baseline.2 <= -38.0 {
+        (baseline.2 + MAX_ULTRA_BESR_REGRESSION_DB).max(-38.0)
+    } else {
+        baseline.2 + MAX_ULTRA_BESR_REGRESSION_DB
+    };
+    let ultra_besr_ok = !baseline.2.is_finite() || cand.2 <= besr_cap;
     obj_ok && ultra_loss_ok && ultra_besr_ok
 }
 
@@ -332,9 +351,16 @@ fn refresh_tier_range_varpro(
         weights,
         warmup,
     };
+    let allow_residual_fir = !ctx.has_contrastive();
     for ti in tier_range {
         let sync_top = sync_max_tier && ti == ctx.max_tier;
-        let _ = refresh_tier_readouts_varpro(&vctx, model, ti, sync_top)?;
+        let _ = refresh_tier_readouts_varpro_with_options(
+            &vctx,
+            model,
+            ti,
+            sync_top,
+            allow_residual_fir,
+        )?;
     }
     Ok(())
 }
@@ -548,93 +574,6 @@ pub(super) fn eval_single_tier_with_grad(
     Ok((bd.total, gx))
 }
 
-pub(super) fn sync_tier_override_from_top_level(model: &mut SonaModelF64, tier_idx: usize) {
-    let ti = tier_idx.min(3);
-    let Some(ref mut ovr) = model.tier_overrides[ti] else {
-        return;
-    };
-    ovr.pre_conv_u_gain = model.pre_conv_u_gain;
-    ovr.pre_conv_hp_gain = model.pre_conv_hp_gain;
-    ovr.direct_s2_u_gain = model.direct_s2_u_gain;
-    ovr.direct_s2_hp_gain = model.direct_s2_hp_gain;
-    ovr.w_ro = model.w_ro;
-    ovr.fir_l = model.fir_l;
-    ovr.fir_r = model.fir_r;
-    for (k, kp) in model.kautz.iter().enumerate() {
-        ovr.kautz_b_gamma[k] = kp.b_gamma;
-        ovr.kautz_c_re_l[k] = kp.c_re_l;
-        ovr.kautz_c_im_l[k] = kp.c_im_l;
-        ovr.kautz_c_re_r[k] = kp.c_re_r;
-        ovr.kautz_c_im_r[k] = kp.c_im_r;
-    }
-}
-
-pub(super) fn explore_candidate_short(
-    ctx: &HybridCtx<'_>,
-    cand: &mut SonaModelF64,
-    win: &WindowEval,
-    stage_ti: usize,
-    steps: usize,
-) -> Result<f64, TrainError> {
-    let has_op_t = has_active_op_t(cand, TIER_QUADS[stage_ti]);
-    let include_extras = has_op_t || cand.active_kautz_pairs > 0;
-    let include_readouts = has_op_t;
-    let layout = ThetaLayout::for_tier_from_model_pass2(
-        cand,
-        stage_ti,
-        include_extras,
-        include_readouts,
-        ctx.max_tau,
-        ctx.kautz_r_max,
-    );
-    let (init_phys, bounds) = layout.pack(cand);
-    let scales = layout.coord_scales(win.len());
-    let (space, mut u) = ScaledCoordSpace::new(
-        "explore_candidate_short",
-        &init_phys,
-        &bounds,
-        Some(&scales),
-    )?;
-    let mut x = vec![0.0_f64; layout.dim()];
-    let mut jac = vec![0.0_f64; layout.dim()];
-    let mut gu = vec![0.0_f64; layout.dim()];
-    let mut adamw = AdamWState::new(layout.dim());
-    let cfg = AdamWConfig {
-        lr_max: 2.5e-3,
-        lr_min: 5.0e-4,
-        warmup_steps: 1,
-        weight_decay: 0.0,
-        grad_clip_norm: 10.0,
-        ..AdamWConfig::default()
-    };
-    let w_expl = UattLossWeights::homotopy_at(0.25);
-
-    let mut work = cand.clone();
-    let mut best_model = cand.clone();
-    let mut best_loss = f64::INFINITY;
-    for step in 0..steps {
-        space.decode(&u, &mut x, &mut jac);
-        layout.unpack(&x, &mut work);
-        let (l_val, gx) =
-            eval_single_tier_with_grad(ctx, win, &work, w_expl, Some(&layout), stage_ti)?;
-        if l_val.is_finite() && l_val < best_loss {
-            best_loss = l_val;
-            best_model = work.clone();
-        }
-        space.pullback_grad(&gx, &jac, &mut gu);
-        let lr = cosine_lr_with_warmup(step, steps, &cfg);
-        adamw.step_u(&mut u, &mut gu, lr, &cfg, Some(space.scales()));
-    }
-    let _ = refresh_active_tiers_varpro(ctx, Some(win), w_expl, &mut best_model, stage_ti, false);
-    let (fin_l, _) = eval_single_tier_with_grad(ctx, win, &best_model, w_expl, None, stage_ti)?;
-    *cand = best_model;
-    Ok(if fin_l.is_finite() {
-        fin_l.min(best_loss)
-    } else {
-        best_loss
-    })
-}
-
 pub(super) fn publish_progress(
     progress: Option<&AtomicDnprProgress>,
     permille: u16,
@@ -756,6 +695,7 @@ mod tests {
                 target_r: &tgt_r,
             },
             noise_pair: Some((&noise, &noise)),
+            contrastive: None,
             full_loss: &full_loss,
             config: cfg,
             warmup: 32,
@@ -795,7 +735,7 @@ mod tests {
         let (pm_a, pm_l, pm_b) = eval_tier_prefix_metrics(&ctx, &model, 0, true, w1).unwrap();
         assert!(pm_a.is_finite() && pm_l.is_finite() && pm_b.is_finite());
         sync_tier_override_from_top_level(&mut model, 0);
-        let exp_l = explore_candidate_short(&ctx, &mut model, &sub_w[0], 0, 2).unwrap();
+        let exp_l = explore_candidate_short(&ctx, &mut model, &sub_w[..1], 0, 2).unwrap();
         assert!(exp_l.is_finite());
 
         // Silence-collapse rejection even when joint objective improves; genuine improvement accepted.

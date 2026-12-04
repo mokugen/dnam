@@ -12,7 +12,7 @@ use super::super::wire::{
     ContainerWireError, V4_PREAMBLE_SIZE, decode_cp1_shared_stream_into_slice,
     parse_dcrc_record_rt, validate_v4_dnam_layout_no_alloc_rt,
 };
-use super::super::{DNAM_MAGIC, FLAG_ENCRYPTED_ARENA, crc32c_update};
+use super::super::{CP1_MAGIC, DNAM_MAGIC, FLAG_ENCRYPTED_ARENA, crc32c_update};
 use crate::schema::DnamError;
 
 #[cold]
@@ -199,7 +199,7 @@ pub(super) fn decode_controls_from_embedded_dbin(
         .map(ControlClampDescriptor::from_wire)
         .collect();
     let mut cp1_contributors = Vec::new();
-    if dbin_view.cp1_overflow.len() >= 8 {
+    if dbin_view.cp1_overflow.len() >= 8 && dbin_view.cp1_overflow.starts_with(&CP1_MAGIC) {
         let count = zerocopy::FromBytes::ref_from_bytes(&dbin_view.cp1_overflow[4..6])
             .map_or(0_usize, |v: &zerocopy::byteorder::little_endian::U16| {
                 v.get() as usize
@@ -397,6 +397,49 @@ mod tests {
         assert_eq!(view.cp1_contributors[0].control_idx, 0);
         assert_eq!(view.cp1_contributors[0].lanes, 3);
         assert_eq!(view.cp1_contributors[0].main_base[0][0], 0.25);
+
+        // Co-resident valid `"GRA\0"` overflow without `"CP1\0"` prefix must still decode inline `cp1_dir`.
+        let mut gra =
+            dnam_vm::control::GraBaseWeights::zeros(dnam_vm::control::GraTierProfile::Lite);
+        gra.active = true;
+        gra.xi_dim = 1;
+        let mut gra_buf = [0_u8; 4096];
+        let gra_len = dnam_vm::control::bus::load::wire_gra::encode_overflow_gra_stream_into(
+            Some(&gra),
+            None,
+            &mut gra_buf,
+        )
+        .unwrap();
+        let gra_only_overflow = &gra_buf[..gra_len];
+        let dbin_with_gra = encode_dnam_bin(&DnamBinBuildInput {
+            reference_sample_rate_hz: 48_000,
+            header_flags: 0,
+            ext_ring_pow2_frames: 0,
+            ext_ring_lines: 0,
+            ext_ring_format: 0,
+            declared_max_delay_48k: 64,
+            dc_blocker_pole_5hz: 0.995,
+            tail_time_ms: 10.0,
+            ro_pole_48k: 0.0,
+            switch_xfade_samples: 64,
+            content_hash_prefix: [6; 8],
+            controls: &[ctrl],
+            cp1_overflow: gra_only_overflow,
+            tsyn: &[],
+            cext: None,
+            arena0: &a0,
+            arena1: Some(&a1),
+            arena2: Some(&a2),
+            arena3: Some(&a3),
+        })
+        .unwrap();
+        let hybrid_gra = build_dnam_container_from_dnam_bin(&mut hdr, &dbin_with_gra).unwrap();
+        let view_gra =
+            DnamContainerView::from_bytes(&hybrid_gra, &DefaultCryptoProvider::default()).unwrap();
+        assert_eq!(view_gra.cp1_contributors.len(), 1);
+        assert_eq!(view_gra.cp1_contributors[0].control_idx, 0);
+        assert_eq!(view_gra.cp1_contributors[0].lanes, 3);
+        assert_eq!(view_gra.cp1_contributors[0].main_base[0][0], 0.25);
     }
 
     proptest! {

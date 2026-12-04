@@ -9,8 +9,8 @@ pub mod solve;
 pub use hoist::{HoistedStageTargets, StageTargetAndLatentGrads, hoist_stage_targets_onto_model};
 pub use solve::{
     StageTargetEvalContext, StageTargetEvalResult, StageTargetSolveConfig, StageTargetSolveInput,
-    StageTargetSolveReport, eval_control_trajectory_3khz_vm, eval_stage_targets_loss_and_grad,
-    solve_point_stage_targets_adjoint,
+    StageTargetSolveReport, eval_control_trajectory_3khz_vm, eval_point_stage_target_grad,
+    eval_stage_targets_loss_and_grad, solve_point_stage_targets_adjoint,
 };
 
 #[cfg(test)]

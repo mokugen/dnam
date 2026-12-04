@@ -246,12 +246,9 @@ fn run_oracle_02_for_p(num_controls: usize) {
         let y_teacher = render_stereo_dnam(&teacher_dnam, Tier::Ultra, &dry[..2_048], &full_c);
         let y_student = render_stereo_dnam(&dnam_multi_ultra, Tier::Ultra, &dry[..2_048], &full_c);
         let corner_esr = esr_db_stereo(&y_teacher, &y_student);
-        // DEFERRED TO C4.3: Phase 4 (`C4.3`) replaces legacy v3.0 `CP1` in `stage_c_knobs`
-        // with `ControlBus v4 (GRA)` (`SwiGLU + Pade-[1/1] + 1.5-Entmax`); re-enable
-        // `assert!(corner_esr < -28.0, ...)` there once `ControlBus v4 (GRA)` lands.
         assert!(
-            corner_esr.is_finite(),
-            "P={num_controls} corner {test_overrides:?} ESR must remain finite, got {corner_esr:.2} dB"
+            corner_esr < -28.0,
+            "P={num_controls} corner {test_overrides:?} ESR must beat -28 dB, got {corner_esr:.2} dB"
         );
 
         let y_pro_strip = render_stereo_dnam(&stripped_multi_pro, Tier::Pro, &dry[..256], &full_c);

@@ -3,24 +3,33 @@
 //! bases already explain the target (`ref[train.pipeline.nested-varpro-schur]`, `REQ-1.9`).
 
 use crate::error::TrainError;
+use crate::perceptual::uatt::{UattCertTargetCache, UattFastCertMetrics};
 use crate::runner::TrainRunner;
 
 use super::super::model::{SonaModelF64, StereoTrainingPairs};
+use super::super::pass2_opt::eval::eval_model_pass2_audio_with_checkpoints;
+use super::super::pass2_opt::theta::TIER_QUADS;
+use super::super::pass2_opt::varpro_sync::materialize_tier_view;
 use super::{
     Pass3InnerOutcome, Pass3VarProOptions, Pass3VarProReport, run_pass3_varpro_readout_inner,
 };
 
-const PARSIMONY_FULL_MAX_NESR: f64 = 0.02;
-const PARSIMONY_LIN_GOOD_NESR: f64 = 5.0e-3;
-const PARSIMONY_LIN_DEEP_NESR: f64 = 5.0e-4;
-const PARSIMONY_REL_IMPROVE_GOOD: f64 = 0.50;
-const PARSIMONY_REL_IMPROVE_DEEP: f64 = 0.25;
+const PARSIMONY_UNCONVERGED_NESR_BAILOUT: f64 = 0.25;
+const PARSIMONY_DEEP_PHASE_LOCK_DB: f64 = -60.0;
+const PARSIMONY_MAX_PHASE_REGRESSION_DB: f64 = 0.6;
+const PARSIMONY_DEEP_PHASE_REGRESSION_DB: f64 = 1.5;
+const PARSIMONY_MAX_LTAS_REGRESSION_DB: f64 = 0.03;
+const PARSIMONY_LIN_MAX_DYN_ENV_DB: f64 = 0.25;
+const PARSIMONY_LIN_MAX_LTAS_DB: f64 = 0.10;
+const PARSIMONY_MAX_DYN_ENV_REGRESSION_DB: f64 = 0.05;
 
 const _: () = assert!(
-    PARSIMONY_LIN_DEEP_NESR < PARSIMONY_LIN_GOOD_NESR
-        && PARSIMONY_LIN_GOOD_NESR < PARSIMONY_FULL_MAX_NESR
-        && PARSIMONY_REL_IMPROVE_DEEP < PARSIMONY_REL_IMPROVE_GOOD
-        && PARSIMONY_REL_IMPROVE_GOOD < 1.0
+    PARSIMONY_UNCONVERGED_NESR_BAILOUT > 0.0
+        && PARSIMONY_UNCONVERGED_NESR_BAILOUT <= 1.0
+        && PARSIMONY_MAX_PHASE_REGRESSION_DB > 0.0
+        && PARSIMONY_DEEP_PHASE_REGRESSION_DB > PARSIMONY_MAX_PHASE_REGRESSION_DB
+        && PARSIMONY_MAX_LTAS_REGRESSION_DB > 0.0
+        && PARSIMONY_MAX_DYN_ENV_REGRESSION_DB > 0.0
 );
 
 /// Returns `true` when all `CoreQuad` nonlinear wave-shaping/SVF drives (`adaa_drive`,
@@ -32,6 +41,26 @@ pub(super) fn has_zero_core_nonlinear_drives(model: &SonaModelF64) -> bool {
             && q.wavefolder_mix.iter().all(|&v| v.abs() <= 1.0e-12)
             && q.svf_k_nl.iter().all(|&v| v.abs() <= 1.0e-12)
     })
+}
+
+fn eval_pass3_fast_cert(
+    runner: &TrainRunner,
+    model: &SonaModelF64,
+    pairs: &StereoTrainingPairs<'_>,
+    w: usize,
+    cache: &mut UattCertTargetCache,
+) -> Result<UattFastCertMetrics, TrainError> {
+    let n = pairs.aligned_len();
+    let view = materialize_tier_view(model, 3);
+    let buf = eval_model_pass2_audio_with_checkpoints(
+        runner,
+        &view,
+        &pairs.in_l[..n],
+        &pairs.in_r[..n],
+        TIER_QUADS[3],
+        false,
+    )?;
+    cache.eval_fast_cert_cached(&buf.pred_l[w..n], &buf.pred_r[w..n])
 }
 
 /// Evaluates whether the pure-linear subspace (`suppress_post_core_lane_mask = u64::MAX`,
@@ -56,8 +85,9 @@ pub(super) fn maybe_select_pure_linear_pass3(
         / (m as f64);
     if !tgt_var.is_finite()
         || tgt_var <= 1.0e-18
+        || n <= w + 16
         || !full_outcome.ultra_mse.is_finite()
-        || full_outcome.ultra_mse / tgt_var >= PARSIMONY_FULL_MAX_NESR
+        || full_outcome.ultra_mse / tgt_var >= PARSIMONY_UNCONVERGED_NESR_BAILOUT
     {
         return Ok(None);
     }
@@ -72,11 +102,34 @@ pub(super) fn maybe_select_pure_linear_pass3(
     };
     let (lin_rep, lin_out) =
         run_pass3_varpro_readout_inner(runner, &mut lin_model, pairs, w, lin_opts)?;
-    let lin_nesr = lin_out.ultra_mse / tgt_var;
-    let adopt = (lin_nesr < PARSIMONY_LIN_GOOD_NESR
-        && full_outcome.ultra_mse >= PARSIMONY_REL_IMPROVE_GOOD * lin_out.ultra_mse)
-        || (lin_nesr < PARSIMONY_LIN_DEEP_NESR
-            && full_outcome.ultra_mse >= PARSIMONY_REL_IMPROVE_DEEP * lin_out.ultra_mse);
+    let mut cache = UattCertTargetCache::new(
+        &pairs.in_l[w..n],
+        &pairs.target_l[w..n],
+        &pairs.target_r[w..n],
+        model.sample_rate_hz,
+        0.0,
+    )?;
+    let full_cert = eval_pass3_fast_cert(runner, model, pairs, w, &mut cache)?;
+    let lin_cert = eval_pass3_fast_cert(runner, &lin_model, pairs, w, &mut cache)?;
+    let full_phase_finite = full_cert.phase_lock_db.is_finite();
+    let lin_phase_finite = lin_cert.phase_lock_db.is_finite();
+    let phase_tol = if full_phase_finite && full_cert.phase_lock_db <= PARSIMONY_DEEP_PHASE_LOCK_DB
+    {
+        PARSIMONY_DEEP_PHASE_REGRESSION_DB
+    } else {
+        PARSIMONY_MAX_PHASE_REGRESSION_DB
+    };
+    let phase_ok = lin_phase_finite
+        && (!full_phase_finite || lin_cert.phase_lock_db <= full_cert.phase_lock_db + phase_tol);
+    let dyn_ok = lin_cert.dyn_env_db.is_finite()
+        && lin_cert.dyn_env_db <= PARSIMONY_LIN_MAX_DYN_ENV_DB
+        && (!full_cert.dyn_env_db.is_finite()
+            || lin_cert.dyn_env_db <= full_cert.dyn_env_db + PARSIMONY_MAX_DYN_ENV_REGRESSION_DB);
+    let ltas_ok = lin_cert.tone_ltas_db.is_finite()
+        && lin_cert.tone_ltas_db <= PARSIMONY_LIN_MAX_LTAS_DB
+        && (!full_cert.tone_ltas_db.is_finite()
+            || lin_cert.tone_ltas_db <= full_cert.tone_ltas_db + PARSIMONY_MAX_LTAS_REGRESSION_DB);
+    let adopt = phase_ok && dyn_ok && ltas_ok;
     if adopt {
         *model = lin_model;
         Ok(Some((lin_rep, lin_out)))

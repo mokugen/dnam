@@ -685,13 +685,8 @@ fn test_two_path_capture_vault_editing_and_wav_subsample_alignment() {
             / ((n - es) as f64)
     };
     let (mse_star, mse_off1) = (render_mse(&[]), render_mse(&[(0, 8.0), (1, 1.0)]));
-    // Deferred to C4.3: Restore `< 0.25 * mse_star` unconditionally on both CPU and `gpu-wgpu`
-    // once `C4.3` replaces legacy `CP1` with `ControlBus v4 (GRA)` (`SwiGLU + Pade-[1/1] + 1.5-Entmax`):
-    // `v4.0` retired `"CEXT"` slots `16..30`, so under `C4.1` `UattLossEvaluator` Stage B (`-68.5 dB` on
-    // `star_0`), legacy `Base16` (`0..15`) pins `svf_k_delta`/`block_adaa_oct`/`kautz_damp` at canonical
-    // box bounds with `ParaLRU` transient bias (`0.3230 * mse_star` CPU / `0.3572 * mse_star` `gpu-wgpu`).
     assert!(
-        mse_off1 < 0.40 * mse_star,
+        mse_off1 < 0.25 * mse_star,
         "off1={mse_off1:.3e} star={mse_star:.3e}"
     );
     assert_eq!(

@@ -3,21 +3,26 @@
 //!
 //! Canonical Reference: `docs/specs/training/webgpu_and_varpro_solver.md` (`ref[train.pipeline.backbone-trajectory-opt]`).
 
+pub mod contrastive_stems;
+mod eval_cert;
 mod mono_symmetry;
 pub(crate) mod spectral_bus;
 
+pub use contrastive_stems::ContrastiveStemAudio;
 use dnam_engine::schema::DnamError;
 use dnam_train::solver::StereoTrainingPairs;
-use dnam_train::solver::pass2_opt::Pass2OptConfig;
+use dnam_train::solver::pass2_opt::{
+    ContrastiveStemsSpec, Pass2OptConfig, run_pass2_optimize_with_contrastive,
+};
 use dnam_train::{
     Pass1ProbeResult, Pass5EmitConfig, SonaModelF64, TrainRunner, WeightedReadoutStem,
     decode_dnam_bin_to_model, extract_stat_256d_gram, patch_model_readouts_weighted_cholesky,
     run_pass1_probe, run_pass2_optimize, run_pass3_varpro_readout, run_pass5_emit_and_certify,
     uplo_u_packed_len,
 };
+use dnam_vm::Tier;
 use dnam_vm::bin::{ARENA_TIER_BYTES, DNBN_FLAG_STEREO_OUT, DnamBinView};
-use dnam_vm::math::DefaultMathBackend;
-use dnam_vm::{SonaVm, Tier};
+use eval_cert::{eval_all_four_tier_esr_db, eval_all_four_tier_fast_cert};
 use zerocopy::IntoBytes;
 use zerocopy::byteorder::little_endian::F64;
 
@@ -174,72 +179,6 @@ pub fn serialize_v3_stat_chunk_ultra(
     words.as_bytes().to_vec()
 }
 
-fn eval_tier_esr_db(
-    dnam_bin: &[u8],
-    tier: Tier,
-    mono_out: bool,
-    dual_in: bool,
-    dry_lr: &[[f32; 2]],
-    wet_lr: &[[f32; 2]],
-) -> Result<f32, DnamError> {
-    let n = dry_lr.len().min(wet_lr.len());
-    if n == 0 {
-        return Ok(0.0);
-    }
-    let view = DnamBinView::parse(dnam_bin).map_err(map_stage_err)?;
-    let mut vm = SonaVm::<DefaultMathBackend>::from_view_owned(&view, tier, 48_000.0, false)
-        .map_err(map_stage_err)?;
-    let lat = vm.get_latency_samples();
-    let keep_in_r = dual_in || !mono_out;
-    let mut in_l: Vec<f32> = Vec::with_capacity(n + lat);
-    in_l.extend(dry_lr[..n].iter().map(|lr| lr[0]));
-    in_l.resize(n + lat, 0.0);
-    let mut in_r: Vec<f32> = Vec::with_capacity(n + lat);
-    in_r.extend(
-        dry_lr[..n]
-            .iter()
-            .map(|lr| if keep_in_r { lr[1] } else { lr[0] }),
-    );
-    in_r.resize(n + lat, 0.0);
-    let (mut out_l, mut out_r) = (vec![0.0_f32; n + lat], vec![0.0_f32; n + lat]);
-    vm.process_block(&in_l, &in_r, &mut out_l, &mut out_r)
-        .map_err(map_stage_err)?;
-
-    let warmup = canonical_besr_warmup(n).min(n.saturating_sub(1));
-    let (mut sig_sq, mut err_sq) = (0.0_f64, 0.0_f64);
-    for t in warmup..n {
-        let tl = f64::from(wet_lr[t][0]);
-        let dl = tl - f64::from(out_l[t + lat]);
-        sig_sq += tl * tl;
-        err_sq += dl * dl;
-        if !mono_out {
-            let tr = f64::from(wet_lr[t][1]);
-            let dr = tr - f64::from(out_r[t + lat]);
-            sig_sq += tr * tr;
-            err_sq += dr * dr;
-        }
-    }
-    if sig_sq <= 1.0e-18 {
-        Ok(if err_sq <= 1.0e-18 { -120.0 } else { 0.0 })
-    } else {
-        Ok((10.0 * (err_sq / sig_sq).max(1.0e-16).log10()) as f32)
-    }
-}
-
-fn eval_all_four_tier_esr_db(
-    dnam_bin: &[u8],
-    mono_out: bool,
-    dual_in: bool,
-    dry_lr: &[[f32; 2]],
-    wet_lr: &[[f32; 2]],
-) -> Result<[f32; 4], DnamError> {
-    let mut out = [0.0_f32; 4];
-    for (idx, &tier) in ALL_TIERS.iter().enumerate() {
-        out[idx] = eval_tier_esr_db(dnam_bin, tier, mono_out, dual_in, dry_lr, wet_lr)?;
-    }
-    Ok(out)
-}
-
 /// Serializes `dnam_bin`'s `Ultra` trajectory Gram statistics (`267,264 B` `uplo='U'` `STAT`) directly.
 pub fn compute_v3_stat_chunk_bytes(
     dnam_bin: &[u8],
@@ -285,7 +224,7 @@ fn select_pass2_config(quality_mode: SolverQualityMode, warmup: usize) -> Pass2O
             max_polish_iters, ..
         } => Pass2OptConfig {
             num_prescreen_seeds: (max_polish_iters * 4).clamp(16, 64),
-            top_k_seeds: (max_polish_iters / 2).clamp(1, 4),
+            top_k_seeds: max_polish_iters.clamp(2, 4),
             max_epochs: max_polish_iters.clamp(2, 16),
             adamw_steps: (max_polish_iters * 2).clamp(4, 24),
             ssbroyden_block_iters: max_polish_iters.clamp(2, 12),
@@ -370,6 +309,10 @@ pub struct StageBBackboneSpec {
     pub config: StageBSolveConfig,
     /// Optional precomputed Stage A [`Pass1ProbeResult`] reused without re-probing.
     pub precomputed_pass1: Option<Pass1ProbeResult>,
+    /// Optional stationary off-center stems for Pass 2B contrastive FiLM backbone training.
+    pub contrastive_stems: Vec<ContrastiveStemAudio>,
+    /// Optional `StarCenter` Regime-2 frame range `(start, end)` from `coreset_regime_offsets`.
+    pub star_regime_offsets: Option<(usize, usize)>,
 }
 
 /// Variant of [`solve_stage_b_backbone`] accepting [`StageBSolveConfig`] and a hybrid
@@ -392,6 +335,8 @@ pub fn solve_stage_b_backbone_with_progress(
             active_frames_hint,
             config,
             precomputed_pass1: None,
+            contrastive_stems: Vec::new(),
+            star_regime_offsets: None,
         },
         progress,
     )
@@ -411,6 +356,8 @@ pub fn solve_stage_b_backbone_with_pass1(
         active_frames_hint,
         config,
         precomputed_pass1,
+        contrastive_stems,
+        star_regime_offsets,
     } = spec;
     validate_ultra_dnam_bin(dnam_bin)?;
     let timer = now_ms_token();
@@ -441,14 +388,23 @@ pub fn solve_stage_b_backbone_with_pass1(
         };
 
         if config.preserve_existing_backbone && has_populated_v3_backbone(dnam_bin) {
-            let init_esr = eval_all_four_tier_esr_db(
+            let init_certs = eval_all_four_tier_fast_cert(
                 dnam_bin,
                 mono_out,
                 dual_in,
                 &dry_lr[..eval_len],
                 &wet_lr[..eval_len],
             )?;
-            if !init_esr.iter().all(|e| e.is_finite()) || init_esr[3] > -70.0 {
+            let ultra_clear = init_certs.iter().all(|c| {
+                c.as_ref().is_some_and(|m| {
+                    m.phase_lock_db.is_finite()
+                        && m.tone_ltas_db.is_finite()
+                        && m.dyn_env_db.is_finite()
+                })
+            }) && init_certs[3].as_ref().is_some_and(|m| {
+                m.phase_lock_db <= -60.0 && m.tone_ltas_db <= 0.05 && m.dyn_env_db <= 0.08
+            });
+            if !ultra_clear {
                 let mut existing = decode_dnam_bin_to_model(dnam_bin).map_err(map_stage_err)?;
                 if existing.active_fir_taps == 0 {
                     existing.active_fir_taps = Tier::Ultra.early_fir_taps();
@@ -483,8 +439,39 @@ pub fn solve_stage_b_backbone_with_pass1(
                 target_r: &tgt_r,
             };
             let pass2_cfg = select_pass2_config(config.quality_mode, warmup);
-            run_pass2_optimize(&runner, &mut model, &pairs, pass2_cfg, None)
+            let stem_buffers =
+                if !config.preserve_existing_backbone && !contrastive_stems.is_empty() {
+                    contrastive_stems::prepare_contrastive_stem_buffers(
+                        &contrastive_stems,
+                        mono_out,
+                        active_samples,
+                        warmup,
+                    )
+                } else {
+                    Vec::new()
+                };
+            if stem_buffers.is_empty() {
+                run_pass2_optimize(&runner, &mut model, &pairs, pass2_cfg, None)
+                    .map_err(map_stage_err)?;
+            } else {
+                let contrastive_pairs =
+                    contrastive_stems::borrow_contrastive_stem_pairs(&stem_buffers, &in_l, &in_r);
+                let regime2_range = star_regime_offsets
+                    .filter(|&(r2, r3)| r2 < r3 && r3 <= active_samples && r3 - r2 >= 256);
+                run_pass2_optimize_with_contrastive(
+                    &runner,
+                    &mut model,
+                    &pairs,
+                    None,
+                    Some(ContrastiveStemsSpec {
+                        stems: &contrastive_pairs,
+                        regime2_range,
+                    }),
+                    pass2_cfg,
+                    None,
+                )
                 .map_err(map_stage_err)?;
+            }
             let spectral_applied = if let Some(pivot_hz) = config.spectral_control_pivot_hz {
                 spectral_bus::try_apply_spectral_control_bus_pass3(
                     &runner, &mut model, &pairs, warmup, pivot_hz,
@@ -691,17 +678,18 @@ mod tests {
 
         let dnam_bin = initialize_backbone_dnam_bin_if_needed(None).expect("neutral dnam-bin");
         assert_eq!(
-            eval_tier_esr_db(&dnam_bin, Tier::Lite, true, false, &[], &[]).unwrap(),
+            eval_cert::eval_tier_esr_db(&dnam_bin, Tier::Lite, true, false, &[], &[]).unwrap(),
             0.0
         );
         let z = [[0.0_f32; 2]; 128];
         let nz = [[0.25_f32; 2]; 2_048];
         assert_eq!(
-            eval_tier_esr_db(&dnam_bin, Tier::Lite, true, false, &z, &z).unwrap(),
+            eval_cert::eval_tier_esr_db(&dnam_bin, Tier::Lite, true, false, &z, &z).unwrap(),
             -120.0
         );
         assert_eq!(
-            eval_tier_esr_db(&dnam_bin, Tier::Lite, false, true, &z, &nz[..128]).unwrap(),
+            eval_cert::eval_tier_esr_db(&dnam_bin, Tier::Lite, false, true, &z, &nz[..128])
+                .unwrap(),
             0.0
         );
 
@@ -744,63 +732,5 @@ mod tests {
             )
             .is_err()
         );
-    }
-
-    #[test]
-    fn test_eval_tier_esr_db_mono_uses_live_1x_without_bounce_delay() {
-        let mut model = SonaModelF64::new(48_000.0);
-        model.oversample_upper_tiers_2x = false;
-        model.active_fir_taps = Tier::Ultra.early_fir_taps();
-        model.pre_conv_u_gain = [1.0, 1.0];
-        model.direct_s2_u_gain = [0.0, 0.0];
-        model.tank_dry_mix = 1.0;
-        model.fir_l[0] = 0.5;
-        model.fir_l[1] = -0.25;
-        model.fir_r = model.fir_l;
-        let bin = encode_model_to_dnam_bin(
-            &model,
-            Pass5EmitConfig {
-                stereo_out: false,
-                single_input: true,
-                calibrate_lufs_trims: false,
-                ..Pass5EmitConfig::default()
-            },
-        )
-        .expect("mono 1x model encodes");
-
-        let centers: Vec<f64> = dnam_train::losses::canonical_ltas_33_centers_hz()
-            .iter()
-            .copied()
-            .filter(|&hz| (500.0..=8_000.0).contains(&hz))
-            .collect();
-        let n = 1_024_usize;
-        let dry: Vec<[f32; 2]> = (0..n)
-            .map(|i| {
-                let t = (i as f64) / 48_000.0;
-                let s: f64 = centers
-                    .iter()
-                    .enumerate()
-                    .map(|(k, &hz)| (TAU * hz * t + 0.13 * (k as f64)).sin())
-                    .sum();
-                let x = (0.04 * s) as f32;
-                [x, 0.0]
-            })
-            .collect();
-        let wet: Vec<[f32; 2]> = (0..n)
-            .map(|i| {
-                let x0 = dry[i][0];
-                let x1 = if i > 0 { dry[i - 1][0] } else { 0.0 };
-                let y = 0.5 * x0 - 0.25 * x1;
-                [y, y]
-            })
-            .collect();
-
-        for tier in ALL_TIERS {
-            let esr = eval_tier_esr_db(&bin, tier, true, false, &dry, &wet).unwrap();
-            assert!(
-                esr < -38.0,
-                "mono 1->1 eval_tier_esr_db on {tier:?} must match Live 2x HB-FIR response without 4x bounce delay (got {esr:.2} dB)"
-            );
-        }
     }
 }

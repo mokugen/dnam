@@ -7,6 +7,7 @@ mod gram_snap;
 mod linear_gate;
 mod pipeline;
 mod pre_conv_proj;
+mod residual;
 mod ro_sweep;
 mod spectral_refine;
 mod stat_and_patch;
@@ -109,12 +110,39 @@ pub fn run_pass3_varpro_readout_with_options(
         return Ok(report);
     }
 
+    let active_nl_drives = !linear_gate::has_zero_core_nonlinear_drives(model);
+    let has_active_dir = active_nl_drives
+        && model
+            .w_ro
+            .iter()
+            .any(|r| r[6..12].iter().any(|&v| v.abs() > 1.0e-9));
+    let has_active_pre = active_nl_drives
+        && model
+            .w_ro
+            .iter()
+            .any(|r| r[0..6].iter().any(|&v| v.abs() > 1.0e-9));
+    let preserve_pre_conv_only = options.suppress_post_core_lane_mask == 0
+        && !options.suppress_direct_s2_linear
+        && has_active_pre
+        && !has_active_dir;
+    let effective_options = if preserve_pre_conv_only {
+        Pass3VarProOptions {
+            suppress_direct_s2_linear: false,
+            suppress_post_core_lane_mask: u64::MAX,
+        }
+    } else {
+        options
+    };
+    let pre_nl_snapshot = (options.suppress_post_core_lane_mask == 0
+        && !options.suppress_direct_s2_linear
+        && (has_active_dir || has_active_pre))
+        .then(|| model.clone());
     let pre_pass3_snapshot = (options.suppress_post_core_lane_mask == 0
         && !options.suppress_direct_s2_linear
         && exact_w_ro_pre_zero)
         .then(|| model.clone());
     let (mut report, outcome) =
-        run_pass3_varpro_readout_with_os2x_fallback(runner, model, &pairs_n, w, options)?;
+        run_pass3_varpro_readout_with_os2x_fallback(runner, model, &pairs_n, w, effective_options)?;
     let mut pure_linear_selected = false;
     if let Some(base_snapshot) = pre_pass3_snapshot
         && let Some((lin_rep, _)) = linear_gate::maybe_select_pure_linear_pass3(
@@ -135,7 +163,7 @@ pub fn run_pass3_varpro_readout_with_options(
     {
         return Ok(report);
     }
-    pre_conv_proj::maybe_refine_with_pre_conv_projection(
+    let refined_rep = pre_conv_proj::maybe_refine_with_pre_conv_projection(
         runner,
         model,
         StereoVarProPairs {
@@ -147,7 +175,28 @@ pub fn run_pass3_varpro_readout_with_options(
         w,
         report,
         outcome,
-    )
+    )?;
+    if let Some(pre_nl) = pre_nl_snapshot
+        && residual::should_preserve_pass2_uatt_over_pass3(runner, &pre_nl, model, &pairs_n, w)?
+    {
+        if has_active_dir
+            && let Some((res_model, res_report)) =
+                residual::try_pass3_linear_residual_preserving_core_wro(
+                    runner, &pre_nl, &pairs_n, w,
+                )?
+        {
+            *model = res_model;
+            return Ok(res_report);
+        }
+        *model = pre_nl;
+        return Ok(Pass3VarProReport {
+            ro_pole_48k: model.ro_pole_48k,
+            tier_mse: refined_rep.tier_mse,
+            prefix_overrides: model.prefix_override_needed,
+            stat_gram_digest: refined_rep.stat_gram_digest,
+        });
+    }
+    Ok(refined_rep)
 }
 
 /// Runs Pass-3 joint 4-tier causally nested `VarPro` readout identification across `Lite..Ultra`
@@ -448,5 +497,102 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_pass3_linear_residual_preserves_low_drive_core_wro_and_polishes_ltas() {
+        use crate::losses::canonical_ltas_33_centers_hz;
+
+        let runner = TrainRunner::cpu();
+        let n = 4_096_usize;
+        let w = 64_usize;
+        let sr = 48_000.0_f64;
+        let centers = canonical_ltas_33_centers_hz();
+        let make_sig = |phase: f64| -> Vec<f64> {
+            (0..n)
+                .map(|t| {
+                    let sec = (t as f64) / sr;
+                    let env =
+                        0.25 + 0.75 * (0.5 - 0.5 * (core::f64::consts::TAU * 3.0 * sec).cos());
+                    let tones: f64 = centers
+                        .iter()
+                        .enumerate()
+                        .map(|(b, &fc)| {
+                            0.045
+                                * (core::f64::consts::TAU * fc * sec + phase + 0.37 * (b as f64))
+                                    .sin()
+                        })
+                        .sum();
+                    env * tones
+                })
+                .collect()
+        };
+        let in_l = make_sig(0.0);
+        let in_r = make_sig(0.7);
+
+        let mut oracle = SonaModelF64::new(sr);
+        oracle.oversample_upper_tiers_2x = false;
+        oracle.active_fir_taps = 64;
+        oracle.pre_conv_u_gain = [1.0, 1.0];
+        oracle.direct_s2_u_gain = [0.75, 0.75];
+        oracle.fir_l[2] = 0.14;
+        oracle.fir_l[6] = -0.05;
+        oracle.fir_r[2] = 0.14;
+        oracle.fir_r[6] = -0.05;
+        oracle.core_quads[0].tone_dir = [1.0, 0.0, 0.0, 0.0];
+        oracle.core_quads[0].adaa_drive = [0.35, 0.5, 1.0, 2.0];
+        oracle.w_ro[0][6] = 0.35;
+        oracle.w_ro[0][7] = 0.35;
+
+        let ref_buf = crate::solver::pass2_opt::eval::eval_model_pass2_audio(
+            &runner, &oracle, &in_l, &in_r, 4,
+        )
+        .unwrap();
+        let mut student = oracle.clone();
+        student.direct_s2_u_gain = [0.20, 0.20];
+        student.fir_l.fill(0.0);
+        student.fir_r.fill(0.0);
+
+        let _rep = run_pass3_varpro_readout(
+            &runner,
+            &mut student,
+            &in_l,
+            &in_r,
+            &ref_buf.pred_l,
+            &ref_buf.pred_r,
+            w,
+        )
+        .unwrap();
+
+        let post_nl: f64 = student.w_ro[0][6].abs() + student.w_ro[0][7].abs();
+        assert!(
+            post_nl > 0.25,
+            "expected Pass 3 to preserve CoreQuad[0] w_ro against linear FIR ridge, got L={} R={}",
+            student.w_ro[0][6],
+            student.w_ro[0][7]
+        );
+        let mut cache = crate::perceptual::uatt::UattCertTargetCache::new(
+            &in_l[w..n],
+            &ref_buf.pred_l[w..n],
+            &ref_buf.pred_r[w..n],
+            sr,
+            0.0,
+        )
+        .unwrap();
+        let (_, dyn_db, ltas_db) = residual::eval_ultra_cert_pl_dyn_ltas(
+            &runner,
+            &student,
+            &StereoTrainingPairs {
+                in_l: &in_l,
+                in_r: &in_r,
+                target_l: &ref_buf.pred_l,
+                target_r: &ref_buf.pred_r,
+            },
+            w,
+            &mut cache,
+        )
+        .unwrap();
+        assert!(ltas_db <= 0.10, "expected ltas_db <= 0.10, got {ltas_db}");
+        assert!(dyn_db <= 0.35, "expected dyn_db <= 0.35, got {dyn_db}");
     }
 }

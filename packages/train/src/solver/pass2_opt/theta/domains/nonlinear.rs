@@ -13,6 +13,7 @@ use dnam_kernels::{
 use crate::control::stability::{MAX_RO_POLE_48K_F64, MIN_DELAY_CROSSBAR_SAMP};
 use crate::linalg::lbfgs::ParamBoundSpec;
 
+use super::super::super::op_t_quad::grads::m_series_slot;
 use super::{ParamKind, ThetaEntry};
 
 /// Conditioned `LogBox` in normalized frequency ratio `r = fc / fs = atan(g) / pi`
@@ -167,6 +168,25 @@ fn append_core_quad_entries(entries: &mut Vec<ThetaEntry>, q_count: usize) {
             entries.push(ThetaEntry::fp16(ParamKind::CoreGluMix(q, l), glu_box));
             entries.push(ThetaEntry::fp16(ParamKind::CoreInMid(q, l), tone_box));
             entries.push(ThetaEntry::fp16(ParamKind::CoreInSide(q, l), tone_box));
+        }
+    }
+}
+
+fn append_front_svf_entries(entries: &mut Vec<ThetaEntry>, q_count: usize) {
+    let num_front = crate::solver::model::cascade::front_svf_count_for_quads(q_count).min(3);
+    let svf_g_box = svf_g_freq_ratio_log_box();
+    let svf_k_box = svf_k_log_box();
+    let tone_box = ParamBoundSpec::AsinhBoxSym {
+        scale: 1.0,
+        limit: 16.0,
+    };
+    for f in 0..num_front {
+        for l in 0..4 {
+            entries.push(ThetaEntry::f32(ParamKind::FrontSvfG(f, l), svf_g_box));
+            entries.push(ThetaEntry::fp16(ParamKind::FrontSvfK(f, l), svf_k_box));
+            entries.push(ThetaEntry::fp16(ParamKind::FrontSvfCLp(f, l), tone_box));
+            entries.push(ThetaEntry::fp16(ParamKind::FrontSvfCBp(f, l), tone_box));
+            entries.push(ThetaEntry::fp16(ParamKind::FrontSvfCU(f, l), tone_box));
         }
     }
 }
@@ -415,6 +435,7 @@ fn append_op_t_entries(entries: &mut Vec<ThetaEntry>, spec: &NonlinearSubspaceSp
                 entries.push(ThetaEntry::fp16(ParamKind::OpTWetTapL(q, l), tap_box));
                 entries.push(ThetaEntry::fp16(ParamKind::OpTWetTapR(q, l), tap_box));
             }
+            entries.push(ThetaEntry::fp16(ParamKind::OpTMTap(q, l), unit_box));
         }
         entries.push(ThetaEntry::f32(ParamKind::OpTGLoop(q), gloop_box));
         entries.push(ThetaEntry::f32(ParamKind::OpTRDc(q), rdc_box));
@@ -426,6 +447,29 @@ fn append_op_t_entries(entries: &mut Vec<ThetaEntry>, spec: &NonlinearSubspaceSp
         entries.push(ThetaEntry::fp16(ParamKind::OpTFreezeMix(q), freeze_box));
         entries.push(ThetaEntry::fp16(ParamKind::OpTWindowDepth(q), unit_box));
         entries.push(ThetaEntry::fp16(ParamKind::OpTScatPsi(q), angle_box));
+        entries.push(ThetaEntry::fp16(ParamKind::OpTMFbAlpha(q), unit_box));
+        entries.push(ThetaEntry::fp16(ParamKind::OpTMFbBeta(q), angle_box));
+        entries.push(ThetaEntry::fp16(
+            ParamKind::OpTAmDepth(q),
+            ParamBoundSpec::Box { lo: -1.0, hi: 1.0 },
+        ));
+        entries.push(ThetaEntry::fp16(
+            ParamKind::OpTEtaEven(q),
+            ParamBoundSpec::Box { lo: -0.5, hi: 0.5 },
+        ));
+        entries.push(ThetaEntry::fp16(
+            ParamKind::OpTAlphaSumFb(q),
+            ParamBoundSpec::Box { lo: -0.5, hi: 0.5 },
+        ));
+        entries.push(ThetaEntry::fp16(ParamKind::OpTFreezeOrthoMix(q), unit_box));
+        for src in 0..q {
+            if let Some(slot) = m_series_slot(q, src) {
+                entries.push(ThetaEntry::fp16(
+                    ParamKind::OpTMSeries(q, slot),
+                    ParamBoundSpec::Box { lo: -2.0, hi: 2.0 },
+                ));
+            }
+        }
     }
     if spec.include_extras && spec.active_opt_quads > 0 {
         entries.push(ThetaEntry::fp16(ParamKind::TankDryMix, tap_box));
@@ -439,6 +483,7 @@ pub(in super::super) fn append_nonlinear_entries(
     spec: &NonlinearSubspaceSpec,
 ) -> Option<usize> {
     append_core_quad_entries(entries, spec.q_count);
+    append_front_svf_entries(entries, spec.q_count);
     append_tile_entries(entries, spec.active_tiles);
     append_sensory_entries(entries);
     append_crossbar_entries(entries, spec);
@@ -469,7 +514,7 @@ mod tests {
         };
         let zoh = append_nonlinear_entries(&mut entries, &spec);
         assert!(zoh.is_some());
-        assert_eq!(entries.len(), 641);
+        assert_eq!(entries.len(), 671);
 
         let check = |pred: fn(&ParamKind) -> bool| -> ParamBoundSpec {
             entries

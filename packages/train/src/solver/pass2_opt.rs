@@ -15,7 +15,7 @@ mod prescreen;
 mod qat_polish;
 pub(crate) mod sensory;
 pub mod theta;
-mod varpro_sync;
+pub(in crate::solver) mod varpro_sync;
 mod zoh_jacobian;
 
 pub(crate) use adjoints::eval_kautz_bank_stereo_v4_and_adjoint;
@@ -170,6 +170,29 @@ pub struct Pass2OptReport {
 /// Runs Pass-2 Sobol prescreening + 4-phase hybrid (`AdamW`/`VarPro` -> `L-SSBroyden` ->
 /// `u`-space STE `fp16` QAT) optimization under `BestUntilDiminishingReturns`
 /// (`|delta_bESR| < 0.01 dB/epoch`).
+/// Non-`StarCenter` reference stem slice passed to Phase 2B contrastive FiLM training.
+#[derive(Debug, Clone, Copy)]
+pub struct ContrastiveStemPair<'a> {
+    /// Aligned dry left input slice.
+    pub in_l: &'a [f64],
+    /// Aligned dry right input slice.
+    pub in_r: &'a [f64],
+    /// Aligned wet left target slice.
+    pub target_l: &'a [f64],
+    /// Aligned wet right target slice.
+    pub target_r: &'a [f64],
+}
+
+/// Multi-stem contrastive FiLM configuration passed to [`run_pass2_optimize_with_contrastive`].
+#[derive(Debug, Clone, Copy)]
+pub struct ContrastiveStemsSpec<'a> {
+    /// Candidate non-`StarCenter` stems; up to `12` diverse representatives are selected.
+    pub stems: &'a [ContrastiveStemPair<'a>],
+    /// Optional Regime-2 sample range `(start, end)` used for `16-D` staircase `ΔD`.
+    pub regime2_range: Option<(usize, usize)>,
+}
+
+/// Runs Pass-2 optimization using `StarCenter` audio pairs only.
 pub fn run_pass2_optimize(
     runner: &TrainRunner,
     model: &mut SonaModelF64,
@@ -177,7 +200,7 @@ pub fn run_pass2_optimize(
     config: Pass2OptConfig,
     progress: Option<&AtomicDnprProgress>,
 ) -> Result<Pass2OptReport, TrainError> {
-    run_pass2_optimize_with_noise(runner, model, pairs, None, config, progress)
+    run_pass2_optimize_with_contrastive(runner, model, pairs, None, None, config, progress)
 }
 
 /// Noise-floor-aware variant of [`run_pass2_optimize`] propagating target repeatability floors
@@ -190,10 +213,31 @@ pub fn run_pass2_optimize_with_noise(
     config: Pass2OptConfig,
     progress: Option<&AtomicDnprProgress>,
 ) -> Result<Pass2OptReport, TrainError> {
+    run_pass2_optimize_with_contrastive(runner, model, pairs, noise_pair, None, config, progress)
+}
+
+/// Contrastive multi-stem FiLM variant of [`run_pass2_optimize_with_noise`] (`#7`).
+pub fn run_pass2_optimize_with_contrastive(
+    runner: &TrainRunner,
+    model: &mut SonaModelF64,
+    pairs: &StereoTrainingPairs<'_>,
+    noise_pair: Option<(&[f64], &[f64])>,
+    contrastive: Option<ContrastiveStemsSpec<'_>>,
+    config: Pass2OptConfig,
+    progress: Option<&AtomicDnprProgress>,
+) -> Result<Pass2OptReport, TrainError> {
     #[cfg(not(target_arch = "wasm32"))]
     let start_instant = std::time::Instant::now();
 
-    let out = run_hybrid_pass2_optimize(runner, model, *pairs, noise_pair, config, progress)?;
+    let out = run_hybrid_pass2_optimize(
+        runner,
+        model,
+        *pairs,
+        noise_pair,
+        contrastive,
+        config,
+        progress,
+    )?;
 
     #[cfg(not(target_arch = "wasm32"))]
     let elapsed_ms = start_instant.elapsed().as_millis() as u64;

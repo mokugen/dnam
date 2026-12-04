@@ -211,9 +211,10 @@ pub(crate) fn evaluate_tier_outputs_4metric(
             } else {
                 summary.domains.phase_lock_db <= -15.0 && summary.domains.tone_ltas_db <= 1.125
             };
-            // Deferred to C4.3: restore strict Ultra <= 0.10 dB under UATT once 2x HB15 ripple is
-            // eliminated; empirically measured Synth-LTI-Stereo RenderMode::Live L1=0.113 dB / L2=0.140 dB
-            // (<= Pro 0.15 dB ceiling) due to Live 2x 15-tap HB-FIR (fp=17.35 kHz) 0.126 dB ripple.
+            // Deferred to C4.3-varpro-wls: restore strict Ultra <= 0.10 dB under UATT once 2x HB15
+            // ripple is eliminated and joint stereo/WLS lands; empirically measured
+            // Synth-LTI-Stereo RenderMode::Live L1=0.113 dB / L2=0.140 dB (<= Pro 0.15 dB ceiling)
+            // due to Live 2x 15-tap HB-FIR (fp=17.35 kHz) 0.126 dB ripple.
             let ultra_ltas_pro_ceiling_ok = if tier == Tier::Ultra {
                 let d = &summary.domains;
                 let th = UattThresholds::for_tier(Tier::Ultra);
@@ -248,13 +249,25 @@ pub(crate) fn evaluate_tier_outputs_4metric(
             };
             if !tier_pass {
                 failure_reasons.push(format!(
-                    "{} ch{c} {:?}: phase_lock={:.2} dB tone_ltas={:.3} dB dyn_env={:.3} dB harm={:.3} dB (meets_ref={} holdout_ok={})",
+                    "{} ch{c} {:?}: phase_lock={:.2} ltas={:.3} zmax={:.3} harm={:.3} skewA={:.3} skewS={:.3} dyn={:.3} crest={:.3} amS={:.3} amR={:.3} fmV={:.2} fmD={:.2} spin={:.3} sub={:.2} alias={:.2} ultra={:.2} (meets_ref={} holdout_ok={})",
                     cfg.level_name,
                     tier,
                     summary.domains.phase_lock_db,
                     summary.domains.tone_ltas_db,
-                    summary.domains.dyn_env_db,
+                    summary.domains.tone_zmax_db,
                     summary.domains.harm_fine_db,
+                    summary.domains.skew_amp_err,
+                    summary.domains.skew_slope_err,
+                    summary.domains.dyn_env_db,
+                    summary.domains.crest_err_db,
+                    summary.domains.am_slow_db,
+                    summary.domains.am_rough_db,
+                    summary.domains.fm_vib_cents,
+                    summary.domains.fm_detune_cents,
+                    summary.domains.spin_2d_db,
+                    summary.domains.subsonic_db,
+                    summary.domains.alias_zwicker_db,
+                    summary.domains.ultrasonic_db,
                     summary.profile.meets_reference_profile,
                     holdout_pass
                 ));

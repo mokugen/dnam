@@ -51,6 +51,7 @@ pub(crate) struct OpTTopRead {
     pub du_dphi_tri: [f64; 4],
     pub dh_du_tri: [f64; 4],
     pub s_lfo: [f64; 4],
+    pub c_lfo: [f64; 4],
     pub s_lfo_raw: [f64; 4],
     pub c_lfo_raw: [f64; 4],
     pub phi_ramp: [f64; 4],
@@ -63,6 +64,7 @@ pub(crate) struct OpTEndFrameTrace {
     pub d_loop_dv: [f64; 4],
     pub d_loop_dg_eff: [f64; 4],
     pub d_loop_dsigma: [f64; 4],
+    pub eta_lpf_next: [f64; 4],
     pub v_fb: [f64; 4],
     pub v_damp: [f64; 4],
     pub y_dc: [f64; 4],
@@ -79,8 +81,10 @@ pub(crate) struct OpTQuadStepState {
     pub damp_state: [f64; 4],
     pub dc_x_prev: [f64; 4],
     pub dc_y_prev: [f64; 4],
+    pub eta_lpf_state: [f64; 4],
     pub wet_raw_prev: [f64; 2],
     pub wet_out_prev: [f64; 2],
+    pub last_wet_sums: [f64; 2],
     pub frames: Vec<OpTEndFrameTrace>,
     pub t_idx: usize,
 }
@@ -94,8 +98,10 @@ impl OpTQuadStepState {
             damp_state: [0.0; 4],
             dc_x_prev: [0.0; 4],
             dc_y_prev: [0.0; 4],
+            eta_lpf_state: [0.0; 4],
             wet_raw_prev: [0.0; 2],
             wet_out_prev: [0.0; 2],
+            last_wet_sums: [0.0; 2],
             frames: if record_trace {
                 Vec::with_capacity(n_frames)
             } else {
@@ -145,8 +151,13 @@ impl OpTQuadStepState {
         let ramp_active = p.ramp_rate_hz.abs() > 1.0e-6;
 
         for k in 0..4 {
-            let (s_lfo, s_lfo_raw, c_lfo_raw) = if p.lfo_lane_static[k] {
-                (p.s_lfo_const[k], p.s_lfo_raw_const[k], p.c_lfo_raw_const[k])
+            let (s_lfo, c_lfo, s_lfo_raw, c_lfo_raw) = if p.lfo_lane_static[k] {
+                (
+                    p.s_lfo_const[k],
+                    p.c_lfo_const[k],
+                    p.s_lfo_raw_const[k],
+                    p.c_lfo_raw_const[k],
+                )
             } else {
                 let lfo_ph = (tf + p.cb_phase_lead_frames[k]) * p.lfo_lane_hz[k] / p.sr
                     + f64::from(p.lfo_phase_off_q16[k]) / 65_536.0;
@@ -157,7 +168,8 @@ impl OpTQuadStepState {
                     0.0
                 };
                 let s_skewed = s_raw + beta * (2.0 * c_raw * s_raw);
-                (s_skewed, s_raw, c_raw)
+                let c_skewed = c_raw + beta * (2.0 * c_raw * c_raw - 1.0);
+                (s_skewed, c_skewed, s_raw, c_raw)
             };
             let (phi_ramp, h_win, dh_du, du_dphi, cg_raw, mu_win, win_w) = if p.ramp_static {
                 (
@@ -232,6 +244,7 @@ impl OpTQuadStepState {
             tr.du_dphi_tri[k] = du_dphi;
             tr.dh_du_tri[k] = dh_du;
             tr.s_lfo[k] = s_lfo;
+            tr.c_lfo[k] = c_lfo;
             tr.s_lfo_raw[k] = s_lfo_raw;
             tr.c_lfo_raw[k] = c_lfo_raw;
             tr.phi_ramp[k] = phi_ramp;
@@ -272,12 +285,26 @@ impl OpTQuadStepState {
         tr
     }
 
-    pub(crate) fn step_end_of_frame_write(
+    /// Evaluates Step 10 `Pass A` pure-wet post-convolver output (`m_tap`, quadrature AM, Givens,
+    /// `5 Hz` wet DC blocker) and updates wet DC state (`last_wet_sums` saved for trace).
+    pub(crate) fn step_wet_output(&mut self, top: &OpTTopRead) -> (f64, f64) {
+        let (wl_raw, wr_raw, yl, yr, wl_sum, wr_sum) = self.eval_wet_raw_and_dc(top);
+        self.wet_raw_prev = [wl_raw, wr_raw];
+        self.wet_out_prev = [yl, yr];
+        self.last_wet_sums = [wl_sum, wr_sum];
+        (yl, yr)
+    }
+
+    /// Evaluates Step 10 `Pass B` End-of-Frame loop feedback writeback (`M_fb(alpha, beta)`,
+    /// `eta_even` shimmer, `x_q` injection + `s_sum`, damping, loop DC, `freeze_ortho_mix`).
+    pub(crate) fn step_end_of_frame_feedback(
         &mut self,
         top: &OpTTopRead,
         x_l: f64,
         x_r: f64,
-    ) -> (f64, f64) {
+        s_sum_l: f64,
+        s_sum_r: f64,
+    ) {
         let p = &self.p;
         self.ap_buf.push(top.ap_v);
 
@@ -310,14 +337,40 @@ impl OpTQuadStepState {
             p.sin_psi * v_loop[2] + p.cos_psi * v_loop[3],
         ];
         let half_sum = 0.5 * (r_giv[0] + r_giv[1] + r_giv[2] + r_giv[3]);
+        let m_fb_out: [f64; 4] = if p.m_fb_alpha >= 1.0 {
+            core::array::from_fn(|k| r_giv[k] - half_sum)
+        } else {
+            let rot = [
+                p.m_fb_cos_beta * r_giv[0] - p.m_fb_sin_beta * r_giv[1],
+                p.m_fb_sin_beta * r_giv[0] + p.m_fb_cos_beta * r_giv[1],
+                p.m_fb_cos_beta * r_giv[2] - p.m_fb_sin_beta * r_giv[3],
+                p.m_fb_sin_beta * r_giv[2] + p.m_fb_cos_beta * r_giv[3],
+            ];
+            let om_a = 1.0 - p.m_fb_alpha;
+            core::array::from_fn(|k| p.m_fb_alpha * (r_giv[k] - half_sum) + om_a * rot[k])
+        };
+
+        let mut eta_lpf_next = [0.0_f64; 4];
+        let mut fb_core = m_fb_out;
+        let one_m_eta = 1.0 - p.eta_lpf_pole;
+        for k in 0..4 {
+            let abs_v = v_loop[k].abs();
+            let lpf_n = one_m_eta * abs_v + p.eta_lpf_pole * self.eta_lpf_state[k];
+            self.eta_lpf_state[k] = lpf_n;
+            eta_lpf_next[k] = lpf_n;
+            fb_core[k] += p.eta_even * (abs_v - lpf_n);
+        }
+
         let xq = [x_l, x_r, x_l, x_r];
+        let sq = [s_sum_l, s_sum_r, s_sum_l, s_sum_r];
         let one_m_dp = 1.0 - p.damp_eff;
         let mut v_fb = [0.0_f64; 4];
         let mut v_damp = [0.0_f64; 4];
         let mut y_dc = [0.0_f64; 4];
+        let half_r_win = 0.5 * (top.r_win[0] + top.r_win[1] + top.r_win[2] + top.r_win[3]);
         let mut wr_t = [0.0_f64; 4];
         for k in 0..4 {
-            let fb = (r_giv[k] - half_sum) + p.input_gains[k] * xq[k];
+            let fb = fb_core[k] + p.input_gains[k] * xq[k] + sq[k];
             let dp_prev = self.damp_state[k];
             let vd = one_m_dp * fb + p.damp_eff * dp_prev;
             let ydc = p.alpha_loop_dc * (vd - self.dc_x_prev[k]) + p.r_dc_eff * self.dc_y_prev[k];
@@ -327,13 +380,10 @@ impl OpTQuadStepState {
             v_fb[k] = fb;
             v_damp[k] = vd;
             y_dc[k] = ydc;
-            wr_t[k] = p.taper * ydc + p.mu_freeze * top.r_win[k];
+            let r_hold = top.r_win[k] - p.freeze_ortho_mix * half_r_win;
+            wr_t[k] = p.taper * ydc + p.mu_freeze * r_hold;
         }
         self.w_ring.push(wr_t);
-
-        let (wl_raw, wr_raw, yl, yr, wl_sum, wr_sum) = self.eval_wet_raw_and_dc(top);
-        self.wet_raw_prev = [wl_raw, wr_raw];
-        self.wet_out_prev = [yl, yr];
 
         if !self.frames.capacity().eq(&0) {
             self.frames.push(OpTEndFrameTrace {
@@ -342,14 +392,25 @@ impl OpTQuadStepState {
                 d_loop_dv,
                 d_loop_dg_eff,
                 d_loop_dsigma,
+                eta_lpf_next,
                 v_fb,
                 v_damp,
                 y_dc,
-                wl_sum,
-                wr_sum,
+                wl_sum: self.last_wet_sums[0],
+                wr_sum: self.last_wet_sums[1],
             });
         }
         self.t_idx += 1;
+    }
+
+    pub(crate) fn step_end_of_frame_write(
+        &mut self,
+        top: &OpTTopRead,
+        x_l: f64,
+        x_r: f64,
+    ) -> (f64, f64) {
+        let (yl, yr) = self.step_wet_output(top);
+        self.step_end_of_frame_feedback(top, x_l, x_r, 0.0, 0.0);
         (yl, yr)
     }
 
@@ -358,8 +419,10 @@ impl OpTQuadStepState {
         let p = &self.p;
         let (mut wl_sum, mut wr_sum) = (0.0_f64, 0.0_f64);
         for k in 0..4 {
-            wl_sum += p.wet_tap_l[k] * top.v_read[k];
-            wr_sum += p.wet_tap_r[k] * top.v_read[k];
+            let am_l = 1.0 + p.am_depth * top.c_lfo[k];
+            let am_r = 1.0 + p.am_depth * top.s_lfo[k];
+            wl_sum += (p.m_tap[k] * p.wet_tap_l[k] * am_l) * top.v_read[k];
+            wr_sum += (p.m_tap[k] * p.wet_tap_r[k] * am_r) * top.v_read[k];
         }
         let wl_raw = p.cos_psi * wl_sum - p.sin_psi * wr_sum;
         let wr_raw = p.sin_psi * wl_sum + p.cos_psi * wr_sum;
@@ -588,6 +651,105 @@ mod tests {
                 "bound R mismatch at {t}: vm={} p2={}",
                 vm_br[lat_bound + t],
                 p2_bound.pred_r()[t]
+            );
+        }
+    }
+
+    #[test]
+    fn test_op_t_v4_remaining_fields_and_bank_coupling_match_sona_vm_across_sample_rates() {
+        let n = 512_usize;
+        let in_l: Vec<f64> = (0..n).map(|t| 0.35 * ((t as f64) * 0.11).sin()).collect();
+        let in_r: Vec<f64> = (0..n).map(|t| -0.30 * ((t as f64) * 0.17).cos()).collect();
+        let in_l32: Vec<f32> = in_l.iter().map(|&v| v as f32).collect();
+        let in_r32: Vec<f32> = in_r.iter().map(|&v| v as f32).collect();
+        let runner = TrainRunner::cpu();
+
+        for &sr in &[44_100.0_f64, 48_000.0_f64, 96_000.0_f64, 192_000.0_f64] {
+            let mut model = SonaModelF64::new(sr);
+            model.sample_rate_hz = sr;
+            model.oversample_upper_tiers_2x = true;
+            model.direct_s2_u_gain = [1.0, 1.0];
+            model.tank_dry_mix = 0.25;
+
+            let mut a0_cb = Arena0ControlBusWire::new_zeroed();
+            let hz_to_dphi = |hz: f64| -> f64 { hz * core::f64::consts::TAU * 16.0 / 48_000.0 };
+            a0_cb.lfo_dphi_train = [
+                F32::new(hz_to_dphi(2.4) as f32),
+                F32::new(hz_to_dphi(4.8) as f32),
+            ];
+            a0_cb.lfo_skew_fp16 = [U16::new(f32_to_fp16(0.35)), U16::new(f32_to_fp16(-0.40))];
+            a0_cb.tank_dry_mix_fp16 = U16::new(f32_to_fp16(0.25));
+            model.control_bus = Some(Cp1WireBundle {
+                arena0_cb: a0_cb,
+                arena3_cb: Arena3ControlBusWire::new_zeroed(),
+                tsyn: Vec::new(),
+                cp1_overflow: Vec::new(),
+                contributor_count: 0,
+                distinct_controls: 0,
+            });
+
+            let delays = [
+                [46.0, 52.0, 59.0, 67.0],
+                [53.0, 61.0, 71.0, 79.0],
+                [64.0, 73.0, 83.0, 89.0],
+                [77.0, 85.0, 97.0, 107.0],
+            ];
+            for q in 0..4 {
+                let tq = &mut model.transport_quads[q];
+                tq.delay_samples = delays[q];
+                tq.g_loop = if q % 2 == 0 { 0.65 } else { -0.58 };
+                tq.r_dc = 0.985;
+                tq.damp_pole = 0.28;
+                tq.lfo_rate_hz = 3.2;
+                tq.lfo_depths = if q == 0 {
+                    [0.0; 4]
+                } else {
+                    [0.8, 0.6, 0.9, 0.5]
+                };
+                tq.lfo_lane_src_packed = 0x1212;
+                tq.input_gains = [0.45, -0.35, 0.30, -0.25];
+                tq.wet_tap_l = [0.55, 0.18, -0.32, 0.12];
+                tq.wet_tap_r = [0.15, -0.50, 0.22, 0.36];
+                tq.fb_psi = 0.28;
+                tq.scat_psi = 0.31;
+                tq.freeze_mix = 0.30;
+                tq.m_tap = [0.85, 0.60, 0.92, 0.45];
+                tq.m_series = [0.45, -0.30, 0.25, 0.20, -0.35, 0.40];
+                tq.m_fb_alpha = 0.55;
+                tq.m_fb_beta = -1.75;
+                tq.am_depth = -0.65;
+                tq.eta_even = -0.35;
+                tq.alpha_sum_fb = if q % 2 == 0 { -0.25 } else { 0.22 };
+                tq.freeze_ortho_mix = 0.75;
+                tq.ext_f32 = true;
+            }
+            snap_model_fp16(&mut model);
+
+            let bin = encode_model_to_dnam_bin(&model, Pass5EmitConfig::default()).unwrap();
+            let view = DnamBinView::parse(&bin).unwrap();
+            let mut vm =
+                SonaVm::<DefaultMathBackend>::from_view_owned(&view, Tier::Ultra, sr as f32, false)
+                    .unwrap();
+            let lat = vm.get_latency_samples();
+            let mut in_pl = in_l32.clone();
+            in_pl.resize(n + lat, 0.0);
+            let mut in_pr = in_r32.clone();
+            in_pr.resize(n + lat, 0.0);
+            let mut vm_l = vec![0.0_f32; n + lat];
+            let mut vm_r = vec![0.0_f32; n + lat];
+            vm.process_block(&in_pl, &in_pr, &mut vm_l, &mut vm_r)
+                .unwrap();
+
+            let p2 = eval_model_pass2_audio(&runner, &model, &in_l, &in_r, 10).unwrap();
+            let mut max_err = 0.0_f64;
+            for t in 16..n {
+                max_err = max_err
+                    .max((f64::from(vm_l[lat + t]) - p2.pred_l()[t]).abs())
+                    .max((f64::from(vm_r[lat + t]) - p2.pred_r()[t]).abs());
+            }
+            assert!(
+                max_err < 1.0e-4,
+                "Op-T v4 parity mismatch at sr={sr}: max_err={max_err}"
             );
         }
     }

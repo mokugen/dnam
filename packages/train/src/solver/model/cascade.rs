@@ -4,13 +4,16 @@
 
 use dnam_kernels::{
     HB15_DN_ODD_TAPS_OUTER, HB15_HIST_LEN, HB15_ODD_DELAY_LEN, HB15_ODD_TAPS_OUTER, SOFT_RECT_EPS,
-    SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL, SONA_V4_INTERBLOCK_TILES, SONA_V4_TILE_COUNTS,
-    TINY_CROSSING_EPS,
+    SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL, SONA_V4_FRONT_SVF_QUADS, SONA_V4_FRONT_SVF_SLOTS,
+    SONA_V4_INTERBLOCK_TILES, SONA_V4_TILE_COUNTS, TINY_CROSSING_EPS,
 };
 
 use crate::error::TrainError;
-use crate::gpu::abi::{CORE_INPUT_VEC4_STRIDE, QUAD_PARAMS_VEC4_STRIDE, TILE_DESC_VEC4_STRIDE};
-use crate::runner::types::{WaveCoreCascadeInput, pack_tile_descriptor};
+use crate::gpu::abi::{
+    BLOCK_IDX_DIRECT_LINEAR, CORE_INPUT_VEC4_STRIDE, FEATURE_VEC4_STRIDE, FusedScanUniforms,
+    QUAD_PARAMS_VEC4_STRIDE, TILE_DESC_VEC4_STRIDE, TILE_FRAMES,
+};
+use crate::runner::types::{FusedCoreScanInput, WaveCoreCascadeInput, pack_tile_descriptor};
 use crate::runner::{TrainRunner, pack_core_quad_params};
 
 use super::SonaModelF64;
@@ -21,6 +24,38 @@ pub(crate) struct CausalCascadeOutput {
     pub core_inputs: Vec<[f32; 4]>,
     pub tile_checkpoints: Vec<[f32; 4]>,
     pub feature_outputs: Vec<[f32; 4]>,
+    pub front_svf_inputs: Vec<[f32; 4]>,
+    pub front_svf_checkpoints: Vec<[f32; 4]>,
+    pub front_svf_outputs: Vec<[f32; 4]>,
+}
+
+/// Returns active `FrontSvfPreBank` count (`1 / 2 / 2 / 3`) for `q_count` `CoreQuad`s.
+#[inline]
+#[must_use]
+pub(crate) const fn front_svf_count_for_quads(q_count: usize) -> usize {
+    match q_count {
+        0..=4 => SONA_V4_FRONT_SVF_QUADS[0],
+        5..=6 => SONA_V4_FRONT_SVF_QUADS[1],
+        7..=8 => SONA_V4_FRONT_SVF_QUADS[2],
+        _ => SONA_V4_FRONT_SVF_QUADS[3],
+    }
+}
+
+/// Packs `num_front` (`1..=3`) [`super::FrontSvfF64`] pre-banks into `num_front * 28` `Vec4` params.
+#[must_use]
+pub(crate) fn pack_front_svf_params(
+    model: &SonaModelF64,
+    num_front: usize,
+    rho_core: f64,
+) -> Vec<[f32; 4]> {
+    let nf = num_front.min(3);
+    let mut out = Vec::with_capacity(nf * QUAD_PARAMS_VEC4_STRIDE);
+    for fs in &model.front_svf[..nf] {
+        out.extend_from_slice(&pack_core_quad_params(
+            &fs.to_direct_linear_kernel_params(rho_core),
+        ));
+    }
+    out
 }
 
 #[inline]
@@ -268,6 +303,9 @@ pub(crate) fn run_causal_core_cascade_with_crossbar(
             core_inputs: Vec::new(),
             tile_checkpoints: Vec::new(),
             feature_outputs: Vec::new(),
+            front_svf_inputs: Vec::new(),
+            front_svf_checkpoints: Vec::new(),
+            front_svf_outputs: Vec::new(),
         });
     }
     let q_count = active_quads.clamp(1, super::NUM_CORE_QUADS_ULTRA);
@@ -309,6 +347,41 @@ pub(crate) fn run_causal_core_cascade_with_crossbar(
         }
     }
 
+    let num_front = front_svf_count_for_quads(q_count).min(3);
+    let mut front_svf_inputs = vec![[0.0_f32; 4]; num_front * n * CORE_INPUT_VEC4_STRIDE];
+    for (fi, &cq) in SONA_V4_FRONT_SVF_SLOTS[..num_front].iter().enumerate() {
+        let src_base = cq * n * CORE_INPUT_VEC4_STRIDE;
+        let dst_base = fi * n * CORE_INPUT_VEC4_STRIDE;
+        let span = n * CORE_INPUT_VEC4_STRIDE;
+        front_svf_inputs[dst_base..dst_base + span]
+            .copy_from_slice(&base_core_inputs[src_base..src_base + span]);
+    }
+    let front_params = pack_front_svf_params(model, num_front, rho_core);
+    let num_tiles = n.div_ceil(TILE_FRAMES);
+    let front_scan = runner.fused_core_scan_256(&FusedCoreScanInput {
+        uniforms: FusedScanUniforms {
+            num_frames: n as u32,
+            num_tiles: num_tiles as u32,
+            num_quads: num_front as u32,
+            num_stems: 1,
+            tile_start: 0,
+            soft_rect_eps: SOFT_RECT_EPS,
+            tiny_crossing_eps: TINY_CROSSING_EPS,
+            block_idx: BLOCK_IDX_DIRECT_LINEAR,
+        },
+        core_inputs: &front_svf_inputs,
+        quad_params: &front_params,
+        initial_checkpoints: None,
+    })?;
+    for (fi, &cq) in SONA_V4_FRONT_SVF_SLOTS[..num_front].iter().enumerate() {
+        for t in 0..n {
+            let f_base = (fi * n + t) * FEATURE_VEC4_STRIDE;
+            let in_base = (cq * n + t) * CORE_INPUT_VEC4_STRIDE;
+            base_core_inputs[in_base] = front_scan.feature_outputs[f_base + 2];
+            base_core_inputs[in_base + 1] = front_scan.feature_outputs[f_base + 3];
+        }
+    }
+
     let (quad_params, tile_descriptors) =
         pack_wave_quads_and_tiles(model, q_count, active_tiles, rho_core);
     let wave = runner.run_wave_core_cascade(&WaveCoreCascadeInput {
@@ -329,6 +402,21 @@ pub(crate) fn run_causal_core_cascade_with_crossbar(
         core_inputs: wave.core_inputs,
         tile_checkpoints: wave.tile_checkpoints,
         feature_outputs: wave.feature_outputs,
+        front_svf_inputs: if write_checkpoints {
+            front_svf_inputs
+        } else {
+            Vec::new()
+        },
+        front_svf_checkpoints: if write_checkpoints {
+            front_scan.tile_checkpoints
+        } else {
+            Vec::new()
+        },
+        front_svf_outputs: if write_checkpoints {
+            front_scan.feature_outputs
+        } else {
+            Vec::new()
+        },
     })
 }
 

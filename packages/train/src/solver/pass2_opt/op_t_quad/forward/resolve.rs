@@ -4,7 +4,7 @@
 
 use core::f64::consts::{PI, TAU};
 
-use dnam_kernels::{TANK_MAX_G_LIN_F32, TANK_MAX_SIGMA_SAT_F32};
+use dnam_kernels::{ETA_SHIMMER_LPF_POLE_48K, TANK_MAX_G_LIN_F32, TANK_MAX_SIGMA_SAT_F32};
 use dnam_vm::math::{DC_BLOCKER_5HZ_48K_F32, TANK_DC_BLOCKER_48K_F32};
 
 use crate::control::stability::{MIN_DELAY_CROSSBAR_SAMP, MIN_DELAY_CROSSBAR_V4_SAMP};
@@ -89,6 +89,7 @@ pub(crate) struct OpTResolvedParams {
     pub window_depth_open: bool,
     pub lfo_lane_static: [bool; 4],
     pub s_lfo_const: [f64; 4],
+    pub c_lfo_const: [f64; 4],
     pub s_lfo_raw_const: [f64; 4],
     pub c_lfo_raw_const: [f64; 4],
     pub ramp_static: bool,
@@ -105,6 +106,24 @@ pub(crate) struct OpTResolvedParams {
     pub wet_tap_l_open: [bool; 4],
     pub wet_tap_r: [f64; 4],
     pub wet_tap_r_open: [bool; 4],
+    pub m_tap: [f64; 4],
+    pub m_tap_open: [bool; 4],
+    pub m_series: [f64; 6],
+    pub m_series_open: [bool; 6],
+    pub m_fb_alpha: f64,
+    pub m_fb_alpha_open: bool,
+    pub m_fb_cos_beta: f64,
+    pub m_fb_sin_beta: f64,
+    pub m_fb_beta_open: bool,
+    pub am_depth: f64,
+    pub am_depth_open: bool,
+    pub eta_even: f64,
+    pub eta_even_open: bool,
+    pub eta_lpf_pole: f64,
+    pub alpha_sum_fb: f64,
+    pub alpha_sum_fb_open: bool,
+    pub freeze_ortho_mix: f64,
+    pub freeze_ortho_mix_open: bool,
     pub ap_delays: [usize; 4],
     pub ap_g_eff: [f64; 4],
     pub ap_g_open: [bool; 4],
@@ -501,6 +520,7 @@ impl OpTResolvedParams {
         let mut s_lfo_raw_const = [0.0_f64; 4];
         let mut c_lfo_raw_const = [1.0_f64; 4];
         let mut s_lfo_const = [0.0_f64; 4];
+        let mut c_lfo_const = [1.0_f64; 4];
         let mut phi_ramp_const = [0.0_f64; 4];
         let mut du_dphi_const = [2.0_f64; 4];
         let mut h_win_const = [0.0_f64; 4];
@@ -519,6 +539,7 @@ impl OpTResolvedParams {
                 0.0
             };
             s_lfo_const[k] = sr_0 + beta * (2.0 * cr_0 * sr_0);
+            c_lfo_const[k] = cr_0 + beta * (2.0 * cr_0 * cr_0 - 1.0);
             let phi_r = (f64::from(tq.ramp_phase_off_q16[k]) / 65_536.0).rem_euclid(1.0);
             let (u_tri, du_dp) = if phi_r <= 0.5 {
                 (2.0 * phi_r, 2.0)
@@ -557,13 +578,77 @@ impl OpTResolvedParams {
             }
         });
         let wet_tap_r_open = tq.wet_tap_r.map(|v| v.is_finite() && v.abs() < 2.0);
+        let m_tap = tq.m_tap.map(|v| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
+        });
+        let m_tap_open = tq.m_tap.map(|v| v.is_finite() && v > 0.0 && v <= 1.0);
+        let m_series = tq.m_series.map(|v| {
+            if v.is_finite() {
+                v.clamp(-2.0, 2.0)
+            } else {
+                0.0
+            }
+        });
+        let m_series_open = tq.m_series.map(|v| v.is_finite() && v.abs() < 2.0);
+        let m_fb_alpha = if tq.m_fb_alpha.is_finite() {
+            tq.m_fb_alpha.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let m_fb_alpha_open =
+            tq.m_fb_alpha.is_finite() && tq.m_fb_alpha > 0.0 && tq.m_fb_alpha <= 1.0;
+        let m_fb_beta = if tq.m_fb_beta.is_finite() {
+            tq.m_fb_beta.clamp(-PI, PI)
+        } else {
+            0.0
+        };
+        let (m_fb_sin_beta, m_fb_cos_beta) = m_fb_beta.sin_cos();
+        let m_fb_beta_open = tq.m_fb_beta.is_finite() && tq.m_fb_beta.abs() < PI;
+        let am_depth = if tq.am_depth.is_finite() {
+            tq.am_depth.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let am_depth_open = tq.am_depth.is_finite() && tq.am_depth.abs() < 1.0;
+        let eta_even = if tq.eta_even.is_finite() {
+            tq.eta_even.clamp(-0.5, 0.5)
+        } else {
+            0.0
+        };
+        let eta_even_open = tq.eta_even.is_finite() && tq.eta_even.abs() < 0.5;
+        let eta_base = f64::from(ETA_SHIMMER_LPF_POLE_48K);
+        let eta_lpf_pole = if exact_48k {
+            eta_base.clamp(LOOP_DC_ZOH_MIN, LOOP_DC_ZOH_MAX)
+        } else {
+            eta_base
+                .powf(rho_vm)
+                .clamp(LOOP_DC_ZOH_MIN, LOOP_DC_ZOH_MAX)
+        };
+        let alpha_sum_fb = if tq.alpha_sum_fb.is_finite() {
+            tq.alpha_sum_fb.clamp(-0.5, 0.5)
+        } else {
+            0.0
+        };
+        let alpha_sum_fb_open = tq.alpha_sum_fb.is_finite() && tq.alpha_sum_fb.abs() < 0.5;
+        let freeze_ortho_mix = if tq.freeze_ortho_mix.is_finite() {
+            tq.freeze_ortho_mix.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let freeze_ortho_mix_open = tq.freeze_ortho_mix.is_finite()
+            && tq.freeze_ortho_mix >= 0.0
+            && tq.freeze_ortho_mix < 1.0;
 
         let has_cb = cb_tap_mask != 0 && d_os_tap.iter().any(|&d| d > 0.0);
-        let has_wet = wet_tap_l
-            .iter()
-            .chain(&wet_tap_r)
-            .any(|&v| v.abs() > 1.0e-12);
-        let has_fb_or_wet = has_wet || g_loop_eff.abs() > 1.0e-12 || mu_freeze > 0.0;
+        let has_wet = (0..4).any(|k| {
+            m_tap[k] != 0.0 && (wet_tap_l[k].abs() > 1.0e-12 || wet_tap_r[k].abs() > 1.0e-12)
+        });
+        let has_fb_or_wet =
+            has_wet || g_loop_eff.abs() > 1.0e-12 || mu_freeze > 0.0 || alpha_sum_fb != 0.0;
         let need_dual = has_cb && has_fb_or_wet;
         let sub_d_os_in_v_read = has_cb && !need_dual;
         let has_any_ap = ap_delays.iter().any(|&d| d > 0);
@@ -613,8 +698,8 @@ impl OpTResolvedParams {
         let zero_half_alpha = half_alpha == 0.0;
         let any_in_l = input_gains[0] != 0.0 || input_gains[2] != 0.0;
         let any_in_r = input_gains[1] != 0.0 || input_gains[3] != 0.0;
-        let any_wet_l = wet_tap_l.iter().any(|&v| v != 0.0);
-        let any_wet_r = wet_tap_r.iter().any(|&v| v != 0.0);
+        let any_wet_l = (0..4).any(|k| m_tap[k] != 0.0 && wet_tap_l[k] != 0.0);
+        let any_wet_r = (0..4).any(|k| m_tap[k] != 0.0 && wet_tap_r[k] != 0.0);
 
         Self {
             sr,
@@ -674,6 +759,7 @@ impl OpTResolvedParams {
             window_depth_open,
             lfo_lane_static,
             s_lfo_const,
+            c_lfo_const,
             s_lfo_raw_const,
             c_lfo_raw_const,
             ramp_static,
@@ -690,6 +776,24 @@ impl OpTResolvedParams {
             wet_tap_l_open,
             wet_tap_r,
             wet_tap_r_open,
+            m_tap,
+            m_tap_open,
+            m_series,
+            m_series_open,
+            m_fb_alpha,
+            m_fb_alpha_open,
+            m_fb_cos_beta,
+            m_fb_sin_beta,
+            m_fb_beta_open,
+            am_depth,
+            am_depth_open,
+            eta_even,
+            eta_even_open,
+            eta_lpf_pole,
+            alpha_sum_fb,
+            alpha_sum_fb_open,
+            freeze_ortho_mix,
+            freeze_ortho_mix_open,
             ap_delays,
             ap_g_eff,
             ap_g_open,

@@ -11,12 +11,12 @@ use dnam_kernels::{
 use crate::gpu::abi::{FEATURE_VEC4_STRIDE, TILE_WEIGHT_GRAD_FLOATS, quad_param_slots};
 
 use super::super::super::model::cascade::sanitize_unit_f64;
-use super::super::super::model::{CoreQuadF64, SonaModelF64};
+use super::super::super::model::{CoreQuadF64, FrontSvfF64, SonaModelF64};
 use super::super::crossbar::CrossbarGrads;
 use super::super::op_n_pre::OpNPreGrads;
 use super::super::op_t_quad::OpTQuadAdjointGrads;
 use super::super::sensory::SensoryQuadGrads;
-use super::super::zoh_jacobian::apply_core_quad_zoh_jacobian;
+use super::super::zoh_jacobian::{apply_core_quad_zoh_jacobian, apply_front_svf_zoh_jacobian};
 
 /// Pre-sanitized incoming `InterBlockTile` `(src_q -> dst_q)` weight bundle.
 #[derive(Clone, Debug)]
@@ -93,10 +93,21 @@ pub(crate) struct Pass2TileGrads {
     pub w_lru_4x4: [[f64; 4]; 4],
 }
 
+/// Per-quad gradients for one [`FrontSvfF64`] `Block-0 Matched Front SVF Pre-Bank`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Pass2FrontSvfGrads {
+    pub front_svf_g: [f64; 4],
+    pub front_svf_k: [f64; 4],
+    pub front_c_lp: [f64; 4],
+    pub front_c_bp: [f64; 4],
+    pub front_c_u: [f64; 4],
+}
+
 /// Complete full-subspace Pass-2 continuous + readout gradients matching [`SonaModelF64`].
 #[derive(Clone, Debug, Default)]
 pub struct Pass2FullGrads {
     pub(crate) core_quads: Vec<Pass2CoreQuadGrads>,
+    pub(crate) front_svf: [Pass2FrontSvfGrads; 3],
     pub(crate) tiles: Vec<Pass2TileGrads>,
     pub(crate) sensory: SensoryQuadGrads,
     pub(crate) crossbar: CrossbarGrads,
@@ -125,6 +136,7 @@ impl Pass2FullGrads {
     pub(crate) fn with_dims(q_count: usize, k_count: usize) -> Self {
         Self {
             core_quads: vec![Pass2CoreQuadGrads::default(); q_count],
+            front_svf: [Pass2FrontSvfGrads::default(); 3],
             tiles: vec![Pass2TileGrads::default(); active_tiles_for_quads(q_count)],
             sensory: SensoryQuadGrads::default(),
             crossbar: CrossbarGrads::default(),
@@ -247,6 +259,47 @@ pub(crate) fn add_v4_tile_param_grads_to_quad(
             dst.out_gain[c] += slot_val(quad_param_slots::OUT_GAIN, c);
         }
     }
+}
+
+/// Accumulates `FrontSvfF64` parameter gradients from one `BLOCK_IDX_DIRECT_LINEAR` tile
+/// (`SVF_G`, `SVF_K`, `TONE_C_LP`, `TONE_C_BP`, `TONE_C_U`) with open-interior clamp masks.
+pub(crate) fn add_v4_front_svf_param_grads(
+    front: &FrontSvfF64,
+    tile_grads: &[[f32; 4]],
+    pg_base: usize,
+    dst: &mut Pass2FrontSvfGrads,
+) {
+    let slot_val = |slot: usize, c: usize| -> f64 { f64::from(tile_grads[pg_base + slot][c]) };
+    let open_abs = |v: f64, limit: f64| -> bool { v.is_finite() && v.abs() < limit };
+    let open_range = |v: f64, lo: f64, hi: f64| -> bool { v.is_finite() && v >= lo && v < hi };
+
+    for c in 0..4 {
+        if open_range(front.front_svf_g[c], f64::from(MIN_TPT_G), 64.0) {
+            dst.front_svf_g[c] += slot_val(quad_param_slots::SVF_G, c);
+        }
+        if open_range(front.front_svf_k[c], 0.0, 8.0) {
+            dst.front_svf_k[c] += slot_val(quad_param_slots::SVF_K, c);
+        }
+        if open_abs(front.front_c_lp[c], 16.0) {
+            dst.front_c_lp[c] += slot_val(quad_param_slots::TONE_C_LP, c);
+        }
+        if open_abs(front.front_c_bp[c], 16.0) {
+            dst.front_c_bp[c] += slot_val(quad_param_slots::TONE_C_BP, c);
+        }
+        if open_abs(front.front_c_u[c], 16.0) {
+            dst.front_c_u[c] += slot_val(quad_param_slots::TONE_C_U, c);
+        }
+    }
+}
+
+/// Applies ZOH chain-rule rescaling (`rho_core`) to `front_svf_g` of `dst` matching
+/// `FrontSvfF64::to_direct_linear_kernel_params`.
+pub(crate) fn finalize_front_svf_zoh(
+    front: &FrontSvfF64,
+    rho_core: f64,
+    dst: &mut Pass2FrontSvfGrads,
+) {
+    apply_front_svf_zoh_jacobian(front, rho_core, &mut dst.front_svf_g);
 }
 
 /// Applies ZOH chain-rule rescaling (`rho_core`) to `(svf_g, lru_alpha_rel, lru_alpha_atk,

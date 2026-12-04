@@ -1,12 +1,16 @@
 //! Full-capture `Welch-33` SQP-KKT spectral tilt refinement for Pass-3 `VarPro`
 //! (`ref[train.pipeline.nested-varpro-schur]`).
 
+use core::cell::RefCell;
+
 use super::ridge_solve::{
     MAX_CANDIDATE_ABS_BEFORE_SNAP, MAX_READOUT_L1_NORM, MIN_RIDGE_ABS_FLOOR, compute_channel_mse,
     within_6db_and_bounds,
 };
 use crate::linalg::spectral_kkt::{AffineBoxKktProblem, LtasKktConfig, solve_ltas_affine_box_kkt};
 use crate::losses::Welch33TargetCache;
+use crate::perceptual::erblet::N_ERB_BANDS;
+use crate::perceptual::uatt::UattCertTargetCache;
 use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
 const MAX_SQP_ITERS: usize = 3;
@@ -35,6 +39,7 @@ pub(super) struct WelchSqpParams<'a> {
     pub tgts_post: &'a [f32],
     pub raw_target_post: &'a [f32],
     pub welch: &'a Welch33TargetCache,
+    pub erb_cache: Option<&'a RefCell<UattCertTargetCache>>,
     pub sr_hz: f64,
     pub ro_pole_48k: f64,
     pub budget_db: f64,
@@ -59,22 +64,13 @@ fn band_tilt_db(welch: &Welch33TargetCache, band_p: &[f64; 33], b: usize) -> f64
 
 type WelchWindowSpec = (Vec<f64>, Vec<f64>);
 
-/// Evaluates canonical full-capture `Welch-33` worst active band tilt (in dB) for
-/// `total_pred = (raw_target_post - tgts_post) + F * weights`, optionally retaining Welch FFT
-/// window spectra for exact band RMS adjoint computation.
-pub(super) fn eval_total_pred_welch33_tilt_db(
-    welch: &Welch33TargetCache,
+pub(in crate::solver::pass3_varpro) fn reconstruct_total_pred(
     raw_target_post: &[f32],
     tgts_post: &[f32],
     feats_post: &[f32],
     weights: &[f64],
-    retain_spectra: bool,
-) -> (f64, [f64; 33], Vec<WelchWindowSpec>) {
-    let dim = weights.len();
-    let m = tgts_post.len().min(raw_target_post.len());
-    if m == 0 || dim == 0 || welch.len != m || feats_post.len() < dim.saturating_mul(m) {
-        return (0.0, [0.0; 33], Vec::new());
-    }
+    m: usize,
+) -> Vec<f64> {
     let mut pred: Vec<f64> = raw_target_post[..m]
         .iter()
         .zip(&tgts_post[..m])
@@ -89,6 +85,45 @@ pub(super) fn eval_total_pred_welch33_tilt_db(
             *dst += wc * f64::from(fv);
         }
     }
+    pred
+}
+
+/// Evaluates canonical `36-ERB` LTAS tone tilt (in dB) for
+/// `total_pred = (raw_target_post - tgts_post) + F * weights`.
+pub(in crate::solver::pass3_varpro) fn eval_total_pred_erb36_tilt_db(
+    erb: &mut UattCertTargetCache,
+    raw_target_post: &[f32],
+    tgts_post: &[f32],
+    feats_post: &[f32],
+    weights: &[f64],
+) -> (f64, [f64; N_ERB_BANDS], [f64; N_ERB_BANDS]) {
+    let dim = weights.len();
+    let m = tgts_post.len().min(raw_target_post.len());
+    if m == 0 || dim == 0 || erb.sig_len() != m || feats_post.len() < dim.saturating_mul(m) {
+        return (0.0, [0.0; N_ERB_BANDS], [0.0; N_ERB_BANDS]);
+    }
+    let pred = reconstruct_total_pred(raw_target_post, tgts_post, feats_post, weights, m);
+    erb.eval_erb36_tone_ltas_and_powers(&pred, &pred)
+        .unwrap_or((0.0, [0.0; N_ERB_BANDS], [0.0; N_ERB_BANDS]))
+}
+
+/// Evaluates canonical full-capture `Welch-33` worst active band tilt (in dB) for
+/// `total_pred = (raw_target_post - tgts_post) + F * weights`, optionally retaining Welch FFT
+/// window spectra for exact band RMS adjoint computation.
+pub(in crate::solver::pass3_varpro) fn eval_total_pred_welch33_tilt_db(
+    welch: &Welch33TargetCache,
+    raw_target_post: &[f32],
+    tgts_post: &[f32],
+    feats_post: &[f32],
+    weights: &[f64],
+    retain_spectra: bool,
+) -> (f64, [f64; 33], Vec<WelchWindowSpec>) {
+    let dim = weights.len();
+    let m = tgts_post.len().min(raw_target_post.len());
+    if m == 0 || dim == 0 || welch.len != m || feats_post.len() < dim.saturating_mul(m) {
+        return (0.0, [0.0; 33], Vec::new());
+    }
+    let pred = reconstruct_total_pred(raw_target_post, tgts_post, feats_post, weights, m);
     let (band_p, win_specs) = welch.eval_pred_band_powers_and_spectra(&pred, retain_spectra);
     let mut max_tilt = 0.0_f64;
     for b in 0..33 {
@@ -109,7 +144,9 @@ fn build_welch_sqp_box_system(
     cur_w: &[f64],
     aim_db: f64,
     tracked: &mut [bool; 33],
+    tracked_erb: &mut [bool; N_ERB_BANDS],
     grad_y: &mut [f64],
+    grad_y_r: &mut [f64],
 ) -> Option<WelchSqpLinearBox> {
     let dim = cur_w.len();
     let m = p.tgts_post.len();
@@ -133,11 +170,33 @@ fn build_welch_sqp_box_system(
             active_idx.push(b);
         }
     }
-    if active_idx.is_empty() {
+    let erb_state = p.erb_cache.and_then(|cell| {
+        let mut erb = cell.borrow_mut();
+        if erb.sig_len() != m {
+            return None;
+        }
+        let (_, pm, tone_b) = eval_total_pred_erb36_tilt_db(
+            &mut erb,
+            p.raw_target_post,
+            p.tgts_post,
+            p.feats_post,
+            cur_w,
+        );
+        let mut erb_idx = Vec::new();
+        for (b, &tb) in tone_b.iter().enumerate() {
+            if erb.band_excited(b) && (tracked_erb[b] || tb > TRACK_FRAC_OF_AIM * aim_db) {
+                tracked_erb[b] = true;
+                erb_idx.push(b);
+            }
+        }
+        (!erb_idx.is_empty()).then_some((pm, erb_idx))
+    });
+    let n_erb = erb_state.as_ref().map_or(0, |(_, idx)| idx.len());
+    if active_idx.is_empty() && n_erb == 0 {
         return None;
     }
 
-    let n_bands = active_idx.len();
+    let n_bands = active_idx.len() + n_erb;
     let mut band_rows = Vec::with_capacity(n_bands * dim);
     let mut band_const = Vec::with_capacity(n_bands);
     let mut band_lo = Vec::with_capacity(n_bands);
@@ -172,6 +231,36 @@ fn build_welch_sqp_box_system(
         let eff_db = (aim_db / p.welch.band_snr_w[b].max(1.0e-6)).max(1.0e-4);
         band_lo.push(10.0_f64.powf(-eff_db / 20.0));
         band_hi.push(10.0_f64.powf(eff_db / 20.0));
+    }
+    if let (Some(erb_cell), Some((pm, erb_idx))) = (p.erb_cache, erb_state) {
+        let mut erb = erb_cell.borrow_mut();
+        for b in erb_idx {
+            let tgt_r = erb.band_target_rms(b).max(1.0e-18);
+            let inv_tgt_r = 1.0 / tgt_r;
+            if erb
+                .accum_erb36_band_rms_adjoint(b, pm[b], grad_y, grad_y_r)
+                .is_err()
+            {
+                continue;
+            }
+            let mut dot_cur = 0.0_f64;
+            for c in 0..dim {
+                let col = &p.feats_post[c * m..(c + 1) * m];
+                let g: f64 = col
+                    .iter()
+                    .zip(grad_y.iter().zip(grad_y_r.iter()))
+                    .map(|(&fv, (&gl, &gr))| f64::from(fv) * (gl + gr))
+                    .sum();
+                let g_rel = g * inv_tgt_r;
+                band_rows.push(g_rel);
+                dot_cur += g_rel * cur_w[c];
+            }
+            let r_cur_rel = erb.band_model_rms(b, pm[b]) * inv_tgt_r;
+            band_const.push(r_cur_rel - dot_cur);
+            let eff_db = (aim_db + erb.band_rep_allowance_db(b)).max(1.0e-4);
+            band_lo.push(10.0_f64.powf(-eff_db / 20.0));
+            band_hi.push(10.0_f64.powf(eff_db / 20.0));
+        }
     }
     Some(WelchSqpLinearBox {
         band_rows,
@@ -244,7 +333,7 @@ fn search_welch_sqp_step(
             if !cand_mse.is_finite() || cand_mse > p.mse_limit {
                 continue;
             }
-            let (cand_tilt, _, _) = eval_total_pred_welch33_tilt_db(
+            let (cand_wt, _, _) = eval_total_pred_welch33_tilt_db(
                 p.welch,
                 p.raw_target_post,
                 p.tgts_post,
@@ -252,6 +341,17 @@ fn search_welch_sqp_step(
                 &cand_w,
                 false,
             );
+            let cand_erb = p.erb_cache.map_or(0.0, |cell| {
+                eval_total_pred_erb36_tilt_db(
+                    &mut cell.borrow_mut(),
+                    p.raw_target_post,
+                    p.tgts_post,
+                    p.feats_post,
+                    &cand_w,
+                )
+                .0
+            });
+            let cand_tilt = cand_wt.max(cand_erb);
             if !cand_tilt.is_finite() {
                 continue;
             }
@@ -295,7 +395,7 @@ pub(super) fn polish_weights_welch33_sqp_kkt(
         return None;
     }
 
-    let (init_tilt, _, _) = eval_total_pred_welch33_tilt_db(
+    let (init_wt, _, _) = eval_total_pred_welch33_tilt_db(
         p.welch,
         p.raw_target_post,
         p.tgts_post,
@@ -303,6 +403,17 @@ pub(super) fn polish_weights_welch33_sqp_kkt(
         p.base_w,
         false,
     );
+    let init_erb = p.erb_cache.map_or(0.0, |cell| {
+        eval_total_pred_erb36_tilt_db(
+            &mut cell.borrow_mut(),
+            p.raw_target_post,
+            p.tgts_post,
+            p.feats_post,
+            p.base_w,
+        )
+        .0
+    });
+    let init_tilt = init_wt.max(init_erb);
     if !init_tilt.is_finite() || init_tilt <= p.polish_target_db {
         return None;
     }
@@ -327,11 +438,20 @@ pub(super) fn polish_weights_welch33_sqp_kkt(
     let mut best_sol: Option<(Vec<f64>, f64, f64)> = None;
     let mut best_tilt = init_tilt;
     let mut tracked = [false; 33];
+    let mut tracked_erb = [false; N_ERB_BANDS];
     let mut grad_y = vec![0.0_f64; m];
+    let mut grad_y_r = vec![0.0_f64; m];
 
     for _sqp_iter in 0..MAX_SQP_ITERS {
-        let Some(lin) = build_welch_sqp_box_system(p, &cur_w, aim_db, &mut tracked, &mut grad_y)
-        else {
+        let Some(lin) = build_welch_sqp_box_system(
+            p,
+            &cur_w,
+            aim_db,
+            &mut tracked,
+            &mut tracked_erb,
+            &mut grad_y,
+            &mut grad_y_r,
+        ) else {
             break;
         };
         let mut search_st = WelchSqpSearchState {
@@ -450,6 +570,7 @@ mod tests {
             tgts_post: &raw_biased_tgts,
             raw_target_post: &raw,
             welch: &welch,
+            erb_cache: None,
             sr_hz: sr,
             ro_pole_48k: 0.0,
             budget_db: 0.15,

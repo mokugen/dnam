@@ -2,10 +2,11 @@
 //! Multi-stem point & Mode A sweep collection plus `StarCenter` anchor preservation for Stage C
 //! (`solver::stage_c_knobs::collect`).
 
+mod anchor;
+
 use std::collections::BTreeMap;
 
-use dnam_train::control::{ControlKindSpec, ControlSpec, Cp1ControlSample};
-use dnam_vm::control::STAGE_TARGET_SLOTS;
+pub(super) use anchor::ensure_star_center_anchor_gra;
 
 use super::sweep_windows::{
     ModeASweepSchedule, SweepStemInputs, build_mode_a_sweep_schedule,
@@ -178,108 +179,656 @@ pub(super) fn collect_stage_c_points(
     }
 }
 
-/// Inserts an exact zero-residual `StarCenter` sample at index `0` when an enabled `StarCenter`
-/// stem exists and no solved pending point coincides with `base_ctrls`, preventing single
-/// off-center captures from subtracting themselves as the `CP1` origin.
-pub(super) fn ensure_star_center_anchor(
-    manifest: &DnamProjManifest,
-    base_ctrls: &[f32],
-    specs: &[ControlSpec],
-    samples: &mut Vec<Cp1ControlSample>,
-) {
-    let has_star = manifest
-        .stems_registry
-        .iter()
-        .any(|s| s.enabled && s.is_star_center);
-    if !has_star {
-        return;
-    }
-    let already_present = samples.iter().any(|samp| {
-        samp.phys_controls.len() == base_ctrls.len()
-            && samp
-                .phys_controls
-                .iter()
-                .zip(base_ctrls)
-                .all(|(&a, &b)| (a - b).abs() <= 1.0e-3)
-    });
-    if already_present {
-        return;
-    }
-    let switch_options = specs
-        .iter()
-        .map(|sp| match sp.kind {
-            ControlKindSpec::Switch { default_opt, .. } => default_opt,
-            ControlKindSpec::Range { .. } => 0,
-        })
-        .collect();
-    samples.insert(
-        0,
-        Cp1ControlSample {
-            phys_controls: base_ctrls.to_vec(),
-            switch_options,
-            stage_targets_base: [0.0; STAGE_TARGET_SLOTS],
-            stage_targets_ultra_delta: None,
-        },
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_ensure_star_center_anchor_inserts_zero_origin_once() {
+    fn test_stage_c_p6_bilinear_and_switches_accuracy() {
+        use crate::proj::capsules::build_proj_stmc_capsule;
+        use crate::proj::schema::{StemProvenance, StemRegistryEntry};
+        use crate::proj::{STMC_FLAG_ENABLED, STMC_FLAG_STAR_CENTER, STMC_FLAG_STEREO};
+        use crate::solver::stage_c_knobs::solve_stage_c_knobs;
+        use dnam_train::control::cp1::pack_cp1_slots_into_wire;
+        use dnam_train::{Pass5EmitConfig, SonaModelF64, encode_model_to_dnam_bin};
+        use dnam_vm::bin::{DnamBinBuildInput, DnamBinView, encode_dnam_bin};
+        use dnam_vm::control::Cp1ContributorSlot;
+        use dnam_vm::math::DefaultMathBackend;
+        use dnam_vm::{SonaVm, Tier};
+        use std::f64::consts::TAU;
+        use zerocopy::byteorder::little_endian::F32;
+
+        let mut model = SonaModelF64::new(48_000.0);
+        model.oversample_upper_tiers_2x = false;
+        model.active_fir_taps = 8;
+        model.fir_l[0] = 0.45;
+        model.fir_r[0] = 0.45;
+        model.fir_l[1] = 0.2;
+        model.fir_r[1] = 0.2;
+        model.tank_dry_mix = 0.5;
+        model.pre_conv_u_gain = [0.6, 0.6];
+        for k in 0..4 {
+            model.transport_quads[k].delay_samples = [16.0; 4];
+            model.transport_quads[k].g_loop = 0.25;
+            model.transport_quads[k].wet_tap_l = [0.25, 0.1, 0.0, 0.0];
+            model.transport_quads[k].wet_tap_r = [0.1, 0.25, 0.0, 0.0];
+        }
+        let base_dbin = encode_model_to_dnam_bin(&model, Pass5EmitConfig::default()).unwrap();
+
         let mut manifest = DnamProjManifest::default_reference();
-        manifest
-            .stems_registry
-            .push(crate::proj::schema::StemRegistryEntry {
-                stem_id: String::from("star"),
-                chunk_id: 0,
+        manifest.base.io_config.output_mode = "stereo".to_string();
+        manifest.base.controls_schema = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "drive_asym", "name": "drive_asym", "type": "range",
+                "lobatto_degree": 3, "declared_range": [-1.0, 1.0],
+                "safe_clamped_range": [-1.0, 1.0], "default": -0.35
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": "tone_asym", "name": "tone_asym", "type": "range",
+                "lobatto_degree": 3, "declared_range": [-1.0, 1.0],
+                "safe_clamped_range": [-1.0, 1.0], "default": 0.40
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": "mode_sw0", "name": "mode_sw0", "type": "switch",
+                "declared_options": ["Clean", "Crunch", "Lead"],
+                "active_options": ["Clean", "Crunch", "Lead"], "default": "Clean"
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": "bright_sw1", "name": "bright_sw1", "type": "switch",
+                "declared_options": ["Dark", "Normal", "Bright"],
+                "active_options": ["Dark", "Normal", "Bright"], "default": "Normal"
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": "knob_4", "name": "knob_4", "type": "range",
+                "lobatto_degree": 3, "declared_range": [0.0, 10.0],
+                "safe_clamped_range": [0.0, 10.0], "default": 5.0
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": "knob_5", "name": "knob_5", "type": "range",
+                "lobatto_degree": 3, "declared_range": [0.0, 10.0],
+                "safe_clamped_range": [0.0, 10.0], "default": 5.0
+            }))
+            .unwrap(),
+        ];
+
+        let range_slot = |c_idx: u16, d: usize, l0: f32, l1: f32, vb0: f32| {
+            let mut s = Cp1ContributorSlot::zero();
+            s.lanes = 2;
+            s.control_idx = c_idx;
+            s.aux = 0xFF;
+            s.main_base[0][d] = l0;
+            s.main_base[1][d] = l1;
+            s.emb = [1.0, 0.0, 0.0];
+            s.v_base[0] = vb0;
+            s
+        };
+        let mut slots = vec![
+            range_slot(0, 0, 0.90, 0.35, 0.90),
+            range_slot(1, 1, -0.80, 0.30, 0.80),
+            range_slot(5, 2, 0.60, -0.25, 0.0),
+        ];
+        for &(c_idx, opt_idx, m2) in &[
+            (2u16, 1u8, 0.75_f32),
+            (2, 2, -0.65),
+            (3, 0, -0.55),
+            (3, 2, 0.60),
+        ] {
+            let mut sw = Cp1ContributorSlot::zero();
+            sw.lanes = 1;
+            sw.ctrl_kind = 1;
+            sw.control_idx = c_idx;
+            sw.aux = opt_idx;
+            sw.main_base[0][2] = m2;
+            sw.emb = [1.0, 0.0, 0.0];
+            slots.push(sw);
+        }
+        let descs: Vec<_> = manifest
+            .base
+            .compile_clamp_descriptors()
+            .unwrap()
+            .into_iter()
+            .map(|d| d.to_wire())
+            .collect();
+        let bv = DnamBinView::parse(&base_dbin).unwrap();
+        let mut a0 = *bv.arena0;
+        let a1 = *bv.arena1.unwrap();
+        let a2 = *bv.arena2.unwrap();
+        let mut a3 = *bv.arena3.unwrap();
+        let cp1_ov = pack_cp1_slots_into_wire(
+            &slots,
+            6,
+            false,
+            &mut a0.control_bus_lite,
+            &mut a3.control_bus_ultra_delta,
+        )
+        .unwrap();
+        a0.control_bus_lite.u_int_base[0][3] = F32::new(1.0);
+        for &(row, col, val) in &[
+            (0usize, 0usize, 0.25_f32),
+            (2, 0, 0.22),
+            (1, 1, 0.24),
+            (10, 2, 0.20),
+            (11, 3, 0.24),
+        ] {
+            a0.control_bus_lite.w_ctrl[row][col] = F32::new(val);
+        }
+        let teacher_dbin = encode_dnam_bin(&DnamBinBuildInput {
+            reference_sample_rate_hz: bv.header.reference_sample_rate_hz.get(),
+            header_flags: bv.header.flags.get(),
+            ext_ring_pow2_frames: bv.runtime_meta.ext_ring_pow2_frames,
+            ext_ring_lines: bv.runtime_meta.ext_ring_lines,
+            ext_ring_format: bv.runtime_meta.ext_ring_format,
+            declared_max_delay_48k: bv.runtime_meta.declared_max_delay_48k.get(),
+            dc_blocker_pole_5hz: bv.runtime_meta.dc_blocker_pole_5hz.get(),
+            tail_time_ms: bv.runtime_meta.tail_time_ms.get(),
+            ro_pole_48k: bv.runtime_meta.ro_pole_48k.get(),
+            switch_xfade_samples: bv.runtime_meta.switch_xfade_samples.get(),
+            content_hash_prefix: bv.runtime_meta.content_hash_prefix,
+            controls: &descs,
+            cp1_overflow: &cp1_ov,
+            tsyn: bv.tsyn_entries,
+            cext: None,
+            arena0: &a0,
+            arena1: Some(&a1),
+            arena2: Some(&a2),
+            arena3: Some(&a3),
+        })
+        .unwrap();
+
+        let n = 512usize;
+        let dry: Vec<[f32; 2]> = (0..n)
+            .map(|i| {
+                let t = (i as f64) / 48_000.0;
+                let s = (0.28 * (TAU * 190.0 * t).sin() + 0.14 * (TAU * 1350.0 * t).cos()) as f32;
+                [s, 0.85 * s]
+            })
+            .collect();
+        let in_l: Vec<f32> = dry.iter().map(|lr| lr[0]).collect();
+        let in_r: Vec<f32> = dry.iter().map(|lr| lr[1]).collect();
+        let render = |dbin_bytes: &[u8], ctrls: &[(usize, f32)]| -> Vec<[f32; 2]> {
+            let mut vm = SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(
+                dbin_bytes,
+                Tier::Ultra,
+                48_000.0,
+            )
+            .unwrap();
+            vm.set_controls_batch(ctrls).unwrap();
+            let lat = vm.get_latency_samples();
+            let (mut el, mut er) = (in_l.clone(), in_r.clone());
+            el.resize(n + lat, 0.0);
+            er.resize(n + lat, 0.0);
+            let (mut ol, mut or) = (vec![0.0; n + lat], vec![0.0; n + lat]);
+            vm.process_block(&el, &er, &mut ol, &mut or).unwrap();
+            (0..n).map(|i| [ol[i + lat], or[i + lat]]).collect()
+        };
+
+        let star = [-0.35_f32, 0.40, 0.0, 1.0, 5.0, 5.0];
+        let mut stmc_by_id = BTreeMap::new();
+        let mut registry = Vec::new();
+        type PointSpec = (&'static str, bool, Vec<(usize, f32)>);
+        let points: Vec<PointSpec> = vec![
+            ("star_0", true, vec![]),
+            ("c0_lo", false, vec![(0, -1.0)]),
+            ("c0_hi", false, vec![(0, 1.0)]),
+            ("c1_lo", false, vec![(1, -1.0)]),
+            ("c1_hi", false, vec![(1, 1.0)]),
+            ("last_lo", false, vec![(5, 0.0)]),
+            ("last_hi", false, vec![(5, 10.0)]),
+            ("sw0_crunch", false, vec![(2, 1.0)]),
+            ("sw0_lead", false, vec![(2, 2.0)]),
+            ("sw1_dark", false, vec![(3, 0.0)]),
+            ("sw1_bright", false, vec![(3, 2.0)]),
+            ("had_pp", false, vec![(0, 1.0), (1, 1.0)]),
+            ("had_pm", false, vec![(0, 1.0), (1, -1.0)]),
+            ("had_mp", false, vec![(0, -1.0), (1, 1.0)]),
+            ("had_mm", false, vec![(0, -1.0), (1, -1.0)]),
+        ];
+        for (cid, (sid, is_star, ovs)) in points.iter().enumerate() {
+            let mut full: Vec<(usize, f32)> = star.iter().copied().enumerate().collect();
+            let mut meta = BTreeMap::new();
+            let mut wins = Vec::new();
+            for (idx, cdef) in manifest.base.controls_schema.iter().enumerate() {
+                let v = ovs
+                    .iter()
+                    .find_map(|&(i, val)| (i == idx).then_some(val))
+                    .unwrap_or(star[idx]);
+                full[idx] = (idx, v);
+                match cdef.kind {
+                    dnam_engine::schema::ControlKind::Range => {
+                        meta.insert(cdef.id.clone(), serde_json::json!(f64::from(v)));
+                    }
+                    dnam_engine::schema::ControlKind::Switch => {
+                        let name = &cdef.declared_options.as_ref().unwrap()[v.round() as usize];
+                        meta.insert(cdef.id.clone(), serde_json::json!(name));
+                    }
+                }
+            }
+            for &(i, val) in ovs {
+                let is_sw = i == 2 || i == 3;
+                wins.push(StmcTrajectoryWindow {
+                    control_id: i as u16,
+                    ctrl_kind: u8::from(is_sw),
+                    active_opt: if is_sw { val.round() as u8 } else { 0xFF },
+                    u_phys: val,
+                    window_weight: 1.0,
+                    emr_velocity: 0.0,
+                });
+            }
+            if wins.is_empty() {
+                wins.push(StmcTrajectoryWindow {
+                    control_id: 0,
+                    ctrl_kind: 0,
+                    active_opt: 0xFF,
+                    u_phys: star[0],
+                    window_weight: 1.0,
+                    emr_velocity: 0.0,
+                });
+            }
+            let wet = render(&teacher_dbin, &full);
+            let mut wet_bytes = Vec::with_capacity(n * 8);
+            for &[l, r] in &wet {
+                wet_bytes.extend_from_slice(&l.to_le_bytes());
+                wet_bytes.extend_from_slice(&r.to_le_bytes());
+            }
+            wet_bytes.resize(crate::CORESET_FP32_FRAMES_PER_STEM * 8, 0);
+            let fl = STMC_FLAG_ENABLED
+                | STMC_FLAG_STEREO
+                | if *is_star { STMC_FLAG_STAR_CENTER } else { 0 };
+            stmc_by_id.insert(
+                cid as u32,
+                build_proj_stmc_capsule(
+                    cid as u16,
+                    fl,
+                    1.0,
+                    0.0,
+                    &[0; 88],
+                    0,
+                    &wins,
+                    &[0; 4_096],
+                    &wet_bytes,
+                )
+                .unwrap(),
+            );
+            registry.push(StemRegistryEntry {
+                stem_id: (*sid).to_string(),
+                chunk_id: cid as u32,
                 enabled: true,
-                is_star_center: true,
-                controls_meta: BTreeMap::new(),
-                provenance: crate::proj::schema::StemProvenance {
+                is_star_center: *is_star,
+                controls_meta: meta,
+                provenance: StemProvenance {
                     input_pcm_sha256: "0".repeat(64),
                     target_pcm_sha256: "1".repeat(64),
-                    num_frames: 64,
+                    num_frames: n as u64,
                 },
                 user_metadata: BTreeMap::new(),
                 extracted_physics: None,
             });
-        let specs = vec![
-            ControlSpec {
-                kind: ControlKindSpec::Range {
-                    declared_min: 0.0,
-                    declared_max: 10.0,
-                    default_val: 5.0,
-                    obs_min: 5.0,
-                    obs_max: 8.0,
-                    unique_values: 2,
-                    lobatto_anchors: [5.0, 5.0, 8.0],
-                },
+        }
+        manifest.stems_registry = registry;
+        let mut student_dbin = base_dbin;
+        solve_stage_c_knobs(&manifest, &mut student_dbin, &stmc_by_id, &dry, n, false).unwrap();
+
+        for test_ovs in [
+            vec![(0usize, 1.0_f32), (1, 1.0)],
+            vec![(0, 1.0), (1, -1.0)],
+            vec![(2, 2.0), (3, 0.0)],
+            vec![(5, 10.0)],
+        ] {
+            let mut full: Vec<(usize, f32)> = star.iter().copied().enumerate().collect();
+            for &(i, v) in &test_ovs {
+                full[i] = (i, v);
+            }
+            let yt = render(&teacher_dbin, &full);
+            let ys = render(&student_dbin, &full);
+            let num: f64 = yt
+                .iter()
+                .zip(&ys)
+                .map(|(a, b)| f64::from(a[0] - b[0]).powi(2) + f64::from(a[1] - b[1]).powi(2))
+                .sum();
+            let den: f64 = yt
+                .iter()
+                .map(|a| f64::from(a[0]).powi(2) + f64::from(a[1]).powi(2))
+                .sum::<f64>()
+                .max(1.0e-18);
+            let esr_db = 10.0 * (num / den).max(1.0e-18).log10();
+            assert!(esr_db < -28.0, "corner {test_ovs:?} ESR={esr_db:.2} dB");
+        }
+    }
+
+    #[test]
+    fn test_stage_c_core_quad_kautz_unseen_two_switch_2048() {
+        use crate::proj::capsules::build_proj_stmc_capsule;
+        use crate::proj::schema::{StemProvenance, StemRegistryEntry};
+        use crate::proj::{STMC_FLAG_ENABLED, STMC_FLAG_STAR_CENTER, STMC_FLAG_STEREO};
+        use crate::solver::stage_c_knobs::solve_stage_c_knobs;
+        use dnam_train::control::cp1::pack_cp1_slots_into_wire;
+        use dnam_train::{Pass5EmitConfig, SonaModelF64, encode_model_to_dnam_bin};
+        use dnam_vm::bin::{DnamBinBuildInput, DnamBinView, encode_dnam_bin};
+        use dnam_vm::control::Cp1ContributorSlot;
+        use dnam_vm::math::DefaultMathBackend;
+        use dnam_vm::{SonaVm, Tier};
+        use zerocopy::byteorder::little_endian::F32;
+
+        let mut model = SonaModelF64::new(48_000.0);
+        model.oversample_upper_tiers_2x = false;
+        model.active_fir_taps = 4;
+        model.fir_l[0] = 0.25;
+        model.fir_r[0] = 0.25;
+        model.active_kautz_pairs = 4;
+        for m in 0..4 {
+            model.kautz[m].r_low = 0.91 - 0.04 * (m as f64);
+            model.kautz[m].theta = 0.14 + 0.11 * (m as f64);
+            model.kautz[m].b_gamma = 0.35;
+            model.kautz[m].c_re_l = 0.18;
+            model.kautz[m].c_im_l = -0.10;
+            model.kautz[m].c_re_r = -0.10;
+            model.kautz[m].c_im_r = 0.18;
+        }
+        for q in 0..4 {
+            model.core_quads[q].svf_g = [0.18, 0.30, 0.45, 0.65];
+            model.core_quads[q].svf_k = [0.85, 1.0, 0.9, 1.1];
+            model.core_quads[q].tone_lp = [0.35; 4];
+            model.core_quads[q].tone_bp = [0.25; 4];
+            model.core_quads[q].in_mid_weight = [0.4; 4];
+            model.core_quads[q].adaa_drive = [0.6; 4];
+            for k in 0..4 {
+                model.w_ro[q * 4 + k][0] = 0.04;
+                model.w_ro[q * 4 + k][1] = -0.03;
+            }
+        }
+        let base_dbin = encode_model_to_dnam_bin(&model, Pass5EmitConfig::default()).unwrap();
+
+        let mut manifest = DnamProjManifest::default_reference();
+        manifest.base.io_config.output_mode = "stereo".to_string();
+        manifest.base.controls_schema = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "ctrl_a", "name": "ctrl_a", "type": "range",
+                "lobatto_degree": 3, "declared_range": [-1.0, 1.0],
+                "safe_clamped_range": [-1.0, 1.0], "default": 0.0
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": "ctrl_b", "name": "ctrl_b", "type": "range",
+                "lobatto_degree": 3, "declared_range": [-1.0, 1.0],
+                "safe_clamped_range": [-1.0, 1.0], "default": 0.0
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": "sw_core", "name": "sw_core", "type": "switch",
+                "declared_options": ["Clean", "Crunch", "Lead"],
+                "active_options": ["Clean", "Crunch", "Lead"], "default": "Clean"
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": "sw_tone", "name": "sw_tone", "type": "switch",
+                "declared_options": ["Dark", "Normal", "Bright"],
+                "active_options": ["Dark", "Normal", "Bright"], "default": "Normal"
+            }))
+            .unwrap(),
+        ];
+
+        // Disjoint switch mechanisms: sw_core (idx 2) -> CoreQuad slots (d=0), sw_tone (idx 3) -> Kautz (d=1).
+        let mut slots = Vec::new();
+        for &(c_idx, opt_idx, d_idx, amp) in &[
+            (2u16, 1u8, 0usize, 0.55_f32),
+            (2, 2, 0, -0.60),
+            (3, 0, 1, -0.50),
+            (3, 2, 1, 0.55),
+        ] {
+            let mut sw = Cp1ContributorSlot::zero();
+            sw.lanes = 1;
+            sw.ctrl_kind = 1;
+            sw.control_idx = c_idx;
+            sw.aux = opt_idx;
+            sw.main_base[0][d_idx] = amp;
+            sw.emb = [1.0, 0.0, 0.0];
+            slots.push(sw);
+        }
+        let descs: Vec<_> = manifest
+            .base
+            .compile_clamp_descriptors()
+            .unwrap()
+            .into_iter()
+            .map(|d| d.to_wire())
+            .collect();
+        let bv = DnamBinView::parse(&base_dbin).unwrap();
+        let mut a0 = *bv.arena0;
+        let a1 = *bv.arena1.unwrap();
+        let a2 = *bv.arena2.unwrap();
+        let mut a3 = *bv.arena3.unwrap();
+        let cp1_ov = pack_cp1_slots_into_wire(
+            &slots,
+            4,
+            false,
+            &mut a0.control_bus_lite,
+            &mut a3.control_bus_ultra_delta,
+        )
+        .unwrap();
+        // d=0 drives CoreQuad g_oct (slot 0) + adaa_scale (slot 2); d=1 drives Kautz freq_oct (slot 10) + damp (slot 11).
+        a0.control_bus_lite.w_ctrl[0][0] = F32::new(0.45);
+        a0.control_bus_lite.w_ctrl[2][0] = F32::new(0.35);
+        a0.control_bus_lite.w_ctrl[10][1] = F32::new(0.40);
+        a0.control_bus_lite.w_ctrl[11][1] = F32::new(0.30);
+
+        let teacher_dbin = encode_dnam_bin(&DnamBinBuildInput {
+            reference_sample_rate_hz: bv.header.reference_sample_rate_hz.get(),
+            header_flags: bv.header.flags.get(),
+            ext_ring_pow2_frames: bv.runtime_meta.ext_ring_pow2_frames,
+            ext_ring_lines: bv.runtime_meta.ext_ring_lines,
+            ext_ring_format: bv.runtime_meta.ext_ring_format,
+            declared_max_delay_48k: bv.runtime_meta.declared_max_delay_48k.get(),
+            dc_blocker_pole_5hz: bv.runtime_meta.dc_blocker_pole_5hz.get(),
+            tail_time_ms: bv.runtime_meta.tail_time_ms.get(),
+            ro_pole_48k: bv.runtime_meta.ro_pole_48k.get(),
+            switch_xfade_samples: bv.runtime_meta.switch_xfade_samples.get(),
+            content_hash_prefix: bv.runtime_meta.content_hash_prefix,
+            controls: &descs,
+            cp1_overflow: &cp1_ov,
+            tsyn: bv.tsyn_entries,
+            cext: None,
+            arena0: &a0,
+            arena1: Some(&a1),
+            arena2: Some(&a2),
+            arena3: Some(&a3),
+        })
+        .unwrap();
+
+        let n = 2_048usize;
+        let mut rng_state = 0x9E37_79B9_7F4A_7C15_u64;
+        let dry: Vec<[f32; 2]> = (0..n)
+            .map(|_| {
+                rng_state ^= rng_state << 13;
+                rng_state ^= rng_state >> 7;
+                rng_state ^= rng_state << 17;
+                let u = ((rng_state >> 11) as f64) / ((1_u64 << 53) as f64);
+                let s = (0.35 * (2.0 * u - 1.0)) as f32;
+                [s, 0.9 * s]
+            })
+            .collect();
+        let render = |dbin_bytes: &[u8], ctrls: &[(usize, f32)]| -> Vec<[f32; 2]> {
+            let mut vm = SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(
+                dbin_bytes,
+                Tier::Ultra,
+                48_000.0,
+            )
+            .unwrap();
+            vm.set_controls_batch(ctrls).unwrap();
+            let lat = vm.get_latency_samples();
+            let (mut el, mut er): (Vec<f32>, Vec<f32>) =
+                dry.iter().map(|lr| (lr[0], lr[1])).unzip();
+            el.resize(n + lat, 0.0);
+            er.resize(n + lat, 0.0);
+            let (mut ol, mut or) = (vec![0.0; n + lat], vec![0.0; n + lat]);
+            vm.process_block(&el, &er, &mut ol, &mut or).unwrap();
+            (0..n).map(|i| [ol[i + lat], or[i + lat]]).collect()
+        };
+
+        let star = [0.0_f32, 0.0, 0.0, 1.0];
+        let mut stmc_by_id = BTreeMap::new();
+        let mut registry = Vec::new();
+        struct SwitchSamplePoint<'a> {
+            stem_id: &'a str,
+            is_star: bool,
+            overrides: Vec<(usize, f32)>,
+        }
+        let points: [SwitchSamplePoint<'_>; 7] = [
+            SwitchSamplePoint {
+                stem_id: "star_0",
+                is_star: true,
+                overrides: vec![],
             },
-            ControlSpec {
-                kind: ControlKindSpec::Switch {
-                    num_options: 2,
-                    default_opt: 1,
-                    declared_mask: 0b11,
-                    observed_mask: 0b11,
-                },
+            SwitchSamplePoint {
+                stem_id: "c0_lo",
+                is_star: false,
+                overrides: vec![(0, -1.0)],
+            },
+            SwitchSamplePoint {
+                stem_id: "c0_hi",
+                is_star: false,
+                overrides: vec![(0, 1.0)],
+            },
+            SwitchSamplePoint {
+                stem_id: "sw0_crunch",
+                is_star: false,
+                overrides: vec![(2, 1.0)],
+            },
+            SwitchSamplePoint {
+                stem_id: "sw0_lead",
+                is_star: false,
+                overrides: vec![(2, 2.0)],
+            },
+            SwitchSamplePoint {
+                stem_id: "sw1_dark",
+                is_star: false,
+                overrides: vec![(3, 0.0)],
+            },
+            SwitchSamplePoint {
+                stem_id: "sw1_bright",
+                is_star: false,
+                overrides: vec![(3, 2.0)],
             },
         ];
-        let mut samples = vec![Cp1ControlSample {
-            phys_controls: vec![8.0, 0.0],
-            switch_options: vec![0, 0],
-            stage_targets_base: [1.0; STAGE_TARGET_SLOTS],
-            stage_targets_ultra_delta: None,
-        }];
-        ensure_star_center_anchor(&manifest, &[5.0, 1.0], &specs, &mut samples);
-        assert_eq!(samples.len(), 2);
-        assert_eq!(samples[0].phys_controls, vec![5.0, 1.0]);
-        assert_eq!(samples[0].switch_options, vec![0, 1]);
-        assert_eq!(samples[0].stage_targets_base, [0.0; STAGE_TARGET_SLOTS]);
+        for (
+            cid,
+            SwitchSamplePoint {
+                stem_id: sid,
+                is_star,
+                overrides: ovs,
+            },
+        ) in points.iter().enumerate()
+        {
+            let mut full: Vec<(usize, f32)> = star.iter().copied().enumerate().collect();
+            let mut meta = BTreeMap::new();
+            let mut wins = Vec::new();
+            for (idx, cdef) in manifest.base.controls_schema.iter().enumerate() {
+                let v = ovs
+                    .iter()
+                    .find_map(|&(i, val)| (i == idx).then_some(val))
+                    .unwrap_or(star[idx]);
+                full[idx] = (idx, v);
+                match cdef.kind {
+                    dnam_engine::schema::ControlKind::Range => {
+                        meta.insert(cdef.id.clone(), serde_json::json!(f64::from(v)));
+                    }
+                    dnam_engine::schema::ControlKind::Switch => {
+                        let name = &cdef.declared_options.as_ref().unwrap()[v.round() as usize];
+                        meta.insert(cdef.id.clone(), serde_json::json!(name));
+                    }
+                }
+            }
+            for &(i, val) in ovs {
+                let is_sw = i >= 2;
+                wins.push(StmcTrajectoryWindow {
+                    control_id: i as u16,
+                    ctrl_kind: u8::from(is_sw),
+                    active_opt: if is_sw { val.round() as u8 } else { 0xFF },
+                    u_phys: val,
+                    window_weight: 1.0,
+                    emr_velocity: 0.0,
+                });
+            }
+            if wins.is_empty() {
+                wins.push(StmcTrajectoryWindow {
+                    control_id: 0,
+                    ctrl_kind: 0,
+                    active_opt: 0xFF,
+                    u_phys: star[0],
+                    window_weight: 1.0,
+                    emr_velocity: 0.0,
+                });
+            }
+            let wet = render(&teacher_dbin, &full);
+            let mut wet_bytes = Vec::with_capacity(n * 8);
+            for &[l, r] in &wet {
+                wet_bytes.extend_from_slice(&l.to_le_bytes());
+                wet_bytes.extend_from_slice(&r.to_le_bytes());
+            }
+            wet_bytes.resize(crate::CORESET_FP32_FRAMES_PER_STEM * 8, 0);
+            let fl = STMC_FLAG_ENABLED
+                | STMC_FLAG_STEREO
+                | if *is_star { STMC_FLAG_STAR_CENTER } else { 0 };
+            stmc_by_id.insert(
+                cid as u32,
+                build_proj_stmc_capsule(
+                    cid as u16,
+                    fl,
+                    1.0,
+                    0.0,
+                    &[0; 88],
+                    0,
+                    &wins,
+                    &[0; 4_096],
+                    &wet_bytes,
+                )
+                .unwrap(),
+            );
+            registry.push(StemRegistryEntry {
+                stem_id: (*sid).to_string(),
+                chunk_id: cid as u32,
+                enabled: true,
+                is_star_center: *is_star,
+                controls_meta: meta,
+                provenance: StemProvenance {
+                    input_pcm_sha256: "0".repeat(64),
+                    target_pcm_sha256: "1".repeat(64),
+                    num_frames: n as u64,
+                },
+                user_metadata: BTreeMap::new(),
+                extracted_physics: None,
+            });
+        }
+        manifest.stems_registry = registry;
+        let mut student_dbin = base_dbin;
+        solve_stage_c_knobs(&manifest, &mut student_dbin, &stmc_by_id, &dry, n, false).unwrap();
 
-        ensure_star_center_anchor(&manifest, &[5.0, 1.0], &specs, &mut samples);
-        assert_eq!(samples.len(), 2);
+        for test_ovs in [
+            vec![(2usize, 2.0_f32)],
+            vec![(3, 0.0)],
+            vec![(2, 2.0), (3, 0.0)],
+        ] {
+            let mut full: Vec<(usize, f32)> = star.iter().copied().enumerate().collect();
+            for &(i, v) in &test_ovs {
+                full[i] = (i, v);
+            }
+            let yt = render(&teacher_dbin, &full);
+            let ys = render(&student_dbin, &full);
+            let num: f64 = yt
+                .iter()
+                .zip(&ys)
+                .map(|(a, b)| f64::from(a[0] - b[0]).powi(2) + f64::from(a[1] - b[1]).powi(2))
+                .sum();
+            let den: f64 = yt
+                .iter()
+                .map(|a| f64::from(a[0]).powi(2) + f64::from(a[1]).powi(2))
+                .sum::<f64>()
+                .max(1.0e-18);
+            let esr_db = 10.0 * (num / den).max(1.0e-18).log10();
+            assert!(esr_db < -28.0, "corner {test_ovs:?} ESR={esr_db:.2} dB");
+        }
     }
 }

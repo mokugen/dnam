@@ -6,14 +6,14 @@
 use dnam_kernels::KernelVec4;
 
 use crate::graph::GraphBackend;
-use crate::graph::sensory::SensoryChunkRegs;
+use crate::graph::sensory::{CONTROL_BUS_ENV_MAX, SensoryChunkRegs, canonicalize_unit_env};
 use crate::graph::slab::ctrl_latch::{
     hoist_core_quads_and_readouts, hoist_core_quads_and_readouts_inline, step_control_tick_3khz,
     step_control_tick_3khz_inline,
 };
 use crate::graph::slab::layout::{SonaHotSlab, refresh_sensory_regs_cache};
 use crate::graph::transport::{QuadTopRead, TRANSPORT_MAX_QUADS};
-use crate::math::{CERTIFIED_INPUT_ENVELOPE_MIN_F32, sanitize_input_sample};
+use crate::math::{CERTIFIED_INPUT_ENVELOPE_MIN_F32, clamp_finite_f32, sanitize_input_sample};
 use crate::types::VmError;
 
 use super::convolver_chunk::step_convolver_chunk4;
@@ -221,11 +221,32 @@ pub(super) fn process_microchunk_4_inner<B: GraphBackend, const INLINE_HOT: bool
             let env_opt = if sub_before == 0 {
                 let acc = sense.cic_acc.to_array();
                 sense.cic_acc = B::Vec4::zero();
+                let inv_k = clamp_finite_f32(inv_k_ctrl, 0.0, 1.0, 0.0);
                 Some([
-                    (acc[0] * inv_k_ctrl).clamp(0.0, dnam_kernels::LOG_VCA_MAX_ENV),
-                    (acc[1] * inv_k_ctrl).clamp(0.0, dnam_kernels::LOG_VCA_MAX_ENV),
-                    (acc[2] * inv_k_ctrl).clamp(0.0, dnam_kernels::LOG_VCA_MAX_ENV),
-                    (acc[3] * inv_k_ctrl).clamp(0.0, dnam_kernels::LOG_VCA_MAX_ENV),
+                    canonicalize_unit_env(clamp_finite_f32(
+                        acc[0] * inv_k,
+                        0.0,
+                        CONTROL_BUS_ENV_MAX,
+                        0.0,
+                    )),
+                    canonicalize_unit_env(clamp_finite_f32(
+                        acc[1] * inv_k,
+                        0.0,
+                        CONTROL_BUS_ENV_MAX,
+                        0.0,
+                    )),
+                    canonicalize_unit_env(clamp_finite_f32(
+                        acc[2] * inv_k,
+                        0.0,
+                        CONTROL_BUS_ENV_MAX,
+                        0.0,
+                    )),
+                    canonicalize_unit_env(clamp_finite_f32(
+                        acc[3] * inv_k,
+                        0.0,
+                        CONTROL_BUS_ENV_MAX,
+                        0.0,
+                    )),
                 ])
             } else {
                 None
@@ -423,4 +444,58 @@ pub(crate) fn process_tick16_const_inline<B: GraphBackend>(
     out_r: &mut [f32; 16],
 ) -> Result<(), VmError> {
     process_block_sona_inner::<B, true>(slab, in_l, in_r, out_l, out_r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CONTROL_BUS_ENV_MAX, canonicalize_unit_env};
+    use crate::graph::sensory::SensoryQuadHot;
+    use crate::math::clamp_finite_f32;
+
+    #[test]
+    fn test_microchunk_q3_clamp_matches_flush_cic_0ulp_under_extremes() {
+        let cases = [
+            [0.0_f32, -0.0, 16.0, 32.0],
+            [100.0, -100.0, 1.0e9, -1.0e9],
+            [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 8.0],
+        ];
+        let inv_k_ctrl = 0.0625_f32;
+        for raw in cases {
+            let mut hot = SensoryQuadHot::zero();
+            hot.cic_acc = raw;
+            let flush_q3 = hot.flush_and_take_cic_q3(inv_k_ctrl);
+            let inv_k = clamp_finite_f32(inv_k_ctrl, 0.0, 1.0, 0.0);
+            let microchunk_q3 = [
+                canonicalize_unit_env(clamp_finite_f32(
+                    raw[0] * inv_k,
+                    0.0,
+                    CONTROL_BUS_ENV_MAX,
+                    0.0,
+                )),
+                canonicalize_unit_env(clamp_finite_f32(
+                    raw[1] * inv_k,
+                    0.0,
+                    CONTROL_BUS_ENV_MAX,
+                    0.0,
+                )),
+                canonicalize_unit_env(clamp_finite_f32(
+                    raw[2] * inv_k,
+                    0.0,
+                    CONTROL_BUS_ENV_MAX,
+                    0.0,
+                )),
+                canonicalize_unit_env(clamp_finite_f32(
+                    raw[3] * inv_k,
+                    0.0,
+                    CONTROL_BUS_ENV_MAX,
+                    0.0,
+                )),
+            ];
+            assert_eq!(flush_q3.map(f32::to_bits), microchunk_q3.map(f32::to_bits));
+            for v in microchunk_q3 {
+                assert!((0.0..=1.0).contains(&v));
+                assert_ne!(v.to_bits(), (-0.0_f32).to_bits());
+            }
+        }
+    }
 }

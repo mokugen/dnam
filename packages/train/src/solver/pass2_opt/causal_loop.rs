@@ -20,6 +20,7 @@ use super::op_t_quad::is_op_t_quad_active;
 /// Cached per-frame intermediates from [`eval_causal_loop_forward`] for exact reverse BPTT.
 pub(crate) struct CausalLoopBuffers {
     pub q_count: usize,
+    pub num_front: usize,
     pub os2x: bool,
     pub os_lat: usize,
     pub active_opt_quads: usize,
@@ -51,6 +52,9 @@ pub(crate) struct CausalLoopBuffers {
     pub core_inputs: Vec<[f32; 4]>,
     pub tile_checkpoints: Vec<[f32; 4]>,
     pub feature_outputs: Vec<[f32; 4]>,
+    pub front_inputs: Vec<[f32; 4]>,
+    pub front_checkpoints: Vec<[f32; 4]>,
+    pub front_outputs: Vec<[f32; 4]>,
     pub op_n_resolved: OpNPreResolved,
     pub op_n_held_l: Vec<f64>,
     pub op_n_held_r: Vec<f64>,
@@ -64,7 +68,9 @@ pub(crate) struct CausalLoopBuffers {
     pub kautz_l: KautzChannelStepper,
     pub kautz_r: KautzChannelStepper,
     pub opt_active: [bool; 4],
-    pub opt_fwd: Vec<Option<OpTQuadStepState>>,
+    pub opt_fwd: [Option<OpTQuadStepState>; 4],
+    pub opt_y_wet_hist: Vec<[[f64; 2]; 4]>,
+    pub opt_mean_hist: Vec<[f64; 2]>,
     pub v_reads_hist: Vec<[[f64; 4]; 4]>,
 }
 
@@ -643,6 +649,132 @@ mod tests {
             assert!(
                 (ana - fd).abs() < 2.0e-2 * scale,
                 "os2x closed-loop {name}: ana={ana} fd={fd}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_causal_loop_front_svf_and_op_t_bank_match_sona_vm_and_central_fd() {
+        use crate::solver::model::snap_model_fp16;
+        use crate::solver::pass5_emit::{Pass5EmitConfig, encode_model_to_dnam_bin};
+        use dnam_vm::{SonaVm, Tier, bin::DnamBinView, math::DefaultMathBackend};
+
+        let n = 128_usize;
+        let sr = 48_000.0_f64;
+        let in_l: Vec<f64> = (0..n).map(|t| 0.36 * ((t as f64) * 0.08).sin()).collect();
+        let in_r: Vec<f64> = (0..n).map(|t| -0.32 * ((t as f64) * 0.13).cos()).collect();
+        let in_l32: Vec<f32> = in_l.iter().map(|&v| v as f32).collect();
+        let in_r32: Vec<f32> = in_r.iter().map(|&v| v as f32).collect();
+
+        let mut model = SonaModelF64::new(sr);
+        model.crossbar_op_gains = [0.45, 0.42];
+        model.sense_in_l = [0.5, -0.2, 0.15, 0.1];
+        model.sense_in_r = [-0.15, 0.55, 0.12, -0.2];
+        model.op_p_to_core[0] = [0.22, -0.14, 0.12, 0.08];
+        model.op_p_to_core[4] = [-0.16, 0.20, 0.11, -0.07];
+        model.op_p_to_core[8] = [0.18, 0.12, -0.15, 0.09];
+        model.direct_s2_u_gain = [0.35, 0.30];
+        for s in 0..3 {
+            model.front_svf[s].front_svf_g = [0.4, 0.65, 0.9, 1.2];
+            model.front_svf[s].front_svf_k = [0.5, 0.7, 0.85, 1.1];
+            model.front_svf[s].front_c_lp = [0.28, -0.18, 0.16, 0.22];
+            model.front_svf[s].front_c_bp = [-0.14, 0.24, -0.16, 0.2];
+            model.front_svf[s].front_c_u = [0.38, 0.32, 0.26, 0.20];
+        }
+        for q in 0..10 {
+            model.core_quads[q].adaa_drive = [1.15, 0.9, 1.05, 0.85];
+            model.core_quads[q].tone_dir = [1.0; 4];
+            model.w_ro[q * 4][6] = 0.12;
+            model.w_ro[q * 4][7] = 0.11;
+            model.w_ro[q * 4][0] = 0.07;
+            model.w_ro[q * 4][1] = 0.06;
+        }
+        for q in 0..2 {
+            model.opt_to_lr[q] = [0.35, -0.28];
+            let tq = &mut model.transport_quads[q];
+            tq.delay_samples = [6.5, 8.2, 10.4, 12.1];
+            tq.input_gains = [0.45, -0.35, 0.30, 0.25];
+            tq.wet_tap_l = [0.5, 0.2, -0.3, 0.15];
+            tq.wet_tap_r = [0.15, -0.45, 0.25, 0.3];
+            tq.m_tap = [0.9, 0.8, 0.75, 0.85];
+            tq.m_fb_alpha = 0.6;
+            tq.m_fb_beta = -0.4;
+            tq.am_depth = 0.3;
+            tq.eta_even = 0.18;
+            tq.alpha_sum_fb = 0.22;
+            tq.m_series = [0.45, -0.2, 0.1, 0.0, 0.0, 0.0];
+            tq.freeze_ortho_mix = 0.25;
+        }
+        snap_model_fp16(&mut model);
+
+        let bin = encode_model_to_dnam_bin(
+            &model,
+            Pass5EmitConfig {
+                stereo_out: true,
+                single_input: false,
+                ..Pass5EmitConfig::default()
+            },
+        )
+        .unwrap();
+        let view = DnamBinView::parse(&bin).unwrap();
+        let mut vm =
+            SonaVm::<DefaultMathBackend>::from_view_owned(&view, Tier::Full, sr as f32, false)
+                .unwrap();
+        let lat = vm.get_latency_samples();
+        let mut in_pad_l = in_l32;
+        in_pad_l.resize(n + lat, 0.0);
+        let mut in_pad_r = in_r32;
+        in_pad_r.resize(n + lat, 0.0);
+        let (mut vm_l, mut vm_r) = (vec![0.0_f32; n + lat], vec![0.0_f32; n + lat]);
+        vm.process_block(&in_pad_l, &in_pad_r, &mut vm_l, &mut vm_r)
+            .unwrap();
+        let buf = eval_causal_loop_forward(&model, &in_l, &in_r, 6, true);
+        let (mut sig_sq, mut err_sq) = (0.0_f64, 0.0_f64);
+        for t in 16..n {
+            let (vl, vr) = (f64::from(vm_l[lat + t]), f64::from(vm_r[lat + t]));
+            sig_sq += vl * vl + vr * vr;
+            err_sq += (buf.pred_l[t] - vl).powi(2) + (buf.pred_r[t] - vr).powi(2);
+        }
+        let err_db = 10.0 * (err_sq / sig_sq.max(1.0e-18)).max(1.0e-16).log10();
+        assert!(
+            err_db < -60.0,
+            "causal_loop front_svf+op_t VM parity err={err_db} dB"
+        );
+
+        let gl: Vec<f64> = (0..n).map(|t| ((t as f64) * 0.21).cos()).collect();
+        let gr: Vec<f64> = (0..n).map(|t| ((t as f64) * 0.17).sin()).collect();
+        let grads = assemble_causal_loop_adjoint(&model, &in_l, &in_r, &buf, &gl, &gr);
+        let eval_m = |m: &SonaModelF64| -> f64 {
+            let b = eval_causal_loop_forward(m, &in_l, &in_r, 6, false);
+            b.pred_l.iter().zip(&gl).map(|(x, g)| x * g).sum::<f64>()
+                + b.pred_r.iter().zip(&gr).map(|(x, g)| x * g).sum::<f64>()
+        };
+        let eps = 2.0e-3_f64;
+        for (name, ana, mut_fn) in [
+            (
+                "front_svf[0].g[0]",
+                grads.front_svf[0].front_svf_g[0],
+                (|m, d| m.front_svf[0].front_svf_g[0] += d) as fn(&mut SonaModelF64, f64),
+            ),
+            (
+                "op_t[1].m_series[0]",
+                grads.op_t[1].d_m_series[0],
+                |m, d| m.transport_quads[1].m_series[0] += d,
+            ),
+            (
+                "op_t[1].alpha_sum_fb",
+                grads.op_t[1].d_alpha_sum_fb,
+                |m, d| m.transport_quads[1].alpha_sum_fb += d,
+            ),
+        ] {
+            let (mut mp, mut mm) = (model.clone(), model.clone());
+            mut_fn(&mut mp, eps);
+            mut_fn(&mut mm, -eps);
+            let fd = (eval_m(&mp) - eval_m(&mm)) / (2.0 * eps);
+            let scale = ana.abs().max(fd.abs()).max(1.0e-3);
+            assert!(
+                ana.abs() > 1.0e-5 && (ana - fd).abs() < 2.0e-2 * scale,
+                "causal_loop {name}: ana={ana} fd={fd}"
             );
         }
     }

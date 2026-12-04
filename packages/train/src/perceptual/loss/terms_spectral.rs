@@ -441,19 +441,22 @@ pub fn eval_dyn_env_and_crest_vjp(
             let (mlr, mli) = (&out.bands_l_re[b_idx], &out.bands_l_im[b_idx]);
             let (mrr, mri) = (&out.bands_r_re[b_idx], &out.bands_r_im[b_idx]);
             for m in 0..mp {
-                let frame_w = bc.pow_tgt[m] / (bc.pow_tgt[m] + 100.0 * bc.band_floor);
-                if frame_w <= 1.0e-3 {
-                    continue;
-                }
                 let pm =
                     0.5 * (mlr[m] * mlr[m] + mli[m] * mli[m] + mrr[m] * mrr[m] + mri[m] * mri[m]);
+                let p_eff = bc.pow_tgt[m] + pm;
+                let denom = p_eff + 4.0 * bc.band_floor;
+                if denom <= 0.0 || p_eff <= 1.0e-4 * bc.band_floor {
+                    continue;
+                }
+                let frame_w = p_eff / denom;
                 let dl = (pm + bc.band_floor).ln() - bc.log_pow_tgt[m];
                 let tol = cache.cell_excess_tol(bc.band_floor / (bc.pow_tgt[m] + bc.band_floor));
                 let (ex, dex) = smooth_excess_sq(dl * dl, tol);
-                let c_m = coeff * frame_w;
-                tot += c_m * ex;
+                tot += coeff * frame_w * ex;
                 if let Some((grads, _, _)) = grads_opt.as_mut() {
-                    let g_pm = c_m * 2.0 * dl * dex / (pm + bc.band_floor);
+                    let dframe_dpm = (4.0 * bc.band_floor) / (denom * denom);
+                    let dex_dpm = 2.0 * dl * dex / (pm + bc.band_floor);
+                    let g_pm = coeff * (dframe_dpm * ex + frame_w * dex_dpm);
                     grads.bands_l_re[b_idx][m] += g_pm * mlr[m];
                     grads.bands_l_im[b_idx][m] += g_pm * mli[m];
                     grads.bands_r_re[b_idx][m] += g_pm * mrr[m];
@@ -506,4 +509,85 @@ pub fn eval_dyn_env_and_crest_vjp(
     }
 
     tot
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{SharedUattLossEvaluator, UattLossConfig, UattLossWeights};
+
+    #[test]
+    fn test_dyn_env_vjp_quiet_band_excitation_and_central_fd_parity() {
+        let n = 4_096_usize;
+        let sr = 48_000.0_f64;
+        // Input & target contain only 200 Hz (leaving high-frequency ERB bands quiet: pow_tgt ~ 0).
+        let tgt_l: Vec<f64> = (0..n)
+            .map(|t| 0.25 * (core::f64::consts::TAU * 200.0 * (t as f64) / sr).sin())
+            .collect();
+        let tgt_r: Vec<f64> = (0..n)
+            .map(|t| 0.20 * (core::f64::consts::TAU * 200.0 * (t as f64) / sr + 0.4).sin())
+            .collect();
+        // Model output injects spurious 3.6 kHz energy into the quiet band (pm > 2 * band_floor).
+        let mdl_l: Vec<f64> = (0..n)
+            .map(|t| {
+                let sec = (t as f64) / sr;
+                tgt_l[t] + 0.04 * (core::f64::consts::TAU * 3_600.0 * sec).sin()
+            })
+            .collect();
+        let mdl_r: Vec<f64> = (0..n)
+            .map(|t| {
+                let sec = (t as f64) / sr;
+                tgt_r[t] + 0.03 * (core::f64::consts::TAU * 3_600.0 * sec + 0.2).sin()
+            })
+            .collect();
+
+        let eval = SharedUattLossEvaluator::new_with_noise_pair(
+            &tgt_l,
+            &tgt_r,
+            None,
+            UattLossConfig {
+                sample_rate_hz: sr,
+                warmup: 64,
+                ..UattLossConfig::default()
+            },
+        )
+        .unwrap();
+        let w = UattLossWeights {
+            w_dyn_env: 1.0,
+            ..UattLossWeights::zero()
+        };
+        let mut gl = vec![0.0_f64; n];
+        let mut gr = vec![0.0_f64; n];
+        let bd = eval
+            .eval_and_adjoint(&mdl_l, &mdl_r, &w, Some(&mut gl), Some(&mut gr))
+            .unwrap();
+        assert!(
+            bd.dyn_env > 1.0e-4,
+            "expected nonzero dyn_env loss in quiet band with pm > 2 * band_floor, got {}",
+            bd.dyn_env
+        );
+
+        let eps = 1.0e-6_f64;
+        for &idx in &[512_usize, 1_536, 2_560, 3_200] {
+            let mut lp = mdl_l.clone();
+            let mut lm = mdl_l.clone();
+            lp[idx] += eps;
+            lm[idx] -= eps;
+            let fp = eval
+                .eval_and_adjoint(&lp, &mdl_r, &w, None, None)
+                .unwrap()
+                .total;
+            let fm = eval
+                .eval_and_adjoint(&lm, &mdl_r, &w, None, None)
+                .unwrap()
+                .total;
+            let fd = (fp - fm) / (2.0 * eps);
+            let rel_err = (gl[idx] - fd).abs() / fd.abs().max(1.0);
+            assert!(
+                rel_err < 1.0e-6,
+                "quiet-band dyn_env VJP central FD mismatch at {idx}: analytic={} fd={} rel={rel_err}",
+                gl[idx],
+                fd
+            );
+        }
+    }
 }

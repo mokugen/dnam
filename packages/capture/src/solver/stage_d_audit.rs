@@ -16,7 +16,7 @@ pub use watermark::{
 };
 
 use dnam_engine::schema::{DnamError, FidelityAdvisoryReport};
-use dnam_train::perceptual::{UattEvaluator, UattTierSummary};
+use dnam_train::perceptual::{UattCertTargetCache, UattEvaluator, UattTierSummary};
 use dnam_train::{
     Pass5EmitConfig, compute_itu_bs1770_lufs, decode_dnam_bin_to_model, run_pass5_emit_and_certify,
 };
@@ -132,6 +132,7 @@ pub fn compute_integrated_lufs(samples_lr: &[[f32; 2]], sample_rate_hz: u32) -> 
 fn eval_rendered_esr_db(
     out_l: &[f32],
     out_r: &[f32],
+    dry_lr: Option<&[[f32; 2]]>,
     wet_lr: &[[f32; 2]],
     mono_out: bool,
     warmup: usize,
@@ -140,24 +141,69 @@ fn eval_rendered_esr_db(
     if n <= warmup {
         return 0.0;
     }
-    let (mut sig_sq, mut err_sq) = (0.0_f64, 0.0_f64);
-    for t in warmup..n {
-        let tl = f64::from(wet_lr[t][0]);
-        let dl = tl - f64::from(out_l[t]);
-        sig_sq += tl * tl;
-        err_sq += dl * dl;
-        if !mono_out {
-            let tr = f64::from(wet_lr[t][1]);
-            let dr = tr - f64::from(out_r[t]);
-            sig_sq += tr * tr;
-            err_sq += dr * dr;
-        }
+    let tgt_e: f64 = wet_lr[warmup..n]
+        .iter()
+        .map(|lr| {
+            let l = f64::from(lr[0]);
+            if mono_out {
+                l * l
+            } else {
+                let r = f64::from(lr[1]);
+                l * l + r * r
+            }
+        })
+        .sum();
+    if tgt_e <= 1.0e-18 {
+        let out_e: f64 = out_l[warmup..n]
+            .iter()
+            .zip(&out_r[warmup..n])
+            .map(|(&ol, &or)| {
+                let l = f64::from(ol);
+                if mono_out {
+                    l * l
+                } else {
+                    let r = f64::from(or);
+                    l * l + r * r
+                }
+            })
+            .sum();
+        return if out_e <= 1.0e-18 { -120.0 } else { 0.0 };
     }
-    if sig_sq <= 1.0e-18 {
-        if err_sq <= 1.0e-18 { -120.0 } else { 0.0 }
+    if n <= warmup + 8 {
+        return 0.0;
+    }
+    let mdl_l: Vec<f64> = out_l[warmup..n].iter().copied().map(f64::from).collect();
+    let mdl_r: Vec<f64> = if mono_out {
+        mdl_l.clone()
     } else {
-        (10.0 * (err_sq / sig_sq).max(1.0e-16).log10()) as f32
-    }
+        out_r[warmup..n].iter().copied().map(f64::from).collect()
+    };
+    let tgt_l: Vec<f64> = wet_lr[warmup..n]
+        .iter()
+        .map(|lr| f64::from(lr[0]))
+        .collect();
+    let tgt_r: Vec<f64> = wet_lr[warmup..n]
+        .iter()
+        .map(|lr| f64::from(if mono_out { lr[0] } else { lr[1] }))
+        .collect();
+    let dry_mid: Vec<f64> = if let Some(dry) = dry_lr.filter(|d| d.len() >= n) {
+        dry[warmup..n]
+            .iter()
+            .map(|lr| 0.5 * (f64::from(lr[0]) + f64::from(if mono_out { lr[0] } else { lr[1] })))
+            .collect()
+    } else {
+        tgt_l
+            .iter()
+            .zip(&tgt_r)
+            .map(|(&l, &r)| 0.5 * (l + r))
+            .collect()
+    };
+    let Ok(mut cache) = UattCertTargetCache::new(&dry_mid, &tgt_l, &tgt_r, 48_000.0, 0.0) else {
+        return 0.0;
+    };
+    cache
+        .eval_fast_cert_cached(&mdl_l, &mdl_r)
+        .map_or(0.0, |m| m.phase_lock_db as f32)
 }
 
 struct VmEvalInputs<'a> {
@@ -254,8 +300,14 @@ fn eval_tiers_via_vm(
             tier_esr_db[t_idx] = summary.domains.phase_lock_db as f32;
             summaries.push(summary);
         } else if let Some(wet_slice) = star_wet_lr {
-            tier_esr_db[t_idx] =
-                eval_rendered_esr_db(out_l, out_r, &wet_slice[..len], mono_out, warmup);
+            tier_esr_db[t_idx] = eval_rendered_esr_db(
+                out_l,
+                out_r,
+                Some(&dry_lr[..len]),
+                &wet_slice[..len],
+                mono_out,
+                warmup,
+            );
         }
     }
     Ok(<[UattTierSummary; 4]>::try_from(summaries).ok())
@@ -517,15 +569,15 @@ mod tests {
     fn test_stage_d_helpers_mono_vm_eval_and_invalid_bin() {
         assert!(compute_integrated_lufs(&[[f32::NAN, f32::INFINITY]; 16], 4_000).is_finite());
         assert_eq!(
-            eval_rendered_esr_db(&[0.1; 4], &[0.1; 4], &[[0.1; 2]; 4], true, 8),
+            eval_rendered_esr_db(&[0.1; 4], &[0.1; 4], None, &[[0.1; 2]; 4], true, 8),
             0.0
         );
         assert_eq!(
-            eval_rendered_esr_db(&[0.0; 16], &[0.0; 16], &[[0.0; 2]; 16], false, 4),
+            eval_rendered_esr_db(&[0.0; 16], &[0.0; 16], None, &[[0.0; 2]; 16], false, 4),
             -120.0
         );
         assert_eq!(
-            eval_rendered_esr_db(&[0.2; 16], &[0.2; 16], &[[0.0; 2]; 16], true, 4),
+            eval_rendered_esr_db(&[0.2; 16], &[0.2; 16], None, &[[0.0; 2]; 16], true, 4),
             0.0
         );
 

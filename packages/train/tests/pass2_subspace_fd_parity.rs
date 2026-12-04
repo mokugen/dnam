@@ -758,6 +758,23 @@ fn test_non_48khz_pass2_vs_sona_vm_and_ro_pole_live_master_parity() {
         m_opt_cpl_sub45.opt_to_lr[0] = [1.0e-4, -1.0e-4];
         snap_model_fp16(&mut m_opt_cpl_sub45);
 
+        // 9. front_svf_and_op_t_v4 (Front SVF Pre-Bank + Op-T v4 modulation & bank series)
+        let mut m_fsvf_opt = m_opt_cpl.clone();
+        m_fsvf_opt.front_svf[0].front_svf_g = [0.45, 0.65, 0.85, 1.05];
+        m_fsvf_opt.front_svf[0].front_svf_k = [0.55, 0.70, 0.85, 1.00];
+        m_fsvf_opt.front_svf[0].front_c_lp = [0.30, -0.20, 0.15, 0.25];
+        m_fsvf_opt.front_svf[0].front_c_u = [0.35, 0.30, 0.25, 0.20];
+        m_fsvf_opt.transport_quads[0].m_tap = [0.9, 0.8, 0.7, 0.6];
+        m_fsvf_opt.transport_quads[0].m_fb_alpha = 0.65;
+        m_fsvf_opt.transport_quads[0].m_fb_beta = -0.5;
+        m_fsvf_opt.transport_quads[0].am_depth = 0.35;
+        m_fsvf_opt.transport_quads[0].eta_even = 0.20;
+        m_fsvf_opt.transport_quads[0].freeze_ortho_mix = 0.25;
+        m_fsvf_opt.transport_quads[1] = m_fsvf_opt.transport_quads[0];
+        m_fsvf_opt.transport_quads[1].m_series = [0.40, 0.0, 0.0, 0.0, 0.0, 0.0];
+        m_fsvf_opt.transport_quads[1].alpha_sum_fb = 0.22;
+        snap_model_fp16(&mut m_fsvf_opt);
+
         for (label, model) in [
             ("baseline_core", &m_base),
             ("op_p_base", &m_opp),
@@ -767,6 +784,7 @@ fn test_non_48khz_pass2_vs_sona_vm_and_ro_pole_live_master_parity() {
             ("op_t_uncoupled", &m_opt_unc),
             ("op_t_coupled", &m_opt_cpl),
             ("op_t_coupled_sub_45_7", &m_opt_cpl_sub45),
+            ("front_svf_and_op_t_v4", &m_fsvf_opt),
         ] {
             let p2 = eval_model_pass2_audio(&runner, model, &in_l, &in_r, 4).unwrap();
             let (vm_l, vm_r) = render_vm(model, Tier::Lite, false, &in_l, &in_r);
@@ -781,46 +799,84 @@ fn test_non_48khz_pass2_vs_sona_vm_and_ro_pole_live_master_parity() {
             let mut m_fd = m_opt_cpl_sub45.clone();
             m_fd.w_ro = [[0.0; 12]; 40];
             m_fd.opt_to_lr[0] = [0.35, -0.22];
-            let layout = ThetaLayout::for_pass2_joint(&m_fd, 4, 128.0);
-            let buf = eval_model_pass2_audio(&runner, &m_fd, &in_l, &in_r, 4).unwrap();
             let gl: Vec<f64> = (0..n).map(|t| ((t as f64) * 0.23).cos()).collect();
             let gr: Vec<f64> = (0..n).map(|t| ((t as f64) * 0.19).sin()).collect();
-            let grads = assemble_pass2_gradients(
-                &runner,
-                &Pass2AdjInput {
-                    model: &m_fd,
-                    in_l: &in_l,
-                    in_r: &in_r,
-                    buf: &buf,
-                    gl: &gl,
-                    gr: &gr,
-                    q_opt: layout.q_opt,
-                    k_opt: layout.k_opt,
-                },
-            )
-            .unwrap();
-            let (theta0, _) = layout.pack(&m_fd);
-            let mut gvec = vec![0.0_f64; theta0.len()];
-            layout.write_grad(&m_fd, &grads, &mut gvec);
-            let d0_idx = layout
-                .entries_kinds()
-                .iter()
-                .position(|k| matches!(k, ParamKind::OpTDelay(0, 0)))
+            type ParamPredItem = (&'static str, fn(&ParamKind) -> bool);
+            let check_fd = |m_init: &SonaModelF64,
+                            q_opt: usize,
+                            eps: f64,
+                            tol: f64,
+                            req_nz: bool,
+                            items: &[ParamPredItem]| {
+                let mut cand = m_init.clone();
+                let layout = ThetaLayout::for_pass2_joint(&cand, q_opt, 128.0);
+                let buf = eval_model_pass2_audio(&runner, &cand, &in_l, &in_r, q_opt).unwrap();
+                let grads = assemble_pass2_gradients(
+                    &runner,
+                    &Pass2AdjInput {
+                        model: &cand,
+                        in_l: &in_l,
+                        in_r: &in_r,
+                        buf: &buf,
+                        gl: &gl,
+                        gr: &gr,
+                        q_opt: layout.q_opt,
+                        k_opt: layout.k_opt,
+                    },
+                )
                 .unwrap();
-            let ana = gvec[d0_idx];
-            let eps = 1.0e-6_f64;
-            let eval_d = |delta: f64| -> f64 {
-                let mut cand = m_fd.clone();
-                cand.transport_quads[0].delay_samples[0] += delta;
-                let b = eval_model_pass2_audio(&runner, &cand, &in_l, &in_r, 4).unwrap();
-                b.pred_l().iter().zip(&gl).map(|(x, g)| x * g).sum::<f64>()
-                    + b.pred_r().iter().zip(&gr).map(|(x, g)| x * g).sum::<f64>()
+                let (theta0, _) = layout.pack(&cand);
+                let mut gvec = vec![0.0_f64; theta0.len()];
+                layout.write_grad(&cand, &grads, &mut gvec);
+                for &(lbl, pred) in items {
+                    let idx = layout.entries_kinds().iter().position(pred).unwrap();
+                    let mut eval_p = |dx: f64| -> f64 {
+                        let mut x = theta0.clone();
+                        x[idx] += dx;
+                        layout.unpack(&x, &mut cand);
+                        let b =
+                            eval_model_pass2_audio(&runner, &cand, &in_l, &in_r, q_opt).unwrap();
+                        b.pred_l().iter().zip(&gl).map(|(a, g)| a * g).sum::<f64>()
+                            + b.pred_r().iter().zip(&gr).map(|(a, g)| a * g).sum::<f64>()
+                    };
+                    let fd = (eval_p(eps) - eval_p(-eps)) / (2.0 * eps);
+                    let ana = gvec[idx];
+                    let sc = ana.abs().max(fd.abs()).max(1.0e-3);
+                    assert!(
+                        (!req_nz || ana.abs() > 1.0e-4) && (ana - fd).abs() < tol * sc,
+                        "44.1k {lbl} FD: ana={ana} fd={fd}"
+                    );
+                }
             };
-            let fd = (eval_d(eps) - eval_d(-eps)) / (2.0 * eps);
-            let scale = ana.abs().max(fd.abs()).max(1.0e-3);
-            assert!(
-                ana.abs() > 1.0e-4 && (ana - fd).abs() < 1.0e-4 * scale,
-                "44.1 kHz op_t_coupled delay_samples[0]=44.5 FD mismatch: ana={ana} fd={fd}"
+            check_fd(
+                &m_fd,
+                4,
+                1.0e-6,
+                1.0e-4,
+                true,
+                &[("delay_samples[0]=44.5", |k| {
+                    matches!(k, ParamKind::OpTDelay(0, 0))
+                })],
+            );
+            check_fd(
+                &m_fsvf_opt,
+                6,
+                2.0e-3,
+                2.0e-2,
+                false,
+                &[
+                    ("FrontSvfG(0,0)", |k| {
+                        matches!(k, ParamKind::FrontSvfG(0, 0))
+                    }),
+                    ("OpTAmDepth(0)", |k| matches!(k, ParamKind::OpTAmDepth(0))),
+                    ("OpTEtaEven(0)", |k| matches!(k, ParamKind::OpTEtaEven(0))),
+                    ("OpTMSeries(1,0)", |k| {
+                        matches!(k, ParamKind::OpTMSeries(1, 0))
+                    }),
+                    ("OpTAlphaSumFb(1)", |k| {
+                        matches!(k, ParamKind::OpTAlphaSumFb(1))
+                    }),
+                ],
             );
         }
 
