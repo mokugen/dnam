@@ -4,21 +4,24 @@
 use dnam_vm::Tier;
 
 use crate::error::TrainError;
-use crate::perceptual::{UattEvaluator, is_uatt_pair_monotone};
+use crate::perceptual::{UattEvaluator, UattTierSummary, is_uatt_pair_monotone};
 
 use super::super::super::model::{SonaModelF64, TierReadoutPrefixF64};
 use super::helpers::{
-    MonotoneEvalCtx, MonotoneState, blend_override_toward, materialize_tier_overrides,
-    others_intact, re_eval_with_ctx, snap_override_fp16_slice, tier_lufs_and_trim_ok,
+    MonotoneEvalCtx, MonotoneState, TIER_FIRS, TIER_KAUTZ, TIER_LANES, blend_override_toward,
+    commit_dirty_eval, materialize_tier_overrides, others_intact, re_eval_dirty, re_eval_with_ctx,
+    snap_override_fp16_slice, tier_lufs_and_trim_ok,
 };
 
 const UATT_TIERS: [Tier; 4] = [Tier::Lite, Tier::Full, Tier::Pro, Tier::Ultra];
 const UATT_MIN_EVAL_SAMPLES: usize = 64;
 const UATT_REPAIR_ALPHAS: &[f64] = &[0.75, 0.50, 0.25, 0.10, 0.0];
 
+type TierUattSummaries = [UattTierSummary; 4];
+
 pub(super) struct UattPairCheckers {
-    eval_l: UattEvaluator,
-    eval_r: Option<UattEvaluator>,
+    eval: UattEvaluator,
+    is_stereo: bool,
     warmup: usize,
     len: usize,
 }
@@ -36,80 +39,235 @@ impl UattPairCheckers {
             return None;
         }
         let sr = sample_rate_hz;
-        let dry_l: Vec<f64> = eval.in_l32[warmup..len]
-            .iter()
-            .map(|&v| f64::from(v))
-            .collect();
-        let eval_l = UattEvaluator::new(
-            &dry_l,
-            &eval.target_l[warmup..len],
-            &eval.target_l[warmup..len],
-            sr,
-            0.0,
-            false,
-        )
-        .ok()?;
-        let eval_r = if eval.config.stereo_out {
-            let dry_r_src = if eval.config.single_input {
-                &eval.in_l32[warmup..len]
-            } else {
-                &eval.in_r32[warmup..len]
-            };
-            let dry_r: Vec<f64> = dry_r_src.iter().map(|&v| f64::from(v)).collect();
-            UattEvaluator::new(
-                &dry_r,
-                &eval.target_r[warmup..len],
-                &eval.target_r[warmup..len],
-                sr,
-                0.0,
-                false,
-            )
-            .ok()
+        let is_stereo = eval.config.stereo_out;
+        let dry: Vec<f64> = if is_stereo && !eval.config.single_input {
+            eval.in_l32[warmup..len]
+                .iter()
+                .zip(&eval.in_r32[warmup..len])
+                .map(|(&l, &r)| 0.5 * (f64::from(l) + f64::from(r)))
+                .collect()
         } else {
-            None
+            eval.in_l32[warmup..len]
+                .iter()
+                .map(|&v| f64::from(v))
+                .collect()
         };
+        let tgt_r = if is_stereo {
+            &eval.target_r[warmup..len]
+        } else {
+            &eval.target_l[warmup..len]
+        };
+        let uatt = UattEvaluator::new(&dry, &eval.target_l[warmup..len], tgt_r, sr, 0.0, is_stereo)
+            .ok()?;
         Some(Self {
-            eval_l,
-            eval_r,
+            eval: uatt,
+            is_stereo,
             warmup,
             len,
         })
     }
 
+    pub(super) fn evaluate_tier(
+        &self,
+        tier_idx: usize,
+        render: &(Vec<f64>, Vec<f64>),
+    ) -> Result<UattTierSummary, TrainError> {
+        let tier = UATT_TIERS[tier_idx];
+        let mut ws = self.eval.new_workspace();
+        let mr = if self.is_stereo {
+            &render.1[self.warmup..self.len]
+        } else {
+            &render.0[self.warmup..self.len]
+        };
+        self.eval.evaluate_with_workspace(
+            tier,
+            &render.0[self.warmup..self.len],
+            mr,
+            false,
+            &mut ws,
+        )
+    }
+
+    pub(super) fn evaluate_all_tiers(
+        &self,
+        renders: &[(Vec<f64>, Vec<f64>); 4],
+    ) -> Result<TierUattSummaries, TrainError> {
+        let mut ws = self.eval.new_workspace();
+        let mut sums = Vec::with_capacity(4);
+        for (ti, &tier) in UATT_TIERS.iter().enumerate() {
+            let ml = &renders[ti].0[self.warmup..self.len];
+            let mr = if self.is_stereo {
+                &renders[ti].1[self.warmup..self.len]
+            } else {
+                ml
+            };
+            sums.push(
+                self.eval
+                    .evaluate_with_workspace(tier, ml, mr, false, &mut ws)?,
+            );
+        }
+        let mut iter = sums.into_iter();
+        Ok(core::array::from_fn(|_| iter.next().expect("4 tiers")))
+    }
+
+    pub(super) fn evaluate_dirty_tiers(
+        &self,
+        prev: &TierUattSummaries,
+        dirty: &[Option<(Vec<f64>, Vec<f64>)>; 4],
+    ) -> Result<TierUattSummaries, TrainError> {
+        let mut next = prev.clone();
+        for (ti, slot) in dirty.iter().enumerate() {
+            if let Some(render) = slot.as_ref() {
+                next[ti] = self.evaluate_tier(ti, render)?;
+            }
+        }
+        Ok(next)
+    }
+
+    #[cfg(test)]
     pub(super) fn check_pairs(
         &self,
         renders: &[(Vec<f64>, Vec<f64>); 4],
     ) -> Result<[bool; 4], TrainError> {
-        let mut ws_l = self.eval_l.new_workspace();
-        let mut sum_l = Vec::with_capacity(4);
-        for (ti, &tier) in UATT_TIERS.iter().enumerate() {
-            let seg = &renders[ti].0[self.warmup..self.len];
-            sum_l.push(
-                self.eval_l
-                    .evaluate_with_workspace(tier, seg, seg, false, &mut ws_l)?,
-            );
-        }
-        let mut pair_ok = [true; 4];
-        for t in 1..4 {
-            pair_ok[t] = is_uatt_pair_monotone(&sum_l[t - 1], &sum_l[t]);
-        }
-        if let Some(ref eval_r) = self.eval_r {
-            let mut ws_r = eval_r.new_workspace();
-            let mut sum_r = Vec::with_capacity(4);
-            for (ti, &tier) in UATT_TIERS.iter().enumerate() {
-                let seg = &renders[ti].1[self.warmup..self.len];
-                sum_r.push(eval_r.evaluate_with_workspace(tier, seg, seg, false, &mut ws_r)?);
-            }
-            for t in 1..4 {
-                pair_ok[t] &= is_uatt_pair_monotone(&sum_r[t - 1], &sum_r[t]);
-            }
-        }
-        Ok(pair_ok)
+        let sums = self.evaluate_all_tiers(renders)?;
+        Ok(pair_monotone_from_summaries(&sums))
     }
+}
+
+fn pair_monotone_from_summaries(sums: &TierUattSummaries) -> [bool; 4] {
+    let mut pair_ok = [true; 4];
+    for t in 1..4 {
+        pair_ok[t] = is_uatt_pair_monotone(&sums[t - 1], &sums[t]);
+    }
+    pair_ok
 }
 
 fn combined_pair_pass_count(cert_mono: &[bool; 4], uatt_mono: &[bool; 4]) -> usize {
     (1..4).filter(|&i| cert_mono[i] && uatt_mono[i]).count()
+}
+
+fn mask_override_to_parent_tier(ov: &mut TierReadoutPrefixF64, parent_tier_idx: usize) {
+    for lane in &mut ov.w_ro[TIER_LANES[parent_tier_idx]..40] {
+        *lane = [0.0; 12];
+    }
+    ov.fir_l[TIER_FIRS[parent_tier_idx]..].fill(0.0);
+    ov.fir_r[TIER_FIRS[parent_tier_idx]..].fill(0.0);
+    for k in TIER_KAUTZ[parent_tier_idx]..ov.kautz_c_re_l.len() {
+        ov.kautz_c_re_l[k] = 0.0;
+        ov.kautz_c_im_l[k] = 0.0;
+        ov.kautz_c_re_r[k] = 0.0;
+        ov.kautz_c_im_r[k] = 0.0;
+    }
+}
+
+fn blend_tier_toward_parent(
+    cand: &mut SonaModelF64,
+    tier_idx: usize,
+    hi_src: &TierReadoutPrefixF64,
+    orig_trim_t: f64,
+    alpha: f64,
+) {
+    let mut lo_src = cand.tier_overrides[tier_idx - 1]
+        .as_deref()
+        .cloned()
+        .unwrap_or_default();
+    mask_override_to_parent_tier(&mut lo_src, tier_idx - 1);
+    if tier_idx == 1 {
+        snap_override_fp16_slice(&mut lo_src, 16..32, 0..8, 4..8);
+        if alpha == 0.0
+            && let Some(ref mut prev) = cand.tier_overrides[0]
+        {
+            snap_override_fp16_slice(prev, 16..32, 0..8, 4..8);
+        }
+    } else if tier_idx == 2 {
+        snap_override_fp16_slice(&mut lo_src, 16..48, 0..12, 4..12);
+        if alpha == 0.0
+            && let Some(ref mut prev) = cand.tier_overrides[1]
+        {
+            snap_override_fp16_slice(prev, 16..48, 0..12, 4..12);
+        }
+    } else {
+        let fir_range = if alpha == 0.0 { 32..96 } else { 48..96 };
+        let k_range = if alpha == 0.0 { 8..24 } else { 12..24 };
+        snap_override_fp16_slice(&mut lo_src, fir_range.clone(), 0..24, k_range.clone());
+        if alpha == 0.0
+            && let Some(ref mut prev) = cand.tier_overrides[2]
+        {
+            snap_override_fp16_slice(prev, fir_range, 0..24, k_range);
+        }
+    }
+    let mut blended = TierReadoutPrefixF64::default();
+    blend_override_toward(&mut blended, hi_src, &lo_src, alpha);
+    cand.tier_overrides[tier_idx] = Some(Box::new(blended));
+    cand.tier_gain_trim[tier_idx] =
+        alpha * orig_trim_t + (1.0 - alpha) * cand.tier_gain_trim[tier_idx - 1];
+}
+
+struct UattRepairEnv<'a> {
+    eval: &'a MonotoneEvalCtx<'a>,
+    checkers: &'a UattPairCheckers,
+    orig_trims: &'a [f64; 4],
+}
+
+fn repair_tier_pair_dirty(
+    model: &mut SonaModelF64,
+    env: &UattRepairEnv<'_>,
+    t: usize,
+    require_others_intact: bool,
+    state: &mut MonotoneState,
+    uatt_sums: &mut TierUattSummaries,
+    uatt_ok: &mut [bool; 4],
+) -> bool {
+    let hi_src = model.tier_overrides[t]
+        .as_deref()
+        .cloned()
+        .unwrap_or_default();
+    let base_passes = combined_pair_pass_count(&state.cert.pair_monotone, uatt_ok);
+    for &alpha in UATT_REPAIR_ALPHAS {
+        let mut cand = model.clone();
+        blend_tier_toward_parent(&mut cand, t, &hi_src, env.orig_trims[t], alpha);
+        let dirty_mask = (1_u8 << t) | (1_u8 << (t - 1));
+        let Ok(res) = re_eval_dirty(&mut cand, env.eval, state, dirty_mask) else {
+            continue;
+        };
+        let ultra_preserved = (t == 3 && !state.cert.tier_reports[3].meets_floor)
+            || res.cert.tier_reports[3].besr_db
+                <= state.cert.tier_reports[3].besr_db + if t == 3 { 0.5 } else { 0.1 };
+        let others_ok = !require_others_intact || others_intact(&state.cert, &res.cert, t);
+        let trim_range = if t == 3 { 1..=3 } else { t..=t };
+        let composite_floor_ok =
+            !state.cert.tier_reports[t].meets_floor || res.cert.tier_reports[t].meets_floor;
+        if !others_ok
+            || !ultra_preserved
+            || !composite_floor_ok
+            || !tier_lufs_and_trim_ok(
+                &cand,
+                env.orig_trims,
+                &res.cert,
+                env.eval.config,
+                trim_range,
+                false,
+            )
+        {
+            continue;
+        }
+        let Ok(cand_sums) = env
+            .checkers
+            .evaluate_dirty_tiers(uatt_sums, &res.dirty_renders)
+        else {
+            continue;
+        };
+        let cand_uatt = pair_monotone_from_summaries(&cand_sums);
+        let cand_passes = combined_pair_pass_count(&res.cert.pair_monotone, &cand_uatt);
+        let target_ok = res.cert.pair_monotone[t] && cand_uatt[t];
+        if (target_ok || cand_passes > base_passes) && commit_dirty_eval(state, res).is_ok() {
+            *model = cand;
+            *uatt_sums = cand_sums;
+            *uatt_ok = cand_uatt;
+            return true;
+        }
+    }
+    false
 }
 
 pub(super) fn repair_uatt_pair_violations(
@@ -120,8 +278,9 @@ pub(super) fn repair_uatt_pair_violations(
     let Some(checkers) = UattPairCheckers::try_new(eval, model.sample_rate_hz) else {
         return Ok(state);
     };
-    let mut uatt_ok = checkers.check_pairs(&state.final_bundle.renders)?;
-    if uatt_ok[1..].iter().all(|&ok| ok) {
+    let mut uatt_sums = checkers.evaluate_all_tiers(&state.final_bundle.renders)?;
+    let mut uatt_ok = pair_monotone_from_summaries(&uatt_sums);
+    if state.cert.pair_monotone[1..].iter().all(|&m| m) && uatt_ok[1..].iter().all(|&ok| ok) {
         return Ok(state);
     }
 
@@ -131,9 +290,15 @@ pub(super) fn repair_uatt_pair_violations(
         state.final_bin = b;
         state.final_bundle = bdl;
         state.cert = c;
-        uatt_ok = checkers.check_pairs(&state.final_bundle.renders)?;
+        uatt_sums = checkers.evaluate_all_tiers(&state.final_bundle.renders)?;
+        uatt_ok = pair_monotone_from_summaries(&uatt_sums);
     }
 
+    let env = UattRepairEnv {
+        eval,
+        checkers: &checkers,
+        orig_trims: &orig_trims,
+    };
     for _round in 0..2 {
         if uatt_ok[1..].iter().all(|&ok| ok) {
             break;
@@ -143,67 +308,51 @@ pub(super) fn repair_uatt_pair_violations(
             if state.cert.pair_monotone[t] && uatt_ok[t] {
                 continue;
             }
-            let hi_src = model.tier_overrides[t]
-                .as_deref()
-                .cloned()
-                .unwrap_or_default();
-            let mut lo_src = model.tier_overrides[t - 1]
-                .as_deref()
-                .cloned()
-                .unwrap_or_default();
-            let base_passes = combined_pair_pass_count(&state.cert.pair_monotone, &uatt_ok);
-
-            for &alpha in UATT_REPAIR_ALPHAS {
-                let mut cand = model.clone();
-                if t == 1 {
-                    snap_override_fp16_slice(&mut lo_src, 16..32, 0..8, 4..8);
-                    if let Some(ref mut prev) = cand.tier_overrides[0] {
-                        snap_override_fp16_slice(prev, 16..32, 0..8, 4..8);
-                    }
-                } else if t == 2 {
-                    snap_override_fp16_slice(&mut lo_src, 16..48, 0..12, 4..12);
-                    if let Some(ref mut prev) = cand.tier_overrides[1] {
-                        snap_override_fp16_slice(prev, 16..48, 0..12, 4..12);
-                    }
-                } else {
-                    snap_override_fp16_slice(&mut lo_src, 32..96, 0..24, 8..24);
-                    if let Some(ref mut prev) = cand.tier_overrides[2] {
-                        snap_override_fp16_slice(prev, 32..96, 0..24, 8..24);
-                    }
-                }
-                let mut blended = TierReadoutPrefixF64::default();
-                blend_override_toward(&mut blended, &hi_src, &lo_src, alpha);
-                cand.tier_overrides[t] = Some(Box::new(blended));
-                cand.tier_gain_trim[t] =
-                    alpha * orig_trims[t] + (1.0 - alpha) * model.tier_gain_trim[t - 1];
-
-                let Ok((b, bdl, c)) = re_eval_with_ctx(&mut cand, eval) else {
-                    continue;
-                };
-                let Ok(cand_uatt) = checkers.check_pairs(&bdl.renders) else {
-                    continue;
-                };
-                let cand_passes = combined_pair_pass_count(&c.pair_monotone, &cand_uatt);
-                let target_ok = c.pair_monotone[t] && cand_uatt[t];
-                let ultra_preserved =
-                    t == 3 || c.tier_reports[3].besr_db <= state.cert.tier_reports[3].besr_db + 0.1;
-                if (target_ok || cand_passes > base_passes)
-                    && others_intact(&state.cert, &c, t)
-                    && ultra_preserved
-                    && tier_lufs_and_trim_ok(&cand, &orig_trims, &c, eval.config, t..=t, false)
-                {
-                    *model = cand;
-                    state.final_bin = b;
-                    state.final_bundle = bdl;
-                    state.cert = c;
-                    uatt_ok = cand_uatt;
-                    changed = true;
-                    break;
-                }
-            }
+            changed |= repair_tier_pair_dirty(
+                model,
+                &env,
+                t,
+                true,
+                &mut state,
+                &mut uatt_sums,
+                &mut uatt_ok,
+            );
         }
         if !changed {
             break;
+        }
+    }
+
+    // When `t == 3` (`Ultra`) shifts `lufs_ultra`, recalibrating lower tier LUFS trims can
+    // invalidate `Lite <= Full`; run one bounded top-down then bottom-up dirty sweep.
+    if !state.cert.pair_monotone[1..].iter().all(|&ok| ok) || !uatt_ok[1..].iter().all(|&ok| ok) {
+        for t in (1..=3).rev() {
+            if state.cert.pair_monotone[t] && uatt_ok[t] {
+                continue;
+            }
+            let _ = repair_tier_pair_dirty(
+                model,
+                &env,
+                t,
+                false,
+                &mut state,
+                &mut uatt_sums,
+                &mut uatt_ok,
+            );
+        }
+        for t in 1..=3 {
+            if state.cert.pair_monotone[t] && uatt_ok[t] {
+                continue;
+            }
+            let _ = repair_tier_pair_dirty(
+                model,
+                &env,
+                t,
+                false,
+                &mut state,
+                &mut uatt_sums,
+                &mut uatt_ok,
+            );
         }
     }
 
@@ -263,7 +412,7 @@ mod tests {
             MonotoneEvalCtx::new((&in_l, &in_r), (&in_l, &in_r), 64, &gaps, cfg_stereo, sr)
                 .unwrap();
         let checker = UattPairCheckers::try_new(&ctx_stereo, sr).expect("stereo checker");
-        assert!(checker.eval_r.is_some());
+        assert!(checker.is_stereo);
 
         let cfg_single = Pass5EmitConfig {
             stereo_out: true,

@@ -8,6 +8,27 @@ use dnam_vm::Tier;
 use crate::perceptual::erblet::{N_ERB_BANDS, dnpr_erb_bin_index};
 use crate::perceptual::uatt::domains::UattDomainMetrics;
 
+/// Minimum target repeatability phase coherence (`gamma_phase^2`) treated as phase-coherent.
+pub const PHASE_COHERENCE_COHERENT_MIN: f64 = 0.15;
+
+/// Fail-closed phase-coherence gate: non-finite values (`NaN`, `±inf`) and values `<= 0.15`
+/// return `false` (`incoherent`).
+#[inline]
+#[must_use]
+pub const fn is_phase_coherent(phase_coherence: f64) -> bool {
+    phase_coherence.is_finite() && phase_coherence > PHASE_COHERENCE_COHERENT_MIN
+}
+
+/// Single-precision (`f32`) fail-closed phase-coherence gate matching `0.15_f32` manifest fields
+/// without upward `f32 -> f64` rounding flipping the `<= 0.15` boundary.
+#[inline]
+#[must_use]
+pub const fn is_phase_coherent_f32(phase_coherence: f32) -> bool {
+    phase_coherence.is_finite() && phase_coherence > (PHASE_COHERENCE_COHERENT_MIN as f32)
+}
+
+const _: () = assert!(PHASE_COHERENCE_COHERENT_MIN > 0.0 && PHASE_COHERENCE_COHERENT_MIN < 1.0);
+
 /// Normative internal CI ceilings for one SONA v4.0 tier across all 8 UATT domains
 /// (`psychoacoustic_quality_and_tiers.md` §4).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -315,7 +336,7 @@ impl UattSummary {
                 && domains.stereo_ipd_err <= th.ipd_err
                 && domains.stereo_ild_stat_db <= th.ild_db
                 && domains.stereo_ild_mod_db <= th.ild_db);
-        let phase_ok = phase_coherence <= 0.15 || domains.phase_lock_db <= phase_ceil;
+        let phase_ok = !is_phase_coherent(phase_coherence) || domains.phase_lock_db <= phase_ceil;
         let meets = domains.tone_ltas_db <= ltas_ceil
             && domains.tone_zmax_db <= th.zone_worst_db
             && domains.harm_fine_db <= th.harm_fine_db
@@ -375,7 +396,11 @@ impl UattSummary {
                 ultrasonic_db: domains.ultrasonic_db as f32,
             },
             repeatability: TierRepeatabilityFidelity {
-                phase_coherence: phase_coherence.clamp(0.0, 1.0) as f32,
+                phase_coherence: if phase_coherence.is_finite() {
+                    phase_coherence.clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                },
                 env_repeat_db: env_repeat_db as f32,
             },
             meets_reference_profile: meets,
@@ -534,5 +559,24 @@ mod tests {
         nan_skew[1].domains.skew_amp_err = 0.0;
         nan_skew[0].domains.skew_slope_err = f64::NAN;
         assert!(!is_uatt_pair_monotone(&nan_skew[0], &nan_skew[1]));
+
+        assert!(!is_phase_coherent(f64::NAN));
+        assert!(!is_phase_coherent(f64::INFINITY));
+        assert!(!is_phase_coherent(f64::NEG_INFINITY));
+        assert!(!is_phase_coherent(PHASE_COHERENCE_COHERENT_MIN));
+        assert!(is_phase_coherent(PHASE_COHERENCE_COHERENT_MIN + 1.0e-6));
+        assert!(!is_phase_coherent_f32(f32::NAN));
+        assert!(!is_phase_coherent_f32(PHASE_COHERENCE_COHERENT_MIN as f32));
+        assert!(is_phase_coherent_f32(
+            (PHASE_COHERENCE_COHERENT_MIN as f32) + 1.0e-4
+        ));
+        let bad_phase_domains = UattDomainMetrics {
+            phase_lock_db: -5.0,
+            ..Default::default()
+        };
+        let nan_sum =
+            UattSummary::from_domains(Tier::Lite, bad_phase_domains, f64::NAN, 0.0, true, false);
+        assert_eq!(nan_sum.profile.repeatability.phase_coherence, 0.0);
+        assert!(nan_sum.meets_reference_profile);
     }
 }

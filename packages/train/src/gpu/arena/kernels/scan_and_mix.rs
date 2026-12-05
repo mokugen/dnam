@@ -178,7 +178,7 @@ pub(in super::super) fn fused_core_scan_256(
         (encoder, vec![rb_ckpt, rb_feat])
     };
 
-    let out = finish_readbacks(ctx, encoder, staging, &st_guard)?;
+    let out = finish_readbacks(ctx, encoder, staging, &mut st_guard)?;
     drop(st_guard);
     Ok(FusedCoreScanOutput {
         tile_checkpoints: read_vec4_vec(&out[0])?,
@@ -391,7 +391,7 @@ pub(in super::super) fn adjoint_scan_256(
         (encoder, vec![rb_du, rb_pg, rb_exit])
     };
 
-    let out = finish_readbacks(ctx, encoder, staging, &st_guard)?;
+    let out = finish_readbacks(ctx, encoder, staging, &mut st_guard)?;
     drop(st_guard);
     Ok(AdjointScanOutput {
         d_loss_d_inputs: read_vec4_vec(&out[0])?,
@@ -565,7 +565,7 @@ pub(in super::super) fn tile_mix_fwd_adj(
         (encoder, vec![rb])
     };
 
-    let out = finish_readbacks(ctx, encoder, staging, &st_guard)?;
+    let out = finish_readbacks(ctx, encoder, staging, &mut st_guard)?;
     drop(st_guard);
     Ok(match u.dir_mode {
         TILE_MIX_DIR_FORWARD => TileMixOutput {

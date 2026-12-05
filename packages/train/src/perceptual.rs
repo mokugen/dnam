@@ -32,10 +32,11 @@ pub use registers::{
     SKEW_VAR_EPS, compute_5view_skews, eval_5view_skew_loss_and_vjp, view_skew_loss_and_vjp,
 };
 pub use uatt::{
-    ACTIVE_FLOOR_REL_SQ, PLUS_ONE_DB_SAFETY_LINEAR, TierArtifactsFidelity, TierDynamicsFidelity,
-    TierFidelityProfile, TierModulationAmFidelity, TierPitchMotionFidelity,
-    TierRepeatabilityFidelity, TierStereoFidelity, TierToneFidelity, TierWaveshapeFidelity,
-    UattCertTargetCache, UattDomainMetrics, UattDryGuide, UattEvalWorkspace, UattEvaluator,
-    UattFastCertMetrics, UattRepeatabilityBaseline, UattThresholds, UattTierSummary,
-    check_uatt_adjacent_monotone, is_uatt_pair_monotone, project_36erb_to_dnpr_q20_i8,
+    ACTIVE_FLOOR_REL_SQ, PHASE_COHERENCE_COHERENT_MIN, PLUS_ONE_DB_SAFETY_LINEAR,
+    TierArtifactsFidelity, TierDynamicsFidelity, TierFidelityProfile, TierModulationAmFidelity,
+    TierPitchMotionFidelity, TierRepeatabilityFidelity, TierStereoFidelity, TierToneFidelity,
+    TierWaveshapeFidelity, UattCertTargetCache, UattDomainMetrics, UattDryGuide, UattEvalWorkspace,
+    UattEvaluator, UattFastCertMetrics, UattRepeatabilityBaseline, UattThresholds, UattTierSummary,
+    check_uatt_adjacent_monotone, is_phase_coherent, is_phase_coherent_f32, is_uatt_pair_monotone,
+    project_36erb_to_dnpr_q20_i8,
 };

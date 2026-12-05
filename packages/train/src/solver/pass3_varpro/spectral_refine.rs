@@ -1,5 +1,5 @@
-//! Bounded adaptive-ridge Cholesky solving, stopband-safe EMR `MM-Cholesky`, 33-band stereo
-//! `LTAS` KKT refinement, and MSE-guarded Gram coordinate snapping for Pass-3 `VarPro`
+//! Bounded adaptive-ridge Cholesky solving, stopband-safe EMR `MM-Cholesky`, 36-band stereo
+//! ERB `LTAS` KKT/SQP refinement, and Gram coordinate snapping for Pass-3 `VarPro`
 //! (`ref[train.pipeline.nested-varpro-schur]`, `ref[qual.tiers.floors-not-stopping-criteria]`).
 
 mod ridge_solve;
@@ -7,24 +7,29 @@ mod welch_kkt;
 
 use core::cell::RefCell;
 
+#[cfg(test)]
+use ridge_solve::within_6db_and_bounds;
+pub(super) use ridge_solve::{
+    LinearFirCheck, fir_nyquist_band_within_6db, solve_bounded_uplo_u_with_fir,
+    solve_diag_ridge_uplo_u,
+};
 use ridge_solve::{
     MAX_CANDIDATE_ABS_BEFORE_SNAP, MIN_RIDGE_ABS_FLOOR, build_scale_invariant_diag_ridge,
-    within_6db_and_bounds,
+    within_6db_and_bounds_with_fir,
 };
-pub(super) use ridge_solve::{
-    compute_channel_hf_mse, compute_channel_mse, solve_bounded_uplo_u, solve_diag_ridge_uplo_u,
+use welch_kkt::{
+    ErbSqpParams, eval_total_pred_uatt_metrics, polish_weights_erb36_sqp_kkt,
+    preserves_dyn_and_coherent_phase_lock,
 };
-use welch_kkt::{WelchSqpParams, polish_weights_welch33_sqp_kkt};
-pub(super) use welch_kkt::{
-    eval_total_pred_erb36_tilt_db, eval_total_pred_welch33_tilt_db, reconstruct_total_pred,
-};
+pub(super) use welch_kkt::{eval_total_pred_erb36_tilt_db, reconstruct_total_pred};
 
 use crate::control::clamp::{MAX_GAIN_6DB_LIN, evaluate_readout_spectral_magnitudes};
 use crate::linalg::spectral_kkt::{
     EmrMmConfig, EmrSpectralProblem, LtasKktConfig, solve_emr_mm_cholesky, solve_ltas_newton_kkt,
 };
-use crate::losses::{Welch33TargetCache, canonical_ltas_33_centers_hz};
-use crate::perceptual::uatt::UattCertTargetCache;
+use crate::losses::canonical_ltas_33_centers_hz;
+use crate::perceptual::is_phase_coherent;
+use crate::perceptual::uatt::{UattCertTargetCache, UattFastCertMetrics};
 use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
 use super::gram_snap::{
@@ -32,12 +37,11 @@ use super::gram_snap::{
     snap_weights_gram_coordinate,
 };
 
-/// Canonical per-tier 33-band LTAS max tilt limits `[Lite, Full, Pro, Ultra]` in dB
+/// Canonical per-tier 36-ERB LTAS max tilt short-circuit budgets `[Lite, Full, Pro, Ultra]` in dB
 /// (`ref[qual.tiers.floors-not-stopping-criteria]`).
-pub(super) const TIER_LTAS_TILT_BUDGET_DB: [f64; 4] = [0.75, 0.35, 0.15, 0.10];
-/// Aspiration per-tier 33-band LTAS KKT polish targets so higher tiers actively polish residual
-/// HF ridge droop instead of stopping at hard floors (`ref[qual.tiers.floors-not-stopping-criteria]`).
-const TIER_LTAS_POLISH_TARGET_DB: [f64; 4] = [0.08, 0.05, 0.03, 0.02];
+pub(super) const TIER_LTAS_TILT_BUDGET_DB: [f64; 4] = [0.20, 0.05, 0.03, 0.02];
+/// Aspiration per-tier ERB-LTAS KKT polish targets so upper tiers actively polish HF droop.
+const TIER_LTAS_POLISH_TARGET_DB: [f64; 4] = [0.10, 0.04, 0.025, 0.015];
 
 const _: () = assert!(
     TIER_LTAS_POLISH_TARGET_DB[0] > TIER_LTAS_POLISH_TARGET_DB[1]
@@ -45,6 +49,8 @@ const _: () = assert!(
         && TIER_LTAS_POLISH_TARGET_DB[2] > TIER_LTAS_POLISH_TARGET_DB[3]
         && TIER_LTAS_POLISH_TARGET_DB[3] > 0.0
         && TIER_LTAS_POLISH_TARGET_DB[0] < TIER_LTAS_TILT_BUDGET_DB[0]
+        && TIER_LTAS_POLISH_TARGET_DB[1] < TIER_LTAS_TILT_BUDGET_DB[1]
+        && TIER_LTAS_POLISH_TARGET_DB[2] < TIER_LTAS_TILT_BUDGET_DB[2]
         && TIER_LTAS_POLISH_TARGET_DB[3] < TIER_LTAS_TILT_BUDGET_DB[3]
 );
 
@@ -54,11 +60,13 @@ pub(super) struct ChannelSpectralCtx<'a> {
     pub feats_post: &'a [f32],
     pub tgts_post: &'a [f32],
     pub raw_target_post: Option<&'a [f32]>,
-    pub welch_cache: Option<&'a Welch33TargetCache>,
     pub erb_cache: Option<&'a RefCell<UattCertTargetCache>>,
+    pub phase_coherence: f64,
+    pub reg_coherent: [bool; 3],
     pub sr_hz: f64,
     pub ro_pole_48k: f64,
     pub active_fir_taps: usize,
+    pub pre_conv_u_gain: f64,
     pub emit_prefix_overrides: bool,
     pub used_rel: f64,
 }
@@ -77,9 +85,33 @@ struct KktResnapCtx<'a> {
     act_im: &'a [f64],
     lambda_diag: &'a [f64],
     col_specs: &'a [ColWireSpec],
-    best_mse: f64,
+    base_uatt: Option<&'a UattFastCertMetrics>,
+    best_quad: f64,
+    tgt_energy_half: f64,
     tilt_budget: f64,
     base_within_6db: bool,
+}
+
+/// Evaluates `0.5 ||F w - y||^2 = 0.5 w^T G w - w^T rhs + 0.5 ||y||^2` (`O(dim^2)`).
+#[inline]
+fn eval_gram_quad_surrogate(
+    w: &[f64],
+    gram_sub: &[f64],
+    rhs_sub: &[f64],
+    tgt_energy_half: f64,
+    dim: usize,
+) -> f64 {
+    let mut dot = 0.0_f64;
+    let mut quad = 0.0_f64;
+    for j in 0..dim {
+        let wj = w[j];
+        dot += wj * rhs_sub[j];
+        quad += 0.5 * wj * wj * gram_sub[uplo_u_index(j, j)];
+        for i in 0..j {
+            quad += w[i] * wj * gram_sub[uplo_u_index(i, j)];
+        }
+    }
+    (quad - dot + tgt_energy_half).max(0.0)
 }
 
 fn eval_act_max_tilt_db(
@@ -109,7 +141,7 @@ fn try_damped_kkt_resnap(
     fallback_tilt: f64,
 ) -> Option<Vec<f64>> {
     let ridge = p.scalar_ridge.max(MIN_RIDGE_ABS_FLOOR);
-    let target_tilt = (TIER_LTAS_TILT_BUDGET_DB[p.tier_idx] * 0.85).max(0.05);
+    let target_tilt = (TIER_LTAS_TILT_BUDGET_DB[p.tier_idx] * 0.85).max(0.015);
     let kkt2 = solve_ltas_newton_kkt(
         p.dim,
         p.n_act,
@@ -125,12 +157,18 @@ fn try_damped_kkt_resnap(
         },
     )
     .ok()?;
+    let fir_check = Some(LinearFirCheck {
+        tier_idx: p.tier_idx,
+        active_fir_taps: p.ctx.active_fir_taps,
+        pre_conv_u_gain: p.ctx.pre_conv_u_gain,
+    });
     if !kkt2.weights.iter().all(|v| v.is_finite())
-        || !within_6db_and_bounds(
+        || !within_6db_and_bounds_with_fir(
             &kkt2.weights,
             p.ctx.ro_pole_48k,
             p.ctx.sr_hz,
             MAX_CANDIDATE_ABS_BEFORE_SNAP,
+            fir_check,
         )
     {
         return None;
@@ -138,19 +176,46 @@ fn try_damped_kkt_resnap(
     let resnapped =
         snap_weights_gram_coordinate(&kkt2.weights, p.gram_sub, p.lambda_diag, p.col_specs);
     let within = !p.base_within_6db
-        || within_6db_and_bounds(
+        || within_6db_and_bounds_with_fir(
             &resnapped,
             p.ctx.ro_pole_48k,
             p.ctx.sr_hz,
             MAX_CANDIDATE_ABS_BEFORE_SNAP,
+            fir_check,
         );
     if !resnapped.iter().all(|v| v.is_finite()) || !within {
         return None;
     }
+    if let (Some(base_m), Some(raw_post), Some(erb_cell)) =
+        (p.base_uatt, p.ctx.raw_target_post, p.ctx.erb_cache)
+    {
+        let cand_m = eval_total_pred_uatt_metrics(
+            &mut erb_cell.borrow_mut(),
+            raw_post,
+            p.ctx.tgts_post,
+            p.ctx.feats_post,
+            &resnapped,
+            p.ctx.phase_coherence,
+            p.ctx.reg_coherent,
+        )?;
+        if preserves_dyn_and_coherent_phase_lock(
+            &cand_m,
+            base_m,
+            p.ctx.phase_coherence,
+            p.ctx.reg_coherent,
+        ) && (cand_m.tone_ltas_db <= p.tilt_budget
+            || cand_m.tone_ltas_db < snap_tilt.min(fallback_tilt))
+        {
+            return Some(resnapped);
+        }
+        return None;
+    }
     let resnap_tilt = eval_act_max_tilt_db(&resnapped, p.act_re, p.act_im, p.act_amps, p.dim);
-    let resnap_mse = compute_channel_mse(&resnapped, p.ctx.feats_post, p.ctx.tgts_post, p.dim);
+    let resnap_quad =
+        eval_gram_quad_surrogate(&resnapped, p.gram_sub, p.rhs_sub, p.tgt_energy_half, p.dim);
+    let quad_slack = p.best_quad * 0.5 + 1.0e-12;
     if (resnap_tilt <= p.tilt_budget || resnap_tilt < snap_tilt.min(fallback_tilt))
-        && resnap_mse <= p.best_mse * 1.5 + 1.0e-12
+        && resnap_quad <= p.best_quad + quad_slack
     {
         Some(resnapped)
     } else {
@@ -158,8 +223,26 @@ fn try_damped_kkt_resnap(
     }
 }
 
-/// Applies stopband-safe EMR `MM-Cholesky`, active-band 33-band `LTAS` KKT refinement, and
-/// MSE-guarded Gram coordinate `fp16`/`f32` snapping for one channel/tier.
+fn eval_cand_uatt(ctx: &ChannelSpectralCtx<'_>, weights: &[f64]) -> Option<UattFastCertMetrics> {
+    let (Some(raw_post), Some(erb_cell)) = (ctx.raw_target_post, ctx.erb_cache) else {
+        return None;
+    };
+    if raw_post.len() != ctx.tgts_post.len() {
+        return None;
+    }
+    eval_total_pred_uatt_metrics(
+        &mut erb_cell.borrow_mut(),
+        raw_post,
+        ctx.tgts_post,
+        ctx.feats_post,
+        weights,
+        ctx.phase_coherence,
+        ctx.reg_coherent,
+    )
+}
+
+/// Applies early-exit ERB short-circuit, stopband-safe EMR `MM-Cholesky`, active-band Newton/SQP
+/// `LTAS` KKT refinement, and Gram coordinate `fp16`/`f32` snapping for one channel/tier.
 pub(super) fn refine_channel_tier_emr_and_ltas_kkt(
     base_weights: &[f64],
     dim: usize,
@@ -167,13 +250,45 @@ pub(super) fn refine_channel_tier_emr_and_ltas_kkt(
     ctx: &ChannelSpectralCtx<'_>,
 ) -> Vec<f64> {
     let m = ctx.tgts_post.len();
-    let dft_len = m.min(2_048);
-    let centers = canonical_ltas_33_centers_hz();
-    let n_bands = centers.len();
     let packed_sub = uplo_u_packed_len(dim);
     let gram_sub = &ctx.gram[..packed_sub];
     let rhs_sub = &ctx.rhs[..dim];
+    let (lambda_diag, scalar_ridge) = build_scale_invariant_diag_ridge(gram_sub, dim, ctx.used_rel);
+    let col_specs =
+        build_tier_col_wire_specs(tier_idx, ctx.active_fir_taps, ctx.emit_prefix_overrides);
+    let fir_check = Some(LinearFirCheck {
+        tier_idx,
+        active_fir_taps: ctx.active_fir_taps,
+        pre_conv_u_gain: ctx.pre_conv_u_gain,
+    });
+    let within_6db = |w: &[f64]| -> bool {
+        within_6db_and_bounds_with_fir(
+            w,
+            ctx.ro_pole_48k,
+            ctx.sr_hz,
+            MAX_CANDIDATE_ABS_BEFORE_SNAP,
+            fir_check,
+        )
+    };
+    let base_within_6db = within_6db(base_weights);
 
+    // Fast short-circuit: when G_ERB + fp16 snap already satisfies TIER_LTAS_TILT_BUDGET_DB[ti]
+    // and coherent phase_lock_db <= -55 dB, return immediately without launching EMR/SQP.
+    let coherent = is_phase_coherent(ctx.phase_coherence) && ctx.reg_coherent.iter().any(|&r| r);
+    let init_snapped =
+        snap_weights_gram_coordinate(base_weights, gram_sub, &lambda_diag, &col_specs);
+    if init_snapped.iter().all(|v| v.is_finite())
+        && (!base_within_6db || within_6db(&init_snapped))
+        && let Some(snap_m) = eval_cand_uatt(ctx, &init_snapped)
+        && snap_m.tone_ltas_db <= TIER_LTAS_TILT_BUDGET_DB[tier_idx]
+        && (!coherent || (snap_m.phase_lock_db.is_finite() && snap_m.phase_lock_db <= -55.0))
+    {
+        return init_snapped;
+    }
+
+    let dft_len = m.min(2_048);
+    let centers = canonical_ltas_33_centers_hz();
+    let n_bands = centers.len();
     let mut basis_re_all = vec![0.0_f64; n_bands * dim];
     let mut basis_im_all = vec![0.0_f64; n_bands * dim];
     let mut tgt_re_all = vec![0.0_f64; n_bands];
@@ -232,8 +347,6 @@ pub(super) fn refine_channel_tier_emr_and_ltas_kkt(
     let active_indices: Vec<usize> = (0..n_bands)
         .filter(|&b| band_amps_all[b] >= passband_floor)
         .collect();
-    // Only treat an unenergetic output band as a true stopband if the input basis had energy there
-    // (otherwise Schoukens-Pintelon Law 0.C mains-hum masked bins are misread as stopbands).
     let stop_indices: Vec<usize> = (0..n_bands)
         .filter(|&b| {
             band_amps_all[b] < passband_floor
@@ -260,21 +373,6 @@ pub(super) fn refine_channel_tier_emr_and_ltas_kkt(
         act_amps.push(band_amps_all[b]);
     }
 
-    let eval_max_tilt_db = |w: &[f64]| -> f64 {
-        let mut mx = 0.0_f64;
-        for b_loc in 0..n_act {
-            let (mut pr, mut pi) = (0.0_f64, 0.0_f64);
-            for (col, &wc) in w.iter().enumerate().take(dim) {
-                pr += wc * act_re[b_loc * dim + col];
-                pi += wc * act_im[b_loc * dim + col];
-            }
-            let p_amp = (pr * pr + pi * pi).sqrt().max(1.0e-12);
-            let t_amp = act_amps[b_loc].max(1.0e-9);
-            mx = mx.max((20.0 * (p_amp / t_amp).log10()).abs());
-        }
-        mx
-    };
-
     let eval_stopband_power = |w: &[f64]| -> f64 {
         let mut pwr = 0.0_f64;
         for &b in &stop_indices {
@@ -288,14 +386,21 @@ pub(super) fn refine_channel_tier_emr_and_ltas_kkt(
         pwr
     };
 
-    let within_6db = |w: &[f64]| -> bool {
-        within_6db_and_bounds(w, ctx.ro_pole_48k, ctx.sr_hz, MAX_CANDIDATE_ABS_BEFORE_SNAP)
-    };
-
-    let base_mse = compute_channel_mse(base_weights, ctx.feats_post, ctx.tgts_post, dim);
+    let tgt_energy_half = 0.5
+        * ctx
+            .tgts_post
+            .iter()
+            .map(|&v| f64::from(v) * f64::from(v))
+            .sum::<f64>();
+    let base_uatt = eval_cand_uatt(ctx, base_weights);
     let mut best_w = base_weights[..dim].to_vec();
-    let mut best_mse = base_mse;
-    let mut best_tilt = eval_max_tilt_db(&best_w);
+    let mut best_quad = eval_gram_quad_surrogate(&best_w, gram_sub, rhs_sub, tgt_energy_half, dim);
+    let mut best_uatt = base_uatt;
+    let mut best_tilt = base_uatt.map_or_else(
+        || eval_act_max_tilt_db(&best_w, &act_re, &act_im, &act_amps, dim),
+        |m_u| m_u.tone_ltas_db,
+    );
+    let mut best_phase = base_uatt.map_or(f64::INFINITY, |m_u| m_u.phase_lock_db);
     let mut best_stop_pwr = eval_stopband_power(&best_w);
 
     if !stop_indices.is_empty() && dft_len >= 64 {
@@ -311,25 +416,50 @@ pub(super) fn refine_channel_tier_emr_and_ltas_kkt(
                 }
             }
         }
-        if let Ok((cand, _)) =
-            solve_bounded_uplo_u(&g_stop, rhs_sub, dim, ctx.ro_pole_48k, ctx.sr_hz)
-            && within_6db(&cand)
+        if let Ok((cand, _)) = solve_bounded_uplo_u_with_fir(
+            &g_stop,
+            rhs_sub,
+            dim,
+            ctx.ro_pole_48k,
+            ctx.sr_hz,
+            fir_check,
+        ) && within_6db(&cand)
         {
-            let cand_mse = compute_channel_mse(&cand, ctx.feats_post, ctx.tgts_post, dim);
-            let cand_tilt = eval_max_tilt_db(&cand);
             let cand_stop_pwr = eval_stopband_power(&cand);
-            let tilt_ok = active_indices.is_empty()
-                || cand_tilt <= best_tilt.max(TIER_LTAS_TILT_BUDGET_DB[tier_idx]) + 0.05;
-            if cand_stop_pwr < best_stop_pwr && cand_mse <= best_mse * 1.15 + 1.0e-12 && tilt_ok {
-                best_w = cand;
-                best_mse = cand_mse;
-                best_tilt = cand_tilt;
-                best_stop_pwr = cand_stop_pwr;
+            if cand_stop_pwr < best_stop_pwr {
+                let cand_u = eval_cand_uatt(ctx, &cand);
+                let uatt_ok = match (cand_u, base_uatt) {
+                    (Some(cm), Some(bm)) => {
+                        preserves_dyn_and_coherent_phase_lock(
+                            &cm,
+                            &bm,
+                            ctx.phase_coherence,
+                            ctx.reg_coherent,
+                        ) && (active_indices.is_empty()
+                            || cm.tone_ltas_db
+                                <= best_tilt.max(TIER_LTAS_TILT_BUDGET_DB[tier_idx]) + 0.05)
+                    }
+                    _ => {
+                        let cand_t = eval_act_max_tilt_db(&cand, &act_re, &act_im, &act_amps, dim);
+                        active_indices.is_empty()
+                            || cand_t <= best_tilt.max(TIER_LTAS_TILT_BUDGET_DB[tier_idx]) + 0.05
+                    }
+                };
+                if uatt_ok {
+                    best_w = cand;
+                    best_quad =
+                        eval_gram_quad_surrogate(&best_w, gram_sub, rhs_sub, tgt_energy_half, dim);
+                    best_uatt = cand_u;
+                    best_tilt = cand_u.map_or_else(
+                        || eval_act_max_tilt_db(&best_w, &act_re, &act_im, &act_amps, dim),
+                        |cm| cm.tone_ltas_db,
+                    );
+                    best_phase = cand_u.map_or(f64::INFINITY, |cm| cm.phase_lock_db);
+                    best_stop_pwr = cand_stop_pwr;
+                }
             }
         }
     }
-
-    let (lambda_diag, scalar_ridge) = build_scale_invariant_diag_ridge(gram_sub, dim, ctx.used_rel);
 
     if n_act >= 2
         && let Ok(emr) = solve_emr_mm_cholesky(
@@ -349,15 +479,49 @@ pub(super) fn refine_channel_tier_emr_and_ltas_kkt(
         )
         && within_6db(&emr.weights)
     {
-        let emr_mse = compute_channel_mse(&emr.weights, ctx.feats_post, ctx.tgts_post, dim);
-        let emr_tilt = eval_max_tilt_db(&emr.weights);
         let emr_stop_pwr = eval_stopband_power(&emr.weights);
         let stop_ok = stop_indices.is_empty() || emr_stop_pwr <= best_stop_pwr * 1.05 + 1.0e-12;
-        if emr_mse < best_mse * 0.99 && emr_tilt <= best_tilt + 0.05 && stop_ok {
-            best_w = emr.weights;
-            best_mse = emr_mse;
-            best_tilt = emr_tilt;
-            best_stop_pwr = emr_stop_pwr;
+        if stop_ok {
+            let emr_u = eval_cand_uatt(ctx, &emr.weights);
+            let accept = match (emr_u, base_uatt) {
+                (Some(cm), Some(bm)) => {
+                    preserves_dyn_and_coherent_phase_lock(
+                        &cm,
+                        &bm,
+                        ctx.phase_coherence,
+                        ctx.reg_coherent,
+                    ) && (cm.tone_ltas_db < best_tilt
+                        || (coherent
+                            && cm.phase_lock_db.is_finite()
+                            && (!best_phase.is_finite() || cm.phase_lock_db < best_phase - 0.5)
+                            && cm.tone_ltas_db
+                                <= best_tilt.max(TIER_LTAS_TILT_BUDGET_DB[tier_idx])))
+                }
+                _ => {
+                    let emr_t =
+                        eval_act_max_tilt_db(&emr.weights, &act_re, &act_im, &act_amps, dim);
+                    let emr_q = eval_gram_quad_surrogate(
+                        &emr.weights,
+                        gram_sub,
+                        rhs_sub,
+                        tgt_energy_half,
+                        dim,
+                    );
+                    emr_t < best_tilt && emr_q <= best_quad * 1.25 + 1.0e-12
+                }
+            };
+            if accept {
+                best_w = emr.weights;
+                best_quad =
+                    eval_gram_quad_surrogate(&best_w, gram_sub, rhs_sub, tgt_energy_half, dim);
+                best_uatt = emr_u;
+                best_tilt = emr_u.map_or_else(
+                    || eval_act_max_tilt_db(&best_w, &act_re, &act_im, &act_amps, dim),
+                    |cm| cm.tone_ltas_db,
+                );
+                best_phase = emr_u.map_or(f64::INFINITY, |cm| cm.phase_lock_db);
+                best_stop_pwr = emr_stop_pwr;
+            }
         }
     }
 
@@ -385,55 +549,54 @@ pub(super) fn refine_channel_tier_emr_and_ltas_kkt(
         )
         && within_6db(&kkt.weights)
     {
-        let kkt_mse = compute_channel_mse(&kkt.weights, ctx.feats_post, ctx.tgts_post, dim);
-        let kkt_tilt = eval_max_tilt_db(&kkt.weights);
         let kkt_stop_pwr = eval_stopband_power(&kkt.weights);
         let stop_ok = stop_indices.is_empty() || kkt_stop_pwr <= best_stop_pwr * 1.05 + 1.0e-12;
-        let mse_limit = if over_budget {
-            best_mse * 1.5
-        } else {
-            best_mse * 1.08 + 1.0e-12
-        };
-        if kkt_mse <= mse_limit && kkt_tilt < best_tilt && stop_ok {
-            best_w = kkt.weights;
-            best_mse = kkt_mse;
-            best_tilt = kkt_tilt;
+        if stop_ok {
+            let kkt_u = eval_cand_uatt(ctx, &kkt.weights);
+            let accept = match (kkt_u, base_uatt) {
+                (Some(cm), Some(bm)) => {
+                    preserves_dyn_and_coherent_phase_lock(
+                        &cm,
+                        &bm,
+                        ctx.phase_coherence,
+                        ctx.reg_coherent,
+                    ) && cm.tone_ltas_db < best_tilt
+                }
+                _ => {
+                    let kkt_t =
+                        eval_act_max_tilt_db(&kkt.weights, &act_re, &act_im, &act_amps, dim);
+                    let kkt_q = eval_gram_quad_surrogate(
+                        &kkt.weights,
+                        gram_sub,
+                        rhs_sub,
+                        tgt_energy_half,
+                        dim,
+                    );
+                    let slack = if over_budget {
+                        best_quad * 0.5 + 1.0e-12
+                    } else {
+                        best_quad * 0.08 + 1.0e-12
+                    };
+                    kkt_t < best_tilt && kkt_q <= best_quad + slack
+                }
+            };
+            if accept {
+                best_w = kkt.weights;
+                best_quad =
+                    eval_gram_quad_surrogate(&best_w, gram_sub, rhs_sub, tgt_energy_half, dim);
+                best_uatt = kkt_u;
+                best_tilt = kkt_u.map_or_else(
+                    || eval_act_max_tilt_db(&best_w, &act_re, &act_im, &act_amps, dim),
+                    |cm| cm.tone_ltas_db,
+                );
+                best_phase = kkt_u.map_or(f64::INFINITY, |cm| cm.phase_lock_db);
+            }
         }
     }
 
-    let mut best_welch_tilt = None;
-    if let (Some(raw_post), Some(welch)) = (ctx.raw_target_post, ctx.welch_cache)
+    if let (Some(raw_post), Some(erb_cell)) = (ctx.raw_target_post, ctx.erb_cache)
         && raw_post.len() == ctx.tgts_post.len()
-        && welch.len == ctx.tgts_post.len()
-    {
-        let (cur_wt, _, _) = eval_total_pred_welch33_tilt_db(
-            welch,
-            raw_post,
-            ctx.tgts_post,
-            ctx.feats_post,
-            &best_w,
-            false,
-        );
-        let cur_erb = ctx.erb_cache.map_or(0.0, |cell| {
-            eval_total_pred_erb36_tilt_db(
-                &mut cell.borrow_mut(),
-                raw_post,
-                ctx.tgts_post,
-                ctx.feats_post,
-                &best_w,
-            )
-            .0
-        });
-        let cur_eff = cur_wt.max(cur_erb);
-        let budget_db = TIER_LTAS_TILT_BUDGET_DB[tier_idx];
-        let mse_limit = if cur_eff > budget_db {
-            best_mse * 2.0 + 1.0e-12
-        } else if tier_idx >= 1 && cur_eff > TIER_LTAS_POLISH_TARGET_DB[0] {
-            best_mse * 1.35 + 1.0e-12
-        } else {
-            best_mse * 1.08 + 1.0e-12
-        };
-        if let Some((w_sqp, mse_sqp, wt_sqp)) = polish_weights_welch33_sqp_kkt(&WelchSqpParams {
+        && let Some((w_sqp, sqp_tilt)) = polish_weights_erb36_sqp_kkt(&ErbSqpParams {
             base_w: &best_w,
             gram_sub,
             rhs_sub,
@@ -441,27 +604,24 @@ pub(super) fn refine_channel_tier_emr_and_ltas_kkt(
             feats_post: ctx.feats_post,
             tgts_post: ctx.tgts_post,
             raw_target_post: raw_post,
-            welch,
-            erb_cache: ctx.erb_cache,
+            erb_cache: erb_cell,
+            phase_coherence: ctx.phase_coherence,
+            reg_coherent: ctx.reg_coherent,
             sr_hz: ctx.sr_hz,
             ro_pole_48k: ctx.ro_pole_48k,
-            budget_db,
+            fir_check,
+            budget_db: TIER_LTAS_TILT_BUDGET_DB[tier_idx],
             polish_target_db: kkt_target,
-            base_mse: best_mse,
-            mse_limit,
-        }) {
-            best_w = w_sqp;
-            best_mse = mse_sqp;
-            best_tilt = eval_max_tilt_db(&best_w);
-            best_welch_tilt = Some(wt_sqp);
-        } else {
-            best_welch_tilt = Some(cur_eff);
-        }
+        })
+    {
+        best_w = w_sqp;
+        best_quad = eval_gram_quad_surrogate(&best_w, gram_sub, rhs_sub, tgt_energy_half, dim);
+        best_uatt = eval_cand_uatt(ctx, &best_w);
+        best_tilt = best_uatt.map_or(sqp_tilt, |cm| cm.tone_ltas_db);
+        best_phase = best_uatt.map_or(best_phase, |cm| cm.phase_lock_db);
     }
+    let _ = best_phase;
 
-    let base_within_6db = within_6db(&best_w);
-    let col_specs =
-        build_tier_col_wire_specs(tier_idx, ctx.active_fir_taps, ctx.emit_prefix_overrides);
     let mut fallback = snap_weights_direct(&best_w, &col_specs);
     if base_within_6db && !within_6db(&fallback) {
         let (b0, b1) = (fallback[0], fallback[1]);
@@ -498,78 +658,63 @@ pub(super) fn refine_channel_tier_emr_and_ltas_kkt(
         best_tilt + 0.05
     };
     if snapped.iter().all(|v| v.is_finite()) && (!base_within_6db || within_6db(&snapped)) {
-        let snap_mse = compute_channel_mse(&snapped, ctx.feats_post, ctx.tgts_post, dim);
-        let fallback_mse = compute_channel_mse(&fallback, ctx.feats_post, ctx.tgts_post, dim);
-        let snap_tilt = eval_max_tilt_db(&snapped);
-        let snap_welch_ok = if let (Some(base_wt), Some(raw_post), Some(welch)) =
-            (best_welch_tilt, ctx.raw_target_post, ctx.welch_cache)
-        {
-            let snap_wt = eval_total_pred_welch33_tilt_db(
-                welch,
-                raw_post,
-                ctx.tgts_post,
-                ctx.feats_post,
-                &snapped,
-                false,
-            )
-            .0;
-            let snap_erb = ctx.erb_cache.map_or(0.0, |cell| {
-                eval_total_pred_erb36_tilt_db(
-                    &mut cell.borrow_mut(),
-                    raw_post,
-                    ctx.tgts_post,
-                    ctx.feats_post,
-                    &snapped,
+        if let Some(bm) = best_uatt {
+            let snap_m = eval_cand_uatt(ctx, &snapped);
+            let fb_m = eval_cand_uatt(ctx, &fallback);
+            if let Some(sm) = snap_m
+                && preserves_dyn_and_coherent_phase_lock(
+                    &sm,
+                    &bm,
+                    ctx.phase_coherence,
+                    ctx.reg_coherent,
                 )
-                .0
-            });
-            let snap_eff = snap_wt.max(snap_erb);
-            let welch_budget = if base_wt <= TIER_LTAS_TILT_BUDGET_DB[tier_idx] {
-                (base_wt + 0.04).min(TIER_LTAS_TILT_BUDGET_DB[tier_idx])
-            } else {
-                base_wt + 0.04
-            };
-            let fb_wt = eval_total_pred_welch33_tilt_db(
-                welch,
-                raw_post,
-                ctx.tgts_post,
-                ctx.feats_post,
-                &fallback,
-                false,
-            )
-            .0;
-            let fb_erb = ctx.erb_cache.map_or(0.0, |cell| {
-                eval_total_pred_erb36_tilt_db(
-                    &mut cell.borrow_mut(),
-                    raw_post,
-                    ctx.tgts_post,
-                    ctx.feats_post,
-                    &fallback,
-                )
-                .0
-            });
-            let fb_eff = fb_wt.max(fb_erb);
-            snap_eff <= welch_budget || snap_eff <= fb_eff + 0.01
-        } else {
-            true
-        };
-        if best_welch_tilt.is_some() {
-            if snap_welch_ok
-                && snap_mse <= best_mse * 1.15 + 1.0e-12
-                && snap_mse <= fallback_mse * 1.05 + 1.0e-12
             {
-                return snapped;
+                let fb_tilt = fb_m.map_or(f64::INFINITY, |fm| fm.tone_ltas_db);
+                if sm.tone_ltas_db <= tilt_budget || sm.tone_ltas_db <= fb_tilt + 0.01 {
+                    return snapped;
+                }
+                if n_act >= 2
+                    && let Some(resnapped) = try_damped_kkt_resnap(
+                        &KktResnapCtx {
+                            ctx,
+                            scalar_ridge,
+                            tier_idx,
+                            dim,
+                            n_act,
+                            gram_sub,
+                            rhs_sub,
+                            act_rows: &act_rows,
+                            act_amps: &act_amps,
+                            act_re: &act_re,
+                            act_im: &act_im,
+                            lambda_diag: &lambda_diag,
+                            col_specs: &col_specs,
+                            base_uatt: Some(&bm),
+                            best_quad,
+                            tgt_energy_half,
+                            tilt_budget,
+                            base_within_6db,
+                        },
+                        sm.tone_ltas_db,
+                        fb_tilt,
+                    )
+                {
+                    return resnapped;
+                }
             }
             return fallback;
         }
+        let snap_tilt = eval_act_max_tilt_db(&snapped, &act_re, &act_im, &act_amps, dim);
+        let snap_quad = eval_gram_quad_surrogate(&snapped, gram_sub, rhs_sub, tgt_energy_half, dim);
+        let fb_quad = eval_gram_quad_surrogate(&fallback, gram_sub, rhs_sub, tgt_energy_half, dim);
         if snap_tilt <= tilt_budget
-            && snap_mse <= best_mse * 1.15 + 1.0e-12
-            && snap_mse <= fallback_mse * 1.05 + 1.0e-12
+            && snap_quad <= best_quad * 1.15 + 1.0e-12
+            && snap_quad <= fb_quad * 1.05 + 1.0e-12
         {
             return snapped;
         }
         if n_act >= 2 && snap_tilt > tilt_budget {
-            let fallback_tilt = eval_max_tilt_db(&fallback);
+            let fallback_tilt = eval_act_max_tilt_db(&fallback, &act_re, &act_im, &act_amps, dim);
             let resnap_ctx = KktResnapCtx {
                 ctx,
                 scalar_ridge,
@@ -584,7 +729,9 @@ pub(super) fn refine_channel_tier_emr_and_ltas_kkt(
                 act_im: &act_im,
                 lambda_diag: &lambda_diag,
                 col_specs: &col_specs,
-                best_mse,
+                base_uatt: None,
+                best_quad,
+                tgt_energy_half,
                 tilt_budget,
                 base_within_6db,
             };
@@ -604,12 +751,9 @@ mod tests {
     use crate::runner::TrainRunner;
 
     #[test]
-    fn test_post_snap_damped_kkt_resnap_and_budget_guards() {
-        // Construct a correlated multi-tone system where Ultra column-0/2 quantization can perturb
-        // 33-band tilt above TIER_LTAS_TILT_BUDGET_DB[3] = 0.10 dB, exercising damped KKT resnap
-        // and verifying the output stays finite, +6 dB safe, and tilt-controlled.
+    fn test_post_snap_damped_kkt_resnap_short_circuit_and_budget_guards() {
         let m = 512_usize;
-        let dim = 250_usize; // 2 + 40*3 + 128 FIR at Ultra
+        let dim = 250_usize;
         let sr = 48_000.0_f64;
         let runner = TrainRunner::cpu();
         let mut feats = vec![0.0_f32; dim * m];
@@ -629,39 +773,52 @@ mod tests {
                     0.0
                 };
             }
-            // Target slightly beyond +0.10 dB tilt if col 0 snaps away from exact continuous solve.
             tgts[t] = (1.800_7 * f64::from(f0) - 0.900_6 * f64::from(f1)) as f32;
         }
         let (gram, rhs_v) =
             assemble_ozaki_normal_equations(&runner, &feats, &tgts, m, dim, 1, false).unwrap();
         let rhs: Vec<f64> = rhs_v.into_iter().map(|v| v[0]).collect();
 
-        // Feed intentionally slightly skewed base_weights whose snap creates tilt overshoot so the
-        // refinement loop exercises EMR, LTAS KKT, and post-snap damped KKT re-projection cleanly.
-        let mut skewed = vec![0.0_f64; dim];
-        skewed[0] = 1.92;
-        skewed[1] = -0.82;
-        let ctx = ChannelSpectralCtx {
+        // Fast short-circuit returns exact fp16/f32 snap when G_ERB already clears TIER_LTAS_TILT_BUDGET_DB.
+        let raw64: Vec<f64> = tgts.iter().map(|&v| f64::from(v)).collect();
+        let erb = RefCell::new(UattCertTargetCache::new(&raw64, &raw64, &raw64, sr, 0.0).unwrap());
+        let mut exact_w = vec![0.0_f64; dim];
+        exact_w[0] = 1.800_7;
+        exact_w[1] = -0.900_6;
+        let ctx_fast = ChannelSpectralCtx {
             gram: &gram,
             rhs: &rhs,
             feats_post: &feats,
             tgts_post: &tgts,
-            raw_target_post: None,
-            welch_cache: None,
-            erb_cache: None,
+            raw_target_post: Some(&tgts),
+            erb_cache: Some(&erb),
+            phase_coherence: 1.0,
+            reg_coherent: [true; 3],
             sr_hz: sr,
             ro_pole_48k: 0.0,
             active_fir_taps: 128,
+            pre_conv_u_gain: 0.0,
             emit_prefix_overrides: true,
             used_rel: 1.0e-5,
+        };
+        let fast_out = refine_channel_tier_emr_and_ltas_kkt(&exact_w, dim, 0, &ctx_fast);
+        assert_eq!(fast_out.len(), dim);
+        assert!(within_6db_and_bounds(&fast_out, 0.0, sr, 8.0));
+
+        // Skewed weights trigger EMR + KKT + damped resnap cleanly without Welch33 or MSE gates.
+        let mut skewed = vec![0.0_f64; dim];
+        skewed[0] = 1.92;
+        skewed[1] = -0.82;
+        let ctx = ChannelSpectralCtx {
+            raw_target_post: None,
+            erb_cache: None,
+            ..ctx_fast
         };
         let refined = refine_channel_tier_emr_and_ltas_kkt(&skewed, dim, 3, &ctx);
         assert_eq!(refined.len(), dim);
         assert!(refined.iter().all(|v| v.is_finite()));
         assert!(within_6db_and_bounds(&refined, 0.0, sr, 8.0));
 
-        // Direct smoke test of `try_damped_kkt_resnap`: accepts finite +6 dB-safe tilt-improving
-        // re-snap when within MSE budget, and rejects impossible MSE or non-finite inputs.
         let col_specs = build_tier_col_wire_specs(3, 128, true);
         let lambda_diag = vec![1.0e-5; dim];
         let act_rows = vec![1.0_f64; 2 * dim];
@@ -682,20 +839,47 @@ mod tests {
             act_im: &act_im,
             lambda_diag: &lambda_diag,
             col_specs: &col_specs,
-            best_mse: 1.0,
+            base_uatt: None,
+            best_quad: 0.0,
+            tgt_energy_half: 0.0,
             tilt_budget: 0.15,
             base_within_6db: true,
         };
         let accepted = try_damped_kkt_resnap(&p_test, 5.0, 5.0)
-            .expect("expected valid damped KKT resnap within MSE budget");
+            .expect("expected valid damped KKT resnap within quad budget");
         assert!(within_6db_and_bounds(&accepted, 0.0, sr, 8.0));
 
-        p_test.best_mse = 1.0e-18;
+        p_test.best_quad = -1.0e9;
         assert!(try_damped_kkt_resnap(&p_test, 5.0, 5.0).is_none());
 
         let rhs_nan = vec![f64::NAN; dim];
-        p_test.best_mse = 1.0;
+        p_test.best_quad = 0.0;
         p_test.rhs_sub = &rhs_nan;
         assert!(try_damped_kkt_resnap(&p_test, 5.0, 5.0).is_none());
+
+        // UATT-guarded EMR + KKT + SQP + damped resnap path (`erb_cache: Some(&erb)`).
+        let refined_uatt = refine_channel_tier_emr_and_ltas_kkt(&skewed, dim, 3, &ctx_fast);
+        assert_eq!(refined_uatt.len(), dim);
+        assert!(within_6db_and_bounds(&refined_uatt, 0.0, sr, 8.0));
+
+        let base_m = eval_cand_uatt(&ctx_fast, &skewed).unwrap();
+        let p_uatt = KktResnapCtx {
+            ctx: &ctx_fast,
+            base_uatt: Some(&base_m),
+            tilt_budget: 5.0,
+            ..p_test
+        };
+        let _ = try_damped_kkt_resnap(&p_uatt, 6.0, 6.0);
+        let p_uatt_tight = KktResnapCtx {
+            tilt_budget: 0.0,
+            ..p_uatt
+        };
+        let _ = try_damped_kkt_resnap(&p_uatt_tight, 0.0, 0.0);
+
+        // Trigger `base_within_6db && !within_6db(&fallback)` fp16 boundary scaling (`1.99526`).
+        let mut edge_6db = vec![0.0_f64; dim];
+        edge_6db[0] = MAX_GAIN_6DB_LIN - 1.0e-5;
+        let scaled_out = refine_channel_tier_emr_and_ltas_kkt(&edge_6db, dim, 3, &ctx);
+        assert!(within_6db_and_bounds(&scaled_out, 0.0, sr, 8.0));
     }
 }

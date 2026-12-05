@@ -187,7 +187,7 @@ pub(super) fn solve_point_gra_sample(
     let y_star_l = mid_signal(&sl0, &sr0);
     let (score_lite_zero, _) = eval_vm_window_uatt(&mut score_ctx, &sl0, &sr0);
 
-    let os2x_active = inp.base_ultra.oversample_upper_tiers_2x && inp.max_tier.simd_groups() > 4;
+    let os2x_active = inp.base_ultra.sample_rate_hz <= 192_000.0;
     let max_adj_frames = if os2x_active {
         MAX_ADJOINT_CORE_FRAMES / 2
     } else {
@@ -466,5 +466,281 @@ mod tests {
         )
         .unwrap();
         assert_eq!(warm_samp.sample.stage_targets_base[31], 0.0);
+    }
+
+    #[test]
+    fn test_point_gn_spectral_bus_pole45_switch_clears_20db() {
+        use crate::solver::stage_b_backbone::spectral_bus::try_apply_spectral_control_bus_pass3_with_options;
+        use crate::stimulus::laws::TopologyProbeMode;
+        use crate::stimulus::pipeline::schoukens::build_schoukens_pintelon_coreset_48k;
+        use dnam_train::solver::StereoTrainingPairs;
+        use dnam_train::{Pass5EmitConfig, encode_model_to_dnam_bin, run_pass1_probe};
+        use dnam_vm::bin::{DnamBinView, strip_dnam_bin_to_tier};
+        use std::collections::BTreeSet;
+
+        let ex = build_schoukens_pintelon_coreset_48k(
+            &[0x42; 256],
+            TopologyProbeMode::Mono1To1,
+            crate::CORESET_FP32_MIN_FRAMES_PER_STEM,
+            &BTreeSet::new(),
+        );
+        let n = 4_096_usize;
+        let dry = &ex.dry_l[..n];
+        let mut os0 = crate::test_utils::TestOversampler4x::default();
+        let mut os1 = crate::test_utils::TestOversampler4x::default();
+        let mut lp1 = 0.0_f64;
+        let mut star_f64 = Vec::with_capacity(n);
+        let mut sw_f64 = Vec::with_capacity(n);
+        for &x in dry {
+            let [y0, _] = os0.process_frame_4x(f64::from(x), 0.0, |_sub, u, _| {
+                let g = 0.65 * u;
+                [g - 0.04 * g * g * g, 0.0]
+            });
+            star_f64.push(y0);
+            let [y1, _] = os1.process_frame_4x(f64::from(x), 0.0, |_sub, u, _| {
+                let g = 0.65 * u;
+                [g - 0.04 * g * g * g, 0.0]
+            });
+            lp1 = 0.55 * y1 + 0.45 * lp1;
+            sw_f64.push(lp1);
+        }
+        let in_f64: Vec<f64> = dry.iter().copied().map(f64::from).collect();
+        let pairs = StereoTrainingPairs {
+            in_l: &in_f64,
+            in_r: &in_f64,
+            target_l: &star_f64,
+            target_r: &star_f64,
+        };
+        let runner = TrainRunner::cpu();
+        let mut model = run_pass1_probe(&in_f64, &in_f64, &star_f64, &star_f64, 48_000.0, 256, 32)
+            .map_or_else(|_| SonaModelF64::new(48_000.0), |p| p.1);
+        let applied = try_apply_spectral_control_bus_pass3_with_options(
+            &runner, &mut model, &pairs, 256, 3_904.0, true,
+        )
+        .unwrap();
+        assert!(applied);
+        let bin = encode_model_to_dnam_bin(
+            &model,
+            Pass5EmitConfig {
+                stereo_out: false,
+                single_input: true,
+                ..Pass5EmitConfig::default()
+            },
+        )
+        .unwrap();
+        let ultra_sl = strip_dnam_bin_to_tier(&bin, Tier::Ultra).unwrap();
+        let lite_sl = strip_dnam_bin_to_tier(&bin, Tier::Lite).unwrap();
+        let base_ultra = dnam_train::decode_dnam_bin_to_model(ultra_sl).unwrap();
+        let base_lite = dnam_train::decode_dnam_bin_to_model(lite_sl).unwrap();
+        let uv = DnamBinView::parse(ultra_sl).unwrap();
+        let lv = DnamBinView::parse(lite_sl).unwrap();
+        let mut vm_ultra =
+            SonaVm::<DefaultMathBackend>::from_view_owned(&uv, Tier::Ultra, 48_000.0, false)
+                .unwrap();
+        let mut vm_lite =
+            SonaVm::<DefaultMathBackend>::from_view_owned(&lv, Tier::Lite, 48_000.0, false)
+                .unwrap();
+        let mut vms = PointSolveVms {
+            vm_ultra: &mut vm_ultra,
+            vm_lite: &mut vm_lite,
+        };
+        let bounds = StageTargetBounds::canonical_v4(true, 16.0);
+        let specs = vec![ControlSpec {
+            kind: ControlKindSpec::Switch {
+                num_options: 2,
+                default_opt: 0,
+                declared_mask: 0b11,
+                observed_mask: 0b11,
+            },
+        }];
+        let bank = FourBandTptBank::new(48_000.0);
+        let dry_lr: Vec<[f32; 2]> = dry.iter().map(|&x| [x, 0.0]).collect();
+        let wet_lr: Vec<[f32; 2]> = sw_f64.iter().map(|&y| [y as f32, y as f32]).collect();
+        let solved = solve_point_gra_sample(
+            PointSolveInputs {
+                runner: &runner,
+                base_ultra: &base_ultra,
+                base_lite: &base_lite,
+                bounds: &bounds,
+                max_tier: Tier::Ultra,
+                mono_out: true,
+                dual_in: false,
+                phase_coherent: true,
+                dispatch_base16_only: false,
+                fast_mode: false,
+                dry_win: &dry_lr,
+                wet_win: &wet_lr,
+                phys_controls: vec![1.0],
+                specs: &specs,
+                bank: &bank,
+            },
+            &GraPointSeed::default(),
+            &mut vms,
+        )
+        .unwrap();
+        let mut eff_st = [0.0_f64; STAGE_TARGET_SLOTS];
+        for i in 0..STAGE_TARGET_SLOTS - 1 {
+            eff_st[i] = solved.sample.stage_targets_base[i]
+                + solved
+                    .sample
+                    .stage_targets_ultra_delta
+                    .map_or(0.0, |d| d[i]);
+        }
+        let (ol, _or) = render_vm_with_stage_targets(vms.vm_ultra, dry, dry, &eff_st).unwrap();
+        let w = 256_usize;
+        let mut cache = crate::metrics::UattCertTargetCache::new(
+            &in_f64[w..],
+            &sw_f64[w..],
+            &sw_f64[w..],
+            48_000.0,
+            0.0,
+        )
+        .unwrap();
+        let fast = cache.eval_fast_cert_cached(&ol[w..], &ol[w..]).unwrap();
+        assert!(
+            fast.phase_lock_db < -20.0 && fast.tone_ltas_db < 1.5,
+            "solve_point_gra_sample failed on pole45: fast={fast:?}, eff_st={eff_st:?}, base={:?}, delta={:?}",
+            solved.sample.stage_targets_base,
+            solved.sample.stage_targets_ultra_delta,
+        );
+
+        // Now test P=2 GRA packing with [star(0,0), range(-0.8,0), range(+0.8,0), switch(0,1)]!
+        let specs2 = vec![
+            ControlSpec {
+                kind: ControlKindSpec::Range {
+                    declared_min: -1.0,
+                    declared_max: 1.0,
+                    default_val: 0.0,
+                    obs_min: -1.0,
+                    obs_max: 1.0,
+                    unique_values: 3,
+                    lobatto_anchors: [-1.0, 0.0, 1.0],
+                },
+            },
+            specs[0].clone(),
+        ];
+        let mut s_sw = solved.sample.clone();
+        s_sw.phys_controls = vec![0.0, 1.0];
+        s_sw.switch_options = vec![0, 1];
+        let s_star = dnam_train::control::gra::GraControlSample {
+            phys_controls: vec![0.0, 0.0],
+            switch_options: vec![0, 0],
+            stage_targets_base: [0.0; 32],
+            stage_targets_ultra_delta: None,
+            z_stage_base: [0.0; 8],
+            z_stage_ultra_delta: None,
+            g_edge_base: [0.0; 6],
+            g_edge_ultra_delta: None,
+            op_t_q_base: [0.0; 16],
+            op_t_q_ultra_delta: None,
+        };
+        // Test P=2 GRA packing with 12 asymmetric sweep points (fitting Ultra GRA since M=14 > lite_m) + switch(0,1)!
+        let mut p2_samples = vec![s_star.clone()];
+        let mut p2_weights = vec![[0.0; 32]];
+        for k in 0..12 {
+            let u = -1.0 + 2.0 * (k as f64) / 11.0;
+            let mut s = s_star.clone();
+            s.phys_controls = vec![u as f32, 0.0];
+            s.stage_targets_base[22] = if u < 0.0 { 0.22 * u } else { 0.14 * u };
+            s.stage_targets_base[30] = if u < 0.0 { 0.13 * u } else { 0.10 * u };
+            p2_samples.push(s);
+            let mut w_row = [0.0; 32];
+            w_row[22] = 1.0;
+            w_row[30] = 1.0;
+            p2_weights.push(w_row);
+        }
+        p2_samples.push(s_sw);
+        p2_weights.push(solved.stage_slot_weights);
+        let p1 = dnam_train::control::audit_phase1_controls(
+            &specs2,
+            &dnam_train::control::StageStabilityConstraint::default(),
+        )
+        .unwrap();
+        let rw = dnam_train::control::gra::RowSensitivityWeights::from_stage_slot_sensitivities(
+            p2_weights,
+        );
+        let gra = dnam_train::control::gra::fit_and_pack_gra_audited_with_weights(
+            &specs2,
+            &p1,
+            &p2_samples,
+            &[],
+            dnam_train::control::gra::GraFitConfig::default(),
+            Some(&rw),
+        )
+        .unwrap();
+        let mut bin_p2 = bin.clone();
+        super::super::wire_patch::patch_dnam_bin_control_bus(
+            &mut bin_p2,
+            Some(&p1),
+            Some(&gra.cp1),
+            true,
+        )
+        .unwrap();
+        let mut vm_p2 =
+            SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin_p2, Tier::Ultra, 48_000.0)
+                .unwrap();
+        vm_p2
+            .reset_and_set_controls_immediate(&[(0, 0.0), (1, 1.0)])
+            .unwrap();
+        let lat_p2 = vm_p2.get_latency_samples();
+        let mut pad_p2 = dry.to_vec();
+        pad_p2.resize(n + lat_p2, 0.0);
+        let (mut o_p2, mut or_p2) = (vec![0.0_f32; n + lat_p2], vec![0.0_f32; n + lat_p2]);
+        vm_p2
+            .process_block(&pad_p2, &pad_p2, &mut o_p2, &mut or_p2)
+            .unwrap();
+        let pred_p2: Vec<f64> = o_p2[lat_p2..lat_p2 + n]
+            .iter()
+            .copied()
+            .map(f64::from)
+            .collect();
+        let fast_p2 = cache
+            .eval_fast_cert_cached(&pred_p2[w..], &pred_p2[w..])
+            .unwrap();
+        assert!(
+            fast_p2.phase_lock_db < -20.0 && fast_p2.tone_ltas_db < 1.5,
+            "GRA P=2 failed on pole45: fast_p2={fast_p2:?}, eff_st={eff_st:?}, gra_mse=({}, {})",
+            gra.fit_mse_base,
+            gra.fit_mse_ultra,
+        );
+
+        // Now test solve_point_gra_sample with specs2 (Range + Switch) and solve_stage_c_knobs_with_options!
+        let solved2 = solve_point_gra_sample(
+            PointSolveInputs {
+                runner: &runner,
+                base_ultra: &base_ultra,
+                base_lite: &base_lite,
+                bounds: &bounds,
+                max_tier: Tier::Ultra,
+                mono_out: true,
+                dual_in: false,
+                phase_coherent: true,
+                dispatch_base16_only: false,
+                fast_mode: false,
+                dry_win: &dry_lr,
+                wet_win: &wet_lr,
+                phys_controls: vec![0.0, 1.0],
+                specs: &specs2,
+                bank: &bank,
+            },
+            &GraPointSeed::default(),
+            &mut vms,
+        )
+        .unwrap();
+        let mut eff2 = [0.0_f64; STAGE_TARGET_SLOTS];
+        for i in 0..STAGE_TARGET_SLOTS - 1 {
+            eff2[i] = solved2.sample.stage_targets_base[i]
+                + solved2
+                    .sample
+                    .stage_targets_ultra_delta
+                    .map_or(0.0, |d| d[i]);
+        }
+        let (ol2, _) = render_vm_with_stage_targets(vms.vm_ultra, dry, dry, &eff2).unwrap();
+        let fast2 = cache.eval_fast_cert_cached(&ol2[w..], &ol2[w..]).unwrap();
+        assert!(
+            fast2.phase_lock_db < -20.0 && fast2.tone_ltas_db < 1.5,
+            "P=2 solve_point_gra_sample failed: fast2={fast2:?}, eff2={eff2:?}, sw_wts={:?}",
+            solved2.stage_slot_weights,
+        );
     }
 }

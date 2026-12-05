@@ -36,7 +36,7 @@ pub use pass5_emit::{
 };
 pub use progress::{
     AtomicDnprProgress, DNPR_MAGIC, DnprProgressWire, PROGRESS_MAGIC_DNPR, ProgressMetrics,
-    TrainingPhase, TrainingStatus, quantize_kautz_pole_q8, quantize_ltas_error_q20_i8,
+    TrainingPhase, TrainingStatus, quantize_kautz_pole_q8,
 };
 
 use dnam_vm::control::STAGE_TARGET_SLOTS;
@@ -55,7 +55,8 @@ use crate::control::cp1::{
 use crate::control::stability::StageTargetBounds;
 use crate::control::wiener::{FourBandTptBank, solve_two_pass_four_band_wiener};
 use crate::error::TrainError;
-use crate::losses::Welch33TargetCache;
+use crate::perceptual::loss::UattLossWeights;
+use crate::perceptual::{UattCertTargetCache, project_36erb_to_dnpr_q20_i8};
 use crate::runner::TrainRunner;
 use pass5_emit::run_pass5_emit_and_certify_with_digest;
 
@@ -80,7 +81,7 @@ pub struct ControlAudioStem {
 /// Full training dataset supplied to [`solve_sona_model`] (zero fixture/brand assumptions).
 #[derive(Clone, Debug)]
 pub struct SonaTrainDataset {
-    /// Sample rate in Hz (`44_100.0..=96_000.0`).
+    /// Sample rate in Hz (`44_100.0..=192_000.0`).
     pub sample_rate_hz: f64,
     /// Pre-roll warmup sample count.
     pub warmup_frames: usize,
@@ -327,16 +328,29 @@ pub fn solve_sona_model_with_pass1(
         {
             poles[i] = quantize_kautz_pole_q8(kp.r_low, kp.theta, dataset.sample_rate_hz);
         }
-        let q20 = match (
-            Welch33TargetCache::new(&dataset.target_l[..n], warmup, dataset.sample_rate_hz),
-            Welch33TargetCache::new(&pass5.vm_renders[3].0[..n], warmup, dataset.sample_rate_hz),
-        ) {
-            (Ok(tgt_cache), Ok(mdl_cache)) => quantize_ltas_error_q20_i8(
-                &mdl_cache.tgt_band_p[..32],
-                &tgt_cache.tgt_band_p[..32],
-                tgt_cache.floor,
-            ),
-            _ => [0_i8; 32],
+        let q20 = if n > warmup {
+            match UattCertTargetCache::new(
+                &dataset.input_l[warmup..n],
+                &dataset.target_l[warmup..n],
+                &dataset.target_l[warmup..n],
+                dataset.sample_rate_hz,
+                0.0,
+            ) {
+                Ok(mut uatt_cache) => match uatt_cache.eval_fast_cert_cached(
+                    &pass5.vm_renders[3].0[warmup..n],
+                    &pass5.vm_renders[3].0[warmup..n],
+                ) {
+                    Ok(fast) => project_36erb_to_dnpr_q20_i8(
+                        &fast.model_erb_power,
+                        &fast.target_erb_power,
+                        uatt_cache.baseline().active_perceptual_floor_sq,
+                    ),
+                    Err(_) => [0_i8; 32],
+                },
+                Err(_) => [0_i8; 32],
+            }
+        } else {
+            [0_i8; 32]
         };
         p.publish_metrics(&ProgressMetrics {
             status: TrainingStatus::Completed,
@@ -493,8 +507,7 @@ fn synthesize_wiener_control_samples(
             Some(&mut vm_u),
         )?;
         let st_pass1 = rep1.stage_targets;
-        let (y_mdl_u, y_mdl_ul, y_mdl_ur) =
-            render_star_with_persistent_vm(&mut vm_u, in_l, in_r, &st_pass1)?;
+        let (y_mdl_u, _, _) = render_star_with_persistent_vm(&mut vm_u, in_l, in_r, &st_pass1)?;
         let (y_mdl_l, _, _) = render_star_with_persistent_vm(&mut vm_l, in_l, in_r, &st_pass1)?;
 
         let wr = solve_two_pass_four_band_wiener(
@@ -502,33 +515,27 @@ fn synthesize_wiener_control_samples(
         )?;
         let mut st_final = st_pass1;
         if wr.pass2_triggered {
-            let bands_l = bank.split_4bands(&y_mdl_ul);
-            let bands_r = bank.split_4bands(&y_mdl_ur);
-            let mut tgt_wl = vec![0.0_f64; m];
-            let mut tgt_wr = vec![0.0_f64; m];
-            for t in 0..m {
-                let bl: f64 = (0..4)
-                    .map(|b| wr.wiener_band_gains[b] * bands_l[b][t])
-                    .sum();
-                let br: f64 = (0..4)
-                    .map(|b| wr.wiener_band_gains[b] * bands_r[b][t])
-                    .sum();
-                tgt_wl[t] = 0.5 * stem.target_l[t] + 0.5 * bl;
-                tgt_wr[t] = 0.5 * stem.target_r[t] + 0.5 * br;
-            }
+            let incoh_cfg = StageTargetSolveConfig {
+                loss_weights: UattLossWeights {
+                    w_phase_lock: 0.0,
+                    w_mse: 0.0,
+                    ..solve_cfg.loss_weights
+                },
+                ..solve_cfg.clone()
+            };
             let rep2 = solve_point_stage_targets_adjoint(
                 &StageTargetSolveInput {
                     runner,
                     base: model,
                     in_l,
                     in_r,
-                    target_l: &tgt_wl,
-                    target_r: &tgt_wr,
+                    target_l: &stem.target_l[..m],
+                    target_r: &stem.target_r[..m],
                     init_targets: &st_pass1,
                     z_stage: &[0.0; 8],
                     bounds: &bounds,
                 },
-                &solve_cfg,
+                &incoh_cfg,
                 Some(&mut vm_u),
             )?;
             st_final = rep2.stage_targets;

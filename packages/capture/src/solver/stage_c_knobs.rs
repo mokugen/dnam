@@ -7,6 +7,7 @@
 //! - `docs/specs/dsp/parametric_control_bus.md` (`ref[dsp.ctrl.accum.cp1-scaling]`, `ref[dsp.ctrl.accum.anova-fm]`)
 
 mod collect;
+mod control_specs;
 pub(crate) mod lfo_inertia;
 mod panama_rows;
 mod point_gn;
@@ -15,16 +16,17 @@ mod wire_patch;
 
 pub(crate) use wire_patch::clear_dnam_bin_control_bus_state;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use dnam_engine::schema::{ControlKind, DnamError};
 use dnam_train::control::gra::{
     GraFitConfig, RowSensitivityWeights, fit_and_pack_gra_audited_with_weights,
 };
 use dnam_train::control::{
-    ControlKindSpec, ControlSpec, FourBandTptBank, PanamaSampleRow, StageStabilityConstraint,
-    StageTargetBounds, audit_phase1_controls,
+    FourBandTptBank, PanamaSampleRow, StageStabilityConstraint, StageTargetBounds,
+    audit_phase1_controls,
 };
+use dnam_train::perceptual::{is_phase_coherent, is_phase_coherent_f32};
 use dnam_train::{TrainRunner, decode_dnam_bin_to_model};
 use dnam_vm::bin::{DnamBinView, strip_dnam_bin_to_tier};
 use dnam_vm::control::{ControlBus, Cp1ContributorSlot, STAGE_TARGET_SLOTS};
@@ -34,6 +36,7 @@ use zerocopy::FromBytes;
 use zerocopy::byteorder::little_endian::F32;
 
 use self::collect::{collect_stage_c_points, ensure_star_center_anchor_gra};
+use self::control_specs::build_control_specs_from_observations;
 use self::panama_rows::build_panama_sample_rows_from_fitted_bus;
 use self::point_gn::{GraPointSeed, PointSolveInputs, PointSolveVms, solve_point_gra_sample};
 use self::wire_patch::{
@@ -168,159 +171,6 @@ pub(super) fn parse_stem_control_values(
     out
 }
 
-fn build_control_specs_from_observations(
-    manifest: &DnamProjManifest,
-    base_ctrls: &[f32],
-    observed_points: &[Vec<f32>],
-    observed_windows: &[&[StmcTrajectoryWindow]],
-) -> Vec<ControlSpec> {
-    let has_star = manifest
-        .stems_registry
-        .iter()
-        .any(|s| s.enabled && s.is_star_center);
-    manifest
-        .base
-        .controls_schema
-        .iter()
-        .enumerate()
-        .map(|(p, ctrl)| match ctrl.kind {
-            ControlKind::Range => {
-                let decl = ctrl.declared_range.unwrap_or([0.0, 1.0]);
-                let d_min = f64::from(decl[0]);
-                let d_max = f64::from(decl[1].max(decl[0]));
-                let def_val =
-                    f64::from(base_ctrls.get(p).copied().unwrap_or(decl[0])).clamp(d_min, d_max);
-
-                let mut vals = Vec::new();
-                if has_star {
-                    vals.push(def_val);
-                }
-                for entry in manifest.stems_registry.iter().filter(|s| s.enabled) {
-                    if let Some(v) = entry.controls_meta.get(&ctrl.id).and_then(|j| j.as_f64())
-                        && v.is_finite()
-                    {
-                        vals.push(v.clamp(d_min, d_max));
-                    }
-                }
-                for pt in observed_points {
-                    if let Some(&v) = pt.get(p)
-                        && v.is_finite()
-                    {
-                        vals.push(f64::from(v).clamp(d_min, d_max));
-                    }
-                }
-                for wins in observed_windows {
-                    for w in *wins {
-                        if usize::from(w.control_id) == p
-                            && w.ctrl_kind == 0
-                            && w.window_weight > 0.0
-                            && w.u_phys.is_finite()
-                        {
-                            vals.push(f64::from(w.u_phys).clamp(d_min, d_max));
-                        }
-                    }
-                }
-
-                let (obs_min, obs_max, unique_values) = if vals.is_empty() {
-                    (def_val, def_val, 1)
-                } else {
-                    vals.sort_by(f64::total_cmp);
-                    let mut uniq = 1_usize;
-                    for pair in vals.windows(2) {
-                        if (pair[1] - pair[0]).abs() > 1.0e-4 {
-                            uniq += 1;
-                        }
-                    }
-                    (vals[0], *vals.last().unwrap_or(&vals[0]), uniq)
-                };
-                ControlSpec {
-                    kind: ControlKindSpec::Range {
-                        declared_min: d_min,
-                        declared_max: d_max,
-                        default_val: def_val,
-                        obs_min,
-                        obs_max,
-                        unique_values,
-                        lobatto_anchors: [
-                            obs_min as f32,
-                            def_val.clamp(obs_min, obs_max) as f32,
-                            obs_max as f32,
-                        ],
-                    },
-                }
-            }
-            ControlKind::Switch => {
-                let n_opts = ctrl
-                    .declared_options
-                    .as_ref()
-                    .map_or(1, Vec::len)
-                    .clamp(1, 16) as u8;
-                let def_opt = base_ctrls
-                    .get(p)
-                    .copied()
-                    .unwrap_or(0.0)
-                    .round()
-                    .clamp(0.0, f32::from(n_opts.saturating_sub(1)))
-                    as u8;
-                let declared_mask = if n_opts >= 16 {
-                    u16::MAX
-                } else {
-                    (1_u16 << n_opts) - 1
-                };
-                let mut obs_set = BTreeSet::new();
-                if has_star {
-                    obs_set.insert(def_opt);
-                }
-                for pt in observed_points {
-                    if let Some(&v) = pt.get(p)
-                        && v.is_finite()
-                    {
-                        let idx = (v.round().max(0.0) as u8).min(n_opts.saturating_sub(1));
-                        obs_set.insert(idx);
-                    }
-                }
-                for entry in manifest.stems_registry.iter().filter(|s| s.enabled) {
-                    if let Some(opt_str) =
-                        entry.controls_meta.get(&ctrl.id).and_then(|v| v.as_str())
-                        && let Some(idx) = ctrl
-                            .declared_options
-                            .as_ref()
-                            .and_then(|opts| opts.iter().position(|o| o == opt_str))
-                    {
-                        obs_set.insert(idx as u8);
-                    }
-                }
-                for wins in observed_windows {
-                    for w in *wins {
-                        if usize::from(w.control_id) == p
-                            && w.ctrl_kind == 1
-                            && w.window_weight > 0.0
-                            && usize::from(w.active_opt) < usize::from(n_opts)
-                        {
-                            obs_set.insert(w.active_opt);
-                        }
-                    }
-                }
-                let mut observed_mask = 0_u16;
-                for idx in obs_set {
-                    observed_mask |= 1_u16 << idx;
-                }
-                if observed_mask == 0 {
-                    observed_mask = 1_u16 << def_opt;
-                }
-                ControlSpec {
-                    kind: ControlKindSpec::Switch {
-                        num_options: n_opts,
-                        default_opt: def_opt,
-                        declared_mask,
-                        observed_mask,
-                    },
-                }
-            }
-        })
-        .collect()
-}
-
 fn collect_manifest_lfo_skew_and_brake(manifest: &DnamProjManifest) -> ([f32; 4], [f32; 4], bool) {
     let mut freqs = [0.0_f32; 4];
     let mut skews = [0.0_f32; 4];
@@ -401,14 +251,14 @@ fn resolve_stage_c_phase_coherent(
     rep_profiles: Option<[TargetRepeatabilityProfile; 2]>,
 ) -> bool {
     if let Some([rp_l, rp_r]) = rep_profiles {
-        let coh = if manifest.base.io_config.output_mode == "mono" {
-            rp_l.phase_coherence
-        } else {
-            rp_l.phase_coherence.min(rp_r.phase_coherence)
-        };
-        if coh.is_finite() {
-            return coh > 0.15;
+        if !is_phase_coherent(rp_l.phase_coherence) {
+            return false;
         }
+        if manifest.base.io_config.output_mode != "mono" && !is_phase_coherent(rp_r.phase_coherence)
+        {
+            return false;
+        }
+        return true;
     }
     if let Some(fp) = manifest
         .base
@@ -417,7 +267,7 @@ fn resolve_stage_c_phase_coherent(
         .fidelity_profile
         .as_ref()
     {
-        return f64::from(fp.repeatability.phase_coherence) > 0.15;
+        return is_phase_coherent_f32(fp.repeatability.phase_coherence);
     }
     !manifest
         .stems_registry
@@ -888,5 +738,13 @@ mod tests {
                 "0-ULP StarCenter broken at {i}"
             );
         }
+
+        // NaN phase_coherence on either stereo repeatability channel fails closed (incoherent).
+        let mut nan_r = TargetRepeatabilityProfile::deterministic();
+        nan_r.phase_coherence = f64::NAN;
+        assert!(!resolve_stage_c_phase_coherent(
+            &manifest,
+            Some([TargetRepeatabilityProfile::deterministic(), nan_r])
+        ));
     }
 }

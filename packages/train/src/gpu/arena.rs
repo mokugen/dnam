@@ -9,6 +9,7 @@ mod wave;
 use core::fmt;
 use std::sync::Mutex;
 
+use zerocopy::byteorder::little_endian::U64;
 use zerocopy::{Immutable, IntoBytes};
 
 use super::SharedGpuRef;
@@ -17,7 +18,7 @@ use super::abi::{
     EXIT_ADJ_BOUNDARY_VEC4_STRIDE, OZAKI_SPLIT64_WORDS_PER_PAIR, OZAKI_WORDS_PER_PAIR,
 };
 use super::context::WgpuContext;
-use super::dispatch::{create_uniform_buffer, submit_and_readback};
+use super::dispatch::{create_uniform_buffer, submit_and_readback_with_sentinel};
 use crate::error::TrainError;
 use crate::planner::MemoryBudgetProfile;
 use crate::runner::types::{
@@ -168,6 +169,9 @@ pub(super) struct ArenaState {
     pub prescreen_losses: ArenaSlot,
     pub dummy_tiny: ArenaSlot,
     pub readbacks: [ArenaSlot; 4],
+    pub dispatch_seq: u64,
+    pub sentinel_src: Option<wgpu::Buffer>,
+    pub sentinel_rb: Option<wgpu::Buffer>,
 }
 
 impl ArenaState {
@@ -217,7 +221,44 @@ impl ArenaState {
                 ArenaSlot::new("arena_rb2"),
                 ArenaSlot::new("arena_rb3"),
             ],
+            dispatch_seq: 0,
+            sentinel_src: None,
+            sentinel_rb: None,
         }
+    }
+
+    pub(super) fn prepare_sentinel(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> (u64, wgpu::Buffer, wgpu::Buffer) {
+        self.dispatch_seq = self.dispatch_seq.wrapping_add(1).max(1);
+        let seq = self.dispatch_seq;
+        let src = self
+            .sentinel_src
+            .get_or_insert_with(|| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("arena_sentinel_src"),
+                    size: 16,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                })
+            })
+            .clone();
+        let rb = self
+            .sentinel_rb
+            .get_or_insert_with(|| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("arena_sentinel_rb"),
+                    size: 16,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            })
+            .clone();
+        let payload = [U64::new(seq), U64::new(!seq)];
+        queue.write_buffer(&src, 0, payload.as_bytes());
+        (seq, src, rb)
     }
 
     pub(super) fn project_allocations(&self, updates: &[(&ArenaSlot, u64)]) -> (u64, u64) {
@@ -312,11 +353,19 @@ pub(super) fn encode_readback_copy(
 
 pub(super) fn finish_readbacks(
     ctx: &WgpuContext,
-    encoder: wgpu::CommandEncoder,
+    mut encoder: wgpu::CommandEncoder,
     staging: Vec<(wgpu::Buffer, usize)>,
-    _guard: &std::sync::MutexGuard<'_, ArenaState>,
+    st: &mut ArenaState,
 ) -> Result<Vec<Vec<u8>>, TrainError> {
-    submit_and_readback(ctx.device(), ctx.queue(), encoder, staging)
+    let (seq, src, rb) = st.prepare_sentinel(ctx.device(), ctx.queue());
+    encoder.copy_buffer_to_buffer(&src, 0, &rb, 0, 16);
+    submit_and_readback_with_sentinel(
+        ctx.device(),
+        ctx.queue(),
+        encoder,
+        staging,
+        Some((&rb, seq)),
+    )
 }
 
 /// Persistent GPU compute buffer arena bound to one shared or dedicated [`WgpuContext`].

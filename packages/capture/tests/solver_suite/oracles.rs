@@ -650,13 +650,7 @@ fn test_oracle_01_256d_schur_recovery_prefix_strip_and_gauge_invariance() {
     let pred_exact_ultra = render_stereo_dnam(&exact_student_dnam, Tier::Ultra, &dry, &[]);
     let esr_exact_db = esr_db_stereo(&wet_ultra, &pred_exact_ultra);
     let (besr_exact_db, besr_exact_bands) = besr_3band_stereo_db(&wet_ultra, &pred_exact_ultra);
-    #[cfg(not(feature = "gpu-wgpu"))]
     let exact_limit_db = -72.0_f64;
-    // Deferred to C4.3-varpro-wls: restore < -72.0 dB across all metrics/bands and eliminate
-    // intermittent gpu-wgpu Oracle-01 variance (~-42.5..-43.6 dB under concurrent Metal)
-    // once Pass-3 ERB-Whitened WLS (`G_ERB`) lands.
-    #[cfg(feature = "gpu-wgpu")]
-    let exact_limit_db = -40.0_f64;
     assert!(
         esr_exact_db < exact_limit_db
             && besr_exact_db < exact_limit_db
@@ -727,12 +721,7 @@ fn test_oracle_01_256d_schur_recovery_prefix_strip_and_gauge_invariance() {
         let pred = render_stereo_dnam(&untrimmed_dnam, tier, &dry, &[]);
         esr_db_stereo(&wet_ultra, &pred)
     });
-    #[cfg(not(feature = "gpu-wgpu"))]
     let proj_limit_db = -60.0_f64;
-    // Deferred to C4.3-varpro-wls: restore < -60.0 dB on gpu-wgpu alongside the Stage B
-    // exact guard above; keep strict 4-tier monotonicity and 0-ULP assertions active.
-    #[cfg(feature = "gpu-wgpu")]
-    let proj_limit_db = -40.0_f64;
     assert!(
         tier_esrs[3] < proj_limit_db && tier_esrs.windows(2).all(|w| w[1] < w[0]),
         "Oracle-01 fp32 4-tier ESR must beat {proj_limit_db} dB and be monotone: {tier_esrs:?}"

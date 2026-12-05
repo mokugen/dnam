@@ -7,7 +7,9 @@
 
 use dnam_engine::Tier;
 use dnam_train::error::TrainError;
-use dnam_train::perceptual::{UattDomainMetrics, UattEvaluator, UattTierSummary};
+use dnam_train::perceptual::{
+    UattDomainMetrics, UattEvaluator, UattTierSummary, is_phase_coherent,
+};
 
 use super::super::repeatability::{TargetRepeatabilityProfile, apply_chi_guard_excess};
 
@@ -52,7 +54,7 @@ pub fn apply_repeatability_profile_to_domains(
             domains.macro_phase_lock_db[r] = -120.0;
         }
     }
-    if profile.phase_coherence <= 0.15 {
+    if !is_phase_coherent(profile.phase_coherence) {
         domains.phase_lock_db = -120.0;
         domains.macro_phase_lock_db = [-120.0; 3];
     }
@@ -348,5 +350,15 @@ mod tests {
         .unwrap();
         assert_eq!(all_inc[0].domains.macro_phase_lock_db[1], -120.0);
         assert!(all_inc[3].domains.phase_lock_db > -120.0);
+
+        let mut nan_prof = TargetRepeatabilityProfile::deterministic();
+        nan_prof.phase_coherence = f64::NAN;
+        let nan_dom = UattDomainMetrics {
+            phase_lock_db: -4.0,
+            ..Default::default()
+        };
+        let masked_nan = apply_repeatability_profile_to_domains(nan_dom, &nan_prof);
+        assert_eq!(masked_nan.phase_lock_db, -120.0);
+        assert_eq!(masked_nan.macro_phase_lock_db, [-120.0; 3]);
     }
 }

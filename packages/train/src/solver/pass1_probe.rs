@@ -11,6 +11,7 @@ mod op_t_seed;
 mod series_reflections;
 mod steiglitz_mcbride;
 mod telemetry_init;
+pub(crate) mod zoh_conv;
 
 pub use kautz_fit::synth_kautz_unit_mode;
 pub use steiglitz_mcbride::steiglitz_mcbride_poles;
@@ -22,12 +23,12 @@ use super::model::{
     NUM_FIR_TAPS_ULTRA, NUM_KAUTZ_PAIRS_ULTRA, NUM_TRANSPORT_QUADS_ULTRA, SonaModelF64,
     TransportQuadF64,
 };
-use fir_toeplitz::{fit_early_fir_taps, residual_after_fir};
 use op_t_seed::{OpTSeedInput, seed_soft_op_t_quads};
 use series_reflections::{
     KautzFirFitConfig, fit_kautz_and_fir_on_targets, try_accept_series_ff_reflections,
 };
 use telemetry_init::{TelemetrySeedSlices, seed_telemetry_and_front_end};
+use zoh_conv::{eval_48k_fir_at_rate, fit_48k_fir_taps_at_rate};
 
 /// Configuration passed into [`run_pass1_probe_with_hint`].
 #[derive(Clone, Copy, Debug)]
@@ -99,17 +100,35 @@ pub fn run_pass1_probe_with_hint(
     let mut model = SonaModelF64::new(sample_rate_hz);
 
     let fir_n = max_fir_taps.clamp(32, NUM_FIR_TAPS_ULTRA);
-    let start = fir_n.min(n / 4);
+    let start = if n >= 2_048 {
+        fir_n.max((n / 4).min(512)).min(n / 2)
+    } else {
+        fir_n.min(n / 4)
+    };
     let tgt_l_e: f64 = target_l[start..n].iter().map(|v| v * v).sum::<f64>();
     let tgt_r_e: f64 = target_r[start..n].iter().map(|v| v * v).sum::<f64>();
     let tgt_tot_raw = tgt_l_e + tgt_r_e;
     let tgt_tot_e = tgt_tot_raw.max(1.0e-12);
 
     // Step 1: O(N log N) FFT Toeplitz early FIR baseline + soft Op-T multi-quad seeding.
-    let tmp_fir_l = fit_early_fir_taps(&input_l[..n], &target_l[..n], fir_n);
-    let tmp_fir_r = fit_early_fir_taps(&input_r[..n], &target_r[..n], fir_n);
-    let res_fir_l = residual_after_fir(&input_l[..n], &target_l[..n], &tmp_fir_l, fir_n);
-    let res_fir_r = residual_after_fir(&input_r[..n], &target_r[..n], &tmp_fir_r, fir_n);
+    let tmp_fir_l =
+        fit_48k_fir_taps_at_rate(&input_l[..n], &target_l[..n], fir_n, start, sample_rate_hz);
+    let tmp_fir_r =
+        fit_48k_fir_taps_at_rate(&input_r[..n], &target_r[..n], fir_n, start, sample_rate_hz);
+    let res_fir_l = eval_48k_fir_at_rate(
+        &input_l[..n],
+        &target_l[..n],
+        &tmp_fir_l,
+        fir_n,
+        sample_rate_hz,
+    );
+    let res_fir_r = eval_48k_fir_at_rate(
+        &input_r[..n],
+        &target_r[..n],
+        &tmp_fir_r,
+        fir_n,
+        sample_rate_hz,
+    );
     let res_fir_l_e: f64 = res_fir_l[start..n].iter().map(|v| v * v).sum();
     let res_fir_r_e: f64 = res_fir_r[start..n].iter().map(|v| v * v).sum();
     let res_fir_tot_e = res_fir_l_e + res_fir_r_e;

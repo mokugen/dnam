@@ -54,8 +54,15 @@ impl<'a> MonotoneEvalCtx<'a> {
         let (in_l, in_r) = inputs;
         let (target_l, target_r) = targets;
         let n = in_l.len().min(in_r.len());
-        let cert_cache =
-            StereoCertTargetCache::new(target_l, target_r, None, sample_rate_hz, warmup)?;
+        let cert_cache = StereoCertTargetCache::new(
+            &in_l[..n],
+            &in_r[..n],
+            target_l,
+            target_r,
+            None,
+            sample_rate_hz,
+            warmup,
+        )?;
         Ok(Self {
             in_l32: in_l[..n].iter().map(|&v| v as f32).collect(),
             in_r32: in_r[..n].iter().map(|&v| v as f32).collect(),
@@ -121,7 +128,19 @@ pub(super) fn materialize_tier_overrides(model: &mut SonaModelF64) {
 
 pub(super) fn materialize_w_ro_only_overrides(model: &mut SonaModelF64) {
     for ti in 0..4 {
-        if model.tier_overrides[ti].is_none() {
+        if let Some(ref mut ov) = model.tier_overrides[ti] {
+            for lane in &mut ov.w_ro[TIER_LANES[ti]..40] {
+                *lane = [0.0; 12];
+            }
+            ov.fir_l[TIER_FIRS[ti]..NUM_FIR_TAPS_ULTRA].fill(0.0);
+            ov.fir_r[TIER_FIRS[ti]..NUM_FIR_TAPS_ULTRA].fill(0.0);
+            for k in TIER_KAUTZ[ti]..NUM_KAUTZ_PAIRS_ULTRA {
+                ov.kautz_c_re_l[k] = 0.0;
+                ov.kautz_c_im_l[k] = 0.0;
+                ov.kautz_c_re_r[k] = 0.0;
+                ov.kautz_c_im_r[k] = 0.0;
+            }
+        } else {
             let ov = build_masked_override_from_model(model, ti);
             model.tier_overrides[ti] = Some(Box::new(ov));
         }

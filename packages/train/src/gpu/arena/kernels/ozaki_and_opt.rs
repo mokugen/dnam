@@ -23,7 +23,7 @@ use crate::runner::types::{
 };
 use crate::wide_gram::uplo_u_packed_len;
 
-const OZAKI_MAX_BATCH_CHUNKS: usize = 16;
+const OZAKI_MAX_BATCH_CHUNKS: usize = 4;
 
 fn ozaki_2d_grid(active_pairs: usize, tile_rows: u32) -> (u32, u32) {
     let rows = (tile_rows as usize).max(1);
@@ -185,7 +185,7 @@ pub(in super::super) fn ozaki_gram_rhs_i32(
         (encoder, vec![rb])
     };
 
-    let out = finish_readbacks(ctx, encoder, staging, &st_guard)?;
+    let out = finish_readbacks(ctx, encoder, staging, &mut st_guard)?;
     drop(st_guard);
     Ok(OzakiGramOutput {
         ozaki_buckets: read_i32_vec(&out[0])?,
@@ -388,14 +388,15 @@ pub(in super::super) fn ozaki_gram_rhs_split64(
                 )?;
                 final_readback = Some((encoder, vec![rb]));
             } else {
-                queue.submit([encoder.finish()]);
+                // Flush and verify sentinel per batch so Metal never queues unbounded workgroups.
+                let _ = finish_readbacks(ctx, encoder, Vec::new(), st)?;
             }
             frame_start += batch_frames;
         }
         final_readback.expect("non-empty batch schedule")
     };
 
-    let out = finish_readbacks(ctx, encoder, staging, &st_guard)?;
+    let out = finish_readbacks(ctx, encoder, staging, &mut st_guard)?;
     drop(st_guard);
     Ok(OzakiSplit64Output {
         split64_words: read_u32_vec(&out[0])?,
@@ -543,7 +544,7 @@ pub(in super::super) fn inner_opt_step(
         (encoder, vec![rb_th, rb_st, rb_dr])
     };
 
-    let out = finish_readbacks(ctx, encoder, staging, &st_guard)?;
+    let out = finish_readbacks(ctx, encoder, staging, &mut st_guard)?;
     drop(st_guard);
     Ok(InnerOptOutput {
         theta: read_f32_vec(&out[0])?,

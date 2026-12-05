@@ -14,15 +14,18 @@ use dnam_train::solver::StereoTrainingPairs;
 use dnam_train::solver::pass2_opt::{
     ContrastiveStemsSpec, Pass2OptConfig, run_pass2_optimize_with_contrastive,
 };
+use dnam_train::solver::pass3_varpro::patch_model_readouts_weighted_cholesky_with_options;
 use dnam_train::{
     Pass1ProbeResult, Pass5EmitConfig, SonaModelF64, TrainRunner, WeightedReadoutStem,
-    decode_dnam_bin_to_model, extract_stat_256d_gram, patch_model_readouts_weighted_cholesky,
-    run_pass1_probe, run_pass2_optimize, run_pass3_varpro_readout, run_pass5_emit_and_certify,
-    uplo_u_packed_len,
+    decode_dnam_bin_to_model, extract_stat_256d_gram, run_pass1_probe, run_pass2_optimize,
+    run_pass3_varpro_readout_with_options, run_pass5_emit_and_certify, uplo_u_packed_len,
 };
 use dnam_vm::Tier;
 use dnam_vm::bin::{ARENA_TIER_BYTES, DNBN_FLAG_STEREO_OUT, DnamBinView};
-use eval_cert::{eval_all_four_tier_esr_db, eval_all_four_tier_fast_cert};
+use eval_cert::{
+    eval_all_four_tier_esr_db, eval_all_four_tier_fast_cert, pass3_varpro_options_from_profiles,
+    patch_readout_options_from_profiles,
+};
 use zerocopy::IntoBytes;
 use zerocopy::byteorder::little_endian::F64;
 
@@ -439,8 +442,15 @@ pub fn solve_stage_b_backbone_with_pass1(
                     mono_symmetry::symmetrize_mono_model_readouts(&mut existing);
                 }
                 let stem: WeightedReadoutStem<'_> = (&in_l, &in_r, &tgt_l, &tgt_r, 1.0);
-                patch_model_readouts_weighted_cholesky(&runner, &mut existing, &[stem], warmup)
-                    .map_err(map_stage_err)?;
+                let patch_opts = patch_readout_options_from_profiles(config.rep_profiles, mono_out);
+                patch_model_readouts_weighted_cholesky_with_options(
+                    &runner,
+                    &mut existing,
+                    &[stem],
+                    warmup,
+                    patch_opts,
+                )
+                .map_err(map_stage_err)?;
                 if mono_out && !dual_in {
                     mono_symmetry::symmetrize_mono_model_readouts(&mut existing);
                 }
@@ -456,9 +466,6 @@ pub fn solve_stage_b_backbone_with_pass1(
                     .map_err(map_stage_err)?
                     .1
             });
-            if fast_threshold_stop {
-                model.oversample_upper_tiers_2x = false;
-            }
             emit_stage_b_milestone(progress, &model, dry_lr, &mut anchor, 250, 1);
 
             let pairs = StereoTrainingPairs {
@@ -516,24 +523,15 @@ pub fn solve_stage_b_backbone_with_pass1(
                 false
             };
             if !spectral_applied {
-                if fast_threshold_stop {
-                    dnam_train::run_pass3_varpro_readout_with_options(
-                        &runner,
-                        &mut model,
-                        &pairs,
-                        warmup,
-                        dnam_train::Pass3VarProOptions {
-                            skip_spectral_refine: true,
-                            ..dnam_train::Pass3VarProOptions::default()
-                        },
-                    )
-                    .map_err(map_stage_err)?;
-                } else {
-                    run_pass3_varpro_readout(
-                        &runner, &mut model, &in_l, &in_r, &tgt_l, &tgt_r, warmup,
-                    )
-                    .map_err(map_stage_err)?;
-                }
+                let pass3_opts = pass3_varpro_options_from_profiles(
+                    config.rep_profiles,
+                    mono_out,
+                    fast_threshold_stop,
+                );
+                run_pass3_varpro_readout_with_options(
+                    &runner, &mut model, &pairs, warmup, pass3_opts,
+                )
+                .map_err(map_stage_err)?;
             }
             emit_stage_b_milestone(progress, &model, dry_lr, &mut anchor, 900, 2);
 

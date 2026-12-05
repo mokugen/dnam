@@ -7,9 +7,12 @@ use core::f64::consts::TAU;
 use crate::linalg::cholesky::{factorize_uplo_u_cholesky, solve_factorized_uplo_u};
 use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
+use super::super::pass2_opt::adjoints::kautz_host_onset_delay;
+use super::super::pass3_varpro::features::fir_basis::HostFirLinearBasis;
 use super::kautz_fit::{
     MAX_PASS1_KAUTZ_R, MIN_PASS1_KAUTZ_R, audible_kautz_theta_bounds, h2_norm_b_gamma,
 };
+use super::zoh_conv::max_pass1_kautz_r_host;
 
 const fn const_neg_ln_unit(r: f64) -> f64 {
     // ln(r) = -2 * atanh((1 - r) / (1 + r)), converging at |u| <= 0.6 for r in [0.25, 1.0].
@@ -113,7 +116,7 @@ fn eval_pole_mode_across_blocks(
     r: f64,
     theta: f64,
     input: &[f64],
-    fir_onset_n: usize,
+    onset_host: usize,
     blocks: &[(usize, usize)],
     m_tot: usize,
     need_derivs: bool,
@@ -150,8 +153,8 @@ fn eval_pole_mode_across_blocks(
         let (mut zr, mut zi) = (0.0_f64, 0.0_f64);
         let (mut dr, mut di) = (0.0_f64, 0.0_f64);
         for t in pre_s..be {
-            let u_in = if t >= fir_onset_n {
-                input[t - fir_onset_n]
+            let u_in = if t >= onset_host {
+                input[t - onset_host]
             } else {
                 0.0
             };
@@ -281,6 +284,7 @@ struct FixedVarProInputs<'a> {
     blocks: &'a [(usize, usize)],
     m_tot: usize,
     fir_onset_n: usize,
+    onset_host: usize,
     fir_cols_l: &'a [Vec<f64>],
     fir_cols_r: &'a [Vec<f64>],
     tgt_seg_l: &'a [f64],
@@ -319,7 +323,7 @@ fn eval_varpro_state(
             r,
             th,
             fx.in_l,
-            fx.fir_onset_n,
+            fx.onset_host,
             fx.blocks,
             fx.m_tot,
             need_derivs,
@@ -334,7 +338,7 @@ fn eval_varpro_state(
                 r,
                 th,
                 fx.in_r,
-                fx.fir_onset_n,
+                fx.onset_host,
                 fx.blocks,
                 fx.m_tot,
                 need_derivs,
@@ -455,11 +459,12 @@ fn compute_lm_step(
         if let Ok(r_up) = factorize_uplo_u_cholesky(pdim, &damp_gram, 1.0e-12)
             && let Ok(dp) = solve_factorized_uplo_u(pdim, &r_up, &jtr)
         {
+            let r_upper_cap = (-alpha_min).exp();
             let cand: Vec<(f64, f64)> = poles
                 .iter()
                 .enumerate()
                 .map(|(idx, &(rk, thk))| {
-                    let ak = -rk.clamp(MIN_PASS1_KAUTZ_R, MAX_PASS1_KAUTZ_R).ln();
+                    let ak = -rk.clamp(MIN_PASS1_KAUTZ_R, r_upper_cap).ln();
                     let na =
                         (ak + dp[2 * idx].clamp(-0.35, 0.35)).clamp(alpha_min, MAX_KAUTZ_ALPHA);
                     let nth =
@@ -530,16 +535,28 @@ pub(super) fn refine_kautz_poles_kaufman_varpro(
     }
 
     let same_input = input_l[..n] == input_r[..n];
+    let sr = sample_rate_hz.max(8_000.0);
+    let onset_host = kautz_host_onset_delay(fir_onset_n.min(16) as u16, sr);
+    let fir_basis = ((sr - 48_000.0).abs() > 1.0e-6).then(|| HostFirLinearBasis::new(sr, 32));
     let collect_fir_cols = |inp: &[f64]| -> Vec<Vec<f64>> {
         (0..fir_onset_n)
             .map(|tap| {
-                let mut col = Vec::with_capacity(m_tot);
-                for &(bs, be) in &blocks {
-                    for t in bs..be {
-                        col.push(if t >= tap { inp[t - tap] } else { 0.0 });
+                if let Some(ref fb) = fir_basis {
+                    let full = fb.convolve_column(tap, inp);
+                    let mut col = Vec::with_capacity(m_tot);
+                    for &(bs, be) in &blocks {
+                        col.extend_from_slice(&full[bs..be]);
                     }
+                    col
+                } else {
+                    let mut col = Vec::with_capacity(m_tot);
+                    for &(bs, be) in &blocks {
+                        for t in bs..be {
+                            col.push(if t >= tap { inp[t - tap] } else { 0.0 });
+                        }
+                    }
+                    col
                 }
-                col
             })
             .collect()
     };
@@ -561,6 +578,7 @@ pub(super) fn refine_kautz_poles_kaufman_varpro(
         blocks: &blocks,
         m_tot,
         fir_onset_n,
+        onset_host,
         fir_cols_l: &fir_cols_l,
         fir_cols_r: &fir_cols_r,
         tgt_seg_l: &tgt_seg_l,
@@ -568,10 +586,14 @@ pub(super) fn refine_kautz_poles_kaufman_varpro(
         same_input,
     };
 
-    let sr = sample_rate_hz.max(8_000.0);
     let (theta_min, theta_max) = audible_kautz_theta_bounds(sr);
-    let r_cap = r_max.clamp(MIN_PASS1_KAUTZ_R, MAX_PASS1_KAUTZ_R);
-    let alpha_min = (-r_cap.ln()).max(MIN_KAUTZ_ALPHA);
+    let r_zoh_max = max_pass1_kautz_r_host(sr, MAX_PASS1_KAUTZ_R);
+    let r_cap = if (r_max - MAX_PASS1_KAUTZ_R).abs() <= 1.0e-12 {
+        r_zoh_max
+    } else {
+        r_max.clamp(MIN_PASS1_KAUTZ_R, r_zoh_max)
+    };
+    let alpha_min = -r_cap.ln();
     let bounds = (alpha_min, theta_min, theta_max);
     let f_lo = 40.0_f64;
     let f_hi = (0.35 * sr).min(12_000.0).max(f_lo * 2.0);

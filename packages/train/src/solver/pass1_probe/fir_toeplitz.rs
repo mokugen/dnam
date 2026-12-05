@@ -75,9 +75,17 @@ fn solve_toeplitz_cholesky_fallback(r: &[f64], rhs: &[f64], p: usize) -> Vec<f64
 }
 
 /// Computes biased lag autocorrelation `r_x[0..p]` and cross-correlation `r_yx[0..p]` via
-/// zero-padded `Radix2FftPlan` (`L_fft = (n + p).next_power_of_two()`).
-fn fft_biased_toeplitz_moments(input: &[f64], target: &[f64], p: usize) -> (Vec<f64>, Vec<f64>) {
+/// zero-padded `Radix2FftPlan` (`L_fft = (n + p).next_power_of_two()`), zeroing `target[..warmup_start]`
+/// so pre-warmup wrap-around transients never bias early FIR fitting while retaining causal `input`
+/// history across `[0..warmup_start]`.
+pub(super) fn fft_biased_toeplitz_moments_after_warmup(
+    input: &[f64],
+    target: &[f64],
+    p: usize,
+    warmup_start: usize,
+) -> (Vec<f64>, Vec<f64>) {
     let n = input.len().min(target.len());
+    let skip = warmup_start.min(n.saturating_sub(p + 1));
     let l_fft = (n + p).max(4).next_power_of_two();
     let Ok(plan) = Radix2FftPlan::new(l_fft) else {
         return (vec![0.0; p], vec![0.0; p]);
@@ -87,10 +95,14 @@ fn fft_biased_toeplitz_moments(input: &[f64], target: &[f64], p: usize) -> (Vec<
     let mut re = vec![0.0_f64; l_fft];
     let mut im = vec![0.0_f64; l_fft];
     for t in 0..n {
-        let xv = input[t];
-        let yv = target[t];
-        re[t] = if xv.is_finite() { xv } else { 0.0 };
-        im[t] = if yv.is_finite() { yv } else { 0.0 };
+        let xv = if input[t].is_finite() { input[t] } else { 0.0 };
+        let yv = if t >= skip && target[t].is_finite() {
+            target[t]
+        } else {
+            0.0
+        };
+        re[t] = xv;
+        im[t] = yv;
     }
     plan.fft_in_place(&mut re, &mut im);
 
@@ -113,19 +125,59 @@ fn fft_biased_toeplitz_moments(input: &[f64], target: &[f64], p: usize) -> (Vec<
     plan.ifft_in_place(&mut ac_re, &mut ac_im);
     plan.ifft_in_place(&mut xc_re, &mut xc_im);
 
-    let inv_n = 1.0 / (n as f64);
-    let r_x = (0..p).map(|k| ac_re[k] * inv_n).collect();
-    let r_yx = (0..p).map(|k| xc_re[k] * inv_n).collect();
+    let inv_post = 1.0 / ((n - skip).max(1) as f64);
+    let r_x = (0..p)
+        .map(|k| {
+            let mut prefix_sum = 0.0_f64;
+            for t in k..skip {
+                let x_cur = if input[t].is_finite() { input[t] } else { 0.0 };
+                let x_lag = if input[t - k].is_finite() {
+                    input[t - k]
+                } else {
+                    0.0
+                };
+                prefix_sum += x_cur * x_lag;
+            }
+            (ac_re[k] - prefix_sum) * inv_post
+        })
+        .collect();
+    let r_yx = (0..p).map(|k| xc_re[k] * inv_post).collect();
     (r_x, r_yx)
 }
 
+#[cfg(test)]
+fn fft_biased_toeplitz_moments(input: &[f64], target: &[f64], p: usize) -> (Vec<f64>, Vec<f64>) {
+    fft_biased_toeplitz_moments_after_warmup(input, target, p, 0)
+}
+
+#[inline]
+pub(super) fn fir_has_unexcited_nyquist_ringing(taps: &[f64]) -> bool {
+    if taps.iter().any(|v| !v.is_finite() || v.abs() > 2.0) {
+        return true;
+    }
+    let mut nyq_re = 0.0_f64;
+    let mut near_re = 0.0_f64;
+    let mut near_im = 0.0_f64;
+    let w_near = 0.90 * core::f64::consts::PI;
+    for (k, &h) in taps.iter().enumerate() {
+        nyq_re += if (k & 1) == 0 { h } else { -h };
+        let (s, c) = (w_near * (k as f64)).sin_cos();
+        near_re += h * c;
+        near_im -= h * s;
+    }
+    nyq_re.abs() > 2.5 || (near_re * near_re + near_im * near_im).sqrt() > 2.5
+}
+
 /// Fits a regularized Early FIR (`<= 128` taps) in `O(N log N + P^2)` time via zero-padded
-/// radix-2 FFT Toeplitz moments (`1e-6 * r_x[0]` single diagonal ridge) and Levinson–Durbin.
+/// radix-2 FFT Toeplitz moments (`1e-6 * r_x[0]` initial diagonal ridge, escalating when
+/// unexcited high-frequency nullspaces ring above `+8 dB` at Nyquist) and Levinson–Durbin,
+/// excluding `target[..warmup_start]` while preserving causal `input` history.
 #[must_use]
-pub(crate) fn fit_early_fir_taps(
+pub(crate) fn fit_early_fir_taps_after_warmup(
     input: &[f64],
     target: &[f64],
     num_taps: usize,
+    warmup_start: usize,
 ) -> [f64; NUM_FIR_TAPS_ULTRA] {
     let mut taps = [0.0_f64; NUM_FIR_TAPS_ULTRA];
     let p = num_taps.min(NUM_FIR_TAPS_ULTRA);
@@ -133,14 +185,23 @@ pub(crate) fn fit_early_fir_taps(
     if p == 0 || n <= p {
         return taps;
     }
-    let (mut r_x, r_yx) = fft_biased_toeplitz_moments(&input[..n], &target[..n], p);
-    if !r_x[0].is_finite() || r_x[0] <= 1.0e-18 {
+    let (mut r_x, r_yx) =
+        fft_biased_toeplitz_moments_after_warmup(&input[..n], &target[..n], p, warmup_start);
+    let r_x0 = r_x[0];
+    if !r_x0.is_finite() || r_x0 <= 1.0e-18 {
         return taps;
     }
-    // Single diagonal ridge r_x[0] <- r_x[0] * (1 + 1e-6).
-    r_x[0] = r_x[0] * (1.0 + 1.0e-6) + 1.0e-15;
-    let sol = solve_toeplitz_levinson_durbin(&r_x, &r_yx, p);
-    for (i, &w) in sol.iter().enumerate() {
+    let mut chosen = Vec::new();
+    for &ridge in &[1.0e-6_f64, 1.0e-5, 1.0e-4, 1.0e-3, 1.0e-2, 1.0e-1] {
+        r_x[0] = r_x0 * (1.0 + ridge) + 1.0e-15;
+        let sol = solve_toeplitz_levinson_durbin(&r_x, &r_yx, p);
+        let ok = !fir_has_unexcited_nyquist_ringing(&sol);
+        chosen = sol;
+        if ok {
+            break;
+        }
+    }
+    for (i, &w) in chosen.iter().enumerate() {
         taps[i] = if w.is_finite() {
             w.clamp(-16.0, 16.0)
         } else {
@@ -148,6 +209,18 @@ pub(crate) fn fit_early_fir_taps(
         };
     }
     taps
+}
+
+/// Fits a regularized Early FIR (`<= 128` taps) in `O(N log N + P^2)` time via zero-padded
+/// radix-2 FFT Toeplitz moments (`1e-6 * r_x[0]` single diagonal ridge) and Levinson–Durbin.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn fit_early_fir_taps(
+    input: &[f64],
+    target: &[f64],
+    num_taps: usize,
+) -> [f64; NUM_FIR_TAPS_ULTRA] {
+    fit_early_fir_taps_after_warmup(input, target, num_taps, 0)
 }
 
 /// Evaluates `fir` (`active_taps` length) over `input` and returns `target - fir(input)`.
@@ -248,5 +321,23 @@ mod tests {
         // Silent excitation fails safe to zero taps.
         let zero_fit = fit_early_fir_taps(&vec![0.0; n], &y, p);
         assert!(zero_fit.iter().all(|&v| v == 0.0));
+
+        // Pre-warmup wrap-around transient inside target[..512] is ignored when warmup_start=512.
+        let mut y_corrupt = y.clone();
+        for (idx, dst) in y_corrupt.iter_mut().take(512).enumerate() {
+            *dst += 5.0 * (((idx as f64) * 0.13).sin());
+        }
+        let fitted_warm = fit_early_fir_taps_after_warmup(&x, &y_corrupt, p, 512);
+        let mse_warm: f64 = (0..p)
+            .map(|k| {
+                let d = fitted_warm[k] - true_h[k];
+                d * d
+            })
+            .sum::<f64>()
+            / (p as f64);
+        assert!(
+            mse_warm < 2.0e-5,
+            "expected < 2e-5 MSE ignoring pre-warmup target transient, got {mse_warm}"
+        );
     }
 }

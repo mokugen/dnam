@@ -71,6 +71,7 @@ fn run_phase2b_progressive_adamw(
     model: &mut SonaModelF64,
     global_epochs: &mut usize,
     linear_only: bool,
+    keep_clean_quad0: bool,
 ) -> Result<(f64, f64, f64), TrainError> {
     let use_joint = ctx.config.use_progressive_matryoshka && ctx.max_tier > 0;
     let stages: Vec<usize> = if linear_only || !use_joint {
@@ -117,6 +118,7 @@ fn run_phase2b_progressive_adamw(
     };
 
     if !linear_only
+        && !keep_clean_quad0
         && use_joint
         && model.core_quads[1..]
             .iter()
@@ -604,6 +606,7 @@ pub(super) fn run_hybrid_pass2_optimize(
     } else {
         None
     };
+    let keep_clean_quad0 = winning_seed_index == usize::MAX;
     let phase2b_metrics = if let Some(ref c_ctx) = film_ctx {
         contrastive_film::run_phase2b_contrastive_adamw(
             &ctx,
@@ -612,7 +615,13 @@ pub(super) fn run_hybrid_pass2_optimize(
             &mut epochs_run,
         )?
     } else {
-        run_phase2b_progressive_adamw(&ctx, &mut work_model, &mut epochs_run, linear_only)?
+        run_phase2b_progressive_adamw(
+            &ctx,
+            &mut work_model,
+            &mut epochs_run,
+            linear_only,
+            keep_clean_quad0,
+        )?
     };
     let (phase2c_loss, phase2c_besr_db, converged) = run_phase2c_ssbroyden(
         &ctx,

@@ -12,10 +12,11 @@ use crate::perceptual::erblet::{
 };
 
 use super::repeatability::{DryGuide, PLUS_ONE_DB_SAFETY_LINEAR, RepeatabilityBaseline};
+use super::summary::is_phase_coherent;
 
 /// Fast certification domain metrics matching the exact definitions in
 /// `aggregate_domain_metrics` (`ref[qual.uatt.eight-domains]`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct UattFastCertMetrics {
     /// Peak LTAS spectral tone deviation across excited ERB bands (`dB`).
     pub tone_ltas_db: f64,
@@ -336,7 +337,25 @@ impl UattCertTargetCache {
         mdl_l: &[f64],
         mdl_r: &[f64],
     ) -> Result<UattFastCertMetrics, TrainError> {
-        self.eval_fast_cert_inner(mdl_l, mdl_r, true, None)
+        self.eval_fast_cert_inner(mdl_l, mdl_r, true, None, None)
+    }
+
+    /// Evaluates fast certification metrics while masking Domain 7 `PhaseLock` by
+    /// `(phase_coherence, reg_coherent)` (`phase_coherence <= 0.15` disables waveform phase lock).
+    pub fn eval_fast_cert_with_coherence(
+        &mut self,
+        mdl_l: &[f64],
+        mdl_r: &[f64],
+        phase_coherence: f64,
+        reg_coherent: [bool; 3],
+    ) -> Result<UattFastCertMetrics, TrainError> {
+        self.eval_fast_cert_inner(
+            mdl_l,
+            mdl_r,
+            true,
+            None,
+            Some((phase_coherence, reg_coherent)),
+        )
     }
 
     /// Evaluates fast certification metrics for `(mdl_l, mdl_r)` with zero target recomputation.
@@ -346,7 +365,51 @@ impl UattCertTargetCache {
         mdl_r: &[f64],
         rep_opt: Option<&RepeatabilityBaseline>,
     ) -> Result<UattFastCertMetrics, TrainError> {
-        self.eval_fast_cert_inner(mdl_l, mdl_r, false, rep_opt)
+        self.eval_fast_cert_inner(mdl_l, mdl_r, false, rep_opt, None)
+    }
+
+    /// Returns exact linear ERBlet residual power (`model - target`) across all `36` bands from
+    /// the most recent [`Self::eval_fast_cert_cached`] or [`Self::eval_fast_cert`] call.
+    #[must_use]
+    pub fn last_residual_erb_power(&self) -> [f64; N_ERB_BANDS] {
+        let nb = self.bank.bands.len().min(N_ERB_BANDS);
+        let mut res_p = [0.0_f64; N_ERB_BANDS];
+        for (b_idx, slot) in res_p.iter_mut().enumerate().take(nb) {
+            let mp = self.bank.bands[b_idx].m_phys;
+            let (mlr, mli) = (
+                &self.model_out.bands_l_re[b_idx],
+                &self.model_out.bands_l_im[b_idx],
+            );
+            let (mrr, mri) = (
+                &self.model_out.bands_r_re[b_idx],
+                &self.model_out.bands_r_im[b_idx],
+            );
+            let (tlr, tli) = (
+                &self.target_out.bands_l_re[b_idx],
+                &self.target_out.bands_l_im[b_idx],
+            );
+            let (trr, tri) = (
+                &self.target_out.bands_r_re[b_idx],
+                &self.target_out.bands_r_im[b_idx],
+            );
+            let mut acc = 0.0_f64;
+            for m in 0..mp {
+                let dl_re = mlr[m] - tlr[m];
+                let dl_im = mli[m] - tli[m];
+                let dr_re = mrr[m] - trr[m];
+                let dr_im = mri[m] - tri[m];
+                acc += 0.5 * (dl_re * dl_re + dl_im * dl_im + dr_re * dr_re + dr_im * dr_im);
+            }
+            *slot = acc;
+        }
+        res_p
+    }
+
+    /// Borrows the underlying [`MinPhaseErbletBank`].
+    #[inline]
+    #[must_use]
+    pub const fn bank(&self) -> &MinPhaseErbletBank {
+        &self.bank
     }
 
     fn eval_fast_cert_inner(
@@ -355,6 +418,7 @@ impl UattCertTargetCache {
         mdl_r: &[f64],
         use_cached_baseline: bool,
         rep_opt: Option<&RepeatabilityBaseline>,
+        coherence_mask: Option<(f64, [bool; 3])>,
     ) -> Result<UattFastCertMetrics, TrainError> {
         let eff_rep: Option<&RepeatabilityBaseline> = if use_cached_baseline {
             Some(&self.baseline)
@@ -448,7 +512,11 @@ impl UattCertTargetCache {
         let unexcited_err_guard = 1.0e-4 * aud_sig_tot;
         let (mut esr_sum, mut w_sum) = (0.0_f64, 0.0_f64);
         let mut macro_phase_lock_db = [-120.0_f64; 3];
+        let global_incoherent = coherence_mask.is_some_and(|(pc, _)| !is_phase_coherent(pc));
         for r in 0..3 {
+            if global_incoherent || coherence_mask.is_some_and(|(_, regs)| !regs[r]) {
+                continue;
+            }
             let sig = self.reg_sig_e[r];
             let rep_e = chi_sq * rep.reg_rep_diff_e[r];
             let ex = (reg_err_e[r] - rep_e).max(0.0);
@@ -479,7 +547,7 @@ impl UattCertTargetCache {
                 w_sum += coh_r;
             }
         }
-        let phase_lock_db = if w_sum > 0.15 {
+        let phase_lock_db = if !global_incoherent && w_sum > 0.15 {
             10.0 * (esr_sum / w_sum).max(1.0e-12).log10()
         } else {
             -120.0
@@ -672,5 +740,18 @@ mod tests {
             .eval_fast_cert(&sig, &sig, Some(&incoh_rep))
             .unwrap();
         assert_eq!(f_incoh.phase_lock_db, -120.0);
+
+        let f_masked = pure_sig_cache
+            .eval_fast_cert_with_coherence(&leak_hi, &leak_hi, 0.10, [true; 3])
+            .unwrap();
+        assert_eq!(f_masked.phase_lock_db, -120.0);
+        assert_eq!(f_masked.macro_phase_lock_db, [-120.0; 3]);
+        let f_nan = pure_sig_cache
+            .eval_fast_cert_with_coherence(&leak_hi, &leak_hi, f64::NAN, [true; 3])
+            .unwrap();
+        assert_eq!(f_nan.phase_lock_db, -120.0);
+        assert_eq!(f_nan.macro_phase_lock_db, [-120.0; 3]);
+        let res_erb = pure_sig_cache.last_residual_erb_power();
+        assert!(res_erb.iter().any(|&p| p > 0.0));
     }
 }

@@ -5,8 +5,9 @@ use crate::linalg::varpro::assemble_ozaki_normal_equations;
 use crate::runner::TrainRunner;
 
 use super::super::model::SonaModelF64;
+use super::erb_whitening::ErbWhiteningFilter;
 use super::eval_hp_post_for_ro;
-use super::spectral_refine::solve_bounded_uplo_u;
+use super::spectral_refine::{LinearFirCheck, solve_bounded_uplo_u_with_fir};
 
 pub(super) struct TierOptChannelSol {
     pub gl: Vec<f64>,
@@ -28,10 +29,35 @@ pub(super) struct TierOptSolveInputs<'a> {
     pub raw_r: &'a [f64],
     pub raw_l_2x: Option<&'a [f64]>,
     pub raw_r_2x: Option<&'a [f64]>,
+    pub w_l: Option<&'a ErbWhiteningFilter>,
+    pub w_r: Option<&'a ErbWhiteningFilter>,
     pub dim_t: usize,
     pub active_opt: usize,
     pub w: usize,
     pub force_wide192: bool,
+}
+
+fn assemble_with_cpu_fallback(
+    runner: &TrainRunner,
+    feats: &[f32],
+    tgts: &[f32],
+    m: usize,
+    dim_t: usize,
+    force_wide192: bool,
+) -> Result<(Vec<f64>, Vec<Vec<f64>>), TrainError> {
+    match assemble_ozaki_normal_equations(runner, feats, tgts, m, dim_t, 1, force_wide192) {
+        Ok(res) => Ok(res),
+        Err(TrainError::GpuBufferMapFailed(_)) => assemble_ozaki_normal_equations(
+            &TrainRunner::cpu(),
+            feats,
+            tgts,
+            m,
+            dim_t,
+            1,
+            force_wide192,
+        ),
+        Err(err) => Err(err),
+    }
 }
 
 pub(super) fn solve_tier_opt_channel_sol(
@@ -58,32 +84,50 @@ pub(super) fn solve_tier_opt_channel_sol(
         true,
         inp.active_opt,
     );
-    inp.fl[m..(2 * m)].copy_from_slice(&hp_l);
-    inp.fr[m..(2 * m)].copy_from_slice(&hp_r);
-    let (gl, rl_v) = assemble_ozaki_normal_equations(
-        runner,
-        inp.fl,
-        inp.tl,
-        m,
-        inp.dim_t,
-        1,
-        inp.force_wide192,
-    )?;
-    let (gr, rr_v) = assemble_ozaki_normal_equations(
-        runner,
-        inp.fr,
-        inp.tr,
-        m,
-        inp.dim_t,
-        1,
-        inp.force_wide192,
-    )?;
+    let hp_w_l = match inp.w_l {
+        Some(wl) => wl.filter_col_f32(&hp_l)?,
+        None => hp_l,
+    };
+    let hp_w_r = match inp.w_r {
+        Some(wr) => wr.filter_col_f32(&hp_r)?,
+        None => hp_r,
+    };
+    inp.fl[m..(2 * m)].copy_from_slice(&hp_w_l);
+    inp.fr[m..(2 * m)].copy_from_slice(&hp_w_r);
+    let (gl, rl_v) =
+        assemble_with_cpu_fallback(runner, inp.fl, inp.tl, m, inp.dim_t, inp.force_wide192)?;
+    let (gr, rr_v) =
+        assemble_with_cpu_fallback(runner, inp.fr, inp.tr, m, inp.dim_t, inp.force_wide192)?;
     let rl: Vec<f64> = rl_v.into_iter().map(|v| v[0]).collect();
     let rr: Vec<f64> = rr_v.into_iter().map(|v| v[0]).collect();
-    let (wl, rl_ridge) =
-        solve_bounded_uplo_u(&gl, &rl, inp.dim_t, model.ro_pole_48k, model.sample_rate_hz)?;
-    let (wr, rr_ridge) =
-        solve_bounded_uplo_u(&gr, &rr, inp.dim_t, model.ro_pole_48k, model.sample_rate_hz)?;
+    let tier_idx = inp.active_opt.saturating_sub(1).min(3);
+    let active_fir_taps = model.active_fir_taps.min(128);
+    let fir_l = Some(LinearFirCheck {
+        tier_idx,
+        active_fir_taps,
+        pre_conv_u_gain: model.pre_conv_u_gain[0],
+    });
+    let fir_r = Some(LinearFirCheck {
+        tier_idx,
+        active_fir_taps,
+        pre_conv_u_gain: model.pre_conv_u_gain[1],
+    });
+    let (wl, rl_ridge) = solve_bounded_uplo_u_with_fir(
+        &gl,
+        &rl,
+        inp.dim_t,
+        model.ro_pole_48k,
+        model.sample_rate_hz,
+        fir_l,
+    )?;
+    let (wr, rr_ridge) = solve_bounded_uplo_u_with_fir(
+        &gr,
+        &rr,
+        inp.dim_t,
+        model.ro_pole_48k,
+        model.sample_rate_hz,
+        fir_r,
+    )?;
     Ok(TierOptChannelSol {
         gl,
         rl,
@@ -136,6 +180,8 @@ mod tests {
                 raw_r: &raw_r,
                 raw_l_2x: None,
                 raw_r_2x: None,
+                w_l: None,
+                w_r: None,
                 dim_t,
                 active_opt: 1,
                 w: 0,

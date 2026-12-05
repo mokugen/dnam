@@ -2,8 +2,8 @@
 //! reflection deconvolution refinement (`ref[train.pipeline.physics-probe]`).
 
 use super::super::model::{KautzPairF64, NUM_FIR_TAPS_ULTRA, TransportQuadF64};
+use super::super::pass2_opt::adjoints::kautz_host_onset_delay;
 use super::super::pass2_opt::op_t_quad::eval_op_t_quad_stereo_with_wet_dc_and_adjoint;
-use super::fir_toeplitz::{fit_early_fir_taps, residual_after_fir};
 use super::kautz_fit::{
     KautzFitInputs, append_log_octave_h2_candidates, audible_kautz_theta_bounds,
     fit_joint_kautz_bank, poles_too_close, synth_kautz_unit_mode,
@@ -17,6 +17,10 @@ use super::op_t_seed::reflections::{
     seed_series_feedforward_reflections, solve_feedforward_quad_ls,
 };
 use super::steiglitz_mcbride::steiglitz_mcbride_poles as extract_sm_poles;
+use super::zoh_conv::{
+    eval_48k_fir_at_rate, eval_48k_fir_output_at_rate, fit_48k_fir_taps_at_rate,
+    kautz_48k_zoh_to_host,
+};
 
 const MAX_ALT_DECONV_ITERS: usize = 5;
 const ALT_CONVERGE_TOL: f64 = 2.0e-3;
@@ -216,7 +220,8 @@ fn fit_stage3_sm_and_log_kautz(
         })
         .unwrap_or((t.start16, t.n.min(t.start16 + 16_384)));
     let sm_len = sm_e.min(sm_s + 16_384);
-    let sm_in_s = sm_s.saturating_sub(t.fir_onset_n);
+    let onset_host = kautz_host_onset_delay(t.fir_onset_n.min(16) as u16, cfg.sample_rate_hz);
+    let sm_in_s = sm_s.saturating_sub(onset_host);
     let sm_in_e = sm_in_s + sm_len.saturating_sub(sm_s);
     let sm_res_l_e: f64 = sm_res_l[sm_s..sm_len].iter().map(|v| v * v).sum();
     let sm_res_r_e: f64 = sm_res_r[sm_s..sm_len].iter().map(|v| v * v).sum();
@@ -285,21 +290,31 @@ fn try_joint_onset_fir_kautz_refine(
     old_e: f64,
 ) -> Option<KautzFirFitResult> {
     let n = t.n;
+    let onset_host = kautz_host_onset_delay(16, cfg.sample_rate_hz);
     let mut onset_x_l = vec![0.0_f64; n];
     let mut onset_x_r = vec![0.0_f64; n];
-    if n > 16 {
-        onset_x_l[16..n].copy_from_slice(&t.input_l[..(n - 16)]);
-        onset_x_r[16..n].copy_from_slice(&t.input_r[..(n - 16)]);
+    if n > onset_host {
+        onset_x_l[onset_host..n].copy_from_slice(&t.input_l[..(n - onset_host)]);
+        onset_x_r[onset_host..n].copy_from_slice(&t.input_r[..(n - onset_host)]);
     }
-    let mut res_no_onset_l = t.tgt_l[..n].to_vec();
-    let mut res_no_onset_r = t.tgt_r[..n].to_vec();
-    for i in 0..n {
-        for k in 0..t.fir_onset_n.min(i + 1) {
-            res_no_onset_l[i] -= fir_l[k] * t.input_l[i - k];
-            res_no_onset_r[i] -= fir_r[k] * t.input_r[i - k];
-        }
-    }
-    let poles_cur: Vec<(f64, f64)> = final_kautz.iter().map(|p| (p.r_low, p.theta)).collect();
+    let res_no_onset_l = eval_48k_fir_at_rate(
+        &t.input_l[..n],
+        &t.tgt_l[..n],
+        fir_l,
+        t.fir_onset_n,
+        cfg.sample_rate_hz,
+    );
+    let res_no_onset_r = eval_48k_fir_at_rate(
+        &t.input_r[..n],
+        &t.tgt_r[..n],
+        fir_r,
+        t.fir_onset_n,
+        cfg.sample_rate_hz,
+    );
+    let poles_cur: Vec<(f64, f64)> = final_kautz
+        .iter()
+        .map(|p| kautz_48k_zoh_to_host(p.r_low, p.theta, cfg.sample_rate_hz))
+        .collect();
     let (re_k, re_rl, re_rr) = fit_joint_kautz_bank(&KautzFitInputs {
         candidates: &poles_cur,
         input_l: &t.input_l[..n],
@@ -319,9 +334,11 @@ fn try_joint_onset_fir_kautz_refine(
     let mut k_sum_l = vec![0.0_f64; n];
     let mut k_sum_r = vec![0.0_f64; n];
     for p in &re_k {
-        let (mr_l, mi_l) = synth_kautz_unit_mode(p.r_low, p.theta, &onset_x_l);
-        let (mr_r, mi_r) = synth_kautz_unit_mode(p.r_low, p.theta, &onset_x_r);
-        let sc = 2.0 * p.b_gamma;
+        let (r_h, th_h) = kautz_48k_zoh_to_host(p.r_low, p.theta, cfg.sample_rate_hz);
+        let (mr_l, mi_l) = synth_kautz_unit_mode(r_h, th_h, &onset_x_l);
+        let (mr_r, mi_r) = synth_kautz_unit_mode(r_h, th_h, &onset_x_r);
+        let bg_h = (1.0 - r_h * r_h).clamp(1.0e-4, 1.0).sqrt();
+        let sc = 2.0 * bg_h;
         for i in 0..n {
             k_sum_l[i] += sc * (p.c_re_l * mr_l[i] - p.c_im_l * mi_l[i]);
             k_sum_r[i] += sc * (p.c_re_r * mr_r[i] - p.c_im_r * mi_r[i]);
@@ -329,10 +346,34 @@ fn try_joint_onset_fir_kautz_refine(
     }
     let sub_l: Vec<f64> = (0..n).map(|i| t.tgt_l[i] - k_sum_l[i]).collect();
     let sub_r: Vec<f64> = (0..n).map(|i| t.tgt_r[i] - k_sum_r[i]).collect();
-    let new_fir_l = fit_early_fir_taps(&t.input_l[..n], &sub_l, cfg.fir_n);
-    let new_fir_r = fit_early_fir_taps(&t.input_r[..n], &sub_r, cfg.fir_n);
-    let new_res_l = residual_after_fir(&t.input_l[..n], &sub_l, &new_fir_l, cfg.fir_n);
-    let new_res_r = residual_after_fir(&t.input_r[..n], &sub_r, &new_fir_r, cfg.fir_n);
+    let new_fir_l = fit_48k_fir_taps_at_rate(
+        &t.input_l[..n],
+        &sub_l,
+        cfg.fir_n,
+        cfg.start,
+        cfg.sample_rate_hz,
+    );
+    let new_fir_r = fit_48k_fir_taps_at_rate(
+        &t.input_r[..n],
+        &sub_r,
+        cfg.fir_n,
+        cfg.start,
+        cfg.sample_rate_hz,
+    );
+    let new_res_l = eval_48k_fir_at_rate(
+        &t.input_l[..n],
+        &sub_l,
+        &new_fir_l,
+        cfg.fir_n,
+        cfg.sample_rate_hz,
+    );
+    let new_res_r = eval_48k_fir_at_rate(
+        &t.input_r[..n],
+        &sub_r,
+        &new_fir_r,
+        cfg.fir_n,
+        cfg.sample_rate_hz,
+    );
     let new_e = eval_pair_energy(&new_res_l, &new_res_r, cfg.start, n);
     (new_e.is_finite() && new_e < old_e).then_some(KautzFirFitResult {
         kautz: re_k,
@@ -357,11 +398,36 @@ pub(super) fn fit_kautz_and_fir_on_targets(
         .min(tgt_l.len())
         .min(tgt_r.len());
     let fir_onset_n = cfg.fir_n.min(16);
-    let onset_fir_l = fit_early_fir_taps(&input_l[..n], &tgt_l[..n], fir_onset_n);
-    let onset_fir_r = fit_early_fir_taps(&input_r[..n], &tgt_r[..n], fir_onset_n);
-    let res_16_l = residual_after_fir(&input_l[..n], &tgt_l[..n], &onset_fir_l, fir_onset_n);
-    let res_16_r = residual_after_fir(&input_r[..n], &tgt_r[..n], &onset_fir_r, fir_onset_n);
-    let start16 = fir_onset_n.min(n / 4);
+    let onset_host = kautz_host_onset_delay(fir_onset_n as u16, cfg.sample_rate_hz);
+    let start16 = cfg.start.max(onset_host).min(n / 2);
+    let onset_fir_l = fit_48k_fir_taps_at_rate(
+        &input_l[..n],
+        &tgt_l[..n],
+        fir_onset_n,
+        start16,
+        cfg.sample_rate_hz,
+    );
+    let onset_fir_r = fit_48k_fir_taps_at_rate(
+        &input_r[..n],
+        &tgt_r[..n],
+        fir_onset_n,
+        start16,
+        cfg.sample_rate_hz,
+    );
+    let res_16_l = eval_48k_fir_at_rate(
+        &input_l[..n],
+        &tgt_l[..n],
+        &onset_fir_l,
+        fir_onset_n,
+        cfg.sample_rate_hz,
+    );
+    let res_16_r = eval_48k_fir_at_rate(
+        &input_r[..n],
+        &tgt_r[..n],
+        &onset_fir_r,
+        fir_onset_n,
+        cfg.sample_rate_hz,
+    );
     let res_16_tot_e = eval_pair_energy(&res_16_l, &res_16_r, start16, n);
     let onset_tgt = OnsetTargets {
         input_l,
@@ -403,23 +469,41 @@ pub(super) fn fit_kautz_and_fir_on_targets(
         )
     };
 
-    let mut tgt_for_fir_l = vec![0.0_f64; n];
-    let mut tgt_for_fir_r = vec![0.0_f64; n];
-    for t in 0..n {
-        let mut fl_16 = 0.0_f64;
-        let mut fr_16 = 0.0_f64;
-        for k in 0..fir_onset_n.min(t + 1) {
-            fl_16 += onset_fir_l[k] * input_l[t - k];
-            fr_16 += onset_fir_r[k] * input_r[t - k];
-        }
-        tgt_for_fir_l[t] = res_after_k_l[t] + fl_16;
-        tgt_for_fir_r[t] = res_after_k_r[t] + fr_16;
-    }
+    let fl_16_vec =
+        eval_48k_fir_output_at_rate(&input_l[..n], &onset_fir_l, fir_onset_n, cfg.sample_rate_hz);
+    let fr_16_vec =
+        eval_48k_fir_output_at_rate(&input_r[..n], &onset_fir_r, fir_onset_n, cfg.sample_rate_hz);
+    let tgt_for_fir_l: Vec<f64> = (0..n).map(|t| res_after_k_l[t] + fl_16_vec[t]).collect();
+    let tgt_for_fir_r: Vec<f64> = (0..n).map(|t| res_after_k_r[t] + fr_16_vec[t]).collect();
 
-    let fir_l = fit_early_fir_taps(&input_l[..n], &tgt_for_fir_l, cfg.fir_n);
-    let fir_r = fit_early_fir_taps(&input_r[..n], &tgt_for_fir_r, cfg.fir_n);
-    let res_l = residual_after_fir(&input_l[..n], &tgt_for_fir_l, &fir_l, cfg.fir_n);
-    let res_r = residual_after_fir(&input_r[..n], &tgt_for_fir_r, &fir_r, cfg.fir_n);
+    let fir_l = fit_48k_fir_taps_at_rate(
+        &input_l[..n],
+        &tgt_for_fir_l,
+        cfg.fir_n,
+        cfg.start,
+        cfg.sample_rate_hz,
+    );
+    let fir_r = fit_48k_fir_taps_at_rate(
+        &input_r[..n],
+        &tgt_for_fir_r,
+        cfg.fir_n,
+        cfg.start,
+        cfg.sample_rate_hz,
+    );
+    let res_l = eval_48k_fir_at_rate(
+        &input_l[..n],
+        &tgt_for_fir_l,
+        &fir_l,
+        cfg.fir_n,
+        cfg.sample_rate_hz,
+    );
+    let res_r = eval_48k_fir_at_rate(
+        &input_r[..n],
+        &tgt_for_fir_r,
+        &fir_r,
+        cfg.fir_n,
+        cfg.sample_rate_hz,
+    );
     let res_tot_e = eval_pair_energy(&res_l, &res_r, cfg.start, n);
 
     if cfg.use_varpro

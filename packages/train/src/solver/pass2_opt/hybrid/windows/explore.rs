@@ -51,10 +51,8 @@ pub(in super::super) fn sync_tier_overrides_readouts_from_model(
             ovr.w_ro[row][0..6].copy_from_slice(&model.w_ro[row][0..6]);
         }
         ovr.pre_conv_u_gain = model.pre_conv_u_gain;
-        if ti == mt || !model.oversample_upper_tiers_2x || ti > 0 {
-            ovr.direct_s2_u_gain = model.direct_s2_u_gain;
-            ovr.direct_s2_hp_gain = model.direct_s2_hp_gain;
-        }
+        ovr.direct_s2_u_gain = model.direct_s2_u_gain;
+        ovr.direct_s2_hp_gain = model.direct_s2_hp_gain;
         if ti == mt {
             ovr.pre_conv_hp_gain = model.pre_conv_hp_gain;
             for (k, kp) in model.kautz.iter().enumerate() {

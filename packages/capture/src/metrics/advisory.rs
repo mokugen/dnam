@@ -13,7 +13,7 @@ use dnam_engine::schema::{
     TierModulationAmFidelity, TierPitchMotionFidelity, TierRepeatabilityFidelity,
     TierStereoFidelity, TierToneFidelity, TierWaveshapeFidelity,
 };
-use dnam_train::perceptual::{UattThresholds, UattTierSummary};
+use dnam_train::perceptual::{UattThresholds, UattTierSummary, is_phase_coherent};
 
 #[inline]
 fn clean_nonneg_f32(v: f64) -> f32 {
@@ -301,7 +301,7 @@ fn push_domain_callouts(summary: &UattTierSummary, callouts: &mut Vec<FidelityAd
     }
 
     // Domain 7: Coherence-Gated Waveform Phase Lock
-    if summary.phase_coherence > 0.15 && d.phase_lock_db > th.phase_lock_db {
+    if is_phase_coherent(summary.phase_coherence) && d.phase_lock_db > th.phase_lock_db {
         callouts.push(FidelityAdvisoryCallout {
             domain: "phase_lock".to_string(),
             severity: FidelityAdvisorySeverity::Notice,
@@ -364,7 +364,8 @@ pub fn build_fidelity_advisory_report(
     let mut callouts = Vec::new();
     push_domain_callouts(ref_summary, &mut callouts);
 
-    let has_repeat_notice = ref_summary.phase_coherence <= 0.15 || ref_summary.env_repeat_db > 0.25;
+    let has_repeat_notice =
+        !is_phase_coherent(ref_summary.phase_coherence) || ref_summary.env_repeat_db > 0.25;
 
     FidelityAdvisoryReport {
         schema_version: FIDELITY_SCHEMA_VERSION,

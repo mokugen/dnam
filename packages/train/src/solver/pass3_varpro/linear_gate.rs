@@ -3,6 +3,7 @@
 //! bases already explain the target (`ref[train.pipeline.nested-varpro-schur]`, `REQ-1.9`).
 
 use crate::error::TrainError;
+use crate::perceptual::is_phase_coherent;
 use crate::perceptual::uatt::{UattCertTargetCache, UattFastCertMetrics};
 use crate::runner::TrainRunner;
 
@@ -14,7 +15,6 @@ use super::{
     Pass3InnerOutcome, Pass3VarProOptions, Pass3VarProReport, run_pass3_varpro_readout_inner,
 };
 
-const PARSIMONY_UNCONVERGED_NESR_BAILOUT: f64 = 0.25;
 const PARSIMONY_DEEP_PHASE_LOCK_DB: f64 = -60.0;
 const PARSIMONY_MAX_PHASE_REGRESSION_DB: f64 = 0.6;
 const PARSIMONY_DEEP_PHASE_REGRESSION_DB: f64 = 1.5;
@@ -24,9 +24,7 @@ const PARSIMONY_LIN_MAX_LTAS_DB: f64 = 0.10;
 const PARSIMONY_MAX_DYN_ENV_REGRESSION_DB: f64 = 0.05;
 
 const _: () = assert!(
-    PARSIMONY_UNCONVERGED_NESR_BAILOUT > 0.0
-        && PARSIMONY_UNCONVERGED_NESR_BAILOUT <= 1.0
-        && PARSIMONY_MAX_PHASE_REGRESSION_DB > 0.0
+    PARSIMONY_MAX_PHASE_REGRESSION_DB > 0.0
         && PARSIMONY_DEEP_PHASE_REGRESSION_DB > PARSIMONY_MAX_PHASE_REGRESSION_DB
         && PARSIMONY_MAX_LTAS_REGRESSION_DB > 0.0
         && PARSIMONY_MAX_DYN_ENV_REGRESSION_DB > 0.0
@@ -49,6 +47,7 @@ fn eval_pass3_fast_cert(
     pairs: &StereoTrainingPairs<'_>,
     w: usize,
     cache: &mut UattCertTargetCache,
+    options: Pass3VarProOptions,
 ) -> Result<UattFastCertMetrics, TrainError> {
     let n = pairs.aligned_len();
     let view = materialize_tier_view(model, 3);
@@ -60,7 +59,12 @@ fn eval_pass3_fast_cert(
         TIER_QUADS[3],
         false,
     )?;
-    cache.eval_fast_cert_cached(&buf.pred_l[w..n], &buf.pred_r[w..n])
+    cache.eval_fast_cert_with_coherence(
+        &buf.pred_l[w..n],
+        &buf.pred_r[w..n],
+        options.phase_coherence,
+        options.reg_coherent,
+    )
 }
 
 /// Evaluates whether the pure-linear subspace (`suppress_post_core_lane_mask = u64::MAX`,
@@ -72,35 +76,31 @@ pub(super) fn maybe_select_pure_linear_pass3(
     base_snapshot: &SonaModelF64,
     pairs: &StereoTrainingPairs<'_>,
     w: usize,
-    full_outcome: Pass3InnerOutcome,
-    skip_spectral_refine: bool,
+    full_outcome: &Pass3InnerOutcome,
+    options: Pass3VarProOptions,
 ) -> Result<Option<(Pass3VarProReport, Pass3InnerOutcome)>, TrainError> {
-    if has_zero_core_nonlinear_drives(base_snapshot) {
+    if !is_phase_coherent(options.phase_coherence) || has_zero_core_nonlinear_drives(base_snapshot)
+    {
         return Ok(None);
     }
     let n = pairs.aligned_len();
-    let m = n.saturating_sub(w).max(1);
-    let tgt_var = 0.5
-        * (pairs.target_l[w..n].iter().map(|&v| v * v).sum::<f64>()
-            + pairs.target_r[w..n].iter().map(|&v| v * v).sum::<f64>())
-        / (m as f64);
-    if !tgt_var.is_finite()
-        || tgt_var <= 1.0e-18
-        || n <= w + 16
-        || !full_outcome.ultra_mse.is_finite()
-        || full_outcome.ultra_mse / tgt_var >= PARSIMONY_UNCONVERGED_NESR_BAILOUT
-    {
+    if n <= w + 256 {
+        return Ok(None);
+    }
+    let Some(ref full_u) = full_outcome.tier_uatt[3] else {
+        return Ok(None);
+    };
+    if !full_u.tone_ltas_db.is_finite() || !full_u.dyn_env_db.is_finite() {
         return Ok(None);
     }
 
     let mut lin_model = base_snapshot.clone();
-    lin_model.oversample_upper_tiers_2x = false;
     lin_model.tier_overrides = [None, None, None, None];
     lin_model.prefix_override_needed = [false; 4];
     let lin_opts = Pass3VarProOptions {
         suppress_direct_s2_linear: false,
         suppress_post_core_lane_mask: u64::MAX,
-        skip_spectral_refine,
+        ..options
     };
     let (lin_rep, lin_out) =
         run_pass3_varpro_readout_inner(runner, &mut lin_model, pairs, w, lin_opts)?;
@@ -109,10 +109,10 @@ pub(super) fn maybe_select_pure_linear_pass3(
         &pairs.target_l[w..n],
         &pairs.target_r[w..n],
         model.sample_rate_hz,
-        0.0,
+        options.external_noise_sq,
     )?;
-    let full_cert = eval_pass3_fast_cert(runner, model, pairs, w, &mut cache)?;
-    let lin_cert = eval_pass3_fast_cert(runner, &lin_model, pairs, w, &mut cache)?;
+    let full_cert = eval_pass3_fast_cert(runner, model, pairs, w, &mut cache, options)?;
+    let lin_cert = eval_pass3_fast_cert(runner, &lin_model, pairs, w, &mut cache, options)?;
     let full_phase_finite = full_cert.phase_lock_db.is_finite();
     let lin_phase_finite = lin_cert.phase_lock_db.is_finite();
     let phase_tol = if full_phase_finite && full_cert.phase_lock_db <= PARSIMONY_DEEP_PHASE_LOCK_DB
@@ -190,7 +190,7 @@ mod tests {
         )
         .unwrap();
         assert!(lti_rep.tier_mse[3] < 1.0e-5, "mse={}", lti_rep.tier_mse[3]);
-        assert!(!lti_model.oversample_upper_tiers_2x);
+        assert!(lti_model.oversample_upper_tiers_2x);
         assert!(
             lti_model
                 .w_ro

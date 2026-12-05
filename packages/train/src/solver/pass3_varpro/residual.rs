@@ -2,6 +2,7 @@
 //! (`w_ro[..][6..12]`) against linear `FIR` collinearity across all four causal tiers.
 
 use crate::error::TrainError;
+use crate::perceptual::is_phase_coherent;
 use crate::runner::TrainRunner;
 
 use super::super::model::{SonaModelF64, StereoTrainingPairs, TierReadoutPrefixF64};
@@ -49,7 +50,7 @@ fn solve_linear_residual_base_model(
     w: usize,
     os2x: bool,
     q_count: usize,
-    skip_spectral_refine: bool,
+    options: Pass3VarProOptions,
 ) -> Result<(SonaModelF64, Pass3VarProReport, usize), TrainError> {
     let n = pairs.aligned_len();
     let (nl_l, nl_r) = render_nonlinear_core_only(runner, pre_nl, pairs, q_count, os2x)?;
@@ -76,7 +77,7 @@ fn solve_linear_residual_base_model(
     let lin_opts = Pass3VarProOptions {
         suppress_direct_s2_linear: false,
         suppress_post_core_lane_mask: u64::MAX,
-        skip_spectral_refine,
+        ..options
     };
     let (rep, outcome) =
         pipeline::run_pass3_varpro_readout_inner(runner, &mut m_lin, &res_pairs, w, lin_opts)?;
@@ -91,8 +92,8 @@ fn solve_linear_residual_base_model(
         },
         w,
         rep,
-        outcome,
-        skip_spectral_refine,
+        &outcome,
+        options,
     )?;
     Ok((m_lin, refined_rep, n))
 }
@@ -123,10 +124,10 @@ pub(super) fn try_pass3_linear_residual_preserving_core_wro(
     pre_nl: &SonaModelF64,
     pairs: &StereoTrainingPairs<'_>,
     w: usize,
-    skip_spectral_refine: bool,
+    options: Pass3VarProOptions,
 ) -> Result<Option<(SonaModelF64, Pass3VarProReport)>, TrainError> {
     let n = pairs.aligned_len();
-    if n <= w + 16 {
+    if !is_phase_coherent(options.phase_coherence) || n <= w + 16 {
         return Ok(None);
     }
     let (mut m_lin, report, _) = solve_linear_residual_base_model(
@@ -134,12 +135,12 @@ pub(super) fn try_pass3_linear_residual_preserving_core_wro(
         pre_nl,
         pairs,
         w,
-        pre_nl.oversample_upper_tiers_2x,
+        pre_nl.sample_rate_hz <= 192_000.0,
         TIER_QUADS[3],
-        skip_spectral_refine,
+        options,
     )?;
 
-    if pre_nl.oversample_upper_tiers_2x {
+    if pre_nl.sample_rate_hz <= 192_000.0 {
         let mut pre_lite = pre_nl.clone();
         pre_lite.active_fir_taps = pre_lite
             .active_fir_taps
@@ -155,9 +156,9 @@ pub(super) fn try_pass3_linear_residual_preserving_core_wro(
             &pre_lite,
             pairs,
             w,
-            false,
+            pre_nl.sample_rate_hz <= 192_000.0,
             TIER_QUADS[0],
-            skip_spectral_refine,
+            options,
         )?;
         let ov0_lin = m_lite.tier_overrides[0]
             .take()
@@ -212,9 +213,9 @@ pub(super) fn try_pass3_linear_residual_preserving_core_wro(
                 &pre_ti,
                 pairs,
                 w,
-                pre_nl.oversample_upper_tiers_2x,
+                pre_nl.sample_rate_hz <= 192_000.0,
                 q_ti,
-                skip_spectral_refine,
+                options,
             )?;
             let saved_w_ro = pre_nl.tier_overrides[ti]
                 .as_ref()
@@ -231,17 +232,30 @@ pub(super) fn try_pass3_linear_residual_preserving_core_wro(
     let mut any_tier_improved = false;
     let mut ultra_improved = false;
     let mut out_metrics = [(0.0_f64, 0.0_f64, 0.0_f64); 4];
+    let mut out_uatt: [Option<crate::perceptual::uatt::UattFastCertMetrics>; 4] =
+        [None, None, None, None];
     let mut cache = crate::perceptual::uatt::UattCertTargetCache::new(
         &pairs.in_l[w..n],
         &pairs.target_l[w..n],
         &pairs.target_r[w..n],
         cand.sample_rate_hz,
-        0.0,
+        options.external_noise_sq,
     )?;
     for ti in 0..=3_usize {
-        let pre_m = eval_tier_cert_pl_dyn_ltas(runner, pre_nl, pairs, w, ti, &mut cache)?;
-        let cand_m = eval_tier_cert_pl_dyn_ltas(runner, &cand, pairs, w, ti, &mut cache)?;
+        let pre_fast = eval_tier_cert_fast(runner, pre_nl, pairs, w, ti, &mut cache, options)?;
+        let pre_m = (
+            pre_fast.phase_lock_db,
+            pre_fast.dyn_env_db,
+            pre_fast.tone_ltas_db,
+        );
+        let cand_fast = eval_tier_cert_fast(runner, &cand, pairs, w, ti, &mut cache, options)?;
+        let cand_m = (
+            cand_fast.phase_lock_db,
+            cand_fast.dyn_env_db,
+            cand_fast.tone_ltas_db,
+        );
         out_metrics[ti] = pre_m;
+        out_uatt[ti] = Some(pre_fast);
         let (pre_pl, pre_dyn, pre_ltas) = pre_m;
         let (cand_pl, cand_dyn, cand_ltas) = cand_m;
         if !cand_pl.is_finite() || !cand_dyn.is_finite() || !cand_ltas.is_finite() {
@@ -255,6 +269,7 @@ pub(super) fn try_pass3_linear_residual_preserving_core_wro(
         if dyn_ok && improved_linear {
             out.tier_overrides[ti] = cand.tier_overrides[ti].clone();
             out_metrics[ti] = cand_m;
+            out_uatt[ti] = Some(cand_fast);
             any_tier_improved = true;
             if ti == 3 {
                 ultra_improved = true;
@@ -291,7 +306,7 @@ pub(super) fn try_pass3_linear_residual_preserving_core_wro(
             || out_metrics[k].2 > out_metrics[k - 1].2
             || out_metrics[k].0 > out_metrics[k - 1].0 + 0.05
     });
-    if !out.oversample_upper_tiers_2x
+    if out.sample_rate_hz > 192_000.0
         && upper_nl_inert
         && has_adj_inversion
         && out_metrics[0].2 <= 0.08
@@ -332,20 +347,38 @@ pub(super) fn try_pass3_linear_residual_preserving_core_wro(
         any_tier_improved = true;
     }
     if any_tier_improved {
-        Ok(Some((out, report)))
+        let out_outcome = pipeline::Pass3InnerOutcome {
+            tier_uatt: out_uatt,
+        };
+        let refined_rep = pre_conv_proj::maybe_refine_with_pre_conv_projection(
+            runner,
+            &mut out,
+            StereoVarProPairs {
+                in_l: &pairs.in_l[..n],
+                in_r: &pairs.in_r[..n],
+                target_l: &pairs.target_l[..n],
+                target_r: &pairs.target_r[..n],
+            },
+            w,
+            report,
+            &out_outcome,
+            options,
+        )?;
+        Ok(Some((out, refined_rep)))
     } else {
         Ok(None)
     }
 }
 
-pub(super) fn eval_tier_cert_pl_dyn_ltas(
+pub(super) fn eval_tier_cert_fast(
     runner: &TrainRunner,
     model: &SonaModelF64,
     pairs: &StereoTrainingPairs<'_>,
     w: usize,
     tier_idx: usize,
     cache: &mut crate::perceptual::uatt::UattCertTargetCache,
-) -> Result<(f64, f64, f64), TrainError> {
+    options: Pass3VarProOptions,
+) -> Result<crate::perceptual::uatt::UattFastCertMetrics, TrainError> {
     let ti = tier_idx.min(3);
     let n = pairs.aligned_len();
     let view = materialize_tier_view(model, ti);
@@ -357,7 +390,24 @@ pub(super) fn eval_tier_cert_pl_dyn_ltas(
         TIER_QUADS[ti],
         false,
     )?;
-    let fast = cache.eval_fast_cert_cached(&buf.pred_l[w..n], &buf.pred_r[w..n])?;
+    cache.eval_fast_cert_with_coherence(
+        &buf.pred_l[w..n],
+        &buf.pred_r[w..n],
+        options.phase_coherence,
+        options.reg_coherent,
+    )
+}
+
+pub(super) fn eval_tier_cert_pl_dyn_ltas(
+    runner: &TrainRunner,
+    model: &SonaModelF64,
+    pairs: &StereoTrainingPairs<'_>,
+    w: usize,
+    tier_idx: usize,
+    cache: &mut crate::perceptual::uatt::UattCertTargetCache,
+    options: Pass3VarProOptions,
+) -> Result<(f64, f64, f64), TrainError> {
+    let fast = eval_tier_cert_fast(runner, model, pairs, w, tier_idx, cache, options)?;
     Ok((fast.phase_lock_db, fast.dyn_env_db, fast.tone_ltas_db))
 }
 
@@ -367,8 +417,9 @@ pub(super) fn eval_ultra_cert_pl_dyn_ltas(
     pairs: &StereoTrainingPairs<'_>,
     w: usize,
     cache: &mut crate::perceptual::uatt::UattCertTargetCache,
+    options: Pass3VarProOptions,
 ) -> Result<(f64, f64, f64), TrainError> {
-    eval_tier_cert_pl_dyn_ltas(runner, model, pairs, w, 3, cache)
+    eval_tier_cert_pl_dyn_ltas(runner, model, pairs, w, 3, cache, options)
 }
 
 pub(super) fn should_preserve_pass2_uatt_over_pass3(
@@ -377,7 +428,11 @@ pub(super) fn should_preserve_pass2_uatt_over_pass3(
     post_p3: &SonaModelF64,
     pairs: &StereoTrainingPairs<'_>,
     w: usize,
+    options: Pass3VarProOptions,
 ) -> Result<bool, TrainError> {
+    if !is_phase_coherent(options.phase_coherence) {
+        return Ok(true);
+    }
     let n = pairs.aligned_len();
     if n <= w + 16 {
         return Ok(false);
@@ -387,12 +442,12 @@ pub(super) fn should_preserve_pass2_uatt_over_pass3(
         &pairs.target_l[w..n],
         &pairs.target_r[w..n],
         post_p3.sample_rate_hz,
-        0.0,
+        options.external_noise_sq,
     )?;
     let (pre_pl, pre_dyn, pre_ltas) =
-        eval_ultra_cert_pl_dyn_ltas(runner, pre_nl, pairs, w, &mut cache)?;
+        eval_ultra_cert_pl_dyn_ltas(runner, pre_nl, pairs, w, &mut cache, options)?;
     let (post_pl, post_dyn, post_ltas) =
-        eval_ultra_cert_pl_dyn_ltas(runner, post_p3, pairs, w, &mut cache)?;
+        eval_ultra_cert_pl_dyn_ltas(runner, post_p3, pairs, w, &mut cache, options)?;
     if !pre_pl.is_finite() || !pre_dyn.is_finite() || !pre_ltas.is_finite() {
         return Ok(false);
     }
@@ -401,7 +456,10 @@ pub(super) fn should_preserve_pass2_uatt_over_pass3(
     }
     let dyn_regressed = post_dyn > pre_dyn + 0.05 && post_dyn > 0.25;
     let ltas_regressed = pre_ltas <= 0.15 && post_ltas > pre_ltas + 0.05 && post_ltas > 0.10;
-    let pl_regressed = post_pl > pre_pl + 1.5 && pre_dyn <= 0.45 && pre_ltas <= 0.15;
+    let pl_regressed = options.reg_coherent.iter().any(|&r| r)
+        && post_pl > pre_pl + 1.5
+        && pre_dyn <= 0.45
+        && pre_ltas <= 0.15;
     Ok(dyn_regressed || ltas_regressed || pl_regressed)
 }
 
@@ -451,8 +509,17 @@ mod tests {
             target_l: &tgt_buf.pred_l[..w + 8],
             target_r: &tgt_buf.pred_r[..w + 8],
         };
+        let def_opts = Pass3VarProOptions::default();
         assert!(
-            !should_preserve_pass2_uatt_over_pass3(&runner, &base, &base, &short_pairs, w).unwrap()
+            !should_preserve_pass2_uatt_over_pass3(
+                &runner,
+                &base,
+                &base,
+                &short_pairs,
+                w,
+                def_opts
+            )
+            .unwrap()
         );
 
         let pairs = StereoTrainingPairs {
@@ -461,12 +528,30 @@ mod tests {
             target_l: &tgt_buf.pred_l,
             target_r: &tgt_buf.pred_r,
         };
-        assert!(!should_preserve_pass2_uatt_over_pass3(&runner, &base, &base, &pairs, w).unwrap());
+        assert!(
+            !should_preserve_pass2_uatt_over_pass3(&runner, &base, &base, &pairs, w, def_opts)
+                .unwrap()
+        );
+        assert!(
+            should_preserve_pass2_uatt_over_pass3(
+                &runner,
+                &base,
+                &base,
+                &pairs,
+                w,
+                Pass3VarProOptions {
+                    phase_coherence: 0.10,
+                    ..def_opts
+                },
+            )
+            .unwrap()
+        );
 
         let mut ltas_reg = base.clone();
         ltas_reg.direct_s2_u_gain = [0.25, 0.70];
         assert!(
-            should_preserve_pass2_uatt_over_pass3(&runner, &base, &ltas_reg, &pairs, w).unwrap()
+            should_preserve_pass2_uatt_over_pass3(&runner, &base, &ltas_reg, &pairs, w, def_opts)
+                .unwrap()
         );
 
         let mut phase_reg = base.clone();
@@ -474,7 +559,8 @@ mod tests {
         phase_reg.active_fir_taps = 16;
         phase_reg.fir_l[4] = 0.75;
         assert!(
-            should_preserve_pass2_uatt_over_pass3(&runner, &base, &phase_reg, &pairs, w).unwrap()
+            should_preserve_pass2_uatt_over_pass3(&runner, &base, &phase_reg, &pairs, w, def_opts)
+                .unwrap()
         );
     }
 
@@ -493,10 +579,17 @@ mod tests {
             target_r: &in_r[..w + 8],
         };
         let idle = SonaModelF64::new(sr);
+        let def_opts = Pass3VarProOptions::default();
         assert!(
-            try_pass3_linear_residual_preserving_core_wro(&runner, &idle, &short_pairs, w, false)
-                .unwrap()
-                .is_none()
+            try_pass3_linear_residual_preserving_core_wro(
+                &runner,
+                &idle,
+                &short_pairs,
+                w,
+                def_opts,
+            )
+            .unwrap()
+            .is_none()
         );
 
         // 1. `oversample_upper_tiers_2x = true` with active nonlinear core readouts in both
@@ -548,7 +641,7 @@ mod tests {
             &student_2x,
             &pairs_2x,
             w,
-            false,
+            def_opts,
         )
         .unwrap();
         assert!(res_2x.is_some());
@@ -575,9 +668,11 @@ mod tests {
         };
         // Exact match returns `None` (no tier needs improvement and no inversion).
         assert!(
-            try_pass3_linear_residual_preserving_core_wro(&runner, &oracle_1x, &pairs_1x, w, false)
-                .unwrap()
-                .is_none()
+            try_pass3_linear_residual_preserving_core_wro(
+                &runner, &oracle_1x, &pairs_1x, w, def_opts,
+            )
+            .unwrap()
+            .is_none()
         );
     }
 }

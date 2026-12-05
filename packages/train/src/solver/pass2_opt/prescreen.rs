@@ -364,6 +364,17 @@ pub(super) fn build_clean_broadband_polyadaa_candidate(
     cand.w_ro = [[0.0; 12]; 40];
     cand.tiles.fill(Default::default());
     cand.core_quads.fill(CoreQuadF64::default());
+    for q in &mut cand.core_quads[1..] {
+        q.tone_dir = [0.0; 4];
+    }
+    cand.phasor_freq_hz = [0.0; 4];
+    cand.phasor_to_core = [[0.0; 4]; 10];
+    cand.op_p_to_core = [[0.0; 4]; 10];
+    cand.sense_vca_w = [0.0; 4];
+    cand.sense_lru_kappa = [0.0; 4];
+    cand.op_n_pre_gamma_bc = 0.0;
+    cand.op_n_pre_zoh_hold_depth = 0.0;
+    cand.op_n_pre_beta_q = 0.0;
     let q0 = &mut cand.core_quads[0];
     q0.tone_dir = [1.0; 4];
     q0.adaa_drive = [0.25, 0.50, 1.0, 2.0];

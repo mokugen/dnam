@@ -1,219 +1,106 @@
 //! SSOT `STAT` `256 × 256` `uplo='U'` sufficient-statistics extraction and multi-stem
-//! weighted Cholesky readout patching over `SonaModelF64` (`ref[train.pipeline.nested-varpro-schur]`).
+//! weighted `G_ERB` Cholesky readout patching over `SonaModelF64`
+//! (`ref[train.pipeline.nested-varpro-schur]`).
 
+mod assemble;
+mod nested_check;
 mod solve;
 
+pub use assemble::extract_stat_256d_gram;
+
 use crate::error::TrainError;
-use crate::linalg::varpro::assemble_ozaki_normal_equations;
+use crate::perceptual::{UattCertTargetCache, is_phase_coherent};
 use crate::runner::{ActiveComputeBackend, TrainRunner};
-use crate::wide_gram::{contract_256d_gram_tiled_wide192, uplo_u_packed_len};
+use crate::wide_gram::uplo_u_packed_len;
 
 use super::super::model::{SonaModelF64, StereoTrainingPairs};
+use super::erb_whitening::ErbWhiteningFilter;
 use super::eval_hp_post_for_ro;
+use super::features::fir_basis::{
+    HostFirLinearBasis, extract_fir_taps_from_weights, fir_tap_col_map, tier_prep_len,
+};
 use super::features::{
     StereoFeatureSet, TIER_KAUTZ_CAPS, build_pass3_feature_sets, has_higher_tier_wet_op_t,
     has_upper_tier_wet_op_t, unpack_weights_into_prefix,
 };
 use super::gram_snap::{build_tier_col_wire_specs, snap_weights_gram_coordinate};
+use assemble::{
+    StereoGramFeatures, StereoGramRhs, accumulate_weighted_stereo_gram_rhs,
+    assemble_stereo_gram_rhs,
+};
+use nested_check::{NestedZeroAnchorCtx, try_patch_nested_zero_anchor};
 use solve::{
     LtasStemSnapshot, OzakiStemChannel, StereoOzakiRefineCtx, compute_col_rhs_f64,
-    eval_quad_error_channel, nested_prefixes_ltas_monotone, pack_existing_weights_for_tier,
-    refine_stereo_ozaki_if_single_stem, snap_prefix_readout_weights, solve_anchored_uplo_u,
+    pack_existing_weights_for_tier, refine_stereo_ozaki_if_single_stem,
+    snap_prefix_readout_weights, solve_anchored_uplo_u,
 };
 
 /// Borrowed stereo stem tuple `(in_l, in_r, target_l, target_r, weight)` passed to
 /// [`patch_model_readouts_weighted_cholesky`].
 pub type WeightedReadoutStem<'a> = (&'a [f64], &'a [f64], &'a [f64], &'a [f64], f64);
 
-/// Contracts the `256 × 256` `uplo='U'` Gram matrix (`32,896` scalars) and stereo cross vector
-/// (`[[f64; 2]; 256]`) over `model`'s post-warmup Pass-3 feature bus
-/// (`ref[container.proj.stat-uplo-u]`, `ref[train.gram.wide192]`).
-pub fn extract_stat_256d_gram(
-    runner: &TrainRunner,
-    model: &SonaModelF64,
-    pairs: &StereoTrainingPairs<'_>,
-    warmup: usize,
-    stride: usize,
-) -> Result<(Vec<f64>, [[f64; 2]; 256]), TrainError> {
-    let StereoTrainingPairs {
-        in_l,
-        in_r,
-        target_l,
-        target_r,
-    } = *pairs;
-    let n = in_l
-        .len()
-        .min(in_r.len())
-        .min(target_l.len())
-        .min(target_r.len());
-    let w = warmup.min(n / 4);
-    let m = n.saturating_sub(w);
-    if m < 32 {
-        return Err(TrainError::InvalidDimensions {
-            context: "extract_stat_256d_gram",
-            expected: 32,
-            actual: m,
-        });
-    }
+/// Coherence and external noise configuration for [`patch_model_readouts_weighted_cholesky_with_options`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PatchReadoutOptions {
+    /// Target repeatability phase coherence (`gamma_phase^2`); `<= 0.15` preserves existing readouts.
+    pub phase_coherence: f64,
+    /// Per-macro-region coherence mask `[LF, MF, HF]` used by 36-ERB whitening.
+    pub reg_coherent: [bool; 3],
+    /// Measured external capture noise floor variance added per ERB band.
+    pub external_noise_sq: f64,
+}
 
-    let mut m_tmp = model.clone();
-    let pairs = StereoTrainingPairs {
-        in_l: &in_l[..n],
-        in_r: &in_r[..n],
-        target_l: &target_l[..n],
-        target_r: &target_r[..n],
-    };
-    let opts = super::Pass3VarProOptions::default();
-    let mut fset = build_pass3_feature_sets(runner, &mut m_tmp, &pairs, w, opts)?;
-    let hp_l = eval_hp_post_for_ro(
-        &m_tmp,
-        &fset.raw_l_col0,
-        fset.raw_l_2x.as_deref(),
-        m_tmp.ro_pole_48k,
-        w,
-        false,
-        4,
-    );
-    fset.feats_l_post[m..(2 * m)].copy_from_slice(&hp_l);
-
-    let active_dim = fset.dims[3].min(256);
-    let mut rows = vec![[0.0_f32; 256]; m];
-    let mut targets = Vec::with_capacity(m);
-    for t in 0..m {
-        for c in 0..active_dim {
-            rows[t][c] = fset.feats_l_post[c * m + t];
+impl Default for PatchReadoutOptions {
+    fn default() -> Self {
+        Self {
+            phase_coherence: 1.0,
+            reg_coherent: [true; 3],
+            external_noise_sq: 0.0,
         }
-        targets.push([
-            f64::from(fset.tgts_l_post[t]),
-            f64::from(fset.tgts_r_post[t]),
-        ]);
-    }
-    let weights = vec![1.0_f64; m];
-    let (gram_g, cross_vec) =
-        contract_256d_gram_tiled_wide192(&rows, &targets, &weights, stride.max(1));
-    let mut cross_256 = [[0.0_f64; 2]; 256];
-    for (dst, &src) in cross_256.iter_mut().zip(cross_vec.iter()) {
-        *dst = src;
-    }
-    Ok((gram_g, cross_256))
-}
-
-struct StereoGramRhs {
-    gram_l: Vec<f64>,
-    rhs_l: Vec<f64>,
-    gram_r: Vec<f64>,
-    rhs_r: Vec<f64>,
-}
-
-struct StereoGramFeatures<'a> {
-    feats_l: &'a [f32],
-    feats_r: &'a [f32],
-    tgts_l: &'a [f32],
-    tgts_r: &'a [f32],
-    num_frames: usize,
-    dim: usize,
-    force_wide192: bool,
-}
-
-fn assemble_stereo_gram_rhs(
-    runner: &TrainRunner,
-    inputs: &StereoGramFeatures<'_>,
-) -> Result<StereoGramRhs, TrainError> {
-    let StereoGramFeatures {
-        feats_l,
-        feats_r,
-        tgts_l,
-        tgts_r,
-        num_frames,
-        dim,
-        force_wide192,
-    } = *inputs;
-    if feats_l == feats_r {
-        let mut tgts_lr = Vec::with_capacity(2 * num_frames);
-        tgts_lr.extend_from_slice(&tgts_l[..num_frames]);
-        tgts_lr.extend_from_slice(&tgts_r[..num_frames]);
-        let (gram, rhs_v) = assemble_ozaki_normal_equations(
-            runner,
-            feats_l,
-            &tgts_lr,
-            num_frames,
-            dim,
-            2,
-            force_wide192,
-        )?;
-        let rl: Vec<f64> = rhs_v.iter().map(|v| v[0]).collect();
-        let rr: Vec<f64> = rhs_v.iter().map(|v| v[1]).collect();
-        return Ok(StereoGramRhs {
-            gram_l: gram.clone(),
-            rhs_l: rl,
-            gram_r: gram,
-            rhs_r: rr,
-        });
-    }
-    let (gl, rl_v) = assemble_ozaki_normal_equations(
-        runner,
-        feats_l,
-        tgts_l,
-        num_frames,
-        dim,
-        1,
-        force_wide192,
-    )?;
-    let (gr, rr_v) = assemble_ozaki_normal_equations(
-        runner,
-        feats_r,
-        tgts_r,
-        num_frames,
-        dim,
-        1,
-        force_wide192,
-    )?;
-    Ok(StereoGramRhs {
-        gram_l: gl,
-        rhs_l: rl_v.into_iter().map(|v| v[0]).collect(),
-        gram_r: gr,
-        rhs_r: rr_v.into_iter().map(|v| v[0]).collect(),
-    })
-}
-
-fn accumulate_weighted_stereo_gram_rhs(
-    acc: &mut Option<StereoGramRhs>,
-    add: &StereoGramRhs,
-    weight: f64,
-) {
-    let buf = acc.get_or_insert_with(|| StereoGramRhs {
-        gram_l: vec![0.0; add.gram_l.len()],
-        rhs_l: vec![0.0; add.rhs_l.len()],
-        gram_r: vec![0.0; add.gram_r.len()],
-        rhs_r: vec![0.0; add.rhs_r.len()],
-    });
-    for (dst, &val) in buf.gram_l.iter_mut().zip(&add.gram_l) {
-        *dst += weight * val;
-    }
-    for (dst, &val) in buf.rhs_l.iter_mut().zip(&add.rhs_l) {
-        *dst += weight * val;
-    }
-    for (dst, &val) in buf.gram_r.iter_mut().zip(&add.gram_r) {
-        *dst += weight * val;
-    }
-    for (dst, &val) in buf.rhs_r.iter_mut().zip(&add.rhs_r) {
-        *dst += weight * val;
     }
 }
 
-/// Solves a fast weighted multi-stem `uplo='U'` Cholesky readout patch across all 4 nested tiers
-/// while leaving all non-readout core, Kautz, and `Op-T` parameters untouched.
+/// Solves a fast weighted multi-stem `G_ERB` `uplo='U'` Cholesky readout patch across all 4 nested
+/// tiers while leaving all non-readout core, Kautz, and `Op-T` parameters untouched.
 pub fn patch_model_readouts_weighted_cholesky(
     runner: &TrainRunner,
     model: &mut SonaModelF64,
     stems: &[WeightedReadoutStem<'_>],
     warmup: usize,
 ) -> Result<(), TrainError> {
+    patch_model_readouts_weighted_cholesky_with_options(
+        runner,
+        model,
+        stems,
+        warmup,
+        PatchReadoutOptions::default(),
+    )
+}
+
+/// Coherence-aware entry point for [`patch_model_readouts_weighted_cholesky`]: skips readout
+/// overwriting when `options.phase_coherence <= 0.15` and otherwise solves `G_ERB` WLS.
+pub fn patch_model_readouts_weighted_cholesky_with_options(
+    runner: &TrainRunner,
+    model: &mut SonaModelF64,
+    stems: &[WeightedReadoutStem<'_>],
+    warmup: usize,
+    options: PatchReadoutOptions,
+) -> Result<(), TrainError> {
+    if !is_phase_coherent(options.phase_coherence) {
+        return Ok(());
+    }
     let force_wide192 = matches!(
         runner.active_backend(),
         ActiveComputeBackend::CpuSimd { .. }
     );
-    patch_model_readouts_weighted_cholesky_inner(runner, model, stems, warmup, force_wide192)
+    patch_model_readouts_weighted_cholesky_inner(
+        runner,
+        model,
+        stems,
+        warmup,
+        force_wide192,
+        options,
+    )
 }
 
 fn patch_model_readouts_weighted_cholesky_inner(
@@ -222,6 +109,7 @@ fn patch_model_readouts_weighted_cholesky_inner(
     stems: &[WeightedReadoutStem<'_>],
     warmup: usize,
     force_wide192: bool,
+    options: PatchReadoutOptions,
 ) -> Result<(), TrainError> {
     if stems.is_empty() {
         return Err(TrainError::InvalidDimensions {
@@ -286,6 +174,125 @@ fn patch_model_readouts_weighted_cholesky_inner(
         fset.feats_r_post[m..(2 * m)].copy_from_slice(&hp_r);
 
         let dim = fset.dims[3];
+        let mut fset_w = fset.clone();
+        if m >= 256 {
+            let erb_l = UattCertTargetCache::new(
+                &pairs.in_l[w..n],
+                &pairs.target_l[w..n],
+                &pairs.target_l[w..n],
+                model.sample_rate_hz,
+                options.external_noise_sq,
+            )?;
+            let erb_r = if pairs.in_l[w..n] == pairs.in_r[w..n]
+                && pairs.target_l[w..n] == pairs.target_r[w..n]
+            {
+                None
+            } else {
+                Some(UattCertTargetCache::new(
+                    &pairs.in_r[w..n],
+                    &pairs.target_r[w..n],
+                    &pairs.target_r[w..n],
+                    model.sample_rate_hz,
+                    options.external_noise_sq,
+                )?)
+            };
+            let wl_flt = ErbWhiteningFilter::from_uatt_cache(
+                &erb_l,
+                &fset_w.tgts_l_post,
+                options.external_noise_sq,
+                options.reg_coherent,
+            )?;
+            let wr_flt = match erb_r.as_ref() {
+                Some(er) => ErbWhiteningFilter::from_uatt_cache(
+                    er,
+                    &fset_w.tgts_r_post,
+                    options.external_noise_sq,
+                    options.reg_coherent,
+                )?,
+                None if fset_w.tgts_l_post == fset_w.tgts_r_post => wl_flt.clone(),
+                None => ErbWhiteningFilter::from_uatt_cache(
+                    &erb_l,
+                    &fset_w.tgts_r_post,
+                    options.external_noise_sq,
+                    options.reg_coherent,
+                )?,
+            };
+            wl_flt.filter_col_major_matrix_and_target(
+                &mut fset_w.feats_l_post,
+                &mut fset_w.tgts_l_post,
+                dim,
+            )?;
+            wr_flt.filter_col_major_matrix_and_target(
+                &mut fset_w.feats_r_post,
+                &mut fset_w.tgts_r_post,
+                dim,
+            )?;
+            let mut tier_col_w_l: Vec<Vec<f32>> = Vec::with_capacity(3);
+            let mut tier_col_w_r: Vec<Vec<f32>> = Vec::with_capacity(3);
+            for ti in 0..3 {
+                tier_col_w_l.push(wl_flt.filter_col_f32(&fset.tier_tgts_l_prefix[ti])?);
+                tier_col_w_r.push(wr_flt.filter_col_f32(&fset.tier_tgts_r_prefix[ti])?);
+            }
+            for ti in 0..3 {
+                fset_w.tier_tgts_l_prefix[ti] = tier_col_w_l[ti].clone();
+                fset_w.tier_tgts_r_prefix[ti] = tier_col_w_r[ti].clone();
+                let dim_t = fset_w.dims[ti];
+                let (raw_l_2x, raw_r_2x) = (fset_w.raw_l_2x.as_deref(), fset_w.raw_r_2x.as_deref());
+                if let Some((ref mut fl_t, ref mut fr_t)) = fset_w.tier_opt_feats_post[ti] {
+                    let ht_l = eval_hp_post_for_ro(
+                        model,
+                        &fset_w.raw_l_col0,
+                        raw_l_2x,
+                        model.ro_pole_48k,
+                        w,
+                        false,
+                        ti + 1,
+                    );
+                    let ht_r = eval_hp_post_for_ro(
+                        model,
+                        &fset_w.raw_r_col0,
+                        raw_r_2x,
+                        model.ro_pole_48k,
+                        w,
+                        true,
+                        ti + 1,
+                    );
+                    fl_t[m..(2 * m)].copy_from_slice(&ht_l);
+                    fr_t[m..(2 * m)].copy_from_slice(&ht_r);
+                    let mut dummy_tgt = fset_w.tier_tgts_l_prefix[ti].clone();
+                    wl_flt.filter_col_major_matrix_and_target(fl_t, &mut dummy_tgt, dim_t)?;
+                    let mut dummy_tgt_r = fset_w.tier_tgts_r_prefix[ti].clone();
+                    wr_flt.filter_col_major_matrix_and_target(fr_t, &mut dummy_tgt_r, dim_t)?;
+                }
+            }
+        } else {
+            for ti in 0..3 {
+                let (raw_l_2x, raw_r_2x) = (fset_w.raw_l_2x.as_deref(), fset_w.raw_r_2x.as_deref());
+                if let Some((ref mut fl_t, ref mut fr_t)) = fset_w.tier_opt_feats_post[ti] {
+                    let ht_l = eval_hp_post_for_ro(
+                        model,
+                        &fset_w.raw_l_col0,
+                        raw_l_2x,
+                        model.ro_pole_48k,
+                        w,
+                        false,
+                        ti + 1,
+                    );
+                    let ht_r = eval_hp_post_for_ro(
+                        model,
+                        &fset_w.raw_r_col0,
+                        raw_r_2x,
+                        model.ro_pole_48k,
+                        w,
+                        true,
+                        ti + 1,
+                    );
+                    fl_t[m..(2 * m)].copy_from_slice(&ht_l);
+                    fr_t[m..(2 * m)].copy_from_slice(&ht_r);
+                }
+            }
+        }
+
         let StereoGramRhs {
             gram_l: gl,
             rhs_l: rl_v,
@@ -294,10 +301,10 @@ fn patch_model_readouts_weighted_cholesky_inner(
         } = assemble_stereo_gram_rhs(
             runner,
             &StereoGramFeatures {
-                feats_l: &fset.feats_l_post,
-                feats_r: &fset.feats_r_post,
-                tgts_l: &fset.tgts_l_post,
-                tgts_r: &fset.tgts_r_post,
+                feats_l: &fset_w.feats_l_post,
+                feats_r: &fset_w.feats_r_post,
+                tgts_l: &fset_w.tgts_l_post,
+                tgts_r: &fset_w.tgts_r_post,
                 num_frames: m,
                 dim,
                 force_wide192,
@@ -305,14 +312,14 @@ fn patch_model_readouts_weighted_cholesky_inner(
         )?;
 
         if gram_l_acc.is_empty() {
-            total_dims = Some(fset.dims);
-            active_fir_taps = fset.active_fir_taps;
-            pc_gain = fset.pc_gain;
+            total_dims = Some(fset_w.dims);
+            active_fir_taps = fset_w.active_fir_taps;
+            pc_gain = fset_w.pc_gain;
             gram_l_acc = vec![0.0; gl.len()];
             gram_r_acc = vec![0.0; gr.len()];
             for ti in 0..4 {
-                rhs_l_acc[ti] = vec![0.0; fset.dims[ti]];
-                rhs_r_acc[ti] = vec![0.0; fset.dims[ti]];
+                rhs_l_acc[ti] = vec![0.0; fset_w.dims[ti]];
+                rhs_r_acc[ti] = vec![0.0; fset_w.dims[ti]];
             }
         }
         for (dst, &val) in gram_l_acc.iter_mut().zip(&gl) {
@@ -321,9 +328,9 @@ fn patch_model_readouts_weighted_cholesky_inner(
         for (dst, &val) in gram_r_acc.iter_mut().zip(&gr) {
             *dst += weight * val;
         }
-        for (ti, &dim_t) in fset.dims.iter().enumerate() {
-            let tl = fset.tier_tgts_l(ti);
-            let tr = fset.tier_tgts_r(ti);
+        for (ti, &dim_t) in fset_w.dims.iter().enumerate() {
+            let tl = fset_w.tier_tgts_l(ti);
+            let tr = fset_w.tier_tgts_r(ti);
             let e_yl: f64 = tl.iter().map(|&yl| f64::from(yl) * f64::from(yl)).sum();
             let e_yr: f64 = tr.iter().map(|&yr| f64::from(yr) * f64::from(yr)).sum();
             y_sq_l_acc[ti] += weight * e_yl;
@@ -338,8 +345,8 @@ fn patch_model_readouts_weighted_cholesky_inner(
                     *dst += weight * val;
                 }
             } else {
-                let rl_ti = compute_col_rhs_f64(&fset.feats_l_post, tl, m, dim_t);
-                let rr_ti = compute_col_rhs_f64(&fset.feats_r_post, tr, m, dim_t);
+                let rl_ti = compute_col_rhs_f64(&fset_w.feats_l_post, tl, m, dim_t);
+                let rr_ti = compute_col_rhs_f64(&fset_w.feats_r_post, tr, m, dim_t);
                 for (dst, &val) in rhs_l_acc[ti].iter_mut().zip(&rl_ti) {
                     *dst += weight * val;
                 }
@@ -350,36 +357,15 @@ fn patch_model_readouts_weighted_cholesky_inner(
         }
 
         for ti in 0..3 {
-            let dim_t = fset.dims[ti];
-            let (raw_l_2x, raw_r_2x) = (fset.raw_l_2x.as_deref(), fset.raw_r_2x.as_deref());
-            if let Some((ref mut fl_t, ref mut fr_t)) = fset.tier_opt_feats_post[ti] {
-                let ht_l = eval_hp_post_for_ro(
-                    model,
-                    &fset.raw_l_col0,
-                    raw_l_2x,
-                    model.ro_pole_48k,
-                    w,
-                    false,
-                    ti + 1,
-                );
-                let ht_r = eval_hp_post_for_ro(
-                    model,
-                    &fset.raw_r_col0,
-                    raw_r_2x,
-                    model.ro_pole_48k,
-                    w,
-                    true,
-                    ti + 1,
-                );
-                fl_t[m..(2 * m)].copy_from_slice(&ht_l);
-                fr_t[m..(2 * m)].copy_from_slice(&ht_r);
+            let dim_t = fset_w.dims[ti];
+            if let Some((ref fl_t, ref fr_t)) = fset_w.tier_opt_feats_post[ti] {
                 let step_opt = assemble_stereo_gram_rhs(
                     runner,
                     &StereoGramFeatures {
                         feats_l: fl_t,
                         feats_r: fr_t,
-                        tgts_l: &fset.tier_tgts_l_prefix[ti],
-                        tgts_r: &fset.tier_tgts_r_prefix[ti],
+                        tgts_l: &fset_w.tier_tgts_l_prefix[ti],
+                        tgts_r: &fset_w.tier_tgts_r_prefix[ti],
                         num_frames: m,
                         dim: dim_t,
                         force_wide192,
@@ -396,6 +382,8 @@ fn patch_model_readouts_weighted_cholesky_inner(
                 feats_r: fset.feats_r_post.clone(),
                 tgts_l: fset.tgts_l_post.clone(),
                 tgts_r: fset.tgts_r_post.clone(),
+                in_l64: pairs.in_l[w..n].to_vec(),
+                in_r64: pairs.in_r[w..n].to_vec(),
                 raw_l64: pairs.target_l[w..n].to_vec(),
                 raw_r64: pairs.target_r[w..n].to_vec(),
                 num_frames: m,
@@ -406,7 +394,7 @@ fn patch_model_readouts_weighted_cholesky_inner(
         }
         if !force_wide192 {
             single_stem_fset = if used_stems == 1 {
-                Some((fset, weight, m))
+                Some((fset_w, weight, m))
             } else {
                 None
             };
@@ -422,102 +410,25 @@ fn patch_model_readouts_weighted_cholesky_inner(
     };
 
     let has_upper_opt = has_upper_tier_wet_op_t(model);
-    if !has_upper_opt {
-        let d_ultra = dims[3];
-        let (w0_l, w0_r, is_broadband) = pack_existing_weights_for_tier(model, active_fir_taps, 3);
-        let zero_anchor_u = w0_l.iter().chain(&w0_r).all(|&v| v == 0.0);
-        if zero_anchor_u {
-            let mut sol_l =
-                solve_anchored_uplo_u(&gram_l_acc, &rhs_l_acc[3], &w0_l, &is_broadband, d_ultra)?;
-            let mut sol_r =
-                solve_anchored_uplo_u(&gram_r_acc, &rhs_r_acc[3], &w0_r, &is_broadband, d_ultra)?;
-            if let Some((ref fset, sw, sm)) = single_stem_fset {
-                refine_stereo_ozaki_if_single_stem(
-                    &mut sol_l,
-                    &mut sol_r,
-                    &StereoOzakiRefineCtx {
-                        left: OzakiStemChannel {
-                            feats: &fset.feats_l_post,
-                            tgts: &fset.tgts_l_post,
-                            num_frames: sm,
-                            weight: sw,
-                        },
-                        right: OzakiStemChannel {
-                            feats: &fset.feats_r_post,
-                            tgts: &fset.tgts_r_post,
-                            num_frames: sm,
-                            weight: sw,
-                        },
-                        w0_l: &w0_l,
-                        w0_r: &w0_r,
-                        dim: d_ultra,
-                    },
-                );
-            }
-            let col_specs_nested = build_tier_col_wire_specs(3, active_fir_taps, false);
-            let wl_snap = snap_weights_gram_coordinate(
-                &sol_l.sol,
-                &gram_l_acc,
-                &sol_l.lambda_diag,
-                &col_specs_nested,
-            );
-            let wr_snap = snap_weights_gram_coordinate(
-                &sol_r.sol,
-                &gram_r_acc,
-                &sol_r.lambda_diag,
-                &col_specs_nested,
-            );
-
-            let mut err_nested_l = [0.0_f64; 4];
-            let mut err_nested_r = [0.0_f64; 4];
-            for ti in 0..4 {
-                let dt = dims[ti];
-                let p_sub = uplo_u_packed_len(dt);
-                err_nested_l[ti] = eval_quad_error_channel(
-                    &wl_snap[..dt],
-                    &gram_l_acc[..p_sub],
-                    &rhs_l_acc[ti],
-                    y_sq_l_acc[ti],
-                );
-                err_nested_r[ti] = eval_quad_error_channel(
-                    &wr_snap[..dt],
-                    &gram_r_acc[..p_sub],
-                    &rhs_r_acc[ti],
-                    y_sq_r_acc[ti],
-                );
-            }
-            let per_ch_err_mono = (1..4).all(|t| {
-                err_nested_l[t] <= err_nested_l[t - 1] + 1.0e-10
-                    && err_nested_r[t] <= err_nested_r[t - 1] + 1.0e-10
-            });
-            let nested_ltas_ok = !per_ch_err_mono
-                || ltas_check_stem.as_ref().is_none_or(|snap| {
-                    nested_prefixes_ltas_monotone(snap, &dims, &wl_snap, &wr_snap)
-                });
-            if per_ch_err_mono && nested_ltas_ok {
-                let mut pfx = unpack_weights_into_prefix(
-                    &wl_snap,
-                    &wr_snap,
-                    active_fir_taps,
-                    pc_gain,
-                    3,
-                    model,
-                );
-                snap_prefix_readout_weights(&mut pfx);
-                model.direct_s2_u_gain = pfx.direct_s2_u_gain;
-                model.direct_s2_hp_gain = pfx.direct_s2_hp_gain;
-                model.pre_conv_u_gain = pfx.pre_conv_u_gain;
-                model.pre_conv_hp_gain = pfx.pre_conv_hp_gain;
-                for l in 0..40 {
-                    model.w_ro[l][6..12].copy_from_slice(&pfx.w_ro[l][6..12]);
-                }
-                model.fir_l = pfx.fir_l;
-                model.fir_r = pfx.fir_r;
-                model.prefix_override_needed = [false; 4];
-                model.tier_overrides = [None, None, None, None];
-                return Ok(());
-            }
-        }
+    if !has_upper_opt
+        && try_patch_nested_zero_anchor(
+            model,
+            &NestedZeroAnchorCtx {
+                dims,
+                active_fir_taps,
+                pc_gain,
+                gram_l_acc: &gram_l_acc,
+                gram_r_acc: &gram_r_acc,
+                rhs_l_acc: &rhs_l_acc,
+                rhs_r_acc: &rhs_r_acc,
+                y_sq_l_acc,
+                y_sq_r_acc,
+                single_stem_fset: single_stem_fset.as_ref(),
+                ltas_check_stem: ltas_check_stem.as_ref(),
+            },
+        )?
+    {
+        return Ok(());
     }
 
     for (ti, &dim_t) in dims.iter().enumerate() {
@@ -602,6 +513,29 @@ fn patch_model_readouts_weighted_cholesky_inner(
                     dim: dim_t,
                 },
             );
+        }
+        if active_fir_taps > 0 && (model.sample_rate_hz - 48_000.0).abs() > 1.0e-6 {
+            let basis =
+                HostFirLinearBasis::new(model.sample_rate_hz, tier_prep_len(ti, active_fir_taps));
+            let tap_cols = fir_tap_col_map(ti, active_fir_taps);
+            let mut fl = extract_fir_taps_from_weights(&sol_l.sol, ti, active_fir_taps);
+            if !basis.compensate_fir_for_vm_dc_norm(&mut fl, active_fir_taps) {
+                let _ = basis.dc_constraint_vector_and_enforce_with_gram(
+                    &mut sol_l.sol,
+                    gl_use,
+                    dim_t,
+                    &tap_cols,
+                );
+            }
+            let mut fr = extract_fir_taps_from_weights(&sol_r.sol, ti, active_fir_taps);
+            if !basis.compensate_fir_for_vm_dc_norm(&mut fr, active_fir_taps) {
+                let _ = basis.dc_constraint_vector_and_enforce_with_gram(
+                    &mut sol_r.sol,
+                    gr_use,
+                    dim_t,
+                    &tap_cols,
+                );
+            }
         }
         let col_specs = build_tier_col_wire_specs(ti, active_fir_taps, true);
         let wl_snap =
@@ -783,6 +717,7 @@ mod tests {
             &[(&xl, &xr, &tl, &tr, 1.0)],
             32,
             false,
+            PatchReadoutOptions::default(),
         )
         .unwrap();
         assert_eq!(m1.prefix_override_needed, [false, true, true, true]);
@@ -797,6 +732,7 @@ mod tests {
             &[(&xl, &xr, &tl, &tr, 1.0)],
             32,
             false,
+            PatchReadoutOptions::default(),
         )
         .unwrap();
         assert!((m2.direct_s2_u_gain[0] - 0.65).abs() < 0.1);
@@ -814,6 +750,7 @@ mod tests {
             ],
             32,
             false,
+            PatchReadoutOptions::default(),
         )
         .unwrap();
         assert!((m3.direct_s2_u_gain[0] - 0.65).abs() < 0.05);
@@ -824,9 +761,25 @@ mod tests {
                 &[(&xl, &xr, &tl, &tr, 0.0)],
                 32,
                 false,
+                PatchReadoutOptions::default(),
             )
             .is_err()
         );
+
+        // Incoherent phase gate (`phase_coherence <= 0.15`) preserves readouts without modification.
+        let m3_before = m3.direct_s2_u_gain;
+        patch_model_readouts_weighted_cholesky_with_options(
+            &runner,
+            &mut m3,
+            &[(&xl, &xr, &tl, &tr, 1.0)],
+            32,
+            PatchReadoutOptions {
+                phase_coherence: 0.10,
+                ..PatchReadoutOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(m3.direct_s2_u_gain, m3_before);
 
         // 3. Single-stem 1x zero-anchor Ozaki nested shortcut (mono features), then non-zero-anchor fallback.
         let xm: Vec<f64> = (0..n)
@@ -850,6 +803,7 @@ mod tests {
             &[(&xm, &xm, &tl_n, &tl_n, 1.0)],
             32,
             false,
+            PatchReadoutOptions::default(),
         )
         .unwrap();
         assert_eq!(m4.prefix_override_needed, [false; 4]);
@@ -860,6 +814,7 @@ mod tests {
             &[(&xm, &xm, &tl_n, &tl_n, 1.0)],
             32,
             false,
+            PatchReadoutOptions::default(),
         )
         .unwrap();
         assert!(m4.tier_overrides[3].is_some());

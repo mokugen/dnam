@@ -1,7 +1,9 @@
 //! Pass-3 joint 4-tier causally nested `VarPro` + Schur-complement readout re-balancing,
-//! `1×` Lite / `2×` `Full..Ultra` adaptation, stereo `ro_pole_48k` 1-D sweep, EMR `MM-Cholesky`
-//! & 33-band stereo `LTAS` Newton-KKT solver (`ref[train.pipeline.nested-varpro-schur]`).
+//! `1×` Lite / `2×` `Full..Ultra` adaptation, `G_ERB` WLS whitening, coherence gating,
+//! stereo `ro_pole_48k` sweep, and 36-ERB `LTAS` KKT refinement
+//! (`ref[train.pipeline.nested-varpro-schur]`).
 
+mod erb_whitening;
 pub(crate) mod features;
 mod gram_snap;
 mod linear_gate;
@@ -15,21 +17,42 @@ mod tier_gate;
 mod tier_opt_sol;
 
 pub use stat_and_patch::{
-    WeightedReadoutStem, extract_stat_256d_gram, patch_model_readouts_weighted_cholesky,
+    PatchReadoutOptions, WeightedReadoutStem, extract_stat_256d_gram,
+    patch_model_readouts_weighted_cholesky, patch_model_readouts_weighted_cholesky_with_options,
 };
 
-/// Optional Pass-3 `VarPro` feature-selection controls (`ref[train.pipeline.nested-varpro-schur]`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Optional Pass-3 `VarPro` feature-selection & coherence controls (`ref[train.pipeline.nested-varpro-schur]`).
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pass3VarProOptions {
     /// Omit direct-bypass linear columns (`direct_s2_u_gain` and `direct_s2_hp_gain` / `ro_pole_48k`).
     pub suppress_direct_s2_linear: bool,
     /// Bitmask over core lanes `0..40` whose post-convolver `w_ro[l][6..12]` columns are omitted.
     pub suppress_post_core_lane_mask: u64,
-    /// Skip expensive multi-iteration Welch-33 SQP-KKT spectral polishing (fast-mode plumbing tests).
+    /// Skip multi-iteration ERB-36 SQP-KKT spectral polishing (fast-mode plumbing tests).
     pub skip_spectral_refine: bool,
+    /// Target repeatability phase coherence (`gamma_phase^2`); `<= 0.15` preserves Pass-2 readouts.
+    pub phase_coherence: f64,
+    /// Per-macro-region coherence flags `[LF, MF, HF]` masking `G_ERB` and Domain 7 `PhaseLock`.
+    pub reg_coherent: [bool; 3],
+    /// External capture noise floor variance added to `G_ERB` whitening denominators.
+    pub external_noise_sq: f64,
+}
+
+impl Default for Pass3VarProOptions {
+    fn default() -> Self {
+        Self {
+            suppress_direct_s2_linear: false,
+            suppress_post_core_lane_mask: 0,
+            skip_spectral_refine: false,
+            phase_coherence: 1.0,
+            reg_coherent: [true; 3],
+            external_noise_sq: 0.0,
+        }
+    }
 }
 
 use crate::error::TrainError;
+use crate::perceptual::is_phase_coherent;
 use crate::runner::TrainRunner;
 
 use super::model::{SonaModelF64, StereoTrainingPairs};
@@ -93,6 +116,11 @@ pub fn run_pass3_varpro_readout_with_options(
         target_l: &pairs.target_l[..n],
         target_r: &pairs.target_r[..n],
     };
+    if !is_phase_coherent(options.phase_coherence) {
+        let (report, _) =
+            run_pass3_varpro_readout_with_os2x_fallback(runner, model, &pairs_n, w, options)?;
+        return Ok(report);
+    }
     let exact_w_ro_pre_zero = model.w_ro.iter().all(|r| r[0..6].iter().all(|&v| v == 0.0));
     if options.suppress_post_core_lane_mask == 0
         && !options.suppress_direct_s2_linear
@@ -106,7 +134,7 @@ pub fn run_pass3_varpro_readout_with_options(
         let lin_opts = Pass3VarProOptions {
             suppress_direct_s2_linear: false,
             suppress_post_core_lane_mask: u64::MAX,
-            skip_spectral_refine: options.skip_spectral_refine,
+            ..options
         };
         let (report, _) =
             run_pass3_varpro_readout_with_os2x_fallback(runner, model, &pairs_n, w, lin_opts)?;
@@ -132,7 +160,7 @@ pub fn run_pass3_varpro_readout_with_options(
         Pass3VarProOptions {
             suppress_direct_s2_linear: false,
             suppress_post_core_lane_mask: u64::MAX,
-            skip_spectral_refine: options.skip_spectral_refine,
+            ..options
         }
     } else {
         options
@@ -155,8 +183,8 @@ pub fn run_pass3_varpro_readout_with_options(
             &base_snapshot,
             &pairs_n,
             w,
-            outcome,
-            options.skip_spectral_refine,
+            &outcome,
+            options,
         )?
     {
         report = lin_rep;
@@ -179,20 +207,18 @@ pub fn run_pass3_varpro_readout_with_options(
         },
         w,
         report,
-        outcome,
-        options.skip_spectral_refine,
+        &outcome,
+        options,
     )?;
     if let Some(pre_nl) = pre_nl_snapshot
-        && residual::should_preserve_pass2_uatt_over_pass3(runner, &pre_nl, model, &pairs_n, w)?
+        && residual::should_preserve_pass2_uatt_over_pass3(
+            runner, &pre_nl, model, &pairs_n, w, options,
+        )?
     {
         if has_active_dir
             && let Some((res_model, res_report)) =
                 residual::try_pass3_linear_residual_preserving_core_wro(
-                    runner,
-                    &pre_nl,
-                    &pairs_n,
-                    w,
-                    options.skip_spectral_refine,
+                    runner, &pre_nl, &pairs_n, w, options,
                 )?
         {
             *model = res_model;
@@ -600,6 +626,7 @@ mod tests {
             },
             w,
             &mut cache,
+            Pass3VarProOptions::default(),
         )
         .unwrap();
         assert!(ltas_db <= 0.10, "expected ltas_db <= 0.10, got {ltas_db}");

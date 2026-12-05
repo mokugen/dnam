@@ -432,23 +432,6 @@ impl AtomicDnprProgress {
     }
 }
 
-/// Quantizes up to `32` `1/3`-octave spectral error bands (`Q20`: `0.05 dB` steps into `[-127, 127]`)
-/// per `ref[container.proj.preamble-and-directory]`.
-#[must_use]
-pub fn quantize_ltas_error_q20_i8(pred_pow: &[f64], tgt_pow: &[f64], floor_pow: f64) -> [i8; 32] {
-    let mut out = [0_i8; 32];
-    let fl = floor_pow.max(1.0e-24);
-    for (idx, slot) in out.iter_mut().enumerate() {
-        let pm = pred_pow.get(idx).copied().unwrap_or(0.0);
-        let pt = tgt_pow.get(idx).copied().unwrap_or(0.0);
-        if pm.is_finite() && pt.is_finite() {
-            let db = 10.0 * ((pm.max(0.0) + fl) / (pt.max(0.0) + fl)).log10();
-            *slot = (db * 20.0).round().clamp(-127.0, 127.0) as i8;
-        }
-    }
-    out
-}
-
 /// Quantizes a Kautz complex pole `(radius, theta_rad)` into `[r_u8, f_u8]` per
 /// `ref[container.proj.preamble-and-directory]`.
 #[must_use]
@@ -476,11 +459,14 @@ mod tests {
         assert!(init.best_loss.get().is_nan());
         assert_eq!(init.status(), TrainingStatus::Idle);
 
-        let pred = [2.0_f64; 32];
-        let tgt = [1.0_f64; 32];
-        let q20 = quantize_ltas_error_q20_i8(&pred, &tgt, 1.0e-12);
+        let pred = [2.0_f64; 36];
+        let tgt = [1.0_f64; 36];
+        assert_eq!(crate::perceptual::dnpr_erb_bin_index(0), 0);
+        assert_eq!(crate::perceptual::dnpr_erb_bin_index(31), 35);
+        let q20 = crate::perceptual::project_36erb_to_dnpr_q20_i8(&pred, &tgt, 1.0e-12);
         // 10*log10(2) ~= 3.0103 dB -> *20 ~= 60 Q20 steps.
         assert_eq!(q20[0], 60);
+        assert_eq!(q20[31], 60);
 
         let pole = quantize_kautz_pole_q8(0.75, TAU * 200.0 / 48_000.0, 48_000.0);
         // r=0.75 -> 0.5 -> 128; f=200 Hz -> ln(10)/ln(1000) = 1/3 -> 85.

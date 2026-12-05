@@ -47,7 +47,38 @@ pub fn encode_model_to_dnam_bin(
     let mut a2 = Arena2ProDeltaWire::new_zeroed();
     let mut a3 = Arena3UltraDeltaWire::new_zeroed();
 
-    let emit_prefix_overrides = model.prefix_override_needed[1..].iter().any(|&v| v);
+    let lite_differs_from_model = model.tier_overrides[0].as_deref().is_some_and(|t0| {
+        t0.fir_l[..32]
+            .iter()
+            .zip(model.fir_l[..32].iter())
+            .any(|(a, b)| (a - b).abs() > 1.0e-7)
+            || t0.fir_r[..32]
+                .iter()
+                .zip(model.fir_r[..32].iter())
+                .any(|(a, b)| (a - b).abs() > 1.0e-7)
+            || t0.kautz_b_gamma[..8]
+                .iter()
+                .zip(model.kautz.iter().take(8))
+                .any(|(bg, k)| (*bg - k.b_gamma).abs() > 1.0e-7)
+            || t0.kautz_c_re_l[..8]
+                .iter()
+                .zip(model.kautz.iter().take(8))
+                .any(|(c, k)| (*c - k.c_re_l).abs() > 1.0e-7)
+            || t0.kautz_c_im_l[..8]
+                .iter()
+                .zip(model.kautz.iter().take(8))
+                .any(|(c, k)| (*c - k.c_im_l).abs() > 1.0e-7)
+            || t0.kautz_c_re_r[..8]
+                .iter()
+                .zip(model.kautz.iter().take(8))
+                .any(|(c, k)| (*c - k.c_re_r).abs() > 1.0e-7)
+            || t0.kautz_c_im_r[..8]
+                .iter()
+                .zip(model.kautz.iter().take(8))
+                .any(|(c, k)| (*c - k.c_im_r).abs() > 1.0e-7)
+    });
+    let emit_prefix_overrides =
+        model.prefix_override_needed[1..].iter().any(|&v| v) || lite_differs_from_model;
     let has_gra = model.control_bus.as_ref().is_some_and(|cb| {
         cb.arena0_cb.reserved_gra_scalars[..4] == *b"GRA0"
             || extract_overflow_gra_slice(&cb.cp1_overflow).is_some()
@@ -75,7 +106,7 @@ pub fn encode_model_to_dnam_bin(
     a0.crossbar.cell_desc.cell_flags = U32::new(meta_flags);
 
     let phasor_lim_f32 =
-        0.49 * sanitize_clamp_f32(model.sample_rate_hz, 44_100.0, 96_000.0, 48_000.0);
+        0.49 * sanitize_clamp_f32(model.sample_rate_hz, 44_100.0, 192_000.0, 48_000.0);
     for i in 0..4 {
         a0.crossbar.sense_svf_g[i] =
             F32::new(sanitize_clamp_f32(model.sense_svf_g[i], 1.0e-5, 64.0, 0.25));
@@ -524,5 +555,34 @@ mod tests {
             d_cb - lfo_cb - 0.5 * span_cb >= MIN_DELAY_CROSSBAR_V4_SAMP,
             "crossbar-used lane tau_min dropped below 42.0"
         );
+    }
+
+    #[test]
+    fn test_encode_model_emits_prefix_overrides_when_lite_override_differs_from_model() {
+        use super::readouts::PrefixOverrideWireDecode;
+        use crate::TierReadoutPrefixF64;
+        let mut model = SonaModelF64::new(48_000.0);
+        model.active_fir_taps = 48;
+        model.fir_l[0] = 0.25;
+        model.fir_l[1] = -0.125;
+        let mut lite = TierReadoutPrefixF64::default();
+        lite.fir_l[0] = 0.75;
+        model.tier_overrides[0] = Some(Box::new(lite));
+        // Even if prefix_override_needed was not manually flipped, Lite differing from
+        // model must emit SONA_META_CONVOLVER_PREFIX_OVERRIDES so Arena3 preserves model.fir_l.
+        model.prefix_override_needed = [false; 4];
+
+        let bin = encode_model_to_dnam_bin(&model, Pass5EmitConfig::default()).unwrap();
+        let view = DnamBinView::parse(&bin).unwrap();
+        assert_ne!(
+            view.arena0.crossbar.sona_meta_flags.get() & SONA_META_CONVOLVER_PREFIX_OVERRIDES,
+            0
+        );
+        let a3 = view.arena3.unwrap();
+        let pfx =
+            PrefixOverrideWireDecode::ultra_from_bytes(&a3.linear_readout_ultra.prefix_override)
+                .unwrap();
+        assert!((pfx.fir_l[0].get() - 0.25).abs() < 1.0e-6);
+        assert!((pfx.fir_l[1].get() + 0.125).abs() < 1.0e-6);
     }
 }

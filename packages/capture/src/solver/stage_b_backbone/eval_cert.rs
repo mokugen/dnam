@@ -3,14 +3,75 @@
 //! and progress telemetry (`solver::stage_b_backbone::eval_cert`).
 
 use dnam_engine::schema::DnamError;
+use dnam_train::Pass3VarProOptions;
 use dnam_train::perceptual::{UattCertTargetCache, UattFastCertMetrics};
+use dnam_train::solver::pass3_varpro::PatchReadoutOptions;
 use dnam_vm::SonaVm;
 use dnam_vm::Tier;
 use dnam_vm::bin::DnamBinView;
 use dnam_vm::math::DefaultMathBackend;
 
 use super::{ALL_TIERS, map_stage_err};
+use crate::metrics::TargetRepeatabilityProfile;
 use crate::solver::canonical_besr_warmup;
+
+fn resolve_coherence_params(
+    rep_profiles: Option<[TargetRepeatabilityProfile; 2]>,
+    mono_out: bool,
+) -> (f64, [bool; 3], f64) {
+    let Some([p0, p1]) = rep_profiles else {
+        return (1.0, [true; 3], 0.0);
+    };
+    if mono_out {
+        let phase_coherence = if p0.is_incoherent() {
+            0.0
+        } else {
+            p0.phase_coherence
+        };
+        return (phase_coherence, p0.reg_coherent, p0.effective_noise_sq());
+    }
+    let phase_coherence = if p0.is_incoherent() || p1.is_incoherent() {
+        0.0
+    } else {
+        p0.phase_coherence.min(p1.phase_coherence)
+    };
+    let reg_coherent = [
+        p0.reg_coherent[0] && p1.reg_coherent[0],
+        p0.reg_coherent[1] && p1.reg_coherent[1],
+        p0.reg_coherent[2] && p1.reg_coherent[2],
+    ];
+    let external_noise_sq = p0.effective_noise_sq().max(p1.effective_noise_sq());
+    (phase_coherence, reg_coherent, external_noise_sq)
+}
+
+pub(super) fn pass3_varpro_options_from_profiles(
+    rep_profiles: Option<[TargetRepeatabilityProfile; 2]>,
+    mono_out: bool,
+    skip_spectral_refine: bool,
+) -> Pass3VarProOptions {
+    let (phase_coherence, reg_coherent, external_noise_sq) =
+        resolve_coherence_params(rep_profiles, mono_out);
+    Pass3VarProOptions {
+        skip_spectral_refine,
+        phase_coherence,
+        reg_coherent,
+        external_noise_sq,
+        ..Pass3VarProOptions::default()
+    }
+}
+
+pub(super) fn patch_readout_options_from_profiles(
+    rep_profiles: Option<[TargetRepeatabilityProfile; 2]>,
+    mono_out: bool,
+) -> PatchReadoutOptions {
+    let (phase_coherence, reg_coherent, external_noise_sq) =
+        resolve_coherence_params(rep_profiles, mono_out);
+    PatchReadoutOptions {
+        phase_coherence,
+        reg_coherent,
+        external_noise_sq,
+    }
+}
 
 pub(super) fn eval_tier_fast_cert(
     dnam_bin: &[u8],
@@ -257,5 +318,127 @@ mod tests {
                 "mono 1->1 eval_tier_esr_db on {tier:?} must match Live 2x HB-FIR response without 4x bounce delay (got {esr:.2} dB)"
             );
         }
+    }
+
+    #[test]
+    fn test_incoherent_repeatability_profile_preserves_pass2_readouts_in_stage_b() {
+        use super::super::{StageBSolveConfig, solve_stage_b_backbone_with_progress};
+        use crate::proj::schema::DnamProjManifest;
+        use crate::proj::vault::initialize_backbone_dnam_bin_if_needed;
+        use crate::solver::progress::TrainerProgressHandle;
+        use crate::solver::{ComputeBackendPreference, SolverQualityMode};
+        use dnam_train::{
+            StereoTrainingPairs, TrainRunner, decode_dnam_bin_to_model,
+            run_pass3_varpro_readout_with_options,
+        };
+
+        let mut coh_partial = TargetRepeatabilityProfile::deterministic();
+        coh_partial.phase_coherence = 0.65;
+        coh_partial.noise_rms = 2.0e-3;
+        let coh_opts =
+            pass3_varpro_options_from_profiles(Some([coh_partial, coh_partial]), false, false);
+        assert_eq!(coh_opts.phase_coherence, 0.65);
+        assert_eq!(coh_opts.reg_coherent, [true, true, true]);
+        assert!((coh_opts.external_noise_sq - 4.0e-6).abs() < 1.0e-18);
+
+        let mut incoh = TargetRepeatabilityProfile::deterministic();
+        incoh.phase_coherence = 0.08;
+        incoh.reg_coherent = [true, false, true];
+        incoh.noise_rms = 1.0e-3;
+        let pass3_opts = pass3_varpro_options_from_profiles(Some([incoh, incoh]), false, false);
+        assert_eq!(pass3_opts.phase_coherence, 0.0);
+        assert_eq!(pass3_opts.reg_coherent, [true, false, true]);
+        assert!((pass3_opts.external_noise_sq - 1.0e-6).abs() < 1.0e-18);
+
+        let mut model = SonaModelF64::new(48_000.0);
+        model.active_fir_taps = Tier::Ultra.early_fir_taps();
+        model.pre_conv_u_gain = [0.65, 0.55];
+        model.direct_s2_u_gain = [0.22, -0.17];
+        model.w_ro[0][0] = 0.31;
+        model.w_ro[0][6] = -0.19;
+        model.fir_l[0] = 0.42;
+        model.fir_r[0] = 0.37;
+        model.ro_pole_48k = 0.015;
+        let saved_w_ro = model.w_ro;
+        let saved_fir_l = model.fir_l;
+        let saved_fir_r = model.fir_r;
+        let saved_pole = model.ro_pole_48k;
+
+        let n = 1_024_usize;
+        let in_l: Vec<f64> = (0..n)
+            .map(|i| 0.25 * (TAU * 220.0 * (i as f64) / 48_000.0).sin())
+            .collect();
+        let in_r = in_l.clone();
+        let tgt_l: Vec<f64> = (0..n)
+            .map(|i| {
+                let lfo = 0.5 * (1.0 + (TAU * 3.1 * (i as f64) / 48_000.0).sin());
+                lfo * in_l[i]
+            })
+            .collect();
+        let tgt_r = tgt_l.clone();
+        let pairs = StereoTrainingPairs {
+            in_l: &in_l,
+            in_r: &in_r,
+            target_l: &tgt_l,
+            target_r: &tgt_r,
+        };
+        let _rep = run_pass3_varpro_readout_with_options(
+            &TrainRunner::cpu(),
+            &mut model,
+            &pairs,
+            64,
+            pass3_opts,
+        )
+        .expect("incoherent pass3 preserves pass2 readouts");
+        assert_eq!(model.w_ro, saved_w_ro);
+        assert_eq!(model.fir_l, saved_fir_l);
+        assert_eq!(model.fir_r, saved_fir_r);
+        assert_eq!(model.ro_pole_48k, saved_pole);
+
+        // Full stage_b_backbone preserve_existing_backbone path forwards rep_profiles cleanly.
+        let mut dnam_bin = initialize_backbone_dnam_bin_if_needed(None).expect("init dbin");
+        let mut seed_model = decode_dnam_bin_to_model(&dnam_bin).expect("decode seed");
+        seed_model.core_quads[0].adaa_drive[0] = 0.55;
+        seed_model.w_ro = saved_w_ro;
+        seed_model.fir_l = saved_fir_l;
+        seed_model.fir_r = saved_fir_r;
+        seed_model.pre_conv_u_gain = [0.65, 0.55];
+        seed_model.direct_s2_u_gain = [0.22, -0.17];
+        seed_model.ro_pole_48k = saved_pole;
+        dnam_bin =
+            encode_model_to_dnam_bin(&seed_model, Pass5EmitConfig::default()).expect("encode");
+        let before_roundtrip = decode_dnam_bin_to_model(&dnam_bin).expect("decode before");
+
+        let dry_lr: Vec<[f32; 2]> = in_l.iter().map(|&v| [v as f32, v as f32]).collect();
+        let wet_lr: Vec<[f32; 2]> = tgt_l.iter().map(|&v| [v as f32, v as f32]).collect();
+        let mut incoh_flag = TargetRepeatabilityProfile::deterministic();
+        incoh_flag.has_diffuse_tail = true;
+        incoh_flag.phase_coherence = 0.0;
+        let _out = solve_stage_b_backbone_with_progress(
+            &DnamProjManifest::default_reference(),
+            &mut dnam_bin,
+            &dry_lr,
+            &wet_lr,
+            n,
+            StageBSolveConfig {
+                gram_frame_stride: 4,
+                preserve_existing_backbone: true,
+                quality_mode: SolverQualityMode::ThresholdStop {
+                    target_slack_milli_db: 0,
+                    max_polish_iters: 1,
+                },
+                backend_preference: ComputeBackendPreference::Cpu,
+                rep_profiles: Some([incoh_flag, TargetRepeatabilityProfile::deterministic()]),
+                spectral_control_pivot_hz: None,
+                finalize_pass5: false,
+            },
+            &TrainerProgressHandle::default(),
+        )
+        .expect("stage_b preserve incoherent succeeds");
+        let after = decode_dnam_bin_to_model(&dnam_bin).expect("decode after");
+        assert_eq!(after.w_ro, before_roundtrip.w_ro);
+        assert_eq!(after.fir_l, before_roundtrip.fir_l);
+        assert_eq!(after.fir_r, before_roundtrip.fir_r);
+        assert_eq!(after.ro_pole_48k, before_roundtrip.ro_pole_48k);
     }
 }

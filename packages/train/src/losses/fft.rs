@@ -255,6 +255,7 @@ impl PairedFftWorkspace {
 
 /// Evaluates forward DFT of up to two real windowed signals packed as `s0 + i * s1`, returning
 /// one-sided spectra (`len = n_fft / 2 + 1`) cleanly separated into `(re0, im0)` and `(re1, im1)`.
+#[cfg(test)]
 pub(crate) fn paired_real_forward_spectra(
     plan: &Radix2FftPlan,
     s0: &[f64],
@@ -302,6 +303,7 @@ pub(crate) fn paired_real_forward_spectra(
 
 /// Evaluates reverse-mode real time-domain adjoint from one-sided frequency-domain gradients
 /// `(g_re, g_im)` (`len = n_fft / 2 + 1`) for real windowed inputs `s0` (+ optional `s1`).
+#[cfg(test)]
 pub(crate) fn paired_real_backward_adjoint(
     plan: &Radix2FftPlan,
     win: &[f64],

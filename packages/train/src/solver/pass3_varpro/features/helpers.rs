@@ -1,5 +1,7 @@
 //! Stateless Pass-3 high-pass shelf, `Op-T` bank filtering, and tier prefix unpacking helpers.
 
+mod off48k;
+
 use crate::control::stability::MAX_RO_POLE_48K_F64;
 
 use super::super::super::model::cascade::sanitize_unit_f64;
@@ -9,10 +11,18 @@ use super::super::super::pass2_opt::op_t_quad::forward::{
     eval_op_t_quad_forward_into,
 };
 use super::super::super::pass2_opt::op_t_quad::has_wet_op_t_output;
+use super::fir_basis::{HostFirLinearBasis, tier_prep_len};
+
 #[cfg(test)]
 use super::super::super::pass2_opt::op_t_quad::{
     OpTBankEvalSpec, eval_op_t_bank_stereo_with_cb_lfo_and_adjoint,
 };
+
+/// Borrowed Ultra and optional prefix [`HostFirLinearBasis`] tables for nested Pass-3 FIR extraction.
+pub(super) struct FirTierBases<'a> {
+    pub ultra: &'a HostFirLinearBasis,
+    pub prefixes: &'a [Option<HostFirLinearBasis>; 3],
+}
 
 /// Evaluates the scalar 1-pole high-pass branch `u[t] - lp(u; pole)[t]`.
 #[must_use]
@@ -308,11 +318,22 @@ impl OpTSeriesPlan {
         fir_range: core::ops::Range<usize>,
         start_col: usize,
         dst_tiers: &mut TierColTarget<'_, '_>,
+        fir_bases: &FirTierBases<'_>,
     ) -> usize {
         let n = self.n;
         let m = n - dst_tiers.w;
         if fir_range.is_empty() {
             return start_col;
+        }
+        if !fir_bases.ultra.is_native_48k() {
+            return self.fill_off48k_fir_taps_into_tiers(
+                pre_conv_chan,
+                pre_quad,
+                fir_range,
+                start_col,
+                dst_tiers,
+                fir_bases,
+            );
         }
         if !self.any_active {
             let unit_dry = (self.dry - 1.0).abs() <= 1.0e-12;
@@ -507,12 +528,15 @@ pub(in super::super) fn unpack_weights_into_prefix(
     for l in 0..40 {
         pfx.w_ro[l][0..6].copy_from_slice(&base_model.w_ro[l][0..6]);
     }
+    let kautz_cap = super::TIER_KAUTZ_CAPS[max_tier_idx.min(3)];
     for (k, kz) in base_model.kautz.iter().enumerate() {
         pfx.kautz_b_gamma[k] = kz.b_gamma;
-        pfx.kautz_c_re_l[k] = kz.c_re_l;
-        pfx.kautz_c_im_l[k] = kz.c_im_l;
-        pfx.kautz_c_re_r[k] = kz.c_re_r;
-        pfx.kautz_c_im_r[k] = kz.c_im_r;
+        if k < kautz_cap {
+            pfx.kautz_c_re_l[k] = kz.c_re_l;
+            pfx.kautz_c_im_l[k] = kz.c_im_l;
+            pfx.kautz_c_re_r[k] = kz.c_re_r;
+            pfx.kautz_c_im_r[k] = kz.c_im_r;
+        }
     }
     let tier_defs = [
         (0..16_usize, 0..active_taps.min(32)),
@@ -548,6 +572,14 @@ pub(in super::super) fn unpack_weights_into_prefix(
             pfx.fir_r[k] = weights_r[col].clamp(-8.0, 8.0);
             col += 1;
         }
+    }
+    if active_taps > 0 && (base_model.sample_rate_hz - 48_000.0).abs() > 1.0e-6 {
+        let basis = HostFirLinearBasis::new(
+            base_model.sample_rate_hz,
+            tier_prep_len(max_tier_idx, active_taps),
+        );
+        let _ = basis.compensate_fir_for_vm_dc_norm(&mut pfx.fir_l, active_taps);
+        let _ = basis.compensate_fir_for_vm_dc_norm(&mut pfx.fir_r, active_taps);
     }
     pfx
 }
@@ -648,7 +680,12 @@ mod tests {
                 };
                 plan.eval_col_into_tiers(sig, 0, &mut dst);
                 let pre_q = plan.eval_channel_per_quad_on_signal(sig, is_right);
-                plan.fill_fir_taps_into_tiers(sig, &pre_q, 0..4, 2, &mut dst);
+                let basis48 = HostFirLinearBasis::new(48_000.0, 0);
+                let bases = FirTierBases {
+                    ultra: &basis48,
+                    prefixes: &[None, None, None],
+                };
+                plan.fill_fir_taps_into_tiers(sig, &pre_q, 0..4, 2, &mut dst, &bases);
 
                 for ti in 0..4 {
                     let ref_col0 = apply_op_t_series_channel_bank(&model, sig, is_right, ti + 1);

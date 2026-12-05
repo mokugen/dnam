@@ -26,10 +26,11 @@ pub use repeatability::{
     RepeatabilityBaseline as UattRepeatabilityBaseline,
 };
 pub use summary::{
-    TierArtifactsFidelity, TierDynamicsFidelity, TierFidelityProfile, TierModulationAmFidelity,
-    TierPitchMotionFidelity, TierRepeatabilityFidelity, TierStereoFidelity, TierToneFidelity,
-    TierWaveshapeFidelity, UattSummary as UattTierSummary, UattThresholds,
-    check_uatt_adjacent_monotone, is_uatt_pair_monotone, project_36erb_to_dnpr_q20_i8,
+    PHASE_COHERENCE_COHERENT_MIN, TierArtifactsFidelity, TierDynamicsFidelity, TierFidelityProfile,
+    TierModulationAmFidelity, TierPitchMotionFidelity, TierRepeatabilityFidelity,
+    TierStereoFidelity, TierToneFidelity, TierWaveshapeFidelity, UattSummary as UattTierSummary,
+    UattThresholds, check_uatt_adjacent_monotone, is_phase_coherent, is_phase_coherent_f32,
+    is_uatt_pair_monotone, project_36erb_to_dnpr_q20_i8,
 };
 
 /// Reusable 8-Domain UATT perceptual evaluator bound to a target `(dry, target_l, target_r)`

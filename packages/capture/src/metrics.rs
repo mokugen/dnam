@@ -16,9 +16,7 @@ pub use certification::{
     classify_and_verify_quiet_or_muted_stem, classify_and_verify_quiet_or_muted_with_evidence,
     verify_cross_tier_loudness_parity,
 };
-pub use dnam_train::losses::{
-    Welch33TargetCache, canonical_ltas_33_centers_hz, canonical_ltas_33_intervals_hz,
-};
+pub use dnam_train::losses::{canonical_ltas_33_centers_hz, canonical_ltas_33_intervals_hz};
 pub use dnam_train::perceptual::{
     MinPhaseErbletBank, UattCertTargetCache, UattDomainMetrics, UattEvaluator, UattFastCertMetrics,
     UattThresholds, UattTierSummary as UattSummary, check_uatt_adjacent_monotone,

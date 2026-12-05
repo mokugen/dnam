@@ -5,9 +5,8 @@
 use dnam_vm::Tier;
 
 use crate::error::TrainError;
+use crate::perceptual::erblet::N_ERB_BANDS;
 use crate::perceptual::{UattCertTargetCache, UattThresholds};
-
-use super::ltas::{Welch33TargetCache, compute_ltas_channel};
 
 /// Schroeder `T60` (`-60 dB`) amplitude completion threshold $10^{-60/20} = 10^{-3}$ relative to
 /// active target RMS used to detect dead-silent post-decay interiors inside dry-silent gaps.
@@ -145,7 +144,7 @@ impl DrySilentGapMask {
     }
 }
 
-/// Complete UATT + Welch-LTAS certification summary for one rendered tier channel
+/// Complete 36-ERB UATT certification summary for one rendered tier channel
 /// (`ref[qual.uatt.eight-domains]`, `ref[qual.tiers.benchmark-matrix]`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TierCertificationReport {
@@ -157,12 +156,12 @@ pub struct TierCertificationReport {
     pub band_besr_db: [f64; 3],
     /// Native ERBlet log-envelope RMS excess (`Dyn_env`) in dB.
     pub dyn_env_db: f64,
-    /// Maximum 33-band noise-adjusted `LTAS` deviation in dB.
+    /// Maximum 36-band ERBlet `LTAS` tone deviation in dB.
     pub ltas_max_db: f64,
-    /// Excluded-band mask under `ref[train.pipeline.nested-varpro-schur]`.
-    pub excluded_bands: [bool; 33],
-    /// Residual Welch band power per band (`W`) for excluded-band monotone checks.
-    pub excluded_band_residuals: [f64; 33],
+    /// Unexcited 36-ERB band mask (`!band_excited(b)`).
+    pub excluded_bands: [bool; N_ERB_BANDS],
+    /// Residual 36-ERB band power (`W`) for unexcited-band monotone checks.
+    pub excluded_band_residuals: [f64; N_ERB_BANDS],
     /// Whether this report meets its [`UattThresholds`].
     pub meets_floor: bool,
 }
@@ -245,24 +244,23 @@ pub fn has_dry_silent_gap_violation(
     false
 }
 
-/// Precomputed single-channel certification caches (`Welch33TargetCache` + `UattCertTargetCache`).
+/// Precomputed single-channel `UattCertTargetCache` wrapper bound to `(dry, target)` and `warmup`.
 #[derive(Clone, Debug)]
 pub struct ChannelCertTargetCache {
-    /// Precomputed 33-band Welch LTAS target cache.
-    pub ltas: Welch33TargetCache,
-    /// Precomputed fast ERBlet/UATT target certification cache.
+    /// Precomputed fast 36-ERB UATT target certification cache.
     pub uatt: UattCertTargetCache,
 }
 
 impl ChannelCertTargetCache {
-    /// Builds a single-channel certification cache bound to `target[..n]` and `warmup`.
+    /// Builds a single-channel certification cache bound to `(dry[..n], target[..n])` and `warmup`.
     pub fn new(
+        dry: &[f64],
         target: &[f64],
         noise: Option<&[f64]>,
         sample_rate_hz: f64,
         warmup: usize,
     ) -> Result<Self, TrainError> {
-        let n = target.len();
+        let n = dry.len().min(target.len());
         if n <= warmup {
             return Err(TrainError::InvalidDimensions {
                 context: "ChannelCertTargetCache::new",
@@ -278,15 +276,14 @@ impl ChannelCertTargetCache {
                 ns[warmup..len].iter().map(|&v| v * v).sum::<f64>() / ((len - warmup) as f64)
             }
         });
-        let ltas = Welch33TargetCache::new(target, warmup, sample_rate_hz)?;
         let uatt = UattCertTargetCache::new(
-            &target[warmup..n],
+            &dry[warmup..n],
             &target[warmup..n],
             &target[warmup..n],
             sample_rate_hz,
             noise_sq,
         )?;
-        Ok(Self { ltas, uatt })
+        Ok(Self { uatt })
     }
 }
 
@@ -295,7 +292,7 @@ impl ChannelCertTargetCache {
 pub struct StereoCertTargetCache {
     /// Precomputed left/mono channel certification cache.
     pub left: ChannelCertTargetCache,
-    /// Optional right channel cache (`None` when `target_r == target_l`).
+    /// Optional right channel cache (`None` when `dry_r == dry_l && target_r == target_l`).
     pub right: Option<ChannelCertTargetCache>,
     /// Number of aligned samples covered by the cache.
     pub n: usize,
@@ -306,15 +303,21 @@ pub struct StereoCertTargetCache {
 }
 
 impl StereoCertTargetCache {
-    /// Builds a stereo certification cache, sharing channel 0 when `target_l == target_r`.
+    /// Builds a stereo certification cache, sharing channel 0 when `dry_l == dry_r && target_l == target_r`.
     pub fn new(
+        dry_l: &[f64],
+        dry_r: &[f64],
         target_l: &[f64],
         target_r: &[f64],
         noise: Option<&[f64]>,
         sample_rate_hz: f64,
         warmup: usize,
     ) -> Result<Self, TrainError> {
-        let n = target_l.len().min(target_r.len());
+        let n = dry_l
+            .len()
+            .min(dry_r.len())
+            .min(target_l.len())
+            .min(target_r.len());
         if n <= warmup {
             return Err(TrainError::InvalidDimensions {
                 context: "StereoCertTargetCache::new",
@@ -322,11 +325,18 @@ impl StereoCertTargetCache {
                 actual: n,
             });
         }
-        let left = ChannelCertTargetCache::new(&target_l[..n], noise, sample_rate_hz, warmup)?;
-        let right = if target_l[..n] == target_r[..n] {
+        let left = ChannelCertTargetCache::new(
+            &dry_l[..n],
+            &target_l[..n],
+            noise,
+            sample_rate_hz,
+            warmup,
+        )?;
+        let right = if dry_l[..n] == dry_r[..n] && target_l[..n] == target_r[..n] {
             None
         } else {
             Some(ChannelCertTargetCache::new(
+                &dry_r[..n],
                 &target_r[..n],
                 noise,
                 sample_rate_hz,
@@ -344,12 +354,13 @@ impl StereoCertTargetCache {
 
     /// Builds a mono certification cache (`right == None`, reused for channel 0).
     pub fn new_mono(
+        dry: &[f64],
         target: &[f64],
         noise: Option<&[f64]>,
         sample_rate_hz: f64,
         warmup: usize,
     ) -> Result<Self, TrainError> {
-        Self::new(target, target, noise, sample_rate_hz, warmup)
+        Self::new(dry, dry, target, target, noise, sample_rate_hz, warmup)
     }
 }
 
@@ -384,7 +395,11 @@ pub fn certify_tier_audio_with_cache(
     } else {
         &mut cache.left
     };
-    let ltas_rep = compute_ltas_channel(&ch_cache.ltas, &pred[..n], noise);
+    let fast = ch_cache
+        .uatt
+        .eval_fast_cert_cached(&pred[warmup..n], &pred[warmup..n])?;
+    let excluded_bands = core::array::from_fn(|b| !ch_cache.uatt.band_excited(b));
+    let excluded_band_residuals = ch_cache.uatt.last_residual_erb_power();
     if has_dry_silent_gap_violation(
         &pred[..n],
         &target[..n],
@@ -398,23 +413,19 @@ pub fn certify_tier_audio_with_cache(
             besr_db: 0.0,
             band_besr_db: [0.0; 3],
             dyn_env_db: f64::INFINITY,
-            ltas_max_db: ltas_rep.max_adj_deviation_db,
-            excluded_bands: ltas_rep.excluded_bands,
-            excluded_band_residuals: ltas_rep.residual_band_power,
+            ltas_max_db: fast.tone_ltas_db,
+            excluded_bands,
+            excluded_band_residuals,
             meets_floor: false,
         });
     }
 
-    let fast = ch_cache
-        .uatt
-        .eval_fast_cert_cached(&pred[warmup..n], &pred[warmup..n])?;
     let besr_db = fast.phase_lock_db;
     let band_besr_db = fast.macro_phase_lock_db;
     let dyn_env_db = fast.dyn_env_db;
-    let ltas_max_db = ltas_rep.max_adj_deviation_db.max(fast.tone_ltas_db);
+    let ltas_max_db = fast.tone_ltas_db;
     let meets_floor = besr_db <= thresh.phase_lock_db
         && dyn_env_db <= thresh.dyn_env_db
-        && !ltas_rep.excluded_band_guard_failed
         && ltas_max_db <= thresh.ltas_max_db;
 
     Ok(TierCertificationReport {
@@ -423,25 +434,41 @@ pub fn certify_tier_audio_with_cache(
         band_besr_db,
         dyn_env_db,
         ltas_max_db,
-        excluded_bands: ltas_rep.excluded_bands,
-        excluded_band_residuals: ltas_rep.residual_band_power,
+        excluded_bands,
+        excluded_band_residuals,
         meets_floor,
     })
 }
 
-/// Evaluates tier audio fidelity (`UATT` PhaseLock/Tone/Dynamics + 33-band Welch `LTAS`)
-/// for a single tier output channel, optionally gating noiseless post-`T60` dry-silent gaps via
-/// `gap_mask`.
+/// Borrowed channel signal bundle for [`certify_tier_audio_with_gaps`].
+#[derive(Clone, Copy, Debug)]
+pub struct TierCertSignals<'a> {
+    /// Dry excitation input channel.
+    pub dry: &'a [f64],
+    /// Predicted model output channel.
+    pub pred: &'a [f64],
+    /// Measured hardware target channel.
+    pub target: &'a [f64],
+    /// Optional ambient noise trace.
+    pub noise: Option<&'a [f64]>,
+}
+
+/// Evaluates tier audio fidelity (`36-ERB` UATT PhaseLock/Tone/Dynamics) for a single tier output
+/// channel, optionally gating noiseless post-`T60` dry-silent gaps via `gap_mask`.
 pub fn certify_tier_audio_with_gaps(
     tier: Tier,
-    pred: &[f64],
-    target: &[f64],
-    noise: Option<&[f64]>,
+    signals: &TierCertSignals<'_>,
     sample_rate_hz: f64,
     warmup: usize,
     gap_mask: Option<&DrySilentGapMask>,
 ) -> Result<TierCertificationReport, TrainError> {
-    let n = pred.len().min(target.len());
+    let TierCertSignals {
+        dry,
+        pred,
+        target,
+        noise,
+    } = *signals;
+    let n = dry.len().min(pred.len()).min(target.len());
     if n <= warmup {
         return Err(TrainError::InvalidDimensions {
             context: "certify_tier_audio",
@@ -449,7 +476,8 @@ pub fn certify_tier_audio_with_gaps(
             actual: n,
         });
     }
-    let mut cache = StereoCertTargetCache::new_mono(&target[..n], noise, sample_rate_hz, warmup)?;
+    let mut cache =
+        StereoCertTargetCache::new_mono(&dry[..n], &target[..n], noise, sample_rate_hz, warmup)?;
     certify_tier_audio_with_cache(
         &mut cache,
         tier,
@@ -461,16 +489,28 @@ pub fn certify_tier_audio_with_gaps(
     )
 }
 
-/// Evaluates `UATT` PhaseLock/Dynamics + 33-band Welch `LTAS` certification for a single tier output channel.
+/// Evaluates `36-ERB` UATT PhaseLock/Tone/Dynamics certification for a single tier output channel.
 pub fn certify_tier_audio(
     tier: Tier,
+    dry: &[f64],
     pred: &[f64],
     target: &[f64],
     noise: Option<&[f64]>,
     sample_rate_hz: f64,
     warmup: usize,
 ) -> Result<TierCertificationReport, TrainError> {
-    certify_tier_audio_with_gaps(tier, pred, target, noise, sample_rate_hz, warmup, None)
+    certify_tier_audio_with_gaps(
+        tier,
+        &TierCertSignals {
+            dry,
+            pred,
+            target,
+            noise,
+        },
+        sample_rate_hz,
+        warmup,
+        None,
+    )
 }
 
 /// Checks monotone non-regression for a single adjacent tier pair `(lo, hi)` across
@@ -495,7 +535,7 @@ pub fn is_tier_pair_monotone(lo: &TierCertificationReport, hi: &TierCertificatio
     {
         return false;
     }
-    for b in 0..33 {
+    for b in 0..N_ERB_BANDS {
         if lo.excluded_bands[b]
             && (!hi.excluded_band_residuals[b].is_finite()
                 || !lo.excluded_band_residuals[b].is_finite()
@@ -555,7 +595,7 @@ mod tests {
             .zip(scales)
         {
             let p: Vec<f64> = tgt_l.iter().map(|&v| v * (1.0 - sc)).collect();
-            reports.push(certify_tier_audio(tier, &p, &tgt_l, None, 48_000.0, 64).unwrap());
+            reports.push(certify_tier_audio(tier, &tgt_l, &p, &tgt_l, None, 48_000.0, 64).unwrap());
         }
         let mut arr: [TierCertificationReport; 4] = reports.try_into().unwrap();
         assert!(arr[3].meets_floor);
@@ -595,15 +635,19 @@ mod tests {
             let decay = (-((i - 2_400) as f64) / 2_000.0).exp();
             *slot = 2.0e-6 * decay;
         }
-        let rep_raw = certify_tier_audio(Tier::Ultra, &pred_dc_tail, &target, None, sr, warmup)
-            .expect("raw cert");
+        let rep_raw =
+            certify_tier_audio(Tier::Ultra, &dry, &pred_dc_tail, &target, None, sr, warmup)
+                .expect("raw cert");
         assert!(rep_raw.dyn_env_db.is_infinite() && !rep_raw.meets_floor);
 
         let rep_gap = certify_tier_audio_with_gaps(
             Tier::Ultra,
-            &pred_dc_tail,
-            &target,
-            None,
+            &TierCertSignals {
+                dry: &dry,
+                pred: &pred_dc_tail,
+                target: &target,
+                noise: None,
+            },
             sr,
             warmup,
             Some(&mask),
@@ -619,9 +663,12 @@ mod tests {
         }
         let rep_ring = certify_tier_audio_with_gaps(
             Tier::Ultra,
-            &pred_ring,
-            &target,
-            None,
+            &TierCertSignals {
+                dry: &dry,
+                pred: &pred_ring,
+                target: &target,
+                noise: None,
+            },
             sr,
             warmup,
             Some(&mask),
@@ -643,9 +690,12 @@ mod tests {
         assert!(muted_mask.is_empty());
         let rep_muted = certify_tier_audio_with_gaps(
             Tier::Ultra,
-            &pred_dc_tail,
-            &muted,
-            None,
+            &TierCertSignals {
+                dry: &dry,
+                pred: &pred_dc_tail,
+                target: &muted,
+                noise: None,
+            },
             sr,
             warmup,
             Some(&muted_mask),
@@ -659,9 +709,12 @@ mod tests {
             .collect();
         let rep_noise = certify_tier_audio_with_gaps(
             Tier::Ultra,
-            &pred_dc_tail,
-            &target,
-            Some(&noise),
+            &TierCertSignals {
+                dry: &dry,
+                pred: &pred_dc_tail,
+                target: &target,
+                noise: Some(&noise),
+            },
             sr,
             warmup,
             Some(&mask),
@@ -703,7 +756,8 @@ mod tests {
         let tgt_r: Vec<f64> = (0..n)
             .map(|i| 0.50 * (tau * 220.0 * (i as f64) / sr).sin())
             .collect();
-        let mut cache = StereoCertTargetCache::new(&target, &tgt_r, None, sr, warmup).unwrap();
+        let mut cache =
+            StereoCertTargetCache::new(&dry, &tgt_r, &target, &tgt_r, None, sr, warmup).unwrap();
         let cached_l = certify_tier_audio_with_cache(
             &mut cache,
             Tier::Pro,
@@ -719,17 +773,30 @@ mod tests {
                 .unwrap();
         let uncached_l = certify_tier_audio_with_gaps(
             Tier::Pro,
-            &pred_dc_tail,
-            &target,
-            None,
+            &TierCertSignals {
+                dry: &dry,
+                pred: &pred_dc_tail,
+                target: &target,
+                noise: None,
+            },
             sr,
             warmup,
             Some(&mask),
         )
         .unwrap();
-        let uncached_r =
-            certify_tier_audio_with_gaps(Tier::Pro, &pred_r, &tgt_r, None, sr, warmup, None)
-                .unwrap();
+        let uncached_r = certify_tier_audio_with_gaps(
+            Tier::Pro,
+            &TierCertSignals {
+                dry: &tgt_r,
+                pred: &pred_r,
+                target: &tgt_r,
+                noise: None,
+            },
+            sr,
+            warmup,
+            None,
+        )
+        .unwrap();
         assert!((cached_l.besr_db - uncached_l.besr_db).abs() < 1.0e-12);
         assert!((cached_l.dyn_env_db - uncached_l.dyn_env_db).abs() < 1.0e-12);
         assert!((cached_l.ltas_max_db - uncached_l.ltas_max_db).abs() < 1.0e-12);

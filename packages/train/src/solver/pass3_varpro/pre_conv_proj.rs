@@ -4,6 +4,7 @@
 use dnam_kernels::{f32_to_fp16, fp16_to_f32};
 
 use crate::error::TrainError;
+use crate::perceptual::is_phase_coherent;
 use crate::runner::TrainRunner;
 
 use super::super::model::cascade::{
@@ -12,9 +13,15 @@ use super::super::model::cascade::{
 use super::super::model::{KautzPairF64, NUM_KAUTZ_PAIRS_ULTRA, SonaModelF64};
 use super::super::pass1_probe::kautz_fit::{
     KautzFitInputs, append_log_octave_h2_candidates, estimate_physical_kautz_r_ceil,
-    fit_early_fir_taps, fit_joint_kautz_bank, residual_after_fir,
+    fit_joint_kautz_bank,
 };
-use super::super::pass2_opt::crossbar::eval_crossbar_forward_os2x;
+use super::super::pass1_probe::zoh_conv::{
+    eval_48k_fir_at_rate, fit_48k_fir_taps_at_rate, kautz_48k_zoh_to_host,
+};
+use super::super::pass2_opt::adjoints::kautz_host_onset_delay;
+use super::super::pass2_opt::crossbar::{
+    eval_crossbar_forward_at_rate, eval_crossbar_forward_os2x,
+};
 use super::features::{build_pre_conv_bus, eval_pass3_frontend_1x};
 use super::{
     Pass3InnerOutcome, Pass3VarProReport, StereoVarProPairs,
@@ -66,9 +73,12 @@ pub(super) fn maybe_refine_with_pre_conv_projection(
     pairs: StereoVarProPairs<'_>,
     w: usize,
     cur_report: Pass3VarProReport,
-    cur_outcome: Pass3InnerOutcome,
-    skip_spectral_refine: bool,
+    cur_outcome: &Pass3InnerOutcome,
+    options: super::Pass3VarProOptions,
 ) -> Result<Pass3VarProReport, TrainError> {
+    if !is_phase_coherent(options.phase_coherence) || model.active_fir_taps == 0 {
+        return Ok(cur_report);
+    }
     let StereoVarProPairs {
         in_l,
         in_r,
@@ -80,17 +90,15 @@ pub(super) fn maybe_refine_with_pre_conv_projection(
         .min(in_r.len())
         .min(target_l.len())
         .min(target_r.len());
-    let m = n.saturating_sub(w).max(1);
-    let tgt_var = 0.5
-        * (target_l[w..n].iter().map(|&v| v * v).sum::<f64>()
-            + target_r[w..n].iter().map(|&v| v * v).sum::<f64>())
-        / (m as f64);
-    if model.active_fir_taps == 0
-        || !tgt_var.is_finite()
-        || tgt_var <= 1.0e-12
-        || cur_outcome.ultra_mse / tgt_var <= 0.015
-    {
+    if n <= w + 16 {
         return Ok(cur_report);
+    }
+    if let Some(ref u) = cur_outcome.tier_uatt[3] {
+        let phase_ok = !options.reg_coherent.iter().any(|&r| r)
+            || (u.phase_lock_db.is_finite() && u.phase_lock_db <= -24.0);
+        if u.tone_ltas_db <= 0.02 && u.dyn_env_db <= 0.08 && phase_ok {
+            return Ok(cur_report);
+        }
     }
 
     let (lite_dir, lite_w_ro) = model.tier_overrides[0]
@@ -114,29 +122,42 @@ pub(super) fn maybe_refine_with_pre_conv_projection(
         return Ok(cur_report);
     }
 
-    let os_lat = dnam_kernels::CORE_OS_LIVE_LATENCY_1X;
+    let os2x = cand.sample_rate_hz <= 192_000.0;
+    let os_lat = if os2x {
+        dnam_kernels::CORE_OS_LIVE_LATENCY_1X
+    } else {
+        0
+    };
     let n_eff = n + os_lat;
     let mut in_pad_l = in_l[..n].to_vec();
     in_pad_l.resize(n_eff, 0.0);
     let mut in_pad_r = in_r[..n].to_vec();
     in_pad_r.resize(n_eff, 0.0);
     let (u_sense_l, u_sense_r, ux_l, ux_r) = eval_pass3_frontend_1x(&cand, &in_pad_l, &in_pad_r);
-    let rho_1x = 48_000.0 / cand.sample_rate_hz.max(8_000.0);
-    let (up_l, up_r) = upsample_stereo_2x_f64(&ux_l, &ux_r);
-    let rho_2x = 0.5 * rho_1x;
-    let cb_2x = eval_crossbar_forward_os2x(&cand, &u_sense_l, &u_sense_r, 4, false);
+    let sr_1x = cand.sample_rate_hz.max(8_000.0);
+    let rho_1x = 48_000.0 / sr_1x;
+    let (core_in_l, core_in_r, rho_core, cb_4, cb_10) = if os2x {
+        let (up_l, up_r) = upsample_stereo_2x_f64(&ux_l, &ux_r);
+        let cb_4 = eval_crossbar_forward_os2x(&cand, &u_sense_l, &u_sense_r, 4, true);
+        let cb_10 = eval_crossbar_forward_os2x(&cand, &u_sense_l, &u_sense_r, 10, true);
+        (up_l, up_r, 0.5 * rho_1x, cb_4, cb_10)
+    } else {
+        let cb_4 = eval_crossbar_forward_at_rate(&cand, &ux_l, &ux_r, 4, true, sr_1x);
+        let cb_10 = eval_crossbar_forward_at_rate(&cand, &ux_l, &ux_r, 10, true, sr_1x);
+        (ux_l.clone(), ux_r.clone(), rho_1x, cb_4, cb_10)
+    };
     let cas_1x = run_causal_core_cascade_with_crossbar(
         runner,
         &cand,
-        &up_l,
-        &up_r,
+        &core_in_l,
+        &core_in_r,
         CascadeCrossbarSpec {
             active_quads: 4,
-            rho_core: rho_2x,
+            rho_core,
             write_checkpoints: false,
-            crossbar_add: cb_2x
+            crossbar_add: cb_4
                 .active
-                .then_some((cb_2x.cb_add_l.as_slice(), cb_2x.cb_add_r.as_slice())),
+                .then_some((cb_4.cb_add_l.as_slice(), cb_4.cb_add_r.as_slice())),
         },
     )?;
     cand.pre_conv_u_gain = [0.0, 0.0];
@@ -144,12 +165,12 @@ pub(super) fn maybe_refine_with_pre_conv_projection(
     cand.pre_conv_hp_gain = [0.0, 0.0];
     let (core_only_pad_l, core_only_pad_r) = build_pre_conv_bus(
         &cand,
-        &up_l,
-        &up_r,
+        &core_in_l,
+        &core_in_r,
         &cas_1x.feature_outputs,
         4,
-        rho_2x,
-        true,
+        rho_core,
+        os2x,
     );
     let rms_core_only = post_warmup_stereo_rms(
         &core_only_pad_l[os_lat..n_eff],
@@ -157,35 +178,39 @@ pub(super) fn maybe_refine_with_pre_conv_projection(
         w,
         n,
     );
+    let m_len = n.saturating_sub(w).max(1);
+    let tgt_var = 0.5
+        * (target_l[w..n].iter().map(|&v| v * v).sum::<f64>()
+            + target_r[w..n].iter().map(|&v| v * v).sum::<f64>())
+        / (m_len as f64);
     if rms_core_only < 0.15 * tgt_var.sqrt() {
         return Ok(cur_report);
     }
     cand.pre_conv_u_gain = lite_dir;
     cand.pre_conv_hp_gain = saved_pc_hp;
 
-    let cb_ultra = eval_crossbar_forward_os2x(&cand, &u_sense_l, &u_sense_r, 10, true);
     let cas_2x = run_causal_core_cascade_with_crossbar(
         runner,
         &cand,
-        &up_l,
-        &up_r,
+        &core_in_l,
+        &core_in_r,
         CascadeCrossbarSpec {
             active_quads: 10,
-            rho_core: rho_2x,
+            rho_core,
             write_checkpoints: false,
-            crossbar_add: cb_ultra
+            crossbar_add: cb_10
                 .active
-                .then_some((cb_ultra.cb_add_l.as_slice(), cb_ultra.cb_add_r.as_slice())),
+                .then_some((cb_10.cb_add_l.as_slice(), cb_10.cb_add_r.as_slice())),
         },
     )?;
     let (pre_raw_pad_l, pre_raw_pad_r) = build_pre_conv_bus(
         &cand,
-        &up_l,
-        &up_r,
+        &core_in_l,
+        &core_in_r,
         &cas_2x.feature_outputs,
         10,
-        rho_2x,
-        true,
+        rho_core,
+        os2x,
     );
     let (pre_raw_l, pre_raw_r) = (&pre_raw_pad_l[os_lat..n_eff], &pre_raw_pad_r[os_lat..n_eff]);
 
@@ -213,12 +238,12 @@ pub(super) fn maybe_refine_with_pre_conv_projection(
 
     let (pre_pad_l, pre_pad_r) = build_pre_conv_bus(
         &cand,
-        &up_l,
-        &up_r,
+        &core_in_l,
+        &core_in_r,
         &cas_2x.feature_outputs,
         10,
-        rho_2x,
-        true,
+        rho_core,
+        os2x,
     );
     let (pre_l, pre_r) = (
         pre_pad_l[os_lat..n_eff].to_vec(),
@@ -229,19 +254,38 @@ pub(super) fn maybe_refine_with_pre_conv_projection(
     }
 
     let fir_onset_n = cand.active_fir_taps.min(16);
-    let onset_fir_l = fit_early_fir_taps(&pre_l, &target_l[..n], fir_onset_n);
-    let onset_fir_r = fit_early_fir_taps(&pre_r, &target_r[..n], fir_onset_n);
-    let res_16_l = residual_after_fir(&pre_l, &target_l[..n], &onset_fir_l, fir_onset_n);
-    let res_16_r = residual_after_fir(&pre_r, &target_r[..n], &onset_fir_r, fir_onset_n);
+    let onset_fir_l =
+        fit_48k_fir_taps_at_rate(&pre_l, &target_l[..n], fir_onset_n, 0, cand.sample_rate_hz);
+    let onset_fir_r =
+        fit_48k_fir_taps_at_rate(&pre_r, &target_r[..n], fir_onset_n, 0, cand.sample_rate_hz);
+    let res_16_l = eval_48k_fir_at_rate(
+        &pre_l,
+        &target_l[..n],
+        &onset_fir_l,
+        fir_onset_n,
+        cand.sample_rate_hz,
+    );
+    let res_16_r = eval_48k_fir_at_rate(
+        &pre_r,
+        &target_r[..n],
+        &onset_fir_r,
+        fir_onset_n,
+        cand.sample_rate_hz,
+    );
 
     let active_k = cand.active_kautz_pairs.min(cand.kautz.len());
     let mut poles: Vec<(f64, f64)> = cand.kautz[..active_k]
         .iter()
         .filter(|kp| kp.r_low.is_finite() && kp.theta.is_finite() && kp.r_low > 0.0)
-        .map(|kp| (kp.r_low, kp.theta))
+        .map(|kp| kautz_48k_zoh_to_host(kp.r_low, kp.theta, cand.sample_rate_hz))
         .collect();
     append_log_octave_h2_candidates(&mut poles, cand.sample_rate_hz, NUM_KAUTZ_PAIRS_ULTRA);
-    let start16 = w.max(fir_onset_n).min(n / 4);
+    let start16 = w
+        .max(kautz_host_onset_delay(
+            fir_onset_n as u16,
+            cand.sample_rate_hz,
+        ))
+        .min(n / 4);
     let r_max_phys =
         estimate_physical_kautz_r_ceil(in_l, in_r, target_l, target_r, w, cand.sample_rate_hz);
     let (accepted_kautz, _, _) = fit_joint_kautz_bank(&KautzFitInputs {
@@ -280,14 +324,50 @@ pub(super) fn maybe_refine_with_pre_conv_projection(
         },
         w,
         super::Pass3VarProOptions {
-            skip_spectral_refine,
-            ..super::Pass3VarProOptions::default()
+            suppress_direct_s2_linear: false,
+            suppress_post_core_lane_mask: 0,
+            ..options
         },
     )?;
 
-    if cand_outcome.ultra_mse < cur_outcome.ultra_mse * 0.90
-        && cand_outcome.lite_mse <= cur_outcome.lite_mse * 1.10
-    {
+    let improved_uatt = match (&cur_outcome.tier_uatt[3], &cand_outcome.tier_uatt[3]) {
+        (Some(cur_u), Some(cand_u)) => {
+            let coherent = is_phase_coherent(options.phase_coherence)
+                && options.reg_coherent.iter().any(|&r| r);
+            let ultra_ok = (coherent
+                && cand_u.phase_lock_db < cur_u.phase_lock_db - 0.25
+                && cand_u.tone_ltas_db <= cur_u.tone_ltas_db + 0.05
+                && cand_u.dyn_env_db <= cur_u.dyn_env_db + 0.05)
+                || (cand_u.tone_ltas_db < cur_u.tone_ltas_db - 0.02
+                    && cand_u.dyn_env_db <= cur_u.dyn_env_db + 0.05
+                    && (!coherent || cand_u.phase_lock_db <= cur_u.phase_lock_db + 0.5))
+                || (cand_u.dyn_env_db < cur_u.dyn_env_db - 0.10
+                    && cand_u.tone_ltas_db <= cur_u.tone_ltas_db + 0.05
+                    && (!coherent || cand_u.phase_lock_db <= cur_u.phase_lock_db + 0.5));
+            let strong_ultra_gain = (coherent && cand_u.phase_lock_db <= cur_u.phase_lock_db - 2.0)
+                || cand_u.tone_ltas_db <= cur_u.tone_ltas_db - 2.0
+                || cand_u.dyn_env_db <= cur_u.dyn_env_db - 0.50;
+            let (lite_tone_tol, lite_phase_floor) = if strong_ultra_gain {
+                (1.5, -2.0)
+            } else {
+                (0.25, -30.0)
+            };
+            let lite_ok = match (&cur_outcome.tier_uatt[0], &cand_outcome.tier_uatt[0]) {
+                (Some(cur_l), Some(cand_l)) => {
+                    cand_l.dyn_env_db <= cur_l.dyn_env_db + 0.5
+                        && cand_l.tone_ltas_db <= cur_l.tone_ltas_db + lite_tone_tol
+                        && (!coherent
+                            || cand_l.phase_lock_db
+                                <= cur_l.phase_lock_db.max(lite_phase_floor) + 1.5)
+                }
+                _ => true,
+            };
+            ultra_ok && lite_ok
+        }
+        _ => false,
+    };
+
+    if improved_uatt {
         *model = cand;
         Ok(cand_report)
     } else {
@@ -429,5 +509,169 @@ mod tests {
             "expected >= 3 dB SonaVm Ultra MSE improvement, got {vm_gain_db:.2} dB (base={vm_base_ultra}, proj={vm_proj_ultra})"
         );
         let _vm_proj_lite = vm_post_warmup_mse(&projected, Tier::Lite, &in_l, &tgt_l, w);
+    }
+
+    #[test]
+    fn test_pass3_keep_clean_quad0_os2x_causal_delay_drive_no_blowup() {
+        let sr = 48_000.0_f64;
+        let n = 8192_usize;
+        let w = 256_usize;
+        let mut in_l = vec![0.0_f64; n];
+        for (t, dst) in in_l.iter_mut().enumerate() {
+            let x = t as f64 / sr;
+            let env = 0.08 + 0.92 * (0.5 - 0.5 * (TAU * 2.5 * x).cos());
+            let mut sum = 0.0_f64;
+            for k in 1..=24_usize {
+                let f = 60.0 * (1.28_f64).powi(k as i32);
+                if f < 21_500.0 {
+                    sum += ((TAU * f * x) + (k as f64) * 0.7).sin();
+                }
+            }
+            *dst = env * (sum / 6.0);
+        }
+        let in_r = in_l.clone();
+        // Causal ~2.23-sample delay around mild cubic saturation (0.65*u - 0.04*(0.65*u)^3).
+        let mut stage1 = vec![0.0_f64; n];
+        let mut lp1 = 0.0_f64;
+        for t in 1..n {
+            let d1 = 0.88 * in_l[t - 1] + 0.12 * in_l[t];
+            lp1 = 0.85 * d1 + 0.15 * lp1;
+            let u = 0.65 * lp1;
+            stage1[t] = u - 0.04 * u * u * u;
+        }
+        let mut tgt_l = vec![0.0_f64; n];
+        let mut lp2 = 0.0_f64;
+        for t in 1..n {
+            let d2 = 0.78 * stage1[t - 1] + 0.22 * stage1[t];
+            lp2 = 0.85 * d2 + 0.15 * lp2;
+            tgt_l[t] = lp2;
+        }
+        let tgt_r = tgt_l.clone();
+
+        let mut model = SonaModelF64::new(sr);
+        model.oversample_upper_tiers_2x = true;
+        model.active_fir_taps = 128;
+        model.active_kautz_pairs = 0;
+        model.core_quads[0].svf_g = [0.125; 4];
+        model.core_quads[0].svf_k = [0.707; 4];
+        model.core_quads[0].adaa_drive = [0.25, 0.5, 1.0, 2.0];
+        model.core_quads[0].tone_dir = [1.0; 4];
+        model.core_quads[0].lru_alpha_rel = [0.995; 4];
+        model.core_quads[0].in_mid_weight = [1.0; 4];
+        model.core_quads[0].in_side_weight = [1.0; 4];
+
+        let runner = TrainRunner::cpu();
+        let p1 = crate::run_pass1_probe_with_hint(
+            &in_l,
+            &in_r,
+            &tgt_l,
+            &tgt_r,
+            crate::Pass1ProbeConfig {
+                sample_rate_hz: sr,
+                max_fir_taps: 128,
+                max_kautz_pairs: 32,
+                hint: None,
+            },
+        )
+        .unwrap();
+        let mut p2_model = p1.model;
+        let mut p2_cfg = crate::Pass2OptConfig::desktop_full(sr, w);
+        p2_cfg.max_epochs = 4;
+        p2_cfg.adamw_steps = 12;
+        p2_cfg.top_k_seeds = 2;
+        let pairs_p2 = crate::solver::model::StereoTrainingPairs {
+            in_l: &in_l,
+            in_r: &in_r,
+            target_l: &tgt_l,
+            target_r: &tgt_r,
+        };
+        let p2_rep =
+            crate::run_pass2_optimize(&runner, &mut p2_model, &pairs_p2, p2_cfg, None).unwrap();
+        let p2_model_snap = p2_model.clone();
+        let _rep2 =
+            run_pass3_varpro_readout(&runner, &mut p2_model, &in_l, &in_r, &tgt_l, &tgt_r, w)
+                .unwrap();
+        let mut erb = crate::perceptual::uatt::UattCertTargetCache::new(
+            &in_l[w..n],
+            &tgt_l[w..n],
+            &tgt_r[w..n],
+            sr,
+            0.0,
+        )
+        .unwrap();
+        let mut tier_uatt = Vec::new();
+        for ti in 0..4 {
+            let v = crate::solver::pass2_opt::varpro_sync::materialize_tier_view(&p2_model, ti);
+            let b = crate::solver::pass2_opt::eval::eval_model_pass2_audio_with_checkpoints(
+                &runner,
+                &v,
+                &in_l,
+                &in_r,
+                crate::solver::pass2_opt::theta::TIER_QUADS[ti],
+                false,
+            )
+            .unwrap();
+            tier_uatt.push(
+                erb.eval_fast_cert_with_coherence(
+                    &b.pred_l[w..n],
+                    &b.pred_r[w..n],
+                    0.99,
+                    [true; 3],
+                )
+                .unwrap(),
+            );
+        }
+        let u0 = &tier_uatt[0];
+        let u1 = &tier_uatt[1];
+        let u3 = &tier_uatt[3];
+        let has_pre = p2_model
+            .w_ro
+            .iter()
+            .any(|r| r[0..6].iter().any(|&v| v.abs() > 1e-4));
+        let has_dir = p2_model
+            .w_ro
+            .iter()
+            .any(|r| r[6..12].iter().any(|&v| v.abs() > 1e-4));
+        let mut p5_model = p2_model.clone();
+        let p5_res = crate::run_pass5_emit_and_certify(
+            &mut p5_model,
+            &in_l,
+            &in_r,
+            &tgt_l,
+            &tgt_r,
+            w,
+            crate::Pass5EmitConfig::default(),
+        )
+        .unwrap();
+        assert!(
+            u0.tone_ltas_db < 0.15
+                && u0.dyn_env_db < 0.35
+                && u1.tone_ltas_db < 0.10
+                && u1.dyn_env_db < 0.35
+                && u3.phase_lock_db < -40.0
+                && p5_res.tier_reports[0].besr_db < -40.0
+                && p5_res.tier_reports[3].besr_db < -40.0,
+            "Pass1->2->3->5 failed! win_seed={} p2_ds={:?} p2_fir0={:?} p3_ds={:?} p3_fir0={:?} p3_pfx={:?} p2_besr={:.2} has_pre={has_pre} has_dir={has_dir} lite=({:.3},{:.3},{:.2}) full=({:.3},{:.3},{:.2}) ultra=({:.3},{:.3},{:.2}) p5_besr=[{:.2},{:.2},{:.2},{:.2}]",
+            p2_rep.winning_seed_index,
+            p2_model_snap.direct_s2_u_gain,
+            &p2_model_snap.fir_l[..4],
+            p2_model.direct_s2_u_gain,
+            &p2_model.fir_l[..4],
+            p2_model.prefix_override_needed,
+            p2_rep.best_besr_db,
+            u0.tone_ltas_db,
+            u0.dyn_env_db,
+            u0.phase_lock_db,
+            u1.tone_ltas_db,
+            u1.dyn_env_db,
+            u1.phase_lock_db,
+            u3.tone_ltas_db,
+            u3.dyn_env_db,
+            u3.phase_lock_db,
+            p5_res.tier_reports[0].besr_db,
+            p5_res.tier_reports[1].besr_db,
+            p5_res.tier_reports[2].besr_db,
+            p5_res.tier_reports[3].besr_db,
+        );
     }
 }

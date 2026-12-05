@@ -193,7 +193,7 @@ pub(super) fn clamp_model_stability_bounds(model: &mut SonaModelF64, crossbar_co
     model.op_p_beta_oc2 = sanitize_clamp(model.op_p_beta_oc2, -4.0, 4.0, 0.0);
     model.op_p_stereo_mix = sanitize_clamp(model.op_p_stereo_mix, -4.0, 4.0, 0.0);
     model.op_p_sub_band_mix = sanitize_clamp(model.op_p_sub_band_mix, -4.0, 4.0, 0.0);
-    let sr = sanitize_clamp(model.sample_rate_hz, 44_100.0, 96_000.0, 48_000.0);
+    let sr = sanitize_clamp(model.sample_rate_hz, 44_100.0, 192_000.0, 48_000.0);
     let phasor_lim = 0.49 * sr;
     for i in 0..4 {
         model.sense_svf_g[i] = sanitize_clamp(model.sense_svf_g[i], g_lo, 64.0, 0.25);
@@ -528,7 +528,7 @@ pub fn snap_non_readout_fp16(model: &mut SonaModelF64) {
     }
 
     let phasor_lim_f32 =
-        0.49 * (sanitize_clamp(model.sample_rate_hz, 44_100.0, 96_000.0, 48_000.0) as f32);
+        0.49 * (sanitize_clamp(model.sample_rate_hz, 44_100.0, 192_000.0, 48_000.0) as f32);
     for i in 0..4 {
         model.sense_svf_g[i] = snap_f32(model.sense_svf_g[i], MIN_TPT_G, 64.0, 0.25);
         model.sense_lru_rel[i] = snap_f32(model.sense_lru_rel[i], 0.0, r_hi, 0.995);

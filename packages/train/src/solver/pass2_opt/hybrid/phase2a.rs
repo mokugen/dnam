@@ -83,6 +83,7 @@ pub(super) fn run_phase2a(
                     suppress_direct_s2_linear: false,
                     suppress_post_core_lane_mask: u64::MAX,
                     skip_spectral_refine: ctx.fast_mode,
+                    ..Pass3VarProOptions::default()
                 },
             )
             .is_ok()
@@ -127,8 +128,8 @@ pub(super) fn run_phase2a(
     if cands.is_empty() {
         return Ok((base_model.clone(), 0, false));
     }
-    let has_pass1_modal_for_clean = !ctx.has_contrastive()
-        && (base_model.active_fir_taps > 0 || base_model.active_kautz_pairs > 0);
+    let has_pass1_modal_for_clean =
+        base_model.active_fir_taps > 0 || base_model.active_kautz_pairs > 0;
     if has_pass1_modal_for_clean {
         let ins_idx = usize::from(!cands.is_empty());
         cands.insert(
@@ -281,12 +282,16 @@ pub(super) fn run_phase2a(
 
     if allow_linear_only
         && lin_perceptual_ok
-        && let Some((lin_base, base_m, lin_dyn_db)) = pre_lin_check
+        && let Some((lin_base, base_m, lin_dyn_db)) = pre_lin_check.as_ref()
     {
         let cand_m = eval_full_capsule_metrics(ctx, &best_cand, use_joint, weights_final)?;
-        if base_m.2 <= -40.0 && lin_dyn_db <= PURE_LINEAR_MAX_DYN_ENV_DB {
-            if !cand_m.2.is_finite() || cand_m.2 > base_m.2 - 3.0 {
-                return Ok((*lin_base, 0, true));
+        let cand_dyn = eval_model_cert_dyn_env_db(ctx, &best_cand).unwrap_or(f64::INFINITY);
+        let dyn_safe = cand_dyn.is_finite()
+            && cand_dyn <= PURE_LINEAR_MAX_DYN_ENV_DB
+            && cand_dyn <= *lin_dyn_db + 0.15;
+        if base_m.2 <= -40.0 && *lin_dyn_db <= PURE_LINEAR_MAX_DYN_ENV_DB {
+            if !dyn_safe || !cand_m.2.is_finite() || cand_m.2 > base_m.2 - 3.0 {
+                return Ok((lin_base.as_ref().clone(), 0, true));
             }
         } else {
             let cand_beats_base_obj = cand_m.0.is_finite()
@@ -296,8 +301,10 @@ pub(super) fn run_phase2a(
                 } else {
                     cand_m.0 < base_m.0 * 0.85
                 };
-            if (!cand_m.2.is_finite() || cand_m.2 > base_m.2 - 1.5) && !cand_beats_base_obj {
-                return Ok((*lin_base, 0, true));
+            if !dyn_safe
+                || ((!cand_m.2.is_finite() || cand_m.2 > base_m.2 - 1.5) && !cand_beats_base_obj)
+            {
+                return Ok((lin_base.as_ref().clone(), 0, true));
             }
         }
     }
@@ -305,34 +312,42 @@ pub(super) fn run_phase2a(
     let has_pass1_modal =
         allow_linear_only && (base_model.active_fir_taps > 0 || base_model.active_kautz_pairs > 0);
     if has_pass1_modal && best_seed != usize::MAX {
-        let pass1_seeded = Box::new(seed_pass1_inert_defaults(
-            base_model,
-            None,
-            best_seed,
-            (
-                ctx.config.num_prescreen_seeds,
-                ctx.config.prescreen_seed_offset,
-                ctx.config.sample_rate_hz,
-            ),
-        ));
+        let pass1_seeded = if let Some((lin_base, _, _)) = pre_lin_check {
+            lin_base
+        } else {
+            Box::new(seed_pass1_inert_defaults(
+                base_model,
+                None,
+                best_seed,
+                (
+                    ctx.config.num_prescreen_seeds,
+                    ctx.config.prescreen_seed_offset,
+                    ctx.config.sample_rate_hz,
+                ),
+            ))
+        };
         let p1_m = eval_full_capsule_metrics(ctx, &pass1_seeded, use_joint, weights_final)?;
         let cand_m = eval_full_capsule_metrics(ctx, &best_cand, use_joint, weights_final)?;
-        if !is_pass2_metrics_acceptable(p1_m, cand_m, use_joint, false) {
-            let p1_dyn = eval_model_cert_dyn_env_db(ctx, &pass1_seeded)?;
-            let cand_dyn = eval_model_cert_dyn_env_db(ctx, &best_cand)?;
-            let besr_safe = cand_m.2.is_finite()
-                && (!p1_m.2.is_finite()
-                    || cand_m.2 <= p1_m.2 + MAX_ULTRA_BESR_REGRESSION_DB
-                    || cand_m.2 <= PURE_LINEAR_MAX_BESR_DB);
-            let cand_improves_dyn =
-                besr_safe && cand_dyn.is_finite() && p1_dyn.is_finite() && cand_dyn < p1_dyn - 0.05;
-            if !cand_improves_dyn {
-                best_cand = pass1_seeded;
-            }
+        let p1_dyn = eval_model_cert_dyn_env_db(ctx, &pass1_seeded)?;
+        let cand_dyn = eval_model_cert_dyn_env_db(ctx, &best_cand)?;
+        let acceptable = is_pass2_metrics_acceptable(p1_m, cand_m, use_joint, false);
+        let besr_safe = cand_m.2.is_finite()
+            && (!p1_m.2.is_finite()
+                || cand_m.2 <= p1_m.2 + MAX_ULTRA_BESR_REGRESSION_DB
+                || cand_m.2 <= PURE_LINEAR_MAX_BESR_DB);
+        let cand_improves_dyn =
+            besr_safe && cand_dyn.is_finite() && p1_dyn.is_finite() && cand_dyn < p1_dyn - 0.05;
+        let dyn_regressed_sharply = cand_dyn.is_finite()
+            && p1_dyn.is_finite()
+            && cand_dyn > p1_dyn + 0.35
+            && (!p1_m.2.is_finite() || cand_m.2 >= p1_m.2 - 1.5);
+        if (!acceptable && !cand_improves_dyn) || dyn_regressed_sharply {
+            best_cand = pass1_seeded;
         }
     }
+    let linear_only = allow_linear_only && is_pure_linear_pass1_model(&best_cand);
 
-    Ok((*best_cand, best_seed, false))
+    Ok((*best_cand, best_seed, linear_only))
 }
 
 #[cfg(test)]

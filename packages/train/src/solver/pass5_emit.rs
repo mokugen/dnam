@@ -125,6 +125,8 @@ pub fn run_pass5_emit_and_certify_with_digest(
         gap_masks: &gap_masks,
         config,
         cert_cache: RefCell::new(StereoCertTargetCache::new(
+            &in_l[..n],
+            &in_r[..n],
             &target_l[..n],
             &target_r[..n],
             None,

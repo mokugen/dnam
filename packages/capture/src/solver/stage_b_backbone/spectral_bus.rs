@@ -23,12 +23,6 @@ use dnam_train::{SonaModelF64, StereoTrainingPairs, TrainRunner};
 const DEDICATED_ADAA_DRIVE: f64 = 1.0 / 32.0;
 const DEDICATED_PRE_DIR_WEIGHT: f64 = -24.0;
 const DEDICATED_PRE_BAND_WEIGHT: f64 = 48.0;
-const HYBRID_OS2X_MIN_PHASE_IMPROVE_DB: f64 = 1.0;
-const HYBRID_OS2X_MIN_LTAS_IMPROVE_DB: f64 = 0.03;
-const HYBRID_OS2X_MIN_DYN_IMPROVE_DB: f64 = 0.05;
-const HYBRID_OS2X_MAX_PHASE_REGRESS_DB: f64 = 0.5;
-const HYBRID_OS2X_MAX_LTAS_REGRESS_DB: f64 = 0.03;
-const HYBRID_OS2X_MAX_DYN_REGRESS_DB: f64 = 0.05;
 const PURE_PARSIMONY_PHASE_MARGIN_DB: f64 = 3.5;
 const PURE_PARSIMONY_LTAS_MARGIN_DB: f64 = 0.08;
 const PURE_PARSIMONY_DYN_MARGIN_DB: f64 = 0.08;
@@ -43,12 +37,6 @@ const _: () = assert!(
         && DEDICATED_PRE_DIR_WEIGHT >= -64.0
         && DEDICATED_PRE_BAND_WEIGHT == -2.0 * DEDICATED_PRE_DIR_WEIGHT
         && DEDICATED_PRE_BAND_WEIGHT <= 64.0
-        && HYBRID_OS2X_MIN_PHASE_IMPROVE_DB > 0.0
-        && HYBRID_OS2X_MIN_LTAS_IMPROVE_DB > 0.0
-        && HYBRID_OS2X_MIN_DYN_IMPROVE_DB > 0.0
-        && HYBRID_OS2X_MAX_PHASE_REGRESS_DB > 0.0
-        && HYBRID_OS2X_MAX_LTAS_REGRESS_DB > 0.0
-        && HYBRID_OS2X_MAX_DYN_REGRESS_DB > 0.0
         && PURE_PARSIMONY_PHASE_MARGIN_DB > 0.0
         && PURE_PARSIMONY_LTAS_MARGIN_DB > 0.0
         && PURE_PARSIMONY_DYN_MARGIN_DB > 0.0
@@ -78,35 +66,6 @@ fn tier_within_margin(
     cand.phase_lock_db <= ref_m.phase_lock_db + phase_tol
         && cand.tone_ltas_db <= ref_m.tone_ltas_db + ltas_tol
         && cand.dyn_env_db <= ref_m.dyn_env_db + dyn_tol
-}
-
-#[inline]
-fn should_adopt_os2x(cand_2x: &[UattFastCertMetrics; 2], cur: &[UattFastCertMetrics; 2]) -> bool {
-    if !uatt_pair_finite(cand_2x) {
-        return false;
-    }
-    if !uatt_pair_finite(cur) {
-        return true;
-    }
-    let lite_safe = tier_within_margin(
-        &cand_2x[0],
-        &cur[0],
-        HYBRID_OS2X_MAX_PHASE_REGRESS_DB,
-        HYBRID_OS2X_MAX_LTAS_REGRESS_DB,
-        HYBRID_OS2X_MAX_DYN_REGRESS_DB,
-    );
-    let ultra_safe = tier_within_margin(
-        &cand_2x[1],
-        &cur[1],
-        HYBRID_OS2X_MAX_PHASE_REGRESS_DB,
-        HYBRID_OS2X_MAX_LTAS_REGRESS_DB,
-        HYBRID_OS2X_MAX_DYN_REGRESS_DB,
-    );
-    let ultra_improves = cand_2x[1].phase_lock_db
-        < cur[1].phase_lock_db - HYBRID_OS2X_MIN_PHASE_IMPROVE_DB
-        || cand_2x[1].tone_ltas_db < cur[1].tone_ltas_db - HYBRID_OS2X_MIN_LTAS_IMPROVE_DB
-        || cand_2x[1].dyn_env_db < cur[1].dyn_env_db - HYBRID_OS2X_MIN_DYN_IMPROVE_DB;
-    lite_safe && ultra_safe && ultra_improves
 }
 
 #[inline]
@@ -156,7 +115,7 @@ fn should_commit_spectral_bus(
 /// routed strictly into `pre_conv` (`w_ro[l][0..2]`) using a two-stage parsimonious solver over
 /// `UattCertTargetCache` (`phase_lock_db`, `tone_ltas_db`, `dyn_env_db` across `Lite` and `Ultra`,
 /// zero floor-based early exit per `r[qual.tiers.floors-not-stopping-criteria]`).
-pub(super) fn try_apply_spectral_control_bus_pass3_with_options(
+pub(crate) fn try_apply_spectral_control_bus_pass3_with_options(
     runner: &TrainRunner,
     model: &mut SonaModelF64,
     pairs: &StereoTrainingPairs<'_>,
@@ -167,6 +126,7 @@ pub(super) fn try_apply_spectral_control_bus_pass3_with_options(
     let mut cache = new_spectral_bus_uatt_cache(pairs, warmup, model.sample_rate_hz)?;
     let base_uatt = eval_vm_lite_ultra_uatt(model, pairs, warmup, &mut cache)?;
 
+    let use_os2x = model.sample_rate_hz <= 192_000.0;
     let (cand1, u1) = solve_spectral_bus_candidate(
         runner,
         model,
@@ -175,13 +135,13 @@ pub(super) fn try_apply_spectral_control_bus_pass3_with_options(
             warmup,
             pivot_hz,
             clear_non_bus_core: true,
-            os2x: false,
+            os2x: use_os2x,
             skip_spectral_refine,
         },
         &mut cache,
     )?;
 
-    let (cand2_1x, u2_1x) = solve_spectral_bus_candidate(
+    let (best_hybrid, best_hybrid_uatt) = solve_spectral_bus_candidate(
         runner,
         model,
         SpectralBusCandSpec {
@@ -189,31 +149,11 @@ pub(super) fn try_apply_spectral_control_bus_pass3_with_options(
             warmup,
             pivot_hz,
             clear_non_bus_core: false,
-            os2x: false,
+            os2x: use_os2x,
             skip_spectral_refine,
         },
         &mut cache,
     )?;
-    let (mut best_hybrid, mut best_hybrid_uatt) = (cand2_1x, u2_1x);
-    if !skip_spectral_refine && model.oversample_upper_tiers_2x {
-        let (cand2_2x, u2_2x) = solve_spectral_bus_candidate(
-            runner,
-            model,
-            SpectralBusCandSpec {
-                pairs,
-                warmup,
-                pivot_hz,
-                clear_non_bus_core: false,
-                os2x: true,
-                skip_spectral_refine,
-            },
-            &mut cache,
-        )?;
-        if should_adopt_os2x(&u2_2x, &best_hybrid_uatt) {
-            best_hybrid = cand2_2x;
-            best_hybrid_uatt = u2_2x;
-        }
-    }
 
     let (chosen, chosen_uatt) = if should_prefer_pure(&u1, &best_hybrid_uatt) {
         (cand1, u1)

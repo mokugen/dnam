@@ -2,12 +2,14 @@
 //! Coherence-gated `8-Domain UATT` fast certification and patch-retention helpers for
 //! [`super::run_live_null_test_and_autopatch`] (`stimulus::null_test::uatt_eval`).
 
-use dnam_train::perceptual::{UattCertTargetCache, UattFastCertMetrics};
+use dnam_train::perceptual::{
+    PHASE_COHERENCE_COHERENT_MIN, UattCertTargetCache, UattFastCertMetrics, is_phase_coherent_f32,
+};
 
 use crate::proj::schema::DnamProjManifest;
 
 /// Canonical `UATT` repeatability coherence threshold (`phase_coherence <= 0.15` -> incoherent).
-pub(super) const PHASE_COHERENCE_INCOHERENT_MAX: f32 = 0.15;
+pub(super) const PHASE_COHERENCE_INCOHERENT_MAX: f32 = PHASE_COHERENCE_COHERENT_MIN as f32;
 /// Canonical `Stage D` / `UATT` phase-lock sentinel for incoherent targets in dB.
 pub(super) const INCOHERENT_PHASE_LOCK_SENTINEL_DB: f32 = -120.0;
 /// Fallback `Stage D` coreset `phase_lock_db` boundary identifying incoherent stems when
@@ -81,11 +83,11 @@ pub(super) fn resolve_phase_coherence(
     }
 }
 
-/// Returns `true` when `phase_coherence` falls at or below the canonical `0.15` threshold.
+/// Returns `true` when `phase_coherence` is non-finite or at/below the canonical `0.15` threshold.
 #[inline]
 #[must_use]
 pub(super) fn is_phase_incoherent(phase_coherence: f32) -> bool {
-    phase_coherence.is_finite() && phase_coherence <= PHASE_COHERENCE_INCOHERENT_MAX
+    !is_phase_coherent_f32(phase_coherence)
 }
 
 /// Constructs [`UattCertTargetCache`] once up front over `[warmup..n_frames]`, passing the
@@ -341,5 +343,10 @@ mod tests {
             None,
             None
         ));
+
+        assert!(is_phase_incoherent(f32::NAN));
+        assert!(is_phase_incoherent(f32::INFINITY));
+        assert!(is_phase_incoherent(PHASE_COHERENCE_INCOHERENT_MAX));
+        assert!(!is_phase_incoherent(PHASE_COHERENCE_INCOHERENT_MAX + 0.01));
     }
 }

@@ -147,13 +147,26 @@ pub(super) fn estimate_signed_ssb_shift_hz(
     let mut hilb_x = HilbertH1StereoKernel::new();
     let mut hilb_y = HilbertH1StereoKernel::new();
 
-    let (mut prev_re, mut prev_im, mut prev_mag) = (1.0_f64, 0.0_f64, 0.0_f64);
-    let (mut acc_re, mut acc_im, mut weight_sum) = (0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut prev_ur, mut prev_ui, mut has_prev) = (1.0_f64, 0.0_f64, false);
+    let (mut acc_re, mut acc_im, mut weight_sum, mut unwrapped_rad) =
+        (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut dot_xy, mut ex, mut ey) = (0.0_f64, 0.0_f64, 0.0_f64);
     let warmup = 32_usize.min(n / 4);
 
     for t in 0..n {
-        let (cxl, cxr) = dc_x.step_stereo(input_l[t] as f32, input_r[t] as f32);
-        let (cyl, cyr) = dc_y.step_stereo(target_l[t] as f32, target_r[t] as f32);
+        let xl = input_l[t];
+        let xr = input_r[t];
+        let yl = target_l[t];
+        let yr = target_r[t];
+        if t > warmup {
+            let xm = 0.5 * (xl + xr);
+            let ym = 0.5 * (yl + yr);
+            dot_xy += xm * ym;
+            ex += xm * xm;
+            ey += ym * ym;
+        }
+        let (cxl, cxr) = dc_x.step_stereo(xl as f32, xr as f32);
+        let (cyl, cyr) = dc_y.step_stereo(yl as f32, yr as f32);
         let ((ixl, qxl), (ixr, qxr)) = hilb_x.step_stereo(cxl, cxr);
         let ((iyl, qyl), (iyr, qyr)) = hilb_y.step_stereo(cyl, cyr);
 
@@ -166,25 +179,35 @@ pub(super) fn estimate_signed_ssb_shift_hz(
         let cr = zy_r * zx_r + zy_i * zx_i;
         let ci = zy_i * zx_r - zy_r * zx_i;
         let mag = cr.hypot(ci);
-        if t > warmup && mag > 1.0e-12 && prev_mag > 1.0e-12 {
-            // c[t] * conj(c[t-1]) accumulates phase increment exp(j * delta_omega).
-            acc_re += cr * prev_re + ci * prev_im;
-            acc_im += ci * prev_re - cr * prev_im;
-            weight_sum += mag * prev_mag;
+        if t > warmup && mag > 1.0e-12 {
+            let ur = cr / mag;
+            let ui = ci / mag;
+            if has_prev {
+                // Unit phasor delta avoids |z|^4 centroid weighting bias on broadband multisines.
+                let dre = ur * prev_ur + ui * prev_ui;
+                let dim = ui * prev_ur - ur * prev_ui;
+                unwrapped_rad += dim.atan2(dre);
+                acc_re += mag * dre;
+                acc_im += mag * dim;
+                weight_sum += mag;
+            }
+            prev_ur = ur;
+            prev_ui = ui;
+            has_prev = true;
+        } else {
+            has_prev = false;
         }
-        prev_re = cr;
-        prev_im = ci;
-        prev_mag = mag;
     }
 
-    if weight_sum <= 1.0e-12 {
+    let corr = dot_xy.abs() / (ex * ey).sqrt().max(1.0e-18);
+    if weight_sum <= 1.0e-12 || corr > 0.70 || unwrapped_rad.abs() < TAU {
         return None;
     }
     let coh = acc_re.hypot(acc_im) / weight_sum;
     let delta_hz = acc_im.atan2(acc_re) * sample_rate_hz / TAU;
     let max_hz = 0.49 * sample_rate_hz;
     // Hilbert H1 has +-90 deg quadrature only across audio passband; ignore near-zero static shifts.
-    if coh > 0.55 && delta_hz.abs() >= 1.5 && delta_hz.abs() <= max_hz {
+    if coh > 0.75 && delta_hz.abs() >= 1.5 && delta_hz.abs() <= max_hz {
         Some(delta_hz.clamp(-max_hz, max_hz))
     } else {
         None
@@ -206,7 +229,7 @@ pub(super) struct TelemetrySeedSlices<'a> {
 /// aligned dry/wet telemetry without inventing spurious quantization on clean signals.
 pub(super) fn seed_telemetry_and_front_end(
     model: &mut SonaModelF64,
-    op_p: &OpPProbeSummary,
+    _op_p: &OpPProbeSummary,
     slices: &TelemetrySeedSlices<'_>,
     hint: Option<&Pass1PhysicsHint>,
 ) {
@@ -225,9 +248,8 @@ pub(super) fn seed_telemetry_and_front_end(
         .min(target_l.len())
         .min(target_r.len());
     let sr = model.sample_rate_hz.max(8_000.0);
-    let max_phasor_hz = 0.49 * sr;
 
-    // 1. Signed phasor frequency from SSB demodulation, falling back to Op-P dominant frequency.
+    // 1. Signed phasor frequency strictly from verified dry->wet SSB demodulation (never raw dry pitch).
     if let Some(ssb_hz) = estimate_signed_ssb_shift_hz(
         &input_l[..n],
         &input_r[..n],
@@ -236,8 +258,22 @@ pub(super) fn seed_telemetry_and_front_end(
         sr,
     ) {
         model.phasor_freq_hz[0] = ssb_hz;
-    } else if op_p.dominant_freq_hz > 20.0 {
-        model.phasor_freq_hz[0] = op_p.dominant_freq_hz.clamp(-max_phasor_hz, max_phasor_hz);
+    } else {
+        let res_e: f64 = res_l[start..n].iter().map(|v| v * v).sum::<f64>()
+            + res_r[start..n].iter().map(|v| v * v).sum::<f64>();
+        let tgt_e: f64 = target_l[start..n].iter().map(|v| v * v).sum::<f64>()
+            + target_r[start..n].iter().map(|v| v * v).sum::<f64>();
+        if res_e > 0.04 * tgt_e
+            && let Some(ssb_hz) = estimate_signed_ssb_shift_hz(
+                &input_l[..n],
+                &input_r[..n],
+                &res_l[..n],
+                &res_r[..n],
+                sr,
+            )
+        {
+            model.phasor_freq_hz[0] = ssb_hz;
+        }
     }
 
     // 2. Even-order polarity -> discrete CoreQuad rect_sign seeding.
@@ -442,6 +478,7 @@ mod tests {
         assert_eq!(mdl_clean.op_n_pre_gamma_bc, 0.0);
         assert_eq!(mdl_clean.op_n_pre_zoh_hold_depth, 0.0);
         assert_eq!(mdl_clean.op_n_pre_beta_q, 0.0);
+        assert_eq!(mdl_clean.phasor_freq_hz, [0.0; 4]);
 
         // Even-order negative polarity detection sets rect_sign[0] = -1.0.
         let mut even_res = vec![0.0_f64; n];

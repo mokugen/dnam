@@ -292,9 +292,6 @@ fn sync_fp16_fallback_band(
 }
 
 pub(super) fn zero_tier_delta_weights(model: &mut SonaModelF64, tier_idx: usize) {
-    if tier_idx == 1 && model.oversample_upper_tiers_2x {
-        model.oversample_upper_tiers_2x = false;
-    }
     model.prefix_override_needed[tier_idx] = model.prefix_override_needed[tier_idx - 1];
     let (lane_range, fir_range, kautz_range, tile_range) = match tier_idx {
         1 => (16..24, 32..48, 8..12, 5..13),

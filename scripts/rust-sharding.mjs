@@ -48,6 +48,10 @@ const HEAVY_CAPTURE_KEYS = [
 
 const GPU_JOB_KEYS = [
   "lib:solver_other",
+  "lib:solver_stage_b_core",
+  "lib:solver_stage_b_spectral_bus",
+  "two_path_capture_vault",
+  "step2_3_regressions",
   "oracles::",
   "self_tests::test_m25_00_backend_preference",
   "qualify",
@@ -82,7 +86,7 @@ function shardJob(bin, label, filter, ...skips) {
     cmd.push("--skip", skip);
   }
   cmd.push("--test-threads=1");
-  return { label, cmd, usesGpu: false };
+  return { label, cmd, usesGpu: isGpuJob(label) };
 }
 
 /**
@@ -205,16 +209,13 @@ export function buildShardedCaptureJobs(bins, pkg, repoRoot, extraEnv = {}) {
         ),
         shardJob(bin, "lib:stimulus_physics_probe", "stimulus::physics_probe::"),
         shardJob(bin, "lib:stimulus_pipeline", "stimulus::pipeline::"),
-        {
-          ...shardJob(
-            bin,
-            "lib:solver_other",
-            "solver::",
-            "solver::stage_b_backbone::",
-            "solver::stage_c_knobs::",
-          ),
-          usesGpu: true,
-        },
+        shardJob(
+          bin,
+          "lib:solver_other",
+          "solver::",
+          "solver::stage_b_backbone::",
+          "solver::stage_c_knobs::",
+        ),
         shardJob(bin, "lib:solver_stage_c", "solver::stage_c_knobs::"),
         shardJob(bin, "lib:stimulus_batch", "stimulus::batch::"),
         shardJob(bin, "lib:non_stimulus", null, "solver::", "stimulus::"),

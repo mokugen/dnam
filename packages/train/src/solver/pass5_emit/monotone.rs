@@ -114,6 +114,55 @@ fn try_stage_a_blend(
             }
         }
         if !solved
+            && t < 3
+            && !ultra_beats_prev
+            && state.cert.tier_reports[3].besr_db >= state.cert.tier_reports[t - 1].besr_db - 0.5
+        {
+            // When `t - 1` outperforms or matches all upper tiers `t..=3` (e.g. an over-fitted
+            // `Pro`/`Ultra` sits slightly worse than `Full`), promote `t - 1` across `t..=3`
+            // together rather than collapsing lower tiers via bottom-up damping.
+            let mut cand_model = model.clone();
+            let mut promo = lo_src.clone();
+            for k in t..=3 {
+                if k == 1 {
+                    snap_override_fp16_slice(&mut promo, 16..32, 0..8, 4..8);
+                    if let Some(ref mut prev_mut) = cand_model.tier_overrides[0] {
+                        snap_override_fp16_slice(prev_mut, 16..32, 0..8, 4..8);
+                    }
+                } else if k == 2 {
+                    snap_override_fp16_slice(&mut promo, 16..48, 0..12, 4..12);
+                    if let Some(ref mut prev_mut) = cand_model.tier_overrides[1] {
+                        snap_override_fp16_slice(prev_mut, 16..48, 0..12, 4..12);
+                    }
+                } else {
+                    snap_override_fp16_slice(&mut promo, 32..96, 0..24, 8..24);
+                    if let Some(ref mut prev_mut) = cand_model.tier_overrides[2] {
+                        snap_override_fp16_slice(prev_mut, 32..96, 0..24, 8..24);
+                    }
+                }
+                cand_model.tier_overrides[k] = Some(Box::new(promo.clone()));
+                cand_model.tier_gain_trim[k] = cand_model.tier_gain_trim[t - 1];
+            }
+            let mask = ((1_u8 << 4) - 1) ^ ((1_u8 << (t - 1)) - 1);
+            if let Ok(res) = re_eval_dirty(&mut cand_model, eval, state, mask) {
+                let c = &res.cert;
+                let upper_mono = (t..=3).all(|k| c.pair_monotone[k]);
+                let lower_intact =
+                    (1..t).all(|k| !state.cert.pair_monotone[k] || c.pair_monotone[k]);
+                if upper_mono
+                    && lower_intact
+                    && floors_intact(&state.cert, c, (t - 1)..=3)
+                    && c.tier_reports[3].besr_db <= base.besr[3] + 0.5
+                    && tier_lufs_and_trim_ok(&cand_model, base.trims, c, config, (t - 1)..=3, true)
+                    && commit_dirty_eval(state, res).is_ok()
+                {
+                    *model = cand_model;
+                    any_changed = true;
+                    solved = true;
+                }
+            }
+        }
+        if !solved
             && let (Some(pm), Some(pres)) = (best_partial_model, best_partial)
             && commit_dirty_eval(state, pres).is_ok()
         {
@@ -198,11 +247,15 @@ pub(super) fn enforce_monotone_tiers_non_destructive(
     let orig_trims = model.tier_gain_trim;
     if let Some((b0, bdl0, c0)) = try_stage_0_fp32_w_ro_only(model, eval, &orig_trims, &state.cert)
     {
-        return Ok(MonotoneState {
-            final_bin: b0,
-            final_bundle: bdl0,
-            cert: c0,
-        });
+        return uatt_check::repair_uatt_pair_violations(
+            model,
+            eval,
+            MonotoneState {
+                final_bin: b0,
+                final_bundle: bdl0,
+                cert: c0,
+            },
+        );
     }
 
     let _ = eval.config;
@@ -231,19 +284,19 @@ pub(super) fn enforce_monotone_tiers_non_destructive(
 
     for _round in 0..3 {
         if state.cert.pair_monotone[1..].iter().all(|&m| m) {
-            return Ok(state);
+            return uatt_check::repair_uatt_pair_violations(model, eval, state);
         }
 
         let mut round_changed = try_stage_a_blend(model, eval, &base, &mut state);
 
         if state.cert.pair_monotone[1..].iter().all(|&m| m) {
-            return Ok(state);
+            return uatt_check::repair_uatt_pair_violations(model, eval, state);
         }
 
         round_changed |= try_stage_b_bottom_up(model, eval, &base, &mut state);
 
         if state.cert.pair_monotone[1..].iter().all(|&m| m) {
-            return Ok(state);
+            return uatt_check::repair_uatt_pair_violations(model, eval, state);
         }
 
         round_changed |=

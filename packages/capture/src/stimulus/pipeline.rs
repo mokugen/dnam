@@ -427,4 +427,256 @@ mod tests {
         assert!(rep.null_test.is_none());
         assert!(!rep.runtime_dnam_bytes.is_empty());
     }
+
+    #[test]
+    fn test_train_adaptive_target_parametric_drive_alignment_and_spectral_bus() {
+        use crate::proj::bundle::DnamProjView;
+        use crate::proj::capsules::{verify_proj_inpc_capsule, verify_proj_stmc_capsule};
+        use crate::solver::stage_b_backbone::spectral_bus::detect_offcenter_spectral_pivot_hz;
+        use dnam_engine::container::extract_dnam_bin;
+        use dnam_engine::provenance::DefaultCryptoProvider;
+        use dnam_engine::schema::ControlSchemaDef;
+
+        struct SynthDriveTarget;
+        impl DistillationTarget for SynthDriveTarget {
+            fn reset_state(&mut self) {}
+            fn render_stem(&mut self, s: &StemStimulus) -> Result<StemResponse, DnamError> {
+                let mut os = crate::test_utils::TestOversampler4x::default();
+                let mut lp = 0.0_f64;
+                let mut out = Vec::with_capacity(s.in_1.len());
+                for (i, &x) in s.in_1.iter().enumerate() {
+                    let u0 = s
+                        .control_trajectories
+                        .as_ref()
+                        .and_then(|t| t.first())
+                        .and_then(|v| v.get(i).copied())
+                        .unwrap_or_else(|| s.control_values.first().copied().unwrap_or(0.0));
+                    let sw = s
+                        .control_trajectories
+                        .as_ref()
+                        .and_then(|t| t.get(1))
+                        .and_then(|v| v.get(i).copied())
+                        .unwrap_or_else(|| s.control_values.get(1).copied().unwrap_or(0.0));
+                    let gain = 0.65 + 0.25 * f64::from(u0.clamp(-1.0, 1.0));
+                    let [nl, _] = os.process_frame_4x(f64::from(x), 0.0, |_sub, u, _| {
+                        let g = gain * u;
+                        [g - 0.04 * g * g * g, 0.0]
+                    });
+                    let pole = if sw.round() as u8 == 1 { 0.45 } else { 0.0 };
+                    lp = (1.0 - pole) * nl + pole * lp;
+                    out.push(lp as f32);
+                }
+                Ok(StemResponse {
+                    stem_id: s.stem_id.clone(),
+                    sample_rate_hz: s.sample_rate_hz,
+                    out_1: out,
+                    out_2: None,
+                    out_3: None,
+                    out_4: None,
+                    internal_nodes: BTreeMap::new(),
+                })
+            }
+            fn render_frame(
+                &mut self,
+                f: &crate::targets::StimulusFrame,
+            ) -> Result<StemResponse, DnamError> {
+                self.render_stem(&StemStimulus {
+                    stem_id: format!("frame_{}", f.frame_index),
+                    sample_rate_hz: f.sample_rate_hz,
+                    in_1: f.in_1.clone(),
+                    in_2: None,
+                    in_3: None,
+                    in_4: None,
+                    control_values: f.control_values.clone(),
+                    control_trajectories: None,
+                    freeze_transition_window: None,
+                })
+            }
+        }
+
+        let mut manifest = DnamProjManifest::default_reference();
+        manifest.base.io_config.inputs = 1;
+        manifest.base.io_config.output_mode = "mono".to_string();
+        let ctrl_def: ControlSchemaDef = serde_json::from_value(serde_json::json!({
+            "id": "level_tilt",
+            "name": "Level Tilt",
+            "type": "range",
+            "lobatto_degree": 3,
+            "declared_range": [-1.0, 1.0],
+            "safe_clamped_range": [-1.0, 1.0],
+            "default": 0.0
+        }))
+        .unwrap();
+        let sw_def: ControlSchemaDef = serde_json::from_value(serde_json::json!({
+            "id": "voicing",
+            "name": "Voicing",
+            "type": "switch",
+            "declared_options": ["Flat", "Warm"],
+            "active_options": ["Flat", "Warm"],
+            "default": "Flat"
+        }))
+        .unwrap();
+        manifest.base.controls_schema = vec![ctrl_def, sw_def];
+
+        let mut target = SynthDriveTarget;
+        let opts = AdaptiveTrainingOptions {
+            max_frames_per_stem: 6,
+            coreset_frames_48k: crate::CORESET_FP32_MIN_FRAMES_PER_STEM,
+            run_live_null_test: false,
+            quality_mode: SolverQualityMode::ThresholdStop {
+                target_slack_milli_db: 0,
+                max_polish_iters: 1,
+            },
+            backend_preference: ComputeBackendPreference::Cpu,
+            ..Default::default()
+        };
+        let rep = train_adaptive_target(manifest, &mut target, &opts).unwrap();
+        let crypto = DefaultCryptoProvider::default();
+        let view = DnamProjView::from_bytes(&rep.proj_bytes, &crypto).unwrap();
+        let star = view
+            .manifest
+            .stems_registry
+            .iter()
+            .find(|s| s.enabled && s.is_star_center)
+            .unwrap();
+        let stmc_bytes = view
+            .chunk_slice(ProjChunkKind::Stmc, star.chunk_id)
+            .unwrap();
+        let cap = verify_proj_stmc_capsule(stmc_bytes).unwrap();
+        let lag = f64::from(cap.fractional_lag_samples_f32);
+        let ppm = star
+            .user_metadata
+            .get("clock_drift_ppm")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        let (wet_star, _) = crate::proj::capsules::decode_proj_stmc_f32(&cap);
+        let wet_lr: Vec<[f32; 2]> = wet_star.iter().map(|&v| [v, v]).collect();
+        let mut stmc_map = BTreeMap::new();
+        for stem in &view.manifest.stems_registry {
+            if let Some(b) = view.chunk_slice(ProjChunkKind::Stmc, stem.chunk_id) {
+                stmc_map.insert(stem.chunk_id, b.to_vec());
+            }
+        }
+        let pivot =
+            detect_offcenter_spectral_pivot_hz(&view.manifest, &stmc_map, &wet_lr, wet_lr.len());
+        let dbin = extract_dnam_bin(&rep.runtime_dnam_bytes).unwrap();
+        let dec = dnam_train::decode_dnam_bin_to_model(dbin).unwrap();
+        let inpc_id = view
+            .directory
+            .iter()
+            .find(|e| e.kind() == Ok(ProjChunkKind::Inpc))
+            .map(|e| e.chunk_id)
+            .unwrap_or(0);
+        let inpc = view.chunk_slice(ProjChunkKind::Inpc, inpc_id).unwrap();
+        let inpc_cap = verify_proj_inpc_capsule(inpc).unwrap();
+        let (inpc_l, _) = crate::proj::capsules::decode_proj_inpc_f32(&inpc_cap);
+        let n_eval = inpc_l.len().min(wet_star.len());
+        let dry_f64: Vec<f64> = inpc_l[..n_eval].iter().copied().map(f64::from).collect();
+        let wet_f64: Vec<f64> = wet_star[..n_eval].iter().copied().map(f64::from).collect();
+        let mut vm = dnam_vm::SonaVm::<dnam_vm::math::DefaultMathBackend>::open_dnam_bin_owned(
+            dbin,
+            dnam_vm::Tier::Ultra,
+            48_000.0,
+        )
+        .unwrap();
+        let vm_lat = vm.get_latency_samples();
+        let mut pad = inpc_l[..n_eval].to_vec();
+        pad.resize(n_eval + vm_lat, 0.0);
+        let (mut ol, mut or) = (
+            vec![0.0_f32; n_eval + vm_lat],
+            vec![0.0_f32; n_eval + vm_lat],
+        );
+        vm.process_block(&pad, &pad, &mut ol, &mut or).unwrap();
+        let pred_f64: Vec<f64> = ol[vm_lat..vm_lat + n_eval]
+            .iter()
+            .copied()
+            .map(f64::from)
+            .collect();
+        let w = crate::solver::canonical_besr_warmup(n_eval);
+        let mut cache = dnam_train::perceptual::UattCertTargetCache::new(
+            &dry_f64[w..],
+            &wet_f64[w..],
+            &wet_f64[w..],
+            48_000.0,
+            0.0,
+        )
+        .unwrap();
+        let sum_u = cache
+            .eval_fast_cert_cached(&pred_f64[w..], &pred_f64[w..])
+            .unwrap();
+        // Evaluate Stage C with fast_mode = false on Mono1To1 dry_lr ([x, x]) so point_gn runs full 32 iters.
+        let mut dbin_sc = dbin.to_vec();
+        crate::solver::stage_c_knobs::clear_dnam_bin_control_bus_state(&mut dbin_sc).unwrap();
+        let inpc_lr: Vec<[f32; 2]> = inpc_l.iter().map(|&x| [x, x]).collect();
+        let _sc_out = crate::solver::stage_c_knobs::solve_stage_c_knobs_with_options(
+            &view.manifest,
+            &mut dbin_sc,
+            &stmc_map,
+            &inpc_lr,
+            crate::solver::stage_c_knobs::StageCKnobsOptions {
+                fast_mode: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut vm_sc = dnam_vm::SonaVm::<dnam_vm::math::DefaultMathBackend>::open_dnam_bin_owned(
+            &dbin_sc,
+            dnam_vm::Tier::Ultra,
+            48_000.0,
+        )
+        .unwrap();
+        vm_sc
+            .reset_and_set_controls_immediate(&[(0, 0.0), (1, 1.0)])
+            .unwrap();
+        let sw_dry_f32: Vec<f32> = inpc_l[..n_eval.min(16_384)].to_vec();
+        let mut sw_os = crate::test_utils::TestOversampler4x::default();
+        let mut sw_lp = 0.0_f64;
+        let sw_tgt: Vec<f64> = sw_dry_f32
+            .iter()
+            .map(|&x| {
+                let [nl, _] = sw_os.process_frame_4x(f64::from(x), 0.0, |_sub, u, _| {
+                    let g = 0.65 * u;
+                    [g - 0.04 * g * g * g, 0.0]
+                });
+                sw_lp = 0.55 * nl + 0.45 * sw_lp;
+                sw_lp
+            })
+            .collect();
+        let eng_lat = vm_sc.get_latency_samples();
+        let mut sw_pad = sw_dry_f32.clone();
+        sw_pad.resize(sw_dry_f32.len() + eng_lat, 0.0);
+        let (mut sw_ol, mut sw_or) = (vec![0.0_f32; sw_pad.len()], vec![0.0_f32; sw_pad.len()]);
+        vm_sc
+            .process_block(&sw_pad, &sw_pad, &mut sw_ol, &mut sw_or)
+            .unwrap();
+        let sw_pred: Vec<f64> = sw_ol[eng_lat..eng_lat + sw_dry_f32.len()]
+            .iter()
+            .copied()
+            .map(f64::from)
+            .collect();
+        let sw_dry_f64: Vec<f64> = sw_dry_f32.iter().copied().map(f64::from).collect();
+        let sw_w = crate::solver::canonical_besr_warmup(sw_dry_f64.len());
+        let mut sw_cache = dnam_train::perceptual::UattCertTargetCache::new(
+            &sw_dry_f64[sw_w..],
+            &sw_tgt[sw_w..],
+            &sw_tgt[sw_w..],
+            48_000.0,
+            0.0,
+        )
+        .unwrap();
+        let sum_sw = sw_cache
+            .eval_fast_cert_cached(&sw_pred[sw_w..], &sw_pred[sw_w..])
+            .unwrap();
+        assert!(
+            lag.abs() < 0.25
+                && ppm.abs() < 0.5
+                && pivot.is_some()
+                && dec.core_quads[1].tone_lp[3].abs() > 0.5
+                && sum_u.phase_lock_db < -24.0
+                && sum_u.tone_ltas_db < 1.0
+                && sum_sw.phase_lock_db < -20.0
+                && sum_sw.tone_ltas_db < 1.5,
+            "parametric capture diagnostic: lag={lag}, ppm={ppm}, pivot={pivot:?}, sum_u={sum_u:?}, sum_sw={sum_sw:?}",
+        );
+    }
 }

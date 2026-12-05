@@ -20,11 +20,10 @@ use super::super::{
     finish_readbacks,
 };
 use super::{
-    StemFrameSpan, choose_stream_frames, slice_stem_frame_chunk, store_stem_frame_chunk,
-    validate_descriptors,
+    StemFrameSpan, WAVE_METAL_CHUNK_MAX_FRAMES, choose_stream_frames, slice_stem_frame_chunk,
+    store_stem_frame_chunk, validate_descriptors,
 };
 use crate::error::TrainError;
-use crate::planner::WAVE_STREAMING_MAX_FRAMES;
 use crate::runner::types::{WaveCoreAdjointInput, WaveCoreAdjointOutput};
 
 pub(in super::super) fn adjoint_chunk_fits(
@@ -144,7 +143,7 @@ pub(in super::super) fn run_wave_core_adjoint(
     // Hold arena lock from budget projection through all stem groups and reverse chunks so
     // non-wave allocations cannot invalidate chunk sizing and `st.exit_adj_wave[0..4]` stays intact.
     let mut st_guard = arena.lock_state();
-    let resident = num_frames <= WAVE_STREAMING_MAX_FRAMES
+    let resident = num_frames <= WAVE_METAL_CHUNK_MAX_FRAMES
         && adjoint_chunk_fits(
             &st_guard,
             num_stems,
@@ -157,7 +156,7 @@ pub(in super::super) fn run_wave_core_adjoint(
     let (stem_group, block_frames) = if resident {
         (num_stems, num_frames)
     } else {
-        let bf = choose_stream_frames(WAVE_STREAMING_MAX_FRAMES, num_frames, |f| {
+        let bf = choose_stream_frames(WAVE_METAL_CHUNK_MAX_FRAMES, num_frames, |f| {
             adjoint_chunk_fits(
                 &st_guard,
                 1,
@@ -224,199 +223,128 @@ pub(in super::super) fn run_wave_core_adjoint(
             let tw_floats = active_tiles * (1 + cur_stems * chunk_tiles) * TILE_WEIGHT_GRAD_FLOATS;
             let tw_bytes = tw_floats * size_of::<f32>();
 
-            let (encoder, staging) = {
-                let st = &mut *st_guard;
-                let alloc = &mut st.allocated_bytes;
-                let b_in =
-                    st.core_inputs
-                        .ensure_storage(dev, du_bytes as u64, cap, budget, alloc)?;
-                let b_params = st.quad_params.ensure_storage(
+            let st = &mut *st_guard;
+            let b_in = st.core_inputs.ensure_storage(
+                dev,
+                du_bytes as u64,
+                cap,
+                budget,
+                &mut st.allocated_bytes,
+            )?;
+            let b_params = st.quad_params.ensure_storage(
+                dev,
+                size_of_val(sub_params) as u64,
+                cap,
+                budget,
+                &mut st.allocated_bytes,
+            )?;
+            let b_ckpt = st.tile_checkpoints.ensure_storage(
+                dev,
+                size_of_val(sub_ckpt.as_slice()) as u64,
+                cap,
+                budget,
+                &mut st.allocated_bytes,
+            )?;
+            let b_dlf = st.d_loss_d_features.ensure_storage(
+                dev,
+                size_of_val(sub_dlf.as_slice()) as u64,
+                cap,
+                budget,
+                &mut st.allocated_bytes,
+            )?;
+            let b_feat = st.feature_outputs.ensure_storage(
+                dev,
+                size_of_val(sub_feat.as_slice()) as u64,
+                cap,
+                budget,
+                &mut st.allocated_bytes,
+            )?;
+            let b_du = st.d_loss_d_inputs.ensure_storage(
+                dev,
+                du_bytes as u64,
+                cap,
+                budget,
+                &mut st.allocated_bytes,
+            )?;
+            let b_pgrad = st.param_grads.ensure_storage(
+                dev,
+                pgrad_bytes as u64,
+                cap,
+                budget,
+                &mut st.allocated_bytes,
+            )?;
+            let b_dummy =
+                st.dummy_tiny
+                    .ensure_storage(dev, 16, cap, budget, &mut st.allocated_bytes)?;
+            let b_desc = if active_tiles == 0 {
+                b_dummy.clone()
+            } else {
+                let s = &input.tile_descriptors[..active_tiles * TILE_DESC_VEC4_STRIDE];
+                let b = st.tile_descriptors.ensure_storage(
                     dev,
-                    size_of_val(sub_params) as u64,
-                    cap,
-                    budget,
-                    alloc,
-                )?;
-                let b_ckpt = st.tile_checkpoints.ensure_storage(
-                    dev,
-                    size_of_val(sub_ckpt.as_slice()) as u64,
-                    cap,
-                    budget,
-                    alloc,
-                )?;
-                let b_dlf = st.d_loss_d_features.ensure_storage(
-                    dev,
-                    size_of_val(sub_dlf.as_slice()) as u64,
-                    cap,
-                    budget,
-                    alloc,
-                )?;
-                let b_feat = st.feature_outputs.ensure_storage(
-                    dev,
-                    size_of_val(sub_feat.as_slice()) as u64,
-                    cap,
-                    budget,
-                    alloc,
-                )?;
-                let b_du =
-                    st.d_loss_d_inputs
-                        .ensure_storage(dev, du_bytes as u64, cap, budget, alloc)?;
-                let b_pgrad =
-                    st.param_grads
-                        .ensure_storage(dev, pgrad_bytes as u64, cap, budget, alloc)?;
-                let b_dummy = st.dummy_tiny.ensure_storage(dev, 16, cap, budget, alloc)?;
-                let b_desc = if active_tiles == 0 {
-                    b_dummy.clone()
-                } else {
-                    let s = &input.tile_descriptors[..active_tiles * TILE_DESC_VEC4_STRIDE];
-                    let b = st.tile_descriptors.ensure_storage(
-                        dev,
-                        size_of_val(s) as u64,
-                        cap,
-                        budget,
-                        alloc,
-                    )?;
-                    aligned_upload(queue, &b, s);
-                    b
-                };
-                let b_tw = if active_tiles == 0 {
-                    b_dummy.clone()
-                } else {
-                    st.tile_weight_grads
-                        .ensure_storage(dev, tw_bytes as u64, cap, budget, alloc)?
-                };
-
-                let max_wg_x = (0..4_usize)
-                    .map(|b| block_quad_count(b, num_quads))
-                    .max()
-                    .unwrap_or(0);
-                let max_slot7_bytes = (cur_stems
-                    * max_wg_x
-                    * (EXIT_ADJ_BOUNDARY_VEC4_STRIDE + chunk_tiles * TILE_ADJ_BOUNDARY_VEC4_STRIDE)
-                    * 16) as u64;
-                // Pre-size Slot 7 once for the widest active wave block before recording passes
-                // so earlier reverse passes never reference a reallocated/dropped buffer.
-                let b_adj_b = st.tile_adj_boundaries.ensure_storage(
-                    dev,
-                    max_slot7_bytes,
+                    size_of_val(s) as u64,
                     cap,
                     budget,
                     &mut st.allocated_bytes,
                 )?;
+                aligned_upload(queue, &b, s);
+                b
+            };
+            let b_tw = if active_tiles == 0 {
+                b_dummy.clone()
+            } else {
+                st.tile_weight_grads.ensure_storage(
+                    dev,
+                    tw_bytes as u64,
+                    cap,
+                    budget,
+                    &mut st.allocated_bytes,
+                )?
+            };
 
-                aligned_upload(queue, &b_in, &sub_in);
-                aligned_upload(queue, &b_params, sub_params);
-                aligned_upload(queue, &b_ckpt, &sub_ckpt);
-                aligned_upload(queue, &b_dlf, &sub_dlf);
-                aligned_upload(queue, &b_feat, &sub_feat);
+            let max_wg_x = (0..4_usize)
+                .map(|b| block_quad_count(b, num_quads))
+                .max()
+                .unwrap_or(0);
+            let max_slot7_bytes = (cur_stems
+                * max_wg_x
+                * (EXIT_ADJ_BOUNDARY_VEC4_STRIDE + chunk_tiles * TILE_ADJ_BOUNDARY_VEC4_STRIDE)
+                * 16) as u64;
+            // Pre-size Slot 7 once for the widest active wave block before recording passes
+            // so earlier reverse passes never reference a reallocated/dropped buffer.
+            let b_adj_b = st.tile_adj_boundaries.ensure_storage(
+                dev,
+                max_slot7_bytes,
+                cap,
+                budget,
+                &mut st.allocated_bytes,
+            )?;
 
-                let mut encoder = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("arena_wave_adjoint"),
-                });
-                encoder.clear_buffer(&b_du, 0, Some(du_bytes as u64));
-                encoder.clear_buffer(&b_pgrad, 0, Some(pgrad_bytes as u64));
+            aligned_upload(queue, &b_in, &sub_in);
+            aligned_upload(queue, &b_params, sub_params);
+            aligned_upload(queue, &b_ckpt, &sub_ckpt);
+            aligned_upload(queue, &b_dlf, &sub_dlf);
+            aligned_upload(queue, &b_feat, &sub_feat);
 
-                for b in (0..4_usize).rev() {
-                    let wg_x = block_quad_count(b, num_quads);
-                    if wg_x == 0 {
-                        continue;
-                    }
-                    if b < 3 && active_tiles > 0 {
-                        let mix_u = TileMixUniforms {
-                            num_frames: chunk_frames as u32,
-                            num_tiles: chunk_tiles as u32,
-                            num_active_tiles: active_tiles as u32,
-                            dir_mode: TILE_MIX_DIR_PULLBACK,
-                            num_stems: cur_stems as u32,
-                            block_wave: b as u32,
-                            num_quads: num_quads as u32,
-                            _pad1: 0,
-                        };
-                        create_and_record_pass(
-                            dev,
-                            &mut encoder,
-                            &pipe_mix,
-                            "wave_mix_pullback",
-                            (wg_x as u32, chunk_tiles as u32, cur_stems as u32),
-                            mix_u.as_bytes(),
-                            &[&b_du, &b_desc, &b_feat, &b_tw, &b_dlf],
-                        );
-                    }
+            let mut encoder = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("arena_wave_adjoint"),
+            });
+            encoder.clear_buffer(&b_du, 0, Some(du_bytes as u64));
+            encoder.clear_buffer(&b_pgrad, 0, Some(pgrad_bytes as u64));
 
-                    let wave_count = cur_stems * wg_x;
-                    let exit_bytes = (wave_count * EXIT_ADJ_BOUNDARY_VEC4_STRIDE * 16) as u64;
-                    let tile_bound_bytes =
-                        (wave_count * chunk_tiles * TILE_ADJ_BOUNDARY_VEC4_STRIDE * 16) as u64;
-                    let b_exit_b = st.exit_adj_wave[b].ensure_storage(
-                        dev,
-                        exit_bytes,
-                        cap,
-                        budget,
-                        &mut st.allocated_bytes,
-                    )?;
-                    if is_last_chunk {
-                        encoder.clear_buffer(&b_exit_b, 0, Some(exit_bytes));
-                        encoder.clear_buffer(&b_adj_b, 0, Some(exit_bytes + tile_bound_bytes));
-                    } else {
-                        encoder.copy_buffer_to_buffer(&b_exit_b, 0, &b_adj_b, 0, exit_bytes);
-                        if tile_bound_bytes > 0 {
-                            encoder.clear_buffer(&b_adj_b, exit_bytes, Some(tile_bound_bytes));
-                        }
-                    }
-
-                    let adj_bindings = [
-                        &b_in, &b_params, &b_ckpt, &b_dlf, &b_du, &b_pgrad, &b_adj_b, &b_feat,
-                    ];
-                    for (pass_mode, wg_y) in
-                        [(0_u32, chunk_tiles as u32), (1, 1), (2, chunk_tiles as u32)]
-                    {
-                        let adj_u = AdjointScanUniforms {
-                            num_frames: chunk_frames as u32,
-                            num_tiles: chunk_tiles as u32,
-                            num_quads: num_quads as u32,
-                            num_stems: cur_stems as u32,
-                            pass_mode,
-                            soft_rect_eps: input.soft_rect_eps,
-                            tiny_crossing_eps: input.tiny_crossing_eps,
-                            block_idx: b as u32,
-                        };
-                        create_and_record_pass(
-                            dev,
-                            &mut encoder,
-                            &pipe_adj,
-                            "wave_adjoint_scan",
-                            (wg_x as u32, wg_y, cur_stems as u32),
-                            adj_u.as_bytes(),
-                            &adj_bindings,
-                        );
-                    }
-                    if has_prev_chunk {
-                        const HALF_EXIT_ADJ_VEC4: usize = EXIT_ADJ_BOUNDARY_VEC4_STRIDE / 2;
-                        for qw in 0..wave_count {
-                            let src_off = ((qw * EXIT_ADJ_BOUNDARY_VEC4_STRIDE
-                                + HALF_EXIT_ADJ_VEC4)
-                                * 16) as u64;
-                            let dst_off = (qw * EXIT_ADJ_BOUNDARY_VEC4_STRIDE * 16) as u64;
-                            encoder.copy_buffer_to_buffer(
-                                &b_adj_b,
-                                src_off,
-                                &b_exit_b,
-                                dst_off,
-                                (HALF_EXIT_ADJ_VEC4 * 16) as u64,
-                            );
-                        }
-                    }
+            for b in (0..4_usize).rev() {
+                let wg_x = block_quad_count(b, num_quads);
+                if wg_x == 0 {
+                    continue;
                 }
-
-                if active_tiles > 0 {
-                    encoder.clear_buffer(&b_tw, 0, Some(tw_bytes as u64));
-                    let u_part = TileMixUniforms {
+                if b < 3 && active_tiles > 0 {
+                    let mix_u = TileMixUniforms {
                         num_frames: chunk_frames as u32,
                         num_tiles: chunk_tiles as u32,
                         num_active_tiles: active_tiles as u32,
-                        dir_mode: TILE_MIX_DIR_PARTIAL_WEIGHTS,
+                        dir_mode: TILE_MIX_DIR_PULLBACK,
                         num_stems: cur_stems as u32,
-                        block_wave: BLOCK_WAVE_ALL,
+                        block_wave: b as u32,
                         num_quads: num_quads as u32,
                         _pad1: 0,
                     };
@@ -424,65 +352,156 @@ pub(in super::super) fn run_wave_core_adjoint(
                         dev,
                         &mut encoder,
                         &pipe_mix,
-                        "wave_mix_partials",
-                        (active_tiles as u32, chunk_tiles as u32, cur_stems as u32),
-                        u_part.as_bytes(),
+                        "wave_mix_pullback",
+                        (wg_x as u32, chunk_tiles as u32, cur_stems as u32),
+                        mix_u.as_bytes(),
                         &[&b_du, &b_desc, &b_feat, &b_tw, &b_dlf],
                     );
-                    let u_red = TileMixUniforms {
-                        dir_mode: TILE_MIX_DIR_REDUCE_WEIGHTS,
-                        ..u_part
+                }
+
+                let wave_count = cur_stems * wg_x;
+                let exit_bytes = (wave_count * EXIT_ADJ_BOUNDARY_VEC4_STRIDE * 16) as u64;
+                let tile_bound_bytes =
+                    (wave_count * chunk_tiles * TILE_ADJ_BOUNDARY_VEC4_STRIDE * 16) as u64;
+                let b_exit_b = st.exit_adj_wave[b].ensure_storage(
+                    dev,
+                    exit_bytes,
+                    cap,
+                    budget,
+                    &mut st.allocated_bytes,
+                )?;
+                if is_last_chunk {
+                    encoder.clear_buffer(&b_exit_b, 0, Some(exit_bytes));
+                    encoder.clear_buffer(&b_adj_b, 0, Some(exit_bytes + tile_bound_bytes));
+                } else {
+                    encoder.copy_buffer_to_buffer(&b_exit_b, 0, &b_adj_b, 0, exit_bytes);
+                    if tile_bound_bytes > 0 {
+                        encoder.clear_buffer(&b_adj_b, exit_bytes, Some(tile_bound_bytes));
+                    }
+                }
+
+                let adj_bindings = [
+                    &b_in, &b_params, &b_ckpt, &b_dlf, &b_du, &b_pgrad, &b_adj_b, &b_feat,
+                ];
+                for (pass_mode, wg_y) in
+                    [(0_u32, chunk_tiles as u32), (1, 1), (2, chunk_tiles as u32)]
+                {
+                    let adj_u = AdjointScanUniforms {
+                        num_frames: chunk_frames as u32,
+                        num_tiles: chunk_tiles as u32,
+                        num_quads: num_quads as u32,
+                        num_stems: cur_stems as u32,
+                        pass_mode,
+                        soft_rect_eps: input.soft_rect_eps,
+                        tiny_crossing_eps: input.tiny_crossing_eps,
+                        block_idx: b as u32,
                     };
                     create_and_record_pass(
                         dev,
                         &mut encoder,
-                        &pipe_mix,
-                        "wave_mix_reduce",
-                        (active_tiles as u32, 1, 1),
-                        u_red.as_bytes(),
-                        &[&b_du, &b_desc, &b_feat, &b_tw, &b_dlf],
+                        &pipe_adj,
+                        "wave_adjoint_scan",
+                        (wg_x as u32, wg_y, cur_stems as u32),
+                        adj_u.as_bytes(),
+                        &adj_bindings,
                     );
                 }
-
-                let limits = ArenaLimits {
-                    cap_bytes: cap,
-                    budget_bytes: budget,
-                };
-                let rb_du = encode_readback_copy(
-                    dev,
-                    &mut encoder,
-                    &b_du,
-                    &mut st.readbacks[0],
-                    du_bytes,
-                    limits,
-                    &mut st.allocated_bytes,
-                )?;
-                let rb_pg = encode_readback_copy(
-                    dev,
-                    &mut encoder,
-                    &b_pgrad,
-                    &mut st.readbacks[1],
-                    pgrad_bytes,
-                    limits,
-                    &mut st.allocated_bytes,
-                )?;
-                let mut rbs = vec![rb_du, rb_pg];
-                if active_tiles > 0 {
-                    let rb_tw = encode_readback_copy(
-                        dev,
-                        &mut encoder,
-                        &b_tw,
-                        &mut st.readbacks[2],
-                        active_tiles * TILE_WEIGHT_GRAD_FLOATS * size_of::<f32>(),
-                        limits,
-                        &mut st.allocated_bytes,
-                    )?;
-                    rbs.push(rb_tw);
+                if has_prev_chunk {
+                    const HALF_EXIT_ADJ_VEC4: usize = EXIT_ADJ_BOUNDARY_VEC4_STRIDE / 2;
+                    for qw in 0..wave_count {
+                        let src_off =
+                            ((qw * EXIT_ADJ_BOUNDARY_VEC4_STRIDE + HALF_EXIT_ADJ_VEC4) * 16) as u64;
+                        let dst_off = (qw * EXIT_ADJ_BOUNDARY_VEC4_STRIDE * 16) as u64;
+                        encoder.copy_buffer_to_buffer(
+                            &b_adj_b,
+                            src_off,
+                            &b_exit_b,
+                            dst_off,
+                            (HALF_EXIT_ADJ_VEC4 * 16) as u64,
+                        );
+                    }
                 }
-                (encoder, rbs)
-            };
+                if b > 0 && chunk_tiles > 8 {
+                    let _ = finish_readbacks(ctx, encoder, Vec::new(), st)?;
+                    encoder = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("arena_wave_adjoint"),
+                    });
+                }
+            }
 
-            let read = finish_readbacks(ctx, encoder, staging, &st_guard)?;
+            if active_tiles > 0 {
+                encoder.clear_buffer(&b_tw, 0, Some(tw_bytes as u64));
+                let u_part = TileMixUniforms {
+                    num_frames: chunk_frames as u32,
+                    num_tiles: chunk_tiles as u32,
+                    num_active_tiles: active_tiles as u32,
+                    dir_mode: TILE_MIX_DIR_PARTIAL_WEIGHTS,
+                    num_stems: cur_stems as u32,
+                    block_wave: BLOCK_WAVE_ALL,
+                    num_quads: num_quads as u32,
+                    _pad1: 0,
+                };
+                create_and_record_pass(
+                    dev,
+                    &mut encoder,
+                    &pipe_mix,
+                    "wave_mix_partials",
+                    (active_tiles as u32, chunk_tiles as u32, cur_stems as u32),
+                    u_part.as_bytes(),
+                    &[&b_du, &b_desc, &b_feat, &b_tw, &b_dlf],
+                );
+                let u_red = TileMixUniforms {
+                    dir_mode: TILE_MIX_DIR_REDUCE_WEIGHTS,
+                    ..u_part
+                };
+                create_and_record_pass(
+                    dev,
+                    &mut encoder,
+                    &pipe_mix,
+                    "wave_mix_reduce",
+                    (active_tiles as u32, 1, 1),
+                    u_red.as_bytes(),
+                    &[&b_du, &b_desc, &b_feat, &b_tw, &b_dlf],
+                );
+            }
+
+            let limits = ArenaLimits {
+                cap_bytes: cap,
+                budget_bytes: budget,
+            };
+            let rb_du = encode_readback_copy(
+                dev,
+                &mut encoder,
+                &b_du,
+                &mut st.readbacks[0],
+                du_bytes,
+                limits,
+                &mut st.allocated_bytes,
+            )?;
+            let rb_pg = encode_readback_copy(
+                dev,
+                &mut encoder,
+                &b_pgrad,
+                &mut st.readbacks[1],
+                pgrad_bytes,
+                limits,
+                &mut st.allocated_bytes,
+            )?;
+            let mut rbs = vec![rb_du, rb_pg];
+            if active_tiles > 0 {
+                let rb_tw = encode_readback_copy(
+                    dev,
+                    &mut encoder,
+                    &b_tw,
+                    &mut st.readbacks[2],
+                    active_tiles * TILE_WEIGHT_GRAD_FLOATS * size_of::<f32>(),
+                    limits,
+                    &mut st.allocated_bytes,
+                )?;
+                rbs.push(rb_tw);
+            }
+
+            let read = finish_readbacks(ctx, encoder, rbs, st)?;
             let chunk_du = read_vec4_vec(&read[0])?;
             let chunk_pg = read_vec4_vec(&read[1])?;
             store_stem_frame_chunk(&mut out_du, &chunk_du, span_du, chunk_frames);

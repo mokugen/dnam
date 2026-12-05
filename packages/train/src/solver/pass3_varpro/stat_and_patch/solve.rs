@@ -12,7 +12,7 @@ use crate::linalg::cholesky::{
 use crate::wide_gram::uplo_u_index;
 
 use super::super::super::model::{SonaModelF64, TierReadoutPrefixF64};
-use super::super::spectral_refine::{TIER_LTAS_TILT_BUDGET_DB, eval_total_pred_welch33_tilt_db};
+use super::super::spectral_refine::{TIER_LTAS_TILT_BUDGET_DB, eval_total_pred_erb36_tilt_db};
 
 #[inline]
 fn snap_ro_fp16(v: f64) -> f64 {
@@ -182,16 +182,13 @@ pub(super) fn solve_anchored_uplo_u(
     }
     let mean_diag = (trace / (dim.max(1) as f64)).max(1.0e-12);
     let zero_anchor = anchor.iter().take(dim).all(|&v| v == 0.0);
-    let (anchor_lam_broadband, anchor_lam_detail) = if zero_anchor {
-        (0.0, 0.0)
-    } else {
-        (1.0e-5 * mean_diag, 5.0e-2 * mean_diag)
-    };
+    let anchor_lam_detail = if zero_anchor { 0.0 } else { 5.0e-2 * mean_diag };
     let col_lam_at = |j: usize| -> f64 {
         if zero_anchor {
             0.0
         } else if is_broadband_col.get(j).copied().unwrap_or(false) {
-            anchor_lam_broadband
+            let col_diag = gram[uplo_u_index(j, j)].max(1.0e-6 * mean_diag);
+            1.0e-5 * col_diag
         } else {
             anchor_lam_detail
         }
@@ -313,6 +310,8 @@ pub(super) struct LtasStemSnapshot {
     pub feats_r: Vec<f32>,
     pub tgts_l: Vec<f32>,
     pub tgts_r: Vec<f32>,
+    pub in_l64: Vec<f64>,
+    pub in_r64: Vec<f64>,
     pub raw_l64: Vec<f64>,
     pub raw_r64: Vec<f64>,
     pub num_frames: usize,
@@ -325,9 +324,21 @@ pub(super) fn nested_prefixes_ltas_monotone(
     wl_snap: &[f64],
     wr_snap: &[f64],
 ) -> bool {
-    let (Ok(wl_c), Ok(wr_c)) = (
-        crate::losses::Welch33TargetCache::new(&snap.raw_l64, 0, snap.sr_hz),
-        crate::losses::Welch33TargetCache::new(&snap.raw_r64, 0, snap.sr_hz),
+    let (Ok(mut wl_c), Ok(mut wr_c)) = (
+        crate::perceptual::UattCertTargetCache::new(
+            &snap.in_l64,
+            &snap.raw_l64,
+            &snap.raw_l64,
+            snap.sr_hz,
+            0.0,
+        ),
+        crate::perceptual::UattCertTargetCache::new(
+            &snap.in_r64,
+            &snap.raw_r64,
+            &snap.raw_r64,
+            snap.sr_hz,
+            0.0,
+        ),
     ) else {
         return true;
     };
@@ -337,22 +348,20 @@ pub(super) fn nested_prefixes_ltas_monotone(
     let mut ltas_r = [0.0_f64; 4];
     for (ti, &dt) in dims.iter().enumerate() {
         if snap.tgts_l.len() == snap.num_frames && snap.tgts_r.len() == snap.num_frames {
-            ltas_l[ti] = eval_total_pred_welch33_tilt_db(
-                &wl_c,
+            ltas_l[ti] = eval_total_pred_erb36_tilt_db(
+                &mut wl_c,
                 &raw_l32,
                 &snap.tgts_l,
                 &snap.feats_l,
                 &wl_snap[..dt],
-                false,
             )
             .0;
-            ltas_r[ti] = eval_total_pred_welch33_tilt_db(
-                &wr_c,
+            ltas_r[ti] = eval_total_pred_erb36_tilt_db(
+                &mut wr_c,
                 &raw_r32,
                 &snap.tgts_r,
                 &snap.feats_r,
                 &wr_snap[..dt],
-                false,
             )
             .0;
         }

@@ -8,6 +8,7 @@ use std::f64::consts::TAU;
 use dnam_train::error::TrainError;
 use dnam_train::perceptual::{
     N_ERB_BANDS, PLUS_ONE_DB_SAFETY_LINEAR, UattEvaluator, UattRepeatabilityBaseline,
+    is_phase_coherent,
 };
 
 /// Relative late-tail energy threshold (`-30 dB` after `200 ms`) identifying sustained diffuse tails.
@@ -137,7 +138,7 @@ impl TargetRepeatabilityProfile {
     #[inline]
     #[must_use]
     pub fn is_incoherent(&self) -> bool {
-        self.phase_coherence <= 0.15
+        !is_phase_coherent(self.phase_coherence)
             || self.has_diffuse_tail
             || !self.reg_coherent.iter().all(|&c| c)
             || self.env_repeat_db > 0.05
@@ -183,10 +184,14 @@ impl TargetRepeatabilityProfile {
             let coh_r = (1.0
                 - (0.5 * b.reg_rep_diff_e[r] / b.reg_rep_sig_e[r].max(1.0e-18)).min(1.0))
             .clamp(0.0, 1.0);
-            *flag = coh_r > 0.15;
+            *flag = is_phase_coherent(coh_r);
         }
         Self {
-            phase_coherence: b.mean_gamma_phase.clamp(0.0, 1.0),
+            phase_coherence: if b.mean_gamma_phase.is_finite() {
+                b.mean_gamma_phase.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
             env_repeat_db: b.env_repeat_db.max(0.0),
             quiet_noise_rms: b.quiet_noise_floor_sq.max(0.0).sqrt(),
             noise_rms: if noise_rms.is_finite() && noise_rms > 0.0 {
@@ -261,7 +266,8 @@ impl TargetRepeatabilityProfile {
         }
 
         let mut prof = Self::from_uatt_baseline(eval.baseline(), has_diffuse_tail, 0.0);
-        if has_diffuse_tail && prof.phase_coherence > 0.15 && prof.env_repeat_db <= 0.05 {
+        if has_diffuse_tail && is_phase_coherent(prof.phase_coherence) && prof.env_repeat_db <= 0.05
+        {
             prof.phase_coherence = 0.0;
             prof.reg_coherent = [false; 3];
         }
@@ -645,5 +651,15 @@ mod tests {
             32,
         );
         assert!(inc_stem.is_incoherent() && inc_stem.has_diffuse_tail);
+
+        let mut nan_prof = TargetRepeatabilityProfile::deterministic();
+        nan_prof.phase_coherence = f64::NAN;
+        assert!(nan_prof.is_incoherent());
+
+        let mut bad_base = UattRepeatabilityBaseline::deterministic(0.1, 48_000.0, 0.0);
+        bad_base.mean_gamma_phase = f64::NAN;
+        let from_nan = TargetRepeatabilityProfile::from_uatt_baseline(&bad_base, false, 0.0);
+        assert_eq!(from_nan.phase_coherence, 0.0);
+        assert!(from_nan.is_incoherent());
     }
 }

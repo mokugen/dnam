@@ -84,14 +84,12 @@ pub use linalg::{
     solve_uplo_u_cholesky_2ch, step_runner_inner_opt, step_runner_inner_opt_precond, symv_uplo_u,
 };
 pub use losses::{
-    DrySilentGapMask, EXCESS_TAU_FRAC, EXCESS_TAU_MIN, LtasChannelReport, LtasInterval,
-    LtasLossMode, ONE_DB_POWER_FACTOR, Radix2FftPlan, SNR_EPS, StereoCertTargetCache,
-    TierCertificationReport, Welch33TargetCache, build_hann_window, canonical_ltas_33_centers_hz,
-    canonical_ltas_33_intervals_hz, certify_tier_audio, certify_tier_audio_with_cache,
-    certify_tier_audio_with_gaps, check_adjacent_tier_monotone, compute_ltas_channel,
-    compute_welch_seg_starts, eval_ltas_and_nyquist_fused, eval_ltas_loss_and_adjoint,
-    eval_nyquist_hinge_and_adjoint, has_dry_silent_gap_violation, is_tier_pair_monotone,
-    smooth_excess_sq, snr_weight,
+    DrySilentGapMask, EXCESS_TAU_FRAC, EXCESS_TAU_MIN, LtasInterval, ONE_DB_POWER_FACTOR,
+    Radix2FftPlan, SNR_EPS, StereoCertTargetCache, TierCertSignals, TierCertificationReport,
+    build_hann_window, canonical_ltas_33_centers_hz, canonical_ltas_33_intervals_hz,
+    certify_tier_audio, certify_tier_audio_with_cache, certify_tier_audio_with_gaps,
+    check_adjacent_tier_monotone, compute_welch_seg_starts, has_dry_silent_gap_violation,
+    is_tier_pair_monotone, smooth_excess_sq, snr_weight,
 };
 pub use math::{
     BackendKind, CpuSimdFeatures, CpuSimdLevel, DefaultMathBackend, DynamicTrainer, MathBackend,
@@ -101,13 +99,13 @@ pub use math::{
 };
 pub use perceptual::{
     ACTIVE_FLOOR_REL_SQ, ErbletStereoGrads, ErbletStereoOutputs, ErbletWorkspace,
-    MinPhaseErbletBank, N_ERB_BANDS, N_REGISTERS, N_ZONES, PLUS_ONE_DB_SAFETY_LINEAR, RBA_CELLS,
-    RbaConfig, RbaWorkspace, RegisterBank, RegisterWorkspace, SharedUattLossEvaluator,
-    TfSinkhornConfig, TfSinkhornPlan, TierFidelityProfile, UattDomainMetrics, UattEvaluator,
-    UattLossBreakdown, UattLossConfig, UattLossEvaluator, UattLossWeights, UattThresholds,
-    UattTierSummary, check_uatt_adjacent_monotone, compute_rba_weights, dnpr_erb_bin_index,
-    env_ot_band_loss_and_vjp, is_uatt_pair_monotone, project_36erb_to_dnpr_q20_i8,
-    rba_loss_and_vjp,
+    MinPhaseErbletBank, N_ERB_BANDS, N_REGISTERS, N_ZONES, PHASE_COHERENCE_COHERENT_MIN,
+    PLUS_ONE_DB_SAFETY_LINEAR, RBA_CELLS, RbaConfig, RbaWorkspace, RegisterBank, RegisterWorkspace,
+    SharedUattLossEvaluator, TfSinkhornConfig, TfSinkhornPlan, TierFidelityProfile,
+    UattDomainMetrics, UattEvaluator, UattLossBreakdown, UattLossConfig, UattLossEvaluator,
+    UattLossWeights, UattThresholds, UattTierSummary, check_uatt_adjacent_monotone,
+    compute_rba_weights, dnpr_erb_bin_index, env_ot_band_loss_and_vjp, is_phase_coherent,
+    is_phase_coherent_f32, is_uatt_pair_monotone, project_36erb_to_dnpr_q20_i8, rba_loss_and_vjp,
 };
 pub use planner::{
     BROWSER_WEBGPU_BUDGET_BYTES, CPU_WASM_BUDGET_BYTES, CoreScanBindingFootprints, CoreScanPlan,
@@ -135,10 +133,10 @@ pub use solver::{
     decode_dnam_bin_to_model, encode_model_to_dnam_bin, eval_kautz_modal_and_adjoint,
     eval_op_n_pre_and_adjoint, eval_op_t_transport_and_adjoint, extract_stat_256d_gram,
     generate_generic_sobol_seeds, patch_model_readouts_weighted_cholesky, quantize_kautz_pole_q8,
-    quantize_ltas_error_q20_i8, run_cpu_op_p_probe, run_pass1_probe, run_pass1_probe_with_hint,
-    run_pass2_optimize, run_pass2_optimize_with_contrastive, run_pass2_optimize_with_noise,
-    run_pass3_varpro_readout, run_pass3_varpro_readout_with_options, run_pass5_emit_and_certify,
-    solve_sona_model, solve_sona_model_with_pass1, steiglitz_mcbride_poles, synth_kautz_unit_mode,
+    run_cpu_op_p_probe, run_pass1_probe, run_pass1_probe_with_hint, run_pass2_optimize,
+    run_pass2_optimize_with_contrastive, run_pass2_optimize_with_noise, run_pass3_varpro_readout,
+    run_pass3_varpro_readout_with_options, run_pass5_emit_and_certify, solve_sona_model,
+    solve_sona_model_with_pass1, steiglitz_mcbride_poles, synth_kautz_unit_mode,
 };
 pub use wide_gram::{
     WIDE_GRAM_BATCH_FRAMES, Wide192Accum, accumulate_uplo_u_wide192,

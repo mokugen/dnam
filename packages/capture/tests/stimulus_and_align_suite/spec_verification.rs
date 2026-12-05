@@ -3,7 +3,7 @@
 
 use dnam_capture::audit::format_audit_prescription_report;
 use dnam_capture::metrics::{
-    StemActivityClass, UattEvaluator, UattThresholds, UniversalUattEvalSpec, Welch33TargetCache,
+    StemActivityClass, UattCertTargetCache, UattEvaluator, UattThresholds, UniversalUattEvalSpec,
     canonical_ltas_33_centers_hz, certify_uatt_universal, check_uatt_adjacent_monotone,
     classify_and_verify_quiet_or_muted_stem, classify_and_verify_quiet_or_muted_with_evidence,
     verify_cross_tier_loudness_parity,
@@ -78,7 +78,19 @@ fn test_isomorphism_and_quality_uatt_metrics() {
         uatt_zero
             .is_ok_and(|s| s.domains.phase_lock_db <= -100.0 || !s.profile.meets_reference_profile)
     );
-    assert!(Welch33TargetCache::new(&[1.0_f64; 2048], 0, 48_000.0).is_ok());
+    let mut uatt_cert = UattCertTargetCache::new(
+        &[1.0_f64; 2048],
+        &[1.0_f64; 2048],
+        &[1.0_f64; 2048],
+        48_000.0,
+        0.0,
+    )
+    .expect("canonical 36-ERB cert cache");
+    assert!(
+        uatt_cert
+            .eval_fast_cert_cached(&[1.0_f64; 2048], &[1.0_f64; 2048])
+            .is_ok()
+    );
     assert_eq!(
         classify_and_verify_quiet_or_muted_with_evidence(
             &uf_nse[..8],

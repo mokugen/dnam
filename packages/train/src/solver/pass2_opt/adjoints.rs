@@ -4,8 +4,10 @@
 
 mod kautz;
 
+pub(crate) use kautz::{
+    KAUTZ_R_ZOH_PRE_MAX, eval_kautz_bank_stereo_v4_and_adjoint, kautz_host_onset_delay,
+};
 pub(super) use kautz::{KautzChannelReverseState, KautzChannelStepper};
-pub(crate) use kautz::{eval_kautz_bank_stereo_v4_and_adjoint, kautz_host_onset_delay};
 pub use kautz::{eval_kautz_modal_and_adjoint, eval_kautz_modal_channel_and_adjoint};
 
 use dnam_kernels::TANK_MAX_G_LIN_F32;

@@ -192,9 +192,15 @@ First, binary16-wire and hydrated columns (`W_ro_head`, `direct_s2`, `pre_conv`,
 
 Accumulated tier-prefix normal equations $\mathbf{G}_{1:D_T, 1:D_T} + \boldsymbol{\Lambda}_{D_T}$ are solved via IEEE-754 float64 Cholesky factorization and Schur-complement prefix re-balancing so Lite, Full, Pro, and Ultra each achieve optimal spectral balance without separate per-tier jobs.
 
-Normal equations weight phase-coherent waveform locking strictly when target phase coherence exceeds $\gamma_{\text{phase}}^2 > 0.15$ (falling back cleanly to magnitude/envelope weighting on incoherent LFO stems), subject to 36-band ERBlet LTAS tilt bounds (`ref[qual.uatt.erblet-frame]`), while refining continuous Kautz poles, FIR taps (32 / 48 / 96 / 128), ErSparseBank (8 / 16), pre-nonlinear crossbar, and `STAT` (`ref[container.proj.stat-uplo-u]`).
+When target phase coherence exceeds $\gamma_{\text{phase}}^2 > 0.15$ (`m >= 256`), Pass 3 constructs a zero-phase 36-band ERB whitening response $W(f)$ normalized to preserve target energy, $\Vert y_W \Vert_2 = \Vert y \Vert_2$, over the target power spectrum $P_{t,k}$ and noise floor $P_{n,k}$, clamped by a 0.05 peak notch floor $\varepsilon_{\text{band}} = 0.05^2 P_{\max} + 10^{-18}$ and macro-region coherence mask $g_k \in \lbrace 0, 1 \rbrace$:
 
-Host ERBlet KKT polish uses paired real-FFT 36-ERB projections (`eval_erblet_and_nyquist_fused`), excludes Schoukens-Pintelon Law 0.C notch gaps below 5% peak basis amplitude, and targets aspiration spectral ceilings [0.20, 0.05, 0.03, 0.02] dB across Lite..Ultra (`ref[qual.tiers.floors-not-stopping-criteria]`).
+$$W_0(f) = \sqrt{\sum_{k=0}^{35} \frac{g_k}{\max(P_{t,k} + P_{n,k},\ \varepsilon_{\text{band}})} \lvert F_k(f) \rvert^2 + \alpha_{\text{oob,lf}}\lvert F_{<20\text{Hz}}(f) \rvert^2 + \alpha_{\text{oob,hf}}\lvert F_{>f_{\mathrm{hi}}}(f) \rvert^2}, \qquad \mathbf{G}_{\text{ERB}} = \mathbf{F}_W^\top \mathbf{F}_W, \qquad \text{rhs}_{\text{ERB}} = \mathbf{F}_W^\top \mathbf{y}_W$$
+
+Paired real-FFT filtering projects both columns and target into $(\mathbf{F}_W, \mathbf{y}_W)$ for `uplo='U'` Cholesky readout solving, pole sweeps, and binary16 coordinate rounding, while unwhitened post-warmup features stay intact for exact `.dnam-proj` `STAT` `uplo='U'` parity (`REQ-5.3`, `ref[container.proj.stat-uplo-u]`).
+
+When $\gamma_{\text{phase}}^2 \le 0.15$ or the repeatability profile is incoherent, Pass 3 preserves Pass-2 UATT readouts (`w_ro`, `ro_pole_48k`, pre-convolution, `direct_s2`, FIR, and Kautz) without sample-aligned waveform Cholesky overwrite, still emits unwhitened `STAT` statistics, and gates strictly on ERBlet LTAS tone and dynamics envelope error with Domain 7 disabled.
+
+Host ERBlet KKT polish evaluates paired real-FFT 36-ERB projections (`ref[qual.uatt.erblet-frame]`), excludes Schoukens-Pintelon Law 0.C notch gaps below 5% peak basis amplitude, short-circuits immediately when `G_ERB` meets [0.20, 0.05, 0.03, 0.02] dB across Lite..Ultra, and otherwise refines spectral tilt without regressing dynamics or coherent phase lock (`ref[qual.tiers.floors-not-stopping-criteria]`).
 
 When adjacent tiers share the same basis and reconstructed tier outputs pass cached UATT fast-cert evaluation (`phase_lock_db`, `tone_ltas_db`, `dyn_env_db`), upper-tier inheritance copies zero-padded lower-tier weights into the child whenever the child fails to improve `phase_lock_db`, `tone_ltas_db`, or `dyn_env_db` beyond the complexity-scaled margin (3.01 dB / 0.50 step under deep accuracy, else `clamp(0.004 * delta_dim, 0.09, 0.36)` dB), keeping holdout tiers monotone without raw NESR floor gates (`ref[qual.tiers.floors-not-stopping-criteria]`).
 
@@ -214,40 +220,13 @@ In parallel, Pass 4 updates the active corner recommender via **Attention Mechan
 
 When off-center `STMC` stems exhibit at least 0.75 dB inter-stem 36-band Glasberg–Moore ERBlet spectral spread (`MIN_SPECTRAL_SHAPE_SPREAD_DB`), Pass 4 configures a data-driven 4-block Arena 0 partition-of-unity TPT-SVF plus `tone_dir` `ControlBus` v4 spectral shaping bounded inside 300..6,500 Hz. Dedicated `AlgADAA1(4096, NR3)` lanes feed `pre_conv` with zero unmodulated bypass, always evaluating pure linear vs 1×/2× hybrid candidates under cached UATT fast-cert comparison (phase-lock, 36-band LTAS, and dynamic envelope across Lite and Ultra, zero floor-based early exits per `ref[qual.tiers.floors-not-stopping-criteria]`).
 
-Pass 4 also fits Quad-LFO envelope speed-transition inertia (`tau_up`, `tau_dn`) quantized to `LOG_INERTIA_ALPHA_3K_LUT` (`u8`) and joint `HostTempoPhaseLock` (`ADR-0028`). Point-wise optimization runs coherence-gated UATT adjoints with zero raw `w_mse` and gates Pass 0–2 scoring plus Lite base guarding via cached UATT fast-cert metrics (phase lock, 36-band LTAS, and dynamic envelope in dB, omitting waveform lock below $\gamma_{\text{phase}}^2 \le 0.15$, with zero raw-MSE vetoes or floor early exits per `ref[qual.tiers.floors-not-stopping-criteria]`) before optional 4-band Wiener recovery.
+Pass 4 also fits Quad-LFO envelope speed-transition inertia (`tau_up`, `tau_dn`) quantized to `LOG_INERTIA_ALPHA_3K_LUT` (`u8`) and joint `HostTempoPhaseLock` (`ADR-0028`). Point-wise optimization runs coherence-gated UATT adjoints with zero raw `w_mse` and gates Pass 0–2 scoring plus Lite base guarding via cached UATT fast-cert metrics (phase lock, 36-band LTAS, and dynamic envelope in dB, omitting waveform lock below $\gamma_{\text{phase}}^2 \le 0.15$, with zero raw-MSE vetoes or floor early exits per `ref[qual.tiers.floors-not-stopping-criteria]`).
 
 Joint 67-row GRA fitting minimizes diagonal acoustic-sensitivity or inverse-variance row-scale weighted quadratic error $\sum_{s,r} w_{s,r}(\hat{y}_{s,r} - y_{s,r})^2$ via `RowSensitivityWeights` across Adam and `solve_linear_head_bibo_fista` rescaled by $\sqrt{w_{s,r}}$, normalizing each active row in BIBO-FISTA so small-scale sensitive slots balance large-scale outputs while zero-weight nullspace rows stay exact zero, preserving `O(P+M)` convex-hull BIBO bounds and 0-ULP StarCenter anchoring.
 
 For continuous dynamic sweeps (`MODE_A_SWEEP`, `bit 1<<2` in `STMC`, `ref[container.proj.stmc-capsule]`), Pass 4 executes primary batched end-to-end continuous 3 kHz trajectory optimization over the decoded $u(t)$ knot schedule (`R <= 36` uniform knot grid linear interpolation onto every 16-sample tick) paired with sampled stationary coreset stems under StarCenter Mode-0 lock and `O(P+M)` convex-hull BIBO clamping (`ref[train.audit.phase1.clamp-stability]`).
 
-For deterministic initialization or CPU fallback against envelope/phase decorrelation without hurting coherent waveshapers, Pass 4 retains the two-pass multiband Wiener filter (`ref[repo.code.constant-eval-and-derivations]`), starting Pass 1 under pure waveform MSE (`w_band` = 0.0).
-
-With $\varepsilon = 10^{-12}$ over active evaluation samples comparing target `y_wet` against StarCenter Ultra and Lite renders `y_star,U` and `y_star,L`, averaging mono or stereo channel energies gives:
-
-$$E_{\text{star}} = \frac{1}{2}(E_{\text{star},U} + E_{\text{star},L}), \qquad \mathrm{oct}_{\text{tot}} = \frac{1}{2}\log_2\frac{E_{\text{wet}} + \varepsilon}{E_{\text{star}} + \varepsilon}, \qquad \rho_{\text{wave}} = \frac{\langle y_{\text{wet}}, y_{\text{star},U}\rangle}{2\sqrt{E_{\text{wet}} E_{\text{star},U}} + 2\varepsilon} + \frac{\langle y_{\text{wet}}, y_{\text{star},L}\rangle}{2\sqrt{E_{\text{wet}} E_{\text{star},L}} + 2\varepsilon}$$
-
-Pass 1 renders Ultra output $y_{\text{mdl},1,U}$ and Lite output $y_{\text{mdl},1,L}$, yielding broadband Pass-1 energy $E_{\text{mdl},1}$, per-band Pass-1 energy $E_{\text{mdl},1,b}$, and per-band error $\mathrm{oct}_{\text{err},1,b}$ across bands $b \in \lbrace \text{sub}, \text{lm}, \text{pres}, \text{hi} \rbrace$:
-
-$$E_{\text{mdl},1} = \frac{1}{2}(E_{\text{mdl},1,U} + E_{\text{mdl},1,L}), \qquad E_{\text{mdl},1,b} = \frac{1}{2}(E_{\text{mdl},1,U,b} + E_{\text{mdl},1,L,b}), \qquad \mathrm{oct}_{\text{err},1,b} = \frac{1}{2}\log_2\frac{E_{\text{mdl},1,b} + \varepsilon}{E_{\text{wet},b} + \varepsilon}$$
-
-When `oct_tot > -2.5` oct and `rho_wave > -0.15`, Pass-2 4-band Wiener recovery triggers if Pass-1 broadband error $\mathrm{oct}_{\text{err},1} = \frac{1}{2}\log_2((E_{\text{mdl},1} + \varepsilon)/(E_{\text{wet}} + \varepsilon)) < -0.55\text{ oct}$ or any single band (`sub`, `lm`, `pres`, `hi`) satisfies all three band-collapse gating predicates:
-
-$$E_{\text{wet},b} \ge 0.05 \sum_{b'} E_{\text{wet},b'}, \qquad \rho_b = \frac{1}{2}(\rho_{b,U} + \rho_{b,L}) < 0.65, \qquad \mathrm{oct}_{\text{err},1,b} < -0.55\text{ oct}$$
-
-Here `ACTIVE_BAND_MIN_ENERGY_FRAC = 0.05` excludes low-energy bands, and `BAND_PHASE_DECORR_RHO_MAX = 0.65` caps tier-averaged per-band waveform correlation $\rho_b$ across Ultra and Lite Pass-1 correlations $\rho_{b,U}$ and $\rho_{b,L}$ so coherent waveshapers stay under pure waveform MSE.
-
-When triggered, Pass 2 sets $w_{\text{band}} = 2.5$ (`FOUR_BAND_RMS_MATCH_WEIGHT`) and adds the tier-averaged 4-band envelope penalty (`0.25 * 2.5` factor across both tiers):
-
-$$\mathcal{L}_{\text{band}} = 0.25 w_{\text{band}} \sum_b \Big(\big(\sqrt{E_{\text{wet},b}} - \sqrt{E_{\text{mdl},U,b}}\big)^2 + \big(\sqrt{E_{\text{wet},b}} - \sqrt{E_{\text{mdl},L,b}}\big)^2\Big)$$
-
-Band energies across Pass 1 and Pass 2 evaluate the shared 4-band TPT-SVF bank over generic input signal $s[n]$ applied to $y_{\text{wet}}$, $y_{\text{mdl},U}$, and $y_{\text{mdl},L}$ at $f_s = 48{,}000\text{ Hz}$ using a 1-pole TPT lowpass at $f_{\text{sub}} = 250\text{ Hz}$ and a parallel 2-pole TPT-SVF at $f_{\text{mid}} = 1{,}800\text{ Hz}$, $Q = 0.8$, and $k = 1 / Q = 1.25$:
-
-$$g_{\text{sub}} = \tan\left(\frac{\pi \cdot 250}{f_s}\right), \qquad G_{\text{sub}} = \frac{g_{\text{sub}}}{1 + g_{\text{sub}}}, \qquad v_{\text{sub}}[n] = G_{\text{sub}}\big(s[n] - s_{\text{sub}}[n-1]\big), \qquad b_{\text{sub}}[n] = v_{\text{sub}}[n] + s_{\text{sub}}[n-1]$$
-$$g_{\text{mid}} = \tan\left(\frac{\pi \cdot 1800}{f_s}\right), \qquad k = 1.25, \qquad a_1 = \frac{1}{1 + g_{\text{mid}}(g_{\text{mid}} + k)}, \qquad a_2 = g_{\text{mid}} a_1, \qquad a_3 = g_{\text{mid}} a_2$$
-$$v_3[n] = s[n] - s_2[n-1], \qquad v_1[n] = a_1 s_1[n-1] + a_2 v_3[n], \qquad v_2[n] = s_2[n-1] + a_2 s_1[n-1] + a_3 v_3[n]$$
-$$b_{\text{lm}}[n] = v_2[n] - b_{\text{sub}}[n], \qquad b_{\text{pres}}[n] = k v_1[n], \qquad b_{\text{hi}}[n] = s[n] - k v_1[n] - v_2[n]$$
-
-State updates use exact trapezoidal integrators $s_{\text{sub}}[n] = b_{\text{sub}}[n] + v_{\text{sub}}[n]$, $s_1[n] = 2 v_1[n] - s_1[n-1]$, and $s_2[n] = 2 v_2[n] - s_2[n-1]$, guaranteeing algebraic partition of unity $b_{\text{sub}}[n] + b_{\text{lm}}[n] + b_{\text{pres}}[n] + b_{\text{hi}}[n] = s[n]$ and restoring multiband energies $E_{\text{wet},b}$, $E_{\text{mdl},U,b}$, and $E_{\text{mdl},L,b}$ across bands $b \in \lbrace \text{sub}, \text{lm}, \text{pres}, \text{hi} \rbrace$.
+For multi-pass Stage-C and Pass-4 projection without hurting coherent waveshapers, Pass 1 executes composite UATT optimization with raw waveform `w_mse` fixed at zero (`MseOnly` and non-zero `w_mse` are forbidden in production solvers). Whenever Pass-1 4-band phase correlation indicates phase decorrelation via `rho_wave` collapse or per-band $\rho_b < 0.65$, Pass 2 keeps the unblended target waveform and re-optimizes with Domain 7 waveform phase lock disabled (`w_phase_lock = 0.0`, `w_mse = 0.0`), avoiding time-domain Wiener waveform re-blending.
 
 ### 2.5 Pass 5 — Deterministic Host Parity Pass, Certification & Container Emission
 

@@ -172,7 +172,7 @@ impl SonaModelF64 {
     /// Initializes a zero-DC neutral black-box `SonaModelF64` at `sample_rate_hz`.
     #[must_use]
     pub fn new(sample_rate_hz: f64) -> Self {
-        let sr = sanitize_clamp(sample_rate_hz, 44_100.0, 96_000.0, 48_000.0);
+        let sr = sanitize_clamp(sample_rate_hz, 44_100.0, 192_000.0, 48_000.0);
         Self {
             sample_rate_hz: sr,
             core_quads: [CoreQuadF64::default(); NUM_CORE_QUADS_ULTRA],

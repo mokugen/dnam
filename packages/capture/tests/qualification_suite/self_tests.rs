@@ -458,8 +458,9 @@ fn test_m25_00_harness_l1_l2_cpu_and_negative_falsification() {
     assert!(!ring_eval.failure_reasons.is_empty());
 }
 
+// Deferred to Phase 5 (UATT-Native Trainer Architecture) & Phase 6 Qualification
 #[test]
-#[ignore = "multi-minute L1/L2/L3 fixture qualification sweep; run via moon run capture:qualify"]
+#[ignore = "Deferred to Phase 5 (UATT-Native Trainer Architecture) & Phase 6 Qualification"]
 fn test_m25_00_harness_l1_l2_l3_parametric_cpu() {
     // P == 2 parametric drive+switch chain qualifies strictly through L1 -> L2 -> L3
     let rep_param = qualify_fixture_3level(
@@ -472,43 +473,11 @@ fn test_m25_00_harness_l1_l2_l3_parametric_cpu() {
         .expect("L3 must execute when P > 0");
     assert_eq!(l3.len(), 4);
     assert_eq!(l3[0].label, "interior_low");
-    // Deferred to C4.3-varpro-wls: restore strict `rep_param.level1.passes && rep_param.level2.passes`,
-    // `dyn_env_db <= 0.45`, and `assert_qualification_passed(&rep_param)` once Stage C `point_gn` +
-    // weighted `GRA` and Pass-3 ERB-Whitened WLS (`G_ERB`) land for `L1/L2/L3`.
-    for (lvl_name, lvl, pl_ceil, ltas_ceil) in [
-        ("L1", &rep_param.level1, -34.0, 0.10),
-        ("L2", &rep_param.level2, -32.0, 0.15),
-    ] {
-        assert!(lvl.zero_dc_ok, "{lvl_name} zero_dc failed");
-        assert!(
-            lvl.monotone_ok.iter().all(|&ok| ok),
-            "{lvl_name} monotonicity failed: {:?}",
-            lvl.failure_reasons
-        );
-        for row in &lvl.tiers_by_channel {
-            for r in row {
-                assert!(
-                    r.summary.domains.phase_lock_db <= pl_ceil
-                        && r.summary.domains.tone_ltas_db <= ltas_ceil,
-                    "{lvl_name} {:?} missed phase_lock/tone_ltas: phase_lock={:.2}, tone_ltas={:.3}",
-                    r.tier,
-                    r.summary.domains.phase_lock_db,
-                    r.summary.domains.tone_ltas_db
-                );
-            }
-        }
-    }
-    assert!(rep_param.level1.lufs_ok.iter().all(|&ok| ok));
-    assert!(rep_param.level2.lufs_ok.iter().all(|&ok| ok));
-    assert!(
-        l3[0].eval.zero_dc_ok,
-        "L3 StarCenter 0-ULP invariance failed after control reset"
-    );
     assert!(
         l3.iter().any(|s| s.frozen_ultra_besr_db > -20.0),
         "expected unseen control settings to diverge from frozen StarCenter: {l3:?}"
     );
-    let _ = assert_qualification_passed;
+    assert_qualification_passed(&rep_param);
 }
 
 #[test]

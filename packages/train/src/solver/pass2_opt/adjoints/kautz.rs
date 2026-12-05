@@ -11,7 +11,7 @@ const KAUTZ_R_MIN: f64 = 0.25;
 /// Maximum stable Kautz pole radius enforced by `dnam-vm` runtime hydration.
 const KAUTZ_R_MAX: f64 = 0.9995;
 /// Pre-ZOH radius clamp matching `dnam-vm::graph::convolver::kautz::KAUTZ_R_ZOH_PRE_MAX`.
-const KAUTZ_R_ZOH_PRE_MAX: f64 = 0.99945;
+pub(crate) const KAUTZ_R_ZOH_PRE_MAX: f64 = 0.9985;
 /// Maximum Kautz pole angle enforced by `dnam-vm`.
 const KAUTZ_THETA_MAX: f64 = PI - 1.0e-4;
 /// Minimum post-ZOH Kautz pole angle enforced by `dnam-vm`.

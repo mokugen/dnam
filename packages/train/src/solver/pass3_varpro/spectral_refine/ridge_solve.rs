@@ -1,10 +1,14 @@
-//! Scale-invariant Marquardt diagonal-ridge `uplo='U'` linear solvers, `+6 dB` BIBO checks,
-//! and channel MSE / HF-MSE evaluators for Pass-3 `VarPro` (`ref[train.pipeline.nested-varpro-schur]`).
+//! Scale-invariant Marquardt diagonal-ridge `uplo='U'` linear solvers and `+6 dB` BIBO checks
+//! for Pass-3 `VarPro` (`ref[train.pipeline.nested-varpro-schur]`).
 
 use crate::control::clamp::{MAX_GAIN_6DB_LIN, evaluate_readout_spectral_magnitudes};
 use crate::error::TrainError;
 use crate::linalg::cholesky::{factorize_uplo_u_cholesky_exact_no_ridge, solve_factorized_uplo_u};
 use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
+
+use super::super::features::fir_basis::{
+    HostFirLinearBasis, extract_fir_taps_from_weights, fir_tap_col_map, tier_prep_len,
+};
 
 /// Safe pre-snap magnitude ceiling leaving headroom inside the `[-8.0, +8.0]` readout wire range.
 pub(super) const MAX_READOUT_ABS_BEFORE_SNAP: f64 = 7.5;
@@ -24,78 +28,6 @@ const _: () = assert!(
         && OUTLIER_DIAG_RATIO_CAP >= 16.0
         && OUTLIER_DIAG_RATIO_CAP <= 1_024.0
 );
-
-/// Evaluates mean-squared error across `tgts_post` for one channel weight vector of length `dim`.
-pub(in super::super) fn compute_channel_mse(
-    weights: &[f64],
-    feats_post: &[f32],
-    tgts_post: &[f32],
-    dim: usize,
-) -> f64 {
-    const BLOCK: usize = 1024;
-    let n = tgts_post.len();
-    let m = n.max(1);
-    let mut sq = 0.0_f64;
-    let mut pred = [0.0_f64; BLOCK];
-    for t0 in (0..n).step_by(BLOCK) {
-        let len = (n - t0).min(BLOCK);
-        pred[..len].fill(0.0);
-        for (c, &wc) in weights.iter().enumerate().take(dim) {
-            if wc == 0.0 {
-                continue;
-            }
-            let col = &feats_post[c * n + t0..c * n + t0 + len];
-            for (dst, &fv) in pred[..len].iter_mut().zip(col) {
-                *dst += wc * f64::from(fv);
-            }
-        }
-        for (&tgt, &p) in tgts_post[t0..t0 + len].iter().zip(&pred[..len]) {
-            let d = f64::from(tgt) - p;
-            sq += d * d;
-        }
-    }
-    sq / (m as f64)
-}
-
-/// Evaluates first-difference high-frequency error MSE `mean((e[t] - e[t-1])^2)` across
-/// `tgts_post` for comparing `1x` Lite vs `2x` Full high-frequency fidelity.
-pub(in super::super) fn compute_channel_hf_mse(
-    weights: &[f64],
-    feats_post: &[f32],
-    tgts_post: &[f32],
-    dim: usize,
-) -> f64 {
-    const BLOCK: usize = 1024;
-    let n = tgts_post.len();
-    if n < 2 {
-        return 0.0;
-    }
-    let mut prev_err = 0.0_f64;
-    let mut sq = 0.0_f64;
-    let mut pred = [0.0_f64; BLOCK];
-    for t0 in (0..n).step_by(BLOCK) {
-        let len = (n - t0).min(BLOCK);
-        pred[..len].fill(0.0);
-        for (c, &wc) in weights.iter().enumerate().take(dim) {
-            if wc == 0.0 {
-                continue;
-            }
-            let col = &feats_post[c * n + t0..c * n + t0 + len];
-            for (dst, &fv) in pred[..len].iter_mut().zip(col) {
-                *dst += wc * f64::from(fv);
-            }
-        }
-        for (i, (&tgt, &p)) in tgts_post[t0..t0 + len].iter().zip(&pred[..len]).enumerate() {
-            let err = f64::from(tgt) - p;
-            if t0 + i > 0 {
-                let de = err - prev_err;
-                sq += de * de;
-            }
-            prev_err = err;
-        }
-    }
-    sq / ((n - 1) as f64)
-}
 
 /// Computes the median positive Gram diagonal across `0..dim` so extreme-gain outlier columns
 /// (e.g., `ParaLRU` envelopes) never inflate regularization on small-scale `FIR` / `odd` columns.
@@ -160,16 +92,14 @@ pub(super) fn build_scale_invariant_diag_ridge(
     (diag_ridge, scalar_ridge)
 }
 
-/// Solves `(G + diag(diag_ridge)) w = rhs` in `f64` from packed `uplo='U'` storage under
-/// scale-invariant Marquardt diagonal regularization at relative scale `rel`.
-pub(in super::super) fn solve_diag_ridge_uplo_u(
+fn solve_diag_ridge_with_factor(
     gram: &[f64],
     rhs: &[f64],
     dim: usize,
     rel: f64,
-) -> Result<Vec<f64>, TrainError> {
+) -> Result<(Vec<f64>, Vec<f64>), TrainError> {
     if dim == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let packed = uplo_u_packed_len(dim);
     if gram.len() < packed || rhs.len() < dim {
@@ -185,9 +115,101 @@ pub(in super::super) fn solve_diag_ridge_uplo_u(
         g_reg[uplo_u_index(j, j)] += rj;
     }
     let r_upper = factorize_uplo_u_cholesky_exact_no_ridge(dim, &g_reg)?;
-    solve_factorized_uplo_u(dim, &r_upper, &rhs[..dim])
+    let sol = solve_factorized_uplo_u(dim, &r_upper, &rhs[..dim])?;
+    Ok((sol, r_upper))
 }
 
+/// Solves `(G + diag(diag_ridge)) w = rhs` in `f64` from packed `uplo='U'` storage under
+/// scale-invariant Marquardt diagonal regularization at relative scale `rel`.
+pub(in super::super) fn solve_diag_ridge_uplo_u(
+    gram: &[f64],
+    rhs: &[f64],
+    dim: usize,
+    rel: f64,
+) -> Result<Vec<f64>, TrainError> {
+    solve_diag_ridge_with_factor(gram, rhs, dim, rel).map(|(sol, _)| sol)
+}
+
+/// Optional Pass-3 FIR tap layout specification used to bound combined `direct + pre_conv * FIR`
+/// high-frequency/Nyquist gain against unexcited-band ringing (`>= 0.85 * pi`).
+#[derive(Clone, Copy, Debug)]
+pub(in super::super) struct LinearFirCheck {
+    pub tier_idx: usize,
+    pub active_fir_taps: usize,
+    pub pre_conv_u_gain: f64,
+}
+
+pub(in super::super) fn fir_nyquist_band_within_6db(
+    weights: &[f64],
+    ro_pole_48k: f64,
+    sr_hz: f64,
+    fc: LinearFirCheck,
+) -> bool {
+    let capped_taps = fc.active_fir_taps.min(128);
+    if capped_taps == 0 || weights.len() < 2 {
+        return true;
+    }
+    let fir = extract_fir_taps_from_weights(weights, fc.tier_idx, capped_taps);
+    let pc = if fc.pre_conv_u_gain.is_finite() {
+        fc.pre_conv_u_gain
+    } else {
+        0.0
+    };
+    let sr = if sr_hz.is_finite() && sr_hz > 0.0 {
+        sr_hz
+    } else {
+        48_000.0
+    };
+    let host_ir_storage;
+    let host_ir: &[f64] = if (sr - 48_000.0).abs() <= 1.0e-6 {
+        &fir[..capped_taps]
+    } else {
+        let basis = HostFirLinearBasis::new(sr, tier_prep_len(fc.tier_idx, capped_taps));
+        host_ir_storage = basis.host_ir_for_weights(&fir[..capped_taps]);
+        &host_ir_storage
+    };
+    let ro_48k = if ro_pole_48k.is_finite() {
+        ro_pole_48k.clamp(0.0, 0.999_99)
+    } else {
+        0.0
+    };
+    let ro = if ro_48k <= 0.0 {
+        0.0
+    } else if (sr - 48_000.0).abs() <= 1.0e-6 {
+        ro_48k
+    } else {
+        ro_48k.powf(48_000.0 / sr).clamp(0.0, 0.999_99)
+    };
+    let (g_dir, g_hp) = (weights[0], weights[1]);
+    for &frac in &[0.85_f64, 0.90, 0.95, 1.0] {
+        let w = frac * core::f64::consts::PI;
+        let (s, c) = w.sin_cos();
+        let nr = ro * (1.0 - c);
+        let ni = ro * s;
+        let dr = 1.0 - ro * c;
+        let di = ro * s;
+        let denom = (dr * dr + di * di).max(1.0e-18);
+        let hp_re = (nr * dr + ni * di) / denom;
+        let hp_im = (ni * dr - nr * di) / denom;
+        let (mut fr, mut fi) = (0.0_f64, 0.0_f64);
+        for (k, &hk) in host_ir.iter().enumerate() {
+            if hk != 0.0 {
+                let (sk, ck) = (w * (k as f64)).sin_cos();
+                fr += hk * ck;
+                fi -= hk * sk;
+            }
+        }
+        let h_re = g_dir + g_hp * hp_re + pc * fr;
+        let h_im = g_hp * hp_im + pc * fi;
+        let mag = (h_re * h_re + h_im * h_im).sqrt();
+        if !mag.is_finite() || mag > MAX_GAIN_6DB_LIN {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
 /// Checks wire amplitude & `+6 dB` readout spectral ceiling (`[MAX_GAIN_6DB_LIN]`).
 #[inline]
 pub(super) fn within_6db_and_bounds(
@@ -195,6 +217,17 @@ pub(super) fn within_6db_and_bounds(
     ro_pole_48k: f64,
     sr_hz: f64,
     max_abs_bound: f64,
+) -> bool {
+    within_6db_and_bounds_with_fir(weights, ro_pole_48k, sr_hz, max_abs_bound, None)
+}
+
+#[inline]
+pub(super) fn within_6db_and_bounds_with_fir(
+    weights: &[f64],
+    ro_pole_48k: f64,
+    sr_hz: f64,
+    max_abs_bound: f64,
+    fir_check: Option<LinearFirCheck>,
 ) -> bool {
     if weights.len() < 2
         || weights
@@ -209,9 +242,18 @@ pub(super) fn within_6db_and_bounds(
     }
     let mags =
         evaluate_readout_spectral_magnitudes(&[weights[0], weights[1]], ro_pole_48k, sr_hz, 16);
-    mags.iter().all(|&v| v.is_finite() && v <= MAX_GAIN_6DB_LIN)
+    if !mags.iter().all(|&v| v.is_finite() && v <= MAX_GAIN_6DB_LIN) {
+        return false;
+    }
+    if let Some(fc) = fir_check
+        && !fir_nyquist_band_within_6db(weights, ro_pole_48k, sr_hz, fc)
+    {
+        return false;
+    }
+    true
 }
 
+#[cfg(test)]
 /// Solves a prefix sub-system `(gram[..packed(dim)], rhs[..dim])` with escalating
 /// scale-invariant Marquardt diagonal regularization `rel in [1e-5 .. 1e4]` until weights remain
 /// well-conditioned inside `[-7.5, +7.5]`, respect the BIBO `l1` norm ceiling, and respect `+6 dB`,
@@ -223,6 +265,17 @@ pub(in super::super) fn solve_bounded_uplo_u(
     ro_pole_48k: f64,
     sr_hz: f64,
 ) -> Result<(Vec<f64>, f64), TrainError> {
+    solve_bounded_uplo_u_with_fir(gram, rhs, dim, ro_pole_48k, sr_hz, None)
+}
+
+pub(in super::super) fn solve_bounded_uplo_u_with_fir(
+    gram: &[f64],
+    rhs: &[f64],
+    dim: usize,
+    ro_pole_48k: f64,
+    sr_hz: f64,
+    fir_check: Option<LinearFirCheck>,
+) -> Result<(Vec<f64>, f64), TrainError> {
     let packed = uplo_u_packed_len(dim);
     let g_sub = &gram[..packed];
     let r_sub = &rhs[..dim];
@@ -232,10 +285,29 @@ pub(in super::super) fn solve_bounded_uplo_u(
     for &rel in &[
         1.0e-5_f64, 1.0e-4, 1.0e-3, 1.0e-2, 1.0e-1, 1.0, 10.0, 100.0, 1.0e3, 1.0e4,
     ] {
-        if let Ok(sol) = solve_diag_ridge_uplo_u(g_sub, r_sub, dim, rel) {
+        if let Ok((mut sol, r_upper)) = solve_diag_ridge_with_factor(g_sub, r_sub, dim, rel) {
+            if let Some(fc) = fir_check
+                && fc.active_fir_taps > 0
+                && (sr_hz - 48_000.0).abs() > 1.0e-6
+            {
+                let mut fir = extract_fir_taps_from_weights(&sol, fc.tier_idx, fc.active_fir_taps);
+                let basis =
+                    HostFirLinearBasis::new(sr_hz, tier_prep_len(fc.tier_idx, fc.active_fir_taps));
+                if !basis.compensate_fir_for_vm_dc_norm(&mut fir, fc.active_fir_taps) {
+                    let tap_cols = fir_tap_col_map(fc.tier_idx, fc.active_fir_taps);
+                    let _ =
+                        basis.dc_constraint_vector_and_enforce(&mut sol, &r_upper, dim, &tap_cols);
+                }
+            }
             last_rel = rel;
             last_sol = sol;
-            if within_6db_and_bounds(&last_sol, ro_pole_48k, sr_hz, MAX_READOUT_ABS_BEFORE_SNAP) {
+            if within_6db_and_bounds_with_fir(
+                &last_sol,
+                ro_pole_48k,
+                sr_hz,
+                MAX_READOUT_ABS_BEFORE_SNAP,
+                fir_check,
+            ) {
                 return Ok((last_sol, rel));
             }
         }

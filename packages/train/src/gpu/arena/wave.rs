@@ -25,13 +25,14 @@ use crate::error::TrainError;
 use crate::planner::{MAX_WEBGPU_BINDING_BYTES, WAVE_STREAMING_MAX_FRAMES};
 use crate::runner::types::{WaveCoreCascadeInput, WaveCoreCascadeOutput};
 
-/// Maximum frames per chunk for forward-only (`!write_checkpoints`) wave cascades (`512` tiles =
-/// `131,072` frames; `10`-quad `feature_outputs` = `120 MiB <= 128 MiB`), cutting `wgpu` staging
-/// roundtrips from `~8` down to `1` on full-coreset solves.
-const WAVE_STREAMING_FORWARD_NO_CKPT_MAX_FRAMES: usize = WAVE_STREAMING_MAX_FRAMES;
+/// Maximum frames per chunk in wave-batched cascades (`8` tiles = `2,048` frames), bounding
+/// per-command-buffer Metal execution under multi-process GPU contention.
+pub(super) const WAVE_METAL_CHUNK_MAX_FRAMES: usize = 8 * TILE_FRAMES;
 const _: () = assert!(
-    (10 * WAVE_STREAMING_FORWARD_NO_CKPT_MAX_FRAMES * FEATURE_VEC4_STRIDE * 16) as u64
-        <= MAX_WEBGPU_BINDING_BYTES
+    WAVE_METAL_CHUNK_MAX_FRAMES == 2_048
+        && WAVE_METAL_CHUNK_MAX_FRAMES <= WAVE_STREAMING_MAX_FRAMES
+        && (10 * WAVE_METAL_CHUNK_MAX_FRAMES * FEATURE_VEC4_STRIDE * 16) as u64
+            <= MAX_WEBGPU_BINDING_BYTES
 );
 
 #[derive(Clone, Copy)]
@@ -211,11 +212,7 @@ pub(super) fn run_wave_core_cascade(
     let dev = ctx.device();
     let queue = ctx.queue();
     let mut st_guard = arena.lock_state();
-    let stream_cap = if input.write_checkpoints {
-        WAVE_STREAMING_MAX_FRAMES
-    } else {
-        WAVE_STREAMING_FORWARD_NO_CKPT_MAX_FRAMES
-    };
+    let stream_cap = WAVE_METAL_CHUNK_MAX_FRAMES;
     let resident = num_frames <= stream_cap
         && cascade_chunk_fits(
             &st_guard,
@@ -320,153 +317,164 @@ pub(super) fn run_wave_core_cascade(
             let ckpt_bytes = cur_q * local_tiles * TILE_CKPT_VEC4_STRIDE * 16;
             let need_ckpt_rb = input.write_checkpoints || has_next;
 
-            let (encoder, staging) = {
-                let st = &mut *st_guard;
-                let alloc = &mut st.allocated_bytes;
-                let b_in =
-                    st.core_inputs
-                        .ensure_storage(dev, in_bytes as u64, cap, budget, alloc)?;
-                let b_params = st.quad_params.ensure_storage(
+            let st = &mut *st_guard;
+            let b_in = st.core_inputs.ensure_storage(
+                dev,
+                in_bytes as u64,
+                cap,
+                budget,
+                &mut st.allocated_bytes,
+            )?;
+            let b_params = st.quad_params.ensure_storage(
+                dev,
+                size_of_val(sub_params) as u64,
+                cap,
+                budget,
+                &mut st.allocated_bytes,
+            )?;
+            let b_ckpt = st.tile_checkpoints.ensure_storage(
+                dev,
+                ckpt_bytes as u64,
+                cap,
+                budget,
+                &mut st.allocated_bytes,
+            )?;
+            let b_feat = st.feature_outputs.ensure_storage(
+                dev,
+                feat_bytes as u64,
+                cap,
+                budget,
+                &mut st.allocated_bytes,
+            )?;
+            let b_dummy =
+                st.dummy_tiny
+                    .ensure_storage(dev, 16, cap, budget, &mut st.allocated_bytes)?;
+            let b_desc = if active_tiles == 0 {
+                b_dummy.clone()
+            } else {
+                let s = &input.tile_descriptors[..active_tiles * TILE_DESC_VEC4_STRIDE];
+                let b = st.tile_descriptors.ensure_storage(
                     dev,
-                    size_of_val(sub_params) as u64,
+                    size_of_val(s) as u64,
                     cap,
                     budget,
-                    alloc,
+                    &mut st.allocated_bytes,
                 )?;
-                let b_ckpt = st.tile_checkpoints.ensure_storage(
-                    dev,
-                    ckpt_bytes as u64,
-                    cap,
-                    budget,
-                    alloc,
-                )?;
-                let b_feat = st.feature_outputs.ensure_storage(
-                    dev,
-                    feat_bytes as u64,
-                    cap,
-                    budget,
-                    alloc,
-                )?;
-                let b_dummy = st.dummy_tiny.ensure_storage(dev, 16, cap, budget, alloc)?;
-                let b_desc = if active_tiles == 0 {
-                    b_dummy.clone()
-                } else {
-                    let s = &input.tile_descriptors[..active_tiles * TILE_DESC_VEC4_STRIDE];
-                    let b = st.tile_descriptors.ensure_storage(
-                        dev,
-                        size_of_val(s) as u64,
-                        cap,
-                        budget,
-                        alloc,
-                    )?;
-                    aligned_upload(queue, &b, s);
-                    b
-                };
+                aligned_upload(queue, &b, s);
+                b
+            };
 
-                aligned_upload(queue, &b_in, &local_in);
-                aligned_upload(queue, &b_params, sub_params);
-                if let Some(ref seed) = seed_ckpts {
-                    aligned_upload(queue, &b_ckpt, seed);
+            aligned_upload(queue, &b_in, &local_in);
+            aligned_upload(queue, &b_params, sub_params);
+            if let Some(ref seed) = seed_ckpts {
+                aligned_upload(queue, &b_ckpt, seed);
+            }
+
+            let mut encoder = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("arena_wave_cascade"),
+            });
+            if seed_ckpts.is_none() {
+                encoder.clear_buffer(&b_ckpt, 0, Some(ckpt_bytes as u64));
+            }
+            encoder.clear_buffer(&b_feat, 0, Some(feat_bytes as u64));
+
+            let last_active_block = (0..4_u32)
+                .rfind(|&b| block_quad_count(b as usize, num_quads) > 0)
+                .unwrap_or(0);
+            for block_idx in 0..4_u32 {
+                let wg_x = block_quad_count(block_idx as usize, num_quads);
+                if wg_x == 0 {
+                    continue;
                 }
-
-                let mut encoder = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("arena_wave_cascade"),
-                });
-                if seed_ckpts.is_none() {
-                    encoder.clear_buffer(&b_ckpt, 0, Some(ckpt_bytes as u64));
-                }
-                encoder.clear_buffer(&b_feat, 0, Some(feat_bytes as u64));
-
-                for block_idx in 0..4_u32 {
-                    let wg_x = block_quad_count(block_idx as usize, num_quads);
-                    if wg_x == 0 {
-                        continue;
-                    }
-                    if block_idx > 0 && active_tiles > 0 {
-                        let mix_u = TileMixUniforms {
-                            num_frames: local_frames as u32,
-                            num_tiles: local_tiles as u32,
-                            num_active_tiles: active_tiles as u32,
-                            dir_mode: TILE_MIX_DIR_FORWARD,
-                            num_stems: cur_stems as u32,
-                            block_wave: block_idx,
-                            num_quads: num_quads as u32,
-                            _pad1: 0,
-                        };
-                        create_and_record_pass(
-                            dev,
-                            &mut encoder,
-                            &pipe_mix,
-                            "wave_mix_fwd",
-                            (wg_x as u32, local_tiles as u32, cur_stems as u32),
-                            mix_u.as_bytes(),
-                            &[&b_in, &b_desc, &b_feat, &b_dummy, &b_dummy],
-                        );
-                    }
-                    let scan_u = FusedScanUniforms {
+                if block_idx > 0 && active_tiles > 0 {
+                    let mix_u = TileMixUniforms {
                         num_frames: local_frames as u32,
                         num_tiles: local_tiles as u32,
-                        num_quads: num_quads as u32,
+                        num_active_tiles: active_tiles as u32,
+                        dir_mode: TILE_MIX_DIR_FORWARD,
                         num_stems: cur_stems as u32,
-                        tile_start: u32::from(has_prev),
-                        soft_rect_eps: input.soft_rect_eps,
-                        tiny_crossing_eps: input.tiny_crossing_eps,
-                        block_idx: block_idx | fp_flag,
+                        block_wave: block_idx,
+                        num_quads: num_quads as u32,
+                        _pad1: 0,
                     };
                     create_and_record_pass(
                         dev,
                         &mut encoder,
-                        &pipe_scan,
-                        "wave_fused_scan",
-                        (wg_x as u32, 1, cur_stems as u32),
-                        scan_u.as_bytes(),
-                        &[&b_in, &b_params, &b_ckpt, &b_feat],
+                        &pipe_mix,
+                        "wave_mix_fwd",
+                        (wg_x as u32, local_tiles as u32, cur_stems as u32),
+                        mix_u.as_bytes(),
+                        &[&b_in, &b_desc, &b_feat, &b_dummy, &b_dummy],
                     );
                 }
-
-                let limits = ArenaLimits {
-                    cap_bytes: cap,
-                    budget_bytes: budget,
+                let scan_u = FusedScanUniforms {
+                    num_frames: local_frames as u32,
+                    num_tiles: local_tiles as u32,
+                    num_quads: num_quads as u32,
+                    num_stems: cur_stems as u32,
+                    tile_start: u32::from(has_prev),
+                    soft_rect_eps: input.soft_rect_eps,
+                    tiny_crossing_eps: input.tiny_crossing_eps,
+                    block_idx: block_idx | fp_flag,
                 };
-                let mut rbs = Vec::with_capacity(3);
-                if need_in_rb {
-                    let rb_in = encode_readback_copy(
-                        dev,
-                        &mut encoder,
-                        &b_in,
-                        &mut st.readbacks[0],
-                        in_bytes,
-                        limits,
-                        &mut st.allocated_bytes,
-                    )?;
-                    rbs.push(rb_in);
-                }
-                let rb_feat = encode_readback_copy(
+                create_and_record_pass(
                     dev,
                     &mut encoder,
-                    &b_feat,
-                    &mut st.readbacks[1],
-                    feat_bytes,
+                    &pipe_scan,
+                    "wave_fused_scan",
+                    (wg_x as u32, 1, cur_stems as u32),
+                    scan_u.as_bytes(),
+                    &[&b_in, &b_params, &b_ckpt, &b_feat],
+                );
+                if block_idx < last_active_block && local_tiles > 4 {
+                    let _ = finish_readbacks(ctx, encoder, Vec::new(), st)?;
+                    encoder = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("arena_wave_cascade"),
+                    });
+                }
+            }
+
+            let limits = ArenaLimits {
+                cap_bytes: cap,
+                budget_bytes: budget,
+            };
+            let mut rbs = Vec::with_capacity(3);
+            if need_in_rb {
+                let rb_in = encode_readback_copy(
+                    dev,
+                    &mut encoder,
+                    &b_in,
+                    &mut st.readbacks[0],
+                    in_bytes,
                     limits,
                     &mut st.allocated_bytes,
                 )?;
-                rbs.push(rb_feat);
-                if need_ckpt_rb {
-                    let rb_ckpt = encode_readback_copy(
-                        dev,
-                        &mut encoder,
-                        &b_ckpt,
-                        &mut st.readbacks[2],
-                        ckpt_bytes,
-                        limits,
-                        &mut st.allocated_bytes,
-                    )?;
-                    rbs.push(rb_ckpt);
-                }
-                (encoder, rbs)
-            };
+                rbs.push(rb_in);
+            }
+            let rb_feat = encode_readback_copy(
+                dev,
+                &mut encoder,
+                &b_feat,
+                &mut st.readbacks[1],
+                feat_bytes,
+                limits,
+                &mut st.allocated_bytes,
+            )?;
+            rbs.push(rb_feat);
+            if need_ckpt_rb {
+                let rb_ckpt = encode_readback_copy(
+                    dev,
+                    &mut encoder,
+                    &b_ckpt,
+                    &mut st.readbacks[2],
+                    ckpt_bytes,
+                    limits,
+                    &mut st.allocated_bytes,
+                )?;
+                rbs.push(rb_ckpt);
+            }
 
-            let read = finish_readbacks(ctx, encoder, staging, &st_guard)?;
+            let read = finish_readbacks(ctx, encoder, rbs, st)?;
             let mut rb_idx = 0_usize;
             if need_in_rb {
                 let chunk_in = read_vec4_vec(&read[rb_idx])?;

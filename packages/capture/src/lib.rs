@@ -15,6 +15,8 @@ pub mod resampler;
 pub mod solver;
 pub mod stimulus;
 pub mod targets;
+#[cfg(test)]
+pub(crate) mod test_utils;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod whitebox;
 

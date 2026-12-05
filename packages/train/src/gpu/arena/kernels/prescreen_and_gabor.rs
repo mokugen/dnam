@@ -90,7 +90,7 @@ pub(in super::super) fn prescreen_population(
         (encoder, vec![rb])
     };
 
-    let out = finish_readbacks(ctx, encoder, staging, &st_guard)?;
+    let out = finish_readbacks(ctx, encoder, staging, &mut st_guard)?;
     drop(st_guard);
     read_f32_vec(&out[0])
 }
@@ -215,7 +215,7 @@ pub(in super::super) fn gabor_bezout_grad(
         (encoder, vec![rb_d, rb_l])
     };
 
-    let out = finish_readbacks(ctx, encoder, staging, &st_guard)?;
+    let out = finish_readbacks(ctx, encoder, staging, &mut st_guard)?;
     drop(st_guard);
     Ok(GaborBezoutOutput {
         d_loss_d_pred: read_vec2_vec(&out[0])?,
