@@ -25,7 +25,10 @@ pub use entmax::{
     Entmax15Output, INV_K_F32, INV_K_F64, SORT_NET_8, SORT_NET_16, entmax15_forward_f32_mirror,
     entmax15_forward_f64, entmax15_vjp_scores,
 };
-pub use fit::{GraControlSample, GraFitConfig, GraWireBundle, fit_and_pack_gra_audited};
+pub use fit::{
+    GraControlSample, GraFitConfig, GraWireBundle, RowSensitivityWeights, fit_and_pack_gra_audited,
+    fit_and_pack_gra_audited_with_weights, resolve_normalized_row_weights,
+};
 pub use forward::{
     GraCache, GraOutputs, GraOutputsF32, eval_gra_f32_mirror, eval_gra_f32_mirror_12ch,
     eval_gra_forward, eval_gra_forward_12ch, sigma_poly_f32, sigma_poly_f64, trust_clip_4d_f64,

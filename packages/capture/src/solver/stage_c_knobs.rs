@@ -18,28 +18,29 @@ pub(crate) use wire_patch::clear_dnam_bin_control_bus_state;
 use std::collections::{BTreeMap, BTreeSet};
 
 use dnam_engine::schema::{ControlKind, DnamError};
-use dnam_train::control::gra::{GraFitConfig, fit_and_pack_gra_audited};
+use dnam_train::control::gra::{
+    GraFitConfig, RowSensitivityWeights, fit_and_pack_gra_audited_with_weights,
+};
 use dnam_train::control::{
     ControlKindSpec, ControlSpec, FourBandTptBank, PanamaSampleRow, StageStabilityConstraint,
     StageTargetBounds, audit_phase1_controls,
 };
 use dnam_train::{TrainRunner, decode_dnam_bin_to_model};
 use dnam_vm::bin::{DnamBinView, strip_dnam_bin_to_tier};
-use dnam_vm::control::{ControlBus, Cp1ContributorSlot};
+use dnam_vm::control::{ControlBus, Cp1ContributorSlot, STAGE_TARGET_SLOTS};
 use dnam_vm::math::DefaultMathBackend;
 use dnam_vm::{SonaVm, Tier};
 use zerocopy::FromBytes;
 use zerocopy::byteorder::little_endian::F32;
 
 use self::collect::{collect_stage_c_points, ensure_star_center_anchor_gra};
-use self::panama_rows::{
-    build_panama_sample_rows_from_fitted_bus, eval_mode_a_sweep_3khz_trajectory_mse,
-};
+use self::panama_rows::build_panama_sample_rows_from_fitted_bus;
 use self::point_gn::{GraPointSeed, PointSolveInputs, PointSolveVms, solve_point_gra_sample};
 use self::wire_patch::{
     extract_view_delay_and_g_loop, patch_dnam_bin_control_bus,
     patch_lfo_skew_and_inertia_into_dnam_bin,
 };
+use crate::metrics::TargetRepeatabilityProfile;
 use crate::proj::capsules::StmcTrajectoryWindow;
 use crate::proj::schema::DnamProjManifest;
 use crate::stimulus::sealing::CORESET_A5_FRAMES_48K;
@@ -386,6 +387,46 @@ fn apply_manifest_lfo_skew_and_brake_fallback(
     patch_lfo_skew_and_inertia_into_dnam_bin(dnam_bin, &stem_lfos, &stem_skews, Some(&inertia_fit))
 }
 
+/// Options controlling [`solve_stage_c_knobs_with_options`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct StageCKnobsOptions {
+    pub active_frames_hint: usize,
+    pub clear_dynamic_w_ctrl: bool,
+    pub fast_mode: bool,
+    pub rep_profiles: Option<[TargetRepeatabilityProfile; 2]>,
+}
+
+fn resolve_stage_c_phase_coherent(
+    manifest: &DnamProjManifest,
+    rep_profiles: Option<[TargetRepeatabilityProfile; 2]>,
+) -> bool {
+    if let Some([rp_l, rp_r]) = rep_profiles {
+        let coh = if manifest.base.io_config.output_mode == "mono" {
+            rp_l.phase_coherence
+        } else {
+            rp_l.phase_coherence.min(rp_r.phase_coherence)
+        };
+        if coh.is_finite() {
+            return coh > 0.15;
+        }
+    }
+    if let Some(fp) = manifest
+        .base
+        .slimmable_tiers
+        .ultra
+        .fidelity_profile
+        .as_ref()
+    {
+        return f64::from(fp.repeatability.phase_coherence) > 0.15;
+    }
+    !manifest
+        .stems_registry
+        .iter()
+        .find(|s| s.enabled && s.is_star_center)
+        .and_then(|s| s.extracted_physics.as_ref())
+        .is_some_and(|ep| ep.law0a_ltv_flag)
+}
+
 /// Runs Stage C (`Parallel Multi-Knob & Switch Conditioning`), solving all `31` active dispatch
 /// slots, `CP1`, `"CEXT"`, `U_int`, `W_ctrl`, and Pass-4 `PANAMA` sample rows while guaranteeing
 /// bit-exact `0-ULP` invariance at `StarCenter` (`REQ-4.2`).
@@ -397,26 +438,31 @@ pub fn solve_stage_c_knobs(
     active_frames_hint: usize,
     clear_dynamic_w_ctrl: bool,
 ) -> Result<StageCKnobsOutput, DnamError> {
-    solve_stage_c_knobs_with_fast_mode(
+    solve_stage_c_knobs_with_options(
         manifest,
         dnam_bin,
         stmc_by_id,
         dry_lr,
-        active_frames_hint,
-        clear_dynamic_w_ctrl,
-        false,
+        StageCKnobsOptions {
+            active_frames_hint,
+            clear_dynamic_w_ctrl,
+            fast_mode: false,
+            rep_profiles: None,
+        },
     )
 }
 
-pub(crate) fn solve_stage_c_knobs_with_fast_mode(
+pub(crate) fn solve_stage_c_knobs_with_options(
     manifest: &DnamProjManifest,
     dnam_bin: &mut Vec<u8>,
     stmc_by_id: &BTreeMap<u32, Vec<u8>>,
     dry_lr: &[[f32; 2]],
-    active_frames_hint: usize,
-    clear_dynamic_w_ctrl: bool,
-    fast_mode: bool,
+    opts: StageCKnobsOptions,
 ) -> Result<StageCKnobsOutput, DnamError> {
+    let active_frames_hint = opts.active_frames_hint;
+    let clear_dynamic_w_ctrl = opts.clear_dynamic_w_ctrl;
+    let fast_mode = opts.fast_mode;
+    let phase_coherent = resolve_stage_c_phase_coherent(manifest, opts.rep_profiles);
     let view = DnamBinView::parse(dnam_bin).map_err(|_| DnamError::BufferTooSmall {
         expected: 128,
         actual: dnam_bin.len(),
@@ -493,6 +539,7 @@ pub(crate) fn solve_stage_c_knobs_with_fast_mode(
     let runner = TrainRunner::cpu();
 
     let mut samples = Vec::with_capacity(collected.pending.len() + 1);
+    let mut stage_slot_weights = Vec::with_capacity(collected.pending.len() + 1);
     {
         let ultra_slice = strip_dnam_bin_to_tier(dnam_bin, max_tier).map_err(map_stage_err)?;
         let lite_slice = strip_dnam_bin_to_tier(dnam_bin, Tier::Lite).map_err(map_stage_err)?;
@@ -545,7 +592,7 @@ pub(crate) fn solve_stage_c_knobs_with_fast_mode(
                     }
                 }
             }
-            let sample = solve_point_gra_sample(
+            let solved = solve_point_gra_sample(
                 PointSolveInputs {
                     runner: &runner,
                     base_ultra: &base_ultra,
@@ -554,6 +601,7 @@ pub(crate) fn solve_stage_c_knobs_with_fast_mode(
                     max_tier,
                     mono_out,
                     dual_in,
+                    phase_coherent,
                     dispatch_base16_only: false,
                     fast_mode,
                     dry_win: dry_slice,
@@ -565,10 +613,15 @@ pub(crate) fn solve_stage_c_knobs_with_fast_mode(
                 &pt_seed,
                 &mut vms,
             )?;
-            samples.push(sample);
+            samples.push(solved.sample);
+            stage_slot_weights.push(solved.stage_slot_weights);
         }
     }
+    let pre_anchor_len = samples.len();
     ensure_star_center_anchor_gra(manifest, &base_ctrls, &specs, &mut samples);
+    if samples.len() > pre_anchor_len {
+        stage_slot_weights.insert(0, [0.0; STAGE_TARGET_SLOTS]);
+    }
 
     let bundle_opt = if samples.is_empty() {
         None
@@ -578,9 +631,17 @@ pub(crate) fn solve_stage_c_knobs_with_fast_mode(
             min_tau_samp: min_base_delay,
             ..Default::default()
         };
+        let row_weights = RowSensitivityWeights::from_stage_slot_sensitivities(stage_slot_weights);
         Some(
-            fit_and_pack_gra_audited(&specs, &phase1, &samples, &tsyn_existing, cfg)
-                .map_err(map_stage_err)?,
+            fit_and_pack_gra_audited_with_weights(
+                &specs,
+                &phase1,
+                &samples,
+                &tsyn_existing,
+                cfg,
+                Some(&row_weights),
+            )
+            .map_err(map_stage_err)?,
         )
     };
 
@@ -593,21 +654,6 @@ pub(crate) fn solve_stage_c_knobs_with_fast_mode(
 
     let (stem_lfos, stem_skews, brake) = collect_manifest_lfo_skew_and_brake(manifest);
     let inertia_fit = if !collected.mode_a_sweeps.is_empty() && !dry_lr.is_empty() {
-        let post_view = DnamBinView::parse(dnam_bin).map_err(map_stage_err)?;
-        let mut vm_sweep =
-            SonaVm::<DefaultMathBackend>::from_view_owned(&post_view, max_tier, 48_000.0, false)
-                .map_err(map_stage_err)?;
-        for sweep in &collected.mode_a_sweeps {
-            let _ = eval_mode_a_sweep_3khz_trajectory_mse(
-                dnam_bin,
-                &mut vm_sweep,
-                max_tier,
-                dry_lr,
-                sweep,
-                mono_out,
-                dual_in,
-            )?;
-        }
         lfo_inertia::fit_stage_c_lfo_inertia_from_sweeps(
             &collected.mode_a_sweeps,
             dry_lr,

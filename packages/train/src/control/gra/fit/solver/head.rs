@@ -7,10 +7,10 @@ use super::super::super::adjoint::GraParamGrads;
 use super::super::super::bibo::audit_gra_bibo_hull_12ch;
 use super::super::super::forward::eval_gra_forward;
 use super::super::super::model::{
-    GRA_MAX_M, GRA_MAX_XI, GRA_OUT_DELTA_DIM, GraParams, PADE_DEN_MIN, canonicalize_zero_f64,
+    GRA_MAX_M, GRA_OUT_DELTA_DIM, GraParams, PADE_DEN_MIN, canonicalize_zero_f64,
 };
 use super::super::seed::row_bibo_interval;
-use super::{PROTO_RIDGE_WEIGHT, RAT_RIDGE_WEIGHT};
+use super::{GraTierDataset, PROTO_RIDGE_WEIGHT, RAT_RIDGE_WEIGHT};
 
 pub(super) fn collect_active_target_rows(y_rows: &[[f64; GRA_OUT_DELTA_DIM]]) -> Vec<usize> {
     let mut rows = Vec::new();
@@ -116,12 +116,77 @@ pub(super) fn add_bibo_hull_penalty_grads(
     }
 }
 
+fn spec_lip_block(a_mat: &[Vec<f64>], lo_c: usize, hi_c: usize) -> f64 {
+    let len = hi_c - lo_c;
+    if len == 0 {
+        return 1.0;
+    }
+    let mut v = vec![1.0_f64 / (len as f64).sqrt(); len];
+    let mut lip = 1.0_f64;
+    for _ in 0..12 {
+        let mut next = vec![0.0_f64; len];
+        for i in 0..len {
+            next[i] = (0..len).map(|j| a_mat[lo_c + i][lo_c + j] * v[j]).sum();
+        }
+        let norm = next.iter().map(|x| x * x).sum::<f64>().sqrt();
+        if norm <= 1.0e-15 {
+            break;
+        }
+        lip = norm;
+        for x in &mut next {
+            *x /= norm;
+        }
+        v = next;
+    }
+    1.0 / (lip * 1.02).max(1.0e-9)
+}
+
+fn build_weighted_gram_and_steps(
+    feats: &[Vec<f64>],
+    off_indices: &[usize],
+    row_weight: Option<(&[[f64; GRA_OUT_DELTA_DIM]], usize, f64)>,
+    num_proto: usize,
+    num_feat: usize,
+    ridge_lambda: f64,
+) -> (Vec<Vec<f64>>, f64, f64) {
+    let mut a_mat = vec![vec![0.0_f64; num_feat]; num_feat];
+    for &s in off_indices {
+        let w_tilde = match row_weight {
+            Some((w_rows, r, w_mean_r)) => w_rows[s][r] / w_mean_r,
+            None => 1.0,
+        };
+        if w_tilde <= 0.0 {
+            continue;
+        }
+        let row = &feats[s];
+        for i in 0..num_feat {
+            let fi = w_tilde * row[i];
+            if fi == 0.0 {
+                continue;
+            }
+            for j in i..num_feat {
+                a_mat[i][j] += fi * row[j];
+            }
+        }
+    }
+    for i in 0..num_feat {
+        for j in 0..i {
+            a_mat[i][j] = a_mat[j][i];
+        }
+        a_mat[i][i] += if i < num_proto {
+            PROTO_RIDGE_WEIGHT.max(ridge_lambda)
+        } else {
+            ridge_lambda.max(RAT_RIDGE_WEIGHT)
+        };
+    }
+    let step_rat = spec_lip_block(&a_mat, num_proto, num_feat);
+    let step_proto = spec_lip_block(&a_mat, 0, num_proto);
+    (a_mat, step_rat, step_proto)
+}
+
 pub(super) fn solve_linear_head_bibo_fista(
     params: &mut GraParams,
-    xi_dim: usize,
-    xi_rows: &[[f64; GRA_MAX_XI]],
-    y_rows: &[[f64; GRA_OUT_DELTA_DIM]],
-    active_rows: &[usize],
+    dataset: &GraTierDataset<'_>,
     stage_bounds: &StageTargetBounds,
     ridge_lambda: f64,
 ) {
@@ -136,66 +201,24 @@ pub(super) fn solve_linear_head_bibo_fista(
     let eff_ybnd = head_y_rat_bounds(params, &bibo_probe);
     let y_bnd = &eff_ybnd[..m];
 
-    let mut feats = vec![vec![0.0_f64; num_feat]; xi_rows.len()];
-    for (s, xi) in xi_rows.iter().enumerate() {
-        let (_, cache) = eval_gra_forward(params, &xi[..xi_dim], [0.0; 4], [0.0; 4], 0.0);
+    let mut feats = vec![vec![0.0_f64; num_feat]; dataset.xi_rows.len()];
+    for (s, xi) in dataset.xi_rows.iter().enumerate() {
+        let (_, cache) = eval_gra_forward(params, &xi[..dataset.xi_dim], [0.0; 4], [0.0; 4], 0.0);
         feats[s][..num_proto].copy_from_slice(&cache.entmax.probs[1..1 + num_proto]);
         feats[s][num_proto..num_proto + m].copy_from_slice(&cache.y_rat[..m]);
     }
 
-    let mut a_base = vec![vec![0.0_f64; num_feat]; num_feat];
-    for row in &feats {
-        for i in 0..num_feat {
-            let fi = row[i];
-            if fi == 0.0 {
-                continue;
-            }
-            for j in i..num_feat {
-                a_base[i][j] += fi * row[j];
-            }
-        }
-    }
-    for i in 0..num_feat {
-        for j in 0..i {
-            a_base[i][j] = a_base[j][i];
-        }
-        a_base[i][i] += if i < num_proto {
-            PROTO_RIDGE_WEIGHT.max(ridge_lambda)
-        } else {
-            ridge_lambda.max(RAT_RIDGE_WEIGHT)
-        };
-    }
-
-    // Step 1: Compute tight spectral step sizes for global `y_rat` block and residual `probs` block.
-    let spec_lip = |lo_c: usize, hi_c: usize| -> f64 {
-        let len = hi_c - lo_c;
-        if len == 0 {
-            return 1.0;
-        }
-        let mut v = vec![1.0_f64 / (len as f64).sqrt(); len];
-        let mut lip = 1.0_f64;
-        for _ in 0..12 {
-            let mut next = vec![0.0_f64; len];
-            for i in 0..len {
-                next[i] = (0..len).map(|j| a_base[lo_c + i][lo_c + j] * v[j]).sum();
-            }
-            let norm = next.iter().map(|x| x * x).sum::<f64>().sqrt();
-            if norm <= 1.0e-15 {
-                break;
-            }
-            lip = norm;
-            for x in &mut next {
-                *x /= norm;
-            }
-            v = next;
-        }
-        1.0 / (lip * 1.02).max(1.0e-9)
-    };
-    let step_rat = spec_lip(num_proto, num_feat);
-    let step_proto = spec_lip(0, num_proto);
+    let (a_base, step_rat_base, step_proto_base) = build_weighted_gram_and_steps(
+        &feats,
+        dataset.off_indices,
+        None,
+        num_proto,
+        num_feat,
+        ridge_lambda,
+    );
 
     for r in 0..GRA_OUT_DELTA_DIM {
-        if !active_rows.contains(&r) {
+        if !dataset.active_rows.contains(&r) {
             params.w_rat_direct[r] = [0.0; GRA_MAX_M];
             for k in 1..m {
                 params.v_proto[k][r] = 0.0;
@@ -203,11 +226,48 @@ pub(super) fn solve_linear_head_bibo_fista(
         }
     }
 
-    for &r in active_rows {
+    let n_off = dataset.off_indices.len().max(1) as f64;
+    for &r in dataset.active_rows {
+        let row_w_sum: f64 = dataset
+            .off_indices
+            .iter()
+            .map(|&s| dataset.w_rows[s][r])
+            .sum();
+        if row_w_sum <= 1.0e-18 {
+            params.w_rat_direct[r] = [0.0; GRA_MAX_M];
+            for k in 1..m {
+                params.v_proto[k][r] = 0.0;
+            }
+            continue;
+        }
+        let w_mean_r = row_w_sum / n_off;
+        let is_uniform = dataset
+            .off_indices
+            .iter()
+            .all(|&s| ((dataset.w_rows[s][r] / w_mean_r) - 1.0).abs() <= 1.0e-12);
+        let per_row_system = if is_uniform {
+            None
+        } else {
+            Some(build_weighted_gram_and_steps(
+                &feats,
+                dataset.off_indices,
+                Some((dataset.w_rows, r, w_mean_r)),
+                num_proto,
+                num_feat,
+                ridge_lambda,
+            ))
+        };
+        let (a_row, step_rat, step_proto) = match per_row_system.as_ref() {
+            Some((a_r, sr, sp)) => (a_r, *sr, *sp),
+            None => (&a_base, step_rat_base, step_proto_base),
+        };
+
         let mut rhs = vec![0.0_f64; num_feat];
-        for (s, row) in feats.iter().enumerate() {
-            let yr = y_rows[s][r];
+        for &s in dataset.off_indices {
+            let w_tilde = dataset.w_rows[s][r] / w_mean_r;
+            let yr = w_tilde * dataset.y_rows[s][r];
             if yr != 0.0 {
+                let row = &feats[s];
                 for i in 0..num_feat {
                     rhs[i] += row[i] * yr;
                 }
@@ -226,7 +286,7 @@ pub(super) fn solve_linear_head_bibo_fista(
             let mut x_next = vec![0.0_f64; m];
             for i in 0..m {
                 let ax: f64 = (0..m)
-                    .map(|j| a_base[num_proto + i][num_proto + j] * y_r[j])
+                    .map(|j| a_row[num_proto + i][num_proto + j] * y_r[j])
                     .sum();
                 x_next[i] = y_r[i] - step_rat * (ax - rhs[num_proto + i]);
             }
@@ -246,7 +306,7 @@ pub(super) fn solve_linear_head_bibo_fista(
         // Phase B: Fit `v_proto[1..m]` to exact residual `y - Phi_rat * x_rat` inside `[p_lo, p_hi]`.
         let mut rhs_p = vec![0.0_f64; num_proto];
         for i in 0..num_proto {
-            let cross: f64 = (0..m).map(|j| a_base[i][num_proto + j] * x_rat[j]).sum();
+            let cross: f64 = (0..m).map(|j| a_row[i][num_proto + j] * x_rat[j]).sum();
             rhs_p[i] = rhs[i] - cross;
         }
         let mut x_pro = vec![0.0_f64; num_proto];
@@ -255,7 +315,7 @@ pub(super) fn solve_linear_head_bibo_fista(
         for _ in 0..240 {
             let mut x_next = vec![0.0_f64; num_proto];
             for i in 0..num_proto {
-                let ax: f64 = (0..num_proto).map(|j| a_base[i][j] * y_p[j]).sum();
+                let ax: f64 = (0..num_proto).map(|j| a_row[i][j] * y_p[j]).sum();
                 x_next[i] = (y_p[i] - step_proto * (ax - rhs_p[i])).clamp(p_lo, p_hi);
             }
             let t_next = 0.5 * (1.0 + (1.0 + 4.0 * t_p * t_p).sqrt());
@@ -362,4 +422,66 @@ pub(in crate::control::gra::fit) fn solve_dense_linear(
         }
     }
     Some(x)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::gra::model::{GRA_MAX_XI, GraTierProfile};
+
+    #[test]
+    fn test_bibo_fista_per_row_normalization_and_nullspace_zeroing() {
+        let mut params = GraParams::zeros(GraTierProfile::Lite, 2);
+        params.w_in[0][0] = 1.0;
+        params.w_num[1][0] = 1.0;
+        params.trust_radius = 2.0;
+
+        // 4 samples: s=1,2 have y[0]=0.2*x, while s=3,4 have y[0]=0.8*x.
+        // Heavy weight on s=1,2 vs s=3,4 must pull fit close to 0.2*x and zero nullspace row 1.
+        let xs = [0.0, 0.25, 0.5, 0.75, 1.0];
+        let mut xi_rows = vec![[0.0_f64; GRA_MAX_XI]; xs.len()];
+        let mut y_rows = vec![[0.0_f64; GRA_OUT_DELTA_DIM]; xs.len()];
+        let mut w_rows = vec![[0.0_f64; GRA_OUT_DELTA_DIM]; xs.len()];
+        for s in 1..xs.len() {
+            xi_rows[s][0] = xs[s];
+            let slope = if s <= 2 { 0.2 } else { 0.8 };
+            y_rows[s][0] = slope * xs[s];
+            y_rows[s][1] = 0.4 * xs[s];
+            w_rows[s][0] = if s <= 2 { 100.0 } else { 1.0e-3 };
+            w_rows[s][1] = 0.0;
+        }
+        let off_indices = [1_usize, 2, 3, 4];
+        let active_rows = [0_usize, 1];
+        let stage_bounds = StageTargetBounds::canonical_v4(true, 5.0);
+        let dataset = GraTierDataset {
+            xi_dim: 2,
+            xi_rows: &xi_rows,
+            y_rows: &y_rows,
+            w_rows: &w_rows,
+            active_rows: &active_rows,
+            off_indices: &off_indices,
+        };
+        solve_linear_head_bibo_fista(&mut params, &dataset, &stage_bounds, 1.0e-7);
+
+        // Nullspace row 1 (`w_sum == 0.0`) must be exact zero.
+        assert_eq!(params.w_rat_direct[1], [0.0; GRA_MAX_M]);
+        for k in 1..params.profile.dims().2 {
+            assert_eq!(params.v_proto[k][1], 0.0);
+        }
+
+        // Weighted fit on row 0 must match `0.2 * x` closely on heavily weighted s=1..2.
+        let (out1, _) = eval_gra_forward(&params, &xi_rows[1][..2], [0.0; 4], [0.0; 4], 0.0);
+        let (out2, _) = eval_gra_forward(&params, &xi_rows[2][..2], [0.0; 4], [0.0; 4], 0.0);
+        assert!(
+            (out1.stage_targets[0] - y_rows[1][0]).abs() < 0.02
+                && (out2.stage_targets[0] - y_rows[2][0]).abs() < 0.03,
+            "got {}, {} vs {}, {}",
+            out1.stage_targets[0],
+            out2.stage_targets[0],
+            y_rows[1][0],
+            y_rows[2][0]
+        );
+        let bibo = audit_gra_bibo_hull_12ch(&params, &stage_bounds, [0.0; 4], [0.0; 4], [1.0; 4]);
+        assert!(bibo.is_bibo_safe);
+    }
 }

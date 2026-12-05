@@ -4,6 +4,9 @@
 
 mod seed;
 mod solver;
+mod weights;
+
+pub use weights::{RowSensitivityWeights, resolve_normalized_row_weights};
 
 use dnam_vm::bin::TempoSyncEntryWire;
 use dnam_vm::control::{ControlClampDescriptor, STAGE_TARGET_SLOTS};
@@ -207,14 +210,29 @@ pub struct GraWireBundle {
 }
 
 /// Fits both co-resident `CP1` (`cp1_dir` / `"CP1\0"` for `SO(4)` `z_head[0..4]`) and `ControlBus v4
-/// (GRA)` (`"GRA0"` inline / `"GRA\0"` overflow) from Stage C calibrated targets, enforces `O(P+M)`
-/// `12`-channel BIBO bounds under `max_q3 = [1.0; 4]`, and packs the dual wire payload cleanly.
+/// (GRA)` (`"GRA0"` inline / `"GRA\0"` overflow) from Stage C calibrated targets using automatic
+/// inverse-variance row scaling, enforces `O(P+M)` `12`-channel BIBO bounds under `max_q3 = [1.0; 4]`,
+/// and packs the dual wire payload cleanly.
 pub fn fit_and_pack_gra_audited(
     specs: &[ControlSpec],
     phase1: &Phase1ClampOutput,
     samples: &[GraControlSample],
     tsyn: &[TempoSyncEntryWire],
     cfg: GraFitConfig,
+) -> Result<GraWireBundle, TrainError> {
+    fit_and_pack_gra_audited_with_weights(specs, phase1, samples, tsyn, cfg, None)
+}
+
+/// Fits both co-resident `CP1` and `ControlBus v4 (GRA)` with explicit diagonal acoustic-sensitivity
+/// or row-scale [`RowSensitivityWeights`], falling back to inverse-variance row scaling where
+/// external weights are omitted.
+pub fn fit_and_pack_gra_audited_with_weights(
+    specs: &[ControlSpec],
+    phase1: &Phase1ClampOutput,
+    samples: &[GraControlSample],
+    tsyn: &[TempoSyncEntryWire],
+    cfg: GraFitConfig,
+    row_weights: Option<&RowSensitivityWeights>,
 ) -> Result<GraWireBundle, TrainError> {
     if !cfg.trust_radius_mh.is_finite() || cfg.trust_radius_mh <= 0.0 {
         return Err(TrainError::NonFiniteInput {
@@ -266,6 +284,7 @@ pub fn fit_and_pack_gra_audited(
         xi_dim,
         &xi_rows,
         &y_base_rows,
+        row_weights,
         &stage_bounds,
         cfg,
     )?;
@@ -294,6 +313,7 @@ pub fn fit_and_pack_gra_audited(
             xi_dim,
             &xi_rows,
             &y_ultra_total_rows,
+            row_weights,
             &stage_bounds,
             cfg,
         )?;

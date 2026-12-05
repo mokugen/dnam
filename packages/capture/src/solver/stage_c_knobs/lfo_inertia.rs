@@ -727,7 +727,6 @@ mod tests {
     #[test]
     fn test_fit_stage_c_lfo_inertia_from_sweeps_detects_non_midpoint_rate_transitions() {
         use super::super::collect::ModeASweepStem;
-        use super::super::sweep_windows::ModeASweepSchedule;
 
         let n = 6 * 48_000;
         let dry_lr: Vec<[f32; 2]> = (0..n)
@@ -763,11 +762,6 @@ mod tests {
         let sweep = ModeASweepStem {
             n_active: n,
             wet_lr,
-            schedule: ModeASweepSchedule {
-                m_max: 2,
-                per_ctrl_knots: vec![vec![0.0, 1.0]],
-                per_ctrl_is_switch: vec![false],
-            },
         };
         let fit = fit_stage_c_lfo_inertia_from_sweeps(&[sweep], &dry_lr, &[1.2, 5.4])
             .expect("non-midpoint sweep transitions detected");

@@ -19,29 +19,47 @@ use super::seed::{
     init_input_and_swiglu_subspace, quantize_params_f32_mirror, sanitize_gra_params,
     seed_subspace_pade_num, seed_whitened_entmax_prototypes,
 };
+use super::weights::{RowSensitivityWeights, resolve_normalized_row_weights};
 pub(super) use head::solve_dense_linear;
 use head::{add_bibo_hull_penalty_grads, collect_active_target_rows, solve_linear_head_bibo_fista};
+
+pub(super) struct GraTierDataset<'a> {
+    pub xi_dim: usize,
+    pub xi_rows: &'a [[f64; GRA_MAX_XI]],
+    pub y_rows: &'a [[f64; GRA_OUT_DELTA_DIM]],
+    pub w_rows: &'a [[f64; GRA_OUT_DELTA_DIM]],
+    pub active_rows: &'a [usize],
+    pub off_indices: &'a [usize],
+}
 
 const STAR_CENTER_NORM_SQ_EPS: f64 = 1.0e-18;
 const PROTO_RIDGE_WEIGHT: f64 = 0.05;
 const RAT_RIDGE_WEIGHT: f64 = 1.0e-7;
 const DEFAULT_ANCHOR_MARGIN: f64 = 1.0;
 
-fn eval_v_proto_mean_sq(params: &GraParams, active_rows: &[usize]) -> f64 {
+fn eval_v_proto_weighted_mean_sq(
+    params: &GraParams,
+    active_rows: &[usize],
+    row_mean_w: &[f64; GRA_OUT_DELTA_DIM],
+) -> f64 {
     let (_, _, m, _) = params.profile.dims();
     let n_p = m.saturating_sub(1);
     if n_p == 0 || active_rows.is_empty() {
+        return 0.0;
+    }
+    let w_sum: f64 = active_rows.iter().map(|&r| row_mean_w[r]).sum();
+    if w_sum <= 1.0e-18 {
         return 0.0;
     }
     let sum: f64 = (1..m)
         .map(|k| {
             active_rows
                 .iter()
-                .map(|&r| params.v_proto[k][r].powi(2))
+                .map(|&r| row_mean_w[r] * params.v_proto[k][r].powi(2))
                 .sum::<f64>()
         })
         .sum();
-    sum / ((n_p * active_rows.len()) as f64)
+    sum / ((n_p as f64) * w_sum)
 }
 
 const _: () = assert!(DEFAULT_ANCHOR_MARGIN >= 1.0);
@@ -51,6 +69,7 @@ pub(super) fn fit_single_gra_tier(
     xi_dim: usize,
     xi_rows: &[[f64; GRA_MAX_XI]],
     y_rows: &[[f64; GRA_OUT_DELTA_DIM]],
+    row_weights: Option<&RowSensitivityWeights>,
     stage_bounds: &StageTargetBounds,
     cfg: GraFitConfig,
 ) -> Result<(GraParams, GraBiboReport, f64), TrainError> {
@@ -80,33 +99,32 @@ pub(super) fn fit_single_gra_tier(
         return Ok((params, report, 0.0));
     }
 
-    init_input_and_swiglu_subspace(
-        &mut params,
+    let w_rows = resolve_normalized_row_weights(
+        xi_rows.len(),
+        &off_indices,
+        y_rows,
+        &active_rows,
+        row_weights,
+    )?;
+    let n_off = off_indices.len().max(1) as f64;
+    let mut row_mean_w = [0.0_f64; GRA_OUT_DELTA_DIM];
+    for &r in &active_rows {
+        row_mean_w[r] = off_indices.iter().map(|&s| w_rows[s][r]).sum::<f64>() / n_off;
+    }
+    let dataset = GraTierDataset {
         xi_dim,
         xi_rows,
         y_rows,
-        &active_rows,
-        &off_indices,
-    );
-    seed_whitened_entmax_prototypes(
-        &mut params,
-        xi_dim,
-        xi_rows,
-        y_rows,
-        &active_rows,
-        &off_indices,
-    );
-    seed_subspace_pade_num(&mut params, xi_dim, xi_rows, y_rows, &active_rows);
+        w_rows: &w_rows,
+        active_rows: &active_rows,
+        off_indices: &off_indices,
+    };
+
+    init_input_and_swiglu_subspace(&mut params, &dataset);
+    seed_whitened_entmax_prototypes(&mut params, &dataset);
+    seed_subspace_pade_num(&mut params, &dataset);
     calibrate_trust_radius_for_samples(&mut params, xi_dim, xi_rows, cfg.trust_radius_mh as f64);
-    solve_linear_head_bibo_fista(
-        &mut params,
-        xi_dim,
-        xi_rows,
-        y_rows,
-        &active_rows,
-        stage_bounds,
-        cfg.ridge_lambda,
-    );
+    solve_linear_head_bibo_fista(&mut params, &dataset, stage_bounds, cfg.ridge_lambda);
 
     let use_sparse_masks = matches!(profile, GraTierProfile::Ultra);
     let (d_prof, h_prof, m_prof, _) = params.profile.dims();
@@ -202,8 +220,9 @@ pub(super) fn fit_single_gra_tier(
     });
 
     let mut best_params = params.clone();
-    let mut best_mse = eval_active_mse(&params, xi_dim, xi_rows, y_rows, &active_rows);
-    let mut best_score = best_mse + 1.0e-4 * eval_v_proto_mean_sq(&params, &active_rows);
+    let mut best_mse = eval_active_weighted_mse(&params, &dataset);
+    let mut best_score =
+        best_mse + 1.0e-4 * eval_v_proto_weighted_mean_sq(&params, &active_rows, &row_mean_w);
 
     let mut adam = AdamCoreState::default();
     let scale_inv = 1.0 / (off_indices.len() as f64);
@@ -214,7 +233,13 @@ pub(super) fn fit_single_gra_tier(
             for &s_idx in &off_indices {
                 let (out, cache) =
                     eval_gra_forward(&params, &xi_rows[s_idx][..xi_dim], [0.0; 4], [0.0; 4], 0.0);
-                let d_out = build_output_error_grad(&out, &y_rows[s_idx], &active_rows, scale_inv);
+                let d_out = build_output_error_grad(
+                    &out,
+                    &y_rows[s_idx],
+                    &w_rows[s_idx],
+                    &active_rows,
+                    scale_inv,
+                );
                 let g = pullback_gra(&params, &cache, &d_out);
                 accumulate_core_grads(&mut grad_acc, &g, &params);
             }
@@ -237,7 +262,7 @@ pub(super) fn fit_single_gra_tier(
                     }
                 }
                 for &r in &active_rows {
-                    grad_acc.d_v_proto[k][r] += 1.0e-3 * params.v_proto[k][r];
+                    grad_acc.d_v_proto[k][r] += 1.0e-3 * row_mean_w[r] * params.v_proto[k][r];
                 }
             }
             for r in 0..d {
@@ -272,17 +297,10 @@ pub(super) fn fit_single_gra_tier(
             sanitize_gra_params(&mut params);
 
             if (epoch + 1) % 10 == 0 || epoch + 1 == cfg.max_epochs {
-                solve_linear_head_bibo_fista(
-                    &mut params,
-                    xi_dim,
-                    xi_rows,
-                    y_rows,
-                    &active_rows,
-                    stage_bounds,
-                    cfg.ridge_lambda,
-                );
-                let cur_mse = eval_active_mse(&params, xi_dim, xi_rows, y_rows, &active_rows);
-                let cur_score = cur_mse + 1.0e-4 * eval_v_proto_mean_sq(&params, &active_rows);
+                solve_linear_head_bibo_fista(&mut params, &dataset, stage_bounds, cfg.ridge_lambda);
+                let cur_mse = eval_active_weighted_mse(&params, &dataset);
+                let cur_score = cur_mse
+                    + 1.0e-4 * eval_v_proto_weighted_mean_sq(&params, &active_rows, &row_mean_w);
                 if cur_mse.is_finite() && cur_score <= best_score {
                     best_mse = cur_mse;
                     best_score = cur_score;
@@ -294,19 +312,11 @@ pub(super) fn fit_single_gra_tier(
 
     let _ = best_mse;
     quantize_params_f32_mirror(&mut best_params);
-    solve_linear_head_bibo_fista(
-        &mut best_params,
-        xi_dim,
-        xi_rows,
-        y_rows,
-        &active_rows,
-        stage_bounds,
-        cfg.ridge_lambda,
-    );
+    solve_linear_head_bibo_fista(&mut best_params, &dataset, stage_bounds, cfg.ridge_lambda);
     enforce_bibo_hull_projection(&mut best_params, stage_bounds)?;
     quantize_params_f32_mirror(&mut best_params);
     let final_bibo = enforce_bibo_hull_projection(&mut best_params, stage_bounds)?;
-    let final_mse = eval_active_mse(&best_params, xi_dim, xi_rows, y_rows, &active_rows);
+    let final_mse = eval_active_weighted_mse(&best_params, &dataset);
 
     Ok((best_params, final_bibo, final_mse))
 }
@@ -314,18 +324,23 @@ pub(super) fn fit_single_gra_tier(
 fn build_output_error_grad(
     out: &GraOutputs,
     target: &[f64; GRA_OUT_DELTA_DIM],
+    sample_weights: &[f64; GRA_OUT_DELTA_DIM],
     active_rows: &[usize],
     scale: f64,
 ) -> GraOutputsGrad {
     let mut d = GraOutputsGrad::default();
     for &r in active_rows {
+        let w = sample_weights[r];
+        if w <= 0.0 {
+            continue;
+        }
         let err = match r {
             0..=31 => out.stage_targets[r] - target[r],
             33..=40 => out.z_stage[r - 33] - target[r],
             45..=50 => out.g_edge[r - 45] - target[r],
             51..=66 => out.op_t_q[r - 51] - target[r],
             _ => 0.0,
-        } * scale;
+        } * (w * scale);
         match r {
             0..=31 => d.d_stage_targets[r] = err,
             33..=40 => d.d_z_stage[r - 33] = err,
@@ -337,21 +352,25 @@ fn build_output_error_grad(
     d
 }
 
-fn eval_active_mse(
-    params: &GraParams,
-    xi_dim: usize,
-    xi_rows: &[[f64; GRA_MAX_XI]],
-    y_rows: &[[f64; GRA_OUT_DELTA_DIM]],
-    active_rows: &[usize],
-) -> f64 {
-    if xi_rows.is_empty() || active_rows.is_empty() {
+fn eval_active_weighted_mse(params: &GraParams, dataset: &GraTierDataset<'_>) -> f64 {
+    if dataset.off_indices.is_empty() || dataset.active_rows.is_empty() {
         return 0.0;
     }
-    let mut sse = 0.0_f64;
-    let mut count = 0_usize;
-    for (s, xi) in xi_rows.iter().enumerate() {
-        let (out, _) = eval_gra_forward(params, &xi[..xi_dim], [0.0; 4], [0.0; 4], 0.0);
-        for &r in active_rows {
+    let mut wsse = 0.0_f64;
+    let mut wsum = 0.0_f64;
+    for &s in dataset.off_indices {
+        let (out, _) = eval_gra_forward(
+            params,
+            &dataset.xi_rows[s][..dataset.xi_dim],
+            [0.0; 4],
+            [0.0; 4],
+            0.0,
+        );
+        for &r in dataset.active_rows {
+            let w = dataset.w_rows[s][r];
+            if w <= 0.0 {
+                continue;
+            }
             let pred = match r {
                 0..=31 => out.stage_targets[r],
                 33..=40 => out.z_stage[r - 33],
@@ -359,16 +378,12 @@ fn eval_active_mse(
                 51..=66 => out.op_t_q[r - 51],
                 _ => 0.0,
             };
-            let diff = pred - y_rows[s][r];
-            sse += diff * diff;
-            count += 1;
+            let diff = pred - dataset.y_rows[s][r];
+            wsse += w * diff * diff;
+            wsum += w;
         }
     }
-    if count == 0 {
-        0.0
-    } else {
-        sse / (count as f64)
-    }
+    if wsum <= 1.0e-18 { 0.0 } else { wsse / wsum }
 }
 
 fn add_slice(dst: &mut [f64], src: &[f64]) {
@@ -542,7 +557,10 @@ mod tests {
     use crate::control::clamp::{
         ControlKindSpec, ControlSpec, StageStabilityConstraint, audit_phase1_controls,
     };
-    use crate::control::gra::fit::{GraControlSample, GraFitConfig, fit_and_pack_gra_audited};
+    use crate::control::gra::fit::{
+        GraControlSample, GraFitConfig, RowSensitivityWeights, fit_and_pack_gra_audited,
+        fit_and_pack_gra_audited_with_weights,
+    };
     use crate::control::gra::forward::eval_gra_forward;
     use crate::control::gra::model::GraUnrotatedBasis;
     use dnam_vm::control::{ControlClampDescriptor, STAGE_TARGET_SLOTS};
@@ -656,6 +674,116 @@ mod tests {
             (out.stage_targets[22] - 0.0).abs() < 0.02,
             "s22={}",
             out.stage_targets[22]
+        );
+    }
+
+    #[test]
+    fn test_gra_weighted_fit_recovers_small_sensitive_slots_and_zeros_nullspace() {
+        let specs = vec![ControlSpec {
+            kind: ControlKindSpec::Range {
+                declared_min: -1.0,
+                declared_max: 1.0,
+                default_val: 0.0,
+                obs_min: -1.0,
+                obs_max: 1.0,
+                unique_values: 5,
+                lobatto_anchors: [-1.0, 0.0, 1.0],
+            },
+        }];
+        let phase1 = audit_phase1_controls(&specs, &StageStabilityConstraint::default()).unwrap();
+        let make_pt = |c0: f32| {
+            let x = f64::from(c0);
+            let mut st = [0.0_f64; STAGE_TARGET_SLOTS];
+            st[1] = 0.02 * x; // small-scale sensitive slot (svf_g_oct)
+            st[5] = 0.50 * x; // nullspace slot (explicitly zeroed weight)
+            st[18] = 32.0 * x; // large-scale slot (ramp_rate_hz)
+            let mut g_edge = [0.0_f64; 6];
+            g_edge[0] = 0.015 * x;
+            let mut op_t_q = [0.0_f64; 16];
+            op_t_q[0] = 0.03 * x;
+            GraControlSample {
+                phys_controls: vec![c0],
+                switch_options: vec![0],
+                stage_targets_base: st,
+                stage_targets_ultra_delta: None,
+                z_stage_base: [0.0; 8],
+                z_stage_ultra_delta: None,
+                g_edge_base: g_edge,
+                g_edge_ultra_delta: None,
+                op_t_q_base: op_t_q,
+                op_t_q_ultra_delta: None,
+            }
+        };
+        let samples = vec![
+            make_pt(0.0),
+            make_pt(-1.0),
+            make_pt(-0.5),
+            make_pt(0.5),
+            make_pt(1.0),
+        ];
+        let mut stage_sens = vec![[0.0_f64; STAGE_TARGET_SLOTS]; samples.len()];
+        for (i, row) in stage_sens.iter_mut().enumerate() {
+            if i > 0 {
+                row[1] = 2500.0;
+                row[5] = 0.0; // nullspace
+                row[18] = 1.0e-3;
+            }
+        }
+        let rw = RowSensitivityWeights::from_stage_slot_sensitivities(stage_sens);
+        let bundle = fit_and_pack_gra_audited_with_weights(
+            &specs,
+            &phase1,
+            &samples,
+            &[],
+            GraFitConfig::default(),
+            Some(&rw),
+        )
+        .unwrap();
+        assert!(bundle.bibo_base.is_bibo_safe);
+
+        let descs: Vec<ControlClampDescriptor> = phase1
+            .wire_descriptors
+            .iter()
+            .map(ControlClampDescriptor::from_wire)
+            .collect();
+        let basis_star = GraUnrotatedBasis::from_descriptors(&descs, &[0.0], &[0]);
+        let (out_star, _) = eval_gra_forward(
+            &bundle.gra_base,
+            &basis_star.xi[..basis_star.len],
+            [0.0; 4],
+            [0.0; 4],
+            0.0,
+        );
+        assert!(out_star.to_flat().iter().all(|&v| v == 0.0));
+
+        let basis_off = GraUnrotatedBasis::from_descriptors(&descs, &[1.0], &[0]);
+        let (out_off, _) = eval_gra_forward(
+            &bundle.gra_base,
+            &basis_off.xi[..basis_off.len],
+            [0.0; 4],
+            [0.0; 4],
+            0.0,
+        );
+        assert!(
+            (out_off.stage_targets[1] - 0.02).abs() < 4.0e-4,
+            "small slot 1={}",
+            out_off.stage_targets[1]
+        );
+        assert_eq!(out_off.stage_targets[5], 0.0);
+        assert!(
+            (out_off.g_edge[0] - 0.015).abs() < 4.0e-4,
+            "g_edge[0]={}",
+            out_off.g_edge[0]
+        );
+        assert!(
+            (out_off.op_t_q[0] - 0.03).abs() < 6.0e-4,
+            "op_t_q[0]={}",
+            out_off.op_t_q[0]
+        );
+        assert!(
+            (out_off.stage_targets[18] - 32.0).abs() < 0.8,
+            "large slot 18={}",
+            out_off.stage_targets[18]
         );
     }
 }

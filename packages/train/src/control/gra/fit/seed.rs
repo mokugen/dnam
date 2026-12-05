@@ -9,19 +9,18 @@ pub(super) use bibo_proj::{
 };
 
 use super::super::forward::eval_gra_forward;
-use super::super::model::{GRA_MAX_XI, GRA_OUT_DELTA_DIM, GraParams};
-use super::solver::solve_dense_linear;
+use super::super::model::{GRA_MAX_XI, GraParams};
+use super::solver::{GraTierDataset, solve_dense_linear};
 
 const MIN_WHITENED_VAR_F64: f64 = 1.0e-8;
 
-pub(super) fn init_input_and_swiglu_subspace(
-    params: &mut GraParams,
-    xi_dim: usize,
-    xi_rows: &[[f64; GRA_MAX_XI]],
-    y_rows: &[[f64; GRA_OUT_DELTA_DIM]],
-    active_rows: &[usize],
-    off_indices: &[usize],
-) {
+pub(super) fn init_input_and_swiglu_subspace(params: &mut GraParams, dataset: &GraTierDataset<'_>) {
+    let xi_dim = dataset.xi_dim;
+    let xi_rows = dataset.xi_rows;
+    let y_rows = dataset.y_rows;
+    let w_rows = dataset.w_rows;
+    let active_rows = dataset.active_rows;
+    let off_indices = dataset.off_indices;
     let (d, h, _, _) = params.profile.dims();
     let mut col_scores = [(0.0_f64, 0_usize); GRA_MAX_XI];
     for (j, slot) in col_scores.iter_mut().enumerate().take(xi_dim) {
@@ -29,15 +28,23 @@ pub(super) fn init_input_and_swiglu_subspace(
             .iter()
             .map(|&s| xi_rows[s][j] * xi_rows[s][j])
             .sum();
-        let mut cross_sq = 0.0_f64;
+        let mut weighted_cross = 0.0_f64;
         for &r in active_rows {
-            let dot: f64 = off_indices
-                .iter()
-                .map(|&s| xi_rows[s][j] * y_rows[s][r])
-                .sum();
-            cross_sq += dot * dot;
+            let mut w_norm_sq = 0.0_f64;
+            let mut dot = 0.0_f64;
+            for &s in off_indices {
+                let w = w_rows[s][r];
+                if w > 0.0 {
+                    let x = xi_rows[s][j];
+                    w_norm_sq += w * x * x;
+                    dot += w * x * y_rows[s][r];
+                }
+            }
+            if w_norm_sq > 1.0e-18 {
+                weighted_cross += (dot * dot) / (w_norm_sq + 1.0e-9);
+            }
         }
-        *slot = (cross_sq / (norm_sq + 1.0e-9) + 1.0e-4 * norm_sq, j);
+        *slot = (weighted_cross + 1.0e-4 * norm_sq, j);
     }
     col_scores[..xi_dim].sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
@@ -55,16 +62,24 @@ pub(super) fn init_input_and_swiglu_subspace(
         if norm_sq <= 1.0e-12 {
             continue;
         }
-        let mut cross_sq = 0.0_f64;
+        let mut weighted_r2_sum = 0.0_f64;
         for &r in active_rows {
-            let dot: f64 = off_indices
-                .iter()
-                .map(|&s| xi_rows[s][col] * y_rows[s][r])
-                .sum();
-            cross_sq += dot * dot;
+            let mut w_norm_sq = 0.0_f64;
+            let mut dot = 0.0_f64;
+            for &s in off_indices {
+                let w = w_rows[s][r];
+                if w > 0.0 {
+                    let x = xi_rows[s][col];
+                    w_norm_sq += w * x * x;
+                    dot += w * x * y_rows[s][r];
+                }
+            }
+            if w_norm_sq > 1.0e-12 {
+                weighted_r2_sum += (dot * dot) / w_norm_sq;
+            }
         }
-        // Keep linear/switch bases with direct target correlation (`cross_sq / norm_sq > 1e-6`).
-        if cross_sq / norm_sq > 1.0e-6 {
+        // Keep linear/switch bases with direct target correlation (`weighted_r2_sum > 1e-6`).
+        if weighted_r2_sum > 1.0e-6 {
             active_cols.push(col);
         }
     }
@@ -143,21 +158,28 @@ pub(super) fn init_input_and_swiglu_subspace(
                 continue;
             }
             let mut prod_energy = 0.0_f64;
-            let mut cross_sq = 0.0_f64;
-            for pos in 0..off_indices.len() {
-                let p = h0_off[pos][i] * h0_off[pos][j];
+            for row in &h0_off {
+                let p = row[i] * row[j];
                 prod_energy += p * p;
             }
             if prod_energy > 1.0e-12 {
+                let mut weighted_cross = 0.0_f64;
                 for &r in active_rows {
-                    let dot: f64 = off_indices
-                        .iter()
-                        .enumerate()
-                        .map(|(pos, &s)| h0_off[pos][i] * h0_off[pos][j] * y_rows[s][r])
-                        .sum();
-                    cross_sq += dot * dot;
+                    let mut w_prod = 0.0_f64;
+                    let mut dot = 0.0_f64;
+                    for (pos, &s) in off_indices.iter().enumerate() {
+                        let w = w_rows[s][r];
+                        if w > 0.0 {
+                            let p = h0_off[pos][i] * h0_off[pos][j];
+                            w_prod += w * p * p;
+                            dot += w * p * y_rows[s][r];
+                        }
+                    }
+                    if w_prod > 1.0e-18 {
+                        weighted_cross += (dot * dot) / (w_prod + 1.0e-9);
+                    }
                 }
-                let score = cross_sq / (prod_energy + 1.0e-9) + 1.0e-6 * prod_energy / n_off;
+                let score = weighted_cross + 1.0e-6 * prod_energy / n_off;
                 candidate_pairs.push((score, i, j));
             }
         }
@@ -195,12 +217,13 @@ pub(super) fn init_input_and_swiglu_subspace(
 
 pub(super) fn seed_whitened_entmax_prototypes(
     params: &mut GraParams,
-    xi_dim: usize,
-    xi_rows: &[[f64; GRA_MAX_XI]],
-    y_rows: &[[f64; GRA_OUT_DELTA_DIM]],
-    active_rows: &[usize],
-    off_indices: &[usize],
+    dataset: &GraTierDataset<'_>,
 ) {
+    let xi_dim = dataset.xi_dim;
+    let xi_rows = dataset.xi_rows;
+    let y_rows = dataset.y_rows;
+    let active_rows = dataset.active_rows;
+    let off_indices = dataset.off_indices;
     let (d, _, m, _) = params.profile.dims();
     let num_seeds = m.saturating_sub(1).min(off_indices.len());
     if num_seeds == 0 {
@@ -282,59 +305,86 @@ pub(super) fn seed_whitened_entmax_prototypes(
     }
 }
 
-pub(super) fn seed_subspace_pade_num(
-    params: &mut GraParams,
-    xi_dim: usize,
-    xi_rows: &[[f64; GRA_MAX_XI]],
-    y_rows: &[[f64; GRA_OUT_DELTA_DIM]],
-    active_rows: &[usize],
-) {
+pub(super) fn seed_subspace_pade_num(params: &mut GraParams, dataset: &GraTierDataset<'_>) {
+    let xi_dim = dataset.xi_dim;
+    let xi_rows = dataset.xi_rows;
+    let y_rows = dataset.y_rows;
+    let w_rows = dataset.w_rows;
+    let active_rows = dataset.active_rows;
+    let off_indices = dataset.off_indices;
     let (d, _, m, _) = params.profile.dims();
-    if d == 0 || m <= 1 || active_rows.is_empty() || xi_rows.is_empty() {
+    if d == 0 || m <= 1 || active_rows.is_empty() || xi_rows.is_empty() || off_indices.is_empty() {
         return;
     }
     let mut h1_rows = vec![vec![0.0_f64; d]; xi_rows.len()];
-    for (s, xi) in xi_rows.iter().enumerate() {
-        let (_, cache) = eval_gra_forward(params, &xi[..xi_dim], [0.0; 4], [0.0; 4], 0.0);
+    for &s in off_indices {
+        let (_, cache) = eval_gra_forward(params, &xi_rows[s][..xi_dim], [0.0; 4], [0.0; 4], 0.0);
         h1_rows[s].copy_from_slice(&cache.h1[..d]);
     }
 
-    let mut hth = vec![vec![0.0_f64; d]; d];
-    for row in &h1_rows {
-        for i in 0..d {
-            let hi = row[i];
-            if hi == 0.0 {
+    let build_hth = |row_w: Option<usize>| -> Vec<Vec<f64>> {
+        let mut hth = vec![vec![0.0_f64; d]; d];
+        for &s in off_indices {
+            let w = row_w.map_or(1.0, |r| w_rows[s][r]);
+            if w <= 0.0 {
                 continue;
             }
-            for j in i..d {
-                hth[i][j] += hi * row[j];
+            let row = &h1_rows[s];
+            for i in 0..d {
+                let hi = w * row[i];
+                if hi == 0.0 {
+                    continue;
+                }
+                for j in i..d {
+                    hth[i][j] += hi * row[j];
+                }
             }
         }
-    }
-    for i in 0..d {
-        for j in 0..i {
-            hth[i][j] = hth[j][i];
+        for i in 0..d {
+            for j in 0..i {
+                hth[i][j] = hth[j][i];
+            }
+            hth[i][i] += 1.0e-6;
         }
-        hth[i][i] += 1.0e-6;
-    }
+        hth
+    };
+    let hth_base = build_hth(None);
+    let n_off = off_indices.len().max(1) as f64;
 
     let mut gram = vec![vec![0.0_f64; d]; d];
     for &r in active_rows {
+        let row_w_sum: f64 = off_indices.iter().map(|&s| w_rows[s][r]).sum();
+        if row_w_sum <= 1.0e-18 {
+            continue;
+        }
+        let w_mean_r = row_w_sum / n_off;
+        let is_uniform = off_indices
+            .iter()
+            .all(|&s| ((w_rows[s][r] / w_mean_r) - 1.0).abs() <= 1.0e-12);
+        let per_row_hth = if is_uniform {
+            None
+        } else {
+            Some(build_hth(Some(r)))
+        };
+        let hth_ref = per_row_hth.as_ref().unwrap_or(&hth_base);
+
         let mut rhs = vec![0.0_f64; d];
-        for (s, h_row) in h1_rows.iter().enumerate() {
-            let yr = y_rows[s][r];
+        for &s in off_indices {
+            let scale = if is_uniform { 1.0 } else { w_rows[s][r] };
+            let yr = scale * y_rows[s][r];
             if yr != 0.0 {
+                let h_row = &h1_rows[s];
                 for i in 0..d {
                     rhs[i] += h_row[i] * yr;
                 }
             }
         }
-        if let Some(w_col) = solve_dense_linear(&hth, &rhs) {
+        if let Some(w_col) = solve_dense_linear(hth_ref, &rhs) {
             let norm = w_col.iter().map(|v| v * v).sum::<f64>().sqrt();
             if norm > 1.0e-12 {
                 for i in 0..d {
                     for j in i..d {
-                        gram[i][j] += (w_col[i] / norm) * (w_col[j] / norm);
+                        gram[i][j] += w_mean_r * (w_col[i] / norm) * (w_col[j] / norm);
                     }
                 }
             }
@@ -552,7 +602,7 @@ pub(super) fn calibrate_trust_radius_for_samples(
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::model::{GRA_MAX_D, GraTierProfile};
+    use super::super::super::model::{GRA_MAX_D, GRA_OUT_DELTA_DIM, GraTierProfile};
     use super::*;
 
     #[test]
@@ -562,15 +612,41 @@ mod tests {
         let mut xi_bin = vec![[0.0_f64; GRA_MAX_XI]; 2];
         xi_bin[1][0] = 1.0;
         let y_zero = vec![[0.0_f64; GRA_OUT_DELTA_DIM]; 2];
-        init_input_and_swiglu_subspace(&mut p_empty, 4, &xi_bin, &y_zero, &[0], &[0, 1]);
+        let w_zero2 = vec![[1.0_f64; GRA_OUT_DELTA_DIM]; 2];
+        let w_zero3 = vec![[1.0_f64; GRA_OUT_DELTA_DIM]; 3];
+        let ds_empty = GraTierDataset {
+            xi_dim: 4,
+            xi_rows: &xi_bin,
+            y_rows: &y_zero,
+            w_rows: &w_zero2,
+            active_rows: &[0],
+            off_indices: &[0, 1],
+        };
+        init_input_and_swiglu_subspace(&mut p_empty, &ds_empty);
         assert!(p_empty.w_in[0][0] > 0.0);
 
         // `seed_whitened_entmax_prototypes` with `off_indices = []` and identical `off_indices`.
-        seed_whitened_entmax_prototypes(&mut p_empty, 4, &xi_bin, &y_zero, &[0], &[]);
+        let ds_no_off = GraTierDataset {
+            off_indices: &[],
+            ..ds_empty
+        };
+        seed_whitened_entmax_prototypes(&mut p_empty, &ds_no_off);
         let xi_same = vec![[0.5_f64; GRA_MAX_XI]; 3];
         let y_zero3 = vec![[0.0_f64; GRA_OUT_DELTA_DIM]; 3];
-        seed_whitened_entmax_prototypes(&mut p_empty, 4, &xi_same, &y_zero3, &[0], &[0, 1, 2]);
-        seed_subspace_pade_num(&mut p_empty, 4, &xi_same, &y_zero, &[]);
+        let ds_same = GraTierDataset {
+            xi_dim: 4,
+            xi_rows: &xi_same,
+            y_rows: &y_zero3,
+            w_rows: &w_zero3,
+            active_rows: &[0],
+            off_indices: &[0, 1, 2],
+        };
+        seed_whitened_entmax_prototypes(&mut p_empty, &ds_same);
+        let ds_no_act = GraTierDataset {
+            active_rows: &[],
+            ..ds_same
+        };
+        seed_subspace_pade_num(&mut p_empty, &ds_no_act);
 
         // 2. High-dim (`xi_dim = 12 > d = 8` on `Lite`) folding, global Eckart-Young eigenvector
         //    seeding (`active_dims.len() > m - 1 = 7`), and `calibrate_trust_radius_for_samples`.
@@ -593,24 +669,19 @@ mod tests {
         }
         let off_indices: Vec<usize> = (0..n_samples).collect();
 
+        let w_lite = vec![[1.0_f64; GRA_OUT_DELTA_DIM]; n_samples];
+        let ds_lite = GraTierDataset {
+            xi_dim,
+            xi_rows: &xi_rows,
+            y_rows: &y_rows,
+            w_rows: &w_lite,
+            active_rows: &active_rows,
+            off_indices: &off_indices,
+        };
         let mut p_lite = GraParams::zeros(GraTierProfile::Lite, xi_dim);
-        init_input_and_swiglu_subspace(
-            &mut p_lite,
-            xi_dim,
-            &xi_rows,
-            &y_rows,
-            &active_rows,
-            &off_indices,
-        );
-        seed_whitened_entmax_prototypes(
-            &mut p_lite,
-            xi_dim,
-            &xi_rows,
-            &y_rows,
-            &active_rows,
-            &off_indices,
-        );
-        seed_subspace_pade_num(&mut p_lite, xi_dim, &xi_rows, &y_rows, &active_rows);
+        init_input_and_swiglu_subspace(&mut p_lite, &ds_lite);
+        seed_whitened_entmax_prototypes(&mut p_lite, &ds_lite);
+        seed_subspace_pade_num(&mut p_lite, &ds_lite);
         calibrate_trust_radius_for_samples(&mut p_lite, xi_dim, &xi_rows, 4.0);
         assert!(p_lite.trust_radius >= 0.5 && p_lite.trust_radius <= 4.0);
         assert!(p_lite.w_num[1].iter().any(|&v| v.abs() > 0.0));
@@ -631,9 +702,18 @@ mod tests {
             }
         }
         let off_u: Vec<usize> = (0..n_u).collect();
+        let w_u = vec![[1.0_f64; GRA_OUT_DELTA_DIM]; n_u];
+        let ds_u = GraTierDataset {
+            xi_dim: xi_dim_u,
+            xi_rows: &xi_u,
+            y_rows: &y_u,
+            w_rows: &w_u,
+            active_rows: &active_u,
+            off_indices: &off_u,
+        };
         let mut p_ultra = GraParams::zeros(GraTierProfile::Ultra, xi_dim_u);
-        init_input_and_swiglu_subspace(&mut p_ultra, xi_dim_u, &xi_u, &y_u, &active_u, &off_u);
-        seed_subspace_pade_num(&mut p_ultra, xi_dim_u, &xi_u, &y_u, &active_u);
+        init_input_and_swiglu_subspace(&mut p_ultra, &ds_u);
+        seed_subspace_pade_num(&mut p_ultra, &ds_u);
         assert_eq!(p_ultra.w_num[0], [0.0; GRA_MAX_D]);
         assert!(p_ultra.w_num[15].iter().any(|&v| v.abs() > 0.0));
     }

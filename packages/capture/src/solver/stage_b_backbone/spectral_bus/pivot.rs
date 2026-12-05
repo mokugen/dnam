@@ -5,7 +5,8 @@
 
 use std::collections::BTreeMap;
 
-use dnam_train::losses::{Welch33TargetCache, canonical_ltas_33_centers_hz};
+use dnam_train::perceptual::erblet::layouts::ErbletLayoutPreset;
+use dnam_train::perceptual::{N_ERB_BANDS, UattCertTargetCache};
 use zerocopy::FromBytes;
 
 use crate::proj::STMC_FLAG_STEREO;
@@ -20,6 +21,12 @@ const MIN_SPECTRAL_SHAPE_SPREAD_DB: f64 = 0.75;
 const _: () = assert!(MIN_PIVOT_HZ < MAX_PIVOT_HZ);
 const _: () = assert!(MIN_SPECTRAL_SHAPE_SPREAD_DB > 0.0);
 
+struct StarSliceErbCache {
+    cache: UattCertTargetCache,
+    centers_hz: [f64; N_ERB_BANDS],
+    warmup: usize,
+}
+
 fn mid_channel_f64(lr: &[[f32; 2]]) -> Vec<f64> {
     lr.iter()
         .map(|&[l, r]| 0.5 * (f64::from(l) + f64::from(r)))
@@ -28,21 +35,28 @@ fn mid_channel_f64(lr: &[[f32; 2]]) -> Vec<f64> {
 
 fn eval_slice_divergence(
     slice_mid: &[f64],
-    star_db: &[f64; 33],
-    peak_star_db: f64,
-    centers: &[f64; 33],
+    star_slice: &mut StarSliceErbCache,
 ) -> Option<(f64, f64, f64)> {
     let n = slice_mid.len();
-    if n < 512 {
+    if n < 512 || n <= star_slice.warmup + 8 {
         return None;
     }
-    let warmup = canonical_besr_warmup(n).min(n / 4);
-    let cache = Welch33TargetCache::new(slice_mid, warmup, 48_000.0).ok()?;
-    let mut act_bands = Vec::with_capacity(33);
-    for b in 0..33 {
-        if centers[b] >= 60.0 && centers[b] <= 14_000.0 && star_db[b] > peak_star_db - 45.0 {
-            let db = 10.0 * cache.tgt_band_p[b].max(1.0e-24).log10();
-            act_bands.push((b, db - star_db[b]));
+    let stem_post = &slice_mid[star_slice.warmup..n];
+    let (_, model_erb_power, _) = star_slice
+        .cache
+        .eval_erb36_tone_ltas_and_powers(stem_post, stem_post)
+        .ok()?;
+    let mut act_bands = Vec::with_capacity(N_ERB_BANDS);
+    for b in 0..N_ERB_BANDS {
+        let fc = star_slice.centers_hz[b];
+        if (60.0..=14_000.0).contains(&fc) && star_slice.cache.band_excited(b) {
+            let tgt_rms = star_slice.cache.band_target_rms(b).max(1.0e-18);
+            let mdl_rms = star_slice
+                .cache
+                .band_model_rms(b, model_erb_power[b])
+                .max(1.0e-18);
+            let delta_db = 20.0 * (mdl_rms / tgt_rms).log10();
+            act_bands.push((b, delta_db));
         }
     }
     if act_bands.len() < 4 {
@@ -64,31 +78,40 @@ fn eval_slice_divergence(
         let (b1, r1) = pair[1];
         let w = (r1 - r0).powi(2);
         sum_w += w;
-        sum_w_logf += w * 0.5 * (centers[b0].ln() + centers[b1].ln());
+        sum_w_logf += w * 0.5 * (star_slice.centers_hz[b0].ln() + star_slice.centers_hz[b1].ln());
     }
     Some((rms_db, sum_w, sum_w_logf))
 }
 
-fn compute_star_slice_db(
+fn build_star_slice_cache(
     star_mid: &[f64],
     range: core::ops::Range<usize>,
-) -> Option<([f64; 33], f64)> {
+) -> Option<StarSliceErbCache> {
     let slice = star_mid.get(range)?;
     let n = slice.len();
     if n < 512 {
         return None;
     }
     let warmup = canonical_besr_warmup(n).min(n / 4);
-    let cache = Welch33TargetCache::new(slice, warmup, 48_000.0).ok()?;
-    let db: [f64; 33] = core::array::from_fn(|b| 10.0 * cache.tgt_band_p[b].max(1.0e-24).log10());
-    let peak = db.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    Some((db, peak))
+    if n <= warmup + 8 {
+        return None;
+    }
+    let star_post = &slice[warmup..n];
+    let cache = UattCertTargetCache::new(star_post, star_post, star_post, 48_000.0, 0.0).ok()?;
+    let centers_hz = ErbletLayoutPreset::for_sample_rate(48_000, star_post.len())
+        .ok()?
+        .centers_hz;
+    Some(StarSliceErbCache {
+        cache,
+        centers_hz,
+        warmup,
+    })
 }
 
 /// Detects whether enabled non-`StarCenter` stems in `stmc_by_id` exhibit statistically
-/// significant gain-normalized spectral-shape divergence (`>= 0.75 dB` RMS across active Welch-33
-/// bands) vs `star_wet_lr`, returning the slope-weighted log-frequency pivot in `[300, 6500] Hz`.
-/// Strictly audio-driven with zero fixture, device, or control-name heuristics (`REQ-1.6`, `REQ-1.9`).
+/// significant gain-normalized spectral-shape divergence (`>= 0.75 dB` RMS across excited
+/// `36-band` Glasberg-Moore ERBlet bands) vs `star_wet_lr`, returning the slope-weighted
+/// log-frequency pivot in `[300, 6500] Hz`. Strictly audio-driven (`REQ-1.6`, `REQ-1.9`).
 #[must_use]
 pub(crate) fn detect_offcenter_spectral_pivot_hz(
     manifest: &DnamProjManifest,
@@ -108,9 +131,7 @@ pub(crate) fn detect_offcenter_spectral_pivot_hz(
         return None;
     }
     let star_mid = mid_channel_f64(&star_wet_lr[..star_n]);
-    let centers = canonical_ltas_33_centers_hz();
-    type StarSliceLtas = ([f64; 33], f64);
-    let mut star_slice_cache: BTreeMap<(usize, usize), Option<StarSliceLtas>> = BTreeMap::new();
+    let mut star_slice_cache: BTreeMap<(usize, usize), Option<StarSliceErbCache>> = BTreeMap::new();
 
     let mut max_rms_db = 0.0_f64;
     let (mut total_w, mut total_w_logf) = (0.0_f64, 0.0_f64);
@@ -153,13 +174,11 @@ pub(crate) fn detect_offcenter_spectral_pivot_hz(
         for r in ranges {
             let star_slice = star_slice_cache
                 .entry((r.start, r.end))
-                .or_insert_with(|| compute_star_slice_db(&star_mid, r.clone()));
-            let Some((star_db, peak_star_db)) = star_slice.as_ref() else {
+                .or_insert_with(|| build_star_slice_cache(&star_mid, r.clone()));
+            let Some(star_cache) = star_slice.as_mut() else {
                 continue;
             };
-            if let Some((rms_db, sw, sw_logf)) =
-                eval_slice_divergence(&stem_mid[r], star_db, *peak_star_db, &centers)
-            {
+            if let Some((rms_db, sw, sw_logf)) = eval_slice_divergence(&stem_mid[r], star_cache) {
                 max_rms_db = max_rms_db.max(rms_db);
                 total_w += sw;
                 total_w_logf += sw_logf;
@@ -248,8 +267,9 @@ mod tests {
             detect_offcenter_spectral_pivot_hz(&manifest, &BTreeMap::new(), &long_star, 512)
                 .is_none()
         );
-        assert!(eval_slice_divergence(&[0.1; 256], &[0.0; 33], 0.0, &[100.0; 33]).is_none());
-        assert!(compute_star_slice_db(&[0.1; 256], 0..256).is_none());
+        assert!(build_star_slice_cache(&[0.1; 256], 0..256).is_none());
+        let mut valid_cache = build_star_slice_cache(&vec![0.1; 1_024], 0..1_024).unwrap();
+        assert!(eval_slice_divergence(&[0.1; 256], &mut valid_cache).is_none());
 
         manifest.stems_registry = vec![
             mk_stem("star", 0, true),
@@ -259,7 +279,9 @@ mod tests {
             mk_stem("lp_long", 3, false),
         ];
         let n = 12_288_usize;
-        let centers = canonical_ltas_33_centers_hz();
+        let centers = ErbletLayoutPreset::for_sample_rate(48_000, n)
+            .unwrap()
+            .centers_hz;
         let star_lr: Vec<[f32; 2]> = (0..n)
             .map(|i| {
                 let t = (i as f64) / 48_000.0;

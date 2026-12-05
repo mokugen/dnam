@@ -451,14 +451,17 @@ pub(super) fn rebuild_vault_container_with_progress(
             max_polish_iters, ..
         } if max_polish_iters <= 1
     );
-    let stage_c = crate::solver::stage_c_knobs::solve_stage_c_knobs_with_fast_mode(
+    let stage_c = crate::solver::stage_c_knobs::solve_stage_c_knobs_with_options(
         &state.manifest,
         &mut dnam_bin,
         &state.stmc_by_id,
         &dry_lr,
-        active_frames,
-        need_path2 && options.clear_dynamic_w_ctrl,
-        fast_stage_c,
+        crate::solver::stage_c_knobs::StageCKnobsOptions {
+            active_frames_hint: active_frames,
+            clear_dynamic_w_ctrl: need_path2 && options.clear_dynamic_w_ctrl,
+            fast_mode: fast_stage_c,
+            rep_profiles: options.rep_profiles,
+        },
     )?;
     accum_solve_ms += stage_c.elapsed_ms;
 

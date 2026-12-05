@@ -323,6 +323,7 @@ pub(super) fn sample_synchronous_m_max_controls(
 
 /// Decodes a continuous `3 kHz` (`16`-sample tick) physical control trajectory `u(t)` across
 /// `[0..n_frames)`.
+#[cfg(test)]
 #[must_use]
 pub(super) fn build_3khz_control_trajectory(
     sched: &ModeASweepSchedule,

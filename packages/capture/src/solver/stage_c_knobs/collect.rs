@@ -9,8 +9,7 @@ use std::collections::BTreeMap;
 pub(super) use anchor::ensure_star_center_anchor_gra;
 
 use super::sweep_windows::{
-    ModeASweepSchedule, SweepStemInputs, build_mode_a_sweep_schedule,
-    extract_sweep_windows_for_stem,
+    SweepStemInputs, build_mode_a_sweep_schedule, extract_sweep_windows_for_stem,
 };
 use super::{
     A5_ACTIVE_BURST_END, A5_STATIONARY_FIT_LEN, A5_STATIONARY_OFFSET, decode_coreset_lr,
@@ -32,7 +31,6 @@ pub(super) struct PendingPoint {
 pub(super) struct ModeASweepStem {
     pub(super) n_active: usize,
     pub(super) wet_lr: Vec<[f32; 2]>,
-    pub(super) schedule: ModeASweepSchedule,
 }
 
 /// Aggregated observations extracted across all enabled stems in `manifest`.
@@ -96,7 +94,6 @@ pub(super) fn collect_stage_c_points(
                 mode_a_sweeps.push(ModeASweepStem {
                     n_active: sweep_n,
                     wet_lr: wet_lr[..sweep_n].to_vec(),
-                    schedule,
                 });
             }
         }

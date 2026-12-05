@@ -8,17 +8,13 @@ use std::collections::BTreeMap;
 use dnam_engine::schema::DnamError;
 use dnam_train::{
     CP1_DELAY_VARIANCE_GATE_SAMPLES2, PANAMA_TARGET_DIM, PanamaSampleRow,
-    eval_control_trajectory_3khz_vm, eval_static_control_bus_targets,
+    eval_static_control_bus_targets,
 };
 use dnam_vm::bin::DnamBinView;
 use dnam_vm::control::{ControlBus, STAGE_TARGET_SLOTS};
 use dnam_vm::math::DefaultMathBackend;
-use dnam_vm::{SonaVm, Tier};
 
-use super::collect::ModeASweepStem;
-use super::sweep_windows::{
-    build_3khz_control_trajectory, build_mode_a_sweep_schedule, sample_synchronous_m_max_controls,
-};
+use super::sweep_windows::{build_mode_a_sweep_schedule, sample_synchronous_m_max_controls};
 use super::{map_stage_err, parse_stem_control_values, star_center_control_values};
 use crate::proj::capsules::verify_proj_stmc_capsule;
 use crate::proj::schema::DnamProjManifest;
@@ -174,67 +170,6 @@ pub(super) fn build_panama_sample_rows_from_fitted_bus(
     Ok(rows)
 }
 
-/// Evaluates post-warmup `SonaVm` waveform MSE over a continuous `3 kHz` `u(t)` trajectory for a
-/// `MODE_A_SWEEP` stem via [`eval_control_trajectory_3khz_vm`].
-pub(super) fn eval_mode_a_sweep_3khz_trajectory_mse(
-    dnam_bin: &[u8],
-    vm: &mut SonaVm<'_, DefaultMathBackend>,
-    tier: Tier,
-    dry_lr: &[[f32; 2]],
-    sweep: &ModeASweepStem,
-    mono_out: bool,
-    dual_in: bool,
-) -> Result<f64, DnamError> {
-    let n = sweep.n_active.min(dry_lr.len()).min(sweep.wet_lr.len());
-    if n < 32 {
-        return Ok(0.0);
-    }
-    let view = DnamBinView::parse(dnam_bin).map_err(map_stage_err)?;
-    let mut bus = ControlBus::<DefaultMathBackend>::from_dnam_bin_owned(&view, tier, 48_000.0)
-        .map_err(map_stage_err)?;
-    let ctrl_traj = build_3khz_control_trajectory(&sweep.schedule, n);
-    let mut traj_32 = Vec::with_capacity(ctrl_traj.len());
-    let mut z_8 = Vec::with_capacity(ctrl_traj.len());
-    for ctrls in &ctrl_traj {
-        let updates: Vec<(usize, f32)> = ctrls.iter().copied().enumerate().collect();
-        let (st64, z32) =
-            eval_static_control_bus_targets(&mut bus, &updates).map_err(map_stage_err)?;
-        let st32: [f32; STAGE_TARGET_SLOTS] = core::array::from_fn(|i| {
-            if i + 1 < STAGE_TARGET_SLOTS && st64[i].is_finite() {
-                st64[i] as f32
-            } else {
-                0.0
-            }
-        });
-        traj_32.push(st32);
-        z_8.push(z32);
-    }
-
-    let keep_in_r = dual_in || !mono_out;
-    let in_l: Vec<f32> = dry_lr[..n].iter().map(|lr| lr[0]).collect();
-    let in_r: Vec<f32> = dry_lr[..n]
-        .iter()
-        .map(|lr| if keep_in_r { lr[1] } else { lr[0] })
-        .collect();
-    let (pred_l, pred_r) =
-        eval_control_trajectory_3khz_vm(vm, &in_l, &in_r, &traj_32, &z_8).map_err(map_stage_err)?;
-
-    let warmup = (n / 8).min(256).min(n.saturating_sub(8));
-    let mut sq = 0.0_f64;
-    let mut cnt = 0usize;
-    for t in warmup..n {
-        let dl = pred_l[t] - f64::from(sweep.wet_lr[t][0]);
-        sq += dl * dl;
-        cnt += 1;
-        if !mono_out {
-            let dr = pred_r[t] - f64::from(sweep.wet_lr[t][1]);
-            sq += dr * dr;
-            cnt += 1;
-        }
-    }
-    Ok(if cnt == 0 { 0.0 } else { sq / (cnt as f64) })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,26 +322,5 @@ mod tests {
         assert_eq!(rows[3].stem_id, "b_star");
         assert!((rows[0].stage_targets[0] - (-0.5)).abs() < 1.0e-5);
         assert!(rows.iter().all(|r| r.stage_targets[12] == 0.0));
-
-        let dry = vec![[0.1_f32, 0.1_f32]; 128];
-        let sweep = ModeASweepStem {
-            n_active: 128,
-            wet_lr: vec![[0.0_f32; 2]; 128],
-            schedule: build_mode_a_sweep_schedule(&[win(-1.0), win(1.0)], &[0.0]),
-        };
-        let mut vm =
-            SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&dbin, Tier::Ultra, 48_000.0)
-                .unwrap();
-        let mse = eval_mode_a_sweep_3khz_trajectory_mse(
-            &dbin,
-            &mut vm,
-            Tier::Ultra,
-            &dry,
-            &sweep,
-            false,
-            true,
-        )
-        .unwrap();
-        assert!(mse.is_finite());
     }
 }
