@@ -139,10 +139,27 @@ fn extract_rlib_from_cargo_json(stdout: &[u8], prefix: &str) -> Option<PathBuf> 
     found
 }
 
+fn find_rlib_in_deps(deps_dir: &Path, prefix: &str) -> Option<PathBuf> {
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(deps_dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(prefix) && n.ends_with(".rlib"))
+                && p.is_file()
+        })
+        .filter_map(|p| p.metadata().and_then(|m| m.modified()).ok().map(|t| (t, p)))
+        .collect();
+    candidates.sort_by_key(|(t, _)| *t);
+    candidates.pop().map(|(_, p)| p)
+}
+
 pub(crate) fn ensure_release_rlibs() -> Option<[PathBuf; 2]> {
     let triple = current_target_triple()?;
     let root = workspace_root();
-    let audit_target_dir = root.join("target").join("release-audit-vm");
+    let audit_target_dir = root.join("target").join("release-audit");
     let out = Command::new("cargo")
         .current_dir(&root)
         .env_remove("RUSTFLAGS")
@@ -170,7 +187,13 @@ pub(crate) fn ensure_release_rlibs() -> Option<[PathBuf; 2]> {
     );
 
     let rel_dir = audit_target_dir.join(triple).join("release");
+    let deps_dir = rel_dir.join("deps");
     let vm_rlib = extract_rlib_from_cargo_json(&out.stdout, "libdnam_vm")
+        .or_else(|| {
+            let top = rel_dir.join("libdnam_vm.rlib");
+            top.is_file().then_some(top)
+        })
+        .or_else(|| find_rlib_in_deps(&deps_dir, "libdnam_vm-"))
         .unwrap_or_else(|| rel_dir.join("libdnam_vm.rlib"));
     assert!(
         vm_rlib.is_file(),
@@ -178,6 +201,7 @@ pub(crate) fn ensure_release_rlibs() -> Option<[PathBuf; 2]> {
         vm_rlib.display()
     );
     let kernels_rlib = extract_rlib_from_cargo_json(&out.stdout, "libdnam_kernels-")
+        .or_else(|| find_rlib_in_deps(&deps_dir, "libdnam_kernels-"))
         .expect("expected libdnam_kernels-*.rlib in cargo JSON build output");
     assert!(
         kernels_rlib.is_file(),

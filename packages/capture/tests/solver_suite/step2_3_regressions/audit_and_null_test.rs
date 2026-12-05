@@ -132,8 +132,13 @@ fn add_capture_mono(
     windows: Vec<StmcTrajectoryWindow>,
     inpc: Option<&[u8]>,
 ) -> Vec<u8> {
-    dnam_capture::proj::add_capture(proj, make_spec(id, is_star, meta, wet_mono, windows), inpc)
-        .unwrap()
+    dnam_capture::proj::add_capture_with_options(
+        proj,
+        make_spec(id, is_star, meta, wet_mono, windows),
+        inpc,
+        dnam_capture::solver::SolverOptions::fast_threshold_stop(),
+    )
+    .unwrap()
 }
 
 #[test]

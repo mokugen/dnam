@@ -741,6 +741,19 @@ mod gpu_parity {
             xs in prop::collection::vec(-3.0_f32..3.0_f32, 8..64),
             ys in prop::collection::vec(-3.0_f32..3.0_f32, 8..64),
         ) {
+            #[cfg(not(target_arch = "wasm32"))]
+            let gpu_opt = {
+                static OZAKI_PROP_GPU: std::sync::OnceLock<Option<WgpuRunner>> =
+                    std::sync::OnceLock::new();
+                OZAKI_PROP_GPU
+                    .get_or_init(|| WgpuRunner::try_new().ok())
+                    .as_ref()
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            let Some(gpu) = gpu_opt else {
+                return Ok(());
+            };
+            #[cfg(target_arch = "wasm32")]
             let Ok(gpu) = WgpuRunner::try_new() else {
                 return Ok(());
             };

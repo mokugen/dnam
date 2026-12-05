@@ -17,8 +17,7 @@ use dnam_capture::solver::{
     SolverOptions, SolverQualityMode, StageAConfig, StageBSolveConfig, StageDAuditOptions,
     TrainerProgressHandle, Wide192Accum, accumulate_uplo_u_wide192,
     contract_256d_gram_tiled_wide192, finalize_stage_d_and_audit, run_stage_a_physics_probe,
-    solve_stage_b_backbone, solve_stage_b_backbone_with_progress, solve_stage_c_knobs,
-    uplo_u_index, uplo_u_packed_len,
+    solve_stage_b_backbone_with_progress, solve_stage_c_knobs, uplo_u_index, uplo_u_packed_len,
 };
 use dnam_capture::stimulus::{compute_stmc_psd_88_and_spectral_4096, encode_coreset_fp32};
 use dnam_engine::container::build_dnam_container_from_dnam_bin;
@@ -386,7 +385,7 @@ fn test_non_centered_star_control_and_dynamic_w_ctrl_isomorphism_and_repool() {
         },
         gram_frame_stride: 1,
         clear_dynamic_w_ctrl: false,
-        ..SolverOptions::default()
+        ..SolverOptions::fast_threshold_stop()
     };
     let proj1 = add_capture_with_options(
         &seed_proj,
@@ -486,7 +485,25 @@ fn test_mode0_shortcut_wdw_binary_flag_and_b_head_guards() {
             [v, -0.5 * v]
         })
         .collect();
-    let _sb = solve_stage_b_backbone(&manifest, &mut dbin, &dry_lr, &dry_lr, 0, 1, false).unwrap();
+    let _sb = solve_stage_b_backbone_with_progress(
+        &manifest,
+        &mut dbin,
+        &dry_lr,
+        &dry_lr,
+        0,
+        StageBSolveConfig {
+            gram_frame_stride: 1,
+            preserve_existing_backbone: false,
+            quality_mode: SolverQualityMode::ThresholdStop {
+                target_slack_milli_db: 0,
+                max_polish_iters: 1,
+            },
+            backend_preference: dnam_capture::solver::ComputeBackendPreference::Cpu,
+            ..StageBSolveConfig::default()
+        },
+        &TrainerProgressHandle::default(),
+    )
+    .unwrap();
     let stmc_map = BTreeMap::new();
     let sc = solve_stage_c_knobs(&manifest, &mut dbin, &stmc_map, &dry_lr, 0, false).unwrap();
     let _sd = finalize_stage_d_and_audit(
@@ -564,6 +581,7 @@ fn test_strided_bezout_gram_inner_product_consistency() {
                     target_slack_milli_db: 0,
                     max_polish_iters: 1,
                 },
+                backend_preference: dnam_capture::solver::ComputeBackendPreference::Cpu,
                 ..StageBSolveConfig::default()
             },
             &TrainerProgressHandle::default(),
@@ -660,6 +678,7 @@ fn test_48k_window_lifting_selects_broadband_segment() {
                 target_slack_milli_db: 0,
                 max_polish_iters: 1,
             },
+            backend_preference: dnam_capture::solver::ComputeBackendPreference::Cpu,
             ..StageBSolveConfig::default()
         },
         &TrainerProgressHandle::default(),
@@ -731,6 +750,7 @@ fn assert_steep_lti_filter_besr(label: &str, dry: &[[f32; 2]], wet: &[[f32; 2]])
                 target_slack_milli_db: 0,
                 max_polish_iters: 1,
             },
+            backend_preference: dnam_capture::solver::ComputeBackendPreference::Cpu,
             ..StageBSolveConfig::default()
         },
         &TrainerProgressHandle::default(),
@@ -790,6 +810,7 @@ fn test_silent_muted_target_besr_safety() {
                 target_slack_milli_db: 0,
                 max_polish_iters: 1,
             },
+            backend_preference: dnam_capture::solver::ComputeBackendPreference::Cpu,
             ..StageBSolveConfig::default()
         },
         &TrainerProgressHandle::default(),

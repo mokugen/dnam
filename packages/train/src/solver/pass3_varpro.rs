@@ -25,6 +25,8 @@ pub struct Pass3VarProOptions {
     pub suppress_direct_s2_linear: bool,
     /// Bitmask over core lanes `0..40` whose post-convolver `w_ro[l][6..12]` columns are omitted.
     pub suppress_post_core_lane_mask: u64,
+    /// Skip expensive multi-iteration Welch-33 SQP-KKT spectral polishing (fast-mode plumbing tests).
+    pub skip_spectral_refine: bool,
 }
 
 use crate::error::TrainError;
@@ -104,6 +106,7 @@ pub fn run_pass3_varpro_readout_with_options(
         let lin_opts = Pass3VarProOptions {
             suppress_direct_s2_linear: false,
             suppress_post_core_lane_mask: u64::MAX,
+            skip_spectral_refine: options.skip_spectral_refine,
         };
         let (report, _) =
             run_pass3_varpro_readout_with_os2x_fallback(runner, model, &pairs_n, w, lin_opts)?;
@@ -129,6 +132,7 @@ pub fn run_pass3_varpro_readout_with_options(
         Pass3VarProOptions {
             suppress_direct_s2_linear: false,
             suppress_post_core_lane_mask: u64::MAX,
+            skip_spectral_refine: options.skip_spectral_refine,
         }
     } else {
         options
@@ -152,6 +156,7 @@ pub fn run_pass3_varpro_readout_with_options(
             &pairs_n,
             w,
             outcome,
+            options.skip_spectral_refine,
         )?
     {
         report = lin_rep;
@@ -175,6 +180,7 @@ pub fn run_pass3_varpro_readout_with_options(
         w,
         report,
         outcome,
+        options.skip_spectral_refine,
     )?;
     if let Some(pre_nl) = pre_nl_snapshot
         && residual::should_preserve_pass2_uatt_over_pass3(runner, &pre_nl, model, &pairs_n, w)?
@@ -182,7 +188,11 @@ pub fn run_pass3_varpro_readout_with_options(
         if has_active_dir
             && let Some((res_model, res_report)) =
                 residual::try_pass3_linear_residual_preserving_core_wro(
-                    runner, &pre_nl, &pairs_n, w,
+                    runner,
+                    &pre_nl,
+                    &pairs_n,
+                    w,
+                    options.skip_spectral_refine,
                 )?
         {
             *model = res_model;

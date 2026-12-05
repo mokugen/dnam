@@ -515,6 +515,87 @@ pub(super) fn assert_0_ulp_stereo(a: &[[f32; 2]], b: &[[f32; 2]], msg: &str) {
 }
 
 #[test]
+fn test_oracle_01_prefix_strip_and_gauge_invariance_fast_contract() {
+    // verify[train.gram.wide192]
+    let teacher_dbin = build_oracle01_teacher_dbin();
+    let mut teacher_hdr = DnamJsonHeader::default_reference();
+    teacher_hdr.io_config.output_mode = "stereo".to_string();
+    let teacher_dnam = pack_dnam_from_dbin(&teacher_hdr, &teacher_dbin);
+
+    let tiny = 2.0_f64.powi(-30);
+    let mut wide = Wide192Accum::default();
+    let mut naive = 0.0_f64;
+    for _ in 0..4_096 {
+        wide.add_f64(1.0e8);
+        wide.add_f64(tiny);
+        wide.add_f64(-1.0e8);
+        naive = ((naive + 1.0e8) + tiny) - 1.0e8;
+    }
+    let expected_sum = 4_096.0 * tiny;
+    assert!((wide.to_f64() - expected_sum).abs() <= 1.0e-18);
+    assert!((naive - expected_sum).abs() > 1.0e-7);
+
+    let dry = synthesize_rich_coreset_dry(512);
+    for tier in [Tier::Pro, Tier::Full, Tier::Lite] {
+        let stripped = strip_container_to_tier(&teacher_dnam, tier).unwrap();
+        let direct_dbin = dnam_vm::bin::strip_dnam_bin_to_tier(&teacher_dbin, tier).unwrap();
+        let direct = pack_dnam_from_dbin(&teacher_hdr, direct_dbin);
+        let y_s = render_stereo_dnam(&stripped, tier, &dry, &[]);
+        let y_d = render_stereo_dnam(&direct, tier, &dry, &[]);
+        assert_0_ulp_stereo(&y_s, &y_d, &format!("teacher prefix strip {tier:?}"));
+    }
+
+    let arena0_off = DnamBinView::parse(&teacher_dbin)
+        .unwrap()
+        .header
+        .arena0_offset
+        .get() as usize;
+    let mut kappa = [1.0_f32; 32];
+    for (i, k) in kappa.iter_mut().enumerate() {
+        *k = [0.5_f32, 2.0, 1.0][i % 3];
+    }
+    let q_ident: [[f32; 4]; 4] =
+        std::array::from_fn(|r| std::array::from_fn(|c| if r == c { 1.0 } else { 0.0 }));
+    let mut gauged_arena = teacher_dbin[arena0_off..].to_vec();
+    apply_isometric_gauge_watermark(&mut gauged_arena, &kappa, &q_ident).unwrap();
+
+    let h_orig = extract_structural_hash_224d(&teacher_dbin[arena0_off..]).unwrap();
+    let h_gaug = extract_structural_hash_224d(&gauged_arena).unwrap();
+    assert!(1.0 - structural_cosine_similarity(&h_orig, &h_gaug) < 1.0e-12);
+
+    let gauged_dbin = reencode_dbin_with_arena(&teacher_dbin, &gauged_arena);
+    let d_gaug = pack_dnam_from_dbin(&teacher_hdr, &gauged_dbin);
+    let y0 = render_stereo_dnam(&teacher_dnam, Tier::Ultra, &dry[..256], &[]);
+    let y1 = render_stereo_dnam(&d_gaug, Tier::Ultra, &dry[..256], &[]);
+    assert_0_ulp_stereo(&y0, &y1, "dyadic modal isometric gauge");
+
+    let signs_40: [f32; 40] = std::array::from_fn(|i| if i % 2 == 0 { 1.0 } else { -1.0 });
+    let mut sign_arena = teacher_dbin[arena0_off..].to_vec();
+    apply_sona_sign_gauge_watermark(&mut sign_arena, &signs_40).unwrap();
+    let sign_dbin = reencode_dbin_with_arena(&teacher_dbin, &sign_arena);
+    let d_sign = pack_dnam_from_dbin(&teacher_hdr, &sign_dbin);
+    let y_sign = render_stereo_dnam(&d_sign, Tier::Ultra, &dry[..256], &[]);
+    assert_0_ulp_stereo(&y0, &y_sign, "SONA 40-lane sign gauge");
+
+    let (c, s) = (0.6_f32, 0.8_f32);
+    let q_so4 = [
+        [c, -s, 0.0, 0.0],
+        [s, c, 0.0, 0.0],
+        [0.0, 0.0, c, -s],
+        [0.0, 0.0, s, c],
+    ];
+    let mut so4_arena = teacher_dbin[arena0_off..].to_vec();
+    apply_isometric_gauge_watermark(&mut so4_arena, &[1.0; 32], &q_so4).unwrap();
+    let so4_dbin = reencode_dbin_with_arena(&teacher_dbin, &so4_arena);
+    let d_so4 = pack_dnam_from_dbin(&teacher_hdr, &so4_dbin);
+    let y_so4 = render_stereo_dnam(&d_so4, Tier::Ultra, &dry[..256], &[]);
+    for (a, b) in y0.iter().zip(&y_so4) {
+        assert!((a[0] - b[0]).abs() < 1.0e-5 && (a[1] - b[1]).abs() < 1.0e-5);
+    }
+}
+
+#[test]
+#[ignore = "full 4-tier Oracle-01 Schur recovery & Metal wgpu convergence; run via moon run capture:qualify"]
 fn test_oracle_01_256d_schur_recovery_prefix_strip_and_gauge_invariance() {
     // verify[train.pipeline.backbone-trajectory-opt]
     // verify[train.pipeline.nested-varpro-schur]

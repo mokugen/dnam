@@ -156,12 +156,13 @@ fn should_commit_spectral_bus(
 /// routed strictly into `pre_conv` (`w_ro[l][0..2]`) using a two-stage parsimonious solver over
 /// `UattCertTargetCache` (`phase_lock_db`, `tone_ltas_db`, `dyn_env_db` across `Lite` and `Ultra`,
 /// zero floor-based early exit per `r[qual.tiers.floors-not-stopping-criteria]`).
-pub(super) fn try_apply_spectral_control_bus_pass3(
+pub(super) fn try_apply_spectral_control_bus_pass3_with_options(
     runner: &TrainRunner,
     model: &mut SonaModelF64,
     pairs: &StereoTrainingPairs<'_>,
     warmup: usize,
     pivot_hz: f64,
+    skip_spectral_refine: bool,
 ) -> Result<bool, DnamError> {
     let mut cache = new_spectral_bus_uatt_cache(pairs, warmup, model.sample_rate_hz)?;
     let base_uatt = eval_vm_lite_ultra_uatt(model, pairs, warmup, &mut cache)?;
@@ -175,6 +176,7 @@ pub(super) fn try_apply_spectral_control_bus_pass3(
             pivot_hz,
             clear_non_bus_core: true,
             os2x: false,
+            skip_spectral_refine,
         },
         &mut cache,
     )?;
@@ -188,11 +190,12 @@ pub(super) fn try_apply_spectral_control_bus_pass3(
             pivot_hz,
             clear_non_bus_core: false,
             os2x: false,
+            skip_spectral_refine,
         },
         &mut cache,
     )?;
     let (mut best_hybrid, mut best_hybrid_uatt) = (cand2_1x, u2_1x);
-    if model.oversample_upper_tiers_2x {
+    if !skip_spectral_refine && model.oversample_upper_tiers_2x {
         let (cand2_2x, u2_2x) = solve_spectral_bus_candidate(
             runner,
             model,
@@ -202,6 +205,7 @@ pub(super) fn try_apply_spectral_control_bus_pass3(
                 pivot_hz,
                 clear_non_bus_core: false,
                 os2x: true,
+                skip_spectral_refine,
             },
             &mut cache,
         )?;
@@ -388,8 +392,10 @@ mod tests {
             target_l: &tgt_l,
             target_r: &tgt_r,
         };
-        let applied = try_apply_spectral_control_bus_pass3(&runner, &mut model, &pairs, 128, pivot)
-            .expect("spectral control bus pass3 should succeed");
+        let applied = try_apply_spectral_control_bus_pass3_with_options(
+            &runner, &mut model, &pairs, 128, pivot, false,
+        )
+        .expect("spectral control bus pass3 should succeed");
         assert!(
             applied,
             "expected spectral control bus commit on flat target"
@@ -514,8 +520,15 @@ mod tests {
             .map_or_else(|_| SonaModelF64::new(sr), |p| p.1);
         model45.oversample_upper_tiers_2x = false;
         assert!(
-            try_apply_spectral_control_bus_pass3(&runner, &mut model45, &pairs, 128, pivot45)
-                .unwrap()
+            try_apply_spectral_control_bus_pass3_with_options(
+                &runner,
+                &mut model45,
+                &pairs,
+                128,
+                pivot45,
+                false,
+            )
+            .unwrap()
         );
 
         let n_adj = 1_024_usize;
@@ -653,9 +666,10 @@ mod tests {
             target_l: &tgt_l,
             target_r: &tgt_r,
         };
-        let applied =
-            try_apply_spectral_control_bus_pass3(&runner, &mut model, &pairs, 128, 1_000.0)
-                .expect("hybrid fallback should succeed");
+        let applied = try_apply_spectral_control_bus_pass3_with_options(
+            &runner, &mut model, &pairs, 128, 1_000.0, false,
+        )
+        .expect("hybrid fallback should succeed");
         assert!(applied, "expected Stage 2 hybrid spectral bus commit");
         assert_eq!(model.direct_s2_u_gain, [0.0, 0.0]);
         assert_eq!(model.pre_conv_u_gain, [0.0, 0.0]);
@@ -733,7 +747,15 @@ mod tests {
             &pairs,
             Pass2OptConfig {
                 warmup_frames: 256,
-                max_epochs: 2,
+                num_prescreen_seeds: 4,
+                top_k_seeds: 1,
+                max_epochs: 1,
+                adamw_steps: 2,
+                ssbroyden_block_iters: 1,
+                diminishing_patience: 1,
+                qat_polish_steps: 0,
+                use_progressive_matryoshka: false,
+                use_pcgrad: false,
                 ..Pass2OptConfig::default()
             },
             None,
@@ -748,6 +770,7 @@ mod tests {
                 pivot_hz: 4_500.0,
                 clear_non_bus_core: true,
                 os2x: false,
+                skip_spectral_refine: false,
             },
             &mut cache,
         )

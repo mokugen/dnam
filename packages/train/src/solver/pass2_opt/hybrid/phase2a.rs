@@ -38,7 +38,7 @@ fn eval_model_cert_dyn_env_db(
         return Ok(0.0);
     }
     let ti = ctx.max_tier.min(3);
-    let view = materialize_tier_view(model, ti);
+    let view = Box::new(materialize_tier_view(model, ti));
     let buf = eval_model_pass2_audio_with_checkpoints(
         ctx.runner,
         &view,
@@ -68,7 +68,7 @@ pub(super) fn run_phase2a(
     let allow_linear_only = !ctx.has_contrastive();
     let pure_linear_pass1 = allow_linear_only && is_pure_linear_pass1_model(base_model);
     let pre_lin_check = if pure_linear_pass1 {
-        let mut lin_base = base_model.clone();
+        let mut lin_base = Box::new(base_model.clone());
         lin_base.oversample_upper_tiers_2x = false;
         let mut base_m = eval_full_capsule_metrics(ctx, &lin_base, use_joint, weights_final)?;
         let mut lin_dyn_db = eval_model_cert_dyn_env_db(ctx, &lin_base)?;
@@ -82,6 +82,7 @@ pub(super) fn run_phase2a(
                 Pass3VarProOptions {
                     suppress_direct_s2_linear: false,
                     suppress_post_core_lane_mask: u64::MAX,
+                    skip_spectral_refine: ctx.fast_mode,
                 },
             )
             .is_ok()
@@ -149,7 +150,7 @@ pub(super) fn run_phase2a(
         || cands.len() == 1
     {
         let win = cands.remove(0);
-        (win.model, win.seed_index)
+        (Box::new(win.model), win.seed_index)
     } else {
         let explore_cap = if skip_explore_in_fast {
             1
@@ -175,7 +176,7 @@ pub(super) fn run_phase2a(
         if cands.len() >= 2 && cands[1].seed_index == usize::MAX {
             cands.swap(0, 1);
         }
-        let mut picked = cands[0].model.clone();
+        let mut picked = Box::new(cands[0].model.clone());
         let mut picked_seed = cands[0].seed_index;
         let mut best_score = f64::INFINITY;
         for cand in cands.iter_mut().take(explore_n) {
@@ -227,7 +228,7 @@ pub(super) fn run_phase2a(
                     ctx.max_tier,
                     true,
                 );
-                let mut scored = cand.model.clone();
+                let mut scored = Box::new(cand.model.clone());
                 snap_non_readout_fp16(&mut scored);
                 let full_m = eval_full_capsule_metrics(ctx, &scored, use_joint, weights_final)?;
                 if use_joint && full_m.0.is_finite() {
@@ -250,7 +251,7 @@ pub(super) fn run_phase2a(
                         ctx.max_tier,
                         true,
                     );
-                    let mut scored = cand.model.clone();
+                    let mut scored = Box::new(cand.model.clone());
                     snap_non_readout_fp16(&mut scored);
                     let _ = refresh_active_tiers_varpro(
                         ctx,
@@ -271,7 +272,7 @@ pub(super) fn run_phase2a(
             };
             if sc.is_finite() && sc < best_score {
                 best_score = sc;
-                picked = cand.model.clone();
+                *picked = cand.model.clone();
                 picked_seed = cand.seed_index;
             }
         }
@@ -285,7 +286,7 @@ pub(super) fn run_phase2a(
         let cand_m = eval_full_capsule_metrics(ctx, &best_cand, use_joint, weights_final)?;
         if base_m.2 <= -40.0 && lin_dyn_db <= PURE_LINEAR_MAX_DYN_ENV_DB {
             if !cand_m.2.is_finite() || cand_m.2 > base_m.2 - 3.0 {
-                return Ok((lin_base, 0, true));
+                return Ok((*lin_base, 0, true));
             }
         } else {
             let cand_beats_base_obj = cand_m.0.is_finite()
@@ -296,7 +297,7 @@ pub(super) fn run_phase2a(
                     cand_m.0 < base_m.0 * 0.85
                 };
             if (!cand_m.2.is_finite() || cand_m.2 > base_m.2 - 1.5) && !cand_beats_base_obj {
-                return Ok((lin_base, 0, true));
+                return Ok((*lin_base, 0, true));
             }
         }
     }
@@ -304,7 +305,7 @@ pub(super) fn run_phase2a(
     let has_pass1_modal =
         allow_linear_only && (base_model.active_fir_taps > 0 || base_model.active_kautz_pairs > 0);
     if has_pass1_modal && best_seed != usize::MAX {
-        let pass1_seeded = seed_pass1_inert_defaults(
+        let pass1_seeded = Box::new(seed_pass1_inert_defaults(
             base_model,
             None,
             best_seed,
@@ -313,7 +314,7 @@ pub(super) fn run_phase2a(
                 ctx.config.prescreen_seed_offset,
                 ctx.config.sample_rate_hz,
             ),
-        );
+        ));
         let p1_m = eval_full_capsule_metrics(ctx, &pass1_seeded, use_joint, weights_final)?;
         let cand_m = eval_full_capsule_metrics(ctx, &best_cand, use_joint, weights_final)?;
         if !is_pass2_metrics_acceptable(p1_m, cand_m, use_joint, false) {
@@ -331,7 +332,7 @@ pub(super) fn run_phase2a(
         }
     }
 
-    Ok((best_cand, best_seed, false))
+    Ok((*best_cand, best_seed, false))
 }
 
 #[cfg(test)]
@@ -347,6 +348,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "heavy Phase-2A + Pass-2 convergence test; run via moon run train:qualify"]
     fn test_phase2a_selects_linear_only_under_negative_joint_log_loss() {
         let runner = TrainRunner::cpu();
         let n = 1_536_usize;
@@ -498,6 +500,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "heavy Phase-2A + Pass-2 convergence test; run via moon run train:qualify"]
     fn test_phase2a_picks_clean_broadband_polyadaa_over_random_seeds_on_cubic() {
         let runner = TrainRunner::cpu();
         let n = 4_096_usize;
@@ -578,6 +581,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "heavy Phase-2A + Pass-2 convergence test; run via moon run train:qualify"]
     fn test_phase2a_and_pass2_clear_weak_cubic_4x_at_065_gain() {
         let runner = TrainRunner::cpu();
         let n = 4_096_usize;
@@ -676,5 +680,148 @@ mod tests {
             "expected Ultra bESR < -48.5 dB on weak cubic, got {:.2}",
             outcome.best_besr_db
         );
+    }
+
+    #[test]
+    fn test_phase2a_linear_only_and_clean_candidate_fast_smoke() {
+        let runner = TrainRunner::cpu();
+        let n = 512_usize;
+        let sr = 48_000.0_f64;
+        let warmup = 32_usize;
+        let in_l: Vec<f64> = (0..n)
+            .map(|t| {
+                let sec = (t as f64) / sr;
+                0.28 * (TAU * 180.0 * sec).sin()
+                    + 0.22 * (TAU * 620.0 * sec + 0.4).sin()
+                    + 0.16 * (TAU * 2_400.0 * sec + 1.1).sin()
+            })
+            .collect();
+        let in_r = in_l.clone();
+        let mut tgt_lin_l = vec![0.0_f64; n];
+        for t in 0..n {
+            tgt_lin_l[t] = 0.72 * in_l[t] + if t >= 2 { 0.18 * in_l[t - 2] } else { 0.0 };
+        }
+        let mut lin_model = SonaModelF64::new(sr);
+        lin_model.oversample_upper_tiers_2x = false;
+        lin_model.active_fir_taps = 4;
+        lin_model.fir_l[0] = 0.20;
+        lin_model.fir_r[0] = 0.20;
+        lin_model.pre_conv_u_gain = [0.5, 0.5];
+        lin_model.direct_s2_u_gain = [0.0, 0.0];
+
+        let pairs_lin = StereoTrainingPairs {
+            in_l: &in_l,
+            in_r: &in_r,
+            target_l: &tgt_lin_l,
+            target_r: &tgt_lin_l,
+        };
+        let loss_lin = SharedUattLossEvaluator::new_with_noise_pair(
+            &tgt_lin_l,
+            &tgt_lin_l,
+            None,
+            UattLossConfig {
+                sample_rate_hz: sr,
+                warmup,
+                ..UattLossConfig::default()
+            },
+        )
+        .unwrap();
+        let cfg_lin = Pass2OptConfig {
+            num_prescreen_seeds: 2,
+            top_k_seeds: 1,
+            max_epochs: 7,
+            sample_rate_hz: sr,
+            warmup_frames: warmup,
+            active_quads: 4,
+            use_progressive_matryoshka: true,
+            adamw_steps: 2,
+            ssbroyden_block_iters: 2,
+            diminishing_patience: 1,
+            qat_polish_steps: 0,
+            ..Pass2OptConfig::default()
+        };
+        let hctx_lin = HybridCtx {
+            runner: &runner,
+            pairs: pairs_lin,
+            noise_pair: None,
+            contrastive: None,
+            full_loss: &loss_lin,
+            config: cfg_lin,
+            warmup,
+            max_tau: 256.0,
+            kautz_r_max: 0.999,
+            max_tier: 1,
+            fast_mode: false,
+            progress: None,
+        };
+        let (picked_lin, _, linear_only) = run_phase2a(&hctx_lin, &lin_model).unwrap();
+        assert!(linear_only && is_pure_linear_pass1_model(&picked_lin));
+
+        let mut opt_lin = lin_model.clone();
+        let out_lin = run_pass2_optimize(&runner, &mut opt_lin, &pairs_lin, cfg_lin, None).unwrap();
+        assert!(out_lin.best_loss.is_finite());
+
+        // Exercise `usize::MAX` clean broadband PolyADAA candidate path under `has_pass1_modal_for_clean`.
+        let tgt_nl: Vec<f64> = in_l
+            .iter()
+            .map(|&x| {
+                let d = 1.15 * x;
+                d - 0.12 * d * d * d
+            })
+            .collect();
+        let pairs_nl = StereoTrainingPairs {
+            in_l: &in_l,
+            in_r: &in_r,
+            target_l: &tgt_nl,
+            target_r: &tgt_nl,
+        };
+        let loss_nl = SharedUattLossEvaluator::new_with_noise_pair(
+            &tgt_nl,
+            &tgt_nl,
+            None,
+            UattLossConfig {
+                sample_rate_hz: sr,
+                warmup,
+                ..UattLossConfig::default()
+            },
+        )
+        .unwrap();
+        let cfg_nl = Pass2OptConfig {
+            num_prescreen_seeds: 4,
+            top_k_seeds: 2,
+            max_epochs: 2,
+            sample_rate_hz: sr,
+            warmup_frames: warmup,
+            active_quads: 4,
+            use_progressive_matryoshka: true,
+            adamw_steps: 2,
+            ssbroyden_block_iters: 1,
+            diminishing_patience: 1,
+            qat_polish_steps: 1,
+            ..Pass2OptConfig::browser_webgpu(sr, warmup)
+        };
+        let hctx_nl = HybridCtx {
+            runner: &runner,
+            pairs: pairs_nl,
+            noise_pair: None,
+            contrastive: None,
+            full_loss: &loss_nl,
+            config: cfg_nl,
+            warmup,
+            max_tau: 256.0,
+            kautz_r_max: 0.999,
+            max_tier: 1,
+            fast_mode: false,
+            progress: None,
+        };
+        let mut nl_model = SonaModelF64::new(sr);
+        nl_model.active_fir_taps = 4;
+        nl_model.fir_l[0] = 1.15;
+        nl_model.fir_r[0] = 1.15;
+        let (_picked_nl, _, is_lin_nl) = run_phase2a(&hctx_nl, &nl_model).unwrap();
+        assert!(!is_lin_nl);
+        let mut opt_nl = nl_model.clone();
+        let out_nl = run_pass2_optimize(&runner, &mut opt_nl, &pairs_nl, cfg_nl, None).unwrap();
+        assert!(out_nl.best_loss.is_finite());
     }
 }

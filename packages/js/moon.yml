@@ -291,7 +291,7 @@ tasks:
 
   profile:
     type: "run"
-    script: "node --cpu-prof --cpu-prof-dir=./dist/profiles ./scripts/profile_sdk.mjs"
+    script: "pnpm exec vitest run --project profile && node --cpu-prof --cpu-prof-dir=./dist/profiles ./scripts/profile_sdk.mjs"
     env:
       DNAM_BUILD_PROFILE: "profiling"
     deps:

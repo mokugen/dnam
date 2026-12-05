@@ -703,6 +703,7 @@ fn test_coupled_hadamard_diagonals_stereo_pad_and_batch_guards() {
                 target_slack_milli_db: 0,
                 max_polish_iters: 1,
             },
+            backend_preference: dnam_capture::solver::ComputeBackendPreference::Cpu,
             ..AdaptiveTrainingOptions::default()
         },
     )

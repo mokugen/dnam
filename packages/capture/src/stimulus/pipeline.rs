@@ -418,6 +418,7 @@ mod tests {
                 target_slack_milli_db: 0,
                 max_polish_iters: 1,
             },
+            backend_preference: ComputeBackendPreference::Cpu,
             ..Default::default()
         };
         let rep = train_adaptive_target(DnamProjManifest::default_reference(), &mut target, &opts)

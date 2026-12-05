@@ -486,13 +486,16 @@ fn test_vault_path1_stride_autodetect_w_ctrl_preservation_and_with_options_apis(
             emr_velocity: 0.0,
         }],
     );
-    let proj_p2 = add_capture_with_options(
-        &seed_proj,
-        star_spec,
-        Some(&inpc),
-        SolverOptions::preserve_backbone(),
-    )
-    .unwrap();
+    let fast_preserve = SolverOptions {
+        quality_mode: dnam_capture::solver::SolverQualityMode::ThresholdStop {
+            target_slack_milli_db: 0,
+            max_polish_iters: 1,
+        },
+        backend_preference: dnam_capture::solver::ComputeBackendPreference::Cpu,
+        ..SolverOptions::preserve_backbone()
+    };
+    let proj_p2 =
+        add_capture_with_options(&seed_proj, star_spec, Some(&inpc), fast_preserve).unwrap();
 
     let wet_hi: Vec<f32> = dry.iter().map(|&x| (3.1 * x).tanh()).collect();
     let off_spec = make_spec(
@@ -509,13 +512,8 @@ fn test_vault_path1_stride_autodetect_w_ctrl_preservation_and_with_options_apis(
             emr_velocity: 0.0,
         }],
     );
-    let proj_p1 = add_capture_with_options(
-        &proj_p2,
-        off_spec.clone(),
-        None,
-        SolverOptions::preserve_backbone(),
-    )
-    .unwrap();
+    let proj_p1 =
+        add_capture_with_options(&proj_p2, off_spec.clone(), None, fast_preserve).unwrap();
 
     let v_p2 = DnamProjView::from_bytes(&proj_p2, &crypto).unwrap();
     let v_p1 = DnamProjView::from_bytes(&proj_p1, &crypto).unwrap();

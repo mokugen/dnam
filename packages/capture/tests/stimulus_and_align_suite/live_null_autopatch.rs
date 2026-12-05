@@ -224,6 +224,7 @@ fn test_mode1_streaming_prefer_mode_b_stationary_stops() {
                 target_slack_milli_db: 0,
                 max_polish_iters: 1,
             },
+            backend_preference: dnam_capture::solver::ComputeBackendPreference::Cpu,
             ..AdaptiveTrainingOptions::default()
         },
     )

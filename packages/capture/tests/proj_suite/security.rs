@@ -488,7 +488,7 @@ fn test_two_path_capture_vault_editing_and_wav_subsample_alignment() {
             optional_spcm: Some(make_spcm_chunk(&wet_0[..256])),
         },
         Some(&inpc_0),
-        SolverOptions::default(),
+        fast_opts,
     )
     .unwrap();
 

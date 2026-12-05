@@ -296,6 +296,7 @@ fn is_forbidden_rt_reloc(target: &str) -> bool {
 /// verify[dsp.op-t.guard.incremental-counters]
 /// verify[dsp.op-t.zero-fdiv]
 #[test]
+#[ignore = "compiles --release rlibs and runs objdump -dr audit; run via moon run engine:disasm"]
 fn test_release_disassembly_zero_pipeline_stalls_and_nondeterministic_calls() {
     let [engine_rlib, vm_rlib, kernels_rlib] = ensure_release_rlibs();
 

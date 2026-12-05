@@ -242,7 +242,7 @@ Meanwhile `dnam-engine` isolates JSON header parsing (`DnamJsonHeader::from_json
 
 `r[sdk.rust.realtime-disassembly-audit]`
 
-Every `vm:test` and `engine:test` run executes the release-binary disassembly gate (`realtime_disassembly_audit.rs`, REQ-6.2, REQ-6.3, [ADR-0019](../../adr/0019-simd-kernel-architecture-and-realtime-execution-optimizations.md)), paired with `realtime_wcet` (14×/8×/4×/2× concurrent instance microbenchmark) and the Five-Tier Fail-Fast Qualification Pyramid (gated by `DNAM_DIAG_STOP_AFTER_L2`). It compiles libdnam_vm.rlib and libdnam_engine.rlib in `--release`, runs demangled `objdump -dr`, computes the transitive call-graph closure across v4.0 roots, and fails on prohibited instructions.
+Every pre-commit and release sign-off executes the opt-in release-binary disassembly gate via `vm:disasm` and `engine:disasm` (`realtime_disassembly_audit.rs`, REQ-6.2, REQ-6.3, [ADR-0019](../../adr/0019-simd-kernel-architecture-and-realtime-execution-optimizations.md)), paired with `realtime_wcet` (14×/8×/4×/2× concurrent instance microbenchmark) and the Five-Tier Fail-Fast Qualification Pyramid (gated by `DNAM_DIAG_STOP_AFTER_L2`). It compiles libdnam_vm.rlib and libdnam_engine.rlib into one shared release-audit target directory (`--release`), runs demangled `objdump -dr`, computes the transitive call-graph closure across v4.0 roots, and fails on prohibited instructions.
 
 Source-level guardrails additionally forbid float `rem_euclid` and direct float transcendental method calls inside non-test `packages/kernels/src/`, `packages/vm/src/`, and `packages/engine/src/` Rust sources:
 

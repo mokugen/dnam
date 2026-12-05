@@ -447,31 +447,33 @@ mod tests {
                     haas_lag_hint: Some(0),
                     ..Default::default()
                 });
-                let diag_peaks: Vec<(usize, StreamKind, f64, f64, f64)> =
-                    build_observables_from_segment(Some(&probe), &wl, Some(&wr), Some(0), true)
-                        .map(|b| {
-                            b.streams
-                                .iter()
-                                .enumerate()
-                                .flat_map(|(i, st)| {
-                                    let sd = st.std_dev;
-                                    glrt_ols::extract_stream_peaks_glrt(
-                                        &st.values, st.min_std, i, st.kind, None, false,
-                                    )
-                                    .into_iter()
-                                    .map(move |p| (i, st.kind, p.freq_hz, p.snr, sd))
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                assert!(
-                    out.lfo_freqs_hz.len() == want.len()
-                        && want
-                            .iter()
-                            .all(|&w| out.lfo_freqs_hz.iter().any(|&g| (g - w).abs() <= 0.14)),
-                    "mode={mode} got={:?} want={want:?} peaks={diag_peaks:?}",
-                    out.lfo_freqs_hz
-                );
+                let ok = out.lfo_freqs_hz.len() == want.len()
+                    && want
+                        .iter()
+                        .all(|&w| out.lfo_freqs_hz.iter().any(|&g| (g - w).abs() <= 0.14));
+                if !ok {
+                    let diag_peaks: Vec<(usize, StreamKind, f64, f64, f64)> =
+                        build_observables_from_segment(Some(&probe), &wl, Some(&wr), Some(0), true)
+                            .map(|b| {
+                                b.streams
+                                    .iter()
+                                    .enumerate()
+                                    .flat_map(|(i, st)| {
+                                        let sd = st.std_dev;
+                                        glrt_ols::extract_stream_peaks_glrt(
+                                            &st.values, st.min_std, i, st.kind, None, false,
+                                        )
+                                        .into_iter()
+                                        .map(move |p| (i, st.kind, p.freq_hz, p.snr, sd))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                    panic!(
+                        "mode={mode} got={:?} want={want:?} peaks={diag_peaks:?}",
+                        out.lfo_freqs_hz
+                    );
+                }
             };
         run(0, 3.70, 1.80, 2.2, 0.3, 0.5, 3.2, &[3.7, 1.8]);
         run(0, 3.70, 2.00, 0.2, 0.8, 0.5, 3.2, &[3.7, 2.0]);

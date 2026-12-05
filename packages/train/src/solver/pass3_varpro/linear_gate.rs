@@ -73,6 +73,7 @@ pub(super) fn maybe_select_pure_linear_pass3(
     pairs: &StereoTrainingPairs<'_>,
     w: usize,
     full_outcome: Pass3InnerOutcome,
+    skip_spectral_refine: bool,
 ) -> Result<Option<(Pass3VarProReport, Pass3InnerOutcome)>, TrainError> {
     if has_zero_core_nonlinear_drives(base_snapshot) {
         return Ok(None);
@@ -99,6 +100,7 @@ pub(super) fn maybe_select_pure_linear_pass3(
     let lin_opts = Pass3VarProOptions {
         suppress_direct_s2_linear: false,
         suppress_post_core_lane_mask: u64::MAX,
+        skip_spectral_refine,
     };
     let (lin_rep, lin_out) =
         run_pass3_varpro_readout_inner(runner, &mut lin_model, pairs, w, lin_opts)?;

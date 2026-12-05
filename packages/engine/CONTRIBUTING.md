@@ -28,7 +28,7 @@ Every canonical `r[...]` rule across `docs/specs/` appears in [`spec_scope.toml`
 - **Integration Tests (`tests/`):** Keep `tests/` strictly for cross-cutting crate integration suites:
   - [`tests/backend_parity.rs`](tests/backend_parity.rs): Cross-ISA backend parity and multi-topology checks across `ScalarBackend`, AArch64 NEON/SVE2/SME, x86-64 SSE2/SSE4.2/AVX2+FMA, and WASM SIMD128.
   - [`tests/realtime_safety.rs`](tests/realtime_safety.rs): `CountingAllocator` verification of zero heap allocations/deallocations across real-time audio callbacks, `DnamHostHandle`, and C-ABI FFI.
-  - [`tests/realtime_disassembly_audit.rs`](tests/realtime_disassembly_audit.rs): Automated release-binary `objdump -dr` disassembly and transitive call-graph audit verifying zero `FDIV`, `FSQRT`, `IDIV`/`UDIV`/`SDIV`, `libm`, allocator, or uncached OS syscall instructions (`ref[sdk.rust.realtime-disassembly-audit]`).
+  - [`tests/realtime_disassembly_audit.rs`](tests/realtime_disassembly_audit.rs): Automated release-binary `objdump -dr` disassembly and transitive call-graph audit verifying zero `FDIV`, `FSQRT`, `IDIV`/`UDIV`/`SDIV`, `libm`, allocator, or uncached OS syscall instructions (`ref[sdk.rust.realtime-disassembly-audit]`; gated behind `#[ignore]` in default `engine:test`, run via `moon run engine:disasm`).
   - [`tests/sona_tier_and_multiport_lifecycle.rs`](tests/sona_tier_and_multiport_lifecycle.rs): Tier equivalence, multi-port `4CM`/`WDW`/parallel alignment, reload containment, ZOH, and 4× bounce lifecycle checks.
   - [`tests/marketplace_provenance_and_watermark.rs`](tests/marketplace_provenance_and_watermark.rs) & [`tests/marketplace_seal_and_policy.rs`](tests/marketplace_seal_and_policy.rs): End-to-end cryptographic provenance, `.dnam-seal` hardware enclave envelopes, and buyer watermarking.
   - [`tests/ffi_integration.rs`](tests/ffi_integration.rs): C-ABI lifecycle and null-pointer safety across all 15 `dnam_engine_*` exports.
@@ -66,6 +66,7 @@ moon check engine
 moon run engine:format-check
 moon run engine:lint
 moon run engine:test
+moon run engine:disasm
 
 # 3. Check the >= 95% instrumented-line coverage floor
 moon run engine:coverage
@@ -87,6 +88,7 @@ Coverage is a floor, not a bug-free guarantee. Independently challenge the speci
 ## 4. Pre-Commit Checklist for `packages/engine/`
 
 - [ ] Every new or modified module includes `proptest!` property-based tests (alongside exact boundary/vector tests) co-located in its source file (`#[cfg(test)]`), with `verify[...]` citations matching [`spec_scope.toml`](spec_scope.toml).
-- [ ] `moon check engine` passes all formatting, Clippy (`-D warnings`), build, and unit/`proptest`/integration suites (`tests/realtime_safety.rs`, `tests/backend_parity.rs`, `tests/realtime_disassembly_audit.rs`).
+- [ ] `moon check engine` passes all formatting, Clippy (`-D warnings`), build, and unit/`proptest`/integration suites (`tests/realtime_safety.rs`, `tests/backend_parity.rs`).
+- [ ] `moon run engine:disasm` passes `tests/realtime_disassembly_audit.rs` (shared `target/release-audit`) at pre-commit sign-off.
 - [ ] `moon run engine:coverage` confirms ≥ 95% line coverage, including all newly added or modified functions and tier branches.
 - [ ] If any public API or C-ABI signature changed, `packages/js/rust/` bindings and [`README.md`](README.md) / [`CONTRIBUTING.md`](CONTRIBUTING.md) are updated accordingly.

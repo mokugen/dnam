@@ -127,17 +127,24 @@ tasks:
       - "build"
 
   test:
-    command: "cargo"
+    command: "pnpm"
     args:
-      - "test"
+      - "run"
+      - "rust-test"
+      - "--"
       - "--package"
       - "dnam-train"
+      - "--mode"
+      - "sharded-train"
     inputs:
       - "Cargo.toml"
       - "src/**/*"
       - "tests/**/*"
       - "/Cargo.toml"
       - "/Cargo.lock"
+      - "/package.json"
+      - "/scripts/rust-parallel-test.mjs"
+      - "/scripts/rust-sharding.mjs"
       - "/packages/kernels/Cargo.toml"
       - "/packages/kernels/src/**/*"
       - "/packages/vm/Cargo.toml"
@@ -145,6 +152,7 @@ tasks:
       - "/tools/sona-shaders/wgsl/**/*"
     options:
       mutex: "cargo"
+      runFromWorkspaceRoot: true
     tags:
       - "test"
 
@@ -159,6 +167,8 @@ tasks:
       - "dnam-train"
       - "--sources"
       - "packages/train/src"
+      - "--mode"
+      - "sharded-train"
     inputs:
       - "Cargo.toml"
       - "src/**/*"
@@ -167,6 +177,7 @@ tasks:
       - "/Cargo.lock"
       - "/package.json"
       - "/scripts/rust-coverage.mjs"
+      - "/scripts/rust-sharding.mjs"
       - "/packages/kernels/Cargo.toml"
       - "/packages/kernels/src/**/*"
       - "/packages/vm/Cargo.toml"
@@ -178,6 +189,35 @@ tasks:
       runInCI: "skip"
     tags:
       - "coverage"
+
+  qualify:
+    type: "run"
+    command: "cargo"
+    args:
+      - "test"
+      - "--package"
+      - "dnam-train"
+      - "--release"
+      - "--"
+      - "--ignored"
+      - "--nocapture"
+    inputs:
+      - "Cargo.toml"
+      - "src/**/*"
+      - "tests/**/*"
+      - "/Cargo.toml"
+      - "/Cargo.lock"
+      - "/packages/kernels/Cargo.toml"
+      - "/packages/kernels/src/**/*"
+      - "/packages/vm/Cargo.toml"
+      - "/packages/vm/src/**/*"
+      - "/tools/sona-shaders/wgsl/**/*"
+    options:
+      cache: false
+      mutex: "cargo"
+      runInCI: false
+    tags:
+      - "qualify"
 
   bench:
     type: "run"

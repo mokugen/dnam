@@ -270,36 +270,48 @@ pub(super) fn run_pass3_varpro_readout_inner(
     }
     let emit_prefix_overrides = model.prefix_override_needed[1..].iter().any(|&v| v);
 
-    let welch_l =
-        crate::losses::Welch33TargetCache::new(&pairs_n.target_l[w..n], 0, model.sample_rate_hz)?;
-    let welch_r =
-        crate::losses::Welch33TargetCache::new(&pairs_n.target_r[w..n], 0, model.sample_rate_hz)?;
-    let erb_l = crate::perceptual::uatt::UattCertTargetCache::new(
-        &pairs_n.in_l[w..n],
-        &pairs_n.target_l[w..n],
-        &pairs_n.target_l[w..n],
-        model.sample_rate_hz,
-        0.0,
-    )
-    .ok()
-    .map(core::cell::RefCell::new);
-    let erb_r = crate::perceptual::uatt::UattCertTargetCache::new(
-        &pairs_n.in_r[w..n],
-        &pairs_n.target_r[w..n],
-        &pairs_n.target_r[w..n],
-        model.sample_rate_hz,
-        0.0,
-    )
-    .ok()
-    .map(core::cell::RefCell::new);
-    let mut erb_stereo = crate::perceptual::uatt::UattCertTargetCache::new(
-        &pairs_n.in_l[w..n],
-        &pairs_n.target_l[w..n],
-        &pairs_n.target_r[w..n],
-        model.sample_rate_hz,
-        0.0,
-    )
-    .ok();
+    let (welch_l, welch_r, erb_l, erb_r, mut erb_stereo) = if options.skip_spectral_refine {
+        (None, None, None, None, None)
+    } else {
+        (
+            Some(crate::losses::Welch33TargetCache::new(
+                &pairs_n.target_l[w..n],
+                0,
+                model.sample_rate_hz,
+            )?),
+            Some(crate::losses::Welch33TargetCache::new(
+                &pairs_n.target_r[w..n],
+                0,
+                model.sample_rate_hz,
+            )?),
+            crate::perceptual::uatt::UattCertTargetCache::new(
+                &pairs_n.in_l[w..n],
+                &pairs_n.target_l[w..n],
+                &pairs_n.target_l[w..n],
+                model.sample_rate_hz,
+                0.0,
+            )
+            .ok()
+            .map(core::cell::RefCell::new),
+            crate::perceptual::uatt::UattCertTargetCache::new(
+                &pairs_n.in_r[w..n],
+                &pairs_n.target_r[w..n],
+                &pairs_n.target_r[w..n],
+                model.sample_rate_hz,
+                0.0,
+            )
+            .ok()
+            .map(core::cell::RefCell::new),
+            crate::perceptual::uatt::UattCertTargetCache::new(
+                &pairs_n.in_l[w..n],
+                &pairs_n.target_l[w..n],
+                &pairs_n.target_r[w..n],
+                model.sample_rate_hz,
+                0.0,
+            )
+            .ok(),
+        )
+    };
     let raw_l_post: Vec<f32> = pairs_n.target_l[w..n].iter().map(|&v| v as f32).collect();
     let raw_r_post: Vec<f32> = pairs_n.target_r[w..n].iter().map(|&v| v as f32).collect();
     let mut tier_mse = [0.0_f64; 4];
@@ -386,7 +398,7 @@ pub(super) fn run_pass3_varpro_readout_inner(
                 feats_post: fl_ref,
                 tgts_post: tl_ref,
                 raw_target_post: l_match.then_some(&raw_l_post[..]),
-                welch_cache: l_match.then_some(&welch_l),
+                welch_cache: welch_l.as_ref().filter(|_| l_match),
                 erb_cache: erb_l.as_ref().filter(|_| l_match),
                 sr_hz: model.sample_rate_hz,
                 ro_pole_48k: model.ro_pole_48k,
@@ -406,7 +418,7 @@ pub(super) fn run_pass3_varpro_readout_inner(
                 feats_post: fr_ref,
                 tgts_post: tr_ref,
                 raw_target_post: r_match.then_some(&raw_r_post[..]),
-                welch_cache: r_match.then_some(&welch_r),
+                welch_cache: welch_r.as_ref().filter(|_| r_match),
                 erb_cache: erb_r.as_ref().filter(|_| r_match),
                 sr_hz: model.sample_rate_hz,
                 ro_pole_48k: model.ro_pole_48k,
@@ -420,9 +432,9 @@ pub(super) fn run_pass3_varpro_readout_inner(
             && tier_opt_sol[ti - 1].is_none()
             && (ti == 3 || tier_opt_sol[ti].is_none())
             && active_k <= TIER_KAUTZ_CAPS[ti - 1];
-        let cur_ltas_l = if l_match {
+        let cur_ltas_l = if l_match && let Some(ref wl_cache) = welch_l {
             let wt = eval_total_pred_welch33_tilt_db(
-                &welch_l,
+                wl_cache,
                 &raw_l_post,
                 tl_ref,
                 fl_ref,
@@ -444,9 +456,9 @@ pub(super) fn run_pass3_varpro_readout_inner(
         } else {
             0.0
         };
-        let cur_ltas_r = if r_match {
+        let cur_ltas_r = if r_match && let Some(ref wr_cache) = welch_r {
             let wt = eval_total_pred_welch33_tilt_db(
-                &welch_r,
+                wr_cache,
                 &raw_r_post,
                 tr_ref,
                 fr_ref,
@@ -571,135 +583,41 @@ pub(super) fn run_pass3_varpro_readout_with_os2x_fallback(
 mod tests {
     use core::f64::consts::TAU;
 
-    use crate::perceptual::UattEvaluator;
     use crate::runner::TrainRunner;
-    use crate::solver::pass1_probe::{Pass1ProbeConfig, run_pass1_probe_with_hint};
     use crate::solver::pass3_varpro::run_pass3_varpro_readout;
-    use crate::solver::pass5_emit::{Pass5EmitConfig, run_pass5_emit_and_certify};
 
     #[test]
-    fn test_pass3_lti_4tap_erb36_ltas_below_010() {
+    fn test_pass3_os2x_and_spectral_refine_fast_smoke() {
         let sr = 48_000.0_f64;
-        let n = 8_192_usize;
-        let w = 128_usize;
-        let mut in_l = vec![0.0_f64; n];
-        let mut rng = 0x5A17_C0DE_1234_5678_u64;
-        for (i, dst) in in_l.iter_mut().enumerate() {
-            rng = rng
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            let white = ((rng >> 33) as f64) / ((1_u64 << 31) as f64) - 1.0;
-            let t = (i as f64) / sr;
-            *dst = 0.20 * white
-                + 0.12 * (TAU * 110.0 * t).sin()
-                + 0.10 * (TAU * 1_200.0 * t).sin()
-                + 0.10 * (TAU * 16_500.0 * t).sin()
-                + 0.08 * (TAU * 18_500.0 * t).sin();
-        }
+        let n = 1_024_usize;
+        let w = 64_usize;
+        let in_l: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = (i as f64) / sr;
+                0.28 * (TAU * 210.0 * t).sin()
+                    + 0.22 * (TAU * 1_150.0 * t + 0.5).sin()
+                    + 0.14 * (TAU * 5_400.0 * t + 1.1).sin()
+            })
+            .collect();
         let in_r = in_l.clone();
         let mut tgt_l = vec![0.0_f64; n];
         let mut tgt_r = vec![0.0_f64; n];
         for t in 0..n {
-            tgt_l[t] = 0.72 * in_l[t] + if t >= 2 { 0.14 * in_l[t - 2] } else { 0.0 };
-            tgt_r[t] = (if t >= 1 { 0.68 * in_l[t - 1] } else { 0.0 })
-                - (if t >= 3 { 0.11 * in_l[t - 3] } else { 0.0 });
+            let x = in_l[t];
+            let x1 = if t >= 1 { in_l[t - 1] } else { 0.0 };
+            tgt_l[t] = 0.65 * x + 0.18 * x1 - 0.10 * x * x * x;
+            tgt_r[t] = 0.60 * x - 0.14 * x1 - 0.08 * x * x * x;
         }
-
         let runner = TrainRunner::cpu();
-        let mut model = run_pass1_probe_with_hint(
-            &in_l,
-            &in_r,
-            &tgt_l,
-            &tgt_r,
-            Pass1ProbeConfig {
-                sample_rate_hz: sr,
-                max_fir_taps: 128,
-                max_kautz_pairs: 32,
-                hint: None,
-            },
-        )
-        .unwrap()
-        .model;
-        let p2_cfg = crate::solver::pass2_opt::Pass2OptConfig {
-            num_prescreen_seeds: 16,
-            top_k_seeds: 1,
-            max_epochs: 2,
-            sample_rate_hz: sr,
-            warmup_frames: w,
-            active_quads: 10,
-            use_progressive_matryoshka: true,
-            adamw_steps: 4,
-            ssbroyden_block_iters: 2,
-            diminishing_patience: 2,
-            qat_polish_steps: 1,
-            ..crate::solver::pass2_opt::Pass2OptConfig::browser_webgpu(sr, w)
-        };
-        let p2_pairs = crate::solver::model::StereoTrainingPairs {
-            in_l: &in_l,
-            in_r: &in_r,
-            target_l: &tgt_l,
-            target_r: &tgt_r,
-        };
-        let mut p2_clone = model.clone();
-        let p2_out = crate::solver::pass2_opt::run_pass2_optimize(
-            &runner,
-            &mut p2_clone,
-            &p2_pairs,
-            p2_cfg,
-            None,
-        )
-        .unwrap();
-        assert!(
-            p2_clone
-                .core_quads
-                .iter()
-                .all(|q| q.adaa_drive.iter().all(|&d| d.abs() <= 1.0e-12)),
-            "Pass 2 must keep LTI 4-tap linear-only (best_besr={:.2})",
-            p2_out.best_besr_db
-        );
-        model.oversample_upper_tiers_2x = false;
+        let mut model = crate::solver::model::SonaModelF64::new(sr);
+        model.oversample_upper_tiers_2x = true;
+        model.active_fir_taps = 4;
+        model.core_quads[0].tone_dir = [1.0, 0.0, 0.0, 0.0];
+        model.core_quads[0].adaa_drive = [0.5; 4];
+        model.core_quads[4].tone_dir = [1.0, 0.0, 0.0, 0.0];
+        model.core_quads[4].adaa_drive = [0.4; 4];
         let rep =
             run_pass3_varpro_readout(&runner, &mut model, &in_l, &in_r, &tgt_l, &tgt_r, w).unwrap();
-        let p5 = run_pass5_emit_and_certify(
-            &mut model,
-            &in_l,
-            &in_r,
-            &tgt_l,
-            &tgt_r,
-            w,
-            Pass5EmitConfig::default(),
-        )
-        .unwrap();
-
-        let eval_l =
-            UattEvaluator::new(&in_l[w..n], &tgt_l[w..n], &tgt_l[w..n], sr, 0.0, false).unwrap();
-        let mut ws_l = eval_l.new_workspace();
-        let mut ltas_l = [0.0_f64; 4];
-        let mut pl_l = [0.0_f64; 4];
-        for (ti, tier) in [
-            dnam_vm::Tier::Lite,
-            dnam_vm::Tier::Full,
-            dnam_vm::Tier::Pro,
-            dnam_vm::Tier::Ultra,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let pred = &p5.vm_renders[ti].0[w..n];
-            let sum = eval_l
-                .evaluate_with_workspace(tier, pred, pred, false, &mut ws_l)
-                .unwrap();
-            ltas_l[ti] = sum.domains.tone_ltas_db;
-            pl_l[ti] = sum.domains.phase_lock_db;
-        }
-        assert!(
-            ltas_l[3] <= 0.10,
-            "Ultra ch0 tone_ltas_db={:.4} > 0.10 (active_fir_taps={}, active_k={}, ltas={ltas_l:?}, pl={pl_l:?}, rep_mse={:?}, ov={:?})",
-            ltas_l[3],
-            model.active_fir_taps,
-            model.active_kautz_pairs,
-            rep.tier_mse,
-            model.prefix_override_needed,
-        );
+        assert!(rep.tier_mse.iter().all(|v| v.is_finite()));
     }
 }

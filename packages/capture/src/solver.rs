@@ -160,7 +160,7 @@ impl SolverOptions {
                 target_slack_milli_db: 0,
                 max_polish_iters: 1,
             },
-            backend_preference: ComputeBackendPreference::Auto,
+            backend_preference: ComputeBackendPreference::Cpu,
             rep_profiles: None,
         }
     }

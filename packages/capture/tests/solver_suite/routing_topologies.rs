@@ -92,6 +92,7 @@ fn distill_topology_bytes(
                 target_slack_milli_db: 0,
                 max_polish_iters: 1,
             },
+            backend_preference: dnam_capture::solver::ComputeBackendPreference::Cpu,
             ..AdaptiveTrainingOptions::default()
         },
     )

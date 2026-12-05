@@ -10,10 +10,8 @@
 import { execFileSync, spawn } from "node:child_process";
 import {
   chmodSync,
-  closeSync,
   existsSync,
   mkdirSync,
-  openSync,
   readdirSync,
   readFileSync,
   rmSync,
@@ -23,42 +21,10 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { buildShardedCaptureJobs, buildShardedTrainJobs } from "./rust-sharding.mjs";
 
 const MAX_STDIO_BUFFER_BYTES = 64 * 1024 * 1024;
 const CHILD_KILL_GRACE_MS = 2_000;
-
-const HEAVY_CAPTURE_KEYS = [
-  "mode1_streaming",
-  "48k_window",
-  "strided_bezout",
-  "coupled_hadamard",
-  "routing_topologies",
-  "mode0_shortcut",
-  "trails_switch",
-  "zero_name_heuristic",
-  "hadamard",
-  "two_path_capture_vault",
-  "oracle_01",
-  "oracle_02",
-  "oracle_03",
-  "compacted_star_center",
-  "compacted_replace_capture",
-  "p12_mode_a",
-  "case_26_sixteen_stem",
-  "cases_09_18_schoukens",
-  "multirate_bitdepth",
-  "step2_3_correctness_audit",
-  "silent_muted",
-  "steep_",
-  "mode2_batch",
-  "m25_00",
-  "spec_verification",
-  "chains_and_watermarks",
-  "live_null",
-  "case_09",
-  "adversaries_and_topologies",
-  "lfo_skew",
-];
 
 /**
  * @typedef {{
@@ -68,13 +34,14 @@ const HEAVY_CAPTURE_KEYS = [
  *   allFeatures: boolean,
  *   features: string,
  *   bins: boolean,
- *   mode: "bins" | "sharded-capture",
+ *   mode: "bins" | "sharded-capture" | "sharded-train",
  *   minLines: number,
  * }} CoverageCliOptions
  *
  * @typedef {{
  *   label: string,
  *   cmd: string[],
+ *   usesGpu?: boolean,
  * }} CoverageJob
  */
 
@@ -182,13 +149,13 @@ function parseCliArgs(argv) {
     sources.length === 0 ||
     thresholdTrimmed.length === 0 ||
     (profile !== "cov" && profile !== "default") ||
-    (mode !== "bins" && mode !== "sharded-capture") ||
+    (mode !== "bins" && mode !== "sharded-capture" && mode !== "sharded-train") ||
     !Number.isFinite(minLines) ||
     minLines < 0 ||
     minLines > 100
   ) {
     console.error(
-      "Usage: node scripts/rust-coverage.mjs --package <crate> --sources <dir> [--profile cov|default] [--all-features] [--features <csv>] [--bins] [--mode bins|sharded-capture] [--min-lines 95]",
+      "Usage: node scripts/rust-coverage.mjs --package <crate> --sources <dir> [--profile cov|default] [--all-features] [--features <csv>] [--bins] [--mode bins|sharded-capture|sharded-train] [--min-lines 95]",
     );
     process.exit(2);
   }
@@ -352,7 +319,8 @@ async function runPool(jobs, maxWorkers, env, cwd) {
   const results = [];
   /** @type {Set<import("node:child_process").ChildProcess>} */
   const poolChildren = new Set();
-  let cursor = 0;
+  const pending = [...jobs];
+  let gpuBusy = false;
   let aborted = false;
   /** @type {Error | null} */
   let firstError = null;
@@ -364,11 +332,25 @@ async function runPool(jobs, maxWorkers, env, cwd) {
     signalChildrenTerm(poolChildren);
   }
 
+  /** @returns {CoverageJob | null} */
+  function takeNextJob() {
+    for (let i = 0; i < pending.length; i += 1) {
+      const candidate = pending[i];
+      if (!candidate || (candidate.usesGpu && gpuBusy)) {
+        continue;
+      }
+      pending.splice(i, 1);
+      if (candidate.usesGpu) {
+        gpuBusy = true;
+      }
+      return candidate;
+    }
+    return null;
+  }
+
   async function worker() {
     while (!aborted) {
-      const idx = cursor;
-      cursor += 1;
-      const job = jobs[idx];
+      const job = takeNextJob();
       if (!job) {
         return;
       }
@@ -384,6 +366,10 @@ async function runPool(jobs, maxWorkers, env, cwd) {
       } catch (err) {
         abortPool(err instanceof Error ? err : new Error(String(err)));
         return;
+      } finally {
+        if (job.usesGpu) {
+          gpuBusy = false;
+        }
       }
     }
   }
@@ -537,30 +523,7 @@ async function prepareSinglePackageWrapper(profDir, pkg, profileKey, repoRoot) {
 }
 
 /**
- * Enumerates tests inside a compiled Rust test binary without writing profraw noise or piping stderr.
- * @param {string} binPath
- * @param {string} repoRoot
- * @param {string[]} extraArgs
- * @returns {string[]}
- */
-function listBinaryTests(binPath, repoRoot, extraArgs) {
-  const devNullFd = openSync(os.devNull, "w");
-  try {
-    const out = execFileSync(binPath, ["--list", ...extraArgs], {
-      cwd: repoRoot,
-      env: { ...process.env, LLVM_PROFILE_FILE: os.devNull },
-      stdio: ["ignore", "pipe", devNullFd],
-      encoding: "utf8",
-      maxBuffer: MAX_STDIO_BUFFER_BYTES,
-    });
-    return out.split(/\r?\n/);
-  } finally {
-    closeSync(devNullFd);
-  }
-}
-
-/**
- * Builds parallel execution jobs across unit tests, integration tests, and capture shards.
+ * Builds parallel execution jobs across unit tests, integration tests, and capture/train shards.
  * @param {string[]} bins
  * @param {CoverageCliOptions} opts
  * @param {string} repoRoot
@@ -568,91 +531,17 @@ function listBinaryTests(binPath, repoRoot, extraArgs) {
  */
 function buildJobs(bins, opts, repoRoot) {
   const crateSnake = opts.pkg.replaceAll("-", "_");
-  if (opts.mode !== "sharded-capture") {
-    return bins.map((bin) => {
-      const name = path.basename(bin);
-      const threads = name.startsWith(`${crateSnake}-`) ? "4" : "2";
-      return { label: name, cmd: [bin, `--test-threads=${threads}`] };
-    });
+  if (opts.mode === "sharded-train") {
+    return buildShardedTrainJobs(bins, opts.pkg);
   }
-
-  /** @type {CoverageJob[]} */
-  const libJobs = [];
-  /** @type {Array<{ priority: number, job: CoverageJob }>} */
-  const heavyTagged = [];
-  /** @type {CoverageJob[]} */
-  const midJobs = [];
-
-  for (const bin of bins) {
+  if (opts.mode === "sharded-capture") {
+    return buildShardedCaptureJobs(bins, opts.pkg, repoRoot, { LLVM_PROFILE_FILE: os.devNull });
+  }
+  return bins.map((bin) => {
     const name = path.basename(bin);
-    if (name.startsWith(`${crateSnake}-`)) {
-      libJobs.push(
-        { label: "lib:v3_varpro", cmd: [bin, "solver::v3_varpro::", "--test-threads=1"] },
-        {
-          label: "lib:solver_stage_b",
-          cmd: [bin, "solver::stage_b_backbone::", "--test-threads=1"],
-        },
-        {
-          label: "lib:solver_stage_c",
-          cmd: [bin, "solver::stage_c_knobs::", "--test-threads=1"],
-        },
-        {
-          label: "lib:solver_other",
-          cmd: [
-            bin,
-            "solver::",
-            "--skip",
-            "solver::v3_varpro::",
-            "--skip",
-            "solver::stage_b_backbone::",
-            "--skip",
-            "solver::stage_c_knobs::",
-            "--test-threads=1",
-          ],
-        },
-        { label: "lib:stimulus_batch", cmd: [bin, "stimulus::batch::", "--test-threads=1"] },
-        { label: "lib:stimulus_pipeline", cmd: [bin, "stimulus::pipeline::", "--test-threads=1"] },
-        {
-          label: "lib:stimulus_other",
-          cmd: [
-            bin,
-            "stimulus::",
-            "--skip",
-            "stimulus::batch::",
-            "--skip",
-            "stimulus::pipeline::",
-            "--test-threads=1",
-          ],
-        },
-        {
-          label: "lib:non_stimulus",
-          cmd: [bin, "--skip", "solver::", "--skip", "stimulus::", "--test-threads=1"],
-        },
-      );
-      continue;
-    }
-    const allLines = listBinaryTests(bin, repoRoot, []);
-    const ignored = new Set(listBinaryTests(bin, repoRoot, ["--ignored"]));
-    for (const line of allLines) {
-      if (!line.endsWith(": test") || ignored.has(line)) {
-        continue;
-      }
-      const testName = line.slice(0, -": test".length);
-      /** @type {CoverageJob} */
-      const entry = {
-        label: testName,
-        cmd: [bin, "--exact", testName, "--test-threads=1"],
-      };
-      const keyIdx = HEAVY_CAPTURE_KEYS.findIndex((key) => testName.includes(key));
-      if (keyIdx >= 0) {
-        heavyTagged.push({ priority: keyIdx, job: entry });
-      } else {
-        midJobs.push(entry);
-      }
-    }
-  }
-  heavyTagged.sort((a, b) => a.priority - b.priority);
-  return [...heavyTagged.map((item) => item.job), ...libJobs, ...midJobs];
+    const threads = name.startsWith(`${crateSnake}-`) ? "4" : "2";
+    return { label: name, cmd: [bin, `--test-threads=${threads}`] };
+  });
 }
 
 /**
@@ -728,7 +617,7 @@ async function main() {
 
   const jobs = buildJobs(bins, opts, repoRoot);
   const workerCap =
-    opts.mode === "sharded-capture"
+    opts.mode === "sharded-capture" || opts.mode === "sharded-train"
       ? Math.max(4, Math.min(8, os.availableParallelism()))
       : Math.min(8, jobs.length);
   const runEnv = {
@@ -740,7 +629,7 @@ async function main() {
   const timings = await runPool(jobs, workerCap, runEnv, repoRoot);
   const totalSec = (performance.now() - startedAll) / 1000;
 
-  if (opts.mode === "sharded-capture") {
+  if (opts.mode === "sharded-capture" || opts.mode === "sharded-train") {
     const top5 = [...timings]
       .sort((a, b) => b.elapsedSec - a.elapsedSec)
       .slice(0, 5)

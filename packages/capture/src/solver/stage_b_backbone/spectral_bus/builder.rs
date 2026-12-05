@@ -219,6 +219,7 @@ pub(super) struct SpectralBusCandSpec<'a> {
     pub pivot_hz: f64,
     pub clear_non_bus_core: bool,
     pub os2x: bool,
+    pub skip_spectral_refine: bool,
 }
 
 pub(super) fn solve_spectral_bus_candidate(
@@ -241,6 +242,7 @@ pub(super) fn solve_spectral_bus_candidate(
         Pass3VarProOptions {
             suppress_direct_s2_linear: true,
             suppress_post_core_lane_mask: lane_mask,
+            skip_spectral_refine: spec.skip_spectral_refine,
         },
     )
     .map_err(map_err)?;

@@ -485,7 +485,7 @@ pub(super) fn refresh_tier_readouts_varpro_with_options(
             try_linear_residual_varpro_preserving_w_ro(ctx, model, &base_view, ti, sync_top_level)?
         && (res_loss <= best_loss || (blowup && res_loss <= prev_loss * 1.02))
     {
-        best_model = Some(res_model);
+        best_model = Some(*res_model);
     }
     if let Some(winning) = best_model {
         *model = winning;

@@ -35,7 +35,7 @@ moon run js:build-rust
 # 2. Full build (Rust N-API + WASM + TypeScript ESM bundles + web-audio-processor.js + .d.ts)
 moon run js:build
 
-# 3. Build symbolicated profiling WASM (--profile profiling) and capture V8 --cpu-prof profiles
+# 3. Build symbolicated profiling WASM (--profile profiling), run tests/profile/**/*.test.ts, and capture V8 --cpu-prof profiles
 moon run js:profile
 ```
 
@@ -54,10 +54,10 @@ Root [`biome.json`](../../biome.json) and [`tsconfig.json`](tsconfig.json) enfor
 
 ## 4. 4-Tier Testing, Coverage (≥ 95%) & Benchmarks (`vitest` v5 + `@vitest/browser-playwright` + `fast-check`)
 
-Follow the 4-tier testing hierarchy (`ref[repo.code.modular-decomposition-and-tests]`): co-locate leaf/domain **`fast-check`** (`fc.assert(fc.property(...))`) unit tests (`src/**/*.test.ts`) and headless Chromium WebAudio tests (`src/**/*.browser.test.ts` via `@vitest/browser-playwright` with COOP/COEP `crossOriginIsolated` headers) directly beside the modules they test (never create `src/**/__tests__/`, generic `test(s).ts`, `src/**/*.spec.ts`, or `*coverage*.test.ts` grab-bags), and keep cross-domain / N-API $\leftrightarrow$ WASM parity / profiling suites under `tests/integration/` and `tests/profile/`. Verify snake_case $\leftrightarrow$ camelCase codec roundtrips, container header/arena integrity, 3-Phase parameter clamping, ZOH sample-rate rescaling, audio block processing stability, provenance signatures, WebAudio `OfflineAudioContext` + `AudioWorkletNode` shared-ring state transitions, and N-API vs WASM parity over arbitrary generated inputs.
+Follow the 4-tier testing hierarchy (`ref[repo.code.modular-decomposition-and-tests]`): co-locate leaf/domain **`fast-check`** (`fc.assert(fc.property(...))`) unit tests (`src/**/*.test.ts`) and headless Chromium WebAudio tests (`src/**/*.browser.test.ts` via `@vitest/browser-playwright` with COOP/COEP `crossOriginIsolated` headers) directly beside the modules they test (never create `src/**/__tests__/`, generic `test(s).ts`, `src/**/*.spec.ts`, or `*coverage*.test.ts` grab-bags), and keep cross-domain / N-API $\leftrightarrow$ WASM parity / profiling suites under `tests/integration/` and `tests/profile/`. Default `js:test` and `js:coverage` run `node` + `chromium` suites under `DNAM_BUILD_PROFILE="debug"` (excluding `tests/profile/**`), while `moon run js:profile` runs `tests/profile/**/*.test.ts` alongside `scripts/profile_sdk.mjs` under `DNAM_BUILD_PROFILE="profiling"`. Verify snake_case $\leftrightarrow$ camelCase codec roundtrips, container header/arena integrity, 3-Phase parameter clamping, ZOH sample-rate rescaling, audio block processing stability, provenance signatures, WebAudio `OfflineAudioContext` + `AudioWorkletNode` shared-ring state transitions, and N-API vs WASM parity over arbitrary generated inputs.
 
 ```bash
-# 1. Run all js quality gates (format-check, lint, typecheck, build, test)
+# 1. Run all js quality gates (format-check, lint, typecheck, build, test; excludes tests/profile/**)
 moon check js
 
 # 2. Run unit, fast-check property, and differential N-API vs WASM tests with >= 95% v8 coverage

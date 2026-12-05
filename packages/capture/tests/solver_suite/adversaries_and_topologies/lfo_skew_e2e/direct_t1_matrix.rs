@@ -156,9 +156,8 @@ fn test_t1_direct_static_ti_chain01_and_chain09_matrix() {
     }
 }
 
-#[test]
-fn test_t1_direct_chain07_and_leslie122_matrix() {
-    for seed in 0xC707_0001_u64..=0xC707_000A {
+fn assert_chain07_slow_pert_seeds(seeds: std::ops::RangeInclusive<u64>) {
+    for seed in seeds {
         let phys = run_direct_probe(
             Chain07StereoChorusAndRotary::new(),
             TopologyProbeMode::TrueStereo2To2,
@@ -171,6 +170,20 @@ fn test_t1_direct_chain07_and_leslie122_matrix() {
             0.16,
         );
     }
+}
+
+#[test]
+fn test_t1_direct_chain07_slow_pert_seeds_1_to_5_matrix() {
+    assert_chain07_slow_pert_seeds(0xC707_0001_u64..=0xC707_0005);
+}
+
+#[test]
+fn test_t1_direct_chain07_slow_pert_seeds_6_to_10_matrix() {
+    assert_chain07_slow_pert_seeds(0xC707_0006_u64..=0xC707_000A);
+}
+
+#[test]
+fn test_t1_direct_chain07_variants_matrix() {
     let slow_hi = run_direct_probe(
         FixedControlsWrapper::new(
             Chain07StereoChorusAndRotary::new(),
@@ -203,7 +216,10 @@ fn test_t1_direct_chain07_and_leslie122_matrix() {
         0xC707_0012,
     );
     assert_exact_lfos("Chain07 Inertia", &inertia, &[0.8, 2.0, 3.0], 0.16);
+}
 
+#[test]
+fn test_t1_direct_leslie122_nominal_and_rate_matrix() {
     let off = run_direct_probe(
         Leslie122Target::new(0.8, 6.7, false),
         TopologyProbeMode::TrueStereo2To2,
@@ -231,7 +247,10 @@ fn test_t1_direct_chain07_and_leslie122_matrix() {
         0xBB00_0003,
     );
     assert_exact_lfos("Leslie122 +5%", &hi5, &[0.84, 7.035], 0.15);
+}
 
+#[test]
+fn test_t1_direct_leslie122_perturbations_and_hum_matrix() {
     let mut phase_pert = Leslie122Target::new(0.8, 6.7, true);
     phase_pert.ph_d = 1.9;
     phase_pert.ph_h = 2.7;
@@ -265,7 +284,7 @@ fn test_t1_direct_chain07_and_leslie122_matrix() {
 }
 
 #[test]
-fn test_t1_direct_brake_biphase_harmtrem_chorus_indep_skew_aperiodic_matrix() {
+fn test_t1_direct_brake_matrix() {
     for (seed, is_tri) in [(0xC420_0001_u64, false), (0xB8A0_0004, true)] {
         let phys = run_direct_probe(
             ProbeRigModel::new(ProbeRigKind::Brake {
@@ -299,6 +318,10 @@ fn test_t1_direct_brake_biphase_harmtrem_chorus_indep_skew_aperiodic_matrix() {
         );
         assert_exact_lfos(&format!("BrakedSolo hf={hf}"), &phys, &[], 0.15);
     }
+}
+
+#[test]
+fn test_t1_direct_biphase_and_harmtrem_matrix() {
     for (label, kind, want) in [
         (
             "BiPhase DualTilt",
@@ -334,6 +357,19 @@ fn test_t1_direct_brake_biphase_harmtrem_chorus_indep_skew_aperiodic_matrix() {
             },
             vec![3.70, 1.71],
         ),
+    ] {
+        let phys = run_direct_probe(
+            ProbeRigModel::new(kind),
+            TopologyProbeMode::TrueStereo2To2,
+            0x51A0_1000,
+        );
+        assert_exact_lfos(label, &phys, &want, 0.15);
+    }
+}
+
+#[test]
+fn test_t1_direct_chorus_and_indep_1f2f_matrix() {
+    for (label, kind, want) in [
         (
             "CHORUS_9.6 StereoITD",
             ProbeRigKind::Chorus96 { stereo_itd: true },
@@ -367,7 +403,10 @@ fn test_t1_direct_brake_biphase_harmtrem_chorus_indep_skew_aperiodic_matrix() {
         );
         assert_exact_lfos(label, &phys, &want, 0.15);
     }
+}
 
+#[test]
+fn test_t1_direct_skew_matrix() {
     for (beta, is_sin) in [(0.72, false), (-0.72, false), (0.72, true), (-0.72, true)] {
         let phys = run_direct_probe(
             ProbeRigModel::new(ProbeRigKind::Skew {
@@ -394,7 +433,10 @@ fn test_t1_direct_brake_biphase_harmtrem_chorus_indep_skew_aperiodic_matrix() {
             "beta={beta} is_sin={is_sin} got sk={sk}"
         );
     }
+}
 
+#[test]
+fn test_t1_direct_aperiodic_fallback_matrix() {
     // Aperiodic fallback check on Leslie122 & Chain01 via deterministic white-noise 4.0 s segment
     let n = 192_000_usize;
     let mut s = 0xCAFE_BABE_9001_0001_u64;
@@ -461,8 +503,8 @@ fn test_t1_direct_brake_biphase_harmtrem_chorus_indep_skew_aperiodic_matrix() {
 }
 
 #[test]
-fn test_t1_direct_probe_b_shimmer_chain08_chain10_chain16_chain17_matrix() {
-    // 1. Probe B: Shimmer64Hz_LeakGuard (lin, tanh 3x, tanh 6x -> []) & Active (1.5 Hz @ 0.35/0.10)
+fn test_t1_direct_probe_b_shimmer_matrix() {
+    // Probe B: Shimmer64Hz_LeakGuard (lin, tanh 3x, tanh 6x -> []) & Active (1.5 Hz @ 0.35/0.10)
     for nl_gain in [0.0_f64, 3.0, 6.0] {
         let phys = run_direct_probe(
             ProbeRigModel::new(ProbeRigKind::Shimmer64 {
@@ -495,8 +537,11 @@ fn test_t1_direct_probe_b_shimmer_chain08_chain10_chain16_chain17_matrix() {
             0.15,
         );
     }
+}
 
-    // 2. OpT_64Hz_Ramp_Shimmer -> [], OpT_40Hz_Ramp -> []
+#[test]
+fn test_t1_direct_opt_ramp_and_chorus_shimmer_matrix() {
+    // OpT_64Hz_Ramp_Shimmer -> [], OpT_40Hz_Ramp -> []
     for rate_hz in [64.0_f64, 40.0] {
         let ramp = run_direct_probe(
             ProbeRigModel::new(ProbeRigKind::OpTGrainRamp { rate_hz }),
@@ -506,7 +551,18 @@ fn test_t1_direct_probe_b_shimmer_chain08_chain10_chain16_chain17_matrix() {
         assert_exact_lfos(&format!("OpT_{rate_hz}Hz_Ramp"), &ramp, &[], 0.15);
     }
 
-    // 3. Chain-16 granular pitch shimmer (20/35/80 ms, +/-12 st -> [])
+    // Chorus9.6 + Shimmer64 -> [9.6]
+    let ch_sh = run_direct_probe(
+        ProbeRigModel::new(ProbeRigKind::Chorus96Shimmer64),
+        TopologyProbeMode::TrueStereo2To2,
+        0xB064_0020,
+    );
+    assert_exact_lfos("Chorus9.6+Shimmer64", &ch_sh, &[9.6], 0.15);
+}
+
+#[test]
+fn test_t1_direct_chain16_granular_shimmer_matrix() {
+    // Chain-16 granular pitch shimmer (20/35/80 ms, +/-12 st -> [])
     for (label, pitch_u, grain_u) in [
         ("Chain16_35ms_+12", 0.5_f32, -0.5_f32),
         ("Chain16_20ms_+12", 0.5_f32, -1.0_f32),
@@ -521,8 +577,11 @@ fn test_t1_direct_probe_b_shimmer_chain08_chain10_chain16_chain17_matrix() {
         let phys = run_direct_probe(m, TopologyProbeMode::TrueStereo2To2, 0xC160_0001);
         assert_exact_lfos(label, &phys, &[], 0.15);
     }
+}
 
-    // 4. Chain-10 OC-2 Octavia & RingMod -> []
+#[test]
+fn test_t1_direct_chain08_chain10_chain17_matrix() {
+    // Chain-10 OC-2 Octavia & RingMod -> []
     for (label, sw) in [("Chain10_Octavia", 0_u8), ("Chain10_RingMod", 1_u8)] {
         let m = FixedControlsWrapper::new(
             Chain10Oc2OctaveDividerAndRingMod::new(),
@@ -533,7 +592,7 @@ fn test_t1_direct_probe_b_shimmer_chain08_chain10_chain16_chain17_matrix() {
         assert_exact_lfos(label, &phys, &[], 0.15);
     }
 
-    // 5. Chain-08 Long BBD Echo + 30s Shimmer (fb=0.0, fb=0.8 -> []) & Chain-17 Barberpole (-> [3.6])
+    // Chain-08 Long BBD Echo + 30s Shimmer (fb=0.0, fb=0.8 -> []) & Chain-17 Barberpole (-> [3.6])
     for fb_u in [0.0_f32, 0.8] {
         let m = FixedControlsWrapper::new(
             Chain08LongBbdEchoAnd30sShimmer::new(),
@@ -549,12 +608,4 @@ fn test_t1_direct_probe_b_shimmer_chain08_chain10_chain16_chain17_matrix() {
         0xC170_0001,
     );
     assert_exact_lfos("Chain17BarberpoleSweep", &c17, &[3.6], 0.16);
-
-    // 6. Chorus9.6 + Shimmer64 -> [9.6]
-    let ch_sh = run_direct_probe(
-        ProbeRigModel::new(ProbeRigKind::Chorus96Shimmer64),
-        TopologyProbeMode::TrueStereo2To2,
-        0xB064_0020,
-    );
-    assert_exact_lfos("Chorus9.6+Shimmer64", &ch_sh, &[9.6], 0.15);
 }

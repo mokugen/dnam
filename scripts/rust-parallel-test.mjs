@@ -4,47 +4,15 @@
  * and runs all compiled test executables or LPT-sharded `--exact` jobs concurrently).
  */
 
-import { execFileSync, spawn } from "node:child_process";
-import { closeSync, existsSync, openSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { buildShardedCaptureJobs, buildShardedTrainJobs } from "./rust-sharding.mjs";
 
 const CHILD_KILL_GRACE_MS = 2_000;
-const MAX_STDIO_BUFFER_BYTES = 64 * 1024 * 1024;
-const HEAVY_CAPTURE_KEYS = [
-  "mode1_streaming",
-  "48k_window",
-  "strided_bezout",
-  "coupled_hadamard",
-  "routing_topologies",
-  "mode0_shortcut",
-  "trails_switch",
-  "zero_name_heuristic",
-  "hadamard",
-  "two_path_capture_vault",
-  "oracle_01",
-  "oracle_02",
-  "oracle_03",
-  "compacted_star_center",
-  "compacted_replace_capture",
-  "p12_mode_a",
-  "case_26_sixteen_stem",
-  "cases_09_18_schoukens",
-  "multirate_bitdepth",
-  "step2_3_correctness_audit",
-  "silent_muted",
-  "steep_",
-  "mode2_batch",
-  "m25_00",
-  "spec_verification",
-  "chains_and_watermarks",
-  "live_null",
-  "case_09",
-  "adversaries_and_topologies",
-  "lfo_skew",
-];
 
 /**
  * @typedef {{
@@ -52,10 +20,10 @@ const HEAVY_CAPTURE_KEYS = [
  *   allFeatures: boolean,
  *   features: string,
  *   bins: boolean,
- *   mode: "bins" | "sharded-capture",
+ *   mode: "bins" | "sharded-capture" | "sharded-train",
  * }} ParallelTestOptions
  *
- * @typedef {{ label: string, cmd: string[] }} TestJob
+ * @typedef {{ label: string, cmd: string[], usesGpu?: boolean }} TestJob
  */
 
 /** @type {Set<import("node:child_process").ChildProcess>} */
@@ -142,9 +110,12 @@ function parseCliArgs(argv) {
   const pkg = typeof vals["package"] === "string" ? vals["package"].trim() : "";
   const features = typeof vals["features"] === "string" ? vals["features"].trim() : "";
   const mode = typeof vals["mode"] === "string" ? vals["mode"] : "bins";
-  if (pkg.length === 0 || (mode !== "bins" && mode !== "sharded-capture")) {
+  if (
+    pkg.length === 0 ||
+    (mode !== "bins" && mode !== "sharded-capture" && mode !== "sharded-train")
+  ) {
     console.error(
-      "Usage: node scripts/rust-parallel-test.mjs --package <crate> [--all-features] [--features <csv>] [--bins] [--mode bins|sharded-capture]",
+      "Usage: node scripts/rust-parallel-test.mjs --package <crate> [--all-features] [--features <csv>] [--bins] [--mode bins|sharded-capture|sharded-train]",
     );
     process.exit(2);
   }
@@ -231,117 +202,7 @@ function collectTestExecutables(stdout) {
 }
 
 /**
- * Enumerates test names inside a compiled Rust test executable.
- * @param {string} binPath
- * @param {string} repoRoot
- * @param {string[]} extraArgs
- * @returns {string[]}
- */
-function listBinaryTests(binPath, repoRoot, extraArgs) {
-  const devNullFd = openSync(os.devNull, "w");
-  try {
-    const out = execFileSync(binPath, ["--list", ...extraArgs], {
-      cwd: repoRoot,
-      stdio: ["ignore", "pipe", devNullFd],
-      encoding: "utf8",
-      maxBuffer: MAX_STDIO_BUFFER_BYTES,
-    });
-    return out.split(/\r?\n/);
-  } finally {
-    closeSync(devNullFd);
-  }
-}
-
-/**
- * Builds LPT-ordered per-test and lib-shard jobs for `--mode sharded-capture`.
- * @param {string[]} bins
- * @param {string} pkg
- * @param {string} repoRoot
- * @returns {TestJob[]}
- */
-function buildShardedCaptureJobs(bins, pkg, repoRoot) {
-  const crateSnake = pkg.replaceAll("-", "_");
-  /** @type {TestJob[]} */
-  const libJobs = [];
-  /** @type {Array<{ priority: number, job: TestJob }>} */
-  const heavyTagged = [];
-  /** @type {TestJob[]} */
-  const midJobs = [];
-
-  for (const bin of bins) {
-    const name = path.basename(bin);
-    if (name.startsWith(`${crateSnake}-`)) {
-      libJobs.push(
-        { label: "lib:v3_varpro", cmd: [bin, "solver::v3_varpro::", "--test-threads=1"] },
-        {
-          label: "lib:solver_stage_b",
-          cmd: [bin, "solver::stage_b_backbone::", "--test-threads=1"],
-        },
-        {
-          label: "lib:solver_stage_c",
-          cmd: [bin, "solver::stage_c_knobs::", "--test-threads=1"],
-        },
-        {
-          label: "lib:solver_other",
-          cmd: [
-            bin,
-            "solver::",
-            "--skip",
-            "solver::v3_varpro::",
-            "--skip",
-            "solver::stage_b_backbone::",
-            "--skip",
-            "solver::stage_c_knobs::",
-            "--test-threads=1",
-          ],
-        },
-        { label: "lib:stimulus_batch", cmd: [bin, "stimulus::batch::", "--test-threads=1"] },
-        { label: "lib:stimulus_pipeline", cmd: [bin, "stimulus::pipeline::", "--test-threads=1"] },
-        {
-          label: "lib:stimulus_other",
-          cmd: [
-            bin,
-            "stimulus::",
-            "--skip",
-            "stimulus::batch::",
-            "--skip",
-            "stimulus::pipeline::",
-            "--test-threads=1",
-          ],
-        },
-        {
-          label: "lib:non_stimulus",
-          cmd: [bin, "--skip", "solver::", "--skip", "stimulus::", "--test-threads=1"],
-        },
-      );
-      continue;
-    }
-    const allLines = listBinaryTests(bin, repoRoot, []);
-    const ignored = new Set(listBinaryTests(bin, repoRoot, ["--ignored"]));
-    for (const line of allLines) {
-      if (!line.endsWith(": test") || ignored.has(line)) {
-        continue;
-      }
-      const testName = line.slice(0, -": test".length);
-      /** @type {TestJob} */
-      const entry = {
-        label: testName,
-        cmd: [bin, "--exact", testName, "--test-threads=1"],
-      };
-      const keyIdx = HEAVY_CAPTURE_KEYS.findIndex((key) => testName.includes(key));
-      if (keyIdx >= 0) {
-        heavyTagged.push({ priority: keyIdx, job: entry });
-      } else {
-        midJobs.push(entry);
-      }
-    }
-  }
-  heavyTagged.sort((a, b) => a.priority - b.priority);
-  return [...heavyTagged.map((item) => item.job), ...libJobs, ...midJobs];
-}
-
-/**
- * Runs LPT-sharded jobs across a bounded worker pool with fail-fast sibling abort.
+ * Runs LPT-sharded jobs across a bounded worker pool with single-GPU mutex & fail-fast abort.
  * @param {TestJob[]} jobs
  * @param {number} maxWorkers
  * @param {string} cwd
@@ -350,7 +211,8 @@ function buildShardedCaptureJobs(bins, pkg, repoRoot) {
 async function runShardedPool(jobs, maxWorkers, cwd) {
   /** @type {Array<{ name: string, elapsedSec: number }>} */
   const runs = [];
-  let cursor = 0;
+  const pending = [...jobs];
+  let gpuBusy = false;
   let aborted = false;
   /** @type {Error | null} */
   let firstError = null;
@@ -366,34 +228,56 @@ async function runShardedPool(jobs, maxWorkers, cwd) {
     }
   }
 
-  async function worker() {
-    while (!aborted) {
-      const idx = cursor;
-      cursor += 1;
-      const job = jobs[idx];
-      if (!job) {
-        return;
+  /** @returns {TestJob | null} */
+  function takeNextJob() {
+    for (let i = 0; i < pending.length; i += 1) {
+      const candidate = pending[i];
+      if (!candidate || (candidate.usesGpu && gpuBusy)) {
+        continue;
       }
+      pending.splice(i, 1);
+      if (candidate.usesGpu) {
+        gpuBusy = true;
+      }
+      return candidate;
+    }
+    return null;
+  }
+
+  /** @param {TestJob} job */
+  async function runOneJob(job) {
+    try {
       const bin = job.cmd[0];
       if (!bin) {
         abortPool(new Error(`Empty command for job ${job.label}`));
         return;
       }
-      try {
-        const res = await captureProcess(bin, job.cmd.slice(1), cwd);
-        if (res.code !== 0) {
-          abortPool(
-            new Error(
-              `FAILED ${job.label} (${res.elapsedSec.toFixed(2)}s):\n${res.stdout}${res.stderr}`,
-            ),
-          );
-          return;
-        }
-        runs.push({ name: job.label, elapsedSec: res.elapsedSec });
-      } catch (err) {
-        abortPool(err instanceof Error ? err : new Error(String(err)));
+      const res = await captureProcess(bin, job.cmd.slice(1), cwd);
+      if (res.code !== 0) {
+        abortPool(
+          new Error(
+            `FAILED ${job.label} (${res.elapsedSec.toFixed(2)}s):\n${res.stdout}${res.stderr}`,
+          ),
+        );
         return;
       }
+      runs.push({ name: job.label, elapsedSec: res.elapsedSec });
+    } catch (err) {
+      abortPool(err instanceof Error ? err : new Error(String(err)));
+    } finally {
+      if (job.usesGpu) {
+        gpuBusy = false;
+      }
+    }
+  }
+
+  async function worker() {
+    while (!aborted) {
+      const job = takeNextJob();
+      if (!job) {
+        return;
+      }
+      await runOneJob(job);
     }
   }
 
@@ -441,8 +325,11 @@ async function main() {
     throw new Error(`No test binaries found in cargo test --no-run output for ${opts.pkg}`);
   }
 
-  if (opts.mode === "sharded-capture") {
-    const jobs = buildShardedCaptureJobs(bins, opts.pkg, repoRoot);
+  if (opts.mode === "sharded-capture" || opts.mode === "sharded-train") {
+    const jobs =
+      opts.mode === "sharded-capture"
+        ? buildShardedCaptureJobs(bins, opts.pkg, repoRoot)
+        : buildShardedTrainJobs(bins, opts.pkg);
     const workerCap = Math.max(4, Math.min(8, os.availableParallelism()));
     const shardedRuns = await runShardedPool(jobs, workerCap, repoRoot);
     const totalSec = (performance.now() - startedAll) / 1000;

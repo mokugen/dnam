@@ -258,6 +258,7 @@ fn run_oracle_02_for_p(num_controls: usize) {
 }
 
 #[test]
+#[ignore = "full multi-capture Oracle-02 P=6/P=16 CP1 convergence; run via moon run capture:qualify"]
 fn test_oracle_02_cp1_arbitrary_p6_and_p16_asymmetric_switches_and_hadamard_fm() {
     // verify[train.pipeline.control-projection-fit]
     // verify[train.pipeline.dispatch-solve]

@@ -94,7 +94,7 @@ fn build_orthogonal_core_lanes(
     let w0 = ctx.warmup.min(n.saturating_sub(1));
     let sample_count = n.saturating_sub(w0).max(1) as f64;
     let pre_unit_lr = if use_pre_conv {
-        let mut yx_view = lin_tgt_mat.clone();
+        let mut yx_view = Box::new(lin_tgt_mat.clone());
         yx_view.direct_s2_u_gain = [0.0; 2];
         yx_view.direct_s2_hp_gain = [0.0; 2];
         yx_view.pre_conv_u_gain = [1.0, 1.0];
@@ -124,11 +124,11 @@ fn build_orthogonal_core_lanes(
         if q0.adaa_drive[row] <= 0.0 || tone_mag <= 1.0e-9 {
             continue;
         }
-        let mut unit_view = if use_pre_conv {
+        let mut unit_view = Box::new(if use_pre_conv {
             lin_tgt_mat.clone()
         } else {
             base_view.clone()
-        };
+        });
         if use_pre_conv {
             unit_view.core_quads = base_view.core_quads;
             unit_view.direct_s2_u_gain = [0.0; 2];
@@ -209,7 +209,7 @@ fn build_orthogonal_core_lanes(
         };
         let sol_k_l = solve_channel_readouts(&unit_ctx, lin_view, lin_buf, lin_pre_l, false, ti)?;
         let sol_k_r = solve_channel_readouts(&unit_ctx, lin_view, lin_buf, lin_pre_r, true, ti)?;
-        let mut proj_view = lin_view.clone();
+        let mut proj_view = Box::new(lin_view.clone());
         apply_readout_solution(
             &mut proj_view,
             lin_view,
@@ -218,7 +218,7 @@ fn build_orthogonal_core_lanes(
             true,
             1.0,
         );
-        let proj_mat = materialize_tier_view(&proj_view, ti);
+        let proj_mat = Box::new(materialize_tier_view(&proj_view, ti));
         let proj_buf = eval_model_pass2_audio_with_checkpoints(
             ctx.runner,
             &proj_mat,
@@ -283,7 +283,7 @@ pub(in super::super::super) fn optimize_varpro_orthogonal_core_readouts(
         return Ok(false);
     }
 
-    let base_view = materialize_tier_view(model, ti);
+    let base_view = Box::new(materialize_tier_view(model, ti));
     let base_buf = eval_model_pass2_audio_with_checkpoints(
         ctx.runner,
         &base_view,
@@ -303,7 +303,7 @@ pub(in super::super::super) fn optimize_varpro_orthogonal_core_readouts(
         return Ok(false);
     }
 
-    let lin_view = build_pure_linear_view(&base_view);
+    let lin_view = Box::new(build_pure_linear_view(&base_view));
     let lin_buf = eval_model_pass2_audio_with_checkpoints(
         ctx.runner,
         &lin_view,
@@ -315,7 +315,7 @@ pub(in super::super::super) fn optimize_varpro_orthogonal_core_readouts(
     let (lin_pre_l, lin_pre_r) = reconstruct_pre_conv_stereo(&lin_view, &lin_buf, q_count);
     let sol_tgt_l = solve_channel_readouts(ctx, &lin_view, &lin_buf, &lin_pre_l, false, ti)?;
     let sol_tgt_r = solve_channel_readouts(ctx, &lin_view, &lin_buf, &lin_pre_r, true, ti)?;
-    let mut lin_tgt_view = lin_view.clone();
+    let mut lin_tgt_view = Box::new((*lin_view).clone());
     apply_readout_solution(
         &mut lin_tgt_view,
         &lin_view,
@@ -324,7 +324,7 @@ pub(in super::super::super) fn optimize_varpro_orthogonal_core_readouts(
         true,
         1.0,
     );
-    let lin_tgt_mat = materialize_tier_view(&lin_tgt_view, ti);
+    let lin_tgt_mat = Box::new(materialize_tier_view(&lin_tgt_view, ti));
     let lin_tgt_buf = eval_model_pass2_audio_with_checkpoints(
         ctx.runner,
         &lin_tgt_mat,
@@ -362,7 +362,7 @@ pub(in super::super::super) fn optimize_varpro_orthogonal_core_readouts(
                     combine_orthogonal_channel_sol(&sol_tgt_r, lanes, &w.2, true),
                 )
             };
-            let mut cm = model.clone();
+            let mut cm = Box::new(model.clone());
             apply_readout_solution(&mut cm, &base_view, ti, (&sl, &sr), sync_top_level, 1.0);
             if is_pre {
                 for (k, lane) in lanes.iter().enumerate() {
@@ -386,7 +386,7 @@ pub(in super::super::super) fn optimize_varpro_orthogonal_core_readouts(
             cm
         };
     let eval_cand_loss = |cm: &SonaModelF64, tier_i: usize| -> Result<f64, TrainError> {
-        let cv = materialize_tier_view(cm, tier_i);
+        let cv = Box::new(materialize_tier_view(cm, tier_i));
         let cb = eval_model_pass2_audio_with_checkpoints(
             ctx.runner,
             &cv,
@@ -448,7 +448,7 @@ pub(in super::super::super) fn optimize_varpro_orthogonal_core_readouts(
             if fir_has_tail && ti > 0 {
                 let mut cm_dir = assemble_cand(false, &dir_lanes, &d);
                 let mut cm_pre = assemble_cand(true, &pre_lanes, &p);
-                let pre_v_hi = materialize_tier_view(&cm_pre, ti);
+                let pre_v_hi = Box::new(materialize_tier_view(&cm_pre, ti));
                 let l_pre_hi = if let Some((l_p, m_p)) =
                     super::try_linear_residual_varpro_preserving_w_ro(
                         ctx,
@@ -465,8 +465,8 @@ pub(in super::super::super) fn optimize_varpro_orthogonal_core_readouts(
                 let l_dir_hi = eval_cand_loss(&cm_dir, ti)?;
                 cm_dir.tier_overrides[0] = None;
                 cm_pre.tier_overrides[0] = None;
-                let dir_v0 = materialize_tier_view(&cm_dir, 0);
-                let pre_v0 = materialize_tier_view(&cm_pre, 0);
+                let dir_v0 = Box::new(materialize_tier_view(&cm_dir, 0));
+                let pre_v0 = Box::new(materialize_tier_view(&cm_pre, 0));
                 let l_dir_lo = super::try_linear_residual_varpro_preserving_w_ro(
                     ctx, &cm_dir, &dir_v0, 0, false,
                 )?
@@ -492,7 +492,7 @@ pub(in super::super::super) fn optimize_varpro_orthogonal_core_readouts(
         }
     };
     if cand_loss.is_finite() && cand_loss < prev_loss {
-        *model = cand_model;
+        *model = *cand_model;
         return Ok(true);
     }
     Ok(false)

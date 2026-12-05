@@ -585,4 +585,93 @@ mod tests {
         assert_eq!(snap.phase(), TrainingPhase::Completed);
         assert_eq!(snap.progress_permille(), 1_000);
     }
+
+    #[test]
+    fn test_solve_sona_model_with_controls_wiener_stems_and_tsyn_smoke() {
+        use crate::control::clamp::ControlKindSpec;
+        use crate::control::cp1::build_tsyn_entry_wire;
+
+        let runner = TrainRunner::cpu();
+        let n = 128_usize;
+        let sr = 48_000.0_f64;
+        let in_l: Vec<f64> = (0..n)
+            .map(|i| {
+                0.35 * ((i as f64) * 0.08).sin()
+                    + 0.20 * ((i as f64) * 0.37).cos()
+                    + 0.10 * ((i as f64) * 0.89).sin()
+            })
+            .collect();
+        let tgt_l: Vec<f64> = in_l.iter().map(|&v| 0.8 * v).collect();
+        let stem_hi_l: Vec<f64> = in_l
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (1.6 * v).tanh() + if i >= 3 { 0.35 * in_l[i - 3] } else { 0.0 })
+            .collect();
+        let controls = vec![ControlSpec {
+            kind: ControlKindSpec::Range {
+                declared_min: 0.0,
+                declared_max: 10.0,
+                default_val: 5.0,
+                obs_min: 2.0,
+                obs_max: 8.0,
+                unique_values: 3,
+                lobatto_anchors: [2.0, 5.0, 8.0],
+            },
+        }];
+        let samples = vec![Cp1ControlSample {
+            phys_controls: vec![2.0],
+            switch_options: vec![0],
+            stage_targets_base: [0.0; STAGE_TARGET_SLOTS],
+            stage_targets_ultra_delta: None,
+        }];
+        let stems = vec![ControlAudioStem {
+            phys_controls: vec![8.0],
+            switch_options: vec![0],
+            input_l: in_l.clone(),
+            input_r: in_l.clone(),
+            target_l: stem_hi_l.clone(),
+            target_r: stem_hi_l,
+        }];
+        let tsyn = vec![
+            build_tsyn_entry_wire(0, false, 1.0, 120.0, [2.0, 5.0, 8.0], (2.0, 8.0), true)
+                .expect("valid tsyn entry"),
+        ];
+        let ds = SonaTrainDataset {
+            sample_rate_hz: sr,
+            warmup_frames: 16,
+            input_l: in_l.clone(),
+            input_r: in_l,
+            target_l: tgt_l.clone(),
+            target_r: tgt_l,
+            controls,
+            stability_constraint: StageStabilityConstraint::default(),
+            control_samples: samples,
+            control_audio_stems: stems,
+            tsyn_entries: tsyn,
+        };
+        let cfg = SonaSolverConfig {
+            max_fir_taps: 4,
+            max_kautz_pairs: 0,
+            pass2: Pass2OptConfig {
+                num_prescreen_seeds: 2,
+                top_k_seeds: 1,
+                max_epochs: 1,
+                adamw_steps: 1,
+                ssbroyden_block_iters: 1,
+                diminishing_patience: 1,
+                qat_polish_steps: 0,
+                active_quads: 4,
+                use_progressive_matryoshka: false,
+                ..Pass2OptConfig::default()
+            },
+            ..SonaSolverConfig::default()
+        };
+        let prog = AtomicDnprProgress::new();
+        let res = solve_sona_model(&runner, &ds, &cfg, Some(&prog)).unwrap();
+        assert!(res.phase1_audit.is_some());
+        assert!(res.control_bus.is_some());
+        let view = dnam_vm::bin::DnamBinView::parse(&res.pass5.dnam_bin).unwrap();
+        assert_eq!(view.control_descriptors.len(), 1);
+        assert_eq!(view.tsyn_entries.len(), 1);
+    }
 }

@@ -153,6 +153,7 @@ tasks:
       - "/Cargo.lock"
       - "/package.json"
       - "/scripts/rust-parallel-test.mjs"
+      - "/scripts/rust-sharding.mjs"
       - "/packages/kernels/Cargo.toml"
       - "/packages/kernels/src/**/*"
       - "/packages/vm/Cargo.toml"
@@ -192,6 +193,7 @@ tasks:
       - "/Cargo.lock"
       - "/package.json"
       - "/scripts/rust-coverage.mjs"
+      - "/scripts/rust-sharding.mjs"
       - "/packages/kernels/Cargo.toml"
       - "/packages/kernels/src/**/*"
       - "/packages/vm/Cargo.toml"
@@ -222,6 +224,7 @@ tasks:
       - "--"
       - "--ignored"
       - "--nocapture"
+      - "--test-threads=1"
     inputs:
       - "Cargo.toml"
       - "src/**/*"

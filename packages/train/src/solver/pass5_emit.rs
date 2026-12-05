@@ -42,6 +42,8 @@ pub struct Pass5EmitConfig {
     pub switch_xfade_samples: u16,
     /// Calibrate inter-tier LUFS within `<= 0.05 LU`.
     pub calibrate_lufs_trims: bool,
+    /// Skip iterative monotone-repair sweeps across all 4 tiers (fast-mode plumbing tests).
+    pub skip_monotone_repair: bool,
 }
 
 impl Default for Pass5EmitConfig {
@@ -52,6 +54,7 @@ impl Default for Pass5EmitConfig {
             tail_time_ms: 80.0,
             switch_xfade_samples: 64,
             calibrate_lufs_trims: true,
+            skip_monotone_repair: false,
         }
     }
 }
@@ -135,15 +138,23 @@ pub fn run_pass5_emit_and_certify_with_digest(
         final_bin,
         final_bundle,
         cert,
-    } = enforce_monotone_tiers_non_destructive(
-        model,
-        &monotone_eval,
+    } = if config.skip_monotone_repair {
         MonotoneState {
             final_bin,
             final_bundle,
             cert,
-        },
-    )?;
+        }
+    } else {
+        enforce_monotone_tiers_non_destructive(
+            model,
+            &monotone_eval,
+            MonotoneState {
+                final_bin,
+                final_bundle,
+                cert,
+            },
+        )?
+    };
 
     let (stripped, vm_renders) = (final_bundle.stripped, final_bundle.renders);
     let rail_rep = run_phase2_rail_burst(&final_bin, Tier::Ultra, sr_f32, 1.0)?;

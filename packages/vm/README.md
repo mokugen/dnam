@@ -26,7 +26,7 @@
 | **[`src/graph.rs`](src/graph.rs)** | Zero-alloc L1D DSP graph under `#[forbid(unsafe_code)]`: [`zoh.rs`](src/graph/zoh.rs), [`sensory.rs`](src/graph/sensory.rs), [`oversample.rs`](src/graph/oversample.rs), [`convolver.rs`](src/graph/convolver.rs), [`transport.rs`](src/graph/transport.rs), [`slab.rs`](src/graph/slab.rs), and [`GraphBackend` / `ConvolverBackend`](src/graph.rs). |
 | **[`src/vm.rs`](src/vm.rs)** | Public [`SonaVm`](src/vm.rs) & [`DynamicSonaVm`](src/vm/dynamic.rs) runtime dispatchers, [`SonaVmBacking`](src/vm.rs), [`SonaTelemetrySnapshot`](src/vm.rs), pure 2×2 and offline-bounce stepping, 48-sample tier crossfade, and real-time disassembly roots. |
 | **[`tests/dnam_bin_and_control_bus.rs`](tests/dnam_bin_and_control_bus.rs)** | End-to-end zero-copy `.dnam-bin` parsing/truncation latency, multi-tier invariance, `!alloc` `ControlBus`, `CEXT` dispatch, and `TSYN` calibration verification. |
-| **[`tests/sona_vm_pipeline_and_parity.rs`](tests/sona_vm_pipeline_and_parity.rs)** ([`m9_contracts.rs`](tests/sona_vm_pipeline_and_parity/m9_contracts.rs)), **[`tests/realtime_disassembly_audit.rs`](tests/realtime_disassembly_audit.rs)** & **[`benches/realtime_wcet.rs`](benches/realtime_wcet.rs)** | Zero-ULP chunk-split invariance, Matryoshka tier equivalence, `SO(4)` `Q_buyer` gauge invariance, dual `WE` latches, cross-ISA parity, release `objdump` RT disassembly gate, and non-Criterion WCET + sub-50 ns bind latency harness. |
+| **[`tests/sona_vm_pipeline_and_parity.rs`](tests/sona_vm_pipeline_and_parity.rs)** ([`m9_contracts.rs`](tests/sona_vm_pipeline_and_parity/m9_contracts.rs)), **[`tests/realtime_disassembly_audit.rs`](tests/realtime_disassembly_audit.rs)** & **[`benches/realtime_wcet.rs`](benches/realtime_wcet.rs)** | Zero-ULP chunk-split invariance, Matryoshka tier equivalence, `SO(4)` `Q_buyer` gauge invariance, dual `WE` latches, cross-ISA parity, opt-in release `objdump` RT disassembly gate (`moon run vm:disasm`), and non-Criterion WCET + sub-50 ns bind latency harness. |
 
 ---
 
@@ -38,6 +38,7 @@ cargo check -p dnam-vm --no-default-features
 cargo check -p dnam-vm --no-default-features --features alloc
 cargo check -p dnam-vm --no-default-features --target wasm32-unknown-unknown
 moon run vm:coverage
+moon run vm:disasm
 moon run vm:bench
 moon run vm:profile
 ```

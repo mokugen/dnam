@@ -69,6 +69,7 @@ packages/engine/
 moon check engine
 moon run engine:test
 moon run engine:coverage
+moon run engine:disasm
 
 # Benchmarks (all suites or individual targets)
 moon run engine:bench

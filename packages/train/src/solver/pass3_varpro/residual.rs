@@ -49,6 +49,7 @@ fn solve_linear_residual_base_model(
     w: usize,
     os2x: bool,
     q_count: usize,
+    skip_spectral_refine: bool,
 ) -> Result<(SonaModelF64, Pass3VarProReport, usize), TrainError> {
     let n = pairs.aligned_len();
     let (nl_l, nl_r) = render_nonlinear_core_only(runner, pre_nl, pairs, q_count, os2x)?;
@@ -75,6 +76,7 @@ fn solve_linear_residual_base_model(
     let lin_opts = Pass3VarProOptions {
         suppress_direct_s2_linear: false,
         suppress_post_core_lane_mask: u64::MAX,
+        skip_spectral_refine,
     };
     let (rep, outcome) =
         pipeline::run_pass3_varpro_readout_inner(runner, &mut m_lin, &res_pairs, w, lin_opts)?;
@@ -90,6 +92,7 @@ fn solve_linear_residual_base_model(
         w,
         rep,
         outcome,
+        skip_spectral_refine,
     )?;
     Ok((m_lin, refined_rep, n))
 }
@@ -120,6 +123,7 @@ pub(super) fn try_pass3_linear_residual_preserving_core_wro(
     pre_nl: &SonaModelF64,
     pairs: &StereoTrainingPairs<'_>,
     w: usize,
+    skip_spectral_refine: bool,
 ) -> Result<Option<(SonaModelF64, Pass3VarProReport)>, TrainError> {
     let n = pairs.aligned_len();
     if n <= w + 16 {
@@ -132,6 +136,7 @@ pub(super) fn try_pass3_linear_residual_preserving_core_wro(
         w,
         pre_nl.oversample_upper_tiers_2x,
         TIER_QUADS[3],
+        skip_spectral_refine,
     )?;
 
     if pre_nl.oversample_upper_tiers_2x {
@@ -145,8 +150,15 @@ pub(super) fn try_pass3_linear_residual_preserving_core_wro(
         if let Some(ref ov0) = pre_nl.tier_overrides[0] {
             pre_lite.w_ro[..16].copy_from_slice(&ov0.w_ro[..16]);
         }
-        let (mut m_lite, _, _) =
-            solve_linear_residual_base_model(runner, &pre_lite, pairs, w, false, TIER_QUADS[0])?;
+        let (mut m_lite, _, _) = solve_linear_residual_base_model(
+            runner,
+            &pre_lite,
+            pairs,
+            w,
+            false,
+            TIER_QUADS[0],
+            skip_spectral_refine,
+        )?;
         let ov0_lin = m_lite.tier_overrides[0]
             .take()
             .unwrap_or_else(|| snapshot_lin_prefix(&m_lite, pre_lite.w_ro));
@@ -202,6 +214,7 @@ pub(super) fn try_pass3_linear_residual_preserving_core_wro(
                 w,
                 pre_nl.oversample_upper_tiers_2x,
                 q_ti,
+                skip_spectral_refine,
             )?;
             let saved_w_ro = pre_nl.tier_overrides[ti]
                 .as_ref()
@@ -481,7 +494,7 @@ mod tests {
         };
         let idle = SonaModelF64::new(sr);
         assert!(
-            try_pass3_linear_residual_preserving_core_wro(&runner, &idle, &short_pairs, w)
+            try_pass3_linear_residual_preserving_core_wro(&runner, &idle, &short_pairs, w, false)
                 .unwrap()
                 .is_none()
         );
@@ -530,9 +543,14 @@ mod tests {
             target_l: &ref_2x.pred_l,
             target_r: &ref_2x.pred_r,
         };
-        let res_2x =
-            try_pass3_linear_residual_preserving_core_wro(&runner, &student_2x, &pairs_2x, w)
-                .unwrap();
+        let res_2x = try_pass3_linear_residual_preserving_core_wro(
+            &runner,
+            &student_2x,
+            &pairs_2x,
+            w,
+            false,
+        )
+        .unwrap();
         assert!(res_2x.is_some());
 
         // 2. `1x` upper-tier inversion collapse branch (`!oversample_upper_tiers_2x`, `upper_nl_inert`,
@@ -557,7 +575,7 @@ mod tests {
         };
         // Exact match returns `None` (no tier needs improvement and no inversion).
         assert!(
-            try_pass3_linear_residual_preserving_core_wro(&runner, &oracle_1x, &pairs_1x, w)
+            try_pass3_linear_residual_preserving_core_wro(&runner, &oracle_1x, &pairs_1x, w, false)
                 .unwrap()
                 .is_none()
         );

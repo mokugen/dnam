@@ -103,6 +103,11 @@ mod tests {
     #[test]
     fn test_noise_floor_zero_identity_snr_weights_and_fd_excess_deriv() {
         // Zero noise preserves exact noiseless identity.
+        assert_eq!(const_abs_f64(2.5), 2.5);
+        assert_eq!(const_abs_f64(-2.5), 2.5);
+        assert!(
+            (const_exp_f64(0.1 * core::f64::consts::LN_10) - ONE_DB_POWER_FACTOR).abs() < 1e-12
+        );
         assert_eq!(snr_weight(1.0e-9, 0.0), 1.0);
         assert_eq!(snr_weight(1.23, -0.5), 1.0);
         assert_eq!(snr_weight(0.0, 0.0), 1.0);

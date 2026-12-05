@@ -24,10 +24,10 @@ pub use crate::audit::{
     recompute_vault_phase1_audit_and_clamps, recompute_vault_phase1_audit_and_clamps_with_windows,
 };
 use crate::solver::{
-    SolverOptions, StageBBackboneSpec, StageBSolveConfig, StageDAuditOptions, StageDFinalizeInputs,
-    TrainerProgressHandle, TrainerProgressSnapshot, TrainingPhase, TrainingStatus,
-    decode_coreset_lr, finalize_stage_d_and_audit_with_panama_rows,
-    run_stage_a_physics_probe_with_result, solve_stage_b_backbone_with_pass1, solve_stage_c_knobs,
+    SolverOptions, SolverQualityMode, StageBBackboneSpec, StageBSolveConfig, StageDAuditOptions,
+    StageDFinalizeInputs, TrainerProgressHandle, TrainerProgressSnapshot, TrainingPhase,
+    TrainingStatus, decode_coreset_lr, finalize_stage_d_and_audit_with_panama_rows,
+    run_stage_a_physics_probe_with_result, solve_stage_b_backbone_with_pass1,
 };
 
 use super::bundle::{VaultChunkInput, build_dnam_proj_container_from_vault_dbin};
@@ -445,13 +445,20 @@ pub(super) fn rebuild_vault_container_with_progress(
         audit_clamp_count(&state.manifest),
         fallback_esr.unwrap_or([f32::NAN; 4]),
     );
-    let stage_c = solve_stage_c_knobs(
+    let fast_stage_c = matches!(
+        options.quality_mode,
+        SolverQualityMode::ThresholdStop {
+            max_polish_iters, ..
+        } if max_polish_iters <= 1
+    );
+    let stage_c = crate::solver::stage_c_knobs::solve_stage_c_knobs_with_fast_mode(
         &state.manifest,
         &mut dnam_bin,
         &state.stmc_by_id,
         &dry_lr,
         active_frames,
         need_path2 && options.clear_dynamic_w_ctrl,
+        fast_stage_c,
     )?;
     accum_solve_ms += stage_c.elapsed_ms;
 
@@ -463,8 +470,18 @@ pub(super) fn rebuild_vault_container_with_progress(
         audit_clamp_count(&state.manifest),
         fallback_esr.unwrap_or([f32::NAN; 4]),
     );
+    let fast_threshold_stop = matches!(
+        options.quality_mode,
+        SolverQualityMode::ThresholdStop {
+            max_polish_iters, ..
+        } if max_polish_iters <= 1
+    );
     let audit_opts = if stage_b_certified_pass5 {
-        StageDAuditOptions::PATH2_POST_STAGE_B_CERTIFIED
+        if fast_threshold_stop {
+            StageDAuditOptions::PATH2_POST_STAGE_B_FAST_STOP
+        } else {
+            StageDAuditOptions::PATH2_POST_STAGE_B_CERTIFIED
+        }
     } else if need_path2 {
         StageDAuditOptions::PATH2_FULL
     } else {

@@ -397,6 +397,26 @@ pub fn solve_stage_c_knobs(
     active_frames_hint: usize,
     clear_dynamic_w_ctrl: bool,
 ) -> Result<StageCKnobsOutput, DnamError> {
+    solve_stage_c_knobs_with_fast_mode(
+        manifest,
+        dnam_bin,
+        stmc_by_id,
+        dry_lr,
+        active_frames_hint,
+        clear_dynamic_w_ctrl,
+        false,
+    )
+}
+
+pub(crate) fn solve_stage_c_knobs_with_fast_mode(
+    manifest: &DnamProjManifest,
+    dnam_bin: &mut Vec<u8>,
+    stmc_by_id: &BTreeMap<u32, Vec<u8>>,
+    dry_lr: &[[f32; 2]],
+    active_frames_hint: usize,
+    clear_dynamic_w_ctrl: bool,
+    fast_mode: bool,
+) -> Result<StageCKnobsOutput, DnamError> {
     let view = DnamBinView::parse(dnam_bin).map_err(|_| DnamError::BufferTooSmall {
         expected: 128,
         actual: dnam_bin.len(),
@@ -535,6 +555,7 @@ pub fn solve_stage_c_knobs(
                     mono_out,
                     dual_in,
                     dispatch_base16_only: false,
+                    fast_mode,
                     dry_win: dry_slice,
                     wet_win: &pt.wet_lr,
                     phys_controls: pt.phys_controls,
@@ -631,7 +652,10 @@ mod tests {
     use crate::proj::schema::StemProvenance;
     use crate::proj::vault::initialize_backbone_dnam_bin_if_needed;
     use crate::proj::{STMC_FLAG_ENABLED, STMC_FLAG_STAR_CENTER};
-    use crate::solver::stage_b_backbone::solve_stage_b_backbone;
+    use crate::solver::stage_b_backbone::{
+        StageBSolveConfig, solve_stage_b_backbone_with_progress,
+    };
+    use crate::solver::{ComputeBackendPreference, SolverQualityMode, TrainerProgressHandle};
     use dnam_engine::container::build_dnam_container_from_dnam_bin;
     use dnam_engine::{DnamEngine, Tier};
     use dnam_vm::math::DefaultMathBackend;
@@ -688,8 +712,25 @@ mod tests {
             .collect();
 
         let mut dnam_bin = initialize_backbone_dnam_bin_if_needed(None).expect("init dnam-bin");
-        let _sb = solve_stage_b_backbone(&manifest, &mut dnam_bin, &dry, &wet_star, n, 2, false)
-            .expect("stage b should succeed");
+        let _sb = solve_stage_b_backbone_with_progress(
+            &manifest,
+            &mut dnam_bin,
+            &dry,
+            &wet_star,
+            n,
+            StageBSolveConfig {
+                gram_frame_stride: 2,
+                preserve_existing_backbone: false,
+                quality_mode: SolverQualityMode::ThresholdStop {
+                    target_slack_milli_db: 0,
+                    max_polish_iters: 1,
+                },
+                backend_preference: ComputeBackendPreference::Cpu,
+                ..StageBSolveConfig::default()
+            },
+            &TrainerProgressHandle::default(),
+        )
+        .expect("stage b should succeed");
 
         let mut stmc_by_id = BTreeMap::new();
         let cap_n = crate::CORESET_FP32_FRAMES_PER_STEM;

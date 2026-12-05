@@ -42,6 +42,8 @@ pub struct StageDAuditOptions {
     pub calibrate_tier_trims: bool,
     /// `true` to re-run `run_pass5_emit_and_certify` on the `StarCenter` backbone during Stage D.
     pub reemit_pass5_backbone: bool,
+    /// `true` to cap post-Stage-B `eval_tiers_via_vm` evaluation length to `16_384` samples in fast threshold-stop mode.
+    pub fast_eval_cap: bool,
 }
 
 impl StageDAuditOptions {
@@ -50,6 +52,7 @@ impl StageDAuditOptions {
         full_backbone_audit: true,
         calibrate_tier_trims: true,
         reemit_pass5_backbone: true,
+        fast_eval_cap: false,
     };
     /// Path 2 full audit after Stage B already certified Pass-5 `StarCenter` trims and overrides,
     /// avoiding post-Stage-C `tier_gain_trim` or `tier_overrides` mutations.
@@ -57,12 +60,22 @@ impl StageDAuditOptions {
         full_backbone_audit: true,
         calibrate_tier_trims: false,
         reemit_pass5_backbone: false,
+        fast_eval_cap: false,
+    };
+    /// Fast threshold-stop variant of [`Self::PATH2_POST_STAGE_B_CERTIFIED`] bounding `eval_tiers_via_vm`
+    /// to `16_384` samples while preserving full audit, zero-DC, and advisory invariants.
+    pub const PATH2_POST_STAGE_B_FAST_STOP: Self = Self {
+        full_backbone_audit: true,
+        calibrate_tier_trims: false,
+        reemit_pass5_backbone: false,
+        fast_eval_cap: true,
     };
     /// Path 1 incremental head-only audit preserving existing trims and `StarCenter` outputs.
     pub const PATH1_HEAD_ONLY: Self = Self {
         full_backbone_audit: false,
         calibrate_tier_trims: false,
         reemit_pass5_backbone: false,
+        fast_eval_cap: false,
     };
 }
 
@@ -430,7 +443,11 @@ pub fn finalize_stage_d_and_audit_with_panama_rows(
         }
         uatt_summaries = <[UattTierSummary; 4]>::try_from(tier_vec).ok();
     } else {
-        let eval_len = n_eval;
+        let eval_len = if audit_opts.fast_eval_cap {
+            n_eval.min(16_384)
+        } else {
+            n_eval
+        };
         let eval_warmup = canonical_besr_warmup(eval_len).min(eval_len.saturating_sub(1));
         if eval_len > eval_warmup + 8 {
             uatt_summaries = eval_tiers_via_vm(

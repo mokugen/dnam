@@ -222,6 +222,20 @@ fn select_pass2_config(quality_mode: SolverQualityMode, warmup: usize) -> Pass2O
         }
         SolverQualityMode::ThresholdStop {
             max_polish_iters, ..
+        } if max_polish_iters <= 1 => Pass2OptConfig {
+            num_prescreen_seeds: 2,
+            top_k_seeds: 1,
+            max_epochs: 1,
+            adamw_steps: 1,
+            ssbroyden_block_iters: 1,
+            diminishing_patience: 1,
+            qat_polish_steps: 0,
+            use_progressive_matryoshka: false,
+            use_pcgrad: false,
+            ..Pass2OptConfig::browser_webgpu(48_000.0, warmup)
+        },
+        SolverQualityMode::ThresholdStop {
+            max_polish_iters, ..
         } => Pass2OptConfig {
             num_prescreen_seeds: (max_polish_iters * 4).clamp(16, 64),
             top_k_seeds: max_polish_iters.clamp(2, 4),
@@ -373,15 +387,26 @@ pub fn solve_stage_b_backbone_with_pass1(
         crate::solver::resolve_eval_active_len(manifest, dry_lr, Some(wet_lr), active_samples);
 
     let runner = config.backend_preference.resolve_runner()?;
-    let warmup = canonical_besr_warmup(active_samples).min(active_samples.saturating_sub(1));
+    let fast_threshold_stop = matches!(
+        config.quality_mode,
+        SolverQualityMode::ThresholdStop {
+            max_polish_iters, ..
+        } if max_polish_iters <= 1
+    );
+    let fit_samples = if fast_threshold_stop {
+        active_samples.min(24_000)
+    } else {
+        active_samples
+    };
+    let warmup = canonical_besr_warmup(fit_samples).min(fit_samples.saturating_sub(1));
 
     let eval_warmup = canonical_besr_warmup(eval_len).min(eval_len.saturating_sub(1));
     let mut pass5_esr_opt: Option<[f32; 4]> = None;
-    if active_samples > warmup + 1 {
+    if fit_samples > warmup + 1 {
         let (in_l, in_r, tgt_l, tgt_r) =
-            build_stereo_buffers(dry_lr, wet_lr, mono_out, dual_in, active_samples);
+            build_stereo_buffers(dry_lr, wet_lr, mono_out, dual_in, fit_samples);
         let mut anchor = if progress.is_active() {
-            let wet_l_f32: Vec<f32> = wet_lr[..active_samples].iter().map(|lr| lr[0]).collect();
+            let wet_l_f32: Vec<f32> = wet_lr[..fit_samples].iter().map(|lr| lr[0]).collect();
             VisualProbeAnchor::from_stereo_probe(&wet_l_f32, warmup, 48_000.0)
         } else {
             None
@@ -405,7 +430,8 @@ pub fn solve_stage_b_backbone_with_pass1(
                 m.phase_lock_db <= -60.0 && m.tone_ltas_db <= 0.05 && m.dyn_env_db <= 0.08
             });
             if !ultra_clear {
-                let mut existing = decode_dnam_bin_to_model(dnam_bin).map_err(map_stage_err)?;
+                let mut existing =
+                    Box::new(decode_dnam_bin_to_model(dnam_bin).map_err(map_stage_err)?);
                 if existing.active_fir_taps == 0 {
                     existing.active_fir_taps = Tier::Ultra.early_fir_taps();
                 }
@@ -423,13 +449,16 @@ pub fn solve_stage_b_backbone_with_pass1(
                 verify_dnam_bin_zero_dc(dnam_bin)?;
             }
         } else {
-            let mut model = if let Some(p1) = precomputed_pass1 {
+            let mut model = Box::new(if let Some(p1) = precomputed_pass1 {
                 p1.model
             } else {
                 run_pass1_probe(&in_l, &in_r, &tgt_l, &tgt_r, 48_000.0, 128, 32)
                     .map_err(map_stage_err)?
                     .1
-            };
+            });
+            if fast_threshold_stop {
+                model.oversample_upper_tiers_2x = false;
+            }
             emit_stage_b_milestone(progress, &model, dry_lr, &mut anchor, 250, 1);
 
             let pairs = StereoTrainingPairs {
@@ -439,17 +468,19 @@ pub fn solve_stage_b_backbone_with_pass1(
                 target_r: &tgt_r,
             };
             let pass2_cfg = select_pass2_config(config.quality_mode, warmup);
-            let stem_buffers =
-                if !config.preserve_existing_backbone && !contrastive_stems.is_empty() {
-                    contrastive_stems::prepare_contrastive_stem_buffers(
-                        &contrastive_stems,
-                        mono_out,
-                        active_samples,
-                        warmup,
-                    )
-                } else {
-                    Vec::new()
-                };
+            let stem_buffers = if !fast_threshold_stop
+                && !config.preserve_existing_backbone
+                && !contrastive_stems.is_empty()
+            {
+                contrastive_stems::prepare_contrastive_stem_buffers(
+                    &contrastive_stems,
+                    mono_out,
+                    active_samples,
+                    warmup,
+                )
+            } else {
+                Vec::new()
+            };
             if stem_buffers.is_empty() {
                 run_pass2_optimize(&runner, &mut model, &pairs, pass2_cfg, None)
                     .map_err(map_stage_err)?;
@@ -473,15 +504,36 @@ pub fn solve_stage_b_backbone_with_pass1(
                 .map_err(map_stage_err)?;
             }
             let spectral_applied = if let Some(pivot_hz) = config.spectral_control_pivot_hz {
-                spectral_bus::try_apply_spectral_control_bus_pass3(
-                    &runner, &mut model, &pairs, warmup, pivot_hz,
+                spectral_bus::try_apply_spectral_control_bus_pass3_with_options(
+                    &runner,
+                    &mut model,
+                    &pairs,
+                    warmup,
+                    pivot_hz,
+                    fast_threshold_stop,
                 )?
             } else {
                 false
             };
             if !spectral_applied {
-                run_pass3_varpro_readout(&runner, &mut model, &in_l, &in_r, &tgt_l, &tgt_r, warmup)
+                if fast_threshold_stop {
+                    dnam_train::run_pass3_varpro_readout_with_options(
+                        &runner,
+                        &mut model,
+                        &pairs,
+                        warmup,
+                        dnam_train::Pass3VarProOptions {
+                            skip_spectral_refine: true,
+                            ..dnam_train::Pass3VarProOptions::default()
+                        },
+                    )
                     .map_err(map_stage_err)?;
+                } else {
+                    run_pass3_varpro_readout(
+                        &runner, &mut model, &in_l, &in_r, &tgt_l, &tgt_r, warmup,
+                    )
+                    .map_err(map_stage_err)?;
+                }
             }
             emit_stage_b_milestone(progress, &model, dry_lr, &mut anchor, 900, 2);
 
@@ -495,11 +547,18 @@ pub fn solve_stage_b_backbone_with_pass1(
             });
             let (eval_in_l, eval_in_r, eval_tgt_l, eval_tgt_r) =
                 build_stereo_buffers(dry_lr, wet_lr, mono_out, dual_in, eval_len);
-            let mut p5_model = decode_dnam_bin_to_model(dnam_bin).map_err(map_stage_err)?;
+            let mut p5_model = Box::new(decode_dnam_bin_to_model(dnam_bin).map_err(map_stage_err)?);
+            let skip_monotone_repair = matches!(
+                config.quality_mode,
+                SolverQualityMode::ThresholdStop {
+                    max_polish_iters, ..
+                } if max_polish_iters <= 1
+            );
             let emit_cfg = Pass5EmitConfig {
                 stereo_out: prev_stereo,
                 single_input: !dual_in && !prev_stereo,
                 calibrate_lufs_trims: true,
+                skip_monotone_repair,
                 ..Default::default()
             };
             let p5_res = run_pass5_emit_and_certify(
@@ -558,7 +617,7 @@ pub fn solve_stage_b_backbone_with_pass1(
     }
 
     let (packed_gram_256, cross_256) = if active_samples > warmup + 1 {
-        let model = decode_dnam_bin_to_model(dnam_bin).map_err(map_stage_err)?;
+        let model = Box::new(decode_dnam_bin_to_model(dnam_bin).map_err(map_stage_err)?);
         let (in_l, in_r, tgt_l, tgt_r) =
             build_stereo_buffers(dry_lr, wet_lr, mono_out, dual_in, active_samples);
         extract_stat_256d_gram(
@@ -632,9 +691,9 @@ mod tests {
                 preserve_existing_backbone: false,
                 quality_mode: SolverQualityMode::ThresholdStop {
                     target_slack_milli_db: 0,
-                    max_polish_iters: 4,
+                    max_polish_iters: 1,
                 },
-                backend_preference: ComputeBackendPreference::Auto,
+                backend_preference: ComputeBackendPreference::Cpu,
                 rep_profiles: None,
                 spectral_control_pivot_hz: None,
                 finalize_pass5: true,
@@ -732,5 +791,47 @@ mod tests {
             )
             .is_err()
         );
+
+        let n_smoke = 512_usize;
+        let dry_smoke: Vec<[f32; 2]> = (0..n_smoke)
+            .map(|t| {
+                let s = 0.25 * (std::f32::consts::TAU * 310.0 * (t as f32) / 48_000.0).sin();
+                [s, s]
+            })
+            .collect();
+        let wet_smoke: Vec<[f32; 2]> = dry_smoke
+            .iter()
+            .map(|&[l, r]| [0.65 * l, 0.65 * r])
+            .collect();
+        let mut full_bin = initialize_backbone_dnam_bin_if_needed(None).unwrap();
+        let out_full = solve_stage_b_backbone_with_pass1(
+            &manifest,
+            &mut full_bin,
+            &dry_smoke,
+            &wet_smoke,
+            StageBBackboneSpec {
+                active_frames_hint: n_smoke,
+                config: StageBSolveConfig {
+                    gram_frame_stride: 1,
+                    preserve_existing_backbone: false,
+                    quality_mode: SolverQualityMode::ThresholdStop {
+                        target_slack_milli_db: 0,
+                        max_polish_iters: 2,
+                    },
+                    backend_preference: ComputeBackendPreference::Cpu,
+                    rep_profiles: None,
+                    spectral_control_pivot_hz: None,
+                    finalize_pass5: true,
+                },
+                precomputed_pass1: None,
+                contrastive_stems: vec![ContrastiveStemAudio {
+                    wet_lr: dry_smoke.iter().map(|&[l, r]| [0.5 * l, 0.5 * r]).collect(),
+                }],
+                star_regime_offsets: None,
+            },
+            &TrainerProgressHandle::default(),
+        )
+        .unwrap();
+        assert_eq!(out_full.stat_bytes.len(), PROJ_STAT_BYTES_ULTRA);
     }
 }

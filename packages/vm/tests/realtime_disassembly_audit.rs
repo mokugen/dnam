@@ -522,6 +522,7 @@ fn is_forbidden_rt_reloc(target: &str) -> bool {
 
 /// verify[sdk.rust.realtime-disassembly-audit]
 #[test]
+#[ignore = "compiles --release rlibs and runs objdump -dr audit; run via moon run vm:disasm"]
 fn test_vm_release_disassembly_zero_pipeline_stalls_and_nondeterministic_calls() {
     retain_vm_realtime_roots();
     let Some([vm_rlib, kernels_rlib]) = ensure_release_rlibs() else {

@@ -51,4 +51,34 @@ describe("SDK Performance & Real-Time Profiling Budgets", () => {
       });
     }
   });
+
+  it("meets real-time 128-frame full-tier latency budgets", () => {
+    // verify[sdk.ts.perf.profiling-budgets]
+    const napiDriver = loadNodeDriverSync();
+    const wasmDriver = loadNodeWasmDriverSync();
+    const inL = new Float32Array(128).fill(0.125);
+    const inR = new Float32Array(128).fill(-0.125);
+    const outL = new Float32Array(128);
+    const outR = new Float32Array(128);
+
+    for (const driver of [napiDriver, wasmDriver]) {
+      withDriver(driver, () => {
+        using model = Model.reference();
+        using engine = model.createEngine({ tier: "full", sampleRate: 48_000 });
+        for (let i = 0; i < 16; i++) {
+          engine.process([inL, inR], { output: [outL, outR] });
+        }
+        const iters = 200;
+        let avgUs = Number.POSITIVE_INFINITY;
+        for (let attempt = 0; attempt < 3 && avgUs >= 500; attempt++) {
+          const start = performance.now();
+          for (let i = 0; i < iters; i++) {
+            engine.process([inL, inR], { output: [outL, outR] });
+          }
+          avgUs = Math.min(avgUs, ((performance.now() - start) * 1000) / iters);
+        }
+        expect(avgUs).toBeLessThan(500);
+      });
+    }
+  });
 });

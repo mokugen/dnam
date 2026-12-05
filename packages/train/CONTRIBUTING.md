@@ -32,9 +32,11 @@ cargo check -p dnam-train --no-default-features
 cargo check -p dnam-train --no-default-features --target wasm32-unknown-unknown
 cargo clippy -p dnam-train --no-default-features --all-targets -- -D warnings
 moon run train:coverage
+moon run train:qualify
 moon check tests
 ```
 
 - [ ] `moon check train` (`format-check`, `lint`, `typecheck`, `build`, `test`) and `--no-default-features` / `wasm32` builds pass cleanly.
 - [ ] `moon run train:coverage` achieves at least 95% line coverage across `packages/train/src/`.
+- [ ] `moon run train:qualify` passes the opt-in `#[ignore]`d multi-epoch / end-to-end solver qualification tests at pre-commit sign-off.
 - [ ] `moon check tests` passes all boundary, `unsafe`, `zerocopy`, and hygiene guardrails.

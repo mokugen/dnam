@@ -495,7 +495,7 @@ pub(super) fn guard_lite_stage_base(
         }
     }
 
-    if best_mse >= ctx.mse_lite_zero * 0.995 {
+    if !ctx.inp.fast_mode && best_mse >= ctx.mse_lite_zero * 0.995 {
         let inv_l = inv_tier_trim(ctx.inp.base_lite, Tier::Lite);
         let adj_end = ctx.adj_off + ctx.n_adj;
         let lite_tl: Vec<f64> = ctx.wet_l64[ctx.adj_off..adj_end]

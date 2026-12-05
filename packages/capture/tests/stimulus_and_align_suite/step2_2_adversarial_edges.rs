@@ -417,6 +417,7 @@ fn test_hadamard_law4d_early_stop_seals_matched_a5_coreset_and_orthogonal_diagon
                 target_slack_milli_db: 0,
                 max_polish_iters: 1,
             },
+            backend_preference: dnam_capture::solver::ComputeBackendPreference::Cpu,
             ..AdaptiveTrainingOptions::default()
         },
     )
@@ -532,6 +533,7 @@ fn test_zero_name_heuristic_delay_knob_probing_and_signal_probe_classification()
                 target_slack_milli_db: 0,
                 max_polish_iters: 1,
             },
+            backend_preference: dnam_capture::solver::ComputeBackendPreference::Cpu,
             ..AdaptiveTrainingOptions::default()
         },
     )
@@ -635,6 +637,7 @@ fn test_trails_switch_capture_mode1() {
                 target_slack_milli_db: 0,
                 max_polish_iters: 1,
             },
+            backend_preference: dnam_capture::solver::ComputeBackendPreference::Cpu,
             ..AdaptiveTrainingOptions::default()
         },
     )

@@ -532,7 +532,7 @@ pub(super) fn prescreen_top_k_diverse_with_options(
 
     let mut chosen_seeds = Vec::with_capacity(k_keep);
     chosen_seeds.push(ranked[0].0);
-    let pool_cap = (k_keep * 6).clamp(16, n_seeds);
+    let pool_cap = (k_keep * 6).clamp(16.min(n_seeds), n_seeds);
     let best_raw = ranked[0].1.max(1.0e-6);
     while chosen_seeds.len() < k_keep {
         let mut best_pick = None;

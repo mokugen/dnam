@@ -50,7 +50,7 @@ pub(super) fn try_linear_residual_varpro_preserving_w_ro(
     base_view: &SonaModelF64,
     ti: usize,
     sync_top_level: bool,
-) -> Result<Option<(f64, SonaModelF64)>, TrainError> {
+) -> Result<Option<(f64, Box<SonaModelF64>)>, TrainError> {
     let n = ctx.pairs.aligned_len();
     let q_count = TIER_QUADS[ti];
     let has_active_dir = base_view.w_ro[..(q_count * 4)]
@@ -64,7 +64,7 @@ pub(super) fn try_linear_residual_varpro_preserving_w_ro(
     }
 
     let (res_l, res_r): (Vec<f64>, Vec<f64>) = if has_active_dir {
-        let mut nl_view = base_view.clone();
+        let mut nl_view = Box::new(base_view.clone());
         zero_nonlinear_readouts(&mut nl_view);
         for row in &mut nl_view.w_ro {
             row[0..6].fill(0.0);
@@ -95,7 +95,7 @@ pub(super) fn try_linear_residual_varpro_preserving_w_ro(
         )
     };
 
-    let mut lin_view = build_pure_linear_view(base_view);
+    let mut lin_view = Box::new(build_pure_linear_view(base_view));
     if has_active_pre {
         for r in 0..(q_count * 4) {
             lin_view.w_ro[r][0..6].copy_from_slice(&base_view.w_ro[r][0..6]);
@@ -140,9 +140,9 @@ pub(super) fn try_linear_residual_varpro_preserving_w_ro(
         ];
     }
 
-    let mut best: Option<(f64, SonaModelF64)> = None;
+    let mut best: Option<(f64, Box<SonaModelF64>)> = None;
     for alpha in [1.0_f64, 0.5] {
-        let mut cand_model = model.clone();
+        let mut cand_model = Box::new(model.clone());
         apply_readout_solution(
             &mut cand_model,
             base_view,
@@ -151,7 +151,7 @@ pub(super) fn try_linear_residual_varpro_preserving_w_ro(
             sync_top_level,
             alpha,
         );
-        let cand_view = materialize_tier_view(&cand_model, ti);
+        let cand_view = Box::new(materialize_tier_view(&cand_model, ti));
         let cand_buf = eval_model_pass2_audio_with_checkpoints(
             ctx.runner,
             &cand_view,

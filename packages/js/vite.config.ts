@@ -66,11 +66,7 @@ export default defineConfig(({ mode }) => {
           test: {
             name: "node",
             environment: "node",
-            include: [
-              "src/**/*.test.ts",
-              "tests/integration/**/*.test.ts",
-              "tests/profile/**/*.test.ts",
-            ],
+            include: ["src/**/*.test.ts", "tests/integration/**/*.test.ts"],
             exclude: ["src/**/*.browser.test.ts", "tests/**/*.browser.test.ts"],
             benchmark: {
               include: ["src/**/*.bench.ts", "tests/integration/**/*.bench.ts"],
@@ -78,6 +74,18 @@ export default defineConfig(({ mode }) => {
             },
           },
         },
+        ...(mode === "profile" || process.env["DNAM_BUILD_PROFILE"] === "profiling"
+          ? [
+              {
+                extends: true,
+                test: {
+                  name: "profile",
+                  environment: "node",
+                  include: ["tests/profile/**/*.test.ts"],
+                },
+              },
+            ]
+          : []),
         {
           extends: true,
           test: {

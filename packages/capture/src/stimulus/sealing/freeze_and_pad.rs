@@ -473,6 +473,17 @@ mod tests {
         assert!((st_4cm.control_values[1] - 0.9).abs() < 1.0e-6);
     }
 
+    fn fast_preserve_opts() -> SolverOptions {
+        SolverOptions {
+            quality_mode: crate::solver::SolverQualityMode::ThresholdStop {
+                target_slack_milli_db: 0,
+                max_polish_iters: 1,
+            },
+            backend_preference: crate::solver::ComputeBackendPreference::Cpu,
+            ..SolverOptions::preserve_backbone()
+        }
+    }
+
     #[test]
     fn test_recapture_clipped_stem_mono_stereo_and_error() {
         let manifest = DnamProjManifest::default_reference();
@@ -512,7 +523,7 @@ mod tests {
             &empty_proj,
             spec_mono.clone(),
             Some(&inpc),
-            SolverOptions::preserve_backbone(),
+            fast_preserve_opts(),
         )
         .unwrap();
 
@@ -536,7 +547,7 @@ mod tests {
             &probe_unpadded,
             &probe_padded,
             spec_mono,
-            SolverOptions::preserve_backbone(),
+            fast_preserve_opts(),
         )
         .unwrap();
         assert!((cal_mono.pad_gain_linear - 0.316_227_76).abs() < 1.0e-3);
@@ -567,7 +578,7 @@ mod tests {
             &empty_st,
             spec_stereo.clone(),
             Some(&inpc_st),
-            SolverOptions::preserve_backbone(),
+            fast_preserve_opts(),
         )
         .unwrap();
         let (re_st, cal_st) = recapture_clipped_stem_with_options(
@@ -576,7 +587,7 @@ mod tests {
             &probe_unpadded,
             &probe_padded,
             spec_stereo,
-            SolverOptions::preserve_backbone(),
+            fast_preserve_opts(),
         )
         .unwrap();
         assert!((cal_st.pad_gain_linear - 0.316_227_76).abs() < 1.0e-3);
@@ -612,24 +623,15 @@ mod tests {
         .unwrap();
         let empty_25s = build_identity_proj_for_recapture(manifest.clone());
         let star_spec = spec_for_recapture_25s("star_0", true, n_25s, &dry_25s_l, Some(&dry_25s_r));
-        let proj_star = add_capture_with_options(
-            &empty_25s,
-            star_spec,
-            Some(&inpc_25s),
-            SolverOptions::preserve_backbone(),
-        )
-        .unwrap();
+        let proj_star =
+            add_capture_with_options(&empty_25s, star_spec, Some(&inpc_25s), fast_preserve_opts())
+                .unwrap();
         let mut clip_init =
             spec_for_recapture_25s("clip_stem", false, n_25s, &dry_25s_l, Some(&dry_25s_r));
         clip_init.windows[0].u_phys = 0.8;
         clip_init.controls_meta = build_controls_meta_map(&manifest, &[0.8], &BTreeMap::new());
-        let proj_25s = add_capture_with_options(
-            &proj_star,
-            clip_init,
-            None,
-            SolverOptions::preserve_backbone(),
-        )
-        .unwrap();
+        let proj_25s =
+            add_capture_with_options(&proj_star, clip_init, None, fast_preserve_opts()).unwrap();
 
         let bad_flag_spec = spec_for_recapture_25s(
             "clip_stem",
@@ -664,7 +666,7 @@ mod tests {
             &probe_unpadded,
             &probe_padded,
             cap_25s_padded,
-            SolverOptions::preserve_backbone(),
+            fast_preserve_opts(),
         )
         .unwrap();
         assert!((cal_25s.pad_gain_linear - 0.316_227_76).abs() < 1.0e-3);

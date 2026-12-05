@@ -67,6 +67,7 @@ pub(super) fn maybe_refine_with_pre_conv_projection(
     w: usize,
     cur_report: Pass3VarProReport,
     cur_outcome: Pass3InnerOutcome,
+    skip_spectral_refine: bool,
 ) -> Result<Pass3VarProReport, TrainError> {
     let StereoVarProPairs {
         in_l,
@@ -278,7 +279,10 @@ pub(super) fn maybe_refine_with_pre_conv_projection(
             target_r,
         },
         w,
-        super::Pass3VarProOptions::default(),
+        super::Pass3VarProOptions {
+            skip_spectral_refine,
+            ..super::Pass3VarProOptions::default()
+        },
     )?;
 
     if cand_outcome.ultra_mse < cur_outcome.ultra_mse * 0.90

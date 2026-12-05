@@ -355,7 +355,9 @@ fn run_phase2c_ssbroyden(
     let weights = UattLossWeights::homotopy_at(1.0);
     let n = ctx.pairs.aligned_len();
     let block_len = n.min(4_096);
-    let max_blocks = if ctx.fast_mode {
+    let max_blocks = if ctx.config.max_epochs <= 1 {
+        1
+    } else if ctx.fast_mode {
         if n > 8_192 { 2 } else { 1 }
     } else if linear_only {
         ctx.config.max_epochs.div_ceil(4).clamp(1, 4)
@@ -714,6 +716,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "3-seed full-convergence Pass-2/3 qualification test (75s debug); run via moon run train:qualify"]
     fn test_hybrid_multiseed_besr_consistency_and_native_matryoshka_monotonicity() {
         let runner = TrainRunner::cpu();
         let n = 1_024_usize;

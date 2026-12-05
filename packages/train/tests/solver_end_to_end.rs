@@ -8,6 +8,9 @@
 //!   Level-3 analytical ground truth at omitted intermediate control points, audio-driven Pass-4
 //!   Wiener + 32-slot Jacobian extraction, and CPU vs `wgpu` parity.
 
+#[path = "solver_end_to_end/qualify_pass3.rs"]
+mod qualify_pass3;
+
 use dnam_train::control::clamp::{
     ControlKindSpec, ControlSpec, Phase3AuditInput, StageStabilityConstraint,
     audit_phase3_dynamic_and_head_gain, evaluate_readout_spectral_magnitudes,
@@ -224,6 +227,7 @@ fn eval_test3_analytical_targets(
 }
 
 #[test]
+#[ignore = "multi-pass E2E solve_sona_model convergence suite; run via moon run train:qualify"]
 fn test_phase_a_isolated_linear_modal_level1_and_level2_cpu_and_wgpu() {
     let sr = 48_000.0_f64;
     let warmup = 64_usize;
@@ -312,6 +316,7 @@ fn test_phase_a_isolated_linear_modal_level1_and_level2_cpu_and_wgpu() {
 }
 
 #[test]
+#[ignore = "multi-pass E2E solve_sona_model convergence suite; run via moon run train:qualify"]
 fn test_phase_a_isolated_nonlinear_plus_op_t_comb_level1_and_level2() {
     let sr = 48_000.0_f64;
     let warmup = 64_usize;
@@ -375,6 +380,7 @@ fn test_phase_a_isolated_nonlinear_plus_op_t_comb_level1_and_level2() {
 }
 
 #[test]
+#[ignore = "multi-pass E2E solve_sona_model convergence suite; run via moon run train:qualify"]
 fn test_phase_b_coupled_controls_cp1_cext_tsyn_level3_intermediate_and_wgpu_parity() {
     let sr = 48_000.0_f64;
     let warmup = 64_usize;
@@ -643,6 +649,7 @@ fn test_phase_b_coupled_controls_cp1_cext_tsyn_level3_intermediate_and_wgpu_pari
 }
 
 #[test]
+#[ignore = "multi-pass E2E solve_sona_model convergence suite; run via moon run train:qualify"]
 fn test_phase_b_pass4_audio_driven_wiener_control_extraction() {
     let sr = 48_000.0_f64;
     let warmup = 64_usize;

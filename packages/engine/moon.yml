@@ -228,6 +228,36 @@ tasks:
     tags:
       - "coverage"
 
+  disasm:
+    type: "run"
+    command: "cargo"
+    args:
+      - "test"
+      - "--package"
+      - "dnam-engine"
+      - "--test"
+      - "realtime_disassembly_audit"
+      - "--"
+      - "--ignored"
+      - "--nocapture"
+    inputs:
+      - "Cargo.toml"
+      - "src/**/*"
+      - "tests/realtime_disassembly_audit.rs"
+      - "tests/sona_test_support/**/*"
+      - "/Cargo.toml"
+      - "/Cargo.lock"
+      - "/packages/kernels/Cargo.toml"
+      - "/packages/kernels/src/**/*"
+      - "/packages/vm/Cargo.toml"
+      - "/packages/vm/src/**/*"
+    options:
+      cache: false
+      mutex: "cargo"
+      runInCI: false
+    tags:
+      - "qualify"
+
   bench:
     type: "run"
     command: "cargo"

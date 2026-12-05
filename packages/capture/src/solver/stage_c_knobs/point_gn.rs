@@ -65,6 +65,7 @@ pub(super) struct PointSolveInputs<'a> {
     pub mono_out: bool,
     pub dual_in: bool,
     pub dispatch_base16_only: bool,
+    pub fast_mode: bool,
     pub dry_win: &'a [[f32; 2]],
     pub wet_win: &'a [[f32; 2]],
     pub phys_controls: Vec<f32>,
@@ -154,10 +155,10 @@ fn run_pass0_broadband_scale(
         barrier_weight: 0.0,
         l2_reg: 1.0e-7,
         opt: SsBroydenConfig {
-            max_iters: 8,
-            max_line_search: 4,
+            max_iters: if inp.fast_mode { 4 } else { 8 },
+            max_line_search: if inp.fast_mode { 3 } else { 4 },
             rel_tol: 1.0e-6,
-            patience: 2,
+            patience: if inp.fast_mode { 1 } else { 2 },
             ..SsBroydenConfig::default()
         },
         vm_micro_polish_iters: 0,
@@ -227,7 +228,7 @@ fn refine_full_slots_pass1_and_pass2(
         vm_micro_polish_iters: 0,
         ..StageTargetSolveConfig::default()
     };
-    let (screened_slots, fam_warm_st, fam_cand_opt) = if clean_zero_seed {
+    let (screened_slots, fam_warm_st, fam_cand_opt) = if clean_zero_seed && !inp.fast_mode {
         screen_sensitive_slots_and_warm_seed(inp, vms, score_ctx, adj, z_stage, &base_pass1_cfg)
     } else {
         (active_slots, cur.st, None)
@@ -242,7 +243,9 @@ fn refine_full_slots_pass1_and_pass2(
             cur = fam_cand;
         }
     }
-    let (p1_max_iters, p1_max_ls, p1_patience, p1_init_st) = if clean_zero_seed {
+    let (p1_max_iters, p1_max_ls, p1_patience, p1_init_st) = if inp.fast_mode {
+        (4, 3, 1, cur.st)
+    } else if clean_zero_seed {
         (32, 6, 4, fam_warm_st)
     } else {
         (
@@ -301,7 +304,7 @@ fn refine_full_slots_pass1_and_pass2(
             uatt: uatt1,
         };
     }
-    if had_fam_warm && !pass0_uatt_parsimonious(&cur, adj) {
+    if !inp.fast_mode && had_fam_warm && !pass0_uatt_parsimonious(&cur, adj) {
         let cold_st = [0.0_f64; STAGE_TARGET_SLOTS];
         if let Ok(rep_cold) = solve_point_stage_targets_adjoint(
             &StageTargetSolveInput {
@@ -343,7 +346,12 @@ fn refine_full_slots_pass1_and_pass2(
             }
         }
     }
-    if cur.score == score1 && !accept_p1 && !pass0_already_good && cur.mse >= adj.mse_ultra_zero {
+    if !inp.fast_mode
+        && cur.score == score1
+        && !accept_p1
+        && !pass0_already_good
+        && cur.mse >= adj.mse_ultra_zero
+    {
         let mut polish_cfg = pass1_cfg;
         polish_cfg.opt.max_iters = 2;
         polish_cfg.opt.max_line_search = 2;
@@ -400,7 +408,7 @@ fn refine_full_slots_pass1_and_pass2(
     .map_err(map_stage_err)?;
 
     let mut st_final = cur.st;
-    if wr.pass2_triggered && (accept_p1 || !pass0_already_good) {
+    if !inp.fast_mode && wr.pass2_triggered && (accept_p1 || !pass0_already_good) {
         let p2_weights = if adj.broadband_adj {
             UattLossWeights {
                 w_mse: 0.40,
@@ -760,6 +768,7 @@ mod tests {
                 mono_out: false,
                 dual_in: true,
                 dispatch_base16_only: false,
+                fast_mode: false,
                 dry_win: &dry_lr,
                 wet_win: &wet_lr,
                 phys_controls: vec![1.0],
@@ -778,5 +787,58 @@ mod tests {
             eff_22 > 0.25,
             "expected positive slot 22 GRA recovery, got {eff_22}"
         );
+
+        // Silent window short-circuit and warm-seed + base16-only mono path smoke.
+        let silent = [[0.0_f32; 2]; 64];
+        let silent_samp = solve_point_gra_sample(
+            PointSolveInputs {
+                runner: &runner,
+                base_ultra: &base_ultra,
+                base_lite: &base_lite,
+                bounds: &bounds,
+                max_tier: Tier::Pro,
+                mono_out: true,
+                dual_in: false,
+                dispatch_base16_only: true,
+                fast_mode: false,
+                dry_win: &silent,
+                wet_win: &silent,
+                phys_controls: vec![0.5],
+                specs: &specs,
+                bank: &bank,
+            },
+            &GraPointSeed::default(),
+            &mut vms,
+        )
+        .unwrap();
+        assert_eq!(silent_samp.stage_targets_base, [0.0; STAGE_TARGET_SLOTS]);
+
+        let warm_seed = GraPointSeed {
+            z_stage: [0.15; 8],
+            g_edge: [0.05; 6],
+            op_t_q: [0.05; 16],
+        };
+        let warm_samp = solve_point_gra_sample(
+            PointSolveInputs {
+                runner: &runner,
+                base_ultra: &base_ultra,
+                base_lite: &base_lite,
+                bounds: &bounds,
+                max_tier: Tier::Pro,
+                mono_out: true,
+                dual_in: false,
+                dispatch_base16_only: true,
+                fast_mode: false,
+                dry_win: &dry_lr,
+                wet_win: &wet_lr,
+                phys_controls: vec![1.0],
+                specs: &specs,
+                bank: &bank,
+            },
+            &warm_seed,
+            &mut vms,
+        )
+        .unwrap();
+        assert_eq!(warm_samp.stage_targets_base[31], 0.0);
     }
 }
