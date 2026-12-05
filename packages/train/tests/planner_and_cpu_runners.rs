@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Integration suite for the 2-D memory planner (`MemoryBudgetProfile`), embedded WGSL manifest
 //! SHA-256 verification, browser `enable subgroups;` transform, and deterministic [`CpuRunner`]
-//! across all 7 compute kernels (`verify[train.pipeline.webgpu-scans-and-ozaki]`,
+//! across all 6 compute kernels (`verify[train.pipeline.webgpu-scans-and-ozaki]`,
 //! `verify[train.pipeline.isomorphism-parity]`).
 
 use dnam_kernels::{
@@ -12,16 +12,16 @@ use dnam_kernels::{
 use dnam_train::{
     ActiveComputeBackend, AdjointScanInput, BROWSER_WEBGPU_BUDGET_BYTES, CPU_WASM_BUDGET_BYTES,
     CoreScanWorkload, CpuRunner, DESKTOP_CAPSULE_BUDGET_BYTES, ExecutionMode, FusedCoreScanInput,
-    GaborBezoutInput, InnerOptInput, KernelId, MAX_WEBGPU_BINDING_BYTES, MemoryBudgetProfile,
-    OzakiGramInput, PrescreenInput, STREAMED_CKPT_EXTRA_TILES, STREAMING_HOST_DEFAULT_BUDGET_BYTES,
+    InnerOptInput, KernelId, MAX_WEBGPU_BINDING_BYTES, MemoryBudgetProfile, OzakiGramInput,
+    PrescreenInput, STREAMED_CKPT_EXTRA_TILES, STREAMING_HOST_DEFAULT_BUDGET_BYTES,
     STREAMING_HOST_MAX_TENSOR_BYTES, ShaderVariant, TileMixInput, TrainError, TrainRunner,
     abi::{
         AdjointScanUniforms, BLOCK_WAVE_ALL, CORE_INPUT_VEC4_STRIDE, FEATURE_VEC4_STRIDE,
-        FusedScanUniforms, GaborBezoutUniforms, INNER_OPT_MODE_LSSBROYDEN, InnerOptUniforms,
-        MAX_WORKGROUP_SRAM_BYTES, OZAKI_PAIR_TILE_ROWS_DEFAULT, OZAKI_SPLIT64_WORDS_PER_PAIR,
-        OZAKI_WORDS_PER_PAIR, OzakiGramUniforms, PRESCREEN_SEED_PARAM_STRIDE, PrescreenUniforms,
-        QUAD_PARAMS_VEC4_STRIDE, TILE_FRAMES, TILE_MIX_DIR_FORWARD, TILE_WEIGHT_GRAD_FLOATS,
-        TileMixUniforms, quad_param_slots,
+        FusedScanUniforms, INNER_OPT_MODE_LSSBROYDEN, InnerOptUniforms, MAX_WORKGROUP_SRAM_BYTES,
+        OZAKI_PAIR_TILE_ROWS_DEFAULT, OZAKI_SPLIT64_WORDS_PER_PAIR, OZAKI_WORDS_PER_PAIR,
+        OzakiGramUniforms, PRESCREEN_SEED_PARAM_STRIDE, PrescreenUniforms, QUAD_PARAMS_VEC4_STRIDE,
+        TILE_FRAMES, TILE_MIX_DIR_FORWARD, TILE_WEIGHT_GRAD_FLOATS, TileMixUniforms,
+        quad_param_slots,
     },
     embedded_wgsl, pack_core_quad_params, pack_tile_descriptor, plan_core_scan_execution,
     prepare_for_browser_webgpu, uplo_u_packed_len, verify_embedded_shader_digests,
@@ -257,7 +257,7 @@ fn test_cpu_runner_all_six_kernels_end_to_end() {
         .unwrap();
     assert_eq!(mix.block_inputs_or_d_loss_d_inputs.len(), core_inputs.len());
 
-    // Prescreen, Gabor Mode A & B, Ozaki, and InnerOpt
+    // Prescreen, Ozaki, and InnerOpt
     let audio_len = 256_usize;
     let in_a: Vec<[f32; 2]> = (0..audio_len)
         .map(|t| [((t as f32) * 0.09).sin() * 0.5, 0.25])
@@ -290,25 +290,6 @@ fn test_cpu_runner_all_six_kernels_end_to_end() {
         })
         .unwrap();
     assert_eq!(pre.len(), 1);
-
-    let gabor = runner
-        .gabor_bezout_grad(&GaborBezoutInput {
-            uniforms: GaborBezoutUniforms {
-                num_frames: audio_len as u32,
-                fft_size: 64,
-                hop_size: 64,
-                num_stems: 1,
-                w_lf: 1.0,
-                w_mf: 0.7,
-                w_hf: 0.4,
-                eps_noise: 1.0e-5,
-            },
-            pred_audio: &in_a,
-            target_audio: &tg_a,
-            bezout_taps: &vec![[0.5, 1.0, 1.0, 1.0]; 64],
-        })
-        .unwrap();
-    assert_eq!(gabor.band_losses.len(), 4);
 
     let cpu = CpuRunner::scalar();
     let feats: Vec<f32> = (0..3 * 128).map(|i| ((i as f32) * 0.11).sin()).collect();

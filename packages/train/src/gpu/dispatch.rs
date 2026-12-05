@@ -29,18 +29,6 @@ pub(crate) fn read_vec4_vec(bytes: &[u8]) -> Result<Vec<[f32; 4]>, TrainError> {
     Ok(out)
 }
 
-/// Decodes a `zerocopy` `[f32; 2]` vector from mapped GPU bytes.
-pub(crate) fn read_vec2_vec(bytes: &[u8]) -> Result<Vec<[f32; 2]>, TrainError> {
-    if !bytes.len().is_multiple_of(8) {
-        return Err(TrainError::GpuBufferMapFailed(
-            "unaligned [f32; 2] readback",
-        ));
-    }
-    let mut out = vec![[0.0_f32; 2]; bytes.len() / 8];
-    out.as_mut_bytes().copy_from_slice(bytes);
-    Ok(out)
-}
-
 /// Decodes a `zerocopy` `f32` vector from mapped GPU bytes.
 pub(crate) fn read_f32_vec(bytes: &[u8]) -> Result<Vec<f32>, TrainError> {
     if !bytes.len().is_multiple_of(4) {
@@ -218,16 +206,11 @@ mod tests {
     fn test_dispatch_readback_alignment_and_binding_cap_errors() {
         assert_eq!(as_bytes(&[1.0_f32, 2.0_f32]).len(), 8);
         assert_eq!(read_vec4_vec(&[0_u8; 16]).unwrap(), vec![[0.0_f32; 4]]);
-        assert_eq!(read_vec2_vec(&[0_u8; 8]).unwrap(), vec![[0.0_f32; 2]]);
         assert_eq!(read_f32_vec(&[0_u8; 4]).unwrap(), vec![0.0_f32]);
         assert_eq!(read_i32_vec(&[0_u8; 4]).unwrap(), vec![0_i32]);
         assert_eq!(read_u32_vec(&[0_u8; 4]).unwrap(), vec![0_u32]);
         assert!(matches!(
             read_vec4_vec(&[0_u8; 3]),
-            Err(TrainError::GpuBufferMapFailed(_))
-        ));
-        assert!(matches!(
-            read_vec2_vec(&[0_u8; 3]),
             Err(TrainError::GpuBufferMapFailed(_))
         ));
         assert!(matches!(

@@ -8,9 +8,9 @@ use dnam_kernels::{
 
 use crate::error::TrainError;
 use crate::gpu::abi::{
-    AdjointScanUniforms, GaborBezoutUniforms, InnerOptUniforms, OzakiGramUniforms,
-    PRESCREEN_SEED_PARAM_STRIDE, PrescreenUniforms, QUAD_PARAMS_VEC4_STRIDE, TILE_DESC_VEC4_STRIDE,
-    TileMixUniforms, quad_param_slots,
+    AdjointScanUniforms, InnerOptUniforms, OzakiGramUniforms, PRESCREEN_SEED_PARAM_STRIDE,
+    PrescreenUniforms, QUAD_PARAMS_VEC4_STRIDE, TILE_DESC_VEC4_STRIDE, TileMixUniforms,
+    quad_param_slots,
 };
 
 /// Packs a [`CoreQuadV4ParamsStereo4`] into the canonical `28 × [f32; 4]` GPU/CPU uniform-stride
@@ -210,28 +210,6 @@ pub struct AdjointScanOutput {
     pub param_grads: Vec<[f32; 4]>,
     /// `Slot 7` header boundary buffer (`num_stems * wg_x * 16`, `[8..16]` holding entry adjoints).
     pub entry_adj_boundary: Vec<[f32; 4]>,
-}
-
-/// Shared input bundle for `gabor_bezout_grad`.
-#[derive(Clone, Debug)]
-pub struct GaborBezoutInput<'a> {
-    /// Mode A (`fft_size == 0`) or Mode B (`fft_size > 0`) uniform block.
-    pub uniforms: GaborBezoutUniforms,
-    /// Predicted stereo stems (`num_stems * num_frames`).
-    pub pred_audio: &'a [[f32; 2]],
-    /// Target stereo stems (`num_stems * num_frames`).
-    pub target_audio: &'a [[f32; 2]],
-    /// Mode A filter taps `[lf, mf, hf, _]` (`>= hop_size`) or Mode B window/band weights `[win, lf, mf, hf]` (`>= fft_size`).
-    pub bezout_taps: &'a [[f32; 4]],
-}
-
-/// Output buffers produced by `gabor_bezout_grad`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct GaborBezoutOutput {
-    /// Time-domain stereo gradient w.r.t. `pred_audio` (`num_stems * num_frames`).
-    pub d_loss_d_pred: Vec<[f32; 2]>,
-    /// Per-(stem, window) `[loss_lf, loss_mf, loss_hf, total_loss]`.
-    pub band_losses: Vec<[f32; 4]>,
 }
 
 /// Shared input bundle for `ozaki_gram_rhs_i32`.

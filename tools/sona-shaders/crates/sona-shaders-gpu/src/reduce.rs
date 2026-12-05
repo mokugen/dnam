@@ -106,36 +106,6 @@ pub fn rcp_pos_f32(d: f32) -> f32 {
     }
 }
 
-/// Division-free integer floor division `floor(num / den)` via binary search (`den > 0`),
-/// guaranteed overflow-free for any `usize` values fitting within 32-bit storage indices.
-#[inline(always)]
-#[must_use]
-pub fn div_floor_u32_divfree(num: usize, den: usize) -> usize {
-    if den <= 1 {
-        return if den == 0 { 0 } else { num };
-    }
-    if num < den {
-        return 0;
-    }
-    let mut sub = den;
-    let mut bit = 1_usize;
-    while sub <= (num >> 1) {
-        sub <<= 1;
-        bit <<= 1;
-    }
-    let mut rem = num;
-    let mut q = 0_usize;
-    while bit > 0 {
-        if rem >= sub {
-            rem -= sub;
-            q |= bit;
-        }
-        sub >>= 1;
-        bit >>= 1;
-    }
-    q
-}
-
 /// Reduces one `f32` value per invocation across all `256` threads of the workgroup and broadcasts
 /// the workgroup sum to every invocation in uniform control flow.
 #[inline]

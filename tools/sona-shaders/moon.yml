@@ -11,7 +11,7 @@ tags:
 
 project:
   name: "sona-shaders"
-  description: "Offline AOT cargo-gpu SPIR-V-to-WGSL compiler, Naga validator, and ABI for SONA v3.0 compute kernels"
+  description: "Offline AOT cargo-gpu SPIR-V-to-WGSL compiler, Naga validator, and ABI for SONA v4.0 compute kernels"
 
 dependsOn:
   - "kernels"

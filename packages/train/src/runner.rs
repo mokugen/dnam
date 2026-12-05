@@ -6,11 +6,10 @@ pub mod types;
 use core::fmt;
 
 pub use types::{
-    AdjointScanInput, AdjointScanOutput, FusedCoreScanInput, FusedCoreScanOutput, GaborBezoutInput,
-    GaborBezoutOutput, InnerOptInput, InnerOptOutput, OzakiGramInput, OzakiGramOutput,
-    OzakiSplit64Output, PrescreenInput, TileMixInput, TileMixOutput, WaveCoreAdjointInput,
-    WaveCoreAdjointOutput, WaveCoreCascadeInput, WaveCoreCascadeOutput, pack_core_quad_params,
-    pack_tile_descriptor, unpack_core_quad_params,
+    AdjointScanInput, AdjointScanOutput, FusedCoreScanInput, FusedCoreScanOutput, InnerOptInput,
+    InnerOptOutput, OzakiGramInput, OzakiGramOutput, OzakiSplit64Output, PrescreenInput,
+    TileMixInput, TileMixOutput, WaveCoreAdjointInput, WaveCoreAdjointOutput, WaveCoreCascadeInput,
+    WaveCoreCascadeOutput, pack_core_quad_params, pack_tile_descriptor, unpack_core_quad_params,
 };
 
 use crate::cpu::CpuRunner;
@@ -40,7 +39,7 @@ pub enum ActiveComputeBackend {
     },
 }
 
-/// Unified compute runner dispatching all 7 32-bit SONA kernels + wave-batched cascades transparently
+/// Unified compute runner dispatching all 6 32-bit SONA kernels + wave-batched cascades transparently
 /// across `wgpu 30.0.2` hardware adapters and deterministic CPU SIMD (`ref[train.pipeline.webgpu-scans-and-ozaki]`).
 pub enum TrainRunner {
     /// Deterministic host CPU runner.
@@ -172,18 +171,6 @@ impl TrainRunner {
             Self::Cpu(cpu) => cpu.run_wave_core_adjoint(input),
             #[cfg(feature = "gpu-wgpu")]
             Self::Wgpu(gpu) => gpu.run_wave_core_adjoint(input),
-        }
-    }
-
-    /// Evaluates `gabor_bezout_grad` (`Mode A` or `Mode B`) on the active compute backend.
-    pub fn gabor_bezout_grad(
-        &self,
-        input: &GaborBezoutInput<'_>,
-    ) -> Result<GaborBezoutOutput, TrainError> {
-        match self {
-            Self::Cpu(cpu) => cpu.gabor_bezout_grad(input),
-            #[cfg(feature = "gpu-wgpu")]
-            Self::Wgpu(gpu) => gpu.gabor_bezout_grad(input),
         }
     }
 
@@ -442,24 +429,6 @@ mod tests {
             })
             .unwrap();
         assert_eq!(adj.d_loss_d_inputs.len(), 32);
-        let gb = cpu
-            .gabor_bezout_grad(&GaborBezoutInput {
-                uniforms: crate::abi::GaborBezoutUniforms {
-                    num_frames: 16,
-                    fft_size: 16,
-                    hop_size: 16,
-                    num_stems: 1,
-                    w_lf: 1.0,
-                    w_mf: 0.7,
-                    w_hf: 0.4,
-                    eps_noise: 1.0e-5,
-                },
-                pred_audio: &audio,
-                target_audio: &audio,
-                bezout_taps: &[[1.0; 4]; 16],
-            })
-            .unwrap();
-        assert_eq!(gb.band_losses.len(), 1);
         let opt = cpu
             .inner_opt_step(&InnerOptInput {
                 uniforms: crate::abi::InnerOptUniforms {

@@ -8,13 +8,12 @@ use dnam_kernels::{
 };
 use dnam_train::{
     ActiveComputeBackend, AdjointScanInput, CoreScanWorkload, ExecutionMode, FusedCoreScanInput,
-    FusedCoreScanOutput, GaborBezoutInput, InnerOptInput, MemoryBudgetProfile, OzakiGramInput,
-    PrescreenInput, ShaderVariant, TrainRunner, WgpuRunner,
+    FusedCoreScanOutput, InnerOptInput, MemoryBudgetProfile, OzakiGramInput, PrescreenInput,
+    ShaderVariant, TrainRunner, WgpuRunner,
     abi::{
-        AdjointScanUniforms, CORE_INPUT_VEC4_STRIDE, FusedScanUniforms, GaborBezoutUniforms,
-        INNER_OPT_MODE_LSSBROYDEN, InnerOptUniforms, OZAKI_PAIR_TILE_ROWS_DEFAULT,
-        OzakiGramUniforms, PrescreenUniforms, QUAD_PARAMS_VEC4_STRIDE, TILE_DESC_VEC4_STRIDE,
-        quad_param_slots,
+        AdjointScanUniforms, CORE_INPUT_VEC4_STRIDE, FusedScanUniforms, INNER_OPT_MODE_LSSBROYDEN,
+        InnerOptUniforms, OZAKI_PAIR_TILE_ROWS_DEFAULT, OzakiGramUniforms, PrescreenUniforms,
+        QUAD_PARAMS_VEC4_STRIDE, TILE_DESC_VEC4_STRIDE, quad_param_slots,
     },
     pack_core_quad_params, pack_tile_descriptor, plan_core_scan_execution,
 };
@@ -174,24 +173,6 @@ pub(crate) fn verify_auto_detect_and_wgpu_validation_guards(
         .is_ok()
     );
     assert!(
-        auto.gabor_bezout_grad(&GaborBezoutInput {
-            uniforms: GaborBezoutUniforms {
-                num_frames: 16,
-                fft_size: 16,
-                hop_size: 16,
-                num_stems: 1,
-                w_lf: 1.0,
-                w_mf: 0.7,
-                w_hf: 0.4,
-                eps_noise: 1.0e-5,
-            },
-            pred_audio: &[[0.1, 0.2]; 16],
-            target_audio: &[[0.1, 0.2]; 16],
-            bezout_taps: &[[1.0; 4]; 16],
-        })
-        .is_ok()
-    );
-    assert!(
         auto.inner_opt_step(&InnerOptInput {
             uniforms: InnerOptUniforms {
                 num_params: 4,
@@ -240,7 +221,25 @@ pub(crate) fn verify_auto_detect_and_wgpu_validation_guards(
         .is_ok()
     );
 
-    // Exercise WgpuRunner validation error arms across all 5 GPU dispatch methods.
+    // Exercise WgpuRunner validation error arms across GPU dispatch methods.
+    assert!(
+        wr.prescreen_population(&PrescreenInput {
+            uniforms: PrescreenUniforms {
+                num_seeds: 0,
+                num_frames: 16,
+                num_quads: 1,
+                num_stems: 1,
+                sample_rate_hz: 48_000.0,
+                eps_floor: 1.0e-5,
+                _pad0: 0,
+                _pad1: 0,
+            },
+            input_audio: &[],
+            target_audio: &[],
+            seed_params: &[],
+        })
+        .is_err()
+    );
     assert!(
         wr.fused_core_scan_256(&FusedCoreScanInput {
             uniforms: FusedScanUniforms {
@@ -272,42 +271,6 @@ pub(crate) fn verify_auto_detect_and_wgpu_validation_guards(
         wr.adjoint_scan_256(&AdjointScanInput {
             core_inputs: &[],
             ..cpu_adj_in
-        })
-        .is_err()
-    );
-    assert!(
-        wr.gabor_bezout_grad(&GaborBezoutInput {
-            uniforms: GaborBezoutUniforms {
-                num_frames: 0,
-                fft_size: 0,
-                hop_size: 4,
-                num_stems: 1,
-                w_lf: 1.0,
-                w_mf: 1.0,
-                w_hf: 1.0,
-                eps_noise: 1.0e-5,
-            },
-            pred_audio: &[],
-            target_audio: &[],
-            bezout_taps: &[],
-        })
-        .is_err()
-    );
-    assert!(
-        wr.gabor_bezout_grad(&GaborBezoutInput {
-            uniforms: GaborBezoutUniforms {
-                num_frames: 64,
-                fft_size: 64,
-                hop_size: 32,
-                num_stems: 1,
-                w_lf: 1.0,
-                w_mf: 1.0,
-                w_hf: 1.0,
-                eps_noise: 1.0e-5,
-            },
-            pred_audio: &[[0.0; 2]; 64],
-            target_audio: &[[0.0; 2]; 64],
-            bezout_taps: &[[1.0; 4]; 64],
         })
         .is_err()
     );

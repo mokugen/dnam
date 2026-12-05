@@ -24,14 +24,13 @@ mod gpu_parity {
     };
     use dnam_train::{
         AdjointScanInput, CoreScanWorkload, CpuRunner, ExecutionMode, FusedCoreScanInput,
-        GaborBezoutInput, InnerOptInput, MemoryBudgetProfile, OzakiGramInput, PrescreenInput,
-        WgpuRunner,
+        InnerOptInput, MemoryBudgetProfile, OzakiGramInput, PrescreenInput, WgpuRunner,
         abi::{
             AdjointScanUniforms, CORE_INPUT_VEC4_STRIDE, FEATURE_VEC4_STRIDE, FusedScanUniforms,
-            GaborBezoutUniforms, INNER_OPT_MODE_LSSBROYDEN, InnerOptUniforms,
-            OZAKI_PAIR_TILE_ROWS_DEFAULT, OZAKI_SPLIT64_WORDS_PER_PAIR, OZAKI_WORDS_PER_PAIR,
-            OzakiGramUniforms, PRESCREEN_SEED_PARAM_STRIDE, PrescreenUniforms,
-            QUAD_PARAMS_VEC4_STRIDE, TILE_CKPT_VEC4_STRIDE, TILE_FRAMES, quad_param_slots,
+            INNER_OPT_MODE_LSSBROYDEN, InnerOptUniforms, OZAKI_PAIR_TILE_ROWS_DEFAULT,
+            OZAKI_SPLIT64_WORDS_PER_PAIR, OZAKI_WORDS_PER_PAIR, OzakiGramUniforms,
+            PRESCREEN_SEED_PARAM_STRIDE, PrescreenUniforms, QUAD_PARAMS_VEC4_STRIDE,
+            TILE_CKPT_VEC4_STRIDE, TILE_FRAMES, quad_param_slots,
         },
         plan_core_scan_execution, uplo_u_index, uplo_u_packed_len,
     };
@@ -43,7 +42,7 @@ mod gpu_parity {
     };
 
     #[test]
-    fn test_wgpu_startup_probe_ozaki_prescreen_gabor_and_opt_parity() {
+    fn test_wgpu_startup_probe_ozaki_prescreen_and_opt_parity() {
         // verify[train.pipeline.webgpu-scans-and-ozaki]
         // verify[train.pipeline.isomorphism-parity]
         let runners = acquire_variants();
@@ -194,63 +193,7 @@ mod gpu_parity {
                 );
             }
 
-            // 3. gabor_bezout_grad Mode A & Mode B parity
-            let g_in_a = GaborBezoutInput {
-                uniforms: GaborBezoutUniforms {
-                    num_frames: 270,
-                    fft_size: 0,
-                    hop_size: 4,
-                    num_stems: 1,
-                    w_lf: 1.1,
-                    w_mf: 0.75,
-                    w_hf: 0.45,
-                    eps_noise: 1.0e-5,
-                },
-                pred_audio: &in_a[..270],
-                target_audio: &tg_a[..270],
-                bezout_taps: &[
-                    [0.25, -0.35, 0.45, 1.0],
-                    [0.35, 0.20, -0.35, 1.0],
-                    [0.25, 0.30, 0.15, 1.0],
-                    [0.15, -0.15, -0.25, 1.0],
-                ],
-            };
-            let gba_c = cpu.gabor_bezout_grad(&g_in_a).unwrap();
-            let gba_g = gpu.gabor_bezout_grad(&g_in_a).unwrap();
-            for (c, g) in gba_c.band_losses.iter().zip(&gba_g.band_losses) {
-                assert!((c[3] - g[3]).abs() <= 1.0e-4 * c[3].abs().max(1.0));
-            }
-            for (c, g) in gba_c.d_loss_d_pred.iter().zip(&gba_g.d_loss_d_pred) {
-                assert!((c[0] - g[0]).abs() <= 1.0e-4);
-                assert!((c[1] - g[1]).abs() <= 1.0e-4);
-            }
-
-            let g_in = GaborBezoutInput {
-                uniforms: GaborBezoutUniforms {
-                    num_frames: 128,
-                    fft_size: 64,
-                    hop_size: 64,
-                    num_stems: 1,
-                    w_lf: 1.0,
-                    w_mf: 0.7,
-                    w_hf: 0.4,
-                    eps_noise: 1.0e-5,
-                },
-                pred_audio: &in_a[..128],
-                target_audio: &tg_a[..128],
-                bezout_taps: &vec![[0.5, 1.0, 1.0, 1.0]; 64],
-            };
-            let gb_c = cpu.gabor_bezout_grad(&g_in).unwrap();
-            let gb_g = gpu.gabor_bezout_grad(&g_in).unwrap();
-            for (c, g) in gb_c.band_losses.iter().zip(&gb_g.band_losses) {
-                assert!((c[3] - g[3]).abs() <= 1.0e-4 * c[3].abs().max(1.0));
-            }
-            for (c, g) in gb_c.d_loss_d_pred.iter().zip(&gb_g.d_loss_d_pred) {
-                assert!((c[0] - g[0]).abs() <= 1.0e-4);
-                assert!((c[1] - g[1]).abs() <= 1.0e-4);
-            }
-
-            // 4. inner_opt_step parity
+            // 3. inner_opt_step parity
             let mut th_c = vec![1.5_f32; 32];
             let mut th_g = th_c.clone();
             let grad = vec![0.4_f32; 32];

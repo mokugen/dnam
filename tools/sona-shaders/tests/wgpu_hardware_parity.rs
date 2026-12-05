@@ -1,17 +1,17 @@
 #![forbid(unsafe_code)]
 
 //! End-to-end real `wgpu` Metal/hardware execution parity and finite-difference verification across
-//! both `portable` and `subgroups` variants of all seven SONA v3.0 compute kernels
+//! both `portable` and `subgroups` variants of all six SONA v4.0 compute kernels
 //! (`ref[train.pipeline.webgpu-scans-and-ozaki]`, `ref[train.pipeline.isomorphism-parity]`).
 
 #[path = "wgpu_hardware_parity/block0_phs.rs"]
 mod block0_phs;
 #[path = "wgpu_hardware_parity/core_and_adjoint.rs"]
 mod core_and_adjoint;
-#[path = "wgpu_hardware_parity/gabor_and_opt.rs"]
-mod gabor_and_opt;
 #[path = "wgpu_hardware_parity/harness.rs"]
 mod harness;
+#[path = "wgpu_hardware_parity/inner_opt.rs"]
+mod inner_opt;
 #[path = "wgpu_hardware_parity/inner_opt_diag.rs"]
 mod inner_opt_diag;
 #[path = "wgpu_hardware_parity/ozaki_and_prescreen.rs"]
@@ -83,25 +83,13 @@ fn test_wgpu_prescreen_population_hardware_parity() {
     }
 }
 
-/// verify[train.pipeline.webgpu-scans-and-ozaki]
-#[test]
-fn test_wgpu_gabor_bezout_grad_modes_a_and_b_finite_difference() {
-    let Some(ctx) = init_gpu_context() else {
-        return;
-    };
-    for variant in ctx.variants() {
-        gabor_and_opt::verify_gabor_bezout_parity(&ctx, variant);
-    }
-}
-
-/// verify[train.pipeline.webgpu-scans-and-ozaki]
 #[test]
 fn test_wgpu_inner_opt_step_lbfgs_and_bounds() {
     let Some(ctx) = init_gpu_context() else {
         return;
     };
     for variant in ctx.variants() {
-        gabor_and_opt::verify_inner_opt_step_lbfgs_and_bounds(&ctx, variant);
+        inner_opt::verify_inner_opt_step_lbfgs_and_bounds(&ctx, variant);
     }
 }
 

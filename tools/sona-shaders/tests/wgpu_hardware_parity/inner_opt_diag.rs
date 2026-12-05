@@ -3,10 +3,10 @@
 //! Multi-family diagonal `H_0` preconditioning parity tests (`1e-8 .. 1e2`) for
 //! `inner_opt_step` (`INNER_OPT_MODE_DIAG_PRECOND`, `@binding(6)`).
 
-use super::gabor_and_opt::cpu_lssbroyden_step_f64;
 use super::harness::{
     GpuContext, ShaderVariant, as_byte_slice, dispatch_kernel, read_f32_vec, read_vec4_vec,
 };
+use super::inner_opt::cpu_lssbroyden_step_f64;
 use sona_shaders::abi::{
     COORD_TRANSFORM_FREE, INNER_OPT_MODE_DIAG_PRECOND, INNER_OPT_MODE_LSSBROYDEN,
     INNER_OPT_MODE_RESET_STATE, InnerOptUniforms,

@@ -195,10 +195,10 @@ mod tests {
             ),
             (
                 TrainError::KernelMismatch {
-                    context: "gabor",
-                    detail: "hop_size < fft_size",
+                    context: "tile_mix",
+                    detail: "unknown dir_mode",
                 },
-                "hop_size < fft_size",
+                "unknown dir_mode",
             ),
             (
                 TrainError::ShaderManifestMismatch {

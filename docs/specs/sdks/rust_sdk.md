@@ -138,7 +138,7 @@ All shared 32-bit SONA v4.0 operator math lives in `dnam-kernels` under `package
 
 Under the Shared no_std Kernels and Checked-In AOT WGSL pipeline, `tools/sona-shaders/` compiles `dnam-kernels` offline via `cargo-gpu` targeting `spirv-unknown-naga-wgsl` (<= 15.0 KiB SRAM cap) and checks in validated `.wgsl` artifacts for `dnam-train`.
 
-The AOT WGSL shader suite defines seven compute kernels: `prescreen_population`, `fused_core_scan_256` (8-thread ParaLRU and constant-M register-squaring stereo scan), `adjoint_scan_256` (binary-tree pass0 reducing barriers 596 to ~220, Gauss–Legendre AlgADAA1 pullback, and SE-Bus pullback), `tile_mix_fwd_adj` (up to 37 tiles), `gabor_bezout_grad`, `ozaki_gram_rhs_i32`, and `inner_opt_step` (diagonal L-SSBroyden).
+The AOT WGSL shader suite defines six compute kernels: `prescreen_population`, `fused_core_scan_256` (8-thread ParaLRU and constant-M register-squaring stereo scan), `adjoint_scan_256` (binary-tree pass0 reducing barriers 596 to ~220, Gauss–Legendre AlgADAA1 pullback, and SE-Bus pullback), `tile_mix_fwd_adj` (up to 37 tiles), `ozaki_gram_rhs_i32`, and `inner_opt_step` (diagonal L-SSBroyden).
 
 Workgroup SRAM (`var<workgroup>`) is strictly capped at 15,360 B (15.0 KiB) inside 16,384 B adapters (`>= 1,024 B` driver scratch), with `QUAD_PARAMS_VEC4_STRIDE <= 28` and `BLOCK_QUAD_SLOTS` `{0,4,8}` / `{1,5,9}` / `{2,6}` / `{3,7}`.
 

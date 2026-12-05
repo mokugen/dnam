@@ -41,7 +41,7 @@ pub struct GpuContext {
     pub queue: wgpu::Queue,
     pub supports_subgroups: bool,
     paths: ShaderPaths,
-    pipelines: Mutex<[Option<wgpu::ComputePipeline>; 14]>,
+    pipelines: Mutex<[Option<wgpu::ComputePipeline>; 12]>,
 }
 
 fn pipeline_slot(id: KernelId, variant: ShaderVariant) -> usize {
@@ -50,9 +50,8 @@ fn pipeline_slot(id: KernelId, variant: ShaderVariant) -> usize {
         KernelId::FusedCoreScan256 => 1,
         KernelId::AdjointScan256 => 2,
         KernelId::TileMixFwdAdj => 3,
-        KernelId::GaborBezoutGrad => 4,
-        KernelId::OzakiGramRhsI32 => 5,
-        KernelId::InnerOptStep => 6,
+        KernelId::OzakiGramRhsI32 => 4,
+        KernelId::InnerOptStep => 5,
     };
     k * 2 + usize::from(variant.uses_subgroups())
 }
@@ -288,16 +287,6 @@ pub fn read_u32_vec(bytes: &[u8]) -> Vec<u32> {
         .0
         .iter()
         .map(|c| u32::read_from_bytes(c).unwrap())
-        .collect()
-}
-
-#[must_use]
-pub fn read_vec2_vec(bytes: &[u8]) -> Vec<[f32; 2]> {
-    bytes
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|c| <[f32; 2]>::read_from_bytes(c).unwrap())
         .collect()
 }
 

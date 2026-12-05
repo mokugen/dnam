@@ -1,23 +1,23 @@
-//! Deterministic CPU fallback compute runner (`CpuRunner`) executing all 7 32-bit compute
+//! Deterministic CPU fallback compute runner (`CpuRunner`) executing all 6 32-bit compute
 //! kernels plus wave-batched core cascade/adjoint (`ref[train.pipeline.webgpu-scans-and-ozaki]`,
 //! `ref[train.pipeline.isomorphism-parity]`).
 
 pub mod core_and_adjoint;
-pub mod gabor_and_prescreen;
 pub mod ozaki_and_opt;
+pub mod prescreen;
 pub mod tile_mix;
 
 use crate::error::TrainError;
 use crate::math::{BackendKind, detect_best_backend};
 use crate::planner::CoreScanPlan;
 use crate::runner::types::{
-    AdjointScanInput, AdjointScanOutput, FusedCoreScanInput, FusedCoreScanOutput, GaborBezoutInput,
-    GaborBezoutOutput, InnerOptInput, InnerOptOutput, OzakiGramInput, OzakiGramOutput,
-    OzakiSplit64Output, PrescreenInput, TileMixInput, TileMixOutput, WaveCoreAdjointInput,
-    WaveCoreAdjointOutput, WaveCoreCascadeInput, WaveCoreCascadeOutput,
+    AdjointScanInput, AdjointScanOutput, FusedCoreScanInput, FusedCoreScanOutput, InnerOptInput,
+    InnerOptOutput, OzakiGramInput, OzakiGramOutput, OzakiSplit64Output, PrescreenInput,
+    TileMixInput, TileMixOutput, WaveCoreAdjointInput, WaveCoreAdjointOutput, WaveCoreCascadeInput,
+    WaveCoreCascadeOutput,
 };
 
-/// Deterministic host CPU implementation of all 7 GPU/CPU training kernels.
+/// Deterministic host CPU implementation of all 6 GPU/CPU training kernels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CpuRunner {
     backend_kind: BackendKind,
@@ -58,7 +58,7 @@ impl CpuRunner {
 
     /// Evaluates `prescreen_population` deterministically on CPU.
     pub fn prescreen_population(&self, input: &PrescreenInput<'_>) -> Result<Vec<f32>, TrainError> {
-        gabor_and_prescreen::run_prescreen_population_cpu(input)
+        prescreen::run_prescreen_population_cpu(input)
     }
 
     /// Evaluates `fused_core_scan_256` deterministically on CPU.
@@ -105,14 +105,6 @@ impl CpuRunner {
         input: &WaveCoreAdjointInput<'_>,
     ) -> Result<WaveCoreAdjointOutput, TrainError> {
         tile_mix::run_wave_core_adjoint_cpu(input)
-    }
-
-    /// Evaluates `gabor_bezout_grad` (`Mode A` or `Mode B`) deterministically on CPU.
-    pub fn gabor_bezout_grad(
-        &self,
-        input: &GaborBezoutInput<'_>,
-    ) -> Result<GaborBezoutOutput, TrainError> {
-        gabor_and_prescreen::run_gabor_bezout_grad_cpu(input)
     }
 
     /// Evaluates integer-exact `ozaki_gram_rhs_i32` deterministically on CPU.

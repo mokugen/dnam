@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Canonical 7-kernel registry, expected binding ABI specs, browser WebGPU preparation, and
+//! Canonical 6-kernel registry, expected binding ABI specs, browser WebGPU preparation, and
 //! JSON manifest types (`ref[train.pipeline.webgpu-scans-and-ozaki]`).
 
 use crate::abi::{UNIFORM_STRUCT_BYTES, WORKGROUP_SIZE};
@@ -12,7 +12,7 @@ pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 /// Target triple passed to `spirv-builder`.
 pub const SHADER_TARGET_TRIPLE: &str = "spirv-unknown-naga-wgsl";
 
-/// Canonical identifiers of all seven 32-bit SONA v4.0 WebGPU compute kernels.
+/// Canonical identifiers of all six 32-bit SONA v4.0 WebGPU compute kernels.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KernelId {
@@ -20,7 +20,6 @@ pub enum KernelId {
     FusedCoreScan256,
     AdjointScan256,
     TileMixFwdAdj,
-    GaborBezoutGrad,
     OzakiGramRhsI32,
     InnerOptStep,
 }
@@ -34,7 +33,6 @@ impl KernelId {
             Self::FusedCoreScan256 => "fused_core_scan_256",
             Self::AdjointScan256 => "adjoint_scan_256",
             Self::TileMixFwdAdj => "tile_mix_fwd_adj",
-            Self::GaborBezoutGrad => "gabor_bezout_grad",
             Self::OzakiGramRhsI32 => "ozaki_gram_rhs_i32",
             Self::InnerOptStep => "inner_opt_step",
         }
@@ -48,9 +46,8 @@ impl KernelId {
             Self::FusedCoreScan256 => &EXPECTED_KERNELS[1],
             Self::AdjointScan256 => &EXPECTED_KERNELS[2],
             Self::TileMixFwdAdj => &EXPECTED_KERNELS[3],
-            Self::GaborBezoutGrad => &EXPECTED_KERNELS[4],
-            Self::OzakiGramRhsI32 => &EXPECTED_KERNELS[5],
-            Self::InnerOptStep => &EXPECTED_KERNELS[6],
+            Self::OzakiGramRhsI32 => &EXPECTED_KERNELS[4],
+            Self::InnerOptStep => &EXPECTED_KERNELS[5],
         }
     }
 }
@@ -219,39 +216,6 @@ const TILE_MIX_BINDINGS: &[BindingSpec] = &[
     },
 ];
 
-const GABOR_BEZOUT_BINDINGS: &[BindingSpec] = &[
-    BindingSpec {
-        binding: 0,
-        name: "uniforms",
-        access: BindingAccess::Uniform,
-    },
-    BindingSpec {
-        binding: 1,
-        name: "pred_audio",
-        access: BindingAccess::StorageRead,
-    },
-    BindingSpec {
-        binding: 2,
-        name: "target_audio",
-        access: BindingAccess::StorageRead,
-    },
-    BindingSpec {
-        binding: 3,
-        name: "bezout_taps",
-        access: BindingAccess::StorageRead,
-    },
-    BindingSpec {
-        binding: 4,
-        name: "d_loss_d_pred",
-        access: BindingAccess::StorageReadWrite,
-    },
-    BindingSpec {
-        binding: 5,
-        name: "band_losses",
-        access: BindingAccess::StorageReadWrite,
-    },
-];
-
 const OZAKI_GRAM_BINDINGS: &[BindingSpec] = &[
     BindingSpec {
         binding: 0,
@@ -318,8 +282,8 @@ const INNER_OPT_BINDINGS: &[BindingSpec] = &[
     },
 ];
 
-/// Canonical specification table for all seven SONA v4.0 WebGPU compute kernels.
-pub const EXPECTED_KERNELS: [ExpectedKernelSpec; 7] = [
+/// Canonical specification table for all six SONA v4.0 WebGPU compute kernels.
+pub const EXPECTED_KERNELS: [ExpectedKernelSpec; 6] = [
     ExpectedKernelSpec {
         id: KernelId::PrescreenPopulation,
         entry_point: KernelId::PrescreenPopulation.entry_point(),
@@ -349,13 +313,6 @@ pub const EXPECTED_KERNELS: [ExpectedKernelSpec; 7] = [
         bindings: TILE_MIX_BINDINGS,
     },
     ExpectedKernelSpec {
-        id: KernelId::GaborBezoutGrad,
-        entry_point: KernelId::GaborBezoutGrad.entry_point(),
-        workgroup_size: [WORKGROUP_SIZE, 1, 1],
-        uniform_bytes: UNIFORM_STRUCT_BYTES as u32,
-        bindings: GABOR_BEZOUT_BINDINGS,
-    },
-    ExpectedKernelSpec {
         id: KernelId::OzakiGramRhsI32,
         entry_point: KernelId::OzakiGramRhsI32.entry_point(),
         workgroup_size: [WORKGROUP_SIZE, 1, 1],
@@ -371,7 +328,7 @@ pub const EXPECTED_KERNELS: [ExpectedKernelSpec; 7] = [
     },
 ];
 
-const _: () = assert!(EXPECTED_KERNELS.len() == 7);
+const _: () = assert!(EXPECTED_KERNELS.len() == 6);
 
 /// Binding record persisted into `wgsl/manifest.json`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

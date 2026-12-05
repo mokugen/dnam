@@ -7,16 +7,15 @@ use proptest::prelude::*;
 use sha2::{Digest, Sha256};
 use sona_shaders::abi::{
     ADJOINT_CORE_SRAM_BYTES, AdjointScanUniforms, BLOCK_QUAD_SLOTS, EXIT_ADJ_BOUNDARY_VEC4_STRIDE,
-    FEATURE_VEC4_STRIDE, FUSED_CORE_SRAM_BYTES, FusedScanUniforms, GABOR_BEZOUT_SRAM_BYTES,
-    GaborBezoutUniforms, INNER_OPT_SRAM_BYTES, INVALID_QUAD_SLOT, InnerOptUniforms,
-    LBFGS_MAX_HISTORY_M, LSSBROYDEN_MAX_HISTORY_M, MAX_OUTGOING_PER_QUAD, MAX_SONA_TILES,
-    MAX_WEBGPU_STORAGE_BUFFERS_PER_STAGE, MAX_WORKGROUP_SRAM_BYTES, OZAKI_GRAM_SRAM_BYTES,
-    OZAKI_SPLIT64_WORDS_PER_PAIR, OZAKI_WORDS_PER_PAIR, OzakiGramUniforms,
-    PRESCREEN_SEED_PARAM_STRIDE, PRESCREEN_SRAM_BYTES, PrescreenUniforms, QUAD_PARAMS_VEC4_STRIDE,
-    SONA_INTERBLOCK_TILES, SONA_TILE_COUNTS, TILE_ADJ_BOUNDARY_VEC4_STRIDE,
-    TILE_ADJ_LANE_VEC4_STRIDE, TILE_CKPT_VEC4_STRIDE, TILE_DESC_VEC4_STRIDE, TILE_FRAMES,
-    TILE_MIX_SRAM_BYTES, TILE_WEIGHT_GRAD_FLOATS, TileMixUniforms, UNIFORM_STRUCT_BYTES,
-    WORKGROUP_SIZE,
+    FEATURE_VEC4_STRIDE, FUSED_CORE_SRAM_BYTES, FusedScanUniforms, INNER_OPT_SRAM_BYTES,
+    INVALID_QUAD_SLOT, InnerOptUniforms, LBFGS_MAX_HISTORY_M, LSSBROYDEN_MAX_HISTORY_M,
+    MAX_OUTGOING_PER_QUAD, MAX_SONA_TILES, MAX_WEBGPU_STORAGE_BUFFERS_PER_STAGE,
+    MAX_WORKGROUP_SRAM_BYTES, OZAKI_GRAM_SRAM_BYTES, OZAKI_SPLIT64_WORDS_PER_PAIR,
+    OZAKI_WORDS_PER_PAIR, OzakiGramUniforms, PRESCREEN_SEED_PARAM_STRIDE, PRESCREEN_SRAM_BYTES,
+    PrescreenUniforms, QUAD_PARAMS_VEC4_STRIDE, SONA_INTERBLOCK_TILES, SONA_TILE_COUNTS,
+    TILE_ADJ_BOUNDARY_VEC4_STRIDE, TILE_ADJ_LANE_VEC4_STRIDE, TILE_CKPT_VEC4_STRIDE,
+    TILE_DESC_VEC4_STRIDE, TILE_FRAMES, TILE_MIX_SRAM_BYTES, TILE_WEIGHT_GRAD_FLOATS,
+    TileMixUniforms, UNIFORM_STRUCT_BYTES, WORKGROUP_SIZE,
 };
 use sona_shaders::compiler::ShaderPaths;
 use sona_shaders::manifest::{
@@ -43,7 +42,6 @@ fn expected_sram_bytes(id: KernelId) -> u32 {
         KernelId::FusedCoreScan256 => FUSED_CORE_SRAM_BYTES as u32,
         KernelId::AdjointScan256 => ADJOINT_CORE_SRAM_BYTES as u32,
         KernelId::TileMixFwdAdj => TILE_MIX_SRAM_BYTES,
-        KernelId::GaborBezoutGrad => GABOR_BEZOUT_SRAM_BYTES,
         KernelId::OzakiGramRhsI32 => OZAKI_GRAM_SRAM_BYTES,
         KernelId::InnerOptStep => INNER_OPT_SRAM_BYTES,
     }
@@ -287,16 +285,6 @@ proptest! {
             block_wave: h,
             num_quads: e.to_bits(),
             _pad1: f.to_bits(),
-        })?;
-        check_uniform_zerocopy_roundtrip(&GaborBezoutUniforms {
-            num_frames: a,
-            fft_size: b,
-            hop_size: c,
-            num_stems: d,
-            w_lf: e,
-            w_mf: f,
-            w_hf: f32::from_bits(g),
-            eps_noise: f32::from_bits(h),
         })?;
         check_uniform_zerocopy_roundtrip(&OzakiGramUniforms {
             num_frames: a,

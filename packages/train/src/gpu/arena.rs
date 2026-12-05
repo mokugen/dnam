@@ -1,6 +1,6 @@
 //! Grow-only persistent `wgpu::Buffer` arena (`GpuTrainArena`) enforcing `<= 128 MiB` storage
 //! binding caps and profile total-memory ceilings across wave-batched core cascade/adjoint,
-//! 2-pass split-64 Ozaki normal equations, and all 7 SONA kernels
+//! 2-pass split-64 Ozaki normal equations, and all 6 SONA kernels
 //! (`ref[train.pipeline.webgpu-scans-and-ozaki]`).
 
 mod kernels;
@@ -22,10 +22,10 @@ use super::dispatch::{create_uniform_buffer, submit_and_readback_with_sentinel};
 use crate::error::TrainError;
 use crate::planner::MemoryBudgetProfile;
 use crate::runner::types::{
-    AdjointScanInput, AdjointScanOutput, FusedCoreScanInput, FusedCoreScanOutput, GaborBezoutInput,
-    GaborBezoutOutput, InnerOptInput, InnerOptOutput, OzakiGramInput, OzakiGramOutput,
-    OzakiSplit64Output, PrescreenInput, TileMixInput, TileMixOutput, WaveCoreAdjointInput,
-    WaveCoreAdjointOutput, WaveCoreCascadeInput, WaveCoreCascadeOutput,
+    AdjointScanInput, AdjointScanOutput, FusedCoreScanInput, FusedCoreScanOutput, InnerOptInput,
+    InnerOptOutput, OzakiGramInput, OzakiGramOutput, OzakiSplit64Output, PrescreenInput,
+    TileMixInput, TileMixOutput, WaveCoreAdjointInput, WaveCoreAdjointOutput, WaveCoreCascadeInput,
+    WaveCoreCascadeOutput,
 };
 
 const fn align_slot_bytes(need_bytes: u64) -> u64 {
@@ -158,11 +158,6 @@ pub(super) struct ArenaState {
     pub opt_state: ArenaSlot,
     pub opt_dir: ArenaSlot,
     pub opt_diag_precond: ArenaSlot,
-    pub gabor_pred: ArenaSlot,
-    pub gabor_target: ArenaSlot,
-    pub gabor_taps: ArenaSlot,
-    pub gabor_d_pred: ArenaSlot,
-    pub gabor_losses: ArenaSlot,
     pub prescreen_in: ArenaSlot,
     pub prescreen_tgt: ArenaSlot,
     pub prescreen_seeds: ArenaSlot,
@@ -205,11 +200,6 @@ impl ArenaState {
             opt_state: ArenaSlot::new("arena_opt_state"),
             opt_dir: ArenaSlot::new("arena_opt_dir"),
             opt_diag_precond: ArenaSlot::new("arena_opt_diag_precond"),
-            gabor_pred: ArenaSlot::new("arena_gabor_pred"),
-            gabor_target: ArenaSlot::new("arena_gabor_target"),
-            gabor_taps: ArenaSlot::new("arena_gabor_taps"),
-            gabor_d_pred: ArenaSlot::new("arena_gabor_d_pred"),
-            gabor_losses: ArenaSlot::new("arena_gabor_losses"),
             prescreen_in: ArenaSlot::new("arena_prescreen_in"),
             prescreen_tgt: ArenaSlot::new("arena_prescreen_tgt"),
             prescreen_seeds: ArenaSlot::new("arena_prescreen_seeds"),
@@ -452,14 +442,6 @@ impl GpuTrainArena {
     /// Executes direct `tile_mix_fwd_adj` (`dir_mode in 0..=3`) using persistent arena buffers.
     pub fn tile_mix_fwd_adj(&self, input: &TileMixInput<'_>) -> Result<TileMixOutput, TrainError> {
         kernels::tile_mix_fwd_adj(self, input)
-    }
-
-    /// Executes `gabor_bezout_grad` (`Mode A` or `Mode B`) using persistent arena buffers.
-    pub fn gabor_bezout_grad(
-        &self,
-        input: &GaborBezoutInput<'_>,
-    ) -> Result<GaborBezoutOutput, TrainError> {
-        kernels::gabor_bezout_grad(self, input)
     }
 
     /// Executes raw pass-0 / pass-1 `ozaki_gram_rhs_i32` using persistent arena buffers.

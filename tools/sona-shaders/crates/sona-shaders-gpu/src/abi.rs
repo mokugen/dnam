@@ -275,20 +275,6 @@ pub struct TileMixUniforms {
     pub _pad1: u32,
 }
 
-/// Packed `32 B` uniform block for `gabor_bezout_grad`.
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct GaborBezoutUniforms {
-    pub num_frames: u32,
-    pub fft_size: u32,
-    pub hop_size: u32,
-    pub num_stems: u32,
-    pub w_lf: f32,
-    pub w_mf: f32,
-    pub w_hf: f32,
-    pub eps_noise: f32,
-}
-
 /// Packed `32 B` uniform block for `ozaki_gram_rhs_i32`.
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -348,9 +334,6 @@ const _: () =
 const _: () = assert!(offset_of!(AdjointScanUniforms, block_idx) == 28);
 const _: () = assert!(size_of::<TileMixUniforms>() == 32 && align_of::<TileMixUniforms>() == 4);
 const _: () = assert!(offset_of!(TileMixUniforms, _pad1) == 28);
-const _: () =
-    assert!(size_of::<GaborBezoutUniforms>() == 32 && align_of::<GaborBezoutUniforms>() == 4);
-const _: () = assert!(offset_of!(GaborBezoutUniforms, eps_noise) == 28);
 const _: () = assert!(size_of::<OzakiGramUniforms>() == 32 && align_of::<OzakiGramUniforms>() == 4);
 const _: () = assert!(offset_of!(OzakiGramUniforms, _pad) == 28);
 const _: () = assert!(size_of::<InnerOptUniforms>() == 32 && align_of::<InnerOptUniforms>() == 4);

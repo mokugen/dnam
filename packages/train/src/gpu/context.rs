@@ -46,7 +46,7 @@ pub struct WgpuContext {
     max_workgroup_storage_bytes: u32,
     max_storage_binding_bytes: u64,
     probe_elapsed: Duration,
-    pipelines: Mutex<[Option<wgpu::ComputePipeline>; 7]>,
+    pipelines: Mutex<[Option<wgpu::ComputePipeline>; 6]>,
 }
 
 impl fmt::Debug for WgpuContext {
@@ -70,9 +70,8 @@ fn kernel_index(id: KernelId) -> usize {
         KernelId::FusedCoreScan256 => 1,
         KernelId::AdjointScan256 => 2,
         KernelId::TileMixFwdAdj => 3,
-        KernelId::GaborBezoutGrad => 4,
-        KernelId::OzakiGramRhsI32 => 5,
-        KernelId::InnerOptStep => 6,
+        KernelId::OzakiGramRhsI32 => 4,
+        KernelId::InnerOptStep => 5,
     }
 }
 
@@ -385,8 +384,7 @@ impl WgpuContext {
             &ozaki_pipe,
             max_storage_binding_bytes,
         )?;
-        let mut slots: [Option<wgpu::ComputePipeline>; 7] =
-            [None, None, None, None, None, None, None];
+        let mut slots: [Option<wgpu::ComputePipeline>; 6] = [None, None, None, None, None, None];
         slots[kernel_index(KernelId::OzakiGramRhsI32)] = Some(ozaki_pipe);
 
         Ok(Self {

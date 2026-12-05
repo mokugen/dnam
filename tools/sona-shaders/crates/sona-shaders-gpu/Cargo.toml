@@ -7,7 +7,7 @@ edition = "2024"
 license = "LicenseRef-DNAM-1.0.0"
 repository = "https://github.com/dnam-project/dnam"
 publish = false
-description = "Single-source #![no_std] SPIR-V compute kernels for SONA v3.0 WebGPU training"
+description = "Single-source #![no_std] SPIR-V compute kernels for SONA v4.0 WebGPU training"
 
 [lib]
 crate-type = ["dylib", "rlib"]

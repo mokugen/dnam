@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! CLI entrypoint for compiling, validating, and drift-checking SONA v3.0 WebGPU shaders.
+//! CLI entrypoint for compiling, validating, and drift-checking SONA v4.0 WebGPU shaders.
 
 use anyhow::{Result, bail};
 use sona_shaders::compiler::{ShaderPaths, build_shaders, check_drift};

@@ -1,4 +1,4 @@
-//! Native `wgpu 30.0.2` implementations of all 7 SONA compute kernels, persistent
+//! Native `wgpu 30.0.2` implementations of all 6 SONA compute kernels, persistent
 //! [`GpuTrainArena`] buffer pooling, wave-batched core cascade/adjoint, and 2-pass split-64 Ozaki
 //! reductions (`ref[train.pipeline.webgpu-scans-and-ozaki]`).
 
@@ -20,10 +20,10 @@ use crate::cpu::ozaki_and_opt;
 use crate::error::TrainError;
 use crate::planner::{CoreScanPlan, ExecutionMode, MemoryBudgetProfile};
 use crate::runner::types::{
-    AdjointScanInput, AdjointScanOutput, FusedCoreScanInput, FusedCoreScanOutput, GaborBezoutInput,
-    GaborBezoutOutput, InnerOptInput, InnerOptOutput, OzakiGramInput, OzakiGramOutput,
-    OzakiSplit64Output, PrescreenInput, TileMixInput, TileMixOutput, WaveCoreAdjointInput,
-    WaveCoreAdjointOutput, WaveCoreCascadeInput, WaveCoreCascadeOutput,
+    AdjointScanInput, AdjointScanOutput, FusedCoreScanInput, FusedCoreScanOutput, InnerOptInput,
+    InnerOptOutput, OzakiGramInput, OzakiGramOutput, OzakiSplit64Output, PrescreenInput,
+    TileMixInput, TileMixOutput, WaveCoreAdjointInput, WaveCoreAdjointOutput, WaveCoreCascadeInput,
+    WaveCoreCascadeOutput,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -271,14 +271,6 @@ impl WgpuRunner {
     /// Dispatches `tile_mix_fwd_adj` on GPU via the persistent arena.
     pub fn tile_mix_fwd_adj(&self, input: &TileMixInput<'_>) -> Result<TileMixOutput, TrainError> {
         self.arena.tile_mix_fwd_adj(input)
-    }
-
-    /// Dispatches `gabor_bezout_grad` on GPU via the persistent arena.
-    pub fn gabor_bezout_grad(
-        &self,
-        input: &GaborBezoutInput<'_>,
-    ) -> Result<GaborBezoutOutput, TrainError> {
-        self.arena.gabor_bezout_grad(input)
     }
 
     /// Dispatches raw pass-0 / pass-1 `ozaki_gram_rhs_i32` on GPU via the persistent arena.

@@ -418,7 +418,7 @@ The `navigator.gpu` trainer driver (`src/trainer/`, internal to `@dnam-project/d
 
 | WebGPU Trainer Component | Normative Resource & Shader Contract |
 | :--- | :--- |
-| **Checked-In AOT `.wgsl` Pipelines** | Compiles the seven AOT `naga`-validated `.wgsl` compute kernels (`prescreen_population.wgsl`, `fused_core_scan_256.wgsl`, `adjoint_scan_256.wgsl`, `tile_mix_fwd_adj.wgsl`, `gabor_bezout_grad.wgsl`, `ozaki_gram_rhs_i32.wgsl`, `inner_opt_step.wgsl`) inside `<= 15.0 KiB` workgroup SRAM via `device.createShaderModule` with 0 KB added to `dnam.wasm`. |
+| **Checked-In AOT `.wgsl` Pipelines** | Compiles the six AOT `naga`-validated `.wgsl` compute kernels (`prescreen_population.wgsl`, `fused_core_scan_256.wgsl`, `adjoint_scan_256.wgsl`, `tile_mix_fwd_adj.wgsl`, `ozaki_gram_rhs_i32.wgsl`, `inner_opt_step.wgsl`) inside `<= 15.0 KiB` workgroup SRAM via `device.createShaderModule` with 0 KB added to `dnam.wasm`. |
 | **Startup Probes, Persistent Arena & Time-Block Streaming** | Runs < 1 ms startup WGSL numerics probes (`i32` Ozaki dot exactness, `pow2_ceil_fp32`, `>= 16 KiB` workgroup SRAM), executes persistent `GpuTrainArena` pooling paired with 16,384-frame 2× time-block streamed full-batch BPTT (`exit_adj_boundary`, `<= 128 MiB` per storage binding, `<= 1.5 GiB` inside the 1–2 GiB desktop WebGPU ceiling, `<= 1.2 MiB` `mapAsync` split-64 Ozaki readbacks to host WASM float64 VarPro), and falls back to the WebAssembly SIMD128 CPU trainer path (`<= 512 MiB` fallback cap) when `navigator.gpu` is absent or fails probes. |
 
 ### 4.6 Profiling Methodology & Real-Time FFI Overhead Budgets

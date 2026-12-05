@@ -333,12 +333,6 @@ pub const STE_FP16_META_BIT: u32 = 1 << 8;
 pub const PRESCREEN_SRAM_BYTES: u32 =
     ((6 * TILE_FRAMES + TILE_FRAMES + TILE_FRAMES) * size_of::<f32>()) as u32;
 
-/// Gabor/Bézout workgroup SRAM footprint (`11,264 B <= 15,872 B`).
-pub const GABOR_BEZOUT_SRAM_BYTES: u32 = (TILE_FRAMES * size_of::<[f32; 4]>()
-    + TILE_FRAMES * size_of::<[f32; 4]>()
-    + TILE_FRAMES * size_of::<[f32; 2]>()
-    + TILE_FRAMES * size_of::<f32>()) as u32;
-
 /// Ozaki Gram/RHS workgroup SRAM footprint (`5,120 B <= 15,872 B`).
 pub const OZAKI_GRAM_SRAM_BYTES: u32 = (5 * TILE_FRAMES * size_of::<i32>()) as u32;
 
@@ -433,30 +427,6 @@ pub struct TileMixUniforms {
     pub _pad1: u32,
 }
 
-/// Packed `32 B` uniform block for `gabor_bezout_grad`.
-///
-/// Mode B (`fft_size > 0`) enforces `hop_size >= fft_size` per dispatch for disjoint writebacks.
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, FromBytes, IntoBytes, KnownLayout, Immutable)]
-pub struct GaborBezoutUniforms {
-    /// Total frames per stem.
-    pub num_frames: u32,
-    /// Radix-2 FFT length in `{16, 32, 64, 128, 256}`, or `0` for Mode A causal Bézout FIR.
-    pub fft_size: u32,
-    /// Window hop size (`>= fft_size` in Mode B) or Bézout tap count (`<= 64` in Mode A).
-    pub hop_size: u32,
-    /// Number of stems.
-    pub num_stems: u32,
-    /// Low-band perceptual ESR weight.
-    pub w_lf: f32,
-    /// Mid-band perceptual ESR weight.
-    pub w_mf: f32,
-    /// High-band perceptual ESR weight.
-    pub w_hf: f32,
-    /// Energy denominator stabilization floor.
-    pub eps_noise: f32,
-}
-
 /// Packed `32 B` uniform block for `ozaki_gram_rhs_i32`.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, FromBytes, IntoBytes, KnownLayout, Immutable)]
@@ -505,21 +475,18 @@ const _: () = assert!(size_of::<PrescreenUniforms>() == UNIFORM_STRUCT_BYTES);
 const _: () = assert!(size_of::<FusedScanUniforms>() == UNIFORM_STRUCT_BYTES);
 const _: () = assert!(size_of::<AdjointScanUniforms>() == UNIFORM_STRUCT_BYTES);
 const _: () = assert!(size_of::<TileMixUniforms>() == UNIFORM_STRUCT_BYTES);
-const _: () = assert!(size_of::<GaborBezoutUniforms>() == UNIFORM_STRUCT_BYTES);
 const _: () = assert!(size_of::<OzakiGramUniforms>() == UNIFORM_STRUCT_BYTES);
 const _: () = assert!(size_of::<InnerOptUniforms>() == UNIFORM_STRUCT_BYTES);
 const _: () = assert!(align_of::<PrescreenUniforms>() == 4);
 const _: () = assert!(align_of::<FusedScanUniforms>() == 4);
 const _: () = assert!(align_of::<AdjointScanUniforms>() == 4);
 const _: () = assert!(align_of::<TileMixUniforms>() == 4);
-const _: () = assert!(align_of::<GaborBezoutUniforms>() == 4);
 const _: () = assert!(align_of::<OzakiGramUniforms>() == 4);
 const _: () = assert!(align_of::<InnerOptUniforms>() == 4);
 const _: () = assert!(offset_of!(PrescreenUniforms, eps_floor) == 20);
 const _: () = assert!(offset_of!(FusedScanUniforms, block_idx) == 28);
 const _: () = assert!(offset_of!(AdjointScanUniforms, block_idx) == 28);
 const _: () = assert!(offset_of!(TileMixUniforms, _pad1) == 28);
-const _: () = assert!(offset_of!(GaborBezoutUniforms, eps_noise) == 28);
 const _: () = assert!(offset_of!(OzakiGramUniforms, _pad) == 28);
 const _: () = assert!(offset_of!(InnerOptUniforms, grad_clip_norm) == 28);
 const _: () = assert!(UNIFORM_STRUCT_BYTES == 32);
@@ -531,14 +498,12 @@ const _: () = assert!(PRESCREEN_SRAM_BYTES == 8_192);
 const _: () = assert!(FUSED_CORE_SRAM_BYTES == 15_360);
 const _: () = assert!(TILE_MIX_SRAM_BYTES == 2_048);
 const _: () = assert!(ADJOINT_CORE_SRAM_BYTES == 14_848);
-const _: () = assert!(GABOR_BEZOUT_SRAM_BYTES == 11_264);
 const _: () = assert!(OZAKI_GRAM_SRAM_BYTES == 5_120);
 const _: () = assert!(INNER_OPT_SRAM_BYTES == 2_560);
 const _: () = assert!(PRESCREEN_SRAM_BYTES <= MAX_WORKGROUP_SRAM_BYTES as u32);
 const _: () = assert!(FUSED_CORE_SRAM_BYTES <= MAX_WORKGROUP_SRAM_BYTES);
 const _: () = assert!(TILE_MIX_SRAM_BYTES <= MAX_WORKGROUP_SRAM_BYTES as u32);
 const _: () = assert!(ADJOINT_CORE_SRAM_BYTES <= MAX_WORKGROUP_SRAM_BYTES);
-const _: () = assert!(GABOR_BEZOUT_SRAM_BYTES <= MAX_WORKGROUP_SRAM_BYTES as u32);
 const _: () = assert!(OZAKI_GRAM_SRAM_BYTES <= MAX_WORKGROUP_SRAM_BYTES as u32);
 const _: () = assert!(INNER_OPT_SRAM_BYTES <= MAX_WORKGROUP_SRAM_BYTES as u32);
 const _: () = assert!(CORE_INPUT_VEC4_STRIDE == 2);

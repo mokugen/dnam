@@ -8,7 +8,6 @@ pub mod abi;
 mod adjoint_core;
 mod core_math;
 mod fused_core;
-mod gabor_bezout;
 mod inner_opt;
 mod ozaki_gram;
 mod prescreen;
@@ -18,16 +17,12 @@ mod tile_mix;
 use abi::{
     ADJOINT_AUX_FLOATS, ADJOINT_S_PREV2_VEC4S, ADJOINT_SCAN_SCRATCH_FLOATS, ADJOINT_U_TONE2_VEC2S,
     ADJOINT_V_TRAJ2_VEC2S, AdjointScanUniforms, FORWARD_AUX_SCRATCH_FLOATS,
-    FORWARD_LANE_BUF_FLOATS, FORWARD_SCAN_SCRATCH_FLOATS, FusedScanUniforms, GaborBezoutUniforms,
-    InnerOptUniforms, OzakiGramUniforms, PrescreenUniforms, TILE_MIX_REDUCE_A_FLOATS,
-    TILE_MIX_REDUCE_B_FLOATS, TileMixUniforms,
+    FORWARD_LANE_BUF_FLOATS, FORWARD_SCAN_SCRATCH_FLOATS, FusedScanUniforms, InnerOptUniforms,
+    OzakiGramUniforms, PrescreenUniforms, TILE_MIX_REDUCE_A_FLOATS, TILE_MIX_REDUCE_B_FLOATS,
+    TileMixUniforms,
 };
 use adjoint_core::adjoint_scan_256_impl;
 use fused_core::fused_core_scan_256_impl;
-use gabor_bezout::{
-    GABOR_BUF_A_VEC4S, GABOR_BUF_B_VEC4S, GABOR_BUF_C_VEC2S, GABOR_REDUCE_FLOATS,
-    gabor_bezout_grad_impl,
-};
 use inner_opt::{
     INNER_OPT_DOT_FLOATS, INNER_OPT_Q_FLOATS, INNER_OPT_SCALAR_FLOATS, inner_opt_step_impl,
 };
@@ -285,75 +280,6 @@ pub fn tile_mix_fwd_adj(
         d_loss_d_features,
         reduce_a,
         reduce_b,
-    );
-}
-
-#[cfg(not(all(target_arch = "spirv", feature = "subgroups")))]
-#[allow(clippy::too_many_arguments)]
-#[spirv(compute(threads(256, 1, 1)))]
-pub fn gabor_bezout_grad(
-    #[spirv(workgroup_id)] wg_id: UVec3,
-    #[spirv(local_invocation_index)] lid: u32,
-    #[spirv(uniform, descriptor_set = 0, binding = 0)] uniforms: &GaborBezoutUniforms,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] pred_audio: &[Vec2],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] target_audio: &[Vec2],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] bezout_taps: &[Vec4],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] d_loss_d_pred: &mut [Vec2],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] band_losses: &mut [Vec4],
-    #[spirv(workgroup)] buf_a: &mut [Vec4; GABOR_BUF_A_VEC4S],
-    #[spirv(workgroup)] buf_b: &mut [Vec4; GABOR_BUF_B_VEC4S],
-    #[spirv(workgroup)] buf_c: &mut [Vec2; GABOR_BUF_C_VEC2S],
-    #[spirv(workgroup)] reduce_buf: &mut [f32; GABOR_REDUCE_FLOATS],
-) {
-    gabor_bezout_grad_impl(
-        wg_id,
-        lid,
-        0,
-        uniforms,
-        pred_audio,
-        target_audio,
-        bezout_taps,
-        d_loss_d_pred,
-        band_losses,
-        buf_a,
-        buf_b,
-        buf_c,
-        reduce_buf,
-    );
-}
-
-#[cfg(all(target_arch = "spirv", feature = "subgroups"))]
-#[allow(clippy::too_many_arguments)]
-#[spirv(compute(threads(256, 1, 1)))]
-pub fn gabor_bezout_grad(
-    #[spirv(workgroup_id)] wg_id: UVec3,
-    #[spirv(local_invocation_index)] lid: u32,
-    #[spirv(subgroup_local_invocation_id)] sg_lid: u32,
-    #[spirv(uniform, descriptor_set = 0, binding = 0)] uniforms: &GaborBezoutUniforms,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] pred_audio: &[Vec2],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] target_audio: &[Vec2],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] bezout_taps: &[Vec4],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] d_loss_d_pred: &mut [Vec2],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] band_losses: &mut [Vec4],
-    #[spirv(workgroup)] buf_a: &mut [Vec4; GABOR_BUF_A_VEC4S],
-    #[spirv(workgroup)] buf_b: &mut [Vec4; GABOR_BUF_B_VEC4S],
-    #[spirv(workgroup)] buf_c: &mut [Vec2; GABOR_BUF_C_VEC2S],
-    #[spirv(workgroup)] reduce_buf: &mut [f32; GABOR_REDUCE_FLOATS],
-) {
-    gabor_bezout_grad_impl(
-        wg_id,
-        lid,
-        sg_lid,
-        uniforms,
-        pred_audio,
-        target_audio,
-        bezout_taps,
-        d_loss_d_pred,
-        band_losses,
-        buf_a,
-        buf_b,
-        buf_c,
-        reduce_buf,
     );
 }
 
