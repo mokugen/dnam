@@ -19,11 +19,12 @@ use crate::perceptual::contrastive_film::{
     compute_cross_stem_descriptors, select_representative_stems,
 };
 use crate::perceptual::loss::{SharedUattLossEvaluator, UattLossConfig, UattLossWeights};
-use crate::solver::model::{SonaModelF64, snap_model_fp16};
+use crate::perceptual::uatt::RepeatabilityBaseline;
+use crate::solver::model::{SonaModelF64, StereoTrainingPairs, snap_model_fp16};
 use crate::solver::pass2_opt::ContrastiveStemsSpec;
 use crate::solver::pass2_opt::theta::{ParamKind, TIER_QUADS, ThetaLayout};
 
-use super::windows::HybridCtx;
+use super::windows::{HybridCtx, UattCapsuleMetrics};
 use multistem_eval::{
     FILM_LANE_STRIDE, MultiStemAudioEvalSpec, MultiStemAudioSlice, MultiStemEvalSpec,
     PerStemFilmState, eval_multistem_audio_losses_only, eval_multistem_film_and_grad,
@@ -31,6 +32,15 @@ use multistem_eval::{
 use varpro::{MultiStemVarProSpec, refresh_multistem_varpro};
 
 const MIN_STEM_DIFF_NORM: f64 = 1.0e-6;
+
+/// Repeatability & topology options for [`ContrastiveFilmContext::from_specs`].
+pub(crate) struct ContrastiveLossSpec<'a> {
+    pub sample_rate_hz: f64,
+    pub warmup: usize,
+    pub repeatability: Option<&'a RepeatabilityBaseline>,
+    pub single_input: bool,
+    pub is_stereo: bool,
+}
 
 /// Selected representative non-`StarCenter` stems and their cosine similarity submatrix.
 pub(crate) struct ContrastiveFilmContext<'a> {
@@ -42,14 +52,21 @@ pub(crate) struct ContrastiveFilmContext<'a> {
 impl<'a> ContrastiveFilmContext<'a> {
     /// Builds a purely data-driven `K_rep <= 12` contrastive context from aligned audio stems.
     pub(crate) fn from_specs(
-        star_in_l: &'a [f64],
-        star_in_r: &'a [f64],
-        star_tgt_l: &'a [f64],
-        star_tgt_r: &'a [f64],
+        star_pairs: StereoTrainingPairs<'a>,
         spec: &ContrastiveStemsSpec<'a>,
-        sample_rate_hz: f64,
-        warmup: usize,
+        loss_spec: ContrastiveLossSpec<'_>,
     ) -> Result<Self, TrainError> {
+        let star_in_l = star_pairs.in_l;
+        let star_in_r = star_pairs.in_r;
+        let star_tgt_l = star_pairs.target_l;
+        let star_tgt_r = star_pairs.target_r;
+        let ContrastiveLossSpec {
+            sample_rate_hz,
+            warmup,
+            repeatability,
+            single_input,
+            is_stereo,
+        } = loss_spec;
         let n = star_in_l
             .len()
             .min(star_in_r.len())
@@ -123,16 +140,25 @@ impl<'a> ContrastiveFilmContext<'a> {
         let loss_cfg = UattLossConfig {
             sample_rate_hz,
             warmup,
+            single_input,
+            is_stereo,
             ..UattLossConfig::default()
         };
         for (row_i, &loc_i) in selected_local.iter().enumerate() {
             let st = valid_stems[non_trivial_indices[loc_i]];
-            rep_loss_evals.push(SharedUattLossEvaluator::new(
-                st.in_l,
-                st.tgt_l,
-                st.tgt_r,
-                loss_cfg.clone(),
-            )?);
+            rep_loss_evals.push(
+                SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
+                    StereoTrainingPairs {
+                        in_l: st.in_l,
+                        in_r: st.in_r,
+                        target_l: st.tgt_l,
+                        target_r: st.tgt_r,
+                    },
+                    None,
+                    repeatability,
+                    loss_cfg.clone(),
+                )?,
+            );
             rep_stems.push(st);
             for (col_j, &loc_j) in selected_local.iter().enumerate() {
                 cosine_rep[row_i][col_j] = sim[loc_i][loc_j];
@@ -236,7 +262,7 @@ pub(crate) fn run_phase2b_contrastive_adamw(
     film_ctx: &ContrastiveFilmContext<'_>,
     model: &mut SonaModelF64,
     epochs_run: &mut usize,
-) -> Result<(f64, f64, f64), TrainError> {
+) -> Result<UattCapsuleMetrics, TrainError> {
     let n = ctx.pairs.aligned_len();
     let k_rep = film_ctx.rep_stems.len();
     let mut stems = Vec::with_capacity(1 + k_rep);
@@ -470,7 +496,7 @@ pub(crate) fn run_phase2b_contrastive_adamw(
         ctx,
         model,
         use_joint,
-        UattLossWeights::homotopy_at(1.0),
+        [UattLossWeights::homotopy_at(1.0); 4],
     )
 }
 
@@ -705,15 +731,24 @@ mod tests {
             stems: &off_stems,
             regime2_range: None,
         };
-        let film_ctx =
-            ContrastiveFilmContext::from_specs(&in_l, &in_r, &star_tl, &star_tr, &spec, sr, warmup)
-                .expect("film ctx");
+        let film_ctx = ContrastiveFilmContext::from_specs(
+            pairs,
+            &spec,
+            ContrastiveLossSpec {
+                sample_rate_hz: sr,
+                warmup,
+                repeatability: None,
+                single_input: true,
+                is_stereo: true,
+            },
+        )
+        .expect("film ctx");
         assert!(!film_ctx.rep_stems.is_empty());
 
-        let full_loss = SharedUattLossEvaluator::new(
-            &star_tl,
-            &star_tl,
-            &star_tr,
+        let full_loss = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
+            pairs,
+            None,
+            None,
             crate::perceptual::loss::UattLossConfig {
                 sample_rate_hz: sr,
                 warmup,
@@ -732,6 +767,7 @@ mod tests {
             runner: &runner,
             pairs,
             noise_pair: None,
+            repeatability: None,
             contrastive: Some(spec),
             full_loss: &full_loss,
             config: cfg,
@@ -743,10 +779,9 @@ mod tests {
             progress: None,
         };
         let mut epochs_run = 0_usize;
-        let (loss, phase_lock_db, _) =
-            run_phase2b_contrastive_adamw(&ctx, &film_ctx, &mut model, &mut epochs_run)
-                .expect("!fast_mode max_tier=3 contrastive FiLM must not panic");
-        assert!(loss.is_finite() && phase_lock_db.is_finite());
+        let metrics = run_phase2b_contrastive_adamw(&ctx, &film_ctx, &mut model, &mut epochs_run)
+            .expect("!fast_mode max_tier=3 contrastive FiLM must not panic");
+        assert!(metrics.top_tier_loss.is_finite() && metrics.top_tier_phase_lock_db.is_finite());
         assert_eq!(epochs_run, 4 * 28);
     }
 }

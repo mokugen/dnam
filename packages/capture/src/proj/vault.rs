@@ -421,6 +421,7 @@ pub(super) fn rebuild_vault_container_with_progress(
                     precomputed_pass1: pass1_res,
                     contrastive_stems,
                     star_regime_offsets,
+                    repeatability_baseline: None,
                 },
                 &progress.subrange(120, 760),
             )?;

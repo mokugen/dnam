@@ -6,9 +6,10 @@
 use std::f64::consts::TAU;
 
 use dnam_train::error::TrainError;
+use dnam_train::perceptual::uatt::narrowband_group_count;
 use dnam_train::perceptual::{
-    N_ERB_BANDS, PLUS_ONE_DB_SAFETY_LINEAR, UattEvaluator, UattRepeatabilityBaseline,
-    is_phase_coherent,
+    ACTIVE_FLOOR_REL_SQ, N_ERB_BANDS, N_REGISTERS, PLUS_ONE_DB_SAFETY_LINEAR, UattEvaluator,
+    UattRepeatabilityBaseline, is_phase_coherent,
 };
 
 /// Relative late-tail energy threshold (`-30 dB` after `200 ms`) identifying sustained diffuse tails.
@@ -84,6 +85,14 @@ pub struct TargetRepeatabilityProfile {
     pub has_diffuse_tail: bool,
     /// Per-macro-region `[20..250, 250..2500, 2500..20000] Hz` phase coherence flag (`coh_r > 0.15`).
     pub reg_coherent: [bool; 3],
+    /// Per-macro-region max pairwise target difference energy `|Ya - Yb|^2`.
+    pub reg_rep_diff_e: [f64; 3],
+    /// Per-macro-region max pairwise target signal energy.
+    pub reg_rep_sig_e: [f64; 3],
+    /// Active nominal RMS across stereo target channels.
+    pub active_rms: f64,
+    /// Diagonal bispectrum repeatability distance.
+    pub am_bisp_rep: f64,
 }
 
 impl Default for TargetRepeatabilityProfile {
@@ -120,6 +129,10 @@ impl TargetRepeatabilityProfile {
             ild_mod_rep_db: 0.0,
             has_diffuse_tail: false,
             reg_coherent: [true; 3],
+            reg_rep_diff_e: [0.0; 3],
+            reg_rep_sig_e: [0.0; 3],
+            active_rms: 1.0,
+            am_bisp_rep: 0.0,
         }
     }
 
@@ -218,7 +231,149 @@ impl TargetRepeatabilityProfile {
             ild_mod_rep_db: b.ild_mod_rep,
             has_diffuse_tail,
             reg_coherent,
+            reg_rep_diff_e: b.reg_rep_diff_e,
+            reg_rep_sig_e: b.reg_rep_sig_e,
+            active_rms: b.active_rms,
+            am_bisp_rep: b.am_bisp_rep,
         }
+    }
+
+    /// Reconstructs a full [`UattRepeatabilityBaseline`] from this compact `Copy` profile for
+    /// Pass-2 repeatability-calibrated UATT training (`ADR-0029`, `ref[qual.uatt.repeatability]`).
+    #[must_use]
+    pub fn to_uatt_baseline(&self, sample_rate_hz: f64) -> UattRepeatabilityBaseline {
+        let rms = if self.active_rms.is_finite() && self.active_rms > 0.0 {
+            self.active_rms.max(1.0e-9)
+        } else {
+            1.0
+        };
+        let q_rms = if self.quiet_noise_rms.is_finite() && self.quiet_noise_rms > 0.0 {
+            self.quiet_noise_rms
+        } else {
+            0.0
+        };
+        let quiet_noise_floor_sq = q_rms * q_rms;
+        let ext_noise_sq = if self.noise_rms.is_finite() && self.noise_rms > 0.0 {
+            self.noise_rms * self.noise_rms
+        } else {
+            0.0
+        };
+        let active_perceptual_floor_sq = (ACTIVE_FLOOR_REL_SQ * rms * rms)
+            .max(quiet_noise_floor_sq)
+            .max(ext_noise_sq * PLUS_ONE_DB_SAFETY_LINEAR);
+        let mut reg_rep_diff_e = [0.0_f64; 3];
+        let mut reg_rep_sig_e = [0.0_f64; 3];
+        for r in 0..3 {
+            let sig = if self.reg_rep_sig_e[r].is_finite() && self.reg_rep_sig_e[r] > 0.0 {
+                self.reg_rep_sig_e[r]
+            } else {
+                0.0
+            };
+            let diff = if self.reg_rep_diff_e[r].is_finite() && self.reg_rep_diff_e[r] >= 0.0 {
+                self.reg_rep_diff_e[r]
+            } else {
+                0.0
+            };
+            if sig > 0.0 {
+                reg_rep_diff_e[r] = diff;
+                reg_rep_sig_e[r] = sig;
+            } else if !self.reg_coherent[r] {
+                reg_rep_diff_e[r] = 2.0;
+                reg_rep_sig_e[r] = 1.0;
+            }
+        }
+        let n_grp = narrowband_group_count(sample_rate_hz);
+        let san = |v: f64| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+        UattRepeatabilityBaseline {
+            active_rms: rms,
+            quiet_noise_floor_sq,
+            active_perceptual_floor_sq,
+            reg_rep_diff_e,
+            reg_rep_sig_e,
+            mean_gamma_phase: if self.phase_coherence.is_finite() {
+                self.phase_coherence.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            env_repeat_db: san(self.env_repeat_db),
+            tone_band_rep: [san(self.tone_ltas_rep_db); N_ERB_BANDS],
+            tone_zone_rep: [[san(self.tone_zmax_rep_db); 4]; N_ERB_BANDS],
+            dyn_band_rep: [san(self.dyn_env_rep_db); N_ERB_BANDS],
+            crest_rep: san(self.crest_rep_db),
+            skew_amp_rep: [san(self.skew_amp_rep); N_REGISTERS],
+            skew_slope_rep: [san(self.skew_slope_rep); N_REGISTERS],
+            am_slow_rep: san(self.am_slow_rep_db),
+            am_rough_rep: san(self.am_rough_rep_db),
+            am_bisp_rep: san(self.am_bisp_rep),
+            fm_vib_rep: san(self.fm_vib_rep_cents),
+            fm_detune_rep: san(self.fm_detune_rep_cents),
+            spin_2d_rep: san(self.spin_2d_rep_db),
+            ic_rep: san(self.ic_rep),
+            tail_ic_rep: san(self.tail_ic_rep),
+            ipd_rep: san(self.ipd_rep),
+            ild_stat_rep: san(self.ild_stat_rep_db),
+            ild_mod_rep: san(self.ild_mod_rep_db),
+            nb_group_rep: vec![san(self.harm_fine_rep_db); n_grp],
+            harm_fine_rep: san(self.harm_fine_rep_db),
+        }
+    }
+
+    /// Combines left/right repeatability profiles into one conservative [`UattRepeatabilityBaseline`].
+    #[must_use]
+    pub fn combine_profiles_to_uatt_baseline(
+        profiles: [Self; 2],
+        mono_out: bool,
+        sample_rate_hz: f64,
+    ) -> UattRepeatabilityBaseline {
+        if mono_out {
+            return profiles[0].to_uatt_baseline(sample_rate_hz);
+        }
+        let [p0, p1] = profiles;
+        let mut reg_coherent = [true; 3];
+        let mut reg_rep_diff_e = [0.0_f64; 3];
+        let mut reg_rep_sig_e = [0.0_f64; 3];
+        for r in 0..3 {
+            reg_coherent[r] = p0.reg_coherent[r] && p1.reg_coherent[r];
+            let c0 = 1.0 - (0.5 * p0.reg_rep_diff_e[r] / p0.reg_rep_sig_e[r].max(1.0e-18)).min(1.0);
+            let c1 = 1.0 - (0.5 * p1.reg_rep_diff_e[r] / p1.reg_rep_sig_e[r].max(1.0e-18)).min(1.0);
+            if c0 <= c1 && p0.reg_rep_sig_e[r] > 0.0 {
+                reg_rep_diff_e[r] = p0.reg_rep_diff_e[r];
+                reg_rep_sig_e[r] = p0.reg_rep_sig_e[r];
+            } else {
+                reg_rep_diff_e[r] = p1.reg_rep_diff_e[r];
+                reg_rep_sig_e[r] = p1.reg_rep_sig_e[r];
+            }
+        }
+        let merged = Self {
+            phase_coherence: p0.phase_coherence.min(p1.phase_coherence),
+            env_repeat_db: p0.env_repeat_db.max(p1.env_repeat_db),
+            quiet_noise_rms: p0.quiet_noise_rms.max(p1.quiet_noise_rms),
+            noise_rms: p0.noise_rms.max(p1.noise_rms),
+            tone_ltas_rep_db: p0.tone_ltas_rep_db.max(p1.tone_ltas_rep_db),
+            tone_zmax_rep_db: p0.tone_zmax_rep_db.max(p1.tone_zmax_rep_db),
+            harm_fine_rep_db: p0.harm_fine_rep_db.max(p1.harm_fine_rep_db),
+            skew_amp_rep: p0.skew_amp_rep.max(p1.skew_amp_rep),
+            skew_slope_rep: p0.skew_slope_rep.max(p1.skew_slope_rep),
+            dyn_env_rep_db: p0.dyn_env_rep_db.max(p1.dyn_env_rep_db),
+            crest_rep_db: p0.crest_rep_db.max(p1.crest_rep_db),
+            am_slow_rep_db: p0.am_slow_rep_db.max(p1.am_slow_rep_db),
+            am_rough_rep_db: p0.am_rough_rep_db.max(p1.am_rough_rep_db),
+            fm_vib_rep_cents: p0.fm_vib_rep_cents.max(p1.fm_vib_rep_cents),
+            fm_detune_rep_cents: p0.fm_detune_rep_cents.max(p1.fm_detune_rep_cents),
+            spin_2d_rep_db: p0.spin_2d_rep_db.max(p1.spin_2d_rep_db),
+            ic_rep: p0.ic_rep.max(p1.ic_rep),
+            tail_ic_rep: p0.tail_ic_rep.max(p1.tail_ic_rep),
+            ipd_rep: p0.ipd_rep.max(p1.ipd_rep),
+            ild_stat_rep_db: p0.ild_stat_rep_db.max(p1.ild_stat_rep_db),
+            ild_mod_rep_db: p0.ild_mod_rep_db.max(p1.ild_mod_rep_db),
+            has_diffuse_tail: p0.has_diffuse_tail || p1.has_diffuse_tail,
+            reg_coherent,
+            reg_rep_diff_e,
+            reg_rep_sig_e,
+            active_rms: p0.active_rms.max(p1.active_rms),
+            am_bisp_rep: p0.am_bisp_rep.max(p1.am_bisp_rep),
+        };
+        merged.to_uatt_baseline(sample_rate_hz)
     }
 
     /// Measures repeatability empirically from `resp_l` (and optional `resp_r`) produced by
@@ -661,5 +816,23 @@ mod tests {
         let from_nan = TargetRepeatabilityProfile::from_uatt_baseline(&bad_base, false, 0.0);
         assert_eq!(from_nan.phase_coherence, 0.0);
         assert!(from_nan.is_incoherent());
+
+        // Round-trip `to_uatt_baseline` and stereo combine preserve macro-region coherence & floors.
+        let mut lfo_prof = TargetRepeatabilityProfile::deterministic();
+        lfo_prof.phase_coherence = 0.08;
+        lfo_prof.reg_coherent = [false, true, false];
+        lfo_prof.reg_rep_diff_e = [1.8, 0.05, 1.9];
+        lfo_prof.reg_rep_sig_e = [1.0, 1.0, 1.0];
+        lfo_prof.am_bisp_rep = 0.04;
+        lfo_prof.active_rms = 0.25;
+        let combined = TargetRepeatabilityProfile::combine_profiles_to_uatt_baseline(
+            [TargetRepeatabilityProfile::deterministic(), lfo_prof],
+            false,
+            48_000.0,
+        );
+        assert!((combined.mean_gamma_phase - 0.08).abs() < 1.0e-12);
+        assert_eq!(combined.reg_rep_diff_e, [1.8, 0.05, 1.9]);
+        assert!((combined.am_bisp_rep - 0.04).abs() < 1.0e-12);
+        assert!((combined.active_rms - 1.0).abs() < 1.0e-12);
     }
 }

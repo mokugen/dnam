@@ -98,14 +98,19 @@ pub use math::{
     warm_simd_feature_caches,
 };
 pub use perceptual::{
-    ACTIVE_FLOOR_REL_SQ, ErbletStereoGrads, ErbletStereoOutputs, ErbletWorkspace,
-    MinPhaseErbletBank, N_ERB_BANDS, N_REGISTERS, N_ZONES, PHASE_COHERENCE_COHERENT_MIN,
-    PLUS_ONE_DB_SAFETY_LINEAR, RBA_CELLS, RbaConfig, RbaWorkspace, RegisterBank, RegisterWorkspace,
-    SharedUattLossEvaluator, TfSinkhornConfig, TfSinkhornPlan, TierFidelityProfile,
-    UattDomainMetrics, UattEvaluator, UattLossBreakdown, UattLossConfig, UattLossEvaluator,
-    UattLossWeights, UattThresholds, UattTierSummary, check_uatt_adjacent_monotone,
-    compute_rba_weights, dnpr_erb_bin_index, env_ot_band_loss_and_vjp, is_phase_coherent,
-    is_phase_coherent_f32, is_uatt_pair_monotone, project_36erb_to_dnpr_q20_i8, rba_loss_and_vjp,
+    ACTIVE_FLOOR_REL_SQ, AdaptiveDualWeights, EPS_UATT, ETA_DUAL, ErbletStereoGrads,
+    ErbletStereoOutputs, ErbletWorkspace, MAX_ULTRA_UATT_SCORE_REGRESSION_DB, MinPhaseErbletBank,
+    N_DUAL_DOMAINS, N_ERB_BANDS, N_REGISTERS, N_ZONES, PHASE_COHERENCE_COHERENT_MIN,
+    PHI_EX_EPS_FRAC, PI_MAX, PI_MIN, PLUS_ONE_DB_SAFETY_LINEAR, RBA_CELLS, RbaConfig, RbaWorkspace,
+    RegisterBank, RegisterWorkspace, RepeatabilityDomainFloors, SharedUattLossEvaluator,
+    TfSinkhornConfig, TfSinkhornPlan, TierFidelityProfile, ULTRA_DOMAIN_NON_REGRESSION_RATIO_CAP,
+    ULTRA_PHI_EX_EPS_SQ, ULTRA_TAU_SQ, UattDomainMetrics, UattDomainRawLoss, UattDualDomain,
+    UattEvaluator, UattLossBreakdown, UattLossConfig, UattLossEvaluator, UattLossWeights,
+    UattThresholds, UattTierSummary, build_dry_guide_signal, check_uatt_adjacent_monotone,
+    compute_rba_weights, dnpr_erb_bin_index, domain_ratios, env_ot_band_loss_and_vjp,
+    is_phase_coherent, is_phase_coherent_f32, is_uatt_pair_monotone, phi_ex, phi_ex_and_deriv,
+    project_36erb_to_dnpr_q20_i8, project_capped_simplex, rba_loss_and_vjp, tier_budget_variances,
+    uatt_max_ratio, uatt_score_db,
 };
 pub use planner::{
     BROWSER_WEBGPU_BUDGET_BYTES, CPU_WASM_BUDGET_BYTES, CoreScanBindingFootprints, CoreScanPlan,
@@ -134,7 +139,8 @@ pub use solver::{
     eval_op_n_pre_and_adjoint, eval_op_t_transport_and_adjoint, extract_stat_256d_gram,
     generate_generic_sobol_seeds, patch_model_readouts_weighted_cholesky, quantize_kautz_pole_q8,
     run_cpu_op_p_probe, run_pass1_probe, run_pass1_probe_with_hint, run_pass2_optimize,
-    run_pass2_optimize_with_contrastive, run_pass2_optimize_with_noise, run_pass3_varpro_readout,
+    run_pass2_optimize_with_contrastive, run_pass2_optimize_with_noise,
+    run_pass2_optimize_with_repeatability, run_pass3_varpro_readout,
     run_pass3_varpro_readout_with_options, run_pass5_emit_and_certify, solve_sona_model,
     solve_sona_model_with_pass1, steiglitz_mcbride_poles, synth_kautz_unit_mode,
 };

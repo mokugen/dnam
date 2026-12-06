@@ -3,8 +3,13 @@
 
 use core::ops::RangeInclusive;
 
+mod acceptance;
 mod explore;
 
+pub(in crate::solver::pass2_opt) use acceptance::{
+    UattCapsuleMetrics, eval_full_capsule_metrics, eval_tier_prefix_metrics,
+    is_pass2_metrics_acceptable, tier_for_index,
+};
 pub(super) use explore::{
     explore_candidate_short, sync_tier_override_from_top_level,
     sync_tier_overrides_readouts_from_model,
@@ -14,6 +19,7 @@ use dnam_vm::Tier;
 
 use crate::error::TrainError;
 use crate::perceptual::loss::{SharedUattLossEvaluator, UattLossConfig, UattLossWeights};
+use crate::perceptual::uatt::RepeatabilityBaseline;
 use crate::runner::TrainRunner;
 
 use super::super::super::model::{
@@ -26,7 +32,6 @@ use super::super::Pass2OptConfig;
 use super::super::eval::{
     Pass2AdjInput, assemble_pass2_gradients, eval_model_pass2_audio_with_checkpoints,
 };
-use super::super::matryoshka::{MatryoshkaEvalCtx, eval_joint_matryoshka_and_grad};
 use super::super::prescreen::pick_representative_window_start;
 use super::super::qat_polish::run_pass2_ste_qat_polish;
 use super::super::theta::{TIER_FIR_TAPS, TIER_KAUTZ, TIER_QUADS, ThetaLayout, has_active_op_t};
@@ -38,6 +43,7 @@ pub(super) struct HybridCtx<'a> {
     pub runner: &'a TrainRunner,
     pub pairs: StereoTrainingPairs<'a>,
     pub noise_pair: Option<(&'a [f64], &'a [f64])>,
+    pub repeatability: Option<&'a RepeatabilityBaseline>,
     pub contrastive: Option<crate::solver::pass2_opt::ContrastiveStemsSpec<'a>>,
     pub full_loss: &'a SharedUattLossEvaluator,
     pub config: Pass2OptConfig,
@@ -102,13 +108,21 @@ fn build_window_at(ctx: &HybridCtx<'_>, start: usize, wl: usize) -> Result<Windo
     let noise_win = ctx
         .noise_pair
         .map(|(l, r)| (&l[start..end], &r[start..end]));
-    let eval = SharedUattLossEvaluator::new_with_noise_pair(
-        &ctx.pairs.target_l[start..end],
-        &ctx.pairs.target_r[start..end],
+    let win_pairs = StereoTrainingPairs {
+        in_l: &ctx.pairs.in_l[start..end],
+        in_r: &ctx.pairs.in_r[start..end],
+        target_l: &ctx.pairs.target_l[start..end],
+        target_r: &ctx.pairs.target_r[start..end],
+    };
+    let eval = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
+        win_pairs,
         noise_win,
+        ctx.repeatability,
         UattLossConfig {
             sample_rate_hz: ctx.config.sample_rate_hz,
             warmup: w_warmup,
+            single_input: ctx.config.single_input,
+            is_stereo: ctx.config.is_stereo,
             ..UattLossConfig::default()
         },
     )?;
@@ -223,120 +237,10 @@ pub(super) fn build_representative_window(
     build_window_at(ctx, start, wl)
 }
 
-/// Maximum allowable `Ultra` `PhaseLock_dB` regression (in dB) when trading off composite perceptual
-/// terms across Pass-2 phase boundaries (`0.75 dB` prevents silence/stopband collapse while
-/// permitting genuine `8-Domain UATT` perceptual refinements).
-pub(super) const MAX_ULTRA_PHASE_LOCK_REGRESSION_DB: f64 = 0.75;
-const _: () =
-    assert!(MAX_ULTRA_PHASE_LOCK_REGRESSION_DB > 0.0 && MAX_ULTRA_PHASE_LOCK_REGRESSION_DB <= 1.0);
-
-/// Returns `true` when candidate full-capsule metrics `(accept_obj, ultra_loss, ultra_phase_lock_db)`
-/// satisfy objective non-regression without regressing `Ultra` loss or collapsing `Ultra` `PhaseLock_dB`.
-#[inline]
-pub(super) fn is_pass2_metrics_acceptable(
-    baseline: (f64, f64, f64),
-    cand: (f64, f64, f64),
-    use_joint: bool,
-    strict_obj: bool,
-) -> bool {
-    if !cand.0.is_finite() || !cand.1.is_finite() || !cand.2.is_finite() {
-        return false;
-    }
-    let obj_ok = !baseline.0.is_finite()
-        || if strict_obj {
-            cand.0 < baseline.0
-        } else {
-            cand.0 <= baseline.0
-        };
-    let ultra_loss_ok =
-        !use_joint || !baseline.1.is_finite() || cand.1 <= baseline.1 * 1.02 + 1.0e-12;
-    let obj_improved = !baseline.0.is_finite() || cand.0 < baseline.0;
-    let phase_lock_cap = if obj_improved && baseline.2 <= -38.0 {
-        (baseline.2 + MAX_ULTRA_PHASE_LOCK_REGRESSION_DB).max(-38.0)
-    } else {
-        baseline.2 + MAX_ULTRA_PHASE_LOCK_REGRESSION_DB
-    };
-    let ultra_phase_lock_ok = !baseline.2.is_finite() || cand.2 <= phase_lock_cap;
-    obj_ok && ultra_loss_ok && ultra_phase_lock_ok
-}
-
-/// Evaluates metrics across tier prefix `0..=eval_ti`, returning `(accept_obj, top_tier_loss, top_tier_phase_lock_db)`.
-/// When `use_joint` is active and `eval_ti > 0`, `accept_obj` is the nested log-Matryoshka
-/// objective so lower-tier improvements are preserved while `top_tier_{loss,phase_lock_db}` report `eval_ti`.
-pub(super) fn eval_tier_prefix_metrics(
-    ctx: &HybridCtx<'_>,
-    model: &SonaModelF64,
-    eval_ti: usize,
-    use_joint: bool,
-    weights: UattLossWeights,
-) -> Result<(f64, f64, f64), TrainError> {
-    let ti = eval_ti.min(3);
-    if use_joint && ti > 0 {
-        let layout = ThetaLayout::for_tier_from_model(model, ti, false, false, ctx.max_tau);
-        let out = eval_joint_matryoshka_and_grad(
-            &MatryoshkaEvalCtx {
-                runner: ctx.runner,
-                pairs: ctx.pairs,
-                loss_eval: ctx.full_loss,
-                weights,
-                layout: &layout,
-                space_jac: None,
-                max_tier: ti,
-                use_pcgrad: false,
-            },
-            model,
-            false,
-        )?;
-        let accept = if out.joint_loss.is_finite() {
-            out.joint_loss
-        } else {
-            f64::INFINITY
-        };
-        let top_loss = if out.tier_losses[ti].is_finite() {
-            out.tier_losses[ti]
-        } else {
-            f64::INFINITY
-        };
-        return Ok((accept, top_loss, out.tier_phase_lock_db[ti]));
-    }
-
-    let n = ctx.pairs.aligned_len();
-    let q_t = TIER_QUADS[ti];
-    let view = materialize_tier_view(model, ti);
-    let buf = eval_model_pass2_audio_with_checkpoints(
-        ctx.runner,
-        &view,
-        &ctx.pairs.in_l[..n],
-        &ctx.pairs.in_r[..n],
-        q_t,
-        false,
-    )?;
-    let bd = ctx
-        .full_loss
-        .eval_and_adjoint(&buf.pred_l, &buf.pred_r, &weights, None, None)?;
-    let total = if bd.total.is_finite() {
-        bd.total
-    } else {
-        f64::INFINITY
-    };
-    let phase_lock_db = 10.0 * bd.phase_lock.max(1.0e-12).log10();
-    Ok((total, total, phase_lock_db))
-}
-
-/// Evaluates full-capsule metrics across `0..=ctx.max_tier`.
-pub(super) fn eval_full_capsule_metrics(
-    ctx: &HybridCtx<'_>,
-    model: &SonaModelF64,
-    use_joint: bool,
-    weights: UattLossWeights,
-) -> Result<(f64, f64, f64), TrainError> {
-    eval_tier_prefix_metrics(ctx, model, ctx.max_tier, use_joint, weights)
-}
-
 fn refresh_tier_range_varpro(
     ctx: &HybridCtx<'_>,
     win_opt: Option<&WindowEval>,
-    weights: UattLossWeights,
+    tier_weights: [UattLossWeights; 4],
     model: &mut SonaModelF64,
     tier_range: RangeInclusive<usize>,
     sync_max_tier: bool,
@@ -345,15 +249,15 @@ fn refresh_tier_range_varpro(
         Some(win) => (win.pairs(ctx.pairs), win.loss(ctx.full_loss), win.warmup),
         None => (ctx.pairs, ctx.full_loss, ctx.warmup),
     };
-    let vctx = VarProSyncCtx {
-        runner: ctx.runner,
-        pairs,
-        loss_eval,
-        weights,
-        warmup,
-    };
     let allow_residual_fir = !ctx.has_contrastive();
     for ti in tier_range {
+        let vctx = VarProSyncCtx {
+            runner: ctx.runner,
+            pairs,
+            loss_eval,
+            weights: tier_weights[ti.min(3)],
+            warmup,
+        };
         let sync_top = sync_max_tier && ti == ctx.max_tier;
         let _ = refresh_tier_readouts_varpro_with_options(
             &vctx,
@@ -374,8 +278,26 @@ pub(super) fn refresh_active_tiers_varpro(
     highest_ti: usize,
     use_joint: bool,
 ) -> Result<(), TrainError> {
+    refresh_active_tiers_varpro_per_tier(ctx, win_opt, [weights; 4], model, highest_ti, use_joint)
+}
+
+pub(super) fn refresh_active_tiers_varpro_per_tier(
+    ctx: &HybridCtx<'_>,
+    win_opt: Option<&WindowEval>,
+    tier_weights: [UattLossWeights; 4],
+    model: &mut SonaModelF64,
+    highest_ti: usize,
+    use_joint: bool,
+) -> Result<(), TrainError> {
     let start_ti = if use_joint { 0 } else { highest_ti };
-    refresh_tier_range_varpro(ctx, win_opt, weights, model, start_ti..=highest_ti, true)
+    refresh_tier_range_varpro(
+        ctx,
+        win_opt,
+        tier_weights,
+        model,
+        start_ti..=highest_ti,
+        true,
+    )
 }
 
 pub(super) fn refresh_lower_tiers_varpro_full(
@@ -386,7 +308,14 @@ pub(super) fn refresh_lower_tiers_varpro_full(
     if ctx.max_tier == 0 {
         return Ok(());
     }
-    refresh_tier_range_varpro(ctx, None, weights, model, 0..=(ctx.max_tier - 1), false)
+    refresh_tier_range_varpro(
+        ctx,
+        None,
+        [weights; 4],
+        model,
+        0..=(ctx.max_tier - 1),
+        false,
+    )
 }
 
 pub(super) fn run_phase2d_guarded_qat(
@@ -408,7 +337,8 @@ pub(super) fn run_phase2d_guarded_qat(
     let weights_final = UattLossWeights::homotopy_at(1.0);
     let mut pre_qat_snapped = work_model.clone();
     snap_non_readout_fp16(&mut pre_qat_snapped);
-    let pre_qat_full = eval_full_capsule_metrics(ctx, &pre_qat_snapped, use_joint, weights_final)?;
+    let pre_qat_full =
+        eval_full_capsule_metrics(ctx, &pre_qat_snapped, use_joint, [weights_final; 4])?;
 
     let q_final = TIER_QUADS[max_tier];
     let include_extras = has_active_op_t(work_model, q_final) || work_model.active_kautz_pairs > 0;
@@ -454,27 +384,25 @@ pub(super) fn run_phase2d_guarded_qat(
         ));
     }
 
-    let post_qat_full = eval_full_capsule_metrics(ctx, work_model, use_joint, weights_final)?;
-    let regressed = !post_qat_full.0.is_finite()
-        || (pre_qat_full.0.is_finite() && post_qat_full.0 > pre_qat_full.0)
-        || (pre_qat_full.1.is_finite()
-            && (!post_qat_full.1.is_finite() || post_qat_full.1 > pre_qat_full.1))
-        || (pre_qat_full.2.is_finite()
-            && (!post_qat_full.2.is_finite() || post_qat_full.2 > pre_qat_full.2 + 0.5));
+    let post_qat_full = eval_full_capsule_metrics(ctx, work_model, use_joint, [weights_final; 4])?;
+    let top_tier_worse = post_qat_full.top_tier_uatt_score_db > pre_qat_full.top_tier_uatt_score_db
+        && post_qat_full.top_tier_phase_lock_db > pre_qat_full.top_tier_phase_lock_db;
+    let regressed = top_tier_worse
+        || !is_pass2_metrics_acceptable(pre_qat_full, post_qat_full, use_joint, false);
     if regressed {
         *work_model = pre_qat_snapped;
         Ok((
             qat.steps_run,
-            pre_qat_full.1,
-            pre_qat_full.1,
-            pre_qat_full.2,
+            pre_qat_full.top_tier_loss,
+            pre_qat_full.top_tier_loss,
+            pre_qat_full.top_tier_phase_lock_db,
         ))
     } else {
         Ok((
             qat.steps_run,
-            pre_qat_full.1.max(post_qat_full.1),
-            post_qat_full.1,
-            post_qat_full.2,
+            pre_qat_full.top_tier_loss.max(post_qat_full.top_tier_loss),
+            post_qat_full.top_tier_loss,
+            post_qat_full.top_tier_phase_lock_db,
         ))
     }
 }
@@ -676,10 +604,16 @@ mod tests {
             active_quads: 6,
             ..Pass2OptConfig::default()
         };
-        let full_loss = SharedUattLossEvaluator::new_with_noise_pair(
-            &tgt_l,
-            &tgt_r,
+        let pairs = StereoTrainingPairs {
+            in_l: &in_l,
+            in_r: &in_r,
+            target_l: &tgt_l,
+            target_r: &tgt_r,
+        };
+        let full_loss = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
+            pairs,
             Some((&noise, &noise)),
+            None,
             UattLossConfig {
                 sample_rate_hz: cfg.sample_rate_hz,
                 warmup: cfg.warmup_frames,
@@ -689,13 +623,9 @@ mod tests {
         .unwrap();
         let ctx = HybridCtx {
             runner: &runner,
-            pairs: StereoTrainingPairs {
-                in_l: &in_l,
-                in_r: &in_r,
-                target_l: &tgt_l,
-                target_r: &tgt_r,
-            },
+            pairs,
             noise_pair: Some((&noise, &noise)),
+            repeatability: None,
             contrastive: None,
             full_loss: &full_loss,
             config: cfg,
@@ -725,32 +655,18 @@ mod tests {
         model.w_ro[0][6] = 0.25;
         model.w_ro[0][7] = -0.20;
         let w1 = UattLossWeights::homotopy_at(1.0);
-        let (acc_s, l_s, b_s) = eval_full_capsule_metrics(&ctx, &model, false, w1).unwrap();
-        let (acc_j, l_j, b_j) = eval_full_capsule_metrics(&ctx, &model, true, w1).unwrap();
-        assert!(acc_s.is_finite() && l_s.is_finite() && b_s.is_finite());
-        assert!(acc_j.is_finite() && l_j.is_finite() && b_j.is_finite());
+        let ms = eval_full_capsule_metrics(&ctx, &model, false, [w1; 4]).unwrap();
+        let mj = eval_full_capsule_metrics(&ctx, &model, true, [w1; 4]).unwrap();
+        assert!(ms.accept_obj.is_finite() && ms.top_tier_loss.is_finite());
+        assert!(mj.accept_obj.is_finite() && mj.top_tier_loss.is_finite());
 
         let (sw_l, gx) = eval_single_tier_with_grad(&ctx, &sub_w[0], &model, w1, None, 0).unwrap();
         assert!(sw_l.is_finite() && gx.is_empty());
         refresh_active_tiers_varpro(&ctx, Some(&sub_w[0]), w1, &mut model, 1, false).unwrap();
-        let (pm_a, pm_l, pm_b) = eval_tier_prefix_metrics(&ctx, &model, 0, true, w1).unwrap();
-        assert!(pm_a.is_finite() && pm_l.is_finite() && pm_b.is_finite());
+        let pm = eval_tier_prefix_metrics(&ctx, &model, 0, true, [w1; 4]).unwrap();
+        assert!(pm.accept_obj.is_finite() && pm.top_tier_loss.is_finite());
         sync_tier_override_from_top_level(&mut model, 0);
         let exp_l = explore_candidate_short(&ctx, &mut model, &sub_w[..1], 0, 2).unwrap();
         assert!(exp_l.is_finite());
-
-        // Silence-collapse rejection even when joint objective improves; genuine improvement accepted.
-        assert!(!is_pass2_metrics_acceptable(
-            (-1.0, 2000.0, -15.2),
-            (-1.5, 1394.0, 0.0018),
-            true,
-            false
-        ));
-        assert!(is_pass2_metrics_acceptable(
-            (-1.0, 10.0, -15.2),
-            (-1.2, 9.5, -14.9),
-            true,
-            true
-        ));
     }
 }

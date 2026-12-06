@@ -24,6 +24,7 @@ pub use pass2_opt::{
     Pass2OptConfig, Pass2OptReport, eval_kautz_modal_and_adjoint, eval_op_n_pre_and_adjoint,
     eval_op_t_transport_and_adjoint, generate_generic_sobol_seeds, run_pass2_optimize,
     run_pass2_optimize_with_contrastive, run_pass2_optimize_with_noise,
+    run_pass2_optimize_with_repeatability,
 };
 pub use pass3_varpro::{
     Pass3VarProOptions, Pass3VarProReport, WeightedReadoutStem, extract_stat_256d_gram,

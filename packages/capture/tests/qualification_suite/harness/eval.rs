@@ -183,6 +183,10 @@ fn combine_stereo_profiles(profiles: &[TargetRepeatabilityProfile]) -> TargetRep
             p0.reg_coherent[1] && p1.reg_coherent[1],
             p0.reg_coherent[2] && p1.reg_coherent[2],
         ],
+        reg_rep_diff_e: core::array::from_fn(|r| p0.reg_rep_diff_e[r].max(p1.reg_rep_diff_e[r])),
+        reg_rep_sig_e: core::array::from_fn(|r| p0.reg_rep_sig_e[r].max(p1.reg_rep_sig_e[r])),
+        active_rms: p0.active_rms.max(p1.active_rms),
+        am_bisp_rep: p0.am_bisp_rep.max(p1.am_bisp_rep),
     }
 }
 

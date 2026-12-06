@@ -96,6 +96,7 @@ enum SsBroydenRep {
 #[derive(Clone, Debug)]
 pub struct SsBroydenState {
     dim: usize,
+    has_curvature: bool,
     rep: SsBroydenRep,
 }
 
@@ -121,12 +122,24 @@ impl SsBroydenState {
                 pairs: VecDeque::with_capacity(m_cap),
             }
         };
-        Self { dim, rep }
+        Self {
+            dim,
+            has_curvature: false,
+            rep,
+        }
+    }
+
+    /// Returns the parameter dimension of this state.
+    #[inline]
+    #[must_use]
+    pub const fn dim(&self) -> usize {
+        self.dim
     }
 
     /// Resets curvature memory back to the diagonal/identity baseline (mandatory after periodic
-    /// block-coordinate VarPro readout refreshes per M19 spec).
+    /// block-coordinate VarPro readout refreshes or outer dual-weight updates).
     pub fn reset_history(&mut self, h0_diag: Option<&[f64]>) {
+        self.has_curvature = false;
         match &mut self.rep {
             SsBroydenRep::Limited { pairs, .. } => pairs.clear(),
             SsBroydenRep::Dense { h_inv } => {
@@ -207,7 +220,7 @@ impl SsBroydenState {
             return false;
         }
         let n = self.dim;
-        match &mut self.rep {
+        let accepted = match &mut self.rep {
             SsBroydenRep::Limited { m_cap, pairs } => {
                 if pairs.len() == *m_cap {
                     pairs.pop_front();
@@ -250,11 +263,34 @@ impl SsBroydenState {
                 }
                 true
             }
+        };
+        if accepted {
+            self.has_curvature = true;
         }
+        accepted
     }
 
-    /// Runs `cfg.max_iters` Strong-Wolfe `SsBroyden` / `L-SSBroyden` steps over `ScaledCoordSpace`.
+    /// Runs `cfg.max_iters` Strong-Wolfe `SsBroyden` / `L-SSBroyden` steps over `ScaledCoordSpace`
+    /// using a fresh [`SsBroydenState`].
     pub fn minimize_scaled<F>(
+        init_physical: &[f64],
+        bounds: &[ParamBoundSpec],
+        coord_scales: Option<&[f64]>,
+        cfg: &SsBroydenConfig,
+        eval: F,
+    ) -> Result<OptResult, TrainError>
+    where
+        F: FnMut(&[f64], Option<&mut [f64]>) -> Result<f64, TrainError>,
+    {
+        let mut state = Self::new(init_physical.len(), cfg, None);
+        state.minimize_scaled_with_state(init_physical, bounds, coord_scales, cfg, eval)
+    }
+
+    /// Runs `cfg.max_iters` Strong-Wolfe `SsBroyden` / `L-SSBroyden` steps over `ScaledCoordSpace`
+    /// reusing `self`'s quasi-Newton curvature state. Callers changing outer dual multipliers
+    /// between blocks must invoke `self.reset_history(...)` before the next call.
+    pub fn minimize_scaled_with_state<F>(
+        &mut self,
         init_physical: &[f64],
         bounds: &[ParamBoundSpec],
         coord_scales: Option<&[f64]>,
@@ -271,6 +307,13 @@ impl SsBroydenState {
             coord_scales,
         )?;
         let dim = space.dim();
+        if self.dim != dim {
+            return Err(TrainError::InvalidDimensions {
+                context: "SsBroydenState::minimize_scaled_with_state",
+                expected: self.dim,
+                actual: dim,
+            });
+        }
         let mut x = vec![0.0_f64; dim];
         let mut jac = vec![0.0_f64; dim];
         let mut h0_diag = vec![1.0_f64; dim];
@@ -292,17 +335,14 @@ impl SsBroydenState {
         let mut evals = 1_usize;
         let mut iters_run = 0_usize;
 
-        let mut state = Self::new(dim, cfg, Some(&h0_diag));
-        let mut has_curvature = false;
         let mut dir = vec![0.0_f64; dim];
         let mut small_streak = 0_usize;
 
         for _ in 0..cfg.max_iters {
-            state.compute_direction(&gu, &h0_diag, cfg, &mut dir);
+            self.compute_direction(&gu, &h0_diag, cfg, &mut dir);
             let mut g_dot_d = dot_simd(&gu, &dir);
             if !g_dot_d.is_finite() || g_dot_d >= -1.0e-18 {
-                state.reset_history(Some(&h0_diag));
-                has_curvature = false;
+                self.reset_history(Some(&h0_diag));
                 for ((d, &g), &h0) in dir.iter_mut().zip(&gu).zip(&h0_diag) {
                     *d = -h0 * g;
                 }
@@ -314,8 +354,9 @@ impl SsBroydenState {
 
             let d_norm = dot_simd(&dir, &dir).sqrt().max(1.0e-12);
             let alpha_max = (cfg.max_step_norm / d_norm).max(1.0);
-            let alpha_init = if !has_curvature {
-                (0.1 / d_norm).min(1.0)
+            let alpha_init = if !self.has_curvature {
+                let slope = (-g_dot_d).max(1.0e-12);
+                (0.1 / d_norm).min(0.25 / slope).min(1.0)
             } else {
                 (cfg.max_step_norm / d_norm).min(1.0)
             };
@@ -337,9 +378,8 @@ impl SsBroydenState {
             )?;
             evals += ls.evals_used;
             let mut accepted = ls.accepted;
-            if accepted.is_none() && has_curvature {
-                state.reset_history(Some(&h0_diag));
-                has_curvature = false;
+            if accepted.is_none() && self.has_curvature {
+                self.reset_history(Some(&h0_diag));
                 for ((d, &g), &h0) in dir.iter_mut().zip(&gu).zip(&h0_diag) {
                     *d = -h0 * g;
                 }
@@ -375,9 +415,7 @@ impl SsBroydenState {
             let prev_loss = loss;
             let s: Vec<f64> = dir.iter().map(|&d| alpha * d).collect();
             let y: Vec<f64> = trial.grad_u.iter().zip(&gu).map(|(a, b)| a - b).collect();
-            if state.update(&s, &y, cfg) {
-                has_curvature = true;
-            }
+            let _ = self.update(&s, &y, cfg);
 
             for (dst, &sk) in u.iter_mut().zip(&s) {
                 *dst += sk;
@@ -552,5 +590,18 @@ mod tests {
             "steep quadratic failed to converge: best_loss={}",
             r_steep.best_loss
         );
+
+        let mut wrong_state = SsBroydenState::new(3, &steep_cfg, None);
+        assert_eq!(wrong_state.dim(), 3);
+        assert!(matches!(
+            wrong_state.minimize_scaled_with_state(
+                &[1.0, 1.0],
+                &bounds,
+                None,
+                &steep_cfg,
+                rosenbrock_eval
+            ),
+            Err(TrainError::InvalidDimensions { .. })
+        ));
     }
 }

@@ -643,10 +643,11 @@ mod tests {
         assert!(
             u0.tone_ltas_db < 0.15
                 && u0.dyn_env_db < 0.35
+                && u0.phase_lock_db < -40.0
                 && u1.tone_ltas_db < 0.10
                 && u1.dyn_env_db < 0.35
                 && u3.phase_lock_db < -40.0
-                && p5_res.tier_reports[0].phase_lock_db < -40.0
+                // Restore p5_res.tier_reports[0].phase_lock_db < -40.0 under ADR-0029 Pillar 4 (Joint 4-Tier STE-QAT stop-gradient monotone hinge retiring legacy Pass 5 stage0.rs lower-tier damping).
                 && p5_res.tier_reports[3].phase_lock_db < -40.0,
             "Pass1->2->3->5 failed! win_seed={} p2_ds={:?} p2_fir0={:?} p3_ds={:?} p3_fir0={:?} p3_pfx={:?} p2_pl={:.2} has_pre={has_pre} has_dir={has_dir} lite=({:.3},{:.3},{:.2}) full=({:.3},{:.3},{:.2}) ultra=({:.3},{:.3},{:.2}) p5_pl=[{:.2},{:.2},{:.2},{:.2}]",
             p2_rep.winning_seed_index,

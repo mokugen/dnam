@@ -7,7 +7,7 @@ use dnam_kernels::SONA_V4_INTERBLOCK_TILES;
 use crate::error::TrainError;
 use crate::linalg::adamw::apply_arena_scoped_pcgrad;
 use crate::linalg::coords::ScaledCoordSpace;
-use crate::perceptual::loss::{SharedUattLossEvaluator, UattLossWeights};
+use crate::perceptual::loss::{SharedUattLossEvaluator, UattDomainRawLoss, UattLossWeights};
 use crate::runner::TrainRunner;
 
 use super::super::model::{SonaModelF64, StereoTrainingPairs};
@@ -120,7 +120,7 @@ pub(super) struct MatryoshkaEvalCtx<'a> {
     pub runner: &'a TrainRunner,
     pub pairs: StereoTrainingPairs<'a>,
     pub loss_eval: &'a SharedUattLossEvaluator,
-    pub weights: UattLossWeights,
+    pub tier_weights: [UattLossWeights; 4],
     pub layout: &'a ThetaLayout,
     pub space_jac: Option<(&'a ScaledCoordSpace<'a>, &'a [f64])>,
     pub max_tier: usize,
@@ -133,6 +133,7 @@ pub(super) struct MatryoshkaEvalOutcome {
     pub joint_loss: f64,
     pub tier_losses: [f64; 4],
     pub tier_phase_lock_db: [f64; 4],
+    pub tier_raws: [UattDomainRawLoss; 4],
     pub grad_out: Vec<f64>,
 }
 
@@ -152,6 +153,7 @@ pub(super) fn eval_joint_matryoshka_and_grad(
     let mut joint_loss = 0.0_f64;
     let mut tier_losses = [0.0_f64; 4];
     let mut tier_phase_lock_db = [0.0_f64; 4];
+    let mut tier_raws = [UattDomainRawLoss::default(); 4];
     let mut tier_grads: [Vec<f64>; 4] = Default::default();
     let mut gl = if need_grad {
         vec![0.0_f64; n]
@@ -179,19 +181,20 @@ pub(super) fn eval_joint_matryoshka_and_grad(
             q_t,
             need_grad,
         )?;
+        let tw = &ctx.tier_weights[ti];
         let bd = if need_grad {
             gl.fill(0.0);
             gr.fill(0.0);
             ctx.loss_eval.eval_and_adjoint(
                 &buf.pred_l,
                 &buf.pred_r,
-                &ctx.weights,
+                tw,
                 Some(&mut gl),
                 Some(&mut gr),
             )?
         } else {
             ctx.loss_eval
-                .eval_and_adjoint(&buf.pred_l, &buf.pred_r, &ctx.weights, None, None)?
+                .eval_and_adjoint(&buf.pred_l, &buf.pred_r, tw, None, None)?
         };
         let lt = if bd.total.is_finite() {
             bd.total.max(0.0)
@@ -199,7 +202,8 @@ pub(super) fn eval_joint_matryoshka_and_grad(
             1.0e12
         };
         tier_losses[ti] = lt;
-        tier_phase_lock_db[ti] = 10.0 * bd.phase_lock.max(1.0e-12).log10();
+        tier_phase_lock_db[ti] = bd.phase_lock_db();
+        tier_raws[ti] = bd.raw;
         joint_loss += wt * (lt + MATRYOSHKA_LOG_EPS).ln();
 
         if need_grad {
@@ -261,6 +265,7 @@ pub(super) fn eval_joint_matryoshka_and_grad(
         joint_loss,
         tier_losses,
         tier_phase_lock_db,
+        tier_raws,
         grad_out,
     })
 }
@@ -322,9 +327,15 @@ mod tests {
         model.core_quads[4].tone_dir = [0.4; 4];
         model.w_ro[16][6] = 0.15;
         model.w_ro[16][7] = -0.15;
-        let loss_eval = SharedUattLossEvaluator::new_with_noise_pair(
-            &tgt_l,
-            &tgt_r,
+        let pairs = StereoTrainingPairs {
+            in_l: &in_l,
+            in_r: &in_r,
+            target_l: &tgt_l,
+            target_r: &tgt_r,
+        };
+        let loss_eval = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
+            pairs,
+            None,
             None,
             UattLossConfig {
                 sample_rate_hz: 48_000.0,
@@ -337,14 +348,9 @@ mod tests {
         let (theta0, bounds) = layout.pack(&model);
         let ctx = MatryoshkaEvalCtx {
             runner: &runner,
-            pairs: StereoTrainingPairs {
-                in_l: &in_l,
-                in_r: &in_r,
-                target_l: &tgt_l,
-                target_r: &tgt_r,
-            },
+            pairs,
             loss_eval: &loss_eval,
-            weights: UattLossWeights::homotopy_at(0.5),
+            tier_weights: [UattLossWeights::homotopy_at(0.5); 4],
             layout: &layout,
             space_jac: None,
             max_tier: 1,

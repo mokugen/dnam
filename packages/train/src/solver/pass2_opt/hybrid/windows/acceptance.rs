@@ -1,0 +1,290 @@
+//! Multi-domain unweighted `UATT_Score` capsule evaluation and non-regression acceptance gates
+//! (`ADR-0029`, `ref[train.pipeline.backbone-trajectory-opt]`).
+
+use dnam_vm::Tier;
+
+use crate::error::TrainError;
+use crate::perceptual::loss::dual_weights::{
+    MAX_ULTRA_UATT_SCORE_REGRESSION_DB, N_DUAL_DOMAINS, ULTRA_DOMAIN_NON_REGRESSION_RATIO_CAP,
+    domain_ratios, uatt_max_ratio, uatt_score_db,
+};
+use crate::perceptual::loss::{UattDomainRawLoss, UattLossWeights};
+
+use super::HybridCtx;
+use crate::solver::model::SonaModelF64;
+use crate::solver::pass2_opt::eval::eval_model_pass2_audio_with_checkpoints;
+use crate::solver::pass2_opt::matryoshka::{
+    MatryoshkaEvalCtx, eval_joint_matryoshka_and_grad, normalized_tier_weights,
+};
+use crate::solver::pass2_opt::theta::{TIER_QUADS, ThetaLayout};
+use crate::solver::pass2_opt::varpro_sync::materialize_tier_view;
+
+/// Multi-domain capsule metrics evaluated from unweighted per-domain UATT residuals.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::solver::pass2_opt) struct UattCapsuleMetrics {
+    pub accept_obj: f64,
+    pub top_tier_loss: f64,
+    pub top_tier_phase_lock_db: f64,
+    pub top_tier_uatt_score_db: f64,
+    pub top_tier_max_ratio: f64,
+    pub top_tier_raw: UattDomainRawLoss,
+    pub all_tier_raws: [UattDomainRawLoss; 4],
+    pub active_mask: [bool; N_DUAL_DOMAINS],
+    pub top_tier: Tier,
+}
+
+#[inline]
+#[must_use]
+pub(in crate::solver::pass2_opt) const fn tier_for_index(ti: usize) -> Tier {
+    match ti {
+        0 => Tier::Lite,
+        1 => Tier::Full,
+        2 => Tier::Pro,
+        _ => Tier::Ultra,
+    }
+}
+
+/// Returns `true` when candidate [`UattCapsuleMetrics`] satisfy:
+/// 1. Composite unweighted nested Matryoshka `UattScore` improvement (or non-regression),
+/// 2. Top-tier `UattScore` regression bounded by [`MAX_ULTRA_UATT_SCORE_REGRESSION_DB`] (`0.25 dB`), and
+/// 3. Single-domain non-regression guard: no previously passing (`ratio <= 1.0`) domain blows
+///    out past [`ULTRA_DOMAIN_NON_REGRESSION_RATIO_CAP`] (`1.25`).
+#[inline]
+#[must_use]
+pub(in crate::solver::pass2_opt) fn is_pass2_metrics_acceptable(
+    baseline: UattCapsuleMetrics,
+    cand: UattCapsuleMetrics,
+    _use_joint: bool,
+    strict_obj: bool,
+) -> bool {
+    if !cand.accept_obj.is_finite()
+        || !cand.top_tier_loss.is_finite()
+        || !cand.top_tier_uatt_score_db.is_finite()
+        || !cand.top_tier_max_ratio.is_finite()
+    {
+        return false;
+    }
+    let obj_ok = !baseline.accept_obj.is_finite()
+        || if strict_obj {
+            cand.accept_obj < baseline.accept_obj
+        } else {
+            cand.accept_obj <= baseline.accept_obj
+        };
+    let top_uatt_ok = !baseline.top_tier_uatt_score_db.is_finite()
+        || cand.top_tier_uatt_score_db
+            <= baseline.top_tier_uatt_score_db + MAX_ULTRA_UATT_SCORE_REGRESSION_DB;
+
+    let base_ratios = domain_ratios(
+        baseline.top_tier,
+        &baseline.top_tier_raw,
+        baseline.active_mask,
+    );
+    let cand_ratios = domain_ratios(cand.top_tier, &cand.top_tier_raw, cand.active_mask);
+    let mut domain_guard_ok = true;
+    for d in 0..N_DUAL_DOMAINS {
+        if cand.active_mask[d] && !cand_ratios[d].is_finite() {
+            return false;
+        }
+        if baseline.active_mask[d]
+            && cand.active_mask[d]
+            && base_ratios[d].is_finite()
+            && base_ratios[d] <= 1.0
+            && cand_ratios[d] > ULTRA_DOMAIN_NON_REGRESSION_RATIO_CAP
+        {
+            domain_guard_ok = false;
+            break;
+        }
+    }
+
+    obj_ok && top_uatt_ok && domain_guard_ok
+}
+
+/// Evaluates unweighted multi-domain metrics across tier prefix `0..=eval_ti`.
+/// When `use_joint` is active and `eval_ti > 0`, `accept_obj` is the unweighted nested Matryoshka
+/// composite $\sum_t \tilde{w}_t \mathrm{UattScore}_t$ (invariant to dual multiplier changes).
+pub(in crate::solver::pass2_opt) fn eval_tier_prefix_metrics(
+    ctx: &HybridCtx<'_>,
+    model: &SonaModelF64,
+    eval_ti: usize,
+    use_joint: bool,
+    tier_weights: [UattLossWeights; 4],
+) -> Result<UattCapsuleMetrics, TrainError> {
+    let ti = eval_ti.min(3);
+    let top_tier = tier_for_index(ti);
+    let active_mask = ctx.full_loss.active_domain_mask();
+
+    if use_joint && ti > 0 {
+        let layout = ThetaLayout::for_tier_from_model(model, ti, false, false, ctx.max_tau);
+        let out = eval_joint_matryoshka_and_grad(
+            &MatryoshkaEvalCtx {
+                runner: ctx.runner,
+                pairs: ctx.pairs,
+                loss_eval: ctx.full_loss,
+                tier_weights,
+                layout: &layout,
+                space_jac: None,
+                max_tier: ti,
+                use_pcgrad: false,
+            },
+            model,
+            false,
+        )?;
+        let nwt = normalized_tier_weights(ti);
+        let mut accept_obj = 0.0_f64;
+        for t in 0..=ti {
+            let wt = nwt[t];
+            if wt <= 0.0 {
+                continue;
+            }
+            let sc = uatt_score_db(tier_for_index(t), &out.tier_raws[t], active_mask);
+            if !sc.is_finite() {
+                accept_obj = f64::INFINITY;
+                break;
+            }
+            accept_obj += wt * sc;
+        }
+        let top_raw = out.tier_raws[ti];
+        let top_loss = if out.tier_losses[ti].is_finite() {
+            out.tier_losses[ti]
+        } else {
+            f64::INFINITY
+        };
+        let top_score = uatt_score_db(top_tier, &top_raw, active_mask);
+        let top_ratio = uatt_max_ratio(top_tier, &top_raw, active_mask);
+        return Ok(UattCapsuleMetrics {
+            accept_obj,
+            top_tier_loss: top_loss,
+            top_tier_phase_lock_db: out.tier_phase_lock_db[ti],
+            top_tier_uatt_score_db: top_score,
+            top_tier_max_ratio: top_ratio,
+            top_tier_raw: top_raw,
+            all_tier_raws: out.tier_raws,
+            active_mask,
+            top_tier,
+        });
+    }
+
+    let n = ctx.pairs.aligned_len();
+    let q_t = TIER_QUADS[ti];
+    let view = materialize_tier_view(model, ti);
+    let buf = eval_model_pass2_audio_with_checkpoints(
+        ctx.runner,
+        &view,
+        &ctx.pairs.in_l[..n],
+        &ctx.pairs.in_r[..n],
+        q_t,
+        false,
+    )?;
+    let bd =
+        ctx.full_loss
+            .eval_and_adjoint(&buf.pred_l, &buf.pred_r, &tier_weights[ti], None, None)?;
+    let total = if bd.total.is_finite() {
+        bd.total
+    } else {
+        f64::INFINITY
+    };
+    let top_score = uatt_score_db(top_tier, &bd.raw, active_mask);
+    let top_ratio = uatt_max_ratio(top_tier, &bd.raw, active_mask);
+    let mut all_tier_raws = [UattDomainRawLoss::default(); 4];
+    all_tier_raws[ti] = bd.raw;
+    Ok(UattCapsuleMetrics {
+        accept_obj: top_score,
+        top_tier_loss: total,
+        top_tier_phase_lock_db: bd.phase_lock_db(),
+        top_tier_uatt_score_db: top_score,
+        top_tier_max_ratio: top_ratio,
+        top_tier_raw: bd.raw,
+        all_tier_raws,
+        active_mask,
+        top_tier,
+    })
+}
+
+/// Evaluates full-capsule unweighted multi-domain metrics across `0..=ctx.max_tier`.
+pub(in crate::solver::pass2_opt) fn eval_full_capsule_metrics(
+    ctx: &HybridCtx<'_>,
+    model: &SonaModelF64,
+    use_joint: bool,
+    tier_weights: [UattLossWeights; 4],
+) -> Result<UattCapsuleMetrics, TrainError> {
+    eval_tier_prefix_metrics(ctx, model, ctx.max_tier, use_joint, tier_weights)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::perceptual::loss::dual_weights::tier_budget_variances;
+
+    fn make_metrics(
+        accept_obj: f64,
+        top_loss: f64,
+        domain_ratio_overrides: &[(usize, f64)],
+    ) -> UattCapsuleMetrics {
+        let mask = [true; N_DUAL_DOMAINS];
+        let vars = tier_budget_variances(Tier::Ultra);
+        let mut arr = [0.1_f64; N_DUAL_DOMAINS];
+        for (d, v) in arr.iter_mut().enumerate() {
+            *v *= vars[d];
+        }
+        for &(d, ratio) in domain_ratio_overrides {
+            arr[d] = ratio * vars[d];
+        }
+        let raw = UattDomainRawLoss::from_dual_array(&arr);
+        let score = uatt_score_db(Tier::Ultra, &raw, mask);
+        let max_ratio = uatt_max_ratio(Tier::Ultra, &raw, mask);
+        UattCapsuleMetrics {
+            accept_obj,
+            top_tier_loss: top_loss,
+            top_tier_phase_lock_db: 10.0 * raw.phase_lock.max(1.0e-12).log10(),
+            top_tier_uatt_score_db: score,
+            top_tier_max_ratio: max_ratio,
+            top_tier_raw: raw,
+            all_tier_raws: [raw; 4],
+            active_mask: mask,
+            top_tier: Tier::Ultra,
+        }
+    }
+
+    #[test]
+    fn test_acceptance_pareto_tradeoff_vs_single_domain_and_score_collapse() {
+        // Baseline: PhaseLock deep inside Ultra budget (ratio 0.02, ~-41 dB), LTAS slightly over (ratio 2.0).
+        let base = make_metrics(-2.0, 10.0, &[(0, 0.02), (1, 2.0)]);
+
+        // Genuine Pareto tradeoff: LTAS drops from 2.0 -> 0.25, PhaseLock trades 0.02 -> 0.50 (<= 1.25).
+        let pareto_ok = make_metrics(-4.0, 6.0, &[(0, 0.50), (1, 0.25)]);
+        assert!(is_pass2_metrics_acceptable(base, pareto_ok, true, true));
+
+        // Single-domain collapse: previously passing domain PhaseLock (ratio <= 1.0) jumps to 1.40 (> 1.25).
+        let domain_collapse = make_metrics(-3.0, 7.0, &[(0, 1.40), (1, 0.10)]);
+        assert!(!is_pass2_metrics_acceptable(
+            base,
+            domain_collapse,
+            true,
+            false
+        ));
+
+        // Composite UattScore regression > 0.25 dB rejected even when accept_obj improves.
+        let score_regress = make_metrics(
+            -2.5,
+            8.0,
+            &[(1, 3.0), (2, 1.5), (3, 1.5), (4, 1.5), (5, 1.5)],
+        );
+        assert!(
+            score_regress.top_tier_uatt_score_db
+                > base.top_tier_uatt_score_db + MAX_ULTRA_UATT_SCORE_REGRESSION_DB
+        );
+        assert!(!is_pass2_metrics_acceptable(
+            base,
+            score_regress,
+            true,
+            false
+        ));
+
+        // Non-finite candidate rejected; equal accept_obj obeys strict_obj flag.
+        let mut nan_cand = pareto_ok;
+        nan_cand.top_tier_loss = f64::NAN;
+        assert!(!is_pass2_metrics_acceptable(base, nan_cand, true, false));
+        assert!(is_pass2_metrics_acceptable(base, base, false, false));
+        assert!(!is_pass2_metrics_acceptable(base, base, false, true));
+    }
+}

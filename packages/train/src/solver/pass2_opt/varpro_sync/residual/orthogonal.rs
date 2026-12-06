@@ -549,9 +549,14 @@ mod tests {
             })
             .collect();
 
-        let loss_eval = SharedUattLossEvaluator::new_with_noise_pair(
-            &tgt_l,
-            &tgt_r,
+        let loss_eval = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
+            StereoTrainingPairs {
+                in_l: &in_l,
+                in_r: &in_r,
+                target_l: &tgt_l,
+                target_r: &tgt_r,
+            },
+            None,
             None,
             UattLossConfig {
                 sample_rate_hz: 48_000.0,

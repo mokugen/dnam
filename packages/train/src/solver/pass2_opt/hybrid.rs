@@ -8,31 +8,25 @@
 
 mod contrastive_film;
 mod phase2a;
+mod phase2b;
+mod phase2c;
 mod windows;
-
-use crate::error::TrainError;
-use crate::linalg::adamw::{AdamWConfig, AdamWState, cosine_lr_with_warmup};
-use crate::linalg::coords::ScaledCoordSpace;
-use crate::linalg::ssbroyden::{SsBroydenConfig, SsBroydenState};
-use crate::perceptual::loss::{SharedUattLossEvaluator, UattLossConfig, UattLossWeights};
-use crate::runner::TrainRunner;
 
 use dnam_vm::Tier;
 
+use crate::error::TrainError;
+use crate::perceptual::loss::{SharedUattLossEvaluator, UattLossConfig};
+use crate::perceptual::uatt::RepeatabilityBaseline;
+use crate::runner::TrainRunner;
+
 use super::super::model::{SonaModelF64, StereoTrainingPairs};
 use super::super::progress::AtomicDnprProgress;
-use super::matryoshka::{MatryoshkaEvalCtx, eval_joint_matryoshka_and_grad, expand_model_to_tier};
-use super::prescreen::{init_universal_multiscale_core_quads, tier_index_for_quads};
-use super::theta::{TIER_QUADS, has_active_op_t};
-use super::{DIMINISHING_RETURNS_DELTA_DB, Pass2OptConfig};
+use super::Pass2OptConfig;
+use super::prescreen::tier_index_for_quads;
 use phase2a::run_phase2a;
-use windows::{
-    HybridCtx, allocate_stage_steps, build_windows, eval_full_capsule_metrics,
-    eval_single_tier_with_grad, eval_tier_prefix_metrics, is_pass2_metrics_acceptable,
-    phase2_layout_for_tier, publish_progress, refresh_active_tiers_varpro,
-    refresh_lower_tiers_varpro_full, run_phase2d_guarded_qat,
-    sync_tier_overrides_readouts_from_model,
-};
+use phase2b::run_phase2b_progressive_adamw;
+use phase2c::run_phase2c_ssbroyden;
+use windows::{HybridCtx, publish_progress, run_phase2d_guarded_qat};
 
 /// Raw outcome of the hybrid Phase 2A–2D pipeline prior to timing annotation.
 pub(super) struct HybridRunOutcome {
@@ -45,490 +39,30 @@ pub(super) struct HybridRunOutcome {
     pub winning_seed_index: usize,
 }
 
-fn maybe_update_stage_best(
-    single_chunk: bool,
-    cand_loss: f64,
-    work_model: &SonaModelF64,
-    best_stage_loss: &mut f64,
-    best_stage_model: &mut SonaModelF64,
-) {
-    if !cand_loss.is_finite() {
-        return;
-    }
-    if single_chunk {
-        if cand_loss < *best_stage_loss {
-            *best_stage_loss = cand_loss;
-            *best_stage_model = work_model.clone();
-        }
-    } else if !best_stage_loss.is_finite() || cand_loss <= 2.5 * (*best_stage_loss) + 0.5 {
-        *best_stage_loss = (*best_stage_loss).min(cand_loss);
-        *best_stage_model = work_model.clone();
-    }
-}
-
-fn run_phase2b_progressive_adamw(
-    ctx: &HybridCtx<'_>,
-    model: &mut SonaModelF64,
-    global_epochs: &mut usize,
-    linear_only: bool,
-    keep_clean_quad0: bool,
-) -> Result<(f64, f64, f64), TrainError> {
-    let use_joint = ctx.config.use_progressive_matryoshka && ctx.max_tier > 0;
-    let stages: Vec<usize> = if linear_only || !use_joint {
-        vec![ctx.max_tier]
-    } else {
-        (0..=ctx.max_tier).collect()
-    };
-    let mut total_steps = if ctx.fast_mode {
-        ctx.config
-            .adamw_steps
-            .min(ctx.config.max_epochs.max(2) * 4)
-            .max(stages.len() * 3)
-    } else {
-        ctx.config.adamw_steps.max(stages.len() * 4)
-    };
-    if linear_only {
-        total_steps = total_steps.min(16);
-    }
-    let stage_plan = allocate_stage_steps(&stages, total_steps);
-    let chunks = build_windows(ctx, ctx.config.chunk_frames, 4)?;
-    let refresh_every = ctx.config.varpro_refresh_interval.max(1);
-
-    let init_m =
-        eval_full_capsule_metrics(ctx, model, use_joint, UattLossWeights::homotopy_at(1.0))?;
-    let initial_snapshot = model.clone();
-
-    let adamw_cfg = AdamWConfig {
-        lr_max: if ctx.has_contrastive() {
-            3.0e-3
-        } else {
-            6.0e-3
-        },
-        lr_min: if ctx.has_contrastive() {
-            1.0e-4
-        } else {
-            5.0e-4
-        },
-        warmup_steps: (total_steps / 10).min(4),
-        beta1: 0.9,
-        beta2: 0.999,
-        eps: 1.0e-8,
-        weight_decay: 0.0,
-        grad_clip_norm: 10.0,
-    };
-
-    if !linear_only
-        && !keep_clean_quad0
-        && use_joint
-        && model.core_quads[1..]
-            .iter()
-            .all(|q| q.adaa_drive.iter().all(|&d| d.abs() < 1.0e-9))
-    {
-        init_universal_multiscale_core_quads(model, ctx.config.sample_rate_hz);
-    }
-
-    let single_chunk = chunks.len() == 1;
-    let mut global_step = 0_usize;
-    let mut prev_stage: Option<usize> = None;
-    for (stage_ti, stage_steps) in stage_plan {
-        if let Some(pt) = prev_stage {
-            expand_model_to_tier(model, pt, stage_ti);
-            refresh_active_tiers_varpro(
-                ctx,
-                None,
-                UattLossWeights::homotopy_at(0.5),
-                model,
-                stage_ti,
-                false,
-            )?;
-        }
-        prev_stage = Some(stage_ti);
-
-        let stage_entry_model = model.clone();
-        let stage_entry_m = eval_tier_prefix_metrics(
-            ctx,
-            model,
-            stage_ti,
-            use_joint,
-            UattLossWeights::homotopy_at(1.0),
-        )?;
-
-        let q_t = TIER_QUADS[stage_ti];
-        let has_op_t = has_active_op_t(model, q_t);
-        let include_extras = has_op_t || model.active_kautz_pairs > 0;
-        let include_readouts = true;
-        let layout = phase2_layout_for_tier(
-            model,
-            stage_ti,
-            linear_only,
-            include_extras,
-            include_readouts,
-            ctx.max_tau,
-            ctx.kautz_r_max,
-        );
-        let (init_phys, bounds) = layout.pack(model);
-        let scales = layout.coord_scales(chunks[0].len());
-        let (space, mut u) = ScaledCoordSpace::new(
-            "run_phase2b_progressive_adamw",
-            &init_phys,
-            &bounds,
-            Some(&scales),
-        )?;
-        let ro_mask = layout.readout_coupled_mask();
-        let dim = layout.dim();
-        let mut x = vec![0.0_f64; dim];
-        let mut jac = vec![0.0_f64; dim];
-        let mut gu = vec![0.0_f64; dim];
-        let mut adamw = AdamWState::new(dim);
-
-        let mut work_model = model.clone();
-        let mut best_stage_model = model.clone();
-        let mut best_stage_loss = f64::INFINITY;
-
-        for local_step in 0..stage_steps {
-            let p = (global_step as f64) / ((total_steps.saturating_sub(1)).max(1) as f64);
-            let weights = UattLossWeights::homotopy_at(p);
-            let win = &chunks[global_step % chunks.len()];
-            let pairs_w = win.pairs(ctx.pairs);
-            let loss_w = win.loss(ctx.full_loss);
-
-            space.decode(&u, &mut x, &mut jac);
-            layout.unpack(&x, &mut work_model);
-            sync_tier_overrides_readouts_from_model(&mut work_model, stage_ti);
-            let step_loss = if use_joint && stage_ti > 0 {
-                let res = eval_joint_matryoshka_and_grad(
-                    &MatryoshkaEvalCtx {
-                        runner: ctx.runner,
-                        pairs: pairs_w,
-                        loss_eval: loss_w,
-                        weights,
-                        layout: &layout,
-                        space_jac: Some((&space, &jac)),
-                        max_tier: stage_ti,
-                        use_pcgrad: ctx.config.use_pcgrad,
-                    },
-                    &work_model,
-                    true,
-                )?;
-                if ctx.config.use_pcgrad {
-                    gu.copy_from_slice(&res.grad_out);
-                } else {
-                    space.pullback_grad(&res.grad_out, &jac, &mut gu);
-                }
-                res.joint_loss
-            } else {
-                let (l_val, gx) = eval_single_tier_with_grad(
-                    ctx,
-                    win,
-                    &work_model,
-                    weights,
-                    Some(&layout),
-                    stage_ti,
-                )?;
-                space.pullback_grad(&gx, &jac, &mut gu);
-                l_val
-            };
-
-            maybe_update_stage_best(
-                single_chunk,
-                step_loss,
-                &work_model,
-                &mut best_stage_loss,
-                &mut best_stage_model,
-            );
-
-            let local_warm = (((local_step + 1) as f64) / 3.0).min(1.0);
-            let lr = cosine_lr_with_warmup(global_step, total_steps, &adamw_cfg) * local_warm;
-            adamw.step_u(&mut u, &mut gu, lr, &adamw_cfg, Some(space.scales()));
-            *global_epochs += 1;
-            global_step += 1;
-
-            if (local_step + 1) % refresh_every == 0 || local_step + 1 == stage_steps {
-                space.decode(&u, &mut x, &mut jac);
-                layout.unpack(&x, &mut work_model);
-                sync_tier_overrides_readouts_from_model(&mut work_model, stage_ti);
-                let win_covers_signal = win.len() * 2 >= ctx.pairs.aligned_len();
-                if win_covers_signal {
-                    refresh_active_tiers_varpro(
-                        ctx,
-                        Some(win),
-                        weights,
-                        &mut work_model,
-                        stage_ti,
-                        use_joint,
-                    )?;
-                    adamw.reset_moments_mask(&ro_mask);
-                    if include_readouts {
-                        let (re_x, _) = layout.pack(&work_model);
-                        space.encode(&re_x, &mut u);
-                    }
-                }
-                let post_loss = if use_joint && stage_ti > 0 {
-                    eval_joint_matryoshka_and_grad(
-                        &MatryoshkaEvalCtx {
-                            runner: ctx.runner,
-                            pairs: pairs_w,
-                            loss_eval: loss_w,
-                            weights,
-                            layout: &layout,
-                            space_jac: None,
-                            max_tier: stage_ti,
-                            use_pcgrad: false,
-                        },
-                        &work_model,
-                        false,
-                    )?
-                    .joint_loss
-                } else {
-                    eval_single_tier_with_grad(ctx, win, &work_model, weights, None, stage_ti)?.0
-                };
-                maybe_update_stage_best(
-                    single_chunk,
-                    post_loss,
-                    &work_model,
-                    &mut best_stage_loss,
-                    &mut best_stage_model,
-                );
-            }
-
-            let perm = ((global_step * 500) / total_steps.max(1)).clamp(50, 500) as u16;
-            publish_progress(
-                ctx.progress,
-                perm,
-                global_step,
-                total_steps,
-                best_stage_loss,
-                Tier::Ultra,
-            );
-        }
-
-        let stage_end_m = eval_tier_prefix_metrics(
-            ctx,
-            &best_stage_model,
-            stage_ti,
-            use_joint,
-            UattLossWeights::homotopy_at(1.0),
-        )?;
-        if stage_end_m.0.is_finite()
-            && (!stage_entry_m.0.is_finite() || stage_end_m.0 <= stage_entry_m.0)
-        {
-            *model = best_stage_model;
-        } else {
-            *model = stage_entry_model;
-        }
-    }
-
-    refresh_active_tiers_varpro(
-        ctx,
-        None,
-        UattLossWeights::homotopy_at(1.0),
-        model,
-        ctx.max_tier,
-        use_joint,
-    )?;
-    let final_m =
-        eval_full_capsule_metrics(ctx, model, use_joint, UattLossWeights::homotopy_at(1.0))?;
-    if !is_pass2_metrics_acceptable(init_m, final_m, use_joint, false) {
-        *model = initial_snapshot;
-        if use_joint {
-            refresh_lower_tiers_varpro_full(ctx, UattLossWeights::homotopy_at(1.0), model)?;
-            return eval_full_capsule_metrics(
-                ctx,
-                model,
-                use_joint,
-                UattLossWeights::homotopy_at(1.0),
-            );
-        }
-        Ok(init_m)
-    } else {
-        Ok(final_m)
-    }
-}
-
-fn run_phase2c_ssbroyden(
-    ctx: &HybridCtx<'_>,
-    model: &mut SonaModelF64,
-    global_epochs: &mut usize,
-    init_metrics: (f64, f64, f64),
-    linear_only: bool,
-) -> Result<(f64, f64, bool), TrainError> {
-    let final_ti = ctx.max_tier;
-    let use_joint = ctx.config.use_progressive_matryoshka && final_ti > 0;
-    let weights = UattLossWeights::homotopy_at(1.0);
-    let n = ctx.pairs.aligned_len();
-    let block_len = n.min(4_096);
-    let max_blocks = if ctx.config.max_epochs <= 1 {
-        1
-    } else if ctx.fast_mode {
-        if n > 8_192 { 2 } else { 1 }
-    } else if linear_only {
-        ctx.config.max_epochs.div_ceil(4).clamp(1, 4)
-    } else {
-        ctx.config.max_epochs.div_ceil(4).clamp(1, 2)
-    };
-    let blocks = build_windows(ctx, block_len, max_blocks)?;
-    let iters_per_block = if ctx.fast_mode {
-        ctx.config
-            .ssbroyden_block_iters
-            .min(ctx.config.max_epochs.clamp(4, 6))
-    } else {
-        ctx.config.ssbroyden_block_iters.clamp(4, 25)
-    };
-
-    let (mut best_obj, mut best_loss, mut best_phase_lock_db) = init_metrics;
-    let mut ultra_loss_floor = init_metrics.1;
-    let mut ultra_phase_lock_floor = init_metrics.2;
-    let mut best_model = model.clone();
-    let mut work_model = model.clone();
-    let mut prev_phase_lock_db = best_phase_lock_db;
-    let mut streak = 0_usize;
-    let mut converged = false;
-
-    for blk_idx in 0..max_blocks {
-        let win = &blocks[blk_idx % blocks.len()];
-        let pairs_w = win.pairs(ctx.pairs);
-        let loss_w = win.loss(ctx.full_loss);
-        let q_t = TIER_QUADS[final_ti];
-        let has_op_t = has_active_op_t(&work_model, q_t);
-        let include_extras = has_op_t || work_model.active_kautz_pairs > 0;
-        let include_readouts = true;
-        let layout = phase2_layout_for_tier(
-            &work_model,
-            final_ti,
-            linear_only,
-            include_extras,
-            include_readouts,
-            ctx.max_tau,
-            ctx.kautz_r_max,
-        );
-        let (init_phys, bounds) = layout.pack(&work_model);
-        let scales = layout.coord_scales(win.len());
-
-        let ssb_cfg = SsBroydenConfig {
-            max_iters: iters_per_block,
-            history_m: ctx.config.ssbroyden_history_m.clamp(16, 32),
-            dense_dim_threshold: 512,
-            broyden_phi: 0.0,
-            wolfe_c1: 1.0e-4,
-            wolfe_c2: 0.9,
-            max_line_search: 8,
-            tau_min: 1.0e-3,
-            tau_max: 1.0e3,
-            curvature_tol: 1.0e-10,
-            patience: ctx.config.diminishing_patience.max(2),
-            max_step_norm: 4.0,
-            ..SsBroydenConfig::default()
-        };
-
-        let mut cand_model = work_model.clone();
-        let res = SsBroydenState::minimize_scaled(
-            &init_phys,
-            &bounds,
-            Some(&scales),
-            &ssb_cfg,
-            |cand_x, grad_opt| {
-                layout.unpack(cand_x, &mut cand_model);
-                sync_tier_overrides_readouts_from_model(&mut cand_model, final_ti);
-                if use_joint {
-                    let out = eval_joint_matryoshka_and_grad(
-                        &MatryoshkaEvalCtx {
-                            runner: ctx.runner,
-                            pairs: pairs_w,
-                            loss_eval: loss_w,
-                            weights,
-                            layout: &layout,
-                            space_jac: None,
-                            max_tier: final_ti,
-                            use_pcgrad: false,
-                        },
-                        &cand_model,
-                        grad_opt.is_some(),
-                    )?;
-                    if let Some(g_dst) = grad_opt {
-                        g_dst.copy_from_slice(&out.grad_out);
-                    }
-                    Ok(out.joint_loss)
-                } else {
-                    let g_layout = grad_opt.as_ref().map(|_| &layout);
-                    let (loss_val, gx) = eval_single_tier_with_grad(
-                        ctx,
-                        win,
-                        &cand_model,
-                        weights,
-                        g_layout,
-                        final_ti,
-                    )?;
-                    if let Some(g_dst) = grad_opt {
-                        g_dst.copy_from_slice(&gx);
-                    }
-                    Ok(loss_val)
-                }
-            },
-        )?;
-        *global_epochs += res.iters_run.max(1);
-
-        layout.unpack(&res.best_params, &mut cand_model);
-        sync_tier_overrides_readouts_from_model(&mut cand_model, final_ti);
-        if !ctx.has_contrastive() {
-            refresh_active_tiers_varpro(ctx, None, weights, &mut cand_model, final_ti, use_joint)?;
-        }
-        let (cand_obj, cand_loss, cand_phase_lock_db) =
-            eval_full_capsule_metrics(ctx, &cand_model, use_joint, weights)?;
-        let accepted = is_pass2_metrics_acceptable(
-            (best_obj, ultra_loss_floor, ultra_phase_lock_floor),
-            (cand_obj, cand_loss, cand_phase_lock_db),
-            use_joint,
-            true,
-        );
-        if accepted {
-            best_obj = cand_obj;
-            best_loss = cand_loss;
-            best_phase_lock_db = cand_phase_lock_db;
-            ultra_loss_floor = ultra_loss_floor.min(cand_loss);
-            ultra_phase_lock_floor = ultra_phase_lock_floor.min(cand_phase_lock_db);
-            best_model = cand_model.clone();
-            work_model = cand_model;
-        } else {
-            work_model = best_model.clone();
-        }
-
-        if prev_phase_lock_db.is_finite()
-            && (prev_phase_lock_db - cand_phase_lock_db).abs() < DIMINISHING_RETURNS_DELTA_DB
-        {
-            streak += 1;
-        } else {
-            streak = 0;
-        }
-        prev_phase_lock_db = cand_phase_lock_db;
-        let perm = 500 + (((blk_idx + 1) * 400) / max_blocks) as u16;
-        publish_progress(
-            ctx.progress,
-            perm,
-            blk_idx + 1,
-            max_blocks,
-            best_loss,
-            Tier::Ultra,
-        );
-        if streak >= ctx.config.diminishing_patience {
-            converged = true;
-            break;
-        }
-    }
-
-    *model = best_model;
-    Ok((best_loss, best_phase_lock_db, converged))
+/// Input bundle for [`run_hybrid_pass2_optimize`].
+pub(super) struct HybridPass2Input<'a> {
+    pub pairs: StereoTrainingPairs<'a>,
+    pub noise_pair: Option<(&'a [f64], &'a [f64])>,
+    pub repeatability: Option<&'a RepeatabilityBaseline>,
+    pub contrastive: Option<super::ContrastiveStemsSpec<'a>>,
+    pub config: Pass2OptConfig,
+    pub progress: Option<&'a AtomicDnprProgress>,
 }
 
 /// Executes the complete 4-phase hybrid Pass-2 solver (`Phase 2A..2D`).
 pub(super) fn run_hybrid_pass2_optimize(
     runner: &TrainRunner,
     model: &mut SonaModelF64,
-    pairs: StereoTrainingPairs<'_>,
-    noise_pair: Option<(&[f64], &[f64])>,
-    contrastive: Option<super::ContrastiveStemsSpec<'_>>,
-    config: Pass2OptConfig,
-    progress: Option<&AtomicDnprProgress>,
+    input: HybridPass2Input<'_>,
 ) -> Result<HybridRunOutcome, TrainError> {
+    let HybridPass2Input {
+        pairs,
+        noise_pair,
+        repeatability,
+        contrastive,
+        config,
+        progress,
+    } = input;
     let n = pairs.aligned_len();
     if n == 0 {
         return Err(TrainError::InvalidDimensions {
@@ -551,22 +85,31 @@ pub(super) fn run_hybrid_pass2_optimize(
         config.sample_rate_hz,
     );
 
+    let clipped_pairs = StereoTrainingPairs {
+        in_l: &pairs.in_l[..n],
+        in_r: &pairs.in_r[..n],
+        target_l: &pairs.target_l[..n],
+        target_r: &pairs.target_r[..n],
+    };
     let clipped_noise = noise_pair.map(|(nl, nr)| (&nl[..n], &nr[..n]));
-    let full_loss = SharedUattLossEvaluator::new_with_noise_pair(
-        &pairs.target_l[..n],
-        &pairs.target_r[..n],
+    let full_loss = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
+        clipped_pairs,
         clipped_noise,
+        repeatability,
         UattLossConfig {
             sample_rate_hz: config.sample_rate_hz,
             warmup,
+            single_input: config.single_input,
+            is_stereo: config.is_stereo,
             ..UattLossConfig::default()
         },
     )?;
 
     let ctx = HybridCtx {
         runner,
-        pairs,
+        pairs: clipped_pairs,
         noise_pair: clipped_noise,
+        repeatability,
         full_loss: &full_loss,
         config,
         warmup,
@@ -590,13 +133,20 @@ pub(super) fn run_hybrid_pass2_optimize(
             48_000.0
         };
         let c_ctx = contrastive_film::ContrastiveFilmContext::from_specs(
-            &ctx.pairs.in_l[..n_aligned],
-            &ctx.pairs.in_r[..n_aligned],
-            &ctx.pairs.target_l[..n_aligned],
-            &ctx.pairs.target_r[..n_aligned],
+            StereoTrainingPairs {
+                in_l: &ctx.pairs.in_l[..n_aligned],
+                in_r: &ctx.pairs.in_r[..n_aligned],
+                target_l: &ctx.pairs.target_l[..n_aligned],
+                target_r: &ctx.pairs.target_r[..n_aligned],
+            },
             &spec,
-            sr,
-            ctx.warmup,
+            contrastive_film::ContrastiveLossSpec {
+                sample_rate_hz: sr,
+                warmup: ctx.warmup,
+                repeatability: ctx.repeatability,
+                single_input: ctx.config.single_input,
+                is_stereo: ctx.config.is_stereo,
+            },
         )?;
         if c_ctx.has_representatives() {
             Some(c_ctx)
@@ -623,7 +173,7 @@ pub(super) fn run_hybrid_pass2_optimize(
             keep_clean_quad0,
         )?
     };
-    let (phase2c_loss, phase2c_phase_lock_db, converged) = run_phase2c_ssbroyden(
+    let (phase2c_metrics, converged) = run_phase2c_ssbroyden(
         &ctx,
         &mut work_model,
         &mut epochs_run,
@@ -635,8 +185,8 @@ pub(super) fn run_hybrid_pass2_optimize(
         run_phase2d_guarded_qat(
             &ctx,
             &mut work_model,
-            phase2c_loss,
-            phase2c_phase_lock_db,
+            phase2c_metrics.top_tier_loss,
+            phase2c_metrics.top_tier_phase_lock_db,
             linear_only,
         )?;
 
@@ -667,9 +217,11 @@ mod tests {
     use super::super::eval::eval_model_pass2_audio;
     use super::super::prescreen::generate_generic_sobol_seeds_with_offset;
     use super::super::run_pass2_optimize;
+    use super::super::theta::TIER_QUADS;
     use super::super::varpro_sync::materialize_tier_view;
     use super::*;
     use crate::losses::canonical_ltas_33_centers_hz;
+    use crate::perceptual::loss::{SharedUattLossEvaluator, UattLossConfig, UattLossWeights};
     use crate::solver::pass1_probe::{Pass1ProbeConfig, run_pass1_probe_with_hint};
 
     fn render_nonlinear_multimode_target(in_l: &[f64], in_r: &[f64]) -> (Vec<f64>, Vec<f64>) {
@@ -766,9 +318,15 @@ mod tests {
         .unwrap()
         .model;
 
-        let loss_eval = SharedUattLossEvaluator::new_with_noise_pair(
-            &tgt_l,
-            &tgt_r,
+        let pairs = StereoTrainingPairs {
+            in_l: &in_l,
+            in_r: &in_r,
+            target_l: &tgt_l,
+            target_r: &tgt_r,
+        };
+        let loss_eval = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
+            pairs,
+            None,
             None,
             UattLossConfig {
                 sample_rate_hz: 48_000.0,
@@ -783,13 +341,6 @@ mod tests {
         let s1 = generate_generic_sobol_seeds_with_offset(32, 48_000.0, seed_offsets[1]);
         let s2 = generate_generic_sobol_seeds_with_offset(32, 48_000.0, seed_offsets[2]);
         assert!(s0 != s1 && s1 != s2 && s0 != s2);
-
-        let pairs = StereoTrainingPairs {
-            in_l: &in_l,
-            in_r: &in_r,
-            target_l: &tgt_l,
-            target_r: &tgt_r,
-        };
 
         let mut ultra_phase_locks = [0.0_f64; 3];
         let mut pre3_ultra_phase_locks = [0.0_f64; 3];
@@ -813,6 +364,7 @@ mod tests {
                 use_pcgrad: true,
                 ssbroyden_block_iters: 6,
                 ssbroyden_history_m: 16,
+                ..Pass2OptConfig::default()
             };
             let rep = run_pass2_optimize(&runner, &mut model, &pairs, cfg, None).unwrap();
             assert!(rep.best_loss.is_finite());
@@ -823,7 +375,7 @@ mod tests {
             let pre3_bd = loss_eval
                 .eval_and_adjoint(&pre3_buf.pred_l, &pre3_buf.pred_r, &w1, None, None)
                 .unwrap();
-            pre3_ultra_phase_locks[s_idx] = 10.0 * pre3_bd.phase_lock.max(1.0e-12).log10();
+            pre3_ultra_phase_locks[s_idx] = pre3_bd.phase_lock_db();
 
             run_pass3_varpro_readout(&runner, &mut model, &in_l, &in_r, &tgt_l, &tgt_r, warmup)
                 .unwrap();
@@ -836,7 +388,7 @@ mod tests {
                 let bd = loss_eval
                     .eval_and_adjoint(&buf.pred_l, &buf.pred_r, &w1, None, None)
                     .unwrap();
-                tier_phase_lock[ti] = 10.0 * bd.phase_lock.max(1.0e-12).log10();
+                tier_phase_lock[ti] = bd.phase_lock_db();
             }
             all_tier_phase_locks[s_idx] = tier_phase_lock;
             *dst = tier_phase_lock[3];

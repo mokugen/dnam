@@ -10,11 +10,11 @@ pub const EXCESS_TAU_FRAC: f64 = 0.05;
 pub const EXCESS_TAU_MIN: f64 = 1.0e-12;
 
 #[inline]
-const fn const_abs_f64(x: f64) -> f64 {
+pub(crate) const fn const_abs_f64(x: f64) -> f64 {
     if x < 0.0 { -x } else { x }
 }
 
-const fn const_exp_f64(x: f64) -> f64 {
+pub(crate) const fn const_exp_f64(x: f64) -> f64 {
     let scaled = x * 0.0625;
     let mut term = 1.0_f64;
     let mut sum = 1.0_f64;

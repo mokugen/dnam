@@ -15,15 +15,15 @@ use crate::perceptual::erblet::{
 };
 use crate::perceptual::registers::{RegisterBank, RegisterWorkspace};
 use domains::{aggregate_domain_metrics, eval_raw_pair_metrics};
-use repeatability::{DryGuide, RepeatabilityBaseline};
+use repeatability::DryGuide;
 use summary::UattSummary;
 
 pub use cert_cache::{UattCertTargetCache, UattFastCertMetrics};
 
-pub use domains::UattDomainMetrics;
+pub use domains::{UattDomainMetrics, narrowband_group_count};
 pub use repeatability::{
     ACTIVE_FLOOR_REL_SQ, DryGuide as UattDryGuide, PLUS_ONE_DB_SAFETY_LINEAR,
-    RepeatabilityBaseline as UattRepeatabilityBaseline,
+    RepeatabilityBaseline, RepeatabilityBaseline as UattRepeatabilityBaseline,
 };
 pub use summary::{
     PHASE_COHERENCE_COHERENT_MIN, TierArtifactsFidelity, TierDynamicsFidelity, TierFidelityProfile,
@@ -84,6 +84,46 @@ impl UattEvaluator {
         let active_rms = (energy_sum / ((2 * len) as f64)).sqrt().max(1.0e-9);
         let baseline =
             RepeatabilityBaseline::deterministic(active_rms, sample_rate_hz, external_noise_sq);
+        let mut ws = ErbletWorkspace::new(&bank);
+        let mut target_out = ErbletStereoOutputs::new(&bank);
+        bank.forward_stereo(target_l, target_r, &mut ws, &mut target_out)?;
+        Ok(Self {
+            bank,
+            reg_bank,
+            guide,
+            baseline,
+            target_l: target_l.to_vec(),
+            target_r: target_r.to_vec(),
+            target_out,
+            is_stereo,
+        })
+    }
+
+    /// Builds a [`UattEvaluator`] from `(dry_guide, target_l, target_r)` and an existing empirical
+    /// `R = 3` [`RepeatabilityBaseline`].
+    pub fn with_baseline(
+        dry_guide: &[f64],
+        target_l: &[f64],
+        target_r: &[f64],
+        sample_rate_hz: f64,
+        mut baseline: RepeatabilityBaseline,
+        is_stereo: bool,
+    ) -> Result<Self, TrainError> {
+        let len = target_l.len();
+        if len == 0 || target_r.len() != len || dry_guide.len() != len {
+            return Err(TrainError::InvalidDimensions {
+                context: "UattEvaluator::with_baseline",
+                expected: len.max(1),
+                actual: target_r.len().min(dry_guide.len()),
+            });
+        }
+        let bank = MinPhaseErbletBank::new(len, sample_rate_hz)?;
+        let reg_bank = RegisterBank::new(len, bank.n_fft, sample_rate_hz)?;
+        let guide = DryGuide::new(dry_guide, sample_rate_hz);
+        let n_grp = domains::narrowband_group_count(sample_rate_hz);
+        if baseline.nb_group_rep.len() != n_grp {
+            baseline.nb_group_rep.resize(n_grp, 0.0);
+        }
         let mut ws = ErbletWorkspace::new(&bank);
         let mut target_out = ErbletStereoOutputs::new(&bank);
         bank.forward_stereo(target_l, target_r, &mut ws, &mut target_out)?;

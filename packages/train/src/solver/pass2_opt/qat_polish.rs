@@ -61,7 +61,7 @@ pub(super) fn run_pass2_ste_qat_polish(
     };
     let baseline_loss = base_bd.total;
     let mut best_loss = baseline_loss;
-    let mut best_phase_lock_db = 10.0 * base_bd.phase_lock.max(1.0e-12).log10();
+    let mut best_phase_lock_db = base_bd.phase_lock_db();
 
     if steps == 0 || !layout.is_fp16_wire.iter().any(|&is_fp16| is_fp16) || layout.dim() == 0 {
         return Ok(QatPolishOutcome {
@@ -146,7 +146,7 @@ pub(super) fn run_pass2_ste_qat_polish(
         };
         if bd.total.is_finite() && bd.total < best_loss {
             best_loss = bd.total;
-            best_phase_lock_db = 10.0 * bd.phase_lock.max(1.0e-12).log10();
+            best_phase_lock_db = bd.phase_lock_db();
             best_model = work_model.clone();
         }
         current_buf = next_buf;
@@ -177,9 +177,15 @@ mod tests {
         let in_r: Vec<f64> = (0..n).map(|t| 0.35 * ((t as f64) * 0.11).cos()).collect();
         let tgt_l: Vec<f64> = in_l.iter().map(|&v| 0.8 * v).collect();
         let tgt_r: Vec<f64> = in_r.iter().map(|&v| 0.65 * v).collect();
-        let loss_eval = SharedUattLossEvaluator::new_with_noise_pair(
-            &tgt_l,
-            &tgt_r,
+        let pairs = StereoTrainingPairs {
+            in_l: &in_l,
+            in_r: &in_r,
+            target_l: &tgt_l,
+            target_r: &tgt_r,
+        };
+        let loss_eval = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
+            pairs,
+            None,
             None,
             UattLossConfig {
                 sample_rate_hz: 48_000.0,
@@ -197,12 +203,6 @@ mod tests {
         base.direct_s2_u_gain = [0.212_345, 0.212_345];
 
         let layout = ThetaLayout::for_pass2_joint(&base, 2, 128.0);
-        let pairs = StereoTrainingPairs {
-            in_l: &in_l,
-            in_r: &in_r,
-            target_l: &tgt_l,
-            target_r: &tgt_r,
-        };
         let w = UattLossWeights::homotopy_at(1.0);
 
         let mut m_noop = base.clone();

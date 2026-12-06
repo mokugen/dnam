@@ -16,9 +16,18 @@ use crate::perceptual::erblet::{
 };
 use crate::perceptual::loss::bispectrum::eval_band_bispectrum_loss_and_vjp;
 use crate::perceptual::loss::cache::UattLossCache;
+use crate::perceptual::loss::dual_weights::UattDualDomain;
+use crate::perceptual::loss::repeatability_excess::phi_ex_and_deriv;
+
+/// Pair of `(raw, weighted)` perceptual term values.
+pub type TermPair = (f64, f64);
+/// Paired `(raw, weighted)` result for coupled two-term temporal evaluators.
+pub type DualTermPair = (TermPair, TermPair);
+type BandGradBufs = (usize, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>);
 
 /// Evaluates Domain 4a/b `0.75..150 Hz` ERBlet modulation FFT loss and Domain 4c Diagonal
-/// Bispectrum loss with exact VJP into `grads.bands_{l,r}`. Returns `(l_mod_am, l_bispectrum)`.
+/// Bispectrum loss with exact VJP into `grads.bands_{l,r}`.
+/// Returns `((raw_mod, w_mod), (raw_bisp, w_bisp))`.
 pub fn eval_mod_am_and_bisp_vjp(
     bank: &MinPhaseErbletBank,
     cache: &UattLossCache,
@@ -26,19 +35,38 @@ pub fn eval_mod_am_and_bisp_vjp(
     w_mod_am: f64,
     w_bispectrum: f64,
     mut grads_opt: Option<&mut ErbletStereoGrads>,
-) -> Result<(f64, f64), TrainError> {
+) -> Result<DualTermPair, TrainError> {
     if w_mod_am == 0.0 && w_bispectrum == 0.0 {
-        return Ok((0.0, 0.0));
+        return Ok(((0.0, 0.0), (0.0, 0.0)));
     }
     let nb = bank.bands.len();
     let w_sum: f64 = cache.bands.iter().map(|b| b.w_snr).sum();
     let inv_w = if w_sum > 1.0e-12 { 1.0 / w_sum } else { 0.0 };
     if inv_w <= 0.0 {
-        return Ok((0.0, 0.0));
+        return Ok(((0.0, 0.0), (0.0, 0.0)));
     }
 
-    let mut tot_mod = 0.0_f64;
-    let mut tot_bisp = 0.0_f64;
+    let need_grad = grads_opt.is_some();
+    let f_mod_sq = cache.floors.f_sq[UattDualDomain::ModAm as usize];
+    let eps_mod_sq = cache.floors.eps_s_sq[UattDualDomain::ModAm as usize];
+    let defer_mod_grad = need_grad && w_mod_am != 0.0 && f_mod_sq > 0.0;
+
+    let f_bisp_sq = cache.floors.f_sq[UattDualDomain::Bispectrum as usize];
+    let eps_bisp_sq = cache.floors.eps_s_sq[UattDualDomain::Bispectrum as usize];
+    let defer_bisp_grad = need_grad && w_bispectrum != 0.0 && f_bisp_sq > 0.0;
+
+    let mut raw_mod = 0.0_f64;
+    let mut raw_bisp = 0.0_f64;
+    let mut deferred_mod: Vec<BandGradBufs> = if defer_mod_grad {
+        Vec::with_capacity(nb)
+    } else {
+        Vec::new()
+    };
+    let mut deferred_bisp: Vec<BandGradBufs> = if defer_bisp_grad {
+        Vec::with_capacity(nb)
+    } else {
+        Vec::new()
+    };
 
     for b_idx in 0..nb {
         let bc = &cache.bands[b_idx];
@@ -73,10 +101,14 @@ pub fn eval_mod_am_and_bisp_vjp(
             let mod_norm = (2.0 / wsum.max(1.0e-12)).sqrt();
 
             let inv_k = 1.0 / (bc.k_mod_max.max(1) as f64);
-            let coeff = w_mod_am * inv_w * bc.w_snr * inv_k;
+            let coeff_raw = inv_w * bc.w_snr * inv_k;
+            let coeff_g = if defer_mod_grad {
+                coeff_raw
+            } else {
+                w_mod_am * coeff_raw
+            };
             let mut g_re = vec![0.0_f64; half];
             let mut g_im = vec![0.0_f64; half];
-            let need_grad = grads_opt.is_some();
 
             for (pos, &tgt_mag) in bc.mod_mag_tgt.iter().enumerate() {
                 let k = pos + 1;
@@ -86,15 +118,15 @@ pub fn eval_mod_am_and_bisp_vjp(
                 let diff = mag - tgt_mag;
                 let tol = cache.cell_excess_tol(bc.band_floor / (bc.mean_pow_tgt + 1.0e-18));
                 let (ex, dex) = smooth_excess_sq(diff * diff, tol);
-                tot_mod += coeff * ex;
+                raw_mod += coeff_raw * ex;
                 if need_grad {
-                    let g_mag = coeff * mod_norm * 2.0 * diff * dex / raw_mag;
+                    let g_mag = coeff_g * mod_norm * 2.0 * diff * dex / raw_mag;
                     g_re[k] += g_mag * re;
                     g_im[k] += g_mag * im;
                 }
             }
 
-            if let Some(grads) = grads_opt.as_deref_mut() {
+            if need_grad {
                 let mut g_xw = vec![0.0_f64; mp];
                 paired_real_backward_unwindowed(
                     &bp.plan,
@@ -112,55 +144,115 @@ pub fn eval_mod_am_and_bisp_vjp(
                     dmean -= g_xw[i] * wmi;
                 }
                 let scale_log = 10.0 / core::f64::consts::LN_10;
-                for i in 0..mp {
-                    let g_env = wm[i] * (g_xw[i] + dmean / wsum);
-                    let g_pm = g_env * scale_log / pow_s[i];
-                    grads.bands_l_re[b_idx][i] += g_pm * mlr[i];
-                    grads.bands_l_im[b_idx][i] += g_pm * mli[i];
-                    grads.bands_r_re[b_idx][i] += g_pm * mrr[i];
-                    grads.bands_r_im[b_idx][i] += g_pm * mri[i];
+                if defer_mod_grad {
+                    let mut glr = vec![0.0_f64; mp];
+                    let mut gli = vec![0.0_f64; mp];
+                    let mut grr = vec![0.0_f64; mp];
+                    let mut gri = vec![0.0_f64; mp];
+                    for i in 0..mp {
+                        let g_env = wm[i] * (g_xw[i] + dmean / wsum);
+                        let g_pm = g_env * scale_log / pow_s[i];
+                        glr[i] = g_pm * mlr[i];
+                        gli[i] = g_pm * mli[i];
+                        grr[i] = g_pm * mrr[i];
+                        gri[i] = g_pm * mri[i];
+                    }
+                    deferred_mod.push((b_idx, glr, gli, grr, gri));
+                } else if let Some(grads) = grads_opt.as_deref_mut() {
+                    for i in 0..mp {
+                        let g_env = wm[i] * (g_xw[i] + dmean / wsum);
+                        let g_pm = g_env * scale_log / pow_s[i];
+                        grads.bands_l_re[b_idx][i] += g_pm * mlr[i];
+                        grads.bands_l_im[b_idx][i] += g_pm * mli[i];
+                        grads.bands_r_re[b_idx][i] += g_pm * mrr[i];
+                        grads.bands_r_im[b_idx][i] += g_pm * mri[i];
+                    }
                 }
             }
         }
 
         if w_bispectrum != 0.0 && bc.mod_plan.k_lim > 0 {
-            let b_w = w_bispectrum * inv_w * bc.w_snr;
-            let grad_b = grads_opt.as_deref_mut().map(|g| {
-                (
-                    g.bands_l_re[b_idx].as_mut_slice(),
-                    g.bands_l_im[b_idx].as_mut_slice(),
-                    g.bands_r_re[b_idx].as_mut_slice(),
-                    g.bands_r_im[b_idx].as_mut_slice(),
-                )
-            });
-            tot_bisp += eval_band_bispectrum_loss_and_vjp(
-                &bc.mod_plan,
-                (mlr, mli, mrr, mri),
-                mask,
-                &bc.bisp_tgt,
-                bc.band_floor,
-                b_w,
-                grad_b,
-            )?;
+            let b_raw_w = inv_w * bc.w_snr;
+            if defer_bisp_grad {
+                let mut glr = vec![0.0_f64; mp];
+                let mut gli = vec![0.0_f64; mp];
+                let mut grr = vec![0.0_f64; mp];
+                let mut gri = vec![0.0_f64; mp];
+                raw_bisp += eval_band_bispectrum_loss_and_vjp(
+                    &bc.mod_plan,
+                    (mlr, mli, mrr, mri),
+                    mask,
+                    &bc.bisp_tgt,
+                    bc.band_floor,
+                    b_raw_w,
+                    Some((&mut glr, &mut gli, &mut grr, &mut gri)),
+                )?;
+                deferred_bisp.push((b_idx, glr, gli, grr, gri));
+            } else {
+                let b_w = w_bispectrum * b_raw_w;
+                let grad_b = grads_opt.as_deref_mut().map(|g| {
+                    (
+                        g.bands_l_re[b_idx].as_mut_slice(),
+                        g.bands_l_im[b_idx].as_mut_slice(),
+                        g.bands_r_re[b_idx].as_mut_slice(),
+                        g.bands_r_im[b_idx].as_mut_slice(),
+                    )
+                });
+                let weighted_b = eval_band_bispectrum_loss_and_vjp(
+                    &bc.mod_plan,
+                    (mlr, mli, mrr, mri),
+                    mask,
+                    &bc.bisp_tgt,
+                    bc.band_floor,
+                    b_w,
+                    grad_b,
+                )?;
+                raw_bisp += weighted_b / w_bispectrum;
+            }
         }
     }
 
-    Ok((tot_mod, tot_bisp))
+    let (ex_mod, dphi_mod) = phi_ex_and_deriv(raw_mod, f_mod_sq, eps_mod_sq);
+    let (ex_bisp, dphi_bisp) = phi_ex_and_deriv(raw_bisp, f_bisp_sq, eps_bisp_sq);
+
+    if let Some(grads) = grads_opt {
+        if defer_mod_grad {
+            let s = w_mod_am * dphi_mod;
+            for (b_idx, glr, gli, grr, gri) in deferred_mod {
+                for i in 0..glr.len() {
+                    grads.bands_l_re[b_idx][i] += s * glr[i];
+                    grads.bands_l_im[b_idx][i] += s * gli[i];
+                    grads.bands_r_re[b_idx][i] += s * grr[i];
+                    grads.bands_r_im[b_idx][i] += s * gri[i];
+                }
+            }
+        }
+        if defer_bisp_grad {
+            let s = w_bispectrum * dphi_bisp;
+            for (b_idx, glr, gli, grr, gri) in deferred_bisp {
+                for i in 0..glr.len() {
+                    grads.bands_l_re[b_idx][i] += s * glr[i];
+                    grads.bands_l_im[b_idx][i] += s * gli[i];
+                    grads.bands_r_re[b_idx][i] += s * grr[i];
+                    grads.bands_r_im[b_idx][i] += s * gri[i];
+                }
+            }
+        }
+    }
+
+    Ok((
+        (raw_mod, w_mod_am * ex_mod),
+        (raw_bisp, w_bispectrum * ex_bisp),
+    ))
 }
 
-/// Evaluates Domain 5 ERBlet normalized IF phasor + `Spin ±` antisymmetric cross-band lag flux
-/// with exact VJP into `grads.bands_{l,r}`.
-#[must_use]
-pub fn eval_fm_spin_vjp(
+fn eval_fm_spin_inner(
     bank: &MinPhaseErbletBank,
     cache: &UattLossCache,
     out: &ErbletStereoOutputs,
-    weight: f64,
+    grad_scale: f64,
     mut grads_opt: Option<&mut ErbletStereoGrads>,
 ) -> f64 {
-    if weight == 0.0 {
-        return 0.0;
-    }
     let nb = bank.bands.len();
     let w_sum: f64 = cache.bands.iter().map(|b| b.w_snr).sum();
     let inv_w = if w_sum > 1.0e-12 { 1.0 / w_sum } else { 0.0 };
@@ -169,8 +261,8 @@ pub fn eval_fm_spin_vjp(
     }
 
     let mut tot = 0.0_f64;
-    let w_if = 0.6 * weight;
-    let w_spin = 0.4 * weight;
+    let w_if = 0.6;
+    let w_spin = 0.4;
 
     for b_idx in 0..nb {
         let bc = &cache.bands[b_idx];
@@ -209,8 +301,8 @@ pub fn eval_fm_spin_vjp(
             tot += c_m * ex;
 
             if let Some(g) = grads_opt.as_deref_mut() {
-                let g_ur = c_m * dex * 2.0 * dur;
-                let g_ui = c_m * dex * 2.0 * dui;
+                let g_ur = grad_scale * c_m * dex * 2.0 * dur;
+                let g_ui = grad_scale * c_m * dex * 2.0 * dui;
                 let inv_norm3 = 1.0 / (norm_sq * norm);
                 let g_cr = (g_ur * (ci * ci + eps2) - g_ui * cr * ci) * inv_norm3;
                 let g_ci = (g_ui * (cr * cr + eps2) - g_ur * cr * ci) * inv_norm3;
@@ -284,7 +376,7 @@ pub fn eval_fm_spin_vjp(
                     let (ex, dex) = smooth_excess_sq(diff * diff, 0.0);
                     tot += coeff * ex;
                     if need_grad {
-                        let g_f = coeff * 2.0 * diff * dex;
+                        let g_f = grad_scale * coeff * 2.0 * diff * dex;
                         g_norm[b_idx][m] += g_f * fb_prev;
                         g_norm[b_idx][m - lag] -= g_f * fb;
                         g_norm[b_idx + 1][m - lag] += g_f * fa;
@@ -318,18 +410,39 @@ pub fn eval_fm_spin_vjp(
     tot
 }
 
-/// Evaluates Domain 6 signed complex stereo cross-coherence `IC/IPD` + active `ILD` with exact VJP.
+/// Evaluates Domain 5 ERBlet normalized IF phasor + `Spin ±` antisymmetric cross-band lag flux
+/// with exact VJP into `grads.bands_{l,r}`. Returns `(raw_fm_spin, weighted_fm_spin)`.
 #[must_use]
-pub fn eval_stereo_vjp(
+pub fn eval_fm_spin_vjp(
     bank: &MinPhaseErbletBank,
     cache: &UattLossCache,
     out: &ErbletStereoOutputs,
     weight: f64,
+    grads_opt: Option<&mut ErbletStereoGrads>,
+) -> (f64, f64) {
+    if weight == 0.0 {
+        return (0.0, 0.0);
+    }
+    let f_sq = cache.floors.f_sq[UattDualDomain::FmSpin as usize];
+    let eps_sq = cache.floors.eps_s_sq[UattDualDomain::FmSpin as usize];
+    if f_sq <= 0.0 || grads_opt.is_none() {
+        let raw = eval_fm_spin_inner(bank, cache, out, weight, grads_opt);
+        let (ex, _) = phi_ex_and_deriv(raw, f_sq, eps_sq);
+        return (raw, weight * ex);
+    }
+    let raw = eval_fm_spin_inner(bank, cache, out, 0.0, None);
+    let (ex, dphi) = phi_ex_and_deriv(raw, f_sq, eps_sq);
+    let _ = eval_fm_spin_inner(bank, cache, out, weight * dphi, grads_opt);
+    (raw, weight * ex)
+}
+
+fn eval_stereo_inner(
+    bank: &MinPhaseErbletBank,
+    cache: &UattLossCache,
+    out: &ErbletStereoOutputs,
+    grad_scale: f64,
     mut grads_opt: Option<&mut ErbletStereoGrads>,
 ) -> f64 {
-    if !cache.is_stereo || weight == 0.0 {
-        return 0.0;
-    }
     let nb = bank.bands.len();
     let w_sum: f64 = cache.bands.iter().map(|b| b.w_snr).sum();
     let inv_w = if w_sum > 1.0e-12 { 1.0 / w_sum } else { 0.0 };
@@ -338,8 +451,8 @@ pub fn eval_stereo_vjp(
     }
 
     let mut tot = 0.0_f64;
-    let w_coh = 0.6 * weight;
-    let w_ild = 0.4 * weight;
+    let w_coh = 0.6;
+    let w_ild = 0.4;
 
     for b_idx in 0..nb {
         let bc = &cache.bands[b_idx];
@@ -371,7 +484,7 @@ pub fn eval_stereo_vjp(
                 let c_m = coeff_ild * frame_w;
                 tot += c_m * ex;
                 if let Some(g) = grads_opt.as_deref_mut() {
-                    let g_ild = c_m * 2.0 * diff * dex;
+                    let g_ild = grad_scale * c_m * 2.0 * diff * dex;
                     let g_pl = g_ild / (pml + bc.band_floor);
                     let g_pr = -g_ild / (pmr + bc.band_floor);
                     g.bands_l_re[b_idx][m] += 2.0 * g_pl * mlr[m];
@@ -392,8 +505,8 @@ pub fn eval_stereo_vjp(
         tot += coeff_coh * ex_c;
 
         if let Some(g) = grads_opt.as_deref_mut() {
-            let g_ur = coeff_coh * dex_c * 2.0 * dur;
-            let g_ui = coeff_coh * dex_c * 2.0 * dui;
+            let g_ur = grad_scale * coeff_coh * dex_c * 2.0 * dur;
+            let g_ui = grad_scale * coeff_coh * dex_c * 2.0 * dui;
             let g_cr = g_ur / denom;
             let g_ci = g_ui / denom;
             let dot_u = g_ur * ur + g_ui * ui;
@@ -411,8 +524,34 @@ pub fn eval_stereo_vjp(
     tot
 }
 
+/// Evaluates Domain 6 signed complex stereo cross-coherence `IC/IPD` + active `ILD` with exact VJP.
+/// Returns `(raw_stereo, weighted_stereo)`.
+#[must_use]
+pub fn eval_stereo_vjp(
+    bank: &MinPhaseErbletBank,
+    cache: &UattLossCache,
+    out: &ErbletStereoOutputs,
+    weight: f64,
+    grads_opt: Option<&mut ErbletStereoGrads>,
+) -> (f64, f64) {
+    if !cache.is_stereo || weight == 0.0 {
+        return (0.0, 0.0);
+    }
+    let f_sq = cache.floors.f_sq[UattDualDomain::Stereo as usize];
+    let eps_sq = cache.floors.eps_s_sq[UattDualDomain::Stereo as usize];
+    if f_sq <= 0.0 || grads_opt.is_none() {
+        let raw = eval_stereo_inner(bank, cache, out, weight, grads_opt);
+        let (ex, _) = phi_ex_and_deriv(raw, f_sq, eps_sq);
+        return (raw, weight * ex);
+    }
+    let raw = eval_stereo_inner(bank, cache, out, 0.0, None);
+    let (ex, dphi) = phi_ex_and_deriv(raw, f_sq, eps_sq);
+    let _ = eval_stereo_inner(bank, cache, out, weight * dphi, grads_opt);
+    (raw, weight * ex)
+}
+
 /// Evaluates `#3 EnvOT` (36-band temporal W1) + ERB 1D `SpecOT` + optional separable `64x32 TF-Sinkhorn`
-/// with exact VJP into `grads.bands_{l,r}`. Returns `(l_env_ot, l_tf_sinkhorn)`.
+/// with exact VJP into `grads.bands_{l,r}`. Returns `((raw_env, w_env), (raw_tf, w_tf))`.
 pub fn eval_env_ot_and_sinkhorn_vjp(
     bank: &MinPhaseErbletBank,
     cache: &mut UattLossCache,
@@ -420,10 +559,10 @@ pub fn eval_env_ot_and_sinkhorn_vjp(
     tf_plan: Option<&TfSinkhornPlan>,
     weights: (f64, f64),
     mut grads_opt: Option<&mut ErbletStereoGrads>,
-) -> Result<(f64, f64), TrainError> {
+) -> Result<DualTermPair, TrainError> {
     let (w_env_ot, w_tf_sinkhorn) = weights;
     if w_env_ot == 0.0 && w_tf_sinkhorn == 0.0 {
-        return Ok((0.0, 0.0));
+        return Ok(((0.0, 0.0), (0.0, 0.0)));
     }
     let nb = bank.bands.len();
     let w_sum: f64 = cache.bands.iter().map(|b| b.w_snr).sum();
@@ -447,17 +586,21 @@ pub fn eval_env_ot_and_sinkhorn_vjp(
         band_pows.push(pvec);
     }
 
-    let mut tot_env = 0.0_f64;
+    let mut raw_env = 0.0_f64;
+    let mut ex_env = 0.0_f64;
     if w_env_ot != 0.0 && inv_w > 0.0 {
-        let w_temporal = 0.7 * w_env_ot;
-        let w_spec1d = 0.3 * w_env_ot;
+        let mut band_g_pm: Vec<(usize, Vec<f64>)> = if need_grad {
+            Vec::with_capacity(nb)
+        } else {
+            Vec::new()
+        };
         for b_idx in 0..nb {
             let bc = &cache.bands[b_idx];
             if bc.w_snr <= 0.0 {
                 continue;
             }
             let mp = bank.bands[b_idx].m_phys;
-            let coeff = w_temporal * inv_w * bc.w_snr;
+            let coeff = 0.7 * inv_w * bc.w_snr;
             let mut g_pm = if need_grad {
                 vec![0.0_f64; mp]
             } else {
@@ -469,31 +612,47 @@ pub fn eval_env_ot_and_sinkhorn_vjp(
                 0.05,
                 if need_grad { Some(&mut g_pm) } else { None },
             )?;
-            tot_env += coeff * w1;
-            if let Some(g) = grads_opt.as_deref_mut() {
-                for (m, &gp) in g_pm.iter().enumerate() {
-                    accum_pow_grad(out, g, b_idx, m, coeff * gp);
+            raw_env += coeff * w1;
+            if need_grad {
+                for gp in &mut g_pm {
+                    *gp *= coeff;
                 }
+                band_g_pm.push((b_idx, g_pm));
             }
         }
 
+        let mut g_erb = if need_grad && nb == N_ERB_BANDS {
+            vec![0.0_f64; N_ERB_BANDS]
+        } else {
+            Vec::new()
+        };
         if nb == N_ERB_BANDS {
-            let mut g_erb = if need_grad {
-                vec![0.0_f64; N_ERB_BANDS]
-            } else {
-                Vec::new()
-            };
             let spec_w1 = env_ot_band_loss_and_vjp(
                 &erb_m,
                 &cache.erb_pow_tgt,
                 0.05,
                 if need_grad { Some(&mut g_erb) } else { None },
             )?;
-            tot_env += w_spec1d * spec_w1;
-            if let Some(g) = grads_opt.as_deref_mut() {
+            raw_env += 0.3 * spec_w1;
+        }
+
+        let (ex, dphi) = phi_ex_and_deriv(
+            raw_env,
+            cache.floors.f_sq[UattDualDomain::EnvOt as usize],
+            cache.floors.eps_s_sq[UattDualDomain::EnvOt as usize],
+        );
+        ex_env = ex;
+        if let Some(g) = grads_opt.as_deref_mut() {
+            let scale = w_env_ot * dphi;
+            for (b_idx, g_pm) in band_g_pm {
+                for (m, &gp) in g_pm.iter().enumerate() {
+                    accum_pow_grad(out, g, b_idx, m, scale * gp);
+                }
+            }
+            if nb == N_ERB_BANDS {
                 for (b_idx, &ge) in g_erb.iter().enumerate() {
                     let mp = bank.bands[b_idx].m_phys;
-                    let c = w_spec1d * ge;
+                    let c = scale * 0.3 * ge;
                     for m in 0..mp {
                         accum_pow_grad(out, g, b_idx, m, c);
                     }
@@ -502,7 +661,7 @@ pub fn eval_env_ot_and_sinkhorn_vjp(
         }
     }
 
-    let mut tot_tf = 0.0_f64;
+    let mut raw_tf = 0.0_f64;
     if w_tf_sinkhorn != 0.0
         && nb == N_ERB_BANDS
         && let Some(plan) = tf_plan
@@ -524,7 +683,7 @@ pub fn eval_env_ot_and_sinkhorn_vjp(
             if need_grad { Some(&mut g_grid) } else { None },
         )?;
         cache.tf_ot_qq = Some(ot_qq);
-        tot_tf = w_tf_sinkhorn * div;
+        raw_tf = div;
 
         if let Some(g) = grads_opt {
             let mut g_bands: Vec<Vec<f64>> = mp_vec.iter().map(|&mp| vec![0.0_f64; mp]).collect();
@@ -541,7 +700,10 @@ pub fn eval_env_ot_and_sinkhorn_vjp(
         }
     }
 
-    Ok((tot_env, tot_tf))
+    Ok((
+        (raw_env, w_env_ot * ex_env),
+        (raw_tf, w_tf_sinkhorn * raw_tf),
+    ))
 }
 
 #[inline]

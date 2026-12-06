@@ -746,9 +746,14 @@ mod tests {
         stage_targets[0] = 0.32;
         let z_stage = [0.4, -0.2, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0];
         let runner = TrainRunner::cpu();
-        let loss_eval = SharedUattLossEvaluator::new_with_noise_pair(
-            &tgt_l,
-            &tgt_r,
+        let loss_eval = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
+            crate::solver::model::StereoTrainingPairs {
+                in_l: &in_l,
+                in_r: &in_r,
+                target_l: &tgt_l,
+                target_r: &tgt_r,
+            },
+            None,
             None,
             UattLossConfig {
                 sample_rate_hz: sr,

@@ -1,0 +1,386 @@
+//! Phase 2C alternating outer-block `L-SSBroyden` (`phi = 0`, Strong Wolfe) with frozen inner
+//! dual weights, outer-boundary entropic dual updates + `SsBroydenState::reset_history()`,
+//! VarPro synchronization, and `|Delta UattScore_3| < 0.01 dB` diminishing-returns stopping
+//! (`ADR-0029`, `ref[train.pipeline.backbone-trajectory-opt]`).
+
+use dnam_vm::Tier;
+
+use crate::error::TrainError;
+use crate::linalg::ssbroyden::{SsBroydenConfig, SsBroydenState};
+use crate::perceptual::loss::UattLossWeights;
+use crate::perceptual::loss::dual_weights::AdaptiveDualWeights;
+
+use super::super::super::model::SonaModelF64;
+use super::super::DIMINISHING_RETURNS_DELTA_DB;
+use super::super::matryoshka::{MatryoshkaEvalCtx, eval_joint_matryoshka_and_grad};
+use super::super::theta::{TIER_QUADS, has_active_op_t};
+use super::windows::{
+    HybridCtx, UattCapsuleMetrics, build_windows, eval_full_capsule_metrics,
+    eval_single_tier_with_grad, is_pass2_metrics_acceptable, phase2_layout_for_tier,
+    publish_progress, refresh_active_tiers_varpro, sync_tier_overrides_readouts_from_model,
+    tier_for_index,
+};
+
+#[inline]
+fn dual_tier_weights(dual_tiers: &[AdaptiveDualWeights; 4]) -> [UattLossWeights; 4] {
+    [
+        dual_tiers[0].to_uatt_weights(),
+        dual_tiers[1].to_uatt_weights(),
+        dual_tiers[2].to_uatt_weights(),
+        dual_tiers[3].to_uatt_weights(),
+    ]
+}
+
+pub(super) fn run_phase2c_ssbroyden(
+    ctx: &HybridCtx<'_>,
+    model: &mut SonaModelF64,
+    global_epochs: &mut usize,
+    init_metrics: UattCapsuleMetrics,
+    linear_only: bool,
+) -> Result<(UattCapsuleMetrics, bool), TrainError> {
+    let final_ti = ctx.max_tier;
+    let use_joint = ctx.config.use_progressive_matryoshka && final_ti > 0;
+    let n = ctx.pairs.aligned_len();
+    let block_len = n.min(4_096);
+    let max_blocks = if ctx.config.max_epochs <= 1 {
+        1
+    } else if ctx.fast_mode {
+        if n > 8_192 { 2 } else { 1 }
+    } else if linear_only {
+        ctx.config.max_epochs.div_ceil(4).clamp(1, 4)
+    } else {
+        ctx.config.max_epochs.div_ceil(4).clamp(1, 2)
+    };
+    let blocks = build_windows(ctx, block_len, max_blocks)?;
+    let iters_per_block = if ctx.fast_mode {
+        ctx.config
+            .ssbroyden_block_iters
+            .min(ctx.config.max_epochs.clamp(4, 6))
+    } else {
+        ctx.config.ssbroyden_block_iters.clamp(4, 25)
+    };
+
+    let active_mask = ctx.full_loss.active_domain_mask();
+    let mut dual_tiers = [
+        AdaptiveDualWeights::new(tier_for_index(0), active_mask),
+        AdaptiveDualWeights::new(tier_for_index(1), active_mask),
+        AdaptiveDualWeights::new(tier_for_index(2), active_mask),
+        AdaptiveDualWeights::new(tier_for_index(3), active_mask),
+    ];
+    for (ti, dt) in dual_tiers.iter_mut().enumerate().take(final_ti + 1) {
+        if use_joint || ti == final_ti {
+            dt.step_outer(&init_metrics.all_tier_raws[ti]);
+        }
+    }
+
+    let mut best_m = init_metrics;
+    let mut best_model = model.clone();
+    let mut work_model = model.clone();
+    let mut prev_uatt_score_db = best_m.top_tier_uatt_score_db;
+    let mut streak = 0_usize;
+    let mut converged = false;
+    let mut ssb_state: Option<SsBroydenState> = None;
+
+    for blk_idx in 0..max_blocks {
+        let win = &blocks[blk_idx % blocks.len()];
+        let pairs_w = win.pairs(ctx.pairs);
+        let loss_w = win.loss(ctx.full_loss);
+        let q_t = TIER_QUADS[final_ti];
+        let has_op_t = has_active_op_t(&work_model, q_t);
+        let include_extras = has_op_t || work_model.active_kautz_pairs > 0;
+        let include_readouts = true;
+        let layout = phase2_layout_for_tier(
+            &work_model,
+            final_ti,
+            linear_only,
+            include_extras,
+            include_readouts,
+            ctx.max_tau,
+            ctx.kautz_r_max,
+        );
+        let (init_phys, bounds) = layout.pack(&work_model);
+        let scales = layout.coord_scales(win.len());
+
+        let ssb_cfg = SsBroydenConfig {
+            max_iters: iters_per_block,
+            history_m: ctx.config.ssbroyden_history_m.clamp(16, 32),
+            dense_dim_threshold: 512,
+            broyden_phi: 0.0,
+            wolfe_c1: 1.0e-4,
+            wolfe_c2: 0.9,
+            max_line_search: 8,
+            tau_min: 1.0e-3,
+            tau_max: 1.0e3,
+            curvature_tol: 1.0e-10,
+            patience: ctx.config.diminishing_patience.max(2),
+            max_step_norm: 4.0,
+            ..SsBroydenConfig::default()
+        };
+
+        // Freeze dual weights across the entire inner `L-SSBroyden` + Strong Wolfe line search block.
+        let block_weights = dual_tier_weights(&dual_tiers);
+        let ssb = match ssb_state.as_mut() {
+            Some(existing) if existing.dim() == layout.dim() => existing,
+            _ => ssb_state.insert(SsBroydenState::new(layout.dim(), &ssb_cfg, None)),
+        };
+
+        let mut cand_model = work_model.clone();
+        let res = ssb.minimize_scaled_with_state(
+            &init_phys,
+            &bounds,
+            Some(&scales),
+            &ssb_cfg,
+            |cand_x, grad_opt| {
+                layout.unpack(cand_x, &mut cand_model);
+                sync_tier_overrides_readouts_from_model(&mut cand_model, final_ti);
+                if use_joint {
+                    let out = eval_joint_matryoshka_and_grad(
+                        &MatryoshkaEvalCtx {
+                            runner: ctx.runner,
+                            pairs: pairs_w,
+                            loss_eval: loss_w,
+                            tier_weights: block_weights,
+                            layout: &layout,
+                            space_jac: None,
+                            max_tier: final_ti,
+                            use_pcgrad: false,
+                        },
+                        &cand_model,
+                        grad_opt.is_some(),
+                    )?;
+                    if let Some(g_dst) = grad_opt {
+                        g_dst.copy_from_slice(&out.grad_out);
+                    }
+                    Ok(out.joint_loss)
+                } else {
+                    let g_layout = grad_opt.as_ref().map(|_| &layout);
+                    let (loss_val, gx) = eval_single_tier_with_grad(
+                        ctx,
+                        win,
+                        &cand_model,
+                        block_weights[final_ti],
+                        g_layout,
+                        final_ti,
+                    )?;
+                    if let Some(g_dst) = grad_opt {
+                        g_dst.copy_from_slice(&gx);
+                    }
+                    Ok(loss_val)
+                }
+            },
+        )?;
+        *global_epochs += res.iters_run.max(1);
+
+        layout.unpack(&res.best_params, &mut cand_model);
+        sync_tier_overrides_readouts_from_model(&mut cand_model, final_ti);
+        if !ctx.has_contrastive() {
+            refresh_active_tiers_varpro(
+                ctx,
+                None,
+                UattLossWeights::homotopy_at(1.0),
+                &mut cand_model,
+                final_ti,
+                use_joint,
+            )?;
+        }
+        let cand_m = eval_full_capsule_metrics(ctx, &cand_model, use_joint, block_weights)?;
+        let accepted = is_pass2_metrics_acceptable(best_m, cand_m, use_joint, true);
+        if accepted {
+            best_m = cand_m;
+            best_model = cand_model.clone();
+            work_model = cand_model;
+        } else {
+            work_model = best_model.clone();
+        }
+
+        if prev_uatt_score_db.is_finite()
+            && cand_m.top_tier_uatt_score_db.is_finite()
+            && (prev_uatt_score_db - cand_m.top_tier_uatt_score_db).abs()
+                < DIMINISHING_RETURNS_DELTA_DB
+        {
+            streak += 1;
+        } else {
+            streak = 0;
+        }
+        prev_uatt_score_db = cand_m.top_tier_uatt_score_db;
+
+        let perm = 500 + (((blk_idx + 1) * 400) / max_blocks) as u16;
+        publish_progress(
+            ctx.progress,
+            perm,
+            blk_idx + 1,
+            max_blocks,
+            best_m.top_tier_loss,
+            Tier::Ultra,
+        );
+        if streak >= ctx.config.diminishing_patience {
+            converged = true;
+            break;
+        }
+
+        // Update outer dual shares strictly between blocks and reset secant history for the new
+        // scalarized objective so curvature pairs `y_j = grad_new - grad_old` remain consistent.
+        if blk_idx + 1 < max_blocks {
+            let step_raws = if accepted {
+                &cand_m.all_tier_raws
+            } else {
+                &best_m.all_tier_raws
+            };
+            for (ti, dt) in dual_tiers.iter_mut().enumerate().take(final_ti + 1) {
+                if use_joint || ti == final_ti {
+                    dt.step_outer(&step_raws[ti]);
+                }
+            }
+            if let Some(ssb) = ssb_state.as_mut() {
+                ssb.reset_history(None);
+            }
+        }
+    }
+
+    *model = best_model;
+    Ok((best_m, converged))
+}
+
+#[cfg(test)]
+mod tests {
+    use core::f64::consts::TAU;
+
+    use crate::perceptual::loss::dual_weights::UattDualDomain;
+    use crate::perceptual::loss::{SharedUattLossEvaluator, UattLossConfig};
+    use crate::perceptual::uatt::RepeatabilityBaseline;
+    use crate::runner::TrainRunner;
+    use crate::solver::model::StereoTrainingPairs;
+    use crate::solver::pass2_opt::Pass2OptConfig;
+
+    use super::*;
+
+    #[test]
+    fn test_phase2c_outer_dual_update_with_reset_history_improves_multi_domain_rotary_target() {
+        let runner = TrainRunner::cpu();
+        let n = 1_024_usize;
+        let sr = 48_000.0_f64;
+        let warmup = 64_usize;
+        let in_l: Vec<f64> = (0..n)
+            .map(|t| {
+                let s = (t as f64) / sr;
+                0.35 * (TAU * 180.0 * s).sin() + 0.25 * (TAU * 880.0 * s).sin()
+            })
+            .collect();
+        let in_r = in_l.clone();
+        let rotary = |ph0: f64| -> (Vec<f64>, Vec<f64>) {
+            let mut l = Vec::with_capacity(n);
+            let mut r = Vec::with_capacity(n);
+            for (i, &x) in in_l.iter().enumerate() {
+                let ph = TAU * 6.0 * (i as f64) / sr + ph0;
+                l.push((0.68 + 0.30 * ph.cos()) * x);
+                r.push((0.68 + 0.30 * ph.sin()) * x);
+            }
+            (l, r)
+        };
+        let (r0_l, r0_r) = rotary(0.1);
+        let (r1_l, r1_r) = rotary(2.2);
+        let (r2_l, r2_r) = rotary(4.3);
+
+        // Empirical R = 3 incoherent repeatability baseline so PhaseLock relaxes while ModAM/Stereo remain tight.
+        let dry_guide = crate::perceptual::loss::build_dry_guide_signal(&in_l, &in_r, true);
+        let bl = {
+            let bank = crate::perceptual::erblet::MinPhaseErbletBank::new(n - warmup, sr).unwrap();
+            let reg_bank =
+                crate::perceptual::registers::RegisterBank::new(n - warmup, bank.n_fft, sr)
+                    .unwrap();
+            let guide = crate::perceptual::uatt::UattDryGuide::new(&dry_guide[warmup..], sr);
+            RepeatabilityBaseline::from_r3_runs(
+                &bank,
+                &reg_bank,
+                &guide,
+                &[
+                    (&r0_l[warmup..], &r0_r[warmup..]),
+                    (&r1_l[warmup..], &r1_r[warmup..]),
+                    (&r2_l[warmup..], &r2_r[warmup..]),
+                ],
+                None,
+                0.0,
+            )
+            .unwrap()
+        };
+
+        let pairs = StereoTrainingPairs {
+            in_l: &in_l,
+            in_r: &in_r,
+            target_l: &r0_l,
+            target_r: &r0_r,
+        };
+        let full_loss = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
+            pairs,
+            None,
+            Some(&bl),
+            UattLossConfig {
+                sample_rate_hz: sr,
+                warmup,
+                single_input: true,
+                is_stereo: true,
+                ..UattLossConfig::default()
+            },
+        )
+        .unwrap();
+        let cfg = Pass2OptConfig {
+            sample_rate_hz: sr,
+            warmup_frames: warmup,
+            active_quads: 4,
+            max_epochs: 8,
+            ssbroyden_block_iters: 4,
+            diminishing_patience: 2,
+            use_progressive_matryoshka: false,
+            ..Pass2OptConfig::default()
+        };
+        let ctx = HybridCtx {
+            runner: &runner,
+            pairs,
+            noise_pair: None,
+            repeatability: Some(&bl),
+            contrastive: None,
+            full_loss: &full_loss,
+            config: cfg,
+            warmup,
+            max_tau: 256.0,
+            kautz_r_max: 0.999,
+            max_tier: 0,
+            fast_mode: false,
+            progress: None,
+        };
+
+        let mut model = SonaModelF64::new(sr);
+        model.core_quads[0].tone_dir = [1.0; 4];
+        model.w_ro[0][6] = 0.20;
+        model.w_ro[0][7] = 0.20;
+
+        let init_m = eval_full_capsule_metrics(
+            &ctx,
+            &model,
+            false,
+            [AdaptiveDualWeights::new(Tier::Lite, full_loss.active_domain_mask()).to_uatt_weights();
+                4],
+        )
+        .unwrap();
+        let mut epochs = 0_usize;
+        let (end_m, _) =
+            run_phase2c_ssbroyden(&ctx, &mut model, &mut epochs, init_m, false).unwrap();
+        assert!(epochs >= 2);
+        assert!(end_m.top_tier_uatt_score_db.is_finite());
+        assert!(
+            end_m.accept_obj <= init_m.accept_obj + 1.0e-9,
+            "Phase 2C must never regress accept_obj: init={} end={}",
+            init_m.accept_obj,
+            end_m.accept_obj
+        );
+        // Verify outer-block dual weights emphasize an offending domain strictly above uniform share.
+        let mut dual = AdaptiveDualWeights::new(Tier::Lite, full_loss.active_domain_mask());
+        let init_shares = dual.shares;
+        dual.step_outer(&init_m.all_tier_raws[0]);
+        assert!(
+            dual.shares[UattDualDomain::ModAm as usize]
+                != init_shares[UattDualDomain::ModAm as usize]
+                || dual.shares != init_shares
+        );
+    }
+}

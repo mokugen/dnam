@@ -12,11 +12,14 @@ use crate::perceptual::erblet::{
     ErbletStereoGrads, ErbletStereoOutputs, MinPhaseErbletBank, N_ERB_BANDS,
 };
 use crate::perceptual::loss::cache::{UattLossCache, soft_crest_from_pows};
+use crate::perceptual::loss::dual_weights::{ULTRA_PHI_EX_EPS_SQ, UattDualDomain};
+use crate::perceptual::loss::repeatability_excess::phi_ex_and_deriv;
 use crate::perceptual::rba::{N_ZONES, RBA_CELLS, RbaConfig, RbaWorkspace, rba_loss_and_vjp};
 use crate::perceptual::registers::{RegisterBank, RegisterWorkspace, eval_5view_skew_loss_and_vjp};
 
-/// Evaluates Domain 7 coherence-gated waveform `PhaseLock` + Domain 8 `< 20 Hz` / `> 20 kHz` OOB excess
-/// on global spectra `out.spec_{l,r}` with exact VJP wrt `grads.spec_{l,r}`.
+/// Evaluates Domain 7 coherence-gated waveform `PhaseLock` (always unweighted in `raw_phase`) +
+/// Domain 8 `< 20 Hz` / `> 20 kHz` OOB excess on global spectra `out.spec_{l,r}` with exact VJP.
+/// Returns `(raw_phase, weighted_phase, raw_oob, weighted_oob)`.
 #[must_use]
 pub fn eval_phase_lock_and_oob_vjp(
     cache: &UattLossCache,
@@ -24,11 +27,12 @@ pub fn eval_phase_lock_and_oob_vjp(
     w_phase: f64,
     w_oob: f64,
     mut grads_opt: Option<&mut ErbletStereoGrads>,
-) -> f64 {
-    let mut tot = 0.0_f64;
+) -> (f64, f64, f64, f64) {
+    let mut raw_phase = 0.0_f64;
+    let mut raw_oob = 0.0_f64;
     let bin_noise = cache.glob_bin_noise;
 
-    if w_phase != 0.0 && !cache.glob_inband_bins.is_empty() {
+    if !cache.glob_inband_bins.is_empty() {
         let mut reg_err = [0.0_f64; 3];
         for (idx, &k) in cache.glob_inband_bins.iter().enumerate() {
             let r = cache.glob_inband_region[idx];
@@ -45,35 +49,55 @@ pub fn eval_phase_lock_and_oob_vjp(
         }
         let mut reg_ws = [0.0_f64; 3];
         let mut w_sum = 0.0_f64;
+        let mut max_ramp = 0.0_f64;
         for r in 0..3 {
-            if cache.glob_region_bins[r] > 0 && cache.glob_region_sig[r] > 0.0 {
+            if cache.glob_region_bins[r] > 0
+                && cache.glob_region_sig[r] > 0.0
+                && cache.reg_coh_weight[r] > 0.0
+            {
                 let n_r = (cache.glob_region_bins[r] as f64) * bin_noise;
-                let ws = snr_weight(cache.glob_region_sig[r], n_r);
-                reg_ws[r] = ws;
-                w_sum += ws;
+                let ws = snr_weight(cache.glob_region_sig[r], n_r) * cache.reg_coh_weight[r];
+                if ws > 0.0 {
+                    reg_ws[r] = ws;
+                    w_sum += ws;
+                    max_ramp = max_ramp.max(cache.reg_coh_ramp[r]);
+                }
             }
         }
-        let inv_w = if w_sum > 1.0e-12 { 1.0 / w_sum } else { 0.0 };
+        let inv_w = if w_sum > 1.0e-12 && max_ramp > 0.0 {
+            max_ramp / w_sum
+        } else {
+            0.0
+        };
         if inv_w > 0.0 {
             let mut reg_g = [0.0_f64; 3];
+            let eps_phase = ULTRA_PHI_EX_EPS_SQ[UattDualDomain::PhaseLock as usize];
             for r in 0..3 {
                 if reg_ws[r] <= 0.0 {
                     continue;
                 }
                 let n_r = (cache.glob_region_bins[r] as f64) * bin_noise;
-                let denom = (cache.glob_region_sig[r] + n_r).max(1.0e-18);
+                let rep_e_r = cache.reg_rep_noise_e[r];
+                let denom = (cache.glob_region_sig[r] + n_r + rep_e_r).max(1.0e-18);
                 let res_sq = reg_err[r] / denom;
-                let rel_noise = if cache.has_external_noise {
+                let ext_ratio = if cache.has_external_noise {
                     (n_r / denom).min(0.25)
                 } else {
                     0.0
                 };
-                let (ex, dex) = smooth_excess_sq(res_sq, rel_noise);
-                let c = w_phase * inv_w * reg_ws[r];
-                tot += c * ex;
-                reg_g[r] = c * dex / denom;
+                let (ex, dex) = if rep_e_r > 0.0 {
+                    let rep_ratio = (rep_e_r / denom).min(0.99);
+                    phi_ex_and_deriv(res_sq, ext_ratio.max(rep_ratio), eps_phase)
+                } else {
+                    smooth_excess_sq(res_sq, ext_ratio)
+                };
+                let c = inv_w * reg_ws[r];
+                raw_phase += c * ex;
+                reg_g[r] = w_phase * c * dex / denom;
             }
-            if let Some(g) = grads_opt.as_deref_mut() {
+            if w_phase != 0.0
+                && let Some(g) = grads_opt.as_deref_mut()
+            {
                 for (idx, &k) in cache.glob_inband_bins.iter().enumerate() {
                     let g_res = reg_g[cache.glob_inband_region[idx]];
                     if g_res == 0.0 {
@@ -99,6 +123,11 @@ pub fn eval_phase_lock_and_oob_vjp(
 
     if w_oob != 0.0 {
         let need_grad = grads_opt.is_some();
+        let mut oob_bin_grads: Vec<(usize, f64)> = if need_grad {
+            Vec::with_capacity(cache.glob_oob_bins.len() + cache.glob_stopband_bins.len())
+        } else {
+            Vec::new()
+        };
         if !cache.glob_oob_bins.is_empty() {
             let inv_oob = 1.0 / (cache.glob_oob_bins.len() as f64);
             for &k in &cache.glob_oob_bins {
@@ -120,22 +149,16 @@ pub fn eval_phase_lock_and_oob_vjp(
                     let d = (pm - thr) / norm;
                     let denom_d = 1.0 + d;
                     let ex = (d * d) / denom_d;
-                    let c = w_oob * inv_oob;
-                    tot += c * ex;
-                    if need_grad && let Some(g) = grads_opt.as_deref_mut() {
+                    raw_oob += inv_oob * ex;
+                    if need_grad {
                         let dex_dd = d * (d + 2.0) / (denom_d * denom_d);
-                        let g_pm = c * dex_dd / norm;
-                        g.spec_l_re[k] += g_pm * out.spec_l_re[k];
-                        g.spec_l_im[k] += g_pm * out.spec_l_im[k];
-                        g.spec_r_re[k] += g_pm * out.spec_r_re[k];
-                        g.spec_r_im[k] += g_pm * out.spec_r_im[k];
+                        oob_bin_grads.push((k, w_oob * inv_oob * dex_dd / norm));
                     }
                 }
             }
         }
         if !cache.glob_stopband_bins.is_empty() {
             let inv_stop = 1.0 / (cache.glob_stopband_bins.len() as f64);
-            let c_stop = w_oob * inv_stop;
             for &(k, thr, norm) in &cache.glob_stopband_bins {
                 let pl = out.spec_l_re[k] * out.spec_l_re[k] + out.spec_l_im[k] * out.spec_l_im[k];
                 let pr = out.spec_r_re[k] * out.spec_r_re[k] + out.spec_r_im[k] * out.spec_r_im[k];
@@ -144,25 +167,41 @@ pub fn eval_phase_lock_and_oob_vjp(
                     let d = (pm - thr) / norm;
                     let denom_d = 1.0 + d;
                     let ex = (d * d) / denom_d;
-                    tot += c_stop * ex;
-                    if need_grad && let Some(g) = grads_opt.as_deref_mut() {
+                    raw_oob += inv_stop * ex;
+                    if need_grad {
                         let dex_dd = d * (d + 2.0) / (denom_d * denom_d);
-                        let g_pm = c_stop * dex_dd / norm;
-                        g.spec_l_re[k] += g_pm * out.spec_l_re[k];
-                        g.spec_l_im[k] += g_pm * out.spec_l_im[k];
-                        g.spec_r_re[k] += g_pm * out.spec_r_re[k];
-                        g.spec_r_im[k] += g_pm * out.spec_r_im[k];
+                        oob_bin_grads.push((k, w_oob * inv_stop * dex_dd / norm));
                     }
                 }
             }
         }
+        let (ex_oob, dphi_oob) = phi_ex_and_deriv(
+            raw_oob,
+            cache.floors.f_sq[UattDualDomain::Oob as usize],
+            cache.floors.eps_s_sq[UattDualDomain::Oob as usize],
+        );
+        if let Some(g) = grads_opt {
+            for (k, g_pm_raw) in oob_bin_grads {
+                let g_pm = dphi_oob * g_pm_raw;
+                g.spec_l_re[k] += g_pm * out.spec_l_re[k];
+                g.spec_l_im[k] += g_pm * out.spec_l_im[k];
+                g.spec_r_re[k] += g_pm * out.spec_r_re[k];
+                g.spec_r_im[k] += g_pm * out.spec_r_im[k];
+            }
+        }
+        return (raw_phase, w_phase * raw_phase, raw_oob, w_oob * ex_oob);
     }
 
-    tot
+    (raw_phase, w_phase * raw_phase, raw_oob, 0.0)
 }
 
+/// Pair of `(raw, weighted)` perceptual term values.
+pub type TermPair = (f64, f64);
+/// Output of [`eval_ltas_and_rba_vjp`]: `(ltas_pair, rba_pair, rba_weights)`.
+pub type LtasRbaEvalResult = (TermPair, TermPair, [f64; RBA_CELLS]);
+
 /// Evaluates Domain 1 `36 x 4` ERB × Zone log-energy loss + `#1 2D-RBA` attention loss with
-/// exact VJP into `grads.bands_{l,r}`. Returns `(ltas_loss, rba_loss, rba_weights)`.
+/// exact VJP into `grads.bands_{l,r}`. Returns `((raw_ltas, w_ltas), (raw_rba, w_rba), rba_weights)`.
 pub fn eval_ltas_and_rba_vjp(
     bank: &MinPhaseErbletBank,
     cache: &UattLossCache,
@@ -171,15 +210,14 @@ pub fn eval_ltas_and_rba_vjp(
     weights: (f64, f64),
     rba_ws: &mut RbaWorkspace,
     grads_opt: Option<&mut ErbletStereoGrads>,
-) -> Result<(f64, f64, [f64; RBA_CELLS]), TrainError> {
+) -> Result<LtasRbaEvalResult, TrainError> {
     let (w_ltas, w_rba) = weights;
     if w_ltas == 0.0 && w_rba == 0.0 {
-        return Ok((0.0, 0.0, [0.0; RBA_CELLS]));
+        return Ok(((0.0, 0.0), (0.0, 0.0), [0.0; RBA_CELLS]));
     }
     let nb = bank.bands.len().min(N_ERB_BANDS);
     let mut err_cells = [0.0_f64; RBA_CELLS];
     let mut deriv_cells = [0.0_f64; RBA_CELLS];
-    let mut cell_em = [0.0_f64; RBA_CELLS];
     let mut cell_w = [0.0_f64; RBA_CELLS];
 
     for b_idx in 0..nb {
@@ -205,7 +243,6 @@ pub fn eval_ltas_and_rba_vjp(
             let em = e_m_sum[z] / cnt;
             let et = cache.cell_target_e[c];
             let nf = cache.cell_noise_e[c];
-            cell_em[c] = em;
             let dl = (em + nf).ln() - (et + nf).ln();
             let tol = cache.cell_excess_tol(nf / (et + nf));
             let (ex, dex) = smooth_excess_sq(dl * dl, tol);
@@ -217,15 +254,27 @@ pub fn eval_ltas_and_rba_vjp(
 
     let w_sum: f64 = cell_w.iter().sum();
     let inv_w = if w_sum > 1.0e-12 { 1.0 / w_sum } else { 0.0 };
-    let mut l_ltas = 0.0_f64;
+    let mut raw_ltas = 0.0_f64;
+    if w_ltas != 0.0 {
+        for c in 0..RBA_CELLS {
+            raw_ltas += inv_w * cell_w[c] * err_cells[c];
+        }
+    }
+    let (ex_ltas, dphi_ltas) = phi_ex_and_deriv(
+        raw_ltas,
+        cache.floors.f_sq[UattDualDomain::LtasErb as usize],
+        cache.floors.eps_s_sq[UattDualDomain::LtasErb as usize],
+    );
     let mut g_cell = [0.0_f64; RBA_CELLS];
-    for c in 0..RBA_CELLS {
-        let coeff = w_ltas * inv_w * cell_w[c];
-        l_ltas += coeff * err_cells[c];
-        g_cell[c] += coeff;
+    if w_ltas != 0.0 && grads_opt.is_some() {
+        let scale = w_ltas * dphi_ltas * inv_w;
+        for c in 0..RBA_CELLS {
+            g_cell[c] += scale * cell_w[c];
+        }
     }
 
-    let mut l_rba = 0.0_f64;
+    let mut raw_rba = 0.0_f64;
+    let mut ex_rba = 0.0_f64;
     let mut rba_alphas = [0.0_f64; RBA_CELLS];
     if w_rba != 0.0 {
         let mean_y = (cache.cell_target_e.iter().map(|&v| v.max(0.0)).sum::<f64>()
@@ -249,10 +298,16 @@ pub fn eval_ltas_and_rba_vjp(
                 None
             },
         )?;
-        l_rba = w_rba * r_val * inv_mean_y;
+        raw_rba = r_val * inv_mean_y;
+        let (ex, dphi_rba) = phi_ex_and_deriv(
+            raw_rba,
+            cache.floors.f_sq[UattDualDomain::Rba as usize],
+            cache.floors.eps_s_sq[UattDualDomain::Rba as usize],
+        );
+        ex_rba = ex;
         rba_alphas = alphas;
         if grads_opt.is_some() {
-            let scale = w_rba * inv_mean_y;
+            let scale = w_rba * dphi_rba * inv_mean_y;
             for c in 0..RBA_CELLS {
                 g_cell[c] += scale * g_err_rba[c] * cache.cell_target_e[c];
             }
@@ -282,27 +337,38 @@ pub fn eval_ltas_and_rba_vjp(
         }
     }
 
-    Ok((l_ltas, l_rba, rba_alphas))
+    Ok((
+        (raw_ltas, w_ltas * ex_ltas),
+        (raw_rba, w_rba * ex_rba),
+        rba_alphas,
+    ))
 }
 
 /// Evaluates Domain 2a excited `~12 Hz` narrowband log-power residual + exact VJP into `grads.spec`.
+/// Returns `(raw_harm, weighted_harm)`.
 #[must_use]
 pub fn eval_harm_fine_vjp(
     cache: &UattLossCache,
     out: &ErbletStereoOutputs,
     weight: f64,
-    mut grads_opt: Option<&mut ErbletStereoGrads>,
-) -> f64 {
+    grads_opt: Option<&mut ErbletStereoGrads>,
+) -> (f64, f64) {
     if weight == 0.0 || cache.harm_groups.is_empty() {
-        return 0.0;
+        return (0.0, 0.0);
     }
     let w_tot: f64 = cache.harm_groups.iter().map(|g| g.3).sum();
     if w_tot <= 1.0e-12 {
-        return 0.0;
+        return (0.0, 0.0);
     }
     let inv_w = 1.0 / w_tot;
     let bin_noise = cache.glob_bin_noise;
-    let mut tot = 0.0_f64;
+    let mut raw_tot = 0.0_f64;
+    let need_grad = grads_opt.is_some();
+    let mut group_g = if need_grad {
+        Vec::with_capacity(cache.harm_groups.len())
+    } else {
+        Vec::new()
+    };
 
     for &(k0, k1, pt_g, ws) in &cache.harm_groups {
         let mut pm_g = 0.0_f64;
@@ -315,10 +381,22 @@ pub fn eval_harm_fine_vjp(
         let dl = (pm_g + ng).ln() - (pt_g + ng).ln();
         let tol = cache.cell_excess_tol(ng / (pt_g + ng));
         let (ex, dex) = smooth_excess_sq(dl * dl, tol);
-        let c = weight * inv_w * ws;
-        tot += c * ex;
-        if let Some(g) = grads_opt.as_deref_mut() {
-            let g_pm = c * 2.0 * dl * dex / (pm_g + ng);
+        let c = inv_w * ws;
+        raw_tot += c * ex;
+        if need_grad {
+            group_g.push((k0, k1, c * 2.0 * dl * dex / (pm_g + ng)));
+        }
+    }
+
+    let (ex_h, dphi_h) = phi_ex_and_deriv(
+        raw_tot,
+        cache.floors.f_sq[UattDualDomain::HarmFine as usize],
+        cache.floors.eps_s_sq[UattDualDomain::HarmFine as usize],
+    );
+    if let Some(g) = grads_opt {
+        let scale = weight * dphi_h;
+        for (k0, k1, g_pm_raw) in group_g {
+            let g_pm = scale * g_pm_raw;
             for k in k0..k1 {
                 g.spec_l_re[k] += g_pm * out.spec_l_re[k];
                 g.spec_l_im[k] += g_pm * out.spec_l_im[k];
@@ -327,11 +405,12 @@ pub fn eval_harm_fine_vjp(
             }
         }
     }
-    tot
+    (raw_tot, weight * ex_h)
 }
 
 /// Evaluates Domain 2b `(1 - gamma^2)`-gated `5-View` `Skew_amp + Skew_slope` on active Mid
 /// waveform with exact VJP split into `(grad_time_l, grad_time_r)` and `grads.spec_{l,r}`.
+/// Returns `(raw_skew, weighted_skew)`.
 pub fn eval_skew_5view_vjp(
     banks: (&MinPhaseErbletBank, &RegisterBank),
     cache: &UattLossCache,
@@ -340,13 +419,12 @@ pub fn eval_skew_5view_vjp(
     weight: f64,
     work: (&mut RegisterWorkspace, &mut PairedFftWorkspace),
     mut grads_spec_opt: Option<(&mut ErbletStereoGrads, &mut [f64], &mut [f64])>,
-) -> Result<f64, TrainError> {
+) -> Result<(f64, f64), TrainError> {
     let (bank, reg_bank) = banks;
     let (ws, fft_ws) = work;
     if weight == 0.0 || cache.sig_len < 4 {
-        return Ok(0.0);
+        return Ok((0.0, 0.0));
     }
-    let eff_w = weight * cache.skew_gate;
     let sig_len = cache.sig_len;
     let half = bank.n_fft / 2 + 1;
     let (ml, mr) = model_lr;
@@ -378,13 +456,13 @@ pub fn eval_skew_5view_vjp(
         Vec::new()
     };
 
-    let l_val = eval_5view_skew_loss_and_vjp(
+    let raw_val = eval_5view_skew_loss_and_vjp(
         reg_bank,
         (&bank.plan_global, fft_ws),
         (&mid_t, &mid_re, &mid_im),
         &cache.active_mask,
         (&cache.tgt_skew_amp, &cache.tgt_skew_slope),
-        (eff_w, ws),
+        (cache.skew_gate, ws),
         if need_grad {
             Some((&mut g_mid_t, &mut g_mid_re, &mut g_mid_im))
         } else {
@@ -392,44 +470,45 @@ pub fn eval_skew_5view_vjp(
         },
     )?;
 
+    let (ex_s, dphi_s) = phi_ex_and_deriv(
+        raw_val,
+        cache.floors.f_sq[UattDualDomain::Skew5View as usize],
+        cache.floors.eps_s_sq[UattDualDomain::Skew5View as usize],
+    );
+
     if let Some((grads, g_tl, g_tr)) = grads_spec_opt.as_mut() {
+        let scale = weight * dphi_s;
         for i in 0..sig_len {
-            let gt = 0.5 * g_mid_t[i];
+            let gt = 0.5 * scale * g_mid_t[i];
             g_tl[i] += gt;
             g_tr[i] += gt;
         }
         for k in 0..half {
-            let gr = 0.5 * g_mid_re[k];
-            let gi = 0.5 * g_mid_im[k];
+            let gr = 0.5 * scale * g_mid_re[k];
+            let gi = 0.5 * scale * g_mid_im[k];
             grads.spec_l_re[k] += gr;
             grads.spec_l_im[k] += gi;
             grads.spec_r_re[k] += gr;
             grads.spec_r_im[k] += gi;
         }
     }
-    Ok(l_val)
+    Ok((raw_val, weight * ex_s))
 }
 
-/// Evaluates Domain 3 ERBlet log-envelope dynamics + Zone-3 `logsumexp` soft crest with exact VJP.
-#[must_use]
-pub fn eval_dyn_env_and_crest_vjp(
+fn eval_dyn_env_and_crest_inner(
     bank: &MinPhaseErbletBank,
     cache: &UattLossCache,
     model_lr: (&[f64], &[f64]),
     out: &ErbletStereoOutputs,
-    weight: f64,
+    grad_scale: f64,
     mut grads_opt: Option<(&mut ErbletStereoGrads, &mut [f64], &mut [f64])>,
 ) -> f64 {
-    if weight == 0.0 {
-        return 0.0;
-    }
     let nb = bank.bands.len();
     let w_sum: f64 = cache.bands.iter().map(|b| b.w_snr).sum();
     let inv_w = if w_sum > 1.0e-12 { 1.0 / w_sum } else { 0.0 };
     let mut tot = 0.0_f64;
 
     if inv_w > 0.0 {
-        let w_env = 0.85 * weight;
         for b_idx in 0..nb {
             let bc = &cache.bands[b_idx];
             if bc.w_snr <= 0.0 {
@@ -437,7 +516,7 @@ pub fn eval_dyn_env_and_crest_vjp(
             }
             let mp = bank.bands[b_idx].m_phys;
             let inv_mp = 1.0 / (mp.max(1) as f64);
-            let coeff = w_env * inv_w * bc.w_snr * inv_mp;
+            let coeff = 0.85 * inv_w * bc.w_snr * inv_mp;
             let (mlr, mli) = (&out.bands_l_re[b_idx], &out.bands_l_im[b_idx]);
             let (mrr, mri) = (&out.bands_r_re[b_idx], &out.bands_r_im[b_idx]);
             for m in 0..mp {
@@ -456,7 +535,7 @@ pub fn eval_dyn_env_and_crest_vjp(
                 if let Some((grads, _, _)) = grads_opt.as_mut() {
                     let dframe_dpm = (4.0 * bc.band_floor) / (denom * denom);
                     let dex_dpm = 2.0 * dl * dex / (pm + bc.band_floor);
-                    let g_pm = coeff * (dframe_dpm * ex + frame_w * dex_dpm);
+                    let g_pm = grad_scale * coeff * (dframe_dpm * ex + frame_w * dex_dpm);
                     grads.bands_l_re[b_idx][m] += g_pm * mlr[m];
                     grads.bands_l_im[b_idx][m] += g_pm * mli[m];
                     grads.bands_r_re[b_idx][m] += g_pm * mrr[m];
@@ -477,7 +556,7 @@ pub fn eval_dyn_env_and_crest_vjp(
             .collect();
         let crest_m = soft_crest_from_pows(&z3_pows);
         let diff = crest_m - cache.zone3_crest_tgt;
-        let w_c = 0.15 * weight;
+        let w_c = 0.15;
         tot += 0.5 * w_c * diff * diff;
         if let Some((_, g_tl, g_tr)) = grads_opt.as_mut() {
             let eps = 1.0e-12_f64;
@@ -497,7 +576,7 @@ pub fn eval_dyn_env_and_crest_vjp(
             for &p in &z3_pows {
                 sum_exp += (alpha * ((p + eps).ln() - mx)).exp();
             }
-            let g_crest = w_c * diff;
+            let g_crest = grad_scale * w_c * diff;
             for (pos, &i) in z3_idx.iter().enumerate() {
                 let p = z3_pows[pos];
                 let w = (alpha * ((p + eps).ln() - mx)).exp() / sum_exp;
@@ -511,9 +590,37 @@ pub fn eval_dyn_env_and_crest_vjp(
     tot
 }
 
+/// Evaluates Domain 3 ERBlet log-envelope dynamics + Zone-3 `logsumexp` soft crest with exact VJP.
+/// Returns `(raw_dyn_env, weighted_dyn_env)`.
+#[must_use]
+pub fn eval_dyn_env_and_crest_vjp(
+    bank: &MinPhaseErbletBank,
+    cache: &UattLossCache,
+    model_lr: (&[f64], &[f64]),
+    out: &ErbletStereoOutputs,
+    weight: f64,
+    grads_opt: Option<(&mut ErbletStereoGrads, &mut [f64], &mut [f64])>,
+) -> (f64, f64) {
+    if weight == 0.0 {
+        return (0.0, 0.0);
+    }
+    let f_sq = cache.floors.f_sq[UattDualDomain::DynEnv as usize];
+    let eps_sq = cache.floors.eps_s_sq[UattDualDomain::DynEnv as usize];
+    if f_sq <= 0.0 || grads_opt.is_none() {
+        let raw = eval_dyn_env_and_crest_inner(bank, cache, model_lr, out, weight, grads_opt);
+        let (ex, _) = phi_ex_and_deriv(raw, f_sq, eps_sq);
+        return (raw, weight * ex);
+    }
+    let raw = eval_dyn_env_and_crest_inner(bank, cache, model_lr, out, 0.0, None);
+    let (ex, dphi) = phi_ex_and_deriv(raw, f_sq, eps_sq);
+    let _ = eval_dyn_env_and_crest_inner(bank, cache, model_lr, out, weight * dphi, grads_opt);
+    (raw, weight * ex)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{SharedUattLossEvaluator, UattLossConfig, UattLossWeights};
+    use crate::solver::model::StereoTrainingPairs;
 
     #[test]
     fn test_dyn_env_vjp_quiet_band_excitation_and_central_fd_parity() {
@@ -540,9 +647,14 @@ mod tests {
             })
             .collect();
 
-        let eval = SharedUattLossEvaluator::new_with_noise_pair(
-            &tgt_l,
-            &tgt_r,
+        let eval = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
+            StereoTrainingPairs {
+                in_l: &tgt_l,
+                in_r: &tgt_r,
+                target_l: &tgt_l,
+                target_r: &tgt_r,
+            },
+            None,
             None,
             UattLossConfig {
                 sample_rate_hz: sr,

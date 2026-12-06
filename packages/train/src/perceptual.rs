@@ -21,7 +21,12 @@ pub use erblet::{
     is_supported_sample_rate, min_guard_samples,
 };
 pub use loss::{
-    SharedUattLossEvaluator, UattLossBreakdown, UattLossConfig, UattLossEvaluator, UattLossWeights,
+    AdaptiveDualWeights, EPS_UATT, ETA_DUAL, MAX_ULTRA_UATT_SCORE_REGRESSION_DB, N_DUAL_DOMAINS,
+    PHI_EX_EPS_FRAC, PI_MAX, PI_MIN, RepeatabilityDomainFloors, SharedUattLossEvaluator,
+    ULTRA_DOMAIN_NON_REGRESSION_RATIO_CAP, ULTRA_PHI_EX_EPS_SQ, ULTRA_TAU_SQ, UattDomainRawLoss,
+    UattDualDomain, UattLossBreakdown, UattLossConfig, UattLossEvaluator, UattLossWeights,
+    build_dry_guide_signal, domain_ratios, phi_ex, phi_ex_and_deriv, project_capped_simplex,
+    tier_budget_variances, uatt_max_ratio, uatt_score_db,
 };
 pub use rba::{
     N_ZONES, RBA_CELLS, RBA_GLOBAL_FLOOR_RATIO, RbaConfig, RbaWorkspace, compute_rba_weights,

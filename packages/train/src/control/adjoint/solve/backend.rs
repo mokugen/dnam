@@ -6,7 +6,7 @@ use dnam_vm::control::STAGE_TARGET_SLOTS;
 use crate::error::TrainError;
 use crate::losses::noise_floor::smooth_excess_sq;
 use crate::perceptual::loss::{
-    SharedUattLossEvaluator, UattLossBreakdown, UattLossConfig, UattLossWeights,
+    SharedUattLossEvaluator, UattDomainRawLoss, UattLossBreakdown, UattLossConfig, UattLossWeights,
 };
 use crate::perceptual::rba::RBA_CELLS;
 use crate::solver::pass2_opt::eval::{
@@ -179,6 +179,7 @@ impl TargetLossBackend {
                 let total_len = w + sig_len;
                 let ml = &model_l[w..total_len];
                 let mr = &model_r[w..total_len];
+                let mut raw_mse = 0.0_f64;
                 let mut mse = 0.0_f64;
                 if let Some(gl) = grad_l_out {
                     gl.fill(0.0);
@@ -191,8 +192,9 @@ impl TargetLossBackend {
                                 0.5 * (dl * dl + dr * dr)
                             })
                             .sum();
+                        raw_mse = sum_sq / denom;
                         let (ex, dex) =
-                            smooth_excess_sq(sum_sq / denom, external_noise_sq / active_rms_sq);
+                            smooth_excess_sq(raw_mse, external_noise_sq / active_rms_sq);
                         mse = weights.w_mse * ex;
                         let g_c = weights.w_mse * dex / denom;
                         for i in 0..sig_len {
@@ -220,8 +222,8 @@ impl TargetLossBackend {
                                 0.5 * (dl * dl + dr * dr)
                             })
                             .sum();
-                        let (ex, _) =
-                            smooth_excess_sq(sum_sq / denom, external_noise_sq / active_rms_sq);
+                        raw_mse = sum_sq / denom;
+                        let (ex, _) = smooth_excess_sq(raw_mse, external_noise_sq / active_rms_sq);
                         mse = weights.w_mse * ex;
                     }
                 }
@@ -241,6 +243,10 @@ impl TargetLossBackend {
                     tf_sinkhorn: 0.0,
                     mse,
                     total: mse,
+                    raw: UattDomainRawLoss {
+                        mse: raw_mse,
+                        ..UattDomainRawLoss::default()
+                    },
                     rba_weights: [0.0; RBA_CELLS],
                 })
             }

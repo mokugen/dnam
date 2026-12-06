@@ -12,7 +12,34 @@ use crate::perceptual::registers::{
     N_REGISTERS, RegisterBank, RegisterWorkspace, compute_5view_skews,
 };
 use crate::perceptual::uatt::domains::narrowband_group_count;
-use crate::perceptual::uatt::repeatability::{ACTIVE_FLOOR_REL_SQ, DryGuide};
+use crate::perceptual::uatt::repeatability::{
+    ACTIVE_FLOOR_REL_SQ, DryGuide, PLUS_ONE_DB_SAFETY_LINEAR, RepeatabilityBaseline,
+};
+
+use super::dual_weights::{N_DUAL_DOMAINS, UattDualDomain};
+use super::repeatability_excess::RepeatabilityDomainFloors;
+
+/// Lower empirical coherence threshold for $C^1$ raised-cosine phase-lock activation (`0.15`).
+pub const COHERENCE_RAMP_LO: f64 = 0.15;
+/// Upper empirical coherence threshold for full phase-lock activation (`0.25`).
+pub const COHERENCE_RAMP_HI: f64 = 0.25;
+
+const _: () = assert!(COHERENCE_RAMP_LO > 0.0 && COHERENCE_RAMP_LO < COHERENCE_RAMP_HI);
+const _: () = assert!(COHERENCE_RAMP_HI < 1.0);
+
+/// Smooth $C^1$ raised-cosine coherence activation ramp over `[0.15, 0.25]` (`ADR-0029` §2.2).
+#[inline]
+#[must_use]
+pub fn smooth_coherence_ramp(gamma_sq: f64) -> f64 {
+    if !gamma_sq.is_finite() || gamma_sq <= COHERENCE_RAMP_LO {
+        return 0.0;
+    }
+    if gamma_sq >= COHERENCE_RAMP_HI {
+        return 1.0;
+    }
+    let t = (gamma_sq - COHERENCE_RAMP_LO) / (COHERENCE_RAMP_HI - COHERENCE_RAMP_LO);
+    0.5 * (1.0 - (core::f64::consts::PI * t).cos())
+}
 
 /// Per-band precomputed target quantities for ERBlet perceptual losses.
 #[derive(Clone, Debug)]
@@ -27,6 +54,8 @@ pub struct BandTargetCache {
     pub w_snr: f64,
     /// Modulation spectrum plan shared across target and model.
     pub mod_plan: BispectrumBandPlan,
+    /// Modulation FFT frequency spacing in Hz (`fs_band_hz / mod_plan.n_fft`).
+    pub mod_df_hz: f64,
     /// Maximum modulation FFT bin (`<= 150 Hz`).
     pub k_mod_max: usize,
     /// Target modulation spectrum magnitudes `sqrt(|M[k]|^2 + eps)` `[0..k_mod_max]`.
@@ -68,6 +97,12 @@ pub struct UattLossCache {
     pub glob_region_sig: [f64; 3],
     /// Precomputed FFT bin count in each Domain 7 macro-region `[3]`.
     pub glob_region_bins: [usize; 3],
+    /// Empirical $C^1$-ramped coherence weight `gamma_r^2 * g_coh(gamma_r^2)` per macro-region `[3]`.
+    pub reg_coh_weight: [f64; 3],
+    /// Empirical $C^1$ raised-cosine ramp `g_coh(gamma_r^2)` per macro-region `[3]`.
+    pub reg_coh_ramp: [f64; 3],
+    /// Empirical `+1.0 dB` repeatability noise floor scaled to `glob_region_sig[r]` `[3]`.
+    pub reg_rep_noise_e: [f64; 3],
     /// Domain 8 subsonic (`< 20 Hz`) and ultrasonic (`> 20 kHz`) bin indices.
     pub glob_oob_bins: Vec<usize>,
     /// Domain 8 audible stopband `(bin, thr, norm)` entries (`Zwicker` masking guard for unexcited `20..20 kHz` bins).
@@ -114,8 +149,12 @@ pub struct UattLossCache {
     pub is_stereo: bool,
     /// Total target global power floor `sig_len * floor`.
     pub active_rms_sq: f64,
-    /// Whether an external measured noise floor was supplied (`external_noise_sq > 0.0`).
+    /// Effective external + quiet-burst measured noise floor variance.
+    pub eff_external_noise_sq: f64,
+    /// Whether an external measured noise floor was supplied (`eff_external_noise_sq > 0.0`).
     pub has_external_noise: bool,
+    /// Unit-matched squared repeatability deadband floors $\phi_{\mathrm{ex}}$ for all `12` domains.
+    pub floors: RepeatabilityDomainFloors,
     /// Spin-2D cross-band lag flux target `F_tgt[(b * 3 + (lag - 1)) * max_m + m]`.
     pub spin_flux_tgt: Vec<f64>,
     /// Max `m_phys` across bands for indexing `spin_flux_tgt`.
@@ -123,16 +162,18 @@ pub struct UattLossCache {
 }
 
 impl UattLossCache {
-    /// Builds [`UattLossCache`] for `(dry_guide, target_l, target_r)` matching `bank`.
+    /// Builds [`UattLossCache`] for `(dry_guide, target_l, target_r)` matching `bank` and
+    /// optional empirical `R = 3` [`RepeatabilityBaseline`] (`None` -> deterministic `R = 1`).
     pub fn build(
         bank: &MinPhaseErbletBank,
         reg_bank: &RegisterBank,
         guide: &DryGuide,
-        target_l: &[f64],
-        target_r: &[f64],
+        target_lr: (&[f64], &[f64]),
         external_noise_sq: f64,
         is_stereo: bool,
+        repeatability: Option<&RepeatabilityBaseline>,
     ) -> Result<Self, TrainError> {
+        let (target_l, target_r) = target_lr;
         let sig_len = bank.sig_len;
         let half = bank.n_fft / 2 + 1;
         let mut ws = ErbletWorkspace::new(bank);
@@ -142,8 +183,23 @@ impl UattLossCache {
         let e_sum = target_l.iter().map(|&v| v * v).sum::<f64>()
             + target_r.iter().map(|&v| v * v).sum::<f64>();
         let active_rms_sq = (e_sum / ((2 * sig_len).max(1) as f64)).max(1.0e-18);
+        let det_rep;
+        let rep = match repeatability {
+            Some(r) => r,
+            None => {
+                det_rep = RepeatabilityBaseline::deterministic(
+                    active_rms_sq.sqrt(),
+                    bank.sample_rate_hz,
+                    external_noise_sq,
+                );
+                &det_rep
+            }
+        };
+        let eff_external_noise_sq = external_noise_sq
+            .max(0.0)
+            .max(rep.quiet_noise_floor_sq.max(0.0));
         let base_floor = (active_rms_sq * ACTIVE_FLOOR_REL_SQ)
-            .max(external_noise_sq.max(0.0))
+            .max(eff_external_noise_sq)
             .max(1.0e-18);
         let glob_bin_noise = base_floor * (bank.n_fft as f64);
 
@@ -154,48 +210,41 @@ impl UattLossCache {
             glob_pow_tgt[k] = 0.5 * (pl + pr);
         }
 
-        // Compute spectral coherence proxy vs local complex smoothness & classify in-band vs OOB bins.
+        // Empirical macro-region coherence `gamma_r^2` and smooth C1 ramp over `[0.15, 0.25]`.
+        let reg_gamma_sq: [f64; 3] = core::array::from_fn(|r| {
+            let sig = rep.reg_rep_sig_e[r];
+            let diff = rep.reg_rep_diff_e[r];
+            if !sig.is_finite() || !diff.is_finite() {
+                0.0
+            } else if sig > 1.0e-18 {
+                (1.0 - 0.5 * diff.max(0.0) / sig).clamp(0.0, 1.0)
+            } else if diff > 0.0
+                || !rep.mean_gamma_phase.is_finite()
+                || rep.mean_gamma_phase <= COHERENCE_RAMP_LO
+            {
+                0.0
+            } else {
+                rep.mean_gamma_phase.clamp(0.0, 1.0)
+            }
+        });
+        let reg_coh_ramp = reg_gamma_sq.map(smooth_coherence_ramp);
+        let reg_coh_weight: [f64; 3] = core::array::from_fn(|r| reg_gamma_sq[r] * reg_coh_ramp[r]);
+
         let mut glob_coh = vec![0.0_f64; half];
         let mut glob_inband_bins = Vec::new();
         let mut glob_inband_region = Vec::new();
         let mut glob_region_sig = [0.0_f64; 3];
         let mut glob_region_bins = [0_usize; 3];
         let mut glob_oob_bins = Vec::new();
+        let mut aud_tot_sig = 0.0_f64;
         let df = bank.sample_rate_hz / (bank.n_fft as f64);
         let f_hi = 20_000.0_f64.min(0.49 * bank.sample_rate_hz);
 
-        // Local 3-bin coherence on target spectrum.
         for k in 1..(half - 1) {
-            let mut cross_re = 0.0_f64;
-            let mut cross_im = 0.0_f64;
-            let mut p_sum = 0.0_f64;
-            for kk in k.saturating_sub(1)..=(k + 1).min(half - 1) {
-                let lr = out.spec_l_re[kk];
-                let li = out.spec_l_im[kk];
-                let rr = out.spec_r_re[kk];
-                let ri = out.spec_r_im[kk];
-                cross_re += lr * lr - li * li + rr * rr - ri * ri;
-                cross_im += 2.0 * (lr * li + rr * ri);
-                p_sum += glob_pow_tgt[kk];
-            }
-            let norm = (cross_re * cross_re + cross_im * cross_im).sqrt();
-            let raw_c = if p_sum > glob_bin_noise {
-                (norm / (2.0 * p_sum + 1.0e-18)).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            // Always allow coherent tonal bins with clear energy above noise floor.
-            let coh = if glob_pow_tgt[k] > 4.0 * glob_bin_noise {
-                raw_c.max(0.5)
-            } else {
-                0.0
-            };
-            glob_coh[k] = coh;
-
             let f = (k as f64) * df;
             if f < 20.0 || f > f_hi {
                 glob_oob_bins.push(k);
-            } else if coh > 0.15 {
+            } else {
                 let r = if f < 250.0 {
                     0
                 } else if f < 2_500.0 {
@@ -203,12 +252,32 @@ impl UattLossCache {
                 } else {
                     2
                 };
-                glob_inband_bins.push(k);
-                glob_inband_region.push(r);
-                glob_region_sig[r] += glob_pow_tgt[k];
-                glob_region_bins[r] += 1;
+                // Accumulate total audible target energy unconditionally across coherent and
+                // incoherent regions so `glob_oob_scale` never collapses when `coh == 0`.
+                aud_tot_sig += glob_pow_tgt[k];
+                let coh = if glob_pow_tgt[k] > glob_bin_noise {
+                    reg_coh_weight[r]
+                } else {
+                    0.0
+                };
+                glob_coh[k] = coh;
+                if coh > 0.0 {
+                    glob_inband_bins.push(k);
+                    glob_inband_region.push(r);
+                    glob_region_sig[r] += glob_pow_tgt[k];
+                    glob_region_bins[r] += 1;
+                }
             }
         }
+        let reg_rep_noise_e: [f64; 3] = core::array::from_fn(|r| {
+            let sig = rep.reg_rep_sig_e[r];
+            let diff = rep.reg_rep_diff_e[r];
+            if diff > 0.0 && sig > 1.0e-18 && glob_region_sig[r] > 0.0 {
+                PLUS_ONE_DB_SAFETY_LINEAR * (diff / sig) * glob_region_sig[r]
+            } else {
+                0.0
+            }
+        });
 
         // Harmonic 12 Hz groups (`> -30 dB` relative to peak group power per Domain 2a spec).
         let n_grp = narrowband_group_count(bank.sample_rate_hz).max(1);
@@ -282,13 +351,12 @@ impl UattLossCache {
             &raw_mask,
             &mut reg_ws,
         )?;
-        let mean_coh = if glob_inband_bins.is_empty() {
-            0.0
+        let mean_gamma = if rep.mean_gamma_phase.is_finite() {
+            rep.mean_gamma_phase.clamp(0.0, 1.0)
         } else {
-            glob_inband_bins.iter().map(|&k| glob_coh[k]).sum::<f64>()
-                / (glob_inband_bins.len() as f64)
+            0.0
         };
-        let skew_gate = (1.0 - 0.5 * mean_coh * mean_coh).clamp(0.1, 1.0);
+        let skew_gate = (1.0 - mean_gamma).max(0.05);
 
         // Per-band caches + 36x4 cells.
         let mut bands = Vec::with_capacity(bank.bands.len());
@@ -414,6 +482,7 @@ impl UattLossCache {
                 band_floor,
                 w_snr,
                 mod_plan,
+                mod_df_hz: df_m,
                 k_mod_max,
                 mod_mag_tgt,
                 bisp_tgt,
@@ -471,7 +540,6 @@ impl UattLossCache {
         }
 
         let n_oob_f = glob_oob_bins.len().max(1) as f64;
-        let aud_tot_sig: f64 = glob_region_sig.iter().sum();
         let glob_oob_scale = (1.0e-3 * aud_tot_sig / n_oob_f)
             .max(glob_bin_noise)
             .max(1.0e-18);
@@ -500,7 +568,7 @@ impl UattLossCache {
         let stop_scale = (1.0e-4 * aud_tot_sig / stop_cnt)
             .max(glob_bin_noise)
             .max(1.0e-18);
-        let ext_noise_bin = if external_noise_sq > 0.0 {
+        let ext_noise_bin = if eff_external_noise_sq > 0.0 {
             glob_bin_noise
         } else {
             0.0
@@ -526,7 +594,7 @@ impl UattLossCache {
             glob_stopband_bins.push((k, thr, norm));
         }
 
-        Ok(Self {
+        let mut cache = Self {
             sig_len,
             glob_pow_tgt,
             glob_spec_l_re: out.spec_l_re,
@@ -538,6 +606,9 @@ impl UattLossCache {
             glob_inband_region,
             glob_region_sig,
             glob_region_bins,
+            reg_coh_weight,
+            reg_coh_ramp,
+            reg_rep_noise_e,
             glob_oob_bins,
             glob_stopband_bins,
             glob_oob_scale,
@@ -561,10 +632,42 @@ impl UattLossCache {
             tf_ot_qq: None,
             is_stereo,
             active_rms_sq,
-            has_external_noise: external_noise_sq > 0.0,
+            eff_external_noise_sq,
+            has_external_noise: eff_external_noise_sq > 0.0,
+            floors: RepeatabilityDomainFloors::zero(),
             spin_flux_tgt,
             max_m_phys,
-        })
+        };
+        cache.floors = RepeatabilityDomainFloors::from_baseline_and_cache(rep, &cache);
+        Ok(cache)
+    }
+
+    /// Returns the active dual-domain mask `[bool; N_DUAL_DOMAINS]` for this target cache.
+    #[must_use]
+    pub fn active_domain_mask(&self) -> [bool; N_DUAL_DOMAINS] {
+        let has_bands_snr = self.bands.iter().any(|b| b.w_snr > 0.0);
+        let has_mod_am =
+            self.sig_len >= 2_048 && self.bands.iter().any(|b| b.w_snr > 0.0 && b.k_mod_max > 0);
+        let has_bisp = self.sig_len >= 16_384
+            && self
+                .bands
+                .iter()
+                .any(|b| b.w_snr > 0.0 && b.mod_plan.k_lim > 0);
+        let mut mask = [false; N_DUAL_DOMAINS];
+        mask[UattDualDomain::PhaseLock as usize] = !self.glob_inband_bins.is_empty();
+        mask[UattDualDomain::LtasErb as usize] = true;
+        mask[UattDualDomain::HarmFine as usize] = !self.harm_groups.is_empty();
+        mask[UattDualDomain::Skew5View as usize] = self.sig_len >= 4;
+        mask[UattDualDomain::DynEnv as usize] = true;
+        mask[UattDualDomain::ModAm as usize] = has_mod_am;
+        mask[UattDualDomain::Bispectrum as usize] = has_bisp;
+        mask[UattDualDomain::FmSpin as usize] = has_bands_snr;
+        mask[UattDualDomain::Stereo as usize] = self.is_stereo;
+        mask[UattDualDomain::EnvOt as usize] = true;
+        mask[UattDualDomain::Oob as usize] =
+            !self.glob_oob_bins.is_empty() || !self.glob_stopband_bins.is_empty();
+        mask[UattDualDomain::Rba as usize] = true;
+        mask
     }
 
     /// Computes thermal-hiss excess threshold for a normalized noise fraction.
@@ -603,4 +706,70 @@ pub fn soft_crest_from_pows(pows: &[f64]) -> f64 {
         .sum();
     let soft_max_ln = mx + (sum_exp / (pows.len() as f64)).ln() / alpha;
     soft_max_ln - mean_p.ln()
+}
+
+#[cfg(test)]
+mod tests {
+    use core::f64::consts::PI;
+
+    use super::*;
+
+    #[test]
+    fn test_coherence_ramp_and_incoherent_rotary_cache_invariants() {
+        assert_eq!(smooth_coherence_ramp(0.0), 0.0);
+        assert_eq!(smooth_coherence_ramp(0.15), 0.0);
+        assert_eq!(smooth_coherence_ramp(f64::NAN), 0.0);
+        assert!((smooth_coherence_ramp(0.20) - 0.5).abs() < 1.0e-12);
+        assert_eq!(smooth_coherence_ramp(0.25), 1.0);
+        assert_eq!(smooth_coherence_ramp(1.0), 1.0);
+
+        let n = 2_048_usize;
+        let sr = 48_000.0_f64;
+        let dry: Vec<f64> = (0..n)
+            .map(|i| 0.35 * (2.0 * PI * 320.0 * (i as f64) / sr).sin())
+            .collect();
+        let tl = dry.clone();
+        let tr: Vec<f64> = (0..n)
+            .map(|i| 0.35 * (2.0 * PI * 320.0 * (i as f64) / sr + 2.13).sin())
+            .collect();
+        let bank = MinPhaseErbletBank::new(n, sr).unwrap();
+        let reg_bank = RegisterBank::new(n, bank.n_fft, sr).unwrap();
+        let guide = DryGuide::new(&dry, sr);
+
+        let det_cache =
+            UattLossCache::build(&bank, &reg_bank, &guide, (&tl, &tr), 0.0, true, None).unwrap();
+        assert!(!det_cache.glob_inband_bins.is_empty());
+        assert!((det_cache.skew_gate - 0.05).abs() < 1.0e-12);
+        assert_eq!(det_cache.floors.f_sq, [0.0; N_DUAL_DOMAINS]);
+
+        // Incoherent free-running stereo rotary (`reg_rep_diff_e = 2 * reg_rep_sig_e`):
+        // must disable `glob_inband_bins`, set `skew_gate = 1.0`, and preserve `glob_oob_scale`!
+        let mut rot_rep = RepeatabilityBaseline::deterministic(0.25, sr, 0.0);
+        rot_rep.reg_rep_sig_e = [1.0, 1.0, 1.0];
+        rot_rep.reg_rep_diff_e = [2.0, 2.0, 2.0];
+        rot_rep.mean_gamma_phase = 0.0;
+        let rot_cache = UattLossCache::build(
+            &bank,
+            &reg_bank,
+            &guide,
+            (&tl, &tr),
+            0.0,
+            true,
+            Some(&rot_rep),
+        )
+        .unwrap();
+        assert!(rot_cache.glob_inband_bins.is_empty());
+        assert!((rot_cache.skew_gate - 1.0).abs() < 1.0e-12);
+        assert!(
+            (rot_cache.glob_oob_scale - det_cache.glob_oob_scale).abs()
+                <= 1.0e-12 * det_cache.glob_oob_scale.max(1.0),
+            "glob_oob_scale collapsed on incoherent rotary: rot={} vs det={}",
+            rot_cache.glob_oob_scale,
+            det_cache.glob_oob_scale
+        );
+        let mask = rot_cache.active_domain_mask();
+        assert!(!mask[UattDualDomain::PhaseLock as usize]);
+        assert!(mask[UattDualDomain::Stereo as usize]);
+        assert!(mask[UattDualDomain::LtasErb as usize]);
+    }
 }

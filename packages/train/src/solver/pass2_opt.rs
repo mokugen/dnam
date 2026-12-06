@@ -29,11 +29,12 @@ pub use op_t_quad::{OpTQuadAdjointGrads, OpTQuadAdjointSlices, eval_op_t_quad_st
 pub use prescreen::generate_generic_sobol_seeds;
 
 use crate::error::TrainError;
+use crate::perceptual::uatt::RepeatabilityBaseline;
 use crate::runner::TrainRunner;
 
 use super::model::{SonaModelF64, StereoTrainingPairs};
 use super::progress::AtomicDnprProgress;
-use hybrid::run_hybrid_pass2_optimize;
+use hybrid::{HybridPass2Input, run_hybrid_pass2_optimize};
 
 /// Convergence delta in dB below which diminishing-returns patience increments (`0.01 dB/epoch`).
 pub const DIMINISHING_RETURNS_DELTA_DB: f64 = 0.01;
@@ -73,6 +74,10 @@ pub struct Pass2OptConfig {
     pub ssbroyden_block_iters: usize,
     /// Phase-2C `L-SSBroyden` secant history memory (`16..=32`).
     pub ssbroyden_history_m: usize,
+    /// When `true`, dry excitation came from a single-channel capture (`DryGuide` uses `in_l`).
+    pub single_input: bool,
+    /// When `false`, Domain 6 stereo cross-channel penalties are suppressed for mono hardware.
+    pub is_stereo: bool,
 }
 
 impl Default for Pass2OptConfig {
@@ -94,6 +99,8 @@ impl Default for Pass2OptConfig {
             use_pcgrad: true,
             ssbroyden_block_iters: 16,
             ssbroyden_history_m: 24,
+            single_input: false,
+            is_stereo: true,
         }
     }
 }
@@ -119,6 +126,8 @@ impl Pass2OptConfig {
             use_pcgrad: true,
             ssbroyden_block_iters: 12,
             ssbroyden_history_m: 24,
+            single_input: false,
+            is_stereo: true,
         }
     }
 
@@ -142,6 +151,8 @@ impl Pass2OptConfig {
             use_pcgrad: true,
             ssbroyden_block_iters: 12,
             ssbroyden_history_m: 16,
+            single_input: false,
+            is_stereo: true,
         }
     }
 }
@@ -226,17 +237,46 @@ pub fn run_pass2_optimize_with_contrastive(
     config: Pass2OptConfig,
     progress: Option<&AtomicDnprProgress>,
 ) -> Result<Pass2OptReport, TrainError> {
+    run_pass2_optimize_with_repeatability(
+        runner,
+        model,
+        pairs,
+        noise_pair,
+        None,
+        contrastive,
+        config,
+        progress,
+    )
+}
+
+/// Empirical repeatability-aware variant of [`run_pass2_optimize_with_contrastive`] propagating
+/// measured `R = 3` repeatability floors (`RepeatabilityBaseline`) through Phase 2A–2D loss
+/// evaluators (`ADR-0029`, `ref[qual.uatt.repeatability]`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_pass2_optimize_with_repeatability(
+    runner: &TrainRunner,
+    model: &mut SonaModelF64,
+    pairs: &StereoTrainingPairs<'_>,
+    noise_pair: Option<(&[f64], &[f64])>,
+    repeatability: Option<&RepeatabilityBaseline>,
+    contrastive: Option<ContrastiveStemsSpec<'_>>,
+    config: Pass2OptConfig,
+    progress: Option<&AtomicDnprProgress>,
+) -> Result<Pass2OptReport, TrainError> {
     #[cfg(not(target_arch = "wasm32"))]
     let start_instant = std::time::Instant::now();
 
     let out = run_hybrid_pass2_optimize(
         runner,
         model,
-        *pairs,
-        noise_pair,
-        contrastive,
-        config,
-        progress,
+        HybridPass2Input {
+            pairs: *pairs,
+            noise_pair,
+            repeatability,
+            contrastive,
+            config,
+            progress,
+        },
     )?;
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -465,6 +505,7 @@ mod tests {
             use_pcgrad: true,
             ssbroyden_block_iters: 4,
             ssbroyden_history_m: 16,
+            ..Pass2OptConfig::default()
         };
         let rep = run_pass2_optimize_with_noise(
             &runner,
