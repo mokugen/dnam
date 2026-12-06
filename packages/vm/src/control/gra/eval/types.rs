@@ -13,7 +13,7 @@ use super::super::{
 
 /// Bilinear dynamic/inertia gate weights (`Stage 4`) stored cleanly without heap allocation.
 ///
-/// Legacy `41 x 8` fields remain directly intact alongside `C4.0b` `67 x 12` Quad-LFO,
+/// Legacy `41 x 8` fields remain directly intact alongside `ADR-0028` `67 x 12` Quad-LFO,
 /// Log-`u8` inertia LUT, causal lower-triangular LFO-FM, and sparse-row acceleration fields.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GraDynGateWeights<const D_CAP: usize> {

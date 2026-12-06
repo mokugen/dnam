@@ -1,4 +1,4 @@
-//! `C4.0b` Oracles & Contracts (`ADR-0028`):
+//! Unified Quad-LFO & `Op-T` Lane-Binding Oracles & Contracts (`ADR-0028`):
 //! - Unified Quad-LFO `ControlBus` bank, Log-`u8` inertia LUT across `44.1..192 kHz`, `0.0 Hz` Brake,
 //!   causal LFO-FM, `0`-ns idle skip, and `O(P+M)` `12`-ch x `67`-row BIBO audit (`dsp.ctrl.lfo.quad-bank`)
 //! - Per-block `z_stage` SVF (`Bi-Phase`), `GRA_DYN_WIRE_SLOTS = 67` (`Harmonic Tremolo`), and

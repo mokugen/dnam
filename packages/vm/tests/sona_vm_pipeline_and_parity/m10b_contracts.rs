@@ -666,7 +666,7 @@ fn test_m10b_op_t_sigma_sat_freeze_mix_dry_mix_and_immediate_write_lock() {
     a0_freeze.transport_lite.sigma_knee_fp16 = fp16_val(2.0);
     a0_freeze.transport_lite.freeze_mix_fp16 = fp16_val(0.0);
 
-    // Sweep transport freeze_mix across [0.0..=0.95] (CEXT retired in v4; GRA adds slot 16 in C3.3).
+    // Sweep transport freeze_mix across [0.0..=0.95] (CEXT retired in v4; GRA drives slot 16).
     let mut decay_ratios = [0.0_f64; 5];
     let fmix_levels = [0.0_f32, 0.25, 0.5, 0.75, 0.95];
     for (idx, &fmix) in fmix_levels.iter().enumerate() {

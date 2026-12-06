@@ -55,19 +55,19 @@ pub enum ParamKind {
     CoreWavefolder(usize, usize),
     /// `CoreQuad[q].glu_mix[lane]`.
     CoreGluMix(usize, usize),
-    /// Prepared `SONA v4.0` `CoreQuad[q].g0[lane]` (gated until `C3.1`).
+    /// `SONA v4.0` `CoreQuad[q].g0[lane]`.
     CoreG0(usize, usize),
-    /// Prepared `SONA v4.0` `CoreQuad[q].g_inf[lane]` (gated until `C3.1`).
+    /// `SONA v4.0` `CoreQuad[q].g_inf[lane]`.
     CoreGInf(usize, usize),
-    /// Prepared `SONA v4.0` `CoreQuad[q].d_pre[lane]` (gated until `C3.1`).
+    /// `SONA v4.0` `CoreQuad[q].d_pre[lane]`.
     CoreDPre(usize, usize),
-    /// Prepared `SONA v4.0` `CoreQuad[q].se_w_sq[lane]` (gated until `C3.1`).
+    /// `SONA v4.0` `CoreQuad[q].se_w_sq[lane]`.
     CoreSeWSq(usize, usize),
-    /// Prepared `SONA v4.0` `CoreQuad[q].se_d_bus[lane]` (gated until `C3.1`).
+    /// `SONA v4.0` `CoreQuad[q].se_d_bus[lane]`.
     CoreSeDBus(usize, usize),
-    /// Prepared `SONA v4.0` `CoreQuad[q].lin_mix[lane]` (gated until `C3.1`).
+    /// `SONA v4.0` `CoreQuad[q].lin_mix[lane]`.
     CoreLinMix(usize, usize),
-    /// Prepared `SONA v4.0` `CoreQuad[q].out_gain[lane]` (gated until `C3.1`).
+    /// `SONA v4.0` `CoreQuad[q].out_gain[lane]`.
     CoreOutGain(usize, usize),
     /// `CoreQuad[q].in_mid_weight[lane]`.
     CoreInMid(usize, usize),

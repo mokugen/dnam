@@ -3,9 +3,9 @@
 **`@dnam-project/dnam`** is the official TypeScript 7.0, Node.js 26 LTS (`N-API v10`), and Browser WebAssembly `SIMD128` / WebAudio `AudioWorklet` SDK for the **Dynamic Neural Audio Modeler (DNAM / `SONA` `v4.0`)** architecture ([`docs/specs/sdks/typescript_sdk.md`](../../docs/specs/sdks/typescript_sdk.md), [`docs/specs/architecture/sona_architecture.md`](../../docs/specs/architecture/sona_architecture.md), [`ADR-0013`](../../docs/adr/0013-typescript-sdk-architecture-and-dual-target-runtime.md), [`ADR-0022`](../../docs/adr/0022-sona-state-space-operator-and-webgpu-architecture.md)):
 
 1. **Zero Runtime Dependencies (`0 KB` JS validator overhead):** 100% of DSP, ZOH sample-rate rescaling, 3-Phase control clamping, Lobatto calibration inversion, `v4.0` `"sona"` `zerocopy` `.dnam` schema validation, RFC 8785 JCS canonicalization, `uplo='U'` Gram packing, and `Ed25519`/`X25519`/`ChaCha20-Poly1305` provenance logic delegates directly to compiled Rust (`dnam-engine` and `dnam-capture`).
-2. **Unified Dual-Target Rust Core (`dnam-js`) + Browser `WebGPU` (`Phase 6`):**
+2. **Unified Dual-Target Rust Core (`dnam-js`) + Browser `WebGPU`:**
    - **Node.js 26 LTS (`N-API v10`):** Zero-copy `Float32Array`, `Float64Array`, and `Uint8Array` slices backed by hardware `ARM64 NEON` / `x86_64 AVX2+FMA` SIMD plus libuv worker-pool `processAsync(...)`.
-   - **Browser / Edge (`wasm32-unknown-unknown` `+simd128` + `navigator.gpu`):** Synchronous and streaming WASM instantiation (`initWasm`) with persistent pre-allocated linear-memory scratch rings (`0` per-block allocations), plus upcoming `Phase 6` optional browser `navigator.gpu` (`32-bit WebGPU`) training submitting checked-in `.wgsl` kernels (`0 KB` added to `dnam.wasm`, `WasmSimd128` fallback).
+   - **Browser / Edge (`wasm32-unknown-unknown` `+simd128` + `navigator.gpu`):** Synchronous and streaming WASM instantiation (`initWasm`) with persistent pre-allocated linear-memory scratch rings (`0` per-block allocations), plus optional browser `navigator.gpu` (`32-bit WebGPU`) training submitting checked-in `.wgsl` kernels (`0 KB` added to `dnam.wasm`, `WasmSimd128` fallback).
 3. **Idiomatic TypeScript-First Ergonomics:**
    - Deeply frozen `camelCase` plain objects (`model.header.ioConfig.outputMode`, `model.presets`) paired with explicit `Disposable` (`using` / `.dispose()` + `FinalizationRegistry`) native handles (`Model`, `Engine`, `ControlSpace`, `DnamAudioNode`).
    - WebAudio `AudioParam`-style `Parameter` controllers (`engine.parameters.get("gain")`) and `TempoController` (`engine.tempo.sync({ bpm: 120, subdivision: "1/8." })`).
@@ -95,9 +95,9 @@ dnamNode.tempo.set({ bpm: 128, subdivision: "1/8" });
 
 | Runtime Path | Scope | Target Budget / Memory Ceiling |
 | :--- | :--- | :--- |
-| **Node.js 26 `N-API v10`** | Zero-copy `Float32Array` inference (`Lite..Ultra`) | Well inside `2,666.7 us` `128`-frame block budget (`REQ-6.1`; `Gate 0b` + `Phase 6` bench pending) |
-| **Browser `WASM SIMD128` (`AudioWorklet`)** | Real-time `AudioWorkletProcessor` (`+simd128`) | Real-time `128`-frame block processing (`0` audio-thread heap allocations; `Phase 6` bench pending) |
-| **Browser `navigator.gpu` (`32-bit WebGPU`, Phase 6)** | Optional GPU training (`i32` Ozaki + `16 KiB` SRAM scan) | `0 KB` added to `dnam.wasm`, `<= 128 MiB` storage bindings, `< 256 MiB` worker cap (`< 64 MiB` `WasmSimd128` fallback, `REQ-4.3`) |
+| **Node.js 26 `N-API v10`** | Zero-copy `Float32Array` inference (`Lite..Ultra`) | Well inside `2,666.7 us` `128`-frame block budget (`REQ-6.1`; hardware bench target) |
+| **Browser `WASM SIMD128` (`AudioWorklet`)** | Real-time `AudioWorkletProcessor` (`+simd128`) | Real-time `128`-frame block processing (`0` audio-thread heap allocations) |
+| **Browser `navigator.gpu` (`32-bit WebGPU`)** | Optional GPU training (`i32` Ozaki + `16 KiB` SRAM scan) | `0 KB` added to `dnam.wasm`, `<= 128 MiB` storage bindings, `< 256 MiB` worker cap (`< 64 MiB` `WasmSimd128` fallback, `REQ-4.3`) |
 
 ---
 

@@ -1,4 +1,4 @@
-//! `Op-T v4` integration contracts (`C3.3`): per-quad `QuadCtrlRoute`, `m_tap` attention,
+//! `Op-T v4` integration contracts (`ADR-0024`): per-quad `QuadCtrlRoute`, `m_tap` attention,
 //! causal `M_series` & `alpha_sum_fb`, convex `M_fb(alpha, beta)`, bipolar `g_loop`, `±64 Hz` ramp,
 //! `0.25` delay slew, 3-phase B-spline, quadrature AM, zero-DC `eta_even` shimmer, unitary
 //! `freeze_ortho_mix`, crossbar latency invariance (`tau_ring_cb = tau_eff - D_os >= 5.0`), and

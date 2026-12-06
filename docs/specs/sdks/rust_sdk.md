@@ -41,7 +41,7 @@ adrs:
 
 # Rust Implementation, 5-Crate Diamond, Deterministic `dnam-vm`, Shared `no_std` Kernels & C-ABI Specification
 
-This specification defines the normative Rust implementation contracts for **Dynamic Neural Audio Modeler (DNAM)** across the 5-crate workspace diamond (`dnam-kernels`, `dnam-vm`, `dnam-engine`, `dnam-train`, and `dnam-capture`), offline AOT shader generation (`tools/sona-shaders/`), and the planned Phase 4 offline warm-start companion crate (`packages/train-warmstart`, decoupled from the 5-crate core).
+This specification defines the normative Rust implementation contracts for **Dynamic Neural Audio Modeler (DNAM)** across the 5-crate workspace diamond (`dnam-kernels`, `dnam-vm`, `dnam-engine`, `dnam-train`, and `dnam-capture`), offline AOT shader generation (`tools/sona-shaders/`), and the planned offline warm-start companion crate (`packages/train-warmstart`, decoupled from the 5-crate core).
 
 It concretizes the implementation-agnostic [SONA architecture](../architecture/sona_architecture.md), [repository quality rules](../architecture/project_and_documentation_quality.md), and container formats under [system requirements](../../requirements/system_goals_and_requirements.md) (REQ-1.6, REQ-1.9, REQ-4.1–REQ-4.3, REQ-5.1–REQ-5.6, REQ-6.1–REQ-6.3, REQ-7.1, REQ-7.2, REQ-8.5, REQ-8.8) and [ADR-0015](../../adr/0015-realtime-host-concurrency-spsc-and-telemetry-seqlock.md), [ADR-0018..0020](../../adr/0020-modular-monorepo-and-dnam-proj-container.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [ADR-0024..0028](../../adr/0028-unified-quad-lfo-control-bus-and-op-t-binding.md).
 
@@ -51,7 +51,7 @@ It concretizes the implementation-agnostic [SONA architecture](../architecture/s
 
 `r[sdk.rust.safe-rust-and-boundaries]`
 
-Workspace Rust crates enforce a strict acyclic 5-crate diamond where `dnam-kernels` feeds `dnam-vm`, which splits into sibling `dnam-engine` and `dnam-train`, which rejoin in `dnam-capture`. Planned Phase 4 `packages/train-warmstart` operates strictly above the offline trainer boundary with zero edges into core runtime crates.
+Workspace Rust crates enforce a strict acyclic 5-crate diamond where `dnam-kernels` feeds `dnam-vm`, which splits into sibling `dnam-engine` and `dnam-train`, which rejoin in `dnam-capture`. The planned offline `packages/train-warmstart` crate operates strictly above the offline trainer boundary with zero edges into core runtime crates.
 
 Pure-Rust `dnam-kernels`, `dnam-fixtures`, `dnam-capture`, and `dnam-studio` enforce `#![forbid(unsafe_code)]` across every library and binary target.
 
@@ -132,7 +132,7 @@ All shared 32-bit SONA v4.0 operator math lives in `dnam-kernels` under `package
 | Shared `dnam-kernels` Module | Normative 32-Bit Primitives & Traits | Target Compilation & Parity |
 | :--- | :--- | :--- |
 | **SIMD, Constants & Codecs (`simd`)** | `KernelVec4`, `GpuVec4`, `StereoVec8`, `const_eval` (`SonaTierSpec`, `LITE_SPEC`..`ULTRA_SPEC` for `[1,1,1,1]..[3,3,2,2]` and 5/13/24/37 tiles, `MAX_OUTGOING_PER_QUAD = 7`), `CoreOversampler` (Live 15-tap + Master 63/23-tap + `Box2`) helpers, software `fp16` codecs, and subnormal flushing | Identical LLVM CPU vector and `spirv-unknown-naga-wgsl` lowering; zero `f64`/`u64` runtime ops |
-| **SONA Core & Scans (`sona_core`)** | `SensoryQuad` (Log-Knee VCA `[-5.0, +4.0]` octaves, `sense_vca_w` in `[-512.0, 512.0]`), `FrontSvfPreBank` (`step_tpt_svf_folded3_stereo8`, `[1, 2, 2, 3]` linear pre-bank ahead of Block-0 quads `q0/q4/q8`, `FLAG_FRONT_SVF_ACTIVE`, `BLOCK_IDX_DIRECT_LINEAR` GPU dispatch with +0 B SRAM), 3-tap folded SVF & Block 0 Pred-Corr PHS (`step_tpt_svf_phs_stereo8`, `QUAD_PARAMS_VEC4_STRIDE <= 28`), Selective-Duhem `ParaLRU` (`κ(1-η)==0` fast path), `g_pre(v^2)`, `AlgADAA1(4096, NR3)`, `SE-Bus`, `C^2` `soft_rect` + explicit `u16` `rect_sign_mask`, bounded `GLU`, chunk `lin_mix == 1.0` bypass (`quad_lin_bypass_mask`), `Op-N[Pre]` v4, and `KernelVec4::rcp_pos_quad_nr2` | Exact 0-ULP same-FMA-class CPU `ParaLRU` forward parity (`C0.1` SIMD fixes); <= 1.5 ULP/step FMA vs non-FMA CPU/WGSL parity |
+| **SONA Core & Scans (`sona_core`)** | `SensoryQuad` (Log-Knee VCA `[-5.0, +4.0]` octaves, `sense_vca_w` in `[-512.0, 512.0]`), `FrontSvfPreBank` (`step_tpt_svf_folded3_stereo8`, `[1, 2, 2, 3]` linear pre-bank ahead of Block-0 quads `q0/q4/q8`, `FLAG_FRONT_SVF_ACTIVE`, `BLOCK_IDX_DIRECT_LINEAR` GPU dispatch with +0 B SRAM), 3-tap folded SVF & Block 0 Pred-Corr PHS (`step_tpt_svf_phs_stereo8`, `QUAD_PARAMS_VEC4_STRIDE <= 28`), Selective-Duhem `ParaLRU` (`κ(1-η)==0` fast path), `g_pre(v^2)`, `AlgADAA1(4096, NR3)`, `SE-Bus`, `C^2` `soft_rect` + explicit `u16` `rect_sign_mask`, bounded `GLU`, chunk `lin_mix == 1.0` bypass (`quad_lin_bypass_mask`), `Op-N[Pre]` v4, and `KernelVec4::rcp_pos_quad_nr2` | Exact 0-ULP same-FMA-class CPU `ParaLRU` forward parity; <= 1.5 ULP/step FMA vs non-FMA CPU/WGSL parity |
 | **Modal & Transport (`modal_and_transport`)** | `KautzQuadState` (reclaimed `onset_delay_samp` + `c_cross_fp16`), `ErSparseBank` (8/16), `PhasorQ32Bank4`, Op-T v4 (`||M_fb||_2 <= 1`, bipolar `g_loop` in `[-0.9990, +0.9990]`, `M_series`, ±64 Hz, continuous `freeze_mix` + `freeze_ortho_mix`, unified `sigma_knee` <= 4.0 / `V_ceil = 4.0`), stereo 6-pair `HilbertH1StereoKernel`, `T1DcBlockerStereo`, and 2-stage `rsqrt_pos_nr3` `T1SubHarmonicKernel` | Shared CPU and GPU physics evaluation (<= 1e-4 * max(1.0, peak) on 256-wide linear scans; 0-ULP `process_microchunk_4` parity) |
 | **Ozaki Integer Slices (`ozaki_i32`)** | `pow2_ceil_fp32`, `round_ties_even_f32`, `slice_f32_mantissa_i8x3`, `accum_ozaki_chunk_i32`, and host `reconstruct_ozaki_dot_f64` | Exact 0-ULP 32-bit `i32` Ozaki contraction parity across WebGPU drivers (REQ-4.2) |
 
@@ -187,7 +187,7 @@ Zero-mutation `REQ-5.6` prefix truncation matches `bytes.len() == tier_end_offse
 
 CPU vector backends implement a two-level trait hierarchy across `dnam-kernels`, `dnam-vm`, `dnam-train`, and `dnam-engine` (REQ-6.1, [ADR-0019](../../adr/0019-simd-kernel-architecture-and-realtime-execution-optimizations.md), [ADR-0024](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md)).
 
-Level 1 in `dnam-vm` defines 32-bit `SimdVec4`, `StereoVec8`, `MathBackend`, and `Crc32cBackend` alongside C0.1 SIMD fixes (`rsqrt_nr2_pair_f32` parity across lanes) and startup capability probing (`detect_cpu_simd_features`, `warm_simd_feature_caches`).
+Level 1 in `dnam-vm` defines 32-bit `SimdVec4`, `StereoVec8`, `MathBackend`, and `Crc32cBackend` with cross-lane `rsqrt_nr2_pair_f32` parity and startup capability probing (`detect_cpu_simd_features`, `warm_simd_feature_caches`).
 
 Sibling `dnam-train` owns the offline 64-bit training traits (`TrainerMathBackend` and `Wide192Accum`), isolated out of runtime crates.
 
@@ -201,9 +201,9 @@ Wrapper `macro_rules!` SIMD generators and `coverage(off)` attributes are forbid
 | :--- | :--- | :--- |
 | `NeonBackend`, `ArmSve2Backend`, `ArmSmeBackend` | `aarch64` (`dnam-vm` + `engine:test-sve2`) | NEON 4-lane, SVE2 8-lane `StereoVec8`, SME vector-pair dispatch via `AtomicU8` cache |
 | `X86Sse2Backend`, `X86Sse42Backend`, `X86Avx2FmaBackend` | `x86_64` (`dnam-vm` + `engine:test-x86`) | SSE2/SSE4.2 4-lane and AVX2+FMA 256-bit `StereoVec8` via `cpuid` + `XGETBV` cache |
-| `WasmSimd128Backend`, `ScalarBackend` | `wasm32` (`simd128`) & portable scalar fallback | Interleaved 4-lane SIMD128 pairs and scalar reference with 0-ULP `C0.1` `rsqrt_nr2_pair_f32` parity |
+| `WasmSimd128Backend`, `ScalarBackend` | `wasm32` (`simd128`) & portable scalar fallback | Interleaved 4-lane SIMD128 pairs and scalar reference with 0-ULP `rsqrt_nr2_pair_f32` parity |
 
-To keep working sets inside the 64 KiB L1D limit across 14×/8×/4×/2× concurrent instances under Core-Only Multirate (`CoreOversampler` via `RenderMode::Live` / `RenderMode::Master`, with `ZohRateContext` separating host perimeter from core rate), `dnam-vm` packs C0.2 Quad-Major hot audio state into `SonaHotSlab` prefixes and steps 4-frame micro-chunks (`process_microchunk_4`).
+To keep working sets inside the 64 KiB L1D limit across 14×/8×/4×/2× concurrent instances under Core-Only Multirate (`CoreOversampler` via `RenderMode::Live` / `RenderMode::Master`, with `ZohRateContext` separating host perimeter from core rate), `dnam-vm` packs Quad-Major hot audio state into `SonaHotSlab` prefixes and steps 4-frame micro-chunks (`process_microchunk_4`).
 
 | `SonaVm` v4.0 Active-Hot Struct | Verified Footprint & Alignment | Contained Hot State & Quad-Major Micro-Chunk Invariant |
 | :--- | :---: | :--- |

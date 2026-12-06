@@ -1,4 +1,4 @@
-//! SONA v4.0 operator verification & `44.1..192 kHz` sample-rate invariance tests (`C3.2`):
+//! SONA v4.0 operator verification & `44.1..192 kHz` sample-rate invariance tests (`ADR-0024`, `ADR-0026`):
 //! - `Op-P v4` native `f_{s,core}` `H1` + `T1+` 8-feature projection + `wet_scale` decoupling
 //! - `ModalConvolver v4` `ErSparseBank` (`8`/`16` MIMO) + `onset_delay_samp`/`c_cross` + `HighSrKaiser`
 //! - `Op-N[Pre] v4` (`zoh_hold_depth <= 1.0`, `kappa_h`), `SensoryQuad v4` (`Log-Knee VCA`, `Peak/RMS`)

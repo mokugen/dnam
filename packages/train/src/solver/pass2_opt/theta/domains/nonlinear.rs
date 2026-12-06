@@ -48,7 +48,7 @@ pub(super) fn svf_k_log_box() -> ParamBoundSpec {
 }
 
 /// Prepared `SONA v4.0` `CoreQuadF64` dynamic pre-shaper / `SE-Bus` / output trim bounds
-/// (gated out of default `ThetaLayout::for_tier` until `C3.1`).
+/// (opt-in extended `CoreQuad` parameter bounds outside default `ThetaLayout::for_tier`).
 #[allow(dead_code)]
 #[must_use]
 pub(super) fn v4_core_quad_bounds() -> [ParamBoundSpec; 4] {
@@ -70,7 +70,7 @@ pub(super) fn v4_core_quad_bounds() -> [ParamBoundSpec; 4] {
 }
 
 /// Appends prepared `SONA v4.0` `CoreQuadF64` entries (`g0`, `g_inf`, `d_pre`, `se_w_sq`,
-/// `se_d_bus`, `lin_mix`, `out_gain`) for Phase-3 `C3.1` opt-in callers.
+/// `se_d_bus`, `lin_mix`, `out_gain`) for extended `CoreQuad` opt-in callers.
 #[allow(dead_code)]
 pub(super) fn append_v4_core_quad_extra_entries(entries: &mut Vec<ThetaEntry>, q_count: usize) {
     let [g_pre_box, nonneg_box, unit_box, out_gain_box] = v4_core_quad_bounds();

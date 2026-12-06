@@ -712,6 +712,8 @@ describe("DNAM Code Quality, Real-Time & Modular Decomposition Guardrails", () =
 
   it("test_no_non_descriptive_option_or_variant_labels", () => {
     const labelRe = /\b(?:Option|Variant|Alternative|Candidate)[\s-]+(?:[A-Z][0-9]*|[0-9]+)\b/;
+    const campaignIdRe =
+      /\b(?:C[0-9]+\.[0-9]+[a-z0-9-]*|Phase[\s]+(?:0[a-z]?|[4-9])|Phase-[4-9]|Milestone[\s-]+[0-9]+)\b/;
     const repoRoot = path.dirname(PACKAGES_DIR);
     const docsDir = path.join(repoRoot, "docs");
     const adrDir = path.join(docsDir, "adr");
@@ -719,11 +721,10 @@ describe("DNAM Code Quality, Real-Time & Modular Decomposition Guardrails", () =
 
     const checkFile = (filePath: string): void => {
       const content = fs.readFileSync(filePath, "utf8");
-      if (filePath.startsWith(adrDir) && /^status:\s*superseded\b/m.test(content)) {
-        return;
-      }
+      const isSupersededAdr =
+        filePath.startsWith(adrDir) && /^status:\s*superseded\b/m.test(content);
       content.split("\n").forEach((line, idx) => {
-        if (labelRe.test(line)) {
+        if ((!isSupersededAdr && labelRe.test(line)) || campaignIdRe.test(line)) {
           violations.push(`${relPath(filePath)}:${idx + 1}: ${line.trim().slice(0, 100)}`);
         }
       });
@@ -732,7 +733,7 @@ describe("DNAM Code Quality, Real-Time & Modular Decomposition Guardrails", () =
     for (const rootDir of [PACKAGES_DIR, path.join(TOOLS_DIR, "sona-shaders")]) {
       for (const filePath of walkFilesByExtensions(
         rootDir,
-        new Set([".rs", ".ts", ".tsx", ".md"]),
+        new Set([".rs", ".ts", ".tsx", ".md", ".toml"]),
       )) {
         checkFile(filePath);
       }

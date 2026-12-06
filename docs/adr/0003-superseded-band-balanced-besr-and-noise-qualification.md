@@ -15,7 +15,7 @@ requirements:
 # ADR-0003: Floor-Regularized Band-Balanced `bESR` & Rectangular Noise Qualification
 
 > [!NOTE]
-> **Superseded by [`ADR-0027`](0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md)** (`8-Domain UATT` & Minimum-Phase 36-band `ERBlet` Tight Frame; transitional `qual.besr.*` and `qual.companion.*` rules retired in `C4.2b`).
+> **Superseded by [`ADR-0027`](0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md)** (`8-Domain UATT` & Minimum-Phase 36-band `ERBlet` Tight Frame; transitional `qual.besr.*` and `qual.companion.*` rules retired).
 
 This record justifies the historical band-balanced perceptual quality evaluation framework in [`../specs/architecture/psychoacoustic_quality_and_tiers.md`](../specs/architecture/psychoacoustic_quality_and_tiers.md) fulfilling [`REQ-2.1`–`REQ-2.3`](../requirements/system_goals_and_requirements.md#3-goal-2--perceptual-studio-quality-parametric-control--quiet-stem-handling).
 
@@ -48,4 +48,4 @@ For uniform quantizer step $\Delta = R_{\text{FS}} / 2^{B-1}$, quantizer varianc
 ## Amendment Appendix
 
 - **2026-11-29T23:00:00Z:** Amended by [`ADR-0027`](0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md) to replace the legacy 4-metric / 8-loss evaluation role (`bESR`, `MR-IIR`, 33-band `LTAS`, `SegESR`) with the shared Paired Real-FFT + Minimum-Phase 36-band ERBlet Tight Frame (`8-Domain UATT` unified training loss, internal CI ceilings, and strictly non-blocking creator advisory `TierFidelityProfile`), while carrying forward per-output evaluation, label-free `R = 3` `+1.0 dB` empirical repeatability calibration, and `1.0 dB` chi-squared floor guards.
-- **2026-12-03T22:55:00Z:** Marked `superseded` by [`ADR-0027`](0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md) (`C4.2b`) upon deleting the transitional `qual.besr.*` / `qual.companion.*` rules and legacy `validation_esr_db` container field, leaving zero v4 backwards-compatibility shims.
+- **2026-12-03T22:55:00Z:** Marked `superseded` by [`ADR-0027`](0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md) upon deleting the transitional `qual.besr.*` / `qual.companion.*` rules and legacy `validation_esr_db` container field, leaving zero v4 backwards-compatibility shims.

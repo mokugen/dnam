@@ -59,4 +59,4 @@ We adopt the three-layer documentation architecture and rule-tracking system def
 
 ## Amendment Appendix
 
-- **2026-11-28 (`C2.6-docs`):** Collapsed the `57`-file two-tier `AGENTS.md` hierarchy (`< 5,000 B` root / `< 2,500 B` scoped) to a single root [`AGENTS.md`](../../AGENTS.md) (`< 5,000 B`) with zero nested `AGENTS.md` files, offloading package invariants and workflows to per-package `CONTRIBUTING.md` guides (`ref[repo.docs.agents-md-budgets]`).
+- **2026-11-28:** Collapsed the `57`-file two-tier `AGENTS.md` hierarchy (`< 5,000 B` root / `< 2,500 B` scoped) to a single root [`AGENTS.md`](../../AGENTS.md) (`< 5,000 B`) with zero nested `AGENTS.md` files, offloading package invariants and workflows to per-package `CONTRIBUTING.md` guides (`ref[repo.docs.agents-md-budgets]`).
