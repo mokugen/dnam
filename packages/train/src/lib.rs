@@ -138,11 +138,13 @@ pub use solver::{
     decode_dnam_bin_to_model, encode_model_to_dnam_bin, eval_kautz_modal_and_adjoint,
     eval_op_n_pre_and_adjoint, eval_op_t_transport_and_adjoint, extract_stat_256d_gram,
     generate_generic_sobol_seeds, patch_model_readouts_weighted_cholesky, quantize_kautz_pole_q8,
-    run_cpu_op_p_probe, run_pass1_probe, run_pass1_probe_with_hint, run_pass2_optimize,
+    run_cpu_op_p_probe, run_pass1_probe, run_pass1_probe_with_hint,
+    run_pass2_continuous_with_repeatability, run_pass2_optimize,
     run_pass2_optimize_with_contrastive, run_pass2_optimize_with_noise,
-    run_pass2_optimize_with_repeatability, run_pass3_varpro_readout,
-    run_pass3_varpro_readout_with_options, run_pass5_emit_and_certify, solve_sona_model,
-    solve_sona_model_with_pass1, steiglitz_mcbride_poles, synth_kautz_unit_mode,
+    run_pass2_optimize_with_repeatability, run_pass2d_joint_ste_qat_with_repeatability,
+    run_pass3_varpro_readout, run_pass3_varpro_readout_with_options, run_pass5_emit_and_certify,
+    run_pass5_emit_and_certify_with_repeatability, solve_sona_model, solve_sona_model_with_pass1,
+    steiglitz_mcbride_poles, synth_kautz_unit_mode,
 };
 pub use wide_gram::{
     WIDE_GRAM_BATCH_FRAMES, Wide192Accum, accumulate_uplo_u_wide192,

@@ -144,13 +144,14 @@ pub fn compute_v3_stat_chunk_bytes(
 
 pub(super) fn select_pass2_config(
     quality_mode: SolverQualityMode,
+    sr_hz: f64,
     warmup: usize,
     single_input: bool,
     is_stereo: bool,
 ) -> Pass2OptConfig {
     let mut cfg = match quality_mode {
         SolverQualityMode::BestUntilDiminishingReturns => {
-            Pass2OptConfig::desktop_full(48_000.0, warmup)
+            Pass2OptConfig::desktop_full(sr_hz, warmup)
         }
         SolverQualityMode::ThresholdStop {
             max_polish_iters, ..
@@ -164,7 +165,8 @@ pub(super) fn select_pass2_config(
             qat_polish_steps: 0,
             use_progressive_matryoshka: false,
             use_pcgrad: false,
-            ..Pass2OptConfig::browser_webgpu(48_000.0, warmup)
+            fast_threshold_stop: true,
+            ..Pass2OptConfig::browser_webgpu(sr_hz, warmup)
         },
         SolverQualityMode::ThresholdStop {
             max_polish_iters, ..
@@ -176,7 +178,7 @@ pub(super) fn select_pass2_config(
             ssbroyden_block_iters: max_polish_iters.clamp(2, 12),
             diminishing_patience: 2,
             qat_polish_steps: (max_polish_iters / 2).clamp(1, 4),
-            ..Pass2OptConfig::browser_webgpu(48_000.0, warmup)
+            ..Pass2OptConfig::browser_webgpu(sr_hz, warmup)
         },
     };
     cfg.single_input = single_input;

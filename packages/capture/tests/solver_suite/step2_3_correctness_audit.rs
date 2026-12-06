@@ -35,6 +35,9 @@ use zerocopy::byteorder::little_endian::{F32, F64};
 
 use super::oracles::{clear_output_readout_weights, inject_controls_cp1_and_gra_into_dbin};
 
+#[path = "step2_3_correctness_audit/brickwall_sr_monotone.rs"]
+mod brickwall_sr_monotone;
+
 fn populate_sona_teacher_model() -> SonaModelF64 {
     let mut model = SonaModelF64::new(48_000.0);
     model.active_fir_taps = 128;

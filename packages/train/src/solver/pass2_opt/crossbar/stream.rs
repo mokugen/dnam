@@ -4,6 +4,9 @@
 
 use core::f64::consts::{PI, TAU};
 
+#[path = "stream_boundary.rs"]
+pub(crate) mod stream_boundary;
+
 use dnam_kernels::{
     HILBERT_H1_STAGES, compute_t1_dc_blocker_coeffs_clamped, interpolate_hilbert_h1_alphas_f64,
 };
@@ -96,6 +99,7 @@ impl CrossbarStatic {
 }
 
 /// Stateful per-frame `Op-P` + `Q0.32` phasor crossbar evaluator at arbitrary core rate `sr_core`.
+#[derive(Clone)]
 pub(crate) struct CrossbarForwardStream {
     st: CrossbarStatic,
     pub active: bool,
@@ -260,6 +264,15 @@ impl CrossbarForwardStream {
         cb_r_by_frame: &[[f64; 4]],
     ) -> CrossbarForwardTrace {
         let n = self.frame;
+        self.finish_trace_for_len(n, cb_l_by_frame, cb_r_by_frame)
+    }
+
+    pub(crate) fn finish_trace_for_len(
+        self,
+        n: usize,
+        cb_l_by_frame: &[[f64; 4]],
+        cb_r_by_frame: &[[f64; 4]],
+    ) -> CrossbarForwardTrace {
         let q_c = self.st.q_count;
         let (mut cb_add_l, mut cb_add_r) = if self.active && cb_l_by_frame.len() >= n * q_c {
             (vec![[0.0; 4]; q_c * n], vec![[0.0; 4]; q_c * n])
@@ -423,6 +436,7 @@ impl CrossbarReverseStream {
     }
 
     /// Backprops one core subframe `t` from `(d_cb_l, d_cb_r)` (`[q * n + t]`) to `(d_in_l, d_in_r)`.
+    #[allow(dead_code)]
     pub(crate) fn step_reverse_subframe(
         &mut self,
         model: &SonaModelF64,
@@ -431,17 +445,30 @@ impl CrossbarReverseStream {
         d_cb_add_l: &[[f64; 4]],
         d_cb_add_r: &[[f64; 4]],
     ) -> (f64, f64) {
-        if !self.active || t >= trace.n {
+        self.step_reverse_subframe_at_global(model, trace, t, t, d_cb_add_l, d_cb_add_r)
+    }
+
+    /// Backprops local subframe `local_t` using global phasor frame index `global_t`.
+    pub(crate) fn step_reverse_subframe_at_global(
+        &mut self,
+        model: &SonaModelF64,
+        trace: &CrossbarForwardTrace,
+        local_t: usize,
+        global_t: usize,
+        d_cb_add_l: &[[f64; 4]],
+        d_cb_add_r: &[[f64; 4]],
+    ) -> (f64, f64) {
+        if !self.active || local_t >= trace.n {
             return (0.0, 0.0);
         }
-        let [i_l, q_l, i_r, q_r] = trace.iq_lr[t];
-        let feat = trace.op_p_feat[t];
+        let [i_l, q_l, i_r, q_r] = trace.iq_lr[local_t];
+        let feat = trace.op_p_feat[local_t];
         let (mut d_il, mut d_ql, mut d_ir, mut d_qr) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
         let mut d_feat = [0.0_f64; 4];
 
         for l in 0..4 {
             let phi_l =
-                self.st.ph_init[l] + (t as f64) * TAU * self.st.ph_freq[l] / self.st.sr_core;
+                self.st.ph_init[l] + (global_t as f64) * TAU * self.st.ph_freq[l] / self.st.sr_core;
             let (sin_l, cos_l) = phi_l.sin_cos();
             let cos_r = cos_l * self.st.cos_st[l] - sin_l * self.st.sin_st[l];
             let sin_r = sin_l * self.st.cos_st[l] + cos_l * self.st.sin_st[l];
@@ -456,7 +483,7 @@ impl CrossbarReverseStream {
 
             let (mut d_op_vec, mut d_car_l, mut d_car_r) = (0.0_f64, 0.0_f64, 0.0_f64);
             for q in 0..self.st.q_count {
-                let idx = q * trace.n + t;
+                let idx = q * trace.n + local_t;
                 let gl = d_cb_add_l[idx][l];
                 let gr = d_cb_add_r[idx][l];
                 let glr = gl + gr;
@@ -479,7 +506,7 @@ impl CrossbarReverseStream {
             if model.phasor_freq_hz[l].is_finite() && model.phasor_freq_hz[l].abs() < self.st.max_hz
             {
                 self.grads.d_phasor_freq_hz[l] +=
-                    (d_phi_l + d_phi_r) * ((t as f64) * TAU / self.st.sr_core);
+                    (d_phi_l + d_phi_r) * ((global_t as f64) * TAU / self.st.sr_core);
             }
             if self.st.include_stereo_phase
                 && model.phasor_stereo_phase[l].is_finite()

@@ -73,6 +73,7 @@ pub(super) fn patch_readout_options_from_profiles(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn eval_tier_fast_cert(
     dnam_bin: &[u8],
     tier: Tier,
@@ -80,14 +81,20 @@ pub(super) fn eval_tier_fast_cert(
     dual_in: bool,
     dry_lr: &[[f32; 2]],
     wet_lr: &[[f32; 2]],
+    sr_hz: f64,
     cache: Option<&mut UattCertTargetCache>,
 ) -> Result<Option<UattFastCertMetrics>, DnamError> {
     let n = dry_lr.len().min(wet_lr.len());
     if n == 0 {
         return Ok(None);
     }
+    let sr = if sr_hz.is_finite() && sr_hz >= 8_000.0 {
+        sr_hz
+    } else {
+        48_000.0
+    };
     let view = DnamBinView::parse(dnam_bin).map_err(map_stage_err)?;
-    let mut vm = SonaVm::<DefaultMathBackend>::from_view_owned(&view, tier, 48_000.0, false)
+    let mut vm = SonaVm::<DefaultMathBackend>::from_view_owned(&view, tier, sr as f32, false)
         .map_err(map_stage_err)?;
     let lat = vm.get_latency_samples();
     let keep_in_r = dual_in || !mono_out;
@@ -179,7 +186,7 @@ pub(super) fn eval_tier_fast_cert(
         .map(|lr| f64::from(if mono_out { lr[0] } else { lr[1] }))
         .collect();
     let mut local =
-        UattCertTargetCache::new(&dry_mid, &tgt_l, &tgt_r, 48_000.0, 0.0).map_err(map_stage_err)?;
+        UattCertTargetCache::new(&dry_mid, &tgt_l, &tgt_r, sr, 0.0).map_err(map_stage_err)?;
     let fast = local
         .eval_fast_cert_cached(&mdl_l, &mdl_r)
         .map_err(map_stage_err)?;
@@ -195,12 +202,13 @@ pub(super) fn eval_tier_phase_lock_db(
     dry_lr: &[[f32; 2]],
     wet_lr: &[[f32; 2]],
 ) -> Result<f32, DnamError> {
-    Ok(
-        eval_tier_fast_cert(dnam_bin, tier, mono_out, dual_in, dry_lr, wet_lr, None)?
-            .map_or(0.0, |m| m.phase_lock_db as f32),
-    )
+    Ok(eval_tier_fast_cert(
+        dnam_bin, tier, mono_out, dual_in, dry_lr, wet_lr, 48_000.0, None,
+    )?
+    .map_or(0.0, |m| m.phase_lock_db as f32))
 }
 
+#[cfg(test)]
 pub(super) fn eval_all_four_tier_fast_cert(
     dnam_bin: &[u8],
     mono_out: bool,
@@ -208,6 +216,22 @@ pub(super) fn eval_all_four_tier_fast_cert(
     dry_lr: &[[f32; 2]],
     wet_lr: &[[f32; 2]],
 ) -> Result<[Option<UattFastCertMetrics>; 4], DnamError> {
+    eval_all_four_tier_fast_cert_at_rate(dnam_bin, mono_out, dual_in, dry_lr, wet_lr, 48_000.0)
+}
+
+pub(super) fn eval_all_four_tier_fast_cert_at_rate(
+    dnam_bin: &[u8],
+    mono_out: bool,
+    dual_in: bool,
+    dry_lr: &[[f32; 2]],
+    wet_lr: &[[f32; 2]],
+    sr_hz: f64,
+) -> Result<[Option<UattFastCertMetrics>; 4], DnamError> {
+    let sr = if sr_hz.is_finite() && sr_hz >= 8_000.0 {
+        sr_hz
+    } else {
+        48_000.0
+    };
     let n = dry_lr.len().min(wet_lr.len());
     let warmup = canonical_eval_warmup(n).min(n.saturating_sub(1));
     let mut cache = if n > warmup + 8 {
@@ -224,7 +248,7 @@ pub(super) fn eval_all_four_tier_fast_cert(
             .iter()
             .map(|lr| f64::from(if mono_out { lr[0] } else { lr[1] }))
             .collect();
-        UattCertTargetCache::new(&dry_mid, &tgt_l, &tgt_r, 48_000.0, 0.0).ok()
+        UattCertTargetCache::new(&dry_mid, &tgt_l, &tgt_r, sr, 0.0).ok()
     } else {
         None
     };
@@ -237,20 +261,23 @@ pub(super) fn eval_all_four_tier_fast_cert(
             dual_in,
             dry_lr,
             wet_lr,
+            sr,
             cache.as_mut(),
         )?;
     }
     Ok(out)
 }
 
-pub(super) fn eval_all_four_tier_phase_lock_db(
+pub(super) fn eval_all_four_tier_phase_lock_db_at_rate(
     dnam_bin: &[u8],
     mono_out: bool,
     dual_in: bool,
     dry_lr: &[[f32; 2]],
     wet_lr: &[[f32; 2]],
+    sr_hz: f64,
 ) -> Result<[f32; 4], DnamError> {
-    let certs = eval_all_four_tier_fast_cert(dnam_bin, mono_out, dual_in, dry_lr, wet_lr)?;
+    let certs =
+        eval_all_four_tier_fast_cert_at_rate(dnam_bin, mono_out, dual_in, dry_lr, wet_lr, sr_hz)?;
     Ok(core::array::from_fn(|i| {
         certs[i].as_ref().map_or(0.0, |m| m.phase_lock_db as f32)
     }))

@@ -56,18 +56,17 @@ mod tests {
             tf_sinkhorn: TfSinkhornConfig::default(),
             ..UattLossConfig::default()
         };
-        let mut eval = UattLossEvaluator::new(&dry, &tl, &tr, cfg).expect("eval");
+        let mut eval = UattLossEvaluator::new(&dry, &tl, &tr, cfg.clone()).expect("eval");
         let idx = [80, 220, 777, 1_511, 1_940];
 
         type WeightSetter = fn(&mut UattLossWeights);
-        let individual_cases: [(&str, WeightSetter); 14] = [
+        let individual_cases: [(&str, WeightSetter); 13] = [
             ("phase_lock", |w| w.w_phase_lock = 1.0),
             ("ltas_erb", |w| w.w_ltas_erb = 1.0),
             ("harm_fine", |w| w.w_harm_fine = 1.0),
             ("skew_5view", |w| w.w_skew_5view = 1.0),
             ("dyn_env", |w| w.w_dyn_env = 1.0),
             ("mod_am", |w| w.w_mod_am = 1.0),
-            ("bispectrum", |w| w.w_bispectrum = 1.0),
             ("fm_spin", |w| w.w_fm_spin = 1.0),
             ("stereo", |w| w.w_stereo = 1.0),
             ("env_ot", |w| w.w_env_ot = 1.0),
@@ -81,6 +80,48 @@ mod tests {
             set_w(&mut w);
             verify_weights_fd(&mut eval, &ml, &mr, &w, &idx, name);
         }
+
+        // At n = 2_048 (0.0413 s < 0.3413 s), Bispectrum is duration-gated off; test it on sig_len = 16_384.
+        let w_bisp = UattLossWeights {
+            w_bispectrum: 1.0,
+            ..UattLossWeights::zero()
+        };
+        let mut gl_short_b = vec![1.0_f64; n];
+        let mut gr_short_b = vec![1.0_f64; n];
+        let bd_short_b = eval
+            .eval_and_adjoint(
+                &ml,
+                &mr,
+                &w_bisp,
+                Some(&mut gl_short_b),
+                Some(&mut gr_short_b),
+            )
+            .expect("short bisp");
+        assert_eq!(bd_short_b.raw.bispectrum, 0.0);
+        assert!(gl_short_b.iter().all(|&g| g == 0.0) && gr_short_b.iter().all(|&g| g == 0.0));
+
+        let n_long = 16_448_usize;
+        let (dry_long, tl_long, tr_long) = make_asym_stereo_clip(n_long, sr, 0.8, 0.18);
+        let mut ml_long = tl_long.clone();
+        let mut mr_long = tr_long.clone();
+        for i in 0..n_long {
+            let t = (i as f64) / sr;
+            let env_shift = 0.65 + 0.70 * ((i as f64) / (n_long as f64));
+            ml_long[i] = env_shift * ml_long[i]
+                + 0.08 * (2.0 * PI * 2_450.0 * t + 0.3).sin()
+                + 0.015 * ml_long[i] * ml_long[i];
+            mr_long[i] = 0.85 * env_shift * mr_long[i] + 0.06 * (2.0 * PI * 680.0 * t + 0.8).cos();
+        }
+        let mut eval_long =
+            UattLossEvaluator::new(&dry_long, &tl_long, &tr_long, cfg).expect("long eval");
+        verify_weights_fd(
+            &mut eval_long,
+            &ml_long,
+            &mr_long,
+            &w_bisp,
+            &[120, 4_200, 9_800, 15_100],
+            "bispectrum",
+        );
 
         let mut w_all = UattLossWeights::homotopy_at(1.0);
         w_all.w_tf_sinkhorn = 0.25;

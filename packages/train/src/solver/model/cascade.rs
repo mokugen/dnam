@@ -87,68 +87,199 @@ const _: () = assert!(HB15_HIST_LEN == 7 && HB15_ODD_DELAY_LEN == 4);
 
 /// Upsamples `1x` stereo `(x_l, x_r)` into `2x` length using the exact `15`-tap symmetric
 /// linear-phase `HbFir15` upsampler (`eval_hb15_upsample_stereo`, `CORE_OS_LIVE_LATENCY_1X = 7`).
+/// Stateful `1x -> 2x` stereo `15`-tap linear-phase `HbFir15` upsampler across streaming chunks.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Hb15StereoUpsampleState {
+    hist_l: [f64; HB15_HIST_LEN],
+    hist_r: [f64; HB15_HIST_LEN],
+}
+
+impl Default for Hb15StereoUpsampleState {
+    fn default() -> Self {
+        Self {
+            hist_l: [0.0; HB15_HIST_LEN],
+            hist_r: [0.0; HB15_HIST_LEN],
+        }
+    }
+}
+
+impl Hb15StereoUpsampleState {
+    /// Upsamples one `1x` stereo chunk (`len` frames) to `2x` (`2 * len` frames), advancing boundary history.
+    pub(crate) fn step_chunk(&mut self, x_l: &[f64], x_r: &[f64]) -> (Vec<f64>, Vec<f64>) {
+        let n = x_l.len().min(x_r.len());
+        let mut up_l = Vec::with_capacity(n * 2);
+        let mut up_r = Vec::with_capacity(n * 2);
+        let t = HB15_ODD_TAPS_OUTER.map(f64::from);
+        for i in 0..n {
+            let xl = sanitize_unit_f64(x_l[i], -1.0e6, 1.0e6, 0.0);
+            let xr = sanitize_unit_f64(x_r[i], -1.0e6, 1.0e6, 0.0);
+            let s0_l = t[0] * (xl + self.hist_l[6])
+                + t[1] * (self.hist_l[0] + self.hist_l[5])
+                + t[2] * (self.hist_l[1] + self.hist_l[4])
+                + t[3] * (self.hist_l[2] + self.hist_l[3]);
+            let s0_r = t[0] * (xr + self.hist_r[6])
+                + t[1] * (self.hist_r[0] + self.hist_r[5])
+                + t[2] * (self.hist_r[1] + self.hist_r[4])
+                + t[3] * (self.hist_r[2] + self.hist_r[3]);
+            up_l.push(s0_l);
+            up_l.push(self.hist_l[2]);
+            up_r.push(s0_r);
+            up_r.push(self.hist_r[2]);
+            for idx in (1..HB15_HIST_LEN).rev() {
+                self.hist_l[idx] = self.hist_l[idx - 1];
+                self.hist_r[idx] = self.hist_r[idx - 1];
+            }
+            self.hist_l[0] = xl;
+            self.hist_r[0] = xr;
+        }
+        (up_l, up_r)
+    }
+}
+
+/// Upsamples `1x` stereo `(x_l, x_r)` to `2x` (`len = 2 * n`) using the exact `15`-tap
+/// symmetric linear-phase `HbFir15` half-band filter (`eval_hb15_upsample_stereo`).
 #[must_use]
 pub(crate) fn upsample_stereo_2x_f64(x_l: &[f64], x_r: &[f64]) -> (Vec<f64>, Vec<f64>) {
-    let n = x_l.len().min(x_r.len());
-    let mut up_l = Vec::with_capacity(n * 2);
-    let mut up_r = Vec::with_capacity(n * 2);
-    let mut hist_l = [0.0_f64; HB15_HIST_LEN];
-    let mut hist_r = [0.0_f64; HB15_HIST_LEN];
-    let t = HB15_ODD_TAPS_OUTER.map(f64::from);
-    for i in 0..n {
-        let xl = sanitize_unit_f64(x_l[i], -1.0e6, 1.0e6, 0.0);
-        let xr = sanitize_unit_f64(x_r[i], -1.0e6, 1.0e6, 0.0);
-        let s0_l = t[0] * (xl + hist_l[6])
-            + t[1] * (hist_l[0] + hist_l[5])
-            + t[2] * (hist_l[1] + hist_l[4])
-            + t[3] * (hist_l[2] + hist_l[3]);
-        let s0_r = t[0] * (xr + hist_r[6])
-            + t[1] * (hist_r[0] + hist_r[5])
-            + t[2] * (hist_r[1] + hist_r[4])
-            + t[3] * (hist_r[2] + hist_r[3]);
-        up_l.push(s0_l);
-        up_l.push(hist_l[2]);
-        up_r.push(s0_r);
-        up_r.push(hist_r[2]);
-        for idx in (1..HB15_HIST_LEN).rev() {
-            hist_l[idx] = hist_l[idx - 1];
-            hist_r[idx] = hist_r[idx - 1];
+    Hb15StereoUpsampleState::default().step_chunk(x_l, x_r)
+}
+
+/// Stateful `2x -> 1x` single-lane `15`-tap linear-phase `HbFir15` decimator across streaming chunks.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Hb15LaneDownsampleState {
+    even_hist: [f64; HB15_HIST_LEN],
+    odd_delay: [f64; HB15_ODD_DELAY_LEN],
+}
+
+impl Default for Hb15LaneDownsampleState {
+    fn default() -> Self {
+        Self {
+            even_hist: [0.0; HB15_HIST_LEN],
+            odd_delay: [0.0; HB15_ODD_DELAY_LEN],
         }
-        hist_l[0] = xl;
-        hist_r[0] = xr;
     }
-    (up_l, up_r)
+}
+
+impl Hb15LaneDownsampleState {
+    /// Decimates one `2x` chunk (`2 * n` subframes) to `1x` (`n` frames), advancing boundary history.
+    pub(crate) fn step_chunk(&mut self, sig_2x: &[f64]) -> Vec<f64> {
+        let n = sig_2x.len() / 2;
+        let mut out = Vec::with_capacity(n);
+        let d = HB15_DN_ODD_TAPS_OUTER.map(f64::from);
+        for i in 0..n {
+            let sub0 = sig_2x[2 * i];
+            let sub1 = sig_2x[2 * i + 1];
+            let odd_delayed = self.odd_delay[HB15_ODD_DELAY_LEN - 1];
+            let y = 0.5 * odd_delayed
+                + d[0] * (sub0 + self.even_hist[6])
+                + d[1] * (self.even_hist[0] + self.even_hist[5])
+                + d[2] * (self.even_hist[1] + self.even_hist[4])
+                + d[3] * (self.even_hist[2] + self.even_hist[3]);
+            out.push(y);
+            for idx in (1..HB15_HIST_LEN).rev() {
+                self.even_hist[idx] = self.even_hist[idx - 1];
+            }
+            self.even_hist[0] = sub0;
+            for idx in (1..HB15_ODD_DELAY_LEN).rev() {
+                self.odd_delay[idx] = self.odd_delay[idx - 1];
+            }
+            self.odd_delay[0] = sub1;
+        }
+        out
+    }
 }
 
 /// Decimates one `2x` stream (`2 * n` samples) back to `1x` (`n` samples) using the exact `15`-tap
 /// symmetric linear-phase `HbFir15` downsampler (`eval_hb15_downsample_stereo`).
 #[must_use]
 pub(crate) fn downsample_lane_2x_f64(sig_2x: &[f64]) -> Vec<f64> {
-    let n = sig_2x.len() / 2;
-    let mut out = Vec::with_capacity(n);
-    let mut even_hist = [0.0_f64; HB15_HIST_LEN];
-    let mut odd_delay = [0.0_f64; HB15_ODD_DELAY_LEN];
-    let d = HB15_DN_ODD_TAPS_OUTER.map(f64::from);
-    for i in 0..n {
-        let sub0 = sig_2x[2 * i];
-        let sub1 = sig_2x[2 * i + 1];
-        let odd_delayed = odd_delay[HB15_ODD_DELAY_LEN - 1];
-        let y = 0.5 * odd_delayed
-            + d[0] * (sub0 + even_hist[6])
-            + d[1] * (even_hist[0] + even_hist[5])
-            + d[2] * (even_hist[1] + even_hist[4])
-            + d[3] * (even_hist[2] + even_hist[3]);
-        out.push(y);
-        for idx in (1..HB15_HIST_LEN).rev() {
-            even_hist[idx] = even_hist[idx - 1];
+    Hb15LaneDownsampleState::default().step_chunk(sig_2x)
+}
+
+/// Future `7`-frame (`1x`) `2x` sensitivity halo for streaming [`upsample_lane_2x_adjoint_f64`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Hb15UpsampleAdjointHalo {
+    future_2x: [[f64; 2]; HB15_HIST_LEN],
+}
+
+impl Default for Hb15UpsampleAdjointHalo {
+    fn default() -> Self {
+        Self {
+            future_2x: [[0.0; 2]; HB15_HIST_LEN],
         }
-        even_hist[0] = sub0;
-        for idx in (1..HB15_ODD_DELAY_LEN).rev() {
-            odd_delay[idx] = odd_delay[idx - 1];
-        }
-        odd_delay[0] = sub1;
     }
-    out
+}
+
+impl Hb15UpsampleAdjointHalo {
+    /// Pulls back `d_sig_2x` (`2 * n`) across chunk `c` (`c = C-1 ..= 0`) into `n` `1x` sensitivities.
+    pub(crate) fn step_reverse_chunk(&mut self, d_sig_2x: &[f64]) -> Vec<f64> {
+        let n = d_sig_2x.len() / 2;
+        let mut out = vec![0.0_f64; n];
+        let at_2x = |t: usize| -> [f64; 2] {
+            if t < n {
+                [d_sig_2x[2 * t], d_sig_2x[2 * t + 1]]
+            } else {
+                self.future_2x[t - n]
+            }
+        };
+        for (t, dst) in out.iter_mut().enumerate() {
+            let mut acc = at_2x(t + 3)[1];
+            for (k, &wk) in HB15_UP_TAPS_F64.iter().enumerate() {
+                acc += wk * at_2x(t + k)[0];
+            }
+            *dst = acc;
+        }
+        let take = n.min(HB15_HIST_LEN);
+        let mut next_halo = [[0.0_f64; 2]; HB15_HIST_LEN];
+        for (i, dst) in next_halo.iter_mut().enumerate().take(take) {
+            *dst = [d_sig_2x[2 * i], d_sig_2x[2 * i + 1]];
+        }
+        next_halo[take..HB15_HIST_LEN].copy_from_slice(&self.future_2x[..(HB15_HIST_LEN - take)]);
+        self.future_2x = next_halo;
+        out
+    }
+}
+
+/// Future `7`-frame `1x` sensitivity halo for streaming [`downsample_lane_2x_adjoint_f64`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Hb15DownsampleAdjointHalo {
+    future_1x: [f64; HB15_HIST_LEN],
+}
+
+impl Default for Hb15DownsampleAdjointHalo {
+    fn default() -> Self {
+        Self {
+            future_1x: [0.0; HB15_HIST_LEN],
+        }
+    }
+}
+
+impl Hb15DownsampleAdjointHalo {
+    /// Pulls back `d_sig_1x` (`n`) across chunk `c` (`c = C-1 ..= 0`) into `2 * n` `2x` sensitivities.
+    pub(crate) fn step_reverse_chunk(&mut self, d_sig_1x: &[f64]) -> Vec<f64> {
+        let n = d_sig_1x.len();
+        let mut out = vec![0.0_f64; n * 2];
+        let at_1x = |t: usize| -> f64 {
+            if t < n {
+                d_sig_1x[t]
+            } else {
+                self.future_1x[t - n]
+            }
+        };
+        for t in 0..n {
+            let mut even_acc = 0.0_f64;
+            for (k, &dk) in HB15_DN_TAPS_F64.iter().enumerate() {
+                even_acc += dk * at_1x(t + k);
+            }
+            out[2 * t] = even_acc;
+            out[2 * t + 1] = 0.5 * at_1x(t + HB15_ODD_DELAY_LEN);
+        }
+        let take = n.min(HB15_HIST_LEN);
+        let mut next_halo = [0.0_f64; HB15_HIST_LEN];
+        next_halo[..take].copy_from_slice(&d_sig_1x[..take]);
+        next_halo[take..HB15_HIST_LEN].copy_from_slice(&self.future_1x[..(HB15_HIST_LEN - take)]);
+        self.future_1x = next_halo;
+        out
+    }
 }
 
 /// Exact linear adjoint (transpose) of [`upsample_stereo_2x_f64`] for a single channel: maps `2x`
@@ -462,5 +593,44 @@ mod tests {
             (lhs_dec - rhs_dec).abs() < 1.0e-13,
             "dec {lhs_dec} vs {rhs_dec}"
         );
+
+        let split_lens = [5_usize, 3, 19, 17, 20];
+        let mut up_st = Hb15StereoUpsampleState::default();
+        let mut dec_st = Hb15LaneDownsampleState::default();
+        let mut chunk_up_l = Vec::new();
+        let mut chunk_dec = Vec::new();
+        let mut off = 0_usize;
+        for &cl in &split_lens {
+            let (ul, _) = up_st.step_chunk(&x_l[off..off + cl], &x_r[off..off + cl]);
+            chunk_dec.extend_from_slice(&dec_st.step_chunk(&y_2x[2 * off..2 * (off + cl)]));
+            chunk_up_l.extend_from_slice(&ul);
+            off += cl;
+        }
+        for i in 0..up_l.len() {
+            assert!((up_l[i] - chunk_up_l[i]).abs() < 1.0e-15);
+        }
+        for i in 0..dec_x.len() {
+            assert!((dec_x[i] - chunk_dec[i]).abs() < 1.0e-15);
+        }
+
+        let mut up_halo = Hb15UpsampleAdjointHalo::default();
+        let mut dec_halo = Hb15DownsampleAdjointHalo::default();
+        let mut rev_up = vec![0.0_f64; x_l.len()];
+        let mut rev_dec = vec![0.0_f64; y_2x.len()];
+        let mut cur_end = x_l.len();
+        for &cl in split_lens.iter().rev() {
+            let cur_start = cur_end - cl;
+            let u_part = up_halo.step_reverse_chunk(&y_2x[2 * cur_start..2 * cur_end]);
+            let d_part = dec_halo.step_reverse_chunk(&x_r[cur_start..cur_end]);
+            rev_up[cur_start..cur_end].copy_from_slice(&u_part);
+            rev_dec[2 * cur_start..2 * cur_end].copy_from_slice(&d_part);
+            cur_end = cur_start;
+        }
+        for i in 0..adj_up.len() {
+            assert!((adj_up[i] - rev_up[i]).abs() < 1.0e-15);
+        }
+        for i in 0..adj_dec.len() {
+            assert!((adj_dec[i] - rev_dec[i]).abs() < 1.0e-15);
+        }
     }
 }

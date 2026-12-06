@@ -82,13 +82,16 @@ pub struct Pass5EmitResult {
     pub stat_gram_digest: [u8; 32],
 }
 
-/// Executes Pass-5 with an explicit Pass-3 `feature_dim`-wide `STAT` digest.
-pub fn run_pass5_emit_and_certify_with_digest(
+/// Executes Pass-5 `.dnam-bin` encoding, `SonaVm` parity rendering, ITU-R BS.1770 LUFS trim
+/// calibration, Phase-2/3 final audits, true-stereo 4-metric certification, repeatability-aware
+/// `8-Domain UATT` monotone enforcement, and `STAT` digest emission (`SPEC.md` §3.5).
+pub fn run_pass5_emit_and_certify_with_repeatability(
     model: &mut SonaModelF64,
     pairs: &super::model::StereoTrainingPairs<'_>,
     warmup: usize,
     config: Pass5EmitConfig,
     stat_digest_opt: Option<[u8; 32]>,
+    repeatability: Option<&crate::perceptual::uatt::RepeatabilityBaseline>,
 ) -> Result<Pass5EmitResult, TrainError> {
     let (in_l, in_r, target_l, target_r) = (pairs.in_l, pairs.in_r, pairs.target_l, pairs.target_r);
     let n = in_l
@@ -124,6 +127,7 @@ pub fn run_pass5_emit_and_certify_with_digest(
         warmup,
         gap_masks: &gap_masks,
         config,
+        repeatability,
         cert_cache: RefCell::new(StereoCertTargetCache::new(
             &in_l[..n],
             &in_r[..n],
@@ -190,6 +194,24 @@ pub fn run_pass5_emit_and_certify_with_digest(
         head_gain_scale,
         stat_gram_digest,
     })
+}
+
+/// Executes Pass-5 with an explicit Pass-3 `feature_dim`-wide `STAT` digest.
+pub fn run_pass5_emit_and_certify_with_digest(
+    model: &mut SonaModelF64,
+    pairs: &super::model::StereoTrainingPairs<'_>,
+    warmup: usize,
+    config: Pass5EmitConfig,
+    stat_digest_opt: Option<[u8; 32]>,
+) -> Result<Pass5EmitResult, TrainError> {
+    run_pass5_emit_and_certify_with_repeatability(
+        model,
+        pairs,
+        warmup,
+        config,
+        stat_digest_opt,
+        None,
+    )
 }
 
 /// Executes Pass-5 `.dnam-bin` encoding, `SonaVm` parity rendering, ITU-R BS.1770 LUFS trim

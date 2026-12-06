@@ -15,7 +15,7 @@ use crate::perceptual::erblet::{
     ErbletStereoGrads, ErbletStereoOutputs, MinPhaseErbletBank, N_ERB_BANDS,
 };
 use crate::perceptual::loss::bispectrum::eval_band_bispectrum_loss_and_vjp;
-use crate::perceptual::loss::cache::UattLossCache;
+use crate::perceptual::loss::cache::{MACRO_SLOW_MOD_MIN_DURATION_SEC, UattLossCache};
 use crate::perceptual::loss::dual_weights::UattDualDomain;
 use crate::perceptual::loss::repeatability_excess::phi_ex_and_deriv;
 
@@ -81,7 +81,8 @@ pub fn eval_mod_am_and_bisp_vjp(
         let (mrr, mri) = (&out.bands_r_re[b_idx], &out.bands_r_im[b_idx]);
         let mask = &cache.band_frame_mask[b_idx];
 
-        if w_mod_am != 0.0 {
+        let active_mod_k = cache.active_mod_bin_count(bc);
+        if w_mod_am != 0.0 && active_mod_k > 0 {
             let bp = &bc.mod_plan;
             let mod_env_floor = bc.band_floor.max(1.0e-4 * bc.mean_pow_tgt);
             let mut pow_s = vec![0.0_f64; mp];
@@ -100,7 +101,7 @@ pub fn eval_mod_am_and_bisp_vjp(
             let wsum = bp.forward_spectrum(&env_db, mask, &mut mod_ws, &mut spec_re, &mut spec_im);
             let mod_norm = (2.0 / wsum.max(1.0e-12)).sqrt();
 
-            let inv_k = 1.0 / (bc.k_mod_max.max(1) as f64);
+            let inv_k = 1.0 / (active_mod_k as f64);
             let coeff_raw = inv_w * bc.w_snr * inv_k;
             let coeff_g = if defer_mod_grad {
                 coeff_raw
@@ -112,6 +113,9 @@ pub fn eval_mod_am_and_bisp_vjp(
 
             for (pos, &tgt_mag) in bc.mod_mag_tgt.iter().enumerate() {
                 let k = pos + 1;
+                if !cache.mod_bin_active(bc, k) {
+                    continue;
+                }
                 let (re, im) = (spec_re[k], spec_im[k]);
                 let raw_mag = (re * re + im * im + 1.0e-6).sqrt();
                 let mag = mod_norm * raw_mag;
@@ -171,7 +175,11 @@ pub fn eval_mod_am_and_bisp_vjp(
             }
         }
 
-        if w_bispectrum != 0.0 && bc.mod_plan.k_lim > 0 {
+        if w_bispectrum != 0.0
+            && bc.mod_plan.k_lim > 0
+            && cache.mask_slow_modulation_below_hz <= 0.0
+            && cache.duration_sec() >= MACRO_SLOW_MOD_MIN_DURATION_SEC
+        {
             let b_raw_w = inv_w * bc.w_snr;
             if defer_bisp_grad {
                 let mut glr = vec![0.0_f64; mp];
@@ -320,7 +328,11 @@ fn eval_fm_spin_inner(
         }
     }
 
-    if nb >= 2 && cache.max_m_phys >= 2 {
+    if nb >= 2
+        && cache.max_m_phys >= 2
+        && cache.mask_slow_modulation_below_hz <= 0.0
+        && cache.duration_sec() >= MACRO_SLOW_MOD_MIN_DURATION_SEC
+    {
         let pairs = (nb - 1) as f64;
         let spin_floor =
             1.0e-3 * (cache.bands.iter().map(|b| b.mean_pow_tgt).sum::<f64>() / (nb.max(1) as f64));
@@ -727,4 +739,131 @@ fn accum_pow_grad(
     g.bands_l_im[b_idx][m] += g_pm * out.bands_l_im[b_idx][m];
     g.bands_r_re[b_idx][m] += g_pm * out.bands_r_re[b_idx][m];
     g.bands_r_im[b_idx][m] += g_pm * out.bands_r_im[b_idx][m];
+}
+
+#[cfg(test)]
+mod tests {
+    use core::f64::consts::PI;
+
+    use crate::perceptual::loss::dual_weights::UattDualDomain;
+    use crate::perceptual::loss::evaluator::make_asym_stereo_clip;
+    use crate::perceptual::loss::{UattLossConfig, UattLossEvaluator, UattLossWeights};
+
+    #[test]
+    fn test_slow_modulation_masking_and_duration_gating_fd_parity() {
+        for &sr in &[48_000.0_f64, 96_000.0, 192_000.0] {
+            let n = 16_384_usize + 64;
+            let (dry, mut tl, mut tr) = make_asym_stereo_clip(n, sr, 0.75, 0.15);
+            for i in 0..n {
+                let t = (i as f64) / sr;
+                let slow_env = 1.0 + 0.35 * (2.0 * PI * 6.0 * t).sin();
+                let fast_env = 1.0 + 0.25 * (2.0 * PI * 42.0 * t).cos();
+                tl[i] *= slow_env * fast_env;
+                tr[i] *= slow_env * fast_env;
+            }
+            let ml: Vec<f64> = tl
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| v * (0.90 + 0.12 * (2.0 * PI * 8.0 * (i as f64) / sr).cos()))
+                .collect();
+            let mr: Vec<f64> = tr
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| v * (1.06 - 0.10 * (2.0 * PI * 52.0 * (i as f64) / sr).sin()))
+                .collect();
+
+            let cfg_masked = UattLossConfig {
+                sample_rate_hz: sr,
+                warmup: 64,
+                mask_slow_modulation_below_hz: Some(24.0),
+                ..UattLossConfig::default()
+            };
+            let mut ev_masked = UattLossEvaluator::new(&dry, &tl, &tr, cfg_masked).expect("masked");
+            let domain_mask = ev_masked.active_domain_mask();
+            assert!(
+                !domain_mask[UattDualDomain::Bispectrum as usize],
+                "Bispectrum must be masked when mask_slow_modulation_below_hz = Some(24.0) at {sr} Hz"
+            );
+            assert!(domain_mask[UattDualDomain::ModAm as usize]);
+            assert!(domain_mask[UattDualDomain::FmSpin as usize]);
+
+            let w_bisp = UattLossWeights {
+                w_bispectrum: 1.0,
+                ..UattLossWeights::zero()
+            };
+            let mut gl = vec![0.0_f64; n];
+            let mut gr = vec![0.0_f64; n];
+            let bd_bisp = ev_masked
+                .eval_and_adjoint(&ml, &mr, &w_bisp, Some(&mut gl), Some(&mut gr))
+                .expect("bisp masked");
+            assert_eq!(bd_bisp.bispectrum, 0.0);
+            assert!(gl.iter().all(|&v| v == 0.0) && gr.iter().all(|&v| v == 0.0));
+
+            let w_mod_fm = UattLossWeights {
+                w_mod_am: 1.0,
+                w_fm_spin: 1.0,
+                ..UattLossWeights::zero()
+            };
+            let bd_masked = ev_masked
+                .eval_and_adjoint(&ml, &mr, &w_mod_fm, Some(&mut gl), Some(&mut gr))
+                .expect("mod+fm masked");
+            assert!(bd_masked.raw.mod_am >= 0.0 && bd_masked.raw.fm_spin > 0.0);
+
+            let eps = 1.0e-6_f64;
+            let mut max_rel = 0.0_f64;
+            for &idx in &[200_usize, 3_100, 9_500] {
+                let (mut mlp, mut mlm) = (ml.clone(), ml.clone());
+                mlp[idx] += eps;
+                mlm[idx] -= eps;
+                let lp = ev_masked
+                    .eval_and_adjoint(&mlp, &mr, &w_mod_fm, None, None)
+                    .expect("p")
+                    .total;
+                let lm = ev_masked
+                    .eval_and_adjoint(&mlm, &mr, &w_mod_fm, None, None)
+                    .expect("m")
+                    .total;
+                let fd = (lp - lm) / (2.0 * eps);
+                let rel = (gl[idx] - fd).abs() / gl[idx].abs().max(fd.abs()).max(1.0e-7);
+                max_rel = max_rel.max(rel);
+            }
+            assert!(
+                max_rel < 1.0e-6,
+                "sr={sr} masked mod_am+IF_1D FD rel_err={max_rel:.3e} >= 1e-6"
+            );
+
+            // Even with mask=None, 16_384 samples at 96k/192k (< 0.3413s) must disable Bispectrum in active_domain_mask.
+            let cfg_short_unmasked = UattLossConfig {
+                sample_rate_hz: sr,
+                warmup: 64,
+                mask_slow_modulation_below_hz: None,
+                ..UattLossConfig::default()
+            };
+            let mut ev_unmasked =
+                UattLossEvaluator::new(&dry, &tl, &tr, cfg_short_unmasked).expect("unmasked");
+            let expect_bisp = sr <= 48_000.0;
+            assert_eq!(
+                ev_unmasked.active_domain_mask()[UattDualDomain::Bispectrum as usize],
+                expect_bisp,
+                "duration-based Bispectrum active_domain_mask failed at sr={sr}"
+            );
+            let bd_bisp_unmasked = ev_unmasked
+                .eval_and_adjoint(&ml, &mr, &w_bisp, Some(&mut gl), Some(&mut gr))
+                .expect("bisp unmasked");
+            if !expect_bisp {
+                assert_eq!(bd_bisp_unmasked.raw.bispectrum, 0.0);
+                assert_eq!(bd_bisp_unmasked.bispectrum, 0.0);
+                assert!(
+                    gl.iter().all(|&v| v == 0.0) && gr.iter().all(|&v| v == 0.0),
+                    "expected zero bispectrum gradient for short duration at sr={sr}"
+                );
+                let bd_fm_short = ev_unmasked
+                    .eval_and_adjoint(&ml, &mr, &w_mod_fm, Some(&mut gl), Some(&mut gr))
+                    .expect("short mod+fm unmasked");
+                assert!(bd_fm_short.raw.fm_spin > 0.0);
+            } else {
+                assert!(bd_bisp_unmasked.raw.bispectrum > 0.0);
+            }
+        }
+    }
 }

@@ -5,6 +5,7 @@ use core::ops::RangeInclusive;
 
 mod acceptance;
 mod explore;
+pub(in crate::solver::pass2_opt) mod schedule;
 
 pub(in crate::solver::pass2_opt) use acceptance::{
     UattCapsuleMetrics, eval_full_capsule_metrics, eval_tier_prefix_metrics,
@@ -14,6 +15,11 @@ pub(super) use explore::{
     explore_candidate_short, sync_tier_override_from_top_level,
     sync_tier_overrides_readouts_from_model,
 };
+pub(super) use schedule::build_dry_stratified_windows;
+pub(super) use schedule::run_phase2d_guarded_qat;
+pub(in crate::solver::pass2_opt) use schedule::{
+    STREAMING_CHUNK_FRAMES, compute_two_scale_schedule,
+};
 
 use dnam_vm::Tier;
 
@@ -22,24 +28,24 @@ use crate::perceptual::loss::{SharedUattLossEvaluator, UattLossConfig, UattLossW
 use crate::perceptual::uatt::RepeatabilityBaseline;
 use crate::runner::TrainRunner;
 
-use super::super::super::model::{
-    NUM_FIR_TAPS_ULTRA, SonaModelF64, StereoTrainingPairs, snap_non_readout_fp16,
-};
+use super::super::super::model::{NUM_FIR_TAPS_ULTRA, SonaModelF64, StereoTrainingPairs};
 use super::super::super::progress::{
     AtomicDnprProgress, ProgressMetrics, TrainingPhase, TrainingStatus,
 };
 use super::super::Pass2OptConfig;
+use super::super::eval::macro_stream::{
+    eval_macro_capsule_backward_streaming, eval_macro_capsule_forward_streaming,
+};
 use super::super::eval::{
     Pass2AdjInput, assemble_pass2_gradients, eval_model_pass2_audio_with_checkpoints,
 };
 use super::super::prescreen::pick_representative_window_start;
-use super::super::qat_polish::run_pass2_ste_qat_polish;
-use super::super::theta::{TIER_FIR_TAPS, TIER_KAUTZ, TIER_QUADS, ThetaLayout, has_active_op_t};
+use super::super::theta::{TIER_FIR_TAPS, TIER_KAUTZ, TIER_QUADS, ThetaLayout};
 use super::super::varpro_sync::{
     VarProSyncCtx, materialize_tier_view, refresh_tier_readouts_varpro_with_options,
 };
 
-pub(super) struct HybridCtx<'a> {
+pub(in crate::solver::pass2_opt) struct HybridCtx<'a> {
     pub runner: &'a TrainRunner,
     pub pairs: StereoTrainingPairs<'a>,
     pub noise_pair: Option<(&'a [f64], &'a [f64])>,
@@ -94,8 +100,17 @@ impl WindowEval {
 }
 
 fn build_window_at(ctx: &HybridCtx<'_>, start: usize, wl: usize) -> Result<WindowEval, TrainError> {
+    build_window_at_with_cutoff(ctx, start, wl, None)
+}
+
+pub(super) fn build_window_at_with_cutoff(
+    ctx: &HybridCtx<'_>,
+    start: usize,
+    wl: usize,
+    mask_slow_modulation_below_hz: Option<f64>,
+) -> Result<WindowEval, TrainError> {
     let n = ctx.pairs.aligned_len();
-    if wl >= n {
+    if wl >= n && mask_slow_modulation_below_hz.is_none() {
         return Ok(WindowEval {
             start: 0,
             end: n,
@@ -103,8 +118,10 @@ fn build_window_at(ctx: &HybridCtx<'_>, start: usize, wl: usize) -> Result<Windo
             loss_eval: None,
         });
     }
-    let end = start + wl;
-    let w_warmup = ctx.warmup.min(wl / 4);
+    let start = if wl >= n { 0 } else { start };
+    let end = (start + wl).min(n);
+    let actual_wl = end - start;
+    let w_warmup = ctx.warmup.min(actual_wl / 4);
     let noise_win = ctx
         .noise_pair
         .map(|(l, r)| (&l[start..end], &r[start..end]));
@@ -123,6 +140,7 @@ fn build_window_at(ctx: &HybridCtx<'_>, start: usize, wl: usize) -> Result<Windo
             warmup: w_warmup,
             single_input: ctx.config.single_input,
             is_stereo: ctx.config.is_stereo,
+            mask_slow_modulation_below_hz,
             ..UattLossConfig::default()
         },
     )?;
@@ -146,11 +164,8 @@ pub(super) fn build_windows(
     }
     let count = max_windows.max(1);
     if count == 1 {
-        let start = pick_representative_window_start(
-            &ctx.pairs.target_l[..n],
-            &ctx.pairs.target_r[..n],
-            wl,
-        );
+        let start =
+            pick_representative_window_start(&ctx.pairs.in_l[..n], &ctx.pairs.in_r[..n], wl);
         return Ok(vec![build_window_at(ctx, start, wl)?]);
     }
     let q_base = n / count;
@@ -165,8 +180,8 @@ pub(super) fn build_windows(
         let q_len = qe - qs;
         let start = if q_len > wl {
             qs + pick_representative_window_start(
-                &ctx.pairs.target_l[qs..qe],
-                &ctx.pairs.target_r[qs..qe],
+                &ctx.pairs.in_l[qs..qe],
+                &ctx.pairs.in_r[qs..qe],
                 wl,
             )
         } else {
@@ -232,8 +247,7 @@ pub(super) fn build_representative_window(
 ) -> Result<WindowEval, TrainError> {
     let n = ctx.pairs.aligned_len();
     let wl = win_len.clamp(64.min(n), n);
-    let start =
-        pick_representative_window_start(&ctx.pairs.target_l[..n], &ctx.pairs.target_r[..n], wl);
+    let start = pick_representative_window_start(&ctx.pairs.in_l[..n], &ctx.pairs.in_r[..n], wl);
     build_window_at(ctx, start, wl)
 }
 
@@ -318,95 +332,6 @@ pub(super) fn refresh_lower_tiers_varpro_full(
     )
 }
 
-pub(super) fn run_phase2d_guarded_qat(
-    ctx: &HybridCtx<'_>,
-    work_model: &mut SonaModelF64,
-    pre_qat_loss: f64,
-    pre_qat_phase_lock_db: f64,
-    linear_only: bool,
-) -> Result<(usize, f64, f64, f64), TrainError> {
-    let max_tier = ctx.max_tier;
-    sync_top_level_from_tier_override(work_model, max_tier);
-    if ctx.config.qat_polish_steps == 0 {
-        snap_non_readout_fp16(work_model);
-        return Ok((0_usize, pre_qat_loss, pre_qat_loss, pre_qat_phase_lock_db));
-    }
-
-    let n = ctx.pairs.aligned_len();
-    let use_joint = ctx.config.use_progressive_matryoshka && max_tier > 0;
-    let weights_final = UattLossWeights::homotopy_at(1.0);
-    let mut pre_qat_snapped = work_model.clone();
-    snap_non_readout_fp16(&mut pre_qat_snapped);
-    let pre_qat_full =
-        eval_full_capsule_metrics(ctx, &pre_qat_snapped, use_joint, [weights_final; 4])?;
-
-    let q_final = TIER_QUADS[max_tier];
-    let include_extras = has_active_op_t(work_model, q_final) || work_model.active_kautz_pairs > 0;
-    let qat_layout = if linear_only {
-        ThetaLayout::for_tier_from_model_linear_modal(
-            work_model,
-            max_tier,
-            true,
-            true,
-            ctx.max_tau,
-            ctx.kautz_r_max,
-        )
-    } else {
-        ThetaLayout::for_tier_from_model_qat(
-            work_model,
-            max_tier,
-            include_extras,
-            ctx.max_tau,
-            ctx.kautz_r_max,
-        )
-    };
-    let qat_win = build_representative_window(ctx, n.min(4_096))?;
-    let qat = run_pass2_ste_qat_polish(
-        ctx.runner,
-        work_model,
-        &qat_win.pairs(ctx.pairs),
-        qat_win.loss(ctx.full_loss),
-        weights_final,
-        &qat_layout,
-        ctx.config,
-    )?;
-    sync_tier_override_from_top_level(work_model, max_tier);
-    if use_joint {
-        refresh_lower_tiers_varpro_full(ctx, weights_final, work_model)?;
-    }
-
-    if qat_win.len() == n && !use_joint {
-        return Ok((
-            qat.steps_run,
-            qat.baseline_loss,
-            qat.best_loss,
-            qat.best_phase_lock_db,
-        ));
-    }
-
-    let post_qat_full = eval_full_capsule_metrics(ctx, work_model, use_joint, [weights_final; 4])?;
-    let top_tier_worse = post_qat_full.top_tier_uatt_score_db > pre_qat_full.top_tier_uatt_score_db
-        && post_qat_full.top_tier_phase_lock_db > pre_qat_full.top_tier_phase_lock_db;
-    let regressed = top_tier_worse
-        || !is_pass2_metrics_acceptable(pre_qat_full, post_qat_full, use_joint, false);
-    if regressed {
-        *work_model = pre_qat_snapped;
-        Ok((
-            qat.steps_run,
-            pre_qat_full.top_tier_loss,
-            pre_qat_full.top_tier_loss,
-            pre_qat_full.top_tier_phase_lock_db,
-        ))
-    } else {
-        Ok((
-            qat.steps_run,
-            pre_qat_full.top_tier_loss.max(post_qat_full.top_tier_loss),
-            post_qat_full.top_tier_loss,
-            post_qat_full.top_tier_phase_lock_db,
-        ))
-    }
-}
-
 pub(super) fn sync_top_level_from_tier_override(model: &mut SonaModelF64, tier_idx: usize) {
     let ti = tier_idx.min(3);
     let Some(ref ovr) = model.tier_overrides[ti] else {
@@ -453,14 +378,35 @@ pub(super) fn eval_single_tier_with_grad(
     let ti = tier_idx.min(3);
     let q_t = TIER_QUADS[ti];
     let view = materialize_tier_view(model, ti);
-    let buf = eval_model_pass2_audio_with_checkpoints(
-        ctx.runner,
-        &view,
-        &pairs.in_l[..n],
-        &pairs.in_r[..n],
-        q_t,
-        need_grad,
-    )?;
+    let use_streaming = n > STREAMING_CHUNK_FRAMES;
+    let stream_fwd = if use_streaming {
+        Some(eval_macro_capsule_forward_streaming(
+            ctx.runner,
+            &view,
+            &pairs.in_l[..n],
+            &pairs.in_r[..n],
+            q_t,
+        )?)
+    } else {
+        None
+    };
+    let mono_buf = if use_streaming {
+        None
+    } else {
+        Some(eval_model_pass2_audio_with_checkpoints(
+            ctx.runner,
+            &view,
+            &pairs.in_l[..n],
+            &pairs.in_r[..n],
+            q_t,
+            need_grad,
+        )?)
+    };
+    let (pred_l, pred_r): (&[f64], &[f64]) = match (&stream_fwd, &mono_buf) {
+        (Some(sf), _) => (&sf.pred_l, &sf.pred_r),
+        (_, Some(mb)) => (&mb.pred_l, &mb.pred_r),
+        _ => unreachable!(),
+    };
     let mut gl = if need_grad {
         vec![0.0_f64; n]
     } else {
@@ -472,31 +418,40 @@ pub(super) fn eval_single_tier_with_grad(
         Vec::new()
     };
     let bd = if need_grad {
-        loss_eval.eval_and_adjoint(
-            &buf.pred_l,
-            &buf.pred_r,
-            &weights,
-            Some(&mut gl),
-            Some(&mut gr),
-        )?
+        loss_eval.eval_and_adjoint(pred_l, pred_r, &weights, Some(&mut gl), Some(&mut gr))?
     } else {
-        loss_eval.eval_and_adjoint(&buf.pred_l, &buf.pred_r, &weights, None, None)?
+        loss_eval.eval_and_adjoint(pred_l, pred_r, &weights, None, None)?
     };
     let mut gx = Vec::new();
     if let Some(layout) = grad_layout {
-        let grads = assemble_pass2_gradients(
-            ctx.runner,
-            &Pass2AdjInput {
-                model: &view,
-                in_l: &pairs.in_l[..n],
-                in_r: &pairs.in_r[..n],
-                buf: &buf,
-                gl: &gl,
-                gr: &gr,
-                q_opt: layout.q_opt,
-                k_opt: layout.k_opt,
-            },
-        )?;
+        let grads = if let Some(ref sf) = stream_fwd {
+            eval_macro_capsule_backward_streaming(
+                ctx.runner,
+                &view,
+                &pairs.in_l[..n],
+                &pairs.in_r[..n],
+                sf,
+                &gl,
+                &gr,
+                layout.q_opt,
+                layout.k_opt,
+            )?
+        } else {
+            let buf = mono_buf.as_ref().expect("mono buf");
+            assemble_pass2_gradients(
+                ctx.runner,
+                &Pass2AdjInput {
+                    model: &view,
+                    in_l: &pairs.in_l[..n],
+                    in_r: &pairs.in_r[..n],
+                    buf,
+                    gl: &gl,
+                    gr: &gr,
+                    q_opt: layout.q_opt,
+                    k_opt: layout.k_opt,
+                },
+            )?
+        };
         gx.resize(layout.dim(), 0.0);
         layout.write_grad(&view, &grads, &mut gx);
     }

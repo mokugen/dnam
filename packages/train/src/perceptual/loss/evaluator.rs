@@ -1,26 +1,23 @@
 //! Core [`UattLossEvaluator`] implementation and exact reverse-mode VJP across all `14` UATT
 //! and auxiliary terms (`ADR-0029`, `ref[qual.uatt.eight-domains]`).
 
+pub mod two_step;
+
+pub use two_step::UattForwardSnapshot;
+
 use crate::error::TrainError;
 use crate::losses::noise_floor::smooth_excess_sq;
 use crate::perceptual::env_ot::TfSinkhornPlan;
 use crate::perceptual::erblet::{
     ErbletStereoGrads, ErbletStereoOutputs, ErbletWorkspace, MinPhaseErbletBank,
 };
-use crate::perceptual::rba::{RBA_CELLS, RbaWorkspace};
+use crate::perceptual::rba::RbaWorkspace;
 use crate::perceptual::registers::{RegisterBank, RegisterWorkspace};
 use crate::perceptual::uatt::repeatability::{DryGuide, RepeatabilityBaseline};
 
 use super::cache::UattLossCache;
-use super::config::{UattDomainRawLoss, UattLossBreakdown, UattLossConfig, UattLossWeights};
+use super::config::{UattLossBreakdown, UattLossConfig, UattLossWeights};
 use super::dual_weights::N_DUAL_DOMAINS;
-use super::terms_spectral::{
-    eval_dyn_env_and_crest_vjp, eval_harm_fine_vjp, eval_ltas_and_rba_vjp,
-    eval_phase_lock_and_oob_vjp, eval_skew_5view_vjp,
-};
-use super::terms_temporal::{
-    eval_env_ot_and_sinkhorn_vjp, eval_fm_spin_vjp, eval_mod_am_and_bisp_vjp, eval_stereo_vjp,
-};
 
 /// Differentiable `8-Domain UATT` perceptual evaluator bound to a target clip with exact reverse-mode
 /// VJP back to time-domain `(model_l, model_r)`.
@@ -89,7 +86,7 @@ impl UattLossEvaluator {
         let bank = MinPhaseErbletBank::new(sig_len, cfg.sample_rate_hz)?;
         let reg_bank = RegisterBank::new(sig_len, bank.n_fft, cfg.sample_rate_hz)?;
         let guide = DryGuide::new(dry, cfg.sample_rate_hz);
-        let cache = UattLossCache::build(
+        let cache = UattLossCache::build_with_slow_mod_cutoff(
             &bank,
             &reg_bank,
             &guide,
@@ -97,6 +94,7 @@ impl UattLossEvaluator {
             cfg.external_noise_sq,
             cfg.is_stereo,
             repeatability,
+            cfg.mask_slow_modulation_below_hz,
         )?;
         let erblet_ws = ErbletWorkspace::new(&bank);
         let reg_ws = RegisterWorkspace::new(&reg_bank);
@@ -150,7 +148,7 @@ impl UattLossEvaluator {
         self.cache.active_domain_mask()
     }
 
-    fn eval_mse_only_term(
+    pub(super) fn eval_mse_only_term(
         &self,
         ml: &[f64],
         mr: &[f64],
@@ -161,6 +159,24 @@ impl UattLossEvaluator {
         if w_mse == 0.0 {
             return (0.0, 0.0);
         }
+        let need_grad = grad_l_out.is_some() || grad_r_out.is_some();
+        let (raw_mse, mse, g_c) = self.eval_mse_core(ml, mr, w_mse);
+        if need_grad {
+            if let Some(gl) = grad_l_out {
+                for i in 0..self.sig_len {
+                    gl[self.warmup + i] = g_c * (ml[i] - self.target_l[i]);
+                }
+            }
+            if let Some(gr) = grad_r_out {
+                for i in 0..self.sig_len {
+                    gr[self.warmup + i] = g_c * (mr[i] - self.target_r[i]);
+                }
+            }
+        }
+        (raw_mse, mse)
+    }
+
+    pub(super) fn eval_mse_core(&self, ml: &[f64], mr: &[f64], w_mse: f64) -> (f64, f64, f64) {
         let denom = self.cache.active_rms_sq * (self.sig_len as f64);
         let mut sum_sq = 0.0_f64;
         for i in 0..self.sig_len {
@@ -174,17 +190,24 @@ impl UattLossEvaluator {
             self.cache.eff_external_noise_sq / self.cache.active_rms_sq,
         );
         let g_c = w_mse * dex / denom;
-        if let Some(gl) = grad_l_out {
+        (raw_mse, w_mse * ex, g_c)
+    }
+
+    pub(super) fn eval_mse_weighted_scalar(
+        &mut self,
+        ml: &[f64],
+        mr: &[f64],
+        w_mse: f64,
+        need_grad: bool,
+    ) -> (f64, f64) {
+        let (raw_mse, mse, g_c) = self.eval_mse_core(ml, mr, w_mse);
+        if need_grad {
             for i in 0..self.sig_len {
-                gl[self.warmup + i] = g_c * (ml[i] - self.target_l[i]);
+                self.tmp_grad_l[i] += g_c * (ml[i] - self.target_l[i]);
+                self.tmp_grad_r[i] += g_c * (mr[i] - self.target_r[i]);
             }
         }
-        if let Some(gr) = grad_r_out {
-            for i in 0..self.sig_len {
-                gr[self.warmup + i] = g_c * (mr[i] - self.target_r[i]);
-            }
-        }
-        (raw_mse, w_mse * ex)
+        (raw_mse, mse)
     }
 
     /// Evaluates active UATT losses and optionally computes exact reverse-mode time gradients
@@ -204,7 +227,6 @@ impl UattLossEvaluator {
                 actual: model_l.len().min(model_r.len()),
             });
         }
-        let need_grad = grad_l_out.is_some() || grad_r_out.is_some();
         if let Some(gl) = grad_l_out.as_deref_mut() {
             if gl.len() != self.total_len {
                 return Err(TrainError::InvalidDimensions {
@@ -226,279 +248,30 @@ impl UattLossEvaluator {
             gr.fill(0.0);
         }
 
+        let need_bands = !weights.is_mse_only() && weights.needs_bands();
         let ml = &model_l[self.warmup..self.total_len];
         let mr = &model_r[self.warmup..self.total_len];
-
-        if weights.is_mse_only() {
-            let (raw_mse, mse) =
-                self.eval_mse_only_term(ml, mr, weights.w_mse, grad_l_out, grad_r_out);
-            return Ok(UattLossBreakdown {
-                phase_lock: 0.0,
-                ltas_erb: 0.0,
-                harm_fine: 0.0,
-                skew_5view: 0.0,
-                dyn_env: 0.0,
-                mod_am: 0.0,
-                bispectrum: 0.0,
-                fm_spin: 0.0,
-                stereo: 0.0,
-                env_ot: 0.0,
-                oob: 0.0,
-                rba: 0.0,
-                tf_sinkhorn: 0.0,
-                mse,
-                total: mse,
-                raw: UattDomainRawLoss {
-                    mse: raw_mse,
-                    ..UattDomainRawLoss::default()
-                },
-                rba_weights: [0.0; RBA_CELLS],
-            });
-        }
-
-        let need_bands = weights.needs_bands();
-        if need_bands {
-            self.bank
-                .forward_stereo(ml, mr, &mut self.erblet_ws, &mut self.out)?;
-        } else {
-            self.bank
-                .forward_global_stereo(ml, mr, &mut self.erblet_ws, &mut self.out)?;
-        }
-
-        if need_grad {
-            self.grads.spec_l_re.fill(0.0);
-            self.grads.spec_l_im.fill(0.0);
-            self.grads.spec_r_re.fill(0.0);
-            self.grads.spec_r_im.fill(0.0);
+        if !weights.is_mse_only() {
             if need_bands {
-                for b in 0..self.grads.bands_l_re.len() {
-                    self.grads.bands_l_re[b].fill(0.0);
-                    self.grads.bands_l_im[b].fill(0.0);
-                    self.grads.bands_r_re[b].fill(0.0);
-                    self.grads.bands_r_im[b].fill(0.0);
-                }
-            }
-            self.tmp_grad_l.fill(0.0);
-            self.tmp_grad_r.fill(0.0);
-        }
-
-        let (raw_phase, phase_lock, raw_oob, oob) = eval_phase_lock_and_oob_vjp(
-            &self.cache,
-            &self.out,
-            weights.w_phase_lock,
-            weights.w_oob,
-            if need_grad {
-                Some(&mut self.grads)
+                self.bank
+                    .forward_stereo(ml, mr, &mut self.erblet_ws, &mut self.out)?;
             } else {
-                None
-            },
-        );
-
-        let ((raw_ltas, ltas_erb), (raw_rba, rba), rba_weights) = eval_ltas_and_rba_vjp(
-            &self.bank,
-            &self.cache,
-            &self.out,
-            self.cfg.rba,
-            (weights.w_ltas_erb, weights.w_rba),
-            &mut self.rba_ws,
-            if need_grad {
-                Some(&mut self.grads)
-            } else {
-                None
-            },
-        )?;
-
-        let (raw_harm, harm_fine) = eval_harm_fine_vjp(
-            &self.cache,
-            &self.out,
-            weights.w_harm_fine,
-            if need_grad {
-                Some(&mut self.grads)
-            } else {
-                None
-            },
-        );
-
-        let (raw_skew, skew_5view) = eval_skew_5view_vjp(
-            (&self.bank, &self.reg_bank),
-            &self.cache,
-            (ml, mr),
-            &self.out,
-            weights.w_skew_5view,
-            (&mut self.reg_ws, &mut self.erblet_ws.fft_ws),
-            if need_grad {
-                Some((&mut self.grads, &mut self.tmp_grad_l, &mut self.tmp_grad_r))
-            } else {
-                None
-            },
-        )?;
-
-        let (raw_dyn, dyn_env) = eval_dyn_env_and_crest_vjp(
-            &self.bank,
-            &self.cache,
-            (ml, mr),
-            &self.out,
-            weights.w_dyn_env,
-            if need_grad {
-                Some((&mut self.grads, &mut self.tmp_grad_l, &mut self.tmp_grad_r))
-            } else {
-                None
-            },
-        );
-
-        let ((raw_mod, mod_am), (raw_bisp, bispectrum)) = eval_mod_am_and_bisp_vjp(
-            &self.bank,
-            &self.cache,
-            &self.out,
-            weights.w_mod_am,
-            weights.w_bispectrum,
-            if need_grad {
-                Some(&mut self.grads)
-            } else {
-                None
-            },
-        )?;
-
-        let (raw_fm, fm_spin) = eval_fm_spin_vjp(
-            &self.bank,
-            &self.cache,
-            &self.out,
-            weights.w_fm_spin,
-            if need_grad {
-                Some(&mut self.grads)
-            } else {
-                None
-            },
-        );
-
-        let (raw_stereo, stereo) = eval_stereo_vjp(
-            &self.bank,
-            &self.cache,
-            &self.out,
-            weights.w_stereo,
-            if need_grad {
-                Some(&mut self.grads)
-            } else {
-                None
-            },
-        );
-
-        let ((raw_env_ot, env_ot), (raw_tf, tf_sinkhorn)) = eval_env_ot_and_sinkhorn_vjp(
-            &self.bank,
-            &mut self.cache,
-            &self.out,
-            Some(&self.tf_plan),
-            (weights.w_env_ot, weights.w_tf_sinkhorn),
-            if need_grad {
-                Some(&mut self.grads)
-            } else {
-                None
-            },
-        )?;
-
-        let (mut raw_mse, mut mse) = (0.0_f64, 0.0_f64);
-        if weights.w_mse != 0.0 {
-            let denom = self.cache.active_rms_sq * (self.sig_len as f64);
-            let mut sum_sq = 0.0_f64;
-            for i in 0..self.sig_len {
-                let dl = ml[i] - self.target_l[i];
-                let dr = mr[i] - self.target_r[i];
-                sum_sq += 0.5 * (dl * dl + dr * dr);
-            }
-            raw_mse = sum_sq / denom;
-            let (ex, dex) = smooth_excess_sq(
-                raw_mse,
-                self.cache.eff_external_noise_sq / self.cache.active_rms_sq,
-            );
-            mse = weights.w_mse * ex;
-            if need_grad {
-                let g_c = weights.w_mse * dex / denom;
-                for i in 0..self.sig_len {
-                    self.tmp_grad_l[i] += g_c * (ml[i] - self.target_l[i]);
-                    self.tmp_grad_r[i] += g_c * (mr[i] - self.target_r[i]);
-                }
+                self.bank
+                    .forward_global_stereo(ml, mr, &mut self.erblet_ws, &mut self.out)?;
             }
         }
-
-        if need_grad {
-            let mut back_l = vec![0.0_f64; self.sig_len];
-            let mut back_r = vec![0.0_f64; self.sig_len];
-            if need_bands {
-                self.bank.backward_stereo(
-                    &self.grads,
-                    &mut self.erblet_ws,
-                    &mut back_l,
-                    &mut back_r,
-                )?;
-            } else {
-                self.bank.backward_global_stereo(
-                    &self.grads,
-                    &mut self.erblet_ws,
-                    &mut back_l,
-                    &mut back_r,
-                )?;
-            }
-            if let Some(gl) = grad_l_out {
-                for i in 0..self.sig_len {
-                    gl[self.warmup + i] = back_l[i] + self.tmp_grad_l[i];
-                }
-            }
-            if let Some(gr) = grad_r_out {
-                for i in 0..self.sig_len {
-                    gr[self.warmup + i] = back_r[i] + self.tmp_grad_r[i];
-                }
-            }
-        }
-
-        let total = phase_lock
-            + ltas_erb
-            + harm_fine
-            + skew_5view
-            + dyn_env
-            + mod_am
-            + bispectrum
-            + fm_spin
-            + stereo
-            + env_ot
-            + oob
-            + rba
-            + tf_sinkhorn
-            + mse;
-
-        Ok(UattLossBreakdown {
-            phase_lock,
-            ltas_erb,
-            harm_fine,
-            skew_5view,
-            dyn_env,
-            mod_am,
-            bispectrum,
-            fm_spin,
-            stereo,
-            env_ot,
-            oob,
-            rba,
-            tf_sinkhorn,
-            mse,
-            total,
-            raw: UattDomainRawLoss {
-                phase_lock: raw_phase,
-                ltas_erb: raw_ltas,
-                harm_fine: raw_harm,
-                skew_5view: raw_skew,
-                dyn_env: raw_dyn,
-                mod_am: raw_mod,
-                bispectrum: raw_bisp,
-                fm_spin: raw_fm,
-                stereo: raw_stereo,
-                env_ot: raw_env_ot,
-                oob: raw_oob,
-                rba: raw_rba,
-                tf_sinkhorn: raw_tf,
-                mse: raw_mse,
-            },
-            rba_weights,
-        })
+        let mut out_snapshot = ErbletStereoOutputs::new(&self.bank);
+        core::mem::swap(&mut self.out, &mut out_snapshot);
+        let res = self.eval_terms_against_erblet_out(
+            &out_snapshot,
+            ml,
+            mr,
+            weights,
+            grad_l_out,
+            grad_r_out,
+        );
+        core::mem::swap(&mut self.out, &mut out_snapshot);
+        res
     }
 
     /// Evaluates single-channel (`model_l == model_r == model`) loss and accumulates exact total
@@ -767,19 +540,23 @@ mod tests {
         noisy_rep.ild_stat_rep = 0.10;
         noisy_rep.env_repeat_db = 0.10;
 
-        let mut eval_rep =
-            UattLossEvaluator::new_with_repeatability(&dry, &tl, &tr, Some(&noisy_rep), cfg)
-                .expect("r3 eval");
+        let mut eval_rep = UattLossEvaluator::new_with_repeatability(
+            &dry,
+            &tl,
+            &tr,
+            Some(&noisy_rep),
+            cfg.clone(),
+        )
+        .expect("r3 eval");
         let idx = [120, 480, 1_100, 1_750];
         type WeightSetter = fn(&mut UattLossWeights);
-        let cases: [(&str, WeightSetter); 12] = [
+        let cases: [(&str, WeightSetter); 11] = [
             ("r3_phase_lock", |w| w.w_phase_lock = 1.0),
             ("r3_ltas_erb", |w| w.w_ltas_erb = 1.0),
             ("r3_harm_fine", |w| w.w_harm_fine = 1.0),
             ("r3_skew_5view", |w| w.w_skew_5view = 1.0),
             ("r3_dyn_env", |w| w.w_dyn_env = 1.0),
             ("r3_mod_am", |w| w.w_mod_am = 1.0),
-            ("r3_bispectrum", |w| w.w_bispectrum = 1.0),
             ("r3_fm_spin", |w| w.w_fm_spin = 1.0),
             ("r3_stereo", |w| w.w_stereo = 1.0),
             ("r3_env_ot", |w| w.w_env_ot = 1.0),
@@ -791,5 +568,38 @@ mod tests {
             set_w(&mut w);
             verify_weights_fd(&mut eval_rep, &ml, &mr, &w, &idx, name);
         }
+
+        // At n = 2_048 (0.0413 s < 0.3413 s), Bispectrum is duration-gated off.
+        let w_bisp = UattLossWeights {
+            w_bispectrum: 1.0,
+            ..UattLossWeights::zero()
+        };
+        let bd_bisp_short = eval_rep
+            .eval_and_adjoint(&ml, &mr, &w_bisp, Some(&mut gl_zero), Some(&mut gr_zero))
+            .expect("short r3 bisp");
+        assert_eq!(bd_bisp_short.raw.bispectrum, 0.0);
+        assert!(gl_zero.iter().all(|&g| g == 0.0) && gr_zero.iter().all(|&g| g == 0.0));
+
+        // At sig_len = 16_384 @ 48_000 Hz (0.34133 s >= MACRO_SLOW_MOD_MIN_DURATION_SEC), r3_bispectrum is active.
+        let n_long = 16_448_usize;
+        let (dry_long, tl_long, tr_long) = make_asym_stereo_clip(n_long, sr, 0.8, 0.18);
+        let ml_long: Vec<f64> = tl_long.iter().map(|&v| 0.72 * v + 0.09 * v * v).collect();
+        let mr_long: Vec<f64> = tr_long.iter().map(|&v| 1.18 * v - 0.06 * v * v).collect();
+        let mut eval_rep_long = UattLossEvaluator::new_with_repeatability(
+            &dry_long,
+            &tl_long,
+            &tr_long,
+            Some(&noisy_rep),
+            cfg,
+        )
+        .expect("long r3 eval");
+        verify_weights_fd(
+            &mut eval_rep_long,
+            &ml_long,
+            &mr_long,
+            &w_bisp,
+            &[120, 4_200, 9_800, 15_100],
+            "r3_bispectrum",
+        );
     }
 }

@@ -11,6 +11,7 @@ use crate::runner::{ActiveComputeBackend, TrainRunner};
 use super::super::model::cascade::downsample_lane_2x_f64;
 use super::super::model::{SonaModelF64, StereoTrainingPairs};
 use super::super::pass2_opt::op_t_quad::has_wet_op_t_output;
+use super::cond_metric::gram_cholesky_cond_est_uplo_u;
 use super::erb_whitening::ErbWhiteningFilter;
 use super::features::fir_basis::ensure_weights_fir_vm_dc_safe;
 use super::features::{
@@ -29,9 +30,9 @@ use super::{Pass3VarProOptions, Pass3VarProReport};
 mod unwhitened_and_incoherent;
 
 use unwhitened_and_incoherent::{
-    assemble_with_cpu_fallback, compute_stat_gram_digest, raw_target_variance,
-    reset_fset_ro_hp_cols, run_incoherent_preserve_pass2, should_prefer_unwhitened_pass3,
-    should_try_unwhitened_fallback,
+    assemble_with_cpu_fallback, compute_pre_readout_cond_number, compute_stat_gram_digest,
+    post_readout_cond_with_ridge, raw_target_variance, reset_fset_ro_hp_cols,
+    run_incoherent_preserve_pass2, should_prefer_unwhitened_pass3, should_try_unwhitened_fallback,
 };
 
 pub(super) fn eval_hp_post_for_ro(
@@ -217,6 +218,7 @@ struct Pass3FsetSolveCtx<'a> {
     w: usize,
     options: Pass3VarProOptions,
     force_wide192: bool,
+    pre_readout_cond_number: f64,
 }
 
 pub(super) fn run_pass3_varpro_readout_inner(
@@ -244,6 +246,7 @@ pub(super) fn run_pass3_varpro_readout_inner(
         return run_incoherent_preserve_pass2(runner, model, &pairs_n, w, options);
     }
 
+    let entry_ro_pole_48k = model.ro_pole_48k;
     model.ro_pole_48k = 0.0;
     model.pre_conv_hp_gain = [0.0, 0.0];
     let mut fset = build_pass3_feature_sets(runner, model, &pairs_n, w, options)?;
@@ -251,6 +254,8 @@ pub(super) fn run_pass3_varpro_readout_inner(
         runner.active_backend(),
         ActiveComputeBackend::CpuSimd { .. }
     );
+    let pre_readout_cond_number =
+        compute_pre_readout_cond_number(runner, model, &fset, entry_ro_pole_48k, w, force_wide192)?;
 
     let (erb_l, erb_r, mut erb_stereo) = if m >= 256 {
         let el = UattCertTargetCache::new(
@@ -303,6 +308,7 @@ pub(super) fn run_pass3_varpro_readout_inner(
         w,
         options,
         force_wide192,
+        pre_readout_cond_number,
     };
     let (rep, out, wh_applied) = solve_pass3_core_from_fset(&mut ctx, model, &mut fset, true)?;
     let raw_tgt_var = raw_target_variance(&raw_l_post, &raw_r_post);
@@ -783,6 +789,14 @@ fn solve_pass3_core_from_fset(
 
     // STAT uplo='U' digest is computed strictly over unwhitened fset.feats_l_post (REQ-5.3).
     let stat_gram_digest = compute_stat_gram_digest(&fset.feats_l_post, m, total_dim);
+    let post_readout_cond_number = post_readout_cond_with_ridge(
+        &best_gram_l,
+        &best_gram_r,
+        total_dim,
+        rel_l_tiers[3],
+        rel_r_tiers[3],
+        gram_cholesky_cond_est_uplo_u,
+    );
     let outcome = Pass3InnerOutcome { tier_uatt };
     Ok((
         Pass3VarProReport {
@@ -790,6 +804,8 @@ fn solve_pass3_core_from_fset(
             tier_mse,
             prefix_overrides: model.prefix_override_needed,
             stat_gram_digest,
+            pre_readout_cond_number: ctx.pre_readout_cond_number,
+            post_readout_cond_number,
         },
         outcome,
         wh_applied,
@@ -837,6 +853,8 @@ mod tests {
         let rep =
             run_pass3_varpro_readout(&runner, &mut model, &in_l, &in_r, &tgt_l, &tgt_r, w).unwrap();
         assert!(rep.tier_mse.iter().all(|v| v.is_finite()));
+        assert!(rep.pre_readout_cond_number >= 1.0 && rep.pre_readout_cond_number.is_finite());
+        assert!(rep.post_readout_cond_number >= 1.0 && rep.post_readout_cond_number.is_finite());
 
         // Incoherent phase gate (`phase_coherence <= 0.15`) preserves Pass-2 weights and produces a
         // valid unwhitened STAT digest without overwriting readouts.
@@ -863,5 +881,7 @@ mod tests {
         assert_eq!(model_incoh.direct_s2_u_gain, snapshot_dir);
         assert_eq!(model_incoh.ro_pole_48k, 0.5);
         assert_ne!(rep_incoh.stat_gram_digest, [0_u8; 32]);
+        assert_eq!(rep_incoh.pre_readout_cond_number, 1.0);
+        assert_eq!(rep_incoh.post_readout_cond_number, 1.0);
     }
 }

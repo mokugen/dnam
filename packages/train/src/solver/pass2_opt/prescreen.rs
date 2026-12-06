@@ -40,32 +40,39 @@ pub(super) struct PrescreenCandidate {
     pub loss: f64,
 }
 
-/// Selects a deterministic, high-energy representative sub-window start index `[0..n - win_len]`
-/// across 4 evenly spaced offsets so prescreening and Phase-2D QAT never evaluate only a quiet
-/// leading or stopband segment.
+/// Selects a deterministic, dry-input representative sub-window start index `[0..n - win_len]`
+/// balancing dry active energy and Zone `2+3` transient crest density so prescreening and fast
+/// windows remain invariant to wet target compression, limiting, or gain scaling.
 #[must_use]
 pub(super) fn pick_representative_window_start(
-    target_l: &[f64],
-    target_r: &[f64],
+    in_l: &[f64],
+    in_r: &[f64],
     win_len: usize,
 ) -> usize {
-    let n = target_l.len().min(target_r.len());
+    let n = in_l.len().min(in_r.len());
     if win_len == 0 || win_len >= n {
         return 0;
     }
     let slack = n - win_len;
     let mut best_start = 0_usize;
-    let mut best_energy = -1.0_f64;
-    for k in 0..4 {
-        let start = (k * slack) / 3;
+    let mut best_score = -1.0_f64;
+    let num_steps = 8_usize.min(slack + 1).max(2);
+    for k in 0..num_steps {
+        let start = (k * slack) / (num_steps - 1);
         let end = start + win_len;
-        let energy: f64 = target_l[start..end]
-            .iter()
-            .zip(&target_r[start..end])
-            .map(|(&l, &r)| l * l + r * r)
-            .sum();
-        if energy.is_finite() && energy > best_energy {
-            best_energy = energy;
+        let mut energy = 0.0_f64;
+        let mut peak_sq = 0.0_f64;
+        for (&l, &r) in in_l[start..end].iter().zip(&in_r[start..end]) {
+            let p = 0.5 * (l * l + r * r);
+            energy += p;
+            if p > peak_sq {
+                peak_sq = p;
+            }
+        }
+        let mean_sq = energy / (win_len as f64);
+        let score = mean_sq + 0.15 * peak_sq;
+        if score.is_finite() && score > best_score {
+            best_score = score;
             best_start = start;
         }
     }
@@ -204,7 +211,7 @@ pub(super) fn prescreen_top_k_diverse_with_options(
     } else {
         n.min(4_096)
     };
-    let win_start = pick_representative_window_start(&pairs.target_l[..n], &pairs.target_r[..n], m);
+    let win_start = pick_representative_window_start(&pairs.in_l[..n], &pairs.in_r[..n], m);
     let win_end = win_start + m;
     let prefix_warmup = config.warmup_frames.min(m / 4);
     let prefix_pairs = StereoTrainingPairs {

@@ -10,12 +10,12 @@ mod contrastive_film;
 mod phase2a;
 mod phase2b;
 mod phase2c;
-mod windows;
+pub(super) mod windows;
 
 use dnam_vm::Tier;
 
 use crate::error::TrainError;
-use crate::perceptual::loss::{SharedUattLossEvaluator, UattLossConfig};
+use crate::perceptual::loss::{SharedUattLossEvaluator, UattLossConfig, UattLossWeights};
 use crate::perceptual::uatt::RepeatabilityBaseline;
 use crate::runner::TrainRunner;
 
@@ -26,7 +26,7 @@ use super::prescreen::tier_index_for_quads;
 use phase2a::run_phase2a;
 use phase2b::run_phase2b_progressive_adamw;
 use phase2c::run_phase2c_ssbroyden;
-use windows::{HybridCtx, publish_progress, run_phase2d_guarded_qat};
+use windows::{HybridCtx, eval_full_capsule_metrics, publish_progress, run_phase2d_guarded_qat};
 
 /// Raw outcome of the hybrid Phase 2A–2D pipeline prior to timing annotation.
 pub(super) struct HybridRunOutcome {
@@ -39,7 +39,7 @@ pub(super) struct HybridRunOutcome {
     pub winning_seed_index: usize,
 }
 
-/// Input bundle for [`run_hybrid_pass2_optimize`].
+/// Input bundle for [`run_hybrid_pass2_optimize`] and split Phase 2A–2C / 2D runners.
 pub(super) struct HybridPass2Input<'a> {
     pub pairs: StereoTrainingPairs<'a>,
     pub noise_pair: Option<(&'a [f64], &'a [f64])>,
@@ -49,53 +49,54 @@ pub(super) struct HybridPass2Input<'a> {
     pub progress: Option<&'a AtomicDnprProgress>,
 }
 
-/// Executes the complete 4-phase hybrid Pass-2 solver (`Phase 2A..2D`).
-pub(super) fn run_hybrid_pass2_optimize(
-    runner: &TrainRunner,
-    model: &mut SonaModelF64,
-    input: HybridPass2Input<'_>,
-) -> Result<HybridRunOutcome, TrainError> {
-    let HybridPass2Input {
-        pairs,
-        noise_pair,
-        repeatability,
-        contrastive,
-        config,
-        progress,
-    } = input;
-    let n = pairs.aligned_len();
+struct PreparedHybridMeta<'a> {
+    clipped_pairs: StereoTrainingPairs<'a>,
+    clipped_noise: Option<(&'a [f64], &'a [f64])>,
+    full_loss: SharedUattLossEvaluator,
+    warmup: usize,
+    max_tau: f64,
+    kautz_r_max: f64,
+    max_tier: usize,
+    fast_mode: bool,
+}
+
+fn prepare_hybrid_meta<'a>(
+    context: &'static str,
+    input: &HybridPass2Input<'a>,
+) -> Result<PreparedHybridMeta<'a>, TrainError> {
+    let n = input.pairs.aligned_len();
     if n == 0 {
         return Err(TrainError::InvalidDimensions {
-            context: "run_pass2_optimize",
+            context,
             expected: 1,
             actual: 0,
         });
     }
+    let config = input.config;
     let q_target = config.active_quads.clamp(1, 10);
     let max_tier = tier_index_for_quads(q_target);
     let warmup = config.warmup_frames.min(n / 4);
     let max_tau = ((n / 2).min(4_096) as f64).max(8.0);
-    let fast_mode = config.max_epochs <= 6;
+    let fast_mode = config.max_epochs <= 6 || config.fast_threshold_stop;
     let kautz_r_max = super::super::pass1_probe::kautz_fit::estimate_physical_kautz_r_ceil(
-        &pairs.in_l[..n],
-        &pairs.in_r[..n],
-        &pairs.target_l[..n],
-        &pairs.target_r[..n],
+        &input.pairs.in_l[..n],
+        &input.pairs.in_r[..n],
+        &input.pairs.target_l[..n],
+        &input.pairs.target_r[..n],
         warmup,
         config.sample_rate_hz,
     );
-
     let clipped_pairs = StereoTrainingPairs {
-        in_l: &pairs.in_l[..n],
-        in_r: &pairs.in_r[..n],
-        target_l: &pairs.target_l[..n],
-        target_r: &pairs.target_r[..n],
+        in_l: &input.pairs.in_l[..n],
+        in_r: &input.pairs.in_r[..n],
+        target_l: &input.pairs.target_l[..n],
+        target_r: &input.pairs.target_r[..n],
     };
-    let clipped_noise = noise_pair.map(|(nl, nr)| (&nl[..n], &nr[..n]));
+    let clipped_noise = input.noise_pair.map(|(nl, nr)| (&nl[..n], &nr[..n]));
     let full_loss = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
         clipped_pairs,
         clipped_noise,
-        repeatability,
+        input.repeatability,
         UattLossConfig {
             sample_rate_hz: config.sample_rate_hz,
             warmup,
@@ -104,25 +105,24 @@ pub(super) fn run_hybrid_pass2_optimize(
             ..UattLossConfig::default()
         },
     )?;
-
-    let ctx = HybridCtx {
-        runner,
-        pairs: clipped_pairs,
-        noise_pair: clipped_noise,
-        repeatability,
-        full_loss: &full_loss,
-        config,
+    Ok(PreparedHybridMeta {
+        clipped_pairs,
+        clipped_noise,
+        full_loss,
         warmup,
         max_tau,
         kautz_r_max,
         max_tier,
         fast_mode,
-        progress,
-        contrastive,
-    };
+    })
+}
 
-    let (mut work_model, winning_seed_index, linear_only) = run_phase2a(&ctx, model)?;
-    publish_progress(progress, 50, 0, 1, f64::INFINITY, Tier::Lite);
+fn run_hybrid_continuous_with_ctx(
+    ctx: &HybridCtx<'_>,
+    model: &mut SonaModelF64,
+) -> Result<(windows::UattCapsuleMetrics, usize, usize, bool, bool), TrainError> {
+    let (mut work_model, winning_seed_index, linear_only) = run_phase2a(ctx, model)?;
+    publish_progress(ctx.progress, 50, 0, 1, f64::INFINITY, Tier::Lite);
 
     let mut epochs_run = 0_usize;
     let film_ctx = if let Some(spec) = ctx.contrastive {
@@ -148,25 +148,21 @@ pub(super) fn run_hybrid_pass2_optimize(
                 is_stereo: ctx.config.is_stereo,
             },
         )?;
-        if c_ctx.has_representatives() {
-            Some(c_ctx)
-        } else {
-            None
-        }
+        c_ctx.has_representatives().then_some(c_ctx)
     } else {
         None
     };
     let keep_clean_quad0 = winning_seed_index == usize::MAX;
     let phase2b_metrics = if let Some(ref c_ctx) = film_ctx {
         contrastive_film::run_phase2b_contrastive_adamw(
-            &ctx,
+            ctx,
             c_ctx,
             &mut work_model,
             &mut epochs_run,
         )?
     } else {
         run_phase2b_progressive_adamw(
-            &ctx,
+            ctx,
             &mut work_model,
             &mut epochs_run,
             linear_only,
@@ -174,25 +170,152 @@ pub(super) fn run_hybrid_pass2_optimize(
         )?
     };
     let (phase2c_metrics, converged) = run_phase2c_ssbroyden(
-        &ctx,
+        ctx,
         &mut work_model,
         &mut epochs_run,
         phase2b_metrics,
         linear_only,
     )?;
+    *model = work_model;
+    Ok((
+        phase2c_metrics,
+        epochs_run,
+        winning_seed_index,
+        converged,
+        linear_only,
+    ))
+}
+
+/// Executes Phase 2A–2C continuous optimization without Pass-2D `STE-QAT`.
+pub(super) fn run_hybrid_pass2_continuous(
+    runner: &TrainRunner,
+    model: &mut SonaModelF64,
+    input: HybridPass2Input<'_>,
+) -> Result<HybridRunOutcome, TrainError> {
+    let meta = prepare_hybrid_meta("run_pass2_continuous", &input)?;
+    let ctx = HybridCtx {
+        runner,
+        pairs: meta.clipped_pairs,
+        noise_pair: meta.clipped_noise,
+        repeatability: input.repeatability,
+        full_loss: &meta.full_loss,
+        config: input.config,
+        warmup: meta.warmup,
+        max_tau: meta.max_tau,
+        kautz_r_max: meta.kautz_r_max,
+        max_tier: meta.max_tier,
+        fast_mode: meta.fast_mode,
+        progress: input.progress,
+        contrastive: input.contrastive,
+    };
+    let (m, epochs_run, winning_seed_index, converged, _) =
+        run_hybrid_continuous_with_ctx(&ctx, model)?;
+    publish_progress(
+        input.progress,
+        1_000,
+        epochs_run,
+        epochs_run.max(1),
+        m.top_tier_loss,
+        Tier::Ultra,
+    );
+    Ok(HybridRunOutcome {
+        epochs_run,
+        qat_polish_steps_run: 0,
+        qat_baseline_loss: m.top_tier_loss,
+        converged_diminishing_returns: converged,
+        best_phase_lock_db: m.top_tier_phase_lock_db,
+        best_loss: m.top_tier_loss,
+        winning_seed_index,
+    })
+}
+
+/// Executes Pass-2D Joint 4-Tier Macro `STE-QAT` (`run_phase2d_guarded_qat`) independently.
+pub(super) fn run_hybrid_pass2d_joint_ste_qat(
+    runner: &TrainRunner,
+    model: &mut SonaModelF64,
+    input: HybridPass2Input<'_>,
+) -> Result<HybridRunOutcome, TrainError> {
+    let meta = prepare_hybrid_meta("run_pass2d_joint_ste_qat", &input)?;
+    let ctx = HybridCtx {
+        runner,
+        pairs: meta.clipped_pairs,
+        noise_pair: meta.clipped_noise,
+        repeatability: input.repeatability,
+        full_loss: &meta.full_loss,
+        config: input.config,
+        warmup: meta.warmup,
+        max_tau: meta.max_tau,
+        kautz_r_max: meta.kautz_r_max,
+        max_tier: meta.max_tier,
+        fast_mode: meta.fast_mode,
+        progress: input.progress,
+        contrastive: None,
+    };
+    let use_joint = ctx.config.use_progressive_matryoshka && ctx.max_tier > 0;
+    let w_final = [UattLossWeights::homotopy_at(1.0); 4];
+    let pre_m = eval_full_capsule_metrics(&ctx, model, use_joint, w_final)?;
+    let (steps_run, baseline_loss, best_loss, best_phase_lock_db) = run_phase2d_guarded_qat(
+        &ctx,
+        model,
+        pre_m.top_tier_loss,
+        pre_m.top_tier_phase_lock_db,
+        false,
+    )?;
+    publish_progress(
+        input.progress,
+        1_000,
+        steps_run,
+        steps_run.max(1),
+        best_loss,
+        Tier::Ultra,
+    );
+    Ok(HybridRunOutcome {
+        epochs_run: steps_run,
+        qat_polish_steps_run: steps_run,
+        qat_baseline_loss: baseline_loss,
+        converged_diminishing_returns: false,
+        best_phase_lock_db,
+        best_loss,
+        winning_seed_index: 0,
+    })
+}
+
+/// Executes the complete 4-phase hybrid Pass-2 solver (`Phase 2A..2D`).
+pub(super) fn run_hybrid_pass2_optimize(
+    runner: &TrainRunner,
+    model: &mut SonaModelF64,
+    input: HybridPass2Input<'_>,
+) -> Result<HybridRunOutcome, TrainError> {
+    let meta = prepare_hybrid_meta("run_pass2_optimize", &input)?;
+    let ctx = HybridCtx {
+        runner,
+        pairs: meta.clipped_pairs,
+        noise_pair: meta.clipped_noise,
+        repeatability: input.repeatability,
+        full_loss: &meta.full_loss,
+        config: input.config,
+        warmup: meta.warmup,
+        max_tau: meta.max_tau,
+        kautz_r_max: meta.kautz_r_max,
+        max_tier: meta.max_tier,
+        fast_mode: meta.fast_mode,
+        progress: input.progress,
+        contrastive: input.contrastive,
+    };
+    let (phase2c_metrics, epochs_run, winning_seed_index, converged, linear_only) =
+        run_hybrid_continuous_with_ctx(&ctx, model)?;
 
     let (qat_polish_steps_run, qat_baseline_loss, best_loss, best_phase_lock_db) =
         run_phase2d_guarded_qat(
             &ctx,
-            &mut work_model,
+            model,
             phase2c_metrics.top_tier_loss,
             phase2c_metrics.top_tier_phase_lock_db,
             linear_only,
         )?;
 
-    *model = work_model;
     publish_progress(
-        progress,
+        input.progress,
         1_000,
         epochs_run,
         epochs_run.max(1),

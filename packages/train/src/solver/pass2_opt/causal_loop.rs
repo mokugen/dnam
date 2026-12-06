@@ -3,10 +3,15 @@
 //! loop (`ref[train.pipeline.backbone-trajectory-opt]`, `ref[dsp.op-t.ring.declaration]`).
 
 mod adjoint;
+mod chunk_state;
 mod forward;
 mod os2x;
 
 pub(crate) use adjoint::assemble_causal_loop_adjoint;
+pub(crate) use chunk_state::{
+    CausalLoopStreamingForward, assemble_causal_loop_adjoint_streaming,
+    eval_causal_loop_forward_streaming,
+};
 pub(crate) use forward::eval_causal_loop_forward;
 
 use super::super::model::SonaModelF64;

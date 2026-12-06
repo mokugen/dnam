@@ -22,9 +22,10 @@ pub use pass1_probe::{
 pub use pass2_opt::{
     ContrastiveStemPair, ContrastiveStemsSpec, DIMINISHING_RETURNS_DELTA_DB, OpNPreGrads,
     Pass2OptConfig, Pass2OptReport, eval_kautz_modal_and_adjoint, eval_op_n_pre_and_adjoint,
-    eval_op_t_transport_and_adjoint, generate_generic_sobol_seeds, run_pass2_optimize,
+    eval_op_t_transport_and_adjoint, generate_generic_sobol_seeds,
+    run_pass2_continuous_with_repeatability, run_pass2_optimize,
     run_pass2_optimize_with_contrastive, run_pass2_optimize_with_noise,
-    run_pass2_optimize_with_repeatability,
+    run_pass2_optimize_with_repeatability, run_pass2d_joint_ste_qat_with_repeatability,
 };
 pub use pass3_varpro::{
     Pass3VarProOptions, Pass3VarProReport, WeightedReadoutStem, extract_stat_256d_gram,
@@ -34,6 +35,7 @@ pub use pass3_varpro::{
 pub use pass5_emit::{
     MAX_INTER_TIER_LU_DRIFT, Pass5EmitConfig, Pass5EmitResult, compute_itu_bs1770_lufs,
     decode_dnam_bin_to_model, encode_model_to_dnam_bin, run_pass5_emit_and_certify,
+    run_pass5_emit_and_certify_with_repeatability,
 };
 pub use progress::{
     AtomicDnprProgress, DNPR_MAGIC, DnprProgressWire, PROGRESS_MAGIC_DNPR, ProgressMetrics,
@@ -59,7 +61,10 @@ use crate::error::TrainError;
 use crate::perceptual::loss::UattLossWeights;
 use crate::perceptual::{UattCertTargetCache, project_36erb_to_dnpr_q20_i8};
 use crate::runner::TrainRunner;
-use pass5_emit::run_pass5_emit_and_certify_with_digest;
+use pass3_varpro::cond_metric::{
+    NestedUattEvalConfig, compute_model_stat_digest, eval_nested_uatt_accept_obj_db,
+    macro_capsule_len, max_tier_for_quads, should_commit_pass3_warm_start, ultra_weights_changed,
+};
 
 /// Raw stereo audio capture at one physical control operating point used for Pass-4 Wiener
 /// + 32-slot Jacobian extraction (`ref[train.pipeline.control-projection-fit]`).
@@ -214,26 +219,24 @@ pub fn solve_sona_model_with_pass1(
     };
     model.stability_constraint = dataset.stability_constraint.clone();
 
-    // Pass 2: Generic Sobol prescreening + planned core scan + L-BFGS trajectory opt.
+    // Pass 2A–2C: Continuous trajectory optimization.
     let pairs = StereoTrainingPairs {
         in_l: &dataset.input_l[..n],
         in_r: &dataset.input_r[..n],
         target_l: &dataset.target_l[..n],
         target_r: &dataset.target_r[..n],
     };
-    let pass2 = run_pass2_optimize(
-        runner,
-        &mut model,
-        &pairs,
-        Pass2OptConfig {
-            sample_rate_hz: dataset.sample_rate_hz,
-            warmup_frames: warmup,
-            ..config.pass2
-        },
-        progress,
+    let pass2_cfg = Pass2OptConfig {
+        sample_rate_hz: dataset.sample_rate_hz,
+        warmup_frames: warmup,
+        ..config.pass2
+    };
+    let mut pass2 = run_pass2_continuous_with_repeatability(
+        runner, &mut model, &pairs, None, None, None, pass2_cfg, progress,
     )?;
 
-    // Pass 3: Joint 4-tier nested VarPro + Schur prefix + `ro_pole_48k` sweep.
+    // Pass 3: Joint 4-tier nested VarPro readout warm-start gated by composite `UattScore`.
+    let pre_pass3_model = model.clone();
     let pass3 = run_pass3_varpro_readout(
         runner,
         &mut model,
@@ -243,6 +246,54 @@ pub fn solve_sona_model_with_pass1(
         &dataset.target_r[..n],
         warmup,
     )?;
+    let n_macro = macro_capsule_len(dataset.sample_rate_hz, n, pass2_cfg.fast_threshold_stop);
+    if n_macro > warmup + 16 {
+        let macro_pairs = StereoTrainingPairs {
+            in_l: &pairs.in_l[..n_macro],
+            in_r: &pairs.in_r[..n_macro],
+            target_l: &pairs.target_l[..n_macro],
+            target_r: &pairs.target_r[..n_macro],
+        };
+        let eval_cfg = NestedUattEvalConfig {
+            warmup,
+            repeatability: None,
+            single_input: pass2_cfg.single_input,
+            is_stereo: pass2_cfg.is_stereo,
+            max_tier: max_tier_for_quads(pass2_cfg.active_quads.clamp(1, 10)),
+        };
+        let pre_obj =
+            eval_nested_uatt_accept_obj_db(runner, &pre_pass3_model, &macro_pairs, eval_cfg);
+        let cand_obj = eval_nested_uatt_accept_obj_db(runner, &model, &macro_pairs, eval_cfg);
+        if let (Ok(pre_u), Ok(cand_u)) = (pre_obj, cand_obj)
+            && !should_commit_pass3_warm_start(
+                pre_u,
+                cand_u,
+                pass3.pre_readout_cond_number,
+                pass3.post_readout_cond_number,
+            )
+        {
+            model = pre_pass3_model;
+        }
+    }
+
+    // Pass 2D: Joint 4-tier macro STE-QAT with stop-gradient monotone hinge and Arena-Scoped PCGrad.
+    if !pass2_cfg.fast_threshold_stop && pass2_cfg.qat_polish_steps > 0 {
+        let pass2d = run_pass2d_joint_ste_qat_with_repeatability(
+            runner, &mut model, &pairs, None, None, pass2_cfg, progress,
+        )?;
+        pass2.qat_polish_steps_run = pass2d.qat_polish_steps_run;
+        pass2.qat_baseline_loss = pass2d.qat_baseline_loss;
+        pass2.best_loss = pass2d.best_loss;
+        pass2.best_phase_lock_db = pass2d.best_phase_lock_db;
+    }
+
+    // Frozen post-Pass-2D 256 x 256 uplo='U' STAT digest (conditionally re-contracted only if
+    // Pass 5 safety or emergency Ultra fallback mutates weights).
+    let frozen_stat_digest = if n.saturating_sub(warmup) >= 32 {
+        compute_model_stat_digest(runner, &model, &pairs, warmup)?
+    } else {
+        pass3.stat_gram_digest
+    };
 
     // Pass 4: Wiener/32-slot stem extraction + `CP1` Lobatto ANOVA/FM + `"CEXT"` / `"TSYN"` fitting.
     model.control_audit = phase1_audit.clone();
@@ -286,13 +337,21 @@ pub fn solve_sona_model_with_pass1(
         target_l: &dataset.target_l[..n],
         target_r: &dataset.target_r[..n],
     };
-    let pass5 = run_pass5_emit_and_certify_with_digest(
+    let pre_pass5_model = model.clone();
+    let mut pass5 = run_pass5_emit_and_certify_with_repeatability(
         &mut model,
         &pass5_pairs,
         warmup,
         config.pass5,
-        Some(pass3.stat_gram_digest),
+        Some(frozen_stat_digest),
+        None,
     )?;
+    if n.saturating_sub(warmup) >= 32
+        && (pass5.head_gain_scale != 1.0 || ultra_weights_changed(&pre_pass5_model, &model))
+        && let Ok(wire_model) = decode_dnam_bin_to_model(&pass5.dnam_bin)
+    {
+        pass5.stat_gram_digest = compute_model_stat_digest(runner, &wire_model, &pairs, warmup)?;
+    }
 
     if let Some(p) = progress {
         let u = &pass5.tier_reports[3];

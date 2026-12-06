@@ -5,6 +5,7 @@
 
 mod adjoint;
 pub(super) mod core_adj;
+pub(in crate::solver::pass2_opt) mod macro_stream;
 
 use dnam_kernels::CORE_OS_LIVE_LATENCY_1X;
 

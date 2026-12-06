@@ -5,12 +5,15 @@
 use dnam_kernels::{
     CORE_OS_LIVE_LATENCY_1X, CoreQuadV4Block0StateStereo8, CoreQuadV4ParamsStereo4, GpuVec4,
     InterleavedStereo8, KernelVec4, SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL, SONA_V4_FRONT_SVF_SLOTS,
-    SONA_V4_ULTRA_QUAD_TRAVERSAL_ORDER, StereoVec8, step_core_quad_v4_phs_stereo8,
-    step_core_quad_v4_stereo8,
+    SONA_V4_ULTRA_QUAD_TRAVERSAL_ORDER, StereoVec8, TINY_CROSSING_EPS,
+    step_core_quad_v4_phs_stereo8, step_core_quad_v4_stereo8,
 };
 
-use crate::cpu::core_and_adjoint::adjoint_math::flush_zero;
-use crate::cpu::core_and_adjoint::{canon_vec4, write_checkpoint};
+use crate::cpu::core_and_adjoint::adjoint_math::{
+    LaneForwardFrame, QuadLaneParams, flush_zero, needs_b_staging, stage_b_all_for_tile,
+    step_lane_forward_v4,
+};
+use crate::cpu::core_and_adjoint::{canon_vec4, read_checkpoint, write_checkpoint};
 use crate::gpu::abi::{FEATURE_VEC4_STRIDE, TILE_CKPT_VEC4_STRIDE, TILE_FRAMES};
 
 use super::super::super::model::cascade::{front_svf_count_for_quads, sanitize_unit_f64};
@@ -18,7 +21,8 @@ use super::super::super::model::{NUM_FIR_TAPS_ULTRA, SonaModelF64};
 use super::super::adjoints::{KautzChannelStepper, RoPoleResolved};
 use super::super::crossbar::{CrossbarForwardStream, step_opt_crossbar_taps_and_adjoint};
 use super::super::eval::core_adj::{
-    active_opt_quads_for_core_quads, active_tiles_for_quads, collect_incoming_tiles,
+    IncomingTileStep, active_opt_quads_for_core_quads, active_tiles_for_quads,
+    collect_incoming_tiles,
 };
 use super::super::op_n_pre::OpNPreResolved;
 use super::super::op_t_quad::bank::step_op_t_bank_frame_fwd;
@@ -26,7 +30,228 @@ use super::super::op_t_quad::forward::{OpTQuadStepState, OpTResolvedParams, OpTT
 use super::super::op_t_quad::is_op_t_quad_active;
 use super::super::sensory::eval_sensory_quad_and_adjoint;
 use super::CausalLoopBuffers;
+use super::adjoint::StagedTileB;
 use super::os2x::{Os2xDecimator, Os2xUpsampler};
+
+#[derive(Clone, Copy)]
+pub(super) struct OpTQuadChunkScalar {
+    pub damp_state: [f64; 4],
+    pub dc_x_prev: [f64; 4],
+    pub dc_y_prev: [f64; 4],
+    pub eta_lpf_state: [f64; 4],
+    pub wet_raw_prev: [f64; 2],
+    pub wet_out_prev: [f64; 2],
+    pub last_wet_sums: [f64; 2],
+    pub t_idx: usize,
+}
+
+impl OpTQuadChunkScalar {
+    pub(super) fn from_state(st: &OpTQuadStepState) -> Self {
+        Self {
+            damp_state: st.damp_state,
+            dc_x_prev: st.dc_x_prev,
+            dc_y_prev: st.dc_y_prev,
+            eta_lpf_state: st.eta_lpf_state,
+            wet_raw_prev: st.wet_raw_prev,
+            wet_out_prev: st.wet_out_prev,
+            last_wet_sums: st.last_wet_sums,
+            t_idx: st.t_idx,
+        }
+    }
+
+    pub(super) fn apply_to_state(&self, st: &mut OpTQuadStepState) {
+        st.damp_state = self.damp_state;
+        st.dc_x_prev = self.dc_x_prev;
+        st.dc_y_prev = self.dc_y_prev;
+        st.eta_lpf_state = self.eta_lpf_state;
+        st.wet_raw_prev = self.wet_raw_prev;
+        st.wet_out_prev = self.wet_out_prev;
+        st.last_wet_sums = self.last_wet_sums;
+        st.t_idx = self.t_idx;
+    }
+}
+
+pub(super) type CoreKpList = Vec<(bool, CoreQuadV4ParamsStereo4<GpuVec4>, [QuadLaneParams; 4])>;
+pub(super) type FrontKpList = Vec<(CoreQuadV4ParamsStereo4<GpuVec4>, [QuadLaneParams; 4])>;
+
+pub(super) struct CausalLoopCoreSetup {
+    pub kparams: Vec<CoreQuadV4ParamsStereo4<GpuVec4>>,
+    pub in_mids: Vec<[f64; 4]>,
+    pub in_sides: Vec<[f64; 4]>,
+    pub incoming_per_q: Vec<Vec<IncomingTileStep>>,
+    pub num_front: usize,
+    pub front_kparams: [CoreQuadV4ParamsStereo4<GpuVec4>; 3],
+}
+
+pub(super) fn build_causal_loop_core_setup(
+    model: &SonaModelF64,
+    q_count: usize,
+    active_tiles: usize,
+    rho_core: f64,
+) -> CausalLoopCoreSetup {
+    let kparams = (0..q_count)
+        .map(|q| {
+            let block_idx = SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL[q].0 as u32;
+            model.core_quads[q]
+                .rescaled_for_rho(rho_core)
+                .to_v4_kernel_params_for_block(block_idx)
+        })
+        .collect();
+    let in_mids = (0..q_count)
+        .map(|q| {
+            core::array::from_fn(|d| {
+                sanitize_unit_f64(model.core_quads[q].in_mid_weight[d], -16.0, 16.0, 0.0)
+            })
+        })
+        .collect();
+    let in_sides = (0..q_count)
+        .map(|q| {
+            core::array::from_fn(|d| {
+                sanitize_unit_f64(model.core_quads[q].in_side_weight[d], -16.0, 16.0, 0.0)
+            })
+        })
+        .collect();
+    let mut quad_done = [false; 10];
+    let mut incoming_per_q: Vec<_> = (0..q_count).map(|_| Vec::new()).collect();
+    for &q in &SONA_V4_ULTRA_QUAD_TRAVERSAL_ORDER {
+        if q < q_count {
+            incoming_per_q[q] = collect_incoming_tiles(model, q, q_count, active_tiles, &quad_done);
+            quad_done[q] = true;
+        }
+    }
+    let num_front = front_svf_count_for_quads(q_count).min(3);
+    let front_kparams =
+        core::array::from_fn(|fi| model.front_svf[fi].to_direct_linear_kernel_params(rho_core));
+    CausalLoopCoreSetup {
+        kparams,
+        in_mids,
+        in_sides,
+        incoming_per_q,
+        num_front,
+        front_kparams,
+    }
+}
+
+pub(super) fn build_core_and_front_kp_lists(
+    model: &SonaModelF64,
+    q_count: usize,
+    num_front: usize,
+    rho_core: f64,
+) -> (CoreKpList, FrontKpList) {
+    let kp_list = (0..q_count)
+        .map(|q| {
+            let block_idx = SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL[q].0 as u32;
+            let kp = model.core_quads[q]
+                .rescaled_for_rho(rho_core)
+                .to_v4_kernel_params_for_block(block_idx);
+            let lps = core::array::from_fn(|c| QuadLaneParams::extract(&kp, c));
+            (block_idx == 0, kp, lps)
+        })
+        .collect();
+    let front_kp_list = (0..num_front)
+        .map(|fi| {
+            let kp = model.front_svf[fi].to_direct_linear_kernel_params(rho_core);
+            let lps = core::array::from_fn(|c| QuadLaneParams::extract(&kp, c));
+            (kp, lps)
+        })
+        .collect();
+    (kp_list, front_kp_list)
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(super) fn replay_tile_lanes_and_stage_b(
+    buf: &CausalLoopBuffers,
+    q_count: usize,
+    num_front: usize,
+    n_core: usize,
+    num_tiles: usize,
+    tile: usize,
+    tile_base: usize,
+    valid_len: usize,
+    kp_list: &CoreKpList,
+    front_kp_list: &FrontKpList,
+) -> (
+    Vec<[Vec<LaneForwardFrame>; 4]>,
+    Vec<StagedTileB>,
+    Vec<[Vec<LaneForwardFrame>; 4]>,
+) {
+    let mut tile_fwd: Vec<[Vec<LaneForwardFrame>; 4]> = Vec::with_capacity(q_count);
+    let mut staged_tiles: Vec<StagedTileB> = Vec::with_capacity(q_count);
+    for q in 0..q_count {
+        let ckpt = read_checkpoint(&buf.tile_checkpoints, q, num_tiles, tile);
+        let (s1_l, s1_r) = ckpt.block.svf_s1.into_lr();
+        let (s2_l, s2_r) = ckpt.block.svf_s2.into_lr();
+        let (v_l, v_r) = ckpt.block.lru_v.into_lr();
+        let (ap_l, ap_r) = ckpt.block.adaa_prev.into_lr();
+        let (sl1_l, sl1_r) = ckpt.svf_lin_s1.into_lr();
+        let (sl2_l, sl2_r) = ckpt.svf_lin_s2.into_lr();
+        let (s1la, s1ra) = (s1_l.to_array(), s1_r.to_array());
+        let (s2la, s2ra) = (s2_l.to_array(), s2_r.to_array());
+        let (vla, vra) = (v_l.to_array(), v_r.to_array());
+        let (apla, apra) = (ap_l.to_array(), ap_r.to_array());
+        let (sl1la, sl1ra) = (sl1_l.to_array(), sl1_r.to_array());
+        let (sl2la, sl2ra) = (sl2_l.to_array(), sl2_r.to_array());
+        let is_phs = kp_list[q].0;
+        let q_params = &kp_list[q].1;
+        let lane_frames: [Vec<LaneForwardFrame>; 4] = core::array::from_fn(|c| {
+            let lp = &kp_list[q].2[c];
+            let (svf_c, lru_c) = (lp.svf_coeffs(), lp.lru_coeffs());
+            let mut lane_state = [
+                s1la[c], s2la[c], s1ra[c], s2ra[c], vla[c], vra[c], apla[c], apra[c], sl1la[c],
+                sl2la[c], sl1ra[c], sl2ra[c],
+            ];
+            (0..valid_len)
+                .map(|local_t| {
+                    let sub_t = tile_base + local_t;
+                    let in_base = (q * n_core + sub_t) * 2;
+                    let u_l = flush_zero(buf.core_inputs[in_base][c]);
+                    let u_r = flush_zero(buf.core_inputs[in_base + 1][c]);
+                    step_lane_forward_v4(lp, &svf_c, &lru_c, u_l, u_r, &mut lane_state, is_phs)
+                })
+                .collect()
+        });
+        let staged = if needs_b_staging(q_params) {
+            let tile_fb = (q * n_core + tile_base) * FEATURE_VEC4_STRIDE;
+            Some(stage_b_all_for_tile(
+                q_params,
+                &lane_frames,
+                &buf.feature_outputs[tile_fb..],
+                TINY_CROSSING_EPS,
+            ))
+        } else {
+            None
+        };
+        tile_fwd.push(lane_frames);
+        staged_tiles.push(staged);
+    }
+
+    let mut front_tile_fwd: Vec<[Vec<LaneForwardFrame>; 4]> = Vec::with_capacity(num_front);
+    for fi in 0..num_front {
+        let ckpt = read_checkpoint(&buf.front_checkpoints, fi, num_tiles, tile);
+        let (s1_l, s1_r) = ckpt.block.svf_s1.into_lr();
+        let (s2_l, s2_r) = ckpt.block.svf_s2.into_lr();
+        let (s1la, s1ra) = (s1_l.to_array(), s1_r.to_array());
+        let (s2la, s2ra) = (s2_l.to_array(), s2_r.to_array());
+        let lane_frames: [Vec<LaneForwardFrame>; 4] = core::array::from_fn(|c| {
+            let lp = &front_kp_list[fi].1[c];
+            let (svf_c, lru_c) = (lp.svf_coeffs(), lp.lru_coeffs());
+            let mut lane_state = [
+                s1la[c], s2la[c], s1ra[c], s2ra[c], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            ];
+            (0..valid_len)
+                .map(|local_t| {
+                    let sub_t = tile_base + local_t;
+                    let in_base = (fi * n_core + sub_t) * 2;
+                    let u_l = flush_zero(buf.front_inputs[in_base][c]);
+                    let u_r = flush_zero(buf.front_inputs[in_base + 1][c]);
+                    step_lane_forward_v4(lp, &svf_c, &lru_c, u_l, u_r, &mut lane_state, false)
+                })
+                .collect()
+        });
+        front_tile_fwd.push(lane_frames);
+    }
+    (tile_fwd, staged_tiles, front_tile_fwd)
+}
 
 /// Evaluates the full frame-interleaved forward graph matching `dnam-vm`.
 pub(crate) fn eval_causal_loop_forward(
@@ -140,41 +365,16 @@ pub(crate) fn eval_causal_loop_forward(
         })
     });
 
-    let kparams: Vec<CoreQuadV4ParamsStereo4<GpuVec4>> = (0..q_count)
-        .map(|q| {
-            let block_idx = SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL[q].0 as u32;
-            model.core_quads[q]
-                .rescaled_for_rho(rho_core)
-                .to_v4_kernel_params_for_block(block_idx)
-        })
-        .collect();
-    let in_mids: Vec<[f64; 4]> = (0..q_count)
-        .map(|q| {
-            core::array::from_fn(|d| {
-                sanitize_unit_f64(model.core_quads[q].in_mid_weight[d], -16.0, 16.0, 0.0)
-            })
-        })
-        .collect();
-    let in_sides: Vec<[f64; 4]> = (0..q_count)
-        .map(|q| {
-            core::array::from_fn(|d| {
-                sanitize_unit_f64(model.core_quads[q].in_side_weight[d], -16.0, 16.0, 0.0)
-            })
-        })
-        .collect();
-    let mut quad_done = [false; 10];
-    let mut incoming_per_q: Vec<_> = (0..q_count).map(|_| Vec::new()).collect();
-    for &q in &SONA_V4_ULTRA_QUAD_TRAVERSAL_ORDER {
-        if q < q_count {
-            incoming_per_q[q] = collect_incoming_tiles(model, q, q_count, active_tiles, &quad_done);
-            quad_done[q] = true;
-        }
-    }
+    let CausalLoopCoreSetup {
+        kparams,
+        in_mids,
+        in_sides,
+        incoming_per_q,
+        num_front,
+        front_kparams,
+    } = build_causal_loop_core_setup(model, q_count, active_tiles, rho_core);
     let mut quad_states: Vec<CoreQuadV4Block0StateStereo8<InterleavedStereo8<GpuVec4>>> =
         vec![CoreQuadV4Block0StateStereo8::zero(); q_count];
-    let num_front = front_svf_count_for_quads(q_count).min(3);
-    let front_kparams: [CoreQuadV4ParamsStereo4<GpuVec4>; 3] =
-        core::array::from_fn(|fi| model.front_svf[fi].to_direct_linear_kernel_params(rho_core));
     let mut front_states: [CoreQuadV4Block0StateStereo8<InterleavedStereo8<GpuVec4>>; 3] =
         [CoreQuadV4Block0StateStereo8::zero(); 3];
 

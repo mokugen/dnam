@@ -17,9 +17,10 @@ use super::super::prescreen::{
 };
 use super::super::varpro_sync::{VarProSyncCtx, optimize_varpro_orthogonal_core_readouts};
 use super::windows::{
-    HybridCtx, build_representative_window, build_windows, eval_full_capsule_metrics,
-    explore_candidate_short, is_pass2_metrics_acceptable, is_pure_linear_pass1_model,
-    refresh_active_tiers_varpro, sync_tier_overrides_readouts_from_model,
+    HybridCtx, build_dry_stratified_windows, build_representative_window,
+    compute_two_scale_schedule, eval_full_capsule_metrics, explore_candidate_short,
+    is_pass2_metrics_acceptable, is_pure_linear_pass1_model, refresh_active_tiers_varpro,
+    sync_tier_overrides_readouts_from_model,
 };
 use linear_gate::{
     PURE_LINEAR_MAX_DYN_ENV_DB, PURE_LINEAR_MAX_PHASE_LOCK_DB, eval_model_pure_linear_uatt,
@@ -133,8 +134,13 @@ pub(super) fn run_phase2a(
             4
         };
         let explore_n = cands.len().min(top_k.min(explore_cap));
+        let sched = compute_two_scale_schedule(
+            ctx.config.sample_rate_hz,
+            ctx.pairs.aligned_len(),
+            ctx.config.fast_threshold_stop,
+        );
         let explore_wins = if ctx.pairs.aligned_len() >= 8_192 {
-            build_windows(ctx, ctx.config.chunk_frames.min(1_024), 4)?
+            build_dry_stratified_windows(ctx, sched.n_fast, sched.k_fast_windows)?
         } else {
             vec![build_representative_window(
                 ctx,

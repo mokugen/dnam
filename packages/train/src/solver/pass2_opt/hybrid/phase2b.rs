@@ -17,10 +17,11 @@ use super::super::matryoshka::{
 use super::super::prescreen::init_universal_multiscale_core_quads;
 use super::super::theta::{TIER_QUADS, has_active_op_t};
 use super::windows::{
-    HybridCtx, UattCapsuleMetrics, allocate_stage_steps, build_windows, eval_full_capsule_metrics,
-    eval_single_tier_with_grad, eval_tier_prefix_metrics, is_pass2_metrics_acceptable,
-    phase2_layout_for_tier, publish_progress, refresh_active_tiers_varpro,
-    refresh_lower_tiers_varpro_full, sync_tier_overrides_readouts_from_model, tier_for_index,
+    HybridCtx, UattCapsuleMetrics, allocate_stage_steps, build_dry_stratified_windows,
+    compute_two_scale_schedule, eval_full_capsule_metrics, eval_single_tier_with_grad,
+    eval_tier_prefix_metrics, is_pass2_metrics_acceptable, phase2_layout_for_tier,
+    publish_progress, refresh_active_tiers_varpro, refresh_lower_tiers_varpro_full,
+    sync_tier_overrides_readouts_from_model, tier_for_index,
 };
 
 fn maybe_update_stage_best(
@@ -81,7 +82,12 @@ pub(super) fn run_phase2b_progressive_adamw(
         total_steps = total_steps.min(16);
     }
     let stage_plan = allocate_stage_steps(&stages, total_steps);
-    let chunks = build_windows(ctx, ctx.config.chunk_frames, 4)?;
+    let sched = compute_two_scale_schedule(
+        ctx.config.sample_rate_hz,
+        ctx.pairs.aligned_len(),
+        ctx.config.fast_threshold_stop,
+    );
+    let chunks = build_dry_stratified_windows(ctx, sched.n_fast, sched.k_fast_windows)?;
     let refresh_every = ctx.config.varpro_refresh_interval.max(1);
 
     let active_mask = ctx.full_loss.active_domain_mask();

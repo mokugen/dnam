@@ -2,18 +2,21 @@
 //! helper, CPU fallback Ozaki normal-equation assembly, and unwhitened narrowband fallback.
 
 use crate::error::TrainError;
+use crate::linalg::cholesky::MIN_CHOLESKY_RIDGE;
 use crate::linalg::varpro::assemble_ozaki_normal_equations;
 use crate::perceptual::is_phase_coherent;
 use crate::perceptual::uatt::{UattCertTargetCache, UattFastCertMetrics};
 use crate::runner::TrainRunner;
-use crate::wide_gram::hash_gram_input_v3_f32;
+use crate::wide_gram::{hash_gram_input_v3_f32, uplo_u_index};
 
 use super::super::super::model::{SonaModelF64, StereoTrainingPairs};
 use super::super::super::pass2_opt::eval::eval_model_pass2_audio_with_checkpoints;
 use super::super::super::pass2_opt::theta::TIER_QUADS;
 use super::super::super::pass2_opt::varpro_sync::materialize_tier_view;
+use super::super::cond_metric::gram_cholesky_cond_est_uplo_u;
 pub(super) use super::super::features::StereoFeatureSet;
 use super::super::features::build_pass3_feature_sets;
+use super::super::ro_sweep::patch_col1_gram_and_rhs;
 use super::super::{Pass3VarProOptions, Pass3VarProReport};
 use super::{Pass3InnerOutcome, eval_hp_post_for_ro};
 
@@ -156,6 +159,128 @@ pub(super) fn assemble_with_cpu_fallback(
     }
 }
 
+pub(super) fn compute_pre_readout_cond_number(
+    runner: &TrainRunner,
+    model: &SonaModelF64,
+    fset: &StereoFeatureSet,
+    entry_ro_pole_48k: f64,
+    w: usize,
+    force_wide192: bool,
+) -> Result<f64, TrainError> {
+    let m = fset.tgts_l_post.len();
+    let dim = fset.dims[3];
+    let (gl, _) = assemble_with_cpu_fallback(
+        runner,
+        &fset.feats_l_post,
+        &fset.tgts_l_post,
+        m,
+        dim,
+        force_wide192,
+    )?;
+    let (gr, _) = assemble_with_cpu_fallback(
+        runner,
+        &fset.feats_r_post,
+        &fset.tgts_r_post,
+        m,
+        dim,
+        force_wide192,
+    )?;
+    let (gl_entry, gr_entry) = if entry_ro_pole_48k > 0.0 {
+        let hp_l = eval_hp_post_for_ro(
+            model,
+            &fset.raw_l_col0,
+            fset.raw_l_2x.as_deref(),
+            entry_ro_pole_48k,
+            w,
+            false,
+            4,
+        );
+        let hp_r = eval_hp_post_for_ro(
+            model,
+            &fset.raw_r_col0,
+            fset.raw_r_2x.as_deref(),
+            entry_ro_pole_48k,
+            w,
+            true,
+            4,
+        );
+        let zero_rhs = vec![0.0_f64; dim];
+        let (gl_p, _) = patch_col1_gram_and_rhs(
+            &gl,
+            &zero_rhs,
+            &fset.feats_l_post,
+            &fset.tgts_l_post,
+            &hp_l,
+            dim,
+        );
+        let (gr_p, _) = patch_col1_gram_and_rhs(
+            &gr,
+            &zero_rhs,
+            &fset.feats_r_post,
+            &fset.tgts_r_post,
+            &hp_r,
+            dim,
+        );
+        (gl_p, gr_p)
+    } else {
+        (gl, gr)
+    };
+    let cond_l = gram_cholesky_cond_est_uplo_u(&gl_entry, dim, MIN_CHOLESKY_RIDGE);
+    let cond_r = gram_cholesky_cond_est_uplo_u(&gr_entry, dim, MIN_CHOLESKY_RIDGE);
+    Ok(cond_l.max(cond_r))
+}
+
+pub(super) fn post_readout_cond_with_ridge(
+    gram_l: &[f64],
+    gram_r: &[f64],
+    dim: usize,
+    rel_l: f64,
+    rel_r: f64,
+    cond_fn: fn(&[f64], usize, f64) -> f64,
+) -> f64 {
+    let scalar_ridge = |gram: &[f64], rel: f64| -> f64 {
+        let mut pos = Vec::with_capacity(dim);
+        for j in 0..dim {
+            if let Some(&d) = gram.get(uplo_u_index(j, j))
+                && d.is_finite()
+                && d > 1.0e-12
+            {
+                pos.push(d);
+            }
+        }
+        let med = if pos.is_empty() {
+            1.0e-12
+        } else {
+            pos.sort_by(f64::total_cmp);
+            pos[pos.len() / 2]
+        };
+        let cap = 256.0 * med;
+        let mut inlier_sum = 0.0_f64;
+        let mut inlier_cnt = 0_usize;
+        for j in 0..dim {
+            let g_jj = gram
+                .get(uplo_u_index(j, j))
+                .copied()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.0);
+            if g_jj <= cap {
+                inlier_sum += g_jj;
+                inlier_cnt += 1;
+            }
+        }
+        let base_diag = (inlier_sum / (inlier_cnt.max(1) as f64)).max(1.0e-12);
+        let rel_safe = if rel.is_finite() && rel > 0.0 {
+            rel
+        } else {
+            1.0e-5
+        };
+        (rel_safe * base_diag).max(1.0e-5)
+    };
+    let rl = scalar_ridge(gram_l, rel_l);
+    let rr = scalar_ridge(gram_r, rel_r);
+    cond_fn(gram_l, dim, rl).max(cond_fn(gram_r, dim, rr))
+}
+
 #[inline]
 pub(super) fn compute_stat_gram_digest(
     feats_l_post: &[f32],
@@ -245,6 +370,8 @@ pub(super) fn run_incoherent_preserve_pass2(
             tier_mse,
             prefix_overrides: model.prefix_override_needed,
             stat_gram_digest,
+            pre_readout_cond_number: 1.0,
+            post_readout_cond_number: 1.0,
         },
         Pass3InnerOutcome { tier_uatt },
     ))

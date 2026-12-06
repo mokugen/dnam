@@ -3,6 +3,7 @@
 //! stereo `ro_pole_48k` sweep, and 36-ERB `LTAS` KKT refinement
 //! (`ref[train.pipeline.nested-varpro-schur]`).
 
+pub mod cond_metric;
 mod erb_whitening;
 pub(crate) mod features;
 mod gram_snap;
@@ -16,6 +17,9 @@ mod stat_and_patch;
 mod tier_gate;
 mod tier_opt_sol;
 
+pub use cond_metric::{
+    PASS3_WARM_START_SLACK_DB, gram_cholesky_cond_est_uplo_u, should_commit_pass3_warm_start,
+};
 pub use stat_and_patch::{
     PatchReadoutOptions, WeightedReadoutStem, extract_stat_256d_gram,
     patch_model_readouts_weighted_cholesky, patch_model_readouts_weighted_cholesky_with_options,
@@ -73,6 +77,10 @@ pub struct Pass3VarProReport {
     pub prefix_overrides: [bool; 4],
     /// Canonical `STAT` digest computed over row-major `total_dim` post-warmup feature matrix.
     pub stat_gram_digest: [u8; 32],
+    /// Ultra unwhitened readout feature Gram condition number at `Pass 3` entry (`1.0` on no-op).
+    pub pre_readout_cond_number: f64,
+    /// Selected post-`Pass 3` Ultra readout Gram condition number with applied ridge (`1.0` on no-op).
+    pub post_readout_cond_number: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -225,6 +233,8 @@ pub fn run_pass3_varpro_readout_with_options(
             tier_mse: refined_rep.tier_mse,
             prefix_overrides: model.prefix_override_needed,
             stat_gram_digest: refined_rep.stat_gram_digest,
+            pre_readout_cond_number: 1.0,
+            post_readout_cond_number: 1.0,
         });
     }
     Ok(refined_rep)

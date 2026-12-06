@@ -159,6 +159,9 @@ pub struct UattLossConfig {
     pub rba: RbaConfig,
     /// `#3 64 x 32` `TF-Sinkhorn` schedule configuration.
     pub tf_sinkhorn: TfSinkhornConfig,
+    /// Optional high-pass modulation frequency cutoff (`Hz`, `Some(24.0)` on fast windows)
+    /// masking `mod_am` bins with `k * df < f_cut`, bispectrum, and `2D` spin loss/VJP.
+    pub mask_slow_modulation_below_hz: Option<f64>,
 }
 
 impl Default for UattLossConfig {
@@ -172,6 +175,7 @@ impl Default for UattLossConfig {
             weights: UattLossWeights::default(),
             rba: RbaConfig::default(),
             tf_sinkhorn: TfSinkhornConfig::fast_single_stage(),
+            mask_slow_modulation_below_hz: None,
         }
     }
 }
@@ -443,6 +447,33 @@ impl SharedUattLossEvaluator {
             context: "SharedUattLossEvaluator::eval_and_adjoint(mutex poisoned)",
         })?;
         guard.eval_and_adjoint(model_l, model_r, weights, grad_l_out, grad_r_out)
+    }
+
+    /// Evaluates the shared forward ERBlet snapshot and `raw` domain losses through `&self`.
+    pub fn eval_forward_snapshot(
+        &self,
+        model_l: &[f64],
+        model_r: &[f64],
+        need_bands: bool,
+    ) -> Result<super::evaluator::UattForwardSnapshot, TrainError> {
+        let mut guard = self.inner.lock().map_err(|_| TrainError::NonFiniteInput {
+            context: "SharedUattLossEvaluator::eval_forward_snapshot(mutex poisoned)",
+        })?;
+        guard.eval_forward_snapshot(model_l, model_r, need_bands)
+    }
+
+    /// Evaluates weighted breakdown and optional time-domain gradients from a [`super::evaluator::UattForwardSnapshot`].
+    pub fn eval_adjoint_from_snapshot(
+        &self,
+        snapshot: &super::evaluator::UattForwardSnapshot,
+        weights: &UattLossWeights,
+        grad_l_out: Option<&mut [f64]>,
+        grad_r_out: Option<&mut [f64]>,
+    ) -> Result<UattLossBreakdown, TrainError> {
+        let mut guard = self.inner.lock().map_err(|_| TrainError::NonFiniteInput {
+            context: "SharedUattLossEvaluator::eval_adjoint_from_snapshot(mutex poisoned)",
+        })?;
+        guard.eval_adjoint_from_snapshot(snapshot, weights, grad_l_out, grad_r_out)
     }
 }
 

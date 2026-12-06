@@ -15,10 +15,10 @@ use super::super::DIMINISHING_RETURNS_DELTA_DB;
 use super::super::matryoshka::{MatryoshkaEvalCtx, eval_joint_matryoshka_and_grad};
 use super::super::theta::{TIER_QUADS, has_active_op_t};
 use super::windows::{
-    HybridCtx, UattCapsuleMetrics, build_windows, eval_full_capsule_metrics,
-    eval_single_tier_with_grad, is_pass2_metrics_acceptable, phase2_layout_for_tier,
-    publish_progress, refresh_active_tiers_varpro, sync_tier_overrides_readouts_from_model,
-    tier_for_index,
+    HybridCtx, UattCapsuleMetrics, build_windows, compute_two_scale_schedule,
+    eval_full_capsule_metrics, eval_single_tier_with_grad, is_pass2_metrics_acceptable,
+    phase2_layout_for_tier, publish_progress, refresh_active_tiers_varpro,
+    sync_tier_overrides_readouts_from_model, tier_for_index,
 };
 
 #[inline]
@@ -41,7 +41,9 @@ pub(super) fn run_phase2c_ssbroyden(
     let final_ti = ctx.max_tier;
     let use_joint = ctx.config.use_progressive_matryoshka && final_ti > 0;
     let n = ctx.pairs.aligned_len();
-    let block_len = n.min(4_096);
+    let sched =
+        compute_two_scale_schedule(ctx.config.sample_rate_hz, n, ctx.config.fast_threshold_stop);
+    let block_len = sched.n_macro.max(64.min(n));
     let max_blocks = if ctx.config.max_epochs <= 1 {
         1
     } else if ctx.fast_mode {

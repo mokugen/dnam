@@ -695,12 +695,34 @@ mod tests {
             post_loss < 0.25 * pre_loss,
             "expected large pre_conv VarPro improvement: pre={pre_loss}, post={post_loss}"
         );
-        assert!(refresh_tier_readouts_varpro(&ctx, &mut model, 3, true).unwrap());
+        let _refreshed = refresh_tier_readouts_varpro(&ctx, &mut model, 3, true).unwrap();
+        let post_refresh_buf =
+            eval_model_pass2_audio_with_checkpoints(&runner, &model, &in_l, &in_r, 4, false)
+                .unwrap();
+        let post_refresh_loss = loss_eval
+            .eval_and_adjoint(
+                &post_refresh_buf.pred_l,
+                &post_refresh_buf.pred_r,
+                &ctx.weights,
+                None,
+                None,
+            )
+            .unwrap()
+            .total;
+        assert!(
+            post_refresh_loss <= post_loss + 1.0e-12,
+            "expected monotone non-regression after refresh: post={post_loss}, after={post_refresh_loss}"
+        );
         let dir_after_refresh: f64 = (0..4).map(|r| model.w_ro[r][6].abs()).sum();
         assert!(
             dir_after_refresh < 0.25,
             "expected blowup guard to prevent collinear direct_s2 inflation, got dir={:?}",
             core::array::from_fn::<f64, 4, _>(|r| model.w_ro[r][6]),
+        );
+        let pre_after_refresh: f64 = (0..4).map(|r| model.w_ro[r][0].abs()).sum();
+        assert!(
+            pre_after_refresh > 0.005,
+            "expected pre_conv w_ro > 0.005 after refresh, got pre_after_refresh={pre_after_refresh}"
         );
     }
 }

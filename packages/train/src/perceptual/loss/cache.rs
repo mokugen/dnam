@@ -23,9 +23,13 @@ use super::repeatability_excess::RepeatabilityDomainFloors;
 pub const COHERENCE_RAMP_LO: f64 = 0.15;
 /// Upper empirical coherence threshold for full phase-lock activation (`0.25`).
 pub const COHERENCE_RAMP_HI: f64 = 0.25;
+/// Minimum un-warmed macro window duration in seconds (`16_384 / 48_000 ~= 0.3413 s`)
+/// required for sub-`24 Hz` bispectrum and slow modulation observability (`ADR-0029`).
+pub const MACRO_SLOW_MOD_MIN_DURATION_SEC: f64 = 16_384.0 / 48_000.0;
 
 const _: () = assert!(COHERENCE_RAMP_LO > 0.0 && COHERENCE_RAMP_LO < COHERENCE_RAMP_HI);
 const _: () = assert!(COHERENCE_RAMP_HI < 1.0);
+const _: () = assert!(MACRO_SLOW_MOD_MIN_DURATION_SEC > 0.34);
 
 /// Smooth $C^1$ raised-cosine coherence activation ramp over `[0.15, 0.25]` (`ADR-0029` §2.2).
 #[inline]
@@ -77,6 +81,10 @@ pub struct BandTargetCache {
 pub struct UattLossCache {
     /// Physical un-warmed signal length (`sig_len`).
     pub sig_len: usize,
+    /// Host sample rate in Hz (`44.1 / 48 / 88.2 / 96 / 176.4 / 192 kHz`).
+    pub sample_rate_hz: f64,
+    /// Slow-modulation cutoff in Hz (`0.0` when disabled, `24.0` on `Scale 1` fast windows).
+    pub mask_slow_modulation_below_hz: f64,
     /// Global target FFT bin power `0.5 * (|L|^2 + |R|^2)`.
     pub glob_pow_tgt: Vec<f64>,
     /// Global target Left real spectrum.
@@ -172,6 +180,30 @@ impl UattLossCache {
         external_noise_sq: f64,
         is_stereo: bool,
         repeatability: Option<&RepeatabilityBaseline>,
+    ) -> Result<Self, TrainError> {
+        Self::build_with_slow_mod_cutoff(
+            bank,
+            reg_bank,
+            guide,
+            target_lr,
+            external_noise_sq,
+            is_stereo,
+            repeatability,
+            None,
+        )
+    }
+
+    /// Builds [`UattLossCache`] with an explicit optional slow-modulation high-pass cutoff (`Hz`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_slow_mod_cutoff(
+        bank: &MinPhaseErbletBank,
+        reg_bank: &RegisterBank,
+        guide: &DryGuide,
+        target_lr: (&[f64], &[f64]),
+        external_noise_sq: f64,
+        is_stereo: bool,
+        repeatability: Option<&RepeatabilityBaseline>,
+        mask_slow_modulation_below_hz: Option<f64>,
     ) -> Result<Self, TrainError> {
         let (target_l, target_r) = target_lr;
         let sig_len = bank.sig_len;
@@ -594,8 +626,13 @@ impl UattLossCache {
             glob_stopband_bins.push((k, thr, norm));
         }
 
+        let cutoff_hz = mask_slow_modulation_below_hz
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .unwrap_or(0.0);
         let mut cache = Self {
             sig_len,
+            sample_rate_hz: bank.sample_rate_hz,
+            mask_slow_modulation_below_hz: cutoff_hz,
             glob_pow_tgt,
             glob_spec_l_re: out.spec_l_re,
             glob_spec_l_im: out.spec_l_im,
@@ -642,13 +679,50 @@ impl UattLossCache {
         Ok(cache)
     }
 
+    /// Returns the un-warmed signal duration in seconds (`sig_len / sample_rate_hz`).
+    #[inline]
+    #[must_use]
+    pub fn duration_sec(&self) -> f64 {
+        if self.sample_rate_hz.is_finite() && self.sample_rate_hz > 0.0 {
+            (self.sig_len as f64) / self.sample_rate_hz
+        } else {
+            0.0
+        }
+    }
+
+    /// Returns `true` when modulation FFT bin `k >= 1` of band `bc` passes any configured
+    /// slow-modulation cutoff (`k * mod_df_hz >= mask_slow_modulation_below_hz`).
+    #[inline]
+    #[must_use]
+    pub fn mod_bin_active(&self, bc: &BandTargetCache, k: usize) -> bool {
+        self.mask_slow_modulation_below_hz <= 0.0
+            || (k as f64) * bc.mod_df_hz >= self.mask_slow_modulation_below_hz
+    }
+
+    /// Returns the count of active modulation FFT bins `1..=bc.k_mod_max`.
+    #[inline]
+    #[must_use]
+    pub fn active_mod_bin_count(&self, bc: &BandTargetCache) -> usize {
+        if self.mask_slow_modulation_below_hz <= 0.0 {
+            bc.k_mod_max
+        } else {
+            (1..=bc.k_mod_max)
+                .filter(|&k| self.mod_bin_active(bc, k))
+                .count()
+        }
+    }
+
     /// Returns the active dual-domain mask `[bool; N_DUAL_DOMAINS]` for this target cache.
     #[must_use]
     pub fn active_domain_mask(&self) -> [bool; N_DUAL_DOMAINS] {
         let has_bands_snr = self.bands.iter().any(|b| b.w_snr > 0.0);
-        let has_mod_am =
-            self.sig_len >= 2_048 && self.bands.iter().any(|b| b.w_snr > 0.0 && b.k_mod_max > 0);
-        let has_bisp = self.sig_len >= 16_384
+        let has_mod_am = self.sig_len >= 2_048
+            && self
+                .bands
+                .iter()
+                .any(|b| b.w_snr > 0.0 && self.active_mod_bin_count(b) > 0);
+        let has_bisp = self.mask_slow_modulation_below_hz <= 0.0
+            && self.duration_sec() >= MACRO_SLOW_MOD_MIN_DURATION_SEC
             && self
                 .bands
                 .iter()

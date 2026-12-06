@@ -34,7 +34,10 @@ use crate::runner::TrainRunner;
 
 use super::model::{SonaModelF64, StereoTrainingPairs};
 use super::progress::AtomicDnprProgress;
-use hybrid::{HybridPass2Input, run_hybrid_pass2_optimize};
+use hybrid::{
+    HybridPass2Input, HybridRunOutcome, run_hybrid_pass2_continuous, run_hybrid_pass2_optimize,
+    run_hybrid_pass2d_joint_ste_qat,
+};
 
 /// Convergence delta in dB below which diminishing-returns patience increments (`0.01 dB/epoch`).
 pub const DIMINISHING_RETURNS_DELTA_DB: f64 = 0.01;
@@ -78,6 +81,8 @@ pub struct Pass2OptConfig {
     pub single_input: bool,
     /// When `false`, Domain 6 stereo cross-channel penalties are suppressed for mono hardware.
     pub is_stereo: bool,
+    /// When `true`, caps macro capsule evaluation (`<= 24,000` samples) for single-iter threshold stop.
+    pub fast_threshold_stop: bool,
 }
 
 impl Default for Pass2OptConfig {
@@ -101,6 +106,7 @@ impl Default for Pass2OptConfig {
             ssbroyden_history_m: 24,
             single_input: false,
             is_stereo: true,
+            fast_threshold_stop: false,
         }
     }
 }
@@ -128,6 +134,7 @@ impl Pass2OptConfig {
             ssbroyden_history_m: 24,
             single_input: false,
             is_stereo: true,
+            fast_threshold_stop: false,
         }
     }
 
@@ -153,6 +160,7 @@ impl Pass2OptConfig {
             ssbroyden_history_m: 16,
             single_input: false,
             is_stereo: true,
+            fast_threshold_stop: false,
         }
     }
 }
@@ -249,6 +257,91 @@ pub fn run_pass2_optimize_with_contrastive(
     )
 }
 
+fn build_pass2_report(out: HybridRunOutcome, elapsed_ms: u64) -> Pass2OptReport {
+    Pass2OptReport {
+        epochs_run: out.epochs_run,
+        qat_polish_steps_run: out.qat_polish_steps_run,
+        qat_baseline_loss: out.qat_baseline_loss,
+        converged_diminishing_returns: out.converged_diminishing_returns,
+        best_phase_lock_db: out.best_phase_lock_db,
+        best_loss: out.best_loss,
+        winning_seed_index: out.winning_seed_index,
+        elapsed_ms,
+    }
+}
+
+/// Runs Pass 2A + 2B + 2C continuous optimization without Pass-2D `STE-QAT`
+/// (`SPEC.md` §3.3.2).
+#[allow(clippy::too_many_arguments)]
+pub fn run_pass2_continuous_with_repeatability(
+    runner: &TrainRunner,
+    model: &mut SonaModelF64,
+    pairs: &StereoTrainingPairs<'_>,
+    noise_pair: Option<(&[f64], &[f64])>,
+    repeatability: Option<&RepeatabilityBaseline>,
+    contrastive: Option<ContrastiveStemsSpec<'_>>,
+    config: Pass2OptConfig,
+    progress: Option<&AtomicDnprProgress>,
+) -> Result<Pass2OptReport, TrainError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let start_instant = std::time::Instant::now();
+
+    let out = run_hybrid_pass2_continuous(
+        runner,
+        model,
+        HybridPass2Input {
+            pairs: *pairs,
+            noise_pair,
+            repeatability,
+            contrastive,
+            config,
+            progress,
+        },
+    )?;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let elapsed_ms = start_instant.elapsed().as_millis() as u64;
+    #[cfg(target_arch = "wasm32")]
+    let elapsed_ms = 0_u64;
+
+    Ok(build_pass2_report(out, elapsed_ms))
+}
+
+/// Runs Pass 2D Joint 4-Tier Macro `STE-QAT` with `wt`-compensated stop-gradient monotone hinge
+/// and `Arena-Scoped PCGrad` (`SPEC.md` §3.3.2, §3.4).
+pub fn run_pass2d_joint_ste_qat_with_repeatability(
+    runner: &TrainRunner,
+    model: &mut SonaModelF64,
+    pairs: &StereoTrainingPairs<'_>,
+    noise_pair: Option<(&[f64], &[f64])>,
+    repeatability: Option<&RepeatabilityBaseline>,
+    config: Pass2OptConfig,
+    progress: Option<&AtomicDnprProgress>,
+) -> Result<Pass2OptReport, TrainError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let start_instant = std::time::Instant::now();
+
+    let out = run_hybrid_pass2d_joint_ste_qat(
+        runner,
+        model,
+        HybridPass2Input {
+            pairs: *pairs,
+            noise_pair,
+            repeatability,
+            contrastive: None,
+            config,
+            progress,
+        },
+    )?;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let elapsed_ms = start_instant.elapsed().as_millis() as u64;
+    #[cfg(target_arch = "wasm32")]
+    let elapsed_ms = 0_u64;
+
+    Ok(build_pass2_report(out, elapsed_ms))
+}
+
 /// Empirical repeatability-aware variant of [`run_pass2_optimize_with_contrastive`] propagating
 /// measured `R = 3` repeatability floors (`RepeatabilityBaseline`) through Phase 2A–2D loss
 /// evaluators (`ADR-0029`, `ref[qual.uatt.repeatability]`).
@@ -284,16 +377,7 @@ pub fn run_pass2_optimize_with_repeatability(
     #[cfg(target_arch = "wasm32")]
     let elapsed_ms = 0_u64;
 
-    Ok(Pass2OptReport {
-        epochs_run: out.epochs_run,
-        qat_polish_steps_run: out.qat_polish_steps_run,
-        qat_baseline_loss: out.qat_baseline_loss,
-        converged_diminishing_returns: out.converged_diminishing_returns,
-        best_phase_lock_db: out.best_phase_lock_db,
-        best_loss: out.best_loss,
-        winning_seed_index: out.winning_seed_index,
-        elapsed_ms,
-    })
+    Ok(build_pass2_report(out, elapsed_ms))
 }
 
 #[cfg(test)]
@@ -531,7 +615,52 @@ mod tests {
         let desktop_cfg = Pass2OptConfig::desktop_full(48_000.0, 64);
         assert_eq!(desktop_cfg.active_quads, 10);
         assert_eq!(desktop_cfg.top_k_seeds, 8);
+        assert!(!desktop_cfg.fast_threshold_stop);
         let browser_cfg = Pass2OptConfig::browser_webgpu(48_000.0, 64);
         assert_eq!(browser_cfg.chunk_frames, 2_048);
+        assert!(!browser_cfg.fast_threshold_stop);
+    }
+
+    #[test]
+    fn test_pass2_continuous_then_pass2d_joint_ste_qat_split_entrypoints() {
+        let runner = TrainRunner::cpu();
+        let n = 512_usize;
+        let in_l: Vec<f64> = (0..n).map(|t| 0.30 * ((t as f64) * 0.04).sin()).collect();
+        let in_r: Vec<f64> = (0..n).map(|t| 0.25 * ((t as f64) * 0.06).cos()).collect();
+        let tgt_l: Vec<f64> = in_l.iter().map(|&v| 0.75 * v + 0.12 * v * v * v).collect();
+        let tgt_r: Vec<f64> = in_r.iter().map(|&v| 0.65 * v - 0.10 * v * v * v).collect();
+        let mut model = SonaModelF64::new(48_000.0);
+        let cfg = Pass2OptConfig {
+            num_prescreen_seeds: 8,
+            max_epochs: 3,
+            diminishing_patience: 2,
+            sample_rate_hz: 48_000.0,
+            warmup_frames: 32,
+            active_quads: 4,
+            qat_polish_steps: 2,
+            top_k_seeds: 2,
+            adamw_steps: 4,
+            use_progressive_matryoshka: true,
+            ..Pass2OptConfig::default()
+        };
+        let pairs = StereoTrainingPairs {
+            in_l: &in_l,
+            in_r: &in_r,
+            target_l: &tgt_l,
+            target_r: &tgt_r,
+        };
+        let cont_rep = run_pass2_continuous_with_repeatability(
+            &runner, &mut model, &pairs, None, None, None, cfg, None,
+        )
+        .unwrap();
+        assert_eq!(cont_rep.qat_polish_steps_run, 0);
+        assert!(cont_rep.best_loss.is_finite());
+
+        let qat_rep = run_pass2d_joint_ste_qat_with_repeatability(
+            &runner, &mut model, &pairs, None, None, cfg, None,
+        )
+        .unwrap();
+        assert!(qat_rep.qat_polish_steps_run > 0);
+        assert!(qat_rep.best_loss.is_finite());
     }
 }
