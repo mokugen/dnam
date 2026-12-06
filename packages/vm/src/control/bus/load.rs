@@ -87,8 +87,6 @@ pub(crate) fn required_cp1_contributors(view: &DnamBinView<'_>) -> Result<usize,
 pub(crate) struct DecodedControlWire {
     pub u_int_base: [[f32; 8]; 4],
     pub u_int_ultra: [[[f32; 8]; 4]; 3],
-    pub w_ctrl: [[f32; 16]; 16],
-    pub w_ctrl_ultra: [[f32; 4]; 16],
     pub lfo_dphi_train: [f32; 2],
     pub lfo_skew: [f32; 2],
     pub base_tank_dry_mix: f32,
@@ -112,22 +110,10 @@ pub(crate) fn decode_control_wire_params(view: &DnamBinView<'_>, tier: Tier) -> 
         }
     }
     let mut u_int_ultra = [[[0.0_f32; 8]; 4]; 3];
-    let mut w_ctrl = [[0.0_f32; 16]; 16];
-    for (r, dst_row) in w_ctrl.iter_mut().enumerate() {
-        for (c, dst) in dst_row.iter_mut().enumerate() {
-            *dst = sanitize_finite_f32(a0_cb.w_ctrl[r][c].get());
-        }
-    }
-    let mut w_ctrl_ultra = [[0.0_f32; 4]; 16];
     if let Some(a3) = a3_cb {
         for f in 0..4 {
             for d in 0..4 {
                 u_int_ultra[0][f][d] = sanitize_finite_f32(a3.u_int_ultra[f][d].get());
-            }
-        }
-        for (r, dst_row) in w_ctrl_ultra.iter_mut().enumerate() {
-            for (c, dst) in dst_row.iter_mut().enumerate() {
-                *dst = sanitize_finite_f32(a3.w_ctrl_ultra[r][c].get());
             }
         }
     }
@@ -169,8 +155,6 @@ pub(crate) fn decode_control_wire_params(view: &DnamBinView<'_>, tier: Tier) -> 
     DecodedControlWire {
         u_int_base,
         u_int_ultra,
-        w_ctrl,
-        w_ctrl_ultra,
         lfo_dphi_train,
         lfo_skew,
         base_tank_dry_mix,
@@ -269,14 +253,12 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
         self.z_head_ultra = [0.0; 4];
         self.z_stage_ultra = [0.0; 4];
         self.lfo_phases_q192 = [Q0_192Phase::ZERO; 4];
-        self.lfo_dphi_host_bits = [0; 2];
         self.lfo_dphi_train = decoded.lfo_dphi_train;
         self.lfo_phasors = [[1.0, 0.0]; 4];
         self.lfo_skew = [decoded.lfo_skew[0], decoded.lfo_skew[1], 0.0, 0.0];
         self.lfo_base_hz = [0.0; 4];
         self.lfo_active_mask = 0x03;
         self.lfo_rate_oct_mask = 0;
-        self.quad_lfo_mode = false;
         self.w_lfo_fm_lt = [0.0; 6];
         self.lfo_alpha_up_3k = [0.5; 4];
         self.lfo_alpha_dn_3k = [0.25; 4];
@@ -287,7 +269,6 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
         self.lfo_inc_vm_q32 = [0; 4];
         self.ctrl_dt_2pi_f64 = 0.0;
         self.inv_fs_vm_q32 = 0.0;
-        self.legacy_lfo_inc_vm_q32 = [0; 2];
         self.gra_lfo_rate_state = 0.0;
         self.env_states = [0.0; 4];
         self.base_tank_dry_mix = decoded.base_tank_dry_mix;
@@ -313,8 +294,6 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
         self.is_dirty = true;
         self.u_int_base = decoded.u_int_base;
         self.u_int_ultra = decoded.u_int_ultra;
-        self.w_ctrl = decoded.w_ctrl;
-        self.w_ctrl_ultra = decoded.w_ctrl_ultra;
         self.gra_cache.invalidate();
         self.exact_fm_base = [ExactIntFactorAccumulator::new(counts.contributors); 4];
         self.exact_fm_ultra = [ExactIntFactorAccumulator::new(counts.contributors); 4];
@@ -364,14 +343,12 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
             z_head_ultra: [0.0; 4],
             z_stage_ultra: [0.0; 4],
             lfo_phases_q192: [Q0_192Phase::ZERO; 4],
-            lfo_dphi_host_bits: [0; 2],
             lfo_dphi_train: [0.0; 2],
             lfo_phasors: [[1.0, 0.0]; 4],
             lfo_skew: [0.0; 4],
             lfo_base_hz: [0.0; 4],
             lfo_active_mask: 0x03,
             lfo_rate_oct_mask: 0,
-            quad_lfo_mode: false,
             w_lfo_fm_lt: [0.0; 6],
             lfo_alpha_up_3k: [0.5; 4],
             lfo_alpha_dn_3k: [0.25; 4],
@@ -382,7 +359,6 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
             lfo_inc_vm_q32: [0; 4],
             ctrl_dt_2pi_f64: 0.0,
             inv_fs_vm_q32: 0.0,
-            legacy_lfo_inc_vm_q32: [0; 2],
             gra_lfo_rate_state: 0.0,
             env_states: [0.0; 4],
             base_tank_dry_mix: 1.0,
@@ -402,8 +378,6 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
             is_dirty: true,
             u_int_base: [[0.0; 8]; 4],
             u_int_ultra: [[[0.0; 8]; 4]; 3],
-            w_ctrl: [[0.0; 16]; 16],
-            w_ctrl_ultra: [[0.0; 4]; 16],
             gra_base: GraBaseWeights::zeros(GraTierProfile::Lite),
             gra_ultra: GraUltraWeights::zeros(GraTierProfile::Ultra),
             gra_has_ultra: false,

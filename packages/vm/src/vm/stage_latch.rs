@@ -64,6 +64,8 @@ mod tests {
 
     use super::*;
     use crate::bin::{DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, encode_dnam_bin_into};
+    use crate::control::bus::load::wire_gra::encode_inline_gra0_lite;
+    use crate::control::gra::{GraBaseWeights, GraTierProfile};
     use crate::control::{ControlBusBacking, ControlClampDescriptor, Cp1ContributorSlot};
     use crate::graph::SonaColdTail;
     use crate::math::DefaultMathBackend;
@@ -76,15 +78,22 @@ mod tests {
         a0.core_quads[0].adaa_drive_fp16[0] = U16::new(f32_to_fp16(1.25));
         a0.core_quads[0].wavefolder_mix_fp16[0] =
             U16::new(pack_wf_mix_and_rect_sign_fp16(0.35, 1.0));
-        a0.control_bus_lite.w_ctrl[0][0] = F32::new(0.45);
-        a0.control_bus_lite.w_ctrl[1][0] = F32::new(-0.15);
-        a0.control_bus_lite.w_ctrl[2][0] = F32::new(0.60);
 
         a0.control_bus_lite.cp1_dir.cp1_dir_count = U16::new(1);
         a0.control_bus_lite.cp1_dir.entries[0] = [0, 0x01, 0xFF];
         a0.control_bus_lite.gra_lite[..4].copy_from_slice(F32::new(1.0).as_bytes());
         a0.control_bus_lite.gra_lite[32..36].copy_from_slice(F32::new(1.0).as_bytes());
         a0.control_bus_lite.gra_lite[36..40].copy_from_slice(F32::new(1.0).as_bytes());
+        let mut gra = GraBaseWeights::zeros(GraTierProfile::Lite);
+        gra.active = true;
+        gra.xi_dim = 1;
+        gra.w_in[0][0] = 1.0;
+        gra.w_num[1][0] = 1.0;
+        gra.v_proto[1][0] = 0.45;
+        gra.v_proto[1][1] = -0.15;
+        gra.v_proto[1][2] = 0.60;
+        gra.enforce_anchor_invariant();
+        let _ = encode_inline_gra0_lite(&gra, 16, false, &mut a0.control_bus_lite).unwrap();
         let raw_desc = ControlClampDescriptor::range(-1.0, 1.0, 0.0, 1, [0.0; 3]).to_wire();
 
         let input = DnamBinBuildInput {

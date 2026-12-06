@@ -696,7 +696,7 @@ fn test_v4_block0_matched_front_svf_pre_bank_e2e_parity_lockstep_and_lifecycle()
         a0.control_bus_lite.tank_dry_mix_fp16 = fp16_val(1.0);
         a0.control_bus_lite.cp1_dir.cp1_dir_count = U16::new(1);
         a0.control_bus_lite.cp1_dir.entries[0] = [0, 0x01, 0xFF];
-        a0.control_bus_lite.w_ctrl[0][4] = F32::new(1.5);
+        super::helpers::encode_gra_lite_inline(&mut a0.control_bus_lite, &[(0, 1.5)]);
         a0.linear_readout_lite.stage_latent_mods_fp16[8..16].fill(fp16_val(0.2));
 
         let mut a1 = Arena1FullDeltaWire::new_zeroed();

@@ -17,23 +17,21 @@ use crate::control::tempo::{
     apply_tsyn_table_with_subdiv, beat_pos_to_mod12_q32, subdivision_phase_q32,
 };
 use crate::math::{
-    DefaultMathBackend, IEEE754_F32_ABS_MASK, MAX_ROTOR_ANGLE_F32_BITS, MathBackend, Q0_192Phase,
-    Q32_SCALE_F64, clamp_finite_f32, exp2_signed_oct_f32, hydrate_inertia_alpha_from_3k_f64,
-    q32_phase_to_phasor, rcp_nr6_f64, round_f64,
+    DefaultMathBackend, MathBackend, Q0_192Phase, Q32_SCALE_F64, clamp_finite_f32,
+    exp2_signed_oct_f32, hydrate_inertia_alpha_from_3k_f64, q32_phase_to_phasor, rcp_nr6_f64,
+    round_f64,
 };
 use crate::types::{Tier, VmError};
 
-use dispatch::{
-    STAGE_TARGET_SLOTS, control_stride_for_rate, control_tick_ratio, micro_ramp_alpha_chunk,
-};
+use dispatch::{STAGE_TARGET_SLOTS, control_stride_for_rate, micro_ramp_alpha_chunk};
 use inline_hot::eval_dispatch_into_ramp_targets;
 pub(crate) use load::required_cp1_contributors;
 pub use state::{
     ControlBus, ControlBusBacking, ControlTsynBacking, GraRampBank, HostTempoPhaseLock,
 };
 use tick::{
-    StaticEvalInputs, StaticEvalOutputs, compute_has_internal_modulators_quad, eval_skewed_lfo_q2,
-    eval_skewed_lfo_q2_quad, evaluate_static_cp1_latents, fill_unrotated_xi_basis,
+    StaticEvalInputs, StaticEvalOutputs, compute_has_internal_modulators, eval_skewed_lfo_q2_quad,
+    evaluate_static_cp1_latents, fill_unrotated_xi_basis,
 };
 
 /// Alias for the compile-time best [`ControlBus`] backend on the target ISA.
@@ -80,12 +78,9 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
     pub(crate) fn refresh_internal_modulators(&mut self) {
         let gra_dyn_active = any_gra_dyn_weights(&self.gra_base)
             || (self.gra_has_ultra && any_gra_dyn_weights(&self.gra_ultra));
-        self.has_internal_modulators = compute_has_internal_modulators_quad(
-            self.quad_lfo_mode,
+        self.has_internal_modulators = compute_has_internal_modulators(
             self.lfo_active_mask,
             &self.lfo_base_hz,
-            &self.lfo_dphi_host_bits,
-            &self.w_ctrl,
             gra_dyn_active,
             self.tempo_lock.active,
         );
@@ -127,7 +122,6 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
                 )
             };
 
-        self.quad_lfo_mode = quad_active;
         self.lfo_alpha_up_3k = up_3k;
         self.lfo_alpha_dn_3k = dn_3k;
         if quad_active {
@@ -136,34 +130,33 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
             self.lfo_active_mask = active_mask & 0x0F;
             self.lfo_rate_oct_mask = oct_mask & 0x0F;
             self.w_lfo_fm_lt = fm_lt;
-
-            let fs_ref = if self.ref_sample_rate_hz.is_finite() && self.ref_sample_rate_hz > 1.0 {
-                f64::from(self.ref_sample_rate_hz)
-            } else {
-                48_000.0
-            };
-            let k_ref = f64::from(control_stride_for_rate(fs_ref as f32));
-            let rad_to_hz = fs_ref * rcp_nr6_f64(core::f64::consts::TAU * k_ref);
-            let trains = [
-                self.lfo_dphi_train[0],
-                self.lfo_dphi_train[1],
-                ext_dphi[0],
-                ext_dphi[1],
-            ];
-            for j in 0..4 {
-                self.lfo_base_hz[j] = if trains[j].is_finite() && trains[j] > 0.0 {
-                    (f64::from(trains[j]) * rad_to_hz).clamp(0.0, 16.0) as f32
-                } else {
-                    0.0
-                };
-            }
         } else {
             self.lfo_skew[2] = 0.0;
             self.lfo_skew[3] = 0.0;
             self.lfo_active_mask = 0x03;
             self.lfo_rate_oct_mask = 0;
             self.w_lfo_fm_lt = [0.0; 6];
-            self.lfo_base_hz = [0.0; 4];
+        }
+
+        let fs_ref = if self.ref_sample_rate_hz.is_finite() && self.ref_sample_rate_hz > 1.0 {
+            f64::from(self.ref_sample_rate_hz)
+        } else {
+            48_000.0
+        };
+        let k_ref = f64::from(control_stride_for_rate(fs_ref as f32));
+        let rad_to_hz = fs_ref * rcp_nr6_f64(core::f64::consts::TAU * k_ref);
+        let trains = [
+            self.lfo_dphi_train[0],
+            self.lfo_dphi_train[1],
+            ext_dphi[0],
+            ext_dphi[1],
+        ];
+        for j in 0..4 {
+            self.lfo_base_hz[j] = if trains[j].is_finite() && trains[j] > 0.0 {
+                (f64::from(trains[j]) * rad_to_hz).clamp(0.0, 16.0) as f32
+            } else {
+                0.0
+            };
         }
         self.hydrate_lfo_rates_and_alphas_cold();
     }
@@ -187,40 +180,26 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
                 hydrate_inertia_alpha_from_3k_f64(self.lfo_alpha_dn_3k[j], f_ctrl_hz);
         }
 
-        let dphi_to_q32 = Q32_SCALE_F64 * rcp_nr6_f64(core::f64::consts::TAU * f64::from(stride));
-        for j in 0..2 {
-            let dphi = f32::from_bits(self.lfo_dphi_host_bits[j]);
-            let q = round_f64(f64::from(dphi) * dphi_to_q32) as i64;
-            self.legacy_lfo_inc_vm_q32[j] = (q as i32) as u32;
-        }
-
         let bpm_f64 = f64::from(self.tempo_lock.bpm);
         for j in 0..4 {
             if self.tempo_lock.active && (self.tempo_lock.lock_mask & (1 << j)) != 0 {
                 let sub = usize::from(self.tempo_lock.subdiv_idx[j].min(11));
                 let hz = bpm_f64 * CANONICAL_SUBDIV_HZ_PER_BPM_F64[sub];
                 self.lfo_inc_vm_q32[j] = (hz * self.inv_fs_vm_q32 + 0.5) as u32;
-            } else if self.quad_lfo_mode {
-                if (self.lfo_active_mask & (1 << j)) == 0 {
-                    self.lfo_inc_vm_q32[j] = 0;
-                } else {
-                    let s = self.lfo_rate_delta_state[j];
-                    let f_curr = if (self.lfo_rate_oct_mask & (1 << j)) == 0 {
-                        (self.lfo_base_hz[j] + s).clamp(0.0, 16.0)
-                    } else {
-                        (self.lfo_base_hz[j] * exp2_signed_oct_f32(s.clamp(-4.0, 4.0)))
-                            .clamp(0.0, 16.0)
-                    };
-                    self.lfo_inc_vm_q32[j] = if f_curr > 0.0 {
-                        (f64::from(f_curr) * self.inv_fs_vm_q32 + 0.5) as u32
-                    } else {
-                        0
-                    };
-                }
-            } else if j < 2 {
-                self.lfo_inc_vm_q32[j] = self.legacy_lfo_inc_vm_q32[j];
-            } else {
+            } else if (self.lfo_active_mask & (1 << j)) == 0 {
                 self.lfo_inc_vm_q32[j] = 0;
+            } else {
+                let s = self.lfo_rate_delta_state[j];
+                let f_curr = if (self.lfo_rate_oct_mask & (1 << j)) == 0 {
+                    (self.lfo_base_hz[j] + s).clamp(0.0, 16.0)
+                } else {
+                    (self.lfo_base_hz[j] * exp2_signed_oct_f32(s.clamp(-4.0, 4.0))).clamp(0.0, 16.0)
+                };
+                self.lfo_inc_vm_q32[j] = if f_curr > 0.0 {
+                    (f64::from(f_curr) * self.inv_fs_vm_q32 + 0.5) as u32
+                } else {
+                    0
+                };
             }
         }
     }
@@ -231,18 +210,6 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
         self.ctrl_stride = stride;
         let fs_u32 = (round_f64(f64::from(sample_rate_hz)) as i64).clamp(1, 768_000) as u32;
         self.tempo_lock.set_sample_rate(fs_u32);
-
-        let rho_ctrl = control_tick_ratio(sample_rate_hz, self.ref_sample_rate_hz);
-        for i in 0..2 {
-            let train = self.lfo_dphi_train[i];
-            if (train.to_bits() & IEEE754_F32_ABS_MASK) == 0 {
-                self.lfo_dphi_host_bits[i] = 0;
-            } else {
-                let scaled = (f64::from(train) * rho_ctrl) as f32;
-                let max_ang = f32::from_bits(MAX_ROTOR_ANGLE_F32_BITS);
-                self.lfo_dphi_host_bits[i] = scaled.clamp(-max_ang, max_ang).to_bits();
-            }
-        }
         self.hydrate_lfo_rates_and_alphas_cold();
         self.refresh_internal_modulators();
         self.alpha_ramp = micro_ramp_alpha_chunk(stride);
@@ -306,17 +273,8 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
         self.is_dirty = true;
 
         self.clamp_and_eval_static_if_dirty();
-        let (q2_01, q2_23) = if self.quad_lfo_mode {
-            eval_skewed_lfo_q2_quad(&self.lfo_phasors, &self.lfo_skew, self.lfo_active_mask)
-        } else {
-            (
-                eval_skewed_lfo_q2(
-                    &[self.lfo_phasors[0], self.lfo_phasors[1]],
-                    &[self.lfo_skew[0], self.lfo_skew[1]],
-                ),
-                [0.0; 4],
-            )
-        };
+        let (q2_01, q2_23) =
+            eval_skewed_lfo_q2_quad(&self.lfo_phasors, &self.lfo_skew, self.lfo_active_mask);
         eval_dispatch_into_ramp_targets(self, &q2_01, &q2_23);
         self.ramp_bank.snap_to_target();
         self.current_stage_params
@@ -655,17 +613,8 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
     /// immediately (used after initialization/reset/reload).
     pub fn eval_static_and_snap_if_dirty(&mut self) {
         self.clamp_and_eval_static_if_dirty();
-        let (q2_01, q2_23) = if self.quad_lfo_mode {
-            eval_skewed_lfo_q2_quad(&self.lfo_phasors, &self.lfo_skew, self.lfo_active_mask)
-        } else {
-            (
-                eval_skewed_lfo_q2(
-                    &[self.lfo_phasors[0], self.lfo_phasors[1]],
-                    &[self.lfo_skew[0], self.lfo_skew[1]],
-                ),
-                [0.0; 4],
-            )
-        };
+        let (q2_01, q2_23) =
+            eval_skewed_lfo_q2_quad(&self.lfo_phasors, &self.lfo_skew, self.lfo_active_mask);
         eval_dispatch_into_ramp_targets(self, &q2_01, &q2_23);
         self.ramp_bank.snap_to_target();
         self.current_stage_params

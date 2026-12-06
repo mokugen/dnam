@@ -475,14 +475,19 @@ mod tests {
                 .unwrap();
         bus.set_control_physical(0, 5.0).unwrap();
         bus.eval_static_and_snap_if_dirty();
+        assert_eq!(bus.z_head, [0.0_f32; 4]);
+        assert_eq!(bus.ctrl_basis_4, [0.0_f32; 4]);
         assert_eq!(bus.stage_targets, [0.0_f32; STAGE_TARGET_SLOTS]);
         bus.set_control_physical(0, 7.5).unwrap();
         bus.eval_static_and_snap_if_dirty();
-        assert!(
-            (bus.stage_targets[0] - 0.5).abs() < 0.02,
-            "slot 0={}",
-            bus.stage_targets[0]
-        );
+        assert_eq!(bus.stage_targets, [0.0_f32; STAGE_TARGET_SLOTS]);
+        let cp1_slot0: f32 = (0..4)
+            .map(|c| {
+                res1.arena0_cb.w_ctrl[0][c].get() * bus.z_head[c]
+                    + res1.arena0_cb.w_ctrl[0][4 + c].get() * bus.ctrl_basis_4[c]
+            })
+            .sum();
+        assert!((cp1_slot0 - 0.5).abs() < 0.02, "slot 0={cp1_slot0}");
         assert_eq!(bus.stage_targets[31], 0.0);
 
         let specs10: Vec<ControlSpec> = (0..10).map(|_| make_range_spec(-1.0, 1.0)).collect();
@@ -664,11 +669,17 @@ mod tests {
         bus.set_control_physical(2, 2.0).unwrap();
         bus.set_control_physical(3, 0.0).unwrap();
         bus.eval_static_and_snap_if_dirty();
+        assert_eq!(bus.stage_targets, [0.0_f32; STAGE_TARGET_SLOTS]);
         let expected_slot2 = -0.55_f32 + (-0.40_f32);
+        let cp1_slot2: f32 = (0..4)
+            .map(|c| {
+                res.arena0_cb.w_ctrl[2][c].get() * bus.z_head[c]
+                    + res.arena0_cb.w_ctrl[2][4 + c].get() * bus.ctrl_basis_4[c]
+            })
+            .sum();
         assert!(
-            (bus.stage_targets[2] - expected_slot2).abs() < 0.01,
-            "simultaneous unobserved switches slot[2]={} vs expected={expected_slot2}",
-            bus.stage_targets[2]
+            (cp1_slot2 - expected_slot2).abs() < 0.01,
+            "simultaneous unobserved switches slot[2]={cp1_slot2} vs expected={expected_slot2}"
         );
     }
 

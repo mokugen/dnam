@@ -193,7 +193,6 @@ mod tests {
         use dnam_vm::math::DefaultMathBackend;
         use dnam_vm::{SonaVm, Tier};
         use std::f64::consts::TAU;
-        use zerocopy::byteorder::little_endian::F32;
 
         let mut model = SonaModelF64::new(48_000.0);
         model.active_fir_taps = 8;
@@ -295,7 +294,9 @@ mod tests {
         let a1 = *bv.arena1.unwrap();
         let a2 = *bv.arena2.unwrap();
         let mut a3 = *bv.arena3.unwrap();
-        let cp1_ov = pack_cp1_slots_into_wire(
+        use dnam_vm::control::bus::load::wire_gra::encode_overflow_gra_stream_into;
+        use dnam_vm::control::gra::{GraBaseWeights, GraTierProfile};
+        let mut cp1_ov = pack_cp1_slots_into_wire(
             &slots,
             6,
             false,
@@ -303,16 +304,26 @@ mod tests {
             &mut a3.control_bus_ultra_delta,
         )
         .unwrap();
-        a0.control_bus_lite.u_int_base[0][3] = F32::new(1.0);
-        for &(row, col, val) in &[
-            (0usize, 0usize, 0.25_f32),
-            (2, 0, 0.22),
-            (1, 1, 0.24),
-            (10, 2, 0.20),
-            (11, 3, 0.24),
-        ] {
-            a0.control_bus_lite.w_ctrl[row][col] = F32::new(val);
-        }
+        let mut gra = GraBaseWeights::zeros(GraTierProfile::Lite);
+        gra.active = true;
+        gra.xi_dim = 12;
+        gra.has_rat_direct = true;
+        gra.w_in[0][0] = 0.9;
+        gra.w_in[0][4] = 0.75;
+        gra.w_in[0][6] = -0.55;
+        gra.w_in[1][2] = -0.8;
+        gra.w_in[1][10] = 0.6;
+        gra.w_num[1][0] = 1.0;
+        gra.w_num[2][1] = 1.0;
+        gra.w_rat_direct[0][1] = 0.25;
+        gra.w_rat_direct[2][1] = 0.22;
+        gra.w_rat_direct[1][2] = 0.24;
+        gra.w_rat_direct[10][2] = 0.20;
+        gra.w_rat_direct[11][1] = 0.24;
+        gra.enforce_anchor_invariant();
+        let mut gra_buf = [0_u8; 4_096];
+        let gra_len = encode_overflow_gra_stream_into(Some(&gra), None, &mut gra_buf).unwrap();
+        cp1_ov.extend_from_slice(&gra_buf[..gra_len]);
         let teacher_dbin = encode_dnam_bin(&DnamBinBuildInput {
             reference_sample_rate_hz: bv.header.reference_sample_rate_hz.get(),
             header_flags: bv.header.flags.get(),
@@ -508,7 +519,6 @@ mod tests {
         use dnam_vm::control::Cp1ContributorSlot;
         use dnam_vm::math::DefaultMathBackend;
         use dnam_vm::{SonaVm, Tier};
-        use zerocopy::byteorder::little_endian::F32;
 
         let mut model = SonaModelF64::new(48_000.0);
         model.active_fir_taps = 4;
@@ -596,7 +606,9 @@ mod tests {
         let a1 = *bv.arena1.unwrap();
         let a2 = *bv.arena2.unwrap();
         let mut a3 = *bv.arena3.unwrap();
-        let cp1_ov = pack_cp1_slots_into_wire(
+        use dnam_vm::control::bus::load::wire_gra::encode_overflow_gra_stream_into;
+        use dnam_vm::control::gra::{GraBaseWeights, GraTierProfile};
+        let mut cp1_ov = pack_cp1_slots_into_wire(
             &slots,
             4,
             false,
@@ -604,11 +616,26 @@ mod tests {
             &mut a3.control_bus_ultra_delta,
         )
         .unwrap();
-        // d=0 drives CoreQuad g_oct (slot 0) + adaa_scale (slot 2); d=1 drives Kautz freq_oct (slot 10) + damp (slot 11).
-        a0.control_bus_lite.w_ctrl[0][0] = F32::new(0.45);
-        a0.control_bus_lite.w_ctrl[2][0] = F32::new(0.35);
-        a0.control_bus_lite.w_ctrl[10][1] = F32::new(0.40);
-        a0.control_bus_lite.w_ctrl[11][1] = F32::new(0.30);
+        let mut gra = GraBaseWeights::zeros(GraTierProfile::Lite);
+        gra.active = true;
+        gra.xi_dim = 8;
+        gra.has_rat_direct = true;
+        gra.w_in[0][0] = 0.8;
+        gra.w_in[0][4] = 0.55;
+        gra.w_in[0][5] = -0.60;
+        gra.w_in[1][2] = 0.8;
+        gra.w_in[1][6] = -0.50;
+        gra.w_in[1][7] = 0.55;
+        gra.w_num[1][0] = 1.0;
+        gra.w_num[2][1] = 1.0;
+        gra.w_rat_direct[0][1] = 0.45;
+        gra.w_rat_direct[2][1] = 0.35;
+        gra.w_rat_direct[10][2] = 0.40;
+        gra.w_rat_direct[11][2] = 0.30;
+        gra.enforce_anchor_invariant();
+        let mut gra_buf = [0_u8; 4_096];
+        let gra_len = encode_overflow_gra_stream_into(Some(&gra), None, &mut gra_buf).unwrap();
+        cp1_ov.extend_from_slice(&gra_buf[..gra_len]);
 
         let teacher_dbin = encode_dnam_bin(&DnamBinBuildInput {
             reference_sample_rate_hz: bv.header.reference_sample_rate_hz.get(),

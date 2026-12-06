@@ -32,7 +32,7 @@ use dnam_vm::math::DefaultMathBackend;
 use zerocopy::IntoBytes;
 use zerocopy::byteorder::little_endian::F32;
 
-use super::oracles::inject_controls_and_cp1_into_dbin;
+use super::oracles::{inject_controls_and_cp1_into_dbin, inject_controls_cp1_and_gra_into_dbin};
 
 pub(super) fn make_range_ctrl(id: &str, lo: f32, hi: f32, def: f32) -> ControlSchemaDef {
     serde_json::from_value(serde_json::json!({
@@ -253,10 +253,17 @@ fn test_engine_immediate_control_sync_reload_reset_and_tier_gain_trim() {
 
     let mut man_a = DnamProjManifest::default_reference();
     man_a.base = hdr.clone();
-    let dbin_a = inject_controls_and_cp1_into_dbin(&base_dbin, &man_a, &[slot], |cb| {
-        cb.w_ctrl[0][0] = F32::new(2.0);
-        cb.w_ctrl[2][0] = F32::new(1.2);
-    });
+    let mut gra_a =
+        dnam_vm::control::gra::GraBaseWeights::zeros(dnam_vm::control::gra::GraTierProfile::Lite);
+    gra_a.active = true;
+    gra_a.xi_dim = 1;
+    gra_a.has_rat_direct = true;
+    gra_a.w_in[0][0] = 1.0;
+    gra_a.w_num[1][0] = 1.0;
+    gra_a.w_rat_direct[0][1] = 2.0;
+    gra_a.w_rat_direct[2][1] = 1.2;
+    gra_a.enforce_anchor_invariant();
+    let dbin_a = inject_controls_cp1_and_gra_into_dbin(&base_dbin, &man_a, &[slot], &gra_a);
     let dnam_a = build_dnam_container_from_dnam_bin(&mut hdr.clone(), &dbin_a).unwrap();
 
     // 1. Pre-tick immediate sync (samples 0..4, well before sample 16's first 3 kHz control tick!)

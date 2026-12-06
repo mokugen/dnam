@@ -183,11 +183,17 @@ fn test_m10b_sensory_quad_vca_slot30_and_control_bus_envelope_loop() {
     a0_vca.crossbar.sense_vca_l_scale_fp16 = fp16_val(-2.0);
     a0_vca.crossbar.sense_peak_rms_mix_fp16 = fp16_val(0.5);
     a0_vca.crossbar.sense_vca_w_fp16 = fp16_arr([1.2, 1.0, 0.8, 0.6]);
-    a0_vca.control_bus_lite.w_ctrl[0][12] = F32::new(-0.35);
 
-    // Route envelope via SensoryQuad VCA weights (CEXT retired in v4; GRA adds slot 30 in C3.3).
+    // Route envelope via SensoryQuad VCA weights and GRA slot 0 envelope feedback.
+    let gra_vca = super::helpers::encode_gra_overflow_env_slot0(-0.35);
     let bin_pass = encode_lite_fixture(&a0_pass, DNBN_FLAG_STEREO_OUT, 0.99, &[], None);
-    let bin_vca = encode_lite_fixture(&a0_vca, DNBN_FLAG_STEREO_OUT, 0.99, &[], None);
+    let bin_vca = super::helpers::encode_lite_fixture_with_overflow(
+        &a0_vca,
+        DNBN_FLAG_STEREO_OUT,
+        0.99,
+        &[],
+        &gra_vca,
+    );
 
     let mut vm_pass =
         SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin_pass, Tier::Lite, 48_000.0).unwrap();

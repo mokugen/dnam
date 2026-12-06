@@ -7,7 +7,7 @@
 //!   `S_{ret->send} == 0_{2x2}` isolation, and voltage-normalized M/S width)
 //! - `Op-P` (`T1DcBlockerKernel` + `HilbertH1Kernel` + `T1SubHarmonicKernel` + `PhasorQ32Bank4`)
 //! - `Q0_192Phase` + `contractive_rotor_f32` (`c^2 + s^2 <= 1.0`)
-//! - `Op-N` stereo `CoreQuad` (`step_core_quad_stereo8` on `InterleavedStereo8<GpuVec4>`) +
+//! - `Op-N` stereo `CoreQuad` (`step_core_quad_v4_stereo8` on `InterleavedStereo8<GpuVec4>`) +
 //!   `eval_c2_wavefolder_adaa_vec4`
 //! - `Op-M` 4-pole stereo Kautz modal cabinet resonator (`step_kautz_quad_vec4`)
 //!
@@ -19,10 +19,11 @@
 use dnam_engine::engine::patchbay::IoRoutingMode;
 use dnam_engine::{FtzDazGuard, HostShellPatchbay};
 use dnam_kernels::{
-    CoreQuadParamsStereo4, GpuVec4, HilbertH1Kernel, InterleavedStereo8, KautzQuadState,
-    KernelVec4, PhasorQ32Bank4, SonaBlockStateStereo8, SonaParaLruDuhemCoeffs4, SonaToneWeights4,
-    T1DcBlockerKernel, T1SubHarmonicKernel, TptSvfCoeffs4, compute_op_p_and_phasor_pair,
-    eval_c2_wavefolder_adaa_vec4, step_core_quad_stereo8, step_kautz_quad_vec4,
+    CoreQuadV4ParamsStereo4, GpuVec4, HilbertH1Kernel, InterleavedStereo8, KautzQuadState,
+    KernelVec4, PhasorQ32Bank4, SonaBlockStateStereo8, SonaParaLruDuhemCoeffs4,
+    SonaToneFoldedBlock0, SonaToneWeights4, T1DcBlockerKernel, T1SubHarmonicKernel, TptSvfCoeffs4,
+    compute_op_p_and_phasor_pair, eval_c2_wavefolder_adaa_vec4, step_core_quad_v4_stereo8,
+    step_kautz_quad_vec4,
 };
 use dnam_vm::math::{Q0_192Phase, contractive_rotor_f32};
 
@@ -41,12 +42,12 @@ fn main() {
     let mut phasors = PhasorQ32Bank4::from_freqs_hz([1.5, 3.0, 4.5, 6.0], 1.0 / 48_000.0);
     let mut lfo_phase = Q0_192Phase::default();
 
-    // 3. Op-N 4-lane stereo CoreQuad (TPT-SVF -> Selective-Duhem ParaLRU -> PolyADAA1 + GLU)
+    // 3. Op-N 4-lane stereo CoreQuad (TPT-SVF -> Selective-Duhem ParaLRU -> AlgADAA1 + GLU)
     let svf_g = GpuVec4([0.08, 0.16, 0.32, 0.55]);
     let svf_k = GpuVec4([0.707, 0.707, 0.707, 0.707]);
-    let core_params = CoreQuadParamsStereo4 {
+    let core_params = CoreQuadV4ParamsStereo4 {
         svf: TptSvfCoeffs4::from_gk(svf_g, svf_k),
-        tone: SonaToneWeights4::lp_only(),
+        tone: SonaToneFoldedBlock0::from_weights(&SonaToneWeights4::lp_only()),
         lru: SonaParaLruDuhemCoeffs4::from_clamped(
             GpuVec4::splat(0.95),
             GpuVec4::splat(0.25),
@@ -58,11 +59,17 @@ fn main() {
         two_svf_g: svf_g.add(svf_g),
         svf_k_nl: GpuVec4::zero(),
         rect_sign: GpuVec4::splat(1.0),
-        sag_depth: GpuVec4::splat(0.1),
+        g0: GpuVec4::splat(0.9),
+        g_inf: GpuVec4::splat(1.1),
+        d_pre: GpuVec4::splat(0.1),
+        se_w_sq: GpuVec4::splat(0.25),
+        se_d_bus: GpuVec4::splat(0.1),
         adaa_drive: GpuVec4::splat(1.25),
         lru_bias_drive: GpuVec4::splat(0.05),
+        lin_mix: GpuVec4::zero(),
         wavefolder_mix: GpuVec4::splat(0.2),
         glu_mix: GpuVec4::splat(0.15),
+        out_gain: GpuVec4::splat(1.0),
     };
     let mut core_state = SonaBlockStateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
     let mut prev_wf_in = GpuVec4::zero();
@@ -103,7 +110,7 @@ fn main() {
 
         let core_in_l = GpuVec4::splat(vm_in[0] + 0.10 * op_p.features[0]);
         let core_in_r = GpuVec4::splat(vm_in[1] + 0.10 * op_p.features[1]);
-        let core_out = step_core_quad_stereo8(
+        let core_out = step_core_quad_v4_stereo8(
             InterleavedStereo8 {
                 left: core_in_l,
                 right: core_in_r,
@@ -111,11 +118,11 @@ fn main() {
             &mut core_state,
             &core_params,
         );
-        let (wf_l, wf_r) = eval_c2_wavefolder_adaa_vec4(prev_wf_in, core_out.adaa_odd.left);
-        prev_wf_in = core_out.adaa_odd.left;
+        let (wf_l, wf_r) = eval_c2_wavefolder_adaa_vec4(prev_wf_in, core_out.o_tilde.left);
+        prev_wf_in = core_out.o_tilde.left;
 
-        let drive_l = 0.25 * (core_out.adaa_odd.left.add(wf_l)).to_array()[0];
-        let drive_r = 0.25 * (core_out.adaa_odd.right.add(wf_r)).to_array()[0];
+        let drive_l = 0.25 * (core_out.o_tilde.left.add(wf_l)).to_array()[0];
+        let drive_r = 0.25 * (core_out.o_tilde.right.add(wf_r)).to_array()[0];
         let vm_out = step_kautz_quad_vec4(&mut kautz, drive_l, drive_r);
 
         let ports_out = patchbay.route_post_vm([vm_out.0, vm_out.1], dry_tap, send_out);

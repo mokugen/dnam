@@ -490,7 +490,7 @@ fn test_deterministic_live_and_master_null_identity_across_control_windows() {
     a0.transport_lite = make_transport_quad(0);
     a0.linear_readout_lite.direct_s2_u_gain = [F32::new(0.5), F32::new(0.5)];
     a0.control_bus_lite.tank_dry_mix_fp16 = U16::new(f32_to_fp16(1.0));
-    a0.control_bus_lite.lfo_dphi_train = [F32::new(0.05), F32::new(-0.03)];
+    a0.control_bus_lite.lfo_dphi_train = [F32::new(0.05), F32::new(0.03)];
 
     let bin = super::helpers::encode_lite_fixture(&a0, DNBN_FLAG_STEREO_OUT, 0.99, &[], None);
     let (in_l, in_r) = stereo_test_signal(128, 19);

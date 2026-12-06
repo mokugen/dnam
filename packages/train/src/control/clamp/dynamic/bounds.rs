@@ -183,7 +183,6 @@ pub fn compute_dynamic_excursion_bounds_67_for_tier(
     let beta0 = decode_skew_abs_fp16(view.arena0.control_bus_lite.lfo_skew_fp16[0].get());
     let beta1 = decode_skew_abs_fp16(view.arena0.control_bus_lite.lfo_skew_fp16[1].get());
     let m_lfo_01 = [1.0 + beta0, 1.0, 1.0 + beta1, 1.0];
-    let m_max = [1.0 + beta0, 1.0, 1.0 + beta1, 1.0, 1.0, 1.0, 1.0, 1.0];
 
     let mut gra_base =
         dnam_vm::control::gra::GraBaseWeights::zeros(dnam_vm::control::gra::GraTierProfile::Lite);
@@ -208,21 +207,7 @@ pub fn compute_dynamic_excursion_bounds_67_for_tier(
     } else if gra_base.active {
         compute_gra_weights_excursion_bounds_67(&gra_base, &m_lfo_01)
     } else {
-        let mut delta = [0.0_f64; GRA_OUT_DELTA_DIM];
-        for (r, d) in delta.iter_mut().enumerate().take(16) {
-            let row = &view.arena0.control_bus_lite.w_ctrl[r];
-            let mut sum = 0.0_f64;
-            for j in 0..8 {
-                let w = f64::from(row[8 + j].get());
-                if !w.is_finite() {
-                    sum = f64::INFINITY;
-                    break;
-                }
-                sum += w.abs() * m_max[j];
-            }
-            *d = sum;
-        }
-        delta
+        [0.0_f64; GRA_OUT_DELTA_DIM]
     }
 }
 
@@ -269,27 +254,6 @@ pub fn compute_dynamic_excursion_bounds_32(view: &DnamBinView<'_>) -> [f64; STAG
     delta
 }
 
-#[inline]
-fn eval_row_static(
-    w_row: &[f32; 16],
-    w_ultra_row: Option<&[f32; 4]>,
-    q0: &[f32; 4],
-    q1: &[f32; 4],
-    qu: Option<&[f32; 4]>,
-) -> f64 {
-    let mut v = [0.0_f32; 4];
-    for lane in 0..4 {
-        let s0 = w_row[lane] * q0[lane];
-        let s1 = w_row[4 + lane] * q1[lane];
-        let su = match (w_ultra_row, qu) {
-            (Some(wu), Some(u)) => wu[lane] * u[lane],
-            _ => 0.0_f32,
-        };
-        v[lane] = (s0 + s1) + su;
-    }
-    f64::from((v[0] + v[1]) + (v[2] + v[3]))
-}
-
 /// Evaluates purely static `ControlBus(u)` dispatch targets (`q2 = q3 = ou = 0`, zero resting LFO
 /// leakage) across all `67` `GRA` output rows and static 8-D stage sensitivity vector (`static_z_stage`)
 /// (`ref[train.audit.phase3.clamp-dynamic]`).
@@ -301,7 +265,6 @@ pub fn eval_static_control_bus_targets_67(
     bus.is_dirty = true;
     bus.clamp_and_eval_static_if_dirty();
 
-    let q0 = bus.z_head;
     let q1 = bus.ctrl_basis_4;
     let is_ultra = matches!(bus.tier, Tier::Ultra);
     let qu = if is_ultra {
@@ -317,12 +280,6 @@ pub fn eval_static_control_bus_targets_67(
         for (slot, dst) in targets.iter_mut().enumerate() {
             *dst = f64::from(bus.gra_cache.static_flat[slot]);
         }
-    } else {
-        for (r, slot_out) in targets.iter_mut().enumerate().take(16) {
-            let wu = is_ultra.then_some(&bus.w_ctrl_ultra[r]);
-            *slot_out = eval_row_static(&bus.w_ctrl[r], wu, &q0, &q1, is_ultra.then_some(&qu));
-        }
-        targets[31] = 0.0;
     }
     Ok((targets, static_z_stage))
 }

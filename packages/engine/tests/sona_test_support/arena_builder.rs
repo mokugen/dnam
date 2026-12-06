@@ -37,6 +37,56 @@ pub fn read_f32(buf: &[u8], off: usize) -> f32 {
     F32::read_from_prefix(&buf[off..]).map_or(0.0, |(v, _)| v.get())
 }
 
+pub fn build_dnam_bin_lite_with_gra_slot0(
+    header: &DnamJsonHeader,
+    a0: &Arena0LiteWire,
+    weight: f32,
+) -> Vec<u8> {
+    let mut gra =
+        dnam_vm::control::gra::GraBaseWeights::zeros(dnam_vm::control::gra::GraTierProfile::Lite);
+    gra.active = true;
+    gra.xi_dim = 1;
+    gra.has_rat_direct = true;
+    gra.w_in[0][0] = 1.0;
+    gra.w_num[1][0] = 1.0;
+    gra.w_rat_direct[0][1] = weight;
+    gra.enforce_anchor_invariant();
+    let mut gra_bytes = vec![0_u8; 4_096];
+    let n = dnam_vm::control::bus::load::wire_gra::encode_overflow_gra_stream_into(
+        Some(&gra),
+        None,
+        &mut gra_bytes,
+    )
+    .unwrap();
+    let descriptors = header
+        .compile_clamp_descriptors()
+        .expect("valid clamp descriptors");
+    let wire_ctrls: Vec<_> = descriptors.iter().map(|d| d.to_wire()).collect();
+    let tsyn = build_tsyn_entries(header);
+    encode_dnam_bin(&DnamBinBuildInput {
+        reference_sample_rate_hz: header.sample_rate_train_hz,
+        header_flags: header_dnbn_flags(header),
+        ext_ring_pow2_frames: 0,
+        ext_ring_lines: 0,
+        ext_ring_format: 0,
+        declared_max_delay_48k: 128,
+        dc_blocker_pole_5hz: header.transport.dc_blocker_pole,
+        tail_time_ms: header.io_config.tail_time_ms,
+        ro_pole_48k: header.linear_readout.ro_pole_48k,
+        switch_xfade_samples: header.transport.switch_xfade_samples,
+        content_hash_prefix: [0; 8],
+        controls: &wire_ctrls,
+        cp1_overflow: &gra_bytes[..n],
+        tsyn: &tsyn,
+        cext: None,
+        arena0: a0,
+        arena1: None,
+        arena2: None,
+        arena3: None,
+    })
+    .expect("valid .dnam-bin with GRA")
+}
+
 pub fn build_sona_header() -> DnamJsonHeader {
     let cal_anchors = vec![StructuredConditionalCurve {
         when: vec![("mode".to_string(), "warm".to_string())],

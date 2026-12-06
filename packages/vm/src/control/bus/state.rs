@@ -416,8 +416,6 @@ pub struct ControlBus<'a, B: MathBackend> {
     pub z_stage_ultra: [f32; 4],
     /// Four `Q0.192` fixed-point LFO phase accumulators (`ref[dsp.ctrl.lfo.quad-bank]`).
     pub lfo_phases_q192: [Q0_192Phase; 4],
-    /// Legacy host-rate-scaled `f32` LFO increments as raw IEEE-754 bits for oscillators `0..2`.
-    pub lfo_dphi_host_bits: [u32; 2],
     /// Wire reference `3 kHz` LFO increments `[f32; 2]` for oscillators `0..2`.
     pub lfo_dphi_train: [f32; 2],
     /// Unit phasor state `[[cos, sin]; 4]`.
@@ -430,8 +428,6 @@ pub struct ControlBus<'a, B: MathBackend> {
     pub lfo_active_mask: u8,
     /// Per-LFO modulation mode bitmask (`0 = linear-Hz/0.0 Hz Brake`, `1 = octave`).
     pub lfo_rate_oct_mask: u8,
-    /// True when the loaded `GRA` model runs the unified Quad-LFO bank.
-    pub quad_lfo_mode: bool,
     /// Strictly lower-triangular `4x4` causal LFO-FM weights `[w10, w20, w21, w30, w31, w32]`.
     pub w_lfo_fm_lt: [f32; 6],
     /// Nominal `3 kHz` inertia attack coefficients cached across sample-rate changes.
@@ -452,8 +448,6 @@ pub struct ControlBus<'a, B: MathBackend> {
     pub ctrl_dt_2pi_f64: f64,
     /// Precomputed `2^32 / host_sample_rate_hz` in `f64` (`0 FDIV` in RT tick).
     pub inv_fs_vm_q32: f64,
-    /// Cached per-host-sample `Q0.32` increments for legacy non-Quad-LFO oscillators `0..2`.
-    pub legacy_lfo_inc_vm_q32: [u32; 2],
     /// Asymmetric inertia LFO rate slew state carried between `K_ctrl` ticks.
     pub gra_lfo_rate_state: f32,
     /// Latched 4-band `SensoryQuad` envelope vector `[e_0, e_1, e_2, e_3]` (`q3`).
@@ -492,10 +486,6 @@ pub struct ControlBus<'a, B: MathBackend> {
     pub u_int_base: [[f32; 8]; 4],
     /// Ultra delta `3 × U_int[4][8]`.
     pub u_int_ultra: [[[f32; 8]; 4]; 3],
-    /// Legacy `W_ctrl[16][16]` fallback when container carries no `GRA` stream (`!gra_active`).
-    pub w_ctrl: [[f32; 16]; 16],
-    /// Legacy `W_ctrl_ultra[16][4]` fallback when `!gra_active`.
-    pub w_ctrl_ultra: [[f32; 4]; 16],
     /// Base `ControlBus v4 (GRA)` model (`Lite..Pro`: `D=8, H=8, M=8, R=4`).
     pub gra_base: GraBaseWeights,
     /// Ultra `ControlBus v4 (GRA)` model (`Ultra`: `D=16, H=16, M=16, R=8`).

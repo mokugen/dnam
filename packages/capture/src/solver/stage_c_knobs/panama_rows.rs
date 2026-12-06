@@ -181,7 +181,6 @@ mod tests {
     use dnam_train::control::{ControlKindSpec, ControlSpec, StageStabilityConstraint};
     use dnam_vm::bin::{DnamBinBuildInput, encode_dnam_bin};
     use dnam_vm::control::Cp1ContributorSlot;
-    use zerocopy::byteorder::little_endian::F32;
 
     #[test]
     fn test_panama_rows_m_max_sorting_slot12_variance_gate_and_3khz_sweep() {
@@ -196,7 +195,7 @@ mod tests {
 
         let base_bin = initialize_backbone_dnam_bin_if_needed(None).unwrap();
         let bv = DnamBinView::parse(&base_bin).unwrap();
-        let mut a0 = *bv.arena0;
+        let a0 = *bv.arena0;
         let p1 = audit_phase1_controls(
             &[ControlSpec {
                 kind: ControlKindSpec::Range {
@@ -212,14 +211,30 @@ mod tests {
             &StageStabilityConstraint::default(),
         )
         .unwrap();
-        a0.control_bus_lite.w_ctrl[0][0] = F32::new(0.5);
-        a0.control_bus_lite.w_ctrl[12][0] = F32::new(0.1); // variance = 0.01 * E[u^2] < 0.2 -> gated!
         let mut slot = Cp1ContributorSlot::zero();
         slot.control_idx = 0;
         slot.lanes = 1;
         slot.aux = 0xFF;
         slot.main_base[0][0] = 1.0;
-        let cp1_ov = dnam_engine::container::encode_cp1_shared_stream(&[slot]).unwrap();
+        let mut cp1_ov = dnam_engine::container::encode_cp1_shared_stream(&[slot]).unwrap();
+        let mut gra = dnam_vm::control::gra::GraBaseWeights::zeros(
+            dnam_vm::control::gra::GraTierProfile::Lite,
+        );
+        gra.active = true;
+        gra.xi_dim = 1;
+        gra.has_rat_direct = true;
+        gra.w_in[0][0] = 1.0;
+        gra.w_num[1][0] = 1.0;
+        gra.w_rat_direct[0][1] = 0.5;
+        gra.enforce_anchor_invariant();
+        let mut gra_buf = [0_u8; 4_096];
+        let gra_len = dnam_vm::control::bus::load::wire_gra::encode_overflow_gra_stream_into(
+            Some(&gra),
+            None,
+            &mut gra_buf,
+        )
+        .unwrap();
+        cp1_ov.extend_from_slice(&gra_buf[..gra_len]);
         let dbin = encode_dnam_bin(&DnamBinBuildInput {
             reference_sample_rate_hz: bv.header.reference_sample_rate_hz.get(),
             header_flags: bv.header.flags.get(),

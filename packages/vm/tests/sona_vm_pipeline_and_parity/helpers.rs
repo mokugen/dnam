@@ -7,6 +7,10 @@ use dnam_vm::bin::{
     DNBN_FLAG_STEREO_OUT, PIPE_CANONICAL_V4_SONA, SONA_META_SENSORY_QUAD, SONA_META_TRANSPORT_LFO,
     SONA_META_TRANSPORT_TAP_GAINS, TRANSPORT_FLAG_EXT_F32,
 };
+use dnam_vm::control::bus::load::wire_gra::{
+    encode_inline_gra0_lite, encode_overflow_gra_stream_into,
+};
+use dnam_vm::control::gra::{GraBaseWeights, GraTierProfile, GraUltraWeights};
 use dnam_vm::math::{TANK_DC_BLOCKER_48K_F32, f32_to_fp16};
 use dnam_vm::{
     Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire,
@@ -17,6 +21,34 @@ use dnam_vm::{
 };
 use zerocopy::byteorder::little_endian::{F32, U16, U32};
 use zerocopy::{FromZeros, IntoBytes};
+
+pub(crate) fn encode_gra_lite_inline(
+    a0_cb: &mut dnam_vm::Arena0ControlBusWire,
+    slot_weights: &[(usize, f32)],
+) {
+    let mut gra = GraBaseWeights::zeros(GraTierProfile::Lite);
+    gra.active = true;
+    gra.xi_dim = 1;
+    gra.w_in[0][0] = 1.0;
+    gra.w_num[1][0] = 1.0;
+    for &(slot, w) in slot_weights {
+        gra.v_proto[1][slot] = w;
+    }
+    gra.enforce_anchor_invariant();
+    let _ = encode_inline_gra0_lite(&gra, 16, false, a0_cb).unwrap();
+}
+
+pub(crate) fn encode_gra_overflow_env_slot0(val: f32) -> Vec<u8> {
+    let mut gra = GraBaseWeights::zeros(GraTierProfile::Lite);
+    gra.active = true;
+    gra.dyn_gate.w_env_base = [1.0, 0.0, 0.0, 0.0];
+    gra.dyn_gate.dyn_to_out[0][4] = val;
+    gra.enforce_anchor_invariant();
+    let mut buf = vec![0_u8; 4_096];
+    let n = encode_overflow_gra_stream_into(Some(&gra), None, &mut buf).unwrap();
+    buf.truncate(n);
+    buf
+}
 
 pub(crate) fn le_f32<const N: usize>(vals: [f32; N]) -> [F32; N] {
     core::array::from_fn(|i| F32::new(vals[i]))
@@ -60,6 +92,37 @@ pub(crate) fn stereo_test_signal(len: usize, seed: u32) -> (Vec<f32>, Vec<f32>) 
         in_r.push(r);
     }
     (in_l, in_r)
+}
+
+pub(crate) fn encode_lite_fixture_with_overflow(
+    arena0: &Arena0LiteWire,
+    header_flags: u16,
+    ro_pole_48k: f32,
+    controls: &[dnam_vm::bin::ControlClampDescriptorWire],
+    cp1_overflow: &[u8],
+) -> Vec<u8> {
+    encode_dnam_bin(&DnamBinBuildInput {
+        reference_sample_rate_hz: 48_000,
+        header_flags,
+        ext_ring_pow2_frames: 0,
+        ext_ring_lines: 0,
+        ext_ring_format: 0,
+        declared_max_delay_48k: 128,
+        dc_blocker_pole_5hz: TANK_DC_BLOCKER_48K_F32,
+        tail_time_ms: 0.0,
+        ro_pole_48k,
+        switch_xfade_samples: 0,
+        content_hash_prefix: [0; 8],
+        controls,
+        cp1_overflow,
+        tsyn: &[],
+        cext: None,
+        arena0,
+        arena1: None,
+        arena2: None,
+        arena3: None,
+    })
+    .expect("encode Lite fixture")
 }
 
 pub(crate) fn encode_lite_fixture(
@@ -380,15 +443,6 @@ pub(crate) fn build_full_pipeline_ultra_fixture() -> Vec<u8> {
     a0.control_bus_lite.lfo_dphi_train = le_f32([0.004, 0.009]);
     a0.control_bus_lite.lfo_skew_fp16 = fp16_arr([0.25, -0.25]);
     a0.control_bus_lite.tank_dry_mix_fp16 = fp16_val(0.65);
-    for &(r, c, v) in &[
-        (0, 0, 0.18),
-        (1, 1, 0.12),
-        (10, 0, 0.10),
-        (14, 2, 0.08),
-        (15, 8, 0.05),
-    ] {
-        a0.control_bus_lite.w_ctrl[r][c] = F32::new(v);
-    }
     a0.control_bus_lite.u_int_base[0][0] = F32::new(0.15);
     a0.control_bus_lite.u_int_base[0][1] = F32::new(-0.10);
     for q in 0..4 {
@@ -467,7 +521,6 @@ pub(crate) fn build_full_pipeline_ultra_fixture() -> Vec<u8> {
     a3.conv_kautz_ultra = [make_kautz_block(6), make_kautz_block(7)];
     a3.transport_ultra[0] = make_transport_quad(3);
     populate_ro_words(&mut a3.linear_readout_ultra.w_ro_and_mods_fp16, 40, true);
-    a3.control_bus_ultra_delta.w_ctrl_ultra[0][0] = F32::new(0.08);
     write_f32_slice(
         &mut a3.control_bus_ultra_delta.gra_ultra_delta,
         0,
@@ -507,8 +560,52 @@ pub(crate) fn build_full_pipeline_ultra_fixture() -> Vec<u8> {
         declared_max: F32::new(2_000.0),
     }];
 
-    // Row 13 -> slot 13 (op_t_g_loop_delta): ctrl 1 modulates g_loop via q16_basis[0] (col 4).
-    a0.control_bus_lite.w_ctrl[13][4] = F32::new(0.25);
+    let mut base_gra = GraBaseWeights::zeros(GraTierProfile::Lite);
+    base_gra.active = true;
+    base_gra.xi_dim = 4;
+    base_gra.has_rat_direct = true;
+    base_gra.w_in[0][0] = 1.0;
+    base_gra.w_in[1][2] = 1.0;
+    base_gra.w_in[2][3] = 1.0;
+    base_gra.w_num[1][0] = 1.0;
+    base_gra.w_num[2][1] = 1.0;
+    base_gra.w_num[3][2] = 1.0;
+    base_gra.w_rat_direct[0][1] = 0.12;
+    base_gra.w_rat_direct[1][2] = 0.12;
+    base_gra.w_rat_direct[10][1] = 0.10;
+    base_gra.w_rat_direct[13][2] = 0.25;
+    base_gra.w_rat_direct[14][1] = 0.15;
+    base_gra.w_rat_direct[14][3] = 0.30;
+    base_gra.dyn_gate.w_lfo_base = [1.0, 0.0, 0.0, 0.0];
+    base_gra.dyn_gate.dyn_to_out[15][0] = 0.05;
+    base_gra.enforce_anchor_invariant();
+
+    let mut ultra_gra = GraUltraWeights::zeros(GraTierProfile::Ultra);
+    ultra_gra.active = true;
+    ultra_gra.xi_dim = 4;
+    ultra_gra.has_rat_direct = true;
+    ultra_gra.w_in[0][0] = 1.0;
+    ultra_gra.w_in[1][2] = 1.0;
+    ultra_gra.w_in[2][3] = 1.0;
+    ultra_gra.w_num[1][0] = 1.0;
+    ultra_gra.w_num[2][1] = 1.0;
+    ultra_gra.w_num[3][2] = 1.0;
+    for (dst, src) in ultra_gra
+        .w_rat_direct
+        .iter_mut()
+        .zip(base_gra.w_rat_direct.iter())
+    {
+        dst[..8].copy_from_slice(src);
+    }
+    ultra_gra.w_rat_direct[0][1] += 0.08;
+    ultra_gra.dyn_gate.w_lfo_base = [1.0, 0.0, 0.0, 0.0];
+    ultra_gra.dyn_gate.dyn_to_out[15][0] = 0.05;
+    ultra_gra.enforce_anchor_invariant();
+
+    let mut gra_stream = vec![0_u8; 16_384];
+    let gra_len =
+        encode_overflow_gra_stream_into(Some(&base_gra), Some(&ultra_gra), &mut gra_stream)
+            .unwrap();
 
     encode_dnam_bin(&DnamBinBuildInput {
         reference_sample_rate_hz: 48_000,
@@ -523,7 +620,7 @@ pub(crate) fn build_full_pipeline_ultra_fixture() -> Vec<u8> {
         switch_xfade_samples: 64,
         content_hash_prefix: [1, 2, 3, 4, 5, 6, 7, 8],
         controls: &controls,
-        cp1_overflow: &[],
+        cp1_overflow: &gra_stream[..gra_len],
         tsyn: &tsyn,
         cext: None,
         arena0: &a0,

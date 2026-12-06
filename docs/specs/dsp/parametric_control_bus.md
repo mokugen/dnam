@@ -100,6 +100,8 @@ Preallocated single-producer single-consumer queues linearize acceptance via one
 
 The cold 3 kHz control plane hosts four independent `Q0.192` oscillators gated by `lfo_active_mask` (zero extra CPU cycles for inactive bits) with zero growth in hot L1D working memory (`ADR-0028`). Each active oscillator emits skewed cosine `q_lfo[2j] = c_j + beta_j * (2 c_j^2 - 1)` and sine `q_lfo[2j + 1] = s_j` for skew in [-1.0, 1.0], combining with `q_env` into a 12-channel dynamic basis.
 
+Runtime ControlBus execution runs solely through this unified 4-oscillator Q0.192 Quad-LFO bank; the legacy 2-oscillator fallback path is retired. Non-extended containers execute oscillators 0..2 with lfo_active_mask set to 0x03, lfo_base_hz 0..2 derived from lfo_dphi_train, and zero-cycle inactive skip on oscillators 2..3.
+
 Asymmetric acceleration and deceleration time constants (0.33 ms..21.85 s at 3 kHz, `<= 2.2%` quantization error) derive at compile time from a 256-entry logarithmic lookup table (`q = 255` -> 1.0 instantaneous, `q = 0` -> 2^-16), rescaled once on cold setup in IEEE-754 binary64 (44.1..192 kHz) so ramp times stay invariant across host rates (0 divisions, 0 math libraries):
 
 $$\alpha_{3\text{k}}(q) = 2^{-16 (255 - q) / 255}, \qquad \alpha_{\text{eff}}(q) = 1 - \big(1 - \alpha_{3\text{k}}(q)\big)^{3000.0 / f_{\text{ctrl}}}$$
@@ -303,6 +305,8 @@ Cold init and reset zero `lfo_phases_q192`, `rate_delta_state[0..4]`, and `env_s
 `r[dsp.ctrl.dispatch.matrix]`
 
 Every tier evaluates ControlBus v4 GRA over CP1 (`z_head[0..4]` + unrotated `h_0`), SwiGLU + Padé-[1/1], anchored 1.5-Entmax, and the bilinear gate to emit 4-frame micro-ramped `stage_targets[0..32]` (`slot 31 L/R` stereo AM), `z_stage`, `z_head`, `g_edge[0..6]`, and `op_t_q[0..16]`.
+
+Legacy W_ctrl and W_ctrl_ultra runtime dispatch fallback is retired. Containers without active GRA tables emit 0.0 across stage_targets, slot31_r, g_edge, and op_t_q, while `.dnam` arenas preserve wire w_ctrl and w_ctrl_ultra fields solely for SO(4) gauge and Role A/B Tardos forensic provenance ([dnam_binary_format.md](../containers/dnam_binary_format.md)).
 
 Non-recursive send safety is enforced structurally by $S_{\text{ret}\to\text{send}} = 0$ in the host-shell patchbay, while all ramped targets (`stage_targets[0..32]`, `z_stage[0..8]`, `z_head[0..8]`, `g_edge[0..6]`, and `op_t_q[0..16]`) update once per 4-frame microchunk (`alpha_chunk = 4 / K_ctrl = 0.25`, [§3.2](#32-division-free-linear-micro-ramping)).
 

@@ -484,13 +484,14 @@ mod tests {
         let base_view = DnamBinView::parse(&base_bytes).unwrap();
         let mut a0 = *base_view.arena0;
         let mut a3 = *base_view.arena3.unwrap();
+        let mut cp1_ov = Vec::new();
         if delay_mod_weight != 0.0 && !descs.is_empty() {
             let mut slot0 = Cp1ContributorSlot::zero();
             slot0.control_idx = 0;
             slot0.ctrl_kind = 0;
             slot0.lanes = 1;
             slot0.main_base[0][4] = 1.0;
-            pack_cp1_slots_into_wire(
+            cp1_ov = pack_cp1_slots_into_wire(
                 &[slot0],
                 descs.len(),
                 true,
@@ -498,7 +499,24 @@ mod tests {
                 &mut a3.control_bus_ultra_delta,
             )
             .unwrap();
-            a0.control_bus_lite.w_ctrl[12][4] = F32::new(delay_mod_weight);
+            let mut gra = dnam_vm::control::gra::GraBaseWeights::zeros(
+                dnam_vm::control::gra::GraTierProfile::Lite,
+            );
+            gra.active = true;
+            gra.xi_dim = 1;
+            gra.has_rat_direct = true;
+            gra.w_in[0][0] = 1.0;
+            gra.w_num[1][0] = 1.0;
+            gra.w_rat_direct[12][1] = delay_mod_weight;
+            gra.enforce_anchor_invariant();
+            let mut gra_buf = [0_u8; 4_096];
+            let gra_len = dnam_vm::control::bus::load::wire_gra::encode_overflow_gra_stream_into(
+                Some(&gra),
+                None,
+                &mut gra_buf,
+            )
+            .unwrap();
+            cp1_ov.extend_from_slice(&gra_buf[..gra_len]);
         }
         let input = DnamBinBuildInput {
             reference_sample_rate_hz: 48_000,
@@ -513,7 +531,7 @@ mod tests {
             switch_xfade_samples: 64,
             content_hash_prefix: [0; 8],
             controls: &descs,
-            cp1_overflow: &[],
+            cp1_overflow: &cp1_ov,
             tsyn: &[],
             cext: base_view.cext,
             arena0: &a0,

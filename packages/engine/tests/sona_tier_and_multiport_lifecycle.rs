@@ -41,7 +41,7 @@ use dnam_kernels::{
     FULL_SPEC, GpuVec4, HilbertH1Kernel, KernelVec4, LITE_SPEC, OpNPreHotState, PRO_SPEC,
     QuadratureHysteresis2D, T1DcBlockerKernel, T1SubHarmonicKernel, ULTRA_SPEC,
     eval_c2_wavefolder_adaa_vec4, f32_to_fp16, fp16_to_f32, prewarp_tan_pi_f_over_fs_f32,
-    read_pitch_grain_m2_f32, step_sona_block_stereo8,
+    read_pitch_grain_m2_f32, step_core_quad_v4_stereo8,
 };
 use dnam_vm::bin::{
     Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire,
@@ -393,13 +393,11 @@ fn test_sona_constructors_calibration_roles_cext_isomorphism_and_dau1() {
         assert!((side2 - 2.0 * side1).abs() < 1e-5);
     }
 
-    // Legacy CEXT dispatch chunk is retired in v4.0 (rejected fail-closed), while W_ctrl
+    // Legacy CEXT dispatch chunk is retired in v4.0 (rejected fail-closed), while `GRA`
     // dynamic dispatch alters processed audio.
     let hdr_wctrl = build_sona_header();
     let (a0_base, _a1, _a2, _a3) =
         build_sona_wires(&hdr_wctrl.controls_schema, Tier::Lite, false, false, true);
-    let mut a0_mod = a0_base;
-    a0_mod.control_bus_lite.w_ctrl[0][0] = zerocopy::byteorder::little_endian::F32::new(0.85);
     let cext = build_cext_dispatch();
     let descriptors = hdr_wctrl.compile_clamp_descriptors().unwrap();
     let wire_ctrls: Vec<_> = descriptors.iter().map(|d| d.to_wire()).collect();
@@ -435,13 +433,7 @@ fn test_sona_constructors_calibration_roles_cext_isomorphism_and_dau1() {
         None,
         &[],
     );
-    let dbin_mod = build_dnam_bin_from_header_wires(
-        &hdr_wctrl,
-        Tier::Lite,
-        (&a0_mod, None, None, None),
-        None,
-        &[],
-    );
+    let dbin_mod = arena_builder::build_dnam_bin_lite_with_gra_slot0(&hdr_wctrl, &a0_base, 0.85);
     let c_base = build_dnam_container_from_dnam_bin(&mut hdr_wctrl.clone(), &dbin_base).unwrap();
     let c_mod = build_dnam_container_from_dnam_bin(&mut hdr_wctrl.clone(), &dbin_mod).unwrap();
     let mut eng_nc = DnamEngine::<ScalarBackend>::from_bytes(&c_base, Tier::Lite, 48_000).unwrap();
@@ -676,7 +668,7 @@ fn test_operators_zerocopy_wires_kernels_guards_and_seven_families() {
     assert!(g.is_finite() && g > 0.06 && g < 0.07);
     let (wf_o, wf_e) = eval_c2_wavefolder_adaa_vec4(GpuVec4::splat(0.1), GpuVec4::splat(0.5));
     assert!(wf_o.0[0].is_finite() && wf_e.0[0] >= 0.0);
-    let _ = step_sona_block_stereo8::<<DefaultMathBackend as dnam_vm::math::MathBackend>::Stereo8>
+    let _ = step_core_quad_v4_stereo8::<<DefaultMathBackend as dnam_vm::math::MathBackend>::Stereo8>
         as fn(_, _, _) -> _;
 
     let mut acc = ExactIntFactorAccumulator::new(2);

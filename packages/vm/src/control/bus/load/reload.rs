@@ -15,8 +15,8 @@ use super::{
 };
 
 impl<'a, B: MathBackend> ControlBus<'a, B> {
-    /// Reloads all descriptors, `CP1` contributors, `"TSYN"` rows, `GRA` / legacy dispatch
-    /// matrices, and LFO parameters in-place from `view` (`0` heap allocations, `0` drops,
+    /// Reloads all descriptors, `CP1` contributors, `"TSYN"` rows, `GRA` dispatch
+    /// weights, and LFO parameters in-place from `view` (`0` heap allocations, `0` drops,
     /// fail-closed capacity).
     pub fn reload_from_dnam_bin_in_place(
         &mut self,

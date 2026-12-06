@@ -1,10 +1,10 @@
 //! Control stride derivation (`K_ctrl(44.1k) = 16`, 4-frame aligned), micro-ramp chunk math,
-//! un-ramped Kautz/Psi slot classification, and legacy `W_ctrl` fallback (`#![no_std]`,
-//! `#![forbid(unsafe_code)]`, deterministic `GRA`, zero `CEXT`).
+//! and un-ramped Kautz/Psi slot classification (`#![no_std]`, `#![forbid(unsafe_code)]`,
+//! deterministic `GRA`, zero `CEXT`).
 
 #![forbid(unsafe_code)]
 
-use crate::math::{MathBackend, SimdVec4, rcp_nr6_f64, round_f64};
+use crate::math::{rcp_nr6_f64, round_f64};
 
 /// Number of base `stage_targets` slots (`slot 31` carries `L` stereo AM delta).
 pub const STAGE_TARGET_SLOTS: usize = 32;
@@ -66,56 +66,6 @@ pub fn micro_ramp_alpha_chunk(ctrl_stride: u32) -> f32 {
     }
     let alpha = (f64::from(MICRO_RAMP_FRAMES) * rcp_nr6_f64(f64::from(ctrl_stride))) as f32;
     alpha.clamp(0.0, 1.0)
-}
-
-#[inline(always)]
-fn any_nonzero_f32_4(v: &[f32; 4]) -> bool {
-    v[0] != 0.0 || v[1] != 0.0 || v[2] != 0.0 || v[3] != 0.0
-}
-
-/// Legacy `W_ctrl` fallback dynamic input vectors (`q0..q3`, `qu`) when no `GRA` weights are active.
-pub(crate) struct LegacyDispatchInputs<'a> {
-    pub q16_head: &'a [f32; 4],
-    pub q16_basis: &'a [f32; 4],
-    pub q16_lfo: &'a [f32; 4],
-    pub q16_env: &'a [f32; 4],
-    pub qu: &'a [f32; 4],
-    pub is_ultra: bool,
-}
-
-/// Evaluates legacy `16x16` `W_ctrl` (+ optional `Ultra` `16x4`) into `stage_targets[0..16]`,
-/// clearing `[16..32]` cleanly (zero `CEXT` matrices).
-#[inline(always)]
-pub(crate) fn eval_legacy_w_ctrl_32_inline<B: MathBackend>(
-    inputs: LegacyDispatchInputs<'_>,
-    w_ctrl: &[[f32; 16]; 16],
-    w_ctrl_ultra: &[[f32; 4]; 16],
-    stage_targets: &mut [f32; STAGE_TARGET_SLOTS],
-) {
-    let q0 = B::Vec4::load(inputs.q16_head);
-    let q1 = B::Vec4::load(inputs.q16_basis);
-    let q2 = B::Vec4::load(inputs.q16_lfo);
-    let q3 = B::Vec4::load(inputs.q16_env);
-    let v_qu = B::Vec4::load(inputs.qu);
-    let q01_active = any_nonzero_f32_4(inputs.q16_head) || any_nonzero_f32_4(inputs.q16_basis);
-    let qu_active = inputs.is_ultra && any_nonzero_f32_4(inputs.qu);
-
-    for r in 0..16 {
-        let row = &w_ctrl[r];
-        let mut acc = B::Vec4::load(&[row[8], row[9], row[10], row[11]])
-            .mul(q2)
-            .fma(B::Vec4::load(&[row[12], row[13], row[14], row[15]]), q3);
-        if q01_active {
-            acc = acc
-                .fma(B::Vec4::load(&[row[0], row[1], row[2], row[3]]), q0)
-                .fma(B::Vec4::load(&[row[4], row[5], row[6], row[7]]), q1);
-        }
-        if qu_active {
-            acc = acc.fma(B::Vec4::load(&w_ctrl_ultra[r]), v_qu);
-        }
-        stage_targets[r] = acc.horizontal_sum();
-    }
-    stage_targets[16..32].fill(0.0);
 }
 
 #[cfg(test)]

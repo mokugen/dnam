@@ -405,14 +405,6 @@ reason = "Owned and verified by packages/kernels (PolyADAA1 rail-crossing branch
 scope = "out-of-scope"
 reason = "Owned and verified by packages/kernels (PolyADAA1 linear residual)"
 
-[rules."dsp.op-n.polyadaa.bspline-ac"]
-scope = "out-of-scope"
-reason = "Owned and verified by packages/kernels (PolyADAA1 B-spline AC kernel)"
-
-[rules."dsp.op-n.polyadaa.drive-bank"]
-scope = "out-of-scope"
-reason = "Owned and verified by packages/kernels (PolyADAA1 drive bank)"
-
 [rules."dsp.op-n.wavefolder.cubic-c2"]
 scope = "out-of-scope"
 reason = "Owned and verified by packages/kernels (C2 cubic wavefolder)"
@@ -643,7 +635,7 @@ reason = "Owned and verified by packages/vm (ControlBus dynamic modulators)"
 
 [rules."dsp.ctrl.dispatch.matrix"]
 scope = "out-of-scope"
-reason = "Owned and verified by packages/vm (ControlBus W_ctrl dispatch matrix)"
+reason = "Owned and verified by packages/vm (ControlBus v4 GRA dispatch matrix)"
 
 [rules."dsp.ctrl.dispatch.modulation-laws"]
 scope = "out-of-scope"
@@ -1001,7 +993,7 @@ reason = "Nested 4-tier VarPro uplo='U' Cholesky and LTAS KKT solver owned by pa
 
 [rules."train.pipeline.control-projection-fit"]
 scope = "out-of-scope"
-reason = "Parallel multi-knob 3 kHz CP1/U_int/W_ctrl control-bus and W_readout projection solver owned by packages/capture"
+reason = "Parallel multi-knob 3 kHz CP1/U_int/GRA control-bus and W_readout projection solver owned by packages/capture"
 
 [rules."train.pipeline.host-parity-and-export"]
 scope = "out-of-scope"

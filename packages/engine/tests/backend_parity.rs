@@ -13,7 +13,7 @@ mod arena_builder;
 use arena_builder::build_sona_extended_container;
 use dnam_engine::engine::EngineBackend;
 use dnam_engine::{DnamEngine, DynamicDnamEngine, FtzDazGuard, Tier};
-use dnam_kernels::{StereoVec8, f32_to_fp16, fp16_to_f32, step_sona_block_stereo8};
+use dnam_kernels::{StereoVec8, f32_to_fp16, fp16_to_f32, step_core_quad_v4_stereo8};
 use dnam_vm::math::{BackendKind, DefaultMathBackend, MathBackend, ScalarBackend, SimdVec4};
 
 /// verify[arch.simd.two-level-traits]
@@ -336,7 +336,8 @@ fn exercise_math_backend<B: EngineBackend>() {
     assert_eq!(kr.to_array(), sr.to_array());
     let kv_sum = B::Stereo8::splat_lr(0.25, -0.25).horizontal_sum_lr();
     assert_eq!(kv_sum, (1.0, -1.0));
-    let _ = step_sona_block_stereo8::<B::Stereo8> as fn(_, _, _) -> _;
+    let _ = step_core_quad_v4_stereo8::<<DefaultMathBackend as dnam_vm::math::MathBackend>::Stereo8>
+        as fn(_, _, _) -> _;
 }
 
 #[test]

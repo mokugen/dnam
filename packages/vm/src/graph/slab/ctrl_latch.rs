@@ -391,12 +391,23 @@ mod tests {
         a0.control_bus_lite.gra_lite[..4].copy_from_slice(F32::new(1.0).as_bytes());
         a0.control_bus_lite.gra_lite[32..36].copy_from_slice(F32::new(1.0).as_bytes());
         a0.control_bus_lite.gra_lite[36..40].copy_from_slice(F32::new(1.0).as_bytes());
-        a0.control_bus_lite.w_ctrl[2][4] = F32::new(0.6);
-        a0.control_bus_lite.w_ctrl[2][8] = F32::new(0.25);
-        a0.control_bus_lite.w_ctrl[6][4] = F32::new(-0.5);
-        a0.control_bus_lite.w_ctrl[6][8] = F32::new(-0.2);
-        a0.control_bus_lite.w_ctrl[15][4] = F32::new(0.8);
-        a0.control_bus_lite.w_ctrl[15][8] = F32::new(0.35);
+        let mut gra =
+            crate::control::gra::GraBaseWeights::zeros(crate::control::gra::GraTierProfile::Lite);
+        gra.active = true;
+        gra.xi_dim = 1;
+        gra.w_in[0][0] = 1.0;
+        gra.w_num[1][0] = 1.0;
+        gra.v_proto[1][2] = 0.6;
+        gra.v_proto[1][6] = -0.5;
+        gra.v_proto[1][15] = 0.8;
+        gra.enforce_anchor_invariant();
+        let _ = crate::control::bus::load::wire_gra::encode_inline_gra0_lite(
+            &gra,
+            16,
+            false,
+            &mut a0.control_bus_lite,
+        )
+        .unwrap();
 
         let desc = ControlClampDescriptor::range(0.0, 1.0, 0.85, 1, [0.0; 3]).to_wire();
         let input = DnamBinBuildInput {

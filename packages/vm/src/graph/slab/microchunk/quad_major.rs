@@ -529,8 +529,22 @@ mod tests {
         a0.transport_lite.wet_tap_r_fp16 = [U16::new(f32_to_fp16(0.2)); 4];
         a0.control_bus_lite.tank_dry_mix_fp16 = U16::new(f32_to_fp16(0.85));
         a0.control_bus_lite.lfo_dphi_train = [F32::new(0.004), F32::new(0.009)];
-        a0.control_bus_lite.w_ctrl[0][0] = F32::new(0.12);
-        a0.control_bus_lite.w_ctrl[15][8] = F32::new(0.05);
+        let mut gra =
+            crate::control::gra::GraBaseWeights::zeros(crate::control::gra::GraTierProfile::Lite);
+        gra.active = true;
+        gra.xi_dim = 1;
+        gra.w_in[0][0] = 0.5;
+        gra.w_num[1][0] = 1.0;
+        gra.v_proto[1][0] = 0.12;
+        gra.v_proto[1][15] = 0.05;
+        gra.enforce_anchor_invariant();
+        let _ = crate::control::bus::load::wire_gra::encode_inline_gra0_lite(
+            &gra,
+            16,
+            false,
+            &mut a0.control_bus_lite,
+        )
+        .unwrap();
 
         let mut a1 = Arena1FullDeltaWire::new_zeroed();
         a1.core_quads[0] = a0.core_quads[0];

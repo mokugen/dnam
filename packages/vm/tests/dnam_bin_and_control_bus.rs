@@ -14,6 +14,13 @@ use dnam_vm::control::bus::laws::{
     eval_crossbar_wet_scale, eval_op_t_freeze_mix_eff, eval_sensory_vca_bias_slot30,
     eval_svf_g_oct, eval_transport_dry_mix_stage,
 };
+use dnam_vm::control::bus::load::wire_gra::{
+    encode_inline_gra0_lite, encode_overflow_gra_stream_into,
+};
+use dnam_vm::control::bus::state::{
+    RAMP_OFF_G_EDGE, RAMP_OFF_OP_T_Q, RAMP_OFF_SLOT31_R, RAMP_OFF_Z_HEAD, RAMP_OFF_Z_STAGE,
+};
+use dnam_vm::control::gra::{GraBaseWeights, GraTierProfile};
 use dnam_vm::math::{exp2_signed_oct_f32, f32_to_fp16};
 use dnam_vm::{
     Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, ControlBus, ControlBusBacking,
@@ -71,18 +78,22 @@ fn build_rich_ultra_fixture(
     let c2 = ControlClampDescriptor::switch(2, 0b11, 0);
     let controls = [c0.to_wire(), c1.to_wire(), c2.to_wire()];
 
-    // Define base main_base[0][0..8], v_base[4], w_ctrl[16][16], u_int_base[4][8].
+    // Define base main_base[0][0..8], v_base[4], u_int_base[4][8], and GRA weights.
     let mut main_b0 = [0.4_f32, -0.2, 0.1, 0.3, 0.25, -0.15, 0.05, 0.2];
     let mut main_b1 = [-0.3_f32, 0.2, 0.15, -0.1, 0.1, 0.2, -0.25, 0.05];
     let mut u_int_b = [[0.0_f32; 4]; 4];
     u_int_b[0] = [0.2, -0.1, 0.05, 0.15];
 
-    let mut w_ctrl = [[0.0_f32; 16]; 16];
-    w_ctrl[0][0] = 0.5;
-    w_ctrl[0][1] = -0.25;
-    w_ctrl[0][4] = 0.3;
-    w_ctrl[13][0] = 0.2;
-    w_ctrl[15][4] = 0.4;
+    let mut base_gra = GraBaseWeights::zeros(GraTierProfile::Lite);
+    base_gra.active = true;
+    base_gra.xi_dim = 2;
+    base_gra.w_in[0][0] = 0.6;
+    base_gra.w_in[1][1] = 0.5;
+    base_gra.w_num[1][0] = 1.0;
+    base_gra.v_proto[1][0] = 0.5;
+    base_gra.v_proto[1][13] = 0.4;
+    base_gra.v_proto[1][15] = 0.6;
+    base_gra.enforce_anchor_invariant();
 
     if let Some(q) = rot_q_buyer {
         let rot4 = |v: &mut [f32]| {
@@ -97,9 +108,6 @@ fn build_rich_ultra_fixture(
         for f in 0..4 {
             rot4(&mut u_int_b[f]);
         }
-        for row in &mut w_ctrl {
-            rot4(row);
-        }
     }
 
     for f in 0..4 {
@@ -107,12 +115,6 @@ fn build_rich_ultra_fixture(
             a0.control_bus_lite.u_int_base[f][d] = F32::new(u_int_b[f][d]);
         }
     }
-    for r in 0..16 {
-        for c in 0..16 {
-            a0.control_bus_lite.w_ctrl[r][c] = F32::new(w_ctrl[r][c]);
-        }
-    }
-    a3.control_bus_ultra_delta.w_ctrl_ultra[0][0] = F32::new(0.25);
 
     // Inline CP1: 2 contributors (ctrl 0 and ctrl 1).
     let mut s0_base = [0.0_f32; 13];
@@ -156,6 +158,9 @@ fn build_rich_ultra_fixture(
         for &v in s0_ultra.iter().chain(s1_ultra.iter()) {
             cp1_stream.extend_from_slice(F32::new(v).as_bytes());
         }
+        let mut gra_buf = [0_u8; 4_096];
+        let gra_len = encode_overflow_gra_stream_into(Some(&base_gra), None, &mut gra_buf).unwrap();
+        cp1_stream.extend_from_slice(&gra_buf[..gra_len]);
     } else {
         a0.control_bus_lite.cp1_dir.cp1_dir_count = U16::new(2);
         a0.control_bus_lite.cp1_dir.entries[0] = [0, 1, 0xFF];
@@ -172,6 +177,7 @@ fn build_rich_ultra_fixture(
             .copy_from_slice(F32::new(0.3).as_bytes());
         a3.control_bus_ultra_delta.gra_ultra_delta[32..36]
             .copy_from_slice(F32::new(0.1).as_bytes());
+        let _ = encode_inline_gra0_lite(&base_gra, 16, false, &mut a0.control_bus_lite).unwrap();
     }
 
     let tsyn = [
@@ -654,15 +660,22 @@ fn test_dnam_bin_parse_bind_and_strip_error_paths() {
 fn test_control_bus_m10b_skewed_lfo_ou_uniform_ramping_and_table4_bounds() {
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
     a0.crossbar.cell_desc.tier_flags = U16::new(0x000F);
-    a0.control_bus_lite.lfo_dphi_train = [F32::new(0.25), F32::new(-0.25)];
+    a0.control_bus_lite.lfo_dphi_train = [F32::new(0.25), F32::new(0.25)];
     // Extreme wire lfo_skew clamps to [-1.0, +1.0].
     a0.control_bus_lite.lfo_skew_fp16 = [U16::new(f32_to_fp16(2.5)), U16::new(f32_to_fp16(-2.5))];
     a0.control_bus_lite.tank_dry_mix_fp16 = U16::new(0x7E00); // NaN -> Table 4 fallback 1.0
-    // Route q2[0], q2[2] into slots 0, 15 and q3[0] into slot 0, q3[3] into slot 13.
-    a0.control_bus_lite.w_ctrl[0][8] = F32::new(1.0);
-    a0.control_bus_lite.w_ctrl[15][10] = F32::new(1.0);
-    a0.control_bus_lite.w_ctrl[0][12] = F32::new(0.5);
-    a0.control_bus_lite.w_ctrl[13][15] = F32::new(-1.0);
+    // Route q2[0], q2[2] into slots 0, 15 and q3[0] into slot 0, q3[3] into slot 13 via GRA.
+    let mut gra = GraBaseWeights::zeros(GraTierProfile::Lite);
+    gra.active = true;
+    gra.dyn_gate.w_lfo_base = [1.0, 0.0, 1.0, 0.0];
+    gra.dyn_gate.w_env_base = [1.0, 0.0, 0.0, 1.0];
+    gra.dyn_gate.dyn_to_out[0][0] = 1.0;
+    gra.dyn_gate.dyn_to_out[15][2] = 1.0;
+    gra.dyn_gate.dyn_to_out[0][4] = 0.5;
+    gra.dyn_gate.dyn_to_out[13][7] = -1.0;
+    gra.enforce_anchor_invariant();
+    let mut gra_stream = [0_u8; 4_096];
+    let gra_len = encode_overflow_gra_stream_into(Some(&gra), None, &mut gra_stream).unwrap();
 
     let a1 = Arena1FullDeltaWire::new_zeroed();
     let a2 = Arena2ProDeltaWire::new_zeroed();
@@ -681,7 +694,7 @@ fn test_control_bus_m10b_skewed_lfo_ou_uniform_ramping_and_table4_bounds() {
         switch_xfade_samples: 0,
         content_hash_prefix: [0; 8],
         controls: &[],
-        cp1_overflow: &[],
+        cp1_overflow: &gra_stream[..gra_len],
         tsyn: &[],
         cext: None,
         arena0: &a0,
@@ -700,10 +713,10 @@ fn test_control_bus_m10b_skewed_lfo_ou_uniform_ramping_and_table4_bounds() {
     assert!((bus.stage_targets[0] - 2.0).abs() < 1.0e-6);
     assert_eq!(bus.stage_targets[15], 0.0);
 
-    // Step through enough ticks for cos to sweep [-1, 1] and verify skewed q2[0] / q2[2].
+    // Step through enough ticks for cos to sweep [-1, 1] at 16 Hz and verify skewed q2[0] / q2[2].
     let (mut min_q2_0, mut max_q2_0) = (f32::INFINITY, f32::NEG_INFINITY);
     let (mut min_q2_2, mut max_q2_2) = (f32::INFINITY, f32::NEG_INFINITY);
-    for _ in 0..32 {
+    for _ in 0..200 {
         let env = [0.6, 0.2, 0.4, 0.8];
         bus.tick_control_boundary(Some(env));
         assert_eq!(bus.env_states, env);
@@ -731,4 +744,89 @@ fn test_control_bus_m10b_skewed_lfo_ou_uniform_ramping_and_table4_bounds() {
 
     let z_s = bus.z_stage();
     assert!(z_s.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn test_inactive_gra_zeroes_dispatch_targets_and_preserves_cp1_coords() {
+    let mut a0 = DnamBinBuildInput::default_arena0_lite();
+    a0.crossbar.cell_desc.tier_flags = U16::new(0x000F);
+    a0.control_bus_lite.cp1_dir.cp1_dir_count = U16::new(1);
+    a0.control_bus_lite.cp1_dir.entries[0] = [0, 1, 0xFF];
+    // Populate main_base[0..8], v_base[0] = 1.0, and non-zero legacy w_ctrl on wire.
+    a0.control_bus_lite.gra_lite[..4].copy_from_slice(F32::new(0.4).as_bytes());
+    a0.control_bus_lite.gra_lite[16..20].copy_from_slice(F32::new(-0.3).as_bytes());
+    a0.control_bus_lite.gra_lite[32..36].copy_from_slice(F32::new(1.0).as_bytes());
+    a0.control_bus_lite.w_ctrl[0][0] = F32::new(0.75);
+    let a1 = Arena1FullDeltaWire::new_zeroed();
+    let a2 = Arena2ProDeltaWire::new_zeroed();
+    let mut a3 = Arena3UltraDeltaWire::new_zeroed();
+    a3.control_bus_ultra_delta.gra_ultra_delta[0..4].copy_from_slice(F32::new(0.15).as_bytes());
+    a3.control_bus_ultra_delta.gra_ultra_delta[16..20].copy_from_slice(F32::new(0.25).as_bytes());
+    a3.control_bus_ultra_delta.gra_ultra_delta[32..36].copy_from_slice(F32::new(0.5).as_bytes());
+    a3.control_bus_ultra_delta.w_ctrl_ultra[0][0] = F32::new(0.4);
+
+    let desc = ControlClampDescriptor::range(0.0, 1.0, 0.5, 1, [0.0; 3]).to_wire();
+    let bytes = encode_dnam_bin(&DnamBinBuildInput {
+        reference_sample_rate_hz: 48_000,
+        header_flags: DNBN_FLAG_STEREO_OUT,
+        ext_ring_pow2_frames: 0,
+        ext_ring_lines: 0,
+        ext_ring_format: 0,
+        declared_max_delay_48k: 128,
+        dc_blocker_pole_5hz: dnam_vm::math::TANK_DC_BLOCKER_48K_F32,
+        tail_time_ms: 0.0,
+        ro_pole_48k: 0.99,
+        switch_xfade_samples: 0,
+        content_hash_prefix: [0; 8],
+        controls: &[desc],
+        cp1_overflow: &[],
+        tsyn: &[],
+        cext: None,
+        arena0: &a0,
+        arena1: Some(&a1),
+        arena2: Some(&a2),
+        arena3: Some(&a3),
+    })
+    .unwrap();
+    let view = DnamBinView::parse(&bytes).unwrap();
+    let mut bus =
+        ControlBus::<ScalarBackend>::from_dnam_bin_owned(&view, Tier::Ultra, 48_000.0).unwrap();
+    assert!(!bus.gra_base.active && !bus.gra_has_ultra);
+
+    bus.set_control_physical(0, 1.0).unwrap();
+    bus.tick_control_boundary(Some([0.5; 4]));
+
+    assert_ne!(bus.z_head, [0.0; 4]);
+    assert_ne!(bus.ctrl_basis_4, [0.0; 4]);
+    assert_ne!(bus.z_stage_ultra, [0.0; 4]);
+    assert_ne!(bus.z_head_ultra, [0.0; 4]);
+    assert_eq!(bus.stage_targets.map(f32::to_bits), [0; 32]);
+    assert!(bus.ramp_bank.target[0..32].iter().all(|v| v.to_bits() == 0));
+    assert_eq!(bus.ramp_bank.target[RAMP_OFF_SLOT31_R].to_bits(), 0);
+    assert!(
+        bus.ramp_bank.target[RAMP_OFF_G_EDGE..RAMP_OFF_G_EDGE + 6]
+            .iter()
+            .all(|v| v.to_bits() == 0)
+    );
+    assert!(
+        bus.ramp_bank.target[RAMP_OFF_OP_T_Q..RAMP_OFF_OP_T_Q + 16]
+            .iter()
+            .all(|v| v.to_bits() == 0)
+    );
+    assert_eq!(
+        &bus.ramp_bank.target[RAMP_OFF_Z_STAGE..RAMP_OFF_Z_STAGE + 4],
+        &bus.ctrl_basis_4
+    );
+    assert_eq!(
+        &bus.ramp_bank.target[RAMP_OFF_Z_STAGE + 4..RAMP_OFF_Z_STAGE + 8],
+        &bus.z_stage_ultra
+    );
+    assert_eq!(
+        &bus.ramp_bank.target[RAMP_OFF_Z_HEAD..RAMP_OFF_Z_HEAD + 4],
+        &bus.z_head
+    );
+    assert_eq!(
+        &bus.ramp_bank.target[RAMP_OFF_Z_HEAD + 4..RAMP_OFF_Z_HEAD + 8],
+        &bus.z_head_ultra
+    );
 }

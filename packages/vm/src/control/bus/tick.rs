@@ -178,54 +178,6 @@ pub(crate) fn evaluate_static_cp1_latents(inp: StaticEvalInputs<'_>, out: Static
     *out.ctrl_basis_4 = zs;
 }
 
-/// Evaluates Chebyshev-2 skewed LFO control vector
-/// `q2 = [c0 + beta0 * (2*c0^2 - 1), s0, c1 + beta1 * (2*c1^2 - 1), s1]`
-/// (`ref[dsp.ctrl.modulators.dynamic]`).
-#[inline]
-pub(crate) fn eval_skewed_lfo_q2(lfo_phasors: &[[f32; 2]; 2], lfo_skew: &[f32; 2]) -> [f32; 4] {
-    let c0 = lfo_phasors[0][0];
-    let s0 = lfo_phasors[0][1];
-    let c1 = lfo_phasors[1][0];
-    let s1 = lfo_phasors[1][1];
-    [
-        c0 + lfo_skew[0] * (2.0 * c0 * c0 - 1.0),
-        s0,
-        c1 + lfo_skew[1] * (2.0 * c1 * c1 - 1.0),
-        s1,
-    ]
-}
-
-/// Advances both `Q0.192` LFOs and evaluates skewed `q2` (`ref[dsp.ctrl.modulators.dynamic]`).
-#[cfg(test)]
-#[inline]
-pub(crate) fn step_lfos_and_skewed_q2(
-    lfo_phases_q192: &mut [Q0_192Phase; 2],
-    lfo_dphi_host_bits: &[u32; 2],
-    lfo_phasors: &mut [[f32; 2]; 2],
-    lfo_skew: &[f32; 2],
-) -> [f32; 4] {
-    for j in 0..2 {
-        let bits = lfo_dphi_host_bits[j] & IEEE754_F32_ABS_MASK;
-        if bits != 0 {
-            let raw_bits = lfo_dphi_host_bits[j];
-            let clamped_bits =
-                (raw_bits & IEEE754_F32_SIGN_MASK) | bits.min(MAX_ROTOR_ANGLE_F32_BITS);
-            if lfo_phases_q192[j].step_angle_bits(clamped_bits).is_some() {
-                let (c, s) = lfo_phases_q192[j].to_phasor();
-                lfo_phasors[j] = [c, s];
-            } else {
-                let theta = f32::from_bits(clamped_bits);
-                if let Some((re, im)) =
-                    step_lfo_phasor_zero_hold(lfo_phasors[j][0], lfo_phasors[j][1], theta)
-                {
-                    lfo_phasors[j] = [re, im];
-                }
-            }
-        }
-    }
-    eval_skewed_lfo_q2(lfo_phasors, lfo_skew)
-}
-
 /// Evaluates Chebyshev-2 skewed LFO control pairs across all `4` oscillators (`(q2_01, q2_23)`).
 #[inline(always)]
 pub(crate) fn eval_skewed_lfo_q2_quad(
@@ -271,33 +223,13 @@ fn step_single_q0_192_oscillator(
     }
 }
 
-/// Advances either the legacy `2`-oscillator pair or the unified `4`-oscillator Quad-LFO bank
-/// with `0`-ns inactive bit gating, Log-`u8` asymmetric inertia, linear-Hz/`0.0 Hz` Brake vs.
-/// octave mode, causal lower-triangular LFO-FM, and `Q0.32` `Op-T` export (`ref[dsp.ctrl.lfo.quad-bank]`).
+/// Advances the unified `4`-oscillator `Q0.192` Quad-LFO bank with `0`-ns inactive bit gating,
+/// Log-`u8` asymmetric inertia, linear-Hz/`0.0 Hz` Brake vs. octave mode, causal lower-triangular
+/// LFO-FM, and `Q0.32` `Op-T` export (`ref[dsp.ctrl.lfo.quad-bank]`).
 #[inline(always)]
 pub(crate) fn step_lfos_quad_bank(
     bus: &mut ControlBus<'_, impl MathBackend>,
 ) -> ([f32; 4], [f32; 4]) {
-    if !bus.quad_lfo_mode {
-        for j in 0..2 {
-            let locked = bus.tempo_lock.active && (bus.tempo_lock.lock_mask & (1 << j)) != 0;
-            if !locked {
-                step_single_q0_192_oscillator(
-                    &mut bus.lfo_phases_q192[j],
-                    &mut bus.lfo_phasors[j],
-                    bus.lfo_dphi_host_bits[j],
-                );
-                bus.lfo_phase_q32[j] = bus.lfo_phases_q192[j].top_q32();
-                bus.lfo_inc_vm_q32[j] = bus.legacy_lfo_inc_vm_q32[j];
-            }
-        }
-        let q01 = eval_skewed_lfo_q2(
-            &[bus.lfo_phasors[0], bus.lfo_phasors[1]],
-            &[bus.lfo_skew[0], bus.lfo_skew[1]],
-        );
-        return (q01, [0.0; 4]);
-    }
-
     let knob_targets = [
         bus.gra_cache.lfo_rate_target,
         bus.gra_cache.lfo_rate_targets_ext[0],
@@ -434,45 +366,17 @@ pub(crate) fn fill_unrotated_xi_basis(
     len
 }
 
-/// Returns `true` when either LFO angular increment, `TSYN` phase lock, `GRA` dynamic gate,
-/// or legacy `W_ctrl[:, 8..16]` modulators are active.
+/// Unified Quad-LFO modulator activity predicate (`0`-MAC fast-exit when inactive).
 #[inline]
 pub(crate) fn compute_has_internal_modulators(
-    lfo_angle_bits: &[u32; 2],
-    w_ctrl: &[[f32; 16]; 16],
-    gra_dyn_active: bool,
-    tempo_lock_active: bool,
-) -> bool {
-    let lfo_nonzero = ((lfo_angle_bits[0] & IEEE754_F32_ABS_MASK) != 0)
-        || ((lfo_angle_bits[1] & IEEE754_F32_ABS_MASK) != 0);
-    let w_dyn_nonzero = w_ctrl.iter().any(|row| {
-        row[8..16]
-            .iter()
-            .any(|v| (v.to_bits() & IEEE754_F32_ABS_MASK) != 0)
-    });
-    lfo_nonzero || w_dyn_nonzero || gra_dyn_active || tempo_lock_active
-}
-
-/// Quad-LFO aware modulator activity predicate (`0`-MAC fast-exit when inactive).
-#[inline]
-pub(crate) fn compute_has_internal_modulators_quad(
-    quad_lfo_mode: bool,
     lfo_active_mask: u8,
     lfo_base_hz: &[f32; 4],
-    lfo_angle_bits: &[u32; 2],
-    w_ctrl: &[[f32; 16]; 16],
     gra_dyn_active: bool,
     tempo_lock_active: bool,
 ) -> bool {
     let quad_lfo_nonzero =
-        quad_lfo_mode && (0..4).any(|j| (lfo_active_mask & (1 << j)) != 0 && lfo_base_hz[j] > 0.0);
-    quad_lfo_nonzero
-        || compute_has_internal_modulators(
-            lfo_angle_bits,
-            w_ctrl,
-            gra_dyn_active,
-            tempo_lock_active,
-        )
+        (0..4).any(|j| (lfo_active_mask & (1 << j)) != 0 && lfo_base_hz[j] > 0.0);
+    quad_lfo_nonzero || gra_dyn_active || tempo_lock_active
 }
 
 #[cfg(test)]
@@ -486,14 +390,18 @@ mod tests {
     /// verify[dsp.op-n.ctrl.chebyshev-lfo]
     #[test]
     fn test_skewed_lfo_sensory_latch_and_activity_flag() {
-        let mut phases = [Q0_192Phase::ZERO; 2];
-        let mut phasors = [[1.0, 0.0]; 2];
-        let q2_zero = step_lfos_and_skewed_q2(&mut phases, &[0, 0], &mut phasors, &[1.0, -1.0]);
-        assert_eq!(q2_zero, [2.0, 0.0, 0.0, 0.0]);
-        assert_eq!(
-            eval_skewed_lfo_q2(&[[0.0, 1.0], [0.0, -1.0]], &[1.0, -1.0]),
-            [-1.0, 1.0, 1.0, -1.0]
+        let (q01_zero, q23_zero) =
+            eval_skewed_lfo_q2_quad(&[[1.0, 0.0]; 4], &[1.0, -1.0, 0.5, -0.5], 0x03);
+        assert_eq!(q01_zero, [2.0, 0.0, 0.0, 0.0]);
+        assert_eq!(q23_zero, [0.0; 4]);
+
+        let (q01_orth, q23_orth) = eval_skewed_lfo_q2_quad(
+            &[[0.0, 1.0], [0.0, -1.0], [1.0, 0.0], [-1.0, 0.0]],
+            &[1.0, -1.0, 0.5, 0.25],
+            0x0F,
         );
+        assert_eq!(q01_orth, [-1.0, 1.0, 1.0, -1.0]);
+        assert_eq!(q23_orth, [1.5, 0.0, -0.75, 0.0]);
 
         let mut env = [0.4_f32; 4];
         update_env_states(&mut env, None);
@@ -508,9 +416,14 @@ mod tests {
         update_env_states(&mut env, Some([1.5, 1.0e9, -100.0, -1.0e9]));
         assert_eq!(env, [1.0, 1.0, 0.0, 0.0]);
 
-        let neg_dphi = (-0.25_f32).to_bits();
-        let q2_neg =
-            step_lfos_and_skewed_q2(&mut phases, &[neg_dphi, 0], &mut phasors, &[0.5, 0.0]);
+        let mut phases = [Q0_192Phase::ZERO; 2];
+        let mut phasors = [[1.0, 0.0]; 2];
+        step_single_q0_192_oscillator(&mut phases[0], &mut phasors[0], (-0.25_f32).to_bits());
+        let (q2_neg, _) = eval_skewed_lfo_q2_quad(
+            &[phasors[0], phasors[1], [1.0, 0.0], [1.0, 0.0]],
+            &[0.5, 0.0, 0.0, 0.0],
+            0x03,
+        );
         assert!(q2_neg[1] < 0.0);
         let expected_c0 = phasors[0][0];
         assert!(
@@ -518,31 +431,37 @@ mod tests {
                 < 1.0e-6
         );
 
-        let active_bits = [0.1_f32.to_bits(), (-0.05_f32).to_bits()];
-        let q2_act =
-            step_lfos_and_skewed_q2(&mut phases, &active_bits, &mut phasors, &[-0.75, 0.75]);
+        step_single_q0_192_oscillator(&mut phases[0], &mut phasors[0], 0.1_f32.to_bits());
+        step_single_q0_192_oscillator(&mut phases[1], &mut phasors[1], (-0.05_f32).to_bits());
+        let (q2_act, _) = eval_skewed_lfo_q2_quad(
+            &[phasors[0], phasors[1], [1.0, 0.0], [1.0, 0.0]],
+            &[-0.75, 0.75, 0.0, 0.0],
+            0x03,
+        );
         assert!(phasors[0][0].abs() <= 1.0 && q2_act[1].abs() <= 1.0);
         assert!(q2_act[0].abs() <= 1.75 && q2_act[2].abs() <= 1.75);
 
-        let mut w = [[0.0_f32; 16]; 16];
-        w[0][0] = 1.0;
         assert!(!compute_has_internal_modulators(
-            &[(-0.0_f32).to_bits(), 0],
-            &w,
+            0x03, &[0.0; 4], false, false
+        ));
+        assert!(!compute_has_internal_modulators(
+            0x03,
+            &[0.0, 0.0, 2.0, 3.0],
             false,
-            false,
+            false
         ));
         assert!(compute_has_internal_modulators(
-            &[(-0.05_f32).to_bits(), 0],
-            &w,
+            0x03,
+            &[1.5, 0.0, 0.0, 0.0],
             false,
-            false,
+            false
         ));
-        w[3][12] = 0.25;
-        assert!(compute_has_internal_modulators(&[0, 0], &w, false, false));
-        w[3][12] = 0.0;
-        assert!(compute_has_internal_modulators(&[0, 0], &w, true, false));
-        assert!(compute_has_internal_modulators(&[0, 0], &w, false, true));
+        assert!(compute_has_internal_modulators(
+            0x00, &[0.0; 4], true, false
+        ));
+        assert!(compute_has_internal_modulators(
+            0x00, &[0.0; 4], false, true
+        ));
 
         let descs = [
             ControlClampDescriptor::range(0.0, 1.0, 0.5, 3, [0.0, -0.5, 0.5]),

@@ -13,9 +13,7 @@ use core::f32::consts::PI;
 
 use dnam_kernels::{OP_N_PRE_MAX_BETA_Q, OP_N_PRE_V4_MAX_ZOH_HOLD_DEPTH, fp16_to_f32};
 
-use crate::graph::slab::layout::{
-    MAX_CORE_QUADS, MAX_TOTAL_SONA_LANES, NUM_SONA_BLOCKS, SONA_CORE_QUAD_BLOCK_AND_LOCAL,
-};
+use crate::graph::slab::layout::{MAX_CORE_QUADS, NUM_SONA_BLOCKS, SONA_CORE_QUAD_BLOCK_AND_LOCAL};
 use crate::math::{clamp_finite_f32, exp2_signed_oct_f32, sanitize_finite_f32};
 
 /// Sequential unfused `binary32` dot product over `z_stage[0..active_dim]` starting from `+0.0`.
@@ -168,55 +166,6 @@ pub fn eval_block_and_group_adaa_lru(
     }
 }
 
-/// Evaluates per-lane `(g_scale, k_delta, wf_delta)` arrays across `0..active_lanes`, applying
-/// `Ultra` `SONA_META_CORE_MODS_PRESENT` (`[8][128]` row-major) sensitivity when active.
-pub fn eval_lane_core_mods(
-    global_gk: (f32, f32),
-    z_stage: &[f32; 8],
-    core_mods_fp16: &[u16; 1_024],
-    use_core_mods: bool,
-    active_lanes: usize,
-    out_lanes: (
-        &mut [f32; MAX_TOTAL_SONA_LANES],
-        &mut [f32; MAX_TOTAL_SONA_LANES],
-        &mut [f32; MAX_TOTAL_SONA_LANES],
-    ),
-) {
-    let g_oct_global = clamp_finite_f32(global_gk.0, -3.0, 3.0, 0.0);
-    let k_delta_global = clamp_finite_f32(global_gk.1, -0.8, 1.5, 0.0);
-    let g_scale_global = exp2_signed_oct_f32(g_oct_global);
-    let (lane_g_scale, lane_k_delta, lane_wf_delta) = out_lanes;
-    let z_nonzero = z_stage.iter().any(|&v| v != 0.0);
-    if !use_core_mods || !z_nonzero {
-        lane_g_scale.fill(g_scale_global);
-        lane_k_delta.fill(k_delta_global);
-        lane_wf_delta.fill(0.0);
-        return;
-    }
-    let active = active_lanes.min(MAX_TOTAL_SONA_LANES);
-    for l in 0..active {
-        let mut dg = 0.0_f32;
-        let mut dk = 0.0_f32;
-        let mut dw = 0.0_f32;
-        for k in 0..8 {
-            let zk = z_stage[k];
-            if zk != 0.0 {
-                let row = k * 128;
-                dg += fp16_to_f32(core_mods_fp16[row + l]) * zk;
-                dk += fp16_to_f32(core_mods_fp16[row + 40 + l]) * zk;
-                dw += fp16_to_f32(core_mods_fp16[row + 80 + l]) * zk;
-            }
-        }
-        let g_oct_l = clamp_finite_f32(g_oct_global + sanitize_finite_f32(dg), -3.0, 3.0, 0.0);
-        lane_g_scale[l] = exp2_signed_oct_f32(g_oct_l);
-        lane_k_delta[l] = k_delta_global + sanitize_finite_f32(dk);
-        lane_wf_delta[l] = sanitize_finite_f32(dw);
-    }
-    lane_g_scale[active..].fill(g_scale_global);
-    lane_k_delta[active..].fill(k_delta_global);
-    lane_wf_delta[active..].fill(0.0);
-}
-
 /// Evaluates modulated `Op-N[Pre]` parameters `(gamma_bc, zoh_hold_depth, beta_q)` from `26..=28`.
 #[inline]
 pub fn eval_op_n_pre_modulated(
@@ -314,49 +263,5 @@ mod tests {
             (&mut grp_a, &mut grp_l),
         );
         assert!(grp_a[0] > 1.0 && grp_l[0] < 0.0);
-
-        let mut core_mods = [0_u16; 1_024];
-        core_mods[0] = f32_to_fp16(0.5);
-        core_mods[40] = f32_to_fp16(0.25);
-        core_mods[80] = f32_to_fp16(0.3);
-        let (mut lg, mut lk, mut lw) = (
-            [1.0; MAX_TOTAL_SONA_LANES],
-            [0.0; MAX_TOTAL_SONA_LANES],
-            [0.0; MAX_TOTAL_SONA_LANES],
-        );
-        eval_lane_core_mods(
-            (0.5, 0.25),
-            &zs,
-            &core_mods,
-            true,
-            40,
-            (&mut lg, &mut lk, &mut lw),
-        );
-        assert!((lg[0] - 2.0).abs() < 1.0e-3);
-        assert!((lk[0] - 0.5).abs() < 1.0e-6);
-        assert!((lw[0] - 0.3).abs() < 1.0e-3);
-
-        eval_lane_core_mods(
-            (f32::NAN, 99.0),
-            &zs,
-            &core_mods,
-            true,
-            40,
-            (&mut lg, &mut lk, &mut lw),
-        );
-        assert!(lg[0].is_finite() && (lg[0] - core::f32::consts::SQRT_2).abs() < 1.0e-3);
-        assert!((lk[0] - 1.75).abs() < 1.0e-6);
-
-        eval_lane_core_mods(
-            (f32::NAN, f32::INFINITY),
-            &[0.0; 8],
-            &core_mods,
-            true,
-            40,
-            (&mut lg, &mut lk, &mut lw),
-        );
-        assert_eq!(lg[0], 1.0);
-        assert_eq!(lk[0], 0.0);
-        assert_eq!(lw[0], 0.0);
     }
 }

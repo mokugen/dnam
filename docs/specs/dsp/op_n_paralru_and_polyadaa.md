@@ -26,7 +26,7 @@ This specification defines Op-N (Nonlinear and Parallel State-Space) for Dynamic
 
 1. CoreOversampler (Live 2× / Master 4× + Box2), Block-0 Matched Front SVF Pre-Bank (`[1, 2, 2, 3]` -> `q0/q4/q8`), and 4-block Matryoshka core (`[1,1,1,1]..[3,3,2,2]`, max 7 tiles/quad) with chunk `lin_mix == 1.0` bypass.
 2. Smooth non-saturating `ParaLRU` (C² quartic `soft_rect`), 3-tap folded `TPT-SVF`, Predictor-Corrector passive PHS (Block 0), and 2-block partial-fraction LR4 scans.
-3. Clamped `AlgADAA1(0.5)` (`MAX_ALG_R = 4096.0`, NR3) with GL/Möbius backward adjoints, `g_pre(v²)` + SE-Bus + GLU, explicit `rect_sign_mask`, and 1× `PolyADAA1` references.
+3. Clamped `AlgADAA1(0.5)` (`MAX_ALG_R = 4096.0`, NR3) with GL/Möbius backward adjoints, `g_pre(v²)` + SE-Bus + GLU, explicit `rect_sign_mask`, and division-free reference math.
 4. Op-N[Pre] v4 (`quantize -> ZOH`: 4-FMA Hermite quantizer + hard-capable `Q0.32` wrap ZOH) and `Op-N[Ctrl]` (`ControlBus` v4 GRA).
 
 ---
@@ -138,34 +138,13 @@ Inside `CoreQuad` blocks, fused `AlgADAA1 + Wavefolder` evaluates `all_lanes_le_
 
 For standalone `PolyADAA1` kernels, whenever all lanes satisfy $|r_{n-1}| \le 1.0$ and $|r_n| \le 1.0$, the interior fast path evaluates branchlessly with zero reciprocal calls, otherwise evaluating batched 2-step Newton reciprocals across the 8-lane stereo vector or dual 4-lane vector pairs without register spills ([ADR-0019](../../adr/0019-simd-kernel-architecture-and-realtime-execution-optimizations.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md)).
 
-### 1.5 Un-Delayed Linear Separation & 1× Passive B-Spline Blend
-
-#### 1.5.1 Un-Delayed Linear Residual Path & `lin_mix`
+### 1.5 Un-Delayed Linear Separation & `lin_mix`
 
 `r[dsp.op-n.polyadaa.linear-residual]`
 
 Inside CoreQuad blocks, bounded linear bypass weight $\mu_{\mathrm{lin}} \in [0, 1]$ (`lin_mix`) blends `A_odd_wf` with `g_pre * u_tone` before post-ADAA SE-Bus (`o_pre = (1 - mu_lin) * A_odd_wf + mu_lin * g_pre * u_tone`) while zeroing the even channel by `(1 - mu_lin)`. Under unified 2× oversampling (96 kHz), 0.5 2×-sample ADAA1 delay equals 0.25 1×-sample (-1.41 dB at 20 kHz), and `lin_mix` polarizes toward 0 or 1 lanes to avoid single-lane mixed-phase blends.
 
 When all four lanes of a CoreQuad set `lin_mix == 1.0` (`0x3C00`) with unused `w_lru_4x4` and `readout.lru` tracked at load time via `quad_lin_bypass_mask`, chunk execution skips ParaLRU, `g_pre`, AlgADAA1, Wavefolder, SE-Bus, GLU, and `w_even_4x4` with 0-ULP parity (-12.6% CoreQuad CPU on linear-stage presets, leaving all-active `lin_mix == 0.0` worst-case execution unchanged).
-
-For standalone 1× reference kernels, the linear residual path evaluates $\alpha_c x_c[n]$ directly with zero ADAA delay, preserving unity passband gain within $10^{-12}$ dB up to 22 kHz at 48 kHz.
-
-#### 1.5.2 Passive Quadratic B-Spline Blend (0.875, 0.125) + AC Coupling
-
-`r[dsp.op-n.polyadaa.bspline-ac]`
-
-In standalone 1× `Op-N` reference kernels, nonlinear outputs pass through passive quadratic B-spline smoothing with weights 0.875 and 0.125, followed by 1-pole AC coupling at $R_{\text{ac}} = 0.9993$ (48 kHz) before summing with the un-delayed linear residual:
-
-$$\tilde{y}_{\text{nl}}[n] = 0.875 \mathcal{A}[n] + 0.125 \mathcal{A}[n-1], \qquad m_{\text{dc}}[n] = 0.9993 m_{\text{dc}}[n-1] + 0.0007 \tilde{y}_{\text{nl}}[n]$$
-$$y[n] = \alpha_c x[n] + \big(\tilde{y}_{\text{nl}}[n] - m_{\text{dc}}[n]\big)$$
-
-This (0.875, 0.125) passive B-spline blend and `R_ac` AC coupling apply strictly to standalone 1× `Op-N` reference kernels and do NOT run inside the 4-block SONA core (§4). Inside the core, each 4-lane `CoreQuad` passes `(A_odd, A_even, lru_state)` directly into lower-triangular inter-block tiles and `LinearReadout` (`W_ro,0`).
-
-#### 1.5.3 Multi-Drive `PolyADAA1` Lane Bank
-
-`r[dsp.op-n.polyadaa.drive-bank]`
-
-Standalone 1× reference `PolyADAA1` multi-drive kernels using profile $d_{\text{bank}} = [0.25, 1.0, 4.0, 16.0]$ retain prior endpoints `(r_prev, u_prev)` and antialiasing states `(last_a_odd, last_a_even)`, whereas each 4-lane SONA `CoreQuad` stores `adaa_r_prev` inside its 128 B stereo state (`[svf_s1, svf_s2, lru_v, adaa_r_prev]`) and evaluates midpoint fallback directly when `|r_n - r_{n-1}| <= 1e-6` (§1.3).
 
 ---
 
@@ -421,7 +400,7 @@ Inside each quad, post-ADAA rank-1 SE-Bus computes `g_se[i] = rcp_ge1_nr2(1.0 + 
 
 Every inter-block tile uses column-major `[src_lane][dst_lane]` storage decoded once per 8 subsamples in Quad-Major order (8× fewer `fp16` decodes). Binary LinearReadout (`W_ro,0` plus additive split `W_ro_head` `odd` and `even_lru` deltas) traverses quads in block-major sequence `[0, 4, 8, 1, 5, 9, 2, 6, 3, 7]` and accumulates `(pre_conv, direct_s2)` ahead of ModalConvolver and Op-T.
 
-Unlike standalone 1× `Op-N` reference kernels (§1.5.2), the 4-block `CoreQuad` stack omits the (0.875, 0.125) passive B-spline blend and `R_ac` AC coupling, passing `(o_tilde, e_tilde, v_eff)` directly into downstream tiles and `LinearReadout` weights.
+The 4-block `CoreQuad` stack omits legacy B-spline or AC-coupling post-filters and passes `(o_tilde, e_tilde, v_eff)` directly into downstream tiles and `LinearReadout` weights.
 
 ---
 

@@ -208,6 +208,47 @@ pub(super) fn inject_controls_and_cp1_into_dbin(
     .unwrap()
 }
 
+pub(super) fn inject_controls_cp1_and_gra_into_dbin(
+    base_dbin: &[u8],
+    manifest: &DnamProjManifest,
+    slots: &[Cp1ContributorSlot],
+    gra: &dnam_vm::control::gra::GraBaseWeights,
+) -> Vec<u8> {
+    let dbin = inject_controls_and_cp1_into_dbin(base_dbin, manifest, slots, |_| {});
+    let view = DnamBinView::parse(&dbin).unwrap();
+    let mut ov = view.cp1_overflow.to_vec();
+    let mut gra_buf = [0_u8; 8_192];
+    let gra_len = dnam_vm::control::bus::load::wire_gra::encode_overflow_gra_stream_into(
+        Some(gra),
+        None,
+        &mut gra_buf,
+    )
+    .unwrap();
+    ov.extend_from_slice(&gra_buf[..gra_len]);
+    encode_dnam_bin(&DnamBinBuildInput {
+        reference_sample_rate_hz: view.header.reference_sample_rate_hz.get(),
+        header_flags: view.header.flags.get(),
+        ext_ring_pow2_frames: view.runtime_meta.ext_ring_pow2_frames,
+        ext_ring_lines: view.runtime_meta.ext_ring_lines,
+        ext_ring_format: view.runtime_meta.ext_ring_format,
+        declared_max_delay_48k: view.runtime_meta.declared_max_delay_48k.get(),
+        dc_blocker_pole_5hz: view.runtime_meta.dc_blocker_pole_5hz.get(),
+        tail_time_ms: view.runtime_meta.tail_time_ms.get(),
+        ro_pole_48k: view.runtime_meta.ro_pole_48k.get(),
+        switch_xfade_samples: view.runtime_meta.switch_xfade_samples.get(),
+        content_hash_prefix: view.runtime_meta.content_hash_prefix,
+        controls: view.control_descriptors,
+        cp1_overflow: &ov,
+        tsyn: view.tsyn_entries,
+        cext: None,
+        arena0: view.arena0,
+        arena1: view.arena1,
+        arena2: view.arena2,
+        arena3: view.arena3,
+    })
+    .unwrap()
+}
+
 struct ZeroedHelper;
 impl ZeroedHelper {
     #[inline]

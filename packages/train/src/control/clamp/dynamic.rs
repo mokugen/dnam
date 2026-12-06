@@ -174,7 +174,7 @@ pub enum DynamicCornerViolation {
     },
     /// Wire `stage_latent_*` table entry was non-finite, exceeded bounds, or violated reserved zeros.
     StageLatentTableBound {
-        /// Wire table name (`stage_latent_mods_fp16`, `stage_latent_ctrl_ultra_fp16`, or `stage_latent_core_mods_fp16`).
+        /// Wire table name (`stage_latent_mods_fp16` or `stage_latent_ctrl_ultra_fp16`).
         table: &'static str,
         /// Flat element index inside the table.
         index: usize,
@@ -490,9 +490,10 @@ mod tests {
     use dnam_kernels::f32_to_fp16;
     use dnam_vm::Tier;
     use dnam_vm::bin::DnamBinView;
-    use dnam_vm::control::ControlBus;
+    use dnam_vm::control::bus::load::wire_gra::encode_overflow_gra_stream_into;
+    use dnam_vm::control::{ControlBus, GraBaseWeights, GraTierProfile};
     use dnam_vm::math::DefaultMathBackend;
-    use zerocopy::byteorder::little_endian::{F32, U16};
+    use zerocopy::byteorder::little_endian::U16;
 
     use crate::solver::model::SonaModelF64;
     use crate::solver::pass5_emit::{Pass5EmitConfig, encode_model_to_dnam_bin};
@@ -537,12 +538,21 @@ mod tests {
         let mut a0 = *view_owned.arena0;
         a0.control_bus_lite.lfo_skew_fp16 =
             [U16::new(f32_to_fp16(0.5)), U16::new(f32_to_fp16(-0.25))];
-        a0.control_bus_lite.w_ctrl[13][8] = F32::new(0.1);
-        a0.control_bus_lite.w_ctrl[13][12] = F32::new(-0.2);
         view_owned.arena0 = &a0;
 
+        let mut gra = GraBaseWeights::zeros(GraTierProfile::Lite);
+        gra.active = true;
+        gra.dyn_gate.w_lfo_base = [1.0, 0.0, 0.0, 0.0];
+        gra.dyn_gate.w_env_base = [1.0, 0.0, 0.0, 0.0];
+        gra.dyn_gate.dyn_to_out[13][0] = 0.1;
+        gra.dyn_gate.dyn_to_out[13][4] = -0.2;
+        gra.enforce_anchor_invariant();
+        let mut overflow = [0_u8; 4_096];
+        let ov_len = encode_overflow_gra_stream_into(Some(&gra), None, &mut overflow).unwrap();
+        view_owned.cp1_overflow = &overflow[..ov_len];
+
         let delta = compute_dynamic_excursion_bounds_32(&view_owned);
-        assert!((delta[13] - (0.1 * 1.5 + 0.2 * 1.0)).abs() < 1.0e-6);
+        assert!((delta[13] - (0.1 * 1.5 + 0.2 * 1.0)).abs() < 1.0e-3);
         assert_eq!(delta[31], 0.0);
 
         let mut bus = ControlBus::<DefaultMathBackend>::from_dnam_bin_owned(
@@ -555,7 +565,7 @@ mod tests {
         assert_eq!(t_static[13], 0.0);
         assert_eq!(t_static[31], 0.0);
         assert_eq!(z_static, [0.0; 8]);
-        assert!((bus.stage_targets()[13] - 0.1 * 1.5).abs() < 1.0e-5);
+        assert!((bus.stage_targets()[13] - 0.1 * 1.5).abs() < 1.0e-3);
     }
 
     #[test]
@@ -619,9 +629,6 @@ mod tests {
 
     #[test]
     fn test_quad_lfo_ext_2_3_and_gra_rows_32_67_caught_by_clamp_dynamic() {
-        use dnam_vm::control::bus::load::wire_gra::encode_overflow_gra_stream_into;
-        use dnam_vm::control::{GraBaseWeights, GraTierProfile};
-
         let bytes = build_clean_ultra_dnam_bin(false);
         let v0 = DnamBinView::parse(&bytes).unwrap();
         let a0 = *v0.arena0;

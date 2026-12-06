@@ -5,6 +5,8 @@
 #![forbid(unsafe_code)]
 
 use dnam_vm::bin::TRANSPORT_FLAG_EXT_F32;
+use dnam_vm::control::bus::load::wire_gra::encode_inline_gra0_lite;
+use dnam_vm::control::gra::{GraBaseWeights, GraTierProfile};
 use dnam_vm::math::{TANK_DC_BLOCKER_48K_F32, f32_to_fp16};
 use dnam_vm::{
     Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, ControlBusBacking,
@@ -13,7 +15,7 @@ use dnam_vm::{
     VmError, VmReloadHeadroom, encode_dnam_bin,
 };
 use zerocopy::{
-    FromZeros, IntoBytes,
+    FromZeros,
     byteorder::little_endian::{F32, U16},
 };
 
@@ -63,8 +65,14 @@ fn build_lite_inline_model() -> Vec<u8> {
     a0.control_bus_lite.tank_dry_mix_fp16 = U16::new(f32_to_fp16(0.5));
     a0.control_bus_lite.cp1_dir.cp1_dir_count = U16::new(1);
     a0.control_bus_lite.cp1_dir.entries[0] = [0, 0x01, 0];
-    a0.control_bus_lite.gra_lite[..4].copy_from_slice(F32::new(0.25).as_bytes());
-    a0.control_bus_lite.w_ctrl[0][0] = F32::new(0.15);
+    let mut gra = GraBaseWeights::zeros(GraTierProfile::Lite);
+    gra.active = true;
+    gra.xi_dim = 1;
+    gra.w_in[0][0] = 0.5;
+    gra.w_num[1][0] = 1.0;
+    gra.v_proto[1][0] = 0.15;
+    gra.enforce_anchor_invariant();
+    let _ = encode_inline_gra0_lite(&gra, 16, false, &mut a0.control_bus_lite).unwrap();
     a0.transport_lite.delay_samples = [24.0, 32.0, 40.0, 48.0].map(F32::new);
     a0.transport_lite.g_loop = F32::new(0.35);
     let controls = [ControlClampDescriptor::range(0.0, 1.0, 0.25, 1, [0.0; 3]).to_wire()];

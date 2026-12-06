@@ -33,7 +33,7 @@ use dnam_vm::math::DefaultMathBackend;
 use zerocopy::FromBytes;
 use zerocopy::byteorder::little_endian::{F32, F64};
 
-use super::oracles::{clear_output_readout_weights, inject_controls_and_cp1_into_dbin};
+use super::oracles::{clear_output_readout_weights, inject_controls_cp1_and_gra_into_dbin};
 
 fn populate_sona_teacher_model() -> SonaModelF64 {
     let mut model = SonaModelF64::new(48_000.0);
@@ -320,11 +320,18 @@ fn test_non_centered_star_control_and_dynamic_w_ctrl_isomorphism_and_repool() {
 
     let mut gt_manifest = manifest.clone();
     gt_manifest.base.controls_schema[0].safe_clamped_range = Some([6.0, 8.0]);
+    let mut gt_gra =
+        dnam_vm::control::gra::GraBaseWeights::zeros(dnam_vm::control::gra::GraTierProfile::Lite);
+    gt_gra.active = true;
+    gt_gra.xi_dim = 1;
+    gt_gra.has_rat_direct = true;
+    gt_gra.w_in[0][0] = 1.0;
+    gt_gra.w_num[1][0] = 1.0;
+    gt_gra.w_rat_direct[0][1] = 0.22;
+    gt_gra.w_rat_direct[2][1] = 1.25;
+    gt_gra.enforce_anchor_invariant();
     let gt_dbin =
-        inject_controls_and_cp1_into_dbin(&base_gt_dbin, &gt_manifest, &[gt_slot], |cb| {
-            cb.w_ctrl[0][0] = F32::new(0.22);
-            cb.w_ctrl[2][0] = F32::new(1.25);
-        });
+        inject_controls_cp1_and_gra_into_dbin(&base_gt_dbin, &gt_manifest, &[gt_slot], &gt_gra);
     let mut gt_hdr = gt_manifest.base.clone();
     let gt_dnam = build_dnam_container_from_dnam_bin(&mut gt_hdr, &gt_dbin).expect("valid gt dnam");
     let mut gt_eng =

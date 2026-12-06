@@ -22,11 +22,10 @@ use dnam_engine::provenance::DefaultCryptoProvider;
 use dnam_engine::schema::ControlKind;
 use dnam_train::{Pass5EmitConfig, decode_dnam_bin_to_model, encode_model_to_dnam_bin};
 use dnam_vm::control::Cp1ContributorSlot;
-use zerocopy::byteorder::little_endian::F32;
 
 use super::{
     assert_0_ulp_stereo, build_oracle01_teacher_dbin, clear_output_readout_weights, ctrl_meta,
-    esr_db_stereo, inject_controls_and_cp1_into_dbin, interleave_lr, make_range_ctrl,
+    esr_db_stereo, inject_controls_cp1_and_gra_into_dbin, interleave_lr, make_range_ctrl,
     make_switch_ctrl, make_vault_spec, pack_dnam_from_dbin, render_stereo_dnam, stmc_win,
     synthesize_rich_coreset_dry,
 };
@@ -81,22 +80,25 @@ fn build_oracle02_teacher_and_seed(
     }
     teacher_slots.push(range_slot((num_controls - 1) as u16, 2, 0.60, -0.25, 0.0));
 
-    // Populate smooth ControlBus couplings on PASS4_ACTIVE_SLOTS rows `[0, 1, 2, 10, 11]`:
-    // - `z_head[0..3]` (cols 0..2) drive SVF g/k (`rows 0, 1`), Block-0 ADAA (`row 2`), Kautz oct (`row 10`)
-    // - `z_fm_base[0]` -> `u_int_base[0][3]` -> col 3 drives Kautz damp (`row 11`)
+    let mut gra =
+        dnam_vm::control::gra::GraBaseWeights::zeros(dnam_vm::control::gra::GraTierProfile::Lite);
+    gra.active = true;
+    gra.xi_dim = 32;
+    gra.has_rat_direct = true;
+    gra.w_in[0][0] = 0.8;
+    gra.w_in[0][4] = 0.75;
+    gra.w_in[1][2] = 0.8;
+    gra.w_in[1][6] = -0.55;
+    gra.w_num[1][0] = 1.0;
+    gra.w_num[2][1] = 1.0;
+    gra.w_rat_direct[0][1] = 0.25;
+    gra.w_rat_direct[2][1] = 0.22;
+    gra.w_rat_direct[1][2] = 0.24;
+    gra.w_rat_direct[10][2] = 0.20;
+    gra.w_rat_direct[11][1] = 0.24;
+    gra.enforce_anchor_invariant();
     let teacher_dbin =
-        inject_controls_and_cp1_into_dbin(&base_dbin, &manifest, &teacher_slots, |cb| {
-            cb.u_int_base[0][3] = F32::new(1.0);
-            for &(row, col, val) in &[
-                (0usize, 0usize, 0.25_f32),
-                (2, 0, 0.22),
-                (1, 1, 0.24),
-                (10, 2, 0.20),
-                (11, 3, 0.24),
-            ] {
-                cb.w_ctrl[row][col] = F32::new(val);
-            }
-        });
+        inject_controls_cp1_and_gra_into_dbin(&base_dbin, &manifest, &teacher_slots, &gra);
 
     let mut seed_model = decode_dnam_bin_to_model(&base_dbin).unwrap();
     clear_output_readout_weights(&mut seed_model);

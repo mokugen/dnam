@@ -7,20 +7,19 @@
 //! verify[train.pipeline.webgpu-scans-and-ozaki]
 
 use dnam_kernels::{
-    ComplexModalScanElem, CoreQuadParamsStereo4, FULL_SPEC, GpuVec4, HilbertH1Kernel,
-    InterleavedStereo8, KautzQuadState, KernelVec4, LITE_SPEC, OpNPreHoisted, OpNPreHotState,
-    OpTFeedbackParams, OpTFeedbackState, PRO_SPEC, ParaLruDuhemAdjointTrace, ParaLruDuhemParams,
-    ParaLruParams, SonaBlockParamsStereo4, SonaBlockStateStereo8, SonaParaLruCoeffs4,
-    SonaParaLruDuhemCoeffs4, SonaToneWeights4, StereoVec8, T1DcBlockerKernel, T1SubHarmonicKernel,
-    TptScanElem, TptSvfCoeffs4, ULTRA_SPEC, accum_ozaki_chunk_i32, apply_tpt_init,
-    clamp_transport_delay_f32, compose_complex_modal_scan, compose_tpt_scan,
-    couple_ms_input_stereo8, eval_poly_adaa1_odd_even_vec4, eval_poly_adaa1_stereo8,
-    pow2_ceil_fp32, prewarp_tan_pi_f_over_fs_f32, reconstruct_ozaki_dot_f64,
-    run_paralru_adjoint_scan_tile, run_paralru_duhem_adjoint_scan_tile,
-    run_paralru_duhem_forward_tile, run_paralru_forward_tile, step_core_quad_stereo8,
-    step_kautz_quad_stereo8, step_kautz_quad_vec4, step_op_t_feedback_vec4,
-    step_paralru_duhem_stereo8, step_paralru_vec4, step_sona_block_stereo8, step_tpt_svf_stereo8,
-    step_tpt_svf_vec4,
+    ComplexModalScanElem, CoreQuadV4Block0StateStereo8, CoreQuadV4ParamsStereo4, FULL_SPEC,
+    GpuVec4, HilbertH1Kernel, InterleavedStereo8, KautzQuadState, KernelVec4, LITE_SPEC,
+    OpNPreHoisted, OpNPreHotState, OpTFeedbackParams, OpTFeedbackState, PRO_SPEC,
+    ParaLruDuhemAdjointTrace, ParaLruDuhemParams, ParaLruParams, SonaBlockStateStereo8,
+    SonaParaLruDuhemCoeffs4, SonaToneFoldedBlock0, SonaToneWeights4, StereoVec8, T1DcBlockerKernel,
+    T1SubHarmonicKernel, TptScanElem, TptSvfCoeffs4, ULTRA_SPEC, accum_ozaki_chunk_i32,
+    apply_tpt_init, clamp_transport_delay_f32, compose_complex_modal_scan, compose_tpt_scan,
+    couple_ms_input_stereo8, eval_alg_adaa1_stereo8, eval_alg_adaa1_vec4, pow2_ceil_fp32,
+    prewarp_tan_pi_f_over_fs_f32, reconstruct_ozaki_dot_f64, run_paralru_adjoint_scan_tile,
+    run_paralru_duhem_adjoint_scan_tile, run_paralru_duhem_forward_tile, run_paralru_forward_tile,
+    step_core_quad_v4_phs_stereo8, step_core_quad_v4_stereo8, step_kautz_quad_stereo8,
+    step_kautz_quad_vec4, step_op_t_feedback_vec4, step_paralru_duhem_stereo8, step_paralru_vec4,
+    step_tpt_svf_folded3_stereo8, step_tpt_svf_folded3_vec4, step_tpt_svf_vec4,
 };
 use proptest::prelude::*;
 
@@ -52,24 +51,41 @@ fn test_sona_kernels_zero_dc_and_0ulp_stereo_and_watermark_invariance() {
         ap: GpuVec4::from_array([0.1, 0.05, 0.1, 0.2]),
         dir: GpuVec4::from_array([0.1, 0.1, 0.1, 0.1]),
     };
-    let lru = SonaParaLruCoeffs4::from_clamped(
-        GpuVec4::from_array([0.99, 0.96, 0.92, 0.85]),
-        GpuVec4::from_array([0.2, 0.4, 0.6, 0.8]),
-        GpuVec4::from_array([0.1, 0.3, 0.7, 0.95]),
-    );
-    let params = SonaBlockParamsStereo4 {
+    let folded_tone = SonaToneFoldedBlock0::from_weights(&tone);
+    let folded3 = folded_tone.to_folded3(svf.k);
+    let params = CoreQuadV4ParamsStereo4 {
         svf,
-        tone,
-        lru,
+        tone: folded_tone,
+        lru: SonaParaLruDuhemCoeffs4::from_clamped(
+            GpuVec4::from_array([0.99, 0.96, 0.92, 0.85]),
+            GpuVec4::from_array([0.2, 0.4, 0.6, 0.8]),
+            GpuVec4::from_array([0.1, 0.3, 0.7, 0.95]),
+            GpuVec4::from_array([0.5, 1.0, 2.0, 4.0]),
+            GpuVec4::from_array([0.0, 0.25, 0.5, 0.75]),
+            GpuVec4::from_array([0.0, 0.25, 0.5, 1.0]),
+        ),
+        two_svf_g: g.add(g),
+        svf_k_nl: GpuVec4::zero(),
+        rect_sign: GpuVec4::splat(1.0),
+        g0: GpuVec4::splat(1.0),
+        g_inf: GpuVec4::splat(1.2),
+        d_pre: GpuVec4::splat(0.5),
+        se_w_sq: GpuVec4::splat(0.25),
+        se_d_bus: GpuVec4::splat(0.2),
         adaa_drive: GpuVec4::from_array([0.5, 1.25, 2.5, 5.0]),
+        lru_bias_drive: GpuVec4::splat(0.1),
+        lin_mix: GpuVec4::zero(),
+        wavefolder_mix: GpuVec4::from_array([0.0, 0.2, 0.5, 0.8]),
+        glu_mix: GpuVec4::from_array([0.1, -0.2, 0.3, -0.4]),
+        out_gain: GpuVec4::splat(1.0),
     };
 
     let mut stereo_state = SonaBlockStateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
     for _ in 0..256 {
-        let out = step_sona_block_stereo8(InterleavedStereo8::zero(), &mut stereo_state, &params);
+        let out = step_core_quad_v4_stereo8(InterleavedStereo8::zero(), &mut stereo_state, &params);
         let (ll, lr) = out.lru_state.into_lr();
-        let (ol, or) = out.adaa_odd.into_lr();
-        let (el, er) = out.adaa_even.into_lr();
+        let (ol, or) = out.o_tilde.into_lr();
+        let (el, er) = out.e_tilde.into_lr();
         for lane in 0..4 {
             assert_eq!(ll.to_array()[lane].to_bits(), 0);
             assert_eq!(lr.to_array()[lane].to_bits(), 0);
@@ -80,78 +96,67 @@ fn test_sona_kernels_zero_dc_and_0ulp_stereo_and_watermark_invariance() {
         }
     }
 
-    // Separate Vec4 left/right paths vs StereoVec8 across non-trivial excitation must match 0 ULP.
+    // Separate Vec4 left/right paths vs StereoVec8 across folded SVF + AlgADAA1 match 0 ULP,
+    // and dual-mono CoreQuadV4 preserves L == R at 0 ULP.
     let mut s1_l = GpuVec4::zero();
     let mut s2_l = GpuVec4::zero();
     let mut s1_r = GpuVec4::zero();
     let mut s2_r = GpuVec4::zero();
-    let mut lru_l = GpuVec4::zero();
-    let mut lru_r = GpuVec4::zero();
     let mut adaa_prev_l = GpuVec4::zero();
     let mut adaa_prev_r = GpuVec4::zero();
-    let mut st8 = SonaBlockStateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
+    let mut ts1 = InterleavedStereo8::<GpuVec4>::zero();
+    let mut ts2 = InterleavedStereo8::<GpuVec4>::zero();
+    let mut ap_st = InterleavedStereo8::<GpuVec4>::zero();
+    let mut st_mono = SonaBlockStateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
 
     for t in 0..128 {
         let xl = ((t as f32) * 0.13 - 8.0) * 0.4;
         let xr = -((t as f32) * 0.09 - 5.0) * 0.6;
         let ul = GpuVec4::splat_pair(xl, xl * 0.75);
         let ur = GpuVec4::splat_pair(xr, xr * 1.25);
-        let mut ts1 = st8.svf_s1;
-        let mut ts2 = st8.svf_s2;
 
-        let svf_l = step_tpt_svf_vec4(ul, &mut s1_l, &mut s2_l, &params.svf);
-        let svf_r = step_tpt_svf_vec4(ur, &mut s1_r, &mut s2_r, &params.svf);
-        let svf8 = step_tpt_svf_stereo8(
+        let (tone_l, bp_l) =
+            step_tpt_svf_folded3_vec4(ul, &mut s1_l, &mut s2_l, &params.svf, &folded3);
+        let (tone_r, bp_r) =
+            step_tpt_svf_folded3_vec4(ur, &mut s1_r, &mut s2_r, &params.svf, &folded3);
+        let (tone_st, bp_st) = step_tpt_svf_folded3_stereo8(
             InterleavedStereo8::from_lr(ul, ur),
             &mut ts1,
             &mut ts2,
             &params.svf,
+            &folded3,
         );
-        assert_eq!(svf8.lp.into_lr().0.to_array(), svf_l.lp.to_array());
-        assert_eq!(svf8.lp.into_lr().1.to_array(), svf_r.lp.to_array());
-        assert_eq!(svf8.ap.into_lr().0.to_array(), svf_l.ap.to_array());
-        let tone_l = svf_l
-            .lp
-            .mul(params.tone.lp)
-            .fma(svf_l.bp, params.tone.bp)
-            .fma(svf_l.hp, params.tone.hp)
-            .fma(svf_l.ap, params.tone.ap)
-            .fma(ul, params.tone.dir);
-        let tone_r = svf_r
-            .lp
-            .mul(params.tone.lp)
-            .fma(svf_r.bp, params.tone.bp)
-            .fma(svf_r.hp, params.tone.hp)
-            .fma(svf_r.ap, params.tone.ap)
-            .fma(ur, params.tone.dir);
-        let lru_out_l = step_paralru_vec4(
-            tone_l,
-            &mut lru_l,
-            params.lru.alpha_rel,
-            params.lru.alpha_atk,
-            params.lru.kappa,
-        );
-        let lru_out_r = step_paralru_vec4(
-            tone_r,
-            &mut lru_r,
-            params.lru.alpha_rel,
-            params.lru.alpha_atk,
-            params.lru.kappa,
-        );
-        let rl = lru_out_l.mul(params.adaa_drive);
-        let rr = lru_out_r.mul(params.adaa_drive);
-        let (odd_l, even_l, prev_l_next) = eval_poly_adaa1_odd_even_vec4(adaa_prev_l, rl);
-        let (odd_r, even_r, prev_r_next) = eval_poly_adaa1_odd_even_vec4(adaa_prev_r, rr);
+        assert_eq!(tone_st.into_lr().0.to_array(), tone_l.to_array());
+        assert_eq!(tone_st.into_lr().1.to_array(), tone_r.to_array());
+        assert_eq!(bp_st.into_lr().0.to_array(), bp_l.to_array());
+        assert_eq!(bp_st.into_lr().1.to_array(), bp_r.to_array());
+
+        let rl = tone_l.mul(params.adaa_drive);
+        let rr = tone_r.mul(params.adaa_drive);
+        let (odd_l, even_l, prev_l_next) = eval_alg_adaa1_vec4(adaa_prev_l, rl);
+        let (odd_r, even_r, prev_r_next) = eval_alg_adaa1_vec4(adaa_prev_r, rr);
         adaa_prev_l = prev_l_next;
         adaa_prev_r = prev_r_next;
 
-        let out8 = step_sona_block_stereo8(InterleavedStereo8::from_lr(ul, ur), &mut st8, &params);
-        let (o8_l, o8_r) = out8.adaa_odd.into_lr();
-        let (e8_l, e8_r) = out8.adaa_even.into_lr();
+        let (o8, e8, next8) = eval_alg_adaa1_stereo8(ap_st, InterleavedStereo8::from_lr(rl, rr));
+        ap_st = next8;
+        let (o8_l, o8_r) = o8.into_lr();
+        let (e8_l, e8_r) = e8.into_lr();
         assert_eq!(o8_l.to_array(), odd_l.to_array());
         assert_eq!(o8_r.to_array(), odd_r.to_array());
         assert_eq!(e8_l.to_array(), even_l.to_array());
         assert_eq!(e8_r.to_array(), even_r.to_array());
+
+        let dm_out =
+            step_core_quad_v4_stereo8(InterleavedStereo8::from_lr(ul, ul), &mut st_mono, &params);
+        assert_eq!(
+            dm_out.o_tilde.into_lr().0.to_array().map(f32::to_bits),
+            dm_out.o_tilde.into_lr().1.to_array().map(f32::to_bits)
+        );
+        assert_eq!(
+            dm_out.e_tilde.into_lr().0.to_array().map(f32::to_bits),
+            dm_out.e_tilde.into_lr().1.to_array().map(f32::to_bits)
+        );
     }
 
     // Kautz Vec4 vs StereoVec8 0-ULP parity + Op-P zero-DC equilibrium.
@@ -321,11 +326,11 @@ proptest! {
         prop_assert!((g0.adj_v_init - full_g.adj_v_init).abs() < 1.0e-5);
         prop_assert!(((g0.adj_alpha_rel + g1.adj_alpha_rel) - full_g.adj_alpha_rel).abs() < 1.0e-4);
 
-        // 3. Odd-lane sign-flip watermark gauge (s_i in {-1, +1}) preserves 0-ULP invariance in ADAA1.
+        // 3. Odd-lane sign-flip watermark gauge (s_i in {-1, +1}) preserves 0-ULP invariance in AlgADAA1.
         let s = if sign_flip { -1.0_f32 } else { 1.0_f32 };
         let up = GpuVec4::splat_pair(s * u0, u0);
         let uc = GpuVec4::splat_pair(s * u1, u1);
-        let (odd8, even8) = eval_poly_adaa1_stereo8(
+        let (odd8, even8, _) = eval_alg_adaa1_stereo8(
             InterleavedStereo8::from_lr(up, up),
             InterleavedStereo8::from_lr(uc, uc),
         );
@@ -423,18 +428,24 @@ fn test_m10b_upgrades_cross_kernel_continuity_parity_and_invariants() {
     );
     assert!(adj.adj_gamma_duhem.is_finite() && adj.adj_stereo_link.is_finite());
 
-    let core_params = CoreQuadParamsStereo4 {
+    let core_params = CoreQuadV4ParamsStereo4 {
         svf: TptSvfCoeffs4::from_gk(GpuVec4::splat(0.25), GpuVec4::splat(0.7)),
-        tone: SonaToneWeights4::lp_only(),
+        tone: SonaToneFoldedBlock0::from_weights(&SonaToneWeights4::lp_only()),
         lru: coeffs_d,
         two_svf_g: GpuVec4::splat(0.5),
         svf_k_nl: GpuVec4::zero(),
         rect_sign: GpuVec4::splat(1.0),
-        sag_depth: GpuVec4::splat(0.2),
+        g0: GpuVec4::splat(0.9),
+        g_inf: GpuVec4::splat(1.1),
+        d_pre: GpuVec4::splat(0.2),
+        se_w_sq: GpuVec4::splat(0.25),
+        se_d_bus: GpuVec4::splat(0.1),
         adaa_drive: GpuVec4::splat(1.5),
         lru_bias_drive: GpuVec4::splat(0.1),
+        lin_mix: GpuVec4::zero(),
         wavefolder_mix: GpuVec4::splat(0.3),
         glu_mix: GpuVec4::splat(0.25),
+        out_gain: GpuVec4::splat(1.0),
     };
     let mut core_state = SonaBlockStateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
     let u_ms = couple_ms_input_stereo8(
@@ -444,16 +455,16 @@ fn test_m10b_upgrades_cross_kernel_continuity_parity_and_invariants() {
         GpuVec4::splat(0.6),
         GpuVec4::splat(-0.4),
     );
-    let core_out = step_core_quad_stereo8(u_ms, &mut core_state, &core_params);
-    assert!(core_out.adaa_odd.into_lr().0.to_array()[0].is_finite());
+    let core_out = step_core_quad_v4_stereo8(u_ms, &mut core_state, &core_params);
+    assert!(core_out.o_tilde.into_lr().0.to_array()[0].is_finite());
 
-    let mut phs_state = SonaBlockStateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
-    let phs_params = CoreQuadParamsStereo4 {
+    let mut phs_state = CoreQuadV4Block0StateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
+    let phs_params = CoreQuadV4ParamsStereo4 {
         svf_k_nl: GpuVec4::splat(4.0),
         ..core_params
     };
-    let phs_out = dnam_kernels::step_core_quad_phs_stereo8(u_ms, &mut phs_state, &phs_params);
-    assert!(phs_out.adaa_odd.into_lr().0.to_array()[0].is_finite());
+    let phs_out = step_core_quad_v4_phs_stereo8(u_ms, &mut phs_state, &phs_params);
+    assert!(phs_out.o_tilde.into_lr().0.to_array()[0].is_finite());
 
     // 4. Op-T unified sigma_sat limiter + continuous mu_freeze writeback.
     let fb_params = OpTFeedbackParams {

@@ -173,7 +173,22 @@ mod tests {
         if with_svf_ctrl {
             a0.control_bus_lite.cp1_dir.cp1_dir_count = U16::new(1);
             a0.control_bus_lite.cp1_dir.entries[0] = [0, 0x01, 0xFF];
-            a0.control_bus_lite.w_ctrl[0][4] = F32::new(1.25);
+            let mut gra = crate::control::gra::GraBaseWeights::zeros(
+                crate::control::gra::GraTierProfile::Lite,
+            );
+            gra.active = true;
+            gra.xi_dim = 1;
+            gra.w_in[0][0] = 1.0;
+            gra.w_num[1][0] = 1.0;
+            gra.v_proto[1][0] = 1.25;
+            gra.enforce_anchor_invariant();
+            let _ = crate::control::bus::load::wire_gra::encode_inline_gra0_lite(
+                &gra,
+                16,
+                false,
+                &mut a0.control_bus_lite,
+            )
+            .unwrap();
             a0.linear_readout_lite.stage_latent_mods_fp16[8..16].fill(U16::new(f32_to_fp16(0.25)));
         }
 

@@ -14,6 +14,8 @@ use dnam_vm::bin::{
     DNBN_FLAG_STEREO_OUT, PIPE_CANONICAL_V4_SONA, SONA_META_SENSORY_QUAD, SONA_META_TRANSPORT_LFO,
     SONA_META_TRANSPORT_TAP_GAINS, TRANSPORT_FLAG_EXT_F32,
 };
+use dnam_vm::control::bus::load::wire_gra::encode_overflow_gra_stream_into;
+use dnam_vm::control::gra::{GraBaseWeights, GraTierProfile, GraUltraWeights};
 use dnam_vm::math::{TANK_DC_BLOCKER_48K_F32, f32_to_fp16};
 use dnam_vm::{
     Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, ControlClampDescriptor,
@@ -238,12 +240,6 @@ fn build_bench_ultra_fixture(active_front_svf: bool) -> Vec<u8> {
             a0.control_bus_lite.u_int_base[f][d] = F32::new(sign * (0.015 + 0.002 * d as f32));
         }
     }
-    for r in 0..16 {
-        for c in 0..16 {
-            let sign = if (r + c) % 3 == 0 { -1.0 } else { 1.0 };
-            a0.control_bus_lite.w_ctrl[r][c] = F32::new(sign * (0.004 + 0.001 * (c % 4) as f32));
-        }
-    }
     for i in 0..13 {
         let off = i * 4;
         a0.control_bus_lite.gra_lite[off..off + 4].copy_from_slice(F32::new(0.1).as_bytes());
@@ -280,12 +276,6 @@ fn build_bench_ultra_fixture(active_front_svf: bool) -> Vec<u8> {
     a3.transport_ultra[0] = make_quad(3);
     fill_ro(&mut a3.linear_readout_ultra.w_ro_and_mods_fp16, 40, true);
 
-    for r in 0..16 {
-        for c in 0..4 {
-            let sign = if (r + c) % 2 == 0 { 1.0 } else { -1.0 };
-            a3.control_bus_ultra_delta.w_ctrl_ultra[r][c] = F32::new(sign * 0.005);
-        }
-    }
     for f in 0..4 {
         for d in 0..4 {
             let sign = if (f + d) % 2 == 0 { 1.0 } else { -1.0 };
@@ -307,6 +297,31 @@ fn build_bench_ultra_fixture(active_front_svf: bool) -> Vec<u8> {
     let c0 = ControlClampDescriptor::range(0.0, 1.0, 0.5, 2, [0.0; 3]).to_wire();
     let c1 = ControlClampDescriptor::range(0.0, 1.0, 0.5, 2, [0.0; 3]).to_wire();
 
+    let mut base_gra = GraBaseWeights::zeros(GraTierProfile::Lite);
+    base_gra.active = true;
+    base_gra.xi_dim = 2;
+    base_gra.w_in[0][0] = 0.05;
+    base_gra.w_num[1][0] = 0.5;
+    base_gra.v_proto[1][0] = 0.01;
+    base_gra.dyn_gate.w_lfo_base = [0.25, 0.25, 0.0, 0.0];
+    base_gra.dyn_gate.dyn_to_out[0][0] = 0.01;
+    base_gra.enforce_anchor_invariant();
+
+    let mut ultra_gra = GraUltraWeights::zeros(GraTierProfile::Ultra);
+    ultra_gra.active = true;
+    ultra_gra.xi_dim = 2;
+    ultra_gra.w_in[0][0] = 0.05;
+    ultra_gra.w_num[1][0] = 0.5;
+    ultra_gra.v_proto[1][0] = 0.015;
+    ultra_gra.dyn_gate.w_lfo_base = [0.25, 0.25, 0.0, 0.0];
+    ultra_gra.dyn_gate.dyn_to_out[0][0] = 0.015;
+    ultra_gra.enforce_anchor_invariant();
+
+    let mut gra_stream = vec![0_u8; 8_192];
+    let gra_len =
+        encode_overflow_gra_stream_into(Some(&base_gra), Some(&ultra_gra), &mut gra_stream)
+            .expect("encode bench gra");
+
     encode_dnam_bin(&DnamBinBuildInput {
         reference_sample_rate_hz: 48_000,
         header_flags: DNBN_FLAG_STEREO_OUT,
@@ -320,7 +335,7 @@ fn build_bench_ultra_fixture(active_front_svf: bool) -> Vec<u8> {
         switch_xfade_samples: 64,
         content_hash_prefix: [1, 2, 3, 4, 5, 6, 7, 8],
         controls: &[c0, c1],
-        cp1_overflow: &[],
+        cp1_overflow: &gra_stream[..gra_len],
         tsyn: &[],
         cext: None,
         arena0: &a0,

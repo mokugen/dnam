@@ -4,13 +4,13 @@
 
 #![forbid(unsafe_code)]
 
-use crate::control::gra::{eval_gra_dynamic_stage, eval_gra_dynamic_stage_12ch};
+use crate::control::gra::eval_gra_dynamic_stage_12ch;
 use crate::control::tempo::{
     CANONICAL_SUBDIV_HZ_PER_BPM_F64, smooth_relock_q32_tick, subdivision_phase_q32,
 };
 use crate::math::{MathBackend, Q0_192Phase, q32_phase_to_phasor, rcp_nr6_f64, round_f64};
 
-use super::dispatch::{LegacyDispatchInputs, eval_legacy_w_ctrl_32_inline, micro_ramp_alpha_chunk};
+use super::dispatch::{STAGE_TARGET_SLOTS, micro_ramp_alpha_chunk};
 use super::state::{
     ControlBus, RAMP_OFF_G_EDGE, RAMP_OFF_OP_T_Q, RAMP_OFF_SLOT31_R, RAMP_OFF_Z_HEAD,
     RAMP_OFF_Z_STAGE,
@@ -77,48 +77,26 @@ pub(super) fn eval_dispatch_into_ramp_targets<B: MathBackend>(
     let use_ultra_gra =
         matches!(bus.tier, crate::types::Tier::Ultra) && bus.gra_has_ultra && bus.gra_ultra.active;
     if use_ultra_gra || bus.gra_base.active {
-        let out = if bus.quad_lfo_mode {
-            if use_ultra_gra {
-                eval_gra_dynamic_stage_12ch::<B, 16>(
-                    &bus.gra_ultra.dyn_gate,
-                    &bus.gra_cache,
-                    *q2_01,
-                    *q2_23,
-                    bus.env_states,
-                    bus.gra_lfo_rate_state,
-                )
-            } else {
-                eval_gra_dynamic_stage_12ch::<B, 8>(
-                    &bus.gra_base.dyn_gate,
-                    &bus.gra_cache,
-                    *q2_01,
-                    *q2_23,
-                    bus.env_states,
-                    bus.gra_lfo_rate_state,
-                )
-            }
-        } else if use_ultra_gra {
-            eval_gra_dynamic_stage::<B, 16>(
+        let out = if use_ultra_gra {
+            eval_gra_dynamic_stage_12ch::<B, 16>(
                 &bus.gra_ultra.dyn_gate,
                 &bus.gra_cache,
                 *q2_01,
+                *q2_23,
                 bus.env_states,
                 bus.gra_lfo_rate_state,
             )
         } else {
-            eval_gra_dynamic_stage::<B, 8>(
+            eval_gra_dynamic_stage_12ch::<B, 8>(
                 &bus.gra_base.dyn_gate,
                 &bus.gra_cache,
                 *q2_01,
+                *q2_23,
                 bus.env_states,
                 bus.gra_lfo_rate_state,
             )
         };
-        bus.gra_lfo_rate_state = if bus.quad_lfo_mode {
-            bus.lfo_rate_delta_state[0]
-        } else {
-            out.lfo_rate_next
-        };
+        bus.gra_lfo_rate_state = bus.lfo_rate_delta_state[0];
         bus.stage_targets = out.stage_targets;
         bus.ctrl_basis_4.copy_from_slice(&out.z_stage[0..4]);
         bus.z_stage_ultra.copy_from_slice(&out.z_stage[4..8]);
@@ -135,20 +113,8 @@ pub(super) fn eval_dispatch_into_ramp_targets<B: MathBackend>(
         return;
     }
 
-    eval_legacy_w_ctrl_32_inline::<B>(
-        LegacyDispatchInputs {
-            q16_head: &bus.z_head,
-            q16_basis: &bus.ctrl_basis_4,
-            q16_lfo: q2_01,
-            q16_env: &bus.env_states,
-            qu: &bus.z_stage_ultra,
-            is_ultra: matches!(bus.tier, crate::types::Tier::Ultra),
-        },
-        &bus.w_ctrl,
-        &bus.w_ctrl_ultra,
-        &mut bus.stage_targets,
-    );
-    bus.ramp_bank.target[0..32].copy_from_slice(&bus.stage_targets);
+    bus.stage_targets = [0.0; STAGE_TARGET_SLOTS];
+    bus.ramp_bank.target[0..32].fill(0.0);
     bus.ramp_bank.target[RAMP_OFF_SLOT31_R] = 0.0;
     bus.ramp_bank.target[RAMP_OFF_Z_STAGE..RAMP_OFF_Z_STAGE + 4].copy_from_slice(&bus.ctrl_basis_4);
     bus.ramp_bank.target[RAMP_OFF_Z_STAGE + 4..RAMP_OFF_Z_STAGE + 8]
