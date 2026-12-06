@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! Reordered `Pass 3` `G_ERB` readout warm-start gate (`UattScore` + condition-number
-//! tie-breaker) and frozen-feature `STAT uplo='U'` contraction helpers (`SPEC.md` §3.3.1).
+//! tie-breaker) and frozen-feature `STAT uplo='U'` contraction helpers (`ADR-0029` Pillar 5).
 
 use dnam_engine::schema::DnamError;
 use dnam_train::perceptual::{UattRepeatabilityBaseline, is_phase_coherent};
@@ -10,13 +10,17 @@ use dnam_train::solver::pass3_varpro::cond_metric::{
     macro_capsule_len, max_tier_for_quads, should_commit_pass3_warm_start,
 };
 use dnam_train::{
-    Pass3VarProOptions, SonaModelF64, TrainRunner, decode_dnam_bin_to_model,
+    ControlLeverageAnchor, Pass3VarProOptions, SonaModelF64, TrainRunner, decode_dnam_bin_to_model,
     extract_stat_256d_gram, run_pass3_varpro_readout_with_options, uplo_u_packed_len,
 };
 
 use crate::proj::capsules::verify_proj_stat_uplo_u;
 
+use super::spectral_bus::preserves_control_leverage_floors;
 use super::stat_helpers::{build_stereo_buffers, map_stage_err, serialize_v3_stat_chunk_ultra};
+
+const ANCHOR_READOUT_HARD_FLOOR_RATIO: f64 = 0.25;
+const _: () = assert!(ANCHOR_READOUT_HARD_FLOOR_RATIO == 0.25);
 
 /// Outcome of [`Pass3WarmStartGate::apply`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -38,6 +42,7 @@ pub(super) struct Pass3WarmStartGate<'a> {
     pub is_stereo: bool,
     pub fast_threshold_stop: bool,
     pub active_quads: usize,
+    pub control_leverage_anchor: Option<&'a ControlLeverageAnchor>,
 }
 
 impl Pass3WarmStartGate<'_> {
@@ -68,14 +73,47 @@ impl Pass3WarmStartGate<'_> {
         )
         .map_err(map_stage_err)?;
 
+        if let Some(anchor) = self.control_leverage_anchor {
+            for (lane, &active) in anchor.active_lane_mask.iter().enumerate() {
+                if !active {
+                    continue;
+                }
+                let floor_r = ANCHOR_READOUT_HARD_FLOOR_RATIO * anchor.lane_floor_readout_sq[lane];
+                let top_r_l: f64 = model.w_ro[lane].iter().map(|&w| w * w).sum();
+                let top_collapsed = top_r_l < floor_r;
+                if top_collapsed {
+                    model.w_ro[lane] = pre_model.w_ro[lane];
+                }
+                for (ti, ovr_opt) in model.tier_overrides.iter_mut().enumerate() {
+                    let Some(ovr) = ovr_opt.as_mut() else {
+                        continue;
+                    };
+                    let ovr_r_l: f64 = model.w_ro[lane][..6]
+                        .iter()
+                        .chain(&ovr.w_ro[lane][6..12])
+                        .map(|&w| w * w)
+                        .sum();
+                    if top_collapsed || ovr_r_l < floor_r {
+                        ovr.w_ro[lane] = pre_model.tier_overrides[ti]
+                            .as_ref()
+                            .map_or(pre_model.w_ro[lane], |pre_ovr| pre_ovr.w_ro[lane]);
+                    }
+                }
+            }
+        }
+
         let n_macro = macro_capsule_len(
             model.sample_rate_hz,
             self.pairs.aligned_len(),
             self.fast_threshold_stop,
         );
         if n_macro <= self.warmup + 16 {
+            let committed = preserves_control_leverage_floors(self.control_leverage_anchor, model);
+            if !committed {
+                *model = pre_model;
+            }
             return Ok(Pass3WarmStartOutcome {
-                committed: true,
+                committed,
                 pre_cond_number: report.pre_readout_cond_number,
                 post_cond_number: report.post_readout_cond_number,
                 pre_accept_obj: 0.0,
@@ -102,12 +140,13 @@ impl Pass3WarmStartGate<'_> {
             eval_nested_uatt_accept_obj_db(self.runner, model, &macro_pairs, eval_cfg)
                 .map_err(map_stage_err)?;
 
-        let committed = should_commit_pass3_warm_start(
-            pre_accept_obj,
-            cand_accept_obj,
-            report.pre_readout_cond_number,
-            report.post_readout_cond_number,
-        );
+        let committed = preserves_control_leverage_floors(self.control_leverage_anchor, model)
+            && should_commit_pass3_warm_start(
+                pre_accept_obj,
+                cand_accept_obj,
+                report.pre_readout_cond_number,
+                report.post_readout_cond_number,
+            );
         if !committed {
             *model = pre_model;
         }
@@ -142,7 +181,7 @@ pub(super) struct StatContractionInput<'a> {
 
 /// Contracts wire-exact `256 × 256` `uplo='U'` `STAT` sufficient statistics directly from
 /// `dnam_bin` (`PROJ_STAT_BYTES_ULTRA = 267,264 B`) alongside its canonical `hash_gram_input_v3_f32`
-/// digest (`SPEC.md` §3.3.1, §5.1 item 8).
+/// digest (`ADR-0029` Pillar 5).
 pub(super) fn contract_stat_from_dnam_bin(
     runner: &TrainRunner,
     dnam_bin: &[u8],
@@ -233,6 +272,7 @@ mod tests {
             is_stereo: true,
             fast_threshold_stop: false,
             active_quads: 10,
+            control_leverage_anchor: None,
         };
 
         // 1. Incoherent (`phase_coherence <= 0.15`) is an exact bit-for-bit no-op with cond (1.0, 1.0).
@@ -410,5 +450,76 @@ mod tests {
             "STAT re-contraction guard missed tier_overrides[3] fallback: detector={detector_result} actual={actual_stat_inputs_changed} pre_pre_conv={:?} post_wire_pre_conv={:?}",
             pre_p5.pre_conv_u_gain, post_wire_model.pre_conv_u_gain
         );
+    }
+
+    #[test]
+    fn test_pass3_warm_start_gate_preserves_control_leverage_anchor_lanes() {
+        let runner = TrainRunner::cpu();
+        let sr = 48_000.0_f64;
+        let n = 1_024_usize;
+        let warmup = 64_usize;
+        let in_l: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = (i as f64) / sr;
+                0.28 * (TAU * 220.0 * t).sin() + 0.14 * (TAU * 1_120.0 * t).cos()
+            })
+            .collect();
+        let tgt_l: Vec<f64> = in_l.iter().map(|&x| 0.72 * x).collect();
+        let pairs = StereoTrainingPairs {
+            in_l: &in_l,
+            in_r: &in_l,
+            target_l: &tgt_l,
+            target_r: &tgt_l,
+        };
+
+        let mut model = SonaModelF64::new(sr);
+        model.active_fir_taps = 64;
+        model.core_quads[0].adaa_drive[1] = 0.22;
+        model.core_quads[0].out_gain[1] = 0.12;
+        model.w_ro[1][6] = 0.35;
+        model.w_ro[1][7] = -0.25;
+        let pre_w_ro_1 = model.w_ro[1];
+
+        let mut anchor = ControlLeverageAnchor::default();
+        anchor.active_lane_mask[1] = true;
+        anchor.lane_floor_carrier_sq[1] = 0.25 * (0.22_f64 * 0.22 + 0.12 * 0.12);
+        anchor.lane_floor_readout_sq[1] = 0.25 * (0.35_f64 * 0.35 + 0.25 * 0.25);
+        anchor.anchor_weight = 0.05;
+
+        let gate = Pass3WarmStartGate {
+            runner: &runner,
+            pairs,
+            warmup,
+            repeatability: None,
+            single_input: true,
+            is_stereo: false,
+            fast_threshold_stop: false,
+            active_quads: 10,
+            control_leverage_anchor: Some(&anchor),
+        };
+        let _ = gate
+            .apply(&mut model, Pass3VarProOptions::default())
+            .unwrap();
+        assert!(
+            preserves_control_leverage_floors(Some(&anchor), &model),
+            "Pass3WarmStartGate must never let Pass 3 collapse an active anchored Arena 0 lane"
+        );
+        let r_1: f64 = model.w_ro[1].iter().map(|&w| w * w).sum();
+        let pre_r_1: f64 = pre_w_ro_1.iter().map(|&w| w * w).sum();
+        assert!(
+            r_1 >= ANCHOR_READOUT_HARD_FLOOR_RATIO * anchor.lane_floor_readout_sq[1]
+                && pre_r_1 > 0.0
+        );
+        for ovr in model.tier_overrides.iter().flatten() {
+            let ovr_r_1: f64 = model.w_ro[1][..6]
+                .iter()
+                .chain(&ovr.w_ro[1][6..12])
+                .map(|&w| w * w)
+                .sum();
+            assert!(
+                ovr_r_1 >= ANCHOR_READOUT_HARD_FLOOR_RATIO * anchor.lane_floor_readout_sq[1],
+                "tier_overrides must never retain collapsed Pass 3 readout on anchored lane"
+            );
+        }
     }
 }

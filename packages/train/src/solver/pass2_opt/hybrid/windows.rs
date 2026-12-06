@@ -45,6 +45,7 @@ use super::super::varpro_sync::{
     VarProSyncCtx, materialize_tier_view, refresh_tier_readouts_varpro_with_options,
 };
 
+#[derive(Clone, Copy)]
 pub(in crate::solver::pass2_opt) struct HybridCtx<'a> {
     pub runner: &'a TrainRunner,
     pub pairs: StereoTrainingPairs<'a>,

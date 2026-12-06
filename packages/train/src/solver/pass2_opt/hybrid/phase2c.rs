@@ -14,6 +14,10 @@ use super::super::super::model::SonaModelF64;
 use super::super::DIMINISHING_RETURNS_DELTA_DB;
 use super::super::matryoshka::{MatryoshkaEvalCtx, eval_joint_matryoshka_and_grad};
 use super::super::theta::{TIER_QUADS, has_active_op_t};
+use super::contrastive_film::leverage_anchor::{
+    ControlLeverageAnchor, compute_outer_anchor_eff_weight, eval_control_leverage_anchor_and_grad,
+    preserves_control_leverage_floors,
+};
 use super::windows::{
     HybridCtx, UattCapsuleMetrics, build_windows, compute_two_scale_schedule,
     eval_full_capsule_metrics, eval_single_tier_with_grad, is_pass2_metrics_acceptable,
@@ -37,6 +41,7 @@ pub(super) fn run_phase2c_ssbroyden(
     global_epochs: &mut usize,
     init_metrics: UattCapsuleMetrics,
     linear_only: bool,
+    anchor_opt: Option<&ControlLeverageAnchor>,
 ) -> Result<(UattCapsuleMetrics, bool), TrainError> {
     let final_ti = ctx.max_tier;
     let use_joint = ctx.config.use_progressive_matryoshka && final_ti > 0;
@@ -119,14 +124,19 @@ pub(super) fn run_phase2c_ssbroyden(
             ..SsBroydenConfig::default()
         };
 
-        // Freeze dual weights across the entire inner `L-SSBroyden` + Strong Wolfe line search block.
+        // Freeze dual weights and outer control-leverage weight across the entire inner
+        // `L-SSBroyden` + Strong Wolfe line search block (`SPEC.md` §3.3).
         let block_weights = dual_tier_weights(&dual_tiers);
+        let anchor_eff_w = anchor_opt.map_or(0.0, |anchor| {
+            compute_outer_anchor_eff_weight(anchor, &best_model, best_m.top_tier_uatt_score_db)
+        });
         let ssb = match ssb_state.as_mut() {
             Some(existing) if existing.dim() == layout.dim() => existing,
             _ => ssb_state.insert(SsBroydenState::new(layout.dim(), &ssb_cfg, None)),
         };
 
         let mut cand_model = work_model.clone();
+        let mut gx_anchor = vec![0.0_f64; layout.dim()];
         let res = ssb.minimize_scaled_with_state(
             &init_phys,
             &bounds,
@@ -136,7 +146,7 @@ pub(super) fn run_phase2c_ssbroyden(
                 layout.unpack(cand_x, &mut cand_model);
                 sync_tier_overrides_readouts_from_model(&mut cand_model, final_ti);
                 if use_joint {
-                    let out = eval_joint_matryoshka_and_grad(
+                    let mut out = eval_joint_matryoshka_and_grad(
                         &MatryoshkaEvalCtx {
                             runner: ctx.runner,
                             pairs: pairs_w,
@@ -150,13 +160,38 @@ pub(super) fn run_phase2c_ssbroyden(
                         &cand_model,
                         grad_opt.is_some(),
                     )?;
-                    if let Some(g_dst) = grad_opt {
+                    if anchor_eff_w > 0.0
+                        && let Some(anchor) = anchor_opt
+                    {
+                        if let Some(g_dst) = grad_opt {
+                            let l_anc = eval_control_leverage_anchor_and_grad(
+                                anchor,
+                                &cand_model,
+                                anchor_eff_w,
+                                Some(&layout),
+                                Some(&mut gx_anchor),
+                            );
+                            out.joint_loss += l_anc;
+                            g_dst.copy_from_slice(&out.grad_out);
+                            for (dst, &ga) in g_dst.iter_mut().zip(gx_anchor.iter()) {
+                                *dst += ga;
+                            }
+                        } else {
+                            out.joint_loss += eval_control_leverage_anchor_and_grad(
+                                anchor,
+                                &cand_model,
+                                anchor_eff_w,
+                                None,
+                                None,
+                            );
+                        }
+                    } else if let Some(g_dst) = grad_opt {
                         g_dst.copy_from_slice(&out.grad_out);
                     }
                     Ok(out.joint_loss)
                 } else {
                     let g_layout = grad_opt.as_ref().map(|_| &layout);
-                    let (loss_val, gx) = eval_single_tier_with_grad(
+                    let (mut loss_val, gx) = eval_single_tier_with_grad(
                         ctx,
                         win,
                         &cand_model,
@@ -164,7 +199,32 @@ pub(super) fn run_phase2c_ssbroyden(
                         g_layout,
                         final_ti,
                     )?;
-                    if let Some(g_dst) = grad_opt {
+                    if anchor_eff_w > 0.0
+                        && let Some(anchor) = anchor_opt
+                    {
+                        if let Some(g_dst) = grad_opt {
+                            let l_anc = eval_control_leverage_anchor_and_grad(
+                                anchor,
+                                &cand_model,
+                                anchor_eff_w,
+                                Some(&layout),
+                                Some(&mut gx_anchor),
+                            );
+                            loss_val += l_anc;
+                            g_dst.copy_from_slice(&gx);
+                            for (dst, &ga) in g_dst.iter_mut().zip(gx_anchor.iter()) {
+                                *dst += ga;
+                            }
+                        } else {
+                            loss_val += eval_control_leverage_anchor_and_grad(
+                                anchor,
+                                &cand_model,
+                                anchor_eff_w,
+                                None,
+                                None,
+                            );
+                        }
+                    } else if let Some(g_dst) = grad_opt {
                         g_dst.copy_from_slice(&gx);
                     }
                     Ok(loss_val)
@@ -186,7 +246,10 @@ pub(super) fn run_phase2c_ssbroyden(
             )?;
         }
         let cand_m = eval_full_capsule_metrics(ctx, &cand_model, use_joint, block_weights)?;
-        let accepted = is_pass2_metrics_acceptable(best_m, cand_m, use_joint, true);
+        let base_floor_ok = preserves_control_leverage_floors(anchor_opt, &best_model);
+        let cand_floor_ok = preserves_control_leverage_floors(anchor_opt, &cand_model);
+        let floor_gate = cand_floor_ok || !base_floor_ok;
+        let accepted = floor_gate && is_pass2_metrics_acceptable(best_m, cand_m, use_joint, true);
         if accepted {
             best_m = cand_m;
             best_model = cand_model.clone();
@@ -366,7 +429,7 @@ mod tests {
         .unwrap();
         let mut epochs = 0_usize;
         let (end_m, _) =
-            run_phase2c_ssbroyden(&ctx, &mut model, &mut epochs, init_m, false).unwrap();
+            run_phase2c_ssbroyden(&ctx, &mut model, &mut epochs, init_m, false, None).unwrap();
         assert!(epochs >= 2);
         assert!(end_m.top_tier_uatt_score_db.is_finite());
         assert!(

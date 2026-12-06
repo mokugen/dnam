@@ -8,8 +8,12 @@ mod scoring;
 use dnam_engine::schema::DnamError;
 use dnam_train::control::gra::GraControlSample;
 use dnam_train::control::{ControlSpec, FourBandTptBank, StageTargetBounds};
-use dnam_train::perceptual::UattFastCertMetrics;
-use dnam_train::{SonaModelF64, TrainRunner};
+use dnam_train::perceptual::UattRepeatabilityBaseline;
+use dnam_train::perceptual::loss::dual_weights::N_DUAL_DOMAINS;
+use dnam_train::perceptual::loss::{
+    SharedUattLossEvaluator, UattDomainRawLoss, UattLossConfig, build_dry_guide_signal,
+};
+use dnam_train::{SonaModelF64, StemDivergenceProfile, TrainRunner};
 use dnam_vm::control::STAGE_TARGET_SLOTS;
 use dnam_vm::math::DefaultMathBackend;
 use dnam_vm::{SonaVm, Tier};
@@ -18,7 +22,8 @@ use passes::{refine_full_slots_pass1_and_pass2, run_pass0_broadband_scale};
 use scoring::{
     LiteGuardCtx, WindowScoreCtx, compute_stage_slot_sensitivities, eval_vm_window_uatt,
     extract_switch_options, guard_lite_stage_base, inv_tier_trim, is_broadband_dry_window,
-    mid_signal, render_vm_with_stage_targets, select_adjoint_window, window_mean_square_stereo,
+    mid_signal, render_vm_with_stage_targets, select_adjoint_window, stage_c_loss_weights,
+    window_mean_square_stereo,
 };
 
 /// All `31` active dispatch slots (`0..30`, slot `31` reserved `+0.0`).
@@ -43,6 +48,9 @@ pub(super) struct PointSolveInputs<'a> {
     pub mono_out: bool,
     pub dual_in: bool,
     pub phase_coherent: bool,
+    pub sample_rate_hz: f64,
+    pub repeatability: Option<&'a UattRepeatabilityBaseline>,
+    pub div_profile: StemDivergenceProfile,
     pub dispatch_base16_only: bool,
     pub fast_mode: bool,
     pub dry_win: &'a [[f32; 2]],
@@ -82,7 +90,7 @@ pub(super) struct AdjointStageState {
     pub(super) l: Vec<f64>,
     pub(super) r: Vec<f64>,
     pub(super) score: f64,
-    pub(super) uatt: Option<UattFastCertMetrics>,
+    pub(super) raw: Option<UattDomainRawLoss>,
 }
 
 pub(super) struct AdjWindowSlices<'a> {
@@ -95,6 +103,7 @@ pub(super) struct AdjWindowSlices<'a> {
     pub(super) wet_m: &'a [f64],
     pub(super) y_star_u: &'a [f64],
     pub(super) y_star_l: &'a [f64],
+    pub(super) full_warmup: usize,
     pub(super) warmup_adj: usize,
     pub(super) score_ultra_zero: f64,
     pub(super) broadband_adj: bool,
@@ -154,38 +163,59 @@ pub(super) fn solve_point_gra_sample(
             stage_slot_weights: zero_st,
         });
     }
-    let cert_cache = if wet_l.len() > warmup + 8 {
+    let sr_hz = if inp.sample_rate_hz.is_finite() && inp.sample_rate_hz > 0.0 {
+        inp.sample_rate_hz
+    } else {
+        48_000.0
+    };
+    let score_weights = stage_c_loss_weights(&inp);
+    let score_eval = if wet_l.len() > warmup + 8 {
         let tgt_r = if inp.mono_out {
-            &wet_l[warmup..n]
+            &wet_l[..n]
         } else {
-            &wet_r[warmup..n]
+            &wet_r[..n]
         };
-        let in_l_sq: f64 = in_l64[warmup..n].iter().map(|&v| v * v).sum();
-        let dry_guide = if in_l_sq > 1.0e-18 {
-            &in_l64[warmup..n]
+        let dry_built = build_dry_guide_signal(&in_l64[..n], &in_r64[..n], !inp.dual_in);
+        let dry_sq: f64 = dry_built[warmup..n].iter().map(|&v| v * v).sum();
+        let dry_guide = if dry_sq > 1.0e-18 {
+            dry_built
         } else {
-            &wet_l[warmup..n]
+            wet_l[..n].to_vec()
         };
-        crate::metrics::UattCertTargetCache::new(dry_guide, &wet_l[warmup..n], tgt_r, 48_000.0, 0.0)
-            .ok()
+        SharedUattLossEvaluator::new_with_repeatability(
+            &dry_guide,
+            &wet_l[..n],
+            tgt_r,
+            inp.repeatability,
+            UattLossConfig {
+                sample_rate_hz: sr_hz,
+                warmup,
+                is_stereo: !inp.mono_out,
+                single_input: !inp.dual_in,
+                weights: score_weights,
+                ..UattLossConfig::default()
+            },
+        )
+        .ok()
     } else {
         None
     };
-    let mut score_ctx = WindowScoreCtx {
-        wet_l: &wet_l,
-        warmup,
-        mono_out: inp.mono_out,
-        phase_coherent: inp.phase_coherent,
-        cert_cache,
+    let active_mask = score_eval
+        .as_ref()
+        .map_or([false; N_DUAL_DOMAINS], |e| e.active_domain_mask());
+    let score_ctx = WindowScoreCtx {
+        score_eval,
+        weights: score_weights,
+        active_mask,
     };
 
     let (su0, sr_u0) = render_vm_with_stage_targets(vms.vm_ultra, &in_l32, &in_r32, &zero_st)?;
     let y_star_u = mid_signal(&su0, &sr_u0);
-    let (score_ultra_zero, uatt_ultra_zero) = eval_vm_window_uatt(&mut score_ctx, &su0, &sr_u0);
+    let (score_ultra_zero, raw_ultra_zero) = eval_vm_window_uatt(&score_ctx, &su0, &sr_u0);
 
     let (sl0, sr0) = render_vm_with_stage_targets(vms.vm_lite, &in_l32, &in_r32, &zero_st)?;
     let y_star_l = mid_signal(&sl0, &sr0);
-    let (score_lite_zero, _) = eval_vm_window_uatt(&mut score_ctx, &sl0, &sr0);
+    let (score_lite_zero, _) = eval_vm_window_uatt(&score_ctx, &sl0, &sr0);
 
     let os2x_active = inp.base_ultra.sample_rate_hz <= 192_000.0;
     let max_adj_frames = if os2x_active {
@@ -196,7 +226,7 @@ pub(super) fn solve_point_gra_sample(
     let (adj_off, n_adj) = select_adjoint_window(&in_l64, &in_r64, n, max_adj_frames);
     let adj_end = adj_off + n_adj;
     let warmup_adj = (n_adj / 8).min(256).min(n_adj.saturating_sub(8));
-    let broadband_adj = is_broadband_dry_window(&in_l64[adj_off..adj_end], warmup_adj);
+    let broadband_adj = is_broadband_dry_window(&in_l64[adj_off..adj_end], warmup_adj, sr_hz);
     let wet_m = mid_signal(&wet_l, &wet_r);
     let adj_slices = AdjWindowSlices {
         in_l32: &in_l32,
@@ -208,6 +238,7 @@ pub(super) fn solve_point_gra_sample(
         wet_m: &wet_m,
         y_star_u: &y_star_u,
         y_star_l: &y_star_l,
+        full_warmup: warmup,
         warmup_adj,
         score_ultra_zero,
         broadband_adj,
@@ -218,7 +249,7 @@ pub(super) fn solve_point_gra_sample(
         l: su0,
         r: sr_u0,
         score: score_ultra_zero,
-        uatt: uatt_ultra_zero,
+        raw: raw_ultra_zero,
     };
     let cur = if inp.dispatch_base16_only {
         zero_state
@@ -226,21 +257,15 @@ pub(super) fn solve_point_gra_sample(
         run_pass0_broadband_scale(
             &inp,
             vms.vm_ultra,
-            &mut score_ctx,
+            &score_ctx,
             &adj_slices,
             &seed.z_stage,
             zero_state,
         )?
     };
 
-    let (st_final, grad_opt) = refine_full_slots_pass1_and_pass2(
-        &inp,
-        vms,
-        &mut score_ctx,
-        &adj_slices,
-        &seed.z_stage,
-        cur,
-    )?;
+    let (st_final, grad_opt) =
+        refine_full_slots_pass1_and_pass2(&inp, vms, &score_ctx, &adj_slices, &seed.z_stage, cur)?;
     let stage_slot_weights =
         compute_stage_slot_sensitivities(&inp, &adj_slices, &seed.z_stage, grad_opt, &st_final);
 
@@ -259,7 +284,7 @@ pub(super) fn solve_point_gra_sample(
             score_lite_zero,
             broadband_adj,
         };
-        guard_lite_stage_base(vms.vm_lite, &lite_ctx, &mut score_ctx, &st_final)?
+        guard_lite_stage_base(vms.vm_lite, &lite_ctx, &score_ctx, &st_final)?
     };
 
     let switch_options = extract_switch_options(inp.specs, &inp.phys_controls);
@@ -385,6 +410,9 @@ mod tests {
                 mono_out: false,
                 dual_in: true,
                 phase_coherent: true,
+                sample_rate_hz: 48_000.0,
+                repeatability: None,
+                div_profile: super::super::divergence::uniform_fallback_divergence_profile(true),
                 dispatch_base16_only: false,
                 fast_mode: false,
                 dry_win: &dry_lr,
@@ -399,11 +427,28 @@ mod tests {
         .expect("31-slot adjoint sample solve should succeed");
 
         assert_eq!(samp.sample.stage_targets_base[31], 0.0);
-        let eff_22 = samp.sample.stage_targets_base[22]
-            + samp.sample.stage_targets_ultra_delta.map_or(0.0, |d| d[22]);
+        let mut eff_st = [0.0_f64; STAGE_TARGET_SLOTS];
+        for i in 0..STAGE_TARGET_SLOTS - 1 {
+            eff_st[i] = samp.sample.stage_targets_base[i]
+                + samp.sample.stage_targets_ultra_delta.map_or(0.0, |d| d[i]);
+        }
         assert!(
-            eff_22 > 0.25,
-            "expected positive slot 22 GRA recovery, got {eff_22}"
+            eff_st[22] > 0.10,
+            "expected positive slot 22 GRA recovery, got {}",
+            eff_st[22]
+        );
+        let (rl, rr) = render_vm_with_stage_targets(vms.vm_ultra, &in_l, &in_r, &eff_st).unwrap();
+        let (mut err_sq, mut ref_sq) = (0.0_f64, 0.0_f64);
+        for t in 64..n {
+            let tl = f64::from(wet_lr[t][0]);
+            let tr = f64::from(wet_lr[t][1]);
+            err_sq += (rl[t] - tl).powi(2) + (rr[t] - tr).powi(2);
+            ref_sq += tl * tl + tr * tr;
+        }
+        let err_db = 10.0 * (err_sq / ref_sq.max(1.0e-18)).max(1.0e-16).log10();
+        assert!(
+            err_db < -30.0,
+            "recovered Stage C targets must match teacher < -30 dB, got {err_db} dB"
         );
         assert!(samp.stage_slot_weights[22] > 0.0);
         assert_eq!(samp.stage_slot_weights[31], 0.0);
@@ -420,6 +465,9 @@ mod tests {
                 mono_out: true,
                 dual_in: false,
                 phase_coherent: true,
+                sample_rate_hz: 48_000.0,
+                repeatability: None,
+                div_profile: super::super::divergence::uniform_fallback_divergence_profile(false),
                 dispatch_base16_only: true,
                 fast_mode: false,
                 dry_win: &silent,
@@ -452,6 +500,9 @@ mod tests {
                 mono_out: true,
                 dual_in: false,
                 phase_coherent: true,
+                sample_rate_hz: 48_000.0,
+                repeatability: None,
+                div_profile: super::super::divergence::uniform_fallback_divergence_profile(false),
                 dispatch_base16_only: true,
                 fast_mode: false,
                 dry_win: &dry_lr,
@@ -565,6 +616,9 @@ mod tests {
                 mono_out: true,
                 dual_in: false,
                 phase_coherent: true,
+                sample_rate_hz: 48_000.0,
+                repeatability: None,
+                div_profile: super::super::divergence::uniform_fallback_divergence_profile(false),
                 dispatch_base16_only: false,
                 fast_mode: false,
                 dry_win: &dry_lr,
@@ -714,6 +768,9 @@ mod tests {
                 mono_out: true,
                 dual_in: false,
                 phase_coherent: true,
+                sample_rate_hz: 48_000.0,
+                repeatability: None,
+                div_profile: super::super::divergence::uniform_fallback_divergence_profile(false),
                 dispatch_base16_only: false,
                 fast_mode: false,
                 dry_win: &dry_lr,

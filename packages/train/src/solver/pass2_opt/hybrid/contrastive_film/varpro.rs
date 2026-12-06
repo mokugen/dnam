@@ -66,7 +66,7 @@ pub(crate) struct MultiStemVarProSpec<'a> {
     pub stems: &'a [MultiStemAudioSlice<'a>],
     pub rep_loss_evals: &'a [SharedUattLossEvaluator],
     pub star_loss_eval: &'a SharedUattLossEvaluator,
-    pub weights: &'a UattLossWeights,
+    pub stem_weights: &'a [UattLossWeights],
     pub warmup: usize,
     pub tier_idx: usize,
 }
@@ -83,7 +83,7 @@ pub(crate) fn refresh_multistem_varpro(
     let stems = spec.stems;
     let rep_loss_evals = spec.rep_loss_evals;
     let star_loss_eval = spec.star_loss_eval;
-    let weights = spec.weights;
+    let stem_weights = spec.stem_weights;
     let warmup = spec.warmup;
     let ti = spec.tier_idx.min(3);
     let q_count = TIER_QUADS[ti];
@@ -127,7 +127,7 @@ pub(crate) fn refresh_multistem_varpro(
         stems,
         star_loss_eval,
         rep_loss_evals,
-        weights,
+        stem_weights,
         q_opt: q_count,
         k_opt,
     })?;
@@ -435,7 +435,7 @@ pub(crate) fn refresh_multistem_varpro(
             stems,
             star_loss_eval,
             rep_loss_evals,
-            weights,
+            stem_weights,
             q_opt: q_count,
             k_opt,
         })?;
@@ -508,7 +508,7 @@ mod tests {
                 stems: &stems,
                 rep_loss_evals: &rep_evals,
                 star_loss_eval: &s0,
-                weights: &weights,
+                stem_weights: &[weights; 2],
                 warmup,
                 tier_idx: 0,
             },

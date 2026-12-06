@@ -11,11 +11,14 @@ pub mod stability;
 pub mod wiener;
 
 pub use adjoint::{
-    HoistedStageTargets, StageTargetAndLatentGrads, StageTargetEvalContext, StageTargetEvalResult,
-    StageTargetSolveConfig, StageTargetSolveInput, StageTargetSolveReport,
-    eval_control_trajectory_3khz_vm, eval_point_stage_target_grad,
-    eval_stage_targets_loss_and_grad, hoist_stage_targets_onto_model,
-    solve_point_stage_targets_adjoint,
+    CONTRASTIVE_ACTIVE_LANE_RHO_THRESHOLD, HoistedStageTargets, STAGE_C_DIV_KAPPA,
+    STAGE_C_DIV_PI_BASE, STAGE_C_DIV_RHO_CLAMP_MAX, StageTargetAndLatentGrads,
+    StageTargetEvalContext, StageTargetEvalResult, StageTargetSolveConfig, StageTargetSolveInput,
+    StageTargetSolveReport, StemDivergenceProfile, all_active_probe_weights,
+    compute_stem_divergence_profile, eval_control_trajectory_3khz_vm, eval_point_stage_target_grad,
+    eval_point_stage_target_grad_with_repeatability, eval_stage_targets_loss_and_grad,
+    hoist_stage_targets_onto_model, solve_point_stage_targets_adjoint,
+    solve_point_stage_targets_adjoint_with_repeatability, stem_divergence_profile_from_raw,
 };
 pub use clamp::{
     ControlKindSpec, ControlSpec, DYNAMIC_ALLPASS_G_MAX, DYNAMIC_DAMP_POLE_MAX, DYNAMIC_G_LOOP_MAX,

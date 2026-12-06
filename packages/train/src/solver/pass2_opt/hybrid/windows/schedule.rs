@@ -16,6 +16,9 @@ use super::super::super::qat_polish::{
     run_pass2_ste_qat_polish, run_pass2d_joint_ste_qat, snap_tier_overrides_fp16,
 };
 use super::super::super::theta::{TIER_QUADS, ThetaLayout, has_active_op_t};
+use super::super::contrastive_film::leverage_anchor::{
+    preserves_control_leverage_floors, reconcile_anchored_tier_overrides,
+};
 use super::{
     HybridCtx, UattCapsuleMetrics, WindowEval, build_representative_window,
     build_window_at_with_cutoff, eval_full_capsule_metrics, is_pass2_metrics_acceptable,
@@ -242,7 +245,11 @@ fn should_revert_outer_qat_guard(
     post_viol: usize,
     use_joint: bool,
     linear_only: bool,
+    anchor_preserved: bool,
 ) -> bool {
+    if !anchor_preserved {
+        return true;
+    }
     let post_finite = post.accept_obj.is_finite()
         && post.top_tier_loss.is_finite()
         && post.top_tier_uatt_score_db.is_finite()
@@ -344,6 +351,11 @@ pub(in crate::solver::pass2_opt::hybrid) fn run_phase2d_guarded_qat(
     linear_only: bool,
 ) -> Result<(usize, f64, f64, f64), TrainError> {
     let max_tier = ctx.max_tier;
+    reconcile_anchored_tier_overrides(
+        ctx.config.control_leverage_anchor.as_ref(),
+        work_model,
+        max_tier,
+    );
     sync_top_level_from_tier_override(work_model, max_tier);
     if ctx.config.qat_polish_steps == 0 {
         if linear_only {
@@ -459,6 +471,10 @@ pub(in crate::solver::pass2_opt::hybrid) fn run_phase2d_guarded_qat(
         linear_only,
         [weights_final; 4],
     )?;
+    let anchor_opt = ctx.config.control_leverage_anchor.as_ref();
+    let pre_anchor_ok = preserves_control_leverage_floors(anchor_opt, &pre_qat_snapped);
+    let post_anchor_ok = preserves_control_leverage_floors(anchor_opt, work_model);
+    let anchor_preserved = !pre_anchor_ok || post_anchor_ok;
     if should_revert_outer_qat_guard(
         pre_qat_full,
         post_qat_full,
@@ -466,6 +482,7 @@ pub(in crate::solver::pass2_opt::hybrid) fn run_phase2d_guarded_qat(
         post_viol,
         use_joint,
         linear_only,
+        anchor_preserved,
     ) {
         *work_model = pre_qat_snapped;
         Ok((
@@ -644,15 +661,112 @@ mod tests {
         // Violation reduction (`post_viol < pre_viol`) within the 0.25 dB regression cap is accepted,
         // whereas violation increase or a > 0.25 dB score blowup always reverts.
         assert!(!should_revert_outer_qat_guard(
-            m_wire, m_wire, 2, 1, true, false
+            m_wire, m_wire, 2, 1, true, false, true
         ));
         assert!(should_revert_outer_qat_guard(
-            m_wire, m_wire, 1, 2, true, false
+            m_wire, m_wire, 1, 2, true, false, true
+        ));
+        assert!(should_revert_outer_qat_guard(
+            m_wire, m_wire, 2, 1, true, false, false
         ));
         let mut blown = m_wire;
         blown.accept_obj += 1.0;
         assert!(should_revert_outer_qat_guard(
-            m_wire, blown, 2, 1, true, false
+            m_wire, blown, 2, 1, true, false, true
         ));
+    }
+
+    #[test]
+    fn test_pass2d_reconciles_collapsed_tier_overrides_after_pass3_and_preserves_anchor() {
+        use core::f64::consts::TAU;
+
+        use crate::runner::TrainRunner;
+        use crate::solver::model::{StereoTrainingPairs, TierReadoutPrefixF64};
+        use crate::solver::pass2_opt::{
+            ControlLeverageAnchor, Pass2OptConfig, run_pass2d_joint_ste_qat_with_repeatability,
+        };
+
+        let runner = TrainRunner::cpu();
+        let sr = 48_000.0_f64;
+        let n = 512_usize;
+        let warmup = 32_usize;
+        let in_l: Vec<f64> = (0..n)
+            .map(|t| 0.35 * (TAU * 220.0 * (t as f64) / sr).sin())
+            .collect();
+        let in_r: Vec<f64> = (0..n)
+            .map(|t| 0.30 * (TAU * 220.0 * (t as f64) / sr + 0.2).sin())
+            .collect();
+        let tgt_l: Vec<f64> = in_l.iter().map(|&v| 0.72 * v + 0.1 * v * v * v).collect();
+        let tgt_r: Vec<f64> = in_r.iter().map(|&v| 0.68 * v + 0.1 * v * v * v).collect();
+        let pairs = StereoTrainingPairs {
+            in_l: &in_l,
+            in_r: &in_r,
+            target_l: &tgt_l,
+            target_r: &tgt_r,
+        };
+
+        let mut model = SonaModelF64::new(sr);
+        model.core_quads[2].in_mid_weight = [1.0; 4];
+        model.core_quads[2].adaa_drive[2] = 1.25;
+        model.core_quads[2].out_gain[2] = 0.40;
+        // Lane 10 = CoreQuad[2], lane 2: healthy top-level readout leverage.
+        model.w_ro[10][6] = 0.40;
+        model.w_ro[10][7] = -0.22;
+
+        // Simulate stale/collapsed tier_overrides[0..=3].w_ro[10][6..12] left over from Pass 3.
+        for ti in 0..4 {
+            let mut ov = Box::new(TierReadoutPrefixF64 {
+                pre_conv_u_gain: model.pre_conv_u_gain,
+                pre_conv_hp_gain: model.pre_conv_hp_gain,
+                direct_s2_u_gain: model.direct_s2_u_gain,
+                direct_s2_hp_gain: model.direct_s2_hp_gain,
+                w_ro: model.w_ro,
+                fir_l: model.fir_l,
+                fir_r: model.fir_r,
+                kautz_b_gamma: core::array::from_fn(|k| model.kautz[k].b_gamma),
+                kautz_c_re_l: core::array::from_fn(|k| model.kautz[k].c_re_l),
+                kautz_c_im_l: core::array::from_fn(|k| model.kautz[k].c_im_l),
+                kautz_c_re_r: core::array::from_fn(|k| model.kautz[k].c_re_r),
+                kautz_c_im_r: core::array::from_fn(|k| model.kautz[k].c_im_r),
+            });
+            for c in 6..12 {
+                ov.w_ro[10][c] = 0.01;
+            }
+            model.tier_overrides[ti] = Some(ov);
+        }
+
+        let mut active_lane_mask = [false; 16];
+        active_lane_mask[10] = true;
+        let mut lane_floor_carrier_sq = [0.0_f64; 16];
+        lane_floor_carrier_sq[10] = 0.25;
+        let mut lane_floor_readout_sq = [0.0_f64; 16];
+        lane_floor_readout_sq[10] = 0.19;
+        let anchor = ControlLeverageAnchor {
+            active_lane_mask,
+            lane_floor_carrier_sq,
+            lane_floor_readout_sq,
+            anchor_weight: 0.05,
+        };
+
+        let cfg = Pass2OptConfig {
+            sample_rate_hz: sr,
+            warmup_frames: warmup,
+            active_quads: 10,
+            qat_polish_steps: 2,
+            use_progressive_matryoshka: true,
+            use_pcgrad: true,
+            fast_threshold_stop: true,
+            control_leverage_anchor: Some(anchor),
+            ..Pass2OptConfig::default()
+        };
+        let rep = run_pass2d_joint_ste_qat_with_repeatability(
+            &runner, &mut model, &pairs, None, None, cfg, None,
+        )
+        .unwrap();
+        assert!(rep.best_loss.is_finite());
+        assert!(
+            preserves_control_leverage_floors(Some(&anchor), &model),
+            "Pass 2D must preserve both top-level and tier_override leverage on anchored lane 10"
+        );
     }
 }

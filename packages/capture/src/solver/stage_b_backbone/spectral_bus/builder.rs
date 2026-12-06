@@ -3,14 +3,21 @@
 //! Dedicated `Arena 0` `TPT-SVF` spectral bus candidate construction and VM UATT fast-cert verification.
 
 use dnam_engine::schema::DnamError;
+#[cfg(test)]
 use dnam_train::perceptual::{UattCertTargetCache, UattFastCertMetrics};
 use dnam_train::{
     CoreQuadF64, InterBlockTileF64, NUM_CORE_QUADS_ULTRA, Pass3VarProOptions, Pass3VarProReport,
-    Pass5EmitConfig, SonaModelF64, StereoTrainingPairs, TrainRunner, encode_model_to_dnam_bin,
-    run_pass3_varpro_readout_with_options,
+    SonaModelF64, StereoTrainingPairs, TrainRunner, run_pass3_varpro_readout_with_options,
 };
+#[cfg(test)]
+use dnam_train::{Pass5EmitConfig, encode_model_to_dnam_bin};
+use dnam_vm::SONA_INTERBLOCK_TILES;
+#[cfg(not(test))]
+use dnam_vm::Tier;
+#[cfg(test)]
 use dnam_vm::math::DefaultMathBackend;
-use dnam_vm::{SONA_INTERBLOCK_TILES, SonaVm, Tier};
+#[cfg(test)]
+use dnam_vm::{SonaVm, Tier};
 
 use super::pivot::{MAX_PIVOT_HZ, MIN_PIVOT_HZ};
 use super::{DEDICATED_ADAA_DRIVE, DEDICATED_PRE_BAND_WEIGHT, DEDICATED_PRE_DIR_WEIGHT};
@@ -20,6 +27,7 @@ pub(super) fn map_err(err: impl core::fmt::Display) -> DnamError {
     DnamError::SchemaValidationError(format!("{err}"))
 }
 
+#[cfg(test)]
 pub(super) fn new_spectral_bus_uatt_cache(
     pairs: &StereoTrainingPairs<'_>,
     warmup: usize,
@@ -32,6 +40,7 @@ pub(super) fn new_spectral_bus_uatt_cache(
         .map_err(map_err)
 }
 
+#[cfg(test)]
 pub(super) fn eval_vm_lite_ultra_uatt(
     model: &SonaModelF64,
     pairs: &StereoTrainingPairs<'_>,
@@ -89,9 +98,15 @@ pub(super) fn eval_vm_lite_ultra_uatt(
     ])
 }
 
-fn select_quietest_lane_in_quad(model: &SonaModelF64, q: usize) -> usize {
-    let mut best_l = 3_usize;
-    let mut best_score = f64::INFINITY;
+fn select_quietest_lane_in_quad(
+    model: &SonaModelF64,
+    q: usize,
+    excluded_mask: Option<&[bool; 16]>,
+) -> usize {
+    let mut best_unmasked_l = None;
+    let mut best_unmasked_score = f64::INFINITY;
+    let mut best_any_l = 3_usize;
+    let mut best_any_score = f64::INFINITY;
     for l in (0..4).rev() {
         let lane_idx = q * 4 + l;
         let w_sum: f64 = model.w_ro[lane_idx].iter().map(|v| v.abs()).sum();
@@ -99,18 +114,24 @@ fn select_quietest_lane_in_quad(model: &SonaModelF64, q: usize) -> usize {
             + model.core_quads[q].wavefolder_mix[l].abs()
             + model.core_quads[q].lru_kappa[l].abs()
             + w_sum;
-        if score < best_score {
-            best_score = score;
-            best_l = l;
+        if score < best_any_score {
+            best_any_score = score;
+            best_any_l = l;
+        }
+        let is_excluded = excluded_mask.is_some_and(|m| m[lane_idx]);
+        if !is_excluded && score < best_unmasked_score {
+            best_unmasked_score = score;
+            best_unmasked_l = Some(l);
         }
     }
-    best_l
+    best_unmasked_l.unwrap_or(best_any_l)
 }
 
-fn configure_spectral_bus_lanes(
+pub(super) fn configure_spectral_bus_lanes(
     cand: &mut SonaModelF64,
     pivot_hz: f64,
     clear_non_bus_core: bool,
+    excluded_mask: Option<&[bool; 16]>,
 ) -> u64 {
     cand.pre_conv_u_gain = [0.0, 0.0];
     cand.pre_conv_hp_gain = [0.0, 0.0];
@@ -144,7 +165,7 @@ fn configure_spectral_bus_lanes(
         let l_q = if clear_non_bus_core {
             3
         } else {
-            select_quietest_lane_in_quad(cand, q)
+            select_quietest_lane_in_quad(cand, q, excluded_mask)
         };
         lane_mask |= 1_u64 << (q * 4 + l_q);
 
@@ -189,6 +210,13 @@ fn configure_spectral_bus_lanes(
         cq.rect_sign[l_q] = 1.0;
         cq.in_mid_weight[l_q] = 1.0;
         cq.in_side_weight[l_q] = 1.0;
+        cq.g0[l_q] = 1.0;
+        cq.g_inf[l_q] = 1.0;
+        cq.d_pre[l_q] = 0.0;
+        cq.se_w_sq[l_q] = 0.0;
+        cq.se_d_bus[l_q] = 0.0;
+        cq.lin_mix[l_q] = 0.0;
+        cq.out_gain[l_q] = 1.0;
         cq.adaa_drive[l_q] = DEDICATED_ADAA_DRIVE;
         cq.tone_lp[l_q] = if q == 1 { 1.0 } else { 0.0 };
         cq.tone_bp[l_q] = if q == 2 {
@@ -213,41 +241,38 @@ fn configure_spectral_bus_lanes(
     lane_mask
 }
 
-pub(super) struct SpectralBusCandSpec<'a> {
-    pub pairs: &'a StereoTrainingPairs<'a>,
-    pub warmup: usize,
-    pub pivot_hz: f64,
-    pub clear_non_bus_core: bool,
-    pub skip_spectral_refine: bool,
-}
-
-pub(super) fn solve_spectral_bus_candidate(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn solve_spectral_bus_model(
     runner: &TrainRunner,
     base: &SonaModelF64,
-    spec: SpectralBusCandSpec<'_>,
-    cache: &mut UattCertTargetCache,
-) -> Result<(SonaModelF64, [UattFastCertMetrics; 2]), DnamError> {
+    pairs: &StereoTrainingPairs<'_>,
+    warmup: usize,
+    pivot_hz: f64,
+    clear_non_bus_core: bool,
+    skip_spectral_refine: bool,
+    excluded_mask: Option<&[bool; 16]>,
+) -> Result<SonaModelF64, DnamError> {
     let mut cand = base.clone();
-    let lane_mask = configure_spectral_bus_lanes(&mut cand, spec.pivot_hz, spec.clear_non_bus_core);
+    let lane_mask =
+        configure_spectral_bus_lanes(&mut cand, pivot_hz, clear_non_bus_core, excluded_mask);
     cand.tier_overrides = [None, None, None, None];
     cand.prefix_override_needed = [false; 4];
 
     let _rep: Pass3VarProReport = run_pass3_varpro_readout_with_options(
         runner,
         &mut cand,
-        spec.pairs,
-        spec.warmup,
+        pairs,
+        warmup,
         Pass3VarProOptions {
             suppress_direct_s2_linear: true,
             suppress_post_core_lane_mask: lane_mask,
-            skip_spectral_refine: spec.skip_spectral_refine,
+            skip_spectral_refine,
             ..Pass3VarProOptions::default()
         },
     )
     .map_err(map_err)?;
 
-    let uatt = eval_vm_lite_ultra_uatt(&cand, spec.pairs, spec.warmup, cache)?;
-    Ok((cand, uatt))
+    Ok(cand)
 }
 
 #[cfg(test)]
@@ -325,27 +350,18 @@ mod tests {
                 ssbroyden_block_iters: 1,
                 diminishing_patience: 1,
                 qat_polish_steps: 0,
-                use_progressive_matryoshka: false,
-                use_pcgrad: false,
+                use_progressive_matryoshka: true,
+                use_pcgrad: true,
                 ..Pass2OptConfig::browser_webgpu(sr, 256)
             },
             None,
         );
         let mut cache = new_spectral_bus_uatt_cache(&pairs, 256, sr).unwrap();
         let base_uatt = eval_vm_lite_ultra_uatt(&model, &pairs, 256, &mut cache).unwrap();
-        let (cand2_2x, u2_2x) = solve_spectral_bus_candidate(
-            &runner,
-            &model,
-            SpectralBusCandSpec {
-                pairs: &pairs,
-                warmup: 256,
-                pivot_hz: 4_500.0,
-                clear_non_bus_core: false,
-                skip_spectral_refine: true,
-            },
-            &mut cache,
-        )
-        .unwrap();
+        let cand2_2x =
+            solve_spectral_bus_model(&runner, &model, &pairs, 256, 4_500.0, false, true, None)
+                .unwrap();
+        let u2_2x = eval_vm_lite_ultra_uatt(&cand2_2x, &pairs, 256, &mut cache).unwrap();
         assert!(
             u2_2x[0].phase_lock_db < -24.0
                 && u2_2x[1].phase_lock_db < -24.0
@@ -484,7 +500,7 @@ mod tests {
             &pairs,
             256,
             4_500.0,
-            true,
+            false,
         )
         .unwrap();
         let sb_uatt = eval_vm_lite_ultra_uatt(&model_sb, &pairs, 256, &mut cache).unwrap();

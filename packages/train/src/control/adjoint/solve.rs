@@ -14,6 +14,7 @@ use crate::control::stability::{StageTargetBounds, eval_corner_barrier_loss_and_
 use crate::error::TrainError;
 use crate::linalg::{OptResult, ParamBoundSpec, SsBroydenConfig, SsBroydenState};
 use crate::perceptual::loss::{SharedUattLossEvaluator, UattLossBreakdown, UattLossWeights};
+use crate::perceptual::uatt::RepeatabilityBaseline;
 use crate::runner::TrainRunner;
 use crate::solver::model::SonaModelF64;
 use crate::solver::pass2_opt::eval::{
@@ -58,6 +59,10 @@ pub struct StageTargetSolveConfig {
     pub vm_micro_polish_iters: usize,
     /// Fixed FD step for persistent-`SonaVm` micro-polish (`1e-2` canonical).
     pub vm_micro_polish_eps: f64,
+    /// Enable Domain 6 stereo cross-coherence (`IC`/`IPD`) + `ILD` penalties (`!mono_out`).
+    pub is_stereo: bool,
+    /// When `true`, `DryGuide` derives strictly from `in_l` (`!dual_in`).
+    pub single_input: bool,
 }
 
 impl Default for StageTargetSolveConfig {
@@ -75,6 +80,8 @@ impl Default for StageTargetSolveConfig {
             },
             vm_micro_polish_iters: 0,
             vm_micro_polish_eps: 1.0e-2,
+            is_stereo: false,
+            single_input: false,
         }
     }
 }
@@ -225,6 +232,16 @@ pub fn eval_point_stage_target_grad(
     input: &StageTargetSolveInput<'_>,
     config: &StageTargetSolveConfig,
 ) -> Result<[f64; STAGE_TARGET_SLOTS], TrainError> {
+    eval_point_stage_target_grad_with_repeatability(input, config, None)
+}
+
+/// Evaluates the exact reverse-mode gradient wrt `stage_targets[0..32]` at `input.init_targets`
+/// using optional [`RepeatabilityBaseline`] coherence gating and stereo `DryGuide` wiring.
+pub fn eval_point_stage_target_grad_with_repeatability(
+    input: &StageTargetSolveInput<'_>,
+    config: &StageTargetSolveConfig,
+    repeatability: Option<&RepeatabilityBaseline>,
+) -> Result<[f64; STAGE_TARGET_SLOTS], TrainError> {
     let n = input
         .in_l
         .len()
@@ -238,7 +255,7 @@ pub fn eval_point_stage_target_grad(
             actual: n,
         });
     }
-    let loss_backend = TargetLossBackend::build_for_input(input, config, n)?;
+    let loss_backend = TargetLossBackend::build_for_input(input, config, n, repeatability)?;
     let mut cur = *input.init_targets;
     cur[STAGE_TARGET_SLOTS - 1] = 0.0;
     let ev = loss_backend.eval_stage_targets(input, config, n, &cur, true)?;
@@ -253,6 +270,17 @@ pub fn eval_point_stage_target_grad(
 pub fn solve_point_stage_targets_adjoint(
     input: &StageTargetSolveInput<'_>,
     config: &StageTargetSolveConfig,
+    vm_polish_opt: Option<&mut dnam_vm::SonaVm<'_, DefaultMathBackend>>,
+) -> Result<StageTargetSolveReport, TrainError> {
+    solve_point_stage_targets_adjoint_with_repeatability(input, config, None, vm_polish_opt)
+}
+
+/// Optimizes bounded `stage_targets[0..31]` against `(target_l, target_r)` with explicit
+/// [`RepeatabilityBaseline`] coherence gating and stereo `DryGuide` configuration.
+pub fn solve_point_stage_targets_adjoint_with_repeatability(
+    input: &StageTargetSolveInput<'_>,
+    config: &StageTargetSolveConfig,
+    repeatability: Option<&RepeatabilityBaseline>,
     vm_polish_opt: Option<&mut dnam_vm::SonaVm<'_, DefaultMathBackend>>,
 ) -> Result<StageTargetSolveReport, TrainError> {
     let StageTargetSolveInput {
@@ -280,7 +308,7 @@ pub fn solve_point_stage_targets_adjoint(
     }
 
     let uatt_weights = config.loss_weights;
-    let loss_backend = TargetLossBackend::build_for_input(input, config, n)?;
+    let loss_backend = TargetLossBackend::build_for_input(input, config, n, repeatability)?;
 
     let mut opt_slots = Vec::new();
     let mut param_bounds = Vec::new();

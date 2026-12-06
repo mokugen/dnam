@@ -7,8 +7,10 @@ use crate::error::TrainError;
 use crate::losses::noise_floor::smooth_excess_sq;
 use crate::perceptual::loss::{
     SharedUattLossEvaluator, UattDomainRawLoss, UattLossBreakdown, UattLossConfig, UattLossWeights,
+    build_dry_guide_signal,
 };
 use crate::perceptual::rba::RBA_CELLS;
+use crate::perceptual::uatt::RepeatabilityBaseline;
 use crate::solver::pass2_opt::eval::{
     Pass2AdjInput, assemble_pass2_gradients, eval_model_pass2_audio_with_checkpoints,
 };
@@ -37,6 +39,7 @@ impl TargetLossBackend {
         input: &StageTargetSolveInput<'_>,
         config: &StageTargetSolveConfig,
         n: usize,
+        repeatability: Option<&RepeatabilityBaseline>,
     ) -> Result<Self, TrainError> {
         let uatt_weights = config.loss_weights;
         if uatt_weights.is_mse_only() {
@@ -54,21 +57,24 @@ impl TargetLossBackend {
                 external_noise_sq: 0.0,
             })
         } else {
-            let dry_guide: Vec<f64> = (0..n)
-                .map(|i| 0.5 * (input.in_l[i] + input.in_r[i]))
-                .collect();
-            Ok(Self::Full(Box::new(SharedUattLossEvaluator::new(
-                &dry_guide,
-                &input.target_l[..n],
-                &input.target_r[..n],
-                UattLossConfig {
-                    sample_rate_hz: input.base.sample_rate_hz,
-                    warmup: config.warmup_frames,
-                    is_stereo: false,
-                    weights: uatt_weights,
-                    ..UattLossConfig::default()
-                },
-            )?)))
+            let dry_guide =
+                build_dry_guide_signal(&input.in_l[..n], &input.in_r[..n], config.single_input);
+            Ok(Self::Full(Box::new(
+                SharedUattLossEvaluator::new_with_repeatability(
+                    &dry_guide,
+                    &input.target_l[..n],
+                    &input.target_r[..n],
+                    repeatability,
+                    UattLossConfig {
+                        sample_rate_hz: input.base.sample_rate_hz,
+                        warmup: config.warmup_frames,
+                        is_stereo: config.is_stereo,
+                        single_input: config.single_input,
+                        weights: uatt_weights,
+                        ..UattLossConfig::default()
+                    },
+                )?,
+            )))
         }
     }
 
@@ -322,7 +328,7 @@ mod tests {
             z_stage: &z_stage,
             bounds: &bounds,
         };
-        let backend = TargetLossBackend::build_for_input(&input, &cfg_mse, n).unwrap();
+        let backend = TargetLossBackend::build_for_input(&input, &cfg_mse, n, None).unwrap();
 
         let ev_nograd = backend
             .eval_stage_targets(&input, &cfg_mse, n, &init_st, false)
@@ -385,5 +391,146 @@ mod tests {
             .unwrap();
         assert_eq!(bd_z2.total, 0.0);
         assert!(gr_only.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn test_stereo_stage_target_domain6_fd_and_incoherent_repeatability_optimization() {
+        use core::f64::consts::TAU;
+
+        use super::super::{
+            eval_point_stage_target_grad_with_repeatability,
+            solve_point_stage_targets_adjoint_with_repeatability,
+        };
+        use crate::perceptual::loss::dual_weights::UattDualDomain;
+
+        let runner = TrainRunner::cpu();
+        let sr = 48_000.0_f64;
+        let n = 768_usize;
+        let warmup = 64_usize;
+        let mut base = SonaModelF64::new(sr);
+        base.core_quads[0].svf_g = [0.18, 0.34, 0.52, 0.78];
+        base.core_quads[0].svf_k = [0.70, 0.72, 0.75, 0.78];
+        base.core_quads[0].in_mid_weight = [0.65, 0.45, 0.35, 0.25];
+        base.w_ro[0][6] = 0.40;
+        base.w_ro[1][7] = 0.38;
+        base.transport_quads[0].delay_samples = [18.0, 24.0, 30.0, 36.0];
+        base.transport_quads[0].input_gains = [0.45, 0.45, 0.35, 0.35];
+        base.transport_quads[0].lfo_rate_hz = 4.0;
+        base.transport_quads[0].lfo_depths = [1.5, -1.5, 1.2, -1.2];
+        base.transport_quads[0].wet_tap_l = [0.45, 0.0, 0.35, 0.0];
+        base.transport_quads[0].wet_tap_r = [0.0, -0.45, 0.0, -0.35];
+        base.opt_to_lr[0] = [0.55, -0.40];
+        base.opt_to_lr[1] = [-0.35, 0.55];
+        base.clamp_all_stability_bounds(true);
+
+        let in_l: Vec<f64> = (0..n)
+            .map(|t| 0.35 * (TAU * 220.0 * (t as f64) / sr).sin())
+            .collect();
+        let in_r: Vec<f64> = (0..n)
+            .map(|t| 0.15 * (TAU * 220.0 * (t as f64) / sr + 0.25).sin())
+            .collect();
+        let z_stage = [0.0_f64; 8];
+        let mut true_st = [0.0_f64; STAGE_TARGET_SLOTS];
+        true_st[15] = 0.28;
+        true_st[0] = 0.18;
+        let hoisted_true =
+            hoist_stage_targets_onto_model(&base, &true_st, &z_stage, dnam_vm::Tier::Lite);
+        let tgt_buf = eval_model_pass2_audio_with_checkpoints(
+            &runner,
+            &hoisted_true.model,
+            &in_l,
+            &in_r,
+            4,
+            false,
+        )
+        .unwrap();
+
+        // Free-running rotary target shifted in carrier phase + suppressed gamma_r^2 <= 0.15.
+        let mut unsynced_l = tgt_buf.pred_l.clone();
+        let mut unsynced_r = tgt_buf.pred_r.clone();
+        for i in warmup..n {
+            let tmp = unsynced_l[i];
+            unsynced_l[i] = 0.72 * tmp - 0.12 * unsynced_r[i];
+            unsynced_r[i] = 1.25 * unsynced_r[i] + 0.12 * tmp;
+        }
+        let mut rep_incoherent = RepeatabilityBaseline::deterministic(0.25, sr, 0.0);
+        rep_incoherent.mean_gamma_phase = 0.08;
+
+        let bounds = StageTargetBounds::canonical_v4(false, 4.0);
+        let init_st = [0.0_f64; STAGE_TARGET_SLOTS];
+        let cfg = StageTargetSolveConfig {
+            active_slots: vec![0, 15, STAGE_TARGET_SLOTS - 1],
+            tier: dnam_vm::Tier::Lite,
+            warmup_frames: warmup,
+            loss_weights: UattLossWeights {
+                w_phase_lock: 1.0,
+                w_stereo: 1.5,
+                ..UattLossWeights::default()
+            },
+            barrier_weight: 0.0,
+            l2_reg: 0.0,
+            is_stereo: true,
+            single_input: true,
+            ..StageTargetSolveConfig::default()
+        };
+        let input = StageTargetSolveInput {
+            runner: &runner,
+            base: &base,
+            in_l: &in_l,
+            in_r: &in_r,
+            target_l: &unsynced_l,
+            target_r: &unsynced_r,
+            init_targets: &init_st,
+            z_stage: &z_stage,
+            bounds: &bounds,
+        };
+
+        let backend =
+            TargetLossBackend::build_for_input(&input, &cfg, n, Some(&rep_incoherent)).unwrap();
+        let active = match &backend {
+            TargetLossBackend::Full(ev) => ev.active_domain_mask(),
+            TargetLossBackend::MseOnly { .. } => unreachable!(),
+        };
+        assert!(!active[UattDualDomain::PhaseLock as usize]);
+        assert!(active[UattDualDomain::Stereo as usize]);
+
+        let grad =
+            eval_point_stage_target_grad_with_repeatability(&input, &cfg, Some(&rep_incoherent))
+                .unwrap();
+        assert_eq!(grad[STAGE_TARGET_SLOTS - 1], 0.0);
+
+        let eps = 1.0e-5_f64;
+        for slot in [0_usize, 15_usize] {
+            let (mut sp, mut sm) = (init_st, init_st);
+            sp[slot] += eps;
+            sm[slot] -= eps;
+            let lp = backend
+                .eval_stage_targets(&input, &cfg, n, &sp, false)
+                .unwrap()
+                .breakdown
+                .total;
+            let lm = backend
+                .eval_stage_targets(&input, &cfg, n, &sm, false)
+                .unwrap()
+                .breakdown
+                .total;
+            let fd = (lp - lm) / (2.0 * eps);
+            let ana = grad[slot];
+            let scale = ana.abs().max(fd.abs()).max(1.0e-4);
+            assert!(
+                (ana - fd).abs() < 1.0e-6 * scale,
+                "stereo slot={slot}: ana={ana} fd={fd}"
+            );
+        }
+
+        let rep = solve_point_stage_targets_adjoint_with_repeatability(
+            &input,
+            &cfg,
+            Some(&rep_incoherent),
+            None,
+        )
+        .unwrap();
+        assert!(rep.final_loss < rep.initial_loss);
+        assert_eq!(rep.stage_targets[STAGE_TARGET_SLOTS - 1], 0.0);
     }
 }

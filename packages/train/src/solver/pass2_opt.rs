@@ -39,6 +39,8 @@ use hybrid::{
     run_hybrid_pass2d_joint_ste_qat,
 };
 
+pub use hybrid::ControlLeverageAnchor;
+
 /// Convergence delta in dB below which diminishing-returns patience increments (`0.01 dB/epoch`).
 pub const DIMINISHING_RETURNS_DELTA_DB: f64 = 0.01;
 
@@ -83,6 +85,8 @@ pub struct Pass2OptConfig {
     pub is_stereo: bool,
     /// When `true`, caps macro capsule evaluation (`<= 24,000` samples) for single-iter threshold stop.
     pub fast_threshold_stop: bool,
+    /// Optional `Arena 0` active control-lane leverage anchor propagated from `#7` Contrastive `FiLM`.
+    pub control_leverage_anchor: Option<ControlLeverageAnchor>,
 }
 
 impl Default for Pass2OptConfig {
@@ -107,6 +111,7 @@ impl Default for Pass2OptConfig {
             single_input: false,
             is_stereo: true,
             fast_threshold_stop: false,
+            control_leverage_anchor: None,
         }
     }
 }
@@ -135,6 +140,7 @@ impl Pass2OptConfig {
             single_input: false,
             is_stereo: true,
             fast_threshold_stop: false,
+            control_leverage_anchor: None,
         }
     }
 
@@ -161,6 +167,7 @@ impl Pass2OptConfig {
             single_input: false,
             is_stereo: true,
             fast_threshold_stop: false,
+            control_leverage_anchor: None,
         }
     }
 }
@@ -184,6 +191,8 @@ pub struct Pass2OptReport {
     pub winning_seed_index: usize,
     /// Wall-clock duration in milliseconds (`0` on `wasm32`).
     pub elapsed_ms: u64,
+    /// Optional `Arena 0` control-lane leverage anchor discovered by `#7` Contrastive `FiLM`.
+    pub control_leverage_anchor: Option<ControlLeverageAnchor>,
 }
 
 /// Runs Pass-2 Sobol prescreening + 4-phase hybrid (`AdamW`/`VarPro` -> `L-SSBroyden` ->
@@ -267,6 +276,7 @@ fn build_pass2_report(out: HybridRunOutcome, elapsed_ms: u64) -> Pass2OptReport 
         best_loss: out.best_loss,
         winning_seed_index: out.winning_seed_index,
         elapsed_ms,
+        control_leverage_anchor: out.control_leverage_anchor,
     }
 }
 

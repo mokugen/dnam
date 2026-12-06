@@ -7,6 +7,7 @@
 //! multi-stem VarPro synchronization, and smooth `L_disent -> 0.0` tapering
 //! strictly before Phase 2C `L-SSBroyden`.
 
+pub(crate) mod leverage_anchor;
 pub(crate) mod multistem_eval;
 mod varpro;
 
@@ -25,6 +26,10 @@ use crate::solver::pass2_opt::ContrastiveStemsSpec;
 use crate::solver::pass2_opt::theta::{ParamKind, TIER_QUADS, ThetaLayout};
 
 use super::windows::{HybridCtx, UattCapsuleMetrics};
+pub use leverage_anchor::ControlLeverageAnchor;
+use leverage_anchor::{
+    compute_contrastive_stem_profiles_and_weights, discover_control_leverage_anchor,
+};
 use multistem_eval::{
     FILM_LANE_STRIDE, MultiStemAudioEvalSpec, MultiStemAudioSlice, MultiStemEvalSpec,
     PerStemFilmState, eval_multistem_audio_losses_only, eval_multistem_film_and_grad,
@@ -256,13 +261,14 @@ fn ensure_film_carrier_excitation(model: &mut SonaModelF64, q_opt: usize) {
 
 /// Runs batched Phase 2B multi-stem contrastive FiLM AdamW + stacked VarPro synchronization,
 /// optimizing shared `θ_base` alongside per-stem FiLM deltas `δφ_s` (`δφ_0 ≡ 0`) while
-/// tapering `L_disent` smoothly to exact `0.0` before Phase 2C starts.
+/// tapering `L_disent` smoothly to exact `0.0` before Phase 2C starts, and returns any discovered
+/// `Arena 0` [`ControlLeverageAnchor`].
 pub(crate) fn run_phase2b_contrastive_adamw(
     ctx: &HybridCtx<'_>,
     film_ctx: &ContrastiveFilmContext<'_>,
     model: &mut SonaModelF64,
     epochs_run: &mut usize,
-) -> Result<UattCapsuleMetrics, TrainError> {
+) -> Result<(UattCapsuleMetrics, Option<ControlLeverageAnchor>), TrainError> {
     let n = ctx.pairs.aligned_len();
     let k_rep = film_ctx.rep_stems.len();
     let mut stems = Vec::with_capacity(1 + k_rep);
@@ -274,7 +280,13 @@ pub(crate) fn run_phase2b_contrastive_adamw(
     });
     stems.extend_from_slice(&film_ctx.rep_stems);
 
-    let weights = UattLossWeights::default();
+    let star_weights = UattLossWeights::default();
+    let (rep_div_profiles, stem_weights) = compute_contrastive_stem_profiles_and_weights(
+        ctx.full_loss,
+        star_weights,
+        &film_ctx.rep_stems,
+        ctx.config.is_stereo,
+    )?;
     let tier_seq: Vec<usize> = if ctx.fast_mode {
         vec![ctx.max_tier.min(3)]
     } else {
@@ -306,7 +318,7 @@ pub(crate) fn run_phase2b_contrastive_adamw(
             stems: &stems,
             star_loss_eval: ctx.full_loss,
             rep_loss_evals: &film_ctx.rep_loss_evals,
-            weights: &weights,
+            stem_weights: &stem_weights,
             q_opt: max_q,
             k_opt: work_model.active_kautz_pairs.min(work_model.kautz.len()),
         })?
@@ -320,7 +332,7 @@ pub(crate) fn run_phase2b_contrastive_adamw(
             stems: &stems,
             star_loss_eval: ctx.full_loss,
             rep_loss_evals: &film_ctx.rep_loss_evals,
-            weights: &weights,
+            stem_weights: &stem_weights,
             q_opt: max_q,
             k_opt: work_model.active_kautz_pairs.min(work_model.kautz.len()),
         })?
@@ -344,7 +356,7 @@ pub(crate) fn run_phase2b_contrastive_adamw(
                 stems: &stems,
                 rep_loss_evals: &film_ctx.rep_loss_evals,
                 star_loss_eval: ctx.full_loss,
-                weights: &weights,
+                stem_weights: &stem_weights,
                 warmup: ctx.warmup,
                 tier_idx: ti,
             },
@@ -357,7 +369,7 @@ pub(crate) fn run_phase2b_contrastive_adamw(
             stems: &stems,
             star_loss_eval: ctx.full_loss,
             rep_loss_evals: &film_ctx.rep_loss_evals,
-            weights: &weights,
+            stem_weights: &stem_weights,
             q_opt,
             k_opt,
         })?;
@@ -405,7 +417,7 @@ pub(crate) fn run_phase2b_contrastive_adamw(
                 stems: &stems,
                 star_loss_eval: ctx.full_loss,
                 rep_loss_evals: &film_ctx.rep_loss_evals,
-                weights: &weights,
+                stem_weights: &stem_weights,
                 cosine_rep: &film_ctx.cosine_rep,
                 disent_cfg: &disent_cfg,
                 phase_progress,
@@ -453,7 +465,7 @@ pub(crate) fn run_phase2b_contrastive_adamw(
                         stems: &stems,
                         rep_loss_evals: &film_ctx.rep_loss_evals,
                         star_loss_eval: ctx.full_loss,
-                        weights: &weights,
+                        stem_weights: &stem_weights,
                         warmup: ctx.warmup,
                         tier_idx: ti,
                     },
@@ -472,7 +484,7 @@ pub(crate) fn run_phase2b_contrastive_adamw(
             stems: &stems,
             star_loss_eval: ctx.full_loss,
             rep_loss_evals: &film_ctx.rep_loss_evals,
-            weights: &weights,
+            stem_weights: &stem_weights,
             q_opt,
             k_opt,
         })?;
@@ -491,13 +503,15 @@ pub(crate) fn run_phase2b_contrastive_adamw(
     }
     snap_model_fp16(model);
 
+    let anchor_opt = discover_control_leverage_anchor(&rep_div_profiles, &film, model);
     let use_joint = ctx.config.use_progressive_matryoshka && ctx.max_tier > 0;
-    super::windows::eval_full_capsule_metrics(
+    let metrics = super::windows::eval_full_capsule_metrics(
         ctx,
         model,
         use_joint,
         [UattLossWeights::homotopy_at(1.0); 4],
-    )
+    )?;
+    Ok((metrics, anchor_opt))
 }
 
 #[cfg(test)]
@@ -779,8 +793,9 @@ mod tests {
             progress: None,
         };
         let mut epochs_run = 0_usize;
-        let metrics = run_phase2b_contrastive_adamw(&ctx, &film_ctx, &mut model, &mut epochs_run)
-            .expect("!fast_mode max_tier=3 contrastive FiLM must not panic");
+        let (metrics, _anchor_opt) =
+            run_phase2b_contrastive_adamw(&ctx, &film_ctx, &mut model, &mut epochs_run)
+                .expect("!fast_mode max_tier=3 contrastive FiLM must not panic");
         assert!(metrics.top_tier_loss.is_finite() && metrics.top_tier_phase_lock_db.is_finite());
         assert_eq!(epochs_run, 4 * 28);
     }

@@ -3,19 +3,20 @@
 //! point-wise stage-target fitting (`solver::stage_c_knobs::point_gn::passes`).
 
 use dnam_engine::schema::DnamError;
+use dnam_train::SsBroydenConfig;
 use dnam_train::control::{
-    StageTargetSolveConfig, StageTargetSolveInput, solve_point_stage_targets_adjoint,
-    solve_two_pass_four_band_wiener,
+    StageTargetSolveConfig, StageTargetSolveInput,
+    solve_point_stage_targets_adjoint_with_repeatability, solve_two_pass_four_band_wiener,
 };
-use dnam_train::{SsBroydenConfig, UattLossWeights};
-use dnam_vm::SonaVm;
+use dnam_train::perceptual::loss::dual_weights::{N_DUAL_DOMAINS, uatt_score_db};
 use dnam_vm::control::STAGE_TARGET_SLOTS;
 use dnam_vm::math::DefaultMathBackend;
+use dnam_vm::{SonaVm, Tier};
 
 use super::super::map_stage_err;
 use super::scoring::{
-    WindowScoreCtx, eval_vm_window_uatt, mid_signal, pass1_loss_and_reg,
-    render_vm_with_stage_targets, screen_sensitive_slots_and_warm_seed,
+    WindowScoreCtx, eval_vm_window_uatt, mid_signal, render_vm_with_stage_targets,
+    screen_sensitive_slots_and_warm_seed, stage_c_loss_weights,
 };
 use super::{AdjWindowSlices, AdjointStageState, PointSolveInputs, PointSolveVms};
 
@@ -35,19 +36,26 @@ const _: () = assert!(
         && PASS1_PARSIMONY_REL_IMPROVE < 1.0
 );
 
-fn pass0_uatt_parsimonious(cur: &AdjointStageState, phase_coherent: bool) -> bool {
-    cur.uatt.as_ref().is_some_and(|u| {
-        let phase_ok = !phase_coherent || u.phase_lock_db <= PASS0_PARSIMONY_PHASE_LOCK_DB;
+fn pass0_uatt_parsimonious(
+    cur: &AdjointStageState,
+    max_tier: Tier,
+    active_mask: [bool; N_DUAL_DOMAINS],
+    phase_coherent: bool,
+) -> bool {
+    let phase_thresh_lin = 10.0_f64.powf(PASS0_PARSIMONY_PHASE_LOCK_DB / 10.0);
+    cur.raw.as_ref().is_some_and(|raw| {
+        let phase_ok = !phase_coherent || !active_mask[0] || raw.phase_lock <= phase_thresh_lin;
         phase_ok
-            && u.tone_ltas_db <= PASS0_PARSIMONY_LTAS_DB
-            && u.dyn_env_db <= PASS0_PARSIMONY_DYN_DB
+            && raw.ltas_erb.max(0.0).sqrt() <= PASS0_PARSIMONY_LTAS_DB
+            && raw.dyn_env.max(0.0).sqrt() <= PASS0_PARSIMONY_DYN_DB
+            && uatt_score_db(max_tier, raw, active_mask) <= 0.0
     })
 }
 
 pub(super) fn run_pass0_broadband_scale(
     inp: &PointSolveInputs<'_>,
     vm_ultra: &mut SonaVm<'_, DefaultMathBackend>,
-    score_ctx: &mut WindowScoreCtx<'_>,
+    score_ctx: &WindowScoreCtx,
     adj: &AdjWindowSlices<'_>,
     z_stage: &[f64; 8],
     zero_state: AdjointStageState,
@@ -56,12 +64,9 @@ pub(super) fn run_pass0_broadband_scale(
         active_slots: BROADBAND_GAIN_DRIVE_SLOTS.to_vec(),
         tier: inp.max_tier,
         warmup_frames: adj.warmup_adj,
-        loss_weights: UattLossWeights {
-            w_phase_lock: if inp.phase_coherent { 1.0 } else { 0.0 },
-            w_ltas_erb: 0.25,
-            w_dyn_env: 0.15,
-            ..UattLossWeights::zero()
-        },
+        loss_weights: stage_c_loss_weights(inp),
+        is_stereo: !inp.mono_out,
+        single_input: !inp.dual_in,
         barrier_weight: 0.0,
         l2_reg: 1.0e-7,
         opt: SsBroydenConfig {
@@ -74,7 +79,7 @@ pub(super) fn run_pass0_broadband_scale(
         vm_micro_polish_iters: 0,
         ..StageTargetSolveConfig::default()
     };
-    let Ok(rep0) = solve_point_stage_targets_adjoint(
+    let Ok(rep0) = solve_point_stage_targets_adjoint_with_repeatability(
         &StageTargetSolveInput {
             runner: inp.runner,
             base: inp.base_ultra,
@@ -87,6 +92,7 @@ pub(super) fn run_pass0_broadband_scale(
             bounds: inp.bounds,
         },
         &pass0_cfg,
+        inp.repeatability,
         None,
     ) else {
         return Ok(zero_state);
@@ -94,14 +100,14 @@ pub(super) fn run_pass0_broadband_scale(
     let mut st0 = rep0.stage_targets;
     st0[STAGE_TARGET_SLOTS - 1] = 0.0;
     let (l0, r0) = render_vm_with_stage_targets(vm_ultra, adj.in_l32, adj.in_r32, &st0)?;
-    let (score0, uatt0) = eval_vm_window_uatt(score_ctx, &l0, &r0);
+    let (score0, raw0) = eval_vm_window_uatt(score_ctx, &l0, &r0);
     if score0 < zero_state.score {
         Ok(AdjointStageState {
             st: st0,
             l: l0,
             r: r0,
             score: score0,
-            uatt: uatt0,
+            raw: raw0,
         })
     } else {
         Ok(zero_state)
@@ -111,20 +117,28 @@ pub(super) fn run_pass0_broadband_scale(
 pub(super) fn refine_full_slots_pass1_and_pass2(
     inp: &PointSolveInputs<'_>,
     vms: &mut PointSolveVms<'_, '_>,
-    score_ctx: &mut WindowScoreCtx<'_>,
+    score_ctx: &WindowScoreCtx,
     adj: &AdjWindowSlices<'_>,
     z_stage: &[f64; 8],
     mut cur: AdjointStageState,
 ) -> Result<([f64; STAGE_TARGET_SLOTS], Option<[f64; STAGE_TARGET_SLOTS]>), DnamError> {
-    let pass0_already_good = pass0_uatt_parsimonious(&cur, inp.phase_coherent);
+    let pass0_already_good = pass0_uatt_parsimonious(
+        &cur,
+        inp.max_tier,
+        score_ctx.active_mask,
+        inp.phase_coherent,
+    );
     let clean_zero_seed = inp.dispatch_base16_only || (adj.broadband_adj && !pass0_already_good);
-    let (p1_weights, p1_reg) = pass1_loss_and_reg(adj.broadband_adj, inp.phase_coherent);
+    let p1_weights = stage_c_loss_weights(inp);
+    let p1_reg = if adj.broadband_adj { 1.0e-6 } else { 1.0e-5 };
     let active_slots = inp.active_slots().to_vec();
     let base_pass1_cfg = StageTargetSolveConfig {
         active_slots: active_slots.clone(),
         tier: inp.max_tier,
         warmup_frames: adj.warmup_adj,
         loss_weights: p1_weights,
+        is_stereo: !inp.mono_out,
+        single_input: !inp.dual_in,
         barrier_weight: 0.0,
         l2_reg: p1_reg,
         opt: SsBroydenConfig {
@@ -175,7 +189,7 @@ pub(super) fn refine_full_slots_pass1_and_pass2(
     pass1_cfg.opt.patience = p1_patience;
 
     let had_fam_warm = fam_warm_st.iter().any(|&v| v.abs() > 1.0e-12);
-    let rep1 = solve_point_stage_targets_adjoint(
+    let rep1 = solve_point_stage_targets_adjoint_with_repeatability(
         &StageTargetSolveInput {
             runner: inp.runner,
             base: inp.base_ultra,
@@ -188,6 +202,7 @@ pub(super) fn refine_full_slots_pass1_and_pass2(
             bounds: inp.bounds,
         },
         &pass1_cfg,
+        inp.repeatability,
         None,
     )
     .map_err(map_stage_err)?;
@@ -201,7 +216,7 @@ pub(super) fn refine_full_slots_pass1_and_pass2(
     st_pass1[STAGE_TARGET_SLOTS - 1] = 0.0;
     let (p1_l, p1_r) =
         render_vm_with_stage_targets(vms.vm_ultra, adj.in_l32, adj.in_r32, &st_pass1)?;
-    let (score1, uatt1) = eval_vm_window_uatt(score_ctx, &p1_l, &p1_r);
+    let (score1, raw1) = eval_vm_window_uatt(score_ctx, &p1_l, &p1_r);
     let accept_p1 = score1 < req_factor * cur.score;
     if accept_p1 {
         cur = AdjointStageState {
@@ -209,12 +224,20 @@ pub(super) fn refine_full_slots_pass1_and_pass2(
             l: p1_l,
             r: p1_r,
             score: score1,
-            uatt: uatt1,
+            raw: raw1,
         };
     }
-    if !inp.fast_mode && had_fam_warm && !pass0_uatt_parsimonious(&cur, inp.phase_coherent) {
+    if !inp.fast_mode
+        && had_fam_warm
+        && !pass0_uatt_parsimonious(
+            &cur,
+            inp.max_tier,
+            score_ctx.active_mask,
+            inp.phase_coherent,
+        )
+    {
         let cold_st = [0.0_f64; STAGE_TARGET_SLOTS];
-        if let Ok(rep_cold) = solve_point_stage_targets_adjoint(
+        if let Ok(rep_cold) = solve_point_stage_targets_adjoint_with_repeatability(
             &StageTargetSolveInput {
                 runner: inp.runner,
                 base: inp.base_ultra,
@@ -227,6 +250,7 @@ pub(super) fn refine_full_slots_pass1_and_pass2(
                 bounds: inp.bounds,
             },
             &pass1_cfg,
+            inp.repeatability,
             None,
         ) {
             let mut st_cold = rep_cold.stage_targets;
@@ -234,7 +258,7 @@ pub(super) fn refine_full_slots_pass1_and_pass2(
             if let Ok((cl, cr)) =
                 render_vm_with_stage_targets(vms.vm_ultra, adj.in_l32, adj.in_r32, &st_cold)
             {
-                let (score_c, uatt_c) = eval_vm_window_uatt(score_ctx, &cl, &cr);
+                let (score_c, raw_c) = eval_vm_window_uatt(score_ctx, &cl, &cr);
                 if score_c < req_factor * cur.score {
                     st_pass1 = st_cold;
                     cur = AdjointStageState {
@@ -242,7 +266,7 @@ pub(super) fn refine_full_slots_pass1_and_pass2(
                         l: cl,
                         r: cr,
                         score: score_c,
-                        uatt: uatt_c,
+                        raw: raw_c,
                     };
                 }
             }
@@ -255,7 +279,7 @@ pub(super) fn refine_full_slots_pass1_and_pass2(
         polish_cfg.opt.rel_tol = 1.0e-4;
         polish_cfg.opt.patience = 1;
         polish_cfg.vm_micro_polish_iters = 1;
-        if let Ok(pol) = solve_point_stage_targets_adjoint(
+        if let Ok(pol) = solve_point_stage_targets_adjoint_with_repeatability(
             &StageTargetSolveInput {
                 runner: inp.runner,
                 base: inp.base_ultra,
@@ -268,6 +292,7 @@ pub(super) fn refine_full_slots_pass1_and_pass2(
                 bounds: inp.bounds,
             },
             &polish_cfg,
+            inp.repeatability,
             Some(vms.vm_ultra),
         ) {
             let mut pol_st = pol.stage_targets;
@@ -275,14 +300,14 @@ pub(super) fn refine_full_slots_pass1_and_pass2(
             if let Ok((pl, pr)) =
                 render_vm_with_stage_targets(vms.vm_ultra, adj.in_l32, adj.in_r32, &pol_st)
             {
-                let (score_pol, uatt_pol) = eval_vm_window_uatt(score_ctx, &pl, &pr);
+                let (score_pol, raw_pol) = eval_vm_window_uatt(score_ctx, &pl, &pr);
                 if score_pol < cur.score && score_pol < adj.score_ultra_zero {
                     cur = AdjointStageState {
                         st: pol_st,
                         l: pl,
                         r: pr,
                         score: score_pol,
-                        uatt: uatt_pol,
+                        raw: raw_pol,
                     };
                 }
             }
@@ -299,7 +324,7 @@ pub(super) fn refine_full_slots_pass1_and_pass2(
         adj.y_star_l,
         &y_mdl_u,
         &y_mdl_l,
-        score_ctx.warmup,
+        adj.full_warmup,
     )
     .map_err(map_stage_err)?;
 
@@ -307,27 +332,17 @@ pub(super) fn refine_full_slots_pass1_and_pass2(
     if !inp.fast_mode && wr.pass2_triggered && (accept_p1 || !pass0_already_good) {
         let coherent_pass2 =
             inp.phase_coherent && wr.band_rho.iter().copied().fold(0.0_f64, f64::max) > 0.15;
-        let p2_weights = if adj.broadband_adj {
-            UattLossWeights {
-                w_phase_lock: if coherent_pass2 { 0.80 } else { 0.0 },
-                w_ltas_erb: 2.0,
-                w_rba: 1.5,
-                w_dyn_env: 0.40,
-                ..UattLossWeights::zero()
-            }
-        } else {
-            UattLossWeights {
-                w_phase_lock: if coherent_pass2 { 0.50 } else { 0.0 },
-                w_ltas_erb: 0.25,
-                w_dyn_env: 0.50,
-                ..UattLossWeights::zero()
-            }
-        };
+        let mut p2_weights = inp.div_profile.weights;
+        if !coherent_pass2 {
+            p2_weights.w_phase_lock = 0.0;
+        }
         let pass2_cfg = StageTargetSolveConfig {
             active_slots: screened_slots,
             tier: inp.max_tier,
             warmup_frames: adj.warmup_adj,
             loss_weights: p2_weights,
+            is_stereo: !inp.mono_out,
+            single_input: !inp.dual_in,
             barrier_weight: 0.0,
             l2_reg: p1_reg,
             opt: SsBroydenConfig {
@@ -340,7 +355,7 @@ pub(super) fn refine_full_slots_pass1_and_pass2(
             vm_micro_polish_iters: 0,
             ..StageTargetSolveConfig::default()
         };
-        if let Ok(rep2) = solve_point_stage_targets_adjoint(
+        if let Ok(rep2) = solve_point_stage_targets_adjoint_with_repeatability(
             &StageTargetSolveInput {
                 runner: inp.runner,
                 base: inp.base_ultra,
@@ -353,6 +368,7 @@ pub(super) fn refine_full_slots_pass1_and_pass2(
                 bounds: inp.bounds,
             },
             &pass2_cfg,
+            inp.repeatability,
             None,
         ) {
             let mut rep2_st = rep2.stage_targets;

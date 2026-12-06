@@ -6,7 +6,7 @@
 //!    paired with monotone-gated VarPro refresh and `BestUntilDiminishingReturns` stopping.
 //! 4. **Phase 2D:** Conditioned `u`-space STE `fp16` QAT polish under monotone non-regression.
 
-mod contrastive_film;
+pub(super) mod contrastive_film;
 mod phase2a;
 mod phase2b;
 mod phase2c;
@@ -23,6 +23,7 @@ use super::super::model::{SonaModelF64, StereoTrainingPairs};
 use super::super::progress::AtomicDnprProgress;
 use super::Pass2OptConfig;
 use super::prescreen::tier_index_for_quads;
+pub use contrastive_film::ControlLeverageAnchor;
 use phase2a::run_phase2a;
 use phase2b::run_phase2b_progressive_adamw;
 use phase2c::run_phase2c_ssbroyden;
@@ -37,6 +38,7 @@ pub(super) struct HybridRunOutcome {
     pub best_phase_lock_db: f64,
     pub best_loss: f64,
     pub winning_seed_index: usize,
+    pub control_leverage_anchor: Option<ControlLeverageAnchor>,
 }
 
 /// Input bundle for [`run_hybrid_pass2_optimize`] and split Phase 2A–2C / 2D runners.
@@ -117,10 +119,21 @@ fn prepare_hybrid_meta<'a>(
     })
 }
 
+#[allow(clippy::type_complexity)]
 fn run_hybrid_continuous_with_ctx(
     ctx: &HybridCtx<'_>,
     model: &mut SonaModelF64,
-) -> Result<(windows::UattCapsuleMetrics, usize, usize, bool, bool), TrainError> {
+) -> Result<
+    (
+        windows::UattCapsuleMetrics,
+        usize,
+        usize,
+        bool,
+        bool,
+        Option<ControlLeverageAnchor>,
+    ),
+    TrainError,
+> {
     let (mut work_model, winning_seed_index, linear_only) = run_phase2a(ctx, model)?;
     publish_progress(ctx.progress, 50, 0, 1, f64::INFINITY, Tier::Lite);
 
@@ -153,7 +166,7 @@ fn run_hybrid_continuous_with_ctx(
         None
     };
     let keep_clean_quad0 = winning_seed_index == usize::MAX;
-    let phase2b_metrics = if let Some(ref c_ctx) = film_ctx {
+    let (phase2b_metrics, discovered_anchor) = if let Some(ref c_ctx) = film_ctx {
         contrastive_film::run_phase2b_contrastive_adamw(
             ctx,
             c_ctx,
@@ -161,20 +174,25 @@ fn run_hybrid_continuous_with_ctx(
             &mut epochs_run,
         )?
     } else {
-        run_phase2b_progressive_adamw(
-            ctx,
-            &mut work_model,
-            &mut epochs_run,
-            linear_only,
-            keep_clean_quad0,
-        )?
+        (
+            run_phase2b_progressive_adamw(
+                ctx,
+                &mut work_model,
+                &mut epochs_run,
+                linear_only,
+                keep_clean_quad0,
+            )?,
+            None,
+        )
     };
+    let anchor_opt = discovered_anchor.or(ctx.config.control_leverage_anchor);
     let (phase2c_metrics, converged) = run_phase2c_ssbroyden(
         ctx,
         &mut work_model,
         &mut epochs_run,
         phase2b_metrics,
         linear_only,
+        anchor_opt.as_ref(),
     )?;
     *model = work_model;
     Ok((
@@ -183,6 +201,7 @@ fn run_hybrid_continuous_with_ctx(
         winning_seed_index,
         converged,
         linear_only,
+        anchor_opt,
     ))
 }
 
@@ -208,7 +227,7 @@ pub(super) fn run_hybrid_pass2_continuous(
         progress: input.progress,
         contrastive: input.contrastive,
     };
-    let (m, epochs_run, winning_seed_index, converged, _) =
+    let (m, epochs_run, winning_seed_index, converged, _, anchor_opt) =
         run_hybrid_continuous_with_ctx(&ctx, model)?;
     publish_progress(
         input.progress,
@@ -226,6 +245,7 @@ pub(super) fn run_hybrid_pass2_continuous(
         best_phase_lock_db: m.top_tier_phase_lock_db,
         best_loss: m.top_tier_loss,
         winning_seed_index,
+        control_leverage_anchor: anchor_opt,
     })
 }
 
@@ -277,6 +297,7 @@ pub(super) fn run_hybrid_pass2d_joint_ste_qat(
         best_phase_lock_db,
         best_loss,
         winning_seed_index: 0,
+        control_leverage_anchor: ctx.config.control_leverage_anchor,
     })
 }
 
@@ -302,12 +323,14 @@ pub(super) fn run_hybrid_pass2_optimize(
         progress: input.progress,
         contrastive: input.contrastive,
     };
-    let (phase2c_metrics, epochs_run, winning_seed_index, converged, linear_only) =
+    let (phase2c_metrics, epochs_run, winning_seed_index, converged, linear_only, anchor_opt) =
         run_hybrid_continuous_with_ctx(&ctx, model)?;
 
+    let mut qat_ctx = ctx;
+    qat_ctx.config.control_leverage_anchor = anchor_opt;
     let (qat_polish_steps_run, qat_baseline_loss, best_loss, best_phase_lock_db) =
         run_phase2d_guarded_qat(
-            &ctx,
+            &qat_ctx,
             model,
             phase2c_metrics.top_tier_loss,
             phase2c_metrics.top_tier_phase_lock_db,
@@ -331,6 +354,7 @@ pub(super) fn run_hybrid_pass2_optimize(
         best_phase_lock_db,
         best_loss,
         winning_seed_index,
+        control_leverage_anchor: anchor_opt,
     })
 }
 
@@ -552,5 +576,105 @@ mod tests {
             std_db < max_std_db,
             "multi-seed Ultra PhaseLock_dB std {std_db:.4} dB >= {max_std_db} dB ({ultra_phase_locks:?})"
         );
+    }
+
+    #[test]
+    fn test_contrastive_film_phase2b_to_2c_to_2d_discovers_and_preserves_leverage_anchor() {
+        use core::f64::consts::TAU;
+
+        use super::super::{
+            ContrastiveStemPair, ContrastiveStemsSpec, run_pass2_optimize_with_repeatability,
+        };
+        use crate::solver::pass2_opt::hybrid::contrastive_film::leverage_anchor::preserves_control_leverage_floors;
+
+        let runner = TrainRunner::cpu();
+        let sr = 48_000.0_f64;
+        let n = 512_usize;
+        let warmup = 32_usize;
+        let in_l: Vec<f64> = (0..n)
+            .map(|t| 0.42 * (TAU * 210.0 * (t as f64) / sr).sin())
+            .collect();
+        let in_r: Vec<f64> = (0..n)
+            .map(|t| 0.36 * (TAU * 210.0 * (t as f64) / sr + 0.3).sin())
+            .collect();
+        let star_tgt_l: Vec<f64> = in_l.iter().map(|&x| 0.55 * x + 0.08 * x * x * x).collect();
+        let star_tgt_r: Vec<f64> = in_r.iter().map(|&x| 0.50 * x + 0.07 * x * x * x).collect();
+        let drive_tgt_l: Vec<f64> = in_l
+            .iter()
+            .map(|&x| 0.65 * (3.4 * x + 0.65 * x * x).tanh())
+            .collect();
+        let drive_tgt_r: Vec<f64> = in_r
+            .iter()
+            .map(|&x| 0.60 * (3.4 * x + 0.65 * x * x).tanh())
+            .collect();
+
+        let pairs = StereoTrainingPairs {
+            in_l: &in_l,
+            in_r: &in_r,
+            target_l: &star_tgt_l,
+            target_r: &star_tgt_r,
+        };
+        let rep_stems = [ContrastiveStemPair {
+            in_l: &in_l,
+            in_r: &in_r,
+            target_l: &drive_tgt_l,
+            target_r: &drive_tgt_r,
+        }];
+        let contrastive = ContrastiveStemsSpec {
+            stems: &rep_stems,
+            regime2_range: None,
+        };
+        let mut model = SonaModelF64::new(sr);
+        let cfg = Pass2OptConfig {
+            num_prescreen_seeds: 8,
+            max_epochs: 3,
+            diminishing_patience: 2,
+            sample_rate_hz: sr,
+            warmup_frames: warmup,
+            active_quads: 6,
+            qat_polish_steps: 2,
+            top_k_seeds: 2,
+            adamw_steps: 4,
+            chunk_frames: 256,
+            use_progressive_matryoshka: true,
+            use_pcgrad: true,
+            ssbroyden_block_iters: 4,
+            ssbroyden_history_m: 16,
+            is_stereo: true,
+            ..Pass2OptConfig::default()
+        };
+
+        let rep = run_pass2_optimize_with_repeatability(
+            &runner,
+            &mut model,
+            &pairs,
+            None,
+            None,
+            Some(contrastive),
+            cfg,
+            None,
+        )
+        .expect("phase 2B -> 2C -> 2D with contrastive anchor must succeed");
+
+        let anchor = rep
+            .control_leverage_anchor
+            .expect("divergent drive stem must activate ControlLeverageAnchor");
+        assert!(anchor.anchor_weight > 0.0);
+        assert!(anchor.active_lane_mask.iter().any(|&a| a));
+        assert!(
+            preserves_control_leverage_floors(Some(&anchor), &model),
+            "Arena 0 leverage floors must remain preserved after Phase 2C and Phase 2D"
+        );
+        assert!(rep.best_loss.is_finite());
+
+        // Confirm standalone Pass 2D with PCGrad preserves the active Arena 0 leverage floors.
+        let mut qat_cfg = cfg;
+        qat_cfg.control_leverage_anchor = Some(anchor);
+        let qat_rep = super::super::run_pass2d_joint_ste_qat_with_repeatability(
+            &runner, &mut model, &pairs, None, None, qat_cfg, None,
+        )
+        .expect("standalone Pass 2D with anchor");
+        assert!(qat_rep.best_loss.is_finite());
+        assert!(preserves_control_leverage_floors(Some(&anchor), &model));
     }
 }

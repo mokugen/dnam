@@ -8,6 +8,7 @@
 
 mod collect;
 mod control_specs;
+mod divergence;
 pub(crate) mod lfo_inertia;
 mod panama_rows;
 mod point_gn;
@@ -37,6 +38,7 @@ use zerocopy::byteorder::little_endian::F32;
 
 use self::collect::{collect_stage_c_points, ensure_star_center_anchor_gra};
 use self::control_specs::build_control_specs_from_observations;
+use self::divergence::{MacroDivergenceCtx, resolve_stage_c_repeatability_baseline};
 use self::panama_rows::build_panama_sample_rows_from_fitted_bus;
 use self::point_gn::{GraPointSeed, PointSolveInputs, PointSolveVms, solve_point_gra_sample};
 use self::wire_patch::{
@@ -382,8 +384,12 @@ pub(crate) fn solve_stage_c_knobs_with_options(
 
     let mono_out = manifest.base.io_config.output_mode == "mono";
     let dual_in = manifest.base.io_config.inputs >= 2;
+    let sr_hz = f64::from(manifest.base.sample_rate_train_hz.max(8_000));
+    let sr_f32 = sr_hz as f32;
+    let derived_baseline =
+        resolve_stage_c_repeatability_baseline(opts.rep_profiles, mono_out, sr_hz);
     let bounds = StageTargetBounds::canonical_v4(true, min_base_delay);
-    let bank = FourBandTptBank::new(48_000.0);
+    let bank = FourBandTptBank::new(sr_hz);
     // Single-stem <= 2,048-frame Stage C adjoint steps run on CPU to avoid global WgpuRunner arena
     // lock & Metal readback serialization across concurrent captures and test threads.
     let runner = TrainRunner::cpu();
@@ -399,27 +405,44 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         let lite_view = DnamBinView::parse(lite_slice).map_err(map_stage_err)?;
         let mut seed_bus = (ultra_view.header.num_controls.get() > 0)
             .then(|| {
-                ControlBus::<DefaultMathBackend>::from_dnam_bin_owned(
-                    &ultra_view,
-                    max_tier,
-                    48_000.0,
-                )
+                ControlBus::<DefaultMathBackend>::from_dnam_bin_owned(&ultra_view, max_tier, sr_f32)
             })
             .transpose()
             .map_err(map_stage_err)?;
         let mut vm_ultra =
-            SonaVm::<DefaultMathBackend>::from_view_owned(&ultra_view, max_tier, 48_000.0, false)
+            SonaVm::<DefaultMathBackend>::from_view_owned(&ultra_view, max_tier, sr_f32, false)
                 .map_err(map_stage_err)?;
         let mut vm_lite =
-            SonaVm::<DefaultMathBackend>::from_view_owned(&lite_view, Tier::Lite, 48_000.0, false)
+            SonaVm::<DefaultMathBackend>::from_view_owned(&lite_view, Tier::Lite, sr_f32, false)
                 .map_err(map_stage_err)?;
 
+        let mut div_ctx = MacroDivergenceCtx::new(
+            manifest,
+            stmc_by_id,
+            dry_lr,
+            &base_ctrls,
+            &base_ultra,
+            max_tier,
+            mono_out,
+            dual_in,
+            sr_hz,
+            active_frames_hint,
+            fast_mode,
+            derived_baseline.as_ref(),
+        );
         let mut vms = PointSolveVms {
             vm_ultra: &mut vm_ultra,
             vm_lite: &mut vm_lite,
         };
         for pt in collected.pending {
             let dry_slice = &dry_lr[pt.dry_off..pt.dry_off + pt.len];
+            let div_profile = div_ctx.compute_point_divergence_profile(
+                vms.vm_ultra,
+                pt.dry_off,
+                pt.len,
+                &pt.wet_lr,
+                &pt.phys_controls,
+            );
             let mut pt_seed = GraPointSeed::default();
             if let Some(bus) = seed_bus.as_mut() {
                 for (c, &val) in pt.phys_controls.iter().enumerate() {
@@ -452,6 +475,9 @@ pub(crate) fn solve_stage_c_knobs_with_options(
                     mono_out,
                     dual_in,
                     phase_coherent,
+                    sample_rate_hz: sr_hz,
+                    repeatability: derived_baseline.as_ref(),
+                    div_profile,
                     dispatch_base16_only: false,
                     fast_mode,
                     dry_win: dry_slice,

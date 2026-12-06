@@ -311,7 +311,7 @@ pub fn solve_stage_b_backbone_with_pass1(
                 target_l: &tgt_l,
                 target_r: &tgt_r,
             };
-            let pass2_cfg =
+            let mut pass2_cfg =
                 select_pass2_config(config.quality_mode, sr_hz, warmup, !dual_in, !mono_out);
             let stem_buffers = if !fast_threshold_stop
                 && !config.preserve_existing_backbone
@@ -326,7 +326,7 @@ pub fn solve_stage_b_backbone_with_pass1(
             } else {
                 Vec::new()
             };
-            if stem_buffers.is_empty() {
+            let p2c_rep = if stem_buffers.is_empty() {
                 run_pass2_continuous_with_repeatability(
                     &runner,
                     &mut model,
@@ -337,7 +337,7 @@ pub fn solve_stage_b_backbone_with_pass1(
                     pass2_cfg,
                     None,
                 )
-                .map_err(map_stage_err)?;
+                .map_err(map_stage_err)?
             } else {
                 let contrastive_pairs =
                     contrastive_stems::borrow_contrastive_stem_pairs(&stem_buffers, &in_l, &in_r);
@@ -356,16 +356,23 @@ pub fn solve_stage_b_backbone_with_pass1(
                     pass2_cfg,
                     None,
                 )
-                .map_err(map_stage_err)?;
-            }
+                .map_err(map_stage_err)?
+            };
+            let mut p2c_anchor = p2c_rep.control_leverage_anchor;
             let spectral_applied = if let Some(pivot_hz) = config.spectral_control_pivot_hz {
-                spectral_bus::try_apply_spectral_control_bus_pass3_with_options(
+                spectral_bus::try_apply_spectral_control_bus_pass3_with_repeatability(
                     &runner,
                     &mut model,
                     &pairs,
                     warmup,
-                    pivot_hz,
-                    fast_threshold_stop,
+                    spectral_bus::SpectralBusRepeatabilityOpts {
+                        pivot_hz,
+                        skip_spectral_refine: fast_threshold_stop,
+                        repeatability: derived_baseline.as_ref(),
+                        single_input: pass2_cfg.single_input,
+                        is_stereo: pass2_cfg.is_stereo,
+                        control_leverage_anchor: p2c_anchor.as_mut(),
+                    },
                 )?
             } else {
                 false
@@ -385,10 +392,12 @@ pub fn solve_stage_b_backbone_with_pass1(
                     is_stereo: pass2_cfg.is_stereo,
                     fast_threshold_stop,
                     active_quads: pass2_cfg.active_quads,
+                    control_leverage_anchor: p2c_anchor.as_ref(),
                 };
                 let _ = gate.apply(&mut model, pass3_opts)?;
             }
             if !fast_threshold_stop && pass2_cfg.qat_polish_steps > 0 {
+                pass2_cfg.control_leverage_anchor = p2c_anchor;
                 run_pass2d_joint_ste_qat_with_repeatability(
                     &runner,
                     &mut model,

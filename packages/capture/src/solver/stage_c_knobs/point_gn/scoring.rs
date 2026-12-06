@@ -6,8 +6,11 @@
 use dnam_engine::schema::DnamError;
 use dnam_train::control::{
     ControlKindSpec, ControlSpec, StageTargetSolveConfig, StageTargetSolveInput,
-    eval_point_stage_target_grad, solve_point_stage_targets_adjoint,
+    eval_point_stage_target_grad_with_repeatability,
+    solve_point_stage_targets_adjoint_with_repeatability,
 };
+use dnam_train::perceptual::loss::dual_weights::N_DUAL_DOMAINS;
+use dnam_train::perceptual::loss::{SharedUattLossEvaluator, UattDomainRawLoss};
 use dnam_train::{SsBroydenConfig, UattLossWeights};
 use dnam_vm::control::STAGE_TARGET_SLOTS;
 use dnam_vm::math::DefaultMathBackend;
@@ -15,7 +18,6 @@ use dnam_vm::{SonaVm, Tier};
 
 use super::super::map_stage_err;
 use super::{AdjWindowSlices, AdjointStageState, PointSolveInputs, PointSolveVms};
-use crate::metrics::{UattCertTargetCache, UattFastCertMetrics};
 
 const BROADBAND_MIN_BAND_FRAC: f64 = 1.0e-3;
 const STAGE_SENSITIVITY_MIN_GRAD: f64 = 1.0e-10;
@@ -146,27 +148,39 @@ pub(super) struct LiteGuardCtx<'a> {
     pub(super) broadband_adj: bool,
 }
 
-pub(super) struct WindowScoreCtx<'a> {
-    pub(super) wet_l: &'a [f64],
-    pub(super) warmup: usize,
-    pub(super) mono_out: bool,
-    pub(super) phase_coherent: bool,
-    pub(super) cert_cache: Option<UattCertTargetCache>,
+pub(super) struct WindowScoreCtx {
+    pub(super) score_eval: Option<SharedUattLossEvaluator>,
+    pub(super) weights: UattLossWeights,
+    pub(super) active_mask: [bool; N_DUAL_DOMAINS],
+}
+
+#[inline]
+pub(super) fn stage_c_loss_weights(inp: &PointSolveInputs<'_>) -> UattLossWeights {
+    let mut w = inp.div_profile.weights;
+    if !inp.phase_coherent {
+        w.w_phase_lock = 0.0;
+    }
+    w
 }
 
 /// Zero-allocation 3-band 2nd-order TPT-SVF crossover energy check classifying whether a dry
 /// window carries sufficient LF (`< 250 Hz`), MF (`250..2500 Hz`), and HF (`>= 2500 Hz`) energy.
-pub(super) fn is_broadband_dry_window(in_l: &[f64], warmup: usize) -> bool {
+pub(super) fn is_broadband_dry_window(in_l: &[f64], warmup: usize, sample_rate_hz: f64) -> bool {
     if in_l.len() <= warmup + 8 {
         return false;
     }
-    let g_lo = (core::f64::consts::PI * 250.0 / 48_000.0).tan();
+    let sr = if sample_rate_hz.is_finite() && sample_rate_hz > 0.0 {
+        sample_rate_hz
+    } else {
+        48_000.0
+    };
+    let g_lo = (core::f64::consts::PI * 250.0 / sr).tan();
     let r2 = core::f64::consts::SQRT_2;
     let a1_lo = 1.0 / (1.0 + g_lo * (g_lo + r2));
     let a2_lo = g_lo * a1_lo;
     let a3_lo = g_lo * a2_lo;
 
-    let g_hi = (core::f64::consts::PI * 2_500.0 / 48_000.0).tan();
+    let g_hi = (core::f64::consts::PI * 2_500.0 / sr).tan();
     let a1_hi = 1.0 / (1.0 + g_hi * (g_hi + r2));
     let a2_hi = g_hi * a1_hi;
     let a3_hi = g_hi * a2_hi;
@@ -203,87 +217,30 @@ pub(super) fn is_broadband_dry_window(in_l: &[f64], warmup: usize) -> bool {
 }
 
 pub(super) fn eval_vm_window_uatt(
-    ctx: &mut WindowScoreCtx<'_>,
+    ctx: &WindowScoreCtx,
     mdl_l: &[f64],
     mdl_r: &[f64],
-) -> (f64, Option<UattFastCertMetrics>) {
-    let Some(ref mut cache) = ctx.cert_cache else {
+) -> (f64, Option<UattDomainRawLoss>) {
+    let Some(ref eval) = ctx.score_eval else {
         return (f64::INFINITY, None);
     };
-    if ctx.wet_l.len() <= ctx.warmup + 8 || mdl_l.len() < ctx.wet_l.len() {
+    let n = eval.total_len();
+    if mdl_l.len() < n || mdl_r.len() < n {
         return (f64::INFINITY, None);
     }
-    let n = ctx.wet_l.len().min(mdl_l.len());
-    let w = ctx.warmup;
-    let mdl_r_sl = if ctx.mono_out {
-        &mdl_l[w..n]
-    } else {
-        &mdl_r[w..n]
-    };
-    let Ok(fast) = cache.eval_fast_cert_cached(&mdl_l[w..n], mdl_r_sl) else {
+    let Ok(bd) = eval.eval_and_adjoint(&mdl_l[..n], &mdl_r[..n], &ctx.weights, None, None) else {
         return (f64::INFINITY, None);
     };
-    let phase_lock_lin = if ctx.phase_coherent {
-        let phase_lock_db = fast.phase_lock_db;
-        if phase_lock_db.is_nan() || (!phase_lock_db.is_finite() && phase_lock_db > 0.0) {
-            return (f64::INFINITY, Some(fast));
-        }
-        if !phase_lock_db.is_finite() || phase_lock_db <= -120.0 {
-            0.0
-        } else {
-            10.0_f64.powf(phase_lock_db / 10.0)
-        }
-    } else {
-        0.0
-    };
-    let ltas_db = if fast.tone_ltas_db.is_finite() {
-        fast.tone_ltas_db.max(0.0)
-    } else {
-        24.0
-    };
-    let dyn_db = if fast.dyn_env_db.is_finite() {
-        fast.dyn_env_db.max(0.0)
-    } else {
-        24.0
-    };
-    let score = phase_lock_lin + 0.005 * ltas_db * ltas_db + 0.01 * dyn_db * dyn_db;
-    (score, Some(fast))
-}
-
-#[inline]
-pub(super) fn pass1_loss_and_reg(
-    broadband_adj: bool,
-    phase_coherent: bool,
-) -> (UattLossWeights, f64) {
-    let w_phase_lock = if phase_coherent { 1.0 } else { 0.0 };
-    if broadband_adj {
-        (
-            UattLossWeights {
-                w_phase_lock,
-                w_ltas_erb: 2.5,
-                w_rba: 2.0,
-                w_dyn_env: 0.25,
-                ..UattLossWeights::zero()
-            },
-            1.0e-6,
-        )
-    } else {
-        (
-            UattLossWeights {
-                w_phase_lock,
-                w_ltas_erb: 0.25,
-                w_dyn_env: 0.15,
-                ..UattLossWeights::zero()
-            },
-            1.0e-5,
-        )
+    if !bd.total.is_finite() {
+        return (f64::INFINITY, Some(bd.raw));
     }
+    (bd.total, Some(bd.raw))
 }
 
 pub(super) fn screen_sensitive_slots_and_warm_seed(
     inp: &PointSolveInputs<'_>,
     vms: &mut PointSolveVms<'_, '_>,
-    score_ctx: &mut WindowScoreCtx<'_>,
+    score_ctx: &WindowScoreCtx,
     adj: &AdjWindowSlices<'_>,
     z_stage: &[f64; 8],
     base_cfg: &StageTargetSolveConfig,
@@ -294,7 +251,7 @@ pub(super) fn screen_sensitive_slots_and_warm_seed(
     Option<AdjointStageState>,
 ) {
     let init_st = [0.0_f64; STAGE_TARGET_SLOTS];
-    let grad = eval_point_stage_target_grad(
+    let grad = eval_point_stage_target_grad_with_repeatability(
         &StageTargetSolveInput {
             runner: inp.runner,
             base: inp.base_ultra,
@@ -307,6 +264,7 @@ pub(super) fn screen_sensitive_slots_and_warm_seed(
             bounds: inp.bounds,
         },
         base_cfg,
+        inp.repeatability,
     )
     .unwrap_or([1.0_f64; STAGE_TARGET_SLOTS]);
     let mut sens_slots: Vec<usize> = base_cfg
@@ -371,7 +329,7 @@ pub(super) fn screen_sensitive_slots_and_warm_seed(
         fam_cfg.opt.max_iters = 12;
         fam_cfg.opt.max_line_search = 4;
         fam_cfg.opt.patience = 2;
-        if let Ok(rep) = solve_point_stage_targets_adjoint(
+        if let Ok(rep) = solve_point_stage_targets_adjoint_with_repeatability(
             &StageTargetSolveInput {
                 runner: inp.runner,
                 base: inp.base_ultra,
@@ -384,6 +342,7 @@ pub(super) fn screen_sensitive_slots_and_warm_seed(
                 bounds: inp.bounds,
             },
             &fam_cfg,
+            inp.repeatability,
             None,
         ) {
             let mut fam_st = rep.stage_targets;
@@ -391,7 +350,7 @@ pub(super) fn screen_sensitive_slots_and_warm_seed(
             if let Ok((fl, fr)) =
                 render_vm_with_stage_targets(vms.vm_ultra, adj.in_l32, adj.in_r32, &fam_st)
             {
-                let (score_f, uatt_f) = eval_vm_window_uatt(score_ctx, &fl, &fr);
+                let (score_f, raw_f) = eval_vm_window_uatt(score_ctx, &fl, &fr);
                 let improves = best_state.as_ref().is_none_or(|prev| score_f < prev.score);
                 if improves {
                     best_state = Some(AdjointStageState {
@@ -399,7 +358,7 @@ pub(super) fn screen_sensitive_slots_and_warm_seed(
                         l: fl,
                         r: fr,
                         score: score_f,
-                        uatt: uatt_f,
+                        raw: raw_f,
                     });
                 }
             }
@@ -409,6 +368,11 @@ pub(super) fn screen_sensitive_slots_and_warm_seed(
     (sens_slots, warm_st, grad, best_state)
 }
 
+#[inline]
+fn grad_sq_finite(g: f64) -> f64 {
+    if g.is_finite() { g * g } else { 0.0 }
+}
+
 pub(super) fn compute_stage_slot_sensitivities(
     inp: &PointSolveInputs<'_>,
     adj: &AdjWindowSlices<'_>,
@@ -416,19 +380,20 @@ pub(super) fn compute_stage_slot_sensitivities(
     grad_opt: Option<[f64; STAGE_TARGET_SLOTS]>,
     st_final: &[f64; STAGE_TARGET_SLOTS],
 ) -> [f64; STAGE_TARGET_SLOTS] {
-    let grad = grad_opt.unwrap_or_else(|| {
-        let (weights, reg) = pass1_loss_and_reg(adj.broadband_adj, inp.phase_coherent);
-        let cfg = StageTargetSolveConfig {
-            active_slots: inp.active_slots().to_vec(),
-            tier: inp.max_tier,
-            warmup_frames: adj.warmup_adj,
-            loss_weights: weights,
-            barrier_weight: 0.0,
-            l2_reg: reg,
-            ..StageTargetSolveConfig::default()
-        };
-        let zero_st = [0.0_f64; STAGE_TARGET_SLOTS];
-        eval_point_stage_target_grad(
+    let reg = if adj.broadband_adj { 1.0e-6 } else { 1.0e-5 };
+    let sens_cfg = StageTargetSolveConfig {
+        active_slots: inp.active_slots().to_vec(),
+        tier: inp.max_tier,
+        warmup_frames: adj.warmup_adj,
+        loss_weights: stage_c_loss_weights(inp),
+        is_stereo: !inp.mono_out,
+        single_input: !inp.dual_in,
+        barrier_weight: 0.0,
+        l2_reg: reg,
+        ..StageTargetSolveConfig::default()
+    };
+    let eval_grad_at = |init_targets: &[f64; STAGE_TARGET_SLOTS]| -> [f64; STAGE_TARGET_SLOTS] {
+        eval_point_stage_target_grad_with_repeatability(
             &StageTargetSolveInput {
                 runner: inp.runner,
                 base: inp.base_ultra,
@@ -436,14 +401,23 @@ pub(super) fn compute_stage_slot_sensitivities(
                 in_r: adj.in_r,
                 target_l: adj.tgt_l,
                 target_r: adj.tgt_r,
-                init_targets: &zero_st,
+                init_targets,
                 z_stage,
                 bounds: inp.bounds,
             },
-            &cfg,
+            &sens_cfg,
+            inp.repeatability,
         )
         .unwrap_or([0.0_f64; STAGE_TARGET_SLOTS])
+    };
+    let gf = eval_grad_at(st_final);
+    let g0_opt = grad_opt.or_else(|| {
+        (!inp.fast_mode).then(|| {
+            let zero_st = [0.0_f64; STAGE_TARGET_SLOTS];
+            eval_grad_at(&zero_st)
+        })
     });
+
     let min_g2 = STAGE_SENSITIVITY_MIN_GRAD * STAGE_SENSITIVITY_MIN_GRAD;
     let mut raw = [0.0_f64; STAGE_TARGET_SLOTS];
     let mut active_sum = 0.0_f64;
@@ -452,8 +426,11 @@ pub(super) fn compute_stage_slot_sensitivities(
         if s >= STAGE_TARGET_SLOTS - 1 {
             continue;
         }
-        let g = grad[s];
-        let g_sq = if g.is_finite() { g * g } else { 0.0 };
+        let g_sq = if let Some(ref g0) = g0_opt {
+            0.5 * (grad_sq_finite(g0[s]) + grad_sq_finite(gf[s]))
+        } else {
+            grad_sq_finite(gf[s])
+        };
         if g_sq > min_g2 {
             raw[s] = g_sq;
             active_sum += g_sq;
@@ -488,7 +465,7 @@ pub(super) fn compute_stage_slot_sensitivities(
 pub(super) fn guard_lite_stage_base(
     vm_lite: &mut SonaVm<'_, DefaultMathBackend>,
     ctx: &LiteGuardCtx<'_>,
-    score_ctx: &mut WindowScoreCtx<'_>,
+    score_ctx: &WindowScoreCtx,
     st_final: &[f64; STAGE_TARGET_SLOTS],
 ) -> Result<([f64; STAGE_TARGET_SLOTS], Option<[f64; STAGE_TARGET_SLOTS]>), DnamError> {
     if ctx.inp.max_tier != Tier::Ultra {
@@ -528,13 +505,15 @@ pub(super) fn guard_lite_stage_base(
             .iter()
             .map(|&v| v * inv_l)
             .collect();
-        let (lite_weights, lite_reg) =
-            pass1_loss_and_reg(ctx.broadband_adj, ctx.inp.phase_coherent);
+        let lite_weights = stage_c_loss_weights(ctx.inp);
+        let lite_reg = if ctx.broadband_adj { 1.0e-6 } else { 1.0e-5 };
         let cfg = StageTargetSolveConfig {
             active_slots: ctx.inp.active_slots().to_vec(),
             tier: Tier::Lite,
             warmup_frames: ctx.warmup_adj,
             loss_weights: lite_weights,
+            is_stereo: !ctx.inp.mono_out,
+            single_input: !ctx.inp.dual_in,
             barrier_weight: 0.0,
             l2_reg: lite_reg,
             opt: SsBroydenConfig {
@@ -547,7 +526,7 @@ pub(super) fn guard_lite_stage_base(
             vm_micro_polish_iters: 0,
             ..StageTargetSolveConfig::default()
         };
-        if let Ok(rep) = solve_point_stage_targets_adjoint(
+        if let Ok(rep) = solve_point_stage_targets_adjoint_with_repeatability(
             &StageTargetSolveInput {
                 runner: ctx.inp.runner,
                 base: ctx.inp.base_lite,
@@ -560,6 +539,7 @@ pub(super) fn guard_lite_stage_base(
                 bounds: ctx.inp.bounds,
             },
             &cfg,
+            ctx.inp.repeatability,
             None,
         ) && let Ok((cl, cr)) =
             render_vm_with_stage_targets(vm_lite, ctx.in_l32, ctx.in_r32, &rep.stage_targets)
@@ -636,53 +616,144 @@ mod tests {
             .map(|i| 0.3 * (TAU * 440.0 * (i as f64) / sr).sin())
             .collect();
 
-        assert!(is_broadband_dry_window(&broad, warmup));
-        assert!(!is_broadband_dry_window(&narrow, warmup));
+        assert!(is_broadband_dry_window(&broad, warmup, sr));
+        assert!(!is_broadband_dry_window(&narrow, warmup, sr));
 
-        let wet_half: Vec<f64> = broad.iter().map(|&v| 0.5 * v).collect();
-        let mut ctx_broad = WindowScoreCtx {
-            wet_l: &broad,
-            warmup,
-            mono_out: true,
-            phase_coherent: true,
-            cert_cache: UattCertTargetCache::new(
-                &broad[warmup..],
-                &broad[warmup..],
-                &broad[warmup..],
-                sr,
-                0.0,
-            )
-            .ok(),
+        let div_mono = super::super::super::divergence::uniform_fallback_divergence_profile(false);
+        let eval_broad = SharedUattLossEvaluator::new_with_repeatability(
+            &broad,
+            &broad,
+            &broad,
+            None,
+            dnam_train::perceptual::loss::UattLossConfig {
+                sample_rate_hz: sr,
+                warmup,
+                is_stereo: false,
+                single_input: true,
+                weights: div_mono.weights,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let active_broad = eval_broad.active_domain_mask();
+        let ctx_broad = WindowScoreCtx {
+            score_eval: Some(eval_broad),
+            weights: div_mono.weights,
+            active_mask: active_broad,
         };
-        let (sc_perf, _) = eval_vm_window_uatt(&mut ctx_broad, &broad, &broad);
+        let wet_half: Vec<f64> = broad.iter().map(|&v| 0.5 * v).collect();
+        let (sc_perf, _) = eval_vm_window_uatt(&ctx_broad, &broad, &broad);
         assert!(sc_perf < 1.0e-11);
-        let (sc_half, _) = eval_vm_window_uatt(&mut ctx_broad, &wet_half, &wet_half);
+        let (sc_half, _) = eval_vm_window_uatt(&ctx_broad, &wet_half, &wet_half);
         assert!(sc_half > sc_perf);
 
-        // Phase-incoherent narrowband window skips phase_lock_lin and still scores LTAS/dyn cleanly.
+        // Incoherent RepeatabilityBaseline disables PhaseLock and absorbs 2*sig_e phase noise on polarity flip.
         let narrow_inv: Vec<f64> = narrow.iter().map(|&v| -v).collect();
-        let mut ctx_incoh = WindowScoreCtx {
-            wet_l: &narrow,
-            warmup,
-            mono_out: true,
-            phase_coherent: false,
-            cert_cache: UattCertTargetCache::new(
-                &narrow[warmup..],
-                &narrow[warmup..],
-                &narrow[warmup..],
-                sr,
-                0.0,
-            )
-            .ok(),
-        };
-        let (sc_incoh, _) = eval_vm_window_uatt(&mut ctx_incoh, &narrow_inv, &narrow_inv);
+        let mut rot_rep =
+            dnam_train::perceptual::UattRepeatabilityBaseline::deterministic(0.25, sr, 0.0);
+        rot_rep.reg_rep_sig_e = [1.0, 1.0, 1.0];
+        rot_rep.reg_rep_diff_e = [2.0, 2.0, 2.0];
+        rot_rep.mean_gamma_phase = 0.0;
+        let eval_incoh = SharedUattLossEvaluator::new_with_repeatability(
+            &narrow,
+            &narrow,
+            &narrow,
+            Some(&rot_rep),
+            dnam_train::perceptual::loss::UattLossConfig {
+                sample_rate_hz: sr,
+                warmup,
+                is_stereo: false,
+                single_input: true,
+                weights: div_mono.weights,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let active_incoh = eval_incoh.active_domain_mask();
         assert!(
-            sc_incoh < 1.0e-6,
-            "incoherent polarity flip must omit phase_lock: {sc_incoh}"
+            !active_incoh[0],
+            "incoherent repeatability must disable PhaseLock"
         );
+        let bd_incoh = eval_incoh
+            .eval_and_adjoint(&narrow_inv, &narrow_inv, &div_mono.weights, None, None)
+            .unwrap();
+        assert_eq!(
+            bd_incoh.phase_lock, 0.0,
+            "incoherent polarity flip must omit phase_lock"
+        );
+        assert_eq!(div_mono.weights.w_mse, 0.0);
+    }
 
-        let (w_incoh, _) = pass1_loss_and_reg(true, false);
-        assert_eq!(w_incoh.w_phase_lock, 0.0);
-        assert_eq!(w_incoh.w_mse, 0.0);
+    #[test]
+    fn test_compute_stage_slot_sensitivities_prioritizes_active_slots_and_zeroes_slot31() {
+        use dnam_train::control::gra::RowSensitivityWeights;
+        use dnam_train::control::{FourBandTptBank, StageTargetBounds};
+        use dnam_train::{SonaModelF64, TrainRunner};
+
+        let (sr, n) = (48_000.0_f64, 512_usize);
+        let mut model = SonaModelF64::new(sr);
+        model.active_fir_taps = 4;
+        model.fir_l[0] = 0.5;
+        model.fir_r[0] = 0.5;
+        model.pre_conv_u_gain = [0.6, 0.6];
+        let in_l: Vec<f64> = (0..n)
+            .map(|i| 0.25 * (TAU * 220.0 * (i as f64) / sr).sin())
+            .collect();
+        let tgt_l: Vec<f64> = in_l.iter().map(|&x| 0.8 * x).collect();
+        let (mut st_final, mut g0_seed) =
+            ([0.0_f64; STAGE_TARGET_SLOTS], [0.0_f64; STAGE_TARGET_SLOTS]);
+        (st_final[30], g0_seed[30]) = (0.4, 2.0);
+        let zeros32 = vec![0.0_f32; n];
+        let adj = AdjWindowSlices {
+            in_l32: &zeros32,
+            in_r32: &zeros32,
+            in_l: &in_l,
+            in_r: &in_l,
+            tgt_l: &tgt_l,
+            tgt_r: &tgt_l,
+            wet_m: &tgt_l,
+            y_star_u: &tgt_l,
+            y_star_l: &tgt_l,
+            full_warmup: 64,
+            warmup_adj: 64,
+            score_ultra_zero: 1.0,
+            broadband_adj: false,
+        };
+        let bounds = StageTargetBounds::canonical(false, 16.0);
+        let (bank, runner) = (FourBandTptBank::new(sr), TrainRunner::cpu());
+        let inp = PointSolveInputs {
+            runner: &runner,
+            base_ultra: &model,
+            base_lite: &model,
+            bounds: &bounds,
+            max_tier: Tier::Ultra,
+            mono_out: true,
+            dual_in: false,
+            phase_coherent: true,
+            sample_rate_hz: sr,
+            repeatability: None,
+            div_profile: super::super::super::divergence::uniform_fallback_divergence_profile(
+                false,
+            ),
+            dispatch_base16_only: false,
+            fast_mode: false,
+            dry_win: &[],
+            wet_win: &[],
+            phys_controls: vec![1.0],
+            specs: &[],
+            bank: &bank,
+        };
+        let w_reused =
+            compute_stage_slot_sensitivities(&inp, &adj, &[0.0; 8], Some(g0_seed), &st_final);
+        let w_two_pass = compute_stage_slot_sensitivities(&inp, &adj, &[0.0; 8], None, &st_final);
+        for w in [w_reused, w_two_pass] {
+            assert_eq!(w[STAGE_TARGET_SLOTS - 1], 0.0);
+            assert!(w[30] > 0.05 && w[15] == 0.0);
+            let rw = RowSensitivityWeights::from_stage_slot_sensitivities(vec![
+                [0.0; STAGE_TARGET_SLOTS],
+                w,
+            ]);
+            assert_eq!(rw.per_sample_row[0][STAGE_TARGET_SLOTS - 1], 0.0);
+        }
     }
 }

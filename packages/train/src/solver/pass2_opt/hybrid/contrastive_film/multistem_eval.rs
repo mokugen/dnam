@@ -83,7 +83,7 @@ impl PerStemFilmState {
 
     #[inline]
     #[must_use]
-    fn lane_slice(&self, rep_idx: usize, lane: usize) -> &[f64] {
+    pub(super) fn lane_slice(&self, rep_idx: usize, lane: usize) -> &[f64] {
         let idx = (rep_idx * self.num_lanes + lane) * FILM_LANE_STRIDE;
         &self.delta_phi[idx..idx + FILM_LANE_STRIDE]
     }
@@ -106,7 +106,7 @@ pub(crate) struct MultiStemEvalSpec<'a> {
     pub stems: &'a [MultiStemAudioSlice<'a>],
     pub star_loss_eval: &'a SharedUattLossEvaluator,
     pub rep_loss_evals: &'a [SharedUattLossEvaluator],
-    pub weights: &'a UattLossWeights,
+    pub stem_weights: &'a [UattLossWeights],
     pub cosine_rep: &'a [Vec<f64>],
     pub disent_cfg: &'a DisentanglementConfig,
     pub phase_progress: f64,
@@ -127,34 +127,61 @@ pub(crate) struct MultiStemEvalOutcome {
     pub grad_delta_phi: Vec<f64>,
 }
 
+fn validate_multistem_dims(
+    context: &'static str,
+    num_stems: usize,
+    stem_weights_len: usize,
+    film: &PerStemFilmState,
+    rep_evals_len: usize,
+    q_opt: usize,
+) -> Result<(), TrainError> {
+    if num_stems == 0 {
+        return Err(TrainError::InvalidDimensions {
+            context,
+            expected: 1,
+            actual: 0,
+        });
+    }
+    if stem_weights_len != num_stems {
+        return Err(TrainError::InvalidDimensions {
+            context,
+            expected: num_stems,
+            actual: stem_weights_len,
+        });
+    }
+    let num_rep = num_stems - 1;
+    if film.num_rep_stems != num_rep || film.num_lanes != q_opt * 4 {
+        return Err(TrainError::InvalidDimensions {
+            context,
+            expected: num_rep,
+            actual: film.num_rep_stems,
+        });
+    }
+    if rep_evals_len != num_rep {
+        return Err(TrainError::InvalidDimensions {
+            context,
+            expected: num_rep,
+            actual: rep_evals_len,
+        });
+    }
+    Ok(())
+}
+
 /// Evaluates batched multi-stem FiLM forward + exact backward + tapered `1.5-entmax`
 /// disentanglement regularization across `num_stems = 1 + K_rep`.
 pub(crate) fn eval_multistem_film_and_grad(
     spec: &MultiStemEvalSpec<'_>,
 ) -> Result<MultiStemEvalOutcome, TrainError> {
     let num_stems = spec.stems.len();
-    if num_stems == 0 {
-        return Err(TrainError::InvalidDimensions {
-            context: "eval_multistem_film_and_grad.stems",
-            expected: 1,
-            actual: 0,
-        });
-    }
+    validate_multistem_dims(
+        "eval_multistem_film_and_grad",
+        num_stems,
+        spec.stem_weights.len(),
+        spec.film,
+        spec.rep_loss_evals.len(),
+        spec.q_opt,
+    )?;
     let num_rep = num_stems - 1;
-    if spec.film.num_rep_stems != num_rep || spec.film.num_lanes != spec.q_opt * 4 {
-        return Err(TrainError::InvalidDimensions {
-            context: "eval_multistem_film_and_grad.film",
-            expected: num_rep,
-            actual: spec.film.num_rep_stems,
-        });
-    }
-    if spec.rep_loss_evals.len() != num_rep {
-        return Err(TrainError::InvalidDimensions {
-            context: "eval_multistem_film_and_grad.rep_loss_evals",
-            expected: num_rep,
-            actual: spec.rep_loss_evals.len(),
-        });
-    }
 
     let q_opt = spec.q_opt;
     let k_opt = spec.k_opt;
@@ -238,7 +265,7 @@ pub(crate) fn eval_multistem_film_and_grad(
         let loss_res = loss_eval.eval_and_adjoint(
             &post.pred_l,
             &post.pred_r,
-            spec.weights,
+            &spec.stem_weights[s],
             Some(&mut gl),
             Some(&mut gr),
         )?;
@@ -361,7 +388,7 @@ pub(crate) struct MultiStemAudioEvalSpec<'a> {
     pub stems: &'a [MultiStemAudioSlice<'a>],
     pub star_loss_eval: &'a SharedUattLossEvaluator,
     pub rep_loss_evals: &'a [SharedUattLossEvaluator],
-    pub weights: &'a UattLossWeights,
+    pub stem_weights: &'a [UattLossWeights],
     pub q_opt: usize,
     pub k_opt: usize,
 }
@@ -377,39 +404,18 @@ pub(crate) fn eval_multistem_audio_losses_only(
     let stems = spec.stems;
     let star_loss_eval = spec.star_loss_eval;
     let rep_loss_evals = spec.rep_loss_evals;
-    let weights = spec.weights;
+    let stem_weights = spec.stem_weights;
     let q_opt = spec.q_opt;
     let k_opt = spec.k_opt;
     let num_stems = stems.len();
-    if num_stems == 0 {
-        return Err(TrainError::InvalidDimensions {
-            context: "eval_multistem_audio_losses_only.stems",
-            expected: 1,
-            actual: 0,
-        });
-    }
-    let num_rep = num_stems - 1;
-    if film.num_rep_stems != num_rep {
-        return Err(TrainError::InvalidDimensions {
-            context: "eval_multistem_audio_losses_only.film_stems",
-            expected: num_rep,
-            actual: film.num_rep_stems,
-        });
-    }
-    if film.num_lanes != q_opt * 4 {
-        return Err(TrainError::InvalidDimensions {
-            context: "eval_multistem_audio_losses_only.film_lanes",
-            expected: q_opt * 4,
-            actual: film.num_lanes,
-        });
-    }
-    if rep_loss_evals.len() != num_rep {
-        return Err(TrainError::InvalidDimensions {
-            context: "eval_multistem_audio_losses_only.rep_loss_evals",
-            expected: num_rep,
-            actual: rep_loss_evals.len(),
-        });
-    }
+    validate_multistem_dims(
+        "eval_multistem_audio_losses_only",
+        num_stems,
+        stem_weights.len(),
+        film,
+        rep_loss_evals.len(),
+        q_opt,
+    )?;
     let active_tiles = active_tiles_for_quads(q_opt);
     let n = stems[0].in_l.len().min(stems[0].in_r.len());
     let sr = if model.sample_rate_hz.is_finite() && model.sample_rate_hz > 0.0 {
@@ -469,7 +475,8 @@ pub(crate) fn eval_multistem_audio_losses_only(
         } else {
             &rep_loss_evals[s - 1]
         };
-        let res = loss_eval.eval_and_adjoint(&post.pred_l, &post.pred_r, weights, None, None)?;
+        let res =
+            loss_eval.eval_and_adjoint(&post.pred_l, &post.pred_r, &stem_weights[s], None, None)?;
         if s == 0 {
             star = res.total;
         }
@@ -596,7 +603,7 @@ mod tests {
             stems: &stems,
             star_loss_eval: &loss_eval,
             rep_loss_evals: &[],
-            weights: &weights,
+            stem_weights: &[weights],
             cosine_rep: &[],
             disent_cfg: &disent_cfg,
             phase_progress: 0.2,
@@ -715,7 +722,7 @@ mod tests {
             stems: &stems,
             star_loss_eval: &star_loss,
             rep_loss_evals: &rep_losses,
-            weights: &weights,
+            stem_weights: &[weights; 3],
             cosine_rep: &cosine_rep,
             disent_cfg: &disent_cfg,
             phase_progress: 0.3,
@@ -741,7 +748,7 @@ mod tests {
                 stems: &stems,
                 star_loss_eval: &star_loss,
                 rep_loss_evals: &rep_losses,
-                weights: &weights,
+                stem_weights: &[weights; 3],
                 q_opt,
                 k_opt,
             })
@@ -848,7 +855,7 @@ mod tests {
             stems: &stems,
             star_loss_eval: &star_loss,
             rep_loss_evals: &[rep_loss],
-            weights: &UattLossWeights::default(),
+            stem_weights: &[UattLossWeights::default(); 2],
             q_opt: 10,
             k_opt: 2,
         })

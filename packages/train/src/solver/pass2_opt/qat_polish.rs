@@ -20,6 +20,10 @@ use super::super::model::{
 };
 use super::Pass2OptConfig;
 use super::eval::{Pass2AdjInput, assemble_pass2_gradients, eval_model_pass2_audio};
+use super::hybrid::contrastive_film::leverage_anchor::{
+    compute_outer_anchor_eff_weight, eval_control_leverage_anchor_and_grad,
+    preserves_control_leverage_floors, reconcile_anchored_tier_overrides,
+};
 use super::hybrid::windows::tier_for_index;
 use super::matryoshka::{
     MatryoshkaEvalCtx, eval_joint_matryoshka_with_hinge_and_grad, has_prefix_overrides,
@@ -258,6 +262,8 @@ pub(super) fn run_pass2d_joint_ste_qat(
     let mt = target_ti.min(3);
     let n = pairs.aligned_len();
     let active_mask = loss_eval.active_domain_mask();
+    let anchor_opt = config.control_leverage_anchor.as_ref();
+    reconcile_anchored_tier_overrides(anchor_opt, model, mt);
     let deltas = capture_tier_override_deltas(model);
 
     let mut baseline_model = model.clone();
@@ -336,7 +342,18 @@ pub(super) fn run_pass2d_joint_ste_qat(
     }
 
     let mut best_model = baseline_model.clone();
+    let mut current_model = baseline_model.clone();
     let mut work_model = baseline_model;
+    let eff_w = anchor_opt.map_or(0.0, |anchor| {
+        compute_outer_anchor_eff_weight(anchor, &best_model, base_top_score)
+    });
+    let mut best_floor_ok = preserves_control_leverage_floors(anchor_opt, &best_model);
+    let mut best_anchor_loss = anchor_opt.map_or(0.0, |anchor| {
+        eval_control_leverage_anchor_and_grad(anchor, &best_model, 1.0, None, None)
+    });
+    let mut gx_anchor = vec![0.0_f64; dim];
+    let mut gx_total = vec![0.0_f64; dim];
+    let mut gu_anchor = vec![0.0_f64; dim];
     let mut gu = vec![0.0_f64; dim];
     let mut adamw = AdamWState::new(dim);
     let adamw_cfg = AdamWConfig {
@@ -353,8 +370,38 @@ pub(super) fn run_pass2d_joint_ste_qat(
     for step in 0..steps {
         if use_pcgrad {
             gu.copy_from_slice(&cur_out.grad_out);
+            if eff_w > 0.0
+                && let Some(anchor) = anchor_opt
+            {
+                eval_control_leverage_anchor_and_grad(
+                    anchor,
+                    &current_model,
+                    eff_w,
+                    Some(layout),
+                    Some(&mut gx_anchor),
+                );
+                space.pullback_grad(&gx_anchor, &jac_shadow, &mut gu_anchor);
+                for (dst, &ga) in gu.iter_mut().zip(gu_anchor.iter()) {
+                    *dst += ga;
+                }
+            }
         } else {
-            space.pullback_grad(&cur_out.grad_out, &jac_shadow, &mut gu);
+            gx_total.copy_from_slice(&cur_out.grad_out);
+            if eff_w > 0.0
+                && let Some(anchor) = anchor_opt
+            {
+                eval_control_leverage_anchor_and_grad(
+                    anchor,
+                    &current_model,
+                    eff_w,
+                    Some(layout),
+                    Some(&mut gx_anchor),
+                );
+                for (dst, &ga) in gx_total.iter_mut().zip(gx_anchor.iter()) {
+                    *dst += ga;
+                }
+            }
+            space.pullback_grad(&gx_total, &jac_shadow, &mut gu);
         }
         let lr = cosine_lr_with_warmup(step, steps, &adamw_cfg);
         adamw.step_u(&mut u_shadow, &mut gu, lr, &adamw_cfg, Some(space.scales()));
@@ -388,18 +435,29 @@ pub(super) fn run_pass2d_joint_ste_qat(
             || (cand_score <= base_score + MAX_ULTRA_UATT_SCORE_REGRESSION_DB
                 && (!base_top_score.is_finite()
                     || cand_top_score <= base_top_score + MAX_ULTRA_UATT_SCORE_REGRESSION_DB));
+        let cand_floor_ok = preserves_control_leverage_floors(anchor_opt, &work_model);
+        let cand_anchor_loss = anchor_opt.map_or(0.0, |anchor| {
+            eval_control_leverage_anchor_and_grad(anchor, &work_model, 1.0, None, None)
+        });
+        let recovered_floor = !best_floor_ok && cand_floor_ok && score_within_cap;
+        let floor_gate = cand_floor_ok || (!best_floor_ok && cand_anchor_loss <= best_anchor_loss);
         if cand_score.is_finite()
             && cand_top_score.is_finite()
-            && (!best_score.is_finite()
+            && floor_gate
+            && (recovered_floor
+                || !best_score.is_finite()
                 || (score_within_cap && cand_viol < best_viol)
                 || (cand_viol == best_viol && cand_score < best_score && score_within_cap))
         {
+            best_floor_ok = cand_floor_ok;
+            best_anchor_loss = cand_anchor_loss;
             best_viol = cand_viol;
             best_score = cand_score;
             best_loss = next_out.tier_losses[mt];
             best_phase_lock_db = next_out.tier_phase_lock_db[mt];
             best_model = work_model.clone();
         }
+        current_model.clone_from(&work_model);
         cur_out = next_out;
     }
 
@@ -489,9 +547,24 @@ pub(super) fn run_pass2_ste_qat_polish(
 
     let mut best_model = baseline_model.clone();
     let mut work_model = baseline_model;
+    let anchor_opt = config.control_leverage_anchor.as_ref();
+    let base_top_score = uatt_score_db(
+        tier_for_index(q_tier),
+        &base_bd.raw,
+        loss_eval.active_domain_mask(),
+    );
+    let eff_w = anchor_opt.map_or(0.0, |anchor| {
+        compute_outer_anchor_eff_weight(anchor, &best_model, base_top_score)
+    });
+    let mut best_floor_ok = preserves_control_leverage_floors(anchor_opt, &best_model);
+    let mut best_obj = baseline_loss
+        + anchor_opt.map_or(0.0, |anchor| {
+            eval_control_leverage_anchor_and_grad(anchor, &best_model, eff_w, None, None)
+        });
     let mut current_buf = base_buf;
     let mut current_model = work_model.clone();
     let mut gx = vec![0.0_f64; dim];
+    let mut gx_anchor = vec![0.0_f64; dim];
     let mut gu = vec![0.0_f64; dim];
     let mut adamw = AdamWState::new(dim);
     let adamw_cfg = AdamWConfig {
@@ -521,6 +594,20 @@ pub(super) fn run_pass2_ste_qat_polish(
         )?;
         gx.fill(0.0);
         layout.write_grad(&current_model, &grads, &mut gx);
+        if eff_w > 0.0
+            && let Some(anchor) = anchor_opt
+        {
+            eval_control_leverage_anchor_and_grad(
+                anchor,
+                &current_model,
+                eff_w,
+                Some(layout),
+                Some(&mut gx_anchor),
+            );
+            for (dst, &ga) in gx.iter_mut().zip(gx_anchor.iter()) {
+                *dst += ga;
+            }
+        }
         space.pullback_grad(&gx, &jac_shadow, &mut gu);
 
         let lr = cosine_lr_with_warmup(step, steps, &adamw_cfg);
@@ -549,7 +636,23 @@ pub(super) fn run_pass2_ste_qat_polish(
         } else {
             loss_eval.eval_and_adjoint(&next_buf.pred_l, &next_buf.pred_r, &weights, None, None)?
         };
-        if bd.total.is_finite() && bd.total < best_loss {
+        let cand_anchor_loss = if eff_w > 0.0
+            && let Some(anchor) = anchor_opt
+        {
+            eval_control_leverage_anchor_and_grad(anchor, &work_model, eff_w, None, None)
+        } else {
+            0.0
+        };
+        let cand_obj = bd.total + cand_anchor_loss;
+        let cand_floor_ok = preserves_control_leverage_floors(anchor_opt, &work_model);
+        let floor_gate = cand_floor_ok || !best_floor_ok;
+        if bd.total.is_finite()
+            && cand_obj.is_finite()
+            && floor_gate
+            && ((!best_floor_ok && cand_floor_ok) || cand_obj < best_obj)
+        {
+            best_floor_ok = cand_floor_ok;
+            best_obj = cand_obj;
             best_loss = bd.total;
             best_phase_lock_db = bd.phase_lock_db();
             best_model = work_model.clone();

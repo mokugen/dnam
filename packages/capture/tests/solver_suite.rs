@@ -9,6 +9,8 @@ mod chains_and_watermarks;
 mod multisetting_unseen_validation;
 #[path = "solver_suite/oracles.rs"]
 mod oracles;
+#[path = "solver_suite/pillar5_stage_c_divergence.rs"]
+mod pillar5_stage_c_divergence;
 #[path = "solver_suite/routing_topologies.rs"]
 mod routing_topologies;
 #[path = "solver_suite/step2_3_correctness_audit.rs"]

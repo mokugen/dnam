@@ -7,28 +7,22 @@
 
 mod builder;
 mod pivot;
+mod uatt_gate;
 
-use builder::{
-    SpectralBusCandSpec, eval_vm_lite_ultra_uatt, new_spectral_bus_uatt_cache,
-    solve_spectral_bus_candidate,
-};
+#[cfg(test)]
+use builder::{eval_vm_lite_ultra_uatt, new_spectral_bus_uatt_cache, solve_spectral_bus_model};
 pub(crate) use pivot::detect_offcenter_spectral_pivot_hz;
 #[cfg(test)]
 use pivot::{MAX_PIVOT_HZ, MIN_PIVOT_HZ};
+pub(crate) use uatt_gate::SpectralBusRepeatabilityOpts;
+pub(in crate::solver::stage_b_backbone) use uatt_gate::preserves_control_leverage_floors;
 
 use dnam_engine::schema::DnamError;
-use dnam_train::perceptual::UattFastCertMetrics;
 use dnam_train::{SonaModelF64, StereoTrainingPairs, TrainRunner};
 
 const DEDICATED_ADAA_DRIVE: f64 = 1.0 / 32.0;
 const DEDICATED_PRE_DIR_WEIGHT: f64 = -24.0;
 const DEDICATED_PRE_BAND_WEIGHT: f64 = 48.0;
-const PURE_PARSIMONY_PHASE_MARGIN_DB: f64 = 3.5;
-const PURE_PARSIMONY_LTAS_MARGIN_DB: f64 = 0.08;
-const PURE_PARSIMONY_DYN_MARGIN_DB: f64 = 0.08;
-const BASE_COMMIT_PHASE_REGRESS_DB: f64 = 2.0;
-const BASE_COMMIT_LTAS_REGRESS_DB: f64 = 0.08;
-const BASE_COMMIT_DYN_REGRESS_DB: f64 = 0.08;
 
 const _: () = assert!(
     DEDICATED_ADAA_DRIVE > 0.0
@@ -37,84 +31,24 @@ const _: () = assert!(
         && DEDICATED_PRE_DIR_WEIGHT >= -64.0
         && DEDICATED_PRE_BAND_WEIGHT == -2.0 * DEDICATED_PRE_DIR_WEIGHT
         && DEDICATED_PRE_BAND_WEIGHT <= 64.0
-        && PURE_PARSIMONY_PHASE_MARGIN_DB > 0.0
-        && PURE_PARSIMONY_LTAS_MARGIN_DB > 0.0
-        && PURE_PARSIMONY_DYN_MARGIN_DB > 0.0
-        && BASE_COMMIT_PHASE_REGRESS_DB > 0.0
-        && BASE_COMMIT_LTAS_REGRESS_DB > 0.0
-        && BASE_COMMIT_DYN_REGRESS_DB > 0.0
 );
 
-#[inline]
-fn uatt_is_finite(m: &UattFastCertMetrics) -> bool {
-    m.phase_lock_db.is_finite() && m.tone_ltas_db.is_finite() && m.dyn_env_db.is_finite()
-}
-
-#[inline]
-fn uatt_pair_finite(pair: &[UattFastCertMetrics; 2]) -> bool {
-    uatt_is_finite(&pair[0]) && uatt_is_finite(&pair[1])
-}
-
-#[inline]
-fn tier_within_margin(
-    cand: &UattFastCertMetrics,
-    ref_m: &UattFastCertMetrics,
-    phase_tol: f64,
-    ltas_tol: f64,
-    dyn_tol: f64,
-) -> bool {
-    cand.phase_lock_db <= ref_m.phase_lock_db + phase_tol
-        && cand.tone_ltas_db <= ref_m.tone_ltas_db + ltas_tol
-        && cand.dyn_env_db <= ref_m.dyn_env_db + dyn_tol
-}
-
-#[inline]
-fn should_prefer_pure(
-    cand1: &[UattFastCertMetrics; 2],
-    best_hybrid: &[UattFastCertMetrics; 2],
-) -> bool {
-    if !uatt_pair_finite(cand1) {
-        return false;
-    }
-    if !uatt_pair_finite(best_hybrid) {
-        return true;
-    }
-    (0..2).all(|t| {
-        tier_within_margin(
-            &cand1[t],
-            &best_hybrid[t],
-            PURE_PARSIMONY_PHASE_MARGIN_DB,
-            PURE_PARSIMONY_LTAS_MARGIN_DB,
-            PURE_PARSIMONY_DYN_MARGIN_DB,
-        )
-    })
-}
-
-#[inline]
-fn should_commit_spectral_bus(
-    chosen: &[UattFastCertMetrics; 2],
-    base_uatt: &[UattFastCertMetrics; 2],
-) -> bool {
-    if !uatt_pair_finite(chosen) {
-        return false;
-    }
-    if !uatt_pair_finite(base_uatt) {
-        return true;
-    }
-    let lite_ok = chosen[0].phase_lock_db <= base_uatt[0].phase_lock_db.max(-20.0) + 6.0;
-    let ultra_ok = chosen[1].phase_lock_db
-        <= base_uatt[1].phase_lock_db.max(-24.0) + 2.0 * BASE_COMMIT_PHASE_REGRESS_DB
-        && chosen[1].tone_ltas_db
-            <= base_uatt[1].tone_ltas_db.max(0.20) + 3.0 * BASE_COMMIT_LTAS_REGRESS_DB
-        && chosen[1].dyn_env_db
-            <= base_uatt[1].dyn_env_db.max(0.25) + 3.0 * BASE_COMMIT_DYN_REGRESS_DB;
-    lite_ok && ultra_ok
+/// Configures a 4-block `Arena 0` partition-of-unity `TPT-SVF` + `tone_dir` spectral control bus
+/// routed strictly into `pre_conv` (`w_ro[l][0..2]`) gated by repeatability-budget-normalized
+/// `8-Domain` composite `(Lite, Ultra)` `UattScore` (`ADR-0029` Pillar 5).
+pub(crate) fn try_apply_spectral_control_bus_pass3_with_repeatability(
+    runner: &TrainRunner,
+    model: &mut SonaModelF64,
+    pairs: &StereoTrainingPairs<'_>,
+    warmup: usize,
+    opts: SpectralBusRepeatabilityOpts<'_>,
+) -> Result<bool, DnamError> {
+    uatt_gate::run_spectral_bus_uatt_gate(runner, model, pairs, warmup, opts)
 }
 
 /// Configures a 4-block `Arena 0` partition-of-unity `TPT-SVF` + `tone_dir` spectral control bus
-/// routed strictly into `pre_conv` (`w_ro[l][0..2]`) using a two-stage parsimonious solver over
-/// `UattCertTargetCache` (`phase_lock_db`, `tone_ltas_db`, `dyn_env_db` across `Lite` and `Ultra`,
-/// zero floor-based early exit per `r[qual.tiers.floors-not-stopping-criteria]`).
+/// routed strictly into `pre_conv` (`w_ro[l][0..2]`) under deterministic `R = 1` defaults.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn try_apply_spectral_control_bus_pass3_with_options(
     runner: &TrainRunner,
     model: &mut SonaModelF64,
@@ -123,47 +57,20 @@ pub(crate) fn try_apply_spectral_control_bus_pass3_with_options(
     pivot_hz: f64,
     skip_spectral_refine: bool,
 ) -> Result<bool, DnamError> {
-    let mut cache = new_spectral_bus_uatt_cache(pairs, warmup, model.sample_rate_hz)?;
-    let base_uatt = eval_vm_lite_ultra_uatt(model, pairs, warmup, &mut cache)?;
-
-    let (cand1, u1) = solve_spectral_bus_candidate(
+    try_apply_spectral_control_bus_pass3_with_repeatability(
         runner,
         model,
-        SpectralBusCandSpec {
-            pairs,
-            warmup,
+        pairs,
+        warmup,
+        SpectralBusRepeatabilityOpts {
             pivot_hz,
-            clear_non_bus_core: true,
             skip_spectral_refine,
+            repeatability: None,
+            single_input: false,
+            is_stereo: true,
+            control_leverage_anchor: None,
         },
-        &mut cache,
-    )?;
-
-    let (best_hybrid, best_hybrid_uatt) = solve_spectral_bus_candidate(
-        runner,
-        model,
-        SpectralBusCandSpec {
-            pairs,
-            warmup,
-            pivot_hz,
-            clear_non_bus_core: false,
-            skip_spectral_refine,
-        },
-        &mut cache,
-    )?;
-
-    let (chosen, chosen_uatt) = if should_prefer_pure(&u1, &best_hybrid_uatt) {
-        (cand1, u1)
-    } else {
-        (best_hybrid, best_hybrid_uatt)
-    };
-
-    if should_commit_spectral_bus(&chosen_uatt, &base_uatt) {
-        *model = chosen;
-        Ok(true)
-    } else {
-        Ok(false)
-    }
+    )
 }
 
 #[cfg(test)]
@@ -180,7 +87,7 @@ mod tests {
     use dnam_train::perceptual::UattEvaluator;
     use dnam_train::{
         Pass5EmitConfig, SsBroydenConfig, UattLossWeights, encode_model_to_dnam_bin,
-        run_pass1_probe, run_pass3_varpro_readout,
+        run_pass1_probe,
     };
     use dnam_vm::control::STAGE_TARGET_SLOTS;
     use dnam_vm::math::DefaultMathBackend;
@@ -320,7 +227,6 @@ mod tests {
         let runner = TrainRunner::cpu();
         let mut model = run_pass1_probe(&in_l, &in_r, &tgt_l, &tgt_r, sr, 128, 32)
             .map_or_else(|_| SonaModelF64::new(sr), |p| p.1);
-        let _ = run_pass3_varpro_readout(&runner, &mut model, &in_l, &in_r, &tgt_l, &tgt_r, 128);
 
         let pairs = StereoTrainingPairs {
             in_l: &in_l,
@@ -694,20 +600,9 @@ mod tests {
             },
             None,
         );
-        let mut cache = new_spectral_bus_uatt_cache(&pairs, 256, sr).unwrap();
-        let (cand1, _) = solve_spectral_bus_candidate(
-            &runner,
-            &model,
-            SpectralBusCandSpec {
-                pairs: &pairs,
-                warmup: 256,
-                pivot_hz: 4_500.0,
-                clear_non_bus_core: true,
-                skip_spectral_refine: false,
-            },
-            &mut cache,
-        )
-        .unwrap();
+        let cand1 =
+            solve_spectral_bus_model(&runner, &model, &pairs, 256, 4_500.0, true, false, None)
+                .unwrap();
 
         let sw_l: Vec<f64> = sw_wet.iter().map(|&x| f64::from(x)).collect();
         let u5_l: Vec<f64> = u5_wet.iter().map(|&x| f64::from(x)).collect();

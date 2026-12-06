@@ -3,14 +3,21 @@
 //! persistent-`SonaVm` point solver, and streaming `3 kHz` VM trajectory evaluation
 //! (`ref[train.pipeline.control-projection-fit]`, `ref[dsp.ctrl.dispatch.modulation-laws]`).
 
+pub mod divergence_weights;
 pub mod hoist;
 pub mod solve;
 
+pub use divergence_weights::{
+    CONTRASTIVE_ACTIVE_LANE_RHO_THRESHOLD, STAGE_C_DIV_KAPPA, STAGE_C_DIV_PI_BASE,
+    STAGE_C_DIV_RHO_CLAMP_MAX, StemDivergenceProfile, all_active_probe_weights,
+    compute_stem_divergence_profile, stem_divergence_profile_from_raw,
+};
 pub use hoist::{HoistedStageTargets, StageTargetAndLatentGrads, hoist_stage_targets_onto_model};
 pub use solve::{
     StageTargetEvalContext, StageTargetEvalResult, StageTargetSolveConfig, StageTargetSolveInput,
     StageTargetSolveReport, eval_control_trajectory_3khz_vm, eval_point_stage_target_grad,
-    eval_stage_targets_loss_and_grad, solve_point_stage_targets_adjoint,
+    eval_point_stage_target_grad_with_repeatability, eval_stage_targets_loss_and_grad,
+    solve_point_stage_targets_adjoint, solve_point_stage_targets_adjoint_with_repeatability,
 };
 
 #[cfg(test)]
