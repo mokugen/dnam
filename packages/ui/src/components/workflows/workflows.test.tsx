@@ -55,17 +55,17 @@ describe("CapturePlanPanel and TrainingTimelinePanel", () => {
           timeline={{
             modelId: "SLO100_Lead",
             status: "running",
-            backendDevice: "Rust Host SIMD (f64 Kronecker)",
+            backendDevice: "Rust Host SIMD (f64 STAT)",
             clampedParameterCount: 2,
             history: [
               {
                 epoch: 24,
                 totalEpochs: 40,
-                stage: "Sweep 2: Joint Full-Rig Kronecker Polish",
-                esrLoss: 0.00412,
+                stage: "Sweep 2: Joint Full-Rig STAT Polish",
+                compositeLoss: 0.00412,
                 dynEnvDb: 0.0184,
-                maxRgLruRadius: 0.9932,
-                ufdnSpectralNorm: 0.9998,
+                maxPoleRadius: 0.9932,
+                loopSpectralNorm: 0.9998,
               },
             ],
           }}
@@ -91,7 +91,7 @@ describe("CapturePlanPanel and TrainingTimelinePanel", () => {
       </div>,
     );
 
-    await expect.element(page.getByText(/Sweep 2: Joint Full-Rig Kronecker Polish/)).toBeVisible();
+    await expect.element(page.getByText(/Sweep 2: Joint Full-Rig STAT Polish/)).toBeVisible();
     await userEvent.click(page.getByRole("button", { name: "Run Capture Fit" }));
     expect(onTrain).toHaveBeenCalledOnce();
     await expectZeroAxeViolations(screen.container);

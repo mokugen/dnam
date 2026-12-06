@@ -1,25 +1,25 @@
 import { Badge } from "../base/badge.js";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "../base/card.js";
-import { computeUfdnCrossfadeWeights } from "./models.js";
+import { computeOpTCrossfadeWeights } from "./models.js";
 
-export interface ModulatedUfdnVisualizerProps {
+export interface OpTTransportVisualizerProps {
   readonly sampleIndex?: number | undefined;
   readonly onSampleIndexChange?: ((sampleIndex: number) => void) | undefined;
 }
 
-export function ModulatedUfdnVisualizer({
+export function OpTTransportVisualizer({
   sampleIndex = 64,
   onSampleIndexChange,
-}: ModulatedUfdnVisualizerProps) {
-  const metrics = computeUfdnCrossfadeWeights(sampleIndex);
+}: OpTTransportVisualizerProps) {
+  const metrics = computeOpTCrossfadeWeights(sampleIndex);
 
   return (
-    <Card data-testid="visualizer-modulated-ufdn">
+    <Card data-testid="visualizer-op-t-transport">
       <CardHeader className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <CardTitle>Core 2: Modulated Unitary Feedback Delay Network (M-UFDN)</CardTitle>
+          <CardTitle>Op-T: Time-Varying Transport &amp; Modulated Delay</CardTitle>
           <CardDescription>
-            128-Sample Raised-Cosine Switch Crossfade & Unity-Slope Lyapunov Loop Law
+            128-Sample Raised-Cosine Switch Crossfade &amp; Unity-Slope Loop Stability Law
           </CardDescription>
         </div>
         <Badge variant="core2">
@@ -33,7 +33,7 @@ export function ModulatedUfdnVisualizer({
           <span>Switch Crossfade Sample Index: {sampleIndex} / 128</span>
           <input
             type="range"
-            aria-label="UFDN Crossfade Sample"
+            aria-label="Op-T Crossfade Sample"
             min={0}
             max={128}
             step={4}

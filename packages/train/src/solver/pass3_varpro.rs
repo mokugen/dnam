@@ -1,5 +1,5 @@
 //! Pass-3 joint 4-tier causally nested `VarPro` + Schur-complement readout re-balancing,
-//! `1×` Lite / `2×` `Full..Ultra` adaptation, `G_ERB` WLS whitening, coherence gating,
+//! `2×` `CoreOversampler` adaptation, `G_ERB` WLS whitening, coherence gating,
 //! stereo `ro_pole_48k` sweep, and 36-ERB `LTAS` KKT refinement
 //! (`ref[train.pipeline.nested-varpro-schur]`).
 
@@ -60,10 +60,7 @@ use super::model::{SonaModelF64, StereoTrainingPairs};
 use crate::control::stability::MAX_RO_POLE_48K_F64;
 #[cfg(test)]
 use features::{apply_op_t_series_channel_bank, build_pass3_feature_sets, eval_highpass_pole};
-use pipeline::{
-    Pass3InnerOutcome, eval_hp_post_for_ro, run_pass3_varpro_readout_inner,
-    run_pass3_varpro_readout_with_os2x_fallback,
-};
+use pipeline::{Pass3InnerOutcome, eval_hp_post_for_ro, run_pass3_varpro_readout_inner};
 
 /// Result returned by Pass-3 nested 4-tier `VarPro` readout identification.
 #[derive(Clone, Debug, PartialEq)]
@@ -117,8 +114,7 @@ pub fn run_pass3_varpro_readout_with_options(
         target_r: &pairs.target_r[..n],
     };
     if !is_phase_coherent(options.phase_coherence) {
-        let (report, _) =
-            run_pass3_varpro_readout_with_os2x_fallback(runner, model, &pairs_n, w, options)?;
+        let (report, _) = run_pass3_varpro_readout_inner(runner, model, &pairs_n, w, options)?;
         return Ok(report);
     }
     let exact_w_ro_pre_zero = model.w_ro.iter().all(|r| r[0..6].iter().all(|&v| v == 0.0));
@@ -136,8 +132,7 @@ pub fn run_pass3_varpro_readout_with_options(
             suppress_post_core_lane_mask: u64::MAX,
             ..options
         };
-        let (report, _) =
-            run_pass3_varpro_readout_with_os2x_fallback(runner, model, &pairs_n, w, lin_opts)?;
+        let (report, _) = run_pass3_varpro_readout_inner(runner, model, &pairs_n, w, lin_opts)?;
         return Ok(report);
     }
 
@@ -174,7 +169,7 @@ pub fn run_pass3_varpro_readout_with_options(
         && exact_w_ro_pre_zero)
         .then(|| model.clone());
     let (mut report, outcome) =
-        run_pass3_varpro_readout_with_os2x_fallback(runner, model, &pairs_n, w, effective_options)?;
+        run_pass3_varpro_readout_inner(runner, model, &pairs_n, w, effective_options)?;
     let mut pure_linear_selected = false;
     if let Some(base_snapshot) = pre_pass3_snapshot
         && let Some((lin_rep, _)) = linear_gate::maybe_select_pure_linear_pass3(
@@ -302,7 +297,6 @@ mod tests {
         ref_model.direct_s2_hp_gain = [0.45, 0.30];
         ref_model.pre_conv_u_gain = [1.0, 1.0];
         ref_model.active_fir_taps = 64;
-        ref_model.oversample_upper_tiers_2x = false;
         ref_model.fir_l[5] = 0.35;
         ref_model.fir_l[35] = 0.20;
         ref_model.fir_l[55] = 0.12;
@@ -315,7 +309,6 @@ mod tests {
         let (tgt_l, tgt_r) = (ref_buf.pred_l, ref_buf.pred_r);
         let mut model = SonaModelF64::new(sr);
         model.active_fir_taps = 64;
-        model.oversample_upper_tiers_2x = false;
         let rep = run_pass3_varpro_readout(&runner, &mut model, &in_l, &in_r, &tgt_l, &tgt_r, 64)
             .unwrap();
         assert!(
@@ -379,7 +372,6 @@ mod tests {
         }
         let mut model_2x = SonaModelF64::new(sr);
         model_2x.active_fir_taps = 64;
-        model_2x.oversample_upper_tiers_2x = true;
         let rep_2x = run_pass3_varpro_readout(
             &runner,
             &mut model_2x,
@@ -416,7 +408,6 @@ mod tests {
             .collect();
 
         let mut teacher = SonaModelF64::new(sr);
-        teacher.oversample_upper_tiers_2x = false;
         teacher.active_fir_taps = 32;
         teacher.direct_s2_u_gain = [0.65, -0.45];
         teacher.transport_quads[0].delay_samples = [19.0, 29.0, 37.0, 43.0];
@@ -487,7 +478,6 @@ mod tests {
             .collect();
 
         let mut model = SonaModelF64::new(sr);
-        model.oversample_upper_tiers_2x = false;
         model.active_fir_taps = 64;
         model.pre_conv_u_gain = [1.0, 1.0];
         model.tank_dry_mix = 1.0;
@@ -567,7 +557,6 @@ mod tests {
         let in_r = make_sig(0.7);
 
         let mut oracle = SonaModelF64::new(sr);
-        oracle.oversample_upper_tiers_2x = false;
         oracle.active_fir_taps = 64;
         oracle.pre_conv_u_gain = [1.0, 1.0];
         oracle.direct_s2_u_gain = [0.75, 0.75];

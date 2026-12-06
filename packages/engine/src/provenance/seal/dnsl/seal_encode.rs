@@ -1,4 +1,4 @@
-//! Canonical `v3.0` `.dnam-seal` (`b"DNSL"`) writer (`seal_dnam_container`, feature `"crypto"`).
+//! Canonical `v4.0` `.dnam-seal` (`b"DNSL"`) writer (`seal_dnam_container`, feature `"crypto"`).
 
 use alloc::vec::Vec;
 
@@ -637,7 +637,7 @@ fn assemble_outer_dnsl_envelope(
     Ok(out)
 }
 
-/// Seals a validated `v3.0` `.dnam` container into the canonical `v3.0` `.dnam-seal` (`b"DNSL"`)
+/// Seals a validated `v4.0` `.dnam` container into the canonical `v4.0` `.dnam-seal` (`b"DNSL"`)
 /// envelope (`protection_profile = 2`) with `DNPL` inner framing, `DAI1` + `DSA1` signatures,
 /// RFC 9180 Base HPKE slots, `ChaCha20-Poly1305` AEAD records, and a `DME1` + `DMUE` trailer.
 pub fn seal_dnam_container(

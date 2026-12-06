@@ -14,7 +14,8 @@ pub(super) const PHASE_COHERENCE_INCOHERENT_MAX: f32 = PHASE_COHERENCE_COHERENT_
 pub(super) const INCOHERENT_PHASE_LOCK_SENTINEL_DB: f32 = -120.0;
 /// Fallback `Stage D` coreset `phase_lock_db` boundary identifying incoherent stems when
 /// `fidelity_profile` is omitted (`-120.0 + 0.5`).
-pub(super) const INCOHERENT_CORESET_ESR_SENTINEL_DB: f32 = INCOHERENT_PHASE_LOCK_SENTINEL_DB + 0.5;
+pub(super) const INCOHERENT_CORESET_PHASE_LOCK_SENTINEL_DB: f32 =
+    INCOHERENT_PHASE_LOCK_SENTINEL_DB + 0.5;
 /// Rig-drift threshold relative to `Stage D` `StarCenter` `Ultra` `phase_lock_db`.
 pub(super) const RIG_DRIFT_DELTA_DB: f32 = 6.0;
 /// Minimum post-patch `phase_lock_db` improvement required to invoke the `rig_drifted` bypass.
@@ -35,8 +36,9 @@ const NEAR_ZERO_ENERGY_FLOOR: f64 = 1.0e-18;
 const EVAL_SAMPLE_RATE_HZ: f64 = 48_000.0;
 
 const _: () = assert!(PHASE_COHERENCE_INCOHERENT_MAX > 0.0 && PHASE_COHERENCE_INCOHERENT_MAX < 1.0);
-const _: () = assert!(INCOHERENT_CORESET_ESR_SENTINEL_DB > INCOHERENT_PHASE_LOCK_SENTINEL_DB);
-const _: () = assert!(INCOHERENT_CORESET_ESR_SENTINEL_DB < -119.0);
+const _: () =
+    assert!(INCOHERENT_CORESET_PHASE_LOCK_SENTINEL_DB > INCOHERENT_PHASE_LOCK_SENTINEL_DB);
+const _: () = assert!(INCOHERENT_CORESET_PHASE_LOCK_SENTINEL_DB < -119.0);
 const _: () = assert!(RIG_DRIFT_DELTA_DB > 0.0 && RIG_DRIFT_IMPROVE_DB > 0.0);
 const _: () = assert!(OOS_TONE_LTAS_REGRESS_TOL_DB > 0.0 && OOS_DYN_ENV_REGRESS_TOL_DB > 0.0);
 
@@ -52,12 +54,12 @@ pub(super) fn canonical_eval_warmup(n_frames: usize) -> usize {
 }
 
 /// Resolves `phase_coherence` from `Ultra` `fidelity_profile`, falling back to `Stage D`
-/// `prev_coreset_esr[3]` (`<= -119.5`) or `StarCenter` `extracted_physics.law0a_ltv_flag`
+/// `prev_coreset_phase_lock[3]` (`<= -119.5`) or `StarCenter` `extracted_physics.law0a_ltv_flag`
 /// when `fidelity_profile` is absent.
 #[must_use]
 pub(super) fn resolve_phase_coherence(
     manifest: &DnamProjManifest,
-    prev_coreset_esr: Option<[f32; 4]>,
+    prev_coreset_phase_lock: Option<[f32; 4]>,
 ) -> f32 {
     if let Some(fp) = manifest
         .base
@@ -69,7 +71,7 @@ pub(super) fn resolve_phase_coherence(
         return fp.repeatability.phase_coherence;
     }
     let coreset_incoherent =
-        prev_coreset_esr.is_some_and(|p| p[3] <= INCOHERENT_CORESET_ESR_SENTINEL_DB);
+        prev_coreset_phase_lock.is_some_and(|p| p[3] <= INCOHERENT_CORESET_PHASE_LOCK_SENTINEL_DB);
     let star_ltv = manifest
         .stems_registry
         .iter()
@@ -163,8 +165,8 @@ pub(super) fn eval_uatt_fast_cert(
 pub(super) fn coherent_patch_retained(
     pre: &UattFastCertMetrics,
     post: &UattFastCertMetrics,
-    prev_coreset_esr: Option<[f32; 4]>,
-    post_coreset_esr: Option<[f32; 4]>,
+    prev_coreset_phase_lock: Option<[f32; 4]>,
+    post_coreset_phase_lock: Option<[f32; 4]>,
     post_coreset_lufs: Option<[f64; 4]>,
 ) -> bool {
     let pre_phase_db = pre.phase_lock_db as f32;
@@ -176,7 +178,7 @@ pub(super) fn coherent_patch_retained(
     let coreset_lufs_ok = post_coreset_lufs.is_none_or(|lufs| {
         lufs[3] <= -100.0 || (0..3).all(|t| (lufs[t] - lufs[3]).abs() <= CORESET_LUFS_TOL_LU)
     });
-    let coreset_tiers_ok = match (prev_coreset_esr, post_coreset_esr) {
+    let coreset_tiers_ok = match (prev_coreset_phase_lock, post_coreset_phase_lock) {
         (Some(prev), Some(post_t)) => {
             let finite_ok = post_t.iter().all(|e| e.is_finite());
             let rig_drifted = pre_phase_db > prev[3] + RIG_DRIFT_DELTA_DB
@@ -223,7 +225,7 @@ mod tests {
         assert_eq!(resolve_phase_coherence(&manifest, None), 1.0);
         assert!(!is_phase_incoherent(1.0));
 
-        // Fallback 1: prev_coreset_esr[3] <= -119.5 -> 0.0
+        // Fallback 1: prev_coreset_phase_lock[3] <= -119.5 -> 0.0
         assert_eq!(
             resolve_phase_coherence(&manifest, Some([-15.0, -18.0, -22.0, -120.0])),
             0.0

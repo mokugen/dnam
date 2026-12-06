@@ -223,7 +223,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_pass5_emit_4tier_dnam_bin_os2x_prefix_override_and_stereo_lufs() {
+    fn test_pass5_emit_4tier_dnam_bin_prefix_override_and_stereo_lufs() {
         let n = 1_024_usize;
         let sr = 48_000.0_f64;
         let in_l: Vec<f64> = (0..n)
@@ -236,7 +236,6 @@ mod tests {
         let tgt_r: Vec<f64> = in_r.iter().map(|&x| 0.72 * x).collect();
 
         let mut model = SonaModelF64::new(sr);
-        model.oversample_upper_tiers_2x = true;
         model.prefix_override_needed = [false, true, true, true];
         model.direct_s2_u_gain = [0.85, 0.72];
         model.tier_gain_trim = [0.7, 0.85, 1.0, 1.0];
@@ -282,7 +281,6 @@ mod tests {
 
         // Verify post-zeroing fallback re-calibrates LUFS when Right channel regresses on Pro.
         let mut reg_model = SonaModelF64::new(sr);
-        reg_model.oversample_upper_tiers_2x = false;
         reg_model.direct_s2_u_gain = [0.85, 0.72];
         reg_model.fir_r[50] = 2.0; // hurts Pro Right channel compared to Full
         let res_reg = run_pass5_emit_and_certify(

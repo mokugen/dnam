@@ -21,7 +21,7 @@ describe("TrainerTelemetryVisualizer", () => {
       stageTotalSteps: 4,
       bestLoss: 0.0031,
       dynEnvDb: 0.0215,
-      tierBesrDb: [-18.25, -24.75, Number.NaN, Number.NaN],
+      tierPhaseLockDb: [-18.25, -24.75, Number.NaN, Number.NaN],
       tierLtasDb: [0.55, 0.22, Number.NaN, Number.NaN],
       targetWave: [],
       modelWave: [],

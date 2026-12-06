@@ -1,5 +1,5 @@
 //! Full-subspace Pass-2 optimization vector layout ([`ThetaLayout`]) across all `8` canonical
-//! `SONA v3.0` Matryoshka domains with conditioned coordinate transforms, exact `fp16`/`f32` wire
+//! `SONA v4.0` Matryoshka domains with conditioned coordinate transforms, exact `fp16`/`f32` wire
 //! masks, and discrete polarity/phase preservation (`ref[train.pipeline.backbone-trajectory-opt]`).
 
 mod codec;

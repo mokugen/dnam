@@ -1,4 +1,4 @@
-//! Canonical v3.0 Cryptographic Provenance (`DAU1` / `DAI1` / `DSA1`), `OemDeviceCertificate` V2,
+//! Canonical v4.0 Cryptographic Provenance (`DAU1` / `DAI1` / `DSA1`), `OemDeviceCertificate` V2,
 //! RFC 9180 HPKE + `ChaCha20-Poly1305` Record Framing, `DNSL` / `DNPL` / `DME1` Envelopes,
 //! License-Scoped Watermark Seed Derivation (`HMAC-SHA256`), Cabinet Tier-Local Structural
 //! Fingerprinting, and `.dnam-prev` Preview Containment.

@@ -40,7 +40,7 @@ pub(super) struct HybridRunOutcome {
     pub qat_polish_steps_run: usize,
     pub qat_baseline_loss: f64,
     pub converged_diminishing_returns: bool,
-    pub best_besr_db: f64,
+    pub best_phase_lock_db: f64,
     pub best_loss: f64,
     pub winning_seed_index: usize,
 }
@@ -375,12 +375,12 @@ fn run_phase2c_ssbroyden(
         ctx.config.ssbroyden_block_iters.clamp(4, 25)
     };
 
-    let (mut best_obj, mut best_loss, mut best_besr_db) = init_metrics;
+    let (mut best_obj, mut best_loss, mut best_phase_lock_db) = init_metrics;
     let mut ultra_loss_floor = init_metrics.1;
-    let mut ultra_besr_floor = init_metrics.2;
+    let mut ultra_phase_lock_floor = init_metrics.2;
     let mut best_model = model.clone();
     let mut work_model = model.clone();
-    let mut prev_besr_db = best_besr_db;
+    let mut prev_phase_lock_db = best_phase_lock_db;
     let mut streak = 0_usize;
     let mut converged = false;
 
@@ -472,34 +472,34 @@ fn run_phase2c_ssbroyden(
         if !ctx.has_contrastive() {
             refresh_active_tiers_varpro(ctx, None, weights, &mut cand_model, final_ti, use_joint)?;
         }
-        let (cand_obj, cand_loss, cand_besr_db) =
+        let (cand_obj, cand_loss, cand_phase_lock_db) =
             eval_full_capsule_metrics(ctx, &cand_model, use_joint, weights)?;
         let accepted = is_pass2_metrics_acceptable(
-            (best_obj, ultra_loss_floor, ultra_besr_floor),
-            (cand_obj, cand_loss, cand_besr_db),
+            (best_obj, ultra_loss_floor, ultra_phase_lock_floor),
+            (cand_obj, cand_loss, cand_phase_lock_db),
             use_joint,
             true,
         );
         if accepted {
             best_obj = cand_obj;
             best_loss = cand_loss;
-            best_besr_db = cand_besr_db;
+            best_phase_lock_db = cand_phase_lock_db;
             ultra_loss_floor = ultra_loss_floor.min(cand_loss);
-            ultra_besr_floor = ultra_besr_floor.min(cand_besr_db);
+            ultra_phase_lock_floor = ultra_phase_lock_floor.min(cand_phase_lock_db);
             best_model = cand_model.clone();
             work_model = cand_model;
         } else {
             work_model = best_model.clone();
         }
 
-        if prev_besr_db.is_finite()
-            && (prev_besr_db - cand_besr_db).abs() < DIMINISHING_RETURNS_DELTA_DB
+        if prev_phase_lock_db.is_finite()
+            && (prev_phase_lock_db - cand_phase_lock_db).abs() < DIMINISHING_RETURNS_DELTA_DB
         {
             streak += 1;
         } else {
             streak = 0;
         }
-        prev_besr_db = cand_besr_db;
+        prev_phase_lock_db = cand_phase_lock_db;
         let perm = 500 + (((blk_idx + 1) * 400) / max_blocks) as u16;
         publish_progress(
             ctx.progress,
@@ -516,7 +516,7 @@ fn run_phase2c_ssbroyden(
     }
 
     *model = best_model;
-    Ok((best_loss, best_besr_db, converged))
+    Ok((best_loss, best_phase_lock_db, converged))
 }
 
 /// Executes the complete 4-phase hybrid Pass-2 solver (`Phase 2A..2D`).
@@ -623,7 +623,7 @@ pub(super) fn run_hybrid_pass2_optimize(
             keep_clean_quad0,
         )?
     };
-    let (phase2c_loss, phase2c_besr_db, converged) = run_phase2c_ssbroyden(
+    let (phase2c_loss, phase2c_phase_lock_db, converged) = run_phase2c_ssbroyden(
         &ctx,
         &mut work_model,
         &mut epochs_run,
@@ -631,12 +631,12 @@ pub(super) fn run_hybrid_pass2_optimize(
         linear_only,
     )?;
 
-    let (qat_polish_steps_run, qat_baseline_loss, best_loss, best_besr_db) =
+    let (qat_polish_steps_run, qat_baseline_loss, best_loss, best_phase_lock_db) =
         run_phase2d_guarded_qat(
             &ctx,
             &mut work_model,
             phase2c_loss,
-            phase2c_besr_db,
+            phase2c_phase_lock_db,
             linear_only,
         )?;
 
@@ -655,7 +655,7 @@ pub(super) fn run_hybrid_pass2_optimize(
         qat_polish_steps_run,
         qat_baseline_loss,
         converged_diminishing_returns: converged,
-        best_besr_db,
+        best_phase_lock_db,
         best_loss,
         winning_seed_index,
     })
@@ -726,7 +726,7 @@ mod tests {
 
     #[test]
     #[ignore = "3-seed full-convergence Pass-2/3 qualification test (75s debug); run via moon run train:qualify"]
-    fn test_hybrid_multiseed_besr_consistency_and_native_matryoshka_monotonicity() {
+    fn test_hybrid_multiseed_phase_lock_consistency_and_native_matryoshka_monotonicity() {
         let runner = TrainRunner::cpu();
         let n = 1_024_usize;
         let warmup = 64_usize;
@@ -791,10 +791,10 @@ mod tests {
             target_r: &tgt_r,
         };
 
-        let mut ultra_besrs = [0.0_f64; 3];
-        let mut pre3_ultra_besrs = [0.0_f64; 3];
-        let mut all_tier_besrs = [[0.0_f64; 4]; 3];
-        for (s_idx, dst) in ultra_besrs.iter_mut().enumerate() {
+        let mut ultra_phase_locks = [0.0_f64; 3];
+        let mut pre3_ultra_phase_locks = [0.0_f64; 3];
+        let mut all_tier_phase_locks = [[0.0_f64; 4]; 3];
+        for (s_idx, dst) in ultra_phase_locks.iter_mut().enumerate() {
             let mut model = base_p1.clone();
             let cfg = Pass2OptConfig {
                 num_prescreen_seeds: 32,
@@ -823,12 +823,12 @@ mod tests {
             let pre3_bd = loss_eval
                 .eval_and_adjoint(&pre3_buf.pred_l, &pre3_buf.pred_r, &w1, None, None)
                 .unwrap();
-            pre3_ultra_besrs[s_idx] = 10.0 * pre3_bd.phase_lock.max(1.0e-12).log10();
+            pre3_ultra_phase_locks[s_idx] = 10.0 * pre3_bd.phase_lock.max(1.0e-12).log10();
 
             run_pass3_varpro_readout(&runner, &mut model, &in_l, &in_r, &tgt_l, &tgt_r, warmup)
                 .unwrap();
 
-            let mut tier_besr = [0.0_f64; 4];
+            let mut tier_phase_lock = [0.0_f64; 4];
             for ti in 0..4 {
                 let view = materialize_tier_view(&model, ti);
                 let buf =
@@ -836,36 +836,36 @@ mod tests {
                 let bd = loss_eval
                     .eval_and_adjoint(&buf.pred_l, &buf.pred_r, &w1, None, None)
                     .unwrap();
-                tier_besr[ti] = 10.0 * bd.phase_lock.max(1.0e-12).log10();
+                tier_phase_lock[ti] = 10.0 * bd.phase_lock.max(1.0e-12).log10();
             }
-            all_tier_besrs[s_idx] = tier_besr;
-            *dst = tier_besr[3];
+            all_tier_phase_locks[s_idx] = tier_phase_lock;
+            *dst = tier_phase_lock[3];
         }
 
         for s_idx in 0..3 {
             assert!(
-                pre3_ultra_besrs[s_idx] < -20.0,
-                "seed {s_idx} pre-Pass-3 Ultra bESR too weak: {:.3} dB",
-                pre3_ultra_besrs[s_idx]
+                pre3_ultra_phase_locks[s_idx] < -20.0,
+                "seed {s_idx} pre-Pass-3 Ultra PhaseLock_dB too weak: {:.3} dB",
+                pre3_ultra_phase_locks[s_idx]
             );
             for ti in 1..4 {
                 assert!(
-                    all_tier_besrs[s_idx][ti] <= all_tier_besrs[s_idx][ti - 1] + 0.10,
-                    "seed {s_idx} pre-Pass-5 tier {} regressed vs {}: besr={:?}",
+                    all_tier_phase_locks[s_idx][ti] <= all_tier_phase_locks[s_idx][ti - 1] + 0.10,
+                    "seed {s_idx} pre-Pass-5 tier {} regressed vs {}: phase_lock={:?}",
                     ti,
                     ti - 1,
-                    all_tier_besrs[s_idx]
+                    all_tier_phase_locks[s_idx]
                 );
             }
             assert!(
-                all_tier_besrs[s_idx][3] < -25.0,
-                "seed {s_idx} Ultra bESR too weak: besr={:?}",
-                all_tier_besrs[s_idx]
+                all_tier_phase_locks[s_idx][3] < -25.0,
+                "seed {s_idx} Ultra PhaseLock_dB too weak: phase_lock={:?}",
+                all_tier_phase_locks[s_idx]
             );
         }
 
-        let mean = ultra_besrs.iter().sum::<f64>() / 3.0;
-        let var = ultra_besrs
+        let mean = ultra_phase_locks.iter().sum::<f64>() / 3.0;
+        let var = ultra_phase_locks
             .iter()
             .map(|&v| (v - mean) * (v - mean))
             .sum::<f64>()
@@ -875,7 +875,7 @@ mod tests {
         let max_std_db = if mean < -40.0 { 0.75 } else { 0.5 };
         assert!(
             std_db < max_std_db,
-            "multi-seed Ultra bESR std {std_db:.4} dB >= {max_std_db} dB ({ultra_besrs:?})"
+            "multi-seed Ultra PhaseLock_dB std {std_db:.4} dB >= {max_std_db} dB ({ultra_phase_locks:?})"
         );
     }
 }

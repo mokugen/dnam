@@ -1,13 +1,13 @@
 import { useFixtureInput } from "react-cosmos/client";
 import { DnamPluginRack } from "./DnamPluginRack.js";
-import { TriPhysicsTelemetry } from "./TriPhysicsTelemetry.js";
+import { SonaRealtimeTelemetry } from "./SonaRealtimeTelemetry.js";
 
 function TelemetryPlayground() {
   const [dspLoadPercent] = useFixtureInput("SIMD DSP Load (%)", 8.4);
   const [mahalanobisR2] = useFixtureInput("Mahalanobis R²", 1.15);
 
   return (
-    <TriPhysicsTelemetry
+    <SonaRealtimeTelemetry
       telemetry={{
         backend: "arm-sme",
         sampleRateHz: 48_000,
@@ -16,8 +16,8 @@ function TelemetryPlayground() {
         inputRmsDbR: -14.5,
         outputRmsDbL: -6.8,
         outputRmsDbR: -6.9,
-        maxRgLruRadius: 0.9924,
-        ufdnLyapunovMargin: 0.038,
+        maxPoleRadius: 0.9924,
+        loopStabilityMargin: 0.038,
         mahalanobisR2,
         activeTrustRegionAlpha: mahalanobisR2 > 4.0 ? 0.55 : 1.0,
         dspLoadPercent,
@@ -33,7 +33,7 @@ export default {
       model={{
         modelId: "SLO100_Lead",
         title: "Soldano SLO-100 Overdrive",
-        subtitle: "12-Layer PolyADAA + Radial-Polar RG-LRU + Modulated UFDN",
+        subtitle: "SONA v4.0 AlgADAA1 + Log-Polar ParaLRU + Op-T Transport",
         parameters: [
           {
             id: "gain",
@@ -77,5 +77,5 @@ export default {
       }}
     />
   ),
-  "Tri-Physics Telemetry Meter": <TelemetryPlayground />,
+  "SONA v4.0 Telemetry Meter": <TelemetryPlayground />,
 };

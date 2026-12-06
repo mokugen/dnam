@@ -453,7 +453,6 @@ mod tests {
         let in_r32: Vec<f32> = in_r.iter().map(|&v| v as f32).collect();
 
         let mut model = SonaModelF64::new(sr);
-        model.oversample_upper_tiers_2x = true;
         model.sense_in_l = [0.6, -0.3, 0.2, 0.1];
         model.sense_in_r = [-0.2, 0.65, 0.15, -0.25];
         model.sense_vca_w = [1.1, -0.7, 0.5, 0.3];
@@ -623,7 +622,6 @@ mod tests {
         for &sr in &[44_100.0_f64, 48_000.0, 96_000.0, 192_000.0] {
             let mut model = SonaModelF64::new(sr);
             model.sample_rate_hz = sr;
-            model.oversample_upper_tiers_2x = true;
             model.sense_in_l = [0.55, -0.25, 0.2, 0.15];
             model.sense_in_r = [-0.2, 0.6, 0.15, -0.22];
             model.sense_vca_w = [1.0, -0.6, 0.4, 0.25];

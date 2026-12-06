@@ -47,7 +47,7 @@ pub struct Pass2OptConfig {
     pub prescreen_seed_offset: usize,
     /// Maximum outer optimization epochs (`BestUntilDiminishingReturns`).
     pub max_epochs: usize,
-    /// Consecutive epochs with `|delta_bESR| < 0.01 dB` triggering clean convergence.
+    /// Consecutive epochs with `|delta_PhaseLock_dB| < 0.01 dB` triggering clean convergence.
     pub diminishing_patience: usize,
     /// Sample rate in Hz.
     pub sample_rate_hz: f64,
@@ -155,10 +155,10 @@ pub struct Pass2OptReport {
     pub qat_polish_steps_run: usize,
     /// Quantized baseline composite loss immediately prior to STE QAT polish.
     pub qat_baseline_loss: f64,
-    /// Whether convergence stopped on diminishing returns (`|delta_bESR| < 0.01 dB/epoch`).
+    /// Whether convergence stopped on diminishing returns (`|delta_PhaseLock_dB| < 0.01 dB/epoch`).
     pub converged_diminishing_returns: bool,
-    /// Best retained approximate composite `bESR` in dB.
-    pub best_besr_db: f64,
+    /// Best retained approximate composite `PhaseLock_dB` in dB.
+    pub best_phase_lock_db: f64,
     /// Best retained composite scalar loss.
     pub best_loss: f64,
     /// Prescreened winning generic seed index (`0..num_prescreen_seeds`).
@@ -169,7 +169,7 @@ pub struct Pass2OptReport {
 
 /// Runs Pass-2 Sobol prescreening + 4-phase hybrid (`AdamW`/`VarPro` -> `L-SSBroyden` ->
 /// `u`-space STE `fp16` QAT) optimization under `BestUntilDiminishingReturns`
-/// (`|delta_bESR| < 0.01 dB/epoch`).
+/// (`|delta_PhaseLock_dB| < 0.01 dB/epoch`).
 /// Non-`StarCenter` reference stem slice passed to Phase 2B contrastive FiLM training.
 #[derive(Debug, Clone, Copy)]
 pub struct ContrastiveStemPair<'a> {
@@ -249,7 +249,7 @@ pub fn run_pass2_optimize_with_contrastive(
         qat_polish_steps_run: out.qat_polish_steps_run,
         qat_baseline_loss: out.qat_baseline_loss,
         converged_diminishing_returns: out.converged_diminishing_returns,
-        best_besr_db: out.best_besr_db,
+        best_phase_lock_db: out.best_phase_lock_db,
         best_loss: out.best_loss,
         winning_seed_index: out.winning_seed_index,
         elapsed_ms,
@@ -483,9 +483,9 @@ mod tests {
         assert!(rep.best_loss.is_finite());
         assert!(rep.best_loss <= rep.qat_baseline_loss);
         assert!(
-            rep.best_besr_db < -15.0,
-            "multi-tier Matryoshka should fit cleanly: besr_db={}",
-            rep.best_besr_db
+            rep.best_phase_lock_db < -15.0,
+            "multi-tier Matryoshka should fit cleanly: phase_lock_db={}",
+            rep.best_phase_lock_db
         );
         let desktop_cfg = Pass2OptConfig::desktop_full(48_000.0, 64);
         assert_eq!(desktop_cfg.active_quads, 10);

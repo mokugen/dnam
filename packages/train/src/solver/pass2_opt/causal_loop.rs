@@ -517,7 +517,6 @@ mod tests {
         let gr: Vec<f64> = (0..n).map(|t| ((t as f64) * 0.19).sin()).collect();
 
         let mut model = base_coupled_model(sr);
-        model.oversample_upper_tiers_2x = true;
         model.active_fir_taps = 4;
         model.fir_l[0] = 0.25;
         model.fir_l[1] = -0.08;

@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 autobins = false
-description = "SONA v3.0 f64 SIMD TrainerMathBackend, Wide192Accum, 2-D VRAM planner, and deterministic CPU/wgpu training compute runners"
+description = "SONA v4.0 f64 SIMD TrainerMathBackend, Wide192Accum, 2-D VRAM planner, and deterministic CPU/wgpu training compute runners"
 
 [lib]
 name = "dnam_train"

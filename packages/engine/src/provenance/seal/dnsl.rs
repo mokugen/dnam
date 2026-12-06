@@ -1,4 +1,4 @@
-//! Canonical `v3.0` `.dnam-seal` (`b"DNSL"` + `DNPL` + `DAI1` + `DSA1` + `DME1`) HPKE &
+//! Canonical `v4.0` `.dnam-seal` (`b"DNSL"` + `DNPL` + `DAI1` + `DSA1` + `DME1`) HPKE &
 //! `ChaCha20-Poly1305` AEAD sealing and unsealing (`#![forbid(unsafe_code)]`,
 //! `ref[sec.drm.hpke-record-encryption]`, `ref[sec.drm.dnsl-public-framing]`,
 //! `ref[sec.drm.protected-inner-framing]`, `ref[sec.drm.dme1-mutable-suffix]`).
@@ -43,7 +43,7 @@ const _: () = assert!(size_of::<Dsa1ManifestHeaderWire>() == 40);
 const _: () = assert!(align_of::<Dsa1ManifestHeaderWire>() == 1);
 const _: () = assert!(offset_of!(Dsa1ManifestHeaderWire, outer_signer_public_key) == 8);
 
-/// Decrypted and cryptographically verified payload extracted from a `v3.0` `.dnam-seal` (`b"DNSL"`).
+/// Decrypted and cryptographically verified payload extracted from a `v4.0` `.dnam-seal` (`b"DNSL"`).
 #[derive(Debug)]
 pub struct UnsealedDnslInner {
     pub maximum_tier: u8,

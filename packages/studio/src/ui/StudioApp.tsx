@@ -4,12 +4,12 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@dnam-project/ui/base/
 import { AccelerationBadge } from "@dnam-project/ui/controls/StatusBadges";
 import { DnamAudioHostProvider } from "@dnam-project/ui/host/context";
 import { DnamPluginRack } from "@dnam-project/ui/rack/DnamPluginRack";
+import { AlgAdaaVisualizer } from "@dnam-project/ui/visualizers/AlgAdaaVisualizer";
 import { ClampAuditVisualizer } from "@dnam-project/ui/visualizers/ClampAuditVisualizer";
 import { ControlBusVisualizer } from "@dnam-project/ui/visualizers/ControlBusVisualizer";
 import { KroneckerResumeVisualizer } from "@dnam-project/ui/visualizers/KroneckerResumeVisualizer";
-import { ModulatedUfdnVisualizer } from "@dnam-project/ui/visualizers/ModulatedUfdnVisualizer";
-import { PolyAdaaVisualizer } from "@dnam-project/ui/visualizers/PolyAdaaVisualizer";
-import { RgLruPoleVisualizer } from "@dnam-project/ui/visualizers/RgLruPoleVisualizer";
+import { OpTTransportVisualizer } from "@dnam-project/ui/visualizers/OpTTransportVisualizer";
+import { ParaLruPoleVisualizer } from "@dnam-project/ui/visualizers/ParaLruPoleVisualizer";
 import { ZohRescalerVisualizer } from "@dnam-project/ui/visualizers/ZohRescalerVisualizer";
 import { CapturePlanPanel } from "@dnam-project/ui/workflows/CapturePlanPanel";
 import { TrainingTimelinePanel } from "@dnam-project/ui/workflows/TrainingTimelinePanel";
@@ -130,7 +130,7 @@ export function StudioApp({
             <TabsTrigger value="rack">Rack Audition</TabsTrigger>
             <TabsTrigger value="capture">Capture Schedule</TabsTrigger>
             <TabsTrigger value="trainer">Capture Fit (.dnam-proj)</TabsTrigger>
-            <TabsTrigger value="visualizers">Tri-Physics Visualizers</TabsTrigger>
+            <TabsTrigger value="visualizers">SONA v4.0 Visualizers</TabsTrigger>
           </TabsList>
 
           <TabsContent value="rack">
@@ -154,17 +154,17 @@ export function StudioApp({
 
           <TabsContent value="visualizers">
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-              <PolyAdaaVisualizer
+              <AlgAdaaVisualizer
                 drive={visualizerState?.drive}
                 freqHz={visualizerState?.freqHz}
                 onDriveChange={visualizerCallbacks?.onDriveChange}
                 onFreqChange={visualizerCallbacks?.onFreqChange}
               />
-              <RgLruPoleVisualizer
+              <ParaLruPoleVisualizer
                 blend={visualizerState?.blend}
                 onBlendChange={visualizerCallbacks?.onBlendChange}
               />
-              <ModulatedUfdnVisualizer
+              <OpTTransportVisualizer
                 sampleIndex={visualizerState?.sampleIndex}
                 onSampleIndexChange={visualizerCallbacks?.onSampleIndexChange}
               />

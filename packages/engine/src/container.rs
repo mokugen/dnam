@@ -1,6 +1,6 @@
 //! `.dnam` Hybrid Binary Container Parser, Builder, Stripper & Layer 0 Extractor (`container`).
 //!
-//! Implements the canonical `v3.0` (`"sona"`) `64 B`-aligned `zerocopy` wire framing, zero-copy `mmap`
+//! Implements the canonical `v4.0` (`"sona"`) `64 B`-aligned `zerocopy` wire framing, zero-copy `mmap`
 //! loader (`< 50 ns` Layer 0 `.dnam-bin` extraction), `DMU1`/`DMUE` in-place mutable suffix editor,
 //! and Castagnoli `CRC32C` verification from
 //! [`docs/specs/containers/dnam_binary_format.md`](../../../docs/specs/containers/dnam_binary_format.md).

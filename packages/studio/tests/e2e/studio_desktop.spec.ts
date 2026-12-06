@@ -30,12 +30,12 @@ test.describe("DNAM Desktop Studio End-to-End (Playwright E2E)", () => {
 
     await page.getByTestId("studio-reveal-export-btn").click();
     await expect(
-      page.getByText("opener: Revealed dist/reference_tri_physics_mk1.dnam in Finder/Explorer"),
+      page.getByText("opener: Revealed dist/reference_sona_v4_mk1.dnam in Finder/Explorer"),
     ).toBeVisible();
 
     await page.getByTestId("studio-open-report-btn").click();
     await expect(
-      page.getByText("opener: Opened models/reference_tri_physics_mk1/reports/telemetry.html"),
+      page.getByText("opener: Opened models/reference_sona_v4_mk1/reports/telemetry.html"),
     ).toBeVisible();
 
     // 2. Rack Audition tab: adjust rotary slider and discrete switch
@@ -61,13 +61,13 @@ test.describe("DNAM Desktop Studio End-to-End (Playwright E2E)", () => {
     await page.getByRole("tab", { name: "Capture Fit (.dnam-proj)" }).click();
     await page.getByRole("button", { name: "Run Capture Fit" }).click();
     await expect(
-      page.getByText("notification: Sweep 2 Kronecker .dnam-proj Vault & 3-Phase Audit completed"),
+      page.getByText("notification: Sweep 2 STAT .dnam-proj Vault & 3-Phase Audit completed"),
     ).toBeVisible();
 
-    // 5. Interactive Tri-Physics Visualizers workflow
-    await page.getByRole("tab", { name: "Tri-Physics Visualizers" }).click();
-    await expect(page.getByRole("slider", { name: "PolyADAA Drive" })).toBeVisible();
-    await expect(page.getByRole("slider", { name: "RG-LRU Blend" })).toBeVisible();
+    // 5. Interactive SONA v4.0 Visualizers workflow
+    await page.getByRole("tab", { name: "SONA v4.0 Visualizers" }).click();
+    await expect(page.getByRole("slider", { name: "AlgADAA1 Drive" })).toBeVisible();
+    await expect(page.getByRole("slider", { name: "ParaLRU Blend" })).toBeVisible();
     await expect(page.getByTestId("visualizer-clamp-audit")).toBeVisible();
     await page.getByRole("button", { name: "48.0 kHz" }).click();
 
@@ -110,7 +110,7 @@ test.describe("DNAM Desktop Studio End-to-End (Playwright E2E)", () => {
               return "/Users/studio/SLO100_Ultra.dnam";
             }
             if (cmd === "prepare_studio_export") {
-              return "/tmp/dnam-studio/reference_tri_physics_mk1.dnam";
+              return "/tmp/dnam-studio/reference_sona_v4_mk1.dnam";
             }
             if (cmd === "prepare_studio_report") {
               return "/tmp/dnam-studio/telemetry_audit_report.html";
@@ -131,7 +131,7 @@ test.describe("DNAM Desktop Studio End-to-End (Playwright E2E)", () => {
 
     await page.getByTestId("studio-reveal-export-btn").click();
     await expect(
-      page.getByText("opener: Revealed /tmp/dnam-studio/reference_tri_physics_mk1.dnam in Finder"),
+      page.getByText("opener: Revealed /tmp/dnam-studio/reference_sona_v4_mk1.dnam in Finder"),
     ).toBeVisible();
 
     await page.getByTestId("studio-open-report-btn").click();

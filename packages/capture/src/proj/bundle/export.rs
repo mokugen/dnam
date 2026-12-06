@@ -103,7 +103,7 @@ fn build_merged_stem_user_metadata(
     merged
 }
 
-/// Exports a validated runtime `v3.0` `.dnam` container from the project's `WGHT` chunk in `< 0.2 ms`
+/// Exports a validated runtime `v4.0` `.dnam` container from the project's `WGHT` chunk in `< 0.2 ms`
 /// (`r[container.proj.wght-and-export]`).
 pub fn export_runtime_dnam(
     proj_bytes: &[u8],
@@ -137,7 +137,7 @@ pub fn export_runtime_dnam_bin(
     Ok(dbin.to_owned())
 }
 
-/// Exports a validated runtime `v3.0` `.dnam` container from `WGHT` using `crypto`, enforcing
+/// Exports a validated runtime `v4.0` `.dnam` container from `WGHT` using `crypto`, enforcing
 /// `[STAB-ZERO-DC]`, `DistributionPolicy`, and `DAU1` buyer tier-slimming rules (`r[container.proj.wght-and-export]`).
 pub fn export_runtime_dnam_with_crypto<C: CryptoProvider>(
     proj_bytes: &[u8],

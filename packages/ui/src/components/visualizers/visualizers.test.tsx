@@ -2,41 +2,41 @@ import { describe, expect, it, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 import { expectZeroAxeViolations, setRangeInputValue } from "../../../tests/setup.js";
+import { AlgAdaaVisualizer } from "./AlgAdaaVisualizer.js";
 import { ClampAuditVisualizer } from "./ClampAuditVisualizer.js";
 import { ControlBusVisualizer } from "./ControlBusVisualizer.js";
 import { KroneckerResumeVisualizer } from "./KroneckerResumeVisualizer.js";
-import { ModulatedUfdnVisualizer } from "./ModulatedUfdnVisualizer.js";
 import {
+  computeAlgAdaaMetrics,
   computeLobattoDegree,
-  computePolyAdaaMetrics,
-  computeRgLruInterpolation,
+  computeOpTCrossfadeWeights,
+  computeParaLruInterpolation,
   computeSurrogateDelayBasin,
   computeTrustRegionDamping,
-  computeUfdnCrossfadeWeights,
   computeZohPoleRescaling,
 } from "./models.js";
-import { PolyAdaaVisualizer } from "./PolyAdaaVisualizer.js";
-import { RgLruPoleVisualizer } from "./RgLruPoleVisualizer.js";
+import { OpTTransportVisualizer } from "./OpTTransportVisualizer.js";
+import { ParaLruPoleVisualizer } from "./ParaLruPoleVisualizer.js";
 import { ZohRescalerVisualizer } from "./ZohRescalerVisualizer.js";
 
-describe("Tri-Physics visualizer mathematical models", () => {
-  it("computes PolyADAA, RG-LRU, M-UFDN, Lobatto, Kronecker, Trust-Region, and ZOH metrics", () => {
-    const adaa = computePolyAdaaMetrics(4.0, 2000);
+describe("SONA v4.0 visualizer mathematical models", () => {
+  it("computes AlgADAA1, ParaLRU, Op-T, Lobatto, STAT, Trust-Region, and ZOH metrics", () => {
+    const adaa = computeAlgAdaaMetrics(4.0, 2000);
     expect(adaa.samplePairWeights).toEqual([0.875, 0.125]);
-    expect(adaa.bsplineSuppressionDb).toBeGreaterThan(30);
+    expect(adaa.adaaSuppressionDb).toBeGreaterThan(30);
 
-    const rglru = computeRgLruInterpolation(0.995, 1.2, 0.5);
-    expect(rglru.radialPolarRadius).toBeCloseTo(0.995, 5);
-    expect(rglru.cartesianRadius).toBeLessThan(rglru.radialPolarRadius);
-    expect(rglru.cartesianGainDropDb).toBeLessThan(0);
+    const paralru = computeParaLruInterpolation(0.995, 1.2, 0.5);
+    expect(paralru.radialPolarRadius).toBeCloseTo(0.995, 5);
+    expect(paralru.cartesianRadius).toBeLessThan(paralru.radialPolarRadius);
+    expect(paralru.cartesianGainDropDb).toBeLessThan(0);
 
-    const rglruZero = computeRgLruInterpolation(0.0, 0.0, 0.5);
-    expect(rglruZero.cartesianGainDropDb).toBe(0);
+    const paralruZero = computeParaLruInterpolation(0.0, 0.0, 0.5);
+    expect(paralruZero.cartesianGainDropDb).toBe(0);
 
-    const ufdnStart = computeUfdnCrossfadeWeights(0);
-    const ufdnEnd = computeUfdnCrossfadeWeights(128);
-    expect(ufdnStart.fadeOutWeight).toBeCloseTo(1.0, 6);
-    expect(ufdnEnd.fadeInWeight).toBeCloseTo(1.0, 6);
+    const optStart = computeOpTCrossfadeWeights(0);
+    const optEnd = computeOpTCrossfadeWeights(128);
+    expect(optStart.fadeOutWeight).toBeCloseTo(1.0, 6);
+    expect(optEnd.fadeInWeight).toBeCloseTo(1.0, 6);
 
     expect(computeLobattoDegree(1).degreeKp).toBe(0);
     expect(computeLobattoDegree(3).degreeKp).toBe(2);
@@ -56,29 +56,29 @@ describe("Tri-Physics visualizer mathematical models", () => {
   });
 });
 
-describe("Tri-Physics interactive visualizer components", () => {
-  it("renders PolyAdaaVisualizer andRgLruPoleVisualizer and handles slider input", async () => {
+describe("SONA v4.0 interactive visualizer components", () => {
+  it("renders AlgAdaaVisualizer and ParaLruPoleVisualizer and handles slider input", async () => {
     const onDrive = vi.fn();
     const onFreq = vi.fn();
     const onBlend = vi.fn();
 
     const screen = await render(
       <div>
-        <PolyAdaaVisualizer onDriveChange={onDrive} onFreqChange={onFreq} />
-        <RgLruPoleVisualizer onBlendChange={onBlend} />
+        <AlgAdaaVisualizer onDriveChange={onDrive} onFreqChange={onFreq} />
+        <ParaLruPoleVisualizer onBlendChange={onBlend} />
       </div>,
     );
 
     setRangeInputValue(
-      screen.container.querySelector('input[aria-label="PolyADAA Drive"]') as HTMLInputElement,
+      screen.container.querySelector('input[aria-label="AlgADAA1 Drive"]') as HTMLInputElement,
       6.5,
     );
     setRangeInputValue(
-      screen.container.querySelector('input[aria-label="PolyADAA Frequency"]') as HTMLInputElement,
+      screen.container.querySelector('input[aria-label="AlgADAA1 Frequency"]') as HTMLInputElement,
       3200,
     );
     setRangeInputValue(
-      screen.container.querySelector('input[aria-label="RG-LRU Blend"]') as HTMLInputElement,
+      screen.container.querySelector('input[aria-label="ParaLRU Blend"]') as HTMLInputElement,
       0.75,
     );
 
@@ -88,14 +88,14 @@ describe("Tri-Physics interactive visualizer components", () => {
     await expectZeroAxeViolations(screen.container);
   });
 
-  it("renders ModulatedUfdnVisualizer, ControlBusVisualizer, and KroneckerResumeVisualizer", async () => {
+  it("renders OpTTransportVisualizer, ControlBusVisualizer, and KroneckerResumeVisualizer", async () => {
     const onSample = vi.fn();
     const onNodes = vi.fn();
     const onLag = vi.fn();
 
     const screen = await render(
       <div>
-        <ModulatedUfdnVisualizer onSampleIndexChange={onSample} />
+        <OpTTransportVisualizer onSampleIndexChange={onSample} />
         <ControlBusVisualizer onNodesChange={onNodes} />
         <KroneckerResumeVisualizer onLagErrorChange={onLag} />
       </div>,
@@ -103,7 +103,7 @@ describe("Tri-Physics interactive visualizer components", () => {
 
     setRangeInputValue(
       screen.container.querySelector(
-        'input[aria-label="UFDN Crossfade Sample"]',
+        'input[aria-label="Op-T Crossfade Sample"]',
       ) as HTMLInputElement,
       32,
     );

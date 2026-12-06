@@ -11,7 +11,7 @@ Consult the [root `AGENTS.md`](../../AGENTS.md) for the workspace discovery map:
 - **`src/lib.rs`:** Enforces `#![deny(unsafe_code)]`, `#![warn(missing_docs)]`, and `#![warn(unreachable_pub)]`.
 - **Approved `unsafe` Scope (`ref[sdk.rust.safe-rust-and-boundaries]`):** `#[allow(unsafe_code)]` is restricted exclusively to hardware SIMD intrinsics inside `src/math/{aarch64,x86}/**` (with module-level `#[allow(unsafe_code)]` in `src/math.rs`). All other modules (`linalg`, `losses`, `control`, `solver`, `wide_gram`, `planner`, `runner`, `cpu`, `gpu`, `error`, `math/trainer`, `math/wasm`, and `tests/`) enforce `#[forbid(unsafe_code)]`.
 - **Forbidden Dependencies (`ref[sdk.rust.safe-rust-and-boundaries]`):** Never depend on `dnam-engine`, `dnam-capture`, `dnam-fixtures` (even in `[dev-dependencies]`), `sona-shaders` crate directly (excluded build tool pulling `cargo-gpu`/`naga`), `serde`, `ndarray`, `nalgebra`, `rustfft`, `realfft`, `clap`, or `cpal`.
-- **Universal Black-Box Discipline (`ref[repo.code.universal-black-box]`):** Never embed fixture names, brand/circuit templates, control-name heuristics, or threshold-based early exits (`BestUntilDiminishingReturns` `|ΔbESR| < 0.01 dB/epoch` only).
+- **Universal Black-Box Discipline (`ref[repo.code.universal-black-box]`):** Never embed fixture names, brand/circuit templates, control-name heuristics, or threshold-based early exits (`BestUntilDiminishingReturns` `|ΔPhaseLock| < 0.01 dB/epoch` only).
 
 ---
 

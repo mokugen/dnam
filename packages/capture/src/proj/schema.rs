@@ -202,7 +202,7 @@ pub struct AuditReport {
     pub prescriptions: Vec<String>,
 }
 
-/// Analytical `VarPro` solver timing, per-tier ESR telemetry, and optional non-blocking
+/// Analytical `VarPro` solver timing, per-tier `PhaseLock_dB` telemetry, and optional non-blocking
 /// creator fidelity advisory stored in [`DnamProjManifest`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -211,24 +211,24 @@ pub struct SolverTelemetrySummary {
     pub active_stem_count: u32,
     /// Wall-clock solve duration in milliseconds.
     pub total_solve_ms: f32,
-    /// Per-tier (`[Lite, Full, Pro, Ultra]`) validation ESR in dB.
-    pub tier_esr_db: [f32; 4],
+    /// Per-tier (`[Lite, Full, Pro, Ultra]`) validation `PhaseLock_dB` in dB.
+    pub tier_phase_lock_db: [f32; 4],
     /// Optional non-blocking plain-English creator fidelity advisory (`r[qual.advisory.non-blocking]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fidelity_advisory: Option<dnam_engine::schema::FidelityAdvisoryReport>,
 }
 
-/// Canonical Region 2 UTF-8 JCS Project Manifest for `.dnam-proj` (`DNPJ`, `version == "3.0.0"`).
+/// Canonical Region 2 UTF-8 JCS Project Manifest for `.dnam-proj` (`DNPJ`, `version == "4.0.0"`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct DnamProjManifest {
-    /// Semantic version of the `.dnam-proj` manifest schema (`"3.0.0"` only).
+    /// Semantic version of the `.dnam-proj` manifest schema (`"4.0.0"` only).
     #[serde(default = "default_proj_version")]
     pub version: String,
     /// Container discriminator (`"dnam-proj"` only).
     #[serde(default = "default_proj_container_kind")]
     pub container_kind: String,
-    /// Embedded runtime [`DnamJsonHeader`] (`base.container_kind == "dnam"`, `base.version == "3.0.0"`, `base.architecture == "sona"`).
+    /// Embedded runtime [`DnamJsonHeader`] (`base.container_kind == "dnam"`, `base.version == "4.0.0"`, `base.architecture == "sona"`).
     pub base: DnamJsonHeader,
     /// Project identity and authoring notes.
     #[serde(default)]
@@ -245,7 +245,7 @@ pub struct DnamProjManifest {
     /// Optional 3-Phase control-space safety audit report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_report: Option<AuditReport>,
-    /// Optional solver timing and per-tier ESR telemetry.
+    /// Optional solver timing and per-tier `PhaseLock_dB` telemetry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub solver_telemetry: Option<SolverTelemetrySummary>,
 }
@@ -416,7 +416,7 @@ impl DnamProjManifest {
         if let Some(ref tel) = self.solver_telemetry {
             if !tel.total_solve_ms.is_finite()
                 || tel.total_solve_ms < 0.0
-                || tel.tier_esr_db.iter().any(|v| !v.is_finite())
+                || tel.tier_phase_lock_db.iter().any(|v| !v.is_finite())
             {
                 return Err(DnamError::SchemaValidationError(
                     "solver_telemetry contains non-finite or negative value".to_string(),

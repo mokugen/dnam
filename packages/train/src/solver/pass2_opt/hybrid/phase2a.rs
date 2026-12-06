@@ -19,14 +19,14 @@ use super::super::varpro_sync::{
     VarProSyncCtx, materialize_tier_view, optimize_varpro_orthogonal_core_readouts,
 };
 use super::windows::{
-    HybridCtx, MAX_ULTRA_BESR_REGRESSION_DB, build_representative_window, build_windows,
+    HybridCtx, MAX_ULTRA_PHASE_LOCK_REGRESSION_DB, build_representative_window, build_windows,
     eval_full_capsule_metrics, explore_candidate_short, is_pass2_metrics_acceptable,
     is_pure_linear_pass1_model, refresh_active_tiers_varpro,
     sync_tier_overrides_readouts_from_model,
 };
 
 const PURE_LINEAR_MAX_DYN_ENV_DB: f64 = 0.25;
-const PURE_LINEAR_MAX_BESR_DB: f64 = -22.0;
+const PURE_LINEAR_MAX_PHASE_LOCK_DB: f64 = -22.0;
 
 fn eval_model_cert_dyn_env_db(
     ctx: &HybridCtx<'_>,
@@ -69,7 +69,6 @@ pub(super) fn run_phase2a(
     let pure_linear_pass1 = allow_linear_only && is_pure_linear_pass1_model(base_model);
     let pre_lin_check = if pure_linear_pass1 {
         let mut lin_base = Box::new(base_model.clone());
-        lin_base.oversample_upper_tiers_2x = false;
         let mut base_m = eval_full_capsule_metrics(ctx, &lin_base, use_joint, weights_final)?;
         let mut lin_dyn_db = eval_model_cert_dyn_env_db(ctx, &lin_base)?;
         if !base_m.2.is_finite() || base_m.2 > -55.0 || lin_dyn_db > PURE_LINEAR_MAX_DYN_ENV_DB {
@@ -102,7 +101,7 @@ pub(super) fn run_phase2a(
     };
     let lin_perceptual_ok = pre_lin_check.as_ref().is_some_and(|(_, bm, dyn_db)| {
         bm.2.is_finite()
-            && bm.2 < PURE_LINEAR_MAX_BESR_DB
+            && bm.2 < PURE_LINEAR_MAX_PHASE_LOCK_DB
             && dyn_db.is_finite()
             && *dyn_db <= PURE_LINEAR_MAX_DYN_ENV_DB
     });
@@ -331,12 +330,14 @@ pub(super) fn run_phase2a(
         let p1_dyn = eval_model_cert_dyn_env_db(ctx, &pass1_seeded)?;
         let cand_dyn = eval_model_cert_dyn_env_db(ctx, &best_cand)?;
         let acceptable = is_pass2_metrics_acceptable(p1_m, cand_m, use_joint, false);
-        let besr_safe = cand_m.2.is_finite()
+        let phase_lock_safe = cand_m.2.is_finite()
             && (!p1_m.2.is_finite()
-                || cand_m.2 <= p1_m.2 + MAX_ULTRA_BESR_REGRESSION_DB
-                || cand_m.2 <= PURE_LINEAR_MAX_BESR_DB);
-        let cand_improves_dyn =
-            besr_safe && cand_dyn.is_finite() && p1_dyn.is_finite() && cand_dyn < p1_dyn - 0.05;
+                || cand_m.2 <= p1_m.2 + MAX_ULTRA_PHASE_LOCK_REGRESSION_DB
+                || cand_m.2 <= PURE_LINEAR_MAX_PHASE_LOCK_DB);
+        let cand_improves_dyn = phase_lock_safe
+            && cand_dyn.is_finite()
+            && p1_dyn.is_finite()
+            && cand_dyn < p1_dyn - 0.05;
         let dyn_regressed_sharply = cand_dyn.is_finite()
             && p1_dyn.is_finite()
             && cand_dyn > p1_dyn + 0.35
@@ -394,7 +395,6 @@ mod tests {
             base_sig[t] = 0.45 * x_l[t] + f5 + 2.0 * bg * 0.28 * mr[t];
         }
         let mut model = SonaModelF64::new(sr);
-        model.oversample_upper_tiers_2x = false;
         model.active_fir_taps = 32;
         model.fir_l[0] = 0.45;
         model.fir_r[0] = 0.45;
@@ -497,10 +497,10 @@ mod tests {
         let mut opt_model = model.clone();
         let outcome = run_pass2_optimize(&runner, &mut opt_model, &pairs, cfg, None).unwrap();
         assert!(
-            outcome.best_besr_db <= base_m.2 + 0.1 || outcome.best_besr_db <= -60.0,
-            "bESR regressed excessively: before={:.2} after={:.2}",
+            outcome.best_phase_lock_db <= base_m.2 + 0.1 || outcome.best_phase_lock_db <= -60.0,
+            "PhaseLock_dB regressed excessively: before={:.2} after={:.2}",
             base_m.2,
-            outcome.best_besr_db
+            outcome.best_phase_lock_db
         );
         assert!(
             opt_model
@@ -592,7 +592,10 @@ mod tests {
         assert_eq!(seed_idx, usize::MAX, "picked w_ro0={}", picked.w_ro[0][6]);
         let m = eval_full_capsule_metrics(&ctx, &picked, true, UattLossWeights::homotopy_at(1.0))
             .unwrap();
-        assert!(m.2 < -36.0, "expected ultra bESR < -36 dB, got {m:?}");
+        assert!(
+            m.2 < -36.0,
+            "expected ultra PhaseLock_dB < -36 dB, got {m:?}"
+        );
     }
 
     #[test]
@@ -686,14 +689,9 @@ mod tests {
         )
         .unwrap();
         assert!(
-            opt_model.oversample_upper_tiers_2x,
-            "weak cubic must preserve os2x=true (besr={:.2})",
-            outcome.best_besr_db
-        );
-        assert!(
-            outcome.best_besr_db < -48.5,
-            "expected Ultra bESR < -48.5 dB on weak cubic, got {:.2}",
-            outcome.best_besr_db
+            outcome.best_phase_lock_db < -48.5,
+            "expected Ultra PhaseLock_dB < -48.5 dB on weak cubic, got {:.2}",
+            outcome.best_phase_lock_db
         );
     }
 
@@ -717,7 +715,6 @@ mod tests {
             tgt_lin_l[t] = 0.72 * in_l[t] + if t >= 2 { 0.18 * in_l[t - 2] } else { 0.0 };
         }
         let mut lin_model = SonaModelF64::new(sr);
-        lin_model.oversample_upper_tiers_2x = false;
         lin_model.active_fir_taps = 4;
         lin_model.fir_l[0] = 0.20;
         lin_model.fir_r[0] = 0.20;

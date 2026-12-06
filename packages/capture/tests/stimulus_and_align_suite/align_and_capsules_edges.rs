@@ -285,7 +285,7 @@ fn test_proj_manifest_schema_validation_and_jcs_edges() {
     m.solver_telemetry = Some(SolverTelemetrySummary {
         active_stem_count: 1,
         total_solve_ms: -0.5,
-        tier_esr_db: [-40.0; 4],
+        tier_phase_lock_db: [-40.0; 4],
         fidelity_advisory: None,
     });
     assert!(m.validate().is_err());

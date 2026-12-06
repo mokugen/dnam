@@ -288,8 +288,7 @@ mod tests {
 
     #[test]
     fn test_patch_col1_and_per_tier_rhs_and_ro_sweep() {
-        let mut model = SonaModelF64::new(48_000.0);
-        model.oversample_upper_tiers_2x = false;
+        let model = SonaModelF64::new(48_000.0);
         let n = 96_usize;
         let w = 16_usize;
         let m = n - w;

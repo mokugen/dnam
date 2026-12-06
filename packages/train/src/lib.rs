@@ -1,6 +1,6 @@
 #![deny(unsafe_code)]
 //! `dnam-train` — High-precision double (`f64`), integer-exact Ozaki, 2-D memory planner,
-//! and WebGPU/CPU compute primitives for SONA v3.0 system identification.
+//! and WebGPU/CPU compute primitives for SONA v4.0 system identification.
 
 #![warn(missing_docs)]
 #![warn(unreachable_pub)]

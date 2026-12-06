@@ -24,8 +24,7 @@ use super::super::pass2_opt::crossbar::{
 };
 use super::features::{build_pre_conv_bus, eval_pass3_frontend_1x};
 use super::{
-    Pass3InnerOutcome, Pass3VarProReport, StereoVarProPairs,
-    run_pass3_varpro_readout_with_os2x_fallback,
+    Pass3InnerOutcome, Pass3VarProReport, StereoVarProPairs, run_pass3_varpro_readout_inner,
 };
 
 #[inline]
@@ -313,7 +312,7 @@ pub(super) fn maybe_refine_with_pre_conv_projection(
 
     cand.tier_overrides = [None, None, None, None];
     cand.prefix_override_needed = [false; 4];
-    let (cand_report, cand_outcome) = run_pass3_varpro_readout_with_os2x_fallback(
+    let (cand_report, cand_outcome) = run_pass3_varpro_readout_inner(
         runner,
         &mut cand,
         &super::super::model::StereoTrainingPairs {
@@ -444,7 +443,6 @@ mod tests {
 
         let make_base_model = || {
             let mut m = SonaModelF64::new(sr);
-            m.oversample_upper_tiers_2x = false;
             m.active_fir_taps = 64;
             m.active_kautz_pairs = 24;
             for k in 0..24 {
@@ -463,7 +461,7 @@ mod tests {
         };
 
         let mut baseline = make_base_model();
-        let base_rep = run_pass3_varpro_readout_with_os2x_fallback(
+        let base_rep = run_pass3_varpro_readout_inner(
             &runner,
             &mut baseline,
             &crate::solver::model::StereoTrainingPairs {
@@ -549,7 +547,6 @@ mod tests {
         let tgt_r = tgt_l.clone();
 
         let mut model = SonaModelF64::new(sr);
-        model.oversample_upper_tiers_2x = true;
         model.active_fir_taps = 128;
         model.active_kautz_pairs = 0;
         model.core_quads[0].svf_g = [0.125; 4];
@@ -649,16 +646,16 @@ mod tests {
                 && u1.tone_ltas_db < 0.10
                 && u1.dyn_env_db < 0.35
                 && u3.phase_lock_db < -40.0
-                && p5_res.tier_reports[0].besr_db < -40.0
-                && p5_res.tier_reports[3].besr_db < -40.0,
-            "Pass1->2->3->5 failed! win_seed={} p2_ds={:?} p2_fir0={:?} p3_ds={:?} p3_fir0={:?} p3_pfx={:?} p2_besr={:.2} has_pre={has_pre} has_dir={has_dir} lite=({:.3},{:.3},{:.2}) full=({:.3},{:.3},{:.2}) ultra=({:.3},{:.3},{:.2}) p5_besr=[{:.2},{:.2},{:.2},{:.2}]",
+                && p5_res.tier_reports[0].phase_lock_db < -40.0
+                && p5_res.tier_reports[3].phase_lock_db < -40.0,
+            "Pass1->2->3->5 failed! win_seed={} p2_ds={:?} p2_fir0={:?} p3_ds={:?} p3_fir0={:?} p3_pfx={:?} p2_pl={:.2} has_pre={has_pre} has_dir={has_dir} lite=({:.3},{:.3},{:.2}) full=({:.3},{:.3},{:.2}) ultra=({:.3},{:.3},{:.2}) p5_pl=[{:.2},{:.2},{:.2},{:.2}]",
             p2_rep.winning_seed_index,
             p2_model_snap.direct_s2_u_gain,
             &p2_model_snap.fir_l[..4],
             p2_model.direct_s2_u_gain,
             &p2_model.fir_l[..4],
             p2_model.prefix_override_needed,
-            p2_rep.best_besr_db,
+            p2_rep.best_phase_lock_db,
             u0.tone_ltas_db,
             u0.dyn_env_db,
             u0.phase_lock_db,
@@ -668,10 +665,10 @@ mod tests {
             u3.tone_ltas_db,
             u3.dyn_env_db,
             u3.phase_lock_db,
-            p5_res.tier_reports[0].besr_db,
-            p5_res.tier_reports[1].besr_db,
-            p5_res.tier_reports[2].besr_db,
-            p5_res.tier_reports[3].besr_db,
+            p5_res.tier_reports[0].phase_lock_db,
+            p5_res.tier_reports[1].phase_lock_db,
+            p5_res.tier_reports[2].phase_lock_db,
+            p5_res.tier_reports[3].phase_lock_db,
         );
     }
 }

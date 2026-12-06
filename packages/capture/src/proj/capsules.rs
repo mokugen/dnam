@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Binary Builders & Verifiers for `.dnam-proj` (`DNPJ`, `v3.0`) Payload Capsules (`proj::capsules`):
+//! Binary Builders & Verifiers for `.dnam-proj` (`DNPJ`, `v4.0`) Payload Capsules (`proj::capsules`):
 //! `CALB` (`64 B`), `INPC` (`2.0–2.5 s` `fp32`), `STMC` (`4,800 B` header + `2.0–2.5 s` `fp32`),
 //! and `STAT` (`uplo='U'` `StarCenter` sufficient statistics).
 //!

@@ -13,7 +13,7 @@ It targets embedded ARMv8.2-A/ARMv9.2-A pedalboards, desktop VST3/CLAP/AU plugin
   - Enforces `#![deny(unsafe_code)]` at the crate root, `#[allow(unsafe_code)]` solely on [`src/ffi.rs`](src/ffi.rs) and [`src/provenance/sha256_hw.rs`](src/provenance/sha256_hw.rs), and `#[forbid(unsafe_code)]` across all safe modules.
   - Verified by the custom `#[global_allocator]` suite ([`tests/realtime_safety.rs`](tests/realtime_safety.rs)), release-binary disassembly audit ([`tests/realtime_disassembly_audit.rs`](tests/realtime_disassembly_audit.rs)), and [`spec_scope.toml`](spec_scope.toml) (Layer 1 engine-scoped `r[...]` rules verified via `verify[...]`).
 - **Layer 1 `.dnam` Container & `.dnam-bin` Bridge (`src/container/`, `src/schema/`):**
-  - Parses and validates v3.0 64 B-aligned `zerocopy` containers ([`DnamContainerView`](src/container/view.rs)), extracts Layer 0 `.dnam-bin` payloads ([`extract_dnam_bin`](src/container/view.rs)), performs zero-mutation prefix tier slimming ([`strip_container_to_tier`](src/container/strip.rs)), updates `DMU1`/`DMUE` mutable suffixes in place, and checks Castagnoli `CRC32C` digests.
+  - Parses and validates v4.0 64 B-aligned `zerocopy` containers ([`DnamContainerView`](src/container/view.rs)), extracts Layer 0 `.dnam-bin` payloads ([`extract_dnam_bin`](src/container/view.rs)), performs zero-mutation prefix tier slimming ([`strip_container_to_tier`](src/container/strip.rs)), updates `DMU1`/`DMUE` mutable suffixes in place, and checks Castagnoli `CRC32C` digests.
   - Parses `#![no_std]` `.dnam` JSON headers ([`DnamJsonHeader`](src/schema/header.rs)), validates unknown keys and UI power-skew curves, and compiles control schemas into 64 B [`ControlClampDescriptor`](../vm/src/control/descriptor.rs) cache lines.
 - **Host-Shell 8-Port Patchbay & Execution (`src/engine/`, `src/dynamic/`):**
   - Wraps isolated live and offline-bounce `dnam_vm::SonaVm` instances (`OFFLINE_BOUNCE_PDC_SAMPLES = 12`) inside [`DnamEngine`](src/engine.rs) and runtime-dispatched [`DynamicDnamEngine`](src/dynamic.rs) across Scalar, AArch64 NEON/SVE2/SME, x86-64 SSE2/SSE4.2/AVX2+FMA, and WASM SIMD128 backends.
@@ -46,7 +46,7 @@ packages/engine/
 │   ├── engine.rs & engine/ # DnamEngine<'a, B>, HostShellPatchbay, Aligners, Presets, TempoSync, Bounce
 │   ├── dynamic.rs & dynamic/ # Runtime-dispatched DynamicDnamEngine<'a>
 │   ├── host.rs & host/     # 3-lane SPSC rings, AcceptedStateShadow, Seqlock telemetry, DnamHostHandle
-│   ├── container.rs & container/ # v3.0 .dnam parser, builder, stripper, DMU1, .dnam-bin extractor
+│   ├── container.rs & container/ # v4.0 .dnam parser, builder, stripper, DMU1, .dnam-bin extractor
 │   ├── provenance.rs & provenance/ # JCS, Ed25519 DAU1, DNSL HPKE+AEAD, Watermarking, PreviewGuard
 │   ├── schema.rs & schema/ # #![no_std] serde/serde_json .dnam header, UI hints, Clamp compiler
 │   └── test_support.rs     # #[cfg(test)] exact rational, PRNG & test container helpers

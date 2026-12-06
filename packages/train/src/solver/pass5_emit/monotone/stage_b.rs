@@ -5,7 +5,8 @@ use super::super::super::model::SonaModelF64;
 use super::helpers::{
     MonotoneEvalCtx, MonotoneState, RepairBaseline, blend_override_toward,
     blur_lower_tier_override, commit_dirty_eval, damp_lower_tier_detail, damp_lower_tier_override,
-    floors_intact, others_intact, re_eval_dirty, strict_besr_preserved, tier_lufs_and_trim_ok,
+    floors_intact, others_intact, re_eval_dirty, strict_phase_lock_preserved,
+    tier_lufs_and_trim_ok,
 };
 
 pub(super) fn try_stage_b_bottom_up(
@@ -30,11 +31,12 @@ pub(super) fn try_stage_b_bottom_up(
 
     for t in 1..=3 {
         let ultra_beats_prev = t < 3
-            && state.cert.tier_reports[3].besr_db < state.cert.tier_reports[t - 1].besr_db - 1.0;
+            && state.cert.tier_reports[3].phase_lock_db
+                < state.cert.tier_reports[t - 1].phase_lock_db - 1.0;
         if state.cert.pair_monotone[t]
             || (!ultra_beats_prev
-                && state.cert.tier_reports[t].besr_db
-                    >= state.cert.tier_reports[t - 1].besr_db + 1.5)
+                && state.cert.tier_reports[t].phase_lock_db
+                    >= state.cert.tier_reports[t - 1].phase_lock_db + 1.5)
         {
             continue;
         }
@@ -62,8 +64,8 @@ pub(super) fn try_stage_b_bottom_up(
                 if c.pair_monotone[t]
                     && others_intact(&state.cert, c, t)
                     && floors_intact(&state.cert, c, (t - 1)..=(t - 1))
-                    && strict_besr_preserved(base.besr, c, t)
-                    && strict_besr_preserved(base.besr, c, t - 1)
+                    && strict_phase_lock_preserved(base.phase_lock, c, t)
+                    && strict_phase_lock_preserved(base.phase_lock, c, t - 1)
                     && tier_lufs_and_trim_ok(
                         &cand_model,
                         base.trims,
@@ -108,8 +110,8 @@ pub(super) fn try_stage_b_bottom_up(
                     if c.pair_monotone[t]
                         && others_intact(&state.cert, c, t)
                         && floors_intact(&state.cert, c, (t - 1)..=(t - 1))
-                        && strict_besr_preserved(base.besr, c, t)
-                        && (t == 1 || strict_besr_preserved(base.besr, c, t - 1))
+                        && strict_phase_lock_preserved(base.phase_lock, c, t)
+                        && (t == 1 || strict_phase_lock_preserved(base.phase_lock, c, t - 1))
                         && tier_lufs_and_trim_ok(
                             &cand_model,
                             base.trims,
@@ -155,7 +157,8 @@ pub(super) fn try_stage_b_bottom_up(
                     let prefix_monotone = c.pair_monotone[1..=t].iter().all(|&m| m);
                     let upper_ok =
                         ((t + 1)..=3).all(|u| !state.cert.pair_monotone[u] || c.pair_monotone[u]);
-                    let strict_ok = (1..=t).all(|k| strict_besr_preserved(base.besr, c, k));
+                    let strict_ok =
+                        (1..=t).all(|k| strict_phase_lock_preserved(base.phase_lock, c, k));
                     if prefix_monotone
                         && upper_ok
                         && floors_intact(&state.cert, c, 0..=(t - 1))
@@ -197,7 +200,7 @@ pub(super) fn try_stage_b_bottom_up(
                 let prefix_monotone = c.pair_monotone[1..=t].iter().all(|&m| m);
                 let upper_ok =
                     ((t + 1)..=3).all(|u| !state.cert.pair_monotone[u] || c.pair_monotone[u]);
-                let strict_ok = (1..=t).all(|k| strict_besr_preserved(base.besr, c, k));
+                let strict_ok = (1..=t).all(|k| strict_phase_lock_preserved(base.phase_lock, c, k));
                 if prefix_monotone
                     && upper_ok
                     && floors_intact(&state.cert, c, 0..=(t - 1))

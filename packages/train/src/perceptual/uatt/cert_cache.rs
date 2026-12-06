@@ -22,7 +22,7 @@ pub struct UattFastCertMetrics {
     pub tone_ltas_db: f64,
     /// RMS broadband temporal envelope deviation (`dB`).
     pub dyn_env_db: f64,
-    /// Weighted global phase-lock residual (`bESR` in `dB`).
+    /// Weighted global phase-lock residual (`PhaseLock_dB` in `dB`).
     pub phase_lock_db: f64,
     /// Macro band `[20..250, 250..2500, 2500..20000] Hz` phase-lock residuals (`dB`).
     pub macro_phase_lock_db: [f64; 3],

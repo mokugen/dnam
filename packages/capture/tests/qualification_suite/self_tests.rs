@@ -3,7 +3,7 @@
 //! local synthetic [`BlackBoxModel`] targets (`0` dependencies on `Chain01..Chain18`).
 
 use dnam_capture::metrics::repeatability::TargetRepeatabilityProfile;
-use dnam_capture::solver::{ComputeBackendPreference, SolverQualityMode, canonical_besr_warmup};
+use dnam_capture::solver::{ComputeBackendPreference, SolverQualityMode, canonical_eval_warmup};
 use dnam_capture::stimulus::TopologyProbeMode;
 use dnam_capture::{CORESET_FP32_CANONICAL_25S_FRAMES, DistillationTarget, StemStimulus};
 use dnam_engine::schema::DnamError;
@@ -337,7 +337,7 @@ fn test_m25_00_backend_preference_resolution_and_negative_falsification() {
             require_monotone: true,
             require_lufs_parity: true,
             sample_rate_hz: 48_000.0,
-            warmup: canonical_besr_warmup(tgt.len()),
+            warmup: canonical_eval_warmup(tgt.len()),
             zero_dc_ok: true,
         },
         &[tgt],
@@ -410,7 +410,7 @@ fn test_m25_00_harness_l1_l2_cpu_and_negative_falsification() {
             require_monotone: true,
             require_lufs_parity: true,
             sample_rate_hz: 48_000.0,
-            warmup: canonical_besr_warmup(tgt.len()),
+            warmup: canonical_eval_warmup(tgt.len()),
             zero_dc_ok: true,
         },
         &[tgt],
@@ -474,7 +474,7 @@ fn test_m25_00_harness_l1_l2_l3_parametric_cpu() {
     assert_eq!(l3.len(), 4);
     assert_eq!(l3[0].label, "interior_low");
     assert!(
-        l3.iter().any(|s| s.frozen_ultra_besr_db > -20.0),
+        l3.iter().any(|s| s.frozen_ultra_phase_lock_db > -20.0),
         "expected unseen control settings to diverge from frozen StarCenter: {l3:?}"
     );
     assert_qualification_passed(&rep_param);

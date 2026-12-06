@@ -1,4 +1,4 @@
-//! Canonical `v3.0` `.dnam-seal` (`b"DNSL"`) hardware enclave framing and `DistributionPolicy` enforcement.
+//! Canonical `v4.0` `.dnam-seal` (`b"DNSL"`) hardware enclave framing and `DistributionPolicy` enforcement.
 //!
 //! Canonical Reference: `docs/specs/security/provenance_and_enclave_drm.md` (`ref[sec.policy.distribution-policy]`,
 //! `ref[sec.drm.oem-certificate]`, `ref[sec.drm.hpke-record-encryption]`, `ref[sec.drm.dnsl-public-framing]`).

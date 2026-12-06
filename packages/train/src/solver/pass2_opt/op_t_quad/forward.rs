@@ -470,7 +470,6 @@ mod tests {
         // 0. Sanity: static delay-only Op-T parity vs SonaVm.
         {
             let mut m0 = SonaModelF64::new(sr);
-            m0.oversample_upper_tiers_2x = true;
             m0.direct_s2_u_gain = [1.0, 1.0];
             m0.tank_dry_mix = 0.0;
             let t0 = &mut m0.transport_quads[0];
@@ -514,7 +513,6 @@ mod tests {
 
         // 1. Local multi-rate LFO ratios + bipolar g_loop < 0 + negative wide ramp rate (-48 Hz).
         let mut model_local = SonaModelF64::new(sr);
-        model_local.oversample_upper_tiers_2x = true;
         model_local.direct_s2_u_gain = [1.0, 1.0];
         model_local.tank_dry_mix = 0.0;
         let tq = &mut model_local.transport_quads[0];
@@ -595,7 +593,6 @@ mod tests {
         pack_gra_into_wire(Some(&gra), None, &mut a0_cb, &mut a3_cb, &mut overflow).unwrap();
 
         let mut model_bound = SonaModelF64::new(sr);
-        model_bound.oversample_upper_tiers_2x = true;
         model_bound.direct_s2_u_gain = [1.0, 1.0];
         model_bound.tank_dry_mix = 0.0;
         model_bound.control_bus = Some(Cp1WireBundle {
@@ -667,7 +664,6 @@ mod tests {
         for &sr in &[44_100.0_f64, 48_000.0_f64, 96_000.0_f64, 192_000.0_f64] {
             let mut model = SonaModelF64::new(sr);
             model.sample_rate_hz = sr;
-            model.oversample_upper_tiers_2x = true;
             model.direct_s2_u_gain = [1.0, 1.0];
             model.tank_dry_mix = 0.25;
 

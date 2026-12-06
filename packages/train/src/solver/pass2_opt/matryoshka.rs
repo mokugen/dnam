@@ -132,7 +132,7 @@ pub(super) struct MatryoshkaEvalCtx<'a> {
 pub(super) struct MatryoshkaEvalOutcome {
     pub joint_loss: f64,
     pub tier_losses: [f64; 4],
-    pub tier_besr_db: [f64; 4],
+    pub tier_phase_lock_db: [f64; 4],
     pub grad_out: Vec<f64>,
 }
 
@@ -151,7 +151,7 @@ pub(super) fn eval_joint_matryoshka_and_grad(
 
     let mut joint_loss = 0.0_f64;
     let mut tier_losses = [0.0_f64; 4];
-    let mut tier_besr_db = [0.0_f64; 4];
+    let mut tier_phase_lock_db = [0.0_f64; 4];
     let mut tier_grads: [Vec<f64>; 4] = Default::default();
     let mut gl = if need_grad {
         vec![0.0_f64; n]
@@ -199,7 +199,7 @@ pub(super) fn eval_joint_matryoshka_and_grad(
             1.0e12
         };
         tier_losses[ti] = lt;
-        tier_besr_db[ti] = 10.0 * bd.phase_lock.max(1.0e-12).log10();
+        tier_phase_lock_db[ti] = 10.0 * bd.phase_lock.max(1.0e-12).log10();
         joint_loss += wt * (lt + MATRYOSHKA_LOG_EPS).ln();
 
         if need_grad {
@@ -260,7 +260,7 @@ pub(super) fn eval_joint_matryoshka_and_grad(
     Ok(MatryoshkaEvalOutcome {
         joint_loss,
         tier_losses,
-        tier_besr_db,
+        tier_phase_lock_db,
         grad_out,
     })
 }

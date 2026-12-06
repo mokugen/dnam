@@ -12,7 +12,7 @@ use crate::types::Tier;
 use super::validate_reload_frame_rt;
 
 impl<'a, B: EngineBackend> DnamEngine<'a, B> {
-    /// Hot-swaps a new canonical `v3.0` `"sona"` `.dnam` model in-place into an owned engine
+    /// Hot-swaps a new canonical `v4.0` `"sona"` `.dnam` model in-place into an owned engine
     /// (`r[sec.preview.containment]`, fail-closed JSON, `DMU1`, and `.dnam-bin` validation).
     pub fn reload_model_in_place_owned(
         &mut self,

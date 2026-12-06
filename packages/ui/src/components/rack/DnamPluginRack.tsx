@@ -7,7 +7,7 @@ import { DiscreteSwitch } from "../controls/DiscreteSwitch.js";
 import { RotaryKnob } from "../controls/RotaryKnob.js";
 import { AccelerationBadge, StabilityAuditBadge } from "../controls/StatusBadges.js";
 import type { DnamPluginRackModel } from "./models.js";
-import { TriPhysicsTelemetry } from "./TriPhysicsTelemetry.js";
+import { SonaRealtimeTelemetry } from "./SonaRealtimeTelemetry.js";
 
 export interface DnamPluginRackProps {
   readonly model: DnamPluginRackModel;
@@ -101,8 +101,8 @@ export function DnamPluginRack({ model }: DnamPluginRackProps) {
             </button>
             <AccelerationBadge backend={host.backend} />
             <StabilityAuditBadge
-              maxRgLruRadius={telemetry.maxRgLruRadius}
-              ufdnLyapunovMargin={telemetry.ufdnLyapunovMargin}
+              maxPoleRadius={telemetry.maxPoleRadius}
+              loopStabilityMargin={telemetry.loopStabilityMargin}
               mahalanobisR2={telemetry.mahalanobisR2}
             />
           </div>
@@ -155,7 +155,7 @@ export function DnamPluginRack({ model }: DnamPluginRackProps) {
         </CardContent>
       </Card>
 
-      <TriPhysicsTelemetry telemetry={telemetry} />
+      <SonaRealtimeTelemetry telemetry={telemetry} />
     </div>
   );
 }

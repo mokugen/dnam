@@ -54,8 +54,8 @@ function DiscreteSwitchAndBadgesPlayground() {
       <div className="flex flex-wrap gap-2">
         <AccelerationBadge backend={backend} />
         <StabilityAuditBadge
-          maxRgLruRadius={0.991}
-          ufdnLyapunovMargin={0.04}
+          maxPoleRadius={0.991}
+          loopStabilityMargin={0.04}
           mahalanobisR2={mahalanobisR2}
         />
       </div>

@@ -326,10 +326,10 @@ mod tests {
             let res = eval_48k_fir_at_rate(&x, &y_vm, &fitted, p, sr);
             let sig_e: f64 = y_vm[256..].iter().map(|v| v * v).sum();
             let err_e: f64 = res[256..].iter().map(|v| v * v).sum();
-            let besr_db = 10.0 * (err_e.max(1.0e-20) / sig_e.max(1.0e-20)).log10();
+            let esr_db = 10.0 * (err_e.max(1.0e-20) / sig_e.max(1.0e-20)).log10();
             assert!(
-                besr_db < -80.0,
-                "fit/eval_48k_fir @ {sr} Hz besr_db={besr_db:.2} >= -80 dB"
+                esr_db < -80.0,
+                "fit/eval_48k_fir @ {sr} Hz esr_db={esr_db:.2} >= -80 dB"
             );
 
             // Also verify `eval_48k_fir_output_at_rate` matches `ConvolverHighSrFirExt` directly (`< -100 dB`).

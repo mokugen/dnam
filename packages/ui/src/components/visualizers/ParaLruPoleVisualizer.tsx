@@ -1,22 +1,22 @@
 import { Badge } from "../base/badge.js";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "../base/card.js";
-import { computeRgLruInterpolation } from "./models.js";
+import { computeParaLruInterpolation } from "./models.js";
 
-export interface RgLruPoleVisualizerProps {
+export interface ParaLruPoleVisualizerProps {
   readonly blend?: number | undefined;
   readonly onBlendChange?: ((blend: number) => void) | undefined;
 }
 
-export function RgLruPoleVisualizer({ blend = 0.5, onBlendChange }: RgLruPoleVisualizerProps) {
-  const metrics = computeRgLruInterpolation(0.995, 0.9, blend);
+export function ParaLruPoleVisualizer({ blend = 0.5, onBlendChange }: ParaLruPoleVisualizerProps) {
+  const metrics = computeParaLruInterpolation(0.995, 0.9, blend);
 
   return (
-    <Card data-testid="visualizer-rglru-pole">
+    <Card data-testid="visualizer-paralru-pole">
       <CardHeader className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <CardTitle>Core 1B: Radial-Polar Selective Complex RG-LRU</CardTitle>
+          <CardTitle>Op-N: Parametric Linear Recurrent Unit (ParaLRU)</CardTitle>
           <CardDescription>
-            Geodesic Radial-Polar Split vs. Cartesian Chord Dip & 3 kHz Algebraic Newton Rotor
+            Geodesic Log-Polar Split vs. Cartesian Chord Dip &amp; 3 kHz Algebraic Newton Rotor
           </CardDescription>
         </div>
         <Badge variant="core1">r_polar = {metrics.radialPolarRadius.toFixed(4)}</Badge>
@@ -27,7 +27,7 @@ export function RgLruPoleVisualizer({ blend = 0.5, onBlendChange }: RgLruPoleVis
           <span>Knob Interpolation Blend (u): {blend.toFixed(2)}</span>
           <input
             type="range"
-            aria-label="RG-LRU Blend"
+            aria-label="ParaLRU Blend"
             min={0.0}
             max={1.0}
             step={0.05}
@@ -39,7 +39,7 @@ export function RgLruPoleVisualizer({ blend = 0.5, onBlendChange }: RgLruPoleVis
 
         <div className="grid grid-cols-3 gap-2 font-mono text-xs">
           <div className="rounded border border-slate-800 bg-slate-950/60 p-2">
-            <div className="text-xs text-slate-400">Radial-Polar |z|</div>
+            <div className="text-xs text-slate-400">Log-Polar |z|</div>
             <div className="mt-0.5 text-emerald-300">{metrics.radialPolarRadius.toFixed(4)}</div>
           </div>
           <div className="rounded border border-slate-800 bg-slate-950/60 p-2">

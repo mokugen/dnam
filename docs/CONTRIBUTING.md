@@ -70,7 +70,7 @@ Major sections describing signal chains, execution protocols, or state machines 
 | **Dual-rate execution loops, calibration handshakes, or TrustZone unsealing** | `sequenceDiagram` with `autonumber`, `alt`/`else`, and `loop` blocks | [sona_architecture.md §1.2](specs/architecture/sona_architecture.md#dual-rate-48-khz-audio-vs-3-khz-control-sona-execution-lifecycle), [provenance_and_enclave_drm.md §3.2](specs/security/provenance_and_enclave_drm.md#32-end-to-end-dnam-seal-dnsl-sealing--hardware-trustzone-unsealing-flow) |
 | **Bypass spillover (Trails) or lifecycle state machines** | `stateDiagram-v2` with explicit transition guards | [sona_architecture.md §3.4](specs/architecture/sona_architecture.md#34-spillover-trails-state-machine) |
 
-Always wrap Mermaid node labels containing parentheses, brackets, colons, or operators in double quotes (e.g., `NodeA["Op-N: 1x B-Spline PolyADAA (48 kHz)"]`). Never place semicolons (`;`) inside a `sequenceDiagram` block, because Mermaid treats `;` as a statement terminator.
+Always wrap Mermaid node labels containing parentheses, brackets, colons, or operators in double quotes (e.g., `NodeA["Op-N: AlgADAA1(0.5) Algebraic Saturation (48 kHz)"]`). Never place semicolons (`;`) inside a `sequenceDiagram` block, because Mermaid treats `;` as a statement terminator.
 
 ### 4.2 Zero Inline LaTeX Math in Markdown Tables (`ref[repo.docs.markdown-table-math]`)
 
@@ -117,7 +117,7 @@ Canonical specifications under `docs/specs/**/*.md` are enforced as readable tec
 | **Focused Prose Paragraphs** | `<= 650` normalized chars, `<= 8` code spans, `>= 6` paragraphs/spec | Break dense walls into 2–4 sentence focused paragraphs; ensure `proseParagraphCount + tableDataRowCount > listItemCount`. |
 | **Short Parallel List Items** | `<= 240` normalized chars, `<= 5` code spans | Use bullet or numbered lists strictly for short parallel items; move multi-sentence rules into prose paragraphs or tables. |
 | **Zero Nested Parentheticals** | No `(outer (inner))` outside code, math, or URLs | Flatten nested asides into separate sentences or em-dashes. |
-| **Strict Inline Code Pill Discipline** | Zero banned numeric or prose-word pills | Never wrap plain numbers, byte sizes ("64 B"), frequencies ("48 kHz"), multipliers ("2×"), versions ("v3.0"), bit widths ("32-bit"), or tier/domain words ("Lite", "Full", "Pro", "Ultra", "Arena 0", "Quad 0", "SONA", "VarPro", "WebGPU", "Kautz", "FIR", "ZOH", "SVD", "OMP", "LTAS", "BPTT", "SHA-256", "Ed25519") in backticks. Reserve backticks for concrete Rust, TypeScript, WGSL, JSON, FourCC, and rule/req tokens. |
+| **Strict Inline Code Pill Discipline** | Zero banned numeric or prose-word pills | Never wrap plain numbers, byte sizes ("64 B"), frequencies ("48 kHz"), multipliers ("2×"), versions ("v4.0"), bit widths ("32-bit"), or tier/domain words ("Lite", "Full", "Pro", "Ultra", "Arena 0", "Quad 0", "SONA", "VarPro", "WebGPU", "Kautz", "FIR", "ZOH", "SVD", "OMP", "LTAS", "BPTT", "SHA-256", "Ed25519") in backticks. Reserve backticks for concrete Rust, TypeScript, WGSL, JSON, FourCC, and rule/req tokens. |
 
 ---
 

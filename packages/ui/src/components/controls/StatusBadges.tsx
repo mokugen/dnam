@@ -35,18 +35,18 @@ export function AccelerationBadge({ backend }: AccelerationBadgeProps) {
 }
 
 export interface StabilityAuditBadgeProps {
-  readonly maxRgLruRadius: number;
-  readonly ufdnLyapunovMargin: number;
+  readonly maxPoleRadius: number;
+  readonly loopStabilityMargin: number;
   readonly mahalanobisR2: number;
 }
 
 export function StabilityAuditBadge({
-  maxRgLruRadius,
-  ufdnLyapunovMargin,
+  maxPoleRadius,
+  loopStabilityMargin,
   mahalanobisR2,
 }: StabilityAuditBadgeProps) {
-  const polesSafe = maxRgLruRadius <= 0.9999;
-  const lyapunovSafe = ufdnLyapunovMargin > 0;
+  const polesSafe = maxPoleRadius <= 0.9999;
+  const lyapunovSafe = loopStabilityMargin > 0;
   const trustSafe = mahalanobisR2 <= 4.0;
   const allSafe = polesSafe && lyapunovSafe && trustSafe;
 
@@ -55,7 +55,7 @@ export function StabilityAuditBadge({
       {allSafe ? <ShieldCheck className="size-3" /> : <ShieldAlert className="size-3" />}
       <span>
         {allSafe
-          ? `3-Phase Audit Verified (r_max=${maxRgLruRadius.toFixed(4)})`
+          ? `3-Phase Audit Verified (r_pole=${maxPoleRadius.toFixed(4)})`
           : `Trust Region Active (R²=${mahalanobisR2.toFixed(2)})`}
       </span>
     </Badge>

@@ -142,7 +142,7 @@ pub struct DnprProgressWire {
     /// `clamped_controls (u16) | (has_visual_frame << 16)`.
     pub clamped_and_vis: U32,
     /// Per-tier UATT `PhaseLock_dB` metrics in dB (`[Lite, Full, Pro, Ultra]`; `NaN` until computed).
-    pub tier_besr_db: [F32; 4],
+    pub tier_phase_lock_db: [F32; 4],
     /// Per-tier 33-band LTAS max deviations in dB (`[Lite, Full, Pro, Ultra]`; `NaN` until computed).
     pub tier_ltas_db: [F32; 4],
     /// Canonical `PROGRESS_MAGIC_DNPR` (`0x444E_5052`) tag at word index `15` (byte `60..64`).
@@ -166,7 +166,7 @@ const _: () = assert!(offset_of!(DnprProgressWire, stage_counters) == 12);
 const _: () = assert!(offset_of!(DnprProgressWire, best_loss) == 16);
 const _: () = assert!(offset_of!(DnprProgressWire, dyn_env_db) == 20);
 const _: () = assert!(offset_of!(DnprProgressWire, clamped_and_vis) == 24);
-const _: () = assert!(offset_of!(DnprProgressWire, tier_besr_db) == 28);
+const _: () = assert!(offset_of!(DnprProgressWire, tier_phase_lock_db) == 28);
 const _: () = assert!(offset_of!(DnprProgressWire, tier_ltas_db) == 44);
 const _: () = assert!(offset_of!(DnprProgressWire, magic) == PROGRESS_WORD_MAGIC * 4);
 const _: () = assert!(offset_of!(DnprProgressWire, target_wave_i8) == 64);
@@ -186,7 +186,7 @@ impl DnprProgressWire {
             best_loss: F32::new(f32::NAN),
             dyn_env_db: F32::new(f32::NAN),
             clamped_and_vis: U32::new(0),
-            tier_besr_db: [F32::new(f32::NAN); 4],
+            tier_phase_lock_db: [F32::new(f32::NAN); 4],
             tier_ltas_db: [F32::new(f32::NAN); 4],
             magic: U32::new(PROGRESS_MAGIC_DNPR),
             target_wave_i8: [0_i8; 64],
@@ -276,8 +276,8 @@ pub struct ProgressMetrics {
     pub clamped_controls: u16,
     /// Whether visual waveform/spectrum/pole telemetry scopes are populated.
     pub has_visual_frame: bool,
-    /// Certified per-tier bESR in dB (`[Lite, Full, Pro, Ultra]`).
-    pub tier_besr_db: [f32; 4],
+    /// Certified per-tier `PhaseLock_dB` in dB (`[Lite, Full, Pro, Ultra]`).
+    pub tier_phase_lock_db: [f32; 4],
     /// Certified per-tier max LTAS error in dB (`[Lite, Full, Pro, Ultra]`).
     pub tier_ltas_db: [f32; 4],
     /// Signed 64-sample peak-normalized target waveform scope (`[-127, 127]`).
@@ -305,7 +305,7 @@ impl Default for ProgressMetrics {
             dyn_env_db: f64::NAN,
             clamped_controls: 0,
             has_visual_frame: false,
-            tier_besr_db: [f32::NAN; 4],
+            tier_phase_lock_db: [f32::NAN; 4],
             tier_ltas_db: [f32::NAN; 4],
             target_wave_i8: [0_i8; 64],
             model_wave_i8: [0_i8; 64],
@@ -337,7 +337,7 @@ impl ProgressMetrics {
             best_loss: F32::new(self.best_loss as f32),
             dyn_env_db: F32::new(self.dyn_env_db as f32),
             clamped_and_vis: U32::new(clamped_and_vis),
-            tier_besr_db: self.tier_besr_db.map(F32::new),
+            tier_phase_lock_db: self.tier_phase_lock_db.map(F32::new),
             tier_ltas_db: self.tier_ltas_db.map(F32::new),
             magic: U32::new(PROGRESS_MAGIC_DNPR),
             target_wave_i8: self.target_wave_i8,
@@ -488,7 +488,7 @@ mod tests {
             dyn_env_db: 0.012,
             clamped_controls: 1,
             has_visual_frame: true,
-            tier_besr_db: [-21.0, -25.0, -29.0, -34.0],
+            tier_phase_lock_db: [-21.0, -25.0, -29.0, -34.0],
             tier_ltas_db: [0.6, 0.3, 0.14, 0.08],
             target_wave_i8: [42_i8; 64],
             model_wave_i8: [40_i8; 64],

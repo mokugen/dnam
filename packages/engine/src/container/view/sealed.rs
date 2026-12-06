@@ -19,7 +19,7 @@ use crate::schema::{DnamError, DnamJsonHeader};
 use crate::types::Tier;
 
 impl<'a> DnamContainerView<'a> {
-    /// Loads, cryptographically verifies, and decrypts a canonical `v3.0` `.dnam-seal` (`b"DNSL"`)
+    /// Loads, cryptographically verifies, and decrypts a canonical `v4.0` `.dnam-seal` (`b"DNSL"`)
     /// container directly via `DnslPreambleWire`, `DnslDirectoryWire`, `DSA1`, `DNPL`, `DAI1`, and
     /// `DME1` AEAD records (`ref[sec.drm.dnsl-public-framing]`).
     pub fn from_sealed_bytes<C: CryptoProvider>(

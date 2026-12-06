@@ -9,7 +9,7 @@ Shared React 19, Tailwind CSS v4 (`@tailwindcss/vite`), `shadcn/ui`, and `lucide
 - `@dnam-project/ui/utils` — Class-name and decibel formatting utilities (`cn()`, `formatDecibels()`).
 - `@dnam-project/ui/base/*` — `shadcn/ui` Base UI primitives (`badge`, `button`, `card`, `progress`, `tabs`).
 - `@dnam-project/ui/controls/*` — `RotaryKnob`, `DiscreteSwitch`, `StatusBadges`, and SVG `geometry`.
-- `@dnam-project/ui/rack/*` — `DnamPluginRack`, `TriPhysicsTelemetry`, and rack model types.
+- `@dnam-project/ui/rack/*` — `DnamPluginRack`, `SonaRealtimeTelemetry`, and rack model types.
 - `@dnam-project/ui/workflows/*` — `CapturePlanPanel`, `TrainingTimelinePanel`, and musician-facing `TrainingFitVisualizer`.
 - `@dnam-project/ui/visualizers/*` — Interactive `SONA` DSP and `TrainerTelemetryVisualizer` (`DNPR` seqlock) components.
 - `@dnam-project/ui/host/*` — `DnamAudioHost` (`types`), `DnamAudioHostProvider` (`context`), `WebAudioWorkletHost` (`web_worklet_host`), and `256 B` seqlock reader (`trainer-progress`).

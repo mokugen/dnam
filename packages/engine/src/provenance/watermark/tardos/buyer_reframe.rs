@@ -1,4 +1,4 @@
-//! Buyer Container Re-Framing for `v3.0` (`"sona"`) `.dnam` Containers with Embedded `dbin_prefix`
+//! Buyer Container Re-Framing for `v4.0` (`"sona"`) `.dnam` Containers with Embedded `dbin_prefix`
 //! (`ref[sec.sig.prefix-delegation]`, `ref[sec.watermark.tardos-code]`).
 //!
 //! When a buyer watermark (Mechanism A1/A2/B or Layer 2 phase coding) modifies `Arena 0..=max` inside
@@ -114,7 +114,7 @@ fn stamp_dcrc_after_build(
     out[auth_off..auth_off + DCRC_RECORD_SIZE].copy_from_slice(&dcrc.to_bytes());
 }
 
-/// Re-frames an unsigned `DCRC`-backed `v3.0` `.dnam` container (`dbin_prefix_bytes > 0`) after
+/// Re-frames an unsigned `DCRC`-backed `v4.0` `.dnam` container (`dbin_prefix_bytes > 0`) after
 /// applying buyer watermarks to `watermarked_arena`:
 /// - Recomputes Layer 0 `.dnam-bin` `tier_arena_crc32c[0..=max]` and `prefix_crc32c`.
 /// - Recomputes outer `DCRC` `crc_prefix`, `crc_dbin_prefix`, and `crc_tiers`.
@@ -177,7 +177,7 @@ pub fn reframe_buyer_container_with_dbin(
     Ok(out)
 }
 
-/// Re-frames a `DAU1`-authenticated (or `DCRC`-backed) `v3.0` `.dnam` container with embedded
+/// Re-frames a `DAU1`-authenticated (or `DCRC`-backed) `v4.0` `.dnam` container with embedded
 /// `dbin_prefix` after buyer watermarking (`ref[sec.sig.prefix-delegation]`):
 /// - Recomputes Layer 0 `.dnam-bin` `tier_arena_crc32c[0..=max]` and `prefix_crc32c`.
 /// - Preserves creator `L_master` (`master_prefixes`) and `creator_signature` verbatim.

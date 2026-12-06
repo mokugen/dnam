@@ -329,12 +329,11 @@ pub(super) fn synthesize_rich_coreset_dry(n: usize) -> Vec<f32> {
         .collect()
 }
 
-/// Builds a ground-truth `SONA v3.0` `.dnam-bin` with active `CoreQuad` blocks (`0..10`),
+/// Builds a ground-truth `SONA v4.0` `.dnam-bin` with active `CoreQuad` blocks (`0..10`),
 /// inter-block `tiles`, `32` shared Kautz poles, `Op-T` coprime delays, and nested 4-tier stereo
 /// readouts whose progressive capacity yields strictly monotone `Lite..Ultra` accuracy.
 pub(super) fn build_oracle01_teacher_dbin() -> Vec<u8> {
     let mut model = SonaModelF64::new(48_000.0);
-    model.oversample_upper_tiers_2x = false;
     model.active_fir_taps = 128;
     model.active_kautz_pairs = 32;
 
@@ -469,7 +468,10 @@ pub(super) fn esr_db_stereo(target: &[[f32; 2]], pred: &[[f32; 2]]) -> f64 {
     10.0 * (err / sig.max(1.0e-15)).max(1.0e-15).log10()
 }
 
-pub(super) fn besr_3band_stereo_db(target: &[[f32; 2]], pred: &[[f32; 2]]) -> (f64, [f64; 3]) {
+pub(super) fn phase_lock_and_macro_stereo_db(
+    target: &[[f32; 2]],
+    pred: &[[f32; 2]],
+) -> (f64, [f64; 3]) {
     let n = target.len().min(pred.len());
     let w = 512.min(n.saturating_sub(16));
     let tl: Vec<f64> = target[w..n].iter().map(|v| f64::from(v[0])).collect();
@@ -644,23 +646,24 @@ fn test_oracle_01_256d_schur_recovery_prefix_strip_and_gauge_invariance() {
         1,
         true,
     )
-    .expect("Stage B SONA v3 backbone solve");
+    .expect("Stage B SONA v4 backbone solve");
     assert_eq!(stage_b.stat_bytes.len(), PROJ_STAT_BYTES_ULTRA);
     let exact_student_dnam = pack_dnam_from_dbin(&manifest.base, &student_dbin);
     let pred_exact_ultra = render_stereo_dnam(&exact_student_dnam, Tier::Ultra, &dry, &[]);
     let esr_exact_db = esr_db_stereo(&wet_ultra, &pred_exact_ultra);
-    let (besr_exact_db, besr_exact_bands) = besr_3band_stereo_db(&wet_ultra, &pred_exact_ultra);
+    let (phase_lock_exact_db, phase_lock_exact_bands) =
+        phase_lock_and_macro_stereo_db(&wet_ultra, &pred_exact_ultra);
     let exact_limit_db = -72.0_f64;
     assert!(
         esr_exact_db < exact_limit_db
-            && besr_exact_db < exact_limit_db
-            && besr_exact_bands[0] < exact_limit_db
-            && besr_exact_bands[1] < exact_limit_db
-            && besr_exact_bands[2] < exact_limit_db,
-        "Oracle-01 fp16-FIR Stage B recovery must exceed {exact_limit_db} dB (ESR={esr_exact_db:.2}, bESR={besr_exact_db:.2}, bands={besr_exact_bands:?})"
+            && phase_lock_exact_db < exact_limit_db
+            && phase_lock_exact_bands[0] < exact_limit_db
+            && phase_lock_exact_bands[1] < exact_limit_db
+            && phase_lock_exact_bands[2] < exact_limit_db,
+        "Oracle-01 fp16-FIR Stage B recovery must exceed {exact_limit_db} dB (ESR={esr_exact_db:.2}, PhaseLock_dB={phase_lock_exact_db:.2}, bands={phase_lock_exact_bands:?})"
     );
 
-    // 3. End-to-end .dnam-proj fp32 capsule solve: Ultra bESR < -60 dB + strict 4-tier monotonicity
+    // 3. End-to-end .dnam-proj fp32 capsule solve: Ultra PhaseLock_dB < -60 dB + strict 4-tier monotonicity
     let mut seed_model = decode_dnam_bin_to_model(&teacher_dbin).unwrap();
     clear_output_readout_weights(&mut seed_model);
     let seed_dbin = encode_model_to_dnam_bin(&seed_model, Pass5EmitConfig::default()).unwrap();
@@ -729,19 +732,19 @@ fn test_oracle_01_256d_schur_recovery_prefix_strip_and_gauge_invariance() {
     let tiers = [Tier::Lite, Tier::Full, Tier::Pro, Tier::Ultra];
     let tier_dnams = [&dnam_lite, &dnam_full, &dnam_pro, &dnam_ultra];
     let mut tier_lufs = [0.0_f64; 4];
-    let tier_besr_full: [(f64, [f64; 3]); 4] = std::array::from_fn(|i| {
+    let tier_phase_lock_full: [(f64, [f64; 3]); 4] = std::array::from_fn(|i| {
         let pred = render_stereo_dnam(tier_dnams[i], tiers[i], &dry, &[]);
         tier_lufs[i] = compute_integrated_lufs(&pred[512..], 48_000);
-        besr_3band_stereo_db(&wet_ultra, &pred)
+        phase_lock_and_macro_stereo_db(&wet_ultra, &pred)
     });
-    let tier_besrs = tier_besr_full.map(|x| x.0);
-    let ub = tier_besr_full[3].1;
+    let tier_phase_locks = tier_phase_lock_full.map(|x| x.0);
+    let ub = tier_phase_lock_full[3].1;
     println!(
-        "[CERT-ORACLE-01] f32={besr_exact_db:.3} {besr_exact_bands:.3?} | proj={tier_besrs:.3?} {ub:.3?} lufs={tier_lufs:.3?}"
+        "[CERT-ORACLE-01] f32={phase_lock_exact_db:.3} {phase_lock_exact_bands:.3?} | proj={tier_phase_locks:.3?} {ub:.3?} lufs={tier_lufs:.3?}"
     );
     assert!(
-        tier_besrs[3] < proj_limit_db && tier_besrs.windows(2).all(|w| w[1] < w[0]),
-        "Oracle-01 4-tier 3-band Bezout bESR must beat {proj_limit_db} dB and be monotone: {tier_besrs:?}"
+        tier_phase_locks[3] < proj_limit_db && tier_phase_locks.windows(2).all(|w| w[1] < w[0]),
+        "Oracle-01 4-tier UATT PhaseLock_dB must beat {proj_limit_db} dB and be monotone: {tier_phase_locks:?}"
     );
 
     // 4. 0.000000 ULP keyless prefix stripping invariance: Ultra -> Pro -> Full -> Lite

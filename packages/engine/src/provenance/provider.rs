@@ -63,7 +63,7 @@ pub trait CryptoProvider {
         device: &AuthorizedDevice,
     ) -> Result<Zeroizing<[u8; 32]>, DnamError>;
 
-    /// Unwraps a 48-byte `wrapped_cek` from a `v3.0` HPKE slot (`enc[32] || wrapped_cek_and_tag[48]`)
+    /// Unwraps a 48-byte `wrapped_cek` from a `v4.0` HPKE slot (`enc[32] || wrapped_cek_and_tag[48]`)
     /// using RFC 9180 Base mode (`DHKEM(X25519, HKDF-SHA256)` + `ChaCha20Poly1305`) bound to
     /// `info` and `aad`.
     fn hpke_open_slot_cek(

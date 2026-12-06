@@ -22,7 +22,7 @@ use dnam_capture::proj::{
     export_runtime_dnam, verify_proj_stmc_capsule,
 };
 use dnam_capture::solver::{
-    build_v3_causal_probe_excitation, canonical_besr_warmup,
+    build_v3_causal_probe_excitation, canonical_eval_warmup,
     estimate_v3_causal_deadtime_and_polarity, star_center_control_values,
 };
 use dnam_capture::stimulus::{AdaptiveTrainingOptions, train_adaptive_target};
@@ -298,7 +298,7 @@ fn verify_blind_nondefault_fit<M: BlackBoxModel>(
     mut model: M,
     controls: &[f32],
     switches: &[u8],
-    min_ultra_besr_db: f64,
+    min_ultra_phase_lock_db: f64,
 ) {
     let dry = build_broadband_dynamic_excitation(24_576, 48_000.0);
     model.reset();
@@ -319,7 +319,7 @@ fn verify_blind_nondefault_fit<M: BlackBoxModel>(
     }
     let (lag, inv) = estimate_v3_causal_deadtime_and_polarity(&probe_l, &probe_wet);
     let tgt = realign_fractional_kaiser64(&raw_wet, lag, 0.0, inv);
-    let warmup = canonical_besr_warmup(dry.len());
+    let warmup = canonical_eval_warmup(dry.len());
     let dry64: Vec<f64> = dry.iter().map(|&v| f64::from(v)).collect();
     let tgt64: Vec<f64> = tgt.iter().map(|&v| f64::from(v)).collect();
     let ds = SonaTrainDataset {
@@ -385,8 +385,8 @@ fn verify_blind_nondefault_fit<M: BlackBoxModel>(
         "{label} blind non-default fit failed 4-tier monotonicity: {arr:#?}"
     );
     assert!(
-        arr[3].domains.phase_lock_db <= min_ultra_besr_db,
-        "{label} blind non-default Ultra phase_lock {:.2} dB missed {min_ultra_besr_db:.2} dB",
+        arr[3].domains.phase_lock_db <= min_ultra_phase_lock_db,
+        "{label} blind non-default Ultra phase_lock {:.2} dB missed {min_ultra_phase_lock_db:.2} dB",
         arr[3].domains.phase_lock_db
     );
     println!(
@@ -465,7 +465,7 @@ fn validate_unrecorded_settings<M: BlackBoxModel>(
 
     let star_ctrls = star_center_control_values(&manifest);
     let eval_dry = build_broadband_dynamic_excitation(16_384, 48_000.0);
-    let warmup = canonical_besr_warmup(eval_dry.len());
+    let warmup = canonical_eval_warmup(eval_dry.len());
     let crypto = DefaultCryptoProvider::default();
     let proj_view = DnamProjView::from_bytes(&report.proj_bytes, &crypto).unwrap();
     let star_entry = proj_view

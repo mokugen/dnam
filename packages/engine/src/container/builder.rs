@@ -1,4 +1,4 @@
-//! Canonical `v3.0` (`"sona"`) `.dnam` container builder (`build_dnam_container`) and `DMU1`
+//! Canonical `v4.0` (`"sona"`) `.dnam` container builder (`build_dnam_container`) and `DMU1`
 //! in-place mutable suffix editor (`update_header_in_place`).
 //!
 //! Canonical Reference: `docs/specs/containers/dnam_binary_format.md`.
@@ -104,7 +104,7 @@ fn strip_mutable_and_crc_fields_for_in_place_comparison(val: &mut serde_json::Va
     }
 }
 
-/// Builds a canonical `v3.0` (`"sona"`) 64B-aligned runtime `.dnam` container byte vector.
+/// Builds a canonical `v4.0` (`"sona"`) 64B-aligned runtime `.dnam` container byte vector.
 pub fn build_dnam_container(
     header: &mut DnamJsonHeader,
     plaintext_arena_crc_source: &[u8],
@@ -121,7 +121,7 @@ pub fn build_dnam_container(
     )
 }
 
-/// Builds a canonical `v3.0` (`"sona"`) 64B-aligned runtime `.dnam` container byte vector with optional
+/// Builds a canonical `v4.0` (`"sona"`) 64B-aligned runtime `.dnam` container byte vector with optional
 /// packed `CP1\0` control contributors in Region 4 `shared_extent`.
 pub fn build_dnam_container_with_cp1(
     header: &mut DnamJsonHeader,
@@ -140,7 +140,7 @@ pub fn build_dnam_container_with_cp1(
     )
 }
 
-/// Builds a canonical `v3.0` (`"sona"`) `.dnam` hybrid container embedding a verbatim Layer 0
+/// Builds a canonical `v4.0` (`"sona"`) `.dnam` hybrid container embedding a verbatim Layer 0
 /// `.dnam-bin` prefix (`dbin_prefix_bytes`) immediately after `auth_extent`, leaving Region 4 empty.
 pub fn build_dnam_container_with_dbin(
     header: &mut DnamJsonHeader,
@@ -163,7 +163,7 @@ pub fn build_dnam_container_with_dbin(
     )
 }
 
-/// Builds a canonical `v3.0` (`"sona"`) Open hybrid `.dnam` container directly from a validated
+/// Builds a canonical `v4.0` (`"sona"`) Open hybrid `.dnam` container directly from a validated
 /// Layer 0 `.dnam-bin` byte buffer so `[dbin_offset..retained_tier_end]` is byte-identical to `dnam_bin_bytes`.
 pub fn build_dnam_container_from_dnam_bin(
     header: &mut DnamJsonHeader,
@@ -242,7 +242,7 @@ fn build_dnam_container_inner(
     }
     reject_if(
         header.sample_rate_train_hz != 48_000,
-        "v3.0 .dnam container requires sample_rate_train_hz == 48000",
+        "v4.0 .dnam container requires sample_rate_train_hz == 48000",
     )?;
 
     let weights_len = stored_arena_bytes.len();
@@ -360,7 +360,7 @@ fn build_dnam_container_inner(
 }
 
 /// Updates the `DMU1` mutable suffix (`presets`, `user_metadata`, `control_user_metadata`) of an
-/// existing canonical `v3.0` `.dnam` container in-place (`< 0.1 ms`) without altering the immutable
+/// existing canonical `v4.0` `.dnam` container in-place (`< 0.1 ms`) without altering the immutable
 /// Region 3 JCS header, Region 4 control descriptors, or tensor arenas.
 pub fn update_header_in_place(
     container_bytes: &mut [u8],

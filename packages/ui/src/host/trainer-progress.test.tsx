@@ -48,7 +48,7 @@ function makeSampleFrame(overrides?: Partial<TrainerProgressFrame>): TrainerProg
     stageTotalSteps: 6,
     bestLoss: 0.0025,
     dynEnvDb: 0.018,
-    tierBesrDb: [-18.5, -22.0, -26.4, Number.NaN],
+    tierPhaseLockDb: [-18.5, -22.0, -26.4, Number.NaN],
     tierLtasDb: [0.65, 0.35, 0.14, Number.NaN],
     targetWave: targetWaveI8.map((v) => v / 127),
     modelWave: modelWaveI8.map((v) => v / 127),
@@ -118,8 +118,8 @@ describe("256 B DNPR trainer progress reader & seqlock", () => {
     expect(parsed?.dynEnvDb).toBeCloseTo(0.018, 4);
     expect(parsed?.kautzPoles[0]?.rU8).toBe(sample.kautzPoles[0]?.rU8);
     expect(parsed?.kautzPoles[15]?.fU8).toBe(sample.kautzPoles[15]?.fU8);
-    expect(parsed?.tierBesrDb[2]).toBeCloseTo(-26.4, 3);
-    expect(Number.isNaN(parsed?.tierBesrDb[3] ?? 0)).toBe(true);
+    expect(parsed?.tierPhaseLockDb[2]).toBeCloseTo(-26.4, 3);
+    expect(Number.isNaN(parsed?.tierPhaseLockDb[3] ?? 0)).toBe(true);
   });
 
   it("rejects odd seqlock counts, wrong magic words, short buffers, and torn reads", () => {
@@ -177,7 +177,7 @@ describe("256 B DNPR trainer progress reader & seqlock", () => {
       computeToneMatchPercent(
         makeSampleFrame({
           activeTier: null,
-          tierBesrDb: [Number.NaN, Number.NaN, Number.NaN, Number.NaN],
+          tierPhaseLockDb: [Number.NaN, Number.NaN, Number.NaN, Number.NaN],
           bestLoss: 0.01,
         }),
       ),
@@ -186,7 +186,7 @@ describe("256 B DNPR trainer progress reader & seqlock", () => {
       computeToneMatchPercent(
         makeSampleFrame({
           activeTier: null,
-          tierBesrDb: [Number.NaN, Number.NaN, Number.NaN, Number.NaN],
+          tierPhaseLockDb: [Number.NaN, Number.NaN, Number.NaN, Number.NaN],
           bestLoss: Number.NaN,
         }),
       ),
@@ -223,7 +223,7 @@ describe("256 B DNPR trainer progress reader & seqlock", () => {
     expect(decoded?.targetWaveI8.length).toBe(64);
     expect(decoded?.modelWaveI8.length).toBe(64);
     expect(decoded?.ltasErrorQ20.length).toBe(32);
-    expect(readTierPhaseLockDb(base)).toEqual(base.tierBesrDb);
+    expect(readTierPhaseLockDb(base)).toEqual(base.tierPhaseLockDb);
 
     // Unknown status/phase/tier codes in flags word safely fall back.
     const words = new Uint32Array(PROGRESS_WIRE_WORDS);
@@ -239,7 +239,7 @@ describe("256 B DNPR trainer progress reader & seqlock", () => {
       computeToneMatchPercent(
         makeSampleFrame({
           activeTier: "ultra",
-          tierBesrDb: [-20, -24, Number.NaN, Number.NaN],
+          tierPhaseLockDb: [-20, -24, Number.NaN, Number.NaN],
           bestLoss: 0.01,
         }),
       ),
@@ -248,7 +248,7 @@ describe("256 B DNPR trainer progress reader & seqlock", () => {
       computeToneMatchPercent(
         makeSampleFrame({
           activeTier: null,
-          tierBesrDb: [Number.NaN, Number.NaN, Number.NaN, Number.NaN],
+          tierPhaseLockDb: [Number.NaN, Number.NaN, Number.NaN, Number.NaN],
           bestLoss: -1,
         }),
       ),

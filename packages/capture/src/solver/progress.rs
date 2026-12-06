@@ -133,7 +133,7 @@ pub struct TrainerProgressSnapshot {
     pub best_loss: f32,
     pub dyn_env_db: f32,
     /// Per-tier `[Lite, Full, Pro, Ultra]` `PhaseLock_dB` in dB (`NaN` until measured).
-    pub tier_besr_db: [f32; 4],
+    pub tier_phase_lock_db: [f32; 4],
     /// Per-tier `[Lite, Full, Pro, Ultra]` `LTAS` max deviation in dB (`NaN` until measured).
     pub tier_ltas_db: [f32; 4],
     /// Normalized `2x`-decimated target transient waveform over peak `128`-sample window (`[-127, 127]`).
@@ -161,7 +161,7 @@ impl Default for TrainerProgressSnapshot {
             stage_total_steps: 0,
             best_loss: f32::NAN,
             dyn_env_db: f32::NAN,
-            tier_besr_db: [f32::NAN; 4],
+            tier_phase_lock_db: [f32::NAN; 4],
             tier_ltas_db: [f32::NAN; 4],
             target_wave_i8: [0; 64],
             model_wave_i8: [0; 64],
@@ -180,17 +180,17 @@ impl TrainerProgressSnapshot {
     }
 
     /// Returns human-readable amplitude match percentage in `[0.0, 100.0]` derived from
-    /// active/best tier `bESR` dB or `best_loss` (`None` before any measurement exists).
+    /// active/best tier `PhaseLock_dB` or `best_loss` (`None` before any measurement exists).
     #[must_use]
     pub fn tone_match_percent(&self) -> Option<f32> {
-        let active_esr = self
+        let active_phase_lock = self
             .active_tier
             .and_then(|t| {
-                let db = self.tier_besr_db[t as usize];
+                let db = self.tier_phase_lock_db[t as usize];
                 db.is_finite().then_some(db)
             })
             .or_else(|| {
-                self.tier_besr_db
+                self.tier_phase_lock_db
                     .iter()
                     .rev()
                     .copied()
@@ -200,7 +200,7 @@ impl TrainerProgressSnapshot {
                 (self.best_loss.is_finite() && self.best_loss >= 0.0)
                     .then(|| 10.0 * self.best_loss.max(1.0e-12).log10())
             })?;
-        Some((1.0 - 10.0_f32.powf(active_esr / 20.0)).clamp(0.0, 1.0) * 100.0)
+        Some((1.0 - 10.0_f32.powf(active_phase_lock / 20.0)).clamp(0.0, 1.0) * 100.0)
     }
 
     /// Encodes this snapshot into a canonical `256 B` [`DnprProgressWire`] packet with `seq`.
@@ -229,7 +229,7 @@ impl TrainerProgressSnapshot {
                 u32::from(self.clamped_controls)
                     | (u32::from(u8::from(self.has_visual_frame)) << 16),
             ),
-            tier_besr_db: self.tier_besr_db.map(F32::new),
+            tier_phase_lock_db: self.tier_phase_lock_db.map(F32::new),
             tier_ltas_db: self.tier_ltas_db.map(F32::new),
             magic: U32::new(PROGRESS_MAGIC_DNPR),
             target_wave_i8: self.target_wave_i8,
@@ -269,7 +269,7 @@ impl TrainerProgressSnapshot {
                 stage_total_steps: (w3 >> 16) & 0xFFFF,
                 best_loss: wire.best_loss.get(),
                 dyn_env_db: wire.dyn_env_db.get(),
-                tier_besr_db: wire.tier_besr_db.map(F32::get),
+                tier_phase_lock_db: wire.tier_phase_lock_db.map(F32::get),
                 tier_ltas_db: wire.tier_ltas_db.map(F32::get),
                 target_wave_i8: wire.target_wave_i8,
                 model_wave_i8: wire.model_wave_i8,
@@ -433,7 +433,7 @@ struct CachedProgressState {
     has_visual_frame: bool,
     best_loss: f32,
     dyn_env_db: f32,
-    tier_besr_db: [f32; 4],
+    tier_phase_lock_db: [f32; 4],
     tier_ltas_db: [f32; 4],
     target_wave_i8: [i8; 64],
     model_wave_i8: [i8; 64],
@@ -448,7 +448,7 @@ impl Default for CachedProgressState {
             has_visual_frame: false,
             best_loss: f32::NAN,
             dyn_env_db: f32::NAN,
-            tier_besr_db: [f32::NAN; 4],
+            tier_phase_lock_db: [f32::NAN; 4],
             tier_ltas_db: [f32::NAN; 4],
             target_wave_i8: [0; 64],
             model_wave_i8: [0; 64],
@@ -629,10 +629,10 @@ impl TrainerProgressHandle {
                 out.dyn_env_db = c.dyn_env_db;
             }
             for t in 0..4 {
-                if out.tier_besr_db[t].is_finite() {
-                    c.tier_besr_db[t] = out.tier_besr_db[t];
-                } else if c.tier_besr_db[t].is_finite() {
-                    out.tier_besr_db[t] = c.tier_besr_db[t];
+                if out.tier_phase_lock_db[t].is_finite() {
+                    c.tier_phase_lock_db[t] = out.tier_phase_lock_db[t];
+                } else if c.tier_phase_lock_db[t].is_finite() {
+                    out.tier_phase_lock_db[t] = c.tier_phase_lock_db[t];
                 }
                 if out.tier_ltas_db[t].is_finite() {
                     c.tier_ltas_db[t] = out.tier_ltas_db[t];
@@ -670,7 +670,7 @@ mod tests {
             stage_total_steps: 6,
             best_loss: 0.0125,
             dyn_env_db: 0.285,
-            tier_besr_db: [-21.5, -26.0, -32.25, -36.5],
+            tier_phase_lock_db: [-21.5, -26.0, -32.25, -36.5],
             tier_ltas_db: [0.42, 0.21, 0.11, 0.06],
             target_wave_i8: [0; 64],
             model_wave_i8: [0; 64],
@@ -789,7 +789,7 @@ mod tests {
         assert!(s.tone_match_percent().is_none() && (s.progress_fraction() - 0.0).abs() < 1.0e-6);
         s.best_loss = 0.01;
         assert!(s.tone_match_percent().is_some());
-        s.tier_besr_db = [-20.0, f32::NAN, f32::NAN, f32::NAN];
+        s.tier_phase_lock_db = [-20.0, f32::NAN, f32::NAN, f32::NAN];
         assert!(s.tone_match_percent().is_some());
 
         let mut bad_wire = s.to_wire(0);

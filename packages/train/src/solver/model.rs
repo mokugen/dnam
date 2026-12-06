@@ -147,8 +147,6 @@ pub struct SonaModelF64 {
     pub phasor_stereo_phase: [f64; 4],
     /// Stage-level `Op-T` dry pass-through mix `[-2.0, 2.0]` (`1.0` canonical).
     pub tank_dry_mix: f64,
-    /// Legacy tier-oversampling parsimony flag (`SONA v4.0` executes all tiers at `2×` `HbFir15`).
-    pub oversample_upper_tiers_2x: bool,
     /// Independent Pass-3 per-tier readout + convolver prefix overrides `[Lite..Ultra]`.
     pub tier_overrides: [Option<Box<TierReadoutPrefixF64>>; 4],
     /// Per-tier flags indicating whether `SONA_META_CONVOLVER_PREFIX_OVERRIDES` is needed.
@@ -231,7 +229,6 @@ impl SonaModelF64 {
             opt_to_lr: [[0.0; 2]; 16],
             phasor_stereo_phase: [0.0; 4],
             tank_dry_mix: 1.0,
-            oversample_upper_tiers_2x: true,
             tier_overrides: [None, None, None, None],
             prefix_override_needed: [false; 4],
             stage_latent_mods: SonaStageLatentModsF64::default(),

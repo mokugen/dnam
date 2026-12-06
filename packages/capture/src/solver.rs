@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! `SONA v3.0` Capture Solver Orchestration & Canonical `dnam-train` / Bézout Re-exports.
+//! `SONA v4.0` Capture Solver Orchestration & Canonical `dnam-train` Re-exports.
 
 pub mod progress;
 pub mod stage_a_probe;
@@ -43,7 +43,7 @@ pub use stage_d_audit::{
 };
 pub use stages::write_inline_cp1_if_fits;
 
-/// Quality vs. wall-clock stopping policy for the `v3` Matryoshka solver.
+/// Quality vs. wall-clock stopping policy for the `v4.0` Matryoshka solver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SolverQualityMode {
     /// Default: optimize every tier and candidate until relative improvement reaches genuine
@@ -96,7 +96,7 @@ impl ComputeBackendPreference {
     }
 }
 
-/// Tuning options for the `v3` 4-Stage Analytical Pipeline (`Stage A..D`).
+/// Tuning options for the `v4.0` 4-Stage Analytical Pipeline (`Stage A..D`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SolverOptions {
     /// Stage A anchor-stem lifting configuration (`preserve_existing_backbone` for white-box oracles).
@@ -206,7 +206,7 @@ pub fn resolve_eval_active_len(
         .iter()
         .rposition(|&[l, r]| l.abs() > 1.0e-6 || r.abs() > 1.0e-6)
         .map_or(avail, |idx| (idx + 1).min(avail));
-    let min_eval = canonical_besr_warmup(avail).saturating_add(64);
+    let min_eval = canonical_eval_warmup(avail).saturating_add(64);
     let tail_wet_silent = wet_lr.is_none_or(|wet| {
         wet[last_active_dry..avail]
             .iter()
@@ -224,7 +224,7 @@ pub fn resolve_eval_active_len(
 
 /// Computes canonical post-warmup offset matching Stage D certification gates (`512` on `>= 2,048` frames).
 #[must_use]
-pub const fn canonical_besr_warmup(n_frames: usize) -> usize {
+pub const fn canonical_eval_warmup(n_frames: usize) -> usize {
     if n_frames > 64 {
         let q = n_frames / 4;
         if q < 512 { q } else { 512 }

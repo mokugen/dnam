@@ -1,4 +1,4 @@
-//! Helpers for validating `DNPL` `dbin_prefix` extents and assembling unsealed `v3.0` Open `.dnam`
+//! Helpers for validating `DNPL` `dbin_prefix` extents and assembling unsealed `v4.0` Open `.dnam`
 //! containers (`ref[sec.drm.protected-inner-framing]`, `ref[container.dnam.open-layout]`).
 
 use alloc::vec::Vec;

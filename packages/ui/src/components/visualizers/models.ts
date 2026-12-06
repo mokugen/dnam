@@ -1,32 +1,32 @@
 import { clampNumber } from "../../lib/utils.js";
 
 /**
- * Evaluates the 1x B-Spline PolyADAA vs Naive waveshaper aliasing suppression (in dB).
+ * Evaluates the AlgADAA1 vs Naive waveshaper aliasing suppression (in dB).
  */
-export function computePolyAdaaMetrics(
+export function computeAlgAdaaMetrics(
   drive: number,
   freqHz: number,
 ): {
-  readonly bsplineSuppressionDb: number;
+  readonly adaaSuppressionDb: number;
   readonly postExtrapolationSpikeDb: number;
   readonly samplePairWeights: readonly [number, number];
 } {
   const safeDrive = clampNumber(drive, 0.5, 10.0);
   const safeFreq = clampNumber(freqHz, 100.0, 12_000.0);
   const normFreq = safeFreq / 24_000.0;
-  const bsplineSuppressionDb = 38.87 - 4.2 * normFreq * Math.log1p(safeDrive);
+  const adaaSuppressionDb = 38.87 - 4.2 * normFreq * Math.log1p(safeDrive);
   const postExtrapolationSpikeDb = 9.54 * normFreq;
   return {
-    bsplineSuppressionDb,
+    adaaSuppressionDb,
     postExtrapolationSpikeDb,
     samplePairWeights: [0.875, 0.125] as const,
   };
 }
 
 /**
- * Evaluates Radial-Polar vs Cartesian mid-sweep pole interpolation on the unit disk.
+ * Evaluates Log-Polar ParaLRU vs Cartesian mid-sweep pole interpolation on the unit disk.
  */
-export function computeRgLruInterpolation(
+export function computeParaLruInterpolation(
   radius: number,
   angleDeltaRad: number,
   blend: number,
@@ -56,9 +56,9 @@ export function computeRgLruInterpolation(
 }
 
 /**
- * Evaluates the 128-sample raised-cosine dual-pointer crossfade weights for UFDN switch jumps.
+ * Evaluates the 128-sample raised-cosine dual-pointer crossfade weights for Op-T switch jumps.
  */
-export function computeUfdnCrossfadeWeights(sampleIndex: number): {
+export function computeOpTCrossfadeWeights(sampleIndex: number): {
   readonly fadeOutWeight: number;
   readonly fadeInWeight: number;
   readonly unitySlopeAtOrigin: number;

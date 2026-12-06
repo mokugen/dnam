@@ -13,7 +13,7 @@ use dnam_vm::math::DefaultMathBackend;
 
 use super::{ALL_TIERS, map_stage_err};
 use crate::metrics::TargetRepeatabilityProfile;
-use crate::solver::canonical_besr_warmup;
+use crate::solver::canonical_eval_warmup;
 
 fn resolve_coherence_params(
     rep_profiles: Option<[TargetRepeatabilityProfile; 2]>,
@@ -105,7 +105,7 @@ pub(super) fn eval_tier_fast_cert(
     vm.process_block(&in_l, &in_r, &mut out_l, &mut out_r)
         .map_err(map_stage_err)?;
 
-    let warmup = canonical_besr_warmup(n).min(n.saturating_sub(1));
+    let warmup = canonical_eval_warmup(n).min(n.saturating_sub(1));
     if n <= warmup + 8 {
         return Ok(None);
     }
@@ -187,7 +187,7 @@ pub(super) fn eval_tier_fast_cert(
 }
 
 #[cfg(test)]
-pub(super) fn eval_tier_esr_db(
+pub(super) fn eval_tier_phase_lock_db(
     dnam_bin: &[u8],
     tier: Tier,
     mono_out: bool,
@@ -209,7 +209,7 @@ pub(super) fn eval_all_four_tier_fast_cert(
     wet_lr: &[[f32; 2]],
 ) -> Result<[Option<UattFastCertMetrics>; 4], DnamError> {
     let n = dry_lr.len().min(wet_lr.len());
-    let warmup = canonical_besr_warmup(n).min(n.saturating_sub(1));
+    let warmup = canonical_eval_warmup(n).min(n.saturating_sub(1));
     let mut cache = if n > warmup + 8 {
         let keep_in_r = dual_in || !mono_out;
         let dry_mid: Vec<f64> = dry_lr[warmup..n]
@@ -243,7 +243,7 @@ pub(super) fn eval_all_four_tier_fast_cert(
     Ok(out)
 }
 
-pub(super) fn eval_all_four_tier_esr_db(
+pub(super) fn eval_all_four_tier_phase_lock_db(
     dnam_bin: &[u8],
     mono_out: bool,
     dual_in: bool,
@@ -263,9 +263,8 @@ mod tests {
     use std::f64::consts::TAU;
 
     #[test]
-    fn test_eval_tier_esr_db_mono_uses_live_1x_without_bounce_delay() {
+    fn test_eval_tier_phase_lock_db_mono_uses_live_2x_without_bounce_delay() {
         let mut model = SonaModelF64::new(48_000.0);
-        model.oversample_upper_tiers_2x = false;
         model.active_fir_taps = Tier::Ultra.early_fir_taps();
         model.pre_conv_u_gain = [1.0, 1.0];
         model.direct_s2_u_gain = [0.0, 0.0];
@@ -312,10 +311,10 @@ mod tests {
             .collect();
 
         for tier in ALL_TIERS {
-            let esr = eval_tier_esr_db(&bin, tier, true, false, &dry, &wet).unwrap();
+            let phase_lock = eval_tier_phase_lock_db(&bin, tier, true, false, &dry, &wet).unwrap();
             assert!(
-                esr < -38.0,
-                "mono 1->1 eval_tier_esr_db on {tier:?} must match Live 2x HB-FIR response without 4x bounce delay (got {esr:.2} dB)"
+                phase_lock < -38.0,
+                "mono 1->1 eval_tier_phase_lock_db on {tier:?} must match Live 2x HB-FIR response without 4x bounce delay (got {phase_lock:.2} dB)"
             );
         }
     }

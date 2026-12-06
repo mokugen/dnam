@@ -95,8 +95,8 @@ describe("RotaryKnob, DiscreteSwitch, and StatusBadges", () => {
       <div>
         <AccelerationBadge backend="arm-sme" />
         <AccelerationBadge backend="wasm-simd128" />
-        <StabilityAuditBadge maxRgLruRadius={0.991} ufdnLyapunovMargin={0.04} mahalanobisR2={0.8} />
-        <StabilityAuditBadge maxRgLruRadius={0.991} ufdnLyapunovMargin={0.04} mahalanobisR2={6.5} />
+        <StabilityAuditBadge maxPoleRadius={0.991} loopStabilityMargin={0.04} mahalanobisR2={0.8} />
+        <StabilityAuditBadge maxPoleRadius={0.991} loopStabilityMargin={0.04} mahalanobisR2={6.5} />
       </div>,
     );
 

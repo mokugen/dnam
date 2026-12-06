@@ -384,11 +384,11 @@ fn worst_stereo_report(
 ) -> TierCertificationReport {
     TierCertificationReport {
         tier: l.tier,
-        besr_db: l.besr_db.max(r.besr_db),
-        band_besr_db: [
-            l.band_besr_db[0].max(r.band_besr_db[0]),
-            l.band_besr_db[1].max(r.band_besr_db[1]),
-            l.band_besr_db[2].max(r.band_besr_db[2]),
+        phase_lock_db: l.phase_lock_db.max(r.phase_lock_db),
+        macro_phase_lock_db: [
+            l.macro_phase_lock_db[0].max(r.macro_phase_lock_db[0]),
+            l.macro_phase_lock_db[1].max(r.macro_phase_lock_db[1]),
+            l.macro_phase_lock_db[2].max(r.macro_phase_lock_db[2]),
         ],
         dyn_env_db: l.dyn_env_db.max(r.dyn_env_db),
         ltas_max_db: l.ltas_max_db.max(r.ltas_max_db),

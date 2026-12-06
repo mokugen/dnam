@@ -1,4 +1,4 @@
-import type { TriPhysicsDomain } from "../../tokens.js";
+import type { SonaSignalDomain } from "../../tokens.js";
 import type { DiscreteSwitchOption } from "../controls/DiscreteSwitch.js";
 
 export interface RackParameterDescriptor {
@@ -11,7 +11,7 @@ export interface RackParameterDescriptor {
   readonly observedMin?: number | undefined;
   readonly observedMax?: number | undefined;
   readonly unit?: string | undefined;
-  readonly domain: TriPhysicsDomain;
+  readonly domain: SonaSignalDomain;
 }
 
 export interface RackSwitchDescriptor {

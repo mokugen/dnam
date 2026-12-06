@@ -1,8 +1,8 @@
 # `@dnam-project/dnam` — Idiomatic TypeScript 7, Node.js 26 N-API v10 & WebAudio SDK
 
-**`@dnam-project/dnam`** is the official TypeScript 7.0, Node.js 26 LTS (`N-API v10`), and Browser WebAssembly `SIMD128` / WebAudio `AudioWorklet` SDK for the **Dynamic Neural Audio Modeler (DNAM / `SONA` `v3.0`)** architecture ([`docs/specs/sdks/typescript_sdk.md`](../../docs/specs/sdks/typescript_sdk.md), [`docs/specs/architecture/sona_architecture.md`](../../docs/specs/architecture/sona_architecture.md), [`ADR-0013`](../../docs/adr/0013-typescript-sdk-architecture-and-dual-target-runtime.md), [`ADR-0022`](../../docs/adr/0022-sona-state-space-operator-and-webgpu-architecture.md)):
+**`@dnam-project/dnam`** is the official TypeScript 7.0, Node.js 26 LTS (`N-API v10`), and Browser WebAssembly `SIMD128` / WebAudio `AudioWorklet` SDK for the **Dynamic Neural Audio Modeler (DNAM / `SONA` `v4.0`)** architecture ([`docs/specs/sdks/typescript_sdk.md`](../../docs/specs/sdks/typescript_sdk.md), [`docs/specs/architecture/sona_architecture.md`](../../docs/specs/architecture/sona_architecture.md), [`ADR-0013`](../../docs/adr/0013-typescript-sdk-architecture-and-dual-target-runtime.md), [`ADR-0022`](../../docs/adr/0022-sona-state-space-operator-and-webgpu-architecture.md)):
 
-1. **Zero Runtime Dependencies (`0 KB` JS validator overhead):** 100% of DSP, ZOH sample-rate rescaling, 3-Phase control clamping, Lobatto calibration inversion, `v3.0` `"sona"` `zerocopy` `.dnam` schema validation, RFC 8785 JCS canonicalization, `uplo='U'` Gram packing, and `Ed25519`/`X25519`/`ChaCha20-Poly1305` provenance logic delegates directly to compiled Rust (`dnam-engine` and `dnam-capture`).
+1. **Zero Runtime Dependencies (`0 KB` JS validator overhead):** 100% of DSP, ZOH sample-rate rescaling, 3-Phase control clamping, Lobatto calibration inversion, `v4.0` `"sona"` `zerocopy` `.dnam` schema validation, RFC 8785 JCS canonicalization, `uplo='U'` Gram packing, and `Ed25519`/`X25519`/`ChaCha20-Poly1305` provenance logic delegates directly to compiled Rust (`dnam-engine` and `dnam-capture`).
 2. **Unified Dual-Target Rust Core (`dnam-js`) + Browser `WebGPU` (`Phase 6`):**
    - **Node.js 26 LTS (`N-API v10`):** Zero-copy `Float32Array`, `Float64Array`, and `Uint8Array` slices backed by hardware `ARM64 NEON` / `x86_64 AVX2+FMA` SIMD plus libuv worker-pool `processAsync(...)`.
    - **Browser / Edge (`wasm32-unknown-unknown` `+simd128` + `navigator.gpu`):** Synchronous and streaming WASM instantiation (`initWasm`) with persistent pre-allocated linear-memory scratch rings (`0` per-block allocations), plus upcoming `Phase 6` optional browser `navigator.gpu` (`32-bit WebGPU`) training submitting checked-in `.wgsl` kernels (`0 KB` added to `dnam.wasm`, `WasmSimd128` fallback).
@@ -89,9 +89,9 @@ dnamNode.tempo.set({ bpm: 128, subdivision: "1/8" });
 
 ---
 
-## 3. `SONA` `v3.0` Target Real-Time & Browser Memory Envelope (`48 kHz`, `128`-Frame Block = `2,666.7 us`)
+## 3. `SONA` `v4.0` Target Real-Time & Browser Memory Envelope (`48 kHz`, `128`-Frame Block = `2,666.7 us`)
 
-`SONA` `v3.0` per-tier `Node.js` `N-API` and `WASM SIMD128` latencies will be benchmarked via `moon run js:bench` once `Phase 3 (Gate 0b)` locks compile-time `const` tier shapes (`LiteSpec..UltraSpec`) and `Phase 6` integrates `v3.0` `zerocopy` containers and browser `navigator.gpu` training:
+`SONA` `v4.0` per-tier `Node.js` `N-API` and `WASM SIMD128` latencies are benchmarked via `moon run js:bench` with `const` tier shapes (`LiteSpec..UltraSpec`), `v4.0` `zerocopy` containers, and `navigator.gpu` / CPU training:
 
 | Runtime Path | Scope | Target Budget / Memory Ceiling |
 | :--- | :--- | :--- |

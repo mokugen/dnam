@@ -1,6 +1,6 @@
 //! Inner Pass-3 nested `VarPro` stereo readout solver pipeline (`ro_pole_48k` 1-D sweep,
 //! `G_ERB` 36-band whitening, coherence gating, per-tier `Op-T` / `EMR` / `ERB-36 KKT`
-//! refinement, inheritance gating, and `2× -> 1×` fallback).
+//! refinement, inheritance gating, and unwhitened narrowband fallback).
 
 use crate::control::stability::MAX_RO_POLE_48K_F64;
 use crate::error::TrainError;
@@ -26,10 +26,9 @@ use super::tier_gate;
 use super::tier_opt_sol::{TierOptChannelSol, TierOptSolveInputs, solve_tier_opt_channel_sol};
 use super::{Pass3VarProOptions, Pass3VarProReport};
 
-mod os2x_fallback;
+mod unwhitened_and_incoherent;
 
-pub(super) use os2x_fallback::run_pass3_varpro_readout_with_os2x_fallback;
-use os2x_fallback::{
+use unwhitened_and_incoherent::{
     assemble_with_cpu_fallback, compute_stat_gram_digest, raw_target_variance,
     reset_fset_ro_hp_cols, run_incoherent_preserve_pass2, should_prefer_unwhitened_pass3,
     should_try_unwhitened_fallback,
@@ -830,7 +829,6 @@ mod tests {
         }
         let runner = TrainRunner::cpu();
         let mut model = crate::solver::model::SonaModelF64::new(sr);
-        model.oversample_upper_tiers_2x = true;
         model.active_fir_taps = 4;
         model.core_quads[0].tone_dir = [1.0, 0.0, 0.0, 0.0];
         model.core_quads[0].adaa_drive = [0.5; 4];

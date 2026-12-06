@@ -1,18 +1,18 @@
+import { AlgAdaaVisualizer } from "./AlgAdaaVisualizer.js";
 import { ClampAuditVisualizer } from "./ClampAuditVisualizer.js";
 import { ControlBusVisualizer } from "./ControlBusVisualizer.js";
 import { KroneckerResumeVisualizer } from "./KroneckerResumeVisualizer.js";
-import { ModulatedUfdnVisualizer } from "./ModulatedUfdnVisualizer.js";
-import { PolyAdaaVisualizer } from "./PolyAdaaVisualizer.js";
-import { RgLruPoleVisualizer } from "./RgLruPoleVisualizer.js";
+import { OpTTransportVisualizer } from "./OpTTransportVisualizer.js";
+import { ParaLruPoleVisualizer } from "./ParaLruPoleVisualizer.js";
 import { TrainerTelemetryVisualizer } from "./TrainerTelemetryVisualizer.js";
 import { ZohRescalerVisualizer } from "./ZohRescalerVisualizer.js";
 
 export default {
-  "1. Core 1: 1x B-Spline PolyADAA": <PolyAdaaVisualizer />,
-  "2. Core 1: Radial-Polar RG-LRU Pole Trajectory": <RgLruPoleVisualizer />,
-  "3. Core 2: Modulated UFDN Dual-Tap Crossfade": <ModulatedUfdnVisualizer />,
+  "1. Op-N: AlgADAA1 Bounded Saturator": <AlgAdaaVisualizer />,
+  "2. Op-N: Log-Polar ParaLRU Pole Trajectory": <ParaLruPoleVisualizer />,
+  "3. Op-T: Time-Varying Transport Crossfade": <OpTTransportVisualizer />,
   "4. Control Bus: Lobatto HDMR-FM & 3 kHz LFO": <ControlBusVisualizer />,
-  "5. Iterative Resume: Surrogate Delay & Kronecker": <KroneckerResumeVisualizer />,
+  "5. Iterative Resume: Surrogate Delay & STAT": <KroneckerResumeVisualizer />,
   "6. Stability Registry: Mahalanobis Trust Region": <ClampAuditVisualizer />,
   "7. Container: Continuous-Time ZOH Rescaler": <ZohRescalerVisualizer />,
   "8. Trainer Internals: LTAS & Kautz Telemetry": <TrainerTelemetryVisualizer />,

@@ -218,7 +218,6 @@ pub(super) struct SpectralBusCandSpec<'a> {
     pub warmup: usize,
     pub pivot_hz: f64,
     pub clear_non_bus_core: bool,
-    pub os2x: bool,
     pub skip_spectral_refine: bool,
 }
 
@@ -229,7 +228,6 @@ pub(super) fn solve_spectral_bus_candidate(
     cache: &mut UattCertTargetCache,
 ) -> Result<(SonaModelF64, [UattFastCertMetrics; 2]), DnamError> {
     let mut cand = base.clone();
-    cand.oversample_upper_tiers_2x = spec.os2x;
     let lane_mask = configure_spectral_bus_lanes(&mut cand, spec.pivot_hz, spec.clear_non_bus_core);
     cand.tier_overrides = [None, None, None, None];
     cand.prefix_override_needed = [false; 4];
@@ -267,7 +265,7 @@ mod tests {
     use std::f64::consts::TAU;
 
     #[test]
-    fn test_spectral_bus_builder_os2x_matches_4x_drive_and_pole45_switch() {
+    fn test_spectral_bus_builder_matches_4x_drive_and_pole45_switch() {
         let n = 4_096_usize;
         let sr = 48_000.0_f64;
         let mut dry = vec![0.0_f32; n];
@@ -314,7 +312,6 @@ mod tests {
         let runner = TrainRunner::cpu();
         let mut model = run_pass1_probe(&in_l, &in_l, &tgt_l, &tgt_l, sr, 256, 32)
             .map_or_else(|_| SonaModelF64::new(sr), |p| p.1);
-        model.oversample_upper_tiers_2x = true;
         let _ = run_pass2_optimize(
             &runner,
             &mut model,
@@ -336,20 +333,6 @@ mod tests {
         );
         let mut cache = new_spectral_bus_uatt_cache(&pairs, 256, sr).unwrap();
         let base_uatt = eval_vm_lite_ultra_uatt(&model, &pairs, 256, &mut cache).unwrap();
-        let (cand2_1x, u2_1x) = solve_spectral_bus_candidate(
-            &runner,
-            &model,
-            SpectralBusCandSpec {
-                pairs: &pairs,
-                warmup: 256,
-                pivot_hz: 4_500.0,
-                clear_non_bus_core: false,
-                os2x: false,
-                skip_spectral_refine: true,
-            },
-            &mut cache,
-        )
-        .unwrap();
         let (cand2_2x, u2_2x) = solve_spectral_bus_candidate(
             &runner,
             &model,
@@ -358,7 +341,6 @@ mod tests {
                 warmup: 256,
                 pivot_hz: 4_500.0,
                 clear_non_bus_core: false,
-                os2x: true,
                 skip_spectral_refine: true,
             },
             &mut cache,
@@ -368,8 +350,7 @@ mod tests {
             u2_2x[0].phase_lock_db < -24.0
                 && u2_2x[1].phase_lock_db < -24.0
                 && u2_2x[1].tone_ltas_db < 1.0,
-            "os2x=true must clear Lite and Ultra < -24 dB & LTAS < 1.0: base={base_uatt:?}, u2_1x={u2_1x:?}, u2_2x={u2_2x:?}, ds1x={:?}, ds2x={:?}, pre2x={:?}, fir0_2x={:?}, wro0_2x={:?}",
-            cand2_1x.direct_s2_u_gain,
+            "2x spectral_bus must clear Lite and Ultra < -24 dB & LTAS < 1.0: base={base_uatt:?}, u2_2x={u2_2x:?}, ds2x={:?}, pre2x={:?}, fir0_2x={:?}, wro0_2x={:?}",
             cand2_2x.direct_s2_u_gain,
             cand2_2x.pre_conv_u_gain,
             &cand2_2x.fir_l[..4],
@@ -446,7 +427,7 @@ mod tests {
         let sw_m = cache_sw.eval_fast_cert_cached(&pred, &pred).unwrap();
         assert!(
             sw_m.phase_lock_db < -20.0,
-            "pole45 switch on os2x spectral_bus must clear -20 dB: sw_m={sw_m:?}, u2_1x={u2_1x:?}, u2_2x={u2_2x:?}"
+            "pole45 switch on 2x spectral_bus must clear -20 dB: sw_m={sw_m:?}, u2_2x={u2_2x:?}"
         );
 
         // Compare Stage C point_gn pass1_loss_and_reg (w_mse=0.0, w_dyn_env=0.25, n_adj=1024) on cand2_2x!
@@ -538,10 +519,10 @@ mod tests {
         )
         .unwrap();
         let ltas_u = certs[3].as_ref().unwrap().tone_ltas_db;
-        let besr_u = certs[3].as_ref().unwrap().phase_lock_db;
+        let phase_lock_u = certs[3].as_ref().unwrap().phase_lock_db;
         assert!(
-            besr_u < -24.0 && ltas_u < 1.0 && dec.core_quads[1].tone_lp[3].abs() > 0.5,
-            "Pass5 degraded spectral_bus: besr_u={besr_u}, ltas_u={ltas_u}, tone_lp={:?}, tier_lufs={:?}, certs={certs:?}",
+            phase_lock_u < -24.0 && ltas_u < 1.0 && dec.core_quads[1].tone_lp[3].abs() > 0.5,
+            "Pass5 degraded spectral_bus: phase_lock_u={phase_lock_u}, ltas_u={ltas_u}, tone_lp={:?}, tier_lufs={:?}, certs={certs:?}",
             dec.core_quads[1].tone_lp,
             p5.tier_lufs,
         );
@@ -766,7 +747,7 @@ mod tests {
             target_l: &sw24_l,
             target_r: &sw24_r,
         };
-        let w24 = crate::solver::canonical_besr_warmup(n24);
+        let w24 = crate::solver::canonical_eval_warmup(n24);
         let mut m_l3 = run_pass1_probe(p24.in_l, p24.in_r, p24.target_l, p24.target_r, sr, 128, 32)
             .unwrap()
             .1;

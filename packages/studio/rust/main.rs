@@ -31,8 +31,8 @@ fn prepare_studio_export() -> Result<String, String> {
     let dir = default_user_config_dir().join("exports");
     let path = write_private_studio_export_file(
         &dir,
-        "reference_tri_physics_mk1.dnam",
-        b"DNAM\x02\x00\x00\x00reference_tri_physics_mk1",
+        "reference_sona_v4_mk1.dnam",
+        b"DNAM\x04\x00\x00\x00reference_sona_v4_mk1",
         false,
     )
     .map_err(|e| e.to_string())?;
@@ -49,7 +49,7 @@ fn prepare_studio_report(app: tauri::AppHandle) -> Result<String, String> {
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>DNAM Tri-Physics Telemetry & 3-Phase Stability Audit Report</title>
+  <title>DNAM SONA v4.0 Telemetry & 3-Phase Stability Audit Report</title>
   <style>
     body { background: #020617; color: #f8fafc; font-family: system-ui, sans-serif; padding: 2rem; }
     .card { background: #0f172a; border: 1px solid #1e293b; border-radius: 0.75rem; padding: 1.5rem; max-width: 720px; }
@@ -59,11 +59,11 @@ fn prepare_studio_report(app: tauri::AppHandle) -> Result<String, String> {
 </head>
 <body>
   <div class="card">
-    <h1>DNAM Studio — Tri-Physics Convergence & Stability Report</h1>
+    <h1>DNAM Studio — SONA v4.0 Convergence & Stability Report</h1>
     <p><span class="badge">3-Phase Stability Audit PASS</span></p>
     <ul>
-      <li><strong>Model:</strong> Tri-Physics Reference Master MK1 (<code>reference_tri_physics_mk1</code>)</li>
-      <li><strong>Sweep 2 ESR Loss:</strong> -41.8 dB (Full Tier)</li>
+      <li><strong>Model:</strong> SONA v4.0 Reference Master MK1 (<code>reference_sona_v4_mk1</code>)</li>
+      <li><strong>Sweep 2 PhaseLock_dB:</strong> -41.8 dB (Full Tier)</li>
       <li><strong>Max Modal Pole Radius:</strong> 0.9914 (&le; 0.9995)</li>
       <li><strong>Feedback Matrix Spectral Norm:</strong> 0.9999 (&le; 1.0000)</li>
     </ul>

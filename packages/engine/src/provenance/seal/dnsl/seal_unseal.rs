@@ -1,4 +1,4 @@
-//! Canonical `v3.0` `.dnam-seal` (`b"DNSL"`) reader, verifier, and unsealer.
+//! Canonical `v4.0` `.dnam-seal` (`b"DNSL"`) reader, verifier, and unsealer.
 
 use alloc::vec::Vec;
 
@@ -672,7 +672,7 @@ fn maybe_decrypt_dme1_trailer<C: CryptoProvider>(
     Ok(Some(decrypted))
 }
 
-/// Verifies and decrypts a canonical `v3.0` `.dnam-seal` (`b"DNSL"`) envelope up to `max_supported_tier`
+/// Verifies and decrypts a canonical `v4.0` `.dnam-seal` (`b"DNSL"`) envelope up to `max_supported_tier`
 /// fail-closed against `crypto.marketplace_pubkey()` and `crypto.device_pubkey_x25519()`.
 pub fn unseal_dnsl_up_to_tier<C: CryptoProvider>(
     sealed_bytes: &[u8],
@@ -724,8 +724,8 @@ pub fn unseal_dnsl_up_to_tier<C: CryptoProvider>(
     })
 }
 
-/// Unseals a canonical `v3.0` `.dnam-seal` (`b"DNSL"`) envelope into a validated canonical
-/// `v3.0` plaintext `.dnam` container (`DnamPreambleWire`, `DnamDirectoryWire`, JCS header,
+/// Unseals a canonical `v4.0` `.dnam-seal` (`b"DNSL"`) envelope into a validated canonical
+/// `v4.0` plaintext `.dnam` container (`DnamPreambleWire`, `DnamDirectoryWire`, JCS header,
 /// `shared_extent`, `DCRC`, `Arena 0..retained`, and `DMU1`/`DMUE`), failing closed when
 /// `crypto.marketplace_pubkey()` is absent or verification fails.
 pub fn unseal_dnam_container<C: CryptoProvider>(

@@ -270,7 +270,6 @@ mod tests {
             .map(|i| 0.25 * ((i as f64) * 0.11).cos() - 0.08 * ((i as f64) * 0.19).sin())
             .collect();
         let mut base = SonaModelF64::new(sr);
-        base.oversample_upper_tiers_2x = false;
         base.direct_s2_u_gain = [0.6, 0.5];
         base.core_quads[0].tone_dir = [0.4; 4];
         base.core_quads[0].adaa_drive = [0.6; 4];

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Tier 3 integration parity tests verifying off-`48 kHz` (`44.1 / 48 / 96 / 192 / >192 kHz`)
-//! `Pass 1 -> Pass 3 -> Pass 5 -> SonaVm` realizable parity (`< -40 dB` BESR at
-//! `44.1 / 48 / 96 / 192 kHz` and `CatmullRomFallback` + `!os2x` above `192 kHz`).
+//! `Pass 1 -> Pass 3 -> Pass 5 -> SonaVm` realizable parity (`< -40 dB` `PhaseLock_dB`/ESR at
+//! `44.1 / 48 / 96 / 192 kHz` and `CatmullRomFallback` above `192 kHz`).
 
 use core::f64::consts::TAU;
 
@@ -61,7 +61,7 @@ fn render_vm_aligned(
     )
 }
 
-fn besr_db(tgt_l: &[f64], tgt_r: &[f64], pred_l: &[f64], pred_r: &[f64], w: usize) -> f64 {
+fn esr_db(tgt_l: &[f64], tgt_r: &[f64], pred_l: &[f64], pred_r: &[f64], w: usize) -> f64 {
     let n = tgt_l
         .len()
         .min(tgt_r.len())
@@ -205,25 +205,25 @@ fn test_pass3_non48k_zero_fir_realizable_vm_parity_c43_probe4() {
             )
             .unwrap();
             assert!(
-                p5.tier_reports[3].besr_db < -40.0,
-                "c43_probe4 @ {sr} Hz Ultra Pass5 besr_db={:.2} >= -40 dB",
-                p5.tier_reports[3].besr_db
+                p5.tier_reports[3].phase_lock_db < -40.0,
+                "c43_probe4 @ {sr} Hz Ultra Pass5 phase_lock_db={:.2} >= -40 dB",
+                p5.tier_reports[3].phase_lock_db
             );
             for tier in [Tier::Lite, Tier::Ultra] {
                 let (pl, pr) = render_vm_aligned(&p5.dnam_bin, tier, sr, &in_l, &in_r);
-                let db = besr_db(&tgt_l, &tgt_r, &pl, &pr, w);
+                let db = esr_db(&tgt_l, &tgt_r, &pl, &pr, w);
                 assert!(
                     db < -40.0,
-                    "c43_probe4 @ {sr} Hz {tier:?} VM besr_db={db:.2} >= -40 dB"
+                    "c43_probe4 @ {sr} Hz {tier:?} VM esr_db={db:.2} >= -40 dB"
                 );
             }
         } else {
             let bin = encode_model_to_dnam_bin(&cand, Pass5EmitConfig::default()).unwrap();
             let (pl, pr) = render_vm_aligned(&bin, Tier::Ultra, sr, &in_l, &in_r);
-            let db = besr_db(&tgt_l, &tgt_r, &pl, &pr, w);
+            let db = esr_db(&tgt_l, &tgt_r, &pl, &pr, w);
             assert!(
                 db < -40.0,
-                "c43_probe4 @ {sr} Hz (>192k !os2x) VM besr_db={db:.2} >= -40 dB"
+                "c43_probe4 @ {sr} Hz (>192k) VM esr_db={db:.2} >= -40 dB"
             );
         }
     }
@@ -279,23 +279,23 @@ fn test_pass3_non48k_fir_and_kautz_realizable_vm_parity_c43_probe2() {
             )
             .unwrap();
             assert!(
-                p5.tier_reports[3].besr_db < -40.0,
-                "c43_probe2 @ {sr} Hz Ultra Pass5 besr_db={:.2} >= -40 dB",
-                p5.tier_reports[3].besr_db
+                p5.tier_reports[3].phase_lock_db < -40.0,
+                "c43_probe2 @ {sr} Hz Ultra Pass5 phase_lock_db={:.2} >= -40 dB",
+                p5.tier_reports[3].phase_lock_db
             );
             let (pl, pr) = render_vm_aligned(&p5.dnam_bin, Tier::Ultra, sr, &in_l, &in_r);
-            let db = besr_db(&tgt_l, &tgt_r, &pl, &pr, w);
+            let db = esr_db(&tgt_l, &tgt_r, &pl, &pr, w);
             assert!(
                 db < -40.0,
-                "c43_probe2 @ {sr} Hz Ultra VM besr_db={db:.2} >= -40 dB"
+                "c43_probe2 @ {sr} Hz Ultra VM esr_db={db:.2} >= -40 dB"
             );
         } else {
             let bin = encode_model_to_dnam_bin(&cand, Pass5EmitConfig::default()).unwrap();
             let (pl, pr) = render_vm_aligned(&bin, Tier::Ultra, sr, &in_l, &in_r);
-            let db = besr_db(&tgt_l, &tgt_r, &pl, &pr, w);
+            let db = esr_db(&tgt_l, &tgt_r, &pl, &pr, w);
             assert!(
                 db < -35.0,
-                "c43_probe2 @ {sr} Hz (>192k CatmullRomFallback) VM besr_db={db:.2} >= -35 dB"
+                "c43_probe2 @ {sr} Hz (>192k CatmullRomFallback) VM esr_db={db:.2} >= -35 dB"
             );
         }
     }
@@ -395,15 +395,15 @@ fn test_pass1_to_pass3_to_vm_steep_lti_450_800hz_across_rates() {
         )
         .unwrap();
         let (vm_l, vm_r) = render_vm_aligned(&p5.dnam_bin, Tier::Ultra, sr, &in_l, &in_r);
-        let parity_db = besr_db(p2_buf.pred_l(), p2_buf.pred_r(), &vm_l, &vm_r, w);
+        let parity_db = esr_db(p2_buf.pred_l(), p2_buf.pred_r(), &vm_l, &vm_r, w);
         assert!(
             parity_db < -40.0,
             "steep 450..800Hz Pass2/Pass3<->VM parity @ {sr} Hz parity_db={parity_db:.2} >= -40 dB"
         );
         assert!(
-            p5.tier_reports[3].besr_db < -10.0,
-            "steep 450..800Hz Pass1->Pass3->VM @ {sr} Hz besr_db={:.2} >= -10 dB",
-            p5.tier_reports[3].besr_db
+            p5.tier_reports[3].phase_lock_db < -10.0,
+            "steep 450..800Hz Pass1->Pass3->VM @ {sr} Hz phase_lock_db={:.2} >= -10 dB",
+            p5.tier_reports[3].phase_lock_db
         );
     }
 }

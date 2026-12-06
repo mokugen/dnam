@@ -22,10 +22,10 @@ export interface TrainingEpochPoint {
   readonly epoch: number;
   readonly totalEpochs: number;
   readonly stage: string;
-  readonly esrLoss: number;
+  readonly compositeLoss: number;
   readonly dynEnvDb: number;
-  readonly maxRgLruRadius: number;
-  readonly ufdnSpectralNorm: number;
+  readonly maxPoleRadius: number;
+  readonly loopSpectralNorm: number;
 }
 
 export interface TrainingTimelineView {

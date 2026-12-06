@@ -29,7 +29,7 @@ use crate::metrics::{build_fidelity_advisory_report, to_engine_tier_fidelity_pro
 use crate::proj::bundle::sync_manifest_transport_delay_history;
 use crate::proj::schema::{DnamProjManifest, SolverTelemetrySummary};
 use crate::proj::verify_dnam_bin_zero_dc;
-use crate::solver::canonical_besr_warmup;
+use crate::solver::canonical_eval_warmup;
 
 const ALL_TIERS: [Tier; 4] = [Tier::Lite, Tier::Full, Tier::Pro, Tier::Ultra];
 
@@ -84,8 +84,8 @@ impl StageDAuditOptions {
 pub struct StageDSolveOutput {
     /// Wall-clock Stage D execution time in milliseconds.
     pub elapsed_ms: f32,
-    /// Post-warmup `[Lite, Full, Pro, Ultra]` `StarCenter` ESR in dB.
-    pub tier_esr_db: [f32; 4],
+    /// Post-warmup `[Lite, Full, Pro, Ultra]` `StarCenter` `PhaseLock_dB` in dB.
+    pub tier_phase_lock_db: [f32; 4],
     /// Post-warmup `[Lite, Full, Pro, Ultra]` `StarCenter` integrated loudness in LUFS.
     pub tier_lufs: [f64; 4],
 }
@@ -142,7 +142,7 @@ pub fn compute_integrated_lufs(samples_lr: &[[f32; 2]], sample_rate_hz: u32) -> 
     compute_itu_bs1770_lufs(&l, &r, sr, 0)
 }
 
-fn eval_rendered_esr_db(
+fn eval_rendered_phase_lock_db(
     out_l: &[f32],
     out_r: &[f32],
     dry_lr: Option<&[[f32; 2]]>,
@@ -232,7 +232,7 @@ fn eval_tiers_via_vm(
     dnam_bin: &[u8],
     inputs: &VmEvalInputs<'_>,
     tier_lufs: &mut [f64; 4],
-    tier_esr_db: &mut [f32; 4],
+    tier_phase_lock_db: &mut [f32; 4],
 ) -> Result<Option<[UattTierSummary; 4]>, DnamError> {
     let VmEvalInputs {
         dry_lr,
@@ -310,10 +310,10 @@ fn eval_tiers_via_vm(
             let summary = eval
                 .evaluate_with_workspace(tier, &mdl_l, &mdl_r, false, ws)
                 .map_err(map_stage_err)?;
-            tier_esr_db[t_idx] = summary.domains.phase_lock_db as f32;
+            tier_phase_lock_db[t_idx] = summary.domains.phase_lock_db as f32;
             summaries.push(summary);
         } else if let Some(wet_slice) = star_wet_lr {
-            tier_esr_db[t_idx] = eval_rendered_esr_db(
+            tier_phase_lock_db[t_idx] = eval_rendered_phase_lock_db(
                 out_l,
                 out_r,
                 Some(&dry_lr[..len]),
@@ -333,8 +333,8 @@ pub struct StageDFinalizeInputs<'a> {
     pub dry_lr: &'a [[f32; 2]],
     /// Optional aligned `StarCenter` target wet frames `[L, R]` (required for `Path 2` trims).
     pub star_wet_lr: Option<&'a [[f32; 2]]>,
-    /// Fallback per-tier `bESR` values when no audio evaluation window is supplied.
-    pub fallback_esr: Option<[f32; 4]>,
+    /// Fallback per-tier `PhaseLock_dB` values when no audio evaluation window is supplied.
+    pub fallback_phase_lock: Option<[f32; 4]>,
     /// Prior Stage A/B/C cumulative solver wall time in milliseconds.
     pub prior_solve_ms: f32,
     /// Stage D audit mode (`PATH2_FULL` vs `PATH1_HEAD_ONLY`).
@@ -354,7 +354,7 @@ pub fn finalize_stage_d_and_audit_with_panama_rows(
 ) -> Result<StageDSolveOutput, DnamError> {
     let dry_lr = inputs.dry_lr;
     let star_wet_lr = inputs.star_wet_lr;
-    let fallback_esr = inputs.fallback_esr;
+    let fallback_phase_lock = inputs.fallback_phase_lock;
     let prior_solve_ms = inputs.prior_solve_ms;
     let audit_opts = inputs.audit_opts;
     let panama_sample_rows = inputs.panama_sample_rows;
@@ -376,10 +376,10 @@ pub fn finalize_stage_d_and_audit_with_panama_rows(
     let dual_in = manifest.base.io_config.inputs >= 2;
     let raw_n_eval = star_wet_lr.map_or(dry_lr.len(), |w| dry_lr.len().min(w.len()));
     let n_eval = crate::solver::resolve_eval_active_len(manifest, dry_lr, star_wet_lr, raw_n_eval);
-    let warmup = canonical_besr_warmup(n_eval).min(n_eval.saturating_sub(1));
+    let warmup = canonical_eval_warmup(n_eval).min(n_eval.saturating_sub(1));
 
     let mut tier_lufs = [-120.0_f64; 4];
-    let mut tier_esr_db = fallback_esr.unwrap_or([0.0; 4]);
+    let mut tier_phase_lock_db = fallback_phase_lock.unwrap_or([0.0; 4]);
     let mut uatt_summaries: Option<[UattTierSummary; 4]> = None;
 
     if audit_opts.reemit_pass5_backbone
@@ -414,7 +414,7 @@ pub fn finalize_stage_d_and_audit_with_panama_rows(
         *dnam_bin = res.dnam_bin;
         tier_lufs = res.tier_lufs;
         for (t, rep) in res.tier_reports.iter().enumerate() {
-            tier_esr_db[t] = rep.besr_db as f32;
+            tier_phase_lock_db[t] = rep.phase_lock_db as f32;
         }
         let dry_mid: Vec<f64> = in_l[warmup..n_eval]
             .iter()
@@ -438,7 +438,7 @@ pub fn finalize_stage_d_and_audit_with_panama_rows(
             let s = eval
                 .evaluate_with_workspace(tier, &ml[warmup..end], &mr[warmup..end], false, &mut ws)
                 .map_err(map_stage_err)?;
-            tier_esr_db[t_idx] = s.domains.phase_lock_db as f32;
+            tier_phase_lock_db[t_idx] = s.domains.phase_lock_db as f32;
             tier_vec.push(s);
         }
         uatt_summaries = <[UattTierSummary; 4]>::try_from(tier_vec).ok();
@@ -448,7 +448,7 @@ pub fn finalize_stage_d_and_audit_with_panama_rows(
         } else {
             n_eval
         };
-        let eval_warmup = canonical_besr_warmup(eval_len).min(eval_len.saturating_sub(1));
+        let eval_warmup = canonical_eval_warmup(eval_len).min(eval_len.saturating_sub(1));
         if eval_len > eval_warmup + 8 {
             uatt_summaries = eval_tiers_via_vm(
                 dnam_bin,
@@ -461,7 +461,7 @@ pub fn finalize_stage_d_and_audit_with_panama_rows(
                     dual_in,
                 },
                 &mut tier_lufs,
-                &mut tier_esr_db,
+                &mut tier_phase_lock_db,
             )?;
         }
     }
@@ -498,13 +498,13 @@ pub fn finalize_stage_d_and_audit_with_panama_rows(
     manifest.solver_telemetry = Some(SolverTelemetrySummary {
         active_stem_count,
         total_solve_ms: (prior_solve_ms + stage_d_ms).max(0.0),
-        tier_esr_db,
+        tier_phase_lock_db,
         fidelity_advisory,
     });
 
     Ok(StageDSolveOutput {
         elapsed_ms: stage_d_ms,
-        tier_esr_db,
+        tier_phase_lock_db,
         tier_lufs,
     })
 }
@@ -516,7 +516,7 @@ pub fn finalize_stage_d_and_audit(
     dnam_bin: &mut Vec<u8>,
     dry_lr: &[[f32; 2]],
     star_wet_lr: Option<&[[f32; 2]]>,
-    fallback_esr: Option<[f32; 4]>,
+    fallback_phase_lock: Option<[f32; 4]>,
     prior_solve_ms: f32,
     audit_opts: StageDAuditOptions,
 ) -> Result<StageDSolveOutput, DnamError> {
@@ -526,7 +526,7 @@ pub fn finalize_stage_d_and_audit(
         StageDFinalizeInputs {
             dry_lr,
             star_wet_lr,
-            fallback_esr,
+            fallback_phase_lock,
             prior_solve_ms,
             audit_opts,
             panama_sample_rows: &[],
@@ -579,22 +579,22 @@ mod tests {
             StageDAuditOptions::PATH1_HEAD_ONLY,
         )
         .expect("stage d path 1 should succeed");
-        assert_eq!(head_only.tier_esr_db, [-20.0; 4]);
+        assert_eq!(head_only.tier_phase_lock_db, [-20.0; 4]);
     }
 
     #[test]
     fn test_stage_d_helpers_mono_vm_eval_and_invalid_bin() {
         assert!(compute_integrated_lufs(&[[f32::NAN, f32::INFINITY]; 16], 4_000).is_finite());
         assert_eq!(
-            eval_rendered_esr_db(&[0.1; 4], &[0.1; 4], None, &[[0.1; 2]; 4], true, 8),
+            eval_rendered_phase_lock_db(&[0.1; 4], &[0.1; 4], None, &[[0.1; 2]; 4], true, 8),
             0.0
         );
         assert_eq!(
-            eval_rendered_esr_db(&[0.0; 16], &[0.0; 16], None, &[[0.0; 2]; 16], false, 4),
+            eval_rendered_phase_lock_db(&[0.0; 16], &[0.0; 16], None, &[[0.0; 2]; 16], false, 4),
             -120.0
         );
         assert_eq!(
-            eval_rendered_esr_db(&[0.2; 16], &[0.2; 16], None, &[[0.0; 2]; 16], true, 4),
+            eval_rendered_phase_lock_db(&[0.2; 16], &[0.2; 16], None, &[[0.0; 2]; 16], true, 4),
             0.0
         );
 
@@ -635,7 +635,7 @@ mod tests {
             StageDAuditOptions::PATH1_HEAD_ONLY,
         )
         .unwrap();
-        assert!(out.tier_esr_db.iter().all(|v| v.is_finite()));
+        assert!(out.tier_phase_lock_db.iter().all(|v| v.is_finite()));
         assert!(manifest.solver_telemetry.as_ref().unwrap().total_solve_ms >= 1.0);
     }
 

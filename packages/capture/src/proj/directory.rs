@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! `64 B` `.dnam-proj` (`DNPJ`, `v3.0`) Preamble, `64 B` Chunk Directory, Front-Loaded `HTTP Range`
+//! `64 B` `.dnam-proj` (`DNPJ`, `v4.0`) Preamble, `64 B` Chunk Directory, Front-Loaded `HTTP Range`
 //! Manifest Parser, and `AUTH` Provenance Verifier (`proj::directory`).
 //!
 //! Canonical Reference: `docs/specs/containers/project_container_format.md`
@@ -42,7 +42,7 @@ pub enum ProjChunkKind {
     Stmc,
     /// `b"STAT"`: `StarCenter` `uplo='U'` `G_0` + `C_0` sufficient statistics (`267,264 B` at `Ultra`).
     Stat,
-    /// `b"WGHT"`: Latest solved `v3.0` (`"sona"`) runtime `.dnam` weights (`< 0.2 ms` direct export).
+    /// `b"WGHT"`: Latest solved `v4.0` (`"sona"`) runtime `.dnam` weights (`< 0.2 ms` direct export).
     Wght,
     /// `b"AUTH"`: `128 B` `Ed25519` creator provenance & chunk-directory `sha256` attestation.
     Auth,

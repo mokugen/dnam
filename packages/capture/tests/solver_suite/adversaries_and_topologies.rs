@@ -17,7 +17,7 @@ use dnam_capture::proj::{
     verify_wght_zero_dc,
 };
 use dnam_capture::solver::{
-    canonical_besr_warmup, compute_integrated_lufs, star_center_control_values,
+    canonical_eval_warmup, compute_integrated_lufs, star_center_control_values,
 };
 use dnam_capture::stimulus::{
     AdaptiveTrainingOptions, BatchStimulusOptions, TopologyProbeMode, generate_stimulus_batch,
@@ -471,7 +471,7 @@ fn assert_case_09_multirate_sr(capture_sr: u32) {
         .map(|i| [stmc_l[i], stmc_r.as_ref().map_or(stmc_l[i], |r| r[i])])
         .collect();
     let n_common = dry_core_lr.len().min(wet_core_lr.len());
-    let w_start = canonical_besr_warmup(n_common);
+    let w_start = canonical_eval_warmup(n_common);
     let w_end = n_common;
     let warmup_start = 0usize;
     let star_ctrls = star_center_control_values(&view.manifest);

@@ -1,4 +1,4 @@
-//! Zero-allocation `v3.0` (`"sona"`) directory bounds validation, `dbin_prefix` alignment checks,
+//! Zero-allocation `v4.0` (`"sona"`) directory bounds validation, `dbin_prefix` alignment checks,
 //! and `DCRC` authentication record encoding/parsing (`ref[container.dnam.preamble-directory]`).
 
 use zerocopy::byteorder::little_endian::{U16, U32, U64};

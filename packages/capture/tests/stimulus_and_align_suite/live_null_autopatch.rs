@@ -130,7 +130,7 @@ fn test_live_null_test_stereo_out2_sensitivity_stat_preservation_and_nonstationa
     };
     let tr_before = trace_stat(view_before.chunk_slice(ProjChunkKind::Stat, 0).unwrap());
 
-    // 1. Right-channel-only error MUST be detected (`pre_esr_db > -15 dB`), patched, and preserve >= 1.0 * STAT!
+    // 1. Right-channel-only error MUST be detected (`pre_phase_lock_db > -15 dB`), patched, and preserve >= 1.0 * STAT!
     let mut right_target = StereoRightMismatchTarget {
         ref_dnam: solved.runtime_dnam_bytes.clone(),
         seen_sample_rates: Vec::new(),
@@ -141,15 +141,15 @@ fn test_live_null_test_stereo_out2_sensitivity_stat_preservation_and_nonstationa
         run_live_null_test_and_autopatch(&solved.proj_bytes, &mut right_target, -30.0)
             .expect("stereo out_2 null test");
     assert!(
-        rep.pre_patch_null_esr_db > -15.0,
-        "stereo out_2 mismatch must be reflected in pre_patch_null_esr_db (got {} dB)",
-        rep.pre_patch_null_esr_db
+        rep.pre_patch_phase_lock_db > -15.0,
+        "stereo out_2 mismatch must be reflected in pre_patch_phase_lock_db (got {} dB)",
+        rep.pre_patch_phase_lock_db
     );
     assert!(
         rep.autopatch_applied,
         "expected autopatch applied, got {rep:?}"
     );
-    assert!(rep.post_patch_null_esr_db < rep.pre_patch_null_esr_db - 1.5);
+    assert!(rep.post_patch_phase_lock_db < rep.pre_patch_phase_lock_db - 1.5);
 
     let view_after = DnamProjView::from_bytes(&patched_proj, &crypto).unwrap();
     let tr_after = trace_stat(view_after.chunk_slice(ProjChunkKind::Stat, 0).unwrap());
@@ -171,7 +171,7 @@ fn test_live_null_test_stereo_out2_sensitivity_stat_preservation_and_nonstationa
     if !rb_rep.autopatch_applied {
         assert_eq!(rb_proj, solved.proj_bytes);
     } else {
-        assert!(rb_rep.post_patch_null_esr_db <= rb_rep.pre_patch_null_esr_db + 0.05);
+        assert!(rb_rep.post_patch_phase_lock_db <= rb_rep.pre_patch_phase_lock_db + 0.05);
     }
 
     // 3. Rig device sample rate (`96_000 Hz`) honored by run_live_null_test_and_autopatch

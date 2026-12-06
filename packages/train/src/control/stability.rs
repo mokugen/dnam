@@ -76,7 +76,7 @@ pub struct StageTargetBounds {
 }
 
 impl StageTargetBounds {
-    /// Returns normative Phase-1/Phase-2 `SONA v3.0` stability bounds for all 32 stage targets
+    /// Returns normative Phase-1/Phase-2 `SONA v4.0` stability bounds for all 32 stage targets
     /// (`ref[dsp.ctrl.dispatch.matrix]`, `ref[train.audit.phase1.clamp-stability]`).
     #[must_use]
     pub fn canonical(crossbar_coupled: bool, min_tau_samp: f64) -> Self {

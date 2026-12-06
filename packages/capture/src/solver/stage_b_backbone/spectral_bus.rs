@@ -126,7 +126,6 @@ pub(crate) fn try_apply_spectral_control_bus_pass3_with_options(
     let mut cache = new_spectral_bus_uatt_cache(pairs, warmup, model.sample_rate_hz)?;
     let base_uatt = eval_vm_lite_ultra_uatt(model, pairs, warmup, &mut cache)?;
 
-    let use_os2x = model.sample_rate_hz <= 192_000.0;
     let (cand1, u1) = solve_spectral_bus_candidate(
         runner,
         model,
@@ -135,7 +134,6 @@ pub(crate) fn try_apply_spectral_control_bus_pass3_with_options(
             warmup,
             pivot_hz,
             clear_non_bus_core: true,
-            os2x: use_os2x,
             skip_spectral_refine,
         },
         &mut cache,
@@ -149,7 +147,6 @@ pub(crate) fn try_apply_spectral_control_bus_pass3_with_options(
             warmup,
             pivot_hz,
             clear_non_bus_core: false,
-            os2x: use_os2x,
             skip_spectral_refine,
         },
         &mut cache,
@@ -323,7 +320,6 @@ mod tests {
         let runner = TrainRunner::cpu();
         let mut model = run_pass1_probe(&in_l, &in_r, &tgt_l, &tgt_r, sr, 128, 32)
             .map_or_else(|_| SonaModelF64::new(sr), |p| p.1);
-        model.oversample_upper_tiers_2x = false;
         let _ = run_pass3_varpro_readout(&runner, &mut model, &in_l, &in_r, &tgt_l, &tgt_r, 128);
 
         let pairs = StereoTrainingPairs {
@@ -458,7 +454,6 @@ mod tests {
         );
         let mut model45 = run_pass1_probe(&in_l, &in_r, &tgt_l, &tgt_r, sr, 128, 32)
             .map_or_else(|_| SonaModelF64::new(sr), |p| p.1);
-        model45.oversample_upper_tiers_2x = false;
         assert!(
             try_apply_spectral_control_bus_pass3_with_options(
                 &runner,
@@ -592,7 +587,6 @@ mod tests {
         let tgt_r = tgt_l.clone();
 
         let mut model = SonaModelF64::new(sr);
-        model.oversample_upper_tiers_2x = false;
         model.active_fir_taps = 64;
         model.core_quads[0].tone_dir = [1.0, 0.0, 0.0, 0.0];
         model.core_quads[0].adaa_drive[0] = 3.0;
@@ -709,7 +703,6 @@ mod tests {
                 warmup: 256,
                 pivot_hz: 4_500.0,
                 clear_non_bus_core: true,
-                os2x: false,
                 skip_spectral_refine: false,
             },
             &mut cache,

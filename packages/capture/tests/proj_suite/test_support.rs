@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Shared valid `SONA v3.0` neutral `.dnam` / `Arena 0..3` container helpers for `proj_suite`.
+//! Shared valid `SONA v4.0` neutral `.dnam` / `Arena 0..3` container helpers for `proj_suite`.
 
 use dnam_engine::container::build_dnam_container_from_dnam_bin;
 use dnam_engine::schema::DnamJsonHeader;

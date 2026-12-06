@@ -133,7 +133,7 @@ function isTierReady(
     return true;
   }
   if (frame !== null && frame !== undefined) {
-    const db = frame.tierBesrDb[tierIndex];
+    const db = frame.tierPhaseLockDb[tierIndex];
     if (db !== undefined && Number.isFinite(db)) {
       return true;
     }

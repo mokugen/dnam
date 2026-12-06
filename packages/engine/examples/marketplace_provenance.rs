@@ -105,7 +105,7 @@ fn build_populated_tiers() -> (
 }
 
 fn main() {
-    // 1. Construct a 30,720-byte `SONA` `v3.0` `Arena 0..3` buffer from SONA v3.0 wire structs
+    // 1. Construct a 30,464-byte `SONA` `v4.0` `Arena 0..3` buffer from SONA v4.0 wire structs
     let (a0, a1, a2, a3) = build_populated_tiers();
     let mut master_arena = Vec::with_capacity(ARENA_OFFSET_ULTRA_END as usize);
     master_arena.extend_from_slice(a0.as_bytes());
@@ -199,7 +199,7 @@ fn main() {
         cabinet_fp.len(),
     );
 
-    // 7. Verify 3-stage anti-cloning gate policy & `v3.0` `"container_kind": "preview"` rejection (`PreviewContainerRejected`)
+    // 7. Verify 3-stage anti-cloning gate policy & `v4.0` `"container_kind": "preview"` rejection (`PreviewContainerRejected`)
     let gate_action = evaluate_anticlone_revocation_policy(true, true, false);
     let mut prev_hdr = DnamJsonHeader::default_reference();
     prev_hdr.container_kind = String::from("preview");

@@ -20,7 +20,7 @@ use dnam_capture::proj::capsules::{
 use dnam_capture::proj::directory::ProjChunkKind;
 use dnam_capture::realign_fractional_kaiser64;
 use dnam_capture::solver::{
-    ComputeBackendPreference, SolverQualityMode, canonical_besr_warmup, resolve_eval_active_len,
+    ComputeBackendPreference, SolverQualityMode, canonical_eval_warmup, resolve_eval_active_len,
     star_center_control_values,
 };
 use dnam_capture::{
@@ -287,7 +287,7 @@ where
         .map(|i| [stmc_l[i], stmc_r.as_deref().map_or(stmc_l[i], |r| r[i])])
         .collect();
     let n_eval_l1 = resolve_eval_active_len(&proj_view.manifest, &dry_lr, Some(&wet_lr), n_common);
-    let warmup_l1 = canonical_besr_warmup(n_eval_l1);
+    let warmup_l1 = canonical_eval_warmup(n_eval_l1);
     let mut l1_targets = vec![
         stmc_l[..n_eval_l1]
             .iter()
@@ -352,7 +352,7 @@ where
     // Level 2 (Out-of-Sample Untrained Signals at Fixed StarCenter; reuse exact L1 `.dnam`s)
     let (holdout_l, holdout_r) =
         build_unseen_holdout_excitation_48k(0x4D32_355F_4C32_0001, topo, config.holdout_frames_48k);
-    let warmup_l2 = canonical_besr_warmup(holdout_l.len());
+    let warmup_l2 = canonical_eval_warmup(holdout_l.len());
     let live_l2 = star_adapter
         .render_stem(&StemStimulus {
             stem_id: "qualify_l2_holdout".to_string(),
@@ -455,7 +455,7 @@ where
             };
             l3_dry.push(dry_r_sl.iter().copied().map(f64::from).collect());
         }
-        let warmup_l3 = canonical_besr_warmup(l3_dry_l.len());
+        let warmup_l3 = canonical_eval_warmup(l3_dry_l.len());
         let zero_ulp_ok = check_star_center_zero_ulp_invariance(
             &l3_train.proj_bytes,
             &l3_star_ctrls,
@@ -561,7 +561,7 @@ where
             log_level_summary(&fixture_id, &eval, &format!(" frzU={frozen_ultra:.2}dB"));
             setting_reports.push(Level3SettingReport {
                 label: setting.label.clone(),
-                frozen_ultra_besr_db: frozen_ultra,
+                frozen_ultra_phase_lock_db: frozen_ultra,
                 eval,
             });
         }

@@ -14,17 +14,17 @@ function TrainingTimelineFixture() {
       timeline={{
         modelId: "SLO100_Lead",
         status,
-        backendDevice: "Rust Host SIMD (f64 Kronecker)",
+        backendDevice: "Rust Host SIMD (f64 STAT)",
         clampedParameterCount: 2,
         history: [
           {
             epoch: 24,
             totalEpochs: 40,
-            stage: "Sweep 2: Joint Full-Rig Kronecker Polish",
-            esrLoss: 0.00412,
+            stage: "Sweep 2: Joint Full-Rig STAT Polish",
+            compositeLoss: 0.00412,
             dynEnvDb: 0.0184,
-            maxRgLruRadius: 0.9932,
-            ufdnSpectralNorm: 0.9998,
+            maxPoleRadius: 0.9932,
+            loopSpectralNorm: 0.9998,
           },
         ],
       }}

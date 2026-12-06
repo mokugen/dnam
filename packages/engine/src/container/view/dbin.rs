@@ -129,7 +129,7 @@ pub(crate) fn extract_dnam_bin_rt(
     Ok((dbin_slice, dbin_view))
 }
 
-/// Validates an Open `v3.0` (`"sona"`) `.dnam` container with zero heap allocation and returns a
+/// Validates an Open `v4.0` (`"sona"`) `.dnam` container with zero heap allocation and returns a
 /// zero-copy slice pointing directly at the embedded Layer 0 `.dnam-bin` bytes
 /// `[dbin_offset .. retained_tier_end]` (`ref[container.dnam.vm-binary]`).
 pub fn extract_dnam_bin(bytes: &[u8]) -> Result<&[u8], DnamError> {

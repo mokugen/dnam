@@ -1,6 +1,6 @@
 import { Lock } from "lucide-react";
 import { clampNumber, cn, formatParameterValue } from "../../lib/utils.js";
-import type { TriPhysicsDomain } from "../../tokens.js";
+import type { SonaSignalDomain } from "../../tokens.js";
 import { domainAccentHex } from "../../tokens.js";
 import {
   describeRotaryArc,
@@ -19,7 +19,7 @@ export interface RotaryKnobProps {
   readonly observedMin?: number | undefined;
   readonly observedMax?: number | undefined;
   readonly unit?: string | undefined;
-  readonly domain?: TriPhysicsDomain | undefined;
+  readonly domain?: SonaSignalDomain | undefined;
   readonly onChange?: ((nextValue: number) => void) | undefined;
   readonly className?: string | undefined;
 }

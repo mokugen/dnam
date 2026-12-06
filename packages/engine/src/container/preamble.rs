@@ -1,4 +1,4 @@
-//! Canonical `v3.0` (`"sona"`) preamble & 128-byte region directory view (`DnamPreamble`).
+//! Canonical `v4.0` (`"sona"`) preamble & 128-byte region directory view (`DnamPreamble`).
 
 use core::mem::{align_of, size_of};
 
@@ -20,17 +20,17 @@ use super::{
     FLAG_HAS_ULTRA_DELTA, FLAG_STEREO_OUT,
 };
 
-/// Minimum byte length of a valid `v3.0` `.dnam` container (`192 + 18 + 16 = 226 B`).
+/// Minimum byte length of a valid `v4.0` `.dnam` container (`192 + 18 + 16 = 226 B`).
 const MIN_V4_CONTAINER_BYTES: usize = V4_HEADER_OFFSET + DMU1_HEADER_SIZE + 2 + DMUE_FOOTER_SIZE;
 
 /// Logical preamble descriptor (`#[repr(C, align(64))]`) summarizing a validated
-/// `v3.0` (`"sona"`) `.dnam` container without heap allocation (`2` cache lines = `128 B`).
+/// `v4.0` (`"sona"`) `.dnam` container without heap allocation (`2` cache lines = `128 B`).
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DnamPreamble {
     /// `b"DNAM"` (`0x4D414E44`).
     pub magic: [u8; 4],
-    /// Container major version (`3`).
+    /// Container major version (`4`).
     pub version_major: u16,
     /// Container minor version (`0`).
     pub version_minor: u16,
@@ -269,13 +269,13 @@ impl DnamPreamble {
         })
     }
 
-    /// Parses a [`DnamPreamble`] from a canonical `v3.0` (`"sona"`) `.dnam` container buffer
+    /// Parses a [`DnamPreamble`] from a canonical `v4.0` (`"sona"`) `.dnam` container buffer
     /// without heap allocation.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, DnamError> {
         Self::from_bytes_rt(bytes).map_err(ContainerWireError::into_dnam_error)
     }
 
-    /// Serializes the canonical 64-byte `v3.0` wire preamble via [`DnamPreambleWire`].
+    /// Serializes the canonical 64-byte `v4.0` wire preamble via [`DnamPreambleWire`].
     pub fn to_bytes(&self) -> [u8; 64] {
         let wire = DnamPreambleWire {
             magic: self.magic,

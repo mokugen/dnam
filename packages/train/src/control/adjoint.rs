@@ -27,7 +27,6 @@ mod tests {
 
     fn rich_test_model(sr: f64, with_core_mods: bool, coupled: bool) -> SonaModelF64 {
         let mut m = SonaModelF64::new(sr);
-        m.oversample_upper_tiers_2x = false;
         m.sense_in_l = [0.55, -0.25, 0.30, 0.15];
         m.sense_in_r = [-0.20, 0.50, 0.25, -0.35];
         m.sense_vca_w = [0.65, -0.45, 0.35, 0.25];

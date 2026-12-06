@@ -143,7 +143,7 @@ pub struct VisualMilestoneMeta {
     pub tier: Tier,
     pub best_loss: f32,
     pub dyn_env_db: f32,
-    pub tier_besr_db: [f32; 4],
+    pub tier_phase_lock_db: [f32; 4],
     pub tier_ltas_db: [f32; 4],
 }
 
@@ -211,11 +211,11 @@ pub fn emit_sona_visual_milestone(
         sig_sq += y * y;
         err_sq += d * d;
     }
-    let mut tier_besr_db = meta.tier_besr_db;
-    let mut tier_ltas_db = meta.tier_ltas_db;
+    let mut tier_phase_lock_db = [f32::NAN; 4];
+    let mut tier_ltas_db = [f32::NAN; 4];
     let t_idx = meta.tier.index();
-    if !tier_besr_db[t_idx].is_finite() && meas_phase_lock.is_finite() {
-        tier_besr_db[t_idx] = meas_phase_lock;
+    if !tier_phase_lock_db[t_idx].is_finite() && meas_phase_lock.is_finite() {
+        tier_phase_lock_db[t_idx] = meas_phase_lock;
     }
     if !tier_ltas_db[t_idx].is_finite() && meas_ltas.is_finite() {
         tier_ltas_db[t_idx] = meas_ltas;
@@ -246,7 +246,7 @@ pub fn emit_sona_visual_milestone(
         stage_total_steps: meta.stage_total_steps,
         best_loss,
         dyn_env_db: dyn_env_slot,
-        tier_besr_db,
+        tier_phase_lock_db,
         tier_ltas_db,
         target_wave_i8: anchor.target_wave_i8,
         model_wave_i8,
@@ -321,7 +321,7 @@ mod tests {
                 tier: Tier::Ultra,
                 best_loss: 0.01,
                 dyn_env_db: f32::NAN,
-                tier_besr_db: [f32::NAN; 4],
+                tier_phase_lock_db: [f32::NAN; 4],
                 tier_ltas_db: [f32::NAN; 4],
             },
         );

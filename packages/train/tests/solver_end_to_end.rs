@@ -264,9 +264,8 @@ fn test_phase_a_isolated_linear_modal_level1_and_level2_cpu_and_wgpu() {
     assert!(DnamBinView::parse(&res_cpu.pass5.dnam_bin).is_ok());
     assert!(
         res_cpu.pass5.adjacent_tier_monotone,
-        "tier_reports={:#?}\nos2x={} pfx={:?} trim={:?}",
+        "tier_reports={:#?}\npfx={:?} trim={:?}",
         res_cpu.pass5.tier_reports,
-        res_cpu.model.oversample_upper_tiers_2x,
         res_cpu.model.prefix_override_needed,
         res_cpu.pass5.tier_gain_trim,
     );
@@ -346,11 +345,8 @@ fn test_phase_a_isolated_nonlinear_plus_op_t_comb_level1_and_level2() {
     assert!(res.pass2.best_loss.is_finite());
     assert!(
         res.pass5.adjacent_tier_monotone,
-        "tier_reports={:#?}\nos2x={} pfx={:?} trim={:?}",
-        res.pass5.tier_reports,
-        res.model.oversample_upper_tiers_2x,
-        res.model.prefix_override_needed,
-        res.pass5.tier_gain_trim,
+        "tier_reports={:#?}\npfx={:?} trim={:?}",
+        res.pass5.tier_reports, res.model.prefix_override_needed, res.pass5.tier_gain_trim,
     );
     assert!(DnamBinView::parse(&res.pass5.dnam_bin).is_ok());
 

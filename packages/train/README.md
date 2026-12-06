@@ -1,6 +1,6 @@
-# `dnam-train` — SONA v3.0 `f64` SIMD, WebGPU Runners, VarPro Solver & `.dnam-bin` Export
+# `dnam-train` — SONA v4.0 `f64` SIMD, WebGPU Runners, VarPro Solver & `.dnam-bin` Export
 
-**`dnam-train`** (`packages/train/`) implements double-precision solver linear algebra, 192-bit expansion Gram contraction, 2-D GPU memory planning, bit-accurate CPU and `wgpu` compute execution, perceptual loss evaluation, 3-phase control-space safety auditing, and the 5-pass universal black-box SONA v3.0 system-identification pipeline. It depends solely on [`dnam-kernels`](../kernels/README.md), [`dnam-vm`](../vm/README.md), `zerocopy`, `sha2`, and optional `wgpu`.
+**`dnam-train`** (`packages/train/`) implements double-precision solver linear algebra, 192-bit expansion Gram contraction, 2-D GPU memory planning, bit-accurate CPU and `wgpu` compute execution, perceptual loss evaluation, 3-phase control-space safety auditing, and the 5-pass universal black-box SONA v4.0 system-identification pipeline. It depends solely on [`dnam-kernels`](../kernels/README.md), [`dnam-vm`](../vm/README.md), `zerocopy`, `sha2`, and optional `wgpu`.
 
 ---
 

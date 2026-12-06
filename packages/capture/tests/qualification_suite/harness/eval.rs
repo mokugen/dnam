@@ -20,7 +20,7 @@ pub(crate) struct TierChannelReport {
     pub tier: Tier,
     pub channel: usize,
     pub summary: UattSummary,
-    pub holdout_besr_db: f64,
+    pub holdout_phase_lock_db: f64,
     pub holdout_pass: bool,
     pub lufs: f64,
 }
@@ -42,7 +42,7 @@ pub(crate) struct LevelEvaluationReport {
 #[derive(Clone, Debug)]
 pub(crate) struct Level3SettingReport {
     pub label: String,
-    pub frozen_ultra_besr_db: f64,
+    pub frozen_ultra_phase_lock_db: f64,
     pub eval: LevelEvaluationReport,
 }
 
@@ -275,7 +275,7 @@ pub(crate) fn evaluate_tier_outputs_4metric(
         for t_idx in 0..4 {
             let tier = ALL_TIERS[t_idx];
             let summary = summaries[t_idx].clone();
-            let holdout_besr_db = summary.domains.phase_lock_db;
+            let holdout_phase_lock_db = summary.domains.phase_lock_db;
             let holdout_pass = if prof.is_incoherent() {
                 summary.domains.tone_ltas_db <= 1.125 && summary.domains.dyn_env_db <= 2.0
             } else {
@@ -315,7 +315,7 @@ pub(crate) fn evaluate_tier_outputs_4metric(
                 tier,
                 channel: 0,
                 summary,
-                holdout_besr_db,
+                holdout_phase_lock_db,
                 holdout_pass,
                 lufs: lufs_by_channel.first().map_or(0.0, |row| row[t_idx]),
             });
@@ -413,7 +413,7 @@ pub(crate) fn log_level_summary(fixture_id: &str, rep: &LevelEvaluationReport, s
     for row in &rep.tiers_by_channel {
         let ch = row[0].channel;
         println!(
-            "[M25-QUAL] {fixture_id} [{}] ch{} tiers=[{:?},{:?},{:?},{:?}] bESR=[{:.2}, {:.2}, {:.2}, {:.2}]dB hold=[{:.2}({}),{:.2}({}),{:.2}({}),{:.2}({})] LTAS=[{:.3}, {:.3}, {:.3}, {:.3}]dB MR=[{:.3}, {:.3}, {:.3}, {:.3}] LUFS=[{:.2},{:.2},{:.2},{:.2}](d={:.4},ok={}) mono={} zdc={} pass={}{}",
+            "[UATT-QUAL] {fixture_id} [{}] ch{} tiers=[{:?},{:?},{:?},{:?}] PhaseLock=[{:.2}, {:.2}, {:.2}, {:.2}]dB hold=[{:.2}({}),{:.2}({}),{:.2}({}),{:.2}({})] LTAS=[{:.3}, {:.3}, {:.3}, {:.3}]dB DynEnv=[{:.3}, {:.3}, {:.3}, {:.3}] LUFS=[{:.2},{:.2},{:.2},{:.2}](d={:.4},ok={}) mono={} zdc={} pass={}{}",
             rep.level_name,
             ch,
             row[0].tier,
@@ -424,13 +424,13 @@ pub(crate) fn log_level_summary(fixture_id: &str, rep: &LevelEvaluationReport, s
             row[1].summary.domains.phase_lock_db,
             row[2].summary.domains.phase_lock_db,
             row[3].summary.domains.phase_lock_db,
-            row[0].holdout_besr_db,
+            row[0].holdout_phase_lock_db,
             row[0].holdout_pass,
-            row[1].holdout_besr_db,
+            row[1].holdout_phase_lock_db,
             row[1].holdout_pass,
-            row[2].holdout_besr_db,
+            row[2].holdout_phase_lock_db,
             row[2].holdout_pass,
-            row[3].holdout_besr_db,
+            row[3].holdout_phase_lock_db,
             row[3].holdout_pass,
             row[0].summary.domains.tone_ltas_db,
             row[1].summary.domains.tone_ltas_db,

@@ -224,7 +224,6 @@ fn test_engine_immediate_control_sync_reload_reset_and_tier_gain_trim() {
     hdr.controls_schema = vec![make_range_ctrl("drive", 0.0, 10.0, 0.0)];
 
     let mut model = SonaModelF64::new(48_000.0);
-    model.oversample_upper_tiers_2x = false;
     for q in &mut model.core_quads[0..4] {
         q.in_mid_weight = [0.6; 4];
         q.adaa_drive = [1.2; 4];
@@ -412,7 +411,6 @@ fn test_vault_path1_stride_autodetect_w_ctrl_preservation_and_with_options_apis(
     manifest.base.controls_schema = vec![make_range_ctrl("gain", 0.0, 10.0, 5.0)];
 
     let mut seed_model = SonaModelF64::new(48_000.0);
-    seed_model.oversample_upper_tiers_2x = false;
     for q in &mut seed_model.core_quads[0..4] {
         q.in_mid_weight = [0.25; 4];
         q.adaa_drive = [0.20; 4];

@@ -276,8 +276,8 @@ mod tests {
                     + (tgt_r[t] - f64::from(or[lat + t])).powi(2)
             })
             .sum();
-        let besr_db = 10.0 * (err_e.max(1.0e-20) / sig_e.max(1.0e-20)).log10();
-        assert!(besr_db < -60.0, "off-48k STAT patch besr_db={besr_db:.2}");
+        let esr_db = 10.0 * (err_e.max(1.0e-20) / sig_e.max(1.0e-20)).log10();
+        assert!(esr_db < -60.0, "off-48k STAT patch esr_db={esr_db:.2}");
 
         // NaN phase_coherence fails closed in STAT patch (preserves existing readouts).
         let saved_fir_l = cand.fir_l;

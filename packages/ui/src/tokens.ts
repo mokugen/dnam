@@ -53,9 +53,9 @@ export const DNAM_THEME_TOKENS: DnamThemeTokens = {
   },
 } as const;
 
-export type TriPhysicsDomain = "core1" | "core2" | "control";
+export type SonaSignalDomain = "core1" | "core2" | "control";
 
-export function domainAccentHex(domain: TriPhysicsDomain): string {
+export function domainAccentHex(domain: SonaSignalDomain): string {
   switch (domain) {
     case "core1":
       return DNAM_THEME_TOKENS.colors.core1;

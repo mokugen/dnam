@@ -4,7 +4,7 @@ import { clampNumber, formatDecibels } from "../../lib/utils.js";
 import { Card, CardContent, CardHeader, CardTitle } from "../base/card.js";
 import { Progress } from "../base/progress.js";
 
-export interface TriPhysicsTelemetryProps {
+export interface SonaRealtimeTelemetryProps {
   readonly telemetry: DnamTelemetrySnapshot;
 }
 
@@ -12,18 +12,18 @@ export function dbToMeterPercent(db: number): number {
   return clampNumber(((db + 60.0) / 60.0) * 100.0, 0.0, 100.0);
 }
 
-export function TriPhysicsTelemetry({ telemetry }: TriPhysicsTelemetryProps) {
+export function SonaRealtimeTelemetry({ telemetry }: SonaRealtimeTelemetryProps) {
   const inLPct = dbToMeterPercent(telemetry.inputRmsDbL);
   const inRPct = dbToMeterPercent(telemetry.inputRmsDbR);
   const outLPct = dbToMeterPercent(telemetry.outputRmsDbL);
   const outRPct = dbToMeterPercent(telemetry.outputRmsDbR);
 
   return (
-    <Card data-testid="tri-physics-telemetry">
+    <Card data-testid="sona-realtime-telemetry">
       <CardHeader className="flex flex-row items-center justify-between py-2.5">
         <div className="flex items-center gap-2">
           <Activity className="size-4 text-cyan-400" />
-          <CardTitle>Tri-Physics Real-Time Telemetry</CardTitle>
+          <CardTitle>SONA v4.0 Real-Time Telemetry</CardTitle>
         </div>
         <span className="font-mono text-xs text-slate-400">
           {telemetry.sampleRateHz / 1000} kHz Audio / {telemetry.controlRateHz / 1000} kHz Control
@@ -60,12 +60,12 @@ export function TriPhysicsTelemetry({ telemetry }: TriPhysicsTelemetryProps) {
 
         <div className="flex flex-col gap-1.5 rounded border border-slate-800 bg-slate-950/60 p-2.5 font-mono text-xs">
           <div className="flex items-center justify-between">
-            <span className="text-slate-400">Core 1 RG-LRU r_max</span>
-            <span className="text-amber-300">{telemetry.maxRgLruRadius.toFixed(4)}</span>
+            <span className="text-slate-400">Op-N Max Pole Radius</span>
+            <span className="text-amber-300">{telemetry.maxPoleRadius.toFixed(4)}</span>
           </div>
           <div className="flex items-center justify-between">
-            <span className="text-slate-400">Core 2 UFDN Margin</span>
-            <span className="text-cyan-300">+{telemetry.ufdnLyapunovMargin.toFixed(4)}</span>
+            <span className="text-slate-400">Op-T Loop Margin</span>
+            <span className="text-cyan-300">+{telemetry.loopStabilityMargin.toFixed(4)}</span>
           </div>
           <div className="flex items-center justify-between">
             <span className="text-slate-400">Mahalanobis R² / α</span>
@@ -91,7 +91,7 @@ export function TriPhysicsTelemetry({ telemetry }: TriPhysicsTelemetryProps) {
             className="mt-2 h-2"
           />
           <span className="mt-1 font-mono text-xs text-slate-400">
-            Zero FSQRT / FDIV in 48 kHz & 3 kHz loops
+            Zero FSQRT / FDIV in 48 kHz &amp; 3 kHz loops
           </span>
         </div>
       </CardContent>

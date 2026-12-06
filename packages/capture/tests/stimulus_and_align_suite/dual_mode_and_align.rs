@@ -632,7 +632,7 @@ fn test_mode1_streaming_live_null_test_autopatch_and_mic_pad_recapture() {
         "STAT patch took {:.3} ms (ceiling {max_patch_ms} ms)",
         nt.autopatch_elapsed_ms
     );
-    assert!(nt.post_patch_null_esr_db <= nt.pre_patch_null_esr_db + 0.05);
+    assert!(nt.post_patch_phase_lock_db <= nt.pre_patch_phase_lock_db + 0.05);
 
     // Also verify skip-autopatch fast path when threshold is generous (e.g. +20 dB)
     let (_, _, nt_skip) =

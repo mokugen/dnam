@@ -151,9 +151,9 @@ pub struct TierCertificationReport {
     /// Evaluated tier.
     pub tier: Tier,
     /// Weighted global phase-lock residual (`PhaseLock_dB`) in dB.
-    pub besr_db: f64,
+    pub phase_lock_db: f64,
     /// Per-macro-band phase-lock `[LF, MF, HF]` in dB.
-    pub band_besr_db: [f64; 3],
+    pub macro_phase_lock_db: [f64; 3],
     /// Native ERBlet log-envelope RMS excess (`Dyn_env`) in dB.
     pub dyn_env_db: f64,
     /// Maximum 36-band ERBlet `LTAS` tone deviation in dB.
@@ -410,8 +410,8 @@ pub fn certify_tier_audio_with_cache(
     ) {
         return Ok(TierCertificationReport {
             tier,
-            besr_db: 0.0,
-            band_besr_db: [0.0; 3],
+            phase_lock_db: 0.0,
+            macro_phase_lock_db: [0.0; 3],
             dyn_env_db: f64::INFINITY,
             ltas_max_db: fast.tone_ltas_db,
             excluded_bands,
@@ -420,18 +420,18 @@ pub fn certify_tier_audio_with_cache(
         });
     }
 
-    let besr_db = fast.phase_lock_db;
-    let band_besr_db = fast.macro_phase_lock_db;
+    let phase_lock_db = fast.phase_lock_db;
+    let macro_phase_lock_db = fast.macro_phase_lock_db;
     let dyn_env_db = fast.dyn_env_db;
     let ltas_max_db = fast.tone_ltas_db;
-    let meets_floor = besr_db <= thresh.phase_lock_db
+    let meets_floor = phase_lock_db <= thresh.phase_lock_db
         && dyn_env_db <= thresh.dyn_env_db
         && ltas_max_db <= thresh.ltas_max_db;
 
     Ok(TierCertificationReport {
         tier,
-        besr_db,
-        band_besr_db,
+        phase_lock_db,
+        macro_phase_lock_db,
         dyn_env_db,
         ltas_max_db,
         excluded_bands,
@@ -518,19 +518,19 @@ pub fn certify_tier_audio(
 /// (`ref[qual.tiers.benchmark-matrix]`), rejecting any `NaN` unconditionally.
 #[must_use]
 pub fn is_tier_pair_monotone(lo: &TierCertificationReport, hi: &TierCertificationReport) -> bool {
-    if lo.besr_db.is_nan()
-        || hi.besr_db.is_nan()
+    if lo.phase_lock_db.is_nan()
+        || hi.phase_lock_db.is_nan()
         || lo.dyn_env_db.is_nan()
         || hi.dyn_env_db.is_nan()
         || lo.ltas_max_db.is_nan()
         || hi.ltas_max_db.is_nan()
-        || hi.besr_db > lo.besr_db
+        || hi.phase_lock_db > lo.phase_lock_db
         || hi.dyn_env_db > lo.dyn_env_db
         || hi.ltas_max_db > lo.ltas_max_db
         || hi
-            .band_besr_db
+            .macro_phase_lock_db
             .iter()
-            .zip(&lo.band_besr_db)
+            .zip(&lo.macro_phase_lock_db)
             .any(|(h, l)| h.is_nan() || l.is_nan() || h > l)
     {
         return false;
@@ -555,10 +555,10 @@ pub fn check_adjacent_tier_monotone(reports: &[TierCertificationReport; 4]) -> b
     const EXPECTED: [Tier; 4] = [Tier::Lite, Tier::Full, Tier::Pro, Tier::Ultra];
     for (idx, rep) in reports.iter().enumerate() {
         if rep.tier != EXPECTED[idx]
-            || rep.besr_db.is_nan()
+            || rep.phase_lock_db.is_nan()
             || rep.dyn_env_db.is_nan()
             || rep.ltas_max_db.is_nan()
-            || rep.band_besr_db.iter().any(|v| v.is_nan())
+            || rep.macro_phase_lock_db.iter().any(|v| v.is_nan())
         {
             return false;
         }
@@ -797,10 +797,10 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!((cached_l.besr_db - uncached_l.besr_db).abs() < 1.0e-12);
+        assert!((cached_l.phase_lock_db - uncached_l.phase_lock_db).abs() < 1.0e-12);
         assert!((cached_l.dyn_env_db - uncached_l.dyn_env_db).abs() < 1.0e-12);
         assert!((cached_l.ltas_max_db - uncached_l.ltas_max_db).abs() < 1.0e-12);
-        assert!((cached_r.besr_db - uncached_r.besr_db).abs() < 1.0e-12);
+        assert!((cached_r.phase_lock_db - uncached_r.phase_lock_db).abs() < 1.0e-12);
         assert!((cached_r.dyn_env_db - uncached_r.dyn_env_db).abs() < 1.0e-12);
     }
 }

@@ -11,9 +11,9 @@ export interface StudioWorkspaceViewModel {
 export const DEFAULT_STUDIO_VIEW_MODEL: StudioWorkspaceViewModel = {
   workspaceName: "DNAM Desktop Studio Workspace",
   rackModel: {
-    modelId: "TriPhysics_Master_MK1",
-    title: "Tri-Physics Reference Master MK1",
-    subtitle: "12-Layer B-Spline PolyADAA + Radial-Polar RG-LRU + Modulated UFDN",
+    modelId: "Sona_v4_Master_MK1",
+    title: "SONA v4.0 Reference Master MK1",
+    subtitle: "SONA v4.0 AlgADAA1 + Log-Polar ParaLRU + Op-T Transport",
     parameters: [
       {
         id: "drive",
@@ -36,7 +36,7 @@ export const DEFAULT_STUDIO_VIEW_MODEL: StudioWorkspaceViewModel = {
       },
       {
         id: "space",
-        label: "UFDN Space",
+        label: "Op-T Space",
         min: 0,
         max: 10,
         defaultValue: 4.0,
@@ -68,7 +68,7 @@ export const DEFAULT_STUDIO_VIEW_MODEL: StudioWorkspaceViewModel = {
     {
       stemId: "stem_00_star_center",
       tier: "star_center",
-      prompt: "Set Input Drive=5.0, Presence=5.0, UFDN Space=4.0, Amp Voicing=Crunch",
+      prompt: "Set Input Drive=5.0, Presence=5.0, Op-T Space=4.0, Amp Voicing=Crunch",
       rangeCoordinates: { drive: 0.5, presence: 0.5, space: 0.4, mod_depth: 0.3 },
       switchIndices: { voice: 1 },
       captured: true,
@@ -78,26 +78,26 @@ export const DEFAULT_STUDIO_VIEW_MODEL: StudioWorkspaceViewModel = {
     {
       stemId: "stem_axis_drive_max",
       tier: "star_axis",
-      prompt: "Set Input Drive=9.0, Presence=5.0, UFDN Space=4.0, Amp Voicing=Crunch",
+      prompt: "Set Input Drive=9.0, Presence=5.0, Op-T Space=4.0, Amp Voicing=Crunch",
       rangeCoordinates: { drive: 0.9, presence: 0.5, space: 0.4, mod_depth: 0.3 },
       switchIndices: { voice: 1 },
       captured: false,
     },
   ],
   trainingTimeline: {
-    modelId: "TriPhysics_Master_MK1",
+    modelId: "Sona_v4_Master_MK1",
     status: "completed",
-    backendDevice: "Rust Host SIMD (f64 Kronecker .dnam-proj)",
+    backendDevice: "Rust Host SIMD (f64 STAT .dnam-proj)",
     clampedParameterCount: 2,
     history: [
       {
         epoch: 40,
         totalEpochs: 40,
-        stage: "Sweep 2: Kronecker .dnam-proj Vault & 3-Phase Audit",
-        esrLoss: 0.00294,
+        stage: "Sweep 2: STAT .dnam-proj Vault & 3-Phase Audit",
+        compositeLoss: 0.00294,
         dynEnvDb: 0.0142,
-        maxRgLruRadius: 0.9912,
-        ufdnSpectralNorm: 0.9999,
+        maxPoleRadius: 0.9912,
+        loopSpectralNorm: 0.9999,
       },
     ],
   },

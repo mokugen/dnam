@@ -6,12 +6,12 @@ import { DnamAudioHostProvider } from "../../host/context.js";
 import { WebAudioWorkletHost } from "../../host/web_worklet_host.js";
 import { DnamPluginRack } from "./DnamPluginRack.js";
 import type { DnamPluginRackModel } from "./models.js";
-import { dbToMeterPercent } from "./TriPhysicsTelemetry.js";
+import { dbToMeterPercent } from "./SonaRealtimeTelemetry.js";
 
 const SAMPLE_MODEL: DnamPluginRackModel = {
   modelId: "SLO100_Lead",
   title: "Soldano SLO-100 Overdrive",
-  subtitle: "12-Layer PolyADAA + Radial-Polar RG-LRU + Modulated UFDN",
+  subtitle: "SONA v4.0 AlgADAA1 + Log-Polar ParaLRU + Op-T Transport",
   parameters: [
     {
       id: "gain",
@@ -46,7 +46,7 @@ const SAMPLE_MODEL: DnamPluginRackModel = {
   ],
 };
 
-describe("DnamPluginRack and TriPhysicsTelemetry", () => {
+describe("DnamPluginRack and SonaRealtimeTelemetry", () => {
   it("converts dB levels to meter percentages", () => {
     expect(dbToMeterPercent(-60)).toBe(0);
     expect(dbToMeterPercent(0)).toBe(100);
@@ -67,7 +67,7 @@ describe("DnamPluginRack and TriPhysicsTelemetry", () => {
     );
 
     await expect.element(page.getByText("Soldano SLO-100 Overdrive")).toBeVisible();
-    await expect.element(page.getByText("Tri-Physics Real-Time Telemetry")).toBeVisible();
+    await expect.element(page.getByText("SONA v4.0 Real-Time Telemetry")).toBeVisible();
 
     const gainInput = screen.container.querySelector(
       'input[aria-label="Preamp Gain"]',

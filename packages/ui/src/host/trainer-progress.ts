@@ -17,10 +17,10 @@ export const WORD_STAGE_STEPS = WORD_STEPS + 1;
 export const WORD_BEST_LOSS = WORD_STAGE_STEPS + 1;
 export const WORD_DYN_ENV = WORD_BEST_LOSS + 1;
 export const WORD_VIS_META = WORD_DYN_ENV + 1;
-/** Word offset (`7..10`) for per-tier `[Lite, Full, Pro, Ultra]` coherence-weighted `phaseLockDb` (`Dyn_env` fallback when incoherent). */
-export const WORD_TIER_BESR = WORD_VIS_META + 1;
+/** Word offset (`7..10`) for per-tier `[Lite, Full, Pro, Ultra]` UATT `PhaseLock_dB` (`Dyn_env` fallback when incoherent). */
+export const WORD_TIER_PHASE_LOCK = WORD_VIS_META + 1;
 /** Word offset (`11..14`) for per-tier `[Lite, Full, Pro, Ultra]` 36-ERB `LTAS_max` deviation in dB. */
-export const WORD_TIER_LTAS = WORD_TIER_BESR + 4;
+export const WORD_TIER_LTAS = WORD_TIER_PHASE_LOCK + 4;
 export const WORD_MAGIC = WORD_TIER_LTAS + 4;
 export const WORD_TARGET_WAVE_WORDS = 64 / 4;
 export const WORD_TARGET_WAVE = WORD_MAGIC + 1;
@@ -73,8 +73,8 @@ export interface TrainerProgressFrame {
   readonly stageTotalSteps: number;
   readonly bestLoss: number;
   readonly dynEnvDb: number;
-  /** Per-tier `[Lite, Full, Pro, Ultra]` coherence-weighted `phaseLockDb` (`Dyn_env` fallback when incoherent; legacy `WORD_TIER_BESR` slot). */
-  readonly tierBesrDb: readonly [number, number, number, number];
+  /** Per-tier `[Lite, Full, Pro, Ultra]` UATT `phaseLockDb` (`Dyn_env` fallback when incoherent; `WORD_TIER_PHASE_LOCK` slot). */
+  readonly tierPhaseLockDb: readonly [number, number, number, number];
   /** Per-tier `[Lite, Full, Pro, Ultra]` 36-ERB `LTAS_max` deviation in dB (`WORD_TIER_LTAS` slot). */
   readonly tierLtasDb: readonly [number, number, number, number];
   /** Normalized `[-1, 1]` peak-window target waveform (`64` samples). */
@@ -100,11 +100,11 @@ export const DNPR_TELEMETRY_LABELS = {
   erbletResidual32: "32-Band ERBlet Residual",
 } as const;
 
-/** Reads per-tier `phaseLockDb` (`Dyn_env` fallback when incoherent) from `WORD_TIER_BESR`. */
+/** Reads per-tier `phaseLockDb` (`Dyn_env` fallback when incoherent) from `WORD_TIER_PHASE_LOCK`. */
 export function readTierPhaseLockDb(
   frame: TrainerProgressFrame,
 ): readonly [number, number, number, number] {
-  return frame.tierBesrDb;
+  return frame.tierPhaseLockDb;
 }
 
 export type TrainerProgressSource =
@@ -242,11 +242,11 @@ export function parseTrainerProgressWords(words: ArrayLike<number>): TrainerProg
   const stageWord = wordAt(words, WORD_STAGE_STEPS);
   const metaWord = wordAt(words, WORD_VIS_META);
 
-  const tierBesrDb: [number, number, number, number] = [
-    u32ToF32(wordAt(words, WORD_TIER_BESR)),
-    u32ToF32(wordAt(words, WORD_TIER_BESR + 1)),
-    u32ToF32(wordAt(words, WORD_TIER_BESR + 2)),
-    u32ToF32(wordAt(words, WORD_TIER_BESR + 3)),
+  const tierPhaseLockDb: [number, number, number, number] = [
+    u32ToF32(wordAt(words, WORD_TIER_PHASE_LOCK)),
+    u32ToF32(wordAt(words, WORD_TIER_PHASE_LOCK + 1)),
+    u32ToF32(wordAt(words, WORD_TIER_PHASE_LOCK + 2)),
+    u32ToF32(wordAt(words, WORD_TIER_PHASE_LOCK + 3)),
   ];
   const tierLtasDb: [number, number, number, number] = [
     u32ToF32(wordAt(words, WORD_TIER_LTAS)),
@@ -273,7 +273,7 @@ export function parseTrainerProgressWords(words: ArrayLike<number>): TrainerProg
     stageTotalSteps: (stageWord >>> 16) & 0xffff,
     bestLoss: u32ToF32(wordAt(words, WORD_BEST_LOSS)),
     dynEnvDb: u32ToF32(wordAt(words, WORD_DYN_ENV)),
-    tierBesrDb,
+    tierPhaseLockDb,
     tierLtasDb,
     targetWave: tgtWave.normValues,
     modelWave: mdlWave.normValues,
@@ -317,7 +317,7 @@ export function encodeTrainerProgressBytes(frame: TrainerProgressFrame): Uint8Ar
   words[WORD_VIS_META] =
     ((frame.clampedControls & 0xffff) | ((frame.hasVisualFrame ? 1 : 0) << 16)) >>> 0;
   for (let t = 0; t < 4; t += 1) {
-    words[WORD_TIER_BESR + t] = f32ToU32(frame.tierBesrDb[t] ?? Number.NaN);
+    words[WORD_TIER_PHASE_LOCK + t] = f32ToU32(frame.tierPhaseLockDb[t] ?? Number.NaN);
     words[WORD_TIER_LTAS + t] = f32ToU32(frame.tierLtasDb[t] ?? Number.NaN);
   }
   words[WORD_MAGIC] = PROGRESS_MAGIC_DNPR;
@@ -381,19 +381,19 @@ export function readTrainerProgressShared(
 /** Returns user-friendly `[0..100]` Tone Match % matching `TrainerProgressSnapshot::tone_match_percent()`. */
 export function computeToneMatchPercent(frame: TrainerProgressFrame): number | null {
   const tierIdx = frame.activeTier === null ? -1 : TIER_FROM_CODE.indexOf(frame.activeTier) - 1;
-  let activeEsr = tierIdx >= 0 ? frame.tierBesrDb[tierIdx] : undefined;
-  if (activeEsr === undefined || !Number.isFinite(activeEsr)) {
-    activeEsr = [...frame.tierBesrDb].reverse().find((db) => Number.isFinite(db));
+  let activePhaseLockDb = tierIdx >= 0 ? frame.tierPhaseLockDb[tierIdx] : undefined;
+  if (activePhaseLockDb === undefined || !Number.isFinite(activePhaseLockDb)) {
+    activePhaseLockDb = [...frame.tierPhaseLockDb].reverse().find((db) => Number.isFinite(db));
   }
-  if (activeEsr === undefined || !Number.isFinite(activeEsr)) {
+  if (activePhaseLockDb === undefined || !Number.isFinite(activePhaseLockDb)) {
     if (Number.isFinite(frame.bestLoss) && frame.bestLoss >= 0) {
-      activeEsr = 10 * Math.log10(Math.max(frame.bestLoss, 1e-12));
+      activePhaseLockDb = 10 * Math.log10(Math.max(frame.bestLoss, 1e-12));
     }
   }
-  if (activeEsr === undefined || !Number.isFinite(activeEsr)) {
+  if (activePhaseLockDb === undefined || !Number.isFinite(activePhaseLockDb)) {
     return null;
   }
-  const rawMatch = (1 - 10 ** (activeEsr / 20)) * 100;
+  const rawMatch = (1 - 10 ** (activePhaseLockDb / 20)) * 100;
   return Math.max(0, Math.min(100, rawMatch));
 }
 

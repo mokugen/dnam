@@ -1,4 +1,4 @@
-//! Canonical v3.0 (`"sona"`) `.dnam` (`b"DNAM"`) Open Layout, 64B Preamble, 128B Directory,
+//! Canonical v4.0 (`"sona"`) `.dnam` (`b"DNAM"`) Open Layout, 64B Preamble, 128B Directory,
 //! and `DMU1` / `DMUE` Mutable Suffix Framing (`ref[container.dnam.formats]`,
 //! `ref[container.dnam.wire-framing]`, `ref[container.dnam.preamble-directory]`,
 //! `ref[container.dnam.open-layout]`, `ref[container.dnam.mutable-frame]`,
@@ -61,7 +61,7 @@ pub const fn align64_u64(value: u64) -> Option<u64> {
     }
 }
 
-/// Validated `v3.0` (`"sona"`) `.dnam` layout (`ref[container.dnam.open-layout]`).
+/// Validated `v4.0` (`"sona"`) `.dnam` layout (`ref[container.dnam.open-layout]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct V4ContainerLayout {
     pub magic: [u8; 4],
@@ -79,7 +79,7 @@ pub struct V4ContainerLayout {
     pub mutable_extent: (usize, usize),
 }
 
-/// Parameters for building a canonical `v3.0` (`"sona"`) `.dnam` container with an optional
+/// Parameters for building a canonical `v4.0` (`"sona"`) `.dnam` container with an optional
 /// verbatim embedded Layer 0 `.dnam-bin` prefix (`dbin_prefix_bytes`).
 #[derive(Clone, Copy, Debug)]
 pub struct V4ContainerBuildSpec<'a> {
@@ -93,7 +93,7 @@ pub struct V4ContainerBuildSpec<'a> {
     pub auth_kind: u8,
 }
 
-/// Builds a canonical `v3.0` (`"sona"`) `.dnam` container with an optional embedded Layer 0
+/// Builds a canonical `v4.0` (`"sona"`) `.dnam` container with an optional embedded Layer 0
 /// `.dnam-bin` prefix (`dbin_prefix_bytes`). When `dbin_prefix_bytes` is non-empty, `shared_bytes`
 /// must be empty and `[dbin_offset..tier_start)` holds the `64 B`-aligned verbatim prefix.
 pub fn build_v4_dnam_container_with_dbin(
@@ -225,7 +225,7 @@ pub fn build_v4_dnam_container_with_dbin(
     Ok(out)
 }
 
-/// Builds a canonical `v3.0` (`"sona"`) `.dnam` container (`magic = b"DNAM"`, `version = (3, 0)`)
+/// Builds a canonical `v4.0` (`"sona"`) `.dnam` container (`magic = b"DNAM"`, `version = (4, 0)`)
 /// with an explicit `protection_profile` (`0 = Open`, `1 = DeviceAllowlisted`, `2 = EnclaveSealed`).
 pub fn build_v4_dnam_container_with_profile(
     protection_profile: u8,
@@ -248,7 +248,7 @@ pub fn build_v4_dnam_container_with_profile(
     })
 }
 
-/// Builds a canonical `v3.0` (`"sona"`) Open `.dnam` container (`magic = b"DNAM"`, `version = (3, 0)`,
+/// Builds a canonical `v4.0` (`"sona"`) Open `.dnam` container (`magic = b"DNAM"`, `version = (4, 0)`,
 /// `ref[container.dnam.open-layout]`).
 pub fn build_v4_open_dnam_container(
     header_bytes: &[u8],
@@ -337,7 +337,7 @@ fn validate_v4_prefix_and_dir_rt(
     ))
 }
 
-/// Zero-drop-glue (`Copy` error) `v3.0` Open `.dnam` physical layout validator for real-time paths.
+/// Zero-drop-glue (`Copy` error) `v4.0` Open `.dnam` physical layout validator for real-time paths.
 pub(crate) fn validate_v4_dnam_layout_no_alloc_rt(
     data: &[u8],
 ) -> Result<V4ContainerLayout, ContainerWireError> {
@@ -346,7 +346,7 @@ pub(crate) fn validate_v4_dnam_layout_no_alloc_rt(
     Ok(layout)
 }
 
-/// Validates a `v3.0` (`"sona"`) `.dnam` container's physical layout up to `max_profile` (`0..=2`) without heap allocation.
+/// Validates a `v4.0` (`"sona"`) `.dnam` container's physical layout up to `max_profile` (`0..=2`) without heap allocation.
 pub fn validate_v4_dnam_layout_with_max_profile_no_alloc(
     data: &[u8],
     max_profile: u8,
@@ -364,13 +364,13 @@ pub fn validate_v4_dnam_layout_with_max_profile_no_alloc(
     Ok(layout)
 }
 
-/// Validates a `v3.0` Open `.dnam` container's physical layout without heap allocation (`ref[container.dnam.open-layout]`,
+/// Validates a `v4.0` Open `.dnam` container's physical layout without heap allocation (`ref[container.dnam.open-layout]`,
 /// `ref[container.dnam.preamble-directory]`, `ref[container.dnam.mutable-frame]`).
 pub fn validate_v4_dnam_layout_no_alloc(data: &[u8]) -> Result<V4ContainerLayout, DnamError> {
     validate_v4_dnam_layout_no_alloc_rt(data).map_err(ContainerWireError::into_dnam_error)
 }
 
-/// Validates a `v3.0` `.dnam` container's physical layout and strict RFC 8259 `DMU1` mutable JSON object up to `max_profile`.
+/// Validates a `v4.0` `.dnam` container's physical layout and strict RFC 8259 `DMU1` mutable JSON object up to `max_profile`.
 pub fn validate_v4_dnam_layout_with_max_profile(
     data: &[u8],
     max_profile: u8,
@@ -380,13 +380,13 @@ pub fn validate_v4_dnam_layout_with_max_profile(
     Ok(layout)
 }
 
-/// Validates a `v3.0` Open `.dnam` container's physical layout (`ref[container.dnam.open-layout]`,
+/// Validates a `v4.0` Open `.dnam` container's physical layout (`ref[container.dnam.open-layout]`,
 /// `ref[container.dnam.preamble-directory]`, `ref[container.dnam.mutable-frame]`).
 pub fn validate_v4_open_dnam_layout(data: &[u8]) -> Result<V4ContainerLayout, DnamError> {
     validate_v4_dnam_layout_with_max_profile(data, 0)
 }
 
-/// Strips a validated `v3.0` Open `.dnam` container to `target_tier <= retained_tier` without re-signing
+/// Strips a validated `v4.0` Open `.dnam` container to `target_tier <= retained_tier` without re-signing
 /// (`ref[container.dnam.open-layout]`, `ref[container.dnam.tier-prefix]`).
 pub fn strip_v4_open_dnam_container(data: &[u8], target_tier: u8) -> Result<Vec<u8>, DnamError> {
     let layout = validate_v4_open_dnam_layout(data)?;
@@ -399,7 +399,7 @@ pub fn strip_v4_open_dnam_container(data: &[u8], target_tier: u8) -> Result<Vec<
     Ok(out)
 }
 
-/// Computes the cumulative SHA-256 prefix digest of the retained tier in a `v3.0` Open `.dnam` container
+/// Computes the cumulative SHA-256 prefix digest of the retained tier in a `v4.0` Open `.dnam` container
 /// under `domain` (e.g. `b"DNAM-MASTER-PREFIX-V1"`, `ref[container.dnam.open-layout]`, `ref[sec.sig.prefix-delegation]`).
 pub fn compute_v4_open_retained_prefix_sha256(
     data: &[u8],
@@ -456,7 +456,7 @@ mod spec_tests {
     /// verify[container.dnam.open-layout]
     /// verify[container.dnam.tier-prefix]
     /// verify[container.dnam.sample-rate-anchor]
-    /// Verifies `.dnam` `v3.0` (`"sona"`) 64B preamble, 128B directory, 64B-aligned regions, tier
+    /// Verifies `.dnam` `v4.0` (`"sona"`) 64B preamble, 128B directory, 64B-aligned regions, tier
     /// stripping across `Lite..Ultra`, and prefix commitment invariance under mutable suffix edits.
     #[test]
     fn test_v4_open_dnam_framing_preamble_directory_and_tier_stripping() {

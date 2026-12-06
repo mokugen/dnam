@@ -488,7 +488,6 @@ mod tests {
 
     fn make_rich_test_model(sr: f64) -> SonaModelF64 {
         let mut model = SonaModelF64::new(sr);
-        model.oversample_upper_tiers_2x = true;
         model.sense_in_l = [0.45, -0.2, 0.15, 0.1];
         model.sense_in_r = [-0.15, 0.5, 0.1, -0.2];
         model.sense_vca_w = [0.6, -0.4, 0.3, 0.2];

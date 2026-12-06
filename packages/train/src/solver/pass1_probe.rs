@@ -64,7 +64,7 @@ pub struct Pass1ProbeReport {
 pub struct Pass1ProbeResult {
     /// Diagnostic summary emitted by Pass 1.
     pub report: Pass1ProbeReport,
-    /// Initialized 4-tier `SONA v3.0` model ready for Pass 2.
+    /// Initialized 4-tier `SONA v4.0` model ready for Pass 2.
     pub model: SonaModelF64,
 }
 

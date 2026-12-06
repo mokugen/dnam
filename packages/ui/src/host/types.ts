@@ -42,8 +42,8 @@ export interface DnamTelemetrySnapshot {
   readonly inputRmsDbR: number;
   readonly outputRmsDbL: number;
   readonly outputRmsDbR: number;
-  readonly maxRgLruRadius: number;
-  readonly ufdnLyapunovMargin: number;
+  readonly maxPoleRadius: number;
+  readonly loopStabilityMargin: number;
   readonly mahalanobisR2: number;
   readonly activeTrustRegionAlpha: number;
   readonly bypassActive: boolean;

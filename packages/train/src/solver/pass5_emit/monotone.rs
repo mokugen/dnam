@@ -45,9 +45,10 @@ fn try_stage_a_blend(
             .cloned()
             .unwrap_or_else(|| base.overrides[t - 1].clone());
         let ultra_beats_prev = t < 3
-            && state.cert.tier_reports[3].besr_db < state.cert.tier_reports[t - 1].besr_db - 1.0;
-        let strictly_better =
-            state.cert.tier_reports[t].besr_db < state.cert.tier_reports[t - 1].besr_db - 0.5;
+            && state.cert.tier_reports[3].phase_lock_db
+                < state.cert.tier_reports[t - 1].phase_lock_db - 1.0;
+        let strictly_better = state.cert.tier_reports[t].phase_lock_db
+            < state.cert.tier_reports[t - 1].phase_lock_db - 0.5;
         let alphas: &[f64] = if strictly_better && !ultra_beats_prev {
             &[0.98, 0.95, 0.90, 0.85, 0.78, 0.65, 0.50, 0.35]
         } else if strictly_better {
@@ -71,11 +72,12 @@ fn try_stage_a_blend(
             };
             let c = &res.cert;
             let acc_ok = !strictly_better
-                || (c.tier_reports[t].besr_db <= base.besr[t] + 0.5
-                    && c.tier_reports[t].besr_db < c.tier_reports[t - 1].besr_db)
+                || (c.tier_reports[t].phase_lock_db <= base.phase_lock[t] + 0.5
+                    && c.tier_reports[t].phase_lock_db < c.tier_reports[t - 1].phase_lock_db)
                 || (ultra_beats_prev
                     && alpha < 0.35
-                    && c.tier_reports[t].besr_db <= c.tier_reports[t - 1].besr_db + 0.05);
+                    && c.tier_reports[t].phase_lock_db
+                        <= c.tier_reports[t - 1].phase_lock_db + 0.05);
             if c.pair_monotone[t]
                 && others_intact(&state.cert, c, t)
                 && floors_intact(&state.cert, c, t..=t)
@@ -91,10 +93,10 @@ fn try_stage_a_blend(
             }
             if ultra_beats_prev {
                 let def = pair_deficit_score(&res.cert, t);
-                let ultra_ok = res.cert.tier_reports[3].besr_db <= base.besr[3] + 0.5
-                    || (res.cert.tier_reports[3].besr_db < -50.0
-                        && res.cert.tier_reports[3].besr_db
-                            < res.cert.tier_reports[t - 1].besr_db - 1.0);
+                let ultra_ok = res.cert.tier_reports[3].phase_lock_db <= base.phase_lock[3] + 0.5
+                    || (res.cert.tier_reports[3].phase_lock_db < -50.0
+                        && res.cert.tier_reports[3].phase_lock_db
+                            < res.cert.tier_reports[t - 1].phase_lock_db - 1.0);
                 if def + 1.0e-6 < best_deficit
                     && others_intact(&state.cert, &res.cert, t)
                     && ultra_ok
@@ -116,7 +118,8 @@ fn try_stage_a_blend(
         if !solved
             && t < 3
             && !ultra_beats_prev
-            && state.cert.tier_reports[3].besr_db >= state.cert.tier_reports[t - 1].besr_db - 0.5
+            && state.cert.tier_reports[3].phase_lock_db
+                >= state.cert.tier_reports[t - 1].phase_lock_db - 0.5
         {
             // When `t - 1` outperforms or matches all upper tiers `t..=3` (e.g. an over-fitted
             // `Pro`/`Ultra` sits slightly worse than `Full`), promote `t - 1` across `t..=3`
@@ -152,7 +155,7 @@ fn try_stage_a_blend(
                 if upper_mono
                     && lower_intact
                     && floors_intact(&state.cert, c, (t - 1)..=3)
-                    && c.tier_reports[3].besr_db <= base.besr[3] + 0.5
+                    && c.tier_reports[3].phase_lock_db <= base.phase_lock[3] + 0.5
                     && tier_lufs_and_trim_ok(&cand_model, base.trims, c, config, (t - 1)..=3, true)
                     && commit_dirty_eval(state, res).is_ok()
                 {
@@ -182,7 +185,7 @@ fn try_stage_c_readout_fallback(
 ) -> bool {
     let config = eval.config;
     let mut any_changed = false;
-    if state.cert.tier_reports[3].besr_db >= state.cert.tier_reports[0].besr_db - 0.5 {
+    if state.cert.tier_reports[3].phase_lock_db >= state.cert.tier_reports[0].phase_lock_db - 0.5 {
         return false;
     }
     for t in 1..=2 {
@@ -215,9 +218,10 @@ fn try_stage_c_readout_fallback(
             || (pass_count(&c) == pass_count(&state.cert)
                 && others_intact(&state.cert, &c, t)
                 && pair_deficit_score(&c, t) + 1.0e-6 < pair_deficit_score(&state.cert, t));
-        let ultra_ok = c.tier_reports[3].besr_db <= state.cert.tier_reports[3].besr_db + 0.1
-            || (c.tier_reports[3].besr_db < -50.0
-                && c.tier_reports[3].besr_db < c.tier_reports[t - 1].besr_db - 1.0);
+        let ultra_ok = c.tier_reports[3].phase_lock_db
+            <= state.cert.tier_reports[3].phase_lock_db + 0.1
+            || (c.tier_reports[3].phase_lock_db < -50.0
+                && c.tier_reports[3].phase_lock_db < c.tier_reports[t - 1].phase_lock_db - 1.0);
         if improves
             && ultra_ok
             && tier_lufs_and_trim_ok(&cand_model, orig_trims, &c, config, t..=t, false)
@@ -268,7 +272,8 @@ pub(super) fn enforce_monotone_tiers_non_destructive(
         state.cert = c;
     }
 
-    let orig_besr: [f64; 4] = core::array::from_fn(|t| state.cert.tier_reports[t].besr_db);
+    let orig_phase_lock: [f64; 4] =
+        core::array::from_fn(|t| state.cert.tier_reports[t].phase_lock_db);
     let orig_trims = model.tier_gain_trim;
     let orig_overrides: [TierReadoutPrefixF64; 4] = core::array::from_fn(|t| {
         model.tier_overrides[t]
@@ -277,7 +282,7 @@ pub(super) fn enforce_monotone_tiers_non_destructive(
             .unwrap_or_default()
     });
     let base = RepairBaseline {
-        besr: &orig_besr,
+        phase_lock: &orig_phase_lock,
         trims: &orig_trims,
         overrides: &orig_overrides,
     };
@@ -312,8 +317,8 @@ pub(super) fn enforce_monotone_tiers_non_destructive(
         for t in 1..=3 {
             if !state.cert.pair_monotone[t] {
                 let ultra_beats_prev = t < 3
-                    && state.cert.tier_reports[3].besr_db
-                        < state.cert.tier_reports[t - 1].besr_db - 1.0;
+                    && state.cert.tier_reports[3].phase_lock_db
+                        < state.cert.tier_reports[t - 1].phase_lock_db - 1.0;
                 if ultra_beats_prev && (pass == 0 || t < 3) {
                     zero_tier_delta_readouts_only(model, t);
                     changed = true;
@@ -335,7 +340,8 @@ pub(super) fn enforce_monotone_tiers_non_destructive(
         }
         // After a Stage-D tier fallback changes an adjacent pair, re-attempt non-destructive
         // Stage-A upper-tier blending before escalating to destructive weight zeroing on another tier.
-        let step_besr: [f64; 4] = core::array::from_fn(|t| state.cert.tier_reports[t].besr_db);
+        let step_phase_lock: [f64; 4] =
+            core::array::from_fn(|t| state.cert.tier_reports[t].phase_lock_db);
         let step_overrides: [TierReadoutPrefixF64; 4] = core::array::from_fn(|t| {
             model.tier_overrides[t]
                 .as_deref()
@@ -343,7 +349,7 @@ pub(super) fn enforce_monotone_tiers_non_destructive(
                 .unwrap_or_default()
         });
         let step_base = RepairBaseline {
-            besr: &step_besr,
+            phase_lock: &step_phase_lock,
             trims: &orig_trims,
             overrides: &step_overrides,
         };
@@ -352,7 +358,8 @@ pub(super) fn enforce_monotone_tiers_non_destructive(
             break;
         }
         let protect_full_or_ultra = !state.cert.pair_monotone[1]
-            || state.cert.tier_reports[3].besr_db < state.cert.tier_reports[2].besr_db - 10.0;
+            || state.cert.tier_reports[3].phase_lock_db
+                < state.cert.tier_reports[2].phase_lock_db - 10.0;
         if protect_full_or_ultra {
             let _ = try_stage_b_bottom_up(model, eval, &step_base, &mut state);
             if state.cert.pair_monotone[1..].iter().all(|&m| m) {
@@ -458,7 +465,6 @@ mod tests {
         );
 
         let mut explode_model = SonaModelF64::new(sr);
-        explode_model.oversample_upper_tiers_2x = false;
         explode_model.direct_s2_u_gain = [0.55, 0.55];
         explode_model.w_ro[32][6] = 3.5;
         let c3 = run_monotone_test(&mut explode_model, &in_l, &in_r, &tgt_l, &tgt_r, cfg);
@@ -466,7 +472,7 @@ mod tests {
     }
 
     #[test]
-    fn test_multi_pair_lf_ltas_inversion_preserves_ultra_and_strict_besr_ordering() {
+    fn test_multi_pair_lf_ltas_inversion_preserves_ultra_and_strict_phase_lock_ordering() {
         let n = 1_536_usize;
         let sr = 48_000.0_f64;
         let centers = crate::losses::canonical_ltas_33_centers_hz();
@@ -483,7 +489,6 @@ mod tests {
         let in_r = in_l.clone();
 
         let mut model = SonaModelF64::new(sr);
-        model.oversample_upper_tiers_2x = false;
         model.active_fir_taps = 128;
         model.active_kautz_pairs = 24;
         model.pre_conv_u_gain = [0.75, 0.75];
@@ -527,8 +532,13 @@ mod tests {
         for t in 1..=3 {
             assert_eq!(pair_deficit_score(&final_cert, t), 0.0);
         }
-        assert!(final_cert.tier_reports[3].besr_db < final_cert.tier_reports[0].besr_db - 2.0);
-        assert!(final_cert.tier_reports[3].besr_db < final_cert.tier_reports[2].besr_db);
+        assert!(
+            final_cert.tier_reports[3].phase_lock_db
+                < final_cert.tier_reports[0].phase_lock_db - 2.0
+        );
+        assert!(
+            final_cert.tier_reports[3].phase_lock_db < final_cert.tier_reports[2].phase_lock_db
+        );
     }
 
     #[test]
@@ -544,7 +554,6 @@ mod tests {
             .collect();
         let in_r = in_l.clone();
         let mut model = SonaModelF64::new(sr);
-        model.oversample_upper_tiers_2x = false;
         model.active_fir_taps = 48;
         model.pre_conv_u_gain = [0.75, 0.75];
         model.direct_s2_u_gain = [0.02, 0.02];
@@ -595,7 +604,6 @@ mod tests {
             .collect();
         let in_r = in_l.clone();
         let mut model = SonaModelF64::new(sr);
-        model.oversample_upper_tiers_2x = false;
         model.active_fir_taps = 96;
         model.active_kautz_pairs = 28;
         model.pre_conv_u_gain = [0.7, 0.7];
@@ -651,7 +659,7 @@ mod tests {
         assert!(check_adjacent_tier_monotone(&cf2.tier_reports));
         assert_eq!(tile_model.tiles[15].w_odd_4x4[0][0], saved_tile15);
         assert!(tile_model.kautz[26].c_re_l.abs() > 0.01);
-        assert!(cf2.tier_reports[3].besr_db < cf2.tier_reports[1].besr_db);
+        assert!(cf2.tier_reports[3].phase_lock_db < cf2.tier_reports[1].phase_lock_db);
     }
 
     #[test]
@@ -670,7 +678,6 @@ mod tests {
         let in_r = in_l.clone();
 
         let mut model = SonaModelF64::new(sr);
-        model.oversample_upper_tiers_2x = false;
         model.active_fir_taps = 96;
         model.active_kautz_pairs = 28;
         model.pre_conv_u_gain = [1.0, 1.0];
@@ -721,7 +728,6 @@ mod tests {
             .collect();
         let in_r = in_l.clone();
         let mut model = SonaModelF64::new(sr);
-        model.oversample_upper_tiers_2x = false;
         model.active_fir_taps = 128;
         model.active_kautz_pairs = 32;
         model.pre_conv_u_gain = [0.75, 0.75];
@@ -752,14 +758,21 @@ mod tests {
             full_ov.fir_r[1] += 0.35;
         }
         let (_, _, init_cert) = re_eval(&mut model, &in_l, &in_r, &tgt_l, &tgt_r, 64, cfg).unwrap();
-        assert!(init_cert.tier_reports[1].besr_db >= init_cert.tier_reports[0].besr_db + 1.5);
-        assert!(init_cert.tier_reports[3].besr_db < init_cert.tier_reports[0].besr_db - 1.0);
+        assert!(
+            init_cert.tier_reports[1].phase_lock_db
+                >= init_cert.tier_reports[0].phase_lock_db + 1.5
+        );
+        assert!(
+            init_cert.tier_reports[3].phase_lock_db < init_cert.tier_reports[0].phase_lock_db - 1.0
+        );
 
         let final_cert = run_monotone_test(&mut model, &in_l, &in_r, &tgt_l, &tgt_r, cfg);
         assert!(check_adjacent_tier_monotone(&final_cert.tier_reports));
         assert!(model.kautz[24].c_re_l.abs() > 0.0);
         assert!(model.tiles[24].w_odd_4x4[0][0].abs() > 0.0);
-        assert!(final_cert.tier_reports[3].besr_db < final_cert.tier_reports[0].besr_db);
+        assert!(
+            final_cert.tier_reports[3].phase_lock_db < final_cert.tier_reports[0].phase_lock_db
+        );
     }
 
     #[test]
@@ -771,7 +784,6 @@ mod tests {
             .collect();
         let in_r = in_l.clone();
         let mut model = SonaModelF64::new(sr);
-        model.oversample_upper_tiers_2x = false;
         model.active_fir_taps = 128;
         model.active_kautz_pairs = 32;
         model.pre_conv_u_gain = [0.75, 0.75];
@@ -809,17 +821,20 @@ mod tests {
         let (_, _, init_cert) = re_eval(&mut model, &in_l, &in_r, &tgt_l, &tgt_r, 64, cfg).unwrap();
         assert!(!init_cert.pair_monotone[1]);
         assert!(!init_cert.pair_monotone[2]);
-        assert!(init_cert.tier_reports[3].besr_db < init_cert.tier_reports[0].besr_db - 1.0);
+        assert!(
+            init_cert.tier_reports[3].phase_lock_db < init_cert.tier_reports[0].phase_lock_db - 1.0
+        );
 
         let final_cert = run_monotone_test(&mut model, &in_l, &in_r, &tgt_l, &tgt_r, cfg);
         assert!(check_adjacent_tier_monotone(&final_cert.tier_reports));
         assert!(model.kautz[24].c_re_l.abs() > 0.0);
         assert!(model.tiles[24].w_odd_4x4[0][0].abs() > 0.0);
         assert!(
-            final_cert.tier_reports[3].besr_db < final_cert.tier_reports[0].besr_db - 1.0,
+            final_cert.tier_reports[3].phase_lock_db
+                < final_cert.tier_reports[0].phase_lock_db - 1.0,
             "Ultra must retain meaningful gain over Lite after Stage D fallback + Stage A/B retry: lite={:.2} ultra={:.2}",
-            final_cert.tier_reports[0].besr_db,
-            final_cert.tier_reports[3].besr_db,
+            final_cert.tier_reports[0].phase_lock_db,
+            final_cert.tier_reports[3].phase_lock_db,
         );
     }
 }

@@ -675,7 +675,7 @@ fn run_3phase_audit_inner(
 }
 
 /// Runs the full 3-Phase stability, dynamic excursion, rail burst, and `+6 dB` readout head-gain
-/// audit across `SONA v3.0` `.dnam-bin` (`Path 2`, mutating out-of-bounds poles/delays/gains).
+/// audit across `SONA v4.0` `.dnam-bin` (`Path 2`, mutating out-of-bounds poles/delays/gains).
 pub fn run_full_3phase_arena_audit(manifest: &mut DnamProjManifest, dnam_bin: &mut Vec<u8>) {
     run_3phase_audit_inner(manifest, dnam_bin, true);
 }

@@ -6,7 +6,7 @@ use super::super::certify::{StereoCertBundle, TierRenderBundle};
 use super::helpers::{
     MonotoneEvalCtx, MonotoneState, blend_w_ro_and_direct_only, commit_dirty_eval,
     damp_w_ro_and_direct_only, materialize_w_ro_only_overrides, others_intact, re_eval_dirty,
-    re_eval_with_ctx, strict_besr_preserved, tier_lufs_and_trim_ok,
+    re_eval_with_ctx, strict_phase_lock_preserved, tier_lufs_and_trim_ok,
 };
 
 pub(super) fn try_stage_0_fp32_w_ro_only(
@@ -30,14 +30,15 @@ pub(super) fn try_stage_0_fp32_w_ro_only(
         cert: c_cert,
     };
     if c_state.cert.pair_monotone[1..].iter().all(|&m| m)
-        && c_state.cert.tier_reports[3].besr_db <= cert.tier_reports[3].besr_db + 0.1
+        && c_state.cert.tier_reports[3].phase_lock_db <= cert.tier_reports[3].phase_lock_db + 0.1
         && tier_lufs_and_trim_ok(&cand, orig_trims, &c_state.cert, config, 0..=2, true)
     {
         *model = cand;
         return Some((c_state.final_bin, c_state.final_bundle, c_state.cert));
     }
 
-    let init_besr: [f64; 4] = core::array::from_fn(|t| c_state.cert.tier_reports[t].besr_db);
+    let init_phase_lock: [f64; 4] =
+        core::array::from_fn(|t| c_state.cert.tier_reports[t].phase_lock_db);
     let init_ovs: [TierReadoutPrefixF64; 4] = core::array::from_fn(|t| {
         cand.tier_overrides[t]
             .as_deref()
@@ -57,8 +58,8 @@ pub(super) fn try_stage_0_fp32_w_ro_only(
             .as_deref()
             .cloned()
             .unwrap_or_else(|| init_ovs[t - 1].clone());
-        let strictly_better =
-            c_state.cert.tier_reports[t].besr_db < c_state.cert.tier_reports[t - 1].besr_db;
+        let strictly_better = c_state.cert.tier_reports[t].phase_lock_db
+            < c_state.cert.tier_reports[t - 1].phase_lock_db;
         for &alpha in &[0.95, 0.88, 0.78, 0.65, 0.50] {
             let mut m_try = cand.clone();
             if let Some(ref mut dst) = m_try.tier_overrides[t] {
@@ -69,8 +70,8 @@ pub(super) fn try_stage_0_fp32_w_ro_only(
             };
             let c = &res.cert;
             let acc_ok = !strictly_better
-                || (c.tier_reports[t].besr_db <= init_besr[t] + 0.5
-                    && c.tier_reports[t].besr_db < c.tier_reports[t - 1].besr_db);
+                || (c.tier_reports[t].phase_lock_db <= init_phase_lock[t] + 0.5
+                    && c.tier_reports[t].phase_lock_db < c.tier_reports[t - 1].phase_lock_db);
             if c.pair_monotone[t]
                 && others_intact(&c_state.cert, c, t)
                 && acc_ok
@@ -110,8 +111,8 @@ pub(super) fn try_stage_0_fp32_w_ro_only(
                 let c = &res.cert;
                 if c.pair_monotone[t]
                     && others_intact(&c_state.cert, c, t)
-                    && strict_besr_preserved(&init_besr, c, t)
-                    && (t == 1 || strict_besr_preserved(&init_besr, c, t - 1))
+                    && strict_phase_lock_preserved(&init_phase_lock, c, t)
+                    && (t == 1 || strict_phase_lock_preserved(&init_phase_lock, c, t - 1))
                     && tier_lufs_and_trim_ok(
                         &m_try,
                         orig_trims,
@@ -132,8 +133,8 @@ pub(super) fn try_stage_0_fp32_w_ro_only(
 
     for t in 2..=3 {
         if c_state.cert.pair_monotone[t]
-            || c_state.cert.tier_reports[t].besr_db
-                >= c_state.cert.tier_reports[t - 1].besr_db + 1.5
+            || c_state.cert.tier_reports[t].phase_lock_db
+                >= c_state.cert.tier_reports[t - 1].phase_lock_db + 1.5
         {
             continue;
         }
@@ -157,7 +158,8 @@ pub(super) fn try_stage_0_fp32_w_ro_only(
                 let prefix_monotone = c.pair_monotone[1..=t].iter().all(|&m| m);
                 let upper_ok =
                     ((t + 1)..=3).all(|u| !c_state.cert.pair_monotone[u] || c.pair_monotone[u]);
-                let strict_ok = (1..=t).all(|k| strict_besr_preserved(&init_besr, c, k));
+                let strict_ok =
+                    (1..=t).all(|k| strict_phase_lock_preserved(&init_phase_lock, c, k));
                 if prefix_monotone
                     && upper_ok
                     && strict_ok
@@ -173,7 +175,7 @@ pub(super) fn try_stage_0_fp32_w_ro_only(
     }
 
     if c_state.cert.pair_monotone[1..].iter().all(|&m| m)
-        && c_state.cert.tier_reports[3].besr_db <= cert.tier_reports[3].besr_db + 0.1
+        && c_state.cert.tier_reports[3].phase_lock_db <= cert.tier_reports[3].phase_lock_db + 0.1
         && tier_lufs_and_trim_ok(&cand, orig_trims, &c_state.cert, config, 0..=2, false)
     {
         *model = cand;

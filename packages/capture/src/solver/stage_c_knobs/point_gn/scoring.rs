@@ -223,15 +223,15 @@ pub(super) fn eval_vm_window_uatt(
     let Ok(fast) = cache.eval_fast_cert_cached(&mdl_l[w..n], mdl_r_sl) else {
         return (f64::INFINITY, None);
     };
-    let besr_lin = if ctx.phase_coherent {
-        let besr_db = fast.phase_lock_db;
-        if besr_db.is_nan() || (!besr_db.is_finite() && besr_db > 0.0) {
+    let phase_lock_lin = if ctx.phase_coherent {
+        let phase_lock_db = fast.phase_lock_db;
+        if phase_lock_db.is_nan() || (!phase_lock_db.is_finite() && phase_lock_db > 0.0) {
             return (f64::INFINITY, Some(fast));
         }
-        if !besr_db.is_finite() || besr_db <= -120.0 {
+        if !phase_lock_db.is_finite() || phase_lock_db <= -120.0 {
             0.0
         } else {
-            10.0_f64.powf(besr_db / 10.0)
+            10.0_f64.powf(phase_lock_db / 10.0)
         }
     } else {
         0.0
@@ -246,7 +246,7 @@ pub(super) fn eval_vm_window_uatt(
     } else {
         24.0
     };
-    let score = besr_lin + 0.005 * ltas_db * ltas_db + 0.01 * dyn_db * dyn_db;
+    let score = phase_lock_lin + 0.005 * ltas_db * ltas_db + 0.01 * dyn_db * dyn_db;
     (score, Some(fast))
 }
 
@@ -659,7 +659,7 @@ mod tests {
         let (sc_half, _) = eval_vm_window_uatt(&mut ctx_broad, &wet_half, &wet_half);
         assert!(sc_half > sc_perf);
 
-        // Phase-incoherent narrowband window skips besr_lin and still scores LTAS/dyn cleanly.
+        // Phase-incoherent narrowband window skips phase_lock_lin and still scores LTAS/dyn cleanly.
         let narrow_inv: Vec<f64> = narrow.iter().map(|&v| -v).collect();
         let mut ctx_incoh = WindowScoreCtx {
             wet_l: &narrow,

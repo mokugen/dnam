@@ -67,9 +67,9 @@ fn eval_pass3_fast_cert(
     )
 }
 
-/// Evaluates whether the pure-linear subspace (`suppress_post_core_lane_mask = u64::MAX`,
-/// `oversample_upper_tiers_2x = false`) explains the target accurately without nonlinear `CoreQuad`
-/// overfitting, replacing `model` and returning `Some((report, outcome))` when adopted.
+/// Evaluates whether the pure-linear subspace (`suppress_post_core_lane_mask = u64::MAX`)
+/// explains the target accurately without nonlinear `CoreQuad` overfitting, replacing `model`
+/// and returning `Some((report, outcome))` when adopted.
 pub(super) fn maybe_select_pure_linear_pass3(
     runner: &TrainRunner,
     model: &mut SonaModelF64,
@@ -166,14 +166,13 @@ mod tests {
         // Populate nonlinear CoreQuads on both tests to verify parsimony gating behavior.
         let mut seed_model = SonaModelF64::new(sr);
         seed_model.active_fir_taps = 64;
-        seed_model.oversample_upper_tiers_2x = true;
         seed_model.core_quads[0].svf_g = [0.05, 0.12, 0.3, 0.8];
         seed_model.core_quads[0].svf_k = [1.2; 4];
         seed_model.core_quads[0].tone_dir = [0.75; 4];
         seed_model.core_quads[0].adaa_drive = [1.5, 2.5, 4.0, 6.0];
         assert!(!has_zero_core_nonlinear_drives(&seed_model));
 
-        // Case A: Pure LTI FIR target -> parsimony gate must adopt pure-linear (w_ro == 0, 1x).
+        // Pure-linear LTI FIR target: parsimony gate must adopt pure-linear (`w_ro == 0`).
         let mut lti_tgt_l = vec![0.0_f64; n];
         for t in 0..n {
             lti_tgt_l[t] = 0.65 * in_l[t] + if t >= 6 { -0.25 * in_l[t - 6] } else { 0.0 };
@@ -190,7 +189,6 @@ mod tests {
         )
         .unwrap();
         assert!(lti_rep.tier_mse[3] < 1.0e-5, "mse={}", lti_rep.tier_mse[3]);
-        assert!(lti_model.oversample_upper_tiers_2x);
         assert!(
             lti_model
                 .w_ro
@@ -198,7 +196,7 @@ mod tests {
                 .all(|row| row[6..12].iter().all(|&v| v == 0.0))
         );
 
-        // Case B: Nonlinear distortion target -> must keep nonlinear CoreQuad readouts active.
+        // Nonlinear distortion target: must keep nonlinear `CoreQuad` readouts active.
         let nl_tgt_l: Vec<f64> = in_l
             .iter()
             .map(|&x| 0.40 * x + 0.35 * (3.5 * x).tanh())

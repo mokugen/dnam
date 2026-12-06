@@ -524,7 +524,7 @@ mod tests {
             .sum()
     }
 
-    fn besr_db(pred_l: &[f64], pred_r: &[f64], tgt_l: &[f64], tgt_r: &[f64], warmup: usize) -> f64 {
+    fn esr_db(pred_l: &[f64], pred_r: &[f64], tgt_l: &[f64], tgt_r: &[f64], warmup: usize) -> f64 {
         let (mut sig, mut err) = (0.0_f64, 0.0_f64);
         for t in warmup..pred_l.len() {
             sig += tgt_l[t] * tgt_l[t] + tgt_r[t] * tgt_r[t];
@@ -569,7 +569,6 @@ mod tests {
         let (s3_tl, s3_tr) = synth_svf_band_target(&in_l, &in_r, sr, 4200.0, 2.4, 0.75, -0.15);
 
         let mut model = SonaModelF64::new(sr);
-        model.oversample_upper_tiers_2x = false;
         model.active_fir_taps = 16;
         for k in 0..16 {
             let decay = (-0.25 * (k as f64)).exp();
@@ -581,7 +580,7 @@ mod tests {
         assert!(seeded_fir_energy > 0.1);
 
         let init_buf = eval_model_pass2_audio(&runner, &model, &in_l, &in_r, 4).expect("init eval");
-        let init_besr_db = besr_db(
+        let init_esr_db = esr_db(
             &init_buf.pred_l,
             &init_buf.pred_r,
             &star_tl,
@@ -659,9 +658,9 @@ mod tests {
             "CoreQuad readouts must absorb signal path instead of static FIR: core_ro={core_ro_energy:.6}"
         );
         assert!(
-            report.best_besr_db < init_besr_db,
-            "Phase 2 must improve StarCenter bESR: init={init_besr_db:.2} dB, best={:.2} dB",
-            report.best_besr_db
+            report.best_phase_lock_db < init_esr_db,
+            "Phase 2 must improve StarCenter PhaseLock_dB: init={init_esr_db:.2} dB, best={:.2} dB",
+            report.best_phase_lock_db
         );
     }
 
@@ -682,7 +681,6 @@ mod tests {
         let (rep2_tl, rep2_tr) = synth_svf_band_target(&in_l, &in_r, sr, 1800.0, 1.8, -0.4, -0.2);
 
         let mut model = SonaModelF64::new(sr);
-        model.oversample_upper_tiers_2x = true;
         let pairs = StereoTrainingPairs {
             in_l: &in_l,
             in_r: &in_r,
@@ -745,10 +743,10 @@ mod tests {
             progress: None,
         };
         let mut epochs_run = 0_usize;
-        let (loss, besr_db, _) =
+        let (loss, phase_lock_db, _) =
             run_phase2b_contrastive_adamw(&ctx, &film_ctx, &mut model, &mut epochs_run)
                 .expect("!fast_mode max_tier=3 contrastive FiLM must not panic");
-        assert!(loss.is_finite() && besr_db.is_finite());
+        assert!(loss.is_finite() && phase_lock_db.is_finite());
         assert_eq!(epochs_run, 4 * 28);
     }
 }

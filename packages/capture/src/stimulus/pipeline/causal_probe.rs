@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Causal black-box deadtime and first-arrival polarity estimation for `SONA v3.0` alignment.
+//! Causal black-box deadtime and first-arrival polarity estimation for `SONA v4.0` alignment.
 
 /// Deterministic zero-preceded broadband black-box probe (`48 kHz`, `12,288` samples) for causal
 /// deadtime and first-arrival polarity estimation without any fixture-specific metadata.

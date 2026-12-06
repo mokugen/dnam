@@ -583,7 +583,6 @@ mod tests {
         let tgt_r: Vec<f64> = x.iter().map(|&v| -0.50 * v).collect();
 
         let mut model = SonaModelF64::new(48_000.0);
-        model.oversample_upper_tiers_2x = false;
         assert!(
             extract_stat_256d_gram(
                 &runner,
@@ -647,7 +646,6 @@ mod tests {
         assert!(err < 1.0e-3, "patched err={err}");
 
         let mut model_2x = SonaModelF64::new(48_000.0);
-        model_2x.oversample_upper_tiers_2x = true;
         patch_model_readouts_weighted_cholesky(
             &runner,
             &mut model_2x,
@@ -699,7 +697,6 @@ mod tests {
 
         // 1. True-stereo + multi-quad wet Op-T + active_k = 16 via CPU Ozaki (`force_wide192 = false`).
         let mut m1 = SonaModelF64::new(48_000.0);
-        m1.oversample_upper_tiers_2x = false;
         m1.active_kautz_pairs = 16;
         for k in 0..16 {
             m1.kautz[k].r_low = 0.85;
@@ -725,7 +722,6 @@ mod tests {
 
         // 2. 2x oversampled Ozaki + single-stem PCG path (`use_1x = true`), plus multi-stem + degenerate skips.
         let mut m2 = SonaModelF64::new(48_000.0);
-        m2.oversample_upper_tiers_2x = true;
         patch_model_readouts_weighted_cholesky_inner(
             &runner,
             &mut m2,
@@ -738,7 +734,6 @@ mod tests {
         assert!((m2.direct_s2_u_gain[0] - 0.65).abs() < 0.1);
 
         let mut m3 = SonaModelF64::new(48_000.0);
-        m3.oversample_upper_tiers_2x = false;
         patch_model_readouts_weighted_cholesky_inner(
             &runner,
             &mut m3,
@@ -794,7 +789,6 @@ mod tests {
             })
             .collect();
         let mut m4 = SonaModelF64::new(48_000.0);
-        m4.oversample_upper_tiers_2x = false;
         m4.direct_s2_u_gain = [0.0, 0.0];
         m4.active_fir_taps = 128;
         patch_model_readouts_weighted_cholesky_inner(

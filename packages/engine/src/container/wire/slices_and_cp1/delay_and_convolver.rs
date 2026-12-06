@@ -36,7 +36,7 @@ fn default_delay_sample_format() -> String {
     String::from("fp16")
 }
 
-/// Structured `delay_histories` JSON entry serialized in the canonical `v3.0` immutable header
+/// Structured `delay_histories` JSON entry serialized in the canonical `v4.0` immutable header
 /// (`ref[container.dnam.delay-histories]`).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -267,7 +267,7 @@ pub fn validate_delay_histories(
 }
 
 /// Validates that a `ModalConvolver` early FIR slice (`[256, 128, 384, 256] B` across `Lite..Ultra`)
-/// and Kautz modal slice (`[2, 1, 3, 2]` `128 B` blocks = `[256, 128, 384, 256] B` in `v3.0`) are
+/// and Kautz modal slice (`[2, 1, 3, 2]` `128 B` blocks = `[256, 128, 384, 256] B` in `v4.0`) are
 /// `64 B`-aligned, non-overlapping, within their tier bounds, and contain only finite `f32`
 /// values (`ref[container.dnam.cabinet-slices]`, `ref[container.dnam.load-validation]`).
 pub fn validate_convolver_tier_slices(

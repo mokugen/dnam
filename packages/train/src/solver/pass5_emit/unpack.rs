@@ -5,8 +5,8 @@ use dnam_kernels::{f32_to_fp16, fp16_to_f32};
 use dnam_vm::bin::{
     Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, CoreQuadWire,
     DnamBinView, ErSparseBank8Wire, FrontSvfWire, KautzSoaBlockWire,
-    SONA_META_CONVOLVER_PREFIX_OVERRIDES, SONA_META_OS2X, SonaInterBlockTilePairWire,
-    TRANSPORT_FLAG_EXT_F32, TransportQuadWire,
+    SONA_META_CONVOLVER_PREFIX_OVERRIDES, SonaInterBlockTilePairWire, TRANSPORT_FLAG_EXT_F32,
+    TransportQuadWire,
 };
 use dnam_vm::control::bus::load::wire_gra::extract_overflow_gra_slice;
 use zerocopy::FromZeros;
@@ -405,7 +405,6 @@ pub fn decode_dnam_bin_to_model(dnam_bin: &[u8]) -> Result<SonaModelF64, TrainEr
     }
 
     let meta = a0.crossbar.sona_meta_flags.get();
-    model.oversample_upper_tiers_2x = (meta & SONA_META_OS2X) != 0;
     let emit_pfx = (meta & SONA_META_CONVOLVER_PREFIX_OVERRIDES) != 0;
 
     for i in 0..4 {
@@ -676,7 +675,6 @@ mod tests {
 
         let mut model = SonaModelF64::new(48_000.0);
         model.ro_pole_48k = 0.85;
-        model.oversample_upper_tiers_2x = true;
         model.core_quads[0].svf_k_nl = [0.25, 0.5, 0.75, 1.0];
         model.core_quads[0].adaa_drive = [1.5, -1.5, 0.5, 0.0];
         model.core_quads[0].wavefolder_mix = [0.25, 0.0, 0.5, 0.125];
@@ -707,7 +705,6 @@ mod tests {
         let bin1 = encode_model_to_dnam_bin(&model, Pass5EmitConfig::default()).unwrap();
         let decoded = decode_dnam_bin_to_model(&bin1).unwrap();
         assert!((decoded.ro_pole_48k - 0.85).abs() < 1.0e-6);
-        assert!(decoded.oversample_upper_tiers_2x);
         assert_eq!(decoded.core_quads[0].rect_sign, [-1.0, 1.0, -1.0, 1.0]);
         assert!((decoded.fir_l[0] - 0.25).abs() < 1.0e-6);
         assert!((decoded.kautz[0].r_low - 0.72).abs() < 1.0e-6);

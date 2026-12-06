@@ -3,7 +3,7 @@
 //!
 //! Delegates `< 0.5 ms` `Op-P` quadrature probing, causal Steiglitz–McBride / Kautz seeding,
 //! Early FIR lifting, and `Op-T` comb delay identification onto `dnam_train::run_pass1_probe`,
-//! encoding a validated `SONA v3.0` `.dnam-bin` payload (`ref[train.pipeline.physics-probe]`).
+//! encoding a validated `SONA v4.0` `.dnam-bin` payload (`ref[train.pipeline.physics-probe]`).
 
 use dnam_engine::schema::DnamError;
 use dnam_train::{
@@ -22,7 +22,7 @@ use crate::proj::verify_dnam_bin_zero_dc;
 /// Configuration for Stage A physics probing & anchor seeding (`ref[train.pipeline.physics-probe]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StageAConfig {
-    /// Preserve an already-populated `SONA v3.0` `.dnam-bin` physical backbone (`true` for
+    /// Preserve an already-populated `SONA v4.0` `.dnam-bin` physical backbone (`true` for
     /// white-box oracles or Path-1 incremental vault edits; `false` to seed fresh physical priors).
     pub preserve_existing_backbone: bool,
     /// Number of coordinate Variable-Projection refinement passes (`1..=2`).
@@ -43,7 +43,7 @@ impl Default for StageAConfig {
 pub struct StageAReport {
     /// Wall-clock Stage A execution time in milliseconds.
     pub elapsed_ms: f32,
-    /// True if an existing non-trivial `SONA v3.0` backbone was preserved rather than re-synthesized.
+    /// True if an existing non-trivial `SONA v4.0` backbone was preserved rather than re-synthesized.
     pub preserved_backbone: bool,
     /// Spectral low/mid energy transition balance estimate in Hz (`80..260 Hz`).
     pub crossover_hz: f32,
@@ -77,7 +77,7 @@ fn map_stage_err(err: impl core::fmt::Display) -> DnamError {
     DnamError::SchemaValidationError(format!("{err}"))
 }
 
-/// Returns `true` if `dnam_bin` parses as a validated `SONA v3.0` `.dnam-bin` with non-default
+/// Returns `true` if `dnam_bin` parses as a validated `SONA v4.0` `.dnam-bin` with non-default
 /// learned backbone parameters (distinct from zero buffers or resting identity templates).
 #[must_use]
 pub fn has_populated_v3_backbone(dnam_bin: &[u8]) -> bool {
@@ -361,7 +361,7 @@ pub fn pass1_hint_from_manifest(manifest: &DnamProjManifest) -> Pass1PhysicsHint
     hint
 }
 
-/// Runs Stage A (`Physics Probe` & Anchor Seeding) on `SONA v3.0` `.dnam-bin`, returning both
+/// Runs Stage A (`Physics Probe` & Anchor Seeding) on `SONA v4.0` `.dnam-bin`, returning both
 /// [`StageAReport`] and the live [`Pass1ProbeResult`] for direct Stage B reuse
 /// (`ref[train.pipeline.physics-probe]`).
 pub fn run_stage_a_physics_probe_with_result(
@@ -461,7 +461,7 @@ pub fn run_stage_a_physics_probe_with_result(
     )
 }
 
-/// Runs Stage A (`Physics Probe` & Anchor Seeding) on `SONA v3.0` `.dnam-bin` (`ref[train.pipeline.physics-probe]`).
+/// Runs Stage A (`Physics Probe` & Anchor Seeding) on `SONA v4.0` `.dnam-bin` (`ref[train.pipeline.physics-probe]`).
 pub fn run_stage_a_physics_probe(
     manifest: &DnamProjManifest,
     dnam_bin: &mut Vec<u8>,

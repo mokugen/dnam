@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! `.dnam-proj` (`DNPJ`, `v3.0`) Container View, Builder, `< 1 ms` Capsule Compaction,
+//! `.dnam-proj` (`DNPJ`, `v4.0`) Container View, Builder, `< 1 ms` Capsule Compaction,
 //! and `< 0.2 ms` Runtime `.dnam` / `.dnam-bin` Exporter (`proj::bundle`).
 //!
 //! Canonical Reference: `docs/specs/containers/project_container_format.md`
@@ -59,7 +59,7 @@ pub(crate) struct VaultChunkInput {
 
 type ValidatedWghtPair<'a> = (&'a [u8], DnamContainerView<'a>);
 
-/// Zero-copy validated view over a canonical `v3.0` (`.dnam-proj` / `"DNPJ"`) container (`r[container.proj.framing]`).
+/// Zero-copy validated view over a canonical `v4.0` (`.dnam-proj` / `"DNPJ"`) container (`r[container.proj.framing]`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct DnamProjView<'a> {
     /// Validated `64 B` preamble.
@@ -415,7 +415,7 @@ fn assemble_proj_bytes_with_digests(
     Ok(out)
 }
 
-/// Builds and validates a canonical `v3.0` `.dnam-proj` (`DNPJ`) container from `manifest` and `chunks`.
+/// Builds and validates a canonical `v4.0` `.dnam-proj` (`DNPJ`) container from `manifest` and `chunks`.
 pub fn build_dnam_proj_container(
     manifest: &DnamProjManifest,
     chunks: &[ProjChunkInput],
@@ -423,7 +423,7 @@ pub fn build_dnam_proj_container(
     build_dnam_proj_container_with_crypto(manifest, chunks, &DefaultCryptoProvider::default())
 }
 
-/// Builds and validates a canonical `v3.0` `.dnam-proj` (`DNPJ`) container using a custom `crypto` provider.
+/// Builds and validates a canonical `v4.0` `.dnam-proj` (`DNPJ`) container using a custom `crypto` provider.
 pub fn build_dnam_proj_container_with_crypto<C: CryptoProvider>(
     manifest: &DnamProjManifest,
     chunks: &[ProjChunkInput],
@@ -434,7 +434,7 @@ pub fn build_dnam_proj_container_with_crypto<C: CryptoProvider>(
     Ok(bytes)
 }
 
-/// Builds a canonical `v3.0` `.dnam-proj` (`DNPJ`) container embedding a compiled Layer 0 `.dnam-bin`
+/// Builds a canonical `v4.0` `.dnam-proj` (`DNPJ`) container embedding a compiled Layer 0 `.dnam-bin`
 /// inside its `WGHT` `.dnam` wrapper (`ref[container.proj.wght-and-export]`).
 pub fn build_dnam_proj_container_with_dnam_bin(
     manifest: &mut DnamProjManifest,
@@ -461,7 +461,7 @@ pub fn build_dnam_proj_container_with_dnam_bin(
     Ok(bytes)
 }
 
-/// Builds a canonical `v3.0` `.dnam-proj` (`DNPJ`) container from `arena_0_to_3` (`4,608..30,720 B`)
+/// Builds a canonical `v4.0` `.dnam-proj` (`DNPJ`) container from `arena_0_to_3` (`5,440..30,464 B`)
 /// and `cp1_contributors`, compiling a Layer 0 `.dnam-bin` into the `[STAB-ZERO-DC]`-verified `WGHT` chunk.
 pub fn build_dnam_proj_container_with_cp1(
     manifest: &mut DnamProjManifest,

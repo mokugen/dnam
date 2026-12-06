@@ -196,7 +196,6 @@ mod tests {
         use zerocopy::byteorder::little_endian::F32;
 
         let mut model = SonaModelF64::new(48_000.0);
-        model.oversample_upper_tiers_2x = false;
         model.active_fir_taps = 8;
         model.fir_l[0] = 0.45;
         model.fir_r[0] = 0.45;
@@ -512,7 +511,6 @@ mod tests {
         use zerocopy::byteorder::little_endian::F32;
 
         let mut model = SonaModelF64::new(48_000.0);
-        model.oversample_upper_tiers_2x = false;
         model.active_fir_taps = 4;
         model.fir_l[0] = 0.25;
         model.fir_r[0] = 0.25;

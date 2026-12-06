@@ -223,14 +223,15 @@ pub(super) fn build_representative_window(
     build_window_at(ctx, start, wl)
 }
 
-/// Maximum allowable `Ultra` `bESR` regression (in dB) when trading off composite perceptual
+/// Maximum allowable `Ultra` `PhaseLock_dB` regression (in dB) when trading off composite perceptual
 /// terms across Pass-2 phase boundaries (`0.75 dB` prevents silence/stopband collapse while
 /// permitting genuine `8-Domain UATT` perceptual refinements).
-pub(super) const MAX_ULTRA_BESR_REGRESSION_DB: f64 = 0.75;
-const _: () = assert!(MAX_ULTRA_BESR_REGRESSION_DB > 0.0 && MAX_ULTRA_BESR_REGRESSION_DB <= 1.0);
+pub(super) const MAX_ULTRA_PHASE_LOCK_REGRESSION_DB: f64 = 0.75;
+const _: () =
+    assert!(MAX_ULTRA_PHASE_LOCK_REGRESSION_DB > 0.0 && MAX_ULTRA_PHASE_LOCK_REGRESSION_DB <= 1.0);
 
-/// Returns `true` when candidate full-capsule metrics `(accept_obj, ultra_loss, ultra_besr_db)`
-/// satisfy objective non-regression without regressing `Ultra` loss or collapsing `Ultra` `bESR`.
+/// Returns `true` when candidate full-capsule metrics `(accept_obj, ultra_loss, ultra_phase_lock_db)`
+/// satisfy objective non-regression without regressing `Ultra` loss or collapsing `Ultra` `PhaseLock_dB`.
 #[inline]
 pub(super) fn is_pass2_metrics_acceptable(
     baseline: (f64, f64, f64),
@@ -250,18 +251,18 @@ pub(super) fn is_pass2_metrics_acceptable(
     let ultra_loss_ok =
         !use_joint || !baseline.1.is_finite() || cand.1 <= baseline.1 * 1.02 + 1.0e-12;
     let obj_improved = !baseline.0.is_finite() || cand.0 < baseline.0;
-    let besr_cap = if obj_improved && baseline.2 <= -38.0 {
-        (baseline.2 + MAX_ULTRA_BESR_REGRESSION_DB).max(-38.0)
+    let phase_lock_cap = if obj_improved && baseline.2 <= -38.0 {
+        (baseline.2 + MAX_ULTRA_PHASE_LOCK_REGRESSION_DB).max(-38.0)
     } else {
-        baseline.2 + MAX_ULTRA_BESR_REGRESSION_DB
+        baseline.2 + MAX_ULTRA_PHASE_LOCK_REGRESSION_DB
     };
-    let ultra_besr_ok = !baseline.2.is_finite() || cand.2 <= besr_cap;
-    obj_ok && ultra_loss_ok && ultra_besr_ok
+    let ultra_phase_lock_ok = !baseline.2.is_finite() || cand.2 <= phase_lock_cap;
+    obj_ok && ultra_loss_ok && ultra_phase_lock_ok
 }
 
-/// Evaluates metrics across tier prefix `0..=eval_ti`, returning `(accept_obj, top_tier_loss, top_tier_besr_db)`.
+/// Evaluates metrics across tier prefix `0..=eval_ti`, returning `(accept_obj, top_tier_loss, top_tier_phase_lock_db)`.
 /// When `use_joint` is active and `eval_ti > 0`, `accept_obj` is the nested log-Matryoshka
-/// objective so lower-tier improvements are preserved while `top_tier_{loss,besr_db}` report `eval_ti`.
+/// objective so lower-tier improvements are preserved while `top_tier_{loss,phase_lock_db}` report `eval_ti`.
 pub(super) fn eval_tier_prefix_metrics(
     ctx: &HybridCtx<'_>,
     model: &SonaModelF64,
@@ -296,7 +297,7 @@ pub(super) fn eval_tier_prefix_metrics(
         } else {
             f64::INFINITY
         };
-        return Ok((accept, top_loss, out.tier_besr_db[ti]));
+        return Ok((accept, top_loss, out.tier_phase_lock_db[ti]));
     }
 
     let n = ctx.pairs.aligned_len();
@@ -318,8 +319,8 @@ pub(super) fn eval_tier_prefix_metrics(
     } else {
         f64::INFINITY
     };
-    let besr_db = 10.0 * bd.phase_lock.max(1.0e-12).log10();
-    Ok((total, total, besr_db))
+    let phase_lock_db = 10.0 * bd.phase_lock.max(1.0e-12).log10();
+    Ok((total, total, phase_lock_db))
 }
 
 /// Evaluates full-capsule metrics across `0..=ctx.max_tier`.
@@ -392,14 +393,14 @@ pub(super) fn run_phase2d_guarded_qat(
     ctx: &HybridCtx<'_>,
     work_model: &mut SonaModelF64,
     pre_qat_loss: f64,
-    pre_qat_besr_db: f64,
+    pre_qat_phase_lock_db: f64,
     linear_only: bool,
 ) -> Result<(usize, f64, f64, f64), TrainError> {
     let max_tier = ctx.max_tier;
     sync_top_level_from_tier_override(work_model, max_tier);
     if ctx.config.qat_polish_steps == 0 {
         snap_non_readout_fp16(work_model);
-        return Ok((0_usize, pre_qat_loss, pre_qat_loss, pre_qat_besr_db));
+        return Ok((0_usize, pre_qat_loss, pre_qat_loss, pre_qat_phase_lock_db));
     }
 
     let n = ctx.pairs.aligned_len();
@@ -449,7 +450,7 @@ pub(super) fn run_phase2d_guarded_qat(
             qat.steps_run,
             qat.baseline_loss,
             qat.best_loss,
-            qat.best_besr_db,
+            qat.best_phase_lock_db,
         ));
     }
 

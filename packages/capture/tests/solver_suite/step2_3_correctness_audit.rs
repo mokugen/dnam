@@ -37,7 +37,6 @@ use super::oracles::{clear_output_readout_weights, inject_controls_and_cp1_into_
 
 fn populate_sona_teacher_model() -> SonaModelF64 {
     let mut model = SonaModelF64::new(48_000.0);
-    model.oversample_upper_tiers_2x = false;
     model.active_fir_taps = 128;
     model.active_kautz_pairs = 32;
 
@@ -308,7 +307,7 @@ fn test_non_centered_star_control_and_dynamic_w_ctrl_isomorphism_and_repool() {
         .map(|i| 0.30 * ((i as f32) * 0.071).sin() + 0.18 * ((i as f32) * 0.233).cos())
         .collect();
 
-    // Populate a valid SONA v3 physical backbone + dynamic W_ctrl row 2 col 0 = 1.25.
+    // Populate a valid SONA v4.0 physical backbone + dynamic W_ctrl row 2 col 0 = 1.25.
     let gt_model = populate_sona_teacher_model();
     let base_gt_dbin = encode_model_to_dnam_bin(&gt_model, Pass5EmitConfig::default()).unwrap();
     let mut gt_slot = Cp1ContributorSlot::zero();
@@ -475,7 +474,6 @@ fn test_mode0_shortcut_wdw_binary_flag_and_b_head_guards() {
     let mut manifest = DnamProjManifest::default_reference();
     manifest.base.controls_schema = vec![make_range_ctrl("tone", 0.0, 10.0, 7.5)];
     let mut model = SonaModelF64::new(48_000.0);
-    model.oversample_upper_tiers_2x = false;
     model.pre_conv_u_gain = [0.35, 0.25];
     let mut dbin = encode_model_to_dnam_bin(&model, Pass5EmitConfig::default()).unwrap();
 
@@ -606,12 +604,12 @@ fn test_strided_bezout_gram_inner_product_consistency() {
             &mut dbin,
             &pulse_dry,
             Some(&pulse_wet),
-            Some(sb.prefix_esr_db),
+            Some(sb.prefix_phase_lock_db),
             sb.elapsed_ms,
             StageDAuditOptions::PATH2_FULL,
         )
         .unwrap();
-        assert!(sd.tier_esr_db.iter().all(|v| v.is_finite()));
+        assert!(sd.tier_phase_lock_db.iter().all(|v| v.is_finite()));
     }
 }
 
@@ -689,18 +687,18 @@ fn test_48k_window_lifting_selects_broadband_segment() {
         &mut dbin48,
         &dry_lr,
         Some(&wet_lr),
-        Some(sb48.prefix_esr_db),
+        Some(sb48.prefix_phase_lock_db),
         sb48.elapsed_ms,
         StageDAuditOptions::PATH2_FULL,
     )
     .unwrap();
     assert!(
-        sd48.tier_esr_db[3] < -12.0
-            && sd48.tier_esr_db[3] <= sd48.tier_esr_db[2] + 1.0e-3
-            && sd48.tier_esr_db[2] <= sd48.tier_esr_db[1] + 1.0e-3
-            && sd48.tier_esr_db[1] <= sd48.tier_esr_db[0] + 1.0e-3,
-        "48k Chain-05 must achieve < -12 dB monotone 4-tier bESR, got {:?}",
-        sd48.tier_esr_db
+        sd48.tier_phase_lock_db[3] < -12.0
+            && sd48.tier_phase_lock_db[3] <= sd48.tier_phase_lock_db[2] + 1.0e-3
+            && sd48.tier_phase_lock_db[2] <= sd48.tier_phase_lock_db[1] + 1.0e-3
+            && sd48.tier_phase_lock_db[1] <= sd48.tier_phase_lock_db[0] + 1.0e-3,
+        "48k Chain-05 must achieve < -12 dB monotone 4-tier PhaseLock_dB, got {:?}",
+        sd48.tier_phase_lock_db
     );
 }
 
@@ -715,7 +713,7 @@ fn synthesize_coreset_dry() -> (Vec<f32>, Vec<[f32; 2]>) {
     (dry_l, dry_lr)
 }
 
-fn assert_steep_lti_filter_besr(label: &str, dry: &[[f32; 2]], wet: &[[f32; 2]]) {
+fn assert_steep_lti_filter_phase_lock(label: &str, dry: &[[f32; 2]], wet: &[[f32; 2]]) {
     let mut man = DnamProjManifest::default_reference();
     man.base.io_config.inputs = 1;
     man.base.io_config.output_mode = "mono".to_string();
@@ -761,23 +759,23 @@ fn assert_steep_lti_filter_besr(label: &str, dry: &[[f32; 2]], wet: &[[f32; 2]])
         &mut dbin,
         dry,
         Some(wet),
-        Some(sb.prefix_esr_db),
+        Some(sb.prefix_phase_lock_db),
         sb.elapsed_ms,
         StageDAuditOptions::PATH2_FULL,
     )
     .unwrap();
     assert!(
-        sd.tier_esr_db[3] < -5.0
-            && sd.tier_esr_db[3] <= sd.tier_esr_db[2] + 1.0e-2
-            && sd.tier_esr_db[2] <= sd.tier_esr_db[1] + 1.0e-2
-            && sd.tier_esr_db[1] <= sd.tier_esr_db[0] + 1.0e-2,
-        "{label} must achieve < -5 dB monotone 4-tier bESR, got {:?}",
-        sd.tier_esr_db
+        sd.tier_phase_lock_db[3] < -5.0
+            && sd.tier_phase_lock_db[3] <= sd.tier_phase_lock_db[2] + 1.0e-2
+            && sd.tier_phase_lock_db[2] <= sd.tier_phase_lock_db[1] + 1.0e-2
+            && sd.tier_phase_lock_db[1] <= sd.tier_phase_lock_db[0] + 1.0e-2,
+        "{label} must achieve < -5 dB monotone 4-tier PhaseLock_dB, got {:?}",
+        sd.tier_phase_lock_db
     );
 }
 
 #[test]
-fn test_silent_muted_target_besr_safety() {
+fn test_silent_muted_target_phase_lock_safety() {
     // verify[train.pipeline.physics-probe]
     // verify[train.pipeline.nested-varpro-schur]
     // verify[train.pipeline.host-parity-and-export]
@@ -821,7 +819,7 @@ fn test_silent_muted_target_besr_safety() {
         &mut dbin0,
         &dry,
         Some(&zero_wet),
-        Some(sb0.prefix_esr_db),
+        Some(sb0.prefix_phase_lock_db),
         sb0.elapsed_ms,
         StageDAuditOptions::PATH2_FULL,
     )
@@ -833,7 +831,7 @@ fn test_silent_muted_target_besr_safety() {
 }
 
 #[test]
-fn test_steep_brickwall_bp_besr_safety() {
+fn test_steep_brickwall_bp_phase_lock_safety() {
     let (dry_l, dry_lr) = synthesize_coreset_dry();
     let mut bp_wet = vec![[0.0_f32; 2]; 12_000];
     let r_hp450 = (-2.0 * std::f64::consts::PI * 450.0 / 48_000.0).exp();
@@ -853,11 +851,11 @@ fn test_steep_brickwall_bp_besr_safety() {
         let bq = (3.5 * v) as f32;
         bp_wet[i] = [bq, bq];
     }
-    assert_steep_lti_filter_besr("brickwall_bp_450_800", &dry_lr, &bp_wet);
+    assert_steep_lti_filter_phase_lock("brickwall_bp_450_800", &dry_lr, &bp_wet);
 }
 
 #[test]
-fn test_steep_lti_hp_3500hz_besr_safety() {
+fn test_steep_lti_hp_3500hz_phase_lock_safety() {
     let (dry_l, dry_lr) = synthesize_coreset_dry();
     let mut hp_wet = vec![[0.0_f32; 2]; 12_000];
     let r_hp3500 = (-2.0 * std::f64::consts::PI * 3_500.0 / 48_000.0).exp();
@@ -872,5 +870,5 @@ fn test_steep_lti_hp_3500hz_besr_safety() {
         let hq = (1.8 * vh) as f32;
         hp_wet[i] = [hq, hq];
     }
-    assert_steep_lti_filter_besr("lti_hp_3500hz", &dry_lr, &hp_wet);
+    assert_steep_lti_filter_phase_lock("lti_hp_3500hz", &dry_lr, &hp_wet);
 }

@@ -92,7 +92,7 @@ export function InteractiveStudioRoot() {
               setDesktopStatus(`opener: Revealed ${exportPath} in Finder`);
             } else {
               setDesktopStatus(
-                "opener: Revealed dist/reference_tri_physics_mk1.dnam in Finder/Explorer",
+                "opener: Revealed dist/reference_sona_v4_mk1.dnam in Finder/Explorer",
               );
             }
           })();
@@ -104,7 +104,7 @@ export function InteractiveStudioRoot() {
               setDesktopStatus(`opener: Opened ${reportPath}`);
             } else {
               setDesktopStatus(
-                "opener: Opened models/reference_tri_physics_mk1/reports/telemetry.html",
+                "opener: Opened models/reference_sona_v4_mk1/reports/telemetry.html",
               );
             }
           })();
@@ -140,12 +140,12 @@ export function InteractiveStudioRoot() {
           const nextEpoch = Math.min(40, lastEpoch + 5 || 10);
           if (nextEpoch >= 40) {
             setDesktopStatus(
-              "notification: Sweep 2 Kronecker .dnam-proj Vault & 3-Phase Audit completed",
+              "notification: Sweep 2 STAT .dnam-proj Vault & 3-Phase Audit completed",
             );
             if (isTauri()) {
               void invoke("notify_studio_event", {
                 title: "DNAM Two-Sweep Capture Fit Complete",
-                body: "Sweep 2 Kronecker .dnam-proj sealed (3-Phase Audit PASS)",
+                body: "Sweep 2 STAT .dnam-proj sealed (3-Phase Audit PASS)",
               });
             }
           }
@@ -159,12 +159,12 @@ export function InteractiveStudioRoot() {
                 totalEpochs: 40,
                 stage:
                   nextEpoch >= 40
-                    ? "Sweep 2: Kronecker .dnam-proj Vault & 3-Phase Audit"
-                    : "Sweep 2: Joint Full-Rig Kronecker Polish",
-                esrLoss: Number((0.0025 * (40 / nextEpoch)).toFixed(5)),
+                    ? "Sweep 2: STAT .dnam-proj Vault & 3-Phase Audit"
+                    : "Sweep 2: Joint Full-Rig STAT Polish",
+                compositeLoss: Number((0.0025 * (40 / nextEpoch)).toFixed(5)),
                 dynEnvDb: Number((0.012 * (40 / nextEpoch)).toFixed(5)),
-                maxRgLruRadius: 0.9914,
-                ufdnSpectralNorm: 0.9999,
+                maxPoleRadius: 0.9914,
+                loopSpectralNorm: 0.9999,
               },
             ],
           };

@@ -32,7 +32,7 @@ describe("Cross-feature Studio workflow integration", () => {
               model={{
                 modelId: "SLO100_Lead",
                 title: "Soldano SLO-100 Overdrive",
-                subtitle: "12-Layer PolyADAA + Radial-Polar RG-LRU + Modulated UFDN",
+                subtitle: "SONA v4.0 AlgADAA1 + Log-Polar ParaLRU + Op-T Transport",
                 parameters: [
                   {
                     id: "gain",

@@ -788,7 +788,7 @@ mod tests {
         );
         assert!(DnamJsonHeader::validate_and_normalize_json_str(&bad_root_opt).is_err());
 
-        // Legacy fields evicted from the canonical v3.0 SONA schema must fail closed.
+        // Legacy fields evicted from the canonical v4.0 SONA schema must fail closed.
         for legacy_patch in [
             ("\"metadata\": {", "\"io_router\": {}, \"metadata\": {"),
             (

@@ -849,7 +849,6 @@ mod tests {
             warmup,
         };
         let mut model = SonaModelF64::new(sr);
-        model.oversample_upper_tiers_2x = true;
         model.pre_conv_u_gain = [1.0, 1.0];
         model.active_fir_taps = 64;
         model.fir_l[..h_fir.len()].copy_from_slice(&h_fir);

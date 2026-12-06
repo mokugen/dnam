@@ -369,10 +369,10 @@ fn test_live_null_test_autopatch_with_role_b_gauge_and_noisy_blackbox_phase_id()
         run_live_null_test_and_autopatch(&gauged_proj, &mut target, -60.0).unwrap();
     assert!(null_rep.reload_in_place_verified);
     assert!(
-        null_rep.post_patch_null_esr_db <= null_rep.pre_patch_null_esr_db,
-        "Role-B gauge auto-patch must not degrade ESR: pre={} post={}",
-        null_rep.pre_patch_null_esr_db,
-        null_rep.post_patch_null_esr_db
+        null_rep.post_patch_phase_lock_db <= null_rep.pre_patch_phase_lock_db,
+        "Role-B gauge auto-patch must not degrade PhaseLock_dB: pre={} post={}",
+        null_rep.pre_patch_phase_lock_db,
+        null_rep.post_patch_phase_lock_db
     );
 
     // Noisy (-45 dBFS) black-box audio-only pole-angle phase watermark identification

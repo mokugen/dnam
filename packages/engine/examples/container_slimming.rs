@@ -8,7 +8,7 @@
 //!    [`extract_dnam_bin`] extraction at every stripped tier (`REQ-5.6`).
 //! 2. Editing mutable `presets` and `user_metadata` in place within the `DMU1` mutable suffix
 //!    trailer via [`update_header_in_place`].
-//! 3. Round-tripping the `v3.0` `DMU1` mutable suffix trailer (`build_dmu1_mutable_frame` /
+//! 3. Round-tripping the `v4.0` `DMU1` mutable suffix trailer (`build_dmu1_mutable_frame` /
 //!    `parse_and_validate_dmu1_frame`, `ref[container.dnam.mutable-frame]`).
 //!
 //! Run with:

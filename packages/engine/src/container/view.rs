@@ -1,4 +1,4 @@
-//! Zero-copy canonical `v3.0` (`"sona"`) container view (`DnamContainerView`).
+//! Zero-copy canonical `v4.0` (`"sona"`) container view (`DnamContainerView`).
 
 pub mod auth;
 mod dbin;
@@ -79,7 +79,7 @@ pub fn decode_shared_controls_extent(
     Ok((clamp_descriptors, cp1_contributors))
 }
 
-/// Zero-copy or decrypted view over a validated canonical `v3.0` (`"sona"`) `.dnam` or
+/// Zero-copy or decrypted view over a validated canonical `v4.0` (`"sona"`) `.dnam` or
 /// `.dnam-seal` (`b"DNSL"`) container.
 #[derive(Debug)]
 pub struct DnamContainerView<'a> {

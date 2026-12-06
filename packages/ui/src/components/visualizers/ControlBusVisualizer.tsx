@@ -14,7 +14,7 @@ export function ControlBusVisualizer({ nodes = 4, onNodesChange }: ControlBusVis
     <Card data-testid="visualizer-control-bus">
       <CardHeader className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <CardTitle>Control Bus: Lobatto HDMR-FM & 3 kHz Order-Statistic LFO</CardTitle>
+          <CardTitle>SONA Control Bus: Lobatto HDMR-FM &amp; 3 kHz Order-Statistic LFO</CardTitle>
           <CardDescription>
             Cardinality-Bounded Newton/Lobatto Basis K_p = min(U_p - 1, 3) & Rank-4 FM
           </CardDescription>

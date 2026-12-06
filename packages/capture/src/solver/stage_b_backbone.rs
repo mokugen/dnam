@@ -23,8 +23,8 @@ use dnam_train::{
 use dnam_vm::Tier;
 use dnam_vm::bin::{ARENA_TIER_BYTES, DNBN_FLAG_STEREO_OUT, DnamBinView};
 use eval_cert::{
-    eval_all_four_tier_esr_db, eval_all_four_tier_fast_cert, pass3_varpro_options_from_profiles,
-    patch_readout_options_from_profiles,
+    eval_all_four_tier_fast_cert, eval_all_four_tier_phase_lock_db,
+    pass3_varpro_options_from_profiles, patch_readout_options_from_profiles,
 };
 use zerocopy::IntoBytes;
 use zerocopy::byteorder::little_endian::F64;
@@ -40,7 +40,7 @@ use crate::solver::progress::{
     TrainerProgressHandle, TrainerProgressSnapshot, TrainingPhase, TrainingStatus,
 };
 use crate::solver::stage_a_probe::{encode_with_preserved_controls, has_populated_v3_backbone};
-use crate::solver::{ComputeBackendPreference, SolverQualityMode, canonical_besr_warmup};
+use crate::solver::{ComputeBackendPreference, SolverQualityMode, canonical_eval_warmup};
 
 /// Borrowed stereo stem reference and regression weight for fast weighted readout patching.
 #[derive(Debug, Clone, Copy)]
@@ -67,8 +67,8 @@ pub struct StageBOutputs {
     pub packed_gram_256: Vec<f64>,
     /// `256 × 2` stereo `StarCenter` feature-target cross-correlations.
     pub cross_256: [[f64; 2]; 256],
-    /// Post-warmup `[Lite, Full, Pro, Ultra]` `StarCenter` ESR in dB.
-    pub prefix_esr_db: [f32; 4],
+    /// Post-warmup `[Lite, Full, Pro, Ultra]` `StarCenter` `PhaseLock_dB` in dB.
+    pub prefix_phase_lock_db: [f32; 4],
 }
 
 /// Configuration for [`solve_stage_b_backbone_with_progress`].
@@ -193,7 +193,7 @@ pub fn compute_v3_stat_chunk_bytes(
 ) -> Result<Vec<u8>, DnamError> {
     validate_ultra_dnam_bin(dnam_bin)?;
     let n = active_samples.min(dry_lr.len()).min(wet_lr.len());
-    let warmup = canonical_besr_warmup(n).min(n.saturating_sub(1));
+    let warmup = canonical_eval_warmup(n).min(n.saturating_sub(1));
     let (packed_gram_256, cross_256) = if n > warmup + 1 {
         let model = decode_dnam_bin_to_model(dnam_bin).map_err(map_stage_err)?;
         let (in_l, in_r, tgt_l, tgt_r) = build_stereo_buffers(dry_lr, wet_lr, mono_out, true, n);
@@ -280,7 +280,7 @@ fn emit_stage_b_milestone(
                 tier: Tier::Ultra,
                 best_loss: f32::NAN,
                 dyn_env_db: f32::NAN,
-                tier_besr_db: [f32::NAN; 4],
+                tier_phase_lock_db: [f32::NAN; 4],
                 tier_ltas_db: [f32::NAN; 4],
             },
         );
@@ -401,10 +401,10 @@ pub fn solve_stage_b_backbone_with_pass1(
     } else {
         active_samples
     };
-    let warmup = canonical_besr_warmup(fit_samples).min(fit_samples.saturating_sub(1));
+    let warmup = canonical_eval_warmup(fit_samples).min(fit_samples.saturating_sub(1));
 
-    let eval_warmup = canonical_besr_warmup(eval_len).min(eval_len.saturating_sub(1));
-    let mut pass5_esr_opt: Option<[f32; 4]> = None;
+    let eval_warmup = canonical_eval_warmup(eval_len).min(eval_len.saturating_sub(1));
+    let mut pass5_phase_lock_opt: Option<[f32; 4]> = None;
     if fit_samples > warmup + 1 {
         let (in_l, in_r, tgt_l, tgt_r) =
             build_stereo_buffers(dry_lr, wet_lr, mono_out, dual_in, fit_samples);
@@ -571,7 +571,7 @@ pub fn solve_stage_b_backbone_with_pass1(
             .map_err(map_stage_err)?;
             *dnam_bin = p5_res.dnam_bin;
             verify_dnam_bin_zero_dc(dnam_bin)?;
-            let mono_esr_opt = if mono_out && !dual_in {
+            let mono_phase_lock_opt = if mono_out && !dual_in {
                 let updated = mono_symmetry::enforce_mono_symmetry_and_lufs_parity(
                     dnam_bin,
                     &eval_in_l,
@@ -586,16 +586,16 @@ pub fn solve_stage_b_backbone_with_pass1(
             } else {
                 None
             };
-            pass5_esr_opt = Some(mono_esr_opt.unwrap_or_else(|| {
-                core::array::from_fn(|t| p5_res.tier_reports[t].besr_db as f32)
+            pass5_phase_lock_opt = Some(mono_phase_lock_opt.unwrap_or_else(|| {
+                core::array::from_fn(|t| p5_res.tier_reports[t].phase_lock_db as f32)
             }));
         }
     }
 
-    let prefix_esr_db = if let Some(esr) = pass5_esr_opt {
-        esr
+    let prefix_phase_lock_db = if let Some(pl) = pass5_phase_lock_opt {
+        pl
     } else {
-        eval_all_four_tier_esr_db(
+        eval_all_four_tier_phase_lock_db(
             dnam_bin,
             mono_out,
             dual_in,
@@ -609,7 +609,7 @@ pub fn solve_stage_b_backbone_with_pass1(
             phase: TrainingPhase::StageBBackbone,
             active_tier: Some(Tier::Ultra),
             progress_permille: 1_000,
-            tier_besr_db: prefix_esr_db,
+            tier_phase_lock_db: prefix_phase_lock_db,
             ..Default::default()
         });
     }
@@ -642,7 +642,7 @@ pub fn solve_stage_b_backbone_with_pass1(
         stat_bytes,
         packed_gram_256,
         cross_256,
-        prefix_esr_db,
+        prefix_phase_lock_db,
     })
 }
 
@@ -701,7 +701,11 @@ mod tests {
         .expect("stage b fresh solve should succeed");
         assert_eq!(out.stat_bytes.len(), PROJ_STAT_BYTES_ULTRA);
         assert_eq!(verify_proj_stat_uplo_u(&out.stat_bytes).unwrap(), 256);
-        assert!(out.prefix_esr_db[3] < -12.0, "got {:?}", out.prefix_esr_db);
+        assert!(
+            out.prefix_phase_lock_db[3] < -12.0,
+            "got {:?}",
+            out.prefix_phase_lock_db
+        );
 
         // White-box preservation path: zeroed readouts recovered while preserving nonlinear quads.
         let mut preserved = decode_dnam_bin_to_model(&dnam_bin).expect("decode");
@@ -720,9 +724,9 @@ mod tests {
         let after = decode_dnam_bin_to_model(&dnam_bin).expect("decode after");
         assert!((after.core_quads[0].adaa_drive[0] - saved_q0.adaa_drive[0]).abs() < 0.05);
         assert!(
-            out_pres.prefix_esr_db[3] < -12.0,
+            out_pres.prefix_phase_lock_db[3] < -12.0,
             "got {:?}",
-            out_pres.prefix_esr_db
+            out_pres.prefix_phase_lock_db
         );
     }
 
@@ -735,17 +739,18 @@ mod tests {
 
         let dnam_bin = initialize_backbone_dnam_bin_if_needed(None).expect("neutral dnam-bin");
         assert_eq!(
-            eval_cert::eval_tier_esr_db(&dnam_bin, Tier::Lite, true, false, &[], &[]).unwrap(),
+            eval_cert::eval_tier_phase_lock_db(&dnam_bin, Tier::Lite, true, false, &[], &[])
+                .unwrap(),
             0.0
         );
         let z = [[0.0_f32; 2]; 128];
         let nz = [[0.25_f32; 2]; 2_048];
         assert_eq!(
-            eval_cert::eval_tier_esr_db(&dnam_bin, Tier::Lite, true, false, &z, &z).unwrap(),
+            eval_cert::eval_tier_phase_lock_db(&dnam_bin, Tier::Lite, true, false, &z, &z).unwrap(),
             -120.0
         );
         assert_eq!(
-            eval_cert::eval_tier_esr_db(&dnam_bin, Tier::Lite, false, true, &z, &nz[..128])
+            eval_cert::eval_tier_phase_lock_db(&dnam_bin, Tier::Lite, false, true, &z, &nz[..128])
                 .unwrap(),
             0.0
         );

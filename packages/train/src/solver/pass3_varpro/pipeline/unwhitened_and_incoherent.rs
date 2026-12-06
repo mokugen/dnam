@@ -1,5 +1,5 @@
 //! Pass-3 coherence-gating preservation (`gamma_phase^2 <= 0.15`), `STAT uplo='U'` digest
-//! helper, CPU fallback Ozaki normal-equation assembly, and `2× -> 1×` upper-tier fallback.
+//! helper, CPU fallback Ozaki normal-equation assembly, and unwhitened narrowband fallback.
 
 use crate::error::TrainError;
 use crate::linalg::varpro::assemble_ozaki_normal_equations;
@@ -15,18 +15,18 @@ use super::super::super::pass2_opt::varpro_sync::materialize_tier_view;
 pub(super) use super::super::features::StereoFeatureSet;
 use super::super::features::build_pass3_feature_sets;
 use super::super::{Pass3VarProOptions, Pass3VarProReport};
-use super::{Pass3InnerOutcome, eval_hp_post_for_ro, run_pass3_varpro_readout_inner};
+use super::{Pass3InnerOutcome, eval_hp_post_for_ro};
 
 const UNWHITENED_FALLBACK_MSE_RATIO: f64 = 0.35;
-const UNWHITENED_MIN_WORST_BESR_GAIN_DB: f64 = 1.0;
-const UNWHITENED_ULTRA_BESR_REGRESS_TOL_DB: f64 = 0.1;
+const UNWHITENED_MIN_WORST_PHASE_LOCK_GAIN_DB: f64 = 1.0;
+const UNWHITENED_ULTRA_PHASE_LOCK_REGRESS_TOL_DB: f64 = 0.1;
 const UNWHITENED_UATT_GUARD_SLACK_DB: f64 = 0.5;
 
 const _: () = assert!(
     UNWHITENED_FALLBACK_MSE_RATIO > 0.0
         && UNWHITENED_FALLBACK_MSE_RATIO < 1.0
-        && UNWHITENED_MIN_WORST_BESR_GAIN_DB > 0.0
-        && UNWHITENED_ULTRA_BESR_REGRESS_TOL_DB >= 0.0
+        && UNWHITENED_MIN_WORST_PHASE_LOCK_GAIN_DB > 0.0
+        && UNWHITENED_ULTRA_PHASE_LOCK_REGRESS_TOL_DB >= 0.0
         && UNWHITENED_UATT_GUARD_SLACK_DB > 0.0
 );
 
@@ -78,7 +78,7 @@ pub(super) fn reset_fset_ro_hp_cols(fset: &mut StereoFeatureSet, m: usize) {
 }
 
 /// Returns `true` when an unwhitened `Pass 3` solve recovers catastrophic `G_ERB` passband error
-/// (`worst_besr` drops by `>= 1.0 dB` without hurting `Ultra` or coherent UATT metrics).
+/// (`worst_phase_lock` drops by `>= 1.0 dB` without hurting `Ultra` or coherent UATT metrics).
 pub(super) fn should_prefer_unwhitened_pass3(
     erb_mse: [f64; 4],
     erb_uatt: &[Option<UattFastCertMetrics>; 4],
@@ -102,8 +102,8 @@ pub(super) fn should_prefer_unwhitened_pass3(
     let raw_db = raw_mse.map(to_db);
     let erb_worst = erb_db.into_iter().fold(f64::NEG_INFINITY, f64::max);
     let raw_worst = raw_db.into_iter().fold(f64::NEG_INFINITY, f64::max);
-    if !(raw_worst < erb_worst - UNWHITENED_MIN_WORST_BESR_GAIN_DB
-        && raw_db[3] <= erb_db[3] + UNWHITENED_ULTRA_BESR_REGRESS_TOL_DB)
+    if !(raw_worst < erb_worst - UNWHITENED_MIN_WORST_PHASE_LOCK_GAIN_DB
+        && raw_db[3] <= erb_db[3] + UNWHITENED_ULTRA_PHASE_LOCK_REGRESS_TOL_DB)
     {
         return false;
     }
@@ -248,16 +248,6 @@ pub(super) fn run_incoherent_preserve_pass2(
         },
         Pass3InnerOutcome { tier_uatt },
     ))
-}
-
-pub(in crate::solver::pass3_varpro) fn run_pass3_varpro_readout_with_os2x_fallback(
-    runner: &TrainRunner,
-    model: &mut SonaModelF64,
-    pairs: &StereoTrainingPairs<'_>,
-    w: usize,
-    options: Pass3VarProOptions,
-) -> Result<(Pass3VarProReport, Pass3InnerOutcome), TrainError> {
-    run_pass3_varpro_readout_inner(runner, model, pairs, w, options)
 }
 
 #[cfg(test)]

@@ -12,7 +12,7 @@ tags:
 
 project:
   name: "dnam-train"
-  description: "SONA v3.0 f64 SIMD, Wide192Accum, and CPU/wgpu compute training runners"
+  description: "SONA v4.0 f64 SIMD, Wide192Accum, and CPU/wgpu compute training runners"
 
 dependsOn:
   - "kernels"

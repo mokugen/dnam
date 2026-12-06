@@ -19,7 +19,7 @@ export function ZohRescalerVisualizer({
     <Card data-testid="visualizer-zoh-rescaler">
       <CardHeader className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <CardTitle>Container: Continuous-Time ZOH Sample-Rate Rescaler</CardTitle>
+          <CardTitle>SONA Container: Continuous-Time ZOH Sample-Rate Rescaler</CardTitle>
           <CardDescription>
             Exact Pole/Delay Rescaling Across 44.1 / 48 / 88.2 / 96 kHz Host Rates
           </CardDescription>

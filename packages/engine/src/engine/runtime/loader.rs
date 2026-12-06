@@ -258,7 +258,7 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
         Ok(())
     }
 
-    /// Hot-swaps a new canonical `v3.0` `"sona"` `.dnam` model in-place with zero heap allocations
+    /// Hot-swaps a new canonical `v4.0` `"sona"` `.dnam` model in-place with zero heap allocations
     /// or deallocations (`0` `DnamError` / `DnamJsonHeader` drop glue on real-time paths).
     ///
     /// Calibrated host control roles (`StereoWidth`, `StereoMode`, `Mix`), clamps, and binary

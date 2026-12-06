@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
-//! Non-Destructive `.dnam-proj` (`DNPJ`, `v3.0`) Capture Vault Editing (`proj::vault`):
+//! Non-Destructive `.dnam-proj` (`DNPJ`, `v4.0`) Capture Vault Editing (`proj::vault`):
 //! `add_capture`, `remove_capture`, `replace_capture`, `set_capture_enabled`,
 //! `solve_captures_batch_into_proj`, and Two-Path (`Path 1` `0-ULP` Incremental vs. `Path 2`
-//! Deterministic Full Re-Pool) `SONA v3.0` Solve.
+//! Deterministic Full Re-Pool) `SONA v4.0` Solve.
 //!
 //! Canonical References:
 //! - `docs/specs/containers/project_container_format.md` (`ref[container.proj.lifecycle-states]`)
@@ -122,7 +122,7 @@ impl VaultCaptureSpec {
     }
 }
 
-/// Initializes a canonical 4-tier `SONA v3.0` `.dnam-bin` (`Ultra = 30,720 B` arena) from
+/// Initializes a canonical 4-tier `SONA v4.0` `.dnam-bin` (`Ultra = 30,720 B` arena) from
 /// `existing_dbin` or resting neutral identity.
 pub(crate) fn initialize_backbone_dnam_bin_if_needed(
     existing_dbin: Option<&[u8]>,
@@ -205,7 +205,7 @@ fn emit_vault_phase(
     phase: TrainingPhase,
     permille: u16,
     clamped_controls: u16,
-    tier_besr_db: [f32; 4],
+    tier_phase_lock_db: [f32; 4],
 ) {
     if !progress.is_active() {
         return;
@@ -219,7 +219,7 @@ fn emit_vault_phase(
         phase,
         clamped_controls,
         progress_permille: permille,
-        tier_besr_db,
+        tier_phase_lock_db,
         ..Default::default()
     });
 }
@@ -319,11 +319,11 @@ pub(super) fn rebuild_vault_container_with_progress(
 
     let mut stat_out = state.stat;
     let mut star_wet_opt: Option<Vec<[f32; 2]>> = None;
-    let mut fallback_esr: Option<[f32; 4]> = state
+    let mut fallback_phase_lock: Option<[f32; 4]> = state
         .manifest
         .solver_telemetry
         .as_ref()
-        .map(|s| s.tier_esr_db);
+        .map(|s| s.tier_phase_lock_db);
     let mut accum_solve_ms = 0.0_f32;
     let _ = touched_controls;
 
@@ -427,7 +427,7 @@ pub(super) fn rebuild_vault_container_with_progress(
             stage_b_certified_pass5 = true;
             accum_solve_ms += stage_b.elapsed_ms;
             stat_out = Some((stage_b.stat_bytes, None));
-            fallback_esr = Some(stage_b.prefix_esr_db);
+            fallback_phase_lock = Some(stage_b.prefix_phase_lock_db);
             star_wet_opt = Some(wet_lr);
         } else {
             stat_out = None;
@@ -443,7 +443,7 @@ pub(super) fn rebuild_vault_container_with_progress(
         TrainingPhase::StageCKnobs,
         if need_path2 { 780 } else { 250 },
         audit_clamp_count(&state.manifest),
-        fallback_esr.unwrap_or([f32::NAN; 4]),
+        fallback_phase_lock.unwrap_or([f32::NAN; 4]),
     );
     let fast_stage_c = matches!(
         options.quality_mode,
@@ -471,7 +471,7 @@ pub(super) fn rebuild_vault_container_with_progress(
         TrainingPhase::StageDAudit,
         if need_path2 { 900 } else { 750 },
         audit_clamp_count(&state.manifest),
-        fallback_esr.unwrap_or([f32::NAN; 4]),
+        fallback_phase_lock.unwrap_or([f32::NAN; 4]),
     );
     let fast_threshold_stop = matches!(
         options.quality_mode,
@@ -500,7 +500,7 @@ pub(super) fn rebuild_vault_container_with_progress(
         StageDFinalizeInputs {
             dry_lr: &dry_lr[..eval_end],
             star_wet_lr: star_wet_opt.as_deref().map(|w| &w[..eval_end]),
-            fallback_esr,
+            fallback_phase_lock,
             prior_solve_ms: accum_solve_ms,
             audit_opts,
             panama_sample_rows: &stage_c.panama_sample_rows,
@@ -559,17 +559,19 @@ pub(super) fn rebuild_vault_container_with_progress(
         &dnam_bin,
         keep_compacted,
     )?;
-    let final_esr = state
+    let final_phase_lock = state
         .manifest
         .solver_telemetry
         .as_ref()
-        .map_or(fallback_esr.unwrap_or([f32::NAN; 4]), |s| s.tier_esr_db);
+        .map_or(fallback_phase_lock.unwrap_or([f32::NAN; 4]), |s| {
+            s.tier_phase_lock_db
+        });
     emit_vault_phase(
         progress,
         TrainingPhase::Completed,
         1_000,
         audit_clamp_count(&state.manifest),
-        final_esr,
+        final_phase_lock,
     );
     Ok(built)
 }

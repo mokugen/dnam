@@ -20,7 +20,7 @@ pub(super) struct QatPolishOutcome {
     pub steps_run: usize,
     pub baseline_loss: f64,
     pub best_loss: f64,
-    pub best_besr_db: f64,
+    pub best_phase_lock_db: f64,
 }
 
 /// Refines `model` from the Pass-2 continuous optimum using `config.qat_polish_steps`
@@ -61,14 +61,14 @@ pub(super) fn run_pass2_ste_qat_polish(
     };
     let baseline_loss = base_bd.total;
     let mut best_loss = baseline_loss;
-    let mut best_besr_db = 10.0 * base_bd.phase_lock.max(1.0e-12).log10();
+    let mut best_phase_lock_db = 10.0 * base_bd.phase_lock.max(1.0e-12).log10();
 
     if steps == 0 || !layout.is_fp16_wire.iter().any(|&is_fp16| is_fp16) || layout.dim() == 0 {
         return Ok(QatPolishOutcome {
             steps_run: 0,
             baseline_loss,
             best_loss,
-            best_besr_db,
+            best_phase_lock_db,
         });
     }
 
@@ -146,7 +146,7 @@ pub(super) fn run_pass2_ste_qat_polish(
         };
         if bd.total.is_finite() && bd.total < best_loss {
             best_loss = bd.total;
-            best_besr_db = 10.0 * bd.phase_lock.max(1.0e-12).log10();
+            best_phase_lock_db = 10.0 * bd.phase_lock.max(1.0e-12).log10();
             best_model = work_model.clone();
         }
         current_buf = next_buf;
@@ -160,7 +160,7 @@ pub(super) fn run_pass2_ste_qat_polish(
         steps_run: steps,
         baseline_loss,
         best_loss,
-        best_besr_db,
+        best_phase_lock_db,
     })
 }
 

@@ -292,7 +292,6 @@ mod tests {
     #[test]
     fn test_solve_point_cp1_sample_recovers_extended_gra_slot_with_persistent_vm() {
         let mut model = SonaModelF64::new(48_000.0);
-        model.oversample_upper_tiers_2x = false;
         model.active_fir_taps = 4;
         model.fir_l[0] = 0.5;
         model.fir_r[0] = 0.5;

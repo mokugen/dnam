@@ -1,4 +1,4 @@
-//! End-to-End `SONA` (`v3.0`) Tier Equivalence, Multiport Patchbay (`4CM`/`WDW`/`Align`),
+//! End-to-End `SONA` (`v4.0`) Tier Equivalence, Multiport Patchbay (`4CM`/`WDW`/`Align`),
 //! Calibration Roles, ZOH Multi-Rate, `4x` Bounce, Container Framing, and Architecture Spec
 //! Verification Suite (`tests/sona_tier_and_multiport_lifecycle.rs`).
 

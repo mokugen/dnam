@@ -1,14 +1,14 @@
 # `dnam-capture` — Pure-IO Capture, `.dnam-proj` (`DNPJ`) Container & `VarPro` Engine
 
-**`dnam-capture`** (`packages/capture/`) is the 100% safe-Rust (`#![forbid(unsafe_code)]`, `wasm32`-safe) pure IO-buffer capture, single-file `.dnam-proj` (`DNPJ`, `v3.0` `"sona"` `zerocopy`) project container, and `SONA v3.0` orchestration crate for **Dynamic Neural Audio Modeler (DNAM)**.
+**`dnam-capture`** (`packages/capture/`) is the 100% safe-Rust (`#![forbid(unsafe_code)]`, `wasm32`-safe) pure IO-buffer capture, single-file `.dnam-proj` (`DNPJ`, `v4.0` `"sona"` `zerocopy`) project container, and `SONA v4.0` orchestration crate for **Dynamic Neural Audio Modeler (DNAM)**.
 
-By linking [`dnam-engine`](../engine/README.md), [`dnam-train`](../train/README.md), `dnam-vm`, and `dnam-kernels` directly, `dnam-capture` executes the exact `#![no_std]` + `alloc` DSP operators (`Op-T`, `Op-M`, `Op-N`), `SONA v3.0` (`TPT-SVF` + `1D ParaLRU` + `PolyADAA1` + `ModalConvolver` + `Op-T`), `32-bit WebGPU`/CPU adjoint + `VarPro` training kernels, `3 kHz` Parametric Control Bus, and `.dnam` / `.dnam-bin` framing across native hosts (`wgpu` / CPU SIMD), Node.js `N-API`, Browser `WebWorker`s, and Cloudflare Workers (`ref[arch.isomorphism.two-sweep]`, [`sona_architecture.md`](../../docs/specs/architecture/sona_architecture.md), [`ADR-0020`](../../docs/adr/0020-modular-monorepo-and-dnam-proj-container.md), [`ADR-0022`](../../docs/adr/0022-sona-state-space-operator-and-webgpu-architecture.md)).
+By linking [`dnam-engine`](../engine/README.md), [`dnam-train`](../train/README.md), `dnam-vm`, and `dnam-kernels` directly, `dnam-capture` executes the exact `#![no_std]` + `alloc` DSP operators (`Op-T`, `Op-M`, `Op-N`), `SONA v4.0` (`TPT-SVF` + `1D ParaLRU` + `AlgADAA1` + `ModalConvolver` + `Op-T`), `32-bit WebGPU`/CPU adjoint + `VarPro` training kernels, `3 kHz` Parametric Control Bus, and `.dnam` / `.dnam-bin` framing across native hosts (`wgpu` / CPU SIMD), Node.js `N-API`, Browser `WebWorker`s, and Cloudflare Workers (`ref[arch.isomorphism.two-sweep]`, [`sona_architecture.md`](../../docs/specs/architecture/sona_architecture.md), [`ADR-0020`](../../docs/adr/0020-modular-monorepo-and-dnam-proj-container.md), [`ADR-0022`](../../docs/adr/0022-sona-state-space-operator-and-webgpu-architecture.md)).
 
 ---
 
 ## Key Capabilities
 
-- **Single-File Cloud-Ready `.dnam-proj` (`DNPJ`, `v3.0` `zerocopy` Target) Container & Two-Path Capture Vault ([`src/proj.rs`](src/proj.rs)):**
+- **Single-File Cloud-Ready `.dnam-proj` (`DNPJ`, `v4.0` `zerocopy` Target) Container & Two-Path Capture Vault ([`src/proj.rs`](src/proj.rs)):**
   - Front-loaded `64 B` Preamble + `64 B` Chunk Directory (`CALB`, `SPCM`, `INPC`, `STMC`, `STAT`, `WGHT`, `AUTH` with `crc32c` + `sha256`) + `64 B`-aligned RFC 8785 JCS `DnamProjManifest` inspectable via a single `HTTP Range: bytes=0-65535` read (`parse_proj_manifest_range`, [`project_container_format.md`](../../docs/specs/containers/project_container_format.md)).
   - Compositional Capture Vault (`add_capture`, `remove_capture`, `replace_capture`, `set_capture_enabled`), `< 1 ms` raw `SPCM` stripping (`compact_to_capsules`), and `< 0.2 ms` runtime `.dnam` emission (`export_runtime_dnam`).
 - **Closed-Loop `AdaptiveStimulusController` & Unified Dual-Mode API ([`src/stimulus.rs`](src/stimulus.rs)):**
@@ -44,7 +44,7 @@ packages/capture/
 │   ├── targets.rs              # DistillationTarget, CaptureBitDepth & stem batch types
 │   ├── resampler.rs            # Zero-phase Kaiser-sinc 8..192 kHz <-> 48 kHz resampler
 │   ├── audit.rs                # 3-Phase Control-Space Audit range/switch/corner/stability clamps
-│   ├── proj.rs                 # .dnam-proj (DNPJ) constants, uplo='U' & fp16 helpers (v3.0 in Phase 5)
+│   ├── proj.rs                 # .dnam-proj (DNPJ) constants, uplo='U' & fp16 helpers (v4.0)
 │   ├── proj/
 │   │   ├── schema.rs           # DnamProjManifest, StemRegistryEntry (enabled) & JCS digest
 │   │   ├── directory.rs        # 64B Preamble, 64B Chunk Directory, Range parser & AUTH
@@ -62,7 +62,7 @@ packages/capture/
 │   │   ├── faust.rs            # FaustRunner recursive faust -json UI parser & DSP runner
 │   │   ├── ipc.rs              # Concurrent non-deadlocking DNWB stdin/stdout subprocess transport
 │   │   └── session.rs          # Persistent stateful DnwbWorkerSession & stream server
-│   ├── solver.rs               # uplo='U' Gram accumulation, Cholesky solver & bESR helpers
+│   ├── solver.rs               # uplo='U' Gram accumulation, Cholesky solver & UATT PhaseLock_dB helpers
 │   └── solver/
 │       └── stages.rs           # AuditBounds, Step-0 variance gating & Family-5 surrogate
 ├── tests/

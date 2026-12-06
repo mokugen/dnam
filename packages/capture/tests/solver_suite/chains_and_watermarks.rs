@@ -19,7 +19,7 @@ use dnam_capture::proj::{
     verify_wght_zero_dc,
 };
 use dnam_capture::solver::{
-    canonical_besr_warmup, compute_integrated_lufs, star_center_control_values,
+    canonical_eval_warmup, compute_integrated_lufs, star_center_control_values,
 };
 use dnam_capture::stimulus::{AdaptiveTrainingOptions, TopologyProbeMode, train_adaptive_target};
 use dnam_capture::{
@@ -350,16 +350,16 @@ pub(super) fn verify_chain_distillation<M: BlackBoxModel>(
         .as_ref()
         .expect("solver_telemetry must be populated");
     assert!(
-        telem.tier_esr_db[3] <= telem.tier_esr_db[2] + 1.0e-3
-            && telem.tier_esr_db[2] <= telem.tier_esr_db[1] + 1.0e-3
-            && telem.tier_esr_db[1] <= telem.tier_esr_db[0] + 1.0e-3,
-        "{chain_id} tier_esr_db must be monotone: {:?}",
-        telem.tier_esr_db
+        telem.tier_phase_lock_db[3] <= telem.tier_phase_lock_db[2] + 1.0e-3
+            && telem.tier_phase_lock_db[2] <= telem.tier_phase_lock_db[1] + 1.0e-3
+            && telem.tier_phase_lock_db[1] <= telem.tier_phase_lock_db[0] + 1.0e-3,
+        "{chain_id} tier_phase_lock_db must be monotone: {:?}",
+        telem.tier_phase_lock_db
     );
     assert!(
-        telem.tier_esr_db[3] < -0.5,
-        "{chain_id} Ultra tier_esr_db must beat -0.5 dB across all chains, got {:?}",
-        telem.tier_esr_db
+        telem.tier_phase_lock_db[3] < -0.5,
+        "{chain_id} Ultra tier_phase_lock_db must beat -0.5 dB across all chains, got {:?}",
+        telem.tier_phase_lock_db
     );
     if matches!(
         chain_id,
@@ -368,9 +368,9 @@ pub(super) fn verify_chain_distillation<M: BlackBoxModel>(
             | "Chain-05-Pure-LTI-Cab-And-Room"
     ) {
         assert!(
-            telem.tier_esr_db[3] < -10.0,
-            "{chain_id} stationary LTI/drive Ultra tier_esr_db must be < -10.0 dB, got {:?}",
-            telem.tier_esr_db
+            telem.tier_phase_lock_db[3] < -10.0,
+            "{chain_id} stationary LTI/drive Ultra tier_phase_lock_db must be < -10.0 dB, got {:?}",
+            telem.tier_phase_lock_db
         );
     }
     let audit = proj_view
@@ -444,7 +444,7 @@ pub(super) fn verify_chain_distillation<M: BlackBoxModel>(
         .map(|i| [stmc_l[i], stmc_r.as_ref().map_or(stmc_l[i], |r| r[i])])
         .collect();
     let n_common = dry_coreset_lr.len().min(wet_coreset_lr.len());
-    let warmup = canonical_besr_warmup(n_common);
+    let warmup = canonical_eval_warmup(n_common);
     let star_ctrls = star_center_control_values(&proj_view.manifest);
     let mono_only = proj_view.manifest.base.io_config.output_mode == "mono";
     let tgt_l_f64: Vec<f64> = wet_coreset_lr[..n_common]
@@ -479,7 +479,7 @@ pub(super) fn verify_chain_distillation<M: BlackBoxModel>(
     )
     .expect("uatt evaluator for live coreset");
     let mut live_coreset_lufs = [0.0_f32; 4];
-    let mut live_tier_besr_db = [0.0_f64; 4];
+    let mut live_tier_phase_lock_db = [0.0_f64; 4];
     let mut live_tier_bands_db = [[0.0_f64; 3]; 4];
     for (t_idx, tier) in [Tier::Lite, Tier::Full, Tier::Pro, Tier::Ultra]
         .into_iter()
@@ -514,31 +514,32 @@ pub(super) fn verify_chain_distillation<M: BlackBoxModel>(
         let summary = uatt_eval
             .evaluate(tier, &mdl_l, &mdl_r, false)
             .unwrap_or_else(|e| panic!("{chain_id} {tier:?} UATT failed: {e:?}"));
-        live_tier_besr_db[t_idx] = summary.domains.phase_lock_db;
+        live_tier_phase_lock_db[t_idx] = summary.domains.phase_lock_db;
         live_tier_bands_db[t_idx] = summary.domains.macro_phase_lock_db;
     }
     for t_idx in 0..4 {
         assert!(
-            live_tier_besr_db[t_idx] < 0.0 && telem.tier_esr_db[t_idx] < 0.0,
-            "{chain_id} tier {t_idx} 3-band bESR must be strictly negative: live={live_tier_besr_db:?}, telem={:?}",
-            telem.tier_esr_db
+            live_tier_phase_lock_db[t_idx] < 0.0 && telem.tier_phase_lock_db[t_idx] < 0.0,
+            "{chain_id} tier {t_idx} PhaseLock_dB must be strictly negative: live={live_tier_phase_lock_db:?}, telem={:?}",
+            telem.tier_phase_lock_db
         );
         assert!(
-            (f64::from(telem.tier_esr_db[t_idx]) - live_tier_besr_db[t_idx]).abs() <= 0.05,
-            "{chain_id} tier {t_idx} telemetry ({}) drifted from live 12k-coreset 3-band bESR ({})",
-            telem.tier_esr_db[t_idx],
-            live_tier_besr_db[t_idx]
+            (f64::from(telem.tier_phase_lock_db[t_idx]) - live_tier_phase_lock_db[t_idx]).abs()
+                <= 0.05,
+            "{chain_id} tier {t_idx} telemetry ({}) drifted from live 12k-coreset PhaseLock_dB ({})",
+            telem.tier_phase_lock_db[t_idx],
+            live_tier_phase_lock_db[t_idx]
         );
     }
     assert!(
-        live_tier_besr_db[3] <= live_tier_besr_db[2] + 1.0e-3
-            && live_tier_besr_db[2] <= live_tier_besr_db[1] + 1.0e-3
-            && live_tier_besr_db[1] <= live_tier_besr_db[0] + 1.0e-3,
-        "{chain_id} live 12k-coreset 3-band bESR must be monotone across [Lite, Full, Pro, Ultra]: {live_tier_besr_db:?} (bands={live_tier_bands_db:?})"
+        live_tier_phase_lock_db[3] <= live_tier_phase_lock_db[2] + 1.0e-3
+            && live_tier_phase_lock_db[2] <= live_tier_phase_lock_db[1] + 1.0e-3
+            && live_tier_phase_lock_db[1] <= live_tier_phase_lock_db[0] + 1.0e-3,
+        "{chain_id} live 12k-coreset PhaseLock_dB must be monotone across [Lite, Full, Pro, Ultra]: {live_tier_phase_lock_db:?} (bands={live_tier_bands_db:?})"
     );
     assert!(
-        live_tier_besr_db[3] < -0.5,
-        "{chain_id} live Ultra 3-band bESR must be negative (< -0.5 dB), got {live_tier_besr_db:?}"
+        live_tier_phase_lock_db[3] < -0.5,
+        "{chain_id} live Ultra PhaseLock_dB must be negative (< -0.5 dB), got {live_tier_phase_lock_db:?}"
     );
     for (b_idx, &band_db) in live_tier_bands_db[3].iter().enumerate() {
         assert!(
@@ -582,7 +583,7 @@ pub(super) fn verify_chain_distillation<M: BlackBoxModel>(
         );
     }
     println!(
-        "[CERT-12K] {chain_id}: besr={live_tier_besr_db:.3?} ultra_bands={:.3?} lufs={live_coreset_lufs:.3?}",
+        "[CERT-12K] {chain_id}: phase_lock={live_tier_phase_lock_db:.3?} ultra_bands={:.3?} lufs={live_coreset_lufs:.3?}",
         live_tier_bands_db[3]
     );
 

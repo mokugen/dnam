@@ -145,7 +145,7 @@ pub(super) fn symmetrize_mono_model_readouts(model: &mut SonaModelF64) {
     }
 }
 
-fn eval_mono_tier_lufs_and_besr(
+fn eval_mono_tier_lufs_and_phase_lock(
     dnam_bin: &[u8],
     tier: Tier,
     in_mono: &[f64],
@@ -169,7 +169,7 @@ fn eval_mono_tier_lufs_and_besr(
         .collect();
     let lufs = compute_itu_bs1770_lufs(&mono_out, &mono_out, 48_000.0, warmup);
 
-    let esr_db = if n > warmup + 8 {
+    let phase_lock_db = if n > warmup + 8 {
         if let Some(cache) = uatt_cache {
             cache
                 .eval_fast_cert_cached(&mono_out[warmup..n], &mono_out[warmup..n])
@@ -190,7 +190,7 @@ fn eval_mono_tier_lufs_and_besr(
     } else {
         0.0
     };
-    Ok((lufs, esr_db))
+    Ok((lufs, phase_lock_db))
 }
 
 /// Ensures single-input mono-output `.dnam-bin` models maintain exact L/R symmetry (`L == R`) and
@@ -219,7 +219,7 @@ pub(super) fn enforce_mono_symmetry_and_lufs_parity(
         .map_err(|e| DnamError::SchemaValidationError(format!("{e}")))?;
     let mut lufs = [0.0_f64; 4];
     for (ti, &tier) in ALL_TIERS.iter().enumerate() {
-        let (lu, _) = eval_mono_tier_lufs_and_besr(
+        let (lu, _) = eval_mono_tier_lufs_and_phase_lock(
             dnam_bin,
             tier,
             eval_in_mono,
@@ -248,7 +248,7 @@ pub(super) fn enforce_mono_symmetry_and_lufs_parity(
     let mut candidate = encode_model_to_dnam_bin(&model, no_cal_cfg)
         .map_err(|e| DnamError::SchemaValidationError(format!("{e}")))?;
 
-    let (lufs_u, _) = eval_mono_tier_lufs_and_besr(
+    let (lufs_u, _) = eval_mono_tier_lufs_and_phase_lock(
         &candidate,
         Tier::Ultra,
         eval_in_mono,
@@ -258,7 +258,7 @@ pub(super) fn enforce_mono_symmetry_and_lufs_parity(
     )?;
     if lufs_u > -100.0 {
         for (ti, &tier) in ALL_TIERS[..3].iter().enumerate() {
-            let (lufs_t, _) = eval_mono_tier_lufs_and_besr(
+            let (lufs_t, _) = eval_mono_tier_lufs_and_phase_lock(
                 &candidate,
                 tier,
                 eval_in_mono,
@@ -276,9 +276,9 @@ pub(super) fn enforce_mono_symmetry_and_lufs_parity(
             .map_err(|e| DnamError::SchemaValidationError(format!("{e}")))?;
     }
 
-    let mut esrs = [0.0_f32; 4];
+    let mut phase_locks = [0.0_f32; 4];
     for (ti, &tier) in ALL_TIERS.iter().enumerate() {
-        let (_, esr_db) = eval_mono_tier_lufs_and_besr(
+        let (_, phase_lock_db) = eval_mono_tier_lufs_and_phase_lock(
             &candidate,
             tier,
             eval_in_mono,
@@ -286,10 +286,10 @@ pub(super) fn enforce_mono_symmetry_and_lufs_parity(
             eval_warmup,
             uatt_cache.as_mut(),
         )?;
-        esrs[ti] = esr_db;
+        phase_locks[ti] = phase_lock_db;
     }
     *dnam_bin = candidate;
-    Ok(Some(esrs))
+    Ok(Some(phase_locks))
 }
 
 #[cfg(test)]
@@ -300,7 +300,6 @@ mod tests {
     #[test]
     fn test_mono_symmetry_averages_readouts_and_equalizes_tier_lufs() {
         let mut model = SonaModelF64::new(48_000.0);
-        model.oversample_upper_tiers_2x = false;
         model.pre_conv_u_gain = [0.60, 0.30];
         model.direct_s2_u_gain = [0.40, 0.20];
         model.w_ro[0][0] = 0.50;
@@ -340,9 +339,10 @@ mod tests {
         assert!((repaired.w_ro[0][0] - repaired.w_ro[0][1]).abs() < 1.0e-5);
 
         let (lufs_lite, _) =
-            eval_mono_tier_lufs_and_besr(&bin, Tier::Lite, &eval_in, &eval_tgt, 128, None).unwrap();
+            eval_mono_tier_lufs_and_phase_lock(&bin, Tier::Lite, &eval_in, &eval_tgt, 128, None)
+                .unwrap();
         let (lufs_ultra, _) =
-            eval_mono_tier_lufs_and_besr(&bin, Tier::Ultra, &eval_in, &eval_tgt, 128, None)
+            eval_mono_tier_lufs_and_phase_lock(&bin, Tier::Ultra, &eval_in, &eval_tgt, 128, None)
                 .unwrap();
         assert!(
             (lufs_lite - lufs_ultra).abs() <= MONO_LUFS_DRIFT_MAX_LU,

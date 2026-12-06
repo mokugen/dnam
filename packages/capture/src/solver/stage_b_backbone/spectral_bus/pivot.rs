@@ -12,7 +12,7 @@ use zerocopy::FromBytes;
 use crate::proj::STMC_FLAG_STEREO;
 use crate::proj::directory::StmcHeader128BWire;
 use crate::proj::schema::DnamProjManifest;
-use crate::solver::{canonical_besr_warmup, decode_coreset_lr};
+use crate::solver::{canonical_eval_warmup, decode_coreset_lr};
 
 pub(super) const MIN_PIVOT_HZ: f64 = 300.0;
 pub(super) const MAX_PIVOT_HZ: f64 = 6_500.0;
@@ -92,7 +92,7 @@ fn build_star_slice_cache(
     if n < 512 {
         return None;
     }
-    let warmup = canonical_besr_warmup(n).min(n / 4);
+    let warmup = canonical_eval_warmup(n).min(n / 4);
     if n <= warmup + 8 {
         return None;
     }

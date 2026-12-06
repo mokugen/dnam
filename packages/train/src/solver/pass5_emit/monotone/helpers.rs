@@ -84,7 +84,7 @@ pub(in crate::solver::pass5_emit) struct MonotoneState {
 }
 
 pub(super) struct RepairBaseline<'a> {
-    pub besr: &'a [f64; 4],
+    pub phase_lock: &'a [f64; 4],
     pub trims: &'a [f64; 4],
     pub overrides: &'a [TierReadoutPrefixF64; 4],
 }
@@ -554,13 +554,13 @@ pub(super) fn floors_intact(
 }
 
 #[inline]
-pub(super) fn strict_besr_preserved(
-    orig_besr: &[f64; 4],
+pub(super) fn strict_phase_lock_preserved(
+    orig_phase_lock: &[f64; 4],
     cand: &StereoCertBundle,
     t: usize,
 ) -> bool {
-    orig_besr[t] >= orig_besr[t - 1] - 0.1
-        || cand.tier_reports[t].besr_db < cand.tier_reports[t - 1].besr_db
+    orig_phase_lock[t] >= orig_phase_lock[t - 1] - 0.1
+        || cand.tier_reports[t].phase_lock_db < cand.tier_reports[t - 1].phase_lock_db
 }
 
 #[inline]
@@ -578,11 +578,11 @@ fn scalar_excess(lo: f64, hi: f64) -> f64 {
 
 #[inline]
 fn channel_pair_deficit(lo: &TierCertificationReport, hi: &TierCertificationReport) -> f64 {
-    let mut def = scalar_excess(lo.besr_db, hi.besr_db)
+    let mut def = scalar_excess(lo.phase_lock_db, hi.phase_lock_db)
         + scalar_excess(lo.ltas_max_db, hi.ltas_max_db)
         + scalar_excess(lo.dyn_env_db, hi.dyn_env_db);
     for b in 0..3 {
-        def += scalar_excess(lo.band_besr_db[b], hi.band_besr_db[b]);
+        def += scalar_excess(lo.macro_phase_lock_db[b], hi.macro_phase_lock_db[b]);
     }
     def
 }
@@ -767,7 +767,6 @@ mod tests {
         let tgt_r: Vec<f64> = in_r.iter().map(|&x| 0.48 * x).collect();
 
         let mut base = SonaModelF64::new(sr);
-        base.oversample_upper_tiers_2x = false;
         base.active_fir_taps = 64;
         base.active_kautz_pairs = 16;
         base.pre_conv_u_gain = [0.6, 0.55];
@@ -844,8 +843,8 @@ mod tests {
                     full_cert.tier_lufs[k].to_bits()
                 );
                 assert_eq!(
-                    dirty_state.cert.tier_reports[k].besr_db.to_bits(),
-                    full_cert.tier_reports[k].besr_db.to_bits()
+                    dirty_state.cert.tier_reports[k].phase_lock_db.to_bits(),
+                    full_cert.tier_reports[k].phase_lock_db.to_bits()
                 );
                 assert_eq!(dirty_state.final_bundle.stripped[k], full_bdl.stripped[k]);
                 assert_eq!(dirty_state.final_bundle.renders[k], full_bdl.renders[k]);

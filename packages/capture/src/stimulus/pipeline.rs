@@ -70,7 +70,7 @@ pub struct AdaptiveTrainingOptions {
     pub max_frames_per_stem: usize,
     /// Automatically execute the `1.0s` Live Null-Test & `< 5 ms` Auto-Patch at capture end.
     pub run_live_null_test: bool,
-    /// Null-test ESR threshold in dB above which the `< 5 ms` sufficient-statistic auto-patch runs.
+    /// Null-test `PhaseLock_dB` threshold in dB above which the `< 5 ms` sufficient-statistic auto-patch runs.
     pub null_test_autopatch_threshold_db: f32,
     /// Optional Phase-0 `CALB` loopback calibration chunk to embed in `.dnam-proj`.
     pub calb: Option<CalbChunk64B>,
@@ -592,7 +592,7 @@ mod tests {
             .copied()
             .map(f64::from)
             .collect();
-        let w = crate::solver::canonical_besr_warmup(n_eval);
+        let w = crate::solver::canonical_eval_warmup(n_eval);
         let mut cache = dnam_train::perceptual::UattCertTargetCache::new(
             &dry_f64[w..],
             &wet_f64[w..],
@@ -655,7 +655,7 @@ mod tests {
             .map(f64::from)
             .collect();
         let sw_dry_f64: Vec<f64> = sw_dry_f32.iter().copied().map(f64::from).collect();
-        let sw_w = crate::solver::canonical_besr_warmup(sw_dry_f64.len());
+        let sw_w = crate::solver::canonical_eval_warmup(sw_dry_f64.len());
         let mut sw_cache = dnam_train::perceptual::UattCertTargetCache::new(
             &sw_dry_f64[sw_w..],
             &sw_tgt[sw_w..],

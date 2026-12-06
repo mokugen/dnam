@@ -27,7 +27,7 @@ use crate::resampler::{
     resample_48k_to_arbitrary_rate, resample_arbitrary_rate_to_48k, resampled_frame_len,
 };
 use crate::solver::{
-    canonical_besr_warmup, compute_integrated_lufs, compute_v3_stat_chunk_bytes, decode_coreset_lr,
+    canonical_eval_warmup, compute_integrated_lufs, compute_v3_stat_chunk_bytes, decode_coreset_lr,
 };
 use crate::targets::{DistillationTarget, StemStimulus};
 
@@ -323,7 +323,7 @@ pub(super) fn apply_cholesky_patch_and_calibrate_trims(
         && d_star.len().min(w_star.len()) > 128
     {
         let sn = d_star.len().min(w_star.len());
-        let warmup_cal = canonical_besr_warmup(sn);
+        let warmup_cal = canonical_eval_warmup(sn);
         let keep_in_r = spec.need_stereo_in || !spec.mono_out;
         let cal_in_l: Vec<f32> = d_star[..sn].iter().map(|lr| lr[0]).collect();
         let cal_in_r: Vec<f32> = d_star[..sn]

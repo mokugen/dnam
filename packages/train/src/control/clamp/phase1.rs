@@ -477,7 +477,7 @@ pub fn audit_phase1_controls(
     if specs.len() > 255 {
         return Err(TrainError::InvalidControlSpec {
             context: "audit_phase1_controls",
-            detail: "control count exceeds v3.0 limit of 255",
+            detail: "control count exceeds v4.0 limit of 255",
         });
     }
     let mut warnings = Vec::new();

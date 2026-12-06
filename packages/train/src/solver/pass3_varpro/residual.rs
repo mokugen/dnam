@@ -17,11 +17,9 @@ fn render_nonlinear_core_only(
     model: &SonaModelF64,
     pairs: &StereoTrainingPairs<'_>,
     q_count: usize,
-    os2x: bool,
 ) -> Result<(Vec<f64>, Vec<f64>), TrainError> {
     let n = pairs.aligned_len();
     let mut nl_only = model.clone();
-    nl_only.oversample_upper_tiers_2x = os2x;
     nl_only.direct_s2_u_gain = [0.0; 2];
     nl_only.direct_s2_hp_gain = [0.0; 2];
     nl_only.fir_l.fill(0.0);
@@ -48,16 +46,14 @@ fn solve_linear_residual_base_model(
     pre_nl: &SonaModelF64,
     pairs: &StereoTrainingPairs<'_>,
     w: usize,
-    os2x: bool,
     q_count: usize,
     options: Pass3VarProOptions,
 ) -> Result<(SonaModelF64, Pass3VarProReport, usize), TrainError> {
     let n = pairs.aligned_len();
-    let (nl_l, nl_r) = render_nonlinear_core_only(runner, pre_nl, pairs, q_count, os2x)?;
+    let (nl_l, nl_r) = render_nonlinear_core_only(runner, pre_nl, pairs, q_count)?;
     let res_l: Vec<f64> = (0..n).map(|t| pairs.target_l[t] - nl_l[t]).collect();
     let res_r: Vec<f64> = (0..n).map(|t| pairs.target_r[t] - nl_r[t]).collect();
     let mut m_lin = pre_nl.clone();
-    m_lin.oversample_upper_tiers_2x = os2x;
     m_lin.w_ro = [[0.0; 12]; 40];
     m_lin.tier_overrides = [None, None, None, None];
     for q in &mut m_lin.core_quads {
@@ -130,15 +126,8 @@ pub(super) fn try_pass3_linear_residual_preserving_core_wro(
     if !is_phase_coherent(options.phase_coherence) || n <= w + 16 {
         return Ok(None);
     }
-    let (mut m_lin, report, _) = solve_linear_residual_base_model(
-        runner,
-        pre_nl,
-        pairs,
-        w,
-        pre_nl.sample_rate_hz <= 192_000.0,
-        TIER_QUADS[3],
-        options,
-    )?;
+    let (mut m_lin, report, _) =
+        solve_linear_residual_base_model(runner, pre_nl, pairs, w, TIER_QUADS[3], options)?;
 
     if pre_nl.sample_rate_hz <= 192_000.0 {
         let mut pre_lite = pre_nl.clone();
@@ -151,15 +140,8 @@ pub(super) fn try_pass3_linear_residual_preserving_core_wro(
         if let Some(ref ov0) = pre_nl.tier_overrides[0] {
             pre_lite.w_ro[..16].copy_from_slice(&ov0.w_ro[..16]);
         }
-        let (mut m_lite, _, _) = solve_linear_residual_base_model(
-            runner,
-            &pre_lite,
-            pairs,
-            w,
-            pre_nl.sample_rate_hz <= 192_000.0,
-            TIER_QUADS[0],
-            options,
-        )?;
+        let (mut m_lite, _, _) =
+            solve_linear_residual_base_model(runner, &pre_lite, pairs, w, TIER_QUADS[0], options)?;
         let ov0_lin = m_lite.tier_overrides[0]
             .take()
             .unwrap_or_else(|| snapshot_lin_prefix(&m_lite, pre_lite.w_ro));
@@ -168,7 +150,6 @@ pub(super) fn try_pass3_linear_residual_preserving_core_wro(
 
     let mut cand = pre_nl.clone();
     cand.ro_pole_48k = m_lin.ro_pole_48k;
-    cand.oversample_upper_tiers_2x = pre_nl.oversample_upper_tiers_2x;
     cand.active_fir_taps = m_lin.active_fir_taps;
     cand.pre_conv_u_gain = m_lin.pre_conv_u_gain;
     cand.pre_conv_hp_gain = m_lin.pre_conv_hp_gain;
@@ -208,15 +189,8 @@ pub(super) fn try_pass3_linear_residual_preserving_core_wro(
             if let Some(ref ov) = pre_nl.tier_overrides[ti] {
                 pre_ti.w_ro[..(q_ti * 4)].copy_from_slice(&ov.w_ro[..(q_ti * 4)]);
             }
-            let (mut m_ti, _, _) = solve_linear_residual_base_model(
-                runner,
-                &pre_ti,
-                pairs,
-                w,
-                pre_nl.sample_rate_hz <= 192_000.0,
-                q_ti,
-                options,
-            )?;
+            let (mut m_ti, _, _) =
+                solve_linear_residual_base_model(runner, &pre_ti, pairs, w, q_ti, options)?;
             let saved_w_ro = pre_nl.tier_overrides[ti]
                 .as_ref()
                 .map_or(pre_nl.w_ro, |o| o.w_ro);
@@ -279,7 +253,6 @@ pub(super) fn try_pass3_linear_residual_preserving_core_wro(
     if any_tier_improved {
         if ultra_improved {
             out.ro_pole_48k = cand.ro_pole_48k;
-            out.oversample_upper_tiers_2x = cand.oversample_upper_tiers_2x;
             out.active_fir_taps = cand.active_fir_taps;
             out.pre_conv_u_gain = cand.pre_conv_u_gain;
             out.pre_conv_hp_gain = cand.pre_conv_hp_gain;
@@ -497,7 +470,6 @@ mod tests {
         let (in_l, in_r) = make_broadband_pairs(n, sr);
 
         let mut base = SonaModelF64::new(sr);
-        base.oversample_upper_tiers_2x = false;
         base.direct_s2_u_gain = [0.75, 0.70];
         let tgt_buf =
             eval_model_pass2_audio_with_checkpoints(&runner, &base, &in_l, &in_r, 10, false)
@@ -592,10 +564,9 @@ mod tests {
             .is_none()
         );
 
-        // 1. `oversample_upper_tiers_2x = true` with active nonlinear core readouts in both
-        //    Lite (`w_ro[0][6..8]`) and upper tiers (`w_ro[20][6..8]`) plus `tier_overrides`.
+        // 1. Active nonlinear core readouts in both Lite (`w_ro[0][6..8]`) and upper tiers
+        //    (`w_ro[20][6..8]`) plus `tier_overrides`.
         let mut oracle_2x = SonaModelF64::new(sr);
-        oracle_2x.oversample_upper_tiers_2x = true;
         oracle_2x.active_fir_taps = 64;
         oracle_2x.pre_conv_u_gain = [1.0, 1.0];
         oracle_2x.direct_s2_u_gain = [0.75, 0.75];
@@ -646,10 +617,9 @@ mod tests {
         .unwrap();
         assert!(res_2x.is_some());
 
-        // 2. `1x` upper-tier inversion collapse branch (`!oversample_upper_tiers_2x`, `upper_nl_inert`,
-        //    `has_adj_inversion`, Lite already accurate, and `cand` produces no improvement).
+        // 2. Upper-tier non-improvement / exact match branch (`upper_nl_inert`, Lite already
+        //    accurate, and `cand` produces no improvement).
         let mut oracle_1x = SonaModelF64::new(sr);
-        oracle_1x.oversample_upper_tiers_2x = false;
         oracle_1x.active_fir_taps = 32;
         oracle_1x.pre_conv_u_gain = [1.0, 1.0];
         oracle_1x.direct_s2_u_gain = [0.75, 0.75];

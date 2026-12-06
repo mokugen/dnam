@@ -661,7 +661,6 @@ fn test_non_48khz_pass2_vs_sona_vm_and_ro_pole_live_master_parity() {
 
         let make_base = || {
             let mut m = SonaModelF64::new(sr_hz);
-            m.oversample_upper_tiers_2x = true;
             m.core_quads[0].svf_g = [0.18, 0.32, 0.55, 0.85];
             m.core_quads[0].svf_k = [0.65, 0.90, 1.25, 1.60];
             m.core_quads[0].svf_k_nl = [0.35, 0.20, 0.15, 0.10];

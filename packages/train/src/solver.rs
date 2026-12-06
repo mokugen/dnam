@@ -1,4 +1,4 @@
-//! End-to-end 5-pass universal black-box `SONA v3.0` system identification orchestrator
+//! End-to-end 5-pass universal black-box `SONA v4.0` system identification orchestrator
 //! (`Phase 1..3 Control Audit` + `Pass 1 Probe` + `Pass 2 WebGPU/CPU Adjoint Trajectory` +
 //! `Pass 3 Nested VarPro/Schur` + `Pass 4 CP1/Wiener` + `Pass 5 Certified .dnam-bin Export`).
 
@@ -132,7 +132,7 @@ impl Default for SonaSolverConfig {
     }
 }
 
-/// End-to-end solved SONA v3.0 artifact & diagnostic summary.
+/// End-to-end solved SONA v4.0 artifact & diagnostic summary.
 #[derive(Clone, Debug)]
 pub struct SonaSolveResult {
     /// Final converged and stability-audited model parameters.
@@ -151,7 +151,7 @@ pub struct SonaSolveResult {
     pub pass5: Pass5EmitResult,
 }
 
-/// Executes the complete 5-pass universal black-box `SONA v3.0` solver on `runner` (`CPU` or `wgpu`).
+/// Executes the complete 5-pass universal black-box `SONA v4.0` solver on `runner` (`CPU` or `wgpu`).
 pub fn solve_sona_model(
     runner: &TrainRunner,
     dataset: &SonaTrainDataset,
@@ -161,7 +161,7 @@ pub fn solve_sona_model(
     solve_sona_model_with_pass1(runner, dataset, config, progress, None)
 }
 
-/// Executes the complete 5-pass `SONA v3.0` solver reusing an already-computed [`Pass1ProbeResult`]
+/// Executes the complete 5-pass `SONA v4.0` solver reusing an already-computed [`Pass1ProbeResult`]
 /// when supplied (Stage A -> Stage B handoff), eliminating duplicate Pass 1 execution
 /// (`ref[train.pipeline.physics-probe]`).
 pub fn solve_sona_model_with_pass1(
@@ -313,10 +313,10 @@ pub fn solve_sona_model_with_pass1(
                 .round()
                 .clamp(-127.0, 127.0) as i8;
         }
-        let mut tier_besr_db = [f32::NAN; 4];
+        let mut tier_phase_lock_db = [f32::NAN; 4];
         let mut tier_ltas_db = [f32::NAN; 4];
         for (i, rep) in pass5.tier_reports.iter().enumerate() {
-            tier_besr_db[i] = rep.besr_db as f32;
+            tier_phase_lock_db[i] = rep.phase_lock_db as f32;
             tier_ltas_db[i] = rep.ltas_max_db as f32;
         }
         let mut poles = [[0_u8; 2]; 16];
@@ -365,7 +365,7 @@ pub fn solve_sona_model_with_pass1(
             dyn_env_db: u.dyn_env_db,
             clamped_controls: clamped_ctrls,
             has_visual_frame: true,
-            tier_besr_db,
+            tier_phase_lock_db,
             tier_ltas_db,
             target_wave_i8,
             model_wave_i8,

@@ -184,7 +184,6 @@ mod tests {
     fn test_vm_micro_polish_and_empty_trajectory_paths() {
         let sr = 48_000.0_f64;
         let mut model = SonaModelF64::new(sr);
-        model.oversample_upper_tiers_2x = false;
         model.direct_s2_u_gain = [0.6, 0.5];
         let dnam_bin = encode_model_to_dnam_bin(&model, Pass5EmitConfig::default()).unwrap();
         let mut vm =

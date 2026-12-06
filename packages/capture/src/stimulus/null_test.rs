@@ -41,9 +41,9 @@ use super::waveforms::{deterministic_seed_256, synthesize_a5_musical_transient_c
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiveNullTestReport {
     /// Out-of-sample `1.0s` hardware-vs-engine UATT `phase_lock_db` before auto-patch (`-120.0` if incoherent).
-    pub pre_patch_null_esr_db: f32,
+    pub pre_patch_phase_lock_db: f32,
     /// Out-of-sample `1.0s` hardware-vs-engine UATT `phase_lock_db` after auto-patch (`-120.0` if incoherent).
-    pub post_patch_null_esr_db: f32,
+    pub post_patch_phase_lock_db: f32,
     /// True if the `< 5 ms` sufficient-statistic auto-patch was applied and retained.
     pub autopatch_applied: bool,
     /// Wall-clock duration of the sufficient-statistic Cholesky patch in milliseconds (`< 5.0 ms`).
@@ -115,20 +115,20 @@ pub fn run_live_null_test_and_autopatch(
         eval_stereo,
     );
 
-    let prev_coreset_esr = view
+    let prev_coreset_phase_lock = view
         .manifest
         .solver_telemetry
         .as_ref()
-        .map(|s| s.tier_esr_db);
-    let phase_coherence = resolve_phase_coherence(&view.manifest, prev_coreset_esr);
+        .map(|s| s.tier_phase_lock_db);
+    let phase_coherence = resolve_phase_coherence(&view.manifest, prev_coreset_phase_lock);
     if is_phase_incoherent(phase_coherence) {
         engine.reload_model_in_place_owned(&init_dnam, Tier::Ultra, 48_000)?;
         return Ok((
             proj_bytes.to_vec(),
             init_dnam,
             LiveNullTestReport {
-                pre_patch_null_esr_db: INCOHERENT_PHASE_LOCK_SENTINEL_DB,
-                post_patch_null_esr_db: INCOHERENT_PHASE_LOCK_SENTINEL_DB,
+                pre_patch_phase_lock_db: INCOHERENT_PHASE_LOCK_SENTINEL_DB,
+                post_patch_phase_lock_db: INCOHERENT_PHASE_LOCK_SENTINEL_DB,
                 autopatch_applied: false,
                 autopatch_elapsed_ms: 0.0,
                 reload_in_place_verified: true,
@@ -147,8 +147,8 @@ pub fn run_live_null_test_and_autopatch(
             proj_bytes.to_vec(),
             init_dnam,
             LiveNullTestReport {
-                pre_patch_null_esr_db: pre_phase_lock_db,
-                post_patch_null_esr_db: pre_phase_lock_db,
+                pre_patch_phase_lock_db: pre_phase_lock_db,
+                post_patch_phase_lock_db: pre_phase_lock_db,
                 autopatch_applied: false,
                 autopatch_elapsed_ms: 0.0,
                 reload_in_place_verified: true,
@@ -171,8 +171,8 @@ pub fn run_live_null_test_and_autopatch(
         mono_out,
     );
     let star_core_pair = extract_star_coreset_pair(&view, &updated_manifest);
-    let rig_drifted_pre =
-        prev_coreset_esr.is_some_and(|prev| pre_phase_lock_db > prev[3] + RIG_DRIFT_DELTA_DB);
+    let rig_drifted_pre = prev_coreset_phase_lock
+        .is_some_and(|prev| pre_phase_lock_db > prev[3] + RIG_DRIFT_DELTA_DB);
     let emit_cfg = Pass5EmitConfig {
         stereo_out: !mono_out,
         single_input: !need_stereo_in && mono_out,
@@ -193,7 +193,7 @@ pub fn run_live_null_test_and_autopatch(
     )?;
     let patch_ms = elapsed_ms_since(timer);
 
-    let mut post_coreset_esr: Option<[f32; 4]> = None;
+    let mut post_coreset_phase_lock: Option<[f32; 4]> = None;
     let mut post_coreset_lufs: Option<[f64; 4]> = None;
     if let Some((ref dry_core_lr, ref star_wet_lr)) = star_core_pair {
         let prev_ms = updated_manifest
@@ -205,11 +205,11 @@ pub fn run_live_null_test_and_autopatch(
             &mut patched_dbin,
             dry_core_lr,
             Some(star_wet_lr),
-            prev_coreset_esr,
+            prev_coreset_phase_lock,
             prev_ms + patch_ms,
             StageDAuditOptions::PATH1_HEAD_ONLY,
         ) {
-            post_coreset_esr = Some(sd_out.tier_esr_db);
+            post_coreset_phase_lock = Some(sd_out.tier_phase_lock_db);
             post_coreset_lufs = Some(sd_out.tier_lufs);
         }
     }
@@ -249,8 +249,8 @@ pub fn run_live_null_test_and_autopatch(
         (Some(pre_m), Some(post_m)) => coherent_patch_retained(
             pre_m,
             post_m,
-            prev_coreset_esr,
-            post_coreset_esr,
+            prev_coreset_phase_lock,
+            post_coreset_phase_lock,
             post_coreset_lufs,
         ),
         _ => false,
@@ -261,8 +261,8 @@ pub fn run_live_null_test_and_autopatch(
             patched_proj,
             patched_dnam,
             LiveNullTestReport {
-                pre_patch_null_esr_db: pre_phase_lock_db,
-                post_patch_null_esr_db: post_phase_lock_db,
+                pre_patch_phase_lock_db: pre_phase_lock_db,
+                post_patch_phase_lock_db: post_phase_lock_db,
                 autopatch_applied: true,
                 autopatch_elapsed_ms: patch_ms,
                 reload_in_place_verified: true,
@@ -274,8 +274,8 @@ pub fn run_live_null_test_and_autopatch(
             proj_bytes.to_vec(),
             init_dnam,
             LiveNullTestReport {
-                pre_patch_null_esr_db: pre_phase_lock_db,
-                post_patch_null_esr_db: pre_phase_lock_db,
+                pre_patch_phase_lock_db: pre_phase_lock_db,
+                post_patch_phase_lock_db: pre_phase_lock_db,
                 autopatch_applied: false,
                 autopatch_elapsed_ms: patch_ms,
                 reload_in_place_verified: true,
@@ -392,7 +392,7 @@ mod tests {
     fn build_star_proj_fixture(
         dnam_bin: Vec<u8>,
         fidelity_profile: Option<TierFidelityProfile>,
-        tier_esr_db: [f32; 4],
+        tier_phase_lock_db: [f32; 4],
         law0a_ltv_flag: bool,
     ) -> (Vec<u8>, Vec<u8>) {
         let n_core = CORESET_FP32_FRAMES_PER_STEM;
@@ -439,7 +439,7 @@ mod tests {
         m.solver_telemetry = Some(SolverTelemetrySummary {
             active_stem_count: 1,
             total_solve_ms: 1.0,
-            tier_esr_db,
+            tier_phase_lock_db,
             fidelity_advisory: None,
         });
         m.stems_registry.push(StemRegistryEntry {
@@ -526,7 +526,7 @@ mod tests {
         let (_, _, rep_fast) =
             run_live_null_test_and_autopatch(&proj_silent, &mut tgt_silent, -10.0).unwrap();
         assert!(!rep_fast.autopatch_applied && rep_fast.reload_in_place_verified);
-        assert!(rep_fast.pre_patch_null_esr_db <= -119.5);
+        assert!(rep_fast.pre_patch_phase_lock_db <= -119.5);
 
         // Non-zero 44.1 kHz stereo mock triggers resampling, Cholesky attempt, and safe rollback/apply.
         let dnam_bin = encode_model_to_dnam_bin(
@@ -543,7 +543,9 @@ mod tests {
         };
         let (_, _, rep_patch) =
             run_live_null_test_and_autopatch(&proj, &mut tgt_stereo, -120.0).unwrap();
-        assert!(rep_patch.reload_in_place_verified && rep_patch.pre_patch_null_esr_db.is_finite());
+        assert!(
+            rep_patch.reload_in_place_verified && rep_patch.pre_patch_phase_lock_db.is_finite()
+        );
     }
 
     #[test]
@@ -566,7 +568,7 @@ mod tests {
             rep.autopatch_applied,
             "coherent 0.72x drift should autopatch"
         );
-        assert!(rep.post_patch_null_esr_db < rep.pre_patch_null_esr_db - 10.0);
+        assert!(rep.post_patch_phase_lock_db < rep.pre_patch_phase_lock_db - 10.0);
 
         // 2. Neutral 1.0x pass-through backbone where Cholesky improves phase_lock_db (-8.1 -> -16.1 dB)
         //    but degrades tone_ltas_db/dyn_env_db -> UATT gates MUST reject and roll back cleanly.
@@ -580,7 +582,10 @@ mod tests {
             !rep_rb.autopatch_applied,
             "UATT tone/dyn gates must roll back regression despite phase_lock improvement"
         );
-        assert_eq!(rep_rb.post_patch_null_esr_db, rep_rb.pre_patch_null_esr_db);
+        assert_eq!(
+            rep_rb.post_patch_phase_lock_db,
+            rep_rb.pre_patch_phase_lock_db
+        );
         assert_eq!(out_proj, proj_bb);
         assert_eq!(out_dnam, init_bb_dnam);
     }
@@ -611,11 +616,11 @@ mod tests {
             assert!(!rep.autopatch_applied, "case {idx}: must not run Cholesky");
             assert!(rep.reload_in_place_verified, "case {idx}: reload failed");
             assert_eq!(
-                rep.pre_patch_null_esr_db, INCOHERENT_PHASE_LOCK_SENTINEL_DB,
+                rep.pre_patch_phase_lock_db, INCOHERENT_PHASE_LOCK_SENTINEL_DB,
                 "case {idx}: incoherent sentinel pre"
             );
             assert_eq!(
-                rep.post_patch_null_esr_db, INCOHERENT_PHASE_LOCK_SENTINEL_DB,
+                rep.post_patch_phase_lock_db, INCOHERENT_PHASE_LOCK_SENTINEL_DB,
                 "case {idx}: incoherent sentinel post"
             );
             assert_eq!(out_proj, proj, "case {idx}: proj bytes mutated");

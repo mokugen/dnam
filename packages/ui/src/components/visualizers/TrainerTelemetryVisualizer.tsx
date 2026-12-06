@@ -38,7 +38,7 @@ const DEFAULT_SAMPLE_FRAME: TrainerProgressFrame = (() => {
     stageTotalSteps: 6,
     bestLoss: 0.0018,
     dynEnvDb: 0.0142,
-    tierBesrDb: [-21.4, -27.8, -33.2, -36.5],
+    tierPhaseLockDb: [-21.4, -27.8, -33.2, -36.5],
     tierLtasDb: [0.42, 0.19, 0.08, 0.04],
     targetWave: targetWaveI8.map((v) => v / 127),
     modelWave: modelWaveI8.map((v) => v / 127),
@@ -196,7 +196,7 @@ export function TrainerTelemetryVisualizer({ frame }: TrainerTelemetryVisualizer
             <div className="rounded border border-slate-800 bg-slate-950/70 px-2.5 py-1.5">
               <span className="text-slate-400">Phase Lock: </span>
               <span className="text-emerald-300">
-                {formatDbMetric(effectiveFrame.tierBesrDb[selectedIdx])}
+                {formatDbMetric(effectiveFrame.tierPhaseLockDb[selectedIdx])}
               </span>
             </div>
             <div className="rounded border border-slate-800 bg-slate-950/70 px-2.5 py-1.5">

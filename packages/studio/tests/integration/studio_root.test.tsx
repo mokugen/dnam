@@ -24,15 +24,13 @@ describe("InteractiveStudioRoot component + IPC integration", () => {
     await userEvent.click(page.getByTestId("studio-reveal-export-btn"));
     await expect
       .element(
-        page.getByText("opener: Revealed dist/reference_tri_physics_mk1.dnam in Finder/Explorer"),
+        page.getByText("opener: Revealed dist/reference_sona_v4_mk1.dnam in Finder/Explorer"),
       )
       .toBeVisible();
 
     await userEvent.click(page.getByTestId("studio-open-report-btn"));
     await expect
-      .element(
-        page.getByText("opener: Opened models/reference_tri_physics_mk1/reports/telemetry.html"),
-      )
+      .element(page.getByText("opener: Opened models/reference_sona_v4_mk1/reports/telemetry.html"))
       .toBeVisible();
 
     // 2. Capture Schedule workflow: record remaining stem
@@ -51,14 +49,12 @@ describe("InteractiveStudioRoot component + IPC integration", () => {
     await userEvent.click(trainBtn);
     await expect
       .element(
-        page.getByText(
-          "notification: Sweep 2 Kronecker .dnam-proj Vault & 3-Phase Audit completed",
-        ),
+        page.getByText("notification: Sweep 2 STAT .dnam-proj Vault & 3-Phase Audit completed"),
       )
       .toBeVisible();
 
-    // 4. Interactive Tri-Physics Visualizers workflow
-    await userEvent.click(page.getByRole("tab", { name: "Tri-Physics Visualizers" }));
+    // 4. Interactive SONA v4.0 Visualizers workflow
+    await userEvent.click(page.getByRole("tab", { name: "SONA v4.0 Visualizers" }));
     const sliders = screen.container.querySelectorAll('input[type="range"]');
     for (const slider of sliders) {
       setRangeInputValue(slider as HTMLInputElement, 5);
@@ -118,7 +114,7 @@ describe("InteractiveStudioRoot component + IPC integration", () => {
             return "/Users/studio/SLO100_Ultra.dnam";
           }
           if (cmd === "prepare_studio_export") {
-            return "/tmp/dnam-studio/reference_tri_physics_mk1.dnam";
+            return "/tmp/dnam-studio/reference_sona_v4_mk1.dnam";
           }
           if (cmd === "prepare_studio_report") {
             return "/tmp/dnam-studio/telemetry_audit_report.html";
@@ -144,9 +140,7 @@ describe("InteractiveStudioRoot component + IPC integration", () => {
     await userEvent.click(page.getByTestId("studio-reveal-export-btn"));
     await expect
       .element(
-        page.getByText(
-          "opener: Revealed /tmp/dnam-studio/reference_tri_physics_mk1.dnam in Finder",
-        ),
+        page.getByText("opener: Revealed /tmp/dnam-studio/reference_sona_v4_mk1.dnam in Finder"),
       )
       .toBeVisible();
 

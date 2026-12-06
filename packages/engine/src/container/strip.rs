@@ -1,4 +1,4 @@
-//! Zero-re-signing canonical `v3.0` (`"sona"`) `.dnam` container tier stripper (`strip_container_to_tier`).
+//! Zero-re-signing canonical `v4.0` (`"sona"`) `.dnam` container tier stripper (`strip_container_to_tier`).
 //!
 //! Canonical Reference: `docs/specs/containers/dnam_binary_format.md`.
 
@@ -23,7 +23,7 @@ const fn tier_region_name(tier_idx: usize) -> &'static str {
     }
 }
 
-/// Strips a canonical `v3.0` (`"sona"`) `.dnam` container down to `max_tier` (`Lite = 4,608 B`,
+/// Strips a canonical `v4.0` (`"sona"`) `.dnam` container down to `max_tier` (`Lite = 5,440 B`,
 /// `Full = 7,936 B`, `Pro = 15,872 B`, or `Ultra = 30,720 B` arenas) **without modifying the
 /// preamble, directory, Region 3 JCS header, Region 4 shared extent, `auth_extent`, or optional
 /// embedded `dbin_prefix`**, preserving `DAU1` / `metadata.signatures` and `DMU1` mutable metadata

@@ -727,7 +727,6 @@ mod tests {
         let tgt_r: Vec<f64> = in_r.iter().map(|&x| 0.5 * x).collect();
 
         let mut base = SonaModelF64::new(sr);
-        base.oversample_upper_tiers_2x = false;
         for f in 0..3 {
             base.front_svf[f].front_svf_g = [0.35, 0.55, 0.75, 0.95];
             base.front_svf[f].front_svf_k = [0.65; 4];

@@ -80,10 +80,9 @@ fn test_pass3_lti_4tap_erb36_ltas_below_010() {
             .core_quads
             .iter()
             .all(|q| q.adaa_drive.iter().all(|&d| d.abs() <= 1.0e-12)),
-        "Pass 2 must keep LTI 4-tap linear-only (best_besr={:.2})",
-        p2_out.best_besr_db
+        "Pass 2 must keep LTI 4-tap linear-only (best_phase_lock={:.2})",
+        p2_out.best_phase_lock_db
     );
-    model.oversample_upper_tiers_2x = false;
     let rep =
         run_pass3_varpro_readout(&runner, &mut model, &in_l, &in_r, &tgt_l, &tgt_r, w).unwrap();
     let p5 = run_pass5_emit_and_certify(

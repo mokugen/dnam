@@ -231,8 +231,8 @@ fn repair_tier_pair_dirty(
             continue;
         };
         let ultra_preserved = (t == 3 && !state.cert.tier_reports[3].meets_floor)
-            || res.cert.tier_reports[3].besr_db
-                <= state.cert.tier_reports[3].besr_db + if t == 3 { 0.5 } else { 0.1 };
+            || res.cert.tier_reports[3].phase_lock_db
+                <= state.cert.tier_reports[3].phase_lock_db + if t == 3 { 0.5 } else { 0.1 };
         let others_ok = !require_others_intact || others_intact(&state.cert, &res.cert, t);
         let trim_range = if t == 3 { 1..=3 } else { t..=t };
         let composite_floor_ok =
@@ -447,7 +447,6 @@ mod tests {
         let in_r = make_multitone(n, sr, 0.5);
 
         let mut model = SonaModelF64::new(sr);
-        model.oversample_upper_tiers_2x = false;
         model.active_fir_taps = 128;
         model.active_kautz_pairs = 24;
         model.pre_conv_u_gain = [0.75, 0.75];
