@@ -991,6 +991,10 @@ reason = "Joint 4-tier full-capsule associative scan and exact 3-pass reverse-mo
 scope = "out-of-scope"
 reason = "Nested 4-tier VarPro uplo='U' Cholesky and LTAS KKT solver owned by packages/capture"
 
+[rules."train.pipeline.joint-qat-monotone-and-stat"]
+scope = "out-of-scope"
+reason = "Joint 4-tier macro STE-QAT, stop-gradient monotone hinge, and frozen-feature 256x256 uplo='U' STAT contraction owned by packages/train and packages/capture"
+
 [rules."train.pipeline.control-projection-fit"]
 scope = "out-of-scope"
 reason = "Parallel multi-knob 3 kHz CP1/U_int/GRA control-bus and W_readout projection solver owned by packages/capture"

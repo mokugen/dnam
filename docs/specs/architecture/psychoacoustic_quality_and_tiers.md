@@ -24,13 +24,14 @@ adrs:
   - ADR-0024
   - ADR-0026
   - ADR-0027
+  - ADR-0029
 ---
 
 # Psychoacoustic Quality Standard (8-Domain UATT & Min-Phase ERBlet) & 4-Tier Benchmarks
 
 This specification defines the **8-Domain Unified Auditory Target Fidelity (`UATT`)** evaluation framework built on a shared Paired Real-FFT and Minimum-Phase 36-band ERBlet Tight Frame, label-free repeatability baselines (`R = 3`), the governance boundary separating mandatory safety gates from strictly non-blocking creator advisories, and internal SONA v4.0 4-tier (Lite, Full, Pro, and Ultra) qualification ceilings under Core-Only 2-mode multirate rendering (`Live` and `Master`) for **Dynamic Neural Audio Modeler (DNAM)**.
 
-For overarching system goals and hardware budgets, see the [system goals and requirements](../../requirements/system_goals_and_requirements.md). For perceptual design rationales and rejected alternatives, see [ADR-0027](../../adr/0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md); for SONA v4.0 tier sizing, 2-mode core oversampling, and optimization budgets, see [sona_architecture.md §2.2](sona_architecture.md#22-hardware--dsp-benchmark-summary), [ADR-0024](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md), and [ADR-0026](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md).
+For overarching system goals and hardware budgets, see the [system goals and requirements](../../requirements/system_goals_and_requirements.md). For perceptual design rationales and UATT-native training pipeline decisions, see [ADR-0027](../../adr/0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md) and [ADR-0029](../../adr/0029-uatt-native-trainer-architecture.md); for SONA v4.0 tier sizing, 2-mode core oversampling, and optimization budgets, see [sona_architecture.md §2.2](sona_architecture.md#22-hardware--dsp-benchmark-summary), [ADR-0024](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md), and [ADR-0026](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md).
 
 ---
 
@@ -107,7 +108,13 @@ At $f_s = 48\text{ kHz}$, an uncompensated converter clock drift or USB stream s
 
 Deterministic models must not memorize random analog thermal noise. Whenever measured target-to-floor SNR lies below a tier's requirement and the residual stays within +1.0 dB of the measured repeatability floor, qualifying bands satisfy their acceptance gate without distorting raw reported domain telemetry.
 
-During Pass 2 differentiable optimization ([webgpu_and_varpro_solver.md §2.2](../training/webgpu_and_varpro_solver.md#22-pass-2--population-screening--full-subspace-trajectory-optimization)), target band energy $E_{b,c}$ and repeatability floor $F_{b,c}$ define smooth SNR weighting $W^{\mathrm{snr}}_{b,c} = \max(0, E_{b,c} - F_{b,c}) / (E_{b,c} + \epsilon_{\mathrm{snr}})$ with $\epsilon_{\mathrm{snr}} = 10^{-12}$, and smooth excess residual $\tilde{e}_{b,c}^2 = \tau \ln(1 + \exp((\Vert y_{b,c} - \hat{y}_{b,c} \Vert_2^2 - F_{b,c}) / \tau))$ with $\tau = \max(0.05 F_{b,c}, 10^{-12})$.
+During Pass 2A–2C differentiable optimization ([webgpu_and_varpro_solver.md §2.2](../training/webgpu_and_varpro_solver.md#22-pass-2a2c--two-scale-population-screening-adaptive-dual-trajectory-optimization--macro-capsule-polish)), empirical macro-region coherence $\gamma_r^2$ gates phase lock via smooth $C^1$ ramp $g_{\mathrm{coh}}(\gamma_r^2)$ over $[0.15, 0.25]$, while per-domain residuals $e_d$ above repeatability floor $f_d$ apply smooth $C^1$ excess $\phi_{\mathrm{ex}}$ with deterministic fallback $\gamma_r^2 = 1.0, d_{\mathrm{rep}} = 0.0$ when `R = 1`:
+
+$$g_{\mathrm{coh}}(\gamma_r^2) = \frac{1}{2}\left(1 - \cos\left(\pi \mathrm{clamp}\left(\frac{\gamma_r^2 - 0.15}{0.10}, 0, 1\right)\right)\right)$$
+
+$$\phi_{\mathrm{ex}}(e_d; f_d, \epsilon_s) = e_d \quad (f_d \le 0), \qquad \phi_{\mathrm{ex}}(e_d; f_d, \epsilon_s) = \frac{1}{2}\left((e_d - f_d) + \sqrt{(e_d - f_d)^2 + \epsilon_s^2}\right) - \frac{1}{2}\left(-f_d + \sqrt{f_d^2 + \epsilon_s^2}\right) \quad (f_d > 0)$$
+
+Whenever $f_d \le 0$ (including deterministic `R = 1` targets), $\phi_{\mathrm{ex}}$ returns $e_d$ identically with zero gradient attenuation. For linear metrics, $f_d = \chi_{\mathrm{guard}} d_{\mathrm{rep},d}$ and $\epsilon_s = 0.05 \tau_{\mathrm{Ultra},d}$; when gating squared domain residuals $\mathcal{L}_{t,d}^{\mathrm{raw}}$ at variance scale $\tau_{t,d}^2$, both $f_{d,\mathrm{sq}}$ (converted from linear `RepeatabilityBaseline` distances into the matching squared residual units) and $\epsilon_{s,\mathrm{sq}} = 0.05 \tau_{\mathrm{Ultra},d}^2$ MUST match the squared units of $\mathcal{L}_{t,d}^{\mathrm{raw}}$.
 
 ### 2.3 Universal Label-Free Quality Scope
 
@@ -180,4 +187,4 @@ Waiving a lower tier purely from a failed blind capture run without a standalone
 
 The 8-Domain UATT ceilings above (`PhaseLock` <= -18 / -23 / -30 / -34 dB, `LTAS_max` <= 0.75 / 0.35 / 0.15 / 0.10 dB, and Domains 1b–8 bounds) are minimum internal CI qualification floors, never solver stopping criteria or early-exit threshold stops (`REQ-2.1`, `REQ-5.2`).
 
-SONA maximizes per-tier perceptual fidelity inside the fixed compile-time hardware and 64 KiB L1D budgets (`ref[arch.tiers.maximize-quality-within-budget]`, [sona_architecture.md §2.2](sona_architecture.md#22-hardware--dsp-benchmark-summary)) via asymptotic diminishing-returns convergence (`|ΔUATT| < 0.01 dB/epoch` across full 2.0–2.5 s capsules, 64–128-seed exploration, and continuous Kautz pole and Op-T lag polish), subject to adjacent-tier monotone non-regression.
+SONA maximizes per-tier perceptual fidelity inside the fixed compile-time hardware and 64 KiB L1D budgets (`ref[arch.tiers.maximize-quality-within-budget]`, [sona_architecture.md §2.2](sona_architecture.md#22-hardware--dsp-benchmark-summary)) via asymptotic diminishing-returns convergence (`|ΔUATT| < 0.01` dB/epoch across full 2.0–2.5 s capsules, 64–128-seed exploration, and continuous Kautz pole and Op-T lag polish), enforcing adjacent-tier monotone non-regression directly during wire-precision multi-tier optimization via stop-gradient monotone hinge regularization rather than post-hoc multi-stage alpha-blending cascades (`ADR-0029`).

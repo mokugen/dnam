@@ -100,7 +100,7 @@ Preallocated single-producer single-consumer queues linearize acceptance via one
 
 The cold 3 kHz control plane hosts four independent `Q0.192` oscillators gated by `lfo_active_mask` (zero extra CPU cycles for inactive bits) with zero growth in hot L1D working memory (`ADR-0028`). Each active oscillator emits skewed cosine `q_lfo[2j] = c_j + beta_j * (2 c_j^2 - 1)` and sine `q_lfo[2j + 1] = s_j` for skew in [-1.0, 1.0], combining with `q_env` into a 12-channel dynamic basis.
 
-Runtime ControlBus execution runs solely through this unified 4-oscillator Q0.192 Quad-LFO bank; the legacy 2-oscillator fallback path is retired. Non-extended containers execute oscillators 0..2 with lfo_active_mask set to 0x03, lfo_base_hz 0..2 derived from lfo_dphi_train, and zero-cycle inactive skip on oscillators 2..3.
+Runtime ControlBus execution runs solely through this unified 4-oscillator Q0.192 Quad-LFO bank; the legacy 2-oscillator fallback path is retired. Non-extended containers execute oscillators 0..2 with lfo_active_mask set to 0x03, lfo_base_hz 0..2 derived from lfo_dphi_train, and zero-cycle inactive skip on oscillators 2 and 3.
 
 Asymmetric acceleration and deceleration time constants (0.33 ms..21.85 s at 3 kHz, `<= 2.2%` quantization error) derive at compile time from a 256-entry logarithmic lookup table (`q = 255` -> 1.0 instantaneous, `q = 0` -> 2^-16), rescaled once on cold setup in IEEE-754 binary64 (44.1..192 kHz) so ramp times stay invariant across host rates (0 divisions, 0 math libraries):
 

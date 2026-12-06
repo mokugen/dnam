@@ -35,13 +35,14 @@ adrs:
   - ADR-0026
   - ADR-0027
   - ADR-0028
+  - ADR-0029
 ---
 
 # Split-Precision WebGPU & Analytical VarPro Identification Solver
 
 This specification defines the Black-Box Fixed-Shape Asymptotic SONA Identification Solver (v4.0). It combines portable 32-bit GPU associative scans (`<= 15.0 KiB` SRAM), 32-bit integer Ozaki reductions, seven training-only non-causal neural/spectral attention mechanisms (`#1–#7`), host IEEE-754 float64 `MM-Cholesky`, 36-band ERBlet Newton-KKT, Schur prefix re-balancing, and a deterministic CPU SIMD solver fallback.
 
-Together these mechanisms satisfy [REQ-1.5, REQ-1.6, REQ-1.8, REQ-1.9, REQ-2.1, REQ-4.1–REQ-4.3, REQ-5.1–REQ-5.6, REQ-6.1, REQ-6.2, REQ-7.1, REQ-7.2](../../requirements/system_goals_and_requirements.md), [sona_architecture.md](../architecture/sona_architecture.md), [ADR-0018](../../adr/0018-signal-chain-fixtures-crate-and-whitebox-distillation.md), [ADR-0020](../../adr/0020-modular-monorepo-and-dnam-proj-container.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [ADR-0024](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md), [ADR-0025](../../adr/0025-unified-runtime-and-non-causal-trainer-attention.md), [ADR-0026](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md), [ADR-0027](../../adr/0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md), and [ADR-0028](../../adr/0028-unified-quad-lfo-control-bus-and-op-t-binding.md).
+Together these mechanisms satisfy [REQ-1.5, REQ-1.6, REQ-1.8, REQ-1.9, REQ-2.1, REQ-4.1–REQ-4.3, REQ-5.1–REQ-5.6, REQ-6.1, REQ-6.2, REQ-7.1, REQ-7.2](../../requirements/system_goals_and_requirements.md), [sona_architecture.md](../architecture/sona_architecture.md), [ADR-0018](../../adr/0018-signal-chain-fixtures-crate-and-whitebox-distillation.md), [ADR-0020](../../adr/0020-modular-monorepo-and-dnam-proj-container.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [ADR-0024](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md), [ADR-0025](../../adr/0025-unified-runtime-and-non-causal-trainer-attention.md), [ADR-0026](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md), [ADR-0027](../../adr/0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md), [ADR-0028](../../adr/0028-unified-quad-lfo-control-bus-and-op-t-binding.md), and [ADR-0029](../../adr/0029-uatt-native-trainer-architecture.md).
 
 ---
 
@@ -51,14 +52,17 @@ Together these mechanisms satisfy [REQ-1.5, REQ-1.6, REQ-1.8, REQ-1.9, REQ-2.1, 
 
 ```mermaid
 flowchart LR
-    Stems["Aligned Full-Bandwidth Stems<br/>(48 kHz Canonical Grid)"] --> P1["Pass 1: Physics & Basis Probe<br/>O(N log N) Toeplitz FIR, 0.9992 Kautz,<br/>Two-Stage #2 Op-T + #5 SSM-LFO Seed"]
-    P1 --> P2["Pass 2: Full-Subspace Trajectory Opt<br/>Phase 2A Perceiver Top-K -> Phase 2B RBA+EnvOT+FiLM AdamW<br/>-> Phase 2C Streamed L-SSBroyden -> Phase 2D STE QAT"]
-    P2 --> P3["Pass 3: Nested 4-Tier VarPro & Schur<br/>f64 MM-Cholesky + LTAS KKT<br/>+ Binary16 Coord Rounding"]
-    P3 --> P4["Pass 4: GRA Control Bus & NW-PANAMA<br/>CP1 / U_int / GRA 6,336 B + 54-D #4 Corner Active Selector"]
-    P4 --> P5["Pass 5: Host Parity & Export<br/>~25 ms 0-ULP CPU Pass + STAT + T0..T4 Audit<br/>-> .dnam-bin, v4.0 DNAM & DNPJ"]
+    Stems["Aligned Stereo Dry/Wet + R=3 Repeatability"] --> P1["Pass 1: Physics & R=3 Repeatability<br/>Toeplitz FIR, 0.9992 Kautz, #2 Op-T, #5 SSM-LFO"]
+    P1 --> P2["Pass 2A-2C: Two-Scale Trajectory Opt<br/>DryGuide Multi-Zone -> Macro 16,384-fr BPTT + Dual L-SSBroyden"]
+    P2 --> P3["Pass 3: Mid-Stage G_ERB VarPro Warm-Start<br/>Coherence-Gated Cholesky + Composite UATT Gate"]
+    P3 --> P2D["Pass 2D: Joint 4-Tier Macro STE-QAT<br/>Stop-Gradient Monotone Hinge + Frozen STAT"]
+    P2D --> P4["Pass 4: Stereo 8-Domain Stage-C + GRA<br/>Per-Stem Divergence Weights + #4 NW-PANAMA"]
+    P4 --> P5["Pass 5: Host Parity, LUFS, Safety & Export<br/>Deterministic Reference + Zero-Fallback + T0..T4"]
 ```
 
-The solver operates as a 100% black-box, fixed-shape asymptotic identifier (`REQ-1.6`, `REQ-1.9`, `ref[repo.code.universal-black-box]`) with zero external pretraining, zero circuit-specific seed templates, zero hardcoded crossover frequencies, and zero capture-time tier resizing (`ref[arch.tiers.maximize-quality-within-budget]`). All four causally nested SONA v4.0 fixed-shape tiers train at 2× oversampling (Live 2× 15-tap HB-FIR CoreOversampler, deploying identically to Master 4× via Box2) and optimize jointly in one self-contained run without external machine-learning framework dependencies (`REQ-4.1`, `REQ-5.1`, `REQ-5.2`).
+The solver operates as a 100% black-box, fixed-shape asymptotic identifier (`REQ-1.6`, `REQ-1.9`, `ref[repo.code.universal-black-box]`) with zero external pretraining, zero circuit-specific seed templates, zero hardcoded crossover frequencies, and zero capture-time tier resizing (`ref[arch.tiers.maximize-quality-within-budget]`).
+
+Every optimization and emission stage consumes one unified ground-truth stereo `(dry_l, dry_r, target_l, target_r)` signal contract and one shared empirical `RepeatabilityBaseline` (`ADR-0029`). All four causally nested SONA v4.0 fixed-shape tiers train at 2× oversampling (Live 2× 15-tap HB-FIR CoreOversampler, deploying identically to Master 4× via Box2) over a sample-rate-invariant two-scale time horizon from 85.33 ms fast basin discovery to 2.0–2.5 s macro capsule polish (`REQ-4.1`, `REQ-5.1`, `REQ-5.2`).
 
 | Solver Property | Lite / Full / Pro / Ultra Nesting (Lite ⊂ Full ⊂ Pro ⊂ Ultra) |
 | :--- | :--- |
@@ -66,23 +70,25 @@ The solver operates as a 100% black-box, fixed-shape asymptotic identifier (`REQ
 | Core Oversampling & Continuous Nonlinear Dim | Live 2× 15-tap HB-FIR `CoreOversampler` training (`Master` 4× `Box2` deployment parity); 64-frame Quad 0 inline ring; continuous subspace partitioned across CoreQuads, InterBlockTiles, SensoryQuad, Crossbar, Op-N[Pre], Kautz poles, `ro_pole_48k`, and TransportQuads |
 | ModalConvolver FIR, Kautz & ER Sparse | 32 / 48 / 96 / 128 FIR taps per channel; 8 / 12 / 24 / 32 shared Kautz pole pairs; ErSparseBank (8 Lite / 16 Full..Ultra sparse echoes) |
 | TransportQuad (Op-T v4) & SensoryQuad v4 | 1 / 2 / 3 / 4 quads = 4 / 8 / 12 / 16 delay lines with `||M_fb||_2 <= 1`, series matrix `M_series`, ±64 Hz shimmer/Doppler, Op-T loop saturator (`V_ceil = 4.0`), and SensoryQuad Log-Knee VCA (`[-5.0, +4.0]` octaves; `sense_vca_w` in `[-512.0, 512.0]`) |
-| Desktop Worker Memory & Qualification | <= 1.5 GiB desktop WebGPU (1–2 GiB worker ceiling, <= 128 MiB storage binding, <= 512 MiB WASM CPU fallback, `REQ-4.3`); `BestUntilDiminishingReturns` (`|ΔUATT| < 0.01` dB/epoch) and T0..T4 pyramid |
+| Desktop Worker Memory & Qualification | <= 1.5 GiB desktop WebGPU (1–2 GiB worker ceiling, <= 128 MiB storage binding, <= 512 MiB WASM CPU fallback, `REQ-4.3`); reordered Pass 3 ahead of Pass 2D STE-QAT, composite `|ΔUATT| < 0.01` dB/epoch convergence, and T0..T4 pyramid |
 
 Speed gained from ahead-of-time shader compilation, <= 15,360 B (15.0 KiB) WebGPU SRAM scans, persistent desktop GPU training arenas, optional hardware subgroup reductions, and Perceiver-guided 64–128-seed screening is reinvested directly into finding higher-fidelity weights inside those locked fixed shapes (`ref[arch.tiers.maximize-quality-within-budget]`).
 
 ---
 
-## 2. Five-Pass Analytical Variable-Projection & Cholesky Solver
+## 2. UATT-Native Analytical Variable-Projection & Joint QAT Solver
 
-The identification solver executes sequentially across five deterministic passes (`§2.1–§2.5`), augmented by seven non-causal offline attention mechanisms (`§2.6`), without recurrent runtime gating or circuit-template scaffolding.
+The identification solver executes sequentially across Pass 1 (`§2.1`), Pass 2A–2C (`§2.2`), reordered Pass 3 (`§2.3`), Pass 2D (`§2.4`), Pass 4 (`§2.5`), and Pass 5 (`§2.6`), augmented by seven non-causal offline attention mechanisms (`§2.7`), without recurrent runtime gating or circuit-template scaffolding.
 
-### 2.1 Pass 1 — Physics & Basis Prepass
+### 2.1 Pass 1 — Physics Probe & Empirical Repeatability Baseline
 
 `r[train.pipeline.physics-probe]`
 
-On the aligned StarCenter reference stem (`s = 0`), Pass 1 performs 100% data-driven physical identification with zero device names, control-name matching, or circuit templates (REQ-1.6, REQ-1.9). It executes once over the complete active coreset—consuming full 8.0–12.0 s StarCenter capture recordings when present ahead of compaction to extract `BLA`, even/odd nonlinear distortion products, repeatability noise variance, and Schroeder energy-decay curves.
+On the aligned StarCenter reference stem (`s = 0`), Pass 1 performs 100% data-driven physical identification with zero device names, control-name matching, or circuit templates (`REQ-1.6`, `REQ-1.9`). It executes once over the complete active coreset—consuming full 8.0–12.0 s StarCenter capture recordings when present ahead of compaction to extract `BLA`, even/odd nonlinear distortion products, `R = 3` empirical repeatability variance, and Schroeder energy-decay curves.
 
-Pass 1 persists those structured `extracted_physics` summaries directly for Pass 2 reuse without redundant probe recomputation or short-prefix truncation. It applies hybrid multi-regime alignment with causal onset verification (`ref[train.capture.alignment.multi-regime]`) and precomputes the input-only Op-P basis once on host CPU in < 0.5 ms prior to GPU buffer upload, spanning the stereo 6-pair Hilbert H1 lattice, 3-basis carrier, and mid-derived 2-stage `rsqrt_pos_nr3` T1 −1 and −2 octave tracker channels across 2× `CoreOversampler` training.
+Pass 1 persists both `extracted_physics` summaries and the empirical R = 3 `RepeatabilityBaseline` (`reg_rep_diff_e`, `reg_rep_sig_e`, per-domain repeat distances `d_rep`, or deterministic `gamma_r^2 = 1.0, d_rep = 0.0` when R = 1) for identical consumption across Passes 2A–2D, 3, 4, and 5 without recomputation or truncation.
+
+It also applies hybrid multi-regime alignment with causal onset verification (`ref[train.capture.alignment.multi-regime]`) and precomputes the input-only Op-P basis once on host CPU in < 0.5 ms prior to GPU upload across 2× `CoreOversampler` training.
 
 Next, Pass 1 estimates initial early FIR taps (32 / 48 / 96 / 128 per channel) via O(N log N) zero-padded radix-2 FFT Toeplitz autocorrelation and cross-correlation of transform length $L_{\mathrm{fft}} = 2^{\lceil \log_2(N + P) \rceil}$ with filter span $P = 128$, using biased lag estimates and diagonal ridge $10^{-6} r_x[0]$ for Levinson–Durbin stability.
 
@@ -96,11 +102,13 @@ Whenever no dynamic modulation is active (`!mod_detected`), Pass 1 runs post-mod
 
 In parallel, Pass 1 executes Attention Mechanism #5 (4-pole 25 Hz anti-aliasing filtered `SSM-LFO` seeder over 4 normalized observables, extracting up to 4 modulation peaks <= 16 Hz and bipolar ±64 Hz shimmer/Doppler sign preserving +1.5 Hz), initializing `ramp_rate_hz`, `lfo_base_hz`, complementary grain phases, `freeze_mix`, `tank_dry_mix`, `sigma_sat` ceiling (`V_ceil = 4.0`), and 4-lane Q0.32 phasor frequencies across signed [-0.49 * fs, +0.49 * fs] (`ref[train.audit.phase1.clamp-stability]`).
 
-### 2.2 Pass 2 — Population Screening & Full-Subspace Trajectory Optimization
+### 2.2 Pass 2A–2C — Two-Scale Population Screening, Adaptive-Dual Trajectory Optimization & Macro-Capsule Polish
 
 `r[train.pipeline.backbone-trajectory-opt]`
 
-Pass 2 jointly trains all fixed-shape Matryoshka tiers inside the pure 2×2 VM topology on StarCenter and extreme corner stems when present. Unlike restricted low-dimensional subsets, Pass 2 partitions every continuous parameter cleanly into an uncoupled nonlinear vector $\boldsymbol{\theta} \in \mathbb{R}^{D_\theta}$ and strictly linear-in-output VarPro readout weights $\boldsymbol{\alpha} \in \mathbb{R}^{D_\alpha}$.
+Pass 2A–2C jointly trains all fixed-shape Matryoshka tiers inside the pure 2×2 VM topology on StarCenter and representative off-center control stems when present. Every loss evaluation constructs its `DryGuide` strictly from the aligned dry stimulus (`0.5 * (in_l + in_r)` for dual-input stereo, `in_l` for single-input, never wet target signals).
+
+It consumes Pass 1's empirical `RepeatabilityBaseline` (`ADR-0029`, defaulting deterministically to `gamma_r^2 = 1.0`, `d_rep = 0.0` when `R = 1`). Unlike restricted subsets, continuous optimization partitions parameters cleanly into nonlinear weights $\boldsymbol{\theta} \in \mathbb{R}^{D_\theta}$ and linear readout weights $\boldsymbol{\alpha} \in \mathbb{R}^{D_\alpha}$.
 
 Inactive trailing `TransportQuad` blocks remain muted (`active_opt_quad_count`). Any quad seeded purely as passive LTI feed-forward unlocks only its active delay, input gain, wet taps, and `tank_dry_mix` while locking feedback, modulation, scattering, allpass diffusion, and `opt_to_lr` at zero.
 
@@ -136,24 +144,40 @@ $$c_{\min} = 1 - r_{\max}, \qquad c_{\max} = 1 - r_{\min}, \qquad r_{\mathrm{cl}
 
 $$v_{\mathrm{asinh}}(u) = s\sinh\big(c(2\sigma(u) - 1)\big), \qquad t = \tanh(u / 2) = 2\sigma(u) - 1, \qquad \frac{\partial v_{\mathrm{asinh}}}{\partial u} = \frac{s c}{2}\cosh(c t)(1 - t^2)$$
 
-**Four-Phase Optimization Schedule (Phase 2A..2D):** Trajectory optimization progresses through four deterministic phases over 2.0–2.5 s (96,000–120,000 frames at 48 kHz) capsules inside <= 15,360 B (15.0 KiB) workgroup SRAM:
+**Sample-Rate-Invariant Two-Scale Horizon (`Pass 2A–2C`):** Trajectory optimization progresses across two physical time scales that scale linearly with sample rate `f_s` inside <= 15,360 B (15.0 KiB) workgroup SRAM (`ADR-0029`). Scale 1 (Pass 2A–2B) runs `K_win = 3` stratified 85.33 ms windows (`N_fast = clamp(round(0.08533 * fs), 2048, 16384)`, i.e., 4,096 frames at 48 kHz) chosen strictly on dry `DryGuide` across Zone 1, Zone 2, and Zone 3 while masking slow < 24 Hz terms.
+
+Scale 2 (Pass 2C and `§2.4`) runs a full-capture macro capsule `N_macro = min(N_active, round(2.0 * fs))` (65,536–120,000 frames at 48 kHz; capped at 24,000 frames in fast threshold-stop mode) partitioned into contiguous 16,384-frame streaming chunks (~64 KiB/chunk boundary state, `O(C_chunk)` peak activation RAM) feeding one full-capsule `MinPhaseErbletBank` forward and backward pass (<= 1.5 GiB WebGPU / <= 512 MiB WASM CPU fallback).
 
 | Phase | Method & Budget | Normative Optimization Contract |
 | :--- | :--- | :--- |
-| **Phase 2A** | **Attention Mechanism `#6`** (`Perceiver IO` / Latent Cross-Attention Top-`K = 4`) | Scores 64–128 Sobol and physics-seeded candidates paired with exact host VarPro readout projection (< 30 ms), advancing the Top K = 4 diverse basins (desktop and browser) |
-| **Phase 2B** | Chunked TBPTT AdamW + `#1 RBA` + `#3 EnvOT` + `#7` Cross-Stem Contrastive `FiLM` | Evaluates 2,048–4,096-frame warm-state-carried chunks using AdamW (`beta1 = 0.9`, `beta2 = 0.999`, `eps = 1e-8`, global `u`-norm clip 10.0, cosine LR `3e-3 -> 1e-4`), pairing noise-floored `#1 RBA`, macro `#3 EnvOT / TF-Sinkhorn`, and `#7` Cross-Stem Contrastive `FiLM` Disentanglement Attention (batching `K_rep = min(S - 1, 12)` non-`StarCenter` control stems on `wg_y = K_rep`, optimizing `theta_base + delta_phi_s` with `delta_phi_0 == 0` and tapered `1.5-entmax` `L_disent` tapering to 0 before Phase 2C `L-SSBroyden`) with VarPro refresh every 20–25 steps |
-| **Phase 2C** | Time-Block Streamed Full-Batch Diagonal `L-SSBroyden` (`m = 16..32`) | Refines continuous weights over 16,384-frame streamed 2× time-blocks using Limited-Memory Self-Scaled Broyden with diagonal preconditioning inside desktop `REQ-4.3` budgets (`<= 1.5 MiB` history; dense SSBroyden when `D_theta <= 512`), clamped `tau_k in [1e-3, 1e3]`, Strong Wolfe line search (`c1 = 1e-4`, `c2 = 0.9`, max 8 evals), and `s^T y > 1e-10 * ||s|| ||y||` |
-| **Phase 2D** | Wire-Precision-Aware STE Binary16 QAT Polish | Executes 8–24 line-search-free STE Adam steps anchored at the binary16-snapped continuous optimum for monotone non-regression, quantizing strictly retained binary16-wire fields (`REQ-8.5` cores, tiles, `W_ro`, `GRA` deltas) while keeping binary32 fields unquantized |
+| **Phase 2A** | **Attention Mechanism `#6`** (Perceiver IO Top-`K = 4`) & Linear Gate | Scores 64–128 Sobol and physics seeds across `K_win = 3` dry-`DryGuide` fast windows (< 30 ms VarPro projection); locks `linear_only = true` iff `phase_lock_db <= -22.0` (coherent), `dyn_env_db <= 0.25`, `skew_amp_err <= 0.05`, `am_mod_db <= 0.25`, and `fm_cents <= 3.0` hold simultaneously |
+| **Phase 2B** | Chunked TBPTT AdamW + `#1 RBA` + `#3 EnvOT` + `#7` Contrastive `FiLM` | Evaluates `K_win = 3` dry-stratified `N_fast` windows using AdamW (`beta1 = 0.9`, `beta2 = 0.999`, `eps = 1e-8`, `u`-norm clip 10.0, cosine LR `3e-3 -> 1e-4`), pairing `#1 RBA`, `#3 EnvOT`, and `#7` Contrastive `FiLM` (`K_rep = min(S - 1, 12)` stereo-`DryGuide` stems + active control-lane leverage) |
+| **Phase 2C** | Streaming 16,384-Frame Macro-Capsule Dual `L-SSBroyden` (`m = 16..32`) | Refines continuous weights over `N_macro` via 16,384-frame streamed chunks (`<= 1.5 MiB` history; dense when `D_theta <= 512`), clamped `tau_k in [1e-3, 1e3]`, Strong Wolfe (`c1 = 1e-4`, `c2 = 0.9`, max 8 evals), `s^T y > 1e-10 * ||s|| ||y||`, and outer-boundary dual updates |
+| **Pass 2D (`§2.4`)** | Joint 4-Tier Macro STE Binary16 QAT & Monotone Hinge | Runs *after* reordered `§2.3 Pass 3` `G_ERB` warm-start; jointly optimizes nested wire-snapped binary16 tiers over `N_macro` with stop-gradient monotone hinge and contracts frozen-feature 256 × 256 `uplo='U'` `STAT` |
 
-Under the non-quadratic composite perceptual objective $\mathcal{L}_{\mathrm{comp}}(\boldsymbol{\theta}, \boldsymbol{\alpha})$ in Phase 2C, $\partial_{\boldsymbol{\alpha}} \mathcal{L}_{\mathrm{comp}} \ne \mathbf{0}$ even at the L2 VarPro optimum $\boldsymbol{\alpha}^*(\boldsymbol{\theta})$. Consequently, Phase 2C never assumes a zero L2 envelope residual on composite perceptual losses.
+Under the non-quadratic composite perceptual objective $\mathcal{L}_{\mathrm{comp}}(\boldsymbol{\theta}, \boldsymbol{\alpha})$ in Phase 2C, $\partial_{\boldsymbol{\alpha}} \mathcal{L}_{\mathrm{comp}} \ne \mathbf{0}$ even at the L2 VarPro optimum $\boldsymbol{\alpha}^*(\boldsymbol{\theta})$. Consequently, Phase 2C executes alternating block-coordinate `L-SSBroyden`—holding $\boldsymbol{\alpha}$ fixed across 15–25 diagonally preconditioned quasi-Newton steps ahead of a composite-UATT-gated refresh and history reset, or optimizing $(\boldsymbol{\theta}, \boldsymbol{\alpha})$ jointly.
 
-Instead, Phase 2C executes alternating block-coordinate `L-SSBroyden`—holding $\boldsymbol{\alpha}$ fixed across 15–25 diagonally preconditioned quasi-Newton steps ahead of a monotone-gated VarPro refresh and history reset, or optimizing $(\boldsymbol{\theta}, \boldsymbol{\alpha})$ jointly inside each block—or adds the one-backsolve implicit-function correction reusing factored Cholesky $\mathbf{R}$.
+All perceptual loss breakdowns expose exact unweighted scalar terms in `raw` (`UattDomainRawLoss`) alongside multiplier weights, so diagnostic `PhaseLock_dB` always equals `10 * log10(max(raw_phase_lock, 1e-12))` (or -120.0 when inactive) independent of `w_phase_lock`.
 
-With homotopy progress $p \in [0, 1]$ and $h(p) = \frac{1}{2}(1 - \cos(\pi p))$, Phase 2B minimizes the `UattLossEvaluator` composite over the Minimum-Phase 36-ERB ERBlet filterbank (`ADR-0027`), augmented by **Attention Mechanism `#1`** (2D Residual-Band Attention over 36 bands × 4 time regimes) and **Attention Mechanism `#3`** (macro Envelope Optimal Transport and 64×32 TF-Sinkhorn) alongside repeatability noise-floor weighting (`ref[qual.uatt.repeatability]`):
+Phase 2A–2C and Pass 2D replace single-take 3-bin coherence heuristics with empirical macro-region coherence $\gamma_r^2$, smooth $C^1$ ramp $g_{\mathrm{coh}}$ over $[0.15, 0.25]$, empirical `skew_gate = max(1.0 - mean_gamma_phase, 0.05)`, and per-domain smooth $C^1$ repeatability excess $\phi_{\mathrm{ex}}$ (`ADR-0029`):
 
-$$\mathcal{L}_{\mathrm{uatt}} = w_{\mathrm{phase}}(p)\mathcal{L}_{\mathrm{phase}}^{\gamma^2} + w_{\mathrm{env}}(p)\mathcal{L}_{\mathrm{ERB-M/S}}^{\mathrm{zone+2D-RBA}} + w_{\mathrm{mod}}(p)\mathcal{L}_{\mathrm{Mod(AM+IF+ILD+Spin)}} + w_{\mathrm{ot}}(p)\mathcal{L}_{\mathrm{ERB-SpecOT+EnvOT}} + w_{\mathrm{asym}}(p)\mathcal{L}_{\mathrm{skew+dskew}}^{1-\gamma^2} + w_{\mathrm{oob}}\mathcal{L}_{\mathrm{sub+ult}}$$
+$$\gamma_r^2 = \mathrm{clamp}\left(1 - \frac{0.5 E_{\mathrm{rep},r}}{\max(S_{\mathrm{rep},r}, \epsilon_{\mathrm{floor}})}, 0, 1\right), \qquad g_{\mathrm{coh}}(\gamma_r^2) = \frac{1}{2}\left(1 - \cos\left(\pi \mathrm{clamp}\left(\frac{\gamma_r^2 - 0.15}{0.10}, 0, 1\right)\right)\right)$$
 
-Weights transition smoothly from early envelope and spectral shaping toward phase-locked waveform convergence whenever target stems exhibit coherent phase where $\gamma_{\text{phase}}^2 > 0.15$, while incoherent LFO-modulated stems naturally focus loss weight onto phase-invariant spectral, envelope, skew, modulation, stereo, and bispectral terms:
+$$\phi_{\mathrm{ex}}(e_d; f_d, \epsilon_s) = e_d \quad (f_d \le 0), \qquad \phi_{\mathrm{ex}}(e_d; f_d, \epsilon_s) = \frac{1}{2}\left((e_d - f_d) + \sqrt{(e_d - f_d)^2 + \epsilon_s^2}\right) - \frac{1}{2}\left(-f_d + \sqrt{f_d^2 + \epsilon_s^2}\right) \quad (f_d > 0)$$
+
+$$\mathcal{L}_{t,\mathrm{uatt}} = \sum_{d \in \mathcal{D}_{\mathrm{active}}} w_{t,d}^{(k)} \phi_{\mathrm{ex}}\left(\mathcal{L}_{t,d}^{\mathrm{raw}}; f_{d,\mathrm{sq}}, \epsilon_{s,\mathrm{sq}}\right)$$
+
+Whenever $f_d \le 0$ (matching deterministic or `R = 1` targets), $\phi_{\mathrm{ex}}$ evaluates as the exact identity $e_d$ with zero attenuation of deterministic gradients. For linear metrics, $f_d = \chi_{\mathrm{guard}} d_{\mathrm{rep},d}$ and $\epsilon_s = 0.05 \tau_{\mathrm{Ultra},d}$.
+
+When $\phi_{\mathrm{ex}}$ gates squared domain residuals $\mathcal{L}_{t,d}^{\mathrm{raw}}$ at variance scale $\tau_{t,d}^2$, both the guard floor $f_{d,\mathrm{sq}}$ (converted from linear `RepeatabilityBaseline` distances into the matching squared residual units) and $\epsilon_{s,\mathrm{sq}} = 0.05 \tau_{\mathrm{Ultra},d}^2$ MUST match the squared units of $\mathcal{L}_{t,d}^{\mathrm{raw}}$.
+
+Active domains normalize via $r_{t,d} = \mathcal{L}_{t,d}^{\mathrm{raw}} / \tau_{t,d}^2$, where every domain budget variance $\tau_{t,d}^2$ is computed in the **exact physical unit** of $\mathcal{L}_{t,d}^{\mathrm{raw}}$ (for example, `am_mod_db(t)^2` in $\mathrm{dB}^2$ for `mod_am`, without applying a spurious $(\ln 10 / 10)^2$ factor to already-decibel residuals).
+
+Multiplicative dual shares update via bounded entropic mirror ascent with $\eta_{\mathrm{dual}} = 0.25$ and active-mask projection $\Pi_{\Delta_{\mathrm{cap}}}$ onto the bounded capped simplex satisfying $\sum_{d \in \mathcal{D}_{\mathrm{active}}} \pi_{t,d}^{(k+1)} = 1$ with $\pi_{t,d}^{(k+1)} \in [\pi_{\min}, \pi_{\max}] = [0.015, 0.45]$ whenever $\lvert \mathcal{D}_{\mathrm{active}} \rvert \pi_{\max} \ge 1$, and $\pi_{t,d}^{(k+1)} = 0$ for inactive $a_d = 0$, **strictly at outer block boundaries** followed by `L-SSBroyden` history reset, while weights remain frozen inside every Strong Wolfe line search:
+
+$$\mathrm{UattScore}_t(\theta) = 10 \log_{10}\left(\frac{1}{\lvert \mathcal{D}_{\mathrm{active}} \rvert} \sum_{d \in \mathcal{D}_{\mathrm{active}}} r_{t,d}(\theta) + 10^{-12}\right), \qquad \tilde{\pi}_{t,d}^{(k+1)} = a_d \pi_{t,d}^{(k)} \exp\left(\eta_{\mathrm{dual}} \mathrm{clamp}\left(\ln\max(r_{t,d}^{(k)}, 10^{-3}), -2.0, 2.0\right)\right)$$
+
+$$\boldsymbol{\pi}_t^{(k+1)} = \Pi_{\Delta_{\mathrm{cap}}}\left(\tilde{\boldsymbol{\pi}}_t^{(k+1)}; \mathcal{D}_{\mathrm{active}}, \pi_{\min}, \pi_{\max}\right), \qquad w_{t,d}^{(k+1)} = \frac{\pi_{t,d}^{(k+1)}}{\tau_{t,d}^2}$$
 
 | Composite Loss Term | Canonical Mathematical Formulation (Evaluated Post-Warmup) |
 | :--- | :--- |
@@ -164,7 +188,9 @@ Weights transition smoothly from early envelope and spectral shaping toward phas
 | **`5-View Skew` (`Skew_amp`, `Skew_slope`)** | `(1 - gamma^2)`-gated `Zone >= 1` signed amplitude skewness `S_amp(v) = mu_3(v)/sigma(v)^3` and time-domain sample-difference slope skewness `S_slope(v) = mu_3(Delta v)/sigma(Delta v)^3` across fullband plus 4 uniform overlapping ~3.3-octave C¹ raised-cosine log-registers (`[20-250, 120-1500, 600-6000, 2400-min(20_000, 0.48 fs)] Hz` via 2 paired real-IFFTs/FFTs, `ref[qual.uatt.eight-domains]`) |
 | **Subsonic, Ultrasonic & Zwicker** | Subsonic < 20 Hz DC drift bound, Ultrasonic > 20 kHz stopband excess penalty (`[20 kHz, f_s/2]` when `f_s > 40 kHz`), and Zwicker specific-loudness masking bounds (-27 / -10 dB/ERB spreading, -18 dB tone offset, -75 dB floor, `ref[qual.eval.thermal-hiss]`) |
 
-Phase 2D STE forward rounding applies IEEE-754 binary16 RNE strictly to parameters quantized on binary16 wire or hydrated storage (REQ-8.5). Retained binary16 targets cover CoreQuad binary16 lanes (excluding `rect_sign_mask`, with Block 0 `svf_k_nl` in [0.0, 16.0] and Blocks 1..3 fixed `0x0000`), Front SVF `front_svf_k_fp16` and `front_c_{lp,bp,u}_fp16`, tile `w_even_4x4_fp16` and `w_lru_4x4_fp16`, and Op-T v4 binary16 fields (Arena 0 `tank_dry_mix_fp16`, wet taps, M_series, and loop mixes).
+Pass 2D STE forward rounding applies IEEE-754 binary16 RNE strictly to parameters quantized on binary16 wire or hydrated storage (`REQ-8.5`). Retained binary16 targets cover CoreQuad binary16 lanes (excluding `rect_sign_mask`, with Block 0 `svf_k_nl` in [0.0, 16.0] and Blocks 1..3 fixed `0x0000`).
+
+They also cover Front SVF `front_svf_k_fp16` and `front_c_{lp,bp,u}_fp16`, tile `w_even_4x4_fp16` and `w_lru_4x4_fp16`, and Op-T v4 binary16 fields (`tank_dry_mix_fp16`, wet taps, `M_series`, and loop mixes).
 
 They also cover SensoryQuad and Crossbar binary16 tables (plus all tiers' `opt_to_lr`: Lite hydrated binary16 and Full..Ultra binary16 wire), readout weights (`W_ro_head` split between odd/even/Kautz/ER + 8 scalar gains), and `PrefixOverride` intermediate binary16 FIR/Kautz bands. Every non-hydrated binary32 field (Front SVF `front_svf_g`, CoreQuad poles, `w_odd_4x4`, Op-N[Pre] v4, TransportQuad delays/rates/poles, SensoryQuad poles, base/prefix/delta FIR and Kautz poles, `ErSparseBank` `onset_delay_samp`, and `ro_pole_48k`) stays unquantized.
 
@@ -173,38 +199,46 @@ They also cover SensoryQuad and Crossbar binary16 tables (plus all tiers' `opt_t
 | Multi-Tier Strategy | Normative Initialization, Loss Scaling & Conflict Projection Rules |
 | :--- | :--- |
 | **Progressive Expansion (`[1,1,1,1]..[3,3,2,2]` + `[1,2,2,3]` Front SVF = 4+1 -> 6+2 -> 8+2 -> 10+3 quads)** | Zero-initializes every new InterBlockTile whose destination quad lies in an existing lower tier across uniform 2× 15-tap HB-FIR tiers, allowing nonzero init only on newly added quads while solving nested tier readouts (5 -> 13 -> 24 -> 37 tiles) |
-| **Joint 4-Tier Matryoshka Refinement** | Optimizes log-scaled tier losses `tilde(L)_t = ln(L_t(theta, alpha_t*(theta)) + 1e-8)` weighted by `(0.15, 0.20, 0.25, 0.40)`, evaluating each tier with its own nested VarPro readout and per-tier crossbar coupling block (`phasor_stereo_phase` = 0 at Lite) |
+| **Joint 4-Tier Matryoshka Refinement** | Optimizes log-scaled tier losses `ln(sum_d w_{t,d} raw_{t,d} + 1e-8)` weighted by `(0.15, 0.20, 0.25, 0.40)` alongside Pass 2D's stop-gradient monotone hinge (`§2.4`), evaluating each tier with its own nested readout and crossbar block (`phasor_stereo_phase` = 0 at Lite) |
 | **Arena-Scoped Deterministic PCGrad** | Applies strictly during first-order AdamW updates (never inside L-SSBroyden), projecting conflicting gradients on Arena 0 shared weights in order 0 -> 1 -> 2 -> 3, Arena 1 across {Full, Pro, Ultra}, and Arena 2 Ultra against Pro while leaving Arena 3 and readouts unprojected |
 
-Continuous optimization terminates on `BestUntilDiminishingReturns` (`|ΔUATT| < 0.01` dB/epoch), permanently snapping binary16-wire parameters ahead of Pass 3 while archiving 2.0–2.5 s `INPC`/`STMC` capsules (`ref[container.proj.inpc-capsule]`, `ref[container.proj.stmc-capsule]`).
+Candidate acceptance uses unweighted composite `UattScore` across nested tiers (<= 0.25 dB Ultra regression and zero already-passing Ultra domain exceeding ratio 1.25, eliminating scalar PhaseLock vetoes). Continuous Pass 2C optimization terminates on `|ΔUATT_Score_3| < 0.01` dB/epoch across outer macro blocks (`ref[qual.tiers.floors-not-stopping-criteria]`), handing continuous weights to §2.3 ahead of §2.4 and archiving 2.0–2.5 s `INPC`/`STMC` capsules (`ref[container.proj.inpc-capsule]`, `ref[container.proj.stmc-capsule]`).
 
-### 2.3 Pass 3 — Nested 4-Tier VarPro Subspace & Schur Re-Balancing
+### 2.3 Pass 3 — Reordered Mid-Stage Nested 4-Tier `G_ERB` VarPro Warm-Start & Schur Re-Balancing
 
 `r[train.pipeline.nested-varpro-schur]`
 
-Pass 3 builds its feature Gram matrices over the permanently binary16-snapped core, crossbar, and Op-T v4 trajectories.
+Pass 3 executes **after Pass 2C and before Pass 2D** as a mid-stage analytical linear-readout warm-start over continuous Pass 2C core, crossbar, and Op-T v4 trajectories, without permanent binary16 snapping prior to Pass 2D and deferring final `STAT` contraction to `§2.4` (`ADR-0029`).
 
-It jointly solves the nested LinearReadout subspace (`W_ro_head`, `pre_conv`, `direct_s2`, `ErSparseBank` taps, linear `opt_to_lr` hydrated as binary16 across Lite..Ultra) and DBRM `ro_pole_48k` tilt/shelf basis alongside crossbar conditioning (REQ-5.1, REQ-5.2, REQ-8.5).
+It jointly solves the nested LinearReadout subspace (`W_ro_head`, `pre_conv`, `direct_s2`, `ErSparseBank` taps, linear `opt_to_lr`) and DBRM `ro_pole_48k` tilt/shelf basis alongside crossbar conditioning (`REQ-5.1`, `REQ-5.2`). After host float64 Cholesky/Schur and LTAS KKT solves yield post-KKT optimum $\mathbf{w}_{\mathrm{cont}}$, two cyclic Gauss–Seidel sweeps over $(\mathbf{G} + \boldsymbol{\Lambda})$ maintain residual $\mathbf{r} = (\mathbf{G} + \boldsymbol{\Lambda})(\mathbf{w} - \mathbf{w}_{\mathrm{cont}})$ for binary16/binary32 coordinate conditioning.
 
-After the host float64 Cholesky/Schur and LTAS KKT solve yielding post-KKT continuous optimum $\mathbf{w}_{\mathrm{cont}}$, two cyclic Gauss–Seidel sweeps over $(\mathbf{G} + \boldsymbol{\Lambda})$ maintain residual $\mathbf{r} = (\mathbf{G} + \boldsymbol{\Lambda})(\mathbf{w} - \mathbf{w}_{\mathrm{cont}})$ initialized to zero at $\mathbf{w} = \mathbf{w}_{\mathrm{cont}}$ (preserving KKT multipliers).
+Accumulated tier-prefix normal equations $\mathbf{G}_{1:D_T, 1:D_T} + \boldsymbol{\Lambda}_{D_T}$ are solved via IEEE-754 float64 Cholesky factorization and Schur-complement prefix re-balancing so Lite, Full, Pro, and Ultra each achieve balanced analytical readout warm-starts without separate per-tier jobs.
 
-First, binary16-wire and hydrated columns (`W_ro_head`, `direct_s2`, `pre_conv`, all tiers' `opt_to_lr`, and binary16 prefix overrides) update via $w_j \gets \mathrm{fp16}_{\mathrm{RNE}}\big(w_j - r_j / (G_{jj} + \Lambda_{jj})\big)$. Unquantized binary32 FIR, `ErSparseBank`, and Kautz columns then compensate via $w_j \gets w_j - r_j / (G_{jj} + \Lambda_{jj})$, falling back to direct snap if its quadratic error $(\mathbf{w} - \mathbf{w}_{\mathrm{cont}})^\top (\mathbf{G} + \boldsymbol{\Lambda})(\mathbf{w} - \mathbf{w}_{\mathrm{cont}})$ is lower and re-projecting damped KKT if tilt bounds exceed.
-
-Accumulated tier-prefix normal equations $\mathbf{G}_{1:D_T, 1:D_T} + \boldsymbol{\Lambda}_{D_T}$ are solved via IEEE-754 float64 Cholesky factorization and Schur-complement prefix re-balancing so Lite, Full, Pro, and Ultra each achieve optimal spectral balance without separate per-tier jobs.
-
-When target phase coherence exceeds $\gamma_{\text{phase}}^2 > 0.15$ (`m >= 256`), Pass 3 constructs a zero-phase 36-band ERB whitening response $W(f)$ normalized to preserve target energy, $\Vert y_W \Vert_2 = \Vert y \Vert_2$, over the target power spectrum $P_{t,k}$ and noise floor $P_{n,k}$, clamped by a 0.05 peak notch floor $\varepsilon_{\text{band}} = 0.05^2 P_{\max} + 10^{-18}$ and macro-region coherence mask $g_k \in \lbrace 0, 1 \rbrace$:
+When empirical phase coherence exceeds $\gamma_{\text{phase}}^2 > 0.15$ (`m >= 256`), Pass 3 constructs a zero-phase 36-band ERB whitening response $W(f)$ normalized to preserve target energy, $\Vert y_W \Vert_2 = \Vert y \Vert_2$, over the target power spectrum $P_{t,k}$ and noise floor $P_{n,k}$, clamped by a 0.05 peak notch floor $\varepsilon_{\text{band}} = 0.05^2 P_{\max} + 10^{-18}$ and macro-region coherence mask $g_k \in \lbrace 0, 1 \rbrace$:
 
 $$W_0(f) = \sqrt{\sum_{k=0}^{35} \frac{g_k}{\max(P_{t,k} + P_{n,k},\ \varepsilon_{\text{band}})} \lvert F_k(f) \rvert^2 + \alpha_{\text{oob,lf}}\lvert F_{<20\text{Hz}}(f) \rvert^2 + \alpha_{\text{oob,hf}}\lvert F_{>f_{\mathrm{hi}}}(f) \rvert^2}, \qquad \mathbf{G}_{\text{ERB}} = \mathbf{F}_W^\top \mathbf{F}_W, \qquad \text{rhs}_{\text{ERB}} = \mathbf{F}_W^\top \mathbf{y}_W$$
 
-Paired real-FFT filtering projects both columns and target into $(\mathbf{F}_W, \mathbf{y}_W)$ for `uplo='U'` Cholesky readout solving, pole sweeps, and binary16 coordinate rounding, while unwhitened post-warmup features stay intact for exact `.dnam-proj` `STAT` `uplo='U'` parity (`REQ-5.3`, `ref[container.proj.stat-uplo-u]`).
+Paired real-FFT filtering projects both columns and target into $(\mathbf{F}_W, \mathbf{y}_W)$ for `uplo='U'` Cholesky readout solving and pole sweeps. When `mean_gamma_phase <= 0.15` or the repeatability profile is incoherent, Pass 3 is a clean no-op preserving Pass 2C UATT readouts (`w_ro`, `ro_pole_48k`, pre-convolution, `direct_s2`, FIR, and Kautz) without sample-aligned waveform overwrite.
 
-When $\gamma_{\text{phase}}^2 \le 0.15$ or the repeatability profile is incoherent, Pass 3 preserves Pass-2 UATT readouts (`w_ro`, `ro_pole_48k`, pre-convolution, `direct_s2`, FIR, and Kautz) without sample-aligned waveform Cholesky overwrite, still emits unwhitened `STAT` statistics, and gates strictly on ERBlet LTAS tone and dynamics envelope error with Domain 7 disabled.
+When coherent, Pass 3 evaluates the analytical candidate on the full macro capsule against the Pass 2C baseline using unweighted 8-Domain `UattScore` (never bare MSE). It commits Pass 3 readouts strictly if composite `UattScore` improves or remains within 0.10 dB while reducing readout condition number, otherwise keeping Pass 2C readouts for Pass 2D.
 
-Host ERBlet KKT polish evaluates paired real-FFT 36-ERB projections (`ref[qual.uatt.erblet-frame]`), excludes Schoukens-Pintelon Law 0.C notch gaps below 5% peak basis amplitude, short-circuits immediately when `G_ERB` meets [0.20, 0.05, 0.03, 0.02] dB across Lite..Ultra, and otherwise refines spectral tilt without regressing dynamics or coherent phase lock (`ref[qual.tiers.floors-not-stopping-criteria]`).
+Host ERBlet KKT polish evaluates paired real-FFT 36-ERB projections (`ref[qual.uatt.erblet-frame]`), excludes Schoukens-Pintelon Law 0.C notch gaps below 5% peak basis amplitude, short-circuits immediately when `G_ERB` meets [0.20, 0.05, 0.03, 0.02] dB across Lite..Ultra, and otherwise refines spectral tilt without regressing dynamics or coherent phase lock (`ref[qual.tiers.floors-not-stopping-criteria]`). Post-VarPro copy-inheritance fallback is retired in favor of joint 4-tier `Pass 2D` monotone QAT (`§2.4`).
 
-When adjacent tiers share the same basis and reconstructed tier outputs pass cached UATT fast-cert evaluation (`phase_lock_db`, `tone_ltas_db`, `dyn_env_db`), upper-tier inheritance copies zero-padded lower-tier weights into the child whenever the child fails to improve `phase_lock_db`, `tone_ltas_db`, or `dyn_env_db` beyond the complexity-scaled margin (3.01 dB / 0.50 step under deep accuracy, else `clamp(0.004 * delta_dim, 0.09, 0.36)` dB), keeping holdout tiers monotone without raw NESR floor gates (`ref[qual.tiers.floors-not-stopping-criteria]`).
+### 2.4 Pass 2D — Joint 4-Tier Macro STE-QAT, Differentiable Monotone Hinge & Frozen STAT
 
-### 2.4 Pass 4 — Gated Rational Attention Control Bus, `CP1` & `NW-PANAMA` Identification
+`r[train.pipeline.joint-qat-monotone-and-stat]`
+
+Pass 2D jointly refines core, tile, modal, transport, and readout weights together across all nested tier prefixes `0..=max_tier` at exact wire-snapped `binary16` precision over the full macro capsule (`N_macro`). Every retained `binary16` wire field follows the exact `binary16` vs `binary32` target partition (`§2.2`, `REQ-8.5`).
+
+Using common-scale dimensionless residuals $\tilde{m}_{t,d} = \mathcal{L}_{t,d}^{\mathrm{raw}}(\hat{\theta}_{\mathrm{wire}}) / \tau_{3,d}^2$ anchored to Ultra budget $\tau_{3,d}^2$, Pass 2D minimizes the joint 4-tier log-loss plus a smooth **stop-gradient adjacent-tier monotone hinge** with $\mu_{\mathrm{mono}} = 2.0$ and $\delta_{\mathrm{margin}} = 0.02$:
+
+$$\mathcal{J}_{\mathrm{P2D}}(\hat{\theta}_{\mathrm{wire}}) = \sum_{t=0}^{3} w_t \ln\left(\sum_{d \in \mathcal{D}_{\mathrm{active}}} w_{t,d}^{(k)} \mathcal{L}_{t,d}^{\mathrm{raw}}(\hat{\theta}_{\mathrm{wire}}) + \epsilon_{\log}\right) + \mu_{\mathrm{mono}} \sum_{t=1}^{3} \sum_{d \in \mathcal{D}_{\mathrm{active}}} \left[\max\left(0, \tilde{m}_{t,d} - \mathrm{sg}(\tilde{m}_{t-1,d}) + \delta_{\mathrm{margin}}\right)\right]^2$$
+
+Treating $\tilde{m}_{t-1,d}$ via stop-gradient $\mathrm{sg}(\cdot)$ ensures the hinge derivative $(2\mu_{\mathrm{mono}} / \tau_{3,d}^2) \max(0, \tilde{m}_{t,d} - \tilde{m}_{t-1,d} + \delta_{\mathrm{margin}}) \ge 0$ folds analytically into per-domain weights prior to one ERBlet backward pass (`Arena-Scoped PCGrad`), so upper tiers never degrade lower tiers. Best wire-snapped state selection uses lexicographic ordering on `(monotone_violation_count, composite_matryoshka_uatt_score)`.
+
+Immediately after Pass 2D converges and snaps final wire parameters, the solver executes `extract_stat_256d_gram` once on the frozen post-Pass 2D wire-snapped features to emit the exact unwhitened 256 × 256 `uplo='U'` `STAT` sufficient-statistic payload (267,264 B `PROJ_STAT_BYTES_ULTRA`) and `DNAM-GRAM-INPUT-V3` digest (`REQ-5.3`, `ref[container.proj.stat-uplo-u]`).
+
+### 2.5 Pass 4 — Stereo Divergence-Driven 8-Domain Control Bus, `CP1` & `NW-PANAMA`
 
 `r[train.pipeline.control-projection-fit]`
 
@@ -218,47 +252,53 @@ Every active dispatch weight targeting core/modal/transport slots (excluding wat
 
 In parallel, Pass 4 updates the active corner recommender via **Attention Mechanism `#4`** (54-D `NW-PANAMA`, expanding 38-D telemetry with 16-D harmonic/spectral/modulation features under `N_int >= 2` LOOCV validation) to prioritize maximally informative physical corner captures without redundant grids.
 
-When off-center `STMC` stems exhibit at least 0.75 dB inter-stem 36-band Glasberg–Moore ERBlet spectral spread (`MIN_SPECTRAL_SHAPE_SPREAD_DB`), Pass 4 configures a data-driven 4-block Arena 0 partition-of-unity TPT-SVF plus `tone_dir` `ControlBus` v4 spectral shaping bounded inside 300..6,500 Hz. Dedicated `AlgADAA1(4096, NR3)` lanes feed `pre_conv` with zero unmodulated bypass, always evaluating pure linear vs 1×/2× hybrid candidates under cached UATT fast-cert comparison (phase-lock, 36-band LTAS, and dynamic envelope across Lite and Ultra, zero floor-based early exits per `ref[qual.tiers.floors-not-stopping-criteria]`).
+When off-center `STMC` stems exhibit at least 0.75 dB inter-stem 36-band Glasberg–Moore ERBlet spectral spread (`MIN_SPECTRAL_SHAPE_SPREAD_DB`), Pass 4 configures a data-driven 4-block Arena 0 partition-of-unity TPT-SVF plus `tone_dir` directional spectral shaping bounded inside 300..6,500 Hz. Dedicated `AlgADAA1(4096, NR3)` lanes feed `pre_conv` with zero unmodulated bypass, evaluating pure linear vs 1×/2× hybrid spectral-bus candidates strictly by composite repeatability-budget `UattScore` across Lite and Ultra (zero brittle scalar cutoffs or floor early exits per `ref[qual.tiers.floors-not-stopping-criteria]`).
 
-Pass 4 also fits Quad-LFO envelope speed-transition inertia (`tau_up`, `tau_dn`) quantized to `LOG_INERTIA_ALPHA_3K_LUT` (`u8`) and joint `HostTempoPhaseLock` (`ADR-0028`). Point-wise optimization runs coherence-gated UATT adjoints with zero raw `w_mse` and gates Pass 0–2 scoring plus Lite base guarding via cached UATT fast-cert metrics (phase lock, 36-band LTAS, and dynamic envelope in dB, omitting waveform lock below $\gamma_{\text{phase}}^2 \le 0.15$, with zero raw-MSE vetoes or floor early exits per `ref[qual.tiers.floors-not-stopping-criteria]`).
+Pass 4 propagates actual stereo capture status (`is_stereo = !mono_out`, never hardcoded mono), Pass 1's shared `RepeatabilityBaseline`, and dry `DryGuide`. It fits Quad-LFO inertia (`tau_up`, `tau_dn` in `LOG_INERTIA_ALPHA_3K_LUT`) and `HostTempoPhaseLock` (`ADR-0028`).
 
-Joint 67-row GRA fitting minimizes diagonal acoustic-sensitivity or inverse-variance row-scale weighted quadratic error $\sum_{s,r} w_{s,r}(\hat{y}_{s,r} - y_{s,r})^2$ via `RowSensitivityWeights` across Adam and `solve_linear_head_bibo_fista` rescaled by $\sqrt{w_{s,r}}$, normalizing each active row in BIBO-FISTA so small-scale sensitive slots balance large-scale outputs while zero-weight nullspace rows stay exact zero, preserving `O(P+M)` convex-hull BIBO bounds and 0-ULP StarCenter anchoring.
+Across off-center stems `s`, Pass 4 weights all 8 UATT domains strictly from audio-only `UATT(y_s, y_star)` divergence relative to StarCenter (`REQ-1.6`, `REQ-1.9`, zero control-name heuristics):
+
+$$\rho_{s,d} = \frac{\Delta u_{s,d}}{\tau_{\mathrm{Ultra},d}}, \qquad w_{s,d} = \frac{\pi_{d,\mathrm{base}} + \kappa_{\mathrm{div}} \mathrm{clamp}(\rho_{s,d}, 0.0, 8.0)}{\tau_{\mathrm{Ultra},d}^2 Z_s}, \qquad \pi_{d,\mathrm{base}} = 0.02, \quad \kappa_{\mathrm{div}} = 0.35$$
+
+Joint 67-row GRA fitting accumulates Stage-C 8-domain Jacobian sensitivity norms directly into `RowSensitivityWeights` ahead of `O(P+M)` convex-hull BIBO-FISTA projection, minimizing $\sum_{s,r} w_{s,r}(\hat{y}_{s,r} - y_{s,r})^2$ so sensitive tonal, harmonic, modulation, and spatial slots preserve `binary16` accuracy while zero-weight nullspace rows stay exact zero and `StarCenter` holds 0-ULP invariance.
 
 For continuous dynamic sweeps (`MODE_A_SWEEP`, `bit 1<<2` in `STMC`, `ref[container.proj.stmc-capsule]`), Pass 4 executes primary batched end-to-end continuous 3 kHz trajectory optimization over the decoded $u(t)$ knot schedule (`R <= 36` uniform knot grid linear interpolation onto every 16-sample tick) paired with sampled stationary coreset stems under StarCenter Mode-0 lock and `O(P+M)` convex-hull BIBO clamping (`ref[train.audit.phase1.clamp-stability]`).
 
-For multi-pass Stage-C and Pass-4 projection without hurting coherent waveshapers, Pass 1 executes composite UATT optimization with raw waveform `w_mse` fixed at zero (`MseOnly` and non-zero `w_mse` are forbidden in production solvers). Whenever Pass-1 4-band phase correlation indicates phase decorrelation via `rho_wave` collapse or per-band $\rho_b < 0.65$, Pass 2 keeps the unblended target waveform and re-optimizes with Domain 7 waveform phase lock disabled (`w_phase_lock = 0.0`, `w_mse = 0.0`), avoiding time-domain Wiener waveform re-blending.
+Across all multi-pass Stage-C and Pass-4 projections, optimization uses coherence-gated 8-domain UATT adjoints with `w_mse = 0.0` (`MseOnly` and nonzero `w_mse` are forbidden), disabling Domain 7 waveform phase lock automatically whenever empirical repeatability falls below the coherence ramp without time-domain Wiener waveform re-blending.
 
-### 2.5 Pass 5 — Deterministic Host Parity Pass, Certification & Container Emission
+### 2.6 Pass 5 — Deterministic Host Parity Pass, Certification & Container Emission
 
 `r[train.pipeline.host-parity-and-export]`
 
-Before emission, Pass 5 runs a ~25 ms deterministic host CPU pass using the reference CPU engine and 3-limb compensated binary64 summation over the certification timeline (REQ-4.2). This locks 0-ULP parity between GPU-accelerated and CPU-only solves while persisting `uplo='U'` `STAT` sufficient statistics for < 50 ms Path 1 Vault updates.
+Before emission, Pass 5 runs a ~25 ms deterministic host CPU pass using the reference CPU engine and 3-limb compensated binary64 summation over the certification timeline (`REQ-4.2`), locking 0-ULP parity between GPU-accelerated and CPU-only solves while verifying the `uplo='U'` `STAT` payload already contracted on frozen Pass 2D features (`§2.4`).
 
-Pass 5 then enforces adjacent-tier monotone non-regression across Lite..Ultra (`[1,1,1,1]..[3,3,2,2]`) and verifies intrinsic stability: $\Vert \mathbf{A}_{\text{tpt}} \Vert_2 \le 1$, Block 0 `svf_k_nl` inside [0.0, 16.0] with Blocks 1..3 fixed at `0x0000`, ParaLRU $J_i \in (0, r_{\max}]$, causal Op-T v4 $\tau \ge 5.0$ across crossbar micro-chunks or $\ge 4.0$ standalone with $\Vert \mathbf{M}_{\mathrm{fb}} \Vert_2 \le 1$ and bipolar $g_{\mathrm{loop}} \in [-0.9990, +0.9990]$, O(P+M) global convex-hull GRA (< 5 µs) BIBO compliance, and `scat_psi` inside $[-\pi, +\pi]$.
+Because Pass 2D optimizes all four tiers jointly at exact binary16 wire precision with a stop-gradient monotone hinge, Pass 5 replaces iterative post-hoc alpha-blending monotone cascades with a single-pass bounded zero-fallback fail-safe (testing exact `alpha = 0.0` copy of `t - 1` only if deterministic parity detects an out-of-tolerance adjacent-tier regression, leaving lower tiers untouched).
+
+Pass 5 verifies intrinsic stability: $\Vert \mathbf{A}_{\text{tpt}} \Vert_2 \le 1$, Block 0 `svf_k_nl` in `[0.0, 16.0]` with Blocks 1..3 fixed `0x0000`, ParaLRU $J_i \in (0, r_{\max}]$, causal Op-T v4 $\tau \ge 5.0$ crossbar or $\ge 4.0$ standalone with $\Vert \mathbf{M}_{\mathrm{fb}} \Vert_2 \le 1$ and $g_{\mathrm{loop}} \in [-0.9990, +0.9990]$, `O(P+M)` convex-hull GRA BIBO (< 5 µs), and `scat_psi` in $[-\pi, +\pi]$.
 
 Pass 5 further verifies `Op-N[Pre] v4` `zoh_hold_depth` inside [0.0, 0.9999], `ro_pole_48k` inside `[0.0, 0x3F7F_FFAC]`, and zero-DC `[STAB-ZERO-DC]` $b_{\text{head}} = 0.0$.
 
-It calibrates <= 0.05 LU inter-tier `tier_gain_trim_lin` (REQ-5.4) and applies optional Tardos buyer watermarking over odd-symmetric CoreQuad gauges (`rect_sign_mask`, cyclic `glu_mix_fp16`), ModalConvolver Kautz poles (224-D / 15 * M_tier omitting reclaimed dr), and InterBlockTile 5 / 8 / 11 / 13 gauges strictly outside protected `.dnam-bin` prefixes, Arena 0/3 GRA (`control_bus_lite` 2,048 B + `control_bus_ultra_delta` <= 9,280 B cum.), 128 B dr, ErSparseBank, SensoryQuad, and Op-N[Pre] fields (`ref[sec.watermark.reciprocal-gauge]`).
+It calibrates <= 0.05 LU inter-tier `tier_gain_trim_lin` (`REQ-5.4`) and applies optional Tardos buyer watermarking over odd-symmetric CoreQuad gauges (`rect_sign_mask`, cyclic `glu_mix_fp16`), ModalConvolver Kautz poles (224-D / 15 * M_tier omitting reclaimed dr), and InterBlockTile 5 / 8 / 11 / 13 gauges strictly outside protected `.dnam-bin` prefixes, Arena 0/3 GRA (`control_bus_lite` 2,048 B + `control_bus_ultra_delta` <= 9,280 B cum.), 128 B dr, ErSparseBank, SensoryQuad, and Op-N[Pre] fields (`ref[sec.watermark.reciprocal-gauge]`).
 
-Finally, Pass 5 runs the Five-Tier Qualification Pyramid (T0..T4, §4.4), evaluates the 8-Domain UATT perceptual metrics and non-blocking `FidelityAdvisoryReport` (`ref[qual.advisory.non-blocking]`), and compiles the pure-binary Layer-0 `.dnam-bin` image (zero-CEXT 64 B-aligned prefix "DNBN", "DBRM", `shared_controls`, "TSYN" with 128 <= shared_controls <= TSYN <= arena0_offset, followed by Arena 0 `control_bus_lite` 2,048 B GRA and Arena 1..3 deltas up to `control_bus_ultra_delta` <= 9,280 B cum.).
+Finally, Pass 5 runs the Five-Tier Qualification Pyramid (T0..T4, §4.4), evaluates 8-Domain UATT perceptual metrics and non-blocking `FidelityAdvisoryReport` (`ref[qual.advisory.non-blocking]`) using the identical dry-input `DryGuide` and Stage-A `RepeatabilityBaseline`, and compiles the pure-binary Layer-0 `.dnam-bin` image (zero-CEXT 64 B-aligned prefix "DNBN", "DBRM", `shared_controls`, "TSYN" with 128 <= shared_controls <= TSYN <= arena0_offset, followed by Arena 0 `control_bus_lite` 2,048 B GRA and Arena 1..3 deltas up to `control_bus_ultra_delta` <= 9,280 B cum.).
 
 Pass 5 embeds `dbin_prefix` at `[dbin_offset..tier_start)` ahead of `[tier_start..retained_tier_end]` inside 64 B-aligned v4.0 `.dnam` containers (version 4.0, zero CEXT length/offset, Region 4 == 0 B) and stores the resulting `.dnam` container inside the WGHT chunk of `.dnam-proj` (`ref[container.dnam.vm-binary]`).
 
-### 2.6 Seven Training-Only Non-Causal Attention Mechanisms (`#1–#7`)
+### 2.7 Seven Training-Only Non-Causal Attention Mechanisms (`#1–#7`)
 
 `r[train.pipeline.offline-attention]`
 
-To maximize model quality inside locked v4.0 runtime shapes (`REQ-1.9`, `REQ-5.3`, `ADR-0025`), the offline identification solver integrates seven training-only non-causal neural and spectral attention mechanisms (`#1–#7`). Every mechanism executes strictly inside the trainer, incurs zero external pretraining (`REQ-1.9`), and adds zero bytes, branches, or cycles to exported `.dnam`/`.dnam-bin` runtime containers:
+To maximize model quality inside locked v4.0 runtime shapes (`REQ-1.9`, `REQ-5.3`, `ADR-0025`, `ADR-0029`), the offline identification solver integrates seven training-only non-causal neural and spectral attention mechanisms (`#1–#7`). Every mechanism executes strictly inside the trainer, incurs zero external pretraining (`REQ-1.9`), and adds zero bytes, branches, or cycles to exported `.dnam`/`.dnam-bin` runtime containers:
 
 | Attention Mechanism | Offline Trainer Execution Point | Exact Role & Clean-Room Guarantee |
 | :--- | :--- | :--- |
 | **`#1` Residual-Band Attention (`RBA`)** | Pass 2 Phase 2B & Phase 2C | Noise-floored 2D weighting over 36 ERB bands × 4 time regimes (`N_floor` noise-gated) directing capacity toward residual-heavy cells without chasing converter noise |
 | **`#2` Two-Stage Delay Dictionary** | Pass 1 Op-T v4 delay seeding | Coarse correlation + 524,288-pt FFT GCC-PHAT dictionary attention over 5..240,000 samples (5.0 s at 48 kHz) subtracting active `D_os` (7 in Live 2×) and emitting crossbar `tau_eff >= 42.0` |
-| **`#3` Macro EnvOT & TF-Sinkhorn** | Pass 2 Phase 2B (>= 32,768 frames) | Multi-scale macro-window Envelope Optimal Transport and 64×32 TF-Sinkhorn alignment locking slow reverbs, echoes, and optical release curves |
+| **`#3` Macro EnvOT & TF-Sinkhorn** | Pass 2 Phase 2B & Pass 2C (`>= 16,384` frames) | Multi-scale macro-window Envelope Optimal Transport and 64×32 TF-Sinkhorn alignment locking slow reverbs, echoes, and optical release curves |
 | **`#4` 54-D NW-PANAMA Selector** | Pass 4 active corner recommender | Expands telemetry to 54 physical/modulation descriptors under `N_int >= 2` LOOCV validation to pick minimum-uncertainty control corners |
 | **`#5` Quad-Bus SSM-LFO Seeder** | Pass 1 modulation/shimmer init | 4-pole 25 Hz anti-aliased LFO state-space seeder over 4 normalized observables (up to 4 peaks <= 16 Hz) plus ±64 Hz Doppler/shimmer rates (+1.5 Hz preserved) |
 | **`#6` Perceiver IO Top-K = 4** | Pass 2 Phase 2A screening | Permutation-equivariant latent cross-attention scoring 64–128 diverse basins paired with exact VarPro projection in < 30 ms to retain Top K = 4 candidates |
-| **`#7` Cross-Stem Contrastive `FiLM` Disentanglement Attention** | Pass 2 Phase 2B trajectory opt (0 B RT) | Scores cross-stem difference cosine similarity `C_{s,s'}` over `[36 ERB ΔS, 16 staircase ΔD, 16 env ΔE]`, batches `K_rep = min(S - 1, 12)` non-`StarCenter` control stems (`wg_y = K_rep`), jointly optimizes shared `θ_base` + per-stem FiLM/routing deltas `δφ_s` (`δφ_0 ≡ 0`) to expel knob-varying spectra from static FIR into `CoreQuad` lanes and activate unvisited switch modes, plus tapered `1.5-entmax` `L_disent` (tapers to 0 before Phase 2C `L-SSBroyden`) |
+| **`#7` Cross-Stem Contrastive `FiLM` Disentanglement Attention** | Pass 2 Phase 2B & Pass 2C/2D anchor (0 B RT) | Consumes stereo dry-input `DryGuide`, empirical `RepeatabilityBaseline`, and per-stem 8-domain divergence weights across `K_rep = min(S - 1, 12)` non-`StarCenter` control stems (`wg_y = K_rep`), optimizing shared `theta_base` + deltas `δφ_s` (`δφ_0 ≡ 0`) with tapered `1.5-entmax` `L_disent` and Pass 2C/2D control-leverage anchoring (`||dy/dc||_2 > 0`) on active lanes |
 
 ---
 
@@ -365,9 +405,9 @@ In `inner_opt_step`, one strided `(1, num_candidates, 1)` workgroup per candidat
 
 | Optimizer `Slot` / Field | Layout & Clean-Room Equation Definition |
 | :--- | :--- |
-| Uniform `mode_flags` | Bit 0 selects AdamW (0) or diagonal `L-SSBroyden` (1); bit 1 enables `ste_fp16`; bit 2 runs `line_search_trial`; bit 3 resets state |
+| Uniform `mode_flags` | Bit 0 selects AdamW (0) or diagonal `L-SSBroyden` (1); bit 1 enables `ste_fp16`; bit 2 runs `line_search_trial`; bit 3 resets state; bit 4 enables `diag_precond` (`Slot 6`) |
 | `Slot 3` (`param_bounds_and_ste_mask`) | `f32[4]` per param: `(lo, hi, scale_s, packed_meta)` (`scale_s` = `AsinhBox` scale or 1.0; bits 0..4 encode `transform_id` 0..5 for `Free`, `Box`, `LogBox`, `ComplementLog`, `AsinhBoxSym`, `AsinhBoxNonNeg`; bit 8 enables `ste_fp16`, others 0) |
-| `Slot 4` (`adamw_m_v_or_lbfgs`) | AdamW stride `num_params` `f32[4]` (`(m, v, qat_anchor, grad_prev)` with `step_idx` bias correction `beta1=0.9, beta2=0.999, eps=1e-8`); `L-SSBroyden` stride `(history_m + 1) * num_params` `f32[4]` (`0..history_m` circular `(s_k, y_k, 0, diag_p)` up to 32; slot `history_m` holds `(u_ref, g_ref, 0, 0)`) |
+| `Slot 4` (`adamw_m_v_or_lbfgs`) | AdamW stride `num_params` `f32[4]` (`(m, v, qat_anchor, grad_prev)` with `step_idx` bias correction `beta1=0.9, beta2=0.999, eps=1e-8`); `L-SSBroyden` stride `(history_m + 1) * num_params` `f32[4]` (`0..history_m` circular `(s_k, y_k, 0, 0)` up to 32; slot `history_m` holds `(u_ref, g_ref, hist_flag, 0)`, while `diag_precond` resides in `Slot 6`) |
 | `Slot 5` (`search_dir`) | `f32` vector computed via self-scaled diagonally preconditioned two-loop recursion (`phi_k = 0`) with `H_0 = tau_k * diag_p * I`, `tau_k = clamp(dot(s, y) / (dot(y, y) + damping_lambda), 1e-3, 1e3)` gated by `dot(s, y) > 1e-10 * ||s|| ||y||` |
 
 | Compute Kernel | 256-Thread Workgroup Grid | Slot 0: 32-Byte Packed Uniforms | Storage Buffer Slots (`1..N`) |
@@ -377,7 +417,7 @@ In `inner_opt_step`, one strided `(1, num_candidates, 1)` workgroup per candidat
 | `adjoint_scan_256` | `(quads_in_block, num_tiles or 1, num_stems)` (`pass_mode` in 0, 1, 2; `block_idx` in 0..4 or `BLOCK_IDX_DIRECT_LINEAR` for Front SVF Pre-Bank, +0 B SRAM) | `AdjointScanUniforms { num_frames, num_tiles, num_quads, num_stems, pass_mode, soft_rect_eps, tiny_crossing_eps, block_idx }` | `Slot 1 (RO)`: `core_inputs`; `Slot 2 (RO)`: `quad_params`; `Slot 3 (RW)`: `tile_checkpoints`; `Slot 4 (RO)`: `d_loss_d_features`; `Slot 5 (RW)`: `d_loss_d_inputs`; `Slot 6 (RW)`: `param_grads`; `Slot 7 (RW)`: `tile_adj_boundaries`; `Slot 8 (RO)`: `feature_outputs` |
 | `tile_mix_fwd_adj` | `modes 0,1: (quads_in_wave_or_num_quads, num_tiles, num_stems); mode 2: (num_active_tiles, num_tiles, num_stems); mode 3: (num_active_tiles, 1, 1)` | `TileMixUniforms { num_frames, num_tiles, num_active_tiles, dir_mode, num_stems, block_wave, num_quads, _pad1 }` | `Slot 1 (RW)`: `block_inputs_or_d_loss_d_inputs`; `Slot 2 (RO)`: `tile_descriptors`; `Slot 3 (RO)`: `feature_outputs`; `Slot 4 (RW)`: `tile_weight_grads`; `Slot 5 (RW)`: `d_loss_d_features` (mode 1) |
 | `ozaki_gram_rhs_i32` | `pass 0: (tile_x, tile_y, ceil(N / 1024))`; `pass 1: (tile_x, tile_y, 1)` | `OzakiGramUniforms { num_frames, feature_dim, target_channels, chunk_len, num_chunks, pair_tile_rows, reduce_pass, _pad }` | `Slot 1 (RO)`: `features`; `Slot 2 (RO)`: `targets`; `Slot 3 (RO)`: `col_scales`; `Slot 4 (RW)`: `ozaki_buckets` |
-| `inner_opt_step` | `(1, num_candidates, 1)` (strided 256-thread WG per candidate) | `InnerOptUniforms { num_params, history_m, step_idx, mode_flags, step_size, damping_lambda, min_bound_eps, grad_clip_norm }` | `Slot 1 (RW)`: `theta_candidates`; `Slot 2 (RO)`: `grad_candidates`; `Slot 3 (RO)`: `param_bounds_and_ste_mask`; `Slot 4 (RW)`: `adamw_m_v_or_lbfgs`; `Slot 5 (RW)`: `search_dir` |
+| `inner_opt_step` | `(1, num_candidates, 1)` (strided 256-thread WG per candidate) | `InnerOptUniforms { num_params, history_m, step_idx, mode_flags, step_size, damping_lambda, min_bound_eps, grad_clip_norm }` | `Slot 1 (RW)`: `theta_candidates`; `Slot 2 (RO)`: `grad_candidates`; `Slot 3 (RO)`: `param_bounds_and_ste_mask`; `Slot 4 (RW)`: `adamw_m_v_or_lbfgs`; `Slot 5 (RW)`: `search_dir`; `Slot 6 (RO)`: `diag_precond` |
 
 ---
 
@@ -410,7 +450,7 @@ Host binary64 `uplo = 'U'` Cholesky factorization solves $\mathbf{G}_{\psi}$ wit
 
 Stationary enabled stems contribute 1 row at window 0 (`controls_meta`). Enabled `MODE_A_SWEEP` stems (`bit 1<<2`) filter positive-weight records per control (`M_c` records, holding single-record controls static), take maximum count `M_max`, and sample synchronous windows 0..`M_max` at frame index t_k = 0 (when M_max == 1) else `floor(window_idx * (N_active - 1) / (M_max - 1))`.
 
-Each synchronous frame decodes full P-dimensional `u_k = u(t_k)` (`ref[container.proj.stmc-capsule]`) paired with StarCenter-centered 32-slot Slot 0..31 targets `t(u_k)` from Pass 4's fitted static ControlBus v4 GRA (`q2 = 0, q3 = 0`) after §2.4 trajectory fits, zeroing strictly slot 12 (`tank_delay_mod`) across all rows whenever its population variance falls below 0.2 samples² (`ref[dsp.ctrl.calib.variance-gating]`).
+Each synchronous frame decodes full P-dimensional `u_k = u(t_k)` (`ref[container.proj.stmc-capsule]`) paired with StarCenter-centered 32-slot Slot 0..31 targets `t(u_k)` from Pass 4's fitted static ControlBus v4 GRA (`q2 = 0, q3 = 0`) after §2.5 control-projection trajectory fits, zeroing strictly slot 12 (`tank_delay_mod`) across all rows whenever its population variance falls below 0.2 samples² (`ref[dsp.ctrl.calib.variance-gating]`).
 
 The solve outputs CP1 (main base/ultra, inline or "CP1\0"), 4×4 U_int^base (`u_int_base[:,0..4]` + `u_int_ultra[0]`), 40 B "TSYN" tempo rows (K_ctrl = 16 + 4-frame micro-ramp), and Arena 0/3 GRA tables (`control_bus_lite` 2,048 B + `control_bus_ultra_delta` <= 9,280 B cum. from 6,336 B reclaimed non-Tardos bytes) resolving Slot 0..31 (including slot 16 `op_t_freeze_mix_delta`, slot 22 `op_t_dry_mix_mod`, slot 30 sense VCA delta, and slot 31 readout gain mod) with zero legacy CEXT chunks (`cext_offset == 0, cext_len == 0`).
 
@@ -441,12 +481,12 @@ The verification suite defines a four-tier benchmark matrix against synthetic re
 
 `r[train.pipeline.qualification-pyramid]`
 
-Every trainer or runtime modification must ascend the five-tier fail-fast qualification pyramid (`T0..T4`, [ADR-0025](../../adr/0025-unified-runtime-and-non-causal-trainer-attention.md)) strictly in order, gating promotion on hard pass/fail metrics before expensive multi-tier sweeps execute:
+Every trainer or runtime modification must ascend the five-tier fail-fast qualification pyramid (`T0..T4`, [ADR-0025](../../adr/0025-unified-runtime-and-non-causal-trainer-attention.md), [ADR-0029](../../adr/0029-uatt-native-trainer-architecture.md)) strictly in order, gating promotion on hard pass/fail metrics before expensive multi-tier sweeps execute:
 
 | Pyramid Tier | Scope & Budget | Blocking Pass Criteria |
 | :--- | :--- | :--- |
-| **`T0` Operator Micro-Oracles** | Individual kernel & module suites (< 5 s) | Exact binary64/decimal oracle parity, central FD `rel_err < 1e-6`, CPU/GPU hardware parity, ±1e9 finite safety (REQ-7.2), zero-division/alloc RT disassembly checks, < 15.5 KiB GPU SRAM, binary wire layout assertions, and GRA convex-hull BIBO (< 5 µs) |
-| **`T1` Lite Canary Quartet** | Lite L1 `fast_self_test` on `Chain-05`, 01, 02, 18 (< 30 s) | Isolates aligner, Pass 1–5, and v4.0 wire ahead of Full..Ultra or L3; clears `Chain-05` < -38 dB and `Chain-01`/02/18 < -22..-26 dB (clearing oracle-backed tier floors) |
-| **`T2` Nested Matryoshka Gate** | Lite ⊂ Full ⊂ Pro ⊂ Ultra (L1 -> L2) + WCET | 8-Domain UATT adjacent-tier monotonicity & `min_certified_tier` stratification (`ref[qual.tiers.stratification]`, `REQ-5.1–5.2`), `STAT` `uplo='U'` parity (REQ-5.3), click-free Lite–Ultra switch (REQ-5.4), `Master` 4× core / `Live` 2× parity (REQ-5.5), 4,608 B Lite 2× L1D (4,600 B active + 8 B pad, 72 CL, 14× = 63.00 KiB <= 64 KiB), 14×/8×/4×/2× WCET, and 0-ULP `StarCenter` invariance |
-| **`T3` Stratified 5-Wave (`L1 -> L2 -> L3`)** | `Chain-01..18` Waves 1–5 + `Cases #1..#26` + `DNWB` | Sequential L1 -> L2 -> L3 via `DNAM_DIAG_STOP_AFTER_L2` across Wave 1 (05, 01, 03, 02), Wave 2 (09, 06, 18), Wave 3 (10, 07, 17, 08, 16), Wave 4 (15, 04, 11, 13, 14), Wave 5 (12 4CM/WDW) with zero external pretraining (REQ-1.9) |
-| **`T4` Full Production Certification** | Full 18-chain CPU<->GPU, 44.1..192 kHz SR, `#6` OOD | 18/18 chains pass CPU<->GPU parity, 44.1/48/96/192 kHz SR invariance (REQ-2.5), REQ-8.5 watermark f32->fp16 (~1e-6 SO(4) + 224-D hash), Op-T/Quad-LFO `TSYN` phase-lock, >= 95% coverage, and `#6` Perceiver IO desktop OOD gate (REQ-4.3) |
+| **`T0` Operator Micro-Oracles** | Individual kernel & module suites (< 5 s) | Exact binary64/decimal oracle parity, central FD `rel_err < 1e-6` (incl. `g_coh`, `phi_ex`, stop-gradient monotone hinge with zero Lite degradation, and stereo Domain 6 adjoints), chunked vs monolithic BPTT `< 1e-12`, unweighted `UattDomainRawLoss` invariance, outer-boundary dual invariants, CPU/GPU parity, ±1e9 finite safety (`REQ-7.2`), disassembly/SRAM/layout assertions, and GRA BIBO (< 5 µs) |
+| **`T1` Fast Canary Quartet & Synthetic Micro-Oracles** | Lite L1 `fast_self_test` + adversarial micro-oracles + `>= 95%` coverage (< 30 s fast lane) | Isolates aligner, Pass 1–5, and v4.0 wire; verifies free-running stereo rotary, dry-`DryGuide` Zone 0..3 invariance, `fp16` joint 4-tier monotonicity, multi-SR `1/T` duration scaling, and post-Pass 2D frozen `STAT`; clears `Chain-05` < -38 dB and `Chain-01`/02/18 < -22..-26 dB |
+| **`T2` Nested Matryoshka Gate** | Lite ⊂ Full ⊂ Pro ⊂ Ultra (L1 -> L2) + WCET | 8-Domain UATT adjacent-tier monotonicity & `min_certified_tier` stratification (`ref[qual.tiers.stratification]`, `REQ-5.1–5.2`), `STAT` `uplo='U'` parity (`REQ-5.3`), click-free Lite–Ultra switch (`REQ-5.4`), Master 4× / Live 2× parity (`REQ-5.5`), 4,608 B Lite 2× L1D (4,600 B active + 8 B pad, 72 CL, 14× = 63.00 KiB <= 64 KiB), 14×/8×/4×/2× WCET, and 0-ULP `StarCenter` invariance |
+| **`T3` Stratified 5-Wave (`L1 -> L2 -> L3`, `--ignored` Qual Lane)** | `Chain-01..18` Waves 1–5 + `Cases #1..#26` + `DNWB` | Deferred from incremental trainer commits to dedicated qualification runs; executes sequential L1 -> L2 -> L3 via `DNAM_DIAG_STOP_AFTER_L2` across Waves 1–5 with zero external pretraining (`REQ-1.9`) |
+| **`T4` Full Production Certification (`--ignored` Qual Lane)** | Full 18-chain CPU<->GPU, 44.1..192 kHz SR, `#6` OOD | Deferred to full qualification runs: 18/18 chains pass CPU<->GPU parity, 44.1/48/96/192 kHz SR invariance (`REQ-2.5`), `REQ-8.5` watermark `f32->fp16` (~1e-6 SO(4) + 224-D hash), Op-T/Quad-LFO `TSYN` phase-lock, >= 95% coverage, and `#6` Perceiver IO desktop OOD gate (`REQ-4.3`) |

@@ -764,7 +764,7 @@ describe("DNAM Documentation Registry, Rules, ADRs & Traceability Guardrails", (
   it("test_spec_rules_verified_in_tests", () => {
     const specFirstPendingVerifyRules: ReadonlySet<string> = new Set(
       [
-        "train.pipeline.offline-attention,train.pipeline.qualification-pyramid",
+        "train.pipeline.offline-attention,train.pipeline.qualification-pyramid,train.pipeline.joint-qat-monotone-and-stat",
         "train.capture.attention-and-qualification",
         "qual.tiers.stratification",
       ].flatMap((group) => group.split(",")),

@@ -37,6 +37,7 @@ adrs:
   - ADR-0026
   - ADR-0027
   - ADR-0028
+  - ADR-0029
 ---
 
 # State-Space Operator Neural Architecture (SONA) System Overview
@@ -739,13 +740,15 @@ It additionally serializes Op-T v4 (`tau_eff >= 42.0` crossbar / `tau_min = 5.0`
 
 `r[arch.isomorphism.two-sweep]`
 
-The Split-Precision 32-Bit WebGPU and 64-Bit Host VarPro Pipeline ([webgpu_and_varpro_solver.md](../training/webgpu_and_varpro_solver.md)) executes five passes: Pass 1 runs once over the full active coreset (or 8.0–12.0 s StarCenter `SPCM`) via O(N log N) Toeplitz FIR, 0.9992-seeded Kautz OMP, and soft GCC-PHAT/cepstrum Op-T seeding alongside native 2× Op-P precomputation.
+The Split-Precision 32-Bit WebGPU and 64-Bit Host VarPro Pipeline ([webgpu_and_varpro_solver.md](../training/webgpu_and_varpro_solver.md), [ADR-0029](../../adr/0029-uatt-native-trainer-architecture.md)) executes in UATT-native order: Pass 1 runs once over the full active coreset (or 8.0–12.0 s StarCenter `SPCM`) via O(N log N) Toeplitz FIR, 0.9992-seeded Kautz OMP, GCC-PHAT Op-T seeding, native 2× Op-P precomputation, and empirical `R = 3` repeatability baseline capture.
 
-Pass 2 optimizes the full nonlinear subspace via Phase 2A Sobol Top-K, Phase 2B chunked TBPTT AdamW under a cosine `UattLossEvaluator` homotopy (Minimum-Phase 36-ERB ERBlet complex/mag, `#1 2D-RBA 36×4`, `#3 EnvOT` / `64×32 TF-Sinkhorn`, `5-View Skew`, Diagonal Bispectrum, ERB 1D `SpecOT`, and Subsonic/Ultrasonic/Zwicker; co-trained with 8M–16M non-causal Perceiver IO teacher/OOD generalization using 1–2 GiB WebGPU or 512 MiB WASM CPU fallback per `REQ-4.3` & [ADR-0025](../../adr/0025-unified-runtime-and-non-causal-trainer-attention.md)), Phase 2C 16,384-frame streamed L-SSBroyden, and Phase 2D QAT.
+Pass 2A–2C optimizes the nonlinear subspace via Phase 2A dry-`DryGuide` Sobol/Perceiver Top-K screening (64–128 seeds; 8M–16M Perceiver IO inside 1–2 GiB WebGPU or 512 MiB WASM CPU fallback per `REQ-4.3` and [ADR-0025](../../adr/0025-unified-runtime-and-non-causal-trainer-attention.md)), Phase 2B chunked AdamW with `#1` RBA, `#3` EnvOT, and stereo `#7` Contrastive FiLM, and Phase 2C streaming 16,384-frame macro-capsule `L-SSBroyden` under outer-boundary repeatability-budget dual ascent (`|ΔUATT| < 0.01` dB/epoch).
 
 Execution runs inside persistent `GpuTrainArena` allocations using `pass0` binary-tree reductions (`<= 15.0 KiB` SRAM), 8-thread split smooth `ParaLRU` (`kappa*(1 - eta) == 0`) with GL/Möbius scan backward (`<= 8.68e-6` error across 4,096 samples), `tile_mix_fwd_adj`, and 2D split-64 Ozaki reductions.
 
-Passes 3–5 then run binary64 Nested VarPro/Schur with binary16 readout coordinate rounding, ControlBus v4 GRA subspace identification (`O(P + M)` convex-hull BIBO) paired with deterministic < 10 ms PANAMA corner recommendation, and a ~25 ms deterministic CPU reference pass for exact 0-ULP export (`REQ-1.5`, `REQ-4.1`–`REQ-4.3`).
+Reordered Pass 3 runs mid-stage coherence-gated binary64 `G_ERB` VarPro/Schur warm-starting ahead of Pass 2D joint 4-tier macro `STE-QAT` (stop-gradient monotone hinge and frozen-feature 256 × 256 `uplo='U'` `STAT` contraction).
+
+Pass 4 fits stereo divergence-driven ControlBus v4 GRA (`O(P + M)` convex-hull BIBO) with < 10 ms PANAMA corner recommendation, and Pass 5 runs a ~25 ms deterministic CPU reference pass for 0-ULP export (`REQ-1.5`, `REQ-4.1`–`REQ-4.3`).
 
 ### 5.4 Non-Stop 3-Phase Audit Wiring
 
