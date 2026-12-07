@@ -20,7 +20,7 @@ use super::windows::{
     HybridCtx, UattCapsuleMetrics, allocate_stage_steps, build_dry_stratified_windows,
     compute_two_scale_schedule, eval_full_capsule_metrics, eval_single_tier_with_grad,
     eval_tier_prefix_metrics, is_pass2_metrics_acceptable, phase2_layout_for_tier,
-    publish_progress, refresh_active_tiers_varpro, refresh_lower_tiers_varpro_full,
+    publish_progress, refresh_active_tiers_varpro_per_tier, refresh_lower_tiers_varpro_full,
     sync_tier_overrides_readouts_from_model, tier_for_index,
 };
 
@@ -45,6 +45,19 @@ fn maybe_update_stage_best(
         *best_stage_loss = (*best_stage_loss).min(cand_loss);
         *best_stage_model = work_model.clone();
     }
+}
+
+const LINEAR_ONLY_EARLY_EXIT_PHASE_LOCK_DB: f64 = -40.0;
+const _: () = assert!(LINEAR_ONLY_EARLY_EXIT_PHASE_LOCK_DB <= -40.0);
+
+#[inline]
+#[must_use]
+fn should_skip_linear_phase2b(linear_only: bool, phase_lock_db: f64, uatt_score_db: f64) -> bool {
+    linear_only
+        && phase_lock_db.is_finite()
+        && phase_lock_db <= LINEAR_ONLY_EARLY_EXIT_PHASE_LOCK_DB
+        && uatt_score_db.is_finite()
+        && uatt_score_db <= 0.0
 }
 
 #[inline]
@@ -99,6 +112,13 @@ pub(super) fn run_phase2b_progressive_adamw(
     ];
     let init_weights = dual_tier_weights(&dual_tiers);
     let init_m = eval_full_capsule_metrics(ctx, model, use_joint, init_weights)?;
+    if should_skip_linear_phase2b(
+        linear_only,
+        init_m.top_tier_phase_lock_db,
+        init_m.top_tier_uatt_score_db,
+    ) {
+        return Ok(init_m);
+    }
     let initial_snapshot = model.clone();
 
     let adamw_cfg = AdamWConfig {
@@ -136,10 +156,11 @@ pub(super) fn run_phase2b_progressive_adamw(
     for (stage_ti, stage_steps) in stage_plan {
         if let Some(pt) = prev_stage {
             expand_model_to_tier(model, pt, stage_ti);
-            refresh_active_tiers_varpro(
+            let expand_weights = dual_tier_weights(&dual_tiers);
+            refresh_active_tiers_varpro_per_tier(
                 ctx,
                 None,
-                UattLossWeights::homotopy_at(1.0),
+                expand_weights,
                 model,
                 stage_ti,
                 false,
@@ -252,10 +273,10 @@ pub(super) fn run_phase2b_progressive_adamw(
                 sync_tier_overrides_readouts_from_model(&mut work_model, stage_ti);
                 let win_covers_signal = win.len() * 2 >= ctx.pairs.aligned_len();
                 if win_covers_signal {
-                    refresh_active_tiers_varpro(
+                    refresh_active_tiers_varpro_per_tier(
                         ctx,
                         Some(win),
-                        UattLossWeights::homotopy_at(1.0),
+                        tier_weights,
                         &mut work_model,
                         stage_ti,
                         use_joint,
@@ -314,10 +335,10 @@ pub(super) fn run_phase2b_progressive_adamw(
         }
 
         if !single_chunk && chunks[0].len() * 2 < ctx.pairs.aligned_len() {
-            refresh_active_tiers_varpro(
+            refresh_active_tiers_varpro_per_tier(
                 ctx,
                 None,
-                UattLossWeights::homotopy_at(1.0),
+                tier_weights,
                 &mut best_stage_model,
                 stage_ti,
                 use_joint,
@@ -337,7 +358,7 @@ pub(super) fn run_phase2b_progressive_adamw(
 
     let final_weights = dual_tier_weights(&dual_tiers);
     let varpro_weights = UattLossWeights::homotopy_at(1.0);
-    refresh_active_tiers_varpro(ctx, None, varpro_weights, model, ctx.max_tier, use_joint)?;
+    refresh_active_tiers_varpro_per_tier(ctx, None, final_weights, model, ctx.max_tier, use_joint)?;
     let final_m = eval_full_capsule_metrics(ctx, model, use_joint, final_weights)?;
     if !is_pass2_metrics_acceptable(init_m, final_m, use_joint, false) {
         *model = initial_snapshot;
@@ -348,5 +369,19 @@ pub(super) fn run_phase2b_progressive_adamw(
         Ok(init_m)
     } else {
         Ok(final_m)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_should_skip_linear_phase2b_at_hb15_causal_floor() {
+        assert!(should_skip_linear_phase2b(true, -41.61, -1.25));
+        assert!(!should_skip_linear_phase2b(false, -41.61, -1.25));
+        assert!(!should_skip_linear_phase2b(true, -41.61, 0.05));
+        assert!(!should_skip_linear_phase2b(true, -39.5, -0.5));
+        assert!(!should_skip_linear_phase2b(true, f64::NAN, -0.5));
     }
 }

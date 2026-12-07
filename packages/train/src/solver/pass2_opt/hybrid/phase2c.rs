@@ -21,7 +21,7 @@ use super::contrastive_film::leverage_anchor::{
 use super::windows::{
     HybridCtx, UattCapsuleMetrics, build_windows, compute_two_scale_schedule,
     eval_full_capsule_metrics, eval_single_tier_with_grad, is_pass2_metrics_acceptable,
-    phase2_layout_for_tier, publish_progress, refresh_active_tiers_varpro,
+    phase2_layout_for_tier, publish_progress, refresh_active_tiers_varpro_per_tier,
     sync_tier_overrides_readouts_from_model, tier_for_index,
 };
 
@@ -33,6 +33,19 @@ fn dual_tier_weights(dual_tiers: &[AdaptiveDualWeights; 4]) -> [UattLossWeights;
         dual_tiers[2].to_uatt_weights(),
         dual_tiers[3].to_uatt_weights(),
     ]
+}
+
+const LINEAR_ONLY_EARLY_EXIT_PHASE_LOCK_DB: f64 = -40.0;
+const _: () = assert!(LINEAR_ONLY_EARLY_EXIT_PHASE_LOCK_DB <= -40.0);
+
+#[inline]
+#[must_use]
+fn should_skip_linear_phase2c(linear_only: bool, phase_lock_db: f64, uatt_score_db: f64) -> bool {
+    linear_only
+        && phase_lock_db.is_finite()
+        && phase_lock_db <= LINEAR_ONLY_EARLY_EXIT_PHASE_LOCK_DB
+        && uatt_score_db.is_finite()
+        && uatt_score_db <= 0.0
 }
 
 pub(super) fn run_phase2c_ssbroyden(
@@ -53,8 +66,6 @@ pub(super) fn run_phase2c_ssbroyden(
         1
     } else if ctx.fast_mode {
         if n > 8_192 { 2 } else { 1 }
-    } else if linear_only {
-        ctx.config.max_epochs.div_ceil(4).clamp(1, 4)
     } else {
         ctx.config.max_epochs.div_ceil(4).clamp(1, 2)
     };
@@ -81,6 +92,13 @@ pub(super) fn run_phase2c_ssbroyden(
     }
 
     let mut best_m = init_metrics;
+    if should_skip_linear_phase2c(
+        linear_only,
+        best_m.top_tier_phase_lock_db,
+        best_m.top_tier_uatt_score_db,
+    ) {
+        return Ok((best_m, true));
+    }
     let mut best_model = model.clone();
     let mut work_model = model.clone();
     let mut prev_uatt_score_db = best_m.top_tier_uatt_score_db;
@@ -235,11 +253,11 @@ pub(super) fn run_phase2c_ssbroyden(
 
         layout.unpack(&res.best_params, &mut cand_model);
         sync_tier_overrides_readouts_from_model(&mut cand_model, final_ti);
-        if !ctx.has_contrastive() {
-            refresh_active_tiers_varpro(
+        if !ctx.has_contrastive() && !linear_only {
+            refresh_active_tiers_varpro_per_tier(
                 ctx,
                 None,
-                UattLossWeights::homotopy_at(1.0),
+                block_weights,
                 &mut cand_model,
                 final_ti,
                 use_joint,
@@ -447,5 +465,14 @@ mod tests {
                 != init_shares[UattDualDomain::ModAm as usize]
                 || dual.shares != init_shares
         );
+    }
+
+    #[test]
+    fn test_should_skip_linear_phase2c_at_hb15_causal_floor() {
+        assert!(should_skip_linear_phase2c(true, -41.61, -0.20));
+        assert!(!should_skip_linear_phase2c(false, -41.61, -0.20));
+        assert!(!should_skip_linear_phase2c(true, -41.61, 0.01));
+        assert!(!should_skip_linear_phase2c(true, -39.9, -1.0));
+        assert!(!should_skip_linear_phase2c(true, -41.61, f64::NAN));
     }
 }
