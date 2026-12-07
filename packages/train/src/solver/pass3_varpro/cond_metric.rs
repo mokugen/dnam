@@ -11,7 +11,7 @@ use crate::runner::TrainRunner;
 use crate::wide_gram::{hash_gram_input_v3_f32, uplo_u_index};
 
 use super::super::model::{SonaModelF64, StereoTrainingPairs};
-use super::super::pass2_opt::eval::eval_model_pass2_audio_with_checkpoints;
+use super::super::pass2_opt::eval::eval_model_pass2_audio_pred_only;
 use super::super::pass2_opt::theta::TIER_QUADS;
 use super::super::pass2_opt::varpro_sync::materialize_tier_view;
 use super::stat_and_patch::extract_stat_256d_gram;
@@ -307,15 +307,9 @@ pub fn eval_nested_uatt_accept_obj_db(
         }
         let view = materialize_tier_view(model, ti);
         let q_t = TIER_QUADS[ti];
-        let buf = eval_model_pass2_audio_with_checkpoints(
-            runner,
-            &view,
-            clipped.in_l,
-            clipped.in_r,
-            q_t,
-            false,
-        )?;
-        let snap = loss_eval.eval_forward_snapshot(&buf.pred_l, &buf.pred_r, need_bands)?;
+        let (pred_l, pred_r) =
+            eval_model_pass2_audio_pred_only(runner, &view, clipped.in_l, clipped.in_r, q_t)?;
+        let snap = loss_eval.eval_forward_snapshot(&pred_l, &pred_r, need_bands)?;
         let sc = uatt_score_db(tier_for_index(ti), &snap.raw, active_mask);
         if !sc.is_finite() {
             return Ok(f64::INFINITY);

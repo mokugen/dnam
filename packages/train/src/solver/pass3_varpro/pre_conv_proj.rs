@@ -599,23 +599,18 @@ mod tests {
         let mut tier_uatt = Vec::new();
         for ti in 0..4 {
             let v = crate::solver::pass2_opt::varpro_sync::materialize_tier_view(&p2_model, ti);
-            let b = crate::solver::pass2_opt::eval::eval_model_pass2_audio_with_checkpoints(
-                &runner,
-                &v,
-                &in_l,
-                &in_r,
-                crate::solver::pass2_opt::theta::TIER_QUADS[ti],
-                false,
-            )
-            .unwrap();
-            tier_uatt.push(
-                erb.eval_fast_cert_with_coherence(
-                    &b.pred_l[w..n],
-                    &b.pred_r[w..n],
-                    0.99,
-                    [true; 3],
+            let (pred_l, pred_r) =
+                crate::solver::pass2_opt::eval::eval_model_pass2_audio_pred_only(
+                    &runner,
+                    &v,
+                    &in_l,
+                    &in_r,
+                    crate::solver::pass2_opt::theta::TIER_QUADS[ti],
                 )
-                .unwrap(),
+                .unwrap();
+            tier_uatt.push(
+                erb.eval_fast_cert_with_coherence(&pred_l[w..n], &pred_r[w..n], 0.99, [true; 3])
+                    .unwrap(),
             );
         }
         let u0 = &tier_uatt[0];

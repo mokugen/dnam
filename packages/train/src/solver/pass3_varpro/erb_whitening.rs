@@ -236,6 +236,32 @@ impl ErbWhiteningFilter {
         s0: &[f64],
         s1_opt: Option<&[f64]>,
         out0: &mut [f64],
+        out1_opt: Option<&mut [f64]>,
+    ) -> Result<(), TrainError> {
+        let num_bins = self.n_fft / 2 + 1;
+        let (mut r0, mut i0) = (vec![0.0_f64; num_bins], vec![0.0_f64; num_bins]);
+        let (mut r1, mut i1) = if s1_opt.is_some() {
+            (vec![0.0_f64; num_bins], vec![0.0_f64; num_bins])
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        self.filter_pair_with_scratch(
+            ws,
+            (&mut r0, &mut i0, &mut r1, &mut i1),
+            s0,
+            s1_opt,
+            out0,
+            out1_opt,
+        )
+    }
+
+    fn filter_pair_with_scratch(
+        &self,
+        ws: &mut PairedFftWorkspace,
+        spec_bufs: (&mut [f64], &mut [f64], &mut [f64], &mut [f64]),
+        s0: &[f64],
+        s1_opt: Option<&[f64]>,
+        out0: &mut [f64],
         mut out1_opt: Option<&mut [f64]>,
     ) -> Result<(), TrainError> {
         if s0.len() != self.sig_len || out0.len() != self.sig_len {
@@ -265,21 +291,16 @@ impl ErbWhiteningFilter {
         }
 
         let num_bins = self.n_fft / 2 + 1;
-        let (mut r0, mut i0) = (vec![0.0_f64; num_bins], vec![0.0_f64; num_bins]);
-        let (mut r1, mut i1) = if s1_opt.is_some() {
-            (vec![0.0_f64; num_bins], vec![0.0_f64; num_bins])
-        } else {
-            (Vec::new(), Vec::new())
-        };
+        let (r0, i0, r1, i1) = spec_bufs;
 
         paired_real_forward_unwindowed(
             &self.plan,
             s0,
             s1_opt,
             ws,
-            (&mut r0, &mut i0),
+            (&mut r0[..num_bins], &mut i0[..num_bins]),
             if s1_opt.is_some() {
-                Some((&mut r1, &mut i1))
+                Some((&mut r1[..num_bins], &mut i1[..num_bins]))
             } else {
                 None
             },
@@ -302,9 +323,9 @@ impl ErbWhiteningFilter {
 
         paired_real_backward_unwindowed(
             &self.plan,
-            (&r0, &i0),
+            (&r0[..num_bins], &i0[..num_bins]),
             if s1_opt.is_some() {
-                Some((&r1, &i1))
+                Some((&r1[..num_bins], &i1[..num_bins]))
             } else {
                 None
             },
@@ -331,40 +352,153 @@ impl ErbWhiteningFilter {
                 actual: feats.len().min(tgt.len().saturating_mul(dim.max(1))),
             });
         }
+        let num_bins = self.n_fft / 2 + 1;
+        let even_cols = (dim / 2) * 2;
+        if even_cols > 0 {
+            struct ErbPairScratch<'a> {
+                s0: &'a mut [f64],
+                s1: &'a mut [f64],
+                o0: &'a mut [f64],
+                o1: &'a mut [f64],
+                r0: &'a mut [f64],
+                i0: &'a mut [f64],
+                r1: &'a mut [f64],
+                i1: &'a mut [f64],
+            }
+            let mut pairs: Vec<&mut [f32]> =
+                feats[..even_cols * m].chunks_exact_mut(2 * m).collect();
+            let filter_pair_slice = |pair: &mut [f32],
+                                     ws: &mut PairedFftWorkspace,
+                                     bufs: ErbPairScratch<'_>|
+             -> Result<(), TrainError> {
+                if pair.iter().all(|&v| v == 0.0) {
+                    return Ok(());
+                }
+                let ErbPairScratch {
+                    s0,
+                    s1,
+                    o0,
+                    o1,
+                    r0,
+                    i0,
+                    r1,
+                    i1,
+                } = bufs;
+                let (col0_slice, col1_slice) = pair.split_at_mut(m);
+                for (dst, &v) in s0.iter_mut().zip(col0_slice.iter()) {
+                    *dst = f64::from(v);
+                }
+                for (dst, &v) in s1.iter_mut().zip(col1_slice.iter()) {
+                    *dst = f64::from(v);
+                }
+                self.filter_pair_with_scratch(ws, (r0, i0, r1, i1), s0, Some(s1), o0, Some(o1))?;
+                for (dst, &v) in col0_slice.iter_mut().zip(o0.iter()) {
+                    *dst = v as f32;
+                }
+                for (dst, &v) in col1_slice.iter_mut().zip(o1.iter()) {
+                    *dst = v as f32;
+                }
+                Ok(())
+            };
+            if pairs.len() >= 4 && self.n_fft >= 4_096 {
+                let workers = std::thread::available_parallelism()
+                    .map_or(4, |n| n.get())
+                    .clamp(2, 8);
+                let chunk_pairs = pairs.len().div_ceil(workers);
+                let results: Vec<Result<(), TrainError>> = std::thread::scope(|s| {
+                    let mut handles = Vec::new();
+                    for chunk in pairs.chunks_mut(chunk_pairs) {
+                        handles.push(s.spawn(move || {
+                            let mut ws = self.make_workspace();
+                            let mut s0 = vec![0.0_f64; m];
+                            let mut s1 = vec![0.0_f64; m];
+                            let mut o0 = vec![0.0_f64; m];
+                            let mut o1 = vec![0.0_f64; m];
+                            let mut r0 = vec![0.0_f64; num_bins];
+                            let mut i0 = vec![0.0_f64; num_bins];
+                            let mut r1 = vec![0.0_f64; num_bins];
+                            let mut i1 = vec![0.0_f64; num_bins];
+                            for pair in chunk {
+                                filter_pair_slice(
+                                    pair,
+                                    &mut ws,
+                                    ErbPairScratch {
+                                        s0: &mut s0,
+                                        s1: &mut s1,
+                                        o0: &mut o0,
+                                        o1: &mut o1,
+                                        r0: &mut r0,
+                                        i0: &mut i0,
+                                        r1: &mut r1,
+                                        i1: &mut i1,
+                                    },
+                                )?;
+                            }
+                            Ok(())
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("erb whitening thread"))
+                        .collect()
+                });
+                for res in results {
+                    res?;
+                }
+            } else {
+                let mut ws = self.make_workspace();
+                let mut s0 = vec![0.0_f64; m];
+                let mut s1 = vec![0.0_f64; m];
+                let mut o0 = vec![0.0_f64; m];
+                let mut o1 = vec![0.0_f64; m];
+                let mut r0 = vec![0.0_f64; num_bins];
+                let mut i0 = vec![0.0_f64; num_bins];
+                let mut r1 = vec![0.0_f64; num_bins];
+                let mut i1 = vec![0.0_f64; num_bins];
+                for pair in pairs {
+                    filter_pair_slice(
+                        pair,
+                        &mut ws,
+                        ErbPairScratch {
+                            s0: &mut s0,
+                            s1: &mut s1,
+                            o0: &mut o0,
+                            o1: &mut o1,
+                            r0: &mut r0,
+                            i0: &mut i0,
+                            r1: &mut r1,
+                            i1: &mut i1,
+                        },
+                    )?;
+                }
+            }
+        }
+
         let mut ws = self.make_workspace();
         let mut s0 = vec![0.0_f64; m];
         let mut s1 = vec![0.0_f64; m];
         let mut o0 = vec![0.0_f64; m];
         let mut o1 = vec![0.0_f64; m];
-
-        let mut c = 0_usize;
-        while c + 1 < dim {
-            let (col0_slice, col1_slice) =
-                (&feats[c * m..(c + 1) * m], &feats[(c + 1) * m..(c + 2) * m]);
-            for (dst, &v) in s0.iter_mut().zip(col0_slice) {
-                *dst = f64::from(v);
-            }
-            for (dst, &v) in s1.iter_mut().zip(col1_slice) {
-                *dst = f64::from(v);
-            }
-            self.filter_pair_into(&mut ws, &s0, Some(&s1), &mut o0, Some(&mut o1))?;
-            for (dst, &v) in feats[c * m..(c + 1) * m].iter_mut().zip(&o0) {
-                *dst = v as f32;
-            }
-            for (dst, &v) in feats[(c + 1) * m..(c + 2) * m].iter_mut().zip(&o1) {
-                *dst = v as f32;
-            }
-            c += 2;
-        }
-
-        if c < dim {
+        let mut r0 = vec![0.0_f64; num_bins];
+        let mut i0 = vec![0.0_f64; num_bins];
+        let mut r1 = vec![0.0_f64; num_bins];
+        let mut i1 = vec![0.0_f64; num_bins];
+        if even_cols < dim {
+            let c = even_cols;
             for (dst, &v) in s0.iter_mut().zip(&feats[c * m..(c + 1) * m]) {
                 *dst = f64::from(v);
             }
             for (dst, &v) in s1.iter_mut().zip(tgt.iter()) {
                 *dst = f64::from(v);
             }
-            self.filter_pair_into(&mut ws, &s0, Some(&s1), &mut o0, Some(&mut o1))?;
+            self.filter_pair_with_scratch(
+                &mut ws,
+                (&mut r0, &mut i0, &mut r1, &mut i1),
+                &s0,
+                Some(&s1),
+                &mut o0,
+                Some(&mut o1),
+            )?;
             for (dst, &v) in feats[c * m..(c + 1) * m].iter_mut().zip(&o0) {
                 *dst = v as f32;
             }
@@ -375,7 +509,14 @@ impl ErbWhiteningFilter {
             for (dst, &v) in s0.iter_mut().zip(tgt.iter()) {
                 *dst = f64::from(v);
             }
-            self.filter_pair_into(&mut ws, &s0, None, &mut o0, None)?;
+            self.filter_pair_with_scratch(
+                &mut ws,
+                (&mut r0, &mut i0, &mut r1, &mut i1),
+                &s0,
+                None,
+                &mut o0,
+                None,
+            )?;
             for (dst, &v) in tgt.iter_mut().zip(&o0) {
                 *dst = v as f32;
             }

@@ -8,7 +8,7 @@ use crate::perceptual::uatt::{UattCertTargetCache, UattFastCertMetrics};
 use crate::runner::TrainRunner;
 
 use super::super::model::{SonaModelF64, StereoTrainingPairs};
-use super::super::pass2_opt::eval::eval_model_pass2_audio_with_checkpoints;
+use super::super::pass2_opt::eval::eval_model_pass2_audio_pred_only;
 use super::super::pass2_opt::theta::TIER_QUADS;
 use super::super::pass2_opt::varpro_sync::materialize_tier_view;
 use super::{
@@ -51,17 +51,16 @@ fn eval_pass3_fast_cert(
 ) -> Result<UattFastCertMetrics, TrainError> {
     let n = pairs.aligned_len();
     let view = materialize_tier_view(model, 3);
-    let buf = eval_model_pass2_audio_with_checkpoints(
+    let (pred_l, pred_r) = eval_model_pass2_audio_pred_only(
         runner,
         &view,
         &pairs.in_l[..n],
         &pairs.in_r[..n],
         TIER_QUADS[3],
-        false,
     )?;
     cache.eval_fast_cert_with_coherence(
-        &buf.pred_l[w..n],
-        &buf.pred_r[w..n],
+        &pred_l[w..n],
+        &pred_r[w..n],
         options.phase_coherence,
         options.reg_coherent,
     )
