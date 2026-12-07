@@ -282,6 +282,154 @@ fn solve_joint_kautz_candidates(
     (accepted, out_l, out_r, after_e, [kept_lock0, kept_lock1])
 }
 
+fn check_kautz_full_and_chunks(
+    inp: &KautzFitInputs<'_>,
+    out_l: &[f64],
+    out_r: &[f64],
+    after_e: f64,
+    before_e: f64,
+    fit_end: usize,
+) -> Result<(), Option<(usize, usize)>> {
+    let n = out_l.len().min(out_r.len());
+    let start = inp.start;
+    if n <= start {
+        return Ok(());
+    }
+    let span = n - start;
+    let short_covered = n < 8_192 && fit_end >= n;
+    let max_after = if short_covered {
+        before_e * 0.995
+    } else {
+        before_e * 0.985
+    };
+    let chunk_len = span.clamp(1, 4_096);
+    let n_chunks = span.div_ceil(chunk_len).max(1);
+    let mean_chunk_e = before_e / (n_chunks as f64);
+
+    let mut worst_excess = 0.0_f64;
+    let mut worst_chunk = None;
+    let mut cs = start;
+    while cs < n {
+        let ce = (cs + chunk_len).min(n);
+        let mut res_in_chunk_e = 0.0_f64;
+        let mut kautz_chunk_e = 0.0_f64;
+        for t in cs..ce {
+            let rl = inp.res_in_l[t];
+            let rr = inp.res_in_r[t];
+            let pl = rl - out_l[t];
+            let pr = rr - out_r[t];
+            res_in_chunk_e += rl * rl + rr * rr;
+            kautz_chunk_e += pl * pl + pr * pr;
+        }
+        let excess = kautz_chunk_e - (2.25 * res_in_chunk_e + 0.05 * mean_chunk_e);
+        if !kautz_chunk_e.is_finite() || excess > worst_excess {
+            worst_excess = if excess.is_finite() {
+                excess
+            } else {
+                f64::INFINITY
+            };
+            worst_chunk = Some((cs, ce));
+        }
+        cs = ce;
+    }
+
+    if worst_chunk.is_some() || !after_e.is_finite() || after_e >= max_after {
+        Err(worst_chunk)
+    } else {
+        Ok(())
+    }
+}
+
+fn worst_chunk_offender_idx(
+    acc: &[KautzPairF64],
+    inp: &KautzFitInputs<'_>,
+    cs: usize,
+    ce: usize,
+) -> usize {
+    let onset_host = kautz_host_onset_delay(16, inp.sample_rate_hz);
+    let mut onset_l = vec![0.0_f64; ce];
+    let mut onset_r = vec![0.0_f64; ce];
+    if ce > onset_host {
+        onset_l[onset_host..ce].copy_from_slice(&inp.input_l[..(ce - onset_host)]);
+        onset_r[onset_host..ce].copy_from_slice(&inp.input_r[..(ce - onset_host)]);
+    }
+    let mut worst_idx = acc.len().saturating_sub(1);
+    let mut worst_e = -1.0_f64;
+    for (idx, pair) in acc.iter().enumerate() {
+        let (r_h, th_h) = kautz_48k_zoh_to_host(pair.r_low, pair.theta, inp.sample_rate_hz);
+        let (mr_l, mi_l) = synth_kautz_unit_mode(r_h, th_h, &onset_l);
+        let (mr_r, mi_r) = synth_kautz_unit_mode(r_h, th_h, &onset_r);
+        let scale = 2.0 * h2_norm_b_gamma(r_h);
+        let mut e = 0.0_f64;
+        for t in cs..ce {
+            let yl = scale * (pair.c_re_l * mr_l[t] - pair.c_im_l * mi_l[t]);
+            let yr = scale * (pair.c_re_r * mr_r[t] - pair.c_im_r * mi_r[t]);
+            e += yl * yl + yr * yr;
+        }
+        if !e.is_finite() || e > worst_e {
+            worst_e = if e.is_finite() { e } else { f64::INFINITY };
+            worst_idx = idx;
+        }
+    }
+    worst_idx
+}
+
+type ValidatedKautzSol = (Vec<KautzPairF64>, Vec<f64>, Vec<f64>, f64, [usize; 2]);
+
+fn validate_and_prune_kautz_bank(
+    sol: ValidatedKautzSol,
+    inp: &KautzFitInputs<'_>,
+    blocks: &[(usize, usize)],
+    before_e: f64,
+    fit_end: usize,
+) -> Option<ValidatedKautzSol> {
+    let (mut acc, mut out_l, mut out_r, mut err, mut locks) = sol;
+    if acc.is_empty() {
+        return None;
+    }
+    let mut worst_chunk =
+        match check_kautz_full_and_chunks(inp, &out_l, &out_r, err, before_e, fit_end) {
+            Ok(()) => return Some((acc, out_l, out_r, err, locks)),
+            Err(wc) => wc,
+        };
+
+    while acc.len() > 1 {
+        let drop_idx = match worst_chunk {
+            Some((cs, ce)) => worst_chunk_offender_idx(&acc, inp, cs, ce),
+            None => acc.len() - 1,
+        };
+        acc.remove(drop_idx);
+        if drop_idx < locks[0] {
+            locks[0] -= 1;
+        }
+        if drop_idx < locks[1] {
+            locks[1] -= 1;
+        }
+        let poles: Vec<(f64, f64, f64)> = acc
+            .iter()
+            .map(|p| {
+                let (r_h, th_h) = kautz_48k_zoh_to_host(p.r_low, p.theta, inp.sample_rate_hz);
+                (r_h, th_h, h2_norm_b_gamma(r_h))
+            })
+            .collect();
+        let (next_acc, next_ol, next_or, next_err, next_locks) =
+            solve_joint_kautz_candidates(&poles, inp, blocks, locks);
+        if next_acc.is_empty() {
+            return None;
+        }
+        acc = next_acc;
+        out_l = next_ol;
+        out_r = next_or;
+        err = next_err;
+        locks = next_locks;
+        match check_kautz_full_and_chunks(inp, &out_l, &out_r, err, before_e, fit_end) {
+            Ok(()) => return Some((acc, out_l, out_r, err, locks)),
+            Err(wc) => worst_chunk = wc,
+        }
+    }
+    None
+}
+
 /// Fits a 2-pass OMP + Steiglitz–McBride refined `2K × 2K` joint stereo Kautz bank (up to `32`
 /// pairs, `r_low in [0.25, r_max]`, `dr = 0.0`) on the `t >= 16` onset residual
 /// (`ref[train.pipeline.physics-probe]`, `ref[dsp.op-m.kautz.pole-extraction]`).
@@ -368,13 +516,14 @@ pub(crate) fn fit_joint_kautz_bank(
         return (Vec::new(), res_in_l[..n].to_vec(), res_in_r[..n].to_vec());
     }
 
-    // Pass A (OMP Stage 1): Solve joint Cholesky across initial candidate bank.
-    let (acc_a, out_al, out_ar, err_a, kept_locks) =
-        solve_joint_kautz_candidates(&base_poles, inp, &blocks, [base_lock0, base_lock1]);
-    let mut best = if err_a < before_e * 0.995 {
-        Some((acc_a.clone(), out_al, out_ar, err_a))
-    } else {
-        None
+    // Pass A (OMP Stage 1): Solve joint Cholesky across initial candidate bank & validate chunks.
+    let sol_a = solve_joint_kautz_candidates(&base_poles, inp, &blocks, [base_lock0, base_lock1]);
+    let valid_a = validate_and_prune_kautz_bank(sol_a, inp, &blocks, before_e, fit_end);
+    let (acc_a, err_a, kept_locks, mut best) = match valid_a {
+        Some((acc, out_l, out_r, err, locks)) => {
+            (acc.clone(), err, locks, Some((acc, out_l, out_r, err)))
+        }
+        None => (Vec::new(), before_e, [0, 0], None),
     };
 
     // Pass B (OMP Stage 2 + Steiglitz–McBride residual refinement): keep top modes from Pass A,
@@ -459,15 +608,19 @@ pub(crate) fn fit_joint_kautz_bank(
             }
         }
         if combined.len() > acc_a.len().min(keep_n) {
-            let (acc_b, out_bl, out_br, err_b, _) = solve_joint_kautz_candidates(
+            let sol_b = solve_joint_kautz_candidates(
                 &combined,
                 inp,
                 &blocks,
                 [kept_locks[0].min(keep_n), kept_locks[1].min(keep_n)],
             );
-            let cur_best_err = best.as_ref().map_or(before_e * 0.995, |b| b.3);
-            if err_b < cur_best_err && !acc_b.is_empty() {
-                best = Some((acc_b, out_bl, out_br, err_b));
+            if let Some((acc_b, out_bl, out_br, err_b, _)) =
+                validate_and_prune_kautz_bank(sol_b, inp, &blocks, before_e, fit_end)
+            {
+                let cur_best_err = best.as_ref().map_or(before_e * 0.985, |b| b.3);
+                if err_b < cur_best_err && !acc_b.is_empty() {
+                    best = Some((acc_b, out_bl, out_br, err_b));
+                }
             }
         }
     }
@@ -621,6 +774,61 @@ mod tests {
             assert!(
                 (acc_locked[0].theta - TAU * 250.0 / sr).abs() < 1.0e-3
                     || acc_locked[0].theta == th1
+            );
+        }
+    }
+
+    #[test]
+    fn test_kautz_full_signal_chunk_guard_rejects_nonlinear_distortion_blowup() {
+        let n = 16_384_usize;
+        let sr = 48_000.0_f64;
+        let mut x = vec![0.0_f64; n];
+        let mut hp = 0.0_f64;
+        let hp_a = 1.0 - (-TAU * 720.0 / sr).exp();
+        let mut nl_res = vec![0.0_f64; n];
+        for t in 0..n {
+            let s = (t as f64) / sr;
+            let env = if (4_096..8_192).contains(&t) {
+                0.0
+            } else {
+                0.6 + 0.4 * (TAU * 3.0 * s).sin()
+            };
+            let v = env * (0.5 * (TAU * 180.0 * s).sin() + 0.3 * (TAU * 1_100.0 * s).cos());
+            x[t] = v;
+            hp += hp_a * (v - hp);
+            nl_res[t] = (4.0 * (v - hp)).tanh() - 0.85 * v;
+        }
+        let mut cands = vec![(0.994_f64, TAU * 20.0 / sr)];
+        append_log_octave_h2_candidates(&mut cands, sr, 24);
+        let inp = KautzFitInputs {
+            candidates: &cands,
+            input_l: &x,
+            input_r: &x,
+            res_in_l: &nl_res,
+            res_in_r: &nl_res,
+            start: 32,
+            k_limit: 24,
+            sample_rate_hz: sr,
+            r_max: MAX_PASS1_KAUTZ_R,
+            lock_prefix_lens: [0, 0],
+        };
+        let (acc, out_l, _) = fit_joint_kautz_bank(&inp);
+        let before_e: f64 = nl_res[32..].iter().map(|v| 2.0 * v * v).sum();
+        let n_chunks = (n - 32).div_ceil(4_096);
+        let mean_chunk_e = before_e / (n_chunks as f64);
+        for cs in (32..n).step_by(4_096) {
+            let ce = (cs + 4_096).min(n);
+            let res_in_ce: f64 = nl_res[cs..ce].iter().map(|v| 2.0 * v * v).sum();
+            let kautz_ce: f64 = (cs..ce)
+                .map(|t| {
+                    let p = nl_res[t] - out_l[t];
+                    2.0 * p * p
+                })
+                .sum();
+            assert!(
+                kautz_ce <= 2.25 * res_in_ce + 0.05 * mean_chunk_e + 1.0e-12,
+                "acc_len={} cs={cs} kautz_ce={kautz_ce} res_in_ce={res_in_ce}",
+                acc.len()
             );
         }
     }

@@ -7,7 +7,7 @@ use dnam_kernels::MIN_TPT_G;
 
 use crate::gpu::abi::PRESCREEN_SEED_PARAM_STRIDE;
 
-use super::super::super::model::{CoreQuadF64, SonaModelF64};
+use super::super::super::model::{CoreQuadF64, FrontSvfF64, SonaModelF64};
 
 #[inline]
 fn van_der_corput(mut idx: usize, base: usize) -> f64 {
@@ -84,10 +84,38 @@ struct OctaveQuadSpec {
     lru_kap: [f64; 4],
     sag: [f64; 4],
     drive: [f64; 4],
-    bias_drive: [f64; 4],
-    wf_mix: [f64; 4],
-    glu: [f64; 4],
+    lin_mix: [f64; 4],
     link: f64,
+}
+
+#[inline]
+fn set_clean_v4_dynamics(quad: &mut CoreQuadF64) {
+    quad.g0 = [1.02, 1.0, 0.98, 1.0];
+    quad.g_inf = [0.98, 1.0, 1.02, 1.0];
+    quad.d_pre = [1.0e-3; 4];
+    quad.se_w_sq = [0.25; 4];
+    quad.se_d_bus = [0.0; 4];
+    quad.out_gain = [1.0; 4];
+}
+
+#[inline]
+fn seed_clean_front_svf(model: &mut SonaModelF64) {
+    model.front_svf[0] = FrontSvfF64 {
+        front_svf_g: [0.77; 4],
+        front_svf_k: [1.4; 4],
+        front_c_lp: [0.0; 4],
+        front_c_bp: [-0.25, -0.5, -1.0, -2.0],
+        front_c_u: [1.0; 4],
+    };
+    for fsvf in &mut model.front_svf[1..3] {
+        *fsvf = FrontSvfF64 {
+            front_svf_g: [0.35, 0.65, 1.0, 1.5],
+            front_svf_k: [1.4; 4],
+            front_c_lp: [0.15; 4],
+            front_c_bp: [-0.35; 4],
+            front_c_u: [1.0; 4],
+        };
+    }
 }
 
 fn set_octave_quad(quad: &mut CoreQuadF64, sr_hz: f64, spec: &OctaveQuadSpec) {
@@ -111,9 +139,11 @@ fn set_octave_quad(quad: &mut CoreQuadF64, sr_hz: f64, spec: &OctaveQuadSpec) {
     quad.lru_stereo_link = [spec.link; 4];
     quad.sag_depth = spec.sag;
     quad.adaa_drive = spec.drive;
-    quad.lru_bias_drive = spec.bias_drive;
-    quad.wavefolder_mix = spec.wf_mix;
-    quad.glu_mix = spec.glu;
+    quad.lru_bias_drive = [0.0; 4];
+    quad.wavefolder_mix = [0.0; 4];
+    quad.glu_mix = [0.0; 4];
+    quad.lin_mix = spec.lin_mix;
+    set_clean_v4_dynamics(quad);
     quad.in_mid_weight = [1.0; 4];
     quad.in_side_weight = [1.0; 4];
 }
@@ -145,28 +175,35 @@ pub(in crate::solver::pass2_opt) fn init_universal_multiscale_core_quads(
         [0.0, 0.0, 0.0, 1.0],
         [0.0, 0.0, 0.0, 0.0],
     ];
-    let broadband_asym = [
-        [0.25, 0.0, 0.0, 0.0],
-        [0.0, 0.25, 0.0, 0.0],
-        [0.0, 0.0, 0.25, 0.0],
-        [0.75, 0.75, 0.75, 1.0],
+    let lpf_6db_bp = [
+        [1.0, 1.0, 0.0, 0.0],
+        [0.5, 0.5, 1.0, 1.0],
+        [0.0; 4],
+        [0.0; 4],
+    ];
+    let hpf_6db = [[0.0; 4], [2.0; 4], [1.0; 4], [0.0; 4]];
+    let hpf_broadband = [
+        [0.0, 0.0, 0.0, 0.0],
+        [2.0, 0.25, 0.0, 0.0],
+        [1.0, 0.0, 0.25, 0.0],
+        [0.0, 0.75, 0.75, 1.0],
     ];
 
     let specs = [
+        // Quad 1 (Block 1 Local 0): 1st-order 6 dB/oct post-drive LPF lanes + 2nd-order BP lanes.
         OctaveQuadSpec {
-            freqs_hz: [85.0, 220.0, 550.0, 1_400.0],
-            k_vals: [1.414; 4],
-            tones: bp_split,
+            freqs_hz: [1_200.0, 3_600.0, 550.0, 1_400.0],
+            k_vals: [2.5, 2.5, 1.414, 1.414],
+            tones: lpf_6db_bp,
             lru_rel: [0.996, 0.992, 0.985, 0.970],
             lru_atk: [0.65, 0.45, 0.25, 0.15],
             lru_kap: [0.4, 0.6, 0.8, 1.0],
             sag: [0.45, 0.65, 0.80, 0.90],
-            drive: [0.8, 1.2, 1.8, 2.6],
-            bias_drive: [0.0, 0.15, -0.15, 0.30],
-            wf_mix: [0.0; 4],
-            glu: [0.0; 4],
+            drive: [0.25, 0.5, 0.75, 1.0],
+            lin_mix: [0.5, 0.75, 0.0, 0.0],
             link: 0.5,
         },
+        // Quad 2 (Block 2 Local 0): 2nd-order bp_split covering [320, 900, 2400, 6200] Hz.
         OctaveQuadSpec {
             freqs_hz: [320.0, 900.0, 2_400.0, 6_200.0],
             k_vals: [1.414; 4],
@@ -175,40 +212,37 @@ pub(in crate::solver::pass2_opt) fn init_universal_multiscale_core_quads(
             lru_atk: [0.80, 0.60, 0.35, 0.20],
             lru_kap: [0.5, 0.7, 0.9, 1.0],
             sag: [0.60, 0.75, 0.85, 0.92],
-            drive: [1.2, 2.5, 5.0, 10.0],
-            bias_drive: [0.10, -0.20, 0.25, -0.35],
-            wf_mix: [0.0; 4],
-            glu: [0.0; 4],
+            drive: [0.6, 1.2, 2.0, 3.0],
+            lin_mix: [0.0; 4],
             link: 0.8,
         },
+        // Quad 3 (Block 3 Local 0): 1st-order 6 dB/oct HPF lane + broadband asymmetric drive.
         OctaveQuadSpec {
-            freqs_hz: [120.0, 600.0, 2_000.0, 7_500.0],
-            k_vals: [1.0; 4],
-            tones: broadband_asym,
+            freqs_hz: [720.0, 600.0, 2_000.0, 7_500.0],
+            k_vals: [2.5, 1.0, 1.0, 1.0],
+            tones: hpf_broadband,
             lru_rel: [0.995, 0.990, 0.980, 0.960],
             lru_atk: [0.50, 0.35, 0.20, 0.10],
             lru_kap: [0.3, 0.5, 0.7, 0.9],
             sag: [0.25, 0.50, 0.75, 0.90],
-            drive: [1.5, 4.5, 12.0, 24.0],
-            bias_drive: [0.25, -0.25, 0.50, -0.50],
-            wf_mix: [0.0; 4],
-            glu: [0.2, -0.2, 0.35, -0.35],
+            drive: [0.5, 1.2, 2.2, 3.5],
+            lin_mix: [0.0; 4],
             link: 0.25,
         },
+        // Quad 4 (Block 0 Local 1): 1st-order 6 dB/oct Block-0 pre-drive HPF lanes.
         OctaveQuadSpec {
-            freqs_hz: [70.0, 140.0, 280.0, 560.0],
-            k_vals: [0.87; 4],
-            tones: low_oct,
+            freqs_hz: [80.0, 220.0, 720.0, 1_800.0],
+            k_vals: [2.5; 4],
+            tones: hpf_6db,
             lru_rel: [0.9985, 0.997, 0.993, 0.986],
             lru_atk: [0.75, 0.55, 0.35, 0.20],
             lru_kap: [0.6, 0.75, 0.85, 1.0],
             sag: [0.55, 0.75, 0.88, 0.95],
-            drive: [0.9, 1.6, 2.8, 4.5],
-            bias_drive: [0.0, 0.2, -0.2, 0.3],
-            wf_mix: [0.0; 4],
-            glu: [0.0; 4],
+            drive: [0.6, 1.2, 2.2, 3.2],
+            lin_mix: [0.0; 4],
             link: 1.0,
         },
+        // Quad 5 (Block 1 Local 1): 2nd-order high-octave bank.
         OctaveQuadSpec {
             freqs_hz: [1_120.0, 2_240.0, 4_480.0, 8_960.0],
             k_vals: [0.87; 4],
@@ -217,12 +251,11 @@ pub(in crate::solver::pass2_opt) fn init_universal_multiscale_core_quads(
             lru_atk: [0.75, 0.55, 0.35, 0.20],
             lru_kap: [0.6, 0.75, 0.85, 1.0],
             sag: [0.55, 0.75, 0.88, 0.95],
-            drive: [0.9, 1.8, 3.2, 5.2],
-            bias_drive: [-0.15, 0.2, -0.25, 0.3],
-            wf_mix: [0.0; 4],
-            glu: [0.0; 4],
+            drive: [0.8, 1.5, 2.5, 3.5],
+            lin_mix: [0.0; 4],
             link: 1.0,
         },
+        // Quad 6 (Block 2 Local 1): 2nd-order bandpass bank.
         OctaveQuadSpec {
             freqs_hz: [100.0, 350.0, 1_000.0, 3_000.0],
             k_vals: [0.62, 0.55, 0.55, 0.71],
@@ -231,12 +264,11 @@ pub(in crate::solver::pass2_opt) fn init_universal_multiscale_core_quads(
             lru_atk: [0.60, 0.40, 0.25, 0.15],
             lru_kap: [0.4, 0.6, 0.8, 0.95],
             sag: [0.30, 0.65, 0.85, 0.94],
-            drive: [1.2, 2.5, 5.0, 8.0],
-            bias_drive: [0.2, -0.3, 0.45, -0.55],
-            wf_mix: [0.0, 0.0, 0.15, 0.30],
-            glu: [0.3, -0.3, 0.5, -0.5],
+            drive: [0.7, 1.4, 2.4, 3.5],
+            lin_mix: [0.0; 4],
             link: 0.5,
         },
+        // Quad 7 (Block 3 Local 1): 2nd-order bp_split bank.
         OctaveQuadSpec {
             freqs_hz: [180.0, 700.0, 2_200.0, 6_800.0],
             k_vals: [1.18; 4],
@@ -245,12 +277,11 @@ pub(in crate::solver::pass2_opt) fn init_universal_multiscale_core_quads(
             lru_atk: [0.70, 0.50, 0.30, 0.15],
             lru_kap: [0.5, 0.7, 0.85, 1.0],
             sag: [0.50, 0.72, 0.88, 0.95],
-            drive: [1.0, 2.2, 4.2, 7.5],
-            bias_drive: [0.15, -0.25, 0.35, -0.45],
-            wf_mix: [0.0; 4],
-            glu: [0.0; 4],
+            drive: [0.6, 1.4, 2.4, 3.5],
+            lin_mix: [0.0; 4],
             link: 0.75,
         },
+        // Quad 8 (Block 0 Local 2): 2nd-order low-octave bank.
         OctaveQuadSpec {
             freqs_hz: [65.0, 190.0, 480.0, 1_300.0],
             k_vals: [0.83; 4],
@@ -259,12 +290,11 @@ pub(in crate::solver::pass2_opt) fn init_universal_multiscale_core_quads(
             lru_atk: [0.85, 0.50, 0.25, 0.10],
             lru_kap: [0.6, 0.8, 0.9, 1.0],
             sag: [0.70, 0.85, 0.93, 0.95],
-            drive: [0.7, 2.2, 4.5, 9.0],
-            bias_drive: [0.35, -0.40, 0.60, -0.65],
-            wf_mix: [0.0, 0.1, 0.25, 0.45],
-            glu: [0.2, -0.25, 0.35, -0.4],
+            drive: [0.5, 1.2, 2.2, 3.4],
+            lin_mix: [0.0; 4],
             link: 1.0,
         },
+        // Quad 9 (Block 1 Local 2): 2nd-order high-octave bank.
         OctaveQuadSpec {
             freqs_hz: [2_800.0, 5_200.0, 8_200.0, 11_500.0],
             k_vals: [0.83; 4],
@@ -273,10 +303,8 @@ pub(in crate::solver::pass2_opt) fn init_universal_multiscale_core_quads(
             lru_atk: [0.85, 0.50, 0.25, 0.10],
             lru_kap: [0.6, 0.8, 0.9, 1.0],
             sag: [0.70, 0.85, 0.93, 0.95],
-            drive: [0.7, 2.2, 4.5, 9.0],
-            bias_drive: [-0.35, 0.40, -0.60, 0.65],
-            wf_mix: [0.0, 0.1, 0.25, 0.45],
-            glu: [-0.2, 0.25, -0.35, 0.4],
+            drive: [0.5, 1.2, 2.2, 3.4],
+            lin_mix: [0.0; 4],
             link: 1.0,
         },
     ];
@@ -285,6 +313,27 @@ pub(in crate::solver::pass2_opt) fn init_universal_multiscale_core_quads(
     }
     if model.core_quads[3].rect_sign.iter().all(|&v| v > 0.0) {
         model.core_quads[3].rect_sign = [1.0, -1.0, 1.0, -1.0];
+    }
+
+    let front_inert = model.front_svf.iter().all(|f| {
+        f.front_c_lp.iter().all(|&v| v.abs() < 1.0e-12)
+            && f.front_c_bp.iter().all(|&v| v.abs() < 1.0e-12)
+    });
+    if front_inert {
+        seed_clean_front_svf(model);
+    }
+
+    let pre_conv_enabled = model.active_fir_taps == 0
+        || model.pre_conv_u_gain[0].abs() > 1.0e-9
+        || model.pre_conv_u_gain[1].abs() > 1.0e-9;
+    let w_ro_all_zero = model
+        .w_ro
+        .iter()
+        .all(|row| row.iter().all(|&w| w.abs() < 1.0e-12));
+    if w_ro_all_zero && pre_conv_enabled {
+        for row in &mut model.w_ro[4..8] {
+            row[0] = 0.1;
+        }
     }
 
     // Causal multi-stage diagonal coupling across `SONA_INTERBLOCK_TILES` preserving tier prefixes:
@@ -340,7 +389,8 @@ pub(in crate::solver::pass2_opt) fn unpack_prescreen_seed(
         (2.0 * d0).clamp(0.25, 30.0),
         (4.0 * d0).clamp(0.25, 30.0),
     ];
-    q0.lru_bias_drive = [f64::from(s[15]); 4];
+    q0.lru_bias_drive = [0.0; 4];
+    set_clean_v4_dynamics(q0);
     init_universal_multiscale_core_quads(model, sample_rate_hz);
 }
 
@@ -364,8 +414,13 @@ pub(in crate::solver::pass2_opt) fn build_clean_broadband_polyadaa_candidate(
     cand.op_n_pre_zoh_hold_depth = 0.0;
     cand.op_n_pre_beta_q = 0.0;
     let q0 = &mut cand.core_quads[0];
+    q0.tone_lp = [0.15; 4];
+    q0.tone_bp = [0.15; 4];
+    q0.tone_hp = [0.15; 4];
     q0.tone_dir = [1.0; 4];
     q0.adaa_drive = [0.25, 0.50, 1.0, 2.0];
+    set_clean_v4_dynamics(q0);
+    seed_clean_front_svf(&mut cand);
     cand.w_ro[0][6] = 0.15;
     cand.w_ro[0][7] = 0.15;
     cand
@@ -409,4 +464,60 @@ pub(in crate::solver::pass2_opt) fn seed_pass1_inert_defaults(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_clean_multiscale_core_quads_v4_dynamics_front_svf_and_pre_conv_seeding() {
+        let base = SonaModelF64::new(48_000.0);
+        let mut seeded = base.clone();
+        let tbl = generate_generic_sobol_seeds_with_offset(8, 48_000.0, 0);
+        unpack_prescreen_seed(&mut seeded, &tbl, 0, 48_000.0);
+
+        for (qi, q) in seeded.core_quads.iter().enumerate() {
+            assert_eq!(q.lru_bias_drive, [0.0; 4], "q{qi} lru_bias_drive");
+            assert_eq!(q.wavefolder_mix, [0.0; 4], "q{qi} wf_mix");
+            assert_eq!(q.glu_mix, [0.0; 4], "q{qi} glu");
+            assert_eq!(q.g0, [1.02, 1.0, 0.98, 1.0], "q{qi} g0");
+            assert_eq!(q.g_inf, [0.98, 1.0, 1.02, 1.0], "q{qi} g_inf");
+            assert_eq!(q.d_pre, [1.0e-3; 4], "q{qi} d_pre");
+            assert_eq!(q.se_w_sq, [0.25; 4], "q{qi} se_w_sq");
+            assert_eq!(q.se_d_bus, [0.0; 4], "q{qi} se_d_bus");
+            assert_eq!(q.out_gain, [1.0; 4], "q{qi} out_gain");
+            if qi >= 1 {
+                assert!(q.adaa_drive.iter().all(|&d| (0.2..=4.0).contains(&d)));
+            }
+        }
+        assert_eq!(seeded.core_quads[1].svf_k, [2.5, 2.5, 1.414, 1.414]);
+        assert_eq!(seeded.core_quads[1].tone_lp, [1.0, 1.0, 0.0, 0.0]);
+        assert_eq!(seeded.core_quads[1].tone_bp, [0.5, 0.5, 1.0, 1.0]);
+        assert_eq!(seeded.core_quads[4].svf_k, [2.5; 4]);
+        assert_eq!(seeded.core_quads[4].tone_hp, [1.0; 4]);
+        assert_eq!(seeded.core_quads[4].tone_bp, [2.0; 4]);
+
+        assert_eq!(seeded.front_svf[0].front_svf_g, [0.77; 4]);
+        assert_eq!(seeded.front_svf[0].front_c_bp, [-0.25, -0.5, -1.0, -2.0]);
+        assert_eq!(seeded.front_svf[1].front_c_lp, [0.15; 4]);
+        assert_eq!(seeded.front_svf[2].front_c_bp, [-0.35; 4]);
+
+        for l in 4..8 {
+            assert_eq!(seeded.w_ro[l][0], 0.1);
+        }
+        for row in &seeded.w_ro {
+            assert_eq!((row[4], row[5], row[10], row[11]), (0.0, 0.0, 0.0, 0.0));
+        }
+
+        let mut ortho = build_clean_broadband_polyadaa_candidate(&base, 48_000.0);
+        assert_eq!(ortho.core_quads[0].tone_lp, [0.15; 4]);
+        assert_eq!(ortho.core_quads[0].tone_bp, [0.15; 4]);
+        assert_eq!(ortho.core_quads[0].tone_hp, [0.15; 4]);
+        assert_eq!(ortho.core_quads[0].tone_dir, [1.0; 4]);
+        assert_eq!(ortho.front_svf[0].front_c_bp, [-0.25, -0.5, -1.0, -2.0]);
+        let q0_snap = ortho.core_quads[0];
+        init_universal_multiscale_core_quads(&mut ortho, 48_000.0);
+        assert_eq!(ortho.core_quads[0], q0_snap);
+    }
 }

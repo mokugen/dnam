@@ -21,7 +21,7 @@ pub(crate) const MAX_AUDIBLE_KAUTZ_HZ: f64 = 19_500.0;
 pub(crate) const MAX_AUDIBLE_KAUTZ_NYQ_FRAC: f64 = 0.42;
 pub(super) const MIN_PHYS_KAUTZ_R_CEIL: f64 = 0.95;
 const PHYS_DECAY_MARGIN_FACTOR: f64 = 2.0;
-const MIN_PHYS_DECAY_BUDGET_SECS: f64 = 0.025;
+const MIN_PHYS_DECAY_BUDGET_SECS: f64 = 0.008;
 pub(super) const MIN_BOUNDARY_POLE_R: f64 = 0.85;
 /// Minimum modal residue norm magnitude required to retain a Kautz pair.
 pub(super) const MIN_KAUTZ_RESIDUE_NORM: f64 = 5.0e-4;
