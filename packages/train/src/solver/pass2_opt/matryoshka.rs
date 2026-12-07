@@ -28,7 +28,10 @@ use super::hybrid::windows::STREAMING_CHUNK_FRAMES;
 use super::theta::{TIER_FIR_TAPS, TIER_KAUTZ, TIER_QUADS, ThetaLayout};
 use super::varpro_sync::materialize_tier_view;
 use hinge::compute_monotone_hinge_and_folded_weights;
-pub(super) use wire_snap::{has_prefix_overrides, snap_tier_override_wire_fp16_bands};
+pub(super) use wire_snap::{
+    snap_override_prefix_wire_fp16_bands, snap_tier_override_wire_fp16_bands,
+    tier_prefix_override_active,
+};
 
 /// Canonical Matryoshka log-loss weights across `[Lite, Full, Pro, Ultra]`.
 pub(super) const MATRYOSHKA_TIER_WEIGHTS: [f64; 4] = [0.15, 0.20, 0.25, 0.40];
@@ -412,7 +415,11 @@ pub(super) fn eval_joint_matryoshka_with_hinge_and_grad(
     let n = ctx.pairs.aligned_len();
     let dim = ctx.layout.dim();
     let active_mask = ctx.loss_eval.active_domain_mask();
-    let emit_prefix_overrides = wire_snap_each_tier && has_prefix_overrides(model);
+    let active_ov = if wire_snap_each_tier {
+        tier_prefix_override_active(model)
+    } else {
+        [false; 4]
+    };
 
     let mut joint_loss = 0.0_f64;
     let mut tier_losses = [0.0_f64; 4];
@@ -430,7 +437,7 @@ pub(super) fn eval_joint_matryoshka_with_hinge_and_grad(
         let mut view = materialize_tier_view(model, ti);
         if wire_snap_each_tier {
             snap_model_fp16(&mut view);
-            if emit_prefix_overrides {
+            if active_ov[ti] {
                 snap_tier_override_wire_fp16_bands(&mut view, ti);
             }
         }

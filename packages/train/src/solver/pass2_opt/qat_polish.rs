@@ -26,8 +26,9 @@ use super::hybrid::contrastive_film::leverage_anchor::{
 };
 use super::hybrid::windows::tier_for_index;
 use super::matryoshka::{
-    MatryoshkaEvalCtx, eval_joint_matryoshka_with_hinge_and_grad, has_prefix_overrides,
-    normalized_tier_weights, snap_tier_override_wire_fp16_bands,
+    MatryoshkaEvalCtx, eval_joint_matryoshka_with_hinge_and_grad, normalized_tier_weights,
+    snap_override_prefix_wire_fp16_bands, snap_tier_override_wire_fp16_bands,
+    tier_prefix_override_active,
 };
 use super::theta::ThetaLayout;
 
@@ -149,7 +150,7 @@ fn capture_tier_override_deltas(model: &SonaModelF64) -> [Option<TierOverrideDel
 }
 
 pub(super) fn snap_tier_overrides_fp16(model: &mut SonaModelF64) {
-    let emit_pfx = has_prefix_overrides(model);
+    let active_ov = tier_prefix_override_active(model);
     for (ti, ov_opt) in model.tier_overrides.iter_mut().enumerate() {
         let Some(ov) = ov_opt.as_deref_mut() else {
             continue;
@@ -176,28 +177,8 @@ pub(super) fn snap_tier_overrides_fp16(model: &mut SonaModelF64) {
             ov.kautz_c_re_r[k] = snap_f32_wire(ov.kautz_c_re_r[k], -8.0, 8.0);
             ov.kautz_c_im_r[k] = snap_f32_wire(ov.kautz_c_im_r[k], -8.0, 8.0);
         }
-        if emit_pfx {
-            let (fir_range, bg_end, c_range) = match ti {
-                1 => (16..32, 8, 4..8),
-                2 => (32..48, 12, 8..12),
-                3 => (48..96, 24, 12..24),
-                _ => continue,
-            };
-            for i in fir_range {
-                ov.fir_l[i] = snap_fp16_wire(ov.fir_l[i], -16.0, 16.0);
-                ov.fir_r[i] = snap_fp16_wire(ov.fir_r[i], -16.0, 16.0);
-            }
-            for m in 0..bg_end.min(NUM_KAUTZ_PAIRS_ULTRA) {
-                ov.kautz_b_gamma[m] = snap_fp16_wire(ov.kautz_b_gamma[m], 0.0, 8.0);
-            }
-            for k in c_range {
-                if k < NUM_KAUTZ_PAIRS_ULTRA {
-                    ov.kautz_c_re_l[k] = snap_fp16_wire(ov.kautz_c_re_l[k], -8.0, 8.0);
-                    ov.kautz_c_im_l[k] = snap_fp16_wire(ov.kautz_c_im_l[k], -8.0, 8.0);
-                    ov.kautz_c_re_r[k] = snap_fp16_wire(ov.kautz_c_re_r[k], -8.0, 8.0);
-                    ov.kautz_c_im_r[k] = snap_fp16_wire(ov.kautz_c_im_r[k], -8.0, 8.0);
-                }
-            }
+        if active_ov[ti] {
+            snap_override_prefix_wire_fp16_bands(ov, ti);
         }
     }
 }
@@ -498,11 +479,11 @@ pub(super) fn run_pass2_ste_qat_polish(
         7..=8 => 2,
         _ => 3,
     };
-    let emit_pfx = has_prefix_overrides(model);
+    let active_ov = tier_prefix_override_active(model);
 
     let mut baseline_model = model.clone();
     snap_model_fp16(&mut baseline_model);
-    if emit_pfx {
+    if active_ov[q_tier] {
         snap_tier_override_wire_fp16_bands(&mut baseline_model, q_tier);
     }
     let base_buf = eval_model_pass2_audio(runner, &baseline_model, in_l, in_r, q_count)?;
@@ -617,7 +598,7 @@ pub(super) fn run_pass2_ste_qat_polish(
         work_model.clone_from(model);
         layout.unpack(&x_shadow, &mut work_model);
         snap_model_fp16(&mut work_model);
-        if emit_pfx {
+        if active_ov[q_tier] {
             snap_tier_override_wire_fp16_bands(&mut work_model, q_tier);
         }
         let next_buf = eval_model_pass2_audio(runner, &work_model, in_l, in_r, q_count)?;

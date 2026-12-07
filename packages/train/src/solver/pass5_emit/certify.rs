@@ -2,9 +2,10 @@
 //! dynamic/head-gain audit, independent Left & Right 4-metric certification, and monotone
 //! non-regression enforcement (`ref[train.pipeline.host-parity-and-export]`).
 
+mod fallback;
+
 use core::f64::consts::PI;
 
-use dnam_kernels::{f32_to_fp16, fp16_to_f32};
 use dnam_vm::bin::strip_dnam_bin_to_tier;
 use dnam_vm::math::DefaultMathBackend;
 use dnam_vm::{SonaVm, Tier};
@@ -19,7 +20,10 @@ use crate::losses::{
     certify_tier_audio_with_cache, is_tier_pair_monotone,
 };
 
-use super::super::model::{InterBlockTileF64, SonaModelF64, TierReadoutPrefixF64};
+use super::super::model::SonaModelF64;
+pub(super) use fallback::{
+    has_prefix_overrides, snap_prev_tier_delta_fp16_band, zero_tier_delta_weights,
+};
 
 /// Maximum inter-tier integrated loudness drift (`0.05 LU`, `REQ-5.4`).
 pub const MAX_INTER_TIER_LU_DRIFT: f64 = 0.05;
@@ -194,190 +198,6 @@ pub(super) fn render_all_tiers_with_scratch(
         renders[i] = render;
     }
     Ok(TierRenderBundle { stripped, renders })
-}
-
-#[inline]
-fn snap_scalar_fp16(val: &mut f64, lo: f32, hi: f32) {
-    let clamped = if val.is_finite() {
-        (*val as f32).clamp(lo, hi)
-    } else {
-        0.0
-    };
-    *val = f64::from(fp16_to_f32(f32_to_fp16(clamped)));
-}
-
-fn snap_slice_fp16(vals: &mut [f64], lo: f32, hi: f32) {
-    for v in vals {
-        snap_scalar_fp16(v, lo, hi);
-    }
-}
-
-/// Returns whether `.dnam-bin` serialization activates `SONA_META_CONVOLVER_PREFIX_OVERRIDES`,
-/// matching `pack::encode_model_to_dnam_bin`.
-pub(super) fn has_prefix_overrides(model: &SonaModelF64) -> bool {
-    let lite_differs_from_model = model.tier_overrides[0].as_deref().is_some_and(|t0| {
-        t0.fir_l[..32]
-            .iter()
-            .zip(model.fir_l[..32].iter())
-            .any(|(a, b)| (a - b).abs() > 1.0e-7)
-            || t0.fir_r[..32]
-                .iter()
-                .zip(model.fir_r[..32].iter())
-                .any(|(a, b)| (a - b).abs() > 1.0e-7)
-            || t0.kautz_b_gamma[..8]
-                .iter()
-                .zip(model.kautz.iter().take(8))
-                .any(|(bg, k)| (*bg - k.b_gamma).abs() > 1.0e-7)
-            || t0.kautz_c_re_l[..8]
-                .iter()
-                .zip(model.kautz.iter().take(8))
-                .any(|(c, k)| (*c - k.c_re_l).abs() > 1.0e-7)
-            || t0.kautz_c_im_l[..8]
-                .iter()
-                .zip(model.kautz.iter().take(8))
-                .any(|(c, k)| (*c - k.c_im_l).abs() > 1.0e-7)
-            || t0.kautz_c_re_r[..8]
-                .iter()
-                .zip(model.kautz.iter().take(8))
-                .any(|(c, k)| (*c - k.c_re_r).abs() > 1.0e-7)
-            || t0.kautz_c_im_r[..8]
-                .iter()
-                .zip(model.kautz.iter().take(8))
-                .any(|(c, k)| (*c - k.c_im_r).abs() > 1.0e-7)
-    });
-    model.prefix_override_needed[1..].iter().any(|&v| v) || lite_differs_from_model
-}
-
-fn copy_prefix_from_model(model: &SonaModelF64) -> TierReadoutPrefixF64 {
-    TierReadoutPrefixF64 {
-        pre_conv_u_gain: model.pre_conv_u_gain,
-        pre_conv_hp_gain: model.pre_conv_hp_gain,
-        direct_s2_u_gain: model.direct_s2_u_gain,
-        direct_s2_hp_gain: model.direct_s2_hp_gain,
-        w_ro: model.w_ro,
-        fir_l: model.fir_l,
-        fir_r: model.fir_r,
-        kautz_b_gamma: core::array::from_fn(|k| model.kautz[k].b_gamma),
-        kautz_c_re_l: core::array::from_fn(|k| model.kautz[k].c_re_l),
-        kautz_c_im_l: core::array::from_fn(|k| model.kautz[k].c_im_l),
-        kautz_c_re_r: core::array::from_fn(|k| model.kautz[k].c_re_r),
-        kautz_c_im_r: core::array::from_fn(|k| model.kautz[k].c_im_r),
-    }
-}
-
-fn sync_fp16_fallback_band(
-    cur_opt: Option<&mut TierReadoutPrefixF64>,
-    fir_band: core::ops::Range<usize>,
-    bg_band: core::ops::Range<usize>,
-    c_band: core::ops::Range<usize>,
-) {
-    if let Some(cur) = cur_opt {
-        snap_slice_fp16(&mut cur.fir_l[fir_band.clone()], -16.0, 16.0);
-        snap_slice_fp16(&mut cur.fir_r[fir_band], -16.0, 16.0);
-        snap_slice_fp16(&mut cur.kautz_b_gamma[bg_band], 0.0, 8.0);
-        snap_slice_fp16(&mut cur.kautz_c_re_l[c_band.clone()], -8.0, 8.0);
-        snap_slice_fp16(&mut cur.kautz_c_im_l[c_band.clone()], -8.0, 8.0);
-        snap_slice_fp16(&mut cur.kautz_c_re_r[c_band.clone()], -8.0, 8.0);
-        snap_slice_fp16(&mut cur.kautz_c_im_r[c_band], -8.0, 8.0);
-    }
-}
-
-pub(super) fn zero_tier_delta_weights(model: &mut SonaModelF64, tier_idx: usize) {
-    model.prefix_override_needed[tier_idx] = model.prefix_override_needed[tier_idx - 1];
-    let (lane_range, fir_range, kautz_range, tile_range) = match tier_idx {
-        1 => (16..24, 32..48, 8..12, 5..13),
-        2 => (24..32, 48..96, 12..24, 13..24),
-        3 => (32..40, 96..128, 24..32, 24..37),
-        _ => return,
-    };
-    for lane in &mut model.w_ro[lane_range.clone()] {
-        *lane = [0.0; 12];
-    }
-    for k in fir_range.clone() {
-        model.fir_l[k] = 0.0;
-        model.fir_r[k] = 0.0;
-    }
-    for kz in &mut model.kautz[kautz_range.clone()] {
-        kz.c_re_l = 0.0;
-        kz.c_im_l = 0.0;
-        kz.c_re_r = 0.0;
-        kz.c_im_r = 0.0;
-    }
-    for tile in &mut model.tiles[tile_range] {
-        *tile = InterBlockTileF64::default();
-    }
-    model.transport_quads[tier_idx].input_gains = [0.0; 4];
-    model.transport_quads[tier_idx].wet_tap_l = [0.0; 4];
-    model.transport_quads[tier_idx].wet_tap_r = [0.0; 4];
-    model.tier_gain_trim[tier_idx] = model.tier_gain_trim[tier_idx - 1];
-
-    let mut cur_opt = model.tier_overrides[tier_idx - 1].as_deref().cloned();
-    if let Some(ref mut cur) = cur_opt {
-        for lane in &mut cur.w_ro[lane_range] {
-            *lane = [0.0; 12];
-        }
-        for k in fir_range {
-            cur.fir_l[k] = 0.0;
-            cur.fir_r[k] = 0.0;
-        }
-        for k in kautz_range {
-            cur.kautz_c_re_l[k] = 0.0;
-            cur.kautz_c_im_l[k] = 0.0;
-            cur.kautz_c_re_r[k] = 0.0;
-            cur.kautz_c_im_r[k] = 0.0;
-        }
-    } else {
-        model.prefix_override_needed[tier_idx] = false;
-    }
-
-    let emit_prefix_overrides = has_prefix_overrides(model);
-    if emit_prefix_overrides {
-        match tier_idx {
-            1 => sync_fp16_fallback_band(cur_opt.as_mut(), 16..32, 0..8, 4..8),
-            2 => {
-                sync_fp16_fallback_band(cur_opt.as_mut(), 16..32, 0..8, 4..8);
-                sync_fp16_fallback_band(cur_opt.as_mut(), 32..48, 8..12, 8..12);
-            }
-            3 => {
-                sync_fp16_fallback_band(cur_opt.as_mut(), 32..48, 0..12, 8..12);
-                sync_fp16_fallback_band(cur_opt.as_mut(), 48..96, 12..24, 12..24);
-            }
-            _ => {}
-        }
-    }
-    model.tier_overrides[tier_idx] = cur_opt.map(Box::new);
-}
-
-/// When `SONA_META_CONVOLVER_PREFIX_OVERRIDES` is active and tier `tier_idx` (`2` = `Pro`,
-/// `3` = `Ultra`) still regresses vs `tier_idx - 1` after `zero_tier_delta_weights` solely due to
-/// `F32 -> fp16` precision loss across `tier_idx - 1`'s own delta band (`Full` `[32..48]` /
-/// `[8..12]`; `Pro` `[48..96]` / `[12..24]`), snaps ONLY that delta band on `tier_overrides[tier_idx - 1]`
-/// (never touching `Lite` `t == 0` or `model.fir_l`/`kautz`) and re-copies into tier `tier_idx`.
-pub(super) fn snap_prev_tier_delta_fp16_band(model: &mut SonaModelF64, tier_idx: usize) -> bool {
-    let (fir_band, kautz_band) = match tier_idx {
-        2 => (32..48, 8..12),
-        3 => (48..96, 12..24),
-        _ => return false,
-    };
-    let prev_idx = tier_idx - 1;
-    let mut prev_pfx = model.tier_overrides[prev_idx]
-        .as_deref()
-        .cloned()
-        .unwrap_or_else(|| copy_prefix_from_model(model));
-    sync_fp16_fallback_band(
-        Some(&mut prev_pfx),
-        fir_band,
-        kautz_band.clone(),
-        kautz_band,
-    );
-    model.tier_overrides[prev_idx] = Some(Box::new(prev_pfx));
-    model.prefix_override_needed[prev_idx] = true;
-    if tier_idx < 3 && (tier_idx + 1..=3).any(|u| model.tier_overrides[u].is_none()) {
-        super::monotone::isolate_tier_delta_zero_to_prev_prefix(model, tier_idx);
-    } else {
-        zero_tier_delta_weights(model, tier_idx);
-    }
-    true
 }
 
 pub(super) fn calibrate_lufs_trims_from_renders(
@@ -753,59 +573,5 @@ mod tests {
         assert_eq!(ov0.pre_conv_hp_gain, [0.25, -0.15]);
         assert_eq!(ov0.w_ro[0][2], 0.5);
         assert!((ov0.direct_s2_u_gain[0] - 3.0 * res.head_gain_scale).abs() <= 1.0e-12);
-    }
-
-    #[test]
-    fn test_zero_tier_delta_weights_syncs_tier1_and_tier2_fp16_bands() {
-        let mut model = SonaModelF64::new(48_000.0);
-        model.prefix_override_needed = [false, true, true, true];
-        model.fir_l[20] = 1.234_567_89;
-        model.kautz[5].c_re_l = 0.456_789_12;
-        model.kautz[5].b_gamma = 0.789_123_45;
-        let mut base = TierReadoutPrefixF64::default();
-        base.fir_l[20] = 1.234_567_89;
-        base.kautz_c_re_l[5] = 0.456_789_12;
-        base.kautz_b_gamma[5] = 0.789_123_45;
-        model.tier_overrides = [
-            Some(Box::new(base.clone())),
-            Some(Box::new(base.clone())),
-            Some(Box::new(base.clone())),
-            Some(Box::new(base)),
-        ];
-        zero_tier_delta_weights(&mut model, 1);
-        let snapped_fir = f64::from(fp16_to_f32(f32_to_fp16(1.234_567_89_f64 as f32)));
-        assert_eq!(model.fir_l[20], 1.234_567_89);
-        assert_eq!(model.kautz[5].c_re_l, 0.456_789_12);
-        assert_eq!(model.kautz[5].b_gamma, 0.789_123_45);
-        assert_eq!(
-            model.tier_overrides[0].as_deref().unwrap().fir_l[20],
-            1.234_567_89
-        );
-        assert_eq!(
-            model.tier_overrides[1].as_deref().unwrap().fir_l[20],
-            snapped_fir
-        );
-
-        let mut model2 = SonaModelF64::new(48_000.0);
-        model2.prefix_override_needed = [false, false, false, true];
-        let mut ov = TierReadoutPrefixF64::default();
-        ov.fir_r[35] = -0.321_654_98;
-        ov.kautz_b_gamma[9] = 1.111_222_33;
-        model2.tier_overrides = [
-            Some(Box::new(ov.clone())),
-            Some(Box::new(ov.clone())),
-            Some(Box::new(ov.clone())),
-            Some(Box::new(ov)),
-        ];
-        zero_tier_delta_weights(&mut model2, 2);
-        let snapped_bg = f64::from(fp16_to_f32(f32_to_fp16(1.111_222_33_f64 as f32)));
-        assert_eq!(
-            model2.tier_overrides[1].as_deref().unwrap().kautz_b_gamma[9],
-            1.111_222_33
-        );
-        assert_eq!(
-            model2.tier_overrides[2].as_deref().unwrap().kautz_b_gamma[9],
-            snapped_bg
-        );
     }
 }

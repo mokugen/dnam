@@ -1,11 +1,13 @@
 //! Reverse decoder converting validated Layer 0 `.dnam-bin` (`"DNBN"`) wire payloads back into
 //! [`SonaModelF64`] (`ref[container.dnam.vm-binary]`, `ref[container.dnam.tier-prefix]`).
 
+mod readouts;
+
 use dnam_kernels::{f32_to_fp16, fp16_to_f32};
 use dnam_vm::bin::{
-    Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, CoreQuadWire,
-    DnamBinView, ErSparseBank8Wire, FrontSvfWire, KautzSoaBlockWire,
-    SONA_META_CONVOLVER_PREFIX_OVERRIDES, SonaInterBlockTilePairWire, TRANSPORT_FLAG_EXT_F32,
+    CoreQuadWire, DnamBinView, ErSparseBank8Wire, FrontSvfWire,
+    SONA_META_CONVOLVER_PREFIX_OVERRIDES, SONA_META_CONVOLVER_PREFIX_SKIP_FULL,
+    SONA_META_CONVOLVER_PREFIX_SKIP_PRO, SonaInterBlockTilePairWire, TRANSPORT_FLAG_EXT_F32,
     TransportQuadWire,
 };
 use dnam_vm::control::bus::load::wire_gra::extract_overflow_gra_slice;
@@ -16,15 +18,13 @@ use crate::control::cp1::Cp1WireBundle;
 use crate::error::TrainError;
 
 use super::super::model::{
-    CoreQuadF64, ErSparseBank8F64, FrontSvfF64, InterBlockTileF64, KautzPairF64, SonaModelF64,
-    SonaStageLatentModsF64, TierReadoutPrefixF64, TransportQuadF64,
+    CoreQuadF64, ErSparseBank8F64, FrontSvfF64, InterBlockTileF64, SonaModelF64,
+    SonaStageLatentModsF64, TransportQuadF64,
 };
-use super::pack::readouts::PrefixOverrideWireDecode;
-
-#[inline]
-fn fp16_f64(bits: u16) -> f64 {
-    f64::from(fp16_to_f32(bits))
-}
+use readouts::{
+    apply_highest_prefix_to_model, fp16_f64, unpack_full_prefix, unpack_lite_prefix,
+    unpack_pro_prefix, unpack_ultra_prefix,
+};
 
 fn unpack_core_quad_wire(w: &CoreQuadWire) -> CoreQuadF64 {
     let mut q = CoreQuadF64::default();
@@ -107,31 +107,6 @@ fn unpack_tile_wire(w: &SonaInterBlockTilePairWire) -> InterBlockTileF64 {
     t
 }
 
-fn unpack_kautz_block(
-    blk: &KautzSoaBlockWire,
-    dst: &mut [KautzPairF64],
-    pfx: &mut TierReadoutPrefixF64,
-    base: usize,
-) {
-    for (i, kp) in dst.iter_mut().take(4).enumerate() {
-        kp.r_low = f64::from(blk.r_low[i].get());
-        kp.onset_delay_samp = blk.onset_delay_samp[i].get();
-        kp.c_cross = fp16_f64(blk.c_cross_fp16[i].get());
-        kp.theta = f64::from(blk.theta[i].get());
-        kp.b_gamma = f64::from(blk.b_gamma[i].get());
-        kp.c_re_l = f64::from(blk.c_re_l[i].get());
-        kp.c_im_l = f64::from(blk.c_im_l[i].get());
-        kp.c_re_r = f64::from(blk.c_re_r[i].get());
-        kp.c_im_r = f64::from(blk.c_im_r[i].get());
-        let idx = base + i;
-        pfx.kautz_b_gamma[idx] = kp.b_gamma;
-        pfx.kautz_c_re_l[idx] = kp.c_re_l;
-        pfx.kautz_c_im_l[idx] = kp.c_im_l;
-        pfx.kautz_c_re_r[idx] = kp.c_re_r;
-        pfx.kautz_c_im_r[idx] = kp.c_im_r;
-    }
-}
-
 fn unpack_transport_quad(w: &TransportQuadWire) -> TransportQuadF64 {
     let mut t = TransportQuadF64::default();
     for i in 0..4 {
@@ -191,206 +166,6 @@ fn unpack_transport_quad(w: &TransportQuadWire) -> TransportQuadF64 {
     t
 }
 
-fn read_w_ro_fp16(
-    src: &[zerocopy::byteorder::little_endian::U16],
-    w_ro: &mut [[f64; 12]],
-    lanes: usize,
-) {
-    for l in 0..lanes {
-        for col in 0..12 {
-            w_ro[l][col] = fp16_f64(src[l * 12 + col].get());
-        }
-    }
-}
-
-fn read_scalar_gains_fp16(
-    src: &[zerocopy::byteorder::little_endian::U16],
-    pfx: &mut TierReadoutPrefixF64,
-) {
-    pfx.pre_conv_u_gain = [fp16_f64(src[0].get()), fp16_f64(src[1].get())];
-    pfx.pre_conv_hp_gain = [fp16_f64(src[2].get()), fp16_f64(src[3].get())];
-    pfx.direct_s2_u_gain = [fp16_f64(src[4].get()), fp16_f64(src[5].get())];
-    pfx.direct_s2_hp_gain = [fp16_f64(src[6].get()), fp16_f64(src[7].get())];
-}
-
-fn unpack_lite_prefix(a0: &Arena0LiteWire, kautz: &mut [KautzPairF64]) -> TierReadoutPrefixF64 {
-    let mut pfx = TierReadoutPrefixF64::default();
-    let ro = &a0.linear_readout_lite;
-    pfx.pre_conv_u_gain = ro.pre_conv_u_gain.map(|v| f64::from(v.get()));
-    pfx.pre_conv_hp_gain = ro.pre_conv_hp_gain.map(|v| f64::from(v.get()));
-    pfx.direct_s2_u_gain = ro.direct_s2_u_gain.map(|v| f64::from(v.get()));
-    pfx.direct_s2_hp_gain = ro.direct_s2_hp_gain.map(|v| f64::from(v.get()));
-    read_w_ro_fp16(&ro.w_ro_fp16[..192], &mut pfx.w_ro, 16);
-    for i in 0..32 {
-        pfx.fir_l[i] = f64::from(a0.conv_fir_lite.fir_l[i].get());
-        pfx.fir_r[i] = f64::from(a0.conv_fir_lite.fir_r[i].get());
-    }
-    unpack_kautz_block(&a0.conv_kautz_lite[0], &mut kautz[0..4], &mut pfx, 0);
-    unpack_kautz_block(&a0.conv_kautz_lite[1], &mut kautz[4..8], &mut pfx, 4);
-    pfx
-}
-
-fn unpack_full_prefix(
-    a1: &Arena1FullDeltaWire,
-    kautz: &mut [KautzPairF64],
-    base_pfx: &TierReadoutPrefixF64,
-    emit_pfx: bool,
-) -> TierReadoutPrefixF64 {
-    let mut pfx = base_pfx.clone();
-    let ro = &a1.linear_readout_full;
-    read_w_ro_fp16(&ro.w_ro_and_mods_fp16[..288], &mut pfx.w_ro, 24);
-    read_scalar_gains_fp16(&ro.w_ro_and_mods_fp16[288..296], &mut pfx);
-    for i in 0..16 {
-        pfx.fir_l[32 + i] = f64::from(a1.conv_fir_full.fir_l[i].get());
-        pfx.fir_r[32 + i] = f64::from(a1.conv_fir_full.fir_r[i].get());
-    }
-    unpack_kautz_block(&a1.conv_kautz_full, &mut kautz[8..12], &mut pfx, 8);
-    if emit_pfx && let Some(ov) = PrefixOverrideWireDecode::full_from_bytes(&ro.prefix_override) {
-        for i in 0..16 {
-            pfx.fir_l[i] = f64::from(ov.fir_l[i].get());
-            pfx.fir_r[i] = f64::from(ov.fir_r[i].get());
-            pfx.fir_l[16 + i] = fp16_f64(ro.w_ro_and_mods_fp16[296 + i].get());
-            pfx.fir_r[16 + i] = fp16_f64(ro.w_ro_and_mods_fp16[312 + i].get());
-        }
-        for m in 0..4 {
-            pfx.kautz_c_re_l[m] = f64::from(ov.c_re_l[m].get());
-            pfx.kautz_c_im_l[m] = f64::from(ov.c_im_l[m].get());
-            pfx.kautz_c_re_r[m] = f64::from(ov.c_re_r[m].get());
-            pfx.kautz_c_im_r[m] = f64::from(ov.c_im_r[m].get());
-        }
-        for m in 0..8 {
-            pfx.kautz_b_gamma[m] = fp16_f64(ro.w_ro_and_mods_fp16[328 + m].get());
-        }
-        for idx in 0..4 {
-            let off = 336 + idx * 4;
-            pfx.kautz_c_re_l[4 + idx] = fp16_f64(ro.w_ro_and_mods_fp16[off].get());
-            pfx.kautz_c_im_l[4 + idx] = fp16_f64(ro.w_ro_and_mods_fp16[off + 1].get());
-            pfx.kautz_c_re_r[4 + idx] = fp16_f64(ro.w_ro_and_mods_fp16[off + 2].get());
-            pfx.kautz_c_im_r[4 + idx] = fp16_f64(ro.w_ro_and_mods_fp16[off + 3].get());
-        }
-    }
-    pfx
-}
-
-fn unpack_pro_prefix(
-    a2: &Arena2ProDeltaWire,
-    kautz: &mut [KautzPairF64],
-    base_pfx: &TierReadoutPrefixF64,
-    emit_pfx: bool,
-) -> TierReadoutPrefixF64 {
-    let mut pfx = base_pfx.clone();
-    let ro = &a2.linear_readout_pro;
-    read_w_ro_fp16(&ro.w_ro_and_mods_fp16[..384], &mut pfx.w_ro, 32);
-    read_scalar_gains_fp16(&ro.w_ro_and_mods_fp16[384..392], &mut pfx);
-    for i in 0..48 {
-        pfx.fir_l[48 + i] = f64::from(a2.conv_fir_pro.fir_l[i].get());
-        pfx.fir_r[48 + i] = f64::from(a2.conv_fir_pro.fir_r[i].get());
-    }
-    for b in 0..3 {
-        let base = 12 + b * 4;
-        unpack_kautz_block(
-            &a2.conv_kautz_pro[b],
-            &mut kautz[base..base + 4],
-            &mut pfx,
-            base,
-        );
-    }
-    if emit_pfx && let Some(ov) = PrefixOverrideWireDecode::pro_from_bytes(&ro.prefix_override) {
-        for i in 0..32 {
-            pfx.fir_l[i] = f64::from(ov.fir_l[i].get());
-            pfx.fir_r[i] = f64::from(ov.fir_r[i].get());
-        }
-        for i in 0..16 {
-            pfx.fir_l[32 + i] = fp16_f64(ro.w_ro_and_mods_fp16[392 + i].get());
-            pfx.fir_r[32 + i] = fp16_f64(ro.w_ro_and_mods_fp16[408 + i].get());
-        }
-        for m in 0..8 {
-            pfx.kautz_c_re_l[m] = f64::from(ov.c_re_l[m].get());
-            pfx.kautz_c_im_l[m] = f64::from(ov.c_im_l[m].get());
-            pfx.kautz_c_re_r[m] = f64::from(ov.c_re_r[m].get());
-            pfx.kautz_c_im_r[m] = f64::from(ov.c_im_r[m].get());
-        }
-        for m in 0..12 {
-            pfx.kautz_b_gamma[m] = fp16_f64(ro.w_ro_and_mods_fp16[424 + m].get());
-        }
-        for idx in 0..4 {
-            let off = 436 + idx * 4;
-            pfx.kautz_c_re_l[8 + idx] = fp16_f64(ro.w_ro_and_mods_fp16[off].get());
-            pfx.kautz_c_im_l[8 + idx] = fp16_f64(ro.w_ro_and_mods_fp16[off + 1].get());
-            pfx.kautz_c_re_r[8 + idx] = fp16_f64(ro.w_ro_and_mods_fp16[off + 2].get());
-            pfx.kautz_c_im_r[8 + idx] = fp16_f64(ro.w_ro_and_mods_fp16[off + 3].get());
-        }
-    }
-    pfx
-}
-
-fn unpack_ultra_prefix(
-    a3: &Arena3UltraDeltaWire,
-    kautz: &mut [KautzPairF64],
-    base_pfx: &TierReadoutPrefixF64,
-    emit_pfx: bool,
-) -> TierReadoutPrefixF64 {
-    let mut pfx = base_pfx.clone();
-    let ro = &a3.linear_readout_ultra;
-    read_w_ro_fp16(&ro.w_ro_and_mods_fp16[..480], &mut pfx.w_ro, 40);
-    read_scalar_gains_fp16(&ro.w_ro_and_mods_fp16[480..488], &mut pfx);
-    for i in 0..32 {
-        pfx.fir_l[96 + i] = f64::from(a3.conv_fir_ultra.fir_l[i].get());
-        pfx.fir_r[96 + i] = f64::from(a3.conv_fir_ultra.fir_r[i].get());
-    }
-    for b in 0..2 {
-        let base = 24 + b * 4;
-        unpack_kautz_block(
-            &a3.conv_kautz_ultra[b],
-            &mut kautz[base..base + 4],
-            &mut pfx,
-            base,
-        );
-    }
-    if emit_pfx && let Some(ov) = PrefixOverrideWireDecode::ultra_from_bytes(&ro.prefix_override) {
-        for i in 0..48 {
-            pfx.fir_l[i] = f64::from(ov.fir_l[i].get());
-            pfx.fir_r[i] = f64::from(ov.fir_r[i].get());
-            pfx.fir_l[48 + i] = fp16_f64(ro.w_ro_and_mods_fp16[488 + i].get());
-            pfx.fir_r[48 + i] = fp16_f64(ro.w_ro_and_mods_fp16[536 + i].get());
-        }
-        for m in 0..12 {
-            pfx.kautz_c_re_l[m] = f64::from(ov.c_re_l[m].get());
-            pfx.kautz_c_im_l[m] = f64::from(ov.c_im_l[m].get());
-            pfx.kautz_c_re_r[m] = f64::from(ov.c_re_r[m].get());
-            pfx.kautz_c_im_r[m] = f64::from(ov.c_im_r[m].get());
-        }
-        for m in 0..24 {
-            pfx.kautz_b_gamma[m] = fp16_f64(ro.w_ro_and_mods_fp16[584 + m].get());
-        }
-        for idx in 0..12 {
-            let off = 608 + idx * 4;
-            pfx.kautz_c_re_l[12 + idx] = fp16_f64(ro.w_ro_and_mods_fp16[off].get());
-            pfx.kautz_c_im_l[12 + idx] = fp16_f64(ro.w_ro_and_mods_fp16[off + 1].get());
-            pfx.kautz_c_re_r[12 + idx] = fp16_f64(ro.w_ro_and_mods_fp16[off + 2].get());
-            pfx.kautz_c_im_r[12 + idx] = fp16_f64(ro.w_ro_and_mods_fp16[off + 3].get());
-        }
-    }
-    pfx
-}
-
-fn apply_highest_prefix_to_model(model: &mut SonaModelF64, pfx: &TierReadoutPrefixF64) {
-    model.pre_conv_u_gain = pfx.pre_conv_u_gain;
-    model.pre_conv_hp_gain = pfx.pre_conv_hp_gain;
-    model.direct_s2_u_gain = pfx.direct_s2_u_gain;
-    model.direct_s2_hp_gain = pfx.direct_s2_hp_gain;
-    model.w_ro = pfx.w_ro;
-    model.fir_l = pfx.fir_l;
-    model.fir_r = pfx.fir_r;
-    for (k, kp) in model.kautz.iter_mut().enumerate() {
-        kp.b_gamma = pfx.kautz_b_gamma[k];
-        kp.c_re_l = pfx.kautz_c_re_l[k];
-        kp.c_im_l = pfx.kautz_c_im_l[k];
-        kp.c_re_r = pfx.kautz_c_re_r[k];
-        kp.c_im_r = pfx.kautz_c_im_r[k];
-    }
-}
-
 /// Decodes a validated Layer 0 `.dnam-bin` (`"DNBN"`) payload back into a [`SonaModelF64`]
 /// (`ref[container.dnam.vm-binary]`, `ref[container.dnam.tier-prefix]`).
 pub fn decode_dnam_bin_to_model(dnam_bin: &[u8]) -> Result<SonaModelF64, TrainError> {
@@ -406,6 +181,8 @@ pub fn decode_dnam_bin_to_model(dnam_bin: &[u8]) -> Result<SonaModelF64, TrainEr
 
     let meta = a0.crossbar.sona_meta_flags.get();
     let emit_pfx = (meta & SONA_META_CONVOLVER_PREFIX_OVERRIDES) != 0;
+    let skip_full = emit_pfx && (meta & SONA_META_CONVOLVER_PREFIX_SKIP_FULL) != 0;
+    let skip_pro = emit_pfx && (meta & SONA_META_CONVOLVER_PREFIX_SKIP_PRO) != 0;
 
     for i in 0..4 {
         model.sense_svf_g[i] = f64::from(a0.crossbar.sense_svf_g[i].get());
@@ -533,13 +310,13 @@ pub fn decode_dnam_bin_to_model(dnam_bin: &[u8]) -> Result<SonaModelF64, TrainEr
     let pfx0 = unpack_lite_prefix(a0, &mut model.kautz);
     let pfx1 = view
         .arena1
-        .map(|a1| unpack_full_prefix(a1, &mut model.kautz, &pfx0, emit_pfx));
+        .map(|a1| unpack_full_prefix(a1, &mut model.kautz, &pfx0, emit_pfx && !skip_full));
     let pfx2 = view.arena2.map(|a2| {
         unpack_pro_prefix(
             a2,
             &mut model.kautz,
             pfx1.as_ref().unwrap_or(&pfx0),
-            emit_pfx,
+            emit_pfx && !skip_pro,
         )
     });
     let pfx3 = view.arena3.map(|a3| {
@@ -563,8 +340,8 @@ pub fn decode_dnam_bin_to_model(dnam_bin: &[u8]) -> Result<SonaModelF64, TrainEr
 
     model.prefix_override_needed = [
         false,
-        emit_pfx && pfx1.is_some(),
-        emit_pfx && pfx2.is_some(),
+        emit_pfx && !skip_full && pfx1.is_some(),
+        emit_pfx && !skip_pro && pfx2.is_some(),
         emit_pfx && pfx3.is_some(),
     ];
     if emit_pfx {
@@ -664,6 +441,7 @@ impl ZeroedExt {
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::model::TierReadoutPrefixF64;
     use super::*;
     use crate::solver::pass5_emit::{Pass5EmitConfig, encode_model_to_dnam_bin};
     use dnam_vm::math::DefaultMathBackend;
@@ -834,5 +612,99 @@ mod tests {
 
         let bin2 = encode_model_to_dnam_bin(&decoded, Pass5EmitConfig::default()).unwrap();
         assert_eq!(bin1, bin2);
+    }
+
+    #[test]
+    fn test_decode_dnam_bin_skip_full_and_skip_pro_preserve_zero_ulp_f32_prefixes() {
+        let mut model = SonaModelF64::new(48_000.0);
+        model.active_fir_taps = 128;
+        model.active_kautz_pairs = 24;
+        for i in 0..48 {
+            model.fir_l[i] = 0.123_456_7 + (i as f64) * 1.0e-4;
+            model.fir_r[i] = -0.098_765_4 - (i as f64) * 1.0e-4;
+        }
+        for k in 0..24 {
+            model.kautz[k].r_low = 0.92;
+            model.kautz[k].theta = 0.04 + 0.05 * (k as f64);
+            model.kautz[k].b_gamma = 0.214_305_1 + 0.003 * (k as f64);
+            model.kautz[k].c_re_l = 0.046_235_3 + 0.002 * (k as f64);
+            model.kautz[k].c_im_l = -0.140_634_1 - 0.001 * (k as f64);
+        }
+
+        // Case 1: SKIP_FULL only (`Pro` differs on tap 10, `Full` matches `Lite` on 0..32 / 0..8).
+        let mut ov0 = TierReadoutPrefixF64::default();
+        for i in 0..32 {
+            ov0.fir_l[i] = 0.222_333_4 + (i as f64) * 1.0e-4;
+            ov0.fir_r[i] = -0.111_222_3 - (i as f64) * 1.0e-4;
+        }
+        for k in 0..8 {
+            ov0.kautz_b_gamma[k] = 0.214_305_1 + 0.007 * (k as f64);
+            ov0.kautz_c_re_l[k] = 0.046_235_3 + 0.001 * (k as f64);
+        }
+        let mut ov1 = ov0.clone();
+        ov1.fir_l[36] = 0.345_678_9;
+        let mut m1 = model.clone();
+        m1.tier_overrides = [
+            Some(Box::new(ov0.clone())),
+            Some(Box::new(ov1.clone())),
+            None,
+            None,
+        ];
+        m1.prefix_override_needed = [false, false, true, true];
+
+        let bin1 = encode_model_to_dnam_bin(&m1, Pass5EmitConfig::default()).unwrap();
+        let view1 = DnamBinView::parse(&bin1).unwrap();
+        let mf1 = view1.arena0.crossbar.sona_meta_flags.get();
+        assert_ne!(mf1 & SONA_META_CONVOLVER_PREFIX_OVERRIDES, 0);
+        assert_ne!(mf1 & SONA_META_CONVOLVER_PREFIX_SKIP_FULL, 0);
+        assert_eq!(mf1 & SONA_META_CONVOLVER_PREFIX_SKIP_PRO, 0);
+
+        let dec1 = decode_dnam_bin_to_model(&bin1).unwrap();
+        assert_eq!(dec1.prefix_override_needed, [false, false, true, true]);
+        let dec1_full = dec1.tier_overrides[1].as_deref().unwrap();
+        assert_eq!(dec1_full.fir_l[20], f64::from(ov0.fir_l[20] as f32));
+        assert_eq!(dec1_full.fir_l[36], f64::from(ov1.fir_l[36] as f32));
+        assert_eq!(
+            dec1_full.kautz_b_gamma[2],
+            f64::from(ov0.kautz_b_gamma[2] as f32)
+        );
+        assert_eq!(
+            encode_model_to_dnam_bin(&dec1, Pass5EmitConfig::default()).unwrap(),
+            bin1
+        );
+
+        // Case 2: SKIP_FULL | SKIP_PRO (`Pro` inherits `Lite` 0..32/0..8 + `Full` 32..48/8..12 in `f32`).
+        let mut ov2 = ov1.clone();
+        ov2.fir_l[60] = 0.444_555_6;
+        let mut m2 = model;
+        m2.tier_overrides = [
+            Some(Box::new(ov0.clone())),
+            Some(Box::new(ov1.clone())),
+            Some(Box::new(ov2.clone())),
+            None,
+        ];
+        m2.prefix_override_needed = [false, false, false, true];
+
+        let bin2 = encode_model_to_dnam_bin(&m2, Pass5EmitConfig::default()).unwrap();
+        let view2 = DnamBinView::parse(&bin2).unwrap();
+        let mf2 = view2.arena0.crossbar.sona_meta_flags.get();
+        assert_ne!(mf2 & SONA_META_CONVOLVER_PREFIX_SKIP_FULL, 0);
+        assert_ne!(mf2 & SONA_META_CONVOLVER_PREFIX_SKIP_PRO, 0);
+
+        let dec2 = decode_dnam_bin_to_model(&bin2).unwrap();
+        assert_eq!(dec2.prefix_override_needed, [false, false, false, true]);
+        let dec2_pro = dec2.tier_overrides[2].as_deref().unwrap();
+        assert_eq!(dec2_pro.fir_l[20], f64::from(ov0.fir_l[20] as f32));
+        assert_eq!(dec2_pro.fir_l[36], f64::from(ov1.fir_l[36] as f32));
+        assert_eq!(dec2_pro.fir_l[60], f64::from(ov2.fir_l[60] as f32));
+        assert_eq!(
+            dec2_pro.kautz_b_gamma[2],
+            f64::from(ov0.kautz_b_gamma[2] as f32)
+        );
+        assert_eq!(dec2.fir_l[10], f64::from(m2.fir_l[10] as f32));
+        assert_eq!(
+            encode_model_to_dnam_bin(&dec2, Pass5EmitConfig::default()).unwrap(),
+            bin2
+        );
     }
 }

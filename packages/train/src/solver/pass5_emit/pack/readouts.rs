@@ -125,10 +125,31 @@ fn pack_kautz_b_and_c(
     }
 }
 
-/// Serializes Lite/Full/Pro/Ultra readout matrices, residual gains, and optional prefix overrides.
+fn pack_kautz_b_and_c_compensated(
+    src: Option<&TierReadoutPrefixF64>,
+    model: &SonaModelF64,
+    pair_idx: usize,
+) -> (U16, f64, f64, f64, f64) {
+    let (bg, cl, cil, cr, cir) = pack_kautz_b_and_c(src, model, pair_idx);
+    let bg_orig = f64::from(sanitize_clamp_f32(bg, 0.0, 8.0, 0.0));
+    let bg_bits = fp16_clamped(bg_orig, 0.0, 8.0, 0.0);
+    let bg_fp16 = f64::from(fp16_to_f32(bg_bits.get()));
+    let scale = if bg_fp16 > 0.0 && bg_orig > 0.0 {
+        bg_orig / bg_fp16
+    } else {
+        1.0
+    };
+    (
+        bg_bits,
+        f64::from(sanitize_clamp_f32(cl, -8.0, 8.0, 0.0)) * scale,
+        f64::from(sanitize_clamp_f32(cil, -8.0, 8.0, 0.0)) * scale,
+        f64::from(sanitize_clamp_f32(cr, -8.0, 8.0, 0.0)) * scale,
+        f64::from(sanitize_clamp_f32(cir, -8.0, 8.0, 0.0)) * scale,
+    )
+}
 pub(super) fn pack_tier_readouts(
     model: &SonaModelF64,
-    emit_prefix_overrides: bool,
+    apply_prefix_overrides: [bool; 3],
     a0: &mut Arena0LiteWire,
     a1: &mut Arena1FullDeltaWire,
     a2: &mut Arena2ProDeltaWire,
@@ -179,7 +200,7 @@ pub(super) fn pack_tier_readouts(
         full_src.map_or(model.direct_s2_hp_gain, |p| p.direct_s2_hp_gain),
         &mut ro_full.w_ro_and_mods_fp16[288..296],
     );
-    if emit_prefix_overrides {
+    if apply_prefix_overrides[0] {
         let fir_l = full_src.map_or(&model.fir_l, |p| &p.fir_l);
         let fir_r = full_src.map_or(&model.fir_r, |p| &p.fir_r);
         let mut pfx = PrefixOverrideFullEncodeWire::new_zeroed();
@@ -189,24 +210,21 @@ pub(super) fn pack_tier_readouts(
             ro_full.w_ro_and_mods_fp16[296 + i] = fp16_clamped(fir_l[16 + i], -16.0, 16.0, 0.0);
             ro_full.w_ro_and_mods_fp16[312 + i] = fp16_clamped(fir_r[16 + i], -16.0, 16.0, 0.0);
         }
-        for m in 0..4 {
-            let (_, cl, cil, cr, cir) = pack_kautz_b_and_c(full_src, model, m);
-            pfx.c_re_l[m] = F32::new(sanitize_clamp_f32(cl, -8.0, 8.0, 0.0));
-            pfx.c_im_l[m] = F32::new(sanitize_clamp_f32(cil, -8.0, 8.0, 0.0));
-            pfx.c_re_r[m] = F32::new(sanitize_clamp_f32(cr, -8.0, 8.0, 0.0));
-            pfx.c_im_r[m] = F32::new(sanitize_clamp_f32(cir, -8.0, 8.0, 0.0));
-        }
         for m in 0..8 {
-            let (bg, _, _, _, _) = pack_kautz_b_and_c(full_src, model, m);
-            ro_full.w_ro_and_mods_fp16[328 + m] = fp16_clamped(bg, 0.0, 8.0, 0.0);
-        }
-        for idx in 0..4 {
-            let (_, cl, cil, cr, cir) = pack_kautz_b_and_c(full_src, model, 4 + idx);
-            let off = 336 + idx * 4;
-            ro_full.w_ro_and_mods_fp16[off] = fp16_clamped(cl, -8.0, 8.0, 0.0);
-            ro_full.w_ro_and_mods_fp16[off + 1] = fp16_clamped(cil, -8.0, 8.0, 0.0);
-            ro_full.w_ro_and_mods_fp16[off + 2] = fp16_clamped(cr, -8.0, 8.0, 0.0);
-            ro_full.w_ro_and_mods_fp16[off + 3] = fp16_clamped(cir, -8.0, 8.0, 0.0);
+            let (bg_bits, cl, cil, cr, cir) = pack_kautz_b_and_c_compensated(full_src, model, m);
+            ro_full.w_ro_and_mods_fp16[328 + m] = bg_bits;
+            if m < 4 {
+                pfx.c_re_l[m] = F32::new(sanitize_clamp_f32(cl, -8.0, 8.0, 0.0));
+                pfx.c_im_l[m] = F32::new(sanitize_clamp_f32(cil, -8.0, 8.0, 0.0));
+                pfx.c_re_r[m] = F32::new(sanitize_clamp_f32(cr, -8.0, 8.0, 0.0));
+                pfx.c_im_r[m] = F32::new(sanitize_clamp_f32(cir, -8.0, 8.0, 0.0));
+            } else {
+                let off = 336 + (m - 4) * 4;
+                ro_full.w_ro_and_mods_fp16[off] = fp16_clamped(cl, -8.0, 8.0, 0.0);
+                ro_full.w_ro_and_mods_fp16[off + 1] = fp16_clamped(cil, -8.0, 8.0, 0.0);
+                ro_full.w_ro_and_mods_fp16[off + 2] = fp16_clamped(cr, -8.0, 8.0, 0.0);
+                ro_full.w_ro_and_mods_fp16[off + 3] = fp16_clamped(cir, -8.0, 8.0, 0.0);
+            }
         }
         let _ = pfx.write_to_prefix(&mut ro_full.prefix_override);
     }
@@ -227,7 +245,7 @@ pub(super) fn pack_tier_readouts(
         pro_src.map_or(model.direct_s2_hp_gain, |p| p.direct_s2_hp_gain),
         &mut ro_pro.w_ro_and_mods_fp16[384..392],
     );
-    if emit_prefix_overrides {
+    if apply_prefix_overrides[1] {
         let fir_l = pro_src.map_or(&model.fir_l, |p| &p.fir_l);
         let fir_r = pro_src.map_or(&model.fir_r, |p| &p.fir_r);
         let mut pfx = PrefixOverrideProEncodeWire::new_zeroed();
@@ -239,24 +257,21 @@ pub(super) fn pack_tier_readouts(
             ro_pro.w_ro_and_mods_fp16[392 + i] = fp16_clamped(fir_l[32 + i], -16.0, 16.0, 0.0);
             ro_pro.w_ro_and_mods_fp16[408 + i] = fp16_clamped(fir_r[32 + i], -16.0, 16.0, 0.0);
         }
-        for m in 0..8 {
-            let (_, cl, cil, cr, cir) = pack_kautz_b_and_c(pro_src, model, m);
-            pfx.c_re_l[m] = F32::new(sanitize_clamp_f32(cl, -8.0, 8.0, 0.0));
-            pfx.c_im_l[m] = F32::new(sanitize_clamp_f32(cil, -8.0, 8.0, 0.0));
-            pfx.c_re_r[m] = F32::new(sanitize_clamp_f32(cr, -8.0, 8.0, 0.0));
-            pfx.c_im_r[m] = F32::new(sanitize_clamp_f32(cir, -8.0, 8.0, 0.0));
-        }
         for m in 0..12 {
-            let (bg, _, _, _, _) = pack_kautz_b_and_c(pro_src, model, m);
-            ro_pro.w_ro_and_mods_fp16[424 + m] = fp16_clamped(bg, 0.0, 8.0, 0.0);
-        }
-        for idx in 0..4 {
-            let (_, cl, cil, cr, cir) = pack_kautz_b_and_c(pro_src, model, 8 + idx);
-            let off = 436 + idx * 4;
-            ro_pro.w_ro_and_mods_fp16[off] = fp16_clamped(cl, -8.0, 8.0, 0.0);
-            ro_pro.w_ro_and_mods_fp16[off + 1] = fp16_clamped(cil, -8.0, 8.0, 0.0);
-            ro_pro.w_ro_and_mods_fp16[off + 2] = fp16_clamped(cr, -8.0, 8.0, 0.0);
-            ro_pro.w_ro_and_mods_fp16[off + 3] = fp16_clamped(cir, -8.0, 8.0, 0.0);
+            let (bg_bits, cl, cil, cr, cir) = pack_kautz_b_and_c_compensated(pro_src, model, m);
+            ro_pro.w_ro_and_mods_fp16[424 + m] = bg_bits;
+            if m < 8 {
+                pfx.c_re_l[m] = F32::new(sanitize_clamp_f32(cl, -8.0, 8.0, 0.0));
+                pfx.c_im_l[m] = F32::new(sanitize_clamp_f32(cil, -8.0, 8.0, 0.0));
+                pfx.c_re_r[m] = F32::new(sanitize_clamp_f32(cr, -8.0, 8.0, 0.0));
+                pfx.c_im_r[m] = F32::new(sanitize_clamp_f32(cir, -8.0, 8.0, 0.0));
+            } else {
+                let off = 436 + (m - 8) * 4;
+                ro_pro.w_ro_and_mods_fp16[off] = fp16_clamped(cl, -8.0, 8.0, 0.0);
+                ro_pro.w_ro_and_mods_fp16[off + 1] = fp16_clamped(cil, -8.0, 8.0, 0.0);
+                ro_pro.w_ro_and_mods_fp16[off + 2] = fp16_clamped(cr, -8.0, 8.0, 0.0);
+                ro_pro.w_ro_and_mods_fp16[off + 3] = fp16_clamped(cir, -8.0, 8.0, 0.0);
+            }
         }
         let _ = pfx.write_to_prefix(&mut ro_pro.prefix_override);
     }
@@ -277,7 +292,7 @@ pub(super) fn pack_tier_readouts(
         ultra_src.map_or(model.direct_s2_hp_gain, |p| p.direct_s2_hp_gain),
         &mut ro_ultra.w_ro_and_mods_fp16[480..488],
     );
-    if emit_prefix_overrides {
+    if apply_prefix_overrides[2] {
         let fir_l = ultra_src.map_or(&model.fir_l, |p| &p.fir_l);
         let fir_r = ultra_src.map_or(&model.fir_r, |p| &p.fir_r);
         let mut pfx = PrefixOverrideUltraEncodeWire::new_zeroed();
@@ -287,26 +302,100 @@ pub(super) fn pack_tier_readouts(
             ro_ultra.w_ro_and_mods_fp16[488 + i] = fp16_clamped(fir_l[48 + i], -16.0, 16.0, 0.0);
             ro_ultra.w_ro_and_mods_fp16[536 + i] = fp16_clamped(fir_r[48 + i], -16.0, 16.0, 0.0);
         }
-        for m in 0..12 {
-            let (_, cl, cil, cr, cir) = pack_kautz_b_and_c(ultra_src, model, m);
-            pfx.c_re_l[m] = F32::new(sanitize_clamp_f32(cl, -8.0, 8.0, 0.0));
-            pfx.c_im_l[m] = F32::new(sanitize_clamp_f32(cil, -8.0, 8.0, 0.0));
-            pfx.c_re_r[m] = F32::new(sanitize_clamp_f32(cr, -8.0, 8.0, 0.0));
-            pfx.c_im_r[m] = F32::new(sanitize_clamp_f32(cir, -8.0, 8.0, 0.0));
-        }
         for m in 0..24 {
-            let (bg, _, _, _, _) = pack_kautz_b_and_c(ultra_src, model, m);
-            ro_ultra.w_ro_and_mods_fp16[584 + m] = fp16_clamped(bg, 0.0, 8.0, 0.0);
-        }
-        for idx in 0..12 {
-            let (_, cl, cil, cr, cir) = pack_kautz_b_and_c(ultra_src, model, 12 + idx);
-            let off = 608 + idx * 4;
-            ro_ultra.w_ro_and_mods_fp16[off] = fp16_clamped(cl, -8.0, 8.0, 0.0);
-            ro_ultra.w_ro_and_mods_fp16[off + 1] = fp16_clamped(cil, -8.0, 8.0, 0.0);
-            ro_ultra.w_ro_and_mods_fp16[off + 2] = fp16_clamped(cr, -8.0, 8.0, 0.0);
-            ro_ultra.w_ro_and_mods_fp16[off + 3] = fp16_clamped(cir, -8.0, 8.0, 0.0);
+            let (bg_bits, cl, cil, cr, cir) = pack_kautz_b_and_c_compensated(ultra_src, model, m);
+            ro_ultra.w_ro_and_mods_fp16[584 + m] = bg_bits;
+            if m < 12 {
+                pfx.c_re_l[m] = F32::new(sanitize_clamp_f32(cl, -8.0, 8.0, 0.0));
+                pfx.c_im_l[m] = F32::new(sanitize_clamp_f32(cil, -8.0, 8.0, 0.0));
+                pfx.c_re_r[m] = F32::new(sanitize_clamp_f32(cr, -8.0, 8.0, 0.0));
+                pfx.c_im_r[m] = F32::new(sanitize_clamp_f32(cir, -8.0, 8.0, 0.0));
+            } else {
+                let off = 608 + (m - 12) * 4;
+                ro_ultra.w_ro_and_mods_fp16[off] = fp16_clamped(cl, -8.0, 8.0, 0.0);
+                ro_ultra.w_ro_and_mods_fp16[off + 1] = fp16_clamped(cil, -8.0, 8.0, 0.0);
+                ro_ultra.w_ro_and_mods_fp16[off + 2] = fp16_clamped(cr, -8.0, 8.0, 0.0);
+                ro_ultra.w_ro_and_mods_fp16[off + 3] = fp16_clamped(cir, -8.0, 8.0, 0.0);
+            }
         }
         let _ = pfx.write_to_prefix(&mut ro_ultra.prefix_override);
     }
     a3.linear_readout_ultra = ro_ultra;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::Pass5EmitConfig;
+    use super::super::encode_model_to_dnam_bin;
+    use super::*;
+    use dnam_vm::math::DefaultMathBackend;
+    use dnam_vm::{SonaVm, Tier};
+
+    #[test]
+    fn test_kautz_b_gamma_fp16_override_compensates_c_to_preserve_gain() {
+        let mut model = SonaModelF64::new(48_000.0);
+        model.pre_conv_u_gain = [1.0, 1.0];
+        model.direct_s2_u_gain = [0.0, 0.0];
+        model.active_kautz_pairs = 1;
+        model.kautz[0].r_low = 0.985;
+        model.kautz[0].theta = 0.017_645; // ~134.8 Hz @ 48 kHz
+        // Non-fp16-exact b_gamma so fp16 quantization shifts ~0.023%.
+        model.kautz[0].b_gamma = 0.214_305;
+        model.kautz[0].c_re_l = 0.85;
+        model.kautz[0].c_im_l = -0.42;
+        model.kautz[0].c_re_r = -0.63;
+        model.kautz[0].c_im_r = 0.51;
+        // Activate SONA_META_CONVOLVER_PREFIX_OVERRIDES (`0x80`).
+        model.prefix_override_needed = [false, true, true, true];
+
+        let bin = encode_model_to_dnam_bin(&model, Pass5EmitConfig::default()).unwrap();
+        let mut vm_lite =
+            SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin, Tier::Lite, 48_000.0).unwrap();
+        let mut vm_full =
+            SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin, Tier::Full, 48_000.0).unwrap();
+        let mut vm_pro =
+            SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin, Tier::Pro, 48_000.0).unwrap();
+
+        let n = 512_usize;
+        let mut in_sig = vec![0.0_f32; n];
+        in_sig[0] = 1.0;
+        for (t, dst) in in_sig.iter_mut().enumerate().skip(1) {
+            *dst = 0.35 * ((t as f32) * 0.03).sin();
+        }
+        let (mut l0, mut r0) = (vec![0.0_f32; n], vec![0.0_f32; n]);
+        let (mut l1, mut r1) = (vec![0.0_f32; n], vec![0.0_f32; n]);
+        let (mut l2, mut r2) = (vec![0.0_f32; n], vec![0.0_f32; n]);
+        vm_lite
+            .process_block(&in_sig, &in_sig, &mut l0, &mut r0)
+            .unwrap();
+        vm_full
+            .process_block(&in_sig, &in_sig, &mut l1, &mut r1)
+            .unwrap();
+        vm_pro
+            .process_block(&in_sig, &in_sig, &mut l2, &mut r2)
+            .unwrap();
+
+        let max_err_full = l0
+            .iter()
+            .zip(&l1)
+            .chain(r0.iter().zip(&r1))
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        let max_err_pro = l0
+            .iter()
+            .zip(&l2)
+            .chain(r0.iter().zip(&r2))
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        // Exact 16-sample onset impulse output matches to f32 precision (< 1e-6), and 512-sample
+        // high-Q (r=0.985) resonant accumulation stays within f32 accumulation floor (< 5e-6).
+        assert!(
+            (l0[16] - l1[16]).abs() < 1.0e-6 && (l0[16] - l2[16]).abs() < 1.0e-6,
+            "impulse err full={} pro={}",
+            (l0[16] - l1[16]).abs(),
+            (l0[16] - l2[16]).abs()
+        );
+        assert!(max_err_full < 5.0e-6, "max_err_full={max_err_full}");
+        assert!(max_err_pro < 5.0e-6, "max_err_pro={max_err_pro}");
+    }
 }

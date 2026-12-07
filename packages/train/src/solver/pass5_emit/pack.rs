@@ -4,7 +4,7 @@
 mod blocks;
 pub(super) mod readouts;
 
-pub(super) use blocks::sanitize_clamp_f32;
+pub(in crate::solver) use blocks::sanitize_clamp_f32;
 
 use dnam_kernels::{
     MAX_PARALRU_R_F32, OP_N_PRE_MAX_BETA_Q, SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL, fp16_to_f32,
@@ -14,7 +14,8 @@ use dnam_vm::bin::{
     Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire,
     ConvolverFir16Wire, ConvolverFir32Wire, ConvolverFir48Wire, DNBN_FLAG_SINGLE_INPUT,
     DNBN_FLAG_STEREO_OUT, PIPE_CANONICAL_V4_SONA, SONA_CELL_MAGIC,
-    SONA_META_CONVOLVER_PREFIX_OVERRIDES, SONA_META_GRA_CONTROL_BUS, SONA_META_OS_EXT_PRESENT,
+    SONA_META_CONVOLVER_PREFIX_OVERRIDES, SONA_META_CONVOLVER_PREFIX_SKIP_FULL,
+    SONA_META_CONVOLVER_PREFIX_SKIP_PRO, SONA_META_GRA_CONTROL_BUS, SONA_META_OS_EXT_PRESENT,
     SONA_META_OS2X, SONA_META_SENSORY_QUAD, SONA_META_TRANSPORT_LFO, SONA_META_TRANSPORT_TAP_GAINS,
     TRANSPORT_FLAG_EXT_F32, encode_dnam_bin,
 };
@@ -29,13 +30,94 @@ use crate::control::stability::{
 };
 use crate::error::TrainError;
 
-use super::super::model::{SonaModelF64, TransportQuadF64};
+use super::super::model::{SonaModelF64, TierReadoutPrefixF64, TransportQuadF64};
 use super::Pass5EmitConfig;
 use blocks::{
     fp16_clamped, pack_core_quad_wire, pack_crossbar_block_wire, pack_er_sparse_wire,
     pack_front_svf_wire, pack_kautz_block, pack_tile_wire, pack_transport_quad_wire_with_floors,
 };
 use readouts::{LITE_OPT_TO_LR_OFFSET, pack_tier_readouts};
+
+fn prefix_range_matches(
+    lhs: Option<&TierReadoutPrefixF64>,
+    rhs: Option<&TierReadoutPrefixF64>,
+    model: &SonaModelF64,
+    fir_range: core::ops::Range<usize>,
+    kautz_range: core::ops::Range<usize>,
+) -> bool {
+    let lhs_fir_l = lhs.map_or(&model.fir_l, |p| &p.fir_l);
+    let rhs_fir_l = rhs.map_or(&model.fir_l, |p| &p.fir_l);
+    let lhs_fir_r = lhs.map_or(&model.fir_r, |p| &p.fir_r);
+    let rhs_fir_r = rhs.map_or(&model.fir_r, |p| &p.fir_r);
+    if !lhs_fir_l[fir_range.clone()]
+        .iter()
+        .zip(rhs_fir_l[fir_range.clone()].iter())
+        .all(|(a, b)| (a - b).abs() <= 1.0e-7)
+        || !lhs_fir_r[fir_range.clone()]
+            .iter()
+            .zip(rhs_fir_r[fir_range].iter())
+            .all(|(a, b)| (a - b).abs() <= 1.0e-7)
+    {
+        return false;
+    }
+    for m in kautz_range {
+        let (l_bg, l_cl, l_cil, l_cr, l_cir) = if let Some(p) = lhs {
+            (
+                p.kautz_b_gamma[m],
+                p.kautz_c_re_l[m],
+                p.kautz_c_im_l[m],
+                p.kautz_c_re_r[m],
+                p.kautz_c_im_r[m],
+            )
+        } else {
+            let k = &model.kautz[m];
+            (k.b_gamma, k.c_re_l, k.c_im_l, k.c_re_r, k.c_im_r)
+        };
+        let (r_bg, r_cl, r_cil, r_cr, r_cir) = if let Some(p) = rhs {
+            (
+                p.kautz_b_gamma[m],
+                p.kautz_c_re_l[m],
+                p.kautz_c_im_l[m],
+                p.kautz_c_re_r[m],
+                p.kautz_c_im_r[m],
+            )
+        } else {
+            let k = &model.kautz[m];
+            (k.b_gamma, k.c_re_l, k.c_im_l, k.c_re_r, k.c_im_r)
+        };
+        if !((l_bg - r_bg).abs() <= 1.0e-7
+            && (l_cl - r_cl).abs() <= 1.0e-7
+            && (l_cil - r_cil).abs() <= 1.0e-7
+            && (l_cr - r_cr).abs() <= 1.0e-7
+            && (l_cir - r_cir).abs() <= 1.0e-7)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Resolves `(emit_prefix_overrides, skip_full, skip_pro)` matching `.dnam-bin` wire rules
+/// (`ref[container.dnam.tier-prefix]`).
+#[must_use]
+pub(in crate::solver) fn resolve_prefix_override_flags(model: &SonaModelF64) -> (bool, bool, bool) {
+    let lite_pfx = model.tier_overrides[0].as_deref();
+    let lite_differs_from_model =
+        lite_pfx.is_some_and(|t0| !prefix_range_matches(Some(t0), None, model, 0..32, 0..8));
+    let emit_prefix_overrides =
+        model.prefix_override_needed[1..].iter().any(|&v| v) || lite_differs_from_model;
+    if !emit_prefix_overrides {
+        return (false, false, false);
+    }
+    let full_pfx = model.tier_overrides[1].as_deref();
+    let pro_pfx = model.tier_overrides[2].as_deref();
+    let full_matches_a0 = prefix_range_matches(full_pfx, lite_pfx, model, 0..32, 0..8);
+    let skip_full = !model.prefix_override_needed[1] && full_matches_a0;
+    let pro_matches_a0_a1 = prefix_range_matches(pro_pfx, lite_pfx, model, 0..32, 0..8)
+        && prefix_range_matches(pro_pfx, full_pfx, model, 32..48, 8..12);
+    let skip_pro = skip_full && !model.prefix_override_needed[2] && pro_matches_a0_a1;
+    (true, skip_full, skip_pro)
+}
 
 /// Serializes `model` into a validated 4-tier `.dnam-bin` payload (`ref[container.dnam.vm-binary]`).
 pub fn encode_model_to_dnam_bin(
@@ -47,38 +129,7 @@ pub fn encode_model_to_dnam_bin(
     let mut a2 = Arena2ProDeltaWire::new_zeroed();
     let mut a3 = Arena3UltraDeltaWire::new_zeroed();
 
-    let lite_differs_from_model = model.tier_overrides[0].as_deref().is_some_and(|t0| {
-        t0.fir_l[..32]
-            .iter()
-            .zip(model.fir_l[..32].iter())
-            .any(|(a, b)| (a - b).abs() > 1.0e-7)
-            || t0.fir_r[..32]
-                .iter()
-                .zip(model.fir_r[..32].iter())
-                .any(|(a, b)| (a - b).abs() > 1.0e-7)
-            || t0.kautz_b_gamma[..8]
-                .iter()
-                .zip(model.kautz.iter().take(8))
-                .any(|(bg, k)| (*bg - k.b_gamma).abs() > 1.0e-7)
-            || t0.kautz_c_re_l[..8]
-                .iter()
-                .zip(model.kautz.iter().take(8))
-                .any(|(c, k)| (*c - k.c_re_l).abs() > 1.0e-7)
-            || t0.kautz_c_im_l[..8]
-                .iter()
-                .zip(model.kautz.iter().take(8))
-                .any(|(c, k)| (*c - k.c_im_l).abs() > 1.0e-7)
-            || t0.kautz_c_re_r[..8]
-                .iter()
-                .zip(model.kautz.iter().take(8))
-                .any(|(c, k)| (*c - k.c_re_r).abs() > 1.0e-7)
-            || t0.kautz_c_im_r[..8]
-                .iter()
-                .zip(model.kautz.iter().take(8))
-                .any(|(c, k)| (*c - k.c_im_r).abs() > 1.0e-7)
-    });
-    let emit_prefix_overrides =
-        model.prefix_override_needed[1..].iter().any(|&v| v) || lite_differs_from_model;
+    let (emit_prefix_overrides, skip_full, skip_pro) = resolve_prefix_override_flags(model);
     let has_gra = model.control_bus.as_ref().is_some_and(|cb| {
         cb.arena0_cb.reserved_gra_scalars[..4] == *b"GRA0"
             || extract_overflow_gra_slice(&cb.cp1_overflow).is_some()
@@ -90,6 +141,12 @@ pub fn encode_model_to_dnam_bin(
         | SONA_META_TRANSPORT_LFO;
     if emit_prefix_overrides {
         meta_flags |= SONA_META_CONVOLVER_PREFIX_OVERRIDES;
+        if skip_full {
+            meta_flags |= SONA_META_CONVOLVER_PREFIX_SKIP_FULL;
+        }
+        if skip_pro {
+            meta_flags |= SONA_META_CONVOLVER_PREFIX_SKIP_PRO;
+        }
     }
     if has_gra {
         meta_flags |= SONA_META_GRA_CONTROL_BUS;
@@ -356,7 +413,11 @@ pub fn encode_model_to_dnam_bin(
 
     pack_tier_readouts(
         model,
-        emit_prefix_overrides,
+        [
+            emit_prefix_overrides && !skip_full,
+            emit_prefix_overrides && !skip_pro,
+            emit_prefix_overrides,
+        ],
         &mut a0,
         &mut a1,
         &mut a2,

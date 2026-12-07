@@ -505,7 +505,8 @@ mod tests {
         assert!(cert.pair_monotone[1..].iter().all(|&m| m));
         assert!(check_adjacent_tier_monotone(&cert.tier_reports));
         assert!(model.tier_overrides[1].is_some());
-        assert!(model.prefix_override_needed[1]);
+        assert!(!model.prefix_override_needed[1]);
+        assert!(model.prefix_override_needed[2] && model.prefix_override_needed[3]);
         assert!(model.tier_overrides[2].is_none());
         assert!(model.tier_overrides[3].is_none());
         assert_eq!(model.fir_l[36], -0.35);

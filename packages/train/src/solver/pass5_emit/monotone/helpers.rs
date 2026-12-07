@@ -218,7 +218,22 @@ pub(in crate::solver::pass5_emit) fn isolate_tier_delta_zero_to_prev_prefix(
     ov.kautz_c_re_r[kautz_start..].fill(0.0);
     ov.kautz_c_im_r[kautz_start..].fill(0.0);
     model.tier_overrides[tier_idx] = Some(Box::new(ov));
-    model.prefix_override_needed[tier_idx] = true;
+    for u in (tier_idx + 1)..4 {
+        if model.tier_overrides[u].is_none() {
+            model.prefix_override_needed[u] = true;
+        }
+    }
+    if tier_idx == 1 {
+        model.prefix_override_needed[1] = false;
+    } else if tier_idx == 2 {
+        model.prefix_override_needed[2] = false;
+        let (_, skip_full, _) = super::super::pack::resolve_prefix_override_flags(model);
+        if !skip_full {
+            model.prefix_override_needed[2] = true;
+        }
+    } else {
+        model.prefix_override_needed[tier_idx] = true;
+    }
     model.tier_gain_trim[tier_idx] = model.tier_gain_trim[prev_idx];
 }
 
@@ -549,7 +564,11 @@ pub(super) fn try_snap_prev_wire_f32_delta_band(
     t: usize,
     acc: &mut MonotoneCheckAcc<'_>,
 ) -> Result<(), TrainError> {
-    if !(t == 2 || t == 3) || !super::super::certify::has_prefix_overrides(model) {
+    if !(t == 2 || t == 3) {
+        return Ok(());
+    }
+    let (emit_ov, _skip_full, skip_pro) = super::super::pack::resolve_prefix_override_flags(model);
+    if !emit_ov || (t == 2 && skip_pro) {
         return Ok(());
     }
     let use_isolate = t < 3 && (t + 1..=3).any(|u| model.tier_overrides[u].is_none());
