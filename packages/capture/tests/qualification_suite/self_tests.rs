@@ -458,9 +458,7 @@ fn test_m25_00_harness_l1_l2_cpu_and_negative_falsification() {
     assert!(!ring_eval.failure_reasons.is_empty());
 }
 
-// Deferred to full UATT-native trainer qualification (ADR-0029)
 #[test]
-#[ignore = "Deferred to full UATT-native trainer qualification (ADR-0029)"]
 fn test_m25_00_harness_l1_l2_l3_parametric_cpu() {
     // P == 2 parametric drive+switch chain qualifies strictly through L1 -> L2 -> L3
     let rep_param = qualify_fixture_3level(
