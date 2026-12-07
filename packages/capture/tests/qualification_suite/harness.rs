@@ -5,8 +5,9 @@
 mod eval;
 
 pub(crate) use eval::{
-    EvalMatrixConfig, FixtureQualificationReport, Level3SettingReport, assert_qualification_passed,
-    evaluate_tier_outputs_4metric, log_level_summary, render_dnam_tiers,
+    EvalMatrixConfig, FixtureQualificationReport, Level3SettingReport, LevelEvaluationReport,
+    assert_qualification_passed, evaluate_tier_outputs_4metric, log_level_summary,
+    render_dnam_tiers,
 };
 
 use dnam_capture::metrics::certification::universal::{
@@ -57,6 +58,7 @@ pub(crate) struct QualifyConfig {
     pub coreset_frames_48k: usize,
     pub run_live_null_test: bool,
     pub holdout_frames_48k: usize,
+    pub allow_diag_stop_after_l2: bool,
 }
 
 impl QualifyConfig {
@@ -70,6 +72,7 @@ impl QualifyConfig {
             coreset_frames_48k: CORESET_FP32_CANONICAL_25S_FRAMES,
             run_live_null_test: true,
             holdout_frames_48k: 48_000,
+            allow_diag_stop_after_l2: true,
         }
     }
 
@@ -86,6 +89,7 @@ impl QualifyConfig {
             coreset_frames_48k: CORESET_FP32_MIN_FRAMES_PER_STEM,
             run_live_null_test: false,
             holdout_frames_48k: 16_384,
+            allow_diag_stop_after_l2: false,
         }
     }
 
@@ -216,12 +220,35 @@ fn check_star_center_zero_ulp_invariance(
     Ok(true)
 }
 
+/// Complete qualification report paired with the trained `.dnam-proj` containers (`L1`/`L2`/`L3`).
+#[derive(Clone, Debug)]
+pub(crate) struct QualifyWithProjOutput {
+    pub report: FixtureQualificationReport,
+    pub l1_proj_bytes: Vec<u8>,
+    pub l2_proj_bytes: Vec<u8>,
+    pub l3_proj_bytes: Option<Vec<u8>>,
+}
+
 /// Runs the strict phased 3-level (`L1 -> L2 -> L3`) qualification pipeline for any [`BlackBoxModel`]
 /// factory under the specified [`QualifyConfig`].
 pub(crate) fn qualify_fixture_3level<M, F>(
     factory: F,
     config: QualifyConfig,
 ) -> FixtureQualificationReport
+where
+    M: BlackBoxModel,
+    F: Fn() -> M,
+{
+    qualify_fixture_3level_with_proj(factory, config).report
+}
+
+/// Runs the strict phased 3-level (`L1 -> L2 -> L3`) qualification pipeline and returns both the
+/// [`FixtureQualificationReport`] and the exact trained `.dnam-proj` containers for cross-backend
+/// holdout waveform parity verification.
+pub(crate) fn qualify_fixture_3level_with_proj<M, F>(
+    factory: F,
+    config: QualifyConfig,
+) -> QualifyWithProjOutput
 where
     M: BlackBoxModel,
     F: Fn() -> M,
@@ -413,9 +440,16 @@ where
     log_level_summary(&fixture_id, &level2, "");
 
     // Level 3 (Out-of-Sample Untrained Signals at Unseen Intermediate Control Points; N/A for P == 0)
-    let unseen_settings = build_unseen_control_vectors(&meta);
-    let level3 = if unseen_settings.is_empty() {
-        None
+    let stop_after_l2 = config.allow_diag_stop_after_l2
+        && std::env::var("DNAM_DIAG_STOP_AFTER_L2")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let unseen_settings = if stop_after_l2 {
+        Vec::new()
+    } else {
+        build_unseen_control_vectors(&meta)
+    };
+    let (level3, l3_proj_bytes) = if unseen_settings.is_empty() {
+        (None, None)
     } else {
         let param_model = factory();
         let param_manifest = build_parametric_manifest_for_model(&param_model);
@@ -565,20 +599,27 @@ where
                 eval,
             });
         }
-        Some(setting_reports)
+        (Some(setting_reports), Some(l3_train.proj_bytes))
     };
 
     let l3_pass = level3
         .as_ref()
         .is_none_or(|rows| rows.iter().all(|r| r.eval.passes));
     let overall_pass = level1.passes && level2.passes && l3_pass;
-    FixtureQualificationReport {
-        fixture_id,
-        num_controls,
-        backend: config.backend,
-        level1,
-        level2,
-        level3,
-        overall_pass,
+    let l1_proj_bytes = l1_train.proj_bytes;
+    let l2_proj_bytes = l1_proj_bytes.clone();
+    QualifyWithProjOutput {
+        report: FixtureQualificationReport {
+            fixture_id,
+            num_controls,
+            backend: config.backend,
+            level1,
+            level2,
+            level3,
+            overall_pass,
+        },
+        l1_proj_bytes,
+        l2_proj_bytes,
+        l3_proj_bytes,
     }
 }

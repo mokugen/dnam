@@ -495,3 +495,11 @@ fn test_m25_00_backend_preference_cpu_and_wgpu() {
         assert!(matches!(err, DnamError::SchemaValidationError(_)));
     }
 }
+
+#[test]
+fn test_qualify_config_diag_stop_after_l2_flags() {
+    let fast = QualifyConfig::fast_self_test(ComputeBackendPreference::Cpu);
+    assert!(!fast.allow_diag_stop_after_l2);
+    let canonical = QualifyConfig::canonical(ComputeBackendPreference::Cpu);
+    assert!(canonical.allow_diag_stop_after_l2);
+}

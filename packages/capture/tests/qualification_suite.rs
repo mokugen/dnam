@@ -9,5 +9,7 @@ pub(crate) mod excitations;
 pub(crate) mod harness;
 #[path = "qualification_suite/phase_a.rs"]
 mod phase_a;
+#[path = "qualification_suite/phase_b.rs"]
+mod phase_b;
 #[path = "qualification_suite/self_tests.rs"]
 mod self_tests;
