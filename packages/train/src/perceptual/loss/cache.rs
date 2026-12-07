@@ -66,7 +66,7 @@ pub struct BandTargetCache {
     pub mod_mag_tgt: Vec<f64>,
     /// Target diagonal bispectrum `[0..mod_plan.k_lim]`.
     pub bisp_tgt: Vec<f64>,
-    /// Target normalized IF phasor `(cos, sin, gate)` per frame `[0..m_phys]`.
+    /// Target block-averaged normalized IF phasor `(cos, sin, gate)` per `~32 ms` window.
     pub if_phasor_tgt: Vec<(f64, f64, f64)>,
     /// Target complex stereo cross-coherence `(cr_norm, ci_norm)`.
     pub stereo_coh_tgt: (f64, f64),
@@ -163,9 +163,9 @@ pub struct UattLossCache {
     pub has_external_noise: bool,
     /// Unit-matched squared repeatability deadband floors $\phi_{\mathrm{ex}}$ for all `12` domains.
     pub floors: RepeatabilityDomainFloors,
-    /// Spin-2D cross-band lag flux target `F_tgt[(b * 3 + (lag - 1)) * max_m + m]`.
+    /// Spin-2D cross-band lag smoothed flux target `st[b * 3 + (lag - 1)]` in `dB`.
     pub spin_flux_tgt: Vec<f64>,
-    /// Max `m_phys` across bands for indexing `spin_flux_tgt`.
+    /// Max `m_phys` across bands.
     pub max_m_phys: usize,
 }
 
@@ -412,7 +412,6 @@ impl UattLossCache {
             let mut pow_tgt = vec![0.0_f64; mp];
             let mut log_pow_tgt = vec![0.0_f64; mp];
             let mut ild_tgt = vec![0.0_f64; mp];
-            let mut if_phasor_tgt = vec![(1.0_f64, 0.0_f64, 0.0_f64); mp];
             let mut f_zone = vec![0_usize; mp];
             let mut f_mask = vec![0.0_f64; mp];
 
@@ -442,19 +441,35 @@ impl UattLossCache {
                 ci_s += tli[m] * trr[m] - tlr[m] * tri[m];
                 pl_s += ptl;
                 pr_s += ptr;
-
-                if m > 0 {
-                    let dr = tlr[m] * tlr[m - 1]
-                        + tli[m] * tli[m - 1]
-                        + trr[m] * trr[m - 1]
-                        + tri[m] * tri[m - 1];
-                    let di = tli[m] * tlr[m - 1] - tlr[m] * tli[m - 1] + tri[m] * trr[m - 1]
-                        - trr[m] * tri[m - 1];
-                    let norm = (dr * dr + di * di + band_floor * band_floor).sqrt();
-                    let p_pair = 0.5 * (pt + pow_tgt[m - 1]);
-                    let gate = p_pair / (p_pair + band_floor);
-                    if_phasor_tgt[m] = (dr / norm, di / norm, gate);
+            }
+            let blk_len =
+                ((0.032 * b.fs_band_hz).round() as usize).clamp(1, mp.saturating_sub(1).max(1));
+            let mut if_phasor_tgt = Vec::new();
+            let mut m_start = 1_usize;
+            while m_start < mp {
+                let m_end = (m_start + blk_len).min(mp);
+                let (mut br, mut bi, mut p_sum, mut cnt) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+                for m in m_start..m_end {
+                    let p_pair = 0.5 * (pow_tgt[m] + pow_tgt[m - 1]);
+                    if f_zone[m] >= 1 && f_zone[m - 1] >= 1 && p_pair > 16.0 * band_floor {
+                        br += tlr[m] * tlr[m - 1]
+                            + tli[m] * tli[m - 1]
+                            + trr[m] * trr[m - 1]
+                            + tri[m] * tri[m - 1];
+                        bi += tli[m] * tlr[m - 1] - tlr[m] * tli[m - 1] + tri[m] * trr[m - 1]
+                            - trr[m] * tri[m - 1];
+                        p_sum += p_pair;
+                        cnt += 1.0;
+                    }
                 }
+                if cnt > 0.0 {
+                    let eps = cnt * band_floor;
+                    let norm = (br * br + bi * bi + eps * eps).sqrt();
+                    if_phasor_tgt.push((br / norm, bi / norm, p_sum / (p_sum + eps)));
+                } else {
+                    if_phasor_tgt.push((1.0, 0.0, 0.0));
+                }
+                m_start = m_end;
             }
             if f_mask.iter().sum::<f64>() < 4.0 {
                 f_mask.fill(1.0);
@@ -491,7 +506,7 @@ impl UattLossCache {
                 .collect();
             let mod_wsum =
                 mod_plan.forward_spectrum(&env_db, &f_mask, &mut mod_ws, &mut m_re, &mut m_im);
-            let mod_norm = (2.0 / mod_wsum.max(1.0e-12)).sqrt();
+            let mod_norm = 2.0 / mod_wsum.max(1.0e-12);
 
             let df_m = b.fs_band_hz.max(1.0) / (mod_plan.n_fft as f64);
             let k_mod_max = ((150.0 / df_m).floor() as usize).clamp(1, mod_half - 1);
@@ -537,29 +552,59 @@ impl UattLossCache {
             bc.w_snr *= e_b / (e_b + 1.0e-4 * glob_peak_band);
         }
 
-        // Precompute target Spin-2D cross-band antisymmetric lag flux for b in 0..nb-1, lag in 1..=3.
+        // Precompute target Spin-2D cross-band antisymmetric lag smoothed flux in dB for b in 0..nb-1, lag in 1..=3.
         let nb = bands.len();
-        let spin_floor =
-            1.0e-3 * (bands.iter().map(|b| b.mean_pow_tgt).sum::<f64>() / (nb.max(1) as f64));
-        let mut spin_flux_tgt = vec![0.0_f64; nb.saturating_sub(1) * 3 * max_m_phys];
+        let spin_floor = (1.0e-3
+            * (bands.iter().map(|b| b.mean_pow_tgt).sum::<f64>() / (nb.max(1) as f64)))
+            .max(1.0e-18);
+        let db_scale = 10.0 / core::f64::consts::LN_10;
+        let mut s_tgt: Vec<Vec<f64>> = Vec::with_capacity(nb);
+        for (b_idx, bc) in bands.iter().enumerate() {
+            let mp = bc.pow_tgt.len();
+            let zones = &band_frame_zone[b_idx];
+            let mut s_b = vec![0.0_f64; mp];
+            let (mut sum_db, mut cnt_db) = (0.0_f64, 0_usize);
+            for m in 0..mp {
+                if zones[m] >= 1 {
+                    let db = db_scale * (bc.pow_tgt[m] + spin_floor).max(1.0e-18).ln();
+                    s_b[m] = db;
+                    sum_db += db;
+                    cnt_db += 1;
+                }
+            }
+            if cnt_db > 0 {
+                let mean_db = sum_db / (cnt_db as f64);
+                for m in 0..mp {
+                    if zones[m] >= 1 {
+                        s_b[m] -= mean_db;
+                    }
+                }
+            }
+            s_tgt.push(s_b);
+        }
+        let mut spin_flux_tgt = vec![0.0_f64; nb.saturating_sub(1) * 3];
         for b_idx in 0..nb.saturating_sub(1) {
             let mp = bands[b_idx]
                 .pow_tgt
                 .len()
                 .min(bands[b_idx + 1].pow_tgt.len());
-            let inv_a = 1.0 / (bands[b_idx].mean_pow_tgt + spin_floor);
-            let inv_b = 1.0 / (bands[b_idx + 1].mean_pow_tgt + spin_floor);
+            let za = &band_frame_zone[b_idx];
+            let zb = &band_frame_zone[b_idx + 1];
             for lag in 1..=3 {
                 if mp <= lag {
                     continue;
                 }
+                let (mut flux_sum, mut act_cnt) = (0.0_f64, 0.0_f64);
                 for m in lag..mp {
-                    let fa = bands[b_idx].pow_tgt[m] * inv_a;
-                    let fa_prev = bands[b_idx].pow_tgt[m - lag] * inv_a;
-                    let fb = bands[b_idx + 1].pow_tgt[m] * inv_b;
-                    let fb_prev = bands[b_idx + 1].pow_tgt[m - lag] * inv_b;
-                    let idx = (b_idx * 3 + (lag - 1)) * max_m_phys + m;
-                    spin_flux_tgt[idx] = fa * fb_prev - fa_prev * fb;
+                    if za[m] >= 1 && za[m - lag] >= 1 && zb[m] >= 1 && zb[m - lag] >= 1 {
+                        flux_sum += s_tgt[b_idx][m] * s_tgt[b_idx + 1][m - lag]
+                            - s_tgt[b_idx][m - lag] * s_tgt[b_idx + 1][m];
+                        act_cnt += 1.0;
+                    }
+                }
+                if act_cnt >= 4.0 {
+                    let ft = flux_sum / act_cnt;
+                    spin_flux_tgt[b_idx * 3 + (lag - 1)] = ft / (ft * ft + 1.0).powf(0.25);
                 }
             }
         }

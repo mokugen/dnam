@@ -4,6 +4,10 @@
 //! 8. `stereo` (Domain 6 complex cross-coherence `IC/IPD` + active-frame `ILD`)
 //! 9. `env_ot` (`#3 EnvOT` 36-band temporal W1 + ERB 1D `SpecOT` + optional `64x32 TF-Sinkhorn`)
 
+mod fm_spin;
+
+pub use fm_spin::eval_fm_spin_vjp;
+
 use crate::error::TrainError;
 use crate::losses::fft::{PairedFftWorkspace, paired_real_backward_unwindowed};
 use crate::losses::noise_floor::smooth_excess_sq;
@@ -99,7 +103,7 @@ pub fn eval_mod_am_and_bisp_vjp(
             let mut spec_re = vec![0.0_f64; half];
             let mut spec_im = vec![0.0_f64; half];
             let wsum = bp.forward_spectrum(&env_db, mask, &mut mod_ws, &mut spec_re, &mut spec_im);
-            let mod_norm = (2.0 / wsum.max(1.0e-12)).sqrt();
+            let mod_norm = 2.0 / wsum.max(1.0e-12);
 
             let inv_k = 1.0 / (active_mod_k as f64);
             let coeff_raw = inv_w * bc.w_snr * inv_k;
@@ -252,200 +256,6 @@ pub fn eval_mod_am_and_bisp_vjp(
         (raw_mod, w_mod_am * ex_mod),
         (raw_bisp, w_bispectrum * ex_bisp),
     ))
-}
-
-fn eval_fm_spin_inner(
-    bank: &MinPhaseErbletBank,
-    cache: &UattLossCache,
-    out: &ErbletStereoOutputs,
-    grad_scale: f64,
-    mut grads_opt: Option<&mut ErbletStereoGrads>,
-) -> f64 {
-    let nb = bank.bands.len();
-    let w_sum: f64 = cache.bands.iter().map(|b| b.w_snr).sum();
-    let inv_w = if w_sum > 1.0e-12 { 1.0 / w_sum } else { 0.0 };
-    if inv_w <= 0.0 {
-        return 0.0;
-    }
-
-    let mut tot = 0.0_f64;
-    let w_if = 0.6;
-    let w_spin = 0.4;
-
-    for b_idx in 0..nb {
-        let bc = &cache.bands[b_idx];
-        if bc.w_snr <= 0.0 {
-            continue;
-        }
-        let mp = bank.bands[b_idx].m_phys;
-        if mp < 2 {
-            continue;
-        }
-        let coeff = w_if * inv_w * bc.w_snr / ((mp - 1) as f64);
-        let (mlr, mli) = (&out.bands_l_re[b_idx], &out.bands_l_im[b_idx]);
-        let (mrr, mri) = (&out.bands_r_re[b_idx], &out.bands_r_im[b_idx]);
-        let eps2 = bc.band_floor * bc.band_floor;
-
-        for m in 1..mp {
-            let (tr, ti, gate) = bc.if_phasor_tgt[m];
-            if gate <= 0.0 {
-                continue;
-            }
-            let cr = mlr[m] * mlr[m - 1]
-                + mli[m] * mli[m - 1]
-                + mrr[m] * mrr[m - 1]
-                + mri[m] * mri[m - 1];
-            let ci = mli[m] * mlr[m - 1] - mlr[m] * mli[m - 1] + mri[m] * mrr[m - 1]
-                - mrr[m] * mri[m - 1];
-            let norm_sq = cr * cr + ci * ci + eps2;
-            let norm = norm_sq.sqrt();
-            let ur = cr / norm;
-            let ui = ci / norm;
-            let dur = ur - tr;
-            let dui = ui - ti;
-            let d_sq = dur * dur + dui * dui;
-            let (ex, dex) = smooth_excess_sq(d_sq, 0.0);
-            let c_m = coeff * gate;
-            tot += c_m * ex;
-
-            if let Some(g) = grads_opt.as_deref_mut() {
-                let g_ur = grad_scale * c_m * dex * 2.0 * dur;
-                let g_ui = grad_scale * c_m * dex * 2.0 * dui;
-                let inv_norm3 = 1.0 / (norm_sq * norm);
-                let g_cr = (g_ur * (ci * ci + eps2) - g_ui * cr * ci) * inv_norm3;
-                let g_ci = (g_ui * (cr * cr + eps2) - g_ur * cr * ci) * inv_norm3;
-
-                g.bands_l_re[b_idx][m] += g_cr * mlr[m - 1] - g_ci * mli[m - 1];
-                g.bands_l_im[b_idx][m] += g_cr * mli[m - 1] + g_ci * mlr[m - 1];
-                g.bands_l_re[b_idx][m - 1] += g_cr * mlr[m] + g_ci * mli[m];
-                g.bands_l_im[b_idx][m - 1] += g_cr * mli[m] - g_ci * mlr[m];
-
-                g.bands_r_re[b_idx][m] += g_cr * mrr[m - 1] - g_ci * mri[m - 1];
-                g.bands_r_im[b_idx][m] += g_cr * mri[m - 1] + g_ci * mrr[m - 1];
-                g.bands_r_re[b_idx][m - 1] += g_cr * mrr[m] + g_ci * mri[m];
-                g.bands_r_im[b_idx][m - 1] += g_cr * mri[m] - g_ci * mrr[m];
-            }
-        }
-    }
-
-    if nb >= 2
-        && cache.max_m_phys >= 2
-        && cache.mask_slow_modulation_below_hz <= 0.0
-        && cache.duration_sec() >= MACRO_SLOW_MOD_MIN_DURATION_SEC
-    {
-        let pairs = (nb - 1) as f64;
-        let spin_floor =
-            1.0e-3 * (cache.bands.iter().map(|b| b.mean_pow_tgt).sum::<f64>() / (nb.max(1) as f64));
-        let need_grad = grads_opt.is_some();
-        let mut mean_m = vec![0.0_f64; nb];
-        let mut norm_f: Vec<Vec<f64>> = vec![Vec::new(); nb];
-        let mut g_norm: Vec<Vec<f64>> = if need_grad {
-            vec![Vec::new(); nb]
-        } else {
-            Vec::new()
-        };
-        for b_idx in 0..nb {
-            let mp = bank.bands[b_idx].m_phys;
-            let mut sum_p = 0.0_f64;
-            let mut ps = Vec::with_capacity(mp);
-            for m in 0..mp {
-                let p = band_frame_pow(out, b_idx, m);
-                sum_p += p;
-                ps.push(p);
-            }
-            let den = (sum_p / (mp.max(1) as f64)) + cache.bands[b_idx].band_floor + spin_floor;
-            let inv = 1.0 / den.max(1.0e-18);
-            mean_m[b_idx] = inv;
-            for p in &mut ps {
-                *p *= inv;
-            }
-            norm_f[b_idx] = ps;
-            if need_grad {
-                g_norm[b_idx] = vec![0.0_f64; mp];
-            }
-        }
-        for b_idx in 0..(nb - 1) {
-            let wa = cache.bands[b_idx].w_snr;
-            let wb = cache.bands[b_idx + 1].w_snr;
-            let w_ab = (wa * wb).sqrt();
-            if w_ab <= 0.05 {
-                continue;
-            }
-            let mp = bank.bands[b_idx].m_phys.min(bank.bands[b_idx + 1].m_phys);
-            for lag in 1..=3 {
-                if mp <= lag {
-                    continue;
-                }
-                let coeff = (w_spin * w_ab) / (pairs * 3.0 * ((mp - lag) as f64));
-                for m in lag..mp {
-                    let fa = norm_f[b_idx][m];
-                    let fa_prev = norm_f[b_idx][m - lag];
-                    let fb = norm_f[b_idx + 1][m];
-                    let fb_prev = norm_f[b_idx + 1][m - lag];
-                    let flux = fa * fb_prev - fa_prev * fb;
-                    let idx = (b_idx * 3 + (lag - 1)) * cache.max_m_phys + m;
-                    let diff = flux - cache.spin_flux_tgt[idx];
-                    let (ex, dex) = smooth_excess_sq(diff * diff, 0.0);
-                    tot += coeff * ex;
-                    if need_grad {
-                        let g_f = grad_scale * coeff * 2.0 * diff * dex;
-                        g_norm[b_idx][m] += g_f * fb_prev;
-                        g_norm[b_idx][m - lag] -= g_f * fb;
-                        g_norm[b_idx + 1][m - lag] += g_f * fa;
-                        g_norm[b_idx + 1][m] -= g_f * fa_prev;
-                    }
-                }
-            }
-        }
-        if let Some(g) = grads_opt {
-            for b_idx in 0..nb {
-                let mp = bank.bands[b_idx].m_phys;
-                if mp == 0 {
-                    continue;
-                }
-                let inv = mean_m[b_idx];
-                let mut dot = 0.0_f64;
-                for m in 0..mp {
-                    dot += g_norm[b_idx][m] * norm_f[b_idx][m];
-                }
-                let mean_dot = dot / (mp as f64);
-                for m in 0..mp {
-                    let g_p = inv * (g_norm[b_idx][m] - mean_dot);
-                    if g_p != 0.0 {
-                        accum_pow_grad(out, g, b_idx, m, g_p);
-                    }
-                }
-            }
-        }
-    }
-
-    tot
-}
-
-/// Evaluates Domain 5 ERBlet normalized IF phasor + `Spin ±` antisymmetric cross-band lag flux
-/// with exact VJP into `grads.bands_{l,r}`. Returns `(raw_fm_spin, weighted_fm_spin)`.
-#[must_use]
-pub fn eval_fm_spin_vjp(
-    bank: &MinPhaseErbletBank,
-    cache: &UattLossCache,
-    out: &ErbletStereoOutputs,
-    weight: f64,
-    grads_opt: Option<&mut ErbletStereoGrads>,
-) -> (f64, f64) {
-    if weight == 0.0 {
-        return (0.0, 0.0);
-    }
-    let f_sq = cache.floors.f_sq[UattDualDomain::FmSpin as usize];
-    let eps_sq = cache.floors.eps_s_sq[UattDualDomain::FmSpin as usize];
-    if f_sq <= 0.0 || grads_opt.is_none() {
-        let raw = eval_fm_spin_inner(bank, cache, out, weight, grads_opt);
-        let (ex, _) = phi_ex_and_deriv(raw, f_sq, eps_sq);
-        return (raw, weight * ex);
-    }
-    let raw = eval_fm_spin_inner(bank, cache, out, 0.0, None);
-    let (ex, dphi) = phi_ex_and_deriv(raw, f_sq, eps_sq);
-    let _ = eval_fm_spin_inner(bank, cache, out, weight * dphi, grads_opt);
-    (raw, weight * ex)
 }
 
 fn eval_stereo_inner(
@@ -719,7 +529,7 @@ pub fn eval_env_ot_and_sinkhorn_vjp(
 }
 
 #[inline]
-fn band_frame_pow(out: &ErbletStereoOutputs, b_idx: usize, m: usize) -> f64 {
+pub(super) fn band_frame_pow(out: &ErbletStereoOutputs, b_idx: usize, m: usize) -> f64 {
     let mlr = out.bands_l_re[b_idx][m];
     let mli = out.bands_l_im[b_idx][m];
     let mrr = out.bands_r_re[b_idx][m];
@@ -728,7 +538,7 @@ fn band_frame_pow(out: &ErbletStereoOutputs, b_idx: usize, m: usize) -> f64 {
 }
 
 #[inline]
-fn accum_pow_grad(
+pub(super) fn accum_pow_grad(
     out: &ErbletStereoOutputs,
     g: &mut ErbletStereoGrads,
     b_idx: usize,
@@ -745,9 +555,10 @@ fn accum_pow_grad(
 mod tests {
     use core::f64::consts::PI;
 
-    use crate::perceptual::loss::dual_weights::UattDualDomain;
-    use crate::perceptual::loss::evaluator::make_asym_stereo_clip;
+    use crate::perceptual::loss::dual_weights::{UattDualDomain, domain_ratios};
+    use crate::perceptual::loss::evaluator::{make_asym_stereo_clip, verify_weights_fd};
     use crate::perceptual::loss::{UattLossConfig, UattLossEvaluator, UattLossWeights};
+    use dnam_vm::Tier;
 
     #[test]
     fn test_slow_modulation_masking_and_duration_gating_fd_parity() {
@@ -809,27 +620,13 @@ mod tests {
                 .expect("mod+fm masked");
             assert!(bd_masked.raw.mod_am >= 0.0 && bd_masked.raw.fm_spin > 0.0);
 
-            let eps = 1.0e-6_f64;
-            let mut max_rel = 0.0_f64;
-            for &idx in &[200_usize, 3_100, 9_500] {
-                let (mut mlp, mut mlm) = (ml.clone(), ml.clone());
-                mlp[idx] += eps;
-                mlm[idx] -= eps;
-                let lp = ev_masked
-                    .eval_and_adjoint(&mlp, &mr, &w_mod_fm, None, None)
-                    .expect("p")
-                    .total;
-                let lm = ev_masked
-                    .eval_and_adjoint(&mlm, &mr, &w_mod_fm, None, None)
-                    .expect("m")
-                    .total;
-                let fd = (lp - lm) / (2.0 * eps);
-                let rel = (gl[idx] - fd).abs() / gl[idx].abs().max(fd.abs()).max(1.0e-7);
-                max_rel = max_rel.max(rel);
-            }
-            assert!(
-                max_rel < 1.0e-6,
-                "sr={sr} masked mod_am+IF_1D FD rel_err={max_rel:.3e} >= 1e-6"
+            verify_weights_fd(
+                &mut ev_masked,
+                &ml,
+                &mr,
+                &w_mod_fm,
+                &[200_usize, 3_100, 9_500],
+                &format!("sr={sr} masked mod_am+IF_1D"),
             );
 
             // Even with mask=None, 16_384 samples at 96k/192k (< 0.3413s) must disable Bispectrum in active_domain_mask.
@@ -865,5 +662,66 @@ mod tests {
                 assert!(bd_bisp_unmasked.raw.bispectrum > 0.0);
             }
         }
+    }
+
+    #[test]
+    fn test_mod_am_and_fm_spin_unit_consistency_window_invariance_and_unmasked_fd() {
+        let sr = 48_000.0_f64;
+        let cfg = UattLossConfig {
+            sample_rate_hz: sr,
+            warmup: 64,
+            is_stereo: true,
+            ..UattLossConfig::default()
+        };
+        let mut mod_ratios = [0.0_f64; 2];
+        for (idx, &n) in [16_448_usize, 32_832_usize].iter().enumerate() {
+            let (dry, mut base_l, mut base_r) = make_asym_stereo_clip(n, sr, 0.75, 0.15);
+            for i in 0..n {
+                let env = 1.0 + 0.25 * (2.0 * PI * 9.0 * (i as f64) / sr).sin();
+                base_l[i] *= env;
+                base_r[i] *= env;
+            }
+            // Realistic static clipper target vs slightly mismatched static clipper model.
+            let tl: Vec<f64> = base_l.iter().map(|&v| (4.0 * v).tanh()).collect();
+            let tr: Vec<f64> = base_r.iter().map(|&v| (4.0 * v).tanh()).collect();
+            let ml: Vec<f64> = base_l.iter().map(|&v| (3.4 * v).tanh()).collect();
+            let mr: Vec<f64> = base_r.iter().map(|&v| (3.4 * v).tanh()).collect();
+            let mut ev = UattLossEvaluator::new(&dry, &tl, &tr, cfg.clone()).expect("eval");
+            let bd = ev
+                .eval_and_adjoint(&ml, &mr, &UattLossWeights::homotopy_at(1.0), None, None)
+                .expect("bd");
+            let ratios = domain_ratios(Tier::Ultra, &bd.raw, ev.active_domain_mask());
+            let r_mod = ratios[UattDualDomain::ModAm as usize];
+            let r_fm = ratios[UattDualDomain::FmSpin as usize];
+            assert!(r_mod < 20.0, "n={n}: ModAm ratio={r_mod:.3}");
+            assert!(
+                r_fm < 20.0,
+                "n={n}: FmSpin ratio={r_fm:.3} (raw_fm={:.4}, raw_mod={:.4}, r_mod={r_mod:.3})",
+                bd.raw.fm_spin,
+                bd.raw.mod_am
+            );
+            mod_ratios[idx] = bd.raw.mod_am;
+            if idx == 0 {
+                let w_fm = UattLossWeights {
+                    w_fm_spin: 1.0,
+                    ..UattLossWeights::zero()
+                };
+                verify_weights_fd(
+                    &mut ev,
+                    &ml,
+                    &mr,
+                    &w_fm,
+                    &[120, 4_200, 9_800, 15_100],
+                    "unmasked_fm_spin",
+                );
+            }
+        }
+        let rel_diff =
+            (mod_ratios[0] - mod_ratios[1]).abs() / mod_ratios[0].max(mod_ratios[1]).max(1.0e-12);
+        assert!(
+            rel_diff < 0.35,
+            "ModAm not window-invariant: {:?}",
+            mod_ratios
+        );
     }
 }
