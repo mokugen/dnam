@@ -175,6 +175,16 @@ pub(in crate::solver::pass2_opt) fn eval_open_loop_backward_streaming(
         Vec::new()
     };
     let num_chunks = ol.boundaries.len();
+    let max_core_chunk = if ol.os2x {
+        2 * ol.chunk_frames
+    } else {
+        ol.chunk_frames
+    };
+    let mut d_hp_l = vec![0.0_f64; max_core_chunk];
+    let mut d_hp_r = vec![0.0_f64; max_core_chunk];
+    let mut g_core_ux_l = vec![0.0_f64; max_core_chunk];
+    let mut g_core_ux_r = vec![0.0_f64; max_core_chunk];
+    let mut d_feats = vec![[0.0_f32; 4]; q_count * max_core_chunk * FEATURE_VEC4_STRIDE];
     for c in (0..num_chunks).rev() {
         let s = c * ol.chunk_frames;
         let e = (s + ol.chunk_frames).min(n_eff);
@@ -218,10 +228,14 @@ pub(in crate::solver::pass2_opt) fn eval_open_loop_backward_streaming(
             )
         };
 
-        let mut d_hp_l = vec![0.0_f64; len_core];
-        let mut d_hp_r = vec![0.0_f64; len_core];
-        let mut g_core_ux_l = vec![0.0_f64; len_core];
-        let mut g_core_ux_r = vec![0.0_f64; len_core];
+        if d_hp_l.len() != len_core {
+            d_hp_l.resize(len_core, 0.0);
+            d_hp_r.resize(len_core, 0.0);
+            g_core_ux_l.resize(len_core, 0.0);
+            g_core_ux_r.resize(len_core, 0.0);
+        }
+        let d_feats_len = q_count * len_core * FEATURE_VEC4_STRIDE;
+        d_feats.resize(d_feats_len, [0.0_f32; 4]);
         for t in 0..len_core {
             let (gl_t, gr_t) = (g_core_dir_l[t], g_core_dir_r[t]);
             let (pl_t, pr_t) = (g_core_pre_l[t], g_core_pre_r[t]);
@@ -238,8 +252,6 @@ pub(in crate::solver::pass2_opt) fn eval_open_loop_backward_streaming(
             d_hp_l[t] = model.direct_s2_hp_gain[0] * gl_t + model.pre_conv_hp_gain[0] * pl_t;
             d_hp_r[t] = model.direct_s2_hp_gain[1] * gr_t + model.pre_conv_hp_gain[1] * pr_t;
         }
-
-        let mut d_feats = vec![[0.0_f32; 4]; q_count * len_core * FEATURE_VEC4_STRIDE];
         for q in 0..q_count {
             for t in 0..len_core {
                 let fbase = (q * len_core + t) * FEATURE_VEC4_STRIDE;
@@ -348,13 +360,13 @@ pub(in crate::solver::pass2_opt) fn eval_open_loop_backward_streaming(
             }
         }
 
-        let (gx_ux_l, gx_ux_r) = if ol.os2x {
-            (
-                rev_carry.os_up_halo_l.step_reverse_chunk(&g_core_ux_l),
-                rev_carry.os_up_halo_r.step_reverse_chunk(&g_core_ux_r),
-            )
+        let (gx_up_owned_l, gx_up_owned_r): (Vec<f64>, Vec<f64>);
+        let (gx_ux_l, gx_ux_r): (&[f64], &[f64]) = if ol.os2x {
+            gx_up_owned_l = rev_carry.os_up_halo_l.step_reverse_chunk(&g_core_ux_l);
+            gx_up_owned_r = rev_carry.os_up_halo_r.step_reverse_chunk(&g_core_ux_r);
+            (&gx_up_owned_l, &gx_up_owned_r)
         } else {
-            (g_core_ux_l, g_core_ux_r)
+            (&g_core_ux_l, &g_core_ux_r)
         };
 
         for lt in (0..cl).rev() {
