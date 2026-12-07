@@ -7,6 +7,8 @@
 
 mod builder;
 mod pivot;
+mod polish;
+mod preserved_hybrid;
 mod uatt_gate;
 
 #[cfg(test)]
