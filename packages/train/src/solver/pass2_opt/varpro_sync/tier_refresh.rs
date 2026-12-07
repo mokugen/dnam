@@ -6,13 +6,16 @@ use crate::gpu::abi::FEATURE_VEC4_STRIDE;
 
 use super::super::super::model::cascade::{downsample_lane_2x_f64, sanitize_unit_f64};
 use super::super::super::model::{NUM_FIR_TAPS_ULTRA, SonaModelF64};
+use super::super::adjoints::eval_kautz_bank_stereo_v4_and_adjoint;
 use super::super::causal_loop::is_op_t_crossbar_coupled;
 use super::super::eval::core_adj::active_opt_quads_for_core_quads;
-use super::super::eval::eval_model_pass2_audio_with_checkpoints;
+use super::super::eval::{
+    Pass2EvalBuffers, eval_model_pass2_audio_with_checkpoints, resolve_host_fir_kernels,
+};
 use super::super::op_t_quad::has_wet_op_t_output;
 use super::super::theta::{TIER_FIR_TAPS, TIER_KAUTZ, TIER_QUADS};
 use super::basis::apply_readout_solution;
-use super::residual::try_linear_residual_varpro_preserving_w_ro;
+use super::residual::try_linear_residual_varpro_preserving_w_ro_with_buf;
 use super::{VarProSyncCtx, solve_channel_readouts};
 
 /// Builds a tier-scoped view of `model`, capping active FIR/Kautz counts to `tier_idx`,
@@ -108,6 +111,111 @@ pub(in crate::solver::pass2_opt) fn reconstruct_pre_conv_stereo(
     }
 }
 
+/// Evaluates `(pred_l, pred_r)` for a post-core linear readout modification (`direct_s2`,
+/// `w_ro[..][6..12]`, `fir`, `kautz_c`) reusing cached core features and pre-conv traces from `buf`
+/// without re-running `run_causal_core_cascade_with_crossbar` (`op_t_wet` assumed zero).
+pub(super) fn eval_post_core_linear_pred_from_buf(
+    view: &SonaModelF64,
+    buf: &Pass2EvalBuffers,
+    pre_conv_lr: (&[f64], &[f64]),
+    q_count: usize,
+) -> (Vec<f64>, Vec<f64>) {
+    let (c_ux_l, c_ux_r): (&[f64], &[f64]) = if buf.os2x {
+        (&buf.core_ux_l, &buf.core_ux_r)
+    } else {
+        (&buf.ux_l, &buf.ux_r)
+    };
+    let n_core = c_ux_l.len();
+    let n_eff = buf.x_tank_l.len();
+    let n = buf.pred_l.len();
+    let os_lat = buf.os_lat;
+    let sr_base = if view.sample_rate_hz.is_finite() && view.sample_rate_hz > 0.0 {
+        view.sample_rate_hz
+    } else {
+        48_000.0
+    };
+    let (dir_l, dir_r) = (view.direct_s2_u_gain[0], view.direct_s2_u_gain[1]);
+    let (dir_hp_l, dir_hp_r) = (view.direct_s2_hp_gain[0], view.direct_s2_hp_gain[1]);
+    let mut core_dir_l = vec![0.0_f64; n_core];
+    let mut core_dir_r = vec![0.0_f64; n_core];
+    for t in 0..n_core {
+        let mut tank_l = dir_l * c_ux_l[t] + dir_hp_l * buf.core_ro_hp_l[t];
+        let mut tank_r = dir_r * c_ux_r[t] + dir_hp_r * buf.core_ro_hp_r[t];
+        for q in 0..q_count {
+            let fbase = (q * n_core + t) * FEATURE_VEC4_STRIDE;
+            let v_eff_l = buf.cascade.feature_outputs[fbase];
+            let v_eff_r = buf.cascade.feature_outputs[fbase + 1];
+            let odd_l = buf.cascade.feature_outputs[fbase + 2];
+            let odd_r = buf.cascade.feature_outputs[fbase + 3];
+            let even_l = buf.cascade.feature_outputs[fbase + 4];
+            let even_r = buf.cascade.feature_outputs[fbase + 5];
+            for k in 0..4 {
+                let r = &view.w_ro[q * 4 + k];
+                tank_l += r[6] * f64::from(odd_l[k])
+                    + r[8] * f64::from(even_l[k])
+                    + r[10] * f64::from(v_eff_l[k]);
+                tank_r += r[7] * f64::from(odd_r[k])
+                    + r[9] * f64::from(even_r[k])
+                    + r[11] * f64::from(v_eff_r[k]);
+            }
+        }
+        core_dir_l[t] = tank_l;
+        core_dir_r[t] = tank_r;
+    }
+
+    let (mut x_tank_l, mut x_tank_r) = if buf.os2x {
+        (
+            downsample_lane_2x_f64(&core_dir_l),
+            downsample_lane_2x_f64(&core_dir_r),
+        )
+    } else {
+        (core_dir_l, core_dir_r)
+    };
+
+    let (pre_conv_l, pre_conv_r) = pre_conv_lr;
+    let active_fir = view.active_fir_taps.min(NUM_FIR_TAPS_ULTRA);
+    let (eff_fir_l, eff_fir_r) = resolve_host_fir_kernels(view, active_fir, q_count, sr_base);
+    let eff_fir_len = eff_fir_l.len().min(eff_fir_r.len());
+    if eff_fir_len > 0 && !pre_conv_l.is_empty() {
+        for t in 0..n_eff {
+            let (mut fl, mut fr) = (0.0_f64, 0.0_f64);
+            for k in 0..eff_fir_len.min(t + 1) {
+                fl += eff_fir_l[k] * pre_conv_l[t - k];
+                fr += eff_fir_r[k] * pre_conv_r[t - k];
+            }
+            x_tank_l[t] += fl;
+            x_tank_r[t] += fr;
+        }
+    }
+
+    let active_k = view.active_kautz_pairs.min(view.kautz.len());
+    if active_k > 0 && !pre_conv_l.is_empty() {
+        let (kl, kr, _) = eval_kautz_bank_stereo_v4_and_adjoint(
+            pre_conv_l,
+            pre_conv_r,
+            &view.kautz[..active_k],
+            view.sample_rate_hz,
+            None,
+            None,
+        );
+        for t in 0..n_eff {
+            x_tank_l[t] += kl[t];
+            x_tank_r[t] += kr[t];
+        }
+    }
+
+    let dry_mix = sanitize_unit_f64(view.tank_dry_mix, -2.0, 2.0, 1.0);
+    let pred_l: Vec<f64> = x_tank_l[os_lat..os_lat + n]
+        .iter()
+        .map(|&v| dry_mix * v)
+        .collect();
+    let pred_r: Vec<f64> = x_tank_r[os_lat..os_lat + n]
+        .iter()
+        .map(|&v| dry_mix * v)
+        .collect();
+    (pred_l, pred_r)
+}
+
 /// Refreshes strictly linear-in-output readouts (`direct_s2`, `w_ro[..][6..12]`, active early
 /// `fir`, and active Kautz residues) for tier `tier_idx` using exact host `uplo='U'` Cholesky,
 /// enforcing §2.2 Op-T separability and monotone composite-loss non-regression.
@@ -165,35 +273,72 @@ pub(in crate::solver::pass2_opt) fn refresh_tier_readouts_varpro_with_options(
     let sol_r = solve_channel_readouts(ctx, &base_view, &base_buf, &pre_conv_r, true, ti)?;
 
     let mut best_loss = prev_loss;
-    let mut best_model: Option<SonaModelF64> = None;
+    let mut best_alpha: Option<f64> = None;
+    let mut sol_model = model.clone();
+    apply_readout_solution(
+        &mut sol_model,
+        &base_view,
+        ti,
+        (&sol_l, &sol_r),
+        sync_top_level,
+        1.0,
+    );
+    let sol_view = materialize_tier_view(&sol_model, ti);
+    let (sol_pred_l, sol_pred_r) = eval_post_core_linear_pred_from_buf(
+        &sol_view,
+        &base_buf,
+        (&pre_conv_l, &pre_conv_r),
+        q_count,
+    );
+    let mut interp_l = vec![0.0_f64; n];
+    let mut interp_r = vec![0.0_f64; n];
     for alpha in [1.0_f64, 0.5, 0.25, 0.125] {
-        let mut cand_model = model.clone();
-        apply_readout_solution(
-            &mut cand_model,
-            &base_view,
-            ti,
-            (&sol_l, &sol_r),
-            sync_top_level,
-            alpha,
-        );
-        let cand_view = materialize_tier_view(&cand_model, ti);
-        let cand_buf = eval_model_pass2_audio_with_checkpoints(
-            ctx.runner,
-            &cand_view,
-            &ctx.pairs.in_l[..n],
-            &ctx.pairs.in_r[..n],
-            q_count,
-            false,
-        )?;
+        let (cand_pl, cand_pr): (&[f64], &[f64]) = if alpha >= 1.0 {
+            (&sol_pred_l, &sol_pred_r)
+        } else {
+            for t in 0..n {
+                interp_l[t] = base_buf.pred_l[t] + alpha * (sol_pred_l[t] - base_buf.pred_l[t]);
+                interp_r[t] = base_buf.pred_r[t] + alpha * (sol_pred_r[t] - base_buf.pred_r[t]);
+            }
+            (&interp_l, &interp_r)
+        };
         let cand_loss = ctx
             .loss_eval
-            .eval_and_adjoint(&cand_buf.pred_l, &cand_buf.pred_r, &ctx.weights, None, None)?
+            .eval_and_adjoint(cand_pl, cand_pr, &ctx.weights, None, None)?
             .total;
         if cand_loss.is_finite() && cand_loss <= best_loss {
             best_loss = cand_loss;
-            best_model = Some(cand_model);
+            best_alpha = Some(alpha);
         }
     }
+    let mut best_model: Option<SonaModelF64> = best_alpha.map(|alpha| {
+        if alpha >= 1.0 {
+            sol_model
+        } else {
+            let mut cand_model = model.clone();
+            apply_readout_solution(
+                &mut cand_model,
+                &base_view,
+                ti,
+                (&sol_l, &sol_r),
+                sync_top_level,
+                alpha,
+            );
+            cand_model
+        }
+    });
+    let base_pre_sq: f64 = base_view.w_ro[..(q_count * 4).min(16)]
+        .iter()
+        .flat_map(|row| row[..6].iter())
+        .map(|&v| v * v)
+        .sum();
+    let base_dir_sq: f64 = base_view.w_ro[..(q_count * 4)]
+        .iter()
+        .flat_map(|row| row[6..12].iter())
+        .map(|&v| v * v)
+        .sum();
+    let pre_conv_only_core =
+        base_view.active_fir_taps > 0 && base_pre_sq > 1.0e-8 && base_dir_sq <= 1.0e-10;
     let base_w_ro_sq: f64 = base_view.w_ro[..(q_count * 4)]
         .iter()
         .flat_map(|row| row.iter())
@@ -210,10 +355,22 @@ pub(in crate::solver::pass2_opt) fn refresh_tier_readouts_varpro_with_options(
     let blowup = std_w_ro_sq > 2.0 * base_w_ro_sq + 0.05;
     if allow_residual_fir_fallback
         && base_w_ro_sq > 1.0e-8
-        && (best_model.is_none() || std_w_ro_sq < 0.70 * base_w_ro_sq || blowup)
-        && let Some((res_loss, res_model)) =
-            try_linear_residual_varpro_preserving_w_ro(ctx, model, &base_view, ti, sync_top_level)?
-        && (res_loss <= best_loss || (blowup && res_loss <= prev_loss * 1.02))
+        && (pre_conv_only_core
+            || best_model.is_none()
+            || std_w_ro_sq < 0.70 * base_w_ro_sq
+            || blowup)
+        && let Some((res_loss, res_model)) = try_linear_residual_varpro_preserving_w_ro_with_buf(
+            ctx,
+            model,
+            &base_view,
+            &base_buf,
+            (&pre_conv_l, &pre_conv_r),
+            ti,
+            sync_top_level,
+        )?
+        && (res_loss <= best_loss
+            || (blowup && res_loss <= prev_loss * 1.02)
+            || (pre_conv_only_core && res_loss <= best_loss * 1.02))
     {
         best_model = Some(*res_model);
     }

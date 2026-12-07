@@ -51,6 +51,29 @@ pub(in crate::solver::pass2_opt::varpro_sync) fn solve_channel_readouts(
     is_right: bool,
     tier_idx: usize,
 ) -> Result<ChannelReadoutSol, TrainError> {
+    solve_channel_readouts_with_zero_core_opt(
+        ctx,
+        view,
+        buf,
+        pre_conv_ch,
+        (&buf.onset_pre_l, &buf.onset_pre_r),
+        is_right,
+        tier_idx,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::solver::pass2_opt::varpro_sync) fn solve_channel_readouts_with_zero_core_opt(
+    ctx: &VarProSyncCtx<'_>,
+    view: &SonaModelF64,
+    buf: &Pass2EvalBuffers,
+    pre_conv_ch: &[f64],
+    onset_pre_lr: (&[f64], &[f64]),
+    is_right: bool,
+    tier_idx: usize,
+    zero_core_feature_cols: bool,
+) -> Result<ChannelReadoutSol, TrainError> {
     let ti = tier_idx.min(3);
     let q_count = TIER_QUADS[ti];
     let n = ctx.pairs.aligned_len();
@@ -118,18 +141,28 @@ pub(in crate::solver::pass2_opt::varpro_sync) fn solve_channel_readouts(
     push_base_col(&ux_1x, dry_mix, view.direct_s2_u_gain[ch]);
     push_base_col(&hp_1x, dry_mix, view.direct_s2_hp_gain[ch]);
 
-    let mut lane_core = vec![0.0_f64; n_core];
-    for row in 0..n_rows {
-        let q = row / 4;
-        let lane = row % 4;
-        for (slot_pair, old_col) in [(2_usize, 6_usize), (4, 8), (0, 10)] {
-            let slot = slot_pair + ch;
-            for t in 0..n_core {
-                let fbase = (q * n_core + t) * FEATURE_VEC4_STRIDE;
-                lane_core[t] = f64::from(buf.cascade.feature_outputs[fbase + slot][lane]);
+    if zero_core_feature_cols {
+        for row in 0..n_rows {
+            for &old_col in &[6_usize, 8, 10] {
+                let col_idx = base_anchors.len();
+                base_feats.resize(base_feats.len() + m, 0.0);
+                base_anchors.push((col_idx, view.w_ro[row][old_col + ch]));
             }
-            let lane_1x = to_1x(&lane_core);
-            push_base_col(&lane_1x, dry_mix, view.w_ro[row][old_col + ch]);
+        }
+    } else {
+        let mut lane_core = vec![0.0_f64; n_core];
+        for row in 0..n_rows {
+            let q = row / 4;
+            let lane = row % 4;
+            for (slot_pair, old_col) in [(2_usize, 6_usize), (4, 8), (0, 10)] {
+                let slot = slot_pair + ch;
+                for t in 0..n_core {
+                    let fbase = (q * n_core + t) * FEATURE_VEC4_STRIDE;
+                    lane_core[t] = f64::from(buf.cascade.feature_outputs[fbase + slot][lane]);
+                }
+                let lane_1x = to_1x(&lane_core);
+                push_base_col(&lane_1x, dry_mix, view.w_ro[row][old_col + ch]);
+            }
         }
     }
 
@@ -154,8 +187,8 @@ pub(in crate::solver::pass2_opt::varpro_sync) fn solve_channel_readouts(
         if !active_k_indices.is_empty() {
             let modes = extract_kautz_basis_modes(
                 view,
-                &buf.onset_pre_l[..n_eff],
-                &buf.onset_pre_r[..n_eff],
+                &onset_pre_lr.0[..n_eff],
+                &onset_pre_lr.1[..n_eff],
                 active_k_cap,
                 &active_k_indices,
                 is_right,
@@ -201,41 +234,37 @@ pub(in crate::solver::pass2_opt::varpro_sync) fn solve_channel_readouts(
     // FIR[16..] cannot absorb modal pole energy; Stage 2 solves FIR[0..active_fir] on the residual.
     let modes = extract_kautz_basis_modes(
         view,
-        &buf.onset_pre_l[..n_eff],
-        &buf.onset_pre_r[..n_eff],
+        &onset_pre_lr.0[..n_eff],
+        &onset_pre_lr.1[..n_eff],
         active_k_cap,
         &active_k_indices,
         is_right,
     );
 
-    let mut stage1_feats = base_feats.clone();
-    let mut stage1_anchors = base_anchors.clone();
+    let base_anchor_len = base_anchors.len();
+    let base_feat_len = base_feats.len();
     let s1_fir = KAUTZ_ONSET_FIR_TAPS;
     append_fir_cols(
-        &mut stage1_feats,
-        &mut stage1_anchors,
+        &mut base_feats,
+        &mut base_anchors,
         pre_conv_ch,
         existing_fir,
         s1_fir,
         (w_eff, n_eff, dry_mix),
     );
     append_kautz_cols(
-        &mut stage1_feats,
-        &mut stage1_anchors,
+        &mut base_feats,
+        &mut base_anchors,
         view,
         &modes,
         &active_k_indices,
         (w_eff, n_eff, dry_mix, is_right),
     );
     let s1_dim = base_dim + s1_fir + 2 * active_k_indices.len();
-    let sol1 = solve_ls_column_system(
-        ctx.runner,
-        &stage1_feats,
-        &tgts_f32,
-        &stage1_anchors,
-        m,
-        s1_dim,
-    )?;
+    let sol1 =
+        solve_ls_column_system(ctx.runner, &base_feats, &tgts_f32, &base_anchors, m, s1_dim)?;
+    base_feats.truncate(base_feat_len);
+    base_anchors.truncate(base_anchor_len);
     let k_off = base_dim + s1_fir;
     let mut kautz_c_re = Vec::with_capacity(active_k_indices.len());
     let mut kautz_c_im = Vec::with_capacity(active_k_indices.len());

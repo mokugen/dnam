@@ -1,11 +1,25 @@
-//! Column-normalized Levenberg-Marquardt Gram OLS and scale-aware Adam basis weight search
-//! for orthogonalized `CoreQuad[0]` nonlinear lanes.
+//! Column-normalized Levenberg-Marquardt Gram OLS (unweighted + envelope-normalized) and
+//! scale-invariant `SsBroyden` basis weight search for orthogonalized `CoreQuad[0]` nonlinear lanes.
 
 use crate::error::TrainError;
+use crate::linalg::{ParamBoundSpec, SsBroydenConfig, SsBroydenState};
 
 use super::super::super::super::super::model::SonaModelF64;
 use super::super::super::VarProSyncCtx;
 use super::OrthogonalCoreLane;
+
+const ENV_NORM_HALF_WIN: usize = 32;
+const ENV_NORM_FLOOR_SQ: f64 = 1.0e-5;
+const ENV_SILENCE_SQ: f64 = 1.0e-12;
+const OLS_MAX_ABS_BOUND: f64 = 4.0;
+const SYM_TIE_REL_MARGIN: f64 = 1.001;
+
+const _: () = assert!(
+    ENV_NORM_HALF_WIN >= 8
+        && ENV_NORM_FLOOR_SQ > ENV_SILENCE_SQ
+        && OLS_MAX_ABS_BOUND == 4.0
+        && SYM_TIE_REL_MARGIN >= 1.0
+);
 
 fn eval_basis_combo_loss(
     ctx: &VarProSyncCtx<'_>,
@@ -54,111 +68,187 @@ fn eval_basis_combo_loss(
     Ok(bd.total + l2_pen)
 }
 
-fn adam_search_orthogonal_weights(
+fn eval_basis_combo_grad(
+    ctx: &VarProSyncCtx<'_>,
+    y_lin_tgt: (&[f64], &[f64]),
+    lanes: &[OrthogonalCoreLane],
+    w_lr: (&[f64], &[f64]),
+    grad_lr: Option<(&mut [f64], &mut [f64])>,
+    bufs: (&mut Vec<f64>, &mut Vec<f64>, &mut Vec<f64>, &mut Vec<f64>),
+) -> Result<f64, TrainError> {
+    let (pred_l, pred_r, gl, gr) = bufs;
+    if let Some((out_gl, out_gr)) = grad_lr {
+        let loss = eval_basis_combo_loss(
+            ctx,
+            y_lin_tgt,
+            lanes,
+            w_lr,
+            Some((gl, gr)),
+            (pred_l, pred_r),
+        )?;
+        let (w_l, w_r) = w_lr;
+        for (k, lane) in lanes.iter().enumerate() {
+            let pen_l = 2.0e-7 * w_l[k] * lane.rms_lr[0] * lane.rms_lr[0];
+            let pen_r = 2.0e-7 * w_r[k] * lane.rms_lr[1] * lane.rms_lr[1];
+            out_gl[k] = gl.iter().zip(&lane.r_l).map(|(&g, &r)| g * r).sum::<f64>() + pen_l;
+            out_gr[k] = gr.iter().zip(&lane.r_r).map(|(&g, &r)| g * r).sum::<f64>() + pen_r;
+        }
+        Ok(loss)
+    } else {
+        eval_basis_combo_loss(ctx, y_lin_tgt, lanes, w_lr, None, (pred_l, pred_r))
+    }
+}
+
+fn ssbroyden_search_orthogonal_weights(
     ctx: &VarProSyncCtx<'_>,
     y_lin_tgt: (&[f64], &[f64]),
     lanes: &[OrthogonalCoreLane],
     init_lr: (&[f64], &[f64]),
     active_mask: &[bool],
-    steps: usize,
+    max_iters: usize,
 ) -> Result<(f64, Vec<f64>, Vec<f64>), TrainError> {
     let n = ctx.pairs.aligned_len();
     let k_len = lanes.len();
-    let w0 = ctx.warmup.min(n.saturating_sub(1));
-    let sample_count = n.saturating_sub(w0).max(1) as f64;
-    let res_rms_l = (y_lin_tgt.0[w0..n]
-        .iter()
-        .zip(&ctx.pairs.target_l[w0..n])
-        .map(|(&yl, &t)| (t - yl) * (t - yl))
-        .sum::<f64>()
-        / sample_count)
-        .sqrt()
-        .max(1.0e-4);
-    let res_rms_r = (y_lin_tgt.1[w0..n]
-        .iter()
-        .zip(&ctx.pairs.target_r[w0..n])
-        .map(|(&yr, &t)| (t - yr) * (t - yr))
-        .sum::<f64>()
-        / sample_count)
-        .sqrt()
-        .max(1.0e-4);
-
-    let mut w_l = init_lr.0.to_vec();
-    let mut w_r = init_lr.1.to_vec();
-    for k in 0..k_len {
-        if !active_mask[k] {
-            w_l[k] = 0.0;
-            w_r[k] = 0.0;
-        }
-    }
+    let active_indices: Vec<usize> = (0..k_len).filter(|&k| active_mask[k]).collect();
     let mut pred_l = vec![0.0_f64; n];
     let mut pred_r = vec![0.0_f64; n];
     let mut gl = vec![0.0_f64; n];
     let mut gr = vec![0.0_f64; n];
-    let mut m_l = vec![0.0_f64; k_len];
-    let mut v_l = vec![0.0_f64; k_len];
-    let mut m_r = vec![0.0_f64; k_len];
-    let mut v_r = vec![0.0_f64; k_len];
+    if active_indices.is_empty() {
+        let zero = vec![0.0_f64; k_len];
+        let l0 = eval_basis_combo_loss(
+            ctx,
+            y_lin_tgt,
+            lanes,
+            (&zero, &zero),
+            None,
+            (&mut pred_l, &mut pred_r),
+        )?;
+        return Ok((l0, zero.clone(), zero));
+    }
 
-    let mut best_loss = f64::INFINITY;
-    let mut best_w_l = w_l.clone();
-    let mut best_w_r = w_r.clone();
-    let (b1, b2, eps) = (0.9_f64, 0.999_f64, 1.0e-8_f64);
+    let m_act = active_indices.len();
+    let mut init_x = Vec::with_capacity(2 * m_act);
+    for &k in &active_indices {
+        init_x.push(init_lr.0[k].clamp(-OLS_MAX_ABS_BOUND, OLS_MAX_ABS_BOUND));
+    }
+    for &k in &active_indices {
+        init_x.push(init_lr.1[k].clamp(-OLS_MAX_ABS_BOUND, OLS_MAX_ABS_BOUND));
+    }
+    let bounds = vec![
+        ParamBoundSpec::Box {
+            lo: -OLS_MAX_ABS_BOUND,
+            hi: OLS_MAX_ABS_BOUND,
+        };
+        2 * m_act
+    ];
+    let cfg = SsBroydenConfig {
+        max_iters,
+        dense_dim_threshold: 32,
+        broyden_phi: 0.0,
+        max_line_search: 8,
+        rel_tol: 1.0e-8,
+        patience: 4,
+        max_step_norm: 4.0,
+        ..SsBroydenConfig::default()
+    };
 
-    for step in 0..steps {
-        let loss = eval_basis_combo_loss(
+    let mut w_l = vec![0.0_f64; k_len];
+    let mut w_r = vec![0.0_f64; k_len];
+    let mut g_l = vec![0.0_f64; k_len];
+    let mut g_r = vec![0.0_f64; k_len];
+
+    let res = SsBroydenState::minimize_scaled(&init_x, &bounds, None, &cfg, |px, gx_opt| {
+        w_l.fill(0.0);
+        w_r.fill(0.0);
+        for (pos, &k) in active_indices.iter().enumerate() {
+            w_l[k] = px[pos];
+            w_r[k] = px[m_act + pos];
+        }
+        let need_grad = gx_opt.is_some();
+        let loss = eval_basis_combo_grad(
             ctx,
             y_lin_tgt,
             lanes,
             (&w_l, &w_r),
-            Some((&mut gl, &mut gr)),
-            (&mut pred_l, &mut pred_r),
+            need_grad.then_some((&mut g_l, &mut g_r)),
+            (&mut pred_l, &mut pred_r, &mut gl, &mut gr),
         )?;
-        if loss.is_finite() && loss < best_loss {
-            best_loss = loss;
-            best_w_l.copy_from_slice(&w_l);
-            best_w_r.copy_from_slice(&w_r);
-        }
-        let cos_decay =
-            0.5 * (1.0 + (core::f64::consts::PI * (step as f64) / (steps as f64)).cos());
-        let bc1 = 1.0 - b1.powi((step + 1) as i32);
-        let bc2 = 1.0 - b2.powi((step + 1) as i32);
-        for (k, lane) in lanes.iter().enumerate() {
-            if !active_mask[k] {
-                continue;
+        if let Some(gx) = gx_opt {
+            for (pos, &k) in active_indices.iter().enumerate() {
+                gx[pos] = g_l[k];
+                gx[m_act + pos] = g_r[k];
             }
-            let pen_l = 2.0e-7 * w_l[k] * lane.rms_lr[0] * lane.rms_lr[0];
-            let pen_r = 2.0e-7 * w_r[k] * lane.rms_lr[1] * lane.rms_lr[1];
-            let grad_l: f64 = gl.iter().zip(&lane.r_l).map(|(&g, &r)| g * r).sum::<f64>() + pen_l;
-            let grad_r: f64 = gr.iter().zip(&lane.r_r).map(|(&g, &r)| g * r).sum::<f64>() + pen_r;
-            m_l[k] = b1 * m_l[k] + (1.0 - b1) * grad_l;
-            v_l[k] = b2 * v_l[k] + (1.0 - b2) * grad_l * grad_l;
-            m_r[k] = b1 * m_r[k] + (1.0 - b1) * grad_r;
-            v_r[k] = b2 * v_r[k] + (1.0 - b2) * grad_r * grad_r;
-            let lr_l =
-                0.08 * cos_decay * (res_rms_l / lane.rms_lr[0].max(1.0e-9)).clamp(1.0e-3, 1.0);
-            let lr_r =
-                0.08 * cos_decay * (res_rms_r / lane.rms_lr[1].max(1.0e-9)).clamp(1.0e-3, 1.0);
-            let step_l = lr_l * (m_l[k] / bc1) / ((v_l[k] / bc2).sqrt() + eps);
-            let step_r = lr_r * (m_r[k] / bc1) / ((v_r[k] / bc2).sqrt() + eps);
-            w_l[k] = (w_l[k] - step_l).clamp(-4.0, 4.0);
-            w_r[k] = (w_r[k] - step_r).clamp(-4.0, 4.0);
         }
+        Ok(loss)
+    })?;
+
+    w_l.fill(0.0);
+    w_r.fill(0.0);
+    for (pos, &k) in active_indices.iter().enumerate() {
+        w_l[k] = res.best_params[pos];
+        w_r[k] = res.best_params[m_act + pos];
     }
-    let fin_loss = eval_basis_combo_loss(
-        ctx,
-        y_lin_tgt,
-        lanes,
-        (&w_l, &w_r),
-        None,
-        (&mut pred_l, &mut pred_r),
-    )?;
-    if fin_loss.is_finite() && fin_loss < best_loss {
-        best_loss = fin_loss;
-        best_w_l = w_l;
-        best_w_r = w_r;
+    Ok((res.best_loss, w_l, w_r))
+}
+
+fn ssbroyden_search_symmetric_weights(
+    ctx: &VarProSyncCtx<'_>,
+    y_lin_tgt: (&[f64], &[f64]),
+    lanes: &[OrthogonalCoreLane],
+    init_sym: &[f64],
+    max_iters: usize,
+) -> Result<(f64, Vec<f64>, Vec<f64>), TrainError> {
+    let n = ctx.pairs.aligned_len();
+    let k_len = lanes.len();
+    let mut pred_l = vec![0.0_f64; n];
+    let mut pred_r = vec![0.0_f64; n];
+    let mut gl = vec![0.0_f64; n];
+    let mut gr = vec![0.0_f64; n];
+    if k_len == 0 {
+        return Ok((f64::INFINITY, Vec::new(), Vec::new()));
     }
-    Ok((best_loss, best_w_l, best_w_r))
+    let init_x: Vec<f64> = init_sym
+        .iter()
+        .map(|v| v.clamp(-OLS_MAX_ABS_BOUND, OLS_MAX_ABS_BOUND))
+        .collect();
+    let bounds = vec![
+        ParamBoundSpec::Box {
+            lo: -OLS_MAX_ABS_BOUND,
+            hi: OLS_MAX_ABS_BOUND,
+        };
+        k_len
+    ];
+    let cfg = SsBroydenConfig {
+        max_iters,
+        dense_dim_threshold: 32,
+        broyden_phi: 0.0,
+        max_line_search: 8,
+        rel_tol: 1.0e-8,
+        patience: 4,
+        max_step_norm: 4.0,
+        ..SsBroydenConfig::default()
+    };
+    let mut g_l = vec![0.0_f64; k_len];
+    let mut g_r = vec![0.0_f64; k_len];
+    let res = SsBroydenState::minimize_scaled(&init_x, &bounds, None, &cfg, |px, gx_opt| {
+        let need_grad = gx_opt.is_some();
+        let loss = eval_basis_combo_grad(
+            ctx,
+            y_lin_tgt,
+            lanes,
+            (px, px),
+            need_grad.then_some((&mut g_l, &mut g_r)),
+            (&mut pred_l, &mut pred_r, &mut gl, &mut gr),
+        )?;
+        if let Some(gx) = gx_opt {
+            for k in 0..k_len {
+                gx[k] = g_l[k] + g_r[k];
+            }
+        }
+        Ok(loss)
+    })?;
+    Ok((res.best_loss, res.best_params.clone(), res.best_params))
 }
 
 fn solve_normalized_gram(
@@ -212,12 +302,36 @@ fn solve_normalized_gram(
     Some(sol)
 }
 
-fn solve_channel_lanes_ols(
+fn compute_local_env_weights(tgt: &[f64], w0: usize, n: usize) -> Vec<f64> {
+    let mut weights = vec![0.0_f64; n];
+    if n <= w0 {
+        return weights;
+    }
+    let mut pref = vec![0.0_f64; n + 1];
+    for t in 0..n {
+        pref[t + 1] = pref[t] + tgt[t] * tgt[t];
+    }
+    for t in w0..n {
+        let lo = t.saturating_sub(ENV_NORM_HALF_WIN).max(w0);
+        let hi = (t + ENV_NORM_HALF_WIN + 1).min(n);
+        let cnt = (hi - lo).max(1) as f64;
+        let env_sq = (pref[hi] - pref[lo]) / cnt;
+        weights[t] = if env_sq > ENV_SILENCE_SQ {
+            1.0 / (env_sq + ENV_NORM_FLOOR_SQ)
+        } else {
+            0.0
+        };
+    }
+    weights
+}
+
+fn solve_channel_lanes_ols_weighted(
     lanes: &[OrthogonalCoreLane],
     lin_tgt: &[f64],
     tgt: &[f64],
     warmup: usize,
     is_right: bool,
+    sample_weights: Option<&[f64]>,
 ) -> Vec<f64> {
     let k = lanes.len();
     let n = lin_tgt.len().min(tgt.len());
@@ -235,12 +349,17 @@ fn solve_channel_lanes_ols(
     let mut g_raw = vec![vec![0.0_f64; k]; k];
     let mut b_raw = vec![0.0_f64; k];
     for t in w0..n {
+        let wt = sample_weights.map_or(1.0, |sw| sw[t]);
+        if wt <= 0.0 {
+            continue;
+        }
         let res = tgt[t] - lin_tgt[t];
         for i in 0..k {
             let ri = ch_r(i)[t];
-            b_raw[i] += ri * res;
+            let w_ri = wt * ri;
+            b_raw[i] += w_ri * res;
             for j in i..k {
-                g_raw[i][j] += ri * ch_r(j)[t];
+                g_raw[i][j] += w_ri * ch_r(j)[t];
             }
         }
     }
@@ -250,12 +369,12 @@ fn solve_channel_lanes_ols(
         }
     }
     let scale: Vec<f64> = (0..k).map(|i| g_raw[i][i].max(1.0e-18).sqrt()).collect();
-    for lambda in [1.0e-3_f64, 1.0e-2, 1.0e-1, 1.0] {
+    for lambda in [1.0e-6_f64, 1.0e-5, 1.0e-4, 1.0e-3, 1.0e-2, 1.0e-1, 1.0] {
         if let Some(mut sol) = solve_normalized_gram(&g_raw, &b_raw, &scale, lambda) {
             let max_abs = sol.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-            if max_abs <= 1.5 || lambda >= 1.0 {
+            if max_abs <= OLS_MAX_ABS_BOUND || lambda >= 1.0 {
                 for v in &mut sol {
-                    *v = v.clamp(-4.0, 4.0);
+                    *v = v.clamp(-OLS_MAX_ABS_BOUND, OLS_MAX_ABS_BOUND);
                 }
                 return sol;
             }
@@ -279,64 +398,141 @@ pub(super) fn search_orthogonal_lane_weights(
     let all_mask = vec![true; k_len];
 
     let n = ctx.pairs.aligned_len();
-    let ols_l = solve_channel_lanes_ols(
+    let w0 = ctx.warmup.min(n.saturating_sub(1));
+    let ols_l = solve_channel_lanes_ols_weighted(
         lanes,
         lin_tgt_lr.0,
         &ctx.pairs.target_l[..n],
         ctx.warmup,
         false,
+        None,
     );
-    let ols_r = solve_channel_lanes_ols(
+    let ols_r = solve_channel_lanes_ols_weighted(
         lanes,
         lin_tgt_lr.1,
         &ctx.pairs.target_r[..n],
         ctx.warmup,
         true,
+        None,
     );
 
-    let mut best =
-        adam_search_orthogonal_weights(ctx, lin_tgt_lr, lanes, (&ols_l, &ols_r), &all_mask, 12)?;
-    let from_zero =
-        adam_search_orthogonal_weights(ctx, lin_tgt_lr, lanes, (&zero_w, &zero_w), &all_mask, 16)?;
+    let env_wt_l = compute_local_env_weights(&ctx.pairs.target_l[..n], w0, n);
+    let env_wt_r = compute_local_env_weights(&ctx.pairs.target_r[..n], w0, n);
+    let env_ols_l = solve_channel_lanes_ols_weighted(
+        lanes,
+        lin_tgt_lr.0,
+        &ctx.pairs.target_l[..n],
+        ctx.warmup,
+        false,
+        Some(&env_wt_l),
+    );
+    let env_ols_r = solve_channel_lanes_ols_weighted(
+        lanes,
+        lin_tgt_lr.1,
+        &ctx.pairs.target_r[..n],
+        ctx.warmup,
+        true,
+        Some(&env_wt_r),
+    );
+
+    let mut pred_l = vec![0.0_f64; n];
+    let mut pred_r = vec![0.0_f64; n];
+    let env_loss = eval_basis_combo_loss(
+        ctx,
+        lin_tgt_lr,
+        lanes,
+        (&env_ols_l, &env_ols_r),
+        None,
+        (&mut pred_l, &mut pred_r),
+    )?;
+    let ols_loss = eval_basis_combo_loss(
+        ctx,
+        lin_tgt_lr,
+        lanes,
+        (&ols_l, &ols_r),
+        None,
+        (&mut pred_l, &mut pred_r),
+    )?;
+    let (seed_ols_l, seed_ols_r) = if env_loss <= ols_loss {
+        (&env_ols_l, &env_ols_r)
+    } else {
+        (&ols_l, &ols_r)
+    };
+
+    let mut best = ssbroyden_search_orthogonal_weights(
+        ctx,
+        lin_tgt_lr,
+        lanes,
+        (seed_ols_l, seed_ols_r),
+        &all_mask,
+        24,
+    )?;
+    let other_ols: (&[f64], &[f64]) = if env_loss <= ols_loss {
+        (&ols_l, &ols_r)
+    } else {
+        (&env_ols_l, &env_ols_r)
+    };
+    let other_cand =
+        ssbroyden_search_orthogonal_weights(ctx, lin_tgt_lr, lanes, other_ols, &all_mask, 24)?;
+    if other_cand.0 < best.0 {
+        best = other_cand;
+    }
+    let from_zero = ssbroyden_search_orthogonal_weights(
+        ctx,
+        lin_tgt_lr,
+        lanes,
+        (&zero_w, &zero_w),
+        &all_mask,
+        24,
+    )?;
     if from_zero.0 < best.0 {
         best = from_zero;
     }
     if init_w_l.iter().chain(&init_w_r).any(|&v| v.abs() > 1.0e-6) {
-        let from_init = adam_search_orthogonal_weights(
+        let from_init = ssbroyden_search_orthogonal_weights(
             ctx,
             lin_tgt_lr,
             lanes,
             (&init_w_l, &init_w_r),
             &all_mask,
-            16,
+            24,
         )?;
         if from_init.0 < best.0 {
             best = from_init;
         }
     }
+    let sym_seed: Vec<f64> = (0..k_len)
+        .map(|k| 0.5 * (seed_ols_l[k] + seed_ols_r[k]))
+        .collect();
+    let sym_cand = ssbroyden_search_symmetric_weights(ctx, lin_tgt_lr, lanes, &sym_seed, 24)?;
+    if sym_cand.0.is_finite() && sym_cand.0 <= best.0 * SYM_TIE_REL_MARGIN {
+        best = sym_cand;
+    }
     for k in 0..k_len {
         let mut mask = vec![false; k_len];
         mask[k] = true;
-        let sl = solve_channel_lanes_ols(
+        let sl = solve_channel_lanes_ols_weighted(
             &lanes[k..=k],
             lin_tgt_lr.0,
             &ctx.pairs.target_l[..n],
             ctx.warmup,
             false,
+            Some(&env_wt_l),
         );
-        let sr = solve_channel_lanes_ols(
+        let sr = solve_channel_lanes_ols_weighted(
             &lanes[k..=k],
             lin_tgt_lr.1,
             &ctx.pairs.target_r[..n],
             ctx.warmup,
             true,
+            Some(&env_wt_r),
         );
         let mut s_wl = vec![0.0; k_len];
         let mut s_wr = vec![0.0; k_len];
         s_wl[k] = sl[0];
         s_wr[k] = sr[0];
         let single =
-            adam_search_orthogonal_weights(ctx, lin_tgt_lr, lanes, (&s_wl, &s_wr), &mask, 10)?;
+            ssbroyden_search_orthogonal_weights(ctx, lin_tgt_lr, lanes, (&s_wl, &s_wr), &mask, 12)?;
         if single.0 < best.0 {
             best = single;
         }

@@ -373,13 +373,13 @@ pub(in super::super::super) fn optimize_varpro_orthogonal_core_readouts(
                     cm.w_ro[lane.row][6] = 0.0;
                     cm.w_ro[lane.row][7] = 0.0;
                 }
-                if let Some(ref mut ovr) = cm.tier_overrides[ti] {
-                    ovr.pre_conv_u_gain = cm.pre_conv_u_gain;
+                for t_ovr in cm.tier_overrides.iter_mut().take(ti + 1).flatten() {
+                    t_ovr.pre_conv_u_gain = cm.pre_conv_u_gain;
                     for lane in lanes {
-                        ovr.w_ro[lane.row][0] = cm.w_ro[lane.row][0];
-                        ovr.w_ro[lane.row][1] = cm.w_ro[lane.row][1];
-                        ovr.w_ro[lane.row][6] = 0.0;
-                        ovr.w_ro[lane.row][7] = 0.0;
+                        t_ovr.w_ro[lane.row][0] = cm.w_ro[lane.row][0];
+                        t_ovr.w_ro[lane.row][1] = cm.w_ro[lane.row][1];
+                        t_ovr.w_ro[lane.row][6] = 0.0;
+                        t_ovr.w_ro[lane.row][7] = 0.0;
                     }
                 }
             }
@@ -611,6 +611,156 @@ mod tests {
         assert!(
             active_nl > 0.1,
             "expected nonzero nonlinear CoreQuad[0] readout, got {active_nl}"
+        );
+    }
+
+    #[test]
+    fn test_orthogonal_core_multi_regime_env_ols_ssbroyden_clears_cubic_chirp_gaps() {
+        use crate::perceptual::loss::dual_weights::{
+            AdaptiveDualWeights, ULTRA_TAU_SQ, UattDualDomain, uatt_score_db,
+        };
+        use dnam_vm::Tier;
+
+        let runner = TrainRunner::cpu();
+        let n = 16_384_usize;
+        let sr = 48_000.0_f64;
+        let warmup = 64_usize;
+        let centers = canonical_ltas_33_centers_hz();
+        let make_multi_regime = |phase: f64| -> Vec<f64> {
+            (0..n)
+                .map(|t| {
+                    let sec = (t as f64) / sr;
+                    if t < 6_000 {
+                        // Regime 1: hot stationary multisine (~0.25 RMS).
+                        let tones: f64 = centers
+                            .iter()
+                            .enumerate()
+                            .step_by(2)
+                            .map(|(b, &fc)| {
+                                0.062
+                                    * (core::f64::consts::TAU * fc * sec
+                                        + phase
+                                        + 0.31 * (b as f64))
+                                        .sin()
+                            })
+                            .sum();
+                        tones
+                    } else if t < 10_000 {
+                        // Regime 2: quiet decay into silent gap.
+                        if t > 7_500 && t < 8_600 {
+                            0.0
+                        } else {
+                            0.03 * (core::f64::consts::TAU * 330.0 * sec + phase).sin()
+                        }
+                    } else {
+                        // Regime 3: monophonic broadband log chirp with dynamic envelope.
+                        let u = ((t - 10_000) as f64) / 6_384.0;
+                        let f_inst = 90.0 * (120.0_f64).powf(u);
+                        let ph = core::f64::consts::TAU
+                            * 90.0
+                            * (6_384.0 / sr)
+                            * ((120.0_f64).powf(u) - 1.0)
+                            / 120.0_f64.ln();
+                        let env = 0.35 + 0.50 * (core::f64::consts::TAU * 3.5 * sec).sin().abs();
+                        let _ = f_inst;
+                        env * (ph + phase).sin()
+                    }
+                })
+                .collect()
+        };
+        let in_l = make_multi_regime(0.0);
+        let in_r = make_multi_regime(0.35);
+        // Causal cubic nonlinear target behind a 2-sample FIR delay.
+        let delay_and_cubic = |x: &[f64]| -> Vec<f64> {
+            (0..x.len())
+                .map(|t| {
+                    let y = if t >= 2 { 0.85 * x[t - 2] } else { 0.0 }
+                        + if t >= 3 { 0.15 * x[t - 3] } else { 0.0 };
+                    let u = 0.65 * y;
+                    u - 0.04 * u * u * u
+                })
+                .collect()
+        };
+        let tgt_l = delay_and_cubic(&in_l);
+        let tgt_r = delay_and_cubic(&in_r);
+
+        let pairs = StereoTrainingPairs {
+            in_l: &in_l,
+            in_r: &in_r,
+            target_l: &tgt_l,
+            target_r: &tgt_r,
+        };
+        let loss_eval = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
+            pairs,
+            None,
+            None,
+            UattLossConfig {
+                sample_rate_hz: sr,
+                warmup,
+                is_stereo: true,
+                ..UattLossConfig::default()
+            },
+        )
+        .unwrap();
+
+        let mut model = SonaModelF64::new(sr);
+        model.pre_conv_u_gain = [1.0, 1.0];
+        model.active_fir_taps = 64;
+        model.fir_l[2] = 0.55;
+        model.fir_l[3] = 0.10;
+        model.fir_r[2] = 0.55;
+        model.fir_r[3] = 0.10;
+        model.core_quads[0].tone_dir = [1.0; 4];
+        model.core_quads[0].adaa_drive = [0.25, 0.50, 1.0, 2.0];
+        model.w_ro[0][6] = 0.15;
+        model.w_ro[0][7] = 0.15;
+
+        let active_mask = loss_eval.active_domain_mask();
+        let mut dual = AdaptiveDualWeights::new(Tier::Ultra, active_mask);
+        let init_buf =
+            eval_model_pass2_audio_with_checkpoints(&runner, &model, &in_l, &in_r, 10, false)
+                .unwrap();
+        let init_bd = loss_eval
+            .eval_and_adjoint(
+                &init_buf.pred_l,
+                &init_buf.pred_r,
+                &dual.to_uatt_weights(),
+                None,
+                None,
+            )
+            .unwrap();
+        dual.step_outer(&init_bd.raw);
+
+        let ctx = VarProSyncCtx {
+            runner: &runner,
+            pairs,
+            loss_eval: &loss_eval,
+            weights: dual.to_uatt_weights(),
+            warmup,
+        };
+        assert!(optimize_varpro_orthogonal_core_readouts(&ctx, &mut model, 3, true).unwrap());
+
+        let post_buf =
+            eval_model_pass2_audio_with_checkpoints(&runner, &model, &in_l, &in_r, 10, false)
+                .unwrap();
+        let post_bd = loss_eval
+            .eval_and_adjoint(
+                &post_buf.pred_l,
+                &post_buf.pred_r,
+                &dual.to_uatt_weights(),
+                None,
+                None,
+            )
+            .unwrap();
+        let dyn_db = post_bd.raw.dyn_env.max(0.0).sqrt();
+        let spin_db = post_bd.raw.fm_spin.max(0.0).sqrt();
+        let score_db = uatt_score_db(Tier::Ultra, &post_bd.raw, active_mask);
+        let _ = ULTRA_TAU_SQ[UattDualDomain::DynEnv as usize];
+        assert!(dyn_db <= 0.45, "expected DynEnv <= 0.45 dB, got {dyn_db}");
+        assert!(spin_db <= 0.15, "expected Spin <= 0.15 dB, got {spin_db}");
+        assert!(
+            score_db < -3.0,
+            "expected Ultra uatt_score_db < -3.0 dB, got {score_db}"
         );
     }
 }
