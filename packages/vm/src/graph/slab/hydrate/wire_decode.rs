@@ -4,29 +4,26 @@
 #![forbid(unsafe_code)]
 
 use core::f32::consts::FRAC_1_SQRT_2;
-use core::mem::{align_of, size_of};
+
+mod overrides;
+pub(super) use overrides::decode_readout_and_overrides;
 
 use dnam_kernels::{
     MAX_OUT_GAIN, MAX_PARALRU_DUHEM_GAMMA_F32, MAX_PARALRU_R_F32, MAX_SVF_K_NL,
     algebraic_unit_rotor_f32,
 };
 use zerocopy::byteorder::little_endian::{F32, U16};
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use crate::bin::{
-    CONVOLVER_KAUTZ_BLOCKS_PER_TIER, CoreQuadWire, DnamBinView, FrontSvfWire,
-    LinearReadoutFullWire, LinearReadoutLiteWire, LinearReadoutProWire, LinearReadoutUltraWire,
-    SONA_META_CONVOLVER_PREFIX_OVERRIDES, SonaCrossbarBlockWire, SonaInterBlockTilePairWire,
+    CoreQuadWire, FrontSvfWire, LinearReadoutLiteWire, SonaCrossbarBlockWire,
+    SonaInterBlockTilePairWire,
 };
-use crate::graph::GraphBackend;
-use crate::math::{
-    FP16_FINITE_MAX_F32, clamp_finite_f32, f32_to_fp16, fp16_to_f32, sanitize_finite_f32,
-};
-use crate::types::{Tier, VmError};
+use crate::math::{FP16_FINITE_MAX_F32, clamp_finite_f32, f32_to_fp16, fp16_to_f32};
+use crate::types::Tier;
 
 use super::super::layout::{
-    CoreQuadExtCold, CoreQuadHot, CoreQuadReadoutHot, FrontSvfHot, MAX_CORE_QUADS, SonaColdTail,
-    SonaHotSlab, SonaInterBlockTileHot, TierCrossbarSnapshot,
+    CoreQuadExtCold, CoreQuadHot, CoreQuadReadoutHot, FrontSvfHot, MAX_CORE_QUADS,
+    SonaInterBlockTileHot, TierCrossbarSnapshot,
 };
 
 const FP16_ABS_MAX: f32 = FP16_FINITE_MAX_F32;
@@ -49,22 +46,6 @@ const STAGE_LATENT_BLOCK_MOD_LEN: usize = 4 * 4;
 const STAGE_LATENT_OP_P_TO_CORE_OFFSET: usize =
     STAGE_LATENT_DEFAULTS_LEN + STAGE_LATENT_GLOBAL_MODS_LEN + 2 * STAGE_LATENT_BLOCK_MOD_LEN;
 
-const fn w_ro_and_mods_override_offset(tier_lanes: usize) -> usize {
-    tier_lanes * READOUT_WEIGHTS_PER_LANE + RO_GAINS_SCALAR_COUNT
-}
-
-const FULL_OVERRIDE_OFFSET: usize = w_ro_and_mods_override_offset(FULL_CORE_LANES);
-const PRO_OVERRIDE_OFFSET: usize = w_ro_and_mods_override_offset(PRO_CORE_LANES);
-const ULTRA_OVERRIDE_OFFSET: usize = w_ro_and_mods_override_offset(ULTRA_CORE_LANES);
-
-const LITE_FIR_TAPS: usize = Tier::Lite.early_fir_taps();
-const FULL_FIR_TAPS: usize = Tier::Full.early_fir_taps();
-const PRO_FIR_TAPS: usize = Tier::Pro.early_fir_taps();
-const ULTRA_FIR_TAPS: usize = Tier::Ultra.early_fir_taps();
-const FULL_DELTA_FIR_TAPS: usize = FULL_FIR_TAPS - LITE_FIR_TAPS;
-const PRO_DELTA_FIR_TAPS: usize = PRO_FIR_TAPS - FULL_FIR_TAPS;
-const ULTRA_DELTA_FIR_TAPS: usize = ULTRA_FIR_TAPS - PRO_FIR_TAPS;
-
 const _: () = assert!(LITE_CORE_QUADS == 4);
 const _: () = assert!(LITE_CORE_LANES == 16);
 const _: () = assert!(FULL_CORE_LANES == 24);
@@ -72,60 +53,7 @@ const _: () = assert!(PRO_CORE_LANES == 32);
 const _: () = assert!(ULTRA_CORE_LANES == 40);
 const _: () = assert!(LITE_W_RO_ELEMS == 192);
 const _: () = assert!(STAGE_LATENT_OP_P_TO_CORE_OFFSET == 80);
-const _: () = assert!(FULL_OVERRIDE_OFFSET == 296);
-const _: () = assert!(PRO_OVERRIDE_OFFSET == 392);
-const _: () = assert!(ULTRA_OVERRIDE_OFFSET == 488);
 const _: () = assert!(LITE_W_RO_ELEMS + LITE_CORE_QUADS * CORE_QUAD_LANES == 208);
-const _: () = assert!(LITE_FIR_TAPS == 32 && FULL_DELTA_FIR_TAPS == 16);
-const _: () = assert!(PRO_DELTA_FIR_TAPS == 48 && ULTRA_DELTA_FIR_TAPS == 32);
-
-#[repr(C)]
-#[derive(
-    Clone, Copy, Debug, PartialEq, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned,
-)]
-struct PrefixOverrideFullWire {
-    fir_l: [F32; 16],
-    fir_r: [F32; 16],
-    c_re_l: [F32; 4],
-    c_im_l: [F32; 4],
-    c_re_r: [F32; 4],
-    c_im_r: [F32; 4],
-}
-
-#[repr(C)]
-#[derive(
-    Clone, Copy, Debug, PartialEq, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned,
-)]
-struct PrefixOverrideProWire {
-    fir_l: [F32; 32],
-    fir_r: [F32; 32],
-    c_re_l: [F32; 8],
-    c_im_l: [F32; 8],
-    c_re_r: [F32; 8],
-    c_im_r: [F32; 8],
-}
-
-#[repr(C)]
-#[derive(
-    Clone, Copy, Debug, PartialEq, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned,
-)]
-struct PrefixOverrideUltraWire {
-    fir_l: [F32; 48],
-    fir_r: [F32; 48],
-    c_re_l: [F32; 12],
-    c_im_l: [F32; 12],
-    c_re_r: [F32; 12],
-    c_im_r: [F32; 12],
-}
-
-const _: () = assert!(
-    size_of::<PrefixOverrideFullWire>() == 192 && align_of::<PrefixOverrideFullWire>() == 1
-);
-const _: () =
-    assert!(size_of::<PrefixOverrideProWire>() == 384 && align_of::<PrefixOverrideProWire>() == 1);
-const _: () = assert!(
-    size_of::<PrefixOverrideUltraWire>() == 576 && align_of::<PrefixOverrideUltraWire>() == 1
-);
 
 #[inline(always)]
 pub(super) fn clamp_finite_fp16(bits: u16, lo: f32, hi: f32, fallback: f32) -> u16 {
@@ -386,219 +314,12 @@ fn decode_lite_crossbar_snapshot(
     snap
 }
 
-fn copy_base_fir_and_kautz<B: GraphBackend>(view: &DnamBinView<'_>, slab: &mut SonaHotSlab<'_, B>) {
-    let mut base_fir_l = [0.0_f32; ULTRA_FIR_TAPS];
-    let mut base_fir_r = [0.0_f32; ULTRA_FIR_TAPS];
-    let cold = slab.cold_mut();
-    for (i, tap) in view.arena0.conv_fir_lite.fir_l.iter().enumerate() {
-        base_fir_l[i] = clamp_finite_f32(tap.get(), -16.0, 16.0, 0.0);
-        base_fir_r[i] =
-            clamp_finite_f32(view.arena0.conv_fir_lite.fir_r[i].get(), -16.0, 16.0, 0.0);
-    }
-    cold.wire_kautz[0] = view.arena0.conv_kautz_lite[0];
-    cold.wire_kautz[1] = view.arena0.conv_kautz_lite[1];
-    cold.wire_er_lite = view.arena0.conv_er_lite;
-    for (i, dst) in cold.conv_fir_morph_lite_fp16.iter_mut().enumerate() {
-        *dst = clamp_finite_fp16(
-            view.arena0.conv_fir_morph_lite_fp16[i].get(),
-            -16.0,
-            16.0,
-            0.0,
-        );
-    }
-    if let Some(a1) = view.arena1 {
-        for i in 0..FULL_DELTA_FIR_TAPS {
-            base_fir_l[LITE_FIR_TAPS + i] =
-                clamp_finite_f32(a1.conv_fir_full.fir_l[i].get(), -16.0, 16.0, 0.0);
-            base_fir_r[LITE_FIR_TAPS + i] =
-                clamp_finite_f32(a1.conv_fir_full.fir_r[i].get(), -16.0, 16.0, 0.0);
-        }
-        cold.wire_kautz[2] = a1.conv_kautz_full;
-        cold.wire_er_full = a1.conv_er_full;
-        for (i, dst) in cold.conv_fir_morph_full_fp16.iter_mut().enumerate() {
-            *dst = clamp_finite_fp16(a1.conv_fir_morph_full_fp16[i].get(), -16.0, 16.0, 0.0);
-        }
-    }
-    if let Some(a2) = view.arena2 {
-        for i in 0..PRO_DELTA_FIR_TAPS {
-            base_fir_l[FULL_FIR_TAPS + i] =
-                clamp_finite_f32(a2.conv_fir_pro.fir_l[i].get(), -16.0, 16.0, 0.0);
-            base_fir_r[FULL_FIR_TAPS + i] =
-                clamp_finite_f32(a2.conv_fir_pro.fir_r[i].get(), -16.0, 16.0, 0.0);
-        }
-        for b in 0..CONVOLVER_KAUTZ_BLOCKS_PER_TIER[2] {
-            cold.wire_kautz[3 + b] = a2.conv_kautz_pro[b];
-        }
-    }
-    if let Some(a3) = view.arena3 {
-        for i in 0..ULTRA_DELTA_FIR_TAPS {
-            base_fir_l[PRO_FIR_TAPS + i] =
-                clamp_finite_f32(a3.conv_fir_ultra.fir_l[i].get(), -16.0, 16.0, 0.0);
-            base_fir_r[PRO_FIR_TAPS + i] =
-                clamp_finite_f32(a3.conv_fir_ultra.fir_r[i].get(), -16.0, 16.0, 0.0);
-        }
-        for b in 0..CONVOLVER_KAUTZ_BLOCKS_PER_TIER[3] {
-            cold.wire_kautz[6 + b] = a3.conv_kautz_ultra[b];
-        }
-    }
-    let tap_counts = [LITE_FIR_TAPS, FULL_FIR_TAPS, PRO_FIR_TAPS, ULTRA_FIR_TAPS];
-    let mut cum_banks = 0_usize;
-    for t in 0..=view.retained_tier.index() {
-        cum_banks += CONVOLVER_KAUTZ_BLOCKS_PER_TIER[t];
-        let tc = tap_counts[t];
-        cold.tier_fir_l[t][..tc].copy_from_slice(&base_fir_l[..tc]);
-        cold.tier_fir_r[t][..tc].copy_from_slice(&base_fir_r[..tc]);
-        for b in 0..cum_banks {
-            let blk = &cold.wire_kautz[b];
-            for lane in 0..4 {
-                let m = b * 4 + lane;
-                cold.tier_kautz_b_gamma[t][m] =
-                    sanitize_finite_f32(blk.b_gamma[lane].get()).max(0.0);
-                cold.tier_kautz_c_l[t][m] = (
-                    sanitize_finite_f32(blk.c_re_l[lane].get()),
-                    sanitize_finite_f32(blk.c_im_l[lane].get()),
-                );
-                cold.tier_kautz_c_r[t][m] = (
-                    sanitize_finite_f32(blk.c_re_r[lane].get()),
-                    sanitize_finite_f32(blk.c_im_r[lane].get()),
-                );
-            }
-        }
-    }
-}
-
-fn apply_override_slice<
-    const N_PRE: usize,
-    const N_EXT: usize,
-    const K_PRE: usize,
-    const K_EXT: usize,
->(
-    cold: &mut SonaColdTail<'_, impl GraphBackend>,
-    tier_idx: usize,
-    ov_fir: (&[F32], &[F32]),
-    ov_c: (&[F32], &[F32], &[F32], &[F32]),
-    extra: &[U16],
-) {
-    for i in 0..N_PRE {
-        cold.tier_fir_l[tier_idx][i] = clamp_finite_f32(ov_fir.0[i].get(), -16.0, 16.0, 0.0);
-        cold.tier_fir_r[tier_idx][i] = clamp_finite_f32(ov_fir.1[i].get(), -16.0, 16.0, 0.0);
-    }
-    for i in 0..N_EXT {
-        cold.tier_fir_l[tier_idx][N_PRE + i] =
-            clamp_finite_f32(fp16_to_f32(extra[i].get()), -16.0, 16.0, 0.0);
-        cold.tier_fir_r[tier_idx][N_PRE + i] =
-            clamp_finite_f32(fp16_to_f32(extra[N_EXT + i].get()), -16.0, 16.0, 0.0);
-    }
-    for m in 0..K_PRE {
-        cold.tier_kautz_c_l[tier_idx][m] = (
-            sanitize_finite_f32(ov_c.0[m].get()),
-            sanitize_finite_f32(ov_c.1[m].get()),
-        );
-        cold.tier_kautz_c_r[tier_idx][m] = (
-            sanitize_finite_f32(ov_c.2[m].get()),
-            sanitize_finite_f32(ov_c.3[m].get()),
-        );
-    }
-    let total_pairs = K_PRE + K_EXT;
-    let bg_base = N_EXT * 2;
-    for m in 0..total_pairs {
-        cold.tier_kautz_b_gamma[tier_idx][m] =
-            sanitize_finite_f32(fp16_to_f32(extra[bg_base + m].get())).max(0.0);
-    }
-    let c_base = bg_base + total_pairs;
-    for k in 0..K_EXT {
-        let m = K_PRE + k;
-        let off = c_base + 4 * k;
-        cold.tier_kautz_c_l[tier_idx][m] = (
-            sanitize_finite_f32(fp16_to_f32(extra[off].get())),
-            sanitize_finite_f32(fp16_to_f32(extra[off + 1].get())),
-        );
-        cold.tier_kautz_c_r[tier_idx][m] = (
-            sanitize_finite_f32(fp16_to_f32(extra[off + 2].get())),
-            sanitize_finite_f32(fp16_to_f32(extra[off + 3].get())),
-        );
-    }
-}
-
-pub(super) fn decode_readout_and_overrides<B: GraphBackend>(
-    view: &DnamBinView<'_>,
-    slab: &mut SonaHotSlab<'_, B>,
-) -> Result<(), VmError> {
-    copy_base_fir_and_kautz(view, slab);
-    let apply_ov = (slab.cold().meta_flags & SONA_META_CONVOLVER_PREFIX_OVERRIDES) != 0;
-
-    let cold = slab.cold_mut();
-    cold.tier_crossbars[0] = decode_lite_crossbar_snapshot(
-        &view.arena0.linear_readout_lite,
-        &view.arena0.control_bus_lite.rho_head_and_ctrl_tail,
-    );
-    if let Some(a1) = view.arena1 {
-        let ro: &LinearReadoutFullWire = &a1.linear_readout_full;
-        cold.tier_crossbars[1] = decode_crossbar_block_snapshot(
-            &a1.crossbar_full,
-            &ro.w_ro_and_mods_fp16,
-            FULL_CORE_LANES,
-        );
-        if apply_ov {
-            let ov = PrefixOverrideFullWire::ref_from_bytes(&ro.prefix_override)
-                .map_err(|_| VmError::InvalidArenaHeader)?;
-            apply_override_slice::<16, 16, 4, 4>(
-                cold,
-                1,
-                (&ov.fir_l, &ov.fir_r),
-                (&ov.c_re_l, &ov.c_im_l, &ov.c_re_r, &ov.c_im_r),
-                &ro.w_ro_and_mods_fp16[FULL_OVERRIDE_OFFSET..],
-            );
-        }
-    }
-    if let Some(a2) = view.arena2 {
-        let ro: &LinearReadoutProWire = &a2.linear_readout_pro;
-        cold.tier_crossbars[2] = decode_crossbar_block_snapshot(
-            &a2.crossbar_pro,
-            &ro.w_ro_and_mods_fp16,
-            PRO_CORE_LANES,
-        );
-        if apply_ov {
-            let ov = PrefixOverrideProWire::ref_from_bytes(&ro.prefix_override)
-                .map_err(|_| VmError::InvalidArenaHeader)?;
-            apply_override_slice::<32, 16, 8, 4>(
-                cold,
-                2,
-                (&ov.fir_l, &ov.fir_r),
-                (&ov.c_re_l, &ov.c_im_l, &ov.c_re_r, &ov.c_im_r),
-                &ro.w_ro_and_mods_fp16[PRO_OVERRIDE_OFFSET..],
-            );
-        }
-    }
-    if let Some(a3) = view.arena3 {
-        let ro: &LinearReadoutUltraWire = &a3.linear_readout_ultra;
-        cold.tier_crossbars[3] = decode_crossbar_block_snapshot(
-            &a3.crossbar_ultra,
-            &ro.w_ro_and_mods_fp16,
-            ULTRA_CORE_LANES,
-        );
-        if apply_ov {
-            let ov = PrefixOverrideUltraWire::ref_from_bytes(&ro.prefix_override)
-                .map_err(|_| VmError::InvalidArenaHeader)?;
-            apply_override_slice::<48, 48, 12, 12>(
-                cold,
-                3,
-                (&ov.fir_l, &ov.fir_r),
-                (&ov.c_re_l, &ov.c_im_l, &ov.c_re_r, &ov.c_im_r),
-                &ro.w_ro_and_mods_fp16[ULTRA_OVERRIDE_OFFSET..],
-            );
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_wire_decode_clamps_and_interleaved_override_residues() {
-        use crate::math::ScalarBackend;
+    fn test_wire_decode_clamps_and_tile_saturation() {
         use zerocopy::FromZeros;
 
         let mut cw = CoreQuadWire::new_zeroed();
@@ -651,33 +372,6 @@ mod tests {
         let ht = decode_tile_wire(&tw);
         assert_eq!(fp16_to_f32(ht.w_odd_4x4_fp16[0][0]), -8.0);
         assert_eq!(fp16_to_f32(ht.w_even_4x4_fp16[0][0]), 8.0);
-
-        let mut cold = SonaColdTail::<ScalarBackend>::empty();
-        let ov_l = [F32::new(24.0); 4];
-        let ov_r = [F32::new(-24.0); 4];
-        let ov_c = [F32::new(0.1); 2];
-        let mut extra = [U16::new(0); 32];
-        // N_EXT = 2 -> extra[0..4] FIR, bg_base = 4, K_PRE + K_EXT = 4 -> c_base = 8
-        extra[0] = U16::new(f32_to_fp16(20.0));
-        extra[2] = U16::new(f32_to_fp16(-20.0));
-        // Interleaved pole k = 1 at c_base + 4*1 = 12..16: [re_l, im_l, re_r, im_r]
-        extra[12] = U16::new(f32_to_fp16(1.25));
-        extra[13] = U16::new(f32_to_fp16(-2.5));
-        extra[14] = U16::new(f32_to_fp16(3.5));
-        extra[15] = U16::new(f32_to_fp16(-4.25));
-        apply_override_slice::<4, 2, 2, 2>(
-            &mut cold,
-            1,
-            (&ov_l, &ov_r),
-            (&ov_c, &ov_c, &ov_c, &ov_c),
-            &extra,
-        );
-        assert_eq!(cold.tier_fir_l[1][0], 16.0);
-        assert_eq!(cold.tier_fir_r[1][0], -16.0);
-        assert_eq!(cold.tier_fir_l[1][4], 16.0);
-        assert_eq!(cold.tier_fir_r[1][4], -16.0);
-        assert_eq!(cold.tier_kautz_c_l[1][3], (1.25, -2.5));
-        assert_eq!(cold.tier_kautz_c_r[1][3], (3.5, -4.25));
     }
 
     #[test]

@@ -2,8 +2,9 @@
 
 use crate::bin::arena_wire::{
     Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, CoreQuadWire,
-    PIPE_MAGIC_MASK, PIPE_REQUIRED_SONA_MASK, SONA_META_RESERVED_MASK, SonaCrossbarBlockWire,
-    TRANSPORT_FLAG_EXT_F32, TransportQuadWire,
+    PIPE_MAGIC_MASK, PIPE_REQUIRED_SONA_MASK, SONA_META_CONVOLVER_PREFIX_OVERRIDES,
+    SONA_META_CONVOLVER_PREFIX_SKIP_FULL, SONA_META_CONVOLVER_PREFIX_SKIP_PRO,
+    SONA_META_RESERVED_MASK, SonaCrossbarBlockWire, TRANSPORT_FLAG_EXT_F32, TransportQuadWire,
 };
 use crate::bin::header::{
     DNBN_VERSION_MAJOR, DNBN_VERSION_MINOR, DnamBinRuntimeMetaWire, SONA_CELL_MAGIC,
@@ -129,7 +130,12 @@ pub(in crate::bin::view) fn validate_arena0_and_quads(
         return Err(VmError::InvalidArenaHeader);
     }
     let meta_flags = arena0.crossbar.sona_meta_flags.get();
-    if (meta_flags & SONA_META_RESERVED_MASK) != 0 {
+    let skip_full = (meta_flags & SONA_META_CONVOLVER_PREFIX_SKIP_FULL) != 0;
+    let skip_pro = (meta_flags & SONA_META_CONVOLVER_PREFIX_SKIP_PRO) != 0;
+    if (meta_flags & SONA_META_RESERVED_MASK) != 0
+        || ((skip_full || skip_pro) && (meta_flags & SONA_META_CONVOLVER_PREFIX_OVERRIDES) == 0)
+        || (skip_pro && !skip_full)
+    {
         return Err(VmError::InvalidArenaHeader);
     }
     let cell = &arena0.crossbar.cell_desc;
@@ -595,6 +601,100 @@ mod tests {
                 meta: view.runtime_meta,
             })
             .unwrap_err(),
+            VmError::InvalidArenaHeader
+        );
+    }
+
+    #[test]
+    fn test_prefix_override_skip_bits_validation() {
+        let a0 = DnamBinBuildInput::default_arena0_lite();
+        let a1 = Arena1FullDeltaWire::new_zeroed();
+        let a2 = Arena2ProDeltaWire::new_zeroed();
+        let a3 = Arena3UltraDeltaWire::new_zeroed();
+        let mut a0_ultra = a0;
+        a0_ultra.crossbar.cell_desc.tier_flags = U16::new(0x000F);
+        let input = DnamBinBuildInput {
+            reference_sample_rate_hz: 48_000,
+            header_flags: 0,
+            ext_ring_pow2_frames: 0,
+            ext_ring_lines: 0,
+            ext_ring_format: 0,
+            declared_max_delay_48k: 4_096,
+            dc_blocker_pole_5hz: crate::math::TANK_DC_BLOCKER_48K_F32,
+            tail_time_ms: 0.0,
+            ro_pole_48k: 0.99,
+            switch_xfade_samples: 0,
+            content_hash_prefix: [0; 8],
+            controls: &[],
+            cp1_overflow: &[],
+            tsyn: &[],
+            cext: None,
+            arena0: &a0_ultra,
+            arena1: Some(&a1),
+            arena2: Some(&a2),
+            arena3: Some(&a3),
+        };
+        let mut buf = [0u8; 128 + 30_720];
+        let n = encode_dnam_bin_into(&input, &mut buf).unwrap();
+        let view = DnamBinView::parse(&buf[..n]).unwrap();
+        let base_mf = view.arena0.crossbar.sona_meta_flags.get()
+            & !(SONA_META_CONVOLVER_PREFIX_OVERRIDES
+                | SONA_META_CONVOLVER_PREFIX_SKIP_FULL
+                | SONA_META_CONVOLVER_PREFIX_SKIP_PRO);
+
+        let validate_with_flags = |mf: u32| {
+            let mut mod_a0 = *view.arena0;
+            mod_a0.crossbar.sona_meta_flags = U32::new(mf);
+            mod_a0.crossbar.cell_desc.cell_flags = U32::new(mf);
+            validate_arena0_and_quads(ArenaValidationInput {
+                arena0: &mod_a0,
+                arena1: Some(&a1),
+                arena2: Some(&a2),
+                arena3: Some(&a3),
+                cp1_overflow_empty: true,
+                num_controls: 0,
+                max_present_tier: 3,
+                retained_tier: Tier::Ultra,
+                meta: view.runtime_meta,
+            })
+        };
+
+        assert!(
+            validate_with_flags(
+                base_mf
+                    | SONA_META_CONVOLVER_PREFIX_OVERRIDES
+                    | SONA_META_CONVOLVER_PREFIX_SKIP_FULL
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_with_flags(
+                base_mf
+                    | SONA_META_CONVOLVER_PREFIX_OVERRIDES
+                    | SONA_META_CONVOLVER_PREFIX_SKIP_FULL
+                    | SONA_META_CONVOLVER_PREFIX_SKIP_PRO
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            validate_with_flags(base_mf | SONA_META_CONVOLVER_PREFIX_SKIP_FULL).unwrap_err(),
+            VmError::InvalidArenaHeader
+        );
+        assert_eq!(
+            validate_with_flags(base_mf | SONA_META_CONVOLVER_PREFIX_SKIP_PRO).unwrap_err(),
+            VmError::InvalidArenaHeader
+        );
+        assert_eq!(
+            validate_with_flags(
+                base_mf
+                    | SONA_META_CONVOLVER_PREFIX_OVERRIDES
+                    | SONA_META_CONVOLVER_PREFIX_SKIP_PRO
+            )
+            .unwrap_err(),
+            VmError::InvalidArenaHeader
+        );
+        assert_eq!(
+            validate_with_flags(base_mf | (1 << 12)).unwrap_err(),
             VmError::InvalidArenaHeader
         );
     }

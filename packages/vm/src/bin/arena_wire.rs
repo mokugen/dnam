@@ -45,6 +45,10 @@ pub const SONA_META_OS2X: u32 = 1 << 4;
 pub const SONA_META_CONVOLVER_PREFIX_OVERRIDES: u32 = 1 << 7;
 /// `sona_meta_flags` bit 8: `SensoryQuad` Log-Knee VCA + `Op-P` `T1+` + `Op-N[Pre]` ext active.
 pub const SONA_META_OS_EXT_PRESENT: u32 = 1 << 8;
+/// `sona_meta_flags` bit 10: `Full` retains `Arena 0` `f32` `ModalConvolver` prefix verbatim (`requires bit 7`).
+pub const SONA_META_CONVOLVER_PREFIX_SKIP_FULL: u32 = 1 << 10;
+/// `sona_meta_flags` bit 11: `Pro` also retains inherited `f32` `ModalConvolver` prefix verbatim (`requires bits 7 & 10`).
+pub const SONA_META_CONVOLVER_PREFIX_SKIP_PRO: u32 = 1 << 11;
 /// `sona_meta_flags` bit 16: `Op-T` v4 transport tap gains active.
 pub const SONA_META_TRANSPORT_TAP_GAINS: u32 = 1 << 16;
 /// `sona_meta_flags` bit 17: `SensoryQuad` v4 active.
@@ -53,9 +57,9 @@ pub const SONA_META_SENSORY_QUAD: u32 = 1 << 17;
 pub const SONA_META_GRA_CONTROL_BUS: u32 = 1 << 18;
 /// `sona_meta_flags` bit 20: `Op-T` LFO & modulation active.
 pub const SONA_META_TRANSPORT_LFO: u32 = 1 << 20;
-/// Reserved `sona_meta_flags` bits (includes retired bit 6 `TIER_OS_EXPLICIT` & bit 9 `CORE_MODS_PRESENT`).
+/// Reserved `sona_meta_flags` bits (includes retired bit 6 `TIER_OS_EXPLICIT`, bit 9 `CORE_MODS_PRESENT`, and bits `12..=15`).
 pub const SONA_META_RESERVED_MASK: u32 =
-    (1 << 5) | (1 << 6) | (1 << 9) | 0xFC00 | (1 << 19) | 0xFFE0_0000;
+    (1 << 5) | (1 << 6) | (1 << 9) | 0xF000 | (1 << 19) | 0xFFE0_0000;
 
 /// `TransportQuadWire::flags` bit 1: external `f32` delay lines enabled (`Pro` / `Ultra`).
 pub const TRANSPORT_FLAG_EXT_F32: u8 = 1 << 1;
@@ -64,6 +68,11 @@ const _: () = assert!(PIPE_CANONICAL_V4_SONA == 0x444E_00F8);
 const _: () = assert!((SONA_META_RESERVED_MASK & SONA_META_GRA_CONTROL_BUS) == 0);
 const _: () = assert!((SONA_META_RESERVED_MASK & (1 << 6)) != 0);
 const _: () = assert!((SONA_META_RESERVED_MASK & (1 << 9)) != 0);
+const _: () = assert!(SONA_META_CONVOLVER_PREFIX_SKIP_FULL == 0x0400);
+const _: () = assert!(SONA_META_CONVOLVER_PREFIX_SKIP_PRO == 0x0800);
+const _: () = assert!((SONA_META_RESERVED_MASK & SONA_META_CONVOLVER_PREFIX_SKIP_FULL) == 0);
+const _: () = assert!((SONA_META_RESERVED_MASK & SONA_META_CONVOLVER_PREFIX_SKIP_PRO) == 0);
+const _: () = assert!((SONA_META_RESERVED_MASK & (1 << 12)) != 0);
 
 #[cfg(test)]
 mod tests {
