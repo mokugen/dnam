@@ -62,8 +62,8 @@ use crate::perceptual::loss::UattLossWeights;
 use crate::perceptual::{UattCertTargetCache, project_36erb_to_dnpr_q20_i8};
 use crate::runner::TrainRunner;
 use pass3_varpro::cond_metric::{
-    NestedUattEvalConfig, compute_model_stat_digest, eval_nested_uatt_accept_obj_db,
-    macro_capsule_len, max_tier_for_quads, should_commit_pass3_warm_start, ultra_weights_changed,
+    NestedUattEvalConfig, compute_model_stat_digest, eval_nested_uatt_scores_db, macro_capsule_len,
+    max_tier_for_quads, should_commit_pass3_warm_start_per_tier, ultra_weights_changed,
 };
 
 /// Raw stereo audio capture at one physical control operating point used for Pass-4 Wiener
@@ -254,20 +254,23 @@ pub fn solve_sona_model_with_pass1(
             target_l: &pairs.target_l[..n_macro],
             target_r: &pairs.target_r[..n_macro],
         };
+        let max_ti = max_tier_for_quads(pass2_cfg.active_quads.clamp(1, 10));
         let eval_cfg = NestedUattEvalConfig {
             warmup,
             repeatability: None,
             single_input: pass2_cfg.single_input,
             is_stereo: pass2_cfg.is_stereo,
-            max_tier: max_tier_for_quads(pass2_cfg.active_quads.clamp(1, 10)),
+            max_tier: max_ti,
         };
-        let pre_obj =
-            eval_nested_uatt_accept_obj_db(runner, &pre_pass3_model, &macro_pairs, eval_cfg);
-        let cand_obj = eval_nested_uatt_accept_obj_db(runner, &model, &macro_pairs, eval_cfg);
-        if let (Ok(pre_u), Ok(cand_u)) = (pre_obj, cand_obj)
-            && !should_commit_pass3_warm_start(
+        let pre_eval = eval_nested_uatt_scores_db(runner, &pre_pass3_model, &macro_pairs, eval_cfg);
+        let cand_eval = eval_nested_uatt_scores_db(runner, &model, &macro_pairs, eval_cfg);
+        if let (Ok((pre_u, pre_tiers)), Ok((cand_u, cand_tiers))) = (pre_eval, cand_eval)
+            && !should_commit_pass3_warm_start_per_tier(
                 pre_u,
                 cand_u,
+                &pre_tiers,
+                &cand_tiers,
+                max_ti,
                 pass3.pre_readout_cond_number,
                 pass3.post_readout_cond_number,
             )

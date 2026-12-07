@@ -189,35 +189,32 @@ pub(super) fn sweep_ro_pole_48k_joint_stereo(inputs: &RoSweepInputs<'_>) -> Swee
         ) else {
             continue;
         };
-        if ro > 0.0 {
-            let mags_l =
-                evaluate_readout_spectral_magnitudes(&[wl[0], wl[1]], ro, model.sample_rate_hz, 16);
-            let mags_r =
-                evaluate_readout_spectral_magnitudes(&[wr[0], wr[1]], ro, model.sample_rate_hz, 16);
-            let fir_ok_l = fir_nyquist_band_within_6db(
-                &wl,
-                ro,
-                model.sample_rate_hz,
-                LinearFirCheck {
-                    tier_idx: 3,
-                    active_fir_taps: fset.active_fir_taps,
-                    pre_conv_u_gain: fset.pc_gain[0],
-                },
-            );
-            let fir_ok_r = fir_nyquist_band_within_6db(
-                &wr,
-                ro,
-                model.sample_rate_hz,
-                LinearFirCheck {
-                    tier_idx: 3,
-                    active_fir_taps: fset.active_fir_taps,
-                    pre_conv_u_gain: fset.pc_gain[1],
-                },
-            );
-            if mags_l.iter().chain(&mags_r).any(|&v| v > MAX_GAIN_6DB_LIN) || !fir_ok_l || !fir_ok_r
-            {
-                continue;
-            }
+        let mags_l =
+            evaluate_readout_spectral_magnitudes(&[wl[0], wl[1]], ro, model.sample_rate_hz, 16);
+        let mags_r =
+            evaluate_readout_spectral_magnitudes(&[wr[0], wr[1]], ro, model.sample_rate_hz, 16);
+        let fir_ok_l = fir_nyquist_band_within_6db(
+            &wl,
+            ro,
+            model.sample_rate_hz,
+            LinearFirCheck {
+                tier_idx: 3,
+                active_fir_taps: fset.active_fir_taps,
+                pre_conv_u_gain: fset.pc_gain[0],
+            },
+        );
+        let fir_ok_r = fir_nyquist_band_within_6db(
+            &wr,
+            ro,
+            model.sample_rate_hz,
+            LinearFirCheck {
+                tier_idx: 3,
+                active_fir_taps: fset.active_fir_taps,
+                pre_conv_u_gain: fset.pc_gain[1],
+            },
+        );
+        if mags_l.iter().chain(&mags_r).any(|&v| v > MAX_GAIN_6DB_LIN) || !fir_ok_l || !fir_ok_r {
+            continue;
         }
         let err = eval_whitened_residual_sq(&wl, inputs.feats_w_l, &hp_w_l, inputs.tgts_w_l, dim)
             + eval_whitened_residual_sq(&wr, inputs.feats_w_r, &hp_w_r, inputs.tgts_w_r, dim);
@@ -366,5 +363,35 @@ mod tests {
         let rhs_all = build_per_tier_rhs(&model, &feats_l, &fset, &tl_refs, &rl0, 40);
         assert_eq!(rhs_all[0].len(), 38);
         assert_eq!(rhs_all[3].len(), dim);
+
+        // Even at ro == 0.0, a candidate exceeding MAX_GAIN_6DB_LIN (gain = 2.5) must be rejected
+        // by the +6 dB guard rather than winning as err_zero.
+        let hot_tgts_l: Vec<f32> = fset.feats_l_post[0..m].iter().map(|&v| 2.5 * v).collect();
+        let hot_tgts_r: Vec<f32> = fset.feats_r_post[0..m].iter().map(|&v| 2.5 * v).collect();
+        let mut hot_gl0 = gl0.clone();
+        hot_gl0[uplo_u_index(1, 1)] = 123.0;
+        let mut hot_rl0 = vec![0.0_f64; dim];
+        hot_rl0[0] = 2.5 * rl0[0] / 0.5;
+        hot_rl0[1] = 456.0;
+        let mut hot_rr0 = vec![0.0_f64; dim];
+        hot_rr0[0] = 2.5 * rr0[0] / 0.5;
+        let res_hot = sweep_ro_pole_48k_joint_stereo(&RoSweepInputs {
+            model: &model,
+            fset: &fset,
+            feats_w_l: &fset.feats_l_post,
+            feats_w_r: &fset.feats_r_post,
+            tgts_w_l: &hot_tgts_l,
+            tgts_w_r: &hot_tgts_r,
+            w_l: None,
+            w_r: None,
+            base_gram_l: &hot_gl0,
+            base_rhs_l: &hot_rl0,
+            base_gram_r: &gr0,
+            base_rhs_r: &hot_rr0,
+            warmup: w,
+        });
+        assert_eq!(res_hot.best_ro, 0.0);
+        assert_eq!(res_hot.best_gram_l[uplo_u_index(1, 1)], 123.0);
+        assert_eq!(res_hot.best_rhs_l[1], 456.0);
     }
 }

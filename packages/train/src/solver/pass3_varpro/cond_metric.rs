@@ -4,7 +4,7 @@
 use crate::error::TrainError;
 use crate::linalg::checked_uplo_u_packed_len;
 use crate::linalg::cholesky::factorize_uplo_u_cholesky;
-use crate::perceptual::loss::dual_weights::uatt_score_db;
+use crate::perceptual::loss::dual_weights::{MAX_ULTRA_UATT_SCORE_REGRESSION_DB, uatt_score_db};
 use crate::perceptual::loss::{SharedUattLossEvaluator, UattLossConfig};
 use crate::perceptual::uatt::RepeatabilityBaseline;
 use crate::runner::TrainRunner;
@@ -20,12 +20,15 @@ use dnam_vm::Tier;
 /// Maximum allowable composite `UattScore` regression (in dB) when `Pass 3` strictly improves
 /// the Ultra readout Gram condition number (`+0.10 dB`).
 pub const PASS3_WARM_START_SLACK_DB: f64 = 0.10;
+/// Maximum allowable per-tier `UattScore` regression (in dB) across `Pass 3` warm-starts (`0.25 dB`).
+pub const PASS3_MAX_TIER_REGRESS_DB: f64 = MAX_ULTRA_UATT_SCORE_REGRESSION_DB;
 const COND_MIN_PIVOT_EPS: f64 = 1.0e-15;
 const MACRO_DURATION_SEC: f64 = 2.0;
 const MACRO_FAST_THRESHOLD_CAP_FRAMES: usize = 24_000;
 const MATRYOSHKA_TIER_WEIGHTS: [f64; 4] = [0.15, 0.20, 0.25, 0.40];
 
 const _: () = assert!(PASS3_WARM_START_SLACK_DB > 0.0 && PASS3_WARM_START_SLACK_DB <= 0.25);
+const _: () = assert!(PASS3_MAX_TIER_REGRESS_DB == 0.25);
 const _: () = assert!(COND_MIN_PIVOT_EPS > 0.0 && COND_MIN_PIVOT_EPS < 1.0e-12);
 const _: () = assert!(MACRO_DURATION_SEC > 0.0 && MACRO_FAST_THRESHOLD_CAP_FRAMES == 24_000);
 
@@ -143,6 +146,34 @@ pub fn should_commit_pass3_warm_start(
         && post_cond < pre_cond
 }
 
+/// Returns `true` iff [`should_commit_pass3_warm_start`] passes AND every tier `0..=max_tier.min(3)`
+/// stays finite and regresses by at most [`PASS3_MAX_TIER_REGRESS_DB`] (`0.25 dB`).
+#[inline]
+#[must_use]
+pub fn should_commit_pass3_warm_start_per_tier(
+    pre_accept_obj: f64,
+    cand_accept_obj: f64,
+    pre_tiers: &[f64; 4],
+    cand_tiers: &[f64; 4],
+    max_tier: usize,
+    pre_cond: f64,
+    post_cond: f64,
+) -> bool {
+    if !should_commit_pass3_warm_start(pre_accept_obj, cand_accept_obj, pre_cond, post_cond) {
+        return false;
+    }
+    let mt = max_tier.min(3);
+    for t in 0..=mt {
+        let cand_t = cand_tiers[t];
+        let pre_t = pre_tiers[t];
+        if !cand_t.is_finite() || (pre_t.is_finite() && cand_t > pre_t + PASS3_MAX_TIER_REGRESS_DB)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Returns the canonical macro-capsule sample count `N_macro` for `Pass 3` warm-start gating
 /// (`min(n_active, 24_000)` in fast threshold-stop mode, else `min(n_active, round(2.0 * fs))`).
 #[inline]
@@ -247,15 +278,15 @@ pub struct NestedUattEvalConfig<'a> {
     pub max_tier: usize,
 }
 
-/// Evaluates the unweighted repeatability-normalized nested `UattScore` composite objective
-/// `sum_{t=0..=mt} w_t * UattScore_t` over `pairs` (`0..=max_tier.min(3)`), matching
-/// `UattCapsuleMetrics.accept_obj` (`SPEC.md` §3.3.1).
-pub fn eval_nested_uatt_accept_obj_db(
+/// Evaluates both the unweighted repeatability-normalized nested `UattScore` composite objective
+/// `sum_{t=0..=mt} w_t * UattScore_t` and per-tier `[Lite, Full, Pro, Ultra]` scores over `pairs`
+/// (`0..=max_tier.min(3)`), matching `UattCapsuleMetrics.accept_obj` (`SPEC.md` §3.3.1).
+pub fn eval_nested_uatt_scores_db(
     runner: &TrainRunner,
     model: &SonaModelF64,
     pairs: &StereoTrainingPairs<'_>,
     cfg: NestedUattEvalConfig<'_>,
-) -> Result<f64, TrainError> {
+) -> Result<(f64, [f64; 4]), TrainError> {
     let NestedUattEvalConfig {
         warmup,
         repeatability,
@@ -267,7 +298,7 @@ pub fn eval_nested_uatt_accept_obj_db(
     let w = warmup.min(n / 4);
     if n <= w + 16 {
         return Err(TrainError::InvalidDimensions {
-            context: "eval_nested_uatt_accept_obj_db",
+            context: "eval_nested_uatt_scores_db",
             expected: w + 17,
             actual: n,
         });
@@ -301,6 +332,7 @@ pub fn eval_nested_uatt_accept_obj_db(
     let need_bands = active_mask[1..].iter().any(|&a| a);
 
     let mut accept_obj = 0.0_f64;
+    let mut tier_scores = [0.0_f64; 4];
     for (ti, &wt) in nwt.iter().enumerate().take(mt + 1) {
         if wt <= 0.0 {
             continue;
@@ -311,12 +343,25 @@ pub fn eval_nested_uatt_accept_obj_db(
             eval_model_pass2_audio_pred_only(runner, &view, clipped.in_l, clipped.in_r, q_t)?;
         let snap = loss_eval.eval_forward_snapshot(&pred_l, &pred_r, need_bands)?;
         let sc = uatt_score_db(tier_for_index(ti), &snap.raw, active_mask);
+        tier_scores[ti] = sc;
         if !sc.is_finite() {
-            return Ok(f64::INFINITY);
+            return Ok((f64::INFINITY, tier_scores));
         }
         accept_obj += wt * sc;
     }
-    Ok(accept_obj)
+    Ok((accept_obj, tier_scores))
+}
+
+/// Evaluates the unweighted repeatability-normalized nested `UattScore` composite objective
+/// `sum_{t=0..=mt} w_t * UattScore_t` over `pairs` (`0..=max_tier.min(3)`), matching
+/// `UattCapsuleMetrics.accept_obj` (`SPEC.md` §3.3.1).
+pub fn eval_nested_uatt_accept_obj_db(
+    runner: &TrainRunner,
+    model: &SonaModelF64,
+    pairs: &StereoTrainingPairs<'_>,
+    cfg: NestedUattEvalConfig<'_>,
+) -> Result<f64, TrainError> {
+    eval_nested_uatt_scores_db(runner, model, pairs, cfg).map(|(obj, _)| obj)
 }
 
 #[cfg(test)]
@@ -354,6 +399,43 @@ mod tests {
         assert!(should_commit_pass3_warm_start(-5.0, -4.91, 1.0e4, 5.0e3));
         assert!(!should_commit_pass3_warm_start(-5.0, -4.91, 1.0e4, 1.0e4));
         assert!(!should_commit_pass3_warm_start(-5.0, -4.89, 1.0e4, 10.0));
+
+        // Per-tier guard rejects Lite/Full/Pro regression > +0.25 dB even when composite and Ultra improve.
+        let pre_tiers = [-10.0, -12.0, -15.0, -16.0];
+        let mut lite_regress = [-9.70, -12.2, -15.5, -18.0];
+        assert!(!should_commit_pass3_warm_start_per_tier(
+            -14.0,
+            -14.8,
+            &pre_tiers,
+            &lite_regress,
+            3,
+            10.0,
+            10.0,
+        ));
+        lite_regress[0] = -9.76;
+        assert!(should_commit_pass3_warm_start_per_tier(
+            -14.0,
+            -14.8,
+            &pre_tiers,
+            &lite_regress,
+            3,
+            10.0,
+            10.0,
+        ));
+        let pro_regress = [-10.5, -12.5, -14.70, -19.0];
+        assert!(!should_commit_pass3_warm_start_per_tier(
+            -14.0,
+            -15.2,
+            &pre_tiers,
+            &pro_regress,
+            3,
+            10.0,
+            10.0,
+        ));
+        let nan_full = [-10.5, f64::NAN, -15.5, -19.0];
+        assert!(!should_commit_pass3_warm_start_per_tier(
+            -14.0, -15.2, &pre_tiers, &nan_full, 3, 10.0, 10.0,
+        ));
     }
 
     #[test]
@@ -395,8 +477,12 @@ mod tests {
             is_stereo: true,
             max_tier: 3,
         };
-        let good_obj = eval_nested_uatt_accept_obj_db(&runner, &good, &pairs, eval_cfg).unwrap();
-        let poor_obj = eval_nested_uatt_accept_obj_db(&runner, &poor, &pairs, eval_cfg).unwrap();
+        let (good_obj, good_tiers) =
+            eval_nested_uatt_scores_db(&runner, &good, &pairs, eval_cfg).unwrap();
+        let (poor_obj, poor_tiers) =
+            eval_nested_uatt_scores_db(&runner, &poor, &pairs, eval_cfg).unwrap();
+        assert!(good_tiers.iter().all(|v| v.is_finite()));
+        assert!(poor_tiers.iter().all(|v| v.is_finite()));
         assert!(
             good_obj < poor_obj - 3.0,
             "good={good_obj:.3} poor={poor_obj:.3}"

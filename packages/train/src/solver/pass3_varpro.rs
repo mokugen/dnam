@@ -18,7 +18,9 @@ mod tier_gate;
 mod tier_opt_sol;
 
 pub use cond_metric::{
-    PASS3_WARM_START_SLACK_DB, gram_cholesky_cond_est_uplo_u, should_commit_pass3_warm_start,
+    PASS3_MAX_TIER_REGRESS_DB, PASS3_WARM_START_SLACK_DB, eval_nested_uatt_scores_db,
+    gram_cholesky_cond_est_uplo_u, should_commit_pass3_warm_start,
+    should_commit_pass3_warm_start_per_tier,
 };
 pub use features::fir_basis::HostFirLinearBasis;
 pub use stat_and_patch::{
