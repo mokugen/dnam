@@ -274,6 +274,7 @@ fn refresh_tier_range_varpro(
             warmup,
         };
         let sync_top = sync_max_tier && ti == ctx.max_tier;
+        super::super::varpro_sync::basis::project_model_direct_s2_within_6db(model, Some(ti));
         let _ = refresh_tier_readouts_varpro_with_options(
             &vctx,
             model,
@@ -281,7 +282,9 @@ fn refresh_tier_range_varpro(
             sync_top,
             allow_residual_fir,
         )?;
+        super::super::varpro_sync::basis::project_model_direct_s2_within_6db(model, Some(ti));
     }
+    super::super::varpro_sync::basis::project_model_direct_s2_within_6db(model, None);
     Ok(())
 }
 
@@ -339,9 +342,12 @@ pub(super) fn sync_top_level_from_tier_override(model: &mut SonaModelF64, tier_i
         return;
     };
     let n_rows = TIER_QUADS[ti] * 4;
+    model.pre_conv_u_gain = ovr.pre_conv_u_gain;
+    model.pre_conv_hp_gain = ovr.pre_conv_hp_gain;
     model.direct_s2_u_gain = ovr.direct_s2_u_gain;
     model.direct_s2_hp_gain = ovr.direct_s2_hp_gain;
     for row in 0..n_rows {
+        model.w_ro[row][0..6].copy_from_slice(&ovr.w_ro[row][0..6]);
         model.w_ro[row][6..12].copy_from_slice(&ovr.w_ro[row][6..12]);
     }
     let f_cap = model
@@ -356,6 +362,7 @@ pub(super) fn sync_top_level_from_tier_override(model: &mut SonaModelF64, tier_i
         .min(model.kautz.len());
     for k in 0..k_cap {
         if model.kautz[k].r_low > 0.0 && model.kautz[k].b_gamma > 0.0 {
+            model.kautz[k].b_gamma = ovr.kautz_b_gamma[k];
             model.kautz[k].c_re_l = ovr.kautz_c_re_l[k];
             model.kautz[k].c_im_l = ovr.kautz_c_im_l[k];
             model.kautz[k].c_re_r = ovr.kautz_c_re_r[k];
@@ -622,6 +629,30 @@ mod tests {
         let pm = eval_tier_prefix_metrics(&ctx, &model, 0, true, [w1; 4]).unwrap();
         assert!(pm.accept_obj.is_finite() && pm.top_tier_loss.is_finite());
         sync_tier_override_from_top_level(&mut model, 0);
+        let mut sync_src = SonaModelF64::new(48_000.0);
+        sync_src.active_fir_taps = 4;
+        sync_src.active_kautz_pairs = 1;
+        sync_src.kautz[0].r_low = 0.85;
+        sync_src.kautz[0].b_gamma = 0.25;
+        let mut ovr = crate::solver::model::TierReadoutPrefixF64 {
+            pre_conv_u_gain: [0.42, -0.31],
+            pre_conv_hp_gain: [0.18, -0.09],
+            direct_s2_u_gain: [0.75, 0.65],
+            ..Default::default()
+        };
+        ovr.w_ro[0][0..6].copy_from_slice(&[0.11, -0.22, 0.33, -0.44, 0.55, -0.66]);
+        ovr.w_ro[0][6..12].copy_from_slice(&[0.12, -0.13, 0.14, -0.15, 0.16, -0.17]);
+        ovr.fir_l[..4].copy_from_slice(&[0.5, -0.25, 0.125, -0.0625]);
+        ovr.kautz_b_gamma[0] = 1.45;
+        ovr.kautz_c_re_l[0] = 0.35;
+        sync_src.tier_overrides[1] = Some(Box::new(ovr.clone()));
+        sync_top_level_from_tier_override(&mut sync_src, 1);
+        assert_eq!(sync_src.pre_conv_u_gain, ovr.pre_conv_u_gain);
+        assert_eq!(sync_src.pre_conv_hp_gain, ovr.pre_conv_hp_gain);
+        assert_eq!(sync_src.direct_s2_u_gain, ovr.direct_s2_u_gain);
+        assert_eq!(sync_src.w_ro[0], ovr.w_ro[0]);
+        assert_eq!(sync_src.kautz[0].b_gamma, 1.45);
+        assert_eq!(sync_src.kautz[0].c_re_l, 0.35);
         let exp_l = explore_candidate_short(&ctx, &mut model, &sub_w[..1], 0, 2).unwrap();
         assert!(exp_l.is_finite());
     }

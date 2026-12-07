@@ -12,6 +12,7 @@ pub(super) use linear_subspace::append_linear_modal_transport_entries;
 pub(super) use nonlinear::{NonlinearSubspaceSpec, append_nonlinear_entries};
 pub(super) use opt_subspace::active_opt_quad_spec;
 
+use crate::control::clamp::MAX_GAIN_IDEMPOTENT;
 use crate::linalg::lbfgs::ParamBoundSpec;
 
 /// Scalar parameter identifier indexing `SonaModelF64` and `Pass2ParamGrads` slots.
@@ -256,9 +257,17 @@ pub(super) fn append_direct_readout_entries(
             entries.push(ThetaEntry::fp16(ParamKind::WReadout(row, col), ro_box));
         }
     }
+    let dir_u_box = ParamBoundSpec::Box {
+        lo: -MAX_GAIN_IDEMPOTENT,
+        hi: MAX_GAIN_IDEMPOTENT,
+    };
+    let dir_hp_box = ParamBoundSpec::Box {
+        lo: -2.0 * MAX_GAIN_IDEMPOTENT,
+        hi: 2.0 * MAX_GAIN_IDEMPOTENT,
+    };
     for c in 0..2 {
-        entries.push(ThetaEntry::fp16(ParamKind::DirectS2U(c), ro_box));
-        entries.push(ThetaEntry::fp16(ParamKind::DirectS2Hp(c), ro_box));
+        entries.push(ThetaEntry::fp16(ParamKind::DirectS2U(c), dir_u_box));
+        entries.push(ThetaEntry::fp16(ParamKind::DirectS2Hp(c), dir_hp_box));
     }
     for k in 0..k_count {
         entries.push(ThetaEntry::f32(ParamKind::KautzCReL(k), ro_box));

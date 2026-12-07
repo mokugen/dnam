@@ -265,12 +265,15 @@ fn should_revert_outer_qat_guard(
             && post.top_tier_uatt_score_db
                 <= pre.top_tier_uatt_score_db + MAX_ULTRA_UATT_SCORE_REGRESSION_DB);
     if use_joint && !linear_only {
-        if !within_cap || post_viol > pre_viol {
+        if !within_cap
+            || post_viol > pre_viol
+            || !is_pass2_metrics_acceptable(pre, post, true, false)
+        {
             true
         } else if post_viol < pre_viol {
             false
         } else {
-            top_tier_worse || !is_pass2_metrics_acceptable(pre, post, true, false)
+            top_tier_worse
         }
     } else {
         top_tier_worse || !is_pass2_metrics_acceptable(pre, post, use_joint, false)
@@ -401,31 +404,13 @@ pub(in crate::solver::pass2_opt::hybrid) fn run_phase2d_guarded_qat(
     let sched =
         compute_two_scale_schedule(ctx.config.sample_rate_hz, n, ctx.config.fast_threshold_stop);
     let qat_win = build_representative_window(ctx, sched.n_macro.max(64.min(n)))?;
-    let need_outer_guard = !(qat_win.len() == n && (!use_joint || !linear_only));
-    let (pre_qat_full, pre_viol) = if need_outer_guard {
-        eval_full_capsule_qat_metrics_and_viol(
-            ctx,
-            &pre_qat_snapped,
-            use_joint,
-            linear_only,
-            [weights_final; 4],
-        )?
-    } else {
-        (
-            UattCapsuleMetrics {
-                accept_obj: pre_qat_loss,
-                top_tier_loss: pre_qat_loss,
-                top_tier_phase_lock_db: pre_qat_phase_lock_db,
-                top_tier_uatt_score_db: 0.0,
-                top_tier_max_ratio: 0.0,
-                top_tier_raw: Default::default(),
-                all_tier_raws: Default::default(),
-                active_mask: [false; 12],
-                top_tier: tier_for_index(max_tier),
-            },
-            0,
-        )
-    };
+    let (pre_qat_full, pre_viol) = eval_full_capsule_qat_metrics_and_viol(
+        ctx,
+        &pre_qat_snapped,
+        use_joint,
+        linear_only,
+        [weights_final; 4],
+    )?;
 
     let qat = if linear_only {
         let out = run_pass2_ste_qat_polish(
@@ -454,13 +439,16 @@ pub(in crate::solver::pass2_opt::hybrid) fn run_phase2d_guarded_qat(
             max_tier,
         )?
     };
-
-    if !need_outer_guard {
+    if !qat.baseline_loss.is_finite()
+        || !qat.best_loss.is_finite()
+        || !qat.best_phase_lock_db.is_finite()
+    {
+        *work_model = pre_qat_snapped;
         return Ok((
             qat.steps_run,
-            qat.baseline_loss,
-            qat.best_loss,
-            qat.best_phase_lock_db,
+            pre_qat_full.top_tier_loss,
+            pre_qat_full.top_tier_loss,
+            pre_qat_full.top_tier_phase_lock_db,
         ));
     }
 
@@ -673,6 +661,22 @@ mod tests {
         blown.accept_obj += 1.0;
         assert!(should_revert_outer_qat_guard(
             m_wire, blown, 2, 1, true, false, true
+        ));
+        // Even if violation count decreases (`2 -> 1`), a lower-tier UattScore collapse (> +0.25 dB)
+        // must revert under the joint outer QAT guard.
+        let mut lite_collapse = m_wire;
+        let lite_vars =
+            crate::perceptual::loss::dual_weights::tier_budget_variances(dnam_vm::Tier::Lite);
+        lite_collapse.all_tier_raws[0].phase_lock =
+            (m_wire.all_tier_raws[0].phase_lock * 100.0).max(100.0 * lite_vars[0]);
+        assert!(should_revert_outer_qat_guard(
+            m_wire,
+            lite_collapse,
+            2,
+            1,
+            true,
+            false,
+            true
         ));
     }
 

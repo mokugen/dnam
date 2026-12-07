@@ -4,6 +4,7 @@
 
 use core::f64::consts::PI;
 
+use crate::control::clamp::MAX_GAIN_IDEMPOTENT;
 use crate::control::stability::{MAX_RO_POLE_48K_F64, MIN_DELAY_CROSSBAR_SAMP};
 use crate::linalg::lbfgs::ParamBoundSpec;
 
@@ -193,10 +194,18 @@ pub(in super::super) fn append_linear_modal_transport_entries(
     if include_direct_readouts {
         let pre_box = ParamBoundSpec::Box { lo: -4.0, hi: 4.0 };
         let ro_box = ParamBoundSpec::Box { lo: -8.0, hi: 8.0 };
+        let dir_u_box = ParamBoundSpec::Box {
+            lo: -MAX_GAIN_IDEMPOTENT,
+            hi: MAX_GAIN_IDEMPOTENT,
+        };
+        let dir_hp_box = ParamBoundSpec::Box {
+            lo: -2.0 * MAX_GAIN_IDEMPOTENT,
+            hi: 2.0 * MAX_GAIN_IDEMPOTENT,
+        };
         for c in 0..2 {
             entries.push(ThetaEntry::fp16(ParamKind::PreConvU(c), pre_box));
-            entries.push(ThetaEntry::fp16(ParamKind::DirectS2U(c), ro_box));
-            entries.push(ThetaEntry::fp16(ParamKind::DirectS2Hp(c), ro_box));
+            entries.push(ThetaEntry::fp16(ParamKind::DirectS2U(c), dir_u_box));
+            entries.push(ThetaEntry::fp16(ParamKind::DirectS2Hp(c), dir_hp_box));
         }
         for k in 0..k_count {
             entries.push(ThetaEntry::f32(ParamKind::KautzCReL(k), ro_box));

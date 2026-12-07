@@ -25,9 +25,9 @@ use super::eval::Pass2EvalBuffers;
 use super::eval::{eval_model_pass2_audio, eval_model_pass2_audio_with_checkpoints};
 use super::theta::{TIER_FIR_TAPS, TIER_KAUTZ, TIER_QUADS};
 use basis::{
-    ChannelReadoutSol, append_fir_cols, append_kautz_cols, compute_inverse_rms_sample_weights_f32,
-    extract_kautz_basis_modes, scale_cols_in_place, solve_ls_column_system,
-    unpack_core_and_fir_sol,
+    ChannelReadoutSol, append_fir_cols, append_kautz_cols, clamp_direct_s2_and_resolve_tail,
+    compute_inverse_rms_sample_weights_f32, extract_kautz_basis_modes, scale_cols_in_place,
+    solve_ls_column_system, unpack_core_and_fir_sol,
 };
 
 /// Shared immutable context for periodic Pass-2 VarPro readout refreshes.
@@ -223,6 +223,15 @@ pub(in crate::solver::pass2_opt::varpro_sync) fn solve_channel_readouts_with_zer
             m,
             feat_dim,
         )?;
+        let sol = clamp_direct_s2_and_resolve_tail(
+            ctx.runner,
+            view,
+            &base_feats,
+            &tgts_f32,
+            &base_anchors,
+            (m, feat_dim),
+            sol,
+        )?;
         let (direct_s2_u, direct_s2_hp, w_ro_6_to_11, fir) =
             unpack_core_and_fir_sol(&sol, n_rows, active_fir);
         let k_off = base_dim + active_fir;
@@ -316,6 +325,15 @@ pub(in crate::solver::pass2_opt::varpro_sync) fn solve_channel_readouts_with_zer
         &base_anchors,
         m,
         s2_dim,
+    )?;
+    let sol2 = clamp_direct_s2_and_resolve_tail(
+        ctx.runner,
+        view,
+        &base_feats,
+        &res_tgts_f32,
+        &base_anchors,
+        (m, s2_dim),
+        sol2,
     )?;
     let (direct_s2_u, direct_s2_hp, w_ro_6_to_11, fir) =
         unpack_core_and_fir_sol(&sol2, n_rows, active_fir);

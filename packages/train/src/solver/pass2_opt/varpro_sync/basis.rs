@@ -1,6 +1,7 @@
 //! Linear basis column builders and `uplo='U'` Ozaki-Cholesky solve helpers for
 //! [`super::varpro_sync`].
 
+use crate::control::clamp::{MAX_GAIN_IDEMPOTENT, evaluate_readout_spectral_magnitudes};
 use crate::error::TrainError;
 use crate::linalg::cholesky::solve_uplo_adaptive_ridge;
 use crate::linalg::varpro::assemble_ozaki_normal_equations;
@@ -61,6 +62,138 @@ fn blend_readout(old: f64, new: f64, alpha: f64) -> f64 {
     }
 }
 
+#[inline]
+pub(in crate::solver::pass2_opt) fn project_direct_s2_within_6db(
+    direct_u: &mut f64,
+    direct_hp: &mut f64,
+    ro_pole_48k: f64,
+    sample_rate_hz: f64,
+) -> bool {
+    if !direct_u.is_finite() || !direct_hp.is_finite() {
+        *direct_u = 0.0;
+        *direct_hp = 0.0;
+        return true;
+    }
+    let mags = evaluate_readout_spectral_magnitudes(
+        &[*direct_u, *direct_hp],
+        ro_pole_48k,
+        sample_rate_hz,
+        32,
+    );
+    if mags.iter().any(|m| !m.is_finite()) {
+        *direct_u = 0.0;
+        *direct_hp = 0.0;
+        return true;
+    }
+    let peak = mags.iter().copied().fold(0.0_f64, f64::max);
+    if peak <= MAX_GAIN_IDEMPOTENT {
+        return false;
+    }
+    if peak <= 0.0 {
+        *direct_u = 0.0;
+        *direct_hp = 0.0;
+    } else {
+        let s = MAX_GAIN_IDEMPOTENT / peak;
+        *direct_u *= s;
+        *direct_hp *= s;
+    }
+    true
+}
+
+pub(in crate::solver::pass2_opt) fn project_model_direct_s2_within_6db(
+    model: &mut SonaModelF64,
+    tier_idx: Option<usize>,
+) {
+    let ro = model.ro_pole_48k;
+    let sr = model.sample_rate_hz;
+    if let Some(ti) = tier_idx {
+        if let Some(ovr) = model.tier_overrides[ti.min(3)].as_deref_mut() {
+            for c in 0..2 {
+                project_direct_s2_within_6db(
+                    &mut ovr.direct_s2_u_gain[c],
+                    &mut ovr.direct_s2_hp_gain[c],
+                    ro,
+                    sr,
+                );
+            }
+        }
+        return;
+    }
+    for c in 0..2 {
+        project_direct_s2_within_6db(
+            &mut model.direct_s2_u_gain[c],
+            &mut model.direct_s2_hp_gain[c],
+            ro,
+            sr,
+        );
+    }
+    for ovr in model.tier_overrides.iter_mut().flatten() {
+        for c in 0..2 {
+            project_direct_s2_within_6db(
+                &mut ovr.direct_s2_u_gain[c],
+                &mut ovr.direct_s2_hp_gain[c],
+                ro,
+                sr,
+            );
+        }
+    }
+}
+
+pub(super) fn clamp_direct_s2_and_resolve_tail(
+    runner: &TrainRunner,
+    view: &SonaModelF64,
+    feats: &[f32],
+    tgts_f32: &[f32],
+    anchors: &[(usize, f64)],
+    dims: (usize, usize),
+    mut sol: Vec<f64>,
+) -> Result<Vec<f64>, TrainError> {
+    let (m, feat_dim) = dims;
+    if sol.len() < 2 {
+        return Ok(sol);
+    }
+    let mut dir_u = sanitize_unit_f64(sol[0], -8.0, 8.0, 0.0);
+    let mut dir_hp = sanitize_unit_f64(sol[1], -8.0, 8.0, 0.0);
+    if !project_direct_s2_within_6db(
+        &mut dir_u,
+        &mut dir_hp,
+        view.ro_pole_48k,
+        view.sample_rate_hz,
+    ) {
+        sol[0] = dir_u;
+        sol[1] = dir_hp;
+        return Ok(sol);
+    }
+    if m == 0 || feat_dim <= 2 || feats.len() < 2 * m || tgts_f32.len() < m {
+        sol[0] = dir_u;
+        sol[1] = dir_hp;
+        return Ok(sol);
+    }
+    let u32_g = dir_u as f32;
+    let hp32_g = dir_hp as f32;
+    let adj_tgts: Vec<f32> = (0..m)
+        .map(|i| tgts_f32[i] - u32_g * feats[i] - hp32_g * feats[m + i])
+        .collect();
+    let tail_anchors: Vec<(usize, f64)> = anchors
+        .iter()
+        .filter(|&&(idx, _)| idx >= 2)
+        .map(|&(idx, val)| (idx - 2, val))
+        .collect();
+    let tail_sol = solve_ls_column_system(
+        runner,
+        &feats[2 * m..],
+        &adj_tgts,
+        &tail_anchors,
+        m,
+        feat_dim - 2,
+    )?;
+    let mut out = Vec::with_capacity(feat_dim);
+    out.push(dir_u);
+    out.push(dir_hp);
+    out.extend_from_slice(&tail_sol);
+    Ok(out)
+}
+
 pub(super) fn apply_readout_solution(
     model: &mut SonaModelF64,
     base_view: &SonaModelF64,
@@ -100,6 +233,14 @@ pub(super) fn apply_readout_solution(
             blend_alpha,
         ),
     ];
+    for c in 0..2 {
+        project_direct_s2_within_6db(
+            &mut ovr.direct_s2_u_gain[c],
+            &mut ovr.direct_s2_hp_gain[c],
+            model.ro_pole_48k,
+            model.sample_rate_hz,
+        );
+    }
 
     let n_rows = sol_l.w_ro_6_to_11.len().min(sol_r.w_ro_6_to_11.len());
     for row in 0..n_rows {
@@ -463,5 +604,75 @@ pub(super) fn scale_cols_in_place(buf: &mut [f32], start: usize, sw_f32: &[f32])
         for (dst, &w_i) in col_chunk.iter_mut().zip(sw_f32.iter()) {
             *dst *= w_i;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_clamp_direct_s2_and_resolve_tail_enforces_6db_and_fir_absorbs_residual() {
+        let runner = TrainRunner::cpu();
+        let m = 256_usize;
+        let view = SonaModelF64::new(48_000.0);
+        // Col 0 = u[t], Col 1 = 0, Col 2 = u[t] (FIR[0] when pre_conv_u = 1.0).
+        // Unconstrained solution with tiny ridge puts huge opposite weights on direct_s2_u and fir[0]
+        // or direct_s2_u = 3.0 when anchored/collinear; test explicit direct clamp + FIR compensation.
+        let mut feats = Vec::with_capacity(3 * m);
+        let u_sig: Vec<f32> = (0..m).map(|t| ((t as f32) * 0.13).sin()).collect();
+        feats.extend_from_slice(&u_sig);
+        feats.extend(core::iter::repeat_n(0.0_f32, m));
+        feats.extend_from_slice(&u_sig);
+        // Target = 2.6 * u[t], so unconstrained direct_s2_u (when anchored near 3.0) exceeds +6 dB,
+        // or direct clamp forces fir[0] to absorb 2.6 - direct_s2_u_clamped.
+        let tgts: Vec<f32> = u_sig.iter().map(|&v| 2.6 * v).collect();
+        let anchors = vec![(0, 3.0), (1, 0.0), (2, 0.0)];
+        let sol = vec![2.6_f64, 0.0, 0.0];
+        let clamped =
+            clamp_direct_s2_and_resolve_tail(&runner, &view, &feats, &tgts, &anchors, (m, 3), sol)
+                .unwrap();
+        let mags = evaluate_readout_spectral_magnitudes(
+            &[clamped[0], clamped[1]],
+            view.ro_pole_48k,
+            view.sample_rate_hz,
+            32,
+        );
+        let peak = mags.iter().copied().fold(0.0_f64, f64::max);
+        assert!(peak <= MAX_GAIN_IDEMPOTENT + 1.0e-12);
+        assert!((clamped[0] + clamped[2] - 2.6).abs() < 1.0e-3);
+
+        // Non-finite inputs must project cleanly to 0.0 (never skipped by f64::max folding NaN)
+        // and m == 0 must return safely with finite clamped sol[0..2].
+        let (mut nan_u, mut inf_hp) = (f64::NAN, f64::INFINITY);
+        assert!(project_direct_s2_within_6db(
+            &mut nan_u,
+            &mut inf_hp,
+            0.5,
+            48_000.0
+        ));
+        assert_eq!((nan_u, inf_hp), (0.0, 0.0));
+        let nan_sol = clamp_direct_s2_and_resolve_tail(
+            &runner,
+            &view,
+            &feats,
+            &tgts,
+            &anchors,
+            (m, 3),
+            vec![f64::NAN, 0.5, 0.0],
+        )
+        .unwrap();
+        assert_eq!((nan_sol[0], nan_sol[1]), (0.0, 0.5));
+        let empty_m = clamp_direct_s2_and_resolve_tail(
+            &runner,
+            &view,
+            &[],
+            &[],
+            &[],
+            (0, 3),
+            vec![3.0, 0.0, 0.0],
+        )
+        .unwrap();
+        assert!((empty_m[0] - MAX_GAIN_IDEMPOTENT).abs() < 1.0e-12 && empty_m[1] == 0.0);
     }
 }

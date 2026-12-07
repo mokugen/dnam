@@ -46,15 +46,16 @@ pub(in crate::solver::pass2_opt) const fn tier_for_index(ti: usize) -> Tier {
 
 /// Returns `true` when candidate [`UattCapsuleMetrics`] satisfy:
 /// 1. Composite unweighted nested Matryoshka `UattScore` improvement (or non-regression),
-/// 2. Top-tier `UattScore` regression bounded by [`MAX_ULTRA_UATT_SCORE_REGRESSION_DB`] (`0.25 dB`), and
-/// 3. Single-domain non-regression guard: no previously passing (`ratio <= 1.0`) domain blows
-///    out past [`ULTRA_DOMAIN_NON_REGRESSION_RATIO_CAP`] (`1.25`).
+/// 2. Top-tier (and, when `use_joint` is active, every lower tier `0..top_tier`) `UattScore`
+///    regression bounded by [`MAX_ULTRA_UATT_SCORE_REGRESSION_DB`] (`0.25 dB`), and
+/// 3. Single-domain non-regression guard across evaluated tiers: no previously passing
+///    (`ratio <= 1.0`) domain blows out past [`ULTRA_DOMAIN_NON_REGRESSION_RATIO_CAP`] (`1.25`).
 #[inline]
 #[must_use]
 pub(in crate::solver::pass2_opt) fn is_pass2_metrics_acceptable(
     baseline: UattCapsuleMetrics,
     cand: UattCapsuleMetrics,
-    _use_joint: bool,
+    use_joint: bool,
     strict_obj: bool,
 ) -> bool {
     if !cand.accept_obj.is_finite()
@@ -74,29 +75,52 @@ pub(in crate::solver::pass2_opt) fn is_pass2_metrics_acceptable(
         || cand.top_tier_uatt_score_db
             <= baseline.top_tier_uatt_score_db + MAX_ULTRA_UATT_SCORE_REGRESSION_DB;
 
-    let base_ratios = domain_ratios(
-        baseline.top_tier,
-        &baseline.top_tier_raw,
-        baseline.active_mask,
-    );
-    let cand_ratios = domain_ratios(cand.top_tier, &cand.top_tier_raw, cand.active_mask);
-    let mut domain_guard_ok = true;
-    for d in 0..N_DUAL_DOMAINS {
-        if cand.active_mask[d] && !cand_ratios[d].is_finite() {
-            return false;
-        }
-        if baseline.active_mask[d]
-            && cand.active_mask[d]
-            && base_ratios[d].is_finite()
-            && base_ratios[d] <= 1.0
-            && cand_ratios[d] > ULTRA_DOMAIN_NON_REGRESSION_RATIO_CAP
-        {
-            domain_guard_ok = false;
-            break;
+    let domain_non_regression_ok =
+        |tier: Tier, base_raw: &UattDomainRawLoss, cand_raw: &UattDomainRawLoss| -> bool {
+            let base_ratios = domain_ratios(tier, base_raw, baseline.active_mask);
+            let cand_ratios = domain_ratios(tier, cand_raw, cand.active_mask);
+            for d in 0..N_DUAL_DOMAINS {
+                if cand.active_mask[d] && !cand_ratios[d].is_finite() {
+                    return false;
+                }
+                if baseline.active_mask[d]
+                    && cand.active_mask[d]
+                    && base_ratios[d].is_finite()
+                    && base_ratios[d] <= 1.0
+                    && cand_ratios[d] > ULTRA_DOMAIN_NON_REGRESSION_RATIO_CAP
+                {
+                    return false;
+                }
+            }
+            true
+        };
+
+    if !obj_ok
+        || !top_uatt_ok
+        || !domain_non_regression_ok(cand.top_tier, &baseline.top_tier_raw, &cand.top_tier_raw)
+    {
+        return false;
+    }
+
+    if use_joint {
+        let top_idx = cand.top_tier.index().min(baseline.top_tier.index());
+        for t in 0..top_idx {
+            let tier_t = tier_for_index(t);
+            let base_t = uatt_score_db(tier_t, &baseline.all_tier_raws[t], baseline.active_mask);
+            let cand_t = uatt_score_db(tier_t, &cand.all_tier_raws[t], cand.active_mask);
+            if !cand_t.is_finite()
+                || (base_t.is_finite() && cand_t > base_t + MAX_ULTRA_UATT_SCORE_REGRESSION_DB)
+            {
+                return false;
+            }
+            if !domain_non_regression_ok(tier_t, &baseline.all_tier_raws[t], &cand.all_tier_raws[t])
+            {
+                return false;
+            }
         }
     }
 
-    obj_ok && top_uatt_ok && domain_guard_ok
+    true
 }
 
 /// Evaluates unweighted multi-domain metrics across tier prefix `0..=eval_ti`.
@@ -285,5 +309,44 @@ mod tests {
         assert!(!is_pass2_metrics_acceptable(base, nan_cand, true, false));
         assert!(is_pass2_metrics_acceptable(base, base, false, false));
         assert!(!is_pass2_metrics_acceptable(base, base, false, true));
+
+        // Lower-tier (Lite/Full) UattScore collapse (> +0.25 dB) or single-domain blowup (> 1.25)
+        // rejects joint acceptance even when Ultra and composite accept_obj improve.
+        let mut lower_score_collapse = pareto_ok;
+        let lite_vars = tier_budget_variances(Tier::Lite);
+        let mut lite_bad = [0.1_f64; N_DUAL_DOMAINS];
+        for (d, v) in lite_bad.iter_mut().enumerate() {
+            *v *= lite_vars[d];
+        }
+        lite_bad[4] = 3.0 * lite_vars[4];
+        lite_bad[5] = 2.0 * lite_vars[5];
+        lower_score_collapse.all_tier_raws[0] = UattDomainRawLoss::from_dual_array(&lite_bad);
+        assert!(!is_pass2_metrics_acceptable(
+            base,
+            lower_score_collapse,
+            true,
+            true
+        ));
+        assert!(is_pass2_metrics_acceptable(
+            base,
+            lower_score_collapse,
+            false,
+            true
+        ));
+
+        let mut lower_domain_collapse = pareto_ok;
+        let full_vars = tier_budget_variances(Tier::Full);
+        let mut full_bad = [0.05_f64; N_DUAL_DOMAINS];
+        for (d, v) in full_bad.iter_mut().enumerate() {
+            *v *= full_vars[d];
+        }
+        full_bad[0] = 1.40 * full_vars[0];
+        lower_domain_collapse.all_tier_raws[1] = UattDomainRawLoss::from_dual_array(&full_bad);
+        assert!(!is_pass2_metrics_acceptable(
+            base,
+            lower_domain_collapse,
+            true,
+            true
+        ));
     }
 }
