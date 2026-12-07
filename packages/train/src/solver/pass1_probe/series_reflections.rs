@@ -424,7 +424,7 @@ pub(super) fn fit_kautz_and_fir_on_targets(
         cfg.sample_rate_hz,
     );
     let res_only_e = eval_pair_energy(&res_only_l, &res_only_r, cfg.start, n);
-    if cfg.k_cap == 0 || (cfg.fir_n > 16 && res_only_e <= 1.0e-5 * cfg.tgt_tot_e) {
+    if cfg.k_cap == 0 {
         return KautzFirFitResult {
             kautz: Vec::new(),
             fir_l: fir_only_l,
@@ -665,7 +665,12 @@ mod tests {
                 use_varpro: true,
             },
         );
-        assert!(fit_lin.kautz.is_empty());
+        assert!(
+            fit_lin.res_tot_e <= 1.0e-5 * tgt_lin_e,
+            "short-IR linear target must stay <= 1e-5 * tgt_lin_e ({}), got {}",
+            tgt_lin_e,
+            fit_lin.res_tot_e
+        );
     }
 
     #[test]
