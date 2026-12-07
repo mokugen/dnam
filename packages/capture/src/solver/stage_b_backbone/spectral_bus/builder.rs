@@ -127,6 +127,78 @@ fn select_quietest_lane_in_quad(
     best_unmasked_l.unwrap_or(best_any_l)
 }
 
+#[inline]
+pub(super) fn compute_bus_svf_g(sample_rate_hz: f64, pivot_hz: f64) -> f64 {
+    let core_sr_hz = if sample_rate_hz <= 192_000.0 {
+        2.0 * sample_rate_hz.max(8_000.0)
+    } else {
+        sample_rate_hz
+    };
+    (core::f64::consts::PI * pivot_hz.clamp(MIN_PIVOT_HZ, MAX_PIVOT_HZ) / core_sr_hz)
+        .tan()
+        .clamp(1.0e-4, 4.0)
+}
+
+pub(super) fn clear_lane_interblock_and_mod_links(cand: &mut SonaModelF64, q: usize, l_q: usize) {
+    for (tile_idx, &(src_q, dst_q)) in SONA_INTERBLOCK_TILES.iter().enumerate() {
+        if tile_idx >= cand.tiles.len() {
+            break;
+        }
+        if src_q == q {
+            cand.tiles[tile_idx].w_odd_4x4[l_q].fill(0.0);
+            cand.tiles[tile_idx].w_even_4x4[l_q].fill(0.0);
+            cand.tiles[tile_idx].w_lru_4x4[l_q].fill(0.0);
+        }
+        if dst_q == q {
+            for row in 0..4 {
+                cand.tiles[tile_idx].w_odd_4x4[row][l_q] = 0.0;
+                cand.tiles[tile_idx].w_even_4x4[row][l_q] = 0.0;
+                cand.tiles[tile_idx].w_lru_4x4[row][l_q] = 0.0;
+            }
+        }
+    }
+    cand.op_p_to_core[q][l_q] = 0.0;
+    cand.phasor_to_core[q][l_q] = 0.0;
+}
+
+pub(super) fn configure_single_bus_lane(cq: &mut CoreQuadF64, q: usize, l_q: usize, svf_g: f64) {
+    cq.svf_g[l_q] = svf_g;
+    cq.svf_k[l_q] = core::f64::consts::SQRT_2;
+    cq.svf_k_nl[l_q] = 0.0;
+    cq.sag_depth[l_q] = 0.0;
+    // Keep ParaLRU strictly zero (`v_eff == +0.0`) on dedicated linear EQ bus lanes so
+    // additive `stage_targets[6..=9]` bias never amplifies envelope DC through `w_ro = ±48`.
+    cq.lru_alpha_rel[l_q] = 0.0;
+    cq.lru_alpha_atk[l_q] = 1.0;
+    cq.lru_kappa[l_q] = 0.0;
+    cq.lru_bias_drive[l_q] = 0.0;
+    cq.wavefolder_mix[l_q] = 0.0;
+    cq.glu_mix[l_q] = 0.0;
+    cq.lru_duhem_gamma[l_q] = 0.0;
+    cq.lru_signed_mix[l_q] = 0.0;
+    cq.lru_stereo_link[l_q] = 0.0;
+    cq.rect_sign[l_q] = 1.0;
+    cq.in_mid_weight[l_q] = 1.0;
+    cq.in_side_weight[l_q] = 1.0;
+    cq.g0[l_q] = 1.0;
+    cq.g_inf[l_q] = 1.0;
+    cq.d_pre[l_q] = 0.0;
+    cq.se_w_sq[l_q] = 0.0;
+    cq.se_d_bus[l_q] = 0.0;
+    cq.lin_mix[l_q] = 0.0;
+    cq.out_gain[l_q] = 1.0;
+    cq.adaa_drive[l_q] = DEDICATED_ADAA_DRIVE;
+    cq.tone_lp[l_q] = if q == 1 { 1.0 } else { 0.0 };
+    cq.tone_bp[l_q] = if q == 2 {
+        core::f64::consts::SQRT_2
+    } else {
+        0.0
+    };
+    cq.tone_hp[l_q] = if q == 0 { 1.0 } else { 0.0 };
+    cq.tone_ap[l_q] = 0.0;
+    cq.tone_dir[l_q] = if q == 3 { 1.0 } else { 0.0 };
+}
+
 pub(super) fn configure_spectral_bus_lanes(
     cand: &mut SonaModelF64,
     pivot_hz: f64,
@@ -145,21 +217,10 @@ pub(super) fn configure_spectral_bus_lanes(
         cand.op_p_to_core = [[0.0; 4]; NUM_CORE_QUADS_ULTRA];
         cand.phasor_to_core = [[0.0; 4]; NUM_CORE_QUADS_ULTRA];
         cand.w_ro = [[0.0; 12]; 40];
-    } else {
-        for row in &mut cand.w_ro {
-            row[0..6].fill(0.0);
-        }
     }
 
     let mut lane_mask = if clear_non_bus_core { u64::MAX } else { 0_u64 };
-    let core_sr_hz = if cand.sample_rate_hz <= 192_000.0 {
-        2.0 * cand.sample_rate_hz.max(8_000.0)
-    } else {
-        cand.sample_rate_hz
-    };
-    let svf_g = (core::f64::consts::PI * pivot_hz.clamp(MIN_PIVOT_HZ, MAX_PIVOT_HZ) / core_sr_hz)
-        .tan()
-        .clamp(1.0e-4, 4.0);
+    let svf_g = compute_bus_svf_g(cand.sample_rate_hz, pivot_hz);
 
     for q in 0..4 {
         let l_q = if clear_non_bus_core {
@@ -170,63 +231,10 @@ pub(super) fn configure_spectral_bus_lanes(
         lane_mask |= 1_u64 << (q * 4 + l_q);
 
         if !clear_non_bus_core {
-            for (tile_idx, &(src_q, dst_q)) in SONA_INTERBLOCK_TILES.iter().enumerate() {
-                if tile_idx >= cand.tiles.len() {
-                    break;
-                }
-                if src_q == q {
-                    cand.tiles[tile_idx].w_odd_4x4[l_q].fill(0.0);
-                    cand.tiles[tile_idx].w_even_4x4[l_q].fill(0.0);
-                    cand.tiles[tile_idx].w_lru_4x4[l_q].fill(0.0);
-                }
-                if dst_q == q {
-                    for row in 0..4 {
-                        cand.tiles[tile_idx].w_odd_4x4[row][l_q] = 0.0;
-                        cand.tiles[tile_idx].w_even_4x4[row][l_q] = 0.0;
-                        cand.tiles[tile_idx].w_lru_4x4[row][l_q] = 0.0;
-                    }
-                }
-            }
-            cand.op_p_to_core[q][l_q] = 0.0;
-            cand.phasor_to_core[q][l_q] = 0.0;
+            clear_lane_interblock_and_mod_links(cand, q, l_q);
         }
 
-        let cq = &mut cand.core_quads[q];
-        cq.svf_g[l_q] = svf_g;
-        cq.svf_k[l_q] = core::f64::consts::SQRT_2;
-        cq.svf_k_nl[l_q] = 0.0;
-        cq.sag_depth[l_q] = 0.0;
-        // Keep ParaLRU strictly zero (`v_eff == +0.0`) on dedicated linear EQ bus lanes so
-        // additive `stage_targets[6..=9]` bias never amplifies envelope DC through `w_ro = ±48`.
-        cq.lru_alpha_rel[l_q] = 0.0;
-        cq.lru_alpha_atk[l_q] = 1.0;
-        cq.lru_kappa[l_q] = 0.0;
-        cq.lru_bias_drive[l_q] = 0.0;
-        cq.wavefolder_mix[l_q] = 0.0;
-        cq.glu_mix[l_q] = 0.0;
-        cq.lru_duhem_gamma[l_q] = 0.0;
-        cq.lru_signed_mix[l_q] = 0.0;
-        cq.lru_stereo_link[l_q] = 0.0;
-        cq.rect_sign[l_q] = 1.0;
-        cq.in_mid_weight[l_q] = 1.0;
-        cq.in_side_weight[l_q] = 1.0;
-        cq.g0[l_q] = 1.0;
-        cq.g_inf[l_q] = 1.0;
-        cq.d_pre[l_q] = 0.0;
-        cq.se_w_sq[l_q] = 0.0;
-        cq.se_d_bus[l_q] = 0.0;
-        cq.lin_mix[l_q] = 0.0;
-        cq.out_gain[l_q] = 1.0;
-        cq.adaa_drive[l_q] = DEDICATED_ADAA_DRIVE;
-        cq.tone_lp[l_q] = if q == 1 { 1.0 } else { 0.0 };
-        cq.tone_bp[l_q] = if q == 2 {
-            core::f64::consts::SQRT_2
-        } else {
-            0.0
-        };
-        cq.tone_hp[l_q] = if q == 0 { 1.0 } else { 0.0 };
-        cq.tone_ap[l_q] = 0.0;
-        cq.tone_dir[l_q] = if q == 3 { 1.0 } else { 0.0 };
+        configure_single_bus_lane(&mut cand.core_quads[q], q, l_q, svf_g);
 
         cand.w_ro[q * 4 + l_q] = [0.0; 12];
         let w_pre = if q == 3 {
