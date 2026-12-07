@@ -463,35 +463,50 @@ pub(in super::super) fn tile_mix_fwd_adj(
             budget_bytes: budget,
         };
         let alloc = &mut st.allocated_bytes;
-        let b_in = upload_or_dummy(
-            dev,
-            queue,
-            &mut st.core_inputs,
-            &mut st.dummy_tiny,
-            input.block_inputs_or_d_loss_d_inputs,
-            limits,
-            alloc,
-        )?;
-        let b_desc = upload_or_dummy(
-            dev,
-            queue,
-            &mut st.tile_descriptors,
-            &mut st.dummy_tiny,
-            input.tile_descriptors,
-            limits,
-            alloc,
-        )?;
-        let b_feat = upload_or_dummy(
-            dev,
-            queue,
-            &mut st.feature_outputs,
-            &mut st.dummy_tiny,
-            input.feature_outputs,
-            limits,
-            alloc,
-        )?;
+        let b_in = if input.block_inputs_or_d_loss_d_inputs.is_empty() {
+            st.core_inputs.ensure_storage(dev, 16, cap, budget, alloc)?
+        } else {
+            upload_or_dummy(
+                dev,
+                queue,
+                &mut st.core_inputs,
+                &mut st.dummy_tiny,
+                input.block_inputs_or_d_loss_d_inputs,
+                limits,
+                alloc,
+            )?
+        };
+        let b_desc = if input.tile_descriptors.is_empty() {
+            st.tile_descriptors
+                .ensure_storage(dev, 16, cap, budget, alloc)?
+        } else {
+            upload_or_dummy(
+                dev,
+                queue,
+                &mut st.tile_descriptors,
+                &mut st.dummy_tiny,
+                input.tile_descriptors,
+                limits,
+                alloc,
+            )?
+        };
+        let b_feat = if input.feature_outputs.is_empty() {
+            st.feature_outputs
+                .ensure_storage(dev, 16, cap, budget, alloc)?
+        } else {
+            upload_or_dummy(
+                dev,
+                queue,
+                &mut st.feature_outputs,
+                &mut st.dummy_tiny,
+                input.feature_outputs,
+                limits,
+                alloc,
+            )?
+        };
         let b_tw = if tw_alloc_len == 0 {
-            st.dummy_tiny.ensure_storage(dev, 16, cap, budget, alloc)?
+            st.tile_weight_grads
+                .ensure_storage(dev, 16, cap, budget, alloc)?
         } else {
             let b = st.tile_weight_grads.ensure_storage(
                 dev,
@@ -505,15 +520,20 @@ pub(in super::super) fn tile_mix_fwd_adj(
             }
             b
         };
-        let b_dlf = upload_or_dummy(
-            dev,
-            queue,
-            &mut st.d_loss_d_features,
-            &mut st.dummy_tiny,
-            input.d_loss_d_features,
-            limits,
-            alloc,
-        )?;
+        let b_dlf = if input.d_loss_d_features.is_empty() {
+            st.d_loss_d_features
+                .ensure_storage(dev, 16, cap, budget, alloc)?
+        } else {
+            upload_or_dummy(
+                dev,
+                queue,
+                &mut st.d_loss_d_features,
+                &mut st.dummy_tiny,
+                input.d_loss_d_features,
+                limits,
+                alloc,
+            )?
+        };
 
         let mut encoder = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("arena_tile_mix"),
