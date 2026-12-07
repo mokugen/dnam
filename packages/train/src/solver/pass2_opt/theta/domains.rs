@@ -45,8 +45,6 @@ pub enum ParamKind {
     CoreLruSignedMix(usize, usize),
     /// `CoreQuad[q].lru_stereo_link[lane]`.
     CoreLruStereoLink(usize, usize),
-    /// `CoreQuad[q].sag_depth[lane]`.
-    CoreSagDepth(usize, usize),
     /// `CoreQuad[q].adaa_drive[lane]`.
     CoreAdaaDrive(usize, usize),
     /// `CoreQuad[q].lru_bias_drive[lane]`.

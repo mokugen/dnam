@@ -333,8 +333,8 @@ mod tests {
 
     #[test]
     fn test_for_tier_exact_dimensions_masks_sentinels_and_discrete_invariance() {
-        let expected_base = [742_usize, 1_383, 2_157, 3_044];
-        let expected_ext = [767_usize, 1_428, 2_230, 3_141];
+        let expected_base = [838_usize, 1_527, 2_349, 3_284];
+        let expected_ext = [863_usize, 1_572, 2_422, 3_381];
         // Base f32 counts per tier (`[3,3,2,2]` Ultra block distribution):
         // Block0: {1,2,2,3}*4*3 = 12/24/24/36; Blocks1..3: {3,4,6,7}*4*3 = 36/48/72/84 -> core f32: 48/72/96/120
         // FrontSvf f32: {1,2,2,3}*4 = 4/8/8/12; Tiles: {5,13,24,37}*16 = 80/208/384/592;
@@ -437,16 +437,16 @@ mod tests {
     #[test]
     fn test_theta_arena_partition_masks_scales_and_safe_lower_tier_grad_write() {
         let base_counts = [
-            [742_usize, 0, 0, 0, 0],
-            [742, 641, 0, 0, 0],
-            [742, 641, 774, 0, 0],
-            [742, 641, 774, 887, 0],
+            [838_usize, 0, 0, 0, 0],
+            [838, 689, 0, 0, 0],
+            [838, 689, 822, 0, 0],
+            [838, 689, 822, 935, 0],
         ];
         let ext_counts = [
-            [767_usize, 0, 0, 0, 0],
-            [767, 661, 0, 0, 0],
-            [767, 661, 802, 0, 0],
-            [767, 661, 802, 911, 0],
+            [863_usize, 0, 0, 0, 0],
+            [863, 709, 0, 0, 0],
+            [863, 709, 850, 0, 0],
+            [863, 709, 850, 959, 0],
         ];
         for ti in 0..4 {
             for (include_ext, expected) in [(false, base_counts[ti]), (true, ext_counts[ti])] {
@@ -541,7 +541,32 @@ mod tests {
             .zoh_hold_depth_idx
             .expect("zoh_hold_depth present");
         assert_eq!(scales[zoh_idx], 4096.0);
-        assert_eq!(scales.iter().filter(|&&s| s > 1.0).count(), 1);
+        // Scaled coords: 1 zoh_hold_depth (4096) + 352 ParaLRU-coupled (128) + 40 CoreDPre (32) = 393.
+        assert_eq!(
+            scales
+                .iter()
+                .filter(|&&s| (s - 128.0).abs() < 1.0e-12)
+                .count(),
+            352
+        );
+        assert_eq!(
+            scales
+                .iter()
+                .filter(|&&s| (s - 32.0).abs() < 1.0e-12)
+                .count(),
+            40
+        );
+        assert_eq!(scales.iter().filter(|&&s| s > 1.0).count(), 393);
+        assert!(m_ultra_ro.entries.iter().any(|e| matches!(
+            e.kind,
+            ParamKind::CoreG0(9, 3)
+                | ParamKind::CoreGInf(9, 3)
+                | ParamKind::CoreDPre(9, 3)
+                | ParamKind::CoreSeWSq(9, 3)
+                | ParamKind::CoreSeDBus(9, 3)
+                | ParamKind::CoreLinMix(9, 3)
+                | ParamKind::CoreOutGain(9, 3)
+        )));
         assert_eq!(TIER_FIR_TAPS, [32, 48, 96, 128]);
 
         // Writing a smaller Lite Pass2ParamGrads into an Ultra ThetaLayout must safely zero-fill missing slots.

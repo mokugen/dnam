@@ -84,7 +84,6 @@ impl ParamKind {
             | Self::CoreLruDuhem(q, _)
             | Self::CoreLruSignedMix(q, _)
             | Self::CoreLruStereoLink(q, _)
-            | Self::CoreSagDepth(q, _)
             | Self::CoreAdaaDrive(q, _)
             | Self::CoreLruBias(q, _)
             | Self::CoreWavefolder(q, _)

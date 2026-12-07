@@ -556,6 +556,7 @@ mod tests {
     use super::*;
     use crate::losses::canonical_ltas_33_centers_hz;
     use crate::perceptual::loss::UattLossConfig;
+    use crate::solver::pass2_opt::theta::ParamKind;
 
     #[test]
     fn test_expand_zero_init_preserves_lite_exactness_and_matryoshka_fd_parity() {
@@ -650,7 +651,17 @@ mod tests {
                 .joint_loss
         };
         let eps = 2.0e-3_f64;
-        for idx in [15_usize, 18] {
+        let idx_tone_dir = layout
+            .entries_kinds()
+            .iter()
+            .position(|k| matches!(k, ParamKind::CoreToneDir(4, 0)))
+            .expect("CoreToneDir(4, 0)");
+        let idx_in_mid = layout
+            .entries_kinds()
+            .iter()
+            .position(|k| matches!(k, ParamKind::CoreInMid(0, 0)))
+            .expect("CoreInMid(0, 0)");
+        for idx in [idx_tone_dir, idx_in_mid] {
             let fd = (eval_at(idx, eps) - eval_at(idx, -eps)) / (2.0 * eps);
             let ana = res.grad_out[idx];
             let scale = ana.abs().max(fd.abs()).max(1.0e-3);

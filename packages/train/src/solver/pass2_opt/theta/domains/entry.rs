@@ -57,7 +57,6 @@ impl ThetaEntry {
             ParamKind::CoreLruDuhem(q, l) => m.core_quads[q].lru_duhem_gamma[l],
             ParamKind::CoreLruSignedMix(q, l) => m.core_quads[q].lru_signed_mix[l],
             ParamKind::CoreLruStereoLink(q, l) => m.core_quads[q].lru_stereo_link[l],
-            ParamKind::CoreSagDepth(q, l) => m.core_quads[q].sag_depth[l],
             ParamKind::CoreAdaaDrive(q, l) => m.core_quads[q].adaa_drive[l],
             ParamKind::CoreLruBias(q, l) => m.core_quads[q].lru_bias_drive[l],
             ParamKind::CoreWavefolder(q, l) => m.core_quads[q].wavefolder_mix[l],
@@ -173,7 +172,6 @@ impl ThetaEntry {
             ParamKind::CoreLruDuhem(q, l) => m.core_quads[q].lru_duhem_gamma[l] = clamped,
             ParamKind::CoreLruSignedMix(q, l) => m.core_quads[q].lru_signed_mix[l] = clamped,
             ParamKind::CoreLruStereoLink(q, l) => m.core_quads[q].lru_stereo_link[l] = clamped,
-            ParamKind::CoreSagDepth(q, l) => m.core_quads[q].sag_depth[l] = clamped,
             ParamKind::CoreAdaaDrive(q, l) => m.core_quads[q].adaa_drive[l] = clamped,
             ParamKind::CoreLruBias(q, l) => m.core_quads[q].lru_bias_drive[l] = clamped,
             ParamKind::CoreWavefolder(q, l) => m.core_quads[q].wavefolder_mix[l] = clamped,
@@ -314,7 +312,6 @@ impl ThetaEntry {
             ParamKind::CoreLruStereoLink(q, l) => {
                 g.core_quads.get(q).map_or(0.0, |c| c.lru_stereo_link[l])
             }
-            ParamKind::CoreSagDepth(q, l) => g.core_quads.get(q).map_or(0.0, |c| c.sag_depth[l]),
             ParamKind::CoreAdaaDrive(q, l) => g.core_quads.get(q).map_or(0.0, |c| c.adaa_drive[l]),
             ParamKind::CoreLruBias(q, l) => {
                 g.core_quads.get(q).map_or(0.0, |c| c.lru_bias_drive[l])

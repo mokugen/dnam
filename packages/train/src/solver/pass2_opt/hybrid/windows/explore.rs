@@ -6,7 +6,7 @@ use crate::linalg::coords::ScaledCoordSpace;
 use crate::perceptual::loss::UattLossWeights;
 
 use super::super::super::super::model::SonaModelF64;
-use super::super::super::theta::{TIER_QUADS, ThetaLayout, has_active_op_t};
+use super::super::super::theta::{TIER_KAUTZ, TIER_QUADS, ThetaLayout, has_active_op_t};
 use super::{HybridCtx, WindowEval, eval_single_tier_with_grad, refresh_active_tiers_varpro};
 
 pub(in super::super) fn sync_tier_override_from_top_level(
@@ -53,8 +53,17 @@ pub(in super::super) fn sync_tier_overrides_readouts_from_model(
         ovr.pre_conv_u_gain = model.pre_conv_u_gain;
         ovr.direct_s2_u_gain = model.direct_s2_u_gain;
         ovr.direct_s2_hp_gain = model.direct_s2_hp_gain;
+        let k_cap = TIER_KAUTZ[ti]
+            .min(ovr.kautz_b_gamma.len())
+            .min(model.kautz.len());
+        for (k, kp) in model.kautz.iter().enumerate().take(k_cap) {
+            ovr.kautz_b_gamma[k] = kp.b_gamma;
+        }
         if ti == mt {
             ovr.pre_conv_hp_gain = model.pre_conv_hp_gain;
+            for row in shared_rows..rows {
+                ovr.w_ro[row][0..6].copy_from_slice(&model.w_ro[row][0..6]);
+            }
             for (k, kp) in model.kautz.iter().enumerate() {
                 ovr.kautz_c_re_l[k] = kp.c_re_l;
                 ovr.kautz_c_im_l[k] = kp.c_im_l;
@@ -164,4 +173,188 @@ pub(in super::super) fn explore_candidate_short(
     } else {
         best_loss
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::solver::model::TierReadoutPrefixF64;
+    use crate::solver::pass2_opt::varpro_sync::materialize_tier_view;
+
+    #[test]
+    fn test_tier_overrides_sync_and_materialize_roundtrip_parity() {
+        let mut model = SonaModelF64::new(48_000.0);
+        model.active_fir_taps = 128;
+        model.active_kautz_pairs = 16;
+        for k in 0..16 {
+            model.kautz[k].r_low = 0.88;
+            model.kautz[k].b_gamma = 0.75 + 0.05 * (k as f64);
+            model.kautz[k].c_re_l = 0.1 + 0.01 * (k as f64);
+            model.kautz[k].c_im_l = -0.2 - 0.01 * (k as f64);
+            model.kautz[k].c_re_r = 0.15 + 0.01 * (k as f64);
+            model.kautz[k].c_im_r = -0.25 - 0.01 * (k as f64);
+        }
+        model.pre_conv_u_gain = [0.35, -0.45];
+        model.pre_conv_hp_gain = [0.12, -0.18];
+        model.direct_s2_u_gain = [0.65, 0.72];
+        model.direct_s2_hp_gain = [-0.08, 0.09];
+        for row in 0..40 {
+            for col in 0..12 {
+                model.w_ro[row][col] = 0.01 * ((row + 1) as f64) + 0.001 * ((col + 1) as f64);
+            }
+        }
+
+        let mut lite_ovr = TierReadoutPrefixF64::default();
+        lite_ovr.w_ro[20][0] = 9.25;
+        lite_ovr.pre_conv_hp_gain = [0.99, -0.99];
+        lite_ovr.kautz_b_gamma[10] = 2.5;
+        model.tier_overrides[0] = Some(Box::new(lite_ovr));
+        model.tier_overrides[3] = Some(Box::new(TierReadoutPrefixF64::default()));
+
+        sync_tier_overrides_readouts_from_model(&mut model, 3);
+
+        // Lower-tier unshared pre_conv rows (>= 16) and tier-local pre_conv_hp_gain remain untouched.
+        let lite_ref = model.tier_overrides[0].as_deref().unwrap();
+        assert_eq!(lite_ref.w_ro[20][0], 9.25);
+        assert_eq!(lite_ref.pre_conv_hp_gain, [0.99, -0.99]);
+        assert_eq!(lite_ref.kautz_b_gamma[10], 2.5);
+        assert_eq!(lite_ref.kautz_b_gamma[0], model.kautz[0].b_gamma);
+        assert_eq!(lite_ref.w_ro[5][0..6], model.w_ro[5][0..6]);
+        assert_eq!(lite_ref.pre_conv_u_gain, model.pre_conv_u_gain);
+
+        // Top tier (mt = 3) hydrates all rows 0..40, pre_conv scalars, and Kautz b_gamma + residues.
+        let ultra_view = materialize_tier_view(&model, 3);
+        assert_eq!(ultra_view.pre_conv_u_gain, model.pre_conv_u_gain);
+        assert_eq!(ultra_view.pre_conv_hp_gain, model.pre_conv_hp_gain);
+        assert_eq!(ultra_view.direct_s2_u_gain, model.direct_s2_u_gain);
+        assert_eq!(ultra_view.direct_s2_hp_gain, model.direct_s2_hp_gain);
+        assert_eq!(ultra_view.w_ro, model.w_ro);
+        for k in 0..16 {
+            assert_eq!(ultra_view.kautz[k].b_gamma, model.kautz[k].b_gamma);
+            assert_eq!(ultra_view.kautz[k].c_re_l, model.kautz[k].c_re_l);
+            assert_eq!(ultra_view.kautz[k].c_im_l, model.kautz[k].c_im_l);
+            assert_eq!(ultra_view.kautz[k].c_re_r, model.kautz[k].c_re_r);
+            assert_eq!(ultra_view.kautz[k].c_im_r, model.kautz[k].c_im_r);
+        }
+
+        let lite_view = materialize_tier_view(&model, 0);
+        assert_eq!(lite_view.pre_conv_hp_gain, [0.99, -0.99]);
+        assert_eq!(lite_view.w_ro[5][0..6], model.w_ro[5][0..6]);
+    }
+
+    #[test]
+    fn test_kautz_b_gamma_matryoshka_fd_parity_with_tier_overrides() {
+        use core::f64::consts::PI;
+
+        use crate::TrainRunner;
+        use crate::losses::ltas::canonical_ltas_33_centers_hz;
+        use crate::perceptual::loss::{SharedUattLossEvaluator, UattLossConfig, UattLossWeights};
+        use crate::solver::pass2_opt::StereoTrainingPairs;
+        use crate::solver::pass2_opt::matryoshka::{
+            MatryoshkaEvalCtx, eval_joint_matryoshka_and_grad,
+        };
+        use crate::solver::pass2_opt::theta::ParamKind;
+
+        let runner = TrainRunner::cpu();
+        let n = 512_usize;
+        let sr = 48_000.0_f64;
+        let centers = canonical_ltas_33_centers_hz();
+        let in_l: Vec<f64> = (0..n)
+            .map(|t| {
+                let sec = (t as f64) / sr;
+                centers
+                    .iter()
+                    .enumerate()
+                    .map(|(b, &fc)| 0.02 * (2.0 * PI * fc * sec + 0.3 * (b as f64)).sin())
+                    .sum()
+            })
+            .collect();
+        let in_r = in_l.clone();
+        let tgt_l: Vec<f64> = in_l.iter().map(|&v| 0.5 * v).collect();
+        let tgt_r = tgt_l.clone();
+
+        let mut model = SonaModelF64::new(sr);
+        model.active_fir_taps = 64;
+        model.active_kautz_pairs = 16;
+        model.pre_conv_u_gain = [1.0, 1.0];
+        model.direct_s2_u_gain = [0.5, 0.5];
+        for k in 0..16 {
+            model.kautz[k].r_low = 0.85;
+            model.kautz[k].theta = 0.1 + 0.08 * (k as f64);
+            model.kautz[k].b_gamma = 0.75;
+            model.kautz[k].c_re_l = 0.12;
+            model.kautz[k].c_re_r = 0.12;
+        }
+        // Populate tier_overrides[0..4] (with earlier b_gamma), then bump model.kautz[0].b_gamma via ThetaLayout.
+        for ti in 0..4 {
+            let mut ovr = TierReadoutPrefixF64 {
+                pre_conv_u_gain: model.pre_conv_u_gain,
+                direct_s2_u_gain: model.direct_s2_u_gain,
+                ..TierReadoutPrefixF64::default()
+            };
+            for (k, kp) in model.kautz.iter().enumerate() {
+                ovr.kautz_b_gamma[k] = kp.b_gamma;
+                ovr.kautz_c_re_l[k] = kp.c_re_l;
+                ovr.kautz_c_re_r[k] = kp.c_re_r;
+            }
+            model.tier_overrides[ti] = Some(Box::new(ovr));
+        }
+
+        let pairs = StereoTrainingPairs {
+            in_l: &in_l,
+            in_r: &in_r,
+            target_l: &tgt_l,
+            target_r: &tgt_r,
+        };
+        let loss_eval = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
+            pairs,
+            None,
+            None,
+            UattLossConfig {
+                sample_rate_hz: sr,
+                warmup: 32,
+                ..UattLossConfig::default()
+            },
+        )
+        .unwrap();
+        let layout = ThetaLayout::for_tier_from_model_pass2(&model, 3, true, false, 128.0, 0.9992);
+        let (theta0, _) = layout.pack(&model);
+        let b_idx = layout
+            .entries_kinds()
+            .iter()
+            .position(|k| matches!(k, ParamKind::KautzBGamma(0)))
+            .expect("KautzBGamma(0)");
+
+        let ctx = MatryoshkaEvalCtx {
+            runner: &runner,
+            pairs,
+            loss_eval: &loss_eval,
+            tier_weights: [UattLossWeights::homotopy_at(0.5); 4],
+            layout: &layout,
+            space_jac: None,
+            max_tier: 3,
+            use_pcgrad: false,
+        };
+        let mut work = model.clone();
+        sync_tier_overrides_readouts_from_model(&mut work, 3);
+        let res = eval_joint_matryoshka_and_grad(&ctx, &work, true).unwrap();
+        let eval_at = |delta: f64| -> f64 {
+            let mut t = theta0.clone();
+            t[b_idx] += delta;
+            let mut mv = model.clone();
+            layout.unpack(&t, &mut mv);
+            sync_tier_overrides_readouts_from_model(&mut mv, 3);
+            eval_joint_matryoshka_and_grad(&ctx, &mv, false)
+                .unwrap()
+                .joint_loss
+        };
+        let eps = 1.0e-4_f64;
+        let fd = (eval_at(eps) - eval_at(-eps)) / (2.0 * eps);
+        let ana = res.grad_out[b_idx];
+        let rel = (ana - fd).abs() / ana.abs().max(fd.abs()).max(1.0e-6);
+        assert!(
+            rel < 1.0e-3,
+            "KautzBGamma(0) Matryoshka FD mismatch after sync_tier_overrides_readouts_from_model: ana={ana} fd={fd} rel={rel:.3e}"
+        );
+    }
 }

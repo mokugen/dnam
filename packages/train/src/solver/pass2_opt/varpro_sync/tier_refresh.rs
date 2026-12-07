@@ -34,9 +34,12 @@ pub(in crate::solver) fn materialize_tier_view(
         out.phasor_stereo_phase = [0.0; 4];
     }
     if let Some(ref ovr) = model.tier_overrides[ti] {
+        out.pre_conv_u_gain = ovr.pre_conv_u_gain;
+        out.pre_conv_hp_gain = ovr.pre_conv_hp_gain;
         out.direct_s2_u_gain = ovr.direct_s2_u_gain;
         out.direct_s2_hp_gain = ovr.direct_s2_hp_gain;
         for row in 0..(q_count * 4) {
+            out.w_ro[row][0..6].copy_from_slice(&ovr.w_ro[row][0..6]);
             out.w_ro[row][6..12].copy_from_slice(&ovr.w_ro[row][6..12]);
         }
         let f_cap = out.active_fir_taps.min(NUM_FIR_TAPS_ULTRA);
@@ -45,6 +48,7 @@ pub(in crate::solver) fn materialize_tier_view(
         let k_cap = out.active_kautz_pairs.min(out.kautz.len());
         for k in 0..k_cap {
             if out.kautz[k].r_low > 0.0 && out.kautz[k].b_gamma > 0.0 {
+                out.kautz[k].b_gamma = ovr.kautz_b_gamma[k];
                 out.kautz[k].c_re_l = ovr.kautz_c_re_l[k];
                 out.kautz[k].c_im_l = ovr.kautz_c_im_l[k];
                 out.kautz[k].c_re_r = ovr.kautz_c_re_r[k];

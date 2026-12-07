@@ -17,11 +17,31 @@ impl ThetaLayout {
             .collect()
     }
 
-    /// Returns per-coordinate `ScaledCoordSpace` scales (`num_frames` for `zoh_hold_depth` to cancel
-    /// secular `2 * pi * n` derivative growth, `1.0` elsewhere).
+    /// Returns per-coordinate `ScaledCoordSpace` scales (`num_frames` for `zoh_hold_depth`,
+    /// `128.0` for `ParaLRU`-coupled coordinates, `32.0` for `CoreDPre`, `1.0` elsewhere).
     #[must_use]
     pub fn coord_scales(&self, num_frames: usize) -> Vec<f64> {
         let mut scales = vec![1.0_f64; self.entries.len()];
+        for (i, entry) in self.entries.iter().enumerate() {
+            match entry.kind {
+                super::ParamKind::WReadout(_, 4 | 5 | 10 | 11)
+                | super::ParamKind::CoreLruBias(_, _)
+                | super::ParamKind::CoreLruRel(_, _)
+                | super::ParamKind::CoreLruAtk(_, _)
+                | super::ParamKind::SenseLruRel(_)
+                | super::ParamKind::SenseLruAtk(_)
+                | super::ParamKind::KautzCReL(_)
+                | super::ParamKind::KautzCImL(_)
+                | super::ParamKind::KautzCReR(_)
+                | super::ParamKind::KautzCImR(_) => {
+                    scales[i] = 128.0;
+                }
+                super::ParamKind::CoreDPre(_, _) => {
+                    scales[i] = 32.0;
+                }
+                _ => {}
+            }
+        }
         if let Some(idx) = self.zoh_hold_depth_idx
             && idx < scales.len()
         {
@@ -97,6 +117,36 @@ mod tests {
         let dp = diag_precond_f32_from_jac(&jac);
         assert_eq!(dp.len(), x.len());
         assert!(dp.iter().all(|&v| v.is_finite() && v > 0.0 && v <= 1.0));
+
+        let mut ro_model = SonaModelF64::new(48_000.0);
+        ro_model.active_kautz_pairs = 2;
+        for kp in &mut ro_model.kautz[..2] {
+            kp.r_low = 0.85;
+            kp.b_gamma = 1.0;
+        }
+        let ro_layout = ThetaLayout::for_tier_from_model(&ro_model, 0, true, true, 128.0);
+        let ro_scales = ro_layout.coord_scales(1_024);
+        for (i, kind) in ro_layout.entries_kinds().iter().enumerate() {
+            let expected = match kind {
+                ParamKind::OpNPreZohHoldDepth => 1_024.0,
+                ParamKind::WReadout(_, 4 | 5 | 10 | 11)
+                | ParamKind::CoreLruBias(_, _)
+                | ParamKind::CoreLruRel(_, _)
+                | ParamKind::CoreLruAtk(_, _)
+                | ParamKind::SenseLruRel(_)
+                | ParamKind::SenseLruAtk(_)
+                | ParamKind::KautzCReL(_)
+                | ParamKind::KautzCImL(_)
+                | ParamKind::KautzCReR(_)
+                | ParamKind::KautzCImR(_) => 128.0,
+                ParamKind::CoreDPre(_, _) => 32.0,
+                _ => 1.0,
+            };
+            assert_eq!(
+                ro_scales[i], expected,
+                "unexpected coord scale for {kind:?}"
+            );
+        }
     }
 
     #[test]

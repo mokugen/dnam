@@ -47,9 +47,7 @@ pub(super) fn svf_k_log_box() -> ParamBoundSpec {
     }
 }
 
-/// Prepared `SONA v4.0` `CoreQuadF64` dynamic pre-shaper / `SE-Bus` / output trim bounds
-/// (opt-in extended `CoreQuad` parameter bounds outside default `ThetaLayout::for_tier`).
-#[allow(dead_code)]
+/// `SONA v4.0` `CoreQuadF64` dynamic pre-shaper / `SE-Bus` / linear-mix / output trim bounds.
 #[must_use]
 pub(super) fn v4_core_quad_bounds() -> [ParamBoundSpec; 4] {
     [
@@ -58,7 +56,7 @@ pub(super) fn v4_core_quad_bounds() -> [ParamBoundSpec; 4] {
             hi: f64::from(MAX_G_PRE_GAIN),
         },
         ParamBoundSpec::AsinhBoxNonNeg {
-            scale: 1.0,
+            scale: 1.0e-2,
             limit: f64::from(FP16_FINITE_MAX_F32),
         },
         ParamBoundSpec::Box { lo: 0.0, hi: 1.0 },
@@ -69,9 +67,8 @@ pub(super) fn v4_core_quad_bounds() -> [ParamBoundSpec; 4] {
     ]
 }
 
-/// Appends prepared `SONA v4.0` `CoreQuadF64` entries (`g0`, `g_inf`, `d_pre`, `se_w_sq`,
-/// `se_d_bus`, `lin_mix`, `out_gain`) for extended `CoreQuad` opt-in callers.
-#[allow(dead_code)]
+/// Appends `SONA v4.0` `CoreQuadF64` dynamic gain and routing entries (`g0`, `g_inf`, `d_pre`,
+/// `se_w_sq`, `se_d_bus`, `lin_mix`, `out_gain`).
 pub(super) fn append_v4_core_quad_extra_entries(entries: &mut Vec<ThetaEntry>, q_count: usize) {
     let [g_pre_box, nonneg_box, unit_box, out_gain_box] = v4_core_quad_bounds();
     for q in 0..q_count {
@@ -123,10 +120,6 @@ fn append_core_quad_entries(entries: &mut Vec<ThetaEntry>, q_count: usize) {
         scale: 2.0,
         limit: f64::from(MAX_PARALRU_DUHEM_GAMMA_F32),
     };
-    let sag_box = ParamBoundSpec::AsinhBoxSym {
-        scale: 1.0,
-        limit: 8.0,
-    };
     let adaa_box = ParamBoundSpec::AsinhBoxSym {
         scale: 1.0,
         limit: 32.0,
@@ -161,7 +154,6 @@ fn append_core_quad_entries(entries: &mut Vec<ThetaEntry>, q_count: usize) {
                 ParamKind::CoreLruStereoLink(q, l),
                 unit_box,
             ));
-            entries.push(ThetaEntry::fp16(ParamKind::CoreSagDepth(q, l), sag_box));
             entries.push(ThetaEntry::fp16(ParamKind::CoreAdaaDrive(q, l), adaa_box));
             entries.push(ThetaEntry::fp16(ParamKind::CoreLruBias(q, l), tone_box));
             entries.push(ThetaEntry::fp16(ParamKind::CoreWavefolder(q, l), unit_box));
@@ -483,6 +475,7 @@ pub(in super::super) fn append_nonlinear_entries(
     spec: &NonlinearSubspaceSpec,
 ) -> Option<usize> {
     append_core_quad_entries(entries, spec.q_count);
+    append_v4_core_quad_extra_entries(entries, spec.q_count);
     append_front_svf_entries(entries, spec.q_count);
     append_tile_entries(entries, spec.active_tiles);
     append_sensory_entries(entries);
@@ -514,7 +507,7 @@ mod tests {
         };
         let zoh = append_nonlinear_entries(&mut entries, &spec);
         assert!(zoh.is_some());
-        assert_eq!(entries.len(), 671);
+        assert_eq!(entries.len(), 767);
 
         let check = |pred: fn(&ParamKind) -> bool| -> ParamBoundSpec {
             entries
