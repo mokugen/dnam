@@ -1,30 +1,23 @@
 //! Phase-2A prescreening, short candidate exploration, and pure-linear fast-path detection
 //! (`ref[train.pipeline.backbone-trajectory-opt]`, `REQ-1.9`).
 
+mod baseline_guard;
+mod explore;
 mod linear_gate;
+mod ortho_seed;
 
 use crate::error::TrainError;
 use crate::perceptual::loss::UattLossWeights;
-use crate::perceptual::loss::dual_weights::MAX_ULTRA_UATT_SCORE_REGRESSION_DB;
 
-use super::super::super::model::{SonaModelF64, StereoTrainingPairs, snap_non_readout_fp16};
-use super::super::super::pass3_varpro::{
-    Pass3VarProOptions, run_pass3_varpro_readout_with_options,
-};
+use super::super::super::model::SonaModelF64;
 use super::super::prescreen::{
     PrescreenCandidate, build_clean_broadband_polyadaa_candidate,
-    prescreen_top_k_diverse_with_options, seed_pass1_inert_defaults,
+    prescreen_top_k_diverse_with_options,
 };
-use super::super::varpro_sync::{VarProSyncCtx, optimize_varpro_orthogonal_core_readouts};
-use super::windows::{
-    HybridCtx, build_dry_stratified_windows, build_representative_window,
-    compute_two_scale_schedule, eval_full_capsule_metrics, explore_candidate_short,
-    is_pass2_metrics_acceptable, is_pure_linear_pass1_model, refresh_active_tiers_varpro,
-    sync_tier_overrides_readouts_from_model,
-};
-use linear_gate::{
-    PURE_LINEAR_MAX_DYN_ENV_DB, PURE_LINEAR_MAX_PHASE_LOCK_DB, eval_model_pure_linear_uatt,
-};
+use super::windows::{HybridCtx, eval_full_capsule_metrics, is_pure_linear_pass1_model};
+use baseline_guard::{check_linear_pass1_baseline, guard_pass1_modal_candidate};
+use explore::explore_phase2a_candidates;
+use linear_gate::{eval_model_pure_linear_uatt, should_keep_linear_base_over_cand};
 
 pub(super) fn run_phase2a(
     ctx: &HybridCtx<'_>,
@@ -35,45 +28,37 @@ pub(super) fn run_phase2a(
     let allow_linear_only = !ctx.has_contrastive();
     let pure_linear_pass1 = allow_linear_only && is_pure_linear_pass1_model(base_model);
     let pre_lin_check = if pure_linear_pass1 {
-        let mut lin_base = Box::new(base_model.clone());
-        let mut base_m = eval_full_capsule_metrics(ctx, &lin_base, use_joint, weights_final)?;
-        let mut lin_check = eval_model_pure_linear_uatt(ctx, &lin_base)?;
-        if !base_m.top_tier_phase_lock_db.is_finite()
-            || base_m.top_tier_phase_lock_db > -55.0
-            || !lin_check.is_pure_linear()
-        {
-            let mut lin_p3 = lin_base.clone();
-            if run_pass3_varpro_readout_with_options(
-                ctx.runner,
-                &mut lin_p3,
-                &ctx.pairs,
-                ctx.warmup,
-                Pass3VarProOptions {
-                    suppress_direct_s2_linear: false,
-                    suppress_post_core_lane_mask: u64::MAX,
-                    skip_spectral_refine: ctx.fast_mode,
-                    ..Pass3VarProOptions::default()
-                },
-            )
-            .is_ok()
-                && let Ok(p3_m) = eval_full_capsule_metrics(ctx, &lin_p3, use_joint, weights_final)
-                && p3_m.top_tier_phase_lock_db.is_finite()
-                && (!base_m.top_tier_phase_lock_db.is_finite()
-                    || p3_m.top_tier_phase_lock_db < base_m.top_tier_phase_lock_db - 0.5)
-            {
-                lin_check = eval_model_pure_linear_uatt(ctx, &lin_p3).unwrap_or(lin_check);
-                lin_base = lin_p3;
-                base_m = p3_m;
-            }
-        }
-        Some((lin_base, base_m, lin_check))
+        Some(check_linear_pass1_baseline(
+            ctx,
+            base_model,
+            use_joint,
+            weights_final,
+        )?)
     } else {
         None
     };
     let lin_perceptual_ok = pre_lin_check
         .as_ref()
         .is_some_and(|(_, _, lc)| lc.is_pure_linear());
+    if lin_perceptual_ok
+        && let Some((lin_base, base_m, lin_check)) = pre_lin_check.as_ref()
+        && base_m.active_mask[0]
+        && lin_check.is_coherent
+        && base_m.top_tier_phase_lock_db.is_finite()
+        && base_m.top_tier_phase_lock_db <= -60.0
+        && base_m.top_tier_uatt_score_db.is_finite()
+        && base_m.top_tier_uatt_score_db <= 0.0
+    {
+        return Ok((lin_base.as_ref().clone(), 0, true));
+    }
 
+    let skip_random_seeds_near_linear = lin_perceptual_ok
+        && pre_lin_check.as_ref().is_some_and(|(_, bm, lc)| {
+            bm.active_mask[0]
+                && lc.is_coherent
+                && bm.top_tier_phase_lock_db.is_finite()
+                && bm.top_tier_phase_lock_db <= -40.0
+        });
     let top_k = if ctx.fast_mode {
         let base_k = ctx.config.top_k_seeds.clamp(1, 2);
         if pre_lin_check.is_some() && !lin_perceptual_ok {
@@ -84,174 +69,66 @@ pub(super) fn run_phase2a(
     } else {
         ctx.config.top_k_seeds.clamp(1, 8)
     };
-    let mut cands = prescreen_top_k_diverse_with_options(
-        ctx.runner,
-        base_model,
-        ctx.pairs,
-        ctx.config,
-        top_k,
-        ctx.noise_pair,
-        ctx.repeatability,
-    )?;
-    if cands.is_empty() {
-        return Ok((base_model.clone(), 0, false));
-    }
+    let mut cands = if skip_random_seeds_near_linear {
+        vec![PrescreenCandidate {
+            model: build_clean_broadband_polyadaa_candidate(base_model, ctx.config.sample_rate_hz),
+            seed_index: usize::MAX,
+            loss: f64::INFINITY,
+        }]
+    } else {
+        let mut seeded = prescreen_top_k_diverse_with_options(
+            ctx.runner,
+            base_model,
+            ctx.pairs,
+            ctx.config,
+            top_k,
+            ctx.noise_pair,
+            ctx.repeatability,
+        )?;
+        if seeded.is_empty() {
+            return Ok((base_model.clone(), 0, false));
+        }
+        let has_pass1_modal_for_clean =
+            base_model.active_fir_taps > 0 || base_model.active_kautz_pairs > 0;
+        if has_pass1_modal_for_clean {
+            let ins_idx = usize::from(!seeded.is_empty());
+            seeded.insert(
+                ins_idx,
+                PrescreenCandidate {
+                    model: build_clean_broadband_polyadaa_candidate(
+                        base_model,
+                        ctx.config.sample_rate_hz,
+                    ),
+                    seed_index: usize::MAX,
+                    loss: f64::INFINITY,
+                },
+            );
+        }
+        seeded
+    };
     let has_pass1_modal_for_clean =
         base_model.active_fir_taps > 0 || base_model.active_kautz_pairs > 0;
-    if has_pass1_modal_for_clean {
-        let ins_idx = usize::from(!cands.is_empty());
-        cands.insert(
-            ins_idx,
-            PrescreenCandidate {
-                model: build_clean_broadband_polyadaa_candidate(
-                    base_model,
-                    ctx.config.sample_rate_hz,
-                ),
-                seed_index: usize::MAX,
-                loss: f64::INFINITY,
-            },
-        );
-    }
 
     let skip_explore_in_fast =
         ctx.fast_mode && !ctx.has_contrastive() && !(pre_lin_check.is_some() && !lin_perceptual_ok);
-    let (mut best_cand, best_seed) = if (skip_explore_in_fast && !has_pass1_modal_for_clean)
-        || cands.len() == 1
+    let (mut best_cand, best_seed) = if !skip_random_seeds_near_linear
+        && ((skip_explore_in_fast && !has_pass1_modal_for_clean) || cands.len() == 1)
     {
         let win = cands.remove(0);
         (Box::new(win.model), win.seed_index)
     } else {
-        let explore_cap = if skip_explore_in_fast {
-            1
-        } else if ctx.fast_mode
-            || pre_lin_check.as_ref().is_some_and(|(_, bm, _)| {
-                bm.top_tier_phase_lock_db.is_finite()
-                    && bm.top_tier_phase_lock_db < PURE_LINEAR_MAX_PHASE_LOCK_DB
-            })
-        {
-            2
-        } else {
-            4
-        };
-        let explore_n = cands.len().min(top_k.min(explore_cap));
-        let sched = compute_two_scale_schedule(
-            ctx.config.sample_rate_hz,
-            ctx.pairs.aligned_len(),
-            ctx.config.fast_threshold_stop,
-        );
-        let explore_wins = if ctx.pairs.aligned_len() >= 8_192 {
-            build_dry_stratified_windows(ctx, sched.n_fast, sched.k_fast_windows)?
-        } else {
-            vec![build_representative_window(
-                ctx,
-                ctx.config.chunk_frames.min(2_048),
-            )?]
-        };
-        let init_ti = if use_joint { 0 } else { ctx.max_tier };
-        if cands.len() >= 2 && cands[1].seed_index == usize::MAX {
-            cands.swap(0, 1);
-        }
-        let mut picked = Box::new(cands[0].model.clone());
-        let mut picked_seed = cands[0].seed_index;
-        let mut best_score = f64::INFINITY;
-        for cand in cands.iter_mut().take(explore_n) {
-            let sc = if cand.seed_index == usize::MAX {
-                let ortho_ti = ctx.max_tier.min(3);
-                if ctx.pairs.aligned_len() <= 8_192 {
-                    let ortho_ctx = VarProSyncCtx {
-                        runner: ctx.runner,
-                        pairs: ctx.pairs,
-                        loss_eval: ctx.full_loss,
-                        weights: weights_final[0],
-                        warmup: ctx.warmup,
-                    };
-                    let _ = optimize_varpro_orthogonal_core_readouts(
-                        &ortho_ctx,
-                        &mut cand.model,
-                        ortho_ti,
-                        true,
-                    );
-                } else {
-                    let ortho_win =
-                        build_representative_window(ctx, ctx.pairs.aligned_len().min(8_192))?;
-                    let ortho_pairs = StereoTrainingPairs {
-                        in_l: &ctx.pairs.in_l[ortho_win.start..ortho_win.end],
-                        in_r: &ctx.pairs.in_r[ortho_win.start..ortho_win.end],
-                        target_l: &ctx.pairs.target_l[ortho_win.start..ortho_win.end],
-                        target_r: &ctx.pairs.target_r[ortho_win.start..ortho_win.end],
-                    };
-                    let ortho_ctx = VarProSyncCtx {
-                        runner: ctx.runner,
-                        pairs: ortho_pairs,
-                        loss_eval: ortho_win.loss_eval.as_ref().unwrap_or(ctx.full_loss),
-                        weights: weights_final[0],
-                        warmup: ortho_win.warmup,
-                    };
-                    let _ = optimize_varpro_orthogonal_core_readouts(
-                        &ortho_ctx,
-                        &mut cand.model,
-                        ortho_ti,
-                        true,
-                    );
-                }
-                sync_tier_overrides_readouts_from_model(&mut cand.model, ctx.max_tier);
-                let _ = refresh_active_tiers_varpro(
-                    ctx,
-                    None,
-                    weights_final[0],
-                    &mut cand.model,
-                    ctx.max_tier,
-                    true,
-                );
-                let mut scored = Box::new(cand.model.clone());
-                snap_non_readout_fp16(&mut scored);
-                let full_m = eval_full_capsule_metrics(ctx, &scored, use_joint, weights_final)?;
-                if use_joint && full_m.accept_obj.is_finite() {
-                    full_m.accept_obj
-                } else if full_m.top_tier_uatt_score_db.is_finite() {
-                    full_m.top_tier_uatt_score_db
-                } else {
-                    f64::INFINITY
-                }
-            } else {
-                let steps = if !ctx.has_contrastive() { 8 } else { 4 };
-                let mut cand_sc =
-                    explore_candidate_short(ctx, &mut cand.model, &explore_wins, init_ti, steps)?;
-                if !ctx.has_contrastive() && use_joint && init_ti < ctx.max_tier {
-                    let _ = refresh_active_tiers_varpro(
-                        ctx,
-                        None,
-                        weights_final[0],
-                        &mut cand.model,
-                        ctx.max_tier,
-                        true,
-                    );
-                    let mut scored = Box::new(cand.model.clone());
-                    snap_non_readout_fp16(&mut scored);
-                    let _ = refresh_active_tiers_varpro(
-                        ctx,
-                        None,
-                        weights_final[0],
-                        &mut scored,
-                        ctx.max_tier,
-                        true,
-                    );
-                    let full_m = eval_full_capsule_metrics(ctx, &scored, use_joint, weights_final)?;
-                    if full_m.accept_obj.is_finite() {
-                        cand_sc = full_m.accept_obj;
-                    } else if full_m.top_tier_uatt_score_db.is_finite() {
-                        cand_sc = full_m.top_tier_uatt_score_db;
-                    }
-                }
-                cand_sc
-            };
-            if sc.is_finite() && sc < best_score {
-                best_score = sc;
-                *picked = cand.model.clone();
-                picked_seed = cand.seed_index;
-            }
-        }
-        (picked, picked_seed)
+        explore_phase2a_candidates(
+            ctx,
+            &mut cands,
+            top_k,
+            use_joint,
+            weights_final,
+            skip_random_seeds_near_linear,
+            skip_explore_in_fast,
+            pre_lin_check
+                .as_ref()
+                .map(|(_, bm, _)| bm.top_tier_phase_lock_db),
+        )?
     };
 
     if allow_linear_only
@@ -260,68 +137,23 @@ pub(super) fn run_phase2a(
     {
         let cand_m = eval_full_capsule_metrics(ctx, &best_cand, use_joint, weights_final)?;
         let cand_lin = eval_model_pure_linear_uatt(ctx, &best_cand)?;
-        let dyn_safe = cand_lin.dyn_env_db.is_finite()
-            && cand_lin.dyn_env_db <= PURE_LINEAR_MAX_DYN_ENV_DB
-            && cand_lin.dyn_env_db <= lin_check.dyn_env_db + 0.15;
-        if base_m.top_tier_phase_lock_db <= -40.0 && lin_check.is_pure_linear() {
-            if !dyn_safe
-                || !cand_m.top_tier_phase_lock_db.is_finite()
-                || cand_m.top_tier_phase_lock_db > base_m.top_tier_phase_lock_db - 3.0
-            {
-                return Ok((lin_base.as_ref().clone(), 0, true));
-            }
-        } else {
-            let cand_beats_base_obj = cand_m.accept_obj.is_finite()
-                && base_m.accept_obj.is_finite()
-                && cand_m.accept_obj < base_m.accept_obj - 0.75;
-            if !dyn_safe
-                || ((!cand_m.top_tier_uatt_score_db.is_finite()
-                    || cand_m.top_tier_uatt_score_db > base_m.top_tier_uatt_score_db - 1.5)
-                    && !cand_beats_base_obj)
-            {
-                return Ok((lin_base.as_ref().clone(), 0, true));
-            }
+        if should_keep_linear_base_over_cand(base_m, &cand_m, *lin_check, cand_lin) {
+            return Ok((lin_base.as_ref().clone(), 0, true));
         }
     }
 
     let has_pass1_modal =
         allow_linear_only && (base_model.active_fir_taps > 0 || base_model.active_kautz_pairs > 0);
-    if has_pass1_modal && best_seed != usize::MAX {
-        let pass1_seeded = if let Some((lin_base, _, _)) = pre_lin_check {
-            lin_base
-        } else {
-            Box::new(seed_pass1_inert_defaults(
-                base_model,
-                None,
-                best_seed,
-                (
-                    ctx.config.num_prescreen_seeds,
-                    ctx.config.prescreen_seed_offset,
-                    ctx.config.sample_rate_hz,
-                ),
-            ))
-        };
-        let p1_m = eval_full_capsule_metrics(ctx, &pass1_seeded, use_joint, weights_final)?;
-        let cand_m = eval_full_capsule_metrics(ctx, &best_cand, use_joint, weights_final)?;
-        let p1_lin = eval_model_pure_linear_uatt(ctx, &pass1_seeded)?;
-        let cand_lin = eval_model_pure_linear_uatt(ctx, &best_cand)?;
-        let acceptable = is_pass2_metrics_acceptable(p1_m, cand_m, use_joint, false);
-        let uatt_safe = cand_m.top_tier_uatt_score_db.is_finite()
-            && (!p1_m.top_tier_uatt_score_db.is_finite()
-                || cand_m.top_tier_uatt_score_db
-                    <= p1_m.top_tier_uatt_score_db + MAX_ULTRA_UATT_SCORE_REGRESSION_DB);
-        let cand_improves_dyn = uatt_safe
-            && cand_lin.dyn_env_db.is_finite()
-            && p1_lin.dyn_env_db.is_finite()
-            && cand_lin.dyn_env_db < p1_lin.dyn_env_db - 0.05;
-        let dyn_regressed_sharply = cand_lin.dyn_env_db.is_finite()
-            && p1_lin.dyn_env_db.is_finite()
-            && cand_lin.dyn_env_db > p1_lin.dyn_env_db + 0.35
-            && (!p1_m.top_tier_uatt_score_db.is_finite()
-                || cand_m.top_tier_uatt_score_db >= p1_m.top_tier_uatt_score_db - 1.5);
-        if (!acceptable && !cand_improves_dyn) || dyn_regressed_sharply {
-            best_cand = pass1_seeded;
-        }
+    if has_pass1_modal {
+        best_cand = guard_pass1_modal_candidate(
+            ctx,
+            base_model,
+            pre_lin_check,
+            best_cand,
+            best_seed,
+            use_joint,
+            weights_final,
+        )?;
     }
     let linear_only = allow_linear_only
         && is_pure_linear_pass1_model(&best_cand)
@@ -821,5 +653,217 @@ mod tests {
         let mut opt_nl = nl_model.clone();
         let out_nl = run_pass2_optimize(&runner, &mut opt_nl, &pairs_nl, cfg_nl, None).unwrap();
         assert!(out_nl.best_loss.is_finite());
+    }
+
+    #[test]
+    fn test_phase2a_near_linear_skip_fast_explore_and_joint_tier_refresh() {
+        let runner = TrainRunner::cpu();
+        let sr = 48_000.0_f64;
+        let warmup = 64_usize;
+        let n_short = 1_024_usize;
+        let mut in_short: Vec<f64> = (0..n_short)
+            .map(|t| {
+                let s = (t as f64) / sr;
+                0.28 * (TAU * 180.0 * s).sin()
+                    + 0.22 * (TAU * 620.0 * s + 0.4).sin()
+                    + 0.16 * (TAU * 2_400.0 * s + 1.1).sin()
+            })
+            .collect();
+        for k in 0..16 {
+            let w = 0.5 * (1.0 + (core::f64::consts::PI * ((k + 1) as f64) / 16.0).cos());
+            in_short[n_short - 16 + k] *= w;
+        }
+
+        // 1. Near-linear (`-60 < PhaseLock <= -40`, `lin_perceptual_ok = true`): hits
+        //    `skip_random_seeds_near_linear`, `run_clean_polyadaa_ortho_seed`, and
+        //    `should_keep_linear_base_over_cand` returning `true`.
+        let mut tgt_near_lin = vec![0.0_f64; n_short];
+        for t in 0..n_short {
+            let unmodeled = if t >= 8 {
+                0.0025 * in_short[t - 8]
+            } else {
+                0.0
+            };
+            tgt_near_lin[t] = 0.72 * in_short[t] + unmodeled;
+        }
+        let pairs_near = StereoTrainingPairs {
+            in_l: &in_short,
+            in_r: &in_short,
+            target_l: &tgt_near_lin,
+            target_r: &tgt_near_lin,
+        };
+        let loss_near = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
+            pairs_near,
+            None,
+            None,
+            UattLossConfig {
+                sample_rate_hz: sr,
+                warmup,
+                ..UattLossConfig::default()
+            },
+        )
+        .unwrap();
+        let cfg_near = Pass2OptConfig {
+            num_prescreen_seeds: 2,
+            top_k_seeds: 1,
+            sample_rate_hz: sr,
+            warmup_frames: warmup,
+            active_quads: 4,
+            ..Pass2OptConfig::default()
+        };
+        let hctx_near = HybridCtx {
+            runner: &runner,
+            pairs: pairs_near,
+            noise_pair: None,
+            repeatability: None,
+            contrastive: None,
+            full_loss: &loss_near,
+            config: cfg_near,
+            warmup,
+            max_tau: 256.0,
+            kautz_r_max: 0.999,
+            max_tier: 0,
+            fast_mode: true,
+            progress: None,
+        };
+        let mut base_near = SonaModelF64::new(sr);
+        base_near.active_fir_taps = 4;
+        base_near.fir_l[0] = 0.72;
+        base_near.fir_r[0] = 0.72;
+        base_near.pre_conv_u_gain = [1.0, 1.0];
+        base_near.direct_s2_u_gain = [0.0, 0.0];
+        let (picked_near, seed_near, lin_near) = run_phase2a(&hctx_near, &base_near).unwrap();
+        let near_chk = eval_model_pure_linear_uatt(&hctx_near, &picked_near).unwrap();
+        let base_chk = eval_model_pure_linear_uatt(&hctx_near, &base_near).unwrap();
+        assert!(
+            lin_near,
+            "lin_near=false seed={seed_near} base_chk={base_chk:?} near_chk={near_chk:?}"
+        );
+
+        // 2. No Pass-1 modal (`active_fir_taps == 0`), `fast_mode = true`: hits `skip_explore_in_fast`.
+        let tgt_nl: Vec<f64> = in_short
+            .iter()
+            .map(|&x| {
+                let d = 1.15 * x;
+                d - 0.14 * d * d * d
+            })
+            .collect();
+        let pairs_nl = StereoTrainingPairs {
+            in_l: &in_short,
+            in_r: &in_short,
+            target_l: &tgt_nl,
+            target_r: &tgt_nl,
+        };
+        let loss_nl = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
+            pairs_nl,
+            None,
+            None,
+            UattLossConfig {
+                sample_rate_hz: sr,
+                warmup,
+                ..UattLossConfig::default()
+            },
+        )
+        .unwrap();
+        let cfg_fast_skip = Pass2OptConfig {
+            num_prescreen_seeds: 2,
+            top_k_seeds: 2,
+            sample_rate_hz: sr,
+            warmup_frames: warmup,
+            active_quads: 4,
+            ..Pass2OptConfig::default()
+        };
+        let hctx_fast_skip = HybridCtx {
+            runner: &runner,
+            pairs: pairs_nl,
+            noise_pair: None,
+            repeatability: None,
+            contrastive: None,
+            full_loss: &loss_nl,
+            config: cfg_fast_skip,
+            warmup,
+            max_tau: 256.0,
+            kautz_r_max: 0.999,
+            max_tier: 0,
+            fast_mode: true,
+            progress: None,
+        };
+        let empty_base = SonaModelF64::new(sr);
+        let (_picked_fast, _, lin_fast) = run_phase2a(&hctx_fast_skip, &empty_base).unwrap();
+        assert!(!lin_fast);
+
+        // 3. `use_joint = true`, `max_tier = 1`, `fast_mode = false`, no Pass-1 modal:
+        //    hits `explore_candidate_short` + `refresh_active_tiers_varpro` branch.
+        let cfg_joint = Pass2OptConfig {
+            use_progressive_matryoshka: true,
+            active_quads: 6,
+            ..cfg_fast_skip
+        };
+        let hctx_joint = HybridCtx {
+            config: cfg_joint,
+            max_tier: 1,
+            fast_mode: false,
+            ..hctx_fast_skip
+        };
+        let (_picked_joint, _, lin_joint) = run_phase2a(&hctx_joint, &empty_base).unwrap();
+        assert!(!lin_joint);
+
+        // 4. `aligned_len() >= 8_192` with `fast_mode = true` and `active_fir_taps > 0`:
+        //    hits `build_dry_stratified_windows` in `Phase 2A`.
+        let n_long = 8_192_usize;
+        let in_long: Vec<f64> = (0..n_long)
+            .map(|t| {
+                let s = (t as f64) / sr;
+                0.28 * (TAU * 180.0 * s).sin() + 0.16 * (TAU * 900.0 * s + 0.3).sin()
+            })
+            .collect();
+        let tgt_long: Vec<f64> = in_long.iter().map(|&x| (1.25 * x).tanh()).collect();
+        let pairs_long = StereoTrainingPairs {
+            in_l: &in_long,
+            in_r: &in_long,
+            target_l: &tgt_long,
+            target_r: &tgt_long,
+        };
+        let loss_long = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
+            pairs_long,
+            None,
+            None,
+            UattLossConfig {
+                sample_rate_hz: sr,
+                warmup,
+                ..UattLossConfig::default()
+            },
+        )
+        .unwrap();
+        let cfg_long = Pass2OptConfig {
+            num_prescreen_seeds: 2,
+            top_k_seeds: 1,
+            sample_rate_hz: sr,
+            warmup_frames: warmup,
+            active_quads: 4,
+            use_progressive_matryoshka: false,
+            ..Pass2OptConfig::default()
+        };
+        let hctx_long = HybridCtx {
+            runner: &runner,
+            pairs: pairs_long,
+            noise_pair: None,
+            repeatability: None,
+            contrastive: None,
+            full_loss: &loss_long,
+            config: cfg_long,
+            warmup,
+            max_tau: 256.0,
+            kautz_r_max: 0.999,
+            max_tier: 0,
+            fast_mode: true,
+            progress: None,
+        };
+        let mut fir_nl_base = SonaModelF64::new(sr);
+        fir_nl_base.active_fir_taps = 2;
+        fir_nl_base.fir_l[0] = 1.0;
+        fir_nl_base.fir_r[0] = 1.0;
+        let (_picked_long, _, lin_long) = run_phase2a(&hctx_long, &fir_nl_base).unwrap();
+        assert!(!lin_long);
     }
 }
