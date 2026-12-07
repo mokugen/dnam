@@ -5,9 +5,7 @@ use dnam_kernels::pow2_ceil_fp32;
 
 use crate::error::TrainError;
 use crate::runner::TrainRunner;
-use crate::wide_gram::{
-    Wide192Accum, contract_dim_gram_tiled_wide192, uplo_u_index, uplo_u_packed_len,
-};
+use crate::wide_gram::{contract_col_major_gram_tiled_wide192, uplo_u_index, uplo_u_packed_len};
 
 use super::cholesky::{factorize_uplo_u_cholesky_exact_no_ridge, solve_factorized_uplo_u_2ch};
 
@@ -20,48 +18,13 @@ fn assemble_via_wide192(
     feature_dim: usize,
     target_channels: usize,
 ) -> (Vec<f64>, Vec<Vec<f64>>) {
-    let mut feat_row = vec![0.0_f32; num_frames * feature_dim];
-    for c in 0..feature_dim {
-        let col_slice = &features_col[c * num_frames..(c + 1) * num_frames];
-        for t in 0..num_frames {
-            feat_row[t * feature_dim + c] = col_slice[t];
-        }
-    }
-    let weights = vec![1.0_f64; num_frames];
-    let tgt_pair: Vec<[f64; 2]> = (0..num_frames)
-        .map(|t| {
-            let y0 = if target_channels > 0 {
-                f64::from(targets_col[t])
-            } else {
-                0.0
-            };
-            let y1 = if target_channels > 1 {
-                f64::from(targets_col[num_frames + t])
-            } else {
-                0.0
-            };
-            [y0, y1]
-        })
-        .collect();
-    let (gram, rhs_pair) =
-        contract_dim_gram_tiled_wide192(&feat_row, &tgt_pair, &weights, feature_dim, 1);
-
-    let mut rhs = vec![vec![0.0_f64; target_channels]; feature_dim];
-    for col in 0..feature_dim {
-        for ch in 0..target_channels.min(2) {
-            rhs[col][ch] = rhs_pair[col][ch];
-        }
-        for ch in 2..target_channels {
-            let mut acc = Wide192Accum::zero();
-            let f_col = &features_col[col * num_frames..(col + 1) * num_frames];
-            let y_col = &targets_col[ch * num_frames..(ch + 1) * num_frames];
-            for (&fv, &yv) in f_col.iter().zip(y_col) {
-                acc.add_product(f64::from(fv), f64::from(yv));
-            }
-            rhs[col][ch] = acc.to_f64();
-        }
-    }
-    (gram, rhs)
+    contract_col_major_gram_tiled_wide192(
+        features_col,
+        targets_col,
+        num_frames,
+        feature_dim,
+        target_channels,
+    )
 }
 
 /// Assembles `uplo='U'` Gram `G = F^T F` and `RHS = F^T Y` in IEEE-754 `f64` from column-major

@@ -9,8 +9,8 @@ pub mod tiled;
 pub use cross_only::contract_dim_cross_only_wide192;
 use sha2::{Digest, Sha256};
 pub use tiled::{
-    contract_256d_gram_tiled_wide192, contract_dim_gram_tiled_wide192,
-    contract_dim_gram_tiled_wide192_with_backend,
+    contract_256d_gram_tiled_wide192, contract_col_major_gram_tiled_wide192,
+    contract_dim_gram_tiled_wide192, contract_dim_gram_tiled_wide192_with_backend,
 };
 use zerocopy::IntoBytes;
 use zerocopy::byteorder::little_endian::{F64 as LeF64, U32 as LeU32, U64 as LeU64};
