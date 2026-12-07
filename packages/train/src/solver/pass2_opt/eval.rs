@@ -284,18 +284,24 @@ pub fn eval_model_pass2_audio_with_checkpoints(
     let cb_add = cb_trace
         .active
         .then_some((cb_trace.cb_add_l.as_slice(), cb_trace.cb_add_r.as_slice()));
-    let cascade = run_causal_core_cascade_with_crossbar(
-        runner,
-        model,
-        c_ux_l_ref,
-        c_ux_r_ref,
-        CascadeCrossbarSpec {
-            active_quads: q_count,
-            rho_core,
-            write_checkpoints,
-            crossbar_add: cb_add,
-        },
-    )?;
+    let cascade = {
+        let mut out = run_causal_core_cascade_with_crossbar(
+            runner,
+            model,
+            c_ux_l_ref,
+            c_ux_r_ref,
+            CascadeCrossbarSpec {
+                active_quads: q_count,
+                rho_core,
+                write_checkpoints,
+                crossbar_add: cb_add,
+            },
+        )?;
+        if !write_checkpoints {
+            out.core_inputs = Vec::new();
+        }
+        out
+    };
 
     let (pc_l, pc_r) = (model.pre_conv_u_gain[0], model.pre_conv_u_gain[1]);
     let (pc_hp_l, pc_hp_r) = (model.pre_conv_hp_gain[0], model.pre_conv_hp_gain[1]);
@@ -434,6 +440,41 @@ pub fn eval_model_pass2_audio_with_checkpoints(
         cascade,
         causal_loop: None,
     })
+}
+
+/// Evaluates only `(pred_l, pred_r)` for `model`, routing long non-coupled capsules (`n > 16_384`)
+/// through chunked streaming forward (`eval_macro_capsule_forward_streaming`) so peak RAM stays
+/// `O(STREAMING_CHUNK_FRAMES)` instead of allocating full-length unchunked core feature tensors.
+pub fn eval_model_pass2_audio_pred_only(
+    runner: &TrainRunner,
+    model: &SonaModelF64,
+    in_l: &[f64],
+    in_r: &[f64],
+    active_quads: usize,
+) -> Result<(Vec<f64>, Vec<f64>), TrainError> {
+    let n = in_l.len().min(in_r.len());
+    let q_count = active_quads.clamp(1, 10);
+    if n > super::hybrid::windows::STREAMING_CHUNK_FRAMES
+        && !is_op_t_crossbar_coupled(model, q_count)
+    {
+        let fwd = super::eval::macro_stream::eval_macro_capsule_forward_streaming(
+            runner,
+            model,
+            &in_l[..n],
+            &in_r[..n],
+            q_count,
+        )?;
+        return Ok((fwd.pred_l, fwd.pred_r));
+    }
+    let buf = eval_model_pass2_audio_with_checkpoints(
+        runner,
+        model,
+        &in_l[..n],
+        &in_r[..n],
+        q_count,
+        false,
+    )?;
+    Ok((buf.pred_l, buf.pred_r))
 }
 
 #[cfg(test)]

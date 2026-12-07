@@ -12,7 +12,7 @@ use crate::perceptual::loss::{UattDomainRawLoss, UattLossWeights};
 
 use super::HybridCtx;
 use crate::solver::model::SonaModelF64;
-use crate::solver::pass2_opt::eval::eval_model_pass2_audio_with_checkpoints;
+use crate::solver::pass2_opt::eval::eval_model_pass2_audio_pred_only;
 use crate::solver::pass2_opt::matryoshka::{
     MatryoshkaEvalCtx, eval_joint_matryoshka_and_grad, normalized_tier_weights,
 };
@@ -167,17 +167,16 @@ pub(in crate::solver::pass2_opt) fn eval_tier_prefix_metrics(
     let n = ctx.pairs.aligned_len();
     let q_t = TIER_QUADS[ti];
     let view = materialize_tier_view(model, ti);
-    let buf = eval_model_pass2_audio_with_checkpoints(
+    let (pred_l, pred_r) = eval_model_pass2_audio_pred_only(
         ctx.runner,
         &view,
         &ctx.pairs.in_l[..n],
         &ctx.pairs.in_r[..n],
         q_t,
-        false,
     )?;
-    let bd =
-        ctx.full_loss
-            .eval_and_adjoint(&buf.pred_l, &buf.pred_r, &tier_weights[ti], None, None)?;
+    let bd = ctx
+        .full_loss
+        .eval_and_adjoint(&pred_l, &pred_r, &tier_weights[ti], None, None)?;
     let total = if bd.total.is_finite() {
         bd.total
     } else {

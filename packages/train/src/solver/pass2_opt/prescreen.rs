@@ -11,7 +11,7 @@ use crate::runner::{PrescreenInput, TrainRunner};
 
 use super::super::model::{SonaModelF64, StereoTrainingPairs};
 use super::Pass2OptConfig;
-use super::eval::eval_model_pass2_audio_with_checkpoints;
+use super::eval::eval_model_pass2_audio_pred_only;
 use super::theta::TIER_QUADS;
 use super::varpro_sync::{VarProSyncCtx, materialize_tier_view, refresh_tier_readouts_varpro};
 
@@ -257,16 +257,15 @@ pub(super) fn prescreen_top_k_diverse_with_options(
             cand.w_ro[0][7] = init_w;
         }
         let view = materialize_tier_view(&cand, eval_ti);
-        let buf = eval_model_pass2_audio_with_checkpoints(
+        let (pred_l, pred_r) = eval_model_pass2_audio_pred_only(
             runner,
             &view,
             prefix_pairs.in_l,
             prefix_pairs.in_r,
             q_count,
-            false,
         )?;
         let loss = prefix_loss
-            .eval_and_adjoint(&buf.pred_l, &buf.pred_r, &w0, None, None)?
+            .eval_and_adjoint(&pred_l, &pred_r, &w0, None, None)?
             .total;
         out.push(PrescreenCandidate {
             model: cand,
@@ -294,30 +293,28 @@ pub(super) fn prescreen_top_k_diverse_with_options(
         );
         let mut baseline = seeded_base.clone();
         let view = materialize_tier_view(&baseline, eval_ti);
-        let buf = eval_model_pass2_audio_with_checkpoints(
+        let (pred_l, pred_r) = eval_model_pass2_audio_pred_only(
             runner,
             &view,
             prefix_pairs.in_l,
             prefix_pairs.in_r,
             q_count,
-            false,
         )?;
         let loss = prefix_loss
-            .eval_and_adjoint(&buf.pred_l, &buf.pred_r, &w0, None, None)?
+            .eval_and_adjoint(&pred_l, &pred_r, &w0, None, None)?
             .total;
         if loss.is_finite() {
             let _ = refresh_tier_readouts_varpro(&ctx, &mut baseline, eval_ti, sync_top)?;
             let b_view = materialize_tier_view(&baseline, eval_ti);
-            let b_buf = eval_model_pass2_audio_with_checkpoints(
+            let (b_pred_l, b_pred_r) = eval_model_pass2_audio_pred_only(
                 runner,
                 &b_view,
                 prefix_pairs.in_l,
                 prefix_pairs.in_r,
                 q_count,
-                false,
             )?;
             let b_loss = prefix_loss
-                .eval_and_adjoint(&b_buf.pred_l, &b_buf.pred_r, &w0, None, None)?
+                .eval_and_adjoint(&b_pred_l, &b_pred_r, &w0, None, None)?
                 .total;
             let (keep_model, keep_loss) = if b_loss.is_finite() && b_loss < loss {
                 (baseline, b_loss)
@@ -458,5 +455,50 @@ mod tests {
         assert_eq!(tier_index_for_quads(5), 1);
         assert_eq!(tier_index_for_quads(8), 2);
         assert_eq!(tier_index_for_quads(10), 3);
+
+        // Matryoshka (`eval_ti = 0 != target_ti`), `k_keep = 1` with `has_pass1_modal = true`, and `noise_pair`.
+        let noise = vec![1.0e-5_f64; n];
+        let mut matry_cfg = Pass2OptConfig {
+            num_prescreen_seeds: 4,
+            warmup_frames: 32,
+            active_quads: 10,
+            use_progressive_matryoshka: true,
+            ..Pass2OptConfig::default()
+        };
+        let single_keep = prescreen_top_k_diverse_with_options(
+            &runner,
+            &fir_model,
+            StereoTrainingPairs {
+                in_l: &fir_in_l,
+                in_r: &fir_in_r,
+                target_l: &fir_tgt_l,
+                target_r: &fir_tgt_r,
+            },
+            matry_cfg,
+            1,
+            Some((&noise, &noise)),
+            None,
+        )
+        .unwrap();
+        assert!(!single_keep.is_empty() && single_keep.len() <= 2);
+
+        matry_cfg.active_quads = 4;
+        matry_cfg.use_progressive_matryoshka = false;
+        let single_no_modal = prescreen_top_k_diverse_with_options(
+            &runner,
+            &base,
+            StereoTrainingPairs {
+                in_l: &in_l,
+                in_r: &in_r,
+                target_l: &tgt_l,
+                target_r: &tgt_r,
+            },
+            matry_cfg,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(single_no_modal.len(), 1);
     }
 }
