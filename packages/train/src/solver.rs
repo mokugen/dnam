@@ -28,8 +28,8 @@ pub use pass2_opt::{
     run_pass2_optimize_with_repeatability, run_pass2d_joint_ste_qat_with_repeatability,
 };
 pub use pass3_varpro::{
-    Pass3VarProOptions, Pass3VarProReport, WeightedReadoutStem, extract_stat_256d_gram,
-    patch_model_readouts_weighted_cholesky, run_pass3_varpro_readout,
+    HostFirLinearBasis, Pass3VarProOptions, Pass3VarProReport, WeightedReadoutStem,
+    extract_stat_256d_gram, patch_model_readouts_weighted_cholesky, run_pass3_varpro_readout,
     run_pass3_varpro_readout_with_options,
 };
 pub use pass5_emit::{

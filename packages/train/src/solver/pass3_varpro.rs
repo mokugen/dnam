@@ -20,6 +20,7 @@ mod tier_opt_sol;
 pub use cond_metric::{
     PASS3_WARM_START_SLACK_DB, gram_cholesky_cond_est_uplo_u, should_commit_pass3_warm_start,
 };
+pub use features::fir_basis::HostFirLinearBasis;
 pub use stat_and_patch::{
     PatchReadoutOptions, WeightedReadoutStem, extract_stat_256d_gram,
     patch_model_readouts_weighted_cholesky, patch_model_readouts_weighted_cholesky_with_options,

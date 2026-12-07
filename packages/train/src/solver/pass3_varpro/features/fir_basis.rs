@@ -316,7 +316,7 @@ fn build_dc_constraint_vector(
 /// Linear host-rate impulse basis for `48 kHz` FIR columns `[0..prep_len]` matching
 /// `dnam_vm::ConvolverHighSrFirExt` without its nonlinear DC-normalization factor.
 #[derive(Clone, Debug)]
-pub(crate) struct HostFirLinearBasis {
+pub struct HostFirLinearBasis {
     #[cfg(test)]
     sample_rate_hz: f64,
     prep_len: usize,
@@ -330,7 +330,7 @@ pub(crate) struct HostFirLinearBasis {
 impl HostFirLinearBasis {
     /// Builds the linear host-rate basis kernels for `(sample_rate_hz, prep_len)`.
     #[must_use]
-    pub(crate) fn new(sample_rate_hz: f64, prep_len: usize) -> Self {
+    pub fn new(sample_rate_hz: f64, prep_len: usize) -> Self {
         let clamped_prep = prep_len.min(CONVOLVER_MAX_FIR_TAPS);
         let mode = classify_rate_mode(sample_rate_hz);
         if clamped_prep == 0 || matches!(mode, ConvolverHighSrMode::Native48k) {
@@ -409,9 +409,10 @@ impl HostFirLinearBasis {
         }
     }
 
+    /// Returns `true` when the configured host rate matches native `48 kHz`.
     #[inline]
     #[must_use]
-    pub(crate) const fn is_native_48k(&self) -> bool {
+    pub const fn is_native_48k(&self) -> bool {
         matches!(self.mode, ConvolverHighSrMode::Native48k)
     }
 
@@ -503,7 +504,7 @@ impl HostFirLinearBasis {
 
     /// Convolves `input` with the linear host-rate impulse of `48 kHz` FIR column `tap_idx`.
     #[must_use]
-    pub(crate) fn convolve_column(&self, tap_idx: usize, input: &[f64]) -> Vec<f64> {
+    pub fn convolve_column(&self, tap_idx: usize, input: &[f64]) -> Vec<f64> {
         let n = input.len();
         let mut out = vec![0.0_f64; n];
         let Some(ir) = self.kernels.get(tap_idx) else {
@@ -560,11 +561,7 @@ impl HostFirLinearBasis {
 
     /// Pre-compensates `fir_taps[dc_start..k_end]` by `s_out / s_in` so `SonaVm`'s nonlinear DC
     /// normalization evaluates to `m_dc == 1.0`, matching the linear Pass-3 basis (`true` if safe).
-    pub(crate) fn compensate_fir_for_vm_dc_norm(
-        &self,
-        fir_taps: &mut [f64],
-        active_taps: usize,
-    ) -> bool {
+    pub fn compensate_fir_for_vm_dc_norm(&self, fir_taps: &mut [f64], active_taps: usize) -> bool {
         if self.is_native_48k() || self.prep_len == 0 || active_taps <= self.dc_start {
             return true;
         }
@@ -666,7 +663,7 @@ impl HostFirLinearBasis {
     }
 
     /// Gram-backed variant of [`Self::dc_constraint_vector_and_enforce`] for unfactored `uplo='U'` grams.
-    pub(crate) fn dc_constraint_vector_and_enforce_with_gram(
+    pub fn dc_constraint_vector_and_enforce_with_gram(
         &self,
         sol: &mut [f64],
         gram_uplo: &[f64],
