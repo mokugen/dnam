@@ -329,7 +329,7 @@ pub(in crate::solver::pass2_opt) fn init_universal_multiscale_core_quads(
     let w_ro_all_zero = model
         .w_ro
         .iter()
-        .all(|row| row.iter().all(|&w| w.abs() < 1.0e-12));
+        .all(|row| row[..6].iter().all(|&w| w.abs() < 1.0e-12));
     if w_ro_all_zero && pre_conv_enabled {
         for row in &mut model.w_ro[4..8] {
             row[0] = 0.1;
@@ -519,5 +519,20 @@ mod tests {
         let q0_snap = ortho.core_quads[0];
         init_universal_multiscale_core_quads(&mut ortho, 48_000.0);
         assert_eq!(ortho.core_quads[0], q0_snap);
+    }
+
+    #[test]
+    fn test_init_universal_multiscale_core_quads_seeds_pre_conv_with_ortho_direct_s2() {
+        let mut model = SonaModelF64::new(48_000.0);
+        model.pre_conv_u_gain = [1.0, 1.0];
+        model.active_fir_taps = 64;
+        // OrthoSeed populates `w_ro[0][6..8]`; rows `4..8` col `0` must still be seeded to `0.1`.
+        model.w_ro[0][6] = 0.15;
+        model.w_ro[0][7] = 0.15;
+        init_universal_multiscale_core_quads(&mut model, 48_000.0);
+        for row in &model.w_ro[4..8] {
+            assert_eq!(row[0], 0.1);
+        }
+        assert_eq!((model.w_ro[0][6], model.w_ro[0][7]), (0.15, 0.15));
     }
 }

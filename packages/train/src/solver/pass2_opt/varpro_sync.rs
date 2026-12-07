@@ -25,8 +25,9 @@ use super::eval::Pass2EvalBuffers;
 use super::eval::{eval_model_pass2_audio, eval_model_pass2_audio_with_checkpoints};
 use super::theta::{TIER_FIR_TAPS, TIER_KAUTZ, TIER_QUADS};
 use basis::{
-    ChannelReadoutSol, append_fir_cols, append_kautz_cols, extract_kautz_basis_modes,
-    solve_ls_column_system, unpack_core_and_fir_sol,
+    ChannelReadoutSol, append_fir_cols, append_kautz_cols, compute_inverse_rms_sample_weights_f32,
+    extract_kautz_basis_modes, scale_cols_in_place, solve_ls_column_system,
+    unpack_core_and_fir_sol,
 };
 
 /// Shared immutable context for periodic Pass-2 VarPro readout refreshes.
@@ -166,13 +167,24 @@ pub(in crate::solver::pass2_opt::varpro_sync) fn solve_channel_readouts_with_zer
         }
     }
 
+    let sw_f32 = compute_inverse_rms_sample_weights_f32(
+        &ctx.pairs.target_l[w..n],
+        &ctx.pairs.target_r[w..n],
+        view.sample_rate_hz,
+    );
+    scale_cols_in_place(&mut base_feats, 0, &sw_f32);
+
     let existing_fir = if is_right { &view.fir_r } else { &view.fir_l };
     let tgt_slice = if is_right {
         &ctx.pairs.target_r[w..n]
     } else {
         &ctx.pairs.target_l[w..n]
     };
-    let tgts_f32: Vec<f32> = tgt_slice.iter().map(|&v| v as f32).collect();
+    let tgts_f32: Vec<f32> = tgt_slice
+        .iter()
+        .zip(sw_f32.iter())
+        .map(|(&v, &w_i)| (v as f32) * w_i)
+        .collect();
 
     if active_k_indices.is_empty() || active_fir <= KAUTZ_ONSET_FIR_TAPS {
         let feat_dim = base_dim + active_fir + 2 * active_k_indices.len();
@@ -202,6 +214,7 @@ pub(in crate::solver::pass2_opt::varpro_sync) fn solve_channel_readouts_with_zer
                 (w_eff, n_eff, dry_mix, is_right),
             );
         }
+        scale_cols_in_place(&mut base_feats, base_dim * m, &sw_f32);
         let sol = solve_ls_column_system(
             ctx.runner,
             &base_feats,
@@ -261,6 +274,7 @@ pub(in crate::solver::pass2_opt::varpro_sync) fn solve_channel_readouts_with_zer
         (w_eff, n_eff, dry_mix, is_right),
     );
     let s1_dim = base_dim + s1_fir + 2 * active_k_indices.len();
+    scale_cols_in_place(&mut base_feats, base_feat_len, &sw_f32);
     let sol1 =
         solve_ls_column_system(ctx.runner, &base_feats, &tgts_f32, &base_anchors, m, s1_dim)?;
     base_feats.truncate(base_feat_len);
@@ -281,7 +295,7 @@ pub(in crate::solver::pass2_opt::varpro_sync) fn solve_channel_readouts_with_zer
                 k_sum +=
                     2.0 * (kautz_c_re[pos] * modes[pos].0[t] - kautz_c_im[pos] * modes[pos].1[t]);
             }
-            (tgt_slice[i] - dry_mix * k_sum) as f32
+            ((tgt_slice[i] - dry_mix * k_sum) as f32) * sw_f32[i]
         })
         .collect();
 
@@ -293,6 +307,7 @@ pub(in crate::solver::pass2_opt::varpro_sync) fn solve_channel_readouts_with_zer
         active_fir,
         (w_eff, n_eff, dry_mix),
     );
+    scale_cols_in_place(&mut base_feats, base_feat_len, &sw_f32);
     let s2_dim = base_dim + active_fir;
     let sol2 = solve_ls_column_system(
         ctx.runner,
@@ -753,5 +768,95 @@ mod tests {
             pre_after_refresh > 0.005,
             "expected pre_conv w_ro > 0.005 after refresh, got pre_after_refresh={pre_after_refresh}"
         );
+    }
+
+    fn solve_mono_test(
+        runner: &TrainRunner,
+        model: &SonaModelF64,
+        in_s: &[f64],
+        tgt_s: &[f64],
+        warmup: usize,
+    ) -> ChannelReadoutSol {
+        let buf =
+            eval_model_pass2_audio_with_checkpoints(runner, model, in_s, in_s, 4, false).unwrap();
+        let (pre_l, _) = reconstruct_pre_conv_stereo(model, &buf, 4);
+        let pairs = StereoTrainingPairs {
+            in_l: in_s,
+            in_r: in_s,
+            target_l: tgt_s,
+            target_r: tgt_s,
+        };
+        let loss = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
+            pairs,
+            None,
+            None,
+            UattLossConfig {
+                sample_rate_hz: model.sample_rate_hz,
+                warmup,
+                ..UattLossConfig::default()
+            },
+        )
+        .unwrap();
+        let ctx = VarProSyncCtx {
+            runner,
+            pairs,
+            loss_eval: &loss,
+            weights: UattLossWeights::homotopy_at(1.0),
+            warmup,
+        };
+        solve_channel_readouts(&ctx, model, &buf, &pre_l, false, 0).unwrap()
+    }
+
+    #[test]
+    fn test_solve_channel_readouts_envelope_weighted_multilevel_and_silence() {
+        use core::f64::consts::TAU;
+
+        let (runner, sr, n, warmup) = (TrainRunner::cpu(), 48_000.0_f64, 2_048_usize, 64_usize);
+        let q_amp = 10.0_f64.powf(-25.0 / 20.0);
+        let in_l: Vec<f64> = (0..n)
+            .map(|t| {
+                let amp = if t < n / 2 { q_amp } else { 1.0 };
+                let sec = (t as f64) / sr;
+                let prn = (((t as f64) * 12.989_8).sin() * 43_758.545_3).fract() - 0.5;
+                amp * (0.5 * (TAU * 300.0 * sec).sin() + 0.3 * (TAU * 1_100.0 * sec).sin() + prn)
+            })
+            .collect();
+        let mut oracle = SonaModelF64::new(sr);
+        oracle.pre_conv_u_gain = [1.0, 1.0];
+        oracle.direct_s2_u_gain = [0.75, 0.75];
+        oracle.active_fir_taps = 16;
+        oracle.fir_l[3] = 0.20;
+        oracle.fir_r[3] = 0.20;
+        let tgt_buf = eval_model_pass2_audio(&runner, &oracle, &in_l, &in_l, 4).unwrap();
+        let mut model = oracle.clone();
+        model.direct_s2_u_gain = [0.0; 2];
+        model.fir_l = [0.0; NUM_FIR_TAPS_ULTRA];
+        model.fir_r = [0.0; NUM_FIR_TAPS_ULTRA];
+        let sol = solve_mono_test(&runner, &model, &in_l, &tgt_buf.pred_l, warmup);
+        assert!((sol.direct_s2_u + sol.fir[0] - 0.75).abs() < 1.0e-3);
+        assert!((sol.fir[3] - 0.20).abs() < 1.0e-3);
+
+        let zeros = vec![0.0_f64; n];
+        let sol_z = solve_mono_test(&runner, &model, &in_l, &zeros, warmup);
+        assert!(sol_z.direct_s2_u.is_finite() && sol_z.direct_s2_hp.is_finite());
+        assert!(sol_z.fir.iter().all(|v| v.is_finite()));
+        assert!(
+            sol_z
+                .w_ro_6_to_11
+                .iter()
+                .all(|r| r.iter().all(|v| v.is_finite()))
+        );
+    }
+
+    #[test]
+    fn test_solve_channel_readouts_short_window_m8_does_not_panic() {
+        let (runner, sr, n, warmup) = (TrainRunner::cpu(), 48_000.0_f64, 72_usize, 64_usize);
+        let in_s: Vec<f64> = (0..n).map(|t| (0.1 * (t as f64)).sin()).collect();
+        let mut model = SonaModelF64::new(sr);
+        model.pre_conv_u_gain = [1.0, 1.0];
+        model.active_fir_taps = 4;
+        let sol = solve_mono_test(&runner, &model, &in_s, &in_s, warmup);
+        assert!(sol.direct_s2_u.is_finite() && sol.fir.iter().all(|v| v.is_finite()));
+        assert!(compute_inverse_rms_sample_weights_f32(&[], &[], sr).is_empty());
     }
 }
