@@ -520,6 +520,60 @@ impl MinPhaseErbletBank {
         Ok(())
     }
 
+    /// Evaluates exact single-band complex spectrum window `(u_re_out[..k_len], u_im_out[..k_len])`
+    /// on bins `[k_start..k_start + k_len]` for `grad_l + grad_r` using one decimated band FFT
+    /// (skipping the other `35` zero bands and the global `n_fft` IFFT).
+    #[allow(clippy::too_many_arguments)]
+    pub fn band_sum_adjoint_to_spec_window(
+        &self,
+        b_idx: usize,
+        band_l_re: &[f64],
+        band_l_im: &[f64],
+        band_r_re: &[f64],
+        band_r_im: &[f64],
+        mp: usize,
+        scale_rms: f64,
+        ws: &mut ErbletWorkspace,
+        u_re_out: &mut [f64],
+        u_im_out: &mut [f64],
+    ) -> Result<(usize, usize), TrainError> {
+        let Some(b) = self.bands.get(b_idx) else {
+            return Err(TrainError::InvalidDimensions {
+                context: "MinPhaseErbletBank::band_sum_adjoint_to_spec_window(band)",
+                expected: self.bands.len(),
+                actual: b_idx,
+            });
+        };
+        if u_re_out.len() < b.k_len || u_im_out.len() < b.k_len {
+            return Err(TrainError::InvalidDimensions {
+                context: "MinPhaseErbletBank::band_sum_adjoint_to_spec_window(out)",
+                expected: b.k_len,
+                actual: u_re_out.len().min(u_im_out.len()),
+            });
+        }
+        let m = b.m_time;
+        let mp_clamped = mp.min(m).min(band_l_re.len()).min(band_r_re.len());
+        let inv_n = 1.0 / (self.n_fft as f64);
+        let scale_band = (2.0 * (m as f64) * inv_n).sqrt() / (m as f64);
+        let plan = &self.band_plans[b.plan_idx].1;
+        let bre = &mut ws.band_re[..m];
+        let bim = &mut ws.band_im[..m];
+        for j in 0..mp_clamped {
+            bre[j] = scale_rms * (band_l_re[j] + band_r_re[j]);
+            bim[j] = scale_rms * (band_l_im[j] + band_r_im[j]);
+        }
+        bre[mp_clamped..m].fill(0.0);
+        bim[mp_clamped..m].fill(0.0);
+        plan.fft_in_place(bre, bim);
+        for i in 0..b.k_len {
+            let (ur, ui) = (bre[i] * scale_band, bim[i] * scale_band);
+            let (gr, gi) = (b.g_re[i], b.g_im[i]);
+            u_re_out[i] = ur * gr + ui * gi;
+            u_im_out[i] = ui * gr - ur * gi;
+        }
+        Ok((b.k_start, b.k_len))
+    }
+
     /// Reverse-mode adjoint mapping global-spectrum gradients only (`grads.spec_{l,r}`) into
     /// `(grad_l_out, grad_r_out)`, skipping all `36` subband FFTs when `!weights.needs_bands()`.
     pub fn backward_global_stereo(

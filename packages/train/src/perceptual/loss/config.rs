@@ -328,7 +328,8 @@ pub fn build_dry_guide_signal(in_l: &[f64], in_r: &[f64], single_input: bool) ->
 /// contexts (`StageTargetEvalContext`, `HybridCtx`, `VarProSyncCtx`, `MatryoshkaEvalCtx`).
 #[derive(Debug)]
 pub struct SharedUattLossEvaluator {
-    inner: std::sync::Mutex<UattLossEvaluator>,
+    pool: std::sync::Mutex<Vec<UattLossEvaluator>>,
+    template: UattLossEvaluator,
     total_len: usize,
     active_mask: [bool; N_DUAL_DOMAINS],
 }
@@ -362,8 +363,10 @@ impl SharedUattLossEvaluator {
         )?;
         let total_len = eval.total_len();
         let active_mask = eval.active_domain_mask();
+        let template = eval.clone();
         Ok(Self {
-            inner: std::sync::Mutex::new(eval),
+            pool: std::sync::Mutex::new(vec![eval]),
+            template,
             total_len,
             active_mask,
         })
@@ -434,6 +437,18 @@ impl SharedUattLossEvaluator {
         self.active_mask
     }
 
+    fn checkout(&self) -> Result<SharedEvaluatorLease<'_>, TrainError> {
+        let mut pool = self.pool.lock().map_err(|_| TrainError::NonFiniteInput {
+            context: "SharedUattLossEvaluator::checkout(mutex poisoned)",
+        })?;
+        let eval = pool.pop();
+        drop(pool);
+        Ok(SharedEvaluatorLease {
+            pool: &self.pool,
+            eval: Some(eval.unwrap_or_else(|| self.template.clone())),
+        })
+    }
+
     /// Evaluates active UATT losses and reverse-mode time gradients through `&self`.
     pub fn eval_and_adjoint(
         &self,
@@ -443,10 +458,10 @@ impl SharedUattLossEvaluator {
         grad_l_out: Option<&mut [f64]>,
         grad_r_out: Option<&mut [f64]>,
     ) -> Result<UattLossBreakdown, TrainError> {
-        let mut guard = self.inner.lock().map_err(|_| TrainError::NonFiniteInput {
-            context: "SharedUattLossEvaluator::eval_and_adjoint(mutex poisoned)",
-        })?;
-        guard.eval_and_adjoint(model_l, model_r, weights, grad_l_out, grad_r_out)
+        let mut lease = self.checkout()?;
+        lease
+            .get_mut()
+            .eval_and_adjoint(model_l, model_r, weights, grad_l_out, grad_r_out)
     }
 
     /// Evaluates the shared forward ERBlet snapshot and `raw` domain losses through `&self`.
@@ -456,10 +471,10 @@ impl SharedUattLossEvaluator {
         model_r: &[f64],
         need_bands: bool,
     ) -> Result<super::evaluator::UattForwardSnapshot, TrainError> {
-        let mut guard = self.inner.lock().map_err(|_| TrainError::NonFiniteInput {
-            context: "SharedUattLossEvaluator::eval_forward_snapshot(mutex poisoned)",
-        })?;
-        guard.eval_forward_snapshot(model_l, model_r, need_bands)
+        let mut lease = self.checkout()?;
+        lease
+            .get_mut()
+            .eval_forward_snapshot(model_l, model_r, need_bands)
     }
 
     /// Evaluates weighted breakdown and optional time-domain gradients from a [`super::evaluator::UattForwardSnapshot`].
@@ -470,10 +485,31 @@ impl SharedUattLossEvaluator {
         grad_l_out: Option<&mut [f64]>,
         grad_r_out: Option<&mut [f64]>,
     ) -> Result<UattLossBreakdown, TrainError> {
-        let mut guard = self.inner.lock().map_err(|_| TrainError::NonFiniteInput {
-            context: "SharedUattLossEvaluator::eval_adjoint_from_snapshot(mutex poisoned)",
-        })?;
-        guard.eval_adjoint_from_snapshot(snapshot, weights, grad_l_out, grad_r_out)
+        let mut lease = self.checkout()?;
+        lease
+            .get_mut()
+            .eval_adjoint_from_snapshot(snapshot, weights, grad_l_out, grad_r_out)
+    }
+}
+
+struct SharedEvaluatorLease<'a> {
+    pool: &'a std::sync::Mutex<Vec<UattLossEvaluator>>,
+    eval: Option<UattLossEvaluator>,
+}
+
+impl SharedEvaluatorLease<'_> {
+    fn get_mut(&mut self) -> &mut UattLossEvaluator {
+        self.eval.as_mut().expect("leased evaluator")
+    }
+}
+
+impl Drop for SharedEvaluatorLease<'_> {
+    fn drop(&mut self) {
+        if let Some(eval) = self.eval.take()
+            && let Ok(mut pool) = self.pool.lock()
+        {
+            pool.push(eval);
+        }
     }
 }
 
@@ -567,6 +603,45 @@ mod tests {
         assert!(bd_mse.mse > 0.0 && (bd_mse.total - bd_mse.mse).abs() < 1e-12);
         assert!(bd_mse.raw.mse > 0.0);
         assert!(gl[16..].iter().any(|&v| v != 0.0));
+
+        let shared_ref = &shared;
+        let w_full = UattLossWeights::homotopy_at(1.0);
+        let mut ref_gl = vec![0.0_f64; n];
+        let mut ref_gr = vec![0.0_f64; n];
+        let ref_bd = shared_ref
+            .eval_and_adjoint(&ml, &mr, &w_full, Some(&mut ref_gl), Some(&mut ref_gr))
+            .expect("ref full eval");
+        let ml_s = &ml;
+        let mr_s = &mr;
+        let w_ref = &w_full;
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(move || {
+                        let mut tl_g = vec![0.0_f64; n];
+                        let mut tr_g = vec![0.0_f64; n];
+                        let bd = shared_ref
+                            .eval_and_adjoint(ml_s, mr_s, w_ref, Some(&mut tl_g), Some(&mut tr_g))
+                            .expect("concurrent eval");
+                        (bd, tl_g, tr_g)
+                    })
+                })
+                .collect();
+            for h in handles {
+                let (bd, tl_g, tr_g) = h.join().expect("join");
+                assert_eq!(bd.total.to_bits(), ref_bd.total.to_bits());
+                assert!(
+                    tl_g.iter()
+                        .zip(&ref_gl)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                );
+                assert!(
+                    tr_g.iter()
+                        .zip(&ref_gr)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                );
+            }
+        });
     }
 
     #[test]

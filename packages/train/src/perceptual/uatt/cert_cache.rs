@@ -331,6 +331,41 @@ impl UattCertTargetCache {
             .backward_stereo(&self.grads_scratch, &mut self.ws, grad_l_out, grad_r_out)
     }
 
+    /// Computes exact spectral-domain adjoint window `(u_re_out, u_im_out)` on
+    /// `[k_start..k_start + k_len]` for `grad_l + grad_r` of `sqrt(band_power + bf_tot)`.
+    pub fn erb36_band_rms_adjoint_spec_window(
+        &mut self,
+        b_idx: usize,
+        band_power: f64,
+        u_re_out: &mut [f64],
+        u_im_out: &mut [f64],
+    ) -> Result<(usize, usize), TrainError> {
+        let nb = self.bank.bands.len().min(N_ERB_BANDS);
+        if b_idx >= nb {
+            return Err(TrainError::InvalidDimensions {
+                context: "UattCertTargetCache::erb36_band_rms_adjoint_spec_window(band)",
+                expected: nb,
+                actual: b_idx,
+            });
+        }
+        let mp = self.bank.bands[b_idx].m_phys;
+        let bf_tot = self.band_floors[b_idx] * (mp as f64);
+        let r_b = (band_power + bf_tot).sqrt().max(1.0e-18);
+        let scale = 0.5 / r_b;
+        self.bank.band_sum_adjoint_to_spec_window(
+            b_idx,
+            &self.model_out.bands_l_re[b_idx],
+            &self.model_out.bands_l_im[b_idx],
+            &self.model_out.bands_r_re[b_idx],
+            &self.model_out.bands_r_im[b_idx],
+            mp,
+            scale,
+            &mut self.ws,
+            u_re_out,
+            u_im_out,
+        )
+    }
+
     /// Evaluates fast certification metrics using the cached deterministic baseline (zero clone/alloc).
     pub fn eval_fast_cert_cached(
         &mut self,
