@@ -26,6 +26,7 @@ pub const MAX_INTER_TIER_LU_DRIFT: f64 = 0.05;
 
 pub(super) type StereoRender = (Vec<f64>, Vec<f64>);
 
+#[derive(Clone)]
 pub(super) struct TierRenderBundle {
     pub stripped: [Vec<u8>; 4],
     pub renders: [StereoRender; 4],
@@ -371,7 +372,11 @@ pub(super) fn snap_prev_tier_delta_fp16_band(model: &mut SonaModelF64, tier_idx:
     );
     model.tier_overrides[prev_idx] = Some(Box::new(prev_pfx));
     model.prefix_override_needed[prev_idx] = true;
-    zero_tier_delta_weights(model, tier_idx);
+    if tier_idx < 3 && (tier_idx + 1..=3).any(|u| model.tier_overrides[u].is_none()) {
+        super::monotone::isolate_tier_delta_zero_to_prev_prefix(model, tier_idx);
+    } else {
+        zero_tier_delta_weights(model, tier_idx);
+    }
     true
 }
 

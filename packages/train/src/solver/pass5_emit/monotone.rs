@@ -7,118 +7,35 @@ mod uatt_check;
 
 use crate::error::TrainError;
 
-use super::super::model::{SonaModelF64, TierReadoutPrefixF64};
-use super::certify::{
-    has_prefix_overrides, snap_prev_tier_delta_fp16_band, zero_tier_delta_weights,
+use super::super::model::SonaModelF64;
+use super::certify::{has_prefix_overrides, zero_tier_delta_weights};
+pub(super) use helpers::isolate_tier_delta_zero_to_prev_prefix;
+use helpers::{
+    MonotoneCheckAcc, align_all_upper_tiers_to_lite_f32_prefix, apply_dirty_eval_and_update,
+    has_nonzero_tier_tiles_or_transport, try_snap_prev_wire_f32_delta_band,
+    try_zero_tier_tiles_and_transport,
 };
 pub(super) use helpers::{MonotoneEvalCtx, MonotoneState, re_eval_with_ctx};
-use helpers::{commit_dirty_eval, re_eval_dirty_tiers_no_reanchor};
-use uatt_check::{TierUattSummaries, UattPairCheckers, pair_monotone_from_summaries};
-
-/// When every upper tier (`1..=3`) falls back to `Lite`, aligns the shared `F32` convolver prefix
-/// (`fir[..32]`, `kautz[..8]`) and restores unsnapped `ov0` copies on `tier_overrides[1..=3]`
-/// (zeroed above `Lite`) so `SONA_META_CONVOLVER_PREFIX_OVERRIDES` clears cleanly and `Full..Ultra`
-/// match `Lite` bit-for-bit without `fp16` quantization loss.
-fn align_all_upper_tiers_to_lite_f32_prefix(model: &mut SonaModelF64, ov0: &TierReadoutPrefixF64) {
-    model.fir_l[..32].copy_from_slice(&ov0.fir_l[..32]);
-    model.fir_r[..32].copy_from_slice(&ov0.fir_r[..32]);
-    for (k, kz) in model.kautz.iter_mut().enumerate().take(8) {
-        kz.b_gamma = ov0.kautz_b_gamma[k];
-        kz.c_re_l = ov0.kautz_c_re_l[k];
-        kz.c_im_l = ov0.kautz_c_im_l[k];
-        kz.c_re_r = ov0.kautz_c_re_r[k];
-        kz.c_im_r = ov0.kautz_c_im_r[k];
-    }
-    for (ti, slot) in model.tier_overrides.iter_mut().enumerate().skip(1) {
-        let mut copy = ov0.clone();
-        let lane_start = match ti {
-            1 => 16,
-            2 => 24,
-            _ => 32,
-        };
-        for lane in &mut copy.w_ro[lane_start..] {
-            *lane = [0.0; 12];
-        }
-        copy.fir_l[32..].fill(0.0);
-        copy.fir_r[32..].fill(0.0);
-        copy.kautz_c_re_l[8..].fill(0.0);
-        copy.kautz_c_im_l[8..].fill(0.0);
-        copy.kautz_c_re_r[8..].fill(0.0);
-        copy.kautz_c_im_r[8..].fill(0.0);
-        *slot = Some(Box::new(copy));
-    }
-}
-
-/// When `t in 2..=3` still violates `pair_monotone[t]` or `uatt_ok[t]` after
-/// `zero_tier_delta_weights(model, t)` while `SONA_META_CONVOLVER_PREFIX_OVERRIDES` is active,
-/// snaps only tier `t - 1`'s own wire-`F32` delta band (`t == 2`: `[32..48]` / `[8..12]`;
-/// `t == 3`: `[48..96]` / `[12..24]`), re-evaluates `(t - 1, t)`, and commits iff both
-/// `t - 1` and `t` satisfy pair monotonicity.
-fn try_snap_prev_wire_f32_delta_band(
-    model: &mut SonaModelF64,
-    t: usize,
-    eval: &MonotoneEvalCtx<'_>,
-    checkers: Option<&UattPairCheckers>,
-    state: &mut MonotoneState,
-    uatt_sums: &mut Option<TierUattSummaries>,
-    uatt_ok: &mut [bool; 4],
-) -> Result<(), TrainError> {
-    if !(t == 2 || t == 3) || !has_prefix_overrides(model) {
-        return Ok(());
-    }
-    let prev_model = model.clone();
-    if !snap_prev_tier_delta_fp16_band(model, t) {
-        return Ok(());
-    }
-    let mut retry_mask = (1_u8 << (t - 1)) | (1_u8 << t);
-    for u in (t + 1)..=3 {
-        if model.tier_overrides[u].is_none() {
-            retry_mask |= 1_u8 << u;
-        }
-    }
-    let res = re_eval_dirty_tiers_no_reanchor(model, eval, state, retry_mask)?;
-    let mut cand_sums = uatt_sums.clone();
-    if let (Some(chk), Some(sums)) = (checkers, cand_sums.as_mut()) {
-        for (ti, slot) in res.dirty_renders.iter().enumerate() {
-            if let Some(render) = slot.as_ref() {
-                sums[ti] = chk.evaluate_tier(ti, render)?;
-            }
-        }
-    }
-    let cand_uatt_ok = cand_sums
-        .as_ref()
-        .map_or([true; 4], pair_monotone_from_summaries);
-    let accept = res.cert.pair_monotone[t - 1]
-        && res.cert.pair_monotone[t]
-        && cand_uatt_ok[t - 1]
-        && cand_uatt_ok[t];
-    if accept {
-        *uatt_sums = cand_sums;
-        *uatt_ok = cand_uatt_ok;
-        commit_dirty_eval(state, res)?;
-    } else {
-        *model = prev_model;
-    }
-    Ok(())
-}
+use uatt_check::{UattPairCheckers, pair_monotone_from_summaries};
 
 /// Enforces adjacent-tier monotonicity across `(t - 1, t)` for `t in 1..=3` in strictly increasing
-/// order via single-pass deterministic `alpha = 0.0` zero-fallback (`zero_tier_delta_weights`).
+/// order via single-pass deterministic `alpha = 0.0` zero-fallback (`zero_tier_delta_weights` /
+/// `isolate_tier_delta_zero_to_prev_prefix`).
 ///
 /// Lower tiers `0..t` (`Lite` included) remain strictly immutable, and `t == 3` (`Ultra`)
 /// fallback copies `tier_gain_trim[2]` without re-anchoring `0..=2`.
 pub(super) fn enforce_monotone_tiers_non_destructive(
     model: &mut SonaModelF64,
     eval: &MonotoneEvalCtx<'_>,
-    mut state: MonotoneState,
+    state: MonotoneState,
 ) -> Result<MonotoneState, TrainError> {
     let checkers = UattPairCheckers::try_new(eval, model.sample_rate_hz, eval.repeatability);
-    let mut uatt_sums = if let Some(ref chk) = checkers {
+    let uatt_sums = if let Some(ref chk) = checkers {
         Some(chk.evaluate_all_tiers(&state.final_bundle.renders)?)
     } else {
         None
     };
-    let mut uatt_ok = uatt_sums
+    let uatt_ok = uatt_sums
         .as_ref()
         .map_or([true; 4], pair_monotone_from_summaries);
 
@@ -126,79 +43,66 @@ pub(super) fn enforce_monotone_tiers_non_destructive(
         return Ok(state);
     }
 
+    let mut acc = MonotoneCheckAcc {
+        eval,
+        checkers: checkers.as_ref(),
+        state,
+        uatt_sums,
+        uatt_ok,
+    };
+
     let mut fell_back = [false; 4];
     for t in 1..=3 {
-        if state.cert.pair_monotone[t] && uatt_ok[t] {
+        if acc.state.cert.pair_monotone[t] && acc.uatt_ok[t] {
             continue;
         }
         fell_back[t] = true;
-        zero_tier_delta_weights(model, t);
+        let had_prefix_overrides = has_prefix_overrides(model);
+        let use_isolate = t < 3 && (t + 1..=3).any(|u| model.tier_overrides[u].is_none());
+        let cleared_shared_tiles_or_transport =
+            !use_isolate && t < 3 && has_nonzero_tier_tiles_or_transport(model, t);
+        if use_isolate {
+            isolate_tier_delta_zero_to_prev_prefix(model, t);
+        } else {
+            zero_tier_delta_weights(model, t);
+        }
+        let toggled_prefix_overrides = !had_prefix_overrides && has_prefix_overrides(model);
 
         let mut dirty_mask = 1_u8 << t;
         if t < 3 {
             for u in (t + 1)..=3 {
-                if model.tier_overrides[u].is_none() {
+                if toggled_prefix_overrides
+                    || cleared_shared_tiles_or_transport
+                    || model.tier_overrides[u].is_none()
+                {
                     dirty_mask |= 1_u8 << u;
                 }
             }
         }
+        apply_dirty_eval_and_update(model, dirty_mask, t < 3, &mut acc)?;
 
-        if t < 3 && (dirty_mask & (1_u8 << 3)) != 0 && eval.config.calibrate_lufs_trims {
-            let (b, bdl, c) = re_eval_with_ctx(model, eval)?;
-            state.final_bin = b;
-            state.final_bundle = bdl;
-            state.cert = c;
-            if let Some(ref chk) = checkers {
-                let next_sums = chk.evaluate_all_tiers(&state.final_bundle.renders)?;
-                uatt_ok = pair_monotone_from_summaries(&next_sums);
-                uatt_sums = Some(next_sums);
-            }
-        } else {
-            let res = re_eval_dirty_tiers_no_reanchor(model, eval, &state, dirty_mask)?;
-            if let (Some(chk), Some(prev_sums)) = (checkers.as_ref(), uatt_sums.as_mut()) {
-                for (ti, slot) in res.dirty_renders.iter().enumerate() {
-                    if let Some(render) = slot.as_ref() {
-                        prev_sums[ti] = chk.evaluate_tier(ti, render)?;
-                    }
-                }
-                uatt_ok = pair_monotone_from_summaries(prev_sums);
-            }
-            commit_dirty_eval(&mut state, res)?;
+        if !(acc.state.cert.pair_monotone[t] && acc.uatt_ok[t]) {
+            try_snap_prev_wire_f32_delta_band(model, t, &mut acc)?;
         }
-        if !(state.cert.pair_monotone[t] && uatt_ok[t]) {
-            try_snap_prev_wire_f32_delta_band(
-                model,
-                t,
-                eval,
-                checkers.as_ref(),
-                &mut state,
-                &mut uatt_sums,
-                &mut uatt_ok,
-            )?;
+        if !(acc.state.cert.pair_monotone[t] && acc.uatt_ok[t]) {
+            try_zero_tier_tiles_and_transport(model, t, &mut acc)?;
         }
     }
 
     if fell_back == [false, true, true, true]
-        && !model.prefix_override_needed[1..].iter().any(|&v| v)
         && let Some(ov0) = model.tier_overrides[0].as_deref().cloned()
     {
         align_all_upper_tiers_to_lite_f32_prefix(model, &ov0);
-        let res = re_eval_dirty_tiers_no_reanchor(model, eval, &state, 0b1110)?;
-        if let (Some(chk), Some(prev_sums)) = (checkers.as_ref(), uatt_sums.as_mut()) {
-            for (ti, slot) in res.dirty_renders.iter().enumerate() {
-                if let Some(render) = slot.as_ref() {
-                    prev_sums[ti] = chk.evaluate_tier(ti, render)?;
-                }
-            }
-            uatt_ok = pair_monotone_from_summaries(prev_sums);
-        }
-        commit_dirty_eval(&mut state, res)?;
+        model.prefix_override_needed[1..].fill(false);
+        let lite_trim = model.tier_gain_trim[0];
+        model.tier_gain_trim[1..].fill(lite_trim);
+        apply_dirty_eval_and_update(model, 0b1110, false, &mut acc)?;
     }
 
     for t in 1..4 {
-        state.cert.pair_monotone[t] &= uatt_ok[t];
+        acc.state.cert.pair_monotone[t] &= acc.uatt_ok[t];
     }
-    Ok(state)
+    Ok(acc.state)
 }
 
 #[cfg(test)]
@@ -526,5 +430,371 @@ mod tests {
             cert.tier_reports[2].phase_lock_db,
             cert.tier_reports[1].phase_lock_db
         );
+    }
+
+    #[test]
+    fn test_shared_prefix_full_fallback_preserves_pro_and_ultra() {
+        let n = 1_024_usize;
+        let sr = 48_000.0_f64;
+        let tau = core::f64::consts::TAU;
+        let centers = crate::losses::ltas::canonical_ltas_33_centers_hz();
+        let in_l: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = (i as f64) / sr;
+                let mut s = 0.22 * (tau * 100.0 * t).sin() + 0.22 * (tau * 6_000.0 * t).cos();
+                for (b, &fc) in centers.iter().enumerate() {
+                    s += 0.015 * (tau * fc * t + 0.37 * (b as f64)).sin();
+                }
+                s
+            })
+            .collect();
+        let in_r = in_l.clone();
+
+        let mut model = SonaModelF64::new(sr);
+        model.active_fir_taps = 128;
+        model.pre_conv_u_gain = [1.0, 1.0];
+        model.direct_s2_u_gain = [0.55, 0.55];
+        model.fir_l[36] = -0.35;
+        model.fir_r[36] = -0.35;
+        model.fir_l[52] = 0.45;
+        model.fir_r[52] = 0.45;
+        model.fir_l[100] = 0.08;
+        model.fir_r[100] = 0.08;
+        assert!(model.tier_overrides.iter().all(Option::is_none));
+
+        let mut teacher = model.clone();
+        let (_, teacher_bundle, _) = re_eval(
+            &mut teacher,
+            &in_l,
+            &in_r,
+            &in_l,
+            &in_r,
+            128,
+            Pass5EmitConfig::default(),
+        )
+        .expect("teacher render");
+        let tgt_l = teacher_bundle.renders[3].0.clone();
+        let tgt_r = teacher_bundle.renders[3].1.clone();
+
+        let init_cert = re_eval(
+            &mut model,
+            &in_l,
+            &in_r,
+            &tgt_l,
+            &tgt_r,
+            128,
+            Pass5EmitConfig::default(),
+        )
+        .expect("init cert")
+        .2;
+        assert!(
+            !init_cert.pair_monotone[1],
+            "Full should initially regress vs Lite on LF/HF cancellation"
+        );
+        assert!(init_cert.tier_reports[3].phase_lock_db < -60.0);
+
+        let cert = run_monotone_test(
+            &mut model,
+            &in_l,
+            &in_r,
+            &tgt_l,
+            &tgt_r,
+            Pass5EmitConfig::default(),
+            None,
+        );
+        assert!(cert.pair_monotone[1..].iter().all(|&m| m));
+        assert!(check_adjacent_tier_monotone(&cert.tier_reports));
+        assert!(model.tier_overrides[1].is_some());
+        assert!(model.prefix_override_needed[1]);
+        assert!(model.tier_overrides[2].is_none());
+        assert!(model.tier_overrides[3].is_none());
+        assert_eq!(model.fir_l[36], -0.35);
+        assert!(
+            cert.tier_reports[3].phase_lock_db < -60.0,
+            "Ultra must stay intact (< -60 dB), got {}",
+            cert.tier_reports[3].phase_lock_db
+        );
+    }
+
+    fn test_multitone_signal(n: usize, sr: f64) -> Vec<f64> {
+        let tau = core::f64::consts::TAU;
+        let centers = crate::losses::ltas::canonical_ltas_33_centers_hz();
+        (0..n)
+            .map(|i| {
+                let t = (i as f64) / sr;
+                let mut s = 0.22 * (tau * 100.0 * t).sin() + 0.22 * (tau * 6_000.0 * t).cos();
+                for (b, &fc) in centers.iter().enumerate() {
+                    s += 0.015 * (tau * fc * t + 0.37 * (b as f64)).sin();
+                }
+                s
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_full_fallback_with_transport_quads_recovers_pair_monotone() {
+        let (n, sr) = (1_024_usize, 48_000.0_f64);
+        let in_l = test_multitone_signal(n, sr);
+        let in_r = in_l.clone();
+
+        let mut teacher = SonaModelF64::new(sr);
+        teacher.active_fir_taps = 128;
+        teacher.pre_conv_u_gain = [1.0, 1.0];
+        teacher.direct_s2_u_gain = [0.55, 0.55];
+        let (_, tb, _) = re_eval(
+            &mut teacher,
+            &in_l,
+            &in_r,
+            &in_l,
+            &in_r,
+            128,
+            Pass5EmitConfig::default(),
+        )
+        .unwrap();
+        let (tgt_l, tgt_r) = (&tb.renders[3].0, &tb.renders[3].1);
+
+        // `Full` (`t = 1`) regresses via `transport_quads[1]` while `tier_overrides[2..4] == None`.
+        let mut model_tq = teacher;
+        model_tq.tank_dry_mix = 1.0;
+        model_tq.op_t_wet_scale = 1.0;
+        model_tq.transport_quads[1].delay_samples = [8.0; 4];
+        model_tq.transport_quads[1].input_gains = [0.6; 4];
+        model_tq.transport_quads[1].wet_tap_l = [0.45, -0.25, 0.0, 0.0];
+        model_tq.transport_quads[1].wet_tap_r = [0.45, -0.25, 0.0, 0.0];
+        let cert_tq = run_monotone_test(
+            &mut model_tq,
+            &in_l,
+            &in_r,
+            tgt_l,
+            tgt_r,
+            Pass5EmitConfig::default(),
+            None,
+        );
+        assert!(
+            cert_tq.pair_monotone[1..].iter().all(|&m| m),
+            "Full (t=1) with transport_quads[1] stayed non-monotone after isolate_tier_delta_zero_to_prev_prefix! pair_monotone={:?} reports={:?}",
+            cert_tq.pair_monotone,
+            cert_tq
+                .tier_reports
+                .iter()
+                .map(|r| r.phase_lock_db)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_full_fallback_with_interblock_tiles_recovers_pair_monotone() {
+        let (n, sr) = (1_024_usize, 48_000.0_f64);
+        let in_l = test_multitone_signal(n, sr);
+        let in_r = in_l.clone();
+
+        let mut teacher = SonaModelF64::new(sr);
+        teacher.active_fir_taps = 128;
+        teacher.pre_conv_u_gain = [1.0, 1.0];
+        teacher.direct_s2_u_gain = [0.55, 0.55];
+        let (_, tb, _) = re_eval(
+            &mut teacher,
+            &in_l,
+            &in_r,
+            &in_l,
+            &in_r,
+            128,
+            Pass5EmitConfig::default(),
+        )
+        .unwrap();
+        let (tgt_l, tgt_r) = (&tb.renders[3].0, &tb.renders[3].1);
+
+        // `Full` (`t = 1`) regresses via `tiles[5]` `(0, 3)` feeding into active `Lite` quad 3.
+        let mut model_tile = teacher;
+        model_tile.core_quads[0].in_mid_weight = [1.0; 4];
+        model_tile.core_quads[0].adaa_drive = [1.2; 4];
+        model_tile.core_quads[0].tone_dir = [1.0; 4];
+        model_tile.core_quads[0].out_gain = [1.0; 4];
+        model_tile.core_quads[3].adaa_drive = [1.2; 4];
+        model_tile.core_quads[3].tone_dir = [1.0; 4];
+        model_tile.core_quads[3].out_gain = [1.0; 4];
+        model_tile.w_ro[12] = [0.40; 12];
+        model_tile.tiles[5].w_odd_4x4[0][0] = 2.0;
+        let cert_tile = run_monotone_test(
+            &mut model_tile,
+            &in_l,
+            &in_r,
+            tgt_l,
+            tgt_r,
+            Pass5EmitConfig::default(),
+            None,
+        );
+        assert!(
+            cert_tile.pair_monotone[1..].iter().all(|&m| m),
+            "Full (t=1) with tiles[5] stayed non-monotone! pair_monotone={:?} reports={:?}",
+            cert_tile.pair_monotone,
+            cert_tile
+                .tier_reports
+                .iter()
+                .map(|r| r.phase_lock_db)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_pro_line216_snap_prev_wire_preserves_shared_ultra_when_tier_overrides_3_none() {
+        let n = 1_024_usize;
+        let sr = 48_000.0_f64;
+        let in_l: Vec<f64> = (0..n)
+            .map(|i| 0.30 * ((i as f64) * 0.08).sin() + 0.16 * ((i as f64) * 0.33).cos())
+            .collect();
+        let in_r = in_l.clone();
+        let cfg = Pass5EmitConfig {
+            calibrate_lufs_trims: false,
+            ..Pass5EmitConfig::default()
+        };
+
+        let mut teacher = SonaModelF64::new(sr);
+        teacher.active_fir_taps = 128;
+        teacher.active_kautz_pairs = 32;
+        teacher.pre_conv_u_gain = [1.0, 1.0];
+        teacher.direct_s2_u_gain = [0.55, 0.55];
+        teacher.kautz[8] = crate::solver::model::KautzPairF64 {
+            r_low: 0.85,
+            theta: 0.25,
+            b_gamma: 0.52,
+            c_re_l: 7.0039,
+            c_re_r: 7.0039,
+            ..Default::default()
+        };
+        let (_, tb, _) = re_eval(&mut teacher, &in_l, &in_r, &in_l, &in_r, 128, cfg).unwrap();
+        // `Full` (`renders[1]`) runs `kautz[8]` in `F32`, while `Pro` (`fp16` in `PrefixOverride`)
+        // loses precision on `kautz[8]` and enters line 216 `try_snap_prev_wire_f32_delta_band`.
+        let (tgt_l, tgt_r) = (&tb.renders[1].0, &tb.renders[1].1);
+
+        // Lite differs on tap 10 (`tier_overrides[0] = Some`), Full encodes `kautz[8]` in `F32`,
+        // Pro hits `fp16` quantization on `kautz[8]` PLUS `kautz[12]` regression (triggering isolate +
+        // line 216 `try_snap_prev_wire_f32_delta_band`), while Ultra (`tier_overrides[3] = None`)
+        // cancels `kautz[12]` with `kautz[24]`.
+        let mut model = teacher;
+        model.kautz[12] = crate::solver::model::KautzPairF64 {
+            r_low: 0.85,
+            theta: 0.25,
+            b_gamma: 0.52,
+            c_re_l: 0.10,
+            c_re_r: 0.10,
+            ..Default::default()
+        };
+        model.kautz[24] = crate::solver::model::KautzPairF64 {
+            r_low: 0.85,
+            theta: 0.25,
+            b_gamma: 0.52,
+            c_re_l: -0.10,
+            c_re_r: -0.10,
+            ..Default::default()
+        };
+        let mut ov0 = helpers::build_masked_override_from_model(&model, 0);
+        ov0.fir_l[10] = 0.02;
+        ov0.fir_r[10] = 0.02;
+        ov0.kautz_b_gamma[8..].fill(0.0);
+        model.tier_overrides[0] = Some(Box::new(ov0));
+
+        let cert = run_monotone_test(&mut model, &in_l, &in_r, tgt_l, tgt_r, cfg, None);
+        assert!(cert.pair_monotone[1..].iter().all(|&m| m));
+        assert!(
+            (model.kautz[12].c_re_l - 0.10).abs() < 1.0e-9,
+            "line 216 try_snap_prev_wire_f32_delta_band wiped shared Ultra model.kautz[12]: k12={}",
+            model.kautz[12].c_re_l,
+        );
+    }
+
+    #[test]
+    fn test_all_upper_tiers_fallback_with_ov0_clears_prefix_overrides_unconditionally() {
+        let n = 1_024_usize;
+        let sr = 48_000.0_f64;
+        let in_l: Vec<f64> = (0..n)
+            .map(|i| 0.30 * ((i as f64) * 0.08).sin() + 0.16 * ((i as f64) * 0.33).cos())
+            .collect();
+        let in_r = in_l.clone();
+        let mut tgt_l = vec![0.0_f64; n];
+        for (i, y) in tgt_l.iter_mut().enumerate() {
+            *y = 0.55 * in_l[i]
+                + if i >= 20 {
+                    0.181_234 * in_l[i - 20]
+                } else {
+                    0.0
+                };
+        }
+        let tgt_r = tgt_l.clone();
+
+        let mut model = SonaModelF64::new(sr);
+        model.active_fir_taps = 128;
+        model.direct_s2_u_gain = [0.55, 0.55];
+        model.fir_l[20] = 0.35;
+        model.fir_r[20] = 0.35;
+        let mut ov0 = helpers::build_masked_override_from_model(&model, 0);
+        ov0.fir_l[20] = 0.181_234;
+        ov0.fir_r[20] = 0.181_234;
+        model.tier_overrides[0] = Some(Box::new(ov0.clone()));
+        // Upper tiers stay `None`, so t=1,2 first isolate (`prefix_override_needed = true`),
+        // then all-fallback must still align `1..=3` to `ov0` and clear `prefix_override_needed`.
+        let cert = run_monotone_test(
+            &mut model,
+            &in_l,
+            &in_r,
+            &tgt_l,
+            &tgt_r,
+            Pass5EmitConfig::default(),
+            None,
+        );
+        assert!(check_adjacent_tier_monotone(&cert.tier_reports));
+        assert_eq!(model.prefix_override_needed, [false; 4]);
+        assert_eq!(model.tier_overrides[0].as_deref(), Some(&ov0));
+        for t in 1..4 {
+            assert!(
+                (cert.tier_reports[t].phase_lock_db - cert.tier_reports[0].phase_lock_db).abs()
+                    <= 1.0e-4,
+                "tier {t}={} vs lite={}",
+                cert.tier_reports[t].phase_lock_db,
+                cert.tier_reports[0].phase_lock_db
+            );
+        }
+    }
+
+    #[test]
+    fn test_zero_tier_delta_weights_dirty_mask_refreshes_upper_tiers_with_shared_tiles_or_transport()
+     {
+        let (n, sr) = (1_024_usize, 48_000.0_f64);
+        let in_l = test_multitone_signal(n, sr);
+        let in_r = in_l.clone();
+        let cfg = Pass5EmitConfig::default();
+        let tgt_l: Vec<f64> = in_l.iter().map(|&x| 0.55 * x).collect();
+        let tgt_r = tgt_l.clone();
+
+        let mut model = SonaModelF64::new(sr);
+        model.active_fir_taps = 128;
+        model.direct_s2_u_gain = [0.55, 0.55];
+        model.tank_dry_mix = 1.0;
+        model.op_t_wet_scale = 1.0;
+        model.transport_quads[1].delay_samples = [8.0; 4];
+        model.transport_quads[1].input_gains = [0.6; 4];
+        model.transport_quads[1].wet_tap_l = [0.45, -0.25, 0.0, 0.0];
+        model.transport_quads[1].wet_tap_r = [0.45, -0.25, 0.0, 0.0];
+        model.transport_quads[2] = model.transport_quads[1];
+        model.transport_quads[2].wet_tap_l = [-0.45, 0.25, 0.0, 0.0];
+        model.transport_quads[2].wet_tap_r = [-0.45, 0.25, 0.0, 0.0];
+        materialize_tier_overrides(&mut model);
+        if let Some(ref mut ov1) = model.tier_overrides[1] {
+            ov1.fir_l[20] = 2.0;
+            ov1.fir_r[20] = 2.0;
+        }
+        let cert = run_monotone_test(&mut model, &in_l, &in_r, &tgt_l, &tgt_r, cfg, None);
+        let (_, _, fresh_cert) =
+            re_eval(&mut model, &in_l, &in_r, &tgt_l, &tgt_r, 64, cfg).unwrap();
+        assert_eq!(
+            cert.pair_monotone,
+            fresh_cert.pair_monotone,
+            "stale cert after zero_tier_delta_weights(1) cleared tq[1]: returned={:?} vs fresh={:?}, pro_db={} vs {}",
+            cert.pair_monotone,
+            fresh_cert.pair_monotone,
+            cert.tier_reports[2].phase_lock_db,
+            fresh_cert.tier_reports[2].phase_lock_db
+        );
+        assert!(cert.pair_monotone[1..].iter().all(|&m| m));
     }
 }
