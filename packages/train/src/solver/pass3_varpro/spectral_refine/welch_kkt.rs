@@ -8,6 +8,7 @@ use super::ridge_solve::{
     within_6db_and_bounds_with_fir,
 };
 use crate::linalg::spectral_kkt::{AffineBoxKktProblem, LtasKktConfig, solve_ltas_affine_box_kkt};
+use crate::losses::fft::{PairedFftWorkspace, Radix2FftPlan, paired_real_forward_unwindowed};
 use crate::perceptual::erblet::N_ERB_BANDS;
 use crate::perceptual::is_phase_coherent;
 use crate::perceptual::uatt::{UattCertTargetCache, UattFastCertMetrics};
@@ -18,6 +19,11 @@ const SQP_RHO_SCHEDULE: &[f64] = &[0.25, 1.0, 4.0, 16.0, 64.0, 256.0];
 const TRACK_FRAC_OF_AIM: f64 = 0.65;
 const DYN_ENV_GUARD_SLACK_DB: f64 = 0.02;
 const PHASE_LOCK_GUARD_SLACK_DB: f64 = 0.50;
+const PHASE_LOCK_LTAS_RELAX_BASE_MAX_DB: f64 = -40.0;
+const PHASE_LOCK_LTAS_RELAX_CAND_MAX_DB: f64 = -38.0;
+const PHASE_LOCK_LTAS_RELAX_SLACK_DB: f64 = 2.0;
+const LTAS_RELAX_TRIGGER_DB: f64 = 0.09;
+const LTAS_RELAX_AIM_CAP_DB: f64 = 0.08;
 const _: () = assert!(
     MAX_SQP_ITERS >= 1
         && SQP_RHO_SCHEDULE.len() >= 2
@@ -25,6 +31,11 @@ const _: () = assert!(
         && TRACK_FRAC_OF_AIM < 1.0
         && DYN_ENV_GUARD_SLACK_DB > 0.0
         && PHASE_LOCK_GUARD_SLACK_DB > 0.0
+        && PHASE_LOCK_LTAS_RELAX_BASE_MAX_DB < PHASE_LOCK_LTAS_RELAX_CAND_MAX_DB
+        && PHASE_LOCK_LTAS_RELAX_CAND_MAX_DB <= -34.0
+        && PHASE_LOCK_LTAS_RELAX_SLACK_DB > PHASE_LOCK_GUARD_SLACK_DB
+        && LTAS_RELAX_AIM_CAP_DB > 0.0
+        && LTAS_RELAX_AIM_CAP_DB < LTAS_RELAX_TRIGGER_DB
 );
 
 /// Inputs for full-capture `36-ERB` SQP-KKT polishing of one channel/tier linear readout.
@@ -112,7 +123,8 @@ pub(super) fn eval_total_pred_uatt_metrics(
 }
 
 /// Checks whether candidate UATT metrics preserve dynamics (`+0.02 dB`) and coherent phase lock
-/// (`+0.50 dB` when `phase_coherence > 0.15`).
+/// (`+0.50 dB` default when `phase_coherence > 0.15`, relaxing up to `+2.0 dB` capped at `-38.0 dB`
+/// when `base.phase_lock_db <= -40.0 dB`, `base.tone_ltas_db > 0.09 dB`, and LTAS improves).
 #[inline]
 pub(super) fn preserves_dyn_and_coherent_phase_lock(
     cand: &UattFastCertMetrics,
@@ -126,13 +138,162 @@ pub(super) fn preserves_dyn_and_coherent_phase_lock(
     if cand.dyn_env_db > base.dyn_env_db + DYN_ENV_GUARD_SLACK_DB {
         return false;
     }
-    if is_phase_coherent(phase_coherence)
-        && reg_coherent.iter().any(|&r| r)
-        && cand.phase_lock_db > base.phase_lock_db + PHASE_LOCK_GUARD_SLACK_DB
-    {
-        return false;
+    if is_phase_coherent(phase_coherence) && reg_coherent.iter().any(|&r| r) {
+        let allow_ltas_relax = base.phase_lock_db.is_finite()
+            && base.phase_lock_db <= PHASE_LOCK_LTAS_RELAX_BASE_MAX_DB
+            && base.tone_ltas_db.is_finite()
+            && base.tone_ltas_db > LTAS_RELAX_TRIGGER_DB
+            && cand.tone_ltas_db < base.tone_ltas_db;
+        let max_phase_lock_db = if allow_ltas_relax {
+            (base.phase_lock_db + PHASE_LOCK_LTAS_RELAX_SLACK_DB)
+                .min(PHASE_LOCK_LTAS_RELAX_CAND_MAX_DB)
+        } else {
+            base.phase_lock_db + PHASE_LOCK_GUARD_SLACK_DB
+        };
+        if cand.phase_lock_db > max_phase_lock_db {
+            return false;
+        }
     }
     true
+}
+
+struct ColSpectra {
+    n_fft: usize,
+    half: usize,
+    col_to_nz: Vec<usize>,
+    re_flat: Vec<f64>,
+    im_flat: Vec<f64>,
+}
+
+impl ColSpectra {
+    fn build(plan: &Radix2FftPlan, feats_post: &[f32], m: usize, dim: usize) -> Self {
+        let n_fft = plan.n_fft();
+        let half = n_fft / 2 + 1;
+        let mut nz_cols = Vec::with_capacity(dim);
+        let mut col_to_nz = vec![usize::MAX; dim];
+        for (c, slot) in col_to_nz.iter_mut().enumerate() {
+            let col = &feats_post[c * m..(c + 1) * m];
+            if col.iter().any(|&v| v != 0.0) {
+                *slot = nz_cols.len();
+                nz_cols.push(c);
+            }
+        }
+        let n_nz = nz_cols.len();
+        let mut re_flat = vec![0.0_f64; n_nz * half];
+        let mut im_flat = vec![0.0_f64; n_nz * half];
+        if n_nz == 0 {
+            return Self {
+                n_fft,
+                half,
+                col_to_nz,
+                re_flat,
+                im_flat,
+            };
+        }
+
+        let fill_chunk =
+            |nz_start: usize, pair_cols: &[usize], re_dst: &mut [f64], im_dst: &mut [f64]| {
+                let mut ws = PairedFftWorkspace::new(n_fft);
+                let mut s0 = vec![0.0_f64; m];
+                let mut s1 = vec![0.0_f64; m];
+                let mut k = 0_usize;
+                while k < pair_cols.len() {
+                    let c0 = pair_cols[k];
+                    for (dst, &v) in s0.iter_mut().zip(&feats_post[c0 * m..(c0 + 1) * m]) {
+                        *dst = f64::from(v);
+                    }
+                    let off0 = k * half;
+                    let _ = nz_start;
+                    if k + 1 < pair_cols.len() {
+                        let c1 = pair_cols[k + 1];
+                        for (dst, &v) in s1.iter_mut().zip(&feats_post[c1 * m..(c1 + 1) * m]) {
+                            *dst = f64::from(v);
+                        }
+                        let (r0, r1) = re_dst[off0..off0 + 2 * half].split_at_mut(half);
+                        let (i0, i1) = im_dst[off0..off0 + 2 * half].split_at_mut(half);
+                        paired_real_forward_unwindowed(
+                            plan,
+                            &s0,
+                            Some(&s1),
+                            &mut ws,
+                            (r0, i0),
+                            Some((r1, i1)),
+                        );
+                        k += 2;
+                    } else {
+                        paired_real_forward_unwindowed(
+                            plan,
+                            &s0,
+                            None,
+                            &mut ws,
+                            (
+                                &mut re_dst[off0..off0 + half],
+                                &mut im_dst[off0..off0 + half],
+                            ),
+                            None,
+                        );
+                        k += 1;
+                    }
+                }
+            };
+
+        let n_pairs = n_nz / 2;
+        if n_pairs >= 4 && n_fft >= 4_096 {
+            let workers = std::thread::available_parallelism()
+                .map_or(4, |n| n.get())
+                .clamp(2, 8)
+                .min(n_pairs);
+            let cols_per_worker = (n_pairs.div_ceil(workers)) * 2;
+            let flat_stride = cols_per_worker * half;
+            std::thread::scope(|s| {
+                let mut offset_nz = 0_usize;
+                for ((col_chk, re_chk), im_chk) in nz_cols
+                    .chunks(cols_per_worker)
+                    .zip(re_flat.chunks_mut(flat_stride))
+                    .zip(im_flat.chunks_mut(flat_stride))
+                {
+                    let start_here = offset_nz;
+                    offset_nz += col_chk.len();
+                    s.spawn(move || fill_chunk(start_here, col_chk, re_chk, im_chk));
+                }
+            });
+        } else {
+            fill_chunk(0, &nz_cols, &mut re_flat, &mut im_flat);
+        }
+
+        Self {
+            n_fft,
+            half,
+            col_to_nz,
+            re_flat,
+            im_flat,
+        }
+    }
+
+    #[inline]
+    fn dot_band_window(&self, col: usize, k_start: usize, u_re: &[f64], u_im: &[f64]) -> f64 {
+        let nz = self.col_to_nz[col];
+        if nz == usize::MAX {
+            return 0.0;
+        }
+        let base = nz * self.half;
+        let cre = &self.re_flat[base..base + self.half];
+        let cim = &self.im_flat[base..base + self.half];
+        let n_half = self.n_fft / 2;
+        let max_len = u_re
+            .len()
+            .min(u_im.len())
+            .min(self.half.saturating_sub(k_start));
+        let mut acc = 0.0_f64;
+        for i in 0..max_len {
+            let k = k_start + i;
+            acc += cre[k] * u_re[i];
+            if k != 0 && k != n_half {
+                acc += cim[k] * u_im[i];
+            }
+        }
+        acc
+    }
 }
 
 struct ErbSqpLinearBox {
@@ -147,8 +308,9 @@ fn build_erb_sqp_box_system(
     cur_w: &[f64],
     aim_db: f64,
     tracked_erb: &mut [bool; N_ERB_BANDS],
-    grad_y: &mut [f64],
-    grad_y_r: &mut [f64],
+    col_specs: &ColSpectra,
+    u_re: &mut [f64],
+    u_im: &mut [f64],
 ) -> Option<ErbSqpLinearBox> {
     let dim = cur_w.len();
     let m = p.tgts_post.len();
@@ -186,23 +348,16 @@ fn build_erb_sqp_box_system(
     for b in erb_idx {
         let tgt_r = erb.band_target_rms(b).max(1.0e-18);
         let inv_tgt_r = 1.0 / tgt_r;
-        if erb
-            .accum_erb36_band_rms_adjoint(b, pm[b], grad_y, grad_y_r)
-            .is_err()
-        {
+        let Ok((k_start, k_len)) = erb.erb36_band_rms_adjoint_spec_window(b, pm[b], u_re, u_im)
+        else {
             continue;
-        }
+        };
         let mut dot_cur = 0.0_f64;
-        for c in 0..dim {
-            let col = &p.feats_post[c * m..(c + 1) * m];
-            let g: f64 = col
-                .iter()
-                .zip(grad_y.iter().zip(grad_y_r.iter()))
-                .map(|(&fv, (&gl, &gr))| f64::from(fv) * (gl + gr))
-                .sum();
+        for (c, &w_cur) in cur_w.iter().enumerate().take(dim) {
+            let g = col_specs.dot_band_window(c, k_start, &u_re[..k_len], &u_im[..k_len]);
             let g_rel = g * inv_tgt_r;
             band_rows.push(g_rel);
-            dot_cur += g_rel * cur_w[c];
+            dot_cur += g_rel * w_cur;
         }
         let r_cur_rel = erb.band_model_rms(b, pm[b]) * inv_tgt_r;
         band_const.push(r_cur_rel - dot_cur);
@@ -361,11 +516,17 @@ pub(super) fn polish_weights_erb36_sqp_kkt(p: &ErbSqpParams<'_>) -> Option<(Vec<
     let box_db = (0.55 * p.budget_db)
         .max(p.polish_target_db)
         .min(0.85 * p.budget_db);
-    let aim_db = if init_tilt > 0.80 * p.budget_db {
+    let mut aim_db = if init_tilt > 0.80 * p.budget_db {
         box_db
     } else {
         p.polish_target_db
     };
+    if base_metrics.phase_lock_db.is_finite()
+        && base_metrics.phase_lock_db <= PHASE_LOCK_LTAS_RELAX_BASE_MAX_DB
+        && init_tilt > LTAS_RELAX_TRIGGER_DB
+    {
+        aim_db = aim_db.min(LTAS_RELAX_AIM_CAP_DB);
+    }
     let base_l1: f64 = p.base_w.iter().map(|v| v.abs()).sum();
     let l1_cap = (base_l1 * 1.5 + 1.5).min(MAX_READOUT_L1_NORM);
 
@@ -373,8 +534,15 @@ pub(super) fn polish_weights_erb36_sqp_kkt(p: &ErbSqpParams<'_>) -> Option<(Vec<
     let mut best_sol: Option<(Vec<f64>, f64)> = None;
     let mut best_tilt = init_tilt;
     let mut tracked_erb = [false; N_ERB_BANDS];
-    let mut grad_y = vec![0.0_f64; m];
-    let mut grad_y_r = vec![0.0_f64; m];
+    let (plan_global, max_k_len) = {
+        let erb = p.erb_cache.borrow();
+        let bank = erb.bank();
+        let mk = bank.bands.iter().map(|b| b.k_len).max().unwrap_or(0);
+        (bank.plan_global.clone(), mk)
+    };
+    let col_specs = ColSpectra::build(&plan_global, p.feats_post, m, dim);
+    let mut u_re = vec![0.0_f64; max_k_len];
+    let mut u_im = vec![0.0_f64; max_k_len];
 
     for _sqp_iter in 0..MAX_SQP_ITERS {
         let Some(lin) = build_erb_sqp_box_system(
@@ -382,8 +550,9 @@ pub(super) fn polish_weights_erb36_sqp_kkt(p: &ErbSqpParams<'_>) -> Option<(Vec<
             &cur_w,
             aim_db,
             &mut tracked_erb,
-            &mut grad_y,
-            &mut grad_y_r,
+            &col_specs,
+            &mut u_re,
+            &mut u_im,
         ) else {
             break;
         };
@@ -466,7 +635,7 @@ mod tests {
             .map(|t| (f64::from(raw[t]) - offset[t]) as f32)
             .collect();
 
-        // Check Euler identity on 36-ERB band RMS adjoint.
+        // Check Euler identity and exact Parseval spec-window parity on 36-ERB band RMS adjoint.
         let (tilt0, band_p, _) = {
             let mut erb_ref = erb.borrow_mut();
             eval_total_pred_erb36_tilt_db(&mut erb_ref, &raw, &raw_biased_tgts, &feats, &biased_w)
@@ -474,11 +643,37 @@ mod tests {
         assert!(tilt0 > 2.0, "expected tilted 5kHz band > 2 dB, got {tilt0}");
         let pred = reconstruct_total_pred(&raw, &raw_biased_tgts, &feats, &biased_w, m);
         let (mut gl, mut gr) = (vec![0.0_f64; m], vec![0.0_f64; m]);
+        let (plan_g, max_k) = {
+            let e = erb.borrow();
+            (
+                e.bank().plan_global.clone(),
+                e.bank().bands.iter().map(|b| b.k_len).max().unwrap_or(0),
+            )
+        };
+        let specs = ColSpectra::build(&plan_g, &feats, m, 2);
+        let mut ure = vec![0.0_f64; max_k];
+        let mut uim = vec![0.0_f64; max_k];
         for (b, &bp) in band_p.iter().enumerate() {
             if erb.borrow().band_excited(b) && bp > 1.0e-12 {
                 erb.borrow_mut()
                     .accum_erb36_band_rms_adjoint(b, bp, &mut gl, &mut gr)
                     .unwrap();
+                let (ks, kl) = erb
+                    .borrow_mut()
+                    .erb36_band_rms_adjoint_spec_window(b, bp, &mut ure, &mut uim)
+                    .unwrap();
+                for c in 0..2 {
+                    let td: f64 = feats[c * m..(c + 1) * m]
+                        .iter()
+                        .zip(gl.iter().zip(&gr))
+                        .map(|(&fv, (&a, &d))| f64::from(fv) * (a + d))
+                        .sum();
+                    let ps = specs.dot_band_window(c, ks, &ure[..kl], &uim[..kl]);
+                    assert!(
+                        (td - ps).abs() <= 1.0e-10 * td.abs().max(1.0),
+                        "b={b} c={c} td={td} ps={ps}"
+                    );
+                }
                 let dot: f64 = gl
                     .iter()
                     .zip(&gr)
@@ -541,6 +736,60 @@ mod tests {
             &bad_phase,
             &base_m,
             f64::NAN,
+            [true; 3]
+        ));
+
+        // PhaseLock <= -40 dB with LTAS > 0.09 dB relaxes PhaseLock guard up to +2.0 dB (clamped <= -38.0 dB)
+        // when candidate LTAS strictly improves.
+        let lti_base = UattFastCertMetrics {
+            tone_ltas_db: 0.118,
+            dyn_env_db: 0.05,
+            phase_lock_db: -41.61,
+            macro_phase_lock_db: [-41.61; 3],
+            model_erb_power: [0.0; 36],
+            target_erb_power: [0.0; 36],
+        };
+        let lti_ok = UattFastCertMetrics {
+            tone_ltas_db: 0.075,
+            phase_lock_db: -39.80,
+            ..lti_base
+        };
+        assert!(preserves_dyn_and_coherent_phase_lock(
+            &lti_ok, &lti_base, 1.0, [true; 3]
+        ));
+        let lti_over_cap = UattFastCertMetrics {
+            phase_lock_db: -37.90,
+            ..lti_ok
+        };
+        assert!(!preserves_dyn_and_coherent_phase_lock(
+            &lti_over_cap,
+            &lti_base,
+            1.0,
+            [true; 3]
+        ));
+        let lti_no_ltas_impr = UattFastCertMetrics {
+            tone_ltas_db: 0.120,
+            ..lti_ok
+        };
+        assert!(!preserves_dyn_and_coherent_phase_lock(
+            &lti_no_ltas_impr,
+            &lti_base,
+            1.0,
+            [true; 3]
+        ));
+        let narrow_headroom_base = UattFastCertMetrics {
+            phase_lock_db: -39.50,
+            ..lti_base
+        };
+        let narrow_cand = UattFastCertMetrics {
+            tone_ltas_db: 0.075,
+            phase_lock_db: -38.50,
+            ..lti_base
+        };
+        assert!(!preserves_dyn_and_coherent_phase_lock(
+            &narrow_cand,
+            &narrow_headroom_base,
+            1.0,
             [true; 3]
         ));
     }
