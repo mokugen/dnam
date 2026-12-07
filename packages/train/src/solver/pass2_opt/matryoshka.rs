@@ -3,8 +3,9 @@
 //! (`ref[train.pipeline.backbone-trajectory-opt]`).
 
 pub(super) mod hinge;
+mod wire_snap;
 
-use dnam_kernels::{SONA_V4_INTERBLOCK_TILES, f32_to_fp16, fp16_to_f32};
+use dnam_kernels::SONA_V4_INTERBLOCK_TILES;
 
 use crate::error::TrainError;
 use crate::linalg::adamw::apply_arena_scoped_pcgrad;
@@ -27,6 +28,7 @@ use super::hybrid::windows::STREAMING_CHUNK_FRAMES;
 use super::theta::{TIER_FIR_TAPS, TIER_KAUTZ, TIER_QUADS, ThetaLayout};
 use super::varpro_sync::materialize_tier_view;
 use hinge::compute_monotone_hinge_and_folded_weights;
+pub(super) use wire_snap::{has_prefix_overrides, snap_tier_override_wire_fp16_bands};
 
 /// Canonical Matryoshka log-loss weights across `[Lite, Full, Pro, Ultra]`.
 pub(super) const MATRYOSHKA_TIER_WEIGHTS: [f64; 4] = [0.15, 0.20, 0.25, 0.40];
@@ -148,24 +150,53 @@ pub(super) struct MatryoshkaEvalOutcome {
     pub grad_out: Vec<f64>,
 }
 
-/// Evaluates nested Matryoshka objective $\sum_{t \le T_{\max}} w_t \ln(L_t + 10^{-8})$ over active
-/// tiers `0..=max_tier` and optionally assembles exact (`use_pcgrad = false`) or Arena-Scoped
-/// `PCGrad` (`use_pcgrad = true`) parameter gradients.
-pub(super) fn eval_joint_matryoshka_and_grad(
+struct SingleTierEvalOut {
+    loss: f64,
+    phase_lock_db: f64,
+    raw: UattDomainRawLoss,
+    grad: Vec<f64>,
+}
+
+fn eval_single_matryoshka_tier(
     ctx: &MatryoshkaEvalCtx<'_>,
     model: &SonaModelF64,
+    ti: usize,
     need_grad: bool,
-) -> Result<MatryoshkaEvalOutcome, TrainError> {
-    let mt = ctx.max_tier.min(3);
-    let tier_weights = normalized_tier_weights(mt);
+) -> Result<SingleTierEvalOut, TrainError> {
     let n = ctx.pairs.aligned_len();
     let dim = ctx.layout.dim();
-
-    let mut joint_loss = 0.0_f64;
-    let mut tier_losses = [0.0_f64; 4];
-    let mut tier_phase_lock_db = [0.0_f64; 4];
-    let mut tier_raws = [UattDomainRawLoss::default(); 4];
-    let mut tier_grads: [Vec<f64>; 4] = Default::default();
+    let view = materialize_tier_view(model, ti);
+    let q_t = TIER_QUADS[ti];
+    let k_t = view.active_kautz_pairs.min(TIER_KAUTZ[ti]);
+    let use_streaming = n > STREAMING_CHUNK_FRAMES;
+    let stream_fwd = if use_streaming {
+        Some(eval_macro_capsule_forward_streaming(
+            ctx.runner,
+            &view,
+            &ctx.pairs.in_l[..n],
+            &ctx.pairs.in_r[..n],
+            q_t,
+        )?)
+    } else {
+        None
+    };
+    let mono_buf = if use_streaming {
+        None
+    } else {
+        Some(eval_model_pass2_audio_with_checkpoints(
+            ctx.runner,
+            &view,
+            &ctx.pairs.in_l[..n],
+            &ctx.pairs.in_r[..n],
+            q_t,
+            need_grad,
+        )?)
+    };
+    let (pred_l, pred_r): (&[f64], &[f64]) = match (&stream_fwd, &mono_buf) {
+        (Some(sf), _) => (&sf.pred_l, &sf.pred_r),
+        (_, Some(mb)) => (&mb.pred_l, &mb.pred_r),
+        _ => unreachable!(),
+    };
     let mut gl = if need_grad {
         vec![0.0_f64; n]
     } else {
@@ -176,111 +207,153 @@ pub(super) fn eval_joint_matryoshka_and_grad(
     } else {
         Vec::new()
     };
+    let tw = &ctx.tier_weights[ti];
+    let bd = if need_grad {
+        ctx.loss_eval
+            .eval_and_adjoint(pred_l, pred_r, tw, Some(&mut gl), Some(&mut gr))?
+    } else {
+        ctx.loss_eval
+            .eval_and_adjoint(pred_l, pred_r, tw, None, None)?
+    };
+    let lt = if bd.total.is_finite() {
+        bd.total.max(0.0)
+    } else {
+        1.0e12
+    };
+    let mut grad = Vec::new();
+    if need_grad {
+        let log_scale = 1.0 / (lt + MATRYOSHKA_LOG_EPS);
+        for v in &mut gl {
+            *v *= log_scale;
+        }
+        for v in &mut gr {
+            *v *= log_scale;
+        }
+        let grads = if let Some(ref sf) = stream_fwd {
+            eval_macro_capsule_backward_streaming(
+                ctx.runner,
+                &view,
+                &ctx.pairs.in_l[..n],
+                &ctx.pairs.in_r[..n],
+                sf,
+                &gl,
+                &gr,
+                q_t,
+                k_t,
+            )?
+        } else {
+            let buf = mono_buf.as_ref().expect("mono buf");
+            assemble_pass2_gradients(
+                ctx.runner,
+                &Pass2AdjInput {
+                    model: &view,
+                    in_l: &ctx.pairs.in_l[..n],
+                    in_r: &ctx.pairs.in_r[..n],
+                    buf,
+                    gl: &gl,
+                    gr: &gr,
+                    q_opt: q_t,
+                    k_opt: k_t,
+                },
+            )?
+        };
+        let mut gx = vec![0.0_f64; dim];
+        ctx.layout.write_grad(&view, &grads, &mut gx);
+        grad = if ctx.use_pcgrad
+            && let Some((space, jac)) = ctx.space_jac
+        {
+            let mut gu = vec![0.0_f64; dim];
+            space.pullback_grad(&gx, jac, &mut gu);
+            gu
+        } else {
+            gx
+        };
+    }
+    Ok(SingleTierEvalOut {
+        loss: lt,
+        phase_lock_db: bd.phase_lock_db(),
+        raw: bd.raw,
+        grad,
+    })
+}
 
+/// Evaluates nested Matryoshka objective $\sum_{t \le T_{\max}} w_t \ln(L_t + 10^{-8})$ over active
+/// tiers `0..=max_tier` and optionally assembles exact (`use_pcgrad = false`) or Arena-Scoped
+/// `PCGrad` (`use_pcgrad = true`) parameter gradients.
+pub(super) fn eval_joint_matryoshka_and_grad(
+    ctx: &MatryoshkaEvalCtx<'_>,
+    model: &SonaModelF64,
+    need_grad: bool,
+) -> Result<MatryoshkaEvalOutcome, TrainError> {
+    let mt = ctx.max_tier.min(3);
+    let tier_weights = normalized_tier_weights(mt);
+    let dim = ctx.layout.dim();
+
+    let mut tier_results: [Option<Result<SingleTierEvalOut, TrainError>>; 4] = Default::default();
+    let active_tiers: [usize; 4] = [0, 1, 2, 3];
+    let n_active = active_tiers[..=mt]
+        .iter()
+        .filter(|&&ti| tier_weights[ti] > 0.0)
+        .count();
+    let parallel_tiers = !cfg!(target_arch = "wasm32")
+        && n_active > 1
+        && matches!(
+            ctx.runner.active_backend(),
+            crate::runner::ActiveComputeBackend::CpuSimd { .. }
+        );
+    if parallel_tiers {
+        std::thread::scope(|s| {
+            let mut handles = [None, None, None, None];
+            let mut heaviest_ti: Option<usize> = None;
+            for ti in (0..=mt).rev() {
+                if tier_weights[ti] <= 0.0 {
+                    continue;
+                }
+                if heaviest_ti.is_none() {
+                    heaviest_ti = Some(ti);
+                    continue;
+                }
+                handles[ti] = Some(s.spawn(move || {
+                    let _guard = crate::cpu::core_and_adjoint::enter_parallel_tier();
+                    eval_single_matryoshka_tier(ctx, model, ti, need_grad)
+                }));
+            }
+            if let Some(ti) = heaviest_ti {
+                tier_results[ti] = Some(eval_single_matryoshka_tier(ctx, model, ti, need_grad));
+            }
+            for (ti, h_opt) in handles.into_iter().enumerate() {
+                if let Some(h) = h_opt {
+                    tier_results[ti] = Some(h.join().map_err(|_| TrainError::NonFiniteInput {
+                        context: "eval_joint_matryoshka_and_grad(worker panicked)",
+                    })?);
+                }
+            }
+            Ok::<(), TrainError>(())
+        })?;
+    } else {
+        for ti in (0..=mt).rev() {
+            if tier_weights[ti] <= 0.0 {
+                continue;
+            }
+            tier_results[ti] = Some(eval_single_matryoshka_tier(ctx, model, ti, need_grad));
+        }
+    }
+
+    let mut joint_loss = 0.0_f64;
+    let mut tier_losses = [0.0_f64; 4];
+    let mut tier_phase_lock_db = [0.0_f64; 4];
+    let mut tier_raws = [UattDomainRawLoss::default(); 4];
+    let mut tier_grads: [Vec<f64>; 4] = Default::default();
     for (ti, &wt) in tier_weights.iter().enumerate().take(mt + 1) {
         if wt <= 0.0 {
             continue;
         }
-        let view = materialize_tier_view(model, ti);
-        let q_t = TIER_QUADS[ti];
-        let k_t = view.active_kautz_pairs.min(TIER_KAUTZ[ti]);
-        let use_streaming = n > STREAMING_CHUNK_FRAMES;
-        let stream_fwd = if use_streaming {
-            Some(eval_macro_capsule_forward_streaming(
-                ctx.runner,
-                &view,
-                &ctx.pairs.in_l[..n],
-                &ctx.pairs.in_r[..n],
-                q_t,
-            )?)
-        } else {
-            None
-        };
-        let mono_buf = if use_streaming {
-            None
-        } else {
-            Some(eval_model_pass2_audio_with_checkpoints(
-                ctx.runner,
-                &view,
-                &ctx.pairs.in_l[..n],
-                &ctx.pairs.in_r[..n],
-                q_t,
-                need_grad,
-            )?)
-        };
-        let (pred_l, pred_r): (&[f64], &[f64]) = match (&stream_fwd, &mono_buf) {
-            (Some(sf), _) => (&sf.pred_l, &sf.pred_r),
-            (_, Some(mb)) => (&mb.pred_l, &mb.pred_r),
-            _ => unreachable!(),
-        };
-        let tw = &ctx.tier_weights[ti];
-        let bd = if need_grad {
-            gl.fill(0.0);
-            gr.fill(0.0);
-            ctx.loss_eval
-                .eval_and_adjoint(pred_l, pred_r, tw, Some(&mut gl), Some(&mut gr))?
-        } else {
-            ctx.loss_eval
-                .eval_and_adjoint(pred_l, pred_r, tw, None, None)?
-        };
-        let lt = if bd.total.is_finite() {
-            bd.total.max(0.0)
-        } else {
-            1.0e12
-        };
-        tier_losses[ti] = lt;
-        tier_phase_lock_db[ti] = bd.phase_lock_db();
-        tier_raws[ti] = bd.raw;
-        joint_loss += wt * (lt + MATRYOSHKA_LOG_EPS).ln();
-
-        if need_grad {
-            let log_scale = 1.0 / (lt + MATRYOSHKA_LOG_EPS);
-            for v in &mut gl {
-                *v *= log_scale;
-            }
-            for v in &mut gr {
-                *v *= log_scale;
-            }
-            let grads = if let Some(ref sf) = stream_fwd {
-                eval_macro_capsule_backward_streaming(
-                    ctx.runner,
-                    &view,
-                    &ctx.pairs.in_l[..n],
-                    &ctx.pairs.in_r[..n],
-                    sf,
-                    &gl,
-                    &gr,
-                    q_t,
-                    k_t,
-                )?
-            } else {
-                let buf = mono_buf.as_ref().expect("mono buf");
-                assemble_pass2_gradients(
-                    ctx.runner,
-                    &Pass2AdjInput {
-                        model: &view,
-                        in_l: &ctx.pairs.in_l[..n],
-                        in_r: &ctx.pairs.in_r[..n],
-                        buf,
-                        gl: &gl,
-                        gr: &gr,
-                        q_opt: q_t,
-                        k_opt: k_t,
-                    },
-                )?
-            };
-            let mut gx = vec![0.0_f64; dim];
-            ctx.layout.write_grad(&view, &grads, &mut gx);
-            tier_grads[ti] = if ctx.use_pcgrad
-                && let Some((space, jac)) = ctx.space_jac
-            {
-                let mut gu = vec![0.0_f64; dim];
-                space.pullback_grad(&gx, jac, &mut gu);
-                gu
-            } else {
-                gx
-            };
-        }
+        let out = tier_results[ti].take().expect("active tier result")?;
+        tier_losses[ti] = out.loss;
+        tier_phase_lock_db[ti] = out.phase_lock_db;
+        tier_raws[ti] = out.raw;
+        tier_grads[ti] = out.grad;
+        joint_loss += wt * (out.loss + MATRYOSHKA_LOG_EPS).ln();
     }
 
     let mut grad_out = Vec::new();
@@ -312,83 +385,6 @@ pub(super) fn eval_joint_matryoshka_and_grad(
         tier_raws,
         grad_out,
     })
-}
-
-/// Returns whether `.dnam-bin` serialization activates `SONA_META_CONVOLVER_PREFIX_OVERRIDES`,
-/// matching `pass5_emit::pack::encode_model_to_dnam_bin`.
-#[must_use]
-pub(super) fn has_prefix_overrides(model: &SonaModelF64) -> bool {
-    let lite_differs_from_model = model.tier_overrides[0].as_deref().is_some_and(|t0| {
-        t0.fir_l[..32]
-            .iter()
-            .zip(model.fir_l[..32].iter())
-            .any(|(a, b)| (a - b).abs() > 1.0e-7)
-            || t0.fir_r[..32]
-                .iter()
-                .zip(model.fir_r[..32].iter())
-                .any(|(a, b)| (a - b).abs() > 1.0e-7)
-            || t0.kautz_b_gamma[..8]
-                .iter()
-                .zip(model.kautz.iter().take(8))
-                .any(|(bg, k)| (*bg - k.b_gamma).abs() > 1.0e-7)
-            || t0.kautz_c_re_l[..8]
-                .iter()
-                .zip(model.kautz.iter().take(8))
-                .any(|(c, k)| (*c - k.c_re_l).abs() > 1.0e-7)
-            || t0.kautz_c_im_l[..8]
-                .iter()
-                .zip(model.kautz.iter().take(8))
-                .any(|(c, k)| (*c - k.c_im_l).abs() > 1.0e-7)
-            || t0.kautz_c_re_r[..8]
-                .iter()
-                .zip(model.kautz.iter().take(8))
-                .any(|(c, k)| (*c - k.c_re_r).abs() > 1.0e-7)
-            || t0.kautz_c_im_r[..8]
-                .iter()
-                .zip(model.kautz.iter().take(8))
-                .any(|(c, k)| (*c - k.c_im_r).abs() > 1.0e-7)
-    });
-    model.prefix_override_needed[1..].iter().any(|&v| v) || lite_differs_from_model
-}
-
-#[inline]
-fn snap_fp16_band_wire(v: f64, lo: f32, hi: f32) -> f64 {
-    let x = if v.is_finite() {
-        (v as f32).clamp(lo, hi)
-    } else {
-        0.0
-    };
-    let snapped = fp16_to_f32(f32_to_fp16(if x == 0.0 { 0.0 } else { x }));
-    f64::from(if snapped == 0.0 { 0.0 } else { snapped })
-}
-
-/// Snaps the `.dnam-bin` `PrefixOverride` `fp16` delta bands on a materialized tier view
-/// right after `snap_model_fp16` when `SONA_META_CONVOLVER_PREFIX_OVERRIDES` is active
-/// (`Full`: `fir[16..32]`, `b_gamma[0..8]`, `c[4..8]`; `Pro`: `fir[32..48]`, `b_gamma[0..12]`,
-/// `c[8..12]`; `Ultra`: `fir[48..96]`, `b_gamma[0..24]`, `c[12..24]`), leaving `Lite` (`ti == 0`)
-/// untouched (`F32` wire).
-pub(super) fn snap_tier_override_wire_fp16_bands(tier_view: &mut SonaModelF64, ti: usize) {
-    let (fir_range, bg_end, c_range) = match ti {
-        1 => (16..32, 8, 4..8),
-        2 => (32..48, 12, 8..12),
-        3 => (48..96, 24, 12..24),
-        _ => return,
-    };
-    for i in fir_range {
-        tier_view.fir_l[i] = snap_fp16_band_wire(tier_view.fir_l[i], -16.0, 16.0);
-        tier_view.fir_r[i] = snap_fp16_band_wire(tier_view.fir_r[i], -16.0, 16.0);
-    }
-    for m in 0..bg_end.min(tier_view.kautz.len()) {
-        tier_view.kautz[m].b_gamma = snap_fp16_band_wire(tier_view.kautz[m].b_gamma, 0.0, 8.0);
-    }
-    for k in c_range {
-        if k < tier_view.kautz.len() {
-            tier_view.kautz[k].c_re_l = snap_fp16_band_wire(tier_view.kautz[k].c_re_l, -8.0, 8.0);
-            tier_view.kautz[k].c_im_l = snap_fp16_band_wire(tier_view.kautz[k].c_im_l, -8.0, 8.0);
-            tier_view.kautz[k].c_re_r = snap_fp16_band_wire(tier_view.kautz[k].c_re_r, -8.0, 8.0);
-            tier_view.kautz[k].c_im_r = snap_fp16_band_wire(tier_view.kautz[k].c_im_r, -8.0, 8.0);
-        }
-    }
 }
 
 /// Evaluates the nested 4-tier macro-capsule Matryoshka objective augmented with the stop-gradient
@@ -671,79 +667,89 @@ mod tests {
     }
 
     #[test]
-    fn test_snap_tier_override_wire_fp16_bands_matches_dnam_bin_roundtrip_and_skips_lite() {
-        use super::super::super::pass5_emit::{
-            Pass5EmitConfig, decode_dnam_bin_to_model, encode_model_to_dnam_bin,
-        };
+    fn test_expand_with_tier_overrides_and_hinge_with_wire_snap_and_pcgrad() {
+        use crate::solver::model::TierReadoutPrefixF64;
+
+        let runner = TrainRunner::cpu();
+        let n = 512_usize;
+        let centers = canonical_ltas_33_centers_hz();
+        let in_l: Vec<f64> = (0..n)
+            .map(|t| {
+                let sec = (t as f64) / 48_000.0;
+                centers
+                    .iter()
+                    .step_by(4)
+                    .enumerate()
+                    .map(|(b, &fc)| {
+                        0.05 * (core::f64::consts::TAU * fc * sec + 0.3 * (b as f64)).sin()
+                    })
+                    .sum()
+            })
+            .collect();
+        let tgt_l: Vec<f64> = in_l.iter().map(|&v| 0.7 * v + 0.08 * v * v * v).collect();
 
         let mut model = SonaModelF64::new(48_000.0);
-        model.active_fir_taps = 128;
-        model.active_kautz_pairs = 32;
-        model.prefix_override_needed = [false, true, true, true];
-        for i in 0..128 {
-            model.fir_l[i] = 0.123_456_7 * ((i as f64) + 1.0) * 0.01;
-            model.fir_r[i] = -0.098_765_4 * ((i as f64) + 1.0) * 0.01;
-        }
-        for k in 0..32 {
-            model.kautz[k].r_low = 0.85;
-            model.kautz[k].theta = 0.1 + 0.05 * (k as f64);
-            model.kautz[k].b_gamma = 0.314_159 + 0.01 * (k as f64);
-            model.kautz[k].c_re_l = 0.271_828 + 0.003 * (k as f64);
-            model.kautz[k].c_im_l = -0.141_592 - 0.002 * (k as f64);
-            model.kautz[k].c_re_r = 0.173_205 + 0.004 * (k as f64);
-            model.kautz[k].c_im_r = -0.223_606 - 0.001 * (k as f64);
-        }
-        assert!(has_prefix_overrides(&model));
-        let mut lite_view = materialize_tier_view(&model, 0);
-        snap_model_fp16(&mut lite_view);
-        let lite_before = lite_view.clone();
-        snap_tier_override_wire_fp16_bands(&mut lite_view, 0);
-        assert_eq!(lite_view.fir_l, lite_before.fir_l);
-        assert_eq!(lite_view.fir_r, lite_before.fir_r);
-        assert_eq!(lite_view.kautz, lite_before.kautz);
+        model.core_quads[0].adaa_drive = [1.2, 0.9, 0.7, 0.5];
+        model.w_ro[0][6] = 0.25;
+        model.fir_l[17] = 0.05;
+        model.prefix_override_needed = [false, true, false, false];
+        model.tier_overrides[0] = Some(Box::new(TierReadoutPrefixF64::default()));
+        expand_model_to_tier(&mut model, 1, 1);
+        expand_model_to_tier(&mut model, 0, 1);
+        assert!(model.tier_overrides[1].is_some());
 
-        let wire_bytes = encode_model_to_dnam_bin(&model, Pass5EmitConfig::default()).unwrap();
-        let decoded = decode_dnam_bin_to_model(&wire_bytes).unwrap();
+        let pairs = StereoTrainingPairs {
+            in_l: &in_l,
+            in_r: &in_l,
+            target_l: &tgt_l,
+            target_r: &tgt_l,
+        };
+        let loss_eval = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
+            pairs,
+            None,
+            None,
+            UattLossConfig {
+                sample_rate_hz: 48_000.0,
+                warmup: 32,
+                ..UattLossConfig::default()
+            },
+        )
+        .unwrap();
+        let layout = ThetaLayout::for_tier_from_model(&model, 1, false, false, 128.0);
+        let (theta0, bounds) = layout.pack(&model);
+        let scales = layout.coord_scales(n);
+        let (space, u0) =
+            ScaledCoordSpace::new("hinge_test", &theta0, &bounds, Some(&scales)).unwrap();
+        let mut x0 = vec![0.0; layout.dim()];
+        let mut jac0 = vec![0.0; layout.dim()];
+        space.decode(&u0, &mut x0, &mut jac0);
 
-        for ti in 1..=3_usize {
-            let mut view = materialize_tier_view(&model, ti);
-            snap_model_fp16(&mut view);
-            snap_tier_override_wire_fp16_bands(&mut view, ti);
-            let dec_pfx = decoded.tier_overrides[ti].as_ref().unwrap();
-            let f_cap = TIER_FIR_TAPS[ti];
-            let k_cap = TIER_KAUTZ[ti];
-            assert_eq!(
-                view.fir_l[..f_cap],
-                dec_pfx.fir_l[..f_cap],
-                "tier={ti} fir_l"
-            );
-            assert_eq!(
-                view.fir_r[..f_cap],
-                dec_pfx.fir_r[..f_cap],
-                "tier={ti} fir_r"
-            );
-            for k in 0..k_cap {
-                assert_eq!(
-                    view.kautz[k].b_gamma, dec_pfx.kautz_b_gamma[k],
-                    "tier={ti} k={k} b_gamma"
-                );
-                assert_eq!(
-                    view.kautz[k].c_re_l, dec_pfx.kautz_c_re_l[k],
-                    "tier={ti} k={k} c_re_l"
-                );
-                assert_eq!(
-                    view.kautz[k].c_im_l, dec_pfx.kautz_c_im_l[k],
-                    "tier={ti} k={k} c_im_l"
-                );
-                assert_eq!(
-                    view.kautz[k].c_re_r, dec_pfx.kautz_c_re_r[k],
-                    "tier={ti} k={k} c_re_r"
-                );
-                assert_eq!(
-                    view.kautz[k].c_im_r, dec_pfx.kautz_c_im_r[k],
-                    "tier={ti} k={k} c_im_r"
-                );
-            }
-        }
+        let ctx_pc = MatryoshkaEvalCtx {
+            runner: &runner,
+            pairs,
+            loss_eval: &loss_eval,
+            tier_weights: [UattLossWeights::homotopy_at(0.5); 4],
+            layout: &layout,
+            space_jac: Some((&space, &jac0)),
+            max_tier: 1,
+            use_pcgrad: true,
+        };
+        let out_pc =
+            eval_joint_matryoshka_with_hinge_and_grad(&ctx_pc, &model, true, true).unwrap();
+        assert!(out_pc.joint_loss.is_finite());
+        assert_eq!(out_pc.grad_out.len(), layout.dim());
+        assert!(out_pc.grad_out.iter().all(|v| v.is_finite()));
+
+        let ctx_seq = MatryoshkaEvalCtx {
+            space_jac: None,
+            max_tier: 0,
+            use_pcgrad: false,
+            ..ctx_pc
+        };
+        let out_seq = eval_joint_matryoshka_and_grad(&ctx_seq, &model, true).unwrap();
+        assert_eq!(out_seq.grad_out.len(), layout.dim());
+        let out_hinge_seq =
+            eval_joint_matryoshka_with_hinge_and_grad(&ctx_seq, &model, true, false).unwrap();
+        assert_eq!(out_hinge_seq.grad_out.len(), layout.dim());
     }
 }
