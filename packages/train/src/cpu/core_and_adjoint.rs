@@ -168,14 +168,17 @@ std::thread_local! {
     static PARALLEL_TIER_DEPTH: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct ParallelTierGuard;
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for ParallelTierGuard {
     fn drop(&mut self) {
         PARALLEL_TIER_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[must_use]
 pub(crate) fn enter_parallel_tier() -> ParallelTierGuard {
     PARALLEL_TIER_DEPTH.with(|d| d.set(d.get().saturating_add(1)));

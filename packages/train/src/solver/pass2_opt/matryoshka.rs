@@ -295,48 +295,59 @@ pub(super) fn eval_joint_matryoshka_and_grad(
         .iter()
         .filter(|&&ti| tier_weights[ti] > 0.0)
         .count();
-    let parallel_tiers = !cfg!(target_arch = "wasm32")
-        && n_active > 1
-        && matches!(
-            ctx.runner.active_backend(),
-            crate::runner::ActiveComputeBackend::CpuSimd { .. }
-        );
-    if parallel_tiers {
-        std::thread::scope(|s| {
-            let mut handles = [None, None, None, None];
-            let mut heaviest_ti: Option<usize> = None;
-            for ti in (0..=mt).rev() {
-                if tier_weights[ti] <= 0.0 {
-                    continue;
-                }
-                if heaviest_ti.is_none() {
-                    heaviest_ti = Some(ti);
-                    continue;
-                }
-                handles[ti] = Some(s.spawn(move || {
-                    let _guard = crate::cpu::core_and_adjoint::enter_parallel_tier();
-                    eval_single_matryoshka_tier(ctx, model, ti, need_grad)
-                }));
-            }
-            if let Some(ti) = heaviest_ti {
-                tier_results[ti] = Some(eval_single_matryoshka_tier(ctx, model, ti, need_grad));
-            }
-            for (ti, h_opt) in handles.into_iter().enumerate() {
-                if let Some(h) = h_opt {
-                    tier_results[ti] = Some(h.join().map_err(|_| TrainError::NonFiniteInput {
-                        context: "eval_joint_matryoshka_and_grad(worker panicked)",
-                    })?);
-                }
-            }
-            Ok::<(), TrainError>(())
-        })?;
-    } else {
+    let run_sequential = |results: &mut [Option<Result<SingleTierEvalOut, TrainError>>; 4]| {
         for ti in (0..=mt).rev() {
             if tier_weights[ti] <= 0.0 {
                 continue;
             }
-            tier_results[ti] = Some(eval_single_matryoshka_tier(ctx, model, ti, need_grad));
+            results[ti] = Some(eval_single_matryoshka_tier(ctx, model, ti, need_grad));
         }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let parallel_tiers = n_active > 1
+            && matches!(
+                ctx.runner.active_backend(),
+                crate::runner::ActiveComputeBackend::CpuSimd { .. }
+            );
+        if parallel_tiers {
+            std::thread::scope(|s| {
+                let mut handles = [None, None, None, None];
+                let mut heaviest_ti: Option<usize> = None;
+                for ti in (0..=mt).rev() {
+                    if tier_weights[ti] <= 0.0 {
+                        continue;
+                    }
+                    if heaviest_ti.is_none() {
+                        heaviest_ti = Some(ti);
+                        continue;
+                    }
+                    handles[ti] = Some(s.spawn(move || {
+                        let _guard = crate::cpu::core_and_adjoint::enter_parallel_tier();
+                        eval_single_matryoshka_tier(ctx, model, ti, need_grad)
+                    }));
+                }
+                if let Some(ti) = heaviest_ti {
+                    tier_results[ti] = Some(eval_single_matryoshka_tier(ctx, model, ti, need_grad));
+                }
+                for (ti, h_opt) in handles.into_iter().enumerate() {
+                    if let Some(h) = h_opt {
+                        tier_results[ti] =
+                            Some(h.join().map_err(|_| TrainError::NonFiniteInput {
+                                context: "eval_joint_matryoshka_and_grad(worker panicked)",
+                            })?);
+                    }
+                }
+                Ok::<(), TrainError>(())
+            })?;
+        } else {
+            run_sequential(&mut tier_results);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = n_active;
+        run_sequential(&mut tier_results);
     }
 
     let mut joint_loss = 0.0_f64;
