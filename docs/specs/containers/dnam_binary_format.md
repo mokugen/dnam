@@ -434,7 +434,7 @@ The following table defines the flag-gated decoding rules for all defined bits i
 | `SONA_META_CORE_MODS_PRESENT` | 9 (`0x200`) | Retired in v4.0 (`stage_latent_core_mods_fp16` 2,048 B reclaimed into `GRA`); loaders reject bit 9 set or treat 0 B | Must equal 0 in canonical v4.0 containers |
 | `SONA_META_TRANSPORT_TAP_GAINS` & `SONA_META_TRANSPORT_LFO` | 16 (`0x1_0000`), 20 (`0x10_0000`) | Canonical 1 in v4.0; decoders ALWAYS unpack every extended `TransportQuad` record unconditionally | Unpacks every `TransportQuad` v4 record verbatim regardless of bits 16/20 (`freeze_mix_fp16` clamps to `[0.0, 1.0]`, `sigma_knee_fp16` clamps to `[1e-3, 4.0]` `0x4400`, finite `r_dc` clamps to `[0.95, 0.999995]`, `g_loop` clamps to `[-0.9990, +0.9990]`) |
 | `SONA_META_SENSORY_QUAD` & `SONA_META_GRA_CONTROL_BUS` | 17 (`0x2_0000`), 18 (`0x4_0000`) | Canonical 1 in v4.0; decoders unpack all `SensoryQuad` v4 fields, `crossbar_op_gains_fp16`, and `ControlBus` v4 `GRA` tables unconditionally | `SensoryQuad` decoded unconditionally (`g_vca == 1.0` default); `GRA` bit 18 required in canonical v4.0 |
-| Reserved bits | 0–3, 5–6, 10–15, 19, 21–31 | Must equal 0 in canonical v4.0 containers (bits 0–3 and 6 retired from legacy per-tier OS flags) | Ignored / 0 |
+| Reserved bits | 0–3, 5–6, 12–15, 19, 21–31 | Must equal 0 in canonical v4.0 containers (bits 0–3 and 6 retired from legacy per-tier OS flags) | Ignored / 0 |
 
 **2. SONA Core Element & Delta Binary Blocks (Arena 0..3):**
 
