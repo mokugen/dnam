@@ -17,10 +17,70 @@ use crate::gpu::abi::{
 };
 use crate::runner::types::{FusedCoreScanInput, FusedCoreScanOutput};
 
-/// Deterministic CPU reference implementation of `SONA v4.0` `fused_core_scan_256`.
-pub fn run_fused_core_scan_cpu(
+const PARALLEL_QUAD_MIN_FRAMES: usize = 2_048;
+
+#[allow(clippy::too_many_arguments)]
+fn run_fused_core_scan_quad(
+    core_inputs_q: &[[f32; 4]],
+    params_q: &dnam_kernels::CoreQuadV4ParamsStereo4<GpuVec4>,
+    init_ckpts_q: Option<&[[f32; 4]]>,
+    mut ckpts_q_out: Option<&mut [[f32; 4]]>,
+    feats_q_out: &mut [[f32; 4]],
+    num_frames: usize,
+    num_tiles: usize,
+    tile_start: usize,
+    max_tiles: usize,
+    resuming: bool,
+    is_phs: bool,
+) {
+    let mut state = if resuming {
+        init_ckpts_q.or(ckpts_q_out.as_deref()).map_or_else(
+            CoreQuadV4Block0StateStereo8::<InterleavedStereo8<GpuVec4>>::zero,
+            |ckpts| read_checkpoint(ckpts, 0, num_tiles, tile_start),
+        )
+    } else {
+        CoreQuadV4Block0StateStereo8::<InterleavedStereo8<GpuVec4>>::zero()
+    };
+    for tile in tile_start..max_tiles {
+        if !(resuming && tile == tile_start)
+            && let Some(ckpts) = ckpts_q_out.as_deref_mut()
+        {
+            write_checkpoint(ckpts, 0, num_tiles, tile, &state);
+        }
+        let base_frame = tile * TILE_FRAMES;
+        let end_frame = (base_frame + TILE_FRAMES).min(num_frames);
+        for t in base_frame..end_frame {
+            let in_idx = t * CORE_INPUT_VEC4_STRIDE;
+            let u_vec = InterleavedStereo8::from_lr(
+                GpuVec4::from_array(core_inputs_q[in_idx].map(flush_zero)),
+                GpuVec4::from_array(core_inputs_q[in_idx + 1].map(flush_zero)),
+            );
+            let out = if is_phs {
+                step_core_quad_v4_phs_stereo8(u_vec, &mut state, params_q)
+            } else {
+                step_core_quad_v4_stereo8(u_vec, &mut state.block, params_q)
+            };
+            let (vl, vr) = out.lru_state.into_lr();
+            let (ol, or) = out.o_tilde.into_lr();
+            let (el, er) = out.e_tilde.into_lr();
+            let f_idx = t * FEATURE_VEC4_STRIDE;
+            feats_q_out[f_idx] = canon_vec4(vl);
+            feats_q_out[f_idx + 1] = canon_vec4(vr);
+            feats_q_out[f_idx + 2] = canon_vec4(ol);
+            feats_q_out[f_idx + 3] = canon_vec4(or);
+            feats_q_out[f_idx + 4] = canon_vec4(el);
+            feats_q_out[f_idx + 5] = canon_vec4(er);
+        }
+    }
+}
+
+/// Executes active wave quads of `fused_core_scan_256` directly into caller-allocated slices
+/// without zero-filling inactive quads (`0 ULP` identical to [`run_fused_core_scan_cpu`]).
+pub(crate) fn run_fused_core_scan_wave_into(
     input: &FusedCoreScanInput<'_>,
-) -> Result<FusedCoreScanOutput, TrainError> {
+    mut tile_checkpoints_out: Option<&mut [[f32; 4]]>,
+    feature_outputs_out: &mut [[f32; 4]],
+) -> Result<(), TrainError> {
     let u = &input.uniforms;
     let num_frames = u.num_frames as usize;
     let num_tiles = (u.num_tiles as usize).max(1);
@@ -42,14 +102,26 @@ pub fn run_fused_core_scan_cpu(
             actual: input.core_inputs.len(),
         });
     }
-    let params = unpack_all_quads(input.quad_params, total_q)?;
-    let mut tile_checkpoints = vec![[0.0_f32; 4]; total_q * num_tiles * TILE_CKPT_VEC4_STRIDE];
-    if let Some(seed) = input.initial_checkpoints {
-        let n = seed.len().min(tile_checkpoints.len());
-        tile_checkpoints[..n].copy_from_slice(&seed[..n]);
+    let ckpt_stride = num_tiles * TILE_CKPT_VEC4_STRIDE;
+    let feat_stride = num_frames * FEATURE_VEC4_STRIDE;
+    let in_stride = num_frames * CORE_INPUT_VEC4_STRIDE;
+    if let Some(ref ckpts) = tile_checkpoints_out
+        && ckpts.len() < total_q * ckpt_stride
+    {
+        return Err(TrainError::InvalidDimensions {
+            context: "fused_core_scan_256(tile_checkpoints_out)",
+            expected: total_q * ckpt_stride,
+            actual: ckpts.len(),
+        });
     }
-    let mut feature_outputs = vec![[0.0_f32; 4]; total_q * num_frames * FEATURE_VEC4_STRIDE];
-
+    if feature_outputs_out.len() < total_q * feat_stride {
+        return Err(TrainError::InvalidDimensions {
+            context: "fused_core_scan_256(feature_outputs_out)",
+            expected: total_q * feat_stride,
+            actual: feature_outputs_out.len(),
+        });
+    }
+    let params = unpack_all_quads(input.quad_params, total_q)?;
     let max_tiles = num_frames.div_ceil(TILE_FRAMES).min(num_tiles);
     let tile_start = (u.tile_start as usize).min(max_tiles);
     let resuming = tile_start > 0 && tile_start < num_tiles;
@@ -66,49 +138,147 @@ pub fn run_fused_core_scan_cpu(
         block_quad_count((raw_block & 3) as usize, num_quads)
     };
 
+    let mut active_mask = vec![false; total_q];
     for stem in 0..num_stems {
         for q_local in 0..wg_x {
             let quad_idx = resolve_quad_idx(raw_block, q_local, num_quads);
-            if quad_idx >= num_quads {
-                continue;
-            }
-            let q_global = stem * num_quads + quad_idx;
-            let mut state = if resuming {
-                read_checkpoint(&tile_checkpoints, q_global, num_tiles, tile_start)
-            } else {
-                CoreQuadV4Block0StateStereo8::<InterleavedStereo8<GpuVec4>>::zero()
-            };
-            for tile in tile_start..max_tiles {
-                if !(resuming && tile == tile_start) {
-                    write_checkpoint(&mut tile_checkpoints, q_global, num_tiles, tile, &state);
-                }
-                let base_frame = tile * TILE_FRAMES;
-                let end_frame = (base_frame + TILE_FRAMES).min(num_frames);
-                for t in base_frame..end_frame {
-                    let in_idx = (q_global * num_frames + t) * CORE_INPUT_VEC4_STRIDE;
-                    let u_vec = InterleavedStereo8::from_lr(
-                        GpuVec4::from_array(input.core_inputs[in_idx].map(flush_zero)),
-                        GpuVec4::from_array(input.core_inputs[in_idx + 1].map(flush_zero)),
-                    );
-                    let out = if is_phs {
-                        step_core_quad_v4_phs_stereo8(u_vec, &mut state, &params[q_global])
-                    } else {
-                        step_core_quad_v4_stereo8(u_vec, &mut state.block, &params[q_global])
-                    };
-                    let (vl, vr) = out.lru_state.into_lr();
-                    let (ol, or) = out.o_tilde.into_lr();
-                    let (el, er) = out.e_tilde.into_lr();
-                    let f_idx = (q_global * num_frames + t) * FEATURE_VEC4_STRIDE;
-                    feature_outputs[f_idx] = canon_vec4(vl);
-                    feature_outputs[f_idx + 1] = canon_vec4(vr);
-                    feature_outputs[f_idx + 2] = canon_vec4(ol);
-                    feature_outputs[f_idx + 3] = canon_vec4(or);
-                    feature_outputs[f_idx + 4] = canon_vec4(el);
-                    feature_outputs[f_idx + 5] = canon_vec4(er);
-                }
+            if quad_idx < num_quads {
+                active_mask[stem * num_quads + quad_idx] = true;
             }
         }
     }
+    if let Some(seed) = input.initial_checkpoints
+        && let Some(ckpts) = tile_checkpoints_out.as_deref_mut()
+    {
+        for (qg, &active) in active_mask.iter().enumerate() {
+            if !active {
+                continue;
+            }
+            let s0 = qg * ckpt_stride;
+            if s0 < seed.len() {
+                let copy_n = (seed.len() - s0).min(ckpt_stride);
+                ckpts[s0..s0 + copy_n].copy_from_slice(&seed[s0..s0 + copy_n]);
+            }
+        }
+    }
+
+    let mut feat_slots: Vec<Option<&mut [[f32; 4]]>> = feature_outputs_out[..total_q * feat_stride]
+        .chunks_exact_mut(feat_stride)
+        .enumerate()
+        .map(|(qg, s)| active_mask[qg].then_some(s))
+        .collect();
+    let mut ckpt_slots: Vec<Option<&mut [[f32; 4]]>> = match tile_checkpoints_out {
+        Some(ckpts) => ckpts[..total_q * ckpt_stride]
+            .chunks_exact_mut(ckpt_stride)
+            .enumerate()
+            .map(|(qg, s)| active_mask[qg].then_some(s))
+            .collect(),
+        None => (0..total_q).map(|_| None).collect(),
+    };
+
+    let mut tasks = Vec::with_capacity(num_stems * wg_x);
+    for q_global in 0..total_q {
+        if active_mask[q_global] {
+            tasks.push((
+                q_global,
+                ckpt_slots[q_global].take(),
+                feat_slots[q_global].take().expect("active feat slice"),
+            ));
+        }
+    }
+
+    let allow_par = !cfg!(target_arch = "wasm32")
+        && crate::cpu::core_and_adjoint::inner_quad_threads_allowed()
+        && tasks.len() > 1
+        && num_frames >= PARALLEL_QUAD_MIN_FRAMES;
+    if allow_par {
+        let mut iter = tasks.into_iter();
+        if let Some((q0, ckpt0, feat0)) = iter.next() {
+            std::thread::scope(|s| {
+                for (q_global, ckpt_opt, feat_slice) in iter {
+                    let in_slice =
+                        &input.core_inputs[q_global * in_stride..(q_global + 1) * in_stride];
+                    let init_q = input.initial_checkpoints.and_then(|seed| {
+                        let s0 = q_global * ckpt_stride;
+                        (s0 + ckpt_stride <= seed.len()).then(|| &seed[s0..s0 + ckpt_stride])
+                    });
+                    let param_q = &params[q_global];
+                    s.spawn(move || {
+                        run_fused_core_scan_quad(
+                            in_slice, param_q, init_q, ckpt_opt, feat_slice, num_frames, num_tiles,
+                            tile_start, max_tiles, resuming, is_phs,
+                        );
+                    });
+                }
+                let in_slice = &input.core_inputs[q0 * in_stride..(q0 + 1) * in_stride];
+                let init_q = input.initial_checkpoints.and_then(|seed| {
+                    let s0 = q0 * ckpt_stride;
+                    (s0 + ckpt_stride <= seed.len()).then(|| &seed[s0..s0 + ckpt_stride])
+                });
+                run_fused_core_scan_quad(
+                    in_slice,
+                    &params[q0],
+                    init_q,
+                    ckpt0,
+                    feat0,
+                    num_frames,
+                    num_tiles,
+                    tile_start,
+                    max_tiles,
+                    resuming,
+                    is_phs,
+                );
+            });
+        }
+    } else {
+        for (q_global, ckpt_opt, feat_slice) in tasks {
+            let in_slice = &input.core_inputs[q_global * in_stride..(q_global + 1) * in_stride];
+            let init_q = input.initial_checkpoints.and_then(|seed| {
+                let s0 = q_global * ckpt_stride;
+                (s0 + ckpt_stride <= seed.len()).then(|| &seed[s0..s0 + ckpt_stride])
+            });
+            run_fused_core_scan_quad(
+                in_slice,
+                &params[q_global],
+                init_q,
+                ckpt_opt,
+                feat_slice,
+                num_frames,
+                num_tiles,
+                tile_start,
+                max_tiles,
+                resuming,
+                is_phs,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Deterministic CPU reference implementation of `SONA v4.0` `fused_core_scan_256`.
+pub fn run_fused_core_scan_cpu(
+    input: &FusedCoreScanInput<'_>,
+) -> Result<FusedCoreScanOutput, TrainError> {
+    let u = &input.uniforms;
+    let num_frames = u.num_frames as usize;
+    let num_tiles = (u.num_tiles as usize).max(1);
+    let num_quads = u.num_quads as usize;
+    let num_stems = u.num_stems as usize;
+    let total_q = num_quads * num_stems;
+    if num_frames == 0 || num_quads == 0 || num_stems == 0 {
+        return Err(TrainError::InvalidDimensions {
+            context: "fused_core_scan_256",
+            expected: 1,
+            actual: 0,
+        });
+    }
+    let mut tile_checkpoints = vec![[0.0_f32; 4]; total_q * num_tiles * TILE_CKPT_VEC4_STRIDE];
+    if let Some(seed) = input.initial_checkpoints {
+        let n = seed.len().min(tile_checkpoints.len());
+        tile_checkpoints[..n].copy_from_slice(&seed[..n]);
+    }
+    let mut feature_outputs = vec![[0.0_f32; 4]; total_q * num_frames * FEATURE_VEC4_STRIDE];
+    run_fused_core_scan_wave_into(input, Some(&mut tile_checkpoints), &mut feature_outputs)?;
     Ok(FusedCoreScanOutput {
         tile_checkpoints,
         feature_outputs,
@@ -235,5 +405,178 @@ mod tests {
         .unwrap();
         assert_eq!(fp.feature_outputs, nom.feature_outputs);
         let _ = (QUAD_PARAMS_VEC4_STRIDE, quad_param_slots::SVF_G);
+    }
+
+    #[test]
+    fn test_v4_forward_parallel_resume_wave_into_and_dimension_guards() {
+        let g = GpuVec4::splat(prewarp_tan_pi_f_over_fs_f32(0.1));
+        let k = GpuVec4::splat(0.75);
+        let params = CoreQuadV4ParamsStereo4 {
+            svf: TptSvfCoeffs4::from_gk(g, k),
+            tone: SonaToneFoldedBlock0::from_weights(&SonaToneWeights4 {
+                lp: GpuVec4::splat(0.4),
+                bp: GpuVec4::splat(0.25),
+                hp: GpuVec4::splat(-0.1),
+                ap: GpuVec4::splat(0.05),
+                dir: GpuVec4::splat(0.3),
+            }),
+            lru: SonaParaLruDuhemCoeffs4::from_clamped(
+                GpuVec4::splat(0.9),
+                GpuVec4::splat(0.35),
+                GpuVec4::splat(0.2),
+                GpuVec4::splat(0.15),
+                GpuVec4::splat(0.45),
+                GpuVec4::splat(0.2),
+            ),
+            two_svf_g: g.add(g),
+            svf_k_nl: GpuVec4::splat(0.8),
+            rect_sign: GpuVec4::from_array([1.0, -1.0, 1.0, -1.0]),
+            g0: GpuVec4::splat(0.9),
+            g_inf: GpuVec4::splat(1.2),
+            d_pre: GpuVec4::splat(0.3),
+            se_w_sq: GpuVec4::splat(0.4),
+            se_d_bus: GpuVec4::splat(0.25),
+            adaa_drive: GpuVec4::splat(1.5),
+            lru_bias_drive: GpuVec4::splat(0.2),
+            lin_mix: GpuVec4::splat(0.1),
+            wavefolder_mix: GpuVec4::splat(0.25),
+            glu_mix: GpuVec4::splat(0.35),
+            out_gain: GpuVec4::splat(1.0),
+        };
+        let one_q = pack_core_quad_params(&params);
+        let q_count = 2_usize;
+        let packed: Vec<[f32; 4]> = (0..q_count).flat_map(|_| one_q.iter().copied()).collect();
+        let n = PARALLEL_QUAD_MIN_FRAMES;
+        let num_tiles = n.div_ceil(TILE_FRAMES);
+        let mut core_in = vec![[0.0_f32; 4]; q_count * n * CORE_INPUT_VEC4_STRIDE];
+        for t in 0..core_in.len() {
+            core_in[t] = [(t as f32 * 0.03).sin() * 0.25; 4];
+        }
+        let full = run_fused_core_scan_cpu(&FusedCoreScanInput {
+            uniforms: FusedScanUniforms {
+                num_frames: n as u32,
+                num_tiles: num_tiles as u32,
+                num_quads: q_count as u32,
+                num_stems: 1,
+                tile_start: 0,
+                soft_rect_eps: SOFT_RECT_EPS,
+                tiny_crossing_eps: TINY_CROSSING_EPS,
+                block_idx: BLOCK_IDX_DIRECT_LINEAR,
+            },
+            core_inputs: &core_in,
+            quad_params: &packed,
+            initial_checkpoints: None,
+        })
+        .unwrap();
+
+        let mut wave_feats = vec![[0.0_f32; 4]; q_count * n * FEATURE_VEC4_STRIDE];
+        run_fused_core_scan_wave_into(
+            &FusedCoreScanInput {
+                uniforms: FusedScanUniforms {
+                    num_frames: n as u32,
+                    num_tiles: num_tiles as u32,
+                    num_quads: q_count as u32,
+                    num_stems: 1,
+                    tile_start: 1,
+                    soft_rect_eps: SOFT_RECT_EPS,
+                    tiny_crossing_eps: TINY_CROSSING_EPS,
+                    block_idx: BLOCK_IDX_DIRECT_LINEAR,
+                },
+                core_inputs: &core_in,
+                quad_params: &packed,
+                initial_checkpoints: Some(&full.tile_checkpoints),
+            },
+            None,
+            &mut wave_feats,
+        )
+        .unwrap();
+        let start_f = TILE_FRAMES * FEATURE_VEC4_STRIDE;
+        let frame_stride = n * FEATURE_VEC4_STRIDE;
+        for q in 0..q_count {
+            let off = q * frame_stride + start_f;
+            let cnt = (n - TILE_FRAMES) * FEATURE_VEC4_STRIDE;
+            assert_eq!(
+                wave_feats[off..off + cnt],
+                full.feature_outputs[off..off + cnt]
+            );
+        }
+
+        // Dimension guards on `run_fused_core_scan_cpu` and `run_fused_core_scan_wave_into`.
+        let zero_u = FusedScanUniforms {
+            num_frames: 0,
+            num_tiles: 1,
+            num_quads: 1,
+            num_stems: 1,
+            tile_start: 0,
+            soft_rect_eps: SOFT_RECT_EPS,
+            tiny_crossing_eps: TINY_CROSSING_EPS,
+            block_idx: 0,
+        };
+        assert!(
+            run_fused_core_scan_cpu(&FusedCoreScanInput {
+                uniforms: zero_u,
+                core_inputs: &[],
+                quad_params: &one_q,
+                initial_checkpoints: None,
+            })
+            .is_err()
+        );
+        assert!(
+            run_fused_core_scan_wave_into(
+                &FusedCoreScanInput {
+                    uniforms: zero_u,
+                    core_inputs: &[],
+                    quad_params: &one_q,
+                    initial_checkpoints: None,
+                },
+                None,
+                &mut [],
+            )
+            .is_err()
+        );
+        let one_u = FusedScanUniforms {
+            num_frames: 4,
+            ..zero_u
+        };
+        assert!(
+            run_fused_core_scan_wave_into(
+                &FusedCoreScanInput {
+                    uniforms: one_u,
+                    core_inputs: &[],
+                    quad_params: &one_q,
+                    initial_checkpoints: None,
+                },
+                None,
+                &mut wave_feats,
+            )
+            .is_err()
+        );
+        let mut tiny_ckpt = vec![[0.0_f32; 4]; 1];
+        assert!(
+            run_fused_core_scan_wave_into(
+                &FusedCoreScanInput {
+                    uniforms: one_u,
+                    core_inputs: &core_in[..8],
+                    quad_params: &one_q,
+                    initial_checkpoints: None,
+                },
+                Some(&mut tiny_ckpt),
+                &mut wave_feats,
+            )
+            .is_err()
+        );
+        assert!(
+            run_fused_core_scan_wave_into(
+                &FusedCoreScanInput {
+                    uniforms: one_u,
+                    core_inputs: &core_in[..8],
+                    quad_params: &one_q,
+                    initial_checkpoints: None,
+                },
+                None,
+                &mut [],
+            )
+            .is_err()
+        );
     }
 }

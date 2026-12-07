@@ -9,7 +9,9 @@ mod forward;
 mod streamed;
 
 pub use adjoint::run_adjoint_scan_cpu;
+pub(crate) use adjoint::run_adjoint_scan_wave_into;
 pub use forward::run_fused_core_scan_cpu;
+pub(crate) use forward::run_fused_core_scan_wave_into;
 pub use streamed::run_fused_core_scan_planned_cpu;
 
 use dnam_kernels::{
@@ -160,4 +162,28 @@ pub(crate) fn write_lane_param_grads(
     out_grads[pg_base + quad_param_slots::SVF_K][c] = g_svf_k;
     out_grads[pg_base + quad_param_slots::SVF_G][c] = g_svf_g;
     out_grads[pg_base + quad_param_slots::SVF_K_NL][c] = g_svf_k_nl;
+}
+
+std::thread_local! {
+    static PARALLEL_TIER_DEPTH: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+pub(crate) struct ParallelTierGuard;
+
+impl Drop for ParallelTierGuard {
+    fn drop(&mut self) {
+        PARALLEL_TIER_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+#[must_use]
+pub(crate) fn enter_parallel_tier() -> ParallelTierGuard {
+    PARALLEL_TIER_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+    ParallelTierGuard
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn inner_quad_threads_allowed() -> bool {
+    PARALLEL_TIER_DEPTH.with(|d| d.get() == 0)
 }
