@@ -97,6 +97,7 @@ enum SsBroydenRep {
 pub struct SsBroydenState {
     dim: usize,
     has_curvature: bool,
+    obj_scale: f64,
     rep: SsBroydenRep,
 }
 
@@ -125,6 +126,7 @@ impl SsBroydenState {
         Self {
             dim,
             has_curvature: false,
+            obj_scale: 1.0,
             rep,
         }
     }
@@ -140,6 +142,7 @@ impl SsBroydenState {
     /// block-coordinate VarPro readout refreshes or outer dual-weight updates).
     pub fn reset_history(&mut self, h0_diag: Option<&[f64]>) {
         self.has_curvature = false;
+        self.obj_scale = 1.0;
         match &mut self.rep {
             SsBroydenRep::Limited { pairs, .. } => pairs.clear(),
             SsBroydenRep::Dense { h_inv } => {
@@ -322,27 +325,55 @@ impl SsBroydenState {
 
         space.decode(&u, &mut x, &mut jac);
         ScaledCoordSpace::diag_h0_from_jac(&jac, &mut h0_diag);
-        let mut loss = eval(&x, Some(&mut gx))?;
-        if !loss.is_finite() || !gx.iter().all(|v| v.is_finite()) {
+        let raw_init_loss = eval(&x, Some(&mut gx))?;
+        if !raw_init_loss.is_finite() || !gx.iter().all(|v| v.is_finite()) {
             return Err(TrainError::NonFiniteInput {
                 context: "SsBroydenState::minimize_scaled(init_eval)",
             });
         }
         space.pullback_grad(&gx, &jac, &mut gu);
+        if !self.has_curvature {
+            let gu_norm = dot_simd(&gu, &gu).sqrt();
+            let denom = raw_init_loss.abs().max(gu_norm).max(1.0e-12);
+            self.obj_scale = if denom.is_finite() && denom > 0.0 {
+                1.0 / denom
+            } else {
+                1.0
+            };
+        }
+        let obj_scale = self.obj_scale;
+        let inv_obj_scale = 1.0 / obj_scale;
+        let mut loss = raw_init_loss * obj_scale;
+        for g in &mut gu {
+            *g *= obj_scale;
+        }
 
         let mut best_params = x.clone();
-        let mut best_loss = loss;
+        let mut best_loss = raw_init_loss;
         let mut evals = 1_usize;
         let mut iters_run = 0_usize;
 
         let mut dir = vec![0.0_f64; dim];
         let mut small_streak = 0_usize;
+        let mut scaled_eval = |px: &[f64], gx_out: Option<&mut [f64]>| -> Result<f64, TrainError> {
+            match gx_out {
+                Some(g) => {
+                    let v = eval(px, Some(g))?;
+                    for gi in g.iter_mut() {
+                        *gi *= obj_scale;
+                    }
+                    Ok(v * obj_scale)
+                }
+                None => Ok(eval(px, None)? * obj_scale),
+            }
+        };
 
         for _ in 0..cfg.max_iters {
             self.compute_direction(&gu, &h0_diag, cfg, &mut dir);
             let mut g_dot_d = dot_simd(&gu, &dir);
             if !g_dot_d.is_finite() || g_dot_d >= -1.0e-18 {
                 self.reset_history(Some(&h0_diag));
+                self.obj_scale = obj_scale;
                 for ((d, &g), &h0) in dir.iter_mut().zip(&gu).zip(&h0_diag) {
                     *d = -h0 * g;
                 }
@@ -355,8 +386,7 @@ impl SsBroydenState {
             let d_norm = dot_simd(&dir, &dir).sqrt().max(1.0e-12);
             let alpha_max = (cfg.max_step_norm / d_norm).max(1.0);
             let alpha_init = if !self.has_curvature {
-                let slope = (-g_dot_d).max(1.0e-12);
-                (0.1 / d_norm).min(0.25 / slope).min(1.0)
+                (0.1 / d_norm).min(1.0)
             } else {
                 (cfg.max_step_norm / d_norm).min(1.0)
             };
@@ -374,12 +404,13 @@ impl SsBroydenState {
                     max_evals: cfg.max_line_search,
                 },
                 &mut gx,
-                &mut eval,
+                &mut scaled_eval,
             )?;
             evals += ls.evals_used;
             let mut accepted = ls.accepted;
             if accepted.is_none() && self.has_curvature {
                 self.reset_history(Some(&h0_diag));
+                self.obj_scale = obj_scale;
                 for ((d, &g), &h0) in dir.iter_mut().zip(&gu).zip(&h0_diag) {
                     *d = -h0 * g;
                 }
@@ -402,7 +433,7 @@ impl SsBroydenState {
                             max_evals: cfg.max_line_search,
                         },
                         &mut gx,
-                        &mut eval,
+                        &mut scaled_eval,
                     )?;
                     evals += ls_retry.evals_used;
                     accepted = ls_retry.accepted;
@@ -423,13 +454,15 @@ impl SsBroydenState {
             ScaledCoordSpace::diag_h0_from_jac(&trial.jac, &mut h0_diag);
             gu = trial.grad_u;
             loss = trial.loss;
+            let raw_loss = loss * inv_obj_scale;
             iters_run += 1;
-            if loss < best_loss {
-                best_loss = loss;
+            if raw_loss < best_loss {
+                best_loss = raw_loss;
                 best_params = trial.x;
             }
-            let impr = (prev_loss - loss).abs();
-            if impr <= cfg.rel_tol * prev_loss.abs().max(1.0e-12) {
+            let impr = (prev_loss - loss).abs() * inv_obj_scale;
+            let raw_prev = prev_loss * inv_obj_scale;
+            if impr <= cfg.rel_tol * raw_prev.abs().max(1.0e-12) {
                 small_streak += 1;
             } else {
                 small_streak = 0;
@@ -603,5 +636,141 @@ mod tests {
             ),
             Err(TrainError::InvalidDimensions { .. })
         ));
+
+        // High-gradient Stage-C-scale objective (`loss ~ 1e5, ||g|| ~ 1e5, slope ~ 1e10`) under
+        // tight fast-mode budgets (`max_iters = 4, max_line_search = 3`) must not collapse `alpha_init`
+        // to `~1e-10` and stall near the origin.
+        let stage_c_fast_cfg = SsBroydenConfig {
+            max_iters: 4,
+            max_line_search: 3,
+            patience: 1,
+            rel_tol: 1.0e-6,
+            ..SsBroydenConfig::default()
+        };
+        let stage_c_bounds = [
+            ParamBoundSpec::Box { lo: -2.0, hi: 2.0 },
+            ParamBoundSpec::Box { lo: -5.0, hi: 4.0 },
+        ];
+        let r_stage_c = SsBroydenState::minimize_scaled(
+            &[0.0, 0.0],
+            &stage_c_bounds,
+            Some(&[2.0, 4.5]),
+            &stage_c_fast_cfg,
+            |px, grad_opt| {
+                let err = (1.0 + px[0]) * 2.0_f64.powf(px[1]) - 1.38;
+                let w = 1.0e6;
+                if let Some(g) = grad_opt {
+                    let s2 = 2.0_f64.powf(px[1]);
+                    g[0] = 2.0 * w * err * s2;
+                    g[1] = 2.0 * w * err * (1.0 + px[0]) * s2 * core::f64::consts::LN_2;
+                }
+                Ok(w * err * err)
+            },
+        )
+        .unwrap();
+        let final_err =
+            (1.0 + r_stage_c.best_params[0]) * 2.0_f64.powf(r_stage_c.best_params[1]) - 1.38;
+        assert!(
+            r_stage_c.best_loss < 25.0 && final_err.abs() < 0.005,
+            "Stage-C-scale steep objective stalled: best_loss={} err={final_err} params={:?}",
+            r_stage_c.best_loss,
+            r_stage_c.best_params
+        );
+    }
+
+    #[test]
+    fn test_obj_scale_huge_tiny_nonfinite_and_restart_convergence() {
+        let bounds = [
+            ParamBoundSpec::Box { lo: -3.0, hi: 3.0 },
+            ParamBoundSpec::Box { lo: -3.0, hi: 3.0 },
+        ];
+        let cfg = SsBroydenConfig {
+            max_iters: 25,
+            max_line_search: 8,
+            patience: 3,
+            rel_tol: 1.0e-10,
+            ..SsBroydenConfig::default()
+        };
+
+        // 1. Huge initial loss (1e8) converges cleanly.
+        let r_huge =
+            SsBroydenState::minimize_scaled(&[-2.0, 2.0], &bounds, None, &cfg, |px, grad_opt| {
+                let dx = px[0] - 0.7;
+                let dy = px[1] + 0.4;
+                if let Some(g) = grad_opt {
+                    g[0] = 1.0e8 * dx;
+                    g[1] = 1.0e8 * dy;
+                }
+                Ok(0.5e8 * (dx * dx + dy * dy))
+            })
+            .unwrap();
+        assert!(
+            r_huge.best_loss < 1.0e-4,
+            "huge 1e8 loss failed to converge: {:?}",
+            r_huge
+        );
+
+        // 2. Tiny initial loss (1e-10) — both tiny-loss with 1e-6 curvature (converges cleanly)
+        //    and stationary-floor 1e-10 gradient (exits cleanly without chasing ULP noise).
+        let r_tiny_curv =
+            SsBroydenState::minimize_scaled(&[0.0, 0.0], &bounds, None, &cfg, |px, grad_opt| {
+                let dx = px[0] - 0.8e-2;
+                let dy = px[1] + 0.5e-2;
+                if let Some(g) = grad_opt {
+                    g[0] = 2.0e-6 * dx;
+                    g[1] = 2.0e-6 * dy;
+                }
+                Ok(1.0e-6 * (dx * dx + dy * dy))
+            })
+            .unwrap();
+        assert!(
+            r_tiny_curv.iters_run > 0 && r_tiny_curv.best_loss < 1.0e-18,
+            "tiny 1e-10 loss objective stalled! {:?}",
+            r_tiny_curv
+        );
+        let r_tiny_floor =
+            SsBroydenState::minimize_scaled(&[0.0, 0.0], &bounds, None, &cfg, |px, grad_opt| {
+                let dx = px[0] - 0.8;
+                let dy = px[1] + 0.5;
+                if let Some(g) = grad_opt {
+                    g[0] = 1.0e-10 * dx;
+                    g[1] = 1.0e-10 * dy;
+                }
+                Ok(0.5e-10 * (dx * dx + dy * dy))
+            })
+            .unwrap();
+        assert!(r_tiny_floor.best_loss.is_finite());
+
+        // 3. Non-finite trial steps mid-search + restart reset across 1e8 -> 1e-2 scales.
+        let mut st = SsBroydenState::new(2, &cfg, None);
+        let r_nan = st
+            .minimize_scaled_with_state(&[-1.5, 1.5], &bounds, None, &cfg, |px, grad_opt| {
+                if px[0] > 0.3 {
+                    return Ok(f64::NAN);
+                }
+                let dx = px[0] - 0.2;
+                let dy = px[1] + 0.3;
+                if let Some(g) = grad_opt {
+                    g[0] = 1.0e8 * dx;
+                    g[1] = 1.0e8 * dy;
+                }
+                Ok(0.5e8 * (dx * dx + dy * dy))
+            })
+            .unwrap();
+        assert!(r_nan.best_loss.is_finite());
+
+        st.reset_history(None);
+        let r_after = st
+            .minimize_scaled_with_state(&[1.0, -1.0], &bounds, None, &cfg, |px, grad_opt| {
+                let dx = px[0] - 0.1;
+                let dy = px[1] - 0.2;
+                if let Some(g) = grad_opt {
+                    g[0] = 1.0e-2 * dx;
+                    g[1] = 1.0e-2 * dy;
+                }
+                Ok(0.5e-2 * (dx * dx + dy * dy))
+            })
+            .unwrap();
+        assert!(r_after.best_loss < 1.0e-12);
     }
 }
