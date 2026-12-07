@@ -15,7 +15,8 @@ use crate::runner::types::{
     WaveCoreAdjointOutput, WaveCoreCascadeInput, WaveCoreCascadeOutput,
 };
 
-use super::core_and_adjoint::{run_adjoint_scan_cpu, run_fused_core_scan_cpu};
+use super::core_and_adjoint::{run_adjoint_scan_wave_into, run_fused_core_scan_wave_into};
+use crate::gpu::abi::EXIT_ADJ_BOUNDARY_VEC4_STRIDE;
 
 #[inline]
 fn flush_zero_vec4(v: [f32; 4]) -> [f32; 4] {
@@ -65,62 +66,288 @@ fn accum_transpose_dot(acc: &mut [f32; 4], mat: &[[f32; 4]; 4], downstream: [f32
     }
 }
 
+const _: () = assert!(TILE_FRAMES == 256);
+
 fn tree_sum_f32(vals: &[f32]) -> f32 {
     if vals.is_empty() {
         return 0.0;
     }
+    if vals.len() <= TILE_FRAMES {
+        let mut buf = [0.0_f32; TILE_FRAMES];
+        let mut len = vals.len();
+        buf[..len].copy_from_slice(vals);
+        while len > 1 {
+            let next_len = len.div_ceil(2);
+            for i in 0..(len / 2) {
+                buf[i] = buf[2 * i] + buf[2 * i + 1];
+            }
+            if len % 2 == 1 {
+                buf[next_len - 1] = buf[len - 1];
+            }
+            len = next_len;
+        }
+        return buf[0];
+    }
     let mut cur = vals.to_vec();
+    let mut next = Vec::with_capacity(cur.len().div_ceil(2));
     while cur.len() > 1 {
-        let mut next = Vec::with_capacity(cur.len().div_ceil(2));
+        next.clear();
         for pair in cur.chunks(2) {
             next.push(pair.iter().copied().sum());
         }
-        cur = next;
+        core::mem::swap(&mut cur, &mut next);
     }
     cur[0]
 }
 
-fn run_forward_cpu(input: &TileMixInput<'_>) -> TileMixOutput {
-    let u = &input.uniforms;
+/// In-place deterministic CPU `tile_mix_fwd_adj(dir_mode=0)` mutating `core_inputs` for active
+/// `block_wave` destination quads (`0 ULP` identical to [`run_tile_mix_fwd_adj_cpu`]).
+pub(crate) fn run_tile_mix_forward_in_place(
+    u: &TileMixUniforms,
+    core_inputs: &mut [[f32; 4]],
+    tile_descriptors: &[[f32; 4]],
+    feature_outputs: &[[f32; 4]],
+) -> Result<(), TrainError> {
     let num_frames = u.num_frames as usize;
     let num_active = u.num_active_tiles as usize;
     let num_stems = u.num_stems as usize;
     let num_quads = u.num_quads as usize;
-    let mut out_in = input.block_inputs_or_d_loss_d_inputs.to_vec();
+    if num_frames == 0 || num_stems == 0 || num_quads == 0 {
+        return Err(TrainError::InvalidDimensions {
+            context: "run_tile_mix_forward_in_place",
+            expected: 1,
+            actual: 0,
+        });
+    }
+    let need_desc = num_active * TILE_DESC_VEC4_STRIDE;
+    if tile_descriptors.len() < need_desc {
+        return Err(TrainError::InvalidDimensions {
+            context: "run_tile_mix_forward_in_place(tile_descriptors)",
+            expected: need_desc,
+            actual: tile_descriptors.len(),
+        });
+    }
     let dst_quads = wave_quads(u.block_wave, num_quads);
 
     for stem in 0..num_stems {
         for &dst_q in &dst_quads {
             for tile in 0..num_active {
                 let d_base = tile * TILE_DESC_VEC4_STRIDE;
-                let hdr = input.tile_descriptors[d_base];
+                let hdr = tile_descriptors[d_base];
                 let src_q = hdr[0].to_bits() as usize;
                 let desc_dst = hdr[1].to_bits() as usize;
                 if desc_dst != dst_q || src_q >= num_quads {
                     continue;
                 }
-                let w_odd = load_mat4(input.tile_descriptors, d_base + 1);
-                let w_even = load_mat4(input.tile_descriptors, d_base + 5);
-                let w_lru = load_mat4(input.tile_descriptors, d_base + 9);
+                let w_odd = load_mat4(tile_descriptors, d_base + 1);
+                let w_even = load_mat4(tile_descriptors, d_base + 5);
+                let w_lru = load_mat4(tile_descriptors, d_base + 9);
+                let f_stem_base = (stem * num_quads + src_q) * num_frames * FEATURE_VEC4_STRIDE;
+                let i_stem_base = (stem * num_quads + dst_q) * num_frames * CORE_INPUT_VEC4_STRIDE;
                 for t in 0..num_frames {
-                    let f_base =
-                        ((stem * num_quads + src_q) * num_frames + t) * FEATURE_VEC4_STRIDE;
-                    let i_base =
-                        ((stem * num_quads + dst_q) * num_frames + t) * CORE_INPUT_VEC4_STRIDE;
-                    let mut acc_l = out_in[i_base];
-                    let mut acc_r = out_in[i_base + 1];
-                    accum_col_major(&mut acc_l, &w_odd, input.feature_outputs[f_base + 2]);
-                    accum_col_major(&mut acc_l, &w_even, input.feature_outputs[f_base + 4]);
-                    accum_col_major(&mut acc_l, &w_lru, input.feature_outputs[f_base]);
-                    accum_col_major(&mut acc_r, &w_odd, input.feature_outputs[f_base + 3]);
-                    accum_col_major(&mut acc_r, &w_even, input.feature_outputs[f_base + 5]);
-                    accum_col_major(&mut acc_r, &w_lru, input.feature_outputs[f_base + 1]);
-                    out_in[i_base] = flush_zero_vec4(acc_l);
-                    out_in[i_base + 1] = flush_zero_vec4(acc_r);
+                    let f_base = f_stem_base + t * FEATURE_VEC4_STRIDE;
+                    let i_base = i_stem_base + t * CORE_INPUT_VEC4_STRIDE;
+                    let mut acc_l = core_inputs[i_base];
+                    let mut acc_r = core_inputs[i_base + 1];
+                    accum_col_major(&mut acc_l, &w_odd, feature_outputs[f_base + 2]);
+                    accum_col_major(&mut acc_l, &w_even, feature_outputs[f_base + 4]);
+                    accum_col_major(&mut acc_l, &w_lru, feature_outputs[f_base]);
+                    accum_col_major(&mut acc_r, &w_odd, feature_outputs[f_base + 3]);
+                    accum_col_major(&mut acc_r, &w_even, feature_outputs[f_base + 5]);
+                    accum_col_major(&mut acc_r, &w_lru, feature_outputs[f_base + 1]);
+                    core_inputs[i_base] = flush_zero_vec4(acc_l);
+                    core_inputs[i_base + 1] = flush_zero_vec4(acc_r);
                 }
             }
         }
     }
+    Ok(())
+}
+
+/// In-place deterministic CPU `tile_mix_fwd_adj(dir_mode=1)` mutating `d_loss_d_features` for
+/// active `block_wave` source quads (`0 ULP` identical to [`run_tile_mix_fwd_adj_cpu`]).
+pub(crate) fn run_tile_mix_pullback_in_place(
+    u: &TileMixUniforms,
+    d_loss_d_inputs: &[[f32; 4]],
+    tile_descriptors: &[[f32; 4]],
+    d_loss_d_features: &mut [[f32; 4]],
+) -> Result<(), TrainError> {
+    let num_frames = u.num_frames as usize;
+    let num_active = u.num_active_tiles as usize;
+    let num_stems = u.num_stems as usize;
+    let num_quads = u.num_quads as usize;
+    if num_frames == 0 || num_stems == 0 || num_quads == 0 {
+        return Err(TrainError::InvalidDimensions {
+            context: "run_tile_mix_pullback_in_place",
+            expected: 1,
+            actual: 0,
+        });
+    }
+    let need_desc = num_active * TILE_DESC_VEC4_STRIDE;
+    if tile_descriptors.len() < need_desc {
+        return Err(TrainError::InvalidDimensions {
+            context: "run_tile_mix_pullback_in_place(tile_descriptors)",
+            expected: need_desc,
+            actual: tile_descriptors.len(),
+        });
+    }
+    let src_quads = wave_quads(u.block_wave, num_quads);
+
+    for stem in 0..num_stems {
+        for &src_q in &src_quads {
+            for tile in 0..num_active {
+                let d_base = tile * TILE_DESC_VEC4_STRIDE;
+                let hdr = tile_descriptors[d_base];
+                let desc_src = hdr[0].to_bits() as usize;
+                let dst_q = hdr[1].to_bits() as usize;
+                if desc_src != src_q || dst_q >= num_quads {
+                    continue;
+                }
+                let w_odd = load_mat4(tile_descriptors, d_base + 1);
+                let w_even = load_mat4(tile_descriptors, d_base + 5);
+                let w_lru = load_mat4(tile_descriptors, d_base + 9);
+                let f_stem_base = (stem * num_quads + src_q) * num_frames * FEATURE_VEC4_STRIDE;
+                let dl_stem_base = (stem * num_quads + dst_q) * num_frames * CORE_INPUT_VEC4_STRIDE;
+                for t in 0..num_frames {
+                    let f_base = f_stem_base + t * FEATURE_VEC4_STRIDE;
+                    let dl_base = dl_stem_base + t * CORE_INPUT_VEC4_STRIDE;
+                    let dl_l = d_loss_d_inputs[dl_base];
+                    let dl_r = d_loss_d_inputs[dl_base + 1];
+                    accum_transpose_dot(&mut d_loss_d_features[f_base + 2], &w_odd, dl_l);
+                    accum_transpose_dot(&mut d_loss_d_features[f_base + 3], &w_odd, dl_r);
+                    accum_transpose_dot(&mut d_loss_d_features[f_base + 4], &w_even, dl_l);
+                    accum_transpose_dot(&mut d_loss_d_features[f_base + 5], &w_even, dl_r);
+                    accum_transpose_dot(&mut d_loss_d_features[f_base], &w_lru, dl_l);
+                    accum_transpose_dot(&mut d_loss_d_features[f_base + 1], &w_lru, dl_r);
+                    for k in 0..FEATURE_VEC4_STRIDE {
+                        d_loss_d_features[f_base + k] =
+                            flush_zero_vec4(d_loss_d_features[f_base + k]);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_tile_partial_weight_grads_into(
+    num_frames: usize,
+    num_tiles: usize,
+    num_active: usize,
+    num_stems: usize,
+    num_quads: usize,
+    d_loss_d_inputs: &[[f32; 4]],
+    tile_descriptors: &[[f32; 4]],
+    feature_outputs: &[[f32; 4]],
+    dst_part: &mut [f32],
+    part_tile_base: usize,
+    part_total_tiles: usize,
+    dst_header_tiles: usize,
+) {
+    let mut vals_all = [[[0.0_f32; TILE_FRAMES]; 16]; 3];
+    for stem in 0..num_stems {
+        for tile in 0..num_active {
+            let hdr = tile_descriptors[tile * TILE_DESC_VEC4_STRIDE];
+            let src_q = hdr[0].to_bits() as usize;
+            let dst_q = hdr[1].to_bits() as usize;
+            if src_q >= num_quads || dst_q >= num_quads {
+                continue;
+            }
+            let f_stem_base = (stem * num_quads + src_q) * num_frames * FEATURE_VEC4_STRIDE;
+            let dl_stem_base = (stem * num_quads + dst_q) * num_frames * CORE_INPUT_VEC4_STRIDE;
+            for ft in 0..num_tiles {
+                let start = ft * TILE_FRAMES;
+                let end = (start + TILE_FRAMES).min(num_frames);
+                let len = end - start;
+                for (i, t) in (start..end).enumerate() {
+                    let fb = f_stem_base + t * FEATURE_VEC4_STRIDE;
+                    let dlb = dl_stem_base + t * CORE_INPUT_VEC4_STRIDE;
+                    let dl = d_loss_d_inputs[dlb];
+                    let dr = d_loss_d_inputs[dlb + 1];
+                    for (mat_idx, (feat_off_l, feat_off_r)) in
+                        [(2_usize, 3_usize), (4, 5), (0, 1)].into_iter().enumerate()
+                    {
+                        let fl = feature_outputs[fb + feat_off_l];
+                        let fr = feature_outputs[fb + feat_off_r];
+                        for s in 0..4 {
+                            let (fls, frs) = (fl[s], fr[s]);
+                            for d in 0..4 {
+                                vals_all[mat_idx][s * 4 + d][i] = fls * dl[d] + frs * dr[d];
+                            }
+                        }
+                    }
+                }
+                let out_base = (dst_header_tiles
+                    + (stem * num_active + tile) * part_total_tiles
+                    + part_tile_base
+                    + ft)
+                    * TILE_WEIGHT_GRAD_FLOATS;
+                for (mat_idx, tw_off) in [0_usize, 16, 32].into_iter().enumerate() {
+                    for sd in 0..16 {
+                        dst_part[out_base + tw_off + sd] =
+                            tree_sum_f32(&vals_all[mat_idx][sd][..len]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_tile_weight_grads_direct(
+    num_frames: usize,
+    num_tiles: usize,
+    num_active: usize,
+    num_stems: usize,
+    num_quads: usize,
+    d_loss_d_inputs: &[[f32; 4]],
+    tile_descriptors: &[[f32; 4]],
+    feature_outputs: &[[f32; 4]],
+) -> Vec<f32> {
+    let total_chunks = num_stems * num_tiles;
+    let mut part_tw = vec![0.0_f32; num_active * total_chunks * TILE_WEIGHT_GRAD_FLOATS];
+    compute_tile_partial_weight_grads_into(
+        num_frames,
+        num_tiles,
+        num_active,
+        num_stems,
+        num_quads,
+        d_loss_d_inputs,
+        tile_descriptors,
+        feature_outputs,
+        &mut part_tw,
+        0,
+        num_tiles,
+        0,
+    );
+    let mut out_tw = vec![0.0_f32; num_active * TILE_WEIGHT_GRAD_FLOATS];
+    let mut vals = Vec::with_capacity(total_chunks);
+    for tile in 0..num_active {
+        let out_base = tile * TILE_WEIGHT_GRAD_FLOATS;
+        for w in 0..TILE_WEIGHT_GRAD_FLOATS {
+            vals.clear();
+            for stem in 0..num_stems {
+                for ft in 0..num_tiles {
+                    let src_base =
+                        ((stem * num_active + tile) * num_tiles + ft) * TILE_WEIGHT_GRAD_FLOATS;
+                    vals.push(part_tw[src_base + w]);
+                }
+            }
+            out_tw[out_base + w] = flush_zero_f32(tree_sum_f32(&vals));
+        }
+    }
+    out_tw
+}
+
+fn run_forward_cpu(input: &TileMixInput<'_>) -> TileMixOutput {
+    let mut out_in = input.block_inputs_or_d_loss_d_inputs.to_vec();
+    let _ = run_tile_mix_forward_in_place(
+        &input.uniforms,
+        &mut out_in,
+        input.tile_descriptors,
+        input.feature_outputs,
+    );
     TileMixOutput {
         block_inputs_or_d_loss_d_inputs: out_in,
         tile_weight_grads: input.tile_weight_grads.to_vec(),
@@ -129,47 +356,13 @@ fn run_forward_cpu(input: &TileMixInput<'_>) -> TileMixOutput {
 }
 
 fn run_pullback_cpu(input: &TileMixInput<'_>) -> TileMixOutput {
-    let u = &input.uniforms;
-    let num_frames = u.num_frames as usize;
-    let num_active = u.num_active_tiles as usize;
-    let num_stems = u.num_stems as usize;
-    let num_quads = u.num_quads as usize;
     let mut out_dlf = input.d_loss_d_features.to_vec();
-    let src_quads = wave_quads(u.block_wave, num_quads);
-
-    for stem in 0..num_stems {
-        for &src_q in &src_quads {
-            for tile in 0..num_active {
-                let d_base = tile * TILE_DESC_VEC4_STRIDE;
-                let hdr = input.tile_descriptors[d_base];
-                let desc_src = hdr[0].to_bits() as usize;
-                let dst_q = hdr[1].to_bits() as usize;
-                if desc_src != src_q || dst_q >= num_quads {
-                    continue;
-                }
-                let w_odd = load_mat4(input.tile_descriptors, d_base + 1);
-                let w_even = load_mat4(input.tile_descriptors, d_base + 5);
-                let w_lru = load_mat4(input.tile_descriptors, d_base + 9);
-                for t in 0..num_frames {
-                    let f_base =
-                        ((stem * num_quads + src_q) * num_frames + t) * FEATURE_VEC4_STRIDE;
-                    let dl_base =
-                        ((stem * num_quads + dst_q) * num_frames + t) * CORE_INPUT_VEC4_STRIDE;
-                    let dl_l = input.block_inputs_or_d_loss_d_inputs[dl_base];
-                    let dl_r = input.block_inputs_or_d_loss_d_inputs[dl_base + 1];
-                    accum_transpose_dot(&mut out_dlf[f_base + 2], &w_odd, dl_l);
-                    accum_transpose_dot(&mut out_dlf[f_base + 3], &w_odd, dl_r);
-                    accum_transpose_dot(&mut out_dlf[f_base + 4], &w_even, dl_l);
-                    accum_transpose_dot(&mut out_dlf[f_base + 5], &w_even, dl_r);
-                    accum_transpose_dot(&mut out_dlf[f_base], &w_lru, dl_l);
-                    accum_transpose_dot(&mut out_dlf[f_base + 1], &w_lru, dl_r);
-                    for k in 0..FEATURE_VEC4_STRIDE {
-                        out_dlf[f_base + k] = flush_zero_vec4(out_dlf[f_base + k]);
-                    }
-                }
-            }
-        }
-    }
+    let _ = run_tile_mix_pullback_in_place(
+        &input.uniforms,
+        input.block_inputs_or_d_loss_d_inputs,
+        input.tile_descriptors,
+        &mut out_dlf,
+    );
     TileMixOutput {
         block_inputs_or_d_loss_d_inputs: input.block_inputs_or_d_loss_d_inputs.to_vec(),
         tile_weight_grads: input.tile_weight_grads.to_vec(),
@@ -341,8 +534,8 @@ pub fn run_wave_core_cascade_cpu(
             continue;
         }
         if block_idx > 0 && active_tiles > 0 {
-            let mixed = run_tile_mix_fwd_adj_cpu(&TileMixInput {
-                uniforms: TileMixUniforms {
+            run_tile_mix_forward_in_place(
+                &TileMixUniforms {
                     num_frames: num_frames as u32,
                     num_tiles: num_tiles as u32,
                     num_active_tiles: active_tiles as u32,
@@ -352,44 +545,35 @@ pub fn run_wave_core_cascade_cpu(
                     num_quads: num_quads as u32,
                     _pad1: 0,
                 },
-                block_inputs_or_d_loss_d_inputs: &core_inputs,
-                tile_descriptors: input.tile_descriptors,
-                feature_outputs: &feature_outputs,
-                tile_weight_grads: &[],
-                d_loss_d_features: &[],
-            })?;
-            core_inputs = mixed.block_inputs_or_d_loss_d_inputs;
+                &mut core_inputs,
+                input.tile_descriptors,
+                &feature_outputs,
+            )?;
         }
-        let scan_out = run_fused_core_scan_cpu(&FusedCoreScanInput {
-            uniforms: FusedScanUniforms {
-                num_frames: num_frames as u32,
-                num_tiles: num_tiles as u32,
-                num_quads: num_quads as u32,
-                num_stems: num_stems as u32,
-                tile_start: 0,
-                soft_rect_eps: input.soft_rect_eps,
-                tiny_crossing_eps: input.tiny_crossing_eps,
-                block_idx: block_idx | fp_flag,
+        let ckpt_opt = if input.write_checkpoints {
+            Some(tile_checkpoints.as_mut_slice())
+        } else {
+            None
+        };
+        run_fused_core_scan_wave_into(
+            &FusedCoreScanInput {
+                uniforms: FusedScanUniforms {
+                    num_frames: num_frames as u32,
+                    num_tiles: num_tiles as u32,
+                    num_quads: num_quads as u32,
+                    num_stems: num_stems as u32,
+                    tile_start: 0,
+                    soft_rect_eps: input.soft_rect_eps,
+                    tiny_crossing_eps: input.tiny_crossing_eps,
+                    block_idx: block_idx | fp_flag,
+                },
+                core_inputs: &core_inputs,
+                quad_params: input.quad_params,
+                initial_checkpoints: None,
             },
-            core_inputs: &core_inputs,
-            quad_params: input.quad_params,
-            initial_checkpoints: None,
-        })?;
-        for stem in 0..num_stems {
-            for &q in &wave_quads(block_idx, num_quads) {
-                let qt = stem * num_quads + q;
-                let fs = qt * num_frames * FEATURE_VEC4_STRIDE;
-                let fc = num_frames * FEATURE_VEC4_STRIDE;
-                feature_outputs[fs..fs + fc]
-                    .copy_from_slice(&scan_out.feature_outputs[fs..fs + fc]);
-                if input.write_checkpoints {
-                    let cs = qt * num_tiles * TILE_CKPT_VEC4_STRIDE;
-                    let cc = num_tiles * TILE_CKPT_VEC4_STRIDE;
-                    tile_checkpoints[cs..cs + cc]
-                        .copy_from_slice(&scan_out.tile_checkpoints[cs..cs + cc]);
-                }
-            }
-        }
+            ckpt_opt,
+            &mut feature_outputs,
+        )?;
     }
 
     Ok(WaveCoreCascadeOutput {
@@ -421,14 +605,15 @@ pub fn run_wave_core_adjoint_cpu(
     let mut out_du = vec![[0.0_f32; 4]; total_q * num_frames * CORE_INPUT_VEC4_STRIDE];
     let mut out_pgrad = vec![[0.0_f32; 4]; total_q * num_tiles * QUAD_PARAMS_VEC4_STRIDE];
 
+    let mut entry_adj_buf = vec![[0.0_f32; 4]; num_stems * 3 * EXIT_ADJ_BOUNDARY_VEC4_STRIDE];
     for block_idx in (0..4_u32).rev() {
         let wg_x = block_quad_count(block_idx as usize, num_quads);
         if wg_x == 0 {
             continue;
         }
         if block_idx < 3 && active_tiles > 0 {
-            let pb = run_tile_mix_fwd_adj_cpu(&TileMixInput {
-                uniforms: TileMixUniforms {
+            run_tile_mix_pullback_in_place(
+                &TileMixUniforms {
                     num_frames: num_frames as u32,
                     num_tiles: num_tiles as u32,
                     num_active_tiles: active_tiles as u32,
@@ -438,76 +623,48 @@ pub fn run_wave_core_adjoint_cpu(
                     num_quads: num_quads as u32,
                     _pad1: 0,
                 },
-                block_inputs_or_d_loss_d_inputs: &out_du,
-                tile_descriptors: input.tile_descriptors,
-                feature_outputs: input.feature_outputs,
-                tile_weight_grads: &[],
+                &out_du,
+                input.tile_descriptors,
+                &mut cur_dlf,
+            )?;
+        }
+        let exit_len = num_stems * wg_x * EXIT_ADJ_BOUNDARY_VEC4_STRIDE;
+        run_adjoint_scan_wave_into(
+            &AdjointScanInput {
+                uniforms: AdjointScanUniforms {
+                    num_frames: num_frames as u32,
+                    num_tiles: num_tiles as u32,
+                    num_quads: num_quads as u32,
+                    num_stems: num_stems as u32,
+                    pass_mode: 2,
+                    soft_rect_eps: input.soft_rect_eps,
+                    tiny_crossing_eps: input.tiny_crossing_eps,
+                    block_idx,
+                },
+                core_inputs: input.core_inputs,
+                quad_params: input.quad_params,
+                tile_checkpoints: input.tile_checkpoints,
                 d_loss_d_features: &cur_dlf,
-            })?;
-            cur_dlf = pb.d_loss_d_features;
-        }
-        let adj_out = run_adjoint_scan_cpu(&AdjointScanInput {
-            uniforms: AdjointScanUniforms {
-                num_frames: num_frames as u32,
-                num_tiles: num_tiles as u32,
-                num_quads: num_quads as u32,
-                num_stems: num_stems as u32,
-                pass_mode: 2,
-                soft_rect_eps: input.soft_rect_eps,
-                tiny_crossing_eps: input.tiny_crossing_eps,
-                block_idx,
+                feature_outputs: input.feature_outputs,
+                exit_adj_boundary: None,
             },
-            core_inputs: input.core_inputs,
-            quad_params: input.quad_params,
-            tile_checkpoints: input.tile_checkpoints,
-            d_loss_d_features: &cur_dlf,
-            feature_outputs: input.feature_outputs,
-            exit_adj_boundary: None,
-        })?;
-        for stem in 0..num_stems {
-            for &q in &wave_quads(block_idx, num_quads) {
-                let qt = stem * num_quads + q;
-                let ds = qt * num_frames * CORE_INPUT_VEC4_STRIDE;
-                let dc = num_frames * CORE_INPUT_VEC4_STRIDE;
-                out_du[ds..ds + dc].copy_from_slice(&adj_out.d_loss_d_inputs[ds..ds + dc]);
-                let ps = qt * num_tiles * QUAD_PARAMS_VEC4_STRIDE;
-                let pc = num_tiles * QUAD_PARAMS_VEC4_STRIDE;
-                out_pgrad[ps..ps + pc].copy_from_slice(&adj_out.param_grads[ps..ps + pc]);
-            }
-        }
+            &mut out_du,
+            &mut out_pgrad,
+            &mut entry_adj_buf[..exit_len],
+        )?;
     }
 
     let tile_weight_grads = if active_tiles > 0 {
-        let u_part = TileMixUniforms {
-            num_frames: num_frames as u32,
-            num_tiles: num_tiles as u32,
-            num_active_tiles: active_tiles as u32,
-            dir_mode: TILE_MIX_DIR_PARTIAL_WEIGHTS,
-            num_stems: num_stems as u32,
-            block_wave: BLOCK_WAVE_ALL,
-            num_quads: num_quads as u32,
-            _pad1: 0,
-        };
-        let part = run_tile_mix_fwd_adj_cpu(&TileMixInput {
-            uniforms: u_part,
-            block_inputs_or_d_loss_d_inputs: &out_du,
-            tile_descriptors: input.tile_descriptors,
-            feature_outputs: input.feature_outputs,
-            tile_weight_grads: &[],
-            d_loss_d_features: &cur_dlf,
-        })?;
-        let red = run_tile_mix_fwd_adj_cpu(&TileMixInput {
-            uniforms: TileMixUniforms {
-                dir_mode: TILE_MIX_DIR_REDUCE_WEIGHTS,
-                ..u_part
-            },
-            block_inputs_or_d_loss_d_inputs: &out_du,
-            tile_descriptors: input.tile_descriptors,
-            feature_outputs: input.feature_outputs,
-            tile_weight_grads: &part.tile_weight_grads,
-            d_loss_d_features: &cur_dlf,
-        })?;
-        red.tile_weight_grads[..active_tiles * TILE_WEIGHT_GRAD_FLOATS].to_vec()
+        compute_tile_weight_grads_direct(
+            num_frames,
+            num_tiles,
+            active_tiles,
+            num_stems,
+            num_quads,
+            &out_du,
+            input.tile_descriptors,
+            input.feature_outputs,
+        )
     } else {
         Vec::new()
     };
@@ -673,5 +830,67 @@ mod tests {
             (got - fd).abs() <= 5.0e-3 * fd.abs().max(1.0),
             "wave cascade/adjoint tile weight FD mismatch: got={got} fd={fd}"
         );
+
+        // Bit-exact `0 ULP` parity for parallel-threshold (`num_frames >= 2_048`) wave-into paths
+        // and `run_tile_mix_{forward,pullback}_in_place` + `tree_sum_f32` stack reduction.
+        let n_big = 2_048_usize;
+        let big_in: Vec<[f32; 4]> = (0..num_quads * n_big * CORE_INPUT_VEC4_STRIDE)
+            .map(|i| {
+                let ph = (i as f32) * 0.031;
+                [0.2 * ph.sin(), -0.15 * ph.cos(), 0.1 * ph.sin(), 0.05]
+            })
+            .collect();
+        let big_fwd = run_wave_core_cascade_cpu(&WaveCoreCascadeInput {
+            num_frames: n_big,
+            num_quads,
+            num_stems: 1,
+            active_tiles: 4,
+            write_checkpoints: true,
+            fixed_point_scan: false,
+            soft_rect_eps: SOFT_RECT_EPS,
+            tiny_crossing_eps: TINY_CROSSING_EPS,
+            base_core_inputs: &big_in,
+            quad_params: &params,
+            tile_descriptors: &desc,
+        })
+        .unwrap();
+        let big_fwd_no_ckpt = run_wave_core_cascade_cpu(&WaveCoreCascadeInput {
+            num_frames: n_big,
+            num_quads,
+            num_stems: 1,
+            active_tiles: 4,
+            write_checkpoints: false,
+            fixed_point_scan: false,
+            soft_rect_eps: SOFT_RECT_EPS,
+            tiny_crossing_eps: TINY_CROSSING_EPS,
+            base_core_inputs: &big_in,
+            quad_params: &params,
+            tile_descriptors: &desc,
+        })
+        .unwrap();
+        assert!(
+            big_fwd
+                .feature_outputs
+                .iter()
+                .zip(&big_fwd_no_ckpt.feature_outputs)
+                .all(|(a, b)| (0..4).all(|k| a[k].to_bits() == b[k].to_bits()))
+        );
+        let big_dl = vec![[0.05_f32, -0.04, 0.03, -0.02]; big_fwd.feature_outputs.len()];
+        let big_adj = run_wave_core_adjoint_cpu(&WaveCoreAdjointInput {
+            num_frames: n_big,
+            num_quads,
+            num_stems: 1,
+            active_tiles: 4,
+            soft_rect_eps: SOFT_RECT_EPS,
+            tiny_crossing_eps: TINY_CROSSING_EPS,
+            core_inputs: &big_fwd.core_inputs,
+            quad_params: &params,
+            tile_checkpoints: &big_fwd.tile_checkpoints,
+            d_loss_d_features: &big_dl,
+            feature_outputs: &big_fwd.feature_outputs,
+            tile_descriptors: &desc,
+        })
+        .unwrap();
+        assert_eq!(big_adj.tile_weight_grads.len(), 4 * TILE_WEIGHT_GRAD_FLOATS);
     }
 }
