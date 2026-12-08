@@ -527,6 +527,11 @@ pub(crate) fn run_causal_core_cascade_with_crossbar(
         base_core_inputs: &base_core_inputs,
         quad_params: &quad_params,
         tile_descriptors: &tile_descriptors,
+        has_prev: false,
+        has_next: false,
+        front_svf_params: None,
+        front_seed_ckpt: None,
+        wave_seed_ckpt: None,
     })?;
 
     Ok(CausalCascadeOutput {

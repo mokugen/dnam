@@ -2,8 +2,8 @@
 //! [`crate::cpu::CpuRunner`] and `WgpuRunner` (`ref[train.pipeline.webgpu-scans-and-ozaki]`).
 
 use dnam_kernels::{
-    CoreQuadV4ParamsStereo4, GpuVec4, KernelVec4, SonaParaLruDuhemCoeffs4, SonaToneFoldedBlock0,
-    TptSvfCoeffs4,
+    CoreQuadV4ParamsStereo4, GpuVec4, KernelVec4, SONA_V4_FRONT_SVF_QUADS, SonaParaLruDuhemCoeffs4,
+    SonaToneFoldedBlock0, TptSvfCoeffs4,
 };
 
 use crate::error::TrainError;
@@ -301,7 +301,20 @@ pub struct TileMixOutput {
     pub d_loss_d_features: Vec<[f32; 4]>,
 }
 
-/// Wave-batched forward cascade input executing Waves `0..=3` + `tile_mix_fwd_adj(0)` in 1 submit per chunk.
+/// Returns active `FrontSvfPreBank` count (`1 / 2 / 2 / 3`) for `num_quads` `CoreQuad`s.
+#[inline]
+#[must_use]
+pub const fn front_svf_count_for_quads(num_quads: usize) -> usize {
+    match num_quads {
+        0..=4 => SONA_V4_FRONT_SVF_QUADS[0],
+        5..=6 => SONA_V4_FRONT_SVF_QUADS[1],
+        7..=8 => SONA_V4_FRONT_SVF_QUADS[2],
+        _ => SONA_V4_FRONT_SVF_QUADS[3],
+    }
+}
+
+/// Wave-batched forward cascade input executing `FrontSvfPreBank` + Waves `0..=3` +
+/// `tile_mix_fwd_adj(0)` in 1 submit per chunk.
 #[derive(Clone, Debug)]
 pub struct WaveCoreCascadeInput<'a> {
     /// Frames per stem.
@@ -312,7 +325,7 @@ pub struct WaveCoreCascadeInput<'a> {
     pub num_stems: usize,
     /// Active `SONA_INTERBLOCK_TILES` count (`5`, `13`, `24`, or `37`).
     pub active_tiles: usize,
-    /// Whether to return `tile_checkpoints` (`true` for training backward pass).
+    /// Whether to return `tile_checkpoints` and `core_inputs` (`true` for training backward pass).
     pub write_checkpoints: bool,
     /// Whether to set `FUSED_FLAG_FIXED_POINT_SCAN` during `fused_core_scan_256`.
     pub fixed_point_scan: bool,
@@ -320,26 +333,48 @@ pub struct WaveCoreCascadeInput<'a> {
     pub soft_rect_eps: f32,
     /// `AlgADAA1` tiny crossing distance threshold (`TINY_CROSSING_EPS`).
     pub tiny_crossing_eps: f32,
-    /// Base per-quad stereo inputs (`num_stems * num_quads * num_frames * 2`) before inter-block mixing.
+    /// Base per-quad stereo inputs (`num_stems * num_quads * num_frames * 2`) before `FrontSvfPreBank`
+    /// and inter-block mixing.
     pub base_core_inputs: &'a [[f32; 4]],
     /// Packed `28 × Vec4` parameters (`num_stems * num_quads * 28`).
     pub quad_params: &'a [[f32; 4]],
     /// Packed `13 × Vec4` inter-block tile descriptors (`active_tiles * 13`).
     pub tile_descriptors: &'a [[f32; 4]],
+    /// Whether a preceding BPTT chunk exists (`lead_pad = 256` frames, `tile_start = 1`).
+    pub has_prev: bool,
+    /// Whether a following BPTT chunk exists (`tail_pad = 1` frame, emit exit checkpoints).
+    pub has_next: bool,
+    /// Optional `FrontSvfPreBank` parameters (`num_stems * num_front * 28`) active on Block 0 `{0, 4, 8}`.
+    pub front_svf_params: Option<&'a [[f32; 4]]>,
+    /// Optional preceding chunk `FrontSvfPreBank` exit checkpoint (`num_stems * num_front * 12`).
+    pub front_seed_ckpt: Option<&'a [[f32; 4]]>,
+    /// Optional preceding chunk `CoreQuad` wave exit checkpoint (`num_stems * num_quads * 12`).
+    pub wave_seed_ckpt: Option<&'a [[f32; 4]]>,
 }
 
-/// Wave-batched forward cascade output matching `CausalCascadeOutput`.
+/// Wave-batched forward cascade output matching `CausalCascadeOutput` plus chunk exit checkpoints.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WaveCoreCascadeOutput {
-    /// Post-`tile_mix` core inputs (`num_stems * num_quads * num_frames * 2`).
+    /// Post-`FrontSvfPreBank` and post-`tile_mix` core inputs (`num_stems * num_quads * num_frames * 2`).
     pub core_inputs: Vec<[f32; 4]>,
     /// Tile boundary checkpoints (`num_stems * num_quads * num_tiles * 12` when `write_checkpoints`).
     pub tile_checkpoints: Vec<[f32; 4]>,
     /// Core feature outputs (`num_stems * num_quads * num_frames * 6`).
     pub feature_outputs: Vec<[f32; 4]>,
+    /// Pre-`FrontSvfPreBank` inputs (`num_stems * num_front * num_frames * 2` when `front_svf_params` & `write_checkpoints`).
+    pub front_svf_inputs: Vec<[f32; 4]>,
+    /// `FrontSvfPreBank` tile checkpoints (`num_stems * num_front * num_tiles * 12` when `front_svf_params` & `write_checkpoints`).
+    pub front_svf_checkpoints: Vec<[f32; 4]>,
+    /// `FrontSvfPreBank` feature outputs (`num_stems * num_front * num_frames * 6` when `front_svf_params` & `write_checkpoints`).
+    pub front_svf_outputs: Vec<[f32; 4]>,
+    /// Chunk exit `FrontSvfPreBank` checkpoint (`num_stems * num_front * 12` when `front_svf_params` & `has_next`).
+    pub front_exit_ckpt: Vec<[f32; 4]>,
+    /// Chunk exit `CoreQuad` checkpoint (`num_stems * num_quads * 12` when `has_next`).
+    pub wave_exit_ckpt: Vec<[f32; 4]>,
 }
 
-/// Wave-batched reverse BPTT input executing reverse Waves `3..=0` + `tile_mix_fwd_adj(1,2,3)` in 1 submit per chunk.
+/// Wave-batched reverse BPTT input executing reverse Waves `3..=0` + `tile_mix_fwd_adj(1,2,3)` +
+/// optional `FrontSvfPreBank` reverse adjoint in 1 submit per chunk.
 #[derive(Clone, Debug)]
 pub struct WaveCoreAdjointInput<'a> {
     /// Frames per stem.
@@ -354,7 +389,7 @@ pub struct WaveCoreAdjointInput<'a> {
     pub soft_rect_eps: f32,
     /// `AlgADAA1` tiny crossing distance threshold (`TINY_CROSSING_EPS`).
     pub tiny_crossing_eps: f32,
-    /// Post-`tile_mix` forward `core_inputs` (`num_stems * num_quads * num_frames * 2`).
+    /// Post-`FrontSvfPreBank` and post-`tile_mix` forward `core_inputs` (`num_stems * num_quads * num_frames * 2`).
     pub core_inputs: &'a [[f32; 4]],
     /// Packed `28 × Vec4` parameters (`num_stems * num_quads * 28`).
     pub quad_params: &'a [[f32; 4]],
@@ -366,17 +401,57 @@ pub struct WaveCoreAdjointInput<'a> {
     pub feature_outputs: &'a [[f32; 4]],
     /// Packed `13 × Vec4` inter-block tile descriptors (`active_tiles * 13`).
     pub tile_descriptors: &'a [[f32; 4]],
+    /// Whether a preceding chunk exists (emit `front_entry_adj` & `wave_entry_adj`).
+    pub has_prev: bool,
+    /// Whether a following chunk exists (seed from `front_exit_adj` & `wave_exit_adj`).
+    pub has_next: bool,
+    /// Defer `TILE_MIX_DIR_REDUCE_WEIGHTS` and emit per-tile partials in `tile_weight_partials`.
+    pub deferred_tile_partials: bool,
+    /// Accumulate pre-`FrontSvfPreBank` input adjoints into `d_crossbar_add`.
+    pub collect_cb: bool,
+    /// Optional `FrontSvfPreBank` packed parameters (`num_stems * num_front * 28`).
+    pub front_svf_params: Option<&'a [[f32; 4]]>,
+    /// Optional `FrontSvfPreBank` forward inputs (`num_stems * num_front * num_frames * 2`).
+    pub front_svf_inputs: Option<&'a [[f32; 4]]>,
+    /// Optional `FrontSvfPreBank` forward checkpoints (`num_stems * num_front * num_tiles * 12`).
+    pub front_svf_checkpoints: Option<&'a [[f32; 4]]>,
+    /// Optional `FrontSvfPreBank` forward feature outputs (`num_stems * num_front * num_frames * 6`).
+    pub front_svf_outputs: Option<&'a [[f32; 4]]>,
+    /// Optional reverse exit boundary seed for `FrontSvfPreBank` (`num_stems * num_front * 24`).
+    pub front_exit_adj: Option<&'a [[f32; 4]]>,
+    /// Optional per-wave reverse exit boundary seeds (`num_stems * wg_x * 24` per block).
+    pub wave_exit_adj: Option<[&'a [[f32; 4]]; 4]>,
 }
 
-/// Wave-batched reverse BPTT output containing quad input/parameter grads and exact deterministic tile weight grads.
+/// Wave-batched reverse BPTT output containing quad input/parameter grads, `FrontSvfPreBank`
+/// grads, chunk entry adjoints, and exact deterministic tile weight grads or deferred partials.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WaveCoreAdjointOutput {
-    /// Gradient w.r.t. post-`tile_mix` `core_inputs` (`num_stems * num_quads * num_frames * 2`).
+    /// Gradient w.r.t. post-`FrontSvfPreBank` / post-`tile_mix` `core_inputs` (`num_stems * num_quads * num_frames * 2`).
     pub d_loss_d_inputs: Vec<[f32; 4]>,
     /// Per-tile parameter gradients (`num_stems * num_quads * num_tiles * 28`).
     pub param_grads: Vec<[f32; 4]>,
-    /// Deterministic reduced tile weight gradients (`active_tiles * 48`: `[odd 4×4, even 4×4, lru 4×4]`).
+    /// Deterministic reduced tile weight gradients (`active_tiles * 48`: `[odd 4×4, even 4×4, lru 4×4]`)
+    /// when `!deferred_tile_partials`.
     pub tile_weight_grads: Vec<f32>,
+    /// Per-tile partial weight gradients (`num_stems * active_tiles * num_tiles * 48`) when
+    /// `deferred_tile_partials` is enabled.
+    pub tile_weight_partials: Vec<f32>,
+    /// `FrontSvfPreBank` input gradients (`num_stems * num_front * num_frames * 2`) when
+    /// `front_svf_params` is `Some`.
+    pub front_d_loss_d_inputs: Vec<[f32; 4]>,
+    /// `FrontSvfPreBank` per-tile parameter gradients (`num_stems * num_front * num_tiles * 28`)
+    /// when `front_svf_params` is `Some`.
+    pub front_param_grads: Vec<[f32; 4]>,
+    /// Updated `FrontSvfPreBank` entry adjoint carry (`num_stems * num_front * 24`) when
+    /// `has_prev && front_svf_params.is_some()`.
+    pub front_entry_adj: Vec<[f32; 4]>,
+    /// Updated per-wave entry adjoint carries (`[Vec<[f32; 4]>; 4]`, `num_stems * wg_x * 24`)
+    /// when `has_prev`.
+    pub wave_entry_adj: [Vec<[f32; 4]>; 4],
+    /// Pre-`FrontSvfPreBank` input adjoints (`num_stems * num_quads * num_frames * 2`) ready for
+    /// `d_crossbar_add` accumulation when `collect_cb` is enabled.
+    pub d_crossbar_add: Vec<[f32; 4]>,
 }
 
 /// Shared input bundle for multi-candidate `inner_opt_step`.

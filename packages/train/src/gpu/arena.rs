@@ -278,6 +278,11 @@ pub(super) mod tests {
             base_core_inputs: &base_core_inputs,
             quad_params: &quad_params,
             tile_descriptors: &[],
+            has_prev: false,
+            has_next: false,
+            front_svf_params: None,
+            front_seed_ckpt: None,
+            wave_seed_ckpt: None,
         };
         let cpu_fwd = cpu.run_wave_core_cascade(&fwd_in).unwrap();
         let adj_in = WaveCoreAdjointInput {
@@ -293,6 +298,16 @@ pub(super) mod tests {
             d_loss_d_features: &d_loss_d_features,
             feature_outputs: &cpu_fwd.feature_outputs,
             tile_descriptors: &[],
+            has_prev: false,
+            has_next: false,
+            deferred_tile_partials: false,
+            collect_cb: false,
+            front_svf_params: None,
+            front_svf_inputs: None,
+            front_svf_checkpoints: None,
+            front_svf_outputs: None,
+            front_exit_adj: None,
+            wave_exit_adj: None,
         };
         let cpu_adj = cpu.run_wave_core_adjoint(&adj_in).unwrap();
         ConcurrentWorkerRef {
@@ -341,6 +356,11 @@ pub(super) mod tests {
                                 base_core_inputs: &wref.base_core_inputs,
                                 quad_params: &wref.quad_params,
                                 tile_descriptors: &[],
+                                has_prev: false,
+                                has_next: false,
+                                front_svf_params: None,
+                                front_seed_ckpt: None,
+                                wave_seed_ckpt: None,
                             })
                             .unwrap();
                         let feat_diff =
@@ -364,6 +384,16 @@ pub(super) mod tests {
                                 d_loss_d_features: &wref.d_loss_d_features,
                                 feature_outputs: &fwd.feature_outputs,
                                 tile_descriptors: &[],
+                                has_prev: false,
+                                has_next: false,
+                                deferred_tile_partials: false,
+                                collect_cb: false,
+                                front_svf_params: None,
+                                front_svf_inputs: None,
+                                front_svf_checkpoints: None,
+                                front_svf_outputs: None,
+                                front_exit_adj: None,
+                                wave_exit_adj: None,
                             })
                             .unwrap();
                         let du_diff =
@@ -407,6 +437,16 @@ pub(super) mod tests {
                                 d_loss_d_features: &wref.d_loss_d_features,
                                 feature_outputs: &wref.cpu_fwd.feature_outputs,
                                 tile_descriptors: &[],
+                                has_prev: false,
+                                has_next: false,
+                                deferred_tile_partials: false,
+                                collect_cb: false,
+                                front_svf_params: None,
+                                front_svf_inputs: None,
+                                front_svf_checkpoints: None,
+                                front_svf_outputs: None,
+                                front_exit_adj: None,
+                                wave_exit_adj: None,
                             })
                             .unwrap();
                         let du_diff =

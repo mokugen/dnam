@@ -517,6 +517,11 @@ fn test_v4_alg_adaa_clamp_seam_37_tile_cascade_and_prescreen_parity() {
             base_core_inputs: &base_in,
             quad_params: &quad_params,
             tile_descriptors: &tile_desc,
+            has_prev: false,
+            has_next: false,
+            front_svf_params: None,
+            front_seed_ckpt: None,
+            wave_seed_ckpt: None,
         })
         .unwrap();
     let dl_cas = vec![[0.12_f32, -0.08, 0.15, -0.10]; fwd_c.feature_outputs.len()];
@@ -534,6 +539,16 @@ fn test_v4_alg_adaa_clamp_seam_37_tile_cascade_and_prescreen_parity() {
             d_loss_d_features: &dl_cas,
             feature_outputs: &fwd_c.feature_outputs,
             tile_descriptors: &tile_desc,
+            has_prev: false,
+            has_next: false,
+            deferred_tile_partials: false,
+            collect_cb: false,
+            front_svf_params: None,
+            front_svf_inputs: None,
+            front_svf_checkpoints: None,
+            front_svf_outputs: None,
+            front_exit_adj: None,
+            wave_exit_adj: None,
         })
         .unwrap();
 
@@ -551,6 +566,11 @@ fn test_v4_alg_adaa_clamp_seam_37_tile_cascade_and_prescreen_parity() {
                 base_core_inputs: &base_in,
                 quad_params: &quad_params,
                 tile_descriptors: &tile_desc,
+                has_prev: false,
+                has_next: false,
+                front_svf_params: None,
+                front_seed_ckpt: None,
+                wave_seed_ckpt: None,
             })
             .unwrap();
         let adj_g = gpu
@@ -567,6 +587,16 @@ fn test_v4_alg_adaa_clamp_seam_37_tile_cascade_and_prescreen_parity() {
                 d_loss_d_features: &dl_cas,
                 feature_outputs: &fwd_g.feature_outputs,
                 tile_descriptors: &tile_desc,
+                has_prev: false,
+                has_next: false,
+                deferred_tile_partials: false,
+                collect_cb: false,
+                front_svf_params: None,
+                front_svf_inputs: None,
+                front_svf_checkpoints: None,
+                front_svf_outputs: None,
+                front_exit_adj: None,
+                wave_exit_adj: None,
             })
             .unwrap();
         assert_slice_close(
@@ -616,6 +646,11 @@ fn test_v4_alg_adaa_clamp_seam_37_tile_cascade_and_prescreen_parity() {
                     base_core_inputs: &base_in,
                     quad_params: &qp,
                     tile_descriptors: &tile_desc,
+                    has_prev: false,
+                    has_next: false,
+                    front_svf_params: None,
+                    front_seed_ckpt: None,
+                    wave_seed_ckpt: None,
                 })
                 .unwrap();
             o.feature_outputs

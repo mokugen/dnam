@@ -660,6 +660,11 @@ fn test_wgpu_ultra_wave_cascade_adjoint_resident_streamed_and_arena_reuse() {
             base_core_inputs: &res_in,
             quad_params: &quad_params,
             tile_descriptors: &tile_desc,
+            has_prev: false,
+            has_next: false,
+            front_svf_params: None,
+            front_seed_ckpt: None,
+            wave_seed_ckpt: None,
         })
         .unwrap();
     let dlf_res = vec![[0.14_f32, -0.09, 0.07, -0.05]; fwd_cpu.feature_outputs.len()];
@@ -677,6 +682,16 @@ fn test_wgpu_ultra_wave_cascade_adjoint_resident_streamed_and_arena_reuse() {
             d_loss_d_features: &dlf_res,
             feature_outputs: &fwd_cpu.feature_outputs,
             tile_descriptors: &tile_desc,
+            has_prev: false,
+            has_next: false,
+            deferred_tile_partials: false,
+            collect_cb: false,
+            front_svf_params: None,
+            front_svf_inputs: None,
+            front_svf_checkpoints: None,
+            front_svf_outputs: None,
+            front_exit_adj: None,
+            wave_exit_adj: None,
         })
         .unwrap();
 
@@ -696,6 +711,11 @@ fn test_wgpu_ultra_wave_cascade_adjoint_resident_streamed_and_arena_reuse() {
             base_core_inputs: &str_in,
             quad_params: &quad_params,
             tile_descriptors: &tile_desc,
+            has_prev: false,
+            has_next: false,
+            front_svf_params: None,
+            front_seed_ckpt: None,
+            wave_seed_ckpt: None,
         })
         .unwrap();
     let dlf_str = vec![[0.11_f32, -0.08, 0.05, -0.04]; fwd_str_c.feature_outputs.len()];
@@ -713,6 +733,16 @@ fn test_wgpu_ultra_wave_cascade_adjoint_resident_streamed_and_arena_reuse() {
             d_loss_d_features: &dlf_str,
             feature_outputs: &fwd_str_c.feature_outputs,
             tile_descriptors: &tile_desc,
+            has_prev: false,
+            has_next: false,
+            deferred_tile_partials: false,
+            collect_cb: false,
+            front_svf_params: None,
+            front_svf_inputs: None,
+            front_svf_checkpoints: None,
+            front_svf_outputs: None,
+            front_exit_adj: None,
+            wave_exit_adj: None,
         })
         .unwrap();
 
@@ -731,6 +761,11 @@ fn test_wgpu_ultra_wave_cascade_adjoint_resident_streamed_and_arena_reuse() {
                 base_core_inputs: &res_in,
                 quad_params: &quad_params,
                 tile_descriptors: &tile_desc,
+                has_prev: false,
+                has_next: false,
+                front_svf_params: None,
+                front_seed_ckpt: None,
+                wave_seed_ckpt: None,
             })
             .unwrap();
         assert_vec4_close(
@@ -754,6 +789,16 @@ fn test_wgpu_ultra_wave_cascade_adjoint_resident_streamed_and_arena_reuse() {
                 d_loss_d_features: &dlf_res,
                 feature_outputs: &fwd_g.feature_outputs,
                 tile_descriptors: &tile_desc,
+                has_prev: false,
+                has_next: false,
+                deferred_tile_partials: false,
+                collect_cb: false,
+                front_svf_params: None,
+                front_svf_inputs: None,
+                front_svf_checkpoints: None,
+                front_svf_outputs: None,
+                front_exit_adj: None,
+                wave_exit_adj: None,
             })
             .unwrap();
         assert_vec4_close(
@@ -781,6 +826,11 @@ fn test_wgpu_ultra_wave_cascade_adjoint_resident_streamed_and_arena_reuse() {
                     base_core_inputs: &res_in,
                     quad_params: &quad_params,
                     tile_descriptors: &d,
+                    has_prev: false,
+                    has_next: false,
+                    front_svf_params: None,
+                    front_seed_ckpt: None,
+                    wave_seed_ckpt: None,
                 })
                 .unwrap();
             o.feature_outputs
@@ -814,6 +864,11 @@ fn test_wgpu_ultra_wave_cascade_adjoint_resident_streamed_and_arena_reuse() {
                 base_core_inputs: &str_in,
                 quad_params: &quad_params,
                 tile_descriptors: &tile_desc,
+                has_prev: false,
+                has_next: false,
+                front_svf_params: None,
+                front_seed_ckpt: None,
+                wave_seed_ckpt: None,
             })
             .unwrap();
         assert_vec4_close(
@@ -837,6 +892,16 @@ fn test_wgpu_ultra_wave_cascade_adjoint_resident_streamed_and_arena_reuse() {
                 d_loss_d_features: &dlf_str,
                 feature_outputs: &fwd_str_g.feature_outputs,
                 tile_descriptors: &tile_desc,
+                has_prev: false,
+                has_next: false,
+                deferred_tile_partials: false,
+                collect_cb: false,
+                front_svf_params: None,
+                front_svf_inputs: None,
+                front_svf_checkpoints: None,
+                front_svf_outputs: None,
+                front_exit_adj: None,
+                wave_exit_adj: None,
             })
             .unwrap();
         assert_vec4_close(
@@ -884,6 +949,11 @@ fn test_wgpu_ultra_wave_cascade_adjoint_resident_streamed_and_arena_reuse() {
                 base_core_inputs: &res_in,
                 quad_params: &quad_params,
                 tile_descriptors: &tile_desc,
+                has_prev: false,
+                has_next: false,
+                front_svf_params: None,
+                front_seed_ckpt: None,
+                wave_seed_ckpt: None,
             })
             .unwrap();
         assert_eq!(

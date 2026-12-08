@@ -1,6 +1,9 @@
-//! Wave-batched forward cascade (`Waves 0..=3` + `tile_mix_fwd_adj(0)`) executing inside
-//! [`super::super::GpuTrainArena`] with automatic `<= 2,048`-frame chunked streaming
-//! (`ref[train.pipeline.webgpu-scans-and-ozaki]`).
+//! Wave-batched forward cascade (`FrontSvfPreBank` + `Waves 0..=3` + `tile_mix_fwd_adj(0)`)
+//! executing inside [`super::super::GpuTrainArena`] with automatic `<= 2,048`-frame chunked
+//! streaming and cross-chunk continuity (`ref[train.pipeline.webgpu-scans-and-ozaki]`).
+
+mod budget;
+mod front_svf;
 
 use core::mem::size_of_val;
 
@@ -14,75 +17,24 @@ use super::super::super::abi::{
 use super::super::super::dispatch::read_vec4_vec;
 use super::super::super::shaders::KernelId;
 use super::super::{
-    ArenaLimits, ArenaState, GpuTrainArena, aligned_upload, create_and_record_pass,
-    encode_readback_copy, finish_readbacks,
+    ArenaLimits, GpuTrainArena, aligned_upload, create_and_record_pass, encode_readback_copy,
+    finish_readbacks,
 };
 use super::chunking::{
-    StemFrameSpan, WAVE_METAL_CHUNK_MAX_FRAMES, choose_stream_frames, slice_stem_frame_chunk,
-    store_stem_frame_chunk, validate_descriptors,
+    StemFrameSpan, WAVE_METAL_CHUNK_MAX_FRAMES, build_front_copy_descriptors, choose_stream_frames,
+    slice_stem_frame_chunk, store_stem_frame_chunk, validate_descriptors,
 };
 use crate::error::TrainError;
-use crate::runner::types::{WaveCoreCascadeInput, WaveCoreCascadeOutput};
+use crate::runner::types::{
+    WaveCoreCascadeInput, WaveCoreCascadeOutput, front_svf_count_for_quads,
+};
+use budget::{CascadeChunkSpec, cascade_chunk_fits};
+use front_svf::{
+    FrontCascadePass, FrontCascadePrepare, build_local_seed_ckpts, init_carry_from_seed,
+    prepare_front_cascade_gpu, record_front_cascade_passes,
+};
 
-#[derive(Clone, Copy)]
-pub(in super::super) struct CascadeChunkSpec {
-    pub num_stems: usize,
-    pub num_quads: usize,
-    pub chunk_frames: usize,
-    pub active_tiles: usize,
-    pub write_checkpoints: bool,
-    pub has_prev: bool,
-    pub has_next: bool,
-}
-
-pub(in super::super) fn cascade_chunk_fits(
-    st: &ArenaState,
-    spec: CascadeChunkSpec,
-    limits: ArenaLimits,
-) -> bool {
-    let cur_q = (spec.num_stems * spec.num_quads) as u64;
-    let lead_pad = usize::from(spec.has_prev) * TILE_FRAMES;
-    let tail_pad = usize::from(spec.has_next);
-    let local_frames = (lead_pad + spec.chunk_frames + tail_pad) as u64;
-    let local_tiles =
-        (usize::from(spec.has_prev) + spec.chunk_frames.div_ceil(TILE_FRAMES) + tail_pad) as u64;
-    let in_bytes = cur_q * local_frames * (CORE_INPUT_VEC4_STRIDE as u64) * 16;
-    let params_bytes = cur_q * (QUAD_PARAMS_VEC4_STRIDE as u64) * 16;
-    let ckpt_bytes = cur_q * local_tiles * (TILE_CKPT_VEC4_STRIDE as u64) * 16;
-    let feat_bytes = cur_q * local_frames * (FEATURE_VEC4_STRIDE as u64) * 16;
-    let need_ckpt_rb = spec.write_checkpoints || spec.has_next;
-
-    let mut updates = [
-        (&st.core_inputs, in_bytes),
-        (&st.quad_params, params_bytes),
-        (&st.tile_checkpoints, ckpt_bytes),
-        (&st.feature_outputs, feat_bytes),
-        (&st.dummy_tiny, 16),
-        (
-            &st.readbacks[0],
-            if spec.write_checkpoints { in_bytes } else { 0 },
-        ),
-        (&st.readbacks[1], feat_bytes),
-        (&st.tile_descriptors, 0),
-        (&st.readbacks[2], 0),
-    ];
-    let mut len = 7_usize;
-    if spec.active_tiles > 0 {
-        updates[len] = (
-            &st.tile_descriptors,
-            (spec.active_tiles * TILE_DESC_VEC4_STRIDE * 16) as u64,
-        );
-        len += 1;
-    }
-    if need_ckpt_rb {
-        updates[len] = (&st.readbacks[2], ckpt_bytes);
-        len += 1;
-    }
-    let (max_single, total) = st.project_allocations(&updates[..len]);
-    max_single <= limits.cap_bytes && total <= limits.budget_bytes
-}
-
-/// Executes all 4 waves (`Waves 0..=3` + `tile_mix_fwd_adj(0)`) inside [`GpuTrainArena`].
+/// Executes `FrontSvfPreBank` + all 4 waves (`Waves 0..=3` + `tile_mix_fwd_adj(0)`) inside [`GpuTrainArena`].
 pub(in super::super) fn run_wave_core_cascade(
     arena: &GpuTrainArena,
     input: &WaveCoreCascadeInput<'_>,
@@ -114,6 +66,19 @@ pub(in super::super) fn run_wave_core_cascade(
         active_tiles,
         "run_wave_core_cascade(tile_descriptors)",
     )?;
+    let num_front = front_svf_count_for_quads(num_quads).min(3);
+    let total_front = num_stems * num_front;
+    let has_front = input.front_svf_params.is_some();
+    if let Some(fp) = input.front_svf_params {
+        let need_fp = total_front * QUAD_PARAMS_VEC4_STRIDE;
+        if fp.len() < need_fp {
+            return Err(TrainError::InvalidDimensions {
+                context: "run_wave_core_cascade(front_svf_params)",
+                expected: need_fp,
+                actual: fp.len(),
+            });
+        }
+    }
 
     let ctx = arena.context();
     let cap = ctx.max_storage_binding_bytes();
@@ -137,8 +102,9 @@ pub(in super::super) fn run_wave_core_cascade(
                 chunk_frames: num_frames,
                 active_tiles,
                 write_checkpoints: input.write_checkpoints,
-                has_prev: false,
-                has_next: false,
+                has_prev: input.has_prev,
+                has_next: input.has_next,
+                has_front,
             },
             limits,
         );
@@ -156,8 +122,9 @@ pub(in super::super) fn run_wave_core_cascade(
                     chunk_frames: cf,
                     active_tiles,
                     write_checkpoints: input.write_checkpoints,
-                    has_prev: multi,
-                    has_next: multi,
+                    has_prev: input.has_prev || multi,
+                    has_next: input.has_next || multi,
+                    has_front,
                 },
                 limits,
             )
@@ -177,30 +144,84 @@ pub(in super::super) fn run_wave_core_cascade(
     } else {
         Vec::new()
     };
+    let mut out_front_in = if has_front && input.write_checkpoints {
+        vec![[0.0_f32; 4]; total_front * num_frames * CORE_INPUT_VEC4_STRIDE]
+    } else {
+        Vec::new()
+    };
+    let mut out_front_ckpt = if has_front && input.write_checkpoints {
+        vec![[0.0_f32; 4]; total_front * num_tiles * TILE_CKPT_VEC4_STRIDE]
+    } else {
+        Vec::new()
+    };
+    let mut out_front_feat = if has_front && input.write_checkpoints {
+        vec![[0.0_f32; 4]; total_front * num_frames * FEATURE_VEC4_STRIDE]
+    } else {
+        Vec::new()
+    };
+    let mut out_front_exit_ckpt = if has_front && input.has_next {
+        vec![[0.0_f32; 4]; total_front * TILE_CKPT_VEC4_STRIDE]
+    } else {
+        Vec::new()
+    };
+    let mut out_wave_exit_ckpt = if input.has_next {
+        vec![[0.0_f32; 4]; total_q * TILE_CKPT_VEC4_STRIDE]
+    } else {
+        Vec::new()
+    };
 
     let fp_flag = if input.fixed_point_scan {
         FUSED_FLAG_FIXED_POINT_SCAN
     } else {
         0
     };
+    let front_copy_desc = if has_front {
+        build_front_copy_descriptors(num_front)
+    } else {
+        Vec::new()
+    };
 
     for stem_start in (0..num_stems).step_by(stem_group) {
         let cur_stems = (num_stems - stem_start).min(stem_group);
         let cur_q = cur_stems * num_quads;
+        let cur_front = cur_stems * num_front;
         let p_off = stem_start * num_quads * QUAD_PARAMS_VEC4_STRIDE;
         let sub_params = &input.quad_params[p_off..p_off + cur_q * QUAD_PARAMS_VEC4_STRIDE];
-        let mut carry_ckpt = vec![[0.0_f32; 4]; cur_q * TILE_CKPT_VEC4_STRIDE];
+        let mut carry_ckpt = if input.has_prev {
+            init_carry_from_seed(
+                input.wave_seed_ckpt,
+                stem_start * num_quads,
+                cur_q,
+                "run_wave_core_cascade(wave_seed_ckpt)",
+            )?
+        } else {
+            vec![[0.0_f32; 4]; cur_q * TILE_CKPT_VEC4_STRIDE]
+        };
+        let mut carry_front_ckpt = if has_front {
+            if input.has_prev {
+                init_carry_from_seed(
+                    input.front_seed_ckpt,
+                    stem_start * num_front,
+                    cur_front,
+                    "run_wave_core_cascade(front_seed_ckpt)",
+                )?
+            } else {
+                vec![[0.0_f32; 4]; cur_front * TILE_CKPT_VEC4_STRIDE]
+            }
+        } else {
+            Vec::new()
+        };
         let mut frame_start = 0_usize;
 
         while frame_start < num_frames {
             let chunk_frames = (num_frames - frame_start).min(block_frames);
             let chunk_tiles = chunk_frames.div_ceil(TILE_FRAMES);
-            let has_prev = frame_start > 0;
-            let has_next = frame_start + chunk_frames < num_frames;
-            let lead_pad = if has_prev { TILE_FRAMES } else { 0 };
-            let tail_pad = usize::from(has_next);
+            let sub_has_prev = input.has_prev || frame_start > 0;
+            let sub_has_next = input.has_next || (frame_start + chunk_frames < num_frames);
+            let lead_pad = if sub_has_prev { TILE_FRAMES } else { 0 };
+            let tail_pad = usize::from(sub_has_next);
             let local_frames = lead_pad + chunk_frames + tail_pad;
-            let local_tiles = usize::from(has_prev) + chunk_tiles + tail_pad;
+            let local_tiles = usize::from(sub_has_prev) + chunk_tiles + tail_pad;
 
             let span_in = StemFrameSpan {
                 stem_start,
@@ -214,15 +235,12 @@ pub(in super::super) fn run_wave_core_cascade(
             };
             let local_in =
                 slice_stem_frame_chunk(input.base_core_inputs, span_in, tail_pad, [0.0_f32; 4]);
-            let seed_ckpts = if has_prev {
-                let mut seed = vec![[0.0_f32; 4]; cur_q * local_tiles * TILE_CKPT_VEC4_STRIDE];
-                for ql in 0..cur_q {
-                    let dst = (ql * local_tiles + 1) * TILE_CKPT_VEC4_STRIDE;
-                    let src = ql * TILE_CKPT_VEC4_STRIDE;
-                    seed[dst..dst + TILE_CKPT_VEC4_STRIDE]
-                        .copy_from_slice(&carry_ckpt[src..src + TILE_CKPT_VEC4_STRIDE]);
+            let seed_ckpts = if sub_has_prev {
+                if input.has_prev && frame_start == 0 && input.wave_seed_ckpt.is_none() {
+                    None
+                } else {
+                    Some(build_local_seed_ckpts(&carry_ckpt, cur_q, local_tiles))
                 }
-                Some(seed)
             } else {
                 None
             };
@@ -230,7 +248,7 @@ pub(in super::super) fn run_wave_core_cascade(
             let in_bytes = size_of_val(local_in.as_slice());
             let feat_bytes = cur_q * local_frames * FEATURE_VEC4_STRIDE * 16;
             let ckpt_bytes = cur_q * local_tiles * TILE_CKPT_VEC4_STRIDE * 16;
-            let need_ckpt_rb = input.write_checkpoints || has_next;
+            let need_ckpt_rb = input.write_checkpoints || sub_has_next;
 
             let st = &mut *st_guard;
             let b_in = st.core_inputs.ensure_storage(
@@ -285,9 +303,60 @@ pub(in super::super) fn run_wave_core_cascade(
                 aligned_upload(queue, &b_ckpt, seed);
             }
 
+            let front_gpu = if let Some(f_params) = input.front_svf_params {
+                Some(prepare_front_cascade_gpu(
+                    ctx,
+                    st,
+                    limits,
+                    FrontCascadePrepare {
+                        f_params,
+                        num_front,
+                        local_frames,
+                        local_tiles,
+                        sub_has_prev,
+                        has_external_prev: input.has_prev,
+                        frame_start,
+                        has_external_seed: input.front_seed_ckpt.is_some(),
+                        write_checkpoints: input.write_checkpoints,
+                        local_in: &local_in,
+                        carry_front_ckpt: &carry_front_ckpt,
+                        front_copy_desc: &front_copy_desc,
+                        span_in,
+                    },
+                    &mut out_front_in,
+                )?)
+            } else {
+                None
+            };
+
             let mut encoder = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("arena_wave_cascade"),
             });
+            if let Some(ref front) = front_gpu {
+                record_front_cascade_passes(
+                    dev,
+                    &mut encoder,
+                    &pipe_scan,
+                    &pipe_mix,
+                    front,
+                    &FrontCascadePass {
+                        num_front,
+                        cur_stems,
+                        num_quads,
+                        local_frames,
+                        local_tiles,
+                        sub_has_prev,
+                        fp_flag,
+                        soft_rect_eps: input.soft_rect_eps,
+                        tiny_crossing_eps: input.tiny_crossing_eps,
+                        feat_bytes,
+                        b_in: &b_in,
+                        b_feat: &b_feat,
+                        b_dummy: &b_dummy,
+                    },
+                );
+            }
+
             if seed_ckpts.is_none() {
                 encoder.clear_buffer(&b_ckpt, 0, Some(ckpt_bytes as u64));
             }
@@ -327,7 +396,7 @@ pub(in super::super) fn run_wave_core_cascade(
                     num_tiles: local_tiles as u32,
                     num_quads: num_quads as u32,
                     num_stems: cur_stems as u32,
-                    tile_start: u32::from(has_prev),
+                    tile_start: u32::from(sub_has_prev),
                     soft_rect_eps: input.soft_rect_eps,
                     tiny_crossing_eps: input.tiny_crossing_eps,
                     block_idx: block_idx | fp_flag,
@@ -349,13 +418,9 @@ pub(in super::super) fn run_wave_core_cascade(
                 }
             }
 
-            let limits = ArenaLimits {
-                cap_bytes: cap,
-                budget_bytes: budget,
-            };
-            let mut rbs = Vec::with_capacity(3);
+            let mut rbs = Vec::with_capacity(5);
             if need_in_rb {
-                let rb_in = encode_readback_copy(
+                rbs.push(encode_readback_copy(
                     dev,
                     &mut encoder,
                     &b_in,
@@ -363,10 +428,9 @@ pub(in super::super) fn run_wave_core_cascade(
                     in_bytes,
                     limits,
                     &mut st.allocated_bytes,
-                )?;
-                rbs.push(rb_in);
+                )?);
             }
-            let rb_feat = encode_readback_copy(
+            rbs.push(encode_readback_copy(
                 dev,
                 &mut encoder,
                 &b_feat,
@@ -374,10 +438,9 @@ pub(in super::super) fn run_wave_core_cascade(
                 feat_bytes,
                 limits,
                 &mut st.allocated_bytes,
-            )?;
-            rbs.push(rb_feat);
+            )?);
             if need_ckpt_rb {
-                let rb_ckpt = encode_readback_copy(
+                rbs.push(encode_readback_copy(
                     dev,
                     &mut encoder,
                     &b_ckpt,
@@ -385,8 +448,31 @@ pub(in super::super) fn run_wave_core_cascade(
                     ckpt_bytes,
                     limits,
                     &mut st.allocated_bytes,
-                )?;
-                rbs.push(rb_ckpt);
+                )?);
+            }
+            if let Some(ref front) = front_gpu {
+                if need_ckpt_rb {
+                    rbs.push(encode_readback_copy(
+                        dev,
+                        &mut encoder,
+                        &front.bf_ckpt,
+                        &mut st.readbacks[3],
+                        front.f_ckpt_bytes,
+                        limits,
+                        &mut st.allocated_bytes,
+                    )?);
+                }
+                if input.write_checkpoints {
+                    rbs.push(encode_readback_copy(
+                        dev,
+                        &mut encoder,
+                        &front.bf_feat,
+                        &mut st.readbacks[4],
+                        front.f_feat_bytes,
+                        limits,
+                        &mut st.allocated_bytes,
+                    )?);
+                }
             }
 
             let read = finish_readbacks(ctx, encoder, rbs, st)?;
@@ -408,10 +494,11 @@ pub(in super::super) fn run_wave_core_cascade(
                 local_frames,
             );
 
+            let local_tile_off = usize::from(sub_has_prev);
+            let tile_base = frame_start / TILE_FRAMES;
             if need_ckpt_rb {
                 let chunk_ckpts = read_vec4_vec(&read[rb_idx])?;
-                let local_tile_off = usize::from(has_prev);
-                let tile_base = frame_start / TILE_FRAMES;
+                rb_idx += 1;
                 let q_off = stem_start * num_quads;
                 for ql in 0..cur_q {
                     if input.write_checkpoints {
@@ -421,7 +508,7 @@ pub(in super::super) fn run_wave_core_cascade(
                         let cnt = chunk_tiles * TILE_CKPT_VEC4_STRIDE;
                         out_ckpt[dst..dst + cnt].copy_from_slice(&chunk_ckpts[src..src + cnt]);
                     }
-                    if has_next {
+                    if sub_has_next {
                         let exit_src = (ql * local_tiles + local_tile_off + chunk_tiles)
                             * TILE_CKPT_VEC4_STRIDE;
                         let carry_dst = ql * TILE_CKPT_VEC4_STRIDE;
@@ -431,7 +518,57 @@ pub(in super::super) fn run_wave_core_cascade(
                     }
                 }
             }
+            if has_front {
+                if need_ckpt_rb {
+                    let f_ckpts = read_vec4_vec(&read[rb_idx])?;
+                    rb_idx += 1;
+                    let f_off = stem_start * num_front;
+                    for ql in 0..cur_front {
+                        if input.write_checkpoints {
+                            let qg = f_off + ql;
+                            let dst = (qg * num_tiles + tile_base) * TILE_CKPT_VEC4_STRIDE;
+                            let src = (ql * local_tiles + local_tile_off) * TILE_CKPT_VEC4_STRIDE;
+                            let cnt = chunk_tiles * TILE_CKPT_VEC4_STRIDE;
+                            out_front_ckpt[dst..dst + cnt]
+                                .copy_from_slice(&f_ckpts[src..src + cnt]);
+                        }
+                        if sub_has_next {
+                            let exit_src = (ql * local_tiles + local_tile_off + chunk_tiles)
+                                * TILE_CKPT_VEC4_STRIDE;
+                            let carry_dst = ql * TILE_CKPT_VEC4_STRIDE;
+                            carry_front_ckpt[carry_dst..carry_dst + TILE_CKPT_VEC4_STRIDE]
+                                .copy_from_slice(
+                                    &f_ckpts[exit_src..exit_src + TILE_CKPT_VEC4_STRIDE],
+                                );
+                        }
+                    }
+                }
+                if input.write_checkpoints {
+                    let f_feat = read_vec4_vec(&read[rb_idx])?;
+                    store_stem_frame_chunk(
+                        &mut out_front_feat,
+                        &f_feat,
+                        StemFrameSpan {
+                            num_quads: num_front,
+                            stride: FEATURE_VEC4_STRIDE,
+                            ..span_in
+                        },
+                        local_frames,
+                    );
+                }
+            }
             frame_start += chunk_frames;
+        }
+
+        if input.has_next {
+            let dst_w = stem_start * num_quads * TILE_CKPT_VEC4_STRIDE;
+            out_wave_exit_ckpt[dst_w..dst_w + cur_q * TILE_CKPT_VEC4_STRIDE]
+                .copy_from_slice(&carry_ckpt);
+            if has_front {
+                let dst_f = stem_start * num_front * TILE_CKPT_VEC4_STRIDE;
+                out_front_exit_ckpt[dst_f..dst_f + cur_front * TILE_CKPT_VEC4_STRIDE]
+                    .copy_from_slice(&carry_front_ckpt);
+            }
         }
     }
     drop(st_guard);
@@ -440,220 +577,10 @@ pub(in super::super) fn run_wave_core_cascade(
         core_inputs: out_in,
         tile_checkpoints: out_ckpt,
         feature_outputs: out_feat,
+        front_svf_inputs: out_front_in,
+        front_svf_checkpoints: out_front_ckpt,
+        front_svf_outputs: out_front_feat,
+        front_exit_ckpt: out_front_exit_ckpt,
+        wave_exit_ckpt: out_wave_exit_ckpt,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use dnam_kernels::{SOFT_RECT_EPS, TINY_CROSSING_EPS};
-
-    use super::super::super::super::abi::{
-        EXIT_ADJ_BOUNDARY_VEC4_STRIDE, TILE_ADJ_BOUNDARY_VEC4_STRIDE,
-    };
-    use super::super::super::super::context::WgpuContext;
-    use super::super::super::tests::{build_worker_ref, max_abs_diff_vec4};
-    use super::super::super::{ArenaState, SharedGpuRef};
-    use super::super::adjoint::adjoint_chunk_fits;
-    use super::*;
-    use crate::cpu::CpuRunner;
-    use crate::planner::MemoryBudgetProfile;
-    use crate::runner::types::WaveCoreAdjointInput;
-
-    #[test]
-    fn test_wave_budget_projection_accounts_for_all_slots_and_non_wave_occupancy() {
-        let (browser_total, browser_cap) = MemoryBudgetProfile::BrowserWebGpu.limits();
-        let st_browser = ArenaState::new(browser_total);
-        let browser_limits = ArenaLimits {
-            cap_bytes: browser_cap,
-            budget_bytes: browser_total,
-        };
-        assert!(!cascade_chunk_fits(
-            &st_browser,
-            CascadeChunkSpec {
-                num_stems: 16,
-                num_quads: 10,
-                chunk_frames: 7_000,
-                active_tiles: 37,
-                write_checkpoints: true,
-                has_prev: false,
-                has_next: false,
-            },
-            browser_limits,
-        ));
-        assert!(cascade_chunk_fits(
-            &st_browser,
-            CascadeChunkSpec {
-                num_stems: 1,
-                num_quads: 10,
-                chunk_frames: 7_000,
-                active_tiles: 37,
-                write_checkpoints: true,
-                has_prev: false,
-                has_next: false,
-            },
-            browser_limits,
-        ));
-        assert!(!adjoint_chunk_fits(
-            &st_browser,
-            16,
-            10,
-            7_000,
-            37,
-            browser_cap,
-            browser_total,
-        ));
-        assert!(adjoint_chunk_fits(
-            &st_browser,
-            1,
-            10,
-            7_000,
-            37,
-            browser_cap,
-            browser_total,
-        ));
-
-        let Ok(ctx) = WgpuContext::try_new() else {
-            return;
-        };
-        let ctx_ref = SharedGpuRef::new(ctx);
-        let tight_arena = GpuTrainArena::with_budget_profile(
-            SharedGpuRef::clone(&ctx_ref),
-            MemoryBudgetProfile::StreamingHost {
-                total_budget_bytes: 230_000,
-                max_tensor_bytes: 256_000,
-            },
-        );
-        let tight_limits = ArenaLimits {
-            cap_bytes: 256_000,
-            budget_bytes: 230_000,
-        };
-        let full_spec = CascadeChunkSpec {
-            num_stems: 1,
-            num_quads: 1,
-            chunk_frames: 768,
-            active_tiles: 0,
-            write_checkpoints: true,
-            has_prev: false,
-            has_next: false,
-        };
-        {
-            let mut st = tight_arena.lock_state();
-            assert!(cascade_chunk_fits(&st, full_spec, tight_limits));
-            assert!(adjoint_chunk_fits(&st, 1, 1, 768, 0, 256_000, 230_000));
-            let dev = tight_arena.context().device();
-            let budget = st.total_budget_bytes;
-            let mut alloc = st.allocated_bytes;
-            st.ozaki_buckets
-                .ensure_storage(dev, 55_000, 256_000, budget, &mut alloc)
-                .unwrap();
-            st.allocated_bytes = alloc;
-            assert!(!cascade_chunk_fits(&st, full_spec, tight_limits));
-            assert!(!adjoint_chunk_fits(&st, 1, 1, 768, 0, 256_000, 230_000));
-        }
-
-        let cpu = CpuRunner::detect();
-        let wref = build_worker_ref(&cpu, 0, 768);
-        let fwd = tight_arena
-            .run_wave_core_cascade(&WaveCoreCascadeInput {
-                num_frames: 768,
-                num_quads: 1,
-                num_stems: 1,
-                active_tiles: 0,
-                write_checkpoints: true,
-                fixed_point_scan: false,
-                soft_rect_eps: SOFT_RECT_EPS,
-                tiny_crossing_eps: TINY_CROSSING_EPS,
-                base_core_inputs: &wref.base_core_inputs,
-                quad_params: &wref.quad_params,
-                tile_descriptors: &[],
-            })
-            .unwrap();
-        assert!(max_abs_diff_vec4(&fwd.feature_outputs, &wref.cpu_fwd.feature_outputs) < 1.0e-4);
-        let adj = tight_arena
-            .run_wave_core_adjoint(&WaveCoreAdjointInput {
-                num_frames: 768,
-                num_quads: 1,
-                num_stems: 1,
-                active_tiles: 0,
-                soft_rect_eps: SOFT_RECT_EPS,
-                tiny_crossing_eps: TINY_CROSSING_EPS,
-                core_inputs: &fwd.core_inputs,
-                quad_params: &wref.quad_params,
-                tile_checkpoints: &fwd.tile_checkpoints,
-                d_loss_d_features: &wref.d_loss_d_features,
-                feature_outputs: &fwd.feature_outputs,
-                tile_descriptors: &[],
-            })
-            .unwrap();
-        assert!(max_abs_diff_vec4(&adj.d_loss_d_inputs, &wref.cpu_adj.d_loss_d_inputs) < 1.0e-4);
-        assert!(max_abs_diff_vec4(&adj.param_grads, &wref.cpu_adj.param_grads) < 1.0e-4);
-        assert!(tight_arena.allocated_bytes() <= 230_000);
-
-        let q10_arena = GpuTrainArena::with_budget_profile(
-            ctx_ref,
-            MemoryBudgetProfile::StreamingHost {
-                total_budget_bytes: 2_048_000,
-                max_tensor_bytes: 256_000,
-            },
-        );
-        let q10_params: Vec<[f32; 4]> = (0..10)
-            .flat_map(|_| wref.quad_params.iter().copied())
-            .collect();
-        let q10_in: Vec<[f32; 4]> = (0..10)
-            .flat_map(|_| {
-                wref.base_core_inputs[..256 * CORE_INPUT_VEC4_STRIDE]
-                    .iter()
-                    .copied()
-            })
-            .collect();
-        let q10_fwd = q10_arena
-            .run_wave_core_cascade(&WaveCoreCascadeInput {
-                num_frames: 256,
-                num_quads: 10,
-                num_stems: 1,
-                active_tiles: 0,
-                write_checkpoints: true,
-                fixed_point_scan: false,
-                soft_rect_eps: SOFT_RECT_EPS,
-                tiny_crossing_eps: TINY_CROSSING_EPS,
-                base_core_inputs: &q10_in,
-                quad_params: &q10_params,
-                tile_descriptors: &[],
-            })
-            .unwrap();
-        let q10_dlf: Vec<[f32; 4]> = (0..10)
-            .flat_map(|_| {
-                wref.d_loss_d_features[..256 * FEATURE_VEC4_STRIDE]
-                    .iter()
-                    .copied()
-            })
-            .collect();
-        let _ = q10_arena
-            .run_wave_core_adjoint(&WaveCoreAdjointInput {
-                num_frames: 256,
-                num_quads: 10,
-                num_stems: 1,
-                active_tiles: 0,
-                soft_rect_eps: SOFT_RECT_EPS,
-                tiny_crossing_eps: TINY_CROSSING_EPS,
-                core_inputs: &q10_fwd.core_inputs,
-                quad_params: &q10_params,
-                tile_checkpoints: &q10_fwd.tile_checkpoints,
-                d_loss_d_features: &q10_dlf,
-                feature_outputs: &q10_fwd.feature_outputs,
-                tile_descriptors: &[],
-            })
-            .unwrap();
-        let max_wave_quads = (0..4_usize)
-            .map(|b| block_quad_count(b, 10))
-            .max()
-            .unwrap_or(0);
-        let expected_slot7 = (max_wave_quads
-            * (EXIT_ADJ_BOUNDARY_VEC4_STRIDE + TILE_ADJ_BOUNDARY_VEC4_STRIDE)
-            * 16) as u64;
-        assert_eq!(
-            q10_arena.lock_state().tile_adj_boundaries.size(),
-            expected_slot7
-        );
-    }
 }

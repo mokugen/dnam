@@ -2,15 +2,17 @@
 //! forward cascade / reverse BPTT (`Waves 0..=3` / `Waves 3..=0`) matching `GpuTrainArena`
 //! (`ref[train.pipeline.webgpu-scans-and-ozaki]`).
 
-mod cascade;
 mod direct_ops;
+mod wave_adjoint;
+mod wave_forward;
 
-pub use cascade::{run_wave_core_adjoint_cpu, run_wave_core_cascade_cpu};
 pub use direct_ops::run_tile_mix_fwd_adj_cpu;
 pub(crate) use direct_ops::{
     compute_tile_partial_weight_grads_into, compute_tile_weight_grads_direct,
     run_tile_mix_forward_in_place, run_tile_mix_pullback_in_place,
 };
+pub use wave_adjoint::run_wave_core_adjoint_cpu;
+pub use wave_forward::run_wave_core_cascade_cpu;
 
 use crate::gpu::abi::{BLOCK_WAVE_ALL, TILE_FRAMES, block_quad_count, resolve_quad_idx};
 

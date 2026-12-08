@@ -242,6 +242,11 @@ pub(crate) fn eval_multistem_film_and_grad(
         base_core_inputs: &packed_base_in,
         quad_params: &packed_quads,
         tile_descriptors: &tile_descriptors,
+        has_prev: false,
+        has_next: false,
+        front_svf_params: None,
+        front_seed_ckpt: None,
+        wave_seed_ckpt: None,
     })?;
 
     let stem_feat_stride = q_opt * frames_core * FEATURE_VEC4_STRIDE;
@@ -303,6 +308,16 @@ pub(crate) fn eval_multistem_film_and_grad(
         d_loss_d_features: &packed_dl_feat,
         feature_outputs: &fwd.feature_outputs,
         tile_descriptors: &tile_descriptors,
+        has_prev: false,
+        has_next: false,
+        deferred_tile_partials: false,
+        collect_cb: false,
+        front_svf_params: None,
+        front_svf_inputs: None,
+        front_svf_checkpoints: None,
+        front_svf_outputs: None,
+        front_exit_adj: None,
+        wave_exit_adj: None,
     })?;
 
     add_wave_tile_weight_grads(
@@ -463,6 +478,11 @@ pub(crate) fn eval_multistem_audio_losses_only(
         base_core_inputs: &packed_base_in,
         quad_params: &packed_quads,
         tile_descriptors: &tile_descriptors,
+        has_prev: false,
+        has_next: false,
+        front_svf_params: None,
+        front_seed_ckpt: None,
+        wave_seed_ckpt: None,
     })?;
     let stem_feat_stride = q_opt * frames_core * FEATURE_VEC4_STRIDE;
     let mut sum = 0.0_f64;

@@ -267,6 +267,16 @@ pub fn assemble_pass2_gradients(
         d_loss_d_features: &d_feats,
         feature_outputs: &buf.cascade.feature_outputs,
         tile_descriptors: &tile_descriptors,
+        has_prev: false,
+        has_next: false,
+        deferred_tile_partials: false,
+        collect_cb: false,
+        front_svf_params: None,
+        front_svf_inputs: None,
+        front_svf_checkpoints: None,
+        front_svf_outputs: None,
+        front_exit_adj: None,
+        wave_exit_adj: None,
     })?;
     add_wave_tile_weight_grads(
         model,

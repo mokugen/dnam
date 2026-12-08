@@ -1,9 +1,12 @@
 //! Shared chunk-slicing, frame-cap selection, and descriptor validation helpers for
 //! wave-batched GPU forward and reverse cascades.
 
+use dnam_kernels::SONA_V4_FRONT_SVF_SLOTS;
+
 use super::super::super::abi::{FEATURE_VEC4_STRIDE, TILE_DESC_VEC4_STRIDE, TILE_FRAMES};
 use crate::error::TrainError;
 use crate::planner::{MAX_WEBGPU_BINDING_BYTES, WAVE_STREAMING_MAX_FRAMES};
+use crate::runner::types::pack_tile_descriptor;
 
 /// Maximum frames per chunk in wave-batched cascades (`8` tiles = `2,048` frames), bounding
 /// per-command-buffer Metal execution under multi-process GPU contention.
@@ -91,4 +94,27 @@ pub(super) fn validate_descriptors(
         });
     }
     Ok(())
+}
+
+pub(super) fn build_front_copy_descriptors(num_front: usize) -> Vec<[f32; 4]> {
+    const IDENTITY_4X4: [[f32; 4]; 4] = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    const ZERO_4X4: [[f32; 4]; 4] = [[0.0; 4]; 4];
+    let mut out = Vec::with_capacity(num_front * TILE_DESC_VEC4_STRIDE);
+    for (fi, &cq) in SONA_V4_FRONT_SVF_SLOTS[..num_front].iter().enumerate() {
+        out.extend_from_slice(&pack_tile_descriptor(
+            fi as u32,
+            cq as u32,
+            0,
+            0,
+            &IDENTITY_4X4,
+            &ZERO_4X4,
+            &ZERO_4X4,
+        ));
+    }
+    out
 }

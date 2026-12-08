@@ -180,6 +180,11 @@ fn bench_cpu_wave_core(c: &mut Criterion) {
         base_core_inputs: &base_core_inputs,
         quad_params: &quad_params,
         tile_descriptors: &tile_desc,
+        has_prev: false,
+        has_next: false,
+        front_svf_params: None,
+        front_seed_ckpt: None,
+        wave_seed_ckpt: None,
     };
 
     let mut wave_group = c.benchmark_group("train_cpu_wave_lite_256f");
@@ -208,6 +213,16 @@ fn bench_cpu_wave_core(c: &mut Criterion) {
         d_loss_d_features: &d_loss,
         feature_outputs: &fwd.feature_outputs,
         tile_descriptors: &tile_desc,
+        has_prev: false,
+        has_next: false,
+        deferred_tile_partials: false,
+        collect_cb: false,
+        front_svf_params: None,
+        front_svf_inputs: None,
+        front_svf_checkpoints: None,
+        front_svf_outputs: None,
+        front_exit_adj: None,
+        wave_exit_adj: None,
     };
 
     wave_group.bench_function("adjoint", |b| {

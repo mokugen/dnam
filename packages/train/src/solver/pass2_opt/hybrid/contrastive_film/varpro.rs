@@ -166,6 +166,11 @@ pub(crate) fn refresh_multistem_varpro(
         base_core_inputs: &packed_base_in,
         quad_params: &packed_quads,
         tile_descriptors: &tile_descriptors,
+        has_prev: false,
+        has_next: false,
+        front_svf_params: None,
+        front_seed_ckpt: None,
+        wave_seed_ckpt: None,
     })?;
 
     let n_rows = q_count * 4;
