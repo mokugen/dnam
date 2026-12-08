@@ -139,7 +139,9 @@ if (!existsSync(wasmSrcPath)) {
 optimizeWasm("-O1", wasmSrcPath, destWasmPath, false);
 
 // 3. Build speed-compiled WebAssembly SIMD128 worker trainer (`dnam_capture_worker.wasm`,
-//    `--no-default-features --features worker-trainer`, `opt-level = 3`, `+simd128`, LTO).
+//    `--no-default-features --features worker-trainer`, `opt-level = 3`, `+simd128`, LTO,
+//    `4 MiB` WASM shadow stack matching `TRAINER_WASM_INITIAL_PAGES = 256` without
+//    invalidating upstream cached workspace `.rmeta` artifacts for lean `dnam.wasm`).
 const workerTrainerConfig =
   targetMode === "debug"
     ? [
@@ -154,7 +156,7 @@ const workerTrainerConfig =
 execFileSync(
   "cargo",
   [
-    "build",
+    "rustc",
     "--package",
     "dnam-js",
     "--target",
@@ -164,6 +166,9 @@ execFileSync(
     "--features",
     "worker-trainer",
     ...workerTrainerConfig,
+    "--",
+    "-C",
+    "link-arg=-zstack-size=4194304",
   ],
   {
     cwd: repoRoot,

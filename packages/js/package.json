@@ -30,6 +30,7 @@
     "dist/provenance",
     "dist/schema",
     "dist/tempo",
+    "dist/trainer",
     "dist/web-audio",
     "dist/native/release",
     "dist/wasm/release",
@@ -82,7 +83,35 @@
       "default": "./dist/web-audio-processor.js"
     },
     "./dnam.wasm": "./dist/wasm/release/dnam.wasm",
-    "./dnam_capture_worker.wasm": "./dist/wasm/release/dnam_capture_worker.wasm"
+    "./dnam_capture_worker.wasm": "./dist/wasm/release/dnam_capture_worker.wasm",
+    "./trainer/session": {
+      "types": "./dist/trainer/session.d.ts",
+      "default": "./dist/trainer/session.js"
+    },
+    "./trainer/worker-pool": {
+      "types": "./dist/trainer/worker-pool.d.ts",
+      "default": "./dist/trainer/worker-pool.js"
+    },
+    "./trainer/shared-progress": {
+      "types": "./dist/trainer/shared-progress.d.ts",
+      "default": "./dist/trainer/shared-progress.js"
+    },
+    "./trainer/webgpu-driver": {
+      "types": "./dist/trainer/webgpu-driver.d.ts",
+      "default": "./dist/trainer/webgpu-driver.js"
+    },
+    "./trainer/cpu-fallback": {
+      "types": "./dist/trainer/cpu-fallback.d.ts",
+      "default": "./dist/trainer/cpu-fallback.js"
+    },
+    "./trainer/coordinator-worker": {
+      "types": "./dist/trainer/coordinator-worker.d.ts",
+      "default": "./dist/trainer/coordinator-worker.js"
+    },
+    "./trainer/compute-worker": {
+      "types": "./dist/trainer/compute-worker.d.ts",
+      "default": "./dist/trainer/compute-worker.js"
+    }
   },
   "devDependencies": {
     "@fast-check/vitest": "catalog:",

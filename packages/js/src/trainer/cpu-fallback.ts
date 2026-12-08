@@ -1,0 +1,523 @@
+/**
+ * Universal CPU-WASM SIMD128 worker trainer runtime wrapping `dnam_capture_worker.wasm`
+ * inside an isolated private `<= 512 MiB` (`8,192`-page) `WebAssembly.Memory`
+ * (`ref[sdk.ts.web-audio.realtime-bridge]`). Zero `node:*` imports.
+ *
+ * @module
+ */
+
+import { DnamError, fromNativeError } from "../errors.js";
+import { patchWasmMemoryImport } from "../internal/native/wasm/memory.js";
+import {
+  DNPR_WIRE_BYTES,
+  TRAINER_WASM_INITIAL_PAGES,
+  TRAINER_WASM_MAXIMUM_PAGES,
+} from "./shared-progress.js";
+
+const UTF8_ENCODER = typeof TextEncoder !== "undefined" ? new TextEncoder() : undefined;
+const UTF8_DECODER = typeof TextDecoder !== "undefined" ? new TextDecoder() : undefined;
+
+function encodeUtf8(str: string): Uint8Array {
+  return UTF8_ENCODER ? UTF8_ENCODER.encode(str) : Uint8Array.from(str, (c) => c.charCodeAt(0));
+}
+
+function decodeUtf8(bytes: Uint8Array): string {
+  if (!UTF8_DECODER) {
+    let out = "";
+    for (let i = 0; i < bytes.length; i += 1) {
+      out += String.fromCharCode(bytes[i] ?? 0);
+    }
+    return out;
+  }
+  return UTF8_DECODER.decode(bytes);
+}
+
+export interface RawWorkerTrainerExports extends WebAssembly.Exports {
+  readonly memory: WebAssembly.Memory;
+  dnam_wasm_alloc(size: number, align: number): number;
+  dnam_wasm_dealloc(ptr: number, size: number, align: number): void;
+  dnam_wasm_last_error_ptr(): number;
+  dnam_wasm_last_error_len(): number;
+  dnam_wasm_result_ptr(): number;
+  dnam_wasm_result_len(): number;
+  dnam_wasm_arena_ptr(): number;
+  dnam_wasm_arena_len(): number;
+
+  dnam_wasm_trainer_abi_version(): number;
+  dnam_wasm_trainer_is_busy(): number;
+  dnam_wasm_trainer_reset_busy(): void;
+  dnam_wasm_trainer_progress_256b(outPtr: number, outLen: number): number;
+  dnam_wasm_trainer_solve_varpro_uplo_u(
+    gramPtr: number,
+    gramLen: number,
+    rhsPtr: number,
+    rhsLen: number,
+    dim: number,
+    channels: number,
+    ridge: number,
+    outPtr: number,
+    outLen: number,
+  ): number;
+  dnam_wasm_trainer_reconstruct_ozaki_and_solve_varpro(
+    split64Ptr: number,
+    split64Len: number,
+    colScalesPtr: number,
+    colScalesLen: number,
+    dim: number,
+    channels: number,
+    ridge: number,
+    outPtr: number,
+    outLen: number,
+  ): number;
+  dnam_wasm_trainer_eval_dnam_bin_loss(
+    dbinPtr: number,
+    dbinLen: number,
+    dryLPtr: number,
+    dryRPtr: number,
+    wetLPtr: number,
+    wetRPtr: number,
+    numFrames: number,
+    sampleRateHz: number,
+    outLossPtr: number,
+  ): number;
+  dnam_wasm_trainer_run_stage_a(
+    dryLPtr: number,
+    dryRPtr: number,
+    wetLPtr: number,
+    wetRPtr: number,
+    numFrames: number,
+    sampleRateHz: number,
+  ): number;
+  dnam_wasm_trainer_solve_batch(
+    specJsonPtr: number,
+    specJsonLen: number,
+    audioPtr: number,
+    audioLen: number,
+  ): number;
+}
+
+export interface LoadWorkerTrainerOptions {
+  readonly module?: WebAssembly.Module | undefined;
+  readonly bytes?: Uint8Array | ArrayBuffer | undefined;
+  readonly url?: string | URL | undefined;
+  readonly initialPages?: number | undefined;
+  readonly maximumPages?: number | undefined;
+}
+
+export interface StageAResult {
+  readonly elapsedMs: number;
+  readonly preservedBackbone: boolean;
+  readonly crossoverHz: number;
+  readonly earlyFirEnergy: number;
+  readonly kautzPolesLifted: number;
+  readonly phase2RailWarning: string | null;
+  readonly dnamBinBytes: Uint8Array;
+}
+
+export interface WorkerBatchStemSpec {
+  readonly stemId: string;
+  readonly numFrames: number;
+  readonly isStereo: boolean;
+  readonly controlValues: readonly number[];
+  readonly dryLOffset: number;
+  readonly dryROffset?: number | undefined;
+  readonly wetLOffset: number;
+  readonly wetROffset?: number | undefined;
+}
+
+export interface WorkerBatchSolveSpecInput {
+  readonly sampleRateHz: number;
+  readonly fastMode: boolean;
+  readonly maxPolishIters?: number | undefined;
+  readonly targetSlackMilliDb?: number | undefined;
+  readonly stems: readonly WorkerBatchStemSpec[];
+}
+
+export interface WorkerBatchSolveOutput {
+  readonly runtimeDnamBytes: Uint8Array;
+  readonly projBytes: Uint8Array;
+}
+
+export function resolveDefaultWorkerTrainerWasmUrl(callerMetaUrl: string): URL {
+  if (callerMetaUrl.includes("/src/trainer/")) {
+    return new URL(
+      /* @vite-ignore */ "../../dist/wasm/debug/dnam_capture_worker.wasm",
+      callerMetaUrl,
+    );
+  }
+  return new URL(/* @vite-ignore */ "../wasm/release/dnam_capture_worker.wasm", callerMetaUrl);
+}
+
+/**
+ * Instantiates `dnam_capture_worker.wasm` asynchronously with an isolated non-shared
+ * `WebAssembly.Memory` (`maximum: 8,192` pages = `512 MiB`).
+ */
+export async function instantiateWorkerTrainerWasm(
+  options?: LoadWorkerTrainerOptions,
+): Promise<WorkerTrainerWasm> {
+  const initialPages = Math.max(
+    TRAINER_WASM_INITIAL_PAGES,
+    Math.trunc(options?.initialPages ?? TRAINER_WASM_INITIAL_PAGES),
+  );
+  const maximumPages = Math.max(
+    initialPages,
+    Math.trunc(options?.maximumPages ?? TRAINER_WASM_MAXIMUM_PAGES),
+  );
+  const memory = new WebAssembly.Memory({
+    initial: initialPages,
+    maximum: maximumPages,
+  });
+  const imports = { env: { memory } };
+
+  if (options?.module instanceof WebAssembly.Module) {
+    const instance = await WebAssembly.instantiate(options.module, imports);
+    return new WorkerTrainerWasm(
+      instance.exports as RawWorkerTrainerExports,
+      memory,
+      options.module,
+    );
+  }
+
+  let rawBytes: Uint8Array;
+  if (options?.bytes !== undefined) {
+    rawBytes = options.bytes instanceof ArrayBuffer ? new Uint8Array(options.bytes) : options.bytes;
+  } else {
+    if (typeof fetch !== "function") {
+      throw new DnamError(
+        "ERR_DNAM_CONTAINER",
+        "Unable to fetch dnam_capture_worker.wasm; pass { module } or { bytes }",
+      );
+    }
+    const targetUrl = options?.url ?? resolveDefaultWorkerTrainerWasmUrl(import.meta.url);
+    const resp = await fetch(targetUrl);
+    if ("ok" in resp && resp.ok === false) {
+      throw new DnamError(
+        "ERR_DNAM_CONTAINER",
+        `Failed to fetch dnam_capture_worker.wasm from ${String(targetUrl)} (HTTP ${String(resp.status)})`,
+      );
+    }
+    const canStream =
+      typeof WebAssembly.instantiateStreaming === "function" &&
+      resp instanceof Response &&
+      resp.headers.get("content-type")?.includes("application/wasm") === true;
+    if (canStream) {
+      try {
+        const streamed = await WebAssembly.instantiateStreaming(resp.clone(), imports);
+        return new WorkerTrainerWasm(
+          streamed.instance.exports as RawWorkerTrainerExports,
+          memory,
+          streamed.module,
+        );
+      } catch {
+        // Fall through to memory-limit patching when binary header maxPages differs.
+      }
+    }
+    rawBytes = new Uint8Array(await resp.arrayBuffer());
+  }
+
+  const patched = patchWasmMemoryImport(rawBytes, false, maximumPages);
+  const compiled = await WebAssembly.compile(patched);
+  const instance = await WebAssembly.instantiate(compiled, imports);
+  return new WorkerTrainerWasm(instance.exports as RawWorkerTrainerExports, memory, compiled);
+}
+
+/**
+ * Safe isolated wrapper around `dnam_capture_worker.wasm` C-ABI exports with `try / finally`
+ * linear-memory slot cleanup.
+ */
+export class WorkerTrainerWasm {
+  readonly exports: RawWorkerTrainerExports;
+  readonly memory: WebAssembly.Memory;
+  readonly module: WebAssembly.Module;
+
+  constructor(
+    exports: RawWorkerTrainerExports,
+    memory: WebAssembly.Memory,
+    module: WebAssembly.Module,
+  ) {
+    this.exports = exports;
+    this.memory = memory;
+    this.module = module;
+  }
+
+  private u8(): Uint8Array {
+    return new Uint8Array(this.memory.buffer);
+  }
+
+  private f32(): Float32Array {
+    return new Float32Array(this.memory.buffer);
+  }
+
+  private f64(): Float64Array {
+    return new Float64Array(this.memory.buffer);
+  }
+
+  private u32(): Uint32Array {
+    return new Uint32Array(this.memory.buffer);
+  }
+
+  private alloc(byteLen: number): number {
+    const ptr = this.exports.dnam_wasm_alloc(Math.max(1, byteLen), 64);
+    if (ptr === 0) {
+      this.throwLastError();
+    }
+    return ptr;
+  }
+
+  private throwLastError(): never {
+    const ptr = this.exports.dnam_wasm_last_error_ptr();
+    const len = this.exports.dnam_wasm_last_error_len();
+    const msg =
+      len > 0
+        ? decodeUtf8(this.u8().subarray(ptr, ptr + len))
+        : "[DNAM-VALIDATION] Worker trainer WASM call failed";
+    throw fromNativeError(new Error(msg));
+  }
+
+  private checkRc(rc: number): number {
+    if (rc < 0) {
+      this.throwLastError();
+    }
+    return rc;
+  }
+
+  private withBytes<T>(bytes: Uint8Array, fn: (ptr: number, len: number) => T): T {
+    if (bytes.byteLength === 0) {
+      return fn(0, 0);
+    }
+    const ptr = this.alloc(bytes.byteLength);
+    try {
+      this.u8().set(bytes, ptr);
+      return fn(ptr, bytes.byteLength);
+    } finally {
+      this.exports.dnam_wasm_dealloc(ptr, bytes.byteLength, 64);
+    }
+  }
+
+  private withF32<T>(data: Float32Array, fn: (ptr: number, len: number) => T): T {
+    if (data.length === 0) {
+      return fn(0, 0);
+    }
+    const ptr = this.alloc(data.byteLength);
+    try {
+      this.f32().set(data, ptr >>> 2);
+      return fn(ptr, data.length);
+    } finally {
+      this.exports.dnam_wasm_dealloc(ptr, data.byteLength, 64);
+    }
+  }
+
+  private withF64<T>(data: Float64Array, fn: (ptr: number, len: number) => T): T {
+    if (data.length === 0) {
+      return fn(0, 0);
+    }
+    const ptr = this.alloc(data.byteLength);
+    try {
+      this.f64().set(data, ptr >>> 3);
+      return fn(ptr, data.length);
+    } finally {
+      this.exports.dnam_wasm_dealloc(ptr, data.byteLength, 64);
+    }
+  }
+
+  private withU32<T>(data: Uint32Array, fn: (ptr: number, len: number) => T): T {
+    if (data.length === 0) {
+      return fn(0, 0);
+    }
+    const ptr = this.alloc(data.byteLength);
+    try {
+      this.u32().set(data, ptr >>> 2);
+      return fn(ptr, data.length);
+    } finally {
+      this.exports.dnam_wasm_dealloc(ptr, data.byteLength, 64);
+    }
+  }
+
+  private withF64Out(len: number, fn: (outPtr: number) => number): Float64Array {
+    const byteLen = Math.max(8, len * 8);
+    const ptr = this.alloc(byteLen);
+    try {
+      this.checkRc(fn(ptr));
+      const start = ptr >>> 3;
+      return this.f64().slice(start, start + len);
+    } finally {
+      this.exports.dnam_wasm_dealloc(ptr, byteLen, 64);
+    }
+  }
+
+  abiVersion(): number {
+    return this.exports.dnam_wasm_trainer_abi_version();
+  }
+
+  isBusy(): boolean {
+    return this.exports.dnam_wasm_trainer_is_busy() !== 0;
+  }
+
+  resetBusy(): void {
+    this.exports.dnam_wasm_trainer_reset_busy();
+  }
+
+  readProgress256b(): Uint8Array<ArrayBuffer> {
+    const ptr = this.alloc(DNPR_WIRE_BYTES);
+    try {
+      this.checkRc(this.exports.dnam_wasm_trainer_progress_256b(ptr, DNPR_WIRE_BYTES));
+      return this.u8().slice(ptr, ptr + DNPR_WIRE_BYTES);
+    } finally {
+      this.exports.dnam_wasm_dealloc(ptr, DNPR_WIRE_BYTES, 64);
+    }
+  }
+
+  solveVarproUploU(
+    gramU: Float64Array,
+    rhs: Float64Array,
+    dim: number,
+    channels: 1 | 2,
+    ridge = 1.0e-12,
+  ): Float64Array {
+    const outLen = dim * channels;
+    return this.withF64(gramU, (gPtr, gLen) =>
+      this.withF64(rhs, (rPtr, rLen) =>
+        this.withF64Out(outLen, (outPtr) =>
+          this.exports.dnam_wasm_trainer_solve_varpro_uplo_u(
+            gPtr,
+            gLen,
+            rPtr,
+            rLen,
+            dim,
+            channels,
+            ridge,
+            outPtr,
+            outLen,
+          ),
+        ),
+      ),
+    );
+  }
+
+  reconstructOzakiAndSolveVarpro(
+    split64Words: Uint32Array,
+    colScalesFlat: Float32Array,
+    dim: number,
+    channels: 1 | 2,
+    ridge = 1.0e-12,
+  ): Float64Array {
+    const outLen = dim * channels;
+    return this.withU32(split64Words, (sPtr, sLen) =>
+      this.withF32(colScalesFlat, (cPtr, cLen) =>
+        this.withF64Out(outLen, (outPtr) =>
+          this.exports.dnam_wasm_trainer_reconstruct_ozaki_and_solve_varpro(
+            sPtr,
+            sLen,
+            cPtr,
+            cLen,
+            dim,
+            channels,
+            ridge,
+            outPtr,
+            outLen,
+          ),
+        ),
+      ),
+    );
+  }
+
+  evalDnamBinLoss(
+    dbinBytes: Uint8Array,
+    dryL: Float32Array,
+    dryR: Float32Array,
+    wetL: Float32Array,
+    wetR: Float32Array,
+    sampleRateHz: number,
+  ): number {
+    const n = Math.min(dryL.length, dryR.length, wetL.length, wetR.length);
+    const out = this.withBytes(dbinBytes, (dPtr, dLen) =>
+      this.withF32(dryL.subarray(0, n), (dlPtr) =>
+        this.withF32(dryR.subarray(0, n), (drPtr) =>
+          this.withF32(wetL.subarray(0, n), (wlPtr) =>
+            this.withF32(wetR.subarray(0, n), (wrPtr) =>
+              this.withF64Out(1, (outPtr) =>
+                this.exports.dnam_wasm_trainer_eval_dnam_bin_loss(
+                  dPtr,
+                  dLen,
+                  dlPtr,
+                  drPtr,
+                  wlPtr,
+                  wrPtr,
+                  n,
+                  sampleRateHz,
+                  outPtr,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    return out[0] ?? Number.NaN;
+  }
+
+  runStageA(
+    dryL: Float32Array,
+    dryR: Float32Array,
+    wetL: Float32Array,
+    wetR: Float32Array,
+    sampleRateHz: number,
+  ): StageAResult {
+    const n = Math.min(dryL.length, dryR.length, wetL.length, wetR.length);
+    try {
+      this.withF32(dryL.subarray(0, n), (dlPtr) =>
+        this.withF32(dryR.subarray(0, n), (drPtr) =>
+          this.withF32(wetL.subarray(0, n), (wlPtr) =>
+            this.withF32(wetR.subarray(0, n), (wrPtr) =>
+              this.checkRc(
+                this.exports.dnam_wasm_trainer_run_stage_a(
+                  dlPtr,
+                  drPtr,
+                  wlPtr,
+                  wrPtr,
+                  n,
+                  sampleRateHz,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      const resPtr = this.exports.dnam_wasm_result_ptr();
+      const resLen = this.exports.dnam_wasm_result_len();
+      const report = JSON.parse(decodeUtf8(this.u8().subarray(resPtr, resPtr + resLen))) as Omit<
+        StageAResult,
+        "dnamBinBytes"
+      >;
+      const arenaPtr = this.exports.dnam_wasm_arena_ptr();
+      const arenaLen = this.exports.dnam_wasm_arena_len();
+      return {
+        ...report,
+        dnamBinBytes: this.u8().slice(arenaPtr, arenaPtr + arenaLen),
+      };
+    } finally {
+      this.resetBusy();
+    }
+  }
+
+  solveBatch(spec: WorkerBatchSolveSpecInput, audio: Float32Array): WorkerBatchSolveOutput {
+    const jsonBytes = encodeUtf8(JSON.stringify(spec));
+    try {
+      this.withBytes(jsonBytes, (jPtr, jLen) =>
+        this.withF32(audio, (aPtr, aLen) =>
+          this.checkRc(this.exports.dnam_wasm_trainer_solve_batch(jPtr, jLen, aPtr, aLen)),
+        ),
+      );
+      const resPtr = this.exports.dnam_wasm_result_ptr();
+      const resLen = this.exports.dnam_wasm_result_len();
+      const arenaPtr = this.exports.dnam_wasm_arena_ptr();
+      const arenaLen = this.exports.dnam_wasm_arena_len();
+      return {
+        runtimeDnamBytes: this.u8().slice(resPtr, resPtr + resLen),
+        projBytes: this.u8().slice(arenaPtr, arenaPtr + arenaLen),
+      };
+    } finally {
+      this.resetBusy();
+    }
+  }
+}
