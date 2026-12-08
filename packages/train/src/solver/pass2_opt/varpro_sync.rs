@@ -26,7 +26,8 @@ use super::eval::{eval_model_pass2_audio, eval_model_pass2_audio_with_checkpoint
 use super::theta::{TIER_FIR_TAPS, TIER_KAUTZ, TIER_QUADS};
 use basis::{
     ChannelReadoutSol, append_fir_cols, append_kautz_cols, clamp_direct_s2_and_resolve_tail,
-    extract_kautz_basis_modes, solve_ls_column_system, unpack_core_and_fir_sol,
+    compute_inverse_rms_sample_weights_f32, extract_kautz_basis_modes, scale_cols_in_place,
+    solve_ls_column_system_conditioned, unpack_core_and_fir_sol,
 };
 
 /// Shared immutable context for periodic Pass-2 VarPro readout refreshes.
@@ -166,13 +167,24 @@ pub(in crate::solver::pass2_opt::varpro_sync) fn solve_channel_readouts_with_zer
         }
     }
 
+    let sw_f32 = compute_inverse_rms_sample_weights_f32(
+        &ctx.pairs.target_l[w..n],
+        &ctx.pairs.target_r[w..n],
+        view.sample_rate_hz,
+    );
+    scale_cols_in_place(&mut base_feats, 0, &sw_f32);
+
     let existing_fir = if is_right { &view.fir_r } else { &view.fir_l };
     let tgt_slice = if is_right {
         &ctx.pairs.target_r[w..n]
     } else {
         &ctx.pairs.target_l[w..n]
     };
-    let tgts_f32: Vec<f32> = tgt_slice.iter().map(|&v| v as f32).collect();
+    let tgts_f32: Vec<f32> = tgt_slice
+        .iter()
+        .zip(sw_f32.iter())
+        .map(|(&v, &w_i)| (v as f32) * w_i)
+        .collect();
 
     if active_k_indices.is_empty() || active_fir <= KAUTZ_ONSET_FIR_TAPS {
         let feat_dim = base_dim + active_fir + 2 * active_k_indices.len();
@@ -202,7 +214,8 @@ pub(in crate::solver::pass2_opt::varpro_sync) fn solve_channel_readouts_with_zer
                 (w_eff, n_eff, dry_mix, is_right),
             );
         }
-        let sol = solve_ls_column_system(
+        scale_cols_in_place(&mut base_feats, base_dim * m, &sw_f32);
+        let sol = solve_ls_column_system_conditioned(
             ctx.runner,
             &base_feats,
             &tgts_f32,
@@ -270,8 +283,15 @@ pub(in crate::solver::pass2_opt::varpro_sync) fn solve_channel_readouts_with_zer
         (w_eff, n_eff, dry_mix, is_right),
     );
     let s1_dim = base_dim + s1_fir + 2 * active_k_indices.len();
-    let sol1 =
-        solve_ls_column_system(ctx.runner, &base_feats, &tgts_f32, &base_anchors, m, s1_dim)?;
+    scale_cols_in_place(&mut base_feats, base_feat_len, &sw_f32);
+    let sol1 = solve_ls_column_system_conditioned(
+        ctx.runner,
+        &base_feats,
+        &tgts_f32,
+        &base_anchors,
+        m,
+        s1_dim,
+    )?;
     base_feats.truncate(base_feat_len);
     base_anchors.truncate(base_anchor_len);
     let k_off = base_dim + s1_fir;
@@ -290,7 +310,7 @@ pub(in crate::solver::pass2_opt::varpro_sync) fn solve_channel_readouts_with_zer
                 k_sum +=
                     2.0 * (kautz_c_re[pos] * modes[pos].0[t] - kautz_c_im[pos] * modes[pos].1[t]);
             }
-            (tgt_slice[i] - dry_mix * k_sum) as f32
+            ((tgt_slice[i] - dry_mix * k_sum) as f32) * sw_f32[i]
         })
         .collect();
 
@@ -302,8 +322,9 @@ pub(in crate::solver::pass2_opt::varpro_sync) fn solve_channel_readouts_with_zer
         active_fir,
         (w_eff, n_eff, dry_mix),
     );
+    scale_cols_in_place(&mut base_feats, base_feat_len, &sw_f32);
     let s2_dim = base_dim + active_fir;
-    let sol2 = solve_ls_column_system(
+    let sol2 = solve_ls_column_system_conditioned(
         ctx.runner,
         &base_feats,
         &res_tgts_f32,
