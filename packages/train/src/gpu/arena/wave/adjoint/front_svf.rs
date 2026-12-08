@@ -259,7 +259,7 @@ pub(super) fn record_front_adjoint_passes(
             &[
                 spec.b_du,
                 &front.bf_desc,
-                spec.b_dummy,
+                &front.bf_feat,
                 spec.b_dummy,
                 &front.bf_dlf,
             ],
@@ -280,7 +280,7 @@ pub(super) fn record_front_adjoint_passes(
             &[
                 spec.b_du,
                 &front.bf_desc,
-                spec.b_dummy,
+                &front.bf_feat,
                 spec.b_dummy,
                 spec.b_dlf,
             ],

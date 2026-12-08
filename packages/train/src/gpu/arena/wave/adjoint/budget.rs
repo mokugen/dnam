@@ -45,7 +45,7 @@ pub(in super::super::super) fn adjoint_chunk_fits(
         * ((EXIT_ADJ_BOUNDARY_VEC4_STRIDE as u64) + tiles * (TILE_ADJ_BOUNDARY_VEC4_STRIDE as u64))
         * 16;
 
-    let mut updates = [(&st.dummy_tiny, 16_u64); 32];
+    let mut updates = [(&st.dummy_tiny, 16_u64); 36];
     updates[0] = (&st.core_inputs, du_bytes);
     updates[1] = (&st.quad_params, params_bytes);
     updates[2] = (&st.tile_checkpoints, ckpt_bytes);

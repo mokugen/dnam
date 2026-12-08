@@ -569,7 +569,7 @@ mod tests {
         let x_l: Vec<f64> = (0..64).map(|t| 0.3 * ((t as f64) * 0.1).sin()).collect();
         let x_r: Vec<f64> = (0..64).map(|t| -0.2 * ((t as f64) * 0.17).cos()).collect();
         let out =
-            run_causal_core_cascade_stereo(&runner, &model, &x_l, &x_r, 4, 1.0, false).unwrap();
+            run_causal_core_cascade_stereo(&runner, &model, &x_l, &x_r, 4, 1.0, true).unwrap();
         assert_eq!(out.feature_outputs.len(), 4 * 64 * 6);
         // Tile 0 connects quad 0 -> quad 1: quad 1 input must incorporate quad 0 odd output.
         assert!((out.core_inputs[64 * 2 + 20][0] - out.core_inputs[20][0]).abs() > 1.0e-5);
