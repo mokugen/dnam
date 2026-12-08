@@ -7,6 +7,8 @@
  */
 
 import { describe, expect, it } from "vitest";
+import { initWasm } from "../internal/native/load.js";
+import { Model } from "../model/model.js";
 import { createTrainerSession } from "./session.js";
 import { decodeSimpleProgress256b, readTrainerProgressSeqlock } from "./shared-progress.js";
 
@@ -84,4 +86,71 @@ describe("Chromium Browser WASM Worker Trainer Pool (Atomics.wait + Fallback)", 
       expect(sabBits[i]).toBe(fbBits[i]);
     }
   });
+
+  it("runs solveBatch end-to-end inside WorkerGlobalScope returning valid .dnam bytes without wasm32 panic or stack overflow", async () => {
+    const wasmUrl = new URL("../../dist/wasm/debug/dnam_capture_worker.wasm", import.meta.url).href;
+    const dnamWasmUrl = new URL("../../dist/wasm/debug/dnam.wasm", import.meta.url).href;
+    await initWasm({ url: dnamWasmUrl });
+
+    // Minimal valid coreset capture at 48 kHz (`CORESET_A5_FRAMES_48K = 12_000` frames = 250 ms).
+    const numFrames = 12_000;
+    const audio = new Float32Array(numFrames * 2);
+    for (let i = 0; i < numFrames; i += 1) {
+      const env = Math.min(1, i / 128) * Math.exp(-i / 18_000);
+      const drySample =
+        0.25 * env * (Math.sin(i * 0.05) + 0.5 * Math.sin(i * 0.17) + 0.25 * Math.cos(i * 0.43));
+      audio[i] = drySample;
+      audio[numFrames + i] = Math.tanh(drySample * 1.1) * 0.85;
+    }
+
+    using session = createTrainerSession({
+      wasmUrl,
+      workerCount: 2,
+      maxFrames: numFrames,
+      maxTasks: 4,
+      maxDbinStrideBytes: 32 * 1024,
+      preferSharedMemory: true,
+      preferWebGpu: false,
+    });
+    const diag = await session.initialize();
+    expect(diag.sharedArrayBufferActive).toBe(true);
+
+    const output = await session.solveBatch(
+      {
+        sampleRateHz: 48_000,
+        fastMode: true,
+        maxPolishIters: 1,
+        targetSlackMilliDb: 500,
+        stems: [
+          {
+            stemId: "star_center",
+            numFrames,
+            isStereo: false,
+            controlValues: [],
+            dryLOffset: 0,
+            wetLOffset: numFrames,
+          },
+        ],
+      },
+      audio,
+    );
+
+    expect(output.runtimeDnamBytes.byteLength).toBeGreaterThan(64);
+    expect(output.projBytes.byteLength).toBeGreaterThan(64);
+    expect(Array.from(output.runtimeDnamBytes.subarray(0, 4))).toEqual([0x44, 0x4e, 0x41, 0x4d]);
+
+    using model = Model.from(output.runtimeDnamBytes);
+    const layout = model.validateOpenLayout();
+    expect(layout.sampleRateTrainHz).toBeGreaterThanOrEqual(48_000);
+
+    if (session.sharedDnprWords) {
+      const seqlockBytes = readTrainerProgressSeqlock(session.sharedDnprWords);
+      expect(seqlockBytes).not.toBeNull();
+      if (seqlockBytes) {
+        const snap = decodeSimpleProgress256b(seqlockBytes);
+        expect(snap?.statusCode).toBe(2);
+        expect(snap?.progressPermille).toBe(1000);
+      }
+    }
+  }, 90_000);
 });
