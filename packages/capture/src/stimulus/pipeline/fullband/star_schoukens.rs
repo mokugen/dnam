@@ -131,6 +131,57 @@ fn estimate_right_channel_polarity(
     }
 }
 
+fn settled_r1_period_slices(buf: &[f32], total_r1_periods: usize) -> Vec<&[f32]> {
+    (1..total_r1_periods)
+        .filter_map(|p| {
+            let s = p * SCHOUKENS_R1_PERIOD_SAMPLES;
+            let e = s + SCHOUKENS_R1_PERIOD_SAMPLES;
+            (e <= buf.len()).then(|| &buf[s..e])
+        })
+        .collect()
+}
+
+fn r1_settled_period_coherence(wl: &[f32], total_r1_periods: usize) -> Option<f64> {
+    if total_r1_periods < 3 {
+        return None;
+    }
+    let periods = settled_r1_period_slices(wl, total_r1_periods);
+    if periods.len() < 2 {
+        return None;
+    }
+    let p0 = periods[0];
+    let e0: f64 = p0.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+    if e0 <= 1.0e-18 {
+        return None;
+    }
+    let mut min_coh = 1.0_f64;
+    for pk in &periods[1..] {
+        let (dot, ek) = p0
+            .iter()
+            .zip(*pk)
+            .fold((0.0_f64, 0.0_f64), |(d, e), (&a, &b)| {
+                let fa = f64::from(a);
+                let fb = f64::from(b);
+                (d + fa * fb, e + fb * fb)
+            });
+        let denom = (e0 * ek).sqrt();
+        if denom <= 1.0e-18 {
+            return None;
+        }
+        min_coh = min_coh.min((dot / denom).clamp(-1.0, 1.0));
+    }
+    Some(min_coh)
+}
+
+fn extract_coreset_window(buf: &[f32], start: usize, len: usize) -> Vec<f32> {
+    let end = (start + len).min(buf.len());
+    if end > start {
+        buf[start..end].to_vec()
+    } else {
+        vec![0.0_f32; len]
+    }
+}
+
 fn align_and_analyze_fullband_render(
     ctx: FullbandAlignContext<'_>,
 ) -> Result<FullbandAlignOutput, DnamError> {
@@ -156,22 +207,10 @@ fn align_and_analyze_fullband_render(
                     .min(ctx.dry_full_r.map_or(ctx.dry_full_l.len(), |r| r.len()));
                 realign_fractional_kaiser64(&wr[..n_r], lag, ppm, inv_r)
             });
-            let r1_l_refs: Vec<&[f32]> = (1..ctx.total_r1_periods)
-                .filter_map(|p| {
-                    let s = p * SCHOUKENS_R1_PERIOD_SAMPLES;
-                    let e = s + SCHOUKENS_R1_PERIOD_SAMPLES;
-                    (e <= wl_al.len()).then(|| &wl_al[s..e])
-                })
-                .collect();
-            let r1_r_vec: Option<Vec<&[f32]>> = wr_al.as_deref().map(|wr| {
-                (1..ctx.total_r1_periods)
-                    .filter_map(|p| {
-                        let s = p * SCHOUKENS_R1_PERIOD_SAMPLES;
-                        let e = s + SCHOUKENS_R1_PERIOD_SAMPLES;
-                        (e <= wr.len()).then(|| &wr[s..e])
-                    })
-                    .collect()
-            });
+            let r1_l_refs = settled_r1_period_slices(&wl_al, ctx.total_r1_periods);
+            let r1_r_vec = wr_al
+                .as_deref()
+                .map(|wr| settled_r1_period_slices(wr, ctx.total_r1_periods));
             let r1_r_refs = r1_r_vec.as_deref().filter(|v| !v.is_empty());
             let (core_wet_l, core_wet_r) = (ctx.extract_coreset)(&wl_al, wr_al.as_deref())?;
             let (ep, meta) = compute_star_schoukens_physics(StarPhysicsInputs {
@@ -210,7 +249,27 @@ fn align_and_analyze_fullband_render(
         invert_r,
     )?;
 
-    if pass.ep.law0a_ltv_flag && align_l.clock_drift_ppm.abs() > 0.0 {
+    let r1_degraded = if align_l.clock_drift_ppm.abs() > 0.0 && ctx.total_r1_periods >= 2 {
+        let r1_end =
+            (ctx.total_r1_periods * SCHOUKENS_R1_PERIOD_SAMPLES + ctx.max_lag + 64).min(n_l);
+        let wl_zero_r1 = realign_fractional_kaiser64(
+            &ctx.wet_full_l_raw[..r1_end],
+            align_l.total_lag_samples,
+            0.0,
+            align_l.polarity_inverted,
+        );
+        match (
+            r1_settled_period_coherence(&pass.wl_al, ctx.total_r1_periods),
+            r1_settled_period_coherence(&wl_zero_r1, ctx.total_r1_periods),
+        ) {
+            (Some(coh_unskew), Some(coh_zero)) => coh_zero > coh_unskew + 1.0e-7,
+            _ => false,
+        }
+    } else {
+        false
+    };
+
+    if (pass.ep.law0a_ltv_flag || r1_degraded) && align_l.clock_drift_ppm.abs() > 0.0 {
         align_l = estimate_hybrid_multiregime_alignment(
             &ctx.dry_full_l[..n_l],
             &ctx.wet_full_l_raw[..n_l],
@@ -467,21 +526,10 @@ pub(in crate::stimulus::pipeline) fn capture_fullband_star_center_schoukens(
             probe_comb_wet_r,
             probe_carrier_bins: carrier_bins,
             extract_coreset: &|wl, wr| {
-                let end = (prepend_samples + coreset_len).min(wl.len());
-                let slice_l = if end > prepend_samples {
-                    wl[prepend_samples..end].to_vec()
-                } else {
-                    vec![0.0_f32; coreset_len]
-                };
-                let slice_r = wr.map(|r| {
-                    let r_end = (prepend_samples + coreset_len).min(r.len());
-                    if r_end > prepend_samples {
-                        r[prepend_samples..r_end].to_vec()
-                    } else {
-                        vec![0.0_f32; coreset_len]
-                    }
-                });
-                Ok((slice_l, slice_r))
+                Ok((
+                    extract_coreset_window(wl, prepend_samples, coreset_len),
+                    wr.map(|r| extract_coreset_window(r, prepend_samples, coreset_len)),
+                ))
             },
         })?;
         (
@@ -558,7 +606,7 @@ mod tests {
     use super::*;
     use crate::stimulus::pipeline::schoukens::{
         SCHOUKENS_CORESET_20S_OFFSETS, SCHOUKENS_CORESET_25S_OFFSETS,
-        SCHOUKENS_SPCM_CANONICAL_FRAMES, SpcmHeader64BWire,
+        SCHOUKENS_SPCM_CANONICAL_FRAMES,
     };
     use crate::targets::{StemResponse, StemStimulus};
 
@@ -664,55 +712,46 @@ mod tests {
         let comb = comb_probe_13k();
         let bins = [23_usize, 57];
 
-        fn run_star_cap(
-            target: &mut SynthStarTarget,
-            fix: (&[u8; 256], &[usize], &[f32]),
-            mode: TopologyProbeMode,
-            comb_r: Option<&[f32]>,
-            use_spcm_tier1: bool,
-            coreset_frames_48k: usize,
-        ) -> FullbandStarCapture {
-            let (seed_256, carrier_bins, comb) = fix;
+        let run_cap_opts = |t: &mut SynthStarTarget, mode, comb_r: bool, spcm: bool, frames| {
             capture_fullband_star_center_schoukens(
-                target,
+                t,
                 StarCenterCaptureRequest {
                     sample_rate_hz: 48_000,
                     topology_mode: mode,
-                    seed_256,
-                    carrier_bins,
+                    seed_256: &seed,
+                    carrier_bins: &bins,
                     valid_frames: 6,
                     base_ctrls: &[],
                     star_meta: BTreeMap::new(),
-                    probe_comb_dry_l: comb,
-                    probe_comb_wet_l: comb,
-                    probe_comb_wet_r: comb_r,
-                    use_spcm_tier1,
-                    coreset_frames_48k,
+                    probe_comb_dry_l: &comb,
+                    probe_comb_wet_l: &comb,
+                    probe_comb_wet_r: comb_r.then_some(comb.as_slice()),
+                    use_spcm_tier1: spcm,
+                    coreset_frames_48k: frames,
                     calb_noise_floor_dbfs: -100.0,
                 },
             )
             .unwrap()
-        }
+        };
+        let run_cap =
+            |t: &mut SynthStarTarget, mode, frames| run_cap_opts(t, mode, false, false, frames);
 
         // 1. MonoToStereo1To2 with L/R cross-feed & independent R polarity flip at 96k (2.0 s).
         let mut cross = SynthStarTarget {
             lag_samples: 12.25,
-            invert_l: false,
             invert_r: true,
             stereo_out: true,
             ..Default::default()
         };
-        let cap_cross = run_star_cap(
+        let cap_cross = run_cap_opts(
             &mut cross,
-            (&seed, &bins, &comb),
             TopologyProbeMode::MonoToStereo1To2,
-            Some(&comb),
+            true,
             false,
             96_000,
         );
         assert_eq!(cap_cross.dry_l_48k.len(), 96_000);
-        assert!(!cap_cross.shared_align_stereo.invert_l);
-        assert!(cap_cross.shared_align_stereo.invert_r);
+        assert!(!cap_cross.shared_align_stereo.invert_l && cap_cross.shared_align_stereo.invert_r);
         let ep_cross = cap_cross.star_spec.extracted_physics.unwrap();
         assert_eq!(
             ep_cross.coreset_regime_offsets,
@@ -727,34 +766,18 @@ mod tests {
             stereo_out: true,
             ..Default::default()
         };
-        let cap_spcm = run_star_cap(
+        let cap_spcm = run_cap_opts(
             &mut spcm_t,
-            (&seed, &bins, &comb),
             TopologyProbeMode::TrueStereo2To2,
-            Some(&comb),
+            true,
             true,
             120_000,
         );
         let raw_spcm = cap_spcm.star_spec.optional_spcm.as_ref().unwrap();
         assert_eq!(raw_spcm.len(), 64 + SCHOUKENS_SPCM_CANONICAL_FRAMES * 8);
-        assert_eq!(
-            &raw_spcm[0..4],
-            &SpcmHeader64BWire {
-                magic: *b"SPCM",
-                reserved: [0; 60]
-            }
-            .magic
-        );
-        assert!(
-            (cap_spcm.shared_align_stereo.lag_samples - 37.38).abs() < 0.05,
-            "unexpected spcm alignment: {:?}",
-            cap_spcm.shared_align_stereo
-        );
-        assert!(
-            (cap_spcm.shared_align_stereo.clock_drift_ppm - 45.0).abs() < 4.0,
-            "unexpected spcm ppm: {:?}",
-            cap_spcm.shared_align_stereo
-        );
+        assert_eq!(&raw_spcm[0..4], b"SPCM");
+        assert!((cap_spcm.shared_align_stereo.lag_samples - 37.38).abs() < 0.05);
+        assert!((cap_spcm.shared_align_stereo.clock_drift_ppm - 45.0).abs() < 4.0);
         assert!(cap_spcm.shared_align_stereo.invert_l);
         let ep_spcm = cap_spcm.star_spec.extracted_physics.unwrap();
         assert!(!ep_spcm.law0a_ltv_flag);
@@ -770,44 +793,19 @@ mod tests {
             tail_t60_s: Some(0.8),
             ..Default::default()
         };
-        let cap_ltv = run_star_cap(
-            &mut ltv_t,
-            (&seed, &bins, &comb),
-            TopologyProbeMode::Mono1To1,
-            None,
-            false,
-            120_000,
-        );
+        let cap_ltv = run_cap(&mut ltv_t, TopologyProbeMode::Mono1To1, 120_000);
         let ep_ltv = cap_ltv.star_spec.extracted_physics.unwrap();
-        assert!(ep_ltv.law0a_ltv_flag);
+        assert!(ep_ltv.law0a_ltv_flag && ep_ltv.edc_t60_s > 0.15);
         assert_eq!(cap_ltv.shared_align_stereo.clock_drift_ppm, 0.0);
-        assert!(ep_ltv.edc_t60_s > 0.15);
         assert!(cap_ltv.rep_profiles.is_some());
 
         // 4. 4CM and DualIn 2->1 populate aux_in_3_48k and dry_r_48k cleanly.
         let mut aux_t = SynthStarTarget::default();
-        let cap_4cm = run_star_cap(
-            &mut aux_t,
-            (&seed, &bins, &comb),
-            TopologyProbeMode::FourCableMethod4Cm,
-            None,
-            false,
-            96_000,
-        );
-        assert_eq!(cap_4cm.aux_in_3_48k.as_ref().map(|a| a.len()), Some(96_000));
-        let cap_2to1 = run_star_cap(
-            &mut aux_t,
-            (&seed, &bins, &comb),
-            TopologyProbeMode::DualInToMono2To1,
-            None,
-            false,
-            96_000,
-        );
-        assert_eq!(
-            cap_2to1.aux_in_3_48k.as_ref().map(|a| a.len()),
-            Some(96_000)
-        );
-        assert_eq!(cap_2to1.dry_r_48k.as_ref().map(|r| r.len()), Some(96_000));
+        let cap_4cm = run_cap(&mut aux_t, TopologyProbeMode::FourCableMethod4Cm, 96_000);
+        assert_eq!(cap_4cm.aux_in_3_48k.as_ref().map(Vec::len), Some(96_000));
+        let cap_2to1 = run_cap(&mut aux_t, TopologyProbeMode::DualInToMono2To1, 96_000);
+        assert_eq!(cap_2to1.aux_in_3_48k.as_ref().map(Vec::len), Some(96_000));
+        assert_eq!(cap_2to1.dry_r_48k.as_ref().map(Vec::len), Some(96_000));
 
         // 5. TrueStereo2To2 with silent R triggers causal R-activity gate cleanly.
         let mut sil_r_t = SynthStarTarget {
@@ -815,14 +813,7 @@ mod tests {
             invert_r: true,
             ..Default::default()
         };
-        let cap_sil_r = run_star_cap(
-            &mut sil_r_t,
-            (&seed, &bins, &comb),
-            TopologyProbeMode::TrueStereo2To2,
-            None,
-            false,
-            96_000,
-        );
+        let cap_sil_r = run_cap(&mut sil_r_t, TopologyProbeMode::TrueStereo2To2, 96_000);
         assert!(!cap_sil_r.shared_align_stereo.invert_r);
 
         // 6. LTV + non-zero clock_drift_ppm + invert_r triggers Pass-2 PPM rollback + R-polarity re-eval.
@@ -834,14 +825,7 @@ mod tests {
             ltv_mod_depth: 0.30,
             ..Default::default()
         };
-        let cap_ltv_ppm = run_star_cap(
-            &mut ltv_ppm_t,
-            (&seed, &bins, &comb),
-            TopologyProbeMode::TrueStereo2To2,
-            None,
-            false,
-            96_000,
-        );
+        let cap_ltv_ppm = run_cap(&mut ltv_ppm_t, TopologyProbeMode::TrueStereo2To2, 96_000);
         assert!(
             cap_ltv_ppm
                 .star_spec
@@ -860,19 +844,28 @@ mod tests {
             invert_r: true,
             ..Default::default()
         };
-        let cap_noisy_r = run_star_cap(
-            &mut noisy_r_t,
-            (&seed, &bins, &comb),
-            TopologyProbeMode::TrueStereo2To2,
-            None,
-            false,
-            96_000,
-        );
+        let cap_noisy_r = run_cap(&mut noisy_r_t, TopologyProbeMode::TrueStereo2To2, 96_000);
         assert!(!cap_noisy_r.shared_align_stereo.invert_r);
-        assert!(
-            (cap_noisy_r.shared_align_stereo.lag_samples - 160.25).abs() < 0.05,
-            "lag={}",
-            cap_noisy_r.shared_align_stereo.lag_samples
-        );
+        assert!((cap_noisy_r.shared_align_stereo.lag_samples - 160.25).abs() < 0.05);
+    }
+
+    #[test]
+    fn test_r1_settled_period_coherence_detects_spurious_ppm_degradation() {
+        let p_len = SCHOUKENS_R1_PERIOD_SAMPLES;
+        let total_periods = 3_usize;
+        let mut periodic = Vec::with_capacity(total_periods * p_len);
+        for _ in 0..total_periods {
+            for i in 0..p_len {
+                let t = (i as f32) / (p_len as f32);
+                let v = 0.3 * (std::f32::consts::TAU * 31.0 * t).sin()
+                    + 0.2 * (std::f32::consts::TAU * 417.0 * t).cos();
+                periodic.push(v);
+            }
+        }
+        let coh_zero = r1_settled_period_coherence(&periodic, total_periods).unwrap();
+        let warped = realign_fractional_kaiser64(&periodic, 0.0, -11.5, false);
+        let coh_warped = r1_settled_period_coherence(&warped, total_periods).unwrap();
+        assert!(coh_zero > 0.999_999 && coh_zero > coh_warped + 1.0e-4);
+        assert!(r1_settled_period_coherence(&periodic, 2).is_none());
     }
 }

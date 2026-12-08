@@ -238,6 +238,7 @@ pub fn pass1_hint_from_manifest(manifest: &DnamProjManifest) -> Pass1PhysicsHint
         .as_ref()
         .is_some_and(|ep| ep.law0a_ltv_flag);
     if let Some(ref ep) = stem.extracted_physics {
+        hint.confirmed_time_invariant = has_schoukens && !ep.law0a_ltv_flag;
         if let Some(&d) = ep.delays_ms.iter().find(|&&v| v.is_finite() && v > 0.0) {
             hint.delay_ms = Some(f64::from(d));
             if let Some(&g) = ep
@@ -699,6 +700,7 @@ mod tests {
                 }),
             });
         let hint = pass1_hint_from_manifest(&manifest);
+        assert!(!hint.confirmed_time_invariant);
         assert!((hint.rt60_s.unwrap() - 1.45).abs() < 1.0e-5);
         assert!((hint.thd_ratio.unwrap() - 0.10_f64.hypot(0.01)).abs() < 1.0e-6);
         assert!(hint.even_odd_asymmetry.unwrap() > 0.8);
@@ -712,7 +714,17 @@ mod tests {
         ep_mut.edc_t60_s = 0.0;
         ep_mut.law0a_ltv_flag = false;
         let lti_hint = pass1_hint_from_manifest(&manifest);
+        assert!(lti_hint.confirmed_time_invariant);
         assert!(lti_hint.rt60_s.is_none());
         assert!(lti_hint.modulation_rate_hz.is_none());
+        // Without full 33-band Schoukens BLA, confirmed_time_invariant must remain false.
+        manifest.stems_registry[0]
+            .extracted_physics
+            .as_mut()
+            .unwrap()
+            .bla_mag_33_db
+            .clear();
+        let non_schoukens_hint = pass1_hint_from_manifest(&manifest);
+        assert!(!non_schoukens_hint.confirmed_time_invariant);
     }
 }
