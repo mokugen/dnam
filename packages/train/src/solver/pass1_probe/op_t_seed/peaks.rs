@@ -94,11 +94,28 @@ fn chunk_env_mod_stats(
     if dry_env.is_empty() {
         return (0.0, 0.0);
     }
-    let inv_m = 1.0 / (dry_env.len() as f64);
-    let dry_mean = dry_env.iter().sum::<f64>() * inv_m;
-    let res_mean = res_env.iter().sum::<f64>() * inv_m;
-    let (mut dry_var, mut res_var) = (0.0_f64, 0.0_f64);
+    let dry_max = dry_env.iter().copied().fold(0.0_f64, f64::max);
+    if dry_max <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let dry_thresh = 0.05 * dry_max;
+    let mut active_dry = Vec::with_capacity(dry_env.len());
+    let mut active_res = Vec::with_capacity(res_env.len());
     for (&d, &r) in dry_env.iter().zip(&res_env) {
+        if d >= dry_thresh {
+            active_dry.push(d);
+            active_res.push(r);
+        }
+    }
+    if active_dry.is_empty() {
+        return (0.0, 0.0);
+    }
+
+    let inv_m = 1.0 / (active_dry.len() as f64);
+    let dry_mean = active_dry.iter().sum::<f64>() * inv_m;
+    let res_mean = active_res.iter().sum::<f64>() * inv_m;
+    let (mut dry_var, mut res_var) = (0.0_f64, 0.0_f64);
+    for (&d, &r) in active_dry.iter().zip(&active_res) {
         let dd = d - dry_mean;
         let dr = r - res_mean;
         dry_var += dd * dd;
@@ -108,12 +125,20 @@ fn chunk_env_mod_stats(
     let res_std = (res_var * inv_m).sqrt();
     // Smooth LFOs (<= 16 Hz) remain coherent across adjacent 64-sample chunks (lag-1 autocorr > 0.45),
     // distinguishing true time-varying Op-T modulation from random bin-level noise in filtered audio.
-    let res_lag1_ac = if res_env.len() >= 3 && res_var > 1.0e-12 {
-        let num: f64 = res_env
-            .windows(2)
-            .map(|w| (w[0] - res_mean) * (w[1] - res_mean))
-            .sum();
-        (num / res_var).clamp(-1.0, 1.0)
+    let res_lag1_ac = if active_res.len() >= 3 && res_var > 1.0e-12 {
+        let mut num = 0.0_f64;
+        let mut pair_count = 0_usize;
+        for i in 0..(dry_env.len() - 1) {
+            if dry_env[i] >= dry_thresh && dry_env[i + 1] >= dry_thresh {
+                num += (res_env[i] - res_mean) * (res_env[i + 1] - res_mean);
+                pair_count += 1;
+            }
+        }
+        if pair_count >= 2 {
+            ((num * (active_res.len() as f64)) / ((pair_count as f64) * res_var)).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
     } else {
         0.0
     };
@@ -122,22 +147,34 @@ fn chunk_env_mod_stats(
     } else {
         0.0
     };
-    // Compare both linear and squared dry envelopes against the residual envelope so coherent
-    // nonlinear waveshaper harmonic distortion correlates with amplitude bursts and does not look
-    // like an independent chorus LFO.
+    // Compare both linear and squared dry envelopes against the residual envelope across shifts
+    // `0..=max_delay_chunks` (excluding dry-silence gap chunks) so coherent waveshaper harmonics
+    // and static delayed LTI reflections correlate with dry amplitude bursts without mimicking LFOs.
     let dry_sq_env: Vec<f64> = dry_env.iter().map(|&d| d * d).collect();
-    let lag0 = pearson_env_corr(&dry_env, &res_env);
-    let sq_lag0 = pearson_env_corr(&dry_sq_env, &res_env);
-    let (lag1, sq_lag1) = if dry_env.len() >= 4 {
-        let m1 = dry_env.len() - 1;
-        (
-            pearson_env_corr(&dry_env[..m1], &res_env[1..]),
-            pearson_env_corr(&dry_sq_env[..m1], &res_env[1..]),
-        )
-    } else {
-        (lag0, sq_lag0)
-    };
-    let env_corr = lag0.max(lag1).max(sq_lag0).max(sq_lag1);
+    let max_delay_chunks = (dry_env.len() / 4).min(64);
+    let mut env_corr = 0.0_f64;
+    let mut shifted_dry = Vec::with_capacity(dry_env.len());
+    let mut shifted_dry_sq = Vec::with_capacity(dry_env.len());
+    let mut shifted_res = Vec::with_capacity(res_env.len());
+    for shift in 0..=max_delay_chunks {
+        let m_shift = dry_env.len().saturating_sub(shift);
+        if m_shift < 2 {
+            break;
+        }
+        shifted_dry.clear();
+        shifted_dry_sq.clear();
+        shifted_res.clear();
+        for i in 0..m_shift {
+            if dry_env[i] >= dry_thresh {
+                shifted_dry.push(dry_env[i]);
+                shifted_dry_sq.push(dry_sq_env[i]);
+                shifted_res.push(res_env[i + shift]);
+            }
+        }
+        let lin_c = pearson_env_corr(&shifted_dry, &shifted_res);
+        let sq_c = pearson_env_corr(&shifted_dry_sq, &shifted_res);
+        env_corr = env_corr.max(lin_c).max(sq_c);
+    }
     (excess_mod_cv, env_corr)
 }
 
@@ -439,5 +476,150 @@ mod tests {
 
         let sr192_lag = scaled_gcc_max_lag(400_000, 192_000.0);
         assert!(sr192_lag <= GCC_MAX_FFT_LEN / 2 - 1_024);
+    }
+
+    #[test]
+    fn test_120k_multiregime_lti_reflections_not_locked_out_as_modulation() {
+        use super::super::super::{Pass1PhysicsHint, Pass1ProbeConfig, run_pass1_probe_with_hint};
+
+        let n = 120_000_usize;
+        let sr = 48_000.0_f64;
+        let mut dry = vec![0.0_f64; n];
+        let mut rng = 0x517C_C1B7_2722_0A95_u64;
+        let mut next_u = || {
+            rng = rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((rng >> 33) as f64) / ((1_u64 << 30) as f64) - 1.0
+        };
+
+        // Regime 1 [0..32768): stationary broadband.
+        for v in &mut dry[..32_768] {
+            *v = 0.25 * next_u();
+        }
+        // Regime 2 [32768..73568): 4 bursts + dry-silence decay gaps (60% active, 40% silence).
+        let r2_block = (73_568 - 32_768) / 4;
+        for b in 0..4 {
+            let b0 = 32_768 + b * r2_block;
+            let act = (r2_block * 6) / 10;
+            for v in &mut dry[b0..b0 + act] {
+                *v = 0.38 * next_u();
+            }
+        }
+        // Regime 3 [73568..99968): swept broadband chirp + noise.
+        for t in 73_568..99_968 {
+            let frac = ((t - 73_568) as f64) / ((99_968 - 73_568) as f64);
+            let f_hz = 80.0 + 4_200.0 * frac * frac;
+            let phase = core::f64::consts::TAU * f_hz * ((t - 73_568) as f64) / sr;
+            dry[t] = 0.22 * phase.sin() + 0.10 * next_u();
+        }
+        // Regime 4 [99968..120000): 5 contrast amplitude zones.
+        let zone_len = (120_000 - 99_968) / 5;
+        let gains = [0.08_f64, 0.20, 0.35, 0.14, 0.42];
+        for (z, &g) in gains.iter().enumerate() {
+            let z0 = 99_968 + z * zone_len;
+            let z1 = if z == 4 { 120_000 } else { z0 + zone_len };
+            for v in &mut dry[z0..z1] {
+                *v = g * next_u();
+            }
+        }
+
+        // Modal cabinet body (55 Hz + 1250 Hz) + stereo early reflections at [89, 144, 233, 377].
+        let mut body_l = vec![0.0_f64; n];
+        let mut body_r = vec![0.0_f64; n];
+        let (r0, th0) = (0.994_f64, core::f64::consts::TAU * 55.0 / sr);
+        let (r1, th1) = (0.960_f64, core::f64::consts::TAU * 1_250.0 / sr);
+        let (s0, c0) = th0.sin_cos();
+        let (s1, c1) = th1.sin_cos();
+        let (mut m0_re, mut m0_im, mut m1_re, mut m1_im) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+        for t in 0..n {
+            let x = dry[t];
+            let n0_re = r0 * (c0 * m0_re - s0 * m0_im) + x;
+            let n0_im = r0 * (s0 * m0_re + c0 * m0_im);
+            (m0_re, m0_im) = (n0_re, n0_im);
+            let n1_re = r1 * (c1 * m1_re - s1 * m1_im) + x;
+            let n1_im = r1 * (s1 * m1_re + c1 * m1_im);
+            (m1_re, m1_im) = (n1_re, n1_im);
+            let base = 0.20 * x + 0.35 * (1.0 - r0) * m0_re;
+            body_l[t] = base + 0.28 * (1.0 - r1) * m1_re;
+            body_r[t] = base - 0.22 * (1.0 - r1) * m1_re;
+        }
+        let mut tgt_l = vec![0.0_f64; n];
+        let mut tgt_r = vec![0.0_f64; n];
+        for t in 0..n {
+            let el1 = if t >= 89 { 0.24 * body_l[t - 89] } else { 0.0 };
+            let el2 = if t >= 233 {
+                -0.14 * body_l[t - 233]
+            } else {
+                0.0
+            };
+            let er1 = if t >= 144 {
+                0.24 * body_r[t - 144]
+            } else {
+                0.0
+            };
+            let er2 = if t >= 377 {
+                0.14 * body_r[t - 377]
+            } else {
+                0.0
+            };
+            tgt_l[t] = body_l[t] + el1 + el2;
+            tgt_r[t] = body_r[t] + er1 + er2;
+        }
+
+        let lti_hint = Pass1PhysicsHint {
+            confirmed_time_invariant: true,
+            ..Pass1PhysicsHint::default()
+        };
+        for (label, hint_opt) in [("unhinted", None), ("confirmed_lti", Some(&lti_hint))] {
+            let res = run_pass1_probe_with_hint(
+                &dry,
+                &dry,
+                &tgt_l,
+                &tgt_r,
+                Pass1ProbeConfig {
+                    sample_rate_hz: sr,
+                    max_fir_taps: 128,
+                    max_kautz_pairs: 32,
+                    hint: hint_opt,
+                },
+            )
+            .expect("120k multi-regime LTI probe must succeed");
+            assert!(
+                res.report.initial_esr_lin < 1.0e-4,
+                "{label}: expected initial_esr_lin < 1e-4, got {}",
+                res.report.initial_esr_lin
+            );
+            assert_eq!(
+                res.report.estimated_loop_gain, 0.0,
+                "{label}: passive FF reflections must keep g_loop == 0.0"
+            );
+            assert_eq!(res.model.transport_quads[0].g_loop, 0.0);
+            assert_eq!(res.model.transport_quads[0].lfo_rate_hz, 0.0);
+            let dl = [
+                res.model.transport_quads[0].delay_samples[0],
+                res.model.transport_quads[0].delay_samples[2],
+            ];
+            let dr = [
+                res.model.transport_quads[0].delay_samples[1],
+                res.model.transport_quads[0].delay_samples[3],
+            ];
+            assert!(
+                dl.iter().any(|&d| (d - 89.0).abs() <= 1.0),
+                "{label}: dl={dl:?}"
+            );
+            assert!(
+                dl.iter().any(|&d| (d - 233.0).abs() <= 1.0),
+                "{label}: dl={dl:?}"
+            );
+            assert!(
+                dr.iter().any(|&d| (d - 144.0).abs() <= 1.0),
+                "{label}: dr={dr:?}"
+            );
+            assert!(
+                dr.iter().any(|&d| (d - 377.0).abs() <= 1.0),
+                "{label}: dr={dr:?}"
+            );
+        }
     }
 }

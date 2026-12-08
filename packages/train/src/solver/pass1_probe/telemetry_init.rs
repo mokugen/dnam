@@ -41,6 +41,8 @@ pub struct Pass1PhysicsHint {
     pub noise_floor_db: Option<f64>,
     /// Whether significant true-stereo decorrelation was measured.
     pub has_stereo_width: Option<bool>,
+    /// Whether Stage A `Law 0.A` verified strict time-invariance across repeated excitation.
+    pub confirmed_time_invariant: bool,
 }
 
 /// Executes the `< 0.5 ms` CPU `Op-P` probe across up to `4,096` dry stereo samples using

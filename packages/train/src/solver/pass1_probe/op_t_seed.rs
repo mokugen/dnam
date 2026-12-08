@@ -260,7 +260,9 @@ pub(super) fn seed_soft_op_t_quads(
         && dry_rho_at_top_lag < 0.35
         && res_xy_rho_at_top_lag >= 0.12
         && res_frac >= 1.0e-3;
-    let has_mod_transport = excess_mod_cv > 0.18 && env_corr < 0.65 && res_frac >= 5.0e-4;
+    let confirmed_lti = hint.is_some_and(|h| h.confirmed_time_invariant);
+    let has_mod_transport =
+        !confirmed_lti && excess_mod_cv > 0.18 && env_corr < 0.65 && res_frac >= 5.0e-4;
     let has_decay_tail = if n >= start + 256 {
         let mid = start + (n - start) / 2;
         let tail_start = start + ((n - start) * 3) / 4;
@@ -361,8 +363,13 @@ pub(super) fn seed_soft_op_t_quads(
     } else {
         (0.25 + 0.55 * res_frac.sqrt()).clamp(0.15, 0.85)
     };
-    let mod_detected = hint_mod.is_some() || (excess_mod_cv > 0.18 && env_corr < 0.65);
-    let lfo_rate = hint_mod.unwrap_or(if mod_detected { 0.85 } else { 0.0 });
+    let mod_detected =
+        !confirmed_lti && (hint_mod.is_some() || (excess_mod_cv > 0.18 && env_corr < 0.65));
+    let lfo_rate = if mod_detected {
+        hint_mod.unwrap_or(0.85)
+    } else {
+        0.0
+    };
     let lfo_depth = if mod_detected { 3.5 } else { 0.0 };
     let shimmer_detected = (has_decay_tail || hint_rt60.is_some())
         && hf_ratio > 0.35
