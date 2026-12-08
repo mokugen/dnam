@@ -13,7 +13,9 @@ use dnam_engine::provenance::DefaultCryptoProvider;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::capture::{list_backend_devices, list_capture_backends};
+use crate::capture::{
+    describe_capture_host_capabilities, list_backend_devices, list_capture_backends,
+};
 use crate::error::{StudioError, StudioResult};
 
 pub use deep_link::{DnamDeepLinkRoute, parse_dnam_deep_link, validate_isolated_ipc_request};
@@ -242,11 +244,13 @@ impl StudioIpcHandler {
             "list_backends" => {
                 let backends = list_capture_backends();
                 let devices = list_backend_devices("software");
+                let host_capabilities = describe_capture_host_capabilities();
                 Ok(StudioIpcResponse {
                     ok: true,
                     data: json!({
                         "backends": backends,
                         "devices": devices,
+                        "hostCapabilities": host_capabilities,
                     }),
                 })
             }
@@ -426,6 +430,7 @@ impl StudioIpcHandler {
         let r2 = (avg_param * 0.6).clamp(0.0, 9.0) as f32;
         let alpha = (1.0 / (1.0 + f64::from(r2) / 4.0).sqrt()) as f32;
         let out_rms_db = (-12.0 + avg_param * 2.0).clamp(-120.0, 120.0) as f32;
+        let caps = describe_capture_host_capabilities();
         json!({
             "sampleRateHz": self.sample_rate_hz,
             "controlRateHz": self.sample_rate_hz / 16,
@@ -440,6 +445,12 @@ impl StudioIpcHandler {
             "mahalanobisR2": r2,
             "activeTrustRegionAlpha": alpha,
             "bypassActive": false,
+            "trainerBackend": caps.trainer_backend,
+            "crossOriginIsolated": true,
+            "sharedArrayBufferActive": false,
+            "trainerWorkerCount": caps.worker_threads,
+            "trainerWebGpuAvailable": false,
+            "trainerCrashRespawnCount": 0,
         })
     }
 }
@@ -742,6 +753,31 @@ mod tests {
                 )
                 .expect("unknown_cmd")
                 .ok
+        );
+
+        let tel = handler
+            .handle(
+                &StudioIpcRequest {
+                    command: "get_telemetry".to_string(),
+                    args: json!({}),
+                },
+                None,
+            )
+            .expect("get_telemetry");
+        assert_eq!(tel.data["trainerBackend"], json!("Native Host SIMD"));
+        assert_eq!(tel.data["crossOriginIsolated"], json!(true));
+        let backends = handler
+            .handle(
+                &StudioIpcRequest {
+                    command: "list_backends".to_string(),
+                    args: json!({}),
+                },
+                None,
+            )
+            .expect("list_backends");
+        assert_eq!(
+            backends.data["hostCapabilities"]["trainerBackend"],
+            json!("Native Host SIMD")
         );
         let _ = fs::remove_dir_all(&dir);
     }

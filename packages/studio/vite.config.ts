@@ -16,6 +16,11 @@ export default defineConfig(({ mode }) => {
         ? "safari13"
         : "es2024";
 
+  const crossOriginIsolatedHeaders = {
+    "Cross-Origin-Opener-Policy": "same-origin",
+    "Cross-Origin-Embedder-Policy": "require-corp",
+  } as const;
+
   return {
     // Prevent Vite from obscuring Rust compiler and Tauri runtime errors
     clearScreen: false,
@@ -25,6 +30,8 @@ export default defineConfig(({ mode }) => {
       // Tauri expects a fixed port; fail if that port is not available
       port: 1420,
       strictPort: true,
+      // Enable SharedArrayBuffer + Atomics.wait WASM worker trainer pools in Studio dev mode.
+      headers: crossOriginIsolatedHeaders,
       // If the host Tauri expects is set, use it
       host: host || false,
       ...(host
@@ -40,6 +47,9 @@ export default defineConfig(({ mode }) => {
         // Tell Vite to ignore watching Rust sources and Cargo build artifacts
         ignored: ["**/rust/**", "**/src-tauri/**", "**/target/**"],
       },
+    },
+    preview: {
+      headers: crossOriginIsolatedHeaders,
     },
     build:
       mode === "lib"

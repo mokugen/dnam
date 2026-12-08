@@ -5,7 +5,18 @@ import {
   type DnamBackendAcceleration,
   type DnamModelTier,
   type DnamTelemetrySnapshot,
+  type DnamTrainerBackendLabel,
+  type DnamTrainerSessionLike,
+  type DnamTrainerTelemetrySnapshot,
 } from "./types.js";
+
+function isBrowserCrossOriginIsolated(): boolean {
+  return (
+    typeof globalThis !== "undefined" &&
+    "crossOriginIsolated" in globalThis &&
+    (globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated === true
+  );
+}
 
 export interface WebAudioWorkletHostOptions {
   readonly sampleRateHz?: number | undefined;
@@ -15,6 +26,7 @@ export interface WebAudioWorkletHostOptions {
   readonly maxSupportedTier?: DnamModelTier | undefined;
   readonly offlineBounce?: boolean | undefined;
   readonly maximizeTierOnBounce?: boolean | undefined;
+  readonly trainerBackend?: DnamTrainerBackendLabel | undefined;
   readonly initialParameters?: Readonly<Record<string, number>> | undefined;
   readonly initialSwitches?: Readonly<Record<string, number>> | undefined;
   readonly onParameterChange?: ((id: string, value: number) => void) | undefined;
@@ -57,6 +69,7 @@ export class WebAudioWorkletHost implements DnamAudioHost {
         this.switches.set(key, Math.max(0, Math.trunc(val)));
       }
     }
+    const isolated = isBrowserCrossOriginIsolated();
     this.telemetryState = {
       sampleRateHz: options.sampleRateHz ?? 48_000,
       controlRateHz: options.controlRateHz ?? 3_000,
@@ -77,6 +90,14 @@ export class WebAudioWorkletHost implements DnamAudioHost {
       maxSupportedTier: this.maxSupportedTier,
       offlineBounce: this.offlineBounce,
       maximizeTierOnBounce: this.maximizeTierOnBounce,
+      trainerBackend:
+        options.trainerBackend ??
+        (isolated ? "WASM SIMD128 Worker (SharedArrayBuffer)" : "WASM Single-Thread Fallback"),
+      crossOriginIsolated: isolated,
+      sharedArrayBufferActive: isolated && typeof SharedArrayBuffer !== "undefined",
+      trainerWorkerCount: 0,
+      trainerWebGpuAvailable: false,
+      trainerCrashRespawnCount: 0,
     };
   }
 
@@ -168,6 +189,24 @@ export class WebAudioWorkletHost implements DnamAudioHost {
     this.onSwitchChange?.(id, clampedIndex);
     this.telemetryState = { ...this.telemetryState };
     this.notifyListeners();
+  }
+
+  public attachTrainerSession(session: DnamTrainerSessionLike): () => void {
+    this.updateTrainerTelemetry(session.getTelemetry());
+    return session.subscribeTelemetry((snapshot) => {
+      this.updateTrainerTelemetry(snapshot);
+    });
+  }
+
+  public updateTrainerTelemetry(trainer: DnamTrainerTelemetrySnapshot): void {
+    this.updateTelemetry({
+      trainerBackend: trainer.activeBackend,
+      crossOriginIsolated: trainer.crossOriginIsolated,
+      sharedArrayBufferActive: trainer.sharedArrayBufferActive,
+      trainerWorkerCount: trainer.computeWorkerCount,
+      trainerWebGpuAvailable: trainer.webgpuAvailable,
+      trainerCrashRespawnCount: trainer.crashRespawnCount,
+    });
   }
 
   public getTelemetry(): DnamTelemetrySnapshot {

@@ -6,6 +6,7 @@ use std::process::ExitCode;
 #[cfg(all(feature = "desktop", not(coverage)))]
 use std::sync::Mutex;
 
+use dnam_studio::capture::describe_capture_host_capabilities;
 use dnam_studio::ipc::detect_native_backend_str;
 #[cfg(all(feature = "desktop", not(coverage)))]
 use dnam_studio::ipc::{
@@ -173,9 +174,12 @@ fn launch_desktop_window() -> Result<(), String> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--headless-check") {
+        let caps = describe_capture_host_capabilities();
         println!(
-            "dnam-studio desktop ready (backend={})",
-            detect_native_backend_str()
+            "dnam-studio desktop ready (backend={}, trainer={}, workers={})",
+            detect_native_backend_str(),
+            caps.trainer_backend,
+            caps.worker_threads
         );
         return ExitCode::SUCCESS;
     }

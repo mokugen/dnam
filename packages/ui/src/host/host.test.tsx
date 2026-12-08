@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 import { DnamAudioHostProvider, useDnamAudioHost } from "./context.js";
+import type { DnamTrainerTelemetrySnapshot } from "./types.js";
 import { WebAudioWorkletHost } from "./web_worklet_host.js";
 
 function HostProbe() {
@@ -69,6 +70,47 @@ describe("WebAudioWorkletHost and DnamAudioHostProvider", () => {
     host.updateTelemetry({ bypassActive: true });
     expect(snapshots.length).toBe(prevCount);
     expect(host.getTelemetry().bypassActive).toBe(true);
+
+    // Attach a TrainerSession-like telemetry emitter and verify live forwarding + unsubscribe.
+    const trainerListeners = new Set<(snap: DnamTrainerTelemetrySnapshot) => void>();
+    let currentTrainer: DnamTrainerTelemetrySnapshot = {
+      activeBackend: "WASM SIMD128 Worker (SharedArrayBuffer)",
+      crossOriginIsolated: true,
+      sharedArrayBufferActive: true,
+      computeWorkerCount: 4,
+      webgpuAvailable: false,
+      crashRespawnCount: 0,
+    };
+    const detachTrainer = host.attachTrainerSession({
+      getTelemetry: () => currentTrainer,
+      subscribeTelemetry: (listener) => {
+        trainerListeners.add(listener);
+        return () => {
+          trainerListeners.delete(listener);
+        };
+      },
+    });
+    expect(host.getTelemetry().trainerBackend).toBe("WASM SIMD128 Worker (SharedArrayBuffer)");
+    expect(host.getTelemetry().crossOriginIsolated).toBe(true);
+    expect(host.getTelemetry().sharedArrayBufferActive).toBe(true);
+    expect(host.getTelemetry().trainerWorkerCount).toBe(4);
+
+    currentTrainer = {
+      activeBackend: "Desktop WebGPU Worker",
+      crossOriginIsolated: true,
+      sharedArrayBufferActive: true,
+      computeWorkerCount: 2,
+      webgpuAvailable: true,
+      crashRespawnCount: 1,
+    };
+    for (const listener of trainerListeners) {
+      listener(currentTrainer);
+    }
+    expect(host.getTelemetry().trainerBackend).toBe("Desktop WebGPU Worker");
+    expect(host.getTelemetry().trainerWebGpuAvailable).toBe(true);
+    expect(host.getTelemetry().trainerCrashRespawnCount).toBe(1);
+    detachTrainer();
+    expect(trainerListeners.size).toBe(0);
   });
 
   it("mounts DnamAudioHostProvider and reacts to live telemetry updates", async () => {

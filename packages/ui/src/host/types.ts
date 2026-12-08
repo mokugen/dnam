@@ -13,6 +13,27 @@ export type DnamBackendAcceleration =
 
 export type DnamModelTier = "lite" | "full" | "pro" | "ultra";
 
+export type DnamTrainerBackendLabel =
+  | "Desktop WebGPU Worker"
+  | "WASM SIMD128 Worker (SharedArrayBuffer)"
+  | "WASM Single-Thread Fallback"
+  | "WASM Async Fallback"
+  | "Native Host SIMD";
+
+export interface DnamTrainerTelemetrySnapshot {
+  readonly activeBackend: DnamTrainerBackendLabel;
+  readonly crossOriginIsolated: boolean;
+  readonly sharedArrayBufferActive: boolean;
+  readonly computeWorkerCount: number;
+  readonly webgpuAvailable: boolean;
+  readonly crashRespawnCount: number;
+}
+
+export interface DnamTrainerSessionLike {
+  getTelemetry(): DnamTrainerTelemetrySnapshot;
+  subscribeTelemetry(listener: (telemetry: DnamTrainerTelemetrySnapshot) => void): () => void;
+}
+
 export const DNAM_MODEL_TIERS: readonly DnamModelTier[] = ["lite", "full", "pro", "ultra"] as const;
 
 export const DNAM_MODEL_TIER_LABELS: Readonly<Record<DnamModelTier, string>> = {
@@ -52,6 +73,12 @@ export interface DnamTelemetrySnapshot {
   readonly maxSupportedTier?: DnamModelTier | undefined;
   readonly offlineBounce?: boolean | undefined;
   readonly maximizeTierOnBounce?: boolean | undefined;
+  readonly trainerBackend?: DnamTrainerBackendLabel | undefined;
+  readonly crossOriginIsolated?: boolean | undefined;
+  readonly sharedArrayBufferActive?: boolean | undefined;
+  readonly trainerWorkerCount?: number | undefined;
+  readonly trainerWebGpuAvailable?: boolean | undefined;
+  readonly trainerCrashRespawnCount?: number | undefined;
 }
 
 export interface DnamAudioHost {
@@ -69,6 +96,7 @@ export interface DnamAudioHost {
   setOfflineBounce?(enabled: boolean): void;
   getMaximizeTierOnBounce?(): boolean;
   setMaximizeTierOnBounce?(enabled: boolean): void;
+  attachTrainerSession?(session: DnamTrainerSessionLike): () => void;
   getTelemetry(): DnamTelemetrySnapshot;
   subscribe(listener: (snapshot: DnamTelemetrySnapshot) => void): () => void;
 }

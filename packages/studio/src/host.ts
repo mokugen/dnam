@@ -4,12 +4,15 @@ import {
   type DnamBackendAcceleration,
   type DnamModelTier,
   type DnamTelemetrySnapshot,
+  type DnamTrainerBackendLabel,
 } from "@dnam-project/ui/host/types";
 import { clampNumber } from "@dnam-project/ui/utils";
 import { StudioIpcClient } from "./ipc.js";
 
 export interface TauriNativeAudioHostOptions {
   readonly backend?: DnamBackendAcceleration | undefined;
+  readonly trainerBackend?: DnamTrainerBackendLabel | undefined;
+  readonly trainerWorkerCount?: number | undefined;
   readonly sampleRateHz?: number | undefined;
   readonly initialTier?: DnamModelTier | undefined;
   readonly maxSupportedTier?: DnamModelTier | undefined;
@@ -63,6 +66,12 @@ export class TauriNativeAudioHost implements DnamAudioHost {
       maxSupportedTier: this.maxSupportedTier,
       offlineBounce: this.offlineBounce,
       maximizeTierOnBounce: this.maximizeTierOnBounce,
+      trainerBackend: options.trainerBackend ?? "Native Host SIMD",
+      crossOriginIsolated: true,
+      sharedArrayBufferActive: false,
+      trainerWorkerCount: options.trainerWorkerCount ?? 0,
+      trainerWebGpuAvailable: false,
+      trainerCrashRespawnCount: 0,
     };
   }
 
