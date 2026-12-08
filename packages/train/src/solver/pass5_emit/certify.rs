@@ -442,7 +442,7 @@ pub(super) fn apply_full_quad_phase3_audit(model: &mut SonaModelF64) -> Result<f
             let lane_floor = if wl.abs() > 0.0 || wr.abs() > 0.0 {
                 crate::control::stability::MIN_DELAY_CROSSBAR_V4_SAMP
             } else {
-                p3_rep.tightened_min_delay
+                crate::control::stability::MIN_DELAY_CROSSBAR_SAMP
             };
             tq.lfo_depths[k] =
                 tq.lfo_depths[k].clamp(0.0, p3_rep.clamped_delay_excursion.min(512.0));
@@ -573,5 +573,31 @@ mod tests {
         assert_eq!(ov0.pre_conv_hp_gain, [0.25, -0.15]);
         assert_eq!(ov0.w_ro[0][2], 0.5);
         assert!((ov0.direct_s2_u_gain[0] - 3.0 * res.head_gain_scale).abs() <= 1.0e-12);
+    }
+
+    #[test]
+    fn test_apply_full_quad_phase3_audit_delay_tightening_is_idempotent() {
+        let mut model = SonaModelF64::new(48_000.0);
+        model.transport_quads[0].delay_samples = [5.0; 4];
+        model.transport_quads[0].lfo_depths = [2.0e-5, 0.0, 0.0, 0.0];
+        model.transport_quads[0].ramp_spans_samples = [0.0, 4.0e-5, 0.0, 0.0];
+
+        let s1 = apply_full_quad_phase3_audit(&mut model).unwrap();
+        assert_eq!(s1, 1.0);
+        let after_first = model.transport_quads;
+        for tq in &after_first {
+            for k in 0..4 {
+                assert!(
+                    tq.delay_samples[k]
+                        - tq.lfo_depths[k].abs()
+                        - 0.5 * tq.ramp_spans_samples[k].abs()
+                        >= crate::control::stability::MIN_DELAY_CROSSBAR_SAMP
+                );
+            }
+        }
+
+        let s2 = apply_full_quad_phase3_audit(&mut model).unwrap();
+        assert_eq!(s2, 1.0);
+        assert_eq!(model.transport_quads, after_first);
     }
 }
