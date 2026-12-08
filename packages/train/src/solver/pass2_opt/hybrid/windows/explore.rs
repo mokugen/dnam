@@ -74,6 +74,50 @@ pub(in super::super) fn sync_tier_overrides_readouts_from_model(
     }
 }
 
+/// Syncs only shared pre-convolver / Kautz-pole fields from `model` into lower
+/// `tier_overrides[0..highest_ti]` (preserving their per-tier `w_ro[..][6..12]`,
+/// `direct_s2_*`, and `fir_*`), while performing a full readout sync on `highest_ti` if `Some`.
+pub(in super::super) fn sync_tier_overrides_shared_preconv_from_model(
+    model: &mut SonaModelF64,
+    highest_ti: usize,
+) {
+    let mt = highest_ti.min(3);
+    for ti in 0..=mt {
+        let Some(ref mut ovr) = model.tier_overrides[ti] else {
+            continue;
+        };
+        let rows = (TIER_QUADS[ti] * 4).min(ovr.w_ro.len());
+        let shared_rows = rows.min(16);
+        for row in 0..shared_rows {
+            ovr.w_ro[row][0..6].copy_from_slice(&model.w_ro[row][0..6]);
+        }
+        ovr.pre_conv_u_gain = model.pre_conv_u_gain;
+        let k_cap = TIER_KAUTZ[ti]
+            .min(ovr.kautz_b_gamma.len())
+            .min(model.kautz.len());
+        for (k, kp) in model.kautz.iter().enumerate().take(k_cap) {
+            ovr.kautz_b_gamma[k] = kp.b_gamma;
+        }
+        if ti == mt {
+            for row in 0..rows {
+                ovr.w_ro[row][6..12].copy_from_slice(&model.w_ro[row][6..12]);
+            }
+            ovr.direct_s2_u_gain = model.direct_s2_u_gain;
+            ovr.direct_s2_hp_gain = model.direct_s2_hp_gain;
+            ovr.pre_conv_hp_gain = model.pre_conv_hp_gain;
+            for row in shared_rows..rows {
+                ovr.w_ro[row][0..6].copy_from_slice(&model.w_ro[row][0..6]);
+            }
+            for (k, kp) in model.kautz.iter().enumerate() {
+                ovr.kautz_c_re_l[k] = kp.c_re_l;
+                ovr.kautz_c_im_l[k] = kp.c_im_l;
+                ovr.kautz_c_re_r[k] = kp.c_re_r;
+                ovr.kautz_c_im_r[k] = kp.c_im_r;
+            }
+        }
+    }
+}
+
 pub(in super::super) fn explore_candidate_short(
     ctx: &HybridCtx<'_>,
     cand: &mut SonaModelF64,

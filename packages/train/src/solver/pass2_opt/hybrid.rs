@@ -172,6 +172,7 @@ fn run_hybrid_continuous_with_ctx(
             c_ctx,
             &mut work_model,
             &mut epochs_run,
+            linear_only,
         )?
     } else {
         (

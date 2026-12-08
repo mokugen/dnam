@@ -13,7 +13,7 @@ pub(in crate::solver::pass2_opt) use acceptance::{
 };
 pub(super) use explore::{
     explore_candidate_short, sync_tier_override_from_top_level,
-    sync_tier_overrides_readouts_from_model,
+    sync_tier_overrides_readouts_from_model, sync_tier_overrides_shared_preconv_from_model,
 };
 pub(super) use schedule::build_dry_stratified_windows;
 pub(super) use schedule::run_phase2d_guarded_qat;

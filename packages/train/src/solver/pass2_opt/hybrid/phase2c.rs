@@ -22,7 +22,8 @@ use super::windows::{
     HybridCtx, UattCapsuleMetrics, build_windows, compute_two_scale_schedule,
     eval_full_capsule_metrics, eval_single_tier_with_grad, is_pass2_metrics_acceptable,
     phase2_layout_for_tier, publish_progress, refresh_active_tiers_varpro_per_tier,
-    sync_tier_overrides_readouts_from_model, tier_for_index,
+    refresh_lower_tiers_varpro_full, sync_tier_overrides_readouts_from_model,
+    sync_tier_overrides_shared_preconv_from_model, tier_for_index,
 };
 
 #[inline]
@@ -105,6 +106,7 @@ pub(super) fn run_phase2c_ssbroyden(
     let mut streak = 0_usize;
     let mut converged = false;
     let mut ssb_state: Option<SsBroydenState> = None;
+    let has_contrastive = ctx.has_contrastive();
 
     for blk_idx in 0..max_blocks {
         let win = &blocks[blk_idx % blocks.len()];
@@ -162,7 +164,11 @@ pub(super) fn run_phase2c_ssbroyden(
             &ssb_cfg,
             |cand_x, grad_opt| {
                 layout.unpack(cand_x, &mut cand_model);
-                sync_tier_overrides_readouts_from_model(&mut cand_model, final_ti);
+                if has_contrastive {
+                    sync_tier_overrides_shared_preconv_from_model(&mut cand_model, final_ti);
+                } else {
+                    sync_tier_overrides_readouts_from_model(&mut cand_model, final_ti);
+                }
                 if use_joint {
                     let mut out = eval_joint_matryoshka_and_grad(
                         &MatryoshkaEvalCtx {
@@ -252,16 +258,23 @@ pub(super) fn run_phase2c_ssbroyden(
         *global_epochs += res.iters_run.max(1);
 
         layout.unpack(&res.best_params, &mut cand_model);
-        sync_tier_overrides_readouts_from_model(&mut cand_model, final_ti);
-        if !ctx.has_contrastive() && !linear_only {
-            refresh_active_tiers_varpro_per_tier(
-                ctx,
-                None,
-                block_weights,
-                &mut cand_model,
-                final_ti,
-                use_joint,
-            )?;
+        if has_contrastive {
+            sync_tier_overrides_shared_preconv_from_model(&mut cand_model, final_ti);
+            if !linear_only && use_joint {
+                refresh_lower_tiers_varpro_full(ctx, block_weights[final_ti], &mut cand_model)?;
+            }
+        } else {
+            sync_tier_overrides_readouts_from_model(&mut cand_model, final_ti);
+            if !linear_only {
+                refresh_active_tiers_varpro_per_tier(
+                    ctx,
+                    None,
+                    block_weights,
+                    &mut cand_model,
+                    final_ti,
+                    use_joint,
+                )?;
+            }
         }
         let cand_m = eval_full_capsule_metrics(ctx, &cand_model, use_joint, block_weights)?;
         let base_floor_ok = preserves_control_leverage_floors(anchor_opt, &best_model);

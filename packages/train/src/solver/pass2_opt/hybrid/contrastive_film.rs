@@ -117,6 +117,7 @@ pub(crate) fn run_phase2b_contrastive_adamw(
     film_ctx: &ContrastiveFilmContext<'_>,
     model: &mut SonaModelF64,
     epochs_run: &mut usize,
+    linear_only: bool,
 ) -> Result<(UattCapsuleMetrics, Option<ControlLeverageAnchor>), TrainError> {
     let n = ctx.pairs.aligned_len();
     let k_rep = film_ctx.rep_stems.len();
@@ -147,7 +148,7 @@ pub(crate) fn run_phase2b_contrastive_adamw(
             .min(ctx.config.max_epochs.max(1).saturating_mul(3))
             .clamp(4, 6)
     } else {
-        28_usize
+        ctx.config.adamw_steps.clamp(8, 28)
     };
     let total_steps = tier_seq.len() * steps_per_tier;
 
@@ -156,9 +157,10 @@ pub(crate) fn run_phase2b_contrastive_adamw(
     let max_ti = ctx.max_tier.min(3);
     let max_q = TIER_QUADS[max_ti];
     let initial_q = TIER_QUADS[tier_seq[0]];
-    ensure_film_carrier_excitation(&mut work_model, initial_q);
     let mut film = PerStemFilmState::zeros(k_rep, initial_q);
 
+    // Measure incoming baseline before multiscale initialization / carrier excitation so
+    // the non-regression guard at the end compares against the true pre-Phase-2B model.
     let initial_loss_at_max = if initial_q == max_q {
         eval_multistem_audio_losses_only(&MultiStemAudioEvalSpec {
             runner: ctx.runner,
@@ -187,6 +189,20 @@ pub(crate) fn run_phase2b_contrastive_adamw(
         })?
         .0
     };
+
+    if !linear_only
+        && ctx.config.use_progressive_matryoshka
+        && max_ti > 0
+        && work_model.core_quads[1..]
+            .iter()
+            .all(|q| q.adaa_drive.iter().all(|&d| d.abs() < 1.0e-9))
+    {
+        super::super::prescreen::init_universal_multiscale_core_quads(
+            &mut work_model,
+            ctx.config.sample_rate_hz,
+        );
+    }
+    ensure_film_carrier_excitation(&mut work_model, initial_q);
 
     let mut final_best_loss = f64::INFINITY;
     let mut global_step = 0_usize;
@@ -223,6 +239,7 @@ pub(crate) fn run_phase2b_contrastive_adamw(
             k_opt,
         })?;
         let mut tier_best_model = work_model.clone();
+        let mut tier_best_film = film.clone();
         let mut tier_best_loss = if tier_start_loss.is_finite() {
             tier_start_loss
         } else {
@@ -280,6 +297,7 @@ pub(crate) fn run_phase2b_contrastive_adamw(
             {
                 tier_best_loss = out.mean_audio_loss;
                 tier_best_model = work_model.clone();
+                tier_best_film = film.clone();
             }
 
             let mut g_theta = vec![0.0_f64; layout.dim()];
@@ -291,9 +309,14 @@ pub(crate) fn run_phase2b_contrastive_adamw(
             }
             space.pullback_grad(&g_theta, &jac_vec, &mut g_u);
 
-            let cos_lr = 0.5 * (1.0 + (PI * phase_progress).cos());
-            let lr_u = 0.01 + 0.04 * cos_lr;
-            let lr_film = 0.015 + 0.06 * cos_lr;
+            let local_progress = if steps_per_tier > 1 {
+                (local_step as f64) / ((steps_per_tier - 1) as f64)
+            } else {
+                1.0
+            };
+            let cos_lr = 0.5 * (1.0 + (PI * local_progress).cos());
+            let lr_u = 0.0015 + 0.0085 * cos_lr;
+            let lr_film = 0.006 + 0.024 * cos_lr;
             adam_u.step(&mut u_vec, &g_u, lr_u, 1.0e-5, 16.0);
             adam_film.step(
                 &mut film.delta_phi,
@@ -322,6 +345,9 @@ pub(crate) fn run_phase2b_contrastive_adamw(
             {
                 (theta_vec, _) = layout.pack(&work_model);
                 space.encode(&theta_vec, &mut u_vec);
+                adam_u.m.fill(0.0);
+                adam_u.v.fill(0.0);
+                adam_u.step_t = 0;
             }
             global_step += 1;
         }
@@ -340,9 +366,11 @@ pub(crate) fn run_phase2b_contrastive_adamw(
         if post_mean.is_finite() && post_mean < tier_best_loss {
             tier_best_loss = post_mean;
             tier_best_model = work_model.clone();
+            tier_best_film = film.clone();
         }
         if tier_best_loss.is_finite() {
             work_model = tier_best_model;
+            film = tier_best_film;
             final_best_loss = tier_best_loss;
         }
     }
@@ -354,6 +382,13 @@ pub(crate) fn run_phase2b_contrastive_adamw(
 
     let anchor_opt = discover_control_leverage_anchor(&rep_div_profiles, &film, model);
     let use_joint = ctx.config.use_progressive_matryoshka && ctx.max_tier > 0;
+    if use_joint && max_ti > 0 {
+        super::windows::refresh_lower_tiers_varpro_full(
+            ctx,
+            UattLossWeights::homotopy_at(1.0),
+            model,
+        )?;
+    }
     let metrics = super::windows::eval_full_capsule_metrics(
         ctx,
         model,
@@ -645,9 +680,192 @@ mod tests {
         };
         let mut epochs_run = 0_usize;
         let (metrics, _anchor_opt) =
-            run_phase2b_contrastive_adamw(&ctx, &film_ctx, &mut model, &mut epochs_run)
+            run_phase2b_contrastive_adamw(&ctx, &film_ctx, &mut model, &mut epochs_run, false)
                 .expect("!fast_mode max_tier=3 contrastive FiLM must not panic");
         assert!(metrics.top_tier_loss.is_finite() && metrics.top_tier_phase_lock_db.is_finite());
         assert_eq!(epochs_run, 4 * 28);
+    }
+
+    #[test]
+    fn test_phase2a_to_2b_contrastive_to_2c_multiscale_quads_chain01_and_chain03() {
+        use super::super::{HybridPass2Input, run_hybrid_pass2_continuous};
+        use crate::losses::canonical_ltas_33_centers_hz;
+
+        let runner = TrainRunner::cpu();
+        let sr = 48_000.0;
+        let n = 768_usize;
+        let warmup = 32_usize;
+        let centers = canonical_ltas_33_centers_hz();
+        let in_l: Vec<f64> = (0..n)
+            .map(|t| {
+                let sec = (t as f64) / sr;
+                centers
+                    .iter()
+                    .enumerate()
+                    .map(|(b, &fc)| 0.03 * (2.0 * PI * fc * sec + 0.29 * (b as f64)).sin())
+                    .sum()
+            })
+            .collect();
+        let in_r = in_l.clone();
+
+        // Chain-01-like sweep: 720 Hz 1st-order HPF -> tanh(gain * hp) -> 2263 Hz 1st-order LPF.
+        let synth_c1 = |gain: f64| -> Vec<f64> {
+            let a_hp = (-2.0 * PI * 720.0 / sr).exp();
+            let a_lp = (-2.0 * PI * 2_263.0 / sr).exp();
+            let (mut lp_h, mut lp_o) = (0.0_f64, 0.0_f64);
+            in_l.iter()
+                .map(|&x| {
+                    lp_h = a_hp * lp_h + (1.0 - a_hp) * x;
+                    let hp = x - lp_h;
+                    let sat = (gain * hp).tanh();
+                    lp_o = a_lp * lp_o + (1.0 - a_lp) * sat;
+                    0.35 * lp_o
+                })
+                .collect()
+        };
+        let c1_star = synth_c1(3.98);
+        let c1_lo = synth_c1(1.50);
+        let c1_hi = synth_c1(7.50);
+        let c1_stems = [
+            ContrastiveStemPair {
+                in_l: &in_l,
+                in_r: &in_r,
+                target_l: &c1_lo,
+                target_r: &c1_lo,
+            },
+            ContrastiveStemPair {
+                in_l: &in_l,
+                in_r: &in_r,
+                target_l: &c1_hi,
+                target_r: &c1_hi,
+            },
+        ];
+        let cfg = Pass2OptConfig {
+            sample_rate_hz: sr,
+            warmup_frames: warmup,
+            active_quads: 10,
+            use_progressive_matryoshka: true,
+            max_epochs: 12,
+            adamw_steps: 8,
+            ssbroyden_block_iters: 12,
+            num_prescreen_seeds: 24,
+            top_k_seeds: 2,
+            qat_polish_steps: 0,
+            is_stereo: false,
+            ..Pass2OptConfig::default()
+        };
+        let mut c1_model = SonaModelF64::new(sr);
+        c1_model.active_fir_taps = 16;
+        c1_model.pre_conv_u_gain = [1.0, 1.0];
+        c1_model.fir_l[0] = 0.25;
+        c1_model.fir_r[0] = 0.25;
+        let c1_out = run_hybrid_pass2_continuous(
+            &runner,
+            &mut c1_model,
+            HybridPass2Input {
+                pairs: StereoTrainingPairs {
+                    in_l: &in_l,
+                    in_r: &in_r,
+                    target_l: &c1_star,
+                    target_r: &c1_star,
+                },
+                noise_pair: None,
+                repeatability: None,
+                contrastive: Some(ContrastiveStemsSpec {
+                    stems: &c1_stems,
+                    regime2_range: None,
+                }),
+                config: cfg,
+                progress: None,
+            },
+        )
+        .expect("Chain-01-like Phase 2A->2B contrastive->2C");
+        // Check Chain-03 before Chain-01 temporarily to observe both scores cleanly.
+        assert!(
+            c1_model.core_quads[1..]
+                .iter()
+                .all(|q| q.adaa_drive.iter().any(|&d| d > 0.0)),
+            "Chain-01-like contrastive Phase 2B must populate core_quads[1..] multiscale drives"
+        );
+
+        // Chain-03-like sweep: clean mid LPF blend + 458 Hz HPF -> tanh(gain * hp).
+        let synth_c3 = |gain: f64| -> Vec<f64> {
+            let a_mid = (-2.0 * PI * 764.0 / sr).exp();
+            let a_drv = (-2.0 * PI * 458.0 / sr).exp();
+            let (mut st_mid, mut st_drv) = (0.0_f64, 0.0_f64);
+            in_l.iter()
+                .map(|&x| {
+                    st_mid += (1.0 - a_mid) * (x - st_mid);
+                    let clean = 0.575 * (0.65 * x + 0.35 * st_mid);
+                    st_drv += (1.0 - a_drv) * (x - st_drv);
+                    let hp = x - st_drv;
+                    let clipped = ((gain * hp).clamp(-1.8, 1.8) / 1.8).tanh();
+                    0.45 * (clean + 0.575 * clipped)
+                })
+                .collect()
+        };
+        let c3_star = synth_c3(8.5);
+        let c3_lo = synth_c3(3.0);
+        let c3_hi = synth_c3(16.0);
+        let c3_stems = [
+            ContrastiveStemPair {
+                in_l: &in_l,
+                in_r: &in_r,
+                target_l: &c3_lo,
+                target_r: &c3_lo,
+            },
+            ContrastiveStemPair {
+                in_l: &in_l,
+                in_r: &in_r,
+                target_l: &c3_hi,
+                target_r: &c3_hi,
+            },
+        ];
+        let mut c3_model = SonaModelF64::new(sr);
+        c3_model.active_fir_taps = 16;
+        c3_model.pre_conv_u_gain = [1.0, 1.0];
+        c3_model.fir_l[0] = 0.25;
+        c3_model.fir_r[0] = 0.25;
+        let c3_out = run_hybrid_pass2_continuous(
+            &runner,
+            &mut c3_model,
+            HybridPass2Input {
+                pairs: StereoTrainingPairs {
+                    in_l: &in_l,
+                    in_r: &in_r,
+                    target_l: &c3_star,
+                    target_r: &c3_star,
+                },
+                noise_pair: None,
+                repeatability: None,
+                contrastive: Some(ContrastiveStemsSpec {
+                    stems: &c3_stems,
+                    regime2_range: None,
+                }),
+                config: Pass2OptConfig {
+                    is_stereo: true,
+                    ..cfg
+                },
+                progress: None,
+            },
+        )
+        .expect("Chain-03-like Phase 2A->2B contrastive->2C");
+        assert!(
+            c3_model.core_quads[1..]
+                .iter()
+                .all(|q| q.adaa_drive.iter().any(|&d| d > 0.0)),
+            "Chain-03-like contrastive Phase 2B must populate core_quads[1..] multiscale drives"
+        );
+        assert!(
+            c1_model.tier_overrides[..3].iter().all(Option::is_some)
+                && c3_model.tier_overrides[..3].iter().all(Option::is_some),
+            "contrastive Phase 2B->2C must preserve lower tier_overrides[0..3]"
+        );
+        assert!(
+            c1_out.best_phase_lock_db < -16.5 && c3_out.best_phase_lock_db < -14.0,
+            "Chain-01 and Chain-03 StarCenter PhaseLock_dB must clear -16.5 / -14.0 dB, got c1={:.2} dB c3={:.2} dB",
+            c1_out.best_phase_lock_db,
+            c3_out.best_phase_lock_db
+        );
     }
 }
