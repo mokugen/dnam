@@ -185,11 +185,11 @@ The helper `defineModelTypes<const TSchema>()` infers continuous `range` paramet
 
 `r[sdk.ts.api.sync-init]`
 
-Both `src/node.ts` (synchronous N-API v10 load with synchronous WASM fallback) and `src/browser.ts` (top-level `await` WASM instantiation) initialize the default `NativeDriver` at module evaluation time. Consequently, `Model.from(...)`, `Model.reference(...)`, `model.createEngine(...)`, and `engine.process(...)` execute synchronously across all runtimes.
+Both `src/node.ts` (synchronous N-API v10 load with synchronous WASM fallback) and `src/browser.ts` (top-level `await` async WASM instantiation) initialize the default `NativeDriver` at module evaluation time. Consequently, `Model.from(...)`, `Model.reference(...)`, `model.createEngine(...)`, and `engine.process(...)` execute synchronously across all runtimes.
 
-Callers needing custom CDN hosting, Web Worker pre-compilation, `AudioWorklet` module sharing, or `shared: true` with `SharedArrayBuffer` memory injection call `initWasm(options?)`.
+`initWasm(options?)` compiles via `compileWasmModule` and instantiates via `instantiateWasmDriverAsync` (`await WebAssembly.instantiate`) so main-thread loading avoids Chromium synchronous instance and module size limits. Node.js (`src/node.ts`) and off-main-thread `AudioWorkletProcessor` retain synchronous `instantiateWasmDriver`.
 
-The options object accepts custom binary sources via `module`, `bytes`, or `url`. Callers can also supply backing `memory`, `initialPages`, `maximumPages`, and `shared`, passing `{ env: { memory } }` at instantiation.
+Callers needing custom CDN hosting, Web Worker pre-compilation, `AudioWorklet` module sharing, or `shared: true` with `SharedArrayBuffer` memory injection call `initWasm(options?)`. Options supply custom binary sources (module, bytes, or url) alongside backing memory, initialPages, maximumPages (pinning AudioWorklet defaults at 4,096 pages / 256 MiB while preserving explicit 8,192-page / 512 MiB trainer allocations), and shared flags via `{ env: { memory } }`.
 
 ### 2.5 Dual-Mode Resource Disposal & Exception-Safe State Scopes
 
@@ -268,7 +268,7 @@ Both the N-API worker dispatch and `WasmEngineHandle.processStereoAsync` snapsho
 
 `engine.process(input, options?: { output?: Float32Array[] })` accepts a mono `Float32Array` or planar `readonly Float32Array[]` (`[left]` or `[left, right]`) across all four topologies (1-to-1, 2-to-1, 1-to-2, and 2-to-2, `ref[arch.topology.signal-flow]`). When `options.output` supplies matching channels and length, processing writes directly into caller buffers with zero output allocation.
 
-`dnam.wasm` links with `--import-memory --export-memory --max-memory=268435456` (768 KiB shadow stack) and instantiates via `{ env: { memory } }` over `WebAssembly.Memory`. Default allocation starts at 18 pages (1.125 MiB above the 15-page module minimum) with a default maximum of 4,096 pages (256 MiB), an architectural ceiling of 65,536 pages (4 GiB), and optional `shared: true` (`SharedArrayBuffer`) when `crossOriginIsolated !== false`.
+`dnam.wasm` links with `--import-memory --export-memory --max-memory=536870912` (768 KiB shadow stack, 512 MiB architectural link limit) and instantiates via `{ env: { memory } }` over `WebAssembly.Memory`. Default AudioWorklet allocation starts at 18 pages (1.125 MiB above the 15-page module minimum) with a 4,096-page (256 MiB) default maximum, trainer worker allocation supports 8,192 pages (512 MiB), the wasm32 ceiling is 65,536 pages (4 GiB), and `shared: true` (`SharedArrayBuffer`) activates when `crossOriginIsolated !== false`.
 
 Specifying a bounded `maximum` enables V8 static guard-page bounds-check elision and reserves virtual address space upfront without heap relocation copies. `WasmDriver` caches typed-array views keyed by `memory.buffer` and `byteLength` and verifies bounded `dnam_wasm_alloc` allocation for graceful `DnamError` out-of-memory reporting.
 
@@ -414,18 +414,20 @@ End-to-end Worklet rendering is verified in headless Chromium (`OfflineAudioCont
 
 When `crossOriginIsolated === true`, parameter updates, transport commands, and telemetry snapshots flow across a lock-free `SharedArrayBuffer` (`Int32Array` / `Float32Array` + `Atomics`) with zero allocations on the audio thread. When `crossOriginIsolated === false`, the bridge falls back transparently to `MessagePort`.
 
-The `navigator.gpu` trainer driver (`src/trainer/`, internal to `@dnam-project/dnam`) accelerates SONA v4.0 capture training in background desktop Web Workers (REQ-4.1, REQ-4.2, REQ-4.3, `ref[train.pipeline.webgpu-scans-and-ozaki]`):
+The `navigator.gpu` and WASM SIMD128 trainer driver (`src/trainer/`) accelerates SONA v4.0 capture training strictly inside background Web Workers (`WorkerGlobalScope`, REQ-4.1, REQ-4.2, REQ-4.3, `ref[train.pipeline.webgpu-scans-and-ozaki]`):
 
 | WebGPU Trainer Component | Normative Resource & Shader Contract |
 | :--- | :--- |
+| **Decoupled Worker Trainer Binary** | Compiles speed-optimized `dnam_capture_worker.wasm` (`opt-level = 3`, `+simd128`, LTO, `wasm-opt -O3 --enable-simd`) separately from lean runtime `dnam.wasm` (0 KB `.wgsl` in both binaries), instantiating exclusively off the main thread via async `WebAssembly.instantiateStreaming` or `WebAssembly.instantiate`. |
+| **Coordinator + Compute Worker Pool** | When `crossOriginIsolated === true`, a Coordinator Worker and compute workers share an external JS `SharedArrayBuffer` arena (planar stems, task descriptors, 256 B `DNPR` seqlock) synchronized via `Atomics.wait` and `Atomics.notify` with per-worker isolated 512 MiB (8,192-page) `WebAssembly.Memory`; when not isolated, execution falls back to a single background worker over `MessagePort` with 0-ULP equivalence. |
 | **Checked-In AOT `.wgsl` Pipelines** | Compiles the six AOT `naga`-validated `.wgsl` compute kernels (`prescreen_population.wgsl`, `fused_core_scan_256.wgsl`, `adjoint_scan_256.wgsl`, `tile_mix_fwd_adj.wgsl`, `ozaki_gram_rhs_i32.wgsl`, `inner_opt_step.wgsl`) inside `<= 15.0 KiB` workgroup SRAM via `device.createShaderModule` with 0 KB added to `dnam.wasm`. |
-| **Startup Probes, Persistent Arena & Time-Block Streaming** | Runs < 1 ms startup WGSL numerics probes (`i32` Ozaki dot exactness, `pow2_ceil_fp32`, `>= 16 KiB` workgroup SRAM), executes persistent `GpuTrainArena` pooling paired with 16,384-frame 2× time-block streamed full-batch BPTT (`exit_adj_boundary`, `<= 128 MiB` per storage binding, `<= 1.5 GiB` inside the 1–2 GiB desktop WebGPU ceiling, `<= 1.2 MiB` `mapAsync` split-64 Ozaki readbacks to host WASM float64 VarPro), and falls back to the WebAssembly SIMD128 CPU trainer path (`<= 512 MiB` fallback cap) when `navigator.gpu` is absent or fails probes. |
+| **Pipelined `WorkerGlobalScope` `navigator.gpu`** | Runs < 1 ms startup WGSL numerics probes (`i32` Ozaki dot exactness, `pow2_ceil_fp32`, `>= 16 KiB` workgroup SRAM) and pipelines `queue.submit` plus `await buffer.mapAsync(...)` Ozaki readbacks with host WASM `f64` VarPro solves inside `WorkerGlobalScope` (`<= 128 MiB` binding, `<= 1.5 GiB` WebGPU ceiling), falling back to the WASM SIMD128 CPU worker pool (`<= 512 MiB`) when `navigator.gpu` is absent or fails probes. |
 
 ### 4.6 Profiling Methodology & Real-Time FFI Overhead Budgets
 
 `r[sdk.ts.perf.profiling-budgets]`
 
-`packages/js/scripts/build_wasm.mjs` compiles native N-API addons into `dist/native/{release,debug,profiling}/dnam.<platform>-<arch>.node` and WebAssembly binaries into `dist/wasm/{release,debug,profiling}/dnam.wasm`. Only `release` directories are included in `package.json` `"files"`:
+`packages/js/scripts/build_wasm.mjs` compiles native N-API addons into `dist/native/{release,debug,profiling}/dnam.<platform>-<arch>.node` and decoupled WebAssembly binaries into `dist/wasm/{release,debug,profiling}/{dnam.wasm,dnam_capture_worker.wasm}`. Only `release` directories are included in `package.json` `"files"`:
 
 | Build Flag | Moon Task & Outputs | Optimization Target & Binaryen Pass |
 | :--- | :--- | :--- |
