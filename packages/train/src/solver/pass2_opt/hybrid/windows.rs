@@ -265,6 +265,7 @@ fn refresh_tier_range_varpro(
         None => (ctx.pairs, ctx.full_loss, ctx.warmup),
     };
     let allow_residual_fir = !ctx.has_contrastive();
+    let end_ti = *tier_range.end();
     for ti in tier_range {
         let vctx = VarProSyncCtx {
             runner: ctx.runner,
@@ -273,7 +274,7 @@ fn refresh_tier_range_varpro(
             weights: tier_weights[ti.min(3)],
             warmup,
         };
-        let sync_top = sync_max_tier && ti == ctx.max_tier;
+        let sync_top = sync_max_tier && ti == end_ti;
         super::super::varpro_sync::basis::project_model_direct_s2_within_6db(model, Some(ti));
         let _ = refresh_tier_readouts_varpro_with_options(
             &vctx,

@@ -21,7 +21,7 @@ use super::windows::{
     compute_two_scale_schedule, eval_full_capsule_metrics, eval_single_tier_with_grad,
     eval_tier_prefix_metrics, is_pass2_metrics_acceptable, phase2_layout_for_tier,
     publish_progress, refresh_active_tiers_varpro_per_tier, refresh_lower_tiers_varpro_full,
-    sync_tier_overrides_readouts_from_model, tier_for_index,
+    sync_tier_overrides_readouts_from_model, sync_top_level_from_tier_override, tier_for_index,
 };
 
 fn maybe_update_stage_best(
@@ -130,7 +130,6 @@ pub(super) fn run_phase2b_progressive_adamw(
     };
 
     if !linear_only
-        && !keep_clean_quad0
         && use_joint
         && model.core_quads[1..]
             .iter()
@@ -154,6 +153,7 @@ pub(super) fn run_phase2b_progressive_adamw(
                 stage_ti,
                 false,
             )?;
+            sync_top_level_from_tier_override(model, stage_ti);
         }
         prev_stage = Some(stage_ti);
 
@@ -290,6 +290,7 @@ pub(super) fn run_phase2b_progressive_adamw(
                         stage_ti,
                         use_joint,
                     )?;
+                    sync_top_level_from_tier_override(&mut work_model, stage_ti);
                     adamw.reset_moments_mask(&ro_mask);
                     if include_readouts {
                         let (re_x, _) = layout.pack(&work_model);
@@ -359,6 +360,7 @@ pub(super) fn run_phase2b_progressive_adamw(
                 stage_ti,
                 use_joint,
             )?;
+            sync_top_level_from_tier_override(&mut best_stage_model, stage_ti);
         }
         let stage_end_m =
             eval_tier_prefix_metrics(ctx, &best_stage_model, stage_ti, use_joint, tier_weights)?;
@@ -399,5 +401,159 @@ mod tests {
         assert!(!should_skip_linear_phase2b(true, -41.61, 0.05));
         assert!(!should_skip_linear_phase2b(true, -39.5, -0.5));
         assert!(!should_skip_linear_phase2b(true, f64::NAN, -0.5));
+    }
+
+    #[test]
+    fn test_orthoseed_activates_multiscale_quads_and_preserves_tier_expansion_varpro_readouts() {
+        use crate::losses::canonical_ltas_33_centers_hz;
+        use crate::perceptual::loss::{SharedUattLossEvaluator, UattLossConfig};
+        use crate::runner::TrainRunner;
+        use crate::solver::model::StereoTrainingPairs;
+        use crate::solver::pass2_opt::Pass2OptConfig;
+        use crate::solver::pass2_opt::prescreen::build_clean_broadband_polyadaa_candidate;
+
+        let sr = 48_000.0_f64;
+        let n = 1_024_usize;
+        let warmup = 32_usize;
+        let centers = canonical_ltas_33_centers_hz();
+        let make_sig = |phase: f64| -> Vec<f64> {
+            (0..n)
+                .map(|t| {
+                    let sec = (t as f64) / sr;
+                    centers
+                        .iter()
+                        .enumerate()
+                        .map(|(b, &fc)| {
+                            0.025
+                                * (core::f64::consts::TAU * fc * sec + phase + 0.29 * (b as f64))
+                                    .sin()
+                        })
+                        .sum()
+                })
+                .collect()
+        };
+        let in_l = make_sig(0.0);
+        let in_r = make_sig(0.4);
+        // 720 Hz HPF -> tanh saturation so Quad 4 (720 Hz HPF) + multiscale quads carry signal.
+        let run_hpf_tanh = |xs: &[f64]| -> Vec<f64> {
+            let alpha = (-core::f64::consts::TAU * 720.0 / sr).exp();
+            let mut lp = 0.0_f64;
+            xs.iter()
+                .map(|&x| {
+                    lp = alpha * lp + (1.0 - alpha) * x;
+                    let hp = x - lp;
+                    0.55 * (3.2 * hp).tanh() + 0.15 * x
+                })
+                .collect()
+        };
+        let tgt_l = run_hpf_tanh(&in_l);
+        let tgt_r = run_hpf_tanh(&in_r);
+        let noise = vec![1.0e-5_f64; n];
+        let pairs = StereoTrainingPairs {
+            in_l: &in_l,
+            in_r: &in_r,
+            target_l: &tgt_l,
+            target_r: &tgt_r,
+        };
+        let full_loss = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
+            pairs,
+            Some((&noise, &noise)),
+            None,
+            UattLossConfig {
+                sample_rate_hz: sr,
+                warmup,
+                ..UattLossConfig::default()
+            },
+        )
+        .unwrap();
+        let runner = TrainRunner::cpu();
+        let cfg = Pass2OptConfig {
+            sample_rate_hz: sr,
+            warmup_frames: warmup,
+            active_quads: 6,
+            use_progressive_matryoshka: true,
+            adamw_steps: 8,
+            max_epochs: 2,
+            ..Pass2OptConfig::default()
+        };
+        let ctx = HybridCtx {
+            runner: &runner,
+            pairs,
+            noise_pair: Some((&noise, &noise)),
+            repeatability: None,
+            contrastive: None,
+            full_loss: &full_loss,
+            config: cfg,
+            warmup,
+            max_tau: 512.0,
+            kautz_r_max: 0.9992,
+            max_tier: 1,
+            fast_mode: true,
+            progress: None,
+        };
+
+        // 1. Direct tier expansion 0 -> 1 preserves VarPro-solved Full readouts across sync.
+        let mut base = build_clean_broadband_polyadaa_candidate(&SonaModelF64::new(sr), sr);
+        init_universal_multiscale_core_quads(&mut base, sr);
+        let w = UattLossWeights::homotopy_at(1.0);
+        refresh_active_tiers_varpro_per_tier(&ctx, None, [w; 4], &mut base, 0, false).unwrap();
+        sync_top_level_from_tier_override(&mut base, 0);
+        expand_model_to_tier(&mut base, 0, 1);
+        refresh_active_tiers_varpro_per_tier(&ctx, None, [w; 4], &mut base, 1, false).unwrap();
+        sync_top_level_from_tier_override(&mut base, 1);
+        let full_ro_before: f64 = (16..24)
+            .map(|r| base.w_ro[r][6..12].iter().map(|v| v.abs()).sum::<f64>())
+            .sum();
+        assert!(
+            full_ro_before > 1.0e-4,
+            "tier 0->1 VarPro expansion must solve non-zero Full readouts in top-level w_ro: {full_ro_before}"
+        );
+        sync_tier_overrides_readouts_from_model(&mut base, 1);
+        let ovr1 = base.tier_overrides[1]
+            .as_ref()
+            .expect("tier_overrides[1] populated");
+        for row in 16..24 {
+            assert_eq!(ovr1.w_ro[row][6..12], base.w_ro[row][6..12]);
+        }
+
+        // 2. Full OrthoSeed entry in run_phase2b_progressive_adamw activates core_quads[1..=9]
+        // without clobbering core_quads[0] or wiping expanded tier readouts.
+        let mut ortho = build_clean_broadband_polyadaa_candidate(&SonaModelF64::new(sr), sr);
+        assert!(
+            ortho.core_quads[1..]
+                .iter()
+                .all(|q| q.adaa_drive.iter().all(|&d| d == 0.0))
+        );
+        let mut global_epochs = 0_usize;
+        let _metrics =
+            run_phase2b_progressive_adamw(&ctx, &mut ortho, &mut global_epochs, false, true)
+                .unwrap();
+        assert!(global_epochs > 0);
+        assert!(
+            ortho.core_quads[1..=9]
+                .iter()
+                .all(|q| q.adaa_drive.iter().any(|&d| d > 0.1)),
+            "OrthoSeed entry must activate multiscale core_quads[1..=9] out of zero-gradient saddle"
+        );
+        assert!(
+            ortho.core_quads[0].tone_dir.iter().all(|&v| v > 0.5),
+            "keep_clean_quad0 must preserve OrthoSeed Quad 0 direct path: {:?}",
+            ortho.core_quads[0].tone_dir
+        );
+        let ovr1_after = ortho.tier_overrides[1]
+            .as_ref()
+            .expect("tier_overrides[1] must remain present");
+        let ovr1_l1: f64 = (16..24)
+            .map(|r| {
+                ovr1_after.w_ro[r][6..12]
+                    .iter()
+                    .map(|v| v.abs())
+                    .sum::<f64>()
+            })
+            .sum();
+        assert!(
+            ovr1_l1 > 1.0e-4,
+            "tier_overrides[1] Full readouts must survive Phase 2B AdamW steps: {ovr1_l1}"
+        );
     }
 }
