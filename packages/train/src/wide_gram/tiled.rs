@@ -563,51 +563,53 @@ pub fn contract_col_major_gram_tiled_wide192_with_backend<B: TrainerMathBackend>
             (scratch.gram, global_rhs)
         };
 
-    let (total_gram, total_rhs) =
-        if !cfg!(target_arch = "wasm32") && num_frames >= 2_048 && feature_dim >= 32 {
-            let workers = std::thread::available_parallelism()
-                .map_or(4, |n| n.get())
-                .clamp(2, 8)
-                .min(num_frames.div_ceil(WIDE_GRAM_BATCH_FRAMES));
-            if workers <= 1 {
-                run_range(0, num_frames)
-            } else {
-                let total_batches = num_frames.div_ceil(WIDE_GRAM_BATCH_FRAMES);
-                let batches_per_worker = total_batches.div_ceil(workers);
-                let partials: Vec<(Vec<Wide192Accum>, Vec<Vec<Wide192Accum>>)> =
-                    std::thread::scope(|s| {
-                        let mut handles = Vec::new();
-                        let mut cur_batch = 0_usize;
-                        while cur_batch < total_batches {
-                            let b0 = cur_batch;
-                            let b1 = (cur_batch + batches_per_worker).min(total_batches);
-                            cur_batch = b1;
-                            let f0 = b0 * WIDE_GRAM_BATCH_FRAMES;
-                            let f1 = (b1 * WIDE_GRAM_BATCH_FRAMES).min(num_frames);
-                            handles.push(s.spawn(move || run_range(f0, f1)));
-                        }
-                        handles
-                            .into_iter()
-                            .map(|h| h.join().expect("wide192 worker"))
-                            .collect()
-                    });
-                let mut acc_gram = vec![Wide192Accum::zero(); packed_len];
-                let mut acc_rhs = vec![vec![Wide192Accum::zero(); target_channels]; feature_dim];
-                for (pg, pr) in partials {
-                    for (dst, src) in acc_gram.iter_mut().zip(&pg) {
-                        dst.add_wide(src);
+    #[cfg(not(target_arch = "wasm32"))]
+    let (total_gram, total_rhs) = if num_frames >= 2_048 && feature_dim >= 32 {
+        let workers = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .clamp(2, 8)
+            .min(num_frames.div_ceil(WIDE_GRAM_BATCH_FRAMES));
+        if workers <= 1 {
+            run_range(0, num_frames)
+        } else {
+            let total_batches = num_frames.div_ceil(WIDE_GRAM_BATCH_FRAMES);
+            let batches_per_worker = total_batches.div_ceil(workers);
+            let partials: Vec<(Vec<Wide192Accum>, Vec<Vec<Wide192Accum>>)> =
+                std::thread::scope(|s| {
+                    let mut handles = Vec::new();
+                    let mut cur_batch = 0_usize;
+                    while cur_batch < total_batches {
+                        let b0 = cur_batch;
+                        let b1 = (cur_batch + batches_per_worker).min(total_batches);
+                        cur_batch = b1;
+                        let f0 = b0 * WIDE_GRAM_BATCH_FRAMES;
+                        let f1 = (b1 * WIDE_GRAM_BATCH_FRAMES).min(num_frames);
+                        handles.push(s.spawn(move || run_range(f0, f1)));
                     }
-                    for d in 0..feature_dim {
-                        for ch in 0..target_channels {
-                            acc_rhs[d][ch].add_wide(&pr[d][ch]);
-                        }
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("wide192 worker"))
+                        .collect()
+                });
+            let mut acc_gram = vec![Wide192Accum::zero(); packed_len];
+            let mut acc_rhs = vec![vec![Wide192Accum::zero(); target_channels]; feature_dim];
+            for (pg, pr) in partials {
+                for (dst, src) in acc_gram.iter_mut().zip(&pg) {
+                    dst.add_wide(src);
+                }
+                for d in 0..feature_dim {
+                    for ch in 0..target_channels {
+                        acc_rhs[d][ch].add_wide(&pr[d][ch]);
                     }
                 }
-                (acc_gram, acc_rhs)
             }
-        } else {
-            run_range(0, num_frames)
-        };
+            (acc_gram, acc_rhs)
+        }
+    } else {
+        run_range(0, num_frames)
+    };
+    #[cfg(target_arch = "wasm32")]
+    let (total_gram, total_rhs) = run_range(0, num_frames);
 
     let gram_out = total_gram.iter().map(Wide192Accum::to_f64).collect();
     for d in 0..feature_dim {

@@ -238,6 +238,7 @@ impl ColSpectra {
             };
 
         let n_pairs = n_nz / 2;
+        #[cfg(not(target_arch = "wasm32"))]
         if n_pairs >= 4 && n_fft >= 4_096 {
             let workers = std::thread::available_parallelism()
                 .map_or(4, |n| n.get())
@@ -258,6 +259,11 @@ impl ColSpectra {
                 }
             });
         } else {
+            fill_chunk(0, &nz_cols, &mut re_flat, &mut im_flat);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = n_pairs;
             fill_chunk(0, &nz_cols, &mut re_flat, &mut im_flat);
         }
 

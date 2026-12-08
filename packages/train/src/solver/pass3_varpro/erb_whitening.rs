@@ -400,6 +400,35 @@ impl ErbWhiteningFilter {
                 }
                 Ok(())
             };
+            let run_pairs_sequential = |pairs: &mut [&mut [f32]]| -> Result<(), TrainError> {
+                let mut ws = self.make_workspace();
+                let mut s0 = vec![0.0_f64; m];
+                let mut s1 = vec![0.0_f64; m];
+                let mut o0 = vec![0.0_f64; m];
+                let mut o1 = vec![0.0_f64; m];
+                let mut r0 = vec![0.0_f64; num_bins];
+                let mut i0 = vec![0.0_f64; num_bins];
+                let mut r1 = vec![0.0_f64; num_bins];
+                let mut i1 = vec![0.0_f64; num_bins];
+                for pair in pairs.iter_mut() {
+                    filter_pair_slice(
+                        pair,
+                        &mut ws,
+                        ErbPairScratch {
+                            s0: &mut s0,
+                            s1: &mut s1,
+                            o0: &mut o0,
+                            o1: &mut o1,
+                            r0: &mut r0,
+                            i0: &mut i0,
+                            r1: &mut r1,
+                            i1: &mut i1,
+                        },
+                    )?;
+                }
+                Ok(())
+            };
+            #[cfg(not(target_arch = "wasm32"))]
             if pairs.len() >= 4 && self.n_fft >= 4_096 {
                 let workers = std::thread::available_parallelism()
                     .map_or(4, |n| n.get())
@@ -446,32 +475,10 @@ impl ErbWhiteningFilter {
                     res?;
                 }
             } else {
-                let mut ws = self.make_workspace();
-                let mut s0 = vec![0.0_f64; m];
-                let mut s1 = vec![0.0_f64; m];
-                let mut o0 = vec![0.0_f64; m];
-                let mut o1 = vec![0.0_f64; m];
-                let mut r0 = vec![0.0_f64; num_bins];
-                let mut i0 = vec![0.0_f64; num_bins];
-                let mut r1 = vec![0.0_f64; num_bins];
-                let mut i1 = vec![0.0_f64; num_bins];
-                for pair in pairs {
-                    filter_pair_slice(
-                        pair,
-                        &mut ws,
-                        ErbPairScratch {
-                            s0: &mut s0,
-                            s1: &mut s1,
-                            o0: &mut o0,
-                            o1: &mut o1,
-                            r0: &mut r0,
-                            i0: &mut i0,
-                            r1: &mut r1,
-                            i1: &mut i1,
-                        },
-                    )?;
-                }
+                run_pairs_sequential(&mut pairs)?;
             }
+            #[cfg(target_arch = "wasm32")]
+            run_pairs_sequential(&mut pairs)?;
         }
 
         let mut ws = self.make_workspace();

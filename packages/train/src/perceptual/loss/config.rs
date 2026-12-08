@@ -614,6 +614,7 @@ mod tests {
         let ml_s = &ml;
         let mr_s = &mr;
         let w_ref = &w_full;
+        #[cfg(not(target_arch = "wasm32"))]
         std::thread::scope(|s| {
             let handles: Vec<_> = (0..4)
                 .map(|_| {
@@ -642,6 +643,25 @@ mod tests {
                 );
             }
         });
+        #[cfg(target_arch = "wasm32")]
+        for _ in 0..4 {
+            let mut tl_g = vec![0.0_f64; n];
+            let mut tr_g = vec![0.0_f64; n];
+            let bd = shared_ref
+                .eval_and_adjoint(ml_s, mr_s, w_ref, Some(&mut tl_g), Some(&mut tr_g))
+                .expect("sequential eval");
+            assert_eq!(bd.total.to_bits(), ref_bd.total.to_bits());
+            assert!(
+                tl_g.iter()
+                    .zip(&ref_gl)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+            assert!(
+                tr_g.iter()
+                    .zip(&ref_gr)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
     }
 
     #[test]
