@@ -8,10 +8,9 @@ use crate::error::TrainError;
 use crate::gpu::abi::{
     BLOCK_IDX_DIRECT_LINEAR, CORE_INPUT_VEC4_STRIDE, FEATURE_VEC4_STRIDE, FusedScanUniforms,
     TILE_CKPT_VEC4_STRIDE, TILE_FRAMES, TILE_MIX_DIR_FORWARD, TileMixUniforms, block_quad_count,
-    resolve_quad_idx,
 };
 use crate::runner::TrainRunner;
-use crate::runner::types::{FusedCoreScanInput, TileMixInput};
+use crate::runner::types::{FusedCoreScanInput, WaveCoreCascadeInput};
 
 use crate::solver::model::SonaModelF64;
 use crate::solver::model::cascade::{
@@ -99,31 +98,17 @@ fn strip_pad_ckpts(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(in crate::solver::pass2_opt) fn run_core_and_front_chunk_forward(
-    runner: &TrainRunner,
+fn fill_local_base_inputs(
     model: &SonaModelF64,
     q_count: usize,
-    active_tiles: usize,
-    rho_core: f64,
     c_ux_l: &[f64],
     c_ux_r: &[f64],
     crossbar_add: Option<CrossbarAddSlices<'_>>,
-    front_seed_ckpt: Option<&[[f32; 4]]>,
-    wave_seed_ckpt: Option<&[[f32; 4]]>,
-    has_prev: bool,
-    has_next: bool,
-    need_checkpoints: bool,
-) -> Result<CoreChunkForwardOut, TrainError> {
+    local_frames: usize,
+    lead_pad: usize,
+) -> Vec<[f32; 4]> {
     let chunk_frames = c_ux_l.len().min(c_ux_r.len());
-    let chunk_tiles = chunk_frames.div_ceil(TILE_FRAMES);
-    let tile_off = usize::from(has_prev);
-    let lead_pad = if has_prev { TILE_FRAMES } else { 0 };
-    let tail_pad = usize::from(has_next);
-    let local_frames = lead_pad + chunk_frames + tail_pad;
-    let local_tiles = tile_off + chunk_tiles + tail_pad;
-
-    let mut local_base_in = vec![[0.0_f32; 4]; q_count * local_frames * CORE_INPUT_VEC4_STRIDE];
+    let mut out = vec![[0.0_f32; 4]; q_count * local_frames * CORE_INPUT_VEC4_STRIDE];
     for q in 0..q_count {
         let quad = &model.core_quads[q];
         let in_mid: [f64; 4] =
@@ -149,12 +134,93 @@ pub(in crate::solver::pass2_opt) fn run_core_and_front_chunk_forward(
                 acc_r[d] = (in_mid[d] * mid - in_side[d] * side + cb_r[d]) as f32;
             }
             let base = (q * local_frames + lead_pad + t) * CORE_INPUT_VEC4_STRIDE;
-            local_base_in[base] = acc_l;
-            local_base_in[base + 1] = acc_r;
+            out[base] = acc_l;
+            out[base + 1] = acc_r;
         }
     }
+    out
+}
 
+#[allow(clippy::too_many_arguments)]
+pub(in crate::solver::pass2_opt) fn run_core_and_front_chunk_forward(
+    runner: &TrainRunner,
+    model: &SonaModelF64,
+    q_count: usize,
+    active_tiles: usize,
+    rho_core: f64,
+    c_ux_l: &[f64],
+    c_ux_r: &[f64],
+    crossbar_add: Option<CrossbarAddSlices<'_>>,
+    front_seed_ckpt: Option<&[[f32; 4]]>,
+    wave_seed_ckpt: Option<&[[f32; 4]]>,
+    has_prev: bool,
+    has_next: bool,
+    need_checkpoints: bool,
+) -> Result<CoreChunkForwardOut, TrainError> {
+    let chunk_frames = c_ux_l.len().min(c_ux_r.len());
     let num_front = front_svf_count_for_quads(q_count).min(3);
+    let front_params = pack_front_svf_params(model, num_front, rho_core);
+    let (quad_params, tile_descriptors) =
+        pack_wave_quads_and_tiles(model, q_count, active_tiles, rho_core);
+
+    if !matches!(runner, TrainRunner::Cpu(_)) {
+        let base_in = fill_local_base_inputs(
+            model,
+            q_count,
+            c_ux_l,
+            c_ux_r,
+            crossbar_add,
+            chunk_frames,
+            0,
+        );
+        let wave = runner.run_wave_core_cascade(&WaveCoreCascadeInput {
+            num_frames: chunk_frames,
+            num_quads: q_count,
+            num_stems: 1,
+            active_tiles,
+            write_checkpoints: need_checkpoints,
+            fixed_point_scan: false,
+            soft_rect_eps: SOFT_RECT_EPS,
+            tiny_crossing_eps: TINY_CROSSING_EPS,
+            base_core_inputs: &base_in,
+            quad_params: &quad_params,
+            tile_descriptors: &tile_descriptors,
+            has_prev,
+            has_next,
+            front_svf_params: Some(&front_params),
+            front_seed_ckpt: if has_prev { front_seed_ckpt } else { None },
+            wave_seed_ckpt: if has_prev { wave_seed_ckpt } else { None },
+        })?;
+        return Ok(CoreChunkForwardOut {
+            cascade: CausalCascadeOutput {
+                core_inputs: wave.core_inputs,
+                tile_checkpoints: wave.tile_checkpoints,
+                feature_outputs: wave.feature_outputs,
+                front_svf_inputs: wave.front_svf_inputs,
+                front_svf_checkpoints: wave.front_svf_checkpoints,
+                front_svf_outputs: wave.front_svf_outputs,
+            },
+            next_front_ckpt: wave.front_exit_ckpt,
+            next_wave_ckpt: wave.wave_exit_ckpt,
+        });
+    }
+
+    let chunk_tiles = chunk_frames.div_ceil(TILE_FRAMES);
+    let tile_off = usize::from(has_prev);
+    let lead_pad = if has_prev { TILE_FRAMES } else { 0 };
+    let tail_pad = usize::from(has_next);
+    let local_frames = lead_pad + chunk_frames + tail_pad;
+    let local_tiles = tile_off + chunk_tiles + tail_pad;
+
+    let mut local_base_in = fill_local_base_inputs(
+        model,
+        q_count,
+        c_ux_l,
+        c_ux_r,
+        crossbar_add,
+        local_frames,
+        lead_pad,
+    );
     let mut local_front_in = vec![[0.0_f32; 4]; num_front * local_frames * CORE_INPUT_VEC4_STRIDE];
     for (fi, &cq) in SONA_V4_FRONT_SVF_SLOTS[..num_front].iter().enumerate() {
         let src_off = (cq * local_frames + lead_pad) * CORE_INPUT_VEC4_STRIDE;
@@ -163,7 +229,6 @@ pub(in crate::solver::pass2_opt) fn run_core_and_front_chunk_forward(
         local_front_in[dst_off..dst_off + cnt]
             .copy_from_slice(&local_base_in[src_off..src_off + cnt]);
     }
-    let front_params = pack_front_svf_params(model, num_front, rho_core);
     let front_seed_padded = if has_prev {
         build_wave_seed_ckpts(front_seed_ckpt, num_front, local_tiles)
     } else {
@@ -203,8 +268,6 @@ pub(in crate::solver::pass2_opt) fn run_core_and_front_chunk_forward(
         Vec::new()
     };
 
-    let (quad_params, tile_descriptors) =
-        pack_wave_quads_and_tiles(model, q_count, active_tiles, rho_core);
     let mut local_core_in = local_base_in;
     let mut local_feat_out = vec![[0.0_f32; 4]; q_count * local_frames * FEATURE_VEC4_STRIDE];
     let mut local_wave_ckpts = vec![[0.0_f32; 4]; q_count * local_tiles * TILE_CKPT_VEC4_STRIDE];
@@ -214,56 +277,14 @@ pub(in crate::solver::pass2_opt) fn run_core_and_front_chunk_forward(
         None
     };
 
-    let is_cpu = matches!(runner, TrainRunner::Cpu(_));
     for block_idx in 0..4_u32 {
         let wg_x = block_quad_count(block_idx as usize, q_count);
         if wg_x == 0 {
             continue;
         }
-        if is_cpu {
-            if block_idx > 0 && active_tiles > 0 {
-                run_tile_mix_forward_in_place(
-                    &TileMixUniforms {
-                        num_frames: local_frames as u32,
-                        num_tiles: local_tiles as u32,
-                        num_active_tiles: active_tiles as u32,
-                        dir_mode: TILE_MIX_DIR_FORWARD,
-                        num_stems: 1,
-                        block_wave: block_idx,
-                        num_quads: q_count as u32,
-                        _pad1: 0,
-                    },
-                    &mut local_core_in,
-                    &tile_descriptors,
-                    &local_feat_out,
-                )?;
-            }
-            let ckpt_opt =
-                (need_checkpoints || has_next).then_some(local_wave_ckpts.as_mut_slice());
-            run_fused_core_scan_wave_into(
-                &FusedCoreScanInput {
-                    uniforms: FusedScanUniforms {
-                        num_frames: local_frames as u32,
-                        num_tiles: local_tiles as u32,
-                        num_quads: q_count as u32,
-                        num_stems: 1,
-                        tile_start: tile_off as u32,
-                        soft_rect_eps: SOFT_RECT_EPS,
-                        tiny_crossing_eps: TINY_CROSSING_EPS,
-                        block_idx,
-                    },
-                    core_inputs: &local_core_in,
-                    quad_params: &quad_params,
-                    initial_checkpoints: wave_seed_padded.as_deref(),
-                },
-                ckpt_opt,
-                &mut local_feat_out,
-            )?;
-            continue;
-        }
         if block_idx > 0 && active_tiles > 0 {
-            let mixed = runner.tile_mix_fwd_adj(&TileMixInput {
-                uniforms: TileMixUniforms {
+            run_tile_mix_forward_in_place(
+                &TileMixUniforms {
                     num_frames: local_frames as u32,
                     num_tiles: local_tiles as u32,
                     num_active_tiles: active_tiles as u32,
@@ -273,44 +294,31 @@ pub(in crate::solver::pass2_opt) fn run_core_and_front_chunk_forward(
                     num_quads: q_count as u32,
                     _pad1: 0,
                 },
-                block_inputs_or_d_loss_d_inputs: &local_core_in,
-                tile_descriptors: &tile_descriptors,
-                feature_outputs: &local_feat_out,
-                tile_weight_grads: &[],
-                d_loss_d_features: &[],
-            })?;
-            local_core_in = mixed.block_inputs_or_d_loss_d_inputs;
+                &mut local_core_in,
+                &tile_descriptors,
+                &local_feat_out,
+            )?;
         }
-        let scan_out = runner.fused_core_scan_256(&FusedCoreScanInput {
-            uniforms: FusedScanUniforms {
-                num_frames: local_frames as u32,
-                num_tiles: local_tiles as u32,
-                num_quads: q_count as u32,
-                num_stems: 1,
-                tile_start: tile_off as u32,
-                soft_rect_eps: SOFT_RECT_EPS,
-                tiny_crossing_eps: TINY_CROSSING_EPS,
-                block_idx,
+        let ckpt_opt = (need_checkpoints || has_next).then_some(local_wave_ckpts.as_mut_slice());
+        run_fused_core_scan_wave_into(
+            &FusedCoreScanInput {
+                uniforms: FusedScanUniforms {
+                    num_frames: local_frames as u32,
+                    num_tiles: local_tiles as u32,
+                    num_quads: q_count as u32,
+                    num_stems: 1,
+                    tile_start: tile_off as u32,
+                    soft_rect_eps: SOFT_RECT_EPS,
+                    tiny_crossing_eps: TINY_CROSSING_EPS,
+                    block_idx,
+                },
+                core_inputs: &local_core_in,
+                quad_params: &quad_params,
+                initial_checkpoints: wave_seed_padded.as_deref(),
             },
-            core_inputs: &local_core_in,
-            quad_params: &quad_params,
-            initial_checkpoints: wave_seed_padded.as_deref(),
-        })?;
-        for q_local in 0..wg_x {
-            let q = resolve_quad_idx(block_idx, q_local, q_count);
-            if q >= q_count {
-                continue;
-            }
-            let fs = q * local_frames * FEATURE_VEC4_STRIDE;
-            let fc = local_frames * FEATURE_VEC4_STRIDE;
-            local_feat_out[fs..fs + fc].copy_from_slice(&scan_out.feature_outputs[fs..fs + fc]);
-            if need_checkpoints || has_next {
-                let cs = q * local_tiles * TILE_CKPT_VEC4_STRIDE;
-                let cc = local_tiles * TILE_CKPT_VEC4_STRIDE;
-                local_wave_ckpts[cs..cs + cc]
-                    .copy_from_slice(&scan_out.tile_checkpoints[cs..cs + cc]);
-            }
-        }
+            ckpt_opt,
+            &mut local_feat_out,
+        )?;
     }
 
     let next_wave_ckpt = if has_next {

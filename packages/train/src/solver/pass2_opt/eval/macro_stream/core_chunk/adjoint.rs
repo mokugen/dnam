@@ -12,11 +12,11 @@ use crate::error::TrainError;
 use crate::gpu::abi::{
     AdjointScanUniforms, BLOCK_IDX_DIRECT_LINEAR, BLOCK_WAVE_ALL, CORE_INPUT_VEC4_STRIDE,
     EXIT_ADJ_BOUNDARY_VEC4_STRIDE, FEATURE_VEC4_STRIDE, QUAD_PARAMS_VEC4_STRIDE, TILE_FRAMES,
-    TILE_MIX_DIR_PARTIAL_WEIGHTS, TILE_MIX_DIR_PULLBACK, TILE_MIX_DIR_REDUCE_WEIGHTS,
-    TILE_WEIGHT_GRAD_FLOATS, TileMixUniforms, block_quad_count, resolve_quad_idx,
+    TILE_MIX_DIR_PULLBACK, TILE_MIX_DIR_REDUCE_WEIGHTS, TILE_WEIGHT_GRAD_FLOATS, TileMixUniforms,
+    block_quad_count, resolve_quad_idx,
 };
 use crate::runner::TrainRunner;
-use crate::runner::types::{AdjointScanInput, TileMixInput};
+use crate::runner::types::{AdjointScanInput, TileMixInput, WaveCoreAdjointInput};
 
 use super::super::super::core_adj::{
     Pass2FullGrads as Pass2ParamGrads, add_v4_front_svf_param_grads,
@@ -40,7 +40,7 @@ fn update_entry_boundary_carry(carry: &mut [[f32; 4]], returned_entry: &[[f32; 4
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(in crate::solver::pass2_opt) fn run_core_and_front_chunk_adjoint(
+fn run_core_and_front_chunk_adjoint_gpu(
     runner: &TrainRunner,
     model: &SonaModelF64,
     q_count: usize,
@@ -60,146 +60,235 @@ pub(in crate::solver::pass2_opt) fn run_core_and_front_chunk_adjoint(
 ) -> Result<CoreChunkAdjointOut, TrainError> {
     let chunk_frames = c_ux_l.len().min(c_ux_r.len());
     let chunk_tiles = chunk_frames.div_ceil(TILE_FRAMES);
+    let num_front = front_svf_count_for_quads(q_count).min(3);
+    let front_params = pack_front_svf_params(model, num_front, rho_core);
+    let (quad_params, tile_descriptors) =
+        pack_wave_quads_and_tiles(model, q_count, active_tiles, rho_core);
+    let wave_exit_slices = [
+        wave_exit_adj[0].as_slice(),
+        wave_exit_adj[1].as_slice(),
+        wave_exit_adj[2].as_slice(),
+        wave_exit_adj[3].as_slice(),
+    ];
+
+    let wave_adj = runner.run_wave_core_adjoint(&WaveCoreAdjointInput {
+        num_frames: chunk_frames,
+        num_quads: q_count,
+        num_stems: 1,
+        active_tiles,
+        soft_rect_eps: SOFT_RECT_EPS,
+        tiny_crossing_eps: TINY_CROSSING_EPS,
+        core_inputs: &cascade.core_inputs,
+        quad_params: &quad_params,
+        tile_checkpoints: &cascade.tile_checkpoints,
+        d_loss_d_features: d_feats_in,
+        feature_outputs: &cascade.feature_outputs,
+        tile_descriptors: &tile_descriptors,
+        has_prev,
+        has_next,
+        deferred_tile_partials: deferred_tile_partials.is_some(),
+        collect_cb,
+        front_svf_params: Some(&front_params),
+        front_svf_inputs: Some(&cascade.front_svf_inputs),
+        front_svf_checkpoints: Some(&cascade.front_svf_checkpoints),
+        front_svf_outputs: Some(&cascade.front_svf_outputs),
+        front_exit_adj: has_next.then_some(&*front_exit_adj),
+        wave_exit_adj: has_next.then_some(wave_exit_slices),
+    })?;
+
+    if has_prev {
+        let f_copy = front_exit_adj.len().min(wave_adj.front_entry_adj.len());
+        front_exit_adj[..f_copy].copy_from_slice(&wave_adj.front_entry_adj[..f_copy]);
+        for b in 0..4 {
+            if !wave_adj.wave_entry_adj[b].is_empty() {
+                wave_exit_adj[b] = wave_adj.wave_entry_adj[b].clone();
+            }
+        }
+    }
+
+    for block_idx in (0..4_u32).rev() {
+        let wg_x = block_quad_count(block_idx as usize, q_count);
+        for q_local in 0..wg_x {
+            let q = resolve_quad_idx(block_idx, q_local, q_count);
+            if q >= q_count {
+                continue;
+            }
+            for tile in 0..chunk_tiles {
+                add_v4_tile_param_grads_to_quad(
+                    &model.core_quads[q],
+                    block_idx,
+                    &wave_adj.param_grads,
+                    (q * chunk_tiles + tile) * QUAD_PARAMS_VEC4_STRIDE,
+                    &mut grads.core_quads[q],
+                );
+            }
+        }
+    }
+    for fi in 0..num_front {
+        for tile in 0..chunk_tiles {
+            add_v4_front_svf_param_grads(
+                &model.front_svf[fi],
+                &wave_adj.front_param_grads,
+                (fi * chunk_tiles + tile) * QUAD_PARAMS_VEC4_STRIDE,
+                &mut grads.front_svf[fi],
+            );
+        }
+    }
+    if active_tiles > 0 {
+        if let Some((dst_part, tile_off_global, total_tiles)) = deferred_tile_partials {
+            for tile in 0..active_tiles {
+                for ft in 0..chunk_tiles {
+                    let src_b = (tile * chunk_tiles + ft) * TILE_WEIGHT_GRAD_FLOATS;
+                    let dst_b = (active_tiles + tile * total_tiles + (tile_off_global + ft))
+                        * TILE_WEIGHT_GRAD_FLOATS;
+                    dst_part[dst_b..dst_b + TILE_WEIGHT_GRAD_FLOATS].copy_from_slice(
+                        &wave_adj.tile_weight_partials[src_b..src_b + TILE_WEIGHT_GRAD_FLOATS],
+                    );
+                }
+            }
+        } else {
+            add_wave_tile_weight_grads(
+                model,
+                q_count,
+                active_tiles,
+                &wave_adj.tile_weight_grads,
+                &mut grads.tiles,
+            );
+        }
+    }
+
+    let mut g_core_ux_l = vec![0.0_f64; chunk_frames];
+    let mut g_core_ux_r = vec![0.0_f64; chunk_frames];
+    let mut d_cb_l = if collect_cb {
+        vec![[0.0_f64; 4]; q_count * chunk_frames]
+    } else {
+        Vec::new()
+    };
+    let mut d_cb_r = if collect_cb {
+        vec![[0.0_f64; 4]; q_count * chunk_frames]
+    } else {
+        Vec::new()
+    };
+    for q in 0..q_count {
+        let front_slot = SONA_V4_FRONT_SVF_SLOTS[..num_front]
+            .iter()
+            .position(|&sq| sq == q);
+        for t in 0..chunk_frames {
+            let (gin_l, gin_r) = if let Some(fi) = front_slot {
+                let f_in_idx = (fi * chunk_frames + t) * CORE_INPUT_VEC4_STRIDE;
+                (
+                    wave_adj.front_d_loss_d_inputs[f_in_idx],
+                    wave_adj.front_d_loss_d_inputs[f_in_idx + 1],
+                )
+            } else {
+                let in_idx = (q * chunk_frames + t) * CORE_INPUT_VEC4_STRIDE;
+                (
+                    wave_adj.d_loss_d_inputs[in_idx],
+                    wave_adj.d_loss_d_inputs[in_idx + 1],
+                )
+            };
+            let (add_l, add_r) = backprop_local_core_input_frame(
+                model,
+                q,
+                t,
+                chunk_frames,
+                c_ux_l[t],
+                c_ux_r[t],
+                gin_l,
+                gin_r,
+                &mut grads.core_quads[q],
+                None,
+            );
+            g_core_ux_l[t] += add_l;
+            g_core_ux_r[t] += add_r;
+            if collect_cb {
+                let cb_idx = q * chunk_frames + t;
+                let cb_in = cb_idx * CORE_INPUT_VEC4_STRIDE;
+                for d in 0..4 {
+                    d_cb_l[cb_idx][d] = f64::from(wave_adj.d_crossbar_add[cb_in][d]);
+                    d_cb_r[cb_idx][d] = f64::from(wave_adj.d_crossbar_add[cb_in + 1][d]);
+                }
+            }
+        }
+    }
+
+    Ok((g_core_ux_l, g_core_ux_r, d_cb_l, d_cb_r))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::solver::pass2_opt) fn run_core_and_front_chunk_adjoint(
+    runner: &TrainRunner,
+    model: &SonaModelF64,
+    q_count: usize,
+    active_tiles: usize,
+    rho_core: f64,
+    cascade: &CausalCascadeOutput,
+    d_feats_in: &[[f32; 4]],
+    c_ux_l: &[f64],
+    c_ux_r: &[f64],
+    front_exit_adj: &mut [[f32; 4]],
+    wave_exit_adj: &mut [Vec<[f32; 4]>; 4],
+    has_prev: bool,
+    has_next: bool,
+    collect_cb: bool,
+    deferred_tile_partials: Option<(&mut [f32], usize, usize)>,
+    grads: &mut Pass2ParamGrads,
+) -> Result<CoreChunkAdjointOut, TrainError> {
+    if !matches!(runner, TrainRunner::Cpu(_)) {
+        return run_core_and_front_chunk_adjoint_gpu(
+            runner,
+            model,
+            q_count,
+            active_tiles,
+            rho_core,
+            cascade,
+            d_feats_in,
+            c_ux_l,
+            c_ux_r,
+            front_exit_adj,
+            wave_exit_adj,
+            has_prev,
+            has_next,
+            collect_cb,
+            deferred_tile_partials,
+            grads,
+        );
+    }
+
+    let chunk_frames = c_ux_l.len().min(c_ux_r.len());
+    let chunk_tiles = chunk_frames.div_ceil(TILE_FRAMES);
     let (quad_params, tile_descriptors) =
         pack_wave_quads_and_tiles(model, q_count, active_tiles, rho_core);
 
     let mut cur_dlf = d_feats_in.to_vec();
     let mut out_du = vec![[0.0_f32; 4]; q_count * chunk_frames * CORE_INPUT_VEC4_STRIDE];
-    let is_cpu = matches!(runner, TrainRunner::Cpu(_));
-
-    if is_cpu {
-        let mut out_pgrad = vec![[0.0_f32; 4]; q_count * chunk_tiles * QUAD_PARAMS_VEC4_STRIDE];
-        let mut entry_adj_buf = vec![[0.0_f32; 4]; 3 * EXIT_ADJ_BOUNDARY_VEC4_STRIDE];
-        for block_idx in (0..4_u32).rev() {
-            let wg_x = block_quad_count(block_idx as usize, q_count);
-            if wg_x == 0 {
-                continue;
-            }
-            if block_idx < 3 && active_tiles > 0 {
-                run_tile_mix_pullback_in_place(
-                    &TileMixUniforms {
-                        num_frames: chunk_frames as u32,
-                        num_tiles: chunk_tiles as u32,
-                        num_active_tiles: active_tiles as u32,
-                        dir_mode: TILE_MIX_DIR_PULLBACK,
-                        num_stems: 1,
-                        block_wave: block_idx,
-                        num_quads: q_count as u32,
-                        _pad1: 0,
-                    },
-                    &out_du,
-                    &tile_descriptors,
-                    &mut cur_dlf,
-                )?;
-            }
-            let exit_len = wg_x * EXIT_ADJ_BOUNDARY_VEC4_STRIDE;
-            run_adjoint_scan_wave_into(
-                &AdjointScanInput {
-                    uniforms: AdjointScanUniforms {
-                        num_frames: chunk_frames as u32,
-                        num_tiles: chunk_tiles as u32,
-                        num_quads: q_count as u32,
-                        num_stems: 1,
-                        pass_mode: 2,
-                        soft_rect_eps: SOFT_RECT_EPS,
-                        tiny_crossing_eps: TINY_CROSSING_EPS,
-                        block_idx,
-                    },
-                    core_inputs: &cascade.core_inputs,
-                    quad_params: &quad_params,
-                    tile_checkpoints: &cascade.tile_checkpoints,
-                    d_loss_d_features: &cur_dlf,
-                    feature_outputs: &cascade.feature_outputs,
-                    exit_adj_boundary: if has_next {
-                        Some(&wave_exit_adj[block_idx as usize])
-                    } else {
-                        None
-                    },
+    let mut out_pgrad = vec![[0.0_f32; 4]; q_count * chunk_tiles * QUAD_PARAMS_VEC4_STRIDE];
+    let mut entry_adj_buf = vec![[0.0_f32; 4]; 3 * EXIT_ADJ_BOUNDARY_VEC4_STRIDE];
+    for block_idx in (0..4_u32).rev() {
+        let wg_x = block_quad_count(block_idx as usize, q_count);
+        if wg_x == 0 {
+            continue;
+        }
+        if block_idx < 3 && active_tiles > 0 {
+            run_tile_mix_pullback_in_place(
+                &TileMixUniforms {
+                    num_frames: chunk_frames as u32,
+                    num_tiles: chunk_tiles as u32,
+                    num_active_tiles: active_tiles as u32,
+                    dir_mode: TILE_MIX_DIR_PULLBACK,
+                    num_stems: 1,
+                    block_wave: block_idx,
+                    num_quads: q_count as u32,
+                    _pad1: 0,
                 },
-                &mut out_du,
-                &mut out_pgrad,
-                &mut entry_adj_buf[..exit_len],
+                &out_du,
+                &tile_descriptors,
+                &mut cur_dlf,
             )?;
-            if has_prev {
-                update_entry_boundary_carry(
-                    &mut wave_exit_adj[block_idx as usize],
-                    &entry_adj_buf[..exit_len],
-                    wg_x,
-                );
-            }
-            for q_local in 0..wg_x {
-                let q = resolve_quad_idx(block_idx, q_local, q_count);
-                if q >= q_count {
-                    continue;
-                }
-                for tile in 0..chunk_tiles {
-                    add_v4_tile_param_grads_to_quad(
-                        &model.core_quads[q],
-                        block_idx,
-                        &out_pgrad,
-                        (q * chunk_tiles + tile) * QUAD_PARAMS_VEC4_STRIDE,
-                        &mut grads.core_quads[q],
-                    );
-                }
-            }
         }
-        if active_tiles > 0 {
-            if let Some((dst_part, tile_off_global, total_tiles)) = deferred_tile_partials {
-                compute_tile_partial_weight_grads_into(
-                    chunk_frames,
-                    chunk_tiles,
-                    active_tiles,
-                    1,
-                    q_count,
-                    &out_du,
-                    &tile_descriptors,
-                    &cascade.feature_outputs,
-                    dst_part,
-                    tile_off_global,
-                    total_tiles,
-                    active_tiles,
-                );
-            } else {
-                let tw = compute_tile_weight_grads_direct(
-                    chunk_frames,
-                    chunk_tiles,
-                    active_tiles,
-                    1,
-                    q_count,
-                    &out_du,
-                    &tile_descriptors,
-                    &cascade.feature_outputs,
-                );
-                add_wave_tile_weight_grads(model, q_count, active_tiles, &tw, &mut grads.tiles);
-            }
-        }
-    } else {
-        for block_idx in (0..4_u32).rev() {
-            let wg_x = block_quad_count(block_idx as usize, q_count);
-            if wg_x == 0 {
-                continue;
-            }
-            if block_idx < 3 && active_tiles > 0 {
-                let pb = runner.tile_mix_fwd_adj(&TileMixInput {
-                    uniforms: TileMixUniforms {
-                        num_frames: chunk_frames as u32,
-                        num_tiles: chunk_tiles as u32,
-                        num_active_tiles: active_tiles as u32,
-                        dir_mode: TILE_MIX_DIR_PULLBACK,
-                        num_stems: 1,
-                        block_wave: block_idx,
-                        num_quads: q_count as u32,
-                        _pad1: 0,
-                    },
-                    block_inputs_or_d_loss_d_inputs: &out_du,
-                    tile_descriptors: &tile_descriptors,
-                    feature_outputs: &cascade.feature_outputs,
-                    tile_weight_grads: &[],
-                    d_loss_d_features: &cur_dlf,
-                })?;
-                cur_dlf = pb.d_loss_d_features;
-            }
-            let adj_out = runner.adjoint_scan_256(&AdjointScanInput {
+        let exit_len = wg_x * EXIT_ADJ_BOUNDARY_VEC4_STRIDE;
+        run_adjoint_scan_wave_into(
+            &AdjointScanInput {
                 uniforms: AdjointScanUniforms {
                     num_frames: chunk_frames as u32,
                     num_tiles: chunk_tiles as u32,
@@ -220,85 +309,62 @@ pub(in crate::solver::pass2_opt) fn run_core_and_front_chunk_adjoint(
                 } else {
                     None
                 },
-            })?;
-            if has_prev {
-                update_entry_boundary_carry(
-                    &mut wave_exit_adj[block_idx as usize],
-                    &adj_out.entry_adj_boundary,
-                    wg_x,
-                );
+            },
+            &mut out_du,
+            &mut out_pgrad,
+            &mut entry_adj_buf[..exit_len],
+        )?;
+        if has_prev {
+            update_entry_boundary_carry(
+                &mut wave_exit_adj[block_idx as usize],
+                &entry_adj_buf[..exit_len],
+                wg_x,
+            );
+        }
+        for q_local in 0..wg_x {
+            let q = resolve_quad_idx(block_idx, q_local, q_count);
+            if q >= q_count {
+                continue;
             }
-            for q_local in 0..wg_x {
-                let q = resolve_quad_idx(block_idx, q_local, q_count);
-                if q >= q_count {
-                    continue;
-                }
-                let ds = q * chunk_frames * CORE_INPUT_VEC4_STRIDE;
-                let dc = chunk_frames * CORE_INPUT_VEC4_STRIDE;
-                out_du[ds..ds + dc].copy_from_slice(&adj_out.d_loss_d_inputs[ds..ds + dc]);
-                for tile in 0..chunk_tiles {
-                    add_v4_tile_param_grads_to_quad(
-                        &model.core_quads[q],
-                        block_idx,
-                        &adj_out.param_grads,
-                        (q * chunk_tiles + tile) * QUAD_PARAMS_VEC4_STRIDE,
-                        &mut grads.core_quads[q],
-                    );
-                }
+            for tile in 0..chunk_tiles {
+                add_v4_tile_param_grads_to_quad(
+                    &model.core_quads[q],
+                    block_idx,
+                    &out_pgrad,
+                    (q * chunk_tiles + tile) * QUAD_PARAMS_VEC4_STRIDE,
+                    &mut grads.core_quads[q],
+                );
             }
         }
-
-        if active_tiles > 0 {
-            let u_part = TileMixUniforms {
-                num_frames: chunk_frames as u32,
-                num_tiles: chunk_tiles as u32,
-                num_active_tiles: active_tiles as u32,
-                dir_mode: TILE_MIX_DIR_PARTIAL_WEIGHTS,
-                num_stems: 1,
-                block_wave: BLOCK_WAVE_ALL,
-                num_quads: q_count as u32,
-                _pad1: 0,
-            };
-            let part = runner.tile_mix_fwd_adj(&TileMixInput {
-                uniforms: u_part,
-                block_inputs_or_d_loss_d_inputs: &out_du,
-                tile_descriptors: &tile_descriptors,
-                feature_outputs: &cascade.feature_outputs,
-                tile_weight_grads: &[],
-                d_loss_d_features: &cur_dlf,
-            })?;
-            if let Some((dst_part, tile_off_global, total_tiles)) = deferred_tile_partials {
-                for tile in 0..active_tiles {
-                    for ft in 0..chunk_tiles {
-                        let src_b =
-                            (active_tiles + tile * chunk_tiles + ft) * TILE_WEIGHT_GRAD_FLOATS;
-                        let dst_b = (active_tiles + tile * total_tiles + (tile_off_global + ft))
-                            * TILE_WEIGHT_GRAD_FLOATS;
-                        dst_part[dst_b..dst_b + TILE_WEIGHT_GRAD_FLOATS].copy_from_slice(
-                            &part.tile_weight_grads[src_b..src_b + TILE_WEIGHT_GRAD_FLOATS],
-                        );
-                    }
-                }
-            } else {
-                let red = runner.tile_mix_fwd_adj(&TileMixInput {
-                    uniforms: TileMixUniforms {
-                        dir_mode: TILE_MIX_DIR_REDUCE_WEIGHTS,
-                        ..u_part
-                    },
-                    block_inputs_or_d_loss_d_inputs: &out_du,
-                    tile_descriptors: &tile_descriptors,
-                    feature_outputs: &cascade.feature_outputs,
-                    tile_weight_grads: &part.tile_weight_grads,
-                    d_loss_d_features: &cur_dlf,
-                })?;
-                add_wave_tile_weight_grads(
-                    model,
-                    q_count,
-                    active_tiles,
-                    &red.tile_weight_grads[..active_tiles * TILE_WEIGHT_GRAD_FLOATS],
-                    &mut grads.tiles,
-                );
-            }
+    }
+    if active_tiles > 0 {
+        if let Some((dst_part, tile_off_global, total_tiles)) = deferred_tile_partials {
+            compute_tile_partial_weight_grads_into(
+                chunk_frames,
+                chunk_tiles,
+                active_tiles,
+                1,
+                q_count,
+                &out_du,
+                &tile_descriptors,
+                &cascade.feature_outputs,
+                dst_part,
+                tile_off_global,
+                total_tiles,
+                active_tiles,
+            );
+        } else {
+            let tw = compute_tile_weight_grads_direct(
+                chunk_frames,
+                chunk_tiles,
+                active_tiles,
+                1,
+                q_count,
+                &out_du,
+                &tile_descriptors,
+                &cascade.feature_outputs,
+            );
+            add_wave_tile_weight_grads(model, q_count, active_tiles, &tw, &mut grads.tiles);
         }
     }
 
@@ -331,59 +397,32 @@ pub(in crate::solver::pass2_opt) fn run_core_and_front_chunk_adjoint(
         feature_outputs: &cascade.front_svf_outputs,
         exit_adj_boundary: if has_next { Some(front_exit_adj) } else { None },
     };
-    let (front_du_slice, front_adj_keep): (&[[f32; 4]], Option<crate::runner::AdjointScanOutput>) =
-        if is_cpu {
-            let f_du_len = num_front * chunk_frames * CORE_INPUT_VEC4_STRIDE;
-            let f_pg_len = num_front * chunk_tiles * QUAD_PARAMS_VEC4_STRIDE;
-            let f_ex_len = num_front * EXIT_ADJ_BOUNDARY_VEC4_STRIDE;
-            let front_du = &mut cur_dlf[..f_du_len];
-            let mut front_pgrad = vec![[0.0_f32; 4]; f_pg_len];
-            let mut front_entry_buf = vec![[0.0_f32; 4]; f_ex_len];
-            run_adjoint_scan_wave_into(
-                &front_adj_input,
-                front_du,
-                &mut front_pgrad,
-                &mut front_entry_buf,
-            )?;
-            if has_prev {
-                update_entry_boundary_carry(front_exit_adj, &front_entry_buf, num_front);
-            }
-            for fi in 0..num_front {
-                for tile in 0..chunk_tiles {
-                    add_v4_front_svf_param_grads(
-                        &model.front_svf[fi],
-                        &front_pgrad,
-                        (fi * chunk_tiles + tile) * QUAD_PARAMS_VEC4_STRIDE,
-                        &mut grads.front_svf[fi],
-                    );
-                }
-            }
-            (&cur_dlf[..f_du_len], None)
-        } else {
-            let front_adj = runner.adjoint_scan_256(&front_adj_input)?;
-            if has_prev {
-                update_entry_boundary_carry(
-                    front_exit_adj,
-                    &front_adj.entry_adj_boundary,
-                    num_front,
-                );
-            }
-            for fi in 0..num_front {
-                for tile in 0..chunk_tiles {
-                    add_v4_front_svf_param_grads(
-                        &model.front_svf[fi],
-                        &front_adj.param_grads,
-                        (fi * chunk_tiles + tile) * QUAD_PARAMS_VEC4_STRIDE,
-                        &mut grads.front_svf[fi],
-                    );
-                }
-            }
-            (&[], Some(front_adj))
-        };
-    let front_du_ref: &[[f32; 4]] = match &front_adj_keep {
-        Some(a) => &a.d_loss_d_inputs,
-        None => front_du_slice,
-    };
+    let f_du_len = num_front * chunk_frames * CORE_INPUT_VEC4_STRIDE;
+    let f_pg_len = num_front * chunk_tiles * QUAD_PARAMS_VEC4_STRIDE;
+    let f_ex_len = num_front * EXIT_ADJ_BOUNDARY_VEC4_STRIDE;
+    let front_du = &mut cur_dlf[..f_du_len];
+    let mut front_pgrad = vec![[0.0_f32; 4]; f_pg_len];
+    let mut front_entry_buf = vec![[0.0_f32; 4]; f_ex_len];
+    run_adjoint_scan_wave_into(
+        &front_adj_input,
+        front_du,
+        &mut front_pgrad,
+        &mut front_entry_buf,
+    )?;
+    if has_prev {
+        update_entry_boundary_carry(front_exit_adj, &front_entry_buf, num_front);
+    }
+    for fi in 0..num_front {
+        for tile in 0..chunk_tiles {
+            add_v4_front_svf_param_grads(
+                &model.front_svf[fi],
+                &front_pgrad,
+                (fi * chunk_tiles + tile) * QUAD_PARAMS_VEC4_STRIDE,
+                &mut grads.front_svf[fi],
+            );
+        }
+    }
+    let front_du_ref = &cur_dlf[..f_du_len];
 
     let mut g_core_ux_l = vec![0.0_f64; chunk_frames];
     let mut g_core_ux_r = vec![0.0_f64; chunk_frames];
@@ -621,7 +660,7 @@ mod tests {
         let auto = TrainRunner::auto_detect();
         let (mut fe_auto, mut we_auto) = make_carries();
         let mut g_auto = Pass2ParamGrads::with_dims(q_count, 0);
-        let (gl_auto, gr_auto, _, _) = run_core_and_front_chunk_adjoint(
+        let (gl_auto, gr_auto, cb_auto_l, cb_auto_r) = run_core_and_front_chunk_adjoint(
             &auto,
             &model,
             q_count,
@@ -635,7 +674,7 @@ mod tests {
             &mut we_auto,
             true,
             true,
-            false,
+            true,
             None,
             &mut g_auto,
         )
@@ -645,6 +684,16 @@ mod tests {
         }
         for (&a, &b) in gr_dir.iter().zip(&gr_auto) {
             assert!((a - b).abs() <= 1.0e-3);
+        }
+        for (a, b) in cb_dl.iter().zip(&cb_auto_l) {
+            for d in 0..4 {
+                assert!((a[d] - b[d]).abs() <= 1.0e-3);
+            }
+        }
+        for (a, b) in cb_dr.iter().zip(&cb_auto_r) {
+            for d in 0..4 {
+                assert!((a[d] - b[d]).abs() <= 1.0e-3);
+            }
         }
 
         let mut auto_part = vec![0.0_f32; part_len];

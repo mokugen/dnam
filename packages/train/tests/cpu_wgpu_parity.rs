@@ -14,6 +14,8 @@ mod cpu_wgpu_parity {
     pub(crate) mod support;
     #[cfg(feature = "gpu-wgpu")]
     pub(crate) mod v4_parity;
+    #[cfg(feature = "gpu-wgpu")]
+    pub(crate) mod wave_chunk_parity;
 }
 
 #[cfg(feature = "gpu-wgpu")]
