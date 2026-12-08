@@ -133,6 +133,7 @@ impl ParamKind {
             | Self::CarrierBasisW(_, _)
             | Self::OpNPreGammaBc
             | Self::OpNPreZohHoldDepth
+            | Self::OpNPreKappaH
             | Self::OpNPreBetaQ
             | Self::RoPole48k
             | Self::TankDryMix => 0,

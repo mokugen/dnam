@@ -131,9 +131,10 @@ pub(super) fn run_open_loop_chunk(
     for_replay: bool,
 ) -> Result<OpenChunkOut, TrainError> {
     let chunk_len = u_sense_chunk_l.len().min(u_sense_chunk_r.len());
-    let op_n_resolved = OpNPreResolved::new(
+    let op_n_resolved = OpNPreResolved::new_with_kappa(
         model.op_n_pre_gamma_bc,
         model.op_n_pre_zoh_hold_depth,
+        model.op_n_pre_kappa_h,
         model.op_n_pre_beta_q,
         model.sample_rate_hz,
     );

@@ -23,7 +23,7 @@ use crate::solver::pass2_opt::adjoints::{
 };
 use crate::solver::pass2_opt::crossbar::{CrossbarForwardTrace, eval_crossbar_forward_at_rate};
 use crate::solver::pass2_opt::eval::core_adj::active_tiles_for_quads as core_active_tiles_for_quads;
-use crate::solver::pass2_opt::op_n_pre::eval_op_n_pre_and_adjoint;
+use crate::solver::pass2_opt::op_n_pre::{OpNPreParams, eval_op_n_pre_with_kappa_and_adjoint};
 use crate::solver::pass2_opt::op_t_quad::{
     OpTBankEvalSpec, eval_op_t_bank_stereo_with_cb_lfo_and_adjoint, is_op_t_quad_active,
 };
@@ -133,24 +133,15 @@ pub(crate) fn eval_stem_pre_core(
 
     let (sense_l, sense_r, _) =
         eval_sensory_quad_and_adjoint(model, &in_pad_l, &in_pad_r, None, None);
-    let (pre_l, _) = eval_op_n_pre_and_adjoint(
-        &sense_l,
-        model.op_n_pre_gamma_bc,
-        model.op_n_pre_zoh_hold_depth,
-        model.op_n_pre_beta_q,
-        sr,
-        None,
-        None,
-    );
-    let (pre_r, _) = eval_op_n_pre_and_adjoint(
-        &sense_r,
-        model.op_n_pre_gamma_bc,
-        model.op_n_pre_zoh_hold_depth,
-        model.op_n_pre_beta_q,
-        sr,
-        None,
-        None,
-    );
+    let op_n_params = OpNPreParams {
+        gamma_bc: model.op_n_pre_gamma_bc,
+        zoh_hold_depth: model.op_n_pre_zoh_hold_depth,
+        kappa_h: model.op_n_pre_kappa_h,
+        beta_q: model.op_n_pre_beta_q,
+        sample_rate_hz: sr,
+    };
+    let (pre_l, _) = eval_op_n_pre_with_kappa_and_adjoint(&sense_l, op_n_params, None, None);
+    let (pre_r, _) = eval_op_n_pre_with_kappa_and_adjoint(&sense_r, op_n_params, None, None);
 
     let (u_core_l, u_core_r) = if os2x {
         upsample_stereo_2x_f64(&pre_l, &pre_r)

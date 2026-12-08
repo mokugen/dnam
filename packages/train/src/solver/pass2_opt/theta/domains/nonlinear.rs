@@ -336,6 +336,7 @@ fn append_op_n_pre_entries(entries: &mut Vec<ThetaEntry>) -> usize {
             hi: f64::from(OP_N_PRE_MAX_ZOH_HOLD_DEPTH),
         },
     ));
+    entries.push(ThetaEntry::fp16(ParamKind::OpNPreKappaH, unit_box));
     entries.push(ThetaEntry::f32(
         ParamKind::OpNPreBetaQ,
         ParamBoundSpec::AsinhBoxNonNeg {
@@ -540,7 +541,7 @@ mod tests {
         };
         let zoh = append_nonlinear_entries(&mut entries, &spec);
         assert!(zoh.is_some());
-        assert_eq!(entries.len(), 773);
+        assert_eq!(entries.len(), 774);
 
         let check = |pred: fn(&ParamKind) -> bool| -> ParamBoundSpec {
             entries

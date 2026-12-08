@@ -29,7 +29,7 @@ use crate::solver::pass2_opt::eval::core_adj::{
     Pass2CoreQuadGrads, Pass2FullGrads, add_v4_front_svf_param_grads,
     backprop_local_core_input_frame, finalize_front_svf_zoh,
 };
-use crate::solver::pass2_opt::op_n_pre::eval_op_n_pre_and_adjoint;
+use crate::solver::pass2_opt::op_n_pre::{OpNPreParams, eval_op_n_pre_with_kappa_and_adjoint};
 use crate::solver::pass2_opt::sensory::{SensoryQuadGrads, eval_sensory_quad_and_adjoint};
 
 fn add_core_quad_grads(dst: &mut Pass2CoreQuadGrads, src: &Pass2CoreQuadGrads) {
@@ -450,21 +450,22 @@ pub(super) fn backprop_stem_pre_core(
     };
     let mut d_sense_l = vec![0.0_f64; n_eff];
     let mut d_sense_r = vec![0.0_f64; n_eff];
-    let (_, g_on_l) = eval_op_n_pre_and_adjoint(
+    let op_n_params = OpNPreParams {
+        gamma_bc: model.op_n_pre_gamma_bc,
+        zoh_hold_depth: model.op_n_pre_zoh_hold_depth,
+        kappa_h: model.op_n_pre_kappa_h,
+        beta_q: model.op_n_pre_beta_q,
+        sample_rate_hz: sr,
+    };
+    let (_, g_on_l) = eval_op_n_pre_with_kappa_and_adjoint(
         &pre.sense_l,
-        model.op_n_pre_gamma_bc,
-        model.op_n_pre_zoh_hold_depth,
-        model.op_n_pre_beta_q,
-        sr,
+        op_n_params,
         Some(&d_pre_l),
         Some(&mut d_sense_l),
     );
-    let (_, g_on_r) = eval_op_n_pre_and_adjoint(
+    let (_, g_on_r) = eval_op_n_pre_with_kappa_and_adjoint(
         &pre.sense_r,
-        model.op_n_pre_gamma_bc,
-        model.op_n_pre_zoh_hold_depth,
-        model.op_n_pre_beta_q,
-        sr,
+        op_n_params,
         Some(&d_pre_r),
         Some(&mut d_sense_r),
     );

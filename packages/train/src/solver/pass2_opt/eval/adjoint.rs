@@ -23,7 +23,7 @@ use super::super::super::model::cascade::{
 use super::super::adjoints::{eval_kautz_bank_stereo_v4_and_adjoint, eval_ro_pole_hp_and_adjoint};
 use super::super::causal_loop::assemble_causal_loop_adjoint;
 use super::super::crossbar::assemble_crossbar_adjoint;
-use super::super::op_n_pre::eval_op_n_pre_and_adjoint;
+use super::super::op_n_pre::{OpNPreParams, eval_op_n_pre_with_kappa_and_adjoint};
 use super::super::op_t_quad::{
     OpTBankEvalSpec, OpTQuadAdjointSlices, eval_op_t_bank_stereo_with_cb_lfo_and_adjoint,
 };
@@ -423,21 +423,22 @@ pub fn assemble_pass2_gradients(
 
     let mut d_s0_l = vec![0.0_f64; n_eff];
     let mut d_s0_r = vec![0.0_f64; n_eff];
-    let (_, op_nl) = eval_op_n_pre_and_adjoint(
+    let op_n_params = OpNPreParams {
+        gamma_bc: model.op_n_pre_gamma_bc,
+        zoh_hold_depth: model.op_n_pre_zoh_hold_depth,
+        kappa_h: model.op_n_pre_kappa_h,
+        beta_q: model.op_n_pre_beta_q,
+        sample_rate_hz: model.sample_rate_hz,
+    };
+    let (_, op_nl) = eval_op_n_pre_with_kappa_and_adjoint(
         &buf.u_sense_l,
-        model.op_n_pre_gamma_bc,
-        model.op_n_pre_zoh_hold_depth,
-        model.op_n_pre_beta_q,
-        model.sample_rate_hz,
+        op_n_params,
         Some(&gx_ux_l),
         Some(&mut d_s0_l),
     );
-    let (_, op_nr) = eval_op_n_pre_and_adjoint(
+    let (_, op_nr) = eval_op_n_pre_with_kappa_and_adjoint(
         &buf.u_sense_r,
-        model.op_n_pre_gamma_bc,
-        model.op_n_pre_zoh_hold_depth,
-        model.op_n_pre_beta_q,
-        model.sample_rate_hz,
+        op_n_params,
         Some(&gx_ux_r),
         Some(&mut d_s0_r),
     );

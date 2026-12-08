@@ -17,7 +17,7 @@ use super::super::model::cascade::{
 };
 use super::super::model::{NUM_FIR_TAPS_ULTRA, SonaModelF64};
 use super::super::pass2_opt::crossbar::eval_crossbar_forward_at_rate;
-use super::super::pass2_opt::eval_op_n_pre_and_adjoint;
+use super::super::pass2_opt::op_n_pre::{OpNPreParams, eval_op_n_pre_with_kappa_and_adjoint};
 use super::super::pass2_opt::op_t_quad::has_wet_op_t_output;
 use super::super::pass2_opt::sensory::eval_sensory_quad_and_adjoint;
 
@@ -381,24 +381,15 @@ pub(super) fn eval_pass3_frontend_1x(
     let n = in_l.len().min(in_r.len());
     let (u_sense_l, u_sense_r, _) =
         eval_sensory_quad_and_adjoint(model, &in_l[..n], &in_r[..n], None, None);
-    let (ux_l, _) = eval_op_n_pre_and_adjoint(
-        &u_sense_l,
-        model.op_n_pre_gamma_bc,
-        model.op_n_pre_zoh_hold_depth,
-        model.op_n_pre_beta_q,
-        model.sample_rate_hz,
-        None,
-        None,
-    );
-    let (ux_r, _) = eval_op_n_pre_and_adjoint(
-        &u_sense_r,
-        model.op_n_pre_gamma_bc,
-        model.op_n_pre_zoh_hold_depth,
-        model.op_n_pre_beta_q,
-        model.sample_rate_hz,
-        None,
-        None,
-    );
+    let op_n_params = OpNPreParams {
+        gamma_bc: model.op_n_pre_gamma_bc,
+        zoh_hold_depth: model.op_n_pre_zoh_hold_depth,
+        kappa_h: model.op_n_pre_kappa_h,
+        beta_q: model.op_n_pre_beta_q,
+        sample_rate_hz: model.sample_rate_hz,
+    };
+    let (ux_l, _) = eval_op_n_pre_with_kappa_and_adjoint(&u_sense_l, op_n_params, None, None);
+    let (ux_r, _) = eval_op_n_pre_with_kappa_and_adjoint(&u_sense_r, op_n_params, None, None);
     (u_sense_l, u_sense_r, ux_l, ux_r)
 }
 

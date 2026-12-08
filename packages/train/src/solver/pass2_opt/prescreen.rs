@@ -384,6 +384,58 @@ pub(super) fn prescreen_top_k_diverse_with_options(
         }
     }
 
+    let best_so_far = out.iter().map(|c| c.loss).fold(f64::INFINITY, f64::min);
+    let mut op_n_probes: Vec<(f64, f64, f64, f64)> = Vec::new();
+    if best_so_far > 1.0e-4 || base_model.op_n_pre_zoh_hold_depth > 1.0e-6 {
+        for z in [0.50_f64, 0.75, 0.875, 0.9375] {
+            op_n_probes.push((z, 0.85, 0.0, 0.0));
+            op_n_probes.push((z, 0.85, 0.75, 4.0));
+        }
+        op_n_probes.push((0.0, 0.0, 0.75, 4.0));
+        if base_model.op_n_pre_zoh_hold_depth > 1.0e-6 && base_model.op_n_pre_beta_q <= 1.0e-6 {
+            op_n_probes.push((base_model.op_n_pre_zoh_hold_depth, 0.85, 0.75, 4.0));
+            op_n_probes.push((base_model.op_n_pre_zoh_hold_depth, 0.85, 0.75, 6.0));
+        }
+    }
+    if !op_n_probes.is_empty() {
+        let proto = if has_pass1_modal {
+            seed_pass1_inert_defaults(
+                base_model,
+                Some(&seed_table),
+                ranked[0].0,
+                (n_seeds, config.prescreen_seed_offset, config.sample_rate_hz),
+            )
+        } else {
+            build_clean_broadband_polyadaa_candidate(base_model, config.sample_rate_hz)
+        };
+        for &(zoh, kappa, gamma, beta) in &op_n_probes {
+            let mut cand = proto.clone();
+            cand.op_n_pre_zoh_hold_depth = zoh;
+            cand.op_n_pre_kappa_h = kappa;
+            cand.op_n_pre_gamma_bc = gamma;
+            cand.op_n_pre_beta_q = beta;
+            let _ = refresh_tier_readouts_varpro(&ctx, &mut cand, eval_ti, sync_top)?;
+            let c_view = materialize_tier_view(&cand, eval_ti);
+            let (p_l, p_r) = eval_model_pass2_audio_pred_only(
+                runner,
+                &c_view,
+                prefix_pairs.in_l,
+                prefix_pairs.in_r,
+                q_count,
+            )?;
+            let c_loss = prefix_loss
+                .eval_and_adjoint(&p_l, &p_r, &w0, None, None)?
+                .total;
+            if c_loss.is_finite() {
+                out.push(PrescreenCandidate {
+                    model: cand,
+                    seed_index: ranked[0].0,
+                    loss: c_loss,
+                });
+            }
+        }
+    }
+
     out.sort_by(|a, b| a.loss.total_cmp(&b.loss));
     if has_pass1_modal && k_keep == 1 {
         if let Some(sobol) = best_sobol {

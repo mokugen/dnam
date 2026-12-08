@@ -7,6 +7,8 @@ use core::f64::consts::TAU;
 
 use dnam_kernels::{HilbertH1StereoKernel, PhasorQ32Bank4, T1DcBlockerStereo, T1SubHarmonicKernel};
 
+use crate::losses::Radix2FftPlan;
+
 use super::super::model::SonaModelF64;
 
 /// Summary returned by the `< 0.5 ms` CPU `Op-P` quadrature & pitch probe.
@@ -303,11 +305,13 @@ pub(super) fn seed_telemetry_and_front_end(
     // 3. Zero-bias data-driven Op-N[Pre] ZOH hold & bit-depth telemetry (0.0 on clean audio).
     model.op_n_pre_gamma_bc = 0.0;
     model.op_n_pre_zoh_hold_depth = 0.0;
+    model.op_n_pre_kappa_h = 0.0;
     model.op_n_pre_beta_q = 0.0;
     if n > start + 64 {
         let m = (n - start).min(8_192);
         let y_slice = &target_l[start..start + m];
         let x_slice = &input_l[start..start + m];
+        let r_slice = &res_l[start..start + m];
         let y_rms = (y_slice.iter().map(|&v| v * v).sum::<f64>() / (m as f64)).sqrt();
         let x_rms = (x_slice.iter().map(|&v| v * v).sum::<f64>() / (m as f64)).sqrt();
         if y_rms > 1.0e-6 && x_rms > 1.0e-6 {
@@ -328,6 +332,7 @@ pub(super) fn seed_telemetry_and_front_end(
                 let hold_ratio =
                     (1.0 - (1.0 - plateau_excess).clamp(1.0e-4, 1.0)).clamp(0.1, 0.999);
                 model.op_n_pre_zoh_hold_depth = hold_ratio;
+                model.op_n_pre_kappa_h = 0.85;
                 model.op_n_pre_gamma_bc = 0.5;
             }
             // Detect coarse staircase quantization only when zero-diff plateaus ALSO accompany discrete step clusters.
@@ -346,6 +351,120 @@ pub(super) fn seed_telemetry_and_front_end(
                         let bits_est = (1.0 / step_est.max(1.0e-6)).log2().clamp(1.0, 12.0);
                         model.op_n_pre_beta_q = bits_est;
                         model.op_n_pre_gamma_bc = model.op_n_pre_gamma_bc.max(0.5);
+                    }
+                }
+            }
+            // Detect smoothed/partial-dry ZOH clock comb in linear-FIR residual |d2(res)| vs |d2(dry)|.
+            let max_xy_diff = y_slice
+                .iter()
+                .zip(x_slice)
+                .map(|(yv, xv)| (yv - xv).abs())
+                .fold(0.0_f64, f64::max);
+            let res_e: f64 = r_slice.iter().map(|v| v * v).sum();
+            let tgt_e: f64 = y_slice.iter().map(|v| v * v).sum();
+            if model.op_n_pre_zoh_hold_depth <= 0.0
+                && max_xy_diff > 1.0e-6 * y_rms
+                && res_e > 0.001 * tgt_e
+                && m >= 256
+            {
+                let n_fft = if m >= 2_048 {
+                    2_048
+                } else if m >= 1_024 {
+                    1_024
+                } else if m >= 512 {
+                    512
+                } else {
+                    256
+                };
+                if let Ok(plan) = Radix2FftPlan::new(n_fft) {
+                    let off = m - n_fft;
+                    let norm_d2_spec = |sig: &[f64]| -> Vec<f64> {
+                        let mut env = vec![0.0_f64; n_fft];
+                        for t in 1..(n_fft - 1) {
+                            env[t] = (sig[t + 1] - 2.0 * sig[t] + sig[t - 1]).abs();
+                        }
+                        let mean = env.iter().sum::<f64>() / (n_fft as f64);
+                        let mut re = Vec::with_capacity(n_fft);
+                        let denom = ((n_fft - 1) as f64).max(1.0);
+                        for (t, &v) in env.iter().enumerate() {
+                            let win = 0.5 * (1.0 - (TAU * (t as f64) / denom).cos());
+                            re.push((v - mean) * win);
+                        }
+                        let mut im = vec![0.0_f64; n_fft];
+                        plan.fft_in_place(&mut re, &mut im);
+                        let half = n_fft / 2;
+                        let mut pwr = vec![0.0_f64; half];
+                        let mut tot = 0.0_f64;
+                        for k in 1..half {
+                            let p = re[k] * re[k] + im[k] * im[k];
+                            pwr[k] = p;
+                            tot += p;
+                        }
+                        let inv = 1.0 / tot.max(1.0e-18);
+                        for p in &mut pwr[1..half] {
+                            *p *= inv;
+                        }
+                        pwr
+                    };
+                    let p_res = norm_d2_spec(&r_slice[off..off + n_fft]);
+                    let p_dry = norm_d2_spec(&x_slice[off..off + n_fft]);
+                    let k_lo = (n_fft / 48).max(4);
+                    let k_hi = ((n_fft * 48) / 100).min(n_fft / 2 - 1);
+                    if k_hi > k_lo + 4 {
+                        let mut band: Vec<f64> = p_res[k_lo..=k_hi].to_vec();
+                        band.sort_by(f64::total_cmp);
+                        let med = band[band.len() / 2].max(1.0e-12);
+                        let k_dom = if _op_p.pitch_confidence > 0.85 && _op_p.dominant_freq_hz > 0.0
+                        {
+                            (_op_p.dominant_freq_hz * (n_fft as f64) / sr).round() as isize
+                        } else {
+                            0
+                        };
+                        let mut best_k = 0_usize;
+                        let mut best_exc = 0.0_f64;
+                        for k in k_lo..=k_hi {
+                            let is_harm = k_dom > 0
+                                && (1..=8_isize).any(|h| ((k as isize) - h * k_dom).abs() <= 2);
+                            if is_harm {
+                                continue;
+                            }
+                            let exc = (p_res[k] - 2.0 * p_dry[k]).max(0.0);
+                            if exc > best_exc {
+                                best_exc = exc;
+                                best_k = k;
+                            }
+                        }
+                        if best_k > 0
+                            && p_res[best_k] > 0.03
+                            && best_exc > 0.02
+                            && (p_res[best_k] / med) > 12.0
+                        {
+                            let mut k_fund = best_k;
+                            for div in [4_usize, 3, 2] {
+                                let k_c = (best_k + div / 2) / div;
+                                if k_c >= k_lo {
+                                    let lo_b = k_c.saturating_sub(2).max(k_lo);
+                                    let hi_b = (k_c + 2).min(k_hi);
+                                    if let Some((kb, _)) = (lo_b..=hi_b)
+                                        .filter(|&b| {
+                                            let exc = (p_res[b] - 2.0 * p_dry[b]).max(0.0);
+                                            p_res[b] > 0.25 * p_res[best_k]
+                                                && exc > 0.01
+                                                && (p_res[b] / med) > 8.0
+                                        })
+                                        .map(|b| (b, p_res[b]))
+                                        .max_by(|a, b| a.1.total_cmp(&b.1))
+                                    {
+                                        k_fund = kb;
+                                        break;
+                                    }
+                                }
+                            }
+                            model.op_n_pre_zoh_hold_depth =
+                                (1.0 - (k_fund as f64) / (n_fft as f64)).clamp(0.1, 0.98);
+                            model.op_n_pre_kappa_h = 0.75;
+                            model.op_n_pre_gamma_bc = 0.5;
+                        }
                     }
                 }
             }
@@ -485,6 +604,7 @@ mod tests {
         );
         assert_eq!(mdl_clean.op_n_pre_gamma_bc, 0.0);
         assert_eq!(mdl_clean.op_n_pre_zoh_hold_depth, 0.0);
+        assert_eq!(mdl_clean.op_n_pre_kappa_h, 0.0);
         assert_eq!(mdl_clean.op_n_pre_beta_q, 0.0);
         assert_eq!(mdl_clean.phasor_freq_hz, [0.0; 4]);
 

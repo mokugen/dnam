@@ -124,9 +124,10 @@ pub(in crate::solver::pass2_opt) fn eval_open_loop_backward_streaming(
     let active_tiles_topo = active_tiles_for_quads(q_count);
     let num_front = front_svf_count_for_quads(q_count).min(3);
     let ro_resolved = RoPoleResolved::new(model.ro_pole_48k, ol.rho_core);
-    let op_n_resolved = OpNPreResolved::new(
+    let op_n_resolved = OpNPreResolved::new_with_kappa(
         model.op_n_pre_gamma_bc,
         model.op_n_pre_zoh_hold_depth,
+        model.op_n_pre_kappa_h,
         model.op_n_pre_beta_q,
         model.sample_rate_hz,
     );

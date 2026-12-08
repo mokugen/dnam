@@ -323,9 +323,10 @@ pub(crate) fn eval_causal_loop_forward(
         && model.op_t_wet_scale >= 0.0
         && model.op_t_wet_scale < 2.0;
 
-    let op_n_resolved = OpNPreResolved::new(
+    let op_n_resolved = OpNPreResolved::new_with_kappa(
         model.op_n_pre_gamma_bc,
         model.op_n_pre_zoh_hold_depth,
+        model.op_n_pre_kappa_h,
         model.op_n_pre_beta_q,
         sr,
     );

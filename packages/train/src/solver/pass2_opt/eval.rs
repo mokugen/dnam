@@ -21,6 +21,7 @@ use super::super::model::{NUM_FIR_TAPS_ULTRA, SonaModelF64};
 use super::adjoints::eval_kautz_bank_stereo_v4_and_adjoint;
 use super::causal_loop::{CausalLoopBuffers, eval_causal_loop_forward, is_op_t_crossbar_coupled};
 use super::crossbar::{CrossbarForwardTrace, eval_crossbar_forward_at_rate};
+use super::op_n_pre::OpNPreParams;
 use super::op_t_quad::{OpTBankEvalSpec, eval_op_t_bank_stereo_with_cb_lfo_and_adjoint};
 use super::sensory::eval_sensory_quad_and_adjoint;
 use core_adj::{
@@ -232,10 +233,13 @@ pub fn eval_model_pass2_audio_with_checkpoints(
     let (ux_l, ux_r) = eval_op_n_pre_stereo_pair(
         &u_sense_l,
         &u_sense_r,
-        model.op_n_pre_gamma_bc,
-        model.op_n_pre_zoh_hold_depth,
-        model.op_n_pre_beta_q,
-        model.sample_rate_hz,
+        OpNPreParams {
+            gamma_bc: model.op_n_pre_gamma_bc,
+            zoh_hold_depth: model.op_n_pre_zoh_hold_depth,
+            kappa_h: model.op_n_pre_kappa_h,
+            beta_q: model.op_n_pre_beta_q,
+            sample_rate_hz: model.sample_rate_hz,
+        },
     );
 
     let (core_ux_l, core_ux_r) = if os2x {

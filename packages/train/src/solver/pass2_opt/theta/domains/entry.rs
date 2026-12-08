@@ -103,6 +103,7 @@ impl ThetaEntry {
             ParamKind::PhasorStereoPhase(l) => m.phasor_stereo_phase[l],
             ParamKind::OpNPreGammaBc => m.op_n_pre_gamma_bc,
             ParamKind::OpNPreZohHoldDepth => m.op_n_pre_zoh_hold_depth,
+            ParamKind::OpNPreKappaH => m.op_n_pre_kappa_h,
             ParamKind::OpNPreBetaQ => m.op_n_pre_beta_q,
             ParamKind::RoPole48k => m.ro_pole_48k,
             ParamKind::KautzRLow(k) => {
@@ -228,6 +229,7 @@ impl ThetaEntry {
             ParamKind::PhasorStereoPhase(l) => m.phasor_stereo_phase[l] = clamped,
             ParamKind::OpNPreGammaBc => m.op_n_pre_gamma_bc = clamped,
             ParamKind::OpNPreZohHoldDepth => m.op_n_pre_zoh_hold_depth = clamped,
+            ParamKind::OpNPreKappaH => m.op_n_pre_kappa_h = clamped,
             ParamKind::OpNPreBetaQ => m.op_n_pre_beta_q = clamped,
             ParamKind::RoPole48k => m.ro_pole_48k = clamped,
             ParamKind::KautzRLow(k) => {
@@ -382,6 +384,7 @@ impl ThetaEntry {
             ParamKind::PhasorStereoPhase(l) => g.crossbar.d_phasor_stereo_phase[l],
             ParamKind::OpNPreGammaBc => g.op_n_pre.d_gamma_bc,
             ParamKind::OpNPreZohHoldDepth => g.op_n_pre.d_zoh_hold_depth,
+            ParamKind::OpNPreKappaH => g.op_n_pre.d_kappa_h,
             ParamKind::OpNPreBetaQ => g.op_n_pre.d_beta_q,
             ParamKind::RoPole48k => g.d_ro_pole_48k,
             ParamKind::KautzRLow(k) => kz_grad(k, 0),

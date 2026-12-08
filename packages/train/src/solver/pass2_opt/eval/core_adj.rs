@@ -14,7 +14,7 @@ use super::super::super::model::cascade::{downsample_lane_2x_f64, sanitize_unit_
 use super::super::super::model::{CoreQuadF64, FrontSvfF64, SonaModelF64};
 use super::super::adjoints::eval_ro_pole_hp_and_adjoint;
 use super::super::crossbar::CrossbarGrads;
-use super::super::op_n_pre::{OpNPreGrads, eval_op_n_pre_and_adjoint};
+use super::super::op_n_pre::{OpNPreGrads, OpNPreParams, eval_op_n_pre_with_kappa_and_adjoint};
 use super::super::op_t_quad::OpTQuadAdjointGrads;
 use super::super::sensory::SensoryQuadGrads;
 use super::super::zoh_jacobian::{apply_core_quad_zoh_jacobian, apply_front_svf_zoh_jacobian};
@@ -251,23 +251,9 @@ const PARALLEL_EVAL_CHANNEL_MIN_FRAMES: usize = 4_096;
 pub(super) fn eval_op_n_pre_stereo_pair(
     u_l: &[f64],
     u_r: &[f64],
-    gamma_bc: f64,
-    zoh_hold_depth: f64,
-    beta_q: f64,
-    sample_rate_hz: f64,
+    params: OpNPreParams,
 ) -> (Vec<f64>, Vec<f64>) {
-    let run = |u: &[f64]| {
-        eval_op_n_pre_and_adjoint(
-            u,
-            gamma_bc,
-            zoh_hold_depth,
-            beta_q,
-            sample_rate_hz,
-            None,
-            None,
-        )
-        .0
-    };
+    let run = |u: &[f64]| eval_op_n_pre_with_kappa_and_adjoint(u, params, None, None).0;
     #[cfg(not(target_arch = "wasm32"))]
     if u_l.len().min(u_r.len()) >= PARALLEL_EVAL_CHANNEL_MIN_FRAMES
         && crate::cpu::core_and_adjoint::inner_quad_threads_allowed()

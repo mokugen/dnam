@@ -138,6 +138,8 @@ pub enum ParamKind {
     OpNPreGammaBc,
     /// `Op-N[Pre].zoh_hold_depth`.
     OpNPreZohHoldDepth,
+    /// `Op-N[Pre].kappa_h`.
+    OpNPreKappaH,
     /// `Op-N[Pre].beta_q`.
     OpNPreBetaQ,
     /// `LinearReadout` leak pole `ro_pole_48k`.
