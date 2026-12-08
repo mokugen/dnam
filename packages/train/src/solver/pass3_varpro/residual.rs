@@ -384,17 +384,6 @@ pub(super) fn eval_tier_cert_pl_dyn_ltas(
     Ok((fast.phase_lock_db, fast.dyn_env_db, fast.tone_ltas_db))
 }
 
-pub(super) fn eval_ultra_cert_pl_dyn_ltas(
-    runner: &TrainRunner,
-    model: &SonaModelF64,
-    pairs: &StereoTrainingPairs<'_>,
-    w: usize,
-    cache: &mut crate::perceptual::uatt::UattCertTargetCache,
-    options: Pass3VarProOptions,
-) -> Result<(f64, f64, f64), TrainError> {
-    eval_tier_cert_pl_dyn_ltas(runner, model, pairs, w, 3, cache, options)
-}
-
 pub(super) fn should_preserve_pass2_uatt_over_pass3(
     runner: &TrainRunner,
     pre_nl: &SonaModelF64,
@@ -417,23 +406,34 @@ pub(super) fn should_preserve_pass2_uatt_over_pass3(
         post_p3.sample_rate_hz,
         options.external_noise_sq,
     )?;
-    let (pre_pl, pre_dyn, pre_ltas) =
-        eval_ultra_cert_pl_dyn_ltas(runner, pre_nl, pairs, w, &mut cache, options)?;
-    let (post_pl, post_dyn, post_ltas) =
-        eval_ultra_cert_pl_dyn_ltas(runner, post_p3, pairs, w, &mut cache, options)?;
-    if !pre_pl.is_finite() || !pre_dyn.is_finite() || !pre_ltas.is_finite() {
-        return Ok(false);
+    for ti in (0..=3_usize).rev() {
+        let (pre_pl, pre_dyn, pre_ltas) =
+            eval_tier_cert_pl_dyn_ltas(runner, pre_nl, pairs, w, ti, &mut cache, options)?;
+        let (post_pl, post_dyn, post_ltas) =
+            eval_tier_cert_pl_dyn_ltas(runner, post_p3, pairs, w, ti, &mut cache, options)?;
+        if !pre_pl.is_finite() || !pre_dyn.is_finite() || !pre_ltas.is_finite() {
+            if ti == 3 {
+                return Ok(false);
+            }
+            continue;
+        }
+        if !post_pl.is_finite() || !post_dyn.is_finite() || !post_ltas.is_finite() {
+            return Ok(true);
+        }
+        if ti < 3 && (pre_dyn > 0.45 || pre_ltas > 0.15) {
+            continue;
+        }
+        let dyn_regressed = post_dyn > pre_dyn + 0.05 && post_dyn > 0.25;
+        let ltas_regressed = pre_ltas <= 0.15 && post_ltas > pre_ltas + 0.05 && post_ltas > 0.10;
+        let pl_regressed = options.reg_coherent.iter().any(|&r| r)
+            && post_pl > pre_pl + 1.5
+            && pre_dyn <= 0.45
+            && pre_ltas <= 0.15;
+        if dyn_regressed || ltas_regressed || pl_regressed {
+            return Ok(true);
+        }
     }
-    if !post_pl.is_finite() || !post_dyn.is_finite() || !post_ltas.is_finite() {
-        return Ok(true);
-    }
-    let dyn_regressed = post_dyn > pre_dyn + 0.05 && post_dyn > 0.25;
-    let ltas_regressed = pre_ltas <= 0.15 && post_ltas > pre_ltas + 0.05 && post_ltas > 0.10;
-    let pl_regressed = options.reg_coherent.iter().any(|&r| r)
-        && post_pl > pre_pl + 1.5
-        && pre_dyn <= 0.45
-        && pre_ltas <= 0.15;
-    Ok(dyn_regressed || ltas_regressed || pl_regressed)
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -532,6 +532,15 @@ mod tests {
         phase_reg.fir_l[4] = 0.75;
         assert!(
             should_preserve_pass2_uatt_over_pass3(&runner, &base, &phase_reg, &pairs, w, def_opts)
+                .unwrap()
+        );
+
+        let mut lite_reg = base.clone();
+        let mut lite_ov = snapshot_lin_prefix(&base, base.w_ro);
+        lite_ov.direct_s2_u_gain = [0.25, 0.70];
+        lite_reg.tier_overrides[0] = Some(lite_ov);
+        assert!(
+            should_preserve_pass2_uatt_over_pass3(&runner, &base, &lite_reg, &pairs, w, def_opts)
                 .unwrap()
         );
     }

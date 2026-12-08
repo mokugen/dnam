@@ -617,7 +617,7 @@ mod tests {
             0.0,
         )
         .unwrap();
-        let (_, dyn_db, ltas_db) = residual::eval_ultra_cert_pl_dyn_ltas(
+        let (_, dyn_db, ltas_db) = residual::eval_tier_cert_pl_dyn_ltas(
             &runner,
             &student,
             &StereoTrainingPairs {
@@ -627,6 +627,7 @@ mod tests {
                 target_r: &ref_buf.pred_r,
             },
             w,
+            3,
             &mut cache,
             Pass3VarProOptions::default(),
         )
