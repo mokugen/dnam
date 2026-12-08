@@ -233,13 +233,34 @@ async function handleCoordinatorInit(
   });
 }
 
+function resetWasmBusyOrPoison(state: CoordinatorState, err?: unknown): boolean {
+  if (err instanceof WebAssembly.RuntimeError || state.wasm?.isPoisoned === true) {
+    state.wasm = undefined;
+    return true;
+  }
+  if (!state.wasm) {
+    return false;
+  }
+  try {
+    state.wasm.resetBusy();
+    if (state.wasm.isPoisoned) {
+      state.wasm = undefined;
+      return true;
+    }
+    return false;
+  } catch {
+    state.wasm = undefined;
+    return true;
+  }
+}
+
 function handleCoordinatorAbort(state: CoordinatorState, scope: WorkerPortLike): void {
   if (state.sharedViews) {
     Atomics.store(state.sharedViews.ctrl, POOL_CTRL_ABORT_FLAG, 1);
     Atomics.add(state.sharedViews.ctrl, POOL_CTRL_DONE_NOTIFY, 1);
     Atomics.notify(state.sharedViews.ctrl, POOL_CTRL_DONE_NOTIFY);
   }
-  state.wasm?.resetBusy();
+  resetWasmBusyOrPoison(state);
   scope.postMessage({ type: "aborted" });
 }
 
@@ -274,8 +295,11 @@ function dispatchCoordinatorJobMessage(
   scope.postMessage({ type: "eval-tasks-done", jobId: msg.jobId, losses }, [losses.buffer]);
 }
 
-export function attachCoordinatorWorkerHost(scope: WorkerPortLike): void {
-  const state: CoordinatorState = {
+export function attachCoordinatorWorkerHost(
+  scope: WorkerPortLike,
+  initialState?: CoordinatorState,
+): void {
+  const state: CoordinatorState = initialState ?? {
     wasm: undefined,
     webgpu: null,
     probe: undefined,
@@ -293,10 +317,11 @@ export function attachCoordinatorWorkerHost(scope: WorkerPortLike): void {
         dispatchCoordinatorJobMessage(state, msg, scope);
       }
     } catch (err) {
-      state.wasm?.resetBusy();
+      const poisoned = resetWasmBusyOrPoison(state, err);
       scope.postMessage({
         type: "error",
         jobId: "jobId" in msg ? msg.jobId : undefined,
+        poisoned,
         message: err instanceof Error ? err.message : String(err),
       });
     }

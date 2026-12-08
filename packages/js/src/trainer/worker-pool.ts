@@ -253,6 +253,9 @@ export class TrainerWorkerPool {
         "ERR_DNAM_CONTAINER",
         String(data["message"] ?? "Worker trainer failure"),
       );
+      if (data["poisoned"] === true) {
+        this.handleWorkerCrash(err);
+      }
       if (pending) {
         pending.reject(err);
       } else {
@@ -414,9 +417,17 @@ export class TrainerWorkerPool {
       await this.init();
     }
     if (this.#mode === "async-fallback" && this.#inProcessWasm) {
-      const res = this.#inProcessWasm.runStageA(dryL, dryR, wetL, wetR, sampleRateHz);
-      this.emitProgress(this.#inProcessWasm.readProgress256b());
-      return res;
+      try {
+        const res = this.#inProcessWasm.runStageA(dryL, dryR, wetL, wetR, sampleRateHz);
+        this.emitProgress(this.#inProcessWasm.readProgress256b());
+        return res;
+      } catch (err) {
+        if (this.#inProcessWasm.isPoisoned || err instanceof WebAssembly.RuntimeError) {
+          this.#inProcessWasm = undefined;
+          this.#initialized = false;
+        }
+        throw err;
+      }
     }
     const resp = await this.dispatchCoordinatorJob<{ readonly result: StageAResult }>({
       type: "run-stage-a",
@@ -437,9 +448,17 @@ export class TrainerWorkerPool {
       await this.init();
     }
     if (this.#mode === "async-fallback" && this.#inProcessWasm) {
-      const output = this.#inProcessWasm.solveBatch(spec, audio);
-      this.emitProgress(this.#inProcessWasm.readProgress256b());
-      return output;
+      try {
+        const output = this.#inProcessWasm.solveBatch(spec, audio);
+        this.emitProgress(this.#inProcessWasm.readProgress256b());
+        return output;
+      } catch (err) {
+        if (this.#inProcessWasm.isPoisoned || err instanceof WebAssembly.RuntimeError) {
+          this.#inProcessWasm = undefined;
+          this.#initialized = false;
+        }
+        throw err;
+      }
     }
     const resp = await this.dispatchCoordinatorJob<{ readonly output: WorkerBatchSolveOutput }>({
       type: "solve-batch",
@@ -489,7 +508,14 @@ export class TrainerWorkerPool {
       Atomics.notify(this.#sharedViews.ctrl, POOL_CTRL_DONE_NOTIFY);
     }
     this.#coordinator?.postMessage({ type: "abort" });
-    this.#inProcessWasm?.resetBusy();
+    if (this.#inProcessWasm) {
+      try {
+        this.#inProcessWasm.resetBusy();
+      } catch {
+        this.#inProcessWasm = undefined;
+        this.#initialized = false;
+      }
+    }
     for (const [id, job] of this.#pendingJobs) {
       this.#pendingJobs.delete(id);
       job.reject(new DnamError("ERR_DNAM_BUSY", "Trainer job aborted"));

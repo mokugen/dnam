@@ -693,4 +693,119 @@ describe("trainer/worker-pool & session orchestration", () => {
       g["crossOriginIsolated"] = prevCoi2;
     }
   });
+
+  it("recovers cleanly from WebAssembly.RuntimeError traps without double-trapping in resetBusy", async () => {
+    const wasmBytes = readWorkerTrainerWasmBytes();
+    const fresh = await instantiateWorkerTrainerWasm({ bytes: wasmBytes });
+
+    // Create a poisoned WorkerTrainerWasm whose solve_batch and reset_busy both trap.
+    const poisonedExports = {
+      ...fresh.exports,
+      dnam_wasm_alloc: fresh.exports.dnam_wasm_alloc.bind(fresh.exports),
+      dnam_wasm_dealloc: fresh.exports.dnam_wasm_dealloc.bind(fresh.exports),
+      dnam_wasm_trainer_solve_batch(): number {
+        throw new WebAssembly.RuntimeError("memory access out of bounds");
+      },
+      dnam_wasm_trainer_eval_dnam_bin_loss(): number {
+        throw new WebAssembly.RuntimeError("unreachable executed");
+      },
+      dnam_wasm_trainer_reset_busy(): void {
+        throw new WebAssembly.RuntimeError("reset_busy stack corrupted");
+      },
+    };
+    const poisonedWasm = new (
+      fresh.constructor as {
+        new (
+          exports: typeof fresh.exports,
+          memory: WebAssembly.Memory,
+          module: WebAssembly.Module,
+        ): typeof fresh;
+      }
+    )(poisonedExports, fresh.memory, fresh.module);
+
+    // 1. WorkerTrainerWasm preserves original RuntimeError (not resetBusy trap) and marks poisoned
+    expect(() =>
+      poisonedWasm.solveBatch(
+        { sampleRateHz: 48_000, fastMode: true, stems: [] },
+        new Float32Array(4),
+      ),
+    ).toThrow("memory access out of bounds");
+    expect(poisonedWasm.isPoisoned).toBe(true);
+
+    // 2. CoordinatorWorkerHost posts error + poisoned=true even when resetBusy() would trap,
+    //    and TrainerSession drops the poisoned worker (crashRespawnCount = 1) and recovers on respawn()
+    let usePoisoned = true;
+    using session = createTrainerSession({
+      wasmBytes,
+      preferSharedMemory: false,
+      preferWebGpu: false,
+      createWorker(role) {
+        expect(role).toBe("coordinator");
+        return createMockWorkerPair((scope) => {
+          if (usePoisoned) {
+            attachCoordinatorWorkerHost(scope, {
+              wasm: poisonedWasm,
+              webgpu: null,
+              probe: undefined,
+              sharedViews: undefined,
+            });
+            const origOnMessage = scope.onmessage;
+            scope.onmessage = (ev) => {
+              const d = ev.data as { type?: string };
+              if (d.type === "init") {
+                scope.postMessage({ type: "ready", abiVersion: 1, webgpuAvailable: false });
+                return;
+              }
+              origOnMessage?.(ev);
+            };
+            usePoisoned = false;
+          } else {
+            attachCoordinatorWorkerHost(scope);
+          }
+        }).client;
+      },
+    });
+
+    await session.initialize();
+    await expect(
+      session.solveBatch({ sampleRateHz: 48_000, fastMode: true, stems: [] }, new Float32Array(4)),
+    ).rejects.toThrow("memory access out of bounds");
+    expect(session.getTelemetry().crashRespawnCount).toBe(1);
+
+    const respawned = await session.respawn();
+    expect(respawned.activeBackend).toBe("WASM Single-Thread Fallback");
+    const dry = new Float32Array(128);
+    const wet = new Float32Array(128);
+    for (let i = 0; i < 128; i += 1) {
+      dry[i] = Math.sin(i * 0.05) * 0.2;
+      wet[i] = (dry[i] ?? 0) * 0.8;
+    }
+    const stageA = await session.runStageA(dry, dry, wet, wet, 48_000);
+    expect(stageA.dnamBinBytes.byteLength).toBeGreaterThan(0);
+
+    // 3. ComputeWorkerHost catches RuntimeError without double-trapping in resetBusy
+    const { client: computeTrapClient } = createMockWorkerPair((scope) =>
+      attachComputeWorkerHost(scope, poisonedWasm),
+    );
+    const computeErr = await new Promise<{ type: string; poisoned?: boolean; message?: string }>(
+      (resolveErr) => {
+        computeTrapClient.onmessage = (ev) => {
+          resolveErr(ev.data as { type: string; poisoned?: boolean; message?: string });
+        };
+        computeTrapClient.postMessage({
+          type: "eval-batch",
+          jobId: 7,
+          sampleRateHz: 48_000,
+          dryL: dry,
+          dryR: dry,
+          wetL: wet,
+          wetR: wet,
+          dbinList: [stageA.dnamBinBytes],
+        });
+      },
+    );
+    expect(computeErr.type).toBe("error");
+    expect(computeErr.poisoned).toBe(true);
+    expect(computeErr.message).toContain("unreachable executed");
+  });
 });

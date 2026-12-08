@@ -229,6 +229,7 @@ export class WorkerTrainerWasm {
   readonly exports: RawWorkerTrainerExports;
   readonly memory: WebAssembly.Memory;
   readonly module: WebAssembly.Module;
+  #poisoned = false;
 
   constructor(
     exports: RawWorkerTrainerExports,
@@ -238,6 +239,10 @@ export class WorkerTrainerWasm {
     this.exports = exports;
     this.memory = memory;
     this.module = module;
+  }
+
+  get isPoisoned(): boolean {
+    return this.#poisoned;
   }
 
   private u8(): Uint8Array {
@@ -286,11 +291,24 @@ export class WorkerTrainerWasm {
       return fn(0, 0);
     }
     const ptr = this.alloc(bytes.byteLength);
+    let trapped = false;
     try {
       this.u8().set(bytes, ptr);
       return fn(ptr, bytes.byteLength);
+    } catch (err) {
+      if (err instanceof WebAssembly.RuntimeError) {
+        this.#poisoned = true;
+        trapped = true;
+      }
+      throw err;
     } finally {
-      this.exports.dnam_wasm_dealloc(ptr, bytes.byteLength, 64);
+      if (!trapped) {
+        try {
+          this.exports.dnam_wasm_dealloc(ptr, bytes.byteLength, 64);
+        } catch {
+          this.#poisoned = true;
+        }
+      }
     }
   }
 
@@ -299,11 +317,24 @@ export class WorkerTrainerWasm {
       return fn(0, 0);
     }
     const ptr = this.alloc(data.byteLength);
+    let trapped = false;
     try {
       this.f32().set(data, ptr >>> 2);
       return fn(ptr, data.length);
+    } catch (err) {
+      if (err instanceof WebAssembly.RuntimeError) {
+        this.#poisoned = true;
+        trapped = true;
+      }
+      throw err;
     } finally {
-      this.exports.dnam_wasm_dealloc(ptr, data.byteLength, 64);
+      if (!trapped) {
+        try {
+          this.exports.dnam_wasm_dealloc(ptr, data.byteLength, 64);
+        } catch {
+          this.#poisoned = true;
+        }
+      }
     }
   }
 
@@ -312,11 +343,24 @@ export class WorkerTrainerWasm {
       return fn(0, 0);
     }
     const ptr = this.alloc(data.byteLength);
+    let trapped = false;
     try {
       this.f64().set(data, ptr >>> 3);
       return fn(ptr, data.length);
+    } catch (err) {
+      if (err instanceof WebAssembly.RuntimeError) {
+        this.#poisoned = true;
+        trapped = true;
+      }
+      throw err;
     } finally {
-      this.exports.dnam_wasm_dealloc(ptr, data.byteLength, 64);
+      if (!trapped) {
+        try {
+          this.exports.dnam_wasm_dealloc(ptr, data.byteLength, 64);
+        } catch {
+          this.#poisoned = true;
+        }
+      }
     }
   }
 
@@ -325,23 +369,49 @@ export class WorkerTrainerWasm {
       return fn(0, 0);
     }
     const ptr = this.alloc(data.byteLength);
+    let trapped = false;
     try {
       this.u32().set(data, ptr >>> 2);
       return fn(ptr, data.length);
+    } catch (err) {
+      if (err instanceof WebAssembly.RuntimeError) {
+        this.#poisoned = true;
+        trapped = true;
+      }
+      throw err;
     } finally {
-      this.exports.dnam_wasm_dealloc(ptr, data.byteLength, 64);
+      if (!trapped) {
+        try {
+          this.exports.dnam_wasm_dealloc(ptr, data.byteLength, 64);
+        } catch {
+          this.#poisoned = true;
+        }
+      }
     }
   }
 
   private withF64Out(len: number, fn: (outPtr: number) => number): Float64Array {
     const byteLen = Math.max(8, len * 8);
     const ptr = this.alloc(byteLen);
+    let trapped = false;
     try {
       this.checkRc(fn(ptr));
       const start = ptr >>> 3;
       return this.f64().slice(start, start + len);
+    } catch (err) {
+      if (err instanceof WebAssembly.RuntimeError) {
+        this.#poisoned = true;
+        trapped = true;
+      }
+      throw err;
     } finally {
-      this.exports.dnam_wasm_dealloc(ptr, byteLen, 64);
+      if (!trapped) {
+        try {
+          this.exports.dnam_wasm_dealloc(ptr, byteLen, 64);
+        } catch {
+          this.#poisoned = true;
+        }
+      }
     }
   }
 
@@ -354,7 +424,12 @@ export class WorkerTrainerWasm {
   }
 
   resetBusy(): void {
-    this.exports.dnam_wasm_trainer_reset_busy();
+    try {
+      this.exports.dnam_wasm_trainer_reset_busy();
+    } catch (err) {
+      this.#poisoned = true;
+      throw err;
+    }
   }
 
   readProgress256b(): Uint8Array<ArrayBuffer> {
@@ -464,6 +539,7 @@ export class WorkerTrainerWasm {
     sampleRateHz: number,
   ): StageAResult {
     const n = Math.min(dryL.length, dryR.length, wetL.length, wetR.length);
+    let threw = false;
     try {
       this.withF32(dryL.subarray(0, n), (dlPtr) =>
         this.withF32(dryR.subarray(0, n), (drPtr) =>
@@ -495,13 +571,30 @@ export class WorkerTrainerWasm {
         ...report,
         dnamBinBytes: this.u8().slice(arenaPtr, arenaPtr + arenaLen),
       };
+    } catch (err) {
+      threw = true;
+      if (err instanceof WebAssembly.RuntimeError) {
+        this.#poisoned = true;
+      }
+      throw err;
     } finally {
-      this.resetBusy();
+      if (!this.#poisoned) {
+        if (threw) {
+          try {
+            this.resetBusy();
+          } catch {
+            this.#poisoned = true;
+          }
+        } else {
+          this.resetBusy();
+        }
+      }
     }
   }
 
   solveBatch(spec: WorkerBatchSolveSpecInput, audio: Float32Array): WorkerBatchSolveOutput {
     const jsonBytes = encodeUtf8(JSON.stringify(spec));
+    let threw = false;
     try {
       this.withBytes(jsonBytes, (jPtr, jLen) =>
         this.withF32(audio, (aPtr, aLen) =>
@@ -516,8 +609,24 @@ export class WorkerTrainerWasm {
         runtimeDnamBytes: this.u8().slice(resPtr, resPtr + resLen),
         projBytes: this.u8().slice(arenaPtr, arenaPtr + arenaLen),
       };
+    } catch (err) {
+      threw = true;
+      if (err instanceof WebAssembly.RuntimeError) {
+        this.#poisoned = true;
+      }
+      throw err;
     } finally {
-      this.resetBusy();
+      if (!this.#poisoned) {
+        if (threw) {
+          try {
+            this.resetBusy();
+          } catch {
+            this.#poisoned = true;
+          }
+        } else {
+          this.resetBusy();
+        }
+      }
     }
   }
 }

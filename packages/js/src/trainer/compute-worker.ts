@@ -179,8 +179,29 @@ function handleComputeEvalBatch(
   scope.postMessage({ type: "eval-batch-done", jobId: msg.jobId, losses }, [losses.buffer]);
 }
 
-export function attachComputeWorkerHost(scope: WorkerPortLike): void {
-  let wasmInstance: WorkerTrainerWasm | undefined;
+function isComputeWasmPoisonedAfterError(
+  wasmInstance: WorkerTrainerWasm | undefined,
+  err: unknown,
+): boolean {
+  if (err instanceof WebAssembly.RuntimeError || wasmInstance?.isPoisoned === true) {
+    return true;
+  }
+  if (!wasmInstance) {
+    return false;
+  }
+  try {
+    wasmInstance.resetBusy();
+    return wasmInstance.isPoisoned;
+  } catch {
+    return true;
+  }
+}
+
+export function attachComputeWorkerHost(
+  scope: WorkerPortLike,
+  initialWasm?: WorkerTrainerWasm,
+): void {
+  let wasmInstance: WorkerTrainerWasm | undefined = initialWasm;
 
   scope.onmessage = async (event: { readonly data: unknown }) => {
     const msg = event.data as ComputeWorkerInboundMessage;
@@ -196,9 +217,14 @@ export function attachComputeWorkerHost(scope: WorkerPortLike): void {
         handleComputeEvalBatch(wasmInstance, msg, scope);
       }
     } catch (err) {
-      wasmInstance?.resetBusy();
+      const poisoned = isComputeWasmPoisonedAfterError(wasmInstance, err);
+      if (poisoned) {
+        wasmInstance = undefined;
+      }
       scope.postMessage({
         type: "error",
+        jobId: "jobId" in msg ? msg.jobId : undefined,
+        poisoned,
         message: err instanceof Error ? err.message : String(err),
       });
     }
