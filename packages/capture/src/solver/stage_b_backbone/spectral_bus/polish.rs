@@ -12,7 +12,7 @@ use dnam_vm::{SonaVm, Tier};
 
 use super::builder::map_err;
 use super::uatt_gate::{
-    SpectralBusUattEvaluator, composite_uatt_score_db, pair_finite,
+    SpectralBusUattEvaluator, all_tiers_finite, composite_uatt_score_db,
     preserves_control_leverage_floors, should_commit_spectral_bus_uatt,
 };
 
@@ -153,18 +153,25 @@ fn try_update_best_polish(
     anchor: Option<&ControlLeverageAnchor>,
     pure_bus: bool,
     cand: SonaModelF64,
+    base_scores: [f64; 4],
     best_model: &mut SonaModelF64,
-    best_scores: &mut [f64; 2],
+    best_scores: &mut [f64; 4],
 ) -> Result<(), DnamError> {
     if !pure_bus && !preserves_control_leverage_floors(anchor, &cand) {
         return Ok(());
     }
-    let scores = gate_eval.eval_vm_lite_ultra_scores(&cand)?;
-    if pair_finite(scores)
-        && (scores[1] < best_scores[1]
-            || (scores[1] <= best_scores[1] + 0.02
-                && composite_uatt_score_db(scores) < composite_uatt_score_db(*best_scores)))
-    {
+    let scores = gate_eval.eval_vm_all_tier_scores(&cand)?;
+    if !all_tiers_finite(scores) {
+        return Ok(());
+    }
+    let cand_clears = should_commit_spectral_bus_uatt(scores, base_scores);
+    let best_clears = should_commit_spectral_bus_uatt(*best_scores, base_scores);
+    let better = (cand_clears && !best_clears)
+        || (cand_clears == best_clears
+            && (scores[3] < best_scores[3]
+                || (scores[3] <= best_scores[3] + 0.02
+                    && composite_uatt_score_db(scores) < composite_uatt_score_db(*best_scores))));
+    if better {
         *best_scores = scores;
         *best_model = cand;
     }
@@ -173,17 +180,17 @@ fn try_update_best_polish(
 
 /// Polishes `chosen` via exact least-squares nonlinear residual projection onto an idle `Arena 0`
 /// saturator lane when `chosen` trails `base_scores` within
-/// `SPECTRAL_BUS_POLISH_TRIGGER_MARGIN_DB` or `Ultra` exceeds
-/// `base_scores[1] + MAX_ULTRA_UATT_SCORE_REGRESSION_DB`.
+/// `SPECTRAL_BUS_POLISH_TRIGGER_MARGIN_DB` or any tier `0..4` exceeds
+/// `base_scores[t] + MAX_ULTRA_UATT_SCORE_REGRESSION_DB`.
 pub(super) fn polish_spectral_bus_nonlinear_residual(
     runner: &TrainRunner,
     gate_eval: &SpectralBusUattEvaluator<'_>,
     chosen: &SonaModelF64,
-    chosen_scores: [f64; 2],
-    base_scores: [f64; 2],
+    chosen_scores: [f64; 4],
+    base_scores: [f64; 4],
     pure_bus: bool,
     anchor: Option<&ControlLeverageAnchor>,
-) -> Result<Option<(SonaModelF64, [f64; 2])>, DnamError> {
+) -> Result<Option<(SonaModelF64, [f64; 4])>, DnamError> {
     let bus_gain = (super::DEDICATED_PRE_BAND_WEIGHT + super::DEDICATED_PRE_DIR_WEIGHT)
         * super::DEDICATED_ADAA_DRIVE;
     if bus_gain.abs() < 1.0e-9 {
@@ -254,6 +261,7 @@ pub(super) fn polish_spectral_bus_nonlinear_residual(
             anchor,
             pure_bus,
             cand.clone(),
+            base_scores,
             &mut best_model,
             &mut best_scores,
         )?;
@@ -286,6 +294,7 @@ pub(super) fn polish_spectral_bus_nonlinear_residual(
                 anchor,
                 pure_bus,
                 cand,
+                base_scores,
                 &mut best_model,
                 &mut best_scores,
             )?;
@@ -626,16 +635,16 @@ mod tests {
             let eval_host =
                 SpectralBusUattEvaluator::new(&pairs_host, 128, sr_host, None, true, false)
                     .unwrap();
-            let s_hyd = eval_host.eval_vm_lite_ultra_scores(&hyd_host).unwrap();
+            let s_hyd = eval_host.eval_vm_all_tier_scores(&hyd_host).unwrap();
             let (bl_h, _) = render_tier_host(&base_host, Tier::Lite);
             let (hl_h, _) = render_tier_host(&hyd_host, Tier::Lite);
             let (hu_h, _) = render_tier_host(&hyd_host, Tier::Ultra);
             let lite_h_db = nmse_db(&hl_h, &bl_h);
             let ultra_h_db = nmse_db(&hu_h, &tgt_l);
             assert!(
-                pair_finite(s_hyd)
+                all_tiers_finite(s_hyd)
                     && s_hyd[0] < -10.0
-                    && s_hyd[1] < 0.0
+                    && s_hyd[3] < 0.0
                     && lite_h_db < -30.0
                     && ultra_h_db < -30.0,
                 "off-48kHz ({sr_host} Hz) preserved_hybrid parity failed: s_hyd={s_hyd:?}, lite_nmse={lite_h_db:.2}dB, ultra_nmse={ultra_h_db:.2}dB"
@@ -689,7 +698,7 @@ mod tests {
         };
         let gate_eval =
             SpectralBusUattEvaluator::new(&pairs, warmup, sr, None, true, false).unwrap();
-        let base_scores = gate_eval.eval_vm_lite_ultra_scores(&base).unwrap();
+        let base_scores = gate_eval.eval_vm_all_tier_scores(&base).unwrap();
 
         let mut anchor = ControlLeverageAnchor::default();
         anchor.active_lane_mask[1] = true;
@@ -697,12 +706,12 @@ mod tests {
         anchor.lane_floor_readout_sq[1] = 0.25 * (0.14 * 0.14 * 2.0);
         anchor.anchor_weight = 0.05;
 
-        // 1. Direct polish probe on `!pure_bus` anchored model preserves anchor & never regresses Ultra > 0.25 dB.
+        // 1. Direct polish probe on `!pure_bus` anchored model preserves anchor & never regresses any tier > 0.25 dB.
         if let Some((pol_m, pol_s)) = polish_spectral_bus_nonlinear_residual(
             &runner,
             &gate_eval,
             &base,
-            [base_scores[0] + 0.5, base_scores[1] + 0.5],
+            base_scores.map(|v| v + 0.5),
             base_scores,
             false,
             Some(&anchor),
@@ -710,7 +719,9 @@ mod tests {
         .unwrap()
         {
             assert!(preserves_control_leverage_floors(Some(&anchor), &pol_m));
-            assert!(pol_s[1] <= base_scores[1] + SPECTRAL_BUS_MAX_ULTRA_REGRESS_DB);
+            for t in 0..4 {
+                assert!(pol_s[t] <= base_scores[t] + SPECTRAL_BUS_MAX_ULTRA_REGRESS_DB);
+            }
         }
 
         // 2. Degenerate polish with zero audio -> Ok(None).
@@ -723,7 +734,7 @@ mod tests {
         };
         let z_eval =
             SpectralBusUattEvaluator::new(&z_pairs, warmup, sr, None, true, false).unwrap();
-        let z_scores = z_eval.eval_vm_lite_ultra_scores(&base).unwrap();
+        let z_scores = z_eval.eval_vm_all_tier_scores(&base).unwrap();
         assert!(
             polish_spectral_bus_nonlinear_residual(
                 &runner,
@@ -739,7 +750,7 @@ mod tests {
         );
 
         // 3. Full `run_spectral_bus_uatt_gate` with anchor: preserves anchor floors if rejected or
-        //    hybrid-committed, and never regresses Ultra > 0.25 dB.
+        //    hybrid-committed, and never regresses any tier `0..4` > 0.25 dB.
         let mut gated = base.clone();
         let mut anchor_copy = anchor;
         let _ = run_spectral_bus_uatt_gate(
@@ -757,8 +768,10 @@ mod tests {
             },
         )
         .unwrap();
-        let after_scores = gate_eval.eval_vm_lite_ultra_scores(&gated).unwrap();
-        assert!(after_scores[1] <= base_scores[1] + SPECTRAL_BUS_MAX_ULTRA_REGRESS_DB);
+        let after_scores = gate_eval.eval_vm_all_tier_scores(&gated).unwrap();
+        for t in 0..4 {
+            assert!(after_scores[t] <= base_scores[t] + SPECTRAL_BUS_MAX_ULTRA_REGRESS_DB);
+        }
         assert!(preserves_control_leverage_floors(
             Some(&anchor_copy),
             &gated

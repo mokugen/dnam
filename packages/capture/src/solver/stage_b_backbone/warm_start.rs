@@ -6,8 +6,9 @@ use dnam_engine::schema::DnamError;
 use dnam_train::perceptual::{UattRepeatabilityBaseline, is_phase_coherent};
 use dnam_train::solver::StereoTrainingPairs;
 use dnam_train::solver::pass3_varpro::cond_metric::{
-    NestedUattEvalConfig, compute_stat_digest_from_gram, eval_nested_uatt_accept_obj_db,
-    macro_capsule_len, max_tier_for_quads, should_commit_pass3_warm_start,
+    NestedUattEvalConfig, PASS3_MAX_TIER_REGRESS_DB, compute_stat_digest_from_gram,
+    eval_nested_uatt_scores_db, macro_capsule_len, max_tier_for_quads,
+    should_commit_pass3_warm_start,
 };
 use dnam_train::{
     ControlLeverageAnchor, Pass3VarProOptions, SonaModelF64, TrainRunner, decode_dnam_bin_to_model,
@@ -20,7 +21,40 @@ use super::spectral_bus::preserves_control_leverage_floors;
 use super::stat_helpers::{build_stereo_buffers, map_stage_err, serialize_v3_stat_chunk_ultra};
 
 const ANCHOR_READOUT_HARD_FLOOR_RATIO: f64 = 0.25;
-const _: () = assert!(ANCHOR_READOUT_HARD_FLOOR_RATIO == 0.25);
+const PASS3_PARETO_COMPOSITE_GAIN_SCALE: f64 = 0.25;
+const PASS3_PARETO_COMPOSITE_GAIN_CAP_DB: f64 = 4.0;
+const _: () = assert!(
+    ANCHOR_READOUT_HARD_FLOOR_RATIO == 0.25
+        && PASS3_PARETO_COMPOSITE_GAIN_SCALE == 0.25
+        && PASS3_PARETO_COMPOSITE_GAIN_CAP_DB == 4.0
+);
+
+#[inline]
+#[must_use]
+fn should_commit_pass3_warm_start_pareto(
+    pre_accept_obj: f64,
+    cand_accept_obj: f64,
+    pre_tiers: &[f64; 4],
+    cand_tiers: &[f64; 4],
+    max_tier: usize,
+    pre_cond: f64,
+    post_cond: f64,
+) -> bool {
+    if !should_commit_pass3_warm_start(pre_accept_obj, cand_accept_obj, pre_cond, post_cond) {
+        return false;
+    }
+    let composite_gain_db = if pre_accept_obj.is_finite() && cand_accept_obj.is_finite() {
+        (pre_accept_obj - cand_accept_obj).clamp(0.0, PASS3_PARETO_COMPOSITE_GAIN_CAP_DB)
+    } else {
+        0.0
+    };
+    let max_tier_regress_db =
+        PASS3_MAX_TIER_REGRESS_DB + PASS3_PARETO_COMPOSITE_GAIN_SCALE * composite_gain_db;
+    (0..=max_tier.min(3)).all(|t| {
+        cand_tiers[t].is_finite()
+            && (!pre_tiers[t].is_finite() || cand_tiers[t] <= pre_tiers[t] + max_tier_regress_db)
+    })
+}
 
 /// Outcome of [`Pass3WarmStartGate::apply`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -126,24 +160,28 @@ impl Pass3WarmStartGate<'_> {
             target_l: &self.pairs.target_l[..n_macro],
             target_r: &self.pairs.target_r[..n_macro],
         };
+        let max_tier = max_tier_for_quads(self.active_quads.clamp(1, 10));
         let eval_cfg = NestedUattEvalConfig {
             warmup: self.warmup,
             repeatability: self.repeatability,
             single_input: self.single_input,
             is_stereo: self.is_stereo,
-            max_tier: max_tier_for_quads(self.active_quads.clamp(1, 10)),
+            max_tier,
         };
-        let pre_accept_obj =
-            eval_nested_uatt_accept_obj_db(self.runner, &pre_model, &macro_pairs, eval_cfg)
+        let (pre_accept_obj, pre_tiers) =
+            eval_nested_uatt_scores_db(self.runner, &pre_model, &macro_pairs, eval_cfg)
                 .map_err(map_stage_err)?;
-        let cand_accept_obj =
-            eval_nested_uatt_accept_obj_db(self.runner, model, &macro_pairs, eval_cfg)
+        let (cand_accept_obj, cand_tiers) =
+            eval_nested_uatt_scores_db(self.runner, model, &macro_pairs, eval_cfg)
                 .map_err(map_stage_err)?;
 
         let committed = preserves_control_leverage_floors(self.control_leverage_anchor, model)
-            && should_commit_pass3_warm_start(
+            && should_commit_pass3_warm_start_pareto(
                 pre_accept_obj,
                 cand_accept_obj,
+                &pre_tiers,
+                &cand_tiers,
+                max_tier,
                 report.pre_readout_cond_number,
                 report.post_readout_cond_number,
             );
@@ -312,10 +350,48 @@ mod tests {
         assert!(out_commit.pre_cond_number.is_finite() && out_commit.pre_cond_number >= 1.0);
         assert!(out_commit.post_cond_number.is_finite() && out_commit.post_cond_number >= 1.0);
 
-        // 3. Reject decision gate enforces strict rollback semantics when candidate regresses.
-        assert!(!should_commit_pass3_warm_start(-20.0, -19.8, 12.0, 12.0));
-        assert!(!should_commit_pass3_warm_start(-20.0, -19.95, 10.0, 15.0));
-        assert!(should_commit_pass3_warm_start(-20.0, -19.95, 25.0, 12.0));
+        // 3. Bounded Pareto decision gate blocks small-gain single-tier collapses (`+0.5 dB` when
+        //    composite gains `0.1 dB`), allows large multi-tier Pareto repairs (`-5.0 dB` composite
+        //    recovering broken lower tiers with `+0.49 dB` on one tier), and preserves rollback.
+        let pre_t = [-20.0; 4];
+        assert!(!should_commit_pass3_warm_start_pareto(
+            -20.0, -19.8, &pre_t, &pre_t, 3, 12.0, 12.0
+        ));
+        assert!(!should_commit_pass3_warm_start_pareto(
+            -20.0, -19.95, &pre_t, &pre_t, 3, 10.0, 15.0
+        ));
+        assert!(should_commit_pass3_warm_start_pareto(
+            -20.0, -19.95, &pre_t, &pre_t, 3, 25.0, 12.0
+        ));
+        // Small composite gain (`0.1 dB`) rejects `+0.5 dB` regression on `Full` / `Pro` (`cap = 0.275 dB`).
+        assert!(!should_commit_pass3_warm_start_pareto(
+            -20.0,
+            -20.1,
+            &pre_t,
+            &[-20.2, -19.50, -20.2, -20.2],
+            3,
+            12.0,
+            12.0
+        ));
+        assert!(!should_commit_pass3_warm_start_pareto(
+            -20.0,
+            -20.1,
+            &pre_t,
+            &[-20.2, -20.1, -19.50, -20.2],
+            3,
+            12.0,
+            12.0
+        ));
+        // Large composite repair (`-5.0 dB` composite gain -> cap `1.25 dB`) allows `+0.49 dB` on one tier.
+        assert!(should_commit_pass3_warm_start_pareto(
+            11.18,
+            6.13,
+            &[3.89, 15.21, 16.15, 8.80],
+            &[1.94, 4.10, 5.24, 9.29],
+            3,
+            12.0,
+            12.0
+        ));
     }
 
     #[test]

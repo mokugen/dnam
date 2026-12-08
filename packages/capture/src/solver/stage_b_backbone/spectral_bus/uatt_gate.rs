@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs, missing_debug_implementations)]
-//! Repeatability-aware `8-Domain` composite `(Lite, Ultra)` `UattScore` gating and
+//! Repeatability-aware `8-Domain` 4-tier composite `UattScore` gating and
 //! `ControlLeverageAnchor` floor helpers for `spectral_bus` (`ADR-0029` Pillar 5).
 
 use dnam_engine::schema::DnamError;
@@ -20,13 +20,11 @@ use dnam_vm::{SonaVm, Tier};
 
 use super::builder::map_err;
 
-/// Normalized `Lite` composite weight (`0.15 / 0.55`, matching `TIER_WEIGHTS[0]`).
-pub(super) const SPECTRAL_BUS_LITE_WEIGHT: f64 = 0.15 / 0.55;
-/// Normalized `Ultra` composite weight (`0.40 / 0.55`, matching `TIER_WEIGHTS[3]`).
-pub(super) const SPECTRAL_BUS_ULTRA_WEIGHT: f64 = 0.40 / 0.55;
-/// Parsimony tolerance in composite `UattScore_dB` favoring pure `Arena 0` spectral bus over hybrid.
+/// Canonical 4-tier composite weights `[Lite, Full, Pro, Ultra]` (`dnam_train::MATRYOSHKA_TIER_WEIGHTS`).
+pub(super) const SPECTRAL_BUS_TIER_WEIGHTS: [f64; 4] = [0.15, 0.20, 0.25, 0.40];
+/// Parsimony tolerance in `UattScore_dB` favoring pure `Arena 0` spectral bus over hybrid.
 pub(super) const SPECTRAL_BUS_PURE_PARSIMONY_TOL_DB: f64 = 0.50;
-/// Maximum allowed `Ultra` `UattScore_dB` regression (`ADR-0029` §2.1).
+/// Maximum allowed per-tier `UattScore_dB` regression (`ADR-0029` §2.1).
 pub(super) const SPECTRAL_BUS_MAX_ULTRA_REGRESS_DB: f64 = MAX_ULTRA_UATT_SCORE_REGRESSION_DB;
 /// Composite `UattScore_dB` margin above `base` within which nonlinear residual polish still runs.
 const SPECTRAL_BUS_POLISH_TRIGGER_MARGIN_DB: f64 = 3.0;
@@ -38,7 +36,17 @@ const ANCHOR_INIT_WEIGHT: f64 = 0.05;
 const ANCHOR_HARD_FLOOR_RATIO: f64 = 0.25;
 
 const _: () = assert!(
-    (SPECTRAL_BUS_LITE_WEIGHT + SPECTRAL_BUS_ULTRA_WEIGHT - 1.0).abs() < 1.0e-12
+    SPECTRAL_BUS_TIER_WEIGHTS[0] > 0.0
+        && SPECTRAL_BUS_TIER_WEIGHTS[1] > 0.0
+        && SPECTRAL_BUS_TIER_WEIGHTS[2] > 0.0
+        && SPECTRAL_BUS_TIER_WEIGHTS[3] > 0.0
+        && (SPECTRAL_BUS_TIER_WEIGHTS[0]
+            + SPECTRAL_BUS_TIER_WEIGHTS[1]
+            + SPECTRAL_BUS_TIER_WEIGHTS[2]
+            + SPECTRAL_BUS_TIER_WEIGHTS[3]
+            - 1.0)
+            .abs()
+            < 1.0e-12
         && SPECTRAL_BUS_PURE_PARSIMONY_TOL_DB > 0.0
         && SPECTRAL_BUS_MAX_ULTRA_REGRESS_DB == 0.25
         && SPECTRAL_BUS_POLISH_TRIGGER_MARGIN_DB > 0.0
@@ -47,7 +55,7 @@ const _: () = assert!(
         && ANCHOR_FLOOR_MIN < ANCHOR_FLOOR_MAX
 );
 
-/// Repeatability-aware composite `(Lite, Ultra)` `UattScore` evaluator bound to `StarCenter` target audio.
+/// Repeatability-aware 4-tier composite `UattScore` evaluator bound to `StarCenter` target audio.
 pub(super) struct SpectralBusUattEvaluator<'a> {
     pub(super) pairs: &'a StereoTrainingPairs<'a>,
     pub(super) aligned_len: usize,
@@ -100,12 +108,12 @@ impl<'a> SpectralBusUattEvaluator<'a> {
         })
     }
 
-    /// Evaluates `[Lite, Ultra]` deterministic `SonaVm` renders via `eval_forward_snapshot` +
-    /// `uatt_score_db`.
-    pub(super) fn eval_vm_lite_ultra_scores(
+    /// Evaluates `[Lite, Full, Pro, Ultra]` deterministic `SonaVm` renders via
+    /// `eval_forward_snapshot` + `uatt_score_db`.
+    pub(super) fn eval_vm_all_tier_scores(
         &self,
         model: &SonaModelF64,
-    ) -> Result<[f64; 2], DnamError> {
+    ) -> Result<[f64; 4], DnamError> {
         let n = self.aligned_len;
         let bin = encode_model_to_dnam_bin(
             model,
@@ -122,8 +130,11 @@ impl<'a> SpectralBusUattEvaluator<'a> {
         let probe = all_active_probe_weights(self.is_stereo);
         let need_bands = probe.needs_bands() && active_mask[1..].iter().any(|&a| a);
 
-        let mut scores = [f64::INFINITY; 2];
-        for (idx, tier) in [Tier::Lite, Tier::Ultra].into_iter().enumerate() {
+        let mut scores = [f64::INFINITY; 4];
+        for (idx, tier) in [Tier::Lite, Tier::Full, Tier::Pro, Tier::Ultra]
+            .into_iter()
+            .enumerate()
+        {
             let mut vm = SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(
                 &bin,
                 tier,
@@ -150,48 +161,67 @@ impl<'a> SpectralBusUattEvaluator<'a> {
     }
 }
 
-/// Computes normalized `(Lite, Ultra)` composite `UattScore_dB`.
+/// Computes normalized `[Lite, Full, Pro, Ultra]` composite `UattScore_dB`.
 #[inline]
 #[must_use]
-pub(super) fn composite_uatt_score_db(scores: [f64; 2]) -> f64 {
-    SPECTRAL_BUS_LITE_WEIGHT * scores[0] + SPECTRAL_BUS_ULTRA_WEIGHT * scores[1]
+pub(super) fn composite_uatt_score_db(scores: [f64; 4]) -> f64 {
+    SPECTRAL_BUS_TIER_WEIGHTS[0] * scores[0]
+        + SPECTRAL_BUS_TIER_WEIGHTS[1] * scores[1]
+        + SPECTRAL_BUS_TIER_WEIGHTS[2] * scores[2]
+        + SPECTRAL_BUS_TIER_WEIGHTS[3] * scores[3]
 }
 
 #[inline]
 #[must_use]
-pub(super) fn pair_finite(scores: [f64; 2]) -> bool {
-    scores[0].is_finite() && scores[1].is_finite()
+pub(super) fn all_tiers_finite(scores: [f64; 4]) -> bool {
+    scores.into_iter().all(f64::is_finite)
 }
 
 /// Returns `true` iff pure `Arena 0` spectral bus `cand1` should be preferred over `best_hybrid`
-/// (`composite(cand1) <= composite(best_hybrid) + 0.50` and `cand1[Ultra] <= best_hybrid[Ultra] + 0.50`).
+/// (`composite(cand1) <= composite(best_hybrid) + 0.50` and `cand1[t] <= best_hybrid[t] + 0.50`
+/// for all `t in 0..4`).
 #[inline]
 #[must_use]
-pub(super) fn should_prefer_pure_uatt(cand1: [f64; 2], best_hybrid: [f64; 2]) -> bool {
-    if !pair_finite(cand1) {
+pub(super) fn should_prefer_pure_uatt(cand1: [f64; 4], best_hybrid: [f64; 4]) -> bool {
+    if !all_tiers_finite(cand1) {
         return false;
     }
-    if !pair_finite(best_hybrid) {
+    if !all_tiers_finite(best_hybrid) {
         return true;
     }
     composite_uatt_score_db(cand1)
         <= composite_uatt_score_db(best_hybrid) + SPECTRAL_BUS_PURE_PARSIMONY_TOL_DB
-        && cand1[1] <= best_hybrid[1] + SPECTRAL_BUS_PURE_PARSIMONY_TOL_DB
+        && (0..4).all(|t| cand1[t] <= best_hybrid[t] + SPECTRAL_BUS_PURE_PARSIMONY_TOL_DB)
 }
 
-/// Returns `true` iff `chosen` improves composite `(Lite, Ultra)` `UattScore_dB` relative to `base`
-/// without regressing `Ultra` beyond `SPECTRAL_BUS_MAX_ULTRA_REGRESS_DB` (`0.25 dB`).
+/// Returns `true` iff `cand` should be chosen over `cur` under the 4-tier non-regression gate
+/// relative to `base`: gate-passing candidates always beat gate-failing ones before comparing
+/// finite 4-tier composite `UattScore_dB`.
 #[inline]
 #[must_use]
-pub(super) fn should_commit_spectral_bus_uatt(chosen: [f64; 2], base: [f64; 2]) -> bool {
-    if !pair_finite(chosen) {
+pub(super) fn should_prefer_candidate_uatt(cand: [f64; 4], cur: [f64; 4], base: [f64; 4]) -> bool {
+    let cand_ok = should_commit_spectral_bus_uatt(cand, base);
+    let cur_ok = should_commit_spectral_bus_uatt(cur, base);
+    (cand_ok && !cur_ok)
+        || (cand_ok == cur_ok
+            && all_tiers_finite(cand)
+            && (!all_tiers_finite(cur)
+                || composite_uatt_score_db(cand) < composite_uatt_score_db(cur)))
+}
+
+/// Returns `true` iff `chosen` improves 4-tier composite `UattScore_dB` relative to `base` without
+/// regressing any tier `0..4` beyond `SPECTRAL_BUS_MAX_ULTRA_REGRESS_DB` (`0.25 dB`).
+#[inline]
+#[must_use]
+pub(super) fn should_commit_spectral_bus_uatt(chosen: [f64; 4], base: [f64; 4]) -> bool {
+    if !all_tiers_finite(chosen) {
         return false;
     }
-    if !pair_finite(base) {
+    if !all_tiers_finite(base) {
         return true;
     }
     composite_uatt_score_db(chosen) < composite_uatt_score_db(base)
-        && chosen[1] <= base[1] + SPECTRAL_BUS_MAX_ULTRA_REGRESS_DB
+        && (0..4).all(|t| chosen[t] <= base[t] + SPECTRAL_BUS_MAX_ULTRA_REGRESS_DB)
 }
 
 /// Computes `(adaa_drive^2 + out_gain^2, sum_{col=0..12} w_ro[lane][col]^2)` for `Arena 0` `lane`.
@@ -285,16 +315,16 @@ pub(crate) struct SpectralBusRepeatabilityOpts<'a> {
 
 #[inline]
 #[must_use]
-fn should_try_polish(scores: [f64; 2], base_scores: [f64; 2]) -> bool {
-    pair_finite(scores)
-        && pair_finite(base_scores)
+fn should_try_polish(scores: [f64; 4], base_scores: [f64; 4]) -> bool {
+    all_tiers_finite(scores)
+        && all_tiers_finite(base_scores)
         && composite_uatt_score_db(scores)
             <= composite_uatt_score_db(base_scores) + SPECTRAL_BUS_POLISH_TRIGGER_MARGIN_DB
 }
 
 /// Executes candidate solving (`cand1` pure bus, `best_hybrid` with anchored-lane exclusion,
-/// and `zero_sum_hybrid` fallback on quiet lanes) and commits onto `model` iff composite
-/// `(Lite, Ultra)` `UattScore` improves without violating `MAX_ULTRA_UATT_SCORE_REGRESSION_DB`
+/// and `zero_sum_hybrid` fallback on quiet lanes) and commits onto `model` iff 4-tier composite
+/// `UattScore` improves without violating `MAX_ULTRA_UATT_SCORE_REGRESSION_DB` on any tier `0..4`
 /// or `ControlLeverageAnchor` floors.
 pub(super) fn run_spectral_bus_uatt_gate(
     runner: &dnam_train::TrainRunner,
@@ -311,7 +341,7 @@ pub(super) fn run_spectral_bus_uatt_gate(
         opts.single_input,
         opts.is_stereo,
     )?;
-    let base_scores = gate_eval.eval_vm_lite_ultra_scores(model)?;
+    let base_scores = gate_eval.eval_vm_all_tier_scores(model)?;
     let cand1 = super::builder::solve_spectral_bus_model(
         runner,
         model,
@@ -322,12 +352,12 @@ pub(super) fn run_spectral_bus_uatt_gate(
         opts.skip_spectral_refine,
         None,
     )?;
-    let scores1 = gate_eval.eval_vm_lite_ultra_scores(&cand1)?;
+    let scores1 = gate_eval.eval_vm_all_tier_scores(&cand1)?;
     let excluded_mask = opts
         .control_leverage_anchor
         .as_deref()
         .map(|a| &a.active_lane_mask);
-    let mut best_preserved: Option<(SonaModelF64, [f64; 2])> = None;
+    let mut best_preserved: Option<(SonaModelF64, [f64; 4])> = None;
     for zero_direct_s2_hp in [true, false] {
         if let Some(cand_p) = super::preserved_hybrid::solve_preserved_spectral_bus_hybrid(
             runner,
@@ -342,21 +372,14 @@ pub(super) fn run_spectral_bus_uatt_gate(
                 opts.control_leverage_anchor.as_deref(),
                 &cand_p,
             ) {
-                gate_eval.eval_vm_lite_ultra_scores(&cand_p)?
+                gate_eval.eval_vm_all_tier_scores(&cand_p)?
             } else {
-                [f64::INFINITY; 2]
+                [f64::INFINITY; 4]
             };
             let take = match best_preserved {
                 None => true,
                 Some((_, cur_scores)) => {
-                    let cand_ok = should_commit_spectral_bus_uatt(cand_scores, base_scores);
-                    let cur_ok = should_commit_spectral_bus_uatt(cur_scores, base_scores);
-                    (cand_ok && !cur_ok)
-                        || (cand_ok == cur_ok
-                            && pair_finite(cand_scores)
-                            && (!pair_finite(cur_scores)
-                                || composite_uatt_score_db(cand_scores)
-                                    < composite_uatt_score_db(cur_scores)))
+                    should_prefer_candidate_uatt(cand_scores, cur_scores, base_scores)
                 }
             };
             if take {
@@ -381,16 +404,13 @@ pub(super) fn run_spectral_bus_uatt_gate(
         opts.control_leverage_anchor.as_deref(),
         &varpro_hybrid,
     ) {
-        gate_eval.eval_vm_lite_ultra_scores(&varpro_hybrid)?
+        gate_eval.eval_vm_all_tier_scores(&varpro_hybrid)?
     } else {
-        [f64::INFINITY; 2]
+        [f64::INFINITY; 4]
     };
     let (best_hybrid, best_hybrid_scores) = match best_preserved {
         Some((p_model, p_scores))
-            if pair_finite(p_scores)
-                && (!pair_finite(varpro_scores)
-                    || composite_uatt_score_db(p_scores)
-                        < composite_uatt_score_db(varpro_scores)) =>
+            if should_prefer_candidate_uatt(p_scores, varpro_scores, base_scores) =>
         {
             (p_model, p_scores)
         }
@@ -492,11 +512,11 @@ mod tests {
             .expect("evaluator builds");
         let mut base_model = SonaModelF64::new(sr);
         base_model.direct_s2_u_gain = [0.2, 0.2];
-        let base_scores = eval.eval_vm_lite_ultra_scores(&base_model).unwrap();
+        let base_scores = eval.eval_vm_all_tier_scores(&base_model).unwrap();
 
         let mut improved_model = base_model.clone();
         improved_model.direct_s2_u_gain = [0.8, 0.8];
-        let cand_scores = eval.eval_vm_lite_ultra_scores(&improved_model).unwrap();
+        let cand_scores = eval.eval_vm_all_tier_scores(&improved_model).unwrap();
         assert!(
             should_commit_spectral_bus_uatt(cand_scores, base_scores),
             "improved spectral bus must commit: cand={cand_scores:?}, base={base_scores:?}"
@@ -515,31 +535,101 @@ mod tests {
             ..UattDomainRawLoss::default()
         };
         let active = [true; N_DUAL_DOMAINS];
-        let base_pair = [
+        let base_all = [
             uatt_score_db(Tier::Lite, &base_raw, active),
+            uatt_score_db(Tier::Full, &base_raw, active),
+            uatt_score_db(Tier::Pro, &base_raw, active),
             uatt_score_db(Tier::Ultra, &base_raw, active),
         ];
-        let cand_pair = [
+        let cand_all = [
             uatt_score_db(Tier::Lite, &cand_raw, active),
+            uatt_score_db(Tier::Full, &cand_raw, active),
+            uatt_score_db(Tier::Pro, &cand_raw, active),
             uatt_score_db(Tier::Ultra, &cand_raw, active),
         ];
         assert!(
-            should_commit_spectral_bus_uatt(cand_pair, base_pair),
-            "net >10 dB UattScore improvement must commit despite auxiliary dyn drift: cand={cand_pair:?}, base={base_pair:?}"
+            should_commit_spectral_bus_uatt(cand_all, base_all),
+            "net >10 dB UattScore improvement must commit despite auxiliary dyn drift: cand={cand_all:?}, base={base_all:?}"
         );
 
-        let regressed_ultra = [base_pair[0] - 3.0, base_pair[1] + 0.30];
+        let regressed_ultra = [
+            base_all[0] - 3.0,
+            base_all[1] - 2.0,
+            base_all[2] - 2.0,
+            base_all[3] + 0.30,
+        ];
         assert!(
-            !should_commit_spectral_bus_uatt(regressed_ultra, base_pair),
+            !should_commit_spectral_bus_uatt(regressed_ultra, base_all),
             "Ultra regression > 0.25 dB must reject commit"
         );
-        assert!(should_prefer_pure_uatt(
-            [cand_pair[0] + 0.3, cand_pair[1] + 0.3],
-            cand_pair
+        let regressed_full = [
+            base_all[0] - 3.0,
+            base_all[1] + 0.30,
+            base_all[2] - 2.0,
+            base_all[3] - 3.0,
+        ];
+        assert!(
+            !should_commit_spectral_bus_uatt(regressed_full, base_all),
+            "Full regression > 0.25 dB must reject commit even when Lite and Ultra improve"
+        );
+        let regressed_pro = [
+            base_all[0] - 3.0,
+            base_all[1] - 2.0,
+            base_all[2] + 0.30,
+            base_all[3] - 3.0,
+        ];
+        assert!(
+            !should_commit_spectral_bus_uatt(regressed_pro, base_all),
+            "Pro regression > 0.25 dB must reject commit even when Lite and Ultra improve"
+        );
+        assert!(should_prefer_pure_uatt(cand_all.map(|v| v + 0.3), cand_all));
+        assert!(!should_prefer_pure_uatt(
+            [cand_all[0], cand_all[1] + 0.8, cand_all[2], cand_all[3]],
+            cand_all
         ));
         assert!(!should_prefer_pure_uatt(
-            [cand_pair[0], cand_pair[1] + 0.8],
-            cand_pair
+            [cand_all[0], cand_all[1], cand_all[2], cand_all[3] + 0.8],
+            cand_all
+        ));
+
+        // Gate-aware hybrid selection (`best_preserved` vs `varpro_hybrid`): `best_preserved`
+        // passes the 4-tier non-regression gate while `varpro_hybrid` achieves lower composite
+        // yet violates +0.25 dB on Full/Pro — must prefer `best_preserved`.
+        let base_hybrid = [-10.0, -10.0, -10.0, -10.0];
+        let best_preserved = [-12.0, -10.1, -10.1, -12.0];
+        let varpro_hybrid_bad_full = [-14.0, -9.70, -10.5, -14.0];
+        let varpro_hybrid_bad_pro = [-14.0, -10.5, -9.70, -14.0];
+        assert!(should_commit_spectral_bus_uatt(best_preserved, base_hybrid));
+        assert!(!should_commit_spectral_bus_uatt(
+            varpro_hybrid_bad_full,
+            base_hybrid
+        ));
+        assert!(!should_commit_spectral_bus_uatt(
+            varpro_hybrid_bad_pro,
+            base_hybrid
+        ));
+        assert!(
+            composite_uatt_score_db(varpro_hybrid_bad_full)
+                < composite_uatt_score_db(best_preserved)
+        );
+        assert!(
+            composite_uatt_score_db(varpro_hybrid_bad_pro)
+                < composite_uatt_score_db(best_preserved)
+        );
+        assert!(should_prefer_candidate_uatt(
+            best_preserved,
+            varpro_hybrid_bad_full,
+            base_hybrid
+        ));
+        assert!(should_prefer_candidate_uatt(
+            best_preserved,
+            varpro_hybrid_bad_pro,
+            base_hybrid
+        ));
+        assert!(!should_prefer_candidate_uatt(
+            varpro_hybrid_bad_full,
+            best_preserved,
+            base_hybrid
         ));
     }
 
@@ -637,9 +727,9 @@ mod tests {
             target_r: &tgt_l,
         };
         let eval = SpectralBusUattEvaluator::new(&pairs, warmup, sr, None, true, false).unwrap();
-        let pre_scores = eval.eval_vm_lite_ultra_scores(&base).unwrap();
+        let pre_scores = eval.eval_vm_all_tier_scores(&base).unwrap();
         assert!(
-            pre_scores[1] < -20.0,
+            pre_scores[3] < -20.0,
             "expected strong base pre={pre_scores:?}"
         );
 
@@ -661,11 +751,13 @@ mod tests {
                 },
             )
             .unwrap();
-            let post_scores = eval.eval_vm_lite_ultra_scores(&after).unwrap();
-            assert!(
-                post_scores[1] <= pre_scores[1] + SPECTRAL_BUS_MAX_ULTRA_REGRESS_DB,
-                "spectral_bus committed an Ultra UattScore regression (skip_refine={skip_refine})! committed={committed} pre={pre_scores:?} post={post_scores:?}"
-            );
+            let post_scores = eval.eval_vm_all_tier_scores(&after).unwrap();
+            for (ti, (&post_t, &pre_t)) in post_scores.iter().zip(pre_scores.iter()).enumerate() {
+                assert!(
+                    post_t <= pre_t + SPECTRAL_BUS_MAX_ULTRA_REGRESS_DB,
+                    "spectral_bus committed a tier {ti} UattScore regression (skip_refine={skip_refine})! committed={committed} pre={pre_scores:?} post={post_scores:?}"
+                );
+            }
         }
     }
 }
