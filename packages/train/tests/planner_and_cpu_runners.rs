@@ -90,6 +90,10 @@ fn test_planner_profiles_wgsl_manifest_and_browser_helper() {
         num_stems: 16,
         include_adjoint: true,
     };
+    assert_eq!(BROWSER_WEBGPU_BUDGET_BYTES, 1_536 * 1024 * 1024);
+    assert_eq!(CPU_WASM_BUDGET_BYTES, 512 * 1024 * 1024);
+    assert_eq!(DESKTOP_CAPSULE_BUDGET_BYTES, 512 * 1024 * 1024);
+
     let b_plan = plan_core_scan_execution(large, MemoryBudgetProfile::BrowserWebGpu, None).unwrap();
     assert_eq!(b_plan.mode, ExecutionMode::Streamed);
     assert!(b_plan.footprints.max_single_binding_bytes <= MAX_WEBGPU_BINDING_BYTES);

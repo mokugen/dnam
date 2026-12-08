@@ -16,10 +16,10 @@ pub const WAVE_STREAMING_MAX_FRAMES: usize = 64 * TILE_FRAMES;
 
 /// Strict WebGPU storage buffer single-binding cap (`128 MiB`).
 pub const MAX_WEBGPU_BINDING_BYTES: u64 = 128 * 1024 * 1024;
-/// Combined host+device memory ceiling in browser WebGPU workers (`256 MiB`).
-pub const BROWSER_WEBGPU_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
-/// CPU SIMD fallback budget ceiling in WASM/resource-constrained workers (`64 MiB`).
-pub const CPU_WASM_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+/// Combined host+device memory ceiling in browser WebGPU workers (`1.5 GiB`).
+pub const BROWSER_WEBGPU_BUDGET_BYTES: u64 = 1_536 * 1024 * 1024;
+/// CPU SIMD fallback budget ceiling in WASM/resource-constrained workers (`512 MiB`).
+pub const CPU_WASM_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
 /// Desktop capsule solve memory ceiling (`512 MiB`).
 pub const DESKTOP_CAPSULE_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
 /// Default native host streaming memory ceiling (`4 GiB`).
@@ -38,15 +38,16 @@ const _: () = assert!(
 );
 const _: () = assert!(STREAMED_CKPT_EXTRA_TILES == 2);
 const _: () = assert!(MAX_WEBGPU_BINDING_BYTES == 134_217_728);
+const _: () = assert!(CPU_WASM_BUDGET_BYTES <= DESKTOP_CAPSULE_BUDGET_BYTES);
 const _: () = assert!(CPU_WASM_BUDGET_BYTES < BROWSER_WEBGPU_BUDGET_BYTES);
-const _: () = assert!(BROWSER_WEBGPU_BUDGET_BYTES < DESKTOP_CAPSULE_BUDGET_BYTES);
+const _: () = assert!(BROWSER_WEBGPU_BUDGET_BYTES < STREAMING_HOST_DEFAULT_BUDGET_BYTES);
 
 /// Target memory envelope driving 2-D batching vs streaming selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemoryBudgetProfile {
-    /// Browser WebGPU worker (`<= 128 MiB` per binding, `<= 256 MiB` total).
+    /// Browser WebGPU worker (`<= 128 MiB` per binding, `<= 1.5 GiB` total).
     BrowserWebGpu,
-    /// CPU SIMD fallback (`< 64 MiB` total workspace).
+    /// CPU SIMD fallback (`<= 512 MiB` total workspace).
     CpuWasmFallback,
     /// Desktop capsule trainer (`<= 128 MiB` per binding, `<= 512 MiB` total).
     DesktopCapsule,
@@ -370,7 +371,7 @@ mod tests {
             include_adjoint: true,
         };
         let plan_stream = plan_core_scan_execution(large, MemoryBudgetProfile::BrowserWebGpu, None)
-            .expect("large workload must stream within 128 MiB binding / 256 MiB total");
+            .expect("large workload must stream within 128 MiB binding / 1.5 GiB total");
         assert_eq!(plan_stream.mode, ExecutionMode::Streamed);
         assert_eq!(plan_stream.time_block_frames % TILE_FRAMES, 0);
         assert_eq!(
@@ -381,7 +382,7 @@ mod tests {
         assert!(plan_stream.footprints.peak_total_bytes <= BROWSER_WEBGPU_BUDGET_BYTES);
 
         let cpu_plan = plan_core_scan_execution(large, MemoryBudgetProfile::CpuWasmFallback, None)
-            .expect("large workload must fit < 64 MiB CPU fallback");
+            .expect("large workload must fit <= 512 MiB CPU fallback");
         assert!(cpu_plan.footprints.peak_total_bytes <= CPU_WASM_BUDGET_BYTES);
 
         let host_plan = plan_core_scan_execution(
@@ -500,7 +501,7 @@ mod tests {
                 workload,
                 MemoryBudgetProfile::BrowserWebGpu,
                 Some(MAX_WEBGPU_BINDING_BYTES),
-            ).expect("planner must find a valid schedule under 128 MiB / 256 MiB");
+            ).expect("planner must find a valid schedule under 128 MiB / 1.5 GiB");
             prop_assert!(plan.footprints.max_single_binding_bytes <= MAX_WEBGPU_BINDING_BYTES);
             prop_assert!(plan.footprints.peak_total_bytes <= BROWSER_WEBGPU_BUDGET_BYTES);
             if matches!(plan.mode, ExecutionMode::Streamed) {
