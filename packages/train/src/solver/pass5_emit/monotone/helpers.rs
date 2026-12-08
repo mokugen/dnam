@@ -722,4 +722,61 @@ mod tests {
             assert_eq!(state.final_bundle.renders[k], full_bdl.renders[k]);
         }
     }
+
+    #[test]
+    fn test_isolate_tier_delta_with_nonzero_model_delta_band_keeps_lite_full_bit_identical() {
+        use dnam_vm::math::DefaultMathBackend;
+        use dnam_vm::{SonaVm, Tier};
+
+        let sr = 48_000.0_f64;
+        let n = 256_usize;
+        let in_l: Vec<f32> = (0..n)
+            .map(|i| 0.35 * ((i as f32) * 0.11).sin() + if i == 0 { 0.5 } else { 0.0 })
+            .collect();
+        let in_r: Vec<f32> = (0..n).map(|i| 0.30 * ((i as f32) * 0.17).cos()).collect();
+
+        let mut model = SonaModelF64::new(sr);
+        model.active_fir_taps = 48;
+        model.pre_conv_u_gain = [1.0, 1.0];
+        model.direct_s2_u_gain = [0.25, 0.25];
+        model.fir_l[5] = 0.45;
+        model.fir_l[20] = 0.123_456_7;
+        model.fir_r[8] = -0.35;
+        // Regressive nonzero Full delta band taps in [32..48].
+        model.fir_l[36] = 0.85;
+        model.fir_r[40] = -0.65;
+        materialize_tier_overrides(&mut model);
+        model.prefix_override_needed = [false; 4];
+
+        isolate_tier_delta_zero_to_prev_prefix(&mut model, 1);
+        assert!(
+            !model.prefix_override_needed[1],
+            "SKIP_FULL preserves F32 [16..32] while reading zeroed [32..48] from tier_overrides[1]"
+        );
+
+        let bin = encode_model_to_dnam_bin(
+            &model,
+            Pass5EmitConfig {
+                calibrate_lufs_trims: false,
+                ..Pass5EmitConfig::default()
+            },
+        )
+        .unwrap();
+        let mut vm_lite =
+            SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin, Tier::Lite, sr as f32).unwrap();
+        let mut vm_full =
+            SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin, Tier::Full, sr as f32).unwrap();
+        let (mut l0, mut r0) = (vec![0.0_f32; n], vec![0.0_f32; n]);
+        let (mut l1, mut r1) = (vec![0.0_f32; n], vec![0.0_f32; n]);
+        vm_lite
+            .process_block(&in_l, &in_r, &mut l0, &mut r0)
+            .unwrap();
+        vm_full
+            .process_block(&in_l, &in_r, &mut l1, &mut r1)
+            .unwrap();
+        for t in 0..n {
+            assert_eq!(l0[t].to_bits(), l1[t].to_bits(), "L mismatch at {t}");
+            assert_eq!(r0[t].to_bits(), r1[t].to_bits(), "R mismatch at {t}");
+        }
+    }
 }

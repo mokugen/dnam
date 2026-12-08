@@ -6,6 +6,7 @@ mod helpers;
 mod uatt_check;
 
 use crate::error::TrainError;
+use crate::losses::is_tier_pair_monotone;
 
 use super::super::model::SonaModelF64;
 use super::certify::{has_prefix_overrides, zero_tier_delta_weights};
@@ -89,7 +90,16 @@ pub(super) fn enforce_monotone_tiers_non_destructive(
         }
     }
 
+    let r0 = &acc.state.cert.tier_reports[0];
+    let any_upper_recovered = (1..=3).any(|t| {
+        let rt = &acc.state.cert.tier_reports[t];
+        is_tier_pair_monotone(r0, rt)
+            && (rt.phase_lock_db < r0.phase_lock_db - 1.0e-3
+                || rt.ltas_max_db < r0.ltas_max_db - 1.0e-3
+                || rt.dyn_env_db < r0.dyn_env_db - 1.0e-3)
+    });
     if fell_back == [false, true, true, true]
+        && !any_upper_recovered
         && let Some(ov0) = model.tier_overrides[0].as_deref().cloned()
     {
         align_all_upper_tiers_to_lite_f32_prefix(model, &ov0);

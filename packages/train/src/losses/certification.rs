@@ -200,6 +200,10 @@ pub fn has_dry_silent_gap_violation(
         return false;
     }
 
+    let active_gap_ceil = eff_gaps
+        .filter(|g| g.active_target_rms.is_finite() && g.active_target_rms > 1.0e-12)
+        .map(|g| POST_T60_GAP_AMP_RATIO * g.active_target_rms);
+
     let win = ((0.020 * sample_rate_hz).round() as usize).max(16);
     let hop = (win / 2).max(8);
     let mut start = warmup;
@@ -224,7 +228,12 @@ pub fn has_dry_silent_gap_violation(
             err_e += e * e;
         }
         if tgt_e <= 1.0e-18 {
-            if err_e > 0.0 {
+            if let Some(gap_ceil) = active_gap_ceil {
+                let win_err_rms = (err_e / ((end - start) as f64)).sqrt();
+                if !win_err_rms.is_finite() || win_err_rms > gap_ceil {
+                    return true;
+                }
+            } else if err_e > 0.0 {
                 return true;
             }
         } else {
@@ -387,7 +396,7 @@ pub fn certify_tier_audio_with_cache(
     let eff_gaps = if noise.is_some() {
         None
     } else {
-        gap_mask.filter(|g| !g.is_empty())
+        gap_mask.filter(|g| g.active_target_rms.is_finite() && g.active_target_rms > 1.0e-12)
     };
     let thresh = UattThresholds::for_tier(tier);
     let ch_cache = if channel == 1 {
@@ -802,5 +811,80 @@ mod tests {
         assert!((cached_l.ltas_max_db - uncached_l.ltas_max_db).abs() < 1.0e-12);
         assert!((cached_r.phase_lock_db - uncached_r.phase_lock_db).abs() < 1.0e-12);
         assert!((cached_r.dyn_env_db - uncached_r.dyn_env_db).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn test_unmasked_silent_window_applies_t60_rms_guard_when_active_rms_present() {
+        let sr = 48_000.0_f64;
+        let tau = core::f64::consts::TAU;
+        let n = 4_096_usize;
+        let warmup = 64_usize;
+        let mut dry = vec![0.0_f64; n];
+        let mut target = vec![0.0_f64; n];
+        for i in 0..n {
+            if !(1_500..2_700).contains(&i) {
+                let s = 0.30 * (tau * 440.0 * (i as f64) / sr).sin()
+                    + 0.15 * (tau * 1_650.0 * (i as f64) / sr).cos();
+                dry[i] = s;
+                target[i] = 0.9 * s;
+            } else {
+                // Keep dry just above DRY_SILENCE_EPS so [1500..2700) remains unmasked (`spans = []`)
+                // while `active_target_rms` is populated (> 1e-12).
+                dry[i] = 1.0e-6;
+            }
+        }
+        let mask = DrySilentGapMask::detect(&dry, &target, warmup, sr);
+        assert!(mask.spans.is_empty() && mask.active_target_rms > 0.15);
+
+        // -100 dB tail inside the unmasked silent 20 ms window passes when active_target_rms > 0.
+        let mut pred_sub_60db = target.clone();
+        for (i, slot) in pred_sub_60db.iter_mut().enumerate().take(2_700).skip(1_500) {
+            *slot = 1.0e-5 * mask.active_target_rms * (tau * 120.0 * (i as f64) / sr).sin();
+        }
+        let rep_pass = certify_tier_audio_with_gaps(
+            Tier::Ultra,
+            &TierCertSignals {
+                dry: &dry,
+                pred: &pred_sub_60db,
+                target: &target,
+                noise: None,
+            },
+            sr,
+            warmup,
+            Some(&mask),
+        )
+        .unwrap();
+        assert!(rep_pass.dyn_env_db.is_finite() && rep_pass.meets_floor);
+
+        // Without gap_mask (`None`), strict `err_e > 0.0` still rejects nonzero residual.
+        let rep_no_mask =
+            certify_tier_audio(Tier::Ultra, &dry, &pred_sub_60db, &target, None, sr, warmup)
+                .unwrap();
+        assert!(rep_no_mask.dyn_env_db.is_infinite() && !rep_no_mask.meets_floor);
+
+        // -40 dB ringing inside the unmasked silent window still fails with +inf.
+        let mut pred_minus_40db = target.clone();
+        for (i, slot) in pred_minus_40db
+            .iter_mut()
+            .enumerate()
+            .take(2_700)
+            .skip(1_500)
+        {
+            *slot = 1.0e-2 * mask.active_target_rms * (tau * 880.0 * (i as f64) / sr).sin();
+        }
+        let rep_fail = certify_tier_audio_with_gaps(
+            Tier::Ultra,
+            &TierCertSignals {
+                dry: &dry,
+                pred: &pred_minus_40db,
+                target: &target,
+                noise: None,
+            },
+            sr,
+            warmup,
+            Some(&mask),
+        )
+        .unwrap();
+        assert!(rep_fail.dyn_env_db.is_infinite() && !rep_fail.meets_floor);
     }
 }
