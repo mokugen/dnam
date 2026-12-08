@@ -304,6 +304,29 @@ pub(crate) fn write_f64(ptr: usize, val: f64) -> bool {
     write_f64_slice(ptr, &[val])
 }
 
+#[cfg(feature = "worker-trainer")]
+#[inline]
+pub(crate) fn write_bytes_slice(ptr: usize, src: &[u8]) -> bool {
+    let byte_len = src.len();
+    if byte_len == 0 {
+        return ptr != 0;
+    }
+    if ptr == 0 {
+        return false;
+    }
+    ALLOC_TABLE.with(|table| {
+        let mut slots = table.borrow_mut();
+        for slot in slots.iter_mut() {
+            if slot.contains_range(ptr, byte_len) {
+                let rel = ptr - slot.base;
+                slot.as_bytes_mut()[rel..rel + byte_len].copy_from_slice(src);
+                return true;
+            }
+        }
+        false
+    })
+}
+
 #[inline]
 pub(crate) fn write_u32_slice(ptr: usize, src: &[u32]) -> bool {
     let Some(byte_len) = src.len().checked_mul(4) else {

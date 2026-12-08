@@ -81,7 +81,8 @@
       "types": "./dist/web-audio/processor.d.ts",
       "default": "./dist/web-audio-processor.js"
     },
-    "./dnam.wasm": "./dist/wasm/release/dnam.wasm"
+    "./dnam.wasm": "./dist/wasm/release/dnam.wasm",
+    "./dnam_capture_worker.wasm": "./dist/wasm/release/dnam_capture_worker.wasm"
   },
   "devDependencies": {
     "@fast-check/vitest": "catalog:",

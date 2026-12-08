@@ -52,7 +52,55 @@ if (!existsSync(hostLibPath)) {
 }
 copyFileSync(hostLibPath, destNodeAddon);
 
-// 2. Build WebAssembly SIMD128 binary (`wasm32-unknown-unknown`, omitting `testing` feature, `--import-memory` via `.cargo/config.toml`)
+const localWasmOptJs = join(pkgDir, "node_modules", "binaryen", "bin", "wasm-opt");
+
+function hasNativeWasmOpt() {
+  try {
+    execFileSync("wasm-opt", ["--version"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const nativeWasmOptAvailable = hasNativeWasmOpt();
+
+function optimizeWasm(optLevel, srcPath, destPath, skipInDebug) {
+  if (targetMode === "debug" && skipInDebug) {
+    copyFileSync(srcPath, destPath);
+    return;
+  }
+  // Single-threaded JS `binaryen.js` takes >15 min at `-O3` on the 14+ MiB trainer binary,
+  // whereas Rust already compiles with `opt-level = 3` + LTO + `+simd128`; use `-O1` on JS
+  // `binaryen.js` fallback and full `-O3` whenever native C++ `wasm-opt` is available.
+  const effectiveOpt = nativeWasmOptAvailable ? optLevel : "-O1";
+  const wasmOptFlags = [
+    effectiveOpt,
+    "--strip-dwarf",
+    ...(targetMode === "release" ? ["--strip-producers"] : ["--debuginfo"]),
+    "--enable-simd",
+    "--enable-bulk-memory",
+    "--enable-nontrapping-float-to-int",
+    "--enable-sign-ext",
+    "--enable-mutable-globals",
+    "-o",
+    destPath,
+    srcPath,
+  ];
+  if (nativeWasmOptAvailable) {
+    execFileSync("wasm-opt", wasmOptFlags, {
+      cwd: pkgDir,
+      stdio: "inherit",
+    });
+  } else {
+    execFileSync(process.execPath, [localWasmOptJs, ...wasmOptFlags], {
+      cwd: pkgDir,
+      stdio: "inherit",
+    });
+  }
+}
+
+// 2. Build lean WebAssembly SIMD128 runtime (`dnam.wasm`, `--no-default-features`, zero solver bloat)
 const wasmExtraConfig =
   targetMode === "debug"
     ? ["--config", 'profile.dev.strip="debuginfo"']
@@ -88,32 +136,43 @@ const destWasmPath = join(wasmOutDir, "dnam.wasm");
 if (!existsSync(wasmSrcPath)) {
   throw new Error(`Expected WASM binary at ${wasmSrcPath}`);
 }
+optimizeWasm("-O1", wasmSrcPath, destWasmPath, false);
 
-// Optimize via Binaryen `wasm-opt` (`-O1`) across all targets so `dnam.wasm` stays under
-// Chromium's 8 MiB synchronous main-thread `WebAssembly.Instance` ceiling.
-const localWasmOptJs = join(pkgDir, "node_modules", "binaryen", "bin", "wasm-opt");
-const wasmOptFlags = [
-  "-O1",
-  "--strip-dwarf",
-  ...(targetMode === "release" ? ["--strip-producers"] : ["--debuginfo"]),
-  "--enable-simd",
-  "--enable-bulk-memory",
-  "--enable-nontrapping-float-to-int",
-  "--enable-sign-ext",
-  "--enable-mutable-globals",
-  "-o",
-  destWasmPath,
-  wasmSrcPath,
-];
+// 3. Build speed-compiled WebAssembly SIMD128 worker trainer (`dnam_capture_worker.wasm`,
+//    `--no-default-features --features worker-trainer`, `opt-level = 3`, `+simd128`, LTO).
+const workerTrainerConfig =
+  targetMode === "debug"
+    ? [
+        "--config",
+        "profile.dev.opt-level=3",
+        "--config",
+        'profile.dev.lto="thin"',
+        "--config",
+        'profile.dev.strip="debuginfo"',
+      ]
+    : wasmExtraConfig;
+execFileSync(
+  "cargo",
+  [
+    "build",
+    "--package",
+    "dnam-js",
+    "--target",
+    "wasm32-unknown-unknown",
+    ...cargoProfileArgs,
+    "--no-default-features",
+    "--features",
+    "worker-trainer",
+    ...workerTrainerConfig,
+  ],
+  {
+    cwd: repoRoot,
+    stdio: "inherit",
+  },
+);
 
-if (existsSync(localWasmOptJs)) {
-  execFileSync(process.execPath, [localWasmOptJs, ...wasmOptFlags], {
-    cwd: pkgDir,
-    stdio: "inherit",
-  });
-} else {
-  execFileSync("wasm-opt", wasmOptFlags, {
-    cwd: pkgDir,
-    stdio: "inherit",
-  });
+const destWorkerWasmPath = join(wasmOutDir, "dnam_capture_worker.wasm");
+if (!existsSync(wasmSrcPath)) {
+  throw new Error(`Expected worker trainer WASM binary at ${wasmSrcPath}`);
 }
+optimizeWasm("-O3", wasmSrcPath, destWorkerWasmPath, true);

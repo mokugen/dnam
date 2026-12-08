@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(feature = "worker-trainer")]
 use dnam_capture::proj::{pack_uplo_u_f64, unpack_uplo_u_f64, uplo_u_packed_len};
 use dnam_engine::Tier;
 use dnam_engine::container::{
@@ -584,6 +585,36 @@ pub fn strip_v4_open_dnam_container_core(
 // ============================================================================
 // uplo='U' Gram Matrix Packing (`ref[container.proj.stat-uplo-u]`)
 // ============================================================================
+
+#[cfg(not(feature = "worker-trainer"))]
+#[inline]
+const fn uplo_u_packed_len(n_dim: usize) -> usize {
+    n_dim.saturating_mul(n_dim.saturating_add(1)) / 2
+}
+
+#[cfg(not(feature = "worker-trainer"))]
+fn pack_uplo_u_f64(dense_flat: &[f64], n_dim: usize, out_packed: &mut [f64]) {
+    let mut k = 0_usize;
+    for j in 0..n_dim {
+        for i in 0..=j {
+            out_packed[k] = 0.5 * (dense_flat[i * n_dim + j] + dense_flat[j * n_dim + i]);
+            k += 1;
+        }
+    }
+}
+
+#[cfg(not(feature = "worker-trainer"))]
+fn unpack_uplo_u_f64(packed_u: &[f64], n_tier: usize, out_dense: &mut [f64]) {
+    let mut k = 0_usize;
+    for j in 0..n_tier {
+        for i in 0..=j {
+            let v = packed_u[k];
+            out_dense[i * n_tier + j] = v;
+            out_dense[j * n_tier + i] = v;
+            k += 1;
+        }
+    }
+}
 
 #[inline]
 pub fn uplo_u_packed_len_core(n_dim: usize) -> usize {

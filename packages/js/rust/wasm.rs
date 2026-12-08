@@ -14,6 +14,9 @@ pub mod engine;
 pub mod operators;
 #[allow(unsafe_code)]
 pub mod provenance;
+#[cfg(feature = "worker-trainer")]
+#[allow(unsafe_code)]
+pub mod trainer;
 
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
