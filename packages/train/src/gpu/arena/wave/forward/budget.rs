@@ -123,6 +123,20 @@ mod tests {
         assert!(!cascade_chunk_fits(
             &st_browser,
             CascadeChunkSpec {
+                num_stems: 20,
+                num_quads: 10,
+                chunk_frames: 7_000,
+                active_tiles: 37,
+                write_checkpoints: true,
+                has_prev: false,
+                has_next: false,
+                has_front: false,
+            },
+            browser_limits,
+        ));
+        assert!(cascade_chunk_fits(
+            &st_browser,
+            CascadeChunkSpec {
                 num_stems: 16,
                 num_quads: 10,
                 chunk_frames: 7_000,
@@ -151,6 +165,19 @@ mod tests {
         assert!(!adjoint_chunk_fits(
             &st_browser,
             AdjointChunkSpec {
+                num_stems: 20,
+                num_quads: 10,
+                chunk_frames: 7_000,
+                active_tiles: 37,
+                has_prev: false,
+                has_front: false,
+            },
+            browser_cap,
+            browser_total,
+        ));
+        assert!(adjoint_chunk_fits(
+            &st_browser,
+            AdjointChunkSpec {
                 num_stems: 16,
                 num_quads: 10,
                 chunk_frames: 7_000,
@@ -163,6 +190,36 @@ mod tests {
         ));
         assert!(adjoint_chunk_fits(
             &st_browser,
+            AdjointChunkSpec {
+                num_stems: 1,
+                num_quads: 10,
+                chunk_frames: 7_000,
+                active_tiles: 37,
+                has_prev: false,
+                has_front: false,
+            },
+            browser_cap,
+            browser_total,
+        ));
+
+        let mut st_browser_near_full = ArenaState::new(browser_total);
+        st_browser_near_full.allocated_bytes = browser_total - 8 * 1024 * 1024;
+        assert!(!cascade_chunk_fits(
+            &st_browser_near_full,
+            CascadeChunkSpec {
+                num_stems: 1,
+                num_quads: 10,
+                chunk_frames: 7_000,
+                active_tiles: 37,
+                write_checkpoints: true,
+                has_prev: false,
+                has_next: false,
+                has_front: false,
+            },
+            browser_limits,
+        ));
+        assert!(!adjoint_chunk_fits(
+            &st_browser_near_full,
             AdjointChunkSpec {
                 num_stems: 1,
                 num_quads: 10,
