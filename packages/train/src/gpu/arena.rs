@@ -4,13 +4,12 @@
 //! (`ref[train.pipeline.webgpu-scans-and-ozaki]`).
 
 mod kernels;
+mod pass;
+mod state;
 mod wave;
 
 use core::fmt;
 use std::sync::Mutex;
-
-use zerocopy::byteorder::little_endian::U64;
-use zerocopy::{Immutable, IntoBytes};
 
 use super::SharedGpuRef;
 
@@ -18,7 +17,6 @@ use super::abi::{
     EXIT_ADJ_BOUNDARY_VEC4_STRIDE, OZAKI_SPLIT64_WORDS_PER_PAIR, OZAKI_WORDS_PER_PAIR,
 };
 use super::context::WgpuContext;
-use super::dispatch::{create_uniform_buffer, submit_and_readback_with_sentinel};
 use crate::error::TrainError;
 use crate::planner::MemoryBudgetProfile;
 use crate::runner::types::{
@@ -27,336 +25,8 @@ use crate::runner::types::{
     TileMixInput, TileMixOutput, WaveCoreAdjointInput, WaveCoreAdjointOutput, WaveCoreCascadeInput,
     WaveCoreCascadeOutput,
 };
-
-const fn align_slot_bytes(need_bytes: u64) -> u64 {
-    let clamped = if need_bytes < 16 { 16 } else { need_bytes };
-    (clamped + 15) & !15
-}
-
-#[derive(Debug)]
-pub(super) struct ArenaSlot {
-    pub label: &'static str,
-    buf: Option<wgpu::Buffer>,
-}
-
-impl ArenaSlot {
-    const fn new(label: &'static str) -> Self {
-        Self { label, buf: None }
-    }
-
-    fn size(&self) -> u64 {
-        self.buf.as_ref().map_or(0, wgpu::Buffer::size)
-    }
-
-    fn ensure_storage(
-        &mut self,
-        device: &wgpu::Device,
-        need_bytes: u64,
-        storage_cap_bytes: u64,
-        total_budget_bytes: u64,
-        allocated_bytes: &mut u64,
-    ) -> Result<wgpu::Buffer, TrainError> {
-        self.ensure_buffer_with_usage(
-            device,
-            need_bytes,
-            storage_cap_bytes,
-            total_budget_bytes,
-            allocated_bytes,
-            wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-        )
-    }
-
-    fn ensure_readback(
-        &mut self,
-        device: &wgpu::Device,
-        need_bytes: u64,
-        storage_cap_bytes: u64,
-        total_budget_bytes: u64,
-        allocated_bytes: &mut u64,
-    ) -> Result<wgpu::Buffer, TrainError> {
-        self.ensure_buffer_with_usage(
-            device,
-            need_bytes,
-            storage_cap_bytes,
-            total_budget_bytes,
-            allocated_bytes,
-            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        )
-    }
-
-    fn ensure_buffer_with_usage(
-        &mut self,
-        device: &wgpu::Device,
-        need_bytes: u64,
-        binding_cap_bytes: u64,
-        total_budget_bytes: u64,
-        allocated_bytes: &mut u64,
-        usage: wgpu::BufferUsages,
-    ) -> Result<wgpu::Buffer, TrainError> {
-        let aligned = align_slot_bytes(need_bytes);
-        if aligned > binding_cap_bytes {
-            return Err(TrainError::BindingExceedsCap {
-                buffer: self.label,
-                bytes: aligned,
-                cap_bytes: binding_cap_bytes,
-            });
-        }
-        if let Some(ref existing) = self.buf
-            && existing.size() >= aligned
-        {
-            return Ok(existing.clone());
-        }
-        let old_size = self.size();
-        let next_total = allocated_bytes
-            .saturating_sub(old_size)
-            .saturating_add(aligned);
-        if next_total > total_budget_bytes {
-            return Err(TrainError::BindingExceedsCap {
-                buffer: "gpu_train_arena_total",
-                bytes: next_total,
-                cap_bytes: total_budget_bytes,
-            });
-        }
-        // Drop old buffer before allocating larger capacity to avoid transient double-counting in VRAM.
-        self.buf = None;
-        let created = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(self.label),
-            size: aligned,
-            usage,
-            mapped_at_creation: false,
-        });
-        *allocated_bytes = next_total;
-        self.buf = Some(created.clone());
-        Ok(created)
-    }
-}
-
-#[derive(Debug)]
-pub(super) struct ArenaState {
-    pub allocated_bytes: u64,
-    pub total_budget_bytes: u64,
-    pub core_inputs: ArenaSlot,
-    pub quad_params: ArenaSlot,
-    pub tile_checkpoints: ArenaSlot,
-    pub feature_outputs: ArenaSlot,
-    pub d_loss_d_features: ArenaSlot,
-    pub d_loss_d_inputs: ArenaSlot,
-    pub param_grads: ArenaSlot,
-    pub tile_adj_boundaries: ArenaSlot,
-    pub exit_adj_wave: [ArenaSlot; 4],
-    pub tile_descriptors: ArenaSlot,
-    pub tile_weight_grads: ArenaSlot,
-    pub ozaki_features: ArenaSlot,
-    pub ozaki_targets: ArenaSlot,
-    pub ozaki_scales: ArenaSlot,
-    pub ozaki_buckets: ArenaSlot,
-    pub opt_theta: ArenaSlot,
-    pub opt_grad: ArenaSlot,
-    pub opt_bounds: ArenaSlot,
-    pub opt_state: ArenaSlot,
-    pub opt_dir: ArenaSlot,
-    pub opt_diag_precond: ArenaSlot,
-    pub prescreen_in: ArenaSlot,
-    pub prescreen_tgt: ArenaSlot,
-    pub prescreen_seeds: ArenaSlot,
-    pub prescreen_losses: ArenaSlot,
-    pub dummy_tiny: ArenaSlot,
-    pub readbacks: [ArenaSlot; 4],
-    pub dispatch_seq: u64,
-    pub sentinel_src: Option<wgpu::Buffer>,
-    pub sentinel_rb: Option<wgpu::Buffer>,
-}
-
-impl ArenaState {
-    fn new(total_budget_bytes: u64) -> Self {
-        Self {
-            allocated_bytes: 0,
-            total_budget_bytes,
-            core_inputs: ArenaSlot::new("arena_core_inputs"),
-            quad_params: ArenaSlot::new("arena_quad_params"),
-            tile_checkpoints: ArenaSlot::new("arena_tile_checkpoints"),
-            feature_outputs: ArenaSlot::new("arena_feature_outputs"),
-            d_loss_d_features: ArenaSlot::new("arena_d_loss_d_features"),
-            d_loss_d_inputs: ArenaSlot::new("arena_d_loss_d_inputs"),
-            param_grads: ArenaSlot::new("arena_param_grads"),
-            tile_adj_boundaries: ArenaSlot::new("arena_tile_adj_boundaries"),
-            exit_adj_wave: [
-                ArenaSlot::new("arena_exit_adj_w0"),
-                ArenaSlot::new("arena_exit_adj_w1"),
-                ArenaSlot::new("arena_exit_adj_w2"),
-                ArenaSlot::new("arena_exit_adj_w3"),
-            ],
-            tile_descriptors: ArenaSlot::new("arena_tile_descriptors"),
-            tile_weight_grads: ArenaSlot::new("arena_tile_weight_grads"),
-            ozaki_features: ArenaSlot::new("arena_ozaki_features"),
-            ozaki_targets: ArenaSlot::new("arena_ozaki_targets"),
-            ozaki_scales: ArenaSlot::new("arena_ozaki_scales"),
-            ozaki_buckets: ArenaSlot::new("arena_ozaki_buckets"),
-            opt_theta: ArenaSlot::new("arena_opt_theta"),
-            opt_grad: ArenaSlot::new("arena_opt_grad"),
-            opt_bounds: ArenaSlot::new("arena_opt_bounds"),
-            opt_state: ArenaSlot::new("arena_opt_state"),
-            opt_dir: ArenaSlot::new("arena_opt_dir"),
-            opt_diag_precond: ArenaSlot::new("arena_opt_diag_precond"),
-            prescreen_in: ArenaSlot::new("arena_prescreen_in"),
-            prescreen_tgt: ArenaSlot::new("arena_prescreen_tgt"),
-            prescreen_seeds: ArenaSlot::new("arena_prescreen_seeds"),
-            prescreen_losses: ArenaSlot::new("arena_prescreen_losses"),
-            dummy_tiny: ArenaSlot::new("arena_dummy_tiny"),
-            readbacks: [
-                ArenaSlot::new("arena_rb0"),
-                ArenaSlot::new("arena_rb1"),
-                ArenaSlot::new("arena_rb2"),
-                ArenaSlot::new("arena_rb3"),
-            ],
-            dispatch_seq: 0,
-            sentinel_src: None,
-            sentinel_rb: None,
-        }
-    }
-
-    pub(super) fn prepare_sentinel(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-    ) -> (u64, wgpu::Buffer, wgpu::Buffer) {
-        self.dispatch_seq = self.dispatch_seq.wrapping_add(1).max(1);
-        let seq = self.dispatch_seq;
-        let src = self
-            .sentinel_src
-            .get_or_insert_with(|| {
-                device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("arena_sentinel_src"),
-                    size: 16,
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
-                    mapped_at_creation: false,
-                })
-            })
-            .clone();
-        let rb = self
-            .sentinel_rb
-            .get_or_insert_with(|| {
-                device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("arena_sentinel_rb"),
-                    size: 16,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                })
-            })
-            .clone();
-        let payload = [U64::new(seq), U64::new(!seq)];
-        queue.write_buffer(&src, 0, payload.as_bytes());
-        (seq, src, rb)
-    }
-
-    pub(super) fn project_allocations(&self, updates: &[(&ArenaSlot, u64)]) -> (u64, u64) {
-        let mut max_single = 0_u64;
-        let mut total = self.allocated_bytes;
-        for (slot, need_bytes) in updates {
-            let aligned = align_slot_bytes(*need_bytes);
-            max_single = max_single.max(aligned);
-            let old = slot.size();
-            if aligned > old {
-                total = total.saturating_sub(old).saturating_add(aligned);
-            }
-        }
-        (max_single, total)
-    }
-}
-
-pub(super) fn create_and_record_pass(
-    device: &wgpu::Device,
-    encoder: &mut wgpu::CommandEncoder,
-    pipeline: &wgpu::ComputePipeline,
-    label: &str,
-    workgroups: (u32, u32, u32),
-    uniform_bytes: &[u8],
-    bindings: &[&wgpu::Buffer],
-) {
-    let u_buf = create_uniform_buffer(device, label, uniform_bytes);
-    let mut entries = Vec::with_capacity(1 + bindings.len());
-    entries.push(wgpu::BindGroupEntry {
-        binding: 0,
-        resource: u_buf.as_entire_binding(),
-    });
-    for (idx, buf) in bindings.iter().enumerate() {
-        entries.push(wgpu::BindGroupEntry {
-            binding: (idx + 1) as u32,
-            resource: buf.as_entire_binding(),
-        });
-    }
-    let bgl = pipeline.get_bind_group_layout(0);
-    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some(label),
-        layout: &bgl,
-        entries: &entries,
-    });
-    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-        label: Some(label),
-        timestamp_writes: None,
-    });
-    cpass.set_pipeline(pipeline);
-    cpass.set_bind_group(0, &bg, &[]);
-    cpass.dispatch_workgroups(workgroups.0, workgroups.1, workgroups.2);
-}
-
-pub(super) fn aligned_upload<T: IntoBytes + Immutable>(
-    queue: &wgpu::Queue,
-    buf: &wgpu::Buffer,
-    slice: &[T],
-) {
-    let bytes = slice.as_bytes();
-    if !bytes.is_empty() {
-        queue.write_buffer(buf, 0, bytes);
-    }
-}
-
-/// Shared `(cap_bytes, budget_bytes)` bounds passed to arena allocation helpers.
-#[derive(Clone, Copy)]
-pub(super) struct ArenaLimits {
-    pub cap_bytes: u64,
-    pub budget_bytes: u64,
-}
-
-pub(super) fn encode_readback_copy(
-    device: &wgpu::Device,
-    encoder: &mut wgpu::CommandEncoder,
-    src: &wgpu::Buffer,
-    rb_slot: &mut ArenaSlot,
-    keep_bytes: usize,
-    limits: ArenaLimits,
-    allocated_bytes: &mut u64,
-) -> Result<(wgpu::Buffer, usize), TrainError> {
-    let copy_len = ((keep_bytes.max(4) + 3) & !3) as u64;
-    let rb = rb_slot.ensure_readback(
-        device,
-        copy_len,
-        limits.cap_bytes,
-        limits.budget_bytes,
-        allocated_bytes,
-    )?;
-    encoder.copy_buffer_to_buffer(src, 0, &rb, 0, copy_len);
-    Ok((rb, keep_bytes))
-}
-
-pub(super) fn finish_readbacks(
-    ctx: &WgpuContext,
-    mut encoder: wgpu::CommandEncoder,
-    staging: Vec<(wgpu::Buffer, usize)>,
-    st: &mut ArenaState,
-) -> Result<Vec<Vec<u8>>, TrainError> {
-    let (seq, src, rb) = st.prepare_sentinel(ctx.device(), ctx.queue());
-    encoder.copy_buffer_to_buffer(&src, 0, &rb, 0, 16);
-    submit_and_readback_with_sentinel(
-        ctx.device(),
-        ctx.queue(),
-        encoder,
-        staging,
-        Some((&rb, seq)),
-    )
-}
+use pass::{aligned_upload, create_and_record_pass, encode_readback_copy, finish_readbacks};
+use state::{ArenaLimits, ArenaSlot, ArenaState};
 
 /// Persistent GPU compute buffer arena bound to one shared or dedicated [`WgpuContext`].
 pub struct GpuTrainArena {
@@ -400,7 +70,7 @@ impl GpuTrainArena {
         &self.ctx
     }
 
-    pub(super) fn lock_state(&self) -> std::sync::MutexGuard<'_, ArenaState> {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, ArenaState> {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -634,39 +304,6 @@ pub(super) mod tests {
         }
     }
 
-    #[test]
-    fn test_arena_slot_cap_and_reuse_invariants() {
-        let Ok(ctx) = WgpuContext::try_new() else {
-            return;
-        };
-        let arena = GpuTrainArena::with_budget_profile(
-            SharedGpuRef::new(ctx),
-            MemoryBudgetProfile::StreamingHost {
-                total_budget_bytes: 256,
-                max_tensor_bytes: 128,
-            },
-        );
-        assert_eq!(arena.total_budget_bytes(), 256);
-        assert_eq!(arena.allocated_bytes(), 0);
-        let mut st_guard = arena.state.lock().unwrap();
-        let st = &mut *st_guard;
-        let dev = arena.ctx.device();
-        let err = st
-            .core_inputs
-            .ensure_storage(dev, 512, 128, 256, &mut st.allocated_bytes)
-            .unwrap_err();
-        assert!(matches!(err, TrainError::BindingExceedsCap { .. }));
-
-        st.core_inputs
-            .ensure_storage(dev, 64, 128, 256, &mut st.allocated_bytes)
-            .unwrap();
-        assert_eq!(st.allocated_bytes, 64);
-        st.core_inputs
-            .ensure_storage(dev, 48, 128, 256, &mut st.allocated_bytes)
-            .unwrap();
-        assert_eq!(st.allocated_bytes, 64);
-    }
-
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn test_shared_arena_concurrent_dispatches_and_chunked_adjoint_match_cpu() {
@@ -786,15 +423,5 @@ pub(super) mod tests {
         });
         assert!(chunked_arena.allocated_bytes() > 0);
         assert!(chunked_arena.allocated_bytes() <= 120_000);
-    }
-
-    #[test]
-    fn test_arena_project_allocations_tracks_alignment_and_growth() {
-        let st = ArenaState::new(1024);
-        assert_eq!(st.project_allocations(&[(&st.core_inputs, 1)]), (16, 16));
-        assert_eq!(
-            st.project_allocations(&[(&st.core_inputs, 17), (&st.quad_params, 20)]),
-            (32, 64)
-        );
     }
 }

@@ -19,7 +19,7 @@ use super::super::{
     ArenaLimits, GpuTrainArena, aligned_upload, create_and_record_pass, encode_readback_copy,
     finish_readbacks,
 };
-use super::{
+use super::chunking::{
     StemFrameSpan, WAVE_METAL_CHUNK_MAX_FRAMES, choose_stream_frames, slice_stem_frame_chunk,
     store_stem_frame_chunk, validate_descriptors,
 };
