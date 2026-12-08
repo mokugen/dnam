@@ -465,7 +465,8 @@ impl UattLossCache {
                 if cnt > 0.0 {
                     let eps = cnt * band_floor;
                     let norm = (br * br + bi * bi + eps * eps).sqrt();
-                    if_phasor_tgt.push((br / norm, bi / norm, p_sum / (p_sum + eps)));
+                    let w_blk = p_sum * (p_sum / (p_sum + eps));
+                    if_phasor_tgt.push((br / norm, bi / norm, w_blk));
                 } else {
                     if_phasor_tgt.push((1.0, 0.0, 0.0));
                 }

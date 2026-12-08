@@ -724,4 +724,51 @@ mod tests {
             mod_ratios
         );
     }
+
+    #[test]
+    fn test_fm_spin_if_blocks_energy_weighted_suppresses_quiet_tail_dominance() {
+        let (sr, n, warmup) = (48_000.0_f64, 8_192_usize, 64_usize);
+        let dry: Vec<f64> = (0..n)
+            .map(|i| {
+                let amp = if i < n / 2 { 0.8 } else { 0.008 };
+                amp * (2.0 * PI * 440.0 * (i as f64) / sr).sin()
+            })
+            .collect();
+        let shift_half = |shift_loud: bool| -> Vec<f64> {
+            (0..n)
+                .map(|i| {
+                    let is_loud = i < n / 2;
+                    let amp = if is_loud { 0.8 } else { 0.008 };
+                    let f = if is_loud == shift_loud { 460.0 } else { 440.0 };
+                    amp * (2.0 * PI * f * (i as f64) / sr).sin()
+                })
+                .collect()
+        };
+        let cfg = UattLossConfig {
+            sample_rate_hz: sr,
+            warmup,
+            is_stereo: false,
+            single_input: true,
+            ..UattLossConfig::default()
+        };
+        let mut ev = UattLossEvaluator::new(&dry, &dry, &dry, cfg).expect("eval");
+        let w_fm = UattLossWeights {
+            w_fm_spin: 1.0,
+            ..UattLossWeights::zero()
+        };
+        let ml_loud = shift_half(true);
+        let ml_quiet = shift_half(false);
+        let bd_loud = ev
+            .eval_and_adjoint(&ml_loud, &ml_loud, &w_fm, None, None)
+            .expect("loud");
+        let bd_quiet = ev
+            .eval_and_adjoint(&ml_quiet, &ml_quiet, &w_fm, None, None)
+            .expect("quiet");
+        assert!(
+            bd_loud.raw.fm_spin > 1.0e-3 && bd_quiet.raw.fm_spin < 1.0e-3 * bd_loud.raw.fm_spin,
+            "quiet -40 dB tail must not rival 0 dB segment: loud={:.3e} quiet={:.3e}",
+            bd_loud.raw.fm_spin,
+            bd_quiet.raw.fm_spin
+        );
+    }
 }
