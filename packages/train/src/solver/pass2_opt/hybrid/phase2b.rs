@@ -386,7 +386,10 @@ pub(super) fn run_phase2b_progressive_adamw(
         }
         let stage_end_m =
             eval_tier_prefix_metrics(ctx, &best_stage_model, stage_ti, use_joint, tier_weights)?;
-        if is_pass2_metrics_acceptable(stage_entry_m, stage_end_m, use_joint, false) {
+        if is_pass2_metrics_acceptable(stage_entry_m, stage_end_m, use_joint, false)
+            || (stage_ti == ctx.max_tier
+                && is_pass2_metrics_acceptable(init_m, stage_end_m, use_joint, false))
+        {
             *model = best_stage_model;
         } else {
             *model = stage_entry_model;
@@ -396,6 +399,14 @@ pub(super) fn run_phase2b_progressive_adamw(
             for rem in (stage_ti + 1)..=ctx.max_tier {
                 expand_model_to_tier(&mut stage_full_cand, rem - 1, rem);
             }
+            refresh_active_tiers_varpro_per_tier(
+                ctx,
+                None,
+                tier_weights,
+                &mut stage_full_cand,
+                ctx.max_tier,
+                use_joint,
+            )?;
             sync_top_level_from_tier_override(&mut stage_full_cand, ctx.max_tier);
             let cand_m = eval_full_capsule_metrics(ctx, &stage_full_cand, use_joint, tier_weights)?;
             if is_pass2_metrics_acceptable(init_m, cand_m, use_joint, false)
@@ -754,6 +765,112 @@ mod tests {
             c3_m.top_tier_phase_lock_db,
             c3_m.top_tier_uatt_score_db,
             c3_m.top_tier_max_ratio
+        );
+    }
+
+    #[test]
+    fn test_phase2b_4tier_chain01_with_silent_gap_no_initial_snapshot_revert() {
+        use crate::losses::canonical_ltas_33_centers_hz;
+        use crate::perceptual::loss::{SharedUattLossEvaluator, UattLossConfig};
+        use crate::runner::TrainRunner;
+        use crate::solver::model::StereoTrainingPairs;
+        use crate::solver::pass2_opt::Pass2OptConfig;
+        use crate::solver::pass2_opt::prescreen::build_clean_broadband_polyadaa_candidate;
+
+        let sr = 48_000.0_f64;
+        let n = 4_800_usize;
+        let warmup = 64_usize;
+        let centers = canonical_ltas_33_centers_hz();
+        let in_l: Vec<f64> = (0..n)
+            .map(|t| {
+                if (3_000..4_200).contains(&t) {
+                    return 0.0;
+                }
+                let sec = (t as f64) / sr;
+                centers
+                    .iter()
+                    .enumerate()
+                    .map(|(b, &fc)| {
+                        0.03 * (core::f64::consts::TAU * fc * sec + 0.29 * (b as f64)).sin()
+                    })
+                    .sum()
+            })
+            .collect();
+        let in_r = in_l.clone();
+        let a_hp = (-core::f64::consts::TAU * 720.0 / sr).exp();
+        let a_lp = (-core::f64::consts::TAU * 2_263.0 / sr).exp();
+        let (mut lp_h, mut lp_o) = (0.0_f64, 0.0_f64);
+        let c1_tgt: Vec<f64> = in_l
+            .iter()
+            .map(|&x| {
+                lp_h = a_hp * lp_h + (1.0 - a_hp) * x;
+                let hp = x - lp_h;
+                let sat = (3.98 * hp).tanh();
+                lp_o = a_lp * lp_o + (1.0 - a_lp) * sat;
+                0.35 * lp_o
+            })
+            .collect();
+        let noise = vec![1.0e-5_f64; n];
+        let pairs = StereoTrainingPairs {
+            in_l: &in_l,
+            in_r: &in_r,
+            target_l: &c1_tgt,
+            target_r: &c1_tgt,
+        };
+        let full_loss = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
+            pairs,
+            Some((&noise, &noise)),
+            None,
+            UattLossConfig {
+                sample_rate_hz: sr,
+                warmup,
+                is_stereo: false,
+                ..UattLossConfig::default()
+            },
+        )
+        .unwrap();
+        let runner = TrainRunner::cpu();
+        let cfg = Pass2OptConfig {
+            sample_rate_hz: sr,
+            warmup_frames: warmup,
+            active_quads: 10,
+            use_progressive_matryoshka: true,
+            adamw_steps: 16,
+            max_epochs: 8,
+            is_stereo: false,
+            ..Pass2OptConfig::default()
+        };
+        let ctx = HybridCtx {
+            runner: &runner,
+            pairs,
+            noise_pair: Some((&noise, &noise)),
+            repeatability: None,
+            contrastive: None,
+            full_loss: &full_loss,
+            config: cfg,
+            warmup,
+            max_tau: 512.0,
+            kautz_r_max: 0.9992,
+            max_tier: 3,
+            fast_mode: false,
+            progress: None,
+        };
+        let mut model = build_clean_broadband_polyadaa_candidate(&SonaModelF64::new(sr), sr);
+        let mut global_epochs = 0_usize;
+        let m = run_phase2b_progressive_adamw(&ctx, &mut model, &mut global_epochs, false, true)
+            .unwrap();
+        assert!(
+            model.core_quads[1..]
+                .iter()
+                .all(|q| q.adaa_drive.iter().any(|&d| d > 0.0)),
+            "Phase 2B must retain activated multiscale core_quads[1..] without reverting to initial_snapshot"
+        );
+        assert!(
+            m.top_tier_phase_lock_db < -24.0,
+            "4-tier Chain-01-like silent-gap Phase 2B must clear -24 dB, got PL={:.2} dB uatt={:.2} dB max_ratio={:.3}",
+            m.top_tier_phase_lock_db,
+            m.top_tier_uatt_score_db,
+            m.top_tier_max_ratio
         );
     }
 }

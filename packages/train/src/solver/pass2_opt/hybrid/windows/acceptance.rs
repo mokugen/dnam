@@ -103,14 +103,22 @@ pub(in crate::solver::pass2_opt) fn is_pass2_metrics_acceptable(
     }
 
     if use_joint {
+        let comp_gain = if baseline.accept_obj.is_finite() && cand.accept_obj.is_finite() {
+            (baseline.accept_obj - cand.accept_obj).clamp(0.0, 4.0)
+        } else {
+            0.0
+        };
         let top_idx = cand.top_tier.index().min(baseline.top_tier.index());
         for t in 0..top_idx {
             let tier_t = tier_for_index(t);
             let base_t = uatt_score_db(tier_t, &baseline.all_tier_raws[t], baseline.active_mask);
             let cand_t = uatt_score_db(tier_t, &cand.all_tier_raws[t], cand.active_mask);
-            if !cand_t.is_finite()
-                || (base_t.is_finite() && cand_t > base_t + MAX_ULTRA_UATT_SCORE_REGRESSION_DB)
-            {
+            let tier_slack = if cand_t <= 0.0 && comp_gain > 0.0 {
+                MAX_ULTRA_UATT_SCORE_REGRESSION_DB + 0.5 * comp_gain
+            } else {
+                MAX_ULTRA_UATT_SCORE_REGRESSION_DB
+            };
+            if !cand_t.is_finite() || (base_t.is_finite() && cand_t > base_t + tier_slack) {
                 return false;
             }
             if !domain_non_regression_ok(tier_t, &baseline.all_tier_raws[t], &cand.all_tier_raws[t])
@@ -345,6 +353,52 @@ mod tests {
         assert!(!is_pass2_metrics_acceptable(
             base,
             lower_domain_collapse,
+            true,
+            true
+        ));
+
+        // In-budget lower-tier Pareto slack: Lite stays deeply within budget (cand_t <= 0.0 dB)
+        // while composite accept_obj improves by 4.0 dB (+2.25 dB slack) -> accepted.
+        let mut lite_base = pareto_ok;
+        let mut lite_in_budget_ok = pareto_ok;
+        let mut lite_base_arr = [0.03_f64; N_DUAL_DOMAINS];
+        let mut lite_cand_arr = [0.042_f64; N_DUAL_DOMAINS];
+        for d in 0..N_DUAL_DOMAINS {
+            lite_base_arr[d] *= lite_vars[d];
+            lite_cand_arr[d] *= lite_vars[d];
+        }
+        lite_base.all_tier_raws[0] = UattDomainRawLoss::from_dual_array(&lite_base_arr);
+        lite_in_budget_ok.all_tier_raws[0] = UattDomainRawLoss::from_dual_array(&lite_cand_arr);
+        lite_in_budget_ok.accept_obj = lite_base.accept_obj - 4.0;
+        assert!(is_pass2_metrics_acceptable(
+            lite_base,
+            lite_in_budget_ok,
+            true,
+            true
+        ));
+
+        // Out-of-budget lower-tier regression: even with comp_gain = 4.0 dB, if cand_t > 0.0 dB
+        // (regression crosses repeatability budget), slack stays capped at +0.25 dB -> rejected.
+        let mut lite_near_zero_base = lite_base;
+        let mut lite_over_budget_cand = lite_in_budget_ok;
+        let mut near_arr = [0.88_f64; N_DUAL_DOMAINS];
+        let mut over_arr = [1.05_f64; N_DUAL_DOMAINS];
+        for d in 0..N_DUAL_DOMAINS {
+            near_arr[d] *= lite_vars[d];
+            over_arr[d] *= lite_vars[d];
+        }
+        lite_near_zero_base.all_tier_raws[0] = UattDomainRawLoss::from_dual_array(&near_arr);
+        lite_over_budget_cand.all_tier_raws[0] = UattDomainRawLoss::from_dual_array(&over_arr);
+        assert!(
+            uatt_score_db(
+                Tier::Lite,
+                &lite_over_budget_cand.all_tier_raws[0],
+                lite_over_budget_cand.active_mask
+            ) > 0.0
+        );
+        assert!(!is_pass2_metrics_acceptable(
+            lite_near_zero_base,
+            lite_over_budget_cand,
             true,
             true
         ));
