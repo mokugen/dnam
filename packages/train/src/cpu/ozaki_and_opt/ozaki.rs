@@ -12,6 +12,98 @@ use crate::gpu::abi::{
 use crate::runner::types::{OzakiGramInput, OzakiGramOutput, OzakiSplit64Output};
 use crate::wide_gram::{Wide192Accum, uplo_u_index, uplo_u_packed_len};
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
+const PARALLEL_OZAKI_MIN_WORK: usize = 65_536;
+
+struct OzakiPairSpec<'a> {
+    col_x: &'a [f32],
+    isx: f32,
+    col_y: &'a [f32],
+    isy: f32,
+}
+
+fn build_ozaki_pair_specs<'a>(
+    features: &'a [f32],
+    targets: &'a [f32],
+    col_scales: &[[f32; 2]],
+    num_frames: usize,
+    dim: usize,
+    tc: usize,
+) -> Vec<OzakiPairSpec<'a>> {
+    let gram_pairs = uplo_u_packed_len(dim);
+    let mut pairs = Vec::with_capacity(gram_pairs + dim * tc);
+    for i in 0..dim {
+        let isx = resolve_col_inv_scale(col_scales[i]);
+        let col_x = &features[i * num_frames..(i + 1) * num_frames];
+        for j in i..dim {
+            let isy = resolve_col_inv_scale(col_scales[j]);
+            let col_y = &features[j * num_frames..(j + 1) * num_frames];
+            pairs.push(OzakiPairSpec {
+                col_x,
+                isx,
+                col_y,
+                isy,
+            });
+        }
+    }
+    for i in 0..dim {
+        let isx = resolve_col_inv_scale(col_scales[i]);
+        let col_x = &features[i * num_frames..(i + 1) * num_frames];
+        for t_ch in 0..tc {
+            let isy = resolve_col_inv_scale(col_scales[dim + t_ch]);
+            let col_y = &targets[t_ch * num_frames..(t_ch + 1) * num_frames];
+            pairs.push(OzakiPairSpec {
+                col_x,
+                isx,
+                col_y,
+                isy,
+            });
+        }
+    }
+    pairs
+}
+
+#[inline]
+fn eval_ozaki_i32_pair(
+    pair: &OzakiPairSpec<'_>,
+    num_frames: usize,
+    chunk_len: usize,
+    num_chunks: usize,
+    out_pair_words: &mut [i32],
+) {
+    for ch in 0..num_chunks {
+        let s = ch * chunk_len;
+        let e = (s + chunk_len).min(num_frames);
+        let words = accum_ozaki_chunk_i32(&pair.col_x[s..e], &pair.col_y[s..e], pair.isx, pair.isy);
+        let dst = ch * OZAKI_WORDS_PER_PAIR;
+        out_pair_words[dst..dst + OZAKI_WORDS_PER_PAIR].copy_from_slice(&words);
+    }
+}
+
+#[inline]
+fn eval_ozaki_split64_pair(
+    pair: &OzakiPairSpec<'_>,
+    num_frames: usize,
+    num_chunks: usize,
+    out_words: &mut [u32; OZAKI_SPLIT64_WORDS_PER_PAIR],
+) {
+    let mut hi64 = 0_i64;
+    let mut lo64 = 0_i64;
+    for ch in 0..num_chunks {
+        let s = ch * GPU_OZAKI_MAX_CHUNK_LEN;
+        let e = (s + GPU_OZAKI_MAX_CHUNK_LEN).min(num_frames);
+        let w = accum_ozaki_chunk_i32(&pair.col_x[s..e], &pair.col_y[s..e], pair.isx, pair.isy);
+        hi64 += (i64::from(w[0]) << 16) + (i64::from(w[1]) << 8) + i64::from(w[2]);
+        lo64 += (i64::from(w[3]) << 8) + i64::from(w[4]);
+    }
+    let h_u = hi64 as u64;
+    let l_u = lo64 as u64;
+    out_words[0] = h_u as u32;
+    out_words[1] = (h_u >> 32) as u32;
+    out_words[2] = l_u as u32;
+    out_words[3] = (l_u >> 32) as u32;
+}
+
 #[inline(always)]
 pub(super) fn resolve_col_inv_scale(entry: [f32; 2]) -> f32 {
     if entry[1] > 0.0 && entry[1].is_finite() {
@@ -113,43 +205,63 @@ pub fn run_ozaki_gram_rhs_i32_cpu(
     let num_pairs = (ozaki_buckets.len() - tail_base) / (num_chunks * OZAKI_WORDS_PER_PAIR);
 
     if u.reduce_pass == 0 {
-        let mut pair_idx = 0_usize;
-        for i in 0..dim {
-            let isx = resolve_col_inv_scale(input.col_scales[i]);
-            for j in i..dim {
-                let isy = resolve_col_inv_scale(input.col_scales[j]);
-                for ch in 0..num_chunks {
-                    let s = ch * chunk_len;
-                    let e = (s + chunk_len).min(num_frames);
-                    let words = accum_ozaki_chunk_i32(
-                        &input.features[i * num_frames + s..i * num_frames + e],
-                        &input.features[j * num_frames + s..j * num_frames + e],
-                        isx,
-                        isy,
-                    );
-                    let dst = tail_base + (pair_idx * num_chunks + ch) * OZAKI_WORDS_PER_PAIR;
-                    ozaki_buckets[dst..dst + OZAKI_WORDS_PER_PAIR].copy_from_slice(&words);
+        let pairs = build_ozaki_pair_specs(
+            input.features,
+            input.targets,
+            input.col_scales,
+            num_frames,
+            dim,
+            tc,
+        );
+        let pair_stride = num_chunks * OZAKI_WORDS_PER_PAIR;
+        let active_tail = &mut ozaki_buckets[tail_base..tail_base + active_pairs * pair_stride];
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let workers = std::thread::available_parallelism()
+                .map_or(4, |n| n.get())
+                .min(active_pairs);
+            if workers > 1
+                && crate::cpu::core_and_adjoint::inner_quad_threads_allowed()
+                && active_pairs * num_frames >= PARALLEL_OZAKI_MIN_WORK
+            {
+                let chunk_pairs = active_pairs.div_ceil(workers);
+                let out_chunks: Vec<&mut [i32]> =
+                    active_tail.chunks_mut(chunk_pairs * pair_stride).collect();
+                let mut pair_chunks = pairs.chunks(chunk_pairs);
+                let mut out_iter = out_chunks.into_iter();
+                if let (Some(first_pairs), Some(first_out)) = (pair_chunks.next(), out_iter.next())
+                {
+                    std::thread::scope(|s| {
+                        for (p_chunk, o_chunk) in pair_chunks.zip(out_iter) {
+                            s.spawn(move || {
+                                for (pair, out_words) in
+                                    p_chunk.iter().zip(o_chunk.chunks_exact_mut(pair_stride))
+                                {
+                                    eval_ozaki_i32_pair(
+                                        pair, num_frames, chunk_len, num_chunks, out_words,
+                                    );
+                                }
+                            });
+                        }
+                        for (pair, out_words) in first_pairs
+                            .iter()
+                            .zip(first_out.chunks_exact_mut(pair_stride))
+                        {
+                            eval_ozaki_i32_pair(pair, num_frames, chunk_len, num_chunks, out_words);
+                        }
+                    });
                 }
-                pair_idx += 1;
+            } else {
+                for (pair, out_words) in pairs.iter().zip(active_tail.chunks_exact_mut(pair_stride))
+                {
+                    eval_ozaki_i32_pair(pair, num_frames, chunk_len, num_chunks, out_words);
+                }
             }
         }
-        for i in 0..dim {
-            let isx = resolve_col_inv_scale(input.col_scales[i]);
-            for t_ch in 0..tc {
-                let isy = resolve_col_inv_scale(input.col_scales[dim + t_ch]);
-                for ch in 0..num_chunks {
-                    let s = ch * chunk_len;
-                    let e = (s + chunk_len).min(num_frames);
-                    let words = accum_ozaki_chunk_i32(
-                        &input.features[i * num_frames + s..i * num_frames + e],
-                        &input.targets[t_ch * num_frames + s..t_ch * num_frames + e],
-                        isx,
-                        isy,
-                    );
-                    let dst = tail_base + (pair_idx * num_chunks + ch) * OZAKI_WORDS_PER_PAIR;
-                    ozaki_buckets[dst..dst + OZAKI_WORDS_PER_PAIR].copy_from_slice(&words);
-                }
-                pair_idx += 1;
+        #[cfg(target_arch = "wasm32")]
+        {
+            for (pair, out_words) in pairs.iter().zip(active_tail.chunks_exact_mut(pair_stride)) {
+                eval_ozaki_i32_pair(pair, num_frames, chunk_len, num_chunks, out_words);
             }
         }
     } else {
@@ -209,47 +321,63 @@ pub fn run_ozaki_gram_rhs_split64_cpu(
     let active_pairs = gram_pairs + feature_dim * target_channels;
     let num_chunks = num_frames.div_ceil(GPU_OZAKI_MAX_CHUNK_LEN);
     let mut split64_words = vec![0_u32; active_pairs * OZAKI_SPLIT64_WORDS_PER_PAIR];
+    let pairs = build_ozaki_pair_specs(
+        features_col_major,
+        targets_col_major,
+        col_scales,
+        num_frames,
+        feature_dim,
+        target_channels,
+    );
 
-    let mut accumulate_pair =
-        |pair_idx: usize, col_x: &[f32], isx: f32, col_y: &[f32], isy: f32| {
-            let mut hi64 = 0_i64;
-            let mut lo64 = 0_i64;
-            for ch in 0..num_chunks {
-                let s = ch * GPU_OZAKI_MAX_CHUNK_LEN;
-                let e = (s + GPU_OZAKI_MAX_CHUNK_LEN).min(num_frames);
-                let w = accum_ozaki_chunk_i32(&col_x[s..e], &col_y[s..e], isx, isy);
-                hi64 += (i64::from(w[0]) << 16) + (i64::from(w[1]) << 8) + i64::from(w[2]);
-                lo64 += (i64::from(w[3]) << 8) + i64::from(w[4]);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let workers = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .min(active_pairs);
+        if workers > 1
+            && crate::cpu::core_and_adjoint::inner_quad_threads_allowed()
+            && active_pairs * num_frames >= PARALLEL_OZAKI_MIN_WORK
+        {
+            let chunk_pairs = active_pairs.div_ceil(workers);
+            let out_chunks: Vec<&mut [u32]> = split64_words
+                .chunks_mut(chunk_pairs * OZAKI_SPLIT64_WORDS_PER_PAIR)
+                .collect();
+            let mut pair_chunks = pairs.chunks(chunk_pairs);
+            let mut out_iter = out_chunks.into_iter();
+            if let (Some(first_pairs), Some(first_out)) = (pair_chunks.next(), out_iter.next()) {
+                std::thread::scope(|s| {
+                    for (p_chunk, o_chunk) in pair_chunks.zip(out_iter) {
+                        s.spawn(move || {
+                            for (pair, out_words) in p_chunk
+                                .iter()
+                                .zip(o_chunk.as_chunks_mut::<OZAKI_SPLIT64_WORDS_PER_PAIR>().0)
+                            {
+                                eval_ozaki_split64_pair(pair, num_frames, num_chunks, out_words);
+                            }
+                        });
+                    }
+                    for (pair, out_words) in first_pairs
+                        .iter()
+                        .zip(first_out.as_chunks_mut::<OZAKI_SPLIT64_WORDS_PER_PAIR>().0)
+                    {
+                        eval_ozaki_split64_pair(pair, num_frames, num_chunks, out_words);
+                    }
+                });
             }
-            let b = pair_idx * OZAKI_SPLIT64_WORDS_PER_PAIR;
-            let h_u = hi64 as u64;
-            let l_u = lo64 as u64;
-            split64_words[b] = h_u as u32;
-            split64_words[b + 1] = (h_u >> 32) as u32;
-            split64_words[b + 2] = l_u as u32;
-            split64_words[b + 3] = (l_u >> 32) as u32;
-        };
-
-    let mut pair_idx = 0_usize;
-    for i in 0..feature_dim {
-        let isx = resolve_col_inv_scale(col_scales[i]);
-        let col_x = &features_col_major[i * num_frames..(i + 1) * num_frames];
-        for j in i..feature_dim {
-            let isy = resolve_col_inv_scale(col_scales[j]);
-            let col_y = &features_col_major[j * num_frames..(j + 1) * num_frames];
-            accumulate_pair(pair_idx, col_x, isx, col_y, isy);
-            pair_idx += 1;
+            return Ok(OzakiSplit64Output {
+                split64_words,
+                num_pairs: active_pairs,
+            });
         }
     }
-    for i in 0..feature_dim {
-        let isx = resolve_col_inv_scale(col_scales[i]);
-        let col_x = &features_col_major[i * num_frames..(i + 1) * num_frames];
-        for t_ch in 0..target_channels {
-            let isy = resolve_col_inv_scale(col_scales[feature_dim + t_ch]);
-            let col_y = &targets_col_major[t_ch * num_frames..(t_ch + 1) * num_frames];
-            accumulate_pair(pair_idx, col_x, isx, col_y, isy);
-            pair_idx += 1;
-        }
+
+    for (pair, out_words) in pairs.iter().zip(
+        split64_words
+            .as_chunks_mut::<OZAKI_SPLIT64_WORDS_PER_PAIR>()
+            .0,
+    ) {
+        eval_ozaki_split64_pair(pair, num_frames, num_chunks, out_words);
     }
 
     Ok(OzakiSplit64Output {
@@ -381,4 +509,122 @@ pub fn reconstruct_ozaki_split64_f64(
         }
     }
     Ok((gram_u, rhs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::abi::{OZAKI_PAIR_TILE_ROWS_DEFAULT, OzakiGramUniforms};
+
+    #[test]
+    fn test_parallel_ozaki_i32_and_split64_zero_ulp_parity() {
+        let dim = 16_usize;
+        let tc = 2_usize;
+        let num_frames = 512_usize;
+        let active_pairs = uplo_u_packed_len(dim) + dim * tc;
+        assert!(active_pairs * num_frames >= PARALLEL_OZAKI_MIN_WORK);
+
+        let mut features = vec![0.0_f32; dim * num_frames];
+        let mut targets = vec![0.0_f32; tc * num_frames];
+        let mut col_scales = vec![[0.0_f32; 2]; dim + tc];
+        for c in 0..dim {
+            let mut m = 0.0_f32;
+            for t in 0..num_frames {
+                let v = ((t as f32) * 0.031 * ((c + 1) as f32)).sin() * (0.5 + 0.1 * c as f32);
+                features[c * num_frames + t] = v;
+                m = m.max(v.abs());
+            }
+            let (s, is) = pow2_ceil_fp32(m);
+            col_scales[c] = [s, is];
+        }
+        for ch in 0..tc {
+            let mut m = 0.0_f32;
+            for t in 0..num_frames {
+                let v = ((t as f32) * 0.073 + (ch as f32) * 0.4).cos() * 1.3;
+                targets[ch * num_frames + t] = v;
+                m = m.max(v.abs());
+            }
+            let (s, is) = pow2_ceil_fp32(m);
+            col_scales[dim + ch] = [s, is];
+        }
+
+        let par_split =
+            run_ozaki_gram_rhs_split64_cpu(&features, &targets, num_frames, dim, tc, &col_scales)
+                .unwrap();
+        let par_p0 = run_ozaki_gram_rhs_i32_cpu(&OzakiGramInput {
+            uniforms: OzakiGramUniforms {
+                num_frames: num_frames as u32,
+                feature_dim: dim as u32,
+                target_channels: tc as u32,
+                chunk_len: GPU_OZAKI_MAX_CHUNK_LEN as u32,
+                num_chunks: 1,
+                pair_tile_rows: OZAKI_PAIR_TILE_ROWS_DEFAULT,
+                reduce_pass: 0,
+                _pad: 0,
+            },
+            features: &features,
+            targets: &targets,
+            col_scales: &col_scales,
+            seed_buckets: None,
+        })
+        .unwrap();
+
+        let (seq_split, seq_p0) = {
+            #[cfg(not(target_arch = "wasm32"))]
+            let _guard = crate::cpu::core_and_adjoint::enter_parallel_tier();
+            let s = run_ozaki_gram_rhs_split64_cpu(
+                &features,
+                &targets,
+                num_frames,
+                dim,
+                tc,
+                &col_scales,
+            )
+            .unwrap();
+            let p0 = run_ozaki_gram_rhs_i32_cpu(&OzakiGramInput {
+                uniforms: OzakiGramUniforms {
+                    num_frames: num_frames as u32,
+                    feature_dim: dim as u32,
+                    target_channels: tc as u32,
+                    chunk_len: GPU_OZAKI_MAX_CHUNK_LEN as u32,
+                    num_chunks: 1,
+                    pair_tile_rows: OZAKI_PAIR_TILE_ROWS_DEFAULT,
+                    reduce_pass: 0,
+                    _pad: 0,
+                },
+                features: &features,
+                targets: &targets,
+                col_scales: &col_scales,
+                seed_buckets: None,
+            })
+            .unwrap();
+            (s, p0)
+        };
+
+        assert_eq!(par_split.split64_words, seq_split.split64_words);
+        assert_eq!(par_p0.ozaki_buckets, seq_p0.ozaki_buckets);
+
+        let par_p1 = run_ozaki_gram_rhs_i32_cpu(&OzakiGramInput {
+            uniforms: OzakiGramUniforms {
+                num_frames: num_frames as u32,
+                feature_dim: dim as u32,
+                target_channels: tc as u32,
+                chunk_len: GPU_OZAKI_MAX_CHUNK_LEN as u32,
+                num_chunks: 1,
+                pair_tile_rows: OZAKI_PAIR_TILE_ROWS_DEFAULT,
+                reduce_pass: 1,
+                _pad: 0,
+            },
+            features: &features,
+            targets: &targets,
+            col_scales: &col_scales,
+            seed_buckets: Some(&par_p0.ozaki_buckets),
+        })
+        .unwrap();
+        let (g_s64, r_s64) =
+            reconstruct_ozaki_split64_f64(&par_split, dim, tc, &col_scales).unwrap();
+        let (g_i32, r_i32) = reconstruct_ozaki_gram_rhs_f64(&par_p1, dim, tc, &col_scales).unwrap();
+        assert_eq!(g_s64, g_i32);
+        assert_eq!(r_s64, r_i32);
+    }
 }
