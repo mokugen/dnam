@@ -64,7 +64,7 @@ pub(super) fn run_phase2b_progressive_adamw(
     model: &mut SonaModelF64,
     global_epochs: &mut usize,
     linear_only: bool,
-    _keep_clean_quad0: bool,
+    keep_clean_quad0: bool,
 ) -> Result<UattCapsuleMetrics, TrainError> {
     let use_joint = ctx.config.use_progressive_matryoshka && ctx.max_tier > 0;
     let stages: Vec<usize> = if linear_only || !use_joint {
@@ -130,6 +130,7 @@ pub(super) fn run_phase2b_progressive_adamw(
     };
 
     if !linear_only
+        && !keep_clean_quad0
         && use_joint
         && model.core_quads[1..]
             .iter()
@@ -169,7 +170,7 @@ pub(super) fn run_phase2b_progressive_adamw(
         let q_t = TIER_QUADS[stage_ti];
         let has_op_t = has_active_op_t(model, q_t);
         let include_extras = has_op_t || model.active_kautz_pairs > 0;
-        let include_readouts = false;
+        let include_readouts = keep_clean_quad0;
         let layout = phase2_layout_for_tier(
             model,
             stage_ti,

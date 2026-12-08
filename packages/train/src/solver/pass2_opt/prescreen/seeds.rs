@@ -414,13 +414,8 @@ pub(in crate::solver::pass2_opt) fn build_clean_broadband_polyadaa_candidate(
     cand.op_n_pre_zoh_hold_depth = 0.0;
     cand.op_n_pre_beta_q = 0.0;
     let q0 = &mut cand.core_quads[0];
-    q0.tone_lp = [0.15; 4];
-    q0.tone_bp = [0.15; 4];
-    q0.tone_hp = [0.15; 4];
     q0.tone_dir = [1.0; 4];
     q0.adaa_drive = [0.25, 0.50, 1.0, 2.0];
-    set_clean_v4_dynamics(q0);
-    seed_clean_front_svf(&mut cand);
     cand.w_ro[0][6] = 0.15;
     cand.w_ro[0][7] = 0.15;
     cand
@@ -511,11 +506,14 @@ mod tests {
         }
 
         let mut ortho = build_clean_broadband_polyadaa_candidate(&base, 48_000.0);
-        assert_eq!(ortho.core_quads[0].tone_lp, [0.15; 4]);
-        assert_eq!(ortho.core_quads[0].tone_bp, [0.15; 4]);
-        assert_eq!(ortho.core_quads[0].tone_hp, [0.15; 4]);
+        assert_eq!(ortho.core_quads[0].tone_lp, [0.0; 4]);
+        assert_eq!(ortho.core_quads[0].tone_bp, [0.0; 4]);
+        assert_eq!(ortho.core_quads[0].tone_hp, [0.0; 4]);
         assert_eq!(ortho.core_quads[0].tone_dir, [1.0; 4]);
-        assert_eq!(ortho.front_svf[0].front_c_bp, [-0.25, -0.5, -1.0, -2.0]);
+        assert_eq!(ortho.core_quads[0].d_pre, [0.0; 4]);
+        assert_eq!(ortho.core_quads[0].se_w_sq, [0.0; 4]);
+        assert_eq!(ortho.front_svf, [FrontSvfF64::default(); 3]);
+        assert_eq!(ortho.core_quads[1].adaa_drive, [0.0; 4]);
         let q0_snap = ortho.core_quads[0];
         init_universal_multiscale_core_quads(&mut ortho, 48_000.0);
         assert_eq!(ortho.core_quads[0], q0_snap);

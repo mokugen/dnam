@@ -548,65 +548,6 @@ pub(super) fn unpack_core_and_fir_sol(
     (direct_s2_u, direct_s2_hp, w_ro_6_to_11, fir)
 }
 
-/// Builds normalized `5 ms` inverse-RMS envelope sample weights over `[0..m)` so quiet
-/// multi-level regimes carry equal relative weight without panicking for short `m < 16` windows.
-pub(super) fn compute_inverse_rms_sample_weights_f32(
-    tgt_l: &[f64],
-    tgt_r: &[f64],
-    sample_rate_hz: f64,
-) -> Vec<f32> {
-    let m = tgt_l.len().min(tgt_r.len());
-    if m == 0 {
-        return Vec::new();
-    }
-    let m_eff = m.max(1);
-    let box_len = ((0.005 * sample_rate_hz).round() as usize).clamp(16.min(m_eff), m_eff);
-    let half_box = box_len / 2;
-    let mut pref_sq = Vec::with_capacity(m + 1);
-    pref_sq.push(0.0_f64);
-    let mut acc_sq = 0.0_f64;
-    for i in 0..m {
-        acc_sq += 0.5 * (tgt_l[i] * tgt_l[i] + tgt_r[i] * tgt_r[i]);
-        pref_sq.push(acc_sq);
-    }
-    let mut env = vec![0.0_f64; m];
-    let mut peak_env = 0.0_f64;
-    for i in 0..m {
-        let lo = i.saturating_sub(half_box);
-        let hi = (i + half_box + 1).min(m);
-        let rms = ((pref_sq[hi] - pref_sq[lo]) / ((hi - lo) as f64))
-            .max(0.0)
-            .sqrt();
-        env[i] = rms;
-        if rms > peak_env {
-            peak_env = rms;
-        }
-    }
-    let env_floor = (0.08 * peak_env).max(1.0e-9);
-    let mut sw = vec![0.0_f64; m];
-    let mut sum_sw2 = 0.0_f64;
-    for i in 0..m {
-        let w_i = 1.0 / env[i].max(env_floor);
-        sw[i] = w_i;
-        sum_sw2 += w_i * w_i;
-    }
-    let norm_sw = ((m as f64) / sum_sw2.max(1.0e-18)).sqrt();
-    sw.into_iter().map(|v| (v * norm_sw) as f32).collect()
-}
-
-/// Multiplies each `m`-sample column in `buf[start..]` elementwise by `sw_f32`.
-pub(super) fn scale_cols_in_place(buf: &mut [f32], start: usize, sw_f32: &[f32]) {
-    let m = sw_f32.len();
-    if m == 0 || start >= buf.len() {
-        return;
-    }
-    for col_chunk in buf[start..].chunks_exact_mut(m.max(1)) {
-        for (dst, &w_i) in col_chunk.iter_mut().zip(sw_f32.iter()) {
-            *dst *= w_i;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
