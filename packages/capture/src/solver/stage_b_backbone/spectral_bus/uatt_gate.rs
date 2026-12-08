@@ -130,11 +130,7 @@ impl<'a> SpectralBusUattEvaluator<'a> {
         let probe = all_active_probe_weights(self.is_stereo);
         let need_bands = probe.needs_bands() && active_mask[1..].iter().any(|&a| a);
 
-        let mut scores = [f64::INFINITY; 4];
-        for (idx, tier) in [Tier::Lite, Tier::Full, Tier::Pro, Tier::Ultra]
-            .into_iter()
-            .enumerate()
-        {
+        let eval_tier = |tier: Tier| -> Result<f64, DnamError> {
             let mut vm = SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(
                 &bin,
                 tier,
@@ -155,9 +151,41 @@ impl<'a> SpectralBusUattEvaluator<'a> {
                 .loss_eval
                 .eval_forward_snapshot(&pred_l, &pred_r, need_bands)
                 .map_err(map_err)?;
-            scores[idx] = uatt_score_db(tier, &snap.raw, active_mask);
+            Ok(uatt_score_db(tier, &snap.raw, active_mask))
+        };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let results: [Result<f64, DnamError>; 4] = std::thread::scope(|s| {
+                let h0 = s.spawn(|| eval_tier(Tier::Lite));
+                let h1 = s.spawn(|| eval_tier(Tier::Full));
+                let h2 = s.spawn(|| eval_tier(Tier::Pro));
+                let r3 = eval_tier(Tier::Ultra);
+                let map_panic = |_| {
+                    DnamError::SchemaValidationError("spectral_bus tier worker panicked".into())
+                };
+                [
+                    h0.join().unwrap_or_else(|e| Err(map_panic(e))),
+                    h1.join().unwrap_or_else(|e| Err(map_panic(e))),
+                    h2.join().unwrap_or_else(|e| Err(map_panic(e))),
+                    r3,
+                ]
+            });
+            let [r0, r1, r2, r3] = results;
+            Ok([r0?, r1?, r2?, r3?])
         }
-        Ok(scores)
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut scores = [f64::INFINITY; 4];
+            for (idx, tier) in [Tier::Lite, Tier::Full, Tier::Pro, Tier::Ultra]
+                .into_iter()
+                .enumerate()
+            {
+                scores[idx] = eval_tier(tier)?;
+            }
+            Ok(scores)
+        }
     }
 }
 

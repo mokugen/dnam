@@ -41,6 +41,99 @@ pub(super) struct CollectedStageCPoints {
     pub(super) mode_a_sweeps: Vec<ModeASweepStem>,
 }
 
+struct StemPointExtract {
+    observed_points: Vec<Vec<f32>>,
+    pending: Vec<PendingPoint>,
+    parsed_windows: Vec<StmcTrajectoryWindow>,
+    mode_a_sweep: Option<ModeASweepStem>,
+}
+
+fn extract_points_for_stem(
+    manifest: &DnamProjManifest,
+    stem: &crate::proj::schema::StemRegistryEntry,
+    stmc_raw: &[u8],
+    dry_lr: &[[f32; 2]],
+    base_ctrls: &[f32],
+    [n_active, n_fit_static, n_fit_sweep]: [usize; 3],
+) -> Option<StemPointExtract> {
+    let stmc_view = verify_proj_stmc_capsule(stmc_raw).ok()?;
+    let ch = if (stmc_view.flags & STMC_FLAG_STEREO) != 0 {
+        2
+    } else {
+        1
+    };
+    let wet_lr = decode_coreset_lr(stmc_view.wet_coreset_fp32, ch);
+    let base_meta_ctrls = parse_stem_control_values(manifest, &stem.controls_meta, base_ctrls);
+    let parsed_windows = stmc_view.windows.clone();
+    let mode_a_sweep = ((stmc_view.flags & STMC_FLAG_MODE_A_SWEEP) != 0
+        && !dry_lr.is_empty()
+        && !wet_lr.is_empty())
+    .then(|| build_mode_a_sweep_schedule(&stmc_view.windows, &base_meta_ctrls))
+    .filter(|sched| sched.m_max >= 2)
+    .map(|_| {
+        let sweep_n = n_active.min(wet_lr.len()).min(dry_lr.len());
+        ModeASweepStem {
+            n_active: sweep_n,
+            wet_lr: wet_lr[..sweep_n].to_vec(),
+        }
+    });
+
+    let (mut observed_points, mut pending) = (Vec::new(), Vec::new());
+    let (mut pairs, mut extracted) = (Vec::new(), Vec::new());
+    let sweep_inp = SweepStemInputs {
+        dry_lr,
+        wet_lr: &wet_lr,
+        n_fit: n_fit_sweep,
+        n_active,
+        windows: &stmc_view.windows,
+        base_meta_ctrls: &base_meta_ctrls,
+    };
+    if !dry_lr.is_empty() && extract_sweep_windows_for_stem(&sweep_inp, &mut pairs, &mut extracted)
+    {
+        for win in extracted {
+            let win_dry = &dry_lr[win.start_frame..win.start_frame + n_fit_sweep];
+            let dry_msq = win_dry
+                .iter()
+                .map(|&[l, r]| 0.5 * (f64::from(l).powi(2) + f64::from(r).powi(2)))
+                .sum::<f64>()
+                / (n_fit_sweep.max(1) as f64);
+            if dry_msq.sqrt() <= 1.0e-5 {
+                continue;
+            }
+            observed_points.push(win.phys_controls.clone());
+            pending.push(PendingPoint {
+                dry_off: win.start_frame,
+                len: n_fit_sweep,
+                wet_lr: wet_lr[win.start_frame..win.start_frame + n_fit_sweep].to_vec(),
+                phys_controls: win.phys_controls,
+            });
+        }
+    } else if !stem.is_star_center && wet_lr.len() >= 64 && !dry_lr.is_empty() {
+        observed_points.push(base_meta_ctrls.clone());
+        let (dry_off, len) = if (A5_ACTIVE_BURST_END..48_000).contains(&n_active)
+            && dry_lr.len() >= A5_STATIONARY_OFFSET + A5_STATIONARY_FIT_LEN
+            && wet_lr.len() >= A5_STATIONARY_OFFSET + A5_STATIONARY_FIT_LEN
+        {
+            (A5_STATIONARY_OFFSET, A5_STATIONARY_FIT_LEN)
+        } else {
+            (0, wet_lr.len().min(n_fit_static).min(dry_lr.len()))
+        };
+        pending.push(PendingPoint {
+            dry_off,
+            len,
+            wet_lr: wet_lr[dry_off..dry_off + len].to_vec(),
+            phys_controls: base_meta_ctrls,
+        });
+    }
+
+    Some(StemPointExtract {
+        observed_points,
+        pending,
+        parsed_windows,
+        mode_a_sweep,
+    })
+}
+
 /// Collects trajectory windows and pending fit points across all enabled stems (`star_center`
 /// Mode A sweeps + off-center stems) so neither sweep metadata nor control points are dropped.
 pub(super) fn collect_stage_c_points(
@@ -50,11 +143,10 @@ pub(super) fn collect_stage_c_points(
     base_ctrls: &[f32],
     active_frames_hint: usize,
 ) -> CollectedStageCPoints {
-    let avail = dry_lr.len();
     let n_active = if active_frames_hint == 0 {
-        avail
+        dry_lr.len()
     } else {
-        active_frames_hint.min(avail)
+        active_frames_hint.min(dry_lr.len())
     };
     let n_fit_static = if n_active >= 48_000 {
         4_096
@@ -62,112 +154,58 @@ pub(super) fn collect_stage_c_points(
         2_048.min(n_active)
     };
     let n_fit_sweep = 2_048.min(n_active);
-
-    let mut observed_points = Vec::new();
-    let mut pending = Vec::new();
-    let mut parsed_windows: Vec<Vec<StmcTrajectoryWindow>> = Vec::new();
-    let mut mode_a_sweeps = Vec::new();
-
-    for stem in manifest.stems_registry.iter().filter(|s| s.enabled) {
-        let Some(stmc_raw) = stmc_by_id.get(&stem.chunk_id) else {
-            continue;
-        };
-        let Ok(stmc_view) = verify_proj_stmc_capsule(stmc_raw) else {
-            continue;
-        };
-        let ch = if (stmc_view.flags & STMC_FLAG_STEREO) != 0 {
-            2
-        } else {
-            1
-        };
-        let wet_lr = decode_coreset_lr(stmc_view.wet_coreset_fp32, ch);
-        let base_meta_ctrls = parse_stem_control_values(manifest, &stem.controls_meta, base_ctrls);
-        parsed_windows.push(stmc_view.windows.clone());
-
-        if (stmc_view.flags & STMC_FLAG_MODE_A_SWEEP) != 0
-            && !dry_lr.is_empty()
-            && !wet_lr.is_empty()
-        {
-            let schedule = build_mode_a_sweep_schedule(&stmc_view.windows, &base_meta_ctrls);
-            if schedule.m_max >= 2 {
-                let sweep_n = n_active.min(wet_lr.len()).min(dry_lr.len());
-                mode_a_sweeps.push(ModeASweepStem {
-                    n_active: sweep_n,
-                    wet_lr: wet_lr[..sweep_n].to_vec(),
-                });
-            }
-        }
-
-        let mut pairs = Vec::new();
-        let mut extracted = Vec::new();
-        if !dry_lr.is_empty()
-            && extract_sweep_windows_for_stem(
-                &SweepStemInputs {
-                    dry_lr,
-                    wet_lr: &wet_lr,
-                    n_fit: n_fit_sweep,
-                    n_active,
-                    windows: &stmc_view.windows,
-                    base_meta_ctrls: &base_meta_ctrls,
-                },
-                &mut pairs,
-                &mut extracted,
-            )
-        {
-            for win in extracted {
-                let win_dry = &dry_lr[win.start_frame..win.start_frame + n_fit_sweep];
-                let dry_msq = win_dry
-                    .iter()
-                    .map(|&[l, r]| {
-                        let lf = f64::from(l);
-                        let rf = f64::from(r);
-                        0.5 * (lf * lf + rf * rf)
-                    })
-                    .sum::<f64>()
-                    / (n_fit_sweep.max(1) as f64);
-                if dry_msq.sqrt() <= 1.0e-5 {
-                    continue;
+    let stem_inputs: Vec<_> = manifest
+        .stems_registry
+        .iter()
+        .filter(|s| s.enabled)
+        .filter_map(|s| stmc_by_id.get(&s.chunk_id).map(|raw| (s, raw.as_slice())))
+        .collect();
+    let run_stem = |&(s, raw): &(&crate::proj::schema::StemRegistryEntry, &[u8])| {
+        extract_points_for_stem(
+            manifest,
+            s,
+            raw,
+            dry_lr,
+            base_ctrls,
+            [n_active, n_fit_static, n_fit_sweep],
+        )
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let extracts: Vec<_> = if stem_inputs.len() > 1 && !dry_lr.is_empty() {
+        let workers = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .min(stem_inputs.len());
+        let chunk_size = stem_inputs.len().div_ceil(workers);
+        std::thread::scope(|s| {
+            let mut chunks = stem_inputs.chunks(chunk_size);
+            let first = chunks.next().unwrap_or(&[]);
+            let handles: Vec<_> = chunks
+                .map(|sub| s.spawn(move || sub.iter().map(run_stem).collect::<Vec<_>>()))
+                .collect();
+            let mut out: Vec<_> = first.iter().map(run_stem).collect();
+            for h in handles {
+                if let Ok(v) = h.join() {
+                    out.extend(v);
                 }
-                observed_points.push(win.phys_controls.clone());
-                let wet_slice = wet_lr[win.start_frame..win.start_frame + n_fit_sweep].to_vec();
-                pending.push(PendingPoint {
-                    dry_off: win.start_frame,
-                    len: n_fit_sweep,
-                    wet_lr: wet_slice,
-                    phys_controls: win.phys_controls,
-                });
             }
-            continue;
-        }
+            out
+        })
+    } else {
+        stem_inputs.iter().map(run_stem).collect()
+    };
+    #[cfg(target_arch = "wasm32")]
+    let extracts: Vec<_> = stem_inputs.iter().map(run_stem).collect();
 
-        if !stem.is_star_center && wet_lr.len() >= 64 && !dry_lr.is_empty() {
-            observed_points.push(base_meta_ctrls.clone());
-            if (A5_ACTIVE_BURST_END..48_000).contains(&n_active)
-                && dry_lr.len() >= A5_STATIONARY_OFFSET + A5_STATIONARY_FIT_LEN
-                && wet_lr.len() >= A5_STATIONARY_OFFSET + A5_STATIONARY_FIT_LEN
-            {
-                let wet_slice = wet_lr
-                    [A5_STATIONARY_OFFSET..A5_STATIONARY_OFFSET + A5_STATIONARY_FIT_LEN]
-                    .to_vec();
-                pending.push(PendingPoint {
-                    dry_off: A5_STATIONARY_OFFSET,
-                    len: A5_STATIONARY_FIT_LEN,
-                    wet_lr: wet_slice,
-                    phys_controls: base_meta_ctrls,
-                });
-            } else {
-                let len = wet_lr.len().min(n_fit_static).min(dry_lr.len());
-                let wet_slice = wet_lr[..len].to_vec();
-                pending.push(PendingPoint {
-                    dry_off: 0,
-                    len,
-                    wet_lr: wet_slice,
-                    phys_controls: base_meta_ctrls,
-                });
-            }
+    let (mut observed_points, mut pending, mut parsed_windows, mut mode_a_sweeps) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for ext in extracts.into_iter().flatten() {
+        observed_points.extend(ext.observed_points);
+        pending.extend(ext.pending);
+        parsed_windows.push(ext.parsed_windows);
+        if let Some(sw) = ext.mode_a_sweep {
+            mode_a_sweeps.push(sw);
         }
     }
-
     CollectedStageCPoints {
         observed_points,
         pending,

@@ -69,6 +69,35 @@ pub struct StageCKnobsOutput {
     pub panama_sample_rows: Vec<PanamaSampleRow>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+std::thread_local! {
+    static STAGE_C_PARALLEL_DEPTH: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct StageCParallelGuard;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for StageCParallelGuard {
+    fn drop(&mut self) {
+        STAGE_C_PARALLEL_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use]
+fn enter_stage_c_parallel_tier() -> StageCParallelGuard {
+    STAGE_C_PARALLEL_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+    StageCParallelGuard
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+#[must_use]
+pub(super) fn inner_stage_c_threads_allowed() -> bool {
+    STAGE_C_PARALLEL_DEPTH.with(|d| d.get() == 0)
+}
+
 #[inline]
 fn now_ms_token() -> Option<std::time::Instant> {
     #[cfg(not(target_arch = "wasm32"))]
@@ -430,14 +459,10 @@ pub(crate) fn solve_stage_c_knobs_with_options(
             fast_mode,
             derived_baseline.as_ref(),
         );
-        let mut vms = PointSolveVms {
-            vm_ultra: &mut vm_ultra,
-            vm_lite: &mut vm_lite,
-        };
+        let mut prepared = Vec::with_capacity(collected.pending.len());
         for pt in collected.pending {
-            let dry_slice = &dry_lr[pt.dry_off..pt.dry_off + pt.len];
             let div_profile = div_ctx.compute_point_divergence_profile(
-                vms.vm_ultra,
+                &mut vm_ultra,
                 pt.dry_off,
                 pt.len,
                 &pt.wet_lr,
@@ -465,7 +490,15 @@ pub(crate) fn solve_stage_c_knobs_with_options(
                     }
                 }
             }
-            let solved = solve_point_gra_sample(
+            prepared.push((pt, div_profile, pt_seed));
+        }
+
+        let solve_one = |pt: &collect::PendingPoint,
+                         div_profile: dnam_train::StemDivergenceProfile,
+                         pt_seed: &GraPointSeed,
+                         vms: &mut PointSolveVms<'_, '_>| {
+            let dry_slice = &dry_lr[pt.dry_off..pt.dry_off + pt.len];
+            solve_point_gra_sample(
                 PointSolveInputs {
                     runner: &runner,
                     base_ultra: &base_ultra,
@@ -482,15 +515,95 @@ pub(crate) fn solve_stage_c_knobs_with_options(
                     fast_mode,
                     dry_win: dry_slice,
                     wet_win: &pt.wet_lr,
-                    phys_controls: pt.phys_controls,
+                    phys_controls: pt.phys_controls.clone(),
                     specs: &specs,
                     bank: &bank,
                 },
-                &pt_seed,
-                &mut vms,
-            )?;
-            samples.push(solved.sample);
-            stage_slot_weights.push(solved.stage_slot_weights);
+                pt_seed,
+                vms,
+            )
+        };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut parallel_done = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        if prepared.len() > 1 {
+            let workers = std::thread::available_parallelism()
+                .map_or(4, |n| n.get())
+                .min(prepared.len());
+            if workers > 1 {
+                parallel_done = true;
+                let chunk_size = prepared.len().div_ceil(workers);
+                let mut chunks = prepared.chunks(chunk_size);
+                let first_chunk = chunks.next().unwrap_or(&[]);
+                let results = std::thread::scope(|s| -> Result<Vec<_>, DnamError> {
+                    let mut handles = Vec::with_capacity(workers - 1);
+                    for sub in chunks {
+                        let ultra_v = &ultra_view;
+                        let lite_v = &lite_view;
+                        handles.push(s.spawn(move || {
+                            let _guard = enter_stage_c_parallel_tier();
+                            let mut w_ultra = SonaVm::<DefaultMathBackend>::from_view_owned(
+                                ultra_v, max_tier, sr_f32, false,
+                            )
+                            .map_err(map_stage_err)?;
+                            let mut w_lite = SonaVm::<DefaultMathBackend>::from_view_owned(
+                                lite_v,
+                                Tier::Lite,
+                                sr_f32,
+                                false,
+                            )
+                            .map_err(map_stage_err)?;
+                            let mut w_vms = PointSolveVms {
+                                vm_ultra: &mut w_ultra,
+                                vm_lite: &mut w_lite,
+                            };
+                            let mut out = Vec::with_capacity(sub.len());
+                            for (pt, div_profile, pt_seed) in sub {
+                                out.push(solve_one(pt, *div_profile, pt_seed, &mut w_vms)?);
+                            }
+                            Ok::<_, DnamError>(out)
+                        }));
+                    }
+                    let mut all = Vec::with_capacity(prepared.len());
+                    {
+                        let _guard = enter_stage_c_parallel_tier();
+                        let mut vms0 = PointSolveVms {
+                            vm_ultra: &mut vm_ultra,
+                            vm_lite: &mut vm_lite,
+                        };
+                        for (pt, div_profile, pt_seed) in first_chunk {
+                            all.push(solve_one(pt, *div_profile, pt_seed, &mut vms0)?);
+                        }
+                    }
+                    for h in handles {
+                        let chunk_out = h.join().map_err(|_| {
+                            DnamError::SchemaValidationError("Stage C worker panicked".into())
+                        })??;
+                        all.extend(chunk_out);
+                    }
+                    Ok(all)
+                })?;
+                for solved in results {
+                    samples.push(solved.sample);
+                    stage_slot_weights.push(solved.stage_slot_weights);
+                }
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let need_seq = !parallel_done;
+        #[cfg(target_arch = "wasm32")]
+        let need_seq = true;
+        if need_seq {
+            let mut vms = PointSolveVms {
+                vm_ultra: &mut vm_ultra,
+                vm_lite: &mut vm_lite,
+            };
+            for (pt, div_profile, pt_seed) in prepared {
+                let solved = solve_one(&pt, div_profile, &pt_seed, &mut vms)?;
+                samples.push(solved.sample);
+                stage_slot_weights.push(solved.stage_slot_weights);
+            }
         }
     }
     let pre_anchor_len = samples.len();

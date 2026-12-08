@@ -299,11 +299,10 @@ pub(super) fn screen_sensitive_slots_and_warm_seed(
         return (sens_slots, init_st, grad, None);
     }
 
-    let mut best_state: Option<AdjointStageState> = None;
-    for fam_slots in active_families {
-        let mut fam_init = init_st;
+    let mut fam_inits = vec![init_st; active_families.len()];
+    for (idx, fam_slots) in active_families.iter().enumerate() {
         if fam_slots.contains(&10) {
-            let mut best_probe_score = best_state.as_ref().map_or(f64::INFINITY, |s| s.score);
+            let mut best_probe_score = f64::INFINITY;
             if let Ok((zl, zr)) =
                 render_vm_with_stage_targets(vms.vm_ultra, adj.in_l32, adj.in_r32, &init_st)
             {
@@ -319,17 +318,20 @@ pub(super) fn screen_sensitive_slots_and_warm_seed(
                     let (sc, _) = eval_vm_window_uatt(score_ctx, &pl, &pr);
                     if sc < best_probe_score {
                         best_probe_score = sc;
-                        fam_init = cand_st;
+                        fam_inits[idx] = cand_st;
                     }
                 }
             }
         }
+    }
+
+    let solve_fam = |(fam_slots, fam_init): (&Vec<usize>, &[f64; STAGE_TARGET_SLOTS])| {
         let mut fam_cfg = base_cfg.clone();
-        fam_cfg.active_slots = fam_slots;
+        fam_cfg.active_slots = fam_slots.clone();
         fam_cfg.opt.max_iters = 12;
         fam_cfg.opt.max_line_search = 4;
         fam_cfg.opt.patience = 2;
-        if let Ok(rep) = solve_point_stage_targets_adjoint_with_repeatability(
+        solve_point_stage_targets_adjoint_with_repeatability(
             &StageTargetSolveInput {
                 runner: inp.runner,
                 base: inp.base_ultra,
@@ -337,30 +339,65 @@ pub(super) fn screen_sensitive_slots_and_warm_seed(
                 in_r: adj.in_r,
                 target_l: adj.tgt_l,
                 target_r: adj.tgt_r,
-                init_targets: &fam_init,
+                init_targets: fam_init,
                 z_stage,
                 bounds: inp.bounds,
             },
             &fam_cfg,
             inp.repeatability,
             None,
-        ) {
-            let mut fam_st = rep.stage_targets;
-            fam_st[STAGE_TARGET_SLOTS - 1] = 0.0;
-            if let Ok((fl, fr)) =
-                render_vm_with_stage_targets(vms.vm_ultra, adj.in_l32, adj.in_r32, &fam_st)
-            {
-                let (score_f, raw_f) = eval_vm_window_uatt(score_ctx, &fl, &fr);
-                let improves = best_state.as_ref().is_none_or(|prev| score_f < prev.score);
-                if improves {
-                    best_state = Some(AdjointStageState {
-                        st: fam_st,
-                        l: fl,
-                        r: fr,
-                        score: score_f,
-                        raw: raw_f,
-                    });
+        )
+        .ok()
+    };
+
+    let fam_solved: Vec<_> = {
+        #[cfg(not(target_arch = "wasm32"))]
+        if active_families.len() > 1 && super::super::inner_stage_c_threads_allowed() {
+            std::thread::scope(|s| {
+                let mut it = active_families.iter().zip(&fam_inits);
+                let first = it.next().expect("non-empty families");
+                let handles: Vec<_> = it.map(|pair| s.spawn(move || solve_fam(pair))).collect();
+                let mut out = Vec::with_capacity(active_families.len());
+                out.push(solve_fam(first));
+                for h in handles {
+                    out.push(h.join().ok().flatten());
                 }
+                out
+            })
+        } else {
+            active_families
+                .iter()
+                .zip(&fam_inits)
+                .map(solve_fam)
+                .collect()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            active_families
+                .iter()
+                .zip(&fam_inits)
+                .map(solve_fam)
+                .collect()
+        }
+    };
+
+    let mut best_state: Option<AdjointStageState> = None;
+    for rep in fam_solved.into_iter().flatten() {
+        let mut fam_st = rep.stage_targets;
+        fam_st[STAGE_TARGET_SLOTS - 1] = 0.0;
+        if let Ok((fl, fr)) =
+            render_vm_with_stage_targets(vms.vm_ultra, adj.in_l32, adj.in_r32, &fam_st)
+        {
+            let (score_f, raw_f) = eval_vm_window_uatt(score_ctx, &fl, &fr);
+            let improves = best_state.as_ref().is_none_or(|prev| score_f < prev.score);
+            if improves {
+                best_state = Some(AdjointStageState {
+                    st: fam_st,
+                    l: fl,
+                    r: fr,
+                    score: score_f,
+                    raw: raw_f,
+                });
             }
         }
     }

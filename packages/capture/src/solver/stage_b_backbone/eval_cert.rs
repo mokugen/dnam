@@ -234,7 +234,7 @@ pub(super) fn eval_all_four_tier_fast_cert_at_rate(
     };
     let n = dry_lr.len().min(wet_lr.len());
     let warmup = canonical_eval_warmup(n).min(n.saturating_sub(1));
-    let mut cache = if n > warmup + 8 {
+    let cache = if n > warmup + 8 {
         let keep_in_r = dual_in || !mono_out;
         let dry_mid: Vec<f64> = dry_lr[warmup..n]
             .iter()
@@ -252,20 +252,59 @@ pub(super) fn eval_all_four_tier_fast_cert_at_rate(
     } else {
         None
     };
-    let mut out: [Option<UattFastCertMetrics>; 4] = [None, None, None, None];
-    for (idx, &tier) in ALL_TIERS.iter().enumerate() {
-        out[idx] = eval_tier_fast_cert(
-            dnam_bin,
-            tier,
-            mono_out,
-            dual_in,
-            dry_lr,
-            wet_lr,
-            sr,
-            cache.as_mut(),
-        )?;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let eval_tier = |tier: Tier| -> Result<Option<UattFastCertMetrics>, DnamError> {
+            let mut local_cache = cache.clone();
+            eval_tier_fast_cert(
+                dnam_bin,
+                tier,
+                mono_out,
+                dual_in,
+                dry_lr,
+                wet_lr,
+                sr,
+                local_cache.as_mut(),
+            )
+        };
+        let results: [Result<Option<UattFastCertMetrics>, DnamError>; 4] =
+            std::thread::scope(|s| {
+                let h0 = s.spawn(|| eval_tier(ALL_TIERS[0]));
+                let h1 = s.spawn(|| eval_tier(ALL_TIERS[1]));
+                let h2 = s.spawn(|| eval_tier(ALL_TIERS[2]));
+                let r3 = eval_tier(ALL_TIERS[3]);
+                let map_panic =
+                    |_| DnamError::SchemaValidationError("eval_cert tier worker panicked".into());
+                [
+                    h0.join().unwrap_or_else(|e| Err(map_panic(e))),
+                    h1.join().unwrap_or_else(|e| Err(map_panic(e))),
+                    h2.join().unwrap_or_else(|e| Err(map_panic(e))),
+                    r3,
+                ]
+            });
+        let [r0, r1, r2, r3] = results;
+        Ok([r0?, r1?, r2?, r3?])
     }
-    Ok(out)
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut cache = cache;
+        let mut out: [Option<UattFastCertMetrics>; 4] = [None, None, None, None];
+        for (idx, &tier) in ALL_TIERS.iter().enumerate() {
+            out[idx] = eval_tier_fast_cert(
+                dnam_bin,
+                tier,
+                mono_out,
+                dual_in,
+                dry_lr,
+                wet_lr,
+                sr,
+                cache.as_mut(),
+            )?;
+        }
+        Ok(out)
+    }
 }
 
 pub(super) fn eval_all_four_tier_phase_lock_db_at_rate(
