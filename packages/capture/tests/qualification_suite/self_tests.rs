@@ -3,9 +3,20 @@
 //! local synthetic [`BlackBoxModel`] targets (`0` dependencies on `Chain01..Chain18`).
 
 use dnam_capture::metrics::repeatability::TargetRepeatabilityProfile;
+use dnam_capture::proj::bundle::DnamProjView;
+use dnam_capture::proj::capsules::{
+    decode_proj_stmc_f32, verify_proj_inpc_capsule, verify_proj_stat_uplo_u,
+    verify_proj_stmc_capsule,
+};
+use dnam_capture::proj::directory::ProjChunkKind;
 use dnam_capture::solver::{ComputeBackendPreference, SolverQualityMode, canonical_eval_warmup};
 use dnam_capture::stimulus::TopologyProbeMode;
-use dnam_capture::{CORESET_FP32_CANONICAL_25S_FRAMES, DistillationTarget, StemStimulus};
+use dnam_capture::{
+    CORESET_FP32_CANONICAL_25S_FRAMES, CORESET_FP32_MIN_FRAMES_PER_STEM, DistillationTarget,
+    StemStimulus,
+};
+use dnam_engine::Tier;
+use dnam_engine::provenance::DefaultCryptoProvider;
 use dnam_engine::schema::DnamError;
 use dnam_fixtures::{
     BlackBoxModel, FixtureBitDepth, FixtureControlSpec, FixtureDeviceMetadata, FixtureSwitchSpec,
@@ -18,7 +29,7 @@ use super::adapter::{
 use super::excitations::{build_unseen_control_vectors, build_unseen_holdout_excitation_48k};
 use super::harness::{
     EvalMatrixConfig, QualifyConfig, assert_qualification_passed, evaluate_tier_outputs_4metric,
-    qualify_fixture_3level,
+    qualify_fixture_3level, qualify_fixture_3level_with_proj, render_dnam_tiers,
 };
 
 #[derive(Clone, Debug)]
@@ -459,6 +470,7 @@ fn test_m25_00_harness_l1_l2_cpu_and_negative_falsification() {
 }
 
 #[test]
+#[ignore = "full 3-level L1->L2->L3 parametric CPU qualification (~10 min); run via moon run capture:qualify"]
 fn test_m25_00_harness_l1_l2_l3_parametric_cpu() {
     // P == 2 parametric drive+switch chain qualifies strictly through L1 -> L2 -> L3
     let rep_param = qualify_fixture_3level(
@@ -502,4 +514,145 @@ fn test_qualify_config_diag_stop_after_l2_flags() {
     assert!(!fast.allow_diag_stop_after_l2);
     let canonical = QualifyConfig::canonical(ComputeBackendPreference::Cpu);
     assert!(canonical.allow_diag_stop_after_l2);
+}
+
+#[test]
+fn test_qualification_harness_3level_plumbing_contract() {
+    let cfg = QualifyConfig {
+        backend: ComputeBackendPreference::Cpu,
+        quality_mode: SolverQualityMode::ThresholdStop {
+            target_slack_milli_db: 500,
+            max_polish_iters: 1,
+        },
+        max_frames_per_stem: 1,
+        coreset_frames_48k: CORESET_FP32_MIN_FRAMES_PER_STEM,
+        run_live_null_test: false,
+        holdout_frames_48k: 4_096,
+        allow_diag_stop_after_l2: false,
+    };
+    let out = qualify_fixture_3level_with_proj(SynthParametricDriveModel::new, cfg);
+    assert_eq!(out.report.fixture_id, "Synth-Parametric-Drive");
+    assert_eq!(out.report.num_controls, 2);
+    assert_eq!(out.report.backend, ComputeBackendPreference::Cpu);
+    assert_eq!(out.report.level1.level_name, "L1");
+    assert_eq!(out.report.level1.tiers_by_channel.len(), 1);
+    assert_eq!(out.report.level2.level_name, "L2");
+    assert_eq!(out.report.level2.tiers_by_channel.len(), 1);
+
+    let l3 = out
+        .report
+        .level3
+        .as_ref()
+        .expect("L3 must execute when P > 0");
+    assert_eq!(l3.len(), 4);
+    assert_eq!(l3[0].label, "interior_low");
+    for row in l3 {
+        assert!(row.frozen_ultra_phase_lock_db.is_finite());
+        assert_eq!(row.eval.tiers_by_channel.len(), 1);
+    }
+    assert!(out.report.level1.zero_dc_ok);
+    assert!(out.report.level2.zero_dc_ok);
+
+    let l3_proj_bytes = out
+        .l3_proj_bytes
+        .as_deref()
+        .expect("L3 .dnam-proj bytes must be returned when P > 0");
+    let crypto = DefaultCryptoProvider::default();
+    for (label, bytes, min_stmc) in [
+        ("L1", out.l1_proj_bytes.as_slice(), 1usize),
+        ("L3", l3_proj_bytes, 2usize),
+    ] {
+        let view = DnamProjView::from_bytes(bytes, &crypto)
+            .unwrap_or_else(|e| panic!("{label} DnamProjView invalid: {e:?}"));
+        let inpc_entry = view
+            .directory
+            .iter()
+            .find(|e| e.kind() == Ok(ProjChunkKind::Inpc))
+            .unwrap_or_else(|| panic!("{label} missing INPC chunk"));
+        let inpc_payload = view
+            .chunk_slice(ProjChunkKind::Inpc, inpc_entry.chunk_id)
+            .unwrap();
+        let inpc = verify_proj_inpc_capsule(inpc_payload).unwrap();
+        assert_eq!(
+            inpc.num_frames as usize, CORESET_FP32_MIN_FRAMES_PER_STEM,
+            "{label} INPC frame count mismatch"
+        );
+
+        let stmc_entries: Vec<_> = view
+            .directory
+            .iter()
+            .filter(|e| e.kind() == Ok(ProjChunkKind::Stmc))
+            .collect();
+        assert!(
+            stmc_entries.len() >= min_stmc,
+            "{label} expected >= {min_stmc} STMC chunks, got {}",
+            stmc_entries.len()
+        );
+        for stmc_entry in stmc_entries {
+            let stmc_payload = view
+                .chunk_slice(ProjChunkKind::Stmc, stmc_entry.chunk_id)
+                .unwrap();
+            let stmc = verify_proj_stmc_capsule(stmc_payload).unwrap();
+            let (stmc_l, _) = decode_proj_stmc_f32(&stmc);
+            assert_eq!(
+                stmc_l.len(),
+                CORESET_FP32_MIN_FRAMES_PER_STEM,
+                "{label} STMC frame count mismatch"
+            );
+        }
+
+        let stat_entry = view
+            .directory
+            .iter()
+            .find(|e| e.kind() == Ok(ProjChunkKind::Stat))
+            .unwrap_or_else(|| panic!("{label} missing STAT chunk"));
+        let stat_payload = view
+            .chunk_slice(ProjChunkKind::Stat, stat_entry.chunk_id)
+            .unwrap();
+        let stat_dim = verify_proj_stat_uplo_u(stat_payload).unwrap();
+        assert!(stat_dim >= 64, "{label} STAT dim {stat_dim} < 64");
+    }
+
+    // Verify direct render_dnam_tiers + evaluate_tier_outputs_4metric contract on L3 container
+    let (probe_dry, _) = build_unseen_holdout_excitation_48k(
+        0x4D32_355F_504C_0001,
+        TopologyProbeMode::Mono1To1,
+        4_096,
+    );
+    let warmup = canonical_eval_warmup(probe_dry.len());
+    let rendered = render_dnam_tiers(
+        l3_proj_bytes,
+        1,
+        &probe_dry,
+        None,
+        &[0.35, 1.0],
+        warmup,
+        false,
+    )
+    .unwrap();
+    assert_eq!(rendered.models_by_channel.len(), 1);
+    for t in 0..4 {
+        assert_eq!(rendered.models_by_channel[0][t].len(), probe_dry.len());
+        assert!(rendered.lufs_by_channel[0][t].is_finite());
+    }
+    let dry_f64: Vec<f64> = probe_dry.iter().copied().map(f64::from).collect();
+    let probe_eval = evaluate_tier_outputs_4metric(
+        EvalMatrixConfig {
+            level_name: "L3_CONTRACT",
+            is_holdout_eval: true,
+            require_target_floors: false,
+            require_monotone: false,
+            require_lufs_parity: false,
+            sample_rate_hz: 48_000.0,
+            warmup,
+            zero_dc_ok: rendered.zero_dc_ok,
+        },
+        &[rendered.models_by_channel[0][3].clone()],
+        Some(&[dry_f64]),
+        &rendered.models_by_channel,
+        &[TargetRepeatabilityProfile::deterministic()],
+        &rendered.lufs_by_channel,
+    );
+    assert_eq!(probe_eval.tiers_by_channel.len(), 1);
+    assert_eq!(probe_eval.tiers_by_channel[0][3].tier, Tier::Ultra);
 }
