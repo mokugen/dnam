@@ -6,6 +6,7 @@ import {
   existsSync,
   mkdirSync,
   openSync,
+  readFileSync,
   readSync,
   realpathSync,
   statSync,
@@ -191,8 +192,10 @@ optimizeWasm("-O1", wasmSrcPath, destWasmPath, false);
 //    `--no-default-features --features worker-trainer`, `opt-level = 3`, `+simd128`, LTO,
 //    `4 MiB` WASM shadow stack matching `TRAINER_WASM_INITIAL_PAGES = 256` without
 //    invalidating upstream cached workspace `.rmeta` artifacts for lean `dnam.wasm`).
-const workerTrainerConfig =
-  targetMode === "debug"
+const workerTrainerConfig = [
+  "--config",
+  'target.wasm32-unknown-unknown.rustflags=["-C","target-feature=+simd128","-C","link-arg=--import-memory","-C","link-arg=--export-memory","-C","link-arg=--max-memory=536870912","-C","link-arg=-zstack-size=4194304"]',
+  ...(targetMode === "debug"
     ? [
         "--config",
         "profile.dev.opt-level=3",
@@ -201,11 +204,12 @@ const workerTrainerConfig =
         "--config",
         'profile.dev.strip="debuginfo"',
       ]
-    : wasmExtraConfig;
+    : wasmExtraConfig),
+];
 execFileSync(
   "cargo",
   [
-    "rustc",
+    "build",
     "--package",
     "dnam-js",
     "--target",
@@ -215,9 +219,6 @@ execFileSync(
     "--features",
     "worker-trainer",
     ...workerTrainerConfig,
-    "--",
-    "-C",
-    "link-arg=-zstack-size=4194304",
   ],
   {
     cwd: repoRoot,
@@ -230,3 +231,61 @@ if (!existsSync(wasmSrcPath)) {
   throw new Error(`Expected worker trainer WASM binary at ${wasmSrcPath}`);
 }
 optimizeWasm("-O3", wasmSrcPath, destWorkerWasmPath, true);
+
+function readWasmStackPointerInit(wasmPath) {
+  const buf = readFileSync(wasmPath);
+  const readVarU = (pos) => {
+    let val = 0;
+    let shift = 0;
+    while (pos.i < buf.length) {
+      const byte = buf[pos.i++];
+      val |= (byte & 0x7f) << shift;
+      if ((byte & 0x80) === 0) return val;
+      shift += 7;
+    }
+    throw new Error(`Truncated LEB128 in ${wasmPath}`);
+  };
+  const readVarS = (pos) => {
+    let val = 0;
+    let shift = 0;
+    while (pos.i < buf.length) {
+      const byte = buf[pos.i++];
+      val |= (byte & 0x7f) << shift;
+      shift += 7;
+      if ((byte & 0x80) === 0) {
+        if ((byte & 0x40) !== 0 && shift < 32) {
+          val |= ~0 << shift;
+        }
+        return val | 0;
+      }
+    }
+    throw new Error(`Truncated signed LEB128 in ${wasmPath}`);
+  };
+  const pos = { i: 8 };
+  while (pos.i < buf.length) {
+    const id = buf[pos.i++];
+    const len = readVarU(pos);
+    const end = pos.i + len;
+    if (id === 6) {
+      const count = readVarU(pos);
+      if (count < 1 || buf[pos.i] !== 0x7f || buf[pos.i + 1] !== 0x01 || buf[pos.i + 2] !== 0x41) {
+        throw new Error(`Unexpected global[0] __stack_pointer layout in ${wasmPath}`);
+      }
+      pos.i += 3;
+      return readVarS(pos);
+    }
+    pos.i = end;
+  }
+  throw new Error(`Missing WASM global section in ${wasmPath}`);
+}
+
+const leanStackBytes = readWasmStackPointerInit(destWasmPath);
+if (leanStackBytes !== 786_432) {
+  throw new Error(`Expected dnam.wasm __stack_pointer = 786432 B, got ${leanStackBytes} B`);
+}
+const workerStackBytes = readWasmStackPointerInit(destWorkerWasmPath);
+if (workerStackBytes !== 4_194_304) {
+  throw new Error(
+    `Expected dnam_capture_worker.wasm __stack_pointer = 4194304 B, got ${workerStackBytes} B`,
+  );
+}

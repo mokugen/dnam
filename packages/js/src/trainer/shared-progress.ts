@@ -6,8 +6,8 @@
  * @module
  */
 
-/** Initial linear-memory pages for worker trainer WASM instances (`24` pages = `1.5 MiB`). */
-export const TRAINER_WASM_INITIAL_PAGES = 24;
+/** Initial linear-memory pages for worker trainer WASM instances (`256` pages = `16 MiB`, accommodating the `4 MiB` shadow stack). */
+export const TRAINER_WASM_INITIAL_PAGES = 256;
 
 /** Maximum linear-memory pages for isolated worker trainer instances (`8,192` pages = `512 MiB`). */
 export const TRAINER_WASM_MAXIMUM_PAGES = 8192;

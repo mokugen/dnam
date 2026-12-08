@@ -70,6 +70,8 @@ tasks:
       - "/packages/kernels/src/**/*"
       - "/packages/engine/Cargo.toml"
       - "/packages/engine/src/**/*"
+      - "/packages/train/Cargo.toml"
+      - "/packages/train/src/**/*"
       - "/packages/capture/Cargo.toml"
       - "/packages/capture/src/**/*"
     options:
@@ -139,6 +141,8 @@ tasks:
       - "/packages/kernels/src/**/*"
       - "/packages/engine/Cargo.toml"
       - "/packages/engine/src/**/*"
+      - "/packages/train/Cargo.toml"
+      - "/packages/train/src/**/*"
       - "/packages/capture/Cargo.toml"
       - "/packages/capture/src/**/*"
     outputs:
@@ -168,6 +172,8 @@ tasks:
       - "/packages/kernels/src/**/*"
       - "/packages/engine/Cargo.toml"
       - "/packages/engine/src/**/*"
+      - "/packages/train/Cargo.toml"
+      - "/packages/train/src/**/*"
       - "/packages/capture/Cargo.toml"
       - "/packages/capture/src/**/*"
     outputs:
@@ -197,6 +203,8 @@ tasks:
       - "/packages/kernels/src/**/*"
       - "/packages/engine/Cargo.toml"
       - "/packages/engine/src/**/*"
+      - "/packages/train/Cargo.toml"
+      - "/packages/train/src/**/*"
       - "/packages/capture/Cargo.toml"
       - "/packages/capture/src/**/*"
     outputs:
