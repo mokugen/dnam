@@ -69,6 +69,7 @@ import {
   createWasmMemoryImpl,
   getCompiledWasmModuleImpl,
   instantiateWasmImpl,
+  instantiateWasmImplAsync,
   isSharedWasmMemorySupportedImpl,
   setCachedWasmBytesImpl,
 } from "./wasm/loader.js";
@@ -665,13 +666,27 @@ export function getCompiledWasmModule(shared = false): WebAssembly.Module | unde
 
 /**
  * Instantiates a synchronous `WasmDriver` from a compiled `WebAssembly.Module` and a
- * `WebAssembly.Memory` passed via `{ env: { memory } }`.
+ * `WebAssembly.Memory` passed via `{ env: { memory } }` (used by Node.js sync fallback and
+ * off-main-thread `AudioWorkletProcessor`).
  */
 export function instantiateWasmDriver(
   module: WebAssembly.Module,
   options?: WasmMemoryOptions,
 ): WasmDriver {
   const { exports, memory } = instantiateWasmImpl(module, options);
+  return new WasmDriver(exports, memory);
+}
+
+/**
+ * Asynchronously instantiates a `WasmDriver` from a compiled `WebAssembly.Module` and a
+ * `WebAssembly.Memory` passed via `{ env: { memory } }`, avoiding synchronous main-thread
+ * `WebAssembly.Instance` / compat `WebAssembly.Module` limits.
+ */
+export async function instantiateWasmDriverAsync(
+  module: WebAssembly.Module,
+  options?: WasmMemoryOptions,
+): Promise<WasmDriver> {
+  const { exports, memory } = await instantiateWasmImplAsync(module, options);
   return new WasmDriver(exports, memory);
 }
 

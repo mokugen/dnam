@@ -7,7 +7,7 @@
 
 import { DnamError } from "../../errors.js";
 import type { NativeDriver } from "./driver.js";
-import { compileWasmModule, type InitWasmOptions, instantiateWasmDriver } from "./wasm.js";
+import { compileWasmModule, type InitWasmOptions, instantiateWasmDriverAsync } from "./wasm.js";
 
 let activeDriver: NativeDriver | undefined;
 
@@ -67,6 +67,6 @@ export function withDriver<T>(driver: NativeDriver, fn: () => T): T {
  */
 export async function initWasm(options?: InitWasmOptions): Promise<WebAssembly.Module> {
   const mod = await compileWasmModule(options);
-  setActiveDriver(instantiateWasmDriver(mod, options));
+  setActiveDriver(await instantiateWasmDriverAsync(mod, options));
   return mod;
 }

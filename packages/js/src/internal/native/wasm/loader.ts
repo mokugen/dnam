@@ -70,7 +70,7 @@ export function createWasmMemoryImpl(options?: WasmMemoryOptions): WebAssembly.M
 }
 
 export function setCachedWasmBytesImpl(bytes: Uint8Array): void {
-  cachedWasmBytes = patchWasmMemoryImport(bytes, false, WASM_DEFAULT_MAXIMUM_PAGES);
+  cachedWasmBytes = bytes.slice();
 }
 
 function shouldRequestSharedMemory(options?: WasmMemoryOptions): boolean {
@@ -80,11 +80,23 @@ function shouldRequestSharedMemory(options?: WasmMemoryOptions): boolean {
   return Boolean(options?.shared) && isSharedWasmMemorySupportedImpl();
 }
 
-function shouldUseUnboundedMemory(options?: WasmMemoryOptions): boolean {
-  return (
-    options?.memory instanceof WebAssembly.Memory ||
-    (options?.maximumPages !== undefined && options.maximumPages > WASM_DEFAULT_MAXIMUM_PAGES)
-  );
+function hasHighMaximumPages(options?: WasmMemoryOptions): boolean {
+  return options?.maximumPages !== undefined && options.maximumPages > WASM_DEFAULT_MAXIMUM_PAGES;
+}
+
+function shouldUseCustomImportLimits(options?: WasmMemoryOptions): boolean {
+  return options?.memory instanceof WebAssembly.Memory || hasHighMaximumPages(options);
+}
+
+function resolveImportMaxPages(options?: WasmMemoryOptions): number | null {
+  if (options?.memory instanceof WebAssembly.Memory) {
+    return null;
+  }
+  if (hasHighMaximumPages(options)) {
+    const requested = Math.trunc(options?.maximumPages ?? WASM_DEFAULT_MAXIMUM_PAGES);
+    return Math.min(WASM_MAX_PAGES, Math.max(WASM_DEFAULT_INITIAL_PAGES, requested));
+  }
+  return WASM_DEFAULT_MAXIMUM_PAGES;
 }
 
 function cacheCompiledModule(mod: WebAssembly.Module, shared: boolean): WebAssembly.Module {
@@ -124,24 +136,18 @@ function tryInstantiateCompatModule(
   wantShared: boolean,
   options?: WasmMemoryOptions,
 ): InstantiatedWasmResult | undefined {
-  const explicit =
-    options?.shared !== undefined ||
-    options?.memory !== undefined ||
-    (options?.maximumPages !== undefined && options.maximumPages > WASM_DEFAULT_MAXIMUM_PAGES);
+  const customLimits = shouldUseCustomImportLimits(options);
+  const explicit = options?.shared !== undefined || customLimits;
   if (!explicit || !cachedWasmBytes) {
     return undefined;
   }
-  const useUnbounded = shouldUseUnboundedMemory(options);
+  const importMaxPages = resolveImportMaxPages(options);
   try {
     const compatModule = new WebAssembly.Module(
-      patchWasmMemoryImport(
-        cachedWasmBytes,
-        wantShared,
-        useUnbounded ? null : WASM_DEFAULT_MAXIMUM_PAGES,
-      ),
+      patchWasmMemoryImport(cachedWasmBytes, wantShared, importMaxPages),
     );
     const instance = new WebAssembly.Instance(compatModule, { env: { memory } });
-    if (!useUnbounded) {
+    if (!customLimits) {
       cacheCompiledModule(compatModule, wantShared);
     }
     return { exports: instance.exports as RawWasmExports, memory };
@@ -165,7 +171,9 @@ function tryInstantiateAltMemory(
       shared: !wantShared,
     });
     const instance = new WebAssembly.Instance(module, { env: { memory: altMemory } });
-    cacheCompiledModule(module, isSharedBuffer(altMemory.buffer));
+    if (!hasHighMaximumPages(options)) {
+      cacheCompiledModule(module, isSharedBuffer(altMemory.buffer));
+    }
     return { exports: instance.exports as RawWasmExports, memory: altMemory };
   } catch {
     return undefined;
@@ -180,7 +188,9 @@ export function instantiateWasmImpl(
   const wantShared = isSharedBuffer(memory.buffer);
   try {
     const instance = new WebAssembly.Instance(module, { env: { memory } });
-    cacheCompiledModule(module, wantShared);
+    if (!hasHighMaximumPages(options)) {
+      cacheCompiledModule(module, wantShared);
+    }
     return { exports: instance.exports as RawWasmExports, memory };
   } catch (err) {
     const compat = tryInstantiateCompatModule(memory, wantShared, options);
@@ -188,6 +198,80 @@ export function instantiateWasmImpl(
       return compat;
     }
     const alt = tryInstantiateAltMemory(module, wantShared, options);
+    if (alt) {
+      return alt;
+    }
+    throw err;
+  }
+}
+
+async function tryInstantiateCompatModuleAsync(
+  memory: WebAssembly.Memory,
+  wantShared: boolean,
+  options?: WasmMemoryOptions,
+): Promise<InstantiatedWasmResult | undefined> {
+  const customLimits = shouldUseCustomImportLimits(options);
+  const explicit = options?.shared !== undefined || customLimits;
+  if (!explicit || !cachedWasmBytes) {
+    return undefined;
+  }
+  const importMaxPages = resolveImportMaxPages(options);
+  try {
+    const compatModule = await WebAssembly.compile(
+      patchWasmMemoryImport(cachedWasmBytes, wantShared, importMaxPages),
+    );
+    const instance = await WebAssembly.instantiate(compatModule, { env: { memory } });
+    if (!customLimits) {
+      cacheCompiledModule(compatModule, wantShared);
+    }
+    return { exports: instance.exports as RawWasmExports, memory };
+  } catch {
+    return undefined;
+  }
+}
+
+async function tryInstantiateAltMemoryAsync(
+  module: WebAssembly.Module,
+  wantShared: boolean,
+  options?: WasmMemoryOptions,
+): Promise<InstantiatedWasmResult | undefined> {
+  if (options?.memory !== undefined) {
+    return undefined;
+  }
+  try {
+    const altMemory = createWasmMemoryImpl({
+      ...(options?.initialPages !== undefined ? { initialPages: options.initialPages } : {}),
+      ...(options?.maximumPages !== undefined ? { maximumPages: options.maximumPages } : {}),
+      shared: !wantShared,
+    });
+    const instance = await WebAssembly.instantiate(module, { env: { memory: altMemory } });
+    if (!hasHighMaximumPages(options)) {
+      cacheCompiledModule(module, isSharedBuffer(altMemory.buffer));
+    }
+    return { exports: instance.exports as RawWasmExports, memory: altMemory };
+  } catch {
+    return undefined;
+  }
+}
+
+export async function instantiateWasmImplAsync(
+  module: WebAssembly.Module,
+  options?: WasmMemoryOptions,
+): Promise<InstantiatedWasmResult> {
+  const memory = createWasmMemoryImpl(options);
+  const wantShared = isSharedBuffer(memory.buffer);
+  try {
+    const instance = await WebAssembly.instantiate(module, { env: { memory } });
+    if (!hasHighMaximumPages(options)) {
+      cacheCompiledModule(module, wantShared);
+    }
+    return { exports: instance.exports as RawWasmExports, memory };
+  } catch (err) {
+    const compat = await tryInstantiateCompatModuleAsync(memory, wantShared, options);
+    if (compat) {
+      return compat;
+    }
+    const alt = await tryInstantiateAltMemoryAsync(module, wantShared, options);
     if (alt) {
       return alt;
     }
@@ -205,14 +289,14 @@ function resolveDefaultWasmUrl(callerMetaUrl: string): URL {
 async function compileAndCacheRawBytes(
   rawBytes: Uint8Array,
   wantShared: boolean,
-  useUnbounded: boolean,
+  importMaxPages: number | null,
+  skipDefaultCache: boolean,
 ): Promise<WebAssembly.Module> {
-  const importMaxPages = useUnbounded ? null : WASM_DEFAULT_MAXIMUM_PAGES;
   const mod = await WebAssembly.compile(
     patchWasmMemoryImport(rawBytes, wantShared, importMaxPages),
   );
   setCachedWasmBytesImpl(rawBytes);
-  return useUnbounded ? mod : cacheCompiledModule(mod, wantShared);
+  return skipDefaultCache ? mod : cacheCompiledModule(mod, wantShared);
 }
 
 export async function compileWasmModuleImpl(
@@ -220,21 +304,24 @@ export async function compileWasmModuleImpl(
   options?: InitWasmOptions,
 ): Promise<WebAssembly.Module> {
   const wantShared = shouldRequestSharedMemory(options);
-  const useUnbounded = shouldUseUnboundedMemory(options);
-  const importMaxPages = useUnbounded ? null : WASM_DEFAULT_MAXIMUM_PAGES;
+  const customLimits = shouldUseCustomImportLimits(options);
+  const importMaxPages = resolveImportMaxPages(options);
 
   if (options?.module instanceof WebAssembly.Module) {
-    return cacheCompiledModule(options.module, wantShared);
+    return hasHighMaximumPages(options)
+      ? options.module
+      : cacheCompiledModule(options.module, wantShared);
   }
   if (options?.bytes !== undefined) {
     return compileAndCacheRawBytes(
       coerceBytes(options.bytes as Uint8Array | ArrayBuffer),
       wantShared,
-      useUnbounded,
+      importMaxPages,
+      customLimits,
     );
   }
   if (options?.url === undefined) {
-    const existing = useUnbounded
+    const existing = customLimits
       ? undefined
       : wantShared
         ? cachedSharedWasmModule
@@ -246,7 +333,7 @@ export async function compileWasmModuleImpl(
       const mod = await WebAssembly.compile(
         patchWasmMemoryImport(cachedWasmBytes, wantShared, importMaxPages),
       );
-      return useUnbounded ? mod : cacheCompiledModule(mod, wantShared);
+      return customLimits ? mod : cacheCompiledModule(mod, wantShared);
     }
   }
   if (typeof fetch !== "function") {
@@ -266,6 +353,7 @@ export async function compileWasmModuleImpl(
   return compileAndCacheRawBytes(
     new Uint8Array(await resp.arrayBuffer()),
     wantShared,
-    useUnbounded,
+    importMaxPages,
+    customLimits,
   );
 }
