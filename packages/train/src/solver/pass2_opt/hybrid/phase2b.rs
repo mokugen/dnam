@@ -141,10 +141,14 @@ pub(super) fn run_phase2b_progressive_adamw(
     let single_chunk = chunks.len() == 1;
     let mut global_step = 0_usize;
     let mut prev_stage: Option<usize> = None;
+    let mut best_acceptable_stage: Option<(UattCapsuleMetrics, SonaModelF64)> = None;
     for (stage_ti, stage_steps) in stage_plan {
         if let Some(pt) = prev_stage {
             expand_model_to_tier(model, pt, stage_ti);
+            let pre_exp_model = model.clone();
             let expand_weights = dual_tier_weights(&dual_tiers);
+            let pre_exp_m =
+                eval_tier_prefix_metrics(ctx, &pre_exp_model, stage_ti, use_joint, expand_weights)?;
             refresh_active_tiers_varpro_per_tier(
                 ctx,
                 None,
@@ -154,6 +158,11 @@ pub(super) fn run_phase2b_progressive_adamw(
                 false,
             )?;
             sync_top_level_from_tier_override(model, stage_ti);
+            let post_exp_m =
+                eval_tier_prefix_metrics(ctx, model, stage_ti, use_joint, expand_weights)?;
+            if !is_pass2_metrics_acceptable(pre_exp_m, post_exp_m, use_joint, false) {
+                *model = pre_exp_model;
+            }
         }
         prev_stage = Some(stage_ti);
 
@@ -352,6 +361,9 @@ pub(super) fn run_phase2b_progressive_adamw(
 
         let first_win_len = chunks.first().map_or(0, |c| c.len());
         if !single_chunk && first_win_len * 2 < ctx.pairs.aligned_len() {
+            let pre_post_model = best_stage_model.clone();
+            let pre_post_m =
+                eval_tier_prefix_metrics(ctx, &pre_post_model, stage_ti, use_joint, tier_weights)?;
             refresh_active_tiers_varpro_per_tier(
                 ctx,
                 None,
@@ -361,24 +373,58 @@ pub(super) fn run_phase2b_progressive_adamw(
                 use_joint,
             )?;
             sync_top_level_from_tier_override(&mut best_stage_model, stage_ti);
+            let post_post_m = eval_tier_prefix_metrics(
+                ctx,
+                &best_stage_model,
+                stage_ti,
+                use_joint,
+                tier_weights,
+            )?;
+            if !is_pass2_metrics_acceptable(pre_post_m, post_post_m, use_joint, false) {
+                best_stage_model = pre_post_model;
+            }
         }
         let stage_end_m =
             eval_tier_prefix_metrics(ctx, &best_stage_model, stage_ti, use_joint, tier_weights)?;
-        if stage_end_m.accept_obj.is_finite()
-            && (!stage_entry_m.accept_obj.is_finite()
-                || stage_end_m.accept_obj <= stage_entry_m.accept_obj)
-        {
+        if is_pass2_metrics_acceptable(stage_entry_m, stage_end_m, use_joint, false) {
             *model = best_stage_model;
         } else {
             *model = stage_entry_model;
+        }
+        if use_joint && stage_ti < ctx.max_tier {
+            let mut stage_full_cand = model.clone();
+            for rem in (stage_ti + 1)..=ctx.max_tier {
+                expand_model_to_tier(&mut stage_full_cand, rem - 1, rem);
+            }
+            sync_top_level_from_tier_override(&mut stage_full_cand, ctx.max_tier);
+            let cand_m = eval_full_capsule_metrics(ctx, &stage_full_cand, use_joint, tier_weights)?;
+            if is_pass2_metrics_acceptable(init_m, cand_m, use_joint, false)
+                && best_acceptable_stage
+                    .as_ref()
+                    .is_none_or(|(prev_m, _)| cand_m.accept_obj < prev_m.accept_obj)
+            {
+                best_acceptable_stage = Some((cand_m, stage_full_cand));
+            }
         }
     }
 
     let final_weights = dual_tier_weights(&dual_tiers);
     let varpro_weights = UattLossWeights::homotopy_at(1.0);
+    let pre_final_varpro = model.clone();
+    let pre_final_m = eval_full_capsule_metrics(ctx, &pre_final_varpro, use_joint, final_weights)?;
     refresh_active_tiers_varpro_per_tier(ctx, None, final_weights, model, ctx.max_tier, use_joint)?;
-    let final_m = eval_full_capsule_metrics(ctx, model, use_joint, final_weights)?;
+    let post_final_m = eval_full_capsule_metrics(ctx, model, use_joint, final_weights)?;
+    let final_m = if is_pass2_metrics_acceptable(pre_final_m, post_final_m, use_joint, false) {
+        post_final_m
+    } else {
+        *model = pre_final_varpro;
+        pre_final_m
+    };
     if !is_pass2_metrics_acceptable(init_m, final_m, use_joint, false) {
+        if let Some((best_m, best_model)) = best_acceptable_stage {
+            *model = best_model;
+            return Ok(best_m);
+        }
         *model = initial_snapshot;
         if use_joint {
             refresh_lower_tiers_varpro_full(ctx, varpro_weights, model)?;
@@ -554,6 +600,160 @@ mod tests {
         assert!(
             ovr1_l1 > 1.0e-4,
             "tier_overrides[1] Full readouts must survive Phase 2B AdamW steps: {ovr1_l1}"
+        );
+    }
+
+    #[test]
+    fn test_phase2b_4tier_chain01_lpf_od_and_chain03_clean_blend_no_stage3_oob_revert() {
+        use crate::losses::canonical_ltas_33_centers_hz;
+        use crate::perceptual::loss::{SharedUattLossEvaluator, UattLossConfig};
+        use crate::runner::TrainRunner;
+        use crate::solver::model::StereoTrainingPairs;
+        use crate::solver::pass2_opt::Pass2OptConfig;
+        use crate::solver::pass2_opt::prescreen::build_clean_broadband_polyadaa_candidate;
+
+        let sr = 48_000.0_f64;
+        let n = 4_096_usize;
+        let warmup = 64_usize;
+        let centers = canonical_ltas_33_centers_hz();
+        let in_l: Vec<f64> = (0..n)
+            .map(|t| {
+                let sec = (t as f64) / sr;
+                centers
+                    .iter()
+                    .enumerate()
+                    .map(|(b, &fc)| {
+                        0.03 * (core::f64::consts::TAU * fc * sec + 0.29 * (b as f64)).sin()
+                    })
+                    .sum()
+            })
+            .collect();
+        let in_r = in_l.clone();
+        // Chain-01-like: 720 Hz 1st-order HPF -> tanh(3.98 * hp) -> 2263 Hz 1st-order LPF * 0.35.
+        let a_hp = (-core::f64::consts::TAU * 720.0 / sr).exp();
+        let a_lp = (-core::f64::consts::TAU * 2_263.0 / sr).exp();
+        let (mut lp_h, mut lp_o) = (0.0_f64, 0.0_f64);
+        let c1_tgt: Vec<f64> = in_l
+            .iter()
+            .map(|&x| {
+                lp_h = a_hp * lp_h + (1.0 - a_hp) * x;
+                let hp = x - lp_h;
+                let sat = (3.98 * hp).tanh();
+                lp_o = a_lp * lp_o + (1.0 - a_lp) * sat;
+                0.35 * lp_o
+            })
+            .collect();
+        let noise = vec![1.0e-5_f64; n];
+        let pairs = StereoTrainingPairs {
+            in_l: &in_l,
+            in_r: &in_r,
+            target_l: &c1_tgt,
+            target_r: &c1_tgt,
+        };
+        let full_loss = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
+            pairs,
+            Some((&noise, &noise)),
+            None,
+            UattLossConfig {
+                sample_rate_hz: sr,
+                warmup,
+                is_stereo: false,
+                ..UattLossConfig::default()
+            },
+        )
+        .unwrap();
+        let runner = TrainRunner::cpu();
+        let cfg = Pass2OptConfig {
+            sample_rate_hz: sr,
+            warmup_frames: warmup,
+            active_quads: 10,
+            use_progressive_matryoshka: true,
+            adamw_steps: 16,
+            max_epochs: 8,
+            is_stereo: false,
+            ..Pass2OptConfig::default()
+        };
+        let ctx = HybridCtx {
+            runner: &runner,
+            pairs,
+            noise_pair: Some((&noise, &noise)),
+            repeatability: None,
+            contrastive: None,
+            full_loss: &full_loss,
+            config: cfg,
+            warmup,
+            max_tau: 512.0,
+            kautz_r_max: 0.9992,
+            max_tier: 3,
+            fast_mode: false,
+            progress: None,
+        };
+        let mut model = build_clean_broadband_polyadaa_candidate(&SonaModelF64::new(sr), sr);
+        let mut global_epochs = 0_usize;
+        let m = run_phase2b_progressive_adamw(&ctx, &mut model, &mut global_epochs, false, true)
+            .unwrap();
+        assert!(
+            m.top_tier_phase_lock_db < -18.0,
+            "4-tier Chain-01-like Phase 2B must clear -18 dB, got PL={:.2} dB uatt={:.2} dB max_ratio={:.3}",
+            m.top_tier_phase_lock_db,
+            m.top_tier_uatt_score_db,
+            m.top_tier_max_ratio
+        );
+
+        // Also test Chain-03-like parallel clean blend (mid LPF + 458 Hz HPF -> tanh(4.72 * hp)).
+        let a_mid = (-core::f64::consts::TAU * 764.0 / sr).exp();
+        let a_drv = (-core::f64::consts::TAU * 458.0 / sr).exp();
+        let (mut st_mid, mut st_drv) = (0.0_f64, 0.0_f64);
+        let c3_tgt: Vec<f64> = in_l
+            .iter()
+            .map(|&x| {
+                st_mid += (1.0 - a_mid) * (x - st_mid);
+                let clean = 0.575 * (0.65 * x + 0.35 * st_mid);
+                st_drv += (1.0 - a_drv) * (x - st_drv);
+                let hp = x - st_drv;
+                let clipped = ((8.5 * hp).clamp(-1.8, 1.8) / 1.8).tanh();
+                0.45 * (clean + 0.575 * clipped)
+            })
+            .collect();
+        let c3_pairs = StereoTrainingPairs {
+            in_l: &in_l,
+            in_r: &in_r,
+            target_l: &c3_tgt,
+            target_r: &c3_tgt,
+        };
+        let c3_loss = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
+            c3_pairs,
+            Some((&noise, &noise)),
+            None,
+            UattLossConfig {
+                sample_rate_hz: sr,
+                warmup,
+                is_stereo: true,
+                ..UattLossConfig::default()
+            },
+        )
+        .unwrap();
+        let c3_cfg = Pass2OptConfig {
+            is_stereo: true,
+            ..cfg
+        };
+        let c3_ctx = HybridCtx {
+            pairs: c3_pairs,
+            full_loss: &c3_loss,
+            config: c3_cfg,
+            ..ctx
+        };
+        let mut c3_model = build_clean_broadband_polyadaa_candidate(&SonaModelF64::new(sr), sr);
+        let mut c3_epochs = 0_usize;
+        let c3_m =
+            run_phase2b_progressive_adamw(&c3_ctx, &mut c3_model, &mut c3_epochs, false, true)
+                .unwrap();
+        assert!(
+            c3_m.top_tier_phase_lock_db < -18.0,
+            "4-tier Chain-03-like Phase 2B must clear -18 dB, got PL={:.2} dB uatt={:.2} dB max_ratio={:.3}",
+            c3_m.top_tier_phase_lock_db,
+            c3_m.top_tier_uatt_score_db,
+            c3_m.top_tier_max_ratio
         );
     }
 }

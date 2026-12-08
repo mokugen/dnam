@@ -290,7 +290,7 @@ pub(in crate::solver::pass2_opt) fn init_universal_multiscale_core_quads(
             lru_atk: [0.85, 0.50, 0.25, 0.10],
             lru_kap: [0.6, 0.8, 0.9, 1.0],
             sag: [0.70, 0.85, 0.93, 0.95],
-            drive: [0.5, 1.2, 2.2, 3.4],
+            drive: [0.35, 0.75, 1.35, 2.1],
             lin_mix: [0.0; 4],
             link: 1.0,
         },
@@ -303,7 +303,7 @@ pub(in crate::solver::pass2_opt) fn init_universal_multiscale_core_quads(
             lru_atk: [0.85, 0.50, 0.25, 0.10],
             lru_kap: [0.6, 0.8, 0.9, 1.0],
             sag: [0.70, 0.85, 0.93, 0.95],
-            drive: [0.5, 1.2, 2.2, 3.4],
+            drive: [0.25, 0.45, 0.70, 1.0],
             lin_mix: [0.0; 4],
             link: 1.0,
         },
@@ -333,6 +333,7 @@ pub(in crate::solver::pass2_opt) fn init_universal_multiscale_core_quads(
     if w_ro_all_zero && pre_conv_enabled {
         for row in &mut model.w_ro[4..8] {
             row[0] = 0.1;
+            row[1] = 0.1;
         }
     }
 
@@ -500,6 +501,7 @@ mod tests {
 
         for l in 4..8 {
             assert_eq!(seeded.w_ro[l][0], 0.1);
+            assert_eq!(seeded.w_ro[l][1], 0.1);
         }
         for row in &seeded.w_ro {
             assert_eq!((row[4], row[5], row[10], row[11]), (0.0, 0.0, 0.0, 0.0));
@@ -530,6 +532,7 @@ mod tests {
         init_universal_multiscale_core_quads(&mut model, 48_000.0);
         for row in &model.w_ro[4..8] {
             assert_eq!(row[0], 0.1);
+            assert_eq!(row[1], 0.1);
         }
         assert_eq!((model.w_ro[0][6], model.w_ro[0][7]), (0.15, 0.15));
     }
