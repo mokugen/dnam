@@ -304,7 +304,8 @@ impl OpNPreV4HotState {
         let u = 0.5 * (1.0 + cos_phi);
         let w_cos = u * u;
         let kappa_h = clamp_nan_to(self.kappa_h, 0.0, 1.0, 0.0);
-        (1.0 - z_h_eff) + z_h_eff * ((1.0 - kappa_h) * w_cos + kappa_h * wrap)
+        let z_eff_sharp = z_h_eff + kappa_h * (1.0 - z_h_eff);
+        (1.0 - z_eff_sharp) + z_eff_sharp * ((1.0 - kappa_h) * w_cos + kappa_h * wrap)
     }
 
     /// Steps one stereo `Op-N[Pre]` v4.0 frame in strict **Quantize -> Wet Blend -> Hard-Capable
@@ -656,5 +657,52 @@ mod tests {
             hold_ref2 += id_held * id_held;
         }
         assert!(hold_err2 == 0.0 || 10.0 * (hold_err2 / hold_ref2).log10() <= -325.0);
+    }
+
+    /// verify[dsp.op-n.bitcrusher.zoh-phase]
+    /// verify[dsp.op-n.bitcrusher.rate-transfer]
+    #[test]
+    fn test_op_n_pre_v4_hard_hold_decoupled_6khz_zoh_depth_at_48k_and_192k() {
+        for &(rho_vm, expected_inc, num_frames) in &[
+            (1.0_f32, 0x2000_0000_u32, 256_usize),
+            (0.25_f32, 0x0800_0000_u32, 512_usize),
+        ] {
+            let h = OpNPreV4Hoisted::from_params_with_zoh_depth(
+                0.0, 0.875, 0.875, 0.0, 1.0, 1.0, rho_vm,
+            );
+            assert_eq!(h.inc_q32, expected_inc);
+            assert_eq!(h.zoh_hold_depth_eff, 0.875);
+
+            let mut st = OpNPreV4HotState::zero();
+            let mut ideal_held = 0.0_f64;
+            let mut ideal_phase = 0_u32;
+            let mut err2 = 0.0_f64;
+            let mut ref2 = 0.0_f64;
+            for n in 0..num_frames {
+                let x = (0.17 * (n as f64) * f64::from(rho_vm)).sin() as f32;
+                let (yl, yr) = st.step_stereo(x, -x, &h);
+                let next_p = ideal_phase.wrapping_add(h.inc_q32);
+                if next_p < ideal_phase {
+                    ideal_held = f64::from(x);
+                }
+                ideal_phase = next_p;
+                err2 += (f64::from(yl) - ideal_held).powi(2) + (f64::from(yr) + ideal_held).powi(2);
+                ref2 += 2.0 * ideal_held * ideal_held;
+            }
+            assert!(
+                err2 == 0.0 || 10.0 * (err2 / ref2).log10() <= -325.0,
+                "rho_vm={rho_vm}: hard 6 kHz ZOH parity failed: err2={err2}, ref2={ref2}"
+            );
+        }
+
+        // Verify soft ZOH (`kappa_h == 0.0`) still uses `z_h_eff` without hard-hold sharpening.
+        let h_soft =
+            OpNPreV4Hoisted::from_params_with_zoh_depth(0.0, 0.875, 0.875, 0.0, 1.0, 0.0, 1.0);
+        let mut st_soft = OpNPreV4HotState::zero();
+        let (y0, _) = st_soft.step_stereo(1.0, 1.0, &h_soft);
+        assert!(
+            y0 > 0.125 && y0 < 1.0,
+            "soft kappa_h=0 must keep raised-cosine ZOH leak: y0={y0}"
+        );
     }
 }
