@@ -459,83 +459,249 @@ pub(super) fn search_orthogonal_lane_weights(
         (&ols_l, &ols_r)
     };
 
-    let mut best = ssbroyden_search_orthogonal_weights(
-        ctx,
-        lin_tgt_lr,
-        lanes,
-        (seed_ols_l, seed_ols_r),
-        &all_mask,
-        24,
-    )?;
+    let sym_seed: Vec<f64> = (0..k_len)
+        .map(|k| 0.5 * (seed_ols_l[k] + seed_ols_r[k]))
+        .collect();
     let other_ols: (&[f64], &[f64]) = if env_loss <= ols_loss {
         (&ols_l, &ols_r)
     } else {
         (&env_ols_l, &env_ols_r)
     };
-    let other_cand =
-        ssbroyden_search_orthogonal_weights(ctx, lin_tgt_lr, lanes, other_ols, &all_mask, 24)?;
-    if other_cand.0 < best.0 {
-        best = other_cand;
+    let has_init = init_w_l.iter().chain(&init_w_r).any(|&v| v.abs() > 1.0e-6);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        enum OrthoSearchTask<'a> {
+            Full {
+                init_l: &'a [f64],
+                init_r: &'a [f64],
+            },
+            Sym,
+            Single {
+                s_wl: Vec<f64>,
+                s_wr: Vec<f64>,
+                mask: Vec<bool>,
+            },
+        }
+        let mut tasks = Vec::with_capacity(5 + k_len);
+        tasks.push(OrthoSearchTask::Full {
+            init_l: seed_ols_l,
+            init_r: seed_ols_r,
+        });
+        tasks.push(OrthoSearchTask::Full {
+            init_l: other_ols.0,
+            init_r: other_ols.1,
+        });
+        tasks.push(OrthoSearchTask::Full {
+            init_l: &zero_w,
+            init_r: &zero_w,
+        });
+        if has_init {
+            tasks.push(OrthoSearchTask::Full {
+                init_l: &init_w_l,
+                init_r: &init_w_r,
+            });
+        }
+        let sym_task_idx = tasks.len();
+        tasks.push(OrthoSearchTask::Sym);
+        for k in 0..k_len {
+            let mut mask = vec![false; k_len];
+            mask[k] = true;
+            let sl = solve_channel_lanes_ols_weighted(
+                &lanes[k..=k],
+                lin_tgt_lr.0,
+                &ctx.pairs.target_l[..n],
+                ctx.warmup,
+                false,
+                Some(&env_wt_l),
+            );
+            let sr = solve_channel_lanes_ols_weighted(
+                &lanes[k..=k],
+                lin_tgt_lr.1,
+                &ctx.pairs.target_r[..n],
+                ctx.warmup,
+                true,
+                Some(&env_wt_r),
+            );
+            let mut s_wl = vec![0.0; k_len];
+            let mut s_wr = vec![0.0; k_len];
+            s_wl[k] = sl[0];
+            s_wr[k] = sr[0];
+            tasks.push(OrthoSearchTask::Single { s_wl, s_wr, mask });
+        }
+
+        type OrthoSearchResult = Result<(f64, Vec<f64>, Vec<f64>), TrainError>;
+        let run_task = |task: &OrthoSearchTask<'_>| -> OrthoSearchResult {
+            match task {
+                OrthoSearchTask::Full { init_l, init_r } => ssbroyden_search_orthogonal_weights(
+                    ctx,
+                    lin_tgt_lr,
+                    lanes,
+                    (init_l, init_r),
+                    &all_mask,
+                    24,
+                ),
+                OrthoSearchTask::Sym => {
+                    ssbroyden_search_symmetric_weights(ctx, lin_tgt_lr, lanes, &sym_seed, 24)
+                }
+                OrthoSearchTask::Single { s_wl, s_wr, mask } => {
+                    ssbroyden_search_orthogonal_weights(
+                        ctx,
+                        lin_tgt_lr,
+                        lanes,
+                        (s_wl, s_wr),
+                        mask,
+                        12,
+                    )
+                }
+            }
+        };
+
+        let workers = std::thread::available_parallelism()
+            .map_or(4, |c| c.get())
+            .min(tasks.len());
+        let mut outcomes: Vec<Option<OrthoSearchResult>> = (0..tasks.len()).map(|_| None).collect();
+        if workers > 1 && crate::cpu::core_and_adjoint::inner_quad_threads_allowed() {
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let tasks_ref = &tasks;
+            let next_ref = &next_idx;
+            let mut per_worker = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(workers - 1);
+                for _ in 1..workers {
+                    handles.push(s.spawn(move || {
+                        let _guard = crate::cpu::core_and_adjoint::enter_parallel_tier();
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= tasks_ref.len() {
+                                break;
+                            }
+                            local.push((idx, run_task(&tasks_ref[idx])));
+                        }
+                        local
+                    }));
+                }
+                let _guard = crate::cpu::core_and_adjoint::enter_parallel_tier();
+                let mut all_local = Vec::new();
+                loop {
+                    let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= tasks_ref.len() {
+                        break;
+                    }
+                    all_local.push((idx, run_task(&tasks_ref[idx])));
+                }
+                for h in handles {
+                    if let Ok(v) = h.join() {
+                        all_local.extend(v);
+                    }
+                }
+                all_local
+            });
+            for (idx, res) in per_worker.drain(..) {
+                outcomes[idx] = Some(res);
+            }
+        } else {
+            for (idx, task) in tasks.iter().enumerate() {
+                outcomes[idx] = Some(run_task(task));
+            }
+        }
+
+        let mut iter = outcomes.into_iter().enumerate();
+        let mut best = iter
+            .next()
+            .and_then(|(_, o)| o)
+            .expect("seed_ols task result")?;
+        for (idx, opt_res) in iter {
+            let cand = opt_res.expect("ortho search task result")?;
+            if idx == sym_task_idx {
+                if cand.0.is_finite() && cand.0 <= best.0 * SYM_TIE_REL_MARGIN {
+                    best = cand;
+                }
+            } else if cand.0 < best.0 {
+                best = cand;
+            }
+        }
+        Ok(best)
     }
-    let from_zero = ssbroyden_search_orthogonal_weights(
-        ctx,
-        lin_tgt_lr,
-        lanes,
-        (&zero_w, &zero_w),
-        &all_mask,
-        24,
-    )?;
-    if from_zero.0 < best.0 {
-        best = from_zero;
-    }
-    if init_w_l.iter().chain(&init_w_r).any(|&v| v.abs() > 1.0e-6) {
-        let from_init = ssbroyden_search_orthogonal_weights(
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut best = ssbroyden_search_orthogonal_weights(
             ctx,
             lin_tgt_lr,
             lanes,
-            (&init_w_l, &init_w_r),
+            (seed_ols_l, seed_ols_r),
             &all_mask,
             24,
         )?;
-        if from_init.0 < best.0 {
-            best = from_init;
+        let other_cand =
+            ssbroyden_search_orthogonal_weights(ctx, lin_tgt_lr, lanes, other_ols, &all_mask, 24)?;
+        if other_cand.0 < best.0 {
+            best = other_cand;
         }
-    }
-    let sym_seed: Vec<f64> = (0..k_len)
-        .map(|k| 0.5 * (seed_ols_l[k] + seed_ols_r[k]))
-        .collect();
-    let sym_cand = ssbroyden_search_symmetric_weights(ctx, lin_tgt_lr, lanes, &sym_seed, 24)?;
-    if sym_cand.0.is_finite() && sym_cand.0 <= best.0 * SYM_TIE_REL_MARGIN {
-        best = sym_cand;
-    }
-    for k in 0..k_len {
-        let mut mask = vec![false; k_len];
-        mask[k] = true;
-        let sl = solve_channel_lanes_ols_weighted(
-            &lanes[k..=k],
-            lin_tgt_lr.0,
-            &ctx.pairs.target_l[..n],
-            ctx.warmup,
-            false,
-            Some(&env_wt_l),
-        );
-        let sr = solve_channel_lanes_ols_weighted(
-            &lanes[k..=k],
-            lin_tgt_lr.1,
-            &ctx.pairs.target_r[..n],
-            ctx.warmup,
-            true,
-            Some(&env_wt_r),
-        );
-        let mut s_wl = vec![0.0; k_len];
-        let mut s_wr = vec![0.0; k_len];
-        s_wl[k] = sl[0];
-        s_wr[k] = sr[0];
-        let single =
-            ssbroyden_search_orthogonal_weights(ctx, lin_tgt_lr, lanes, (&s_wl, &s_wr), &mask, 12)?;
-        if single.0 < best.0 {
-            best = single;
+        let from_zero = ssbroyden_search_orthogonal_weights(
+            ctx,
+            lin_tgt_lr,
+            lanes,
+            (&zero_w, &zero_w),
+            &all_mask,
+            24,
+        )?;
+        if from_zero.0 < best.0 {
+            best = from_zero;
         }
+        if has_init {
+            let from_init = ssbroyden_search_orthogonal_weights(
+                ctx,
+                lin_tgt_lr,
+                lanes,
+                (&init_w_l, &init_w_r),
+                &all_mask,
+                24,
+            )?;
+            if from_init.0 < best.0 {
+                best = from_init;
+            }
+        }
+        let sym_cand = ssbroyden_search_symmetric_weights(ctx, lin_tgt_lr, lanes, &sym_seed, 24)?;
+        if sym_cand.0.is_finite() && sym_cand.0 <= best.0 * SYM_TIE_REL_MARGIN {
+            best = sym_cand;
+        }
+        for k in 0..k_len {
+            let mut mask = vec![false; k_len];
+            mask[k] = true;
+            let sl = solve_channel_lanes_ols_weighted(
+                &lanes[k..=k],
+                lin_tgt_lr.0,
+                &ctx.pairs.target_l[..n],
+                ctx.warmup,
+                false,
+                Some(&env_wt_l),
+            );
+            let sr = solve_channel_lanes_ols_weighted(
+                &lanes[k..=k],
+                lin_tgt_lr.1,
+                &ctx.pairs.target_r[..n],
+                ctx.warmup,
+                true,
+                Some(&env_wt_r),
+            );
+            let mut s_wl = vec![0.0; k_len];
+            let mut s_wr = vec![0.0; k_len];
+            s_wl[k] = sl[0];
+            s_wr[k] = sr[0];
+            let single = ssbroyden_search_orthogonal_weights(
+                ctx,
+                lin_tgt_lr,
+                lanes,
+                (&s_wl, &s_wr),
+                &mask,
+                12,
+            )?;
+            if single.0 < best.0 {
+                best = single;
+            }
+        }
+        Ok(best)
     }
-    Ok(best)
 }

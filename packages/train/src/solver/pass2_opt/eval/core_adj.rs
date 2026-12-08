@@ -10,10 +10,11 @@ use dnam_kernels::{
 
 use crate::gpu::abi::{FEATURE_VEC4_STRIDE, TILE_WEIGHT_GRAD_FLOATS, quad_param_slots};
 
-use super::super::super::model::cascade::sanitize_unit_f64;
+use super::super::super::model::cascade::{downsample_lane_2x_f64, sanitize_unit_f64};
 use super::super::super::model::{CoreQuadF64, FrontSvfF64, SonaModelF64};
+use super::super::adjoints::eval_ro_pole_hp_and_adjoint;
 use super::super::crossbar::CrossbarGrads;
-use super::super::op_n_pre::OpNPreGrads;
+use super::super::op_n_pre::{OpNPreGrads, eval_op_n_pre_and_adjoint};
 use super::super::op_t_quad::OpTQuadAdjointGrads;
 use super::super::sensory::SensoryQuadGrads;
 use super::super::zoh_jacobian::{apply_core_quad_zoh_jacobian, apply_front_svf_zoh_jacobian};
@@ -153,6 +154,186 @@ impl Pass2FullGrads {
             d_pre_conv_hp: [0.0; 2],
         }
     }
+
+    /// Deterministically accumulates `rhs` into `self` in fixed lane/slot order.
+    pub fn accumulate_from(&mut self, rhs: &Self) {
+        #[inline]
+        fn add_arr<const N: usize>(dst: &mut [f64; N], src: &[f64; N]) {
+            for (d, s) in dst.iter_mut().zip(src.iter()) {
+                *d += *s;
+            }
+        }
+        #[inline]
+        fn add_slice<const N: usize>(dst: &mut [[f64; N]], src: &[[f64; N]]) {
+            for (d, s) in dst.iter_mut().zip(src.iter()) {
+                add_arr(d, s);
+            }
+        }
+        macro_rules! add_arrays {
+            ($dst:expr, $src:expr, $($f:ident),+ $(,)?) => {
+                $(add_arr(&mut $dst.$f, &$src.$f);)+
+            };
+        }
+        macro_rules! add_scalars {
+            ($dst:expr, $src:expr, $($f:ident),+ $(,)?) => {
+                $($dst.$f += $src.$f;)+
+            };
+        }
+        for (dq, sq) in self.core_quads.iter_mut().zip(&rhs.core_quads) {
+            add_arrays!(dq, sq, svf_g, svf_k, svf_k_nl, tone_lp, tone_bp, tone_hp);
+            add_arrays!(dq, sq, tone_ap, tone_dir, lru_alpha_rel, lru_alpha_atk);
+            add_arrays!(dq, sq, lru_kappa, lru_duhem_gamma, lru_signed_mix);
+            add_arrays!(dq, sq, sag_depth, lru_stereo_link, adaa_drive);
+            add_arrays!(dq, sq, lru_bias_drive, wavefolder_mix, glu_mix, g0);
+            add_arrays!(dq, sq, g_inf, d_pre, se_w_sq, se_d_bus, lin_mix, out_gain);
+            add_arrays!(dq, sq, in_mid_weight, in_side_weight);
+        }
+        for (df, sf) in self.front_svf.iter_mut().zip(&rhs.front_svf) {
+            add_arrays!(df, sf, front_svf_g, front_svf_k, front_c_lp, front_c_bp);
+            add_arr(&mut df.front_c_u, &sf.front_c_u);
+        }
+        for (dt, st) in self.tiles.iter_mut().zip(&rhs.tiles) {
+            add_slice(&mut dt.w_odd_4x4, &st.w_odd_4x4);
+            add_slice(&mut dt.w_even_4x4, &st.w_even_4x4);
+            add_slice(&mut dt.w_lru_4x4, &st.w_lru_4x4);
+        }
+        add_arrays!(self.sensory, rhs.sensory, d_in_l, d_in_r, d_svf_g, d_svf_k);
+        add_arrays!(self.sensory, rhs.sensory, d_tone_lp, d_tone_bp, d_tone_hp);
+        add_arrays!(self.sensory, rhs.sensory, d_lru_rel, d_lru_atk, d_lru_kappa);
+        add_arr(&mut self.sensory.d_vca_w, &rhs.sensory.d_vca_w);
+        self.sensory.d_vca_bias += rhs.sensory.d_vca_bias;
+        add_arr(
+            &mut self.crossbar.d_phasor_freq_hz,
+            &rhs.crossbar.d_phasor_freq_hz,
+        );
+        add_arr(
+            &mut self.crossbar.d_crossbar_op_gains,
+            &rhs.crossbar.d_crossbar_op_gains,
+        );
+        add_arr(
+            &mut self.crossbar.d_phasor_stereo_phase,
+            &rhs.crossbar.d_phasor_stereo_phase,
+        );
+        add_slice(
+            &mut self.crossbar.d_carrier_basis_w,
+            &rhs.crossbar.d_carrier_basis_w,
+        );
+        add_slice(
+            &mut self.crossbar.d_op_p_to_core,
+            &rhs.crossbar.d_op_p_to_core,
+        );
+        add_slice(
+            &mut self.crossbar.d_phasor_to_core,
+            &rhs.crossbar.d_phasor_to_core,
+        );
+        add_slice(&mut self.crossbar.d_opt_to_lr, &rhs.crossbar.d_opt_to_lr);
+        self.op_n_pre.accumulate(rhs.op_n_pre);
+        self.d_ro_pole_48k += rhs.d_ro_pole_48k;
+        add_slice(&mut self.d_kautz, &rhs.d_kautz);
+        for (do_t, so_t) in self.op_t.iter_mut().zip(&rhs.op_t) {
+            add_arrays!(do_t, so_t, d_delay_samples, d_ramp_spans_samples);
+            add_arrays!(do_t, so_t, d_lfo_depths, d_input_gains, d_allpass_g);
+            add_arrays!(do_t, so_t, d_lfo_rate_ratio, d_wet_tap_l, d_wet_tap_r);
+            add_arrays!(do_t, so_t, d_m_tap, d_m_series, d_cb_lfo_hz);
+            add_arr(&mut do_t.d_cb_lfo_skew, &so_t.d_cb_lfo_skew);
+            add_scalars!(do_t, so_t, d_g_loop, d_r_dc, d_damp_pole, d_lfo_rate_hz);
+            add_scalars!(do_t, so_t, d_ramp_rate_hz, d_fb_psi, d_sigma_knee);
+            add_scalars!(do_t, so_t, d_freeze_mix, d_window_depth, d_scat_psi);
+            add_scalars!(do_t, so_t, d_m_fb_alpha, d_m_fb_beta, d_am_depth);
+            add_scalars!(do_t, so_t, d_eta_even, d_alpha_sum_fb, d_freeze_ortho_mix);
+        }
+        add_scalars!(self, rhs, d_tank_dry_mix, d_op_t_wet_scale);
+        add_slice(&mut self.d_w_ro, &rhs.d_w_ro);
+        add_arrays!(self, rhs, d_direct_s2_u, d_direct_s2_hp, d_pre_conv_u);
+        add_arr(&mut self.d_pre_conv_hp, &rhs.d_pre_conv_hp);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const PARALLEL_EVAL_CHANNEL_MIN_FRAMES: usize = 4_096;
+
+pub(super) fn eval_op_n_pre_stereo_pair(
+    u_l: &[f64],
+    u_r: &[f64],
+    gamma_bc: f64,
+    zoh_hold_depth: f64,
+    beta_q: f64,
+    sample_rate_hz: f64,
+) -> (Vec<f64>, Vec<f64>) {
+    let run = |u: &[f64]| {
+        eval_op_n_pre_and_adjoint(
+            u,
+            gamma_bc,
+            zoh_hold_depth,
+            beta_q,
+            sample_rate_hz,
+            None,
+            None,
+        )
+        .0
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    if u_l.len().min(u_r.len()) >= PARALLEL_EVAL_CHANNEL_MIN_FRAMES
+        && crate::cpu::core_and_adjoint::inner_quad_threads_allowed()
+    {
+        return std::thread::scope(|s| {
+            let h = s.spawn(|| run(u_r));
+            let ux_l = run(u_l);
+            (ux_l, h.join().expect("op_n_pre right worker"))
+        });
+    }
+    (run(u_l), run(u_r))
+}
+
+pub(super) fn eval_ro_pole_hp_stereo_pair(
+    u_l: &[f64],
+    u_r: &[f64],
+    ro_pole_48k: f64,
+    rho_core: f64,
+) -> (Vec<f64>, Vec<f64>) {
+    let run = |u: &[f64]| eval_ro_pole_hp_and_adjoint(u, ro_pole_48k, rho_core, None, None).0;
+    #[cfg(not(target_arch = "wasm32"))]
+    if u_l.len().min(u_r.len()) >= PARALLEL_EVAL_CHANNEL_MIN_FRAMES
+        && crate::cpu::core_and_adjoint::inner_quad_threads_allowed()
+    {
+        return std::thread::scope(|s| {
+            let h = s.spawn(|| run(u_r));
+            let hp_l = run(u_l);
+            (hp_l, h.join().expect("ro_pole_hp right worker"))
+        });
+    }
+    (run(u_l), run(u_r))
+}
+
+pub(super) fn downsample_four_lanes_2x(
+    a: &[f64],
+    b: &[f64],
+    c: &[f64],
+    d: &[f64],
+) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if a.len() >= PARALLEL_EVAL_CHANNEL_MIN_FRAMES * 2
+        && crate::cpu::core_and_adjoint::inner_quad_threads_allowed()
+    {
+        return std::thread::scope(|s| {
+            let hb = s.spawn(|| downsample_lane_2x_f64(b));
+            let hc = s.spawn(|| downsample_lane_2x_f64(c));
+            let hd = s.spawn(|| downsample_lane_2x_f64(d));
+            let da = downsample_lane_2x_f64(a);
+            (
+                da,
+                hb.join().expect("ds b"),
+                hc.join().expect("ds c"),
+                hd.join().expect("ds d"),
+            )
+        });
+    }
+    (
+        downsample_lane_2x_f64(a),
+        downsample_lane_2x_f64(b),
+        downsample_lane_2x_f64(c),
+        downsample_lane_2x_f64(d),
+    )
 }
 
 /// Accumulates all non-derived `SONA v4.0` `QUAD_PARAMS_VEC4_STRIDE` (`28 × Vec4`) slots for

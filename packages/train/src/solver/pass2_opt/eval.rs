@@ -14,18 +14,19 @@ use crate::gpu::abi::FEATURE_VEC4_STRIDE;
 use crate::runner::TrainRunner;
 
 use super::super::model::cascade::{
-    CascadeCrossbarSpec, CausalCascadeOutput, downsample_lane_2x_f64,
-    run_causal_core_cascade_with_crossbar, sanitize_unit_f64, upsample_stereo_2x_f64,
+    CascadeCrossbarSpec, CausalCascadeOutput, run_causal_core_cascade_with_crossbar,
+    sanitize_unit_f64, upsample_stereo_2x_f64,
 };
 use super::super::model::{NUM_FIR_TAPS_ULTRA, SonaModelF64};
 use super::adjoints::eval_kautz_bank_stereo_v4_and_adjoint;
-use super::adjoints::eval_ro_pole_hp_and_adjoint;
 use super::causal_loop::{CausalLoopBuffers, eval_causal_loop_forward, is_op_t_crossbar_coupled};
 use super::crossbar::{CrossbarForwardTrace, eval_crossbar_forward_at_rate};
-use super::op_n_pre::eval_op_n_pre_and_adjoint;
 use super::op_t_quad::{OpTBankEvalSpec, eval_op_t_bank_stereo_with_cb_lfo_and_adjoint};
 use super::sensory::eval_sensory_quad_and_adjoint;
-use core_adj::active_opt_quads_for_core_quads;
+use core_adj::{
+    active_opt_quads_for_core_quads, downsample_four_lanes_2x, eval_op_n_pre_stereo_pair,
+    eval_ro_pole_hp_stereo_pair,
+};
 
 pub use adjoint::{Pass2AdjInput, assemble_pass2_gradients};
 pub use core_adj::Pass2FullGrads as Pass2ParamGrads;
@@ -228,23 +229,13 @@ pub fn eval_model_pass2_audio_with_checkpoints(
     let (u_sense_l, u_sense_r, _) =
         eval_sensory_quad_and_adjoint(model, &in_pad_l, &in_pad_r, None, None);
 
-    let (ux_l, _) = eval_op_n_pre_and_adjoint(
+    let (ux_l, ux_r) = eval_op_n_pre_stereo_pair(
         &u_sense_l,
-        model.op_n_pre_gamma_bc,
-        model.op_n_pre_zoh_hold_depth,
-        model.op_n_pre_beta_q,
-        model.sample_rate_hz,
-        None,
-        None,
-    );
-    let (ux_r, _) = eval_op_n_pre_and_adjoint(
         &u_sense_r,
         model.op_n_pre_gamma_bc,
         model.op_n_pre_zoh_hold_depth,
         model.op_n_pre_beta_q,
         model.sample_rate_hz,
-        None,
-        None,
     );
 
     let (core_ux_l, core_ux_r) = if os2x {
@@ -276,10 +267,8 @@ pub fn eval_model_pass2_audio_with_checkpoints(
 
     let rho_1x = 48_000.0 / model.sample_rate_hz.max(8_000.0);
     let rho_core = if os2x { 0.5 * rho_1x } else { rho_1x };
-    let (core_ro_hp_l, _) =
-        eval_ro_pole_hp_and_adjoint(c_ux_l_ref, model.ro_pole_48k, rho_core, None, None);
-    let (core_ro_hp_r, _) =
-        eval_ro_pole_hp_and_adjoint(c_ux_r_ref, model.ro_pole_48k, rho_core, None, None);
+    let (core_ro_hp_l, core_ro_hp_r) =
+        eval_ro_pole_hp_stereo_pair(c_ux_l_ref, c_ux_r_ref, model.ro_pole_48k, rho_core);
 
     let cb_add = cb_trace
         .active
@@ -348,12 +337,7 @@ pub fn eval_model_pass2_audio_with_checkpoints(
     }
 
     let (pre_conv_l, pre_conv_r, mut x_tank_l, mut x_tank_r) = if os2x {
-        (
-            downsample_lane_2x_f64(&core_pre_l),
-            downsample_lane_2x_f64(&core_pre_r),
-            downsample_lane_2x_f64(&core_dir_l),
-            downsample_lane_2x_f64(&core_dir_r),
-        )
+        downsample_four_lanes_2x(&core_pre_l, &core_pre_r, &core_dir_l, &core_dir_r)
     } else {
         (core_pre_l, core_pre_r, core_dir_l, core_dir_r)
     };
@@ -477,12 +461,138 @@ pub fn eval_model_pass2_audio_pred_only(
     Ok((buf.pred_l, buf.pred_r))
 }
 
+/// Per-stem `(in_l, in_r, gl, gr)` input slices for [`eval_pass2_stem_group_and_grads`].
+pub type Pass2StemAudioGradInput<'a> = (&'a [f64], &'a [f64], &'a [f64], &'a [f64]);
+/// Stereo predictions per stem plus deterministically accumulated [`Pass2ParamGrads`].
+pub type Pass2StemGroupResult = (Vec<(Vec<f64>, Vec<f64>)>, Pass2ParamGrads);
+
+/// Evaluates a stem/window group `(in_l, in_r, gl, gr)` and deterministically sums gradients in
+/// fixed stem order `0..stems.len()` (`0-ULP` identical across native multi-core and `wasm32`).
+pub fn eval_pass2_stem_group_and_grads(
+    runner: &TrainRunner,
+    model: &SonaModelF64,
+    stems: &[Pass2StemAudioGradInput<'_>],
+    q_opt: usize,
+    k_opt: usize,
+) -> Result<Pass2StemGroupResult, TrainError> {
+    type StemEvalItem = Result<(Vec<f64>, Vec<f64>, Pass2ParamGrads), TrainError>;
+    let eval_one = |(in_l, in_r, gl, gr): &Pass2StemAudioGradInput<'_>| -> StemEvalItem {
+        let buf = eval_model_pass2_audio_with_checkpoints(runner, model, in_l, in_r, q_opt, true)?;
+        let grads = assemble_pass2_gradients(
+            runner,
+            &Pass2AdjInput {
+                model,
+                in_l,
+                in_r,
+                buf: &buf,
+                gl,
+                gr,
+                q_opt,
+                k_opt,
+            },
+        )?;
+        Ok((buf.pred_l, buf.pred_r, grads))
+    };
+    let mut preds = Vec::with_capacity(stems.len());
+    let mut total_grads = Pass2ParamGrads::with_dims(q_opt.clamp(1, 10), k_opt);
+    #[cfg(not(target_arch = "wasm32"))]
+    if stems.len() > 1
+        && crate::cpu::core_and_adjoint::inner_quad_threads_allowed()
+        && matches!(
+            runner.active_backend(),
+            crate::runner::ActiveComputeBackend::CpuSimd { .. }
+        )
+    {
+        let workers = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .min(stems.len());
+        let chunk_size = stems.len().div_ceil(workers);
+        let results = std::thread::scope(|s| {
+            let mut chunks = stems.chunks(chunk_size);
+            let first = chunks.next().unwrap_or(&[]);
+            let handles: Vec<_> = chunks
+                .map(|sub| {
+                    s.spawn(move || {
+                        let _guard = crate::cpu::core_and_adjoint::enter_parallel_tier();
+                        sub.iter().map(eval_one).collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let _guard = crate::cpu::core_and_adjoint::enter_parallel_tier();
+            let mut out: Vec<StemEvalItem> = first.iter().map(eval_one).collect();
+            for h in handles {
+                out.extend(h.join().expect("stem worker"));
+            }
+            out
+        });
+        for item in results {
+            let (pl, pr, g) = item?;
+            preds.push((pl, pr));
+            total_grads.accumulate_from(&g);
+        }
+        return Ok((preds, total_grads));
+    }
+    for st in stems {
+        let (pl, pr, g) = eval_one(st)?;
+        preds.push((pl, pr));
+        total_grads.accumulate_from(&g);
+    }
+    Ok((preds, total_grads))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::solver::model::snap_model_fp16;
     use crate::solver::pass5_emit::{Pass5EmitConfig, encode_model_to_dnam_bin};
     use dnam_vm::{SonaVm, Tier, bin::DnamBinView, math::DefaultMathBackend};
+
+    fn assert_vm_all_tiers_parity(
+        runner: &TrainRunner,
+        model: &SonaModelF64,
+        view: &DnamBinView<'_>,
+        in_l: &[f64],
+        in_r: &[f64],
+        sr: f64,
+        require_os2x: bool,
+    ) {
+        let n = in_l.len().min(in_r.len());
+        let in_l32: Vec<f32> = in_l[..n].iter().map(|&v| v as f32).collect();
+        let in_r32: Vec<f32> = in_r[..n].iter().map(|&v| v as f32).collect();
+        for (tier, q_count) in [
+            (Tier::Lite, 4),
+            (Tier::Full, 6),
+            (Tier::Pro, 8),
+            (Tier::Ultra, 10),
+        ] {
+            let mut vm =
+                SonaVm::<DefaultMathBackend>::from_view_owned(view, tier, sr as f32, false)
+                    .unwrap();
+            let lat = vm.get_latency_samples();
+            let mut in_pad_l = in_l32.clone();
+            in_pad_l.resize(n + lat, 0.0);
+            let mut in_pad_r = in_r32.clone();
+            in_pad_r.resize(n + lat, 0.0);
+            let (mut vm_l, mut vm_r) = (vec![0.0_f32; n + lat], vec![0.0_f32; n + lat]);
+            vm.process_block(&in_pad_l, &in_pad_r, &mut vm_l, &mut vm_r)
+                .unwrap();
+            let buf = eval_model_pass2_audio(runner, model, in_l, in_r, q_count).unwrap();
+            if require_os2x {
+                assert!(buf.os2x);
+            }
+            let (mut sig_sq, mut err_sq) = (0.0_f64, 0.0_f64);
+            for t in 16..n {
+                let (vl, vr) = (f64::from(vm_l[lat + t]), f64::from(vm_r[lat + t]));
+                sig_sq += vl * vl + vr * vr;
+                err_sq += (buf.pred_l[t] - vl).powi(2) + (buf.pred_r[t] - vr).powi(2);
+            }
+            let err_db = 10.0 * (err_sq / sig_sq.max(1.0e-18)).max(1.0e-16).log10();
+            assert!(
+                err_db < -60.0,
+                "sr={sr} tier={tier:?} VM parity err={err_db} dB"
+            );
+        }
+    }
 
     #[test]
     fn test_pass2_os2x_vm_parity_all_tiers_and_central_fd_q6() {
@@ -491,8 +601,6 @@ mod tests {
         let sr = 48_000.0_f64;
         let in_l: Vec<f64> = (0..n).map(|t| 0.42 * ((t as f64) * 0.075).sin()).collect();
         let in_r: Vec<f64> = (0..n).map(|t| 0.36 * ((t as f64) * 0.125).cos()).collect();
-        let in_l32: Vec<f32> = in_l.iter().map(|&v| v as f32).collect();
-        let in_r32: Vec<f32> = in_r.iter().map(|&v| v as f32).collect();
 
         let mut model = SonaModelF64::new(sr);
         model.sense_in_l = [0.6, -0.3, 0.2, 0.1];
@@ -546,34 +654,7 @@ mod tests {
         )
         .unwrap();
         let view = DnamBinView::parse(&bin).unwrap();
-        for (tier, q_count) in [
-            (Tier::Lite, 4),
-            (Tier::Full, 6),
-            (Tier::Pro, 8),
-            (Tier::Ultra, 10),
-        ] {
-            let mut vm =
-                SonaVm::<DefaultMathBackend>::from_view_owned(&view, tier, sr as f32, false)
-                    .unwrap();
-            let lat = vm.get_latency_samples();
-            let mut in_pad_l = in_l32.clone();
-            in_pad_l.resize(n + lat, 0.0);
-            let mut in_pad_r = in_r32.clone();
-            in_pad_r.resize(n + lat, 0.0);
-            let (mut vm_l, mut vm_r) = (vec![0.0_f32; n + lat], vec![0.0_f32; n + lat]);
-            vm.process_block(&in_pad_l, &in_pad_r, &mut vm_l, &mut vm_r)
-                .unwrap();
-            let buf = eval_model_pass2_audio(&runner, &model, &in_l, &in_r, q_count).unwrap();
-            assert!(buf.os2x);
-            let (mut sig_sq, mut err_sq) = (0.0_f64, 0.0_f64);
-            for t in 16..n {
-                let (vl, vr) = (f64::from(vm_l[lat + t]), f64::from(vm_r[lat + t]));
-                sig_sq += vl * vl + vr * vr;
-                err_sq += (buf.pred_l[t] - vl).powi(2) + (buf.pred_r[t] - vr).powi(2);
-            }
-            let err_db = 10.0 * (err_sq / sig_sq.max(1.0e-18)).max(1.0e-16).log10();
-            assert!(err_db < -60.0, "tier {tier:?} VM parity err={err_db} dB");
-        }
+        assert_vm_all_tiers_parity(&runner, &model, &view, &in_l, &in_r, sr, true);
 
         // Central-FD gradient parity for open-loop 2x at q_count = 6 across all stages.
         let gl: Vec<f64> = (0..n).map(|t| ((t as f64) * 0.21).cos()).collect();
@@ -658,8 +739,6 @@ mod tests {
         let n = 128_usize;
         let in_l: Vec<f64> = (0..n).map(|t| 0.38 * ((t as f64) * 0.09).sin()).collect();
         let in_r: Vec<f64> = (0..n).map(|t| 0.31 * ((t as f64) * 0.14).cos()).collect();
-        let in_l32: Vec<f32> = in_l.iter().map(|&v| v as f32).collect();
-        let in_r32: Vec<f32> = in_r.iter().map(|&v| v as f32).collect();
 
         for &sr in &[44_100.0_f64, 48_000.0, 96_000.0, 192_000.0] {
             let mut model = SonaModelF64::new(sr);
@@ -702,36 +781,7 @@ mod tests {
             )
             .unwrap();
             let view = DnamBinView::parse(&bin).unwrap();
-            for (tier, q_count) in [
-                (Tier::Lite, 4),
-                (Tier::Full, 6),
-                (Tier::Pro, 8),
-                (Tier::Ultra, 10),
-            ] {
-                let mut vm =
-                    SonaVm::<DefaultMathBackend>::from_view_owned(&view, tier, sr as f32, false)
-                        .unwrap();
-                let lat = vm.get_latency_samples();
-                let mut in_pad_l = in_l32.clone();
-                in_pad_l.resize(n + lat, 0.0);
-                let mut in_pad_r = in_r32.clone();
-                in_pad_r.resize(n + lat, 0.0);
-                let (mut vm_l, mut vm_r) = (vec![0.0_f32; n + lat], vec![0.0_f32; n + lat]);
-                vm.process_block(&in_pad_l, &in_pad_r, &mut vm_l, &mut vm_r)
-                    .unwrap();
-                let buf = eval_model_pass2_audio(&runner, &model, &in_l, &in_r, q_count).unwrap();
-                let (mut sig_sq, mut err_sq) = (0.0_f64, 0.0_f64);
-                for t in 16..n {
-                    let (vl, vr) = (f64::from(vm_l[lat + t]), f64::from(vm_r[lat + t]));
-                    sig_sq += vl * vl + vr * vr;
-                    err_sq += (buf.pred_l[t] - vl).powi(2) + (buf.pred_r[t] - vr).powi(2);
-                }
-                let err_db = 10.0 * (err_sq / sig_sq.max(1.0e-18)).max(1.0e-16).log10();
-                assert!(
-                    err_db < -60.0,
-                    "sr={sr} tier={tier:?} front_svf VM parity err={err_db} dB"
-                );
-            }
+            assert_vm_all_tiers_parity(&runner, &model, &view, &in_l, &in_r, sr, false);
 
             if (sr - 48_000.0).abs() < 1.0 || (sr - 96_000.0).abs() < 1.0 {
                 let gl: Vec<f64> = (0..n).map(|t| ((t as f64) * 0.19).cos()).collect();
@@ -808,5 +858,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_eval_pass2_stem_group_and_grads_zero_ulp_parity() {
+        let runner = TrainRunner::cpu();
+        let mut model = SonaModelF64::new(48_000.0);
+        model.active_fir_taps = 2;
+        model.fir_l[0] = 0.5;
+        model.fir_r[0] = 0.5;
+        model.core_quads[0].adaa_drive = [1.1; 4];
+        model.w_ro[0][0] = 0.2;
+        model.w_ro[0][6] = 0.15;
+        let n = 256_usize;
+        let a: Vec<f64> = (0..n).map(|t| 0.2 * ((t as f64) * 0.05).sin()).collect();
+        let b: Vec<f64> = (0..n).map(|t| 0.2 * ((t as f64) * 0.09).cos()).collect();
+        let stems = [
+            (a.as_slice(), b.as_slice(), a.as_slice(), b.as_slice()),
+            (b.as_slice(), a.as_slice(), b.as_slice(), a.as_slice()),
+        ];
+        let (p_par, g_par) =
+            eval_pass2_stem_group_and_grads(&runner, &model, &stems, 4, 2).unwrap();
+        let (p_seq, g_seq) = {
+            #[cfg(not(target_arch = "wasm32"))]
+            let _guard = crate::cpu::core_and_adjoint::enter_parallel_tier();
+            eval_pass2_stem_group_and_grads(&runner, &model, &stems, 4, 2).unwrap()
+        };
+        assert_eq!(
+            (&p_par, &g_par.core_quads, &g_par.d_w_ro),
+            (&p_seq, &g_seq.core_quads, &g_seq.d_w_ro)
+        );
     }
 }

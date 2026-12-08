@@ -246,8 +246,7 @@ pub(super) fn prescreen_top_k_diverse_with_options(
         warmup: prefix_warmup,
     };
 
-    let mut out = Vec::with_capacity(chosen_seeds.len() + 1);
-    for &seed_index in &chosen_seeds {
+    let eval_seed = |seed_index: usize| -> Result<PrescreenCandidate, TrainError> {
         let mut cand = base_model.clone();
         unpack_prescreen_seed(&mut cand, &seed_table, seed_index, config.sample_rate_hz);
         let synced = refresh_tier_readouts_varpro(&ctx, &mut cand, eval_ti, sync_top)?;
@@ -267,7 +266,7 @@ pub(super) fn prescreen_top_k_diverse_with_options(
         let loss = prefix_loss
             .eval_and_adjoint(&pred_l, &pred_r, &w0, None, None)?
             .total;
-        out.push(PrescreenCandidate {
+        Ok(PrescreenCandidate {
             model: cand,
             seed_index,
             loss: if loss.is_finite() {
@@ -275,7 +274,63 @@ pub(super) fn prescreen_top_k_diverse_with_options(
             } else {
                 f64::INFINITY
             },
-        });
+        })
+    };
+
+    let mut out = Vec::with_capacity(chosen_seeds.len() + 1);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let workers = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .min(chosen_seeds.len());
+        let allow_par = workers > 1
+            && crate::cpu::core_and_adjoint::inner_quad_threads_allowed()
+            && matches!(
+                runner.active_backend(),
+                crate::runner::ActiveComputeBackend::CpuSimd { .. }
+            );
+        if allow_par {
+            type SlotItem = Option<Result<PrescreenCandidate, TrainError>>;
+            let mut slot_results: Vec<SlotItem> = (0..chosen_seeds.len()).map(|_| None).collect();
+            let chunk_size = chosen_seeds.len().div_ceil(workers);
+            std::thread::scope(|s| {
+                let mut chunks: Vec<(usize, &mut [SlotItem])> = slot_results
+                    .chunks_mut(chunk_size)
+                    .enumerate()
+                    .map(|(ci, sl)| (ci * chunk_size, sl))
+                    .collect();
+                let mut it = chunks.drain(..);
+                if let Some((base0, sl0)) = it.next() {
+                    for (base_idx, sl) in it {
+                        let seeds_slice = &chosen_seeds[base_idx..base_idx + sl.len()];
+                        s.spawn(move || {
+                            let _guard = crate::cpu::core_and_adjoint::enter_parallel_tier();
+                            for (&seed_idx, dst) in seeds_slice.iter().zip(sl.iter_mut()) {
+                                *dst = Some(eval_seed(seed_idx));
+                            }
+                        });
+                    }
+                    let _guard = crate::cpu::core_and_adjoint::enter_parallel_tier();
+                    let seeds_slice = &chosen_seeds[base0..base0 + sl0.len()];
+                    for (&seed_idx, dst) in seeds_slice.iter().zip(sl0.iter_mut()) {
+                        *dst = Some(eval_seed(seed_idx));
+                    }
+                }
+            });
+            for slot in slot_results {
+                out.push(slot.expect("prescreen worker slot")?);
+            }
+        } else {
+            for &seed_index in &chosen_seeds {
+                out.push(eval_seed(seed_index)?);
+            }
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        for &seed_index in &chosen_seeds {
+            out.push(eval_seed(seed_index)?);
+        }
     }
 
     let best_sobol = if has_pass1_modal {
