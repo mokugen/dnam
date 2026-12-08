@@ -3,15 +3,14 @@
 //! and exact `+0.0` Zero-DC canonicalization (`ref[train.pipeline.webgpu-scans-and-ozaki]`).
 
 use dnam_kernels::{
-    CoreQuadV4Block0StateStereo8, CoreQuadV4ChunkHoistedStereo8, KernelVec4, StereoVec8,
-    prepare_alg_adaa1_endpoint_stereo8, step_core_quad_v4_hoisted_stereo8,
+    CoreQuadV4Block0StateStereo8, CoreQuadV4ChunkHoistedStereo8, InterleavedStereo8, KernelVec4,
+    StereoVec8, prepare_alg_adaa1_endpoint_stereo8, step_core_quad_v4_hoisted_stereo8,
     step_core_quad_v4_phs_hoisted_stereo8,
 };
-use dnam_vm::math::{DefaultMathBackend, MathBackend};
 
 use super::{
-    params_to_backend, read_checkpoint_backend, unpack_all_quads, write_checkpoint_backend,
-    write_vec4_canon,
+    UnfusedCoreVec4, params_to_backend, read_checkpoint_backend, unpack_all_quads,
+    write_checkpoint_backend, write_vec4_canon,
 };
 use crate::error::TrainError;
 use crate::gpu::abi::{
@@ -25,7 +24,7 @@ use crate::runner::types::{FusedCoreScanInput, FusedCoreScanOutput};
 const PARALLEL_QUAD_MIN_FRAMES: usize = 8_192;
 
 #[allow(clippy::too_many_arguments)]
-fn run_fused_core_scan_quad<B: MathBackend>(
+fn run_fused_core_scan_quad<V: KernelVec4>(
     core_inputs_q: &[[f32; 4]],
     params_q: &dnam_kernels::CoreQuadV4ParamsStereo4<dnam_kernels::GpuVec4>,
     init_ckpts_q: Option<&[[f32; 4]]>,
@@ -37,36 +36,35 @@ fn run_fused_core_scan_quad<B: MathBackend>(
     resuming: bool,
     is_phs: bool,
 ) {
-    let params_b = params_to_backend::<B::Vec4>(params_q);
+    let params_b = params_to_backend::<V>(params_q);
     let hoisted = if is_phs {
-        CoreQuadV4ChunkHoistedStereo8::<B::Stereo8>::from_params_phs(&params_b)
+        CoreQuadV4ChunkHoistedStereo8::<InterleavedStereo8<V>>::from_params_phs(&params_b)
     } else {
-        CoreQuadV4ChunkHoistedStereo8::<B::Stereo8>::from_params(&params_b)
+        CoreQuadV4ChunkHoistedStereo8::<InterleavedStereo8<V>>::from_params(&params_b)
     };
     let mut state = if resuming {
-        init_ckpts_q
-            .or(ckpts_q_out.as_deref())
-            .map_or_else(CoreQuadV4Block0StateStereo8::<B::Stereo8>::zero, |ckpts| {
-                read_checkpoint_backend::<B>(ckpts, tile_start)
-            })
+        init_ckpts_q.or(ckpts_q_out.as_deref()).map_or_else(
+            CoreQuadV4Block0StateStereo8::<InterleavedStereo8<V>>::zero,
+            |ckpts| read_checkpoint_backend::<V>(ckpts, tile_start),
+        )
     } else {
-        CoreQuadV4Block0StateStereo8::<B::Stereo8>::zero()
+        CoreQuadV4Block0StateStereo8::<InterleavedStereo8<V>>::zero()
     };
     let mut adaa_ep = prepare_alg_adaa1_endpoint_stereo8(state.block.adaa_prev);
     for tile in tile_start..max_tiles {
         if !(resuming && tile == tile_start)
             && let Some(ckpts) = ckpts_q_out.as_deref_mut()
         {
-            write_checkpoint_backend::<B>(ckpts, tile, &state);
+            write_checkpoint_backend::<V>(ckpts, tile, &state);
         }
         let base_frame = tile * TILE_FRAMES;
         let end_frame = (base_frame + TILE_FRAMES).min(num_frames);
         if is_phs {
             for t in base_frame..end_frame {
                 let in_idx = t * CORE_INPUT_VEC4_STRIDE;
-                let u_vec = B::Stereo8::from_lr(
-                    B::Vec4::load(&core_inputs_q[in_idx]),
-                    B::Vec4::load(&core_inputs_q[in_idx + 1]),
+                let u_vec = InterleavedStereo8::from_lr(
+                    V::load(&core_inputs_q[in_idx]),
+                    V::load(&core_inputs_q[in_idx + 1]),
                 );
                 let out = step_core_quad_v4_phs_hoisted_stereo8(
                     u_vec,
@@ -88,9 +86,9 @@ fn run_fused_core_scan_quad<B: MathBackend>(
         } else {
             for t in base_frame..end_frame {
                 let in_idx = t * CORE_INPUT_VEC4_STRIDE;
-                let u_vec = B::Stereo8::from_lr(
-                    B::Vec4::load(&core_inputs_q[in_idx]),
-                    B::Vec4::load(&core_inputs_q[in_idx + 1]),
+                let u_vec = InterleavedStereo8::from_lr(
+                    V::load(&core_inputs_q[in_idx]),
+                    V::load(&core_inputs_q[in_idx + 1]),
                 );
                 let out = step_core_quad_v4_hoisted_stereo8(
                     u_vec,
@@ -254,7 +252,7 @@ pub(crate) fn run_fused_core_scan_wave_into(
                                     (s0 + ckpt_stride <= seed.len())
                                         .then(|| &seed[s0..s0 + ckpt_stride])
                                 });
-                                run_fused_core_scan_quad::<DefaultMathBackend>(
+                                run_fused_core_scan_quad::<UnfusedCoreVec4>(
                                     in_slice,
                                     &params_slice[q_global],
                                     init_q,
@@ -276,7 +274,7 @@ pub(crate) fn run_fused_core_scan_wave_into(
                             let s0 = q_global * ckpt_stride;
                             (s0 + ckpt_stride <= seed.len()).then(|| &seed[s0..s0 + ckpt_stride])
                         });
-                        run_fused_core_scan_quad::<DefaultMathBackend>(
+                        run_fused_core_scan_quad::<UnfusedCoreVec4>(
                             in_slice,
                             &params_slice[q_global],
                             init_q,
@@ -300,7 +298,7 @@ pub(crate) fn run_fused_core_scan_wave_into(
             let s0 = q_global * ckpt_stride;
             (s0 + ckpt_stride <= seed.len()).then(|| &seed[s0..s0 + ckpt_stride])
         });
-        run_fused_core_scan_quad::<DefaultMathBackend>(
+        run_fused_core_scan_quad::<UnfusedCoreVec4>(
             in_slice,
             &params[q_global],
             init_q,
@@ -639,5 +637,94 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn test_default_backend_vs_scalar_backend_parity() {
+        let g = GpuVec4::splat(prewarp_tan_pi_f_over_fs_f32(0.05));
+        let k = GpuVec4::splat(core::f32::consts::SQRT_2);
+        let params = CoreQuadV4ParamsStereo4 {
+            svf: TptSvfCoeffs4::from_gk(g, k),
+            tone: SonaToneFoldedBlock0::from_weights(&SonaToneWeights4 {
+                lp: GpuVec4::from_array([0.0, 1.0, 0.0, 0.0]),
+                bp: GpuVec4::from_array([0.0, 0.0, core::f32::consts::SQRT_2, 0.0]),
+                hp: GpuVec4::from_array([1.0, 0.0, 0.0, 0.0]),
+                ap: GpuVec4::zero(),
+                dir: GpuVec4::from_array([0.0, 0.0, 0.0, 1.0]),
+            }),
+            lru: SonaParaLruDuhemCoeffs4::from_clamped(
+                GpuVec4::zero(),
+                GpuVec4::splat(1.0),
+                GpuVec4::zero(),
+                GpuVec4::zero(),
+                GpuVec4::zero(),
+                GpuVec4::zero(),
+            ),
+            two_svf_g: g.add(g),
+            svf_k_nl: GpuVec4::zero(),
+            rect_sign: GpuVec4::splat(1.0),
+            g0: GpuVec4::splat(1.0),
+            g_inf: GpuVec4::splat(1.0),
+            d_pre: GpuVec4::zero(),
+            se_w_sq: GpuVec4::zero(),
+            se_d_bus: GpuVec4::zero(),
+            adaa_drive: GpuVec4::splat(1.0 / 32.0),
+            lru_bias_drive: GpuVec4::zero(),
+            lin_mix: GpuVec4::zero(),
+            wavefolder_mix: GpuVec4::zero(),
+            glu_mix: GpuVec4::zero(),
+            out_gain: GpuVec4::splat(1.0),
+        };
+        let packed = pack_core_quad_params(&params);
+        let unpacked = unpack_all_quads(&packed, 1).unwrap();
+        let n = 8_192_usize;
+        let max_tiles = n.div_ceil(TILE_FRAMES);
+        let mut core_in = vec![[0.0_f32; 4]; n * CORE_INPUT_VEC4_STRIDE];
+        for t in 0..n {
+            let v = ((t as f32) * 0.07).sin() * 0.25;
+            core_in[t * 2] = [v; 4];
+            core_in[t * 2 + 1] = [((t as f32) * 0.11).cos() * 0.25; 4];
+        }
+        for is_phs in [true, false] {
+            let mut out_def = vec![[0.0_f32; 4]; n * FEATURE_VEC4_STRIDE];
+            let mut out_scl = vec![[0.0_f32; 4]; n * FEATURE_VEC4_STRIDE];
+            run_fused_core_scan_quad::<UnfusedCoreVec4>(
+                &core_in,
+                &unpacked[0],
+                None,
+                None,
+                &mut out_def,
+                n,
+                0,
+                max_tiles,
+                false,
+                is_phs,
+            );
+            run_fused_core_scan_quad::<dnam_vm::math::ScalarVec4>(
+                &core_in,
+                &unpacked[0],
+                None,
+                None,
+                &mut out_scl,
+                n,
+                0,
+                max_tiles,
+                false,
+                is_phs,
+            );
+            let max_ulp_diff = out_def
+                .iter()
+                .zip(&out_scl)
+                .flat_map(|(a, b)| {
+                    a.iter()
+                        .zip(b)
+                        .map(|(x, y)| (x.to_bits() != y.to_bits()) as usize)
+                })
+                .sum::<usize>();
+            assert_eq!(
+                max_ulp_diff, 0,
+                "is_phs={is_phs} max_ulp_diff={max_ulp_diff}"
+            );
+        }
     }
 }

@@ -19,7 +19,7 @@ use dnam_kernels::{
     MIN_TPT_G, SonaBlockStateStereo8, SonaParaLruDuhemCoeffs4, SonaToneFoldedBlock0, StereoVec8,
     TptSvfCoeffs4, canonicalize_zero_f32_bits,
 };
-use dnam_vm::math::MathBackend;
+use dnam_vm::math::{DefaultMathBackend, MathBackend};
 
 use adjoint_math::{QuadLaneParams, TileGradAccum};
 
@@ -117,37 +117,171 @@ pub(crate) fn read_checkpoint(
     }
 }
 
-pub(super) fn read_checkpoint_backend<B: MathBackend>(
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug)]
+pub(super) struct UnfusedCoreVec4(<DefaultMathBackend as MathBackend>::Vec4);
+
+impl KernelVec4 for UnfusedCoreVec4 {
+    #[inline(always)]
+    fn splat(val: f32) -> Self {
+        Self(<DefaultMathBackend as MathBackend>::Vec4::splat(val))
+    }
+    #[inline(always)]
+    fn zero() -> Self {
+        Self(<DefaultMathBackend as MathBackend>::Vec4::zero())
+    }
+    #[inline(always)]
+    fn splat_pair(a: f32, b: f32) -> Self {
+        Self(<DefaultMathBackend as MathBackend>::Vec4::splat_pair(a, b))
+    }
+    #[inline(always)]
+    fn from_array(arr: [f32; 4]) -> Self {
+        Self(<DefaultMathBackend as MathBackend>::Vec4::from_array(arr))
+    }
+    #[inline(always)]
+    fn to_array(self) -> [f32; 4] {
+        self.0.to_array()
+    }
+    #[inline(always)]
+    fn load(src: &[f32; 4]) -> Self {
+        Self(<DefaultMathBackend as MathBackend>::Vec4::load(src))
+    }
+    #[inline(always)]
+    fn store(self, dst: &mut [f32; 4]) {
+        self.0.store(dst);
+    }
+    #[inline(always)]
+    fn add(self, rhs: Self) -> Self {
+        Self(self.0.add(rhs.0))
+    }
+    #[inline(always)]
+    fn sub(self, rhs: Self) -> Self {
+        Self(self.0.sub(rhs.0))
+    }
+    #[inline(always)]
+    fn mul(self, rhs: Self) -> Self {
+        Self(self.0.mul(rhs.0))
+    }
+    #[inline(always)]
+    fn fma(self, a: Self, b: Self) -> Self {
+        Self(self.0.add(a.0.mul(b.0)))
+    }
+    #[inline(always)]
+    fn fms(self, a: Self, b: Self) -> Self {
+        Self(self.0.sub(a.0.mul(b.0)))
+    }
+    #[inline(always)]
+    fn fma_lane<const LANE: usize>(self, a: Self, v: Self) -> Self {
+        Self(self.0.add(a.0.mul_lane::<LANE>(v.0)))
+    }
+    #[inline(always)]
+    fn mul_lane<const LANE: usize>(self, v: Self) -> Self {
+        Self(self.0.mul_lane::<LANE>(v.0))
+    }
+    #[inline(always)]
+    fn max(self, rhs: Self) -> Self {
+        Self(self.0.max(rhs.0))
+    }
+    #[inline(always)]
+    fn min(self, rhs: Self) -> Self {
+        Self(self.0.min(rhs.0))
+    }
+    #[inline(always)]
+    fn clamp(self, lo: Self, hi: Self) -> Self {
+        Self(self.0.clamp(lo.0, hi.0))
+    }
+    #[inline(always)]
+    fn abs(self) -> Self {
+        Self(self.0.abs())
+    }
+    #[inline(always)]
+    fn neg(self) -> Self {
+        Self(self.0.neg())
+    }
+    #[inline(always)]
+    fn select_le(lhs: Self, rhs: Self, if_true: Self, if_false: Self) -> Self {
+        Self(<DefaultMathBackend as MathBackend>::Vec4::select_le(
+            lhs.0, rhs.0, if_true.0, if_false.0,
+        ))
+    }
+    #[inline(always)]
+    fn all_le(self, rhs: Self) -> bool {
+        self.0.all_le(rhs.0)
+    }
+    #[inline(always)]
+    fn pair_swap_neg(self) -> Self {
+        Self(self.0.pair_swap_neg())
+    }
+    #[inline(always)]
+    fn odd_pair_swap_neg(self) -> Self {
+        Self(self.0.odd_pair_swap_neg())
+    }
+    #[inline(always)]
+    fn rotate_left_1(self) -> Self {
+        Self(self.0.rotate_left_1())
+    }
+    #[inline(always)]
+    fn flush_subnormal(self) -> Self {
+        Self(self.0.flush_subnormal())
+    }
+    #[inline(always)]
+    fn flush_recursive_state(self) -> Self {
+        Self(self.0.flush_recursive_state())
+    }
+    #[inline(always)]
+    fn horizontal_sum(self) -> f32 {
+        self.0.horizontal_sum()
+    }
+    #[inline(always)]
+    fn horizontal_sum_pair(self, rhs: Self) -> (f32, f32) {
+        self.0.horizontal_sum_pair(rhs.0)
+    }
+    #[inline(always)]
+    fn dot(self, rhs: Self) -> f32 {
+        self.0.dot(rhs.0)
+    }
+    #[inline(always)]
+    fn rcp_pos_seed_bits(self) -> Self {
+        Self(self.0.rcp_pos_seed_bits())
+    }
+    #[inline(always)]
+    fn rsqrt_pos_seed_bits(self) -> Self {
+        Self(self.0.rsqrt_pos_seed_bits())
+    }
+    #[inline(always)]
+    fn pow2_from_biased_int_bits(self) -> Self {
+        Self(self.0.pow2_from_biased_int_bits())
+    }
+}
+
+pub(super) fn read_checkpoint_backend<V: KernelVec4>(
     ckpts: &[[f32; 4]],
     tile: usize,
-) -> CoreQuadV4Block0StateStereo8<B::Stereo8> {
+) -> CoreQuadV4Block0StateStereo8<InterleavedStereo8<V>> {
     let base = tile * TILE_CKPT_VEC4_STRIDE;
     CoreQuadV4Block0StateStereo8 {
         block: SonaBlockStateStereo8 {
-            svf_s1: B::Stereo8::from_lr(
-                B::Vec4::load(&ckpts[base]),
-                B::Vec4::load(&ckpts[base + 1]),
+            svf_s1: InterleavedStereo8::from_lr(V::load(&ckpts[base]), V::load(&ckpts[base + 1])),
+            svf_s2: InterleavedStereo8::from_lr(
+                V::load(&ckpts[base + 2]),
+                V::load(&ckpts[base + 3]),
             ),
-            svf_s2: B::Stereo8::from_lr(
-                B::Vec4::load(&ckpts[base + 2]),
-                B::Vec4::load(&ckpts[base + 3]),
+            lru_v: InterleavedStereo8::from_lr(
+                V::load(&ckpts[base + 4]),
+                V::load(&ckpts[base + 5]),
             ),
-            lru_v: B::Stereo8::from_lr(
-                B::Vec4::load(&ckpts[base + 4]),
-                B::Vec4::load(&ckpts[base + 5]),
-            ),
-            adaa_prev: B::Stereo8::from_lr(
-                B::Vec4::load(&ckpts[base + 6]),
-                B::Vec4::load(&ckpts[base + 7]),
+            adaa_prev: InterleavedStereo8::from_lr(
+                V::load(&ckpts[base + 6]),
+                V::load(&ckpts[base + 7]),
             ),
         },
-        svf_lin_s1: B::Stereo8::from_lr(
-            B::Vec4::load(&ckpts[base + 8]),
-            B::Vec4::load(&ckpts[base + 9]),
+        svf_lin_s1: InterleavedStereo8::from_lr(
+            V::load(&ckpts[base + 8]),
+            V::load(&ckpts[base + 9]),
         ),
-        svf_lin_s2: B::Stereo8::from_lr(
-            B::Vec4::load(&ckpts[base + 10]),
-            B::Vec4::load(&ckpts[base + 11]),
+        svf_lin_s2: InterleavedStereo8::from_lr(
+            V::load(&ckpts[base + 10]),
+            V::load(&ckpts[base + 11]),
         ),
     }
 }
@@ -185,10 +319,10 @@ pub(super) fn write_vec4_canon<V: KernelVec4>(dst: &mut [f32; 4], v: V) {
     v.flush_recursive_state().store(dst);
 }
 
-pub(super) fn write_checkpoint_backend<B: MathBackend>(
+pub(super) fn write_checkpoint_backend<V: KernelVec4>(
     ckpts: &mut [[f32; 4]],
     tile: usize,
-    state: &CoreQuadV4Block0StateStereo8<B::Stereo8>,
+    state: &CoreQuadV4Block0StateStereo8<InterleavedStereo8<V>>,
 ) {
     let base = tile * TILE_CKPT_VEC4_STRIDE;
     let (s1_l, s1_r) = state.block.svf_s1.into_lr();
