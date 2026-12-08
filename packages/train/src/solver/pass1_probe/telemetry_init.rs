@@ -402,7 +402,13 @@ pub(super) fn seed_telemetry_and_front_end(
                     model.sense_tone_lp[i] = 1.0;
                     model.sense_tone_bp[i] = 0.25;
                 }
-                model.sense_vca_w = [(0.25 * slope).clamp(-0.35, 0.35), 0.0, 0.0, 0.0];
+                model.sense_lru_kappa = [0.95; 4];
+                model.sense_vca_w = [0.5, 0.25, 0.0, 0.0];
+                model.sense_vca_theta_lin = 0.005;
+                model.sense_vca_c_knee = 0.02;
+                model.sense_vca_l_scale = -4.0;
+                model.sense_vca_s_slope = (-0.5 * slope).clamp(-2.0, 2.0);
+                model.sense_peak_rms_mix = 0.25;
             }
         }
     }

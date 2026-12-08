@@ -122,6 +122,12 @@ impl ParamKind {
             | Self::SenseVcaW(_)
             | Self::SenseInL(_)
             | Self::SenseInR(_)
+            | Self::SenseVcaThetaLin
+            | Self::SenseVcaCKnee
+            | Self::SenseVcaBMakeup
+            | Self::SenseVcaSSlope
+            | Self::SenseVcaLScale
+            | Self::SensePeakRmsMix
             | Self::PhasorFreqHz(_)
             | Self::CrossbarOpGain(_)
             | Self::CarrierBasisW(_, _)

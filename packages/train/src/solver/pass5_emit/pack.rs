@@ -225,7 +225,7 @@ pub fn encode_model_to_dnam_bin(
         0.0,
     ));
     a0.crossbar.sense_vca_b_makeup_fp16 = fp16_clamped(model.sense_vca_b_makeup, -5.0, 4.0, 0.0);
-    a0.crossbar.sense_vca_s_slope_fp16 = fp16_clamped(model.sense_vca_s_slope, 0.0, 4.0, 0.0);
+    a0.crossbar.sense_vca_s_slope_fp16 = fp16_clamped(model.sense_vca_s_slope, -4.0, 4.0, 0.0);
     a0.crossbar.sense_vca_l_scale_fp16 = fp16_clamped(model.sense_vca_l_scale, -16.0, 16.0, 0.0);
     a0.crossbar.sense_peak_rms_mix_fp16 = fp16_clamped(model.sense_peak_rms_mix, 0.0, 1.0, 0.0);
     a0.crossbar.op_p_alpha_oct_fp16 = fp16_clamped(model.op_p_alpha_oct, -4.0, 4.0, 0.0);

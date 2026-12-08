@@ -185,7 +185,7 @@ pub(super) fn clamp_model_stability_bounds(model: &mut SonaModelF64, crossbar_co
     model.sense_vca_theta_lin = sanitize_clamp(model.sense_vca_theta_lin, 0.0, 64.0, 0.0);
     model.sense_vca_c_knee = sanitize_clamp(model.sense_vca_c_knee, 1.0e-6, 16.0, 1.0);
     model.sense_vca_b_makeup = sanitize_clamp(model.sense_vca_b_makeup, -5.0, 4.0, 0.0);
-    model.sense_vca_s_slope = sanitize_clamp(model.sense_vca_s_slope, 0.0, 4.0, 0.0);
+    model.sense_vca_s_slope = sanitize_clamp(model.sense_vca_s_slope, -4.0, 4.0, 0.0);
     model.sense_vca_l_scale = sanitize_clamp(model.sense_vca_l_scale, -16.0, 16.0, 0.0);
     model.sense_peak_rms_mix = sanitize_clamp(model.sense_peak_rms_mix, 0.0, 1.0, 0.0);
     model.op_p_pole_trk = sanitize_clamp(model.op_p_pole_trk, 0.0, r_hi, 0.0);
@@ -444,7 +444,7 @@ pub fn snap_non_readout_fp16(model: &mut SonaModelF64) {
     model.sense_vca_theta_lin = snap_f32(model.sense_vca_theta_lin, 0.0, 64.0, 0.0);
     model.sense_vca_c_knee = snap_f32(model.sense_vca_c_knee, 1.0e-6, 16.0, 1.0);
     model.sense_vca_b_makeup = snap_fp16(model.sense_vca_b_makeup, -5.0, 4.0, 0.0);
-    model.sense_vca_s_slope = snap_fp16(model.sense_vca_s_slope, 0.0, 4.0, 0.0);
+    model.sense_vca_s_slope = snap_fp16(model.sense_vca_s_slope, -4.0, 4.0, 0.0);
     model.sense_vca_l_scale = snap_fp16(model.sense_vca_l_scale, -16.0, 16.0, 0.0);
     model.sense_peak_rms_mix = snap_fp16(model.sense_peak_rms_mix, 0.0, 1.0, 0.0);
     model.op_p_pole_trk = snap_f32(model.op_p_pole_trk, 0.0, r_hi, 0.0);

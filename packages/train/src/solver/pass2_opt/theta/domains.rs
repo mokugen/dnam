@@ -110,6 +110,18 @@ pub enum ParamKind {
     SenseInL(usize),
     /// `SensoryQuad.sense_in_r[lane]`.
     SenseInR(usize),
+    /// `SensoryQuad.sense_vca_theta_lin`.
+    SenseVcaThetaLin,
+    /// `SensoryQuad.sense_vca_c_knee`.
+    SenseVcaCKnee,
+    /// `SensoryQuad.sense_vca_b_makeup`.
+    SenseVcaBMakeup,
+    /// `SensoryQuad.sense_vca_s_slope`.
+    SenseVcaSSlope,
+    /// `SensoryQuad.sense_vca_l_scale`.
+    SenseVcaLScale,
+    /// `SensoryQuad.sense_peak_rms_mix`.
+    SensePeakRmsMix,
     /// `Op-P` crossbar `phasor_freq_hz[lane]`.
     PhasorFreqHz(usize),
     /// `Op-P` crossbar `crossbar_op_gains[idx]`.

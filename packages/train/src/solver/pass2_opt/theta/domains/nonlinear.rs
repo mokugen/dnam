@@ -234,6 +234,39 @@ fn append_sensory_entries(entries: &mut Vec<ThetaEntry>) {
         entries.push(ThetaEntry::fp16(ParamKind::SenseInL(l), sin_box));
         entries.push(ThetaEntry::fp16(ParamKind::SenseInR(l), sin_box));
     }
+    entries.push(ThetaEntry::f32(
+        ParamKind::SenseVcaThetaLin,
+        ParamBoundSpec::AsinhBoxNonNeg {
+            scale: 0.05,
+            limit: 64.0,
+        },
+    ));
+    entries.push(ThetaEntry::f32(
+        ParamKind::SenseVcaCKnee,
+        ParamBoundSpec::LogBox {
+            lo: 1.0e-6,
+            hi: 16.0,
+        },
+    ));
+    entries.push(ThetaEntry::fp16(
+        ParamKind::SenseVcaBMakeup,
+        ParamBoundSpec::Box { lo: -5.0, hi: 4.0 },
+    ));
+    entries.push(ThetaEntry::fp16(
+        ParamKind::SenseVcaSSlope,
+        ParamBoundSpec::AsinhBoxSym {
+            scale: 1.0,
+            limit: 4.0,
+        },
+    ));
+    entries.push(ThetaEntry::fp16(
+        ParamKind::SenseVcaLScale,
+        ParamBoundSpec::AsinhBoxSym {
+            scale: 4.0,
+            limit: 16.0,
+        },
+    ));
+    entries.push(ThetaEntry::fp16(ParamKind::SensePeakRmsMix, unit_box));
 }
 
 fn append_crossbar_entries(entries: &mut Vec<ThetaEntry>, spec: &NonlinearSubspaceSpec) {
@@ -507,7 +540,7 @@ mod tests {
         };
         let zoh = append_nonlinear_entries(&mut entries, &spec);
         assert!(zoh.is_some());
-        assert_eq!(entries.len(), 767);
+        assert_eq!(entries.len(), 773);
 
         let check = |pred: fn(&ParamKind) -> bool| -> ParamBoundSpec {
             entries

@@ -86,20 +86,7 @@ pub(super) fn add_crossbar_grads(dst: &mut CrossbarGrads, src: &CrossbarGrads) {
 }
 
 fn add_sensory_grads(dst: &mut SensoryQuadGrads, src: &SensoryQuadGrads) {
-    for l in 0..4 {
-        dst.d_in_l[l] += src.d_in_l[l];
-        dst.d_in_r[l] += src.d_in_r[l];
-        dst.d_svf_g[l] += src.d_svf_g[l];
-        dst.d_svf_k[l] += src.d_svf_k[l];
-        dst.d_tone_lp[l] += src.d_tone_lp[l];
-        dst.d_tone_bp[l] += src.d_tone_bp[l];
-        dst.d_tone_hp[l] += src.d_tone_hp[l];
-        dst.d_lru_rel[l] += src.d_lru_rel[l];
-        dst.d_lru_atk[l] += src.d_lru_atk[l];
-        dst.d_lru_kappa[l] += src.d_lru_kappa[l];
-        dst.d_vca_w[l] += src.d_vca_w[l];
-    }
-    dst.d_vca_bias += src.d_vca_bias;
+    dst.add_assign(src);
 }
 
 pub(super) fn accumulate_film_quad_grads(

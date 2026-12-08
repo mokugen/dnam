@@ -409,8 +409,6 @@ pub(in crate::solver::pass2_opt) fn build_clean_broadband_polyadaa_candidate(
     cand.phasor_freq_hz = [0.0; 4];
     cand.phasor_to_core = [[0.0; 4]; 10];
     cand.op_p_to_core = [[0.0; 4]; 10];
-    cand.sense_vca_w = [0.0; 4];
-    cand.sense_lru_kappa = [0.0; 4];
     cand.op_n_pre_gamma_bc = 0.0;
     cand.op_n_pre_zoh_hold_depth = 0.0;
     cand.op_n_pre_beta_q = 0.0;

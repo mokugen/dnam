@@ -197,11 +197,7 @@ impl Pass2FullGrads {
             add_slice(&mut dt.w_even_4x4, &st.w_even_4x4);
             add_slice(&mut dt.w_lru_4x4, &st.w_lru_4x4);
         }
-        add_arrays!(self.sensory, rhs.sensory, d_in_l, d_in_r, d_svf_g, d_svf_k);
-        add_arrays!(self.sensory, rhs.sensory, d_tone_lp, d_tone_bp, d_tone_hp);
-        add_arrays!(self.sensory, rhs.sensory, d_lru_rel, d_lru_atk, d_lru_kappa);
-        add_arr(&mut self.sensory.d_vca_w, &rhs.sensory.d_vca_w);
-        self.sensory.d_vca_bias += rhs.sensory.d_vca_bias;
+        self.sensory.add_assign(&rhs.sensory);
         add_arr(
             &mut self.crossbar.d_phasor_freq_hz,
             &rhs.crossbar.d_phasor_freq_hz,

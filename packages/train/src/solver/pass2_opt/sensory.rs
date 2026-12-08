@@ -1,217 +1,13 @@
-//! Exact 44-parameter `SensoryQuad` (`Op-M/N[Sense]`) sidechain envelope follower + stereo VCA
+//! Exact `51`-parameter `SensoryQuad` (`Op-M/N[Sense]`) sidechain envelope follower + stereo VCA
 //! forward evaluator and ZOH-coupled reverse-time BPTT adjoints matching `dnam_vm::graph::sensory`
 //! (`ref[dsp.router.ballistic-envelope-bank]`, `ref[train.pipeline.backbone-trajectory-opt]`).
 
-use core::f64::consts::{FRAC_1_PI, PI};
+mod lanes;
 
-use dnam_kernels::{MAX_PARALRU_R_F32, MIN_TPT_G, SOFT_RECT_EPS};
+pub(crate) use lanes::SensoryQuadGrads;
+use lanes::{LaneCoeff, clamp_finite, soft_rect_zero_dc_f64};
 
 use super::super::model::SonaModelF64;
-
-/// Maximum `TPT-SVF` tangent gain allowed in `SensoryQuad` (`dnam-vm/src/graph/sensory.rs`).
-const SENSE_SVF_G_MAX: f64 = 64.0;
-/// Maximum `TPT-SVF` damping allowed in `SensoryQuad`.
-const SENSE_SVF_K_MAX: f64 = 8.0;
-/// Maximum `SensoryQuad` stereo key input weight magnitude.
-const SENSE_IN_LIMIT: f64 = 4.0;
-/// Maximum `SensoryQuad` tone tap weight magnitude.
-const SENSE_TONE_LIMIT: f64 = 16.0;
-/// Maximum `SensoryQuad` VCA projection weight magnitude.
-const SENSE_VCA_LIMIT: f64 = 512.0;
-
-/// Exact `45`-parameter gradients for `SensoryQuad` matching [`SonaModelF64`]'s `sense_*` fields
-/// plus runtime slot-30 `sense_vca_bias`.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct SensoryQuadGrads {
-    pub d_in_l: [f64; 4],
-    pub d_in_r: [f64; 4],
-    pub d_svf_g: [f64; 4],
-    pub d_svf_k: [f64; 4],
-    pub d_tone_lp: [f64; 4],
-    pub d_tone_bp: [f64; 4],
-    pub d_tone_hp: [f64; 4],
-    pub d_lru_rel: [f64; 4],
-    pub d_lru_atk: [f64; 4],
-    pub d_lru_kappa: [f64; 4],
-    pub d_vca_w: [f64; 4],
-    pub d_vca_bias: f64,
-}
-
-#[inline(always)]
-fn clamp_finite(v: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
-    if v.is_finite() {
-        v.clamp(lo, hi)
-    } else {
-        fallback
-    }
-}
-
-/// Exact `f64` analogue of `dnam_kernels::soft_rect_zero_dc_vec4` and its analytic derivative.
-#[inline(always)]
-fn soft_rect_zero_dc_f64(z: f64) -> (f64, f64) {
-    if z == 0.0 {
-        return (0.0, 0.5);
-    }
-    let eps = f64::from(SOFT_RECT_EPS);
-    let eps2 = eps * eps;
-    let z_abs = z.abs();
-    let rad = (z * z + eps2).sqrt();
-    let phi = if z > 0.0 {
-        0.5 * (z_abs + (z_abs * z_abs) / (rad + eps))
-    } else {
-        -0.5 * eps * (z_abs / (rad + z_abs)) * (1.0 + z_abs / (rad + eps))
-    };
-    let phi_prime = 0.5 * (1.0 + z / rad);
-    (phi, phi_prime)
-}
-
-#[inline]
-fn zoh_rescale_svf_g(g_ref: f64, rho: f64) -> (f64, f64) {
-    let g_min = f64::from(MIN_TPT_G);
-    let g = clamp_finite(g_ref, g_min, SENSE_SVF_G_MAX, 0.25);
-    if (rho - 1.0).abs() <= 1.0e-12 {
-        let deriv = if g_ref.is_finite() && g_ref > g_min && g_ref < SENSE_SVF_G_MAX {
-            1.0
-        } else {
-            0.0
-        };
-        return (g, deriv);
-    }
-    let r_raw = g.atan() * FRAC_1_PI * rho;
-    let r_eff = r_raw.clamp(1.0e-5, 0.495);
-    let g_eff = (PI * r_eff).tan();
-    let deriv = if g_ref.is_finite()
-        && g_ref > g_min
-        && g_ref < SENSE_SVF_G_MAX
-        && r_raw > 1.0e-5
-        && r_raw < 0.495
-    {
-        rho * (1.0 + g_eff * g_eff) / (1.0 + g * g)
-    } else {
-        0.0
-    };
-    (g_eff, deriv)
-}
-
-#[inline]
-fn zoh_rescale_pow_pole(p_ref: f64, max_pole: f64, rho: f64) -> (f64, f64) {
-    let p = clamp_finite(p_ref, 0.0, max_pole, 0.0);
-    if p <= 0.0 {
-        return (0.0, 0.0);
-    }
-    if (rho - 1.0).abs() <= 1.0e-12 {
-        let deriv = if p_ref.is_finite() && p_ref > 0.0 && p_ref < max_pole {
-            1.0
-        } else {
-            0.0
-        };
-        return (p, deriv);
-    }
-    let p_eff = p.powf(rho).clamp(0.0, max_pole);
-    let deriv = if p_ref.is_finite() && p_ref > 0.0 && p_ref < max_pole && p_eff < max_pole {
-        rho * p.powf(rho - 1.0)
-    } else {
-        0.0
-    };
-    (p_eff, deriv)
-}
-
-#[derive(Clone, Copy)]
-struct LaneCoeff {
-    in_l: f64,
-    in_r: f64,
-    g_eff: f64,
-    dg_eff_dg_ref: f64,
-    k: f64,
-    a1: f64,
-    a2: f64,
-    a3: f64,
-    tone_lp: f64,
-    tone_bp: f64,
-    tone_hp: f64,
-    rel_eff: f64,
-    drel_eff_drel_ref: f64,
-    atk_eff: f64,
-    datk_eff_datk_ref: f64,
-    kappa: f64,
-    vca_w: f64,
-    in_l_open: bool,
-    in_r_open: bool,
-    k_open: bool,
-    tlp_open: bool,
-    tbp_open: bool,
-    thp_open: bool,
-    kap_open: bool,
-    vca_open: bool,
-}
-
-impl LaneCoeff {
-    fn from_model(m: &SonaModelF64, lane: usize, rho: f64) -> Self {
-        let r_max = f64::from(MAX_PARALRU_R_F32);
-        let (g_eff, dg_eff_dg_ref) = zoh_rescale_svf_g(m.sense_svf_g[lane], rho);
-        let k = clamp_finite(
-            m.sense_svf_k[lane],
-            0.0,
-            SENSE_SVF_K_MAX,
-            core::f64::consts::FRAC_1_SQRT_2,
-        );
-        let a1 = 1.0 / (1.0 + g_eff * (g_eff + k));
-        let a2 = g_eff * a1;
-        let a3 = g_eff * a2;
-        let (rel_eff, drel_eff_drel_ref) = zoh_rescale_pow_pole(m.sense_lru_rel[lane], r_max, rho);
-        let (atk_eff, datk_eff_datk_ref) = zoh_rescale_pow_pole(m.sense_lru_atk[lane], 1.0, rho);
-        Self {
-            in_l: clamp_finite(m.sense_in_l[lane], -SENSE_IN_LIMIT, SENSE_IN_LIMIT, 0.0),
-            in_r: clamp_finite(m.sense_in_r[lane], -SENSE_IN_LIMIT, SENSE_IN_LIMIT, 0.0),
-            g_eff,
-            dg_eff_dg_ref,
-            k,
-            a1,
-            a2,
-            a3,
-            tone_lp: clamp_finite(
-                m.sense_tone_lp[lane],
-                -SENSE_TONE_LIMIT,
-                SENSE_TONE_LIMIT,
-                0.0,
-            ),
-            tone_bp: clamp_finite(
-                m.sense_tone_bp[lane],
-                -SENSE_TONE_LIMIT,
-                SENSE_TONE_LIMIT,
-                0.0,
-            ),
-            tone_hp: clamp_finite(
-                m.sense_tone_hp[lane],
-                -SENSE_TONE_LIMIT,
-                SENSE_TONE_LIMIT,
-                0.0,
-            ),
-            rel_eff,
-            drel_eff_drel_ref,
-            atk_eff,
-            datk_eff_datk_ref,
-            kappa: clamp_finite(m.sense_lru_kappa[lane], 0.0, 1.0, 0.0),
-            vca_w: clamp_finite(m.sense_vca_w[lane], -SENSE_VCA_LIMIT, SENSE_VCA_LIMIT, 0.0),
-            in_l_open: m.sense_in_l[lane].is_finite() && m.sense_in_l[lane].abs() < SENSE_IN_LIMIT,
-            in_r_open: m.sense_in_r[lane].is_finite() && m.sense_in_r[lane].abs() < SENSE_IN_LIMIT,
-            k_open: m.sense_svf_k[lane].is_finite()
-                && m.sense_svf_k[lane] >= 0.0
-                && m.sense_svf_k[lane] < SENSE_SVF_K_MAX,
-            tlp_open: m.sense_tone_lp[lane].is_finite()
-                && m.sense_tone_lp[lane].abs() < SENSE_TONE_LIMIT,
-            tbp_open: m.sense_tone_bp[lane].is_finite()
-                && m.sense_tone_bp[lane].abs() < SENSE_TONE_LIMIT,
-            thp_open: m.sense_tone_hp[lane].is_finite()
-                && m.sense_tone_hp[lane].abs() < SENSE_TONE_LIMIT,
-            kap_open: m.sense_lru_kappa[lane].is_finite()
-                && m.sense_lru_kappa[lane] >= 0.0
-                && m.sense_lru_kappa[lane] < 1.0,
-            vca_open: m.sense_vca_w[lane].is_finite()
-                && m.sense_vca_w[lane].abs() < SENSE_VCA_LIMIT,
-        }
-    }
-}
 
 /// Evaluates `SensoryQuad` sidechain sensing + uniform stereo VCA gain over `(in_l, in_r)` and
 /// optionally executes reverse-time BPTT into [`SensoryQuadGrads`] and `(grad_in_l, grad_in_r)`.
@@ -236,14 +32,28 @@ pub(crate) fn eval_sensory_quad_and_adjoint(
     let vca_bias = clamp_finite(model.sense_vca_bias, -1.0, 1.0, 0.0);
     let vca_bias_open = model.sense_vca_bias.is_finite() && model.sense_vca_bias.abs() < 1.0;
     let peak_rms_mix = clamp_finite(model.sense_peak_rms_mix, 0.0, 1.0, 0.0);
+    let peak_rms_mix_open =
+        model.sense_peak_rms_mix.is_finite() && (0.0..1.0).contains(&model.sense_peak_rms_mix);
     let theta_lin = clamp_finite(model.sense_vca_theta_lin, 0.0, 1.0e9, 0.0);
+    let theta_lin_open =
+        model.sense_vca_theta_lin.is_finite() && (0.0..1.0e9).contains(&model.sense_vca_theta_lin);
     let c_knee = clamp_finite(model.sense_vca_c_knee, 1.0e-12, 1.0e6, 1.0);
+    let c_knee_open = model.sense_vca_c_knee.is_finite()
+        && model.sense_vca_c_knee > 1.0e-12
+        && model.sense_vca_c_knee < 1.0e6;
     let l_scale = clamp_finite(model.sense_vca_l_scale, -40.0, 40.0, 0.0);
+    let l_scale_open = model.sense_vca_l_scale.is_finite() && model.sense_vca_l_scale.abs() < 40.0;
     let s_slope = clamp_finite(model.sense_vca_s_slope, -32.0, 32.0, 0.0);
+    let s_slope_open = model.sense_vca_s_slope.is_finite() && model.sense_vca_s_slope.abs() < 32.0;
     let b_makeup = clamp_finite(model.sense_vca_b_makeup, -5.0, 4.0, 0.0);
     let b_tot_raw = b_makeup + vca_bias;
     let b_tot = b_tot_raw.clamp(-5.0, 4.0);
     let b_tot_open = vca_bias_open && b_tot_raw > -5.0 && b_tot_raw < 4.0;
+    let b_makeup_open = model.sense_vca_b_makeup.is_finite()
+        && model.sense_vca_b_makeup > -5.0
+        && model.sense_vca_b_makeup < 4.0
+        && b_tot_raw > -5.0
+        && b_tot_raw < 4.0;
 
     let is_bypass = lanes.iter().all(|c| c.vca_w == 0.0) && b_tot == 0.0 && s_slope == 0.0;
     let need_adj = d_out_opt.is_some();
@@ -392,9 +202,28 @@ pub(crate) fn eval_sensory_quad_and_adjoint(
             if b_tot_open {
                 grads.d_vca_bias += d_exp_raw;
             }
-            let d_e_proj = if oct > 0.0 && (excess_lin > 0.0 || (theta_lin == 0.0 && e_proj >= 0.0))
-            {
+            if b_makeup_open {
+                grads.d_vca_b_makeup += d_exp_raw;
+            }
+            if s_slope_open {
+                grads.d_vca_s_slope += -d_exp_raw * oct.max(0.0);
+            }
+            let d_e_excess = if oct > 0.0 {
+                if l_scale_open {
+                    grads.d_vca_l_scale += s_slope * d_exp_raw;
+                }
                 -s_slope * d_exp_raw / (e_excess * ln_2)
+            } else {
+                0.0
+            };
+            if c_knee_open {
+                grads.d_vca_c_knee += d_e_excess;
+            }
+            if theta_lin_open && excess_lin > 0.0 {
+                grads.d_vca_theta_lin += -d_e_excess;
+            }
+            let d_e_proj = if excess_lin > 0.0 || (theta_lin == 0.0 && e_proj >= 0.0) {
+                d_e_excess
             } else {
                 0.0
             };
@@ -442,6 +271,15 @@ pub(crate) fn eval_sensory_quad_and_adjoint(
                 adj_v_next[l] = lam * c.rel_eff * (1.0 - one_m_atk * phi_prime * c.kappa);
 
                 let d_rect = lam * one_m_atk * phi_prime;
+                if peak_rms_mix_open {
+                    let de_det_dmix = if e_raw <= 0.0 {
+                        -e_raw
+                    } else {
+                        e_raw.sqrt() - e_raw
+                    };
+                    grads.d_peak_rms_mix +=
+                        d_vca_dot * c.vca_w * de_det_dmix + d_rect * (s_sense * s_sense - rect_abs);
+                }
                 let rect_sign = if s_sense > 0.0 {
                     1.0
                 } else if s_sense < 0.0 {
@@ -553,11 +391,11 @@ mod tests {
         m.sense_lru_atk = [0.15, 0.28, 0.42, 0.58];
         m.sense_lru_kappa = [0.12, 0.24, 0.36, 0.48];
         m.sense_vca_w = [0.45, -0.35, 0.28, -0.22];
-        m.sense_vca_theta_lin = 0.0;
+        m.sense_vca_theta_lin = 0.01;
         m.sense_vca_c_knee = 0.125;
         m.sense_vca_l_scale = -4.0;
         m.sense_vca_s_slope = 0.5;
-        m.sense_vca_b_makeup = 0.0;
+        m.sense_vca_b_makeup = 0.2;
         m.sense_peak_rms_mix = 0.25;
         m.sense_vca_bias = 0.125;
         m
@@ -643,6 +481,7 @@ mod tests {
         // 2. Non-zero d_vca_w when initialized to zero.
         let mut m_zero = test_sensory_model(48_000.0);
         m_zero.sense_vca_w = [0.0; 4];
+        m_zero.sense_vca_theta_lin = 0.0;
         let (_, _, g_zero) =
             eval_sensory_quad_and_adjoint(&m_zero, &in_l, &in_r, Some((&gl, &gr)), None);
         assert!(g_zero.d_vca_w.iter().all(|&v| v.abs() > 1.0e-3));
@@ -670,71 +509,53 @@ mod tests {
                     (obj(&pl, &pr) - obj(&ml, &mr)) / (2.0 * eps)
                 };
 
+            type LaneSet = fn(&mut SonaModelF64, usize, f64);
+            let fd_c = |lbl: &str, ana: f64, cur: f64, l: usize, set: LaneSet| {
+                let fd = fd_field(set, cur, l);
+                let scale = ana.abs().max(fd.abs()).max(1.0e-3);
+                assert!(
+                    (ana - fd).abs() < 1.0e-4 * scale,
+                    "rate={rate} lane={l} {lbl}: ana={ana} fd={fd}"
+                );
+            };
             for l in 0..4 {
-                let checks = [
-                    (
-                        "in_l",
-                        g.d_in_l[l],
-                        fd_field(|x, i, v| x.sense_in_l[i] = v, m.sense_in_l[l], l),
-                    ),
-                    (
-                        "in_r",
-                        g.d_in_r[l],
-                        fd_field(|x, i, v| x.sense_in_r[i] = v, m.sense_in_r[l], l),
-                    ),
-                    (
-                        "svf_g",
-                        g.d_svf_g[l],
-                        fd_field(|x, i, v| x.sense_svf_g[i] = v, m.sense_svf_g[l], l),
-                    ),
-                    (
-                        "svf_k",
-                        g.d_svf_k[l],
-                        fd_field(|x, i, v| x.sense_svf_k[i] = v, m.sense_svf_k[l], l),
-                    ),
-                    (
-                        "tone_lp",
-                        g.d_tone_lp[l],
-                        fd_field(|x, i, v| x.sense_tone_lp[i] = v, m.sense_tone_lp[l], l),
-                    ),
-                    (
-                        "tone_bp",
-                        g.d_tone_bp[l],
-                        fd_field(|x, i, v| x.sense_tone_bp[i] = v, m.sense_tone_bp[l], l),
-                    ),
-                    (
-                        "tone_hp",
-                        g.d_tone_hp[l],
-                        fd_field(|x, i, v| x.sense_tone_hp[i] = v, m.sense_tone_hp[l], l),
-                    ),
-                    (
-                        "lru_rel",
-                        g.d_lru_rel[l],
-                        fd_field(|x, i, v| x.sense_lru_rel[i] = v, m.sense_lru_rel[l], l),
-                    ),
-                    (
-                        "lru_atk",
-                        g.d_lru_atk[l],
-                        fd_field(|x, i, v| x.sense_lru_atk[i] = v, m.sense_lru_atk[l], l),
-                    ),
-                    (
-                        "lru_kappa",
-                        g.d_lru_kappa[l],
-                        fd_field(|x, i, v| x.sense_lru_kappa[i] = v, m.sense_lru_kappa[l], l),
-                    ),
-                    (
-                        "vca_w",
-                        g.d_vca_w[l],
-                        fd_field(|x, i, v| x.sense_vca_w[i] = v, m.sense_vca_w[l], l),
-                    ),
-                ];
-                for (name, ana, fd) in checks {
-                    let scale = ana.abs().max(fd.abs()).max(1.0e-3);
-                    assert!(
-                        (ana - fd).abs() < 1.0e-4 * scale,
-                        "rate={rate} lane={l} {name}: ana={ana} fd={fd}"
-                    );
-                }
+                fd_c("in_l", g.d_in_l[l], m.sense_in_l[l], l, |x, i, v| {
+                    x.sense_in_l[i] = v
+                });
+                fd_c("in_r", g.d_in_r[l], m.sense_in_r[l], l, |x, i, v| {
+                    x.sense_in_r[i] = v
+                });
+                fd_c("svf_g", g.d_svf_g[l], m.sense_svf_g[l], l, |x, i, v| {
+                    x.sense_svf_g[i] = v
+                });
+                fd_c("svf_k", g.d_svf_k[l], m.sense_svf_k[l], l, |x, i, v| {
+                    x.sense_svf_k[i] = v
+                });
+                fd_c("tlp", g.d_tone_lp[l], m.sense_tone_lp[l], l, |x, i, v| {
+                    x.sense_tone_lp[i] = v
+                });
+                fd_c("tbp", g.d_tone_bp[l], m.sense_tone_bp[l], l, |x, i, v| {
+                    x.sense_tone_bp[i] = v
+                });
+                fd_c("thp", g.d_tone_hp[l], m.sense_tone_hp[l], l, |x, i, v| {
+                    x.sense_tone_hp[i] = v
+                });
+                fd_c("rel", g.d_lru_rel[l], m.sense_lru_rel[l], l, |x, i, v| {
+                    x.sense_lru_rel[i] = v
+                });
+                fd_c("atk", g.d_lru_atk[l], m.sense_lru_atk[l], l, |x, i, v| {
+                    x.sense_lru_atk[i] = v
+                });
+                fd_c(
+                    "kap",
+                    g.d_lru_kappa[l],
+                    m.sense_lru_kappa[l],
+                    l,
+                    |x, i, v| x.sense_lru_kappa[i] = v,
+                );
+                fd_c("vca_w", g.d_vca_w[l], m.sense_vca_w[l], l, |x, i, v| {
+                    x.sense_vca_w[i] = v
+                });
             }
             let (mut xlp, mut xlm) = (in_l.clone(), in_l.clone());
             xlp[39] += eps;
@@ -748,12 +569,142 @@ mod tests {
                 "rate={rate} in_l[39]: ana={} fd={fd_x}",
                 g_in_l[39]
             );
-            let fd_bias = fd_field(|x, _, v| x.sense_vca_bias = v, m.sense_vca_bias, 0);
-            let bias_scale = g.d_vca_bias.abs().max(fd_bias.abs()).max(1.0e-3);
+            let fd_s = |lbl: &str, ana: f64, cur: f64, set: LaneSet| fd_c(lbl, ana, cur, 0, set);
+            fd_s("bias", g.d_vca_bias, m.sense_vca_bias, |x, _, v| {
+                x.sense_vca_bias = v
+            });
+            fd_s(
+                "th_lin",
+                g.d_vca_theta_lin,
+                m.sense_vca_theta_lin,
+                |x, _, v| x.sense_vca_theta_lin = v,
+            );
+            fd_s("c_knee", g.d_vca_c_knee, m.sense_vca_c_knee, |x, _, v| {
+                x.sense_vca_c_knee = v
+            });
+            fd_s(
+                "b_mkup",
+                g.d_vca_b_makeup,
+                m.sense_vca_b_makeup,
+                |x, _, v| x.sense_vca_b_makeup = v,
+            );
+            fd_s(
+                "s_slope",
+                g.d_vca_s_slope,
+                m.sense_vca_s_slope,
+                |x, _, v| x.sense_vca_s_slope = v,
+            );
+            fd_s(
+                "l_scale",
+                g.d_vca_l_scale,
+                m.sense_vca_l_scale,
+                |x, _, v| x.sense_vca_l_scale = v,
+            );
+            fd_s("mix", g.d_peak_rms_mix, m.sense_peak_rms_mix, |x, _, v| {
+                x.sense_peak_rms_mix = v
+            });
+        }
+    }
+
+    #[test]
+    fn test_pass2_optimizes_sensory_optical_compressor_and_gated_expander() {
+        use super::super::super::pass1_probe::{Pass1ProbeConfig, run_pass1_probe_with_hint};
+        use super::super::{Pass2OptConfig, run_pass2_optimize};
+        use crate::runner::TrainRunner;
+        use crate::solver::model::StereoTrainingPairs;
+
+        let sr = 48_000.0;
+        let n = 2_048_usize;
+        let in_l: Vec<f64> = (0..n)
+            .map(|t| {
+                let amp = if (t / 512).is_multiple_of(2) {
+                    0.02
+                } else {
+                    0.65
+                };
+                let p = (t as f64) / sr * core::f64::consts::TAU;
+                amp * (0.7 * (220.0 * p).sin() + 0.3 * (880.0 * p).sin())
+            })
+            .collect();
+        let in_r: Vec<f64> = (0..n)
+            .map(|t| {
+                let amp = if (t / 512).is_multiple_of(2) {
+                    0.02
+                } else {
+                    0.65
+                };
+                let p = (t as f64) / sr * core::f64::consts::TAU;
+                amp * (0.65 * (220.0 * p).cos() + 0.35 * (880.0 * p).sin())
+            })
+            .collect();
+        let runner = TrainRunner::cpu();
+
+        for (label, s_slope, b_makeup, theta_lin, l_scale) in [
+            ("optical_comp", 0.85, 0.25, 0.01, -4.0),
+            ("gated_expander", -0.85, -0.55, 0.02, -3.5),
+        ] {
+            let mut gt = SonaModelF64::new(sr);
+            gt.sense_svf_g = [0.08, 0.25, 0.6, 1.4];
+            gt.sense_lru_rel = [0.995; 4];
+            gt.sense_lru_kappa = [0.95; 4];
+            gt.sense_vca_w = [0.6, 0.2, 0.0, 0.0];
+            gt.sense_vca_theta_lin = theta_lin;
+            gt.sense_vca_c_knee = 0.02;
+            gt.sense_vca_l_scale = l_scale;
+            gt.sense_vca_s_slope = s_slope;
+            gt.sense_vca_b_makeup = b_makeup;
+            gt.sense_peak_rms_mix = 0.2;
+            let (tgt_l, tgt_r, _) = eval_sensory_quad_and_adjoint(&gt, &in_l, &in_r, None, None);
+
+            let p1 = run_pass1_probe_with_hint(
+                &in_l,
+                &in_r,
+                &tgt_l,
+                &tgt_r,
+                Pass1ProbeConfig {
+                    sample_rate_hz: sr,
+                    max_fir_taps: 32,
+                    max_kautz_pairs: 8,
+                    hint: None,
+                },
+            )
+            .unwrap();
+            let mut model = p1.model;
+            let pairs = StereoTrainingPairs {
+                in_l: &in_l,
+                in_r: &in_r,
+                target_l: &tgt_l,
+                target_r: &tgt_r,
+            };
+            let rep = run_pass2_optimize(
+                &runner,
+                &mut model,
+                &pairs,
+                Pass2OptConfig {
+                    num_prescreen_seeds: 8,
+                    max_epochs: 16,
+                    diminishing_patience: 4,
+                    sample_rate_hz: sr,
+                    warmup_frames: 64,
+                    active_quads: 4,
+                    qat_polish_steps: 2,
+                    adamw_steps: 40,
+                    ssbroyden_block_iters: 25,
+                    ..Pass2OptConfig::default()
+                },
+                None,
+            )
+            .unwrap();
             assert!(
-                (g.d_vca_bias - fd_bias).abs() < 1.0e-4 * bias_scale,
-                "rate={rate} sense_vca_bias: ana={} fd={fd_bias}",
-                g.d_vca_bias
+                rep.best_phase_lock_db < -24.0,
+                "{label}: phase_lock_db={} (s_slope={})",
+                rep.best_phase_lock_db,
+                model.sense_vca_s_slope
+            );
+            assert!(
+                model.sense_vca_s_slope * s_slope > 0.05,
+                "{label}: expected same-sign s_slope, got {} vs gt {s_slope}",
+                model.sense_vca_s_slope
             );
         }
     }
