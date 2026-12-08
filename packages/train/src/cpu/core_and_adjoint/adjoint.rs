@@ -18,7 +18,8 @@ use crate::gpu::abi::{
 };
 use crate::runner::types::{AdjointScanInput, AdjointScanOutput};
 
-const PARALLEL_ADJOINT_MIN_FRAMES: usize = 2_048;
+#[cfg(any(not(target_arch = "wasm32"), test))]
+const PARALLEL_ADJOINT_MIN_FRAMES: usize = 4_096;
 
 #[allow(clippy::too_many_arguments)]
 fn run_adjoint_scan_quad(
@@ -296,43 +297,75 @@ pub(crate) fn run_adjoint_scan_wave_into(
         }
     }
 
-    let allow_par = !cfg!(target_arch = "wasm32")
-        && crate::cpu::core_and_adjoint::inner_quad_threads_allowed()
-        && tasks.len() > 1
-        && num_frames >= PARALLEL_ADJOINT_MIN_FRAMES;
-    if allow_par {
-        let mut iter = tasks.into_iter();
-        if let Some((q0, du0, pg0, ex0)) = iter.next() {
-            std::thread::scope(|s| {
-                for (q_global, du_s, pg_s, ex_s) in iter {
-                    let q_params = &quads[q_global];
-                    s.spawn(move || {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let max_workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let worker_count = max_workers.min(tasks.len());
+        let allow_par = crate::cpu::core_and_adjoint::inner_quad_threads_allowed()
+            && worker_count > 1
+            && num_frames >= PARALLEL_ADJOINT_MIN_FRAMES;
+        if allow_par {
+            let quads_slice = quads.as_slice();
+            let chunk_size = tasks.len().div_ceil(worker_count);
+            let mut chunks: Vec<Vec<_>> = Vec::with_capacity(worker_count);
+            let mut iter = tasks.into_iter();
+            while iter.len() > 0 {
+                chunks.push(iter.by_ref().take(chunk_size).collect());
+            }
+            let mut chunk_iter = chunks.into_iter();
+            if let Some(first_chunk) = chunk_iter.next() {
+                std::thread::scope(|s| {
+                    for chunk in chunk_iter {
+                        s.spawn(move || {
+                            for (q_global, du_s, pg_s, ex_s) in chunk {
+                                run_adjoint_scan_quad(
+                                    input,
+                                    &quads_slice[q_global],
+                                    q_global,
+                                    num_frames,
+                                    num_tiles,
+                                    tiny_eps,
+                                    is_phs,
+                                    du_s,
+                                    pg_s,
+                                    ex_s,
+                                );
+                            }
+                        });
+                    }
+                    for (q_global, du_s, pg_s, ex_s) in first_chunk {
                         run_adjoint_scan_quad(
-                            input, q_params, q_global, num_frames, num_tiles, tiny_eps, is_phs,
-                            du_s, pg_s, ex_s,
+                            input,
+                            &quads_slice[q_global],
+                            q_global,
+                            num_frames,
+                            num_tiles,
+                            tiny_eps,
+                            is_phs,
+                            du_s,
+                            pg_s,
+                            ex_s,
                         );
-                    });
-                }
-                run_adjoint_scan_quad(
-                    input, &quads[q0], q0, num_frames, num_tiles, tiny_eps, is_phs, du0, pg0, ex0,
-                );
-            });
+                    }
+                });
+            }
+            let _ = SOFT_RECT_EPS;
+            return Ok(());
         }
-    } else {
-        for (q_global, du_s, pg_s, ex_s) in tasks {
-            run_adjoint_scan_quad(
-                input,
-                &quads[q_global],
-                q_global,
-                num_frames,
-                num_tiles,
-                tiny_eps,
-                is_phs,
-                du_s,
-                pg_s,
-                ex_s,
-            );
-        }
+    }
+    for (q_global, du_s, pg_s, ex_s) in tasks {
+        run_adjoint_scan_quad(
+            input,
+            &quads[q_global],
+            q_global,
+            num_frames,
+            num_tiles,
+            tiny_eps,
+            is_phs,
+            du_s,
+            pg_s,
+            ex_s,
+        );
     }
 
     let _ = SOFT_RECT_EPS;

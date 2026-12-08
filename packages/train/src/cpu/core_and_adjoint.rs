@@ -16,8 +16,10 @@ pub use streamed::run_fused_core_scan_planned_cpu;
 
 use dnam_kernels::{
     CoreQuadV4Block0StateStereo8, CoreQuadV4ParamsStereo4, GpuVec4, InterleavedStereo8, KernelVec4,
-    MIN_TPT_G, SonaBlockStateStereo8, StereoVec8, canonicalize_zero_f32_bits,
+    MIN_TPT_G, SonaBlockStateStereo8, SonaParaLruDuhemCoeffs4, SonaToneFoldedBlock0, StereoVec8,
+    TptSvfCoeffs4, canonicalize_zero_f32_bits,
 };
+use dnam_vm::math::MathBackend;
 
 use adjoint_math::{QuadLaneParams, TileGradAccum};
 
@@ -28,6 +30,54 @@ use crate::runner::types::unpack_core_quad_params;
 #[inline(always)]
 pub(crate) fn canon_vec4(v: GpuVec4) -> [f32; 4] {
     v.to_array().map(canonicalize_zero_f32_bits)
+}
+
+#[inline(always)]
+fn gpu_vec4_to_backend<V: KernelVec4>(v: GpuVec4) -> V {
+    V::from_array(v.to_array())
+}
+
+#[inline]
+pub(super) fn params_to_backend<V: KernelVec4>(
+    p: &CoreQuadV4ParamsStereo4<GpuVec4>,
+) -> CoreQuadV4ParamsStereo4<V> {
+    CoreQuadV4ParamsStereo4 {
+        svf: TptSvfCoeffs4 {
+            a1: gpu_vec4_to_backend(p.svf.a1),
+            a2: gpu_vec4_to_backend(p.svf.a2),
+            a3: gpu_vec4_to_backend(p.svf.a3),
+            k: gpu_vec4_to_backend(p.svf.k),
+            two_k: gpu_vec4_to_backend(p.svf.two_k),
+        },
+        tone: SonaToneFoldedBlock0 {
+            c_lp: gpu_vec4_to_backend(p.tone.c_lp),
+            c_bp: gpu_vec4_to_backend(p.tone.c_bp),
+            c_kbp: gpu_vec4_to_backend(p.tone.c_kbp),
+            c_u: gpu_vec4_to_backend(p.tone.c_u),
+        },
+        lru: SonaParaLruDuhemCoeffs4 {
+            alpha_rel: gpu_vec4_to_backend(p.lru.alpha_rel),
+            alpha_atk: gpu_vec4_to_backend(p.lru.alpha_atk),
+            kappa: gpu_vec4_to_backend(p.lru.kappa),
+            gamma_duhem: gpu_vec4_to_backend(p.lru.gamma_duhem),
+            signed_mix: gpu_vec4_to_backend(p.lru.signed_mix),
+            stereo_link: gpu_vec4_to_backend(p.lru.stereo_link),
+        },
+        two_svf_g: gpu_vec4_to_backend(p.two_svf_g),
+        svf_k_nl: gpu_vec4_to_backend(p.svf_k_nl),
+        rect_sign: gpu_vec4_to_backend(p.rect_sign),
+        g0: gpu_vec4_to_backend(p.g0),
+        g_inf: gpu_vec4_to_backend(p.g_inf),
+        d_pre: gpu_vec4_to_backend(p.d_pre),
+        se_w_sq: gpu_vec4_to_backend(p.se_w_sq),
+        se_d_bus: gpu_vec4_to_backend(p.se_d_bus),
+        adaa_drive: gpu_vec4_to_backend(p.adaa_drive),
+        lru_bias_drive: gpu_vec4_to_backend(p.lru_bias_drive),
+        lin_mix: gpu_vec4_to_backend(p.lin_mix),
+        wavefolder_mix: gpu_vec4_to_backend(p.wavefolder_mix),
+        glu_mix: gpu_vec4_to_backend(p.glu_mix),
+        out_gain: gpu_vec4_to_backend(p.out_gain),
+    }
 }
 
 pub(crate) fn read_checkpoint(
@@ -67,6 +117,41 @@ pub(crate) fn read_checkpoint(
     }
 }
 
+pub(super) fn read_checkpoint_backend<B: MathBackend>(
+    ckpts: &[[f32; 4]],
+    tile: usize,
+) -> CoreQuadV4Block0StateStereo8<B::Stereo8> {
+    let base = tile * TILE_CKPT_VEC4_STRIDE;
+    CoreQuadV4Block0StateStereo8 {
+        block: SonaBlockStateStereo8 {
+            svf_s1: B::Stereo8::from_lr(
+                B::Vec4::load(&ckpts[base]),
+                B::Vec4::load(&ckpts[base + 1]),
+            ),
+            svf_s2: B::Stereo8::from_lr(
+                B::Vec4::load(&ckpts[base + 2]),
+                B::Vec4::load(&ckpts[base + 3]),
+            ),
+            lru_v: B::Stereo8::from_lr(
+                B::Vec4::load(&ckpts[base + 4]),
+                B::Vec4::load(&ckpts[base + 5]),
+            ),
+            adaa_prev: B::Stereo8::from_lr(
+                B::Vec4::load(&ckpts[base + 6]),
+                B::Vec4::load(&ckpts[base + 7]),
+            ),
+        },
+        svf_lin_s1: B::Stereo8::from_lr(
+            B::Vec4::load(&ckpts[base + 8]),
+            B::Vec4::load(&ckpts[base + 9]),
+        ),
+        svf_lin_s2: B::Stereo8::from_lr(
+            B::Vec4::load(&ckpts[base + 10]),
+            B::Vec4::load(&ckpts[base + 11]),
+        ),
+    }
+}
+
 pub(crate) fn write_checkpoint(
     ckpts: &mut [[f32; 4]],
     q_global: usize,
@@ -93,6 +178,37 @@ pub(crate) fn write_checkpoint(
     ckpts[base + 9] = canon_vec4(sl1_r);
     ckpts[base + 10] = canon_vec4(sl2_l);
     ckpts[base + 11] = canon_vec4(sl2_r);
+}
+
+#[inline(always)]
+pub(super) fn write_vec4_canon<V: KernelVec4>(dst: &mut [f32; 4], v: V) {
+    v.flush_recursive_state().store(dst);
+}
+
+pub(super) fn write_checkpoint_backend<B: MathBackend>(
+    ckpts: &mut [[f32; 4]],
+    tile: usize,
+    state: &CoreQuadV4Block0StateStereo8<B::Stereo8>,
+) {
+    let base = tile * TILE_CKPT_VEC4_STRIDE;
+    let (s1_l, s1_r) = state.block.svf_s1.into_lr();
+    let (s2_l, s2_r) = state.block.svf_s2.into_lr();
+    let (v_l, v_r) = state.block.lru_v.into_lr();
+    let (ap_l, ap_r) = state.block.adaa_prev.into_lr();
+    let (sl1_l, sl1_r) = state.svf_lin_s1.into_lr();
+    let (sl2_l, sl2_r) = state.svf_lin_s2.into_lr();
+    write_vec4_canon(&mut ckpts[base], s1_l);
+    write_vec4_canon(&mut ckpts[base + 1], s1_r);
+    write_vec4_canon(&mut ckpts[base + 2], s2_l);
+    write_vec4_canon(&mut ckpts[base + 3], s2_r);
+    write_vec4_canon(&mut ckpts[base + 4], v_l);
+    write_vec4_canon(&mut ckpts[base + 5], v_r);
+    write_vec4_canon(&mut ckpts[base + 6], ap_l);
+    write_vec4_canon(&mut ckpts[base + 7], ap_r);
+    write_vec4_canon(&mut ckpts[base + 8], sl1_l);
+    write_vec4_canon(&mut ckpts[base + 9], sl1_r);
+    write_vec4_canon(&mut ckpts[base + 10], sl2_l);
+    write_vec4_canon(&mut ckpts[base + 11], sl2_r);
 }
 
 pub(super) fn unpack_all_quads(
@@ -164,6 +280,7 @@ pub(crate) fn write_lane_param_grads(
     out_grads[pg_base + quad_param_slots::SVF_K_NL][c] = g_svf_k_nl;
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 std::thread_local! {
     static PARALLEL_TIER_DEPTH: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
@@ -185,6 +302,7 @@ pub(crate) fn enter_parallel_tier() -> ParallelTierGuard {
     ParallelTierGuard
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline]
 #[must_use]
 pub(crate) fn inner_quad_threads_allowed() -> bool {

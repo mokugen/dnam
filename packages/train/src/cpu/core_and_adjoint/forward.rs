@@ -3,12 +3,16 @@
 //! and exact `+0.0` Zero-DC canonicalization (`ref[train.pipeline.webgpu-scans-and-ozaki]`).
 
 use dnam_kernels::{
-    CoreQuadV4Block0StateStereo8, GpuVec4, InterleavedStereo8, KernelVec4, StereoVec8,
-    step_core_quad_v4_phs_stereo8, step_core_quad_v4_stereo8,
+    CoreQuadV4Block0StateStereo8, CoreQuadV4ChunkHoistedStereo8, KernelVec4, StereoVec8,
+    prepare_alg_adaa1_endpoint_stereo8, step_core_quad_v4_hoisted_stereo8,
+    step_core_quad_v4_phs_hoisted_stereo8,
 };
+use dnam_vm::math::{DefaultMathBackend, MathBackend};
 
-use super::adjoint_math::flush_zero;
-use super::{canon_vec4, read_checkpoint, unpack_all_quads, write_checkpoint};
+use super::{
+    params_to_backend, read_checkpoint_backend, unpack_all_quads, write_checkpoint_backend,
+    write_vec4_canon,
+};
 use crate::error::TrainError;
 use crate::gpu::abi::{
     BLOCK_IDX_DIRECT_LINEAR, CORE_INPUT_VEC4_STRIDE, FEATURE_VEC4_STRIDE,
@@ -17,59 +21,94 @@ use crate::gpu::abi::{
 };
 use crate::runner::types::{FusedCoreScanInput, FusedCoreScanOutput};
 
-const PARALLEL_QUAD_MIN_FRAMES: usize = 2_048;
+#[cfg(any(not(target_arch = "wasm32"), test))]
+const PARALLEL_QUAD_MIN_FRAMES: usize = 8_192;
 
 #[allow(clippy::too_many_arguments)]
-fn run_fused_core_scan_quad(
+fn run_fused_core_scan_quad<B: MathBackend>(
     core_inputs_q: &[[f32; 4]],
-    params_q: &dnam_kernels::CoreQuadV4ParamsStereo4<GpuVec4>,
+    params_q: &dnam_kernels::CoreQuadV4ParamsStereo4<dnam_kernels::GpuVec4>,
     init_ckpts_q: Option<&[[f32; 4]]>,
     mut ckpts_q_out: Option<&mut [[f32; 4]]>,
     feats_q_out: &mut [[f32; 4]],
     num_frames: usize,
-    num_tiles: usize,
     tile_start: usize,
     max_tiles: usize,
     resuming: bool,
     is_phs: bool,
 ) {
-    let mut state = if resuming {
-        init_ckpts_q.or(ckpts_q_out.as_deref()).map_or_else(
-            CoreQuadV4Block0StateStereo8::<InterleavedStereo8<GpuVec4>>::zero,
-            |ckpts| read_checkpoint(ckpts, 0, num_tiles, tile_start),
-        )
+    let params_b = params_to_backend::<B::Vec4>(params_q);
+    let hoisted = if is_phs {
+        CoreQuadV4ChunkHoistedStereo8::<B::Stereo8>::from_params_phs(&params_b)
     } else {
-        CoreQuadV4Block0StateStereo8::<InterleavedStereo8<GpuVec4>>::zero()
+        CoreQuadV4ChunkHoistedStereo8::<B::Stereo8>::from_params(&params_b)
     };
+    let mut state = if resuming {
+        init_ckpts_q
+            .or(ckpts_q_out.as_deref())
+            .map_or_else(CoreQuadV4Block0StateStereo8::<B::Stereo8>::zero, |ckpts| {
+                read_checkpoint_backend::<B>(ckpts, tile_start)
+            })
+    } else {
+        CoreQuadV4Block0StateStereo8::<B::Stereo8>::zero()
+    };
+    let mut adaa_ep = prepare_alg_adaa1_endpoint_stereo8(state.block.adaa_prev);
     for tile in tile_start..max_tiles {
         if !(resuming && tile == tile_start)
             && let Some(ckpts) = ckpts_q_out.as_deref_mut()
         {
-            write_checkpoint(ckpts, 0, num_tiles, tile, &state);
+            write_checkpoint_backend::<B>(ckpts, tile, &state);
         }
         let base_frame = tile * TILE_FRAMES;
         let end_frame = (base_frame + TILE_FRAMES).min(num_frames);
-        for t in base_frame..end_frame {
-            let in_idx = t * CORE_INPUT_VEC4_STRIDE;
-            let u_vec = InterleavedStereo8::from_lr(
-                GpuVec4::from_array(core_inputs_q[in_idx].map(flush_zero)),
-                GpuVec4::from_array(core_inputs_q[in_idx + 1].map(flush_zero)),
-            );
-            let out = if is_phs {
-                step_core_quad_v4_phs_stereo8(u_vec, &mut state, params_q)
-            } else {
-                step_core_quad_v4_stereo8(u_vec, &mut state.block, params_q)
-            };
-            let (vl, vr) = out.lru_state.into_lr();
-            let (ol, or) = out.o_tilde.into_lr();
-            let (el, er) = out.e_tilde.into_lr();
-            let f_idx = t * FEATURE_VEC4_STRIDE;
-            feats_q_out[f_idx] = canon_vec4(vl);
-            feats_q_out[f_idx + 1] = canon_vec4(vr);
-            feats_q_out[f_idx + 2] = canon_vec4(ol);
-            feats_q_out[f_idx + 3] = canon_vec4(or);
-            feats_q_out[f_idx + 4] = canon_vec4(el);
-            feats_q_out[f_idx + 5] = canon_vec4(er);
+        if is_phs {
+            for t in base_frame..end_frame {
+                let in_idx = t * CORE_INPUT_VEC4_STRIDE;
+                let u_vec = B::Stereo8::from_lr(
+                    B::Vec4::load(&core_inputs_q[in_idx]),
+                    B::Vec4::load(&core_inputs_q[in_idx + 1]),
+                );
+                let out = step_core_quad_v4_phs_hoisted_stereo8(
+                    u_vec,
+                    &mut state,
+                    &mut adaa_ep,
+                    &hoisted,
+                );
+                let (vl, vr) = out.lru_state.into_lr();
+                let (ol, or) = out.o_tilde.into_lr();
+                let (el, er) = out.e_tilde.into_lr();
+                let f_idx = t * FEATURE_VEC4_STRIDE;
+                write_vec4_canon(&mut feats_q_out[f_idx], vl);
+                write_vec4_canon(&mut feats_q_out[f_idx + 1], vr);
+                write_vec4_canon(&mut feats_q_out[f_idx + 2], ol);
+                write_vec4_canon(&mut feats_q_out[f_idx + 3], or);
+                write_vec4_canon(&mut feats_q_out[f_idx + 4], el);
+                write_vec4_canon(&mut feats_q_out[f_idx + 5], er);
+            }
+        } else {
+            for t in base_frame..end_frame {
+                let in_idx = t * CORE_INPUT_VEC4_STRIDE;
+                let u_vec = B::Stereo8::from_lr(
+                    B::Vec4::load(&core_inputs_q[in_idx]),
+                    B::Vec4::load(&core_inputs_q[in_idx + 1]),
+                );
+                let out = step_core_quad_v4_hoisted_stereo8(
+                    u_vec,
+                    &mut state.block,
+                    &mut adaa_ep,
+                    &hoisted,
+                );
+                let (vl, vr) = out.lru_state.into_lr();
+                let (ol, or) = out.o_tilde.into_lr();
+                let (el, er) = out.e_tilde.into_lr();
+                let f_idx = t * FEATURE_VEC4_STRIDE;
+                write_vec4_canon(&mut feats_q_out[f_idx], vl);
+                write_vec4_canon(&mut feats_q_out[f_idx + 1], vr);
+                write_vec4_canon(&mut feats_q_out[f_idx + 2], ol);
+                write_vec4_canon(&mut feats_q_out[f_idx + 3], or);
+                write_vec4_canon(&mut feats_q_out[f_idx + 4], el);
+                write_vec4_canon(&mut feats_q_out[f_idx + 5], er);
+            }
         }
     }
 }
@@ -187,70 +226,92 @@ pub(crate) fn run_fused_core_scan_wave_into(
         }
     }
 
-    let allow_par = !cfg!(target_arch = "wasm32")
-        && crate::cpu::core_and_adjoint::inner_quad_threads_allowed()
-        && tasks.len() > 1
-        && num_frames >= PARALLEL_QUAD_MIN_FRAMES;
-    if allow_par {
-        let mut iter = tasks.into_iter();
-        if let Some((q0, ckpt0, feat0)) = iter.next() {
-            std::thread::scope(|s| {
-                for (q_global, ckpt_opt, feat_slice) in iter {
-                    let in_slice =
-                        &input.core_inputs[q_global * in_stride..(q_global + 1) * in_stride];
-                    let init_q = input.initial_checkpoints.and_then(|seed| {
-                        let s0 = q_global * ckpt_stride;
-                        (s0 + ckpt_stride <= seed.len()).then(|| &seed[s0..s0 + ckpt_stride])
-                    });
-                    let param_q = &params[q_global];
-                    s.spawn(move || {
-                        run_fused_core_scan_quad(
-                            in_slice, param_q, init_q, ckpt_opt, feat_slice, num_frames, num_tiles,
-                            tile_start, max_tiles, resuming, is_phs,
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let max_workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let worker_count = max_workers.min(tasks.len());
+        let allow_par = crate::cpu::core_and_adjoint::inner_quad_threads_allowed()
+            && worker_count > 1
+            && num_frames >= PARALLEL_QUAD_MIN_FRAMES;
+        if allow_par {
+            let params_slice = params.as_slice();
+            let chunk_size = tasks.len().div_ceil(worker_count);
+            let mut chunks: Vec<Vec<_>> = Vec::with_capacity(worker_count);
+            let mut iter = tasks.into_iter();
+            while iter.len() > 0 {
+                chunks.push(iter.by_ref().take(chunk_size).collect());
+            }
+            let mut chunk_iter = chunks.into_iter();
+            if let Some(first_chunk) = chunk_iter.next() {
+                std::thread::scope(|s| {
+                    for chunk in chunk_iter {
+                        s.spawn(move || {
+                            for (q_global, ckpt_opt, feat_slice) in chunk {
+                                let in_slice = &input.core_inputs
+                                    [q_global * in_stride..(q_global + 1) * in_stride];
+                                let init_q = input.initial_checkpoints.and_then(|seed| {
+                                    let s0 = q_global * ckpt_stride;
+                                    (s0 + ckpt_stride <= seed.len())
+                                        .then(|| &seed[s0..s0 + ckpt_stride])
+                                });
+                                run_fused_core_scan_quad::<DefaultMathBackend>(
+                                    in_slice,
+                                    &params_slice[q_global],
+                                    init_q,
+                                    ckpt_opt,
+                                    feat_slice,
+                                    num_frames,
+                                    tile_start,
+                                    max_tiles,
+                                    resuming,
+                                    is_phs,
+                                );
+                            }
+                        });
+                    }
+                    for (q_global, ckpt_opt, feat_slice) in first_chunk {
+                        let in_slice =
+                            &input.core_inputs[q_global * in_stride..(q_global + 1) * in_stride];
+                        let init_q = input.initial_checkpoints.and_then(|seed| {
+                            let s0 = q_global * ckpt_stride;
+                            (s0 + ckpt_stride <= seed.len()).then(|| &seed[s0..s0 + ckpt_stride])
+                        });
+                        run_fused_core_scan_quad::<DefaultMathBackend>(
+                            in_slice,
+                            &params_slice[q_global],
+                            init_q,
+                            ckpt_opt,
+                            feat_slice,
+                            num_frames,
+                            tile_start,
+                            max_tiles,
+                            resuming,
+                            is_phs,
                         );
-                    });
-                }
-                let in_slice = &input.core_inputs[q0 * in_stride..(q0 + 1) * in_stride];
-                let init_q = input.initial_checkpoints.and_then(|seed| {
-                    let s0 = q0 * ckpt_stride;
-                    (s0 + ckpt_stride <= seed.len()).then(|| &seed[s0..s0 + ckpt_stride])
+                    }
                 });
-                run_fused_core_scan_quad(
-                    in_slice,
-                    &params[q0],
-                    init_q,
-                    ckpt0,
-                    feat0,
-                    num_frames,
-                    num_tiles,
-                    tile_start,
-                    max_tiles,
-                    resuming,
-                    is_phs,
-                );
-            });
+            }
+            return Ok(());
         }
-    } else {
-        for (q_global, ckpt_opt, feat_slice) in tasks {
-            let in_slice = &input.core_inputs[q_global * in_stride..(q_global + 1) * in_stride];
-            let init_q = input.initial_checkpoints.and_then(|seed| {
-                let s0 = q_global * ckpt_stride;
-                (s0 + ckpt_stride <= seed.len()).then(|| &seed[s0..s0 + ckpt_stride])
-            });
-            run_fused_core_scan_quad(
-                in_slice,
-                &params[q_global],
-                init_q,
-                ckpt_opt,
-                feat_slice,
-                num_frames,
-                num_tiles,
-                tile_start,
-                max_tiles,
-                resuming,
-                is_phs,
-            );
-        }
+    }
+    for (q_global, ckpt_opt, feat_slice) in tasks {
+        let in_slice = &input.core_inputs[q_global * in_stride..(q_global + 1) * in_stride];
+        let init_q = input.initial_checkpoints.and_then(|seed| {
+            let s0 = q_global * ckpt_stride;
+            (s0 + ckpt_stride <= seed.len()).then(|| &seed[s0..s0 + ckpt_stride])
+        });
+        run_fused_core_scan_quad::<DefaultMathBackend>(
+            in_slice,
+            &params[q_global],
+            init_q,
+            ckpt_opt,
+            feat_slice,
+            num_frames,
+            tile_start,
+            max_tiles,
+            resuming,
+            is_phs,
+        );
     }
     Ok(())
 }
@@ -288,7 +349,7 @@ pub fn run_fused_core_scan_cpu(
 #[cfg(test)]
 mod tests {
     use dnam_kernels::{
-        CoreQuadV4ParamsStereo4, KernelVec4, SOFT_RECT_EPS, SonaParaLruDuhemCoeffs4,
+        CoreQuadV4ParamsStereo4, GpuVec4, KernelVec4, SOFT_RECT_EPS, SonaParaLruDuhemCoeffs4,
         SonaToneFoldedBlock0, SonaToneWeights4, TINY_CROSSING_EPS, TptSvfCoeffs4,
         prewarp_tan_pi_f_over_fs_f32,
     };
