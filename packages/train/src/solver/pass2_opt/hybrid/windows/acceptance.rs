@@ -44,12 +44,23 @@ pub(in crate::solver::pass2_opt) const fn tier_for_index(ti: usize) -> Tier {
     }
 }
 
+const AUXILIARY_OOB_CONVERGING_RATIO_CAP: f64 = 2.5;
+const CONVERGING_COMP_GAIN_MIN_DB: f64 = 0.05;
+const CONVERGING_TIER_SCORE_THRESHOLD_DB: f64 = 1.0;
+
+#[inline]
+const fn is_core_fidelity_domain(d: usize) -> bool {
+    matches!(d, 0 | 1 | 2 | 4)
+}
+
 /// Returns `true` when candidate [`UattCapsuleMetrics`] satisfy:
 /// 1. Composite unweighted nested Matryoshka `UattScore` improvement (or non-regression),
 /// 2. Top-tier (and, when `use_joint` is active, every lower tier `0..top_tier`) `UattScore`
 ///    regression bounded by [`MAX_ULTRA_UATT_SCORE_REGRESSION_DB`] (`0.25 dB`), and
 /// 3. Single-domain non-regression guard across evaluated tiers: no previously passing
-///    (`ratio <= 1.0`) domain blows out past [`ULTRA_DOMAIN_NON_REGRESSION_RATIO_CAP`] (`1.25`).
+///    (`ratio <= 1.0`) domain blows out past [`ULTRA_DOMAIN_NON_REGRESSION_RATIO_CAP`] (`1.25`)
+///    when near budget, or bounded auxiliary slack (`2.5`, plus `Rba` skip when `LTAS`/`DynEnv`
+///    improve) while still far out of budget (`> 1.0 dB`) and gaining `>= 0.05 dB`.
 #[inline]
 #[must_use]
 pub(in crate::solver::pass2_opt) fn is_pass2_metrics_acceptable(
@@ -74,14 +85,25 @@ pub(in crate::solver::pass2_opt) fn is_pass2_metrics_acceptable(
     let top_uatt_ok = !baseline.top_tier_uatt_score_db.is_finite()
         || cand.top_tier_uatt_score_db
             <= baseline.top_tier_uatt_score_db + MAX_ULTRA_UATT_SCORE_REGRESSION_DB;
+    let comp_gain = if baseline.accept_obj.is_finite() && cand.accept_obj.is_finite() {
+        (baseline.accept_obj - cand.accept_obj).clamp(0.0, 4.0)
+    } else {
+        0.0
+    };
 
     let domain_non_regression_ok_with_cap = |tier: Tier,
                                              base_raw: &UattDomainRawLoss,
                                              cand_raw: &UattDomainRawLoss,
-                                             ratio_cap: f64|
+                                             base_score_db: f64,
+                                             core_ratio_cap: f64|
      -> bool {
         let base_ratios = domain_ratios(tier, base_raw, baseline.active_mask);
         let cand_ratios = domain_ratios(tier, cand_raw, cand.active_mask);
+        let allow_aux_slack = base_score_db.is_finite()
+            && base_score_db > CONVERGING_TIER_SCORE_THRESHOLD_DB
+            && comp_gain >= CONVERGING_COMP_GAIN_MIN_DB;
+        let ltas_or_dyn_improved =
+            cand_raw.ltas_erb < base_raw.ltas_erb || cand_raw.dyn_env < base_raw.dyn_env;
         for d in 0..N_DUAL_DOMAINS {
             if cand.active_mask[d] && !cand_ratios[d].is_finite() {
                 return false;
@@ -90,9 +112,18 @@ pub(in crate::solver::pass2_opt) fn is_pass2_metrics_acceptable(
                 && cand.active_mask[d]
                 && base_ratios[d].is_finite()
                 && base_ratios[d] <= 1.0
-                && cand_ratios[d] > ratio_cap
             {
-                return false;
+                if allow_aux_slack && d == 11 && ltas_or_dyn_improved {
+                    continue;
+                }
+                let ratio_cap = if allow_aux_slack && !is_core_fidelity_domain(d) {
+                    AUXILIARY_OOB_CONVERGING_RATIO_CAP.max(core_ratio_cap)
+                } else {
+                    core_ratio_cap
+                };
+                if cand_ratios[d] > ratio_cap {
+                    return false;
+                }
             }
         }
         true
@@ -104,6 +135,7 @@ pub(in crate::solver::pass2_opt) fn is_pass2_metrics_acceptable(
             cand.top_tier,
             &baseline.top_tier_raw,
             &cand.top_tier_raw,
+            baseline.top_tier_uatt_score_db,
             ULTRA_DOMAIN_NON_REGRESSION_RATIO_CAP,
         )
     {
@@ -111,11 +143,6 @@ pub(in crate::solver::pass2_opt) fn is_pass2_metrics_acceptable(
     }
 
     if use_joint {
-        let comp_gain = if baseline.accept_obj.is_finite() && cand.accept_obj.is_finite() {
-            (baseline.accept_obj - cand.accept_obj).clamp(0.0, 4.0)
-        } else {
-            0.0
-        };
         let top_idx = cand.top_tier.index().min(baseline.top_tier.index());
         for t in 0..top_idx {
             let tier_t = tier_for_index(t);
@@ -139,6 +166,7 @@ pub(in crate::solver::pass2_opt) fn is_pass2_metrics_acceptable(
                 tier_t,
                 &baseline.all_tier_raws[t],
                 &cand.all_tier_raws[t],
+                base_t,
                 ratio_cap,
             ) {
                 return false;
@@ -437,5 +465,112 @@ mod tests {
         oob_cand.accept_obj = oob_base.accept_obj - 4.0;
         assert!(uatt_score_db(Tier::Lite, &oob_base.all_tier_raws[0], oob_base.active_mask) > 0.0);
         assert!(is_pass2_metrics_acceptable(oob_base, oob_cand, true, true));
+    }
+
+    fn make_raw_with_ratios(
+        tier: Tier,
+        base_ratio: f64,
+        overrides: &[(usize, f64)],
+    ) -> UattDomainRawLoss {
+        let vars = tier_budget_variances(tier);
+        let mut arr = [base_ratio; N_DUAL_DOMAINS];
+        for &(d, ratio) in overrides {
+            arr[d] = ratio;
+        }
+        for d in 0..N_DUAL_DOMAINS {
+            arr[d] *= vars[d];
+        }
+        UattDomainRawLoss::from_dual_array(&arr)
+    }
+
+    #[test]
+    fn test_acceptance_out_of_budget_auxiliary_slack_vs_strict_core_and_in_budget() {
+        let mask = [true; N_DUAL_DOMAINS];
+        // Out-of-budget baseline across all 4 tiers (score > 1.0 dB):
+        // LTAS=20, DynEnv=3, FmSpin=0.99, Oob=0.55, Rba=0.23.
+        let mut base_all = [UattDomainRawLoss::default(); 4];
+        for ti in 0..4 {
+            base_all[ti] = make_raw_with_ratios(
+                tier_for_index(ti),
+                2.0,
+                &[(1, 20.0), (4, 3.0), (7, 0.99), (10, 0.55), (11, 0.23)],
+            );
+        }
+        let base = UattCapsuleMetrics {
+            accept_obj: 8.0,
+            top_tier_loss: 12.0,
+            top_tier_phase_lock_db: -16.6,
+            top_tier_uatt_score_db: uatt_score_db(Tier::Ultra, &base_all[3], mask),
+            top_tier_max_ratio: uatt_max_ratio(Tier::Ultra, &base_all[3], mask),
+            top_tier_raw: base_all[3],
+            all_tier_raws: base_all,
+            active_mask: mask,
+            top_tier: Tier::Ultra,
+        };
+        assert!(base.top_tier_uatt_score_db > 1.0);
+
+        // Converging improvement (comp_gain = 0.22 >= 0.05): LTAS 20->14, DynEnv 3->2,
+        // FmSpin 0.99->1.35, Oob 0.55->1.37, and Rba 0.23->4.76 on Lite and Ultra -> ACCEPTED.
+        let mut aux_ok_all = [UattDomainRawLoss::default(); 4];
+        for ti in 0..4 {
+            aux_ok_all[ti] = make_raw_with_ratios(
+                tier_for_index(ti),
+                1.8,
+                &[(1, 14.0), (4, 2.0), (7, 1.35), (10, 1.37), (11, 4.76)],
+            );
+        }
+        let aux_ok = UattCapsuleMetrics {
+            accept_obj: 7.78,
+            top_tier_loss: 10.5,
+            top_tier_phase_lock_db: -17.2,
+            top_tier_uatt_score_db: uatt_score_db(Tier::Ultra, &aux_ok_all[3], mask),
+            top_tier_max_ratio: uatt_max_ratio(Tier::Ultra, &aux_ok_all[3], mask),
+            top_tier_raw: aux_ok_all[3],
+            all_tier_raws: aux_ok_all,
+            active_mask: mask,
+            top_tier: Tier::Ultra,
+        };
+        assert!(is_pass2_metrics_acceptable(base, aux_ok, true, true));
+
+        // Core fidelity domain blowup (d=0 PhaseLock jumps 0.50 -> 1.40 on Ultra) -> REJECTED.
+        let mut core_base = base;
+        core_base.all_tier_raws[3] =
+            make_raw_with_ratios(Tier::Ultra, 2.0, &[(0, 0.50), (1, 20.0), (4, 3.0)]);
+        core_base.top_tier_raw = core_base.all_tier_raws[3];
+        core_base.top_tier_uatt_score_db =
+            uatt_score_db(Tier::Ultra, &core_base.top_tier_raw, mask);
+        let mut core_blowup = aux_ok;
+        core_blowup.all_tier_raws[3] =
+            make_raw_with_ratios(Tier::Ultra, 1.8, &[(0, 1.40), (1, 14.0), (4, 2.0)]);
+        core_blowup.top_tier_raw = core_blowup.all_tier_raws[3];
+        core_blowup.top_tier_uatt_score_db =
+            uatt_score_db(Tier::Ultra, &core_blowup.top_tier_raw, mask);
+        assert!(!is_pass2_metrics_acceptable(
+            core_base,
+            core_blowup,
+            true,
+            true
+        ));
+
+        // Excessive auxiliary blowup (d=7 FmSpin jumps 0.99 -> 2.80 > 2.5) -> REJECTED.
+        let mut aux_blowup = aux_ok;
+        aux_blowup.all_tier_raws[3] =
+            make_raw_with_ratios(Tier::Ultra, 1.8, &[(1, 14.0), (4, 2.0), (7, 2.80)]);
+        aux_blowup.top_tier_raw = aux_blowup.all_tier_raws[3];
+        aux_blowup.top_tier_uatt_score_db =
+            uatt_score_db(Tier::Ultra, &aux_blowup.top_tier_raw, mask);
+        assert!(!is_pass2_metrics_acceptable(base, aux_blowup, true, true));
+
+        // In-budget tier (tier_uatt_score_db <= 0.0): auxiliary jitter FmSpin 0.99->1.35 (> 1.25)
+        // remains strictly REJECTED.
+        let in_budget_base = make_metrics(0.0, 2.0, &[(7, 0.99), (1, 0.50)]);
+        assert!(in_budget_base.top_tier_uatt_score_db <= 0.0);
+        let in_budget_aux_jitter = make_metrics(-0.5, 1.5, &[(7, 1.35), (1, 0.10)]);
+        assert!(!is_pass2_metrics_acceptable(
+            in_budget_base,
+            in_budget_aux_jitter,
+            true,
+            true
+        ));
     }
 }
