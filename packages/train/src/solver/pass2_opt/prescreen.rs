@@ -496,7 +496,7 @@ pub(super) fn prescreen_top_k_diverse_with_options(
             let _ = refresh_tier_readouts_varpro(&ctx, &mut cand, eval_ti, sync_top)?;
             let c_loss = eval_prefix_loss(&cand)?;
             let admit_probe = c_loss.is_finite()
-                && (pass1_opn_active || !best_so_far.is_finite() || c_loss < best_so_far * 0.85);
+                && (pass1_opn_active || !best_so_far.is_finite() || c_loss < best_so_far * 0.70);
             if admit_probe {
                 out.push(PrescreenCandidate {
                     model: cand,
