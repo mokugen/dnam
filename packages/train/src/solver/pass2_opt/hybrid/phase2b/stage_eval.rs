@@ -4,7 +4,7 @@ use crate::error::TrainError;
 use crate::perceptual::loss::UattLossWeights;
 use crate::perceptual::loss::dual_weights::AdaptiveDualWeights;
 
-use super::super::super::super::model::SonaModelF64;
+use super::super::super::super::model::{SonaModelF64, TierReadoutPrefixF64};
 use super::super::super::matryoshka::{
     MatryoshkaEvalCtx, eval_joint_matryoshka_and_grad, expand_model_to_tier,
 };
@@ -152,6 +152,10 @@ pub(super) fn expand_stage_with_guarded_varpro(
     expand_weights: [UattLossWeights; 4],
     symmetrize_single: bool,
 ) -> Result<(), TrainError> {
+    if model.tier_overrides[prev_ti.min(3)].is_none() {
+        model.tier_overrides[prev_ti.min(3)] = Some(Box::new(TierReadoutPrefixF64::default()));
+        sync_tier_override_from_top_level(model, prev_ti);
+    }
     expand_model_to_tier(model, prev_ti, stage_ti);
     let pre_exp_model = model.clone();
     let pre_exp_m =
@@ -248,6 +252,10 @@ pub(super) fn expand_with_guarded_varpro_full(
     weights: [UattLossWeights; 4],
 ) -> Result<(UattCapsuleMetrics, SonaModelF64), TrainError> {
     let mut cand = base_stage.clone();
+    if cand.tier_overrides[from_ti.min(3)].is_none() {
+        cand.tier_overrides[from_ti.min(3)] = Some(Box::new(TierReadoutPrefixF64::default()));
+        sync_tier_override_from_top_level(&mut cand, from_ti);
+    }
     for rem in (from_ti + 1)..=ctx.max_tier {
         expand_model_to_tier(&mut cand, rem - 1, rem);
     }
