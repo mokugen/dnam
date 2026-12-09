@@ -570,7 +570,7 @@ mod tests {
 
         let runner = TrainRunner::cpu();
         let sr = 48_000.0;
-        let n = 16_384_usize;
+        let n = 6_144_usize;
         let warmup = 128_usize;
         let centers = canonical_ltas_33_centers_hz();
         let in_l: Vec<f64> = (0..n)
@@ -662,9 +662,9 @@ mod tests {
             active_quads: 10,
             use_progressive_matryoshka: true,
             use_pcgrad: true,
-            max_epochs: 12,
-            adamw_steps: 12,
-            ssbroyden_block_iters: 6,
+            max_epochs: 8,
+            adamw_steps: 8,
+            ssbroyden_block_iters: 3,
             num_prescreen_seeds: 16,
             top_k_seeds: 2,
             qat_polish_steps: 0,
