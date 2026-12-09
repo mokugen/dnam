@@ -116,7 +116,7 @@ pub(super) fn refine_causal_probe_tau_coarse(dry: &[f32], wet: &[f32], raw_causa
     let ten_pct_lag = (dry_onset..max_scan)
         .find(|&t| wet[t].is_finite() && (f64::from(wet[t]) - dc).abs() >= ten_pct_thr)
         .map_or(raw_lag_idx, |t| t - dry_onset);
-    if ten_pct_lag > raw_lag_idx + 4 {
+    if ten_pct_lag > raw_lag_idx + 4 || (raw_lag_idx > 0 && ten_pct_lag > raw_lag_idx + 1) {
         let win = (n - dry_onset).min(4_096);
         let wet_ac: Vec<f32> = wet[..dry_onset + win]
             .iter()
@@ -181,6 +181,12 @@ mod tests {
         let wet_delayed = realign_fractional_kaiser64(&dry, -24.0, 0.0, false);
         let guarded = refine_causal_probe_tau_coarse(&dry, &wet_delayed, 4.0);
         assert!((guarded - 24.0).abs() <= 1.0, "guarded={guarded}");
+
+        // Wavefront-guarded lag (raw_causal_lag = 34.0 vs ten_pct_lag ~ 37..38) on coherent
+        // fractional Kaiser-64 delay 37.38 still triggers |coh| >= 0.98 refinement to 37.0.
+        let wet_37 = realign_fractional_kaiser64(&dry, -37.38, 0.0, false);
+        let guarded_37 = refine_causal_probe_tau_coarse(&dry, &wet_37, 34.0);
+        assert!((guarded_37 - 37.0).abs() <= 1.0, "guarded_37={guarded_37}");
 
         // Activity gate rejects pure -80 dBFS idle noise, non-finite slices, constant DC, and silent dry,
         // while preserving genuine delayed probe energy above the quiescent pre-onset noise floor.

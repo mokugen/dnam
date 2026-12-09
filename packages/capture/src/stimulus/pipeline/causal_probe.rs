@@ -165,9 +165,47 @@ pub fn estimate_v3_causal_deadtime_and_polarity(dry: &[f32], wet: &[f32]) -> (f6
         let dc_ulp = (dc.abs() * f64::from(f32::EPSILON)).max(1.0e-12);
         let onset_thr = idle_noise * 6.0 + 4.0 * dc_ulp;
         let max_scan = n.min(dry_onset + 4_096);
-        let lag = (dry_onset..max_scan)
+        let raw_lag = (dry_onset..max_scan)
             .find(|&t| wet[t].is_finite() && (f64::from(wet[t]) - dc).abs() > onset_thr)
             .map_or(0, |t| t - dry_onset);
+        let mut lag = raw_lag;
+        if raw_lag > 0 {
+            let ten_pct_lag = (dry_onset..max_scan)
+                .find(|&t| {
+                    wet[t].is_finite() && (f64::from(wet[t]) - dc).abs() >= 0.10 * wet_ac_peak
+                })
+                .map(|t| t - dry_onset);
+            if let Some(ten_pct_lag) = ten_pct_lag
+                && ten_pct_lag > raw_lag + 4
+            {
+                let s10 = (f64::from(wet[dry_onset + ten_pct_lag]) - dc).signum();
+                let mut t = dry_onset + ten_pct_lag;
+                while t > dry_onset + raw_lag {
+                    let prev = wet[t - 1];
+                    if !prev.is_finite() {
+                        break;
+                    }
+                    let dv = f64::from(prev) - dc;
+                    if dv * s10 > 0.0 && dv.abs() > 1.0e-4 * wet_ac_peak {
+                        t -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                let wavefront_lag = t - dry_onset;
+                if wavefront_lag > raw_lag + 4 {
+                    let has_opp_pre_ring = (dry_onset + raw_lag..dry_onset + wavefront_lag)
+                        .any(|k| wet[k].is_finite() && (f64::from(wet[k]) - dc) * s10 < -onset_thr);
+                    let pre_wf_end = dry_onset + wavefront_lag.saturating_sub(2);
+                    let pre_wf_small = (dry_onset + raw_lag..pre_wf_end).all(|k| {
+                        !wet[k].is_finite() || (f64::from(wet[k]) - dc).abs() < 0.05 * wet_ac_peak
+                    });
+                    if has_opp_pre_ring && pre_wf_small {
+                        lag = wavefront_lag.saturating_sub(2);
+                    }
+                }
+            }
+        }
         (dc, lag)
     } else {
         let sum: f64 = wet[..n]
@@ -467,5 +505,157 @@ mod tests {
             estimate_v3_causal_deadtime_and_polarity(&dry_low_amp, &wet_low_amp);
         assert_eq!(lag_low, 0.0);
         assert!(pol_low);
+    }
+
+    #[test]
+    fn test_v3_pre_ringing_wavefront_guard_and_shift_invariance() {
+        use std::f64::consts::PI;
+
+        let probe = build_v3_causal_probe_excitation();
+        let dry: Vec<f32> = probe.iter().map(|v| v[0]).collect();
+        let n = dry.len();
+
+        // Build symmetric 75-tap Kaiser-windowed half-band interpolation kernel (center = 37) at 2x
+        // representing a real linear-phase 2x oversampler (zero linear even-tap pre-ringing,
+        // small < 5% opposite-sign pre-ringing after nonlinear clipping + decimation).
+        let center_2x = 37_usize;
+        let taps_2x = 2 * center_2x + 1;
+        let mut hb = vec![0.0_f64; taps_2x];
+        let mut hb_even_sum = 0.0_f64;
+        for (i, dst) in hb.iter_mut().enumerate() {
+            let m = i as isize - center_2x as isize;
+            let val = if m == 0 {
+                0.5
+            } else if m % 2 == 0 {
+                0.0
+            } else {
+                let x = PI * 0.5 * (m as f64);
+                x.sin() / (PI * (m as f64))
+            };
+            let w = 0.5 - 0.5 * (2.0 * PI * (i as f64) / ((taps_2x - 1) as f64)).cos();
+            *dst = val * w;
+            hb_even_sum += *dst;
+        }
+        let scale_hb = 2.0 / hb_even_sum.max(1.0e-12);
+        for v in &mut hb {
+            *v *= scale_hb;
+        }
+        let apply_os2x_with_fn = |xs: &[f32], mut f_nl: Box<dyn FnMut(f64) -> f64>| -> Vec<f64> {
+            let mut up = vec![0.0_f64; xs.len() * 2];
+            for i in 0..xs.len() {
+                for sub in 0..2 {
+                    let idx_2x = 2 * i + sub;
+                    let mut acc = 0.0_f64;
+                    for (k, &hk) in hb.iter().enumerate() {
+                        if idx_2x >= k && (idx_2x - k) % 2 == 0 {
+                            let src_i = (idx_2x - k) / 2;
+                            acc += hk * f64::from(xs[src_i]);
+                        }
+                    }
+                    up[idx_2x] = f_nl(acc);
+                }
+            }
+            let mut down = vec![0.0_f64; xs.len()];
+            for (i, dst) in down.iter_mut().enumerate() {
+                let idx_2x = 2 * i;
+                let mut acc = 0.0_f64;
+                for (k, &hk) in hb.iter().enumerate() {
+                    if idx_2x >= k {
+                        acc += 0.5 * hk * up[idx_2x - k];
+                    }
+                }
+                *dst = acc;
+            }
+            down
+        };
+
+        // 1. Linear-phase 2x OS pre-ringing + nonlinear clipping (non-inverted & inverted):
+        // guard must advance past tiny alternating pre-ringing to wavefront - 2 with exact polarity.
+        let nl_y = apply_os2x_with_fn(&dry, Box::new(|v| (2.8 * v).tanh()));
+        let nl_pos: Vec<f32> = nl_y.iter().map(|&v| v as f32).collect();
+        let nl_neg: Vec<f32> = nl_pos.iter().map(|&v| -v).collect();
+        let (lag_nl_pos, inv_nl_pos) = estimate_v3_causal_deadtime_and_polarity(&dry, &nl_pos);
+        let (lag_nl_neg, inv_nl_neg) = estimate_v3_causal_deadtime_and_polarity(&dry, &nl_neg);
+        assert!(
+            (32.0..=38.0).contains(&lag_nl_pos),
+            "expected guarded wavefront lag near 35, got {lag_nl_pos}"
+        );
+        assert_eq!(lag_nl_neg, lag_nl_pos);
+        assert!(!inv_nl_pos);
+        assert!(inv_nl_neg);
+
+        // Exact +24-sample shift invariance on linear-phase nonlinear path.
+        let mut nl_pos_24 = vec![0.0_f32; n];
+        nl_pos_24[24..].copy_from_slice(&nl_pos[..(n - 24)]);
+        let (lag_nl_24, inv_nl_24) = estimate_v3_causal_deadtime_and_polarity(&dry, &nl_pos_24);
+        assert_eq!(lag_nl_24, lag_nl_pos + 24.0);
+        assert!(!inv_nl_24);
+
+        // 2. Linear-phase 2x OS + minimum-phase resonant LPF: stops at converter wavefront, not ten_pct.
+        let g = (PI * 1_800.0 / 48_000.0).tan();
+        let k_svf = 1.0 / 4.0;
+        let a1 = 1.0 / (1.0 + g * (g + k_svf));
+        let (mut ic1, mut ic2) = (0.0_f64, 0.0_f64);
+        let lin_res_y = apply_os2x_with_fn(
+            &dry,
+            Box::new(|v| {
+                let hp = (v - (k_svf + g) * ic1 - ic2) * a1;
+                let bp = g * hp + ic1;
+                let lp = g * bp + ic2;
+                ic1 = 2.0 * bp - ic1;
+                ic2 = 2.0 * lp - ic2;
+                (2.4 * lp).tanh()
+            }),
+        );
+        let lin_res: Vec<f32> = lin_res_y.iter().map(|&v| v as f32).collect();
+        let (lag_lin_res, inv_lin_res) = estimate_v3_causal_deadtime_and_polarity(&dry, &lin_res);
+        assert!(
+            (32.0..=38.0).contains(&lag_lin_res),
+            "linear-phase + resonant LPF must lock near wavefront (32..=38), got {lag_lin_res}"
+        );
+        assert!(!inv_lin_res);
+
+        // 3. Minimum-phase resonant LPF at 0 and +24 delay (must NOT false-advance past onset).
+        (ic1, ic2) = (0.0, 0.0);
+        let mut min_res = vec![0.0_f32; n];
+        for (i, &x) in dry.iter().enumerate() {
+            let hp = (f64::from(x) - (k_svf + g) * ic1 - ic2) * a1;
+            let bp = g * hp + ic1;
+            let lp = g * bp + ic2;
+            ic1 = 2.0 * bp - ic1;
+            ic2 = 2.0 * lp - ic2;
+            min_res[i] = lp as f32;
+        }
+        assert_eq!(
+            estimate_v3_causal_deadtime_and_polarity(&dry, &min_res),
+            (0.0, false)
+        );
+        let mut min_res_24 = vec![0.0_f32; n];
+        min_res_24[24..].copy_from_slice(&min_res[..(n - 24)]);
+        assert_eq!(
+            estimate_v3_causal_deadtime_and_polarity(&dry, &min_res_24),
+            (24.0, false)
+        );
+
+        // 4. 16-stage dispersive all-pass + 24-sample delay stays within |tau - 24| <= 2.0.
+        let mut ap_state = [0.0_f64; 16];
+        let a_ap = 0.65_f64;
+        let mut ap_24 = vec![0.0_f32; n];
+        for (i, &x) in dry.iter().enumerate() {
+            let mut v = f64::from(x);
+            for z in &mut ap_state {
+                let vn = v - a_ap * *z;
+                v = a_ap * vn + *z;
+                *z = vn;
+            }
+            if i + 24 < n {
+                ap_24[i + 24] = v as f32;
+            }
+        }
+        let (tau_ap, _) = estimate_v3_causal_deadtime_and_polarity(&dry, &ap_24);
+        assert!(
+            (tau_ap - 24.0).abs() <= 2.0,
+            "16-stage all-pass + 24 must stay within 2 samples of 24, got {tau_ap}"
+        );
     }
 }
