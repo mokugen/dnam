@@ -134,9 +134,32 @@ export function buildShardedTrainJobs(bins, pkg) {
       libJobs.push(
         shardJob(
           bin,
+          "lib:pass2_hybrid_contrastive_suite",
+          "solver::pass2_opt::hybrid::contrastive_film::tests::",
+        ),
+        shardJob(bin, "lib:pass2_hybrid_phase2b", "solver::pass2_opt::hybrid::phase2b::"),
+        shardJob(
+          bin,
           "lib:pass2_opt_non_hybrid",
           "solver::pass2_opt::",
           "solver::pass2_opt::hybrid::",
+        ),
+        shardJob(bin, "lib:pass2_hybrid_phase2a", "solver::pass2_opt::hybrid::phase2a::"),
+        shardJob(bin, "lib:pass2_hybrid_windows", "solver::pass2_opt::hybrid::windows::"),
+        shardJob(
+          bin,
+          "lib:pass2_hybrid_contrastive_units",
+          "solver::pass2_opt::hybrid::contrastive_film::",
+          "solver::pass2_opt::hybrid::contrastive_film::tests::",
+        ),
+        shardJob(
+          bin,
+          "lib:pass2_hybrid_other",
+          "solver::pass2_opt::hybrid::",
+          "solver::pass2_opt::hybrid::contrastive_film::",
+          "solver::pass2_opt::hybrid::phase2a::",
+          "solver::pass2_opt::hybrid::phase2b::",
+          "solver::pass2_opt::hybrid::windows::",
         ),
         shardJob(
           bin,
@@ -153,7 +176,6 @@ export function buildShardedTrainJobs(bins, pkg) {
           "solver::pass2_opt::",
           "solver::pass3_varpro::",
         ),
-        shardJob(bin, "lib:pass2_hybrid", "solver::pass2_opt::hybrid::"),
         shardJob(bin, "lib:pass1_probe", "solver::pass1_probe::"),
         shardJob(bin, "lib:perceptual", "perceptual::"),
         shardJob(bin, "lib:core_other", null, "solver::", "perceptual::"),
