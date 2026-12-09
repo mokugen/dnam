@@ -110,9 +110,8 @@ pub(super) fn enforce_monotone_tiers_non_destructive(
     {
         align_all_upper_tiers_to_lite_f32_prefix(model, &ov0);
         model.prefix_override_needed[1..].fill(false);
-        let lite_trim = model.tier_gain_trim[0];
-        model.tier_gain_trim[1..].fill(lite_trim);
-        apply_dirty_eval_and_update(model, 0b1110, false, &mut acc)?;
+        model.tier_gain_trim = [1.0; 4];
+        apply_dirty_eval_and_update(model, 0b1111, false, &mut acc)?;
     } else if fell_back == [false, false, true, true]
         && !(acc.state.cert.pair_monotone[2]
             && acc.uatt_ok[2]
@@ -345,23 +344,9 @@ mod tests {
 
     #[test]
     fn test_all_upper_tiers_fallback_clears_prefix_override_fp16_loss() {
-        let n = 1_024_usize;
-        let sr = 48_000.0_f64;
-        let in_l: Vec<f64> = (0..n)
-            .map(|i| 0.30 * ((i as f64) * 0.09).sin() + 0.16 * ((i as f64) * 0.37).cos())
-            .collect();
-        let in_r = in_l.clone();
-        let mut tgt_l = vec![0.0_f64; n];
-        for (i, y) in tgt_l.iter_mut().enumerate() {
-            let x0 = 0.55 * in_l[i];
-            let x20 = if i >= 20 {
-                0.181_234 * in_l[i - 20]
-            } else {
-                0.0
-            };
-            *y = x0 + x20;
-        }
-        let tgt_r = tgt_l.clone();
+        let (n, sr) = (1_024_usize, 48_000.0_f64);
+        let (in_l, tgt_l) = two_tone_tap_pair(n, 20);
+        let (in_r, tgt_r) = (in_l.clone(), tgt_l.clone());
 
         let mut model = SonaModelF64::new(sr);
         model.active_fir_taps = 128;
@@ -403,23 +388,9 @@ mod tests {
 
     #[test]
     fn test_pro_fallback_snaps_full_wire_f32_delta_band_preserving_lite() {
-        let n = 1_024_usize;
-        let sr = 48_000.0_f64;
-        let in_l: Vec<f64> = (0..n)
-            .map(|i| 0.30 * ((i as f64) * 0.08).sin() + 0.16 * ((i as f64) * 0.33).cos())
-            .collect();
-        let in_r = in_l.clone();
-        let mut tgt_l = vec![0.0_f64; n];
-        for (i, y) in tgt_l.iter_mut().enumerate() {
-            let x0 = 0.55 * in_l[i];
-            let x36 = if i >= 36 {
-                0.181_234 * in_l[i - 36]
-            } else {
-                0.0
-            };
-            *y = x0 + x36;
-        }
-        let tgt_r = tgt_l.clone();
+        let (n, sr) = (1_024_usize, 48_000.0_f64);
+        let (in_l, tgt_l) = two_tone_tap_pair(n, 36);
+        let (in_r, tgt_r) = (in_l.clone(), tgt_l.clone());
 
         let mut model = SonaModelF64::new(sr);
         model.active_fir_taps = 128;
@@ -459,20 +430,8 @@ mod tests {
 
     #[test]
     fn test_shared_prefix_full_fallback_preserves_pro_and_ultra() {
-        let n = 1_024_usize;
-        let sr = 48_000.0_f64;
-        let tau = core::f64::consts::TAU;
-        let centers = crate::losses::ltas::canonical_ltas_33_centers_hz();
-        let in_l: Vec<f64> = (0..n)
-            .map(|i| {
-                let t = (i as f64) / sr;
-                let mut s = 0.22 * (tau * 100.0 * t).sin() + 0.22 * (tau * 6_000.0 * t).cos();
-                for (b, &fc) in centers.iter().enumerate() {
-                    s += 0.015 * (tau * fc * t + 0.37 * (b as f64)).sin();
-                }
-                s
-            })
-            .collect();
+        let (n, sr) = (1_024_usize, 48_000.0_f64);
+        let in_l = test_multitone_signal(n, sr);
         let in_r = in_l.clone();
 
         let mut model = SonaModelF64::new(sr);
@@ -540,6 +499,23 @@ mod tests {
             "Ultra must stay intact (< -60 dB), got {}",
             cert.tier_reports[3].phase_lock_db
         );
+    }
+
+    fn two_tone_tap_pair(n: usize, tap: usize) -> (Vec<f64>, Vec<f64>) {
+        let in_l: Vec<f64> = (0..n)
+            .map(|i| 0.30 * ((i as f64) * 0.08).sin() + 0.16 * ((i as f64) * 0.33).cos())
+            .collect();
+        let tgt_l: Vec<f64> = (0..n)
+            .map(|i| {
+                0.55 * in_l[i]
+                    + if i >= tap {
+                        0.181_234 * in_l[i - tap]
+                    } else {
+                        0.0
+                    }
+            })
+            .collect();
+        (in_l, tgt_l)
     }
 
     pub(super) fn test_multitone_signal(n: usize, sr: f64) -> Vec<f64> {
@@ -731,22 +707,9 @@ mod tests {
 
     #[test]
     fn test_all_upper_tiers_fallback_with_ov0_clears_prefix_overrides_unconditionally() {
-        let n = 1_024_usize;
-        let sr = 48_000.0_f64;
-        let in_l: Vec<f64> = (0..n)
-            .map(|i| 0.30 * ((i as f64) * 0.08).sin() + 0.16 * ((i as f64) * 0.33).cos())
-            .collect();
-        let in_r = in_l.clone();
-        let mut tgt_l = vec![0.0_f64; n];
-        for (i, y) in tgt_l.iter_mut().enumerate() {
-            *y = 0.55 * in_l[i]
-                + if i >= 20 {
-                    0.181_234 * in_l[i - 20]
-                } else {
-                    0.0
-                };
-        }
-        let tgt_r = tgt_l.clone();
+        let (n, sr) = (1_024_usize, 48_000.0_f64);
+        let (in_l, tgt_l) = two_tone_tap_pair(n, 20);
+        let (in_r, tgt_r) = (in_l.clone(), tgt_l.clone());
 
         let mut model = SonaModelF64::new(sr);
         model.active_fir_taps = 128;
@@ -822,5 +785,96 @@ mod tests {
             fresh_cert.tier_reports[2].phase_lock_db
         );
         assert!(cert.pair_monotone[1..].iter().all(|&m| m));
+    }
+
+    #[test]
+    fn test_all_upper_tiers_fallback_resets_lufs_trims_to_unity_and_re_renders_lite() {
+        use super::super::{
+            Pass5EmitConfig, compute_itu_bs1770_lufs, run_pass5_emit_and_certify_with_repeatability,
+        };
+        use crate::solver::model::StereoTrainingPairs;
+
+        let (n, sr) = (4_096_usize, 48_000.0_f64);
+        let in_l = test_multitone_signal(n, sr);
+        let tgt_l: Vec<f64> = (0..n)
+            .map(|i| 0.30 * in_l[i] + if i >= 20 { 0.10 * in_l[i - 20] } else { 0.0 })
+            .collect();
+        let pairs = StereoTrainingPairs {
+            in_l: &in_l,
+            in_r: &in_l,
+            target_l: &tgt_l,
+            target_r: &tgt_l,
+        };
+        let mut lite_ref = SonaModelF64::new(sr);
+        lite_ref.active_fir_taps = 128;
+        lite_ref.direct_s2_u_gain = [0.30, 0.30];
+        lite_ref.fir_l[20] = 0.10;
+        lite_ref.fir_r[20] = 0.10;
+        let no_cal = Pass5EmitConfig {
+            calibrate_lufs_trims: false,
+            ..Pass5EmitConfig::default()
+        };
+        let unity_res = run_pass5_emit_and_certify_with_repeatability(
+            &mut lite_ref,
+            &pairs,
+            64,
+            no_cal,
+            None,
+            None,
+        )
+        .unwrap();
+        let unity_lite_lufs = compute_itu_bs1770_lufs(
+            &unity_res.vm_renders[0].0,
+            &unity_res.vm_renders[0].1,
+            sr,
+            64,
+        );
+
+        // Accurate Lite vs progressively louder/worse upper tiers: LUFS calibration scales
+        // `tier_gain_trim[0] > 1.0`, then `[false, true, true, true]` fallback resets to `[1.0; 4]`.
+        let mut model = SonaModelF64::new(sr);
+        model.active_fir_taps = 128;
+        model.direct_s2_u_gain = [0.30, 0.30];
+        model.fir_l[20] = 0.10;
+        model.fir_r[20] = 0.10;
+        model.fir_l[36] = 0.35;
+        model.fir_r[36] = 0.35;
+        model.fir_l[72] = 0.45;
+        model.fir_r[72] = 0.45;
+        model.fir_l[108] = 0.55;
+        model.fir_r[108] = 0.55;
+        let ov0 = helpers::build_masked_override_from_model(&lite_ref, 0);
+        let mut ov1 = helpers::build_masked_override_from_model(&model, 1);
+        ov1.fir_l[72..].fill(0.0);
+        ov1.fir_r[72..].fill(0.0);
+        let mut ov2 = helpers::build_masked_override_from_model(&model, 2);
+        ov2.fir_l[108..].fill(0.0);
+        ov2.fir_r[108..].fill(0.0);
+        model.tier_overrides = [
+            Some(Box::new(ov0)),
+            Some(Box::new(ov1)),
+            Some(Box::new(ov2)),
+            None,
+        ];
+        model.prefix_override_needed = [false, true, true, false];
+
+        let res = run_pass5_emit_and_certify_with_repeatability(
+            &mut model,
+            &pairs,
+            64,
+            Pass5EmitConfig::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res.tier_gain_trim, [1.0; 4]);
+        assert_eq!(model.tier_gain_trim, [1.0; 4]);
+        assert!(res.adjacent_tier_monotone);
+        for (ti, &lufs) in res.tier_lufs.iter().enumerate() {
+            assert!(
+                (lufs - unity_lite_lufs).abs() < 1.0e-4,
+                "tier {ti} {lufs:.4} != {unity_lite_lufs:.4}"
+            );
+        }
     }
 }
