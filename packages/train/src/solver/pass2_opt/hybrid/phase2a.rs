@@ -91,12 +91,21 @@ pub(super) fn run_phase2a(
         let has_pass1_modal_for_clean =
             base_model.active_fir_taps > 0 || base_model.active_kautz_pairs > 0;
         if has_pass1_modal_for_clean {
+            let ortho_src = seeded
+                .first()
+                .filter(|c| {
+                    c.model.op_n_pre_beta_q > base_model.op_n_pre_beta_q + 1.0e-6
+                        || c.model.op_n_pre_kappa_h > base_model.op_n_pre_kappa_h + 1.0e-6
+                        || c.model.op_n_pre_zoh_hold_depth
+                            > base_model.op_n_pre_zoh_hold_depth + 1.0e-6
+                })
+                .map_or(base_model, |c| &c.model);
             let ins_idx = usize::from(!seeded.is_empty());
             seeded.insert(
                 ins_idx,
                 PrescreenCandidate {
                     model: build_clean_broadband_polyadaa_candidate(
-                        base_model,
+                        ortho_src,
                         ctx.config.sample_rate_hz,
                     ),
                     seed_index: usize::MAX,

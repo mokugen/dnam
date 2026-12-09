@@ -384,18 +384,41 @@ pub(super) fn prescreen_top_k_diverse_with_options(
         }
     }
 
-    let best_so_far = out.iter().map(|c| c.loss).fold(f64::INFINITY, f64::min);
-    let mut op_n_probes: Vec<(f64, f64, f64, f64)> = Vec::new();
-    if best_so_far > 1.0e-4 || base_model.op_n_pre_zoh_hold_depth > 1.0e-6 {
+    let best_cand_ref = out.iter().min_by(|a, b| a.loss.total_cmp(&b.loss)).cloned();
+    let best_so_far = best_cand_ref.as_ref().map_or(f64::INFINITY, |c| c.loss);
+    let mut op_n_probes: Vec<(bool, f64, f64, f64, f64)> = Vec::new();
+    if base_model.op_n_pre_zoh_hold_depth > 1.0e-6 {
+        let z = base_model.op_n_pre_zoh_hold_depth;
+        for &(kappa, gamma, beta) in &[
+            (0.85, 0.75, 0.0),
+            (0.99, 1.0, 0.0),
+            (0.85, 0.75, 3.5),
+            (0.85, 0.75, 5.0),
+            (0.85, 0.75, 6.5),
+            (0.99, 1.0, 3.5),
+            (0.99, 1.0, 5.0),
+            (0.99, 1.0, 6.5),
+        ] {
+            op_n_probes.push((false, z, kappa, gamma, beta));
+            op_n_probes.push((true, z, kappa, gamma, beta));
+        }
+        for z_alt in [0.50_f64, 0.75, 0.875, 0.9375] {
+            if (z_alt - z).abs() > 0.02 {
+                op_n_probes.push((true, z_alt, 0.85, 0.75, 5.0));
+            }
+        }
+    } else if best_so_far > 1.0e-4 || base_model.op_n_pre_gamma_bc > 1.0e-6 {
         for z in [0.50_f64, 0.75, 0.875, 0.9375] {
-            op_n_probes.push((z, 0.85, 0.0, 0.0));
-            op_n_probes.push((z, 0.85, 0.75, 4.0));
+            op_n_probes.push((false, z, 0.85, 0.75, 0.0));
+            op_n_probes.push((false, z, 0.99, 1.0, 5.0));
+            op_n_probes.push((true, z, 0.85, 0.75, 5.0));
+            op_n_probes.push((true, z, 0.99, 1.0, 6.5));
+            op_n_probes.push((true, z, 0.99, 1.0, 3.5));
         }
-        op_n_probes.push((0.0, 0.0, 0.75, 4.0));
-        if base_model.op_n_pre_zoh_hold_depth > 1.0e-6 && base_model.op_n_pre_beta_q <= 1.0e-6 {
-            op_n_probes.push((base_model.op_n_pre_zoh_hold_depth, 0.85, 0.75, 4.0));
-            op_n_probes.push((base_model.op_n_pre_zoh_hold_depth, 0.85, 0.75, 6.0));
-        }
+        op_n_probes.push((true, 0.0, 0.0, 0.75, 3.5));
+        op_n_probes.push((true, 0.0, 0.0, 0.75, 5.0));
+        op_n_probes.push((true, 0.0, 0.0, 1.0, 6.5));
+        op_n_probes.push((false, 0.0, 0.0, 0.75, 5.0));
     }
     if !op_n_probes.is_empty() {
         let proto = if has_pass1_modal {
@@ -408,8 +431,14 @@ pub(super) fn prescreen_top_k_diverse_with_options(
         } else {
             build_clean_broadband_polyadaa_candidate(base_model, config.sample_rate_hz)
         };
-        for &(zoh, kappa, gamma, beta) in &op_n_probes {
-            let mut cand = proto.clone();
+        let top_winner = best_cand_ref.as_ref().map(|c| (&c.model, c.seed_index));
+        for &(use_winner, zoh, kappa, gamma, beta) in &op_n_probes {
+            let (base_ref, seed_idx) = if use_winner && let Some((w_model, w_seed)) = top_winner {
+                (w_model, w_seed)
+            } else {
+                (&proto, ranked[0].0)
+            };
+            let mut cand = base_ref.clone();
             cand.op_n_pre_zoh_hold_depth = zoh;
             cand.op_n_pre_kappa_h = kappa;
             cand.op_n_pre_gamma_bc = gamma;
@@ -429,7 +458,7 @@ pub(super) fn prescreen_top_k_diverse_with_options(
             if c_loss.is_finite() {
                 out.push(PrescreenCandidate {
                     model: cand,
-                    seed_index: ranked[0].0,
+                    seed_index: seed_idx,
                     loss: c_loss,
                 });
             }
@@ -607,5 +636,143 @@ mod tests {
         )
         .unwrap();
         assert_eq!(single_no_modal.len(), 1);
+    }
+
+    #[test]
+    fn test_prescreen_escapes_beta_zero_on_quantized_zoh_svf_dry_and_skips_lti() {
+        use core::f64::consts::{PI, SQRT_2, TAU};
+        use dnam_kernels::{OpNPreV4Hoisted, OpNPreV4HotState};
+
+        let runner = TrainRunner::cpu();
+        let sr = 48_000.0_f64;
+        let n = 2_048_usize;
+        let in_l: Vec<f64> = (0..n)
+            .map(|t| {
+                let p = (t as f64) / sr * TAU;
+                0.35 * (240.0 * p).sin()
+                    + 0.25 * (970.0 * p).cos()
+                    + 0.18 * (2_350.0 * p).sin()
+                    + 0.12 * (5_100.0 * p).cos()
+            })
+            .collect();
+        let in_r: Vec<f64> = (0..n)
+            .map(|t| {
+                let p = (t as f64) / sr * TAU;
+                0.32 * (310.0 * p).cos()
+                    + 0.24 * (1_180.0 * p).sin()
+                    + 0.16 * (2_820.0 * p).cos()
+                    + 0.11 * (4_700.0 * p).sin()
+            })
+            .collect();
+
+        // 1. ZOH (6 kHz) + 6-bit quantizer (beta_q=5.0 -> 32 half-levels) + 8 kHz SVF + 20% dry blend.
+        let mut kern = OpNPreV4HotState::zero();
+        let hoisted =
+            OpNPreV4Hoisted::from_params_with_zoh_depth(1.0, 0.875, 0.875, 5.0, 1.0, 1.0, 1.0);
+        let g = (PI * 8_000.0 / sr).tan();
+        let a1 = 1.0 / (1.0 + g * (g + SQRT_2));
+        let a2 = g * a1;
+        let a3 = g * a2;
+        let (mut s1_l, mut s2_l, mut s1_r, mut s2_r) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+        let mut tgt_l = Vec::with_capacity(n);
+        let mut tgt_r = Vec::with_capacity(n);
+        for t in 0..n {
+            let (zl, zr) = kern.step_stereo(in_l[t] as f32, in_r[t] as f32, &hoisted);
+            let step_svf = |u: f64, s1: &mut f64, s2: &mut f64| -> f64 {
+                let v3 = u - *s2;
+                let v1 = a1 * *s1 + a2 * v3;
+                let v2 = *s2 + a2 * *s1 + a3 * v3;
+                *s1 = 2.0 * v1 - *s1;
+                *s2 = 2.0 * v2 - *s2;
+                v2
+            };
+            let wl = step_svf(f64::from(zl), &mut s1_l, &mut s2_l);
+            let wr = step_svf(f64::from(zr), &mut s1_r, &mut s2_r);
+            tgt_l.push(0.2 * in_l[t] + 0.8 * wl);
+            tgt_r.push(0.2 * in_r[t] + 0.8 * wr);
+        }
+
+        let mut base = SonaModelF64::new(sr);
+        base.op_n_pre_gamma_bc = 0.5;
+        base.op_n_pre_zoh_hold_depth = 0.875;
+        base.op_n_pre_kappa_h = 0.75;
+        base.op_n_pre_beta_q = 0.0;
+        let cfg = Pass2OptConfig {
+            num_prescreen_seeds: 16,
+            warmup_frames: 64,
+            active_quads: 4,
+            ..Pass2OptConfig::default()
+        };
+        let cands = prescreen_top_k_diverse(
+            &runner,
+            &base,
+            StereoTrainingPairs {
+                in_l: &in_l,
+                in_r: &in_r,
+                target_l: &tgt_l,
+                target_r: &tgt_r,
+            },
+            cfg,
+            4,
+            None,
+        )
+        .unwrap();
+        let top = &cands[0].model;
+        assert!(
+            top.op_n_pre_beta_q >= 2.0 && top.op_n_pre_kappa_h >= 0.85,
+            "expected beta_q>=2.0 & kappa_h>=0.85, got beta_q={} kappa_h={} zoh={}",
+            top.op_n_pre_beta_q,
+            top.op_n_pre_kappa_h,
+            top.op_n_pre_zoh_hold_depth
+        );
+
+        // 2. Pure LTI 8 kHz SVF LPF with Pass-1 FIR active must NOT pick beta_q > 0.
+        let (mut ls1_l, mut ls2_l, mut ls1_r, mut ls2_r) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+        let mut lti_l = Vec::with_capacity(n);
+        let mut lti_r = Vec::with_capacity(n);
+        for t in 0..n {
+            let step = |u: f64, s1: &mut f64, s2: &mut f64| -> f64 {
+                let v3 = u - *s2;
+                let v1 = a1 * *s1 + a2 * v3;
+                let v2 = *s2 + a2 * *s1 + a3 * v3;
+                *s1 = 2.0 * v1 - *s1;
+                *s2 = 2.0 * v2 - *s2;
+                v2
+            };
+            lti_l.push(step(in_l[t], &mut ls1_l, &mut ls2_l));
+            lti_r.push(step(in_r[t], &mut ls1_r, &mut ls2_r));
+        }
+        let p1_lti = crate::solver::pass1_probe::run_pass1_probe_with_hint(
+            &in_l,
+            &in_r,
+            &lti_l,
+            &lti_r,
+            crate::solver::pass1_probe::Pass1ProbeConfig {
+                sample_rate_hz: sr,
+                max_fir_taps: 32,
+                max_kautz_pairs: 8,
+                hint: None,
+            },
+        )
+        .unwrap();
+        let lti_cands = prescreen_top_k_diverse(
+            &runner,
+            &p1_lti.model,
+            StereoTrainingPairs {
+                in_l: &in_l,
+                in_r: &in_r,
+                target_l: &lti_l,
+                target_r: &lti_r,
+            },
+            cfg,
+            4,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            lti_cands[0].model.op_n_pre_beta_q, 0.0,
+            "LTI must not pick beta_q>0, got {}",
+            lti_cands[0].model.op_n_pre_beta_q
+        );
     }
 }
