@@ -7,7 +7,10 @@ use crate::gpu::abi::FEATURE_VEC4_STRIDE;
 use super::super::super::super::model::cascade::{downsample_lane_2x_f64, sanitize_unit_f64};
 use super::super::super::super::model::{SonaModelF64, TierReadoutPrefixF64};
 use super::super::super::eval::Pass2EvalBuffers;
-use super::super::basis::{project_direct_s2_within_6db, solve_ls_column_system_with_tail_ridge};
+use super::super::basis::{
+    CORE_EVEN_VEFF_EXTRA_RIDGE_REL, CORE_PRE_ODD_EXTRA_RIDGE_REL, project_direct_s2_within_6db,
+    solve_ls_column_system_with_tail_ridge,
+};
 use super::super::{VarProSyncCtx, materialize_tier_view};
 
 const MAX_GAUGE_PRECONV_ABS: f64 = 2.0;
@@ -279,12 +282,20 @@ pub(super) fn solve_channel_joint_preconv_and_direct(
     }
 
     let mut col_extra_rel = vec![0.0_f64; total_dim];
-    for c in u_hp_cols..pre_dim {
-        col_extra_rel[c] = 5.0e-4;
+    for (idx, c) in (u_hp_cols..pre_dim).enumerate() {
+        col_extra_rel[c] = if idx % 3 == 0 {
+            CORE_PRE_ODD_EXTRA_RIDGE_REL
+        } else {
+            CORE_EVEN_VEFF_EXTRA_RIDGE_REL
+        };
     }
     if spec.include_dir_core {
-        for c in (pre_dim + 2)..total_dim {
-            col_extra_rel[c] = 5.0e-4;
+        for (idx, c) in ((pre_dim + 2)..total_dim).enumerate() {
+            col_extra_rel[c] = if idx % 3 == 0 {
+                CORE_PRE_ODD_EXTRA_RIDGE_REL
+            } else {
+                CORE_EVEN_VEFF_EXTRA_RIDGE_REL
+            };
         }
     }
 

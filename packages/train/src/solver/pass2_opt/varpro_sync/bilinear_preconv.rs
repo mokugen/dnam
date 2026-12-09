@@ -25,7 +25,7 @@ use basis_step::{
     solve_channel_joint_preconv_and_direct, sync_sibling_tier_overrides_preconv,
 };
 
-const MAX_BILINEAR_PRECONV_SWEEPS_SMALL: usize = 8;
+const MAX_BILINEAR_PRECONV_SWEEPS_SMALL: usize = 12;
 const MAX_BILINEAR_PRECONV_SWEEPS_LARGE: usize = 3;
 const BILINEAR_LARGE_FRAME_THRESHOLD: usize = 4_096;
 const BILINEAR_STRICT_IMPROVE_EPS: f64 = 1.0e-12;

@@ -5,8 +5,8 @@ mod tail_ridge;
 
 pub(crate) use tail_ridge::solve_ls_column_system;
 pub(super) use tail_ridge::{
-    build_fir_tail_ridge_rel, solve_ls_column_system_conditioned,
-    solve_ls_column_system_with_tail_ridge,
+    CORE_EVEN_VEFF_EXTRA_RIDGE_REL, CORE_PRE_ODD_EXTRA_RIDGE_REL,
+    build_core_and_fir_tail_ridge_rel, solve_ls_column_system_with_tail_ridge,
 };
 
 use crate::control::clamp::{MAX_GAIN_IDEMPOTENT, evaluate_readout_spectral_magnitudes};

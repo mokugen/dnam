@@ -26,10 +26,10 @@ use super::eval::Pass2EvalBuffers;
 use super::eval::{eval_model_pass2_audio, eval_model_pass2_audio_with_checkpoints};
 use super::theta::{TIER_FIR_TAPS, TIER_KAUTZ, TIER_QUADS};
 use basis::{
-    ChannelReadoutSol, append_fir_cols, append_kautz_cols, build_fir_tail_ridge_rel,
+    ChannelReadoutSol, append_fir_cols, append_kautz_cols, build_core_and_fir_tail_ridge_rel,
     clamp_direct_s2_and_resolve_tail_with_ridge, compute_inverse_rms_sample_weights_f32,
-    extract_kautz_basis_modes, scale_cols_in_place, solve_ls_column_system_conditioned,
-    solve_ls_column_system_with_tail_ridge, unpack_core_and_fir_sol,
+    extract_kautz_basis_modes, scale_cols_in_place, solve_ls_column_system_with_tail_ridge,
+    unpack_core_and_fir_sol,
 };
 
 /// Shared immutable context for periodic Pass-2 VarPro readout refreshes.
@@ -217,7 +217,7 @@ pub(in crate::solver::pass2_opt::varpro_sync) fn solve_channel_readouts_with_zer
             );
         }
         scale_cols_in_place(&mut base_feats, base_dim * m, &sw_f32);
-        let tail_ridge = build_fir_tail_ridge_rel(base_dim, feat_dim, active_fir);
+        let tail_ridge = build_core_and_fir_tail_ridge_rel(base_dim, feat_dim, n_rows, active_fir);
         let sol = solve_ls_column_system_with_tail_ridge(
             ctx.runner,
             &base_feats,
@@ -289,11 +289,13 @@ pub(in crate::solver::pass2_opt::varpro_sync) fn solve_channel_readouts_with_zer
     );
     let s1_dim = base_dim + s1_fir + 2 * active_k_indices.len();
     scale_cols_in_place(&mut base_feats, base_feat_len, &sw_f32);
-    let sol1 = solve_ls_column_system_conditioned(
+    let s1_tail_ridge = build_core_and_fir_tail_ridge_rel(base_dim, s1_dim, n_rows, s1_fir);
+    let sol1 = solve_ls_column_system_with_tail_ridge(
         ctx.runner,
         &base_feats,
         &tgts_f32,
         &base_anchors,
+        &s1_tail_ridge,
         m,
         s1_dim,
     )?;
@@ -329,7 +331,7 @@ pub(in crate::solver::pass2_opt::varpro_sync) fn solve_channel_readouts_with_zer
     );
     scale_cols_in_place(&mut base_feats, base_feat_len, &sw_f32);
     let s2_dim = base_dim + active_fir;
-    let tail_ridge = build_fir_tail_ridge_rel(base_dim, s2_dim, active_fir);
+    let tail_ridge = build_core_and_fir_tail_ridge_rel(base_dim, s2_dim, n_rows, active_fir);
     let sol2 = solve_ls_column_system_with_tail_ridge(
         ctx.runner,
         &base_feats,

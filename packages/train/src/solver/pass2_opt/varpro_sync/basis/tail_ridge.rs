@@ -14,10 +14,19 @@ const FIR_CORE_PRIMARY_TAPS: usize = 32;
 const FIR_TAIL_SPAN_F64: f64 = 96.0;
 const FIR_TAIL_BASE_RIDGE: f64 = 0.01;
 const FIR_TAIL_QUADRATIC_RIDGE: f64 = 0.19;
+pub(in super::super) const CORE_PRE_ODD_EXTRA_RIDGE_REL: f64 = 5.0e-4;
+pub(in super::super) const CORE_ODD_EXTRA_RIDGE_REL: f64 = 0.0;
+pub(in super::super) const CORE_EVEN_VEFF_EXTRA_RIDGE_REL: f64 = 2.0e-3;
 
 const _: () = assert!(FIR_CORE_PRIMARY_TAPS == 32);
 const _: () = assert!(FIR_TAIL_SPAN_F64 == 96.0);
 const _: () = assert!(FIR_TAIL_BASE_RIDGE > 0.0 && FIR_TAIL_QUADRATIC_RIDGE > 0.0);
+const _: () = assert!(
+    CORE_ODD_EXTRA_RIDGE_REL >= 0.0
+        && CORE_PRE_ODD_EXTRA_RIDGE_REL >= CORE_ODD_EXTRA_RIDGE_REL
+        && CORE_EVEN_VEFF_EXTRA_RIDGE_REL > CORE_PRE_ODD_EXTRA_RIDGE_REL
+        && CORE_EVEN_VEFF_EXTRA_RIDGE_REL < FIR_TAIL_BASE_RIDGE
+);
 
 fn is_within_readout_bounds(sol: &[f64]) -> bool {
     let mut l1_norm = 0.0_f64;
@@ -33,11 +42,7 @@ fn is_within_readout_bounds(sol: &[f64]) -> bool {
 /// Builds per-column extra relative diagonal ridge weights for `FIR` taps `>= 32` (`Full/Pro/Ultra`),
 /// returning an empty vector when `active_fir <= 32` (`Lite`) for zero overhead.
 #[must_use]
-pub(in super::super) fn build_fir_tail_ridge_rel(
-    fir_offset: usize,
-    total_dim: usize,
-    active_fir: usize,
-) -> Vec<f64> {
+fn build_fir_tail_ridge_rel(fir_offset: usize, total_dim: usize, active_fir: usize) -> Vec<f64> {
     if active_fir <= FIR_CORE_PRIMARY_TAPS || fir_offset >= total_dim {
         return Vec::new();
     }
@@ -46,6 +51,35 @@ pub(in super::super) fn build_fir_tail_ridge_rel(
     for tap in FIR_CORE_PRIMARY_TAPS..taps_cap {
         let frac = ((tap - (FIR_CORE_PRIMARY_TAPS - 1)) as f64) / FIR_TAIL_SPAN_F64;
         out[fir_offset + tap] = FIR_TAIL_BASE_RIDGE + FIR_TAIL_QUADRATIC_RIDGE * frac * frac;
+    }
+    out
+}
+
+/// Builds per-column extra relative diagonal ridge weights for direct `CoreQuad` readout
+/// triplets (`[odd, even, v_eff]`) plus `FIR` taps `>= 32`, keeping `direct_s2_u`,
+/// `direct_s2_hp`, and primary `FIR[0..32]` at base `1.0e-5` conditioning.
+#[must_use]
+pub(in super::super) fn build_core_and_fir_tail_ridge_rel(
+    base_dim: usize,
+    total_dim: usize,
+    n_rows: usize,
+    active_fir: usize,
+) -> Vec<f64> {
+    let mut out = build_fir_tail_ridge_rel(base_dim, total_dim, active_fir);
+    let core_end = (2 + 3 * n_rows).min(base_dim).min(total_dim);
+    if core_end <= 2 {
+        return out;
+    }
+    if out.is_empty() {
+        out.resize(total_dim, 0.0);
+    }
+    for col in 2..core_end {
+        let slot_idx = (col - 2) % 3;
+        out[col] = if slot_idx == 0 {
+            CORE_ODD_EXTRA_RIDGE_REL
+        } else {
+            CORE_EVEN_VEFF_EXTRA_RIDGE_REL
+        };
     }
     out
 }
@@ -70,7 +104,8 @@ pub(crate) fn solve_ls_column_system(
     )
 }
 
-pub(in super::super) fn solve_ls_column_system_conditioned(
+#[cfg(test)]
+fn solve_ls_column_system_conditioned(
     runner: &TrainRunner,
     feats: &[f32],
     tgts_f32: &[f32],
@@ -160,7 +195,7 @@ fn solve_ls_column_system_with_per_col_ridge(
     };
 
     let mut last_sol = vec![0.0_f64; feat_dim];
-    if per_col_rel > 0.0 && m >= 2_048 && m >= 12 * feat_dim {
+    if per_col_rel > 0.0 && m >= 12 * feat_dim {
         for &rel in &[per_col_rel, 1.0e-4, 1.0e-3, 1.0e-2, 1.0e-1, 1.0, 10.0] {
             let mut g_reg = gram.clone();
             for j in 0..feat_dim {
@@ -457,5 +492,124 @@ mod tests {
         );
         assert!((sol_reg[base_dim] - 0.60).abs() < 0.05);
         assert!((sol_reg[base_dim + 4] - 0.18).abs() < 0.05);
+    }
+
+    #[test]
+    fn test_core_and_fir_tail_ridge_recovers_asymmetric_even_and_suppresses_collinear_odd_leakage()
+    {
+        use core::f64::consts::TAU;
+
+        let runner = TrainRunner::cpu();
+        let sr = 48_000.0_f64;
+        let m = 2_048_usize;
+        let n_rows = 2_usize;
+        let active_fir = 32_usize;
+        let base_dim = 2 + 3 * n_rows;
+        let feat_dim = base_dim + active_fir;
+
+        let ridge = build_core_and_fir_tail_ridge_rel(base_dim, feat_dim, n_rows, active_fir);
+        assert_eq!(ridge.len(), feat_dim);
+        assert_eq!(ridge[0], 0.0);
+        assert_eq!(ridge[1], 0.0);
+        assert_eq!(ridge[2], CORE_ODD_EXTRA_RIDGE_REL);
+        assert_eq!(ridge[3], CORE_EVEN_VEFF_EXTRA_RIDGE_REL);
+        assert_eq!(ridge[4], CORE_EVEN_VEFF_EXTRA_RIDGE_REL);
+        assert_eq!(ridge[5], CORE_ODD_EXTRA_RIDGE_REL);
+        assert_eq!(ridge[6], CORE_EVEN_VEFF_EXTRA_RIDGE_REL);
+        assert_eq!(ridge[7], CORE_EVEN_VEFF_EXTRA_RIDGE_REL);
+        assert!(ridge[base_dim..].iter().all(|&v| v == 0.0));
+
+        let ridge_ext = build_core_and_fir_tail_ridge_rel(base_dim, base_dim + 64, n_rows, 64);
+        assert_eq!(ridge_ext[base_dim + 31], 0.0);
+        assert!(ridge_ext[base_dim + 32] >= FIR_TAIL_BASE_RIDGE);
+
+        let centers = crate::losses::canonical_ltas_33_centers_hz();
+        let dry: Vec<f64> = (0..m)
+            .map(|t| {
+                let sec = (t as f64) / sr;
+                centers
+                    .iter()
+                    .enumerate()
+                    .map(|(b, &fc)| 0.03 * (TAU * fc * sec + 0.19 * (b as f64)).sin())
+                    .sum()
+            })
+            .collect();
+        let hp: Vec<f64> = (0..m)
+            .map(|t| dry[t] - if t > 0 { 0.85 * dry[t - 1] } else { 0.0 })
+            .collect();
+        let odd0: Vec<f64> = dry.iter().map(|&x| (3.0 * x).tanh()).collect();
+        let even0_true: Vec<f64> = dry.iter().map(|&x| (2.5 * x).tanh().powi(2)).collect();
+        let veff0: Vec<f64> = dry.iter().map(|&x| 0.999 * x + 0.002 * x * x * x).collect();
+        let odd1: Vec<f64> = dry.iter().map(|&x| 0.998 * (3.0 * x).tanh()).collect();
+        let even1_collinear: Vec<f64> = (0..m)
+            .map(|t| {
+                let sec = (t as f64) / sr;
+                odd0[t] + 0.0008 * (TAU * 11_700.0 * sec).sin()
+            })
+            .collect();
+        let veff1: Vec<f64> = dry.iter().map(|&x| 0.997 * x - 0.001 * x * x * x).collect();
+
+        let make_feats = |even0_col: &[f64]| -> Vec<f32> {
+            let mut feats = Vec::with_capacity(feat_dim * m);
+            for col_slice in [
+                &dry[..],
+                &hp[..],
+                &odd0[..],
+                even0_col,
+                &veff0[..],
+                &odd1[..],
+                &even1_collinear[..],
+                &veff1[..],
+            ] {
+                feats.extend(col_slice.iter().map(|&v| v as f32));
+            }
+            for k in 0..active_fir {
+                feats.extend((0..m).map(|t| if t >= k { dry[t - k] as f32 } else { 0.0 }));
+            }
+            feats
+        };
+        let anchors: Vec<(usize, f64)> = (0..feat_dim).map(|j| (j, 0.0)).collect();
+
+        // 1) Purely odd target with near-collinear even/v_eff columns: stays strongly suppressed.
+        let mut odd_even0 = even1_collinear.clone();
+        for (t, v) in odd_even0.iter_mut().enumerate() {
+            *v = 0.999 * odd0[t] + 0.0005 * (((t as f64) * 0.37).cos());
+        }
+        let feats_odd = make_feats(&odd_even0);
+        let odd_tgts: Vec<f32> = (0..m)
+            .map(|t| (0.55 * dry[t] + 0.40 * odd0[t] + 0.0003 * ((t as f64) * 0.71).sin()) as f32)
+            .collect();
+        let sol_odd = solve_ls_column_system_with_tail_ridge(
+            &runner, &feats_odd, &odd_tgts, &anchors, &ridge, m, feat_dim,
+        )
+        .unwrap();
+        let max_even_odd_tgt = sol_odd[3].abs().max(sol_odd[6].abs());
+        assert!(
+            max_even_odd_tgt < 0.05,
+            "purely odd target must keep collinear even weights small (got max={max_even_odd_tgt:.6})"
+        );
+
+        // 2) True asymmetric even target: recovers > 99.5% of the true even readout weight.
+        let feats_asym = make_feats(&even0_true);
+        let asym_w_even = 0.35_f64;
+        let asym_tgts: Vec<f32> = (0..m)
+            .map(|t| (0.60 * dry[t] + 0.25 * odd0[t] + asym_w_even * even0_true[t]) as f32)
+            .collect();
+        let sol_asym = solve_ls_column_system_with_tail_ridge(
+            &runner,
+            &feats_asym,
+            &asym_tgts,
+            &anchors,
+            &ridge,
+            m,
+            feat_dim,
+        )
+        .unwrap();
+        let rec_ratio = sol_asym[3] / asym_w_even;
+        assert!(
+            rec_ratio > 0.995 && rec_ratio < 1.005,
+            "asymmetric target must recover > 99.5% true even weight (got ratio={rec_ratio:.6}, sol={:.6})",
+            sol_asym[3]
+        );
     }
 }
