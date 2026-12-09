@@ -22,6 +22,7 @@ use super::super::certify::{
     render_all_tiers_with_scratch, render_single_tier_with_scratch, scale_raw_render_in_place_f32,
 };
 use super::super::pack::encode_model_to_dnam_bin;
+use super::align::try_snap_prev_wire_f32_delta_band;
 use super::uatt_check::{TierUattSummaries, UattPairCheckers, pair_monotone_from_summaries};
 
 pub(super) const TIERS: [Tier; 4] = [Tier::Lite, Tier::Full, Tier::Pro, Tier::Ultra];
@@ -264,40 +265,6 @@ pub(super) fn zero_tier_tiles_and_transport(model: &mut SonaModelF64, tier_idx: 
     model.transport_quads[tier_idx].input_gains = [0.0; 4];
     model.transport_quads[tier_idx].wet_tap_l = [0.0; 4];
     model.transport_quads[tier_idx].wet_tap_r = [0.0; 4];
-}
-
-/// When every upper tier (`1..=3`) falls back to `Lite`, aligns the shared `F32` convolver prefix
-/// (`fir[..32]`, `kautz[..8]`) and restores unsnapped `ov0` copies on `tier_overrides[1..=3]`
-/// (zeroed above `Lite`) so `SONA_META_CONVOLVER_PREFIX_OVERRIDES` clears cleanly and `Full..Ultra`
-/// match `Lite` bit-for-bit without `fp16` quantization loss.
-pub(super) fn align_all_upper_tiers_to_lite_f32_prefix(
-    model: &mut SonaModelF64,
-    ov0: &TierReadoutPrefixF64,
-) {
-    let lite_firs = TIER_FIR_TAPS[0];
-    let lite_kautz = TIER_KAUTZ_COUNTS[0];
-    model.fir_l[..lite_firs].copy_from_slice(&ov0.fir_l[..lite_firs]);
-    model.fir_r[..lite_firs].copy_from_slice(&ov0.fir_r[..lite_firs]);
-    for (k, kz) in model.kautz.iter_mut().enumerate().take(lite_kautz) {
-        kz.b_gamma = ov0.kautz_b_gamma[k];
-        kz.c_re_l = ov0.kautz_c_re_l[k];
-        kz.c_im_l = ov0.kautz_c_im_l[k];
-        kz.c_re_r = ov0.kautz_c_re_r[k];
-        kz.c_im_r = ov0.kautz_c_im_r[k];
-    }
-    for (ti, slot) in model.tier_overrides.iter_mut().enumerate().skip(1) {
-        let mut copy = ov0.clone();
-        for lane in &mut copy.w_ro[TIER_LANE_COUNTS[ti]..] {
-            *lane = [0.0; 12];
-        }
-        copy.fir_l[lite_firs..].fill(0.0);
-        copy.fir_r[lite_firs..].fill(0.0);
-        copy.kautz_c_re_l[lite_kautz..].fill(0.0);
-        copy.kautz_c_im_l[lite_kautz..].fill(0.0);
-        copy.kautz_c_re_r[lite_kautz..].fill(0.0);
-        copy.kautz_c_im_r[lite_kautz..].fill(0.0);
-        *slot = Some(Box::new(copy));
-    }
 }
 
 #[cfg(test)]
@@ -551,66 +518,6 @@ pub(super) fn apply_dirty_eval_and_update(
             acc.uatt_ok = pair_monotone_from_summaries(prev_sums);
         }
         commit_dirty_eval(&mut acc.state, res)?;
-    }
-    Ok(())
-}
-
-/// When `t in 2..=3` still violates `pair_monotone[t]` or `uatt_ok[t]` after zero-fallback while
-/// `SONA_META_CONVOLVER_PREFIX_OVERRIDES` is active, snaps only tier `t - 1`'s own wire-`F32`
-/// delta band (`t == 2`: Full; `t == 3`: Pro), re-evaluates affected tiers, and commits iff
-/// `(t - 1, t)` satisfy pair monotonicity without regressing upper tiers `u > t`.
-pub(super) fn try_snap_prev_wire_f32_delta_band(
-    model: &mut SonaModelF64,
-    t: usize,
-    acc: &mut MonotoneCheckAcc<'_>,
-) -> Result<(), TrainError> {
-    if !(t == 2 || t == 3) {
-        return Ok(());
-    }
-    let (emit_ov, _skip_full, skip_pro) = super::super::pack::resolve_prefix_override_flags(model);
-    if !emit_ov || (t == 2 && skip_pro) {
-        return Ok(());
-    }
-    let use_isolate = t < 3 && (t + 1..=3).any(|u| model.tier_overrides[u].is_none());
-    let cleared_shared_tiles_or_transport =
-        !use_isolate && t < 3 && has_nonzero_tier_tiles_or_transport(model, t);
-    let prev_model = model.clone();
-    if !super::super::certify::snap_prev_tier_delta_fp16_band(model, t) {
-        return Ok(());
-    }
-    let mut retry_mask = (1_u8 << (t - 1)) | (1_u8 << t);
-    for u in (t + 1)..=3 {
-        if cleared_shared_tiles_or_transport || model.tier_overrides[u].is_none() {
-            retry_mask |= 1_u8 << u;
-        }
-    }
-    let res = re_eval_dirty_tiers_no_reanchor(model, acc.eval, &acc.state, retry_mask)?;
-    let mut cand_sums = acc.uatt_sums.clone();
-    if let (Some(chk), Some(sums)) = (acc.checkers, cand_sums.as_mut()) {
-        for (ti, slot) in res.dirty_renders.iter().enumerate() {
-            if let Some(render) = slot.as_ref() {
-                sums[ti] = chk.evaluate_tier(ti, render)?;
-            }
-        }
-    }
-    let cand_uatt_ok = cand_sums
-        .as_ref()
-        .map_or([true; 4], pair_monotone_from_summaries);
-    let upper_tiers_non_regressing = ((t + 1)..=3).all(|u| {
-        let was_ok = acc.state.cert.pair_monotone[u] && acc.uatt_ok[u];
-        !was_ok || (res.cert.pair_monotone[u] && cand_uatt_ok[u])
-    });
-    let accept = res.cert.pair_monotone[t - 1]
-        && res.cert.pair_monotone[t]
-        && cand_uatt_ok[t - 1]
-        && cand_uatt_ok[t]
-        && upper_tiers_non_regressing;
-    if accept {
-        acc.uatt_sums = cand_sums;
-        acc.uatt_ok = cand_uatt_ok;
-        commit_dirty_eval(&mut acc.state, res)?;
-    } else {
-        *model = prev_model;
     }
     Ok(())
 }

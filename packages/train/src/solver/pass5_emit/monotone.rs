@@ -2,6 +2,7 @@
 //! fail-safe preserving lower tiers `0..t` (`Lite` immutable) and avoiding post-fallback LUFS
 //! re-anchoring (`SPEC.md` §3.5, `ADR-0029` Pillar 4).
 
+mod align;
 mod helpers;
 mod uatt_check;
 
@@ -10,10 +11,13 @@ use crate::losses::is_tier_pair_monotone;
 
 use super::super::model::SonaModelF64;
 use super::certify::{has_prefix_overrides, zero_tier_delta_weights};
+use align::{
+    align_all_upper_tiers_to_lite_f32_prefix, align_upper_tiers_to_full_prefix,
+    try_snap_prev_wire_f32_delta_band,
+};
 pub(super) use helpers::isolate_tier_delta_zero_to_prev_prefix;
 use helpers::{
-    MonotoneCheckAcc, align_all_upper_tiers_to_lite_f32_prefix, apply_dirty_eval_and_update,
-    has_nonzero_tier_tiles_or_transport, try_snap_prev_wire_f32_delta_band,
+    MonotoneCheckAcc, apply_dirty_eval_and_update, has_nonzero_tier_tiles_or_transport,
     try_zero_tier_tiles_and_transport,
 };
 pub(super) use helpers::{MonotoneEvalCtx, MonotoneState, re_eval_with_ctx};
@@ -59,7 +63,9 @@ pub(super) fn enforce_monotone_tiers_non_destructive(
         }
         fell_back[t] = true;
         let had_prefix_overrides = has_prefix_overrides(model);
-        let use_isolate = t < 3 && (t + 1..=3).any(|u| model.tier_overrides[u].is_none());
+        let use_isolate = t < 3
+            && (model.tier_overrides[t - 1].is_none()
+                || (t + 1..=3).any(|u| model.tier_overrides[u].is_none()));
         let cleared_shared_tiles_or_transport =
             !use_isolate && t < 3 && has_nonzero_tier_tiles_or_transport(model, t);
         if use_isolate {
@@ -107,6 +113,15 @@ pub(super) fn enforce_monotone_tiers_non_destructive(
         let lite_trim = model.tier_gain_trim[0];
         model.tier_gain_trim[1..].fill(lite_trim);
         apply_dirty_eval_and_update(model, 0b1110, false, &mut acc)?;
+    } else if fell_back == [false, false, true, true]
+        && !(acc.state.cert.pair_monotone[2]
+            && acc.uatt_ok[2]
+            && acc.state.cert.pair_monotone[3]
+            && acc.uatt_ok[3])
+        && let Some(ov1) = model.tier_overrides[1].as_deref().cloned()
+    {
+        align_upper_tiers_to_full_prefix(model, &ov1);
+        apply_dirty_eval_and_update(model, 0b1100, false, &mut acc)?;
     }
 
     for t in 1..4 {
@@ -126,7 +141,7 @@ mod tests {
     use crate::perceptual::uatt::RepeatabilityBaseline;
     use helpers::{materialize_tier_overrides, re_eval};
 
-    fn run_monotone_test(
+    pub(super) fn run_monotone_test(
         model: &mut SonaModelF64,
         in_l: &[f64],
         in_r: &[f64],
@@ -527,7 +542,7 @@ mod tests {
         );
     }
 
-    fn test_multitone_signal(n: usize, sr: f64) -> Vec<f64> {
+    pub(super) fn test_multitone_signal(n: usize, sr: f64) -> Vec<f64> {
         let tau = core::f64::consts::TAU;
         let centers = crate::losses::ltas::canonical_ltas_33_centers_hz();
         (0..n)

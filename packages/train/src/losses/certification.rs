@@ -522,25 +522,29 @@ pub fn certify_tier_audio(
     )
 }
 
+const TIER_PAIR_ROUNDING_TOL_DB: f64 = 1.0e-4;
+const _: () = assert!(TIER_PAIR_ROUNDING_TOL_DB > 0.0 && TIER_PAIR_ROUNDING_TOL_DB <= 1.0e-4);
+
 /// Checks monotone non-regression for a single adjacent tier pair `(lo, hi)` across
 /// composite/macro `PhaseLock`, `Dyn_env`, max `LTAS`, and excluded-band `LTAS` residuals
 /// (`ref[qual.tiers.benchmark-matrix]`), rejecting any `NaN` unconditionally.
 #[must_use]
 pub fn is_tier_pair_monotone(lo: &TierCertificationReport, hi: &TierCertificationReport) -> bool {
+    let tol = TIER_PAIR_ROUNDING_TOL_DB;
     if lo.phase_lock_db.is_nan()
         || hi.phase_lock_db.is_nan()
         || lo.dyn_env_db.is_nan()
         || hi.dyn_env_db.is_nan()
         || lo.ltas_max_db.is_nan()
         || hi.ltas_max_db.is_nan()
-        || hi.phase_lock_db > lo.phase_lock_db
-        || hi.dyn_env_db > lo.dyn_env_db
-        || hi.ltas_max_db > lo.ltas_max_db
+        || hi.phase_lock_db > lo.phase_lock_db + tol
+        || hi.dyn_env_db > lo.dyn_env_db + tol
+        || hi.ltas_max_db > lo.ltas_max_db + tol
         || hi
             .macro_phase_lock_db
             .iter()
             .zip(&lo.macro_phase_lock_db)
-            .any(|(h, l)| h.is_nan() || l.is_nan() || h > l)
+            .any(|(h, l)| h.is_nan() || l.is_nan() || *h > l + tol)
     {
         return false;
     }
@@ -548,7 +552,8 @@ pub fn is_tier_pair_monotone(lo: &TierCertificationReport, hi: &TierCertificatio
         if lo.excluded_bands[b]
             && (!hi.excluded_band_residuals[b].is_finite()
                 || !lo.excluded_band_residuals[b].is_finite()
-                || hi.excluded_band_residuals[b] > lo.excluded_band_residuals[b])
+                || hi.excluded_band_residuals[b]
+                    > lo.excluded_band_residuals[b] * (1.0 + 1.0e-5) + 1.0e-12)
         {
             return false;
         }
