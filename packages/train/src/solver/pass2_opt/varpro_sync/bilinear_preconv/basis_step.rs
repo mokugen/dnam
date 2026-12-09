@@ -349,7 +349,10 @@ pub(super) fn solve_channel_joint_preconv_and_direct(
     })
 }
 
-fn ensure_tier_override(model: &mut SonaModelF64, ti: usize) -> &mut TierReadoutPrefixF64 {
+pub(super) fn ensure_tier_override(
+    model: &mut SonaModelF64,
+    ti: usize,
+) -> &mut TierReadoutPrefixF64 {
     if model.tier_overrides[ti].is_none() {
         model.tier_overrides[ti] = Some(Box::new(TierReadoutPrefixF64 {
             pre_conv_u_gain: model.pre_conv_u_gain,
@@ -478,6 +481,23 @@ pub(super) fn apply_preconv_step_with_gauge_norm(
         }
         model.fir_l[..active_fir].copy_from_slice(&ovr_fir_l[..active_fir]);
         model.fir_r[..active_fir].copy_from_slice(&ovr_fir_r[..active_fir]);
+    }
+}
+
+pub(super) fn sync_sibling_tier_overrides_preconv(model: &mut SonaModelF64, lite_rows: usize) {
+    let pre_u = model.pre_conv_u_gain;
+    let pre_hp = model.pre_conv_hp_gain;
+    let mut pre_rows = [[0.0_f64; 6]; 16];
+    let rows = lite_rows.min(16);
+    for (r, dst) in pre_rows[..rows].iter_mut().enumerate() {
+        dst.copy_from_slice(&model.w_ro[r][0..6]);
+    }
+    for ovr in model.tier_overrides.iter_mut().flatten() {
+        ovr.pre_conv_u_gain = pre_u;
+        ovr.pre_conv_hp_gain = pre_hp;
+        for (r, src) in pre_rows[..rows].iter().enumerate() {
+            ovr.w_ro[r][0..6].copy_from_slice(src);
+        }
     }
 }
 

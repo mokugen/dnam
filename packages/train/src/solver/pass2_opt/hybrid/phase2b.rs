@@ -90,8 +90,8 @@ pub(super) fn run_phase2b_progressive_adamw(
     let initial_snapshot = model.clone();
 
     let adamw_cfg = AdamWConfig {
-        lr_max: if use_joint { 3.5e-2 } else { 1.25e-2 },
-        lr_min: if use_joint { 2.0e-3 } else { 3.0e-4 },
+        lr_max: if use_joint { 1.6e-2 } else { 1.25e-2 },
+        lr_min: if use_joint { 1.0e-3 } else { 3.0e-4 },
         warmup_steps: (total_steps / 10).min(4),
         beta1: 0.9,
         beta2: 0.999,

@@ -22,7 +22,7 @@ use super::{
 use basis_step::{
     ChannelPreconvStepSol, JointPreconvSolveSpec, apply_preconv_step_with_gauge_norm,
     extract_channel_basis_1x, has_active_core_nonlinearity, restore_top_level_preconv,
-    solve_channel_joint_preconv_and_direct,
+    solve_channel_joint_preconv_and_direct, sync_sibling_tier_overrides_preconv,
 };
 
 const MAX_BILINEAR_PRECONV_SWEEPS_SMALL: usize = 8;
@@ -73,12 +73,16 @@ pub(super) fn try_bilinear_preconv_varpro(
         || start_view.pre_conv_u_gain[1].abs() > 1.0e-6
         || start_view.pre_conv_hp_gain[0].abs() > 1.0e-6
         || start_view.pre_conv_hp_gain[1].abs() > 1.0e-6;
+    let start_pre_u_large = start_view.pre_conv_u_gain[0].abs() >= 0.25
+        || start_view.pre_conv_u_gain[1].abs() >= 0.25
+        || start_view.pre_conv_hp_gain[0].abs() >= 0.25
+        || start_view.pre_conv_hp_gain[1].abs() >= 0.25;
     let start_pre_w_sq: f64 = start_view.w_ro[..lite_rows]
         .iter()
         .flat_map(|row| row[..6].iter())
         .map(|&v| v * v)
         .sum();
-    if !start_pre_u_active || start_pre_w_sq > 1.0e-6 {
+    if !(start_pre_u_large || (start_pre_u_active && start_pre_w_sq <= 1.0e-6)) {
         return Ok(None);
     }
     if !has_active_core_nonlinearity(&start_view, base_buf, q_count) {
@@ -109,7 +113,10 @@ pub(super) fn try_bilinear_preconv_varpro(
     let (start_fir_l, start_fir_r) =
         resolve_host_fir_kernels(&start_view, active_fir, q_count, sr_base);
     let start_fir_norm_sq: f64 = start_fir_l.iter().chain(&start_fir_r).map(|&v| v * v).sum();
-    let mut work_model = if start_fir_norm_sq > 1.0e-12 {
+    if start_fir_norm_sq < 0.02 && start_pre_w_sq > 1.0e-6 {
+        return Ok(None);
+    }
+    let work_model = if start_fir_norm_sq > 1.0e-12 {
         Box::new(start_model.clone())
     } else {
         let (base_fir_l, base_fir_r) =
@@ -150,9 +157,9 @@ pub(super) fn try_bilinear_preconv_varpro(
     };
 
     let sync_pre_conv = ti == 0 || sync_top_level || base_model.tier_overrides[0].is_none();
-    let mut best_loss = cur_best_loss.min(prev_loss);
+    let entry_best_loss = cur_best_loss.min(prev_loss);
+    let mut best_loss = entry_best_loss;
     let mut best_model: Option<Box<SonaModelF64>> = None;
-    let mut core_only_phase = false;
 
     let base_w_ro_sq: f64 = {
         let bv = materialize_tier_view(base_model, ti);
@@ -177,172 +184,169 @@ pub(super) fn try_bilinear_preconv_varpro(
         MAX_BILINEAR_PRECONV_SWEEPS_SMALL
     };
 
-    for sweep in 0..max_sweeps {
-        let cur_view = Box::new(materialize_tier_view(&work_model, ti));
+    let run_sweep_step = |cur_model: &SonaModelF64,
+                          include_pre_u_hp: bool|
+     -> Result<(f64, Box<SonaModelF64>, bool), TrainError> {
+        let cur_view = Box::new(materialize_tier_view(cur_model, ti));
         let dry_mix = sanitize_unit_f64(cur_view.tank_dry_mix, -2.0, 2.0, 1.0);
         let (eff_fir_l, eff_fir_r) =
             resolve_host_fir_kernels(&cur_view, active_fir, q_count, sr_base);
         let fir_sq: f64 = eff_fir_l.iter().chain(&eff_fir_r).map(|&v| v * v).sum();
         if fir_sq <= 1.0e-12 {
-            break;
+            return Ok((f64::INFINITY, Box::new(cur_model.clone()), true));
         }
-
-        let try_sweep = |include_pre_u_hp: bool,
-                         include_dir_core: bool|
-         -> Result<(f64, Box<SonaModelF64>), TrainError> {
-            let sol_l = solve_channel_joint_preconv_and_direct(&JointPreconvSolveSpec {
+        let sol_l = solve_channel_joint_preconv_and_direct(&JointPreconvSolveSpec {
+            ctx,
+            view: &cur_view,
+            basis: &basis_l,
+            eff_fir: &eff_fir_l,
+            sw_f32: &sw_f32,
+            tgts_f32: &tgts_l_f32,
+            w_eff,
+            n_eff,
+            dry_mix,
+            q_count,
+            is_right: false,
+            include_pre_u_hp,
+            include_dir_core: true,
+        })?;
+        let sol_r = if let Some(ref br) = basis_r {
+            solve_channel_joint_preconv_and_direct(&JointPreconvSolveSpec {
                 ctx,
                 view: &cur_view,
-                basis: &basis_l,
-                eff_fir: &eff_fir_l,
+                basis: br,
+                eff_fir: &eff_fir_r,
                 sw_f32: &sw_f32,
-                tgts_f32: &tgts_l_f32,
+                tgts_f32: &tgts_r_f32,
                 w_eff,
                 n_eff,
                 dry_mix,
                 q_count,
-                is_right: false,
+                is_right: true,
                 include_pre_u_hp,
-                include_dir_core,
-            })?;
-            let sol_r = if let Some(ref br) = basis_r {
-                solve_channel_joint_preconv_and_direct(&JointPreconvSolveSpec {
-                    ctx,
-                    view: &cur_view,
-                    basis: br,
-                    eff_fir: &eff_fir_r,
-                    sw_f32: &sw_f32,
-                    tgts_f32: &tgts_r_f32,
-                    w_eff,
-                    n_eff,
-                    dry_mix,
-                    q_count,
-                    is_right: true,
-                    include_pre_u_hp,
-                    include_dir_core,
-                })?
-            } else {
-                ChannelPreconvStepSol {
-                    pre_u: sol_l.pre_u,
-                    pre_hp: sol_l.pre_hp,
-                    pre_w_ro: sol_l.pre_w_ro.clone(),
-                    dir_u: sol_l.dir_u,
-                    dir_hp: sol_l.dir_hp,
-                    dir_w_ro: sol_l.dir_w_ro.clone(),
-                }
-            };
-
-            let mut cand_model = work_model.clone();
-            apply_preconv_step_with_gauge_norm(
-                &mut cand_model,
-                &sol_l,
-                &sol_r,
-                ti,
-                active_fir,
-                q_count,
-                sync_top_level,
-            );
-            let cand_view = Box::new(materialize_tier_view(&cand_model, ti));
-            let (pre_conv_l, pre_conv_r) =
-                reconstruct_pre_conv_stereo(&cand_view, base_buf, q_count);
-
-            let ro_l = solve_channel_readouts(ctx, &cand_view, base_buf, &pre_conv_l, false, ti)?;
-            let ro_r = if mono_identical {
-                ro_l.clone()
-            } else {
-                solve_channel_readouts(ctx, &cand_view, base_buf, &pre_conv_r, true, ti)?
-            };
-
-            let mut step_c_model = cand_model;
-            apply_readout_solution(
-                &mut step_c_model,
-                &cand_view,
-                ti,
-                (&ro_l, &ro_r),
-                sync_top_level,
-                1.0,
-            );
-            if !sync_pre_conv {
-                restore_top_level_preconv(&mut step_c_model, &work_model, lite_rows);
+                include_dir_core: true,
+            })?
+        } else {
+            ChannelPreconvStepSol {
+                pre_u: sol_l.pre_u,
+                pre_hp: sol_l.pre_hp,
+                pre_w_ro: sol_l.pre_w_ro.clone(),
+                dir_u: sol_l.dir_u,
+                dir_hp: sol_l.dir_hp,
+                dir_w_ro: sol_l.dir_w_ro.clone(),
             }
-
-            let step_c_view = Box::new(materialize_tier_view(&step_c_model, ti));
-            let (pred_c_l, pred_c_r) = eval_post_core_linear_pred_from_buf(
-                &step_c_view,
-                base_buf,
-                (&pre_conv_l, &pre_conv_r),
-                q_count,
-            );
-            let loss_c = ctx
-                .loss_eval
-                .eval_and_adjoint(&pred_c_l, &pred_c_r, &ctx.weights, None, None)?
-                .total;
-
-            Ok((loss_c, step_c_model))
         };
 
-        let include_pre_u_hp = !core_only_phase;
-        let (mut chosen_loss, mut chosen_model) = try_sweep(include_pre_u_hp, true)?;
-        if sweep == 0
-            && (cur_view.pre_conv_u_gain[0].abs() > 1.0e-4
-                || cur_view.pre_conv_u_gain[1].abs() > 1.0e-4)
-        {
-            let (core_only_loss, core_only_model) = try_sweep(false, true)?;
-            if core_only_loss.is_finite()
-                && (!chosen_loss.is_finite() || core_only_loss < chosen_loss)
-            {
-                chosen_loss = core_only_loss;
-                chosen_model = core_only_model;
-                core_only_phase = true;
-            }
+        let mut cand_model = Box::new(cur_model.clone());
+        apply_preconv_step_with_gauge_norm(
+            &mut cand_model,
+            &sol_l,
+            &sol_r,
+            ti,
+            active_fir,
+            q_count,
+            sync_top_level,
+        );
+        let cand_view = Box::new(materialize_tier_view(&cand_model, ti));
+        let (pre_conv_l, pre_conv_r) = reconstruct_pre_conv_stereo(&cand_view, base_buf, q_count);
+
+        let ro_l = solve_channel_readouts(ctx, &cand_view, base_buf, &pre_conv_l, false, ti)?;
+        let ro_r = if mono_identical {
+            ro_l.clone()
+        } else {
+            solve_channel_readouts(ctx, &cand_view, base_buf, &pre_conv_r, true, ti)?
+        };
+
+        let mut step_c_model = cand_model;
+        apply_readout_solution(
+            &mut step_c_model,
+            &cand_view,
+            ti,
+            (&ro_l, &ro_r),
+            sync_top_level,
+            1.0,
+        );
+        if sync_pre_conv {
+            sync_sibling_tier_overrides_preconv(&mut step_c_model, lite_rows);
+        } else {
+            restore_top_level_preconv(&mut step_c_model, cur_model, lite_rows);
         }
 
-        let cand_w_ro_sq: f64 = {
-            let cv = Box::new(materialize_tier_view(&chosen_model, ti));
-            cv.w_ro[..(q_count * 4)]
-                .iter()
-                .flat_map(|r| r.iter())
-                .map(|&v| v * v)
-                .sum()
-        };
-        let cand_fir_sq: f64 = {
-            let cv = Box::new(materialize_tier_view(&chosen_model, ti));
-            cv.fir_l[..active_fir]
-                .iter()
-                .chain(&cv.fir_r[..active_fir])
-                .map(|&v| v * v)
-                .sum()
-        };
-        let rel_vs_best = if best_loss.is_finite() && best_loss > 1.0e-12 {
-            (best_loss - chosen_loss) / best_loss
-        } else {
-            0.0
-        };
-        let norm_blowup = (cand_w_ro_sq > 8.0 * base_w_ro_sq.max(0.25) + 4.0
-            || cand_fir_sq > 4.0 * base_fir_l2_sq.max(0.25) + 0.5)
-            && rel_vs_best < 0.15;
+        let step_c_view = Box::new(materialize_tier_view(&step_c_model, ti));
+        let (pred_c_l, pred_c_r) = eval_post_core_linear_pred_from_buf(
+            &step_c_view,
+            base_buf,
+            (&pre_conv_l, &pre_conv_r),
+            q_count,
+        );
+        let loss_c = ctx
+            .loss_eval
+            .eval_and_adjoint(&pred_c_l, &pred_c_r, &ctx.weights, None, None)?
+            .total;
 
-        if !norm_blowup
-            && chosen_loss.is_finite()
-            && chosen_loss + BILINEAR_STRICT_IMPROVE_EPS < best_loss
-            && chosen_loss + BILINEAR_STRICT_IMPROVE_EPS < prev_loss
-        {
-            let rel_gain = (best_loss - chosen_loss) / best_loss.max(1.0e-12);
-            best_loss = chosen_loss;
-            work_model = chosen_model.clone();
-            best_model = Some(chosen_model);
-            if core_only_phase {
-                if rel_gain < 5.0e-3 || sweep >= 3 {
-                    core_only_phase = false;
-                }
-            } else if rel_gain < BILINEAR_EARLY_STOP_REL {
+        Ok((loss_c, step_c_model, false))
+    };
+
+    let mut run_chain = |include_pre_u_hp: bool| -> Result<(), TrainError> {
+        let mut chain_model = work_model.clone();
+        let mut chain_best = entry_best_loss;
+        for sweep in 0..max_sweeps {
+            let (chosen_loss, chosen_model, fir_empty) =
+                run_sweep_step(&chain_model, include_pre_u_hp)?;
+            if fir_empty || !chosen_loss.is_finite() {
                 break;
             }
-        } else if core_only_phase {
-            core_only_phase = false;
-        } else {
-            break;
+            let cand_w_ro_sq: f64 = {
+                let cv = Box::new(materialize_tier_view(&chosen_model, ti));
+                cv.w_ro[..(q_count * 4)]
+                    .iter()
+                    .flat_map(|r| r.iter())
+                    .map(|&v| v * v)
+                    .sum()
+            };
+            let cand_fir_sq: f64 = {
+                let cv = Box::new(materialize_tier_view(&chosen_model, ti));
+                cv.fir_l[..active_fir]
+                    .iter()
+                    .chain(&cv.fir_r[..active_fir])
+                    .map(|&v| v * v)
+                    .sum()
+            };
+            let rel_vs_entry = if entry_best_loss.is_finite() && entry_best_loss > 1.0e-12 {
+                (entry_best_loss - chosen_loss) / entry_best_loss
+            } else {
+                0.0
+            };
+            let norm_blowup = (cand_w_ro_sq > 8.0 * base_w_ro_sq.max(0.25) + 4.0
+                || cand_fir_sq > 4.0 * base_fir_l2_sq.max(0.25) + 0.5)
+                && rel_vs_entry < 0.15;
+            if norm_blowup {
+                break;
+            }
+            if chosen_loss + BILINEAR_STRICT_IMPROVE_EPS < best_loss
+                && chosen_loss + BILINEAR_STRICT_IMPROVE_EPS < prev_loss
+            {
+                best_loss = chosen_loss;
+                best_model = Some(chosen_model.clone());
+            }
+            let rel_gain = (chain_best - chosen_loss) / chain_best.max(1.0e-12);
+            if chosen_loss + BILINEAR_STRICT_IMPROVE_EPS < chain_best || sweep == 0 {
+                chain_best = chain_best.min(chosen_loss);
+                chain_model = chosen_model;
+                if sweep > 0 && rel_gain < BILINEAR_EARLY_STOP_REL {
+                    break;
+                }
+            } else {
+                break;
+            }
         }
+        Ok(())
+    };
+
+    run_chain(true)?;
+    if work_model.pre_conv_u_gain[0].abs() > 1.0e-4 || work_model.pre_conv_u_gain[1].abs() > 1.0e-4
+    {
+        run_chain(false)?;
     }
 
     Ok(best_model.map(|m| (best_loss, m)))
@@ -466,6 +470,66 @@ mod tests {
                 assert_eq!(row[2 * p], row[2 * p + 1], "L != R readout pair {p}");
             }
         }
+
+        // Also escape the pre_conv_u_gain=1.0 trap when w_ro[..][0..6] already has active
+        // non-zero AdamW weights (`start_pre_w_sq > 1e-6`, as occurs on every Phase 2B refresh).
+        let mut active_wro_model = SonaModelF64::new(sr);
+        active_wro_model.active_fir_taps = 32;
+        active_wro_model.core_quads[0] = oracle.core_quads[0];
+        active_wro_model.pre_conv_u_gain = [1.0, 1.0];
+        active_wro_model.fir_l[0] = 0.6;
+        active_wro_model.fir_r[0] = 0.6;
+        active_wro_model.w_ro[0][0] = 0.05;
+        active_wro_model.w_ro[0][1] = 0.05;
+        let _ = basis_step::ensure_tier_override(&mut active_wro_model, 0);
+        let _ = basis_step::ensure_tier_override(&mut active_wro_model, 1);
+        assert!(refresh_tier_readouts_varpro(&ctx, &mut active_wro_model, 0, true).unwrap());
+        let active_buf =
+            eval_model_pass2_audio(&runner, &active_wro_model, &in_l, &in_r, 4).unwrap();
+        let active_pl_db = loss_eval
+            .eval_and_adjoint(
+                &active_buf.pred_l,
+                &active_buf.pred_r,
+                &ctx.weights,
+                None,
+                None,
+            )
+            .unwrap()
+            .phase_lock_db();
+        assert!(
+            active_pl_db <= -40.0 && active_wro_model.pre_conv_u_gain[0].abs() < 0.1,
+            "expected bilinear pre_conv escape with active w_ro, got pl={active_pl_db:.2} dB pre_conv_u={:?}",
+            active_wro_model.pre_conv_u_gain
+        );
+        let ovr0 = active_wro_model.tier_overrides[0].as_deref().unwrap();
+        let ovr1 = active_wro_model.tier_overrides[1].as_deref().unwrap();
+        assert_eq!(ovr0.pre_conv_u_gain, active_wro_model.pre_conv_u_gain);
+        assert_eq!(ovr1.pre_conv_u_gain, active_wro_model.pre_conv_u_gain);
+        assert_eq!(ovr0.pre_conv_hp_gain, active_wro_model.pre_conv_hp_gain);
+        assert_eq!(ovr1.pre_conv_hp_gain, active_wro_model.pre_conv_hp_gain);
+        for row in 0..16 {
+            assert_eq!(ovr0.w_ro[row][0..6], active_wro_model.w_ro[row][0..6]);
+            assert_eq!(ovr1.w_ro[row][0..6], active_wro_model.w_ro[row][0..6]);
+        }
+
+        // When ti > 0 && !sync_top_level (and tier_overrides[0] exists), top-level & tier_overrides[0] stay untouched.
+        let mut isolated_full = SonaModelF64::new(sr);
+        isolated_full.active_fir_taps = 32;
+        isolated_full.core_quads[0] = oracle.core_quads[0];
+        isolated_full.pre_conv_u_gain = [1.0, 1.0];
+        isolated_full.fir_l[0] = 0.6;
+        isolated_full.fir_r[0] = 0.6;
+        let _ = basis_step::ensure_tier_override(&mut isolated_full, 0);
+        let _ = basis_step::ensure_tier_override(&mut isolated_full, 1);
+        let _ = refresh_tier_readouts_varpro(&ctx, &mut isolated_full, 1, false).unwrap();
+        assert_eq!(isolated_full.pre_conv_u_gain, [1.0, 1.0]);
+        assert_eq!(
+            isolated_full.tier_overrides[0]
+                .as_deref()
+                .unwrap()
+                .pre_conv_u_gain,
+            [1.0, 1.0]
+        );
     }
 
     #[test]
