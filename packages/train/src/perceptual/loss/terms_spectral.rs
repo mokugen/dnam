@@ -136,24 +136,35 @@ pub fn eval_phase_lock_and_oob_vjp(
         } else {
             Vec::new()
         };
-        for (oob_bins, oob_scale, subsonic_floor) in [
-            (
-                &cache.glob_subsonic_bins,
-                cache.glob_subsonic_scale,
-                1.0e-3 * cache.glob_subsonic_scale,
-            ),
-            (&cache.glob_ultrasonic_bins, cache.glob_oob_scale, 0.0),
-        ] {
-            if oob_bins.is_empty() {
-                continue;
+        if !cache.glob_subsonic_bins.is_empty() {
+            let mut sub_m = 0.0_f64;
+            for &k in &cache.glob_subsonic_bins {
+                let pl = out.spec_l_re[k] * out.spec_l_re[k] + out.spec_l_im[k] * out.spec_l_im[k];
+                let pr = out.spec_r_re[k] * out.spec_r_re[k] + out.spec_r_im[k] * out.spec_r_im[k];
+                sub_m += 0.5 * (pl + pr);
             }
-            let inv_oob = 1.0 / (oob_bins.len() as f64);
-            for &k in oob_bins {
+            let sub_ref = cache.glob_subsonic_ref.max(1.0e-18);
+            if sub_m > sub_ref {
+                let d_sub = (sub_m - sub_ref) / sub_ref;
+                let denom_d = 1.0 + d_sub;
+                let ex_sub = (d_sub * d_sub) / denom_d;
+                raw_oob += ex_sub;
+                if need_grad {
+                    let dex_dd = d_sub * (d_sub + 2.0) / (denom_d * denom_d);
+                    let g_pm = w_oob * dex_dd / sub_ref;
+                    for &k in &cache.glob_subsonic_bins {
+                        oob_bin_grads.push((k, g_pm));
+                    }
+                }
+            }
+        }
+        if !cache.glob_ultrasonic_bins.is_empty() {
+            let inv_oob = 1.0 / (cache.glob_ultrasonic_bins.len() as f64);
+            for &k in &cache.glob_ultrasonic_bins {
                 let pl = out.spec_l_re[k] * out.spec_l_re[k] + out.spec_l_im[k] * out.spec_l_im[k];
                 let pr = out.spec_r_re[k] * out.spec_r_re[k] + out.spec_r_im[k] * out.spec_r_im[k];
                 let pm = 0.5 * (pl + pr);
                 let thr = (cache.glob_pow_tgt[k]
-                    + subsonic_floor
                     + if cache.has_external_noise {
                         bin_noise
                     } else {
@@ -162,7 +173,7 @@ pub fn eval_phase_lock_and_oob_vjp(
                 .max(bin_noise)
                 .max(1.0e-18);
                 if pm > thr {
-                    let norm = (cache.glob_pow_tgt[k] + oob_scale)
+                    let norm = (cache.glob_pow_tgt[k] + cache.glob_oob_scale)
                         .max(bin_noise)
                         .max(1.0e-18);
                     let d = (pm - thr) / norm;
@@ -651,6 +662,76 @@ mod tests {
             .eval_and_adjoint(&asym_l, &asym_l, &w, None, None)
             .unwrap();
         assert_eq!(asym_bd.oob, 0.0);
+
+        // Verify exact UattEvaluator-aligned scale on a Hann-tapered 3 kHz signal (sub_t < -140 dB):
+        // subsonic_db = 9.0 dB -> oob = 6.069 (near tau_Lite^2 = 6.943)
+        // subsonic_db = 12.0 dB -> oob = 13.912 (far above tau_Ultra^2 = 0.4125).
+        let n_u = 16_384_usize;
+        let win_u: Vec<f64> = (0..n_u)
+            .map(|t| 0.5 * (1.0 - (core::f64::consts::TAU * (t as f64) / (n_u as f64)).cos()))
+            .collect();
+        let u_tgt: Vec<f64> = (0..n_u)
+            .map(|t| 0.25 * win_u[t] * (core::f64::consts::TAU * 3_000.0 * (t as f64) / sr).sin())
+            .collect();
+        let u_eval = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
+            StereoTrainingPairs {
+                in_l: &u_tgt,
+                in_r: &u_tgt,
+                target_l: &u_tgt,
+                target_r: &u_tgt,
+            },
+            None,
+            None,
+            UattLossConfig {
+                sample_rate_hz: sr,
+                warmup: 0,
+                ..UattLossConfig::default()
+            },
+        )
+        .unwrap();
+        let uatt =
+            crate::perceptual::uatt::UattEvaluator::new(&u_tgt, &u_tgt, &u_tgt, sr, 0.0, false)
+                .unwrap();
+        let a_9 = 0.25_f64 * 10.0_f64.powf((-60.0 + 9.0) / 20.0);
+        let a_12 = 0.25_f64 * 10.0_f64.powf((-60.0 + 12.0) / 20.0);
+        let mdl_9: Vec<f64> = u_tgt
+            .iter()
+            .enumerate()
+            .map(|(t, &x)| {
+                x + a_9 * win_u[t] * (core::f64::consts::TAU * 10.0 * (t as f64) / sr).sin()
+            })
+            .collect();
+        let mdl_12: Vec<f64> = u_tgt
+            .iter()
+            .enumerate()
+            .map(|(t, &x)| {
+                x + a_12 * win_u[t] * (core::f64::consts::TAU * 10.0 * (t as f64) / sr).sin()
+            })
+            .collect();
+        let u_rep_9 = uatt
+            .evaluate(dnam_vm::Tier::Lite, &mdl_9, &mdl_9, false)
+            .unwrap();
+        let u_rep_12 = uatt
+            .evaluate(dnam_vm::Tier::Ultra, &mdl_12, &mdl_12, false)
+            .unwrap();
+        let bd_9 = u_eval
+            .eval_and_adjoint(&mdl_9, &mdl_9, &w, None, None)
+            .unwrap();
+        let bd_12 = u_eval
+            .eval_and_adjoint(&mdl_12, &mdl_12, &w, None, None)
+            .unwrap();
+        assert!(
+            (u_rep_9.domains.subsonic_db - 9.0).abs() < 0.2 && (bd_9.oob - 6.069).abs() < 0.5,
+            "expected sub=9.0 dB -> oob=6.069 (tau_Lite^2=6.943), got sub_db={} oob={}",
+            u_rep_9.domains.subsonic_db,
+            bd_9.oob
+        );
+        assert!(
+            (u_rep_12.domains.subsonic_db - 12.0).abs() < 0.2 && (bd_12.oob - 13.912).abs() < 0.5,
+            "expected sub=12.0 dB -> oob=13.912 (tau_Ultra^2=0.4125), got sub_db={} oob={}",
+            u_rep_12.domains.subsonic_db,
+            bd_12.oob
+        );
     }
 
     #[test]

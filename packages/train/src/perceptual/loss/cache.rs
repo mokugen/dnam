@@ -125,8 +125,8 @@ pub struct UattLossCache {
     pub glob_stopband_bins: Vec<(usize, f64, f64)>,
     /// Per-bin Domain 8 ultrasonic normalization scale (`-30 dB` of total audible target power / `n_ult`).
     pub glob_oob_scale: f64,
-    /// Per-bin Domain 8 subsonic normalization scale (`-30 dB` of total audible target power / `n_sub`).
-    pub glob_subsonic_scale: f64,
+    /// Aggregate Domain 8 subsonic (`DC + <20 Hz`) reference (`sub_t + 1e-6 * aud_tot_sig + ext_sub_noise`, floored at `bin_noise * n_sub`).
+    pub glob_subsonic_ref: f64,
     /// Global FFT bin noise power floor.
     pub glob_bin_noise: f64,
     /// Narrowband `~12 Hz` bucket assignments `[k_start..k_end)` for Domain 2a.
@@ -639,16 +639,19 @@ impl UattLossCache {
         let glob_oob_scale = (1.0e-3 * aud_tot_sig / n_ult_f)
             .max(glob_bin_noise)
             .max(1.0e-18);
-        let n_sub_f = glob_subsonic_bins.len().max(1) as f64;
-        let glob_subsonic_scale = (1.0e-3 * aud_tot_sig / n_sub_f)
-            .max(glob_bin_noise)
-            .max(1.0e-18);
 
         let ext_noise_bin = if eff_external_noise_sq > 0.0 {
             glob_bin_noise
         } else {
             0.0
         };
+        let glob_subsonic_ref = stopband::build_subsonic_ref(
+            &glob_subsonic_bins,
+            &glob_pow_tgt,
+            aud_tot_sig,
+            glob_bin_noise,
+            ext_noise_bin,
+        );
         let glob_stopband_bins = stopband::build_stopband_bins(&stopband::StopbandBuildInput {
             bank,
             half,
@@ -686,7 +689,7 @@ impl UattLossCache {
             glob_ultrasonic_bins,
             glob_stopband_bins,
             glob_oob_scale,
-            glob_subsonic_scale,
+            glob_subsonic_ref,
             glob_bin_noise,
             harm_groups,
             tgt_skew_amp,

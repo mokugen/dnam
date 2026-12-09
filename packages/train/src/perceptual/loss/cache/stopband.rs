@@ -62,3 +62,18 @@ pub(super) fn build_stopband_bins(input: &StopbandBuildInput<'_>) -> Vec<(usize,
     }
     glob_stopband_bins
 }
+
+pub(super) fn build_subsonic_ref(
+    glob_subsonic_bins: &[usize],
+    glob_pow_tgt: &[f64],
+    aud_tot_sig: f64,
+    glob_bin_noise: f64,
+    ext_noise_bin: f64,
+) -> f64 {
+    let sub_t: f64 = glob_subsonic_bins.iter().map(|&k| glob_pow_tgt[k]).sum();
+    let n_sub_f = glob_subsonic_bins.len().max(1) as f64;
+    let ext_sub_noise = ext_noise_bin * n_sub_f;
+    (sub_t + 1.0e-6 * aud_tot_sig + ext_sub_noise)
+        .max(glob_bin_noise * n_sub_f)
+        .max(1.0e-18)
+}
