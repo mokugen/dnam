@@ -8,11 +8,22 @@ use crate::solver::pass2_opt::prescreen::PrescreenCandidate;
 
 use super::super::windows::{
     HybridCtx, build_dry_stratified_windows, build_representative_window,
-    compute_two_scale_schedule, eval_full_capsule_metrics, explore_candidate_short,
+    compute_two_scale_schedule, eval_tier_prefix_metrics, explore_candidate_short,
     refresh_active_tiers_varpro,
 };
 use super::linear_gate::PURE_LINEAR_MAX_PHASE_LOCK_DB;
 use super::ortho_seed::run_clean_polyadaa_ortho_seed;
+
+#[inline]
+fn tier_metric_score(m: &super::super::windows::UattCapsuleMetrics) -> f64 {
+    if m.accept_obj.is_finite() {
+        m.accept_obj
+    } else if m.top_tier_uatt_score_db.is_finite() {
+        m.top_tier_uatt_score_db
+    } else {
+        f64::INFINITY
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn explore_phase2a_candidates(
@@ -53,6 +64,10 @@ pub(super) fn explore_phase2a_candidates(
     if cands.len() >= 2 && cands[1].seed_index == usize::MAX {
         cands.swap(0, 1);
     }
+    let has_ortho = cands[..explore_n]
+        .iter()
+        .any(|cand| cand.seed_index == usize::MAX);
+    let score_sobol_via_uatt = (!ctx.has_contrastive() && use_joint) || has_ortho;
     let mut picked = Box::new(cands[0].model.clone());
     let mut picked_seed = cands[0].seed_index;
     let mut best_score = f64::INFINITY;
@@ -62,26 +77,20 @@ pub(super) fn explore_phase2a_candidates(
             run_clean_polyadaa_ortho_seed(ctx, &mut cand.model, sched.n_macro)?;
             let mut scored = Box::new(cand.model.clone());
             snap_non_readout_fp16(&mut scored);
-            let full_m = eval_full_capsule_metrics(ctx, &scored, use_joint, weights_final)?;
-            if use_joint && full_m.accept_obj.is_finite() {
-                full_m.accept_obj
-            } else if full_m.top_tier_uatt_score_db.is_finite() {
-                full_m.top_tier_uatt_score_db
-            } else {
-                f64::INFINITY
-            }
+            let init_m = eval_tier_prefix_metrics(ctx, &scored, init_ti, false, weights_final)?;
+            tier_metric_score(&init_m)
         } else {
             let steps = if !ctx.has_contrastive() { 8 } else { 4 };
             let mut cand_sc =
                 explore_candidate_short(ctx, &mut cand.model, &explore_wins, init_ti, steps)?;
-            if !ctx.has_contrastive() && use_joint && init_ti < ctx.max_tier {
+            if score_sobol_via_uatt {
                 let _ = refresh_active_tiers_varpro(
                     ctx,
                     None,
                     weights_final[0],
                     &mut cand.model,
-                    ctx.max_tier,
-                    true,
+                    init_ti,
+                    false,
                 );
                 let mut scored = Box::new(cand.model.clone());
                 snap_non_readout_fp16(&mut scored);
@@ -90,15 +99,11 @@ pub(super) fn explore_phase2a_candidates(
                     None,
                     weights_final[0],
                     &mut scored,
-                    ctx.max_tier,
-                    true,
+                    init_ti,
+                    false,
                 );
-                let full_m = eval_full_capsule_metrics(ctx, &scored, use_joint, weights_final)?;
-                if full_m.accept_obj.is_finite() {
-                    cand_sc = full_m.accept_obj;
-                } else if full_m.top_tier_uatt_score_db.is_finite() {
-                    cand_sc = full_m.top_tier_uatt_score_db;
-                }
+                let init_m = eval_tier_prefix_metrics(ctx, &scored, init_ti, false, weights_final)?;
+                cand_sc = tier_metric_score(&init_m);
             }
             cand_sc
         };
@@ -112,12 +117,156 @@ pub(super) fn explore_phase2a_candidates(
         }
     }
     // Protect pure-SensoryQuad clean_sense against short-window CoreQuad[0] overfitting:
-    // require a Sobol seed to reduce the exploration objective by >= 20% to displace it.
+    // require a Sobol seed to meaningfully beat clean_sense to displace it.
     if picked_seed < usize::MAX - 1
         && let Some((cs_sc, cs_model, cs_seed)) = clean_sense_best
-        && best_score >= cs_sc * 0.80
     {
-        return Ok((cs_model, cs_seed));
+        let displaced_by_noise = if score_sobol_via_uatt {
+            best_score >= cs_sc - 1.5
+        } else {
+            best_score >= cs_sc * 0.80
+        };
+        if displaced_by_noise {
+            picked = cs_model;
+            picked_seed = cs_seed;
+        }
+    }
+    if !ctx.has_contrastive() && use_joint && init_ti < ctx.max_tier {
+        let _ = refresh_active_tiers_varpro(
+            ctx,
+            None,
+            weights_final[0],
+            &mut picked,
+            ctx.max_tier,
+            true,
+        );
     }
     Ok((picked, picked_seed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::perceptual::loss::{SharedUattLossEvaluator, UattLossConfig};
+    use crate::runner::TrainRunner;
+    use crate::solver::model::StereoTrainingPairs;
+    use crate::solver::pass2_opt::Pass2OptConfig;
+
+    #[test]
+    fn test_explore_ranks_ortho_and_sobol_fairly_on_lite_and_refreshes_winner_tiers() {
+        let runner = TrainRunner::cpu();
+        let n = 1_024_usize;
+        let sr = 48_000.0_f64;
+        let warmup = 64_usize;
+        let centers = crate::losses::canonical_ltas_33_centers_hz();
+        let in_l: Vec<f64> = (0..n)
+            .map(|t| {
+                let sec = (t as f64) / sr;
+                centers
+                    .iter()
+                    .enumerate()
+                    .map(|(b, &fc)| {
+                        0.08 * (core::f64::consts::TAU * fc * sec + 0.23 * (b as f64)).sin()
+                    })
+                    .sum()
+            })
+            .collect();
+        let in_r = in_l.clone();
+        // Series HPF + tanh nonlinearity where an active CoreQuad Sobol basin outperforms
+        // passive ORTHO(MAX) at Lite tier (init_ti = 0).
+        let mut hp_state = 0.0_f64;
+        let mut prev_x = 0.0_f64;
+        let tgt_l: Vec<f64> = in_l
+            .iter()
+            .map(|&x| {
+                hp_state = 0.92 * (hp_state + x - prev_x);
+                prev_x = x;
+                (2.5 * hp_state).tanh()
+            })
+            .collect();
+        let tgt_r = tgt_l.clone();
+        let base_model =
+            crate::solver::pass1_probe::run_pass1_probe(&in_l, &in_r, &tgt_l, &tgt_r, sr, 64, 0)
+                .expect("pass1 probe")
+                .1;
+        let pairs = StereoTrainingPairs {
+            in_l: &in_l,
+            in_r: &in_r,
+            target_l: &tgt_l,
+            target_r: &tgt_r,
+        };
+        let full_loss = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
+            pairs,
+            None,
+            None,
+            UattLossConfig {
+                sample_rate_hz: sr,
+                warmup,
+                ..UattLossConfig::default()
+            },
+        )
+        .expect("full_loss");
+        let cfg = Pass2OptConfig {
+            num_prescreen_seeds: 8,
+            top_k_seeds: 4,
+            max_epochs: 4,
+            adamw_steps: 8,
+            ssbroyden_block_iters: 4,
+            qat_polish_steps: 0,
+            ..Pass2OptConfig::browser_webgpu(sr, warmup)
+        };
+        let ctx = HybridCtx {
+            runner: &runner,
+            pairs,
+            noise_pair: None,
+            repeatability: None,
+            contrastive: None,
+            full_loss: &full_loss,
+            config: cfg,
+            warmup,
+            max_tau: 512.0,
+            kautz_r_max: 0.9992,
+            max_tier: 3,
+            fast_mode: true,
+            progress: None,
+        };
+        let mut seeded = crate::solver::pass2_opt::prescreen::prescreen_top_k_diverse_with_options(
+            ctx.runner,
+            &base_model,
+            ctx.pairs,
+            ctx.config,
+            2,
+            None,
+            None,
+        )
+        .expect("prescreen");
+        assert!(!seeded.is_empty());
+        let ortho_model =
+            crate::solver::pass2_opt::prescreen::build_clean_broadband_polyadaa_candidate(
+                &base_model,
+                sr,
+            );
+        seeded.insert(
+            1,
+            PrescreenCandidate {
+                model: ortho_model,
+                seed_index: usize::MAX,
+                loss: f64::INFINITY,
+            },
+        );
+        let weights_final = [UattLossWeights::homotopy_at(1.0); 4];
+        let (picked, picked_seed) = explore_phase2a_candidates(
+            &ctx,
+            &mut seeded,
+            4,
+            true,
+            weights_final,
+            false,
+            false,
+            None,
+        )
+        .expect("explore");
+        assert!(picked_seed < usize::MAX);
+        assert!(picked.tier_overrides[0..=3].iter().all(Option::is_some));
+    }
 }
