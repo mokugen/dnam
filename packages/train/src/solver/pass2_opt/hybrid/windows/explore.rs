@@ -156,6 +156,9 @@ pub(in super::super) fn explore_candidate_short(
     if wins.is_empty() {
         return Ok(f64::INFINITY);
     }
+    if cand.tier_overrides[stage_ti.min(3)].is_some() {
+        super::sync_top_level_from_tier_override(cand, stage_ti);
+    }
     let is_mono_tied = ctx.config.single_input && !ctx.config.is_stereo;
     if is_mono_tied {
         super::super::phase2b::symmetrize_mono_model_in_pass2(cand);
@@ -437,6 +440,111 @@ mod tests {
         assert!(
             rel < 1.0e-3,
             "KautzBGamma(0) Matryoshka FD mismatch after sync_tier_overrides_readouts_from_model: ana={ana} fd={fd} rel={rel:.3e}"
+        );
+    }
+
+    #[test]
+    fn test_explore_candidate_short_preserves_tier_override_readouts_when_top_level_zeroed() {
+        use crate::perceptual::loss::{SharedUattLossEvaluator, UattLossConfig};
+        use crate::runner::TrainRunner;
+        use crate::solver::model::StereoTrainingPairs;
+        use crate::solver::pass2_opt::Pass2OptConfig;
+        use crate::solver::pass2_opt::varpro_sync::{VarProSyncCtx, refresh_tier_readouts_varpro};
+        use core::f64::consts::PI;
+
+        let runner = TrainRunner::cpu();
+        let n = 1_024_usize;
+        let sr = 48_000.0_f64;
+        let warmup = 32_usize;
+        let in_l: Vec<f64> = (0..n)
+            .map(|t| 0.35 * (2.0 * PI * 320.0 * (t as f64) / sr).sin())
+            .collect();
+        let in_r = in_l.clone();
+        let mut lp = 0.0_f64;
+        let tgt_l: Vec<f64> = in_l
+            .iter()
+            .map(|&x| {
+                let sat = (2.5 * x).tanh() * 0.5;
+                lp = 0.7 * lp + 0.3 * sat;
+                lp
+            })
+            .collect();
+        let tgt_r = tgt_l.clone();
+        let pairs = StereoTrainingPairs {
+            in_l: &in_l,
+            in_r: &in_r,
+            target_l: &tgt_l,
+            target_r: &tgt_r,
+        };
+        let loss_eval = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
+            pairs,
+            None,
+            None,
+            UattLossConfig {
+                sample_rate_hz: sr,
+                warmup,
+                single_input: true,
+                is_stereo: false,
+                ..UattLossConfig::default()
+            },
+        )
+        .unwrap();
+        let vp_ctx = VarProSyncCtx {
+            runner: &runner,
+            pairs,
+            loss_eval: &loss_eval,
+            weights: UattLossWeights::homotopy_at(1.0),
+            warmup,
+        };
+        let mut cand = SonaModelF64::new(sr);
+        cand.active_fir_taps = 32;
+        cand.pre_conv_u_gain = [1.0, 1.0];
+        cand.core_quads[0].adaa_drive = [2.0; 4];
+        cand.core_quads[0].tone_dir = [1.0; 4];
+        let _ = refresh_tier_readouts_varpro(&vp_ctx, &mut cand, 0, false).unwrap();
+        let ovr0_fir_l1: f64 = cand.tier_overrides[0].as_ref().expect("ovr0").fir_l[..32]
+            .iter()
+            .map(|v| v.abs())
+            .sum();
+        assert!(ovr0_fir_l1 > 1.0e-3);
+        // Zero out top-level readouts to simulate prescreen sync_top=false handoff.
+        cand.w_ro = [[0.0; 12]; 40];
+        cand.pre_conv_u_gain = [0.0; 2];
+        cand.direct_s2_u_gain = [0.0; 2];
+        cand.fir_l = [0.0; 128];
+        cand.fir_r = [0.0; 128];
+
+        let cfg = Pass2OptConfig {
+            sample_rate_hz: sr,
+            warmup_frames: warmup,
+            single_input: true,
+            is_stereo: false,
+            ..Pass2OptConfig::default()
+        };
+        let ctx = HybridCtx {
+            runner: &runner,
+            pairs,
+            noise_pair: None,
+            repeatability: None,
+            contrastive: None,
+            full_loss: &loss_eval,
+            config: cfg,
+            warmup,
+            max_tau: 256.0,
+            kautz_r_max: 0.999,
+            max_tier: 3,
+            fast_mode: true,
+            progress: None,
+        };
+        let win = super::super::build_representative_window(&ctx, n).unwrap();
+        let sc = explore_candidate_short(&ctx, &mut cand, &[win], 0, 2).unwrap();
+        assert!(sc.is_finite());
+        let ovr0_after = cand.tier_overrides[0].as_ref().expect("ovr0 after");
+        let after_l1: f64 = ovr0_after.fir_l[..32].iter().map(|v| v.abs()).sum::<f64>()
+            + ovr0_after.direct_s2_u_gain[0].abs();
+        assert!(
+            after_l1 > 1.0e-3,
+            "explore_candidate_short must preserve prescreen tier_overrides[0] readouts: {after_l1}"
         );
     }
 }

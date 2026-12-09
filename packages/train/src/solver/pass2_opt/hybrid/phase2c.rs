@@ -27,7 +27,8 @@ use super::windows::{
     eval_full_capsule_metrics, eval_single_tier_with_grad, is_pass2_metrics_acceptable,
     phase2_layout_for_tier, publish_progress, refresh_active_tiers_varpro_per_tier,
     sync_single_tier_override_readouts_from_model, sync_tier_overrides_readouts_from_model,
-    sync_tier_overrides_shared_preconv_from_model, tier_for_index,
+    sync_tier_overrides_shared_preconv_from_model, sync_top_level_from_tier_override,
+    tier_for_index,
 };
 
 #[inline]
@@ -118,6 +119,9 @@ pub(super) fn run_phase2c_ssbroyden(
     }
     let mut best_model = model.clone();
     let mut work_model = model.clone();
+    if work_model.tier_overrides[final_ti.min(3)].is_some() {
+        sync_top_level_from_tier_override(&mut work_model, final_ti);
+    }
     let has_contrastive = ctx.has_contrastive();
     let isolate_final_tier = use_joint && !linear_only && final_ti > 0 && !has_contrastive;
     let is_mono_tied = ctx.config.single_input && !ctx.config.is_stereo;
@@ -349,6 +353,7 @@ pub(super) fn run_phase2c_ssbroyden(
         } else {
             sync_tier_overrides_readouts_from_model(&mut cand_model, final_ti);
         }
+        let pre_varpro_cand = (!linear_only).then(|| cand_model.clone());
         if !linear_only {
             refresh_active_tiers_varpro_per_tier(
                 ctx,
@@ -374,10 +379,23 @@ pub(super) fn run_phase2c_ssbroyden(
         let cand_floor_ok = preserves_control_leverage_floors(anchor_opt, &cand_model);
         let floor_gate = cand_floor_ok || !base_floor_ok;
         let accepted = floor_gate && is_pass2_metrics_acceptable(best_m, cand_m, use_joint, true);
+        let mut tracked_score_db = cand_m.top_tier_uatt_score_db;
         if accepted {
             best_m = cand_m;
             best_model = cand_model.clone();
             work_model = cand_model;
+        } else if let Some(pre_cand) = pre_varpro_cand {
+            let pre_m = eval_full_capsule_metrics(ctx, &pre_cand, use_joint, block_weights)?;
+            let pre_floor_ok =
+                preserves_control_leverage_floors(anchor_opt, &pre_cand) || !base_floor_ok;
+            if pre_floor_ok && is_pass2_metrics_acceptable(best_m, pre_m, use_joint, true) {
+                best_m = pre_m;
+                best_model = pre_cand.clone();
+                work_model = pre_cand;
+                tracked_score_db = pre_m.top_tier_uatt_score_db;
+            } else {
+                work_model = best_model.clone();
+            }
         } else {
             work_model = best_model.clone();
         }
@@ -389,14 +407,14 @@ pub(super) fn run_phase2c_ssbroyden(
             DIMINISHING_RETURNS_DELTA_DB
         };
         if prev_uatt_score_db.is_finite()
-            && cand_m.top_tier_uatt_score_db.is_finite()
-            && (prev_uatt_score_db - cand_m.top_tier_uatt_score_db).abs() < delta_thresh
+            && tracked_score_db.is_finite()
+            && (prev_uatt_score_db - tracked_score_db).abs() < delta_thresh
         {
             streak += 1;
         } else {
             streak = 0;
         }
-        prev_uatt_score_db = cand_m.top_tier_uatt_score_db;
+        prev_uatt_score_db = tracked_score_db;
 
         let perm = 500 + (((blk_idx + 1) * 400) / max_blocks) as u16;
         publish_progress(
@@ -679,5 +697,119 @@ mod tests {
             assert_eq!(view_a.w_ro[..40], lower_views_before[ti].w_ro[..40]);
             assert_eq!(view_a.fir_l[..128], lower_views_before[ti].fir_l[..128]);
         }
+    }
+
+    #[test]
+    fn test_phase2c_entry_syncs_tier_override_and_pre_varpro_fallback_helper() {
+        use crate::perceptual::loss::UattDomainRawLoss;
+        use crate::perceptual::loss::dual_weights::N_DUAL_DOMAINS;
+        use crate::solver::pass2_opt::varpro_sync::{VarProSyncCtx, refresh_tier_readouts_varpro};
+
+        let runner = TrainRunner::cpu();
+        let n = 1_024_usize;
+        let sr = 48_000.0_f64;
+        let warmup = 64_usize;
+        let in_l: Vec<f64> = (0..n)
+            .map(|t| 0.35 * (TAU * 220.0 * (t as f64) / sr).sin())
+            .collect();
+        let in_r = in_l.clone();
+        let mut lp = 0.0_f64;
+        let tgt_l: Vec<f64> = in_l
+            .iter()
+            .map(|&x| {
+                let sat = (2.5 * x).tanh() * 0.5;
+                lp = 0.7 * lp + 0.3 * sat;
+                lp
+            })
+            .collect();
+        let tgt_r = tgt_l.clone();
+        let pairs = StereoTrainingPairs {
+            in_l: &in_l,
+            in_r: &in_r,
+            target_l: &tgt_l,
+            target_r: &tgt_r,
+        };
+        let full_loss = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
+            pairs,
+            None,
+            None,
+            UattLossConfig {
+                sample_rate_hz: sr,
+                warmup,
+                single_input: true,
+                is_stereo: false,
+                ..UattLossConfig::default()
+            },
+        )
+        .expect("full_loss");
+        let cfg = Pass2OptConfig {
+            max_epochs: 2,
+            ssbroyden_block_iters: 4,
+            use_progressive_matryoshka: false,
+            ..Pass2OptConfig::browser_webgpu(sr, warmup)
+        };
+        let ctx = HybridCtx {
+            runner: &runner,
+            pairs,
+            noise_pair: None,
+            repeatability: None,
+            contrastive: None,
+            full_loss: &full_loss,
+            config: cfg,
+            warmup,
+            max_tau: 256.0,
+            kautz_r_max: 0.999,
+            max_tier: 0,
+            fast_mode: false,
+            progress: None,
+        };
+        let mut model = SonaModelF64::new(sr);
+        model.active_fir_taps = 32;
+        model.pre_conv_u_gain = [1.0, 1.0];
+        model.core_quads[0].adaa_drive = [2.0; 4];
+        model.core_quads[0].tone_dir = [1.0; 4];
+        let vp_ctx = VarProSyncCtx {
+            runner: &runner,
+            pairs,
+            loss_eval: &full_loss,
+            weights: UattLossWeights::homotopy_at(1.0),
+            warmup,
+        };
+        let _ = refresh_tier_readouts_varpro(&vp_ctx, &mut model, 0, false).expect("varpro");
+        let weights = [UattLossWeights::homotopy_at(1.0); 4];
+        let init_m = eval_full_capsule_metrics(&ctx, &model, false, weights).expect("init_m");
+        // Zero out top-level readouts so only tier_overrides[0] retains calibrated readouts.
+        model.w_ro = [[0.0; 12]; 40];
+        model.fir_l = [0.0; 128];
+        model.fir_r = [0.0; 128];
+        model.direct_s2_u_gain = [0.0, 0.0];
+
+        let mut epochs = 0_usize;
+        let out_m = run_phase2c_ssbroyden(&ctx, &mut model, &mut epochs, init_m, false, None)
+            .expect("phase2c");
+        assert!(out_m.0.accept_obj <= init_m.accept_obj + 1.0e-3);
+        let ovr0 = model.tier_overrides[0].as_ref().expect("ovr0");
+        assert!(ovr0.fir_l[..32].iter().map(|v| v.abs()).sum::<f64>() > 1.0e-3);
+
+        // Defensive pre-VarPro fallback acceptance gate check: if post-VarPro regresses vs best_m
+        // while pre-VarPro improved cleanly, pre-VarPro satisfies acceptance.
+        let raw_ok = UattDomainRawLoss::from_dual_array(&[1.0e-4; N_DUAL_DOMAINS]);
+        let raw_bad = UattDomainRawLoss::from_dual_array(&[1.0e-2; N_DUAL_DOMAINS]);
+        let mk = |obj: f64, raw: UattDomainRawLoss, scale: f64| UattCapsuleMetrics {
+            accept_obj: obj,
+            top_tier_loss: obj,
+            top_tier_phase_lock_db: -25.0,
+            top_tier_uatt_score_db: obj,
+            top_tier_max_ratio: scale,
+            top_tier_raw: raw,
+            all_tier_raws: [raw; 4],
+            active_mask: [true; N_DUAL_DOMAINS],
+            top_tier: Tier::Ultra,
+        };
+        let best_m = mk(2.0, raw_ok, 1.0);
+        let post_bad = mk(5.0, raw_bad, 5.0);
+        let pre_good = mk(1.5, raw_ok, 0.8);
+        assert!(!is_pass2_metrics_acceptable(best_m, post_bad, false, true));
+        assert!(is_pass2_metrics_acceptable(best_m, pre_good, false, true));
     }
 }

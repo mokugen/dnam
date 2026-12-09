@@ -492,7 +492,12 @@ pub(super) fn polish_stage0_lite_with_ssbroyden(
         ..*ctx
     };
     let mut cand = model.clone();
-    sync_tier_override_from_top_level(&mut cand, 0);
+    if cand.tier_overrides[0].is_some() {
+        sync_top_level_from_tier_override(&mut cand, 0);
+    } else {
+        cand.tier_overrides[0] = Some(Box::new(TierReadoutPrefixF64::default()));
+        sync_tier_override_from_top_level(&mut cand, 0);
+    }
     let pre_m = eval_tier_prefix_metrics(&lite_ctx, &cand, 0, false, weights)?;
     let _ = super::super::phase2c::run_phase2c_ssbroyden(
         &lite_ctx,
@@ -509,7 +514,12 @@ pub(super) fn polish_stage0_lite_with_ssbroyden(
     if is_pass2_metrics_acceptable(pre_m, post_m, false, false)
         && post_m.accept_obj < pre_m.accept_obj
     {
-        sync_tier_override_from_top_level(&mut cand, 0);
+        if cand.tier_overrides[0].is_some() {
+            sync_top_level_from_tier_override(&mut cand, 0);
+        } else {
+            cand.tier_overrides[0] = Some(Box::new(TierReadoutPrefixF64::default()));
+            sync_tier_override_from_top_level(&mut cand, 0);
+        }
         *model = cand;
         Ok(true)
     } else {
@@ -749,5 +759,97 @@ mod tests {
         assert_eq!(ovr0_after.fir_r, ovr0_before.fir_r);
         assert_eq!(lite_view_after.fir_l[..32], lite_view_before.fir_l[..32]);
         assert_eq!(lite_view_after.w_ro[..16], lite_view_before.w_ro[..16]);
+    }
+
+    #[test]
+    fn test_polish_stage0_lite_preserves_lite_override_against_divergent_top_level() {
+        use crate::perceptual::loss::{SharedUattLossEvaluator, UattLossConfig};
+        use crate::runner::TrainRunner;
+        use crate::solver::model::StereoTrainingPairs;
+        use crate::solver::pass2_opt::Pass2OptConfig;
+        use crate::solver::pass2_opt::varpro_sync::{VarProSyncCtx, refresh_tier_readouts_varpro};
+        use core::f64::consts::TAU;
+
+        let runner = TrainRunner::cpu();
+        let n = 1_024_usize;
+        let sr = 48_000.0_f64;
+        let warmup = 64_usize;
+        let in_l: Vec<f64> = (0..n)
+            .map(|t| 0.35 * (TAU * 220.0 * (t as f64) / sr).sin())
+            .collect();
+        let in_r = in_l.clone();
+        let tgt_l: Vec<f64> = in_l.iter().map(|&x| (2.8 * x).tanh() * 0.5).collect();
+        let tgt_r = tgt_l.clone();
+        let pairs = StereoTrainingPairs {
+            in_l: &in_l,
+            in_r: &in_r,
+            target_l: &tgt_l,
+            target_r: &tgt_r,
+        };
+        let full_loss = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
+            pairs,
+            None,
+            None,
+            UattLossConfig {
+                sample_rate_hz: sr,
+                warmup,
+                single_input: true,
+                is_stereo: false,
+                ..UattLossConfig::default()
+            },
+        )
+        .expect("full_loss");
+        let cfg = Pass2OptConfig {
+            max_epochs: 2,
+            ssbroyden_block_iters: 4,
+            use_progressive_matryoshka: true,
+            ..Pass2OptConfig::browser_webgpu(sr, warmup)
+        };
+        let ctx = HybridCtx {
+            runner: &runner,
+            pairs,
+            noise_pair: None,
+            repeatability: None,
+            contrastive: None,
+            full_loss: &full_loss,
+            config: cfg,
+            warmup,
+            max_tau: 256.0,
+            kautz_r_max: 0.999,
+            max_tier: 3,
+            fast_mode: false,
+            progress: None,
+        };
+        let mut model = SonaModelF64::new(sr);
+        model.active_fir_taps = 32;
+        model.core_quads[0].adaa_drive = [2.2; 4];
+        model.core_quads[0].tone_dir = [1.0; 4];
+        let vp_ctx = VarProSyncCtx {
+            runner: &runner,
+            pairs,
+            loss_eval: &full_loss,
+            weights: UattLossWeights::homotopy_at(1.0),
+            warmup,
+        };
+        let _ = refresh_tier_readouts_varpro(&vp_ctx, &mut model, 0, false).expect("lite varpro");
+        let good_fir0 = model.tier_overrides[0].as_ref().expect("ovr0").fir_l[0];
+        // Corrupt top-level readouts (simulating stale Ultra readouts) before calling Stage 0 polish.
+        model.fir_l[0] = -4.0;
+        model.fir_r[0] = -4.0;
+        model.direct_s2_u_gain = [-3.0, -3.0];
+
+        let mut epochs = 0_usize;
+        let _ = polish_stage0_lite_with_ssbroyden(
+            &ctx,
+            &mut model,
+            &mut epochs,
+            [UattLossWeights::homotopy_at(1.0); 4],
+        )
+        .expect("polish");
+        let after_fir0 = model.tier_overrides[0].as_ref().expect("ovr0 after").fir_l[0];
+        assert!(
+            (after_fir0 - (-4.0)).abs() > 1.0 && after_fir0.signum() == good_fir0.signum(),
+            "Stage 0 polish must evaluate/preserve Lite tier_overrides[0] instead of clobbering with top-level (-4.0): good={good_fir0} after={after_fir0}"
+        );
     }
 }
