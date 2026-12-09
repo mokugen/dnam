@@ -157,7 +157,8 @@ pub(super) fn try_bilinear_preconv_varpro(
             .collect()
     };
 
-    let sync_pre_conv = ti == 0 || sync_top_level || base_model.tier_overrides[0].is_none();
+    let sync_pre_conv = ti == 0 && base_model.tier_overrides[1..].iter().all(Option::is_none);
+    let sync_top_pre_conv = ti == 0 || sync_top_level || base_model.tier_overrides[0].is_none();
     let entry_best_loss = cur_best_loss.min(prev_loss);
     let mut best_loss = entry_best_loss;
     let mut best_model: Option<Box<SonaModelF64>> = None;
@@ -269,7 +270,7 @@ pub(super) fn try_bilinear_preconv_varpro(
         );
         if sync_pre_conv {
             sync_sibling_tier_overrides_preconv(&mut step_c_model, lite_rows);
-        } else {
+        } else if !sync_top_pre_conv {
             restore_top_level_preconv(&mut step_c_model, cur_model, lite_rows);
         }
 
@@ -505,32 +506,49 @@ mod tests {
         let ovr0 = active_wro_model.tier_overrides[0].as_deref().unwrap();
         let ovr1 = active_wro_model.tier_overrides[1].as_deref().unwrap();
         assert_eq!(ovr0.pre_conv_u_gain, active_wro_model.pre_conv_u_gain);
-        assert_eq!(ovr1.pre_conv_u_gain, active_wro_model.pre_conv_u_gain);
         assert_eq!(ovr0.pre_conv_hp_gain, active_wro_model.pre_conv_hp_gain);
-        assert_eq!(ovr1.pre_conv_hp_gain, active_wro_model.pre_conv_hp_gain);
         for row in 0..16 {
             assert_eq!(ovr0.w_ro[row][0..6], active_wro_model.w_ro[row][0..6]);
-            assert_eq!(ovr1.w_ro[row][0..6], active_wro_model.w_ro[row][0..6]);
         }
+        // Existing sibling tier_overrides[1] stays isolated when ti == 0 refreshes Lite.
+        assert_eq!(ovr1.pre_conv_u_gain, [0.10, 0.10]);
+        assert_eq!(ovr1.w_ro[0][0..2], [0.05, 0.05]);
 
-        // When ti > 0 && !sync_top_level (and tier_overrides[0] exists), top-level & tier_overrides[0] stay untouched.
-        let mut isolated_full = SonaModelF64::new(sr);
-        isolated_full.active_fir_taps = 32;
-        isolated_full.core_quads[0] = oracle.core_quads[0];
-        isolated_full.pre_conv_u_gain = [1.0, 1.0];
-        isolated_full.fir_l[0] = 0.6;
-        isolated_full.fir_r[0] = 0.6;
-        let _ = basis_step::ensure_tier_override(&mut isolated_full, 0);
-        let _ = basis_step::ensure_tier_override(&mut isolated_full, 1);
-        let _ = refresh_tier_readouts_varpro(&ctx, &mut isolated_full, 1, false).unwrap();
-        assert_eq!(isolated_full.pre_conv_u_gain, [1.0, 1.0]);
-        assert_eq!(
-            isolated_full.tier_overrides[0]
-                .as_deref()
-                .unwrap()
-                .pre_conv_u_gain,
-            [1.0, 1.0]
-        );
+        // When ti > 0 (both sync_top_level = false and sync_top_level = true), tier_overrides[0] stays bit-for-bit untouched.
+        for sync_top in [false, true] {
+            let mut isolated_full = SonaModelF64::new(sr);
+            isolated_full.active_fir_taps = 32;
+            isolated_full.core_quads[0] = oracle.core_quads[0];
+            isolated_full.pre_conv_u_gain = [1.0, 1.0];
+            isolated_full.fir_l[0] = 0.6;
+            isolated_full.fir_r[0] = 0.6;
+            let ovr0_before = basis_step::ensure_tier_override(&mut isolated_full, 0).clone();
+            let _ = basis_step::ensure_tier_override(&mut isolated_full, 1);
+            let _ = refresh_tier_readouts_varpro(&ctx, &mut isolated_full, 1, sync_top).unwrap();
+            if !sync_top {
+                assert_eq!(isolated_full.pre_conv_u_gain, [1.0, 1.0]);
+            }
+            assert_eq!(
+                isolated_full.tier_overrides[0]
+                    .as_deref()
+                    .unwrap()
+                    .pre_conv_u_gain,
+                ovr0_before.pre_conv_u_gain
+            );
+            assert_eq!(
+                isolated_full.tier_overrides[0].as_deref().unwrap().w_ro,
+                ovr0_before.w_ro
+            );
+            assert!(
+                isolated_full.tier_overrides[1]
+                    .as_deref()
+                    .unwrap()
+                    .pre_conv_u_gain[0]
+                    .abs()
+                    < 0.1,
+                "expected tier_overrides[1] pre_conv to update cleanly (sync_top={sync_top})"
+            );
+        }
     }
 
     #[test]

@@ -18,13 +18,16 @@ use super::contrastive_film::leverage_anchor::{
     ControlLeverageAnchor, compute_outer_anchor_eff_weight, eval_control_leverage_anchor_and_grad,
     preserves_control_leverage_floors,
 };
-use super::phase2b::symmetrize_mono_model_in_pass2;
+use super::phase2b::{
+    restore_frozen_lower_arena_fields, symmetrize_mono_model_in_pass2,
+    symmetrize_mono_top_and_single_tier, zero_lower_arena_grads,
+};
 use super::windows::{
     HybridCtx, UattCapsuleMetrics, build_windows, compute_two_scale_schedule,
     eval_full_capsule_metrics, eval_single_tier_with_grad, is_pass2_metrics_acceptable,
     phase2_layout_for_tier, publish_progress, refresh_active_tiers_varpro_per_tier,
-    sync_tier_overrides_readouts_from_model, sync_tier_overrides_shared_preconv_from_model,
-    tier_for_index,
+    sync_single_tier_override_readouts_from_model, sync_tier_overrides_readouts_from_model,
+    sync_tier_overrides_shared_preconv_from_model, tier_for_index,
 };
 
 #[inline]
@@ -115,15 +118,20 @@ pub(super) fn run_phase2c_ssbroyden(
     }
     let mut best_model = model.clone();
     let mut work_model = model.clone();
+    let has_contrastive = ctx.has_contrastive();
+    let isolate_final_tier = use_joint && !linear_only && final_ti > 0 && !has_contrastive;
     let is_mono_tied = ctx.config.single_input && !ctx.config.is_stereo;
     if is_mono_tied {
-        symmetrize_mono_model_in_pass2(&mut work_model);
+        if isolate_final_tier {
+            symmetrize_mono_top_and_single_tier(&mut work_model, final_ti);
+        } else {
+            symmetrize_mono_model_in_pass2(&mut work_model);
+        }
     }
     let mut prev_uatt_score_db = best_m.top_tier_uatt_score_db;
     let mut streak = 0_usize;
     let mut converged = false;
     let mut ssb_state: Option<SsBroydenState> = None;
-    let has_contrastive = ctx.has_contrastive();
     let keep_contrastive_fir_expelled = has_contrastive
         && work_model.pre_conv_u_gain[0].abs() < 1.0e-6
         && work_model.pre_conv_u_gain[1].abs() < 1.0e-6
@@ -154,6 +162,8 @@ pub(super) fn run_phase2c_ssbroyden(
         );
         let (init_phys, bounds) = layout.pack(&work_model);
         let scales = layout.coord_scales(win.len());
+        let init_phys_frozen = init_phys.clone();
+        let mut cand_x_buf = vec![0.0_f64; layout.dim()];
 
         let ssb_cfg = SsBroydenConfig {
             max_iters: iters_per_block,
@@ -189,20 +199,37 @@ pub(super) fn run_phase2c_ssbroyden(
             &bounds,
             Some(&scales),
             &ssb_cfg,
-            |cand_x, grad_opt| {
-                layout.unpack(cand_x, &mut cand_model);
+            |cand_x, mut grad_opt| {
+                if isolate_final_tier {
+                    cand_x_buf.copy_from_slice(cand_x);
+                    for (j, &arena) in layout.arena_of_param.iter().enumerate() {
+                        if arena < final_ti as u8 {
+                            cand_x_buf[j] = init_phys_frozen[j];
+                        }
+                    }
+                    layout.unpack(&cand_x_buf, &mut cand_model);
+                    restore_frozen_lower_arena_fields(&work_model, &mut cand_model, final_ti);
+                } else {
+                    layout.unpack(cand_x, &mut cand_model);
+                }
                 if is_mono_tied {
-                    symmetrize_mono_model_in_pass2(&mut cand_model);
+                    if isolate_final_tier {
+                        symmetrize_mono_top_and_single_tier(&mut cand_model, final_ti);
+                    } else {
+                        symmetrize_mono_model_in_pass2(&mut cand_model);
+                    }
                 }
                 if keep_contrastive_fir_expelled {
                     keep_expelled_fir_zero(&mut cand_model);
                 }
                 if has_contrastive {
                     sync_tier_overrides_shared_preconv_from_model(&mut cand_model, final_ti);
+                } else if isolate_final_tier {
+                    sync_single_tier_override_readouts_from_model(&mut cand_model, final_ti);
                 } else {
                     sync_tier_overrides_readouts_from_model(&mut cand_model, final_ti);
                 }
-                if use_joint {
+                if use_joint && !isolate_final_tier {
                     let mut out = eval_joint_matryoshka_and_grad(
                         &MatryoshkaEvalCtx {
                             runner: ctx.runner,
@@ -259,7 +286,7 @@ pub(super) fn run_phase2c_ssbroyden(
                     if anchor_eff_w > 0.0
                         && let Some(anchor) = anchor_opt
                     {
-                        if let Some(g_dst) = grad_opt {
+                        if let Some(g_dst) = grad_opt.as_deref_mut() {
                             let l_anc = eval_control_leverage_anchor_and_grad(
                                 anchor,
                                 &cand_model,
@@ -281,8 +308,11 @@ pub(super) fn run_phase2c_ssbroyden(
                                 None,
                             );
                         }
-                    } else if let Some(g_dst) = grad_opt {
+                    } else if let Some(g_dst) = grad_opt.as_deref_mut() {
                         g_dst.copy_from_slice(&gx);
+                    }
+                    if isolate_final_tier && let Some(g_dst) = grad_opt {
+                        zero_lower_arena_grads(&layout.arena_of_param, final_ti as u8, g_dst);
                     }
                     Ok(loss_val)
                 }
@@ -290,15 +320,32 @@ pub(super) fn run_phase2c_ssbroyden(
         )?;
         *global_epochs += res.iters_run.max(1);
 
-        layout.unpack(&res.best_params, &mut cand_model);
+        if isolate_final_tier {
+            cand_x_buf.copy_from_slice(&res.best_params);
+            for (j, &arena) in layout.arena_of_param.iter().enumerate() {
+                if arena < final_ti as u8 {
+                    cand_x_buf[j] = init_phys_frozen[j];
+                }
+            }
+            layout.unpack(&cand_x_buf, &mut cand_model);
+            restore_frozen_lower_arena_fields(&work_model, &mut cand_model, final_ti);
+        } else {
+            layout.unpack(&res.best_params, &mut cand_model);
+        }
         if is_mono_tied {
-            symmetrize_mono_model_in_pass2(&mut cand_model);
+            if isolate_final_tier {
+                symmetrize_mono_top_and_single_tier(&mut cand_model, final_ti);
+            } else {
+                symmetrize_mono_model_in_pass2(&mut cand_model);
+            }
         }
         if keep_contrastive_fir_expelled {
             keep_expelled_fir_zero(&mut cand_model);
         }
         if has_contrastive {
             sync_tier_overrides_shared_preconv_from_model(&mut cand_model, final_ti);
+        } else if isolate_final_tier {
+            sync_single_tier_override_readouts_from_model(&mut cand_model, final_ti);
         } else {
             sync_tier_overrides_readouts_from_model(&mut cand_model, final_ti);
         }
@@ -309,10 +356,14 @@ pub(super) fn run_phase2c_ssbroyden(
                 block_weights,
                 &mut cand_model,
                 final_ti,
-                use_joint,
+                use_joint && !isolate_final_tier,
             )?;
             if is_mono_tied {
-                symmetrize_mono_model_in_pass2(&mut cand_model);
+                if isolate_final_tier {
+                    symmetrize_mono_top_and_single_tier(&mut cand_model, final_ti);
+                } else {
+                    symmetrize_mono_model_in_pass2(&mut cand_model);
+                }
             }
             if keep_contrastive_fir_expelled {
                 keep_expelled_fir_zero(&mut cand_model);
@@ -534,5 +585,99 @@ mod tests {
         assert!(!should_skip_linear_phase2c(true, -41.61, 0.01));
         assert!(!should_skip_linear_phase2c(true, -39.9, -1.0));
         assert!(!should_skip_linear_phase2c(true, -41.61, f64::NAN));
+    }
+
+    #[test]
+    fn test_phase2c_joint_isolates_lower_arenas_and_tier_overrides_bit_exact() {
+        use crate::solver::pass2_opt::prescreen::init_universal_multiscale_core_quads;
+        use crate::solver::pass2_opt::varpro_sync::materialize_tier_view;
+
+        let runner = TrainRunner::cpu();
+        let n = 1_024_usize;
+        let sr = 48_000.0_f64;
+        let warmup = 64_usize;
+        let in_l: Vec<f64> = (0..n)
+            .map(|t| {
+                let sec = (t as f64) / sr;
+                0.35 * (TAU * 210.0 * sec).sin() + 0.25 * (TAU * 1_150.0 * sec).cos()
+            })
+            .collect();
+        let in_r = in_l.clone();
+        let tgt_l: Vec<f64> = in_l.iter().map(|&x| (2.8 * x).tanh()).collect();
+        let tgt_r = tgt_l.clone();
+        let pairs = StereoTrainingPairs {
+            in_l: &in_l,
+            in_r: &in_r,
+            target_l: &tgt_l,
+            target_r: &tgt_r,
+        };
+        let full_loss = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
+            pairs,
+            None,
+            None,
+            UattLossConfig {
+                sample_rate_hz: sr,
+                warmup,
+                single_input: true,
+                is_stereo: false,
+                ..UattLossConfig::default()
+            },
+        )
+        .expect("full_loss");
+        let cfg = Pass2OptConfig {
+            max_epochs: 4,
+            ssbroyden_block_iters: 4,
+            use_progressive_matryoshka: true,
+            ..Pass2OptConfig::browser_webgpu(sr, warmup)
+        };
+        let ctx = HybridCtx {
+            runner: &runner,
+            pairs,
+            noise_pair: None,
+            repeatability: None,
+            contrastive: None,
+            full_loss: &full_loss,
+            config: cfg,
+            warmup,
+            max_tau: 256.0,
+            kautz_r_max: 0.999,
+            max_tier: 3,
+            fast_mode: false,
+            progress: None,
+        };
+        let mut model = SonaModelF64::new(sr);
+        model.active_fir_taps = 32;
+        init_universal_multiscale_core_quads(&mut model, sr);
+        model.core_quads[0].adaa_drive = [2.2; 4];
+        model.core_quads[0].tone_dir = [1.0; 4];
+        let weights = [UattLossWeights::homotopy_at(1.0); 4];
+        refresh_active_tiers_varpro_per_tier(&ctx, None, weights, &mut model, 3, true)
+            .expect("refresh 4 tiers");
+        let snap = model.clone();
+        let lower_views_before = [
+            materialize_tier_view(&snap, 0),
+            materialize_tier_view(&snap, 1),
+            materialize_tier_view(&snap, 2),
+        ];
+
+        let init_m = eval_full_capsule_metrics(&ctx, &model, true, weights).expect("init_m");
+        let mut epochs = 0_usize;
+        let _ = run_phase2c_ssbroyden(&ctx, &mut model, &mut epochs, init_m, false, None)
+            .expect("phase2c joint");
+
+        assert_eq!(model.front_svf[0..2], snap.front_svf[0..2]);
+        assert_eq!(model.core_quads[0..8], snap.core_quads[0..8]);
+        for ti in 0..3 {
+            let ov_b = snap.tier_overrides[ti].as_deref().expect("before ovr");
+            let ov_a = model.tier_overrides[ti].as_deref().expect("after ovr");
+            assert_eq!(ov_a.w_ro, ov_b.w_ro);
+            assert_eq!(ov_a.pre_conv_u_gain, ov_b.pre_conv_u_gain);
+            assert_eq!(ov_a.direct_s2_u_gain, ov_b.direct_s2_u_gain);
+            assert_eq!(ov_a.fir_l, ov_b.fir_l);
+            assert_eq!(ov_a.fir_r, ov_b.fir_r);
+            let view_a = materialize_tier_view(&model, ti);
+            assert_eq!(view_a.w_ro[..40], lower_views_before[ti].w_ro[..40]);
+            assert_eq!(view_a.fir_l[..128], lower_views_before[ti].fir_l[..128]);
+        }
     }
 }

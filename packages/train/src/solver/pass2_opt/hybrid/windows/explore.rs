@@ -33,6 +33,34 @@ pub(in super::super) fn sync_tier_override_from_top_level(
     }
 }
 
+pub(in super::super) fn sync_single_tier_override_readouts_from_model(
+    model: &mut SonaModelF64,
+    tier_idx: usize,
+) {
+    let ti = tier_idx.min(3);
+    let Some(ref mut ovr) = model.tier_overrides[ti] else {
+        return;
+    };
+    let rows = (TIER_QUADS[ti] * 4).min(ovr.w_ro.len());
+    for row in 0..rows {
+        ovr.w_ro[row][0..12].copy_from_slice(&model.w_ro[row][0..12]);
+    }
+    ovr.pre_conv_u_gain = model.pre_conv_u_gain;
+    ovr.pre_conv_hp_gain = model.pre_conv_hp_gain;
+    ovr.direct_s2_u_gain = model.direct_s2_u_gain;
+    ovr.direct_s2_hp_gain = model.direct_s2_hp_gain;
+    let k_cap = TIER_KAUTZ[ti]
+        .min(ovr.kautz_b_gamma.len())
+        .min(model.kautz.len());
+    for (k, kp) in model.kautz.iter().enumerate().take(k_cap) {
+        ovr.kautz_b_gamma[k] = kp.b_gamma;
+        ovr.kautz_c_re_l[k] = kp.c_re_l;
+        ovr.kautz_c_im_l[k] = kp.c_im_l;
+        ovr.kautz_c_re_r[k] = kp.c_re_r;
+        ovr.kautz_c_im_r[k] = kp.c_im_r;
+    }
+}
+
 pub(in super::super) fn sync_tier_overrides_readouts_from_model(
     model: &mut SonaModelF64,
     highest_ti: usize,
