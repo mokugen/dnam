@@ -134,16 +134,8 @@ pub(super) fn run_phase2b_progressive_adamw(
     let initial_snapshot = model.clone();
 
     let adamw_cfg = AdamWConfig {
-        lr_max: if ctx.has_contrastive() {
-            3.0e-3
-        } else {
-            6.0e-3
-        },
-        lr_min: if ctx.has_contrastive() {
-            1.0e-4
-        } else {
-            5.0e-4
-        },
+        lr_max: 6.0e-3,
+        lr_min: 5.0e-4,
         warmup_steps: (total_steps / 10).min(4),
         beta1: 0.9,
         beta2: 0.999,

@@ -587,7 +587,10 @@ pub(crate) fn discover_contrastive_signals_and_expel_fir(
     let film_star_loss =
         eval_star_scale1_loss(ctx, &win.stems[0], star_loss_eval, &film_model, max_ti)?;
     let post_fir_energy = fir_l2_energy(&film_model);
-    if post_fir_energy + 1.0e-12 < pre_fir_energy {
+    let star_strict_improved = film_star_loss.is_finite()
+        && (!pre_star_loss.is_finite() || film_star_loss < pre_star_loss * 0.95);
+    let fir_expelled = pre_fir_energy > 1.0e-3 && post_fir_energy < 0.5 * pre_fir_energy;
+    if fir_expelled || (star_strict_improved && post_fir_energy + 1.0e-12 < pre_fir_energy) {
         model.fir_l = film_model.fir_l;
         model.fir_r = film_model.fir_r;
         for ovr in model.tier_overrides.iter_mut().flatten() {
@@ -596,9 +599,7 @@ pub(crate) fn discover_contrastive_signals_and_expel_fir(
         }
     }
 
-    let star_non_degraded = film_star_loss.is_finite()
-        && (!pre_star_loss.is_finite() || film_star_loss <= pre_star_loss * 1.05 + 1.0e-6);
-    if star_non_degraded {
+    if star_strict_improved {
         model.core_quads[..q_max].copy_from_slice(&film_model.core_quads[..q_max]);
         let rows = (q_max * 4).min(model.w_ro.len());
         for row in 0..rows {

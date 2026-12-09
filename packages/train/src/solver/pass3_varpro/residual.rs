@@ -420,16 +420,16 @@ pub(super) fn should_preserve_pass2_uatt_over_pass3(
         if !post_pl.is_finite() || !post_dyn.is_finite() || !post_ltas.is_finite() {
             return Ok(true);
         }
+        let pl_regressed = options.reg_coherent.iter().any(|&r| r) && post_pl > pre_pl + 1.5;
+        if pl_regressed {
+            return Ok(true);
+        }
         if ti < 3 && (pre_dyn > 0.45 || pre_ltas > 0.15) {
             continue;
         }
         let dyn_regressed = post_dyn > pre_dyn + 0.05 && post_dyn > 0.25;
         let ltas_regressed = pre_ltas <= 0.15 && post_ltas > pre_ltas + 0.05 && post_ltas > 0.10;
-        let pl_regressed = options.reg_coherent.iter().any(|&r| r)
-            && post_pl > pre_pl + 1.5
-            && pre_dyn <= 0.45
-            && pre_ltas <= 0.15;
-        if dyn_regressed || ltas_regressed || pl_regressed {
+        if dyn_regressed || ltas_regressed {
             return Ok(true);
         }
     }
@@ -542,6 +542,58 @@ mod tests {
         assert!(
             should_preserve_pass2_uatt_over_pass3(&runner, &base, &lite_reg, &pairs, w, def_opts)
                 .unwrap()
+        );
+
+        // Even when pre_ltas > 0.15 (or pre_dyn > 0.45), coherent PhaseLock_dB regression
+        // (> +1.5 dB) must trigger Pass-2 preservation so Pass 3 never collapses nonlinear lock.
+        let mut skewed_target_l = tgt_buf.pred_l.clone();
+        let mut skewed_target_r = tgt_buf.pred_r.clone();
+        let a_tilt = (-TAU * 4_500.0 / sr).exp();
+        let (mut lp_l, mut lp_r) = (0.0_f64, 0.0_f64);
+        for t in 0..n {
+            lp_l = a_tilt * lp_l + (1.0 - a_tilt) * skewed_target_l[t];
+            lp_r = a_tilt * lp_r + (1.0 - a_tilt) * skewed_target_r[t];
+            skewed_target_l[t] = 1.18 * lp_l;
+            skewed_target_r[t] = 1.18 * lp_r;
+        }
+        let high_ltas_pairs = StereoTrainingPairs {
+            in_l: &in_l,
+            in_r: &in_r,
+            target_l: &skewed_target_l,
+            target_r: &skewed_target_r,
+        };
+        let mut hi_cache = crate::perceptual::uatt::UattCertTargetCache::new(
+            &in_l[w..n],
+            &skewed_target_l[w..n],
+            &skewed_target_r[w..n],
+            sr,
+            def_opts.external_noise_sq,
+        )
+        .unwrap();
+        let (_, _, pre_ltas_hi) = eval_tier_cert_pl_dyn_ltas(
+            &runner,
+            &base,
+            &high_ltas_pairs,
+            w,
+            3,
+            &mut hi_cache,
+            def_opts,
+        )
+        .unwrap();
+        assert!(
+            pre_ltas_hi > 0.15,
+            "precondition: skewed target should exceed 0.15 dB LTAS, got {pre_ltas_hi:.3}"
+        );
+        assert!(
+            should_preserve_pass2_uatt_over_pass3(
+                &runner,
+                &base,
+                &phase_reg,
+                &high_ltas_pairs,
+                w,
+                def_opts
+            )
+            .unwrap()
         );
     }
 

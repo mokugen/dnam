@@ -264,7 +264,8 @@ fn refresh_tier_range_varpro(
         Some(win) => (win.pairs(ctx.pairs), win.loss(ctx.full_loss), win.warmup),
         None => (ctx.pairs, ctx.full_loss, ctx.warmup),
     };
-    let allow_residual_fir = !ctx.has_contrastive();
+    // Allow regularized residual FIR fitting after `#7` FiLM has separated CoreQuad carrier lanes.
+    let allow_residual_fir = true;
     let end_ti = *tier_range.end();
     for ti in tier_range {
         let vctx = VarProSyncCtx {
