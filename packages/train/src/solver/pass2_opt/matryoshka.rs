@@ -103,26 +103,36 @@ pub(super) fn expand_model_to_tier(model: &mut SonaModelF64, prev_tier: usize, n
 
     let has_extra_modal =
         model.active_fir_taps > TIER_FIR_TAPS[pt] || model.active_kautz_pairs > TIER_KAUTZ[pt];
-    if !has_extra_modal
-        && model.tier_overrides[nt].is_none()
-        && let Some(ref prev_ovr) = model.tier_overrides[pt]
-    {
+    if let Some(ref prev_ovr) = model.tier_overrides[pt] {
         let mut next_ovr = prev_ovr.clone();
         for row in (prev_q * 4)..(next_q * 4) {
             next_ovr.w_ro[row] = [0.0; 12];
         }
         let prev_f = TIER_FIR_TAPS[pt].min(next_ovr.fir_l.len());
         let next_f = TIER_FIR_TAPS[nt].min(next_ovr.fir_l.len());
-        next_ovr.fir_l[prev_f..next_f].copy_from_slice(&model.fir_l[prev_f..next_f]);
-        next_ovr.fir_r[prev_f..next_f].copy_from_slice(&model.fir_r[prev_f..next_f]);
+        if has_extra_modal && let Some(ref cur_next) = model.tier_overrides[nt] {
+            next_ovr.fir_l[prev_f..next_f].copy_from_slice(&cur_next.fir_l[prev_f..next_f]);
+            next_ovr.fir_r[prev_f..next_f].copy_from_slice(&cur_next.fir_r[prev_f..next_f]);
+        } else {
+            next_ovr.fir_l[prev_f..next_f].copy_from_slice(&model.fir_l[prev_f..next_f]);
+            next_ovr.fir_r[prev_f..next_f].copy_from_slice(&model.fir_r[prev_f..next_f]);
+        }
         let prev_k = TIER_KAUTZ[pt].min(next_ovr.kautz_c_re_l.len());
         let next_k = TIER_KAUTZ[nt].min(next_ovr.kautz_c_re_l.len());
         for k in prev_k..next_k {
-            next_ovr.kautz_b_gamma[k] = model.kautz[k].b_gamma;
-            next_ovr.kautz_c_re_l[k] = model.kautz[k].c_re_l;
-            next_ovr.kautz_c_im_l[k] = model.kautz[k].c_im_l;
-            next_ovr.kautz_c_re_r[k] = model.kautz[k].c_re_r;
-            next_ovr.kautz_c_im_r[k] = model.kautz[k].c_im_r;
+            if has_extra_modal && let Some(ref cur_next) = model.tier_overrides[nt] {
+                next_ovr.kautz_b_gamma[k] = cur_next.kautz_b_gamma[k];
+                next_ovr.kautz_c_re_l[k] = cur_next.kautz_c_re_l[k];
+                next_ovr.kautz_c_im_l[k] = cur_next.kautz_c_im_l[k];
+                next_ovr.kautz_c_re_r[k] = cur_next.kautz_c_re_r[k];
+                next_ovr.kautz_c_im_r[k] = cur_next.kautz_c_im_r[k];
+            } else {
+                next_ovr.kautz_b_gamma[k] = model.kautz[k].b_gamma;
+                next_ovr.kautz_c_re_l[k] = model.kautz[k].c_re_l;
+                next_ovr.kautz_c_im_l[k] = model.kautz[k].c_im_l;
+                next_ovr.kautz_c_re_r[k] = model.kautz[k].c_re_r;
+                next_ovr.kautz_c_im_r[k] = model.kautz[k].c_im_r;
+            }
         }
         model.tier_overrides[nt] = Some(next_ovr);
     }

@@ -59,6 +59,29 @@ fn dual_tier_weights(dual_tiers: &[AdaptiveDualWeights; 4]) -> [UattLossWeights;
     ]
 }
 
+fn expand_with_guarded_varpro_full(
+    ctx: &HybridCtx<'_>,
+    base_stage: &SonaModelF64,
+    from_ti: usize,
+    use_joint: bool,
+    weights: [UattLossWeights; 4],
+) -> Result<(UattCapsuleMetrics, SonaModelF64), TrainError> {
+    let mut cand = base_stage.clone();
+    for rem in (from_ti + 1)..=ctx.max_tier {
+        expand_model_to_tier(&mut cand, rem - 1, rem);
+    }
+    let pre_ref = cand.clone();
+    let pre_m = eval_full_capsule_metrics(ctx, &pre_ref, use_joint, weights)?;
+    refresh_active_tiers_varpro_per_tier(ctx, None, weights, &mut cand, ctx.max_tier, use_joint)?;
+    sync_top_level_from_tier_override(&mut cand, ctx.max_tier);
+    let post_m = eval_full_capsule_metrics(ctx, &cand, use_joint, weights)?;
+    if is_pass2_metrics_acceptable(pre_m, post_m, use_joint, false) {
+        Ok((post_m, cand))
+    } else {
+        Ok((pre_m, pre_ref))
+    }
+}
+
 pub(super) fn run_phase2b_progressive_adamw(
     ctx: &HybridCtx<'_>,
     model: &mut SonaModelF64,
@@ -142,6 +165,7 @@ pub(super) fn run_phase2b_progressive_adamw(
     let mut global_step = 0_usize;
     let mut prev_stage: Option<usize> = None;
     let mut best_acceptable_stage: Option<(UattCapsuleMetrics, SonaModelF64)> = None;
+    let mut last_accepted_stage: Option<(usize, SonaModelF64)> = None;
     for (stage_ti, stage_steps) in stage_plan {
         if let Some(pt) = prev_stage {
             expand_model_to_tier(model, pt, stage_ti);
@@ -391,24 +415,13 @@ pub(super) fn run_phase2b_progressive_adamw(
                 && is_pass2_metrics_acceptable(init_m, stage_end_m, use_joint, false))
         {
             *model = best_stage_model;
+            last_accepted_stage = Some((stage_ti, model.clone()));
         } else {
             *model = stage_entry_model;
         }
         if use_joint && stage_ti < ctx.max_tier {
-            let mut stage_full_cand = model.clone();
-            for rem in (stage_ti + 1)..=ctx.max_tier {
-                expand_model_to_tier(&mut stage_full_cand, rem - 1, rem);
-            }
-            refresh_active_tiers_varpro_per_tier(
-                ctx,
-                None,
-                tier_weights,
-                &mut stage_full_cand,
-                ctx.max_tier,
-                use_joint,
-            )?;
-            sync_top_level_from_tier_override(&mut stage_full_cand, ctx.max_tier);
-            let cand_m = eval_full_capsule_metrics(ctx, &stage_full_cand, use_joint, tier_weights)?;
+            let (cand_m, stage_full_cand) =
+                expand_with_guarded_varpro_full(ctx, model, stage_ti, use_joint, tier_weights)?;
             if is_pass2_metrics_acceptable(init_m, cand_m, use_joint, false)
                 && best_acceptable_stage
                     .as_ref()
@@ -435,6 +448,12 @@ pub(super) fn run_phase2b_progressive_adamw(
         if let Some((best_m, best_model)) = best_acceptable_stage {
             *model = best_model;
             return Ok(best_m);
+        }
+        if let Some((acc_ti, acc_model)) = last_accepted_stage {
+            let (acc_m, acc_full) =
+                expand_with_guarded_varpro_full(ctx, &acc_model, acc_ti, use_joint, final_weights)?;
+            *model = acc_full;
+            return Ok(acc_m);
         }
         *model = initial_snapshot;
         if use_joint {

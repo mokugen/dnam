@@ -75,29 +75,37 @@ pub(in crate::solver::pass2_opt) fn is_pass2_metrics_acceptable(
         || cand.top_tier_uatt_score_db
             <= baseline.top_tier_uatt_score_db + MAX_ULTRA_UATT_SCORE_REGRESSION_DB;
 
-    let domain_non_regression_ok =
-        |tier: Tier, base_raw: &UattDomainRawLoss, cand_raw: &UattDomainRawLoss| -> bool {
-            let base_ratios = domain_ratios(tier, base_raw, baseline.active_mask);
-            let cand_ratios = domain_ratios(tier, cand_raw, cand.active_mask);
-            for d in 0..N_DUAL_DOMAINS {
-                if cand.active_mask[d] && !cand_ratios[d].is_finite() {
-                    return false;
-                }
-                if baseline.active_mask[d]
-                    && cand.active_mask[d]
-                    && base_ratios[d].is_finite()
-                    && base_ratios[d] <= 1.0
-                    && cand_ratios[d] > ULTRA_DOMAIN_NON_REGRESSION_RATIO_CAP
-                {
-                    return false;
-                }
+    let domain_non_regression_ok_with_cap = |tier: Tier,
+                                             base_raw: &UattDomainRawLoss,
+                                             cand_raw: &UattDomainRawLoss,
+                                             ratio_cap: f64|
+     -> bool {
+        let base_ratios = domain_ratios(tier, base_raw, baseline.active_mask);
+        let cand_ratios = domain_ratios(tier, cand_raw, cand.active_mask);
+        for d in 0..N_DUAL_DOMAINS {
+            if cand.active_mask[d] && !cand_ratios[d].is_finite() {
+                return false;
             }
-            true
-        };
+            if baseline.active_mask[d]
+                && cand.active_mask[d]
+                && base_ratios[d].is_finite()
+                && base_ratios[d] <= 1.0
+                && cand_ratios[d] > ratio_cap
+            {
+                return false;
+            }
+        }
+        true
+    };
 
     if !obj_ok
         || !top_uatt_ok
-        || !domain_non_regression_ok(cand.top_tier, &baseline.top_tier_raw, &cand.top_tier_raw)
+        || !domain_non_regression_ok_with_cap(
+            cand.top_tier,
+            &baseline.top_tier_raw,
+            &cand.top_tier_raw,
+            ULTRA_DOMAIN_NON_REGRESSION_RATIO_CAP,
+        )
     {
         return false;
     }
@@ -113,7 +121,8 @@ pub(in crate::solver::pass2_opt) fn is_pass2_metrics_acceptable(
             let tier_t = tier_for_index(t);
             let base_t = uatt_score_db(tier_t, &baseline.all_tier_raws[t], baseline.active_mask);
             let cand_t = uatt_score_db(tier_t, &cand.all_tier_raws[t], cand.active_mask);
-            let tier_slack = if cand_t <= 0.0 && comp_gain > 0.0 {
+            let base_over_budget = base_t.is_finite() && base_t > 0.0;
+            let tier_slack = if (base_over_budget || cand_t <= 0.0) && comp_gain > 0.0 {
                 MAX_ULTRA_UATT_SCORE_REGRESSION_DB + 0.5 * comp_gain
             } else {
                 MAX_ULTRA_UATT_SCORE_REGRESSION_DB
@@ -121,8 +130,17 @@ pub(in crate::solver::pass2_opt) fn is_pass2_metrics_acceptable(
             if !cand_t.is_finite() || (base_t.is_finite() && cand_t > base_t + tier_slack) {
                 return false;
             }
-            if !domain_non_regression_ok(tier_t, &baseline.all_tier_raws[t], &cand.all_tier_raws[t])
-            {
+            let ratio_cap = if base_over_budget && comp_gain >= 1.0 {
+                (ULTRA_DOMAIN_NON_REGRESSION_RATIO_CAP + 0.25 * (comp_gain - 1.0)).min(2.0)
+            } else {
+                ULTRA_DOMAIN_NON_REGRESSION_RATIO_CAP
+            };
+            if !domain_non_regression_ok_with_cap(
+                tier_t,
+                &baseline.all_tier_raws[t],
+                &cand.all_tier_raws[t],
+                ratio_cap,
+            ) {
                 return false;
             }
         }
@@ -402,5 +420,22 @@ mod tests {
             true,
             true
         ));
+
+        // Out-of-budget base lower tier (base_t > 0.0 dB): bounded Pareto slack + domain slack
+        // lets a multi-dB Full/Pro breakthrough advance instead of being vetoed by Lite jitter.
+        let mut oob_base = lite_base;
+        let mut oob_cand = lite_in_budget_ok;
+        let mut oob_base_arr = [1.10_f64; N_DUAL_DOMAINS];
+        let mut oob_cand_arr = [1.15_f64; N_DUAL_DOMAINS];
+        oob_cand_arr[0] = 1.65;
+        for d in 0..N_DUAL_DOMAINS {
+            oob_base_arr[d] *= lite_vars[d];
+            oob_cand_arr[d] *= lite_vars[d];
+        }
+        oob_base.all_tier_raws[0] = UattDomainRawLoss::from_dual_array(&oob_base_arr);
+        oob_cand.all_tier_raws[0] = UattDomainRawLoss::from_dual_array(&oob_cand_arr);
+        oob_cand.accept_obj = oob_base.accept_obj - 4.0;
+        assert!(uatt_score_db(Tier::Lite, &oob_base.all_tier_raws[0], oob_base.active_mask) > 0.0);
+        assert!(is_pass2_metrics_acceptable(oob_base, oob_cand, true, true));
     }
 }
