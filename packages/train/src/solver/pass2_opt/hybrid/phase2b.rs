@@ -29,7 +29,7 @@ use super::windows::{
 };
 use stage_eval::{
     dual_tier_weights, expand_with_guarded_varpro_full, maybe_update_stage_best,
-    should_skip_linear_phase2b,
+    select_preferred_full_stage_model, should_skip_linear_phase2b, track_full_stage_best,
 };
 
 pub(super) fn run_phase2b_progressive_adamw(
@@ -184,6 +184,7 @@ pub(super) fn run_phase2b_progressive_adamw(
         let mut work_model = model.clone();
         let mut best_stage_model = model.clone();
         let mut best_stage_loss = f64::INFINITY;
+        let mut best_full_stage: Option<(UattCapsuleMetrics, SonaModelF64)> = None;
         let tier_weights = dual_tier_weights(&dual_tiers);
         let n_chunks = chunks.len().max(1);
         let inv_chunks = 1.0 / (n_chunks as f64);
@@ -330,6 +331,17 @@ pub(super) fn run_phase2b_progressive_adamw(
                     &mut best_stage_loss,
                     &mut best_stage_model,
                 );
+                if !single_chunk {
+                    track_full_stage_best(
+                        ctx,
+                        &work_model,
+                        stage_ti,
+                        use_joint,
+                        tier_weights,
+                        stage_entry_m,
+                        &mut best_full_stage,
+                    )?;
+                }
             }
 
             let perm = ((global_step * 500) / total_steps.max(1)).clamp(50, 500) as u16;
@@ -373,6 +385,13 @@ pub(super) fn run_phase2b_progressive_adamw(
         }
         let stage_end_m =
             eval_tier_prefix_metrics(ctx, &best_stage_model, stage_ti, use_joint, tier_weights)?;
+        let (stage_end_m, best_stage_model) = select_preferred_full_stage_model(
+            stage_entry_m,
+            stage_end_m,
+            best_stage_model,
+            best_full_stage,
+            use_joint,
+        );
         if is_pass2_metrics_acceptable(stage_entry_m, stage_end_m, use_joint, false)
             || (stage_ti == ctx.max_tier
                 && is_pass2_metrics_acceptable(init_m, stage_end_m, use_joint, false))

@@ -7,8 +7,9 @@ use crate::perceptual::loss::dual_weights::AdaptiveDualWeights;
 use super::super::super::super::model::SonaModelF64;
 use super::super::super::matryoshka::expand_model_to_tier;
 use super::super::windows::{
-    HybridCtx, UattCapsuleMetrics, eval_full_capsule_metrics, is_pass2_metrics_acceptable,
-    refresh_active_tiers_varpro_per_tier, sync_top_level_from_tier_override,
+    HybridCtx, UattCapsuleMetrics, eval_full_capsule_metrics, eval_tier_prefix_metrics,
+    is_pass2_metrics_acceptable, refresh_active_tiers_varpro_per_tier,
+    sync_top_level_from_tier_override,
 };
 
 const LINEAR_ONLY_EARLY_EXIT_PHASE_LOCK_DB: f64 = -40.0;
@@ -143,5 +144,102 @@ pub(super) fn expand_with_guarded_varpro_full(
         Ok((post_m, cand))
     } else {
         Ok((pre_m, pre_ref))
+    }
+}
+
+pub(super) fn track_full_stage_best(
+    ctx: &HybridCtx<'_>,
+    work_model: &SonaModelF64,
+    stage_ti: usize,
+    use_joint: bool,
+    weights: [UattLossWeights; 4],
+    stage_entry_m: UattCapsuleMetrics,
+    best_full: &mut Option<(UattCapsuleMetrics, SonaModelF64)>,
+) -> Result<(), TrainError> {
+    let cand_m = eval_tier_prefix_metrics(ctx, work_model, stage_ti, use_joint, weights)?;
+    if !cand_m.accept_obj.is_finite() {
+        return Ok(());
+    }
+    let cand_ok = is_pass2_metrics_acceptable(stage_entry_m, cand_m, use_joint, false);
+    let replace = match best_full.as_ref() {
+        None => true,
+        Some((prev_m, _)) => {
+            let prev_ok = is_pass2_metrics_acceptable(stage_entry_m, *prev_m, use_joint, false);
+            (cand_ok && !prev_ok) || (cand_ok == prev_ok && cand_m.accept_obj < prev_m.accept_obj)
+        }
+    };
+    if replace {
+        *best_full = Some((cand_m, work_model.clone()));
+    }
+    Ok(())
+}
+
+pub(super) fn select_preferred_full_stage_model(
+    stage_entry_m: UattCapsuleMetrics,
+    end_m: UattCapsuleMetrics,
+    best_stage_model: SonaModelF64,
+    best_full: Option<(UattCapsuleMetrics, SonaModelF64)>,
+    use_joint: bool,
+) -> (UattCapsuleMetrics, SonaModelF64) {
+    let Some((full_m, full_model)) = best_full else {
+        return (end_m, best_stage_model);
+    };
+    let end_ok = is_pass2_metrics_acceptable(stage_entry_m, end_m, use_joint, false);
+    let full_ok = is_pass2_metrics_acceptable(stage_entry_m, full_m, use_joint, false);
+    let pick_full = (full_ok && (!end_ok || full_m.accept_obj < end_m.accept_obj))
+        || (!end_ok && full_m.accept_obj.is_finite() && full_m.accept_obj < end_m.accept_obj);
+    if pick_full {
+        (full_m, full_model)
+    } else {
+        (end_m, best_stage_model)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dnam_vm::Tier;
+
+    use crate::perceptual::loss::UattDomainRawLoss;
+    use crate::perceptual::loss::dual_weights::N_DUAL_DOMAINS;
+
+    use super::*;
+
+    fn synthetic_metrics(accept_obj: f64, top_pl_db: f64, raw_scale: f64) -> UattCapsuleMetrics {
+        let arr = [raw_scale * 1.0e-4; N_DUAL_DOMAINS];
+        let raw = UattDomainRawLoss::from_dual_array(&arr);
+        UattCapsuleMetrics {
+            accept_obj,
+            top_tier_loss: accept_obj,
+            top_tier_phase_lock_db: top_pl_db,
+            top_tier_uatt_score_db: accept_obj,
+            top_tier_max_ratio: raw_scale,
+            top_tier_raw: raw,
+            all_tier_raws: [raw; 4],
+            active_mask: [true; N_DUAL_DOMAINS],
+            top_tier: Tier::Ultra,
+        }
+    }
+
+    #[test]
+    fn test_select_preferred_full_stage_model_avoids_late_chunk_overfit() {
+        let sr = 48_000.0_f64;
+        let entry_m = synthetic_metrics(2.50, -18.0, 2.0);
+        let full_m = synthetic_metrics(1.276, -24.5, 0.4);
+        let overfit_end_m = synthetic_metrics(3.127, -19.0, 3.0);
+
+        let mut full_model = SonaModelF64::new(sr);
+        full_model.direct_s2_u_gain = [0.75, 0.75];
+        let mut overfit_model = SonaModelF64::new(sr);
+        overfit_model.direct_s2_u_gain = [1.45, 1.45];
+
+        let (chosen_m, chosen_model) = select_preferred_full_stage_model(
+            entry_m,
+            overfit_end_m,
+            overfit_model,
+            Some((full_m, full_model.clone())),
+            true,
+        );
+        assert_eq!(chosen_m.accept_obj, full_m.accept_obj);
+        assert_eq!(chosen_model.direct_s2_u_gain, full_model.direct_s2_u_gain);
     }
 }

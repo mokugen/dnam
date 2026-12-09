@@ -73,10 +73,11 @@ pub(super) fn try_bilinear_preconv_varpro(
         || start_view.pre_conv_u_gain[1].abs() > 1.0e-6
         || start_view.pre_conv_hp_gain[0].abs() > 1.0e-6
         || start_view.pre_conv_hp_gain[1].abs() > 1.0e-6;
-    let start_pre_u_large = start_view.pre_conv_u_gain[0].abs() >= 0.25
-        || start_view.pre_conv_u_gain[1].abs() >= 0.25
-        || start_view.pre_conv_hp_gain[0].abs() >= 0.25
-        || start_view.pre_conv_hp_gain[1].abs() >= 0.25;
+    const PRE_CONV_DRAIN_FLOOR: f64 = 0.02;
+    let start_pre_u_large = start_view.pre_conv_u_gain[0].abs() >= PRE_CONV_DRAIN_FLOOR
+        || start_view.pre_conv_u_gain[1].abs() >= PRE_CONV_DRAIN_FLOOR
+        || start_view.pre_conv_hp_gain[0].abs() >= PRE_CONV_DRAIN_FLOOR
+        || start_view.pre_conv_hp_gain[1].abs() >= PRE_CONV_DRAIN_FLOOR;
     let start_pre_w_sq: f64 = start_view.w_ro[..lite_rows]
         .iter()
         .flat_map(|row| row[..6].iter())
@@ -476,7 +477,7 @@ mod tests {
         let mut active_wro_model = SonaModelF64::new(sr);
         active_wro_model.active_fir_taps = 32;
         active_wro_model.core_quads[0] = oracle.core_quads[0];
-        active_wro_model.pre_conv_u_gain = [1.0, 1.0];
+        active_wro_model.pre_conv_u_gain = [0.10, 0.10];
         active_wro_model.fir_l[0] = 0.6;
         active_wro_model.fir_r[0] = 0.6;
         active_wro_model.w_ro[0][0] = 0.05;
@@ -497,8 +498,8 @@ mod tests {
             .unwrap()
             .phase_lock_db();
         assert!(
-            active_pl_db <= -40.0 && active_wro_model.pre_conv_u_gain[0].abs() < 0.1,
-            "expected bilinear pre_conv escape with active w_ro, got pl={active_pl_db:.2} dB pre_conv_u={:?}",
+            active_pl_db <= -40.0 && active_wro_model.pre_conv_u_gain[0].abs() < 0.02,
+            "expected bilinear pre_conv drain below 0.02 with active w_ro, got pl={active_pl_db:.2} dB pre_conv_u={:?}",
             active_wro_model.pre_conv_u_gain
         );
         let ovr0 = active_wro_model.tier_overrides[0].as_deref().unwrap();

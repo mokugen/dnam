@@ -79,7 +79,7 @@ pub(super) fn run_phase2c_ssbroyden(
     } else if ctx.fast_mode {
         if n > 8_192 { 2 } else { 1 }
     } else {
-        ctx.config.max_epochs.div_ceil(4).clamp(1, 2)
+        ctx.config.max_epochs.div_ceil(2).clamp(2, 6)
     };
     let blocks = build_windows(ctx, block_len, max_blocks)?;
     let iters_per_block = if ctx.fast_mode {
@@ -329,10 +329,15 @@ pub(super) fn run_phase2c_ssbroyden(
             work_model = best_model.clone();
         }
 
+        const PHASE2C_OUTER_DIMINISHING_DELTA_DB: f64 = 0.05;
+        let delta_thresh = if blk_idx >= 2 {
+            PHASE2C_OUTER_DIMINISHING_DELTA_DB
+        } else {
+            DIMINISHING_RETURNS_DELTA_DB
+        };
         if prev_uatt_score_db.is_finite()
             && cand_m.top_tier_uatt_score_db.is_finite()
-            && (prev_uatt_score_db - cand_m.top_tier_uatt_score_db).abs()
-                < DIMINISHING_RETURNS_DELTA_DB
+            && (prev_uatt_score_db - cand_m.top_tier_uatt_score_db).abs() < delta_thresh
         {
             streak += 1;
         } else {
