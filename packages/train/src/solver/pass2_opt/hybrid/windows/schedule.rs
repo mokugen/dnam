@@ -179,7 +179,9 @@ pub(in crate::solver::pass2_opt) fn select_dry_stratified_window_starts(
         pen
     };
 
-    // Order target zone focus: Peak (Zone 3) -> Nominal (Zone 2) -> Quiet/Decay (Zone 1).
+    // Order target zone focus: Peak (Zone 3) -> Nominal (Zone 2) -> Quiet/Decay (Zone 1),
+    // preferring a quiet/decay boundary spanning a Zone 0 silent gap when silent gaps exist.
+    let has_zone0_gaps = pref[nf][0] > 0;
     let zone_order = [3_usize, 2_usize, 1_usize];
     let mut chosen = Vec::with_capacity(k);
     for slot in 0..k {
@@ -196,7 +198,16 @@ pub(in crate::solver::pass2_opt) fn select_dry_stratified_window_starts(
                 2 => 2.0 * zf[2] + 0.35 * active + 0.02 * rms.sqrt() - 1.25 * ov,
                 _ => {
                     let active_gate = if active > 0.05 { 0.4 * active } else { -1.0 };
-                    2.0 * zf[1] + 0.25 * zf[2] + active_gate - 1.25 * ov
+                    let gap_boundary_bonus = if has_zone0_gaps
+                        && zf[0] >= 0.10
+                        && active >= 0.20
+                        && (zf[1] >= 0.10 || zf[2] >= 0.20)
+                    {
+                        1.5 + 0.5 * zf[0].min(0.45)
+                    } else {
+                        0.0
+                    };
+                    2.0 * zf[1] + 0.25 * zf[2] + active_gate + gap_boundary_bonus - 1.25 * ov
                 }
             };
             if score > best_score {
@@ -564,6 +575,49 @@ mod tests {
         // (`target_l/r = tanh(10 * in)`) leaves the stratified start indices identical.
         let starts_repeat = select_dry_stratified_window_starts(&in_l, &in_r, sr, false, wl, 3);
         assert_eq!(starts, starts_repeat);
+    }
+
+    #[test]
+    fn test_dry_stratified_windows_slot2_captures_zone1_to_zone0_silent_gap_tail() {
+        let sr = 48_000.0_f64;
+        let n = 32_768_usize;
+        let mut in_l = vec![0.0_f64; n];
+        for (t, v) in in_l.iter_mut().enumerate() {
+            let amp = if t < 8_192 {
+                1.0
+            } else if t < 16_384 {
+                0.28
+            } else if t < 20_480 {
+                0.08
+            } else if t < 24_576 {
+                0.0
+            } else {
+                0.08
+            };
+            *v = amp * (TAU * 330.0 * (t as f64) / sr).sin();
+        }
+        let in_r = in_l.clone();
+        let wl = 4_096_usize;
+        let starts = select_dry_stratified_window_starts(&in_l, &in_r, sr, true, wl, 3);
+        assert_eq!(starts.len(), 3);
+
+        let dry = build_dry_guide_signal(&in_l, &in_r, true);
+        let guide = DryGuide::new(&dry, sr);
+        let s2 = starts[2];
+        let mut z0 = 0_usize;
+        let mut active = 0_usize;
+        for sample in (s2..s2 + wl).step_by(32) {
+            if guide.at_sample(sample).1 == 0 {
+                z0 += 1;
+            } else {
+                active += 1;
+            }
+        }
+        let total = (z0 + active).max(1) as f64;
+        assert!(
+            (z0 as f64) / total >= 0.10 && (active as f64) / total >= 0.20,
+            "slot 2 must span both active signal and Zone 0 silent gap (z0={z0}, active={active})"
+        );
     }
 
     #[test]

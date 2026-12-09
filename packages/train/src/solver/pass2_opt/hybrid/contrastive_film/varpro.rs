@@ -40,8 +40,6 @@ struct StemBasisSlice {
     u_down_r: Vec<f64>,
     hp_down_l: Vec<f64>,
     hp_down_r: Vec<f64>,
-    pre_conv_l: Vec<f64>,
-    pre_conv_r: Vec<f64>,
     odd_l: Vec<Vec<f64>>,
     odd_r: Vec<Vec<f64>>,
     even_l: Vec<Vec<f64>>,
@@ -56,7 +54,6 @@ struct ChannelSolution {
     direct_s2_u: f64,
     direct_s2_hp: f64,
     w_ro_6_to_11: Vec<[f64; 3]>,
-    fir: Vec<f64>,
 }
 
 /// Evaluation spec for [`refresh_multistem_varpro`].
@@ -265,8 +262,6 @@ pub(crate) fn refresh_multistem_varpro(
             u_down_r: u_down_r[os_lat..os_lat + n].to_vec(),
             hp_down_l: hp_down_l[os_lat..os_lat + n].to_vec(),
             hp_down_r: hp_down_r[os_lat..os_lat + n].to_vec(),
-            pre_conv_l,
-            pre_conv_r,
             odd_l: odd_l
                 .into_iter()
                 .map(|v| v[os_lat..os_lat + n].to_vec())
@@ -301,9 +296,8 @@ pub(crate) fn refresh_multistem_varpro(
     let solve_chan = |is_right: bool| -> Result<ChannelSolution, TrainError> {
         let ch = usize::from(is_right);
         let base_dim = 2 + 3 * n_rows;
-        let total_dim = base_dim + active_fir;
-        let mut feats = Vec::with_capacity(m_total * total_dim);
-        let mut anchors: Vec<(usize, f64)> = Vec::with_capacity(total_dim);
+        let mut feats = Vec::with_capacity(m_total * base_dim);
+        let mut anchors: Vec<(usize, f64)> = Vec::with_capacity(base_dim);
 
         for sl in &stem_slices {
             let u = if is_right { &sl.u_down_r } else { &sl.u_down_l };
@@ -345,26 +339,6 @@ pub(crate) fn refresh_multistem_varpro(
             }
         }
 
-        for k in 0..active_fir {
-            for sl in &stem_slices {
-                let pc = if is_right {
-                    &sl.pre_conv_r
-                } else {
-                    &sl.pre_conv_l
-                };
-                for t in warmup..n {
-                    let t_eff = os_lat + t;
-                    let v = if t_eff >= k {
-                        pc[t_eff - k] * dry_mix
-                    } else {
-                        0.0
-                    };
-                    feats.push(v as f32);
-                }
-            }
-            anchors.push((base_dim + k, 0.0));
-        }
-
         let mut tgts = Vec::with_capacity(m_total);
         for sl in &stem_slices {
             let rt = if is_right {
@@ -377,7 +351,9 @@ pub(crate) fn refresh_multistem_varpro(
             }
         }
 
-        let sol = solve_ls_column_system(runner, &feats, &tgts, &anchors, m_total, total_dim)?;
+        // Solve only direct Stage-2 and FiLM-modulated CoreQuad readouts (`FIR` target = 0)
+        // so collinear `pre_conv_l` cannot inflate static `FIR` across divergent EQ stems.
+        let sol = solve_ls_column_system(runner, &feats, &tgts, &anchors, m_total, base_dim)?;
         let direct_s2_u = sanitize_unit_f64(sol[0], -8.0, 8.0, base_view.direct_s2_u_gain[ch]);
         let direct_s2_hp = sanitize_unit_f64(sol[1], -8.0, 8.0, base_view.direct_s2_hp_gain[ch]);
         let mut w_ro_6_to_11 = Vec::with_capacity(n_rows);
@@ -389,14 +365,10 @@ pub(crate) fn refresh_multistem_varpro(
                 sanitize_unit_f64(sol[off + 2], -16.0, 16.0, base_view.w_ro[lane][10 + ch]),
             ]);
         }
-        let fir: Vec<f64> = (0..active_fir)
-            .map(|k| sanitize_unit_f64(sol[base_dim + k], -8.0, 8.0, 0.0))
-            .collect();
         Ok(ChannelSolution {
             direct_s2_u,
             direct_s2_hp,
             w_ro_6_to_11,
-            fir,
         })
     };
 
@@ -428,8 +400,8 @@ pub(crate) fn refresh_multistem_varpro(
                 (1.0 - alpha) * cand.w_ro[lane][11] + alpha * sol_r.w_ro_6_to_11[lane][2];
         }
         for k in 0..active_fir {
-            cand.fir_l[k] = (1.0 - alpha) * cand.fir_l[k] + alpha * sol_l.fir[k];
-            cand.fir_r[k] = (1.0 - alpha) * cand.fir_r[k] + alpha * sol_r.fir[k];
+            cand.fir_l[k] *= 1.0 - alpha;
+            cand.fir_r[k] *= 1.0 - alpha;
         }
         cand.tier_overrides[ti] = None;
         let cand_view = materialize_tier_view(&cand, ti);

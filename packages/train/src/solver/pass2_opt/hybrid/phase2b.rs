@@ -2,6 +2,10 @@
 //! repeatability-budget-normalized dual shares, periodic `uplo='U'` VarPro refresh, and `PCGrad`
 //! (`ADR-0029`, `ref[train.pipeline.backbone-trajectory-opt]`).
 
+mod stage_eval;
+
+pub(super) use stage_eval::symmetrize_mono_model_in_pass2;
+
 use dnam_vm::Tier;
 
 use crate::error::TrainError;
@@ -23,64 +27,10 @@ use super::windows::{
     publish_progress, refresh_active_tiers_varpro_per_tier, refresh_lower_tiers_varpro_full,
     sync_tier_overrides_readouts_from_model, sync_top_level_from_tier_override, tier_for_index,
 };
-
-fn maybe_update_stage_best(
-    cand_loss: f64,
-    work_model: &SonaModelF64,
-    best_stage_loss: &mut f64,
-    best_stage_model: &mut SonaModelF64,
-) {
-    if cand_loss.is_finite() && cand_loss < *best_stage_loss {
-        *best_stage_loss = cand_loss;
-        *best_stage_model = work_model.clone();
-    }
-}
-
-const LINEAR_ONLY_EARLY_EXIT_PHASE_LOCK_DB: f64 = -40.0;
-const _: () = assert!(LINEAR_ONLY_EARLY_EXIT_PHASE_LOCK_DB <= -40.0);
-
-#[inline]
-#[must_use]
-fn should_skip_linear_phase2b(linear_only: bool, phase_lock_db: f64, uatt_score_db: f64) -> bool {
-    linear_only
-        && phase_lock_db.is_finite()
-        && phase_lock_db <= LINEAR_ONLY_EARLY_EXIT_PHASE_LOCK_DB
-        && uatt_score_db.is_finite()
-        && uatt_score_db <= 0.0
-}
-
-#[inline]
-fn dual_tier_weights(dual_tiers: &[AdaptiveDualWeights; 4]) -> [UattLossWeights; 4] {
-    [
-        dual_tiers[0].to_uatt_weights(),
-        dual_tiers[1].to_uatt_weights(),
-        dual_tiers[2].to_uatt_weights(),
-        dual_tiers[3].to_uatt_weights(),
-    ]
-}
-
-fn expand_with_guarded_varpro_full(
-    ctx: &HybridCtx<'_>,
-    base_stage: &SonaModelF64,
-    from_ti: usize,
-    use_joint: bool,
-    weights: [UattLossWeights; 4],
-) -> Result<(UattCapsuleMetrics, SonaModelF64), TrainError> {
-    let mut cand = base_stage.clone();
-    for rem in (from_ti + 1)..=ctx.max_tier {
-        expand_model_to_tier(&mut cand, rem - 1, rem);
-    }
-    let pre_ref = cand.clone();
-    let pre_m = eval_full_capsule_metrics(ctx, &pre_ref, use_joint, weights)?;
-    refresh_active_tiers_varpro_per_tier(ctx, None, weights, &mut cand, ctx.max_tier, use_joint)?;
-    sync_top_level_from_tier_override(&mut cand, ctx.max_tier);
-    let post_m = eval_full_capsule_metrics(ctx, &cand, use_joint, weights)?;
-    if is_pass2_metrics_acceptable(pre_m, post_m, use_joint, false) {
-        Ok((post_m, cand))
-    } else {
-        Ok((pre_m, pre_ref))
-    }
-}
+use stage_eval::{
+    dual_tier_weights, expand_with_guarded_varpro_full, maybe_update_stage_best,
+    should_skip_linear_phase2b,
+};
 
 pub(super) fn run_phase2b_progressive_adamw(
     ctx: &HybridCtx<'_>,
@@ -89,6 +39,10 @@ pub(super) fn run_phase2b_progressive_adamw(
     linear_only: bool,
     keep_clean_quad0: bool,
 ) -> Result<UattCapsuleMetrics, TrainError> {
+    let is_mono_tied = ctx.config.single_input && !ctx.config.is_stereo;
+    if is_mono_tied {
+        symmetrize_mono_model_in_pass2(model);
+    }
     let use_joint = ctx.config.use_progressive_matryoshka && ctx.max_tier > 0;
     let stages: Vec<usize> = if linear_only || !use_joint {
         vec![ctx.max_tier]
@@ -100,6 +54,8 @@ pub(super) fn run_phase2b_progressive_adamw(
             .adamw_steps
             .min(ctx.config.max_epochs.max(2) * 4)
             .max(stages.len() * 3)
+    } else if use_joint && ctx.config.adamw_steps >= 24 {
+        (ctx.config.adamw_steps * 2).max(stages.len() * 14)
     } else {
         ctx.config.adamw_steps.max(stages.len() * 4)
     };
@@ -134,8 +90,8 @@ pub(super) fn run_phase2b_progressive_adamw(
     let initial_snapshot = model.clone();
 
     let adamw_cfg = AdamWConfig {
-        lr_max: 6.0e-3,
-        lr_min: 5.0e-4,
+        lr_max: if use_joint { 3.5e-2 } else { 6.0e-3 },
+        lr_min: if use_joint { 2.0e-3 } else { 5.0e-4 },
         warmup_steps: (total_steps / 10).min(4),
         beta1: 0.9,
         beta2: 0.999,
@@ -174,6 +130,9 @@ pub(super) fn run_phase2b_progressive_adamw(
                 false,
             )?;
             sync_top_level_from_tier_override(model, stage_ti);
+            if is_mono_tied {
+                symmetrize_mono_model_in_pass2(model);
+            }
             let post_exp_m =
                 eval_tier_prefix_metrics(ctx, model, stage_ti, use_joint, expand_weights)?;
             if !is_pass2_metrics_acceptable(pre_exp_m, post_exp_m, use_joint, false) {
@@ -232,6 +191,9 @@ pub(super) fn run_phase2b_progressive_adamw(
         for local_step in 0..stage_steps {
             space.decode(&u, &mut x, &mut jac);
             layout.unpack(&x, &mut work_model);
+            if is_mono_tied {
+                symmetrize_mono_model_in_pass2(&mut work_model);
+            }
             sync_tier_overrides_readouts_from_model(&mut work_model, stage_ti);
             let mut step_loss = 0.0_f64;
             gu_acc.fill(0.0);
@@ -297,6 +259,9 @@ pub(super) fn run_phase2b_progressive_adamw(
             if (local_step + 1) % refresh_every == 0 || local_step + 1 == stage_steps {
                 space.decode(&u, &mut x, &mut jac);
                 layout.unpack(&x, &mut work_model);
+                if is_mono_tied {
+                    symmetrize_mono_model_in_pass2(&mut work_model);
+                }
                 sync_tier_overrides_readouts_from_model(&mut work_model, stage_ti);
                 let first_win = chunks.first();
                 let first_win_len = first_win.map_or(0, |c| c.len());
@@ -316,6 +281,9 @@ pub(super) fn run_phase2b_progressive_adamw(
                         use_joint,
                     )?;
                     sync_top_level_from_tier_override(&mut work_model, stage_ti);
+                    if is_mono_tied {
+                        symmetrize_mono_model_in_pass2(&mut work_model);
+                    }
                     adamw.reset_moments_mask(&ro_mask);
                     if include_readouts {
                         let (re_x, _) = layout.pack(&work_model);
@@ -389,6 +357,9 @@ pub(super) fn run_phase2b_progressive_adamw(
                 use_joint,
             )?;
             sync_top_level_from_tier_override(&mut best_stage_model, stage_ti);
+            if is_mono_tied {
+                symmetrize_mono_model_in_pass2(&mut best_stage_model);
+            }
             let post_post_m = eval_tier_prefix_metrics(
                 ctx,
                 &best_stage_model,
@@ -429,6 +400,9 @@ pub(super) fn run_phase2b_progressive_adamw(
     let pre_final_varpro = model.clone();
     let pre_final_m = eval_full_capsule_metrics(ctx, &pre_final_varpro, use_joint, final_weights)?;
     refresh_active_tiers_varpro_per_tier(ctx, None, final_weights, model, ctx.max_tier, use_joint)?;
+    if is_mono_tied {
+        symmetrize_mono_model_in_pass2(model);
+    }
     let post_final_m = eval_full_capsule_metrics(ctx, model, use_joint, final_weights)?;
     let final_m = if is_pass2_metrics_acceptable(pre_final_m, post_final_m, use_joint, false) {
         post_final_m

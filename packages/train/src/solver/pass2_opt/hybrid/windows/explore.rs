@@ -128,6 +128,10 @@ pub(in super::super) fn explore_candidate_short(
     if wins.is_empty() {
         return Ok(f64::INFINITY);
     }
+    let is_mono_tied = ctx.config.single_input && !ctx.config.is_stereo;
+    if is_mono_tied {
+        super::super::phase2b::symmetrize_mono_model_in_pass2(cand);
+    }
     let has_op_t = has_active_op_t(cand, TIER_QUADS[stage_ti]);
     let include_extras = has_op_t || cand.active_kautz_pairs > 0;
     let is_contrastive = ctx.has_contrastive();
@@ -170,6 +174,9 @@ pub(in super::super) fn explore_candidate_short(
     for step in 0..steps {
         space.decode(&u, &mut x, &mut jac);
         layout.unpack(&x, &mut work);
+        if is_mono_tied {
+            super::super::phase2b::symmetrize_mono_model_in_pass2(&mut work);
+        }
         sync_tier_overrides_readouts_from_model(&mut work, stage_ti);
         let mut l_sum = 0.0_f64;
         gx_acc.fill(0.0);
@@ -204,6 +211,9 @@ pub(in super::super) fn explore_candidate_short(
         );
     } else {
         let _ = refresh_active_tiers_varpro(ctx, None, w_expl, &mut best_model, stage_ti, true);
+    }
+    if is_mono_tied {
+        super::super::phase2b::symmetrize_mono_model_in_pass2(&mut best_model);
     }
     let mut fin_sum = 0.0_f64;
     for win in wins {

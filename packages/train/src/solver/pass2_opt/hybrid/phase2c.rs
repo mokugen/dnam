@@ -18,6 +18,7 @@ use super::contrastive_film::leverage_anchor::{
     ControlLeverageAnchor, compute_outer_anchor_eff_weight, eval_control_leverage_anchor_and_grad,
     preserves_control_leverage_floors,
 };
+use super::phase2b::symmetrize_mono_model_in_pass2;
 use super::windows::{
     HybridCtx, UattCapsuleMetrics, build_windows, compute_two_scale_schedule,
     eval_full_capsule_metrics, eval_single_tier_with_grad, is_pass2_metrics_acceptable,
@@ -47,6 +48,16 @@ fn should_skip_linear_phase2c(linear_only: bool, phase_lock_db: f64, uatt_score_
         && phase_lock_db <= LINEAR_ONLY_EARLY_EXIT_PHASE_LOCK_DB
         && uatt_score_db.is_finite()
         && uatt_score_db <= 0.0
+}
+
+#[inline]
+fn keep_expelled_fir_zero(model: &mut SonaModelF64) {
+    model.fir_l.fill(0.0);
+    model.fir_r.fill(0.0);
+    for ov in model.tier_overrides.iter_mut().flatten() {
+        ov.fir_l.fill(0.0);
+        ov.fir_r.fill(0.0);
+    }
 }
 
 pub(super) fn run_phase2c_ssbroyden(
@@ -102,11 +113,25 @@ pub(super) fn run_phase2c_ssbroyden(
     }
     let mut best_model = model.clone();
     let mut work_model = model.clone();
+    let is_mono_tied = ctx.config.single_input && !ctx.config.is_stereo;
+    if is_mono_tied {
+        symmetrize_mono_model_in_pass2(&mut work_model);
+    }
     let mut prev_uatt_score_db = best_m.top_tier_uatt_score_db;
     let mut streak = 0_usize;
     let mut converged = false;
     let mut ssb_state: Option<SsBroydenState> = None;
     let has_contrastive = ctx.has_contrastive();
+    let keep_contrastive_fir_expelled = has_contrastive
+        && work_model.pre_conv_u_gain[0].abs() < 1.0e-6
+        && work_model.pre_conv_u_gain[1].abs() < 1.0e-6
+        && work_model
+            .fir_l
+            .iter()
+            .chain(&work_model.fir_r)
+            .map(|&v| v * v)
+            .sum::<f64>()
+            < 0.02;
 
     for blk_idx in 0..max_blocks {
         let win = &blocks[blk_idx % blocks.len()];
@@ -164,6 +189,12 @@ pub(super) fn run_phase2c_ssbroyden(
             &ssb_cfg,
             |cand_x, grad_opt| {
                 layout.unpack(cand_x, &mut cand_model);
+                if is_mono_tied {
+                    symmetrize_mono_model_in_pass2(&mut cand_model);
+                }
+                if keep_contrastive_fir_expelled {
+                    keep_expelled_fir_zero(&mut cand_model);
+                }
                 if has_contrastive {
                     sync_tier_overrides_shared_preconv_from_model(&mut cand_model, final_ti);
                 } else {
@@ -258,6 +289,12 @@ pub(super) fn run_phase2c_ssbroyden(
         *global_epochs += res.iters_run.max(1);
 
         layout.unpack(&res.best_params, &mut cand_model);
+        if is_mono_tied {
+            symmetrize_mono_model_in_pass2(&mut cand_model);
+        }
+        if keep_contrastive_fir_expelled {
+            keep_expelled_fir_zero(&mut cand_model);
+        }
         if has_contrastive {
             sync_tier_overrides_shared_preconv_from_model(&mut cand_model, final_ti);
         } else {
@@ -272,6 +309,12 @@ pub(super) fn run_phase2c_ssbroyden(
                 final_ti,
                 use_joint,
             )?;
+            if is_mono_tied {
+                symmetrize_mono_model_in_pass2(&mut cand_model);
+            }
+            if keep_contrastive_fir_expelled {
+                keep_expelled_fir_zero(&mut cand_model);
+            }
         }
         let cand_m = eval_full_capsule_metrics(ctx, &cand_model, use_joint, block_weights)?;
         let base_floor_ok = preserves_control_leverage_floors(anchor_opt, &best_model);

@@ -7,7 +7,7 @@ use dnam_kernels::MIN_TPT_G;
 
 use crate::gpu::abi::PRESCREEN_SEED_PARAM_STRIDE;
 
-use super::super::super::model::{CoreQuadF64, FrontSvfF64, SonaModelF64};
+use super::super::super::model::{CoreQuadF64, SonaModelF64};
 
 #[inline]
 fn van_der_corput(mut idx: usize, base: usize) -> f64 {
@@ -98,26 +98,6 @@ fn set_clean_v4_dynamics(quad: &mut CoreQuadF64) {
     quad.out_gain = [1.0; 4];
 }
 
-#[inline]
-fn seed_clean_front_svf(model: &mut SonaModelF64) {
-    model.front_svf[0] = FrontSvfF64 {
-        front_svf_g: [0.77; 4],
-        front_svf_k: [1.4; 4],
-        front_c_lp: [0.0; 4],
-        front_c_bp: [-0.25, -0.5, -1.0, -2.0],
-        front_c_u: [1.0; 4],
-    };
-    for fsvf in &mut model.front_svf[1..3] {
-        *fsvf = FrontSvfF64 {
-            front_svf_g: [0.35, 0.65, 1.0, 1.5],
-            front_svf_k: [1.4; 4],
-            front_c_lp: [0.15; 4],
-            front_c_bp: [-0.35; 4],
-            front_c_u: [1.0; 4],
-        };
-    }
-}
-
 fn set_octave_quad(quad: &mut CoreQuadF64, sr_hz: f64, spec: &OctaveQuadSpec) {
     quad.svf_g = spec.freqs_hz.map(|fc| {
         (PI * (fc / sr_hz.max(8_000.0)).clamp(1.0e-4, 0.45))
@@ -197,8 +177,8 @@ pub(in crate::solver::pass2_opt) fn init_universal_multiscale_core_quads(
             tones: lpf_6db_bp,
             lru_rel: [0.996, 0.992, 0.985, 0.970],
             lru_atk: [0.65, 0.45, 0.25, 0.15],
-            lru_kap: [0.4, 0.6, 0.8, 1.0],
-            sag: [0.45, 0.65, 0.80, 0.90],
+            lru_kap: [0.0; 4],
+            sag: [0.0; 4],
             drive: [0.25, 0.5, 0.75, 1.0],
             lin_mix: [0.5, 0.75, 0.0, 0.0],
             link: 0.5,
@@ -210,8 +190,8 @@ pub(in crate::solver::pass2_opt) fn init_universal_multiscale_core_quads(
             tones: bp_split,
             lru_rel: [0.994, 0.988, 0.975, 0.950],
             lru_atk: [0.80, 0.60, 0.35, 0.20],
-            lru_kap: [0.5, 0.7, 0.9, 1.0],
-            sag: [0.60, 0.75, 0.85, 0.92],
+            lru_kap: [0.0; 4],
+            sag: [0.0; 4],
             drive: [0.6, 1.2, 2.0, 3.0],
             lin_mix: [0.0; 4],
             link: 0.8,
@@ -223,8 +203,8 @@ pub(in crate::solver::pass2_opt) fn init_universal_multiscale_core_quads(
             tones: hpf_broadband,
             lru_rel: [0.995, 0.990, 0.980, 0.960],
             lru_atk: [0.50, 0.35, 0.20, 0.10],
-            lru_kap: [0.3, 0.5, 0.7, 0.9],
-            sag: [0.25, 0.50, 0.75, 0.90],
+            lru_kap: [0.0; 4],
+            sag: [0.0; 4],
             drive: [0.5, 1.2, 2.2, 3.5],
             lin_mix: [0.0; 4],
             link: 0.25,
@@ -236,8 +216,8 @@ pub(in crate::solver::pass2_opt) fn init_universal_multiscale_core_quads(
             tones: hpf_6db,
             lru_rel: [0.9985, 0.997, 0.993, 0.986],
             lru_atk: [0.75, 0.55, 0.35, 0.20],
-            lru_kap: [0.6, 0.75, 0.85, 1.0],
-            sag: [0.55, 0.75, 0.88, 0.95],
+            lru_kap: [0.02; 4],
+            sag: [0.0; 4],
             drive: [0.6, 1.2, 2.2, 3.2],
             lin_mix: [0.0; 4],
             link: 1.0,
@@ -249,8 +229,8 @@ pub(in crate::solver::pass2_opt) fn init_universal_multiscale_core_quads(
             tones: hi_oct,
             lru_rel: [0.9985, 0.997, 0.993, 0.986],
             lru_atk: [0.75, 0.55, 0.35, 0.20],
-            lru_kap: [0.6, 0.75, 0.85, 1.0],
-            sag: [0.55, 0.75, 0.88, 0.95],
+            lru_kap: [0.02; 4],
+            sag: [0.0; 4],
             drive: [0.8, 1.5, 2.5, 3.5],
             lin_mix: [0.0; 4],
             link: 1.0,
@@ -262,8 +242,8 @@ pub(in crate::solver::pass2_opt) fn init_universal_multiscale_core_quads(
             tones: bp_only,
             lru_rel: [0.995, 0.990, 0.980, 0.960],
             lru_atk: [0.60, 0.40, 0.25, 0.15],
-            lru_kap: [0.4, 0.6, 0.8, 0.95],
-            sag: [0.30, 0.65, 0.85, 0.94],
+            lru_kap: [0.02; 4],
+            sag: [0.0; 4],
             drive: [0.7, 1.4, 2.4, 3.5],
             lin_mix: [0.0; 4],
             link: 0.5,
@@ -275,8 +255,8 @@ pub(in crate::solver::pass2_opt) fn init_universal_multiscale_core_quads(
             tones: bp_split,
             lru_rel: [0.997, 0.991, 0.978, 0.940],
             lru_atk: [0.70, 0.50, 0.30, 0.15],
-            lru_kap: [0.5, 0.7, 0.85, 1.0],
-            sag: [0.50, 0.72, 0.88, 0.95],
+            lru_kap: [0.02; 4],
+            sag: [0.0; 4],
             drive: [0.6, 1.4, 2.4, 3.5],
             lin_mix: [0.0; 4],
             link: 0.75,
@@ -288,8 +268,8 @@ pub(in crate::solver::pass2_opt) fn init_universal_multiscale_core_quads(
             tones: low_oct,
             lru_rel: [0.9992, 0.996, 0.980, 0.920],
             lru_atk: [0.85, 0.50, 0.25, 0.10],
-            lru_kap: [0.6, 0.8, 0.9, 1.0],
-            sag: [0.70, 0.85, 0.93, 0.95],
+            lru_kap: [0.02; 4],
+            sag: [0.0; 4],
             drive: [0.35, 0.75, 1.35, 2.1],
             lin_mix: [0.0; 4],
             link: 1.0,
@@ -301,8 +281,8 @@ pub(in crate::solver::pass2_opt) fn init_universal_multiscale_core_quads(
             tones: hi_oct,
             lru_rel: [0.9992, 0.996, 0.980, 0.920],
             lru_atk: [0.85, 0.50, 0.25, 0.10],
-            lru_kap: [0.6, 0.8, 0.9, 1.0],
-            sag: [0.70, 0.85, 0.93, 0.95],
+            lru_kap: [0.02; 4],
+            sag: [0.0; 4],
             drive: [0.25, 0.45, 0.70, 1.0],
             lin_mix: [0.0; 4],
             link: 1.0,
@@ -313,14 +293,6 @@ pub(in crate::solver::pass2_opt) fn init_universal_multiscale_core_quads(
     }
     if model.core_quads[3].rect_sign.iter().all(|&v| v > 0.0) {
         model.core_quads[3].rect_sign = [1.0, -1.0, 1.0, -1.0];
-    }
-
-    let front_inert = model.front_svf.iter().all(|f| {
-        f.front_c_lp.iter().all(|&v| v.abs() < 1.0e-12)
-            && f.front_c_bp.iter().all(|&v| v.abs() < 1.0e-12)
-    });
-    if front_inert {
-        seed_clean_front_svf(model);
     }
 
     let pre_conv_enabled = model.active_fir_taps == 0
@@ -383,7 +355,7 @@ pub(in crate::solver::pass2_opt) fn unpack_prescreen_seed(
     if q0.rect_sign.iter().all(|&v| v >= 0.0) {
         q0.rect_sign = [if s[12] < 0.0 { -1.0 } else { 1.0 }; 4];
     }
-    q0.sag_depth = [f64::from(s[13]); 4];
+    q0.sag_depth = [0.0; 4];
     q0.adaa_drive = [
         d0,
         (0.5 * d0).clamp(0.25, 30.0),
@@ -460,6 +432,10 @@ pub(in crate::solver::pass2_opt) fn seed_pass1_inert_defaults(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::solver::model::FrontSvfF64;
+    use crate::solver::pass5_emit::{
+        Pass5EmitConfig, decode_dnam_bin_to_model, encode_model_to_dnam_bin,
+    };
 
     #[test]
     fn test_clean_multiscale_core_quads_v4_dynamics_front_svf_and_pre_conv_seeding() {
@@ -469,6 +445,7 @@ mod tests {
         unpack_prescreen_seed(&mut seeded, &tbl, 0, 48_000.0);
 
         for (qi, q) in seeded.core_quads.iter().enumerate() {
+            assert_eq!(q.sag_depth, [0.0; 4], "q{qi} sag_depth");
             assert_eq!(q.lru_bias_drive, [0.0; 4], "q{qi} lru_bias_drive");
             assert_eq!(q.wavefolder_mix, [0.0; 4], "q{qi} wf_mix");
             assert_eq!(q.glu_mix, [0.0; 4], "q{qi} glu");
@@ -478,6 +455,9 @@ mod tests {
             assert_eq!(q.se_w_sq, [0.25; 4], "q{qi} se_w_sq");
             assert_eq!(q.se_d_bus, [0.0; 4], "q{qi} se_d_bus");
             assert_eq!(q.out_gain, [1.0; 4], "q{qi} out_gain");
+            if (1..=3).contains(&qi) {
+                assert_eq!(q.lru_kappa, [0.0; 4], "q{qi} lru_kappa");
+            }
             if qi >= 1 {
                 assert!(q.adaa_drive.iter().all(|&d| (0.2..=4.0).contains(&d)));
             }
@@ -489,10 +469,23 @@ mod tests {
         assert_eq!(seeded.core_quads[4].tone_hp, [1.0; 4]);
         assert_eq!(seeded.core_quads[4].tone_bp, [2.0; 4]);
 
-        assert_eq!(seeded.front_svf[0].front_svf_g, [0.77; 4]);
-        assert_eq!(seeded.front_svf[0].front_c_bp, [-0.25, -0.5, -1.0, -2.0]);
-        assert_eq!(seeded.front_svf[1].front_c_lp, [0.15; 4]);
-        assert_eq!(seeded.front_svf[2].front_c_bp, [-0.35; 4]);
+        assert_eq!(seeded.front_svf, [FrontSvfF64::default(); 3]);
+
+        let bin = encode_model_to_dnam_bin(
+            &seeded,
+            Pass5EmitConfig {
+                calibrate_lufs_trims: false,
+                ..Pass5EmitConfig::default()
+            },
+        )
+        .unwrap();
+        let decoded = decode_dnam_bin_to_model(&bin).unwrap();
+        for (qi, q) in decoded.core_quads.iter().enumerate() {
+            assert_eq!(
+                q.sag_depth, [0.0; 4],
+                "q{qi} sag_depth after dnam-bin roundtrip"
+            );
+        }
 
         for l in 4..8 {
             assert_eq!(seeded.w_ro[l][0], 0.1);

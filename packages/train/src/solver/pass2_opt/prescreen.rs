@@ -384,8 +384,10 @@ pub(super) fn prescreen_top_k_diverse_with_options(
         }
     }
 
-    let best_cand_ref = out.iter().min_by(|a, b| a.loss.total_cmp(&b.loss)).cloned();
-    let best_so_far = best_cand_ref.as_ref().map_or(f64::INFINITY, |c| c.loss);
+    let mut best_cand_ref = out.iter().min_by(|a, b| a.loss.total_cmp(&b.loss)).cloned();
+    let mut best_so_far = best_cand_ref.as_ref().map_or(f64::INFINITY, |c| c.loss);
+    let pass1_opn_active =
+        base_model.op_n_pre_zoh_hold_depth > 1.0e-6 || base_model.op_n_pre_beta_q > 1.0e-6;
     let mut op_n_probes: Vec<(bool, f64, f64, f64, f64)> = Vec::new();
     if base_model.op_n_pre_zoh_hold_depth > 1.0e-6 {
         let z = base_model.op_n_pre_zoh_hold_depth;
@@ -421,6 +423,39 @@ pub(super) fn prescreen_top_k_diverse_with_options(
         op_n_probes.push((false, 0.0, 0.0, 0.75, 5.0));
     }
     if !op_n_probes.is_empty() {
+        if !pass1_opn_active && let Some(w_cand) = best_cand_ref.clone() {
+            let mut clean_ref = w_cand.model.clone();
+            clean_ref.op_n_pre_zoh_hold_depth = 0.0;
+            clean_ref.op_n_pre_kappa_h = 0.0;
+            clean_ref.op_n_pre_gamma_bc = 0.0;
+            clean_ref.op_n_pre_beta_q = 0.0;
+            let _ = refresh_tier_readouts_varpro(&ctx, &mut clean_ref, eval_ti, sync_top)?;
+            let r_view = materialize_tier_view(&clean_ref, eval_ti);
+            let (rp_l, rp_r) = eval_model_pass2_audio_pred_only(
+                runner,
+                &r_view,
+                prefix_pairs.in_l,
+                prefix_pairs.in_r,
+                q_count,
+            )?;
+            let r_loss = prefix_loss
+                .eval_and_adjoint(&rp_l, &rp_r, &w0, None, None)?
+                .total;
+            if r_loss.is_finite() && r_loss < best_so_far {
+                let refreshed = PrescreenCandidate {
+                    model: clean_ref,
+                    seed_index: w_cand.seed_index,
+                    loss: r_loss,
+                };
+                best_so_far = r_loss;
+                best_cand_ref = Some(refreshed.clone());
+                if let Some(existing) = out.iter_mut().find(|c| {
+                    c.seed_index == refreshed.seed_index && (c.loss - w_cand.loss).abs() <= 1.0e-12
+                }) {
+                    *existing = refreshed;
+                }
+            }
+        }
         let proto = if has_pass1_modal {
             seed_pass1_inert_defaults(
                 base_model,
@@ -455,7 +490,9 @@ pub(super) fn prescreen_top_k_diverse_with_options(
             let c_loss = prefix_loss
                 .eval_and_adjoint(&p_l, &p_r, &w0, None, None)?
                 .total;
-            if c_loss.is_finite() {
+            let admit_probe = c_loss.is_finite()
+                && (pass1_opn_active || !best_so_far.is_finite() || c_loss < best_so_far * 0.85);
+            if admit_probe {
                 out.push(PrescreenCandidate {
                     model: cand,
                     seed_index: seed_idx,
@@ -773,6 +810,54 @@ mod tests {
             lti_cands[0].model.op_n_pre_beta_q, 0.0,
             "LTI must not pick beta_q>0, got {}",
             lti_cands[0].model.op_n_pre_beta_q
+        );
+
+        // 3. Nonlinear HPF -> tanh -> LPF broadband multisine (no quantization/ZOH) must keep beta_q == 0.0.
+        let centers = crate::losses::canonical_ltas_33_centers_hz();
+        let make_bb = |ph: f64| -> Vec<f64> {
+            (0..n)
+                .map(|t| {
+                    let sec = (t as f64) / sr;
+                    centers
+                        .iter()
+                        .enumerate()
+                        .map(|(b, &fc)| 0.024 * (TAU * fc * sec + ph + 0.27 * (b as f64)).sin())
+                        .sum()
+                })
+                .collect()
+        };
+        let bb_l = make_bb(0.0);
+        let bb_r = make_bb(0.2);
+        let a_hp = (-TAU * 700.0 / sr).exp();
+        let (mut st_hp_l, mut st_lp_l, mut st_hp_r, mut st_lp_r) = (0.0, 0.0, 0.0, 0.0);
+        let (mut nl_l, mut nl_r) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        for t in 0..n {
+            st_hp_l = a_hp * st_hp_l + (1.0 - a_hp) * bb_l[t];
+            st_lp_l = a1 * st_lp_l + (1.0 - a1) * (3.5 * (bb_l[t] - st_hp_l)).tanh();
+            nl_l.push(0.35 * bb_l[t] + 0.30 * st_lp_l);
+            st_hp_r = a_hp * st_hp_r + (1.0 - a_hp) * bb_r[t];
+            st_lp_r = a1 * st_lp_r + (1.0 - a1) * (3.5 * (bb_r[t] - st_hp_r)).tanh();
+            nl_r.push(0.35 * bb_r[t] + 0.30 * st_lp_r);
+        }
+        let nl_base = SonaModelF64::new(sr);
+        let nl_cands = prescreen_top_k_diverse(
+            &runner,
+            &nl_base,
+            StereoTrainingPairs {
+                in_l: &bb_l,
+                in_r: &bb_r,
+                target_l: &nl_l,
+                target_r: &nl_r,
+            },
+            cfg,
+            4,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            nl_cands[0].model.op_n_pre_beta_q, 0.0,
+            "non-quantized tanh target must not activate beta_q>0, got {}",
+            nl_cands[0].model.op_n_pre_beta_q
         );
     }
 }

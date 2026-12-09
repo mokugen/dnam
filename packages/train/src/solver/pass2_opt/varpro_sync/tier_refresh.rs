@@ -273,8 +273,15 @@ pub(in crate::solver::pass2_opt) fn refresh_tier_readouts_varpro_with_options(
     }
 
     let (pre_conv_l, pre_conv_r) = reconstruct_pre_conv_stereo(&base_view, &base_buf, q_count);
+    let mono_identical = n > 0
+        && ctx.pairs.in_l[..n] == ctx.pairs.in_r[..n]
+        && ctx.pairs.target_l[..n] == ctx.pairs.target_r[..n];
     let sol_l = solve_channel_readouts(ctx, &base_view, &base_buf, &pre_conv_l, false, ti)?;
-    let sol_r = solve_channel_readouts(ctx, &base_view, &base_buf, &pre_conv_r, true, ti)?;
+    let sol_r = if mono_identical {
+        sol_l.clone()
+    } else {
+        solve_channel_readouts(ctx, &base_view, &base_buf, &pre_conv_r, true, ti)?
+    };
 
     let mut best_loss = prev_loss;
     let mut best_alpha: Option<f64> = None;
@@ -383,4 +390,82 @@ pub(in crate::solver::pass2_opt) fn refresh_tier_readouts_varpro_with_options(
         return Ok(true);
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use core::f64::consts::TAU;
+
+    use super::*;
+    use crate::perceptual::loss::{SharedUattLossEvaluator, UattLossConfig, UattLossWeights};
+    use crate::runner::TrainRunner;
+    use crate::solver::model::StereoTrainingPairs;
+
+    #[test]
+    fn test_mono_varpro_refresh_produces_bit_exact_lr_readouts() {
+        let sr = 48_000.0_f64;
+        let n = 1_024_usize;
+        let warmup = 32_usize;
+        let in_l: Vec<f64> = (0..n)
+            .map(|t| {
+                let s = (t as f64) / sr;
+                0.30 * (TAU * 210.0 * s).sin() + 0.18 * (TAU * 1_150.0 * s).cos()
+            })
+            .collect();
+        let in_r = in_l.clone();
+        let tgt_l: Vec<f64> = in_l
+            .iter()
+            .enumerate()
+            .map(|(t, &x)| {
+                let prev = if t > 0 { in_l[t - 1] } else { 0.0 };
+                0.55 * x + 0.22 * prev + 0.12 * (2.5 * x).tanh()
+            })
+            .collect();
+        let tgt_r = tgt_l.clone();
+        let noise = vec![1.0e-5_f64; n];
+        let pairs = StereoTrainingPairs {
+            in_l: &in_l,
+            in_r: &in_r,
+            target_l: &tgt_l,
+            target_r: &tgt_r,
+        };
+        let loss_eval = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
+            pairs,
+            Some((&noise, &noise)),
+            None,
+            UattLossConfig {
+                sample_rate_hz: sr,
+                warmup,
+                single_input: true,
+                is_stereo: false,
+                ..UattLossConfig::default()
+            },
+        )
+        .unwrap();
+        let runner = TrainRunner::cpu();
+        let ctx = VarProSyncCtx {
+            runner: &runner,
+            pairs,
+            loss_eval: &loss_eval,
+            weights: UattLossWeights::homotopy_at(1.0),
+            warmup,
+        };
+
+        let mut model = SonaModelF64::new(sr);
+        model.active_fir_taps = 32;
+        model.core_quads[0].tone_dir = [1.0; 4];
+        model.core_quads[0].adaa_drive = [1.5; 4];
+        model.w_ro[0][6] = 0.25;
+        model.w_ro[0][7] = -0.10;
+        let updated = refresh_tier_readouts_varpro(&ctx, &mut model, 0, true).unwrap();
+        assert!(updated);
+        assert_eq!(model.direct_s2_u_gain[0], model.direct_s2_u_gain[1]);
+        assert_eq!(model.direct_s2_hp_gain[0], model.direct_s2_hp_gain[1]);
+        for row in &model.w_ro[..16] {
+            for p in 0..6 {
+                assert_eq!(row[2 * p], row[2 * p + 1], "L != R readout pair {p}");
+            }
+        }
+        assert_eq!(model.fir_l[..32], model.fir_r[..32]);
+    }
 }

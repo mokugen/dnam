@@ -336,20 +336,6 @@ pub(super) fn run_contrastive_tier_loop(
         ensure_film_carrier_excitation(work_model, q_opt);
         film.resize_for_quads(q_opt);
 
-        let _ = refresh_multistem_varpro(
-            work_model,
-            &MultiStemVarProSpec {
-                runner: ctx.runner,
-                film: &film,
-                stems: &win.stems,
-                rep_loss_evals,
-                star_loss_eval,
-                stem_weights: &stem_weights,
-                warmup: win.warmup_win,
-                tier_idx: ti,
-            },
-        )?;
-
         let (tier_start_loss, _) = eval_multistem_audio_losses_only(&MultiStemAudioEvalSpec {
             runner: ctx.runner,
             model: work_model,
@@ -589,6 +575,8 @@ pub(crate) fn discover_contrastive_signals_and_expel_fir(
     let post_fir_energy = fir_l2_energy(&film_model);
     let star_strict_improved = film_star_loss.is_finite()
         && (!pre_star_loss.is_finite() || film_star_loss < pre_star_loss * 0.95);
+    let star_acceptable_after_expulsion = film_star_loss.is_finite()
+        && (!pre_star_loss.is_finite() || film_star_loss <= pre_star_loss * 1.15);
     let fir_expelled = pre_fir_energy > 1.0e-3 && post_fir_energy < 0.5 * pre_fir_energy;
     if fir_expelled || (star_strict_improved && post_fir_energy + 1.0e-12 < pre_fir_energy) {
         model.fir_l = film_model.fir_l;
@@ -599,7 +587,7 @@ pub(crate) fn discover_contrastive_signals_and_expel_fir(
         }
     }
 
-    if star_strict_improved {
+    if star_strict_improved || (fir_expelled && star_acceptable_after_expulsion) {
         model.core_quads[..q_max].copy_from_slice(&film_model.core_quads[..q_max]);
         let rows = (q_max * 4).min(model.w_ro.len());
         for row in 0..rows {
