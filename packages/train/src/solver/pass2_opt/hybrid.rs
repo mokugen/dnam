@@ -166,26 +166,29 @@ fn run_hybrid_continuous_with_ctx(
         None
     };
     let keep_clean_quad0 = winning_seed_index == usize::MAX;
-    let (phase2b_metrics, discovered_anchor) = if let Some(ref c_ctx) = film_ctx {
-        contrastive_film::run_phase2b_contrastive_adamw(
-            ctx,
-            c_ctx,
-            &mut work_model,
-            &mut epochs_run,
-            linear_only,
-        )?
-    } else {
-        (
-            run_phase2b_progressive_adamw(
+    let film_signals = if let Some(ref c_ctx) = film_ctx {
+        Some(
+            contrastive_film::discover_contrastive_signals_and_expel_fir(
                 ctx,
+                c_ctx,
                 &mut work_model,
                 &mut epochs_run,
                 linear_only,
-                keep_clean_quad0,
             )?,
-            None,
         )
+    } else {
+        None
     };
+    let phase2b_metrics = run_phase2b_progressive_adamw(
+        ctx,
+        &mut work_model,
+        &mut epochs_run,
+        linear_only,
+        keep_clean_quad0,
+    )?;
+    let discovered_anchor = film_signals.as_ref().and_then(|signals| {
+        contrastive_film::finalize_control_leverage_anchor(signals, &work_model)
+    });
     let anchor_opt = discovered_anchor.or(ctx.config.control_leverage_anchor);
     let (phase2c_metrics, converged) = run_phase2c_ssbroyden(
         ctx,
