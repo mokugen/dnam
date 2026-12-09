@@ -78,6 +78,8 @@ pub(super) fn run_phase2c_ssbroyden(
         1
     } else if ctx.fast_mode {
         if n > 8_192 { 2 } else { 1 }
+    } else if use_joint && n > 32_768 {
+        ctx.config.max_epochs.div_ceil(4).clamp(2, 4)
     } else {
         ctx.config.max_epochs.div_ceil(2).clamp(2, 6)
     };

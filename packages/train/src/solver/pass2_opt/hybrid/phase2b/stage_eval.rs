@@ -5,10 +5,14 @@ use crate::perceptual::loss::UattLossWeights;
 use crate::perceptual::loss::dual_weights::AdaptiveDualWeights;
 
 use super::super::super::super::model::SonaModelF64;
-use super::super::super::matryoshka::expand_model_to_tier;
+use super::super::super::matryoshka::{
+    MatryoshkaEvalCtx, eval_joint_matryoshka_and_grad, expand_model_to_tier,
+};
+use super::super::super::theta::ThetaLayout;
 use super::super::windows::{
-    HybridCtx, UattCapsuleMetrics, eval_full_capsule_metrics, eval_tier_prefix_metrics,
-    is_pass2_metrics_acceptable, refresh_active_tiers_varpro_per_tier,
+    HybridCtx, UattCapsuleMetrics, WindowEval, eval_full_capsule_metrics,
+    eval_single_tier_with_grad, eval_tier_prefix_metrics, is_pass2_metrics_acceptable,
+    refresh_active_tiers_varpro_per_tier, sync_tier_override_from_top_level,
     sync_top_level_from_tier_override,
 };
 
@@ -195,6 +199,113 @@ pub(super) fn select_preferred_full_stage_model(
     }
 }
 
+/// Scales down AdamW steps on already-converged lower arenas (`arena < stage_arena`)
+/// after `adamw.step_u` so upper-stage `CoreQuad[4..9]` updates do not collapse `Lite` (`Arena 0`).
+pub(super) fn shield_lower_arena_steps(
+    arena_of_param: &[u8],
+    stage_arena: u8,
+    u_prev: &[f64],
+    u: &mut [f64],
+) {
+    const LOWER_ARENA_STEP_SCALE: f64 = 0.15;
+    for ((&arena, &prev), cur) in arena_of_param.iter().zip(u_prev.iter()).zip(u.iter_mut()) {
+        if arena < stage_arena {
+            *cur = prev + LOWER_ARENA_STEP_SCALE * (*cur - prev);
+        }
+    }
+}
+
+/// Runs a guarded `1-2`-block `Lite`-only (`max_tier = 0`) `L-SSBroyden` polish immediately after
+/// `Stage 0` so `Lite` (`CoreQuad[0..4]`) enters `Stage 1..3` well-converged.
+pub(super) fn polish_stage0_lite_with_ssbroyden(
+    ctx: &HybridCtx<'_>,
+    model: &mut SonaModelF64,
+    global_epochs: &mut usize,
+    weights: [UattLossWeights; 4],
+) -> Result<bool, TrainError> {
+    let mut lite_cfg = ctx.config;
+    lite_cfg.max_epochs = 4;
+    lite_cfg.ssbroyden_block_iters = ctx.config.ssbroyden_block_iters.min(10);
+    lite_cfg.use_progressive_matryoshka = false;
+    let lite_ctx = HybridCtx {
+        config: lite_cfg,
+        max_tier: 0,
+        fast_mode: false,
+        progress: None,
+        ..*ctx
+    };
+    let mut cand = model.clone();
+    sync_tier_override_from_top_level(&mut cand, 0);
+    let pre_m = eval_tier_prefix_metrics(&lite_ctx, &cand, 0, false, weights)?;
+    let _ = super::super::phase2c::run_phase2c_ssbroyden(
+        &lite_ctx,
+        &mut cand,
+        global_epochs,
+        pre_m,
+        false,
+        None,
+    )?;
+    if ctx.config.single_input && !ctx.config.is_stereo {
+        symmetrize_mono_model_in_pass2(&mut cand);
+    }
+    let post_m = eval_tier_prefix_metrics(&lite_ctx, &cand, 0, false, weights)?;
+    if is_pass2_metrics_acceptable(pre_m, post_m, false, false)
+        && post_m.accept_obj < pre_m.accept_obj
+    {
+        sync_tier_override_from_top_level(&mut cand, 0);
+        *model = cand;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+pub(super) fn eval_post_refresh_chunk_loss(
+    ctx: &HybridCtx<'_>,
+    chunks: &[WindowEval],
+    layout: &ThetaLayout,
+    work_model: &SonaModelF64,
+    stage_ti: usize,
+    use_joint: bool,
+    tier_weights: [UattLossWeights; 4],
+) -> Result<f64, TrainError> {
+    let inv_chunks = 1.0 / (chunks.len().max(1) as f64);
+    let mut post_loss = 0.0_f64;
+    for win in chunks {
+        let pairs_w = win.pairs(ctx.pairs);
+        let loss_w = win.loss(ctx.full_loss);
+        let chunk_post = if use_joint && stage_ti > 0 {
+            eval_joint_matryoshka_and_grad(
+                &MatryoshkaEvalCtx {
+                    runner: ctx.runner,
+                    pairs: pairs_w,
+                    loss_eval: loss_w,
+                    tier_weights,
+                    layout,
+                    space_jac: None,
+                    max_tier: stage_ti,
+                    use_pcgrad: false,
+                },
+                work_model,
+                false,
+            )?
+            .joint_loss
+        } else {
+            eval_single_tier_with_grad(
+                ctx,
+                win,
+                work_model,
+                tier_weights[stage_ti],
+                None,
+                stage_ti,
+            )?
+            .0
+        };
+        post_loss += chunk_post;
+    }
+    Ok(post_loss * inv_chunks)
+}
+
 #[cfg(test)]
 mod tests {
     use dnam_vm::Tier;
@@ -241,5 +352,18 @@ mod tests {
         );
         assert_eq!(chosen_m.accept_obj, full_m.accept_obj);
         assert_eq!(chosen_model.direct_s2_u_gain, full_model.direct_s2_u_gain);
+    }
+
+    #[test]
+    fn test_shield_lower_arena_steps_attenuates_only_lower_arenas() {
+        let arena_of_param = [0_u8, 0, 1, 2, 3];
+        let u_prev = [1.0, -2.0, 0.5, 0.25, -0.5];
+        let mut u = [2.0, -1.0, 1.5, 1.25, 0.5];
+        shield_lower_arena_steps(&arena_of_param, 2, &u_prev, &mut u);
+        assert!((u[0] - 1.15).abs() < 1.0e-12);
+        assert!((u[1] - (-1.85)).abs() < 1.0e-12);
+        assert!((u[2] - 0.65).abs() < 1.0e-12);
+        assert!((u[3] - 1.25).abs() < 1.0e-12);
+        assert!((u[4] - 0.5).abs() < 1.0e-12);
     }
 }

@@ -21,15 +21,16 @@ use super::super::matryoshka::{
 use super::super::prescreen::init_universal_multiscale_core_quads;
 use super::super::theta::{TIER_QUADS, has_active_op_t};
 use super::windows::{
-    HybridCtx, UattCapsuleMetrics, allocate_stage_steps, build_dry_stratified_windows,
+    HybridCtx, UattCapsuleMetrics, WindowEval, allocate_stage_steps, build_dry_stratified_windows,
     compute_two_scale_schedule, eval_full_capsule_metrics, eval_single_tier_with_grad,
     eval_tier_prefix_metrics, is_pass2_metrics_acceptable, phase2_layout_for_tier,
     publish_progress, refresh_active_tiers_varpro_per_tier, refresh_lower_tiers_varpro_full,
     sync_tier_overrides_readouts_from_model, sync_top_level_from_tier_override, tier_for_index,
 };
 use stage_eval::{
-    dual_tier_weights, expand_with_guarded_varpro_full, maybe_update_stage_best,
-    select_preferred_full_stage_model, should_skip_linear_phase2b, track_full_stage_best,
+    dual_tier_weights, eval_post_refresh_chunk_loss, expand_with_guarded_varpro_full,
+    maybe_update_stage_best, polish_stage0_lite_with_ssbroyden, select_preferred_full_stage_model,
+    shield_lower_arena_steps, should_skip_linear_phase2b, track_full_stage_best,
 };
 
 pub(super) fn run_phase2b_progressive_adamw(
@@ -54,6 +55,8 @@ pub(super) fn run_phase2b_progressive_adamw(
             .adamw_steps
             .min(ctx.config.max_epochs.max(2) * 4)
             .max(stages.len() * 3)
+    } else if !linear_only && use_joint && ctx.config.adamw_steps >= 24 {
+        (ctx.config.adamw_steps * 3).max(112)
     } else if !linear_only && ctx.config.adamw_steps >= 24 {
         (ctx.config.adamw_steps * 2).max(stages.len() * 14)
     } else {
@@ -69,6 +72,11 @@ pub(super) fn run_phase2b_progressive_adamw(
         ctx.config.fast_threshold_stop,
     );
     let chunks = build_dry_stratified_windows(ctx, sched.n_fast, sched.k_fast_windows)?;
+    let stage0_chunks = if !linear_only && use_joint && ctx.pairs.aligned_len() > 32_768 {
+        build_dry_stratified_windows(ctx, sched.n_fast, sched.k_fast_windows.max(5))?
+    } else {
+        Vec::new()
+    };
     let refresh_every = ctx.config.varpro_refresh_interval.max(1);
 
     let active_mask = ctx.full_loss.active_domain_mask();
@@ -109,12 +117,17 @@ pub(super) fn run_phase2b_progressive_adamw(
         init_universal_multiscale_core_quads(model, ctx.config.sample_rate_hz);
     }
 
-    let single_chunk = chunks.len() == 1;
     let mut global_step = 0_usize;
     let mut prev_stage: Option<usize> = None;
     let mut best_acceptable_stage: Option<(UattCapsuleMetrics, SonaModelF64)> = None;
     let mut last_accepted_stage: Option<(usize, SonaModelF64)> = None;
     for (stage_ti, stage_steps) in stage_plan {
+        let active_chunks: &[WindowEval] = if stage_ti == 0 && !stage0_chunks.is_empty() {
+            &stage0_chunks
+        } else {
+            &chunks
+        };
+        let single_chunk = active_chunks.len() == 1;
         if let Some(pt) = prev_stage {
             expand_model_to_tier(model, pt, stage_ti);
             let pre_exp_model = model.clone();
@@ -165,7 +178,7 @@ pub(super) fn run_phase2b_progressive_adamw(
             ctx.kautz_r_max,
         );
         let (init_phys, bounds) = layout.pack(model);
-        let scales = layout.coord_scales(chunks.first().map_or(0, |c| c.len()));
+        let scales = layout.coord_scales(active_chunks.first().map_or(0, |c| c.len()));
         let (space, mut u) = ScaledCoordSpace::new(
             "run_phase2b_progressive_adamw",
             &init_phys,
@@ -179,6 +192,7 @@ pub(super) fn run_phase2b_progressive_adamw(
         let mut gu = vec![0.0_f64; dim];
         let mut gu_acc = vec![0.0_f64; dim];
         let mut gu_tmp = vec![0.0_f64; dim];
+        let mut u_prev = vec![0.0_f64; dim];
         let mut adamw = AdamWState::new(dim);
 
         let mut work_model = model.clone();
@@ -186,7 +200,7 @@ pub(super) fn run_phase2b_progressive_adamw(
         let mut best_stage_loss = f64::INFINITY;
         let mut best_full_stage: Option<(UattCapsuleMetrics, SonaModelF64)> = None;
         let tier_weights = dual_tier_weights(&dual_tiers);
-        let n_chunks = chunks.len().max(1);
+        let n_chunks = active_chunks.len().max(1);
         let inv_chunks = 1.0 / (n_chunks as f64);
 
         for local_step in 0..stage_steps {
@@ -198,7 +212,7 @@ pub(super) fn run_phase2b_progressive_adamw(
             sync_tier_overrides_readouts_from_model(&mut work_model, stage_ti);
             let mut step_loss = 0.0_f64;
             gu_acc.fill(0.0);
-            for win in &chunks {
+            for win in active_chunks {
                 let pairs_w = win.pairs(ctx.pairs);
                 let loss_w = win.loss(ctx.full_loss);
                 let chunk_loss = if use_joint && stage_ti > 0 {
@@ -253,7 +267,13 @@ pub(super) fn run_phase2b_progressive_adamw(
 
             let local_warm = (((local_step + 1) as f64) / 3.0).min(1.0);
             let lr = cosine_lr_with_warmup(global_step, total_steps, &adamw_cfg) * local_warm;
+            if use_joint && stage_ti > 0 {
+                u_prev.copy_from_slice(&u);
+            }
             adamw.step_u(&mut u, &mut gu, lr, &adamw_cfg, Some(space.scales()));
+            if use_joint && stage_ti > 0 {
+                shield_lower_arena_steps(&layout.arena_of_param, stage_ti as u8, &u_prev, &mut u);
+            }
             *global_epochs += 1;
             global_step += 1;
 
@@ -264,7 +284,7 @@ pub(super) fn run_phase2b_progressive_adamw(
                     symmetrize_mono_model_in_pass2(&mut work_model);
                 }
                 sync_tier_overrides_readouts_from_model(&mut work_model, stage_ti);
-                let first_win = chunks.first();
+                let first_win = active_chunks.first();
                 let first_win_len = first_win.map_or(0, |c| c.len());
                 let win_covers_signal = first_win_len * 2 >= ctx.pairs.aligned_len();
                 let refresh_win = if single_chunk && win_covers_signal {
@@ -291,40 +311,15 @@ pub(super) fn run_phase2b_progressive_adamw(
                         space.encode(&re_x, &mut u);
                     }
                 }
-                let mut post_loss = 0.0_f64;
-                for win in &chunks {
-                    let pairs_w = win.pairs(ctx.pairs);
-                    let loss_w = win.loss(ctx.full_loss);
-                    let chunk_post = if use_joint && stage_ti > 0 {
-                        eval_joint_matryoshka_and_grad(
-                            &MatryoshkaEvalCtx {
-                                runner: ctx.runner,
-                                pairs: pairs_w,
-                                loss_eval: loss_w,
-                                tier_weights,
-                                layout: &layout,
-                                space_jac: None,
-                                max_tier: stage_ti,
-                                use_pcgrad: false,
-                            },
-                            &work_model,
-                            false,
-                        )?
-                        .joint_loss
-                    } else {
-                        eval_single_tier_with_grad(
-                            ctx,
-                            win,
-                            &work_model,
-                            tier_weights[stage_ti],
-                            None,
-                            stage_ti,
-                        )?
-                        .0
-                    };
-                    post_loss += chunk_post;
-                }
-                post_loss *= inv_chunks;
+                let post_loss = eval_post_refresh_chunk_loss(
+                    ctx,
+                    active_chunks,
+                    &layout,
+                    &work_model,
+                    stage_ti,
+                    use_joint,
+                    tier_weights,
+                )?;
                 maybe_update_stage_best(
                     post_loss,
                     &work_model,
@@ -355,7 +350,7 @@ pub(super) fn run_phase2b_progressive_adamw(
             );
         }
 
-        let first_win_len = chunks.first().map_or(0, |c| c.len());
+        let first_win_len = active_chunks.first().map_or(0, |c| c.len());
         if !single_chunk && first_win_len * 2 < ctx.pairs.aligned_len() {
             let pre_post_model = best_stage_model.clone();
             let pre_post_m =
@@ -400,6 +395,15 @@ pub(super) fn run_phase2b_progressive_adamw(
             last_accepted_stage = Some((stage_ti, model.clone()));
         } else {
             *model = stage_entry_model;
+        }
+        if stage_ti == 0
+            && !linear_only
+            && !ctx.fast_mode
+            && use_joint
+            && ctx.config.ssbroyden_block_iters >= 8
+            && polish_stage0_lite_with_ssbroyden(ctx, model, global_epochs, tier_weights)?
+        {
+            last_accepted_stage = Some((0, model.clone()));
         }
         if use_joint && stage_ti < ctx.max_tier {
             let (cand_m, stage_full_cand) =

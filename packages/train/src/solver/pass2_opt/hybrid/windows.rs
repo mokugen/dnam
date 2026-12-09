@@ -528,9 +528,9 @@ pub(super) fn allocate_stage_steps(stages: &[usize], total_steps: usize) -> Vec<
     let raw_weights: Vec<usize> = stages
         .iter()
         .map(|&ti| match ti {
-            0 => 1,
+            0 => 3,
             1 | 2 => 2,
-            _ => 3,
+            _ => 2,
         })
         .collect();
     let w_sum: usize = raw_weights.iter().sum::<usize>().max(1);
