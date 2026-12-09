@@ -471,22 +471,69 @@ pub(super) fn seed_telemetry_and_front_end(
         }
     }
 
-    // 4. Data-driven SensoryQuad envelope/filter init (only on genuine slow dynamic range
-    // modulation so static waveshapers never throttle input gain before Pass 2 optimizes VCA).
+    // 4. Data-driven full-capture SensoryQuad envelope/filter init (only on genuine slow
+    // dynamic range modulation so static waveshapers never throttle input gain before Pass 2).
     if n > start + 256 {
-        let m_win = n.min(start + 16_384);
+        let alpha = (1.0 - (-1.0 / (0.002 * sr)).exp()).clamp(1.0e-4, 0.2);
+        let one_m_alpha = 1.0 - alpha;
+        let block_len = (0.012 * sr).round().clamp(128.0, 2_048.0) as usize;
+        let settle_frames = (0.002 * sr).round().clamp(32.0, 256.0) as usize;
+
+        let mut dry_peak_env = 0.0_f64;
+        let mut scan_env = 0.0_f64;
+        let mut block_stats: Vec<(f64, f64)> = Vec::with_capacity((n - start) / block_len + 1);
+        let (mut xx, mut xy, mut yy, mut x_pk, mut y_pk, mut blk_cnt) =
+            (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0_usize);
+        for t in start..n {
+            let xl = input_l[t];
+            let xr = input_r[t];
+            let yl = target_l[t];
+            let yr = target_r[t];
+            let ax = 0.5 * (xl.abs() + xr.abs());
+            scan_env = one_m_alpha * scan_env + alpha * ax;
+            if t >= start + settle_frames && scan_env > dry_peak_env {
+                dry_peak_env = scan_env;
+            }
+            xx += xl * xl + xr * xr;
+            xy += xl * yl + xr * yr;
+            yy += yl * yl + yr * yr;
+            x_pk = x_pk.max(xl.abs()).max(xr.abs());
+            y_pk = y_pk.max(yl.abs()).max(yr.abs());
+            blk_cnt += 1;
+            if blk_cnt == block_len {
+                let min_e = 1.0e-8 * (block_len as f64);
+                if xx > min_e && yy > min_e {
+                    let nl_res = (1.0 - (xy * xy) / (xx * yy)).clamp(0.0, 1.0);
+                    let x_rms = (xx / (2.0 * block_len as f64)).sqrt();
+                    let y_rms = (yy / (2.0 * block_len as f64)).sqrt();
+                    let cf_x = (x_pk / x_rms.max(1.0e-12)).max(1.0);
+                    let cf_y = (y_pk / y_rms.max(1.0e-12)).max(1.0);
+                    let cf_ratio = (cf_y / cf_x).clamp(0.25, 2.0);
+                    block_stats.push((xx, nl_res / cf_ratio));
+                }
+                xx = 0.0;
+                xy = 0.0;
+                yy = 0.0;
+                x_pk = 0.0;
+                y_pk = 0.0;
+                blk_cnt = 0;
+            }
+        }
+
+        let active_floor = (0.01 * dry_peak_env).max(1.0e-4);
+        let sample_stride = ((n - start) / 1_024).max(64);
         let mut dry_env = 0.0_f64;
         let mut wet_env = 0.0_f64;
-        let mut dry_samples = Vec::with_capacity((m_win - start) / 64 + 1);
+        let mut dry_samples = Vec::with_capacity(((n - start) / sample_stride) + 2);
         let (mut sum_x, mut sum_x2, mut sum_xy, mut sum_y, mut cnt) =
             (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-        for t in start..m_win {
+        for t in start..n {
             let ax = 0.5 * (input_l[t].abs() + input_r[t].abs());
             let ay = 0.5 * (target_l[t].abs() + target_r[t].abs());
-            dry_env = 0.99 * dry_env + 0.01 * ax;
-            wet_env = 0.99 * wet_env + 0.01 * ay;
-            if t >= start + 64 && dry_env > 1.0e-4 {
-                if (t - start).is_multiple_of(64) {
+            dry_env = one_m_alpha * dry_env + alpha * ax;
+            wet_env = one_m_alpha * wet_env + alpha * ay;
+            if t >= start + settle_frames && dry_env > active_floor {
+                if (t - start).is_multiple_of(sample_stride) {
                     dry_samples.push(dry_env);
                 }
                 let log_g = (wet_env / dry_env).clamp(0.05, 4.0) - 1.0;
@@ -513,7 +560,26 @@ pub(super) fn seed_telemetry_and_front_end(
             let cov = sum_xy / cnt - mx * my;
             let slope = cov / var_x;
             let frac_swing = (slope * std_x).abs();
-            if frac_swing > 0.12 && slope.is_finite() {
+            let compressor_or_expander_ok = if slope > 0.0 {
+                true
+            } else if slope < 0.0 && !block_stats.is_empty() {
+                let max_blk_xx = block_stats.iter().map(|&(e, _)| e).fold(0.0_f64, f64::max);
+                let mut loud_nl: Vec<f64> = block_stats
+                    .iter()
+                    .filter(|&&(e, _)| e >= 0.25 * max_blk_xx)
+                    .map(|&(_, r)| r)
+                    .collect();
+                if loud_nl.is_empty() {
+                    false
+                } else {
+                    loud_nl.sort_by(f64::total_cmp);
+                    let p75_idx = (loud_nl.len() * 3 / 4).min(loud_nl.len() - 1);
+                    loud_nl[p75_idx] < 0.12
+                }
+            } else {
+                false
+            };
+            if frac_swing > 0.12 && slope.is_finite() && compressor_or_expander_ok {
                 let freqs = [120.0, 500.0, 2_000.0, 7_500.0];
                 for (i, &f_hz) in freqs.iter().enumerate() {
                     model.sense_svf_g[i] =
@@ -629,5 +695,114 @@ mod tests {
             None,
         );
         assert_eq!(mdl_neg.core_quads[0].rect_sign[0], -1.0);
+    }
+
+    #[test]
+    fn test_full_capture_sensory_scan_distinguishes_dynamics_from_static_clipper_and_lti() {
+        let sr = 48_000.0_f64;
+        let n = 65_536_usize;
+        let split = 32_768_usize;
+        // [0..32_768] constant-RMS multisine followed by [32_768..65_536] stepped amplitude staircase.
+        let dry_l: Vec<f64> = (0..n)
+            .map(|t| {
+                let p = (t as f64) / sr * TAU;
+                let base = 0.34 * (190.0 * p).sin()
+                    + 0.28 * (530.0 * p).cos()
+                    + 0.22 * (1_170.0 * p).sin()
+                    + 0.16 * (2_640.0 * p).cos();
+                let amp = if t < split {
+                    0.32
+                } else {
+                    match (t - split) / 8_192 {
+                        0 => 0.04,
+                        1 => 0.22,
+                        2 => 0.55,
+                        _ => 0.90,
+                    }
+                };
+                amp * base
+            })
+            .collect();
+        let dry_r = dry_l.clone();
+        let op_p = run_cpu_op_p_probe(&dry_l, &dry_r, sr);
+        let run_init = |tgt: &[f64]| -> SonaModelF64 {
+            let mut m = SonaModelF64::new(sr);
+            let zeros = vec![0.0_f64; n];
+            seed_telemetry_and_front_end(
+                &mut m,
+                &op_p,
+                &TelemetrySeedSlices {
+                    input_l: &dry_l,
+                    input_r: &dry_r,
+                    target_l: tgt,
+                    target_r: tgt,
+                    res_l: &zeros,
+                    res_r: &zeros,
+                    start: 512,
+                },
+                None,
+            );
+            m
+        };
+
+        // 1. Optical/VCA compressor (slow envelope gain reduction): must seed SensoryQuad VCA (>0 slope).
+        let mut comp_env = 0.0_f64;
+        let comp_y: Vec<f64> = dry_l
+            .iter()
+            .map(|&x| {
+                let over = (x.abs() - 0.05).max(0.0);
+                let a = if over > comp_env {
+                    1.0 / (0.010 * sr)
+                } else {
+                    1.0 / (0.080 * sr)
+                };
+                comp_env += a * (over - comp_env);
+                x / (1.0 + 4.5 * comp_env)
+            })
+            .collect();
+        let m_comp = run_init(&comp_y);
+        assert!(
+            m_comp.sense_vca_s_slope > 0.1,
+            "comp s_slope={}",
+            m_comp.sense_vca_s_slope
+        );
+        assert!(m_comp.sense_vca_w[0] > 0.1);
+
+        // 2. Gated expander (quiet steps gated down): must seed SensoryQuad VCA (<0 slope).
+        let mut gate_env = 0.0_f64;
+        let gate_y: Vec<f64> = dry_l
+            .iter()
+            .map(|&x| {
+                gate_env = 0.995 * gate_env + 0.005 * x.abs();
+                let g = (gate_env / 0.08).clamp(0.05, 1.0);
+                x * g
+            })
+            .collect();
+        let m_gate = run_init(&gate_y);
+        assert!(
+            m_gate.sense_vca_s_slope < -0.1,
+            "gate s_slope={}",
+            m_gate.sense_vca_s_slope
+        );
+        assert!(m_gate.sense_vca_w[0] > 0.1);
+
+        // 3. Static memoryless clipper y = tanh(8 * x): must NOT falsely seed SensoryQuad VCA.
+        let clip_y: Vec<f64> = dry_l.iter().map(|&x| (8.0 * x).tanh()).collect();
+        let m_clip = run_init(&clip_y);
+        assert_eq!(m_clip.sense_vca_s_slope, 0.0);
+        assert_eq!(m_clip.sense_vca_w, [0.0; 4]);
+
+        // 4. Pure LTI filter: must NOT falsely seed SensoryQuad VCA.
+        let mut lp_s = 0.0_f64;
+        let lti_y: Vec<f64> = dry_l
+            .iter()
+            .map(|&x| {
+                lp_s = 0.75 * lp_s + 0.25 * x;
+                lp_s
+            })
+            .collect();
+        let m_lti = run_init(&lti_y);
+        assert_eq!(m_lti.sense_vca_s_slope, 0.0);
+        assert_eq!(m_lti.sense_vca_w, [0.0; 4]);
     }
 }
