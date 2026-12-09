@@ -339,6 +339,20 @@ pub(super) fn prescreen_top_k_diverse_with_options(
         None
     };
 
+    let eval_prefix_loss = |cand: &SonaModelF64| -> Result<f64, TrainError> {
+        let view = materialize_tier_view(cand, eval_ti);
+        let (pred_l, pred_r) = eval_model_pass2_audio_pred_only(
+            runner,
+            &view,
+            prefix_pairs.in_l,
+            prefix_pairs.in_r,
+            q_count,
+        )?;
+        Ok(prefix_loss
+            .eval_and_adjoint(&pred_l, &pred_r, &w0, None, None)?
+            .total)
+    };
+
     if has_pass1_modal {
         let seeded_base = seed_pass1_inert_defaults(
             base_model,
@@ -347,30 +361,10 @@ pub(super) fn prescreen_top_k_diverse_with_options(
             (n_seeds, config.prescreen_seed_offset, config.sample_rate_hz),
         );
         let mut baseline = seeded_base.clone();
-        let view = materialize_tier_view(&baseline, eval_ti);
-        let (pred_l, pred_r) = eval_model_pass2_audio_pred_only(
-            runner,
-            &view,
-            prefix_pairs.in_l,
-            prefix_pairs.in_r,
-            q_count,
-        )?;
-        let loss = prefix_loss
-            .eval_and_adjoint(&pred_l, &pred_r, &w0, None, None)?
-            .total;
+        let loss = eval_prefix_loss(&baseline)?;
         if loss.is_finite() {
             let _ = refresh_tier_readouts_varpro(&ctx, &mut baseline, eval_ti, sync_top)?;
-            let b_view = materialize_tier_view(&baseline, eval_ti);
-            let (b_pred_l, b_pred_r) = eval_model_pass2_audio_pred_only(
-                runner,
-                &b_view,
-                prefix_pairs.in_l,
-                prefix_pairs.in_r,
-                q_count,
-            )?;
-            let b_loss = prefix_loss
-                .eval_and_adjoint(&b_pred_l, &b_pred_r, &w0, None, None)?
-                .total;
+            let b_loss = eval_prefix_loss(&baseline)?;
             let (keep_model, keep_loss) = if b_loss.is_finite() && b_loss < loss {
                 (baseline, b_loss)
             } else {
@@ -383,6 +377,19 @@ pub(super) fn prescreen_top_k_diverse_with_options(
             });
         }
     }
+    if base_model.sense_vca_s_slope.abs() > 1.0e-6 {
+        let mut clean_sense = base_model.clone();
+        clean_sense.direct_s2_u_gain = [1.0, 1.0];
+        let _ = refresh_tier_readouts_varpro(&ctx, &mut clean_sense, eval_ti, sync_top)?;
+        let s_loss = eval_prefix_loss(&clean_sense)?;
+        if s_loss.is_finite() {
+            out.push(PrescreenCandidate {
+                model: clean_sense,
+                seed_index: ranked[0].0,
+                loss: s_loss,
+            });
+        }
+    }
 
     let mut best_cand_ref = out.iter().min_by(|a, b| a.loss.total_cmp(&b.loss)).cloned();
     let mut best_so_far = best_cand_ref.as_ref().map_or(f64::INFINITY, |c| c.loss);
@@ -391,22 +398,40 @@ pub(super) fn prescreen_top_k_diverse_with_options(
     let mut op_n_probes: Vec<(bool, f64, f64, f64, f64)> = Vec::new();
     if base_model.op_n_pre_zoh_hold_depth > 1.0e-6 {
         let z = base_model.op_n_pre_zoh_hold_depth;
-        for &(kappa, gamma, beta) in &[
-            (0.85, 0.75, 0.0),
-            (0.99, 1.0, 0.0),
-            (0.85, 0.75, 3.5),
-            (0.85, 0.75, 5.0),
-            (0.85, 0.75, 6.5),
-            (0.99, 1.0, 3.5),
-            (0.99, 1.0, 5.0),
-            (0.99, 1.0, 6.5),
-        ] {
-            op_n_probes.push((false, z, kappa, gamma, beta));
-            op_n_probes.push((true, z, kappa, gamma, beta));
-        }
-        for z_alt in [0.50_f64, 0.75, 0.875, 0.9375] {
-            if (z_alt - z).abs() > 0.02 {
-                op_n_probes.push((true, z_alt, 0.85, 0.75, 5.0));
+        if has_pass1_modal {
+            for &(kappa, gamma, beta) in &[
+                (0.85, 0.75, 0.0),
+                (0.99, 1.0, 0.0),
+                (0.85, 0.75, 4.0),
+                (0.85, 0.75, 6.0),
+                (0.99, 1.0, 4.0),
+                (0.99, 1.0, 6.0),
+            ] {
+                op_n_probes.push((false, z, kappa, gamma, beta));
+            }
+            for z_alt in [0.50_f64, 0.75, 0.875, 0.9375] {
+                if (z_alt - z).abs() > 0.02 {
+                    op_n_probes.push((false, z_alt, 0.85, 0.75, 4.0));
+                }
+            }
+        } else {
+            for &(kappa, gamma, beta) in &[
+                (0.85, 0.75, 0.0),
+                (0.99, 1.0, 0.0),
+                (0.85, 0.75, 3.5),
+                (0.85, 0.75, 5.0),
+                (0.85, 0.75, 6.5),
+                (0.99, 1.0, 3.5),
+                (0.99, 1.0, 5.0),
+                (0.99, 1.0, 6.5),
+            ] {
+                op_n_probes.push((false, z, kappa, gamma, beta));
+                op_n_probes.push((true, z, kappa, gamma, beta));
+            }
+            for z_alt in [0.50_f64, 0.75, 0.875, 0.9375] {
+                if (z_alt - z).abs() > 0.02 {
+                    op_n_probes.push((true, z_alt, 0.85, 0.75, 5.0));
+                }
             }
         }
     } else if best_so_far > 1.0e-4 || base_model.op_n_pre_gamma_bc > 1.0e-6 {
@@ -430,17 +455,7 @@ pub(super) fn prescreen_top_k_diverse_with_options(
             clean_ref.op_n_pre_gamma_bc = 0.0;
             clean_ref.op_n_pre_beta_q = 0.0;
             let _ = refresh_tier_readouts_varpro(&ctx, &mut clean_ref, eval_ti, sync_top)?;
-            let r_view = materialize_tier_view(&clean_ref, eval_ti);
-            let (rp_l, rp_r) = eval_model_pass2_audio_pred_only(
-                runner,
-                &r_view,
-                prefix_pairs.in_l,
-                prefix_pairs.in_r,
-                q_count,
-            )?;
-            let r_loss = prefix_loss
-                .eval_and_adjoint(&rp_l, &rp_r, &w0, None, None)?
-                .total;
+            let r_loss = eval_prefix_loss(&clean_ref)?;
             if r_loss.is_finite() && r_loss < best_so_far {
                 let refreshed = PrescreenCandidate {
                     model: clean_ref,
@@ -479,17 +494,7 @@ pub(super) fn prescreen_top_k_diverse_with_options(
             cand.op_n_pre_gamma_bc = gamma;
             cand.op_n_pre_beta_q = beta;
             let _ = refresh_tier_readouts_varpro(&ctx, &mut cand, eval_ti, sync_top)?;
-            let c_view = materialize_tier_view(&cand, eval_ti);
-            let (p_l, p_r) = eval_model_pass2_audio_pred_only(
-                runner,
-                &c_view,
-                prefix_pairs.in_l,
-                prefix_pairs.in_r,
-                q_count,
-            )?;
-            let c_loss = prefix_loss
-                .eval_and_adjoint(&p_l, &p_r, &w0, None, None)?
-                .total;
+            let c_loss = eval_prefix_loss(&cand)?;
             let admit_probe = c_loss.is_finite()
                 && (pass1_opn_active || !best_so_far.is_finite() || c_loss < best_so_far * 0.85);
             if admit_probe {
