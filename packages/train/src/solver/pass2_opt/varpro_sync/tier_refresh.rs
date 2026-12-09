@@ -252,7 +252,7 @@ pub(in crate::solver::pass2_opt) fn refresh_tier_readouts_varpro_with_options(
         return Ok(false);
     }
 
-    let base_view = materialize_tier_view(model, ti);
+    let base_view = Box::new(materialize_tier_view(model, ti));
     let base_buf = eval_model_pass2_audio_with_checkpoints(
         ctx.runner,
         &base_view,
@@ -285,7 +285,7 @@ pub(in crate::solver::pass2_opt) fn refresh_tier_readouts_varpro_with_options(
 
     let mut best_loss = prev_loss;
     let mut best_alpha: Option<f64> = None;
-    let mut sol_model = model.clone();
+    let mut sol_model = Box::new(model.clone());
     apply_readout_solution(
         &mut sol_model,
         &base_view,
@@ -294,7 +294,7 @@ pub(in crate::solver::pass2_opt) fn refresh_tier_readouts_varpro_with_options(
         sync_top_level,
         1.0,
     );
-    let sol_view = materialize_tier_view(&sol_model, ti);
+    let sol_view = Box::new(materialize_tier_view(&sol_model, ti));
     let (sol_pred_l, sol_pred_r) = eval_post_core_linear_pred_from_buf(
         &sol_view,
         &base_buf,
@@ -322,11 +322,11 @@ pub(in crate::solver::pass2_opt) fn refresh_tier_readouts_varpro_with_options(
             best_alpha = Some(alpha);
         }
     }
-    let mut best_model: Option<SonaModelF64> = best_alpha.map(|alpha| {
+    let mut best_model: Option<Box<SonaModelF64>> = best_alpha.map(|alpha| {
         if alpha >= 1.0 {
             sol_model
         } else {
-            let mut cand_model = model.clone();
+            let mut cand_model = Box::new(model.clone());
             apply_readout_solution(
                 &mut cand_model,
                 &base_view,
@@ -383,10 +383,32 @@ pub(in crate::solver::pass2_opt) fn refresh_tier_readouts_varpro_with_options(
             || (blowup && res_loss <= prev_loss * 1.02)
             || (pre_conv_only_core && res_loss <= best_loss * 1.02))
     {
-        best_model = Some(*res_model);
+        best_loss = res_loss;
+        best_model = Some(res_model);
+    }
+    let cur_best_loss = if best_model.is_some() {
+        best_loss
+    } else {
+        prev_loss
+    };
+    let bilinear_start = best_model.as_deref().unwrap_or(model);
+    if let Some((_, bilinear_model)) = super::bilinear_preconv::try_bilinear_preconv_varpro(
+        &super::bilinear_preconv::BilinearPreconvSpec {
+            ctx,
+            base_model: model,
+            start_model: bilinear_start,
+            base_buf: &base_buf,
+            ti,
+            sync_top_level,
+            mono_identical,
+            prev_loss,
+            cur_best_loss,
+        },
+    )? {
+        best_model = Some(bilinear_model);
     }
     if let Some(winning) = best_model {
-        *model = winning;
+        *model = *winning;
         return Ok(true);
     }
     Ok(false)

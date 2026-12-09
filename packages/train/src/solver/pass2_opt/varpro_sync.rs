@@ -3,6 +3,7 @@
 //! strict monotone composite-loss non-regression (`ref[train.pipeline.backbone-trajectory-opt]`).
 
 pub(super) mod basis;
+mod bilinear_preconv;
 mod residual;
 mod tier_refresh;
 
