@@ -14,8 +14,9 @@ use super::multistem_eval::{MultiStemAudioSlice, PerStemFilmState};
 
 /// Minimum `FiLM` per-lane modulation infinity norm flagging a control-bearing `Arena 0` lane.
 pub(crate) const ANCHOR_DELTA_PHI_INF_THRESHOLD: f64 = 1.0e-3;
-/// Minimum active nonlinear carrier or readout squared norm confirming live lane excitation.
-pub(crate) const ANCHOR_ACTIVE_ENERGY_EPS: f64 = 1.0e-6;
+/// Minimum carrier and readout squared norm required at anchor discovery (`0.25 * ANCHOR_FLOOR_MIN`),
+/// ensuring discovered lanes never birth an anchor violated by `work_model` itself.
+pub(crate) const ANCHOR_ACTIVE_ENERGY_EPS: f64 = ANCHOR_HARD_FLOOR_RATIO * ANCHOR_FLOOR_MIN;
 /// Discovery fraction converting observed lane carrier/readout leverage into minimum floors.
 pub(crate) const ANCHOR_DISCOVERY_FLOOR_FRACTION: f64 = 0.25;
 /// Lower clamp on discovered per-lane carrier/readout leverage floor (`1e-4`).
@@ -32,7 +33,10 @@ pub(crate) const ANCHOR_TAPER_LANE_MIN_RATIO: f64 = 0.5;
 pub(crate) const ANCHOR_HARD_FLOOR_RATIO: f64 = 0.25;
 
 const _: () = assert!(ANCHOR_DELTA_PHI_INF_THRESHOLD > 0.0);
-const _: () = assert!(ANCHOR_ACTIVE_ENERGY_EPS > 0.0);
+const _: () = assert!(
+    ANCHOR_ACTIVE_ENERGY_EPS > 0.0
+        && ANCHOR_ACTIVE_ENERGY_EPS >= ANCHOR_HARD_FLOOR_RATIO * ANCHOR_FLOOR_MIN
+);
 const _: () = assert!(ANCHOR_FLOOR_MIN > 0.0 && ANCHOR_FLOOR_MIN < ANCHOR_FLOOR_MAX);
 const _: () =
     assert!(ANCHOR_INIT_WEIGHT > 0.0 && ANCHOR_TAPER_SCALE > 0.0 && ANCHOR_TAPER_SCALE < 1.0);
@@ -176,13 +180,23 @@ pub(crate) fn discover_control_leverage_anchor(
         *delta_slot = max_inf;
     }
 
+    let mut min_readout_sq = readout_sq;
+    for (lane, slot) in min_readout_sq.iter_mut().enumerate().take(check_lanes) {
+        for ti in 0..4 {
+            if let Some(r_ov) = tier_override_lane_readout_sq(work_model, ti, lane) {
+                *slot = (*slot).min(r_ov);
+            }
+        }
+    }
+    let lane_supports_floor = |lane: usize| -> bool {
+        carrier_sq[lane] >= ANCHOR_ACTIVE_ENERGY_EPS
+            && min_readout_sq[lane] >= ANCHOR_ACTIVE_ENERGY_EPS
+    };
+
     let mut active_lane_mask = [false; 16];
     let mut any_active = false;
     for lane in 0..check_lanes {
-        if lane_max_delta[lane] > ANCHOR_DELTA_PHI_INF_THRESHOLD
-            && (readout_sq[lane] > ANCHOR_ACTIVE_ENERGY_EPS
-                || carrier_sq[lane] > ANCHOR_ACTIVE_ENERGY_EPS)
-        {
+        if lane_max_delta[lane] > ANCHOR_DELTA_PHI_INF_THRESHOLD && lane_supports_floor(lane) {
             active_lane_mask[lane] = true;
             any_active = true;
         }
@@ -196,7 +210,10 @@ pub(crate) fn discover_control_leverage_anchor(
         if peak_delta > 0.0 {
             let cutoff = 0.5 * peak_delta;
             for lane in 0..check_lanes {
-                if lane_max_delta[lane] >= cutoff && lane_max_delta[lane] > 0.0 {
+                if lane_max_delta[lane] >= cutoff
+                    && lane_max_delta[lane] > 0.0
+                    && lane_supports_floor(lane)
+                {
                     active_lane_mask[lane] = true;
                     any_active = true;
                 }
@@ -214,7 +231,7 @@ pub(crate) fn discover_control_leverage_anchor(
         if active_lane_mask[lane] {
             lane_floor_carrier_sq[lane] = (ANCHOR_DISCOVERY_FLOOR_FRACTION * carrier_sq[lane])
                 .clamp(ANCHOR_FLOOR_MIN, ANCHOR_FLOOR_MAX);
-            lane_floor_readout_sq[lane] = (ANCHOR_DISCOVERY_FLOOR_FRACTION * readout_sq[lane])
+            lane_floor_readout_sq[lane] = (ANCHOR_DISCOVERY_FLOOR_FRACTION * min_readout_sq[lane])
                 .clamp(ANCHOR_FLOOR_MIN, ANCHOR_FLOOR_MAX);
         }
     }
@@ -540,6 +557,36 @@ mod tests {
         assert!(anchor.lane_floor_carrier_sq[2] >= ANCHOR_FLOOR_MIN);
         assert!(anchor.lane_floor_readout_sq[2] >= ANCHOR_FLOOR_MIN);
         assert_eq!(anchor.anchor_weight, ANCHOR_INIT_WEIGHT);
+    }
+
+    #[test]
+    fn test_discover_control_leverage_anchor_skips_dead_readout_lanes_for_birth_feasibility() {
+        let mut model = SonaModelF64::new(48_000.0);
+        model.core_quads[3].adaa_drive[3] = 0.50;
+        model.w_ro[15][6] = 9.0e-4; // readout_sq = 8.1e-7 < 2.5e-5 min floor
+        let mut film = PerStemFilmState::zeros(1, 16);
+        film.delta_phi[15 * 5 + 2] = 0.08;
+
+        let high_prof = StemDivergenceProfile {
+            rho: [3.5; 12],
+            active: [true; 12],
+            max_rho: 3.5,
+            weights: UattLossWeights::default(),
+        };
+        assert!(
+            discover_control_leverage_anchor(&[high_prof], &film, &model).is_none(),
+            "carrier-only lane with sub-floor readout must not produce infeasible anchor"
+        );
+
+        // Add one genuinely active lane while keeping lane 15 dead-readout: only live lane anchors.
+        model.core_quads[0].adaa_drive[1] = 0.40;
+        model.w_ro[1][6] = 0.25;
+        film.delta_phi[5 + 2] = 0.04;
+        let anchor = discover_control_leverage_anchor(&[high_prof], &film, &model)
+            .expect("live carrier + readout lane must discover feasible anchor");
+        assert!(anchor.active_lane_mask[1]);
+        assert!(!anchor.active_lane_mask[15]);
+        assert!(preserves_control_leverage_floors(Some(&anchor), &model));
     }
 
     #[test]
