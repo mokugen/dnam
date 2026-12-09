@@ -1,10 +1,12 @@
 //! Target-side precomputed perceptual caches for [`super::UattLossEvaluator`].
 
+mod stopband;
+
 use crate::error::TrainError;
 use crate::losses::fft::PairedFftWorkspace;
 use crate::perceptual::env_ot::{TF_SINKHORN_CELLS, downsample_erblet_to_tf64x32};
 use crate::perceptual::erblet::{
-    ErbletStereoOutputs, ErbletWorkspace, MinPhaseErbletBank, N_ERB_BANDS, layouts::hz_to_erb,
+    ErbletStereoOutputs, ErbletWorkspace, MinPhaseErbletBank, N_ERB_BANDS,
 };
 use crate::perceptual::loss::bispectrum::BispectrumBandPlan;
 use crate::perceptual::rba::{N_ZONES, RBA_CELLS};
@@ -74,6 +76,10 @@ pub struct BandTargetCache {
     pub ild_tgt: Vec<f64>,
     /// Band mean energy for Spin-2D normalization.
     pub mean_pow_tgt: f64,
+    /// Whether this band exceeds the `-40 dB` excitation threshold of `UattEvaluator`.
+    pub excited_uatt: bool,
+    /// Count of target-active frames (`pow_tgt > 2 * band_floor`), floored at `ceil(0.15 * mp)`.
+    pub tgt_active_frames: f64,
 }
 
 /// Complete target cache precomputed once per target `(dry_guide, target_l, target_r)` clip.
@@ -111,12 +117,16 @@ pub struct UattLossCache {
     pub reg_coh_ramp: [f64; 3],
     /// Empirical `+1.0 dB` repeatability noise floor scaled to `glob_region_sig[r]` `[3]`.
     pub reg_rep_noise_e: [f64; 3],
-    /// Domain 8 subsonic (`< 20 Hz`) and ultrasonic (`> 20 kHz`) bin indices.
-    pub glob_oob_bins: Vec<usize>,
+    /// Domain 8 DC (`k = 0`) and subsonic (`< 20 Hz`) bin indices.
+    pub glob_subsonic_bins: Vec<usize>,
+    /// Domain 8 ultrasonic (`> f_hi`) bin indices.
+    pub glob_ultrasonic_bins: Vec<usize>,
     /// Domain 8 audible stopband `(bin, thr, norm)` entries (`Zwicker` masking guard for unexcited `20..20 kHz` bins).
     pub glob_stopband_bins: Vec<(usize, f64, f64)>,
-    /// Per-bin Domain 8 normalization scale (`-30 dB` of total audible target power / `n_oob`).
+    /// Per-bin Domain 8 ultrasonic normalization scale (`-30 dB` of total audible target power / `n_ult`).
     pub glob_oob_scale: f64,
+    /// Per-bin Domain 8 subsonic normalization scale (`-30 dB` of total audible target power / `n_sub`).
+    pub glob_subsonic_scale: f64,
     /// Global FFT bin noise power floor.
     pub glob_bin_noise: f64,
     /// Narrowband `~12 Hz` bucket assignments `[k_start..k_end)` for Domain 2a.
@@ -267,15 +277,18 @@ impl UattLossCache {
         let mut glob_inband_region = Vec::new();
         let mut glob_region_sig = [0.0_f64; 3];
         let mut glob_region_bins = [0_usize; 3];
-        let mut glob_oob_bins = Vec::new();
+        let mut glob_subsonic_bins = vec![0_usize];
+        let mut glob_ultrasonic_bins = Vec::new();
         let mut aud_tot_sig = 0.0_f64;
         let df = bank.sample_rate_hz / (bank.n_fft as f64);
         let f_hi = 20_000.0_f64.min(0.49 * bank.sample_rate_hz);
 
         for k in 1..(half - 1) {
             let f = (k as f64) * df;
-            if f < 20.0 || f > f_hi {
-                glob_oob_bins.push(k);
+            if f < 20.0 {
+                glob_subsonic_bins.push(k);
+            } else if f > f_hi {
+                glob_ultrasonic_bins.push(k);
             } else {
                 let r = if f < 250.0 {
                     0
@@ -524,6 +537,8 @@ impl UattLossCache {
             let denom_coh = ((pl_s + band_floor) * (pr_s + band_floor)).sqrt();
             let stereo_coh_tgt = (cr_s / denom_coh, ci_s / denom_coh);
 
+            let act_cnt = pow_tgt.iter().filter(|&&pt| pt > 2.0 * band_floor).count() as f64;
+            let tgt_active_frames = act_cnt.max((0.15 * (mp as f64)).ceil()).max(1.0);
             bands.push(BandTargetCache {
                 pow_tgt,
                 log_pow_tgt,
@@ -538,6 +553,8 @@ impl UattLossCache {
                 stereo_coh_tgt,
                 ild_tgt,
                 mean_pow_tgt: (e_band / (mp.max(1) as f64)) + band_floor,
+                excited_uatt: false,
+                tgt_active_frames,
             });
             band_frame_zone.push(f_zone);
             band_frame_mask.push(f_mask);
@@ -551,6 +568,7 @@ impl UattLossCache {
         for (b_idx, bc) in bands.iter_mut().enumerate() {
             let e_b = erb_pow_tgt[b_idx];
             bc.w_snr *= e_b / (e_b + 1.0e-4 * glob_peak_band);
+            bc.excited_uatt = e_b > 1.0e-4 * glob_peak_band;
         }
 
         // Precompute target Spin-2D cross-band antisymmetric lag smoothed flux in dB for b in 0..nb-1, lag in 1..=3.
@@ -617,60 +635,32 @@ impl UattLossCache {
             downsample_erblet_to_tf64x32(&refs, &mp_vec, &mut tf_tgt_grid)?;
         }
 
-        let n_oob_f = glob_oob_bins.len().max(1) as f64;
-        let glob_oob_scale = (1.0e-3 * aud_tot_sig / n_oob_f)
+        let n_ult_f = glob_ultrasonic_bins.len().max(1) as f64;
+        let glob_oob_scale = (1.0e-3 * aud_tot_sig / n_ult_f)
+            .max(glob_bin_noise)
+            .max(1.0e-18);
+        let n_sub_f = glob_subsonic_bins.len().max(1) as f64;
+        let glob_subsonic_scale = (1.0e-3 * aud_tot_sig / n_sub_f)
             .max(glob_bin_noise)
             .max(1.0e-18);
 
-        // Domain 8 audible stopband Zwicker masking guard for unexcited `20 Hz..f_hi` bins.
-        let mut erb_p_fft = [0.0_f64; N_ERB_BANDS];
-        for (b_idx, dst) in erb_p_fft.iter_mut().enumerate().take(nb) {
-            *dst = erb_pow_tgt[b_idx] * (bank.n_fft as f64) * 0.5;
-        }
-        let mut aud_peak = 0.0_f64;
-        let mut stop_candidates = Vec::new();
-        for k in 1..(half - 1) {
-            let f = (k as f64) * df;
-            if f >= 20.0 && f <= f_hi {
-                let pt = glob_pow_tgt[k];
-                if pt > aud_peak {
-                    aud_peak = pt;
-                }
-                if glob_coh[k] <= 0.15 {
-                    stop_candidates.push((k, f, pt));
-                }
-            }
-        }
-        let abs_mask_floor = (aud_peak * 3.162_277_660_168_379_e-8).max(glob_bin_noise);
-        let stop_cnt = stop_candidates.len().max(1) as f64;
-        let stop_scale = (1.0e-4 * aud_tot_sig / stop_cnt)
-            .max(glob_bin_noise)
-            .max(1.0e-18);
         let ext_noise_bin = if eff_external_noise_sq > 0.0 {
             glob_bin_noise
         } else {
             0.0
         };
-        let mut glob_stopband_bins = Vec::with_capacity(stop_candidates.len());
-        for (k, f, pt) in stop_candidates {
-            let eg = hz_to_erb(f);
-            let mut mask_p = abs_mask_floor;
-            let bw_erb = 24.7 * (0.00437 * f + 1.0);
-            let bin_frac = (df / bw_erb).min(1.0);
-            for b_idx in 0..nb {
-                let dz = eg - bank.bands[b_idx].erb_center;
-                let spread_db = if dz >= 0.0 { -10.0 * dz } else { 27.0 * dz };
-                if spread_db > -65.0 {
-                    mask_p +=
-                        erb_p_fft[b_idx] * bin_frac * 10.0_f64.powf((spread_db - 18.0) / 10.0);
-                }
-            }
-            let thr = (pt + mask_p + ext_noise_bin)
-                .max(glob_bin_noise)
-                .max(1.0e-18);
-            let norm = (thr + stop_scale).max(1.0e-18);
-            glob_stopband_bins.push((k, thr, norm));
-        }
+        let glob_stopband_bins = stopband::build_stopband_bins(&stopband::StopbandBuildInput {
+            bank,
+            half,
+            df,
+            f_hi,
+            glob_pow_tgt: &glob_pow_tgt,
+            glob_coh: &glob_coh,
+            erb_pow_tgt: &erb_pow_tgt,
+            aud_tot_sig,
+            glob_bin_noise,
+            ext_noise_bin,
+        });
 
         let cutoff_hz = mask_slow_modulation_below_hz
             .filter(|f| f.is_finite() && *f > 0.0)
@@ -692,9 +682,11 @@ impl UattLossCache {
             reg_coh_weight,
             reg_coh_ramp,
             reg_rep_noise_e,
-            glob_oob_bins,
+            glob_subsonic_bins,
+            glob_ultrasonic_bins,
             glob_stopband_bins,
             glob_oob_scale,
+            glob_subsonic_scale,
             glob_bin_noise,
             harm_groups,
             tgt_skew_amp,
@@ -784,8 +776,9 @@ impl UattLossCache {
         mask[UattDualDomain::FmSpin as usize] = has_bands_snr;
         mask[UattDualDomain::Stereo as usize] = self.is_stereo;
         mask[UattDualDomain::EnvOt as usize] = true;
-        mask[UattDualDomain::Oob as usize] =
-            !self.glob_oob_bins.is_empty() || !self.glob_stopband_bins.is_empty();
+        mask[UattDualDomain::Oob as usize] = !self.glob_subsonic_bins.is_empty()
+            || !self.glob_ultrasonic_bins.is_empty()
+            || !self.glob_stopband_bins.is_empty();
         mask[UattDualDomain::Rba as usize] = true;
         mask
     }

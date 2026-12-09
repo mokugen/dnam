@@ -5,13 +5,17 @@
 //! 4. `skew_5view` (Domain 2b `(1 - gamma^2)`-gated `5-View` `Skew_amp + Skew_slope`)
 //! 5. `dyn_env` (Domain 3 ERBlet envelope + Zone-3 `logsumexp` soft crest)
 
+mod dyn_env;
+
+pub use dyn_env::eval_dyn_env_and_crest_vjp;
+
 use crate::error::TrainError;
 use crate::losses::fft::PairedFftWorkspace;
 use crate::losses::noise_floor::{smooth_excess_sq, snr_weight};
 use crate::perceptual::erblet::{
     ErbletStereoGrads, ErbletStereoOutputs, MinPhaseErbletBank, N_ERB_BANDS,
 };
-use crate::perceptual::loss::cache::{UattLossCache, soft_crest_from_pows};
+use crate::perceptual::loss::cache::UattLossCache;
 use crate::perceptual::loss::dual_weights::{ULTRA_PHI_EX_EPS_SQ, UattDualDomain};
 use crate::perceptual::loss::repeatability_excess::phi_ex_and_deriv;
 use crate::perceptual::rba::{N_ZONES, RBA_CELLS, RbaConfig, RbaWorkspace, rba_loss_and_vjp};
@@ -124,17 +128,32 @@ pub fn eval_phase_lock_and_oob_vjp(
     if w_oob != 0.0 {
         let need_grad = grads_opt.is_some();
         let mut oob_bin_grads: Vec<(usize, f64)> = if need_grad {
-            Vec::with_capacity(cache.glob_oob_bins.len() + cache.glob_stopband_bins.len())
+            Vec::with_capacity(
+                cache.glob_subsonic_bins.len()
+                    + cache.glob_ultrasonic_bins.len()
+                    + cache.glob_stopband_bins.len(),
+            )
         } else {
             Vec::new()
         };
-        if !cache.glob_oob_bins.is_empty() {
-            let inv_oob = 1.0 / (cache.glob_oob_bins.len() as f64);
-            for &k in &cache.glob_oob_bins {
+        for (oob_bins, oob_scale, subsonic_floor) in [
+            (
+                &cache.glob_subsonic_bins,
+                cache.glob_subsonic_scale,
+                1.0e-3 * cache.glob_subsonic_scale,
+            ),
+            (&cache.glob_ultrasonic_bins, cache.glob_oob_scale, 0.0),
+        ] {
+            if oob_bins.is_empty() {
+                continue;
+            }
+            let inv_oob = 1.0 / (oob_bins.len() as f64);
+            for &k in oob_bins {
                 let pl = out.spec_l_re[k] * out.spec_l_re[k] + out.spec_l_im[k] * out.spec_l_im[k];
                 let pr = out.spec_r_re[k] * out.spec_r_re[k] + out.spec_r_im[k] * out.spec_r_im[k];
                 let pm = 0.5 * (pl + pr);
                 let thr = (cache.glob_pow_tgt[k]
+                    + subsonic_floor
                     + if cache.has_external_noise {
                         bin_noise
                     } else {
@@ -143,7 +162,7 @@ pub fn eval_phase_lock_and_oob_vjp(
                 .max(bin_noise)
                 .max(1.0e-18);
                 if pm > thr {
-                    let norm = (cache.glob_pow_tgt[k] + cache.glob_oob_scale)
+                    let norm = (cache.glob_pow_tgt[k] + oob_scale)
                         .max(bin_noise)
                         .max(1.0e-18);
                     let d = (pm - thr) / norm;
@@ -219,6 +238,7 @@ pub fn eval_ltas_and_rba_vjp(
     let mut err_cells = [0.0_f64; RBA_CELLS];
     let mut deriv_cells = [0.0_f64; RBA_CELLS];
     let mut cell_w = [0.0_f64; RBA_CELLS];
+    let mut cell_em = [0.0_f64; RBA_CELLS];
 
     for b_idx in 0..nb {
         let b = &bank.bands[b_idx];
@@ -249,15 +269,29 @@ pub fn eval_ltas_and_rba_vjp(
             err_cells[c] = ex;
             deriv_cells[c] = 2.0 * dl * dex / (em + nf);
             cell_w[c] = bc.w_snr * snr_weight(et, nf);
+            cell_em[c] = em;
         }
     }
 
     let w_sum: f64 = cell_w.iter().sum();
     let inv_w = if w_sum > 1.0e-12 { 1.0 / w_sum } else { 0.0 };
+    let inv_rba = 1.0 / (RBA_CELLS as f64);
     let mut raw_ltas = 0.0_f64;
+    let mut silent_g_em = [0.0_f64; RBA_CELLS];
     if w_ltas != 0.0 {
         for c in 0..RBA_CELLS {
             raw_ltas += inv_w * cell_w[c] * err_cells[c];
+            if cache.cell_counts[c] > 0.0 && cell_w[c] < 1.0e-6 {
+                let em = cell_em[c];
+                let nf = cache.cell_noise_e[c];
+                let denom = em + 4.0 * nf;
+                if denom > 0.0 {
+                    let g_sil = em / denom;
+                    let dg_dem = (4.0 * nf) / (denom * denom);
+                    raw_ltas += inv_rba * g_sil * err_cells[c];
+                    silent_g_em[c] = inv_rba * (dg_dem * err_cells[c] + g_sil * deriv_cells[c]);
+                }
+            }
         }
     }
     let (ex_ltas, dphi_ltas) = phi_ex_and_deriv(
@@ -266,10 +300,13 @@ pub fn eval_ltas_and_rba_vjp(
         cache.floors.eps_s_sq[UattDualDomain::LtasErb as usize],
     );
     let mut g_cell = [0.0_f64; RBA_CELLS];
+    let mut g_cell_silent_em = [0.0_f64; RBA_CELLS];
     if w_ltas != 0.0 && grads_opt.is_some() {
-        let scale = w_ltas * dphi_ltas * inv_w;
+        let ltas_scale = w_ltas * dphi_ltas;
+        let scale = ltas_scale * inv_w;
         for c in 0..RBA_CELLS {
             g_cell[c] += scale * cell_w[c];
+            g_cell_silent_em[c] = ltas_scale * silent_g_em[c];
         }
     }
 
@@ -326,8 +363,9 @@ pub fn eval_ltas_and_rba_vjp(
             for m in 0..mp {
                 let c = b_idx * N_ZONES + f_zones[m];
                 let cnt = cache.cell_counts[c];
-                if cnt > 0.0 && g_cell[c] != 0.0 {
-                    let g_pm = g_cell[c] * deriv_cells[c] / cnt;
+                let g_em_tot = g_cell[c] * deriv_cells[c] + g_cell_silent_em[c];
+                if cnt > 0.0 && g_em_tot != 0.0 {
+                    let g_pm = g_em_tot / cnt;
                     gmlr[m] += g_pm * mlr[m];
                     gmli[m] += g_pm * mli[m];
                     gmrr[m] += g_pm * mrr[m];
@@ -495,158 +533,62 @@ pub fn eval_skew_5view_vjp(
     Ok((raw_val, weight * ex_s))
 }
 
-fn eval_dyn_env_and_crest_inner(
-    bank: &MinPhaseErbletBank,
-    cache: &UattLossCache,
-    model_lr: (&[f64], &[f64]),
-    out: &ErbletStereoOutputs,
-    grad_scale: f64,
-    mut grads_opt: Option<(&mut ErbletStereoGrads, &mut [f64], &mut [f64])>,
-) -> f64 {
-    let nb = bank.bands.len();
-    let w_sum: f64 = cache.bands.iter().map(|b| b.w_snr).sum();
-    let inv_w = if w_sum > 1.0e-12 { 1.0 / w_sum } else { 0.0 };
-    let mut tot = 0.0_f64;
-
-    if inv_w > 0.0 {
-        for b_idx in 0..nb {
-            let bc = &cache.bands[b_idx];
-            if bc.w_snr <= 0.0 {
-                continue;
-            }
-            let mp = bank.bands[b_idx].m_phys;
-            let inv_mp = 1.0 / (mp.max(1) as f64);
-            let coeff = 0.85 * inv_w * bc.w_snr * inv_mp;
-            let (mlr, mli) = (&out.bands_l_re[b_idx], &out.bands_l_im[b_idx]);
-            let (mrr, mri) = (&out.bands_r_re[b_idx], &out.bands_r_im[b_idx]);
-            for m in 0..mp {
-                let pm =
-                    0.5 * (mlr[m] * mlr[m] + mli[m] * mli[m] + mrr[m] * mrr[m] + mri[m] * mri[m]);
-                let p_eff = bc.pow_tgt[m] + pm;
-                let denom = p_eff + 4.0 * bc.band_floor;
-                if denom <= 0.0 || p_eff <= 1.0e-4 * bc.band_floor {
-                    continue;
-                }
-                let frame_w = p_eff / denom;
-                let dl = (pm + bc.band_floor).ln() - bc.log_pow_tgt[m];
-                let tol = cache.cell_excess_tol(bc.band_floor / (bc.pow_tgt[m] + bc.band_floor));
-                let (ex, dex) = smooth_excess_sq(dl * dl, tol);
-                tot += coeff * frame_w * ex;
-                if let Some((grads, _, _)) = grads_opt.as_mut() {
-                    let dframe_dpm = (4.0 * bc.band_floor) / (denom * denom);
-                    let dex_dpm = 2.0 * dl * dex / (pm + bc.band_floor);
-                    let g_pm = grad_scale * coeff * (dframe_dpm * ex + frame_w * dex_dpm);
-                    grads.bands_l_re[b_idx][m] += g_pm * mlr[m];
-                    grads.bands_l_im[b_idx][m] += g_pm * mli[m];
-                    grads.bands_r_re[b_idx][m] += g_pm * mrr[m];
-                    grads.bands_r_im[b_idx][m] += g_pm * mri[m];
-                }
-            }
-        }
-    }
-
-    if cache.has_zone3 {
-        let (ml, mr) = model_lr;
-        let z3_idx: Vec<usize> = (0..cache.sig_len)
-            .filter(|&i| cache.sample_zone[i] == 3)
-            .collect();
-        let z3_pows: Vec<f64> = z3_idx
-            .iter()
-            .map(|&i| 0.5 * (ml[i] * ml[i] + mr[i] * mr[i]))
-            .collect();
-        let crest_m = soft_crest_from_pows(&z3_pows);
-        let diff = crest_m - cache.zone3_crest_tgt;
-        let w_c = 0.15;
-        tot += 0.5 * w_c * diff * diff;
-        if let Some((_, g_tl, g_tr)) = grads_opt.as_mut() {
-            let eps = 1.0e-12_f64;
-            let alpha = 4.0_f64;
-            let mut mx = f64::NEG_INFINITY;
-            let mut mean_p = 0.0_f64;
-            for &p in &z3_pows {
-                let lp = (p + eps).ln();
-                if lp > mx {
-                    mx = lp;
-                }
-                mean_p += p;
-            }
-            let k_len = z3_pows.len() as f64;
-            mean_p = (mean_p / k_len) + eps;
-            let mut sum_exp = 0.0_f64;
-            for &p in &z3_pows {
-                sum_exp += (alpha * ((p + eps).ln() - mx)).exp();
-            }
-            let g_crest = grad_scale * w_c * diff;
-            for (pos, &i) in z3_idx.iter().enumerate() {
-                let p = z3_pows[pos];
-                let w = (alpha * ((p + eps).ln() - mx)).exp() / sum_exp;
-                let g_p = g_crest * (w / (p + eps) - 1.0 / (k_len * mean_p));
-                g_tl[i] += g_p * ml[i];
-                g_tr[i] += g_p * mr[i];
-            }
-        }
-    }
-
-    tot
-}
-
-/// Evaluates Domain 3 ERBlet log-envelope dynamics + Zone-3 `logsumexp` soft crest with exact VJP.
-/// Returns `(raw_dyn_env, weighted_dyn_env)`.
-#[must_use]
-pub fn eval_dyn_env_and_crest_vjp(
-    bank: &MinPhaseErbletBank,
-    cache: &UattLossCache,
-    model_lr: (&[f64], &[f64]),
-    out: &ErbletStereoOutputs,
-    weight: f64,
-    grads_opt: Option<(&mut ErbletStereoGrads, &mut [f64], &mut [f64])>,
-) -> (f64, f64) {
-    if weight == 0.0 {
-        return (0.0, 0.0);
-    }
-    let f_sq = cache.floors.f_sq[UattDualDomain::DynEnv as usize];
-    let eps_sq = cache.floors.eps_s_sq[UattDualDomain::DynEnv as usize];
-    if f_sq <= 0.0 || grads_opt.is_none() {
-        let raw = eval_dyn_env_and_crest_inner(bank, cache, model_lr, out, weight, grads_opt);
-        let (ex, _) = phi_ex_and_deriv(raw, f_sq, eps_sq);
-        return (raw, weight * ex);
-    }
-    let raw = eval_dyn_env_and_crest_inner(bank, cache, model_lr, out, 0.0, None);
-    let (ex, dphi) = phi_ex_and_deriv(raw, f_sq, eps_sq);
-    let _ = eval_dyn_env_and_crest_inner(bank, cache, model_lr, out, weight * dphi, grads_opt);
-    (raw, weight * ex)
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::{SharedUattLossEvaluator, UattLossConfig, UattLossWeights};
     use crate::solver::model::StereoTrainingPairs;
 
-    #[test]
-    fn test_dyn_env_vjp_quiet_band_excitation_and_central_fd_parity() {
-        let n = 4_096_usize;
-        let sr = 48_000.0_f64;
-        // Input & target contain only 200 Hz (leaving high-frequency ERB bands quiet: pow_tgt ~ 0).
-        let tgt_l: Vec<f64> = (0..n)
-            .map(|t| 0.25 * (core::f64::consts::TAU * 200.0 * (t as f64) / sr).sin())
-            .collect();
-        let tgt_r: Vec<f64> = (0..n)
-            .map(|t| 0.20 * (core::f64::consts::TAU * 200.0 * (t as f64) / sr + 0.4).sin())
-            .collect();
-        // Model output injects spurious 3.6 kHz energy into the quiet band (pm > 2 * band_floor).
-        let mdl_l: Vec<f64> = (0..n)
-            .map(|t| {
-                let sec = (t as f64) / sr;
-                tgt_l[t] + 0.04 * (core::f64::consts::TAU * 3_600.0 * sec).sin()
-            })
-            .collect();
-        let mdl_r: Vec<f64> = (0..n)
-            .map(|t| {
-                let sec = (t as f64) / sr;
-                tgt_r[t] + 0.03 * (core::f64::consts::TAU * 3_600.0 * sec + 0.2).sin()
-            })
-            .collect();
+    fn assert_central_fd_samples(
+        eval: &SharedUattLossEvaluator,
+        mdl_l: &[f64],
+        mdl_r: &[f64],
+        w: &UattLossWeights,
+        gl: &[f64],
+        sample_indices: &[usize],
+        label: &str,
+    ) {
+        let eps = 1.0e-6_f64;
+        for &idx in sample_indices {
+            let mut lp = mdl_l.to_vec();
+            let mut lm = mdl_l.to_vec();
+            lp[idx] += eps;
+            lm[idx] -= eps;
+            let fp = eval
+                .eval_and_adjoint(&lp, mdl_r, w, None, None)
+                .unwrap()
+                .total;
+            let fm = eval
+                .eval_and_adjoint(&lm, mdl_r, w, None, None)
+                .unwrap()
+                .total;
+            let fd = (fp - fm) / (2.0 * eps);
+            let rel_err = (gl[idx] - fd).abs() / fd.abs().max(1.0);
+            assert!(
+                rel_err < 1.0e-6,
+                "{label} central FD mismatch at {idx}: analytic={} fd={} rel={rel_err}",
+                gl[idx],
+                fd
+            );
+        }
+    }
 
+    #[test]
+    fn test_subsonic_and_dc_oob_vjp_central_fd_and_asymmetric_target_bypass() {
+        let n = 2_048_usize;
+        let sr = 48_000.0_f64;
+        let tgt_l: Vec<f64> = (0..n)
+            .map(|t| 0.25 * (core::f64::consts::TAU * 320.0 * (t as f64) / sr).sin())
+            .collect();
+        let tgt_r = tgt_l.clone();
+        // Spurious DC + 10 Hz subsonic offset on a zero-DC target.
+        let mdl_l: Vec<f64> = tgt_l
+            .iter()
+            .enumerate()
+            .map(|(t, &x)| {
+                x + 0.04 + 0.03 * (core::f64::consts::TAU * 10.0 * (t as f64) / sr).sin()
+            })
+            .collect();
+        let mdl_r = mdl_l.clone();
         let eval = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
             StereoTrainingPairs {
                 in_l: &tgt_l,
@@ -664,7 +606,7 @@ mod tests {
         )
         .unwrap();
         let w = UattLossWeights {
-            w_dyn_env: 1.0,
+            w_oob: 1.0,
             ..UattLossWeights::zero()
         };
         let mut gl = vec![0.0_f64; n];
@@ -673,33 +615,127 @@ mod tests {
             .eval_and_adjoint(&mdl_l, &mdl_r, &w, Some(&mut gl), Some(&mut gr))
             .unwrap();
         assert!(
-            bd.dyn_env > 1.0e-4,
-            "expected nonzero dyn_env loss in quiet band with pm > 2 * band_floor, got {}",
-            bd.dyn_env
+            bd.oob > 1.0e-3,
+            "expected strong DC/subsonic OOB excess, got {}",
+            bd.oob
+        );
+        assert_central_fd_samples(
+            &eval,
+            &mdl_l,
+            &mdl_r,
+            &w,
+            &gl,
+            &[128, 600, 1_400],
+            "subsonic_oob",
         );
 
-        let eps = 1.0e-6_f64;
-        for &idx in &[512_usize, 1_536, 2_560, 3_200] {
-            let mut lp = mdl_l.clone();
-            let mut lm = mdl_l.clone();
-            lp[idx] += eps;
-            lm[idx] -= eps;
-            let fp = eval
-                .eval_and_adjoint(&lp, &mdl_r, &w, None, None)
-                .unwrap()
-                .total;
-            let fm = eval
-                .eval_and_adjoint(&lm, &mdl_r, &w, None, None)
-                .unwrap()
-                .total;
-            let fd = (fp - fm) / (2.0 * eps);
-            let rel_err = (gl[idx] - fd).abs() / fd.abs().max(1.0);
-            assert!(
-                rel_err < 1.0e-6,
-                "quiet-band dyn_env VJP central FD mismatch at {idx}: analytic={} fd={} rel={rel_err}",
-                gl[idx],
-                fd
-            );
+        // Genuine asymmetric target with matching DC incurs zero OOB excess.
+        let asym_l: Vec<f64> = tgt_l.iter().map(|&x| x + 0.05).collect();
+        let asym_eval = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
+            StereoTrainingPairs {
+                in_l: &tgt_l,
+                in_r: &tgt_r,
+                target_l: &asym_l,
+                target_r: &asym_l,
+            },
+            None,
+            None,
+            UattLossConfig {
+                sample_rate_hz: sr,
+                warmup: 64,
+                ..UattLossConfig::default()
+            },
+        )
+        .unwrap();
+        let asym_bd = asym_eval
+            .eval_and_adjoint(&asym_l, &asym_l, &w, None, None)
+            .unwrap();
+        assert_eq!(asym_bd.oob, 0.0);
+    }
+
+    #[test]
+    fn test_dyn_env_active_frame_and_ltas_silent_zone0_vjp_central_fd() {
+        let n = 4_096_usize;
+        let sr = 48_000.0_f64;
+        // Signal with active segments + silent Zone 0 gap [1536..2560].
+        let mut dry = vec![0.0_f64; n];
+        for (t, dst) in dry.iter_mut().enumerate() {
+            if !(1_536..2_560).contains(&t) {
+                let s = (t as f64) / sr;
+                *dst = 0.30 * (core::f64::consts::TAU * 350.0 * s).sin()
+                    + 0.20 * (core::f64::consts::TAU * 1_400.0 * s).cos();
+            }
         }
+        let mut mdl_l = dry.clone();
+        for (t, dst) in mdl_l.iter_mut().enumerate() {
+            let s = (t as f64) / sr;
+            if (1_536..2_560).contains(&t) {
+                // Leakage strictly inside silent Zone 0 gap.
+                *dst += 0.03 * (core::f64::consts::TAU * 500.0 * s).sin();
+            } else {
+                *dst *= 0.85;
+            }
+        }
+        let mdl_r = mdl_l.clone();
+        let eval = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
+            StereoTrainingPairs {
+                in_l: &dry,
+                in_r: &dry,
+                target_l: &dry,
+                target_r: &dry,
+            },
+            None,
+            None,
+            UattLossConfig {
+                sample_rate_hz: sr,
+                warmup: 64,
+                ..UattLossConfig::default()
+            },
+        )
+        .unwrap();
+
+        let w_dyn = UattLossWeights {
+            w_dyn_env: 1.0,
+            ..UattLossWeights::zero()
+        };
+        let mut gl = vec![0.0_f64; n];
+        let mut gr = vec![0.0_f64; n];
+        let bd_dyn = eval
+            .eval_and_adjoint(&mdl_l, &mdl_r, &w_dyn, Some(&mut gl), Some(&mut gr))
+            .unwrap();
+        assert!(bd_dyn.dyn_env > 1.0e-4);
+        assert_central_fd_samples(
+            &eval,
+            &mdl_l,
+            &mdl_r,
+            &w_dyn,
+            &gl,
+            &[400, 2_000, 3_300],
+            "dyn_env_active",
+        );
+
+        let w_ltas = UattLossWeights {
+            w_ltas_erb: 1.0,
+            ..UattLossWeights::zero()
+        };
+        gl.fill(0.0);
+        gr.fill(0.0);
+        let bd_ltas = eval
+            .eval_and_adjoint(&mdl_l, &mdl_r, &w_ltas, Some(&mut gl), Some(&mut gr))
+            .unwrap();
+        assert!(
+            bd_ltas.ltas_erb > 1.0e-5,
+            "expected nonzero silent Zone 0 LTAS excess, got {}",
+            bd_ltas.ltas_erb
+        );
+        assert_central_fd_samples(
+            &eval,
+            &mdl_l,
+            &mdl_r,
+            &w_ltas,
+            &gl,
+            &[400, 2_000, 3_300],
+            "ltas_zone0",
+        );
     }
 }
