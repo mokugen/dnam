@@ -440,6 +440,9 @@ pub fn solve_stage_b_backbone_with_pass1(
             };
             let mut p5_model = Box::new(decode_dnam_bin_to_model(dnam_bin).map_err(map_stage_err)?);
             let pre_p5_model = p5_model.clone();
+            if mono_out && !dual_in {
+                mono_symmetry::symmetrize_mono_model_readouts(&mut p5_model);
+            }
             let emit_cfg = Pass5EmitConfig {
                 stereo_out: prev_stereo,
                 single_input: !dual_in && !prev_stereo,
@@ -467,9 +470,30 @@ pub fn solve_stage_b_backbone_with_pass1(
                     emit_cfg,
                 )?;
                 if updated.is_some() {
+                    let mut re_p5_model =
+                        Box::new(decode_dnam_bin_to_model(dnam_bin).map_err(map_stage_err)?);
+                    let re_cfg = Pass5EmitConfig {
+                        calibrate_lufs_trims: false,
+                        skip_monotone_repair: fast_threshold_stop,
+                        ..emit_cfg
+                    };
+                    let re_p5_res = run_pass5_emit_and_certify_with_repeatability(
+                        &mut re_p5_model,
+                        &eval_pairs,
+                        eval_warmup,
+                        re_cfg,
+                        Some(stat_bundle.stat_gram_digest),
+                        derived_baseline.as_ref(),
+                    )
+                    .map_err(map_stage_err)?;
+                    *dnam_bin = re_p5_res.dnam_bin;
                     verify_dnam_bin_zero_dc(dnam_bin)?;
+                    Some(core::array::from_fn(|t| {
+                        re_p5_res.tier_reports[t].phase_lock_db as f32
+                    }))
+                } else {
+                    None
                 }
-                updated
             } else {
                 None
             };

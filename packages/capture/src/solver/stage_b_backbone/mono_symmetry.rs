@@ -5,6 +5,7 @@
 //! anchors introduce slight left/right readout asymmetry (`REQ-5.4`).
 
 use dnam_engine::schema::DnamError;
+use dnam_kernels::SONA_V4_TILE_COUNTS;
 use dnam_train::perceptual::UattCertTargetCache;
 use dnam_train::{
     Pass5EmitConfig, SonaModelF64, TierReadoutPrefixF64, compute_itu_bs1770_lufs,
@@ -17,6 +18,203 @@ use super::ALL_TIERS;
 
 const MONO_SYMMETRY_MAX_DIFF: f64 = 1.0e-5;
 const MONO_LUFS_DRIFT_MAX_LU: f64 = 0.02;
+const COLLAPSED_TIER_EQ_TOL: f64 = 1.0e-7;
+
+fn tier_delta_blocks_zero(model: &SonaModelF64, ti: usize) -> bool {
+    if !(1..4).contains(&ti) {
+        return false;
+    }
+    let tile_start = SONA_V4_TILE_COUNTS[ti - 1];
+    let tile_end = SONA_V4_TILE_COUNTS[ti];
+    if model.tiles[tile_start..tile_end]
+        .iter()
+        .any(|tile| *tile != Default::default())
+    {
+        return false;
+    }
+    let tq = &model.transport_quads[ti];
+    !(tq.input_gains
+        .iter()
+        .any(|&v| v.abs() > COLLAPSED_TIER_EQ_TOL)
+        || tq
+            .wet_tap_l
+            .iter()
+            .any(|&v| v.abs() > COLLAPSED_TIER_EQ_TOL)
+        || tq
+            .wet_tap_r
+            .iter()
+            .any(|&v| v.abs() > COLLAPSED_TIER_EQ_TOL))
+}
+
+fn prefix_slot_eq(
+    model: &SonaModelF64,
+    lhs: Option<&TierReadoutPrefixF64>,
+    rhs: Option<&TierReadoutPrefixF64>,
+    lanes: usize,
+    fir_taps: usize,
+    kautz_pairs: usize,
+) -> bool {
+    let pair_eq = |a: [f64; 2], b: [f64; 2]| {
+        (a[0] - b[0]).abs() <= COLLAPSED_TIER_EQ_TOL && (a[1] - b[1]).abs() <= COLLAPSED_TIER_EQ_TOL
+    };
+    let lhs_pre_u = lhs.map_or(model.pre_conv_u_gain, |p| p.pre_conv_u_gain);
+    let rhs_pre_u = rhs.map_or(model.pre_conv_u_gain, |p| p.pre_conv_u_gain);
+    let lhs_pre_hp = lhs.map_or(model.pre_conv_hp_gain, |p| p.pre_conv_hp_gain);
+    let rhs_pre_hp = rhs.map_or(model.pre_conv_hp_gain, |p| p.pre_conv_hp_gain);
+    let lhs_dir_u = lhs.map_or(model.direct_s2_u_gain, |p| p.direct_s2_u_gain);
+    let rhs_dir_u = rhs.map_or(model.direct_s2_u_gain, |p| p.direct_s2_u_gain);
+    let lhs_dir_hp = lhs.map_or(model.direct_s2_hp_gain, |p| p.direct_s2_hp_gain);
+    let rhs_dir_hp = rhs.map_or(model.direct_s2_hp_gain, |p| p.direct_s2_hp_gain);
+    if !pair_eq(lhs_pre_u, rhs_pre_u)
+        || !pair_eq(lhs_pre_hp, rhs_pre_hp)
+        || !pair_eq(lhs_dir_u, rhs_dir_u)
+        || !pair_eq(lhs_dir_hp, rhs_dir_hp)
+    {
+        return false;
+    }
+
+    let lhs_w = lhs.map_or(&model.w_ro, |p| &p.w_ro);
+    let rhs_w = rhs.map_or(&model.w_ro, |p| &p.w_ro);
+    if lhs_w[..lanes].iter().zip(&rhs_w[..lanes]).any(|(a, b)| {
+        a.iter()
+            .zip(b)
+            .any(|(&x, &y)| (x - y).abs() > COLLAPSED_TIER_EQ_TOL)
+    }) {
+        return false;
+    }
+
+    let lhs_fl = lhs.map_or(&model.fir_l, |p| &p.fir_l);
+    let rhs_fl = rhs.map_or(&model.fir_l, |p| &p.fir_l);
+    let lhs_fr = lhs.map_or(&model.fir_r, |p| &p.fir_r);
+    let rhs_fr = rhs.map_or(&model.fir_r, |p| &p.fir_r);
+    if lhs_fl[..fir_taps]
+        .iter()
+        .zip(&rhs_fl[..fir_taps])
+        .any(|(&x, &y)| (x - y).abs() > COLLAPSED_TIER_EQ_TOL)
+        || lhs_fr[..fir_taps]
+            .iter()
+            .zip(&rhs_fr[..fir_taps])
+            .any(|(&x, &y)| (x - y).abs() > COLLAPSED_TIER_EQ_TOL)
+    {
+        return false;
+    }
+
+    for k in 0..kautz_pairs {
+        let (l_bg, l_cl, l_cil, l_cr, l_cir) = lhs.map_or_else(
+            || {
+                let kz = &model.kautz[k];
+                (kz.b_gamma, kz.c_re_l, kz.c_im_l, kz.c_re_r, kz.c_im_r)
+            },
+            |p| {
+                (
+                    p.kautz_b_gamma[k],
+                    p.kautz_c_re_l[k],
+                    p.kautz_c_im_l[k],
+                    p.kautz_c_re_r[k],
+                    p.kautz_c_im_r[k],
+                )
+            },
+        );
+        let (r_bg, r_cl, r_cil, r_cr, r_cir) = rhs.map_or_else(
+            || {
+                let kz = &model.kautz[k];
+                (kz.b_gamma, kz.c_re_l, kz.c_im_l, kz.c_re_r, kz.c_im_r)
+            },
+            |p| {
+                (
+                    p.kautz_b_gamma[k],
+                    p.kautz_c_re_l[k],
+                    p.kautz_c_im_l[k],
+                    p.kautz_c_re_r[k],
+                    p.kautz_c_im_r[k],
+                )
+            },
+        );
+        if (l_bg - r_bg).abs() > COLLAPSED_TIER_EQ_TOL
+            || (l_cl - r_cl).abs() > COLLAPSED_TIER_EQ_TOL
+            || (l_cil - r_cil).abs() > COLLAPSED_TIER_EQ_TOL
+            || (l_cr - r_cr).abs() > COLLAPSED_TIER_EQ_TOL
+            || (l_cir - r_cir).abs() > COLLAPSED_TIER_EQ_TOL
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn tier_is_collapsed_to_prev(model: &SonaModelF64, ti: usize) -> bool {
+    if !(1..4).contains(&ti) || !tier_delta_blocks_zero(model, ti) {
+        return false;
+    }
+    let prev = ALL_TIERS[ti - 1];
+    let cur = ALL_TIERS[ti];
+    let prev_lanes = prev.channels();
+    let cur_lanes = cur.channels();
+    let prev_firs = prev.early_fir_taps();
+    let cur_firs = cur.early_fir_taps();
+    let prev_kautz = prev.kautz_pairs();
+    let cur_kautz = cur.kautz_pairs();
+
+    let prev_ov = model.tier_overrides[ti - 1].as_deref();
+    let cur_ov = model.tier_overrides[ti].as_deref();
+
+    let cur_w = cur_ov.map_or(&model.w_ro, |p| &p.w_ro);
+    let cur_fl = cur_ov.map_or(&model.fir_l, |p| &p.fir_l);
+    let cur_fr = cur_ov.map_or(&model.fir_r, |p| &p.fir_r);
+    if cur_w[prev_lanes..cur_lanes]
+        .iter()
+        .any(|row| row.iter().any(|&v| v.abs() > COLLAPSED_TIER_EQ_TOL))
+        || cur_fl[prev_firs..cur_firs]
+            .iter()
+            .any(|&v| v.abs() > COLLAPSED_TIER_EQ_TOL)
+        || cur_fr[prev_firs..cur_firs]
+            .iter()
+            .any(|&v| v.abs() > COLLAPSED_TIER_EQ_TOL)
+    {
+        return false;
+    }
+    for k in prev_kautz..cur_kautz {
+        let (cl, cil, cr, cir) = cur_ov.map_or_else(
+            || {
+                let kz = &model.kautz[k];
+                (kz.c_re_l, kz.c_im_l, kz.c_re_r, kz.c_im_r)
+            },
+            |p| {
+                (
+                    p.kautz_c_re_l[k],
+                    p.kautz_c_im_l[k],
+                    p.kautz_c_re_r[k],
+                    p.kautz_c_im_r[k],
+                )
+            },
+        );
+        if cl.abs() > COLLAPSED_TIER_EQ_TOL
+            || cil.abs() > COLLAPSED_TIER_EQ_TOL
+            || cr.abs() > COLLAPSED_TIER_EQ_TOL
+            || cir.abs() > COLLAPSED_TIER_EQ_TOL
+        {
+            return false;
+        }
+    }
+
+    if !model.prefix_override_needed[ti] && cur_ov.is_none() && prev_ov.is_none() {
+        return true;
+    }
+    prefix_slot_eq(model, prev_ov, cur_ov, prev_lanes, prev_firs, prev_kautz)
+}
+
+fn sync_collapsed_tier_gain_trims(model: &mut SonaModelF64, collapsed_to_prev: [bool; 4]) {
+    for ti in (0..3).rev() {
+        if (ti + 1..4).all(|k| collapsed_to_prev[k]) {
+            model.tier_gain_trim[ti] = model.tier_gain_trim[3];
+        }
+    }
+    for ti in 1..4 {
+        if collapsed_to_prev[ti] && !(ti + 1..4).all(|k| collapsed_to_prev[k]) {
+            model.tier_gain_trim[ti] = model.tier_gain_trim[ti - 1];
+        }
+    }
+}
 
 fn symmetrize_w_ro_rows(w_ro: &mut [[f64; 12]; 40]) {
     for row in w_ro.iter_mut() {
@@ -234,13 +432,25 @@ pub(super) fn enforce_mono_symmetry_and_lufs_parity(
         .map(|&lu| (lu - lufs[3]).abs())
         .fold(0.0_f64, f64::max);
     let asym = model_has_lr_asymmetry(&model);
-    if !asym && lufs_drift <= MONO_LUFS_DRIFT_MAX_LU {
+    let collapsed_to_prev: [bool; 4] = [
+        false,
+        tier_is_collapsed_to_prev(&model, 1),
+        tier_is_collapsed_to_prev(&model, 2),
+        tier_is_collapsed_to_prev(&model, 3),
+    ];
+    let collapsed_trim_mismatch = (1..4).any(|ti| {
+        collapsed_to_prev[ti]
+            && (model.tier_gain_trim[ti] - model.tier_gain_trim[ti - 1]).abs()
+                > COLLAPSED_TIER_EQ_TOL
+    });
+    if !asym && lufs_drift <= MONO_LUFS_DRIFT_MAX_LU && !collapsed_trim_mismatch {
         return Ok(None);
     }
 
     if asym {
         symmetrize_mono_model_readouts(&mut model);
     }
+    sync_collapsed_tier_gain_trims(&mut model, collapsed_to_prev);
     let no_cal_cfg = Pass5EmitConfig {
         calibrate_lufs_trims: false,
         ..emit_cfg
@@ -258,6 +468,9 @@ pub(super) fn enforce_mono_symmetry_and_lufs_parity(
     )?;
     if lufs_u > -100.0 {
         for (ti, &tier) in ALL_TIERS[..3].iter().enumerate() {
+            if collapsed_to_prev[ti] || (ti + 1..4).all(|k| collapsed_to_prev[k]) {
+                continue;
+            }
             let (lufs_t, _) = eval_mono_tier_lufs_and_phase_lock(
                 &candidate,
                 tier,
@@ -272,6 +485,7 @@ pub(super) fn enforce_mono_symmetry_and_lufs_parity(
                     (model.tier_gain_trim[ti] * 10.0_f64.powf(delta_lu / 20.0)).clamp(0.0625, 16.0);
             }
         }
+        sync_collapsed_tier_gain_trims(&mut model, collapsed_to_prev);
         candidate = encode_model_to_dnam_bin(&model, no_cal_cfg)
             .map_err(|e| DnamError::SchemaValidationError(format!("{e}")))?;
     }
@@ -399,5 +613,86 @@ mod tests {
         let ov_after = model.tier_overrides[0].as_ref().unwrap();
         assert!((ov_after.pre_conv_u_gain[0] - 0.4).abs() < 1.0e-12);
         assert!((ov_after.kautz_c_im_l[0] - 0.0).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn test_mono_symmetry_preserves_bit_exact_collapsed_full_pro_ultra_parity() {
+        let mut model = SonaModelF64::new(48_000.0);
+        model.pre_conv_u_gain = [0.60, 0.40];
+        model.fir_l[0] = 0.25;
+        model.fir_r[0] = 0.15;
+        model.fir_l[32] = 0.12;
+        model.fir_r[32] = 0.08;
+        model.w_ro[16][0] = 0.30;
+        model.w_ro[16][1] = 0.10;
+        model.tier_gain_trim = [0.70, 0.999_023_437_5, 1.0, 1.0];
+
+        let mut ov_lite = dnam_train::TierReadoutPrefixF64 {
+            pre_conv_u_gain: [0.60, 0.40],
+            ..Default::default()
+        };
+        ov_lite.fir_l[0] = 0.25;
+        ov_lite.fir_r[0] = 0.15;
+
+        let mut ov_full = ov_lite.clone();
+        ov_full.fir_l[32] = 0.12;
+        ov_full.fir_r[32] = 0.08;
+        ov_full.w_ro[16][0] = 0.30;
+        ov_full.w_ro[16][1] = 0.10;
+
+        model.tier_overrides = [
+            Some(Box::new(ov_lite)),
+            Some(Box::new(ov_full.clone())),
+            Some(Box::new(ov_full.clone())),
+            Some(Box::new(ov_full)),
+        ];
+        model.prefix_override_needed = [false, true, true, true];
+
+        let mut bin = encode_model_to_dnam_bin(
+            &model,
+            Pass5EmitConfig {
+                calibrate_lufs_trims: false,
+                ..Pass5EmitConfig::default()
+            },
+        )
+        .unwrap();
+        let n = 1_024_usize;
+        let eval_in: Vec<f64> = (0..n).map(|i| 0.3 * (i as f64 * 0.07).sin()).collect();
+        let eval_tgt = eval_in.clone();
+        let res = enforce_mono_symmetry_and_lufs_parity(
+            &mut bin,
+            &eval_in,
+            &eval_tgt,
+            128,
+            Pass5EmitConfig::default(),
+        )
+        .unwrap()
+        .expect("expected collapsed mono repair");
+
+        assert_eq!(res[1].to_bits(), res[2].to_bits(), "Full vs Pro bits");
+        assert_eq!(res[2].to_bits(), res[3].to_bits(), "Pro vs Ultra bits");
+
+        let repaired = decode_dnam_bin_to_model(&bin).unwrap();
+        assert_eq!(
+            repaired.tier_gain_trim[1].to_bits(),
+            repaired.tier_gain_trim[2].to_bits()
+        );
+        assert_eq!(
+            repaired.tier_gain_trim[2].to_bits(),
+            repaired.tier_gain_trim[3].to_bits()
+        );
+
+        let mut renders = [Vec::<f32>::new(), Vec::new(), Vec::new()];
+        let x32: Vec<f32> = eval_in.iter().map(|&v| v as f32).collect();
+        for (idx, tier) in [Tier::Full, Tier::Pro, Tier::Ultra].into_iter().enumerate() {
+            let mut vm =
+                SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin, tier, 48_000.0).unwrap();
+            let mut ol = vec![0.0_f32; n];
+            let mut or = vec![0.0_f32; n];
+            vm.process_block(&x32, &x32, &mut ol, &mut or).unwrap();
+            renders[idx] = ol;
+        }
+        assert_eq!(renders[0], renders[1], "Full vs Pro audio not bit-exact");
+        assert_eq!(renders[1], renders[2], "Pro vs Ultra audio not bit-exact");
     }
 }
