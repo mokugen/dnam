@@ -69,7 +69,7 @@ pub(super) fn guard_pass1_modal_candidate(
     use_joint: bool,
     weights_final: [UattLossWeights; 4],
 ) -> Result<Box<SonaModelF64>, TrainError> {
-    if best_seed == usize::MAX {
+    if best_seed >= usize::MAX - 1 {
         return Ok(best_cand);
     }
     let pass1_seeded = if let Some((lin_base, _, _)) = pre_lin_check {

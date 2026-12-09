@@ -1,13 +1,13 @@
 //! Pure black-box Sobol / multi-scale seed generation and candidate unpacking for Phase-2A
 //! prescreening (`ref[train.pipeline.backbone-trajectory-opt]`, `REQ-1.9`).
 
-use core::f64::consts::PI;
+use core::f64::consts::{FRAC_1_SQRT_2, PI};
 
 use dnam_kernels::MIN_TPT_G;
 
 use crate::gpu::abi::PRESCREEN_SEED_PARAM_STRIDE;
 
-use super::super::super::model::{CoreQuadF64, SonaModelF64};
+use super::super::super::model::{CoreQuadF64, FrontSvfF64, SonaModelF64};
 
 #[inline]
 fn van_der_corput(mut idx: usize, base: usize) -> f64 {
@@ -45,13 +45,19 @@ pub(in crate::solver::pass2_opt) fn generate_generic_sobol_seeds_with_offset(
         let q_val = (0.5 + 1.5 * u1) as f32;
         let drive = (0.25 * (64.0_f64).powf(u2)) as f32;
         let rel = (0.85 + 0.145 * u3) as f32;
+        let (tone_lp, tone_bp, tone_hp, tone_dir) = match i % 4 {
+            0 => (0.25_f32, 0.25 + 0.5 * (u1 as f32), 0.15, 0.5 - (u2 as f32)),
+            1 => (0.0, 0.5 + 0.5 * (u1 as f32), 1.0, 0.0),
+            2 => (1.0, 0.5 * (u1 as f32), 0.0, 0.0),
+            _ => (0.0, 1.0, 0.0, 0.5 - (u2 as f32)),
+        };
         let row: [f32; PRESCREEN_SEED_PARAM_STRIDE] = [
             fc_ratio,
             q_val,
-            0.25,
-            0.25 + 0.5 * (u1 as f32),
-            0.15,
-            0.5 - (u2 as f32),
+            tone_lp,
+            tone_bp,
+            tone_hp,
+            tone_dir,
             rel,
             0.25,
             0.1 * ((u3 - 0.5).abs() as f32),
@@ -291,6 +297,23 @@ pub(in crate::solver::pass2_opt) fn init_universal_multiscale_core_quads(
     for (idx, spec) in specs.iter().enumerate() {
         set_octave_quad(&mut model.core_quads[idx + 1], sr_hz, spec);
     }
+    let front_octave_g = [180.0_f64, 550.0, 1_800.0, 5_500.0].map(|fc| {
+        (PI * (fc / sr_hz.max(8_000.0)).clamp(1.0e-4, 0.45))
+            .tan()
+            .clamp(f64::from(MIN_TPT_G), 64.0)
+    });
+    let default_front = FrontSvfF64::default();
+    for f in &mut model.front_svf {
+        if *f == default_front {
+            *f = FrontSvfF64 {
+                front_svf_g: front_octave_g,
+                front_svf_k: [FRAC_1_SQRT_2; 4],
+                front_c_lp: [0.0; 4],
+                front_c_bp: [0.0; 4],
+                front_c_u: [1.0; 4],
+            };
+        }
+    }
     if model.core_quads[3].rect_sign.iter().all(|&v| v > 0.0) {
         model.core_quads[3].rect_sign = [1.0, -1.0, 1.0, -1.0];
     }
@@ -395,8 +418,10 @@ pub(in crate::solver::pass2_opt) fn seed_feature_vec(seed_table: &[f32], s_idx: 
     let log_fc = (f64::from(s[0]).max(1.0e-4).ln() + 9.21) / 8.5;
     let q_norm = (f64::from(s[1]) - 0.5) / 1.5;
     let log_drive = (f64::from(s[14]).max(0.1).ln() + 1.4) / 4.2;
-    let rect = if s[12] < 0.0 { -0.5 } else { 0.5 };
-    [log_fc, q_norm, log_drive, rect]
+    let topo = 0.5 * (f64::from(s[4]) - f64::from(s[2]))
+        + 0.25 * f64::from(s[5])
+        + if s[12] < 0.0 { -0.25 } else { 0.25 };
+    [log_fc, q_norm, log_drive, topo]
 }
 
 /// Clones `base_model` and unpacks `seed_idx` when `core_quads` (`adaa_drive`) and `w_ro` are inert.
@@ -469,7 +494,18 @@ mod tests {
         assert_eq!(seeded.core_quads[4].tone_hp, [1.0; 4]);
         assert_eq!(seeded.core_quads[4].tone_bp, [2.0; 4]);
 
-        assert_eq!(seeded.front_svf, [FrontSvfF64::default(); 3]);
+        let expected_front_g = [180.0_f64, 550.0, 1_800.0, 5_500.0].map(|fc| {
+            (PI * (fc / 48_000.0).clamp(1.0e-4, 0.45))
+                .tan()
+                .clamp(f64::from(MIN_TPT_G), 64.0)
+        });
+        for f in &seeded.front_svf {
+            assert_eq!(f.front_svf_g, expected_front_g);
+            assert_eq!(f.front_svf_k, [FRAC_1_SQRT_2; 4]);
+            assert_eq!(f.front_c_lp, [0.0; 4]);
+            assert_eq!(f.front_c_bp, [0.0; 4]);
+            assert_eq!(f.front_c_u, [1.0; 4]);
+        }
 
         let bin = encode_model_to_dnam_bin(
             &seeded,
@@ -523,5 +559,94 @@ mod tests {
             assert_eq!(row[1], 0.1);
         }
         assert_eq!((model.w_ro[0][6], model.w_ro[0][7]), (0.15, 0.15));
+    }
+
+    #[test]
+    fn test_sobol_4_filter_topologies_and_front_svf_identity_preserve_pretuned() {
+        let sr = 48_000.0_f64;
+        let tbl = generate_generic_sobol_seeds_with_offset(8, sr, 0);
+        let row = |idx: usize| {
+            &tbl[idx * PRESCREEN_SEED_PARAM_STRIDE..(idx + 1) * PRESCREEN_SEED_PARAM_STRIDE]
+        };
+        // i % 4 == 0: Mixed broadband shelf
+        assert_eq!(row(0)[2], 0.25);
+        assert_eq!(row(0)[4], 0.15);
+        assert_eq!(row(4)[2], 0.25);
+        // i % 4 == 1: High-Pass
+        assert_eq!((row(1)[2], row(1)[4], row(1)[5]), (0.0, 1.0, 0.0));
+        assert!(row(1)[3] >= 0.5 && row(1)[3] <= 1.0);
+        // i % 4 == 2: Low-Pass
+        assert_eq!((row(2)[2], row(2)[4], row(2)[5]), (1.0, 0.0, 0.0));
+        assert!(row(2)[3] >= 0.0 && row(2)[3] <= 0.5);
+        // i % 4 == 3: Band-Pass / Notch
+        assert_eq!((row(3)[2], row(3)[3], row(3)[4]), (0.0, 1.0, 0.0));
+
+        // Exact 0.000 dB identity check across all 3 `FrontSvf[0..3]` slots feeding Block-0
+        // `core_quads[0, 4, 8]` in `SonaVm`, plus non-overwrite guard for a pre-tuned slot.
+        let mut base_front = SonaModelF64::new(sr);
+        let mut oct_probe = SonaModelF64::new(sr);
+        init_universal_multiscale_core_quads(&mut oct_probe, sr);
+        let mut oct_front = base_front.clone();
+        oct_front.front_svf = oct_probe.front_svf;
+        for m in [&mut base_front, &mut oct_front] {
+            for qi in [0_usize, 4, 8] {
+                m.core_quads[qi].tone_dir = [1.0; 4];
+                m.core_quads[qi].lin_mix = [1.0; 4];
+                m.core_quads[qi].adaa_drive = [1.0; 4];
+                m.core_quads[qi].in_mid_weight = [1.0; 4];
+                m.core_quads[qi].out_gain = [1.0; 4];
+                m.w_ro[qi * 4][6] = 0.35;
+                m.w_ro[qi * 4][7] = 0.35;
+            }
+        }
+        let mut pretuned = SonaModelF64::new(sr);
+        pretuned.front_svf[1].front_c_lp = [0.4; 4];
+        let saved_pretuned_slot = pretuned.front_svf[1];
+        init_universal_multiscale_core_quads(&mut pretuned, sr);
+        assert_eq!(pretuned.front_svf[1], saved_pretuned_slot);
+
+        let no_cal = Pass5EmitConfig {
+            calibrate_lufs_trims: false,
+            ..Pass5EmitConfig::default()
+        };
+        let bin_base = encode_model_to_dnam_bin(&base_front, no_cal).unwrap();
+        let bin_oct = encode_model_to_dnam_bin(&oct_front, no_cal).unwrap();
+        let mut vm_base = dnam_vm::SonaVm::<dnam_vm::ScalarBackend>::open_dnam_bin_owned(
+            &bin_base,
+            dnam_vm::Tier::Ultra,
+            sr as f32,
+        )
+        .unwrap();
+        let mut vm_oct = dnam_vm::SonaVm::<dnam_vm::ScalarBackend>::open_dnam_bin_owned(
+            &bin_oct,
+            dnam_vm::Tier::Ultra,
+            sr as f32,
+        )
+        .unwrap();
+        let x_in: Vec<f32> = (0..256).map(|i| 0.35 * ((i as f32) * 0.11).sin()).collect();
+        let (mut yb_l, mut yb_r) = (vec![0.0_f32; 256], vec![0.0_f32; 256]);
+        let (mut yo_l, mut yo_r) = (vec![0.0_f32; 256], vec![0.0_f32; 256]);
+        vm_base
+            .process_block(&x_in, &x_in, &mut yb_l, &mut yb_r)
+            .unwrap();
+        vm_oct
+            .process_block(&x_in, &x_in, &mut yo_l, &mut yo_r)
+            .unwrap();
+        let energy: f32 = yb_l.iter().map(|&v| v * v).sum();
+        assert!(
+            energy > 1.0,
+            "Block-0 FrontSvf->CoreQuad path must be active, energy={energy}"
+        );
+        let max_err = yb_l
+            .iter()
+            .zip(&yo_l)
+            .zip(yb_r.iter().zip(&yo_r))
+            .fold(0.0_f32, |m, ((&bl, &ol), (&br, &or))| {
+                m.max((bl - ol).abs()).max((br - or).abs())
+            });
+        assert!(
+            max_err <= 1.0e-5,
+            "4-octave FrontSVF must be 0.000 dB identity vs default, max_err={max_err}"
+        );
     }
 }

@@ -56,6 +56,7 @@ pub(super) fn explore_phase2a_candidates(
     let mut picked = Box::new(cands[0].model.clone());
     let mut picked_seed = cands[0].seed_index;
     let mut best_score = f64::INFINITY;
+    let mut clean_sense_best: Option<(f64, Box<SonaModelF64>, usize)> = None;
     for cand in cands.iter_mut().take(explore_n) {
         let sc = if cand.seed_index == usize::MAX {
             run_clean_polyadaa_ortho_seed(ctx, &mut cand.model, sched.n_macro)?;
@@ -101,11 +102,22 @@ pub(super) fn explore_phase2a_candidates(
             }
             cand_sc
         };
+        if cand.seed_index == usize::MAX - 1 && sc.is_finite() {
+            clean_sense_best = Some((sc, Box::new(cand.model.clone()), cand.seed_index));
+        }
         if sc.is_finite() && sc < best_score {
             best_score = sc;
             *picked = cand.model.clone();
             picked_seed = cand.seed_index;
         }
+    }
+    // Protect pure-SensoryQuad clean_sense against short-window CoreQuad[0] overfitting:
+    // require a Sobol seed to reduce the exploration objective by >= 20% to displace it.
+    if picked_seed < usize::MAX - 1
+        && let Some((cs_sc, cs_model, cs_seed)) = clean_sense_best
+        && best_score >= cs_sc * 0.80
+    {
+        return Ok((cs_model, cs_seed));
     }
     Ok((picked, picked_seed))
 }

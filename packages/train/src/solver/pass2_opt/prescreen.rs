@@ -385,7 +385,7 @@ pub(super) fn prescreen_top_k_diverse_with_options(
         if s_loss.is_finite() {
             out.push(PrescreenCandidate {
                 model: clean_sense,
-                seed_index: ranked[0].0,
+                seed_index: usize::MAX - 1,
                 loss: s_loss,
             });
         }
@@ -508,6 +508,9 @@ pub(super) fn prescreen_top_k_diverse_with_options(
     }
 
     out.sort_by(|a, b| a.loss.total_cmp(&b.loss));
+    let clean_sense_pos = out.iter().position(|c| c.seed_index == usize::MAX - 1);
+    let clean_sense_kept =
+        clean_sense_pos.and_then(|pos| (pos >= k_keep.min(2)).then(|| out[pos].clone()));
     if has_pass1_modal && k_keep == 1 {
         if let Some(sobol) = best_sobol {
             let top_is_sobol = out.first().is_some_and(|top| {
@@ -528,6 +531,12 @@ pub(super) fn prescreen_top_k_diverse_with_options(
         }
     } else {
         out.truncate(k_keep);
+    }
+    if let Some(cs) = clean_sense_kept
+        && k_keep >= 2
+    {
+        let slot = (k_keep.min(2) - 1).min(out.len().saturating_sub(1));
+        out[slot] = cs;
     }
     Ok(out)
 }

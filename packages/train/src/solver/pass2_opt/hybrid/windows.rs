@@ -264,8 +264,31 @@ fn refresh_tier_range_varpro(
         Some(win) => (win.pairs(ctx.pairs), win.loss(ctx.full_loss), win.warmup),
         None => (ctx.pairs, ctx.full_loss, ctx.warmup),
     };
-    // Allow regularized residual FIR fitting after `#7` FiLM has separated CoreQuad carrier lanes.
-    let allow_residual_fir = true;
+    // Allow regularized residual FIR fitting after `#7` FiLM has separated CoreQuad carrier lanes,
+    // except when `#7` FiLM has parallel `pre_conv == 0` where static FIR only steals knob EQ.
+    let pre_conv_w_sq: f64 = model
+        .w_ro
+        .iter()
+        .flat_map(|row| row[..6].iter())
+        .map(|&w| w * w)
+        .sum();
+    let keep_contrastive_fir_expelled = ctx.has_contrastive()
+        && model.pre_conv_u_gain[0].abs() < 0.05
+        && model.pre_conv_u_gain[1].abs() < 0.05
+        && model.pre_conv_hp_gain[0].abs() < 0.05
+        && model.pre_conv_hp_gain[1].abs() < 0.05
+        && pre_conv_w_sq < 0.05;
+    let allow_residual_fir = !keep_contrastive_fir_expelled;
+    let saved_active_fir = model.active_fir_taps;
+    if keep_contrastive_fir_expelled {
+        model.active_fir_taps = 0;
+        model.fir_l.fill(0.0);
+        model.fir_r.fill(0.0);
+        for ovr in model.tier_overrides.iter_mut().flatten() {
+            ovr.fir_l.fill(0.0);
+            ovr.fir_r.fill(0.0);
+        }
+    }
     let end_ti = *tier_range.end();
     for ti in tier_range {
         let vctx = VarProSyncCtx {
@@ -285,6 +308,15 @@ fn refresh_tier_range_varpro(
             allow_residual_fir,
         )?;
         super::super::varpro_sync::basis::project_model_direct_s2_within_6db(model, Some(ti));
+    }
+    if keep_contrastive_fir_expelled {
+        model.active_fir_taps = saved_active_fir;
+        model.fir_l.fill(0.0);
+        model.fir_r.fill(0.0);
+        for ovr in model.tier_overrides.iter_mut().flatten() {
+            ovr.fir_l.fill(0.0);
+            ovr.fir_r.fill(0.0);
+        }
     }
     super::super::varpro_sync::basis::project_model_direct_s2_within_6db(model, None);
     Ok(())
