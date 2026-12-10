@@ -183,6 +183,7 @@ pub(super) fn solve_channel_joint_preconv_and_direct(
             || cq.lru_kappa.iter().any(|&k| k.abs() > 1.0e-6)
             || cq.wavefolder_mix.iter().any(|&w| w.abs() > 1.0e-6)
             || cq.glu_mix.iter().any(|&g| g.abs() > 1.0e-6)
+            || cq.lin_mix.iter().any(|&l| l.abs() > 1.0e-6)
     };
     let active_pre_rows: Vec<usize> = (0..lite_rows).filter(|&r| quad_nl(r / 4)).collect();
     let u_hp_cols = if spec.include_pre_u_hp { 2 } else { 0 };

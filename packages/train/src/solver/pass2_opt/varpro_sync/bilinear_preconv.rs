@@ -83,9 +83,10 @@ pub(super) fn try_bilinear_preconv_varpro(
         .flat_map(|row| row[..6].iter())
         .map(|&v| v * v)
         .sum();
-    if !(start_pre_u_large || (start_pre_u_active && start_pre_w_sq <= 1.0e-6)) {
+    if !(start_pre_u_active || start_pre_w_sq > 1.0e-6) {
         return Ok(None);
     }
+    let use_two_phase_pre_u = start_pre_u_large || (start_pre_u_active && start_pre_w_sq <= 1.0e-6);
     if !has_active_core_nonlinearity(&start_view, base_buf, q_count) {
         return Ok(None);
     }
@@ -180,10 +181,15 @@ pub(super) fn try_bilinear_preconv_varpro(
             .sum()
     };
 
-    let max_sweeps = if n > BILINEAR_LARGE_FRAME_THRESHOLD {
+    let base_sweeps = if n > BILINEAR_LARGE_FRAME_THRESHOLD {
         MAX_BILINEAR_PRECONV_SWEEPS_LARGE
     } else {
         MAX_BILINEAR_PRECONV_SWEEPS_SMALL
+    };
+    let max_sweeps = if !use_two_phase_pre_u && n > 4_096 {
+        base_sweeps.min(2)
+    } else {
+        base_sweeps
     };
 
     let run_sweep_step = |cur_model: &SonaModelF64,
@@ -345,9 +351,14 @@ pub(super) fn try_bilinear_preconv_varpro(
         Ok(())
     };
 
-    run_chain(true)?;
-    if work_model.pre_conv_u_gain[0].abs() > 1.0e-4 || work_model.pre_conv_u_gain[1].abs() > 1.0e-4
-    {
+    if use_two_phase_pre_u {
+        run_chain(true)?;
+        if work_model.pre_conv_u_gain[0].abs() > 1.0e-4
+            || work_model.pre_conv_u_gain[1].abs() > 1.0e-4
+        {
+            run_chain(false)?;
+        }
+    } else {
         run_chain(false)?;
     }
 
@@ -627,5 +638,99 @@ mod tests {
         default_lin.pre_conv_u_gain = [1.0, 1.0];
         let _ = refresh_tier_readouts_varpro(&ctx, &mut default_lin, 0, true).unwrap();
         assert_eq!(default_lin.pre_conv_u_gain, [1.0, 1.0]);
+    }
+
+    #[test]
+    fn test_bilinear_preconv_re_solves_drained_pre_u_with_active_w_ro_without_reinjecting_u() {
+        let sr = 48_000.0_f64;
+        let n = 4_096_usize;
+        let warmup = 64_usize;
+        let in_l: Vec<f64> = (0..n)
+            .map(|t| {
+                let s = (t as f64) / sr;
+                0.35 * (core::f64::consts::TAU * 220.0 * s).sin()
+                    + 0.25 * (core::f64::consts::TAU * 1_100.0 * s).cos()
+            })
+            .collect();
+        let in_r = in_l.clone();
+
+        // Series target: CoreQuad[0] odd saturation -> 16-tap decaying FIR.
+        let mut tgt_model = SonaModelF64::new(sr);
+        tgt_model.active_fir_taps = 32;
+        tgt_model.pre_conv_u_gain = [0.0, 0.0];
+        tgt_model.core_quads[0].adaa_drive = [1.8; 4];
+        tgt_model.core_quads[0].tone_dir = [1.0, 0.0, 0.0, 0.0];
+        tgt_model.w_ro[0][0] = 0.8;
+        tgt_model.w_ro[0][1] = 0.8;
+        for tap in 0..16_usize {
+            let h = 0.35 * (-(tap as f64) * 0.25).exp();
+            tgt_model.fir_l[tap] = h;
+            tgt_model.fir_r[tap] = h;
+        }
+        let runner = TrainRunner::cpu();
+        let (tgt_l, tgt_r) = crate::solver::pass2_opt::eval::eval_model_pass2_audio_pred_only(
+            &runner, &tgt_model, &in_l, &in_r, 4,
+        )
+        .unwrap();
+
+        let pairs = StereoTrainingPairs {
+            in_l: &in_l,
+            in_r: &in_r,
+            target_l: &tgt_l,
+            target_r: &tgt_r,
+        };
+        let noise = vec![1.0e-6_f64; n];
+        let loss_eval = SharedUattLossEvaluator::from_stereo_pairs_and_repeatability(
+            pairs,
+            Some((&noise, &noise)),
+            None,
+            UattLossConfig {
+                sample_rate_hz: sr,
+                warmup,
+                single_input: true,
+                is_stereo: false,
+                ..UattLossConfig::default()
+            },
+        )
+        .unwrap();
+        let ctx = VarProSyncCtx {
+            runner: &runner,
+            pairs,
+            loss_eval: &loss_eval,
+            weights: UattLossWeights::homotopy_at(1.0),
+            warmup,
+        };
+
+        // Start from drained pre_conv_u_gain (< 0.02) and stale non-zero w_ro[0][0..2],
+        // verifying that bilinear_preconv runs chain(false) without re-injecting pre_conv_u_gain.
+        let mut mdl = tgt_model.clone();
+        mdl.pre_conv_u_gain = [0.005, 0.005];
+        mdl.w_ro[0][0] = 0.25;
+        mdl.w_ro[0][1] = 0.25;
+        mdl.fir_l = [0.0; 128];
+        mdl.fir_r = [0.0; 128];
+        mdl.fir_l[0] = 0.4;
+        mdl.fir_r[0] = 0.4;
+
+        let updated = refresh_tier_readouts_varpro(&ctx, &mut mdl, 0, true).unwrap();
+        assert!(updated);
+        assert_eq!(mdl.pre_conv_u_gain, [0.0, 0.0]);
+        assert_eq!(mdl.pre_conv_hp_gain, [0.0, 0.0]);
+
+        let (out_l, _out_r) = crate::solver::pass2_opt::eval::eval_model_pass2_audio_pred_only(
+            &runner, &mdl, &in_l, &in_r, 4,
+        )
+        .unwrap();
+        let err_sq: f64 = out_l[warmup..]
+            .iter()
+            .zip(&tgt_l[warmup..])
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum();
+        let ref_sq: f64 = tgt_l[warmup..].iter().map(|a| a * a).sum();
+        let err_db = 10.0 * (err_sq / ref_sq.max(1.0e-18)).max(1.0e-18).log10();
+        assert!(
+            err_db < -35.0,
+            "expected continuous bilinear refinement with drained pre_conv_u to clear <-35 dB, got {err_db:.2} dB"
+        );
     }
 }

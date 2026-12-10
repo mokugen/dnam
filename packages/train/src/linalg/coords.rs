@@ -366,11 +366,11 @@ impl<'a> ScaledCoordSpace<'a> {
         }
     }
 
-    /// Populates diagonal Hessian preconditioning `h0_out = 1 / clamp(j^2, 1, 1e12)`.
+    /// Populates diagonal Hessian preconditioning `h0_out = 1 / clamp(j^2, 1e-1, 1e12)`.
     #[inline]
     pub fn diag_h0_from_jac(jac: &[f64], h0_out: &mut [f64]) {
         for (dst, &j) in h0_out.iter_mut().zip(jac) {
-            *dst = 1.0 / (j * j).clamp(1.0, 1.0e12);
+            *dst = 1.0 / (j * j).clamp(1.0e-1, 1.0e12);
         }
     }
 }

@@ -538,10 +538,15 @@ pub(super) fn compute_inverse_rms_sample_weights_f32(
         }
     }
     let env_floor = (0.08 * peak_env).max(1.0e-9);
+    let silent_thr = 1.0e-3 * peak_env;
     let mut sw = vec![0.0_f64; m];
     let mut sum_sw2 = 0.0_f64;
     for i in 0..m {
-        let w_i = 1.0 / env[i].max(env_floor);
+        let w_i = if peak_env <= 1.0e-12 || env[i] < silent_thr {
+            1.0
+        } else {
+            peak_env / env[i].max(env_floor)
+        };
         sw[i] = w_i;
         sum_sw2 += w_i * w_i;
     }
@@ -629,5 +634,31 @@ mod tests {
         )
         .unwrap();
         assert!((empty_m[0] - MAX_GAIN_IDEMPOTENT).abs() < 1.0e-12 && empty_m[1] == 0.0);
+    }
+
+    #[test]
+    fn test_inverse_rms_sample_weights_caps_boost_and_excludes_silent_gaps() {
+        let mut sig = vec![0.0_f64; 1_536];
+        // Active loud segment [0..512], quiet segment [512..1024] (0.05x), silent gap [1024..1536].
+        for t in 0..512 {
+            sig[t] = 0.8 * ((t as f64) * 0.2).sin();
+        }
+        for t in 512..1_024 {
+            sig[t] = 0.04 * ((t as f64) * 0.2).sin();
+        }
+        let sw = compute_inverse_rms_sample_weights_f32(&sig, &sig, 48_000.0);
+        assert_eq!(sw.len(), 1_536);
+        let w_loud = sw[256];
+        let w_quiet = sw[768];
+        let w_silent = sw[1_280];
+        // Active floor is 0.08 * peak_env (12.5x ratio vs loud peak), while silent gap stays at 1x.
+        assert!(
+            (w_quiet / w_loud - 12.5).abs() < 0.5,
+            "w_quiet={w_quiet} w_loud={w_loud}"
+        );
+        assert!(
+            (w_silent - w_loud).abs() < 0.05 * w_loud,
+            "silent gap must not be boosted: w_silent={w_silent} w_loud={w_loud}"
+        );
     }
 }

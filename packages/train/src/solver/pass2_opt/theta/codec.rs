@@ -39,6 +39,9 @@ impl ThetaLayout {
                 super::ParamKind::CoreDPre(_, _) => {
                     scales[i] = 32.0;
                 }
+                super::ParamKind::CoreSvfG(_, _) | super::ParamKind::FrontSvfG(_, _) => {
+                    scales[i] = 0.2;
+                }
                 _ => {}
             }
         }
@@ -116,7 +119,7 @@ mod tests {
         space.decode(&u, &mut x_tmp, &mut jac);
         let dp = diag_precond_f32_from_jac(&jac);
         assert_eq!(dp.len(), x.len());
-        assert!(dp.iter().all(|&v| v.is_finite() && v > 0.0 && v <= 1.0));
+        assert!(dp.iter().all(|&v| v.is_finite() && v > 0.0 && v <= 100.0));
 
         let mut ro_model = SonaModelF64::new(48_000.0);
         ro_model.active_kautz_pairs = 2;
@@ -140,6 +143,7 @@ mod tests {
                 | ParamKind::KautzCReR(_)
                 | ParamKind::KautzCImR(_) => 128.0,
                 ParamKind::CoreDPre(_, _) => 32.0,
+                ParamKind::CoreSvfG(_, _) | ParamKind::FrontSvfG(_, _) => 0.2,
                 _ => 1.0,
             };
             assert_eq!(
