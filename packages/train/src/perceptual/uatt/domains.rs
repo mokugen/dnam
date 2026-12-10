@@ -12,7 +12,7 @@ use crate::perceptual::registers::{
     N_REGISTERS, RegisterBank, RegisterWorkspace, compute_5view_skews,
 };
 use crate::perceptual::uatt::repeatability::{
-    DryGuide, PLUS_ONE_DB_SAFETY_LINEAR, RepeatabilityBaseline,
+    DryGuide, PLUS_ONE_DB_SAFETY_LINEAR, RepeatabilityBaseline, TargetBroadbandPowerGrid,
 };
 pub(crate) use phase_artifacts::aggregate_domain_metrics;
 use phase_artifacts::{compute_spin_2d_db, eval_global_phase_and_oob};
@@ -279,6 +279,7 @@ pub(crate) fn eval_raw_pair_metrics(
         .max(1.0e-18);
 
     let n_t2d = guide.env_db.len();
+    let bb_grid = TargetBroadbandPowerGrid::new(tgt_time.0, tgt_time.1, bank.sample_rate_hz);
     let mut plane_t = vec![0.0_f64; n_t2d * nb];
     let mut plane_m = vec![0.0_f64; n_t2d * nb];
     let mut tone_band_db = [0.0_f64; N_ERB_BANDS];
@@ -367,8 +368,10 @@ pub(crate) fn eval_raw_pair_metrics(
             if z_id >= 1 {
                 act_mask[m] = 1.0;
             }
-            if pt > 2.0 * band_floor || pm > 2.0 * band_floor {
-                let d = em_db - et_db;
+            let dyn_floor =
+                bb_grid.dyn_frame_floor(samp.min(bank.sig_len - 1), band_floor, samp_per_fr);
+            if pt > 2.0 * dyn_floor || pm > 2.0 * dyn_floor {
+                let d = 10.0 * (pm + dyn_floor).log10() - 10.0 * (pt + dyn_floor).log10();
                 env_sq += d * d;
                 env_cnt += 1.0;
             }

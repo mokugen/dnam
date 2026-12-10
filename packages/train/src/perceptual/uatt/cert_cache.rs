@@ -11,7 +11,9 @@ use crate::perceptual::erblet::{
     ErbletStereoGrads, ErbletStereoOutputs, ErbletWorkspace, MinPhaseErbletBank, N_ERB_BANDS,
 };
 
-use super::repeatability::{DryGuide, PLUS_ONE_DB_SAFETY_LINEAR, RepeatabilityBaseline};
+use super::repeatability::{
+    DryGuide, PLUS_ONE_DB_SAFETY_LINEAR, RepeatabilityBaseline, TargetBroadbandPowerGrid,
+};
 use super::summary::is_phase_coherent;
 
 /// Fast certification domain metrics matching the exact definitions in
@@ -47,6 +49,7 @@ pub struct UattCertTargetCache {
     band_floors: [f64; N_ERB_BANDS],
     excited: [bool; N_ERB_BANDS],
     target_pt_frames: Vec<Vec<f64>>,
+    target_dyn_floors: Vec<Vec<f64>>,
     target_et_db: Vec<Vec<f64>>,
     k_bounds: [usize; 4],
     grads_scratch: ErbletStereoGrads,
@@ -83,9 +86,11 @@ impl UattCertTargetCache {
 
         let nb = bank.bands.len().min(N_ERB_BANDS);
         let floor_p = baseline.active_perceptual_floor_sq;
+        let bb_grid = TargetBroadbandPowerGrid::new(target_l, target_r, sample_rate_hz);
         let mut glob_pt = [0.0_f64; N_ERB_BANDS];
         let mut band_floors = [0.0_f64; N_ERB_BANDS];
         let mut target_pt_frames = Vec::with_capacity(nb);
+        let mut target_dyn_floors = Vec::with_capacity(nb);
         let mut target_et_db = Vec::with_capacity(nb);
 
         for b_idx in 0..nb {
@@ -98,17 +103,22 @@ impl UattCertTargetCache {
             let (tlr, tli) = (&target_out.bands_l_re[b_idx], &target_out.bands_l_im[b_idx]);
             let (trr, tri) = (&target_out.bands_r_re[b_idx], &target_out.bands_r_im[b_idx]);
             let mut pt_vec = Vec::with_capacity(mp);
+            let mut df_vec = Vec::with_capacity(mp);
             let mut et_vec = Vec::with_capacity(mp);
             let mut g_acc = 0.0_f64;
             for m in 0..mp {
+                let samp = (((m as f64) + 0.5) * samp_per_fr) as usize;
+                let dyn_floor = bb_grid.dyn_frame_floor(samp.min(len - 1), band_floor, samp_per_fr);
                 let pt =
                     0.5 * (tlr[m] * tlr[m] + tli[m] * tli[m] + trr[m] * trr[m] + tri[m] * tri[m]);
                 g_acc += pt;
                 pt_vec.push(pt);
-                et_vec.push(10.0 * (pt + band_floor).log10());
+                df_vec.push(dyn_floor);
+                et_vec.push(10.0 * (pt + dyn_floor).log10());
             }
             glob_pt[b_idx] = g_acc;
             target_pt_frames.push(pt_vec);
+            target_dyn_floors.push(df_vec);
             target_et_db.push(et_vec);
         }
         let glob_peak = glob_pt[..nb]
@@ -168,6 +178,7 @@ impl UattCertTargetCache {
             band_floors,
             excited,
             target_pt_frames,
+            target_dyn_floors,
             target_et_db,
             k_bounds: [k0, k1, k2, k3],
             grads_scratch,
@@ -489,20 +500,22 @@ impl UattCertTargetCache {
                 &self.model_out.bands_r_im[b_idx],
             );
             let t_pt = &self.target_pt_frames[b_idx];
+            let t_df = &self.target_dyn_floors[b_idx];
             let t_et_db = &self.target_et_db[b_idx];
 
             let mut gm = 0.0_f64;
             let mut env_sq = 0.0_f64;
             let mut env_cnt = 0.0_f64;
             let is_excited = self.excited[b_idx];
-            let two_floor = 2.0 * band_floor;
 
             for m in 0..mp {
                 let pm =
                     0.5 * (mlr[m] * mlr[m] + mli[m] * mli[m] + mrr[m] * mrr[m] + mri[m] * mri[m]);
                 gm += pm;
+                let dyn_floor = t_df[m];
+                let two_floor = 2.0 * dyn_floor;
                 if is_excited && (t_pt[m] > two_floor || pm > two_floor) {
-                    let d = 10.0 * (pm + band_floor).log10() - t_et_db[m];
+                    let d = 10.0 * (pm + dyn_floor).log10() - t_et_db[m];
                     env_sq += d * d;
                     env_cnt += 1.0;
                 }

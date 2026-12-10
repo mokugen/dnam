@@ -16,8 +16,15 @@ pub const PLUS_ONE_DB_SAFETY_LINEAR: f64 = ONE_DB_POWER_FACTOR;
 /// Active perceptual floor relative to active RMS power (`10^-8 = -80 dB`).
 pub const ACTIVE_FLOOR_REL_SQ: f64 = 1.0e-8;
 
+/// Simultaneous broadband masking floor ratio for Domain 3 `Dyn_env` (`10^-4.5`, `-45 dB`
+/// relative to instantaneous `20 ms` stereo target broadband mean-square power,
+/// `ref[qual.uatt.repeatability]`).
+pub const DYN_SIMULTANEOUS_MASK_RATIO: f64 = 3.162_277_660_168_379_5e-5;
+
 const _: () = assert!(PLUS_ONE_DB_SAFETY_LINEAR > 1.258 && PLUS_ONE_DB_SAFETY_LINEAR < 1.260);
 const _: () = assert!(ACTIVE_FLOOR_REL_SQ == 1.0e-8);
+const _: () =
+    assert!((DYN_SIMULTANEOUS_MASK_RATIO * DYN_SIMULTANEOUS_MASK_RATIO - 1.0e-9).abs() < 1.0e-15);
 
 /// Dry stimulus 20 ms RMS guide (`4 ms` / `250 Hz` grid) segmenting frames into 4 input-level zones:
 /// Zone 0 (`< -30 dB` Gate/Tail), Zone 1 (`-30..-18 dB` Quiet), Zone 2 (`-18..-6 dB` Nominal),
@@ -96,6 +103,65 @@ impl DryGuide {
         (0..len)
             .map(|i| if self.at_sample(i).1 >= 1 { 1.0 } else { 0.0 })
             .collect()
+    }
+}
+
+/// Instantaneous `20 ms` stereo target broadband mean-square power sampled on the canonical
+/// `4 ms` hop grid for Domain 3 `Dyn_env` simultaneous broadband masking
+/// (`ref[qual.uatt.repeatability]`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TargetBroadbandPowerGrid {
+    hop: usize,
+    power: Vec<f64>,
+}
+
+impl TargetBroadbandPowerGrid {
+    /// Computes `20 ms` centered mean-square stereo target power on a `4 ms` hop grid.
+    #[must_use]
+    pub fn new(target_l: &[f64], target_r: &[f64], sample_rate_hz: f64) -> Self {
+        let len = target_l.len().min(target_r.len());
+        if len == 0 {
+            return Self {
+                hop: 1,
+                power: vec![0.0],
+            };
+        }
+        let hop = ((0.004 * sample_rate_hz).round() as usize)
+            .clamp(4, len.max(4))
+            .min(len);
+        let win = (hop * 5).max(4);
+        let nf = len.div_ceil(hop).max(1);
+        let mut power = vec![0.0_f64; nf];
+        for (m, slot) in power.iter_mut().enumerate() {
+            let c = m * hop;
+            let s = c.saturating_sub(win / 2);
+            let e = (c + win / 2).min(len);
+            let cnt = e.saturating_sub(s).max(1) as f64;
+            let mut acc = 0.0_f64;
+            for i in s..e {
+                let l = target_l[i];
+                let r = target_r[i];
+                acc += 0.5 * (l * l + r * r);
+            }
+            *slot = acc / cnt;
+        }
+        Self { hop, power }
+    }
+
+    /// Returns instantaneous `20 ms` target broadband mean-square power at sample `samp`.
+    #[inline]
+    #[must_use]
+    pub fn power_at_sample(&self, samp: usize) -> f64 {
+        let idx = (samp / self.hop).min(self.power.len() - 1);
+        self.power[idx]
+    }
+
+    /// Returns Domain 3 simultaneous-masking-guarded ERBlet frame floor
+    /// `max(band_floor, 10^-4.5 * P_bb_tgt(samp) * samp_per_fr)`.
+    #[inline]
+    #[must_use]
+    pub fn dyn_frame_floor(&self, samp: usize, band_floor: f64, samp_per_fr: f64) -> f64 {
+        band_floor.max(DYN_SIMULTANEOUS_MASK_RATIO * self.power_at_sample(samp) * samp_per_fr)
     }
 }
 
@@ -388,5 +454,72 @@ mod tests {
             sigma_sq
         );
         assert!(with_quiet.active_perceptual_floor_sq >= with_quiet.quiet_noise_floor_sq);
+    }
+
+    #[test]
+    fn test_dyn_simultaneous_masking_floor_preserves_silence_and_masks_empty_band_chirp_alias() {
+        use crate::perceptual::uatt::UattEvaluator;
+
+        let sr = 48_000.0_f64;
+        let n = 8_192_usize;
+        // First half: pure 1 kHz tone; second half: silent gap.
+        let mut dry = vec![0.0_f64; n];
+        let mut tgt = vec![0.0_f64; n];
+        for i in 0..(n / 2) {
+            let t = (i as f64) / sr;
+            let s = 0.5 * (2.0 * PI * 1_000.0 * t).sin();
+            dry[i] = s;
+            tgt[i] = s;
+        }
+        let grid = TargetBroadbandPowerGrid::new(&tgt, &tgt, sr);
+        let static_floor = 1.0e-9_f64;
+        assert_eq!(
+            grid.dyn_frame_floor(n - 100, static_floor, 4.0),
+            static_floor
+        );
+        assert!(grid.dyn_frame_floor(n / 4, static_floor, 4.0) > static_floor * 100.0);
+
+        let eval = UattEvaluator::new(&dry, &tgt, &tgt, sr, 0.0, false).unwrap();
+
+        // -50 dB spurious alias at 8 kHz in an empty band during the loud 1 kHz tone is masked.
+        let mut mdl_sub50 = tgt.clone();
+        for i in 0..(n / 2) {
+            let t = (i as f64) / sr;
+            mdl_sub50[i] += 0.5 * 3.162_277_66e-3 * (2.0 * PI * 8_000.0 * t).sin();
+        }
+        let s_sub50 = eval
+            .evaluate(dnam_vm::Tier::Ultra, &mdl_sub50, &mdl_sub50, false)
+            .unwrap();
+        assert!(
+            s_sub50.domains.dyn_env_db < 0.05,
+            "expected -50 dB empty-band alias masked, got {:.4} dB",
+            s_sub50.domains.dyn_env_db
+        );
+
+        // Loud -30 dB spurious artifact in the silent gap MUST still be caught (> 1.0 dB).
+        let mut mdl_gap_leak = tgt.clone();
+        for i in (n / 2 + 512)..(n - 512) {
+            let t = (i as f64) / sr;
+            mdl_gap_leak[i] += 0.5 * 0.0316 * (2.0 * PI * 1_000.0 * t).sin();
+        }
+        let s_gap = eval
+            .evaluate(dnam_vm::Tier::Ultra, &mdl_gap_leak, &mdl_gap_leak, false)
+            .unwrap();
+        assert!(
+            s_gap.domains.dyn_env_db > 1.0,
+            "expected silent-gap leak caught, got {:.4} dB",
+            s_gap.domains.dyn_env_db
+        );
+
+        // Active +3 dB dynamics mismatch in the excited 1 kHz band remains accurately measured.
+        let mdl_gain: Vec<f64> = tgt.iter().map(|&v| v * 1.412_537_5).collect();
+        let s_gain = eval
+            .evaluate(dnam_vm::Tier::Ultra, &mdl_gain, &mdl_gain, false)
+            .unwrap();
+        assert!(
+            s_gain.domains.dyn_env_db > 0.35,
+            "expected active +3 dB gain error tracked, got {:.4} dB",
+            s_gain.domains.dyn_env_db
+        );
     }
 }
