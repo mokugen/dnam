@@ -39,9 +39,6 @@ impl ThetaLayout {
                 super::ParamKind::CoreDPre(_, _) => {
                     scales[i] = 32.0;
                 }
-                super::ParamKind::CoreSvfG(_, _) | super::ParamKind::FrontSvfG(_, _) => {
-                    scales[i] = 0.2;
-                }
                 _ => {}
             }
         }
@@ -70,6 +67,22 @@ impl ThetaLayout {
     pub fn unpack(&self, cand: &[f64], m: &mut SonaModelF64) {
         for (i, entry) in self.entries.iter().enumerate() {
             entry.write(m, cand[i], &self.kautz_active_mask);
+        }
+        m.clamp_all_stability_bounds(true);
+    }
+
+    /// Unpacks only entries where `mask[i]` is `true` using the canonical entry bijection
+    /// (`entry.write`, preserving exact `tan(PI * r)` conversion and non-masked sentinels).
+    pub(in crate::solver::pass2_opt) fn unpack_masked(
+        &self,
+        cand: &[f64],
+        m: &mut SonaModelF64,
+        mask: &[bool],
+    ) {
+        for (i, entry) in self.entries.iter().enumerate() {
+            if mask.get(i).copied().unwrap_or(false) {
+                entry.write(m, cand[i], &self.kautz_active_mask);
+            }
         }
         m.clamp_all_stability_bounds(true);
     }
@@ -143,7 +156,6 @@ mod tests {
                 | ParamKind::KautzCReR(_)
                 | ParamKind::KautzCImR(_) => 128.0,
                 ParamKind::CoreDPre(_, _) => 32.0,
-                ParamKind::CoreSvfG(_, _) | ParamKind::FrontSvfG(_, _) => 0.2,
                 _ => 1.0,
             };
             assert_eq!(

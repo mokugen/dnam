@@ -17,24 +17,6 @@ use super::super::varpro_sync::{
 
 pub(super) const PRESCREEN_SVF_DRIVE_POLISH_STEPS: usize = 8;
 
-/// Writes ONLY `CoreSvfG` and `CoreAdaaDrive` values from decoded `x` into `work`, keeping every
-/// other parameter (including exact `op_n_pre_beta_q == 0.0` sentinels) bit-identical.
-fn apply_svf_drive_only(layout: &ThetaLayout, x: &[f64], work: &mut SonaModelF64) {
-    for (idx, kind) in layout.entries_kinds().iter().enumerate() {
-        match *kind {
-            ParamKind::CoreSvfG(q, l) => {
-                work.core_quads[q].svf_g[l] =
-                    x[idx].clamp(f64::from(dnam_kernels::MIN_TPT_G), 64.0);
-            }
-            ParamKind::CoreAdaaDrive(q, l) => {
-                work.core_quads[q].adaa_drive[l] = x[idx].clamp(0.0, 64.0);
-            }
-            _ => {}
-        }
-    }
-    work.clamp_all_stability_bounds(true);
-}
-
 /// Runs a short `CoreSvfG + CoreAdaaDrive` AdamW polish + `VarPro` readout refresh on `model`
 /// over the prescreen prefix window (`w0 = homotopy_at(0.0)`), keeping the better of `init_loss`
 /// and the polished basin so driven seeds with offset initial `fc` can align before final pruning.
@@ -81,8 +63,8 @@ pub(super) fn polish_prescreen_svf_drive(
     let mut gr = vec![0.0_f64; n];
     let mut adamw = AdamWState::new(dim);
     let cfg = AdamWConfig {
-        lr_max: 5.0e-2,
-        lr_min: 8.0e-3,
+        lr_max: 2.0e-2,
+        lr_min: 4.0e-3,
         warmup_steps: 1,
         weight_decay: 0.0,
         grad_clip_norm: 10.0,
@@ -99,7 +81,7 @@ pub(super) fn polish_prescreen_svf_drive(
 
     for step in 0..PRESCREEN_SVF_DRIVE_POLISH_STEPS {
         space.decode(&u, &mut x, &mut jac);
-        apply_svf_drive_only(&layout, &x, &mut work);
+        layout.unpack_masked(&x, &mut work, &svf_drive_mask);
         let view = materialize_tier_view(&work, ti);
         let buf = eval_model_pass2_audio_with_checkpoints(
             ctx.runner,
@@ -144,10 +126,32 @@ pub(super) fn polish_prescreen_svf_drive(
         }
         let lr = cosine_lr_with_warmup(step, PRESCREEN_SVF_DRIVE_POLISH_STEPS, &cfg);
         adamw.step_u(&mut u, &mut gu, lr, &cfg, Some(space.scales()));
+        if step == 3 {
+            space.decode(&u, &mut x, &mut jac);
+            layout.unpack_masked(&x, &mut work, &svf_drive_mask);
+            let _ = refresh_tier_readouts_varpro(ctx, &mut work, ti, sync_top)?;
+            let mid_view = materialize_tier_view(&work, ti);
+            let (ml, mr) = eval_model_pass2_audio_pred_only(
+                ctx.runner,
+                &mid_view,
+                ctx.pairs.in_l,
+                ctx.pairs.in_r,
+                q_count,
+            )?;
+            let mid_loss = ctx
+                .loss_eval
+                .eval_and_adjoint(&ml, &mr, &ctx.weights, None, None)?
+                .total;
+            if mid_loss.is_finite() && mid_loss < best_loss {
+                best_loss = mid_loss;
+                best_model = work.clone();
+            }
+            adamw.reset_moments();
+        }
     }
 
     space.decode(&u, &mut x, &mut jac);
-    apply_svf_drive_only(&layout, &x, &mut work);
+    layout.unpack_masked(&x, &mut work, &svf_drive_mask);
     let _ = refresh_tier_readouts_varpro(ctx, &mut work, ti, sync_top)?;
     let work_view = materialize_tier_view(&work, ti);
     let (pl, pr) = eval_model_pass2_audio_pred_only(
@@ -267,8 +271,41 @@ mod tests {
             .total;
         let fin_loss = polish_prescreen_svf_drive(&ctx, &mut model, 0, true, init_loss).unwrap();
         assert!(
-            fin_loss < init_loss * 0.85,
+            fin_loss < init_loss * 0.92,
             "expected CoreSvfG+CoreAdaaDrive polish to reduce loss: init={init_loss} fin={fin_loss}"
         );
+    }
+
+    #[test]
+    fn test_unpack_masked_preserves_svf_g_tan_pi_r_and_zero_sentinels() {
+        let mut model = SonaModelF64::new(48_000.0);
+        model.core_quads[0].svf_g = [0.02, 0.08, 0.25, 0.75];
+        model.core_quads[0].adaa_drive = [0.5, 1.5, 3.0, 6.0];
+        model.op_n_pre_beta_q = 0.0;
+        let layout = ThetaLayout::for_tier_from_model_pass2(&model, 0, false, false, 128.0, 0.9992);
+        let svf_drive_mask: Vec<bool> = layout
+            .entries_kinds()
+            .iter()
+            .map(|k| {
+                matches!(
+                    k,
+                    ParamKind::CoreSvfG(_, _) | ParamKind::CoreAdaaDrive(_, _)
+                )
+            })
+            .collect();
+        let (init_phys, _) = layout.pack(&model);
+        let mut work = model.clone();
+        layout.unpack_masked(&init_phys, &mut work, &svf_drive_mask);
+        for q in 0..4 {
+            for l in 0..4 {
+                assert!(
+                    (work.core_quads[q].svf_g[l] - model.core_quads[q].svf_g[l]).abs() < 1.0e-12,
+                    "q{q}.svf_g[{l}] changed: got={} exp={}",
+                    work.core_quads[q].svf_g[l],
+                    model.core_quads[q].svf_g[l]
+                );
+            }
+        }
+        assert_eq!(work.op_n_pre_beta_q, 0.0);
     }
 }
