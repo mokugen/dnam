@@ -7,6 +7,10 @@
 
 use std::collections::BTreeSet;
 
+mod native_dropout;
+
+pub(crate) use native_dropout::check_native_rate_usb_dropout;
+
 use super::fft::{
     ADAPTIVE_FRAME_SAMPLES, ADC_PEAK_GOVERNOR_FS, CYCLIC_PREFIX_SAMPLES, CYCLIC_WINDOW_SAMPLES,
     DisjointCombSchedule, rfft_bins,
@@ -135,6 +139,8 @@ pub struct SafeguardState {
     pub prev_wet_window: Option<Vec<f32>>,
     /// Whether `MicrophoneCapsuleOrPreampClip` has already been emitted for this stem.
     pub mic_clip_emitted: bool,
+    /// Maximum Bessel adjacent-bin ratio observed at reference RMS (`Law 0.A`).
+    pub(crate) same_rms_max_bessel: f64,
     /// Accumulated warnings for this stem.
     pub warnings: Vec<CaptureWarning>,
 }
@@ -165,6 +171,7 @@ impl SafeguardState {
             prev_phase_lag_samples: None,
             prev_wet_window: None,
             mic_clip_emitted: false,
+            same_rms_max_bessel: 0.0,
             warnings: Vec::new(),
         }
     }
@@ -570,35 +577,24 @@ pub fn evaluate_frame_safeguards(
         .as_ref()
         .is_none_or(|(r0, _)| (dry_rms / r0.max(1.0e-9) - 1.0).abs() < 0.20);
 
-    if !state.sub_harmonic_glissando_handoff {
-        let phase_slip = same_rms_as_ref
-            && state.prev_phase_lag_samples.is_some_and(|prev_lag| {
-                coh_sq >= 0.65
-                    && (cur_lag - prev_lag).abs() > 0.25
-                    && state.ltv_regime == LtvRegime::TimeInvariant
-            });
-        if phase_slip || guard_crest > 8.0 || dropout_run >= 48 {
-            let delta_lag = state
-                .prev_phase_lag_samples
-                .map_or(dropout_run as f64, |prev| (cur_lag - prev).abs());
-            state.prev_phase_lag_samples = Some(cur_lag);
-            state.warnings.push(CaptureWarning::ClockSlipOrUsbDropout {
-                stem_id: state.stem_id.clone(),
-                frame_index,
-                delta_lag_samples: delta_lag as f32,
-                guard_crest: guard_crest as f32,
-            });
-            return SafeguardFrameDecision {
-                discard_and_replay: true,
-                clean_analysis_window: clean_win,
-                anchor_drift_db: 0.0,
-                gamma_post_cab: 0.0,
-                rail_plateau_kappa: 0.0,
-            };
-        }
-    }
-    if coh_sq >= 0.65 && !state.sub_harmonic_glissando_handoff && same_rms_as_ref {
+    if !state.sub_harmonic_glissando_handoff && (guard_crest > 8.0 || dropout_run >= 48) {
+        let delta_lag = state
+            .prev_phase_lag_samples
+            .map_or(dropout_run as f64, |prev| (cur_lag - prev).abs());
         state.prev_phase_lag_samples = Some(cur_lag);
+        state.warnings.push(CaptureWarning::ClockSlipOrUsbDropout {
+            stem_id: state.stem_id.clone(),
+            frame_index,
+            delta_lag_samples: delta_lag as f32,
+            guard_crest: guard_crest as f32,
+        });
+        return SafeguardFrameDecision {
+            discard_and_replay: true,
+            clean_analysis_window: clean_win,
+            anchor_drift_db: 0.0,
+            gamma_post_cab: 0.0,
+            rail_plateau_kappa: 0.0,
+        };
     }
 
     // --- Law 0.A: Two-Frame LTV / Bessel Sideband & Envelope-SVF Detector ---
@@ -646,6 +642,7 @@ pub fn evaluate_frame_safeguards(
         && (dry_rms / r0.max(1.0e-9) - 1.0).abs() < 0.20
         && cur_transfer.len() * 4 >= schedule.carrier_bins.len() * 3
     {
+        state.same_rms_max_bessel = state.same_rms_max_bessel.max(eta_bessel);
         if state.ltv_regime == LtvRegime::TimeInvariant {
             let h0_map: std::collections::BTreeMap<usize, f64> = h0.iter().copied().collect();
             let mut diff_sq = 0.0_f64;
@@ -680,11 +677,19 @@ pub fn evaluate_frame_safeguards(
             // A sparse disjoint-comb grid (>= 34 DFT bins between adjacent carriers) samples
             // a high-Q envelope-swept SVF resonance between adjacent teeth around ~2.5-4.0x
             // local prominence; require > 2.2x (~6.8 dB) plus substantial level-driven centroid/peak shift.
-            if prom0.max(prom_m) > 2.2 && (centroid_shift_oct > 0.06 || peak_bin_shift >= 34) {
+            // If Frame 1 already saw LfoModulated, only promote to EnvelopeSvf when steady-RMS
+            // autonomous Bessel skirts remained below strong LFO modulation (`<= 0.08`).
+            let svf_override_ok = state.ltv_regime == LtvRegime::TimeInvariant
+                || (state.ltv_regime == LtvRegime::LfoModulated
+                    && state.same_rms_max_bessel <= 0.08);
+            if svf_override_ok
+                && prom0.max(prom_m) > 2.2
+                && (centroid_shift_oct > 0.06 || peak_bin_shift >= 34)
+            {
                 state.ltv_regime = LtvRegime::EnvelopeSvf;
                 ltv_metric = centroid_shift_oct as f32;
             }
-        } else if state.ltv_regime == LtvRegime::TimeInvariant && eta_bessel > 3.5e-2 {
+        } else if eta_bessel > 3.5e-2 {
             state.ltv_regime = LtvRegime::LfoModulated;
             ltv_metric = eta_bessel as f32;
         }
@@ -703,6 +708,38 @@ pub fn evaluate_frame_safeguards(
             regime: state.ltv_regime,
             modulation_metric: ltv_metric,
         });
+    }
+
+    // Evaluated after Law 0.A so autonomous LFO delay modulation (`Chain-07`) is recognized
+    // before triggering time-invariant USB clock-slip replay on carrier group-delay motion.
+    if !state.sub_harmonic_glissando_handoff {
+        let phase_slip = same_rms_as_ref
+            && state.ltv_regime == LtvRegime::TimeInvariant
+            && state
+                .prev_phase_lag_samples
+                .is_some_and(|prev_lag| coh_sq >= 0.65 && (cur_lag - prev_lag).abs() > 0.25);
+        if phase_slip {
+            let delta_lag = state
+                .prev_phase_lag_samples
+                .map_or(0.0, |prev| (cur_lag - prev).abs());
+            state.prev_phase_lag_samples = Some(cur_lag);
+            state.warnings.push(CaptureWarning::ClockSlipOrUsbDropout {
+                stem_id: state.stem_id.clone(),
+                frame_index,
+                delta_lag_samples: delta_lag as f32,
+                guard_crest: guard_crest as f32,
+            });
+            return SafeguardFrameDecision {
+                discard_and_replay: true,
+                clean_analysis_window: clean_win,
+                anchor_drift_db: 0.0,
+                gamma_post_cab: 0.0,
+                rail_plateau_kappa: 0.0,
+            };
+        }
+    }
+    if coh_sq >= 0.65 && !state.sub_harmonic_glissando_handoff && same_rms_as_ref {
+        state.prev_phase_lag_samples = Some(cur_lag);
     }
 
     // --- Law 0.D (Part 2): Reference-Anchor Thermal Drift Tracker ---
