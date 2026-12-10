@@ -4,10 +4,14 @@ use crate::error::TrainError;
 use crate::linalg::adamw::{AdamWConfig, AdamWState, cosine_lr_with_warmup};
 use crate::linalg::coords::ScaledCoordSpace;
 use crate::perceptual::loss::UattLossWeights;
+use crate::perceptual::loss::dual_weights::AdaptiveDualWeights;
 
 use super::super::super::super::model::SonaModelF64;
 use super::super::super::theta::{TIER_KAUTZ, TIER_QUADS, ThetaLayout, has_active_op_t};
-use super::{HybridCtx, WindowEval, eval_single_tier_with_grad, refresh_active_tiers_varpro};
+use super::{
+    HybridCtx, WindowEval, eval_single_tier_with_grad, eval_tier_prefix_metrics,
+    refresh_active_tiers_varpro, tier_for_index,
+};
 
 pub(in super::super) fn sync_tier_override_from_top_level(
     model: &mut SonaModelF64,
@@ -196,7 +200,15 @@ pub(in super::super) fn explore_candidate_short(
         grad_clip_norm: 10.0,
         ..AdamWConfig::default()
     };
-    let w_expl = UattLossWeights::homotopy_at(if is_contrastive { 0.25 } else { 1.0 });
+    let mut w_expl = UattLossWeights::homotopy_at(if is_contrastive { 0.25 } else { 1.0 });
+    if !is_contrastive && wins.len() > 1 {
+        let mut dual =
+            AdaptiveDualWeights::new(tier_for_index(stage_ti), ctx.full_loss.active_domain_mask());
+        if let Ok(init_m) = eval_tier_prefix_metrics(ctx, cand, stage_ti, false, [w_expl; 4]) {
+            dual.step_outer(&init_m.top_tier_raw);
+            w_expl = dual.to_uatt_weights();
+        }
+    }
     let inv_w = 1.0 / (wins.len() as f64);
 
     let mut work = cand.clone();
@@ -231,6 +243,24 @@ pub(in super::super) fn explore_candidate_short(
         let lr = cosine_lr_with_warmup(step, steps, &cfg);
         adamw.step_u(&mut u, &mut gu, lr, &cfg, Some(space.scales()));
     }
+    if steps > 0 {
+        space.decode(&u, &mut x, &mut jac);
+        layout.unpack(&x, &mut work);
+        if is_mono_tied {
+            super::super::phase2b::symmetrize_mono_model_in_pass2(&mut work);
+        }
+        sync_tier_overrides_readouts_from_model(&mut work, stage_ti);
+        let mut l_sum = 0.0_f64;
+        for win in wins {
+            let (l_val, _) = eval_single_tier_with_grad(ctx, win, &work, w_expl, None, stage_ti)?;
+            l_sum += l_val;
+        }
+        let l_avg = l_sum * inv_w;
+        if l_avg.is_finite() && l_avg < best_loss {
+            best_loss = l_avg;
+            best_model = work.clone();
+        }
+    }
     if wins.len() == 1 || is_contrastive {
         let _ = refresh_active_tiers_varpro(
             ctx,
@@ -241,7 +271,19 @@ pub(in super::super) fn explore_candidate_short(
             false,
         );
     } else {
-        let _ = refresh_active_tiers_varpro(ctx, None, w_expl, &mut best_model, stage_ti, true);
+        let mut vp_model = Box::new(best_model.clone());
+        let _ = refresh_active_tiers_varpro(ctx, None, w_expl, &mut vp_model, stage_ti, false);
+        if is_mono_tied {
+            super::super::phase2b::symmetrize_mono_model_in_pass2(&mut vp_model);
+        }
+        let score_w = [UattLossWeights::homotopy_at(1.0); 4];
+        let pre_m = eval_tier_prefix_metrics(ctx, &best_model, stage_ti, false, score_w)?;
+        let vp_m = eval_tier_prefix_metrics(ctx, &vp_model, stage_ti, false, score_w)?;
+        if vp_m.accept_obj.is_finite()
+            && (!pre_m.accept_obj.is_finite() || vp_m.accept_obj < pre_m.accept_obj)
+        {
+            best_model = *vp_model;
+        }
     }
     if is_mono_tied {
         super::super::phase2b::symmetrize_mono_model_in_pass2(&mut best_model);

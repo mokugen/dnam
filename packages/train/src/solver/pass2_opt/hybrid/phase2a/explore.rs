@@ -3,6 +3,7 @@
 
 use crate::error::TrainError;
 use crate::perceptual::loss::UattLossWeights;
+use crate::perceptual::loss::dual_weights::domain_ratios;
 use crate::solver::model::{SonaModelF64, snap_non_readout_fp16};
 use crate::solver::pass2_opt::prescreen::PrescreenCandidate;
 
@@ -14,12 +15,29 @@ use super::super::windows::{
 use super::linear_gate::PURE_LINEAR_MAX_PHASE_LOCK_DB;
 use super::ortho_seed::run_clean_polyadaa_ortho_seed;
 
+/// Scores a Phase-2A initial basin across active UATT domains using log-compressed normalized
+/// budget ratios `10 * mean_d(log10(1 + r_d))` (`>= 0`, strictly monotonic in every active domain).
+/// Linear (`~ r_d`) for already-passing domains so deeply passing domains cannot dominate, and
+/// logarithmic for un-adapted outliers so one initial `DynEnv` outlier cannot override large gains
+/// across `PhaseLock`, `Harm`, `FM`, `OOB`, and `Rba`.
 #[inline]
-fn tier_metric_score(m: &super::super::windows::UattCapsuleMetrics) -> f64 {
-    if m.accept_obj.is_finite() {
+fn phase2a_basin_score(m: &super::super::windows::UattCapsuleMetrics) -> f64 {
+    let ratios = domain_ratios(m.top_tier, &m.top_tier_raw, m.active_mask);
+    let mut sum = 0.0_f64;
+    let mut count = 0_usize;
+    for (d, &active) in m.active_mask.iter().enumerate() {
+        if active {
+            if !ratios[d].is_finite() {
+                return f64::INFINITY;
+            }
+            sum += (1.0 + ratios[d].max(0.0)).log10();
+            count += 1;
+        }
+    }
+    if count > 0 {
+        10.0 * sum / (count as f64)
+    } else if m.accept_obj.is_finite() {
         m.accept_obj
-    } else if m.top_tier_uatt_score_db.is_finite() {
-        m.top_tier_uatt_score_db
     } else {
         f64::INFINITY
     }
@@ -78,32 +96,36 @@ pub(super) fn explore_phase2a_candidates(
             let mut scored = Box::new(cand.model.clone());
             snap_non_readout_fp16(&mut scored);
             let init_m = eval_tier_prefix_metrics(ctx, &scored, init_ti, false, weights_final)?;
-            tier_metric_score(&init_m)
+            phase2a_basin_score(&init_m)
         } else {
             let steps = if !ctx.has_contrastive() { 8 } else { 4 };
             let mut cand_sc =
                 explore_candidate_short(ctx, &mut cand.model, &explore_wins, init_ti, steps)?;
             if score_sobol_via_uatt {
-                let _ = refresh_active_tiers_varpro(
-                    ctx,
-                    None,
-                    weights_final[0],
-                    &mut cand.model,
-                    init_ti,
-                    false,
-                );
                 let mut scored = Box::new(cand.model.clone());
                 snap_non_readout_fp16(&mut scored);
+                let m_keep = eval_tier_prefix_metrics(ctx, &scored, init_ti, false, weights_final)?;
+                let sc_keep = phase2a_basin_score(&m_keep);
+
+                let mut vp_cand = Box::new(cand.model.clone());
                 let _ = refresh_active_tiers_varpro(
                     ctx,
                     None,
                     weights_final[0],
-                    &mut scored,
+                    &mut vp_cand,
                     init_ti,
                     false,
                 );
-                let init_m = eval_tier_prefix_metrics(ctx, &scored, init_ti, false, weights_final)?;
-                cand_sc = tier_metric_score(&init_m);
+                *scored = (*vp_cand).clone();
+                snap_non_readout_fp16(&mut scored);
+                let m_vp = eval_tier_prefix_metrics(ctx, &scored, init_ti, false, weights_final)?;
+                let sc_vp = phase2a_basin_score(&m_vp);
+                if sc_vp.is_finite() && (!sc_keep.is_finite() || sc_vp < sc_keep) {
+                    cand.model = *vp_cand;
+                    cand_sc = sc_vp;
+                } else {
+                    cand_sc = sc_keep;
+                }
             }
             cand_sc
         };
@@ -120,16 +142,10 @@ pub(super) fn explore_phase2a_candidates(
     // require a Sobol seed to meaningfully beat clean_sense to displace it.
     if picked_seed < usize::MAX - 1
         && let Some((cs_sc, cs_model, cs_seed)) = clean_sense_best
+        && best_score >= cs_sc * 0.80
     {
-        let displaced_by_noise = if score_sobol_via_uatt {
-            best_score >= cs_sc - 1.5
-        } else {
-            best_score >= cs_sc * 0.80
-        };
-        if displaced_by_noise {
-            picked = cs_model;
-            picked_seed = cs_seed;
-        }
+        picked = cs_model;
+        picked_seed = cs_seed;
     }
     if !ctx.has_contrastive() && use_joint && init_ti < ctx.max_tier {
         let _ = refresh_active_tiers_varpro(
@@ -268,5 +284,56 @@ mod tests {
         .expect("explore");
         assert!(picked_seed < usize::MAX);
         assert!(picked.tier_overrides[0..=3].iter().all(Option::is_some));
+    }
+
+    #[test]
+    fn test_phase2a_basin_score_is_monotonic_and_resists_single_domain_outlier() {
+        use crate::perceptual::loss::UattDomainRawLoss;
+        use crate::perceptual::loss::dual_weights::N_DUAL_DOMAINS;
+        use crate::solver::pass2_opt::hybrid::windows::UattCapsuleMetrics;
+        use dnam_vm::Tier;
+
+        let make_m = |raw: UattDomainRawLoss, active: [bool; N_DUAL_DOMAINS]| UattCapsuleMetrics {
+            accept_obj: 0.0,
+            top_tier_loss: 0.0,
+            top_tier_phase_lock_db: 0.0,
+            top_tier_uatt_score_db: 0.0,
+            top_tier_max_ratio: 0.0,
+            top_tier_raw: raw,
+            all_tier_raws: [raw; 4],
+            active_mask: active,
+            top_tier: Tier::Lite,
+        };
+        let mut active = [true; N_DUAL_DOMAINS];
+        active[8] = false; // mono: stereo domain inactive
+
+        let zero_m = make_m(UattDomainRawLoss::default(), active);
+        assert_eq!(phase2a_basin_score(&zero_m), 0.0);
+
+        // Broadband candidate: poor PhaseLock (-10.3 dB) & Harm/FM/OOB/Rba, moderate DynEnv.
+        let ortho_raw = UattDomainRawLoss::from_dual_array(&[
+            0.09281, 0.6253, 0.1405, 1.7e-6, 1.618, 0.1066, 0.00119, 0.3108, 0.0, 0.01178, 0.4758,
+            0.09374,
+        ]);
+        // Driven filtered basin: +8.2 dB better PhaseLock (-18.6 dB) and 7x-66x lower
+        // Harm/FM/OOB/Rba, with one un-adapted initial DynEnv outlier.
+        let sobol_raw = UattDomainRawLoss::from_dual_array(&[
+            0.01389, 0.9755, 0.00212, 1.5e-5, 4.796, 0.0751, 0.00053, 0.0314, 0.0, 0.00081, 0.2455,
+            0.01352,
+        ]);
+        let ortho_sc = phase2a_basin_score(&make_m(ortho_raw, active));
+        let sobol_sc = phase2a_basin_score(&make_m(sobol_raw, active));
+        assert!(
+            sobol_sc < ortho_sc,
+            "expected stronger multi-domain basin ({sobol_sc:.3}) to beat broadband outlier ({ortho_sc:.3})"
+        );
+        // Strictly monotonic when any active domain worsens.
+        let mut worse_arr = sobol_raw.as_dual_array();
+        worse_arr[0] *= 2.0;
+        let worse_sc = phase2a_basin_score(&make_m(
+            UattDomainRawLoss::from_dual_array(&worse_arr),
+            active,
+        ));
+        assert!(worse_sc > sobol_sc);
     }
 }
