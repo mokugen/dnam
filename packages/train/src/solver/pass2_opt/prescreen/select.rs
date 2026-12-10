@@ -27,6 +27,14 @@ fn seed_drive_regime(seed_table: &[f32], s_idx: usize) -> usize {
     }
 }
 
+#[inline]
+fn seed_is_first_order(seed_table: &[f32], s_idx: usize) -> bool {
+    let base = s_idx * PRESCREEN_SEED_PARAM_STRIDE;
+    matches!(s_idx % 4, 1 | 2)
+        && (seed_table[base + 1] - 0.5).abs() < 1.0e-4
+        && seed_table[base + 3] >= 0.9
+}
+
 fn record_seed_pick(
     seed_table: &[f32],
     s_idx: usize,
@@ -66,7 +74,89 @@ pub(super) fn select_diverse_top_k_seeds(
         &mut covered_low,
         &mut covered_driven,
     );
-    if n_seeds >= 4 && k_keep >= 4 {
+    if n_seeds >= 8 && k_keep >= 8 {
+        // Strictly symmetric 4x2 per-topology stratification:
+        // 1 best-ranked seed per topology (0..4) + 1 complementary seed per topology (0..4).
+        let mut topo_primary = [usize::MAX; 4];
+        topo_primary[ranked[0].0 % 4] = ranked[0].0;
+        for topo in 0..4_usize {
+            if topo_primary[topo] == usize::MAX
+                && let Some(&(first_idx, _)) = ranked
+                    .iter()
+                    .find(|&&(s_idx, _)| s_idx % 4 == topo && !chosen_seeds.contains(&s_idx))
+            {
+                topo_primary[topo] = first_idx;
+                record_seed_pick(
+                    seed_table,
+                    first_idx,
+                    &mut chosen_seeds,
+                    &mut covered_fc,
+                    &mut covered_low,
+                    &mut covered_driven,
+                );
+            }
+        }
+        let best_raw = ranked[0].1.max(1.0e-6);
+        for (topo, &p0) in topo_primary.iter().enumerate() {
+            if chosen_seeds.len() >= k_keep || p0 == usize::MAX {
+                continue;
+            }
+            let fc0 = seed_fc_band(seed_table, p0);
+            let reg0 = seed_drive_regime(seed_table, p0);
+            let ord0 = seed_is_first_order(seed_table, p0);
+            let mut best_comp: Option<(usize, i32, f64)> = None;
+            for &(s_idx, raw_score) in ranked.iter() {
+                if s_idx % 4 != topo || chosen_seeds.contains(&s_idx) {
+                    continue;
+                }
+                let fc_b = seed_fc_band(seed_table, s_idx);
+                let reg = seed_drive_regime(seed_table, s_idx);
+                let ord = seed_is_first_order(seed_table, s_idx);
+                let p0_driven = reg0 == 1;
+                let mut prio = 0_i32;
+                if p0_driven {
+                    if reg == 0 {
+                        prio += 8;
+                    } else if reg == 2 {
+                        prio += 4;
+                    }
+                } else if reg == 1 {
+                    prio += 8;
+                }
+                if matches!(topo, 1 | 2) && ord != ord0 {
+                    prio += 4;
+                }
+                if fc_b != fc0 {
+                    prio += 2;
+                }
+                if !covered_fc[fc_b] {
+                    prio += 1;
+                }
+                let rel_raw = if raw_score.is_finite() {
+                    raw_score / best_raw
+                } else {
+                    1.0e6
+                };
+                let better = match best_comp {
+                    None => true,
+                    Some((_, bp, br)) => prio > bp || (prio == bp && rel_raw < br),
+                };
+                if better {
+                    best_comp = Some((s_idx, prio, rel_raw));
+                }
+            }
+            if let Some((pick, _, _)) = best_comp {
+                record_seed_pick(
+                    seed_table,
+                    pick,
+                    &mut chosen_seeds,
+                    &mut covered_fc,
+                    &mut covered_low,
+                    &mut covered_driven,
+                );
+            }
+        }
+    } else if n_seeds >= 4 && k_keep >= 4 {
         for topo in 0..4_usize {
             if chosen_seeds.len() >= k_keep {
                 break;
@@ -291,6 +381,79 @@ mod tests {
                 .iter()
                 .any(|&s| f64::from(strat_seeds[s * 16 + 14]) >= 1.5),
             "expected driven seed in strat_chosen={strat_chosen:?}"
+        );
+        for topo in 0..4_usize {
+            let count = strat_chosen.iter().filter(|&&s| s % 4 == topo).count();
+            assert_eq!(
+                count, 2,
+                "expected 4x2 symmetric stratification (2 seeds for topo={topo}), got {strat_chosen:?}"
+            );
+        }
+        assert!(
+            strat_chosen
+                .iter()
+                .any(|&s| matches!(s % 4, 1 | 2) && super::seed_is_first_order(&strat_seeds, s)),
+            "expected 1st-order RC seed in strat_chosen={strat_chosen:?}"
+        );
+        assert!(
+            strat_chosen
+                .iter()
+                .any(|&s| matches!(s % 4, 1 | 2) && !super::seed_is_first_order(&strat_seeds, s)),
+            "expected 2nd-order seed in strat_chosen={strat_chosen:?}"
+        );
+
+        // Per-topology complementarity must stay independent of global covered_low/covered_driven:
+        // when n_seeds = 128, k_keep = 8, topo 0 covers driven and topo 2 covers low globally,
+        // and topo 1 primary (seed 5) has moderate 2nd-order drive [1.0, 1.5), topo 1's pair
+        // must pick a driven (>= 1.5) 1st-order seed rather than a higher-ranked weak (< 1.0) seed.
+        let s128 = generate_generic_sobol_seeds(128, 48_000.0);
+        let d5 = f64::from(s128[5 * 16 + 14]);
+        assert!((1.0..1.5).contains(&d5) && !super::seed_is_first_order(&s128, 5));
+        let topo0_driven = (0..128)
+            .find(|&s| s % 4 == 0 && f64::from(s128[s * 16 + 14]) >= 1.5)
+            .unwrap();
+        let topo2_low = (0..128)
+            .find(|&s| s % 4 == 2 && f64::from(s128[s * 16 + 14]) < 1.0)
+            .unwrap();
+        let topo3_any = 3_usize;
+        let topo1_weak = (0..128)
+            .find(|&s| {
+                s % 4 == 1
+                    && f64::from(s128[s * 16 + 14]) < 1.0
+                    && super::seed_is_first_order(&s128, s)
+            })
+            .unwrap();
+        let mut r128: Vec<(usize, f64)> = (0..128)
+            .map(|idx| {
+                let sc = if idx == topo0_driven {
+                    0.10
+                } else if idx == topo2_low {
+                    0.11
+                } else if idx == topo3_any {
+                    0.12
+                } else if idx == 5 {
+                    0.13
+                } else if idx == topo1_weak {
+                    0.20
+                } else if idx % 4 == 1 && f64::from(s128[idx * 16 + 14]) < 1.0 {
+                    0.25 + 0.001 * (idx as f64)
+                } else {
+                    0.50 + 0.001 * (idx as f64)
+                };
+                (idx, sc)
+            })
+            .collect();
+        r128.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let chosen128 = select_diverse_top_k_seeds(&s128, 128, &r128, 8);
+        let topo1_picks: Vec<usize> = chosen128.into_iter().filter(|&s| s % 4 == 1).collect();
+        assert_eq!(topo1_picks.len(), 2);
+        assert!(topo1_picks.contains(&5));
+        let pair = topo1_picks.into_iter().find(|&s| s != 5).unwrap();
+        assert!(
+            f64::from(s128[pair * 16 + 14]) >= 1.5 && super::seed_is_first_order(&s128, pair),
+            "expected driven 1st-order topo=1 complement, got seed={pair} (drive={}, first_order={})",
+            s128[pair * 16 + 14],
+            super::seed_is_first_order(&s128, pair)
         );
     }
 }

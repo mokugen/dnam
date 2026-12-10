@@ -43,14 +43,31 @@ pub(in crate::solver::pass2_opt) fn generate_generic_sobol_seeds_with_offset(
         let u3 = van_der_corput(per_topo, 7);
         let fc_hz = 40.0 * (12_000.0 / 40.0_f64).powf(u0);
         let fc_ratio = (fc_hz / sr).clamp(1.0e-4, 0.45) as f32;
-        let q_val = (0.5 + 1.5 * u1) as f32;
         let drive = (0.25 * (64.0_f64).powf(u2)) as f32;
         let rel = (0.85 + 0.145 * u3) as f32;
-        let (tone_lp, tone_bp, tone_hp, tone_dir) = match i % 4 {
-            0 => (0.25_f32, 0.25 + 0.5 * (u1 as f32), 0.15, 0.5 - (u2 as f32)),
-            1 => (0.0, 0.5 + 0.5 * (u1 as f32), 1.0, 0.0),
-            2 => (1.0, 0.5 * (u1 as f32), 0.0, 0.0),
-            _ => (0.0, 1.0, 0.0, 0.5 - (u2 as f32)),
+        let (q_val, tone_lp, tone_bp, tone_hp, tone_dir) = match i % 4 {
+            0 => (
+                (0.5 + 1.5 * u1) as f32,
+                0.25_f32,
+                0.25 + 0.5 * (u1 as f32),
+                0.15,
+                0.5 - (u2 as f32),
+            ),
+            1 => {
+                if u1 < 0.5 {
+                    (0.5_f32, 0.0, 1.0, 1.0, 0.0)
+                } else {
+                    ((0.5 + 3.0 * (u1 - 0.5)) as f32, 0.0, 0.0, 1.0, 0.0)
+                }
+            }
+            2 => {
+                if u1 < 0.5 {
+                    (0.5_f32, 1.0, 1.0, 0.0, 0.0)
+                } else {
+                    ((0.5 + 3.0 * (u1 - 0.5)) as f32, 1.0, 0.0, 0.0, 0.0)
+                }
+            }
+            _ => ((0.5 + 1.5 * u1) as f32, 0.0, 1.0, 0.0, 0.5 - (u2 as f32)),
         };
         let row: [f32; PRESCREEN_SEED_PARAM_STRIDE] = [
             fc_ratio,
@@ -135,14 +152,7 @@ fn set_octave_quad(quad: &mut CoreQuadF64, sr_hz: f64, spec: &OctaveQuadSpec) {
     quad.in_side_weight = [1.0; 4];
 }
 
-/// Populates `core_quads[1..10]` and causal tier inter-block tiles with a strictly
-/// device-agnostic multi-scale `TPT-SVF` + Selective-Duhem `ParaLRU` + sag/ADAA basis so all
-/// `40` lanes across `[Lite..Ultra]` offer diverse spectral, dynamic, and nonlinear bases
-/// (`REQ-1.9`, `ref[dsp.op-n.core.matryoshka-blocks]`).
-pub(in crate::solver::pass2_opt) fn init_universal_multiscale_core_quads(
-    model: &mut SonaModelF64,
-    sr_hz: f64,
-) {
+fn universal_multiscale_quad_specs() -> [OctaveQuadSpec; 9] {
     let bp_split = [
         [1.0, 0.0, 0.0, 0.0],
         [0.0, 1.0, 1.0, 0.0],
@@ -176,7 +186,7 @@ pub(in crate::solver::pass2_opt) fn init_universal_multiscale_core_quads(
         [0.0, 0.75, 0.75, 1.0],
     ];
 
-    let specs = [
+    [
         // Quad 1 (Block 1 Local 0): 1st-order 6 dB/oct post-drive LPF lanes + 2nd-order BP lanes.
         OctaveQuadSpec {
             freqs_hz: [1_200.0, 3_600.0, 550.0, 1_400.0],
@@ -294,10 +304,14 @@ pub(in crate::solver::pass2_opt) fn init_universal_multiscale_core_quads(
             lin_mix: [0.0; 4],
             link: 1.0,
         },
-    ];
-    for (idx, spec) in specs.iter().enumerate() {
-        set_octave_quad(&mut model.core_quads[idx + 1], sr_hz, spec);
-    }
+    ]
+}
+
+fn init_front_svf_pre_conv_and_tiles(
+    model: &mut SonaModelF64,
+    sr_hz: f64,
+    include_lite_quads: bool,
+) {
     let front_octave_g = [180.0_f64, 550.0, 1_800.0, 5_500.0].map(|fc| {
         (PI * (fc / sr_hz.max(8_000.0)).clamp(1.0e-4, 0.45))
             .tan()
@@ -315,7 +329,7 @@ pub(in crate::solver::pass2_opt) fn init_universal_multiscale_core_quads(
             };
         }
     }
-    if model.core_quads[3].rect_sign.iter().all(|&v| v > 0.0) {
+    if include_lite_quads && model.core_quads[3].rect_sign.iter().all(|&v| v > 0.0) {
         model.core_quads[3].rect_sign = [1.0, -1.0, 1.0, -1.0];
     }
 
@@ -335,19 +349,61 @@ pub(in crate::solver::pass2_opt) fn init_universal_multiscale_core_quads(
 
     // Causal multi-stage diagonal coupling across `SONA_INTERBLOCK_TILES` preserving tier prefixes:
     // `(0,1)=0, (1,2)=1, (2,3)=2, (4,5)=5, (6,7)=18, (5,7)=21, (8,9)=28`.
-    for (tile_idx, gain) in [
-        (0_usize, 0.40_f64),
-        (1, 0.50),
-        (2, 0.55),
-        (5, 0.45),
-        (18, 0.50),
-        (21, 0.30),
-        (28, 0.55),
-    ] {
+    let tile_gains: &[(usize, f64)] = if include_lite_quads {
+        &[
+            (0_usize, 0.40_f64),
+            (1, 0.50),
+            (2, 0.55),
+            (5, 0.45),
+            (18, 0.50),
+            (21, 0.30),
+            (28, 0.55),
+        ]
+    } else {
+        &[(5_usize, 0.45_f64), (18, 0.50), (21, 0.30), (28, 0.55)]
+    };
+    for &(tile_idx, gain) in tile_gains {
         for lane in 0..4 {
             model.tiles[tile_idx].w_odd_4x4[lane][lane] = gain;
         }
     }
+}
+
+/// Populates `core_quads[1..10]` and causal tier inter-block tiles with a strictly
+/// device-agnostic multi-scale `TPT-SVF` + Selective-Duhem `ParaLRU` + sag/ADAA basis so all
+/// `40` lanes across `[Lite..Ultra]` offer diverse spectral, dynamic, and nonlinear bases
+/// (`REQ-1.9`, `ref[dsp.op-n.core.matryoshka-blocks]`).
+pub(in crate::solver::pass2_opt) fn init_universal_multiscale_core_quads(
+    model: &mut SonaModelF64,
+    sr_hz: f64,
+) {
+    let specs = universal_multiscale_quad_specs();
+    for (idx, spec) in specs.iter().enumerate() {
+        set_octave_quad(&mut model.core_quads[idx + 1], sr_hz, spec);
+    }
+    init_front_svf_pre_conv_and_tiles(model, sr_hz, true);
+}
+
+/// Keeps `core_quads[1..4]` clean/zero for `Q0`-first `Stage 0` (`Lite`) while populating upper
+/// stage quads `core_quads[4..10]` (`Full/Pro/Ultra` `Stage 1..3`) with `lru_kap = 0.0` so
+/// `Phase 2A` / `Stage 0` isolates `Q0` without polluting `Lite` (`REQ-1.9`).
+pub(in crate::solver::pass2_opt) fn init_universal_multiscale_upper_core_quads(
+    model: &mut SonaModelF64,
+    sr_hz: f64,
+) {
+    for q in &mut model.core_quads[1..4] {
+        *q = CoreQuadF64::default();
+        q.tone_dir = [0.0; 4];
+    }
+    for tile_idx in [0_usize, 1, 2] {
+        model.tiles[tile_idx].w_odd_4x4 = [[0.0; 4]; 4];
+    }
+    let specs = universal_multiscale_quad_specs();
+    for (idx, spec) in specs.iter().enumerate().skip(3) {
+        set_octave_quad(&mut model.core_quads[idx + 1], sr_hz, spec);
+        model.core_quads[idx + 1].lru_kappa = [0.0; 4];
+    }
+    init_front_svf_pre_conv_and_tiles(model, sr_hz, false);
 }
 
 pub(in crate::solver::pass2_opt) fn unpack_prescreen_seed(
@@ -386,9 +442,14 @@ pub(in crate::solver::pass2_opt) fn unpack_prescreen_seed(
         (2.0 * d0).clamp(0.25, 30.0),
         (4.0 * d0).clamp(0.25, 30.0),
     ];
+    q0.svf_k_nl = [0.0; 4];
+    q0.tone_ap = [0.0; 4];
+    q0.wavefolder_mix = [0.0; 4];
+    q0.glu_mix = [0.0; 4];
+    q0.lin_mix = [0.0; 4];
     q0.lru_bias_drive = [0.0; 4];
     set_clean_v4_dynamics(q0);
-    init_universal_multiscale_core_quads(model, sample_rate_hz);
+    init_universal_multiscale_upper_core_quads(model, sample_rate_hz);
 }
 
 pub(in crate::solver::pass2_opt) fn build_clean_broadband_polyadaa_candidate(
@@ -467,33 +528,51 @@ mod tests {
     fn test_clean_multiscale_core_quads_v4_dynamics_front_svf_and_pre_conv_seeding() {
         let base = SonaModelF64::new(48_000.0);
         let mut seeded = base.clone();
+        seeded.core_quads[0].lin_mix = [1.0; 4];
+        seeded.core_quads[0].wavefolder_mix = [0.5; 4];
+        seeded.core_quads[0].glu_mix = [0.4; 4];
+        seeded.core_quads[0].tone_ap = [0.3; 4];
+        seeded.core_quads[0].svf_k_nl = [0.2; 4];
         let tbl = generate_generic_sobol_seeds_with_offset(8, 48_000.0, 0);
         unpack_prescreen_seed(&mut seeded, &tbl, 0, 48_000.0);
+        assert_eq!(seeded.core_quads[0].lin_mix, [0.0; 4]);
+        assert_eq!(seeded.core_quads[0].svf_k_nl, [0.0; 4]);
+        assert_eq!(seeded.core_quads[0].tone_ap, [0.0; 4]);
 
         for (qi, q) in seeded.core_quads.iter().enumerate() {
             assert_eq!(q.sag_depth, [0.0; 4], "q{qi} sag_depth");
             assert_eq!(q.lru_bias_drive, [0.0; 4], "q{qi} lru_bias_drive");
             assert_eq!(q.wavefolder_mix, [0.0; 4], "q{qi} wf_mix");
             assert_eq!(q.glu_mix, [0.0; 4], "q{qi} glu");
-            assert_eq!(q.g0, [1.02, 1.0, 0.98, 1.0], "q{qi} g0");
-            assert_eq!(q.g_inf, [0.98, 1.0, 1.02, 1.0], "q{qi} g_inf");
-            assert_eq!(q.d_pre, [1.0e-3; 4], "q{qi} d_pre");
-            assert_eq!(q.se_w_sq, [0.25; 4], "q{qi} se_w_sq");
-            assert_eq!(q.se_d_bus, [0.0; 4], "q{qi} se_d_bus");
-            assert_eq!(q.out_gain, [1.0; 4], "q{qi} out_gain");
-            if qi <= 3 {
-                assert_eq!(q.lru_kappa, [0.0; 4], "q{qi} lru_kappa");
+            assert_eq!(q.lru_kappa, [0.0; 4], "q{qi} lru_kappa");
+            if (1..=3).contains(&qi) {
+                assert_eq!(q.adaa_drive, [0.0; 4], "q{qi} must stay clean in Stage 0");
+                assert_eq!(q.tone_dir, [0.0; 4], "q{qi} tone_dir must stay zero");
             }
-            if qi >= 1 {
+            if qi >= 4 {
+                assert_eq!(q.g0, [1.02, 1.0, 0.98, 1.0], "q{qi} g0");
+                assert_eq!(q.g_inf, [0.98, 1.0, 1.02, 1.0], "q{qi} g_inf");
+                assert_eq!(q.d_pre, [1.0e-3; 4], "q{qi} d_pre");
+                assert_eq!(q.se_w_sq, [0.25; 4], "q{qi} se_w_sq");
+                assert_eq!(q.se_d_bus, [0.0; 4], "q{qi} se_d_bus");
+                assert_eq!(q.out_gain, [1.0; 4], "q{qi} out_gain");
                 assert!(q.adaa_drive.iter().all(|&d| (0.2..=4.0).contains(&d)));
             }
         }
-        assert_eq!(seeded.core_quads[1].svf_k, [2.5, 2.5, 1.414, 1.414]);
-        assert_eq!(seeded.core_quads[1].tone_lp, [1.0, 1.0, 0.0, 0.0]);
-        assert_eq!(seeded.core_quads[1].tone_bp, [0.5, 0.5, 1.0, 1.0]);
         assert_eq!(seeded.core_quads[4].svf_k, [2.5; 4]);
         assert_eq!(seeded.core_quads[4].tone_hp, [1.0; 4]);
         assert_eq!(seeded.core_quads[4].tone_bp, [2.0; 4]);
+
+        let mut full_seeded = base.clone();
+        init_universal_multiscale_core_quads(&mut full_seeded, 48_000.0);
+        assert_eq!(full_seeded.core_quads[1].svf_k, [2.5, 2.5, 1.414, 1.414]);
+        assert_eq!(full_seeded.core_quads[1].tone_lp, [1.0, 1.0, 0.0, 0.0]);
+        assert_eq!(full_seeded.core_quads[1].tone_bp, [0.5, 0.5, 1.0, 1.0]);
+        for (qi, q) in full_seeded.core_quads.iter().enumerate() {
+            if qi <= 3 {
+                assert_eq!(q.lru_kappa, [0.0; 4], "full q{qi} lru_kappa");
+            }
+        }
 
         let expected_front_g = [180.0_f64, 550.0, 1_800.0, 5_500.0].map(|fc| {
             (PI * (fc / 48_000.0).clamp(1.0e-4, 0.45))
@@ -577,12 +656,21 @@ mod tests {
         assert_eq!(row(0)[2], 0.25);
         assert_eq!(row(0)[4], 0.15);
         assert_eq!(row(4)[2], 0.25);
-        // i % 4 == 1: High-Pass
+        // i % 4 == 1: High-Pass (1st-order 6 dB/oct at u1 < 0.5 vs 2nd-order at u1 >= 0.5)
         assert_eq!((row(1)[2], row(1)[4], row(1)[5]), (0.0, 1.0, 0.0));
-        assert!(row(1)[3] >= 0.5 && row(1)[3] <= 1.0);
-        // i % 4 == 2: Low-Pass
+        assert_eq!((row(1)[1], row(1)[3]), (0.5, 1.0));
+        // i % 4 == 2: Low-Pass (1st-order 6 dB/oct at u1 < 0.5 vs 2nd-order at u1 >= 0.5)
         assert_eq!((row(2)[2], row(2)[4], row(2)[5]), (1.0, 0.0, 0.0));
-        assert!(row(2)[3] >= 0.0 && row(2)[3] <= 0.5);
+        assert_eq!((row(2)[1], row(2)[3]), (0.5, 1.0));
+        // At index 5/6 (per_topo = 2, u1 = 2/3 >= 0.5), HP/LP are 2nd-order (`bp == 0.0`, `q >= 0.5`).
+        let tbl12 = generate_generic_sobol_seeds_with_offset(12, sr, 0);
+        let row12 = |idx: usize| {
+            &tbl12[idx * PRESCREEN_SEED_PARAM_STRIDE..(idx + 1) * PRESCREEN_SEED_PARAM_STRIDE]
+        };
+        assert_eq!((row12(5)[2], row12(5)[3], row12(5)[4]), (0.0, 0.0, 1.0));
+        assert_eq!((row12(6)[2], row12(6)[3], row12(6)[4]), (1.0, 0.0, 0.0));
+        assert!(row12(5)[1] >= 0.5 && row12(5)[1] <= 2.0);
+        assert!(row12(6)[1] >= 0.5 && row12(6)[1] <= 2.0);
         // i % 4 == 3: Band-Pass / Notch
         assert_eq!((row(3)[2], row(3)[3], row(3)[4]), (0.0, 1.0, 0.0));
 

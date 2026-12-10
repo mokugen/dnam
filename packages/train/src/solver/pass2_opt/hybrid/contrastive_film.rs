@@ -475,10 +475,10 @@ mod tests {
         )
         .expect("Chain-01-like Phase 2A->2B contrastive->2C");
         assert!(
-            c1_model.core_quads[1..]
+            c1_model.core_quads[4..]
                 .iter()
                 .all(|q| q.adaa_drive.iter().any(|&d| d > 0.0)),
-            "Chain-01-like contrastive Phase 2B must populate core_quads[1..] multiscale drives"
+            "Chain-01-like contrastive Phase 2B must populate core_quads[4..] multiscale drives"
         );
 
         // Chain-03-like sweep: clean mid LPF blend + 458 Hz HPF -> tanh(gain * hp).
@@ -544,10 +544,10 @@ mod tests {
         )
         .expect("Chain-03-like Phase 2A->2B contrastive->2C");
         assert!(
-            c3_model.core_quads[1..]
+            c3_model.core_quads[4..]
                 .iter()
                 .all(|q| q.adaa_drive.iter().any(|&d| d > 0.0)),
-            "Chain-03-like contrastive Phase 2B must populate core_quads[1..] multiscale drives"
+            "Chain-03-like contrastive Phase 2B must populate core_quads[4..] multiscale drives"
         );
         assert!(
             c1_model.tier_overrides[..3].iter().all(Option::is_some)
