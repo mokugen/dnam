@@ -25,7 +25,9 @@ pub(in crate::solver::pass2_opt) use schedule::{
 use dnam_vm::Tier;
 
 use crate::error::TrainError;
-use crate::perceptual::loss::{SharedUattLossEvaluator, UattLossConfig, UattLossWeights};
+use crate::perceptual::loss::{
+    SharedUattLossEvaluator, UattDomainRawLoss, UattLossConfig, UattLossWeights,
+};
 use crate::perceptual::uatt::RepeatabilityBaseline;
 use crate::runner::TrainRunner;
 
@@ -40,6 +42,7 @@ use super::super::eval::macro_stream::{
 use super::super::eval::{
     Pass2AdjInput, assemble_pass2_gradients, eval_model_pass2_audio_with_checkpoints,
 };
+use super::super::matryoshka::hinge::compute_single_tier_monotone_hinge_and_weights;
 use super::super::prescreen::pick_representative_window_start;
 use super::super::theta::{TIER_FIR_TAPS, TIER_KAUTZ, TIER_QUADS, ThetaLayout};
 use super::super::varpro_sync::{
@@ -406,6 +409,43 @@ pub(super) fn sync_top_level_from_tier_override(model: &mut SonaModelF64, tier_i
     }
 }
 
+pub(super) fn eval_single_tier_raw_only(
+    ctx: &HybridCtx<'_>,
+    win: &WindowEval,
+    model: &SonaModelF64,
+    tier_idx: usize,
+) -> Result<UattDomainRawLoss, TrainError> {
+    let pairs = win.pairs(ctx.pairs);
+    let loss_eval = win.loss(ctx.full_loss);
+    let n = pairs.aligned_len();
+    let ti = tier_idx.min(3);
+    let q_t = TIER_QUADS[ti];
+    let view = materialize_tier_view(model, ti);
+    let active_mask = loss_eval.active_domain_mask();
+    let need_bands = active_mask[1..].iter().any(|&a| a);
+    let snap = if n > STREAMING_CHUNK_FRAMES {
+        let sf = eval_macro_capsule_forward_streaming(
+            ctx.runner,
+            &view,
+            &pairs.in_l[..n],
+            &pairs.in_r[..n],
+            q_t,
+        )?;
+        loss_eval.eval_forward_snapshot(&sf.pred_l, &sf.pred_r, need_bands)?
+    } else {
+        let mb = eval_model_pass2_audio_with_checkpoints(
+            ctx.runner,
+            &view,
+            &pairs.in_l[..n],
+            &pairs.in_r[..n],
+            q_t,
+            false,
+        )?;
+        loss_eval.eval_forward_snapshot(&mb.pred_l, &mb.pred_r, need_bands)?
+    };
+    Ok(snap.raw)
+}
+
 pub(super) fn eval_single_tier_with_grad(
     ctx: &HybridCtx<'_>,
     win: &WindowEval,
@@ -413,6 +453,18 @@ pub(super) fn eval_single_tier_with_grad(
     weights: UattLossWeights,
     grad_layout: Option<&ThetaLayout>,
     tier_idx: usize,
+) -> Result<(f64, Vec<f64>), TrainError> {
+    eval_single_tier_with_hinge_and_grad(ctx, win, model, weights, grad_layout, tier_idx, None)
+}
+
+pub(super) fn eval_single_tier_with_hinge_and_grad(
+    ctx: &HybridCtx<'_>,
+    win: &WindowEval,
+    model: &SonaModelF64,
+    weights: UattLossWeights,
+    grad_layout: Option<&ThetaLayout>,
+    tier_idx: usize,
+    prev_tier_raw: Option<&UattDomainRawLoss>,
 ) -> Result<(f64, Vec<f64>), TrainError> {
     let pairs = win.pairs(ctx.pairs);
     let loss_eval = win.loss(ctx.full_loss);
@@ -460,10 +512,34 @@ pub(super) fn eval_single_tier_with_grad(
     } else {
         Vec::new()
     };
-    let bd = if need_grad {
-        loss_eval.eval_and_adjoint(pred_l, pred_r, &weights, Some(&mut gl), Some(&mut gr))?
+    let total_loss = if let Some(prev_raw) = prev_tier_raw {
+        let active_mask = loss_eval.active_domain_mask();
+        let need_bands = weights.needs_bands() || active_mask[1..].iter().any(|&a| a);
+        let snap = loss_eval.eval_forward_snapshot(pred_l, pred_r, need_bands)?;
+        let (hinge_loss, eff_weights) = compute_single_tier_monotone_hinge_and_weights(
+            &snap.raw,
+            prev_raw,
+            &weights,
+            active_mask,
+        );
+        let base_bd = loss_eval.eval_adjoint_from_snapshot(&snap, &weights, None, None)?;
+        if need_grad {
+            let _ = loss_eval.eval_adjoint_from_snapshot(
+                &snap,
+                &eff_weights,
+                Some(&mut gl),
+                Some(&mut gr),
+            )?;
+        }
+        base_bd.total + hinge_loss
+    } else if need_grad {
+        loss_eval
+            .eval_and_adjoint(pred_l, pred_r, &weights, Some(&mut gl), Some(&mut gr))?
+            .total
     } else {
-        loss_eval.eval_and_adjoint(pred_l, pred_r, &weights, None, None)?
+        loss_eval
+            .eval_and_adjoint(pred_l, pred_r, &weights, None, None)?
+            .total
     };
     let mut gx = Vec::new();
     if let Some(layout) = grad_layout {
@@ -498,7 +574,7 @@ pub(super) fn eval_single_tier_with_grad(
         gx.resize(layout.dim(), 0.0);
         layout.write_grad(&view, &grads, &mut gx);
     }
-    Ok((bd.total, gx))
+    Ok((total_loss, gx))
 }
 
 pub(super) fn publish_progress(

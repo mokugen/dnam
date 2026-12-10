@@ -24,11 +24,11 @@ use super::phase2b::{
 };
 use super::windows::{
     HybridCtx, UattCapsuleMetrics, build_windows, compute_two_scale_schedule,
-    eval_full_capsule_metrics, eval_single_tier_with_grad, is_pass2_metrics_acceptable,
-    phase2_layout_for_tier, publish_progress, refresh_active_tiers_varpro_per_tier,
-    sync_single_tier_override_readouts_from_model, sync_tier_overrides_readouts_from_model,
-    sync_tier_overrides_shared_preconv_from_model, sync_top_level_from_tier_override,
-    tier_for_index,
+    eval_full_capsule_metrics, eval_single_tier_raw_only, eval_single_tier_with_hinge_and_grad,
+    is_pass2_metrics_acceptable, phase2_layout_for_tier, publish_progress,
+    refresh_active_tiers_varpro_per_tier, sync_single_tier_override_readouts_from_model,
+    sync_tier_overrides_readouts_from_model, sync_tier_overrides_shared_preconv_from_model,
+    sync_top_level_from_tier_override, tier_for_index,
 };
 
 #[inline]
@@ -68,11 +68,12 @@ fn keep_expelled_fir_zero(model: &mut SonaModelF64) {
 fn select_phase2c_block_len(
     final_ti: usize,
     use_joint: bool,
+    isolate_final_tier: bool,
     fast_mode: bool,
     n: usize,
     n_macro: usize,
 ) -> usize {
-    if final_ti == 0 && !use_joint && !fast_mode {
+    if ((final_ti == 0 && !use_joint) || isolate_final_tier) && !fast_mode {
         n.max(1)
     } else {
         n_macro.max(64.min(n))
@@ -89,14 +90,25 @@ pub(super) fn run_phase2c_ssbroyden(
 ) -> Result<(UattCapsuleMetrics, bool), TrainError> {
     let final_ti = ctx.max_tier;
     let use_joint = ctx.config.use_progressive_matryoshka && final_ti > 0;
+    let has_contrastive = ctx.has_contrastive();
+    let isolate_final_tier = use_joint && !linear_only && final_ti > 0 && !has_contrastive;
     let n = ctx.pairs.aligned_len();
     let sched =
         compute_two_scale_schedule(ctx.config.sample_rate_hz, n, ctx.config.fast_threshold_stop);
-    let block_len = select_phase2c_block_len(final_ti, use_joint, ctx.fast_mode, n, sched.n_macro);
+    let block_len = select_phase2c_block_len(
+        final_ti,
+        use_joint,
+        isolate_final_tier,
+        ctx.fast_mode,
+        n,
+        sched.n_macro,
+    );
     let max_blocks = if ctx.config.max_epochs <= 1 {
         1
     } else if ctx.fast_mode {
         if n > 8_192 { 2 } else { 1 }
+    } else if isolate_final_tier && n > 32_768 {
+        ctx.config.max_epochs.div_ceil(4).clamp(2, 3)
     } else if use_joint && n > 32_768 {
         ctx.config.max_epochs.div_ceil(4).clamp(2, 4)
     } else {
@@ -137,8 +149,6 @@ pub(super) fn run_phase2c_ssbroyden(
     if work_model.tier_overrides[final_ti.min(3)].is_some() {
         sync_top_level_from_tier_override(&mut work_model, final_ti);
     }
-    let has_contrastive = ctx.has_contrastive();
-    let isolate_final_tier = use_joint && !linear_only && final_ti > 0 && !has_contrastive;
     let is_mono_tied = ctx.config.single_input && !ctx.config.is_stereo;
     if is_mono_tied {
         if isolate_final_tier {
@@ -213,6 +223,20 @@ pub(super) fn run_phase2c_ssbroyden(
 
         let mut cand_model = work_model.clone();
         let mut gx_anchor = vec![0.0_f64; layout.dim()];
+        let prev_block_raw = if isolate_final_tier && final_ti > 0 {
+            if win.len() == n {
+                Some(best_m.all_tier_raws[final_ti - 1])
+            } else {
+                Some(eval_single_tier_raw_only(
+                    ctx,
+                    win,
+                    &work_model,
+                    final_ti - 1,
+                )?)
+            }
+        } else {
+            None
+        };
         let res = ssb.minimize_scaled_with_state(
             &init_phys,
             &bounds,
@@ -294,13 +318,14 @@ pub(super) fn run_phase2c_ssbroyden(
                     Ok(out.joint_loss)
                 } else {
                     let g_layout = grad_opt.as_ref().map(|_| &layout);
-                    let (mut loss_val, gx) = eval_single_tier_with_grad(
+                    let (mut loss_val, gx) = eval_single_tier_with_hinge_and_grad(
                         ctx,
                         win,
                         &cand_model,
                         block_weights[final_ti],
                         g_layout,
                         final_ti,
+                        prev_block_raw.as_ref(),
                     )?;
                     if anchor_eff_w > 0.0
                         && let Some(anchor) = anchor_opt
@@ -827,18 +852,22 @@ mod tests {
         assert!(!is_pass2_metrics_acceptable(best_m, post_bad, false, true));
         assert!(is_pass2_metrics_acceptable(best_m, pre_good, false, true));
 
-        // Stage 0 Lite L-SSBroyden uses full sequence length outside fast_mode,
-        // and n_macro in fast_mode or upper/joint tiers.
+        // Stage 0 Lite and isolated upper-tier L-SSBroyden use full sequence length outside
+        // fast_mode, and n_macro in fast_mode or non-isolated joint tiers.
         assert_eq!(
-            select_phase2c_block_len(0, false, false, 120_000, 16_384),
+            select_phase2c_block_len(0, false, false, false, 120_000, 16_384),
             120_000
         );
         assert_eq!(
-            select_phase2c_block_len(0, false, true, 120_000, 16_384),
+            select_phase2c_block_len(3, true, true, false, 120_000, 16_384),
+            120_000
+        );
+        assert_eq!(
+            select_phase2c_block_len(0, false, false, true, 120_000, 16_384),
             16_384
         );
         assert_eq!(
-            select_phase2c_block_len(1, true, false, 120_000, 16_384),
+            select_phase2c_block_len(1, true, false, false, 120_000, 16_384),
             16_384
         );
     }

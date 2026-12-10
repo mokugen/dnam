@@ -10,7 +10,7 @@ use crate::perceptual::loss::dual_weights::AdaptiveDualWeights;
 use super::super::super::super::model::SonaModelF64;
 use super::super::super::theta::{TIER_QUADS, has_active_op_t};
 use super::super::windows::{
-    HybridCtx, UattCapsuleMetrics, WindowEval, eval_tier_prefix_metrics,
+    HybridCtx, UattCapsuleMetrics, WindowEval, eval_single_tier_raw_only, eval_tier_prefix_metrics,
     is_pass2_metrics_acceptable, phase2_layout_for_tier, publish_progress,
     refresh_active_tiers_varpro_per_tier, sync_single_tier_override_readouts_from_model,
     sync_tier_overrides_readouts_from_model, sync_top_level_from_tier_override,
@@ -121,6 +121,20 @@ pub(super) fn run_phase2b_stage(
     let mut best_stage_loss = f64::INFINITY;
     let mut best_full_stage: Option<(UattCapsuleMetrics, SonaModelF64)> = None;
     let tier_weights = dual_tier_weights(&state.dual_tiers);
+    let prev_chunk_raws = if freeze_lower && stage_ti > 0 {
+        let mut raws = Vec::with_capacity(active_chunks.len());
+        for win in active_chunks {
+            raws.push(eval_single_tier_raw_only(
+                ctx,
+                win,
+                &stage_entry_model,
+                stage_ti - 1,
+            )?);
+        }
+        Some(raws)
+    } else {
+        None
+    };
 
     for local_step in 0..stage_steps {
         space.decode(&u, &mut x, &mut jac);
@@ -156,6 +170,7 @@ pub(super) fn run_phase2b_stage(
                 stage_ti,
                 use_joint_inner: cfg.use_joint && !freeze_lower,
                 tier_weights,
+                prev_chunk_raws: prev_chunk_raws.as_deref(),
             },
             &mut gu,
             &mut gu_acc,
@@ -253,6 +268,7 @@ pub(super) fn run_phase2b_stage(
                 stage_ti,
                 cfg.use_joint && !freeze_lower,
                 tier_weights,
+                prev_chunk_raws.as_deref(),
             )?;
             maybe_update_stage_best(
                 post_loss,
@@ -308,6 +324,7 @@ pub(super) fn run_phase2b_stage(
         stage_end_m,
         best_stage_model,
         best_full_stage,
+        stage_ti,
         cfg.use_joint,
     );
     if should_accept_phase2b_stage(stage_entry_m, stage_end_m, cfg.use_joint) {

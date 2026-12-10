@@ -126,6 +126,58 @@ pub(super) fn compute_monotone_hinge_and_folded_weights(
     }
 }
 
+/// Computes stop-gradient quadratic monotone hinge loss and folded [`UattLossWeights`] for an
+/// isolated upper tier against a frozen lower tier `prev_raw` (`SPEC.md` §3.4.2), returning
+/// `(hinge_loss, eff_weights)` with exact analytic gradient when folded into
+/// `eval_adjoint_from_snapshot`.
+#[must_use]
+pub(in crate::solver::pass2_opt) fn compute_single_tier_monotone_hinge_and_weights(
+    cur_raw: &UattDomainRawLoss,
+    prev_raw: &UattDomainRawLoss,
+    base_weights: &UattLossWeights,
+    active: [bool; N_DUAL_DOMAINS],
+) -> (f64, UattLossWeights) {
+    let cur_arr = cur_raw.as_dual_array();
+    let prev_arr = prev_raw.as_dual_array();
+    let mut hinge_loss = 0.0_f64;
+    let mut hinge_w = [0.0_f64; N_DUAL_DOMAINS];
+    for d in 0..N_DUAL_DOMAINS {
+        if !active[d] || !prev_arr[d].is_finite() {
+            continue;
+        }
+        let m_cur = if cur_arr[d].is_finite() {
+            cur_arr[d].max(0.0) / ULTRA_TAU_SQ[d]
+        } else {
+            1.0e12
+        };
+        let m_prev = prev_arr[d].max(0.0) / ULTRA_TAU_SQ[d];
+        let excess = (m_cur - m_prev + MATRYOSHKA_MONO_DELTA_MARGIN).max(0.0);
+        if excess > 0.0 {
+            hinge_loss += MATRYOSHKA_MONO_HINGE_MU * excess * excess;
+            hinge_w[d] = (2.0 * MATRYOSHKA_MONO_HINGE_MU / ULTRA_TAU_SQ[d]) * excess;
+        }
+    }
+    (hinge_loss, fold_domain_weights(base_weights, 1.0, &hinge_w))
+}
+
+/// Counts active core fidelity domain regressions (`PhaseLock`, `LTAS`, `Harm`, `Skew`, `DynEnv`)
+/// of tier `ti` against its frozen adjacent lower tier `ti - 1` (`0` when `ti == 0`).
+#[must_use]
+pub(in crate::solver::pass2_opt) fn count_core_pair_monotone_violations(
+    tier_raws: &[UattDomainRawLoss; 4],
+    active: [bool; N_DUAL_DOMAINS],
+    ti: usize,
+) -> usize {
+    if ti == 0 || ti > 3 {
+        return 0;
+    }
+    let cur = tier_raws[ti].as_dual_array();
+    let prev = tier_raws[ti - 1].as_dual_array();
+    (0..5_usize)
+        .filter(|&d| active[d] && prev[d].is_finite() && (!cur[d].is_finite() || cur[d] > prev[d]))
+        .count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::super::theta::ThetaLayout;
@@ -296,5 +348,84 @@ mod tests {
         ctx.tier_weights = [UattLossWeights::homotopy_at(1.0); 4];
         let out_full = eval_joint_matryoshka_with_hinge_and_grad(&ctx, &model, true, true).unwrap();
         assert!(out_full.hinge_loss > 0.0 && out_full.grad_out.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn test_single_tier_monotone_hinge_derivative_and_core_violation_count() {
+        let active = [true; N_DUAL_DOMAINS];
+        let base_w = UattLossWeights::homotopy_at(1.0);
+        let mut prev_arr = [0.0_f64; N_DUAL_DOMAINS];
+        let mut cur_arr = [0.0_f64; N_DUAL_DOMAINS];
+        for d in 0..N_DUAL_DOMAINS {
+            prev_arr[d] = 0.5 * ULTRA_TAU_SQ[d];
+            cur_arr[d] = 0.4 * ULTRA_TAU_SQ[d]; // strictly better by 0.1 > margin 0.02
+        }
+        let prev_raw = UattDomainRawLoss::from_dual_array(&prev_arr);
+        let cur_clean = UattDomainRawLoss::from_dual_array(&cur_arr);
+        let (h0, w0) =
+            compute_single_tier_monotone_hinge_and_weights(&cur_clean, &prev_raw, &base_w, active);
+        assert_eq!(h0, 0.0);
+        assert_eq!(w0, base_w);
+        assert_eq!(
+            count_core_pair_monotone_violations(
+                &[prev_raw, cur_clean, cur_clean, cur_clean],
+                active,
+                1
+            ),
+            0
+        );
+
+        // Perturb LTAS (d=1) and DynEnv (d=4) above prev_raw and verify exact central-FD derivative.
+        cur_arr[1] = 0.85 * ULTRA_TAU_SQ[1];
+        cur_arr[4] = 0.90 * ULTRA_TAU_SQ[4];
+        let cur_viol = UattDomainRawLoss::from_dual_array(&cur_arr);
+        let (h_v, w_v) =
+            compute_single_tier_monotone_hinge_and_weights(&cur_viol, &prev_raw, &base_w, active);
+        assert!(h_v > 0.0);
+        assert_eq!(
+            count_core_pair_monotone_violations(
+                &[prev_raw, cur_viol, cur_clean, cur_clean],
+                active,
+                1
+            ),
+            2
+        );
+        assert_eq!(
+            count_core_pair_monotone_violations(
+                &[prev_raw, cur_viol, cur_clean, cur_clean],
+                active,
+                0
+            ),
+            0
+        );
+        for &(d, eff_w, b_w) in &[
+            (1_usize, w_v.w_ltas_erb, base_w.w_ltas_erb),
+            (4_usize, w_v.w_dyn_env, base_w.w_dyn_env),
+        ] {
+            let eps = 1.0e-7 * ULTRA_TAU_SQ[d];
+            let mut ap = cur_arr;
+            let mut am = cur_arr;
+            ap[d] += eps;
+            am[d] -= eps;
+            let (hp, _) = compute_single_tier_monotone_hinge_and_weights(
+                &UattDomainRawLoss::from_dual_array(&ap),
+                &prev_raw,
+                &base_w,
+                active,
+            );
+            let (hm, _) = compute_single_tier_monotone_hinge_and_weights(
+                &UattDomainRawLoss::from_dual_array(&am),
+                &prev_raw,
+                &base_w,
+                active,
+            );
+            let fd = (hp - hm) / (2.0 * eps);
+            let ana = eff_w - b_w;
+            let scale = ana.abs().max(fd.abs()).max(1.0e-6);
+            assert!(
+                (ana - fd).abs() < 1.0e-7 * scale,
+                "d={d}: ana={ana:.12e} fd={fd:.12e}"
+            );
+        }
     }
 }

@@ -1,17 +1,18 @@
 //! Stage-boundary evaluation helpers and mono L/R parameter tying for [`super`].
 
 use crate::error::TrainError;
-use crate::perceptual::loss::UattLossWeights;
 use crate::perceptual::loss::dual_weights::AdaptiveDualWeights;
+use crate::perceptual::loss::{UattDomainRawLoss, UattLossWeights};
 
 use super::super::super::super::model::{SonaModelF64, TierReadoutPrefixF64};
+use super::super::super::matryoshka::hinge::count_core_pair_monotone_violations;
 use super::super::super::matryoshka::{
     MatryoshkaEvalCtx, eval_joint_matryoshka_and_grad, expand_model_to_tier,
 };
 use super::super::super::theta::ThetaLayout;
 use super::super::windows::{
     HybridCtx, UattCapsuleMetrics, WindowEval, eval_full_capsule_metrics,
-    eval_single_tier_with_grad, eval_tier_prefix_metrics, is_pass2_metrics_acceptable,
+    eval_single_tier_with_hinge_and_grad, eval_tier_prefix_metrics, is_pass2_metrics_acceptable,
     refresh_active_tiers_varpro_per_tier, sync_tier_override_from_top_level,
     sync_top_level_from_tier_override,
 };
@@ -290,11 +291,28 @@ pub(super) fn track_full_stage_best(
         return Ok(());
     }
     let cand_ok = is_pass2_metrics_acceptable(stage_entry_m, cand_m, use_joint, false);
+    let cand_viol = if use_joint && stage_ti > 0 {
+        count_core_pair_monotone_violations(&cand_m.all_tier_raws, cand_m.active_mask, stage_ti)
+    } else {
+        0
+    };
     let replace = match best_full.as_ref() {
         None => true,
         Some((prev_m, _)) => {
             let prev_ok = is_pass2_metrics_acceptable(stage_entry_m, *prev_m, use_joint, false);
-            (cand_ok && !prev_ok) || (cand_ok == prev_ok && cand_m.accept_obj < prev_m.accept_obj)
+            let prev_viol = if use_joint && stage_ti > 0 {
+                count_core_pair_monotone_violations(
+                    &prev_m.all_tier_raws,
+                    prev_m.active_mask,
+                    stage_ti,
+                )
+            } else {
+                0
+            };
+            (cand_ok && !prev_ok)
+                || (cand_ok == prev_ok
+                    && (cand_viol < prev_viol
+                        || (cand_viol == prev_viol && cand_m.accept_obj < prev_m.accept_obj)))
         }
     };
     if replace {
@@ -308,6 +326,7 @@ pub(super) fn select_preferred_full_stage_model(
     end_m: UattCapsuleMetrics,
     best_stage_model: SonaModelF64,
     best_full: Option<(UattCapsuleMetrics, SonaModelF64)>,
+    stage_ti: usize,
     use_joint: bool,
 ) -> (UattCapsuleMetrics, SonaModelF64) {
     let Some((full_m, full_model)) = best_full else {
@@ -315,8 +334,22 @@ pub(super) fn select_preferred_full_stage_model(
     };
     let end_ok = is_pass2_metrics_acceptable(stage_entry_m, end_m, use_joint, false);
     let full_ok = is_pass2_metrics_acceptable(stage_entry_m, full_m, use_joint, false);
-    let pick_full = (full_ok && (!end_ok || full_m.accept_obj < end_m.accept_obj))
-        || (!end_ok && full_m.accept_obj.is_finite() && full_m.accept_obj < end_m.accept_obj);
+    let (end_viol, full_viol) = if use_joint && stage_ti > 0 {
+        (
+            count_core_pair_monotone_violations(&end_m.all_tier_raws, end_m.active_mask, stage_ti),
+            count_core_pair_monotone_violations(
+                &full_m.all_tier_raws,
+                full_m.active_mask,
+                stage_ti,
+            ),
+        )
+    } else {
+        (0, 0)
+    };
+    let full_better =
+        full_viol < end_viol || (full_viol == end_viol && full_m.accept_obj < end_m.accept_obj);
+    let pick_full = (full_ok && (!end_ok || full_better))
+        || (!end_ok && full_m.accept_obj.is_finite() && full_better);
     if pick_full {
         (full_m, full_model)
     } else {
@@ -404,6 +437,7 @@ pub(super) struct AdamwChunkStepArgs<'a> {
     pub stage_ti: usize,
     pub use_joint_inner: bool,
     pub tier_weights: [UattLossWeights; 4],
+    pub prev_chunk_raws: Option<&'a [UattDomainRawLoss]>,
 }
 
 pub(super) fn eval_adamw_chunks_step(
@@ -415,7 +449,7 @@ pub(super) fn eval_adamw_chunks_step(
     let inv_chunks = 1.0 / (args.chunks.len().max(1) as f64);
     let mut step_loss = 0.0_f64;
     gu_acc.fill(0.0);
-    for win in args.chunks {
+    for (ci, win) in args.chunks.iter().enumerate() {
         let pairs_w = win.pairs(args.ctx.pairs);
         let loss_w = win.loss(args.ctx.full_loss);
         let chunk_loss = if args.use_joint_inner && args.stage_ti > 0 {
@@ -440,13 +474,15 @@ pub(super) fn eval_adamw_chunks_step(
             }
             res.joint_loss
         } else {
-            let (l_val, gx) = eval_single_tier_with_grad(
+            let prev_raw = args.prev_chunk_raws.and_then(|s| s.get(ci));
+            let (l_val, gx) = eval_single_tier_with_hinge_and_grad(
                 args.ctx,
                 win,
                 args.work_model,
                 args.tier_weights[args.stage_ti],
                 Some(args.layout),
                 args.stage_ti,
+                prev_raw,
             )?;
             args.space.pullback_grad(&gx, args.jac, gu_tmp);
             l_val
@@ -527,6 +563,7 @@ pub(super) fn polish_stage0_lite_with_ssbroyden(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn eval_post_refresh_chunk_loss(
     ctx: &HybridCtx<'_>,
     chunks: &[WindowEval],
@@ -535,10 +572,11 @@ pub(super) fn eval_post_refresh_chunk_loss(
     stage_ti: usize,
     use_joint: bool,
     tier_weights: [UattLossWeights; 4],
+    prev_chunk_raws: Option<&[UattDomainRawLoss]>,
 ) -> Result<f64, TrainError> {
     let inv_chunks = 1.0 / (chunks.len().max(1) as f64);
     let mut post_loss = 0.0_f64;
-    for win in chunks {
+    for (ci, win) in chunks.iter().enumerate() {
         let pairs_w = win.pairs(ctx.pairs);
         let loss_w = win.loss(ctx.full_loss);
         let chunk_post = if use_joint && stage_ti > 0 {
@@ -558,13 +596,15 @@ pub(super) fn eval_post_refresh_chunk_loss(
             )?
             .joint_loss
         } else {
-            eval_single_tier_with_grad(
+            let prev_raw = prev_chunk_raws.and_then(|s| s.get(ci));
+            eval_single_tier_with_hinge_and_grad(
                 ctx,
                 win,
                 work_model,
                 tier_weights[stage_ti],
                 None,
                 stage_ti,
+                prev_raw,
             )?
             .0
         };
@@ -615,6 +655,7 @@ mod tests {
             overfit_end_m,
             overfit_model,
             Some((full_m, full_model.clone())),
+            0,
             true,
         );
         assert_eq!(chosen_m.accept_obj, full_m.accept_obj);
