@@ -5,7 +5,6 @@
 
 pub mod hoisted;
 pub mod hoisted_chunk;
-pub mod hoisted_chunk_front;
 
 pub use hoisted::{
     CoreQuadV4BackHoistedStereo8, CoreQuadV4ChunkHoistedStereo8, CoreQuadV4FrontHoistedStereo8,
@@ -18,9 +17,6 @@ pub use hoisted::{
 };
 pub use hoisted_chunk::{
     eval_core_quad_v4_back_chunk_live_stereo8, eval_core_quad_v4_back_chunk_master_stereo8,
-};
-pub use hoisted_chunk_front::{
-    eval_core_quad_v4_front_chunk_stereo8, eval_core_quad_v4_phs_front_chunk_stereo8,
 };
 
 use crate::simd::{KernelVec4, StereoVec8};
