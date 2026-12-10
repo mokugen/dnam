@@ -15,14 +15,15 @@ pub use v4::{
     CoreQuadV4BackHoistedStereo8, CoreQuadV4Block0StateStereo8, CoreQuadV4ChunkHoistedStereo8,
     CoreQuadV4FrontHoistedStereo8, CoreQuadV4LinearBypassHoistedStereo8,
     CoreQuadV4MasterOutStereo8, CoreQuadV4OutputStereo8, CoreQuadV4ParamsStereo4, MAX_ADAA_DRIVE,
-    MAX_E_TILDE_ABS, MAX_GLU_MIX, MAX_LRU_BIAS_DRIVE, MAX_OUT_GAIN, rect_sign_from_mask,
-    step_core_quad_v4_back_hoisted_stereo8, step_core_quad_v4_back_master_hoisted_stereo8,
-    step_core_quad_v4_front_hoisted_stereo8, step_core_quad_v4_hoisted_stereo8,
-    step_core_quad_v4_lin_bypass_hoisted_stereo8, step_core_quad_v4_master_hoisted_stereo8,
-    step_core_quad_v4_master_stereo8, step_core_quad_v4_phs_front_hoisted_stereo8,
-    step_core_quad_v4_phs_hoisted_stereo8, step_core_quad_v4_phs_lin_bypass_hoisted_stereo8,
-    step_core_quad_v4_phs_master_hoisted_stereo8, step_core_quad_v4_phs_master_stereo8,
-    step_core_quad_v4_phs_stereo8, step_core_quad_v4_stereo8,
+    MAX_E_TILDE_ABS, MAX_GLU_MIX, MAX_LRU_BIAS_DRIVE, MAX_OUT_GAIN,
+    eval_core_quad_v4_back_chunk_live_stereo8, eval_core_quad_v4_back_chunk_master_stereo8,
+    rect_sign_from_mask, step_core_quad_v4_back_hoisted_stereo8,
+    step_core_quad_v4_back_master_hoisted_stereo8, step_core_quad_v4_front_hoisted_stereo8,
+    step_core_quad_v4_hoisted_stereo8, step_core_quad_v4_lin_bypass_hoisted_stereo8,
+    step_core_quad_v4_master_hoisted_stereo8, step_core_quad_v4_master_stereo8,
+    step_core_quad_v4_phs_front_hoisted_stereo8, step_core_quad_v4_phs_hoisted_stereo8,
+    step_core_quad_v4_phs_lin_bypass_hoisted_stereo8, step_core_quad_v4_phs_master_hoisted_stereo8,
+    step_core_quad_v4_phs_master_stereo8, step_core_quad_v4_phs_stereo8, step_core_quad_v4_stereo8,
 };
 
 /// Minimum positive power-supply sag gain floor protecting the `AlgADAA1` linear drive path.

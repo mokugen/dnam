@@ -16,6 +16,10 @@ pub use alg_adaa::{
     scrub_clamped_alg_endpoint_f32, scrub_clamped_alg_endpoint_stereo8,
     scrub_clamped_alg_endpoint_vec4,
 };
+pub(crate) use alg_adaa::{
+    eval_alg_adaa1_with_wavefolder_from_eps_stereo8,
+    eval_alg_adaa1_with_wavefolder_pair_from_eps_stereo8, prepare_alg_adaa1_endpoint_pair_stereo8,
+};
 pub use wavefolder::{
     QuadratureHysteresis2D, eval_c2_wavefolder_adaa_stereo8, eval_c2_wavefolder_adaa_vec4,
 };
@@ -113,15 +117,15 @@ pub(super) struct SegmentGeom8<S: StereoVec8> {
 }
 
 impl<S: StereoVec8> SegmentGeom8<S> {
+    /// Builds segment geometry from already-scrubbed finite endpoints `u0, u1 in [-MAX_ALG_R, MAX_ALG_R]`
+    /// with canonical `+0.0` (`0-ULP` identical to [`Self::from_endpoints`] without redundant scrubbing).
     #[inline(always)]
-    pub(super) fn from_endpoints(u_prev: S, u_curr: S) -> Self {
+    pub(super) fn from_scrubbed_endpoints(u0: S, u1: S) -> Self {
         let neg_one = S::splat(-1.0);
         let one = S::splat(1.0);
         let half = S::splat(0.5);
         let zero = S::zero();
 
-        let u0 = scrub_endpoint_stereo8(u_prev);
-        let u1 = scrub_endpoint_stereo8(u_curr);
         let lower = u0.min(u1);
         let upper = u0.max(u1);
         let clamped_lower = lower.clamp(neg_one, one);
@@ -144,6 +148,13 @@ impl<S: StereoVec8> SegmentGeom8<S> {
             distance,
             max_abs,
         }
+    }
+
+    #[inline(always)]
+    pub(super) fn from_endpoints(u_prev: S, u_curr: S) -> Self {
+        let u0 = scrub_endpoint_stereo8(u_prev);
+        let u1 = scrub_endpoint_stereo8(u_curr);
+        Self::from_scrubbed_endpoints(u0, u1)
     }
 }
 

@@ -4,6 +4,7 @@
 //! `out_gain`, `ref[dsp.op-n.core.matryoshka-blocks]`, `ref[dsp.op-n.core.interblock-tiles]`).
 
 pub mod hoisted;
+pub mod hoisted_chunk;
 
 pub use hoisted::{
     CoreQuadV4BackHoistedStereo8, CoreQuadV4ChunkHoistedStereo8, CoreQuadV4FrontHoistedStereo8,
@@ -13,6 +14,9 @@ pub use hoisted::{
     step_core_quad_v4_master_hoisted_stereo8, step_core_quad_v4_phs_front_hoisted_stereo8,
     step_core_quad_v4_phs_hoisted_stereo8, step_core_quad_v4_phs_lin_bypass_hoisted_stereo8,
     step_core_quad_v4_phs_master_hoisted_stereo8,
+};
+pub use hoisted_chunk::{
+    eval_core_quad_v4_back_chunk_live_stereo8, eval_core_quad_v4_back_chunk_master_stereo8,
 };
 
 use crate::simd::{KernelVec4, StereoVec8};

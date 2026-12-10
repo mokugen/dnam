@@ -357,6 +357,141 @@ pub fn eval_alg_adaa1_with_wavefolder_cached_stereo8<S: StereoVec8>(
     (mixed_odd, alg_even, curr)
 }
 
+/// Computes two independent scrubbed/clamped `AlgADAA1(0.5)` endpoints interleaved across 4 SIMD
+/// pipes (`0-ULP` bit-identical to `(prepare_alg_adaa1_endpoint_stereo8(r0), prepare_alg_adaa1_endpoint_stereo8(r1))`).
+#[inline(always)]
+#[must_use]
+pub(crate) fn prepare_alg_adaa1_endpoint_pair_stereo8<S: StereoVec8>(
+    r0: S,
+    r1: S,
+) -> (AlgAdaa1EndpointStereo8<S>, AlgAdaa1EndpointStereo8<S>) {
+    let one = S::splat(1.0);
+    let r_n0 = scrub_clamped_alg_endpoint_stereo8(r0);
+    let r_n1 = scrub_clamped_alg_endpoint_stereo8(r1);
+    let rn2_0 = r_n0.mul(r_n0);
+    let rn2_1 = r_n1.mul(r_n1);
+    let q_0 = one.add(rn2_0);
+    let q_1 = one.add(rn2_1);
+    let (inv_s0, inv_s1) = S::rsqrt_pos_pair_nr3(q_0, q_1);
+    let s0 = q_0.mul(inv_s0);
+    let s1 = q_1.mul(inv_s1);
+    let (rcp0, rcp1) = S::rcp_ge1_pair_nr3(s0.add(one), s1.add(one));
+    let t0 = rn2_0.mul(rcp0);
+    let t1 = rn2_1.mul(rcp1);
+    (
+        AlgAdaa1EndpointStereo8 {
+            r: r_n0,
+            inv_s: inv_s0,
+            s: s0,
+            t: t0,
+        },
+        AlgAdaa1EndpointStereo8 {
+            r: r_n1,
+            inv_s: inv_s1,
+            s: s1,
+            t: t1,
+        },
+    )
+}
+
+/// Evaluates a single `AlgADAA1(0.5)` + optional $C^2$ wavefolder segment given precomputed
+/// `inv_sum = (curr.s + prev.s).rcp_ge1_nr3()`, skipping redundant endpoint scrubbing (`0-ULP`).
+#[inline(always)]
+#[must_use]
+fn finish_alg_adaa1_wf_segment_stereo8<S: StereoVec8>(
+    prev: AlgAdaa1EndpointStereo8<S>,
+    curr: AlgAdaa1EndpointStereo8<S>,
+    inv_sum: S,
+    wf_mix_h: S::Half,
+    one_minus_wf_h: S::Half,
+    wf_zero: bool,
+) -> (S, S) {
+    let zero = S::zero();
+    let half = S::splat(0.5);
+    let one = S::splat(1.0);
+    let neg_one = S::splat(-1.0);
+    let two = S::splat(2.0);
+
+    let r_n = curr.r;
+    let r_p = prev.r;
+    let inv_s_n = curr.inv_s;
+    let inv_s_p = prev.inv_s;
+    let t_n = curr.t;
+    let t_p = prev.t;
+
+    let raw_odd = r_n
+        .add(r_p)
+        .mul(inv_sum)
+        .mul(one.fma(half, inv_s_n.mul(inv_s_p)));
+
+    let t_sum = t_n.add(t_p);
+    let t_prod = t_n.mul(t_p);
+    let even_num = two
+        .mul(t_sum)
+        .add(t_sum.mul(t_sum))
+        .add(t_prod.mul(one.add(t_sum)))
+        .add(r_n.mul(r_p));
+    let raw_even = even_num.mul(inv_sum).mul(inv_s_n).mul(inv_s_p);
+
+    let max_abs = r_p.abs().max(r_n.abs());
+    let alg_odd = S::select_le(max_abs, zero, zero, raw_odd.clamp(neg_one, one)).add(zero);
+    let alg_even = S::select_le(max_abs, zero, zero, raw_even.clamp(zero, one)).add(zero);
+    if wf_zero {
+        return (alg_odd, alg_even);
+    }
+
+    let geom = SegmentGeom8::from_scrubbed_endpoints(r_p, r_n);
+    let wf_odd_int =
+        wavefolder::eval_c2_wf_odd_interior_stereo8(geom.m, geom.m2, geom.d2, geom.max_abs);
+    let wf_odd = if all_lanes_le_one_stereo8(geom.max_abs) {
+        wf_odd_int
+    } else {
+        let inv = geom.distance.rcp_pos_nr2();
+        wavefolder::finish_c2_wf_odd_rail_crossing_stereo8(&geom, wf_odd_int, inv)
+    };
+    let mixed_odd = alg_odd
+        .mul_half(one_minus_wf_h)
+        .fma_half(wf_mix_h, wf_odd)
+        .add(zero);
+    (mixed_odd, alg_even)
+}
+
+/// Evaluates two consecutive `AlgADAA1(0.5)` + optional $C^2$ wavefolder segments from precomputed
+/// endpoints with pair-pipelined `inv_sum` reciprocals (`0-ULP` identical to two sequential calls
+/// to [`eval_alg_adaa1_with_wavefolder_cached_stereo8`]).
+#[inline(always)]
+#[must_use]
+pub(crate) fn eval_alg_adaa1_with_wavefolder_pair_from_eps_stereo8<S: StereoVec8>(
+    ep0: AlgAdaa1EndpointStereo8<S>,
+    ep1: AlgAdaa1EndpointStereo8<S>,
+    ep2: AlgAdaa1EndpointStereo8<S>,
+    wf_mix_h: S::Half,
+    one_minus_wf_h: S::Half,
+    wf_zero: bool,
+) -> ((S, S), (S, S)) {
+    let (inv_sum0, inv_sum1) = S::rcp_ge1_pair_nr3(ep1.s.add(ep0.s), ep2.s.add(ep1.s));
+    let out0 =
+        finish_alg_adaa1_wf_segment_stereo8(ep0, ep1, inv_sum0, wf_mix_h, one_minus_wf_h, wf_zero);
+    let out1 =
+        finish_alg_adaa1_wf_segment_stereo8(ep1, ep2, inv_sum1, wf_mix_h, one_minus_wf_h, wf_zero);
+    (out0, out1)
+}
+
+/// Evaluates one `AlgADAA1(0.5)` + optional $C^2$ wavefolder segment from precomputed endpoints
+/// (`0-ULP` identical to [`eval_alg_adaa1_with_wavefolder_cached_stereo8`]).
+#[inline(always)]
+#[must_use]
+pub(crate) fn eval_alg_adaa1_with_wavefolder_from_eps_stereo8<S: StereoVec8>(
+    prev: AlgAdaa1EndpointStereo8<S>,
+    curr: AlgAdaa1EndpointStereo8<S>,
+    wf_mix_h: S::Half,
+    one_minus_wf_h: S::Half,
+    wf_zero: bool,
+) -> (S, S) {
+    let inv_sum = curr.s.add(prev.s).rcp_ge1_nr3();
+    finish_alg_adaa1_wf_segment_stereo8(prev, curr, inv_sum, wf_mix_h, one_minus_wf_h, wf_zero)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -18,6 +18,7 @@ pub use core_quad::{
     CoreQuadV4MasterOutStereo8, CoreQuadV4OutputStereo8, CoreQuadV4ParamsStereo4, G_PRE_E_MAX,
     MAX_ADAA_DRIVE, MAX_E_TILDE_ABS, MAX_G_PRE_GAIN, MAX_GLU_MIX, MAX_LRU_BIAS_DRIVE, MAX_OUT_GAIN,
     MIN_SAG_GAIN, SE_BUS_ABS_MAX, couple_ms_input_stereo8, eval_bounded_glu_stereo8,
+    eval_core_quad_v4_back_chunk_live_stereo8, eval_core_quad_v4_back_chunk_master_stereo8,
     eval_g_pre_stereo8, eval_g_pre_vec4, eval_se_bus_gain_stereo8, eval_se_bus_gain_vec4,
     rect_sign_from_mask, step_core_quad_v4_back_hoisted_stereo8,
     step_core_quad_v4_back_master_hoisted_stereo8, step_core_quad_v4_front_hoisted_stereo8,

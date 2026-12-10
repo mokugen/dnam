@@ -200,6 +200,105 @@ pub trait StereoVec8: Copy + Clone + core::fmt::Debug + Send + Sync + 'static {
     /// Clamped positive inverse square root `1.0 / sqrt(max(self, 1.0e-12))` using seed + 3 NR steps.
     fn rsqrt_pos_nr3(self) -> Self;
 
+    /// Evaluates two independent `rcp_ge1_nr2` stereo vectors interleaved across 4 SIMD pipes
+    /// (`0-ULP` bit-identical to `(a.rcp_ge1_nr2(), b.rcp_ge1_nr2())`).
+    #[inline(always)]
+    fn rcp_ge1_pair_nr2(a: Self, b: Self) -> (Self, Self) {
+        let one = Self::Half::splat(1.0);
+        let (al, ar) = a.into_lr();
+        let (bl, br) = b.into_lr();
+        let mut yal = al.rcp_pos_seed_bits();
+        let mut yar = ar.rcp_pos_seed_bits();
+        let mut ybl = bl.rcp_pos_seed_bits();
+        let mut ybr = br.rcp_pos_seed_bits();
+        yal = yal.fma(yal, one.fms(al, yal));
+        yar = yar.fma(yar, one.fms(ar, yar));
+        ybl = ybl.fma(ybl, one.fms(bl, ybl));
+        ybr = ybr.fma(ybr, one.fms(br, ybr));
+        (
+            Self::from_lr(
+                yal.fma(yal, one.fms(al, yal)),
+                yar.fma(yar, one.fms(ar, yar)),
+            ),
+            Self::from_lr(
+                ybl.fma(ybl, one.fms(bl, ybl)),
+                ybr.fma(ybr, one.fms(br, ybr)),
+            ),
+        )
+    }
+
+    /// Evaluates two independent `rcp_ge1_nr3` stereo vectors interleaved across 4 SIMD pipes
+    /// (`0-ULP` bit-identical to `(a.rcp_ge1_nr3(), b.rcp_ge1_nr3())`).
+    #[inline(always)]
+    fn rcp_ge1_pair_nr3(a: Self, b: Self) -> (Self, Self) {
+        let one = Self::Half::splat(1.0);
+        let (al, ar) = a.into_lr();
+        let (bl, br) = b.into_lr();
+        let mut yal = al.rcp_pos_seed_bits();
+        let mut yar = ar.rcp_pos_seed_bits();
+        let mut ybl = bl.rcp_pos_seed_bits();
+        let mut ybr = br.rcp_pos_seed_bits();
+        yal = yal.fma(yal, one.fms(al, yal));
+        yar = yar.fma(yar, one.fms(ar, yar));
+        ybl = ybl.fma(ybl, one.fms(bl, ybl));
+        ybr = ybr.fma(ybr, one.fms(br, ybr));
+        yal = yal.fma(yal, one.fms(al, yal));
+        yar = yar.fma(yar, one.fms(ar, yar));
+        ybl = ybl.fma(ybl, one.fms(bl, ybl));
+        ybr = ybr.fma(ybr, one.fms(br, ybr));
+        (
+            Self::from_lr(
+                yal.fma(yal, one.fms(al, yal)),
+                yar.fma(yar, one.fms(ar, yar)),
+            ),
+            Self::from_lr(
+                ybl.fma(ybl, one.fms(bl, ybl)),
+                ybr.fma(ybr, one.fms(br, ybr)),
+            ),
+        )
+    }
+
+    /// Evaluates two independent `rsqrt_pos_nr3` stereo vectors interleaved across 4 SIMD pipes
+    /// (`0-ULP` bit-identical to `(a.rsqrt_pos_nr3(), b.rsqrt_pos_nr3())`).
+    #[inline(always)]
+    fn rsqrt_pos_pair_nr3(a: Self, b: Self) -> (Self, Self) {
+        let eps = Self::Half::splat(1.0e-12);
+        let half = Self::Half::splat(0.5);
+        let three_halves = Self::Half::splat(1.5);
+        let (al, ar) = a.into_lr();
+        let (bl, br) = b.into_lr();
+        let dal = al.max(eps);
+        let dar = ar.max(eps);
+        let dbl = bl.max(eps);
+        let dbr = br.max(eps);
+        let hal = dal.mul(half);
+        let har = dar.mul(half);
+        let hbl = dbl.mul(half);
+        let hbr = dbr.mul(half);
+        let mut yal = dal.rsqrt_pos_seed_bits();
+        let mut yar = dar.rsqrt_pos_seed_bits();
+        let mut ybl = dbl.rsqrt_pos_seed_bits();
+        let mut ybr = dbr.rsqrt_pos_seed_bits();
+        yal = yal.mul(three_halves.fms(hal, yal.mul(yal)));
+        yar = yar.mul(three_halves.fms(har, yar.mul(yar)));
+        ybl = ybl.mul(three_halves.fms(hbl, ybl.mul(ybl)));
+        ybr = ybr.mul(three_halves.fms(hbr, ybr.mul(ybr)));
+        yal = yal.mul(three_halves.fms(hal, yal.mul(yal)));
+        yar = yar.mul(three_halves.fms(har, yar.mul(yar)));
+        ybl = ybl.mul(three_halves.fms(hbl, ybl.mul(ybl)));
+        ybr = ybr.mul(three_halves.fms(hbr, ybr.mul(ybr)));
+        (
+            Self::from_lr(
+                yal.mul(three_halves.fms(hal, yal.mul(yal))),
+                yar.mul(three_halves.fms(har, yar.mul(yar))),
+            ),
+            Self::from_lr(
+                ybl.mul(three_halves.fms(hbl, ybl.mul(ybl))),
+                ybr.mul(three_halves.fms(hbr, ybr.mul(ybr))),
+            ),
+        )
+    }
+
     /// Reduces Left and Right halves independently using pairwise `(a0+a1)+(a2+a3)` trees.
     #[inline(always)]
     fn horizontal_sum_lr(self) -> (f32, f32) {

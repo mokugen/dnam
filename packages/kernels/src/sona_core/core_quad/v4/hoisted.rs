@@ -34,36 +34,36 @@ use super::{
 /// per `CoreQuad` per microchunk (`0-ULP` identical to per-sample evaluation).
 #[derive(Copy, Clone, Debug)]
 pub struct CoreQuadV4FrontHoistedStereo8<S: StereoVec8> {
-    svf: TptSvfMatrixCoeffs<S::Half>,
-    tone: SonaToneFoldedBlock0<S::Half>,
-    phs: TptSvfPhsHoistedCoeffs<S::Half>,
-    two_svf_g: S::Half,
-    rect_sign: S::Half,
-    lru: ParaLruDuhemHoistedCoeffs<S::Half>,
-    lru_stereo_link: S::Half,
+    pub(super) svf: TptSvfMatrixCoeffs<S::Half>,
+    pub(super) tone: SonaToneFoldedBlock0<S::Half>,
+    pub(super) phs: TptSvfPhsHoistedCoeffs<S::Half>,
+    pub(super) two_svf_g: S::Half,
+    pub(super) rect_sign: S::Half,
+    pub(super) lru: ParaLruDuhemHoistedCoeffs<S::Half>,
+    pub(super) lru_stereo_link: S::Half,
 }
 
 /// Chunk-constant Back (`g_pre` + `AlgADAA1` + `SE-Bus` + `GLU` + `out_gain`) 4-lane (`S::Half`)
 /// register bundle hoisted once per `CoreQuad` per microchunk (`0-ULP`).
 #[derive(Copy, Clone, Debug)]
 pub struct CoreQuadV4BackHoistedStereo8<S: StereoVec8> {
-    g0_c: S::Half,
-    g_inf_c: S::Half,
-    d_pre_c: S::Half,
-    g_lo: S::Half,
-    g_hi: S::Half,
-    adaa_drive_c: S::Half,
-    lru_bias_c: S::Half,
-    wf_mix_s: S::Half,
-    one_minus_wf_s: S::Half,
-    wf_zero: bool,
-    se_w_sq_c: S::Half,
-    se_d_bus_c: S::Half,
-    lin_c: S::Half,
-    one_minus_lin: S::Half,
-    out_c: S::Half,
-    glu_c: S::Half,
-    glu_scale_out: S::Half,
+    pub(super) g0_c: S::Half,
+    pub(super) g_inf_c: S::Half,
+    pub(super) d_pre_c: S::Half,
+    pub(super) g_lo: S::Half,
+    pub(super) g_hi: S::Half,
+    pub(super) adaa_drive_c: S::Half,
+    pub(super) lru_bias_c: S::Half,
+    pub(super) wf_mix_s: S::Half,
+    pub(super) one_minus_wf_s: S::Half,
+    pub(super) wf_zero: bool,
+    pub(super) se_w_sq_c: S::Half,
+    pub(super) se_d_bus_c: S::Half,
+    pub(super) lin_c: S::Half,
+    pub(super) one_minus_lin: S::Half,
+    pub(super) out_c: S::Half,
+    pub(super) glu_c: S::Half,
+    pub(super) glu_scale_out: S::Half,
 }
 
 /// Chunk-constant 4-lane (`S::Half`) register bundle hoisted once per `CoreQuad` per `4`-frame

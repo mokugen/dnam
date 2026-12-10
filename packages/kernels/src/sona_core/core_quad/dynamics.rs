@@ -10,11 +10,11 @@ pub use crate::simd::{G_PRE_E_MAX, SE_BUS_ABS_MAX};
 pub const MAX_G_PRE_GAIN: f32 = G_PRE_MAX;
 
 /// Magnitude clamp `|v_eff| <= 10^3` ahead of squaring so `v_eff^2 <= 10^6 == G_PRE_E_MAX` never overflows.
-const G_PRE_V_ABS_MAX: f32 = 1.0e3;
+pub(super) const G_PRE_V_ABS_MAX: f32 = 1.0e3;
 
 /// Upper bound on non-negative modulation products (`d_pre * e` and `se_d_bus * p_bus`) preventing
 /// `f32` overflow under extreme parameters.
-const MAX_NONNEG_MOD_SCALE: f32 = 1.0e12;
+pub(super) const MAX_NONNEG_MOD_SCALE: f32 = 1.0e12;
 
 const _: () = assert!(MAX_G_PRE_GAIN == 2.5);
 const _: () = assert!(G_PRE_V_ABS_MAX * G_PRE_V_ABS_MAX == G_PRE_E_MAX);
