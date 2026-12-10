@@ -4,8 +4,8 @@
 #![forbid(unsafe_code)]
 
 use dnam_kernels::{
-    CoreQuadV4BackHoistedStereo8, StereoVec8, prepare_alg_adaa1_endpoint_stereo8,
-    step_core_quad_v4_back_hoisted_stereo8, step_core_quad_v4_back_master_hoisted_stereo8,
+    CoreQuadV4BackHoistedStereo8, StereoVec8, eval_core_quad_v4_back_chunk_live_stereo8,
+    eval_core_quad_v4_back_chunk_master_stereo8,
 };
 
 use crate::graph::GraphBackend;
@@ -40,65 +40,58 @@ pub(super) fn eval_core_quad_back_and_tiles<
     front_out: &CoreQuadFrontSubOutputs<B::Stereo8, SUB>,
     acc: &mut CoreQuadChunkAccumulators<'_, B::Stereo8, SUB>,
 ) -> B::Stereo8 {
-    let mut adaa_ep = prepare_alg_adaa1_endpoint_stereo8(front_out.adaa_prev_init);
     let mut q_out_odd = [B::Stereo8::zero(); SUB];
     let mut q_out_even = [B::Stereo8::zero(); SUB];
-    let mut q_out_lru = [B::Stereo8::zero(); SUB];
 
-    if MASTER_BOX2 {
+    let next_adaa_prev = if MASTER_BOX2 {
+        let mut out_nonlin = [B::Stereo8::zero(); SUB];
+        let mut out_lin = [B::Stereo8::zero(); SUB];
+        let mut out_even = [B::Stereo8::zero(); SUB];
+        let next_prev = eval_core_quad_v4_back_chunk_master_stereo8::<B::Stereo8, SUB>(
+            &front_out.tone_in,
+            &front_out.v_eff,
+            front_out.adaa_prev_init,
+            back,
+            &mut out_nonlin,
+            &mut out_lin,
+            &mut out_even,
+        );
         let cold = slab.cold_mut();
-        let reg_q = &cold.core_cache.readouts[q];
         let lin_mix = cold.core_cache.lin_mix_s8[q];
         let master_os = &mut cold.master_os;
         for s in 0..SUB {
-            let out = step_core_quad_v4_back_master_hoisted_stereo8::<B::Stereo8>(
-                front_out.tone_in[s],
-                front_out.v_eff[s],
-                &mut adaa_ep,
-                back,
-            );
             let (box_nonlin, box_even) =
-                master_os.apply_box2_quad::<B>(q, out.o_nonlin, out.e_tilde, lin_mix);
-            let (eff_odd, eff_even, lru_state) =
-                (box_nonlin.add(out.o_lin), box_even, out.lru_state);
-            acc.pre_conv_acc[s] = acc.pre_conv_acc[s]
-                .fma(eff_odd, reg_q.pre_conv_odd)
-                .fma(eff_even, reg_q.pre_conv_even)
-                .fma(lru_state, reg_q.pre_conv_lru);
-            acc.direct_acc[s] = acc.direct_acc[s]
-                .fma(eff_odd, reg_q.direct_odd)
-                .fma(eff_even, reg_q.direct_even)
-                .fma(lru_state, reg_q.direct_lru);
-            if HAS_OUTGOING {
-                q_out_odd[s] = eff_odd;
-                q_out_even[s] = eff_even;
-                q_out_lru[s] = lru_state;
-            }
+                master_os.apply_box2_quad::<B>(q, out_nonlin[s], out_even[s], lin_mix);
+            q_out_odd[s] = box_nonlin.add(out_lin[s]);
+            q_out_even[s] = box_even;
         }
+        next_prev
     } else {
-        let reg_q = &slab.cold().core_cache.readouts[q];
-        for s in 0..SUB {
-            let out = step_core_quad_v4_back_hoisted_stereo8::<B::Stereo8>(
-                front_out.tone_in[s],
-                front_out.v_eff[s],
-                &mut adaa_ep,
-                back,
-            );
-            let (eff_odd, eff_even, lru_state) = (out.o_tilde, out.e_tilde, out.lru_state);
-            acc.pre_conv_acc[s] = acc.pre_conv_acc[s]
-                .fma(eff_odd, reg_q.pre_conv_odd)
-                .fma(eff_even, reg_q.pre_conv_even)
-                .fma(lru_state, reg_q.pre_conv_lru);
-            acc.direct_acc[s] = acc.direct_acc[s]
-                .fma(eff_odd, reg_q.direct_odd)
-                .fma(eff_even, reg_q.direct_even)
-                .fma(lru_state, reg_q.direct_lru);
-            if HAS_OUTGOING {
-                q_out_odd[s] = eff_odd;
-                q_out_even[s] = eff_even;
-                q_out_lru[s] = lru_state;
-            }
-        }
+        eval_core_quad_v4_back_chunk_live_stereo8::<B::Stereo8, SUB>(
+            &front_out.tone_in,
+            &front_out.v_eff,
+            front_out.adaa_prev_init,
+            back,
+            &mut q_out_odd,
+            &mut q_out_even,
+        )
+    };
+
+    let reg_q = &slab.cold().core_cache.readouts[q];
+    let (pre_odd, pre_even, pre_lru) =
+        (reg_q.pre_conv_odd, reg_q.pre_conv_even, reg_q.pre_conv_lru);
+    for s in 0..SUB {
+        acc.pre_conv_acc[s] = acc.pre_conv_acc[s]
+            .fma(q_out_odd[s], pre_odd)
+            .fma(q_out_even[s], pre_even)
+            .fma(front_out.v_eff[s], pre_lru);
+    }
+    let (dir_odd, dir_even, dir_lru) = (reg_q.direct_odd, reg_q.direct_even, reg_q.direct_lru);
+    for s in 0..SUB {
+        acc.direct_acc[s] = acc.direct_acc[s]
+            .fma(q_out_odd[s], dir_odd)
+            .fma(q_out_even[s], dir_even)
+            .fma(front_out.v_eff[s], dir_lru);
     }
 
     if HAS_OUTGOING {
@@ -127,7 +120,7 @@ pub(super) fn eval_core_quad_back_and_tiles<
                     );
                     let (ev_l, ev_r) = q_out_even[s].into_lr();
                     let (t_l, t_r) = B::fma_cols4_stereo(t_l, t_r, w_even_cols, ev_l, ev_r);
-                    let (lr_l, lr_r) = q_out_lru[s].into_lr();
+                    let (lr_l, lr_r) = front_out.v_eff[s].into_lr();
                     let (t_l, t_r) = B::fma_cols4_stereo(t_l, t_r, w_lru_cols, lr_l, lr_r);
                     acc.quad_in[dq][s] = B::Stereo8::from_lr(t_l, t_r);
                 }
@@ -138,7 +131,7 @@ pub(super) fn eval_core_quad_back_and_tiles<
                     let (t_l, t_r) = B::fma_cols4_stereo(t_l, t_r, w_odd_cols, od_l, od_r);
                     let (ev_l, ev_r) = q_out_even[s].into_lr();
                     let (t_l, t_r) = B::fma_cols4_stereo(t_l, t_r, w_even_cols, ev_l, ev_r);
-                    let (lr_l, lr_r) = q_out_lru[s].into_lr();
+                    let (lr_l, lr_r) = front_out.v_eff[s].into_lr();
                     let (t_l, t_r) = B::fma_cols4_stereo(t_l, t_r, w_lru_cols, lr_l, lr_r);
                     acc.quad_in[dq][s] = B::Stereo8::from_lr(t_l, t_r);
                 }
@@ -146,5 +139,5 @@ pub(super) fn eval_core_quad_back_and_tiles<
         }
     }
 
-    adaa_ep.r
+    next_adaa_prev
 }
