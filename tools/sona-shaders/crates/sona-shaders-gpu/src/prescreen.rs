@@ -7,7 +7,7 @@
 use crate::abi::{MAX_WORKGROUP_SRAM_BYTES, PRESCREEN_SEED_PARAM_STRIDE, PrescreenUniforms};
 use crate::reduce::{
     WG_THREADS, clamp_f32_safe, clamp_idx, flush_zero, is_finite_bits, rcp_pos_f32,
-    reduce_sum_f32_pair_256, sub_sat_usize, wg_barrier,
+    reduce_sum_f32_256, reduce_sum_f32_pair_256, sub_sat_usize, wg_barrier,
 };
 use core::f32::consts::FRAC_1_SQRT_2;
 use core::mem::size_of;
@@ -375,10 +375,8 @@ pub fn prescreen_population_impl(
     } else {
         Vec2::ZERO
     };
-    let diff_l = if active { pred_l - tgt_lr.x } else { 0.0 };
-    let diff_r = if active { pred_r - tgt_lr.y } else { 0.0 };
-    let e2 = if active {
-        flush_zero(diff_l * diff_l + diff_r * diff_r)
+    let p2 = if active {
+        flush_zero(pred_l * pred_l + pred_r * pred_r)
     } else {
         0.0
     };
@@ -387,9 +385,15 @@ pub fn prescreen_population_impl(
     } else {
         0.0
     };
+    let pt = if active {
+        flush_zero(pred_l * tgt_lr.x + pred_r * tgt_lr.y)
+    } else {
+        0.0
+    };
 
-    let (err_total, tgt_total) =
-        reduce_sum_f32_pair_256(err_scratch, tgt_scratch, lid, e2, t2, sg_lid);
+    let (pred_total, tgt_total) =
+        reduce_sum_f32_pair_256(err_scratch, tgt_scratch, lid, p2, t2, sg_lid);
+    let dot_total = reduce_sum_f32_256(err_scratch, lid, pt, sg_lid);
 
     if lid == 0 && seed_idx < num_seeds && tile_idx < num_tiles && stem_idx < num_stems {
         let eps = if is_finite_bits(uniforms.eps_floor) && uniforms.eps_floor > MIN_EPS_FLOOR {
@@ -397,7 +401,10 @@ pub fn prescreen_population_impl(
         } else {
             MIN_EPS_FLOOR
         };
-        let loss = flush_zero(err_total * rcp_pos_f32(tgt_total + eps));
+        let inv_p = rcp_pos_f32(pred_total + eps);
+        let inv_t = rcp_pos_f32(tgt_total + eps);
+        let r_sq = flush_zero((dot_total * inv_p) * (dot_total * inv_t));
+        let loss = clamp_f32_safe(1.0 - r_sq, 0.0, 1.0);
         let out_idx = (stem_idx * num_seeds + seed_idx) * num_tiles + tile_idx;
         seed_losses[clamp_idx(out_idx, seed_losses.len())] = loss;
     }

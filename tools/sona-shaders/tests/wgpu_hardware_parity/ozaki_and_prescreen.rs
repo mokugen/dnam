@@ -482,16 +482,21 @@ pub fn verify_prescreen_population_parity(ctx: &GpuContext, variant: ShaderVaria
                         pred[local_t][1] += or.to_array()[0];
                     }
                 }
-                let mut err = 0.0_f64;
+                let mut pred_e = 0.0_f64;
                 let mut tgt_e = 0.0_f64;
+                let mut dot_pt = 0.0_f64;
                 for (local_t, frame) in (start..end).enumerate() {
                     let [tl, tr] = target_audio[s * num_frames + frame];
-                    let dl = (pred[local_t][0] - tl) as f64;
-                    let dr = (pred[local_t][1] - tr) as f64;
-                    err += dl * dl + dr * dr;
-                    tgt_e += (tl as f64) * (tl as f64) + (tr as f64) * (tr as f64);
+                    let pl = f64::from(pred[local_t][0]);
+                    let pr = f64::from(pred[local_t][1]);
+                    let tl64 = f64::from(tl);
+                    let tr64 = f64::from(tr);
+                    pred_e += pl * pl + pr * pr;
+                    tgt_e += tl64 * tl64 + tr64 * tr64;
+                    dot_pt += pl * tl64 + pr * tr64;
                 }
-                expected_losses.push((err / (tgt_e + 1.0e-5)) as f32);
+                let r_sq = (dot_pt / (pred_e + 1.0e-5)) * (dot_pt / (tgt_e + 1.0e-5));
+                expected_losses.push((1.0 - r_sq).clamp(0.0, 1.0) as f32);
             }
         }
     }

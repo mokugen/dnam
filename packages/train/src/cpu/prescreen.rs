@@ -176,15 +176,18 @@ pub fn run_prescreen_population_cpu(input: &PrescreenInput<'_>) -> Result<Vec<f3
                         pred[lt][1] += or.to_array()[0];
                     }
                 }
-                let mut err_e = 0.0_f32;
+                let mut pred_e = 0.0_f32;
                 let mut tgt_e = 0.0_f32;
+                let mut dot_pt = 0.0_f32;
                 for (lt, frame) in (start..end).enumerate() {
                     let [tl, tr] = input.target_audio[s * num_frames + frame];
-                    let (dl, dr) = (pred[lt][0] - tl, pred[lt][1] - tr);
-                    err_e += dl * dl + dr * dr;
+                    let (pl, pr) = (pred[lt][0], pred[lt][1]);
+                    pred_e += pl * pl + pr * pr;
                     tgt_e += tl * tl + tr * tr;
+                    dot_pt += pl * tl + pr * tr;
                 }
-                losses.push(canonicalize_zero_f32_bits(err_e / (tgt_e + eps_floor)));
+                let r_sq = (dot_pt / (pred_e + eps_floor)) * (dot_pt / (tgt_e + eps_floor));
+                losses.push(clamp_f32_safe(1.0 - r_sq, 0.0, 1.0));
             }
         }
     }
@@ -275,5 +278,47 @@ mod tests {
         .unwrap();
         assert_eq!(nf_losses.len(), 2);
         assert!(nf_losses.iter().all(|v| v.is_finite()));
+
+        // Scale invariance: scaling targets by 10x and 0.1x preserves rank and loss (`1 - cos^2`).
+        let scale_vec = |v: &[[f32; 2]], k: f32| -> Vec<[f32; 2]> {
+            v.iter().map(|&[l, r]| [l * k, r * k]).collect()
+        };
+        let tg_big = scale_vec(&tg_a, 10.0);
+        let tg_small = scale_vec(&tg_a, 0.1);
+        let losses_big = run_prescreen_population_cpu(&PrescreenInput {
+            uniforms: PrescreenUniforms {
+                num_seeds: 2,
+                num_frames: n as u32,
+                num_quads: 1,
+                num_stems: 1,
+                sample_rate_hz: 48_000.0,
+                eps_floor: 1.0e-5,
+                _pad0: 0,
+                _pad1: 0,
+            },
+            input_audio: &in_a,
+            target_audio: &tg_big,
+            seed_params: &seeds,
+        })
+        .unwrap();
+        let losses_small = run_prescreen_population_cpu(&PrescreenInput {
+            uniforms: PrescreenUniforms {
+                num_seeds: 2,
+                num_frames: n as u32,
+                num_quads: 1,
+                num_stems: 1,
+                sample_rate_hz: 48_000.0,
+                eps_floor: 1.0e-5,
+                _pad0: 0,
+                _pad1: 0,
+            },
+            input_audio: &in_a,
+            target_audio: &tg_small,
+            seed_params: &seeds,
+        })
+        .unwrap();
+        for (&lb, &ls) in losses_big.iter().zip(&losses_small) {
+            assert!((lb - ls).abs() < 5.0e-3, "big={lb} small={ls}");
+        }
     }
 }

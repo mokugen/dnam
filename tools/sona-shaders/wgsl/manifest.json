@@ -5,7 +5,7 @@
     {
       "name": "prescreen_population",
       "wgsl_path": "prescreen_population.wgsl",
-      "sha256": "78240c8bb03cb07b763b5753a3c39bf6a72fec19135ff5cb43f5fc1163de3bc1",
+      "sha256": "bb1c725ddd51936a77b158cedadb184bc294affe325ab787890bf1022d477acd",
       "workgroup_sram_bytes": 8192,
       "bindings": [
         {
@@ -38,7 +38,7 @@
     {
       "name": "fused_core_scan_256",
       "wgsl_path": "fused_core_scan_256.wgsl",
-      "sha256": "dabc94e621ead5ccab4bfbf0a62cd2b6fdcd0a1755ec14cda00dbc4f30532535",
+      "sha256": "a3541fade54e668f0ecf3bb23f5a36d97fb76ce089b78fd1e4e3af627a1267d0",
       "workgroup_sram_bytes": 15360,
       "bindings": [
         {
@@ -240,7 +240,7 @@
     {
       "name": "prescreen_population",
       "wgsl_path": "subgroups/prescreen_population.wgsl",
-      "sha256": "dc4444289b3a498c845c8d073383af0b8a6c1878a93e3f964ef588a3a2394236",
+      "sha256": "71b5e2e1f637df087e5f0262cbdae770e0b1eab1d4eb221bbd1471dae3629dee",
       "workgroup_sram_bytes": 8192,
       "bindings": [
         {
@@ -273,7 +273,7 @@
     {
       "name": "fused_core_scan_256",
       "wgsl_path": "subgroups/fused_core_scan_256.wgsl",
-      "sha256": "dabc94e621ead5ccab4bfbf0a62cd2b6fdcd0a1755ec14cda00dbc4f30532535",
+      "sha256": "a3541fade54e668f0ecf3bb23f5a36d97fb76ce089b78fd1e4e3af627a1267d0",
       "workgroup_sram_bytes": 15360,
       "bindings": [
         {
