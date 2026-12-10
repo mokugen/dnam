@@ -663,6 +663,32 @@ fn test_trainer_multi_sample_rate_and_5_bit_depth_device_certification() {
             .map(f64::from)
             .collect();
 
+        let mut imp_in = vec![0.0_f32; 256];
+        imp_in[0] = 0.25;
+        let imp_resp = clean_ref
+            .render_stem(&StemStimulus {
+                stem_id: format!("imp_{sr}"),
+                sample_rate_hz: sr,
+                in_1: imp_in.clone(),
+                in_2: Some(imp_in),
+                in_3: None,
+                in_4: None,
+                control_values: stim.control_values.clone(),
+                control_trajectories: None,
+                freeze_transition_window: None,
+            })
+            .unwrap();
+        let lag = imp_resp
+            .out_1
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+            .map_or(0, |(idx, _)| idx)
+            .min(n / 4);
+        let dry_v: Vec<f64> = stim.in_1.iter().copied().map(f64::from).collect();
+        let dry_aligned = &dry_v[..n - lag];
+        let clean_aligned = &clean_out[lag..];
+
         for fx_depth in FixtureBitDepth::ALL {
             let mut dut = BlackBoxDistillationAdapter::from_model(Chain01SymmetricOd::with_format(
                 sr, fx_depth,
@@ -679,15 +705,15 @@ fn test_trainer_multi_sample_rate_and_5_bit_depth_device_certification() {
                 .into_iter()
                 .map(f64::from)
                 .collect();
+            let dut_aligned = &dut_out[lag..];
 
-            let dry_v: Vec<f64> = stim.in_1.iter().copied().map(f64::from).collect();
             let cert = certify_uatt_with_bit_depth(BitDepthUattCertSpec {
                 tier: Tier::Pro,
-                dry: &dry_v,
-                target_l: &dut_out,
-                target_r: &dut_out,
-                model_l: &clean_out,
-                model_r: &clean_out,
+                dry: dry_aligned,
+                target_l: dut_aligned,
+                target_r: dut_aligned,
+                model_l: clean_aligned,
+                model_r: clean_aligned,
                 bit_depth: cap_depth,
                 analog_floor_rms: 0.0,
                 sample_rate_hz: f64::from(sr),
@@ -702,12 +728,12 @@ fn test_trainer_multi_sample_rate_and_5_bit_depth_device_certification() {
 
             if fx_depth == FixtureBitDepth::Int12 {
                 // Genuine +2.5 dB gain mismatch must STILL be rejected even with 12-bit noise qualification!
-                let bad_model: Vec<f64> = clean_out.iter().map(|&v| v * 1.3335).collect();
+                let bad_model: Vec<f64> = clean_aligned.iter().map(|&v| v * 1.3335).collect();
                 let bad_cert = certify_uatt_with_bit_depth(BitDepthUattCertSpec {
                     tier: Tier::Pro,
-                    dry: &dry_v,
-                    target_l: &dut_out,
-                    target_r: &dut_out,
+                    dry: dry_aligned,
+                    target_l: dut_aligned,
+                    target_r: dut_aligned,
                     model_l: &bad_model,
                     model_r: &bad_model,
                     bit_depth: cap_depth,

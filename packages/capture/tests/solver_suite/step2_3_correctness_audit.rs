@@ -626,6 +626,10 @@ fn test_strided_bezout_gram_inner_product_consistency() {
 #[test]
 fn test_48k_window_lifting_selects_broadband_segment() {
     // verify[train.pipeline.physics-probe]
+    use dnam_capture::realign_fractional_kaiser64;
+    use dnam_capture::solver::{
+        build_v3_causal_probe_excitation, estimate_v3_causal_deadtime_and_polarity,
+    };
     use dnam_capture::stimulus::waveforms::{
         deterministic_seed_256, synthesize_a5_musical_transient_coreset,
     };
@@ -637,18 +641,9 @@ fn test_48k_window_lifting_selects_broadband_segment() {
     let (dry_48k, _) = synthesize_a5_musical_transient_coreset(&seed, 48_000, 1, 48_000);
     let mut cab = Chain05PureLtiCabAndRoom::new();
     cab.reset();
-    let ctrls: Vec<f32> = cab
-        .metadata()
-        .controls
-        .iter()
-        .map(|c| c.default_norm)
-        .collect();
-    let sws: Vec<u8> = cab
-        .metadata()
-        .switches
-        .iter()
-        .map(|s| s.default_index)
-        .collect();
+    let meta = cab.metadata();
+    let ctrls: Vec<f32> = meta.controls.iter().map(|c| c.default_norm).collect();
+    let sws: Vec<u8> = meta.switches.iter().map(|s| s.default_index).collect();
     let mut out_l = vec![0.0_f32; 48_000];
     let mut out_r = vec![0.0_f32; 48_000];
     for (i, &x) in dry_48k.iter().enumerate() {
@@ -657,6 +652,22 @@ fn test_48k_window_lifting_selects_broadband_segment() {
         out_l[i] = y[0];
         out_r[i] = y[1];
     }
+    let probe: Vec<f32> = build_v3_causal_probe_excitation()
+        .iter()
+        .map(|v| v[0])
+        .collect();
+    cab.reset();
+    let probe_wet: Vec<f32> = probe
+        .iter()
+        .map(|&x| {
+            let mut y = [0.0_f32; 2];
+            cab.process_frame(&[x], &mut y, &ctrls, &sws);
+            y[0]
+        })
+        .collect();
+    let (lag, inv) = estimate_v3_causal_deadtime_and_polarity(&probe, &probe_wet);
+    let out_l = realign_fractional_kaiser64(&out_l, lag, 0.0, inv);
+    let out_r = realign_fractional_kaiser64(&out_r, lag, 0.0, inv);
     let dry_lr: Vec<[f32; 2]> = dry_48k.iter().map(|&x| [x, x]).collect();
     let wet_lr: Vec<[f32; 2]> = out_l.iter().zip(&out_r).map(|(&l, &r)| [l, r]).collect();
     let mut man48 = DnamProjManifest::default_reference();
