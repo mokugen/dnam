@@ -64,6 +64,21 @@ fn keep_expelled_fir_zero(model: &mut SonaModelF64) {
     }
 }
 
+#[inline]
+fn select_phase2c_block_len(
+    final_ti: usize,
+    use_joint: bool,
+    fast_mode: bool,
+    n: usize,
+    n_macro: usize,
+) -> usize {
+    if final_ti == 0 && !use_joint && !fast_mode {
+        n.max(1)
+    } else {
+        n_macro.max(64.min(n))
+    }
+}
+
 pub(super) fn run_phase2c_ssbroyden(
     ctx: &HybridCtx<'_>,
     model: &mut SonaModelF64,
@@ -77,7 +92,7 @@ pub(super) fn run_phase2c_ssbroyden(
     let n = ctx.pairs.aligned_len();
     let sched =
         compute_two_scale_schedule(ctx.config.sample_rate_hz, n, ctx.config.fast_threshold_stop);
-    let block_len = sched.n_macro.max(64.min(n));
+    let block_len = select_phase2c_block_len(final_ti, use_joint, ctx.fast_mode, n, sched.n_macro);
     let max_blocks = if ctx.config.max_epochs <= 1 {
         1
     } else if ctx.fast_mode {
@@ -811,5 +826,20 @@ mod tests {
         let pre_good = mk(1.5, raw_ok, 0.8);
         assert!(!is_pass2_metrics_acceptable(best_m, post_bad, false, true));
         assert!(is_pass2_metrics_acceptable(best_m, pre_good, false, true));
+
+        // Stage 0 Lite L-SSBroyden uses full sequence length outside fast_mode,
+        // and n_macro in fast_mode or upper/joint tiers.
+        assert_eq!(
+            select_phase2c_block_len(0, false, false, 120_000, 16_384),
+            120_000
+        );
+        assert_eq!(
+            select_phase2c_block_len(0, false, true, 120_000, 16_384),
+            16_384
+        );
+        assert_eq!(
+            select_phase2c_block_len(1, true, false, 120_000, 16_384),
+            16_384
+        );
     }
 }

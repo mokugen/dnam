@@ -482,7 +482,7 @@ pub(super) fn polish_stage0_lite_with_ssbroyden(
 ) -> Result<bool, TrainError> {
     let mut lite_cfg = ctx.config;
     lite_cfg.max_epochs = 8;
-    lite_cfg.ssbroyden_block_iters = ctx.config.ssbroyden_block_iters.min(12);
+    lite_cfg.ssbroyden_block_iters = ctx.config.ssbroyden_block_iters.min(16);
     lite_cfg.use_progressive_matryoshka = false;
     let lite_ctx = HybridCtx {
         config: lite_cfg,
