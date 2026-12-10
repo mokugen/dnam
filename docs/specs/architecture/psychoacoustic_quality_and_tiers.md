@@ -69,6 +69,12 @@ For every scalar or vector perceptual feature $d$, its empirical pairwise-max ha
 
 All floor-regularized log-envelopes anchor to one active perceptual floor $\epsilon_{\mathrm{floor}}^2 = \max(10^{-8} \mathrm{RMS}_{\mathrm{act}}^2, \sigma_{\mathrm{noise}}^2)$ (-80 dB relative to active target RMS), eliminating ad-hoc silence-gap masking rules. Deterministic devices yield $d_{\mathrm{rep}} = 0$ and $\gamma_{\mathrm{phase}}^2 = 1.0$, whereas chaotic fuzzes and free-running modulators relax phase lock automatically while enforcing full tonal, waveshape, dynamic, modulation, and stereo fidelity.
 
+For Domain 3 envelope dynamics, each ERBlet frame anchors to a simultaneous broadband masking floor combining the static floor with -45 dB relative to the instantaneous 20 ms stereo target broadband mean-square power $P_{\mathrm{bb,tgt}}[m]$ sampled on the 4 ms frame grid:
+
+$$\epsilon_{\mathrm{dyn}}(b, m) = \max\left(\epsilon_{\mathrm{floor}}^2, 10^{-4.5} P_{\mathrm{bb,tgt}}[m]\right) \cdot \frac{N_{\mathrm{fft}}}{M_b}$$
+
+Silent target passages retain the exact -80 dB static floor for gate and ringing leak detection, while loud narrowband sweeps avoid double-counting sub-threshold chirp aliases already governed by Domain 8.
+
 ### 1.3 Eight Orthogonal Perceptual Domains
 
 `r[qual.uatt.eight-domains]`
@@ -79,7 +85,7 @@ Every applicable output channel $c$ is evaluated independently across eight orth
 | :--- | :--- | :--- |
 | **1. Spectral Balance × Level** | `LTAS_max`, `Tone_Zone[0..4]` (dB) | Global 36-ERB max deviation (`LTAS_max`) plus ERB RMS deviations segmented by dry 20 ms RMS into Zone 0 (< -30 dB Gate/Tail), Zone 1 (-30..-18 dB Quiet/Breakup), Zone 2 (-18..-6 dB Nominal), and Zone 3 (> -6 dB Peaks). |
 | **2. Harmonics & Waveshape Integrity** | `Harm_Fine` (dB), 5-View `Skew_amp` & `Skew_slope` | Narrowband RMS error on strongly excited harmonic groups (> -30 dB rel peak) plus active-sample (`Zone >= 1`) signed amplitude skewness `S_amp(v) = mu_3(v)/sigma(v)^3` and sample-difference slope skewness `S_slope(v) = mu_3(Delta v)/sigma(Delta v)^3` across fullband plus 4 uniform ~3.3-oct `C¹` log-registers (`[20-250, 120-1500, 600-6000, 2400-min(20_000, 0.48 fs)] Hz` via 2 paired IFFTs). |
-| **3. Dynamics & Transient Punch** | `Dyn_env`, `Crest_err` (dB) | Native ERBlet log-envelope RMS excess over repeat floor (`Dyn_env`) plus Zone-3 99.9%-ile-to-RMS peak crest factor error (`Crest_err`, detecting limiter rounding and equal-magnitude allpass dispersion). |
+| **3. Dynamics & Transient Punch** | `Dyn_env`, `Crest_err` (dB) | Native ERBlet log-envelope RMS excess over repeat and simultaneous broadband masking floor (`Dyn_env`) plus Zone-3 99.9%-ile-to-RMS peak crest factor error (`Crest_err`, detecting limiter rounding and equal-magnitude allpass dispersion). |
 | **4. AM & Fuzz Texture** | `AM_Slow`, `AM_Rough` (dB), `AM_SkewBisp` | Input-referenced transfer envelope `G_b[m]` across 12 half-octave bands (edges `[0.75, 1.5, 2.5, 4, 5.5, 8, 11.5, 16, 24, 36, 54, 85, 150] Hz` up to `min(150 Hz, 0.45 f_{s,b})`; 0.75..16 Hz `AM_Slow`, 16..150 Hz `AM_Rough`) via 1D FFT `A[k]` (`0.5 * RMS + 0.5 * max_band`), paired on macro windows (>= 16,384 frames) with Phase-Invariant Diagonal Bispectrum `Re(A[k]^2 * conj(A[2k])) / M^3`. |
 | **5. Pitch, Tuning & Sweep Motion** | `FM_Detune`, `FM_Vib` (cents), `Spin ±` (dB-eq) | Energy-weighted instantaneous frequency deviation `1200 * log2(f_inst / fc)` cents across excited bands (120 Hz..6 kHz, `FM_Detune`), 1..16 Hz FM modulation spectrum (`FM_Vib`), and signed antisymmetric temporal cross-flux `sgn(F) * sqrt(\|F\|)` across adjacent ERB pairs and lags 12 / 28 / 60 ms (`Spin ±`). |
 | **6. Stereo Spatial Field** | `IC`, `Tail_IC`, `IPD/ITD`, `ILD`, `ILD_mod` | 25 ms smoothed `\|C_LR\|/sqrt(P_L P_R)` globally (`IC`) and inside Zone 0 (`Tail_IC`), normalized complex cross-coherence `(C_LR_re, C_LR_im) / sqrt(P_L P_R)` (`IPD/ITD`), active mean `ILD`, and 0.75..32 Hz instantaneous `ILD_mod`. |
