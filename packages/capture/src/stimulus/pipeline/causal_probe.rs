@@ -186,7 +186,7 @@ pub fn estimate_v3_causal_deadtime_and_polarity(dry: &[f32], wet: &[f32]) -> (f6
                         break;
                     }
                     let dv = f64::from(prev) - dc;
-                    if dv * s10 > 0.0 && dv.abs() > 1.0e-4 * wet_ac_peak {
+                    if dv * s10 > 0.0 && dv.abs() > 2.0e-2 * wet_ac_peak {
                         t -= 1;
                     } else {
                         break;
@@ -657,5 +657,33 @@ mod tests {
             (tau_ap - 24.0).abs() <= 2.0,
             "16-stage all-pass + 24 must stay within 2 samples of 24, got {tau_ap}"
         );
+
+        // 5. Linear-phase impulse with early alternating pre-ringing and a ~0.5% / ~1.9% same-sign
+        // pre-cursor foot at lag 36 ahead of the main impulse at lag 37: must lock at wf = 37 -> 35.
+        for foot_amp in [0.005_f64, 0.019_f64] {
+            let mut fir_pre = vec![0.0_f32; n];
+            let mut h_ir = [0.0_f64; 75];
+            h_ir[20] = -0.002;
+            h_ir[28] = 0.002;
+            h_ir[35] = -0.002;
+            h_ir[36] = foot_amp;
+            h_ir[37] = 1.0;
+            h_ir[38] = 0.25;
+            for t in 0..n {
+                let mut acc = 0.0_f64;
+                for (k, &hk) in h_ir.iter().enumerate() {
+                    if t >= k {
+                        acc += hk * f64::from(dry[t - k]);
+                    }
+                }
+                fir_pre[t] = acc as f32;
+            }
+            let (tau_pre, inv_pre) = estimate_v3_causal_deadtime_and_polarity(&dry, &fir_pre);
+            assert_eq!(
+                tau_pre, 35.0,
+                "same-sign pre-cursor foot {foot_amp} at lag 36 must stay wf=37 -> 35, got {tau_pre}"
+            );
+            assert!(!inv_pre);
+        }
     }
 }
