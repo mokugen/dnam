@@ -641,6 +641,90 @@ impl<'a> TransportExtRing<'a> {
             }
         }
     }
+
+    /// Returns a hoisted frame-slice read view resolved once outside 4-frame chunk loops.
+    #[inline(always)]
+    pub(crate) fn read_view(&self) -> ExtRingReadView<'_> {
+        let cap = self.mask + 1;
+        match self.mode {
+            ExtStorageMode::None => ExtRingReadView::None,
+            ExtStorageMode::Fp16 => {
+                let (chunks, _) = self.fp16_buf.as_slice().as_chunks::<4>();
+                if let Some(frames) = chunks.get(..cap) {
+                    ExtRingReadView::Fp16 {
+                        frames,
+                        mask: self.mask,
+                    }
+                } else {
+                    ExtRingReadView::Short
+                }
+            }
+            ExtStorageMode::F32 => {
+                let (chunks, _) = self.f32_buf.as_slice().as_chunks::<4>();
+                if let Some(frames) = chunks.get(..cap) {
+                    ExtRingReadView::F32 {
+                        frames,
+                        mask: self.mask,
+                    }
+                } else {
+                    ExtRingReadView::Short
+                }
+            }
+        }
+    }
+
+    /// Returns a hoisted frame-slice write view resolved once outside 4-frame chunk loops.
+    #[inline(always)]
+    pub(crate) fn write_view(&mut self) -> ExtRingWriteView<'_> {
+        let cap = self.mask + 1;
+        match self.mode {
+            ExtStorageMode::None => ExtRingWriteView::None,
+            ExtStorageMode::Fp16 => {
+                let (chunks, _) = self.fp16_buf.as_mut_slice().as_chunks_mut::<4>();
+                if let Some(frames) = chunks.get_mut(..cap) {
+                    ExtRingWriteView::Fp16 {
+                        frames,
+                        mask: self.mask,
+                    }
+                } else {
+                    ExtRingWriteView::Short
+                }
+            }
+            ExtStorageMode::F32 => {
+                let (chunks, _) = self.f32_buf.as_mut_slice().as_chunks_mut::<4>();
+                if let Some(frames) = chunks.get_mut(..cap) {
+                    ExtRingWriteView::F32 {
+                        frames,
+                        mask: self.mask,
+                    }
+                } else {
+                    ExtRingWriteView::Short
+                }
+            }
+        }
+    }
+}
+
+/// Hoisted read-only frame view into a [`TransportExtRing`] for chunk-4 loops.
+pub(crate) enum ExtRingReadView<'a> {
+    None,
+    Short,
+    Fp16 { frames: &'a [[u16; 4]], mask: usize },
+    F32 { frames: &'a [[f32; 4]], mask: usize },
+}
+
+/// Hoisted mutable frame view into a [`TransportExtRing`] for chunk-4 loops.
+pub(crate) enum ExtRingWriteView<'a> {
+    None,
+    Short,
+    Fp16 {
+        frames: &'a mut [[u16; 4]],
+        mask: usize,
+    },
+    F32 {
+        frames: &'a mut [[f32; 4]],
+        mask: usize,
+    },
 }
 
 #[inline]

@@ -2,12 +2,15 @@
 //! host write-lock hold stepping for [`super::TransportQuadHotCompact`]
 //! (`ref[dsp.op-t.reader.catmull-rom]`).
 
+mod chunk4;
+mod end_chunk4;
+
 use dnam_kernels::{
-    OpTFeedbackParams, OpTFeedbackState, Q32_INV_2POW32_F32, apply_so4_even_chunk4,
-    apply_so4_even_vec4, apply_so4_odd_chunk4, apply_so4_odd_vec4, blend_catmull_rom_modulated_f32,
-    compute_freeze_r_hold_vec4, compute_op_t_mu_win_f32, eval_op_t_bspline_window_vec4,
-    eval_op_t_diagonal_window_vec4, eval_q32_quadrature_f32, scrub_and_flush_f32_bits,
-    step_op_t_feedback_vec4, step_op_t_wet_dc_stereo_f32, step_we_hold_lag, step_we_hold_lag_u16,
+    OpTFeedbackParams, OpTFeedbackState, Q32_INV_2POW32_F32, apply_so4_even_vec4,
+    apply_so4_odd_vec4, blend_catmull_rom_modulated_f32, compute_freeze_r_hold_vec4,
+    compute_op_t_mu_win_f32, eval_op_t_bspline_window_vec4, eval_op_t_diagonal_window_vec4,
+    eval_q32_quadrature_f32, scrub_and_flush_f32_bits, step_op_t_feedback_vec4,
+    step_op_t_wet_dc_stereo_f32, step_we_hold_lag, step_we_hold_lag_u16,
 };
 
 use crate::math::{MathBackend, SimdVec4, clamp_finite_f32, const_abs_f32, floor_f32, fp16_to_f32};
@@ -342,141 +345,6 @@ impl TransportQuadHotCompact {
             c_lfo,
             s_lfo,
         }
-    }
-
-    /// Causal `4`-frame Top-of-Frame delay read + window + fused `SO(4)` Schroeder batch matching
-    /// four sequential [`Self::read_top_of_frame_v_read`] calls at `0-ULP` (called before the
-    /// four End-of-Frame writes since `d_int >= 5` avoids write-before-read overlap).
-    #[inline(always)]
-    pub(crate) fn read_top_of_frame_chunk4<B: MathBackend>(
-        &mut self,
-        mut ring: QuadRingMut<'_, '_>,
-        schroeder: Option<&mut PartitionedSchroederBank<'_>>,
-        eff: &QuadEffectiveTargets,
-        runtime: &mut QuadColdRuntime,
-    ) -> [QuadTopRead; 4] {
-        if self.is_zero_ulp_hold(eff) {
-            let (c_lfo, s_lfo) = eval_lfo_quadrature_4(&runtime.lfo_phase_lanes_q32);
-            return core::array::from_fn(|_| {
-                let held_arr = self.read_held_v_read::<B>(&mut ring).to_array();
-                QuadTopRead {
-                    v_read: held_arr,
-                    r_win: held_arr,
-                    cb_v_read: held_arr,
-                    c_lfo,
-                    s_lfo,
-                }
-            });
-        }
-        let mask = (ring.cap() - 1) as u32;
-        let wr0 = self.write_ptr;
-        let c = ActiveReadConst::<B::Vec4>::from_eff_and_spans(
-            &self.ramp_spans_samples,
-            ring.cap(),
-            eff,
-        );
-        let unitary = self.is_unitary_freeze(eff);
-        let p0 = self.read_active_r_win_pair::<B>(&ring, wr0, eff, &c, runtime, !unitary);
-        let p1 = self.read_active_r_win_pair::<B>(
-            &ring,
-            wr0.wrapping_sub(1) & mask,
-            eff,
-            &c,
-            runtime,
-            !unitary,
-        );
-        let p2 = self.read_active_r_win_pair::<B>(
-            &ring,
-            wr0.wrapping_sub(2) & mask,
-            eff,
-            &c,
-            runtime,
-            !unitary,
-        );
-        let p3 = self.read_active_r_win_pair::<B>(
-            &ring,
-            wr0.wrapping_sub(3) & mask,
-            eff,
-            &c,
-            runtime,
-            !unitary,
-        );
-        let r_win_4 = [p0.0, p1.0, p2.0, p3.0];
-        let c_lfo_4 = [p0.2, p1.2, p2.2, p3.2];
-        let s_lfo_4 = [p0.3, p1.3, p2.3, p3.3];
-        if unitary {
-            let cb_opt_4 = [p0.1, p1.1, p2.1, p3.1];
-            return core::array::from_fn(|f| {
-                let r_arr = r_win_4[f].to_array();
-                QuadTopRead {
-                    v_read: r_arr,
-                    r_win: r_arr,
-                    cb_v_read: cb_opt_4[f].map_or(r_arr, |cb| cb.to_array()),
-                    c_lfo: c_lfo_4[f],
-                    s_lfo: s_lfo_4[f],
-                }
-            });
-        }
-        let has_stateful_schroeder = schroeder
-            .as_deref()
-            .is_some_and(PartitionedSchroederBank::has_active_delays);
-        let v_read_4 = if let Some(ap) = schroeder {
-            ap.step_chunk4::<B>(r_win_4, eff.cos_scat, eff.sin_scat)
-        } else {
-            let x_clean = [
-                r_win_4[0].scrub_recursive_state(),
-                r_win_4[1].scrub_recursive_state(),
-                r_win_4[2].scrub_recursive_state(),
-                r_win_4[3].scrub_recursive_state(),
-            ];
-            let x1 = apply_so4_even_chunk4(x_clean, eff.cos_scat, eff.sin_scat);
-            apply_so4_odd_chunk4(x1, eff.cos_scat, eff.sin_scat)
-        };
-        let cb_4 = if let (Some(cb0), Some(cb1), Some(cb2), Some(cb3)) = (p0.1, p1.1, p2.1, p3.1) {
-            let xc = [
-                cb0.scrub_recursive_state(),
-                cb1.scrub_recursive_state(),
-                cb2.scrub_recursive_state(),
-                cb3.scrub_recursive_state(),
-            ];
-            let x1 = apply_so4_even_chunk4(xc, eff.cos_scat, eff.sin_scat);
-            let out = apply_so4_odd_chunk4(x1, eff.cos_scat, eff.sin_scat);
-            [
-                out[0].to_array(),
-                out[1].to_array(),
-                out[2].to_array(),
-                out[3].to_array(),
-            ]
-        } else if eff.cb_tap_mask != 0 && has_stateful_schroeder {
-            let xc = [
-                r_win_4[0].scrub_recursive_state(),
-                r_win_4[1].scrub_recursive_state(),
-                r_win_4[2].scrub_recursive_state(),
-                r_win_4[3].scrub_recursive_state(),
-            ];
-            let x1 = apply_so4_even_chunk4(xc, eff.cos_scat, eff.sin_scat);
-            let out = apply_so4_odd_chunk4(x1, eff.cos_scat, eff.sin_scat);
-            [
-                out[0].to_array(),
-                out[1].to_array(),
-                out[2].to_array(),
-                out[3].to_array(),
-            ]
-        } else {
-            [
-                v_read_4[0].to_array(),
-                v_read_4[1].to_array(),
-                v_read_4[2].to_array(),
-                v_read_4[3].to_array(),
-            ]
-        };
-        core::array::from_fn(|f| QuadTopRead {
-            v_read: v_read_4[f].to_array(),
-            r_win: r_win_4[f].to_array(),
-            cb_v_read: cb_4[f],
-            c_lfo: c_lfo_4[f],
-            s_lfo: s_lfo_4[f],
-        })
     }
 
     /// Post-Convolver pure-wet tap projection (`m_tap`, quadrature AM) + Givens rotation + 5 Hz

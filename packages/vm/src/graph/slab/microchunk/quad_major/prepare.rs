@@ -22,8 +22,8 @@ use super::super::core_step::{
     advance_master_ctrl_delay_if_chunk_start, step_op_p_chunk_2x,
     step_op_p_core_with_params_opt_record,
 };
-use super::super::step_transport_end_via_slab_with_telem;
-use super::super::telemetry::{BlockTelemetry, finalize_frame_output_with_telem};
+use super::super::step_transport_end_chunk4_via_slab_with_telem;
+use super::super::telemetry::BlockTelemetry;
 
 #[derive(Clone, Copy)]
 struct CrossbarSubParams<V: dnam_kernels::KernelVec4> {
@@ -363,19 +363,9 @@ pub(in super::super) fn finish_transport_and_output_chunk4<B: GraphBackend>(
     out_r: &mut [f32],
     tel: &mut BlockTelemetry,
 ) -> Result<(), VmError> {
-    for f in 0..4 {
-        let x_tank = (dir_lr[f][0] + conv_lr[f][0], dir_lr[f][1] + conv_lr[f][1]);
-        let end = step_transport_end_via_slab_with_telem(slab, &reads_4[f], x_tank, tel)?;
-        let (ol, or) = finalize_frame_output_with_telem(
-            end.tank_lr.0,
-            end.tank_lr.1,
-            end.core_lr,
-            end.wet_lr,
-            tel,
-        );
-        out_l[f] = ol;
-        out_r[f] = or;
-    }
+    step_transport_end_chunk4_via_slab_with_telem(
+        slab, reads_4, dir_lr, conv_lr, out_l, out_r, tel,
+    )?;
     slab.lite.sample_tick = slab.lite.sample_tick.wrapping_add(4);
     Ok(())
 }

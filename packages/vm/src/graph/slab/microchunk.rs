@@ -202,6 +202,136 @@ fn step_transport_end_via_slab_with_telem<B: GraphBackend>(
     })
 }
 
+/// Quad-major 4-frame `Op-T` end-of-frame output + feedback writeback + output finalization
+/// (`0-ULP` identical to 4 sequential [`step_transport_end_via_slab_with_telem`] +
+/// [`finalize_frame_output_with_telem`] calls).
+#[inline(always)]
+fn step_transport_end_chunk4_via_slab_with_telem<B: GraphBackend>(
+    slab: &mut SonaHotSlab<'_, B>,
+    reads_4: &[[QuadTopRead; TRANSPORT_MAX_QUADS]; 4],
+    dir_lr: &[[f32; 2]; 4],
+    conv_lr: &[[f32; 2]; 4],
+    out_l: &mut [f32],
+    out_r: &mut [f32],
+    tel: &mut BlockTelemetry,
+) -> Result<(), VmError> {
+    let cold = &mut slab.cold.as_mut_slice()[0];
+    let active_q = cold.active_transport_quads.min(TRANSPORT_MAX_QUADS);
+    let quad_refs = [
+        &mut slab.lite.transport_quad0,
+        &mut slab.full_delta.transport_quad1,
+        &mut slab.pro_delta.transport_quad2,
+        &mut slab.ultra_delta.transport_quad3,
+    ];
+    let mut y_wet_4 = [[(0.0_f32, 0.0_f32); TRANSPORT_MAX_QUADS]; 4];
+    for q in 0..active_q {
+        let eff = &cold.transport_quad_eff[q];
+        let q_reads = [reads_4[0][q], reads_4[1][q], reads_4[2][q], reads_4[3][q]];
+        let q_wet = quad_refs[q].finish_post_convolver_output_chunk4::<B>(eff, &q_reads);
+        for f in 0..4 {
+            y_wet_4[f][q] = q_wet[f];
+        }
+    }
+
+    let inv_q = INV_ACTIVE_QUADS[active_q];
+    let mut sum_lr = [(0.0_f32, 0.0_f32); 4];
+    let mut mean_lr = [(0.0_f32, 0.0_f32); 4];
+    let mut x_tank_4 = [(0.0_f32, 0.0_f32); 4];
+    for f in 0..4 {
+        x_tank_4[f] = (dir_lr[f][0] + conv_lr[f][0], dir_lr[f][1] + conv_lr[f][1]);
+        let (mut sl, mut sr) = (0.0_f32, 0.0_f32);
+        for q in 0..active_q {
+            sl += y_wet_4[f][q].0;
+            sr += y_wet_4[f][q].1;
+        }
+        sum_lr[f] = (sl, sr);
+        mean_lr[f] = (sl * inv_q, sr * inv_q);
+    }
+
+    let mut sat = false;
+    for q in 0..active_q {
+        let eff = &cold.transport_quad_eff[q];
+        let q_reads = [reads_4[0][q], reads_4[1][q], reads_4[2][q], reads_4[3][q]];
+        let mut x_q_4 = x_tank_4;
+        if q > 0 {
+            let row = &cold.transport_quad_meta[q].m_series_row;
+            for f in 0..4 {
+                let (mut ser_l, mut ser_r) = (0.0_f32, 0.0_f32);
+                for (src, &y_s) in y_wet_4[f].iter().enumerate().take(q) {
+                    let w = row[src];
+                    ser_l += w * y_s.0;
+                    ser_r += w * y_s.1;
+                }
+                x_q_4[f] = (x_tank_4[f].0 + ser_l, x_tank_4[f].1 + ser_r);
+            }
+        }
+        let s_sum_4 = [
+            (
+                eff.alpha_sum_fb * mean_lr[0].0,
+                eff.alpha_sum_fb * mean_lr[0].1,
+            ),
+            (
+                eff.alpha_sum_fb * mean_lr[1].0,
+                eff.alpha_sum_fb * mean_lr[1].1,
+            ),
+            (
+                eff.alpha_sum_fb * mean_lr[2].0,
+                eff.alpha_sum_fb * mean_lr[2].1,
+            ),
+            (
+                eff.alpha_sum_fb * mean_lr[3].0,
+                eff.alpha_sum_fb * mean_lr[3].1,
+            ),
+        ];
+        let ring = resolve_quad_ring(
+            q,
+            quad_refs[q].flags,
+            &mut slab.lite.transport0_ring,
+            &mut cold.transport_ext,
+        )?;
+        sat |= quad_refs[q].step_end_of_frame_write_chunk4::<B>(
+            ring,
+            eff,
+            &q_reads,
+            x_q_4,
+            s_sum_4,
+            &mut cold.transport_quad_runtime[q],
+        );
+    }
+
+    let wet_scale = if active_q > 0 {
+        cold.transport_quad_eff[0].wet_scale
+    } else {
+        1.0
+    };
+    if sat {
+        tel.sat_flags |= saturation_flags::FP16_SATURATED;
+    }
+    let stage_dry_mix_eff = fp16_to_f32(slab.lite.tank_dry_mix_eff_fp16);
+    let g_stereo_l = fp16_to_f32(slab.lite.slot31_lr_gain_fp16[0]);
+    let g_stereo_r = fp16_to_f32(slab.lite.slot31_lr_gain_fp16[1]);
+    for f in 0..4 {
+        let (clean_xl, clean_xr) = (
+            scrub_and_flush_f32_bits(x_tank_4[f].0),
+            scrub_and_flush_f32_bits(x_tank_4[f].1),
+        );
+        let core_l = stage_dry_mix_eff * clean_xl;
+        let core_r = stage_dry_mix_eff * clean_xr;
+        let wet_l = wet_scale * sum_lr[f].0;
+        let wet_r = wet_scale * sum_lr[f].1;
+        let (ol, or) = finalize_frame_output_with_telem(
+            g_stereo_l * (core_l + wet_l),
+            g_stereo_r * (core_r + wet_r),
+            [g_stereo_l * core_l, g_stereo_r * core_r],
+            [g_stereo_l * wet_l, g_stereo_r * wet_r],
+            tel,
+        );
+        out_l[f] = ol;
+        out_r[f] = or;
+    }
+    Ok(())
+}
+
 #[inline(always)]
 fn step_post_sensory_with_reads<B: GraphBackend>(
     slab: &mut SonaHotSlab<'_, B>,
