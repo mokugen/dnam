@@ -290,18 +290,27 @@ pub fn build_disjoint_comb_schedule(
         }
     }
 
-    // Inject up to K_zoom <= 8 odd pole-zoom bins (`Law 2`) if clear of mains & squeal mask
+    // Inject up to K_zoom <= 8 odd pole-zoom bins (`Law 2`) if clear of mains, squeal mask,
+    // pedestal harmonics, and existing carriers' +/-{1,2,3}*kp modulation sidebands.
+    let kp = pedestal_bin.unwrap_or(PEDESTAL_BIN_MONO);
     let mut zoom_added = 0usize;
     for &zb in zoom_odd_bins {
         if zoom_added >= 8 {
             break;
         }
         let odd_z = if zb % 2 == 1 { zb } else { zb + 1 };
+        let hits_pedestal_harm =
+            pedestal_bin.is_some_and(|pb| (1..=5).any(|mult| odd_z == pb * mult));
+        let hits_sideband = chosen
+            .iter()
+            .any(|&c| (1..=3).any(|mult| odd_z.abs_diff(c) == mult * kp));
         if odd_z >= 5
             && odd_z <= nyq_cap
             && !is_mains_hum_bin(odd_z, sample_rate_hz, CYCLIC_WINDOW_SAMPLES)
             && !squeal_mask_bins.contains(&odd_z)
             && !chosen.contains(&odd_z)
+            && !hits_pedestal_harm
+            && !hits_sideband
         {
             chosen.push(odd_z);
             zoom_added += 1;
@@ -309,7 +318,6 @@ pub fn build_disjoint_comb_schedule(
     }
     chosen.sort_unstable();
 
-    let kp = pedestal_bin.unwrap_or(PEDESTAL_BIN_MONO);
     let mut occupied = vec![false; CYCLIC_WINDOW_SAMPLES / 2 + 1];
     if let Some(pb) = pedestal_bin {
         for mult in 1..=5 {
@@ -615,5 +623,42 @@ pub fn synthesize_cyclic_comb_frame_with_hint(
         phases,
         carrier_crest_db: crest_db as f32,
         governor_scale: gov_scale as f32,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_zoom_odd_bins_enforces_pedestal_and_sideband_disjointness() {
+        let sched = build_disjoint_comb_schedule(
+            48_000,
+            false,
+            Some(PEDESTAL_BIN_MONO),
+            &BTreeSet::new(),
+            &[95, 99, 107, 115],
+        );
+        assert!(sched.carrier_bins.contains(&91));
+        assert!(sched.carrier_bins.contains(&95));
+        assert!(!sched.carrier_bins.contains(&99));
+        assert!(!sched.carrier_bins.contains(&107));
+        assert!(!sched.carrier_bins.contains(&115));
+
+        let odd_ped = 9_usize;
+        let sched_odd_ped = build_disjoint_comb_schedule(
+            48_000,
+            false,
+            Some(odd_ped),
+            &BTreeSet::new(),
+            &[9, 27, 45],
+        );
+        for mult in 1..=5 {
+            assert!(
+                !sched_odd_ped.carrier_bins.contains(&(odd_ped * mult)),
+                "pedestal harmonic {} leaked into carrier_bins",
+                odd_ped * mult
+            );
+        }
     }
 }
