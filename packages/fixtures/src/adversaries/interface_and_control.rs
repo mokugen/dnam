@@ -878,8 +878,8 @@ mod tests {
         d2.delay_samples = f64::NAN;
         d2.set_sample_rate_hz(44_100);
         assert_eq!(d2.delay_samples, 0.0);
-        let (mut extra_out, mut main_out) = ([1.0_f32; 4], [0.0_f32; 16]);
-        let ins = [&dry[..16], &[][..]];
+        let (mut extra_out, mut main_out) = ([1.0_f32; 4], [0.0_f32; 64]);
+        let ins = [&dry[..64], &[][..]];
         let mut outs = [&mut main_out[..], &mut extra_out[..]];
         Chain01SymmetricOd::new().process_block(&ins, &mut outs, &ctrls, &[]);
         assert!(main_out.iter().any(|&v| v.abs() > 1.0e-3) && extra_out == [0.0; 4]);

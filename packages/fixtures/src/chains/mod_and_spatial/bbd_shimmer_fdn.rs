@@ -190,7 +190,7 @@ impl Chain08LongBbdEchoAnd30sShimmer {
         let bbd_delay = ((delay_ms * 1.0e-3 * fs_4x).round() as usize).clamp(16, bbd_ring_len - 16);
         let wet_mix = 0.5 * (mix_u + 1.0);
 
-        let [wet_l, wet_r] = self
+        let [out_l, out_r] = self
             .os
             .process_frame_4x(f64::from(xl), f64::from(xr), |_, ul, ur| {
                 let bbd_mask = bbd_ring_len - 1;
@@ -232,11 +232,11 @@ impl Chain08LongBbdEchoAnd30sShimmer {
 
                 let tank_l = (0.5 * (r[0] - r[2]) + 0.45 * bbd_tap).tanh();
                 let tank_r = (0.5 * (r[1] - r[3]) + 0.45 * bbd_tap).tanh();
-                [tank_l, tank_r]
+                let out_l = (1.0 - wet_mix) * ul + wet_mix * tank_l;
+                let out_r = (1.0 - wet_mix) * ur + wet_mix * tank_r;
+                [out_l, out_r]
             });
 
-        let out_l = (1.0 - wet_mix) * f64::from(xl) + wet_mix * wet_l;
-        let out_r = (1.0 - wet_mix) * f64::from(xr) + wet_mix * wet_r;
         [
             self.bit_depth.quantize_f64_to_f32(out_l),
             self.bit_depth.quantize_f64_to_f32(out_r),
@@ -373,5 +373,18 @@ mod tests {
         c8.set_sample_rate_hz(8_000);
         let (s8, e8) = c8.freeze_window.unwrap();
         assert!(s8 < e8);
+
+        // Verify dry-only (`mix_u = -1.0`) matches linear Oversampler4xF64 latency without a 37-sample comb notch.
+        let mut c8_dry = Chain08LongBbdEchoAnd30sShimmer::default();
+        let mut imp = vec![0.0_f32; 96];
+        imp[0] = 0.8;
+        let (dry_only_l, _) = run_stereo_block(&mut c8_dry, &imp, &imp, &[0.0, 0.0, -1.0], &[0]);
+        let (peak_idx, &peak_val) = dry_only_l
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+            .unwrap();
+        assert_eq!(peak_idx, crate::chains::OVERSAMPLER_4X_LATENCY_1X);
+        assert!(peak_val > 0.75, "dry-only impulse peak={peak_val}");
     }
 }
