@@ -44,7 +44,7 @@ pub(super) fn explore_phase2a_candidates(
     {
         2
     } else {
-        4
+        5
     };
     let explore_n = cands.len().min(top_k.min(explore_cap));
     let sched = compute_two_scale_schedule(

@@ -1,7 +1,9 @@
 //! Phase 2A generic Sobol/log-spaced prescreening and Top-K diverse basin selection
 //! (`ref[train.pipeline.backbone-trajectory-opt]`, `REQ-1.9`).
 
+mod polish;
 mod seeds;
+mod select;
 
 use crate::error::TrainError;
 use crate::gpu::abi::{PrescreenUniforms, TILE_FRAMES};
@@ -18,8 +20,7 @@ use super::varpro_sync::{VarProSyncCtx, materialize_tier_view, refresh_tier_read
 pub use seeds::generate_generic_sobol_seeds;
 pub(super) use seeds::{
     build_clean_broadband_polyadaa_candidate, generate_generic_sobol_seeds_with_offset,
-    init_universal_multiscale_core_quads, seed_feature_vec, seed_pass1_inert_defaults,
-    unpack_prescreen_seed,
+    init_universal_multiscale_core_quads, seed_pass1_inert_defaults, unpack_prescreen_seed,
 };
 
 #[inline]
@@ -156,47 +157,7 @@ pub(super) fn prescreen_top_k_diverse_with_options(
         .collect();
     ranked.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
 
-    let mut chosen_seeds = Vec::with_capacity(k_keep);
-    chosen_seeds.push(ranked[0].0);
-    let pool_cap = (k_keep * 6).clamp(16.min(n_seeds), n_seeds);
-    let best_raw = ranked[0].1.max(1.0e-6);
-    while chosen_seeds.len() < k_keep {
-        let mut best_pick = None;
-        let mut best_obj = f64::INFINITY;
-        for &(s_idx, raw_score) in ranked.iter().take(pool_cap) {
-            if chosen_seeds.contains(&s_idx) {
-                continue;
-            }
-            let f_cand = seed_feature_vec(&seed_table, s_idx);
-            let min_dist = chosen_seeds
-                .iter()
-                .map(|&sel| {
-                    let f_sel = seed_feature_vec(&seed_table, sel);
-                    f_cand
-                        .iter()
-                        .zip(&f_sel)
-                        .map(|(a, b)| (a - b) * (a - b))
-                        .sum::<f64>()
-                        .sqrt()
-                })
-                .fold(f64::INFINITY, f64::min);
-            let rel_raw = if raw_score.is_finite() {
-                raw_score / best_raw
-            } else {
-                1.0e6
-            };
-            let obj = rel_raw - 0.15 * min_dist;
-            if obj < best_obj {
-                best_obj = obj;
-                best_pick = Some(s_idx);
-            }
-        }
-        if let Some(pick) = best_pick {
-            chosen_seeds.push(pick);
-        } else {
-            break;
-        }
-    }
+    let chosen_seeds = select::select_diverse_top_k_seeds(&seed_table, n_seeds, &ranked, k_keep);
 
     let eval_ti = if config.use_progressive_matryoshka && config.active_quads > 4 {
         0
@@ -206,11 +167,7 @@ pub(super) fn prescreen_top_k_diverse_with_options(
     let target_ti = tier_index_for_quads(config.active_quads.clamp(1, 10));
     let sync_top = eval_ti == target_ti;
     let q_count = TIER_QUADS[eval_ti];
-    let m = if config.use_progressive_matryoshka && config.active_quads > 4 {
-        n.min(2_048)
-    } else {
-        n.min(4_096)
-    };
+    let m = n.min(4_096);
     let win_start = pick_representative_window_start(&pairs.in_l[..n], &pairs.in_r[..n], m);
     let win_end = win_start + m;
     let prefix_warmup = config.warmup_frames.min(m / 4);
@@ -263,9 +220,12 @@ pub(super) fn prescreen_top_k_diverse_with_options(
             prefix_pairs.in_r,
             q_count,
         )?;
-        let loss = prefix_loss
+        let mut loss = prefix_loss
             .eval_and_adjoint(&pred_l, &pred_r, &w0, None, None)?
             .total;
+        if loss.is_finite() {
+            loss = polish::polish_prescreen_svf_drive(&ctx, &mut cand, eval_ti, sync_top, loss)?;
+        }
         Ok(PrescreenCandidate {
             model: cand,
             seed_index,
@@ -530,6 +490,15 @@ pub(super) fn prescreen_top_k_diverse_with_options(
             out.truncate(k_keep);
         }
     } else {
+        let mut seen_seeds = Vec::with_capacity(out.len());
+        out.retain(|cand| {
+            if seen_seeds.contains(&cand.seed_index) {
+                false
+            } else {
+                seen_seeds.push(cand.seed_index);
+                true
+            }
+        });
         out.truncate(k_keep);
     }
     if let Some(cs) = clean_sense_kept
@@ -544,6 +513,53 @@ pub(super) fn prescreen_top_k_diverse_with_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_prescreen_top_k_diverse_covers_all_four_topologies_at_4k_window() {
+        let runner = TrainRunner::cpu();
+        let sr = 48_000.0_f64;
+        let n = 8_192_usize;
+        let in_l: Vec<f64> = (0..n)
+            .map(|t| {
+                let s = (t as f64) / sr;
+                0.30 * (core::f64::consts::TAU * 220.0 * s).sin()
+                    + 0.25 * (core::f64::consts::TAU * 1_100.0 * s).cos()
+                    + 0.15 * (core::f64::consts::TAU * 3_400.0 * s).sin()
+            })
+            .collect();
+        let in_r = in_l.clone();
+        let tgt_l: Vec<f64> = in_l.iter().map(|&x| (2.5 * x).tanh() * 0.6).collect();
+        let tgt_r = tgt_l.clone();
+        let pairs = StereoTrainingPairs {
+            in_l: &in_l,
+            in_r: &in_r,
+            target_l: &tgt_l,
+            target_r: &tgt_r,
+        };
+        let mut base = SonaModelF64::new(sr);
+        base.active_fir_taps = 32;
+        let cfg = Pass2OptConfig {
+            sample_rate_hz: sr,
+            use_progressive_matryoshka: true,
+            active_quads: 10,
+            warmup_frames: 64,
+            ..Pass2OptConfig::default()
+        };
+        let out = prescreen_top_k_diverse(&runner, &base, pairs, cfg, 5, None).unwrap();
+        assert!(
+            out.len() >= 5,
+            "expected at least 5 candidates, got {}",
+            out.len()
+        );
+        for topo in 0..4_usize {
+            assert!(
+                out.iter()
+                    .any(|c| c.seed_index < 10_000 && c.seed_index % 4 == topo),
+                "expected filter topology {topo} in prescreen outputs, got {:?}",
+                out.iter().map(|c| c.seed_index).collect::<Vec<_>>()
+            );
+        }
+    }
 
     #[test]
     fn test_prescreen_top_k_diverse_selection_and_pass1_baseline_preservation() {

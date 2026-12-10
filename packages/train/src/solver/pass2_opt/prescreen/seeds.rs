@@ -36,10 +36,11 @@ pub(in crate::solver::pass2_opt) fn generate_generic_sobol_seeds_with_offset(
     let mut seeds = Vec::with_capacity(count * PRESCREEN_SEED_PARAM_STRIDE);
     for i in 0..count {
         let seq_idx = seed_offset.saturating_add(i).saturating_add(1);
-        let u0 = van_der_corput(seq_idx, 2);
-        let u1 = van_der_corput(seq_idx, 3);
-        let u2 = van_der_corput(seq_idx, 5);
-        let u3 = van_der_corput(seq_idx, 7);
+        let per_topo = seed_offset.saturating_add(i) / 4 + 1;
+        let u0 = van_der_corput(per_topo, 2);
+        let u1 = van_der_corput(per_topo, 3);
+        let u2 = van_der_corput(per_topo, 5);
+        let u3 = van_der_corput(per_topo, 7);
         let fc_hz = 40.0 * (12_000.0 / 40.0_f64).powf(u0);
         let fc_ratio = (fc_hz / sr).clamp(1.0e-4, 0.45) as f32;
         let q_val = (0.5 + 1.5 * u1) as f32;
@@ -371,7 +372,7 @@ pub(in crate::solver::pass2_opt) fn unpack_prescreen_seed(
     q0.tone_dir = [f64::from(s[5]); 4];
     q0.lru_alpha_rel = [f64::from(s[6]); 4];
     q0.lru_alpha_atk = [f64::from(s[7]); 4];
-    q0.lru_kappa = [f64::from(s[8]); 4];
+    q0.lru_kappa = [0.0; 4];
     q0.lru_duhem_gamma = [f64::from(s[9]); 4];
     q0.lru_signed_mix = [f64::from(s[10]); 4];
     q0.lru_stereo_link = [f64::from(s[11]); 4];
@@ -480,7 +481,7 @@ mod tests {
             assert_eq!(q.se_w_sq, [0.25; 4], "q{qi} se_w_sq");
             assert_eq!(q.se_d_bus, [0.0; 4], "q{qi} se_d_bus");
             assert_eq!(q.out_gain, [1.0; 4], "q{qi} out_gain");
-            if (1..=3).contains(&qi) {
+            if qi <= 3 {
                 assert_eq!(q.lru_kappa, [0.0; 4], "q{qi} lru_kappa");
             }
             if qi >= 1 {
@@ -568,7 +569,11 @@ mod tests {
         let row = |idx: usize| {
             &tbl[idx * PRESCREEN_SEED_PARAM_STRIDE..(idx + 1) * PRESCREEN_SEED_PARAM_STRIDE]
         };
-        // i % 4 == 0: Mixed broadband shelf
+        // i % 4 == 0: Mixed broadband shelf; u0..u3 are de-aliased per topology (0..4 share fc/drive).
+        assert_eq!(row(0)[0], row(1)[0]);
+        assert_eq!(row(0)[0], row(2)[0]);
+        assert_eq!(row(0)[0], row(3)[0]);
+        assert_eq!(row(0)[14], row(3)[14]);
         assert_eq!(row(0)[2], 0.25);
         assert_eq!(row(0)[4], 0.15);
         assert_eq!(row(4)[2], 0.25);
