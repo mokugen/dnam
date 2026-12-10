@@ -642,15 +642,12 @@ pub(super) fn step_op_p_chunk_2x<B: GraphBackend>(
         .hilbert
         .step_chunk_sub8::<B::Vec4>(dc_lr, &mut slab.cold.as_mut_slice()[0].rem_hist);
     *iq_out = iq_8;
+    let feats_8 = slab
+        .lite
+        .t1
+        .step_chunk_sub8::<B::Vec4>(&iq_8, t1_params_clamped);
     for s in 0..8 {
-        let feat8 = slab.lite.t1.step_stereo_preclamped(
-            iq_8[s][0],
-            iq_8[s][1],
-            iq_8[s][2],
-            iq_8[s][3],
-            t1_params_clamped,
-        );
-        feat_out[s] = project_t1_plus_feat_to_4lanes(feat8, t1_params_clamped);
+        feat_out[s] = project_t1_plus_feat_to_4lanes(feats_8[s], t1_params_clamped);
     }
 }
 
@@ -792,5 +789,41 @@ mod tests {
             }
         }
         assert!(seen.iter().all(|&v| v));
+    }
+
+    #[test]
+    fn test_t1_plus_step_chunk_sub8_default_backend_0ulp() {
+        use crate::math::{DefaultMathBackend, MathBackend};
+        use dnam_kernels::T1PlusKernel;
+
+        let params = T1PlusParams {
+            pole_trk: 0.55,
+            pole_env_dc: 0.9,
+            pole_sub: 0.72,
+            alpha_oct: 0.85,
+            beta_oc2: 0.65,
+            stereo_mix: 0.5,
+            sub_band_mix: 0.25,
+        }
+        .clamped();
+        let iq_8 = [
+            [0.0, 0.0, -0.0, 0.0],
+            [-0.85, 0.25, -0.8, 0.3],
+            [-0.9, -0.35, -0.85, -0.4],
+            [0.75, -0.45, 0.7, -0.5],
+            [0.6, 0.55, 0.65, 0.5],
+            [-0.95, 0.4, -0.9, 0.35],
+            [-0.95, -0.45, -0.9, -0.4],
+            [0.0, 0.0, 0.0, 0.0],
+        ];
+        let mut k_seq = T1PlusKernel::new();
+        let mut k_simd = T1PlusKernel::new();
+        let got =
+            k_simd.step_chunk_sub8::<<DefaultMathBackend as MathBackend>::Vec4>(&iq_8, &params);
+        for (s, iq) in iq_8.iter().enumerate() {
+            let exp = k_seq.step_stereo_preclamped(iq[0], iq[1], iq[2], iq[3], &params);
+            assert_eq!(got[s].map(f32::to_bits), exp.map(f32::to_bits));
+        }
+        assert_eq!(k_simd, k_seq);
     }
 }
