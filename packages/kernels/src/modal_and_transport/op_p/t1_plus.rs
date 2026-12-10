@@ -5,6 +5,8 @@
 //! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, zero `FDIV`/`FSQRT`/`IDIV`/`libm`,
 //! and `spirv-unknown-naga-wgsl`-clean.
 
+mod chunk;
+
 use crate::simd::{
     DC_BLOCKER_5HZ_48K_F32, IEEE754_F32_RSQRT_SEED, MAX_PARALRU_R_F32, canonicalize_zero_f32_bits,
     const_abs_f32, const_dc_blocker_pole_bits, flush_subnormal_f32_bits, scrub_and_flush_f32_bits,
