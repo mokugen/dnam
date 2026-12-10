@@ -734,8 +734,20 @@ mod tests {
             assert_eq!(ov_a.fir_l, ov_b.fir_l);
             assert_eq!(ov_a.fir_r, ov_b.fir_r);
             let view_a = materialize_tier_view(&model, ti);
-            assert_eq!(view_a.w_ro[..40], lower_views_before[ti].w_ro[..40]);
-            assert_eq!(view_a.fir_l[..128], lower_views_before[ti].fir_l[..128]);
+            let active_rows = TIER_QUADS[ti] * 4;
+            let active_taps = view_a.active_fir_taps;
+            assert_eq!(
+                view_a.w_ro[..active_rows],
+                lower_views_before[ti].w_ro[..active_rows]
+            );
+            assert_eq!(
+                view_a.fir_l[..active_taps],
+                lower_views_before[ti].fir_l[..active_taps]
+            );
+            assert_eq!(
+                view_a.fir_r[..active_taps],
+                lower_views_before[ti].fir_r[..active_taps]
+            );
         }
     }
 
