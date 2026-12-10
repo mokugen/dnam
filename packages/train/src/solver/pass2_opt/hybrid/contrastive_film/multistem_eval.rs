@@ -213,7 +213,7 @@ pub(crate) fn eval_multistem_film_and_grad(
         let (pre, base_in) =
             eval_stem_pre_core(spec.runner, spec.model, stem.in_l, stem.in_r, q_opt)?;
         packed_base_in.extend_from_slice(&base_in);
-        let q1x = apply_film_to_quads(&spec.model.core_quads, spec.film, s, q_opt);
+        let q1x = apply_film_to_quads(spec.model.core_quads.as_slice(), spec.film, s, q_opt);
         let mut qcore = Vec::with_capacity(q_opt);
         for (q, quad1x) in q1x.iter().enumerate() {
             let block_idx = SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL[q].0 as u32;
@@ -349,7 +349,7 @@ pub(crate) fn eval_multistem_film_and_grad(
             finalize_core_quad_zoh(&stem_quads_1x[s][q], rho_core, &mut g_quads_s[q]);
         }
         accumulate_film_quad_grads(
-            &spec.model.core_quads,
+            spec.model.core_quads.as_slice(),
             spec.film,
             s,
             q_opt,
@@ -455,7 +455,7 @@ pub(crate) fn eval_multistem_audio_losses_only(
     for (s, stem) in stems.iter().enumerate() {
         let (pre, base_in) = eval_stem_pre_core(runner, model, stem.in_l, stem.in_r, q_opt)?;
         packed_base_in.extend_from_slice(&base_in);
-        let q1x = apply_film_to_quads(&model.core_quads, film, s, q_opt);
+        let q1x = apply_film_to_quads(model.core_quads.as_slice(), film, s, q_opt);
         for (q, quad1x) in q1x.iter().enumerate() {
             let block_idx = SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL[q].0 as u32;
             let qc = quad1x.rescaled_for_rho(rho_core);

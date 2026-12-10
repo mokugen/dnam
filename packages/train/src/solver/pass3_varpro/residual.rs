@@ -56,7 +56,7 @@ fn solve_linear_residual_base_model(
     let mut m_lin = pre_nl.clone();
     m_lin.w_ro = [[0.0; 12]; 40];
     m_lin.tier_overrides = [None, None, None, None];
-    for q in &mut m_lin.core_quads {
+    for q in m_lin.core_quads.iter_mut() {
         q.tone_lp = [0.0; 4];
         q.tone_bp = [0.0; 4];
         q.tone_hp = [0.0; 4];

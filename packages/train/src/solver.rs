@@ -331,7 +331,7 @@ pub fn solve_sona_model_with_pass1(
         None
     };
 
-    model.control_bus = control_bus.clone();
+    model.control_bus = control_bus.clone().map(Box::new);
 
     // Pass 5: `.dnam-bin` emit + LUFS calibration + Phase-2/3 final certification + 4-metric check.
     let pass5_pairs = model::StereoTrainingPairs {

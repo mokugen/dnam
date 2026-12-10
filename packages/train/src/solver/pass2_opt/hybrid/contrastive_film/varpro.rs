@@ -139,7 +139,7 @@ pub(crate) fn refresh_multistem_varpro(
     for (s, stem) in stems.iter().enumerate() {
         let (pre, base_in) = eval_stem_pre_core(runner, &base_view, stem.in_l, stem.in_r, q_count)?;
         packed_base_in.extend_from_slice(&base_in);
-        let q1x = apply_film_to_quads(&base_view.core_quads, film, s, q_count);
+        let q1x = apply_film_to_quads(base_view.core_quads.as_slice(), film, s, q_count);
         for (q, quad1x) in q1x.iter().enumerate() {
             let block_idx = SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL[q].0 as u32;
             let qc = quad1x.rescaled_for_rho(rho_core);

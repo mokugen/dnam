@@ -144,7 +144,7 @@ pub(super) fn clamp_model_stability_bounds(model: &mut SonaModelF64, crossbar_co
     for t in &mut model.tier_gain_trim {
         *t = sanitize_clamp(*t, 0.0625, 16.0, 1.0);
     }
-    for tile in &mut model.tiles {
+    for tile in model.tiles.iter_mut() {
         for s in 0..4 {
             for d in 0..4 {
                 tile.w_odd_4x4[s][d] = sanitize_clamp(tile.w_odd_4x4[s][d], -8.0, 8.0, 0.0);
@@ -408,7 +408,7 @@ pub fn snap_non_readout_fp16(model: &mut SonaModelF64) {
         }
     }
 
-    for tile in &mut model.tiles {
+    for tile in model.tiles.iter_mut() {
         for s in 0..4 {
             for d in 0..4 {
                 tile.w_odd_4x4[s][d] = snap_f32(tile.w_odd_4x4[s][d], -8.0, 8.0, 0.0);
@@ -626,7 +626,7 @@ mod tests {
     #[test]
     fn test_snap_model_fp16_preserves_rect_sign_masks_blocks13_and_is_idempotent() {
         let mut model = SonaModelF64::new(48_000.0);
-        for q in &mut model.core_quads {
+        for q in model.core_quads.iter_mut() {
             q.svf_k_nl = [1.234_567, 2.5, 0.125, 19.0];
         }
         model.core_quads[0].wavefolder_mix = [0.0, 0.33333, 0.77777, 1.5];

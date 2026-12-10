@@ -35,7 +35,7 @@ pub(super) fn build_pure_linear_view(base_view: &SonaModelF64) -> SonaModelF64 {
     let mut lin = base_view.clone();
     zero_nonlinear_readouts(&mut lin);
     lin.w_ro = [[0.0; 12]; 40];
-    for q in &mut lin.core_quads {
+    for q in lin.core_quads.iter_mut() {
         q.tone_lp = [0.0; 4];
         q.tone_bp = [0.0; 4];
         q.tone_hp = [0.0; 4];

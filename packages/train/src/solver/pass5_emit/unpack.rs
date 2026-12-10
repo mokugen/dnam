@@ -372,7 +372,7 @@ pub fn decode_dnam_bin_to_model(dnam_bin: &[u8]) -> Result<SonaModelF64, TrainEr
         })
         .map_or(0, |idx| idx + 1);
 
-    model.stage_latent_mods = SonaStageLatentModsF64::decode_from_wires(a0, view.arena3);
+    *model.stage_latent_mods = SonaStageLatentModsF64::decode_from_wires(a0, view.arena3);
 
     if !view.control_descriptors.is_empty() {
         model.control_audit = Some(Phase1ClampOutput {
@@ -416,7 +416,7 @@ pub fn decode_dnam_bin_to_model(dnam_bin: &[u8]) -> Result<SonaModelF64, TrainEr
                     .any(|v| v.get() != 0)
         });
     if has_cb {
-        model.control_bus = Some(Cp1WireBundle {
+        model.control_bus = Some(Box::new(Cp1WireBundle {
             arena0_cb: *cb,
             arena3_cb: view
                 .arena3
@@ -425,7 +425,7 @@ pub fn decode_dnam_bin_to_model(dnam_bin: &[u8]) -> Result<SonaModelF64, TrainEr
             cp1_overflow: view.cp1_overflow.to_vec(),
             contributor_count: inline_cnt.max(view.control_descriptors.len()),
             distinct_controls: view.control_descriptors.len(),
-        });
+        }));
     }
 
     Ok(model)
@@ -581,14 +581,14 @@ mod tests {
         )
         .unwrap();
 
-        model.control_bus = Some(Cp1WireBundle {
+        model.control_bus = Some(Box::new(Cp1WireBundle {
             arena0_cb: a0_cb,
             arena3_cb: a3_cb,
             tsyn: Vec::new(),
             cp1_overflow: ov,
             contributor_count: 0,
             distinct_controls: 0,
-        });
+        }));
 
         let bin1 = encode_model_to_dnam_bin(&model, Pass5EmitConfig::default()).unwrap();
         let view1 = DnamBinView::parse(&bin1).unwrap();

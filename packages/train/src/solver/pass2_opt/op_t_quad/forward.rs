@@ -595,14 +595,14 @@ mod tests {
         let mut model_bound = SonaModelF64::new(sr);
         model_bound.direct_s2_u_gain = [1.0, 1.0];
         model_bound.tank_dry_mix = 0.0;
-        model_bound.control_bus = Some(Cp1WireBundle {
+        model_bound.control_bus = Some(Box::new(Cp1WireBundle {
             arena0_cb: a0_cb,
             arena3_cb: a3_cb,
             tsyn: Vec::new(),
             cp1_overflow: overflow,
             contributor_count: 0,
             distinct_controls: 0,
-        });
+        }));
         let tb = &mut model_bound.transport_quads[0];
         tb.delay_samples = [21.5, 31.25, 41.75, 53.5];
         tb.g_loop = -0.65;
@@ -675,14 +675,14 @@ mod tests {
             ];
             a0_cb.lfo_skew_fp16 = [U16::new(f32_to_fp16(0.35)), U16::new(f32_to_fp16(-0.40))];
             a0_cb.tank_dry_mix_fp16 = U16::new(f32_to_fp16(0.25));
-            model.control_bus = Some(Cp1WireBundle {
+            model.control_bus = Some(Box::new(Cp1WireBundle {
                 arena0_cb: a0_cb,
                 arena3_cb: Arena3ControlBusWire::new_zeroed(),
                 tsyn: Vec::new(),
                 cp1_overflow: Vec::new(),
                 contributor_count: 0,
                 distinct_controls: 0,
-            });
+            }));
 
             let delays = [
                 [46.0, 52.0, 59.0, 67.0],

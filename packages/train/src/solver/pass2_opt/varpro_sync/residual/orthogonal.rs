@@ -130,7 +130,7 @@ fn build_orthogonal_core_lanes(
             base_view.clone()
         });
         if use_pre_conv {
-            unit_view.core_quads = base_view.core_quads;
+            *unit_view.core_quads = *base_view.core_quads;
             unit_view.direct_s2_u_gain = [0.0; 2];
             unit_view.direct_s2_hp_gain = [0.0; 2];
             unit_view.pre_conv_u_gain = [0.0; 2];

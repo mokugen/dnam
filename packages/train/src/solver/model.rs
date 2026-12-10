@@ -36,9 +36,9 @@ pub struct SonaModelF64 {
     /// Reference training sample rate in Hz (`48_000.0` canonical).
     pub sample_rate_hz: f64,
     /// 10 Ultra causally nested `CoreQuad` blocks (`0..4` Lite, `4..6` Full, `6..8` Pro, `8..10` Ultra).
-    pub core_quads: [CoreQuadF64; NUM_CORE_QUADS_ULTRA],
+    pub core_quads: Box<[CoreQuadF64; NUM_CORE_QUADS_ULTRA]>,
     /// 37 inter-block coupling tile pairs (`0..5` Lite, `5..13` Full, `13..24` Pro, `24..37` Ultra).
-    pub tiles: [InterBlockTileF64; NUM_INTER_BLOCK_TILES_ULTRA],
+    pub tiles: Box<[InterBlockTileF64; NUM_INTER_BLOCK_TILES_ULTRA]>,
     /// `Op-N[Pre]` wet bitcrush depth `[0.0, 1.0]`.
     pub op_n_pre_gamma_bc: f64,
     /// `Op-N[Pre]` ZOH hold depth `[0.0, 0.9999]`.
@@ -90,7 +90,7 @@ pub struct SonaModelF64 {
     /// Optional Phase-1 audited control space metadata.
     pub control_audit: Option<Phase1ClampOutput>,
     /// Optional fitted `CP1` + `"CEXT"` + `"TSYN"` control bus bundle.
-    pub control_bus: Option<Cp1WireBundle>,
+    pub control_bus: Option<Box<Cp1WireBundle>>,
     /// Control-space stability specification captured during Phase-1 audit.
     pub stability_constraint: StageStabilityConstraint,
     /// Optional `SensoryQuad` parameters `[svf_g, rel, atk, k, kappa, in_l, in_r, vca_w]`.
@@ -153,12 +153,14 @@ pub struct SonaModelF64 {
     pub prefix_override_needed: [bool; 4],
     /// Trainable `stage_latent_mods_fp16`, `stage_latent_ctrl_ultra_fp16`, and
     /// `stage_latent_mods_fp16` / `stage_latent_ctrl_ultra_fp16` sensitivity tables.
-    pub stage_latent_mods: SonaStageLatentModsF64,
+    pub stage_latent_mods: Box<SonaStageLatentModsF64>,
     /// Runtime-only `SensoryQuad` slot-30 threshold bias (`[-1.0, 1.0]`, not wire-serialized).
     pub sense_vca_bias: f64,
     /// Runtime-only `Op-T` slot-15 wet scaling (`[0.0, 2.0]`, `1.0` default, not wire-serialized).
     pub op_t_wet_scale: f64,
 }
+
+const _: () = assert!(core::mem::size_of::<SonaModelF64>() <= 14_336);
 
 impl Default for SonaModelF64 {
     fn default() -> Self {
@@ -173,8 +175,8 @@ impl SonaModelF64 {
         let sr = sanitize_clamp(sample_rate_hz, 44_100.0, 192_000.0, 48_000.0);
         Self {
             sample_rate_hz: sr,
-            core_quads: [CoreQuadF64::default(); NUM_CORE_QUADS_ULTRA],
-            tiles: [InterBlockTileF64::default(); NUM_INTER_BLOCK_TILES_ULTRA],
+            core_quads: Box::new([CoreQuadF64::default(); NUM_CORE_QUADS_ULTRA]),
+            tiles: Box::new([InterBlockTileF64::default(); NUM_INTER_BLOCK_TILES_ULTRA]),
             op_n_pre_gamma_bc: 0.0,
             op_n_pre_zoh_hold_depth: 0.0,
             op_n_pre_beta_q: 0.0,
@@ -231,7 +233,7 @@ impl SonaModelF64 {
             tank_dry_mix: 1.0,
             tier_overrides: [None, None, None, None],
             prefix_override_needed: [false; 4],
-            stage_latent_mods: SonaStageLatentModsF64::default(),
+            stage_latent_mods: Box::new(SonaStageLatentModsF64::default()),
             sense_vca_bias: 0.0,
             op_t_wet_scale: 1.0,
         }
@@ -541,14 +543,14 @@ mod tests {
         pack_gra_into_wire(Some(&gra), None, &mut a0_cb, &mut a3_cb, &mut overflow).unwrap();
 
         let mut model = SonaModelF64::new(48_000.0);
-        model.control_bus = Some(crate::control::cp1::Cp1WireBundle {
+        model.control_bus = Some(Box::new(crate::control::cp1::Cp1WireBundle {
             arena0_cb: a0_cb,
             arena3_cb: a3_cb,
             tsyn: Vec::new(),
             cp1_overflow: overflow,
             contributor_count: 0,
             distinct_controls: 0,
-        });
+        }));
         // Lane 0: 1.44 Hz (within 0.08 Hz of LFO 0 = 1.4 Hz, eligible) -> bind 1
         // Lane 1: 5.0 Hz (matches LFO 1, NOT eligible) -> stay local 0
         // Lane 2: 3.16 Hz (within 0.08 Hz of LFO 2 = 3.2 Hz, eligible via inertia) -> bind 3

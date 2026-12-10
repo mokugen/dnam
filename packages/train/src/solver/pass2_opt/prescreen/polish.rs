@@ -45,7 +45,7 @@ pub(super) fn polish_prescreen_svf_drive(
         return Ok(init_loss);
     }
 
-    let orig = model.clone();
+    let orig = Box::new(model.clone());
     let (init_phys, bounds) = layout.pack(model);
     let scales = layout.coord_scales(n);
     let (space, mut u) = ScaledCoordSpace::new(
@@ -71,8 +71,8 @@ pub(super) fn polish_prescreen_svf_drive(
         ..AdamWConfig::default()
     };
 
-    let mut work = model.clone();
-    let mut best_model = model.clone();
+    let mut work = Box::new(model.clone());
+    let mut best_model = Box::new(model.clone());
     let mut best_loss = if init_loss.is_finite() {
         init_loss
     } else {
@@ -102,7 +102,7 @@ pub(super) fn polish_prescreen_svf_drive(
         )?;
         if bd.total.is_finite() && bd.total < best_loss {
             best_loss = bd.total;
-            best_model = work.clone();
+            best_model.clone_from(&work);
         }
         let grads = assemble_pass2_gradients(
             ctx.runner,
@@ -144,7 +144,7 @@ pub(super) fn polish_prescreen_svf_drive(
                 .total;
             if mid_loss.is_finite() && mid_loss < best_loss {
                 best_loss = mid_loss;
-                best_model = work.clone();
+                best_model.clone_from(&work);
             }
             adamw.reset_moments();
         }
@@ -187,12 +187,12 @@ pub(super) fn polish_prescreen_svf_drive(
             .eval_and_adjoint(&fl, &fr, &ctx.weights, None, None)?
             .total;
         if fin_loss.is_finite() && fin_loss < init_loss {
-            *model = chosen;
+            *model = *chosen;
             return Ok(fin_loss);
         }
     }
 
-    *model = orig;
+    *model = *orig;
     Ok(init_loss)
 }
 

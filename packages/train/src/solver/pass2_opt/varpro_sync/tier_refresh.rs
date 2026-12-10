@@ -356,8 +356,8 @@ pub(in crate::solver::pass2_opt) fn refresh_tier_readouts_varpro_with_options(
         .map(|&v| v * v)
         .sum();
     let std_w_ro_sq: f64 = best_model.as_ref().map_or(0.0, |m| {
-        let v = materialize_tier_view(m, ti);
-        v.w_ro[..(q_count * 4)]
+        let w_ro = m.tier_overrides[ti].as_deref().map_or(&m.w_ro, |o| &o.w_ro);
+        w_ro[..(q_count * 4)]
             .iter()
             .flat_map(|row| row.iter())
             .map(|&val| val * val)

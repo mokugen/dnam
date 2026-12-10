@@ -616,7 +616,7 @@ mod tests {
         let mut lin_model = SonaModelF64::new(sr);
         lin_model.active_fir_taps = 32;
         lin_model.pre_conv_u_gain = [1.0, 1.0];
-        for q in &mut lin_model.core_quads {
+        for q in lin_model.core_quads.iter_mut() {
             q.tone_dir = [0.0; 4];
         }
         let updated = refresh_tier_readouts_varpro(&ctx, &mut lin_model, 0, true).unwrap();
