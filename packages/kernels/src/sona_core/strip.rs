@@ -1,6 +1,6 @@
 //! `SONA v5.0` homogeneous seven-atom `[L -> M -> D -> S] x 4 + L_4` strip stream-cell atoms
-//! and `4`-frame micro-chunk runners (`ADR-0030`, `ref[arch.operators.tri-kernel]`,
-//! `ref[dsp.core.matryoshka-cascade]`, `ref[dsp.op-n.core.stereo-simd]`).
+//! and `4`-frame micro-chunk runners (`ADR-0030`, `ref[dsp.op-n.core.matryoshka-blocks]`,
+//! `ref[dsp.op-n.core.interblock-tiles]`, `ref[dsp.op-n.core.stereo-simd]`).
 //!
 //! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, zero `FDIV`/`FSQRT`/`IDIV`/`libm`, and
 //! `spirv-unknown-naga-wgsl`-clean.
@@ -8,6 +8,7 @@
 pub mod dyn_d;
 pub mod dyn_d_adjoint;
 pub mod mix_m;
+pub mod shape_s;
 
 pub use dyn_d::{
     DYN_D_SAFETY_RAIL, DynDParams4, MAX_DYN_D_B_DYN, MAX_DYN_D_BETA, MAX_DYN_D_CARRIER,
@@ -22,4 +23,11 @@ pub use dyn_d_adjoint::{
 pub use mix_m::{
     MAX_MIX_M_MS_COUPLE, MixMParams, MixMStepAdjoint, eval_mix_m_adjoint_stereo8,
     step_mix_m_stereo8, step_mix_m_vec4,
+};
+pub use shape_s::{
+    MAX_SHAPE_S_DRIVE, MAX_SHAPE_S_G_EVEN, SHAPE_S_SAFETY_RAIL, ShapeSMasterBox2StateMono4,
+    ShapeSMasterBox2StateStereo8, ShapeSParams4, ShapeSScalarParams, ShapeSStateMono4,
+    ShapeSStateStereo8, ShapeSStepAdjoint, eval_c2_wf_odd_val_and_deriv_f32,
+    eval_shape_s_step_adjoint, step_shape_s_master4x_stereo8, step_shape_s_master4x_vec4,
+    step_shape_s_stereo8, step_shape_s_vec4,
 };

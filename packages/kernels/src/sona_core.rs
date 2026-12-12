@@ -86,11 +86,15 @@ pub use poly_adaa::{
 pub use strip::{
     DYN_D_SAFETY_RAIL, DynDAdjointTileInput, DynDParams4, DynDScalarParams, DynDTileGrads,
     MAX_DYN_D_B_DYN, MAX_DYN_D_BETA, MAX_DYN_D_CARRIER, MAX_DYN_D_W_P, MAX_MIX_M_MS_COUPLE,
-    MixMParams, MixMStepAdjoint, UnifiedLogKneeVcaParamsVec4, dyn_d_stereo_sym_env,
-    eval_mix_m_adjoint_stereo8, eval_unified_log_knee_vca_lanes_stereo8,
+    MAX_SHAPE_S_DRIVE, MAX_SHAPE_S_G_EVEN, MixMParams, MixMStepAdjoint, SHAPE_S_SAFETY_RAIL,
+    ShapeSMasterBox2StateMono4, ShapeSMasterBox2StateStereo8, ShapeSParams4, ShapeSScalarParams,
+    ShapeSStateMono4, ShapeSStateStereo8, ShapeSStepAdjoint, UnifiedLogKneeVcaParamsVec4,
+    dyn_d_stereo_sym_env, eval_c2_wf_odd_val_and_deriv_f32, eval_mix_m_adjoint_stereo8,
+    eval_shape_s_step_adjoint, eval_unified_log_knee_vca_lanes_stereo8,
     eval_unified_log_knee_vca_lanes_vec4, run_dyn_d_adjoint_scan_tile, run_dyn_d_forward_scan_tile,
     smooth_full_wave_rect_vec4, step_dyn_d_stereo8, step_dyn_d_vec4, step_mix_m_stereo8,
-    step_mix_m_vec4,
+    step_mix_m_vec4, step_shape_s_master4x_stereo8, step_shape_s_master4x_vec4,
+    step_shape_s_stereo8, step_shape_s_vec4,
 };
 pub use tpt_svf::{
     AP_MODAL_BANK_BIQUADS, ApModalBank8, FrontSvfPreBankHoisted, L_MODAL_MAX_K, L_MODAL_MIN_K,
