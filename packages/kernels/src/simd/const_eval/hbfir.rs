@@ -21,6 +21,12 @@ pub const HB63_ODD_TAP_COUNT: usize = 16;
 /// Kaiser shape parameter `beta = 10.2` for `N = 63` half-band (`>= 100 dB` stopband at `>= 30 kHz @ 96 kHz`).
 pub const HB63_KAISER_BETA: f32 = 10.2;
 
+/// Half-order radius (`R = (31 - 1) / 2`) for the `N = 31` equiripple `HB31_LIVE` half-band FIR (`1x <-> 2x`).
+pub const HB31_HALF_ORDER: usize = 15;
+
+/// Number of symmetric outer-to-inner odd tap pairs in `HB31_LIVE` (`8` taps, `R = 15`).
+pub const HB31_ODD_TAP_COUNT: usize = 8;
+
 /// Half-order radius (`R = (23 - 1) / 2`) for the `N = 23` equiripple half-band FIR (`2x <-> 4x`).
 pub const HB23_HALF_ORDER: usize = 11;
 
@@ -179,6 +185,56 @@ const fn const_halve_taps_6(src: [f32; HB23_ODD_TAP_COUNT]) -> [f32; HB23_ODD_TA
 pub const HB23_DN_ODD_TAPS_OUTER: [f32; HB23_ODD_TAP_COUNT] =
     const_halve_taps_6(HB23_ODD_TAPS_OUTER);
 
+/// Constrained equiripple Chebyshev `N = 31` `HB31_LIVE` half-band upsampling taps (`f_p = 20 kHz`,
+/// `f_sb = 28 kHz @ 96 kHz`, `R = 15`, outer-to-inner `m = 15, 13, 11, 9, 7, 5, 3, 1`, `sum == 0.5`).
+///
+/// Derivation (`ADR-0030`, `ref[arch.bounce.oversampling]`, `ref[repo.code.constant-eval-and-derivations]`):
+/// - Chebyshev alternation over the 7 independent odd taps `(h_1, h_3, h_5, h_7, h_9, h_11, h_13)`
+///   with exact unity-DC constraint `h_15 = 0.5 - (h_1 + h_3 + h_5 + h_7 + h_9 + h_11 + h_13)`
+///   (`H(0) == 1.0`, `H(0.5) == 0.0`, `H(f) + H(0.5 - f) == 1.0` identically across `[0, 0.5]`).
+/// - Solved offline via constrained Parks-McClellan Remez exchange over `f in [7/24, 0.5)` (`>= 28 kHz`
+///   at `96 kHz`), yielding `f32` stopband rejection `-49.24 dB` (`|H| <= 0.003453`), single-stage
+///   passband ripple `+-0.030 dB`, and round-trip (`up + down`) ripple `+-0.060 dB` for `f <= 20 kHz`.
+pub const HB31_ODD_TAPS_OUTER: [f32; HB31_ODD_TAP_COUNT] = {
+    let h_1 = 0.632_763_74_f32;
+    let h_3 = -0.199_341_64_f32;
+    let h_5 = 0.107_789_13_f32;
+    let h_7 = -0.064_304_4_f32;
+    let h_9 = 0.040_119_544_f32;
+    let h_11 = -0.023_149_801_f32;
+    let h_13 = 0.013_561_499_f32;
+    let h_15 = 0.5_f32 - (h_1 + h_3 + h_5 + h_7 + h_9 + h_11 + h_13);
+    [h_15, h_13, h_11, h_9, h_7, h_5, h_3, h_1]
+};
+
+const fn const_halve_taps_8(src: [f32; HB31_ODD_TAP_COUNT]) -> [f32; HB31_ODD_TAP_COUNT] {
+    let mut out = [0.0_f32; HB31_ODD_TAP_COUNT];
+    let mut i = 0_usize;
+    while i < HB31_ODD_TAP_COUNT {
+        out[i] = 0.5 * src[i];
+        i += 1;
+    }
+    out
+}
+
+/// `N = 31` `HB31_LIVE` outer-to-inner odd downsampling taps (`0.5 * HB31_ODD_TAPS_OUTER`, `sum == 0.25`).
+pub const HB31_DN_ODD_TAPS_OUTER: [f32; HB31_ODD_TAP_COUNT] =
+    const_halve_taps_8(HB31_ODD_TAPS_OUTER);
+
+/// Zero-phase frequency response `H(f_norm)` of `HB31_ODD_TAPS_OUTER` for normalized frequency
+/// `f_norm = f / f_s_out in [0.0, 0.5]`.
+pub const fn const_hb31_zero_phase_response_f32(f_norm: f32) -> f32 {
+    let w = TAU * f_norm;
+    let mut h = 0.5_f32;
+    let mut i = 0_usize;
+    while i < HB31_ODD_TAP_COUNT {
+        let m = (HB31_HALF_ORDER - 2 * i) as f32;
+        h += HB31_ODD_TAPS_OUTER[i] * const_cos_f32(w * m);
+        i += 1;
+    }
+    h
+}
+
 /// Zero-phase frequency response `H(f_norm)` of `HB63_ODD_TAPS_OUTER` for normalized frequency
 /// `f_norm = f / f_s_out in [0.0, 0.5]`.
 pub const fn const_hb63_zero_phase_response_f32(f_norm: f32) -> f32 {
@@ -281,8 +337,50 @@ const fn verify_hb23_bounds() -> bool {
     true
 }
 
+const fn verify_hb31_bounds() -> bool {
+    let mut sum_up = 0.0_f32;
+    let mut sum_dn = 0.0_f32;
+    let mut i = 0_usize;
+    while i < HB31_ODD_TAP_COUNT {
+        sum_up += HB31_ODD_TAPS_OUTER[i];
+        sum_dn += HB31_DN_ODD_TAPS_OUTER[i];
+        i += 1;
+    }
+    if const_abs_local(sum_up - 0.5) > 1.0e-6 {
+        return false;
+    }
+    if const_abs_local(sum_dn - 0.25) > 1.0e-6 {
+        return false;
+    }
+    if const_abs_local(const_hb31_zero_phase_response_f32(0.0) - 1.0) > 1.0e-6 {
+        return false;
+    }
+    if const_abs_local(const_hb31_zero_phase_response_f32(0.25) - 0.5) > 1.0e-6 {
+        return false;
+    }
+    if const_abs_local(const_hb31_zero_phase_response_f32(0.5)) > 1.0e-6 {
+        return false;
+    }
+    // Passband <= 20 kHz @ 96 kHz (f_norm <= 5/24): single-stage |H - 1| <= 0.00346 (round-trip <= +-0.060 dB).
+    // Stopband >= 28 kHz @ 96 kHz (f_norm in [7/24, 0.5]): |H| <= 0.00346 (<= -49.22 dB).
+    let mut k = 0_usize;
+    while k <= 64 {
+        let f_pb = (5.0 / 24.0) * (k as f32) / 64.0;
+        if const_abs_local(const_hb31_zero_phase_response_f32(f_pb) - 1.0) > 0.003_46 {
+            return false;
+        }
+        let f_sb = (7.0 / 24.0) + (0.5 - 7.0 / 24.0) * (k as f32) / 64.0;
+        if const_abs_local(const_hb31_zero_phase_response_f32(f_sb)) > 0.003_46 {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
 const _: () = assert!(verify_hb63_bounds());
 const _: () = assert!(verify_hb23_bounds());
+const _: () = assert!(verify_hb31_bounds());
 
 #[cfg(test)]
 mod tests {
@@ -328,6 +426,28 @@ mod tests {
             "HB23 passband ripple {pb_db_23:.6} dB > 0.001 dB"
         );
         assert!(sb_db_23 >= 98.0, "HB23 stopband {sb_db_23:.3} dB < 98 dB");
+
+        let mut max_pb_err_31 = 0.0_f64;
+        let mut max_sb_mag_31 = 0.0_f64;
+        for step in 0..=2000 {
+            let t = f64::from(step) / 2000.0;
+            let f_pb = (5.0 / 24.0) * t;
+            let h_pb = f64::from(const_hb31_zero_phase_response_f32(f_pb as f32));
+            max_pb_err_31 = max_pb_err_31.max((h_pb - 1.0).abs());
+            let f_sb = (7.0 / 24.0) + (0.5 - 7.0 / 24.0) * t;
+            let h_sb = f64::from(const_hb31_zero_phase_response_f32(f_sb as f32)).abs();
+            max_sb_mag_31 = max_sb_mag_31.max(h_sb);
+        }
+        let pb_db_31_roundtrip = 20.0 * (1.0 + max_pb_err_31).powi(2).log10();
+        let sb_db_31 = -20.0 * max_sb_mag_31.log10();
+        assert!(
+            pb_db_31_roundtrip <= 0.060,
+            "HB31_LIVE round-trip passband ripple {pb_db_31_roundtrip:.6} dB > 0.060 dB"
+        );
+        assert!(
+            sb_db_31 >= 49.23,
+            "HB31_LIVE stopband {sb_db_31:.4} dB < 49.23 dB"
+        );
     }
 
     proptest! {
@@ -340,6 +460,10 @@ mod tests {
             let sum23 = const_hb23_zero_phase_response_f32(f_norm)
                 + const_hb23_zero_phase_response_f32(0.5 - f_norm);
             prop_assert!((sum23 - 1.0).abs() < 2.0e-6);
+
+            let sum31 = const_hb31_zero_phase_response_f32(f_norm)
+                + const_hb31_zero_phase_response_f32(0.5 - f_norm);
+            prop_assert!((sum31 - 1.0).abs() < 2.0e-6);
         }
     }
 }
