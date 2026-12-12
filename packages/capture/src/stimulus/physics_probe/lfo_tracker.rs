@@ -24,7 +24,6 @@ use glrt_ols::{StreamPeak, extract_stream_peaks_glrt, project_out_tones};
 use lfo_inertia::detect_polyrhythmic_ratios;
 pub(crate) use mains_and_lag::estimate_coreset_stereo_lag_lr;
 use manifold::select_fundamentals;
-pub(crate) use observables::butterworth4_25hz_decimate_32;
 use observables::{StreamKind, build_observables_from_segment};
 use periodic_ti::{is_dry_periodic_1024, is_periodic_static_ti_1024, is_periodic_static_ti_legacy};
 use skew::estimate_skew_from_stream;

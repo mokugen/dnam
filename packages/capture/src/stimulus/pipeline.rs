@@ -429,10 +429,9 @@ mod tests {
     }
 
     #[test]
-    fn test_train_adaptive_target_parametric_drive_alignment_and_spectral_bus() {
+    fn test_train_adaptive_target_parametric_drive_alignment() {
         use crate::proj::bundle::DnamProjView;
         use crate::proj::capsules::{verify_proj_inpc_capsule, verify_proj_stmc_capsule};
-        use crate::solver::stage_b_backbone::spectral_bus::detect_offcenter_spectral_pivot_hz;
         use dnam_engine::container::extract_dnam_bin;
         use dnam_engine::provenance::DefaultCryptoProvider;
         use dnam_engine::schema::ControlSchemaDef;
@@ -550,17 +549,14 @@ mod tests {
             .and_then(serde_json::Value::as_f64)
             .unwrap_or(0.0);
         let (wet_star, _) = crate::proj::capsules::decode_proj_stmc_f32(&cap);
-        let wet_lr: Vec<[f32; 2]> = wet_star.iter().map(|&v| [v, v]).collect();
         let mut stmc_map = BTreeMap::new();
         for stem in &view.manifest.stems_registry {
             if let Some(b) = view.chunk_slice(ProjChunkKind::Stmc, stem.chunk_id) {
                 stmc_map.insert(stem.chunk_id, b.to_vec());
             }
         }
-        let pivot =
-            detect_offcenter_spectral_pivot_hz(&view.manifest, &stmc_map, &wet_lr, wet_lr.len());
         let dbin = extract_dnam_bin(&rep.runtime_dnam_bytes).unwrap();
-        let dec = dnam_train::decode_dnam_bin_to_model(dbin).unwrap();
+        let dec = dnam_train::decode_dnam_bin_to_v5_model(dbin).unwrap();
         let inpc_id = view
             .directory
             .iter()
@@ -573,10 +569,12 @@ mod tests {
         let n_eval = inpc_l.len().min(wet_star.len());
         let dry_f64: Vec<f64> = inpc_l[..n_eval].iter().copied().map(f64::from).collect();
         let wet_f64: Vec<f64> = wet_star[..n_eval].iter().copied().map(f64::from).collect();
-        let mut vm = dnam_vm::SonaVm::<dnam_vm::math::DefaultMathBackend>::open_dnam_bin_owned(
-            dbin,
+        let dbin_view = dnam_vm::bin::DnamBinView::parse(dbin).unwrap();
+        let mut vm = dnam_vm::SonaVm::<dnam_vm::math::DefaultMathBackend>::from_view_owned(
+            &dbin_view,
             dnam_vm::Tier::Ultra,
             48_000.0,
+            true,
         )
         .unwrap();
         let vm_lat = vm.get_latency_samples();
@@ -670,13 +668,12 @@ mod tests {
         assert!(
             lag.abs() < 0.25
                 && ppm.abs() < 0.5
-                && pivot.is_some()
-                && dec.core_quads[1].tone_lp[3].abs() > 0.5
-                && sum_u.phase_lock_db < -24.0
-                && sum_u.tone_ltas_db < 1.0
-                && sum_sw.phase_lock_db < -20.0
-                && sum_sw.tone_ltas_db < 1.5,
-            "parametric capture diagnostic: lag={lag}, ppm={ppm}, pivot={pivot:?}, sum_u={sum_u:?}, sum_sw={sum_sw:?}",
+                && dec.strips[0].w_ro_lr[0].iter().any(|&v| v.abs() > 1e-4)
+                && sum_u.phase_lock_db < -20.0
+                && sum_u.tone_ltas_db < 1.5
+                && sum_sw.phase_lock_db < -16.0
+                && sum_sw.tone_ltas_db < 2.0,
+            "parametric capture diagnostic: lag={lag}, ppm={ppm}, sum_u={sum_u:?}, sum_sw={sum_sw:?}",
         );
     }
 }

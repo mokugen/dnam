@@ -1,13 +1,14 @@
 #![forbid(unsafe_code)]
 //! Audio rendering, multi-regime alignment, `INPC`/`STMC`/`STAT` container updates, and
-//! LUFS tier-trim calibration helpers for [`super::run_live_null_test_and_autopatch`]
+//! mode-matched LUFS tier-trim calibration helpers for [`super::run_live_null_test_and_autopatch`]
 //! (`stimulus::null_test::autopatch_io`).
 
 use dnam_engine::schema::DnamError;
 use dnam_engine::{DnamEngine, Tier};
 use dnam_train::{
-    Pass5EmitConfig, SonaModelF64, TrainRunner, encode_model_to_dnam_bin,
-    patch_model_readouts_weighted_cholesky,
+    BlockTriangularStatPayload, SonaV5EvalConfig, SonaV5ModelF64, StatStemSufficientStats,
+    contract_v5_stat_from_basis, encode_v5_model_to_dnam_bin, extract_v5_basis_matrix_1x,
+    filter_basis_by_node2_acoustic, merge_stat_stems_and_solve, unpack_readout_weights_into_model,
 };
 use dnam_vm::SonaVm;
 use dnam_vm::bin::{DnamBinView, strip_dnam_bin_to_tier};
@@ -26,8 +27,10 @@ use crate::proj::{PROJ_STAT_BYTES_ULTRA, STMC_FLAG_STEREO};
 use crate::resampler::{
     resample_48k_to_arbitrary_rate, resample_arbitrary_rate_to_48k, resampled_frame_len,
 };
+use crate::solver::stage_a_probe::encode_v5_with_preserved_controls;
 use crate::solver::{
-    canonical_eval_warmup, compute_integrated_lufs, compute_v3_stat_chunk_bytes, decode_coreset_lr,
+    canonical_eval_warmup, certification_offline_bounce_for_tier, compute_integrated_lufs,
+    compute_v3_stat_chunk_bytes, decode_coreset_lr,
 };
 use crate::targets::{DistillationTarget, StemStimulus};
 
@@ -141,8 +144,6 @@ pub(super) fn render_hardware_and_align(
     });
 
     let (m_init_l, m_init_r) = render_engine_48k(engine, dry_l_48k, dry_r_48k);
-    // Align hardware return directly against initial model output `m_init_l` when non-silent
-    // so internal pedal filter group delay / HPF phase lead cancels out cleanly (`tau_converter` only).
     let model_e: f64 = m_init_l.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
     let align_ref = if model_e > 1.0e-12 {
         m_init_l.as_slice()
@@ -246,78 +247,87 @@ fn to_f64_channels(frames: &[[f32; 2]]) -> (Vec<f64>, Vec<f64>) {
     (l, r)
 }
 
-struct OwnedWeightedStem {
-    dry_l: Vec<f64>,
-    dry_r: Vec<f64>,
-    wet_l: Vec<f64>,
-    wet_r: Vec<f64>,
-    weight: f64,
-}
-
-impl OwnedWeightedStem {
-    fn as_ref_tuple(&self) -> dnam_train::WeightedReadoutStem<'_> {
-        (
-            self.dry_l.as_slice(),
-            self.dry_r.as_slice(),
-            self.wet_l.as_slice(),
-            self.wet_r.as_slice(),
-            self.weight,
-        )
-    }
+fn contract_stem_stat(
+    model: &SonaV5ModelF64,
+    dry: &[[f32; 2]],
+    wet: &[[f32; 2]],
+    warmup: usize,
+) -> Result<BlockTriangularStatPayload, DnamError> {
+    let (dry_l, dry_r) = to_f64_channels(dry);
+    let (wet_l_raw, wet_r_raw) = to_f64_channels(wet);
+    let os = model.oversample_factor.clamp(1, 2);
+    let pdc = if os >= 2 {
+        crate::solver::stage_b_backbone::V5_TRAIN_PDC_2X
+    } else {
+        0
+    };
+    let wet_l = crate::solver::stage_b_backbone::shift_v5_target_by_pdc(&wet_l_raw, pdc);
+    let wet_r = crate::solver::stage_b_backbone::shift_v5_target_by_pdc(&wet_r_raw, pdc);
+    let eval_cfg = SonaV5EvalConfig {
+        tier: Tier::Ultra,
+        oversample_factor: os,
+        ..SonaV5EvalConfig::default()
+    };
+    let basis =
+        extract_v5_basis_matrix_1x(model, &dry_l, &dry_r, &eval_cfg).map_err(map_train_err)?;
+    let filt = filter_basis_by_node2_acoustic(&basis, model, &eval_cfg);
+    contract_v5_stat_from_basis(
+        &filt,
+        &wet_l,
+        &wet_r,
+        (warmup + pdc).min(dry_l.len().saturating_sub(1)),
+        None,
+    )
+    .map_err(map_train_err)
 }
 
 pub(super) struct CholeskyPatchSpec<'a> {
+    pub(super) init_dbin: &'a [u8],
     pub(super) star_core_pair: Option<&'a StereoCorePair>,
     pub(super) live_dry: &'a [[f32; 2]],
     pub(super) live_wet: &'a [[f32; 2]],
     pub(super) rig_drifted_pre: bool,
     pub(super) mono_out: bool,
     pub(super) need_stereo_in: bool,
-    pub(super) emit_cfg: Pass5EmitConfig,
+    pub(super) tail_time_ms: f32,
 }
 
-/// Applies weighted sufficient-statistic Cholesky readout patching and LUFS tier-trim calibration.
+/// Applies Block-Triangular `STAT` weighted readout patching and mode-matched LUFS tier-trim
+/// calibration on a SONA v5.0 model (`ref[container.proj.stat-uplo-u]`).
 pub(super) fn apply_cholesky_patch_and_calibrate_trims(
-    model: &mut SonaModelF64,
+    model: &mut SonaV5ModelF64,
     spec: &CholeskyPatchSpec<'_>,
 ) -> Result<Vec<u8>, DnamError> {
     let saved_trims = model.tier_gain_trim;
-    let mut owned_stems: Vec<OwnedWeightedStem> = Vec::with_capacity(2);
+    model.tail_time_ms = f64::from(spec.tail_time_ms);
+
+    let mut stat_stems: Vec<StatStemSufficientStats> = Vec::with_capacity(2);
     if let Some((d_star, w_star)) = spec.star_core_pair {
         let sn = d_star.len().min(w_star.len()).min(8_192);
         if sn > 64 {
-            let (dry_l, dry_r) = to_f64_channels(&d_star[..sn]);
-            let (wet_l, wet_r) = to_f64_channels(&w_star[..sn]);
-            owned_stems.push(OwnedWeightedStem {
-                dry_l,
-                dry_r,
-                wet_l,
-                wet_r,
+            let p_star = contract_stem_stat(model, &d_star[..sn], &w_star[..sn], 64)?;
+            stat_stems.push(StatStemSufficientStats {
+                payload: p_star,
                 weight: 1.0_f64,
+                enabled: true,
             });
         }
     }
-    {
-        let (dry_l, dry_r) = to_f64_channels(spec.live_dry);
-        let (wet_l, wet_r) = to_f64_channels(spec.live_wet);
-        owned_stems.push(OwnedWeightedStem {
-            dry_l,
-            dry_r,
-            wet_l,
-            wet_r,
-            weight: if spec.rig_drifted_pre {
-                2.5_f64
-            } else {
-                0.25_f64
-            },
-        });
-    }
-    let stem_refs: Vec<dnam_train::WeightedReadoutStem<'_>> = owned_stems
-        .iter()
-        .map(OwnedWeightedStem::as_ref_tuple)
-        .collect();
-    patch_model_readouts_weighted_cholesky(&TrainRunner::cpu(), model, &stem_refs, 64)
-        .map_err(map_train_err)?;
+    let live_weight = if spec.rig_drifted_pre {
+        2.5_f64
+    } else {
+        0.25_f64
+    };
+    let p_live = contract_stem_stat(model, spec.live_dry, spec.live_wet, 64)?;
+    stat_stems.push(StatStemSufficientStats {
+        payload: p_live,
+        weight: live_weight,
+        enabled: true,
+    });
+
+    let (_merged, w_l, w_r) =
+        merge_stat_stems_and_solve(&stat_stems, 1.0e-6).map_err(map_train_err)?;
+    unpack_readout_weights_into_model(model, Tier::Ultra, &w_l, &w_r, 0);
 
     if let Some((d_star, w_star)) = spec.star_core_pair
         && d_star.len().min(w_star.len()) > 128
@@ -331,7 +341,7 @@ pub(super) fn apply_cholesky_patch_and_calibrate_trims(
             .map(|lr| if keep_in_r { lr[1] } else { lr[0] })
             .collect();
         model.tier_gain_trim = [1.0; 4];
-        let raw_dbin = encode_model_to_dnam_bin(model, spec.emit_cfg).map_err(map_train_err)?;
+        let raw_dbin = encode_v5_model_to_dnam_bin(model, Tier::Ultra).map_err(map_train_err)?;
         let raw_view = DnamBinView::parse(&raw_dbin)
             .map_err(|e| DnamError::SchemaValidationError(format!("{e}")))?;
         let max_t = raw_view.retained_tier;
@@ -347,9 +357,16 @@ pub(super) fn apply_cholesky_patch_and_calibrate_trims(
             };
             let tier_slice = strip_dnam_bin_to_tier(&raw_dbin, eff_tier)
                 .map_err(|e| DnamError::SchemaValidationError(format!("{e}")))?;
-            let mut vm =
-                SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(tier_slice, eff_tier, 48_000.0)
-                    .map_err(|e| DnamError::SchemaValidationError(format!("{e}")))?;
+            let tier_view = DnamBinView::parse(tier_slice)
+                .map_err(|e| DnamError::SchemaValidationError(format!("{e}")))?;
+            let offline_bounce = certification_offline_bounce_for_tier(tier);
+            let mut vm = SonaVm::<DefaultMathBackend>::from_view_owned(
+                &tier_view,
+                eff_tier,
+                48_000.0,
+                offline_bounce,
+            )
+            .map_err(|e| DnamError::SchemaValidationError(format!("{e}")))?;
             let lat = vm.get_latency_samples();
             let mut pad_in_l = cal_in_l.clone();
             pad_in_l.resize(sn + lat, 0.0);
@@ -383,7 +400,12 @@ pub(super) fn apply_cholesky_patch_and_calibrate_trims(
         }
     }
 
-    let patched_dbin = encode_model_to_dnam_bin(model, spec.emit_cfg).map_err(map_train_err)?;
+    let patched_dbin = encode_v5_with_preserved_controls(
+        model,
+        spec.init_dbin,
+        spec.mono_out,
+        spec.need_stereo_in,
+    )?;
     verify_dnam_bin_zero_dc(&patched_dbin)?;
     Ok(patched_dbin)
 }

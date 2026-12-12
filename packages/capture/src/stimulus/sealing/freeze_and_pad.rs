@@ -372,12 +372,10 @@ mod tests {
     use super::*;
 
     fn build_identity_proj_for_recapture(mut manifest: DnamProjManifest) -> Vec<u8> {
-        let mut model = dnam_train::SonaModelF64::new(48_000.0);
-        model.core_quads[0].tone_lp[0] = 1.0e-4;
-        model.direct_s2_u_gain = [1.0, 1.0];
+        let mut model = dnam_train::SonaV5ModelF64::new(48_000.0);
+        model.g_di_lr = [1.0, 1.0];
         let dbin =
-            dnam_train::encode_model_to_dnam_bin(&model, dnam_train::Pass5EmitConfig::default())
-                .unwrap();
+            dnam_train::encode_v5_model_to_dnam_bin(&model, dnam_engine::Tier::Ultra).unwrap();
         build_dnam_proj_container_with_dnam_bin(&mut manifest, &[], &dbin).unwrap()
     }
 

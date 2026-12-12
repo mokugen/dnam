@@ -587,7 +587,7 @@ mod tests {
     use dnam_engine::Tier;
     use dnam_engine::container::build_dnam_container_from_dnam_bin;
     use dnam_engine::schema::{ControlKind, ControlSchemaDef, ControlUiHints, DnamJsonHeader};
-    use dnam_train::{Pass5EmitConfig, Phase1ClampOutput, SonaModelF64, encode_model_to_dnam_bin};
+    use dnam_train::{SonaV5ModelF64, encode_v5_model_to_dnam_bin};
     use dnam_vm::math::{BackendKind, ScalarBackend};
 
     struct DummyTarget;
@@ -630,15 +630,28 @@ mod tests {
         }];
         let descs = header.compile_clamp_descriptors().unwrap();
         let wire_descs: Vec<_> = descs.iter().map(|d| d.to_wire()).collect();
-        let mut model = SonaModelF64::new(48_000.0);
-        model.control_audit = Some(Phase1ClampOutput {
-            wire_descriptors: wire_descs,
-            locked_controls: vec![false],
-            safe_ranges: vec![(1.0, 9.0)],
-            audited_corners: 0,
-            warnings: Vec::new(),
-        });
-        let dnam_bin = encode_model_to_dnam_bin(&model, Pass5EmitConfig::default()).unwrap();
+        let model = SonaV5ModelF64::new(48_000.0);
+        let base_bin = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).unwrap();
+        let bv = dnam_vm::bin::DnamBinView::parse(&base_bin).unwrap();
+        let dnam_bin = dnam_vm::bin::encode_dnam_bin(&dnam_vm::bin::DnamBinBuildInput {
+            reference_sample_rate_hz: bv.header.reference_sample_rate_hz.get(),
+            header_flags: bv.header.flags.get(),
+            ext_ring_pow2_frames: bv.runtime_meta.ext_ring_pow2_frames,
+            ext_ring_lines: bv.runtime_meta.ext_ring_lines,
+            ext_ring_format: bv.runtime_meta.ext_ring_format,
+            declared_max_delay_48k: bv.runtime_meta.declared_max_delay_48k.get(),
+            dc_blocker_pole_5hz: bv.runtime_meta.dc_blocker_pole_5hz.get(),
+            tail_time_ms: bv.runtime_meta.tail_time_ms.get(),
+            switch_xfade_samples: bv.runtime_meta.switch_xfade_samples.get(),
+            content_hash_prefix: bv.runtime_meta.content_hash_prefix,
+            controls: &wire_descs,
+            tsyn: bv.tsyn_entries,
+            arena0: bv.arena0,
+            arena1: bv.arena1,
+            arena2: bv.arena2,
+            arena3: bv.arena3,
+        })
+        .unwrap();
         let container = build_dnam_container_from_dnam_bin(&mut header, &dnam_bin).unwrap();
 
         let mut dummy = DummyTarget;

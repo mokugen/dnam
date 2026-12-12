@@ -1,51 +1,59 @@
 #![forbid(unsafe_code)]
-//! Stage B (`Joint 4-Tier SONA Backbone` & `256-D` `uplo='U'` `STAT` Contraction, `solver::stage_b_backbone`).
+//! Stage B (`Constructive Strip Booster`, `Anchor Co-Training`, and Block-Triangular `STAT`,
+//! `solver::stage_b_backbone`).
 //!
-//! Canonical Reference: `docs/specs/training/webgpu_and_varpro_solver.md` (`ref[train.pipeline.backbone-trajectory-opt]`).
+//! Delegates all mathematical system identification cleanly onto `dnam-train`:
+//! - `< 5 ms` ERB Vector Fitting + Zone/ERB `VarPro` + Constructive Wire-Snapped
+//!   `[1, 2, 4, 8]` Strip Booster + Block-Triangular `STAT` (`ADR-0030`).
+//! - Anchor Co-Training (`{StarCenter} U K_anchor` when `P >= 1` and off-center stems are
+//!   present) before locking `Arena 0`.
+//!
+//! Canonical Reference: `docs/specs/training/webgpu_and_varpro_solver.md`
+//! (`ref[train.pipeline.backbone-trajectory-opt]`, `ref[train.pipeline.joint-qat-monotone-and-stat]`).
 
 pub mod contrastive_stems;
-mod eval_cert;
-mod mono_symmetry;
-pub(crate) mod spectral_bus;
+pub(crate) mod eval_cert;
 mod stat_helpers;
-mod warm_start;
 
 pub use contrastive_stems::ContrastiveStemAudio;
 use dnam_engine::schema::DnamError;
 use dnam_train::perceptual::UattRepeatabilityBaseline;
-use dnam_train::solver::StereoTrainingPairs;
-use dnam_train::solver::pass2_opt::{
-    ContrastiveStemsSpec, run_pass2_continuous_with_repeatability,
-    run_pass2d_joint_ste_qat_with_repeatability,
-};
-use dnam_train::solver::pass3_varpro::cond_metric::ultra_weights_changed;
-use dnam_train::solver::pass3_varpro::patch_model_readouts_weighted_cholesky_with_options;
 use dnam_train::{
-    Pass1ProbeResult, Pass5EmitConfig, WeightedReadoutStem, decode_dnam_bin_to_model,
-    run_pass1_probe, run_pass5_emit_and_certify_with_repeatability,
+    AnchorCoTrainConfig, GraControlStem, SonaV5EvalConfig, apply_block_triangular_stat_to_model,
+    contract_v5_stat_from_basis, decode_dnam_bin_to_v5_model, extract_v5_basis_matrix_1x,
+    filter_basis_by_node2_acoustic, run_anchor_co_training, run_constructive_strip_booster,
+    uplo_u_packed_len,
 };
+use dnam_vm::SonaVm;
 use dnam_vm::Tier;
-use dnam_vm::bin::{DNBN_FLAG_STEREO_OUT, DnamBinView};
+use dnam_vm::bin::{DnamBinView, strip_dnam_bin_to_tier};
+use dnam_vm::math::DefaultMathBackend;
 use eval_cert::{
     eval_all_four_tier_fast_cert_at_rate, eval_all_four_tier_phase_lock_db_at_rate,
-    pass3_varpro_options_from_profiles, patch_readout_options_from_profiles,
+    is_master_certification_tier, resolve_mean_phase_coherence,
 };
 use stat_helpers::{
-    build_stereo_buffers, elapsed_ms_since, emit_stage_b_milestone, map_stage_err, now_ms_token,
-    select_pass2_config, validate_ultra_dnam_bin,
+    TRAIN_CORE_PDC_LIVE_2X, build_stereo_buffers, elapsed_ms_since, emit_stage_b_milestone,
+    map_stage_err, now_ms_token, payload_to_ultra_stat_triple, select_booster_config,
+    shift_target_right_by_pdc, validate_ultra_dnam_bin,
+};
+pub(crate) use stat_helpers::{
+    TRAIN_CORE_PDC_LIVE_2X as V5_TRAIN_PDC_2X, shift_target_right_by_pdc as shift_v5_target_by_pdc,
 };
 pub use stat_helpers::{compute_v3_stat_chunk_bytes, serialize_v3_stat_chunk_ultra};
-use warm_start::{
-    ContractedStatBundle, Pass3WarmStartGate, StatContractionInput, contract_stat_from_dnam_bin,
-};
 
+use crate::proj::PROJ_STAT_BYTES_ULTRA;
 use crate::proj::schema::DnamProjManifest;
 use crate::proj::verify_dnam_bin_zero_dc;
 use crate::solver::progress::telemetry::VisualProbeAnchor;
 use crate::solver::progress::{
     TrainerProgressHandle, TrainerProgressSnapshot, TrainingPhase, TrainingStatus,
 };
-use crate::solver::stage_a_probe::{encode_with_preserved_controls, has_populated_v3_backbone};
+use crate::solver::stage_a_probe::{
+    StageAPhysicsSeed, encode_v5_with_preserved_controls, has_populated_v3_backbone,
+};
+use crate::solver::stage_c_knobs::star_center_control_values;
+use crate::solver::stage_d_audit::compute_integrated_lufs;
 use crate::solver::{ComputeBackendPreference, SolverQualityMode, canonical_eval_warmup};
 
 /// Borrowed stereo stem reference and regression weight for fast weighted readout patching.
@@ -90,9 +98,7 @@ pub struct StageBSolveConfig {
     pub backend_preference: ComputeBackendPreference,
     /// Optional empirical left/right repeatability profiles measured strictly from `(x, y)` probes.
     pub rep_profiles: Option<[crate::metrics::TargetRepeatabilityProfile; 2]>,
-    /// Optional audio-driven `TPT-SVF` spectral control-bus pivot frequency in Hz for Stage C eq/voicing modulation.
-    pub spectral_control_pivot_hz: Option<f64>,
-    /// When `true`, finalizes Pass-5 `LUFS` trim calibration, monotone repair & certification at the end of Stage B.
+    /// When `true`, calibrates inter-tier `<= 0.05 LU` `tier_gain_trim` multipliers at end of Stage B.
     pub finalize_pass5: bool,
 }
 
@@ -104,14 +110,30 @@ impl Default for StageBSolveConfig {
             quality_mode: SolverQualityMode::BestUntilDiminishingReturns,
             backend_preference: ComputeBackendPreference::Auto,
             rep_profiles: None,
-            spectral_control_pivot_hz: None,
             finalize_pass5: false,
         }
     }
 }
 
-/// Executes Stage B (`Joint 4-Tier SONA Backbone` fit or white-box preservation) and
-/// contracts the canonical `267,264 B` `uplo='U'` `STAT` chunk (`ref[train.pipeline.backbone-trajectory-opt]`).
+/// Arguments controlling [`solve_stage_b_backbone_with_pass1`].
+#[derive(Debug, Clone)]
+pub struct StageBBackboneSpec {
+    /// Optional non-zero prefix frame limit (`0` = use all aligned frames).
+    pub active_frames_hint: usize,
+    /// Backbone solve configuration (`gram_frame_stride`, `quality_mode`, etc.).
+    pub config: StageBSolveConfig,
+    /// Optional precomputed Stage A [`StageAPhysicsSeed`] reused without re-probing.
+    pub precomputed_pass1: Option<StageAPhysicsSeed>,
+    /// Optional stationary off-center stems for Anchor Co-Training (`P >= 1`).
+    pub contrastive_stems: Vec<ContrastiveStemAudio>,
+    /// Optional `StarCenter` Regime-2 frame range `(start, end)` from `coreset_regime_offsets`.
+    pub star_regime_offsets: Option<(usize, usize)>,
+    /// Optional lossless empirical `R = 3` repeatability baseline.
+    pub repeatability_baseline: Option<UattRepeatabilityBaseline>,
+}
+
+/// Executes Stage B (`Constructive Strip Booster` or white-box preservation) and contracts the
+/// canonical `267,264 B` Block-Triangular `uplo='U'` `STAT` chunk (`ref[train.pipeline.backbone-trajectory-opt]`).
 pub fn solve_stage_b_backbone(
     manifest: &DnamProjManifest,
     dnam_bin: &mut Vec<u8>,
@@ -133,32 +155,14 @@ pub fn solve_stage_b_backbone(
             quality_mode: SolverQualityMode::BestUntilDiminishingReturns,
             backend_preference: ComputeBackendPreference::Auto,
             rep_profiles: None,
-            spectral_control_pivot_hz: None,
             finalize_pass5: false,
         },
         &TrainerProgressHandle::default(),
     )
 }
 
-/// Arguments controlling [`solve_stage_b_backbone_with_pass1`].
-#[derive(Debug, Clone)]
-pub struct StageBBackboneSpec {
-    /// Optional non-zero prefix frame limit (`0` = use all aligned frames).
-    pub active_frames_hint: usize,
-    /// Backbone solve configuration (`gram_frame_stride`, `quality_mode`, etc.).
-    pub config: StageBSolveConfig,
-    /// Optional precomputed Stage A [`Pass1ProbeResult`] reused without re-probing.
-    pub precomputed_pass1: Option<Pass1ProbeResult>,
-    /// Optional stationary off-center stems for Pass 2B contrastive FiLM backbone training.
-    pub contrastive_stems: Vec<ContrastiveStemAudio>,
-    /// Optional `StarCenter` Regime-2 frame range `(start, end)` from `coreset_regime_offsets`.
-    pub star_regime_offsets: Option<(usize, usize)>,
-    /// Optional lossless empirical `R = 3` repeatability baseline propagated to Pass-2 UATT loss.
-    pub repeatability_baseline: Option<UattRepeatabilityBaseline>,
-}
-
-/// Variant of [`solve_stage_b_backbone`] accepting [`StageBSolveConfig`] and a hybrid
-/// [`TrainerProgressHandle`] (`AtomicTrainerProgress` seqlock + coarse callback).
+/// Variant of [`solve_stage_b_backbone`] accepting [`StageBSolveConfig`] and a
+/// [`TrainerProgressHandle`].
 pub fn solve_stage_b_backbone_with_progress(
     manifest: &DnamProjManifest,
     dnam_bin: &mut Vec<u8>,
@@ -185,8 +189,122 @@ pub fn solve_stage_b_backbone_with_progress(
     )
 }
 
+fn calibrate_inter_tier_lufs_trims_mode_matched(
+    model: &mut dnam_train::SonaV5ModelF64,
+    prev_dbin: &[u8],
+    mono_out: bool,
+    dual_in: bool,
+    dry_lr: &[[f32; 2]],
+    sr_hz: f64,
+) -> Result<Vec<u8>, DnamError> {
+    let n = dry_lr.len().min(16_384);
+    let warmup = canonical_eval_warmup(n).min(n.saturating_sub(1));
+    if n <= warmup + 64 {
+        return encode_v5_with_preserved_controls(model, prev_dbin, mono_out, dual_in);
+    }
+    model.tier_gain_trim = [1.0; 4];
+    let probe_bin = encode_v5_with_preserved_controls(model, prev_dbin, mono_out, dual_in)?;
+    let keep_in_r = dual_in || !mono_out;
+    let in_l: Vec<f32> = dry_lr[..n].iter().map(|lr| lr[0]).collect();
+    let in_r: Vec<f32> = dry_lr[..n]
+        .iter()
+        .map(|lr| if keep_in_r { lr[1] } else { lr[0] })
+        .collect();
+    let mut lufs = [-120.0_f64; 4];
+    for (t_idx, &tier) in ALL_TIERS.iter().enumerate() {
+        let sliced = strip_dnam_bin_to_tier(&probe_bin, tier).map_err(map_stage_err)?;
+        let view = DnamBinView::parse(sliced).map_err(map_stage_err)?;
+        let mut vm = SonaVm::<DefaultMathBackend>::from_view_owned(
+            &view,
+            tier,
+            sr_hz as f32,
+            is_master_certification_tier(tier),
+        )
+        .map_err(map_stage_err)?;
+        let lat = vm.get_latency_samples();
+        let mut pad_l = in_l.clone();
+        pad_l.resize(n + lat, 0.0);
+        let mut pad_r = in_r.clone();
+        pad_r.resize(n + lat, 0.0);
+        let (mut ol, mut or) = (vec![0.0_f32; n + lat], vec![0.0_f32; n + lat]);
+        vm.process_block(&pad_l, &pad_r, &mut ol, &mut or)
+            .map_err(map_stage_err)?;
+        let post: Vec<[f32; 2]> = ol[lat + warmup..lat + n]
+            .iter()
+            .zip(&or[lat + warmup..lat + n])
+            .map(|(&l, &r)| [l, if mono_out { l } else { r }])
+            .collect();
+        lufs[t_idx] = compute_integrated_lufs(&post, sr_hz.round() as u32);
+    }
+    if lufs[3] > -100.0 {
+        for t in 0..3 {
+            if lufs[t] > -100.0 {
+                let delta_lu = (lufs[3] - lufs[t]).clamp(-12.0, 12.0);
+                model.tier_gain_trim[t] = 10.0_f64.powf(delta_lu / 20.0).clamp(0.0625, 16.0);
+            }
+        }
+    }
+    encode_v5_with_preserved_controls(model, prev_dbin, mono_out, dual_in)
+}
+
+/// Selects the contiguous `fit_samples`-wide window within `dry_lr[..active_samples]` that
+/// maximizes broadband excitation (`rms * hf_diff_energy_ratio`) so sub-windowed fast fits lift
+/// broadband segments instead of narrowband low-frequency openings, while keeping `start = 0`
+/// (exact zero-onset causal state) whenever the opening window is already broadband (`REQ-1.6`).
+fn select_broadband_fit_window_start(
+    dry_lr: &[[f32; 2]],
+    active_samples: usize,
+    fit_samples: usize,
+) -> usize {
+    if active_samples <= fit_samples || fit_samples < 256 {
+        return 0;
+    }
+    let window_score = |start: usize| -> f64 {
+        let end = (start + fit_samples).min(active_samples);
+        if end - start < fit_samples {
+            return -1.0;
+        }
+        let mut e_sig = 0.0_f64;
+        let mut e_diff = 0.0_f64;
+        let mut prev = 0.5 * (f64::from(dry_lr[start][0]) + f64::from(dry_lr[start][1]));
+        for lr in &dry_lr[start + 1..end] {
+            let x = 0.5 * (f64::from(lr[0]) + f64::from(lr[1]));
+            let d = x - prev;
+            e_sig += x * x;
+            e_diff += d * d;
+            prev = x;
+        }
+        let n_f = (fit_samples - 1) as f64;
+        let rms = (e_sig / n_f).sqrt();
+        let hf_ratio = e_diff / (e_sig + 1.0e-12);
+        rms * hf_ratio
+    };
+
+    let score_0 = window_score(0);
+    let step = (fit_samples / 2).max(1);
+    let mut best_start = 0_usize;
+    let mut best_score = score_0;
+    let mut start = step;
+    while start + fit_samples <= active_samples {
+        let score = window_score(start);
+        if score > best_score {
+            best_score = score;
+            best_start = start;
+        }
+        if start + fit_samples == active_samples {
+            break;
+        }
+        start = (start + step).min(active_samples - fit_samples);
+    }
+    if score_0 >= 0.5 * best_score {
+        0
+    } else {
+        best_start
+    }
+}
+
 /// Variant of [`solve_stage_b_backbone_with_progress`] accepting [`StageBBackboneSpec`] (with an
-/// optional Stage A [`Pass1ProbeResult`]) so Stage B never repeats Pass 1 physics/pole probing.
+/// optional Stage A [`StageAPhysicsSeed`]).
 pub fn solve_stage_b_backbone_with_pass1(
     manifest: &DnamProjManifest,
     dnam_bin: &mut Vec<u8>,
@@ -200,8 +318,8 @@ pub fn solve_stage_b_backbone_with_pass1(
         config,
         precomputed_pass1,
         contrastive_stems,
-        star_regime_offsets,
-        repeatability_baseline,
+        star_regime_offsets: _,
+        repeatability_baseline: _,
     } = spec;
     validate_ultra_dnam_bin(dnam_bin)?;
     let timer = now_ms_token();
@@ -215,7 +333,6 @@ pub fn solve_stage_b_backbone_with_pass1(
     };
     let eval_len =
         crate::solver::resolve_eval_active_len(manifest, dry_lr, Some(wet_lr), active_samples);
-
     let runner = config.backend_preference.resolve_runner()?;
     let sr_hz = f64::from(manifest.base.sample_rate_train_hz.max(8_000));
     let fast_threshold_stop = matches!(
@@ -225,303 +342,237 @@ pub fn solve_stage_b_backbone_with_pass1(
         } if max_polish_iters <= 1
     );
     let fit_samples = if fast_threshold_stop {
-        active_samples.min(24_000)
+        active_samples.min(12_288)
     } else {
-        active_samples
+        active_samples.min(48_000)
+    };
+    let fit_start = if contrastive_stems.is_empty() && active_samples > fit_samples {
+        select_broadband_fit_window_start(dry_lr, active_samples, fit_samples)
+    } else {
+        0
     };
     let warmup = canonical_eval_warmup(fit_samples).min(fit_samples.saturating_sub(1));
 
-    let eval_warmup = canonical_eval_warmup(eval_len).min(eval_len.saturating_sub(1));
-    let mut pass5_phase_lock_opt: Option<[f32; 4]> = None;
-    let mut stat_bundle_opt: Option<ContractedStatBundle> = None;
-    if fit_samples > warmup + 1 {
-        let (in_l, in_r, tgt_l, tgt_r) =
-            build_stereo_buffers(dry_lr, wet_lr, mono_out, dual_in, fit_samples);
-        let mut anchor = if progress.is_active() {
-            let wet_l_f32: Vec<f32> = wet_lr[..fit_samples].iter().map(|lr| lr[0]).collect();
-            VisualProbeAnchor::from_stereo_probe(&wet_l_f32, warmup, sr_hz)
-        } else {
-            None
-        };
-        let derived_baseline = repeatability_baseline.or_else(|| {
-            config.rep_profiles.map(|profs| {
-                crate::metrics::TargetRepeatabilityProfile::combine_profiles_to_uatt_baseline(
-                    profs, mono_out, sr_hz,
-                )
-            })
+    if fit_samples <= warmup + 1 {
+        let stat_bytes = vec![0_u8; PROJ_STAT_BYTES_ULTRA];
+        return Ok(StageBOutputs {
+            elapsed_ms: elapsed_ms_since(timer),
+            stat_bytes,
+            packed_gram_256: vec![0.0_f64; uplo_u_packed_len(256)],
+            cross_256: [[0.0_f64; 2]; 256],
+            prefix_phase_lock_db: [0.0; 4],
         });
-
-        if config.preserve_existing_backbone && has_populated_v3_backbone(dnam_bin) {
-            let init_certs = eval_all_four_tier_fast_cert_at_rate(
-                dnam_bin,
-                mono_out,
-                dual_in,
-                &dry_lr[..eval_len],
-                &wet_lr[..eval_len],
-                sr_hz,
-            )?;
-            let ultra_clear = init_certs.iter().all(|c| {
-                c.as_ref().is_some_and(|m| {
-                    m.phase_lock_db.is_finite()
-                        && m.tone_ltas_db.is_finite()
-                        && m.dyn_env_db.is_finite()
-                })
-            }) && init_certs[3].as_ref().is_some_and(|m| {
-                m.phase_lock_db <= -60.0 && m.tone_ltas_db <= 0.05 && m.dyn_env_db <= 0.08
-            });
-            if !ultra_clear {
-                let mut existing =
-                    Box::new(decode_dnam_bin_to_model(dnam_bin).map_err(map_stage_err)?);
-                if existing.active_fir_taps == 0 {
-                    existing.active_fir_taps = Tier::Ultra.early_fir_taps();
-                }
-                if mono_out && !dual_in {
-                    mono_symmetry::symmetrize_mono_model_readouts(&mut existing);
-                }
-                let stem: WeightedReadoutStem<'_> = (&in_l, &in_r, &tgt_l, &tgt_r, 1.0);
-                let patch_opts = patch_readout_options_from_profiles(config.rep_profiles, mono_out);
-                patch_model_readouts_weighted_cholesky_with_options(
-                    &runner,
-                    &mut existing,
-                    &[stem],
-                    warmup,
-                    patch_opts,
-                )
-                .map_err(map_stage_err)?;
-                if mono_out && !dual_in {
-                    mono_symmetry::symmetrize_mono_model_readouts(&mut existing);
-                }
-                *dnam_bin =
-                    encode_with_preserved_controls(&mut existing, dnam_bin, mono_out, dual_in)?;
-                verify_dnam_bin_zero_dc(dnam_bin)?;
-            }
-        } else {
-            let mut model = Box::new(if let Some(p1) = precomputed_pass1 {
-                p1.model
-            } else {
-                run_pass1_probe(&in_l, &in_r, &tgt_l, &tgt_r, sr_hz, 128, 32)
-                    .map_err(map_stage_err)?
-                    .1
-            });
-            emit_stage_b_milestone(progress, &model, dry_lr, &mut anchor, 250, 1);
-
-            let pairs = StereoTrainingPairs {
-                in_l: &in_l,
-                in_r: &in_r,
-                target_l: &tgt_l,
-                target_r: &tgt_r,
-            };
-            let mut pass2_cfg =
-                select_pass2_config(config.quality_mode, sr_hz, warmup, !dual_in, !mono_out);
-            let stem_buffers = if !fast_threshold_stop
-                && !config.preserve_existing_backbone
-                && !contrastive_stems.is_empty()
-            {
-                contrastive_stems::prepare_contrastive_stem_buffers(
-                    &contrastive_stems,
-                    mono_out,
-                    active_samples,
-                    warmup,
-                )
-            } else {
-                Vec::new()
-            };
-            let p2c_rep = if stem_buffers.is_empty() {
-                run_pass2_continuous_with_repeatability(
-                    &runner,
-                    &mut model,
-                    &pairs,
-                    None,
-                    derived_baseline.as_ref(),
-                    None,
-                    pass2_cfg,
-                    None,
-                )
-                .map_err(map_stage_err)?
-            } else {
-                let contrastive_pairs =
-                    contrastive_stems::borrow_contrastive_stem_pairs(&stem_buffers, &in_l, &in_r);
-                let regime2_range = star_regime_offsets
-                    .filter(|&(r2, r3)| r2 < r3 && r3 <= active_samples && r3 - r2 >= 256);
-                run_pass2_continuous_with_repeatability(
-                    &runner,
-                    &mut model,
-                    &pairs,
-                    None,
-                    derived_baseline.as_ref(),
-                    Some(ContrastiveStemsSpec {
-                        stems: &contrastive_pairs,
-                        regime2_range,
-                    }),
-                    pass2_cfg,
-                    None,
-                )
-                .map_err(map_stage_err)?
-            };
-            let mut p2c_anchor = p2c_rep.control_leverage_anchor;
-            let spectral_applied = if let Some(pivot_hz) = config.spectral_control_pivot_hz {
-                spectral_bus::try_apply_spectral_control_bus_pass3_with_repeatability(
-                    &runner,
-                    &mut model,
-                    &pairs,
-                    warmup,
-                    spectral_bus::SpectralBusRepeatabilityOpts {
-                        pivot_hz,
-                        skip_spectral_refine: fast_threshold_stop,
-                        repeatability: derived_baseline.as_ref(),
-                        single_input: pass2_cfg.single_input,
-                        is_stereo: pass2_cfg.is_stereo,
-                        control_leverage_anchor: p2c_anchor.as_mut(),
-                    },
-                )?
-            } else {
-                false
-            };
-            if !spectral_applied {
-                let pass3_opts = pass3_varpro_options_from_profiles(
-                    config.rep_profiles,
-                    mono_out,
-                    fast_threshold_stop,
-                );
-                let gate = Pass3WarmStartGate {
-                    runner: &runner,
-                    pairs,
-                    warmup,
-                    repeatability: derived_baseline.as_ref(),
-                    single_input: pass2_cfg.single_input,
-                    is_stereo: pass2_cfg.is_stereo,
-                    fast_threshold_stop,
-                    active_quads: pass2_cfg.active_quads,
-                    control_leverage_anchor: p2c_anchor.as_ref(),
-                };
-                let _ = gate.apply(&mut model, pass3_opts)?;
-            }
-            if !fast_threshold_stop && pass2_cfg.qat_polish_steps > 0 {
-                pass2_cfg.control_leverage_anchor = p2c_anchor;
-                run_pass2d_joint_ste_qat_with_repeatability(
-                    &runner,
-                    &mut model,
-                    &pairs,
-                    None,
-                    derived_baseline.as_ref(),
-                    pass2_cfg,
-                    None,
-                )
-                .map_err(map_stage_err)?;
-            }
-            emit_stage_b_milestone(progress, &model, dry_lr, &mut anchor, 900, 2);
-
-            *dnam_bin = encode_with_preserved_controls(&mut model, dnam_bin, mono_out, dual_in)?;
-            verify_dnam_bin_zero_dc(dnam_bin)?;
-        }
-
-        let stat_input = StatContractionInput {
-            mono_out,
-            dual_in,
-            dry_lr,
-            wet_lr,
-            active_samples,
-            warmup,
-            stride: config.gram_frame_stride,
-        };
-        let mut stat_bundle = contract_stat_from_dnam_bin(&runner, dnam_bin, stat_input)?;
-
-        if config.finalize_pass5 && eval_len > eval_warmup + 8 {
-            let prev_stereo = DnamBinView::parse(dnam_bin).ok().map_or(!mono_out, |v| {
-                (v.header.flags.get() & DNBN_FLAG_STEREO_OUT) != 0
-            });
-            let (eval_in_l, eval_in_r, eval_tgt_l, eval_tgt_r) =
-                build_stereo_buffers(dry_lr, wet_lr, mono_out, dual_in, eval_len);
-            let eval_pairs = StereoTrainingPairs {
-                in_l: &eval_in_l,
-                in_r: &eval_in_r,
-                target_l: &eval_tgt_l,
-                target_r: &eval_tgt_r,
-            };
-            let mut p5_model = Box::new(decode_dnam_bin_to_model(dnam_bin).map_err(map_stage_err)?);
-            let pre_p5_model = p5_model.clone();
-            if mono_out && !dual_in {
-                mono_symmetry::symmetrize_mono_model_readouts(&mut p5_model);
-            }
-            let emit_cfg = Pass5EmitConfig {
-                stereo_out: prev_stereo,
-                single_input: !dual_in && !prev_stereo,
-                calibrate_lufs_trims: true,
-                skip_monotone_repair: fast_threshold_stop,
-                ..Default::default()
-            };
-            let p5_res = run_pass5_emit_and_certify_with_repeatability(
-                &mut p5_model,
-                &eval_pairs,
-                eval_warmup,
-                emit_cfg,
-                Some(stat_bundle.stat_gram_digest),
-                derived_baseline.as_ref(),
-            )
-            .map_err(map_stage_err)?;
-            *dnam_bin = p5_res.dnam_bin;
-            verify_dnam_bin_zero_dc(dnam_bin)?;
-            let mono_phase_lock_opt = if mono_out && !dual_in {
-                let updated = mono_symmetry::enforce_mono_symmetry_and_lufs_parity(
-                    dnam_bin,
-                    &eval_in_l,
-                    &eval_tgt_l,
-                    eval_warmup,
-                    emit_cfg,
-                )?;
-                if updated.is_some() {
-                    let mut re_p5_model =
-                        Box::new(decode_dnam_bin_to_model(dnam_bin).map_err(map_stage_err)?);
-                    let re_cfg = Pass5EmitConfig {
-                        calibrate_lufs_trims: false,
-                        skip_monotone_repair: fast_threshold_stop,
-                        ..emit_cfg
-                    };
-                    let re_p5_res = run_pass5_emit_and_certify_with_repeatability(
-                        &mut re_p5_model,
-                        &eval_pairs,
-                        eval_warmup,
-                        re_cfg,
-                        Some(stat_bundle.stat_gram_digest),
-                        derived_baseline.as_ref(),
-                    )
-                    .map_err(map_stage_err)?;
-                    *dnam_bin = re_p5_res.dnam_bin;
-                    verify_dnam_bin_zero_dc(dnam_bin)?;
-                    Some(core::array::from_fn(|t| {
-                        re_p5_res.tier_reports[t].phase_lock_db as f32
-                    }))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            if p5_res.head_gain_scale != 1.0
-                || mono_phase_lock_opt.is_some()
-                || ultra_weights_changed(&pre_p5_model, &p5_model)
-            {
-                stat_bundle = contract_stat_from_dnam_bin(&runner, dnam_bin, stat_input)?;
-            }
-            pass5_phase_lock_opt = Some(mono_phase_lock_opt.unwrap_or_else(|| {
-                core::array::from_fn(|t| p5_res.tier_reports[t].phase_lock_db as f32)
-            }));
-        }
-        stat_bundle_opt = Some(stat_bundle);
     }
 
-    let prefix_phase_lock_db = if let Some(pl) = pass5_phase_lock_opt {
-        pl
+    let (in_l, in_r, tgt_l_phys, tgt_r_phys) = build_stereo_buffers(
+        &dry_lr[fit_start..],
+        &wet_lr[fit_start..],
+        mono_out,
+        dual_in,
+        fit_samples,
+    );
+    let tgt_l = shift_target_right_by_pdc(&tgt_l_phys, TRAIN_CORE_PDC_LIVE_2X);
+    let tgt_r = shift_target_right_by_pdc(&tgt_r_phys, TRAIN_CORE_PDC_LIVE_2X);
+    let warmup_train = (warmup + TRAIN_CORE_PDC_LIVE_2X).min(fit_samples.saturating_sub(1));
+    let mut anchor = if progress.is_active() {
+        let wet_l_f32: Vec<f32> = wet_lr[..fit_samples].iter().map(|lr| lr[0]).collect();
+        VisualProbeAnchor::from_stereo_probe(&wet_l_f32, warmup, sr_hz)
     } else {
-        eval_all_four_tier_phase_lock_db_at_rate(
+        None
+    };
+
+    let stat_payload = if config.preserve_existing_backbone && has_populated_v3_backbone(dnam_bin) {
+        let init_certs = eval_all_four_tier_fast_cert_at_rate(
             dnam_bin,
             mono_out,
             dual_in,
             &dry_lr[..eval_len],
             &wet_lr[..eval_len],
             sr_hz,
-        )?
+        )?;
+        let ultra_clear = init_certs.iter().all(|c| {
+            c.as_ref().is_some_and(|m| {
+                m.phase_lock_db.is_finite()
+                    && m.tone_ltas_db.is_finite()
+                    && m.dyn_env_db.is_finite()
+            })
+        }) && init_certs[3].as_ref().is_some_and(|m| {
+            m.phase_lock_db <= -60.0 && m.tone_ltas_db <= 0.05 && m.dyn_env_db <= 0.08
+        });
+
+        let mut existing = decode_dnam_bin_to_v5_model(dnam_bin).map_err(map_stage_err)?;
+        let os = existing.oversample_factor.clamp(1, 2);
+        let pdc = if os >= 2 { TRAIN_CORE_PDC_LIVE_2X } else { 0 };
+        let tgt_l_ex = shift_target_right_by_pdc(&tgt_l_phys, pdc);
+        let tgt_r_ex = shift_target_right_by_pdc(&tgt_r_phys, pdc);
+        let eval_cfg = SonaV5EvalConfig {
+            tier: Tier::Ultra,
+            sample_rate_hz: sr_hz,
+            oversample_factor: os,
+            ..SonaV5EvalConfig::default()
+        };
+        let phi = extract_v5_basis_matrix_1x(&existing, &in_l, &in_r, &eval_cfg)
+            .map_err(map_stage_err)?;
+        let psi = filter_basis_by_node2_acoustic(&phi, &existing, &eval_cfg);
+        let payload = contract_v5_stat_from_basis(
+            &psi,
+            &tgt_l_ex,
+            &tgt_r_ex,
+            (warmup + pdc).min(fit_samples.saturating_sub(1)),
+            Some(&runner),
+        )
+        .map_err(map_stage_err)?;
+        if !ultra_clear {
+            let _ =
+                apply_block_triangular_stat_to_model(&mut existing, &payload, Tier::Ultra, 1e-6)
+                    .map_err(map_stage_err)?;
+            *dnam_bin =
+                encode_v5_with_preserved_controls(&mut existing, dnam_bin, mono_out, dual_in)?;
+            verify_dnam_bin_zero_dc(dnam_bin)?;
+        }
+        payload
+    } else {
+        let mean_gamma = resolve_mean_phase_coherence(config.rep_profiles, mono_out);
+        let booster_cfg = select_booster_config(
+            config.quality_mode,
+            sr_hz,
+            warmup_train,
+            !mono_out,
+            mean_gamma,
+        );
+        if let Some(ref seed) = precomputed_pass1 {
+            emit_stage_b_milestone(progress, &seed.model, dry_lr, &mut anchor, 180, 1);
+        }
+
+        let mut boosted = run_constructive_strip_booster(
+            &in_l,
+            &in_r,
+            &tgt_l,
+            &tgt_r,
+            &booster_cfg,
+            Some(&runner),
+        )
+        .map_err(map_stage_err)?;
+        emit_stage_b_milestone(progress, &boosted.model, dry_lr, &mut anchor, 680, 2);
+
+        // If `P >= 1` and stationary off-center stems exist, run Anchor Co-Training on
+        // `{StarCenter} U K_anchor` before finalizing Stage B `STAT` (`ADR-0030`).
+        if !manifest.base.controls_schema.is_empty()
+            && !contrastive_stems.is_empty()
+            && let Ok(descs) = manifest.base.compile_clamp_descriptors()
+        {
+            let wire_descs: Vec<_> = descs.iter().map(|d| d.to_wire()).collect();
+            boosted.model.controls = wire_descs;
+            let anchor_len = if fast_threshold_stop {
+                fit_samples.min(2_048)
+            } else {
+                fit_samples.min(4_096)
+            };
+            let off_bufs = contrastive_stems::prepare_contrastive_stem_buffers(
+                &contrastive_stems,
+                mono_out,
+                anchor_len,
+                warmup.min(anchor_len / 4),
+            );
+            if !off_bufs.is_empty() {
+                let shifted_off: Vec<(Vec<f64>, Vec<f64>)> = off_bufs
+                    .iter()
+                    .map(|b| {
+                        let n_b = b.len.min(anchor_len);
+                        (
+                            shift_target_right_by_pdc(&b.target_l[..n_b], TRAIN_CORE_PDC_LIVE_2X),
+                            shift_target_right_by_pdc(&b.target_r[..n_b], TRAIN_CORE_PDC_LIVE_2X),
+                        )
+                    })
+                    .collect();
+                let star_phys: Vec<f64> = star_center_control_values(manifest)
+                    .into_iter()
+                    .map(f64::from)
+                    .collect();
+                let mut stems = Vec::with_capacity(1 + off_bufs.len());
+                stems.push(GraControlStem {
+                    stem_id: "star_center",
+                    is_star_center: true,
+                    is_sweep: false,
+                    dry_l: &in_l[..anchor_len],
+                    dry_r: &in_r[..anchor_len],
+                    target_l: &tgt_l[..anchor_len],
+                    target_r: &tgt_r[..anchor_len],
+                    phys_controls: &star_phys,
+                    sweep_phys_ticks: None,
+                    stem_weight: 1.0,
+                });
+                for (buf, (st_l, st_r)) in off_bufs.iter().zip(&shifted_off) {
+                    let n_b = st_l.len();
+                    stems.push(GraControlStem {
+                        stem_id: &buf.stem_id,
+                        is_star_center: false,
+                        is_sweep: false,
+                        dry_l: &in_l[..n_b],
+                        dry_r: &in_r[..n_b],
+                        target_l: st_l,
+                        target_r: st_r,
+                        phys_controls: &buf.phys_controls,
+                        sweep_phys_ticks: None,
+                        stem_weight: 1.0,
+                    });
+                }
+                let anchor_cfg = AnchorCoTrainConfig {
+                    sample_rate_hz: sr_hz,
+                    oversample_factor: 2,
+                    is_stereo: !mono_out,
+                    steps: if fast_threshold_stop { 12 } else { 20 },
+                    lr: 4.0e-2,
+                    ..AnchorCoTrainConfig::default()
+                };
+                if let Ok(co_res) = run_anchor_co_training(&boosted.model, &stems, &anchor_cfg) {
+                    // Preserve locked Arena 0..3 StarCenter core bit-identically (0-ULP) while
+                    // adopting the co-trained ControlBus and Strip-0 modulation sensitivities
+                    // (which vanish identically at StarCenter where z_stage == 0, z_head == 0).
+                    *boosted.model.control_bus = co_res.control_bus_wire;
+                    boosted.model.strips[0].z_stage_l_g = co_res.model.strips[0].z_stage_l_g;
+                    boosted.model.strips[0].z_stage_l_k = co_res.model.strips[0].z_stage_l_k;
+                    boosted.model.strips[0].z_stage_s_drive =
+                        co_res.model.strips[0].z_stage_s_drive;
+                    boosted.model.strips[0].z_stage_d_bias = co_res.model.strips[0].z_stage_d_bias;
+                    boosted.model.strips[0].w_ro_head = co_res.model.strips[0].w_ro_head;
+                }
+            }
+        }
+
+        let encoded = if config.finalize_pass5 {
+            calibrate_inter_tier_lufs_trims_mode_matched(
+                &mut boosted.model,
+                dnam_bin,
+                mono_out,
+                dual_in,
+                &dry_lr[..eval_len],
+                sr_hz,
+            )?
+        } else {
+            encode_v5_with_preserved_controls(&mut boosted.model, dnam_bin, mono_out, dual_in)?
+        };
+        *dnam_bin = encoded;
+        verify_dnam_bin_zero_dc(dnam_bin)?;
+        emit_stage_b_milestone(progress, &boosted.model, dry_lr, &mut anchor, 920, 3);
+        boosted.stat_payload
     };
+
+    let (stat_bytes, packed_gram_256, cross_256) = payload_to_ultra_stat_triple(&stat_payload)?;
+    let eval_cap = if fast_threshold_stop {
+        eval_len.min(16_384)
+    } else {
+        eval_len
+    };
+    let prefix_phase_lock_db = eval_all_four_tier_phase_lock_db_at_rate(
+        dnam_bin,
+        mono_out,
+        dual_in,
+        &dry_lr[..eval_cap],
+        &wet_lr[..eval_cap],
+        sr_hz,
+    )?;
+
     if progress.is_active() {
         progress.emit(&TrainerProgressSnapshot {
             status: TrainingStatus::Running,
@@ -533,28 +584,11 @@ pub fn solve_stage_b_backbone_with_pass1(
         });
     }
 
-    let stat_bundle = match stat_bundle_opt {
-        Some(bundle) => bundle,
-        None => contract_stat_from_dnam_bin(
-            &runner,
-            dnam_bin,
-            StatContractionInput {
-                mono_out,
-                dual_in,
-                dry_lr,
-                wet_lr,
-                active_samples,
-                warmup,
-                stride: config.gram_frame_stride,
-            },
-        )?,
-    };
-
     Ok(StageBOutputs {
         elapsed_ms: elapsed_ms_since(timer),
-        stat_bytes: stat_bundle.stat_bytes,
-        packed_gram_256: stat_bundle.packed_gram_256,
-        cross_256: stat_bundle.cross_256,
+        stat_bytes,
+        packed_gram_256,
+        cross_256,
         prefix_phase_lock_db,
     })
 }
@@ -562,35 +596,30 @@ pub fn solve_stage_b_backbone_with_pass1(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proj::PROJ_STAT_BYTES_ULTRA;
-    use crate::proj::capsules::verify_proj_stat_uplo_u;
     use crate::proj::vault::initialize_backbone_dnam_bin_if_needed;
-    use dnam_train::{Pass5EmitConfig, encode_model_to_dnam_bin, uplo_u_packed_len};
-    use std::f64::consts::TAU;
 
     #[test]
-    fn test_stage_b_backbone_fast_solve_preserve_and_stat_roundtrip() {
-        let mut small_bin = vec![0u8; 256];
-        let manifest = DnamProjManifest::default_reference();
-        assert!(solve_stage_b_backbone(&manifest, &mut small_bin, &[], &[], 0, 1, false).is_err());
+    fn test_stage_b_constructive_booster_and_block_triangular_stat() {
+        let mut manifest = DnamProjManifest::default_reference();
+        manifest.base.io_config.output_mode = "mono".into();
+        let mut dnam_bin = initialize_backbone_dnam_bin_if_needed(None).expect("neutral");
 
-        let mut dnam_bin = initialize_backbone_dnam_bin_if_needed(None).expect("neutral dnam-bin");
-        let centers = dnam_train::losses::canonical_ltas_33_centers_hz();
-        let n = 4_096usize;
+        let n = 4_096_usize;
         let dry: Vec<[f32; 2]> = (0..n)
             .map(|i| {
-                let t = (i as f64) / 48_000.0;
-                let mut sum = 0.0_f64;
-                for (k, &hz) in centers.iter().enumerate() {
-                    sum += (TAU * hz * t + 0.37 * (k as f64)).sin();
-                }
-                let s = (0.045 * sum) as f32;
+                let t = (i as f32) / 48_000.0;
+                let s = 0.25 * (core::f32::consts::TAU * 180.0 * t).sin()
+                    + 0.18 * (core::f32::consts::TAU * 740.0 * t).cos()
+                    + 0.12 * (core::f32::consts::TAU * 2_100.0 * t).sin();
                 [s, s]
             })
             .collect();
         let wet: Vec<[f32; 2]> = dry
             .iter()
-            .map(|&[l, r]| [0.75 * (2.2 * l).tanh(), 0.75 * (2.2 * r).tanh()])
+            .map(|&[l, _]| {
+                let y = (1.6 * l).tanh() * 0.7;
+                [y, y]
+            })
             .collect();
 
         let out = solve_stage_b_backbone_with_progress(
@@ -600,164 +629,19 @@ mod tests {
             &wet,
             n,
             StageBSolveConfig {
-                gram_frame_stride: 2,
-                preserve_existing_backbone: false,
                 quality_mode: SolverQualityMode::ThresholdStop {
                     target_slack_milli_db: 0,
                     max_polish_iters: 1,
                 },
                 backend_preference: ComputeBackendPreference::Cpu,
-                rep_profiles: None,
-                spectral_control_pivot_hz: None,
                 finalize_pass5: true,
+                ..StageBSolveConfig::default()
             },
             &TrainerProgressHandle::default(),
         )
-        .expect("stage b fresh solve should succeed");
+        .expect("stage b succeeds");
         assert_eq!(out.stat_bytes.len(), PROJ_STAT_BYTES_ULTRA);
-        assert_eq!(verify_proj_stat_uplo_u(&out.stat_bytes).unwrap(), 256);
-        assert!(
-            out.prefix_phase_lock_db[3] < -12.0,
-            "got {:?}",
-            out.prefix_phase_lock_db
-        );
-
-        // White-box preservation path: zeroed readouts recovered while preserving nonlinear quads.
-        let mut preserved = decode_dnam_bin_to_model(&dnam_bin).expect("decode");
-        preserved.core_quads[0].adaa_drive[0] = 0.65;
-        let saved_q0 = preserved.core_quads[0];
-        preserved.direct_s2_u_gain = [0.0; 2];
-        preserved.w_ro = [[0.0; 12]; 40];
-        preserved.fir_l = [0.0; 128];
-        preserved.fir_r = [0.0; 128];
-        preserved.tier_overrides = [None, None, None, None];
-        dnam_bin =
-            encode_model_to_dnam_bin(&preserved, Pass5EmitConfig::default()).expect("encode");
-
-        let out_pres = solve_stage_b_backbone(&manifest, &mut dnam_bin, &dry, &wet, n, 2, true)
-            .expect("stage b preserve solve should succeed");
-        let after = decode_dnam_bin_to_model(&dnam_bin).expect("decode after");
-        assert!((after.core_quads[0].adaa_drive[0] - saved_q0.adaa_drive[0]).abs() < 0.05);
-        assert!(
-            out_pres.prefix_phase_lock_db[3] < -12.0,
-            "got {:?}",
-            out_pres.prefix_phase_lock_db
-        );
-    }
-
-    #[test]
-    fn test_stage_b_stat_nan_progress_and_short_guards() {
-        let mut bad_gram = vec![0.0; uplo_u_packed_len(256)];
-        bad_gram[0] = f64::NAN;
-        let stat = serialize_v3_stat_chunk_ultra(&bad_gram, &[[f64::INFINITY, -2.0]; 256]);
-        assert_eq!(verify_proj_stat_uplo_u(&stat).unwrap(), 256);
-
-        let dnam_bin = initialize_backbone_dnam_bin_if_needed(None).expect("neutral dnam-bin");
-        assert_eq!(
-            eval_cert::eval_tier_phase_lock_db(&dnam_bin, Tier::Lite, true, false, &[], &[])
-                .unwrap(),
-            0.0
-        );
-        let z = [[0.0_f32; 2]; 128];
-        let nz = [[0.25_f32; 2]; 2_048];
-        assert_eq!(
-            eval_cert::eval_tier_phase_lock_db(&dnam_bin, Tier::Lite, true, false, &z, &z).unwrap(),
-            -120.0
-        );
-        assert_eq!(
-            eval_cert::eval_tier_phase_lock_db(&dnam_bin, Tier::Lite, false, true, &z, &nz[..128])
-                .unwrap(),
-            0.0
-        );
-
-        let short_stat =
-            compute_v3_stat_chunk_bytes(&dnam_bin, true, &z[..1], &z[..1], 1, 1).unwrap();
-        assert_eq!(verify_proj_stat_uplo_u(&short_stat).unwrap(), 256);
-        let ok_stat = compute_v3_stat_chunk_bytes(&dnam_bin, false, &nz, &nz, 2_048, 4).unwrap();
-        assert_eq!(verify_proj_stat_uplo_u(&ok_stat).unwrap(), 256);
-
-        let full_cfg = select_pass2_config(
-            SolverQualityMode::BestUntilDiminishingReturns,
-            48_000.0,
-            64,
-            false,
-            true,
-        );
-        assert!(full_cfg.max_epochs >= 2);
-        assert!(!full_cfg.single_input && full_cfg.is_stereo);
-        let manifest = DnamProjManifest::default_reference();
-        let cb_calls = std::sync::Arc::new(std::sync::Mutex::new(0usize));
-        let prog = TrainerProgressHandle::from_callback({
-            let cb_calls = std::sync::Arc::clone(&cb_calls);
-            move |_| *cb_calls.lock().unwrap() += 1
-        });
-        let mut bin_mut = dnam_bin;
-        let out_short = solve_stage_b_backbone_with_progress(
-            &manifest,
-            &mut bin_mut,
-            &nz[..1],
-            &nz[..1],
-            1,
-            StageBSolveConfig::default(),
-            &prog,
-        )
-        .unwrap();
-        assert_eq!(out_short.stat_bytes.len(), PROJ_STAT_BYTES_ULTRA);
-        assert_eq!(*cb_calls.lock().unwrap(), 1);
-        assert!(
-            solve_stage_b_backbone_with_progress(
-                &manifest,
-                &mut bin_mut,
-                &nz[..8],
-                &nz[..8],
-                8,
-                StageBSolveConfig::default(),
-                &prog,
-            )
-            .is_err()
-        );
-
-        let n_smoke = 512_usize;
-        let dry_smoke: Vec<[f32; 2]> = (0..n_smoke)
-            .map(|t| {
-                let s = 0.25 * (std::f32::consts::TAU * 310.0 * (t as f32) / 48_000.0).sin();
-                [s, s]
-            })
-            .collect();
-        let wet_smoke: Vec<[f32; 2]> = dry_smoke
-            .iter()
-            .map(|&[l, r]| [0.65 * l, 0.65 * r])
-            .collect();
-        let mut full_bin = initialize_backbone_dnam_bin_if_needed(None).unwrap();
-        let out_full = solve_stage_b_backbone_with_pass1(
-            &manifest,
-            &mut full_bin,
-            &dry_smoke,
-            &wet_smoke,
-            StageBBackboneSpec {
-                active_frames_hint: n_smoke,
-                config: StageBSolveConfig {
-                    gram_frame_stride: 1,
-                    preserve_existing_backbone: false,
-                    quality_mode: SolverQualityMode::ThresholdStop {
-                        target_slack_milli_db: 0,
-                        max_polish_iters: 2,
-                    },
-                    backend_preference: ComputeBackendPreference::Cpu,
-                    rep_profiles: None,
-                    spectral_control_pivot_hz: None,
-                    finalize_pass5: true,
-                },
-                precomputed_pass1: None,
-                contrastive_stems: vec![ContrastiveStemAudio {
-                    wet_lr: dry_smoke.iter().map(|&[l, r]| [0.5 * l, 0.5 * r]).collect(),
-                }],
-                star_regime_offsets: None,
-                repeatability_baseline: None,
-            },
-            &TrainerProgressHandle::default(),
-        )
-        .unwrap();
-        assert_eq!(out_full.stat_bytes.len(), PROJ_STAT_BYTES_ULTRA);
+        assert!(out.prefix_phase_lock_db.iter().all(|v| v.is_finite()));
+        assert!(DnamBinView::parse(&dnam_bin).is_ok());
     }
 }

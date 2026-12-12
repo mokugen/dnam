@@ -129,16 +129,31 @@ pub(super) fn refine_causal_probe_tau_coarse(dry: &[f32], wet: &[f32], raw_causa
             })
             .collect();
         let max_lag = (ten_pct_lag + 64).min(2_048);
+        let search_ceiling = Some((ten_pct_lag as f64) + 2.0);
         if let Ok(est) = estimate_hybrid_multiregime_alignment(
             &dry[..wet_ac.len()],
             &wet_ac,
             48_000,
             max_lag,
-            None,
+            search_ceiling,
             false,
-        ) && est.linear_coherence.abs() >= 0.98
-        {
-            return est.total_lag_samples.round().max(0.0);
+        ) {
+            let coh = est.linear_coherence.abs();
+            if coh >= 0.98 {
+                return est.total_lag_samples.round().max(0.0);
+            }
+            // Linear-phase ADC/DAC/oversampler pre-ringing triggers `raw_lag_idx` 2..4 samples
+            // before the true main wavefront (`ten_pct_lag`) even when a downstream cabinet or
+            // amplifier lowers single-probe linear coherence below 0.98.
+            if raw_lag_idx > 0
+                && ten_pct_lag > raw_lag_idx + 1
+                && ten_pct_lag <= raw_lag_idx + 4
+                && coh >= 0.50
+                && est.total_lag_samples >= raw_causal_lag
+                && (est.total_lag_samples - (ten_pct_lag as f64)).abs() <= 2.5
+            {
+                return (ten_pct_lag as f64).max(raw_causal_lag);
+            }
         }
     }
     raw_causal_lag

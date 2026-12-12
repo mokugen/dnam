@@ -1,11 +1,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs, missing_debug_implementations)]
-//! Data-driven off-center `STMC` stem extraction for Stage B contrastive FiLM backbone
-//! training (`#7`, `REQ-1.6`, `REQ-1.9`).
+//! Data-driven off-center `STMC` stem extraction for Stage B Anchor Co-Training (`REQ-1.6`, `REQ-1.9`).
 
 use std::collections::BTreeMap;
-
-use dnam_train::solver::pass2_opt::ContrastiveStemPair;
 
 use crate::proj::capsules::verify_proj_stmc_capsule;
 use crate::proj::schema::DnamProjManifest;
@@ -15,16 +12,21 @@ use crate::solver::decode_coreset_lr;
 const MIN_CONTRASTIVE_STEM_FRAMES: usize = 64;
 const MIN_REGIME2_FRAMES: usize = 256;
 
-/// Stationary off-center candidate stem wet coreset audio passed into Pass 2B contrastive FiLM.
+/// Stationary off-center candidate stem wet coreset audio passed into Stage B Anchor Co-Training.
 #[derive(Debug, Clone)]
 pub struct ContrastiveStemAudio {
+    /// Deterministic stem identifier from `stems_registry`.
+    pub stem_id: String,
+    /// Physical control coordinates parsed from `controls_meta`.
+    pub phys_controls: Vec<f64>,
     /// Stereo (`[L, R]`) target waveform decoded from an enabled non-`StarCenter` `STMC` capsule.
     pub wet_lr: Vec<[f32; 2]>,
 }
 
-/// Owned `f64` target buffers for one valid off-center stem ready to borrow into
-/// [`ContrastiveStemPair`].
+/// Owned `f64` target buffers for one valid off-center stem ready for `GraControlStem`.
 pub(super) struct ContrastiveStemF64 {
+    pub(super) stem_id: String,
+    pub(super) phys_controls: Vec<f64>,
     pub(super) len: usize,
     pub(super) target_l: Vec<f64>,
     pub(super) target_r: Vec<f64>,
@@ -41,6 +43,7 @@ pub(crate) fn collect_contrastive_offcenter_stems(
     if manifest.base.controls_schema.is_empty() {
         return Vec::new();
     }
+    let base_ctrls = crate::solver::stage_c_knobs::star_center_control_values(manifest);
     let mut out = Vec::new();
     for stem in manifest
         .stems_registry
@@ -70,7 +73,16 @@ pub(crate) fn collect_contrastive_offcenter_stems(
         {
             continue;
         }
-        out.push(ContrastiveStemAudio { wet_lr });
+        let phys_f32 = crate::solver::stage_c_knobs::parse_stem_control_values(
+            manifest,
+            &stem.controls_meta,
+            &base_ctrls,
+        );
+        out.push(ContrastiveStemAudio {
+            stem_id: stem.stem_id.clone(),
+            phys_controls: phys_f32.into_iter().map(f64::from).collect(),
+            wet_lr,
+        });
     }
     out
 }
@@ -129,29 +141,14 @@ pub(super) fn prepare_contrastive_stem_buffers(
             .map(|lr| f64::from(if mono_out { lr[0] } else { lr[1] }))
             .collect();
         out.push(ContrastiveStemF64 {
+            stem_id: stem.stem_id.clone(),
+            phys_controls: stem.phys_controls.clone(),
             len: n,
             target_l,
             target_r,
         });
     }
     out
-}
-
-/// Borrows prepared off-center buffers alongside matching prefixes of `StarCenter` dry `[in_l, in_r]`.
-pub(super) fn borrow_contrastive_stem_pairs<'a>(
-    buffers: &'a [ContrastiveStemF64],
-    in_l: &'a [f64],
-    in_r: &'a [f64],
-) -> Vec<ContrastiveStemPair<'a>> {
-    buffers
-        .iter()
-        .map(|buf| ContrastiveStemPair {
-            in_l: &in_l[..buf.len],
-            in_r: &in_r[..buf.len],
-            target_l: &buf.target_l,
-            target_r: &buf.target_r,
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -245,7 +242,6 @@ mod tests {
             mk_stem_entry(3, false, false),
         ];
 
-        // No controls in schema -> empty.
         assert!(collect_contrastive_offcenter_stems(&manifest, &stmc, 200).is_empty());
 
         let ctrl: ControlSchemaDef = serde_json::from_value(serde_json::json!({
@@ -266,10 +262,6 @@ mod tests {
         let buffers = prepare_contrastive_stem_buffers(&collected, true, 128, 16);
         assert_eq!(buffers.len(), 1);
         assert_eq!(buffers[0].target_r, buffers[0].target_l);
-        let dry = vec![0.1_f64; 128];
-        let pairs = borrow_contrastive_stem_pairs(&buffers, &dry, &dry);
-        assert_eq!(pairs.len(), 1);
-        assert_eq!(pairs[0].in_l.len(), 128);
     }
 
     #[test]

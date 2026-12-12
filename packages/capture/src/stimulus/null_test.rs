@@ -14,7 +14,7 @@ use dnam_engine::container::extract_dnam_bin;
 use dnam_engine::provenance::DefaultCryptoProvider;
 use dnam_engine::schema::DnamError;
 use dnam_engine::{DnamEngine, Tier};
-use dnam_train::{Pass5EmitConfig, decode_dnam_bin_to_model};
+use dnam_train::decode_dnam_bin_to_v5_model;
 use dnam_vm::math::DefaultMathBackend;
 
 use crate::proj::PROJ_FLAG_COMPACTED_CAPSULES;
@@ -157,7 +157,7 @@ pub fn run_live_null_test_and_autopatch(
     }
 
     let timer = now_ms_token();
-    let mut model = decode_dnam_bin_to_model(init_dbin).map_err(map_train_err)?;
+    let mut model = decode_dnam_bin_to_v5_model(init_dbin).map_err(map_train_err)?;
     let verify_n = n_frames.min(8_192);
     let compacted = (view.preamble.lifecycle_flags & PROJ_FLAG_COMPACTED_CAPSULES) != 0;
     let mut updated_manifest = view.manifest.clone();
@@ -173,22 +173,17 @@ pub fn run_live_null_test_and_autopatch(
     let star_core_pair = extract_star_coreset_pair(&view, &updated_manifest);
     let rig_drifted_pre = prev_coreset_phase_lock
         .is_some_and(|prev| pre_phase_lock_db > prev[3] + RIG_DRIFT_DELTA_DB);
-    let emit_cfg = Pass5EmitConfig {
-        stereo_out: !mono_out,
-        single_input: !need_stereo_in && mono_out,
-        tail_time_ms: updated_manifest.base.io_config.tail_time_ms,
-        ..Pass5EmitConfig::default()
-    };
     let mut patched_dbin = apply_cholesky_patch_and_calibrate_trims(
         &mut model,
         &CholeskyPatchSpec {
+            init_dbin,
             star_core_pair: star_core_pair.as_ref(),
             live_dry: &live_dry,
             live_wet: &live_wet,
             rig_drifted_pre,
             mono_out,
             need_stereo_in,
-            emit_cfg,
+            tail_time_ms: updated_manifest.base.io_config.tail_time_ms,
         },
     )?;
     let patch_ms = elapsed_ms_since(timer);
@@ -290,7 +285,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use dnam_engine::schema::{TierFidelityProfile, TierRepeatabilityFidelity};
-    use dnam_train::encode_model_to_dnam_bin;
+    use dnam_train::encode_v5_model_to_dnam_bin;
     use zerocopy::IntoBytes;
     use zerocopy::byteorder::little_endian::F32 as Zf32;
 
@@ -486,24 +481,13 @@ mod tests {
     }
 
     fn build_linear_readout_model_bin(initial_gain: f64) -> Vec<u8> {
-        let mut model = dnam_train::SonaModelF64::new(48_000.0);
-        model.direct_s2_u_gain = [0.0, 0.0];
-        model.core_quads[0].tone_dir[0] = 1.0;
-        model.core_quads[0].tone_lp[0] = 0.0;
-        model.core_quads[0].tone_bp[0] = 0.0;
-        model.core_quads[0].tone_hp[0] = 0.0;
-        model.core_quads[0].tone_ap[0] = 0.0;
-        model.core_quads[0].adaa_drive[0] = 0.0;
-        model.w_ro[0][0] = initial_gain;
-        encode_model_to_dnam_bin(
-            &model,
-            Pass5EmitConfig {
-                stereo_out: false,
-                single_input: true,
-                ..Pass5EmitConfig::default()
-            },
-        )
-        .unwrap()
+        let mut model = dnam_train::SonaV5ModelF64::new(48_000.0);
+        model.header_flags &= !dnam_vm::bin::DNBN_FLAG_STEREO_OUT;
+        model.header_flags |= dnam_vm::bin::DNBN_FLAG_SINGLE_INPUT;
+        model.g_di_lr = [0.0, 0.0];
+        model.strips[0].w_ro_lr[0][12] = initial_gain;
+        model.strips[0].w_ro_lr[1][12] = initial_gain;
+        encode_v5_model_to_dnam_bin(&model, Tier::Ultra).unwrap()
     }
 
     #[test]
@@ -529,9 +513,9 @@ mod tests {
         assert!(rep_fast.pre_patch_phase_lock_db <= -119.5);
 
         // Non-zero 44.1 kHz stereo mock triggers resampling, Cholesky attempt, and safe rollback/apply.
-        let dnam_bin = encode_model_to_dnam_bin(
-            &dnam_train::SonaModelF64::new(48_000.0),
-            Pass5EmitConfig::default(),
+        let dnam_bin = dnam_train::encode_v5_model_to_dnam_bin(
+            &dnam_train::SonaV5ModelF64::new(48_000.0),
+            Tier::Ultra,
         )
         .unwrap();
         let mut m = DnamProjManifest::default_reference();
@@ -570,17 +554,22 @@ mod tests {
         );
         assert!(rep.post_patch_phase_lock_db < rep.pre_patch_phase_lock_db - 10.0);
 
-        // 2. Neutral 1.0x pass-through backbone where Cholesky improves phase_lock_db (-8.1 -> -16.1 dB)
-        //    but degrades tone_ltas_db/dyn_env_db -> UATT gates MUST reject and roll back cleanly.
+        // 2. When a patched readout degrades StarCenter coreset phase-lock (simulated by a
+        //    tightly locked -60 dB baseline facing a mismatched drifted live target), UATT
+        //    non-regression gates MUST reject and roll back cleanly with 0-byte mutation.
         let backbone_dbin = initialize_backbone_dnam_bin_if_needed(None).unwrap();
         let (proj_bb, init_bb_dnam) =
-            build_star_proj_fixture(backbone_dbin, Some(fp), [-20.0; 4], false);
+            build_star_proj_fixture(backbone_dbin, Some(fp), [-60.0; 4], false);
+        let mut drifted_tgt = MockNullTarget {
+            stereo: false,
+            orthogonal: true,
+        };
         let (out_proj, out_dnam, rep_rb) =
-            run_live_null_test_and_autopatch(&proj_bb, &mut tgt, -120.0).unwrap();
+            run_live_null_test_and_autopatch(&proj_bb, &mut drifted_tgt, -120.0).unwrap();
         assert!(rep_rb.reload_in_place_verified);
         assert!(
             !rep_rb.autopatch_applied,
-            "UATT tone/dyn gates must roll back regression despite phase_lock improvement"
+            "UATT tone/dyn/coreset gates must roll back regressing live patch"
         );
         assert_eq!(
             rep_rb.post_patch_phase_lock_db,

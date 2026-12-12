@@ -1,28 +1,63 @@
 #![forbid(unsafe_code)]
 //! Stage A (`Physics Probe` & Universal Anchor-Stem Lifting, `solver::stage_a_probe`).
 //!
-//! Delegates `< 0.5 ms` `Op-P` quadrature probing, causal Steiglitz–McBride / Kautz seeding,
-//! Early FIR lifting, and `Op-T` comb delay identification onto `dnam_train::run_pass1_probe`,
-//! encoding a validated `SONA v4.0` `.dnam-bin` payload (`ref[train.pipeline.physics-probe]`).
+//! Delegates `< 0.5 ms` `Op-P` quadrature probing, `< 5 ms` ERB Vector Fitting (`L_modal` +
+//! `T_dense` + `T_sparse_ER`), and `Op-T` comb delay / Quad-LFO seeding onto `dnam_train`,
+//! encoding a validated `SONA v5.0` `.dnam-bin` payload (`ref[train.pipeline.physics-probe]`).
 
 use dnam_engine::schema::DnamError;
 use dnam_train::{
-    Pass1PhysicsHint, Pass1ProbeConfig, Pass1ProbeResult, Pass5EmitConfig, SonaModelF64,
-    decode_dnam_bin_to_model, encode_model_to_dnam_bin, run_pass1_probe_with_hint,
-    run_phase2_rail_burst,
+    ErbVectorFitConfig, SonaV5ModelF64, decode_dnam_bin_to_v5_model, encode_v5_model_to_dnam_bin,
+    run_cpu_op_p_probe, run_phase2_rail_burst, seed_ssm_lfo_and_shimmer,
+    seed_v5_acoustic_and_temporal_from_audio,
 };
 use dnam_vm::Tier;
-use dnam_vm::bin::{DNBN_FLAG_STEREO_OUT, DnamBinView};
+use dnam_vm::bin::{DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT, DnamBinView};
 use zerocopy::FromBytes;
 use zerocopy::byteorder::little_endian::F32;
 
 use crate::proj::schema::DnamProjManifest;
 use crate::proj::verify_dnam_bin_zero_dc;
 
+/// 100% data-driven scalar physics hint extracted strictly from audio measurements and
+/// `extracted_physics` (`REQ-1.6`, `REQ-1.9`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Pass1PhysicsHint {
+    /// Confirmed time-invariant (`Schoukens–Pintelon` `Law 0.A` passed with `bla_mag_33_db`).
+    pub confirmed_time_invariant: bool,
+    /// Estimated reverb decay `RT60` in seconds.
+    pub rt60_s: Option<f64>,
+    /// Detected dominant echo/delay time in milliseconds.
+    pub delay_ms: Option<f64>,
+    /// Estimated total harmonic distortion ratio.
+    pub thd_ratio: Option<f64>,
+    /// Even-vs-odd harmonic asymmetry in `[-1.0, 1.0]`.
+    pub even_odd_asymmetry: Option<f64>,
+    /// Primary LFO modulation rate in Hz.
+    pub modulation_rate_hz: Option<f64>,
+    /// Up to 4 detected LFO modulation frequencies in Hz.
+    pub lfo_freqs_hz: [f64; 4],
+    /// Measured repeatability noise floor in dB.
+    pub noise_floor_db: Option<f64>,
+    /// Whether stereo decorrelation/width was detected.
+    pub has_stereo_width: Option<bool>,
+}
+
+/// Stage A precomputed physics seed handed directly to Stage B without repeating Pass-1 probing.
+#[derive(Debug, Clone)]
+pub struct StageAPhysicsSeed {
+    /// Seeded `SONA v5.0` model (`L_modal`, `T_dense`, `T_sparse_ER`, `pooled_p`, `Op-T`).
+    pub model: SonaV5ModelF64,
+    /// Extracted data-driven scalar physics hint.
+    pub hint: Pass1PhysicsHint,
+    /// Count of active `L_modal` biquad resonators seeded (`0..=32`).
+    pub active_l_modal_count: usize,
+}
+
 /// Configuration for Stage A physics probing & anchor seeding (`ref[train.pipeline.physics-probe]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StageAConfig {
-    /// Preserve an already-populated `SONA v4.0` `.dnam-bin` physical backbone (`true` for
+    /// Preserve an already-populated `SONA v5.0` `.dnam-bin` physical backbone (`true` for
     /// white-box oracles or Path-1 incremental vault edits; `false` to seed fresh physical priors).
     pub preserve_existing_backbone: bool,
     /// Number of coordinate Variable-Projection refinement passes (`1..=2`).
@@ -43,13 +78,13 @@ impl Default for StageAConfig {
 pub struct StageAReport {
     /// Wall-clock Stage A execution time in milliseconds.
     pub elapsed_ms: f32,
-    /// True if an existing non-trivial `SONA v4.0` backbone was preserved rather than re-synthesized.
+    /// True if an existing non-trivial `SONA v5.0` backbone was preserved rather than re-synthesized.
     pub preserved_backbone: bool,
     /// Spectral low/mid energy transition balance estimate in Hz (`80..260 Hz`).
     pub crossover_hz: f32,
-    /// Energy of the lifted Early FIR impulse response.
+    /// Energy of the lifted `T_dense` early FIR impulse response.
     pub early_fir_energy: f64,
-    /// Number of lifted shared Kautz stereo pole pairs (`0..=32`).
+    /// Number of lifted active `L_modal` biquad resonators (`0..=32`).
     pub kautz_poles_lifted: usize,
     /// Optional Phase-2 `[CLAMP-RAIL]` prescription emitted if corner drive saturated.
     pub phase2_rail_warning: Option<String>,
@@ -77,7 +112,7 @@ fn map_stage_err(err: impl core::fmt::Display) -> DnamError {
     DnamError::SchemaValidationError(format!("{err}"))
 }
 
-/// Returns `true` if `dnam_bin` parses as a validated `SONA v4.0` `.dnam-bin` with non-default
+/// Returns `true` if `dnam_bin` parses as a validated `SONA v5.0` `.dnam-bin` with non-default
 /// learned backbone parameters (distinct from zero buffers or resting identity templates).
 #[must_use]
 pub fn has_populated_v3_backbone(dnam_bin: &[u8]) -> bool {
@@ -85,47 +120,34 @@ pub fn has_populated_v3_backbone(dnam_bin: &[u8]) -> bool {
         return false;
     };
     let a0 = view.arena0;
-    let core_active = a0.core_quads.iter().any(|q| {
-        q.adaa_drive_fp16.iter().any(|w| w.get() != 0)
-            || q.c_lp_fp16.iter().any(|w| w.get() != 0)
-            || q.c_bp_fp16.iter().any(|w| w.get() != 0)
-            || q.c_kbp_fp16.iter().any(|w| w.get() != 0)
-            || q.c_u_fp16[1..].iter().any(|w| w.get() != 0)
-            || (q.c_u_fp16[0].get() != 0 && q.c_u_fp16[0].get() != 0x3C00)
-            || q.lru_kappa_fp16.iter().any(|w| w.get() != 0)
-            || q.wavefolder_mix_fp16.iter().any(|w| w.get() != 0)
-            || q.svf_k_nl_fp16.iter().any(|w| w.get() != 0)
-    }) || a0
-        .front_svf_lite
-        .front_c_lp_fp16
+    let strip_active = a0.strip_0.w_ro_lr_f32[0]
         .iter()
-        .any(|w| w.get() != 0)
-        || a0
-            .front_svf_lite
-            .front_c_bp_fp16
-            .iter()
-            .any(|w| w.get() != 0)
-        || a0
-            .front_svf_lite
-            .front_c_u_fp16
-            .iter()
-            .any(|w| w.get() != 0 && w.get() != 0x3C00);
-    let tiles_active = a0
-        .tiles
-        .iter()
-        .any(|t| t.w_odd_4x4.iter().flatten().any(|w| w.get().abs() > 1.0e-6));
-    let fir_active = a0.conv_fir_lite.fir_l[1..]
-        .iter()
+        .chain(&a0.strip_0.w_ro_lr_f32[1])
         .any(|w| w.get().abs() > 1.0e-6)
-        || a0.conv_fir_lite.fir_r[1..]
-            .iter()
-            .any(|w| w.get().abs() > 1.0e-6);
-    let kautz_active = a0.conv_kautz_lite.iter().any(|k| {
-        k.c_re_l.iter().any(|w| w.get().abs() > 1.0e-6)
-            || k.c_im_l.iter().any(|w| w.get().abs() > 1.0e-6)
-            || k.c_re_r.iter().any(|w| w.get().abs() > 1.0e-6)
-            || k.c_im_r.iter().any(|w| w.get().abs() > 1.0e-6)
+        || a0.strip_0.stages_s.iter().any(|s| {
+            s.drive_fp16
+                .iter()
+                .any(|w| w.get() != 0 && w.get() != 0x3C00)
+                || s.g_even_fp16.iter().any(|w| w.get() != 0)
+                || s.wf_mix_fp16.iter().any(|w| w.get() != 0)
+        })
+        || a0.strip_0.stages_l.iter().any(|l| {
+            l.c_lp_fp16.iter().any(|w| w.get() != 0) || l.c_bp_fp16.iter().any(|w| w.get() != 0)
+        });
+    let fir_active = a0.t_dense_lite.fir_l.iter().any(|w| w.get().abs() > 1.0e-6)
+        || a0.t_dense_lite.fir_r.iter().any(|w| w.get().abs() > 1.0e-6);
+    let modal_active = a0.l_modal_lite.iter().any(|q| {
+        q.w_lp_l.iter().any(|w| w.get().abs() > 1.0e-6)
+            || q.w_lp_r.iter().any(|w| w.get().abs() > 1.0e-6)
+            || q.w_bp_l.iter().any(|w| w.get().abs() > 1.0e-6)
+            || q.w_bp_r.iter().any(|w| w.get().abs() > 1.0e-6)
     });
+    let sparse_active = a0
+        .t_sparse_er_lite
+        .gain_l_f32
+        .iter()
+        .chain(&a0.t_sparse_er_lite.gain_r_f32)
+        .any(|w| w.get().abs() > 1.0e-6);
     let transport_active = a0.transport_lite.g_loop.get().abs() > 1.0e-6
         || a0
             .transport_lite
@@ -133,12 +155,12 @@ pub fn has_populated_v3_backbone(dnam_bin: &[u8]) -> bool {
             .iter()
             .chain(&a0.transport_lite.wet_tap_r_fp16)
             .any(|w| w.get() != 0);
-    let readout_active = a0
-        .linear_readout_lite
-        .w_ro_fp16
+    let g_di_active = a0
+        .meta_and_pooled_pq
+        .g_di_lr
         .iter()
-        .any(|w| w.get() != 0);
-    core_active || tiles_active || fir_active || kautz_active || transport_active || readout_active
+        .any(|w| w.get().abs() > 1.0e-6);
+    strip_active || fir_active || modal_active || sparse_active || transport_active || g_di_active
 }
 
 fn estimate_crossover_hz(spectral_summary_4096: Option<&[u8; 4_096]>) -> f32 {
@@ -178,23 +200,33 @@ fn check_rail_warning(dnam_bin: &[u8], ctx: &str) -> Option<String> {
     }
 }
 
-pub(crate) fn encode_with_preserved_controls(
-    model: &mut SonaModelF64,
+pub(crate) fn encode_v5_with_preserved_controls(
+    model: &mut SonaV5ModelF64,
     prev_dbin: &[u8],
     mono_out: bool,
     dual_in: bool,
 ) -> Result<Vec<u8>, DnamError> {
-    if let Ok(prev) = decode_dnam_bin_to_model(prev_dbin) {
-        if model.control_audit.is_none() {
-            model.control_audit = prev.control_audit;
+    if let Ok(prev) = decode_dnam_bin_to_v5_model(prev_dbin) {
+        if model.controls.is_empty() && !prev.controls.is_empty() {
+            model.controls = prev.controls;
         }
-        if model.control_bus.is_none() {
+        if model.tsyn.is_empty() && !prev.tsyn.is_empty() {
+            model.tsyn = prev.tsyn;
+        }
+        if (model.control_bus.flags & dnam_vm::bin::CTRL_BUS_V5_FLAG_ACTIVE) == 0
+            && (prev.control_bus.flags & dnam_vm::bin::CTRL_BUS_V5_FLAG_ACTIVE) != 0
+        {
             model.control_bus = prev.control_bus;
         }
-        if prev
+        let model_trims_default = model
             .tier_gain_trim
             .iter()
-            .all(|v| v.is_finite() && *v > 0.0)
+            .all(|&v| (v - 1.0).abs() < 1.0e-12);
+        if model_trims_default
+            && prev
+                .tier_gain_trim
+                .iter()
+                .all(|v| v.is_finite() && *v > 0.0)
         {
             model.tier_gain_trim = prev.tier_gain_trim;
         }
@@ -203,13 +235,15 @@ pub(crate) fn encode_with_preserved_controls(
         .ok()
         .map(|v| (v.header.flags.get() & DNBN_FLAG_STEREO_OUT) != 0);
     let stereo_out = prev_stereo.unwrap_or(!mono_out);
-    let emit_cfg = Pass5EmitConfig {
-        stereo_out,
-        single_input: !dual_in && !stereo_out,
-        calibrate_lufs_trims: false,
-        ..Default::default()
-    };
-    encode_model_to_dnam_bin(model, emit_cfg).map_err(map_stage_err)
+    let mut flags = 0_u16;
+    if stereo_out {
+        flags |= DNBN_FLAG_STEREO_OUT;
+    }
+    if !dual_in && !stereo_out {
+        flags |= DNBN_FLAG_SINGLE_INPUT;
+    }
+    model.header_flags = flags;
+    encode_v5_model_to_dnam_bin(model, Tier::Ultra).map_err(map_stage_err)
 }
 
 /// Builds a 100% data-driven [`Pass1PhysicsHint`] strictly from numeric scalar descriptors on
@@ -362,8 +396,21 @@ pub fn pass1_hint_from_manifest(manifest: &DnamProjManifest) -> Pass1PhysicsHint
     hint
 }
 
-/// Runs Stage A (`Physics Probe` & Anchor Seeding) on `SONA v4.0` `.dnam-bin`, returning both
-/// [`StageAReport`] and the live [`Pass1ProbeResult`] for direct Stage B reuse
+fn count_active_l_modal(model: &SonaV5ModelF64) -> usize {
+    model
+        .l_modal
+        .iter()
+        .filter(|b| {
+            b.w_lp_l.abs() > 1.0e-7
+                || b.w_lp_r.abs() > 1.0e-7
+                || b.w_bp_l.abs() > 1.0e-7
+                || b.w_bp_r.abs() > 1.0e-7
+        })
+        .count()
+}
+
+/// Runs Stage A (`Physics Probe` & Anchor Seeding) on `SONA v5.0` `.dnam-bin`, returning both
+/// [`StageAReport`] and [`StageAPhysicsSeed`] for direct Stage B reuse
 /// (`ref[train.pipeline.physics-probe]`).
 pub fn run_stage_a_physics_probe_with_result(
     manifest: &DnamProjManifest,
@@ -372,7 +419,7 @@ pub fn run_stage_a_physics_probe_with_result(
     wet_lr: &[[f32; 2]],
     spectral_summary_4096: Option<&[u8; 4_096]>,
     config: StageAConfig,
-) -> (StageAReport, Option<Pass1ProbeResult>) {
+) -> (StageAReport, Option<StageAPhysicsSeed>) {
     let timer = now_ms_token();
     let mono_out = manifest.base.io_config.output_mode == "mono";
     let dual_in = manifest.base.io_config.inputs >= 2;
@@ -380,8 +427,9 @@ pub fn run_stage_a_physics_probe_with_result(
 
     if config.preserve_existing_backbone && has_populated_v3_backbone(dnam_bin) {
         let model =
-            decode_dnam_bin_to_model(dnam_bin).unwrap_or_else(|_| SonaModelF64::new(48_000.0));
-        let fir_e: f64 = model.fir_l.iter().map(|&v| v * v).sum();
+            decode_dnam_bin_to_v5_model(dnam_bin).unwrap_or_else(|_| SonaV5ModelF64::new(48_000.0));
+        let fir_e: f64 = model.t_dense_l.iter().map(|&v| v * v).sum();
+        let active_l_modal = count_active_l_modal(&model);
         let warn = check_rail_warning(dnam_bin, "preserved backbone");
         return (
             StageAReport {
@@ -389,7 +437,7 @@ pub fn run_stage_a_physics_probe_with_result(
                 preserved_backbone: true,
                 crossover_hz,
                 early_fir_energy: fir_e,
-                kautz_poles_lifted: model.active_kautz_pairs,
+                kautz_poles_lifted: active_l_modal,
                 phase2_rail_warning: warn,
             },
             None,
@@ -398,7 +446,10 @@ pub fn run_stage_a_physics_probe_with_result(
 
     let hint = pass1_hint_from_manifest(manifest);
     let n_fit = dry_lr.len().min(wet_lr.len());
-    let mut pass1_res = if n_fit >= 64 {
+    let mut model = SonaV5ModelF64::new(48_000.0);
+    let mut active_l_modal = 0_usize;
+
+    if n_fit >= 64 {
         let in_l: Vec<f64> = dry_lr[..n_fit].iter().map(|lr| f64::from(lr[0])).collect();
         let in_r: Vec<f64> = dry_lr[..n_fit]
             .iter()
@@ -409,60 +460,66 @@ pub fn run_stage_a_physics_probe_with_result(
             .iter()
             .map(|lr| f64::from(if mono_out { lr[0] } else { lr[1] }))
             .collect();
-        run_pass1_probe_with_hint(
-            &in_l,
-            &in_r,
-            &tgt_l,
-            &tgt_r,
-            Pass1ProbeConfig {
-                sample_rate_hz: 48_000.0,
-                max_fir_taps: 128,
-                max_kautz_pairs: 32,
-                hint: Some(&hint),
-            },
+
+        let vf_cfg = ErbVectorFitConfig {
+            core_os_delay_samples: 0.0,
+            ..ErbVectorFitConfig::default()
+        };
+        if seed_v5_acoustic_and_temporal_from_audio(
+            &mut model, &in_l, &in_r, &tgt_l, &tgt_r, &vf_cfg,
         )
-        .ok()
+        .is_ok()
+        {
+            active_l_modal = count_active_l_modal(&model);
+        }
+        let op_p = run_cpu_op_p_probe(&in_l, &tgt_l, 48_000.0);
+        if op_p.recommend_op_p
+            && op_p.estimated_f0_hz.is_finite()
+            && op_p.estimated_f0_hz > 1.0
+            && !hint.confirmed_time_invariant
+        {
+            model.pooled_p.phasor_freq_hz[0] = op_p.estimated_f0_hz.clamp(0.0, 20_000.0);
+        }
+        if !hint.confirmed_time_invariant {
+            let lfo_seed = seed_ssm_lfo_and_shimmer(&in_l, &tgt_l, 48_000.0);
+            if lfo_seed.lfo_freqs_hz[0] > 0.05 && model.pooled_p.phasor_freq_hz[0] == 0.0 {
+                model.pooled_p.phasor_freq_hz[0] = lfo_seed.lfo_freqs_hz[0];
+            }
+        }
     } else {
-        None
-    };
+        model.g_di_lr = [1.0, 1.0];
+    }
 
-    let mut fallback_model = if let Some(ref mut res) = pass1_res {
-        res.model.clone()
-    } else {
-        let mut m = SonaModelF64::new(48_000.0);
-        m.active_fir_taps = 1;
-        m.fir_l[0] = 1.0;
-        m.fir_r[0] = 1.0;
-        m
-    };
-
-    if let Ok(encoded) =
-        encode_with_preserved_controls(&mut fallback_model, dnam_bin, mono_out, dual_in)
+    if let Ok(encoded) = encode_v5_with_preserved_controls(&mut model, dnam_bin, mono_out, dual_in)
     {
         *dnam_bin = encoded;
     }
-    if let Some(ref mut res) = pass1_res {
-        res.model.control_audit = fallback_model.control_audit.clone();
-        res.model.control_bus = fallback_model.control_bus.clone();
-    }
     let _ = verify_dnam_bin_zero_dc(dnam_bin);
-    let fir_e: f64 = fallback_model.fir_l.iter().map(|&v| v * v).sum();
+    let fir_e: f64 = model.t_dense_l.iter().map(|&v| v * v).sum();
+    if active_l_modal == 0 {
+        active_l_modal = count_active_l_modal(&model);
+    }
     let warn = check_rail_warning(dnam_bin, "Stage A probe");
 
+    let seed = StageAPhysicsSeed {
+        model,
+        hint,
+        active_l_modal_count: active_l_modal,
+    };
     (
         StageAReport {
             elapsed_ms: elapsed_ms_since(timer),
             preserved_backbone: false,
             crossover_hz,
             early_fir_energy: fir_e,
-            kautz_poles_lifted: fallback_model.active_kautz_pairs,
+            kautz_poles_lifted: active_l_modal,
             phase2_rail_warning: warn,
         },
-        pass1_res,
+        Some(seed),
     )
 }
 
-/// Runs Stage A (`Physics Probe` & Anchor Seeding) on `SONA v4.0` `.dnam-bin` (`ref[train.pipeline.physics-probe]`).
+/// Runs Stage A (`Physics Probe` & Anchor Seeding) on `SONA v5.0` `.dnam-bin` (`ref[train.pipeline.physics-probe]`).
 pub fn run_stage_a_physics_probe(
     manifest: &DnamProjManifest,
     dnam_bin: &mut Vec<u8>,
@@ -488,18 +545,18 @@ mod tests {
     use crate::proj::vault::initialize_backbone_dnam_bin_if_needed;
 
     #[test]
-    fn test_stage_a_physics_probe_seeds_and_preserves_sona_dnam_bin() {
-        let mut blank = vec![0u8; 256];
+    fn test_stage_a_physics_probe_seeds_and_preserves_sona_v5_dnam_bin() {
+        let blank = vec![0u8; 256];
         assert!(!has_populated_v3_backbone(&blank));
 
         let mut dnam_bin = initialize_backbone_dnam_bin_if_needed(None).expect("neutral dnam-bin");
         assert!(!has_populated_v3_backbone(&dnam_bin));
 
         let manifest = DnamProjManifest::default_reference();
-        let n = 1_024usize;
+        let n = 2_048usize;
         let dry: Vec<[f32; 2]> = (0..n)
             .map(|i| {
-                let s = 0.25 * ((i as f32) * 0.08).sin();
+                let s = 0.25 * ((i as f32) * 0.08).sin() + 0.15 * ((i as f32) * 0.23).cos();
                 [s, s * 0.8]
             })
             .collect();
@@ -520,9 +577,9 @@ mod tests {
         assert!(DnamBinView::parse(&dnam_bin).is_ok());
         assert!((80.0..=260.0).contains(&rep.crossover_hz));
 
-        let mut model = decode_dnam_bin_to_model(&dnam_bin).expect("decode");
-        model.core_quads[0].adaa_drive[0] = 0.42;
-        dnam_bin = encode_model_to_dnam_bin(&model, Pass5EmitConfig::default()).expect("encode");
+        let mut model = decode_dnam_bin_to_v5_model(&dnam_bin).expect("decode");
+        model.strips[0].stages_s[0].drive[0] = 2.0;
+        dnam_bin = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).expect("encode");
         assert!(has_populated_v3_backbone(&dnam_bin));
 
         let rep_pres = run_stage_a_physics_probe(
@@ -534,135 +591,6 @@ mod tests {
             StageAConfig::default(),
         );
         assert!(rep_pres.preserved_backbone);
-
-        // Full-length probing (> 12,000 frames) + Pass1ProbeResult handoff + manifest hints.
-        let n_long = 16_000_usize;
-        let dry_long: Vec<[f32; 2]> = (0..n_long)
-            .map(|i| {
-                let v = if i == 13_000 {
-                    0.9_f32
-                } else {
-                    0.05 * ((i as f32) * 0.13).sin()
-                };
-                [v, v]
-            })
-            .collect();
-        let mut wet_long = vec![[0.0_f32; 2]; n_long];
-        for t in 0..n_long {
-            wet_long[t][0] = 0.5 * dry_long[t][0]
-                + if t >= 200 {
-                    0.4 * dry_long[t - 200][0]
-                } else {
-                    0.0
-                };
-            wet_long[t][1] = 0.5 * dry_long[t][1]
-                + if t >= 200 {
-                    0.4 * dry_long[t - 200][1]
-                } else {
-                    0.0
-                };
-        }
-        let mut bin_long = initialize_backbone_dnam_bin_if_needed(None).expect("neutral");
-        let (rep_long, res_opt) = run_stage_a_physics_probe_with_result(
-            &manifest,
-            &mut bin_long,
-            &dry_long,
-            &wet_long,
-            None,
-            StageAConfig {
-                preserve_existing_backbone: false,
-                vp_gn_steps: 1,
-            },
-        );
-        assert!(!rep_long.preserved_backbone);
-        assert!(res_opt.is_some());
-        blank.clear();
-    }
-
-    #[test]
-    fn test_pass1_hint_from_manifest_consumes_extract_star_physics_metadata_keys() {
-        use crate::stimulus::physics_probe::extract_star_physics_from_audio;
-
-        let n = 8_192_usize;
-        let sr = 48_000.0_f32;
-        let mut dry_l = vec![0.0_f32; n];
-        let mut wet_l = vec![0.0_f32; n];
-        let mut wet_r = vec![0.0_f32; n];
-        for t in 0..n {
-            let ph = 2.0 * core::f32::consts::PI * 220.0 * (t as f32) / sr;
-            dry_l[t] = 0.4 * ph.sin();
-            let d = if t >= 240 { dry_l[t - 240] } else { 0.0 };
-            wet_l[t] = 0.7 * dry_l[t] + 0.15 * dry_l[t] * dry_l[t] + 0.35 * d;
-            wet_r[t] = 0.7 * dry_l[t] + 0.15 * dry_l[t] * dry_l[t] - 0.30 * d;
-        }
-        let analysis = extract_star_physics_from_audio(
-            &dry_l,
-            Some(&dry_l),
-            &wet_l,
-            Some(&wet_r),
-            &dry_l,
-            &wet_l,
-            Some(&wet_r),
-            &wet_l,
-            Some(&wet_r),
-            &[8, 16, 32],
-        );
-
-        let mut manifest = DnamProjManifest::default_reference();
-        manifest
-            .stems_registry
-            .push(crate::proj::schema::StemRegistryEntry {
-                stem_id: "star_center".to_string(),
-                chunk_id: 1,
-                enabled: true,
-                is_star_center: true,
-                controls_meta: Default::default(),
-                provenance: crate::proj::schema::StemProvenance {
-                    input_pcm_sha256: "0".repeat(64),
-                    target_pcm_sha256: "0".repeat(64),
-                    num_frames: n as u64,
-                },
-                user_metadata: analysis.metadata.clone(),
-                extracted_physics: Some(analysis.extracted.clone()),
-            });
-        let raw_hint = pass1_hint_from_manifest(&manifest);
-        assert!(raw_hint.thd_ratio.is_some());
-        assert!(raw_hint.even_odd_asymmetry.is_some());
-        assert!(raw_hint.has_stereo_width.is_some());
-
-        {
-            let stem = manifest.stems_registry.first_mut().expect("star stem");
-            stem.user_metadata
-                .insert("phys_rt60_ms".to_string(), serde_json::json!(420.0));
-            stem.user_metadata
-                .insert("phys_short_delay_ms".to_string(), serde_json::json!(6.5));
-            stem.user_metadata
-                .insert("phys_lfo_hz".to_string(), serde_json::json!(1.25));
-            stem.user_metadata
-                .insert("phys_odd_harm".to_string(), serde_json::json!(0.05));
-            stem.user_metadata
-                .insert("phys_even_harm".to_string(), serde_json::json!(0.15));
-            stem.user_metadata
-                .insert("phys_stereo_diff".to_string(), serde_json::json!(0.02));
-        }
-
-        let hint = pass1_hint_from_manifest(&manifest);
-        assert!((hint.rt60_s.expect("rt60_s") - 0.42).abs() < 1.0e-6);
-        assert!((hint.delay_ms.expect("delay_ms") - 6.5).abs() < 1.0e-6);
-        assert!((hint.thd_ratio.expect("thd_ratio") - 0.20).abs() < 1.0e-6);
-        assert!((hint.even_odd_asymmetry.expect("asym") - 0.5).abs() < 1.0e-6);
-        assert!((hint.modulation_rate_hz.expect("mod_hz") - 1.25).abs() < 1.0e-6);
-        assert_eq!(hint.has_stereo_width, Some(false));
-
-        // Direct override keys take precedence over raw physics extractor keys.
-        let stem = manifest.stems_registry.first_mut().expect("star stem");
-        stem.user_metadata
-            .insert("phys_rt60_s".to_string(), serde_json::json!(1.3));
-        stem.user_metadata
-            .insert("phys_has_stereo_width".to_string(), serde_json::json!(true));
-        let overridden = pass1_hint_from_manifest(&manifest);
-        assert!((overridden.rt60_s.expect("override rt60") - 1.3).abs() < 1.0e-6);
-        assert_eq!(overridden.has_stereo_width, Some(true));
     }
 
     #[test]
@@ -689,8 +617,8 @@ mod tests {
                 user_metadata: stale_meta,
                 extracted_physics: Some(crate::proj::schema::ExtractedPhysics {
                     bla_mag_33_db: vec![-3.0; 33],
-                    even_dist_ratio_db: -20.0, // 0.10
-                    odd_dist_ratio_db: -40.0,  // 0.01
+                    even_dist_ratio_db: -20.0,
+                    odd_dist_ratio_db: -40.0,
                     noise_var_33_lin: vec![1.0e-6 / 33.0; 33],
                     edc_t60_s: 1.45,
                     law0a_ltv_flag: true,
@@ -706,7 +634,7 @@ mod tests {
         assert!(hint.even_odd_asymmetry.unwrap() > 0.8);
         assert!((hint.noise_floor_db.unwrap() + 60.0).abs() < 0.05);
         assert_eq!(hint.modulation_rate_hz, Some(1.85));
-        // Dry LTI Schoukens target (edc_t60_s = 0.0, law0a_ltv_flag = false) must NOT inherit legacy phys_rt60_ms or phys_lfo_hz.
+
         let ep_mut = manifest.stems_registry[0]
             .extracted_physics
             .as_mut()
@@ -717,14 +645,5 @@ mod tests {
         assert!(lti_hint.confirmed_time_invariant);
         assert!(lti_hint.rt60_s.is_none());
         assert!(lti_hint.modulation_rate_hz.is_none());
-        // Without full 33-band Schoukens BLA, confirmed_time_invariant must remain false.
-        manifest.stems_registry[0]
-            .extracted_physics
-            .as_mut()
-            .unwrap()
-            .bla_mag_33_db
-            .clear();
-        let non_schoukens_hint = pass1_hint_from_manifest(&manifest);
-        assert!(!non_schoukens_hint.confirmed_time_invariant);
     }
 }

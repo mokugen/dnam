@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! `SONA v4.0` Capture Solver Orchestration & Canonical `dnam-train` Re-exports.
+//! `SONA v5.0` Capture Solver Orchestration & Canonical `dnam-train` Re-exports.
 
 pub mod progress;
 pub mod stage_a_probe;
@@ -12,18 +12,20 @@ pub use crate::stimulus::pipeline::{
     build_v3_causal_probe_excitation, estimate_v3_causal_deadtime_and_polarity,
 };
 pub use dnam_train::{
-    CpuRunner, Pass5EmitConfig, SonaModelF64, SonaSolveResult, SonaSolverConfig, SonaTrainDataset,
-    TrainRunner, Wide192Accum, accumulate_uplo_u_wide192, contract_256d_gram_tiled_wide192,
-    decode_dnam_bin_to_model, encode_model_to_dnam_bin, solve_sona_model, solve_uplo_u_cholesky,
-    solve_uplo_u_cholesky_2ch, uplo_u_index, uplo_u_packed_len,
+    BlockTriangularStatPayload, ConstructiveBoosterConfig, ConstructiveBoosterResult, CpuRunner,
+    GraParamsF64, GraTrainConfig, GraTrainResult, SonaV5ModelF64, TrainRunner, Wide192Accum,
+    accumulate_uplo_u_wide192, contract_256d_gram_tiled_wide192, decode_dnam_bin_to_v5_model,
+    encode_v5_model_to_dnam_bin, run_anchor_co_training, run_constructive_strip_booster,
+    solve_uplo_u_cholesky, solve_uplo_u_cholesky_2ch, train_gra_hypernetwork_end_to_end,
+    uplo_u_index, uplo_u_packed_len,
 };
 pub use progress::{
     AtomicTrainerProgress, PROGRESS_MAGIC_DNPR, PROGRESS_WIRE_BYTES, PROGRESS_WIRE_WORDS,
     TrainerProgressHandle, TrainerProgressSnapshot, TrainingPhase, TrainingStatus,
 };
 pub use stage_a_probe::{
-    StageAConfig, StageAReport, has_populated_v3_backbone, pass1_hint_from_manifest,
-    run_stage_a_physics_probe, run_stage_a_physics_probe_with_result,
+    Pass1PhysicsHint, StageAConfig, StageAPhysicsSeed, StageAReport, has_populated_v3_backbone,
+    pass1_hint_from_manifest, run_stage_a_physics_probe, run_stage_a_physics_probe_with_result,
 };
 pub use stage_b_backbone::{
     ContrastiveStemAudio, StageBBackboneSpec, StageBOutputs, StageBSolveConfig, WeightedStemRef,
@@ -34,16 +36,17 @@ pub use stage_c_knobs::{
     StageCKnobsOutput, decode_coreset_lr, solve_stage_c_knobs, star_center_control_values,
 };
 pub use stage_d_audit::{
-    BuyerWatermarkConfig, StageDAuditOptions, StageDFinalizeInputs, StageDSolveOutput,
+    BuyerWatermarkConfig, REQ_5_5_LIVE_MASTER_PARITY_MAX_DB, StageDAuditOptions,
+    StageDFinalizeInputs, StageDSolveOutput, certification_offline_bounce_for_tier,
     compute_integrated_lufs, derive_buyer_gauge_params, derive_buyer_phase_seed,
-    derive_buyer_tardos_codebook, export_runtime_dnam_watermarked, extract_arena_pole_angles_16,
-    extract_arena_pole_angles_32, extract_arena_pole_angles_34, finalize_stage_d_and_audit,
+    derive_buyer_so8_gauge, derive_buyer_tardos_codebook, export_runtime_dnam_preview,
+    export_runtime_dnam_watermarked, extract_arena_pole_angles_16, extract_arena_pole_angles_32,
+    extract_arena_pole_angles_34, finalize_stage_d_and_audit,
     finalize_stage_d_and_audit_with_panama_rows, identify_pole_angles_blackbox_from_audio,
-    render_blackbox_probe_response,
+    measure_live_master_passband_parity_db, render_blackbox_probe_response,
 };
-pub use stages::write_inline_cp1_if_fits;
 
-/// Quality vs. wall-clock stopping policy for the `v4.0` Matryoshka solver.
+/// Quality vs. wall-clock stopping policy for the `v5.0` Constructive Strip Booster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SolverQualityMode {
     /// Default: optimize every tier and candidate until relative improvement reaches genuine
@@ -55,7 +58,7 @@ pub enum SolverQualityMode {
     ThresholdStop {
         /// Extra slack in milli-dB (`1_000 == 1.0 dB`).
         target_slack_milli_db: u32,
-        /// Per-tier polish iteration ceiling (`8..=64`).
+        /// Per-tier polish iteration ceiling (`1..=64`).
         max_polish_iters: usize,
     },
 }
@@ -96,16 +99,16 @@ impl ComputeBackendPreference {
     }
 }
 
-/// Tuning options for the `v4.0` 4-Stage Analytical Pipeline (`Stage A..D`).
+/// Tuning options for the `v5.0` 4-Stage Analytical Pipeline (`Stage A..D`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SolverOptions {
     /// Stage A anchor-stem lifting configuration (`preserve_existing_backbone` for white-box oracles).
     pub stage_a: StageAConfig,
     /// Stride when contracting `256 × 256` `Wide192Accum` Gram outer products (`default = 4`).
     pub gram_frame_stride: usize,
-    /// Clears `W_ctrl` and `U_int` during Stage C unless preserving a white-box dynamic backbone.
+    /// Clears unified Arena 0 `ControlBusV5Wire` during Path 2 unless preserving a white-box dynamic backbone.
     pub clear_dynamic_w_ctrl: bool,
-    /// Convergence vs. early-threshold stopping policy across Stage B and Stage IV.
+    /// Convergence vs. early-threshold stopping policy across Stage B and Stage C.
     pub quality_mode: SolverQualityMode,
     /// Compute backend selection policy (`Auto`, `Cpu`, or fail-closed `Wgpu`).
     pub backend_preference: ComputeBackendPreference,
@@ -127,8 +130,8 @@ impl Default for SolverOptions {
 }
 
 impl SolverOptions {
-    /// Returns white-box oracle options that preserve an existing populated `30,720 B` physical
-    /// `Arena0` backbone while solving linear readouts, `CP1`, `STAT`, and output trims.
+    /// Returns white-box oracle options that preserve an existing populated `33,728 B` physical
+    /// `Arena 0..3` backbone while solving linear readouts, `GRA(u)`, `STAT`, and output trims.
     #[must_use]
     pub const fn preserve_backbone() -> Self {
         Self {
@@ -233,7 +236,7 @@ pub const fn canonical_eval_warmup(n_frames: usize) -> usize {
     }
 }
 
-/// Returns the canonical feature-bus dimension $N_T \in \{64, 128, 192, 256\}$ for `tier`.
+/// Returns the canonical `STAT` container feature-bus width $N_T \in \{64, 128, 192, 256\}$ for `tier`.
 #[must_use]
 pub const fn tier_feature_dimension(tier: Tier) -> usize {
     match tier {
@@ -376,7 +379,6 @@ mod tests {
         assert!(solve_uplo_u_cholesky_2ch(&[0.0], &[[1.0e305, 0.0]], 1.0e-12).is_err());
         assert_eq!(bezout_three_band_weights(f64::NAN), (1.0, 0.0, 0.0));
 
-        // resolve_eval_active_len respects coreset_regime_offsets and trailing zero-pad trimming.
         let mut manifest = crate::proj::schema::DnamProjManifest::default_reference();
         let active = vec![[0.25_f32, -0.25_f32]; 2_000];
         let mut dry_padded = active.clone();

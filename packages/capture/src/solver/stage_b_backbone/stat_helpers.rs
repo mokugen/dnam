@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
-//! `256-D` `uplo='U'` `STAT` chunk helpers, stereo dry/wet buffer marshalling, Pass-2 config
-//! selection, and visual milestone emission for [`super`].
+//! Block-Triangular `STAT` (`256-D` `uplo='U'`, `< 0.2 ms`) helpers, stereo dry/wet buffer
+//! marshalling, Constructive Strip Booster config selection, and visual milestone emission for
+//! [`super`].
 
 use dnam_engine::schema::DnamError;
-use dnam_train::solver::StereoTrainingPairs;
-use dnam_train::solver::pass2_opt::Pass2OptConfig;
 use dnam_train::{
-    TrainRunner, decode_dnam_bin_to_model, extract_stat_256d_gram, uplo_u_packed_len,
+    BlockTriangularStatPayload, ConstructiveBoosterConfig, SonaV5EvalConfig, SonaV5ModelF64,
+    TrainRunner, contract_v5_stat_from_basis, decode_dnam_bin_to_v5_model,
+    extract_v5_basis_matrix_1x, filter_basis_by_node2_acoustic, uplo_u_packed_len,
 };
 use dnam_vm::Tier;
 use dnam_vm::bin::{ARENA_TIER_BYTES, DnamBinView};
@@ -14,6 +15,7 @@ use zerocopy::IntoBytes;
 use zerocopy::byteorder::little_endian::F64;
 
 use crate::proj::PROJ_STAT_BYTES_ULTRA;
+use crate::proj::capsules::stat::pack_block_triangular_stat_uplo_u;
 use crate::proj::capsules::verify_proj_stat_uplo_u;
 use crate::solver::progress::telemetry::{
     VisualMilestoneMeta, VisualProbeAnchor, emit_sona_visual_milestone,
@@ -64,6 +66,22 @@ pub(super) fn validate_ultra_dnam_bin(dnam_bin: &[u8]) -> Result<(), DnamError> 
     Ok(())
 }
 
+/// Live `2x` (`HB31_LIVE`) core oversampling PDC in `1x` host samples (`16` @ `48..192 kHz`).
+pub(crate) const TRAIN_CORE_PDC_LIVE_2X: usize = 16;
+
+/// Shifts a zero-latency aligned target waveform right by `pdc` samples so `target_pdc[n]`
+/// aligns causally with `dnam-train`'s `oversample_factor = 2` (`HB31_LIVE`, `PDC = 16`) forward pass.
+#[must_use]
+pub(crate) fn shift_target_right_by_pdc(target: &[f64], pdc: usize) -> Vec<f64> {
+    let n = target.len();
+    if pdc == 0 || pdc >= n {
+        return target.to_vec();
+    }
+    let mut shifted = vec![0.0_f64; n];
+    shifted[pdc..n].copy_from_slice(&target[..n - pdc]);
+    shifted
+}
+
 pub(super) fn build_stereo_buffers(
     dry_lr: &[[f32; 2]],
     wet_lr: &[[f32; 2]],
@@ -98,125 +116,160 @@ pub fn serialize_v3_stat_chunk_ultra(
         let v = packed_gram_256.get(idx).copied().unwrap_or(0.0);
         words.push(F64::new(if v.is_finite() { v } else { 0.0 }));
     }
-    for &[cl, cr] in cross_256 {
+    for &[cl, _] in cross_256 {
         words.push(F64::new(if cl.is_finite() { cl } else { 0.0 }));
+    }
+    for &[_, cr] in cross_256 {
         words.push(F64::new(if cr.is_finite() { cr } else { 0.0 }));
     }
     debug_assert_eq!(words.as_bytes().len(), PROJ_STAT_BYTES_ULTRA);
     words.as_bytes().to_vec()
 }
 
-/// Serializes `dnam_bin`'s `Ultra` trajectory Gram statistics (`267,264 B` `uplo='U'` `STAT`) directly.
+/// Packed `Ultra` `STAT` serialization triple: `(stat_bytes, packed_gram_256, cross_256)`.
+pub(super) type UltraStatTriple = (Vec<u8>, Vec<f64>, [[f64; 2]; 256]);
+
+/// Expands a [`BlockTriangularStatPayload`] (`dim <= 194`) into the `256`-column `(packed_gram_256,
+/// cross_256)` representation alongside canonical `267,264 B` `STAT` bytes.
+pub(super) fn payload_to_ultra_stat_triple(
+    payload: &BlockTriangularStatPayload,
+) -> Result<UltraStatTriple, DnamError> {
+    let stat_bytes = pack_block_triangular_stat_uplo_u(payload)?;
+    let mut packed_gram_256 = vec![0.0_f64; uplo_u_packed_len(256)];
+    let active_packed = uplo_u_packed_len(payload.dim);
+    for idx in 0..active_packed {
+        packed_gram_256[idx] = if payload.mono_shared_gram {
+            payload.gram_l[idx]
+        } else {
+            0.5 * (payload.gram_l[idx] + payload.gram_r[idx])
+        };
+    }
+    let mut cross_256 = [[0.0_f64; 2]; 256];
+    for i in 0..payload.dim.min(256) {
+        cross_256[i] = [payload.rhs_l[i], payload.rhs_r[i]];
+    }
+    Ok((stat_bytes, packed_gram_256, cross_256))
+}
+
+/// Contracts a `SONA v5.0` `.dnam-bin`'s frozen `Ultra` trajectory into the canonical `267,264 B`
+/// Block-Triangular `uplo='U'` `STAT` chunk (`ref[container.proj.stat-uplo-u]`).
 pub fn compute_v3_stat_chunk_bytes(
     dnam_bin: &[u8],
     mono_out: bool,
     dry_lr: &[[f32; 2]],
     wet_lr: &[[f32; 2]],
     active_samples: usize,
-    stride: usize,
+    _stride: usize,
 ) -> Result<Vec<u8>, DnamError> {
     validate_ultra_dnam_bin(dnam_bin)?;
     let n = active_samples.min(dry_lr.len()).min(wet_lr.len());
     let warmup = canonical_eval_warmup(n).min(n.saturating_sub(1));
-    let (packed_gram_256, cross_256) = if n > warmup + 1 {
-        let model = decode_dnam_bin_to_model(dnam_bin).map_err(map_stage_err)?;
-        let (in_l, in_r, tgt_l, tgt_r) = build_stereo_buffers(dry_lr, wet_lr, mono_out, true, n);
-        extract_stat_256d_gram(
-            &TrainRunner::cpu(),
-            &model,
-            &StereoTrainingPairs {
-                in_l: &in_l,
-                in_r: &in_r,
-                target_l: &tgt_l,
-                target_r: &tgt_r,
-            },
-            warmup,
-            stride.max(1),
-        )
-        .map_err(map_stage_err)?
-    } else {
-        (vec![0.0; uplo_u_packed_len(256)], [[0.0; 2]; 256])
+    if n <= warmup + 1 {
+        let stat_bytes = vec![0_u8; PROJ_STAT_BYTES_ULTRA];
+        let _ = verify_proj_stat_uplo_u(&stat_bytes)?;
+        return Ok(stat_bytes);
+    }
+    let model = decode_dnam_bin_to_v5_model(dnam_bin).map_err(map_stage_err)?;
+    let (in_l, in_r, tgt_l_raw, tgt_r_raw) =
+        build_stereo_buffers(dry_lr, wet_lr, mono_out, true, n);
+    let os = model.oversample_factor.clamp(1, 2);
+    let pdc = if os >= 2 { TRAIN_CORE_PDC_LIVE_2X } else { 0 };
+    let tgt_l = shift_target_right_by_pdc(&tgt_l_raw, pdc);
+    let tgt_r = shift_target_right_by_pdc(&tgt_r_raw, pdc);
+    let eval_cfg = SonaV5EvalConfig {
+        tier: Tier::Ultra,
+        sample_rate_hz: model.sample_rate_hz,
+        oversample_factor: os,
+        ..SonaV5EvalConfig::default()
     };
-    let stat_bytes = serialize_v3_stat_chunk_ultra(&packed_gram_256, &cross_256);
-    let _ = verify_proj_stat_uplo_u(&stat_bytes)?;
-    Ok(stat_bytes)
+    let phi = extract_v5_basis_matrix_1x(&model, &in_l, &in_r, &eval_cfg).map_err(map_stage_err)?;
+    let psi = filter_basis_by_node2_acoustic(&phi, &model, &eval_cfg);
+    let runner = TrainRunner::cpu();
+    let payload = contract_v5_stat_from_basis(
+        &psi,
+        &tgt_l,
+        &tgt_r,
+        (warmup + pdc).min(n.saturating_sub(1)),
+        Some(&runner),
+    )
+    .map_err(map_stage_err)?;
+    pack_block_triangular_stat_uplo_u(&payload)
 }
 
-pub(super) fn select_pass2_config(
+pub(super) fn select_booster_config(
     quality_mode: SolverQualityMode,
     sr_hz: f64,
     warmup: usize,
-    single_input: bool,
     is_stereo: bool,
-) -> Pass2OptConfig {
-    let mut cfg = match quality_mode {
+    mean_gamma_phase_sq: f64,
+) -> ConstructiveBoosterConfig {
+    let mut cfg = ConstructiveBoosterConfig {
+        sample_rate_hz: sr_hz,
+        oversample_factor: 2,
+        warmup_frames: warmup,
+        is_stereo,
+        mean_gamma_phase_sq: mean_gamma_phase_sq.clamp(0.0, 1.0),
+        ..ConstructiveBoosterConfig::default()
+    };
+    match quality_mode {
         SolverQualityMode::BestUntilDiminishingReturns => {
-            Pass2OptConfig::desktop_full(sr_hz, warmup)
+            cfg.lite_lbfgs_steps = 28;
+            cfg.tier_lbfgs_steps = 16;
+            cfg.ste_polish_steps = 4;
+            cfg.candidates_per_tier = 4;
         }
         SolverQualityMode::ThresholdStop {
             max_polish_iters, ..
-        } if max_polish_iters <= 1 => Pass2OptConfig {
-            num_prescreen_seeds: 2,
-            top_k_seeds: 1,
-            max_epochs: 1,
-            adamw_steps: 1,
-            ssbroyden_block_iters: 1,
-            diminishing_patience: 1,
-            qat_polish_steps: 0,
-            use_progressive_matryoshka: false,
-            use_pcgrad: false,
-            fast_threshold_stop: true,
-            ..Pass2OptConfig::browser_webgpu(sr_hz, warmup)
-        },
+        } if max_polish_iters <= 1 => {
+            cfg.lite_lbfgs_steps = 8;
+            cfg.tier_lbfgs_steps = 4;
+            cfg.ste_polish_steps = 2;
+            cfg.candidates_per_tier = 2;
+        }
         SolverQualityMode::ThresholdStop {
             max_polish_iters, ..
-        } => Pass2OptConfig {
-            num_prescreen_seeds: (max_polish_iters * 4).clamp(16, 64),
-            top_k_seeds: max_polish_iters.clamp(2, 4),
-            max_epochs: max_polish_iters.clamp(2, 16),
-            adamw_steps: (max_polish_iters * 2).clamp(4, 24),
-            ssbroyden_block_iters: max_polish_iters.clamp(2, 12),
-            diminishing_patience: 2,
-            qat_polish_steps: (max_polish_iters / 2).clamp(1, 4),
-            ..Pass2OptConfig::browser_webgpu(sr_hz, warmup)
-        },
-    };
-    cfg.single_input = single_input;
-    cfg.is_stereo = is_stereo;
+        } => {
+            cfg.lite_lbfgs_steps = (max_polish_iters.saturating_mul(6)).clamp(6, 28);
+            cfg.tier_lbfgs_steps = (max_polish_iters.saturating_mul(3)).clamp(4, 16);
+            cfg.ste_polish_steps = 2;
+            cfg.candidates_per_tier = 2;
+        }
+    }
     cfg
 }
 
 pub(super) fn emit_stage_b_milestone(
     progress: &TrainerProgressHandle,
-    model: &dnam_train::SonaModelF64,
+    model: &SonaV5ModelF64,
     dry_lr: &[[f32; 2]],
     anchor: &mut Option<VisualProbeAnchor>,
     permille: u16,
     step: u32,
 ) {
-    if let Some(a) = anchor.as_mut() {
-        let m = a.render_len.min(dry_lr.len());
-        let in_l: Vec<f32> = dry_lr[..m].iter().map(|lr| lr[0]).collect();
-        let in_r: Vec<f32> = dry_lr[..m].iter().map(|lr| lr[1]).collect();
-        emit_sona_visual_milestone(
-            progress,
-            model,
-            &in_l,
-            &in_r,
-            a,
-            VisualMilestoneMeta {
-                phase: TrainingPhase::StageBBackbone,
-                permille,
-                step,
-                total_steps: 2,
-                stage_step: step,
-                stage_total_steps: 2,
-                tier: Tier::Ultra,
-                best_loss: f32::NAN,
-                dyn_env_db: f32::NAN,
-                tier_phase_lock_db: [f32::NAN; 4],
-                tier_ltas_db: [f32::NAN; 4],
-            },
-        );
-    }
+    let Some(ref mut anc) = *anchor else {
+        return;
+    };
+    let n = anc.render_len.min(dry_lr.len());
+    let dl: Vec<f32> = dry_lr[..n].iter().map(|lr| lr[0]).collect();
+    let dr: Vec<f32> = dry_lr[..n].iter().map(|lr| lr[1]).collect();
+    emit_sona_visual_milestone(
+        progress,
+        model,
+        &dl,
+        &dr,
+        anc,
+        VisualMilestoneMeta {
+            phase: TrainingPhase::StageBBackbone,
+            permille,
+            step,
+            total_steps: 4,
+            stage_step: step,
+            stage_total_steps: 4,
+            tier: Tier::Ultra,
+            best_loss: f32::NAN,
+            dyn_env_db: f32::NAN,
+            tier_phase_lock_db: [f32::NAN; 4],
+            tier_ltas_db: [f32::NAN; 4],
+        },
+    );
 }
