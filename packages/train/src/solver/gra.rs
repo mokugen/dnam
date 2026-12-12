@@ -9,6 +9,7 @@ pub mod forward_bwd;
 mod packing;
 pub mod trainer;
 pub mod trajectory;
+pub mod vault_gras;
 
 use dnam_kernels::{SONA_V5_CELLS_PER_STRIP, SONA_V5_FEATURES_PER_STRIP, SONA_V5_STAGES_L};
 use dnam_vm::bin::{ControlBusV5Wire, ControlClampDescriptorWire};
@@ -42,6 +43,13 @@ pub use trainer::{GraTrainConfig, GraTrainResult, train_gra_hypernetwork_end_to_
 pub use trajectory::{
     Gra3kTrajectoryOutput, GraStationaryOutput, eval_v5_gra_3khz_trajectory_forward,
     eval_v5_gra_3khz_trajectory_uatt_and_grads, eval_v5_gra_stationary_uatt_and_grads,
+};
+pub use vault_gras::{
+    GRAS_CHUNK_MAGIC, GRAS_FLAG_ENABLED, GRAS_FLAG_MODE_A_SWEEP, GRAS_FLAG_STAR_CENTER,
+    GRAS_HEADER_BYTES, GRAS_HESS_UPLO_BYTES, GRAS_KNOWN_FLAGS_MASK, GRAS_PAD64_BYTES,
+    GRAS_UPLO_U_81_LEN, GRAS_VEC81_F64_BYTES, GRAS_WIRE_BYTES, GRAS_WIRE_VERSION, GRAS_XI_BYTES,
+    GrasResolveConfig, GrasResolveResult, GrasVaultSummaryWire,
+    capture_gras_vault_summary_for_stem, resolve_gra_from_vault_gras_zero_wav,
 };
 
 /// Dynamic Stage 4 `12`-channel bilinear/inertia gate parameters in host `binary64`.
