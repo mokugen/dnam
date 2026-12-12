@@ -13,7 +13,7 @@ use dnam_kernels::{
     step_kautz_quad_stereo8,
 };
 
-use crate::bin::arena_wire::KautzSoaBlockWire;
+use crate::graph::v5_compat::KautzSoaBlockWire;
 use crate::math::{
     MathBackend, SimdVec4, clamp_finite_f32, const_abs_f32, const_abs_f64, exp2_signed_oct_f32,
     flush_recursive_state_f32, powf_f64, rcp_nr6_f64, round_half_away_f64, rsqrt_nr3_vec4,
@@ -411,7 +411,7 @@ fn resolve_pole_residues(
 /// Hydrates serialized [`KautzSoaBlockWire`] blocks into runtime [`KautzStereoBank4`] banks
 /// and [`KautzColdSlewState`] with continuous-time ZOH rescaling and optional exact-replacement
 /// prefix overrides (`ref[dsp.op-m.kautz.rate-convert]`, `ref[dsp.op-m.kautz.dual-state]`).
-pub fn hydrate_kautz_slice_and_zoh(
+pub(crate) fn hydrate_kautz_slice_and_zoh(
     blocks: &[KautzSoaBlockWire],
     banks: &mut [KautzStereoBank4],
     slew: &mut KautzColdSlewState,

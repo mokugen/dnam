@@ -58,32 +58,26 @@ impl<'a, B: GraphBackend> SonaVm<'a, B> {
 
 #[cfg(test)]
 mod tests {
-    use dnam_kernels::{f32_to_fp16, pack_wf_mix_and_rect_sign_fp16};
-    use zerocopy::IntoBytes;
-    use zerocopy::byteorder::little_endian::{F32, U16};
+    use dnam_kernels::f32_to_fp16;
+    use zerocopy::byteorder::little_endian::U16;
 
     use super::*;
-    use crate::bin::{DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, encode_dnam_bin_into};
-    use crate::control::bus::load::wire_gra::encode_inline_gra0_lite;
+    use crate::bin::{
+        ControlBusV5Wire, DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, encode_dnam_bin_into,
+    };
     use crate::control::gra::{GraBaseWeights, GraTierProfile};
-    use crate::control::{ControlBusBacking, ControlClampDescriptor, Cp1ContributorSlot};
+    use crate::control::{ControlBusBacking, ControlClampDescriptor};
     use crate::graph::SonaColdTail;
     use crate::math::DefaultMathBackend;
     use crate::types::Tier;
     use crate::vm::SonaVmBacking;
 
-    fn build_stage_latch_test_bin() -> ([u8; 128 + crate::bin::ARENA0_LITE_BYTES + 64], usize) {
+    fn build_stage_latch_test_bin() -> ([u8; 128 + crate::bin::ARENA0_LITE_BYTES + 256], usize) {
         let mut a0 = DnamBinBuildInput::default_arena0_lite();
-        a0.core_quads[0].svf_k_fp16[0] = U16::new(f32_to_fp16(0.85));
-        a0.core_quads[0].adaa_drive_fp16[0] = U16::new(f32_to_fp16(1.25));
-        a0.core_quads[0].wavefolder_mix_fp16[0] =
-            U16::new(pack_wf_mix_and_rect_sign_fp16(0.35, 1.0));
+        a0.strip_0.stages_l[0].k_fp16[0] = U16::new(f32_to_fp16(0.85));
+        a0.strip_0.stages_s[0].drive_fp16[0] = U16::new(f32_to_fp16(1.25));
+        a0.strip_0.stages_s[0].wf_mix_fp16[0] = U16::new(f32_to_fp16(0.35));
 
-        a0.control_bus_lite.cp1_dir.cp1_dir_count = U16::new(1);
-        a0.control_bus_lite.cp1_dir.entries[0] = [0, 0x01, 0xFF];
-        a0.control_bus_lite.gra_lite[..4].copy_from_slice(F32::new(1.0).as_bytes());
-        a0.control_bus_lite.gra_lite[32..36].copy_from_slice(F32::new(1.0).as_bytes());
-        a0.control_bus_lite.gra_lite[36..40].copy_from_slice(F32::new(1.0).as_bytes());
         let mut gra = GraBaseWeights::zeros(GraTierProfile::Lite);
         gra.active = true;
         gra.xi_dim = 1;
@@ -93,7 +87,7 @@ mod tests {
         gra.v_proto[1][1] = -0.15;
         gra.v_proto[1][2] = 0.60;
         gra.enforce_anchor_invariant();
-        let _ = encode_inline_gra0_lite(&gra, 16, false, &mut a0.control_bus_lite).unwrap();
+        a0.control_bus = ControlBusV5Wire::from_gra_weights(&gra, [0.0; 4], [0.0; 4], 1.0).unwrap();
         let raw_desc = ControlClampDescriptor::range(-1.0, 1.0, 0.0, 1, [0.0; 3]).to_wire();
 
         let input = DnamBinBuildInput {
@@ -105,19 +99,16 @@ mod tests {
             declared_max_delay_48k: 128,
             dc_blocker_pole_5hz: crate::math::TANK_DC_BLOCKER_48K_F32,
             tail_time_ms: 0.0,
-            ro_pole_48k: 0.99,
             switch_xfade_samples: 0,
             content_hash_prefix: [0; 8],
             controls: &[raw_desc],
-            cp1_overflow: &[],
             tsyn: &[],
-            cext: None,
             arena0: &a0,
             arena1: None,
             arena2: None,
             arena3: None,
         };
-        let mut buf = [0_u8; 128 + crate::bin::ARENA0_LITE_BYTES + 64];
+        let mut buf = [0_u8; 128 + crate::bin::ARENA0_LITE_BYTES + 256];
         let n = encode_dnam_bin_into(&input, &mut buf).unwrap();
         (buf, n)
     }
@@ -130,14 +121,12 @@ mod tests {
         let mut descs_ref = [ControlClampDescriptor::empty(); 1];
         let (mut raw_ref, mut cl_ref, mut norm_ref, mut sw_ref) =
             ([0.0; 1], [0.0; 1], [0.0; 1], [0; 1]);
-        let mut con_ref = [Cp1ContributorSlot::zero(); 8];
         let ctrl_ref = ControlBusBacking::from_slices(
             &mut descs_ref,
             &mut raw_ref,
             &mut cl_ref,
             &mut norm_ref,
             &mut sw_ref,
-            &mut con_ref,
             &[],
         )
         .unwrap();
@@ -160,14 +149,12 @@ mod tests {
         let mut descs_reuse = [ControlClampDescriptor::empty(); 1];
         let (mut raw_reuse, mut cl_reuse, mut norm_reuse, mut sw_reuse) =
             ([0.0; 1], [0.0; 1], [0.0; 1], [0; 1]);
-        let mut con_reuse = [Cp1ContributorSlot::zero(); 8];
         let ctrl_reuse = ControlBusBacking::from_slices(
             &mut descs_reuse,
             &mut raw_reuse,
             &mut cl_reuse,
             &mut norm_reuse,
             &mut sw_reuse,
-            &mut con_reuse,
             &[],
         )
         .unwrap();

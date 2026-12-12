@@ -552,7 +552,7 @@ mod tests {
     use zerocopy::byteorder::little_endian::{F32, U16};
 
     use super::*;
-    use crate::bin::arena_wire::CrossbarWire;
+    use crate::graph::v5_compat::CrossbarWire;
     use crate::math::{
         DefaultMathBackend, ScalarBackend, cold_atan_pos_f64, const_abs_f32, const_sin_cos_f64,
         const_tan_f64, f32_to_fp16, sqrt_f64,

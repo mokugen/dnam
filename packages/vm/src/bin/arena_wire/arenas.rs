@@ -1,274 +1,293 @@
-//! Declarative `64 B`-aligned `v4.0` cumulative tier arena wire structs (`Arena0LiteWire..Arena3UltraDeltaWire`)
-//! and `ControlBus` v4 `GRA` tables (`Arena0ControlBusWire`, `Arena3ControlBusWire`), with all slice bases
-//! and `ARENA_TIER_BYTES` derived strictly at compile time (`ref[container.dnam.tier-prefix]`,
-//! `ref[container.dnam.tensor-directory]`, `ref[repo.code.constant-eval-and-derivations]`).
+//! Declarative `zerocopy 0.8` append-only, prefix-immutable `SONA v5.0` tier arenas
+//! (`Arena0LiteWire..Arena3UltraDeltaWire`, `64 B`-aligned, zero `PrefixOverride`,
+//! zero `Arena3ControlBusWire`, zero `reserve_core`, `#![no_std]`, `!alloc`,
+//! `#![forbid(unsafe_code)]`, `ADR-0030`, `ref[container.dnam.tier-prefix]`).
+
+#![forbid(unsafe_code)]
 
 use core::mem::{align_of, offset_of, size_of};
-use zerocopy::byteorder::little_endian::{F32, U16};
+
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use super::blocks::{
-    ConvolverFir16Wire, ConvolverFir32Wire, ConvolverFir48Wire, CoreQuadWire, CrossbarWire,
-    ErSparseBank8Wire, FrontSvfWire, KautzSoaBlockWire, LinearReadoutFullWire,
-    LinearReadoutLiteWire, LinearReadoutProWire, LinearReadoutUltraWire, SonaCrossbarBlockWire,
-    SonaInterBlockTilePairWire, TransportQuadWire,
+    ConvolverFir16Wire, ConvolverFir32Wire, ConvolverFir48Wire, TransportQuadWire,
 };
-use crate::bin::header::Cp1InlineDirWire;
+use super::control_bus::{CONTROL_BUS_V5_WIRE_BYTES, ControlBusV5Wire};
+use super::strip::{SONA_V5_STRIP_WIRE_BYTES, SonaV5AtomicStripWire};
+use super::v5_blocks::{
+    L_MODAL_SVF_QUAD_WIRE_BYTES, LModalSvfQuadWire, SONA_V5_META_AND_POOLED_PQ_BYTES,
+    SPARSE_ER_BANK8_WIRE_BYTES, SonaV5MetaAndPooledPQWire, SparseErBank8Wire,
+};
 
-/// `2,048 B` (`32 CL`) self-contained Arena 0 `ControlBus` v4 `GRA` wire payload.
+/// Number of `LModalSvfQuadWire` quads per tier (`2` quads = `8` biquads per tier; `8/16/24/32` cum.).
+pub const L_MODAL_QUADS_PER_TIER: [usize; 4] = [2, 2, 2, 2];
+/// Legacy Kautz-equivalent quad counts per tier (`[2, 2, 2, 2]` -> `8/16/24/32` cumulative biquads).
+pub const CONVOLVER_KAUTZ_BLOCKS_PER_TIER: [usize; 4] = L_MODAL_QUADS_PER_TIER;
+/// Additive homogeneous strip counts per tier (`[1, 1, 2, 4]`, cumulative `[1, 2, 4, 8]`).
+pub const STRIPS_PER_TIER_DELTA: [usize; 4] = [1, 1, 2, 4];
+
+/// Self-contained `Lite` Arena 0 (`15,552 B` = `243 x 64 B`):
+/// `meta_and_pooled_pq`, `strip_0`, `32`-tap `T_dense`, `8` `L_modal` biquads,
+/// `8` `T_sparse_ER`, `T` Quad 0, and unified all-tier `D = 16` `ControlBusV5Wire`.
 #[repr(C)]
 #[derive(
-    Copy, Clone, Debug, PartialEq, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned,
-)]
-pub struct Arena0ControlBusWire {
-    /// 48 kHz LFO training phase increments (`[-pi, pi]`).
-    pub lfo_dphi_train: [F32; 2],
-    /// LFO trapezoid skew parameters (`[-1.0, 1.0]`, `fp16`).
-    pub lfo_skew_fp16: [U16; 2],
-    /// `ControlBus`-driven tank dry mix (`[-2.0, 2.0]`, `fp16`).
-    pub tank_dry_mix_fp16: U16,
-    /// Reserved scalar (`0x0000`).
-    pub reserved_ctrl_fp16: U16,
-    /// Reserved scalar pad (`16 B`, aligns `u_int_base` to `64 B` after retired drift/OU scalars).
-    pub reserved_gra_scalars: [u8; 16],
-    /// Trust-region Mahalanobis radius (`[0.01, 16.0]`, fallback `2.5` / `1.0`).
-    pub trust_radius_mh: F32,
-    /// Inline `CP1` contributor directory (`28 B`).
-    pub cp1_dir: Cp1InlineDirWire,
-    /// Exact-integer `4x4` base interaction accumulator (`z_head[0..4]`, `64 B` @ offset `64`).
-    pub u_int_base: [[F32; 4]; 4],
-    /// Self-contained Lite..Pro `GRA` weights (`SwiGLU` + `Padé-[1/1]` + `1.5-Entmax`, `768 B` @ `128`).
-    pub gra_lite: [u8; 768],
-    /// Unified 16x16 control dispatch matrix (`REQ-8.5` Tardos Role B, `1,024 B` @ `896`).
-    pub w_ctrl: [[F32; 16]; 16],
-    /// `rho_head_and_ctrl_tail[0..32]` (`[1..24]` Tardos `REQ-8.5` intact, `128 B` @ `1,920`).
-    pub rho_head_and_ctrl_tail: [F32; 32],
-}
-
-impl Default for Arena0ControlBusWire {
-    fn default() -> Self {
-        Self::new_zeroed()
-    }
-}
-
-const _: () = assert!(size_of::<Cp1InlineDirWire>() == 28);
-const _: () = assert!(size_of::<Arena0ControlBusWire>() == 2_048);
-const _: () = assert!(align_of::<Arena0ControlBusWire>() == 1);
-const _: () = assert!(offset_of!(Arena0ControlBusWire, u_int_base) == 64);
-const _: () = assert!(offset_of!(Arena0ControlBusWire, gra_lite) == 128);
-const _: () = assert!(offset_of!(Arena0ControlBusWire, w_ctrl) == 896);
-const _: () = assert!(offset_of!(Arena0ControlBusWire, rho_head_and_ctrl_tail) == 1_920);
-
-/// `3,840 B` (`60 CL`) Arena 3 `ControlBus` v4 `GRA` Ultra delta (`<= 9,280 B` total control budget).
-#[repr(C)]
-#[derive(
-    Copy, Clone, Debug, PartialEq, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned,
-)]
-pub struct Arena3ControlBusWire {
-    /// Ultra control dispatch delta (`REQ-8.5` Tardos Role B, `256 B`).
-    pub w_ctrl_ultra: [[F32; 4]; 16],
-    /// Ultra exact-integer `4x4` head interaction accumulator (`z_head[0..4]` `SO(4)`, `64 B`).
-    pub u_int_ultra: [[F32; 4]; 4],
-    /// Ultra `GRA` delta (`SwiGLU` H=16, `1.5-Entmax` M=16, `g_edge[0..6]`, `op_t_q[0..16]`, `2,432 B`).
-    pub gra_ultra_delta: [u8; 2_432],
-    /// `[0..160]` Ultra stage-latent mods, `[160..164]` retired zero, `[164..256]` Tardos `5,779..5,871`.
-    pub stage_latent_ctrl_ultra_fp16: [U16; 256],
-    /// Reserved Tardos Role B / zero reserve (`576 B`).
-    pub reserve: [u8; 576],
-}
-
-impl Default for Arena3ControlBusWire {
-    fn default() -> Self {
-        Self::new_zeroed()
-    }
-}
-
-const _: () = assert!(size_of::<Arena3ControlBusWire>() == 3_840);
-const _: () = assert!(align_of::<Arena3ControlBusWire>() == 1);
-const _: () =
-    assert!(size_of::<Arena0ControlBusWire>() + size_of::<Arena3ControlBusWire>() == 5_888);
-const _: () =
-    assert!(size_of::<Arena0ControlBusWire>() + size_of::<Arena3ControlBusWire>() <= 9_280);
-
-/// Tier 0 (`Lite` `[1, 1, 1, 1]`, `5` tiles, `32` FIR, `8` ErSparse, `8` Kautz) `64 B`-multiple wire arena.
-#[repr(C)]
-#[derive(
-    Copy, Clone, Debug, Default, PartialEq, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned,
+    Clone, Copy, Debug, PartialEq, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned,
 )]
 pub struct Arena0LiteWire {
-    pub crossbar: CrossbarWire,
-    pub core_quads: [CoreQuadWire; 4],
-    pub tiles: [SonaInterBlockTilePairWire; 5],
-    pub front_svf_lite: FrontSvfWire,
-    pub _pad_front_svf_lite: [u8; 16],
-    pub conv_fir_lite: ConvolverFir32Wire,
-    pub conv_er_lite: ErSparseBank8Wire,
-    pub conv_fir_morph_lite_fp16: [U16; 24],
-    pub conv_kautz_lite: [KautzSoaBlockWire; 2],
+    pub meta_and_pooled_pq: SonaV5MetaAndPooledPQWire,
+    pub strip_0: SonaV5AtomicStripWire,
+    pub t_dense_lite: ConvolverFir32Wire,
+    pub l_modal_lite: [LModalSvfQuadWire; 2],
+    pub t_sparse_er_lite: SparseErBank8Wire,
     pub transport_lite: TransportQuadWire,
-    pub linear_readout_lite: LinearReadoutLiteWire,
-    pub control_bus_lite: Arena0ControlBusWire,
+    pub control_bus: ControlBusV5Wire,
 }
 
-/// Tier 1 (`Full` `[2, 2, 1, 1]`, `+8 = 13` tiles, `+16 = 48` FIR, `+8 = 16` ErSparse, `+4` Kautz) delta.
+/// Strictly additive `Full` Arena 1 delta (`2,944 B` = `46 x 64 B`):
+/// `+1` strip (`Strip 1`), `+16` `T_dense` (`48` cum.), `+8` `L_modal` (`16` cum.),
+/// `+8` `T_sparse_ER` (`16` cum.), and `T` Quad 1 (`2` quads cum.).
 #[repr(C)]
 #[derive(
-    Copy, Clone, Debug, Default, PartialEq, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned,
+    Clone, Copy, Debug, PartialEq, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned,
 )]
 pub struct Arena1FullDeltaWire {
-    pub core_quads: [CoreQuadWire; 2],
-    pub tiles: [SonaInterBlockTilePairWire; 8],
-    pub crossbar_full: SonaCrossbarBlockWire,
-    pub reserve_core: [u8; 32],
-    pub front_svf_full: FrontSvfWire,
-    pub _pad_front_svf_full: [u8; 16],
-    pub conv_fir_full: ConvolverFir16Wire,
-    pub conv_er_full: ErSparseBank8Wire,
-    pub conv_fir_morph_full_fp16: [U16; 24],
-    pub conv_kautz_full: KautzSoaBlockWire,
+    pub strip_1: SonaV5AtomicStripWire,
+    pub t_dense_full: ConvolverFir16Wire,
+    pub l_modal_full: [LModalSvfQuadWire; 2],
+    pub t_sparse_er_full: SparseErBank8Wire,
     pub transport_full: TransportQuadWire,
-    pub linear_readout_full: LinearReadoutFullWire,
 }
 
-/// Tier 2 (`Pro` `[2, 2, 2, 2]`, `+11 = 24` tiles, `+48 = 96` FIR, `+12` Kautz) delta.
+/// Strictly additive `Pro` Arena 2 delta (`5,440 B` = `85 x 64 B`):
+/// `+2` strips (`Strips 2..3`), `+48` `T_dense` (`96` cum.), `+8` `L_modal` (`24` cum.),
+/// `+8` `T_sparse_ER` (`24` cum.), and `T` Quad 2 (`3` quads cum.).
 #[repr(C)]
 #[derive(
-    Copy, Clone, Debug, PartialEq, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned,
+    Clone, Copy, Debug, PartialEq, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned,
 )]
 pub struct Arena2ProDeltaWire {
-    pub core_quads: [CoreQuadWire; 2],
-    pub tiles: [SonaInterBlockTilePairWire; 11],
-    pub crossbar_pro: SonaCrossbarBlockWire,
-    pub reserve_core: [u8; 2_720],
-    pub conv_fir_pro: ConvolverFir48Wire,
-    pub conv_kautz_pro: [KautzSoaBlockWire; 3],
-    pub transport_pro: [TransportQuadWire; 2],
-    pub linear_readout_pro: LinearReadoutProWire,
+    pub strips_pro: [SonaV5AtomicStripWire; 2],
+    pub t_dense_pro: ConvolverFir48Wire,
+    pub l_modal_pro: [LModalSvfQuadWire; 2],
+    pub t_sparse_er_pro: SparseErBank8Wire,
+    pub transport_pro: TransportQuadWire,
 }
 
-impl Default for Arena2ProDeltaWire {
-    fn default() -> Self {
-        Self::new_zeroed()
-    }
-}
-
-/// Tier 3 (`Ultra` `[3, 3, 2, 2]`, `+13 = 37` tiles, `+32 = 128` FIR, `+8` Kautz) delta.
+/// Strictly additive `Ultra` Arena 3 delta (`9,792 B` = `153 x 64 B`):
+/// `+4` strips (`Strips 4..7`), `+32` `T_dense` (`128` cum.), `+8` `L_modal` (`32` cum.),
+/// `+8` `T_sparse_ER` (`32` cum.), and `T` Quad 3 (`4` quads cum.).
 #[repr(C)]
 #[derive(
-    Copy, Clone, Debug, PartialEq, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned,
+    Clone, Copy, Debug, PartialEq, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned,
 )]
 pub struct Arena3UltraDeltaWire {
-    pub core_quads: [CoreQuadWire; 2],
-    pub tiles: [SonaInterBlockTilePairWire; 13],
-    pub crossbar_ultra: SonaCrossbarBlockWire,
-    pub reserve_core: [u8; 2_464],
-    pub front_svf_ultra: FrontSvfWire,
-    pub _pad_front_svf_ultra: [u8; 16],
-    pub conv_fir_ultra: ConvolverFir32Wire,
-    pub conv_kautz_ultra: [KautzSoaBlockWire; 2],
-    pub transport_ultra: [TransportQuadWire; 2],
-    pub linear_readout_ultra: LinearReadoutUltraWire,
-    pub control_bus_ultra_delta: Arena3ControlBusWire,
+    pub strips_ultra: [SonaV5AtomicStripWire; 4],
+    pub t_dense_ultra: ConvolverFir32Wire,
+    pub l_modal_ultra: [LModalSvfQuadWire; 2],
+    pub t_sparse_er_ultra: SparseErBank8Wire,
+    pub transport_ultra: TransportQuadWire,
 }
 
-impl Default for Arena3UltraDeltaWire {
-    fn default() -> Self {
-        Self::new_zeroed()
-    }
-}
+pub const ARENA0_LITE_BYTES: usize = SONA_V5_META_AND_POOLED_PQ_BYTES
+    + SONA_V5_STRIP_WIRE_BYTES
+    + size_of::<ConvolverFir32Wire>()
+    + 2 * L_MODAL_SVF_QUAD_WIRE_BYTES
+    + SPARSE_ER_BANK8_WIRE_BYTES
+    + size_of::<TransportQuadWire>()
+    + CONTROL_BUS_V5_WIRE_BYTES;
+pub const ARENA1_FULL_DELTA_BYTES: usize = SONA_V5_STRIP_WIRE_BYTES
+    + size_of::<ConvolverFir16Wire>()
+    + 2 * L_MODAL_SVF_QUAD_WIRE_BYTES
+    + SPARSE_ER_BANK8_WIRE_BYTES
+    + size_of::<TransportQuadWire>();
+pub const ARENA2_PRO_DELTA_BYTES: usize = 2 * SONA_V5_STRIP_WIRE_BYTES
+    + size_of::<ConvolverFir48Wire>()
+    + 2 * L_MODAL_SVF_QUAD_WIRE_BYTES
+    + SPARSE_ER_BANK8_WIRE_BYTES
+    + size_of::<TransportQuadWire>();
+pub const ARENA3_ULTRA_DELTA_BYTES: usize = 4 * SONA_V5_STRIP_WIRE_BYTES
+    + size_of::<ConvolverFir32Wire>()
+    + 2 * L_MODAL_SVF_QUAD_WIRE_BYTES
+    + SPARSE_ER_BANK8_WIRE_BYTES
+    + size_of::<TransportQuadWire>();
 
-/// Exact `64 B`-aligned byte footprint of [`Arena0LiteWire`].
-pub const ARENA0_LITE_BYTES: usize = size_of::<Arena0LiteWire>();
-/// Cumulative byte size of Tier 0 + Tier 1 (`Full`).
-pub const ARENA1_FULL_CUMULATIVE_BYTES: usize =
-    ARENA0_LITE_BYTES + size_of::<Arena1FullDeltaWire>();
-/// Cumulative byte size of Tier 0..=2 (`Pro`).
+pub const ARENA1_FULL_CUMULATIVE_BYTES: usize = ARENA0_LITE_BYTES + ARENA1_FULL_DELTA_BYTES;
 pub const ARENA2_PRO_CUMULATIVE_BYTES: usize =
-    ARENA1_FULL_CUMULATIVE_BYTES + size_of::<Arena2ProDeltaWire>();
-/// Cumulative byte size of Tier 0..=3 (`Ultra`).
+    ARENA1_FULL_CUMULATIVE_BYTES + ARENA2_PRO_DELTA_BYTES;
 pub const ARENA3_ULTRA_CUMULATIVE_BYTES: usize =
-    ARENA2_PRO_CUMULATIVE_BYTES + size_of::<Arena3UltraDeltaWire>();
+    ARENA2_PRO_CUMULATIVE_BYTES + ARENA3_ULTRA_DELTA_BYTES;
 
-/// Canonical `64 B`-aligned early-FIR slice bases relative to `arena0_offset` per tier.
-pub const CONVOLVER_EARLY_FIR_BASES: [usize; 4] = [
-    offset_of!(Arena0LiteWire, conv_fir_lite),
-    ARENA0_LITE_BYTES + offset_of!(Arena1FullDeltaWire, conv_fir_full),
-    ARENA1_FULL_CUMULATIVE_BYTES + offset_of!(Arena2ProDeltaWire, conv_fir_pro),
-    ARENA2_PRO_CUMULATIVE_BYTES + offset_of!(Arena3UltraDeltaWire, conv_fir_ultra),
+/// Relative `64 B`-aligned slice base offsets inside `Arena 0..3` from `arena0_offset`.
+pub const STRIP_BASES: [usize; 4] = [
+    offset_of!(Arena0LiteWire, strip_0),
+    ARENA0_LITE_BYTES + offset_of!(Arena1FullDeltaWire, strip_1),
+    ARENA1_FULL_CUMULATIVE_BYTES + offset_of!(Arena2ProDeltaWire, strips_pro),
+    ARENA2_PRO_CUMULATIVE_BYTES + offset_of!(Arena3UltraDeltaWire, strips_ultra),
 ];
-
-/// Canonical `64 B`-aligned Kautz modal block bases relative to `arena0_offset` per tier.
-pub const CONVOLVER_KAUTZ_BASES: [usize; 4] = [
-    offset_of!(Arena0LiteWire, conv_kautz_lite),
-    ARENA0_LITE_BYTES + offset_of!(Arena1FullDeltaWire, conv_kautz_full),
-    ARENA1_FULL_CUMULATIVE_BYTES + offset_of!(Arena2ProDeltaWire, conv_kautz_pro),
-    ARENA2_PRO_CUMULATIVE_BYTES + offset_of!(Arena3UltraDeltaWire, conv_kautz_ultra),
+pub const T_DENSE_BASES: [usize; 4] = [
+    offset_of!(Arena0LiteWire, t_dense_lite),
+    ARENA0_LITE_BYTES + offset_of!(Arena1FullDeltaWire, t_dense_full),
+    ARENA1_FULL_CUMULATIVE_BYTES + offset_of!(Arena2ProDeltaWire, t_dense_pro),
+    ARENA2_PRO_CUMULATIVE_BYTES + offset_of!(Arena3UltraDeltaWire, t_dense_ultra),
 ];
-
-/// Number of `KautzSoaBlockWire` (4-pair) blocks per tier `[2, 1, 3, 2]` (`8 / 12 / 24 / 32` pairs).
-pub const CONVOLVER_KAUTZ_BLOCKS_PER_TIER: [usize; 4] = [2, 1, 3, 2];
-
-/// Canonical `64 B`-aligned `TransportQuadWire` bases relative to `arena0_offset` per tier.
+/// Alias for [`T_DENSE_BASES`].
+pub const CONVOLVER_EARLY_FIR_BASES: [usize; 4] = T_DENSE_BASES;
+pub const L_MODAL_BASES: [usize; 4] = [
+    offset_of!(Arena0LiteWire, l_modal_lite),
+    ARENA0_LITE_BYTES + offset_of!(Arena1FullDeltaWire, l_modal_full),
+    ARENA1_FULL_CUMULATIVE_BYTES + offset_of!(Arena2ProDeltaWire, l_modal_pro),
+    ARENA2_PRO_CUMULATIVE_BYTES + offset_of!(Arena3UltraDeltaWire, l_modal_ultra),
+];
+pub const T_SPARSE_ER_BASES: [usize; 4] = [
+    offset_of!(Arena0LiteWire, t_sparse_er_lite),
+    ARENA0_LITE_BYTES + offset_of!(Arena1FullDeltaWire, t_sparse_er_full),
+    ARENA1_FULL_CUMULATIVE_BYTES + offset_of!(Arena2ProDeltaWire, t_sparse_er_pro),
+    ARENA2_PRO_CUMULATIVE_BYTES + offset_of!(Arena3UltraDeltaWire, t_sparse_er_ultra),
+];
 pub const TRANSPORT_DELAY_BASES: [usize; 4] = [
     offset_of!(Arena0LiteWire, transport_lite),
     ARENA0_LITE_BYTES + offset_of!(Arena1FullDeltaWire, transport_full),
     ARENA1_FULL_CUMULATIVE_BYTES + offset_of!(Arena2ProDeltaWire, transport_pro),
     ARENA2_PRO_CUMULATIVE_BYTES + offset_of!(Arena3UltraDeltaWire, transport_ultra),
 ];
+pub const CONTROL_BUS_V5_BASE: usize = offset_of!(Arena0LiteWire, control_bus);
 
-/// Canonical `64 B`-aligned `LinearReadout*Wire` bases relative to `arena0_offset` per tier.
-pub const LINEAR_READOUT_BASES: [usize; 4] = [
-    offset_of!(Arena0LiteWire, linear_readout_lite),
-    ARENA0_LITE_BYTES + offset_of!(Arena1FullDeltaWire, linear_readout_full),
-    ARENA1_FULL_CUMULATIVE_BYTES + offset_of!(Arena2ProDeltaWire, linear_readout_pro),
-    ARENA2_PRO_CUMULATIVE_BYTES + offset_of!(Arena3UltraDeltaWire, linear_readout_ultra),
-];
-
+const _: () = assert!(size_of::<Arena0LiteWire>() == ARENA0_LITE_BYTES);
+const _: () = assert!(size_of::<Arena1FullDeltaWire>() == ARENA1_FULL_DELTA_BYTES);
+const _: () = assert!(size_of::<Arena2ProDeltaWire>() == ARENA2_PRO_DELTA_BYTES);
+const _: () = assert!(size_of::<Arena3UltraDeltaWire>() == ARENA3_ULTRA_DELTA_BYTES);
 const _: () = assert!(align_of::<Arena0LiteWire>() == 1);
 const _: () = assert!(align_of::<Arena1FullDeltaWire>() == 1);
 const _: () = assert!(align_of::<Arena2ProDeltaWire>() == 1);
 const _: () = assert!(align_of::<Arena3UltraDeltaWire>() == 1);
-const _: () = assert!(ARENA0_LITE_BYTES == 5_440);
-const _: () = assert!(ARENA1_FULL_CUMULATIVE_BYTES == 8_896);
-const _: () = assert!(ARENA2_PRO_CUMULATIVE_BYTES == 17_216);
-const _: () = assert!(ARENA3_ULTRA_CUMULATIVE_BYTES == 30_464);
+const _: () = assert!(ARENA0_LITE_BYTES == 15_552);
+const _: () = assert!(ARENA1_FULL_DELTA_BYTES == 2_944);
+const _: () = assert!(ARENA2_PRO_DELTA_BYTES == 5_440);
+const _: () = assert!(ARENA3_ULTRA_DELTA_BYTES == 9_792);
+const _: () = assert!(ARENA1_FULL_CUMULATIVE_BYTES == 18_496);
+const _: () = assert!(ARENA2_PRO_CUMULATIVE_BYTES == 23_936);
+const _: () = assert!(ARENA3_ULTRA_CUMULATIVE_BYTES == 33_728);
 const _: () = assert!(ARENA0_LITE_BYTES.is_multiple_of(64));
 const _: () = assert!(ARENA1_FULL_CUMULATIVE_BYTES.is_multiple_of(64));
 const _: () = assert!(ARENA2_PRO_CUMULATIVE_BYTES.is_multiple_of(64));
 const _: () = assert!(ARENA3_ULTRA_CUMULATIVE_BYTES.is_multiple_of(64));
-const _: () = assert!(ARENA3_ULTRA_CUMULATIVE_BYTES <= 35_840);
-const _: () = assert!(CONVOLVER_EARLY_FIR_BASES[0].is_multiple_of(64));
-const _: () = assert!(CONVOLVER_EARLY_FIR_BASES[1].is_multiple_of(64));
-const _: () = assert!(CONVOLVER_EARLY_FIR_BASES[2].is_multiple_of(64));
-const _: () = assert!(CONVOLVER_EARLY_FIR_BASES[3].is_multiple_of(64));
-const _: () = assert!(CONVOLVER_KAUTZ_BASES[0].is_multiple_of(64));
-const _: () = assert!(CONVOLVER_KAUTZ_BASES[1].is_multiple_of(64));
-const _: () = assert!(CONVOLVER_KAUTZ_BASES[2].is_multiple_of(64));
-const _: () = assert!(CONVOLVER_KAUTZ_BASES[3].is_multiple_of(64));
-const _: () = assert!(TRANSPORT_DELAY_BASES[0].is_multiple_of(64));
-const _: () = assert!(TRANSPORT_DELAY_BASES[1].is_multiple_of(64));
-const _: () = assert!(TRANSPORT_DELAY_BASES[2].is_multiple_of(64));
-const _: () = assert!(TRANSPORT_DELAY_BASES[3].is_multiple_of(64));
-const _: () = assert!(LINEAR_READOUT_BASES[0].is_multiple_of(64));
-const _: () = assert!(LINEAR_READOUT_BASES[1].is_multiple_of(64));
-const _: () = assert!(LINEAR_READOUT_BASES[2].is_multiple_of(64));
-const _: () = assert!(LINEAR_READOUT_BASES[3].is_multiple_of(64));
-const _: () = assert!(offset_of!(Arena0LiteWire, tiles) == 1_216);
-const _: () = assert!(offset_of!(Arena0LiteWire, front_svf_lite) == 1_856);
-const _: () = assert!(offset_of!(Arena0LiteWire, control_bus_lite) == 3_392);
-const _: () = assert!(offset_of!(Arena1FullDeltaWire, front_svf_full) == 1_792);
-const _: () = assert!(offset_of!(Arena3UltraDeltaWire, front_svf_ultra) == 4_864);
-const _: () =
-    assert!(offset_of!(Arena0LiteWire, conv_er_lite) == CONVOLVER_EARLY_FIR_BASES[0] + 256);
+const _: () = assert!(offset_of!(Arena0LiteWire, meta_and_pooled_pq) == 0);
+const _: () = assert!(offset_of!(Arena0LiteWire, strip_0) == 512);
+const _: () = assert!(CONTROL_BUS_V5_BASE.is_multiple_of(64));
 const _: () = assert!(
-    offset_of!(Arena1FullDeltaWire, conv_er_full)
-        == offset_of!(Arena1FullDeltaWire, conv_fir_full) + 128
+    STRIP_BASES[0] < STRIP_BASES[1]
+        && STRIP_BASES[1] < STRIP_BASES[2]
+        && STRIP_BASES[2] < STRIP_BASES[3]
 );
 const _: () = assert!(
-    offset_of!(Arena2ProDeltaWire, transport_pro) + size_of::<TransportQuadWire>()
-        < size_of::<Arena2ProDeltaWire>()
+    T_DENSE_BASES[0].is_multiple_of(64)
+        && T_DENSE_BASES[1].is_multiple_of(64)
+        && T_DENSE_BASES[2].is_multiple_of(64)
+        && T_DENSE_BASES[3].is_multiple_of(64)
 );
 const _: () = assert!(
-    offset_of!(Arena3UltraDeltaWire, transport_ultra) + size_of::<TransportQuadWire>()
-        < size_of::<Arena3UltraDeltaWire>()
+    L_MODAL_BASES[0].is_multiple_of(64)
+        && L_MODAL_BASES[1].is_multiple_of(64)
+        && L_MODAL_BASES[2].is_multiple_of(64)
+        && L_MODAL_BASES[3].is_multiple_of(64)
 );
+const _: () = assert!(
+    T_SPARSE_ER_BASES[0].is_multiple_of(64)
+        && T_SPARSE_ER_BASES[1].is_multiple_of(64)
+        && T_SPARSE_ER_BASES[2].is_multiple_of(64)
+        && T_SPARSE_ER_BASES[3].is_multiple_of(64)
+);
+const _: () = assert!(
+    TRANSPORT_DELAY_BASES[0].is_multiple_of(64)
+        && TRANSPORT_DELAY_BASES[1].is_multiple_of(64)
+        && TRANSPORT_DELAY_BASES[2].is_multiple_of(64)
+        && TRANSPORT_DELAY_BASES[3].is_multiple_of(64)
+);
+
+impl Arena0LiteWire {
+    /// Constructs a valid default `SONA v5.0` Lite arena (`Strip 0` identity, inactive `ControlBus`).
+    #[must_use]
+    pub fn default_v5() -> Self {
+        Self {
+            meta_and_pooled_pq: SonaV5MetaAndPooledPQWire::default_v5(),
+            strip_0: SonaV5AtomicStripWire::identity(),
+            t_dense_lite: ConvolverFir32Wire::new_zeroed(),
+            l_modal_lite: [LModalSvfQuadWire::neutral(); 2],
+            t_sparse_er_lite: SparseErBank8Wire::new_zeroed(),
+            transport_lite: TransportQuadWire::new_zeroed(),
+            control_bus: ControlBusV5Wire::inactive_default(),
+        }
+    }
+}
+
+impl Arena1FullDeltaWire {
+    /// Constructs a valid default `SONA v5.0` Full additive delta arena.
+    #[must_use]
+    pub fn default_v5() -> Self {
+        Self {
+            strip_1: SonaV5AtomicStripWire::identity(),
+            t_dense_full: ConvolverFir16Wire::new_zeroed(),
+            l_modal_full: [LModalSvfQuadWire::neutral(); 2],
+            t_sparse_er_full: SparseErBank8Wire::new_zeroed(),
+            transport_full: TransportQuadWire::new_zeroed(),
+        }
+    }
+}
+
+impl Arena2ProDeltaWire {
+    /// Constructs a valid default `SONA v5.0` Pro additive delta arena.
+    #[must_use]
+    pub fn default_v5() -> Self {
+        Self {
+            strips_pro: [SonaV5AtomicStripWire::identity(); 2],
+            t_dense_pro: ConvolverFir48Wire::new_zeroed(),
+            l_modal_pro: [LModalSvfQuadWire::neutral(); 2],
+            t_sparse_er_pro: SparseErBank8Wire::new_zeroed(),
+            transport_pro: TransportQuadWire::new_zeroed(),
+        }
+    }
+}
+
+impl Arena3UltraDeltaWire {
+    /// Constructs a valid default `SONA v5.0` Ultra additive delta arena.
+    #[must_use]
+    pub fn default_v5() -> Self {
+        Self {
+            strips_ultra: [SonaV5AtomicStripWire::identity(); 4],
+            t_dense_ultra: ConvolverFir32Wire::new_zeroed(),
+            l_modal_ultra: [LModalSvfQuadWire::neutral(); 2],
+            t_sparse_er_ultra: SparseErBank8Wire::new_zeroed(),
+            transport_ultra: TransportQuadWire::new_zeroed(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sona_v5_arenas_64b_aligned_and_roundtrip() {
+        let a0 = Arena0LiteWire::default_v5();
+        let a1 = Arena1FullDeltaWire::default_v5();
+        let a2 = Arena2ProDeltaWire::default_v5();
+        let a3 = Arena3UltraDeltaWire::default_v5();
+        assert_eq!(Arena0LiteWire::ref_from_bytes(a0.as_bytes()).unwrap(), &a0);
+        assert_eq!(
+            Arena1FullDeltaWire::ref_from_bytes(a1.as_bytes()).unwrap(),
+            &a1
+        );
+        assert_eq!(
+            Arena2ProDeltaWire::ref_from_bytes(a2.as_bytes()).unwrap(),
+            &a2
+        );
+        assert_eq!(
+            Arena3UltraDeltaWire::ref_from_bytes(a3.as_bytes()).unwrap(),
+            &a3
+        );
+        assert_eq!(
+            a0.as_bytes().len() + a1.as_bytes().len() + a2.as_bytes().len() + a3.as_bytes().len(),
+            ARENA3_ULTRA_CUMULATIVE_BYTES
+        );
+    }
+}

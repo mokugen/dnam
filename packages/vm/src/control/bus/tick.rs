@@ -1,182 +1,20 @@
-//! `Op-N[Ctrl]` exact-integer static evaluation, four independent 4-D trust-region clips,
-//! and `Op-M[Ctrl]` skewed `Q0.192` LFO + `SensoryQuad` envelope latching (`ref[dsp.ctrl.op-n.engine]`,
-//! `ref[dsp.ctrl.op-n.trust-clip]`, `ref[dsp.ctrl.modulators.dynamic]`).
+//! Unrotated cubic Lobatto + switch basis extraction (`xi <= 64`), `4`-oscillator `Q0.192`
+//! Quad-LFO stepping with Log-`u8` asymmetric inertia & causal lower-triangular LFO-FM, and
+//! `4`-band envelope latching (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, `ADR-0030`,
+//! `ref[dsp.ctrl.lfo.quad-bank]`, `ref[dsp.ctrl.modulators.dynamic]`).
 
-use crate::control::cp1::{eval_uint_base_4x8, eval_uint_ultra_delta_3x4x8};
-use crate::control::exact_int::{ExactIntFactorAccumulator, ExactIntMainAccumulator};
+#![forbid(unsafe_code)]
+
+use crate::control::ControlClampDescriptor;
 use crate::control::gra::{GRA_MAX_XI, canonicalize_zero_f32};
-use crate::control::{ControlClampDescriptor, Cp1ContributorSlot};
 use crate::graph::sensory::CONTROL_BUS_ENV_MAX;
 use crate::math::{
     IEEE754_F32_ABS_MASK, IEEE754_F32_SIGN_MASK, MAX_ROTOR_ANGLE_F32_BITS, MathBackend,
-    Q0_192Phase, clamp_finite_f32, const_abs_f32, exp2_signed_oct_f32, flush_subnormal_f32_bits,
-    sanitize_finite_f32, step_lfo_phasor_zero_hold, trust_clip_outward_4d,
+    Q0_192Phase, clamp_finite_f32, exp2_signed_oct_f32, flush_subnormal_f32_bits,
+    sanitize_finite_f32, step_lfo_phasor_zero_hold,
 };
 
 use super::state::ControlBus;
-
-#[inline]
-fn contributor_basis_and_scalar(
-    slot: &Cp1ContributorSlot,
-    descriptors: &[ControlClampDescriptor],
-    norm_vals: &[f32],
-    active_switches: &[u8],
-) -> ([f32; 3], f32) {
-    let p = usize::from(slot.control_idx);
-    match slot.ctrl_kind {
-        0 => {
-            let u_p = norm_vals[p];
-            (descriptors[p].eval_lobatto_basis(u_p), u_p)
-        }
-        1 => {
-            let def_opt = descriptors[p].default_switch_option();
-            let active_opt = active_switches[p];
-            let active = if slot.aux == 0xFF {
-                active_opt != def_opt
-            } else {
-                active_opt != def_opt && active_opt == slot.aux
-            };
-            let s = if active { 1.0_f32 } else { 0.0_f32 };
-            ([s, 0.0, 0.0], s)
-        }
-        2 => {
-            let q = usize::from(slot.aux);
-            let lob_p = descriptors[p].eval_lobatto_basis(norm_vals[p]);
-            let lob_q = descriptors[q].eval_lobatto_basis(norm_vals[q]);
-            let c0 = lob_p[0] * lob_q[0];
-            ([c0, lob_p[1] * lob_q[0], lob_p[0] * lob_q[1]], c0)
-        }
-        _ => ([0.0; 3], 0.0),
-    }
-}
-
-/// Read-only static `CP1` + `U_int` inputs for boundary evaluation.
-pub(crate) struct StaticEvalInputs<'a> {
-    pub descriptors: &'a [ControlClampDescriptor],
-    pub norm_vals: &'a [f32],
-    pub active_switches: &'a [u8],
-    pub contributors: &'a [Cp1ContributorSlot],
-    pub distinct_controls: usize,
-    pub is_ultra: bool,
-    pub trust_radius_mh: f32,
-    pub u_int_base: &'a [[f32; 8]; 4],
-    pub u_int_ultra: &'a [[[f32; 8]; 4]; 3],
-}
-
-/// Mutable exact-integer accumulators and clipped 4-D static latent outputs.
-pub(crate) struct StaticEvalOutputs<'a> {
-    pub exact_fm_base: &'a mut [ExactIntFactorAccumulator; 4],
-    pub exact_fm_ultra: &'a mut [ExactIntFactorAccumulator; 4],
-    pub z_head: &'a mut [f32; 4],
-    pub ctrl_basis_4: &'a mut [f32; 4],
-    pub z_head_ultra: &'a mut [f32; 4],
-    pub z_stage_ultra: &'a mut [f32; 4],
-}
-
-/// Evaluates static `CP1` contributors through `9-word` linear sums + `9/18-word` FM accumulators,
-/// adds `U_int` when `distinct_contributor_controls >= 2`, and applies 4 independent 4-D trust clips.
-pub(crate) fn evaluate_static_cp1_latents(inp: StaticEvalInputs<'_>, out: StaticEvalOutputs<'_>) {
-    let mut main_base = [ExactIntMainAccumulator::zero(); 8];
-    let mut main_ultra = [ExactIntMainAccumulator::zero(); 8];
-
-    for (c_idx, slot) in inp.contributors.iter().enumerate() {
-        let (lob, scalar) =
-            contributor_basis_and_scalar(slot, inp.descriptors, inp.norm_vals, inp.active_switches);
-        let lanes = usize::from(slot.lanes).min(3);
-        let has_emb = slot.emb.iter().any(|&w| const_abs_f32(w) > 1.0e-12);
-        let z_c = if has_emb {
-            ((slot.emb[0] * lob[0]) + (slot.emb[1] * lob[1])) + (slot.emb[2] * lob[2])
-        } else {
-            scalar
-        };
-
-        for l in 0..lanes {
-            let lb = lob[l];
-            for d in 0..8 {
-                let prod_b = slot.main_base[l][d] * lb;
-                main_base[d].add_f32_bits_rt(prod_b.to_bits());
-                if inp.is_ultra && slot.has_ultra {
-                    let prod_u = slot.main_ultra[l][d] * lb;
-                    main_ultra[d].add_f32_bits_rt(prod_u.to_bits());
-                }
-            }
-        }
-        for f in 0..4 {
-            let v_b = slot.v_base[f] * z_c;
-            out.exact_fm_base[f].update_contributor_rt(c_idx, v_b.to_bits());
-            let v_u = if inp.is_ultra && slot.has_ultra {
-                slot.v_ultra[f] * z_c
-            } else {
-                0.0
-            };
-            out.exact_fm_ultra[f].update_contributor_rt(c_idx, v_u.to_bits());
-        }
-    }
-
-    let mut z_main_base = [0.0_f32; 8];
-    let mut z_main_ultra = [0.0_f32; 8];
-    for d in 0..8 {
-        z_main_base[d] = main_base[d].to_f32();
-        z_main_ultra[d] = main_ultra[d].to_f32();
-    }
-
-    let use_interactions = inp.distinct_controls >= 2;
-    let mut z_fm_base = [0.0_f32; 4];
-    let mut z_fm_ultra = [0.0_f32; 4];
-    if use_interactions {
-        for f in 0..4 {
-            if let Some(bits) = out.exact_fm_base[f].interaction_f32_bits() {
-                z_fm_base[f] = f32::from_bits(bits);
-            }
-            if inp.is_ultra
-                && let Some(bits) = out.exact_fm_ultra[f].interaction_f32_bits()
-            {
-                z_fm_ultra[f] = f32::from_bits(bits);
-            }
-        }
-    }
-
-    let uint_b = if use_interactions {
-        eval_uint_base_4x8(inp.u_int_base, &z_fm_base)
-    } else {
-        [0.0; 8]
-    };
-    let mut z_base_8 = [0.0_f32; 8];
-    for d in 0..8 {
-        z_base_8[d] = z_main_base[d] + uint_b[d];
-    }
-
-    if inp.is_ultra {
-        let (delta_base, uint_u) = if use_interactions {
-            eval_uint_ultra_delta_3x4x8(inp.u_int_ultra, &z_fm_base, &z_fm_ultra)
-        } else {
-            ([0.0; 8], [0.0; 8])
-        };
-        for d in 0..8 {
-            z_base_8[d] += delta_base[d];
-        }
-        let mut z_u_8 = [0.0_f32; 8];
-        for d in 0..8 {
-            z_u_8[d] = z_main_ultra[d] + uint_u[d];
-        }
-        let mut zh_u = [z_u_8[0], z_u_8[1], z_u_8[2], z_u_8[3]];
-        let mut zs_u = [z_u_8[4], z_u_8[5], z_u_8[6], z_u_8[7]];
-        trust_clip_outward_4d(&mut zh_u, inp.trust_radius_mh);
-        trust_clip_outward_4d(&mut zs_u, inp.trust_radius_mh);
-        *out.z_head_ultra = zh_u;
-        *out.z_stage_ultra = zs_u;
-    } else {
-        *out.z_head_ultra = [0.0; 4];
-        *out.z_stage_ultra = [0.0; 4];
-    }
-
-    let mut zh = [z_base_8[0], z_base_8[1], z_base_8[2], z_base_8[3]];
-    let mut zs = [z_base_8[4], z_base_8[5], z_base_8[6], z_base_8[7]];
-    trust_clip_outward_4d(&mut zh, inp.trust_radius_mh);
-    trust_clip_outward_4d(&mut zs, inp.trust_radius_mh);
-    *out.z_head = zh;
-    *out.ctrl_basis_4 = zs;
-}
 
 /// Evaluates Chebyshev-2 skewed LFO control pairs across all `4` oscillators (`(q2_01, q2_23)`).
 #[inline(always)]
@@ -299,8 +137,8 @@ pub(crate) fn step_lfos_quad_bank(
     )
 }
 
-/// Latches 4-band `SensoryQuad` envelopes `env_states[0..4]` into `q3`, flushing non-finite,
-/// subnormal, and `-0.0` entries cleanly to `+0.0` (zero fallback envelope IIR).
+/// Latches 4-band envelope vector `env_states[0..4]` into `q3`, flushing non-finite, subnormal,
+/// and `-0.0` entries cleanly to `+0.0`.
 #[inline]
 pub(crate) fn update_env_states(env_states: &mut [f32; 4], sensory_env: Option<[f32; 4]>) {
     let raw = sensory_env.unwrap_or([0.0; 4]);
@@ -316,7 +154,7 @@ pub(crate) fn update_env_states(env_states: &mut [f32; 4], sensory_env: Option<[
 }
 
 /// Extracts the unrotated cubic Lobatto + switch basis vector `xi` (`<= 64`, exact `+0.0` at
-/// `StarCenter`) for `ControlBus` `GRA` evaluation (`deg = min(lobatto_degree, 3)`).
+/// `StarCenter`) for unified Arena 0 `ControlBus` `GRA` evaluation (`deg = min(lobatto_degree, 3)`).
 pub(crate) fn fill_unrotated_xi_basis(
     descriptors: &[ControlClampDescriptor],
     norm_vals: &[f32],
@@ -390,128 +228,37 @@ mod tests {
     /// verify[dsp.op-n.ctrl.chebyshev-lfo]
     #[test]
     fn test_skewed_lfo_sensory_latch_and_activity_flag() {
-        let (q01_zero, q23_zero) =
-            eval_skewed_lfo_q2_quad(&[[1.0, 0.0]; 4], &[1.0, -1.0, 0.5, -0.5], 0x03);
-        assert_eq!(q01_zero, [2.0, 0.0, 0.0, 0.0]);
-        assert_eq!(q23_zero, [0.0; 4]);
+        let mut phases = [Q0_192Phase::ZERO; 4];
+        let mut phasors = [[1.0_f32, 0.0]; 4];
+        let (q01_0, q23_0) = eval_skewed_lfo_q2_quad(&phasors, &[0.5, -0.5, 0.25, -0.25], 0x0F);
+        assert_eq!(q01_0, [1.5, 0.0, 0.5, 0.0]);
+        assert_eq!(q23_0, [1.25, 0.0, 0.75, 0.0]);
 
-        let (q01_orth, q23_orth) = eval_skewed_lfo_q2_quad(
-            &[[0.0, 1.0], [0.0, -1.0], [1.0, 0.0], [-1.0, 0.0]],
-            &[1.0, -1.0, 0.5, 0.25],
-            0x0F,
-        );
-        assert_eq!(q01_orth, [-1.0, 1.0, 1.0, -1.0]);
-        assert_eq!(q23_orth, [1.5, 0.0, -0.75, 0.0]);
+        step_single_q0_192_oscillator(&mut phases[0], &mut phasors[0], 0.25_f32.to_bits());
+        assert!(phasors[0][0].is_finite() && phasors[0][1].abs() > 0.2);
 
-        let mut env = [0.4_f32; 4];
+        let mut env = [0.0_f32; 4];
+        update_env_states(&mut env, Some([f32::NAN, -1.0, 0.5, 999.0]));
+        assert_eq!(env, [0.0, 0.0, 0.5, CONTROL_BUS_ENV_MAX]);
         update_env_states(&mut env, None);
-        assert_eq!(env.map(f32::to_bits), [0; 4]);
-
-        update_env_states(&mut env, Some([0.25, f32::NAN, -0.0, f32::from_bits(1)]));
-        assert_eq!(env[0], 0.25);
-        assert_eq!(env[1].to_bits(), 0);
-        assert_eq!(env[2].to_bits(), 0);
-        assert_eq!(env[3].to_bits(), 0);
-
-        update_env_states(&mut env, Some([1.5, 1.0e9, -100.0, -1.0e9]));
-        assert_eq!(env, [1.0, 1.0, 0.0, 0.0]);
-
-        let mut phases = [Q0_192Phase::ZERO; 2];
-        let mut phasors = [[1.0, 0.0]; 2];
-        step_single_q0_192_oscillator(&mut phases[0], &mut phasors[0], (-0.25_f32).to_bits());
-        let (q2_neg, _) = eval_skewed_lfo_q2_quad(
-            &[phasors[0], phasors[1], [1.0, 0.0], [1.0, 0.0]],
-            &[0.5, 0.0, 0.0, 0.0],
-            0x03,
-        );
-        assert!(q2_neg[1] < 0.0);
-        let expected_c0 = phasors[0][0];
-        assert!(
-            (q2_neg[0] - (expected_c0 + 0.5 * (2.0 * expected_c0 * expected_c0 - 1.0))).abs()
-                < 1.0e-6
-        );
-
-        step_single_q0_192_oscillator(&mut phases[0], &mut phasors[0], 0.1_f32.to_bits());
-        step_single_q0_192_oscillator(&mut phases[1], &mut phasors[1], (-0.05_f32).to_bits());
-        let (q2_act, _) = eval_skewed_lfo_q2_quad(
-            &[phasors[0], phasors[1], [1.0, 0.0], [1.0, 0.0]],
-            &[-0.75, 0.75, 0.0, 0.0],
-            0x03,
-        );
-        assert!(phasors[0][0].abs() <= 1.0 && q2_act[1].abs() <= 1.0);
-        assert!(q2_act[0].abs() <= 1.75 && q2_act[2].abs() <= 1.75);
+        assert_eq!(env, [0.0; 4]);
 
         assert!(!compute_has_internal_modulators(
             0x03, &[0.0; 4], false, false
         ));
-        assert!(!compute_has_internal_modulators(
-            0x03,
-            &[0.0, 0.0, 2.0, 3.0],
+        assert!(compute_has_internal_modulators(
+            0x01,
+            &[1.0, 0.0, 0.0, 0.0],
             false,
             false
         ));
-        assert!(compute_has_internal_modulators(
-            0x03,
-            &[1.5, 0.0, 0.0, 0.0],
-            false,
-            false
-        ));
-        assert!(compute_has_internal_modulators(
-            0x00, &[0.0; 4], true, false
-        ));
-        assert!(compute_has_internal_modulators(
-            0x00, &[0.0; 4], false, true
-        ));
-
-        let descs = [
-            ControlClampDescriptor::range(0.0, 1.0, 0.5, 3, [0.0, -0.5, 0.5]),
-            ControlClampDescriptor::switch(2, 0b11, 0),
-        ];
-        let mut slot0 = Cp1ContributorSlot::zero();
-        slot0.control_idx = 1;
-        slot0.ctrl_kind = 1;
-        slot0.aux = 1;
-        slot0.lanes = 1;
-        slot0.main_base[0][0] = 0.5;
-        slot0.v_base[0] = 0.5;
-        let mut slot1 = Cp1ContributorSlot::zero();
-        slot1.control_idx = 0;
-        slot1.ctrl_kind = 2;
-        slot1.aux = 0;
-        slot1.lanes = 1;
-        slot1.emb = [1.0, 0.0, 0.0];
-        slot1.v_base[0] = 0.5;
-        let mut fm_b = [ExactIntFactorAccumulator::new(2); 4];
-        let mut fm_u = [ExactIntFactorAccumulator::new(2); 4];
-        let (mut zh, mut cb, mut zhu, mut zsu) = ([0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4]);
-        let u_int_b = [[0.25; 8]; 4];
-        let u_int_u = [[[0.125; 8]; 4]; 3];
-        evaluate_static_cp1_latents(
-            StaticEvalInputs {
-                descriptors: &descs,
-                norm_vals: &[0.5, 1.0],
-                active_switches: &[0, 1],
-                contributors: &[slot0, slot1],
-                distinct_controls: 2,
-                is_ultra: true,
-                trust_radius_mh: 4.0,
-                u_int_base: &u_int_b,
-                u_int_ultra: &u_int_u,
-            },
-            StaticEvalOutputs {
-                exact_fm_base: &mut fm_b,
-                exact_fm_ultra: &mut fm_u,
-                z_head: &mut zh,
-                ctrl_basis_4: &mut cb,
-                z_head_ultra: &mut zhu,
-                z_stage_ultra: &mut zsu,
-            },
-        );
-        assert!(zh[0].is_finite() && zhu[0].is_finite());
+        assert!(compute_has_internal_modulators(0, &[0.0; 4], true, false));
+        assert!(compute_has_internal_modulators(0, &[0.0; 4], false, true));
     }
 
+    /// verify[dsp.ctrl.switch.option-contributors]
     #[test]
-    fn test_fill_unrotated_xi_basis_preserves_cubic_lobatto_and_16_controls_up_to_64() {
+    fn test_fill_unrotated_xi_basis_preserves_cubic_lobatto_switches_and_16_controls_up_to_64() {
         let descs = [ControlClampDescriptor::range(0.0, 1.0, 0.5, 3, [0.0, -0.5, 0.5]); 16];
         assert_eq!(ControlClampDescriptor::total_xi_dim(&descs).unwrap(), 48);
         let norm_vals = [0.75_f32; 16];
@@ -529,6 +276,26 @@ mod tests {
                 "cubic Lobatto lane must not truncate"
             );
         }
+
+        // Verify switch one-hot encoding anchored at default option = 0.0.
+        let sw_desc = [ControlClampDescriptor::switch(4, 0b1101, 0)];
+        let mut xi_sw = [0.0_f32; GRA_MAX_XI];
+        assert_eq!(
+            fill_unrotated_xi_basis(&sw_desc, &[0.0], &[0], &mut xi_sw),
+            2
+        );
+        assert_eq!(&xi_sw[..2], &[0.0, 0.0]);
+        assert_eq!(
+            fill_unrotated_xi_basis(&sw_desc, &[2.0], &[2], &mut xi_sw),
+            2
+        );
+        assert_eq!(&xi_sw[..2], &[1.0, 0.0]);
+        assert_eq!(
+            fill_unrotated_xi_basis(&sw_desc, &[3.0], &[3], &mut xi_sw),
+            2
+        );
+        assert_eq!(&xi_sw[..2], &[0.0, 1.0]);
+
         // 5 switches of 16 options (15 active non-default each) => 75 > 64 fails closed.
         let wide_switches = [ControlClampDescriptor::switch(16, 0xFFFF, 0); 5];
         assert_eq!(

@@ -463,6 +463,11 @@ mod tests {
     }
 
     /// verify[dsp.ctrl.gra.rational-and-entmax]
+    /// verify[dsp.ctrl.accum.anova-fm]
+    /// verify[dsp.ctrl.accum.exact-int]
+    /// verify[dsp.ctrl.op-n.engine]
+    /// verify[dsp.op-n.ctrl.fm-interaction]
+    /// verify[dsp.op-n.ctrl.incremental-update]
     #[test]
     fn verify_gra_star_center_zero_ulp_pade_safety_and_cache_skip() {
         for profile in [

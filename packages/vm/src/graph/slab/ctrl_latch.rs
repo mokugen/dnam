@@ -336,10 +336,10 @@ pub fn latch_immediate_at_init_or_reset<B: GraphBackend>(slab: &mut SonaHotSlab<
 mod tests {
     use super::*;
     use crate::bin::{
-        ARENA0_LITE_BYTES, DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, DnamBinView,
-        SONA_META_GRA_CONTROL_BUS, SONA_META_OS_EXT_PRESENT, encode_dnam_bin_into,
+        ARENA0_LITE_BYTES, ControlBusV5Wire, DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, DnamBinView,
+        SONA_META_GRA_CONTROL_BUS, SONA_META_OS2X, encode_dnam_bin_into,
     };
-    use crate::control::{ControlBusBacking, ControlClampDescriptor, Cp1ContributorSlot};
+    use crate::control::{ControlBusBacking, ControlClampDescriptor};
     use crate::graph::oversample::{MasterCtrlSnapshotCold, RenderMode};
     use crate::graph::slab::hydrate::{
         hydrate_slab_from_dnam_bin, reset_to_dc_equilibrium, set_render_mode,
@@ -347,50 +347,35 @@ mod tests {
     use crate::graph::slab::layout::{MAX_CORE_QUADS, SonaColdTail, SonaSlabBacking};
     use crate::graph::slab::microchunk::{process_block_sona, step_frame_sona};
     use crate::math::DefaultMathBackend;
-    use zerocopy::IntoBytes;
     use zerocopy::byteorder::little_endian::{F32, U16, U32};
 
-    fn build_master_seed_test_bin() -> ([u8; 128 + ARENA0_LITE_BYTES + 64], usize) {
+    fn build_master_seed_test_bin() -> ([u8; 128 + ARENA0_LITE_BYTES + 256], usize) {
         let mut a0 = DnamBinBuildInput::default_arena0_lite();
-        let meta = SONA_META_OS_EXT_PRESENT | SONA_META_GRA_CONTROL_BUS;
-        a0.crossbar.sona_meta_flags = U32::new(meta);
-        a0.crossbar.cell_desc.cell_flags = U32::new(meta);
-        a0.crossbar.cell_desc.tier_flags = U16::new(0x0001);
-        a0.crossbar.cell_desc.oversample_factor = U16::new(2);
-        a0.crossbar.crossbar_op_gains_fp16 = [U16::new(f32_to_fp16(0.5)), U16::new(0)];
-        a0.crossbar.phasor_freq_hz = [110.0, 220.0, 330.0, 440.0].map(F32::new);
-        a0.crossbar.carrier_basis_w_fp16 = [[U16::new(f32_to_fp16(0.25)); 4]; 3];
-        a0.crossbar.op_n_pre_base.gamma_bc = F32::new(0.2);
+        let meta = SONA_META_OS2X | SONA_META_GRA_CONTROL_BUS;
+        a0.meta_and_pooled_pq.sona_meta_flags = U32::new(meta);
+        a0.meta_and_pooled_pq.cell_desc.cell_flags = U32::new(meta);
+        a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x0001);
+        a0.meta_and_pooled_pq.cell_desc.oversample_factor = U16::new(2);
+        a0.meta_and_pooled_pq.crossbar_op_gains_fp16 = [U16::new(f32_to_fp16(0.5)), U16::new(0)];
+        a0.meta_and_pooled_pq.phasor_freq_hz = [110.0, 220.0, 330.0, 440.0].map(F32::new);
+        a0.meta_and_pooled_pq.carrier_basis_w_fp16 = [[U16::new(f32_to_fp16(0.25)); 4]; 3];
+        a0.meta_and_pooled_pq.quantizer.gamma_bc = F32::new(0.2);
+        a0.meta_and_pooled_pq.g_di_lr = [F32::new(0.6), F32::new(0.6)];
 
-        a0.core_quads[0].svf_g = [0.15, 0.25, 0.45, 0.70].map(F32::new);
-        a0.core_quads[0].svf_k_fp16 = [U16::new(f32_to_fp16(0.7)); 4];
-        a0.core_quads[0].adaa_drive_fp16 = [U16::new(f32_to_fp16(1.2)); 4];
-        a0.core_quads[0].lru_bias_drive_fp16 = [U16::new(f32_to_fp16(0.25)); 4];
-        a0.core_quads[0].lru_alpha_rel = [F32::new(0.90); 4];
-        a0.core_quads[0].lru_alpha_atk = [F32::new(0.25); 4];
-        a0.core_quads[0].c_lp_fp16 = [U16::new(f32_to_fp16(0.4)); 4];
-        a0.core_quads[0].c_u_fp16 = [U16::new(f32_to_fp16(0.6)); 4];
-        a0.core_quads[0].g0_fp16 = [U16::new(f32_to_fp16(1.0)); 4];
-        a0.core_quads[0].g_inf_fp16 = [U16::new(f32_to_fp16(1.0)); 4];
-        a0.core_quads[0].out_gain_fp16 = [U16::new(f32_to_fp16(1.0)); 4];
-        a0.core_quads[0].in_mid_weight_fp16 = [U16::new(f32_to_fp16(0.5)); 4];
-
-        a0.linear_readout_lite.direct_s2_u_gain = [F32::new(0.6), F32::new(0.6)];
-        for l in 0..16 {
-            a0.linear_readout_lite.w_ro_fp16[l * 12] = U16::new(f32_to_fp16(0.15));
-            a0.linear_readout_lite.w_ro_fp16[l * 12 + 1] = U16::new(f32_to_fp16(0.15));
-            a0.linear_readout_lite.w_ro_fp16[l * 12 + 6] = U16::new(f32_to_fp16(0.20));
-            a0.linear_readout_lite.w_ro_fp16[l * 12 + 7] = U16::new(f32_to_fp16(0.20));
+        a0.strip_0.w_in_mid_fp16 = [U16::new(f32_to_fp16(0.5)); 4];
+        a0.strip_0.stages_l[0].k_fp16 = [U16::new(f32_to_fp16(0.7)); 4];
+        a0.strip_0.stages_l[0].c_lp_fp16 = [U16::new(f32_to_fp16(0.4)); 4];
+        a0.strip_0.stages_l[0].c_u_fp16 = [U16::new(f32_to_fp16(0.6)); 4];
+        a0.strip_0.stages_s[0].drive_fp16 = [U16::new(f32_to_fp16(1.2)); 4];
+        a0.strip_0.stages_s[0].lin_mix_fp16 = [U16::new(0); 4];
+        for l in 0..4 {
+            a0.strip_0.w_ro_lr_f32[0][l] = F32::new(0.15);
+            a0.strip_0.w_ro_lr_f32[1][l] = F32::new(0.15);
+            a0.strip_0.w_ro_lr_f32[0][16 + l] = F32::new(0.20);
+            a0.strip_0.w_ro_lr_f32[1][16 + l] = F32::new(0.20);
         }
-        a0.linear_readout_lite.stage_latent_mods_fp16[80..96].fill(U16::new(f32_to_fp16(0.5)));
-        a0.linear_readout_lite.w_ro_fp16[192..208].fill(U16::new(f32_to_fp16(0.5)));
 
         // Control 0 defaults to 0.85 -> non-zero norm & stage_targets[2, 6, 15] at t = 0.
-        a0.control_bus_lite.cp1_dir.cp1_dir_count = U16::new(1);
-        a0.control_bus_lite.cp1_dir.entries[0] = [0, 0x01, 0xFF];
-        a0.control_bus_lite.gra_lite[..4].copy_from_slice(F32::new(1.0).as_bytes());
-        a0.control_bus_lite.gra_lite[32..36].copy_from_slice(F32::new(1.0).as_bytes());
-        a0.control_bus_lite.gra_lite[36..40].copy_from_slice(F32::new(1.0).as_bytes());
         let mut gra =
             crate::control::gra::GraBaseWeights::zeros(crate::control::gra::GraTierProfile::Lite);
         gra.active = true;
@@ -401,13 +386,7 @@ mod tests {
         gra.v_proto[1][6] = -0.5;
         gra.v_proto[1][15] = 0.8;
         gra.enforce_anchor_invariant();
-        let _ = crate::control::bus::load::wire_gra::encode_inline_gra0_lite(
-            &gra,
-            16,
-            false,
-            &mut a0.control_bus_lite,
-        )
-        .unwrap();
+        a0.control_bus = ControlBusV5Wire::from_gra_weights(&gra, [0.0; 4], [0.0; 4], 1.0).unwrap();
 
         let desc = ControlClampDescriptor::range(0.0, 1.0, 0.85, 1, [0.0; 3]).to_wire();
         let input = DnamBinBuildInput {
@@ -419,19 +398,16 @@ mod tests {
             declared_max_delay_48k: 128,
             dc_blocker_pole_5hz: crate::math::TANK_DC_BLOCKER_48K_F32,
             tail_time_ms: 0.0,
-            ro_pole_48k: 0.99,
             switch_xfade_samples: 0,
             content_hash_prefix: [0; 8],
             controls: &[desc],
-            cp1_overflow: &[],
             tsyn: &[],
-            cext: None,
             arena0: &a0,
             arena1: None,
             arena2: None,
             arena3: None,
         };
-        let mut buf = [0_u8; 128 + ARENA0_LITE_BYTES + 64];
+        let mut buf = [0_u8; 128 + ARENA0_LITE_BYTES + 256];
         let n = encode_dnam_bin_into(&input, &mut buf).unwrap();
         (buf, n)
     }
@@ -464,7 +440,6 @@ mod tests {
         cl: [f32; 1],
         norm: [f32; 1],
         sw: [u8; 1],
-        con: [Cp1ContributorSlot; 8],
     }
 
     impl<'a> StackSlabBufs<'a> {
@@ -476,7 +451,6 @@ mod tests {
                 cl: [0.0; 1],
                 norm: [0.0; 1],
                 sw: [0; 1],
-                con: [Cp1ContributorSlot::zero(); 8],
             }
         }
     }
@@ -492,7 +466,6 @@ mod tests {
             &mut bufs.cl,
             &mut bufs.norm,
             &mut bufs.sw,
-            &mut bufs.con,
             &[],
         )
         .unwrap();

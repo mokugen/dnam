@@ -11,16 +11,16 @@ pub mod oversample;
 pub mod sensory;
 pub mod slab;
 pub mod transport;
+pub(crate) mod v5_compat;
 pub mod zoh;
 
 pub use convolver::high_sr::{
     ConvolverHighSrFirExt, ConvolverHighSrMode, ER_SPARSE_RING_CAP, ER_SPARSE_RING_MASK,
-    EXT_FIR_STORAGE_F32_LEN, ErSparseRingView, hydrate_er_sparse_bank_wire,
-    step_er_sparse_and_kautz_onsets,
+    EXT_FIR_STORAGE_F32_LEN, ErSparseRingView, step_er_sparse_and_kautz_onsets,
 };
 pub use convolver::kautz::{
     KautzColdSlewState, KautzPrefixOverride, KautzStereoBank4, MAX_KAUTZ_BANKS, MAX_KAUTZ_PAIRS,
-    hydrate_kautz_slice_and_zoh, init_log_octave_poles_h2_into, retune_kautz_banks_3khz,
+    init_log_octave_poles_h2_into, retune_kautz_banks_3khz,
 };
 pub use convolver::{
     CONVOLVER_FULL_DELTA_FIR_TAPS, CONVOLVER_KAUTZ_ONSET_DELAY_48K, CONVOLVER_LITE_FIR_TAPS,

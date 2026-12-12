@@ -11,10 +11,11 @@ use dnam_kernels::{
     interpolate_hilbert_h1_alphas,
 };
 use dnam_vm::bin::{
-    DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, FrontSvfWire, SONA_META_GRA_CONTROL_BUS,
-    SONA_META_OS_EXT_PRESENT, SONA_META_OS2X, SONA_META_SENSORY_QUAD, encode_dnam_bin_into,
+    DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, SONA_META_GRA_CONTROL_BUS, SONA_META_OS2X,
+    SparseErBank8Wire, encode_dnam_bin_into,
 };
-use dnam_vm::graph::{ConvolverHighSrMode, FLAG_FRONT_SVF_ACTIVE, RenderMode};
+use dnam_vm::graph::{ConvolverHighSrMode, FLAG_FRONT_SVF_ACTIVE, FrontSvfHot, RenderMode};
+use dnam_vm::math::f32_to_fp16;
 use dnam_vm::{
     Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, ControlClampDescriptor,
     DefaultMathBackend, SonaVm, Tier, VmReloadHeadroom,
@@ -24,47 +25,44 @@ use zerocopy::FromZeros;
 use zerocopy::byteorder::little_endian::{F32, U16, U32};
 
 use super::helpers::{
-    assert_finite_non_silent, encode_lite_fixture, fp16_arr, fp16_val, le_f32, make_core_quad,
-    stereo_test_signal,
+    assert_finite_non_silent, encode_gra_v5_slots, encode_lite_fixture, fp16_arr, fp16_val, le_f32,
+    make_l_modal, make_strip, stereo_test_signal,
 };
 
 /// verify[dsp.op-m.tracker.t1-plus]
 #[test]
 fn test_v4_opp_native_core_rate_t1_plus_and_wet_scale_decoupling() {
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
-    let meta = SONA_META_OS2X | SONA_META_SENSORY_QUAD | SONA_META_OS_EXT_PRESENT;
-    a0.crossbar.sona_meta_flags = U32::new(meta);
-    a0.crossbar.cell_desc.cell_flags = U32::new(meta);
-    a0.crossbar.cell_desc.oversample_factor = U16::new(2);
-    a0.crossbar.crossbar_op_gains_fp16 = fp16_arr([1.0, 0.0]);
-    a0.crossbar.phasor_freq_hz = le_f32([180.0, 360.0, 540.0, 720.0]);
-    a0.crossbar.carrier_basis_w_fp16 = [
+    let meta = SONA_META_OS2X;
+    a0.meta_and_pooled_pq.sona_meta_flags = U32::new(meta);
+    a0.meta_and_pooled_pq.cell_desc.cell_flags = U32::new(meta);
+    a0.meta_and_pooled_pq.cell_desc.oversample_factor = U16::new(2);
+    a0.meta_and_pooled_pq.crossbar_op_gains_fp16 = fp16_arr([1.0, 0.0]);
+    a0.meta_and_pooled_pq.phasor_freq_hz = le_f32([180.0, 360.0, 540.0, 720.0]);
+    a0.meta_and_pooled_pq.carrier_basis_w_fp16 = [
         fp16_arr([0.3, -0.2, 0.15, -0.1]),
         fp16_arr([-0.15, 0.25, -0.1, 0.2]),
         fp16_arr([0.1, 0.15, -0.2, 0.1]),
     ];
-    a0.core_quads[0] = make_core_quad(0);
-    a0.linear_readout_lite.stage_latent_mods_fp16[80..84].fill(fp16_val(0.75));
-    a0.linear_readout_lite.w_ro_fp16[192..196].fill(fp16_val(0.5));
-    for l in 0..16 {
-        a0.linear_readout_lite.w_ro_fp16[l * 12] = fp16_val(0.2);
-        a0.linear_readout_lite.w_ro_fp16[l * 12 + 1] = fp16_val(0.2);
-        a0.linear_readout_lite.w_ro_fp16[l * 12 + 6] = fp16_val(0.2);
-        a0.linear_readout_lite.w_ro_fp16[l * 12 + 7] = fp16_val(0.2);
-    }
-    a0.conv_fir_lite.fir_l[0] = F32::new(1.0);
-    a0.conv_fir_lite.fir_r[0] = F32::new(1.0);
-    a0.control_bus_lite.tank_dry_mix_fp16 = fp16_val(1.0);
+    a0.strip_0 = make_strip(0);
+    a0.t_dense_lite.fir_l[0] = F32::new(1.0);
+    a0.t_dense_lite.fir_r[0] = F32::new(1.0);
+    a0.control_bus.tank_dry_mix_fp16 = fp16_val(1.0);
 
-    let bin_t1_v3 = encode_lite_fixture(&a0, DNBN_FLAG_STEREO_OUT, 0.99, &[], None);
+    let bin_t1_v3 = encode_lite_fixture(&a0, DNBN_FLAG_STEREO_OUT, &[]);
 
     let mut a0_plus = a0;
-    a0_plus.crossbar.op_p_pole_trk = F32::new(0.08);
-    a0_plus.crossbar.op_p_alpha_oct_fp16 = fp16_val(1.25);
-    a0_plus.crossbar.op_p_beta_oc2_fp16 = fp16_val(0.75);
-    a0_plus.crossbar.op_p_stereo_mix_fp16 = fp16_val(0.9);
-    a0_plus.crossbar.op_p_sub_band_mix_fp16 = fp16_val(0.6);
-    let bin_t1_plus = encode_lite_fixture(&a0_plus, DNBN_FLAG_STEREO_OUT, 0.99, &[], None);
+    a0_plus.meta_and_pooled_pq.op_p_fc_trk_log2_hz = F32::new(10.5);
+    a0_plus.meta_and_pooled_pq.op_p_alpha_oct_fp16 = fp16_val(1.25);
+    a0_plus.meta_and_pooled_pq.op_p_beta_oc2_fp16 = fp16_val(0.75);
+    a0_plus.meta_and_pooled_pq.op_p_stereo_mix_fp16 = fp16_val(0.9);
+    a0_plus.meta_and_pooled_pq.op_p_sub_band_mix_fp16 = fp16_val(0.6);
+    let bin_t1_plus = encode_lite_fixture(&a0_plus, DNBN_FLAG_STEREO_OUT, &[]);
+
+    let enable_op_p_to_core = |vm: &mut SonaVm<'_, DefaultMathBackend>| {
+        vm.slab_mut().cold_mut().tier_crossbars[0].op_p_to_core[0] = [f32_to_fp16(0.75); 4];
+        vm.retime_sample_rate(48_000.0).unwrap();
+    };
 
     // 1. Native f_{s,core} H1 coefficients: Live 48k -> 96k core, Master 48k -> 192k core.
     let mut vm_live =
@@ -92,6 +90,9 @@ fn test_v4_opp_native_core_rate_t1_plus_and_wet_scale_decoupling() {
     let mut vm_plus_stp =
         SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin_t1_plus, Tier::Lite, 48_000.0)
             .unwrap();
+    enable_op_p_to_core(&mut vm_v3);
+    enable_op_p_to_core(&mut vm_plus_blk);
+    enable_op_p_to_core(&mut vm_plus_stp);
     vm_v3
         .process_block(&in_l, &in_r, &mut l_v3, &mut r_v3)
         .unwrap();
@@ -141,43 +142,44 @@ fn test_v4_opp_native_core_rate_t1_plus_and_wet_scale_decoupling() {
 #[test]
 fn test_v4_modal_convolver_er_sparse_kautz_onset_cross_and_high_sr_kaiser() {
     let mut a0_base = DnamBinBuildInput::default_arena0_lite();
-    let meta = SONA_META_OS2X | SONA_META_SENSORY_QUAD | SONA_META_OS_EXT_PRESENT;
-    a0_base.crossbar.sona_meta_flags = U32::new(meta);
-    a0_base.crossbar.cell_desc.cell_flags = U32::new(meta);
-    a0_base.crossbar.cell_desc.tier_flags = U16::new(0x0003);
-    a0_base.core_quads[0] = make_core_quad(0);
-    a0_base.linear_readout_lite.pre_conv_u_gain = le_f32([1.0, 1.0]);
-    a0_base.linear_readout_lite.direct_s2_u_gain = le_f32([0.5, 0.5]);
-    a0_base.control_bus_lite.tank_dry_mix_fp16 = fp16_val(1.0);
-    a0_base.conv_fir_lite.fir_l[0] = F32::new(0.1);
-    a0_base.conv_fir_lite.fir_r[0] = F32::new(0.1);
-    a0_base.conv_kautz_lite[0].r_low = le_f32([0.82; 4]);
-    a0_base.conv_kautz_lite[0].theta = le_f32([0.22; 4]);
-    a0_base.conv_kautz_lite[0].b_gamma = le_f32([0.3; 4]);
-    a0_base.conv_kautz_lite[0].c_re_l = le_f32([0.4; 4]);
-    a0_base.conv_kautz_lite[0].c_re_r = le_f32([0.35; 4]);
+    let meta = SONA_META_OS2X;
+    a0_base.meta_and_pooled_pq.sona_meta_flags = U32::new(meta);
+    a0_base.meta_and_pooled_pq.cell_desc.cell_flags = U32::new(meta);
+    a0_base.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x0003);
+    a0_base.strip_0 = make_strip(0);
+    for l in 0..4 {
+        a0_base.strip_0.w_ro_lr_f32[0][l] = F32::new(0.45);
+        a0_base.strip_0.w_ro_lr_f32[1][l] = F32::new(0.45);
+    }
+    a0_base.meta_and_pooled_pq.g_di_lr = le_f32([0.5, 0.5]);
+    a0_base.control_bus.tank_dry_mix_fp16 = fp16_val(1.0);
+    a0_base.t_dense_lite.fir_l[0] = F32::new(0.1);
+    a0_base.t_dense_lite.fir_r[0] = F32::new(0.1);
+    a0_base.l_modal_lite[0] = make_l_modal(0);
+    a0_base.l_modal_lite[0].c_cross_fp16 = [U16::new(0); 4];
+    a0_base.l_modal_lite[0].b_gamma = le_f32([0.3; 4]);
+    a0_base.l_modal_lite[0].w_lp_l = le_f32([0.4; 4]);
+    a0_base.l_modal_lite[0].w_lp_r = le_f32([0.35; 4]);
 
     let mut a0_er = a0_base;
-    // Lite ErSparse MIMO tap 0 (L->L = 0.5, L->R = -0.35 at 48k delay = 6 samples).
-    a0_er.conv_er_lite.tap_delay_48k[0] = U16::new(6);
-    a0_er.conv_er_lite.tap_gain_ll_fp16[0] = fp16_val(0.5);
-    a0_er.conv_er_lite.tap_gain_rl_fp16[0] = fp16_val(-0.35);
-    a0_er.conv_kautz_lite[0].onset_delay_samp =
+    a0_er.t_sparse_er_lite.delay_samples_48k[0] = F32::new(6.0);
+    a0_er.t_sparse_er_lite.gain_l_f32[0] = F32::new(0.5);
+    a0_er.t_sparse_er_lite.gain_r_f32[0] = F32::new(-0.35);
+    a0_er.l_modal_lite[0].onset_delay_samp_48k =
         [U16::new(4), U16::new(12), U16::new(4), U16::new(4)];
-    a0_er.conv_kautz_lite[0].c_cross_fp16 = [fp16_val(0.5); 4];
+    a0_er.l_modal_lite[0].c_cross_fp16 = [fp16_val(0.5); 4];
 
     let mut a1_er = Arena1FullDeltaWire::new_zeroed();
-    a1_er.core_quads[0] = make_core_quad(4);
-    a1_er.core_quads[1] = make_core_quad(5);
-    a1_er.conv_er_full.tap_delay_48k[0] = U16::new(10);
-    a1_er.conv_er_full.tap_gain_rl_fp16[0] = fp16_val(0.45);
-    a1_er.conv_er_full.tap_gain_rr_fp16[0] = fp16_val(0.45);
+    a1_er.strip_1 = make_strip(1);
+    a1_er.t_sparse_er_full.delay_samples_48k[0] = F32::new(10.0);
+    a1_er.t_sparse_er_full.gain_l_f32[0] = F32::new(0.45);
+    a1_er.t_sparse_er_full.gain_r_f32[0] = F32::new(0.45);
 
     let encode_pair = |a0: &dnam_vm::Arena0LiteWire, a1: Option<&Arena1FullDeltaWire>| -> Vec<u8> {
         let mut a0_local = *a0;
-        a0_local.crossbar.cell_desc.tier_flags =
+        a0_local.meta_and_pooled_pq.cell_desc.tier_flags =
             U16::new(if a1.is_some() { 0x0003 } else { 0x0001 });
-        let mut buf = vec![0_u8; 32_768];
+        let mut buf = vec![0_u8; 65_536];
         let len = encode_dnam_bin_into(
             &DnamBinBuildInput {
                 reference_sample_rate_hz: 48_000,
@@ -188,13 +190,10 @@ fn test_v4_modal_convolver_er_sparse_kautz_onset_cross_and_high_sr_kaiser() {
                 declared_max_delay_48k: 128,
                 dc_blocker_pole_5hz: dnam_vm::math::TANK_DC_BLOCKER_48K_F32,
                 tail_time_ms: 0.0,
-                ro_pole_48k: 0.99,
                 switch_xfade_samples: 0,
                 content_hash_prefix: [0; 8],
                 controls: &[],
-                cp1_overflow: &[],
                 tsyn: &[],
-                cext: None,
                 arena0: &a0_local,
                 arena1: a1,
                 arena2: None,
@@ -285,23 +284,23 @@ fn test_v4_modal_convolver_er_sparse_kautz_onset_cross_and_high_sr_kaiser() {
 fn test_v4_master_box2_lin_mix_phase_parity_across_zero_mid_and_full() {
     for &lin_val in &[0.0_f32, 0.5, 1.0] {
         let mut a0 = DnamBinBuildInput::default_arena0_lite();
-        let meta = SONA_META_OS2X | SONA_META_OS_EXT_PRESENT;
-        a0.crossbar.sona_meta_flags = U32::new(meta);
-        a0.crossbar.cell_desc.cell_flags = U32::new(meta);
-        a0.crossbar.cell_desc.oversample_factor = U16::new(2);
-        a0.core_quads[0] = make_core_quad(0);
-        a0.core_quads[0].lin_mix_fp16 = fp16_arr([lin_val; 4]);
-        a0.core_quads[0].adaa_drive_fp16 = fp16_arr([1.2; 4]);
-        a0.core_quads[0].in_mid_weight_fp16 = fp16_arr([1.0; 4]);
+        let meta = SONA_META_OS2X;
+        a0.meta_and_pooled_pq.sona_meta_flags = U32::new(meta);
+        a0.meta_and_pooled_pq.cell_desc.cell_flags = U32::new(meta);
+        a0.meta_and_pooled_pq.cell_desc.oversample_factor = U16::new(2);
+        a0.strip_0 = make_strip(0);
+        a0.strip_0.stages_s[0].lin_mix_fp16 = fp16_arr([lin_val; 4]);
+        a0.strip_0.stages_s[0].drive_fp16 = fp16_arr([1.2; 4]);
+        a0.strip_0.w_in_mid_fp16 = fp16_arr([1.0; 4]);
         for l in 0..4 {
-            a0.linear_readout_lite.w_ro_fp16[l * 12] = fp16_val(0.25);
-            a0.linear_readout_lite.w_ro_fp16[l * 12 + 1] = fp16_val(0.25);
+            a0.strip_0.w_ro_lr_f32[0][l] = F32::new(0.25);
+            a0.strip_0.w_ro_lr_f32[1][l] = F32::new(0.25);
         }
-        a0.conv_fir_lite.fir_l[0] = F32::new(1.0);
-        a0.conv_fir_lite.fir_r[0] = F32::new(1.0);
-        a0.control_bus_lite.tank_dry_mix_fp16 = fp16_val(1.0);
+        a0.t_dense_lite.fir_l[0] = F32::new(1.0);
+        a0.t_dense_lite.fir_r[0] = F32::new(1.0);
+        a0.control_bus.tank_dry_mix_fp16 = fp16_val(1.0);
 
-        let bin = encode_lite_fixture(&a0, DNBN_FLAG_STEREO_OUT, 0.99, &[], None);
+        let bin = encode_lite_fixture(&a0, DNBN_FLAG_STEREO_OUT, &[]);
         let n_frames = 256;
         let in_sig: Vec<f32> = (0..n_frames)
             .map(|n| 0.35 * (2.0 * core::f32::consts::PI * 100.0 * (n as f32) / 48_000.0).sin())
@@ -343,9 +342,7 @@ fn test_v4_master_box2_lin_mix_phase_parity_across_zero_mid_and_full() {
     let bin = encode_lite_fixture(
         &DnamBinBuildInput::default_arena0_lite(),
         DNBN_FLAG_STEREO_OUT,
-        0.99,
         &[],
-        None,
     );
     let mut vm_192 =
         SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin, Tier::Lite, 192_000.0).unwrap();
@@ -359,9 +356,8 @@ proptest! {
     #[test]
     fn prop_v4_sr_invariance_44k1_to_192k_across_operators(
         fs_idx in 0_usize..6,
-        zoh_depth in 0.0_f32..=1.0,
+        zoh_depth in 0.0_f32..=0.95,
         kappa_h in 0.0_f32..=1.0,
-        peak_rms in 0.0_f32..=1.0,
         lin_mix in 0.0_f32..=1.0,
         alpha_oct in -1.0_f32..=1.0,
     ) {
@@ -369,40 +365,29 @@ proptest! {
         let fs = RATES[fs_idx];
 
         let mut a0 = DnamBinBuildInput::default_arena0_lite();
-        let meta = SONA_META_OS2X | SONA_META_SENSORY_QUAD | SONA_META_OS_EXT_PRESENT;
-        a0.crossbar.sona_meta_flags = U32::new(meta);
-        a0.crossbar.cell_desc.cell_flags = U32::new(meta);
-        a0.crossbar.cell_desc.oversample_factor = U16::new(2);
-        a0.crossbar.op_n_pre_base.gamma_bc = F32::new(0.45);
-        a0.crossbar.op_n_pre_base.zoh_hold_depth = F32::new(zoh_depth);
-        a0.crossbar.op_n_pre_base.beta_q_fp16 = fp16_val(2.0);
-        a0.crossbar.op_n_pre_base.kappa_h_fp16 = fp16_val(kappa_h);
-        a0.crossbar.sense_in_l_fp16 = fp16_arr([0.5; 4]);
-        a0.crossbar.sense_in_r_fp16 = fp16_arr([0.5; 4]);
-        a0.crossbar.sense_tone_lp_fp16 = fp16_arr([0.8; 4]);
-        a0.crossbar.sense_lru_alpha_rel = le_f32([0.92; 4]);
-        a0.crossbar.sense_lru_alpha_atk = le_f32([0.25; 4]);
-        a0.crossbar.sense_vca_c_knee = F32::new(0.05);
-        a0.crossbar.sense_vca_s_slope_fp16 = fp16_val(0.5);
-        a0.crossbar.sense_vca_l_scale_fp16 = fp16_val(-1.0);
-        a0.crossbar.sense_peak_rms_mix_fp16 = fp16_val(peak_rms);
-        a0.crossbar.sense_vca_w_fp16 = fp16_arr([0.5; 4]);
-        a0.crossbar.crossbar_op_gains_fp16 = fp16_arr([0.5, 0.0]);
-        a0.crossbar.op_p_pole_trk = F32::new(0.05);
-        a0.crossbar.op_p_alpha_oct_fp16 = fp16_val(alpha_oct);
-        a0.core_quads[0] = make_core_quad(0);
-        a0.core_quads[0].lin_mix_fp16 = fp16_arr([lin_mix; 4]);
-        a0.conv_fir_lite.fir_l[0] = F32::new(0.6);
-        a0.conv_fir_lite.fir_r[0] = F32::new(0.6);
-        a0.conv_er_lite.tap_delay_48k[0] = U16::new(3);
-        a0.conv_er_lite.tap_gain_ll_fp16[0] = fp16_val(0.2);
-        a0.conv_er_lite.tap_gain_rr_fp16[0] = fp16_val(0.2);
-        a0.linear_readout_lite.pre_conv_u_gain = le_f32([0.5, 0.5]);
-        a0.linear_readout_lite.direct_s2_u_gain = le_f32([0.5, 0.5]);
-        a0.linear_readout_lite.stage_latent_mods_fp16[80..84].fill(fp16_val(0.4));
-        a0.control_bus_lite.tank_dry_mix_fp16 = fp16_val(1.0);
+        let meta = SONA_META_OS2X;
+        a0.meta_and_pooled_pq.sona_meta_flags = U32::new(meta);
+        a0.meta_and_pooled_pq.cell_desc.cell_flags = U32::new(meta);
+        a0.meta_and_pooled_pq.cell_desc.oversample_factor = U16::new(2);
+        a0.meta_and_pooled_pq.quantizer.gamma_bc = F32::new(0.45);
+        a0.meta_and_pooled_pq.quantizer.zoh_rate_hz =
+            F32::new(((1.0 - zoh_depth) * 48_000.0).clamp(10.0, 48_000.0));
+        a0.meta_and_pooled_pq.quantizer.beta_q_fp16 = fp16_val(2.0);
+        a0.meta_and_pooled_pq.quantizer.kappa_h_fp16 = fp16_val(kappa_h);
+        a0.meta_and_pooled_pq.crossbar_op_gains_fp16 = fp16_arr([0.5, 0.0]);
+        a0.meta_and_pooled_pq.op_p_fc_trk_log2_hz = F32::new(10.0);
+        a0.meta_and_pooled_pq.op_p_alpha_oct_fp16 = fp16_val(alpha_oct);
+        a0.strip_0 = make_strip(0);
+        a0.strip_0.stages_s[0].lin_mix_fp16 = fp16_arr([lin_mix; 4]);
+        a0.t_dense_lite.fir_l[0] = F32::new(0.6);
+        a0.t_dense_lite.fir_r[0] = F32::new(0.6);
+        a0.t_sparse_er_lite.delay_samples_48k[0] = F32::new(3.0);
+        a0.t_sparse_er_lite.gain_l_f32[0] = F32::new(0.2);
+        a0.t_sparse_er_lite.gain_r_f32[0] = F32::new(0.2);
+        a0.meta_and_pooled_pq.g_di_lr = le_f32([0.5, 0.5]);
+        a0.control_bus.tank_dry_mix_fp16 = fp16_val(1.0);
 
-        let bin = encode_lite_fixture(&a0, DNBN_FLAG_STEREO_OUT, 0.99, &[], None);
+        let bin = encode_lite_fixture(&a0, DNBN_FLAG_STEREO_OUT, &[]);
         let n_frames = (0.01 * f64::from(fs)).round() as usize;
         let in_sig: Vec<f32> = (0..n_frames)
             .map(|n| 0.3 * (2.0 * core::f32::consts::PI * 100.0 * (n as f32) / fs).sin())
@@ -435,70 +420,43 @@ proptest! {
 #[test]
 fn test_v4_er_sparse_two_bank_full_pro_ultra_zero_ulp_parity_and_lifecycle() {
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
-    let meta = SONA_META_OS2X | SONA_META_SENSORY_QUAD | SONA_META_OS_EXT_PRESENT;
-    a0.crossbar.sona_meta_flags = U32::new(meta);
-    a0.crossbar.cell_desc.cell_flags = U32::new(meta);
-    a0.crossbar.cell_desc.tier_flags = U16::new(0x000F);
-    for q in 0..4 {
-        a0.core_quads[q] = make_core_quad(q);
+    let meta = SONA_META_OS2X;
+    a0.meta_and_pooled_pq.sona_meta_flags = U32::new(meta);
+    a0.meta_and_pooled_pq.cell_desc.cell_flags = U32::new(meta);
+    a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x000F);
+    a0.strip_0 = make_strip(0);
+    for l in 0..4 {
+        a0.strip_0.w_ro_lr_f32[0][l] = F32::new(0.45);
+        a0.strip_0.w_ro_lr_f32[1][l] = F32::new(0.45);
     }
-    a0.linear_readout_lite.pre_conv_u_gain = le_f32([0.85, 0.85]);
-    a0.linear_readout_lite.direct_s2_u_gain = le_f32([0.45, 0.45]);
-    for l in 0..16 {
-        a0.linear_readout_lite.w_ro_fp16[l * 12] = fp16_val(0.12);
-        a0.linear_readout_lite.w_ro_fp16[l * 12 + 1] = fp16_val(0.12);
-    }
-    a0.control_bus_lite.tank_dry_mix_fp16 = fp16_val(1.0);
-    a0.conv_fir_lite.fir_l[0] = F32::new(0.15);
-    a0.conv_fir_lite.fir_r[0] = F32::new(0.15);
-    a0.conv_kautz_lite[0].r_low = le_f32([0.82; 4]);
-    a0.conv_kautz_lite[0].theta = le_f32([0.22; 4]);
-    a0.conv_kautz_lite[0].b_gamma = le_f32([0.28; 4]);
-    a0.conv_kautz_lite[0].c_re_l = le_f32([0.35; 4]);
-    a0.conv_kautz_lite[0].c_re_r = le_f32([0.30; 4]);
-
-    let populate_tier_ro = |words: &mut [U16], num_lanes: usize| {
-        let w_count = num_lanes * 12;
-        for l in 0..num_lanes {
-            words[l * 12] = fp16_val(0.10);
-            words[l * 12 + 1] = fp16_val(0.10);
-        }
-        let ro_gains = [0.85_f32, 0.85, 0.05, 0.05, 0.45, 0.45, 0.05, 0.05];
-        for (idx, &g) in ro_gains.iter().enumerate() {
-            words[w_count + idx] = fp16_val(g);
-        }
-    };
+    a0.meta_and_pooled_pq.g_di_lr = le_f32([0.45, 0.45]);
+    a0.control_bus.tank_dry_mix_fp16 = fp16_val(1.0);
+    a0.t_dense_lite.fir_l[0] = F32::new(0.15);
+    a0.t_dense_lite.fir_r[0] = F32::new(0.15);
+    a0.l_modal_lite[0] = make_l_modal(0);
+    a0.l_modal_lite[0].b_gamma = le_f32([0.28; 4]);
+    a0.l_modal_lite[0].w_lp_l = le_f32([0.35; 4]);
+    a0.l_modal_lite[0].w_lp_r = le_f32([0.30; 4]);
 
     let mut a1 = Arena1FullDeltaWire::new_zeroed();
-    a1.core_quads[0] = make_core_quad(4);
-    a1.core_quads[1] = make_core_quad(5);
-    populate_tier_ro(&mut a1.linear_readout_full.w_ro_and_mods_fp16, 24);
+    a1.strip_1 = make_strip(1);
     let mut a2 = Arena2ProDeltaWire::new_zeroed();
-    a2.core_quads[0] = make_core_quad(6);
-    a2.core_quads[1] = make_core_quad(7);
-    populate_tier_ro(&mut a2.linear_readout_pro.w_ro_and_mods_fp16, 32);
+    a2.strips_pro = [make_strip(2), make_strip(3)];
     let mut a3 = Arena3UltraDeltaWire::new_zeroed();
-    a3.core_quads[0] = make_core_quad(8);
-    a3.core_quads[1] = make_core_quad(9);
-    populate_tier_ro(&mut a3.linear_readout_ultra.w_ro_and_mods_fp16, 40);
+    a3.strips_ultra = [make_strip(4), make_strip(5), make_strip(6), make_strip(7)];
 
     for i in 0..8 {
         let g = 0.08 + 0.015 * (i as f32);
-        let g_x = -0.05 + 0.012 * (i as f32);
-        a0.conv_er_lite.tap_delay_48k[i] = U16::new((i as u16) * 3 + 2);
-        a0.conv_er_lite.tap_gain_ll_fp16[i] = fp16_val(g);
-        a0.conv_er_lite.tap_gain_lr_fp16[i] = fp16_val(g_x);
-        a0.conv_er_lite.tap_gain_rl_fp16[i] = fp16_val(-g_x);
-        a0.conv_er_lite.tap_gain_rr_fp16[i] = fp16_val(g * 0.9);
+        a0.t_sparse_er_lite.delay_samples_48k[i] = F32::new((i as f32) * 3.0 + 2.0);
+        a0.t_sparse_er_lite.gain_l_f32[i] = F32::new(g);
+        a0.t_sparse_er_lite.gain_r_f32[i] = F32::new(g * 0.9);
 
-        a1.conv_er_full.tap_delay_48k[i] = U16::new((i as u16) * 4 + 3);
-        a1.conv_er_full.tap_gain_ll_fp16[i] = fp16_val(-g * 0.7);
-        a1.conv_er_full.tap_gain_lr_fp16[i] = fp16_val(g_x * 1.1);
-        a1.conv_er_full.tap_gain_rl_fp16[i] = fp16_val(g_x * 0.8);
-        a1.conv_er_full.tap_gain_rr_fp16[i] = fp16_val(g * 0.65);
+        a1.t_sparse_er_full.delay_samples_48k[i] = F32::new((i as f32) * 4.0 + 3.0);
+        a1.t_sparse_er_full.gain_l_f32[i] = F32::new(-g * 0.7);
+        a1.t_sparse_er_full.gain_r_f32[i] = F32::new(g * 0.65);
     }
 
-    let mut bin_buf = vec![0_u8; 32_768];
+    let mut bin_buf = vec![0_u8; 65_536];
     let bin_len = encode_dnam_bin_into(
         &DnamBinBuildInput {
             reference_sample_rate_hz: 48_000,
@@ -509,13 +467,10 @@ fn test_v4_er_sparse_two_bank_full_pro_ultra_zero_ulp_parity_and_lifecycle() {
             declared_max_delay_48k: 128,
             dc_blocker_pole_5hz: dnam_vm::math::TANK_DC_BLOCKER_48K_F32,
             tail_time_ms: 0.0,
-            ro_pole_48k: 0.99,
             switch_xfade_samples: 0,
             content_hash_prefix: [0; 8],
             controls: &[],
-            cp1_overflow: &[],
             tsyn: &[],
-            cext: None,
             arena0: &a0,
             arena1: Some(&a1),
             arena2: Some(&a2),
@@ -545,8 +500,8 @@ fn test_v4_er_sparse_two_bank_full_pro_ultra_zero_ulp_parity_and_lifecycle() {
 
     // Verify the fixture actually drives both ErSparse banks (non-vacuous Full/Pro/Ultra deltas).
     let mut a1_no_er = a1;
-    a1_no_er.conv_er_full = Default::default();
-    let mut bin_no_full_buf = vec![0_u8; 32_768];
+    a1_no_er.t_sparse_er_full = SparseErBank8Wire::new_zeroed();
+    let mut bin_no_full_buf = vec![0_u8; 65_536];
     let bin_no_full_len = encode_dnam_bin_into(
         &DnamBinBuildInput {
             reference_sample_rate_hz: 48_000,
@@ -557,13 +512,10 @@ fn test_v4_er_sparse_two_bank_full_pro_ultra_zero_ulp_parity_and_lifecycle() {
             declared_max_delay_48k: 128,
             dc_blocker_pole_5hz: dnam_vm::math::TANK_DC_BLOCKER_48K_F32,
             tail_time_ms: 0.0,
-            ro_pole_48k: 0.99,
             switch_xfade_samples: 0,
             content_hash_prefix: [0; 8],
             controls: &[],
-            cp1_overflow: &[],
             tsyn: &[],
-            cext: None,
             arena0: &a0,
             arena1: Some(&a1_no_er),
             arena2: Some(&a2),
@@ -666,53 +618,53 @@ fn test_v4_er_sparse_two_bank_full_pro_ultra_zero_ulp_parity_and_lifecycle() {
 /// verify[dsp.op-n.core.matryoshka-blocks]
 #[test]
 fn test_v4_block0_matched_front_svf_pre_bank_e2e_parity_lockstep_and_lifecycle() {
-    let make_front = |base_g: f32, c_lp: f32, c_bp: f32, c_u: f32| FrontSvfWire {
-        front_svf_g: le_f32([base_g, base_g * 1.2, base_g * 1.4, base_g * 1.6]),
-        front_svf_k_fp16: fp16_arr([0.65, 0.72, 0.78, 0.85]),
-        front_c_lp_fp16: fp16_arr([c_lp; 4]),
-        front_c_bp_fp16: fp16_arr([c_bp; 4]),
-        front_c_u_fp16: fp16_arr([c_u; 4]),
+    let make_front = |base_g: f32, c_lp: f32, c_bp: f32, c_u: f32| FrontSvfHot {
+        svf_g: [base_g, base_g * 1.2, base_g * 1.4, base_g * 1.6],
+        svf_k_fp16: [
+            f32_to_fp16(0.65),
+            f32_to_fp16(0.72),
+            f32_to_fp16(0.78),
+            f32_to_fp16(0.85),
+        ],
+        c_lp_fp16: [f32_to_fp16(c_lp); 4],
+        c_bp_fp16: [f32_to_fp16(c_bp); 4],
+        c_u_fp16: [f32_to_fp16(c_u); 4],
+    };
+    let fronts = [
+        make_front(0.14, 0.55, 0.25, 0.20),
+        make_front(0.26, -0.35, 0.45, 0.55),
+        make_front(0.42, 0.30, -0.40, 0.65),
+    ];
+    let apply_front_hot = |vm: &mut SonaVm<'_, DefaultMathBackend>, fs: f32| {
+        vm.slab_mut().cold_mut().base_front_svf = fronts;
+        vm.slab_mut().cold_mut().base_front_svf_active_mask = 0b111;
+        vm.retime_sample_rate(fs).unwrap();
     };
 
-    let build_bin = |active_fronts: bool| -> Vec<u8> {
+    let build_bin = || -> Vec<u8> {
         let mut a0 = DnamBinBuildInput::default_arena0_lite();
         let meta = SONA_META_OS2X | SONA_META_GRA_CONTROL_BUS;
-        a0.crossbar.sona_meta_flags = U32::new(meta);
-        a0.crossbar.cell_desc.cell_flags = U32::new(meta);
-        a0.crossbar.cell_desc.tier_flags = U16::new(0x000F);
-        a0.crossbar.cell_desc.oversample_factor = U16::new(2);
-        a0.core_quads = core::array::from_fn(make_core_quad);
-        let fill_w_ro = |words: &mut [U16], lanes: usize| {
-            for r in words[..lanes * 12].as_chunks_mut::<12>().0 {
-                r[0] = fp16_val(0.18);
-                r[1] = fp16_val(0.18);
-                r[6] = fp16_val(0.22);
-                r[7] = fp16_val(0.22);
-            }
-        };
-        fill_w_ro(&mut a0.linear_readout_lite.w_ro_fp16, 16);
-        a0.conv_fir_lite.fir_l[0] = F32::new(0.75);
-        a0.conv_fir_lite.fir_r[0] = F32::new(0.75);
-        a0.control_bus_lite.tank_dry_mix_fp16 = fp16_val(1.0);
-        a0.control_bus_lite.cp1_dir.cp1_dir_count = U16::new(1);
-        a0.control_bus_lite.cp1_dir.entries[0] = [0, 0x01, 0xFF];
-        super::helpers::encode_gra_lite_inline(&mut a0.control_bus_lite, &[(0, 1.5)]);
-        a0.linear_readout_lite.stage_latent_mods_fp16[8..16].fill(fp16_val(0.2));
+        a0.meta_and_pooled_pq.sona_meta_flags = U32::new(meta);
+        a0.meta_and_pooled_pq.cell_desc.cell_flags = U32::new(meta);
+        a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x000F);
+        a0.meta_and_pooled_pq.cell_desc.oversample_factor = U16::new(2);
+        a0.strip_0 = make_strip(0);
+        for l in 0..4 {
+            a0.strip_0.w_ro_lr_f32[0][l] = F32::new(0.25);
+            a0.strip_0.w_ro_lr_f32[1][l] = F32::new(0.25);
+            a0.strip_0.w_ro_lr_f32[0][16 + l] = F32::new(0.30);
+            a0.strip_0.w_ro_lr_f32[1][16 + l] = F32::new(0.30);
+        }
+        a0.t_dense_lite.fir_l[0] = F32::new(0.75);
+        a0.t_dense_lite.fir_r[0] = F32::new(0.75);
+        a0.control_bus = encode_gra_v5_slots(&[(0, 1.5)], 1.0);
 
         let mut a1 = Arena1FullDeltaWire::new_zeroed();
-        a1.core_quads = [make_core_quad(4), make_core_quad(5)];
-        fill_w_ro(&mut a1.linear_readout_full.w_ro_and_mods_fp16, 24);
+        a1.strip_1 = make_strip(1);
         let mut a2 = Arena2ProDeltaWire::new_zeroed();
-        a2.core_quads = [make_core_quad(6), make_core_quad(7)];
-        fill_w_ro(&mut a2.linear_readout_pro.w_ro_and_mods_fp16, 32);
+        a2.strips_pro = [make_strip(2), make_strip(3)];
         let mut a3 = Arena3UltraDeltaWire::new_zeroed();
-        a3.core_quads = [make_core_quad(8), make_core_quad(9)];
-        fill_w_ro(&mut a3.linear_readout_ultra.w_ro_and_mods_fp16, 40);
-        if active_fronts {
-            a0.front_svf_lite = make_front(0.14, 0.55, 0.25, 0.20);
-            a1.front_svf_full = make_front(0.26, -0.35, 0.45, 0.55);
-            a3.front_svf_ultra = make_front(0.42, 0.30, -0.40, 0.65);
-        }
+        a3.strips_ultra = [make_strip(4), make_strip(5), make_strip(6), make_strip(7)];
 
         let desc = ControlClampDescriptor::range(0.0, 1.0, 0.2, 1, [0.0; 3]).to_wire();
         let mut buf = vec![0_u8; 65_536];
@@ -726,13 +678,10 @@ fn test_v4_block0_matched_front_svf_pre_bank_e2e_parity_lockstep_and_lifecycle()
                 declared_max_delay_48k: 128,
                 dc_blocker_pole_5hz: dnam_vm::math::TANK_DC_BLOCKER_48K_F32,
                 tail_time_ms: 0.0,
-                ro_pole_48k: 0.99,
                 switch_xfade_samples: 0,
                 content_hash_prefix: [0; 8],
                 controls: &[desc],
-                cp1_overflow: &[],
                 tsyn: &[],
-                cext: None,
                 arena0: &a0,
                 arena1: Some(&a1),
                 arena2: Some(&a2),
@@ -745,8 +694,7 @@ fn test_v4_block0_matched_front_svf_pre_bank_e2e_parity_lockstep_and_lifecycle()
         buf
     };
 
-    let bin_bypass = build_bin(false);
-    let bin_active = build_bin(true);
+    let bin_base = build_bin();
     let (in_l, in_r) = stereo_test_signal(96, 17);
 
     // 1. Active vs Bypass measurable delta & 0-ULP block-vs-step parity across tiers, SRs, modes.
@@ -754,11 +702,11 @@ fn test_v4_block0_matched_front_svf_pre_bank_e2e_parity_lockstep_and_lifecycle()
         for &fs in &[44_100.0_f32, 48_000.0, 96_000.0, 192_000.0] {
             for &offline in &[false, true] {
                 let mut vm_blk =
-                    SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin_active, tier, fs)
-                        .unwrap();
+                    SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin_base, tier, fs).unwrap();
                 let mut vm_stp =
-                    SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin_active, tier, fs)
-                        .unwrap();
+                    SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin_base, tier, fs).unwrap();
+                apply_front_hot(&mut vm_blk, fs);
+                apply_front_hot(&mut vm_stp, fs);
                 vm_blk.set_offline_bounce(offline).unwrap();
                 vm_stp.set_offline_bounce(offline).unwrap();
                 assert_ne!(vm_blk.slab().lite.flags & FLAG_FRONT_SVF_ACTIVE, 0);
@@ -775,9 +723,10 @@ fn test_v4_block0_matched_front_svf_pre_bank_e2e_parity_lockstep_and_lifecycle()
             }
         }
         let mut vm_byp =
-            SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin_bypass, tier, 48_000.0).unwrap();
+            SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin_base, tier, 48_000.0).unwrap();
         let mut vm_act =
-            SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin_active, tier, 48_000.0).unwrap();
+            SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin_base, tier, 48_000.0).unwrap();
+        apply_front_hot(&mut vm_act, 48_000.0);
         assert_eq!(vm_byp.slab().lite.flags & FLAG_FRONT_SVF_ACTIVE, 0);
         let (mut lb, mut rb) = (vec![0.0_f32; 96], vec![0.0_f32; 96]);
         let (mut la, mut ra) = (vec![0.0_f32; 96], vec![0.0_f32; 96]);
@@ -801,19 +750,21 @@ fn test_v4_block0_matched_front_svf_pre_bank_e2e_parity_lockstep_and_lifecycle()
     // 2. Lifecycle: switch_tier, retime_sample_rate ZOH rescaling, reset(), and control modulation.
     let headroom = VmReloadHeadroom::for_live_engine().with_transport_headroom(1024, 1024, 1024);
     let mut vm_a = SonaVm::<DefaultMathBackend>::open_dnam_bin_with_headroom_owned(
-        &bin_active,
+        &bin_base,
         Tier::Lite,
         48_000.0,
         headroom,
     )
     .unwrap();
     let mut vm_b = SonaVm::<DefaultMathBackend>::open_dnam_bin_with_headroom_owned(
-        &bin_active,
+        &bin_base,
         Tier::Lite,
         48_000.0,
         headroom,
     )
     .unwrap();
+    apply_front_hot(&mut vm_a, 48_000.0);
+    apply_front_hot(&mut vm_b, 48_000.0);
     let g_lite_48k = vm_a.slab().lite.front_svf_lite.svf_g[0];
     vm_a.switch_tier(Tier::Ultra).unwrap();
     vm_b.switch_tier(Tier::Ultra).unwrap();

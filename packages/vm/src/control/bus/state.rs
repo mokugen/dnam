@@ -1,6 +1,6 @@
-//! `ControlBus v4` backing storage, `16`-byte aligned `71`-target `4`-frame micro-ramp bank,
-//! `TSYN` `Q64`/`Q32` host tempo phase lock state, and `ControlBus` struct definition
-//! (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, deterministic `GRA` / zero `CEXT`).
+//! Unified Arena 0 `ControlBus` v5.0 backing storage, `16`-byte aligned `81`-target (`84`-float =
+//! `21 x Vec4`) `4`-frame micro-ramp bank, `TSYN` `Q64`/`Q32` host tempo phase lock state, and
+//! `ControlBus` struct definition (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, `ADR-0030`).
 
 #![forbid(unsafe_code)]
 
@@ -13,11 +13,9 @@ use zerocopy::FromZeros;
 
 use crate::bin::TempoSyncEntryWire;
 use crate::control::ControlClampDescriptor;
-use crate::control::cp1::Cp1ContributorSlot;
-use crate::control::exact_int::ExactIntFactorAccumulator;
 use crate::control::gra::{
     GRA_NUM_EDGES, GRA_NUM_OP_T_MODS, GRA_NUM_STRIPS, GRA_RAMP_ALIGNED_LEN, GRA_Z_HEAD_DIM,
-    GRA_Z_STAGE_DIM, GraBaseWeights, GraStaticCache, GraUltraWeights, eval_slot31_stereo_am_gains,
+    GRA_Z_STAGE_DIM, GraBaseWeights, GraStaticCache, eval_slot31_stereo_am_gains,
 };
 use crate::control::tempo::{
     CANONICAL_SUBDIV_QUARTER_IDX, OrderedClockPulseTracker, TransportJumpPolicy,
@@ -87,7 +85,6 @@ pub struct ControlBusBacking<'a> {
     pub clamped_values: ColdBuf<'a, f32>,
     pub normalized_values: ColdBuf<'a, f32>,
     pub active_switch_options: ColdBuf<'a, u8>,
-    pub contributors: ColdBuf<'a, Cp1ContributorSlot>,
     pub tsyn_entries: ControlTsynBacking<'a>,
 }
 
@@ -99,7 +96,6 @@ impl<'a> ControlBusBacking<'a> {
         clamped_values: &'a mut [f32],
         normalized_values: &'a mut [f32],
         active_switch_options: &'a mut [u8],
-        contributors: &'a mut [Cp1ContributorSlot],
         tsyn_entries: &'a [TempoSyncEntryWire],
     ) -> Result<Self, VmError> {
         Ok(Self {
@@ -108,7 +104,6 @@ impl<'a> ControlBusBacking<'a> {
             clamped_values: ColdBuf::borrowed(clamped_values),
             normalized_values: ColdBuf::borrowed(normalized_values),
             active_switch_options: ColdBuf::borrowed(active_switch_options),
-            contributors: ColdBuf::borrowed(contributors),
             tsyn_entries: ControlTsynBacking::ReadOnly(tsyn_entries),
         })
     }
@@ -120,7 +115,6 @@ impl<'a> ControlBusBacking<'a> {
         clamped_values: &'a mut [f32],
         normalized_values: &'a mut [f32],
         active_switch_options: &'a mut [u8],
-        contributors: &'a mut [Cp1ContributorSlot],
         tsyn_entries: &'a mut [TempoSyncEntryWire],
     ) -> Result<Self, VmError> {
         Ok(Self {
@@ -129,26 +123,25 @@ impl<'a> ControlBusBacking<'a> {
             clamped_values: ColdBuf::borrowed(clamped_values),
             normalized_values: ColdBuf::borrowed(normalized_values),
             active_switch_options: ColdBuf::borrowed(active_switch_options),
-            contributors: ColdBuf::borrowed(contributors),
             tsyn_entries: ControlTsynBacking::Mutable(ColdBuf::borrowed(tsyn_entries)),
         })
     }
 
-    /// Returns `(descriptors_ptr, cp1_ptr, tsyn_ptr)` for zero-reallocation pointer stability assertions.
+    /// Returns `(descriptors_ptr, raw_values_ptr, tsyn_ptr)` for zero-reallocation pointer stability assertions.
     #[inline]
     #[must_use]
     pub fn backing_storage_addrs(&self) -> (usize, usize, usize) {
         (
             self.descriptors.as_slice().as_ptr() as usize,
-            self.contributors.as_slice().as_ptr() as usize,
+            self.raw_values.as_slice().as_ptr() as usize,
             self.tsyn_entries.as_slice().as_ptr() as usize,
         )
     }
 
-    /// Returns `(max_controls, max_contributors, writable_tsyn_capacity)` across backing slices.
+    /// Returns `(max_controls, writable_tsyn_capacity)` across backing slices.
     #[inline]
     #[must_use]
-    pub fn capacity_limits(&self) -> (usize, usize, usize) {
+    pub fn capacity_limits(&self) -> (usize, usize) {
         let ctrl_cap = self
             .descriptors
             .len()
@@ -156,24 +149,18 @@ impl<'a> ControlBusBacking<'a> {
             .min(self.clamped_values.len())
             .min(self.normalized_values.len())
             .min(self.active_switch_options.len());
-        (
-            ctrl_cap,
-            self.contributors.len(),
-            self.tsyn_entries.writable_capacity(),
-        )
+        (ctrl_cap, self.tsyn_entries.writable_capacity())
     }
 
-    /// Allocates owned backing storage sized for at least `(min_controls, min_contributors, min_tsyn_entries)`.
+    /// Allocates owned backing storage sized for at least `(min_controls, min_tsyn_entries)`.
     #[cfg(feature = "alloc")]
     #[must_use]
     pub fn new_owned_with_capacity(
         min_controls: usize,
-        min_contributors: usize,
         min_tsyn_entries: usize,
         tsyn_init: &[TempoSyncEntryWire],
     ) -> Self {
         let cap = min_controls.max(1);
-        let c_cap = min_contributors.max(8);
         let t_cap = min_tsyn_entries.max(tsyn_init.len());
         let mut tsyn_vec = vec![TempoSyncEntryWire::new_zeroed(); t_cap];
         if !tsyn_init.is_empty() {
@@ -185,14 +172,13 @@ impl<'a> ControlBusBacking<'a> {
             clamped_values: ColdBuf::Owned(vec![0.0; cap]),
             normalized_values: ColdBuf::Owned(vec![0.0; cap]),
             active_switch_options: ColdBuf::Owned(vec![0; cap]),
-            contributors: ColdBuf::Owned(vec![Cp1ContributorSlot::zero(); c_cap]),
             tsyn_entries: ControlTsynBacking::Mutable(ColdBuf::Owned(tsyn_vec)),
         }
     }
 }
 
-/// `16`-byte aligned `72`-float micro-ramp bank covering all `71` `GRA` targets:
-/// `[stage_targets(32), slot31_r(1), z_stage(8), z_head(8), g_edge(6), op_t_q(16)]`.
+/// `16`-byte aligned `84`-float (`21 x Vec4`) micro-ramp bank covering all `81` `GRA` targets:
+/// `[stage_targets(32), slot31_r(1), pad(3), z_stage(16), z_head(8), g_strip(8), op_t_q(16)]`.
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GraRampBank {
@@ -210,7 +196,7 @@ impl Default for GraRampBank {
 }
 
 impl GraRampBank {
-    /// Returns a zero-initialized `72`-lane micro-ramp bank (`StarCenter` `+0.0`).
+    /// Returns a zero-initialized `84`-lane micro-ramp bank (`StarCenter` `+0.0`).
     #[must_use]
     pub const fn zeroed() -> Self {
         Self {
@@ -231,8 +217,9 @@ impl GraRampBank {
         self.chunks_remaining = 0;
     }
 
-    /// Snaps `current = target` across all `71` targets and clears `delta` and `chunks_remaining`.
+    /// Snaps `current = target` across all `81` targets and clears `delta` and `chunks_remaining`.
     pub fn snap_to_target(&mut self) {
+        self.target[RAMP_OFF_SLOT31_PAD..RAMP_OFF_Z_STAGE].fill(0.0);
         self.current = self.target;
         self.prev = self.target;
         self.delta = [0.0; GRA_RAMP_ALIGNED_LEN];
@@ -240,7 +227,7 @@ impl GraRampBank {
     }
 
     /// Prepares per-4-frame-chunk linear micro-ramp deltas (`delta = (target - current) * alpha_chunk`),
-    /// snaps un-ramped Kautz/Psi slots `{10, 11, 14}` immediately, and applies chunk 0!
+    /// snaps un-ramped modal/Psi slots `{10, 11, 14}` immediately, and applies chunk 0.
     pub fn start_window_and_step_chunk0<B: MathBackend>(
         &mut self,
         alpha_chunk: f32,
@@ -418,7 +405,8 @@ impl HostTempoPhaseLock {
     }
 }
 
-/// Real-time `3 kHz` `ControlBus v4 (GRA)` evaluator (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`).
+/// Real-time `3 kHz` unified Arena 0 `ControlBus` (`GRA`, `D=16, H=16, M=16, R=8, XI<=64`, `81`
+/// targets) evaluator (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, `ADR-0030`).
 pub struct ControlBus<'a, B: MathBackend> {
     /// Latest boundary `stage_targets` (`0..32`, `slot 31` holds Left AM delta).
     pub stage_targets: [f32; STAGE_TARGET_SLOTS],
@@ -428,25 +416,19 @@ pub struct ControlBus<'a, B: MathBackend> {
     pub current_stage_params: [f32; STAGE_TARGET_SLOTS],
     /// Per-4-frame-chunk linear micro-ramp step delta for `stage_targets[0..32]`.
     pub stage_ramp_deltas: [f32; STAGE_TARGET_SLOTS],
-    /// Aligned `71`-target `4`-frame micro-ramp bank (`stage_targets`, `slot31_r`, `z_stage`, `z_head`, `g_edge`, `op_t_q`).
+    /// Aligned `81`-target (`84`-float = `21 x Vec4`) `4`-frame micro-ramp bank.
     pub ramp_bank: GraRampBank,
-    /// Base `SO(4)` gauge-covariant head coordinates `[0..4]`.
-    pub z_head: [f32; 4],
-    /// Base unrotated stage sensitivity coordinates `[0..4]`.
-    pub ctrl_basis_4: [f32; 4],
-    /// Ultra gauge-covariant head coordinates `[0..4]`.
-    pub z_head_ultra: [f32; 4],
-    /// Ultra unrotated stage sensitivity coordinates `[4..8]`.
-    pub z_stage_ultra: [f32; 4],
+    /// Latest boundary `16`-D stage sensitivity vector `z_stage[0..16]`.
+    pub z_stage_target: [f32; GRA_Z_STAGE_DIM],
+    /// Latest boundary `8`-D readout head coordinates `z_head[0..8]`.
+    pub z_head_target: [f32; GRA_Z_HEAD_DIM],
     /// Four `Q0.192` fixed-point LFO phase accumulators (`ref[dsp.ctrl.lfo.quad-bank]`).
     pub lfo_phases_q192: [Q0_192Phase; 4],
-    /// Wire reference `3 kHz` LFO increments `[f32; 2]` for oscillators `0..2`.
-    pub lfo_dphi_train: [f32; 2],
     /// Unit phasor state `[[cos, sin]; 4]`.
     pub lfo_phasors: [[f32; 2]; 4],
     /// Chebyshev-2 LFO skew parameters `[-1.0, 1.0]` across oscillators `0..3`.
     pub lfo_skew: [f32; 4],
-    /// Quad-LFO base oscillator rates in Hz (`[0.0, 16.0]`) across oscillators `0..3`.
+    /// Continuous-time Quad-LFO base oscillator rates in Hz (`[0.0, 16.0]`) across `0..3`.
     pub lfo_base_hz: [f32; 4],
     /// Active oscillator bitmask (`bits 0..4`, `0`-ns idle skip for disabled bits).
     pub lfo_active_mask: u8,
@@ -464,9 +446,9 @@ pub struct ControlBus<'a, B: MathBackend> {
     pub lfo_alpha_dn_eff: [f32; 4],
     /// Asymmetric inertia rate modulation state (`0.0` at `reset()` for `0-ULP` startup).
     pub lfo_rate_delta_state: [f32; 4],
-    /// Exported `Q0.32` host-rate phases for `Op-T` `48 kHz` lane coherence (`0..3`).
+    /// Exported `Q0.32` host-rate phases for `Op-T` host-rate lane coherence (`0..3`).
     pub lfo_phase_q32: [u32; 4],
-    /// Exported `Q0.32` per-host-sample increments for `Op-T` `48 kHz` bound lanes (`0..3`).
+    /// Exported `Q0.32` per-host-sample increments for `Op-T` bound lanes (`0..3`).
     pub lfo_inc_vm_q32: [u32; 4],
     /// Precomputed `2 * pi * ctrl_stride / host_sample_rate_hz` in `f64` (`0 FDIV` in RT tick).
     pub ctrl_dt_2pi_f64: f64,
@@ -474,56 +456,40 @@ pub struct ControlBus<'a, B: MathBackend> {
     pub inv_fs_vm_q32: f64,
     /// Asymmetric inertia LFO rate slew state carried between `K_ctrl` ticks.
     pub gra_lfo_rate_state: f32,
-    /// Latched 4-band `SensoryQuad` envelope vector `[e_0, e_1, e_2, e_3]` (`q3`).
+    /// Latched 4-band envelope vector `[e_0, e_1, e_2, e_3]` (`q3`).
     pub env_states: [f32; 4],
     /// Learned base `Op-T` tank dry mix (`[-2.0, 2.0]`).
     pub base_tank_dry_mix: f32,
-    /// 4-D trust-region radius (`[0.01, 16.0]`, default `2.5`).
+    /// 4-D trust-region radius (`[0.01, 16.0]`, default `2.0`).
     pub trust_radius_mh: f32,
-    /// Wire `48 kHz` anti-zipper pole scalar (`(0.0, 1.0]`).
+    /// Wire anti-zipper pole scalar (`(0.0, 1.0]`).
     pub anti_zipper_scale: f32,
     /// Host `4`-frame micro-ramp alpha (`clamp(4.0 / K_ctrl, 0.0, 1.0)`).
     pub alpha_ramp: f32,
     /// Active tier.
     pub tier: Tier,
-    /// Reference model sample rate in Hz (`44_100..=192_000`).
+    /// Reference model sample rate in Hz (`44_100..=384_000`).
     pub ref_sample_rate_hz: f32,
-    /// Current host VM sample rate in Hz.
+    /// Current host VM sample rate in Hz (`44_100..=384_000`).
     pub host_sample_rate_hz: f32,
     /// Decimation stride $K_{\text{ctrl}}(f_{s,\text{vm}}) = 4 \cdot \max(2, \mathrm{round}(f_s / 12000))$.
     pub ctrl_stride: u32,
     /// Sub-window frame counter `0..ctrl_stride`.
     pub ctrl_sub_counter: u32,
-    /// Active physical control count `P`.
+    /// Active physical control count `P <= 16`.
     pub num_controls: usize,
-    /// Active `CP1` contributor count.
-    pub num_contributors: usize,
-    /// Distinct physical controls referenced by `CP1`.
-    pub distinct_contributor_controls: usize,
     /// Active `TSYN` row count.
     pub tsyn_count: usize,
     /// Whether LFOs, envelopes, `TSYN` phase lock, or dynamic gates are non-zero.
     pub has_internal_modulators: bool,
     /// Whether static control state changed since last boundary.
     pub is_dirty: bool,
-    /// Base `U_int[4][8]` interaction matrix.
-    pub u_int_base: [[f32; 8]; 4],
-    /// Ultra delta `3 × U_int[4][8]`.
-    pub u_int_ultra: [[[f32; 8]; 4]; 3],
-    /// Base `ControlBus v4 (GRA)` model (`Lite..Pro`: `D=8, H=8, M=8, R=4`).
-    pub gra_base: GraBaseWeights,
-    /// Ultra `ControlBus v4 (GRA)` model (`Ultra`: `D=16, H=16, M=16, R=8`).
-    pub gra_ultra: GraUltraWeights,
-    /// `true` iff `gra_ultra` was loaded from the binary container.
-    pub gra_has_ultra: bool,
+    /// Unified Arena 0 `ControlBus` `GRA` weights (`D=16, H=16, M=16, R=8` across all tiers).
+    pub gra: GraBaseWeights,
     /// Cached Stages 1–3 output allowing `0`-MAC static skip when `!is_dirty`.
     pub gra_cache: GraStaticCache,
     /// Live `TSYN` `Q64`/`Q32` host phase lock & subdivision override state.
     pub tempo_lock: HostTempoPhaseLock,
-    /// Base rank-4 FM exact-integer accumulators.
-    pub(crate) exact_fm_base: [ExactIntFactorAccumulator; 4],
-    /// Ultra rank-4 FM exact-integer accumulators.
-    pub(crate) exact_fm_ultra: [ExactIntFactorAccumulator; 4],
     /// Mutable/borrowed storage backing.
     pub backing: ControlBusBacking<'a>,
     pub(crate) _backend: PhantomData<B>,
@@ -535,10 +501,8 @@ impl<B: MathBackend> core::fmt::Debug for ControlBus<'_, B> {
             .field("backend", &B::NAME)
             .field("tier", &self.tier)
             .field("num_controls", &self.num_controls)
-            .field("num_contributors", &self.num_contributors)
             .field("ctrl_stride", &self.ctrl_stride)
-            .field("gra_active", &self.gra_base.active)
-            .field("gra_has_ultra", &self.gra_has_ultra)
+            .field("gra_active", &self.gra.active)
             .finish()
     }
 }

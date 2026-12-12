@@ -15,8 +15,7 @@ use core::marker::PhantomData;
 #[cfg(feature = "alloc")]
 use dnam_kernels::QUAD_FLAG_HAS_EXT;
 use dnam_kernels::{
-    HilbertH1StereoKernel, MAX_PARALRU_R_F32, compute_t1_dc_blocker_coeffs_clamped,
-    interpolate_hilbert_h1_alphas_f64,
+    HilbertH1StereoKernel, compute_t1_dc_blocker_coeffs_clamped, interpolate_hilbert_h1_alphas_f64,
 };
 use zerocopy::FromZeros;
 
@@ -30,7 +29,6 @@ use crate::bin::{DnamBinView, TRANSPORT_FLAG_EXT_F32, TransportQuadWire};
 use crate::control::ControlBus;
 #[cfg(feature = "alloc")]
 use crate::control::ControlBusBacking;
-use crate::control::bus::required_cp1_contributors;
 use crate::graph::GraphBackend;
 use crate::graph::convolver::high_sr::ConvolverHighSrFirExt;
 #[cfg(feature = "alloc")]
@@ -43,7 +41,7 @@ use crate::graph::transport::{
     compute_quad_ext_requirements, compute_schroeder_requirements,
 };
 use crate::graph::zoh::ZohRateContext;
-use crate::math::{clamp_finite_f32, f32_to_fp16};
+use crate::math::f32_to_fp16;
 use crate::types::{ColdBuf, Tier, VmError};
 
 use super::ctrl_latch::latch_immediate_at_init_or_reset;
@@ -127,10 +125,10 @@ fn wire_transport_quads_from_view(
         quads[1] = a1.transport_full;
     }
     if let Some(a2) = view.arena2 {
-        quads[2] = a2.transport_pro[0];
+        quads[2] = a2.transport_pro;
     }
     if let Some(a3) = view.arena3 {
-        quads[3] = a3.transport_ultra[0];
+        quads[3] = a3.transport_ultra;
     }
     quads
 }
@@ -156,12 +154,7 @@ fn prepare_common_cold_in_place<B: GraphBackend>(
     let active_taps = active_tier.early_fir_taps();
     let (ai, aq) = interpolate_hilbert_h1_alphas_f64(zoh.f_s_core);
     let (dc_pole, _) = compute_t1_dc_blocker_coeffs_clamped(zoh.f_s_core);
-    let ro_pole_48k = clamp_finite_f32(
-        view.runtime_meta.ro_pole_48k.get(),
-        0.0,
-        MAX_PARALRU_R_F32,
-        0.0,
-    );
+    let ro_pole_48k = 0.0_f32;
     let base_tank_dry_mix = {
         let cold = slab.cold_mut();
         let bus = cold
@@ -374,16 +367,12 @@ fn validate_reload_slab_capacity<B: GraphBackend>(
             .ctrl_bus
             .as_ref()
             .ok_or(VmError::InsufficientBackingCapacity)?;
-        let (ctrl_cap, cp1_cap, tsyn_cap) = bus.backing.capacity_limits();
+        let (ctrl_cap, tsyn_cap) = bus.backing.capacity_limits();
         let num_controls = view.header.num_controls.get() as usize;
         if num_controls > ctrl_cap {
             return Err(VmError::InsufficientBackingCapacity);
         }
         if !view.tsyn_entries.is_empty() && view.tsyn_entries.len() > tsyn_cap {
-            return Err(VmError::InsufficientBackingCapacity);
-        }
-        let req_cp1 = required_cp1_contributors(view)?;
-        if req_cp1 > cp1_cap {
             return Err(VmError::InsufficientBackingCapacity);
         }
     }
@@ -555,10 +544,8 @@ fn hydrate_slab_owned_inner<B: GraphBackend>(
     let ref_hz = view.header.reference_sample_rate_hz.get() as f32;
     let zoh = ZohRateContext::compute(ref_hz, host_rate_hz, mode)?;
 
-    let req_contrib = required_cp1_contributors(view)?;
     let ctrl_backing = ControlBusBacking::new_owned_with_capacity(
         view.control_descriptors.len().max(headroom.min_controls),
-        req_contrib.max(headroom.min_cp1_contributors).max(8),
         view.tsyn_entries.len().max(headroom.min_tsyn_entries),
         view.tsyn_entries,
     );

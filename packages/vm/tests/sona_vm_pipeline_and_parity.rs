@@ -534,7 +534,7 @@ fn test_saturation_telemetry_and_no_alloc_lite_parity() {
     use dnam_vm::bin::{DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, SONA_META_TRANSPORT_TAP_GAINS};
     use dnam_vm::math::f32_to_fp16;
     use sona_vm_pipeline_and_parity::helpers::{
-        encode_lite_fixture, make_core_quad, make_transport_quad,
+        encode_lite_fixture, make_strip, make_transport_quad,
     };
     use zerocopy::byteorder::little_endian::{F32, U16, U32};
 
@@ -559,17 +559,17 @@ fn test_saturation_telemetry_and_no_alloc_lite_parity() {
     );
     vm.clear_saturation_flags();
 
-    // Linear direct path (VCA weights 0) drives transport fp16 saturation and output ceiling clamp.
+    // Linear direct path drives transport fp16 saturation and output ceiling clamp.
     let mut a0_sat = DnamBinBuildInput::default_arena0_lite();
-    a0_sat.crossbar.sona_meta_flags = U32::new(SONA_META_TRANSPORT_TAP_GAINS);
-    a0_sat.crossbar.cell_desc.cell_flags = U32::new(SONA_META_TRANSPORT_TAP_GAINS);
-    a0_sat.core_quads[0] = make_core_quad(0);
-    a0_sat.conv_fir_lite.fir_l[0] = F32::new(1.0);
-    a0_sat.conv_fir_lite.fir_r[0] = F32::new(1.0);
-    a0_sat.linear_readout_lite.direct_s2_u_gain = [F32::new(2.0), F32::new(2.0)];
+    a0_sat.meta_and_pooled_pq.sona_meta_flags = U32::new(SONA_META_TRANSPORT_TAP_GAINS);
+    a0_sat.meta_and_pooled_pq.cell_desc.cell_flags = U32::new(SONA_META_TRANSPORT_TAP_GAINS);
+    a0_sat.strip_0 = make_strip(0);
+    a0_sat.t_dense_lite.fir_l[0] = F32::new(1.0);
+    a0_sat.t_dense_lite.fir_r[0] = F32::new(1.0);
+    a0_sat.meta_and_pooled_pq.g_di_lr = [F32::new(2.0), F32::new(2.0)];
     a0_sat.transport_lite = make_transport_quad(0);
-    a0_sat.control_bus_lite.tank_dry_mix_fp16 = U16::new(f32_to_fp16(1.0));
-    let sat_bin = encode_lite_fixture(&a0_sat, DNBN_FLAG_STEREO_OUT, 0.99, &[], None);
+    a0_sat.control_bus.tank_dry_mix_fp16 = U16::new(f32_to_fp16(1.0));
+    let sat_bin = encode_lite_fixture(&a0_sat, DNBN_FLAG_STEREO_OUT, &[]);
     let mut vm_sat =
         SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&sat_bin, Tier::Lite, 48_000.0).unwrap();
 

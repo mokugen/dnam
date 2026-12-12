@@ -18,7 +18,7 @@ use zerocopy::{
 };
 
 use super::helpers::{
-    build_full_pipeline_ultra_fixture, encode_lite_fixture, fp16_val, le_f32, make_core_quad,
+    build_full_pipeline_ultra_fixture, encode_lite_fixture, fp16_val, le_f32, make_strip,
     make_transport_quad, stereo_test_signal,
 };
 
@@ -95,42 +95,37 @@ fn test_m16_block0_phs_chunk_and_cross_isa_parity_and_fail_closed_blocks_1_to_3(
         );
     }
 
-    // Confirm Block 0 PHS (svf_k_nl > 0) alters audio relative to linear (svf_k_nl == 0).
-    let mut phs_a0 = DnamBinBuildInput::default_arena0_lite();
-    phs_a0.core_quads[0] = make_core_quad(0);
-    phs_a0.core_quads[0].in_mid_weight_fp16 = [fp16_val(2.0); 4];
-    phs_a0.core_quads[0].adaa_drive_fp16 = [fp16_val(2.0); 4];
-    phs_a0.core_quads[0].svf_k_nl_fp16 = [fp16_val(8.0); 4];
-    phs_a0.conv_fir_lite.fir_l[0] = F32::new(0.8);
-    phs_a0.conv_fir_lite.fir_r[0] = F32::new(0.8);
-    for l in 0..16 {
-        phs_a0.linear_readout_lite.w_ro_fp16[l * 12] = fp16_val(0.2);
-        phs_a0.linear_readout_lite.w_ro_fp16[l * 12 + 1] = fp16_val(0.2);
-        phs_a0.linear_readout_lite.w_ro_fp16[l * 12 + 6] = fp16_val(0.2);
-        phs_a0.linear_readout_lite.w_ro_fp16[l * 12 + 7] = fp16_val(0.2);
-    }
-    phs_a0.control_bus_lite.tank_dry_mix_fp16 = fp16_val(1.0);
-    let mut lin_a0 = phs_a0;
-    lin_a0.core_quads[0].svf_k_nl_fp16 = [U16::new(0); 4];
-    let bin_phs = encode_lite_fixture(&phs_a0, DNBN_FLAG_STEREO_OUT, 0.99, &[], None);
-    let bin_lin = encode_lite_fixture(&lin_a0, DNBN_FLAG_STEREO_OUT, 0.99, &[], None);
-    let (pl, pr) = run_vm_chunks(&bin_phs, Tier::Lite, 48_000.0, &in_l, &in_r, 16);
+    // Confirm nonlinear strip drive/ADAA alters audio relative to linear bypass (`lin_mix = 1.0`).
+    let mut nl_a0 = DnamBinBuildInput::default_arena0_lite();
+    nl_a0.strip_0 = make_strip(0);
+    nl_a0.strip_0.w_in_mid_fp16 = [fp16_val(2.0); 4];
+    nl_a0.strip_0.stages_s[0].drive_fp16 = [fp16_val(2.0); 4];
+    nl_a0.strip_0.stages_s[0].wf_mix_fp16 = [fp16_val(0.25); 4];
+    nl_a0.strip_0.stages_s[0].lin_mix_fp16 = [U16::new(0); 4];
+    nl_a0.t_dense_lite.fir_l[0] = F32::new(0.8);
+    nl_a0.t_dense_lite.fir_r[0] = F32::new(0.8);
+    nl_a0.control_bus.tank_dry_mix_fp16 = fp16_val(1.0);
+    let mut lin_a0 = nl_a0;
+    lin_a0.strip_0.stages_s[0].lin_mix_fp16 = [fp16_val(1.0); 4];
+    let bin_nl = encode_lite_fixture(&nl_a0, DNBN_FLAG_STEREO_OUT, &[]);
+    let bin_lin = encode_lite_fixture(&lin_a0, DNBN_FLAG_STEREO_OUT, &[]);
+    let (pl, pr) = run_vm_chunks(&bin_nl, Tier::Lite, 48_000.0, &in_l, &in_r, 16);
     let (ll, lr) = run_vm_chunks(&bin_lin, Tier::Lite, 48_000.0, &in_l, &in_r, 16);
-    let phs_delta: f32 = pl
+    let nl_delta: f32 = pl
         .iter()
         .zip(ll.iter())
         .chain(pr.iter().zip(lr.iter()))
         .map(|(&a, &b)| (a - b).abs())
         .fold(0.0_f32, f32::max);
     assert!(
-        phs_delta > 1.0e-5,
-        "Block 0 PHS delta too small: {phs_delta}"
+        nl_delta > 1.0e-5,
+        "Strip nonlinear delta too small: {nl_delta}"
     );
 
-    // Mutating Block 1..3 quads with nonzero svf_k_nl_fp16 fails closed at open/validation.
+    // Mutating upper reserved bits of strip rect_sign_mask fails closed at encode/validation.
     let mut bad_a0 = DnamBinBuildInput::default_arena0_lite();
-    bad_a0.core_quads[0] = make_core_quad(0);
-    bad_a0.core_quads[1].svf_k_nl_fp16[0] = fp16_val(0.25);
+    bad_a0.strip_0 = make_strip(0);
+    bad_a0.strip_0.stages_s[0].rect_sign_mask = U16::new(0x0010);
     let err_a0 = encode_dnam_bin(&DnamBinBuildInput {
         reference_sample_rate_hz: 48_000,
         header_flags: DNBN_FLAG_STEREO_OUT,
@@ -140,13 +135,10 @@ fn test_m16_block0_phs_chunk_and_cross_isa_parity_and_fail_closed_blocks_1_to_3(
         declared_max_delay_48k: 120,
         dc_blocker_pole_5hz: TANK_DC_BLOCKER_48K_F32,
         tail_time_ms: 0.0,
-        ro_pole_48k: 0.99,
         switch_xfade_samples: 0,
         content_hash_prefix: [0; 8],
         controls: &[],
-        cp1_overflow: &[],
         tsyn: &[],
-        cext: None,
         arena0: &bad_a0,
         arena1: None,
         arena2: None,
@@ -155,12 +147,13 @@ fn test_m16_block0_phs_chunk_and_cross_isa_parity_and_fail_closed_blocks_1_to_3(
     .unwrap_err();
     assert_eq!(err_a0, VmError::InvalidArenaHeader);
 
-    // Also verify Arena1/2/3 Blocks 1..3 (local index 1) fail closed when non-zero.
+    // Also verify Arena1 invalid strip rect_sign_mask fails closed.
     let mut good_a0 = DnamBinBuildInput::default_arena0_lite();
-    good_a0.crossbar.cell_desc.tier_flags = U16::new(0x000F);
-    good_a0.core_quads[0] = make_core_quad(0);
+    good_a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x000F);
+    good_a0.strip_0 = make_strip(0);
     let mut bad_a1 = Arena1FullDeltaWire::new_zeroed();
-    bad_a1.core_quads[1].svf_k_nl_fp16[3] = fp16_val(0.5);
+    bad_a1.strip_1 = make_strip(1);
+    bad_a1.strip_1.stages_s[0].rect_sign_mask = U16::new(0x0020);
     let a2_ok = Arena2ProDeltaWire::new_zeroed();
     let a3_ok = Arena3UltraDeltaWire::new_zeroed();
     let err_a1 = encode_dnam_bin(&DnamBinBuildInput {
@@ -172,13 +165,10 @@ fn test_m16_block0_phs_chunk_and_cross_isa_parity_and_fail_closed_blocks_1_to_3(
         declared_max_delay_48k: 120,
         dc_blocker_pole_5hz: TANK_DC_BLOCKER_48K_F32,
         tail_time_ms: 0.0,
-        ro_pole_48k: 0.99,
         switch_xfade_samples: 0,
         content_hash_prefix: [0; 8],
         controls: &[],
-        cp1_overflow: &[],
         tsyn: &[],
-        cext: None,
         arena0: &good_a0,
         arena1: Some(&bad_a1),
         arena2: Some(&a2_ok),
@@ -201,9 +191,7 @@ fn test_m16_op_t_so4_zero_byte_regimes_retired_bit0_and_host_write_lock() {
             a0
         },
         DNBN_FLAG_STEREO_OUT,
-        0.99,
         &[],
-        None,
     );
     assert!(DnamBinView::parse(&bin_ok_template).is_ok());
     let err_bit0 = encode_dnam_bin(&DnamBinBuildInput {
@@ -215,13 +203,10 @@ fn test_m16_op_t_so4_zero_byte_regimes_retired_bit0_and_host_write_lock() {
         declared_max_delay_48k: 120,
         dc_blocker_pole_5hz: TANK_DC_BLOCKER_48K_F32,
         tail_time_ms: 0.0,
-        ro_pole_48k: 0.99,
         switch_xfade_samples: 0,
         content_hash_prefix: [0; 8],
         controls: &[],
-        cp1_overflow: &[],
         tsyn: &[],
-        cext: None,
         arena0: &bad_bit0,
         arena1: None,
         arena2: None,
@@ -238,16 +223,16 @@ fn test_m16_op_t_so4_zero_byte_regimes_retired_bit0_and_host_write_lock() {
         .enumerate()
     {
         let mut a0 = DnamBinBuildInput::default_arena0_lite();
-        a0.core_quads[0] = make_core_quad(0);
-        a0.conv_fir_lite.fir_l[0] = F32::new(0.8);
-        a0.conv_fir_lite.fir_r[0] = F32::new(0.8);
-        a0.linear_readout_lite.direct_s2_u_gain = le_f32([0.6, 0.6]);
-        a0.control_bus_lite.tank_dry_mix_fp16 = fp16_val(0.5);
+        a0.strip_0 = make_strip(0);
+        a0.t_dense_lite.fir_l[0] = F32::new(0.8);
+        a0.t_dense_lite.fir_r[0] = F32::new(0.8);
+        a0.meta_and_pooled_pq.g_di_lr = le_f32([0.6, 0.6]);
+        a0.control_bus.tank_dry_mix_fp16 = fp16_val(0.5);
         a0.transport_lite = make_transport_quad(0);
         a0.transport_lite.allpass_delays = ap_delays;
         a0.transport_lite.scat_psi_fp16 = fp16_val(0.65);
 
-        let bin = encode_lite_fixture(&a0, DNBN_FLAG_STEREO_OUT, 0.99, &[], None);
+        let bin = encode_lite_fixture(&a0, DNBN_FLAG_STEREO_OUT, &[]);
         let vm =
             SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin, Tier::Lite, 48_000.0).unwrap();
         if idx == 0 {
@@ -268,7 +253,7 @@ fn test_m16_op_t_so4_zero_byte_regimes_retired_bit0_and_host_write_lock() {
         // Verify SO(4) scattering weight alters output even when allpass_delays == [0; 4].
         if idx == 0 {
             a0.transport_lite.scat_psi_fp16 = fp16_val(0.0);
-            let bin_id = encode_lite_fixture(&a0, DNBN_FLAG_STEREO_OUT, 0.99, &[], None);
+            let bin_id = encode_lite_fixture(&a0, DNBN_FLAG_STEREO_OUT, &[]);
             let (lid, rid) = run_vm_chunks(&bin_id, Tier::Lite, 48_000.0, &in_l, &in_r, 16);
             let diff: f32 = l16
                 .iter()
@@ -286,11 +271,11 @@ fn test_m16_op_t_so4_zero_byte_regimes_retired_bit0_and_host_write_lock() {
     // 3) HOST_WRITE_LOCK engage (locked=true) -> release (locked=false) without an intervening
     // 3 kHz control tick preserves unlocked (cos_scat, sin_scat).
     let mut a0_lock = DnamBinBuildInput::default_arena0_lite();
-    a0_lock.core_quads[0] = make_core_quad(0);
+    a0_lock.strip_0 = make_strip(0);
     a0_lock.transport_lite = make_transport_quad(0);
     a0_lock.transport_lite.freeze_mix_fp16 = fp16_val(0.25);
     a0_lock.transport_lite.scat_psi_fp16 = fp16_val(0.8);
-    let bin_lock = encode_lite_fixture(&a0_lock, DNBN_FLAG_STEREO_OUT, 0.99, &[], None);
+    let bin_lock = encode_lite_fixture(&a0_lock, DNBN_FLAG_STEREO_OUT, &[]);
     let mut vm_locked =
         SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin_lock, Tier::Lite, 48_000.0).unwrap();
     vm_locked.step_control_tick_3khz();

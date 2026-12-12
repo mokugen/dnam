@@ -9,23 +9,21 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use dnam_kernels::pack_wf_mix_and_rect_sign_fp16;
 use dnam_vm::bin::{
-    DNBN_FLAG_STEREO_OUT, PIPE_CANONICAL_V4_SONA, SONA_META_SENSORY_QUAD, SONA_META_TRANSPORT_LFO,
-    SONA_META_TRANSPORT_TAP_GAINS, TRANSPORT_FLAG_EXT_F32,
+    ControlBusV5Wire, DNBN_FLAG_STEREO_OUT, LModalSvfQuadWire, PIPE_CANONICAL_V5_SONA,
+    SONA_META_GRA_CONTROL_BUS, SONA_META_OS2X, SONA_META_TRANSPORT_LFO,
+    SONA_META_TRANSPORT_TAP_GAINS, SonaV5AtomicStripWire, TRANSPORT_FLAG_EXT_F32,
 };
-use dnam_vm::control::bus::load::wire_gra::encode_overflow_gra_stream_into;
-use dnam_vm::control::gra::{GraBaseWeights, GraTierProfile, GraUltraWeights};
+use dnam_vm::control::gra::{GraBaseWeights, GraTierProfile};
 use dnam_vm::math::{TANK_DC_BLOCKER_48K_F32, f32_to_fp16};
 use dnam_vm::{
     Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, ControlClampDescriptor,
-    CoreQuadWire, DefaultMathBackend, DnamBinBuildInput, DnamBinView, DynamicSonaVm, FrontSvfWire,
-    FtzDazGuard, KautzSoaBlockWire, OpNPreBaseWire, SONA_FULL_HOT_DELTA_BYTES, SONA_LITE_HOT_BYTES,
-    SONA_PRO_HOT_DELTA_BYTES, SONA_ULTRA_HOT_DELTA_BYTES, SonaCrossbarBlockWire, SonaHotSlab,
-    SonaInterBlockTilePairWire, Tier, TransportQuadWire, encode_dnam_bin,
+    DefaultMathBackend, DnamBinBuildInput, DnamBinView, DynamicSonaVm, FtzDazGuard,
+    SONA_FULL_HOT_DELTA_BYTES, SONA_LITE_HOT_BYTES, SONA_PRO_HOT_DELTA_BYTES,
+    SONA_ULTRA_HOT_DELTA_BYTES, SonaHotSlab, Tier, TransportQuadWire, encode_dnam_bin,
 };
+use zerocopy::FromZeros;
 use zerocopy::byteorder::little_endian::{F32, U16, U32};
-use zerocopy::{FromZeros, IntoBytes};
 
 fn le_f32<const N: usize>(vals: [f32; N]) -> [F32; N] {
     core::array::from_fn(|i| F32::new(vals[i]))
@@ -39,92 +37,44 @@ fn fp16_val(v: f32) -> U16 {
     U16::new(f32_to_fp16(v))
 }
 
-fn make_core_quad(q: usize) -> CoreQuadWire {
-    let s = 1.0 + 0.05 * (q as f32);
-    let rs = if (q & 1) == 0 { 1.0_f32 } else { -1.0_f32 };
-    let is_block0 = matches!(q, 0 | 4 | 8);
-    CoreQuadWire {
-        svf_g: le_f32([0.14 * s, 0.28 * s, 0.45 * s, 0.70 * s]),
-        lru_alpha_rel: le_f32([0.85, 0.87, 0.89, 0.91]),
-        lru_alpha_atk: le_f32([0.20, 0.24, 0.28, 0.32]),
-        svf_k_fp16: fp16_arr([0.70, 0.75, 0.80, 0.85]),
-        lru_kappa_fp16: fp16_arr([0.35, 0.40, 0.45, 0.50]),
-        adaa_drive_fp16: fp16_arr([0.30, 0.34, 0.28, 0.32]),
-        lru_bias_drive_fp16: fp16_arr([0.04 * rs, -0.03 * rs, 0.05 * rs, -0.02 * rs]),
-        c_lp_fp16: fp16_arr([0.35, 0.30, 0.25, 0.20]),
-        c_bp_fp16: fp16_arr([0.20, 0.25, 0.20, 0.15]),
-        c_kbp_fp16: if is_block0 {
-            fp16_arr([0.15, 0.15, 0.20, 0.25])
-        } else {
-            [U16::new(0); 4]
-        },
-        c_u_fp16: fp16_arr([0.20, 0.18, 0.20, 0.22]),
-        wavefolder_mix_fp16: [U16::new(pack_wf_mix_and_rect_sign_fp16(0.04, 1.0)); 4],
-        svf_k_nl_fp16: if is_block0 {
-            fp16_arr([1.25, 0.85, 1.50, 0.60])
-        } else {
-            [U16::new(0); 4]
-        },
-        in_mid_weight_fp16: fp16_arr([0.22, -0.18, 0.24, -0.16]),
-        in_side_weight_fp16: fp16_arr([0.06, -0.05, 0.05, -0.04]),
-        lru_stereo_link_fp16: fp16_arr([0.15; 4]),
-        lru_duhem_gamma_fp16: fp16_arr([0.50; 4]),
-        lru_signed_mix_fp16: fp16_arr([0.60; 4]),
-        glu_mix_fp16: fp16_arr([0.10, -0.08, 0.08, -0.06]),
-        rect_sign_mask: U16::new(0b0101),
-        ..CoreQuadWire::new_zeroed()
+fn make_strip(idx: usize) -> SonaV5AtomicStripWire {
+    let mut s = SonaV5AtomicStripWire::identity();
+    let scale = 0.25 * (idx as f32);
+    s.w_in_mid_fp16 = fp16_arr([0.22, -0.18, 0.24, -0.16]);
+    s.w_in_side_fp16 = fp16_arr([0.06, -0.05, 0.05, -0.04]);
+    s.stages_l[0].log2_fc_hz = le_f32([8.0 + scale, 9.0 + scale, 10.0 + scale, 11.0 + scale]);
+    s.stages_l[0].k_fp16 = fp16_arr([0.70, 0.75, 0.80, 0.85]);
+    s.stages_l[0].c_lp_fp16 = fp16_arr([0.35, 0.30, 0.25, 0.20]);
+    s.stages_l[0].c_bp_fp16 = fp16_arr([0.20, 0.25, 0.20, 0.15]);
+    s.stages_l[0].c_u_fp16 = fp16_arr([0.20, 0.18, 0.20, 0.22]);
+    s.stages_d[0].tau_rel_inv_hz = le_f32([50.0, 60.0, 70.0, 80.0]);
+    s.stages_d[0].tau_atk_inv_hz = le_f32([500.0, 600.0, 700.0, 800.0]);
+    s.stages_d[0].stereo_link_fp16 = fp16_arr([0.15; 4]);
+    s.stages_s[0].drive_fp16 = fp16_arr([0.30, 0.34, 0.28, 0.32]);
+    s.stages_s[0].wf_mix_fp16 = fp16_arr([0.04; 4]);
+    s.stages_s[0].lin_mix_fp16 = [U16::new(0); 4];
+    s.stages_s[0].rect_sign_mask = U16::new(0b0101);
+    for l in 0..4 {
+        s.w_ro_lr_f32[0][l] = F32::new(0.04);
+        s.w_ro_lr_f32[1][l] = F32::new(0.035);
+        s.w_ro_lr_f32[0][16 + l] = F32::new(0.04);
+        s.w_ro_lr_f32[1][16 + l] = F32::new(0.035);
     }
+    s
 }
 
-fn make_front_svf(slot: usize) -> FrontSvfWire {
-    let scale = 1.0 + 0.1 * (slot as f32);
-    FrontSvfWire {
-        front_svf_g: le_f32([0.12 * scale, 0.24 * scale, 0.42 * scale, 0.65 * scale]),
-        front_svf_k_fp16: fp16_arr([0.65, 0.72, 0.78, 0.85]),
-        front_c_lp_fp16: fp16_arr([0.35, 0.25, -0.20, 0.15]),
-        front_c_bp_fp16: fp16_arr([0.20, -0.25, 0.30, 0.18]),
-        front_c_u_fp16: fp16_arr([0.45, 0.55, 0.60, 0.50]),
-    }
-}
-
-fn make_tile(t: usize) -> SonaInterBlockTilePairWire {
-    let mut tile = SonaInterBlockTilePairWire::new_zeroed();
-    let sign = if (t & 1) == 0 { 1.0_f32 } else { -1.0_f32 };
-    for k in 0..4 {
-        tile.w_odd_4x4[k][k] = F32::new(0.035 * sign);
-        tile.w_even_4x4_fp16[k][k] = fp16_val(0.015 * sign);
-        tile.w_lru_4x4_fp16[k][k] = fp16_val(0.012 * sign);
-    }
-    tile
-}
-
-fn make_crossbar() -> SonaCrossbarBlockWire {
-    let mut blk = SonaCrossbarBlockWire::new_zeroed();
-    for q in 0..10 {
-        for l in 0..4 {
-            blk.op_p_to_core_fp16[q][l] = fp16_val(0.05);
-            blk.phasor_to_core_fp16[q][l] = fp16_val(-0.04);
-        }
-    }
-    for i in 0..16 {
-        blk.opt_to_lr_fp16[i] = [fp16_val(0.02), fp16_val(-0.02)];
-    }
-    blk.phasor_stereo_phase_fp16[0..4].copy_from_slice(&fp16_arr([0.2, 0.5, 0.8, 1.1]));
-    blk
-}
-
-fn make_kautz() -> KautzSoaBlockWire {
-    KautzSoaBlockWire {
-        r_low: le_f32([0.68, 0.72, 0.76, 0.80]),
-        onset_delay_samp: [0, 2, 4, 6].map(U16::new),
-        c_cross_fp16: fp16_arr([0.04, 0.05, 0.04, 0.06]),
-        theta: le_f32([0.14, 0.30, 0.48, 0.70]),
-        b_gamma: le_f32([0.08, 0.07, 0.06, 0.05]),
-        c_re_l: le_f32([0.025, -0.018, 0.015, -0.012]),
-        c_im_l: le_f32([0.010, 0.014, -0.011, 0.009]),
-        c_re_r: le_f32([0.022, 0.016, -0.014, 0.011]),
-        c_im_r: le_f32([-0.012, 0.011, 0.013, -0.008]),
-    }
+fn make_l_modal() -> LModalSvfQuadWire {
+    let mut m = LModalSvfQuadWire::new_zeroed();
+    m.log2_fc_hz = le_f32([9.0, 10.0, 11.0, 12.0]);
+    m.k_fp16 = fp16_arr([0.4, 0.5, 0.6, 0.7]);
+    m.onset_delay_samp_48k = [0, 2, 4, 6].map(U16::new);
+    m.c_cross_fp16 = fp16_arr([0.04, 0.05, 0.04, 0.06]);
+    m.b_gamma = le_f32([0.08, 0.07, 0.06, 0.05]);
+    m.w_lp_l = le_f32([0.025, -0.018, 0.015, -0.012]);
+    m.w_bp_l = le_f32([0.010, 0.014, -0.011, 0.009]);
+    m.w_lp_r = le_f32([0.022, 0.016, -0.014, 0.011]);
+    m.w_bp_r = le_f32([-0.012, 0.011, 0.013, -0.008]);
+    m
 }
 
 fn make_quad(q: usize) -> TransportQuadWire {
@@ -171,156 +121,59 @@ fn make_quad(q: usize) -> TransportQuadWire {
     }
 }
 
-fn fill_ro(words: &mut [U16], lanes: usize, write_tail_gains: bool) {
-    let wc = lanes * 12;
-    for l in 0..lanes {
-        let b = l * 12;
-        words[b] = fp16_val(0.04);
-        words[b + 1] = fp16_val(0.035);
-        words[b + 4] = fp16_val(0.03);
-        words[b + 5] = fp16_val(0.025);
-        words[b + 6] = fp16_val(0.04);
-        words[b + 7] = fp16_val(0.035);
-        words[b + 10] = fp16_val(0.03);
-        words[b + 11] = fp16_val(0.025);
-    }
-    if write_tail_gains {
-        for i in 0..8 {
-            words[wc + i] = fp16_val(if i == 4 || i == 5 { 0.5 } else { 0.1 });
-        }
-    }
-}
-
-fn build_bench_ultra_fixture(active_front_svf: bool) -> Vec<u8> {
+fn build_bench_ultra_fixture(_active_front_svf: bool) -> Vec<u8> {
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
-    let meta = SONA_META_SENSORY_QUAD | SONA_META_TRANSPORT_TAP_GAINS | SONA_META_TRANSPORT_LFO;
-    a0.crossbar.pipeline_flags = U32::new(PIPE_CANONICAL_V4_SONA);
-    a0.crossbar.sona_meta_flags = U32::new(meta);
-    a0.crossbar.sense_svf_g = le_f32([0.08, 0.18, 0.35, 0.62]);
-    a0.crossbar.sense_lru_alpha_rel = le_f32([0.92, 0.94, 0.96, 0.97]);
-    a0.crossbar.sense_lru_alpha_atk = le_f32([0.20, 0.25, 0.30, 0.35]);
-    a0.crossbar.sense_in_l_fp16 = fp16_arr([0.5; 4]);
-    a0.crossbar.sense_in_r_fp16 = fp16_arr([0.5; 4]);
-    a0.crossbar.sense_tone_lp_fp16 = fp16_arr([0.6; 4]);
-    a0.crossbar.sense_tone_bp_fp16 = fp16_arr([0.3; 4]);
-    a0.crossbar.sense_tone_hp_fp16 = fp16_arr([0.2; 4]);
-    a0.crossbar.sense_vca_w_fp16 = fp16_arr([-0.10; 4]);
-    a0.crossbar.crossbar_op_gains_fp16 = fp16_arr([0.12, 0.08]);
-    a0.crossbar.cell_desc.tier_flags = U16::new(0x000F);
-    a0.crossbar.cell_desc.oversample_factor = U16::new(2);
-    a0.crossbar.cell_desc.cell_flags = U32::new(meta);
-    a0.crossbar.carrier_basis_w_fp16 = [fp16_arr([0.1; 4]); 3];
-    a0.crossbar.op_n_pre_base = OpNPreBaseWire {
-        gamma_bc: F32::new(0.05),
-        zoh_hold_depth: F32::new(0.04),
-        beta_q_fp16: fp16_val(0.08),
-        kappa_h_fp16: fp16_val(0.0),
-    };
-    a0.crossbar.phasor_freq_hz = le_f32([1.5, 3.0, 5.0, 7.0]);
-    a0.core_quads = core::array::from_fn(make_core_quad);
-    a0.tiles = core::array::from_fn(make_tile);
-    if active_front_svf {
-        a0.front_svf_lite = make_front_svf(0);
-    }
-    a0.conv_fir_lite.fir_l[0] = F32::new(0.5);
-    a0.conv_fir_lite.fir_r[0] = F32::new(0.5);
-    a0.conv_kautz_lite = [make_kautz(), make_kautz()];
+    let meta = SONA_META_OS2X
+        | SONA_META_GRA_CONTROL_BUS
+        | SONA_META_TRANSPORT_TAP_GAINS
+        | SONA_META_TRANSPORT_LFO;
+    a0.meta_and_pooled_pq.pipeline_flags = U32::new(PIPE_CANONICAL_V5_SONA);
+    a0.meta_and_pooled_pq.sona_meta_flags = U32::new(meta);
+    a0.meta_and_pooled_pq.crossbar_op_gains_fp16 = fp16_arr([0.12, 0.08]);
+    a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x000F);
+    a0.meta_and_pooled_pq.cell_desc.oversample_factor = U16::new(2);
+    a0.meta_and_pooled_pq.cell_desc.cell_flags = U32::new(meta);
+    a0.meta_and_pooled_pq.carrier_basis_w_fp16 = [fp16_arr([0.1; 4]); 3];
+    a0.meta_and_pooled_pq.quantizer.gamma_bc = F32::new(0.05);
+    a0.meta_and_pooled_pq.quantizer.zoh_rate_hz = F32::new(46_080.0);
+    a0.meta_and_pooled_pq.quantizer.beta_q_fp16 = fp16_val(0.08);
+    a0.meta_and_pooled_pq.phasor_freq_hz = le_f32([1.5, 3.0, 5.0, 7.0]);
+    a0.meta_and_pooled_pq.g_di_lr = le_f32([0.5, 0.5]);
+    a0.strip_0 = make_strip(0);
+    a0.t_dense_lite.fir_l[0] = F32::new(0.5);
+    a0.t_dense_lite.fir_r[0] = F32::new(0.5);
+    a0.l_modal_lite = [make_l_modal(), make_l_modal()];
     a0.transport_lite = make_quad(0);
-    a0.linear_readout_lite.pre_conv_u_gain = le_f32([0.1, 0.1]);
-    a0.linear_readout_lite.direct_s2_u_gain = le_f32([0.5, 0.5]);
-    fill_ro(&mut a0.linear_readout_lite.w_ro_fp16[..192], 16, false);
-    a0.control_bus_lite.lfo_dphi_train = le_f32([0.004, 0.008]);
-    a0.control_bus_lite.tank_dry_mix_fp16 = fp16_val(0.5);
-    a0.control_bus_lite.cp1_dir.cp1_dir_count = U16::new(2);
-    a0.control_bus_lite.cp1_dir.entries[0] = [0, 1, 0xFF];
-    a0.control_bus_lite.cp1_dir.entries[1] = [1, 1, 0xFF];
-    for f in 0..4 {
-        for d in 0..4 {
-            let sign = if (f + d) % 2 == 0 { 1.0 } else { -1.0 };
-            a0.control_bus_lite.u_int_base[f][d] = F32::new(sign * (0.015 + 0.002 * d as f32));
-        }
-    }
-    for i in 0..13 {
-        let off = i * 4;
-        a0.control_bus_lite.gra_lite[off..off + 4].copy_from_slice(F32::new(0.1).as_bytes());
-        a0.control_bus_lite.gra_lite[52 + off..56 + off].copy_from_slice(F32::new(0.08).as_bytes());
-    }
+
+    let mut gra = GraBaseWeights::zeros(GraTierProfile::Ultra);
+    gra.active = true;
+    gra.xi_dim = 4;
+    gra.w_in[0][0] = 0.05;
+    gra.w_num[1][0] = 0.5;
+    gra.v_proto[1][0] = 0.015;
+    gra.dyn_gate.w_lfo_base = [0.25, 0.25, 0.0, 0.0];
+    gra.dyn_gate.dyn_to_out[0][0] = 0.015;
+    gra.enforce_anchor_invariant();
+    a0.control_bus = ControlBusV5Wire::from_gra_weights(&gra, [1.5, 3.0, 0.0, 0.0], [0.0; 4], 0.5)
+        .expect("encode bench control_bus");
 
     let mut a1 = Arena1FullDeltaWire::new_zeroed();
-    a1.core_quads = [make_core_quad(4), make_core_quad(5)];
-    a1.tiles = core::array::from_fn(|t| make_tile(5 + t));
-    if active_front_svf {
-        a1.front_svf_full = make_front_svf(1);
-    }
-    a1.crossbar_full = make_crossbar();
-    a1.conv_kautz_full = make_kautz();
+    a1.strip_1 = make_strip(1);
+    a1.l_modal_full = [make_l_modal(), make_l_modal()];
     a1.transport_full = make_quad(1);
-    fill_ro(&mut a1.linear_readout_full.w_ro_and_mods_fp16, 24, true);
 
     let mut a2 = Arena2ProDeltaWire::new_zeroed();
-    a2.core_quads = [make_core_quad(6), make_core_quad(7)];
-    a2.tiles = core::array::from_fn(|t| make_tile(13 + t));
-    a2.crossbar_pro = make_crossbar();
-    a2.conv_kautz_pro = [make_kautz(), make_kautz(), make_kautz()];
-    a2.transport_pro[0] = make_quad(2);
-    fill_ro(&mut a2.linear_readout_pro.w_ro_and_mods_fp16, 32, true);
+    a2.strips_pro = [make_strip(2), make_strip(3)];
+    a2.l_modal_pro = [make_l_modal(), make_l_modal()];
+    a2.transport_pro = make_quad(2);
 
     let mut a3 = Arena3UltraDeltaWire::new_zeroed();
-    a3.core_quads = [make_core_quad(8), make_core_quad(9)];
-    a3.tiles = core::array::from_fn(|t| make_tile(24 + t));
-    if active_front_svf {
-        a3.front_svf_ultra = make_front_svf(2);
-    }
-    a3.crossbar_ultra = make_crossbar();
-    a3.conv_kautz_ultra = [make_kautz(), make_kautz()];
-    a3.transport_ultra[0] = make_quad(3);
-    fill_ro(&mut a3.linear_readout_ultra.w_ro_and_mods_fp16, 40, true);
-
-    for f in 0..4 {
-        for d in 0..4 {
-            let sign = if (f + d) % 2 == 0 { 1.0 } else { -1.0 };
-            a3.control_bus_ultra_delta.u_int_ultra[f][d] = F32::new(sign * 0.01);
-        }
-    }
-    for i in 0..12 {
-        let off = i * 4;
-        a3.control_bus_ultra_delta.gra_ultra_delta[off..off + 4]
-            .copy_from_slice(F32::new(0.04).as_bytes());
-        a3.control_bus_ultra_delta.gra_ultra_delta[48 + off..52 + off]
-            .copy_from_slice(F32::new(0.03).as_bytes());
-    }
-    for idx in 0..160 {
-        let code = if idx % 2 == 0 { 0x2C00 } else { 0x2800 };
-        a3.control_bus_ultra_delta.stage_latent_ctrl_ultra_fp16[idx] = U16::new(code);
-    }
+    a3.strips_ultra = [make_strip(4), make_strip(5), make_strip(6), make_strip(7)];
+    a3.l_modal_ultra = [make_l_modal(), make_l_modal()];
+    a3.transport_ultra = make_quad(3);
 
     let c0 = ControlClampDescriptor::range(0.0, 1.0, 0.5, 2, [0.0; 3]).to_wire();
     let c1 = ControlClampDescriptor::range(0.0, 1.0, 0.5, 2, [0.0; 3]).to_wire();
-
-    let mut base_gra = GraBaseWeights::zeros(GraTierProfile::Lite);
-    base_gra.active = true;
-    base_gra.xi_dim = 2;
-    base_gra.w_in[0][0] = 0.05;
-    base_gra.w_num[1][0] = 0.5;
-    base_gra.v_proto[1][0] = 0.01;
-    base_gra.dyn_gate.w_lfo_base = [0.25, 0.25, 0.0, 0.0];
-    base_gra.dyn_gate.dyn_to_out[0][0] = 0.01;
-    base_gra.enforce_anchor_invariant();
-
-    let mut ultra_gra = GraUltraWeights::zeros(GraTierProfile::Ultra);
-    ultra_gra.active = true;
-    ultra_gra.xi_dim = 2;
-    ultra_gra.w_in[0][0] = 0.05;
-    ultra_gra.w_num[1][0] = 0.5;
-    ultra_gra.v_proto[1][0] = 0.015;
-    ultra_gra.dyn_gate.w_lfo_base = [0.25, 0.25, 0.0, 0.0];
-    ultra_gra.dyn_gate.dyn_to_out[0][0] = 0.015;
-    ultra_gra.enforce_anchor_invariant();
-
-    let mut gra_stream = vec![0_u8; 8_192];
-    let gra_len =
-        encode_overflow_gra_stream_into(Some(&base_gra), Some(&ultra_gra), &mut gra_stream)
-            .expect("encode bench gra");
 
     encode_dnam_bin(&DnamBinBuildInput {
         reference_sample_rate_hz: 48_000,
@@ -331,13 +184,10 @@ fn build_bench_ultra_fixture(active_front_svf: bool) -> Vec<u8> {
         declared_max_delay_48k: 200,
         dc_blocker_pole_5hz: TANK_DC_BLOCKER_48K_F32,
         tail_time_ms: 1_000.0,
-        ro_pole_48k: 0.995,
         switch_xfade_samples: 64,
         content_hash_prefix: [1, 2, 3, 4, 5, 6, 7, 8],
         controls: &[c0, c1],
-        cp1_overflow: &gra_stream[..gra_len],
         tsyn: &[],
-        cext: None,
         arena0: &a0,
         arena1: Some(&a1),
         arena2: Some(&a2),

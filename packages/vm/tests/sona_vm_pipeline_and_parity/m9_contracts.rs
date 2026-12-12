@@ -22,54 +22,39 @@ use dnam_vm::{
 };
 
 use super::helpers::{
-    assert_finite_non_silent, build_full_pipeline_ultra_fixture, fp16_arr, fp16_val, le_f32,
-    make_core_quad, make_transport_quad, stereo_test_signal,
+    assert_finite_non_silent, build_full_pipeline_ultra_fixture, encode_lite_fixture, fp16_arr,
+    fp16_val, le_f32, make_strip, make_transport_quad, stereo_test_signal,
 };
 
 fn build_zero_crossbar_lite_full_fixture() -> Vec<u8> {
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
-    a0.crossbar.sona_meta_flags = U32::new(0);
-    a0.crossbar.cell_desc.cell_flags = U32::new(0);
-    a0.crossbar.cell_desc.tier_flags = U16::new(0x0003);
-    a0.crossbar.cell_desc.oversample_factor = U16::new(2);
-    a0.crossbar.phasor_freq_hz = [
-        F32::new(110.0),
-        F32::new(220.0),
-        F32::new(330.0),
-        F32::new(440.0),
-    ];
-    a0.crossbar.crossbar_op_gains_fp16 = [U16::new(0); 2];
-    a0.crossbar.carrier_basis_w_fp16 = [[U16::new(0); 4]; 3];
+    a0.meta_and_pooled_pq.sona_meta_flags = U32::new(0);
+    a0.meta_and_pooled_pq.cell_desc.cell_flags = U32::new(0);
+    a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x0003);
+    a0.meta_and_pooled_pq.cell_desc.oversample_factor = U16::new(2);
+    a0.meta_and_pooled_pq.phasor_freq_hz = le_f32([110.0, 220.0, 330.0, 440.0]);
+    a0.meta_and_pooled_pq.crossbar_op_gains_fp16 = [U16::new(0); 2];
+    a0.meta_and_pooled_pq.carrier_basis_w_fp16 = [[U16::new(0); 4]; 3];
+    a0.meta_and_pooled_pq.g_di_lr = le_f32([0.4, 0.4]);
 
-    let mut quad = make_core_quad(0);
-    quad.svf_g = [F32::new(0.32); 4];
-    quad.svf_k_fp16 = fp16_arr([0.707; 4]);
-    quad.lru_alpha_rel = [F32::new(0.25); 4];
-    quad.lru_alpha_atk = [F32::new(0.99); 4];
-    quad.in_mid_weight_fp16 = fp16_arr([0.45, 0.35, 0.25, 0.15]);
-    quad.c_lp_fp16 = fp16_arr([0.5; 4]);
-    quad.c_u_fp16 = fp16_arr([1.0; 4]);
-    quad.c_kbp_fp16 = [U16::new(0); 4];
-    quad.wavefolder_mix_fp16 = fp16_arr([0.04; 4]);
-    quad.svf_k_nl_fp16 = [U16::new(0); 4];
-    a0.core_quads = [quad; 4];
+    let mut strip = make_strip(0);
+    strip.w_in_mid_fp16 = fp16_arr([0.45, 0.35, 0.25, 0.15]);
+    strip.stages_l[0].c_lp_fp16 = fp16_arr([0.5; 4]);
+    strip.stages_l[0].c_u_fp16 = fp16_arr([1.0; 4]);
+    strip.stages_s[0].wf_mix_fp16 = fp16_arr([0.04; 4]);
+    a0.strip_0 = strip;
 
-    a0.conv_fir_lite.fir_l[0] = F32::new(0.8);
-    a0.conv_fir_lite.fir_r[0] = F32::new(0.8);
+    a0.t_dense_lite.fir_l[0] = F32::new(0.8);
+    a0.t_dense_lite.fir_r[0] = F32::new(0.8);
     a0.transport_lite = make_transport_quad(0);
     a0.transport_lite.delay_samples = [F32::new(12.0); 4];
     a0.transport_lite.g_loop = F32::new(0.20);
-    a0.control_bus_lite.tank_dry_mix_fp16 = U16::new(f32_to_fp16(1.0));
-    a0.linear_readout_lite.direct_s2_u_gain = [F32::new(0.4), F32::new(0.4)];
-    for idx in 0..16 {
-        a0.linear_readout_lite.w_ro_fp16[idx * 12 + 4] = U16::new(f32_to_fp16(0.25));
-        a0.linear_readout_lite.w_ro_fp16[idx * 12 + 5] = U16::new(f32_to_fp16(0.25));
-    }
+    a0.control_bus.tank_dry_mix_fp16 = U16::new(f32_to_fp16(1.0));
 
     let mut a1 = Arena1FullDeltaWire::new_zeroed();
-    a1.core_quads = [quad; 2];
-    a1.conv_fir_full.fir_l[0] = F32::new(0.2);
-    a1.conv_fir_full.fir_r[0] = F32::new(0.2);
+    a1.strip_1 = strip;
+    a1.t_dense_full.fir_l[0] = F32::new(0.2);
+    a1.t_dense_full.fir_r[0] = F32::new(0.2);
     a1.transport_full = make_transport_quad(1);
     a1.transport_full.delay_samples = [F32::new(16.0); 4];
     a1.transport_full.g_loop = F32::new(0.15);
@@ -84,13 +69,10 @@ fn build_zero_crossbar_lite_full_fixture() -> Vec<u8> {
         declared_max_delay_48k: 120,
         dc_blocker_pole_5hz: TANK_DC_BLOCKER_48K_F32,
         tail_time_ms: 0.0,
-        ro_pole_48k: 0.99,
         switch_xfade_samples: 0,
         content_hash_prefix: [0; 8],
         controls: &[],
-        cp1_overflow: &[],
         tsyn: &[],
-        cext: None,
         arena0: &a0,
         arena1: Some(&a1),
         arena2: None,
@@ -484,15 +466,15 @@ fn test_retained_quad_write_lock_sync_across_tier_downgrade_and_upgrade() {
 #[test]
 fn test_deterministic_live_and_master_null_identity_across_control_windows() {
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
-    a0.core_quads[0] = make_core_quad(0);
-    a0.conv_fir_lite.fir_l[0] = F32::new(0.8);
-    a0.conv_fir_lite.fir_r[0] = F32::new(0.8);
+    a0.strip_0 = make_strip(0);
+    a0.t_dense_lite.fir_l[0] = F32::new(0.8);
+    a0.t_dense_lite.fir_r[0] = F32::new(0.8);
     a0.transport_lite = make_transport_quad(0);
-    a0.linear_readout_lite.direct_s2_u_gain = [F32::new(0.5), F32::new(0.5)];
-    a0.control_bus_lite.tank_dry_mix_fp16 = U16::new(f32_to_fp16(1.0));
-    a0.control_bus_lite.lfo_dphi_train = [F32::new(0.05), F32::new(0.03)];
+    a0.meta_and_pooled_pq.g_di_lr = le_f32([0.5, 0.5]);
+    a0.control_bus.tank_dry_mix_fp16 = U16::new(f32_to_fp16(1.0));
+    a0.control_bus.lfo_base_hz = le_f32([2.4, 1.5, 0.0, 0.0]);
 
-    let bin = super::helpers::encode_lite_fixture(&a0, DNBN_FLAG_STEREO_OUT, 0.99, &[], None);
+    let bin = encode_lite_fixture(&a0, DNBN_FLAG_STEREO_OUT, &[]);
     let (in_l, in_r) = stereo_test_signal(128, 19);
     let (mut ol_a, mut or_a) = ([0.0_f32; 128], [0.0_f32; 128]);
     let (mut ol_b, mut or_b) = ([0.0_f32; 128], [0.0_f32; 128]);
@@ -535,25 +517,14 @@ fn test_deterministic_live_and_master_null_identity_across_control_windows() {
 
 fn build_wdw_core_conv_transport_multi_tier_bin(stereo_out: bool) -> Vec<u8> {
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
-    a0.crossbar.cell_desc.tier_flags = U16::new(0x0007);
-    a0.crossbar.cell_desc.oversample_factor = U16::new(2);
-    let q_core = make_core_quad(0);
-    let mut q_linear = q_core;
-    q_linear.svf_k_nl_fp16 = [U16::new(0); 4];
-    q_linear.c_kbp_fp16 = [U16::new(0); 4];
-    a0.core_quads = [q_core, q_linear, q_linear, q_linear];
-    a0.conv_fir_lite.fir_l[0] = F32::new(0.70);
-    a0.conv_fir_lite.fir_r[0] = F32::new(0.65);
-    a0.conv_fir_lite.fir_l[1] = F32::new(0.15);
-    a0.conv_fir_lite.fir_r[1] = F32::new(-0.10);
-    a0.linear_readout_lite.pre_conv_u_gain = le_f32([0.45, 0.40]);
-    a0.linear_readout_lite.direct_s2_u_gain = le_f32([0.75, 0.70]);
-    for lane in 0..16 {
-        a0.linear_readout_lite.w_ro_fp16[lane * 12] = fp16_val(0.12);
-        a0.linear_readout_lite.w_ro_fp16[lane * 12 + 1] = fp16_val(0.10);
-        a0.linear_readout_lite.w_ro_fp16[lane * 12 + 6] = fp16_val(0.18);
-        a0.linear_readout_lite.w_ro_fp16[lane * 12 + 7] = fp16_val(0.16);
-    }
+    a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x0007);
+    a0.meta_and_pooled_pq.cell_desc.oversample_factor = U16::new(2);
+    a0.meta_and_pooled_pq.g_di_lr = le_f32([0.75, 0.70]);
+    a0.strip_0 = make_strip(0);
+    a0.t_dense_lite.fir_l[0] = F32::new(0.70);
+    a0.t_dense_lite.fir_r[0] = F32::new(0.65);
+    a0.t_dense_lite.fir_l[1] = F32::new(0.15);
+    a0.t_dense_lite.fir_r[1] = F32::new(-0.10);
     a0.transport_lite.delay_samples = le_f32([12.0, 16.0, 20.0, 24.0]);
     a0.transport_lite.g_loop = F32::new(0.7);
     a0.transport_lite.r_dc = F32::new(TANK_DC_BLOCKER_48K_F32);
@@ -561,45 +532,23 @@ fn build_wdw_core_conv_transport_multi_tier_bin(stereo_out: bool) -> Vec<u8> {
     a0.transport_lite.input_gains_fp16 = fp16_arr([0.5, 0.4, -0.35, 0.3]);
     a0.transport_lite.wet_tap_l_fp16 = fp16_arr([0.4, -0.25, 0.3, 0.2]);
     a0.transport_lite.wet_tap_r_fp16 = fp16_arr([-0.25, 0.45, 0.2, 0.3]);
-    a0.control_bus_lite.tank_dry_mix_fp16 = fp16_val(0.6);
+    a0.control_bus.tank_dry_mix_fp16 = fp16_val(0.6);
 
     let mut a1 = Arena1FullDeltaWire::new_zeroed();
-    a1.core_quads = [make_core_quad(4), make_core_quad(5)];
-    a1.conv_fir_full.fir_l[0] = F32::new(0.20);
-    a1.conv_fir_full.fir_r[0] = F32::new(0.18);
+    a1.strip_1 = make_strip(1);
+    a1.t_dense_full.fir_l[0] = F32::new(0.20);
+    a1.t_dense_full.fir_r[0] = F32::new(0.18);
     a1.transport_full = make_transport_quad(1);
     a1.transport_full.g_loop = F32::new(0.7);
-    for l in 0..24 {
-        a1.linear_readout_full.w_ro_and_mods_fp16[l * 12] = fp16_val(0.08);
-        a1.linear_readout_full.w_ro_and_mods_fp16[l * 12 + 1] = fp16_val(0.07);
-        a1.linear_readout_full.w_ro_and_mods_fp16[l * 12 + 6] = fp16_val(0.12);
-        a1.linear_readout_full.w_ro_and_mods_fp16[l * 12 + 7] = fp16_val(0.11);
-    }
-    let tail1 = 24 * 12;
-    a1.linear_readout_full.w_ro_and_mods_fp16[tail1] = fp16_val(0.35);
-    a1.linear_readout_full.w_ro_and_mods_fp16[tail1 + 1] = fp16_val(0.32);
-    a1.linear_readout_full.w_ro_and_mods_fp16[tail1 + 4] = fp16_val(0.55);
-    a1.linear_readout_full.w_ro_and_mods_fp16[tail1 + 5] = fp16_val(0.50);
 
     let mut a2 = Arena2ProDeltaWire::new_zeroed();
-    a2.core_quads = [make_core_quad(6), make_core_quad(7)];
-    a2.conv_fir_pro.fir_l[0] = F32::new(0.15);
-    a2.conv_fir_pro.fir_r[0] = F32::new(-0.12);
-    a2.transport_pro[0] = make_transport_quad(2);
-    a2.transport_pro[0].g_loop = F32::new(0.7);
-    a2.transport_pro[0].wet_tap_l_fp16 = fp16_arr([0.35, -0.2, 0.25, 0.15]);
-    a2.transport_pro[0].wet_tap_r_fp16 = fp16_arr([-0.2, 0.38, 0.15, 0.22]);
-    for l in 0..32 {
-        a2.linear_readout_pro.w_ro_and_mods_fp16[l * 12] = fp16_val(0.06);
-        a2.linear_readout_pro.w_ro_and_mods_fp16[l * 12 + 1] = fp16_val(0.05);
-        a2.linear_readout_pro.w_ro_and_mods_fp16[l * 12 + 6] = fp16_val(0.09);
-        a2.linear_readout_pro.w_ro_and_mods_fp16[l * 12 + 7] = fp16_val(0.08);
-    }
-    let tail2 = 32 * 12;
-    a2.linear_readout_pro.w_ro_and_mods_fp16[tail2] = fp16_val(0.30);
-    a2.linear_readout_pro.w_ro_and_mods_fp16[tail2 + 1] = fp16_val(0.28);
-    a2.linear_readout_pro.w_ro_and_mods_fp16[tail2 + 4] = fp16_val(0.45);
-    a2.linear_readout_pro.w_ro_and_mods_fp16[tail2 + 5] = fp16_val(0.42);
+    a2.strips_pro = [make_strip(2), make_strip(3)];
+    a2.t_dense_pro.fir_l[0] = F32::new(0.15);
+    a2.t_dense_pro.fir_r[0] = F32::new(-0.12);
+    a2.transport_pro = make_transport_quad(2);
+    a2.transport_pro.g_loop = F32::new(0.7);
+    a2.transport_pro.wet_tap_l_fp16 = fp16_arr([0.35, -0.2, 0.25, 0.15]);
+    a2.transport_pro.wet_tap_r_fp16 = fp16_arr([-0.2, 0.38, 0.15, 0.22]);
 
     encode_dnam_bin(&DnamBinBuildInput {
         reference_sample_rate_hz: 48_000,
@@ -610,13 +559,10 @@ fn build_wdw_core_conv_transport_multi_tier_bin(stereo_out: bool) -> Vec<u8> {
         declared_max_delay_48k: 128,
         dc_blocker_pole_5hz: TANK_DC_BLOCKER_48K_F32,
         tail_time_ms: 250.0,
-        ro_pole_48k: 0.99,
         switch_xfade_samples: 48,
         content_hash_prefix: [9; 8],
         controls: &[],
-        cp1_overflow: &[],
         tsyn: &[],
-        cext: None,
         arena0: &a0,
         arena1: Some(&a1),
         arena2: Some(&a2),

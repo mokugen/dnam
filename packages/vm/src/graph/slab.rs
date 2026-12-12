@@ -74,7 +74,7 @@ mod tests {
     #[cfg(feature = "alloc")]
     use crate::bin::{Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire};
     use crate::bin::{DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, DnamBinView, encode_dnam_bin_into};
-    use crate::control::{ControlBusBacking, ControlClampDescriptor, Cp1ContributorSlot};
+    use crate::control::{ControlBusBacking, ControlClampDescriptor};
     #[cfg(feature = "alloc")]
     use crate::math::ScalarBackend;
     use crate::math::{DefaultMathBackend, f32_to_fp16};
@@ -88,18 +88,16 @@ mod tests {
         let mut a0 = DnamBinBuildInput::default_arena0_lite();
         a0.transport_lite.delay_samples = [12.0, 17.0, 23.0, 31.0].map(F32::new);
         a0.transport_lite.g_loop = F32::new(0.4);
-        a0.control_bus_lite.tank_dry_mix_fp16 = U16::new(f32_to_fp16(1.0));
+        a0.control_bus.tank_dry_mix_fp16 = U16::new(f32_to_fp16(1.0));
         a0.transport_lite.input_gains_fp16 = [0.25; 4].map(|v| U16::new(f32_to_fp16(v)));
         a0.transport_lite.wet_tap_l_fp16 = [0.25; 4].map(|v| U16::new(f32_to_fp16(v)));
         a0.transport_lite.wet_tap_r_fp16 = [0.25; 4].map(|v| U16::new(f32_to_fp16(v)));
-        a0.linear_readout_lite.direct_s2_u_gain = [F32::new(1.0), F32::new(1.0)];
-        a0.core_quads[0].in_mid_weight_fp16 =
-            [0.5, 0.25, 0.0, 0.0].map(|v| U16::new(f32_to_fp16(v)));
-        a0.core_quads[0].svf_g = [0.2; 4].map(F32::new);
-        a0.core_quads[0].svf_k_fp16 = [U16::new(f32_to_fp16(0.7)); 4];
-        a0.core_quads[0].c_u_fp16 = [U16::new(f32_to_fp16(1.0)); 4];
-        a0.linear_readout_lite.w_ro_fp16[6] = U16::new(f32_to_fp16(0.5));
-        a0.linear_readout_lite.w_ro_fp16[7] = U16::new(f32_to_fp16(0.5));
+        a0.meta_and_pooled_pq.g_di_lr = [F32::new(1.0), F32::new(1.0)];
+        a0.strip_0.w_in_mid_fp16 = [0.5, 0.25, 0.0, 0.0].map(|v| U16::new(f32_to_fp16(v)));
+        a0.strip_0.stages_l[0].k_fp16 = [U16::new(f32_to_fp16(0.7)); 4];
+        a0.strip_0.stages_l[0].c_u_fp16 = [U16::new(f32_to_fp16(1.0)); 4];
+        a0.strip_0.w_ro_lr_f32[0][16] = F32::new(0.5);
+        a0.strip_0.w_ro_lr_f32[1][16] = F32::new(0.5);
         let input = DnamBinBuildInput {
             reference_sample_rate_hz: 48_000,
             header_flags: DNBN_FLAG_STEREO_OUT,
@@ -109,13 +107,10 @@ mod tests {
             declared_max_delay_48k: 128,
             dc_blocker_pole_5hz: crate::math::TANK_DC_BLOCKER_48K_F32,
             tail_time_ms: 100.0,
-            ro_pole_48k: 0.99,
             switch_xfade_samples: 0,
             content_hash_prefix: [0; 8],
             controls: &[],
-            cp1_overflow: &[],
             tsyn: &[],
-            cext: None,
             arena0: &a0,
             arena1: None,
             arena2: None,
@@ -133,7 +128,6 @@ mod tests {
         clamped: [f32; 1],
         norm: [f32; 1],
         sw: [u8; 1],
-        contrib: [Cp1ContributorSlot; 8],
     }
 
     impl<B: GraphBackend> LiteTestBufs<'_, B> {
@@ -145,7 +139,6 @@ mod tests {
                 clamped: [0.0; 1],
                 norm: [0.0; 1],
                 sw: [0; 1],
-                contrib: [Cp1ContributorSlot::zero(); 8],
             }
         }
     }
@@ -162,7 +155,6 @@ mod tests {
             &mut bufs.clamped,
             &mut bufs.norm,
             &mut bufs.sw,
-            &mut bufs.contrib,
             &[],
         )
         .unwrap();
@@ -257,10 +249,10 @@ mod tests {
     #[test]
     fn test_owned_ultra_hydrate_tier_switch_and_44k1_invariance() {
         let mut a0 = DnamBinBuildInput::default_arena0_lite();
-        a0.crossbar.cell_desc.tier_flags = U16::new(0x000F);
+        a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x000F);
         a0.transport_lite.delay_samples = [24.0, 31.0, 37.0, 43.0].map(F32::new);
-        a0.control_bus_lite.tank_dry_mix_fp16 = U16::new(f32_to_fp16(1.0));
-        a0.linear_readout_lite.direct_s2_u_gain = [F32::new(1.0), F32::new(1.0)];
+        a0.control_bus.tank_dry_mix_fp16 = U16::new(f32_to_fp16(1.0));
+        a0.meta_and_pooled_pq.g_di_lr = [F32::new(1.0), F32::new(1.0)];
         let (a1, a2, a3) = (
             Arena1FullDeltaWire::new_zeroed(),
             Arena2ProDeltaWire::new_zeroed(),
@@ -275,19 +267,16 @@ mod tests {
             declared_max_delay_48k: 128,
             dc_blocker_pole_5hz: crate::math::TANK_DC_BLOCKER_48K_F32,
             tail_time_ms: 100.0,
-            ro_pole_48k: 0.99,
             switch_xfade_samples: 48,
             content_hash_prefix: [0; 8],
             controls: &[],
-            cp1_overflow: &[],
             tsyn: &[],
-            cext: None,
             arena0: &a0,
             arena1: Some(&a1),
             arena2: Some(&a2),
             arena3: Some(&a3),
         };
-        let mut buf = alloc::vec![0_u8; 128 + 30_720];
+        let mut buf = alloc::vec![0_u8; 128 + crate::bin::ARENA3_ULTRA_CUMULATIVE_BYTES + 256];
         let n = encode_dnam_bin_into(&input, &mut buf).unwrap();
         let view = DnamBinView::parse(&buf[..n]).unwrap();
         let mut slab_a =

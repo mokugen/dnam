@@ -1,219 +1,257 @@
-//! Arena `0..=3`, `SonaCrossbarBlockWire`, `TransportQuadWire`, and inline `cp1_dir` validation helpers.
+//! Fail-closed `SONA v5.0` arena header, continuous-time strip/modal/ER/FIR/transport, and
+//! `ControlBusV5Wire` validation (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, `ADR-0030`).
+
+#![forbid(unsafe_code)]
 
 use crate::bin::arena_wire::{
-    Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, CoreQuadWire,
-    PIPE_MAGIC_MASK, PIPE_REQUIRED_SONA_MASK, SONA_META_CONVOLVER_PREFIX_OVERRIDES,
-    SONA_META_CONVOLVER_PREFIX_SKIP_FULL, SONA_META_CONVOLVER_PREFIX_SKIP_PRO,
-    SONA_META_RESERVED_MASK, SonaCrossbarBlockWire, TRANSPORT_FLAG_EXT_F32, TransportQuadWire,
+    Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire,
+    LModalSvfQuadWire, NODE1_MIN_TAU_FB_48K, PIPE_CANONICAL_V5_SONA, SONA_META_RESERVED_MASK,
+    SONA_V5_CELL_VERSION_MAJOR, SONA_V5_CELL_VERSION_MINOR, STRIP_RECT_SIGN_MASK_VALID,
+    SonaV5AtomicStripWire, SonaV5MetaAndPooledPQWire, SparseErBank8Wire, TRANSPORT_FLAG_EXT_F32,
+    TransportQuadWire,
 };
-use crate::bin::header::{
-    DNBN_VERSION_MAJOR, DNBN_VERSION_MINOR, DnamBinRuntimeMetaWire, SONA_CELL_MAGIC,
-};
-use crate::types::{Tier, VmError};
+use crate::bin::header::{DnamBinRuntimeMetaWire, SONA_CELL_MAGIC};
+use crate::math::fp16_to_f32;
+use crate::types::VmError;
 
-fn validate_quad(quad: &TransportQuadWire) -> Result<bool, VmError> {
-    let packed = quad.lfo_lane_src_packed.get();
-    let valid_nibbles = (0..4).all(|k| ((packed >> (k * 4)) & 0x0F) <= 4);
-    if (quad.flags & !TRANSPORT_FLAG_EXT_F32) != 0
-        || quad.reserved != 0
-        || !valid_nibbles
-        || !quad.reserved_v4_ext.iter().all(|v| v.get() == 0)
-    {
-        return Err(VmError::InvalidArenaHeader);
-    }
-    Ok((quad.flags & TRANSPORT_FLAG_EXT_F32) != 0)
-}
-
-fn validate_core_quads_v4(quads: &[CoreQuadWire]) -> Result<(), VmError> {
-    for quad in quads {
-        if (quad.rect_sign_mask.get() & !0x000F) != 0
-            || !quad.reserved_rect_pad.iter().all(|v| v.get() == 0)
-            || !quad
-                .wavefolder_mix_fp16
-                .iter()
-                .all(|v| (v.get() & 0x8000) == 0)
-        {
-            return Err(VmError::InvalidArenaHeader);
-        }
-    }
-    Ok(())
-}
-
-fn validate_linear_blocks_zero_k_nl(quads: &[CoreQuadWire]) -> Result<(), VmError> {
-    for quad in quads {
-        if !quad.svf_k_nl_fp16.iter().all(|v| v.get() == 0)
-            || !quad.c_kbp_fp16.iter().all(|v| v.get() == 0)
-        {
-            return Err(VmError::InvalidArenaHeader);
-        }
-    }
-    Ok(())
-}
-
-fn validate_crossbar_block_reserved(block: &SonaCrossbarBlockWire) -> Result<(), VmError> {
-    if !block.phasor_stereo_phase_fp16[4..8]
-        .iter()
-        .all(|v| v.get() == 0)
-        || !block.crossbar_reserved_fp16.iter().all(|v| v.get() == 0)
-    {
-        return Err(VmError::InvalidArenaHeader);
-    }
-    Ok(())
-}
-
-fn validate_inline_cp1_dir(
-    arena0: &Arena0LiteWire,
-    arena3: Option<&Arena3UltraDeltaWire>,
-    num_controls: usize,
-) -> Result<(), VmError> {
-    let dir_count = arena0.control_bus_lite.cp1_dir.cp1_dir_count.get() as usize;
-    if dir_count > 8 || arena0.control_bus_lite.cp1_dir.flags.get() != 0 {
-        return Err(VmError::InvalidCp1Stream);
-    }
-    let mut base_bytes = 0usize;
-    let mut ultra_bytes = 0usize;
-    for &[c_idx, kl, aux] in &arena0.control_bus_lite.cp1_dir.entries[..dir_count] {
-        let ctrl_kind = (kl >> 4) & 0x0F;
-        let lanes = usize::from(kl & 0x0F);
-        if usize::from(c_idx) >= num_controls || ctrl_kind > 2 || !(1..=3).contains(&lanes) {
-            return Err(VmError::InvalidCp1Stream);
-        }
-        if (ctrl_kind == 1 && lanes != 1) || (ctrl_kind == 2 && usize::from(aux) >= num_controls) {
-            return Err(VmError::InvalidCp1Stream);
-        }
-        base_bytes += 4 * (9 * lanes + 4);
-        if arena3.is_some() {
-            ultra_bytes += 4 * (8 * lanes + 4);
-        }
-    }
-    if base_bytes > arena0.control_bus_lite.gra_lite.len()
-        || ultra_bytes > arena3.map_or(2_432, |a3| a3.control_bus_ultra_delta.gra_ultra_delta.len())
-    {
-        return Err(VmError::InvalidCp1Stream);
-    }
-    Ok(())
-}
-
-/// Cohesive input bundle for validating arena headers, crossbar blocks, quads, and inline `cp1_dir`.
-#[derive(Clone, Copy)]
 pub(in crate::bin::view) struct ArenaValidationInput<'a> {
     pub arena0: &'a Arena0LiteWire,
     pub arena1: Option<&'a Arena1FullDeltaWire>,
     pub arena2: Option<&'a Arena2ProDeltaWire>,
     pub arena3: Option<&'a Arena3UltraDeltaWire>,
-    pub cp1_overflow_empty: bool,
-    pub num_controls: usize,
     pub max_present_tier: usize,
-    pub retained_tier: Tier,
     pub meta: &'a DnamBinRuntimeMetaWire,
 }
 
-pub(in crate::bin::view) fn validate_arena0_and_quads(
-    input: ArenaValidationInput<'_>,
+#[inline]
+fn all_f32_finite(vals: &[zerocopy::byteorder::little_endian::F32]) -> bool {
+    vals.iter().all(|v| v.get().is_finite())
+}
+
+#[inline]
+fn all_fp16_finite(vals: &[zerocopy::byteorder::little_endian::U16]) -> bool {
+    vals.iter().all(|v| fp16_to_f32(v.get()).is_finite())
+}
+
+fn validate_meta_and_pooled_pq(
+    meta_pq: &SonaV5MetaAndPooledPQWire,
+    max_present_tier: usize,
 ) -> Result<(), VmError> {
-    let ArenaValidationInput {
-        arena0,
-        arena1,
-        arena2,
-        arena3,
-        cp1_overflow_empty,
-        num_controls,
-        max_present_tier,
-        retained_tier,
-        meta,
-    } = input;
-    let pipe = arena0.crossbar.pipeline_flags.get();
-    if (pipe & PIPE_MAGIC_MASK) != 0x444E_0000
-        || (pipe & PIPE_REQUIRED_SONA_MASK) != PIPE_REQUIRED_SONA_MASK
-        || (pipe & 0xFF07) != 0
+    let cd = &meta_pq.cell_desc;
+    let expected_tier_mask = (1_u16 << (max_present_tier + 1)) - 1;
+    if cd.magic != SONA_CELL_MAGIC
+        || cd.version_major.get() != SONA_V5_CELL_VERSION_MAJOR
+        || cd.version_minor.get() != SONA_V5_CELL_VERSION_MINOR
+        || (cd.tier_flags.get() & 0x000F) != expected_tier_mask
+        || (cd.tier_flags.get() & !0x000F) != 0
+        || !(cd.oversample_factor.get() == 1 || cd.oversample_factor.get() == 2)
+        || meta_pq.pipeline_flags.get() != PIPE_CANONICAL_V5_SONA
+        || (meta_pq.sona_meta_flags.get() & SONA_META_RESERVED_MASK) != 0
+        || cd.cell_flags.get() != meta_pq.sona_meta_flags.get()
+        || meta_pq.reserved_hdr.iter().any(|&b| b != 0)
+        || meta_pq.reserved_p.iter().any(|&b| b != 0)
+        || meta_pq.reserved_tail.iter().any(|&b| b != 0)
+        || meta_pq.quantizer.reserved.iter().any(|&b| b != 0)
+        || meta_pq.temporal_route.reserved.iter().any(|&b| b != 0)
     {
         return Err(VmError::InvalidArenaHeader);
     }
-    let meta_flags = arena0.crossbar.sona_meta_flags.get();
-    let skip_full = (meta_flags & SONA_META_CONVOLVER_PREFIX_SKIP_FULL) != 0;
-    let skip_pro = (meta_flags & SONA_META_CONVOLVER_PREFIX_SKIP_PRO) != 0;
-    if (meta_flags & SONA_META_RESERVED_MASK) != 0
-        || ((skip_full || skip_pro) && (meta_flags & SONA_META_CONVOLVER_PREFIX_OVERRIDES) == 0)
-        || (skip_pro && !skip_full)
+    if !all_f32_finite(&meta_pq.tier_gain_trim)
+        || !all_f32_finite(&meta_pq.g_di_lr)
+        || !meta_pq.op_p_fc_trk_log2_hz.get().is_finite()
+        || !all_f32_finite(&meta_pq.phasor_freq_hz)
+        || !meta_pq.anti_zipper_ramp_scale.get().is_finite()
+        || !meta_pq.quantizer.gamma_bc.get().is_finite()
+        || !meta_pq.quantizer.zoh_rate_hz.get().is_finite()
+        || meta_pq.quantizer.zoh_rate_hz.get() < 0.0
     {
         return Err(VmError::InvalidArenaHeader);
     }
-    let cell = &arena0.crossbar.cell_desc;
-    let expected_tier_flags = (1_u16 << (max_present_tier + 1)) - 1;
-    if cell.magic != SONA_CELL_MAGIC
-        || cell.version_major.get() != DNBN_VERSION_MAJOR
-        || cell.version_minor.get() != DNBN_VERSION_MINOR
-        || cell.tier_flags.get() != expected_tier_flags
-        || cell.oversample_factor.get() != 2
-        || cell.cell_flags.get() != meta_flags
-    {
+    let tau_fb = meta_pq.temporal_route.node1_tau_fb_48k.get();
+    if !tau_fb.is_finite() || (tau_fb != 0.0 && tau_fb < NODE1_MIN_TAU_FB_48K) {
         return Err(VmError::InvalidArenaHeader);
     }
-    if cp1_overflow_empty {
-        validate_inline_cp1_dir(arena0, arena3, num_controls)?;
-    } else if arena0.control_bus_lite.cp1_dir.flags.get() != 0
-        || arena0.control_bus_lite.cp1_dir.cp1_dir_count.get() > 8
-    {
-        return Err(VmError::InvalidCp1Stream);
-    }
+    Ok(())
+}
 
-    if arena0.control_bus_lite.reserved_ctrl_fp16.get() != 0 {
+fn validate_strip(strip: &SonaV5AtomicStripWire) -> Result<(), VmError> {
+    if strip._pad_64.iter().any(|&b| b != 0) {
         return Err(VmError::InvalidArenaHeader);
     }
-    if !arena0
-        .control_bus_lite
-        .reserved_gra_scalars
-        .iter()
-        .all(|&b| b == 0)
-    {
-        crate::control::bus::load::wire_gra::validate_inline_gra0(
-            &arena0.control_bus_lite,
-            arena3.map(|a| &a.control_bus_ultra_delta),
-        )?;
-    }
-
-    if !arena0._pad_front_svf_lite.iter().all(|&b| b == 0) {
+    if !all_fp16_finite(&strip.w_in_mid_fp16) || !all_fp16_finite(&strip.w_in_side_fp16) {
         return Err(VmError::InvalidArenaHeader);
     }
-
-    validate_core_quads_v4(&arena0.core_quads)?;
-    validate_linear_blocks_zero_k_nl(&arena0.core_quads[1..4])?;
-    let mut any_ext_f32 = validate_quad(&arena0.transport_lite)?;
-    if let Some(a1) = arena1 {
-        if !a1._pad_front_svf_full.iter().all(|&b| b == 0) {
-            return Err(VmError::InvalidArenaHeader);
-        }
-        validate_core_quads_v4(&a1.core_quads)?;
-        validate_linear_blocks_zero_k_nl(&a1.core_quads[1..2])?;
-        any_ext_f32 |= validate_quad(&a1.transport_full)?;
-        validate_crossbar_block_reserved(&a1.crossbar_full)?;
-    }
-    if let Some(a2) = arena2 {
-        validate_core_quads_v4(&a2.core_quads)?;
-        validate_linear_blocks_zero_k_nl(&a2.core_quads)?;
-        any_ext_f32 |= validate_quad(&a2.transport_pro[0])?;
-        validate_crossbar_block_reserved(&a2.crossbar_pro)?;
-    }
-    if let Some(a3) = arena3 {
-        if !a3._pad_front_svf_ultra.iter().all(|&b| b == 0) {
-            return Err(VmError::InvalidArenaHeader);
-        }
-        validate_core_quads_v4(&a3.core_quads)?;
-        validate_linear_blocks_zero_k_nl(&a3.core_quads[1..2])?;
-        any_ext_f32 |= validate_quad(&a3.transport_ultra[0])?;
-        validate_crossbar_block_reserved(&a3.crossbar_ultra)?;
-        if !a3.control_bus_ultra_delta.stage_latent_ctrl_ultra_fp16[160..164]
-            .iter()
-            .all(|v| v.get() == 0)
+    for st in &strip.stages_l {
+        if !all_f32_finite(&st.log2_fc_hz)
+            || !all_fp16_finite(&st.k_fp16)
+            || !all_fp16_finite(&st.c_lp_fp16)
+            || !all_fp16_finite(&st.c_bp_fp16)
+            || !all_fp16_finite(&st.c_u_fp16)
+            || !all_fp16_finite(&st.env_w_g_fp16)
+            || !all_fp16_finite(&st.env_w_k_fp16)
+            || !all_fp16_finite(&st.p_w_g_fp16)
         {
             return Err(VmError::InvalidArenaHeader);
         }
     }
-    if (any_ext_f32 && meta.ext_ring_format == 0)
-        || (retained_tier.index() == max_present_tier
-            && meta.ext_ring_format != u8::from(any_ext_f32))
+    for st in &strip.stages_m {
+        if st.reserved.get() != 0
+            || !fp16_to_f32(st.ms_couple_fp16.get()).is_finite()
+            || !st.cols_fp16.iter().all(|c| all_fp16_finite(c))
+        {
+            return Err(VmError::InvalidArenaHeader);
+        }
+    }
+    for st in &strip.stages_d {
+        if !all_f32_finite(&st.tau_atk_inv_hz)
+            || !all_f32_finite(&st.tau_rel_inv_hz)
+            || st.tau_atk_inv_hz.iter().any(|v| v.get() < 0.0)
+            || st.tau_rel_inv_hz.iter().any(|v| v.get() < 0.0)
+            || !all_fp16_finite(&st.beta_signed_fp16)
+            || !all_fp16_finite(&st.beta_rect_fp16)
+            || !all_fp16_finite(&st.stereo_link_fp16)
+            || !all_fp16_finite(&st.vca_theta_lin_fp16)
+            || !all_fp16_finite(&st.vca_c_knee_fp16)
+            || !all_fp16_finite(&st.vca_l_scale_fp16)
+            || !all_fp16_finite(&st.vca_slope_fp16)
+            || !all_fp16_finite(&st.vca_b_makeup_fp16)
+            || !all_fp16_finite(&st.w_p_fp16)
+            || !all_fp16_finite(&st.b_dyn_fp16)
+        {
+            return Err(VmError::InvalidArenaHeader);
+        }
+    }
+    for st in &strip.stages_s {
+        if st.reserved.get() != 0
+            || (st.rect_sign_mask.get() & !STRIP_RECT_SIGN_MASK_VALID) != 0
+            || !all_fp16_finite(&st.drive_fp16)
+            || !all_fp16_finite(&st.g_even_fp16)
+            || !all_fp16_finite(&st.wf_mix_fp16)
+            || !all_fp16_finite(&st.lin_mix_fp16)
+        {
+            return Err(VmError::InvalidArenaHeader);
+        }
+    }
+    if !all_f32_finite(&strip.w_ro_lr_f32[0]) || !all_f32_finite(&strip.w_ro_lr_f32[1]) {
+        return Err(VmError::InvalidArenaHeader);
+    }
+    for mode in &strip.w_ro_head_fp16 {
+        if !all_fp16_finite(&mode[0]) || !all_fp16_finite(&mode[1]) {
+            return Err(VmError::InvalidArenaHeader);
+        }
+    }
+    Ok(())
+}
+
+fn validate_l_modal_quads(quads: &[LModalSvfQuadWire; 2]) -> Result<(), VmError> {
+    for q in quads {
+        if q._pad_64.iter().any(|&b| b != 0)
+            || !all_f32_finite(&q.log2_fc_hz)
+            || !all_fp16_finite(&q.k_fp16)
+            || !all_fp16_finite(&q.c_cross_fp16)
+            || !all_f32_finite(&q.b_gamma)
+            || !all_f32_finite(&q.w_lp_l)
+            || !all_f32_finite(&q.w_lp_r)
+            || !all_f32_finite(&q.w_bp_l)
+            || !all_f32_finite(&q.w_bp_r)
+        {
+            return Err(VmError::InvalidArenaHeader);
+        }
+    }
+    Ok(())
+}
+
+fn validate_sparse_er(er: &SparseErBank8Wire) -> Result<(), VmError> {
+    if !all_f32_finite(&er.delay_samples_48k)
+        || er.delay_samples_48k.iter().any(|v| v.get() < 0.0)
+        || !all_f32_finite(&er.gain_l_f32)
+        || !all_f32_finite(&er.gain_r_f32)
+        || !all_f32_finite(&er.damp_log2_fc_hz)
     {
         return Err(VmError::InvalidArenaHeader);
+    }
+    Ok(())
+}
+
+fn validate_transport_quad(q: &TransportQuadWire) -> Result<(), VmError> {
+    if (q.flags & !TRANSPORT_FLAG_EXT_F32) != 0 || q.reserved != 0 {
+        return Err(VmError::InvalidArenaHeader);
+    }
+    if q.reserved_52_56.get().to_bits() != 0 || q.reserved_v4_ext.iter().any(|v| v.get() != 0) {
+        return Err(VmError::InvalidArenaHeader);
+    }
+    let packed_src = q.lfo_lane_src_packed.get();
+    for lane in 0..4 {
+        if ((packed_src >> (lane * 4)) & 0x0F) > 4 {
+            return Err(VmError::InvalidArenaHeader);
+        }
+    }
+    if !all_f32_finite(&q.delay_samples)
+        || !all_f32_finite(&q.ramp_spans_samples)
+        || !q.g_loop.get().is_finite()
+        || !q.r_dc.get().is_finite()
+        || !q.damp_pole.get().is_finite()
+        || !q.lfo_rate_hz.get().is_finite()
+        || !q.ramp_rate_hz.get().is_finite()
+    {
+        return Err(VmError::InvalidArenaHeader);
+    }
+    Ok(())
+}
+
+pub(in crate::bin::view) fn validate_arenas_v5(
+    inp: ArenaValidationInput<'_>,
+) -> Result<(), VmError> {
+    validate_meta_and_pooled_pq(&inp.arena0.meta_and_pooled_pq, inp.max_present_tier)?;
+    validate_strip(&inp.arena0.strip_0)?;
+    if !all_f32_finite(&inp.arena0.t_dense_lite.fir_l)
+        || !all_f32_finite(&inp.arena0.t_dense_lite.fir_r)
+    {
+        return Err(VmError::InvalidArenaHeader);
+    }
+    validate_l_modal_quads(&inp.arena0.l_modal_lite)?;
+    validate_sparse_er(&inp.arena0.t_sparse_er_lite)?;
+    validate_transport_quad(&inp.arena0.transport_lite)?;
+    inp.arena0.control_bus.validate()?;
+
+    let mut any_ext = (inp.arena0.transport_lite.flags & TRANSPORT_FLAG_EXT_F32) != 0;
+    if let Some(a1) = inp.arena1 {
+        validate_strip(&a1.strip_1)?;
+        if !all_f32_finite(&a1.t_dense_full.fir_l) || !all_f32_finite(&a1.t_dense_full.fir_r) {
+            return Err(VmError::InvalidArenaHeader);
+        }
+        validate_l_modal_quads(&a1.l_modal_full)?;
+        validate_sparse_er(&a1.t_sparse_er_full)?;
+        validate_transport_quad(&a1.transport_full)?;
+        any_ext |= (a1.transport_full.flags & TRANSPORT_FLAG_EXT_F32) != 0;
+    }
+    if let Some(a2) = inp.arena2 {
+        for s in &a2.strips_pro {
+            validate_strip(s)?;
+        }
+        if !all_f32_finite(&a2.t_dense_pro.fir_l) || !all_f32_finite(&a2.t_dense_pro.fir_r) {
+            return Err(VmError::InvalidArenaHeader);
+        }
+        validate_l_modal_quads(&a2.l_modal_pro)?;
+        validate_sparse_er(&a2.t_sparse_er_pro)?;
+        validate_transport_quad(&a2.transport_pro)?;
+        any_ext |= (a2.transport_pro.flags & TRANSPORT_FLAG_EXT_F32) != 0;
+    }
+    if let Some(a3) = inp.arena3 {
+        for s in &a3.strips_ultra {
+            validate_strip(s)?;
+        }
+        if !all_f32_finite(&a3.t_dense_ultra.fir_l) || !all_f32_finite(&a3.t_dense_ultra.fir_r) {
+            return Err(VmError::InvalidArenaHeader);
+        }
+        validate_l_modal_quads(&a3.l_modal_ultra)?;
+        validate_sparse_er(&a3.t_sparse_er_ultra)?;
+        validate_transport_quad(&a3.transport_ultra)?;
+        any_ext |= (a3.transport_ultra.flags & TRANSPORT_FLAG_EXT_F32) != 0;
+    }
+
+    if any_ext && inp.meta.ext_ring_format != 1 {
+        return Err(VmError::InvalidHeaderFlagsOrReserved);
     }
     Ok(())
 }
@@ -221,481 +259,65 @@ pub(in crate::bin::view) fn validate_arena0_and_quads(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bin::{DnamBinBuildInput, DnamBinView, encode_dnam_bin_into};
     use zerocopy::FromZeros;
-    use zerocopy::byteorder::little_endian::{U16, U32};
+    use zerocopy::byteorder::little_endian::{F32, U16};
 
     #[test]
-    fn test_crossbar_and_arena3_reserved_zero_checks() {
-        let a0 = DnamBinBuildInput::default_arena0_lite();
-        let a1 = Arena1FullDeltaWire::new_zeroed();
-        let a2 = Arena2ProDeltaWire::new_zeroed();
-        let a3 = Arena3UltraDeltaWire::new_zeroed();
-        let mut a0_ultra = a0;
-        a0_ultra.crossbar.cell_desc.tier_flags = U16::new(0x000F);
-        let input = DnamBinBuildInput {
-            reference_sample_rate_hz: 48_000,
-            header_flags: 0,
-            ext_ring_pow2_frames: 0,
-            ext_ring_lines: 0,
-            ext_ring_format: 0,
-            declared_max_delay_48k: 4_096,
-            dc_blocker_pole_5hz: crate::math::TANK_DC_BLOCKER_48K_F32,
-            tail_time_ms: 0.0,
-            ro_pole_48k: 0.99,
-            switch_xfade_samples: 0,
-            content_hash_prefix: [0; 8],
-            controls: &[],
-            cp1_overflow: &[],
-            tsyn: &[],
-            cext: None,
-            arena0: &a0_ultra,
-            arena1: Some(&a1),
-            arena2: Some(&a2),
-            arena3: Some(&a3),
-        };
-        let mut buf = [0u8; 128 + 30_720];
-        let n = encode_dnam_bin_into(&input, &mut buf).unwrap();
-        let view = DnamBinView::parse(&buf[..n]).unwrap();
-
-        let mut bad_a1 = a1;
-        bad_a1.crossbar_full.crossbar_reserved_fp16[0] = U16::new(1);
-        assert_eq!(
-            validate_arena0_and_quads(ArenaValidationInput {
-                arena0: view.arena0,
-                arena1: Some(&bad_a1),
-                arena2: None,
-                arena3: None,
-                cp1_overflow_empty: true,
-                num_controls: 0,
-                max_present_tier: 3,
-                retained_tier: Tier::Full,
-                meta: view.runtime_meta,
-            })
-            .unwrap_err(),
-            VmError::InvalidArenaHeader
-        );
-
-        let mut bad_a0 = a0;
-        bad_a0.control_bus_lite.reserved_ctrl_fp16 = U16::new(1);
-        assert_eq!(
-            validate_arena0_and_quads(ArenaValidationInput {
-                arena0: &bad_a0,
+    fn test_v5_arena_fail_closed_checks() {
+        let a0 = Arena0LiteWire::default_v5();
+        let meta = DnamBinRuntimeMetaWire::new_zeroed();
+        assert!(
+            validate_arenas_v5(ArenaValidationInput {
+                arena0: &a0,
                 arena1: None,
                 arena2: None,
                 arena3: None,
-                cp1_overflow_empty: true,
-                num_controls: 0,
                 max_present_tier: 0,
-                retained_tier: Tier::Lite,
-                meta: view.runtime_meta,
-            })
-            .unwrap_err(),
-            VmError::InvalidArenaHeader
-        );
-
-        // Retired Arena 3 analog projection `[160..164]` fails closed when non-zero in v4.0.
-        let mut a3_ou = a3;
-        a3_ou.control_bus_ultra_delta.stage_latent_ctrl_ultra_fp16[160] = U16::new(0x3C00);
-        assert_eq!(
-            validate_arena0_and_quads(ArenaValidationInput {
-                arena0: view.arena0,
-                arena1: Some(&a1),
-                arena2: Some(&a2),
-                arena3: Some(&a3_ou),
-                cp1_overflow_empty: true,
-                num_controls: 0,
-                max_present_tier: 3,
-                retained_tier: Tier::Ultra,
-                meta: view.runtime_meta,
-            })
-            .unwrap_err(),
-            VmError::InvalidArenaHeader
-        );
-
-        // `stage_latent_ctrl_ultra_fp16[164..256]` holds Tardos Role B carriers `5,779..5,871`
-        // (`ref[sec.watermark.tardos-code]`) and is ignored cleanly during VM tier hydration.
-        let mut a3_tardos_role_b = a3;
-        a3_tardos_role_b
-            .control_bus_ultra_delta
-            .stage_latent_ctrl_ultra_fp16[164] = U16::new(1);
-        assert!(
-            validate_arena0_and_quads(ArenaValidationInput {
-                arena0: view.arena0,
-                arena1: Some(&a1),
-                arena2: Some(&a2),
-                arena3: Some(&a3_tardos_role_b),
-                cp1_overflow_empty: true,
-                num_controls: 0,
-                max_present_tier: 3,
-                retained_tier: Tier::Ultra,
-                meta: view.runtime_meta,
+                meta: &meta,
             })
             .is_ok()
         );
 
-        // Retired bits `1 << 6` (TIER_OS_EXPLICIT) & `1 << 9` (CORE_MODS_PRESENT) fail closed.
-        for retired_bit in [1_u32 << 6, 1_u32 << 9] {
-            let mut a0_retired = *view.arena0;
-            let mf = a0_retired.crossbar.sona_meta_flags.get() | retired_bit;
-            a0_retired.crossbar.sona_meta_flags = U32::new(mf);
-            a0_retired.crossbar.cell_desc.cell_flags = U32::new(mf);
-            assert_eq!(
-                validate_arena0_and_quads(ArenaValidationInput {
-                    arena0: &a0_retired,
-                    arena1: Some(&a1),
-                    arena2: Some(&a2),
-                    arena3: Some(&a3),
-                    cp1_overflow_empty: true,
-                    num_controls: 0,
-                    max_present_tier: 3,
-                    retained_tier: Tier::Ultra,
-                    meta: view.runtime_meta,
-                })
-                .unwrap_err(),
-                VmError::InvalidArenaHeader
-            );
-        }
-
-        // CoreQuad rect_sign_mask reserved bits, signed wavefolder_mix, and non-zero c_kbp on Block 1..3 fail closed.
-        let mut bad_rect = *view.arena0;
-        bad_rect.core_quads[0].rect_sign_mask = U16::new(0x0010);
+        let mut bad_tau = a0;
+        bad_tau.meta_and_pooled_pq.temporal_route.node1_tau_fb_48k = F32::new(32.0);
         assert_eq!(
-            validate_arena0_and_quads(ArenaValidationInput {
+            validate_arenas_v5(ArenaValidationInput {
+                arena0: &bad_tau,
+                arena1: None,
+                arena2: None,
+                arena3: None,
+                max_present_tier: 0,
+                meta: &meta,
+            }),
+            Err(VmError::InvalidArenaHeader)
+        );
+
+        let mut bad_rect = a0;
+        bad_rect.strip_0.stages_s[0].rect_sign_mask = U16::new(0x0010);
+        assert_eq!(
+            validate_arenas_v5(ArenaValidationInput {
                 arena0: &bad_rect,
-                arena1: Some(&a1),
-                arena2: Some(&a2),
-                arena3: Some(&a3),
-                cp1_overflow_empty: true,
-                num_controls: 0,
-                max_present_tier: 3,
-                retained_tier: Tier::Ultra,
-                meta: view.runtime_meta,
-            })
-            .unwrap_err(),
-            VmError::InvalidArenaHeader
-        );
-        let mut bad_wf = *view.arena0;
-        bad_wf.core_quads[0].wavefolder_mix_fp16[0] = U16::new(0x8000);
-        assert_eq!(
-            validate_arena0_and_quads(ArenaValidationInput {
-                arena0: &bad_wf,
-                arena1: Some(&a1),
-                arena2: Some(&a2),
-                arena3: Some(&a3),
-                cp1_overflow_empty: true,
-                num_controls: 0,
-                max_present_tier: 3,
-                retained_tier: Tier::Ultra,
-                meta: view.runtime_meta,
-            })
-            .unwrap_err(),
-            VmError::InvalidArenaHeader
-        );
-        let mut bad_ckbp = *view.arena0;
-        bad_ckbp.core_quads[2].c_kbp_fp16[0] = U16::new(0x3C00);
-        assert_eq!(
-            validate_arena0_and_quads(ArenaValidationInput {
-                arena0: &bad_ckbp,
-                arena1: Some(&a1),
-                arena2: Some(&a2),
-                arena3: Some(&a3),
-                cp1_overflow_empty: true,
-                num_controls: 0,
-                max_present_tier: 3,
-                retained_tier: Tier::Ultra,
-                meta: view.runtime_meta,
-            })
-            .unwrap_err(),
-            VmError::InvalidArenaHeader
-        );
-    }
-
-    #[test]
-    fn test_retired_transport_flag_bit0_and_linear_block_k_nl_fail_closed() {
-        let mut a0 = DnamBinBuildInput::default_arena0_lite();
-        a0.core_quads[0].svf_k_nl_fp16 = [U16::new(dnam_kernels::f32_to_fp16(4.0)); 4];
-        let mut a1 = Arena1FullDeltaWire::new_zeroed();
-        a1.core_quads[0].svf_k_nl_fp16 = [U16::new(dnam_kernels::f32_to_fp16(8.0)); 4];
-        let a2 = Arena2ProDeltaWire::new_zeroed();
-        let a3 = Arena3UltraDeltaWire::new_zeroed();
-        let mut a0_ultra = a0;
-        a0_ultra.crossbar.cell_desc.tier_flags = U16::new(0x000F);
-        let input = DnamBinBuildInput {
-            reference_sample_rate_hz: 48_000,
-            header_flags: 0,
-            ext_ring_pow2_frames: 0,
-            ext_ring_lines: 0,
-            ext_ring_format: 0,
-            declared_max_delay_48k: 4_096,
-            dc_blocker_pole_5hz: crate::math::TANK_DC_BLOCKER_48K_F32,
-            tail_time_ms: 0.0,
-            ro_pole_48k: 0.99,
-            switch_xfade_samples: 0,
-            content_hash_prefix: [0; 8],
-            controls: &[],
-            cp1_overflow: &[],
-            tsyn: &[],
-            cext: None,
-            arena0: &a0_ultra,
-            arena1: Some(&a1),
-            arena2: Some(&a2),
-            arena3: Some(&a3),
-        };
-        let mut buf = [0_u8; 32_768];
-        let len = encode_dnam_bin_into(&input, &mut buf).unwrap();
-        let view = DnamBinView::parse(&buf[..len]).unwrap();
-
-        let mut bad_a0 = *view.arena0;
-        bad_a0.transport_lite.flags = 0x01;
-        assert_eq!(
-            validate_arena0_and_quads(ArenaValidationInput {
-                arena0: &bad_a0,
-                arena1: Some(&a1),
-                arena2: Some(&a2),
-                arena3: Some(&a3),
-                cp1_overflow_empty: true,
-                num_controls: 0,
-                max_present_tier: 3,
-                retained_tier: Tier::Ultra,
-                meta: view.runtime_meta,
-            })
-            .unwrap_err(),
-            VmError::InvalidArenaHeader
+                arena1: None,
+                arena2: None,
+                arena3: None,
+                max_present_tier: 0,
+                meta: &meta,
+            }),
+            Err(VmError::InvalidArenaHeader)
         );
 
-        let mut bad_lin0 = *view.arena0;
-        bad_lin0.core_quads[1].svf_k_nl_fp16[0] = U16::new(0x8000);
+        let mut bad_tr = a0;
+        bad_tr.transport_lite.flags = 0x01;
         assert_eq!(
-            validate_arena0_and_quads(ArenaValidationInput {
-                arena0: &bad_lin0,
-                arena1: Some(&a1),
-                arena2: Some(&a2),
-                arena3: Some(&a3),
-                cp1_overflow_empty: true,
-                num_controls: 0,
-                max_present_tier: 3,
-                retained_tier: Tier::Ultra,
-                meta: view.runtime_meta,
-            })
-            .unwrap_err(),
-            VmError::InvalidArenaHeader
-        );
-
-        for q in 1..4 {
-            let mut bad_q = *view.arena0;
-            bad_q.core_quads[q].svf_k_nl_fp16[q] = U16::new(if q == 1 { 0x8000 } else { 0x3C00 });
-            assert_eq!(
-                validate_arena0_and_quads(ArenaValidationInput {
-                    arena0: &bad_q,
-                    arena1: Some(&a1),
-                    arena2: Some(&a2),
-                    arena3: Some(&a3),
-                    cp1_overflow_empty: true,
-                    num_controls: 0,
-                    max_present_tier: 3,
-                    retained_tier: Tier::Ultra,
-                    meta: view.runtime_meta,
-                })
-                .unwrap_err(),
-                VmError::InvalidArenaHeader
-            );
-        }
-
-        for slot in 1..=3 {
-            for val in [0x3C00_u16, 0x8000_u16] {
-                let (mut b1, mut b2, mut b3) = (a1, a2, a3);
-                match slot {
-                    1 => b1.core_quads[1].svf_k_nl_fp16[2] = U16::new(val),
-                    2 => b2.core_quads[1].svf_k_nl_fp16[3] = U16::new(val),
-                    _ => b3.core_quads[1].svf_k_nl_fp16[1] = U16::new(val),
-                }
-                assert_eq!(
-                    validate_arena0_and_quads(ArenaValidationInput {
-                        arena0: view.arena0,
-                        arena1: Some(&b1),
-                        arena2: Some(&b2),
-                        arena3: Some(&b3),
-                        cp1_overflow_empty: true,
-                        num_controls: 0,
-                        max_present_tier: 3,
-                        retained_tier: Tier::Ultra,
-                        meta: view.runtime_meta,
-                    })
-                    .unwrap_err(),
-                    VmError::InvalidArenaHeader
-                );
-            }
-            for bad_flag in [0x01_u8, 0x04_u8] {
-                let (mut b1, mut b2, mut b3) = (a1, a2, a3);
-                match slot {
-                    1 => b1.transport_full.flags = bad_flag,
-                    2 => b2.transport_pro[0].flags = bad_flag,
-                    _ => b3.transport_ultra[0].flags = bad_flag,
-                }
-                assert_eq!(
-                    validate_arena0_and_quads(ArenaValidationInput {
-                        arena0: view.arena0,
-                        arena1: Some(&b1),
-                        arena2: Some(&b2),
-                        arena3: Some(&b3),
-                        cp1_overflow_empty: true,
-                        num_controls: 0,
-                        max_present_tier: 3,
-                        retained_tier: Tier::Ultra,
-                        meta: view.runtime_meta,
-                    })
-                    .unwrap_err(),
-                    VmError::InvalidArenaHeader
-                );
-            }
-        }
-
-        // Non-zero 16 B FrontSvfPreBank alignment pads fail closed with InvalidArenaHeader.
-        let mut pad_a0 = *view.arena0;
-        pad_a0._pad_front_svf_lite[15] = 1;
-        assert_eq!(
-            validate_arena0_and_quads(ArenaValidationInput {
-                arena0: &pad_a0,
-                arena1: Some(&a1),
-                arena2: Some(&a2),
-                arena3: Some(&a3),
-                cp1_overflow_empty: true,
-                num_controls: 0,
-                max_present_tier: 3,
-                retained_tier: Tier::Ultra,
-                meta: view.runtime_meta,
-            })
-            .unwrap_err(),
-            VmError::InvalidArenaHeader
-        );
-        let mut pad_a1 = a1;
-        pad_a1._pad_front_svf_full[0] = 0x80;
-        assert_eq!(
-            validate_arena0_and_quads(ArenaValidationInput {
-                arena0: view.arena0,
-                arena1: Some(&pad_a1),
-                arena2: Some(&a2),
-                arena3: Some(&a3),
-                cp1_overflow_empty: true,
-                num_controls: 0,
-                max_present_tier: 3,
-                retained_tier: Tier::Ultra,
-                meta: view.runtime_meta,
-            })
-            .unwrap_err(),
-            VmError::InvalidArenaHeader
-        );
-        let mut pad_a3 = a3;
-        pad_a3._pad_front_svf_ultra[7] = 3;
-        assert_eq!(
-            validate_arena0_and_quads(ArenaValidationInput {
-                arena0: view.arena0,
-                arena1: Some(&a1),
-                arena2: Some(&a2),
-                arena3: Some(&pad_a3),
-                cp1_overflow_empty: true,
-                num_controls: 0,
-                max_present_tier: 3,
-                retained_tier: Tier::Ultra,
-                meta: view.runtime_meta,
-            })
-            .unwrap_err(),
-            VmError::InvalidArenaHeader
-        );
-    }
-
-    #[test]
-    fn test_prefix_override_skip_bits_validation() {
-        let a0 = DnamBinBuildInput::default_arena0_lite();
-        let a1 = Arena1FullDeltaWire::new_zeroed();
-        let a2 = Arena2ProDeltaWire::new_zeroed();
-        let a3 = Arena3UltraDeltaWire::new_zeroed();
-        let mut a0_ultra = a0;
-        a0_ultra.crossbar.cell_desc.tier_flags = U16::new(0x000F);
-        let input = DnamBinBuildInput {
-            reference_sample_rate_hz: 48_000,
-            header_flags: 0,
-            ext_ring_pow2_frames: 0,
-            ext_ring_lines: 0,
-            ext_ring_format: 0,
-            declared_max_delay_48k: 4_096,
-            dc_blocker_pole_5hz: crate::math::TANK_DC_BLOCKER_48K_F32,
-            tail_time_ms: 0.0,
-            ro_pole_48k: 0.99,
-            switch_xfade_samples: 0,
-            content_hash_prefix: [0; 8],
-            controls: &[],
-            cp1_overflow: &[],
-            tsyn: &[],
-            cext: None,
-            arena0: &a0_ultra,
-            arena1: Some(&a1),
-            arena2: Some(&a2),
-            arena3: Some(&a3),
-        };
-        let mut buf = [0u8; 128 + 30_720];
-        let n = encode_dnam_bin_into(&input, &mut buf).unwrap();
-        let view = DnamBinView::parse(&buf[..n]).unwrap();
-        let base_mf = view.arena0.crossbar.sona_meta_flags.get()
-            & !(SONA_META_CONVOLVER_PREFIX_OVERRIDES
-                | SONA_META_CONVOLVER_PREFIX_SKIP_FULL
-                | SONA_META_CONVOLVER_PREFIX_SKIP_PRO);
-
-        let validate_with_flags = |mf: u32| {
-            let mut mod_a0 = *view.arena0;
-            mod_a0.crossbar.sona_meta_flags = U32::new(mf);
-            mod_a0.crossbar.cell_desc.cell_flags = U32::new(mf);
-            validate_arena0_and_quads(ArenaValidationInput {
-                arena0: &mod_a0,
-                arena1: Some(&a1),
-                arena2: Some(&a2),
-                arena3: Some(&a3),
-                cp1_overflow_empty: true,
-                num_controls: 0,
-                max_present_tier: 3,
-                retained_tier: Tier::Ultra,
-                meta: view.runtime_meta,
-            })
-        };
-
-        assert!(
-            validate_with_flags(
-                base_mf
-                    | SONA_META_CONVOLVER_PREFIX_OVERRIDES
-                    | SONA_META_CONVOLVER_PREFIX_SKIP_FULL
-            )
-            .is_ok()
-        );
-        assert!(
-            validate_with_flags(
-                base_mf
-                    | SONA_META_CONVOLVER_PREFIX_OVERRIDES
-                    | SONA_META_CONVOLVER_PREFIX_SKIP_FULL
-                    | SONA_META_CONVOLVER_PREFIX_SKIP_PRO
-            )
-            .is_ok()
-        );
-        assert_eq!(
-            validate_with_flags(base_mf | SONA_META_CONVOLVER_PREFIX_SKIP_FULL).unwrap_err(),
-            VmError::InvalidArenaHeader
-        );
-        assert_eq!(
-            validate_with_flags(base_mf | SONA_META_CONVOLVER_PREFIX_SKIP_PRO).unwrap_err(),
-            VmError::InvalidArenaHeader
-        );
-        assert_eq!(
-            validate_with_flags(
-                base_mf
-                    | SONA_META_CONVOLVER_PREFIX_OVERRIDES
-                    | SONA_META_CONVOLVER_PREFIX_SKIP_PRO
-            )
-            .unwrap_err(),
-            VmError::InvalidArenaHeader
-        );
-        assert_eq!(
-            validate_with_flags(base_mf | (1 << 12)).unwrap_err(),
-            VmError::InvalidArenaHeader
+            validate_arenas_v5(ArenaValidationInput {
+                arena0: &bad_tr,
+                arena1: None,
+                arena2: None,
+                arena3: None,
+                max_present_tier: 0,
+                meta: &meta,
+            }),
+            Err(VmError::InvalidArenaHeader)
         );
     }
 }

@@ -4,15 +4,13 @@
 
 #![forbid(unsafe_code)]
 
-use dnam_vm::bin::TRANSPORT_FLAG_EXT_F32;
-use dnam_vm::control::bus::load::wire_gra::encode_inline_gra0_lite;
+use dnam_vm::bin::{ControlBusV5Wire, TRANSPORT_FLAG_EXT_F32};
 use dnam_vm::control::gra::{GraBaseWeights, GraTierProfile};
 use dnam_vm::math::{TANK_DC_BLOCKER_48K_F32, f32_to_fp16};
 use dnam_vm::{
     Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, ControlBusBacking,
-    ControlClampDescriptor, Cp1ContributorSlot, DEFAULT_ANTI_ZIPPER_POLE, DnamBinBuildInput,
-    DnamBinView, DynamicSonaVm, SonaColdTail, SonaVm, SonaVmBacking, TempoSyncEntryWire, Tier,
-    VmError, VmReloadHeadroom, encode_dnam_bin,
+    ControlClampDescriptor, DnamBinBuildInput, DnamBinView, DynamicSonaVm, SonaColdTail, SonaVm,
+    SonaVmBacking, TempoSyncEntryWire, Tier, VmError, VmReloadHeadroom, encode_dnam_bin,
 };
 use zerocopy::{
     FromZeros,
@@ -57,14 +55,11 @@ fn make_tsyn_row(ctrl_idx: u16) -> TempoSyncEntryWire {
 
 fn build_lite_inline_model() -> Vec<u8> {
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
-    a0.crossbar.crossbar_op_gains_fp16 = [U16::new(f32_to_fp16(0.5)), U16::new(f32_to_fp16(0.25))];
-    a0.core_quads[0].svf_g = [0.22; 4].map(F32::new);
-    a0.core_quads[0].c_u_fp16 = [U16::new(f32_to_fp16(0.8)); 4];
-    a0.linear_readout_lite.w_ro_fp16[0] = U16::new(f32_to_fp16(0.4));
-    a0.linear_readout_lite.w_ro_fp16[1] = U16::new(f32_to_fp16(0.3));
-    a0.control_bus_lite.tank_dry_mix_fp16 = U16::new(f32_to_fp16(0.5));
-    a0.control_bus_lite.cp1_dir.cp1_dir_count = U16::new(1);
-    a0.control_bus_lite.cp1_dir.entries[0] = [0, 0x01, 0];
+    a0.meta_and_pooled_pq.crossbar_op_gains_fp16 =
+        [U16::new(f32_to_fp16(0.5)), U16::new(f32_to_fp16(0.25))];
+    a0.strip_0.stages_l[0].c_u_fp16 = [U16::new(f32_to_fp16(0.8)); 4];
+    a0.strip_0.w_ro_lr_f32[0][0] = F32::new(0.4);
+    a0.strip_0.w_ro_lr_f32[1][0] = F32::new(0.3);
     let mut gra = GraBaseWeights::zeros(GraTierProfile::Lite);
     gra.active = true;
     gra.xi_dim = 1;
@@ -72,7 +67,7 @@ fn build_lite_inline_model() -> Vec<u8> {
     gra.w_num[1][0] = 1.0;
     gra.v_proto[1][0] = 0.15;
     gra.enforce_anchor_invariant();
-    let _ = encode_inline_gra0_lite(&gra, 16, false, &mut a0.control_bus_lite).unwrap();
+    a0.control_bus = ControlBusV5Wire::from_gra_weights(&gra, [0.0; 4], [0.0; 4], 0.5).unwrap();
     a0.transport_lite.delay_samples = [24.0, 32.0, 40.0, 48.0].map(F32::new);
     a0.transport_lite.g_loop = F32::new(0.35);
     let controls = [ControlClampDescriptor::range(0.0, 1.0, 0.25, 1, [0.0; 3]).to_wire()];
@@ -85,13 +80,10 @@ fn build_lite_inline_model() -> Vec<u8> {
         declared_max_delay_48k: 120,
         dc_blocker_pole_5hz: TANK_DC_BLOCKER_48K_F32,
         tail_time_ms: 0.0,
-        ro_pole_48k: DEFAULT_ANTI_ZIPPER_POLE,
         switch_xfade_samples: 0,
         content_hash_prefix: [1; 8],
         controls: &controls,
-        cp1_overflow: &[],
         tsyn: &[],
-        cext: None,
         arena0: &a0,
         arena1: None,
         arena2: None,
@@ -102,17 +94,20 @@ fn build_lite_inline_model() -> Vec<u8> {
 
 fn build_ultra_ext_model(want_f32: bool, num_controls: usize, with_tsyn: bool) -> Vec<u8> {
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
-    a0.crossbar.cell_desc.tier_flags = U16::new(0x000F);
-    a0.crossbar.crossbar_op_gains_fp16 = [U16::new(f32_to_fp16(0.35)), U16::new(f32_to_fp16(0.45))];
-    for q in 0..4 {
-        a0.core_quads[q].svf_g = [0.31; 4].map(F32::new);
-        a0.core_quads[q].c_lp_fp16 = [U16::new(f32_to_fp16(0.6)); 4];
-        a0.core_quads[q].c_u_fp16 = [U16::new(f32_to_fp16(0.4)); 4];
-        a0.core_quads[q].adaa_drive_fp16 = [U16::new(f32_to_fp16(1.2)); 4];
-    }
-    a0.linear_readout_lite.w_ro_fp16[0] = U16::new(f32_to_fp16(-0.25));
-    a0.control_bus_lite.tank_dry_mix_fp16 = U16::new(f32_to_fp16(0.25));
-    a0.control_bus_lite.lfo_skew_fp16 = [U16::new(f32_to_fp16(0.5)), U16::new(0)];
+    a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x000F);
+    a0.meta_and_pooled_pq.crossbar_op_gains_fp16 =
+        [U16::new(f32_to_fp16(0.35)), U16::new(f32_to_fp16(0.45))];
+    a0.strip_0.stages_l[0].c_lp_fp16 = [U16::new(f32_to_fp16(0.6)); 4];
+    a0.strip_0.stages_l[0].c_u_fp16 = [U16::new(f32_to_fp16(0.4)); 4];
+    a0.strip_0.stages_s[0].drive_fp16 = [U16::new(f32_to_fp16(1.2)); 4];
+    a0.strip_0.w_ro_lr_f32[0][0] = F32::new(-0.25);
+    a0.control_bus.tank_dry_mix_fp16 = U16::new(f32_to_fp16(0.25));
+    a0.control_bus.lfo_skew_fp16 = [
+        U16::new(f32_to_fp16(0.5)),
+        U16::new(0),
+        U16::new(0),
+        U16::new(0),
+    ];
     a0.transport_lite.delay_samples = [160.0, 176.0, 192.0, 200.0].map(F32::new);
     a0.transport_lite.g_loop = F32::new(0.5);
     a0.transport_lite.allpass_delays = [0, 17, 23, 31];
@@ -122,9 +117,9 @@ fn build_ultra_ext_model(want_f32: bool, num_controls: usize, with_tsyn: bool) -
     let mut a1 = Arena1FullDeltaWire::new_zeroed();
     a1.transport_full = a0.transport_lite;
     let mut a2 = Arena2ProDeltaWire::new_zeroed();
-    a2.transport_pro = [a0.transport_lite; 2];
+    a2.transport_pro = a0.transport_lite;
     let mut a3 = Arena3UltraDeltaWire::new_zeroed();
-    a3.transport_ultra = [a0.transport_lite; 2];
+    a3.transport_ultra = a0.transport_lite;
 
     let controls: Vec<_> = (0..num_controls)
         .map(|i| ControlClampDescriptor::range(0.0, 100.0, 20.0 + i as f32, 1, [0.0; 3]).to_wire())
@@ -143,13 +138,10 @@ fn build_ultra_ext_model(want_f32: bool, num_controls: usize, with_tsyn: bool) -
         declared_max_delay_48k: 220,
         dc_blocker_pole_5hz: TANK_DC_BLOCKER_48K_F32,
         tail_time_ms: 0.0,
-        ro_pole_48k: DEFAULT_ANTI_ZIPPER_POLE,
         switch_xfade_samples: 0,
         content_hash_prefix: [2; 8],
         controls: &controls,
-        cp1_overflow: &[],
         tsyn: &tsyn_vec,
-        cext: None,
         arena0: &a0,
         arena1: Some(&a1),
         arena2: Some(&a2),
@@ -326,12 +318,10 @@ fn test_no_alloc_borrowed_slab_reload_zero_alloc_and_0ulp_parity() {
     let mut c = [0.0; 8];
     let mut n = [0.0; 8];
     let mut sw = [0u8; 8];
-    let mut slots = [Cp1ContributorSlot::zero(); 8];
     let mut tsyn = [TempoSyncEntryWire::new_zeroed(); 4];
-    let ctrl_backing = ControlBusBacking::from_mut_slices(
-        &mut d, &mut r, &mut c, &mut n, &mut sw, &mut slots, &mut tsyn,
-    )
-    .unwrap();
+    let ctrl_backing =
+        ControlBusBacking::from_mut_slices(&mut d, &mut r, &mut c, &mut n, &mut sw, &mut tsyn)
+            .unwrap();
     let mut fir_ext = vec![0.0_f32; dnam_vm::EXT_FIR_STORAGE_F32_LEN];
     let (mut fp0, mut fp1, mut fp2, mut fp3) = (
         vec![0u16; 2_048],

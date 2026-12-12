@@ -86,8 +86,9 @@ mod tests {
     use zerocopy::byteorder::little_endian::{F32, U16, U32};
 
     use crate::bin::{
-        DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, DnamBinView, FrontSvfWire,
-        SONA_META_GRA_CONTROL_BUS, SONA_META_OS2X, encode_dnam_bin_into,
+        ARENA3_ULTRA_CUMULATIVE_BYTES, ControlBusV5Wire, DNBN_FLAG_STEREO_OUT, DnamBinBuildInput,
+        DnamBinView, SONA_META_GRA_CONTROL_BUS, SONA_META_OS2X, SonaV5AtomicStripWire,
+        encode_dnam_bin_into,
     };
     use crate::control::ControlClampDescriptor;
     use crate::graph::oversample::RenderMode;
@@ -95,53 +96,67 @@ mod tests {
     use crate::graph::slab::hydrate::{
         hydrate_slab_owned, reset_to_dc_equilibrium, set_render_mode,
     };
-    use crate::graph::slab::layout::FLAG_FRONT_SVF_ACTIVE;
+    use crate::graph::slab::layout::{FLAG_FRONT_SVF_ACTIVE, FrontSvfHot};
     use crate::graph::slab::microchunk::{process_block_sona, step_frame_sona};
     use crate::math::{
         DefaultMathBackend, TANK_DC_BLOCKER_48K_F32, exp2_signed_oct_f32, f32_to_fp16,
     };
     use crate::types::Tier;
-    use crate::{Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, CoreQuadWire};
+    use crate::{Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire};
 
-    fn make_active_core_quad(lin_mix_one: bool) -> CoreQuadWire {
-        let mut q = CoreQuadWire::new_zeroed();
-        q.svf_g = [0.18, 0.28, 0.42, 0.65].map(F32::new);
-        q.svf_k_fp16 = [U16::new(f32_to_fp16(0.7)); 4];
-        q.c_lp_fp16 = [U16::new(f32_to_fp16(0.45)); 4];
-        q.c_bp_fp16 = [U16::new(f32_to_fp16(0.20)); 4];
-        q.c_u_fp16 = [U16::new(f32_to_fp16(0.35)); 4];
-        q.g0_fp16 = [U16::new(f32_to_fp16(1.0)); 4];
-        q.g_inf_fp16 = [U16::new(f32_to_fp16(1.0)); 4];
-        q.in_mid_weight_fp16 = [U16::new(f32_to_fp16(0.5)); 4];
-        q.in_side_weight_fp16 = [U16::new(f32_to_fp16(0.2)); 4];
-        q.out_gain_fp16 = [U16::new(f32_to_fp16(1.0)); 4];
+    fn make_active_strip(lin_mix_one: bool) -> SonaV5AtomicStripWire {
+        let mut s = SonaV5AtomicStripWire::identity();
+        s.w_in_mid_fp16 = [U16::new(f32_to_fp16(0.5)); 4];
+        s.w_in_side_fp16 = [U16::new(f32_to_fp16(0.2)); 4];
+        s.stages_l[0].k_fp16 = [U16::new(f32_to_fp16(0.7)); 4];
+        s.stages_l[0].c_lp_fp16 = [U16::new(f32_to_fp16(0.45)); 4];
+        s.stages_l[0].c_bp_fp16 = [U16::new(f32_to_fp16(0.20)); 4];
+        s.stages_l[0].c_u_fp16 = [U16::new(f32_to_fp16(0.35)); 4];
         if lin_mix_one {
-            q.lin_mix_fp16 = [U16::new(f32_to_fp16(1.0)); 4];
+            s.stages_s[0].lin_mix_fp16 = [U16::new(f32_to_fp16(1.0)); 4];
         } else {
-            q.adaa_drive_fp16 = [U16::new(f32_to_fp16(1.2)); 4];
-            q.lru_alpha_rel = [F32::new(0.88); 4];
-            q.lru_alpha_atk = [F32::new(0.25); 4];
-            q.lru_kappa_fp16 = [U16::new(f32_to_fp16(0.3)); 4];
-            q.lru_bias_drive_fp16 = [U16::new(f32_to_fp16(0.2)); 4];
+            s.stages_s[0].drive_fp16 = [U16::new(f32_to_fp16(1.2)); 4];
         }
-        q
+        for l in 0..4 {
+            s.w_ro_lr_f32[0][l] = F32::new(0.18);
+            s.w_ro_lr_f32[1][l] = F32::new(0.18);
+            s.w_ro_lr_f32[0][16 + l] = F32::new(0.22);
+            s.w_ro_lr_f32[1][16 + l] = F32::new(0.22);
+        }
+        s
     }
 
-    fn make_front_wire(g: f32, k: f32, c_lp: f32, c_bp: f32, c_u: f32) -> FrontSvfWire {
-        FrontSvfWire {
-            front_svf_g: [g, g * 1.15, g * 1.3, g * 1.5].map(F32::new),
-            front_svf_k_fp16: [U16::new(f32_to_fp16(k)); 4],
-            front_c_lp_fp16: [U16::new(f32_to_fp16(c_lp)); 4],
-            front_c_bp_fp16: [U16::new(f32_to_fp16(c_bp)); 4],
-            front_c_u_fp16: [U16::new(f32_to_fp16(c_u)); 4],
+    fn make_front_hot(g: f32, k: f32, c_lp: f32, c_bp: f32, c_u: f32) -> FrontSvfHot {
+        FrontSvfHot {
+            svf_g: [g, g * 1.15, g * 1.3, g * 1.5],
+            svf_k_fp16: [f32_to_fp16(k); 4],
+            c_lp_fp16: [f32_to_fp16(c_lp); 4],
+            c_bp_fp16: [f32_to_fp16(c_bp); 4],
+            c_u_fp16: [f32_to_fp16(c_u); 4],
         }
     }
 
-    fn build_ultra_front_bin(
-        fronts: [FrontSvfWire; 3],
-        lin_mix_one: bool,
-        with_svf_ctrl: bool,
-    ) -> alloc::vec::Vec<u8> {
+    fn apply_front_hot(
+        slab: &mut SonaHotSlab<'_, DefaultMathBackend>,
+        fronts: Option<[FrontSvfHot; 3]>,
+    ) {
+        if let Some(fs) = fronts {
+            slab.cold_mut().base_front_svf = fs;
+            slab.cold_mut().base_front_svf_active_mask = 0b111;
+            let tier_mask =
+                (1_u8 << dnam_kernels::SONA_V4_FRONT_SVF_QUADS[slab.lite.tier.index()]) - 1;
+            slab.cold_mut().front_svf_active_mask = 0b111 & tier_mask;
+            for (idx, &fh) in fs.iter().enumerate() {
+                *slab.front_svf_hot_mut(idx) = fh;
+            }
+            slab.set_flag(
+                FLAG_FRONT_SVF_ACTIVE,
+                slab.cold().front_svf_active_mask != 0,
+            );
+        }
+    }
+
+    fn build_ultra_front_bin(lin_mix_one: bool, with_svf_ctrl: bool) -> alloc::vec::Vec<u8> {
         let mut a0 = DnamBinBuildInput::default_arena0_lite();
         let meta = SONA_META_OS2X
             | if with_svf_ctrl {
@@ -149,30 +164,16 @@ mod tests {
             } else {
                 0
             };
-        a0.crossbar.sona_meta_flags = U32::new(meta);
-        a0.crossbar.cell_desc.cell_flags = U32::new(meta);
-        a0.crossbar.cell_desc.tier_flags = U16::new(0x000F);
-        a0.crossbar.cell_desc.oversample_factor = U16::new(2);
-        a0.front_svf_lite = fronts[0];
-        for q in 0..4 {
-            a0.core_quads[q] = make_active_core_quad(lin_mix_one);
-        }
-        let fill_w_ro = |words: &mut [U16], lanes: usize| {
-            for r in words[..lanes * 12].as_chunks_mut::<12>().0 {
-                r[0] = U16::new(f32_to_fp16(0.18));
-                r[1] = U16::new(f32_to_fp16(0.18));
-                r[6] = U16::new(f32_to_fp16(0.22));
-                r[7] = U16::new(f32_to_fp16(0.22));
-            }
-        };
-        fill_w_ro(&mut a0.linear_readout_lite.w_ro_fp16, 16);
-        a0.linear_readout_lite.direct_s2_u_gain = [F32::new(0.2); 2];
-        a0.conv_fir_lite.fir_l[0] = F32::new(0.8);
-        a0.conv_fir_lite.fir_r[0] = F32::new(0.8);
-        a0.control_bus_lite.tank_dry_mix_fp16 = U16::new(f32_to_fp16(1.0));
+        a0.meta_and_pooled_pq.sona_meta_flags = U32::new(meta);
+        a0.meta_and_pooled_pq.cell_desc.cell_flags = U32::new(meta);
+        a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x000F);
+        a0.meta_and_pooled_pq.cell_desc.oversample_factor = U16::new(2);
+        a0.meta_and_pooled_pq.g_di_lr = [F32::new(0.2); 2];
+        let strip = make_active_strip(lin_mix_one);
+        a0.strip_0 = strip;
+        a0.t_dense_lite.fir_l[0] = F32::new(0.8);
+        a0.t_dense_lite.fir_r[0] = F32::new(0.8);
         if with_svf_ctrl {
-            a0.control_bus_lite.cp1_dir.cp1_dir_count = U16::new(1);
-            a0.control_bus_lite.cp1_dir.entries[0] = [0, 0x01, 0xFF];
             let mut gra = crate::control::gra::GraBaseWeights::zeros(
                 crate::control::gra::GraTierProfile::Lite,
             );
@@ -182,38 +183,16 @@ mod tests {
             gra.w_num[1][0] = 1.0;
             gra.v_proto[1][0] = 1.25;
             gra.enforce_anchor_invariant();
-            let _ = crate::control::bus::load::wire_gra::encode_inline_gra0_lite(
-                &gra,
-                16,
-                false,
-                &mut a0.control_bus_lite,
-            )
-            .unwrap();
-            a0.linear_readout_lite.stage_latent_mods_fp16[8..16].fill(U16::new(f32_to_fp16(0.25)));
+            a0.control_bus =
+                ControlBusV5Wire::from_gra_weights(&gra, [0.0; 4], [0.0; 4], 1.0).unwrap();
         }
 
         let mut a1 = Arena1FullDeltaWire::new_zeroed();
-        a1.front_svf_full = fronts[1];
-        a1.core_quads = [
-            make_active_core_quad(lin_mix_one),
-            make_active_core_quad(lin_mix_one),
-        ];
-        fill_w_ro(&mut a1.linear_readout_full.w_ro_and_mods_fp16, 24);
-
+        a1.strip_1 = strip;
         let mut a2 = Arena2ProDeltaWire::new_zeroed();
-        a2.core_quads = [
-            make_active_core_quad(lin_mix_one),
-            make_active_core_quad(lin_mix_one),
-        ];
-        fill_w_ro(&mut a2.linear_readout_pro.w_ro_and_mods_fp16, 32);
-
+        a2.strips_pro = [strip, strip];
         let mut a3 = Arena3UltraDeltaWire::new_zeroed();
-        a3.front_svf_ultra = fronts[2];
-        a3.core_quads = [
-            make_active_core_quad(lin_mix_one),
-            make_active_core_quad(lin_mix_one),
-        ];
-        fill_w_ro(&mut a3.linear_readout_ultra.w_ro_and_mods_fp16, 40);
+        a3.strips_ultra = [strip; 4];
 
         let ctrl = ControlClampDescriptor::range(0.0, 1.0, 0.8, 1, [0.0; 3]).to_wire();
         let controls = if with_svf_ctrl {
@@ -221,7 +200,7 @@ mod tests {
         } else {
             &[][..]
         };
-        let mut out = alloc::vec![0_u8; 65_536];
+        let mut out = alloc::vec![0_u8; 128 + ARENA3_ULTRA_CUMULATIVE_BYTES + 512];
         let n = encode_dnam_bin_into(
             &DnamBinBuildInput {
                 reference_sample_rate_hz: 48_000,
@@ -232,13 +211,10 @@ mod tests {
                 declared_max_delay_48k: 128,
                 dc_blocker_pole_5hz: TANK_DC_BLOCKER_48K_F32,
                 tail_time_ms: 0.0,
-                ro_pole_48k: 0.99,
                 switch_xfade_samples: 0,
                 content_hash_prefix: [0; 8],
                 controls,
-                cp1_overflow: &[],
                 tsyn: &[],
-                cext: None,
                 arena0: &a0,
                 arena1: Some(&a1),
                 arena2: Some(&a2),
@@ -253,6 +229,7 @@ mod tests {
 
     fn run_parity(
         bin: &[u8],
+        fronts: Option<[FrontSvfHot; 3]>,
         tier: Tier,
         fs: f32,
         is_master: bool,
@@ -262,6 +239,8 @@ mod tests {
             hydrate_slab_owned::<DefaultMathBackend>(&view, tier, fs, is_master).unwrap();
         let mut slab_b =
             hydrate_slab_owned::<DefaultMathBackend>(&view, tier, fs, is_master).unwrap();
+        apply_front_hot(&mut slab_a, fronts);
+        apply_front_hot(&mut slab_b, fronts);
         let mut in_l = [0.0_f32; 96];
         let mut in_r = [0.0_f32; 96];
         for i in 0..96 {
@@ -288,37 +267,23 @@ mod tests {
 
     #[test]
     fn test_front_svf_bypass_zeroed_non_muting_and_active_lin_bypass_0ulp() {
-        let bin_def = build_ultra_front_bin(
-            [DnamBinBuildInput::default_arena0_lite().front_svf_lite; 3],
-            false,
-            false,
-        );
-        let bin_zero = build_ultra_front_bin([FrontSvfWire::new_zeroed(); 3], false, false);
+        let bin_def = build_ultra_front_bin(false, false);
         let view_def = DnamBinView::parse(&bin_def).unwrap();
-        let view_zero = DnamBinView::parse(&bin_zero).unwrap();
         let oa = hydrate_slab_owned::<DefaultMathBackend>(&view_def, Tier::Ultra, 48_000.0, false)
             .unwrap();
-        let ob = hydrate_slab_owned::<DefaultMathBackend>(&view_zero, Tier::Ultra, 48_000.0, false)
-            .unwrap();
         assert_eq!(oa.lite.flags & FLAG_FRONT_SVF_ACTIVE, 0);
-        assert_eq!(ob.lite.flags & FLAG_FRONT_SVF_ACTIVE, 0);
-        let (l_def, r_def) = run_parity(&bin_def, Tier::Ultra, 48_000.0, false);
-        let (l_zero, r_zero) = run_parity(&bin_zero, Tier::Ultra, 48_000.0, false);
+        let (l_def, _r_def) = run_parity(&bin_def, None, Tier::Ultra, 48_000.0, false);
         assert!(l_def.iter().map(|v| v.abs()).fold(0.0_f32, f32::max) > 1.0e-3);
-        for i in 0..96 {
-            assert_eq!(l_def[i].to_bits(), l_zero[i].to_bits());
-            assert_eq!(r_def[i].to_bits(), r_zero[i].to_bits());
-        }
 
         let active = [
-            make_front_wire(0.14, 0.6, 0.5, 0.25, 0.25),
-            make_front_wire(0.28, 0.8, -0.3, 0.4, 0.6),
-            make_front_wire(0.45, 1.1, 0.2, -0.35, 0.7),
+            make_front_hot(0.14, 0.6, 0.5, 0.25, 0.25),
+            make_front_hot(0.28, 0.8, -0.3, 0.4, 0.6),
+            make_front_hot(0.45, 1.1, 0.2, -0.35, 0.7),
         ];
-        let bin_lin_bypass = build_ultra_front_bin(active, true, false);
+        let bin_lin_bypass = build_ultra_front_bin(true, false);
         for &tier in &[Tier::Lite, Tier::Full, Tier::Pro, Tier::Ultra] {
             for &is_master in &[false, true] {
-                let (ll, rr) = run_parity(&bin_lin_bypass, tier, 48_000.0, is_master);
+                let (ll, rr) = run_parity(&bin_lin_bypass, Some(active), tier, 48_000.0, is_master);
                 assert!(
                     ll.iter()
                         .chain(rr.iter())
@@ -333,16 +298,18 @@ mod tests {
     #[test]
     fn test_front_svf_cutoff_lockstep_and_master_delay() {
         let active = [
-            make_front_wire(0.18, 0.65, 0.45, 0.2, 0.35),
-            make_front_wire(0.32, 0.8, 0.25, 0.3, 0.45),
-            make_front_wire(0.50, 0.9, 0.15, -0.2, 0.6),
+            make_front_hot(0.18, 0.65, 0.45, 0.2, 0.35),
+            make_front_hot(0.32, 0.8, 0.25, 0.3, 0.45),
+            make_front_hot(0.50, 0.9, 0.15, -0.2, 0.6),
         ];
-        let bin = build_ultra_front_bin(active, false, true);
+        let bin = build_ultra_front_bin(false, true);
         let view = DnamBinView::parse(&bin).unwrap();
         let mut slab_a =
             hydrate_slab_owned::<DefaultMathBackend>(&view, Tier::Ultra, 48_000.0, true).unwrap();
         let mut slab_b =
             hydrate_slab_owned::<DefaultMathBackend>(&view, Tier::Ultra, 48_000.0, true).unwrap();
+        apply_front_hot(&mut slab_a, Some(active));
+        apply_front_hot(&mut slab_b, Some(active));
 
         assert!(slab_a.front_svf_active());
         assert_eq!(slab_a.cold().front_svf_active_mask, 0b111);
@@ -352,8 +319,6 @@ mod tests {
             assert_eq!(live_g.to_bits(), mast_g.to_bits());
         }
 
-        // Shift stage_targets[0] on slab_b in Master mode: frames 0..15 stay 0-ULP identical to slab_a,
-        // and frame 16+ diverges once delta_D_up = 16 pops the new lane_g_scale.
         reset_to_dc_equilibrium(&mut slab_a);
         reset_to_dc_equilibrium(&mut slab_b);
         slab_a.cold_mut().ctrl_bus = None;
@@ -417,9 +382,9 @@ mod tests {
             is_master in any::<bool>(),
         ) {
             let tier = [Tier::Lite, Tier::Full, Tier::Pro, Tier::Ultra][tier_idx];
-            let fw = make_front_wire(g, k, c_lp, c_bp, c_u);
-            let bin = build_ultra_front_bin([fw; 3], false, false);
-            let (l, r) = run_parity(&bin, tier, 48_000.0, is_master);
+            let fh = make_front_hot(g, k, c_lp, c_bp, c_u);
+            let bin = build_ultra_front_bin(false, false);
+            let (l, r) = run_parity(&bin, Some([fh; 3]), tier, 48_000.0, is_master);
             prop_assert!(l.iter().chain(r.iter()).all(|v| v.is_finite()));
         }
     }

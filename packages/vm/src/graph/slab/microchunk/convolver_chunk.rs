@@ -483,40 +483,42 @@ mod tests {
 
     fn verify_convolver_chunk4_parity<B: GraphBackend>(tier: Tier, host_hz: f32) {
         let mut a0 = DnamBinBuildInput::default_arena0_lite();
-        a0.crossbar.cell_desc.tier_flags = zerocopy::byteorder::little_endian::U16::new(0x000F);
+        a0.meta_and_pooled_pq.cell_desc.tier_flags =
+            zerocopy::byteorder::little_endian::U16::new(0x000F);
         for i in 0..32 {
-            a0.conv_fir_lite.fir_l[i] = F32::new(((i as f32) + 1.0) * 0.004);
-            a0.conv_fir_lite.fir_r[i] = F32::new(-((i as f32) + 2.0) * 0.003);
+            a0.t_dense_lite.fir_l[i] = F32::new(((i as f32) + 1.0) * 0.004);
+            a0.t_dense_lite.fir_r[i] = F32::new(-((i as f32) + 2.0) * 0.003);
         }
         for b in 0..2 {
             for p in 0..4 {
-                a0.conv_kautz_lite[b].r_low[p] = F32::new(0.80 - 0.05 * (p as f32));
-                a0.conv_kautz_lite[b].onset_delay_samp[p] =
+                a0.l_modal_lite[b].log2_fc_hz[p] = F32::new(8.5 + 0.5 * (p as f32));
+                a0.l_modal_lite[b].k_fp16[p] =
+                    zerocopy::byteorder::little_endian::U16::new(crate::math::f32_to_fp16(0.5));
+                a0.l_modal_lite[b].onset_delay_samp_48k[p] =
                     zerocopy::byteorder::little_endian::U16::new((p as u16) * 2);
-                a0.conv_kautz_lite[b].c_cross_fp16[p] =
+                a0.l_modal_lite[b].c_cross_fp16[p] =
                     zerocopy::byteorder::little_endian::U16::new(crate::math::f32_to_fp16(0.05));
-                a0.conv_kautz_lite[b].theta[p] = F32::new(0.15 + 0.1 * (p as f32));
-                a0.conv_kautz_lite[b].b_gamma[p] = F32::new(0.25);
-                a0.conv_kautz_lite[b].c_re_l[p] = F32::new(0.4);
-                a0.conv_kautz_lite[b].c_im_l[p] = F32::new(-0.15);
-                a0.conv_kautz_lite[b].c_re_r[p] = F32::new(-0.3);
-                a0.conv_kautz_lite[b].c_im_r[p] = F32::new(0.2);
+                a0.l_modal_lite[b].b_gamma[p] = F32::new(0.25);
+                a0.l_modal_lite[b].w_lp_l[p] = F32::new(0.4);
+                a0.l_modal_lite[b].w_bp_l[p] = F32::new(-0.15);
+                a0.l_modal_lite[b].w_lp_r[p] = F32::new(-0.3);
+                a0.l_modal_lite[b].w_bp_r[p] = F32::new(0.2);
             }
         }
         let mut a1 = Arena1FullDeltaWire::new_zeroed();
         for i in 0..16 {
-            a1.conv_fir_full.fir_l[i] = F32::new(0.002 * ((i as f32) + 1.0));
-            a1.conv_fir_full.fir_r[i] = F32::new(-0.0015 * ((i as f32) + 1.0));
+            a1.t_dense_full.fir_l[i] = F32::new(0.002 * ((i as f32) + 1.0));
+            a1.t_dense_full.fir_r[i] = F32::new(-0.0015 * ((i as f32) + 1.0));
         }
         let mut a2 = Arena2ProDeltaWire::new_zeroed();
         for i in 0..48 {
-            a2.conv_fir_pro.fir_l[i] = F32::new(-0.001 * ((i as f32) + 1.0));
-            a2.conv_fir_pro.fir_r[i] = F32::new(0.0012 * ((i as f32) + 1.0));
+            a2.t_dense_pro.fir_l[i] = F32::new(-0.001 * ((i as f32) + 1.0));
+            a2.t_dense_pro.fir_r[i] = F32::new(0.0012 * ((i as f32) + 1.0));
         }
         let mut a3 = Arena3UltraDeltaWire::new_zeroed();
         for i in 0..32 {
-            a3.conv_fir_ultra.fir_l[i] = F32::new(0.0008 * ((i as f32) + 1.0));
-            a3.conv_fir_ultra.fir_r[i] = F32::new(-0.0009 * ((i as f32) + 1.0));
+            a3.t_dense_ultra.fir_l[i] = F32::new(0.0008 * ((i as f32) + 1.0));
+            a3.t_dense_ultra.fir_r[i] = F32::new(-0.0009 * ((i as f32) + 1.0));
         }
         let input = DnamBinBuildInput {
             reference_sample_rate_hz: 48_000,
@@ -527,19 +529,16 @@ mod tests {
             declared_max_delay_48k: 128,
             dc_blocker_pole_5hz: crate::math::TANK_DC_BLOCKER_48K_F32,
             tail_time_ms: 100.0,
-            ro_pole_48k: 0.99,
             switch_xfade_samples: 0,
             content_hash_prefix: [0; 8],
             controls: &[],
-            cp1_overflow: &[],
             tsyn: &[],
-            cext: None,
             arena0: &a0,
             arena1: Some(&a1),
             arena2: Some(&a2),
             arena3: Some(&a3),
         };
-        let mut bin_buf = alloc::vec![0_u8; 32_768];
+        let mut bin_buf = alloc::vec![0_u8; 128 + crate::bin::ARENA3_ULTRA_CUMULATIVE_BYTES + 256];
         let bin_len = encode_dnam_bin_into(&input, &mut bin_buf).unwrap();
         let view = DnamBinView::parse(&bin_buf[..bin_len]).unwrap();
 
@@ -587,35 +586,24 @@ mod tests {
         cancel_signed_zero: bool,
     ) {
         let mut a0 = DnamBinBuildInput::default_arena0_lite();
-        a0.crossbar.cell_desc.tier_flags = zerocopy::byteorder::little_endian::U16::new(0x000F);
+        a0.meta_and_pooled_pq.cell_desc.tier_flags =
+            zerocopy::byteorder::little_endian::U16::new(0x000F);
         let mut a1 = Arena1FullDeltaWire::new_zeroed();
         let a2 = Arena2ProDeltaWire::new_zeroed();
         let a3 = Arena3UltraDeltaWire::new_zeroed();
 
         for i in 0..8 {
-            let d_lite = (i as u16) * 3 + 1;
-            let d_full = (i as u16) * 3 + 2;
+            let d_lite = ((i as u16) * 3 + 1) as f32;
+            let d_full = ((i as u16) * 3 + 2) as f32;
             if enable_lite {
                 let g = if cancel_signed_zero {
                     0.25_f32
                 } else {
                     0.15 + 0.03 * (i as f32)
                 };
-                let g_x = if cancel_signed_zero {
-                    0.125_f32
-                } else {
-                    -0.08 + 0.02 * (i as f32)
-                };
-                a0.conv_er_lite.tap_delay_48k[i] =
-                    zerocopy::byteorder::little_endian::U16::new(d_lite);
-                a0.conv_er_lite.tap_gain_ll_fp16[i] =
-                    zerocopy::byteorder::little_endian::U16::new(crate::math::f32_to_fp16(g));
-                a0.conv_er_lite.tap_gain_lr_fp16[i] =
-                    zerocopy::byteorder::little_endian::U16::new(crate::math::f32_to_fp16(g_x));
-                a0.conv_er_lite.tap_gain_rl_fp16[i] =
-                    zerocopy::byteorder::little_endian::U16::new(crate::math::f32_to_fp16(-g_x));
-                a0.conv_er_lite.tap_gain_rr_fp16[i] =
-                    zerocopy::byteorder::little_endian::U16::new(crate::math::f32_to_fp16(g * 0.8));
+                a0.t_sparse_er_lite.delay_samples_48k[i] = F32::new(d_lite);
+                a0.t_sparse_er_lite.gain_l_f32[i] = F32::new(g);
+                a0.t_sparse_er_lite.gain_r_f32[i] = F32::new(g * 0.8);
             }
             if enable_full {
                 let g = if cancel_signed_zero {
@@ -623,25 +611,10 @@ mod tests {
                 } else {
                     0.11 + 0.025 * (i as f32)
                 };
-                let g_x = if cancel_signed_zero {
-                    -0.125_f32
-                } else {
-                    0.07 - 0.015 * (i as f32)
-                };
-                a1.conv_er_full.tap_delay_48k[i] =
-                    zerocopy::byteorder::little_endian::U16::new(if cancel_signed_zero {
-                        d_lite
-                    } else {
-                        d_full
-                    });
-                a1.conv_er_full.tap_gain_ll_fp16[i] =
-                    zerocopy::byteorder::little_endian::U16::new(crate::math::f32_to_fp16(g));
-                a1.conv_er_full.tap_gain_lr_fp16[i] =
-                    zerocopy::byteorder::little_endian::U16::new(crate::math::f32_to_fp16(g_x));
-                a1.conv_er_full.tap_gain_rl_fp16[i] =
-                    zerocopy::byteorder::little_endian::U16::new(crate::math::f32_to_fp16(-g_x));
-                a1.conv_er_full.tap_gain_rr_fp16[i] =
-                    zerocopy::byteorder::little_endian::U16::new(crate::math::f32_to_fp16(g * 0.8));
+                a1.t_sparse_er_full.delay_samples_48k[i] =
+                    F32::new(if cancel_signed_zero { d_lite } else { d_full });
+                a1.t_sparse_er_full.gain_l_f32[i] = F32::new(g);
+                a1.t_sparse_er_full.gain_r_f32[i] = F32::new(g * 0.8);
             }
         }
 
@@ -654,19 +627,16 @@ mod tests {
             declared_max_delay_48k: 128,
             dc_blocker_pole_5hz: crate::math::TANK_DC_BLOCKER_48K_F32,
             tail_time_ms: 0.0,
-            ro_pole_48k: 0.99,
             switch_xfade_samples: 0,
             content_hash_prefix: [0; 8],
             controls: &[],
-            cp1_overflow: &[],
             tsyn: &[],
-            cext: None,
             arena0: &a0,
             arena1: Some(&a1),
             arena2: Some(&a2),
             arena3: Some(&a3),
         };
-        let mut bin_buf = alloc::vec![0_u8; 32_768];
+        let mut bin_buf = alloc::vec![0_u8; 128 + crate::bin::ARENA3_ULTRA_CUMULATIVE_BYTES + 256];
         let bin_len = encode_dnam_bin_into(&input, &mut bin_buf).unwrap();
         let view = DnamBinView::parse(&bin_buf[..bin_len]).unwrap();
 

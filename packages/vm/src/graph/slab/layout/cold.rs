@@ -12,9 +12,7 @@ use dnam_kernels::{
 };
 use zerocopy::FromZeros;
 
-use crate::bin::{
-    CrossbarWire, ErSparseBank8Wire, KautzSoaBlockWire, OpNPreBaseWire, TransportQuadWire,
-};
+use crate::bin::TransportQuadWire;
 use crate::control::{ControlBus, ControlBusBacking};
 use crate::graph::GraphBackend;
 use crate::graph::convolver::high_sr::ConvolverHighSrFirExt;
@@ -28,6 +26,7 @@ use crate::graph::transport::{
     QuadColdMeta, QuadColdRuntime, QuadEffectiveTargets, TRANSPORT_MAX_QUADS,
     TransportQuadHotCompact,
 };
+use crate::graph::v5_compat::{CrossbarWire, ErSparseBank8Wire, KautzSoaBlockWire, OpNPreBaseWire};
 use crate::graph::zoh::ZohRateContext;
 use crate::math::{DefaultMathBackend, ScalarBackend, f32_to_fp16};
 use crate::types::{ColdBuf, Tier};
@@ -98,12 +97,12 @@ pub struct SonaColdTail<'a, B: GraphBackend> {
     pub transport_ext: [TransportExtRing<'a>; TRANSPORT_MAX_QUADS],
     pub transport_schroeder: [PartitionedSchroederBank<'a>; TRANSPORT_MAX_QUADS],
     pub master_os: CoreOversamplerMasterCold,
-    pub wire_crossbar: CrossbarWire,
-    pub wire_er_lite: ErSparseBank8Wire,
-    pub wire_er_full: ErSparseBank8Wire,
+    pub(crate) wire_crossbar: CrossbarWire,
+    pub(crate) wire_er_lite: ErSparseBank8Wire,
+    pub(crate) wire_er_full: ErSparseBank8Wire,
     pub er_sparse_lite: ErSparseBankHot<8>,
     pub er_sparse_full: ErSparseBankHot<8>,
-    pub wire_kautz: [KautzSoaBlockWire; MAX_KAUTZ_BANKS],
+    pub(crate) wire_kautz: [KautzSoaBlockWire; MAX_KAUTZ_BANKS],
     pub wire_transport_quads: [TransportQuadWire; TRANSPORT_MAX_QUADS],
     pub base_core_quads: [CoreQuadHot; MAX_CORE_QUADS],
     pub base_core_ext: [CoreQuadExtCold; MAX_CORE_QUADS],
@@ -122,7 +121,7 @@ pub struct SonaColdTail<'a, B: GraphBackend> {
     pub base_op_t_gain: f32,
     pub base_tank_dry_mix: f32,
     pub ro_pole_48k: f32,
-    pub base_op_n_pre: OpNPreBaseWire,
+    pub(crate) base_op_n_pre: OpNPreBaseWire,
     pub stage_latent_mods_fp16: [u16; 96],
     pub stage_latent_ctrl_ultra_fp16: [u16; 256],
     pub tier_gain_trim: [f32; 4],
@@ -593,6 +592,7 @@ impl<'a, B: GraphBackend> SonaHotSlab<'a, B> {
         }
     }
 
+    #[allow(dead_code)]
     #[inline(always)]
     pub(crate) fn tile_hot_mut(&mut self, t: usize) -> &mut SonaInterBlockTileHot {
         match t {

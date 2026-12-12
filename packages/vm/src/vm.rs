@@ -473,7 +473,7 @@ impl<'a, B: GraphBackend> SonaVm<'a, B> {
 mod tests {
     use super::*;
     use crate::bin::{DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, encode_dnam_bin_into};
-    use crate::control::{ControlBusBacking, ControlClampDescriptor, Cp1ContributorSlot};
+    use crate::control::{ControlBusBacking, ControlClampDescriptor};
     use crate::graph::SonaColdTail;
 
     #[test]
@@ -488,13 +488,10 @@ mod tests {
             declared_max_delay_48k: 128,
             dc_blocker_pole_5hz: crate::math::TANK_DC_BLOCKER_48K_F32,
             tail_time_ms: 0.0,
-            ro_pole_48k: 0.99,
             switch_xfade_samples: 0,
             content_hash_prefix: [0; 8],
             controls: &[],
-            cp1_overflow: &[],
             tsyn: &[],
-            cext: None,
             arena0: &a0,
             arena1: None,
             arena2: None,
@@ -506,17 +503,9 @@ mod tests {
         let mut cold = [SonaColdTail::<DefaultMathBackend>::empty()];
         let mut descs = [ControlClampDescriptor::empty(); 1];
         let (mut raw, mut cl, mut norm, mut sw) = ([0.0; 1], [0.0; 1], [0.0; 1], [0; 1]);
-        let mut con = [Cp1ContributorSlot::zero(); 8];
-        let ctrl = ControlBusBacking::from_slices(
-            &mut descs,
-            &mut raw,
-            &mut cl,
-            &mut norm,
-            &mut sw,
-            &mut con,
-            &[],
-        )
-        .unwrap();
+        let ctrl =
+            ControlBusBacking::from_slices(&mut descs, &mut raw, &mut cl, &mut norm, &mut sw, &[])
+                .unwrap();
         let backing = SonaVmBacking {
             control_bus: ctrl,
             convolver_fir_ext: &mut [],
@@ -570,14 +559,12 @@ mod tests {
         let mut descs_pre = [ControlClampDescriptor::empty(); 1];
         let (mut raw_pre, mut cl_pre, mut norm_pre, mut sw_pre) =
             ([0.0; 1], [0.0; 1], [0.0; 1], [0; 1]);
-        let mut con_pre = [Cp1ContributorSlot::zero(); 8];
         let ctrl_pre = ControlBusBacking::from_slices(
             &mut descs_pre,
             &mut raw_pre,
             &mut cl_pre,
             &mut norm_pre,
             &mut sw_pre,
-            &mut con_pre,
             &[],
         )
         .unwrap();
@@ -618,27 +605,21 @@ mod tests {
         use zerocopy::byteorder::little_endian::{F32, U16};
 
         let mut a0 = DnamBinBuildInput::default_arena0_lite();
-        a0.core_quads[0].in_mid_weight_fp16 =
-            [0.6, 0.3, 0.0, 0.0].map(|v| U16::new(f32_to_fp16(v)));
-        a0.core_quads[0].in_side_weight_fp16 =
-            [0.25, -0.15, 0.0, 0.0].map(|v| U16::new(f32_to_fp16(v)));
-        a0.core_quads[0].svf_g = [0.28; 4].map(F32::new);
-        a0.core_quads[0].svf_k_fp16 = [U16::new(f32_to_fp16(0.707)); 4];
-        a0.core_quads[0].adaa_drive_fp16 = [U16::new(f32_to_fp16(1.2)); 4];
-        a0.core_quads[0].c_lp_fp16 = [U16::new(f32_to_fp16(0.4)); 4];
-        a0.core_quads[0].c_u_fp16 = [U16::new(f32_to_fp16(0.8)); 4];
-        a0.core_quads[0].lru_alpha_rel = [0.2; 4].map(F32::new);
-        a0.core_quads[0].lru_alpha_atk = [0.9; 4].map(F32::new);
-        a0.core_quads[0].lru_kappa_fp16 = [U16::new(f32_to_fp16(0.25)); 4];
-        a0.conv_fir_lite.fir_l[0] = F32::new(0.75);
-        a0.conv_fir_lite.fir_r[0] = F32::new(0.65);
-        a0.conv_fir_lite.fir_l[1] = F32::new(0.15);
-        a0.conv_fir_lite.fir_r[1] = F32::new(-0.1);
-        a0.linear_readout_lite.direct_s2_u_gain = [F32::new(0.8), F32::new(0.7)];
-        a0.linear_readout_lite.w_ro_fp16[0] = U16::new(f32_to_fp16(0.4));
-        a0.linear_readout_lite.w_ro_fp16[1] = U16::new(f32_to_fp16(0.3));
-        a0.linear_readout_lite.w_ro_fp16[6] = U16::new(f32_to_fp16(0.5));
-        a0.linear_readout_lite.w_ro_fp16[7] = U16::new(f32_to_fp16(0.45));
+        a0.strip_0.w_in_mid_fp16 = [0.6, 0.3, 0.0, 0.0].map(|v| U16::new(f32_to_fp16(v)));
+        a0.strip_0.w_in_side_fp16 = [0.25, -0.15, 0.0, 0.0].map(|v| U16::new(f32_to_fp16(v)));
+        a0.strip_0.stages_l[0].k_fp16 = [U16::new(f32_to_fp16(0.707)); 4];
+        a0.strip_0.stages_l[0].c_lp_fp16 = [U16::new(f32_to_fp16(0.4)); 4];
+        a0.strip_0.stages_l[0].c_u_fp16 = [U16::new(f32_to_fp16(0.8)); 4];
+        a0.strip_0.stages_s[0].drive_fp16 = [U16::new(f32_to_fp16(1.2)); 4];
+        a0.t_dense_lite.fir_l[0] = F32::new(0.75);
+        a0.t_dense_lite.fir_r[0] = F32::new(0.65);
+        a0.t_dense_lite.fir_l[1] = F32::new(0.15);
+        a0.t_dense_lite.fir_r[1] = F32::new(-0.1);
+        a0.meta_and_pooled_pq.g_di_lr = [F32::new(0.8), F32::new(0.7)];
+        a0.strip_0.w_ro_lr_f32[0][0] = F32::new(0.4);
+        a0.strip_0.w_ro_lr_f32[1][0] = F32::new(0.3);
+        a0.strip_0.w_ro_lr_f32[0][16] = F32::new(0.5);
+        a0.strip_0.w_ro_lr_f32[1][16] = F32::new(0.45);
         a0.transport_lite.delay_samples = [8.0, 11.0, 14.0, 19.0].map(F32::new);
         a0.transport_lite.g_loop = F32::new(0.45);
         a0.transport_lite.input_gains_fp16 =
@@ -647,7 +628,7 @@ mod tests {
             [0.35, -0.2, 0.25, 0.15].map(|v| U16::new(f32_to_fp16(v)));
         a0.transport_lite.wet_tap_r_fp16 =
             [-0.2, 0.4, 0.15, 0.25].map(|v| U16::new(f32_to_fp16(v)));
-        a0.control_bus_lite.tank_dry_mix_fp16 = U16::new(f32_to_fp16(0.75));
+        a0.control_bus.tank_dry_mix_fp16 = U16::new(f32_to_fp16(0.75));
         let input = DnamBinBuildInput {
             reference_sample_rate_hz: 48_000,
             header_flags,
@@ -657,13 +638,10 @@ mod tests {
             declared_max_delay_48k: 128,
             dc_blocker_pole_5hz: crate::math::TANK_DC_BLOCKER_48K_F32,
             tail_time_ms: 100.0,
-            ro_pole_48k: 0.99,
             switch_xfade_samples: 0,
             content_hash_prefix: [7; 8],
             controls,
-            cp1_overflow: &[],
             tsyn: &[],
-            cext: None,
             arena0: &a0,
             arena1: None,
             arena2: None,
@@ -683,18 +661,10 @@ mod tests {
         let mut cold = [SonaColdTail::<DefaultMathBackend>::empty()];
         let mut descs = [ControlClampDescriptor::empty(); 1];
         let (mut raw, mut cl, mut norm, mut sw) = ([0.0; 1], [0.0; 1], [0.0; 1], [0; 1]);
-        let mut con = [Cp1ContributorSlot::zero(); 8];
         let mut fir_ext = [0.0_f32; crate::graph::EXT_FIR_STORAGE_F32_LEN];
-        let ctrl = ControlBusBacking::from_slices(
-            &mut descs,
-            &mut raw,
-            &mut cl,
-            &mut norm,
-            &mut sw,
-            &mut con,
-            &[],
-        )
-        .unwrap();
+        let ctrl =
+            ControlBusBacking::from_slices(&mut descs, &mut raw, &mut cl, &mut norm, &mut sw, &[])
+                .unwrap();
         let backing = SonaVmBacking {
             control_bus: ctrl,
             convolver_fir_ext: &mut fir_ext,
@@ -789,30 +759,12 @@ mod tests {
         );
         let (mut r_a, mut c_a, mut n_a, mut s_a) = ([0.0; 1], [0.0; 1], [0.0; 1], [0; 1]);
         let (mut r_b, mut c_b, mut n_b, mut s_b) = ([0.0; 1], [0.0; 1], [0.0; 1], [0; 1]);
-        let (mut con_a, mut con_b) = (
-            [Cp1ContributorSlot::zero(); 8],
-            [Cp1ContributorSlot::zero(); 8],
-        );
-        let ctrl_a = ControlBusBacking::from_slices(
-            &mut d_a,
-            &mut r_a,
-            &mut c_a,
-            &mut n_a,
-            &mut s_a,
-            &mut con_a,
-            &[],
-        )
-        .unwrap();
-        let ctrl_b = ControlBusBacking::from_slices(
-            &mut d_b,
-            &mut r_b,
-            &mut c_b,
-            &mut n_b,
-            &mut s_b,
-            &mut con_b,
-            &[],
-        )
-        .unwrap();
+        let ctrl_a =
+            ControlBusBacking::from_slices(&mut d_a, &mut r_a, &mut c_a, &mut n_a, &mut s_a, &[])
+                .unwrap();
+        let ctrl_b =
+            ControlBusBacking::from_slices(&mut d_b, &mut r_b, &mut c_b, &mut n_b, &mut s_b, &[])
+                .unwrap();
         let mut vm_a = SonaVm::<DefaultMathBackend>::open_dnam_bin(
             &buf_1[..n_1],
             Tier::Lite,

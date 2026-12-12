@@ -1,10 +1,10 @@
-//! Always-inlined `ControlBus` boundary evaluation & `4`-frame micro-ramp frame stepping
-//! (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, deterministic `GRA`, `0`-MAC idle skip,
+//! Always-inlined unified Arena 0 `ControlBus` boundary evaluation & `4`-frame micro-ramp frame
+//! stepping (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, `ADR-0030`, `0`-MAC idle skip,
 //! `0-ULP` parity with [`crate::control::ControlBus::step_frame`]).
 
 #![forbid(unsafe_code)]
 
-use crate::control::gra::eval_gra_dynamic_stage_12ch;
+use crate::control::gra::{GRA_MAX_D, eval_gra_dynamic_stage_12ch};
 use crate::control::tempo::{
     CANONICAL_SUBDIV_HZ_PER_BPM_F64, smooth_relock_q32_tick, subdivision_phase_q32,
 };
@@ -74,33 +74,19 @@ pub(super) fn eval_dispatch_into_ramp_targets<B: MathBackend>(
     q2_01: &[f32; 4],
     q2_23: &[f32; 4],
 ) {
-    let use_ultra_gra =
-        matches!(bus.tier, crate::types::Tier::Ultra) && bus.gra_has_ultra && bus.gra_ultra.active;
-    if use_ultra_gra || bus.gra_base.active {
-        let out = if use_ultra_gra {
-            eval_gra_dynamic_stage_12ch::<B, 16>(
-                &bus.gra_ultra.dyn_gate,
-                &bus.gra_cache,
-                *q2_01,
-                *q2_23,
-                bus.env_states,
-                bus.gra_lfo_rate_state,
-            )
-        } else {
-            eval_gra_dynamic_stage_12ch::<B, 8>(
-                &bus.gra_base.dyn_gate,
-                &bus.gra_cache,
-                *q2_01,
-                *q2_23,
-                bus.env_states,
-                bus.gra_lfo_rate_state,
-            )
-        };
+    if bus.gra.active {
+        let out = eval_gra_dynamic_stage_12ch::<B, GRA_MAX_D>(
+            &bus.gra.dyn_gate,
+            &bus.gra_cache,
+            *q2_01,
+            *q2_23,
+            bus.env_states,
+            bus.gra_lfo_rate_state,
+        );
         bus.gra_lfo_rate_state = bus.lfo_rate_delta_state[0];
         bus.stage_targets = out.stage_targets;
-        bus.ctrl_basis_4.copy_from_slice(&out.z_stage[0..4]);
-        bus.z_stage_ultra.copy_from_slice(&out.z_stage[4..8]);
-        bus.z_head_ultra.copy_from_slice(&out.z_head[4..8]);
+        bus.z_stage_target = out.z_stage;
+        bus.z_head_target = out.z_head;
 
         bus.ramp_bank.target[0..32].copy_from_slice(&out.stage_targets);
         bus.ramp_bank.target[RAMP_OFF_SLOT31_R] = out.slot31_lr[1];
@@ -113,24 +99,15 @@ pub(super) fn eval_dispatch_into_ramp_targets<B: MathBackend>(
     }
 
     bus.stage_targets = [0.0; STAGE_TARGET_SLOTS];
-    bus.ramp_bank.target[0..32].fill(0.0);
-    bus.ramp_bank.target[RAMP_OFF_SLOT31_R] = 0.0;
-    bus.ramp_bank.target[RAMP_OFF_SLOT31_PAD..RAMP_OFF_Z_STAGE].fill(0.0);
-    bus.ramp_bank.target[RAMP_OFF_Z_STAGE..RAMP_OFF_Z_STAGE + 16].fill(0.0);
-    bus.ramp_bank.target[RAMP_OFF_Z_STAGE..RAMP_OFF_Z_STAGE + 4].copy_from_slice(&bus.ctrl_basis_4);
-    bus.ramp_bank.target[RAMP_OFF_Z_STAGE + 4..RAMP_OFF_Z_STAGE + 8]
-        .copy_from_slice(&bus.z_stage_ultra);
-    bus.ramp_bank.target[RAMP_OFF_Z_HEAD..RAMP_OFF_Z_HEAD + 4].copy_from_slice(&bus.z_head);
-    bus.ramp_bank.target[RAMP_OFF_Z_HEAD + 4..RAMP_OFF_Z_HEAD + 8]
-        .copy_from_slice(&bus.z_head_ultra);
-    bus.ramp_bank.target[RAMP_OFF_G_STRIP..RAMP_OFF_G_STRIP + 8].fill(0.0);
-    bus.ramp_bank.target[RAMP_OFF_OP_T_Q..RAMP_OFF_OP_T_Q + 16].fill(0.0);
+    bus.z_stage_target = [0.0; 16];
+    bus.z_head_target = [0.0; 8];
+    bus.ramp_bank.target.fill(0.0);
 }
 
 impl<B: MathBackend> ControlBus<'_, B> {
     /// Always-inlined control-boundary update for `#[target_feature]` loops (`0-ULP` parity).
     ///
-    /// When `!self.is_dirty`, static `CP1` and `GRA` Stages 1–3 are skipped (`0` static MACs).
+    /// When `!self.is_dirty`, `GRA` Stages 1–3 are skipped (`0` static MACs).
     #[inline(always)]
     pub(crate) fn tick_control_boundary_inline(&mut self, sensory_env: Option<[f32; 4]>) {
         self.clamp_and_eval_static_if_dirty();

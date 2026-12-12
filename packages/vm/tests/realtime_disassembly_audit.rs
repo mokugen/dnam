@@ -47,9 +47,9 @@ fn retain_vm_realtime_roots() {
     core::hint::black_box::<
         for<'a> fn(&'a mut DefaultControlBus<'static>, Option<[f32; 4]>) -> Option<&'a [f32; 32]>,
     >(ControlBus::<'static, DefaultMathBackend>::step_frame);
-    core::hint::black_box::<fn(&mut DefaultControlBus<'_>, Option<[f32; 4]>)>(
-        step_control_frame_default,
-    );
+    core::hint::black_box::<
+        for<'a> fn(&'a mut DefaultControlBus<'static>, Option<[f32; 4]>) -> Option<&'a [f32; 32]>,
+    >(step_control_frame_default);
     core::hint::black_box::<fn(&mut DefaultControlBus<'_>, Option<[f32; 4]>)>(
         step_control_tick_3khz_default,
     );
@@ -352,7 +352,6 @@ const EXACT_OR_SUBSTR_ROOTS: &[&str] = &[
     "DynamicSonaVm>::reset",
     "DynamicSonaVm>::apply_tempo_bpm_with_subdivs",
     "DynamicSonaVm>::sync_transport_beat_phases_poly",
-    "evaluate_static_cp1_latents",
     "latch_immediate_at_init_or_reset",
     "sona_vm_apply_tempo_bpm_with_subdiv_default",
     "sona_vm_sync_transport_beat_phase_default",

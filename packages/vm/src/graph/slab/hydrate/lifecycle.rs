@@ -504,7 +504,7 @@ mod tests {
         assert_eq!(TIER_SWITCH_XFADE_SAMPLES, 48);
         assert_eq!(MAX_CORE_QUADS, 10);
         assert_eq!(cum_kautz_banks(Tier::Lite), 2);
-        assert_eq!(cum_kautz_banks(Tier::Full), 3);
+        assert_eq!(cum_kautz_banks(Tier::Full), 4);
         assert_eq!(cum_kautz_banks(Tier::Pro), 6);
         assert_eq!(cum_kautz_banks(Tier::Ultra), 8);
         assert_eq!(

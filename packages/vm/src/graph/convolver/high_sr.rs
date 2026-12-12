@@ -20,7 +20,7 @@ use alloc::vec;
 pub use dnam_kernels::{ER_SPARSE_RING_CAP, ER_SPARSE_RING_MASK};
 use dnam_kernels::{ErSparseBankHot, step_er_sparse_bank};
 
-use crate::bin::arena_wire::ErSparseBank8Wire;
+use crate::graph::v5_compat::ErSparseBank8Wire;
 use crate::math::{
     ceil_f64, clamp_finite_f32, const_abs_f64, flush_recursive_state_f32, rcp_nr6_f64,
     round_half_away_f64,
@@ -441,7 +441,10 @@ fn resample_stereo_pair_kaiser(
 /// cold `1 / rho_vm` ZOH delay scaling (`ref[dsp.op-m.kautz.er-sparse-bank]`, `0 FDIV`).
 #[inline]
 #[must_use]
-pub fn hydrate_er_sparse_bank_wire(wire: &ErSparseBank8Wire, rho_vm: f64) -> ErSparseBankHot<8> {
+pub(crate) fn hydrate_er_sparse_bank_wire(
+    wire: &ErSparseBank8Wire,
+    rho_vm: f64,
+) -> ErSparseBankHot<8> {
     let inv_rho = if rho_vm.is_finite() && rho_vm > 0.0 {
         rcp_nr6_f64(rho_vm) as f32
     } else {

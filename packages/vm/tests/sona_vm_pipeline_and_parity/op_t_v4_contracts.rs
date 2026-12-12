@@ -10,9 +10,9 @@ use zerocopy::FromZeros;
 use zerocopy::byteorder::little_endian::{F32, U16, U32};
 
 use dnam_vm::bin::{
-    Arena1FullDeltaWire, DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, PIPE_CANONICAL_V4_SONA,
-    SONA_META_SENSORY_QUAD, SONA_META_TRANSPORT_LFO, SONA_META_TRANSPORT_TAP_GAINS,
-    TRANSPORT_FLAG_EXT_F32, encode_dnam_bin,
+    Arena1FullDeltaWire, DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, PIPE_CANONICAL_V5_SONA,
+    SONA_META_OS2X, SONA_META_TRANSPORT_LFO, SONA_META_TRANSPORT_TAP_GAINS, TRANSPORT_FLAG_EXT_F32,
+    encode_dnam_bin,
 };
 use dnam_vm::graph::oversample::RenderMode;
 use dnam_vm::graph::transport::{
@@ -31,22 +31,18 @@ fn make_passthrough_core_arena0(
     op_t_gain: f32,
 ) -> dnam_vm::Arena0LiteWire {
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
-    a0.crossbar.pipeline_flags = U32::new(PIPE_CANONICAL_V4_SONA);
-    a0.crossbar.sona_meta_flags =
-        U32::new(SONA_META_SENSORY_QUAD | SONA_META_TRANSPORT_LFO | SONA_META_TRANSPORT_TAP_GAINS);
-    a0.crossbar.cell_desc.cell_flags = a0.crossbar.sona_meta_flags;
-    a0.crossbar.crossbar_op_gains_fp16 = [fp16_val(0.0), fp16_val(op_t_gain)];
+    a0.meta_and_pooled_pq.pipeline_flags = U32::new(PIPE_CANONICAL_V5_SONA);
+    a0.meta_and_pooled_pq.sona_meta_flags =
+        U32::new(SONA_META_OS2X | SONA_META_TRANSPORT_LFO | SONA_META_TRANSPORT_TAP_GAINS);
+    a0.meta_and_pooled_pq.cell_desc.cell_flags = a0.meta_and_pooled_pq.sona_meta_flags;
+    a0.meta_and_pooled_pq.crossbar_op_gains_fp16 = [fp16_val(0.0), fp16_val(op_t_gain)];
     for (k, &[wl, wr]) in opt_to_lr_q0.iter().enumerate() {
-        a0.control_bus_lite.rho_head_and_ctrl_tail[24 + k * 2] = F32::new(wl);
-        a0.control_bus_lite.rho_head_and_ctrl_tail[24 + k * 2 + 1] = F32::new(wr);
+        a0.meta_and_pooled_pq.temporal_route.opt_to_lr_fp16[k] = [fp16_val(wl), fp16_val(wr)];
     }
-    a0.core_quads[0].g0_fp16 = fp16_arr([1.0; 4]);
-    a0.core_quads[0].g_inf_fp16 = fp16_arr([1.0; 4]);
-    a0.core_quads[0].c_u_fp16 = fp16_arr([1.0, 0.0, 0.0, 0.0]);
-    a0.core_quads[0].out_gain_fp16 = fp16_arr([1.0, 0.0, 0.0, 0.0]);
-    a0.core_quads[0].in_mid_weight_fp16 = fp16_arr([1.0, 0.0, 0.0, 0.0]);
-    a0.core_quads[0].lin_mix_fp16 = fp16_arr([1.0, 0.0, 0.0, 0.0]);
-    a0.linear_readout_lite.direct_s2_u_gain = [F32::new(1.0), F32::new(1.0)];
+    a0.strip_0.w_in_mid_fp16 = fp16_arr([1.0, 0.0, 0.0, 0.0]);
+    a0.strip_0.stages_l[0].c_u_fp16 = fp16_arr([1.0, 0.0, 0.0, 0.0]);
+    a0.strip_0.stages_s[0].lin_mix_fp16 = fp16_arr([1.0, 0.0, 0.0, 0.0]);
+    a0.meta_and_pooled_pq.g_di_lr = [F32::new(1.0), F32::new(1.0)];
     a0.transport_lite = q0;
     a0
 }
@@ -58,19 +54,9 @@ fn encode_v4_two_quad_bin(
     op_t_gain: f32,
 ) -> Vec<u8> {
     let mut a0 = make_passthrough_core_arena0(q0, opt_to_lr_q0, op_t_gain);
-    a0.crossbar.cell_desc.tier_flags = U16::new(0x0003);
+    a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x0003);
     let mut a1 = Arena1FullDeltaWire::new_zeroed();
     a1.transport_full = q1;
-    for (k, &[wl, wr]) in opt_to_lr_q0.iter().enumerate() {
-        a1.crossbar_full.opt_to_lr_fp16[k] = [fp16_val(wl), fp16_val(wr)];
-    }
-    // Full tier ro_gains live at w_ro_and_mods_fp16[24 * 12..24 * 12 + 8]; indices 4,5 = direct_s2_u_gain.
-    a1.linear_readout_full.w_ro_and_mods_fp16[288 + 4] = fp16_val(1.0);
-    a1.linear_readout_full.w_ro_and_mods_fp16[288 + 5] = fp16_val(1.0);
-    for q in 0..2 {
-        a1.core_quads[q].g0_fp16 = fp16_arr([1.0; 4]);
-        a1.core_quads[q].g_inf_fp16 = fp16_arr([1.0; 4]);
-    }
     encode_dnam_bin(&DnamBinBuildInput {
         reference_sample_rate_hz: 48_000,
         header_flags: DNBN_FLAG_STEREO_OUT,
@@ -80,19 +66,16 @@ fn encode_v4_two_quad_bin(
         declared_max_delay_48k: 256,
         dc_blocker_pole_5hz: TANK_DC_BLOCKER_48K_F32,
         tail_time_ms: 0.0,
-        ro_pole_48k: 0.0,
         switch_xfade_samples: 0,
         content_hash_prefix: [0; 8],
         controls: &[],
-        cp1_overflow: &[],
         tsyn: &[],
-        cext: None,
         arena0: &a0,
         arena1: Some(&a1),
         arena2: None,
         arena3: None,
     })
-    .expect("encode v4 2-quad fixture")
+    .expect("encode v5 2-quad fixture")
 }
 
 /// verify[dsp.op-t.routing.per-quad-and-series]
@@ -389,13 +372,10 @@ fn test_op_t_v4_pure_crossbar_unitary_freeze_period_invariance_and_0ulp_parity()
             declared_max_delay_48k: 256,
             dc_blocker_pole_5hz: TANK_DC_BLOCKER_48K_F32,
             tail_time_ms: 0.0,
-            ro_pole_48k: 0.0,
             switch_xfade_samples: 0,
             content_hash_prefix: [0; 8],
             controls: &[],
-            cp1_overflow: &[],
             tsyn: &[],
-            cext: None,
             arena0: &a0,
             arena1: None,
             arena2: None,

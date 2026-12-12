@@ -1,5 +1,5 @@
-//! Zero-allocation in-place `.dnam-bin` reload implementation and tests for [`ControlBus`]
-//! (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, deterministic `GRA` / zero `CEXT`).
+//! Zero-allocation in-place `.dnam-bin` v5.0 reload implementation and tests for [`ControlBus`]
+//! (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, `ADR-0030`).
 
 #![forbid(unsafe_code)]
 
@@ -8,16 +8,11 @@ use crate::math::MathBackend;
 use crate::types::{Tier, VmError};
 
 use super::super::state::ControlBus;
-use super::wire_gra::decode_gra_weights;
-use super::{
-    ControlLoadCounts, decode_control_wire_params, populate_control_backing_from_view,
-    required_cp1_contributors,
-};
+use super::{decode_control_wire_params, populate_control_backing_from_view};
 
 impl<'a, B: MathBackend> ControlBus<'a, B> {
-    /// Reloads all descriptors, `CP1` contributors, `"TSYN"` rows, `GRA` dispatch
-    /// weights, and LFO parameters in-place from `view` (`0` heap allocations, `0` drops,
-    /// fail-closed capacity).
+    /// Reloads all descriptors, `"TSYN"` rows, unified Arena 0 `GRA` weights, and LFO parameters
+    /// in-place from `view` (`0` heap allocations, `0` drops, fail-closed capacity).
     pub fn reload_from_dnam_bin_in_place(
         &mut self,
         view: &DnamBinView<'_>,
@@ -28,46 +23,23 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
             return Err(VmError::InvalidTier);
         }
         let num_controls = view.header.num_controls.get() as usize;
-        let (ctrl_cap, cp1_cap, tsyn_cap) = self.backing.capacity_limits();
+        let (ctrl_cap, tsyn_cap) = self.backing.capacity_limits();
         if num_controls > ctrl_cap {
             return Err(VmError::InsufficientBackingCapacity);
         }
         if !view.tsyn_entries.is_empty() && view.tsyn_entries.len() > tsyn_cap {
             return Err(VmError::InsufficientBackingCapacity);
         }
-        let req_cp1 = required_cp1_contributors(view)?;
-        if req_cp1 > cp1_cap {
-            return Err(VmError::InsufficientBackingCapacity);
-        }
-        let (num_contributors, distinct_contributor_controls) =
-            populate_control_backing_from_view(view, tier, num_controls, &mut self.backing, true)?;
+        populate_control_backing_from_view(view, num_controls, &mut self.backing, true)?;
 
-        let a0_cb = &view.arena0.control_bus_lite;
-        let a3_cb = if tier == Tier::Ultra || view.retained_tier == Tier::Ultra {
-            view.arena3.map(|a3| &a3.control_bus_ultra_delta)
-        } else {
-            None
-        };
-        decode_gra_weights(
-            a0_cb,
-            a3_cb,
-            view.cp1_overflow,
-            &mut self.gra_base,
-            &mut self.gra_ultra,
-            &mut self.gra_has_ultra,
-        )?;
-
-        let decoded = decode_control_wire_params(view, tier);
+        let meta = view.arena0.control_bus.decode_into(&mut self.gra)?;
+        let decoded = decode_control_wire_params(view, meta);
         self.apply_decoded_state(
             decoded,
             tier,
             host_sample_rate_hz,
-            ControlLoadCounts {
-                controls: num_controls,
-                contributors: num_contributors,
-                distinct_controls: distinct_contributor_controls,
-                tsyn: view.tsyn_entries.len(),
-            },
+            num_controls,
+            view.tsyn_entries.len(),
         );
         Ok(())
     }
@@ -76,8 +48,10 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bin::{DnamBinBuildInput, DnamBinView, TempoSyncEntryWire, encode_dnam_bin_into};
-    use crate::control::{ControlClampDescriptor, ControlTsynBacking, Cp1ContributorSlot};
+    use crate::bin::{
+        ARENA0_LITE_BYTES, DnamBinBuildInput, DnamBinView, TempoSyncEntryWire, encode_dnam_bin_into,
+    };
+    use crate::control::{ControlClampDescriptor, ControlTsynBacking};
     use crate::math::f32_to_fp16;
     use zerocopy::FromZeros;
     use zerocopy::byteorder::little_endian::{F32, U16};
@@ -85,7 +59,7 @@ mod tests {
     #[test]
     fn test_in_place_reload_preserves_backing_addrs_and_fails_closed() {
         let mut a0_a = DnamBinBuildInput::default_arena0_lite();
-        a0_a.control_bus_lite.tank_dry_mix_fp16 = U16::new(f32_to_fp16(0.25));
+        a0_a.control_bus.tank_dry_mix_fp16 = U16::new(f32_to_fp16(0.25));
         let desc0 = ControlClampDescriptor::range(0.0, 1.0, 0.5, 1, [0.0; 3]).to_wire();
         let ctrls_a = [desc0];
         let in_a = DnamBinBuildInput {
@@ -97,25 +71,22 @@ mod tests {
             declared_max_delay_48k: 4_096,
             dc_blocker_pole_5hz: crate::math::TANK_DC_BLOCKER_48K_F32,
             tail_time_ms: 0.0,
-            ro_pole_48k: 0.99,
             switch_xfade_samples: 0,
             content_hash_prefix: [0; 8],
             controls: &ctrls_a,
-            cp1_overflow: &[],
             tsyn: &[],
-            cext: None,
             arena0: &a0_a,
             arena1: None,
             arena2: None,
             arena3: None,
         };
-        let mut buf_a = [0_u8; 16_384];
+        let mut buf_a = [0_u8; 128 + 256 + ARENA0_LITE_BYTES];
         let len_a = encode_dnam_bin_into(&in_a, &mut buf_a).unwrap();
         let view_a = DnamBinView::parse(&buf_a[..len_a]).unwrap();
 
         let mut a0_b = DnamBinBuildInput::default_arena0_lite();
-        a0_b.control_bus_lite.tank_dry_mix_fp16 = U16::new(f32_to_fp16(0.75));
-        a0_b.control_bus_lite.lfo_skew_fp16 = [U16::new(f32_to_fp16(0.5)), U16::new(0)];
+        a0_b.control_bus.tank_dry_mix_fp16 = U16::new(f32_to_fp16(0.75));
+        a0_b.control_bus.lfo_skew_fp16[0] = U16::new(f32_to_fp16(0.5));
         let ctrls_b = [desc0, desc0];
         let mut tsyn_row = TempoSyncEntryWire::new_zeroed();
         tsyn_row.ctrl_idx = U16::new(0);
@@ -132,7 +103,7 @@ mod tests {
             arena0: &a0_b,
             ..in_a
         };
-        let mut buf_b = [0_u8; 16_384];
+        let mut buf_b = [0_u8; 128 + 512 + ARENA0_LITE_BYTES];
         let len_b = encode_dnam_bin_into(&in_b, &mut buf_b).unwrap();
         let view_b = DnamBinView::parse(&buf_b[..len_b]).unwrap();
 
@@ -141,7 +112,7 @@ mod tests {
             controls: &ctrls_c,
             ..in_a
         };
-        let mut buf_c = [0_u8; 16_384];
+        let mut buf_c = [0_u8; 128 + 512 + ARENA0_LITE_BYTES];
         let len_c = encode_dnam_bin_into(&in_c, &mut buf_c).unwrap();
         let view_c = DnamBinView::parse(&buf_c[..len_c]).unwrap();
 
@@ -150,7 +121,6 @@ mod tests {
         let mut c = [0.0_f32; 2];
         let mut n = [0.0_f32; 2];
         let mut s = [0_u8; 2];
-        let mut slots = [Cp1ContributorSlot::zero(); 8];
         let mut tsyn_mut = [TempoSyncEntryWire::new_zeroed(); 1];
         let backing = super::super::ControlBusBacking::from_mut_slices(
             &mut d,
@@ -158,7 +128,6 @@ mod tests {
             &mut c,
             &mut n,
             &mut s,
-            &mut slots,
             &mut tsyn_mut,
         )
         .unwrap();
@@ -169,6 +138,7 @@ mod tests {
             backing,
         )
         .unwrap();
+        let addrs_before = bus.backing.backing_storage_addrs();
 
         assert_eq!(
             bus.reload_from_dnam_bin_in_place(&view_c, Tier::Lite, 48_000.0)
@@ -178,8 +148,10 @@ mod tests {
         assert_eq!(bus.num_controls, 1);
         assert_eq!(bus.base_tank_dry_mix(), 0.25);
 
-        bus.reload_from_dnam_bin_in_place(&view_b, Tier::Lite, 96_000.0)
+        bus.reload_from_dnam_bin_in_place(&view_b, Tier::Lite, 384_000.0)
             .unwrap();
+        assert_eq!(bus.backing.backing_storage_addrs(), addrs_before);
+        assert_eq!(bus.ctrl_stride, 128);
         assert_eq!(bus.num_controls, 2);
         assert_eq!(bus.tsyn_count, 1);
         assert_eq!(bus.base_tank_dry_mix(), 0.75);
@@ -198,14 +170,12 @@ mod tests {
         let mut c_ro = [0.0_f32; 2];
         let mut n_ro = [0.0_f32; 2];
         let mut s_ro = [0_u8; 2];
-        let mut slots_ro = [Cp1ContributorSlot::zero(); 8];
         let backing_ro = super::super::ControlBusBacking::from_slices(
             &mut d_ro,
             &mut r_ro,
             &mut c_ro,
             &mut n_ro,
             &mut s_ro,
-            &mut slots_ro,
             &[],
         )
         .unwrap();

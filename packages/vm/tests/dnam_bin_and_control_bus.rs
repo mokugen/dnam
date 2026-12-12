@@ -1,6 +1,7 @@
-//! End-to-end integration and `proptest!` verification suite for `dnam-vm` `.dnam-bin` (`"DNBN"`),
-//! zero-mutation `REQ-5.6` stripping, `!alloc` vs `alloc` `ControlBus`, `"CP1\0"`, `"CEXT"`, `"TSYN"`,
-//! `SO(4)` `Q_buyer` gauge invariance, and `0-ULP` `StarCenter` equivalence.
+//! End-to-end integration and `proptest!` verification suite for `dnam-vm` `.dnam-bin` (`"DNBN"`
+//! v5.0), zero-mutation `REQ-5.6` stripping, `!alloc` vs `alloc` unified Arena 0 `D = 16`
+//! `ControlBus`, cubic Lobatto (`xi_dim <= 64`), `384 kHz` strides, `"TSYN"`, `SO(8)` / `SO(4)`
+//! `z_head` gauge invariance, and `0-ULP` `StarCenter` equivalence (`ADR-0030`).
 
 #![forbid(unsafe_code)]
 
@@ -8,65 +9,62 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use dnam_vm::bin::{
-    CoreQuadWire, CrossbarWire, DNBN_FLAG_STEREO_OUT, TRANSPORT_FLAG_EXT_F32, TransportQuadWire,
+    CONTROL_BUS_V5_WIRE_BYTES, ControlBusV5Wire, DNBN_FLAG_STEREO_OUT,
+    SONA_V5_META_AND_POOLED_PQ_BYTES, SONA_V5_STRIP_WIRE_BYTES, SonaV5AtomicStripWire,
+    SonaV5MetaAndPooledPQWire, TRANSPORT_FLAG_EXT_F32, TransportQuadWire,
 };
 use dnam_vm::control::bus::laws::{
     eval_crossbar_wet_scale, eval_op_t_freeze_mix_eff, eval_sensory_vca_bias_slot30,
     eval_svf_g_oct, eval_transport_dry_mix_stage,
 };
-use dnam_vm::control::bus::load::wire_gra::{
-    encode_inline_gra0_lite, encode_overflow_gra_stream_into,
-};
 use dnam_vm::control::bus::state::{
-    RAMP_OFF_G_EDGE, RAMP_OFF_OP_T_Q, RAMP_OFF_SLOT31_R, RAMP_OFF_Z_HEAD, RAMP_OFF_Z_STAGE,
+    RAMP_OFF_G_STRIP, RAMP_OFF_OP_T_Q, RAMP_OFF_SLOT31_R, RAMP_OFF_Z_HEAD, RAMP_OFF_Z_STAGE,
 };
-use dnam_vm::control::gra::{GraBaseWeights, GraTierProfile};
+use dnam_vm::control::gra::{GRA_OFF_Z_HEAD, GRA_OFF_Z_STAGE, GraBaseWeights, GraTierProfile};
 use dnam_vm::math::{exp2_signed_oct_f32, f32_to_fp16};
 use dnam_vm::{
     Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, ControlBus, ControlBusBacking,
-    ControlClampDescriptor, Cp1ContributorSlot, Cp1StreamDirEntryWire, Cp1StreamHeaderWire,
-    DnamBinBuildInput, DnamBinView, ScalarBackend, TempoSyncEntryWire, Tier, VmError,
-    computed_dnam_bin_byte_len, encode_dnam_bin, encode_dnam_bin_into, eval_3node_calibration_f64,
-    eval_tsyn_target_value, invert_tsyn_lobatto_anchors, strip_dnam_bin_to_tier,
+    ControlClampDescriptor, DnamBinBuildInput, DnamBinView, ScalarBackend, TempoSyncEntryWire,
+    Tier, VmError, computed_dnam_bin_byte_len, encode_dnam_bin, encode_dnam_bin_into,
+    eval_3node_calibration_f64, eval_tsyn_target_value, invert_tsyn_lobatto_anchors,
+    strip_dnam_bin_to_tier,
 };
 use proptest::prelude::*;
-use zerocopy::byteorder::little_endian::{F32, U16, U32};
-use zerocopy::{FromZeros, IntoBytes};
+use zerocopy::FromZeros;
+use zerocopy::byteorder::little_endian::{F32, U16};
 
-fn build_rich_ultra_fixture(
-    _with_cext: bool,
-    with_cp1_overflow: bool,
-    rot_q_buyer: Option<[[f32; 4]; 4]>,
-) -> Vec<u8> {
-    assert_eq!(core::mem::size_of::<CrossbarWire>(), 256);
-    assert_eq!(core::mem::size_of::<CoreQuadWire>(), 240);
+fn build_rich_ultra_fixture(rot_q_head: Option<[[f32; 4]; 4]>) -> Vec<u8> {
+    assert_eq!(
+        core::mem::size_of::<SonaV5MetaAndPooledPQWire>(),
+        SONA_V5_META_AND_POOLED_PQ_BYTES
+    );
+    assert_eq!(
+        core::mem::size_of::<SonaV5AtomicStripWire>(),
+        SONA_V5_STRIP_WIRE_BYTES
+    );
+    assert_eq!(
+        core::mem::size_of::<ControlBusV5Wire>(),
+        CONTROL_BUS_V5_WIRE_BYTES
+    );
     assert_eq!(core::mem::size_of::<TransportQuadWire>(), 192);
 
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
-    a0.crossbar.cell_desc.tier_flags = U16::new(0x000F);
-    a0.crossbar.cell_desc.oversample_factor = U16::new(2);
-    a0.crossbar.sense_vca_w_fp16 = [f32_to_fp16(0.5); 4].map(U16::new);
-    a0.crossbar.sense_tone_hp_fp16 = [f32_to_fp16(0.25); 4].map(U16::new);
-    a0.core_quads[0].in_mid_weight_fp16 = [f32_to_fp16(1.0); 4].map(U16::new);
-    a0.core_quads[0].in_side_weight_fp16 = [f32_to_fp16(0.5); 4].map(U16::new);
-    a0.core_quads[0].lru_stereo_link_fp16 = [f32_to_fp16(0.25); 4].map(U16::new);
-    a0.core_quads[0].lru_duhem_gamma_fp16 = [f32_to_fp16(2.0); 4].map(U16::new);
-    a0.core_quads[0].lru_signed_mix_fp16 = [f32_to_fp16(0.75); 4].map(U16::new);
-    a0.core_quads[0].glu_mix_fp16 = [f32_to_fp16(-0.5); 4].map(U16::new);
+    a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x000F);
+    a0.meta_and_pooled_pq.cell_desc.oversample_factor = U16::new(2);
+    a0.meta_and_pooled_pq.g_di_lr = [F32::new(0.15), F32::new(-0.15)];
+    a0.strip_0.w_in_mid_fp16 = [f32_to_fp16(1.0); 4].map(U16::new);
+    a0.strip_0.w_in_side_fp16 = [f32_to_fp16(0.5); 4].map(U16::new);
     a0.transport_lite.sigma_knee_fp16 = U16::new(f32_to_fp16(0.75));
     a0.transport_lite.freeze_mix_fp16 = U16::new(f32_to_fp16(0.25));
-    a0.linear_readout_lite.pre_conv_u_gain = [F32::new(0.15), F32::new(-0.15)];
-    a0.linear_readout_lite.pre_conv_hp_gain = [F32::new(0.05), F32::new(0.05)];
-    a0.control_bus_lite.lfo_skew_fp16 = [U16::new(f32_to_fp16(0.5)), U16::new(f32_to_fp16(-0.5))];
-    a0.control_bus_lite.tank_dry_mix_fp16 = U16::new(f32_to_fp16(0.75));
 
     let a1 = Arena1FullDeltaWire::new_zeroed();
     let mut a2 = Arena2ProDeltaWire::new_zeroed();
-    let mut a3 = Arena3UltraDeltaWire::new_zeroed();
+    let a3 = Arena3UltraDeltaWire::new_zeroed();
     // Mark Quad 2 ext_f32 to test OR propagation to DBRM::ext_ring_format.
-    a2.transport_pro[0].flags = TRANSPORT_FLAG_EXT_F32;
+    a2.transport_pro.flags = TRANSPORT_FLAG_EXT_F32;
 
-    // 2 range controls + 1 switch control + optional conditional rule.
+    // 2 cubic/quadratic range controls + 1 switch control + conditional clamp rule.
+    // xi_dim = 3 (c0, deg=3) + 2 (c1, deg=2) + 1 (c2, 2-way switch) = 6 <= 64.
     let mut c0 = ControlClampDescriptor::range(100.0, 1_000.0, 550.0, 3, [0.0, -0.5, 0.5]);
     c0.cond_rules[0] = dnam_vm::ConditionalClampRule {
         switch_ctrl_idx: 2,
@@ -78,107 +76,36 @@ fn build_rich_ultra_fixture(
     let c2 = ControlClampDescriptor::switch(2, 0b11, 0);
     let controls = [c0.to_wire(), c1.to_wire(), c2.to_wire()];
 
-    // Define base main_base[0][0..8], v_base[4], u_int_base[4][8], and GRA weights.
-    let mut main_b0 = [0.4_f32, -0.2, 0.1, 0.3, 0.25, -0.15, 0.05, 0.2];
-    let mut main_b1 = [-0.3_f32, 0.2, 0.15, -0.1, 0.1, 0.2, -0.25, 0.05];
-    let mut u_int_b = [[0.0_f32; 4]; 4];
-    u_int_b[0] = [0.2, -0.1, 0.05, 0.15];
-
-    let mut base_gra = GraBaseWeights::zeros(GraTierProfile::Lite);
+    let mut base_gra = GraBaseWeights::zeros(GraTierProfile::Ultra);
     base_gra.active = true;
-    base_gra.xi_dim = 2;
+    base_gra.xi_dim = 6;
     base_gra.w_in[0][0] = 0.6;
-    base_gra.w_in[1][1] = 0.5;
+    base_gra.w_in[1][2] = 0.35; // cubic Lobatto phi_3 term!
+    base_gra.w_in[2][3] = 0.5;
     base_gra.w_num[1][0] = 1.0;
+    base_gra.w_num[2][2] = 0.8;
     base_gra.v_proto[1][0] = 0.5;
     base_gra.v_proto[1][13] = 0.4;
     base_gra.v_proto[1][15] = 0.6;
+    base_gra.v_proto[1][GRA_OFF_Z_STAGE] = 0.25;
+    base_gra.v_proto[1][GRA_OFF_Z_STAGE + 1] = -0.15;
+    base_gra.v_proto[1][GRA_OFF_Z_STAGE + 15] = 0.12;
+    let mut head_vec = [0.3_f32, -0.2, 0.15, 0.25];
+    if let Some(q) = rot_q_head {
+        let orig = head_vec;
+        for i in 0..4 {
+            head_vec[i] =
+                q[i][0] * orig[0] + q[i][1] * orig[1] + q[i][2] * orig[2] + q[i][3] * orig[3];
+        }
+    }
+    for (k, &v) in head_vec.iter().enumerate() {
+        base_gra.v_proto[1][GRA_OFF_Z_HEAD + k] = v;
+    }
     base_gra.enforce_anchor_invariant();
 
-    if let Some(q) = rot_q_buyer {
-        let rot4 = |v: &mut [f32]| {
-            let orig = [v[0], v[1], v[2], v[3]];
-            for i in 0..4 {
-                v[i] =
-                    q[i][0] * orig[0] + q[i][1] * orig[1] + q[i][2] * orig[2] + q[i][3] * orig[3];
-            }
-        };
-        rot4(&mut main_b0);
-        rot4(&mut main_b1);
-        for f in 0..4 {
-            rot4(&mut u_int_b[f]);
-        }
-    }
-
-    for f in 0..4 {
-        for d in 0..4 {
-            a0.control_bus_lite.u_int_base[f][d] = F32::new(u_int_b[f][d]);
-        }
-    }
-
-    // Inline CP1: 2 contributors (ctrl 0 and ctrl 1).
-    let mut s0_base = [0.0_f32; 13];
-    s0_base[..8].copy_from_slice(&main_b0);
-    s0_base[8] = 1.0;
-    s0_base[9] = 0.5;
-    let mut s1_base = [0.0_f32; 13];
-    s1_base[..8].copy_from_slice(&main_b1);
-    s1_base[8] = 1.0;
-    s1_base[9] = -0.4;
-
-    let mut cp1_stream = Vec::new();
-    if with_cp1_overflow {
-        let hdr = Cp1StreamHeaderWire {
-            magic: *b"CP1\0",
-            count: U16::new(2),
-            flags: 1, // has_ultra
-            reserved: 0,
-        };
-        let e0 = Cp1StreamDirEntryWire {
-            control_idx: U16::new(0),
-            raw_kl: 1,
-            aux: 0xFF,
-        };
-        let e1 = Cp1StreamDirEntryWire {
-            control_idx: U16::new(1),
-            raw_kl: 1,
-            aux: 0xFF,
-        };
-        cp1_stream.extend_from_slice(hdr.as_bytes());
-        cp1_stream.extend_from_slice(e0.as_bytes());
-        cp1_stream.extend_from_slice(e1.as_bytes());
-        for &v in s0_base.iter().chain(s1_base.iter()) {
-            cp1_stream.extend_from_slice(F32::new(v).as_bytes());
-        }
-        // 2 * (8*1 + 4) = 24 f32 Ultra deltas.
-        let mut s0_ultra = [0.0_f32; 12];
-        s0_ultra[4] = 0.3; // z_stage_ultra[0]
-        s0_ultra[8] = 0.1;
-        let s1_ultra = [0.0_f32; 12];
-        for &v in s0_ultra.iter().chain(s1_ultra.iter()) {
-            cp1_stream.extend_from_slice(F32::new(v).as_bytes());
-        }
-        let mut gra_buf = [0_u8; 4_096];
-        let gra_len = encode_overflow_gra_stream_into(Some(&base_gra), None, &mut gra_buf).unwrap();
-        cp1_stream.extend_from_slice(&gra_buf[..gra_len]);
-    } else {
-        a0.control_bus_lite.cp1_dir.cp1_dir_count = U16::new(2);
-        a0.control_bus_lite.cp1_dir.entries[0] = [0, 1, 0xFF];
-        a0.control_bus_lite.cp1_dir.entries[1] = [1, 1, 0xFF];
-        for (i, &v) in s0_base.iter().enumerate() {
-            a0.control_bus_lite.gra_lite[i * 4..(i + 1) * 4]
-                .copy_from_slice(F32::new(v).as_bytes());
-        }
-        for (i, &v) in s1_base.iter().enumerate() {
-            let off = 52 + i * 4;
-            a0.control_bus_lite.gra_lite[off..off + 4].copy_from_slice(F32::new(v).as_bytes());
-        }
-        a3.control_bus_ultra_delta.gra_ultra_delta[16..20]
-            .copy_from_slice(F32::new(0.3).as_bytes());
-        a3.control_bus_ultra_delta.gra_ultra_delta[32..36]
-            .copy_from_slice(F32::new(0.1).as_bytes());
-        let _ = encode_inline_gra0_lite(&base_gra, 16, false, &mut a0.control_bus_lite).unwrap();
-    }
+    a0.control_bus =
+        ControlBusV5Wire::from_gra_weights(&base_gra, [0.0; 4], [0.5, -0.5, 0.0, 0.0], 0.75)
+            .unwrap();
 
     let tsyn = [
         TempoSyncEntryWire {
@@ -220,13 +147,10 @@ fn build_rich_ultra_fixture(
         declared_max_delay_48k: 8_192,
         dc_blocker_pole_5hz: dnam_vm::math::TANK_DC_BLOCKER_48K_F32,
         tail_time_ms: 1_500.0,
-        ro_pole_48k: 0.995,
         switch_xfade_samples: 128,
         content_hash_prefix: [9, 8, 7, 6, 5, 4, 3, 2],
         controls: &controls,
-        cp1_overflow: &cp1_stream,
         tsyn: &tsyn,
-        cext: None,
         arena0: &a0,
         arena1: Some(&a1),
         arena2: Some(&a2),
@@ -234,6 +158,8 @@ fn build_rich_ultra_fixture(
     };
     encode_dnam_bin(&input).unwrap()
 }
+
+use zerocopy::byteorder::little_endian::U32;
 
 /// verify[container.dnam.vm-binary]
 #[test]
@@ -248,13 +174,10 @@ fn test_ultra_roundtrip_strip_to_lite_bind_latency_and_fail_closed_corruption() 
         declared_max_delay_48k: 4_096,
         dc_blocker_pole_5hz: dnam_vm::math::TANK_DC_BLOCKER_48K_F32,
         tail_time_ms: 0.0,
-        ro_pole_48k: 0.99,
         switch_xfade_samples: 0,
         content_hash_prefix: [0; 8],
         controls: &[],
-        cp1_overflow: &[],
         tsyn: &[],
-        cext: None,
         arena0: &a0,
         arena1: None,
         arena2: None,
@@ -267,19 +190,16 @@ fn test_ultra_roundtrip_strip_to_lite_bind_latency_and_fail_closed_corruption() 
         expected_lite_len
     );
 
-    let ultra_bytes = build_rich_ultra_fixture(true, true, None);
+    let ultra_bytes = build_rich_ultra_fixture(None);
     let view = DnamBinView::parse(&ultra_bytes).unwrap();
     assert_eq!(view.retained_tier, Tier::Ultra);
+    assert_eq!(view.header.version_major.get(), 5);
+    assert_eq!(view.header.version_minor.get(), 0);
     assert_eq!(view.runtime_meta.ext_ring_format, 1);
-    assert!((view.runtime_meta.ro_pole_48k.get() - 0.995).abs() < 1.0e-7);
     let a0_wire = view.arena0;
     assert_eq!(
-        a0_wire.linear_readout_lite.pre_conv_u_gain.map(F32::get),
+        a0_wire.meta_and_pooled_pq.g_di_lr.map(F32::get),
         [0.15, -0.15]
-    );
-    assert_eq!(
-        a0_wire.linear_readout_lite.pre_conv_hp_gain.map(F32::get),
-        [0.05, 0.05]
     );
     assert_eq!(
         a0_wire.transport_lite.sigma_knee_fp16.get(),
@@ -309,21 +229,43 @@ fn test_ultra_roundtrip_strip_to_lite_bind_latency_and_fail_closed_corruption() 
         assert!(median_ns < 50_000);
     }
 
-    // Zero-mutation REQ-5.6 tier stripping: Pro -> Full -> Lite.
+    // Zero-mutation REQ-5.6 tier stripping: Ultra -> Pro -> Full -> Lite retains full D=16 ControlBus.
     let lite_slice = strip_dnam_bin_to_tier(&ultra_bytes, Tier::Lite).unwrap();
     let pro_slice = strip_dnam_bin_to_tier(&ultra_bytes, Tier::Pro).unwrap();
     assert_eq!(&lite_slice[..128], &ultra_bytes[..128]);
-    assert_eq!(
-        DnamBinView::parse(pro_slice).unwrap().retained_tier,
-        Tier::Pro
-    );
-    assert_eq!(
-        DnamBinView::parse(lite_slice).unwrap().retained_tier,
-        Tier::Lite
-    );
+    let view_pro = DnamBinView::parse(pro_slice).unwrap();
+    let view_lite = DnamBinView::parse(lite_slice).unwrap();
+    assert_eq!(view_pro.retained_tier, Tier::Pro);
+    assert_eq!(view_lite.retained_tier, Tier::Lite);
     assert_eq!(
         strip_dnam_bin_to_tier(lite_slice, Tier::Full).unwrap_err(),
         VmError::InvalidTier
+    );
+
+    // Verify stripped Lite retains identical unified D=16 ControlBus outputs as Ultra!
+    let mut bus_u =
+        ControlBus::<ScalarBackend>::from_dnam_bin_owned(&view, Tier::Ultra, 48_000.0).unwrap();
+    let mut bus_l =
+        ControlBus::<ScalarBackend>::from_dnam_bin_owned(&view_lite, Tier::Lite, 48_000.0).unwrap();
+    bus_u.set_controls_batch(&[(0, 820.0), (1, 6.0)]).unwrap();
+    bus_l.set_controls_batch(&[(0, 820.0), (1, 6.0)]).unwrap();
+    bus_u.tick_control_boundary(None);
+    bus_l.tick_control_boundary(None);
+    assert_eq!(bus_u.stage_targets, bus_l.stage_targets);
+    assert_eq!(bus_u.current_z_stage_16(), bus_l.current_z_stage_16());
+    assert_eq!(bus_u.z_head_full(), bus_l.z_head_full());
+
+    // Fail-closed legacy v4.0 major version rejection.
+    let mut legacy_v4 = ultra_bytes.clone();
+    legacy_v4[4] = 4;
+    legacy_v4[5] = 0;
+    assert_eq!(
+        DnamBinView::parse(&legacy_v4).unwrap_err(),
+        VmError::UnsupportedVersion
+    );
+    assert_eq!(
+        DnamBinView::bind_prevalidated(&legacy_v4).unwrap_err(),
+        VmError::UnsupportedVersion
     );
 
     // Fail-closed corruption checks.
@@ -338,7 +280,7 @@ fn test_ultra_roundtrip_strip_to_lite_bind_latency_and_fail_closed_corruption() 
 
     let mut bad_prefix_crc = ultra_bytes.clone();
     let a0_off = view.header.arena0_offset.get() as usize;
-    bad_prefix_crc[tsyn_pad - 1] ^= 1; // last byte of TSYN payload (no CEXT in v4)
+    bad_prefix_crc[tsyn_pad - 1] ^= 1;
     assert_eq!(
         DnamBinView::parse(&bad_prefix_crc).unwrap_err(),
         VmError::PrefixCrcMismatch
@@ -367,27 +309,18 @@ fn test_ultra_roundtrip_strip_to_lite_bind_latency_and_fail_closed_corruption() 
 }
 
 #[test]
-fn test_starcenter_0ulp_sweeps_no_alloc_parity_and_so4_qbuyer_invariance() {
-    let bytes_inline = build_rich_ultra_fixture(true, false, None);
-    let bytes_overflow = build_rich_ultra_fixture(true, true, None);
-    let view_inline = DnamBinView::parse(&bytes_inline).unwrap();
-    let view_overflow = DnamBinView::parse(&bytes_overflow).unwrap();
+fn test_starcenter_0ulp_sweeps_no_alloc_parity_and_so4_head_invariance() {
+    let bytes = build_rich_ultra_fixture(None);
+    let view = DnamBinView::parse(&bytes).unwrap();
 
     let mut bus_alloc = ControlBus::<dnam_vm::DefaultMathBackend>::from_dnam_bin_owned(
-        &view_overflow,
-        Tier::Ultra,
-        48_000.0,
-    )
-    .unwrap();
-    let mut bus_inline = ControlBus::<dnam_vm::DefaultMathBackend>::from_dnam_bin_owned(
-        &view_inline,
+        &view,
         Tier::Ultra,
         48_000.0,
     )
     .unwrap();
     let mut bus_scalar =
-        ControlBus::<ScalarBackend>::from_dnam_bin_owned(&view_inline, Tier::Ultra, 48_000.0)
-            .unwrap();
+        ControlBus::<ScalarBackend>::from_dnam_bin_owned(&view, Tier::Ultra, 48_000.0).unwrap();
 
     // Borrowed !alloc backing produces bit-identical results.
     let mut descs = [ControlClampDescriptor::empty(); 4];
@@ -395,19 +328,17 @@ fn test_starcenter_0ulp_sweeps_no_alloc_parity_and_so4_qbuyer_invariance() {
     let mut clamped = [0.0; 4];
     let mut norm = [0.0; 4];
     let mut sw = [0u8; 4];
-    let mut slots = [Cp1ContributorSlot::zero(); 8];
     let backing = ControlBusBacking::from_slices(
         &mut descs,
         &mut raw,
         &mut clamped,
         &mut norm,
         &mut sw,
-        &mut slots,
-        view_overflow.tsyn_entries,
+        view.tsyn_entries,
     )
     .unwrap();
     let mut bus_no_alloc = ControlBus::<dnam_vm::DefaultMathBackend>::from_dnam_bin(
-        &view_overflow,
+        &view,
         Tier::Ultra,
         48_000.0,
         backing,
@@ -415,7 +346,7 @@ fn test_starcenter_0ulp_sweeps_no_alloc_parity_and_so4_qbuyer_invariance() {
     .unwrap();
 
     assert_eq!(bus_alloc.stage_targets, [0.0; 32]);
-    assert_eq!(bus_alloc.z_stage(), [0.0; 8]);
+    assert_eq!(bus_alloc.current_z_stage_16(), [0.0; 16]);
     assert!((bus_alloc.base_tank_dry_mix() - 0.75).abs() < 1.0e-6);
 
     // Sweep controls 200 times and return to StarCenter.
@@ -424,15 +355,12 @@ fn test_starcenter_0ulp_sweeps_no_alloc_parity_and_so4_qbuyer_invariance() {
         let v1 = -10.0 + ((step * 13) % 21) as f32;
         bus_alloc.set_controls_batch(&[(0, v0), (1, v1)]).unwrap();
         bus_alloc.tick_control_boundary(None);
-        bus_inline.set_controls_batch(&[(0, v0), (1, v1)]).unwrap();
-        bus_inline.tick_control_boundary(None);
         bus_scalar.set_controls_batch(&[(0, v0), (1, v1)]).unwrap();
         bus_scalar.tick_control_boundary(None);
         bus_no_alloc
             .set_controls_batch(&[(0, v0), (1, v1)])
             .unwrap();
         bus_no_alloc.tick_control_boundary(None);
-        assert_eq!(bus_alloc.stage_targets, bus_inline.stage_targets);
         assert_eq!(bus_alloc.stage_targets, bus_no_alloc.stage_targets);
         for (&a, &s) in bus_alloc
             .stage_targets
@@ -478,29 +406,32 @@ fn test_starcenter_0ulp_sweeps_no_alloc_parity_and_so4_qbuyer_invariance() {
     );
     assert_eq!(eval_sensory_vca_bias_slot30(-2.5), -1.0);
 
-    // Return to StarCenter -> exact 0-ULP +0.0 across all targets!
+    // Return to StarCenter -> exact 0-ULP +0.0 targets immediately and exact +0.0 after 16-frame ramp!
     bus_alloc
         .set_controls_batch(&[(0, 550.0), (1, 0.0), (2, 0.0)])
         .unwrap();
     bus_alloc.tick_control_boundary(None);
-    assert_eq!(bus_alloc.z_head, [0.0; 4]);
-    assert_eq!(bus_alloc.z_stage(), [0.0; 8]);
     for &t in &bus_alloc.stage_targets {
         assert_eq!(t.to_bits(), 0);
     }
+    for &t in &bus_alloc.ramp_bank.target {
+        assert_eq!(t.to_bits(), 0);
+    }
+    bus_alloc.reset();
+    assert_eq!(bus_alloc.z_head_full(), [0.0; 8]);
+    assert_eq!(bus_alloc.current_z_stage_16(), [0.0; 16]);
 
-    // SO(4) Q_buyer orthogonal rotation invariance on z_head vs 0-ULP invariant z_stage.
-    let q_buyer = [
+    // SO(4) orthogonal rotation on z_head[0..4] leaves z_stage[0..16] 0-ULP invariant and preserves ||z_head||_2.
+    let q_rot = [
         [0.0, -1.0, 0.0, 0.0],
         [1.0, 0.0, 0.0, 0.0],
         [0.0, 0.0, 0.6, -0.8],
         [0.0, 0.0, 0.8, 0.6],
     ];
-    let bytes_rot = build_rich_ultra_fixture(true, true, Some(q_buyer));
+    let bytes_rot = build_rich_ultra_fixture(Some(q_rot));
     let view_rot = DnamBinView::parse(&bytes_rot).unwrap();
     let mut bus_orig =
-        ControlBus::<ScalarBackend>::from_dnam_bin_owned(&view_overflow, Tier::Ultra, 48_000.0)
-            .unwrap();
+        ControlBus::<ScalarBackend>::from_dnam_bin_owned(&view, Tier::Ultra, 48_000.0).unwrap();
     let mut bus_rot =
         ControlBus::<ScalarBackend>::from_dnam_bin_owned(&view_rot, Tier::Ultra, 48_000.0).unwrap();
 
@@ -511,27 +442,50 @@ fn test_starcenter_0ulp_sweeps_no_alloc_parity_and_so4_qbuyer_invariance() {
     bus_rot.set_controls_batch(&[(0, 820.0), (1, 6.0)]).unwrap();
     bus_rot.tick_control_boundary(None);
 
-    // Unrotated z_stage and sensitivity weights are 0-ULP identical!
-    for i in 0..8 {
+    // Unrotated z_stage[0..16] is 0-ULP identical!
+    for i in 0..16 {
         assert_eq!(
-            bus_orig.z_stage()[i].to_bits(),
-            bus_rot.z_stage()[i].to_bits()
+            bus_orig.current_z_stage_16()[i].to_bits(),
+            bus_rot.current_z_stage_16()[i].to_bits()
         );
     }
-    let w_svf = [dnam_vm::math::f32_to_fp16(0.25); 8];
-    let oct_orig = eval_svf_g_oct(bus_orig.stage_targets[0], &w_svf, &bus_orig.z_stage(), 8);
-    let oct_rot = eval_svf_g_oct(bus_rot.stage_targets[0], &w_svf, &bus_rot.z_stage(), 8);
+    let zh_orig = bus_orig.z_head_full();
+    let zh_rot = bus_rot.z_head_full();
+    let norm_orig: f32 = zh_orig.iter().map(|v| v * v).sum::<f32>().sqrt();
+    let norm_rot: f32 = zh_rot.iter().map(|v| v * v).sum::<f32>().sqrt();
+    assert!((norm_orig - norm_rot).abs() < 1.0e-3);
+
+    let w_svf = [f32_to_fp16(0.25); 8];
+    let oct_orig = eval_svf_g_oct(
+        bus_orig.stage_targets[0],
+        &w_svf,
+        &bus_orig.current_z_stage(),
+        8,
+    );
+    let oct_rot = eval_svf_g_oct(
+        bus_rot.stage_targets[0],
+        &w_svf,
+        &bus_rot.current_z_stage(),
+        8,
+    );
     let g_orig = 0.5 * exp2_signed_oct_f32(oct_orig);
     let g_rot = 0.5 * exp2_signed_oct_f32(oct_rot);
     assert!((g_orig - g_rot).abs() < 1.0e-5);
 }
 
 #[test]
-fn test_tsyn_conditional_multi_row_20_to_400_bpm() {
-    let bytes = build_rich_ultra_fixture(true, false, None);
+fn test_tsyn_conditional_multi_row_20_to_400_bpm_and_384khz_stride() {
+    let bytes = build_rich_ultra_fixture(None);
     let view = DnamBinView::parse(&bytes).unwrap();
     let mut bus =
         ControlBus::<ScalarBackend>::from_dnam_bin_owned(&view, Tier::Full, 44_100.0).unwrap();
+    assert_eq!(bus.ctrl_stride, 16);
+
+    // Verify 384 kHz retime uses K_ctrl = 128 and alpha_chunk = 0.03125.
+    bus.retime_sample_rate(384_000.0);
+    assert_eq!(bus.ctrl_stride, 128);
+    assert_eq!(bus.alpha_ramp, 0.03125);
+    bus.retime_sample_rate(44_100.0);
     assert_eq!(bus.ctrl_stride, 16);
 
     // Default unthrottled switch setting -> row 0 [100, 400, 1000] ms.
@@ -580,7 +534,7 @@ proptest! {
 /// verify[container.dnam.vm-binary]
 #[test]
 fn test_dnam_bin_parse_bind_and_strip_error_paths() {
-    let bytes = build_rich_ultra_fixture(true, true, None);
+    let bytes = build_rich_ultra_fixture(None);
     let view = DnamBinView::parse(&bytes).unwrap();
 
     // Corrupt prefix CRC-32C field -> PrefixCrcMismatch in parse.
@@ -657,13 +611,9 @@ fn test_dnam_bin_parse_bind_and_strip_error_paths() {
 
 /// verify[dsp.ctrl.dispatch.modulation-laws]
 #[test]
-fn test_control_bus_m10b_skewed_lfo_ou_uniform_ramping_and_table4_bounds() {
+fn test_control_bus_skewed_lfo_uniform_ramping_and_table4_bounds() {
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
-    a0.crossbar.cell_desc.tier_flags = U16::new(0x000F);
-    a0.control_bus_lite.lfo_dphi_train = [F32::new(0.25), F32::new(0.25)];
-    // Extreme wire lfo_skew clamps to [-1.0, +1.0].
-    a0.control_bus_lite.lfo_skew_fp16 = [U16::new(f32_to_fp16(2.5)), U16::new(f32_to_fp16(-2.5))];
-    a0.control_bus_lite.tank_dry_mix_fp16 = U16::new(0x7E00); // NaN -> Table 4 fallback 1.0
+    a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x000F);
     // Route q2[0], q2[2] into slots 0, 15 and q3[0] into slot 0, q3[3] into slot 13 via GRA.
     let mut gra = GraBaseWeights::zeros(GraTierProfile::Lite);
     gra.active = true;
@@ -674,8 +624,13 @@ fn test_control_bus_m10b_skewed_lfo_ou_uniform_ramping_and_table4_bounds() {
     gra.dyn_gate.dyn_to_out[0][4] = 0.5;
     gra.dyn_gate.dyn_to_out[13][7] = -1.0;
     gra.enforce_anchor_invariant();
-    let mut gra_stream = [0_u8; 4_096];
-    let gra_len = encode_overflow_gra_stream_into(Some(&gra), None, &mut gra_stream).unwrap();
+    a0.control_bus = ControlBusV5Wire::from_gra_weights(
+        &gra,
+        [16.0, 16.0, 0.0, 0.0],
+        [1.0, -1.0, 0.0, 0.0],
+        1.0,
+    )
+    .unwrap();
 
     let a1 = Arena1FullDeltaWire::new_zeroed();
     let a2 = Arena2ProDeltaWire::new_zeroed();
@@ -690,13 +645,10 @@ fn test_control_bus_m10b_skewed_lfo_ou_uniform_ramping_and_table4_bounds() {
         declared_max_delay_48k: 128,
         dc_blocker_pole_5hz: dnam_vm::math::TANK_DC_BLOCKER_48K_F32,
         tail_time_ms: 0.0,
-        ro_pole_48k: 0.99,
         switch_xfade_samples: 0,
         content_hash_prefix: [0; 8],
         controls: &[],
-        cp1_overflow: &gra_stream[..gra_len],
         tsyn: &[],
-        cext: None,
         arena0: &a0,
         arena1: Some(&a1),
         arena2: Some(&a2),
@@ -707,7 +659,6 @@ fn test_control_bus_m10b_skewed_lfo_ou_uniform_ramping_and_table4_bounds() {
     let mut bus =
         ControlBus::<ScalarBackend>::from_dnam_bin_owned(&view, Tier::Ultra, 48_000.0).unwrap();
 
-    // Table 4 clamping on lfo_skew -> [+1.0, -1.0], tank_dry_mix NaN -> 1.0.
     assert_eq!(bus.base_tank_dry_mix(), 1.0);
     // At reset: phase=0 => (c, s) = (1, 0), skewed q2 = [1 + 1*(2*1-1), 0, 1 + (-1)*(2*1-1), 0] = [2, 0, 0, 0].
     assert!((bus.stage_targets[0] - 2.0).abs() < 1.0e-6);
@@ -720,7 +671,6 @@ fn test_control_bus_m10b_skewed_lfo_ou_uniform_ramping_and_table4_bounds() {
         let env = [0.6, 0.2, 0.4, 0.8];
         bus.tick_control_boundary(Some(env));
         assert_eq!(bus.env_states, env);
-        // target[0] includes q2[0] + 0.5*env[0]; remove static env contribution.
         let q2_0 = bus.stage_targets[0] - 0.5 * env[0];
         let q2_2 = bus.stage_targets[15];
         min_q2_0 = min_q2_0.min(q2_0);
@@ -731,7 +681,7 @@ fn test_control_bus_m10b_skewed_lfo_ou_uniform_ramping_and_table4_bounds() {
     assert!(min_q2_0 < -1.0 && max_q2_0 > 1.5);
     assert!(min_q2_2 < -1.5 && max_q2_2 > 1.0);
 
-    // Passing None sets env_states directly to 0.0 (zero fallback envelope IIR).
+    // Passing None sets env_states directly to 0.0.
     bus.tick_control_boundary(None);
     assert_eq!(bus.env_states, [0.0; 4]);
 
@@ -742,28 +692,17 @@ fn test_control_bus_m10b_skewed_lfo_ou_uniform_ramping_and_table4_bounds() {
     assert!((bus.stage_targets[13] - (-0.5)).abs() < 1.0e-6);
     assert!(first[13] < 0.0 && first[13] > -0.5);
 
-    let z_s = bus.z_stage();
+    let z_s = bus.current_z_stage_16();
     assert!(z_s.iter().all(|v| v.is_finite()));
 }
 
 #[test]
-fn test_inactive_gra_zeroes_dispatch_targets_and_preserves_cp1_coords() {
+fn test_inactive_gra_zeroes_all_81_dispatch_targets_and_ramp_padding() {
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
-    a0.crossbar.cell_desc.tier_flags = U16::new(0x000F);
-    a0.control_bus_lite.cp1_dir.cp1_dir_count = U16::new(1);
-    a0.control_bus_lite.cp1_dir.entries[0] = [0, 1, 0xFF];
-    // Populate main_base[0..8], v_base[0] = 1.0, and non-zero legacy w_ctrl on wire.
-    a0.control_bus_lite.gra_lite[..4].copy_from_slice(F32::new(0.4).as_bytes());
-    a0.control_bus_lite.gra_lite[16..20].copy_from_slice(F32::new(-0.3).as_bytes());
-    a0.control_bus_lite.gra_lite[32..36].copy_from_slice(F32::new(1.0).as_bytes());
-    a0.control_bus_lite.w_ctrl[0][0] = F32::new(0.75);
+    a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x000F);
     let a1 = Arena1FullDeltaWire::new_zeroed();
     let a2 = Arena2ProDeltaWire::new_zeroed();
-    let mut a3 = Arena3UltraDeltaWire::new_zeroed();
-    a3.control_bus_ultra_delta.gra_ultra_delta[0..4].copy_from_slice(F32::new(0.15).as_bytes());
-    a3.control_bus_ultra_delta.gra_ultra_delta[16..20].copy_from_slice(F32::new(0.25).as_bytes());
-    a3.control_bus_ultra_delta.gra_ultra_delta[32..36].copy_from_slice(F32::new(0.5).as_bytes());
-    a3.control_bus_ultra_delta.w_ctrl_ultra[0][0] = F32::new(0.4);
+    let a3 = Arena3UltraDeltaWire::new_zeroed();
 
     let desc = ControlClampDescriptor::range(0.0, 1.0, 0.5, 1, [0.0; 3]).to_wire();
     let bytes = encode_dnam_bin(&DnamBinBuildInput {
@@ -775,13 +714,10 @@ fn test_inactive_gra_zeroes_dispatch_targets_and_preserves_cp1_coords() {
         declared_max_delay_48k: 128,
         dc_blocker_pole_5hz: dnam_vm::math::TANK_DC_BLOCKER_48K_F32,
         tail_time_ms: 0.0,
-        ro_pole_48k: 0.99,
         switch_xfade_samples: 0,
         content_hash_prefix: [0; 8],
         controls: &[desc],
-        cp1_overflow: &[],
         tsyn: &[],
-        cext: None,
         arena0: &a0,
         arena1: Some(&a1),
         arena2: Some(&a2),
@@ -791,42 +727,28 @@ fn test_inactive_gra_zeroes_dispatch_targets_and_preserves_cp1_coords() {
     let view = DnamBinView::parse(&bytes).unwrap();
     let mut bus =
         ControlBus::<ScalarBackend>::from_dnam_bin_owned(&view, Tier::Ultra, 48_000.0).unwrap();
-    assert!(!bus.gra_base.active && !bus.gra_has_ultra);
+    assert!(!bus.gra.active);
 
     bus.set_control_physical(0, 1.0).unwrap();
     bus.tick_control_boundary(Some([0.5; 4]));
 
-    assert_ne!(bus.z_head, [0.0; 4]);
-    assert_ne!(bus.ctrl_basis_4, [0.0; 4]);
-    assert_ne!(bus.z_stage_ultra, [0.0; 4]);
-    assert_ne!(bus.z_head_ultra, [0.0; 4]);
-    assert_eq!(bus.stage_targets.map(f32::to_bits), [0; 32]);
-    assert!(bus.ramp_bank.target[0..32].iter().all(|v| v.to_bits() == 0));
-    assert_eq!(bus.ramp_bank.target[RAMP_OFF_SLOT31_R].to_bits(), 0);
-    assert!(
-        bus.ramp_bank.target[RAMP_OFF_G_EDGE..RAMP_OFF_G_EDGE + 6]
-            .iter()
-            .all(|v| v.to_bits() == 0)
-    );
-    assert!(
-        bus.ramp_bank.target[RAMP_OFF_OP_T_Q..RAMP_OFF_OP_T_Q + 16]
-            .iter()
-            .all(|v| v.to_bits() == 0)
+    assert_eq!(bus.stage_targets, [0.0; 32]);
+    assert_eq!(bus.ramp_bank.target[RAMP_OFF_SLOT31_R], 0.0);
+    assert_eq!(&bus.ramp_bank.target[33..36], &[0.0; 3]);
+    assert_eq!(
+        &bus.ramp_bank.target[RAMP_OFF_Z_STAGE..RAMP_OFF_Z_STAGE + 16],
+        &[0.0; 16]
     );
     assert_eq!(
-        &bus.ramp_bank.target[RAMP_OFF_Z_STAGE..RAMP_OFF_Z_STAGE + 4],
-        &bus.ctrl_basis_4
+        &bus.ramp_bank.target[RAMP_OFF_Z_HEAD..RAMP_OFF_Z_HEAD + 8],
+        &[0.0; 8]
     );
     assert_eq!(
-        &bus.ramp_bank.target[RAMP_OFF_Z_STAGE + 4..RAMP_OFF_Z_STAGE + 8],
-        &bus.z_stage_ultra
+        &bus.ramp_bank.target[RAMP_OFF_G_STRIP..RAMP_OFF_G_STRIP + 8],
+        &[0.0; 8]
     );
     assert_eq!(
-        &bus.ramp_bank.target[RAMP_OFF_Z_HEAD..RAMP_OFF_Z_HEAD + 4],
-        &bus.z_head
-    );
-    assert_eq!(
-        &bus.ramp_bank.target[RAMP_OFF_Z_HEAD + 4..RAMP_OFF_Z_HEAD + 8],
-        &bus.z_head_ultra
+        &bus.ramp_bank.target[RAMP_OFF_OP_T_Q..RAMP_OFF_OP_T_Q + 16],
+        &[0.0; 16]
     );
 }

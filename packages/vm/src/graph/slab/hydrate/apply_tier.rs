@@ -12,7 +12,7 @@ use zerocopy::byteorder::little_endian::{F32, U16};
 
 use crate::bin::{
     CONVOLVER_KAUTZ_BLOCKS_PER_TIER, DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT,
-    DNBN_FLAG_WET_POLARITY_INV, DnamBinView, OpNPreBaseWire, SONA_META_OS_EXT_PRESENT,
+    DNBN_FLAG_WET_POLARITY_INV, DnamBinView, SONA_META_OS2X, SonaV5AtomicStripWire,
 };
 use crate::graph::GraphBackend;
 use crate::graph::convolver::high_sr::hydrate_er_sparse_bank_wire;
@@ -20,6 +20,9 @@ use crate::graph::convolver::kautz::{
     KautzPrefixOverride, MAX_KAUTZ_BANKS, MAX_KAUTZ_PAIRS, hydrate_kautz_slice_and_zoh,
 };
 use crate::graph::transport::TRANSPORT_MAX_QUADS;
+use crate::graph::v5_compat::{
+    OpNPreBaseWire, v5_meta_to_compat_crossbar, v5_strip_to_compat_core_quad,
+};
 use crate::graph::zoh::{ZohRateContext, rescale_paralru_lane};
 use crate::math::{
     clamp_finite_f32, const_abs_f32, const_abs_f64, f32_to_fp16, fp16_to_f32, powf_f64,
@@ -29,13 +32,9 @@ use crate::types::{Tier, VmError};
 
 use super::super::layout::{
     FLAG_CROSSBAR_ACTIVE, FLAG_FRONT_SVF_ACTIVE, FLAG_MONO_OUT, FLAG_SINGLE_INPUT,
-    FLAG_WET_POLARITY_INV, FrontSvfHot, MAX_CORE_QUADS, MAX_SONA_TILES, NUM_SONA_BLOCKS,
-    SonaHotSlab,
+    FLAG_WET_POLARITY_INV, FrontSvfHot, MAX_CORE_QUADS, SonaHotSlab,
 };
-use super::wire_decode::{
-    clamp_finite_fp16, decode_core_quad_wire, decode_front_svf_wire, decode_tile_wire,
-    fp16_sanitized,
-};
+use super::wire_decode::clamp_finite_fp16;
 
 const RHO_UNITY_EPS_F64: f64 = 1.0e-12;
 const RO_POLE_MAX_EFFECTIVE: f32 = 0.99999;
@@ -54,33 +53,6 @@ const LITE_FIR_END: usize = Tier::Lite.early_fir_taps();
 const FULL_FIR_END: usize = Tier::Full.early_fir_taps();
 const PRO_FIR_END: usize = Tier::Pro.early_fir_taps();
 const ULTRA_FIR_END: usize = Tier::Ultra.early_fir_taps();
-
-const LITE_TILE_END: usize = 5;
-const FULL_TILE_END: usize = 13;
-const PRO_TILE_END: usize = 24;
-const ULTRA_TILE_END: usize = MAX_SONA_TILES;
-
-const STAGE_LATENT_DEFAULTS_LEN: usize = 8;
-const STAGE_LATENT_GLOBAL_MODS_LEN: usize = 5 * 8;
-const STAGE_LATENT_BLOCK_MOD_LEN: usize = NUM_SONA_BLOCKS * 4;
-const STAGE_LATENT_QUAD_ADAA_START: usize =
-    STAGE_LATENT_DEFAULTS_LEN + STAGE_LATENT_GLOBAL_MODS_LEN;
-const STAGE_LATENT_QUAD_ADAA_END: usize = STAGE_LATENT_QUAD_ADAA_START + STAGE_LATENT_BLOCK_MOD_LEN;
-const STAGE_LATENT_QUAD_LRU_END: usize = STAGE_LATENT_QUAD_ADAA_END + STAGE_LATENT_BLOCK_MOD_LEN;
-const STAGE_LATENT_OP_P_TO_CORE_END: usize = STAGE_LATENT_QUAD_LRU_END + STAGE_LATENT_BLOCK_MOD_LEN;
-
-const ULTRA_LATENT_DIM: usize = 8;
-const ULTRA_CTRL_ADAA_END: usize = ULTRA_LATENT_DIM * ULTRA_QUAD_END;
-const ULTRA_CTRL_LRU_END: usize = ULTRA_CTRL_ADAA_END + ULTRA_LATENT_DIM * ULTRA_QUAD_END;
-
-const _: () = assert!(ULTRA_TILE_END == 37);
-const _: () = assert!(
-    STAGE_LATENT_QUAD_ADAA_START == 48
-        && STAGE_LATENT_QUAD_ADAA_END == 64
-        && STAGE_LATENT_QUAD_LRU_END == 80
-        && STAGE_LATENT_OP_P_TO_CORE_END == 96
-);
-const _: () = assert!(ULTRA_CTRL_ADAA_END == 80 && ULTRA_CTRL_LRU_END == 160);
 
 /// Computes hoisted [`OpNPreV4Hoisted`] parameters with ZOH hold-depth exponentiation
 /// `z_h_eff = z_h^rho_vm` (`0` when `z_h <= 0`, `1.0` when `z_h >= 1.0`, exact `z_h` when
@@ -259,7 +231,7 @@ pub(super) fn apply_tier_weights_and_rescale<B: GraphBackend>(
         cold.er_sparse_full = er_full_hot;
     }
 
-    let op_p_active = (meta_flags & SONA_META_OS_EXT_PRESENT) != 0;
+    let op_p_active = (meta_flags & SONA_META_OS2X) != 0;
     let pole_trk_48k = if op_p_active {
         clamp_finite_f32(wire_cb.op_p_pole_trk.get(), 0.0, MAX_PARALRU_R_F32, 0.0)
     } else {
@@ -441,7 +413,7 @@ pub(super) fn rescale_core_blocks_zoh_for_mode<B: GraphBackend>(
         let cold = slab.cold();
         (cold.wire_crossbar, cold.meta_flags)
     };
-    let op_p_active = (meta_flags & SONA_META_OS_EXT_PRESENT) != 0;
+    let op_p_active = (meta_flags & SONA_META_OS2X) != 0;
     let pole_trk_48k = if op_p_active {
         clamp_finite_f32(wire_cb.op_p_pole_trk.get(), 0.0, MAX_PARALRU_R_F32, 0.0)
     } else {
@@ -562,7 +534,8 @@ pub(super) fn populate_crossbar_and_core_quads<B: GraphBackend>(
     view: &DnamBinView<'_>,
     slab: &mut SonaHotSlab<'_, B>,
 ) {
-    let cb = &view.arena0.crossbar;
+    let meta_wire = &view.arena0.meta_and_pooled_pq;
+    let cb = v5_meta_to_compat_crossbar(meta_wire);
     let header_flags = view.header.flags.get();
     let meta_flags = cb.sona_meta_flags.get();
     slab.set_flag(
@@ -575,7 +548,7 @@ pub(super) fn populate_crossbar_and_core_quads<B: GraphBackend>(
     );
     slab.set_flag(FLAG_MONO_OUT, (header_flags & DNBN_FLAG_STEREO_OUT) == 0);
 
-    let os_ext = (meta_flags & SONA_META_OS_EXT_PRESENT) != 0;
+    let os_ext = (meta_flags & SONA_META_OS2X) != 0;
     let mut trims = [1.0_f32; 4];
     for (t, dst) in trims.iter_mut().enumerate() {
         let v = cb.tier_gain_trim[t].get();
@@ -608,45 +581,36 @@ pub(super) fn populate_crossbar_and_core_quads<B: GraphBackend>(
         slab.lite.carrier_basis_w_fp16 = [[0; 4]; 3];
     }
 
-    let op_n_pre_base = if os_ext {
-        OpNPreBaseWire {
-            gamma_bc: F32::new(clamp_finite_f32(
-                cb.op_n_pre_base.gamma_bc.get(),
-                0.0,
-                1.0,
-                0.0,
-            )),
-            zoh_hold_depth: F32::new(clamp_finite_f32(
-                cb.op_n_pre_base.zoh_hold_depth.get(),
-                0.0,
-                OP_N_PRE_V4_MAX_ZOH_HOLD_DEPTH,
-                0.0,
-            )),
-            beta_q_fp16: U16::new(f32_to_fp16(clamp_finite_f32(
-                fp16_to_f32(cb.op_n_pre_base.beta_q_fp16.get()),
-                0.0,
-                OP_N_PRE_MAX_BETA_Q,
-                0.0,
-            ))),
-            kappa_h_fp16: U16::new(f32_to_fp16(clamp_finite_f32(
-                fp16_to_f32(cb.op_n_pre_base.kappa_h_fp16.get()),
-                0.0,
-                1.0,
-                0.0,
-            ))),
-        }
-    } else {
-        OpNPreBaseWire {
-            gamma_bc: F32::new(0.0),
-            zoh_hold_depth: F32::new(0.0),
-            beta_q_fp16: U16::new(0),
-            kappa_h_fp16: U16::new(0),
-        }
+    let op_n_pre_base = OpNPreBaseWire {
+        gamma_bc: F32::new(clamp_finite_f32(
+            cb.op_n_pre_base.gamma_bc.get(),
+            0.0,
+            1.0,
+            0.0,
+        )),
+        zoh_hold_depth: F32::new(clamp_finite_f32(
+            cb.op_n_pre_base.zoh_hold_depth.get(),
+            0.0,
+            OP_N_PRE_V4_MAX_ZOH_HOLD_DEPTH,
+            0.0,
+        )),
+        beta_q_fp16: U16::new(f32_to_fp16(clamp_finite_f32(
+            fp16_to_f32(cb.op_n_pre_base.beta_q_fp16.get()),
+            0.0,
+            OP_N_PRE_MAX_BETA_Q,
+            0.0,
+        ))),
+        kappa_h_fp16: U16::new(f32_to_fp16(clamp_finite_f32(
+            fp16_to_f32(cb.op_n_pre_base.kappa_h_fp16.get()),
+            0.0,
+            1.0,
+            0.0,
+        ))),
     };
     slab.lite.live_os.reset();
 
     let cold = slab.cold_mut();
-    cold.wire_crossbar = *cb;
+    cold.wire_crossbar = cb;
     cold.meta_flags = meta_flags;
     cold.tier_gain_trim = trims;
     cold.base_op_n_pre = op_n_pre_base;
@@ -666,20 +630,26 @@ pub(super) fn populate_crossbar_and_core_quads<B: GraphBackend>(
     }
     slab.lite.phasors.phase = cold.base_phasor_init_phase_q32;
 
-    let mut quad_wires = [view.arena0.core_quads[0]; MAX_CORE_QUADS];
-    quad_wires[0..LITE_QUAD_END].copy_from_slice(&view.arena0.core_quads);
+    let mut strips: [Option<&SonaV5AtomicStripWire>; 8] = [None; 8];
+    strips[0] = Some(&view.arena0.strip_0);
     if let Some(a1) = view.arena1 {
-        quad_wires[LITE_QUAD_END..FULL_QUAD_END].copy_from_slice(&a1.core_quads);
+        strips[1] = Some(&a1.strip_1);
     }
     if let Some(a2) = view.arena2 {
-        quad_wires[FULL_QUAD_END..PRO_QUAD_END].copy_from_slice(&a2.core_quads);
+        strips[2] = Some(&a2.strips_pro[0]);
+        strips[3] = Some(&a2.strips_pro[1]);
     }
     if let Some(a3) = view.arena3 {
-        quad_wires[PRO_QUAD_END..ULTRA_QUAD_END].copy_from_slice(&a3.core_quads);
+        for i in 0..4 {
+            strips[4 + i] = Some(&a3.strips_ultra[i]);
+        }
     }
-    for (q_idx, qw) in quad_wires.iter().enumerate() {
-        let is_block0 = super::super::layout::SONA_CORE_QUAD_BLOCK_AND_LOCAL[q_idx].0 == 0;
-        let (hot_q, ext_q, bits) = decode_core_quad_wire(qw, is_block0);
+
+    for (q_idx, maybe_strip) in strips.iter().enumerate() {
+        let Some(strip) = maybe_strip else {
+            continue;
+        };
+        let (hot_q, ext_q, _ro_q, bits) = v5_strip_to_compat_core_quad(strip);
         let cold_mut = slab.cold_mut();
         cold_mut.base_core_quads[q_idx] = hot_q;
         cold_mut.base_core_ext[q_idx] = ext_q;
@@ -694,85 +664,9 @@ pub(super) fn populate_crossbar_and_core_quads<B: GraphBackend>(
         }
     }
 
-    let mut base_front_svf = [FrontSvfHot::default(); MAX_FRONT_SVF_QUADS_V4];
-    let mut base_front_mask = 0_u8;
-    let (f0, act0) = decode_front_svf_wire(&view.arena0.front_svf_lite);
-    base_front_svf[0] = f0;
-    if act0 {
-        base_front_mask |= 1_u8 << 0;
-    }
-    if let Some(a1) = view.arena1 {
-        let (f1, act1) = decode_front_svf_wire(&a1.front_svf_full);
-        base_front_svf[1] = f1;
-        if act1 {
-            base_front_mask |= 1_u8 << 1;
-        }
-    }
-    if let Some(a3) = view.arena3 {
-        let (f2, act2) = decode_front_svf_wire(&a3.front_svf_ultra);
-        base_front_svf[2] = f2;
-        if act2 {
-            base_front_mask |= 1_u8 << 2;
-        }
-    }
-    {
-        let cold_mut = slab.cold_mut();
-        cold_mut.base_front_svf = base_front_svf;
-        cold_mut.base_front_svf_active_mask = base_front_mask;
-    }
-
-    let mut tile_wires = [view.arena0.tiles[0]; MAX_SONA_TILES];
-    tile_wires[0..LITE_TILE_END].copy_from_slice(&view.arena0.tiles);
-    if let Some(a1) = view.arena1 {
-        tile_wires[LITE_TILE_END..FULL_TILE_END].copy_from_slice(&a1.tiles);
-    }
-    if let Some(a2) = view.arena2 {
-        tile_wires[FULL_TILE_END..PRO_TILE_END].copy_from_slice(&a2.tiles);
-    }
-    if let Some(a3) = view.arena3 {
-        tile_wires[PRO_TILE_END..ULTRA_TILE_END].copy_from_slice(&a3.tiles);
-    }
-    for (t_idx, tw) in tile_wires.iter().enumerate() {
-        *slab.tile_hot_mut(t_idx) = decode_tile_wire(tw);
-    }
-
-    for (i, w) in view
-        .arena0
-        .linear_readout_lite
-        .stage_latent_mods_fp16
-        .iter()
-        .enumerate()
-    {
-        let bits = w.get();
-        slab.cold_mut().stage_latent_mods_fp16[i] = match i {
-            24..40 => clamp_finite_fp16(bits, -8.0, 8.0, 0.0),
-            STAGE_LATENT_QUAD_ADAA_START..STAGE_LATENT_QUAD_ADAA_END => {
-                clamp_finite_fp16(bits, -1.5, 1.5, 0.0)
-            }
-            STAGE_LATENT_QUAD_ADAA_END..STAGE_LATENT_QUAD_LRU_END => {
-                clamp_finite_fp16(bits, -2.0, 2.0, 0.0)
-            }
-            STAGE_LATENT_QUAD_LRU_END..STAGE_LATENT_OP_P_TO_CORE_END => {
-                clamp_finite_fp16(bits, -8.0, 8.0, 0.0)
-            }
-            _ => fp16_sanitized(bits),
-        };
-    }
-    if let Some(a3) = view.arena3 {
-        for (i, w) in a3
-            .control_bus_ultra_delta
-            .stage_latent_ctrl_ultra_fp16
-            .iter()
-            .enumerate()
-        {
-            let bits = w.get();
-            slab.cold_mut().stage_latent_ctrl_ultra_fp16[i] = match i {
-                0..ULTRA_CTRL_ADAA_END => clamp_finite_fp16(bits, -1.5, 1.5, 0.0),
-                ULTRA_CTRL_ADAA_END..ULTRA_CTRL_LRU_END => clamp_finite_fp16(bits, -2.0, 2.0, 0.0),
-                _ => 0,
-            };
-        }
-    }
+    let cold_mut = slab.cold_mut();
+    cold_mut.base_front_svf = [FrontSvfHot::default(); MAX_FRONT_SVF_QUADS_V4];
+    cold_mut.base_front_svf_active_mask = 0;
 }
 
 #[cfg(test)]

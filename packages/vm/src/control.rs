@@ -1,12 +1,11 @@
 //! Parametric `3 kHz` `ControlBus` (`#[forbid(unsafe_code)]`, `--no-default-features` `!alloc`-capable),
-//! conditional clamping, `CP1` projections, `9/18`-word exact-integer accumulators, `TSYN` tempo sync,
-//! and division-free micro-ramped `32`-slot modulation dispatch (`ref[dsp.ctrl.op-m.ballistic-lfo]`,
-//! `ref[dsp.ctrl.dispatch.modulation-laws]`, `ref[dsp.tempo.subdivisions]`).
+//! conditional clamping, unified Arena 0 `D = 16` `GRA` projections, `TSYN` tempo sync,
+//! and division-free micro-ramped `81`-target (`84` SIMD floats) modulation dispatch
+//! (`ADR-0030`, `ref[dsp.ctrl.op-m.ballistic-lfo]`, `ref[dsp.ctrl.dispatch.modulation-laws]`,
+//! `ref[dsp.tempo.subdivisions]`).
 
 pub mod bus;
-pub mod cp1;
 pub mod descriptor;
-pub mod exact_int;
 pub mod gra;
 pub mod tempo;
 
@@ -19,18 +18,11 @@ pub use bus::{
     ControlBus, ControlBusBacking, ControlTsynBacking, DefaultControlBus, GraRampBank,
     HostTempoPhaseLock, step_control_frame_default, step_control_tick_3khz_default,
 };
-pub use cp1::{
-    Cp1ContributorSlot, count_distinct_contributor_controls, decode_cp1_contributors,
-    eval_uint_base_4x8, eval_uint_ultra_delta_3x4x8,
-};
 pub use descriptor::{ConditionalClampRule, ControlClampDescriptor};
-pub use exact_int::{
-    EXACT_SQUARE_WORDS, EXACT_SUM_WORDS, ExactIntFactorAccumulator, ExactIntMainAccumulator,
-    MAX_EXACT_CONTRIBUTORS,
-};
 pub use gra::{
-    GRA_OUT_DELTA_DIM, GRA_RAMP_VEC_LEN, GraBaseWeights, GraBiboReportF32, GraStageTargetBoundsF32,
-    GraTierProfile, GraUltraWeights, audit_gra_bibo_hull_f32, eval_slot31_stereo_am_gains,
+    GRA_MAX_XI, GRA_OUT_DELTA_DIM, GRA_RAMP_ALIGNED_LEN, GRA_RAMP_VEC_LEN, GraBaseWeights,
+    GraBiboReportF32, GraStageTargetBoundsF32, GraTierProfile, audit_gra_bibo_hull_f32,
+    eval_slot31_stereo_am_gains,
 };
 pub use tempo::{
     CANONICAL_SUBDIV_FREQ_RATIO_F64, CANONICAL_SUBDIV_PERIOD_BEATS_F64,
@@ -55,8 +47,11 @@ mod tests {
         assert_eq!(control_stride_for_rate(48_000.0), 16);
         assert_eq!(control_stride_for_rate(88_200.0), 28);
         assert_eq!(control_stride_for_rate(96_000.0), 32);
+        assert_eq!(control_stride_for_rate(176_400.0), 60);
         assert_eq!(control_stride_for_rate(192_000.0), 64);
+        assert_eq!(control_stride_for_rate(352_800.0), 116);
         assert_eq!(control_stride_for_rate(384_000.0), 128);
+        assert_eq!(micro_ramp_alpha_chunk(128), 0.03125);
         assert_eq!(STAGE_TARGET_SLOTS, 32);
     }
 }

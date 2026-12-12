@@ -16,7 +16,7 @@ use super::{
     SENSE_VCA_L_SCALE_LIMIT, SENSE_VCA_SLOPE_LIMIT, SENSE_VCA_W_LIMIT, SensoryChunkRegs,
     SensoryQuadHot,
 };
-use crate::bin::arena_wire::CrossbarWire;
+use crate::graph::v5_compat::CrossbarWire;
 use crate::math::{
     MathBackend, ScalarVec4, clamp_finite_f32, const_abs_f64, fp16_to_f32, powf_f64,
     rescale_tpt_svf_g_zoh,
@@ -125,7 +125,7 @@ impl SensoryQuadCold {
     /// Hydrates `SensoryQuadCold` unconditionally from [`CrossbarWire`] with `rho_vm` ZOH
     /// conversion (`0 FDIV`, `0 FSQRT`, `0 libm`, `ref[container.dnam.load-validation]`).
     #[must_use]
-    pub fn from_crossbar_wire(crossbar: &CrossbarWire, rho_vm: f64) -> Self {
+    pub(crate) fn from_crossbar_wire(crossbar: &CrossbarWire, rho_vm: f64) -> Self {
         let rho = if rho_vm.is_finite() && rho_vm > 0.0 {
             rho_vm
         } else {

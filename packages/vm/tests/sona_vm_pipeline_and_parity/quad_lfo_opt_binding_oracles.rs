@@ -12,16 +12,16 @@
 use core::f64::consts::TAU;
 
 use dnam_vm::bin::{
-    Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, DNBN_FLAG_STEREO_OUT,
-    DnamBinBuildInput, DnamBinView, TRANSPORT_FLAG_EXT_F32, encode_dnam_bin_into,
+    Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, ControlBusV5Wire,
+    DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, DnamBinView, TRANSPORT_FLAG_EXT_F32,
+    encode_dnam_bin_into,
 };
-use dnam_vm::control::bus::load::wire_gra::encode_overflow_gra_stream_into;
 use dnam_vm::control::gra::{
     GraStageTargetBoundsF32, audit_gra_bibo_hull_12ch_f32, quad_lfo_q2_bounds,
 };
 use dnam_vm::control::{
-    ControlBus, ControlBusBacking, ControlClampDescriptor, Cp1ContributorSlot, GraBaseWeights,
-    GraTierProfile, TransportJumpPolicy,
+    ControlBus, ControlBusBacking, ControlClampDescriptor, GraBaseWeights, GraTierProfile,
+    TransportJumpPolicy,
 };
 use dnam_vm::graph::compute_quad_ext_requirements;
 use dnam_vm::math::{LOG_INERTIA_ALPHA_3K_LUT, f32_to_fp16, hydrate_inertia_alpha_from_3k_f64};
@@ -30,7 +30,7 @@ use dnam_vm::{DefaultMathBackend, DynamicSonaVm, ScalarBackend, SonaVm, Tier};
 use zerocopy::byteorder::little_endian::{F32, U16, U32};
 use zerocopy::{FromZeros, IntoBytes};
 
-use super::helpers::{make_core_quad, make_transport_quad};
+use super::helpers::{make_strip, make_transport_quad};
 
 fn rms_db(err_sq: f64, ref_sq: f64) -> f64 {
     if ref_sq <= 1.0e-24 {
@@ -43,8 +43,8 @@ fn rms_db(err_sq: f64, ref_sq: f64) -> f64 {
 struct QuadLfoFixtureSpec<'a> {
     include_ultra: bool,
     gra: &'a GraBaseWeights,
-    lfo_dphi_01: [f32; 2],
-    lfo_skew_01: [f32; 2],
+    lfo_base_hz: [f32; 4],
+    lfo_skew: [f32; 4],
     lfo_src_packed: u16,
     lfo_phase_off_q16: [u16; 4],
     op_t_delay_48k: [f32; 4],
@@ -57,8 +57,8 @@ fn build_quad_lfo_bin(spec: QuadLfoFixtureSpec<'_>) -> Vec<u8> {
     let QuadLfoFixtureSpec {
         include_ultra,
         gra,
-        lfo_dphi_01,
-        lfo_skew_01,
+        lfo_base_hz,
+        lfo_skew,
         lfo_src_packed,
         lfo_phase_off_q16,
         op_t_delay_48k,
@@ -67,10 +67,12 @@ fn build_quad_lfo_bin(spec: QuadLfoFixtureSpec<'_>) -> Vec<u8> {
         ext_pow2,
     } = spec;
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
-    a0.crossbar.cell_desc.tier_flags = U16::new(if include_ultra { 0x000F } else { 0x0001 });
-    a0.core_quads[0] = make_core_quad(0);
-    a0.conv_fir_lite.fir_l[0] = F32::new(0.5);
-    a0.conv_fir_lite.fir_r[0] = F32::new(0.5);
+    a0.meta_and_pooled_pq.cell_desc.tier_flags =
+        U16::new(if include_ultra { 0x000F } else { 0x0001 });
+    a0.meta_and_pooled_pq.g_di_lr = [F32::new(0.5), F32::new(0.5)];
+    a0.strip_0 = make_strip(0);
+    a0.t_dense_lite.fir_l[0] = F32::new(0.5);
+    a0.t_dense_lite.fir_r[0] = F32::new(0.5);
 
     let mut tq = make_transport_quad(0);
     tq.delay_samples = op_t_delay_48k.map(F32::new);
@@ -83,26 +85,20 @@ fn build_quad_lfo_bin(spec: QuadLfoFixtureSpec<'_>) -> Vec<u8> {
     }
     a0.transport_lite = tq;
 
-    a0.linear_readout_lite.direct_s2_u_gain = [F32::new(0.5), F32::new(0.5)];
-    a0.control_bus_lite.tank_dry_mix_fp16 = U16::new(f32_to_fp16(1.0));
-    a0.control_bus_lite.lfo_dphi_train = lfo_dphi_01.map(F32::new);
-    a0.control_bus_lite.lfo_skew_fp16 = lfo_skew_01.map(|v| U16::new(f32_to_fp16(v)));
+    a0.control_bus =
+        ControlBusV5Wire::from_gra_weights(gra, lfo_base_hz, lfo_skew, 1.0).expect("encode bus");
 
     let mut a1 = Arena1FullDeltaWire::new_zeroed();
     let mut a2 = Arena2ProDeltaWire::new_zeroed();
     let mut a3 = Arena3UltraDeltaWire::new_zeroed();
     if include_ultra {
-        a1.core_quads[0] = make_core_quad(4);
+        a1.strip_1 = make_strip(1);
         a1.transport_full = make_transport_quad(1);
-        a2.core_quads[0] = make_core_quad(6);
-        a2.transport_pro[0] = make_transport_quad(2);
-        a3.core_quads[0] = make_core_quad(8);
-        a3.transport_ultra[0] = make_transport_quad(3);
+        a2.strips_pro = [make_strip(2), make_strip(3)];
+        a2.transport_pro = make_transport_quad(2);
+        a3.strips_ultra = [make_strip(4), make_strip(5), make_strip(6), make_strip(7)];
+        a3.transport_ultra = make_transport_quad(3);
     }
-
-    let mut gra_stream = [0_u8; 8_192];
-    let gra_len = encode_overflow_gra_stream_into(Some(gra), None, &mut gra_stream)
-        .expect("encode Quad-LFO GRA stream");
 
     let ctrl0 = ControlClampDescriptor::range(0.0, 1.0, 0.0, 1, [0.0; 3]).to_wire();
     let controls = [ctrl0];
@@ -121,13 +117,10 @@ fn build_quad_lfo_bin(spec: QuadLfoFixtureSpec<'_>) -> Vec<u8> {
         declared_max_delay_48k: decl_max,
         dc_blocker_pole_5hz: dnam_vm::math::TANK_DC_BLOCKER_48K_F32,
         tail_time_ms: 500.0,
-        ro_pole_48k: 0.995,
         switch_xfade_samples: 0,
         content_hash_prefix: [7_u8; 8],
         controls: &controls,
-        cp1_overflow: &gra_stream[..gra_len],
         tsyn: &[],
-        cext: None,
         arena0: &a0,
         arena1: include_ultra.then_some(&a1),
         arena2: include_ultra.then_some(&a2),
@@ -182,8 +175,8 @@ fn verify_quad_lfo_horn_inertia_brake_causal_fm_and_bibo_12ch() {
     let bin = build_quad_lfo_bin(QuadLfoFixtureSpec {
         include_ultra: false,
         gra: &gra,
-        lfo_dphi_01: [(TAU * 1.0 / 3000.0) as f32, (TAU * 4.0 / 3000.0) as f32],
-        lfo_skew_01: [0.0, 0.25],
+        lfo_base_hz: [1.0, 4.0, 2.0, 8.0],
+        lfo_skew: [0.0, 0.25, 0.0, 0.0],
         lfo_src_packed: 0,
         lfo_phase_off_q16: [0; 4],
         op_t_delay_48k: [16.0; 4],
@@ -193,25 +186,17 @@ fn verify_quad_lfo_horn_inertia_brake_causal_fm_and_bibo_12ch() {
     });
     let view = DnamBinView::parse(&bin).unwrap();
 
-    // 1. Horn asymmetric inertia invariance across 44.1 / 48 / 96 / 192 kHz (<= -45 dB vs 48k ref).
+    // 1. Horn asymmetric inertia invariance across 44.1 / 48 / 96 / 192 / 384 kHz (<= -45 dB vs 48k ref).
     let mut ref_trace_1ms = Vec::new();
-    for (rate_idx, &fs) in [48_000.0_f32, 44_100.0, 96_000.0, 192_000.0]
+    for (rate_idx, &fs) in [48_000.0_f32, 44_100.0, 96_000.0, 192_000.0, 384_000.0]
         .iter()
         .enumerate()
     {
         let mut descs = [ControlClampDescriptor::empty(); 1];
         let (mut r, mut c, mut n, mut s) = ([0.0; 1], [0.0; 1], [0.0; 1], [0_u8; 1]);
-        let mut slots = [Cp1ContributorSlot::zero(); 8];
-        let backing = ControlBusBacking::from_slices(
-            &mut descs,
-            &mut r,
-            &mut c,
-            &mut n,
-            &mut s,
-            &mut slots,
-            &[],
-        )
-        .unwrap();
+        let backing =
+            ControlBusBacking::from_slices(&mut descs, &mut r, &mut c, &mut n, &mut s, &[])
+                .unwrap();
         let mut bus =
             ControlBus::<ScalarBackend>::from_dnam_bin(&view, Tier::Lite, fs, backing).unwrap();
         let total_frames = (fs * 1.2) as usize;
@@ -265,10 +250,8 @@ fn verify_quad_lfo_horn_inertia_brake_causal_fm_and_bibo_12ch() {
     // 2. 0.0 Hz Brake holds phase identically, then resumes cleanly; causal FM drives LFO 2.
     let mut descs = [ControlClampDescriptor::empty(); 1];
     let (mut r, mut c, mut n, mut s) = ([0.0; 1], [0.0; 1], [0.0; 1], [0_u8; 1]);
-    let mut slots = [Cp1ContributorSlot::zero(); 8];
     let backing =
-        ControlBusBacking::from_slices(&mut descs, &mut r, &mut c, &mut n, &mut s, &mut slots, &[])
-            .unwrap();
+        ControlBusBacking::from_slices(&mut descs, &mut r, &mut c, &mut n, &mut s, &[]).unwrap();
     let mut bus =
         ControlBus::<ScalarBackend>::from_dnam_bin(&view, Tier::Lite, 48_000.0, backing).unwrap();
     for _ in 0..30 {
@@ -359,8 +342,8 @@ fn verify_per_block_svf_bi_phase_67_slot_harm_trem_and_live_tier() {
     let bin = build_quad_lfo_bin(QuadLfoFixtureSpec {
         include_ultra: true,
         gra: &gra,
-        lfo_dphi_01: [(TAU * 3.0 / 3000.0) as f32, (TAU * 5.0 / 3000.0) as f32],
-        lfo_skew_01: [0.0, 0.0],
+        lfo_base_hz: [3.0, 5.0, 4.0, 7.0],
+        lfo_skew: [0.0; 4],
         lfo_src_packed: 0,
         lfo_phase_off_q16: [0; 4],
         op_t_delay_48k: [32.0; 4],
@@ -469,8 +452,8 @@ fn verify_polyrhythmic_tsyn_quad_lfo_and_op_t_lock() {
     let bin = build_quad_lfo_bin(QuadLfoFixtureSpec {
         include_ultra: false,
         gra: &gra,
-        lfo_dphi_01: [0.01, 0.02],
-        lfo_skew_01: [0.0, 0.0],
+        lfo_base_hz: [4.8, 9.5, 0.0, 0.0],
+        lfo_skew: [0.0; 4],
         lfo_src_packed: 0x4321,
         lfo_phase_off_q16: [0, 0, 0, 0],
         op_t_delay_48k: [64.0; 4],
@@ -563,8 +546,8 @@ fn verify_op_t_lane_binding_chain07_coherence_5s_delay_and_tamper_guards() {
     let bin = build_quad_lfo_bin(QuadLfoFixtureSpec {
         include_ultra: false,
         gra: &gra,
-        lfo_dphi_01: [(TAU * 0.8 / 3000.0) as f32, 0.0],
-        lfo_skew_01: [0.35, 0.0],
+        lfo_base_hz: [0.8, 0.0, 0.0, 0.0],
+        lfo_skew: [0.35, 0.0, 0.0, 0.0],
         lfo_src_packed: 0x0011,
         lfo_phase_off_q16: [0, 0x4000, 0, 0],
         op_t_delay_48k: [24.0, 24.0, 16.0, 16.0],
@@ -629,8 +612,8 @@ fn verify_op_t_lane_binding_chain07_coherence_5s_delay_and_tamper_guards() {
     let bin_5s = build_quad_lfo_bin(QuadLfoFixtureSpec {
         include_ultra: false,
         gra: &zero_gra,
-        lfo_dphi_01: [0.0, 0.0],
-        lfo_skew_01: [0.0, 0.0],
+        lfo_base_hz: [0.0; 4],
+        lfo_skew: [0.0; 4],
         lfo_src_packed: 0,
         lfo_phase_off_q16: [0; 4],
         op_t_delay_48k: [240_000.0, 240_000.0, 120_000.0, 60_000.0],
@@ -684,11 +667,11 @@ fn verify_op_t_lane_binding_chain07_coherence_5s_delay_and_tamper_guards() {
     );
 
     let mut bad_a0 = DnamBinBuildInput::default_arena0_lite();
-    bad_a0.crossbar.cell_desc.tier_flags = U16::new(0x0001);
-    bad_a0.core_quads[0] = make_core_quad(0);
+    bad_a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x0001);
+    bad_a0.strip_0 = make_strip(0);
     bad_a0.transport_lite = make_transport_quad(0);
     bad_a0.transport_lite.lfo_lane_src_packed = U16::new(0x0005); // selector 5 > 4
-    let mut bad_nibble = vec![0_u8; 16_384];
+    let mut bad_nibble = vec![0_u8; 32_768];
     let bad_res = encode_dnam_bin_into(
         &DnamBinBuildInput {
             reference_sample_rate_hz: 48_000,
@@ -699,13 +682,10 @@ fn verify_op_t_lane_binding_chain07_coherence_5s_delay_and_tamper_guards() {
             declared_max_delay_48k: 128,
             dc_blocker_pole_5hz: dnam_vm::math::TANK_DC_BLOCKER_48K_F32,
             tail_time_ms: 0.0,
-            ro_pole_48k: 0.99,
             switch_xfade_samples: 0,
             content_hash_prefix: [0; 8],
             controls: &[],
-            cp1_overflow: &[],
             tsyn: &[],
-            cext: None,
             arena0: &bad_a0,
             arena1: None,
             arena2: None,

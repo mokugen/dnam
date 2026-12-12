@@ -1,9 +1,10 @@
-//! Pure Rust `#![no_std]` + `!alloc`-capable zero-JSON `SONA v4.0` Virtual Machine (`dnam-vm`).
+//! Pure Rust `#![no_std]` + `!alloc`-capable zero-JSON `SONA v5.0` Virtual Machine (`dnam-vm`).
 //!
 //! Depends strictly on [`dnam_kernels`] and [`zerocopy`], isolating Layer 0 `.dnam-bin` (`"DNBN"` /
-//! `"DBRM"`) loading, zero-mutation `REQ-5.6` tier truncation, multi-ISA `32-bit` SIMD execution
-//! ([`math::MathBackend`]), and parametric `3 kHz` [`control::ControlBus`] + `40 B` `"TSYN"`
-//! tempo sync (`ref[sdk.rust.safe-rust-and-boundaries]`, `ref[container.dnam.vm-binary]`).
+//! `"DBRM"` v5.0) loading, zero-mutation `REQ-5.6` tier truncation, multi-ISA `32-bit` SIMD
+//! execution ([`math::MathBackend`]), and unified Arena 0 `3 kHz` [`control::ControlBus`] + `40 B`
+//! `"TSYN"` tempo sync (`ADR-0030`, `ref[sdk.rust.safe-rust-and-boundaries]`,
+//! `ref[container.dnam.vm-binary]`).
 
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 #![deny(unsafe_code)]
@@ -24,17 +25,25 @@ pub mod types;
 pub mod vm;
 
 pub use bin::{
-    Arena0ControlBusWire, Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire,
-    Arena3ControlBusWire, Arena3UltraDeltaWire, CONVOLVER_EARLY_FIR_BASES, CONVOLVER_KAUTZ_BASES,
-    CONVOLVER_KAUTZ_BLOCKS_PER_TIER, CextDispatchWire, ConditionalClampRuleWire,
-    ControlClampDescriptorWire, ConvolverFir16Wire, ConvolverFir32Wire, ConvolverFir48Wire,
-    CoreQuadWire, Cp1InlineDirWire, Cp1StreamDirEntryWire, Cp1StreamHeaderWire, CrossbarWire,
-    DnamBinBuildInput, DnamBinHeaderWire, DnamBinRuntimeMetaWire, DnamBinView, FrontSvfWire,
-    KautzSoaBlockWire, LINEAR_READOUT_BASES, LinearReadoutFullWire, LinearReadoutLiteWire,
-    LinearReadoutProWire, LinearReadoutUltraWire, OpNPreBaseWire, SonaCellDescWire,
-    SonaCrossbarBlockWire, SonaInterBlockTilePairWire, TRANSPORT_DELAY_BASES, TempoSyncEntryWire,
-    TransportQuadWire, bind_dnam_bin_prevalidated, computed_dnam_bin_byte_len,
-    encode_dnam_bin_into, strip_dnam_bin_to_tier,
+    ARENA_TIER_BYTES, ARENA0_LITE_BYTES, ARENA1_FULL_CUMULATIVE_BYTES, ARENA1_FULL_DELTA_BYTES,
+    ARENA2_PRO_CUMULATIVE_BYTES, ARENA2_PRO_DELTA_BYTES, ARENA3_ULTRA_CUMULATIVE_BYTES,
+    ARENA3_ULTRA_DELTA_BYTES, Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire,
+    Arena3UltraDeltaWire, CONTROL_BUS_V5_BASE, CONTROL_BUS_V5_MAGIC, CONTROL_BUS_V5_WIRE_BYTES,
+    CONVOLVER_EARLY_FIR_BASES, CONVOLVER_KAUTZ_BLOCKS_PER_TIER, ConditionalClampRuleWire,
+    ControlBusV5Wire, ControlClampDescriptorWire, ConvolverFir16Wire, ConvolverFir32Wire,
+    ConvolverFir48Wire, DecodedControlBusV5Meta, DnamBinBuildInput, DnamBinHeaderWire,
+    DnamBinRuntimeMetaWire, DnamBinView, L_MODAL_BASES, L_MODAL_QUADS_PER_TIER,
+    L_MODAL_SVF_QUAD_WIRE_BYTES, LModalSvfQuadWire, MAX_NUM_CONTROLS, NODE1_MIN_TAU_FB_48K,
+    PIPE_CANONICAL_V5_SONA, POOLED_QUANTIZER_ROUTE_BYTES, PooledQuantizerRouteWire,
+    SONA_V5_CELL_VERSION_MAJOR, SONA_V5_CELL_VERSION_MINOR, SONA_V5_META_AND_POOLED_PQ_BYTES,
+    SONA_V5_STRIP_WIRE_BYTES, SPARSE_ER_BANK8_WIRE_BYTES, STAGE_TEMPORAL_NODE_ROUTE_BYTES,
+    STRIP_BASES, STRIP_D_STAGE_BYTES, STRIP_L_STAGE_BYTES, STRIP_M_STAGE_BYTES,
+    STRIP_RECT_SIGN_MASK_VALID, STRIP_S_STAGE_BYTES, STRIPS_PER_TIER_DELTA, SonaCellDescWire,
+    SonaV5AtomicStripWire, SonaV5MetaAndPooledPQWire, SparseErBank8Wire,
+    StageTemporalNodeRouteWire, StripDStageWire, StripLStageWire, StripMStageWire, StripSStageWire,
+    T_DENSE_BASES, T_SPARSE_ER_BASES, TRANSPORT_DELAY_BASES, TempoSyncEntryWire, TransportQuadWire,
+    bind_dnam_bin_prevalidated, computed_dnam_bin_byte_len, encode_dnam_bin_into,
+    quantize_log_inertia_v5_q8, strip_dnam_bin_to_tier,
 };
 #[cfg(feature = "alloc")]
 pub use bin::{DnamBinBuildOwnedError, encode_dnam_bin};
@@ -42,20 +51,18 @@ pub use control::{
     ANTI_ZIPPER_SNAP_EPS, CANONICAL_SUBDIV_FREQ_RATIO_F64, CANONICAL_SUBDIV_PERIOD_BEATS_F64,
     CANONICAL_SUBDIV_QUARTER_IDX, CANONICAL_SUBDIVISION_RATIOS, ClockTrackerState,
     ConditionalClampRule, ControlBus, ControlBusBacking, ControlClampDescriptor,
-    ControlTsynBacking, Cp1ContributorSlot, DEFAULT_ANTI_ZIPPER_POLE, DefaultControlBus,
-    EXACT_SQUARE_WORDS, EXACT_SUM_WORDS, ExactIntFactorAccumulator, GRA_OUT_DELTA_DIM,
-    GRA_RAMP_VEC_LEN, GraBaseWeights, GraBiboReportF32, GraRampBank, GraStageTargetBoundsF32,
-    GraTierProfile, GraUltraWeights, HostTempoPhaseLock, MAX_EXACT_CONTRIBUTORS, MICRO_RAMP_FRAMES,
+    ControlTsynBacking, DEFAULT_ANTI_ZIPPER_POLE, DefaultControlBus, GRA_MAX_XI, GRA_OUT_DELTA_DIM,
+    GRA_RAMP_ALIGNED_LEN, GRA_RAMP_VEC_LEN, GraBaseWeights, GraBiboReportF32, GraRampBank,
+    GraStageTargetBoundsF32, GraTierProfile, HostTempoPhaseLock, MICRO_RAMP_FRAMES,
     OrderedClockPulseTracker, STAGE_TARGET_SLOTS, TempoSyncEvalResult, TempoSyncMode,
     TransportJumpPolicy, TsynValueBuffers, apply_tsyn_table, apply_tsyn_table_with_subdiv,
     audit_gra_bibo_hull_f32, control_stride_for_rate, control_tick_ratio,
-    count_distinct_contributor_controls, decode_cp1_contributors, eval_3node_calibration_f64,
-    eval_event_rate_aware_step, eval_slot31_stereo_am_gains, eval_tsyn_row_physical,
-    eval_tsyn_row_physical_with_subdiv, eval_tsyn_target_value, eval_tsyn_target_value_with_subdiv,
-    eval_uint_base_4x8, eval_uint_ultra_delta_3x4x8, host_frame_q64_increment,
-    invert_tsyn_lobatto_anchors, is_unramped_kautz_or_psi_slot, micro_ramp_alpha_chunk,
-    smooth_relock_q32_tick, step_control_frame_default, step_control_tick_3khz_default,
-    subdivision_phase_q32, trust_clip_outward_4d,
+    eval_3node_calibration_f64, eval_event_rate_aware_step, eval_slot31_stereo_am_gains,
+    eval_tsyn_row_physical, eval_tsyn_row_physical_with_subdiv, eval_tsyn_target_value,
+    eval_tsyn_target_value_with_subdiv, host_frame_q64_increment, invert_tsyn_lobatto_anchors,
+    is_unramped_kautz_or_psi_slot, micro_ramp_alpha_chunk, smooth_relock_q32_tick,
+    step_control_frame_default, step_control_tick_3khz_default, subdivision_phase_q32,
+    trust_clip_outward_4d,
 };
 pub use graph::{
     CONVOLVER_FULL_DELTA_FIR_TAPS, CONVOLVER_KAUTZ_ONSET_DELAY_48K, CONVOLVER_LITE_FIR_TAPS,
@@ -85,21 +92,20 @@ pub use graph::{
     apply_transport_mod_slots, ballistic_alpha_f32, check_reload_slab_capacity,
     compute_quad_ext_requirements, compute_schroeder_requirements,
     compute_transport_storage_requirements, dot16_stereo_simd, evaluate_matryoshka_core_quads,
-    f32_to_fp16_rtz_with_sat, hoist_core_quads_and_readouts, hydrate_er_sparse_bank_wire,
-    hydrate_kautz_slice_and_zoh, hydrate_slab_from_dnam_bin, init_log_octave_poles_h2_into,
-    latch_immediate_at_init_or_reset, latch_quad_nonslew_targets, process_block_sona,
-    process_convolver_48k_chunk, process_tick16_const, reload_slab_from_dnam_bin_in_place,
-    required_ext_elements, rescale_paralru_lane, reset_to_dc_equilibrium, reset_transport,
-    retime_sample_rate, retune_kautz_banks_3khz, round_sample_count_zoh, set_offline_bounce,
-    set_op_t_write_enable, set_quad_write_enable, set_render_mode,
-    sona_graph_convolver_chunk_default, sona_graph_dispatch_transport_3khz_default,
-    sona_graph_er_sparse_onsets_default, sona_graph_eval_core_quads_default,
-    sona_graph_op_n_pre_step_default, sona_graph_sensory_step_default,
-    sona_graph_t1_plus_step_default, sona_graph_transport_end_default,
-    sona_graph_transport_top_default, step_control_tick_3khz, step_er_sparse_and_kautz_onsets,
-    step_frame_sona, step_transport_end_of_frame, step_transport_end_of_frame_with_output,
-    step_transport_top_of_frame, step_transport_top_of_frame_reads, switch_tier, tick_quad_3khz,
-    tick_transport_3khz,
+    f32_to_fp16_rtz_with_sat, hoist_core_quads_and_readouts, hydrate_slab_from_dnam_bin,
+    init_log_octave_poles_h2_into, latch_immediate_at_init_or_reset, latch_quad_nonslew_targets,
+    process_block_sona, process_convolver_48k_chunk, process_tick16_const,
+    reload_slab_from_dnam_bin_in_place, required_ext_elements, rescale_paralru_lane,
+    reset_to_dc_equilibrium, reset_transport, retime_sample_rate, retune_kautz_banks_3khz,
+    round_sample_count_zoh, set_offline_bounce, set_op_t_write_enable, set_quad_write_enable,
+    set_render_mode, sona_graph_convolver_chunk_default,
+    sona_graph_dispatch_transport_3khz_default, sona_graph_er_sparse_onsets_default,
+    sona_graph_eval_core_quads_default, sona_graph_op_n_pre_step_default,
+    sona_graph_sensory_step_default, sona_graph_t1_plus_step_default,
+    sona_graph_transport_end_default, sona_graph_transport_top_default, step_control_tick_3khz,
+    step_er_sparse_and_kautz_onsets, step_frame_sona, step_transport_end_of_frame,
+    step_transport_end_of_frame_with_output, step_transport_top_of_frame,
+    step_transport_top_of_frame_reads, switch_tier, tick_quad_3khz, tick_transport_3khz,
 };
 #[cfg(feature = "alloc")]
 pub use graph::{

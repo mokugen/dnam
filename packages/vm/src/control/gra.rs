@@ -122,18 +122,17 @@ impl GraTierProfile {
         }
     }
 
-    /// Returns `(D, H, M, R_pade)` for the profile (`Lite..Pro => (8,8,8,4)`, `Ultra => (16,16,16,8)`).
+    /// Returns unified Arena 0 `(D, H, M, R_pade) == (16, 16, 16, 8)` across all four tiers
+    /// (`Lite..Ultra`) so `Lite`-stripped containers retain 100% 16-D multi-knob control rank.
     #[inline]
     #[must_use]
     pub const fn dims(self) -> (usize, usize, usize, usize) {
-        match self {
-            Self::Lite | Self::Full | Self::Pro => (8, 8, 8, 4),
-            Self::Ultra => (16, 16, 16, 8),
-        }
+        let _ = self;
+        (GRA_MAX_D, GRA_MAX_H, GRA_MAX_M, GRA_MAX_R_PADE)
     }
 
     /// Maps prototype index `m` to shared `Padé-[1/1]` denominator group `r(m) = m % R_pade`
-    /// using zero-`IDIV` bitmasking (`R_pade in {4, 8}`).
+    /// using zero-`IDIV` bitmasking (`R_pade == 8`).
     #[inline]
     #[must_use]
     pub const fn pade_group(self, m_idx: usize) -> usize {
@@ -142,10 +141,8 @@ impl GraTierProfile {
     }
 }
 
-/// Base `GRA` parameter storage for `Lite | Full | Pro` tiers (`D=8, H=8, M=8, R=4`).
-pub type GraBaseWeights = GraWeights<8, 8, 8, 4>;
-/// Ultra `GRA` parameter storage for `Tier::Ultra` (`D=16, H=16, M=16, R=8`).
-pub type GraUltraWeights = GraWeights<16, 16, 16, 8>;
+/// Unified Arena 0 `GRA` parameter storage across all four tiers (`D=16, H=16, M=16, R=8`).
+pub type GraBaseWeights = GraWeights<16, 16, 16, 8>;
 
 /// Converts `slot 31 L/R` stereo differential AM octave deltas (`[-4.0, +4.0]`) into positive
 /// linear gains (`[0.0625, 16.0]`, exact `1.0` at `+0.0` `StarCenter`).
@@ -162,19 +159,19 @@ pub fn eval_slot31_stereo_am_gains(slot31_lr: [f32; 2]) -> [f32; 2] {
 mod tests {
     use super::*;
 
+    /// verify[dsp.ctrl.accum.cp1-scaling]
     #[test]
     fn test_gra_profile_dims_and_slot31_identity_gains() {
-        assert_eq!(GraTierProfile::Lite.dims(), (8, 8, 8, 4));
-        assert_eq!(GraTierProfile::Full.dims(), (8, 8, 8, 4));
-        assert_eq!(GraTierProfile::Pro.dims(), (8, 8, 8, 4));
-        assert_eq!(GraTierProfile::Ultra.dims(), (16, 16, 16, 8));
-        for m in 0..8 {
-            assert_eq!(GraTierProfile::Lite.pade_group(m), m % 4);
-            assert_eq!(GraTierProfile::Full.pade_group(m), m % 4);
-            assert_eq!(GraTierProfile::Pro.pade_group(m), m % 4);
-        }
-        for m in 0..16 {
-            assert_eq!(GraTierProfile::Ultra.pade_group(m), m % 8);
+        for profile in [
+            GraTierProfile::Lite,
+            GraTierProfile::Full,
+            GraTierProfile::Pro,
+            GraTierProfile::Ultra,
+        ] {
+            assert_eq!(profile.dims(), (16, 16, 16, 8));
+            for m in 0..16 {
+                assert_eq!(profile.pade_group(m), m % 8);
+            }
         }
         assert_eq!(eval_slot31_stereo_am_gains([0.0, 0.0]), [1.0, 1.0]);
         assert_eq!(eval_slot31_stereo_am_gains([1.0, -1.0]), [2.0, 0.5]);

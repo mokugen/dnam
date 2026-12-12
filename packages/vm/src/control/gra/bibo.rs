@@ -391,8 +391,8 @@ mod tests {
     use crate::control::gra::eval::{GraStaticCache, eval_gra_forward_cached};
     use crate::math::ScalarBackend;
 
-    fn sample_bounded_weights(profile: GraTierProfile, xi_dim: usize) -> GraWeights<8, 8, 8, 4> {
-        let mut w = GraWeights::<8, 8, 8, 4>::zeros(profile);
+    fn sample_bounded_weights(profile: GraTierProfile, xi_dim: usize) -> GraWeights<16, 16, 16, 8> {
+        let mut w = GraWeights::<16, 16, 16, 8>::zeros(profile);
         w.active = true;
         w.xi_dim = xi_dim as u8;
         w.trust_radius = 1.25;
@@ -465,7 +465,7 @@ mod tests {
                     _ => 1.0,
                 };
             }
-            let out = eval_gra_forward_cached::<ScalarBackend, 8, 8, 8, 4>(
+            let out = eval_gra_forward_cached::<ScalarBackend, 16, 16, 16, 8>(
                 &w,
                 &xi,
                 [1.0, -1.0, 1.0, -1.0],
@@ -501,7 +501,7 @@ mod tests {
         }
 
         // `±1e9` (`REQ-7.2`) clamped inside `trust_radius` and bounded by hull.
-        let out_1e9 = eval_gra_forward_cached::<ScalarBackend, 8, 8, 8, 4>(
+        let out_1e9 = eval_gra_forward_cached::<ScalarBackend, 16, 16, 16, 8>(
             &w,
             &[1.0e9, -1.0e9, 1.0e9, -1.0e9],
             [-1.0, 1.0, -1.0, 1.0],
@@ -539,7 +539,7 @@ mod tests {
             q3 in prop::array::uniform4(0.0_f32..=2.0_f32),
         )| {
             let mut cache = GraStaticCache::new();
-            let out = eval_gra_forward_cached::<ScalarBackend, 8, 8, 8, 4>(
+            let out = eval_gra_forward_cached::<ScalarBackend, 16, 16, 16, 8>(
                 &w, &xi, q2, q3, 0.0, true, &mut cache
             );
             for (i, &val) in out.stage_targets.iter().enumerate() {
@@ -557,7 +557,7 @@ mod tests {
         let q2_ok = [1.0_f32; 4];
         let q3_ok = [1.5_f32; 4];
 
-        type MutFn = fn(&mut GraWeights<8, 8, 8, 4>);
+        type MutFn = fn(&mut GraWeights<16, 16, 16, 8>);
         let cases: [(&str, MutFn, [f32; 4], [f32; 4]); 13] = [
             ("nan_w_den", |w| w.w_den[0][0] = f32::NAN, q2_ok, q3_ok),
             ("inf_w_in", |w| w.w_in[0][0] = f32::INFINITY, q2_ok, q3_ok),
@@ -641,7 +641,7 @@ mod tests {
 
     #[test]
     fn test_bibo_hull_uses_exact_per_group_pade_denominator_bound() {
-        let mut w = GraWeights::<8, 8, 8, 4>::zeros(GraTierProfile::Lite);
+        let mut w = GraWeights::<16, 16, 16, 8>::zeros(GraTierProfile::Lite);
         w.active = true;
         w.xi_dim = 2;
         w.trust_radius = 1.0;
