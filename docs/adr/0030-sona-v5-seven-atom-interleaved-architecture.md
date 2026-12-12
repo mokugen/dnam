@@ -140,3 +140,9 @@ $$\mathbf{G}_{tt}\mathbf{w}_t^* = \mathbf{c}_t - \sum_{j < t} \mathbf{G}_{tj}\ma
    - **3-Stage `ADAA1` Half-Sample Completion Filter or `> 4` Serial `S` Stages:** Rejected because 3-stage completion drops `-2.01 dB @ 20 kHz` while `> 4` serial `S` stages vary `PDC` across tiers.
    - **Scalar/Narrow `W = 1..2` Strips & `fp16`/Block-FP Base `W_ro`:** Rejected because narrow strips under-utilize `AVX2`/dual-pipe NEON and `fp16` base `W_ro` suffers `-4.13 dB` collinear cancellation noise.
    - **Synchronous `≤ 8 MiB` Main-Thread WASM Instantiation:** Rejected in favor of asynchronous off-main-thread Web Workers and deterministic WASM Worker Pools (`REQ-4.3`).
+
+---
+
+## Amendment Appendix
+
+- **2026-12-12T20:10:00Z:** Extended by [`ADR-0031`](0031-suite-agile-post-quantum-container-security.md) to pair the SONA v5.0 clean container wire cut (`version_major = 5`, `version_minor = 0`) with suite-agile post-quantum cryptography across `.dnam` (`DAU2`), `.dnam-seal` (`DNSL`/`DNPL`/`DAI2`/`DSA2`/`DME1`), `OemDeviceCertificate` (`"DNAM-OEM-DEVICE-CERT-V3"`), and `.dnam-proj` (`AUTH` over `"DNPJ-PROJECT-MANIFEST-V5"`).
