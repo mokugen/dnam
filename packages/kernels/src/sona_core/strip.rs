@@ -1,0 +1,25 @@
+//! `SONA v5.0` homogeneous seven-atom `[L -> M -> D -> S] x 4 + L_4` strip stream-cell atoms
+//! and `4`-frame micro-chunk runners (`ADR-0030`, `ref[arch.operators.tri-kernel]`,
+//! `ref[dsp.core.matryoshka-cascade]`, `ref[dsp.op-n.core.stereo-simd]`).
+//!
+//! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, zero `FDIV`/`FSQRT`/`IDIV`/`libm`, and
+//! `spirv-unknown-naga-wgsl`-clean.
+
+pub mod dyn_d;
+pub mod dyn_d_adjoint;
+pub mod mix_m;
+
+pub use dyn_d::{
+    DYN_D_SAFETY_RAIL, DynDParams4, MAX_DYN_D_B_DYN, MAX_DYN_D_BETA, MAX_DYN_D_CARRIER,
+    MAX_DYN_D_W_P, UnifiedLogKneeVcaParamsVec4, dyn_d_stereo_sym_env,
+    eval_unified_log_knee_vca_lanes_stereo8, eval_unified_log_knee_vca_lanes_vec4,
+    smooth_full_wave_rect_vec4, step_dyn_d_stereo8, step_dyn_d_vec4,
+};
+pub use dyn_d_adjoint::{
+    DynDAdjointTileInput, DynDScalarParams, DynDTileGrads, run_dyn_d_adjoint_scan_tile,
+    run_dyn_d_forward_scan_tile,
+};
+pub use mix_m::{
+    MAX_MIX_M_MS_COUPLE, MixMParams, MixMStepAdjoint, eval_mix_m_adjoint_stereo8,
+    step_mix_m_stereo8, step_mix_m_vec4,
+};

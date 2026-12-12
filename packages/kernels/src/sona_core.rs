@@ -10,6 +10,7 @@ pub mod op_n_pre;
 pub mod os2x_hbfir;
 pub mod paralru;
 pub mod poly_adaa;
+pub mod strip;
 pub mod tpt_svf;
 
 pub use core_quad::{
@@ -81,6 +82,15 @@ pub use poly_adaa::{
     eval_c2_wavefolder_adaa_stereo8, eval_c2_wavefolder_adaa_vec4,
     prepare_alg_adaa1_endpoint_stereo8, scrub_clamped_alg_endpoint_f32,
     scrub_clamped_alg_endpoint_stereo8, scrub_clamped_alg_endpoint_vec4,
+};
+pub use strip::{
+    DYN_D_SAFETY_RAIL, DynDAdjointTileInput, DynDParams4, DynDScalarParams, DynDTileGrads,
+    MAX_DYN_D_B_DYN, MAX_DYN_D_BETA, MAX_DYN_D_CARRIER, MAX_DYN_D_W_P, MAX_MIX_M_MS_COUPLE,
+    MixMParams, MixMStepAdjoint, UnifiedLogKneeVcaParamsVec4, dyn_d_stereo_sym_env,
+    eval_mix_m_adjoint_stereo8, eval_unified_log_knee_vca_lanes_stereo8,
+    eval_unified_log_knee_vca_lanes_vec4, run_dyn_d_adjoint_scan_tile, run_dyn_d_forward_scan_tile,
+    smooth_full_wave_rect_vec4, step_dyn_d_stereo8, step_dyn_d_vec4, step_mix_m_stereo8,
+    step_mix_m_vec4,
 };
 pub use tpt_svf::{
     AP_MODAL_BANK_BIQUADS, ApModalBank8, FrontSvfPreBankHoisted, L_MODAL_MAX_K, L_MODAL_MIN_K,
