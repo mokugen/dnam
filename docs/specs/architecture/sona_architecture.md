@@ -45,7 +45,7 @@ SONA v5.0 unifies analog, digital, and acoustic hardware inside a pure 2-in / 2-
 
 Downstream acoustic modeling unifies early reflection FIR (`T_dense`, 32..128 monic taps for `k >= 1`), All-Pass-Chained zero-delay-feedback TPT-SVF orthonormal modal resonators (`L_modal`, 8..32 biquads), and cascaded early reflections plus spatial modulation (`T_sparse`, 8..32 early reflections plus 1..4 modulated delay quads and up to 16 Schroeder stages) inside one pooled temporal bus T across Node 0, Node 1, and Node 2, driven by a unified Arena 0 D = 16 ControlBus GRA (81 targets).
 
-A unified runtime spans web, desktop, and DAW plugin hosts alongside asynchronous off-main-thread Web Workers and deterministic multi-core CPU/WebGPU training workers (`REQ-4.3`), cleanly decoupled from the lean 3,904 B Lite hot L1D real-time audio-thread VM (`REQ-6.1`).
+A unified runtime spans web, desktop, and DAW plugin hosts alongside asynchronous off-main-thread Web Workers and deterministic multi-core CPU/WebGPU training workers (`REQ-4.3`), cleanly decoupled from the lean 4,032 B Lite hot L1D real-time audio-thread VM (`REQ-6.1`).
 
 For implementation-agnostic requirements, see [system_goals_and_requirements.md](../../requirements/system_goals_and_requirements.md). For psychoacoustic quality tiers, see [psychoacoustic_quality_and_tiers.md](psychoacoustic_quality_and_tiers.md). For architectural rationales and trade-offs, see [ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md), [ADR-0026](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md), [ADR-0027](../../adr/0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [ADR-0015](../../adr/0015-realtime-host-concurrency-spsc-and-telemetry-seqlock.md), [ADR-0019](../../adr/0019-simd-kernel-architecture-and-realtime-execution-optimizations.md), and [ADR-0020](../../adr/0020-modular-monorepo-and-dnam-proj-container.md).
 
@@ -91,7 +91,7 @@ Because the entire D = 16 ControlBus resides in Arena 0 across all four tiers (L
 
 Every SONA v5.0 tier executes a fixed, unconditional 2-in / 2-out mathematical basis parameterized strictly by learned weights, with zero white-box sub-circuits, zero hardcoded crossover frequencies, and zero conditional stage-bypass flags.
 
-Signal flow passes through Node 0 (pre-core pooled T and Q tap/inject), `CoreOversampler` (Live 2× 31-tap `HB31_LIVE` or Master 4× `HB63+z^-1+HB23`), pooled bus P clocked post-upsampler at `f_{s,core}`, and 1, 2, 4, or 8 homogeneous `[L -> M -> D -> S] × 4 + L_4` strips with symmetrical mid-strip Node 1 T crossing (`tau_fb >= 64`) between Cells 1 and 2.
+Signal flow passes through Node 0 (pre-core pooled T and Q tap/inject), `CoreOversampler` (Live 2× `HB31_LIVE` up + `DECIM47_LIVE` down, Master 4× `HB63+z^-1+HB23` up + `DECIM63_MASTER` down, or 1× 3-tap sharpener at 352.8..384 kHz), pooled bus P clocked post-upsampler at `f_{s,core}`, and 1, 2, 4, or 8 homogeneous `[L -> M -> D -> S] × 4 + L_4` strips with symmetrical mid-strip Node 1 T crossing (`tau_fb >= 64`) between Cells 1 and 2.
 
 Each strip enters via voltage-normalized Mid/Side projection `x_{0,L/R} = w_{in,mid}[4] * u_mid ± w_{in,side}[4] * u_side` (0.000000 ULP 1→1, 1→2, and centered 2→2 parity per `REQ-7.4`), emits 24 orthogonal `[LP, BP, HP]` features through binary32 `W_ro_L/R[24]` and `g_strip[0..8]` into 2Ch/1Ch downsampling, and drives Node 2 cabinet and room synthesis: `s_cab = (I + T_dense + L_modal) * s_core + G_di * u_1x[n - PDC]` followed by `y_out = s_cab + (T_sparse_ER + T_sparse_Mod + Q_post_delta) * s_cab`.
 
@@ -100,29 +100,29 @@ Each strip enters via voltage-normalized Mid/Side projection `x_{0,L/R} = w_{in,
 ```mermaid
 flowchart LR
     In["Host 2x2 L/R (or 1x1 Mono Fast Path)"] --> Node0["Node 0: Pre-Core Pooled T & Q (36 B ZOH/Crush) Tap/Inject"]
-    Node0 --> Up["CoreOversampler Up (Live 2x HB31_LIVE / Master 4x HB63+z^-1+HB23)"]
+    Node0 --> Up["CoreOversampler Up (Live 2x HB31_LIVE / Master 4x HB63+z^-1+HB23 / 1x Bypass)"]
     Up --> BusP["Pooled Atom P (328 B Hilbert/T1Plus/Phasor @ f_s,core, 0-Samp Skew)"]
 
     subgraph Core ["Homogeneous [L -> M -> D -> S] x 4 + L_4 Strips ([1, 2, 4, 8] Pure 2x Doubling, 0-ULP Lower-Tier Invariance)"]
         C0["Cell 0: L0 -> M0 -> D0 (LogKneeVCA/Gate + P->D AM + Stereo q_env) -> S0 (+0.25)"]
         C1["Cell 1: L1 (e0 & P->L LTV) -> M1 -> D1 -> S1 (+0.50)"]
         Node1["Node 1: Symmetrical Mid-Strip Pooled Bus T (tau_fb >= 64, Gated 2Ch HB m_core<->1x)"]
-        C2["Cell 2: L2 (12 Orth Taps -> z^-1_1x/2x / z^-2_4x) -> M2 -> D2 -> S2 (+0.75)"]
+        C2["Cell 2: L2 (12 Orth Taps -> Binomial [1,2,1]/4 or [1,4,6,4,1]/16) -> M2 -> D2 -> S2 (+0.75)"]
         C3["Cell 3: L3 (e2 & P->L LTV) -> M3 -> D3 -> S3 (+1.00; z^-1@4x + Box2) -> L4 (12 Orth Taps, 0 Completion)"]
         C0 --> C1 --> Node1 --> C2 --> C3
     end
 
     BusP --> Core
     BusP -. "Shared P Carrier Mod (P -> L, P -> D, sub0 -> T) + Arena 0 D=16 ControlBus (Per-Lane z_stage[16], 81 Targets)" .-> Core
-    Core --> Wro["f32 W_ro_L[24] / W_ro_R[24] + g_strip[0..8] -> 2Ch/1Ch Downsampler (PDC: 16/16/2 Live, 38/32/2 Master)"]
+    Core --> Wro["f32 W_ro_L[24] / W_ro_R[24] + g_strip[0..8] -> DECIM47/DECIM63/Sharp3 (PDC: 20/20/3 Live, 38/32/3 Master)"]
     Wro --> Cab["Node 2 Cabinet & Dry Center (WDW PreSpatialCore): s_cab = (I + T_dense[32..128] + L_modal[8..32 AP-SVF]) * s_core + G_di * u_1x[n - PDC]"]
     Cab --> TermTL["Node 2 Room & Spatial Wet Stage: s_cab + (T_sparse_ER[8..32] + T_sparse_Mod[1..4] + Q_post_delta) * s_cab"]
     TermTL --> Out["Zero-DC & 1e9 Safety Out -> Host 2x2"]
 ```
 
-Four serial `S_c` stages sum naturally to +1.000000 exact integer host sample at `m_core in {2, 4}` (+2.000000 at `m_core == 1`), aligning `L_4`'s 12 taps directly on an integer sample boundary with 0 B completion state and 0.000 dB 20 kHz completion loss while aligning `L_2`'s 12 taps via exact integer shift registers (`z^-1@1x`, `z^-1@2x`, or `z^-2@4x`).
+Four serial S_c stages sum naturally to +1.000000 exact integer host sample at m_core in {2, 4} (+2.000000 at m_core == 1), aligning L_4's 12 taps directly on an integer sample boundary while aligning L_2's 12 taps via binomial `[1, 2, 1]/4` in 1×/2× (+0 B hot strip state) and `[1, 4, 6, 4, 1]/16` in Master 4× (cold state) to match L_4's exact sinc droop.
 
-Equiripple Chebyshev `HB31_LIVE` (31 taps, 304 B 2Ch hot state, ±0.060 dB at <= 20 kHz, -49.2 dB at >= 28 kHz) pairs with Master `HB63+z^-1+HB23+Box2` to lock exact integer PDC = 16 / 16 / 2 (Live) and 38 / 32 / 2 (Master) across 44.1..96 / 176.4..192 / 352.8..384 kHz with < 0.06 dB single-weight Live ↔ Master passband parity (`REQ-5.5`).
+Rate-bracketed sinc-equalized decimation pairs `HB31_LIVE` up + 47-tap `DECIM47_LIVE` down (488 B 2Ch hot state + 16 B 1× sharpener) with Master `HB63+z^-1+HB23+Box2` + 63-tap `DECIM63_MASTER` and a 3-tap 352.8..384 kHz sharpener, locking exact integer PDC = 20 / 20 / 3 (Live) and 38 / 32 / 3 (Master) with <= 0.04 dB < 0.06 dB single-weight active-strip 0..20 kHz passband parity across all 8 standard sample rates (44.1..384 kHz, `REQ-5.5`).
 
 Pooled bus P (328 B shared once) clocks post-upsampler at `f_{s,core}` via exact bit-shift `inc_core = inc_1x >> log2(m_core)` with `sub == 0` TSYN beat-phase relock synchronized to 1× T and ControlBus `q2`, delivering 0-ULP Live ↔ Master ↔ 384 kHz LFO phase parity.
 
@@ -250,10 +250,10 @@ SONA v5.0 Pure 2x Geometric Strip Hierarchy (Homogeneous [L -> M -> D -> S] x 4 
 +----------+--------+--------------+------------------+-----------------+----------------------------+
 | Tier     | Strips | Stereo Lanes | Convex VarPro D  | Unified [T, L]  | Live 2x Hot L1D vs Ceiling |
 +----------+--------+--------------+------------------+-----------------+----------------------------+
-| Lite     |   1    |  8 (4L + 4R) |  24 + 2 =  26    | 32 FIR,  8 Mod,  8 ER |  3,904 B <=  4,608 B |
-| Full     |   2    | 16 (8L + 8R) |  48 + 2 =  50    | 48 FIR, 16 Mod, 16 ER |  6,400 B <=  8,192 B |
-| Pro      |   4    | 32 (16L+16R) |  96 + 2 =  98    | 96 FIR, 24 Mod, 24 ER | 11,008 B <= 16,384 B |
-| Ultra    |   8    | 64 (32L+32R) | 192 + 2 = 194    |128 FIR, 32 Mod, 32 ER | 19,008 B <= 32,768 B |
+| Lite     |   1    |  8 (4L + 4R) |  24 + 2 =  26    | 32 FIR,  8 Mod,  8 ER |  4,032 B <=  4,608 B |
+| Full     |   2    | 16 (8L + 8R) |  48 + 2 =  50    | 48 FIR, 16 Mod, 16 ER |  6,528 B <=  8,192 B |
+| Pro      |   4    | 32 (16L+16R) |  96 + 2 =  98    | 96 FIR, 24 Mod, 24 ER | 11,136 B <= 16,384 B |
+| Ultra    |   8    | 64 (32L+32R) | 192 + 2 = 194    |128 FIR, 32 Mod, 32 ER | 19,136 B <= 32,768 B |
 +----------+--------+--------------+------------------+-----------------+----------------------------+
 ```
 
@@ -269,8 +269,8 @@ Portable single-precision mathematical primitives are cleanly separated from gra
 
 | Layer | Responsibility & Shared Capabilities |
 | :--- | :--- |
-| **Vector & Constants Layer** | 4-lane mono vector arithmetic, paired 8-lane stereo operations, compile-time derived `HB31_LIVE` / `HB63` / `HB23` / `AlgADAA1` constants, software IEEE-754 half-precision codecs, and fixed-point Ozaki slice helpers |
-| **Operator Kernel Layer** | Homogeneous `[L -> M -> D -> S] × 4 + L_4` strip cells (`TPT-SVF` + `4×4 M` + `D` `UnifiedLogKneeVca` + `S` `AlgADAA1(4096, NR3)`/`C²` wavefolder), All-Pass-Chained `L_modal` biquads, pooled `{T, P, Q}` readers/oscillators/quantizer, and `HB31_LIVE` / `HB63+23` 2Ch/1Ch oversamplers |
+| **Vector & Constants Layer** | 4-lane mono vector arithmetic, paired 8-lane stereo operations, compile-time derived `HB31_LIVE` / `DECIM47_LIVE` / `HB63` / `DECIM63_MASTER` / `HB23` / `SHARP3` / `AlgADAA1` constants, software IEEE-754 half-precision codecs, and fixed-point Ozaki slice helpers |
+| **Operator Kernel Layer** | Homogeneous `[L -> M -> D -> S] × 4 + L_4` strip cells (`TPT-SVF` + `4×4 M` + `D` `UnifiedLogKneeVca` + `S` `AlgADAA1(4096, NR3)`/`C²` wavefolder), All-Pass-Chained `L_modal` biquads, pooled `{T, P, Q}` readers/oscillators/quantizer, and `HB31_LIVE`/`DECIM47_LIVE`, `HB63+23`/`DECIM63_MASTER`, and `SHARP3` oversamplers |
 | **Backend Primitives** | Target-neutral vector abstractions, fused 4×4 matrix-vector multiply-add, branchless Newton-Raphson reciprocals, CRC32C checksumming, and subnormal flushing |
 
 Above the mathematical primitives, the runtime graph engine composes execution-ordered cache-locked state slabs, executing strip-major register-hoisted micro-chunks while enforcing a strict acyclic layered dependency hierarchy ([ADR-0019](../../adr/0019-simd-kernel-architecture-and-realtime-execution-optimizations.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)).
@@ -328,7 +328,7 @@ Arena 1..3 hold strictly additive deltas for Full (+1 strip), Pro (+2 strips), a
 
 | Parameter | Lite (Arena 0) | Full (Arena 0..1) | Pro (Arena 0..2) | Ultra (Arena 0..3) |
 | :--- | :---: | :---: | :---: | :---: |
-| **Active Hot Working Set vs L1D Ceiling** | 3,904 B <= 4,608 B (61 CL, 16× = 61.0 KiB <= 64 KiB) | 6,400 B <= 8,192 B ceiling | 11,008 B <= 16,384 B ceiling | 19,008 B <= 32,768 B ceiling |
+| **Active Hot Working Set vs L1D Ceiling** | 4,032 B <= 4,608 B (63 CL, 16× = 63.0 KiB <= 64 KiB) | 6,528 B <= 8,192 B ceiling | 11,136 B <= 16,384 B ceiling | 19,136 B <= 32,768 B ceiling |
 | **Homogeneous Strips & Stereo Lanes** | 1 strip (8 lanes: 4L + 4R) | 2 strips (16 lanes: 8L + 8R) | 4 strips (32 lanes: 16L + 16R) | 8 strips (64 lanes: 32L + 32R) |
 | **Convex VarPro / STAT Columns** | 26 (24 + 2 `G_di`) | 50 (48 + 2 `G_di`) | 98 (96 + 2 `G_di`) | 194 (192 + 2 `G_di` <= 256) |
 | **Unified `[T_dense, L_modal, T_sparse_ER]`** | 32 FIR + 8 AP-SVF + 8 ER | 48 FIR + 16 AP-SVF + 16 ER | 96 FIR + 24 AP-SVF + 24 ER | 128 FIR + 32 AP-SVF + 32 ER |
@@ -347,10 +347,10 @@ $$t_{\text{A76+LV2}}(t, B) = \kappa_{\text{cache}} \left(\alpha_{\text{uarch}}(t
 
 | Tier Profile | Target 1× A76 Budget (85–90% Utilization) | Active Hot Working Set vs 64 KiB L1D | Normative Serial Core Budget (1× A76 @ 80% RT Cap) | Safe Serial (2× A76 Cores) | Real-Time Instruction Invariant |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **Lite** (1 strip, 8 lanes, 32 FIR, 8 `L_modal`, 8 ER, 1 `T` quad @ `HB31_LIVE` 2×) | <= 1,000 ns/sample (~772 ns stereo / ~434 ns mono) | 16 × 3,904 B = 62,464 B (61.0 KiB <= 64 KiB) | **>= 14×** (<= 1,190 ns/sample) | **>= 28×** | Zero FDIV, FSQRT, IDIV/UDIV/SDIV, math-lib, allocs, locks, or syscalls (`REQ-6.2`, `REQ-6.3`) |
-| **Full** (2 strips, 16 lanes, 48 FIR, 16 `L_modal`, 16 ER, 2 `T` quads) | <= 1,800 ns/sample (~1,258 ns stereo) | 6,400 B <= 8,192 B ceiling | **>= 8×** (<= 2,083 ns/sample) | **>= 16×** | Core-Only `HB31_LIVE` 2× (±0.060 dB <= 20 kHz) & `Master` 4× (`HB63+23+Box2`) |
-| **Pro** (4 strips, 32 lanes, 96 FIR, 24 `L_modal`, 24 ER, 3 `T` quads) | <= 3,600 ns/sample (~2,208 ns stereo) | 11,008 B <= 16,384 B ceiling | **>= 4×** (<= 4,166 ns/sample) | **>= 8×** | Mastering reference capacity (24 AP-SVF modal biquads, 24 ER, 12 delay lines + shimmer) |
-| **Ultra** (8 strips, 64 lanes, 128 FIR, 32 `L_modal`, 32 ER, 4 `T` quads) | <= 7,200 ns/sample (~3,818 ns stereo) | 19,008 B <= 32,768 B ceiling | **>= 2×** (<= 8,333 ns/sample) + Master | **>= 4×** | Dual-rig workstation max + `Master` 4× + 16 Schroeder stages (44.1..384 kHz) + unitary freeze |
+| **Lite** (1 strip, 8 lanes, 32 FIR, 8 `L_modal`, 8 ER, 1 `T` quad @ `HB31_LIVE`/`DECIM47_LIVE` 2×) | <= 1,000 ns/sample (~772 ns stereo / ~434 ns mono) | 16 × 4,032 B = 64,512 B (63.0 KiB <= 64 KiB) | **>= 14×** (<= 1,190 ns/sample) | **>= 28×** | Zero FDIV, FSQRT, IDIV/UDIV/SDIV, math-lib, allocs, locks, or syscalls (`REQ-6.2`, `REQ-6.3`) |
+| **Full** (2 strips, 16 lanes, 48 FIR, 16 `L_modal`, 16 ER, 2 `T` quads) | <= 1,800 ns/sample (~1,258 ns stereo) | 6,528 B <= 8,192 B ceiling | **>= 8×** (<= 2,083 ns/sample) | **>= 16×** | Core-Only `HB31_LIVE`/`DECIM47_LIVE` 2× (`<= 0.023 dB <= 20 kHz`) & `Master` 4× (`HB63+23`/`DECIM63_MASTER` + `Box2`) |
+| **Pro** (4 strips, 32 lanes, 96 FIR, 24 `L_modal`, 24 ER, 3 `T` quads) | <= 3,600 ns/sample (~2,208 ns stereo) | 11,136 B <= 16,384 B ceiling | **>= 4×** (<= 4,166 ns/sample) | **>= 8×** | Mastering reference capacity (24 AP-SVF modal biquads, 24 ER, 12 delay lines + shimmer) |
+| **Ultra** (8 strips, 64 lanes, 128 FIR, 32 `L_modal`, 32 ER, 4 `T` quads) | <= 7,200 ns/sample (~3,818 ns stereo) | 19,136 B <= 32,768 B ceiling | **>= 2×** (<= 8,333 ns/sample) + Master | **>= 4×** | Dual-rig workstation max + `Master` 4× + 16 Schroeder stages (44.1..384 kHz) + unitary freeze |
 
 For prior-art LV2 instance comparisons and architectural trade-offs, see [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md) and [ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md).
 
@@ -362,7 +362,7 @@ Compiled inference runtimes eliminate register spills and hot-loop bottlenecks v
 
 Satisfying `REQ-5.1` and `REQ-6.1` while verified via timing percentiles and machine disassembly audits, compile-time tier dimensions stay inside each tier's Cortex-A76 WCET budget (<= 1,000 / 1,800 / 3,600 / 7,200 ns/sample vs. 1,190 / 2,083 / 4,166 / 8,333 ns/sample ceilings) and 64 KiB L1D limit.
 
-Operator shapes stay compile-time fixed across all captured models with zero dynamic loop counters or runtime operator scaling. Fixing shapes preserves full compiler loop unrolling and SIMD register pinning, fits 16× serial Lite instances inside 61.0 KiB L1D, locks tier offsets, and keeps GPU compute workgroups branch-free (`<= 4,096 B` SRAM).
+Operator shapes stay compile-time fixed across all captured models with zero dynamic loop counters or runtime operator scaling. Fixing shapes preserves full compiler loop unrolling and SIMD register pinning, fits 16× serial Lite instances inside 63.0 KiB L1D, locks tier offsets, and keeps GPU compute workgroups branch-free (`<= 4,096 B` SRAM).
 
 Solver capacity invests solely into perceptual fidelity (`|ΔUATT| < 0.01 dB/epoch`) via constructive wire-snapped strip boosting (`W_ro,t = 0` step-0 monotonicity), Empirical-Fisher L-BFGS / damped Gauss-Newton polish, < 5 ms ERB Vector Fitting, Zone+ERB monic VarPro, and end-to-end differentiable `GRA(u)` co-training, never stopping early at §4 floors (`ref[qual.tiers.floors-not-stopping-criteria]`).
 
@@ -377,17 +377,17 @@ The strip-major hot working-set slab packs hot weights and recursive states cont
 | Execution-Ordered 64 B-Aligned Working Set ([0..ActiveHot) + Cold Tail)                           |
 +---------------------------------------------------------------------------------------------------+
 | HOT REGION [0..ActiveHot) — Strictly Cache-Aligned:                                               |
-|   1. Hot Header & Scalars + Pooled P (328 B) + Pooled Q (36 B) + HB31_LIVE 2Ch Oversampler (304 B)|
+|   1. Hot Header & Scalars + Pooled P (328 B) + Pooled Q (36 B) + Live OS + 1x Sharp3 (504 B)      |
 |   2. Strip 0 Hot State (720 B) + Strip 0 Hot Params (1,072 B, incl. f32 W_ro_L/R[24] = 192 B)     |
 |   3. Node 2 Lite: T_dense (32 taps) + ApModalBank8 (320 B) + T_sparse_ER (8) + T Quad 0 (728 B)   |
-|   --- End of Lite 2x Prefix: 3,904 B (61 CL, 16x = 61.0 KiB <= 64 KiB L1D, -704 B headroom) ------|
-|   4. Higher-Tier Hot Extensions (6,400 / 11,008 / 19,008 B cum. <= 8,192 / 16,384 / 32,768 B):    |
+|   --- End of Lite 2x Prefix: 4,032 B (63 CL, 16x = 63.0 KiB <= 64 KiB L1D, -576 B headroom) ------|
+|   4. Higher-Tier Hot Extensions (6,528 / 11,136 / 19,136 B cum. <= 8,192 / 16,384 / 32,768 B):    |
 |      - Full Delta:  Strip 1, T_dense[32..48], L_modal[8..16], T_sparse_ER[8..16], T Quad 1        |
 |      - Pro Delta:   Strips 2..4, T_dense[48..96], L_modal[16..24], T_sparse_ER[16..24], T Quad 2  |
 |      - Ultra Delta: Strips 4..8, T_dense[96..128], L_modal[24..32], T_sparse_ER[24..32], T Quad 3 |
 +---------------------------------------------------------------------------------------------------+
 | COLD TAIL [ActiveHot..) — Zero L1D Footprint on Hot 48 kHz Audio Loops:                           |
-|   - Master Cold Oversampler (HB63+z^-1+HB23 + Box2 regs) + Rate-Aware 3/2-Microchunk Ctrl Ring    |
+|   - Master Cold Oversampler (HB63+z^-1+HB23 + DECIM63_MASTER + Box2/L2 regs) + 3/2-Chunk Ctrl Ring|
 |   - Node 1 Gated Cold 2Ch HB-FIR m_core<->1x Crossing + Unified Arena 0 D=16 ControlBus GRA + TSYN |
 |   - Cold fp16 W_ro_head[8][2][24] + Per-Quad Partitioned Schroeder Banks (44.1..384 kHz)          |
 |   - Cold T_dense Kaiser Polyphase High-SR Taps (<= 1,024 taps / 4 KiB @ 384 kHz, +0 B @ 48 kHz)   |
@@ -397,16 +397,16 @@ The strip-major hot working-set slab packs hot weights and recursive states cont
 
 | Lite 2× True-Hot State Component | Byte Allocation | Architectural Role |
 | :--- | :---: | :--- |
-| **Hot Header, Scalars & `G_di` / Crossfade** | 128 B | Eliminates per-frame cold scalar spills across `Node 0..2`, `g_strip`, and crossfade |
-| **Strip 0 Hot State (`[L -> M -> D -> S] × 4 + L_4`)** | 720 B | 8-lane stereo integrators, `D` envelopes, `S` `AlgADAA1` previous samples, `L_2` integer delay |
+| **Hot Header, Scalars, Phasors & Align Pad** | 132 B | Eliminates per-frame cold spills across `Node 0..2`, `g_strip`, `os_rate_idx`, and 64 B pad |
+| **Strip 0 Hot State (`[L -> M -> D -> S] × 4 + L_4`)** | 720 B | 8-lane stereo integrators, `D` envelopes, `S` `AlgADAA1` previous samples, `L_2` binomial delay |
 | **Strip 0 Hot Params (incl. `f32` `W_ro_L/R[24]`)** | 1,072 B | Hoisted 4-cell `{L, M, D, S}` params, `w_in_mid/side` (16 B), `L_4`, and 192 B `f32` `W_ro` |
-| **Pooled Atom `P` (`H1` + `g_trk` + `T1+` + 4× `Q0.32`)** | 328 B | Post-upsampler `f_{s,core}` Hilbert/sub-octave/phasor bus shared across all strips |
+| **Pooled Atom `P` (`H1` + `g_trk` + `T1+`)** | 328 B | Post-upsampler `f_{s,core}` Hilbert and sub-octave bus shared across all strips |
 | **Pooled Atom `Q` (ZOH + Staircase Quantizer)** | 36 B | Shared `Node 0` / `Node 2` 4-FMA Hermite quantizer and `Q0.32` phase-wrap ZOH |
-| **`HB31_LIVE` 2Ch Oversampler** | 304 B | 120 B 31-tap stereo upsampler + 184 B 2Ch downsampler (152 B in 1Ch mono fast path) |
-| **`Node 2` `T_dense` (32 taps) & `T_sparse_ER` (8 taps)** | 268 B | Contiguous monic early FIR slice (`k >= 1`) and cascaded early-reflection taps |
+| **Live 2× Oversampler (`HB31_LIVE` + `DECIM47_LIVE`) + 1× `SHARP3`** | 504 B | 120 B `HB31_LIVE` up + 368 B `DECIM47_LIVE` down + 16 B 3-tap sharpener (252 B in 1Ch mono) |
+| **`Node 2` `T_dense` (32 taps) & `T_sparse_ER` (8 taps)** | 192 B | Contiguous `fp16` monic early FIR slice (`k >= 1`, 128 B) and 8 early-reflection taps (64 B) |
 | **`Node 2` `ApModalBank8` (8 AP-Chained `L_modal` Biquads)** | 320 B | Exact bilinear continuous-time Kautz orthonormal modal bank (`u_{j+1} = u_j - 2 k_j v_{BP,j}`) |
 | **Pooled `T` Quad 0 & 64-Frame Inline Ring** | 728 B | 512 B 64-frame binary16 inline ring + 216 B Quad 0 routing/limiter/B-spline/AM registers |
-| **Total Lite 2× Active-Hot Working Set** | **3,904 B** | **61 CL, 16× serial = 62,464 B = 61.0 KiB <= 64 KiB L1D (-704 B headroom vs 4,608 B)** |
+| **Total Lite 2× Active-Hot Working Set** | **4,032 B** | **63 CL, 16× serial = 64,512 B = 63.0 KiB <= 64 KiB L1D (-576 B headroom vs 4,608 B)** |
 
 ### 2.4 Computational Efficiency & Verification
 
@@ -531,16 +531,26 @@ stateDiagram-v2
 
 When a host renders live or bounces offline (`REQ-5.5`), the VM perimeter (Node 0, Node 2, T, Q, ControlBus GRA, and host-shell alignment) remains unconditionally at $f_{s,\mathrm{vm}} = f_{s,\mathrm{host}}$. Only pooled bus P and the homogeneous `[L -> M -> D -> S] × 4 + L_4` strips switch between Live and Master modes via `CoreOversampler` with $M_{\mathrm{core}} = \min(M_{\mathrm{target}}, \lfloor 384{,}000.0 / f_{s,\mathrm{host}} \rfloor)$ and $f_{s,\mathrm{core}} = M_{\mathrm{core}} \cdot f_{s,\mathrm{vm}}$, while offline bounce promotes to $t_{\text{bounce}} = \min(t_{\text{avail}}, t_{\text{max-sup}})$.
 
-| Render Mode | Core Factor & Rate (44.1..384 kHz) | Symmetric `HB-FIR` Cascade | Exact Integer `PDC` (`D_total`) | Residence, Cold State & Fidelity |
+| Render Mode | Core Factor & Rate (44.1..384 kHz) | Symmetric Oversampler & Sinc-Equalizer Cascade | Exact Integer `PDC` (`D_total`) | Residence, Cold State & Fidelity |
 | :--- | :--- | :--- | :---: | :--- |
-| **Live** | 2× (44.1..192 kHz), 1× bypass (352.8–384 kHz) | 31-tap equiripple Chebyshev `HB31_LIVE` (8 symmetric odd pairs) | 16 (44.1..96k), 16 (176.4..192k), 2 (352.8–384k) | Hot L1D (304 B 2Ch / 152 B 1Ch), ±0.060 dB <= 20 kHz, -49.2 dB >= 28 kHz, 0.000° dispersion |
-| **Master** | 4× (44.1..96 kHz), 2× (176.4–192 kHz), 1× bypass (352.8–384 kHz) | 63-tap Kaiser `β=10.2` primary `1×↔2×` + 23-tap Minimax `f_p=24k` secondary `2×↔4×` + `z⁻¹@2×` | 38 (44.1..96k), 32 (176.4–192k), 2 (352.8–384k) | Cold Slab (`HB63+23` + `Box2` + 3/2-microchunk ctrl delay ring), <= 0.045 dB <= 20 kHz, -101.0 dB >= 30 kHz |
+| **Live** | 2× (44.1..192 kHz), 1× + `SHARP3` (352.8–384 kHz) | `HB31_LIVE` up + rate-bracketed 47-tap `DECIM47_LIVE` down (3 tables), or 3-tap `SHARP3` at 1× | 20 (44.1..96k), 20 (176.4..192k), 3 (352.8–384k) | Hot L1D (504 B 2Ch / 252 B 1Ch), <= 0.023 dB <= 20 kHz, <= -51.7 dB stopband, 0.000° dispersion |
+| **Master** | 4× (44.1..96 kHz), 2× (176.4–192 kHz), 1× + `SHARP3` (352.8–384 kHz) | `HB63` + `z^-1@2x` + `HB23` up, `HB23` + rate-bracketed 63-tap `DECIM63_MASTER` down (4 tables), or 3-tap `SHARP3` at 1× | 38 (44.1..96k), 32 (176.4..192k), 3 (352.8–384k) | Cold Slab (`HB63+23` + `DECIM63_MASTER` + `Box2`/binomial `L_2` + ctrl ring), <= 0.018 dB <= 20 kHz, <= -53.8 dB stopband (-81.7 dB @ 48k) |
 
-Four serial `S_c` stages sum to +1.000000 exact integer host sample at `m_core in {2, 4}` (+2.000000 at `m_core == 1`, accounting for PDC = 2 at 352.8–384 kHz). In Master 4× mode, `S_c` pairs Box2 composite quadrature `0.5 * (A[m] + A[m-1])` with exact `z^-1@4x` `lin_mix` alignment (and `0.5 * (d[m] + d[m-1])` midpoint skip when Box2 is off at 1×/2×), yielding < 0.06 dB 0..20 kHz single-weight Live ↔ Master passband parity:
+Four serial `S_c` stages sum to +1.000000 exact integer host sample at `m_core in {2, 4}` (+2.000000 at `m_core == 1`). At small signal, each `S_c` cell exhibits exact sinc droop $\cos(\pi f / f_{s,\mathrm{core}})$ when Box2 is off (1×/2×) and $\cos^2(\pi f / f_{s,4\times})$ under Master 4× Box2:
 
 $$
-\bar{y}[m] = 0.5\big(\mathcal{A}[m] + \mathcal{A}[m - 1]\big), \qquad H_{\mathrm{ADAA1}}^{(4)}(\omega)\cdot \frac{1 + e^{-j\pi\omega/4}}{2} = \mathrm{sinc}\left(\frac{\omega}{8}\right)\cos\left(\frac{\pi\omega}{8}\right) e^{-j\pi\omega/4} \equiv \mathrm{sinc}\left(\frac{\omega}{4}\right) e^{-j\pi\omega/4} = H_{\mathrm{ADAA1}}^{(2)}(\omega)
+H_{\mathrm{core}}^{(1\times/2\times)}(f) = \cos^4\left(\frac{\pi f}{f_{s,\mathrm{core}}}\right) e^{-j 4\pi f / f_{s,\mathrm{core}}}, \qquad H_{\mathrm{core}}^{(4\times)}(f) = \cos^8\left(\frac{\pi f}{f_{s,4\times}}\right) e^{-j 8\pi f / f_{s,4\times}}
 $$
+
+Inside S_c, `d_aligned` applies `0.5 * (d[m] + d[m - 1])` at 1×/2× and `0.25 * (d[m] + 2 * d[m - 1] + d[m - 2])` in Master 4×, while L_2 readout applies binomial `[1, 2, 1] / 4` at 1×/2× (+0 B hot strip state) and `[1, 4, 6, 4, 1] / 16` in Master 4× (cold state), guaranteeing 0.000 dB and 0.000° invariance across `lin_mix` in [0, 1] and between L_2 and L_4.
+
+Offline IRLS minimax optimization derives the rate-bracketed Type-I symmetric FIR taps (`ref[repo.code.constant-eval-and-derivations]`) inverting `H_up(f) * H_core(f)` across 0..20 kHz with exact unity DC (`h_0 = 1 - 2 * sum h_k`), unweighted raw stopband attenuation <= -50 dB, and `f_sb = 0.25` at >= 88.2 kHz (eliminating ultrasonic transition peaking):
+
+- **`DECIM47_LIVE` (3 tables, 23 pairs):** 44.1 kHz (<= 0.023 dB, -51.7 dB sb), 48 kHz (<= 0.013 dB, -57.4 dB sb), and 88.2..192 kHz (<= 0.001 dB, -98.7 dB sb), selected at 46,050 and 68,100 Hz with zero divisions.
+- **`DECIM63_MASTER` (4 tables, 31 pairs):** 4× 44.1 kHz (<= 0.018 dB, -53.8 dB sb), 4× 48 kHz (<= 0.001 dB, -81.7 dB sb), 4× 88.2..96 kHz (<= 0.001 dB, -130.0 dB sb), and 2× 176.4..192 kHz (<= 0.001 dB, -126.8 dB sb).
+- **`SHARP3` (352.8..384 kHz 1×):** symmetric 3-tap post-core filter `[-a, 1 + 2a, -a]` (a = 0.52020 at 352.8 kHz, a = 0.51700 at 384 kHz, +1 sample delay -> PDC = 3), equalizing cos^4 droop to <= 0.0046 dB across 0..20 kHz.
+
+Across all 16 `(RenderMode, SampleRate)` configurations (44.1..384 kHz, Live and Master, L_2 and L_4, `lin_mix` in [0, 1]), single-weight linear/small-signal active-strip passband parity stays within <= 0.04 dB < 0.06 dB (`REQ-5.5`), while driven nonlinear harmonic foldback improves monotonically in Master 4× without disturbing linear passband parity.
 
 Outer host-shell alignment (`HostShellPatchbay`) always runs at 1× $f_{s,\mathrm{host}}$ using reported VM causal latency `PDC` ([router_and_crossbar_topology.md](../dsp/router_and_crossbar_topology.md), `ref[dsp.router.parallel-alignment]`). Both streaming DAW bounce and standalone offline bounce execute the identical causal kernel (0-ULP streaming-to-file identity after `PDC` lead-in strip and trailing zero pad).
 
@@ -553,7 +563,7 @@ Outer host-shell alignment (`HostShellPatchbay`) always runs at 1× $f_{s,\mathr
 ```mermaid
 flowchart TD
     subgraph HostShell ["Host-Shell 8-Port Patchbay (Outside Pure 2x2 VM, Always 1x f_host)"]
-        F7["Family 7: Multi-Input Sidechain / 4CM / 7CM / WDW<br/>• Chained 2x2 VM instances, return isolation & WDW s_cab tap<br/>• 1x alignment tracking PDC (16/16/2 Live, 38/32/2 Master)"]
+        F7["Family 7: Multi-Input Sidechain / 4CM / 7CM / WDW<br/>• Chained 2x2 VM instances, return isolation & WDW s_cab tap<br/>• 1x alignment tracking PDC (20/20/3 Live, 38/32/3 Master)"]
     end
 
     subgraph PooledBuses ["Stage-Addressable Pooled Bus Atoms {T, P, Q}"]
@@ -680,13 +690,13 @@ Captured models persist v5.0 `"sona"` runtime weights (`WGHT`), cached StarCente
 
 `r[arch.refinements.summary]`
 
-Seven orthogonal atoms (homogeneous `[L -> M -> D -> S] × 4 + L_4` strips plus pooled T, P, and Q) execute unconditionally across Node 0, Node 1 (`tau_fb >= 64`), and Node 2 (`s_cab` cabinet-then-room cascade) under Core-Only 2-mode multirate (`HB31_LIVE` PDC = 16/16/2 vs Master `HB63+23+Box2` PDC = 38/32/2) across 44.1..384 kHz.
+Seven orthogonal atoms (homogeneous `[L -> M -> D -> S] × 4 + L_4` strips plus pooled T, P, and Q) execute unconditionally across Node 0, Node 1 (`tau_fb >= 64`), and Node 2 (`s_cab` cabinet-then-room cascade) under Core-Only 2-mode multirate (`HB31_LIVE`/`DECIM47_LIVE` PDC = 20/20/3 vs Master `HB63+23`/`DECIM63_MASTER` + `Box2` PDC = 38/32/3) across 44.1..384 kHz.
 
 Continuous-time sample-rate-invariant wire units hydrate once at load (including cold 8× `T_dense` Kaiser polyphase <= 1,024 taps and Schroeder scaling through 384 kHz), while strip-major 4-frame micro-chunk register pinning guarantees 0-ULP `process(1) == process(16)`, 0-ULP lower-tier invariance across Lite..Ultra, and 0-ULP `1 -> 1` mono-to-stereo equivalence.
 
 Compiled GPU compute shaders execute fused L+M (4,096 B SRAM) and D+S (2,064 B SRAM) scans, pre-downsample `W_ro * Phi` contraction, and 32-bit Ozaki reductions inside <= 15.0 KiB SRAM and <= 1.5 GiB WebGPU / <= 512 MiB async WASM Worker Pool budgets (`REQ-4.2`, `REQ-4.3`).
 
-Execution-ordered cache-locked working sets (3,904 B Lite 2× = 61 CL, 16× = 61.0 KiB <= 64 KiB, and 6,400 / 11,008 / 19,008 B inside 8,192 / 16,384 / 32,768 B ceilings) and 64-byte-aligned v5.0 arenas keep `.dnam-bin` Arena 0 control-complete (D = 16, `REQ-5.6`) with live-carrier Tardos + `SO(4)`/`SO(8)` buyer watermarking (`REQ-8.5`).
+Execution-ordered cache-locked working sets (4,032 B Lite 2× = 63 CL, 16× = 63.0 KiB <= 64 KiB, and 6,528 / 11,136 / 19,136 B inside 8,192 / 16,384 / 32,768 B ceilings) and 64-byte-aligned v5.0 arenas keep `.dnam-bin` Arena 0 control-complete (D = 16, `REQ-5.6`) with live-carrier Tardos + `SO(4)`/`SO(8)` buyer watermarking (`REQ-8.5`).
 
 ### 5.8 Canonical SONA Requirement Realization Matrix (`REQ-1`–`REQ-8.8`)
 
@@ -702,7 +712,7 @@ Execution-ordered cache-locked working sets (3,904 B Lite 2× = 61 CL, 16× = 61
 | **`REQ-3`** | **Capture Vault Editing & Capsule Persistence** | Single-file `.dnam-proj` v5.0 (`DNPJ`), 2.0–2.5 s 32-bit float `INPC`/`STMC` capsules, Block-Triangular `STAT` (< 0.2 ms) + 81-D `GRAS` (< 10 ms), HTTP Range sync, and Two-Path Vault editing. | [iterative_resume_and_caching.md](../training/iterative_resume_and_caching.md), [project_container_format.md](../containers/project_container_format.md) |
 | **`REQ-4`** | **Portable 32-Bit WebGPU + 64-Bit Host Training** | Single-source portable kernels + compiled GPU shaders (4,096 B `L+M` / 2,064 B `D+S` SRAM), async WASM Worker Pool + multi-core CPU pool (`REQ-4.3`), and Ozaki + Zone/ERB VarPro. | [webgpu_and_varpro_solver.md §3](../training/webgpu_and_varpro_solver.md#3-wide-significand-gram-contraction--cross-platform-accuracy) |
 | **`REQ-5`** | **Multi-Tier Slimmable Scaling** | Compile-time nested `[1, 2, 4, 8]` strips (8 / 16 / 32 / 64 lanes), constructive wire-snapped boosting, zero-mutation `.dnam-bin` truncation, 48-fr crossfade, and Arena 0 D = 16 Lite rank preservation. | [sona_architecture.md §2–§3](#2-4-tier-slimmable-simd-hierarchy-lite--full--pro--ultra), [dnam_binary_format.md](../containers/dnam_binary_format.md) |
-| **`REQ-6`** | **Embedded Real-Time Execution** | `>= 16×` Lite 2× (3,904 B = 61.0 KiB L1D) and 6,400 / 11,008 / 19,008 B inside 8,192 / 16,384 / 32,768 B ceilings @ 48 kHz on Cortex-A76, 4-frame micro-chunks (0-ULP `1 == 16`), zero FDIV/FSQRT/IDIV/allocs. | [sona_architecture.md §1–§2](#1-executive-summary--core-architectural-pillars) |
+| **`REQ-6`** | **Embedded Real-Time Execution** | `>= 16×` Lite 2× (4,032 B = 63.0 KiB L1D) and 6,528 / 11,136 / 19,136 B inside 8,192 / 16,384 / 32,768 B ceilings @ 48 kHz on Cortex-A76, 4-frame micro-chunks (0-ULP `1 == 16`), zero FDIV/FSQRT/IDIV/allocs. | [sona_architecture.md §1–§2](#1-executive-summary--core-architectural-pillars) |
 | **`REQ-7`** | **Unclipped 32-Bit Signal Chain, Topologies & Stability** | ±100.0 (+40 dBFS) certified unclipped envelope, ±1e9 all-finite safety guards, 1→1 (4-lane fast path)/2→1/1→2/2→2 topologies (0-ULP Mid/Side parity), and 3-phase control clamping. | [router_and_crossbar_topology.md](../dsp/router_and_crossbar_topology.md), [control_space_audit.md](../training/control_space_audit.md) |
 | **`REQ-8.1`–`REQ-8.8`** | **Provenance, Enclave DRM, Watermarking & Compact Containers** | RFC 8785 JCS header digest, suite-agile `DAU2`/`DAI2`/`DSA2` RFC 10073 signatures, SLH-DSA-SHAKE-192s OEM roots, ML-KEM-1024 + P-384 HPKE, live-carrier Tardos + `SO(4)`/`SO(8)` buyer gauge (`<= -110 dB` null), < 0.1 ms `.dnam-prev`, and v5.0 containers. | [provenance_and_enclave_drm.md](../security/provenance_and_enclave_drm.md), [watermarking_and_marketplace.md](../security/watermarking_and_marketplace.md), [dnam_binary_format.md](../containers/dnam_binary_format.md) |
 

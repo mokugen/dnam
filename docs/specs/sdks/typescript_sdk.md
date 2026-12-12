@@ -281,7 +281,7 @@ Concurrent rendering or `.dispose()` calls during an in-flight `processAsync` re
 
 `engine.render(input, options?: { sampleRate?: number; blockSize?: number; reset?: boolean; oversample?: 1 | 4; maxTier?: boolean })` optionally updates `sampleRate`, resets to analytical resting equilibrium (`ref[dsp.op-n.commuted.dc-equilibrium]`) when `reset ?? true`, and renders in chunks of `blockSize`.
 
-Setting `oversample: 4` engages Core-Only Master mode (4× 63/23-tap HB-FIR at 44.1–96 kHz, 2× at 176.4–192 kHz, 1× bypass at 352.8–384 kHz, stripping exact `latencySamples` 38 / 32 / 2 vs Live 16 / 16 / 2 with 0-ULP streaming parity, `ref[arch.bounce.oversampling]`), while `engine.bounce(input, { maxTier? })` provides a Master shorthand.
+Setting `oversample: 4` engages Core-Only Master mode (4× `HB63+23` + `DECIM63_MASTER` at 44.1–96 kHz, 2× at 176.4–192 kHz, 1× 3-tap sharpener at 352.8–384 kHz, stripping exact `latencySamples` 38 / 32 / 3 vs Live 20 / 20 / 3 with 0-ULP streaming parity, `ref[arch.bounce.oversampling]`), while `engine.bounce(input, { maxTier? })` provides a Master shorthand.
 
 `engine.stream(options?: { blockSize?: number }): TransformStream<Float32Array | readonly Float32Array[], Float32Array[]>` exposes a standard WHATWG Web Streams stage for piping chunked audio through the engine.
 
@@ -344,9 +344,9 @@ Raw Layer 0 `.dnam-bin` VM executables load directly via `inspectDnamBin(bytes)`
 
 Together with `Model.from(bytes)`, `Model.reference(options?)`, and `Model.build(header, arenaBytes)`, every factory validates 64 B-aligned v5.0 `.dnam-bin` and `.dnam` containers fail-fast (`ref[container.dnam.load-validation]`, `ref[sdk.rust.zerocopy-wire-structs]`, `REQ-8.8`).
 
-Cumulative SONA v5.0 tiers span `[1, 2, 4, 8]` seven-atom `[L -> M -> D -> S] × 4 + L_4` strips (3,904 B Lite hot L1D inside 4,608 / 8,192 / 16,384 / 32,768 B ceilings).
+Cumulative SONA v5.0 tiers span `[1, 2, 4, 8]` seven-atom `[L -> M -> D -> S] × 4 + L_4` strips (4,032 B Lite hot L1D inside 4,608 / 8,192 / 16,384 / 32,768 B ceilings).
 
-Arena 0 carries Lite weights calibrated at Live 2× `HB31_LIVE` CoreOversampler (with Master 4× parity) and the unified Arena 0 `GRA` parametric control table (`D = H = M = 16, R = 8`, `cext_len == 0`), while Arena 1..3 carry strictly additive strip deltas; loaders reject invalid versions (`version_major != 5`) or non-"sona" / non-"DNBN" headers with `"ERR_DNAM_CONTAINER"`.
+Arena 0 carries Lite weights calibrated at Live 2× `HB31_LIVE`/`DECIM47_LIVE` CoreOversampler (with Master 4× and 44.1..384 kHz parity) and the unified Arena 0 `GRA` parametric control table (`D = H = M = 16, R = 8`, `cext_len == 0`), while Arena 1..3 carry strictly additive strip deltas; loaders reject invalid versions (`version_major != 5`) or non-"sona" / non-"DNBN" headers with `"ERR_DNAM_CONTAINER"`.
 
 When a `.dnam` container embeds an executable `dbin_prefix`, its Region 4 payload stays 0 B so weights are never duplicated; `model.extractDnamBin()` slices that embedded binary directly, while `stripDnamBinToTier` truncates `.dnam-bin` at `tierEndOffsets[maxTier]` with zero-mutation parity (`REQ-5.6`).
 
@@ -442,7 +442,7 @@ Throughput suites also profile `ControlSpace.clampNumericInto` (alongside `Contr
 
 The WebAssembly SIMD128 and shared portable math backends defined in the [Rust Implementation Specification](rust_sdk.md) (`ref[sdk.rust.explicit-simd-and-coverage]`, `ref[sdk.rust.shared-nostd-kernels]`) implement 4-lane SIMD128 floating-point, `fp16` packing, subnormal-flushing, and Newton–Raphson reciprocal primitives.
 
-Floating-point and SIMD lane layouts follow `ref[arch.fp.callback-env]` and `ref[arch.simd.lane-packing]`, pairing interleaved 8-lane stereo SIMD cascade kernels (and 4-lane mono fast paths) across all four v5.0 SONA tiers (`[1, 2, 4, 8]` seven-atom strips; 3,904 B Lite hot L1D inside 4,608 / 8,192 / 16,384 / 32,768 B L1D ceilings; 1–4 TransportQuad blocks) and the unified Arena 0 3 kHz GRA control bus (K_ctrl = 16, 4-frame micro-ramp).
+Floating-point and SIMD lane layouts follow `ref[arch.fp.callback-env]` and `ref[arch.simd.lane-packing]`, pairing interleaved 8-lane stereo SIMD cascade kernels (and 4-lane mono fast paths) across all four v5.0 SONA tiers (`[1, 2, 4, 8]` seven-atom strips; 4,032 B Lite hot L1D inside 4,608 / 8,192 / 16,384 / 32,768 B L1D ceilings; 1–4 TransportQuad blocks) and the unified Arena 0 3 kHz GRA control bus (K_ctrl = 16, 4-frame micro-ramp).
 
 To preserve L1 instruction-cache locality and keep `dnam.wasm` compact (with 0 KB added for `.wgsl` shaders), the native audio-loop and JSON schema boundaries prevent cross-unit inlining and monomorphization bloat per the [Rust Implementation Specification](rust_sdk.md) (`ref[sdk.rust.c-abi-and-host-handle]`).
 

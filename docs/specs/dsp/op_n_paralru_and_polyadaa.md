@@ -24,7 +24,7 @@ adrs:
 
 This specification defines the nonlinear and dynamic stream atoms (`D_c` and `S_c`) together with pooled quantizer bus Q and ControlBus algebraic primitives for Dynamic Neural Audio Modeler (DNAM) SONA v5.0 ([sona_architecture.md](../architecture/sona_architecture.md), [REQ-1.1, REQ-6.2](../../requirements/system_goals_and_requirements.md), [ADR-0019](../../adr/0019-simd-kernel-architecture-and-realtime-execution-optimizations.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [ADR-0026](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md), [ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)), covering four interlocking primitives:
 
-1. CoreOversampler (`HB31_LIVE` 2× / Master 4× + Box2) and homogeneous `[L -> M -> D -> S] × 4 + L_4` strips at `[1, 2, 4, 8]` (8..64 stereo lanes) with exact integer 4-S core delay.
+1. CoreOversampler (`HB31_LIVE`/`DECIM47_LIVE` 2×, Master 4× `DECIM63_MASTER` + Box2, 1× `SHARP3`) and homogeneous `[L -> M -> D -> S] × 4 + L_4` strips at [1, 2, 4, 8] (8..64 stereo lanes) with exact integer 4-S core delay.
 2. Per-cell dynamic atom `D_c`: 1-pole ballistic/signed-flux envelope, `stereo_link`, 0-FDIV `UnifiedLogKneeVca`, P -> D AM/ring-mod, dynamic bias `b_dyn * e`, causal `e_c -> L_{c+1}`, and stereo D_0 -> q_env.
 3. Pure static waveshaper `S_c`: clamped `AlgADAA1(4096, NR3)` with GL/Möbius adjoints, C² wavefolder (`wf_mix`), zero-DC g_even, delay-matched `lin_mix`, `rect_sign_mask`, and zero-DC equilibrium.
 4. Pooled bus Q (36 B shared once across Node 0 and Node 2: 4-FMA Hermite quantizer + `Q0.32` wrap ZOH) and unified Arena 0 D = 16 ControlBus GRA algebraic basis.
@@ -142,9 +142,9 @@ For standalone `PolyADAA1` kernels, whenever all lanes satisfy $|r_{n-1}| \le 1.
 
 `r[dsp.op-n.polyadaa.linear-residual]`
 
-Inside `S_c`, bounded linear blend weight $\lambda_{\mathrm{lin}} \in [0, 1]$ (`lin_mix`) mixes odd_wf with delay-matched dry input `d_aligned` (`y_{S,i} = (1 - lin_mix) * odd_wf + g_even * even + lin_mix * d_aligned`). When Box2 is off (m_core in 1 or 2), `d_aligned = 0.5 * (d[m] + d[m-1])` matches the 0.5-tick AlgADAA1 group delay; at 4× with Box2, `d_aligned = d[m-1]` guarantees 0.000° group-delay skew across `lin_mix` in [0, 1].
+Inside S_c, bounded linear blend weight $\lambda_{\mathrm{lin}} \in [0, 1]$ (`lin_mix`) mixes odd_wf with delay-matched dry input `d_aligned` (`y_{S,i} = (1 - lin_mix) * odd_wf + g_even * even + lin_mix * d_aligned`). When Box2 is off (m_core in 1 or 2), `d_aligned = 0.5 * (d[m] + d[m - 1])` matches AlgADAA1's small-signal response $\cos(\pi f / f_{s,\mathrm{core}}) e^{-j\pi f / f_{s,\mathrm{core}}}$; at 4× with Box2, `d_aligned = 0.25 * (d[m] + 2 * d[m - 1] + d[m - 2])` matches Box2's $\cos^2(\pi f / f_{s,4\times}) e^{-j2\pi f / f_{s,4\times}}$ with 0.000 dB and 0.000° invariance across `lin_mix`.
 
-Four serial `S_c` stages sum naturally to +1.000000 exact integer host sample at `m_core in {2, 4}` (+2.000000 at `m_core == 1`), aligning `L_4` on an exact integer sample boundary with zero completion filter loss.
+Four serial S_c stages sum naturally to +1.000000 exact integer host sample at m_core in {2, 4} (+2.000000 at m_core == 1). Readout taps from L_2 apply binomial `[1, 2, 1] / 4` in 1×/2× (reusing the 2-slot delay register at +0 B hot state) and 5-tap `[1, 4, 6, 4, 1] / 16` in Master 4× (`StripMasterBox2State`), matching L_4's exact $\cos^4$ / $\cos^8$ droop and +1.0-sample alignment ahead of `DECIM47_LIVE`, `DECIM63_MASTER`, or `SHARP3`.
 
 ---
 
@@ -255,7 +255,7 @@ $$\sum_{k=0}^{K-1} \Big(\mathcal{L}_k\big(\mathbf{u}\big)[n]\Big) \mathbf{W}_k \
 
 `r[dsp.op-n.commuted.causality]`
 
-All Top-of-Frame Crossbar Op-T reads (`tau_eff >= 42.0` so `tau_ring_cb = tau_eff - D_os >= 5.0`), self-feedback TransportQuad reads (`tau_min = 5.0`), standalone rings (`tau >= 4.0`), TPT-SVF/ParaLRU/AlgADAA1 updates, the 2-mode CoreOversampler (Live `HB31_LIVE` PDC 16/16/2; Master PDC 38/32/2), and T_dense/T_sparse_ER/L_modal interfaces are strictly causal with $d \ge 0$, maintaining sample-accurate phase alignment across Live and Master paths.
+All Top-of-Frame Crossbar Op-T reads (`tau_eff >= 42.0` so `tau_ring_cb = tau_eff - D_os >= 5.0`), self-feedback TransportQuad reads (`tau_min = 5.0`), standalone rings (`tau >= 4.0`), TPT-SVF/ParaLRU/AlgADAA1 updates, the 2-mode CoreOversampler (Live `HB31_LIVE`/`DECIM47_LIVE` PDC 20/20/3; Master `HB63+23`/`DECIM63_MASTER` PDC 38/32/3), and T_dense/T_sparse_ER/L_modal interfaces are strictly causal with $d \ge 0$, maintaining sample-accurate phase alignment across Live and Master paths.
 
 ---
 
@@ -381,7 +381,7 @@ y_S       = (1 - mu_lin) * ((1 - mu_wf) * A_odd + mu_wf * wf_odd + g_even * A_ev
 
 For each strip cell c in 0..4, `[L_c -> M_c -> D_c -> S_c]` executes in fixed homogeneous order across 1, 2, 4, or 8 strips (8..64 stereo lanes). Per-cell `D_c` updates its 1-pole ballistic/signed-flux envelope `e_c` with `stereo_link`, applies bidirectional 0-FDIV `UnifiedLogKneeVca` (slope > 0 compression, slope < 0 gating), P -> D AM/ring-mod, and `b_dyn * e_c`, and feeds `e_c` causally into L_{c+1} while D_0 exports stereo `q_env[0..4]` to Arena 0 ControlBus.
 
-Pure static `S_c` then evaluates clamped `AlgADAA1(4096, NR3)`, optional C² wavefolder (`wf_mix`, 0 cycles when 0), zero-DC `g_even`, and delay-matched `lin_mix` (b_0 == 0, `[STAB-ZERO-DC]`). Each strip emits 24 orthogonal [LP, BP, HP] features (12 from L_2 delayed by exact integer registers + 12 from L_4 at 0 completion delay) through binary32 `W_ro_L/R[24]` and `g_strip[0..8]` into CoreOversampler decimation.
+Pure static S_c evaluates clamped `AlgADAA1(4096, NR3)`, optional C² wavefolder (`wf_mix`, 0 cycles when 0), zero-DC g_even, and delay-matched `lin_mix` (b_0 == 0, `[STAB-ZERO-DC]`). Each strip emits 24 orthogonal [LP, BP, HP] features (12 from L_2 via binomial `[1, 2, 1]/4` in 1×/2× or `[1, 4, 6, 4, 1]/16` in Master 4× + 12 from L_4 at 0 completion delay) through binary32 `W_ro_L/R[24]` and `g_strip[0..8]` into CoreOversampler sinc-equalized decimation.
 
 ---
 
