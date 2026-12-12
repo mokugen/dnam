@@ -57,6 +57,8 @@ pub struct SonaV5EvalConfig {
     pub wet_scale: f64,
     /// Per-strip output gain scalars `[1.0; 8]` (modulated by `ControlBus` `g_strip_eff`).
     pub g_strip: [f64; SONA_V5_STRIPS_ULTRA],
+    /// Differential stereo readout AM gain scalars `[g_l, g_r]` (`slot 31 L/R`, `[1.0, 1.0]` default).
+    pub slot31_lr: [f64; 2],
 }
 
 impl Default for SonaV5EvalConfig {
@@ -70,6 +72,7 @@ impl Default for SonaV5EvalConfig {
             tank_dry_mix: 1.0,
             wet_scale: 1.0,
             g_strip: [1.0; SONA_V5_STRIPS_ULTRA],
+            slot31_lr: [1.0; 2],
         }
     }
 }
@@ -159,6 +162,8 @@ pub struct SonaV5EvalGrads {
     pub d_tank_dry_mix: f64,
     /// Gradient wrt `SonaV5EvalConfig::wet_scale`.
     pub d_wet_scale: f64,
+    /// Gradient wrt `SonaV5EvalConfig::slot31_lr`.
+    pub d_slot31_lr: [f64; 2],
 }
 
 impl Default for SonaV5EvalGrads {
@@ -196,6 +201,7 @@ impl SonaV5EvalGrads {
             d_q_node2_mix: 0.0,
             d_tank_dry_mix: 0.0,
             d_wet_scale: 0.0,
+            d_slot31_lr: [0.0; 2],
         }
     }
 
@@ -239,5 +245,7 @@ impl SonaV5EvalGrads {
         self.d_q_node2_mix += rhs.d_q_node2_mix;
         self.d_tank_dry_mix += rhs.d_tank_dry_mix;
         self.d_wet_scale += rhs.d_wet_scale;
+        self.d_slot31_lr[0] += rhs.d_slot31_lr[0];
+        self.d_slot31_lr[1] += rhs.d_slot31_lr[1];
     }
 }

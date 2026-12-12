@@ -20,7 +20,7 @@ use super::super::strip_bptt::{StripStepTapeF64, step_strip_forward_f64, step_st
 use super::super::{SonaV5EvalConfig, SonaV5EvalGrads, SonaV5EvalState};
 use super::ResolvedEvalPlan;
 
-pub(super) struct ChunkFrameTape {
+pub(crate) struct ChunkFrameTape {
     tops: [Option<OpTTopRead>; 4],
     cb_acc_lr: [f64; 2],
     u_pre_q: [f64; 2],
@@ -40,11 +40,12 @@ pub(super) struct ChunkFrameTape {
     q_post_out: [f64; 2],
     q_post_g_clk: [f64; 2],
     q_post_dg_dzh: [f64; 2],
+    tank_pre_s31: [f64; 2],
     tank_raw: [f64; 2],
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn step_host_frame_forward(
+pub(crate) fn step_host_frame_forward(
     t: usize,
     in_l_t: f64,
     in_r_t: f64,
@@ -207,8 +208,12 @@ pub(super) fn step_host_frame_forward(
         [0.0; 2]
     };
 
-    let tank_l = cfg.tank_dry_mix * s_cab[0] + er_acc[0] + cfg.wet_scale * mod_sum[0] + q_delta[0];
-    let tank_r = cfg.tank_dry_mix * s_cab[1] + er_acc[1] + cfg.wet_scale * mod_sum[1] + q_delta[1];
+    let tank_pre_l =
+        cfg.tank_dry_mix * s_cab[0] + er_acc[0] + cfg.wet_scale * mod_sum[0] + q_delta[0];
+    let tank_pre_r =
+        cfg.tank_dry_mix * s_cab[1] + er_acc[1] + cfg.wet_scale * mod_sum[1] + q_delta[1];
+    let tank_l = cfg.slot31_lr[0] * tank_pre_l;
+    let tank_r = cfg.slot31_lr[1] * tank_pre_r;
     let folded = if plan.mono_out {
         let m = 0.5 * (tank_l + tank_r);
         [m, m]
@@ -238,6 +243,7 @@ pub(super) fn step_host_frame_forward(
             q_post_out,
             q_post_g_clk,
             q_post_dg_dzh,
+            tank_pre_s31: [tank_pre_l, tank_pre_r],
             tank_raw: folded,
         })
     } else {
@@ -247,7 +253,7 @@ pub(super) fn step_host_frame_forward(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn step_host_frame_reverse(
+pub(crate) fn step_host_frame_reverse(
     t: usize,
     adj_out_lr: [f64; 2],
     model: &SonaV5ModelF64,
@@ -263,12 +269,18 @@ pub(super) fn step_host_frame_reverse(
     grads.tier_gain_trim +=
         plan.polarity_sign * (adj_out_lr[0] * tape.tank_raw[0] + adj_out_lr[1] * tape.tank_raw[1]);
     let adj_folded = [adj_out_lr[0] * plan.eff_trim, adj_out_lr[1] * plan.eff_trim];
-    let adj_tank = if plan.mono_out {
+    let adj_tank_post = if plan.mono_out {
         let m = 0.5 * (adj_folded[0] + adj_folded[1]);
         [m, m]
     } else {
         adj_folded
     };
+    grads.d_slot31_lr[0] += adj_tank_post[0] * tape.tank_pre_s31[0];
+    grads.d_slot31_lr[1] += adj_tank_post[1] * tape.tank_pre_s31[1];
+    let adj_tank = [
+        adj_tank_post[0] * cfg.slot31_lr[0],
+        adj_tank_post[1] * cfg.slot31_lr[1],
+    ];
 
     grads.d_tank_dry_mix += adj_tank[0] * tape.s_cab[0] + adj_tank[1] * tape.s_cab[1];
     grads.d_wet_scale += adj_tank[0] * tape.mod_sum[0] + adj_tank[1] * tape.mod_sum[1];

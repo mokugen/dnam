@@ -295,6 +295,7 @@ fn test_sona_v5_central_fd_all_operator_families_rel_err_below_1e6() {
         tank_dry_mix: 0.9,
         wet_scale: 0.85,
         g_strip: [0.92, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+        slot31_lr: [1.0, 1.0],
         allow_mono_4lane: false,
     };
 

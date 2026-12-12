@@ -3,6 +3,7 @@
 
 pub mod booster;
 pub mod eval;
+pub mod gra;
 pub mod model;
 pub mod pooled;
 pub mod progress;
@@ -30,6 +31,14 @@ pub use eval::{
     eval_v5_stems_parallel_0ulp, step_strip_forward_f64, step_strip_reverse_f64,
 };
 
+pub use gra::{
+    Gra3kTrajectoryOutput, GraDynGateParamsF64, GraDynamicTapeF64, GraGradsF64, GraParamsF64,
+    GraParamsStorageF64, GraStaticTapeF64, GraStationaryOutput, StripCtrlGradsF64,
+    apply_gra_81_ctrl_latch_into, build_3khz_microchunk_schedule_81, eval_gra_dynamic_forward_f64,
+    eval_gra_dynamic_reverse_f64, eval_gra_static_forward_f64, eval_gra_static_reverse_f64,
+    eval_v5_gra_3khz_trajectory_forward, eval_v5_gra_3khz_trajectory_uatt_and_grads,
+    eval_v5_gra_stationary_uatt_and_grads, fill_xi_from_controls_f64, pullback_gra_81_ctrl_latch,
+};
 pub use model::{
     DEFAULT_LOG2_FC_1KHZ, L_MODAL_BIQUADS_PER_TIER, LModalBiquadF64, MAX_LOG2_FC_HZ,
     MIN_LOG2_FC_HZ, NUM_L_MODAL_BIQUADS_ULTRA, NUM_SPARSE_ER_TAPS_ULTRA, NUM_T_DENSE_TAPS_ULTRA,

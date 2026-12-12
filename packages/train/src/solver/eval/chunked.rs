@@ -24,7 +24,7 @@ use super::hb31::{CORE_PDC_BYPASS_1X, CORE_PDC_LIVE_2X, Node1BridgeParamsF64};
 use super::node2_bptt::{ResolvedLModalF64, ResolvedSparseErTapF64};
 use super::pooled_p_bptt::PooledPParamsF64;
 use super::{SonaV5EvalConfig, SonaV5EvalGrads, SonaV5EvalState};
-use frame_step::{step_host_frame_forward, step_host_frame_reverse};
+pub(crate) use frame_step::{ChunkFrameTape, step_host_frame_forward, step_host_frame_reverse};
 
 /// Output of [`eval_v5_model_forward`].
 #[derive(Clone, Debug)]
@@ -67,7 +67,7 @@ pub struct SonaV5ParallelStemResult {
     pub stem_outputs: Vec<(Vec<f64>, Vec<f64>)>,
 }
 
-pub(super) struct ResolvedEvalPlan {
+pub(crate) struct ResolvedEvalPlan {
     active_strips: usize,
     n_dense: usize,
     n_modal: usize,
@@ -88,7 +88,7 @@ pub(super) struct ResolvedEvalPlan {
     q_node2_open: bool,
     q_zoh_rate_open: bool,
     q_resolved: OpNPreResolved,
-    p_params: PooledPParamsF64,
+    pub(crate) p_params: PooledPParamsF64,
     node1_params: Node1BridgeParamsF64,
     l_modal: Vec<ResolvedLModalF64>,
     er_taps: Vec<ResolvedSparseErTapF64>,
@@ -97,7 +97,12 @@ pub(super) struct ResolvedEvalPlan {
 }
 
 impl ResolvedEvalPlan {
-    fn build(model: &SonaV5ModelF64, cfg: &SonaV5EvalConfig, in_l: &[f64], in_r: &[f64]) -> Self {
+    pub(crate) fn build(
+        model: &SonaV5ModelF64,
+        cfg: &SonaV5EvalConfig,
+        in_l: &[f64],
+        in_r: &[f64],
+    ) -> Self {
         let tier = cfg.tier;
         let sr = cfg.sample_rate_hz.max(44_100.0);
         let m_core = if cfg.oversample_factor >= 2 { 2 } else { 1 };
@@ -177,6 +182,7 @@ impl ResolvedEvalPlan {
                 .all(|e| e.gain_l == e.gain_r);
         let mono_4lane = cfg.allow_mono_4lane
             && inputs_equal
+            && (cfg.slot31_lr[0] - cfg.slot31_lr[1]).abs() == 0.0
             && model.is_mono_4lane_eligible(tier)
             && sym_node2
             && !node1_params.active
@@ -216,7 +222,7 @@ impl ResolvedEvalPlan {
         }
     }
 
-    fn init_op_t_bank(
+    pub(crate) fn init_op_t_bank(
         &self,
         model: &SonaV5ModelF64,
         n_total: usize,
