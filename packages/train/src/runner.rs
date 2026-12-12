@@ -324,4 +324,169 @@ mod tests {
             .is_empty()
         );
     }
+
+    #[test]
+    fn test_train_runner_all_v5_kernel_dispatches_and_wgpu_accessors() {
+        use crate::gpu::abi::{
+            DS_PARAMS_VEC4_STRIDE, LM_PARAMS_VEC4_STRIDE, READOUT_DIR_CONTRACT_DOWNSAMPLE_FWD,
+            READOUT_FILTER_BYPASS_1X, READOUT_PARAMS_VEC4_STRIDE, ReadoutDownsampleUniforms,
+            STRIP_LM_STAGE_L0_MS_ENTRY, StripDsUniforms, StripLmUniforms, ds_param_slots,
+            lm_param_slots,
+        };
+
+        let mut lm_p = [[0.0_f32; 4]; LM_PARAMS_VEC4_STRIDE];
+        lm_p[lm_param_slots::G_BASE] = [0.2, 0.3, 0.4, 0.5];
+        lm_p[lm_param_slots::K_BASE] = [0.8; 4];
+        lm_p[lm_param_slots::C_LP] = [0.5; 4];
+        lm_p[lm_param_slots::M_COL0] = [1.0, 0.0, 0.0, 0.0];
+        lm_p[lm_param_slots::M_COL1] = [0.0, 1.0, 0.0, 0.0];
+        lm_p[lm_param_slots::M_COL2] = [0.0, 0.0, 1.0, 0.0];
+        lm_p[lm_param_slots::M_COL3] = [0.0, 0.0, 0.0, 1.0];
+        lm_p[lm_param_slots::W_IN_MID] = [0.5; 4];
+        lm_p[lm_param_slots::W_IN_SIDE] = [0.25; 4];
+
+        let mut ds_p = [[0.0_f32; 4]; DS_PARAMS_VEC4_STRIDE];
+        ds_p[ds_param_slots::ALPHA] = [0.95; 4];
+        ds_p[ds_param_slots::BETA_RECT] = [0.5; 4];
+        ds_p[ds_param_slots::S_DRIVE] = [1.5; 4];
+        ds_p[ds_param_slots::S_LIN_MIX] = [0.25; 4];
+
+        let mut ro_p = [[0.0_f32; 4]; READOUT_PARAMS_VEC4_STRIDE];
+        ro_p[0] = [0.25; 4];
+        ro_p[3] = [0.25; 4];
+        ro_p[12] = [1.0, 0.0, 0.0, 0.0];
+
+        let n = 16_usize;
+        let inp_lm = vec![[0.3_f32, -0.2, 0.0, 0.0]; n];
+        let up_st = vec![[0.1_f32; 4]; n * 2];
+        let taps = vec![[0.1_f32; 4]; n * 6];
+        let u_lm = StripLmUniforms {
+            num_frames: n as u32,
+            num_tiles: 1,
+            num_strips: 1,
+            num_stems: 1,
+            tile_start: 0,
+            pass_mode: 0,
+            stage_mode: STRIP_LM_STAGE_L0_MS_ENTRY,
+            mode_flags: 0,
+        };
+        let u_ds = StripDsUniforms {
+            num_frames: n as u32,
+            num_tiles: 1,
+            num_strips: 1,
+            num_stems: 1,
+            tile_start: 0,
+            pass_mode: 0,
+            mode_flags: 0,
+            _pad0: 0,
+        };
+        let u_ro = ReadoutDownsampleUniforms {
+            num_core_frames: n as u32,
+            num_out_frames: n as u32,
+            num_strips: 1,
+            num_stems: 1,
+            dir_mode: READOUT_DIR_CONTRACT_DOWNSAMPLE_FWD,
+            filter_mode: READOUT_FILTER_BYPASS_1X,
+            mode_flags: 0,
+            feature_dim: 24,
+        };
+
+        for runner in [TrainRunner::cpu(), TrainRunner::auto_detect()] {
+            let _ = runner.active_backend();
+            let lm_f = runner
+                .strip_lm_fwd_256(&StripLmFwdInput {
+                    uniforms: u_lm,
+                    inputs: &inp_lm,
+                    mod_inputs: &[],
+                    stage_params: &lm_p,
+                    init_checkpoints: None,
+                })
+                .unwrap();
+            let lm_a = runner
+                .strip_lm_adj_256(&StripLmAdjInput {
+                    uniforms: u_lm,
+                    inputs: &inp_lm,
+                    mod_inputs: &[],
+                    stage_params: &lm_p,
+                    tile_checkpoints: &lm_f.tile_checkpoints,
+                    upstream_adjs: &up_st,
+                    exit_state_adjs: None,
+                })
+                .unwrap();
+            assert_eq!(lm_a.downstream_adjs.len(), n);
+
+            let ds_f = runner
+                .strip_ds_fwd_256(&StripDsFwdInput {
+                    uniforms: u_ds,
+                    inputs: &lm_f.outputs,
+                    p_carrier: &[],
+                    cell_params: &ds_p,
+                    init_checkpoints: None,
+                })
+                .unwrap();
+            let up_ds = vec![[0.1_f32; 4]; n * 4];
+            let ds_a = runner
+                .strip_ds_adj_256(&StripDsAdjInput {
+                    uniforms: u_ds,
+                    inputs: &lm_f.outputs,
+                    p_carrier: &[],
+                    cell_params: &ds_p,
+                    tile_checkpoints: &ds_f.tile_checkpoints,
+                    upstream_adjs: &up_ds,
+                    exit_boundary_adjs: None,
+                })
+                .unwrap();
+            assert_eq!(ds_a.downstream_adjs.len(), n * 2);
+
+            let ro_f = runner
+                .readout_downsample_256(&ReadoutDownsampleInput {
+                    uniforms: u_ro,
+                    l2_taps: &taps,
+                    l4_taps: &taps,
+                    readout_params: &ro_p,
+                    dry_or_upstream_adj: &[],
+                })
+                .unwrap();
+            assert_eq!(ro_f.primary_out.len(), n * 2);
+        }
+
+        #[cfg(feature = "gpu-wgpu")]
+        if let Ok(gpu) = WgpuRunner::try_new() {
+            let wrapped = WgpuRunner::with_arena(crate::gpu::SharedGpuRef::clone(gpu.arena()));
+            assert_eq!(wrapped.arena_allocated_bytes(), gpu.arena_allocated_bytes());
+            let feats = [1.0_f32; 8];
+            let scales = [[1.0_f32, 1.0_f32]; 2];
+            let raw = wrapped
+                .ozaki_gram_rhs_i32(&OzakiGramInput {
+                    uniforms: OzakiGramUniforms {
+                        num_frames: 4,
+                        feature_dim: 2,
+                        target_channels: 0,
+                        chunk_len: 1024,
+                        num_chunks: 1,
+                        pair_tile_rows: OZAKI_PAIR_TILE_ROWS_DEFAULT,
+                        reduce_pass: 0,
+                        _pad: 0,
+                    },
+                    features: &feats,
+                    targets: &[],
+                    col_scales: &scales,
+                    seed_buckets: None,
+                })
+                .unwrap();
+            let (g_raw, _) = wrapped
+                .reconstruct_ozaki_gram_rhs_f64(&raw, 2, 0, &scales)
+                .unwrap();
+            let s64 = wrapped
+                .ozaki_gram_rhs_split64(&feats, &[], 4, 2, 0, &scales)
+                .unwrap();
+            let (g_s64, _) = wrapped
+                .reconstruct_ozaki_split64_f64(&s64, 2, 0, &scales)
+                .unwrap();
+            assert_eq!(g_raw, g_s64);
+            assert!(wrapped.arena_allocated_bytes() > 0);
+            let _ =
+                WgpuRunner::with_budget_profile(crate::planner::MemoryBudgetProfile::BrowserWebGpu);
+        }
+    }
 }

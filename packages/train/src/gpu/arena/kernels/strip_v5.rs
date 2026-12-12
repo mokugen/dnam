@@ -465,3 +465,321 @@ pub(in super::super) fn strip_lm_adj_256(
         entry_state_adjs,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::gpu::WgpuRunner;
+    use crate::gpu::abi::{
+        DS_CKPT_VEC4_STRIDE, DS_PARAMS_VEC4_STRIDE, LM_CKPT_VEC4_STRIDE, LM_PARAMS_VEC4_STRIDE,
+        READOUT_DIR_ASSEMBLE_PHI, READOUT_DIR_CONTRACT_DOWNSAMPLE_FWD,
+        READOUT_DIR_DOWNSAMPLE_CONTRACT_ADJ, READOUT_FILTER_BYPASS_1X,
+        READOUT_FLAG_INCLUDE_DRY_G_DI, READOUT_PARAMS_VEC4_STRIDE, ReadoutDownsampleUniforms,
+        STRIP_DS_FLAG_HAS_P_CARRIER, STRIP_LM_FLAG_HAS_MOD_INPUTS, STRIP_LM_STAGE_L_MODAL_AP,
+        STRIP_LM_STAGE_L0_MS_ENTRY, StripDsUniforms, StripLmUniforms,
+    };
+    use crate::runner::types::{
+        ReadoutDownsampleInput, StripDsAdjInput, StripDsFwdInput, StripLmAdjInput, StripLmFwdInput,
+    };
+
+    #[test]
+    fn test_gpu_strip_v5_validation_and_checkpoint_override_paths() {
+        let Ok(gpu) = WgpuRunner::try_shared() else {
+            return;
+        };
+        let u_lm = StripLmUniforms {
+            num_frames: 8,
+            num_tiles: 1,
+            num_strips: 1,
+            num_stems: 1,
+            tile_start: 0,
+            pass_mode: 0,
+            stage_mode: STRIP_LM_STAGE_L0_MS_ENTRY,
+            mode_flags: 0,
+        };
+        let lm_p = [[0.0_f32; 4]; LM_PARAMS_VEC4_STRIDE];
+        let inp = [[0.1_f32, -0.1, 0.0, 0.0]; 8];
+        // Validation error paths on strip_lm_fwd_256
+        assert!(
+            gpu.strip_lm_fwd_256(&StripLmFwdInput {
+                uniforms: StripLmUniforms {
+                    num_frames: 0,
+                    ..u_lm
+                },
+                inputs: &[],
+                mod_inputs: &[],
+                stage_params: &lm_p,
+                init_checkpoints: None,
+            })
+            .is_err()
+        );
+        assert!(
+            gpu.strip_lm_fwd_256(&StripLmFwdInput {
+                uniforms: StripLmUniforms {
+                    stage_mode: STRIP_LM_STAGE_L_MODAL_AP + 1,
+                    ..u_lm
+                },
+                inputs: &inp,
+                mod_inputs: &[],
+                stage_params: &lm_p,
+                init_checkpoints: None,
+            })
+            .is_err()
+        );
+        assert!(
+            gpu.strip_lm_fwd_256(&StripLmFwdInput {
+                uniforms: u_lm,
+                inputs: &inp[..2],
+                mod_inputs: &[],
+                stage_params: &lm_p,
+                init_checkpoints: None,
+            })
+            .is_err()
+        );
+        assert!(
+            gpu.strip_lm_fwd_256(&StripLmFwdInput {
+                uniforms: StripLmUniforms {
+                    mode_flags: STRIP_LM_FLAG_HAS_MOD_INPUTS,
+                    ..u_lm
+                },
+                inputs: &inp,
+                mod_inputs: &[],
+                stage_params: &lm_p,
+                init_checkpoints: None,
+            })
+            .is_err()
+        );
+        // Non-None init_checkpoints and exit_state_adjs
+        let init_lm = [[0.01_f32; 4]; LM_CKPT_VEC4_STRIDE];
+        let fwd_lm = gpu
+            .strip_lm_fwd_256(&StripLmFwdInput {
+                uniforms: u_lm,
+                inputs: &inp,
+                mod_inputs: &[],
+                stage_params: &lm_p,
+                init_checkpoints: Some(&init_lm),
+            })
+            .unwrap();
+        let exit_lm = [[0.02_f32; 4]; 4];
+        let adj_lm = gpu
+            .strip_lm_adj_256(&StripLmAdjInput {
+                uniforms: u_lm,
+                inputs: &inp,
+                mod_inputs: &[],
+                stage_params: &lm_p,
+                tile_checkpoints: &fwd_lm.tile_checkpoints,
+                upstream_adjs: &[[0.1_f32; 4]; 16],
+                exit_state_adjs: Some(&exit_lm),
+            })
+            .unwrap();
+        assert_eq!(adj_lm.entry_state_adjs.len(), 4);
+        // Validation error paths on strip_lm_adj_256
+        assert!(
+            gpu.strip_lm_adj_256(&StripLmAdjInput {
+                uniforms: StripLmUniforms {
+                    num_frames: 0,
+                    ..u_lm
+                },
+                inputs: &[],
+                mod_inputs: &[],
+                stage_params: &lm_p,
+                tile_checkpoints: &[],
+                upstream_adjs: &[],
+                exit_state_adjs: None,
+            })
+            .is_err()
+        );
+        assert!(
+            gpu.strip_lm_adj_256(&StripLmAdjInput {
+                uniforms: StripLmUniforms {
+                    num_frames: 300,
+                    num_tiles: 2,
+                    stage_mode: STRIP_LM_STAGE_L_MODAL_AP,
+                    ..u_lm
+                },
+                inputs: &inp,
+                mod_inputs: &[],
+                stage_params: &lm_p,
+                tile_checkpoints: &fwd_lm.tile_checkpoints,
+                upstream_adjs: &[[0.0_f32; 4]; 16],
+                exit_state_adjs: None,
+            })
+            .is_err()
+        );
+
+        // strip_ds_fwd_256 and strip_ds_adj_256 validation + checkpoint/exit overrides
+        let u_ds = StripDsUniforms {
+            num_frames: 8,
+            num_tiles: 1,
+            num_strips: 1,
+            num_stems: 1,
+            tile_start: 0,
+            pass_mode: 0,
+            mode_flags: 0,
+            _pad0: 0,
+        };
+        let ds_p = [[0.0_f32; 4]; DS_PARAMS_VEC4_STRIDE];
+        let ds_in = [[0.1_f32; 4]; 16];
+        assert!(
+            gpu.strip_ds_fwd_256(&StripDsFwdInput {
+                uniforms: StripDsUniforms {
+                    num_frames: 0,
+                    ..u_ds
+                },
+                inputs: &[],
+                p_carrier: &[],
+                cell_params: &ds_p,
+                init_checkpoints: None,
+            })
+            .is_err()
+        );
+        assert!(
+            gpu.strip_ds_fwd_256(&StripDsFwdInput {
+                uniforms: u_ds,
+                inputs: &ds_in[..2],
+                p_carrier: &[],
+                cell_params: &ds_p,
+                init_checkpoints: None,
+            })
+            .is_err()
+        );
+        assert!(
+            gpu.strip_ds_fwd_256(&StripDsFwdInput {
+                uniforms: StripDsUniforms {
+                    mode_flags: STRIP_DS_FLAG_HAS_P_CARRIER,
+                    ..u_ds
+                },
+                inputs: &ds_in,
+                p_carrier: &[],
+                cell_params: &ds_p,
+                init_checkpoints: None,
+            })
+            .is_err()
+        );
+        let init_ds = [[0.01_f32; 4]; DS_CKPT_VEC4_STRIDE];
+        let fwd_ds = gpu
+            .strip_ds_fwd_256(&StripDsFwdInput {
+                uniforms: u_ds,
+                inputs: &ds_in,
+                p_carrier: &[],
+                cell_params: &ds_p,
+                init_checkpoints: Some(&init_ds),
+            })
+            .unwrap();
+        let exit_ds = [[0.02_f32; 4]; 6];
+        let adj_ds = gpu
+            .strip_ds_adj_256(&StripDsAdjInput {
+                uniforms: u_ds,
+                inputs: &ds_in,
+                p_carrier: &[],
+                cell_params: &ds_p,
+                tile_checkpoints: &fwd_ds.tile_checkpoints,
+                upstream_adjs: &[[0.1_f32; 4]; 32],
+                exit_boundary_adjs: Some(&exit_ds),
+            })
+            .unwrap();
+        assert_eq!(adj_ds.entry_boundary_adjs.len(), 6);
+        assert!(
+            gpu.strip_ds_adj_256(&StripDsAdjInput {
+                uniforms: StripDsUniforms {
+                    num_frames: 0,
+                    ..u_ds
+                },
+                inputs: &[],
+                p_carrier: &[],
+                cell_params: &ds_p,
+                tile_checkpoints: &[],
+                upstream_adjs: &[],
+                exit_boundary_adjs: None,
+            })
+            .is_err()
+        );
+
+        // readout_downsample_256 validation guards
+        let u_ro = ReadoutDownsampleUniforms {
+            num_core_frames: 8,
+            num_out_frames: 8,
+            num_strips: 1,
+            num_stems: 1,
+            dir_mode: READOUT_DIR_CONTRACT_DOWNSAMPLE_FWD,
+            filter_mode: READOUT_FILTER_BYPASS_1X,
+            mode_flags: 0,
+            feature_dim: 24,
+        };
+        let taps = [[0.0_f32; 4]; 48];
+        let ro_p = [[0.0_f32; 4]; READOUT_PARAMS_VEC4_STRIDE];
+        assert!(
+            gpu.readout_downsample_256(&ReadoutDownsampleInput {
+                uniforms: ReadoutDownsampleUniforms {
+                    num_core_frames: 0,
+                    ..u_ro
+                },
+                l2_taps: &[],
+                l4_taps: &[],
+                readout_params: &ro_p,
+                dry_or_upstream_adj: &[],
+            })
+            .is_err()
+        );
+        assert!(
+            gpu.readout_downsample_256(&ReadoutDownsampleInput {
+                uniforms: u_ro,
+                l2_taps: &taps[..4],
+                l4_taps: &taps,
+                readout_params: &ro_p,
+                dry_or_upstream_adj: &[],
+            })
+            .is_err()
+        );
+        assert!(
+            gpu.readout_downsample_256(&ReadoutDownsampleInput {
+                uniforms: u_ro,
+                l2_taps: &taps,
+                l4_taps: &taps,
+                readout_params: &ro_p[..2],
+                dry_or_upstream_adj: &[],
+            })
+            .is_err()
+        );
+        assert!(
+            gpu.readout_downsample_256(&ReadoutDownsampleInput {
+                uniforms: ReadoutDownsampleUniforms {
+                    dir_mode: READOUT_DIR_DOWNSAMPLE_CONTRACT_ADJ,
+                    ..u_ro
+                },
+                l2_taps: &taps,
+                l4_taps: &taps,
+                readout_params: &ro_p[..2],
+                dry_or_upstream_adj: &[],
+            })
+            .is_err()
+        );
+        assert!(
+            gpu.readout_downsample_256(&ReadoutDownsampleInput {
+                uniforms: ReadoutDownsampleUniforms {
+                    dir_mode: READOUT_DIR_ASSEMBLE_PHI,
+                    mode_flags: READOUT_FLAG_INCLUDE_DRY_G_DI,
+                    feature_dim: 24,
+                    ..u_ro
+                },
+                l2_taps: &taps,
+                l4_taps: &taps,
+                readout_params: &[],
+                dry_or_upstream_adj: &[],
+            })
+            .is_err()
+        );
+        assert!(
+            gpu.readout_downsample_256(&ReadoutDownsampleInput {
+                uniforms: ReadoutDownsampleUniforms {
+                    dir_mode: 99,
+                    ..u_ro
+                },
+                l2_taps: &taps,
+                l4_taps: &taps,
+                readout_params: &ro_p,
+                dry_or_upstream_adj: &[],
+            })
+            .is_err()
+        );
+    }
+}

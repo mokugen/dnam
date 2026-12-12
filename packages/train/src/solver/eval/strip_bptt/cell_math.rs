@@ -382,3 +382,42 @@ pub(super) fn eval_c2_wf_odd_f64_val_and_derivs(r_prev: f64, r_curr: f64) -> (f6
     };
     (wf_val, d_rp, d_rn)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_alg_adaa1_and_c2_wf_odd_boundary_and_crossing_derivs() {
+        // Exact zero degenerate cases
+        let (o0, e0, dop0, don0, dep0, den0) = eval_alg_adaa1_f64_val_and_derivs(0.0, 0.0);
+        assert_eq!(
+            (o0, e0, dop0, don0, dep0, den0),
+            (0.0, 0.0, 0.75, 0.75, 0.0, 0.0)
+        );
+        let (w0, dwp0, dwn0) = eval_c2_wf_odd_f64_val_and_derivs(0.0, 0.0);
+        assert_eq!((w0, dwp0, dwn0), (0.0, 0.5, 0.5));
+
+        // C2 wavefolder crossing |r| = 1.0 (matches central FD)
+        let (rp, rn) = (-0.45_f64, 1.35_f64);
+        let (v, drp, drn) = eval_c2_wf_odd_f64_val_and_derivs(rp, rn);
+        assert!(v.is_finite());
+        let eps = 1.0e-6;
+        let fd_rp = (eval_c2_wf_odd_f64_val_and_derivs(rp + eps, rn).0
+            - eval_c2_wf_odd_f64_val_and_derivs(rp - eps, rn).0)
+            / (2.0 * eps);
+        let fd_rn = (eval_c2_wf_odd_f64_val_and_derivs(rp, rn + eps).0
+            - eval_c2_wf_odd_f64_val_and_derivs(rp, rn - eps).0)
+            / (2.0 * eps);
+        assert!((drp - fd_rp).abs() < 1.0e-7, "drp={drp} fd={fd_rp}");
+        assert!((drn - fd_rn).abs() < 1.0e-7, "drn={drn} fd={fd_rn}");
+
+        // Completely outside [-1, 1] and rail-clamped beyond MAX_ALG_R
+        assert_eq!(eval_c2_wf_odd_f64_val_and_derivs(1.5, 2.5), (0.0, 0.0, 0.0));
+        let lim = f64::from(MAX_ALG_R) + 10.0;
+        let (_, drp_c, drn_c) = eval_c2_wf_odd_f64_val_and_derivs(-lim, lim);
+        assert_eq!((drp_c, drn_c), (0.0, 0.0));
+        let (_, _, dop_c, don_c, _, _) = eval_alg_adaa1_f64_val_and_derivs(-lim, lim);
+        assert_eq!((dop_c, don_c), (0.0, 0.0));
+    }
+}

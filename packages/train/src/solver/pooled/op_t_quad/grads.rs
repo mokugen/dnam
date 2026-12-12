@@ -198,3 +198,73 @@ pub struct OpTQuadAdjointSlices<'a> {
     /// Optional accumulator for reverse sensitivity wrt right input `[0..n]`.
     pub grad_x_r: Option<&'a mut [f64]>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_op_t_grads_accumulate_m_series_slot_and_cb_lfo_matching() {
+        let mut a = OpTQuadAdjointGrads {
+            d_delay_samples: [1.0, 2.0, 3.0, 4.0],
+            d_m_series: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
+            d_g_loop: 0.5,
+            d_freeze_ortho_mix: -0.25,
+            ..OpTQuadAdjointGrads::default()
+        };
+        let b = OpTQuadAdjointGrads {
+            d_delay_samples: [0.5, 0.5, 0.5, 0.5],
+            d_m_series: [1.0; 6],
+            d_g_loop: 0.25,
+            d_freeze_ortho_mix: 0.75,
+            d_cb_lfo_hz: [0.1, 0.2, 0.3, 0.4],
+            d_cb_lfo_skew: [-0.1, -0.2, -0.3, -0.4],
+            ..OpTQuadAdjointGrads::default()
+        };
+        a.accumulate(&b);
+        assert_eq!(a.d_delay_samples, [1.5, 2.5, 3.5, 4.5]);
+        assert_eq!(a.d_g_loop, 0.75);
+        assert_eq!(a.d_freeze_ortho_mix, 0.5);
+        assert_eq!(a.d_cb_lfo_hz, [0.1, 0.2, 0.3, 0.4]);
+
+        assert_eq!(m_series_slot(0, 0), None);
+        assert_eq!(m_series_slot(1, 0), Some(0));
+        assert_eq!(m_series_slot(2, 0), Some(1));
+        assert_eq!(m_series_slot(2, 1), Some(2));
+        assert_eq!(m_series_slot(3, 0), Some(3));
+        assert_eq!(m_series_slot(3, 2), Some(5));
+        assert_eq!(m_series_slot(4, 0), None);
+        assert_eq!(m_series_slot(2, 2), None);
+
+        let mut tq = TransportQuadF64 {
+            lfo_rate_hz: 2.0,
+            lfo_depths: [0.5, 0.0, 0.3, 0.4],
+            lfo_rate_ratio: [1.0, 1.0, 2.5, 0.5],
+            ..TransportQuadF64::default()
+        };
+        let cands = [
+            CbLfoBindingCandidate {
+                freq_hz: 2.02,
+                eligible_for_op_t_binding: true,
+            },
+            CbLfoBindingCandidate {
+                freq_hz: 5.01,
+                eligible_for_op_t_binding: true,
+            },
+            CbLfoBindingCandidate {
+                freq_hz: 1.0,
+                eligible_for_op_t_binding: false,
+            },
+            CbLfoBindingCandidate {
+                freq_hz: f64::NAN,
+                eligible_for_op_t_binding: true,
+            },
+        ];
+        let packed = match_op_t_lfo_lanes_to_control_bus(&mut tq, &cands);
+        assert_eq!(packed & 0xF, 1); // lane 0 -> CB LFO 0 (code 1)
+        assert_eq!((packed >> 4) & 0xF, 0); // lane 1 has zero depth
+        assert_eq!((packed >> 8) & 0xF, 2); // lane 2 (5.0 Hz) -> CB LFO 1 (code 2)
+        assert_eq!((packed >> 12) & 0xF, 0); // lane 3 (1.0 Hz) ineligible
+        assert_eq!(tq.lfo_rate_ratio[2], 1.0);
+    }
+}

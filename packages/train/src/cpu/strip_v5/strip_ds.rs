@@ -540,5 +540,91 @@ mod tests {
             })
             .is_err()
         );
+        assert!(
+            run_strip_ds_fwd_cpu(&StripDsFwdInput {
+                uniforms: u,
+                inputs: &st_in[..4],
+                p_carrier: &[],
+                cell_params: &p,
+                init_checkpoints: None,
+            })
+            .is_err()
+        );
+        assert!(
+            run_strip_ds_fwd_cpu(&StripDsFwdInput {
+                uniforms: StripDsUniforms {
+                    mode_flags: STRIP_DS_FLAG_HAS_P_CARRIER,
+                    ..u
+                },
+                inputs: &st_in,
+                p_carrier: &[],
+                cell_params: &p,
+                init_checkpoints: None,
+            })
+            .is_err()
+        );
+        assert!(
+            run_strip_ds_adj_cpu(&crate::runner::types::StripDsAdjInput {
+                uniforms: StripDsUniforms { num_frames: 0, ..u },
+                inputs: &[],
+                p_carrier: &[],
+                cell_params: &p,
+                tile_checkpoints: &[],
+                upstream_adjs: &[],
+                exit_boundary_adjs: None,
+            })
+            .is_err()
+        );
+
+        // Cover MONO_4LANE + MASTER_4X + HAS_P_CARRIER + stereo_link >= 1.0 + init/exit overrides
+        p[ds_param_slots::STEREO_LINK] = [1.0, 0.5, 1.0, 0.25];
+        p[ds_param_slots::W_P] = [0.25; 4];
+        let n_sm = 16_usize;
+        let init_c = [[0.01_f32; 4]; DS_CKPT_VEC4_STRIDE];
+        let exit_b = [[0.02_f32; 4]; 6];
+        for (flags, in_s, p_s, up_len) in [
+            (
+                STRIP_DS_FLAG_MASTER_4X | STRIP_DS_FLAG_HAS_P_CARRIER,
+                &st_in[..n_sm * 2],
+                &st_in[..n_sm * 2],
+                n_sm * 4,
+            ),
+            (
+                STRIP_DS_FLAG_MONO_4LANE | STRIP_DS_FLAG_MASTER_4X | STRIP_DS_FLAG_HAS_P_CARRIER,
+                &mo_in[..n_sm],
+                &mo_in[..n_sm],
+                n_sm * 2,
+            ),
+        ] {
+            let u_m = StripDsUniforms {
+                num_frames: n_sm as u32,
+                num_tiles: 1,
+                num_strips: 1,
+                num_stems: 1,
+                tile_start: 0,
+                pass_mode: 0,
+                mode_flags: flags,
+                _pad0: 0,
+            };
+            let f = run_strip_ds_fwd_cpu(&StripDsFwdInput {
+                uniforms: u_m,
+                inputs: in_s,
+                p_carrier: p_s,
+                cell_params: &p,
+                init_checkpoints: Some(&init_c),
+            })
+            .unwrap();
+            let a = run_strip_ds_adj_cpu(&crate::runner::types::StripDsAdjInput {
+                uniforms: u_m,
+                inputs: in_s,
+                p_carrier: p_s,
+                cell_params: &p,
+                tile_checkpoints: &f.tile_checkpoints,
+                upstream_adjs: &vec![[0.1_f32; 4]; up_len],
+                exit_boundary_adjs: Some(&exit_b),
+            })
+            .unwrap();
+            assert_eq!(a.entry_boundary_adjs.len(), 6);
+        }
     }
 }

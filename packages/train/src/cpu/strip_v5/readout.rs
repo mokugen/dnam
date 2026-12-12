@@ -652,5 +652,130 @@ mod tests {
             })
             .is_err()
         );
+
+        // Cover MONO_4LANE, BYPASS_1X, ASSEMBLE_PHI with/without dry, and all validation guards.
+        let l2_mo = vec![[0.1_f32; 4]; num_core * 3];
+        let l4_mo = vec![[0.2_f32; 4]; num_core * 3];
+        let dry_in = vec![[0.3_f32, -0.2, 0.0, 0.0]; num_core];
+        let u_base = ReadoutDownsampleUniforms {
+            num_core_frames: num_core as u32,
+            num_out_frames: num_core as u32,
+            num_strips: 1,
+            num_stems: 1,
+            dir_mode: READOUT_DIR_CONTRACT_DOWNSAMPLE_FWD,
+            filter_mode: READOUT_FILTER_BYPASS_1X,
+            mode_flags: READOUT_FLAG_MONO_4LANE,
+            feature_dim: 25,
+        };
+        let mo_fwd = run_readout_downsample_cpu(&ReadoutDownsampleInput {
+            uniforms: u_base,
+            l2_taps: &l2_mo,
+            l4_taps: &l4_mo,
+            readout_params: &params,
+            dry_or_upstream_adj: &[],
+        })
+        .unwrap();
+        assert_eq!(mo_fwd.primary_out.len(), num_core);
+        let mo_adj = run_readout_downsample_cpu(&ReadoutDownsampleInput {
+            uniforms: ReadoutDownsampleUniforms {
+                dir_mode: READOUT_DIR_DOWNSAMPLE_CONTRACT_ADJ,
+                ..u_base
+            },
+            l2_taps: &l2_mo,
+            l4_taps: &l4_mo,
+            readout_params: &params,
+            dry_or_upstream_adj: &dry_in,
+        })
+        .unwrap();
+        assert_eq!(mo_adj.l4_adj_out.len(), num_core * 3);
+        let mo_phi = run_readout_downsample_cpu(&ReadoutDownsampleInput {
+            uniforms: ReadoutDownsampleUniforms {
+                dir_mode: READOUT_DIR_ASSEMBLE_PHI,
+                mode_flags: READOUT_FLAG_MONO_4LANE | READOUT_FLAG_INCLUDE_DRY_G_DI,
+                ..u_base
+            },
+            l2_taps: &l2_mo,
+            l4_taps: &l4_mo,
+            readout_params: &[],
+            dry_or_upstream_adj: &dry_in,
+        })
+        .unwrap();
+        assert_eq!(mo_phi.primary_out.len(), 25 * num_core);
+        let st_phi = run_readout_downsample_cpu(&ReadoutDownsampleInput {
+            uniforms: ReadoutDownsampleUniforms {
+                dir_mode: READOUT_DIR_ASSEMBLE_PHI,
+                mode_flags: READOUT_FLAG_INCLUDE_DRY_G_DI,
+                feature_dim: 26,
+                ..u_base
+            },
+            l2_taps: &l2,
+            l4_taps: &l4,
+            readout_params: &[],
+            dry_or_upstream_adj: &dry_in,
+        })
+        .unwrap();
+        assert_eq!(st_phi.primary_out.len(), 2 * 26 * num_core);
+
+        assert!(
+            run_readout_downsample_cpu(&ReadoutDownsampleInput {
+                uniforms: u_base,
+                l2_taps: &l2_mo[..2],
+                l4_taps: &l4_mo,
+                readout_params: &params,
+                dry_or_upstream_adj: &[],
+            })
+            .is_err()
+        );
+        assert!(
+            run_readout_downsample_cpu(&ReadoutDownsampleInput {
+                uniforms: u_base,
+                l2_taps: &l2_mo,
+                l4_taps: &l4_mo,
+                readout_params: &params[..2],
+                dry_or_upstream_adj: &[],
+            })
+            .is_err()
+        );
+        assert!(
+            run_readout_downsample_cpu(&ReadoutDownsampleInput {
+                uniforms: ReadoutDownsampleUniforms {
+                    dir_mode: READOUT_DIR_DOWNSAMPLE_CONTRACT_ADJ,
+                    ..u_base
+                },
+                l2_taps: &l2_mo,
+                l4_taps: &l4_mo,
+                readout_params: &params[..2],
+                dry_or_upstream_adj: &[],
+            })
+            .is_err()
+        );
+        assert!(
+            run_readout_downsample_cpu(&ReadoutDownsampleInput {
+                uniforms: ReadoutDownsampleUniforms {
+                    dir_mode: READOUT_DIR_ASSEMBLE_PHI,
+                    mode_flags: READOUT_FLAG_INCLUDE_DRY_G_DI,
+                    feature_dim: 24,
+                    ..u_base
+                },
+                l2_taps: &l2,
+                l4_taps: &l4,
+                readout_params: &[],
+                dry_or_upstream_adj: &[],
+            })
+            .is_err()
+        );
+        assert!(
+            run_readout_downsample_cpu(&ReadoutDownsampleInput {
+                uniforms: ReadoutDownsampleUniforms {
+                    dir_mode: 99,
+                    ..u_base
+                },
+                l2_taps: &l2_mo,
+                l4_taps: &l4_mo,
+                readout_params: &params,
+                dry_or_upstream_adj: &[],
+            })
+            .is_err()
+        );
     }
 }

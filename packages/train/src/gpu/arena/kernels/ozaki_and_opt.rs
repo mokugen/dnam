@@ -552,3 +552,202 @@ pub(in super::super) fn inner_opt_step(
         search_dir: read_f32_vec(&out[2])?,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpu::CpuRunner;
+    use crate::gpu::WgpuRunner;
+    use crate::gpu::abi::{COORD_TRANSFORM_FREE, INNER_OPT_MODE_DIAG_PRECOND, InnerOptUniforms};
+
+    #[test]
+    fn test_gpu_ozaki_multibatch_and_inner_opt_validation() {
+        let Ok(gpu) = WgpuRunner::try_shared() else {
+            return;
+        };
+        let u_oz = OzakiGramUniforms {
+            num_frames: 4,
+            feature_dim: 2,
+            target_channels: 1,
+            chunk_len: 1024,
+            num_chunks: 1,
+            pair_tile_rows: OZAKI_PAIR_TILE_ROWS_DEFAULT,
+            reduce_pass: 0,
+            _pad: 0,
+        };
+        let feats = [1.0_f32; 8];
+        let tgts = [0.5_f32; 4];
+        let scales = [[1.0_f32, 1.0_f32]; 3];
+        // Validation errors on ozaki_gram_rhs_i32
+        assert!(
+            gpu.ozaki_gram_rhs_i32(&OzakiGramInput {
+                uniforms: OzakiGramUniforms {
+                    num_frames: 0,
+                    ..u_oz
+                },
+                features: &[],
+                targets: &[],
+                col_scales: &scales,
+                seed_buckets: None,
+            })
+            .is_err()
+        );
+        assert!(
+            gpu.ozaki_gram_rhs_i32(&OzakiGramInput {
+                uniforms: u_oz,
+                features: &feats[..2],
+                targets: &tgts,
+                col_scales: &scales,
+                seed_buckets: None,
+            })
+            .is_err()
+        );
+        assert!(
+            gpu.ozaki_gram_rhs_i32(&OzakiGramInput {
+                uniforms: u_oz,
+                features: &feats,
+                targets: &tgts[..1],
+                col_scales: &scales,
+                seed_buckets: None,
+            })
+            .is_err()
+        );
+        assert!(
+            gpu.ozaki_gram_rhs_i32(&OzakiGramInput {
+                uniforms: u_oz,
+                features: &feats,
+                targets: &tgts,
+                col_scales: &scales[..1],
+                seed_buckets: None,
+            })
+            .is_err()
+        );
+        assert!(
+            gpu.ozaki_gram_rhs_i32(&OzakiGramInput {
+                uniforms: u_oz,
+                features: &feats,
+                targets: &tgts,
+                col_scales: &scales,
+                seed_buckets: Some(&[0_i32; 2]),
+            })
+            .is_err()
+        );
+        // Pass-0 + Pass-1 with seed_buckets
+        let p0 = gpu
+            .ozaki_gram_rhs_i32(&OzakiGramInput {
+                uniforms: u_oz,
+                features: &feats,
+                targets: &tgts,
+                col_scales: &scales,
+                seed_buckets: None,
+            })
+            .unwrap();
+        let p1 = gpu
+            .ozaki_gram_rhs_i32(&OzakiGramInput {
+                uniforms: OzakiGramUniforms {
+                    reduce_pass: 1,
+                    ..u_oz
+                },
+                features: &feats,
+                targets: &tgts,
+                col_scales: &scales,
+                seed_buckets: Some(&p0.ozaki_buckets),
+            })
+            .unwrap();
+        assert_eq!(p1.num_pairs, p0.num_pairs);
+
+        // Validation errors + multi-batch streaming (> 4096 frames) on ozaki_gram_rhs_split64
+        assert!(
+            gpu.ozaki_gram_rhs_split64(&[], &[], 0, 2, 0, &scales)
+                .is_err()
+        );
+        assert!(
+            gpu.ozaki_gram_rhs_split64(&feats[..2], &tgts, 4, 2, 1, &scales)
+                .is_err()
+        );
+        let n_mb = OZAKI_MAX_BATCH_CHUNKS * GPU_OZAKI_MAX_CHUNK_LEN + 256;
+        let f_mb: Vec<f32> = (0..2 * n_mb)
+            .map(|i| 0.5 * ((i as f32) * 0.013).sin())
+            .collect();
+        let t_mb: Vec<f32> = (0..n_mb)
+            .map(|i| 0.3 * ((i as f32) * 0.019).cos())
+            .collect();
+        let cpu = CpuRunner::detect();
+        let gpu_mb = gpu
+            .ozaki_gram_rhs_split64(&f_mb, &t_mb, n_mb, 2, 1, &scales)
+            .unwrap();
+        let cpu_mb = cpu
+            .ozaki_gram_rhs_split64(&f_mb, &t_mb, n_mb, 2, 1, &scales)
+            .unwrap();
+        assert_eq!(gpu_mb.split64_words, cpu_mb.split64_words);
+
+        // Validation errors + AdamW + diag_precond on inner_opt_step
+        let u_opt = InnerOptUniforms {
+            num_params: 4,
+            history_m: 2,
+            step_idx: 1,
+            mode_flags: INNER_OPT_MODE_DIAG_PRECOND,
+            step_size: 0.1,
+            damping_lambda: 1.0e-4,
+            min_bound_eps: 1.0e-4,
+            grad_clip_norm: 0.0,
+        };
+        let bounds = [[-1.0_f32, 1.0, 1.0, f32::from_bits(COORD_TRANSFORM_FREE)]; 4];
+        let state = [[0.0_f32; 4]; 4];
+        assert!(
+            gpu.inner_opt_step(&InnerOptInput {
+                uniforms: InnerOptUniforms {
+                    num_params: 0,
+                    ..u_opt
+                },
+                num_candidates: 1,
+                theta: &[0.0; 4],
+                grad: &[0.0; 4],
+                param_bounds: &bounds,
+                lbfgs_s_y: &state,
+                search_dir: &[0.0; 4],
+                diag_precond: None,
+            })
+            .is_err()
+        );
+        assert!(
+            gpu.inner_opt_step(&InnerOptInput {
+                uniforms: u_opt,
+                num_candidates: 1,
+                theta: &[0.0; 2],
+                grad: &[0.0; 4],
+                param_bounds: &bounds,
+                lbfgs_s_y: &state,
+                search_dir: &[0.0; 4],
+                diag_precond: None,
+            })
+            .is_err()
+        );
+        assert!(
+            gpu.inner_opt_step(&InnerOptInput {
+                uniforms: u_opt,
+                num_candidates: 1,
+                theta: &[0.0; 4],
+                grad: &[0.0; 4],
+                param_bounds: &bounds,
+                lbfgs_s_y: &state,
+                search_dir: &[0.0; 4],
+                diag_precond: Some(&[1.0; 2]),
+            })
+            .is_err()
+        );
+        let adam = gpu
+            .inner_opt_step(&InnerOptInput {
+                uniforms: u_opt,
+                num_candidates: 1,
+                theta: &[0.25; 4],
+                grad: &[0.1; 4],
+                param_bounds: &bounds,
+                lbfgs_s_y: &state,
+                search_dir: &[0.0; 4],
+                diag_precond: Some(&[1.0; 4]),
+            })
+            .unwrap();
+        assert_eq!(adam.theta.len(), 4);
+    }
+}

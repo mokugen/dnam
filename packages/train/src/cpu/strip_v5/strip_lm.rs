@@ -675,5 +675,199 @@ mod tests {
             })
             .is_err()
         );
+        // Additional validation guards, L_modal stereo/mono/single-biquad, CELL_LM mod+ortho, and L4 terminal.
+        assert!(
+            run_strip_lm_fwd_cpu(&StripLmFwdInput {
+                uniforms: StripLmUniforms {
+                    stage_mode: STRIP_LM_STAGE_L_MODAL_AP + 1,
+                    ..u_st
+                },
+                inputs: &inp,
+                mod_inputs: &[],
+                stage_params: &p,
+                init_checkpoints: None,
+            })
+            .is_err()
+        );
+        assert!(
+            run_strip_lm_fwd_cpu(&StripLmFwdInput {
+                uniforms: u_st,
+                inputs: &inp[..4],
+                mod_inputs: &[],
+                stage_params: &p,
+                init_checkpoints: None,
+            })
+            .is_err()
+        );
+        assert!(
+            run_strip_lm_fwd_cpu(&StripLmFwdInput {
+                uniforms: StripLmUniforms {
+                    mode_flags: STRIP_LM_FLAG_HAS_MOD_INPUTS,
+                    ..u_st
+                },
+                inputs: &inp,
+                mod_inputs: &[],
+                stage_params: &p,
+                init_checkpoints: None,
+            })
+            .is_err()
+        );
+        assert!(
+            run_strip_lm_adj_cpu(&StripLmAdjInput {
+                uniforms: StripLmUniforms {
+                    num_frames: 0,
+                    ..u_st
+                },
+                inputs: &[],
+                mod_inputs: &[],
+                stage_params: &p,
+                tile_checkpoints: &[],
+                upstream_adjs: &[],
+                exit_state_adjs: None,
+            })
+            .is_err()
+        );
+        assert!(
+            run_strip_lm_adj_cpu(&StripLmAdjInput {
+                uniforms: StripLmUniforms {
+                    stage_mode: STRIP_LM_STAGE_L_MODAL_AP,
+                    ..u_st
+                },
+                inputs: &inp,
+                mod_inputs: &[],
+                stage_params: &p,
+                tile_checkpoints: &st.tile_checkpoints,
+                upstream_adjs: &[[0.0; 4]; 1500],
+                exit_state_adjs: None,
+            })
+            .is_err()
+        );
+
+        let n_sm = 16_usize;
+        let in_st = vec![[0.25_f32, -0.15, 0.3, -0.2]; n_sm * 2];
+        let in_mo = vec![[0.25_f32, -0.15, 0.3, -0.2]; n_sm];
+        let mod_st = vec![[0.1_f32, -0.05, 0.2, 0.0]; n_sm * 4];
+        let mod_mo = vec![[0.1_f32, -0.05, 0.2, 0.0]; n_sm * 2];
+        let init_c = [[0.02_f32; 4]; LM_CKPT_VEC4_STRIDE];
+        let exit_a = [[0.03_f32; 4]; 4];
+        p[lm_param_slots::W_G] = [0.2; 4];
+        p[lm_param_slots::W_P] = [0.15; 4];
+        p[lm_param_slots::W_K] = [0.1; 4];
+        p[lm_param_slots::MS_COUPLE] = [0.2, 0.0, 0.0, 0.0];
+
+        // CELL_LM stereo & mono with modulation + ortho taps + init/exit state overrides
+        for (is_mo, in_s, mod_s, up_len) in [
+            (false, &in_st[..], &mod_st[..], n_sm * 8),
+            (true, &in_mo[..], &mod_mo[..], n_sm * 4),
+        ] {
+            let flags = STRIP_LM_FLAG_HAS_MOD_INPUTS
+                | STRIP_LM_FLAG_EMIT_ORTHO_TAPS
+                | if is_mo { STRIP_LM_FLAG_MONO_4LANE } else { 0 };
+            let u_cell = StripLmUniforms {
+                num_frames: n_sm as u32,
+                num_tiles: 1,
+                num_strips: 1,
+                num_stems: 1,
+                tile_start: 0,
+                pass_mode: 0,
+                stage_mode: crate::gpu::abi::STRIP_LM_STAGE_CELL_LM,
+                mode_flags: flags,
+            };
+            let f = run_strip_lm_fwd_cpu(&StripLmFwdInput {
+                uniforms: u_cell,
+                inputs: in_s,
+                mod_inputs: mod_s,
+                stage_params: &p,
+                init_checkpoints: Some(&init_c),
+            })
+            .unwrap();
+            let a = run_strip_lm_adj_cpu(&StripLmAdjInput {
+                uniforms: u_cell,
+                inputs: in_s,
+                mod_inputs: mod_s,
+                stage_params: &p,
+                tile_checkpoints: &f.tile_checkpoints,
+                upstream_adjs: &vec![[0.1_f32; 4]; up_len],
+                exit_state_adjs: Some(&exit_a),
+            })
+            .unwrap();
+            assert!(!a.downstream_adjs.is_empty());
+        }
+
+        // L4 terminal stereo & mono
+        for (is_mo, in_s, up_len) in [(false, &in_st[..], n_sm * 6), (true, &in_mo[..], n_sm * 3)] {
+            let u_l4 = StripLmUniforms {
+                num_frames: n_sm as u32,
+                num_tiles: 1,
+                num_strips: 1,
+                num_stems: 1,
+                tile_start: 0,
+                pass_mode: 0,
+                stage_mode: STRIP_LM_STAGE_L4_TERMINAL,
+                mode_flags: if is_mo { STRIP_LM_FLAG_MONO_4LANE } else { 0 },
+            };
+            let f = run_strip_lm_fwd_cpu(&StripLmFwdInput {
+                uniforms: u_l4,
+                inputs: in_s,
+                mod_inputs: &[],
+                stage_params: &p,
+                init_checkpoints: None,
+            })
+            .unwrap();
+            let a = run_strip_lm_adj_cpu(&StripLmAdjInput {
+                uniforms: u_l4,
+                inputs: in_s,
+                mod_inputs: &[],
+                stage_params: &p,
+                tile_checkpoints: &f.tile_checkpoints,
+                upstream_adjs: &vec![[0.1_f32; 4]; up_len],
+                exit_state_adjs: None,
+            })
+            .unwrap();
+            assert!(!a.downstream_adjs.is_empty());
+        }
+
+        // L_modal AP-chain stereo & mono (full 4-biquad and single-biquad mode)
+        for flags in [
+            0_u32,
+            STRIP_LM_FLAG_MONO_4LANE,
+            crate::gpu::abi::STRIP_LM_FLAG_MODAL_SINGLE_BIQUAD,
+        ] {
+            let u_mod = StripLmUniforms {
+                num_frames: n_sm as u32,
+                num_tiles: 1,
+                num_strips: 1,
+                num_stems: 1,
+                tile_start: 0,
+                pass_mode: 0,
+                stage_mode: STRIP_LM_STAGE_L_MODAL_AP,
+                mode_flags: flags,
+            };
+            let f = run_strip_lm_fwd_cpu(&StripLmFwdInput {
+                uniforms: u_mod,
+                inputs: &in_mo,
+                mod_inputs: &[],
+                stage_params: &p,
+                init_checkpoints: None,
+            })
+            .unwrap();
+            let up_len = n_sm
+                * (if (flags & STRIP_LM_FLAG_MONO_4LANE) != 0 {
+                    2
+                } else {
+                    4
+                } + 1);
+            let a = run_strip_lm_adj_cpu(&StripLmAdjInput {
+                uniforms: u_mod,
+                inputs: &in_mo,
+                mod_inputs: &[],
+                stage_params: &p,
+                tile_checkpoints: &f.tile_checkpoints,
+                upstream_adjs: &vec![[0.1_f32; 4]; up_len],
+                exit_state_adjs: Some(&exit_a),
+            })
+            .unwrap();
+            assert_eq!(a.downstream_adjs.len(), n_sm);
+        }
     }
 }
