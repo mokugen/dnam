@@ -87,17 +87,15 @@ impl<V: KernelVec4> TptSvfLtvParams4<V> {
     }
 }
 
-/// Evaluates audio-rate LTV `TPT-SVF` coefficients `(a1, a2, a3, k_eff, 2*k_eff)` from causal
-/// envelope `e_prev` and pooled `P` carrier `p_carrier` (`0 FDIV`, `0 libm`, unconditionally
-/// passive `||A_tpt||_2 <= 1`; `ref[dsp.op-m.recurrence.symplectic]`).
+/// Evaluates audio-rate LTV `TPT-SVF` coefficients assuming `p` is already
+/// [`TptSvfLtvParams4::clamped`] (`0-ULP` identical to [`eval_tpt_svf_ltv_coeffs_vec4`]).
 #[inline(always)]
 #[must_use]
-pub fn eval_tpt_svf_ltv_coeffs_vec4<V: KernelVec4>(
-    params: &TptSvfLtvParams4<V>,
+pub(crate) fn eval_tpt_svf_ltv_coeffs_preclamped_vec4<V: KernelVec4>(
+    p: &TptSvfLtvParams4<V>,
     e_prev: V,
     p_carrier: V,
 ) -> TptSvfCoeffs4<V> {
-    let p = params.clamped();
     let zero = V::zero();
     let max_mod = V::splat(MAX_LTV_MOD_INPUT);
     let neg_max_mod = V::splat(-MAX_LTV_MOD_INPUT);
@@ -117,6 +115,20 @@ pub fn eval_tpt_svf_ltv_coeffs_vec4<V: KernelVec4>(
         .fma(p.w_k, e_pos)
         .clamp(zero, V::splat(MAX_LTV_TPT_K_EFF));
     TptSvfCoeffs4::from_gk(g_eff, k_eff)
+}
+
+/// Evaluates audio-rate LTV `TPT-SVF` coefficients `(a1, a2, a3, k_eff, 2*k_eff)` from causal
+/// envelope `e_prev` and pooled `P` carrier `p_carrier` (`0 FDIV`, `0 libm`, unconditionally
+/// passive `||A_tpt||_2 <= 1`; `ref[dsp.op-m.recurrence.symplectic]`).
+#[inline(always)]
+#[must_use]
+pub fn eval_tpt_svf_ltv_coeffs_vec4<V: KernelVec4>(
+    params: &TptSvfLtvParams4<V>,
+    e_prev: V,
+    p_carrier: V,
+) -> TptSvfCoeffs4<V> {
+    let p = params.clamped();
+    eval_tpt_svf_ltv_coeffs_preclamped_vec4(&p, e_prev, p_carrier)
 }
 
 /// Advances 4 unified LTV `TPT-SVF` modes in a `KernelVec4` register

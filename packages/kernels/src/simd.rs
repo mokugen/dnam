@@ -55,8 +55,8 @@ pub use fp16::{
 pub use gpu_vec4::GpuVec4;
 pub use log_vca::{
     FAST_LOG2_CEIL, FAST_LOG2_FLOOR, LOG_VCA_MAX_C_KNEE, LOG_VCA_MAX_ENV, LOG_VCA_MAX_OCT,
-    LOG_VCA_MIN_C_KNEE, LOG_VCA_MIN_OCT, UnifiedLogKneeVcaParams,
-    apply_stereo_log_knee_vca_stereo8, eval_unified_log_knee_vca_f32,
+    LOG_VCA_MIN_C_KNEE, LOG_VCA_MIN_OCT, LOG2_MINIMAX_A0, LOG2_MINIMAX_A1, LOG2_MINIMAX_A2,
+    UnifiedLogKneeVcaParams, apply_stereo_log_knee_vca_stereo8, eval_unified_log_knee_vca_f32,
     eval_unified_log_knee_vca_vec4, exp2_clamped5_f32, fast_log2_f32, fast_log2_vec4,
 };
 pub use op_constants::{
@@ -568,6 +568,19 @@ pub trait KernelVec4: Copy + Clone + core::fmt::Debug + Send + Sync + 'static {
     fn exp2_clamped16(self) -> Self {
         self.clamp(Self::splat(-16.0), Self::splat(16.0))
             .exp2_from_clamped()
+    }
+
+    /// Constrained degree-4 minimax IEEE-754 `log2` across 4 lanes (`0-ULP` parity with
+    /// [`fast_log2_f32`]; overridden by hardware SIMD backends; `ref[dsp.op-n.polyadaa.midpoint]`).
+    #[inline(always)]
+    fn fast_log2(self) -> Self {
+        let lanes = self.to_array();
+        Self::from_array([
+            fast_log2_f32(lanes[0]),
+            fast_log2_f32(lanes[1]),
+            fast_log2_f32(lanes[2]),
+            fast_log2_f32(lanes[3]),
+        ])
     }
 }
 

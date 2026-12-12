@@ -92,15 +92,15 @@ impl<V: KernelVec4> UnifiedLogKneeVcaParamsVec4<V> {
     }
 }
 
-/// Evaluates per-lane bidirectional `0-FDIV` `UnifiedLogKneeVca` across 4 SIMD lanes
-/// (`0-ULP` parity with [`crate::simd::eval_unified_log_knee_vca_vec4`] when splatted).
+/// Evaluates per-lane bidirectional `0-FDIV` `UnifiedLogKneeVca` assuming `p` is already
+/// [`UnifiedLogKneeVcaParamsVec4::clamped`] (`0-ULP` identical to
+/// [`eval_unified_log_knee_vca_lanes_vec4`]).
 #[inline(always)]
 #[must_use]
-pub fn eval_unified_log_knee_vca_lanes_vec4<V: KernelVec4>(
+pub(crate) fn eval_unified_log_knee_vca_lanes_preclamped_vec4<V: KernelVec4>(
     e: V,
-    params: &UnifiedLogKneeVcaParamsVec4<V>,
+    p: &UnifiedLogKneeVcaParamsVec4<V>,
 ) -> V {
-    let p = params.clamped();
     let zero = V::zero();
     let e_clean = e.max(zero).min(V::splat(LOG_VCA_MAX_ENV));
     let e_excess = e_clean.sub(p.theta_lin).max(zero).add(p.c_knee);
@@ -110,6 +110,18 @@ pub fn eval_unified_log_knee_vca_lanes_vec4<V: KernelVec4>(
         .fms(p.slope, excess_oct)
         .clamp(V::splat(LOG_VCA_MIN_OCT), V::splat(LOG_VCA_MAX_OCT));
     exp_arg.exp2_from_clamped()
+}
+
+/// Evaluates per-lane bidirectional `0-FDIV` `UnifiedLogKneeVca` across 4 SIMD lanes
+/// (`0-ULP` parity with [`crate::simd::eval_unified_log_knee_vca_vec4`] when splatted).
+#[inline(always)]
+#[must_use]
+pub fn eval_unified_log_knee_vca_lanes_vec4<V: KernelVec4>(
+    e: V,
+    params: &UnifiedLogKneeVcaParamsVec4<V>,
+) -> V {
+    let p = params.clamped();
+    eval_unified_log_knee_vca_lanes_preclamped_vec4(e, &p)
 }
 
 /// Evaluates per-lane bidirectional `0-FDIV` `UnifiedLogKneeVca` across an 8-lane `StereoVec8`.
@@ -177,14 +189,14 @@ impl<V: KernelVec4> DynDParams4<V> {
     }
 }
 
-/// Evaluates even-symmetric $C^2$ full-wave soft rectification `soft_rect(u) + soft_rect(-u)`
-/// (`0-ULP` `+0.0` at `u == ±0.0`, `0-ULP` Mechanism A2 even symmetry, zero `FDIV`/`FSQRT`).
+/// Evaluates even-symmetric $C^2$ full-wave soft rectification `soft_rect(|u|)` (`0-ULP`
+/// identical to `soft_rect(u) + soft_rect(-u)` because `soft_rect(z) == +0.0` for all `z <= 0`,
+/// `0-ULP` `+0.0` at `u == ±0.0`, `0-ULP` Mechanism A2 even symmetry, zero `FDIV`/`FSQRT`).
 #[inline(always)]
 #[must_use]
 pub fn smooth_full_wave_rect_vec4<V: KernelVec4>(u: V) -> V {
-    let (pos, _) = soft_rect_quartic_vec4(u);
-    let (neg, _) = soft_rect_quartic_vec4(u.neg());
-    pos.add(neg).flush_recursive_state()
+    let (rect, _) = soft_rect_quartic_vec4(u.abs());
+    rect.flush_recursive_state()
 }
 
 /// Steps 4 mono `KernelVec4` Atom `D` lanes, updating `e_state` and returning `(d_out, e_new)`

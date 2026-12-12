@@ -17,8 +17,9 @@ pub use alg_adaa::{
     scrub_clamped_alg_endpoint_vec4,
 };
 pub(crate) use alg_adaa::{
-    eval_alg_adaa1_with_wavefolder_from_eps_stereo8,
+    eval_alg_adaa1_with_wavefolder_cached_vec4, eval_alg_adaa1_with_wavefolder_from_eps_stereo8,
     eval_alg_adaa1_with_wavefolder_pair_from_eps_stereo8, prepare_alg_adaa1_endpoint_pair_stereo8,
+    prepare_alg_adaa1_endpoint_vec4,
 };
 pub use wavefolder::{
     QuadratureHysteresis2D, eval_c2_wavefolder_adaa_stereo8, eval_c2_wavefolder_adaa_vec4,
@@ -71,14 +72,12 @@ pub(super) struct SegmentGeom4<V: KernelVec4> {
 
 impl<V: KernelVec4> SegmentGeom4<V> {
     #[inline(always)]
-    pub(super) fn from_endpoints(u_prev: V, u_curr: V) -> Self {
+    pub(super) fn from_scrubbed_endpoints(u0: V, u1: V) -> Self {
         let neg_one = V::splat(-1.0);
         let one = V::splat(1.0);
         let half = V::splat(0.5);
         let zero = V::zero();
 
-        let u0 = scrub_endpoint_vec4(u_prev);
-        let u1 = scrub_endpoint_vec4(u_curr);
         let lower = u0.min(u1);
         let upper = u0.max(u1);
         let clamped_lower = lower.clamp(neg_one, one);
@@ -101,6 +100,13 @@ impl<V: KernelVec4> SegmentGeom4<V> {
             distance,
             max_abs,
         }
+    }
+
+    #[inline(always)]
+    pub(super) fn from_endpoints(u_prev: V, u_curr: V) -> Self {
+        let u0 = scrub_endpoint_vec4(u_prev);
+        let u1 = scrub_endpoint_vec4(u_curr);
+        Self::from_scrubbed_endpoints(u0, u1)
     }
 }
 

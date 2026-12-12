@@ -31,9 +31,9 @@ pub const FAST_LOG2_CEIL: f32 = 128.0;
 // Constrained degree-4 Chebyshev minimax coefficients for `log2(1 + f)` on `f in [0, 1)`
 // factored as `f + f * (1 - f) * (a0 + f * (a1 + f * a2))` (`<= 3.094e-4` oct / `0.00186 dB`,
 // exact `0.0` at powers of 2, `0-ULP` binade-continuous, `ref[dsp.op-n.polyadaa.midpoint]`).
-const LOG2_MINIMAX_A0: f32 = 0.440_780_8;
-const LOG2_MINIMAX_A1: f32 = -0.242_669_46;
-const LOG2_MINIMAX_A2: f32 = 0.081_615_74;
+pub const LOG2_MINIMAX_A0: f32 = 0.440_780_8;
+pub const LOG2_MINIMAX_A1: f32 = -0.242_669_46;
+pub const LOG2_MINIMAX_A2: f32 = 0.081_615_74;
 
 const fn const_fast_log2_unit_frac(f: f32) -> f32 {
     let poly = LOG2_MINIMAX_A0 + f * (LOG2_MINIMAX_A1 + f * LOG2_MINIMAX_A2);
@@ -94,13 +94,7 @@ pub fn fast_log2_f32(x: f32) -> f32 {
 #[inline(always)]
 #[must_use]
 pub fn fast_log2_vec4<V: KernelVec4>(x: V) -> V {
-    let lanes = x.to_array();
-    V::from_array([
-        fast_log2_f32(lanes[0]),
-        fast_log2_f32(lanes[1]),
-        fast_log2_f32(lanes[2]),
-        fast_log2_f32(lanes[3]),
-    ])
+    x.fast_log2()
 }
 
 /// Evaluates `2^clamp(x, -5.0, 5.0)` in pure IEEE-754 `f32` (`< 2.5e-7`, `0-ULP` `1.0` at `0.0`,

@@ -492,6 +492,90 @@ pub(crate) fn eval_alg_adaa1_with_wavefolder_from_eps_stereo8<S: StereoVec8>(
     finish_alg_adaa1_wf_segment_stereo8(prev, curr, inv_sum, wf_mix_h, one_minus_wf_h, wf_zero)
 }
 
+/// Cached 4-lane mono `AlgADAA1(0.5)` endpoint registers avoiding redundant `rsqrt_pos_nr3` /
+/// `rcp_ge1_nr3` across consecutive subsamples (`0-ULP` parity with [`eval_alg_adaa1_with_wavefolder_vec4`]).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) struct AlgAdaa1EndpointVec4<V: KernelVec4> {
+    pub(crate) r: V,
+    pub(crate) inv_s: V,
+    pub(crate) s: V,
+    pub(crate) t: V,
+}
+
+#[inline(always)]
+#[must_use]
+pub(crate) fn prepare_alg_adaa1_endpoint_vec4<V: KernelVec4>(r: V) -> AlgAdaa1EndpointVec4<V> {
+    let one = V::splat(1.0);
+    let r_n = scrub_clamped_alg_endpoint_vec4(r);
+    let rn2 = r_n.mul(r_n);
+    let q_n = one.add(rn2);
+    let inv_s = q_n.rsqrt_pos_nr3();
+    let s = q_n.mul(inv_s);
+    let t = rn2.mul(s.add(one).rcp_ge1_nr3());
+    AlgAdaa1EndpointVec4 {
+        r: r_n,
+        inv_s,
+        s,
+        t,
+    }
+}
+
+#[inline(always)]
+#[must_use]
+pub(crate) fn eval_alg_adaa1_with_wavefolder_cached_vec4<V: KernelVec4>(
+    prev: AlgAdaa1EndpointVec4<V>,
+    r_curr: V,
+    wf_mix: V,
+    one_minus_wf: V,
+    wf_zero: bool,
+) -> (V, V, AlgAdaa1EndpointVec4<V>) {
+    let zero = V::zero();
+    let half = V::splat(0.5);
+    let one = V::splat(1.0);
+    let neg_one = V::splat(-1.0);
+    let two = V::splat(2.0);
+
+    let curr = prepare_alg_adaa1_endpoint_vec4(r_curr);
+    let r_n = curr.r;
+    let r_p = prev.r;
+    let inv_s_n = curr.inv_s;
+    let inv_s_p = prev.inv_s;
+    let inv_sum = curr.s.add(prev.s).rcp_ge1_nr3();
+
+    let raw_odd = r_n
+        .add(r_p)
+        .mul(inv_sum)
+        .mul(one.fma(half, inv_s_n.mul(inv_s_p)));
+
+    let t_sum = curr.t.add(prev.t);
+    let t_prod = curr.t.mul(prev.t);
+    let even_num = two
+        .mul(t_sum)
+        .add(t_sum.mul(t_sum))
+        .add(t_prod.mul(one.add(t_sum)))
+        .add(r_n.mul(r_p));
+    let raw_even = even_num.mul(inv_sum).mul(inv_s_n).mul(inv_s_p);
+
+    let max_abs = r_p.abs().max(r_n.abs());
+    let alg_odd = V::select_le(max_abs, zero, zero, raw_odd.clamp(neg_one, one)).add(zero);
+    let alg_even = V::select_le(max_abs, zero, zero, raw_even.clamp(zero, one)).add(zero);
+    if wf_zero {
+        return (alg_odd, alg_even, curr);
+    }
+
+    let geom = SegmentGeom4::from_scrubbed_endpoints(r_p, r_n);
+    let wf_odd_int =
+        wavefolder::eval_c2_wf_odd_interior_vec4(geom.m, geom.m2, geom.d2, geom.max_abs);
+    let wf_odd = if all_lanes_le_one_vec4(geom.max_abs) {
+        wf_odd_int
+    } else {
+        let inv = geom.distance.rcp_pos_nr2();
+        wavefolder::finish_c2_wf_odd_rail_crossing_vec4(&geom, wf_odd_int, inv)
+    };
+    let mixed_odd = alg_odd.mul(one_minus_wf).fma(wf_mix, wf_odd).add(zero);
+    (mixed_odd, alg_even, curr)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

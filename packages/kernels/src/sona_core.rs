@@ -96,10 +96,11 @@ pub use strip::{
     eval_shape_s_step_adjoint, eval_strip_v5_step_adjoint_stereo8,
     eval_unified_log_knee_vca_lanes_stereo8, eval_unified_log_knee_vca_lanes_vec4,
     project_mono_strip_input_vec4, project_ms_strip_input_stereo8, run_dyn_d_adjoint_scan_tile,
-    run_dyn_d_forward_scan_tile, run_strip_v5_chunk_mono4, run_strip_v5_chunk_stereo8,
-    smooth_full_wave_rect_vec4, step_dyn_d_stereo8, step_dyn_d_vec4, step_mix_m_stereo8,
-    step_mix_m_vec4, step_shape_s_master4x_stereo8, step_shape_s_master4x_vec4,
-    step_shape_s_stereo8, step_shape_s_vec4, step_strip_v5_mono4, step_strip_v5_stereo8,
+    run_dyn_d_forward_scan_tile, run_strip_v5_chunk_mono4, run_strip_v5_chunk_mono4_d0_sum,
+    run_strip_v5_chunk_stereo8, run_strip_v5_chunk_stereo8_d0_sum, smooth_full_wave_rect_vec4,
+    step_dyn_d_stereo8, step_dyn_d_vec4, step_mix_m_stereo8, step_mix_m_vec4,
+    step_shape_s_master4x_stereo8, step_shape_s_master4x_vec4, step_shape_s_stereo8,
+    step_shape_s_vec4, step_strip_v5_mono4, step_strip_v5_stereo8,
 };
 pub use tpt_svf::{
     AP_MODAL_BANK_BIQUADS, ApModalBank8, FrontSvfPreBankHoisted, L_MODAL_MAX_K, L_MODAL_MIN_K,

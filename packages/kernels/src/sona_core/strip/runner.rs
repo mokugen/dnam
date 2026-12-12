@@ -7,6 +7,8 @@
 //! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, zero `FDIV`/`FSQRT`/`IDIV`/`libm`, and
 //! `spirv-unknown-naga-wgsl`-clean.
 
+mod chunk_fast;
+mod chunk_fast_mono;
 pub mod types;
 
 pub use types::{
@@ -227,7 +229,7 @@ pub fn step_strip_v5_mono4<V: KernelVec4>(
 }
 
 /// Strip-Major register-pinned micro-chunk runner across `M` core subsamples (`M = 4` @ `1x`,
-/// `M = 8` @ `Live 2x`, `M = 16` @ `Master 4x`), pinning `StripHotStateStereo8` in local registers
+/// `M = 8` @ `Live 2x`, `M = 16` @ `Master 4x`), pinning each stage's state in local registers
 /// across all `M` subsamples and writing back once (`ref[dsp.op-n.core.stereo-simd]`).
 #[inline]
 #[must_use]
@@ -240,30 +242,41 @@ pub fn run_strip_v5_chunk_stereo8<S: StereoVec8, const M: usize>(
     master_box2: Option<&mut StripMasterBox2StateStereo8<S>>,
     params: &StripParamsV5<S::Half>,
 ) -> ([[f32; 2]; M], S::Half) {
-    let mut local_st = *state;
-    let mut local_b2 = master_box2.as_deref().copied();
-    let mut out = [[0.0_f32; 2]; M];
-    let mut last_d0 = S::Half::zero();
-    let mut m = 0_usize;
-    while m < M {
-        let step = step_strip_v5_stereo8(
-            u_lr[m],
-            p_carrier[m],
-            node1_inject[m],
-            mode,
-            &mut local_st,
-            local_b2.as_mut(),
-            params,
-        );
-        out[m] = step.out;
-        last_d0 = step.d0_sym_env;
-        m += 1;
-    }
-    *state = local_st;
-    if let (Some(dst), Some(src)) = (master_box2, local_b2) {
-        *dst = src;
-    }
+    let (out, last_d0, _) = chunk_fast::run_strip_v5_chunk_stereo8_inner(
+        u_lr,
+        p_carrier,
+        node1_inject,
+        mode,
+        state,
+        master_box2,
+        params,
+    );
     (out, last_d0)
+}
+
+/// Stage-Major register-pinned stereo micro-chunk runner returning `(out, sum_d0_sym_env)` for
+/// `Strip 0` CIC envelope accumulation (`0-ULP` parity with `M` sequential [`step_strip_v5_stereo8`]).
+#[inline]
+#[must_use]
+pub fn run_strip_v5_chunk_stereo8_d0_sum<S: StereoVec8, const M: usize>(
+    u_lr: &[[f32; 2]; M],
+    p_carrier: &[S; M],
+    node1_inject: &[S; M],
+    mode: StripCoreMode,
+    state: &mut StripHotStateStereo8<S>,
+    master_box2: Option<&mut StripMasterBox2StateStereo8<S>>,
+    params: &StripParamsV5<S::Half>,
+) -> ([[f32; 2]; M], S::Half) {
+    let (out, _, sum_d0) = chunk_fast::run_strip_v5_chunk_stereo8_inner(
+        u_lr,
+        p_carrier,
+        node1_inject,
+        mode,
+        state,
+        master_box2,
+        params,
+    );
+    (out, sum_d0)
 }
 
 /// Strip-Major register-pinned 4-lane mono `1 -> 1` micro-chunk runner (`0-ULP` parity with
@@ -279,30 +292,41 @@ pub fn run_strip_v5_chunk_mono4<V: KernelVec4, const M: usize>(
     master_box2: Option<&mut StripMasterBox2StateMono4<V>>,
     params: &StripParamsV5<V>,
 ) -> ([f32; M], V) {
-    let mut local_st = *state;
-    let mut local_b2 = master_box2.as_deref().copied();
-    let mut out = [0.0_f32; M];
-    let mut last_d0 = V::zero();
-    let mut m = 0_usize;
-    while m < M {
-        let step = step_strip_v5_mono4(
-            u[m],
-            p_carrier[m],
-            node1_inject[m],
-            mode,
-            &mut local_st,
-            local_b2.as_mut(),
-            params,
-        );
-        out[m] = step.out;
-        last_d0 = step.d0_env;
-        m += 1;
-    }
-    *state = local_st;
-    if let (Some(dst), Some(src)) = (master_box2, local_b2) {
-        *dst = src;
-    }
+    let (out, last_d0, _) = chunk_fast_mono::run_strip_v5_chunk_mono4_inner(
+        u,
+        p_carrier,
+        node1_inject,
+        mode,
+        state,
+        master_box2,
+        params,
+    );
     (out, last_d0)
+}
+
+/// Stage-Major register-pinned mono micro-chunk runner returning `(out, sum_d0_env)` for
+/// `Strip 0` CIC envelope accumulation (`0-ULP` parity with `M` sequential [`step_strip_v5_mono4`]).
+#[inline]
+#[must_use]
+pub fn run_strip_v5_chunk_mono4_d0_sum<V: KernelVec4, const M: usize>(
+    u: &[f32; M],
+    p_carrier: &[V; M],
+    node1_inject: &[V; M],
+    mode: StripCoreMode,
+    state: &mut StripHotStateMono4<V>,
+    master_box2: Option<&mut StripMasterBox2StateMono4<V>>,
+    params: &StripParamsV5<V>,
+) -> ([f32; M], V) {
+    let (out, _, sum_d0) = chunk_fast_mono::run_strip_v5_chunk_mono4_inner(
+        u,
+        p_carrier,
+        node1_inject,
+        mode,
+        state,
+        master_box2,
+        params,
+    );
+    (out, sum_d0)
 }
 
 #[cfg(test)]
