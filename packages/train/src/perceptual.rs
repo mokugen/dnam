@@ -1,9 +1,8 @@
-//! SONA v4.0 Unified Auditory Target Fidelity (`8-Domain UATT`), Shared Paired Real-FFT
+//! SONA v5.0 Unified Auditory Target Fidelity (`8-Domain UATT`), Shared Paired Real-FFT
 //! Minimum-Phase 36-Band ERBlet Tight Frame, `5-View` Multi-Register Asymmetry, `#1 2D-RBA`,
 //! `#3 EnvOT` / `TF-Sinkhorn`, and `R = 3` Repeatability Baselines
 //! (`ref[qual.uatt.erblet-frame]`, `ref[qual.uatt.repeatability]`, `ref[qual.uatt.eight-domains]`).
 
-pub mod contrastive_film;
 pub mod env_ot;
 pub mod erblet;
 pub mod loss;
