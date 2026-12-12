@@ -1,0 +1,142 @@
+---
+id: ADR-0030
+title: "SONA v5.0 Seven-Atom Interleaved Audio Modeling Architecture"
+status: accepted
+supersedes:
+  - ADR-0024
+  - ADR-0025
+  - ADR-0028
+  - ADR-0029
+superseded_by: null
+specs:
+  - docs/specs/architecture/sona_architecture.md
+  - docs/specs/architecture/psychoacoustic_quality_and_tiers.md
+  - docs/specs/containers/dnam_binary_format.md
+  - docs/specs/containers/project_container_format.md
+  - docs/specs/dsp/op_n_paralru_and_polyadaa.md
+  - docs/specs/dsp/op_m_modal_kautz.md
+  - docs/specs/dsp/op_t_transport.md
+  - docs/specs/dsp/parametric_control_bus.md
+  - docs/specs/dsp/router_and_crossbar_topology.md
+  - docs/specs/training/webgpu_and_varpro_solver.md
+  - docs/specs/training/capture_and_alignment.md
+  - docs/specs/training/control_space_audit.md
+  - docs/specs/training/iterative_resume_and_caching.md
+  - docs/specs/security/watermarking_and_marketplace.md
+  - docs/specs/sdks/rust_sdk.md
+  - docs/specs/sdks/typescript_sdk.md
+requirements:
+  - REQ-1.1
+  - REQ-1.2
+  - REQ-1.3
+  - REQ-1.4
+  - REQ-1.5
+  - REQ-1.6
+  - REQ-1.7
+  - REQ-1.8
+  - REQ-1.9
+  - REQ-2.1
+  - REQ-2.2
+  - REQ-2.3
+  - REQ-2.4
+  - REQ-2.5
+  - REQ-3.1
+  - REQ-3.2
+  - REQ-3.3
+  - REQ-4.1
+  - REQ-4.2
+  - REQ-4.3
+  - REQ-5.1
+  - REQ-5.2
+  - REQ-5.3
+  - REQ-5.4
+  - REQ-5.5
+  - REQ-5.6
+  - REQ-6.1
+  - REQ-6.2
+  - REQ-6.3
+  - REQ-7.1
+  - REQ-7.2
+  - REQ-7.3
+  - REQ-7.4
+  - REQ-8.5
+  - REQ-8.7
+  - REQ-8.8
+---
+
+# ADR-0030: `SONA v5.0 Seven-Atom Interleaved Audio Modeling Architecture`
+
+> [!NOTE]
+> This MADR documents **why** DNAM adopts the SONA v5.0 seven-atom interleaved architecture (`{L, M, D, S}` homogeneous stream cells paired with `{T, P, Q}` pooled stage-addressable buses), continuous-time sample-rate-invariant `.dnam-bin` v5.0 wire arenas, unified `Arena 0` `D = 16` `ControlBus`, `HB31_LIVE` 2× oversampling, constructive wire-snapped strip boosting, and end-to-end differentiable `GRA(u)` hypernetwork co-training. Normative **"how"** contracts live in [`docs/specs/`](../index.md).
+
+---
+
+## 1. Context & Cross-Generational Post-Mortem
+
+Four prior DNAM architectural generations solved individual hardware or mathematical constraints while hitting structural expressiveness, cache, or optimization ceilings. Because no third-party `.dnam` containers exist in the wild, SONA v5.0 performs a clean container version cut (`version_major = 5, version_minor = 0`, retaining the `"sona"` FourCC) that synthesizes every verified strength while eliminating legacy mega-nodes, separate convolver silos, and redundant trainer scaffolding.
+
+| Prior Generation | Core Mechanism | Verified Strengths Preserved | Root Failure Mode or Ceiling |
+| :--- | :--- | :--- | :--- |
+| **Tri-Physics (`ADR-0001`)** | 12-layer dilated TCN + fixed bank | Physical operator decomposition | `229 KiB` hot state exceeded Cortex-A76 `64 KiB` L1D (`REQ-6.1`). |
+| **TORA Commuted-Volterra (`ADR-0002`, `ADR-0017`)** | Fixed-drive Hammerstein + analytical `VarPro` | Convex `f64` `uplo = 'U'` `VarPro` & `STAT` | Single static stage could not cascade multiple nonlinear gain/EQ stages. |
+| **TORA Matryoshka-GRU (`ADR-0021`)** | Coupled 3-block GRU in registers | Register-pinned Matryoshka prefixes | Coupled GRU recurrence serialized WebGPU scans (`O(N)` vs `O(log₂ L)`). |
+| **SONA v3.0 / v4.0 (`ADR-0022`, `ADR-0024`–`0029`)** | `[FrontSVF] -> CoreQuad -> ModalConvolver + ErSparse -> Transport` | Passive ZDF `TPT-SVF`, `AlgADAA1`, `O(log₂ L)` scans, `8-Domain UATT`, `3 kHz` `ControlBus` | (1) `N`-last core lacked post-clip `L_4` tone and mid-strip cross-lane `M`; (2) `SensoryQuad`, `ModalConvolver`/`Kautz`, and `ErSparse` duplicated `L`/`D`/`T` physics; (3) `Live 2×` `HB15` rolled off `-2.251 dB @ 20 kHz` with `-18.3 dB` stopband; (4) split `Arena 0`/`Arena 3` `ControlBus` truncated `P = 16` rigs on `Lite` and left `1,984 B` unexecuted `w_ctrl` watermark placeholders; (5) joint 4-tier `PCGrad`/QAT + two-step `point_gn` suffered gauge jumps and `~158.5k` LOC trainer complexity. |
+
+---
+
+## 2. Decision & Counterexample Matrix
+
+SONA v5.0 replaces ad-hoc silos with a **complete seven-atom physical basis**: four homogeneous per-cell stream atoms (`L`, `M`, `D`, `S`) executed in fixed `[L -> M -> D -> S] × 4 + L_4` order over `StereoVec8` (`4L + 4R = 8` SIMD lanes per strip), coupled to three shared stage-addressable pooled bus atoms (`T`, `P`, `Q`) and a unified all-tier `Arena 0` `D = 16` `ControlBus`.
+
+| Architectural Decision & Spec Rules | Canonical SONA v5.0 Selection | Counterexample to Rejected / Legacy Formulation |
+| :--- | :--- | :--- |
+| **Seven-Atom Basis & Pure 2× Geometric Strip Scaling (`ref[arch.operators.tri-kernel]`, `ref[arch.tiers.arena-hierarchy]`)** | Homogeneous `[L -> M -> D -> S] × 4 + L_4` strips over `StereoVec8` (`4L + 4R = 8` lanes/strip) scaled at `[1, 2, 4, 8]` strips (`8 / 16 / 32 / 64` active stereo lanes; `26 / 50 / 98 / 194 ≤ 256` convex `VarPro`/`STAT` columns; `3,904 / 6,400 / 11,008 / 19,008 B` Live 2× hot L1D inside `4,608 / 8,192 / 16,384 / 32,768 B` ceilings; `4,096 B` `L+M` and `2,064 B` `D+S` WebGPU SRAM). | Coupled fat `4L–3N` mega-nodes without cross-lane `M` cannot synthesize bi-amp split-and-recombine or diode-bridge cross-products (`(a+b)² - (a-b)² = 4ab`, where 1 strip via `M_0 -> S_0` drops ESR from `0.00` to `-24.84 dB`) and inflate WebGPU SRAM `3×` (`12,288 B` vs `4,096 B`). Narrow `W = 1..2` strips waste `50–75%` of `AVX2` and dual-pipe Cortex-A76 NEON lanes. |
+| **Homogeneous Fixed `[L -> M -> D -> S]` Cell Order & Mid/Side Entry (`ref[dsp.core.matryoshka-cascade]`)** | Every cell executes identical `[L -> M -> D -> S]` order with exact continuous identity (`L = I`, `M = I`, `D = I`, `S = +0.25`-sample wire), entered via voltage-normalized Mid/Side projection `x_{0,L/R} = w_{in,mid}[4] * u_mid ± w_{in,side}[4] * u_side` (`16 B` `fp16`/strip, `0.000000 ULP` `REQ-7.4` `1→1` / `1→2` / centered `2→2` parity). | Runtime-permuted or alternating heterogeneous cell orders break fused `L+M` (`4,096 B`) and `D+S` (`2,064 B`) WebGPU workgroup passes and branch-mispredict inside `48 kHz` SIMD loops. |
+| **Unified Orthogonal `{L, M, D, S}` Stream Atoms (`ref[dsp.op-n.commuted.dc-equilibrium]`, `ref[dsp.op-m.recurrence.symplectic]`)** | Stateless `4×4` contractive mixer `M_c` (`0 B` state); 1-pole ballistic/signed-flux dynamic atom `D_c` (`0` fractional delay, `stereo_link ∈ [0, 1]`, bidirectional `0-FDIV` `UnifiedLogKneeVca` spanning compression `slope > 0` and gating `slope < 0`, `P -> D` AM/ring-mod, zero-at-silence `b_dyn * e`, causal `e_c -> L_{c+1}` `(g_oct, k_damp)` modulation, stereo-symmetric `0.5*(|e_{0,L}| + |e_{0,R}|)/(K_ctrl * m_core) -> q_env[0..4]`); pure static waveshaper `S_c` (`AlgADAA1` + `C²` wavefolder `wf_mix` at `0` cycles when `0`, `drive`, zero-DC `g_even`, delay-matched `lin_mix`, `b_0 = 0` `[STAB-ZERO-DC]`). | SONA v4's `SE-Rail`, `SensoryQuad`, `g_pre(v²)`, Block-0 `PHS`, and `hp_lp_pole` duplicated envelope dynamics across four incompatible sites; unifying into `D_c` achieves `-146.67 dB` ESR on 2-timescale `2 ms` grid-bias + `105 ms` B+ sag cascades (vs `-12.82 dB` without `D_0 -> S_0 -> L_1 -> D_1 -> S_1`) while eliminating `SensoryQuad` L1D overhead. |
+| **Unification of Modal Convolver into `[T, L]` & Cascaded Early Reflections (`ref[dsp.op-m.kautz.coupled-form]`, `ref[dsp.cabinet.fir-kautz-bank]`)** | Retire standalone `ModalConvolver`, bespoke `KautzStereoBank4`, and `ErSparse`. Realize the exact bilinear continuous-time Kautz orthonormal basis via `[8, 16, 24, 32]` All-Pass-Chained ZDF `TPT-SVF` `L_modal` (`u_{j+1} = u_j - 2 k_j v_{BP,j}`), absorb `[32, 48, 96, 128]`-tap monic early FIR (`k ≥ 1`) as `T_dense`, and cascade `[8, 16, 24, 32]` static `T_sparse` early reflections after `(I + T_dense + L_modal)` inside the single stage-addressable pooled Temporal Bus `T` (`Node 0 / 1 / 2`, `tau_fb ≥ 64` on `Node 1` with gated cold `2Ch` half-band `m_core× <-> 1×` crossing and load-time `D_node1` lag compensation). | Parallel `ErSparse` alongside the speaker cabinet could not apply cabinet modal ringing to `2.7..85 ms` room bounces without `400+` dense FIR taps; cascading `T_sparse_ER` after `s_cab = (I + T_dense + L_modal) * s_core + G_di * u_{1x}[n - PDC]` delivers `-58.20 dB` `PhaseLock` and `0.008 dB` `LTAS` on full cab-plus-room chains while also defining the exact `WDW` `PreSpatialCore` dry/wet boundary. |
+| **Pooled `P` & `Q` Buses (`ref[dsp.op-m.hilbert.lattice]`, `ref[dsp.op-n.bitcrusher.quantizer]`)** | Share one `328 B` Phase/Oscillator/Sub-Octave bus `P` clocked post-upsampler at `f_{s,core}` via bit-shift `inc_core = inc_1x >> log2(m_core)` (`0` `IDIV`) with `sub == 0` `"TSYN"` beat-phase lock to `1×` `T`/`q2` (`0-ULP` `Live <-> Master` LFO phase parity), and one `36 B` ZOH Track-and-Hold & Staircase Quantizer bus `Q` routable across `Node 0` / `Node 2`. | Duplicating `P` oscillators or `Q` ZOH clocks `24×` inside every stream cell wastes `> 8 KiB` of L1D state and breaks phase coherence across parallel strips. |
+| **Natural 4-`S` Exact Integer Core Delay & `HB31_LIVE` 2× Oversampling (`ref[arch.bounce.oversampling]`, `ref[dsp.crossbar.top-of-frame]`)** | Four `S_c` stages sum to `+1.000000` host sample at `m_core ∈ {2, 4}` (`+2.000000` at `m_core == 1`), aligning `L_4`'s 12 taps on an exact integer boundary (`0 B` completion state, `0.000 dB` `20 kHz` loss) and `L_2`'s 12 taps via exact integer registers (`z^-1@1x` / `z^-1@2x` / `z^-2@4x`) with delay-matched `lin_mix` (midpoint at `1×`/`2×`, exact `z^-1@4x` paired with `Box2(AlgADAA1)` at `4×`). `31`-tap equiripple Chebyshev `HB31_LIVE` (`304 B` `2Ch`, `±0.060 dB ≤ 20 kHz`, `-49.2 dB ≥ 28 kHz`) + `2Ch`/`1Ch` downsamplers + rate-aware `3`/`2`-microchunk `MasterCtrlDelayRingCold` lock `PDC = 16 / 16 / 2` (`Live`) and `38 / 32 / 2` (`Master`) across `44.1..96k / 176.4..192k / 352.8..384 kHz`. | 3-stage `ADAA1` half-sample completion filters suffered `-2.01 dB @ 20 kHz` droop; `> 4` serial `S` stages altered per-tier `PDC` breaking zero-latency tier switching (`REQ-5.4`); `HB15` rolled off `-2.251 dB @ 20 kHz` (`-18.3 dB @ 28 kHz`) forcing target-filter workarounds during training. `HB31_LIVE` matches `Master` `HB63` (`0.045 dB`) within `< 0.06 dB` (`REQ-5.5`). |
+| **Unified All-Tier `Arena 0` `D = 16` `ControlBus` & Continuous-Time Wire (`ref[dsp.ctrl.gra.rational-and-entmax]`, `ref[container.dnam.vm-binary]`)** | Unify `D = 16, H = 16, M = 16, R = 8` `ControlBus` in `Arena 0` across all 4 tiers (`REQ-5.6`), restoring cubic Lobatto `deg ≤ 3` + fail-closed `GRA_MAX_XI = 64` and emitting `81` micro-ramped targets (`84` SIMD floats: `stage_targets[32]`, `slot31_r`, `z_stage[16]` hoisted per `(cell, lane)` at `3 kHz`, unrotated `z_head[8]` + single cold `fp16` `W_ro_head[8][2][24]`, `g_strip[8]`, `op_t_q[16]`). Store physical continuous-time wire units hydrated once at load (`44.1..384 kHz`, cold `8×` `T_dense` Kaiser polyphase `≤ 1,024` taps & Schroeder scaling). Retain `f32` base `W_ro` (`192 B`/strip). Purge `CP1`/`ExactInt`/`"CEXT"`/`reserve_core`/`crossbar` overrides/`Arena3ControlBusWire`/dead `1,984 B` `w_ctrl`. | Truncating Lobatto to `deg ≤ 2` and `GRA_MAX_XI = 32` silently dropped controls `13..16` on 16-knob rigs; splitting `ControlBus` into `Arena 3` stripped control rank on `Lite` (`REQ-5.6`); `fp16`/Block-FP base `W_ro` lost `-4.13 dB` from collinear readout cancellation. |
+| **Live-Carrier Watermarks, `SO(4)`/`SO(8)` Buyer Gauge & `< 0.1 ms` `.dnam-prev` (`ref[sec.watermark.tardos-code]`, `ref[sec.preview.containment]`)** | Move Role B Tardos strictly onto live executed `W_ro`/`W_ro_head`/`GRA` weights (`≥ 2 × fp16_ulp`), pairing `0-ULP` signed-permutation strip-lane gauges with continuous `SO(4)`/`SO(8)` buyer gauge rotations across `z_head`/`W_ro_head` and `z_stage` (`≤ -110 dB` audio null, `REQ-8.5`). Synthesize `.dnam-prev` in `< 0.1 ms` via `Arena 0` `SO(4)` gauge + flat-magnitude `[1, -k, 1]` all-pass perturbation on `L_0..L_3` (`REQ-8.7`). | Unexecuted `w_ctrl` watermark placeholders in v4 allowed an attacker to zero `1,984 B` at `0.00 dB` audio cost, defeating forensic tracing. |
+| **4-Pillar Constructive Residual-Boosting + End-to-End `GRA(u)` Trainer (`ref[train.pipeline.backbone-trajectory-opt]`, `ref[train.pipeline.control-projection-fit]`)** | (1) Sequential Wire-Snapped Constructive Strip Boosting (`Lite -> Full -> Pro -> Ultra`, locking `Tier t - 1` at `fp16` so `Tier t` starts at `W_ro,t = 0` on wire residual `r_t = y - y_hat_{t-1,wire}` and cancels `fp16` quantization error via Empirical-Fisher `L-BFGS`/damped GN over `160..320` params); (2) `< 5 ms` `2,048`-bin ERB Vector Fitting + `DryGuide` Zone-0..3 & `36`-ERB (`2D-RBA`) monic `VarPro` + `< 0.2 ms` Block-Triangular Residual `STAT` (`0` `PrefixOverride`); (3) Direct End-to-End Differentiable `GRA(u)` Co-Training (`{StarCenter} ∪ K_anchor` anchor stage + full multi-stem/`MODE_A_SWEEP` `8-Domain UATT` stage + `< 5 µs` `O(P+M)` BIBO + `< 10 ms` `"GRAS"` `81-D` GN vault summaries); (4) `1→1` mono `KernelVec4` + `1Ch` oversampler (`2×` speedup), pre-downsample `W_ro * Phi` contraction (`3×–5×`), and async off-main-thread WASM Workers + native multi-core pool. | Joint 4-tier `PCGrad`/QAT, `64–128` Sobol `#6 Perceiver IO` lotteries, `5,675`-LOC `varpro_sync` vetoes, and two-step `point_gn` + `#7 Contrastive FiLM` + `spectral_bus` caused gauge jumps across stems, `~158.5k` LOC maintenance burden, and slow convergence. |
+| **Mode-Matched Qualification, Coherence-Gated `UattScore` & Perceptual-JND Monotonicity (`ref[qual.uatt.eight-domains]`, `ref[qual.tiers.benchmark-matrix]`)** | Certify `Lite`/`Full` in `Live 2×` (`HB31_LIVE`) and `Pro`/`Ultra` in `Master 4×` (`HB63+23+Box2`) plus `REQ-5.5` `Live <-> Master` parity (`< 0.06 dB`). Gate `PhaseLock_dB` monotonicity strictly on phase coherence (`gamma_phase² > 0.15`), require non-regressing composite `UattScore` with no new ceiling breach, and guard per-domain regressions with psychoacoustic JND floors (`0.05 dB` LTAS/DynEnv/Crest, `0.10 dB` ZMax, `0.25 dB` coherent PhaseLock/Subsonic/Alias/Ultrasonic, `0.03` Harm/Skew/Spin). | Unconditional `1e-4 dB` 7-axis Pareto monotonicity rejected higher-tier models that improved `PhaseLock` by `+2.29 dB` and `Tone_ZMax` by `-0.45 dB` when `LTAS` shifted by `+0.023 dB` (`~1/20` human JND), and rejected phase-incoherent chorus/reverb rigs on `+0.0002 dB` waveform phase jitter. |
+
+---
+
+## 3. Canonical Mathematical Identities
+
+The core nonlinear-dynamic recursion for strip cell $c \in \lbrace 0, 1, 2, 3 \rbrace$ separates 1-D envelope and flux memory $D_c$ from memoryless anti-aliased waveshaping $S_c$ :
+
+$$e_{c,i}[m] = \alpha_{c,i}[m] e_{c,i}[m-1] + \big(1 - \alpha_{c,i}[m]\big)\big(\beta_{\text{signed},c,i} u_{c,i}[m] + \beta_{\text{rect},c,i} \tilde{r}_{\text{link},c,i}[m]\big)$$
+
+$$d_{c,i}[m] = g_{\text{vca}}(e_{c,i}[m])\big(1 + w_{P,c,i} p_{\text{carrier}}[m]\big) u_{c,i}[m] + b_{\text{dyn},c,i} e_{c,i}[m]$$
+
+$$y_{S_c,i}[m] = (1 - \lambda_{\text{lin},c,i}) \mathrm{odd}_{\text{wf},i}[m] + g_{\text{even},c,i} \mathrm{even}_i[m] + \lambda_{\text{lin},c,i} d_{\text{aligned},c,i}[m]$$
+
+The all-pass-chained ZDF `TPT-SVF` modal basis $L_{\text{modal}}$ realizes the exact bilinear continuous-time Kautz orthonormal basis with $u_{j+1} = u_j - 2 k_j v_{\text{BP},j}$ , feeding the two-step `Node 2` cabinet-and-room cascade:
+
+$$\Psi_m(s) = \frac{\sqrt{2 k_m \omega_m} (s \text{ or } \omega_m)}{s^2 + k_m \omega_m s + \omega_m^2} \prod_{j < m} \frac{s^2 - k_j \omega_j s + \omega_j^2}{s^2 + k_j \omega_j s + \omega_j^2}$$
+
+$$\mathbf{s}_{\text{cab}}[n] = \big(\mathbf{I} + \mathbf{T}_{\text{dense}, k \ge 1}(z) + \mathbf{L}_{\text{modal}}(z)\big)\mathbf{s}_{\text{core}}[n] + \mathbf{G}_{\text{di}} \mathbf{u}_{1\times}[n - D_{\text{total}}]$$
+
+$$\mathbf{y}_{\text{post}}[n] = \mathbf{s}_{\text{cab}}[n] + \big(\mathbf{T}_{\text{sparse,ER}}(z) + \mathbf{T}_{\text{sparse,mod}}(z) + \mathbf{Q}_{\text{post}}(z)\big)\mathbf{s}_{\text{cab}}[n]$$
+
+Block-Triangular Residual `STAT` solves each Matryoshka tier readout block sequentially against locked lower-tier weights with zero lower-tier mutation:
+
+$$\mathbf{G}_{tt}\mathbf{w}_t^* = \mathbf{c}_t - \sum_{j < t} \mathbf{G}_{tj}\mathbf{w}_j^*$$
+
+---
+
+## 4. Consequences & Rejected R&D Alternatives
+
+1. **Positive Consequences:**
+   - **Hardware & Memory Headroom (`REQ-4.2`, `REQ-6.1`):** `Lite` hot L1D drops to `3,904 B` (`61` cache lines, `16× = 61.0 KiB ≤ 64 KiB` Cortex-A76 L1D, `-704 B` headroom below the `4,608 B` ceiling), `1→1` mono fast path reaches `~434 ns/sample` (`≥ 38×` mono instances on `1×` Cortex-A76), and peak WebGPU workgroup SRAM drops `3×` to `4,096 B` (`L+M`) / `2,064 B` (`D+S`), `3.75×` below the `15,360 B` ceiling.
+   - **Expressiveness & Monotonicity (`REQ-1.1`–`REQ-1.9`, `REQ-5.1`–`REQ-5.6`):** Homogeneous `[L -> M -> D -> S] × 4 + L_4` plus pooled `{T, P, Q}` covers every analog, digital, and acoustic signal chain through learned weights alone, while wire-snapped constructive boosting guarantees non-collapsing Matryoshka progression and cancels `fp16` quantization error across tiers.
+   - **Trainer & Codebase Simplification:** Retiring `#6 Perceiver IO`, `#7 Contrastive FiLM`, `PCGrad`, `Pass 2D` joint QAT, `varpro_sync`, `spectral_bus`, `point_gn`, `CP1`/`ExactInt`, and bespoke `Kautz`/`ErSparse` cuts trainer/capture code from `~158.5k` LOC to `~35–40k` LOC and speeds convergence `3×–6×`.
+2. **Evaluated & Rejected Alternatives:**
+   - **Coupled Fat `4L–3N` Mega-Nodes Without Cross-Lane `M`:** Rejected because `12,288 B` coupled scans consume `3×` GPU SRAM and cannot synthesize cross-lane ring modulation or split-band recombine into shared output stages.
+   - **Runtime-Permuted or Heterogeneous Cell Orders:** Rejected because per-cell order branches destroy fused `L+M`/`D+S` WebGPU passes and SIMD loop regularity.
+   - **Per-Cell Duplicated `P` Oscillators or `Q` ZOH Clocks (`24×`):** Rejected due to `> 8 KiB` redundant L1D state and cross-strip phase drift.
+   - **3-Stage `ADAA1` Half-Sample Completion Filter or `> 4` Serial `S` Stages:** Rejected because 3-stage completion drops `-2.01 dB @ 20 kHz` while `> 4` serial `S` stages vary `PDC` across tiers.
+   - **Scalar/Narrow `W = 1..2` Strips & `fp16`/Block-FP Base `W_ro`:** Rejected because narrow strips under-utilize `AVX2`/dual-pipe NEON and `fp16` base `W_ro` suffers `-4.13 dB` collinear cancellation noise.
+   - **Synchronous `≤ 8 MiB` Main-Thread WASM Instantiation:** Rejected in favor of asynchronous off-main-thread Web Workers and deterministic WASM Worker Pools (`REQ-4.3`).
