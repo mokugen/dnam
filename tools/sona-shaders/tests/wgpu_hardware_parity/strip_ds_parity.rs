@@ -404,6 +404,7 @@ pub fn verify_strip_ds_adj_3pass_fd(ctx: &GpuContext, variant: ShaderVariant) {
             let mut e_st = [[0.0_f64; 4]; 2];
             let mut r_st = [[0.0_f64; 4]; 2];
             let mut d_st = [[0.0_f64; 4]; 2];
+            let mut d2_st = [[0.0_f64; 4]; 2];
             let mut nl_st = [[0.0_f64; 4]; 2];
             let mut loss = 0.0_f64;
             for t in 0..num_frames {
@@ -447,11 +448,13 @@ pub fn verify_strip_ds_adj_3pass_fd(ctx: &GpuContext, variant: ShaderVariant) {
                         let nl = (1.0 - wf) * ao + wf * wo + p64[ds_param_slots::S_G_EVEN][l] * ae;
                         let lm = p64[ds_param_slots::S_LIN_MIX][l];
                         let ys = if is_4x {
-                            (1.0 - lm) * 0.5 * (nl + nl_st[ch][l]) + lm * d_st[ch][l]
+                            let d_al = 0.25 * ((dc + d2_st[ch][l]) + 2.0 * d_st[ch][l]);
+                            (1.0 - lm) * 0.5 * (nl + nl_st[ch][l]) + lm * d_al
                         } else {
                             (1.0 - lm) * nl + lm * 0.5 * (dc + d_st[ch][l])
                         };
                         r_st[ch][l] = rn;
+                        d2_st[ch][l] = d_st[ch][l];
                         d_st[ch][l] = dc;
                         nl_st[ch][l] = nl;
                         loss += f64::from(up_adj[t * 2 + ch][l]) * ys

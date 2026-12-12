@@ -334,23 +334,27 @@ pub struct ShapeSLocalPullback {
     pub adj_lin_mix: f32,
 }
 
-/// Pulls `adj_nonlin` and `adj_y` back through Atom `S` (`1x/2x` midpoint or `Master 4x` `Box2`),
-/// separating `adj_r_prev_loc` / `adj_d_prev_loc` (shifted to `t - 1`) from `t`-local terms.
+/// Pulls `adj_nonlin` and `adj_y` back through Atom `S` (`1x/2x` midpoint or `Master 4x` `Box2`
+/// + binomial `[1, 2, 1] / 4` `d_aligned`), separating `adj_r_prev_loc` / `adj_d_prev_loc`
+/// (shifted to `t - 1`) from `t`-local terms.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 #[must_use]
 pub fn eval_shape_s_local_pullback(
     r_prev: f32,
     d_prev: f32,
+    d_prev2: f32,
     d_curr: f32,
     nonlin_prev: f32,
     p: &DsLaneParams,
     adj_y: f32,
     adj_y_next_box2: f32,
+    adj_y_next2_box2: f32,
     is_master4x: bool,
 ) -> ShapeSLocalPullback {
     let d_c = clamp_f32_fallback(d_curr, -SHAPE_S_SAFETY_RAIL, SHAPE_S_SAFETY_RAIL, 0.0);
     let d_p = clamp_f32_fallback(d_prev, -SHAPE_S_SAFETY_RAIL, SHAPE_S_SAFETY_RAIL, 0.0);
+    let d_p2 = clamp_f32_fallback(d_prev2, -SHAPE_S_SAFETY_RAIL, SHAPE_S_SAFETY_RAIL, 0.0);
     let r_p = scrub_clamped_alg_endpoint_f32(r_prev);
     let r_curr = scrub_clamped_alg_endpoint_f32(d_c * p.drive);
 
@@ -364,8 +368,10 @@ pub fn eval_shape_s_local_pullback(
 
     let (adj_nonlin, adj_d_prev_loc, adj_d_curr_lin, adj_lin_mix) = if is_master4x {
         let nonlin_box2 = 0.5 * (nonlin + nonlin_prev);
+        let d_aligned = 0.25 * ((d_c + d_p2) + (d_p + d_p));
         let adj_nl = 0.5 * one_m_lin * (adj_y + adj_y_next_box2);
-        (adj_nl, adj_y * p.lin_mix, 0.0, adj_y * (d_p - nonlin_box2))
+        let adj_d_lin = 0.25 * p.lin_mix * ((adj_y + adj_y_next2_box2) + 2.0 * adj_y_next_box2);
+        (adj_nl, 0.0, adj_d_lin, adj_y * (d_aligned - nonlin_box2))
     } else {
         let d_aligned = 0.5 * (d_c + d_p);
         let half_lin = 0.5 * adj_y * p.lin_mix;

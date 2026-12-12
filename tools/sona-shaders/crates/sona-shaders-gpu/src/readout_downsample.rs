@@ -14,21 +14,50 @@ use crate::abi::{
     READOUT_DIR_DOWNSAMPLE_CONTRACT_ADJ, READOUT_DOWNSAMPLE_BUF_FLOATS,
     READOUT_DOWNSAMPLE_HALO_FRAMES, READOUT_FILTER_BYPASS_1X, READOUT_FILTER_HB23_4X_TO_2X,
     READOUT_FILTER_HB31_LIVE_2X, READOUT_FILTER_HB63_2X, READOUT_FLAG_MONO_4LANE,
-    READOUT_PARAMS_VEC4_STRIDE, ReadoutDownsampleUniforms, TILE_FRAMES,
+    READOUT_FLAG_RATE_MASK, READOUT_FLAG_RATE_SHIFT, READOUT_PARAMS_VEC4_STRIDE,
+    ReadoutDownsampleUniforms, TILE_FRAMES,
 };
 use crate::reduce::wg_barrier;
 use crate::strip_math::{flush_zero, load_vec4, store_f32};
 use dnam_kernels::{
-    HB23_DN_ODD_TAPS_OUTER, HB23_HALF_ORDER, HB23_ODD_TAP_COUNT, HB31_DN_ODD_TAPS_OUTER,
-    HB31_HALF_ORDER, HB31_ODD_TAP_COUNT, HB63_DN_ODD_TAPS_OUTER, HB63_HALF_ORDER,
-    HB63_ODD_TAP_COUNT,
+    DECIM47_CENTER_TAPS, DECIM47_EVEN_PAIR_COUNT, DECIM47_EVEN_PAIRS_OUTER, DECIM47_HALF_ORDER,
+    DECIM47_ODD_PAIR_COUNT, DECIM47_ODD_PAIRS_OUTER, DECIM63_CENTER_TAPS, DECIM63_EVEN_PAIR_COUNT,
+    DECIM63_EVEN_PAIRS_OUTER, DECIM63_HALF_ORDER, DECIM63_ODD_PAIR_COUNT, DECIM63_ODD_PAIRS_OUTER,
+    HB23_DN_ODD_TAPS_OUTER, HB23_HALF_ORDER, HB23_ODD_TAP_COUNT,
 };
 use spirv_std::glam::{UVec3, Vec4};
 
 const _: () = assert!(READOUT_DOWNSAMPLE_HALO_FRAMES == 64);
 const _: () = assert!(READOUT_DOWNSAMPLE_BUF_FLOATS == 320);
 const _: () = assert!(READOUT_PARAMS_VEC4_STRIDE == 16);
-const _: () = assert!(2 * HB63_HALF_ORDER <= READOUT_DOWNSAMPLE_HALO_FRAMES);
+const _: () = assert!(2 * DECIM47_HALF_ORDER <= READOUT_DOWNSAMPLE_HALO_FRAMES);
+const _: () = assert!(2 * DECIM63_HALF_ORDER <= READOUT_DOWNSAMPLE_HALO_FRAMES);
+
+#[inline(always)]
+fn decim47_table_from_flags(mode_flags: u32) -> usize {
+    let sel = (mode_flags & READOUT_FLAG_RATE_MASK) >> READOUT_FLAG_RATE_SHIFT;
+    if sel == 0 {
+        1
+    } else if sel == 1 {
+        0
+    } else {
+        2
+    }
+}
+
+#[inline(always)]
+fn decim63_table_from_flags(mode_flags: u32) -> usize {
+    let sel = (mode_flags & READOUT_FLAG_RATE_MASK) >> READOUT_FLAG_RATE_SHIFT;
+    if sel == 0 {
+        1
+    } else if sel == 1 {
+        0
+    } else if sel == 2 {
+        2
+    } else {
+        3
+    }
+}
 
 #[inline(always)]
 pub(crate) fn dot12_fixed_tree(
@@ -44,29 +73,118 @@ pub(crate) fn dot12_fixed_tree(
 }
 
 #[inline(always)]
+fn decim47_center(tbl: usize) -> f32 {
+    if tbl == 0 {
+        DECIM47_CENTER_TAPS[0]
+    } else if tbl == 1 {
+        DECIM47_CENTER_TAPS[1]
+    } else {
+        DECIM47_CENTER_TAPS[2]
+    }
+}
+
+#[inline(always)]
+fn decim47_odd(tbl: usize, k: usize) -> f32 {
+    if tbl == 0 {
+        DECIM47_ODD_PAIRS_OUTER[0][k]
+    } else if tbl == 1 {
+        DECIM47_ODD_PAIRS_OUTER[1][k]
+    } else {
+        DECIM47_ODD_PAIRS_OUTER[2][k]
+    }
+}
+
+#[inline(always)]
+fn decim47_even(tbl: usize, j: usize) -> f32 {
+    if tbl == 0 {
+        DECIM47_EVEN_PAIRS_OUTER[0][j]
+    } else if tbl == 1 {
+        DECIM47_EVEN_PAIRS_OUTER[1][j]
+    } else {
+        DECIM47_EVEN_PAIRS_OUTER[2][j]
+    }
+}
+
+#[inline(always)]
+fn decim63_center(tbl: usize) -> f32 {
+    if tbl == 0 {
+        DECIM63_CENTER_TAPS[0]
+    } else if tbl == 1 {
+        DECIM63_CENTER_TAPS[1]
+    } else if tbl == 2 {
+        DECIM63_CENTER_TAPS[2]
+    } else {
+        DECIM63_CENTER_TAPS[3]
+    }
+}
+
+#[inline(always)]
+fn decim63_odd(tbl: usize, k: usize) -> f32 {
+    if tbl == 0 {
+        DECIM63_ODD_PAIRS_OUTER[0][k]
+    } else if tbl == 1 {
+        DECIM63_ODD_PAIRS_OUTER[1][k]
+    } else if tbl == 2 {
+        DECIM63_ODD_PAIRS_OUTER[2][k]
+    } else {
+        DECIM63_ODD_PAIRS_OUTER[3][k]
+    }
+}
+
+#[inline(always)]
+fn decim63_even(tbl: usize, j: usize) -> f32 {
+    if tbl == 0 {
+        DECIM63_EVEN_PAIRS_OUTER[0][j]
+    } else if tbl == 1 {
+        DECIM63_EVEN_PAIRS_OUTER[1][j]
+    } else if tbl == 2 {
+        DECIM63_EVEN_PAIRS_OUTER[2][j]
+    } else {
+        DECIM63_EVEN_PAIRS_OUTER[3][j]
+    }
+}
+
+#[inline(always)]
 pub(crate) fn eval_hb_decimate(
     buf: &[f32; READOUT_DOWNSAMPLE_BUF_FLOATS],
     m0_buf: usize,
     filter_mode: u32,
+    mode_flags: u32,
 ) -> f32 {
     if filter_mode == READOUT_FILTER_HB31_LIVE_2X {
-        let d = HB31_DN_ODD_TAPS_OUTER;
-        let mut out = 0.5 * buf[m0_buf - HB31_HALF_ORDER]
-            + d[0] * (buf[m0_buf] + buf[m0_buf - 2 * HB31_HALF_ORDER]);
+        let tbl = decim47_table_from_flags(mode_flags);
+        let h0 = decim47_center(tbl);
+        let mut out = h0 * buf[m0_buf - DECIM47_HALF_ORDER]
+            + decim47_odd(tbl, 0) * (buf[m0_buf] + buf[m0_buf - 2 * DECIM47_HALF_ORDER]);
         let mut k = 1_usize;
-        while k < HB31_ODD_TAP_COUNT {
-            out += d[k] * (buf[m0_buf - 2 * k] + buf[m0_buf - (2 * HB31_HALF_ORDER - 2 * k)]);
+        while k < DECIM47_ODD_PAIR_COUNT {
+            out += decim47_odd(tbl, k)
+                * (buf[m0_buf - 2 * k] + buf[m0_buf - (2 * DECIM47_HALF_ORDER - 2 * k)]);
             k += 1;
+        }
+        let mut j = 0_usize;
+        while j < DECIM47_EVEN_PAIR_COUNT {
+            out += decim47_even(tbl, j)
+                * (buf[m0_buf - 1 - 2 * j] + buf[m0_buf - (2 * DECIM47_HALF_ORDER - 1 - 2 * j)]);
+            j += 1;
         }
         flush_zero(out)
     } else if filter_mode == READOUT_FILTER_HB63_2X {
-        let d = HB63_DN_ODD_TAPS_OUTER;
-        let mut out = 0.5 * buf[m0_buf - HB63_HALF_ORDER]
-            + d[0] * (buf[m0_buf] + buf[m0_buf - 2 * HB63_HALF_ORDER]);
+        let tbl = decim63_table_from_flags(mode_flags);
+        let h0 = decim63_center(tbl);
+        let mut out = h0 * buf[m0_buf - DECIM63_HALF_ORDER]
+            + decim63_odd(tbl, 0) * (buf[m0_buf] + buf[m0_buf - 2 * DECIM63_HALF_ORDER]);
         let mut k = 1_usize;
-        while k < HB63_ODD_TAP_COUNT {
-            out += d[k] * (buf[m0_buf - 2 * k] + buf[m0_buf - (2 * HB63_HALF_ORDER - 2 * k)]);
+        while k < DECIM63_ODD_PAIR_COUNT {
+            out += decim63_odd(tbl, k)
+                * (buf[m0_buf - 2 * k] + buf[m0_buf - (2 * DECIM63_HALF_ORDER - 2 * k)]);
             k += 1;
+        }
+        let mut j = 0_usize;
+        while j < DECIM63_EVEN_PAIR_COUNT {
+            out += decim63_even(tbl, j)
+                * (buf[m0_buf - 1 - 2 * j] + buf[m0_buf - (2 * DECIM63_HALF_ORDER - 1 - 2 * j)]);
+            j += 1;
         }
         flush_zero(out)
     } else if filter_mode == READOUT_FILTER_HB23_4X_TO_2X {
@@ -84,14 +202,15 @@ pub(crate) fn eval_hb_decimate(
     }
 }
 
-/// Evaluates exact linear-phase half-band FIR transpose `adj_s[m_core]` from `buf` staging
-/// `adj_y[out_tile0 .. out_tile0 + 256]`.
+/// Evaluates exact linear-phase FIR transpose `adj_s[m_core]` from `buf` staging
+/// `adj_y[out_tile0 .. out_tile0 + 320]`.
 #[inline(always)]
 pub(crate) fn eval_hb_transpose(
     buf: &[f32; READOUT_DOWNSAMPLE_BUF_FLOATS],
     out_tile0: usize,
     m_core: usize,
     filter_mode: u32,
+    mode_flags: u32,
 ) -> f32 {
     if filter_mode == READOUT_FILTER_BYPASS_1X {
         let rel = m_core - out_tile0;
@@ -104,31 +223,49 @@ pub(crate) fn eval_hb_transpose(
 
     let is_odd = (m_core & 1) != 0;
     if filter_mode == READOUT_FILTER_HB31_LIVE_2X {
+        let tbl = decim47_table_from_flags(mode_flags);
+        let half_m = (m_core >> 1) - out_tile0;
         if is_odd {
-            let n = (m_core + HB31_HALF_ORDER) >> 1;
-            flush_zero(0.5 * buf[n - out_tile0])
+            let h0 = decim47_center(tbl);
+            let n_center = ((m_core + DECIM47_HALF_ORDER) >> 1) - out_tile0;
+            let mut acc = h0 * buf[n_center];
+            let mut j = 0_usize;
+            while j < DECIM47_EVEN_PAIR_COUNT {
+                acc += decim47_even(tbl, j)
+                    * (buf[half_m + 1 + j] + buf[half_m + DECIM47_HALF_ORDER - j]);
+                j += 1;
+            }
+            flush_zero(acc)
         } else {
-            let d = HB31_DN_ODD_TAPS_OUTER;
-            let half_m = (m_core >> 1) - out_tile0;
             let mut acc = 0.0_f32;
             let mut k = 0_usize;
-            while k < HB31_ODD_TAP_COUNT {
-                acc += d[k] * (buf[half_m + k] + buf[half_m + HB31_HALF_ORDER - k]);
+            while k < DECIM47_ODD_PAIR_COUNT {
+                acc +=
+                    decim47_odd(tbl, k) * (buf[half_m + k] + buf[half_m + DECIM47_HALF_ORDER - k]);
                 k += 1;
             }
             flush_zero(acc)
         }
     } else if filter_mode == READOUT_FILTER_HB63_2X {
+        let tbl = decim63_table_from_flags(mode_flags);
+        let half_m = (m_core >> 1) - out_tile0;
         if is_odd {
-            let n = (m_core + HB63_HALF_ORDER) >> 1;
-            flush_zero(0.5 * buf[n - out_tile0])
+            let h0 = decim63_center(tbl);
+            let n_center = ((m_core + DECIM63_HALF_ORDER) >> 1) - out_tile0;
+            let mut acc = h0 * buf[n_center];
+            let mut j = 0_usize;
+            while j < DECIM63_EVEN_PAIR_COUNT {
+                acc += decim63_even(tbl, j)
+                    * (buf[half_m + 1 + j] + buf[half_m + DECIM63_HALF_ORDER - j]);
+                j += 1;
+            }
+            flush_zero(acc)
         } else {
-            let d = HB63_DN_ODD_TAPS_OUTER;
-            let half_m = (m_core >> 1) - out_tile0;
             let mut acc = 0.0_f32;
             let mut k = 0_usize;
-            while k < HB63_ODD_TAP_COUNT {
-                acc += d[k] * (buf[half_m + k] + buf[half_m + HB63_HALF_ORDER - k]);
+            while k < DECIM63_ODD_PAIR_COUNT {
+                acc +=
+                    decim63_odd(tbl, k) * (buf[half_m + k] + buf[half_m + DECIM63_HALF_ORDER - k]);
                 k += 1;
             }
             flush_zero(acc)
@@ -153,6 +290,152 @@ pub(crate) fn eval_hb_transpose(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn eval_l2_dot12_at(
+    ss_idx: usize,
+    m_core: usize,
+    lag: usize,
+    num_core_frames: usize,
+    taps_stride: usize,
+    ch_off: usize,
+    l2_taps: &[Vec4],
+    w_lp: Vec4,
+    w_bp: Vec4,
+    w_hp: Vec4,
+) -> f32 {
+    if m_core >= lag {
+        let f2 = (ss_idx * num_core_frames + (m_core - lag)) * taps_stride + ch_off;
+        dot12_fixed_tree(
+            load_vec4(l2_taps, f2),
+            load_vec4(l2_taps, f2 + 1),
+            load_vec4(l2_taps, f2 + 2),
+            w_lp,
+            w_bp,
+            w_hp,
+        )
+    } else {
+        0.0
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(crate) fn eval_l2_binomial_dot12_ch(
+    ss_idx: usize,
+    m_core: usize,
+    num_core_frames: usize,
+    taps_stride: usize,
+    ch_off: usize,
+    is_master4x: bool,
+    l2_taps: &[Vec4],
+    w_lp: Vec4,
+    w_bp: Vec4,
+    w_hp: Vec4,
+) -> f32 {
+    if is_master4x {
+        let v0 = eval_l2_dot12_at(
+            ss_idx,
+            m_core,
+            0,
+            num_core_frames,
+            taps_stride,
+            ch_off,
+            l2_taps,
+            w_lp,
+            w_bp,
+            w_hp,
+        );
+        let v1 = eval_l2_dot12_at(
+            ss_idx,
+            m_core,
+            1,
+            num_core_frames,
+            taps_stride,
+            ch_off,
+            l2_taps,
+            w_lp,
+            w_bp,
+            w_hp,
+        );
+        let v2 = eval_l2_dot12_at(
+            ss_idx,
+            m_core,
+            2,
+            num_core_frames,
+            taps_stride,
+            ch_off,
+            l2_taps,
+            w_lp,
+            w_bp,
+            w_hp,
+        );
+        let v3 = eval_l2_dot12_at(
+            ss_idx,
+            m_core,
+            3,
+            num_core_frames,
+            taps_stride,
+            ch_off,
+            l2_taps,
+            w_lp,
+            w_bp,
+            w_hp,
+        );
+        let v4 = eval_l2_dot12_at(
+            ss_idx,
+            m_core,
+            4,
+            num_core_frames,
+            taps_stride,
+            ch_off,
+            l2_taps,
+            w_lp,
+            w_bp,
+            w_hp,
+        );
+        0.0625 * ((v0 + v4) + 4.0 * (v1 + v3) + 6.0 * v2)
+    } else {
+        let v0 = eval_l2_dot12_at(
+            ss_idx,
+            m_core,
+            0,
+            num_core_frames,
+            taps_stride,
+            ch_off,
+            l2_taps,
+            w_lp,
+            w_bp,
+            w_hp,
+        );
+        let v1 = eval_l2_dot12_at(
+            ss_idx,
+            m_core,
+            1,
+            num_core_frames,
+            taps_stride,
+            ch_off,
+            l2_taps,
+            w_lp,
+            w_bp,
+            w_hp,
+        );
+        let v2 = eval_l2_dot12_at(
+            ss_idx,
+            m_core,
+            2,
+            num_core_frames,
+            taps_stride,
+            ch_off,
+            l2_taps,
+            w_lp,
+            w_bp,
+            w_hp,
+        );
+        0.25 * ((v0 + v2) + 2.0 * v1)
+    }
+}
+
 /// Evaluates pre-contracted stereo `(y_L, y_R)` across all `num_strips` strips at core frame `m`.
 #[allow(clippy::too_many_arguments)]
 #[inline]
@@ -162,7 +445,7 @@ fn eval_contracted_strips_at_frame(
     num_strips: usize,
     stem_idx: usize,
     is_mono: bool,
-    l2_delay: usize,
+    is_master4x: bool,
     l2_taps: &[Vec4],
     l4_taps: &[Vec4],
     readout_params: &[Vec4],
@@ -189,19 +472,18 @@ fn eval_contracted_strips_at_frame(
             load_vec4(readout_params, pb + 4),
             load_vec4(readout_params, pb + 5),
         );
-        let l2_ro_l = if m_core >= l2_delay {
-            let f2_base = (ss_idx * num_core_frames + (m_core - l2_delay)) * taps_stride;
-            dot12_fixed_tree(
-                load_vec4(l2_taps, f2_base),
-                load_vec4(l2_taps, f2_base + 1),
-                load_vec4(l2_taps, f2_base + 2),
-                load_vec4(readout_params, pb),
-                load_vec4(readout_params, pb + 1),
-                load_vec4(readout_params, pb + 2),
-            )
-        } else {
-            0.0
-        };
+        let l2_ro_l = eval_l2_binomial_dot12_ch(
+            ss_idx,
+            m_core,
+            num_core_frames,
+            taps_stride,
+            0,
+            is_master4x,
+            l2_taps,
+            load_vec4(readout_params, pb),
+            load_vec4(readout_params, pb + 1),
+            load_vec4(readout_params, pb + 2),
+        );
         sum_l += flush_zero(g_strip * (l2_ro_l + l4_ro_l));
 
         if !is_mono {
@@ -213,19 +495,18 @@ fn eval_contracted_strips_at_frame(
                 load_vec4(readout_params, pb + 10),
                 load_vec4(readout_params, pb + 11),
             );
-            let l2_ro_r = if m_core >= l2_delay {
-                let f2_base = (ss_idx * num_core_frames + (m_core - l2_delay)) * taps_stride;
-                dot12_fixed_tree(
-                    load_vec4(l2_taps, f2_base + 3),
-                    load_vec4(l2_taps, f2_base + 4),
-                    load_vec4(l2_taps, f2_base + 5),
-                    load_vec4(readout_params, pb + 6),
-                    load_vec4(readout_params, pb + 7),
-                    load_vec4(readout_params, pb + 8),
-                )
-            } else {
-                0.0
-            };
+            let l2_ro_r = eval_l2_binomial_dot12_ch(
+                ss_idx,
+                m_core,
+                num_core_frames,
+                taps_stride,
+                3,
+                is_master4x,
+                l2_taps,
+                load_vec4(readout_params, pb + 6),
+                load_vec4(readout_params, pb + 7),
+                load_vec4(readout_params, pb + 8),
+            );
             sum_r += flush_zero(g_strip * (l2_ro_r + l4_ro_r));
         }
         s += 1;
@@ -301,11 +582,8 @@ pub fn readout_downsample_256_impl(
 
     let is_mono = (uniforms.mode_flags & READOUT_FLAG_MONO_4LANE) != 0;
     let filter = uniforms.filter_mode;
-    let l2_delay = if filter == READOUT_FILTER_HB23_4X_TO_2X {
-        2_usize
-    } else {
-        1_usize
-    };
+    let mode_flags = uniforms.mode_flags;
+    let is_master4x = filter == READOUT_FILTER_HB23_4X_TO_2X;
     let is_decim = filter != READOUT_FILTER_BYPASS_1X;
     let tile_idx = wg_id.x as usize;
     let stem_idx = wg_id.z as usize;
@@ -320,7 +598,7 @@ pub fn readout_downsample_256_impl(
         num_strips,
         stem_idx,
         is_mono,
-        l2_delay,
+        is_master4x,
         l2_taps,
         l4_taps,
         readout_params,
@@ -337,7 +615,7 @@ pub fn readout_downsample_256_impl(
                 num_strips,
                 stem_idx,
                 is_mono,
-                l2_delay,
+                is_master4x,
                 l2_taps,
                 l4_taps,
                 readout_params,
@@ -357,11 +635,11 @@ pub fn readout_downsample_256_impl(
             let out_f = (tile_frame0 >> 1) + lid;
             if out_f < num_out {
                 let m0_buf = READOUT_DOWNSAMPLE_HALO_FRAMES + (lid << 1);
-                let yl = eval_hb_decimate(buf_l, m0_buf, filter);
+                let yl = eval_hb_decimate(buf_l, m0_buf, filter, mode_flags);
                 if is_mono {
                     store_f32(primary_out, stem_idx * num_out + out_f, yl);
                 } else {
-                    let yr = eval_hb_decimate(buf_r, m0_buf, filter);
+                    let yr = eval_hb_decimate(buf_r, m0_buf, filter, mode_flags);
                     let ob = (stem_idx * num_out + out_f) * 2;
                     store_f32(primary_out, ob, yl);
                     store_f32(primary_out, ob + 1, yr);

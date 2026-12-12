@@ -130,7 +130,7 @@ fn test_abi_uniform_sizes_sram_ceilings_and_browser_helper() {
     assert_eq!(LM_EXIT_ADJ_VEC4_STRIDE, 8);
     assert_eq!(LM_TILE_ADJ_VEC4_STRIDE, 16);
     assert_eq!(DS_PARAMS_VEC4_STRIDE, 16);
-    assert_eq!(DS_CKPT_VEC4_STRIDE, 8);
+    assert_eq!(DS_CKPT_VEC4_STRIDE, 10);
     assert_eq!(DS_EXIT_ADJ_VEC4_STRIDE, 12);
     assert_eq!(DS_TILE_ADJ_VEC4_STRIDE, 10);
     assert_eq!(READOUT_PARAMS_VEC4_STRIDE, 16);

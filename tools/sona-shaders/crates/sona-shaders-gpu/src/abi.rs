@@ -111,7 +111,7 @@ pub mod ds_param_slots {
 }
 
 pub const DS_PARAMS_VEC4_STRIDE: usize = ds_param_slots::TOTAL_SLOTS;
-pub const DS_CKPT_VEC4_STRIDE: usize = 8;
+pub const DS_CKPT_VEC4_STRIDE: usize = 10;
 pub const DS_EXIT_ADJ_VEC4_STRIDE: usize = 12;
 pub const DS_TILE_ADJ_VEC4_STRIDE: usize = 10;
 
@@ -123,12 +123,16 @@ pub const READOUT_DIR_DOWNSAMPLE_CONTRACT_ADJ: u32 = 2;
 /// Filter selectors for `ReadoutDownsampleUniforms.filter_mode`.
 pub const READOUT_FILTER_BYPASS_1X: u32 = 0;
 pub const READOUT_FILTER_HB31_LIVE_2X: u32 = 1;
+pub const READOUT_FILTER_DECIM47_LIVE_2X: u32 = READOUT_FILTER_HB31_LIVE_2X;
 pub const READOUT_FILTER_HB63_2X: u32 = 2;
+pub const READOUT_FILTER_DECIM63_MASTER_2X: u32 = READOUT_FILTER_HB63_2X;
 pub const READOUT_FILTER_HB23_4X_TO_2X: u32 = 3;
 
 /// Bitflags for `ReadoutDownsampleUniforms.mode_flags`.
 pub const READOUT_FLAG_MONO_4LANE: u32 = 1 << 0;
 pub const READOUT_FLAG_INCLUDE_DRY_G_DI: u32 = 1 << 1;
+pub const READOUT_FLAG_RATE_SHIFT: u32 = 2;
+pub const READOUT_FLAG_RATE_MASK: u32 = 0x3 << READOUT_FLAG_RATE_SHIFT;
 
 pub const READOUT_PARAMS_VEC4_STRIDE: usize = 16;
 
@@ -237,7 +241,7 @@ const _: () = assert!(2 * READOUT_DOWNSAMPLE_BUF_FLOATS * size_of::<f32>() == 2_
 const _: () = assert!(OZAKI_REDUCE_I32_WORDS * size_of::<i32>() == 4_096);
 const _: () = assert!(LM_PARAMS_VEC4_STRIDE == 16 && LM_CKPT_VEC4_STRIDE == 4);
 const _: () = assert!(LM_EXIT_ADJ_VEC4_STRIDE == 8 && LM_TILE_ADJ_VEC4_STRIDE == 16);
-const _: () = assert!(DS_PARAMS_VEC4_STRIDE == 16 && DS_CKPT_VEC4_STRIDE == 8);
+const _: () = assert!(DS_PARAMS_VEC4_STRIDE == 16 && DS_CKPT_VEC4_STRIDE == 10);
 const _: () = assert!(DS_EXIT_ADJ_VEC4_STRIDE == 12 && DS_TILE_ADJ_VEC4_STRIDE == 10);
 const _: () = assert!(READOUT_PARAMS_VEC4_STRIDE == 16);
 const _: () = assert!(OZAKI_WORDS_PER_PAIR == 6 && OZAKI_SPLIT64_WORDS_PER_PAIR == 4);

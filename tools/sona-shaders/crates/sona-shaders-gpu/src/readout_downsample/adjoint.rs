@@ -15,7 +15,7 @@ use crate::strip_math::{flush_vec4, flush_zero, load_vec4, store_f32, store_vec4
 use spirv_std::arch::subgroup_f_add;
 use spirv_std::glam::{UVec3, Vec4};
 
-use super::{dot12_fixed_tree, eval_hb_transpose};
+use super::{dot12_fixed_tree, eval_hb_transpose, eval_l2_binomial_dot12_ch};
 
 #[inline]
 fn reduce_pair_in_bufs(
@@ -78,6 +78,25 @@ fn reduce_and_store_ro_vec4(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn eval_hb_transpose_shifted(
+    buf: &[f32; READOUT_DOWNSAMPLE_BUF_FLOATS],
+    out_tile0: usize,
+    m_core: usize,
+    shift: usize,
+    num_core: usize,
+    is_active: bool,
+    filter: u32,
+    mode_flags: u32,
+) -> f32 {
+    if is_active && m_core + shift < num_core {
+        eval_hb_transpose(buf, out_tile0, m_core + shift, filter, mode_flags)
+    } else {
+        0.0
+    }
+}
+
 /// Runs exact FIR-transpose pullback into `dL/dL_2` (`primary_out`), `dL/dL_4` (`l4_adj_out`),
 /// and per-tile reduced `weight_grads`.
 #[allow(clippy::too_many_arguments)]
@@ -103,11 +122,8 @@ pub(crate) fn run_downsample_contract_adj(
     let num_stems = uniforms.num_stems as usize;
     let is_mono = (uniforms.mode_flags & READOUT_FLAG_MONO_4LANE) != 0;
     let filter = uniforms.filter_mode;
-    let l2_delay = if filter == READOUT_FILTER_HB23_4X_TO_2X {
-        2_usize
-    } else {
-        1_usize
-    };
+    let mode_flags = uniforms.mode_flags;
+    let is_master4x = filter == READOUT_FILTER_HB23_4X_TO_2X;
     let is_decim = filter != READOUT_FILTER_BYPASS_1X;
 
     let tile_idx = wg_id.x as usize;
@@ -149,22 +165,62 @@ pub(crate) fn run_downsample_contract_adj(
     let m_core = tile_frame0 + lid;
     let is_active = m_core < num_core;
     let adj_s_l = if is_active {
-        eval_hb_transpose(buf_l, out_tile0, m_core, filter)
+        eval_hb_transpose(buf_l, out_tile0, m_core, filter, mode_flags)
     } else {
         0.0
     };
     let adj_s_r = if is_active && !is_mono {
-        eval_hb_transpose(buf_r, out_tile0, m_core, filter)
+        eval_hb_transpose(buf_r, out_tile0, m_core, filter, mode_flags)
     } else {
         0.0
     };
-    let adj_s_l2_l = if is_active && m_core + l2_delay < num_core {
-        eval_hb_transpose(buf_l, out_tile0, m_core + l2_delay, filter)
+    let adj_s_l2_l = if is_master4x {
+        let a1 = eval_hb_transpose_shifted(
+            buf_l, out_tile0, m_core, 1, num_core, is_active, filter, mode_flags,
+        );
+        let a2 = eval_hb_transpose_shifted(
+            buf_l, out_tile0, m_core, 2, num_core, is_active, filter, mode_flags,
+        );
+        let a3 = eval_hb_transpose_shifted(
+            buf_l, out_tile0, m_core, 3, num_core, is_active, filter, mode_flags,
+        );
+        let a4 = eval_hb_transpose_shifted(
+            buf_l, out_tile0, m_core, 4, num_core, is_active, filter, mode_flags,
+        );
+        0.0625 * ((adj_s_l + a4) + 4.0 * (a1 + a3) + 6.0 * a2)
     } else {
-        0.0
+        let a1 = eval_hb_transpose_shifted(
+            buf_l, out_tile0, m_core, 1, num_core, is_active, filter, mode_flags,
+        );
+        let a2 = eval_hb_transpose_shifted(
+            buf_l, out_tile0, m_core, 2, num_core, is_active, filter, mode_flags,
+        );
+        0.25 * ((adj_s_l + a2) + 2.0 * a1)
     };
-    let adj_s_l2_r = if is_active && !is_mono && m_core + l2_delay < num_core {
-        eval_hb_transpose(buf_r, out_tile0, m_core + l2_delay, filter)
+    let adj_s_l2_r = if !is_mono {
+        if is_master4x {
+            let a1 = eval_hb_transpose_shifted(
+                buf_r, out_tile0, m_core, 1, num_core, is_active, filter, mode_flags,
+            );
+            let a2 = eval_hb_transpose_shifted(
+                buf_r, out_tile0, m_core, 2, num_core, is_active, filter, mode_flags,
+            );
+            let a3 = eval_hb_transpose_shifted(
+                buf_r, out_tile0, m_core, 3, num_core, is_active, filter, mode_flags,
+            );
+            let a4 = eval_hb_transpose_shifted(
+                buf_r, out_tile0, m_core, 4, num_core, is_active, filter, mode_flags,
+            );
+            0.0625 * ((adj_s_r + a4) + 4.0 * (a1 + a3) + 6.0 * a2)
+        } else {
+            let a1 = eval_hb_transpose_shifted(
+                buf_r, out_tile0, m_core, 1, num_core, is_active, filter, mode_flags,
+            );
+            let a2 = eval_hb_transpose_shifted(
+                buf_r, out_tile0, m_core, 2, num_core, is_active, filter, mode_flags,
+            );
+            0.25 * ((adj_s_r + a2) + 2.0 * a1)
+        }
     } else {
         0.0
     };
@@ -219,19 +275,18 @@ pub(crate) fn run_downsample_contract_adj(
         d_w_l4_l[2] = l4_hp_l * adj_ro_l4_l;
 
         let l4_val_l = dot12_fixed_tree(l4_lp_l, l4_bp_l, l4_hp_l, w_l4_l[0], w_l4_l[1], w_l4_l[2]);
-        let l2_del_val_l = if m_core >= l2_delay {
-            let f2_del = (ss_idx * num_core + (m_core - l2_delay)) * taps_stride;
-            dot12_fixed_tree(
-                load_vec4(l2_taps, f2_del),
-                load_vec4(l2_taps, f2_del + 1),
-                load_vec4(l2_taps, f2_del + 2),
-                w_l2_l[0],
-                w_l2_l[1],
-                w_l2_l[2],
-            )
-        } else {
-            0.0
-        };
+        let l2_del_val_l = eval_l2_binomial_dot12_ch(
+            ss_idx,
+            m_core,
+            num_core,
+            taps_stride,
+            0,
+            is_master4x,
+            l2_taps,
+            w_l2_l[0],
+            w_l2_l[1],
+            w_l2_l[2],
+        );
         d_g_strip += adj_s_l * (l2_del_val_l + l4_val_l);
 
         store_vec4(l4_adj_out, f_base, flush_vec4(w_l4_l[0] * adj_ro_l4_l));
@@ -268,19 +323,18 @@ pub(crate) fn run_downsample_contract_adj(
 
             let l4_val_r =
                 dot12_fixed_tree(l4_lp_r, l4_bp_r, l4_hp_r, w_l4_r[0], w_l4_r[1], w_l4_r[2]);
-            let l2_del_val_r = if m_core >= l2_delay {
-                let f2_del = (ss_idx * num_core + (m_core - l2_delay)) * taps_stride;
-                dot12_fixed_tree(
-                    load_vec4(l2_taps, f2_del + 3),
-                    load_vec4(l2_taps, f2_del + 4),
-                    load_vec4(l2_taps, f2_del + 5),
-                    w_l2_r[0],
-                    w_l2_r[1],
-                    w_l2_r[2],
-                )
-            } else {
-                0.0
-            };
+            let l2_del_val_r = eval_l2_binomial_dot12_ch(
+                ss_idx,
+                m_core,
+                num_core,
+                taps_stride,
+                3,
+                is_master4x,
+                l2_taps,
+                w_l2_r[0],
+                w_l2_r[1],
+                w_l2_r[2],
+            );
             d_g_strip += adj_s_r * (l2_del_val_r + l4_val_r);
 
             store_vec4(l4_adj_out, f_base + 3, flush_vec4(w_l4_r[0] * adj_ro_l4_r));

@@ -109,6 +109,7 @@ fn eval_next_tile_seam(
     let r_prev = get_lane(load_vec4(tile_checkpoints, ckpt_next + 2 + ch), lane);
     let d_prev = get_lane(load_vec4(tile_checkpoints, ckpt_next + 4 + ch), lane);
     let nl_prev = get_lane(load_vec4(tile_checkpoints, ckpt_next + 6 + ch), lane);
+    let d_prev2 = get_lane(load_vec4(tile_checkpoints, ckpt_next + 8 + ch), lane);
 
     let drive_e = lp.beta_signed * u_c + lp.beta_rect * r_link;
     let e_new = clamp_f32_fallback(
@@ -126,14 +127,22 @@ fn eval_next_tile_seam(
     } else {
         0.0
     };
+    let adj_y_next2 = if is_master4x && f_next + 2 < num_frames {
+        let ib3 = (ss_f + 2) * ch_stride;
+        get_lane(load_vec4(upstream_adjs, ib3 + ch), lane)
+    } else {
+        0.0
+    };
     let pb = eval_shape_s_local_pullback(
         r_prev,
         d_prev,
+        d_prev2,
         d_new,
         nl_prev,
         lp,
         adj_y,
         adj_y_next,
+        adj_y_next2,
         is_master4x,
     );
     (pb.adj_r_prev_loc, pb.adj_d_prev_loc)
@@ -163,11 +172,13 @@ pub(crate) fn run_ds_channel_adj_tile(
     p_raw: f32,
     adj_y: f32,
     adj_y_next_box2: f32,
+    adj_y_next2_box2: f32,
     adj_e_local: f32,
     e_init: f32,
     r_init: f32,
     d_init: f32,
     nl_init: f32,
+    d_prev2_init: f32,
     adj_e_out: f32,
     in_exit_r: f32,
     in_exit_d: f32,
@@ -220,12 +231,20 @@ pub(crate) fn run_ds_channel_adj_tile(
     if lid == 0 {
         halo[0] = clamp_f32_fallback(d_init, -SHAPE_S_SAFETY_RAIL, SHAPE_S_SAFETY_RAIL, 0.0);
         halo[1] = scrub_clamped_alg_endpoint_f32(r_init);
+        halo[3] = clamp_f32_fallback(d_prev2_init, -SHAPE_S_SAFETY_RAIL, SHAPE_S_SAFETY_RAIL, 0.0);
     }
     wg_barrier();
     let d_prev = if lid == 0 {
         halo[0]
     } else {
         scan_scratch[(lid - 1) & 255]
+    };
+    let d_prev2 = if lid == 0 {
+        halo[3]
+    } else if lid == 1 {
+        halo[0]
+    } else {
+        scan_scratch[(lid - 2) & 255]
     };
     let r_prev = if lid == 0 {
         halo[1]
@@ -261,15 +280,17 @@ pub(crate) fn run_ds_channel_adj_tile(
         eval_shape_s_local_pullback(
             r_prev,
             d_prev,
+            d_prev2,
             d_val,
             nl_prev,
             lp,
             adj_y,
             adj_y_next_box2,
+            adj_y_next2_box2,
             is_master4x,
         )
     } else {
-        eval_shape_s_local_pullback(0.0, 0.0, 0.0, 0.0, lp, 0.0, 0.0, is_master4x)
+        eval_shape_s_local_pullback(0.0, 0.0, 0.0, 0.0, 0.0, lp, 0.0, 0.0, 0.0, is_master4x)
     };
 
     scan_scratch[lid] = if is_active { pb.adj_r_prev_loc } else { 0.0 };

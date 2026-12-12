@@ -27,7 +27,7 @@ use dnam_kernels::{
 use spirv_std::glam::{UVec3, Vec4};
 
 const _: () = assert!(STRIP_DS_SCAN_FLOATS == 512 && STRIP_DS_HALO_FLOATS == 4);
-const _: () = assert!(DS_PARAMS_VEC4_STRIDE == 16 && DS_CKPT_VEC4_STRIDE == 8);
+const _: () = assert!(DS_PARAMS_VEC4_STRIDE == 16 && DS_CKPT_VEC4_STRIDE == 10);
 
 /// Runs fused `D + S` for one scalar channel `(lane, ch)` across a 256-frame tile inside
 /// `2,064 B` SRAM (`scan_scratch[0..512]` + `halo[0..4]`).
@@ -46,9 +46,10 @@ fn run_ds_channel_tile(
     r_init: f32,
     d_init: f32,
     nonlin_init: f32,
+    d_prev2_init: f32,
     scan_scratch: &mut [f32; STRIP_DS_SCAN_FLOATS],
     halo: &mut [f32; STRIP_DS_HALO_FLOATS],
-) -> (f32, f32, f32, f32, f32, f32) {
+) -> (f32, f32, f32, f32, f32, f32, f32) {
     let one_m_alpha = 1.0 - lp.alpha;
     let drive_e = lp.beta_signed * u_c + lp.beta_rect * r_link;
     let elem = if is_active {
@@ -85,6 +86,7 @@ fn run_ds_channel_tile(
     if lid == 0 {
         halo[0] = clamp_f32_fallback(d_init, -SHAPE_S_SAFETY_RAIL, SHAPE_S_SAFETY_RAIL, 0.0);
         halo[1] = scrub_clamped_alg_endpoint_f32(r_init);
+        halo[3] = clamp_f32_fallback(d_prev2_init, -SHAPE_S_SAFETY_RAIL, SHAPE_S_SAFETY_RAIL, 0.0);
     }
     wg_barrier();
 
@@ -92,6 +94,13 @@ fn run_ds_channel_tile(
         halo[0]
     } else {
         scan_scratch[(lid - 1) & 255]
+    };
+    let d_prev2 = if lid == 0 {
+        halo[3]
+    } else if lid == 1 {
+        halo[0]
+    } else {
+        scan_scratch[(lid - 2) & 255]
     };
     let r_prev = if lid == 0 {
         halo[1]
@@ -102,6 +111,13 @@ fn run_ds_channel_tile(
         scan_scratch[last_idx]
     } else {
         halo[0]
+    };
+    let d_prev2_end = if valid_len >= 2 {
+        scan_scratch[last_idx - 1]
+    } else if valid_len == 1 {
+        halo[0]
+    } else {
+        halo[3]
     };
     let r_end = if valid_len > 0 {
         scan_scratch[TILE_FRAMES + last_idx]
@@ -135,12 +151,13 @@ fn run_ds_channel_tile(
         wg_barrier();
 
         let nonlin_box2 = 0.5 * (nonlin_curr + nonlin_prev);
+        let d_aligned = 0.25 * ((d_c + d_prev2) + (d_prev + d_prev));
         let y_s = if is_active {
-            flush_zero((1.0 - lp.lin_mix) * nonlin_box2 + lp.lin_mix * d_prev)
+            flush_zero((1.0 - lp.lin_mix) * nonlin_box2 + lp.lin_mix * d_aligned)
         } else {
             0.0
         };
-        (y_s, e_val, e_end, r_end, d_end, nonlin_end)
+        (y_s, e_val, e_end, r_end, d_end, nonlin_end, d_prev2_end)
     } else {
         let d_aligned = 0.5 * (d_c + d_prev);
         let y_s = if is_active {
@@ -148,7 +165,7 @@ fn run_ds_channel_tile(
         } else {
             0.0
         };
-        (y_s, e_val, e_end, r_end, d_end, 0.0)
+        (y_s, e_val, e_end, r_end, d_end, 0.0, d_prev2_end)
     }
 }
 
@@ -215,6 +232,8 @@ pub fn strip_ds_fwd_256_impl(
     let mut d_r_st = load_vec4(tile_checkpoints, c0 + 5);
     let mut nl_l_st = load_vec4(tile_checkpoints, c0 + 6);
     let mut nl_r_st = load_vec4(tile_checkpoints, c0 + 7);
+    let mut d2_l_st = load_vec4(tile_checkpoints, c0 + 8);
+    let mut d2_r_st = load_vec4(tile_checkpoints, c0 + 9);
 
     let mut tile_idx = t_begin;
     while tile_idx < t_end {
@@ -238,6 +257,8 @@ pub fn strip_ds_fwd_256_impl(
             store_vec4(tile_checkpoints, cb + 5, flush_vec4(d_r_st));
             store_vec4(tile_checkpoints, cb + 6, flush_vec4(nl_l_st));
             store_vec4(tile_checkpoints, cb + 7, flush_vec4(nl_r_st));
+            store_vec4(tile_checkpoints, cb + 8, flush_vec4(d2_l_st));
+            store_vec4(tile_checkpoints, cb + 9, flush_vec4(d2_r_st));
         }
         wg_barrier();
 
@@ -308,7 +329,7 @@ pub fn strip_ds_fwd_256_impl(
                 }
             };
 
-            let (ysl, el, e_end_l, r_end_l, d_end_l, nl_end_l) = run_ds_channel_tile(
+            let (ysl, el, e_end_l, r_end_l, d_end_l, nl_end_l, d2_end_l) = run_ds_channel_tile(
                 lid,
                 valid_len,
                 is_active,
@@ -321,6 +342,7 @@ pub fn strip_ds_fwd_256_impl(
                 get_lane(r_l_st, lane),
                 get_lane(d_l_st, lane),
                 get_lane(nl_l_st, lane),
+                get_lane(d2_l_st, lane),
                 scan_scratch,
                 halo,
             );
@@ -330,9 +352,10 @@ pub fn strip_ds_fwd_256_impl(
             set_lane(&mut r_l_st, lane, r_end_l);
             set_lane(&mut d_l_st, lane, d_end_l);
             set_lane(&mut nl_l_st, lane, nl_end_l);
+            set_lane(&mut d2_l_st, lane, d2_end_l);
 
             if !is_mono {
-                let (ysr, er, e_end_r, r_end_r, d_end_r, nl_end_r) = run_ds_channel_tile(
+                let (ysr, er, e_end_r, r_end_r, d_end_r, nl_end_r, d2_end_r) = run_ds_channel_tile(
                     lid,
                     valid_len,
                     is_active,
@@ -345,6 +368,7 @@ pub fn strip_ds_fwd_256_impl(
                     get_lane(r_r_st, lane),
                     get_lane(d_r_st, lane),
                     get_lane(nl_r_st, lane),
+                    get_lane(d2_r_st, lane),
                     scan_scratch,
                     halo,
                 );
@@ -354,6 +378,7 @@ pub fn strip_ds_fwd_256_impl(
                 set_lane(&mut r_r_st, lane, r_end_r);
                 set_lane(&mut d_r_st, lane, d_end_r);
                 set_lane(&mut nl_r_st, lane, nl_end_r);
+                set_lane(&mut d2_r_st, lane, d2_end_r);
             }
             lane += 1;
         }
@@ -379,5 +404,7 @@ pub fn strip_ds_fwd_256_impl(
         store_vec4(tile_checkpoints, ce + 5, flush_vec4(d_r_st));
         store_vec4(tile_checkpoints, ce + 6, flush_vec4(nl_l_st));
         store_vec4(tile_checkpoints, ce + 7, flush_vec4(nl_r_st));
+        store_vec4(tile_checkpoints, ce + 8, flush_vec4(d2_l_st));
+        store_vec4(tile_checkpoints, ce + 9, flush_vec4(d2_r_st));
     }
 }

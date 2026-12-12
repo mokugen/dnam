@@ -218,6 +218,8 @@ pub fn strip_ds_adj_256_impl(
     let d_r0 = load_vec4(tile_checkpoints, ckpt_base + 5);
     let nl_l0 = load_vec4(tile_checkpoints, ckpt_base + 6);
     let nl_r0 = load_vec4(tile_checkpoints, ckpt_base + 7);
+    let d2_l0 = load_vec4(tile_checkpoints, ckpt_base + 8);
+    let d2_r0 = load_vec4(tile_checkpoints, ckpt_base + 9);
 
     let hdr = ss_idx * DS_EXIT_ADJ_VEC4_STRIDE;
     let in_exit_r_l = load_vec4(tile_adj_boundaries, hdr + 2);
@@ -275,6 +277,19 @@ pub fn strip_ds_adj_256_impl(
                 Vec4::ZERO
             } else {
                 load_vec4(upstream_adjs, ib2 + 1)
+            },
+        )
+    } else {
+        (Vec4::ZERO, Vec4::ZERO)
+    };
+    let (adj_yn2_l_v, adj_yn2_r_v) = if is_active && is_master4x && frame_idx + 2 < num_frames {
+        let ib3 = (ss_frame + 2) * ch_stride;
+        (
+            load_vec4(upstream_adjs, ib3),
+            if is_mono {
+                Vec4::ZERO
+            } else {
+                load_vec4(upstream_adjs, ib3 + 1)
             },
         )
     } else {
@@ -383,11 +398,13 @@ pub fn strip_ds_adj_256_impl(
             get_lane(p_l_v, lane),
             get_lane(adj_y_l_v, lane),
             get_lane(adj_yn_l_v, lane),
+            get_lane(adj_yn2_l_v, lane),
             get_lane(adj_eloc_l_v, lane),
             get_lane(e_l0, lane),
             get_lane(r_l0, lane),
             get_lane(d_l0, lane),
             get_lane(nl_l0, lane),
+            get_lane(d2_l0, lane),
             get_lane(resolved_e_l, lane),
             get_lane(in_exit_r_l, lane),
             get_lane(in_exit_d_l, lane),
@@ -452,11 +469,13 @@ pub fn strip_ds_adj_256_impl(
                 get_lane(p_r_v, lane),
                 get_lane(adj_y_r_v, lane),
                 get_lane(adj_yn_r_v, lane),
+                get_lane(adj_yn2_r_v, lane),
                 get_lane(adj_eloc_r_v, lane),
                 get_lane(e_r0, lane),
                 get_lane(r_r0, lane),
                 get_lane(d_r0, lane),
                 get_lane(nl_r0, lane),
+                get_lane(d2_r0, lane),
                 get_lane(resolved_e_r, lane),
                 get_lane(in_exit_r_r, lane),
                 get_lane(in_exit_d_r, lane),

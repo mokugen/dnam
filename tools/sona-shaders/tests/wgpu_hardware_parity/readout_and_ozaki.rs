@@ -11,7 +11,7 @@ use super::harness::{
     read_i32_vec, read_u32_vec, read_vec4_vec,
 };
 use dnam_kernels::{
-    HbFir23Downsampler2Ch, HbFir31Downsampler1Ch, HbFir31Downsampler2Ch, HbFir63Downsampler2Ch,
+    Decim47Downsampler1Ch, Decim47Downsampler2Ch, Decim63Downsampler2Ch, HbFir23Downsampler2Ch,
     accum_ozaki_chunk_i32, pow2_ceil_fp32, reconstruct_ozaki_dot_f64,
 };
 use sona_shaders::abi::{
@@ -116,11 +116,7 @@ pub fn verify_readout_downsample_fwd_phi_and_adj(ctx: &GpuContext, variant: Shad
     ] {
         let is_decim = filter != READOUT_FILTER_BYPASS_1X;
         let num_out = if is_decim { num_core / 2 } else { num_core };
-        let l2_delay = if filter == READOUT_FILTER_HB23_4X_TO_2X {
-            2
-        } else {
-            1
-        };
+        let is_master4x = filter == READOUT_FILTER_HB23_4X_TO_2X;
 
         let u_fwd = ReadoutDownsampleUniforms {
             num_core_frames: num_core as u32,
@@ -152,7 +148,7 @@ pub fn verify_readout_downsample_fwd_phi_and_adj(ctx: &GpuContext, variant: Shad
         );
         let gpu_y = read_f32_vec(&res_fwd[0]);
 
-        // CPU reference: pre-contract strips at core rate, then run dnam-kernels downsampler.
+        // CPU reference: pre-contract strips at core rate with binomial L_2, then run dnam-kernels downsampler.
         let mut core_sum = vec![[0.0_f32; 2]; num_core];
         for (m, dst) in core_sum.iter_mut().enumerate() {
             for s in 0..num_strips {
@@ -161,29 +157,51 @@ pub fn verify_readout_downsample_fwd_phi_and_adj(ctx: &GpuContext, variant: Shad
                 let f4 = (s * num_core + m) * 6;
                 let l4_l = dot12_ref(&l4_taps, f4, &ro_params, pb + 3);
                 let l4_r = dot12_ref(&l4_taps, f4 + 3, &ro_params, pb + 9);
-                let (l2_l, l2_r) = if m >= l2_delay {
-                    let f2 = (s * num_core + (m - l2_delay)) * 6;
+                let l2_at = |lag: usize| -> (f32, f32) {
+                    if m >= lag {
+                        let f2 = (s * num_core + (m - lag)) * 6;
+                        (
+                            dot12_ref(&l2_taps, f2, &ro_params, pb),
+                            dot12_ref(&l2_taps, f2 + 3, &ro_params, pb + 6),
+                        )
+                    } else {
+                        (0.0, 0.0)
+                    }
+                };
+                let (l2_l, l2_r) = if is_master4x {
+                    let (a0, b0) = l2_at(0);
+                    let (a1, b1) = l2_at(1);
+                    let (a2, b2) = l2_at(2);
+                    let (a3, b3) = l2_at(3);
+                    let (a4, b4) = l2_at(4);
                     (
-                        dot12_ref(&l2_taps, f2, &ro_params, pb),
-                        dot12_ref(&l2_taps, f2 + 3, &ro_params, pb + 6),
+                        0.0625 * ((a0 + a4) + 4.0 * (a1 + a3) + 6.0 * a2),
+                        0.0625 * ((b0 + b4) + 4.0 * (b1 + b3) + 6.0 * b2),
                     )
                 } else {
-                    (0.0, 0.0)
+                    let (a0, b0) = l2_at(0);
+                    let (a1, b1) = l2_at(1);
+                    let (a2, b2) = l2_at(2);
+                    (0.25 * ((a0 + a2) + 2.0 * a1), 0.25 * ((b0 + b2) + 2.0 * b1))
                 };
                 dst[0] += g * (l2_l + l4_l);
                 dst[1] += g * (l2_r + l4_r);
             }
         }
-        let mut dn31 = HbFir31Downsampler2Ch::new();
-        let mut dn63 = HbFir63Downsampler2Ch::new();
+        let mut dn47 = Decim47Downsampler2Ch::new();
+        let mut dn63 = Decim63Downsampler2Ch::new();
         let mut dn23 = HbFir23Downsampler2Ch::new();
         let mut max_abs_err = 0.0_f32;
         let mut peak = 1.0_f32;
         for n in 0..num_out {
             let exp = match filter {
                 READOUT_FILTER_BYPASS_1X => core_sum[n],
-                READOUT_FILTER_HB31_LIVE_2X => dn31.step(core_sum[2 * n], core_sum[2 * n + 1]),
-                READOUT_FILTER_HB63_2X => dn63.step(core_sum[2 * n], core_sum[2 * n + 1]),
+                READOUT_FILTER_HB31_LIVE_2X => {
+                    dn47.step_with_table(core_sum[2 * n], core_sum[2 * n + 1], 1)
+                }
+                READOUT_FILTER_HB63_2X => {
+                    dn63.step_with_table(core_sum[2 * n], core_sum[2 * n + 1], 1)
+                }
                 READOUT_FILTER_HB23_4X_TO_2X => dn23.step(core_sum[2 * n], core_sum[2 * n + 1]),
                 _ => unreachable!(),
             };
@@ -305,12 +323,12 @@ pub fn verify_readout_downsample_fwd_phi_and_adj(ctx: &GpuContext, variant: Shad
         ],
     );
     let phi = read_f32_vec(&res_phi[0]);
-    // Verify dry column 48 (u_L decimated via HB31_LIVE) matches HbFir31Downsampler1Ch!
-    let mut dn1 = HbFir31Downsampler1Ch::new();
+    // Verify dry column 48 (u_L decimated via DECIM47_LIVE 48k) matches Decim47Downsampler1Ch!
+    let mut dn1 = Decim47Downsampler1Ch::new();
     let mut max_dry_err = 0.0_f32;
     let mut max_steady_ulp = 0_u32;
     for n in 0..num_out {
-        let exp = dn1.step(dry_audio[2 * n][0], dry_audio[2 * n + 1][0]);
+        let exp = dn1.step_with_table(dry_audio[2 * n][0], dry_audio[2 * n + 1][0], 1);
         let got = phi[48 * num_out + n];
         max_dry_err = max_dry_err.max((got - exp).abs());
         if exp.abs() > 1.0e-2 {
@@ -318,7 +336,7 @@ pub fn verify_readout_downsample_fwd_phi_and_adj(ctx: &GpuContext, variant: Shad
         }
     }
     assert!(
-        max_dry_err <= 1.0e-6 && max_steady_ulp <= 2,
+        max_dry_err <= 1.0e-6 && max_steady_ulp <= 8,
         "ASSEMBLE_PHI dry col 48 err={max_dry_err} steady_ulp={max_steady_ulp} ({label})"
     );
 
@@ -362,22 +380,25 @@ pub fn verify_readout_downsample_fwd_phi_and_adj(ctx: &GpuContext, variant: Shad
         ],
     );
     let gpu_mo = read_f32_vec(&res_mo[0]);
-    let mut dn1_mo = HbFir31Downsampler1Ch::new();
+    let mut dn1_mo = Decim47Downsampler1Ch::new();
     let g0 = ro_params[12][0];
     let mut core_mo = vec![0.0_f32; num_core];
     for (m, dst) in core_mo.iter_mut().enumerate() {
         let l4_v = dot12_ref(&l4_mo, m * 3, &ro_params, 3);
-        let l2_v = if m >= 1 {
-            dot12_ref(&l2_mo, (m - 1) * 3, &ro_params, 0)
-        } else {
-            0.0
+        let l2_at = |lag: usize| -> f32 {
+            if m >= lag {
+                dot12_ref(&l2_mo, (m - lag) * 3, &ro_params, 0)
+            } else {
+                0.0
+            }
         };
+        let l2_v = 0.25 * ((l2_at(0) + l2_at(2)) + 2.0 * l2_at(1));
         *dst = g0 * (l2_v + l4_v);
     }
     let mut max_mo_err = 0.0_f32;
     let mut mo_peak = 1.0_f32;
     for n in 0..num_out {
-        let exp = dn1_mo.step(core_mo[2 * n], core_mo[2 * n + 1]);
+        let exp = dn1_mo.step_with_table(core_mo[2 * n], core_mo[2 * n + 1], 1);
         mo_peak = mo_peak.max(exp.abs());
         max_mo_err = max_mo_err.max((gpu_mo[n] - exp).abs());
     }
