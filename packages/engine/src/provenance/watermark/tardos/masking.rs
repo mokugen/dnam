@@ -1,65 +1,47 @@
-//! Normative Role B masking for `default_knobs` (`383..391`) and active stage-latent sensitivity
-//! weights (`391..431`, `431..463`, `5_619..5_779`) (`ref[sec.watermark.tardos-code]`).
+//! Normative Role B masking for active `ControlBusV5Wire` `GRA` `v_proto_fp16` / `w_rat_direct_fp16`
+//! stage-target sensitivity weights (`ref[sec.watermark.tardos-code]`).
 
 use dnam_kernels::fp16_to_f32;
+use dnam_vm::control::gra::{GRA_MAX_M, GRA_OFF_Z_HEAD, GRA_OUT_DELTA_DIM};
 
 use crate::provenance::TARDOS_CASCADE_WEIGHTS;
 
 use super::layout_7680::TARDOS_FP16_SPANS;
 use super::{TardosCodebook7680, for_each_tardos_fp16_offset_up_to, read_u16_le};
 
-/// First Role B Tardos coordinate of `stage_latent_mods_fp16[0..8]` (`default_knobs`, always masked).
-pub const TARDOS_DEFAULT_KNOBS_START: usize = 383;
-/// Exclusive end coordinate of `stage_latent_mods_fp16[0..8]`.
-pub const TARDOS_DEFAULT_KNOBS_END: usize = 391;
-/// First Role B Tardos coordinate of `stage_latent_mods_fp16[8..48]` (global 5x8 latent mods).
-pub const TARDOS_GLOBAL_LATENT_MODS_START: usize = 391;
-/// Exclusive end coordinate of `stage_latent_mods_fp16[8..48]`.
-pub const TARDOS_GLOBAL_LATENT_MODS_END: usize = 431;
-/// First Role B Tardos coordinate of `stage_latent_mods_fp16[48..80]` (Lite ADAA/LRU mods).
-pub const TARDOS_LITE_LATENT_MODS_START: usize = 431;
-/// Exclusive end coordinate of `stage_latent_mods_fp16[48..80]`.
-pub const TARDOS_LITE_LATENT_MODS_END: usize = 463;
-/// First Role B Tardos coordinate of `stage_latent_ctrl_ultra_fp16[0..160]` (Ultra ADAA/LRU mods).
-pub const TARDOS_ULTRA_LATENT_MODS_START: usize = 5_619;
-/// Exclusive end coordinate of `stage_latent_ctrl_ultra_fp16[0..160]`.
-pub const TARDOS_ULTRA_LATENT_MODS_END: usize = 5_779;
-/// Minimum active stage-latent weight magnitude triggering Role B Tardos masking (`>= 1e-4`).
+/// First Role B Tardos coordinate of Arena 0 `ControlBusV5Wire::v_proto_fp16` (`15 x 81 = 1_215`).
+pub const TARDOS_GRA_V_PROTO_START: usize = 544;
+/// Exclusive end coordinate of `ControlBusV5Wire::v_proto_fp16`.
+pub const TARDOS_GRA_V_PROTO_END: usize = 1_759;
+/// First Role B Tardos coordinate of Arena 0 `ControlBusV5Wire::w_rat_direct_fp16` (`81 x 16 = 1_296`).
+pub const TARDOS_GRA_W_RAT_DIRECT_START: usize = 1_759;
+/// Exclusive end coordinate of `ControlBusV5Wire::w_rat_direct_fp16`.
+pub const TARDOS_GRA_W_RAT_DIRECT_END: usize = 3_055;
+/// Minimum active stage-target weight magnitude triggering Role B Tardos masking (`>= 1e-4`).
 pub const TARDOS_ACTIVE_LATENT_MASK_THRESH: f32 = 1.0e-4;
 
-const _: () = assert!(TARDOS_DEFAULT_KNOBS_END - TARDOS_DEFAULT_KNOBS_START == 8);
-const _: () = assert!(TARDOS_GLOBAL_LATENT_MODS_END - TARDOS_GLOBAL_LATENT_MODS_START == 40);
-const _: () = assert!(TARDOS_LITE_LATENT_MODS_END - TARDOS_LITE_LATENT_MODS_START == 32);
-const _: () = assert!(TARDOS_ULTRA_LATENT_MODS_END - TARDOS_ULTRA_LATENT_MODS_START == 160);
-const _: () = assert!(TARDOS_FP16_SPANS[0].start_idx == TARDOS_DEFAULT_KNOBS_START);
-const _: () = assert!(TARDOS_FP16_SPANS[0].end_idx == TARDOS_LITE_LATENT_MODS_END);
-const _: () = assert!(TARDOS_FP16_SPANS[8].start_idx == TARDOS_ULTRA_LATENT_MODS_START);
-const _: () = assert!(TARDOS_FP16_SPANS[8].end_idx == TARDOS_ULTRA_LATENT_MODS_END);
+const _: () = assert!(TARDOS_FP16_SPANS[1].start_idx == TARDOS_GRA_V_PROTO_START);
+const _: () = assert!(TARDOS_FP16_SPANS[1].end_idx == TARDOS_GRA_V_PROTO_END);
+const _: () = assert!(TARDOS_FP16_SPANS[2].start_idx == TARDOS_GRA_W_RAT_DIRECT_START);
+const _: () = assert!(TARDOS_FP16_SPANS[2].end_idx == TARDOS_GRA_W_RAT_DIRECT_END);
 
 #[inline]
-const fn is_variable_stage_latent_coord(idx: usize) -> bool {
-    (idx >= TARDOS_GLOBAL_LATENT_MODS_START && idx < TARDOS_LITE_LATENT_MODS_END)
-        || (idx >= TARDOS_ULTRA_LATENT_MODS_START && idx < TARDOS_ULTRA_LATENT_MODS_END)
-}
-
-#[inline]
-fn mask_stage_latent_coords_with<F: FnMut(usize)>(master_arena: &[u8], mut apply_zero: F) {
-    for idx in TARDOS_DEFAULT_KNOBS_START..TARDOS_DEFAULT_KNOBS_END {
-        apply_zero(idx);
+const fn is_gra_stage_target_coord(idx: usize) -> bool {
+    if idx >= TARDOS_GRA_V_PROTO_START && idx < TARDOS_GRA_V_PROTO_END {
+        let out_col = (idx - TARDOS_GRA_V_PROTO_START) % GRA_OUT_DELTA_DIM;
+        out_col < GRA_OFF_Z_HEAD
+    } else if idx >= TARDOS_GRA_W_RAT_DIRECT_START && idx < TARDOS_GRA_W_RAT_DIRECT_END {
+        let out_row = (idx - TARDOS_GRA_W_RAT_DIRECT_START) / GRA_MAX_M;
+        out_row < GRA_OFF_Z_HEAD
+    } else {
+        false
     }
-    for_each_tardos_fp16_offset_up_to(master_arena.len(), |idx, byte_off| {
-        if is_variable_stage_latent_coord(idx) {
-            let w = fp16_to_f32(read_u16_le(master_arena, byte_off));
-            if !w.is_finite() || w.abs() >= TARDOS_ACTIVE_LATENT_MASK_THRESH {
-                apply_zero(idx);
-            }
-        }
-    });
 }
 
-/// Masks Role B coordinates belonging to `default_knobs` (`383..391`) and active nonzero master
-/// stage-latent sensitivity weights (`|w_i| >= 1e-4` in `391..463` and `5_619..5_779`) post
-/// codebook generation (`chips`, `accusation_weights`, and optional `envelopes`).
+/// Masks Role B coordinates belonging to active nonzero `ControlBusV5Wire` stage-target weights
+/// (`|w_i| >= 1e-4` in `v_proto_fp16[*][0..49]` and `w_rat_direct_fp16[0..49][*]`) post codebook
+/// generation (`chips`, `accusation_weights`, and optional `envelopes`), preserving all linear
+/// readout (`w_ro_lr_f32`, `w_ro_head_fp16`), `T_dense`, `L_modal`, and `z_head` carriers.
 pub fn mask_tardos_stage_latent_active_coords(
     master_arena: &[u8],
     codebook: &mut TardosCodebook7680,
@@ -67,22 +49,30 @@ pub fn mask_tardos_stage_latent_active_coords(
 ) -> usize {
     let cb_len = codebook.chips.len().min(codebook.accusation_weights.len());
     let mut masked = 0_usize;
-    mask_stage_latent_coords_with(master_arena, |idx| {
-        let mut changed = false;
-        if idx < cb_len && (codebook.chips[idx] != 0.0 || codebook.accusation_weights[idx] != 0.0) {
-            codebook.chips[idx] = 0.0;
-            codebook.accusation_weights[idx] = 0.0;
-            changed = true;
+    for_each_tardos_fp16_offset_up_to(master_arena.len(), |idx, byte_off| {
+        if !is_gra_stage_target_coord(idx) {
+            return;
         }
-        if let Some(env) = envelopes.as_deref_mut()
-            && idx < env.len()
-            && env[idx] != 0.0
-        {
-            env[idx] = 0.0;
-            changed = true;
-        }
-        if changed {
-            masked += 1;
+        let w = fp16_to_f32(read_u16_le(master_arena, byte_off));
+        if !w.is_finite() || w.abs() >= TARDOS_ACTIVE_LATENT_MASK_THRESH {
+            let mut changed = false;
+            if idx < cb_len
+                && (codebook.chips[idx] != 0.0 || codebook.accusation_weights[idx] != 0.0)
+            {
+                codebook.chips[idx] = 0.0;
+                codebook.accusation_weights[idx] = 0.0;
+                changed = true;
+            }
+            if let Some(env) = envelopes.as_deref_mut()
+                && idx < env.len()
+                && env[idx] != 0.0
+            {
+                env[idx] = 0.0;
+                changed = true;
+            }
+            if changed {
+                masked += 1;
+            }
         }
     });
     masked
@@ -110,39 +100,53 @@ mod tests {
     }
 
     #[test]
-    fn test_mask_tardos_stage_latent_active_coords_protects_knobs_and_active_weights() {
+    fn test_mask_tardos_stage_latent_active_coords_protects_active_gra_stage_targets() {
         let mut master = alloc::vec![0_u8; ARENA_TIER_BYTES[3]];
-        let off_395 = fp16_offset_for_idx(master.len(), 395);
-        let off_440 = fp16_offset_for_idx(master.len(), 440);
-        let off_450 = fp16_offset_for_idx(master.len(), 450);
-        let off_5630 = fp16_offset_for_idx(master.len(), 5_630);
-        let off_5700 = fp16_offset_for_idx(master.len(), 5_700);
-        let off_wro = fp16_offset_for_idx(master.len(), 500);
+        let idx_vproto_active = TARDOS_GRA_V_PROTO_START + 5; // col 5 < 49
+        let idx_vproto_zhead = TARDOS_GRA_V_PROTO_START + GRA_OFF_Z_HEAD; // col 49 (z_head)
+        let idx_wrat_active = TARDOS_GRA_W_RAT_DIRECT_START + 2 * GRA_MAX_M; // row 2 < 49
+        let idx_wrat_small = TARDOS_GRA_W_RAT_DIRECT_START + 3 * GRA_MAX_M; // below threshold
+        let idx_wro_head = 200; // strip_0.w_ro_head_fp16
 
-        write_u16_le(&mut master, off_395, f32_to_fp16(0.125));
-        write_u16_le(&mut master, off_440, f32_to_fp16(-0.5));
-        write_u16_le(&mut master, off_450, f32_to_fp16(5.0e-5)); // below 1e-4 threshold
-        write_u16_le(&mut master, off_5630, f32_to_fp16(0.75));
-        write_u16_le(&mut master, off_wro, f32_to_fp16(0.25));
-        let _ = off_5700; // left at 0.0
+        let master_len = master.len();
+        write_u16_le(
+            &mut master,
+            fp16_offset_for_idx(master_len, idx_vproto_active),
+            f32_to_fp16(0.25),
+        );
+        write_u16_le(
+            &mut master,
+            fp16_offset_for_idx(master_len, idx_vproto_zhead),
+            f32_to_fp16(0.5),
+        );
+        write_u16_le(
+            &mut master,
+            fp16_offset_for_idx(master_len, idx_wrat_active),
+            f32_to_fp16(-0.5),
+        );
+        write_u16_le(
+            &mut master,
+            fp16_offset_for_idx(master_len, idx_wrat_small),
+            f32_to_fp16(5.0e-5),
+        );
+        write_u16_le(
+            &mut master,
+            fp16_offset_for_idx(master_len, idx_wro_head),
+            f32_to_fp16(0.35),
+        );
 
-        let mut cb = generate_tardos_code_7680(&[0x42; 32], "model_m23", "lic_m23");
+        let mut cb = generate_tardos_code_7680(&[0x42; 32], "model_v5", "lic_v5");
         let gram = [1.0_f64; 256];
         let mut env = compute_emr_masked_tardos_envelopes(&gram, [1.0e-4, 1.0e-4]);
         let masked_count = mask_tardos_stage_latent_active_coords(&master, &mut cb, Some(&mut env));
-        assert_eq!(masked_count, 8 + 3); // 383..391 + {395, 440, 5630}
+        assert_eq!(masked_count, 2);
 
-        for idx in TARDOS_DEFAULT_KNOBS_START..TARDOS_DEFAULT_KNOBS_END {
-            assert_eq!(cb.chips[idx], 0.0);
-            assert_eq!(cb.accusation_weights[idx], 0.0);
-            assert_eq!(env[idx], 0.0);
-        }
-        for active in [395_usize, 440, 5_630] {
+        for active in [idx_vproto_active, idx_wrat_active] {
             assert_eq!(cb.chips[active], 0.0);
             assert_eq!(cb.accusation_weights[active], 0.0);
             assert_eq!(env[active], 0.0);
         }
-        for untouched in [450_usize, 5_700, 500] {
+        for untouched in [idx_vproto_zhead, idx_wrat_small, idx_wro_head] {
             assert_ne!(cb.chips[untouched], 0.0);
             assert_ne!(cb.accusation_weights[untouched], 0.0);
             assert!(env[untouched] >= 5.0e-5);
@@ -150,23 +154,9 @@ mod tests {
 
         let mut buyer = master.clone();
         apply_tardos_watermark_7680_envelopes(&mut buyer, &cb.chips, &env).unwrap();
-        for protected_idx in (383..391).chain([395, 440, 5_630]) {
+        for protected_idx in [idx_vproto_active, idx_wrat_active] {
             let off = fp16_offset_for_idx(master.len(), protected_idx);
-            assert_eq!(
-                read_u16_le(&master, off),
-                read_u16_le(&buyer, off),
-                "coord {protected_idx} must remain 0-ULP unperturbed"
-            );
+            assert_eq!(read_u16_le(&master, off), read_u16_le(&buyer, off));
         }
-
-        // Truncated Lite arena safely masks only Lite range without indexing Ultra.
-        let mut cb_lite = generate_tardos_code_7680(&[0x42; 32], "model_m23", "lic_m23_lite");
-        let lite_masked = mask_tardos_stage_latent_active_coords(
-            &master[..ARENA_TIER_BYTES[0]],
-            &mut cb_lite,
-            None,
-        );
-        assert_eq!(lite_masked, 8 + 2);
-        assert_ne!(cb_lite.chips[5_630], 0.0);
     }
 }

@@ -47,6 +47,13 @@ impl<'a> DynamicDnamEngine<'a> {
         dispatch_engine!(self, e => e.verification_status())
     }
 
+    /// Returns the Top-16 quantized `(r_u8, f_u8)` `L_modal` biquad poles for `DNPR` telemetry.
+    #[inline]
+    #[must_use]
+    pub fn modal_poles_q8(&self) -> [(u8, u8); 16] {
+        dispatch_engine!(self, e => e.modal_poles_q8())
+    }
+
     /// Returns the loaded container [`DnamPreamble`].
     #[inline]
     pub const fn preamble(&self) -> &DnamPreamble {
@@ -586,9 +593,9 @@ mod tests {
             dyn_eng.set_max_supported_tier(Tier::Full);
             dyn_eng.set_offline_bounce(true);
             assert!(dyn_eng.offline_bounce());
-            assert_eq!(dyn_eng.latency_samples(), 37);
+            assert_eq!(dyn_eng.latency_samples(), 38);
             dyn_eng.set_offline_bounce(false);
-            assert_eq!(dyn_eng.latency_samples(), 7);
+            assert_eq!(dyn_eng.latency_samples(), 16);
             dyn_eng.set_maximize_tier_on_bounce(true);
             assert!(dyn_eng.maximize_tier_on_bounce());
             assert_eq!(dyn_eng.effective_tier(), Tier::Lite);

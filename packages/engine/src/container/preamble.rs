@@ -11,8 +11,8 @@ use crate::schema::DnamError;
 use crate::types::Tier;
 
 use super::wire::{
-    CP1_MAGIC, ContainerWireError, DMU1_HEADER_SIZE, DMUE_FOOTER_SIZE, DnamPreambleWire,
-    V4_HEADER_OFFSET, V4_PREAMBLE_SIZE, parse_dcrc_record_rt, validate_v4_directory_extents_rt,
+    ContainerWireError, DMU1_HEADER_SIZE, DMUE_FOOTER_SIZE, DnamPreambleWire, V4_HEADER_OFFSET,
+    V4_PREAMBLE_SIZE, parse_dcrc_record_rt, validate_v4_directory_extents_rt,
 };
 use super::{
     CONTAINER_VERSION_MAJOR, CONTAINER_VERSION_MINOR, DNAM_MAGIC, FLAG_ENCRYPTED_ARENA,
@@ -82,15 +82,9 @@ const _: () = assert!(size_of::<DnamPreamble>() == 128);
 const _: () = assert!(align_of::<DnamPreamble>() == 64);
 
 fn scan_shared_control_count(shared_slice: &[u8]) -> u16 {
-    if shared_slice.len() >= 4 && shared_slice[0..4] == CP1_MAGIC {
-        return 0;
-    }
     let mut count = 0usize;
     let mut off = 0usize;
     while off + 64 <= shared_slice.len() {
-        if shared_slice[off..off + 4] == CP1_MAGIC {
-            break;
-        }
         let Ok(wire) = ControlClampDescriptorWire::ref_from_bytes(&shared_slice[off..off + 64])
         else {
             break;
@@ -410,16 +404,16 @@ mod tests {
         let mut p = DnamPreamble::from_bytes(&container).unwrap();
         assert_eq!(size_of::<DnamPreamble>(), 128);
         assert_eq!(align_of::<DnamPreamble>(), 64);
-        assert_eq!(p.version_major, 4);
+        assert_eq!(p.version_major, 5);
         assert_eq!(p.version_minor, 0);
         assert_eq!(p.highest_tier(), Tier::Ultra);
         assert_eq!(p.dbin_offset, 0);
         assert_eq!(p.dbin_prefix_bytes, 0);
         assert_eq!(p.crc_dbin_prefix, 0);
-        assert_eq!(p.arena_lite_end_cl, 85);
-        assert_eq!(p.arena_full_end_cl, 139);
-        assert_eq!(p.arena_pro_end_cl, 269);
-        assert_eq!(p.arena_ultra_end_cl, 476);
+        assert_eq!(p.arena_lite_end_cl, crate::container::ARENA_LITE_END_CL);
+        assert_eq!(p.arena_full_end_cl, crate::container::ARENA_FULL_END_CL);
+        assert_eq!(p.arena_pro_end_cl, crate::container::ARENA_PRO_END_CL);
+        assert_eq!(p.arena_ultra_end_cl, crate::container::ARENA_ULTRA_END_CL);
         assert_eq!(p.to_bytes()[0..4], DNAM_MAGIC);
 
         // Non-zero crc_dbin_prefix when dbin_prefix_bytes == 0 must fail closed.
@@ -439,21 +433,30 @@ mod tests {
         assert_eq!(p.crc32c_for_tier(Tier::Full), 22);
         assert_eq!(p.crc32c_for_tier(Tier::Pro), 33);
         assert_eq!(p.crc32c_for_tier(Tier::Ultra), 44);
-        assert_eq!(p.arena_end_for_tier(Tier::Lite), 85 * 64);
-        assert_eq!(p.arena_end_for_tier(Tier::Full), 139 * 64);
-        assert_eq!(p.arena_end_for_tier(Tier::Pro), 269 * 64);
-        assert_eq!(p.arena_end_for_tier(Tier::Ultra), 476 * 64);
+        assert_eq!(
+            p.arena_end_for_tier(Tier::Lite),
+            crate::container::ARENA_OFFSET_LITE_END as usize
+        );
+        assert_eq!(
+            p.arena_end_for_tier(Tier::Full),
+            crate::container::ARENA_OFFSET_FULL_END as usize
+        );
+        assert_eq!(
+            p.arena_end_for_tier(Tier::Pro),
+            crate::container::ARENA_OFFSET_PRO_END as usize
+        );
+        assert_eq!(
+            p.arena_end_for_tier(Tier::Ultra),
+            crate::container::ARENA_OFFSET_ULTRA_END as usize
+        );
 
-        // Scan CP1 shared controls until sentinel or CP1 magic
-        let mut shared_buf = vec![0u8; 64];
-        shared_buf[0..4].copy_from_slice(&crate::container::CP1_MAGIC);
+        // Scan shared controls until empty sentinel descriptor
+        let shared_buf = vec![0u8; 64];
         assert_eq!(scan_shared_control_count(&shared_buf), 0);
         let mut one_desc = vec![0u8; 128];
         one_desc[12..16].copy_from_slice(zerocopy::IntoBytes::as_bytes(
             &zerocopy::byteorder::little_endian::F32::new(1.0),
         )); // safe_max_base (offset 12..16) > safe_min_base
-        assert_eq!(scan_shared_control_count(&one_desc), 1);
-        one_desc[64..68].copy_from_slice(&crate::container::CP1_MAGIC);
         assert_eq!(scan_shared_control_count(&one_desc), 1);
 
         // Directory invariants & unaligned tier_end rejections

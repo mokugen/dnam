@@ -11,7 +11,6 @@ use dnam_vm::bin::{
 };
 use dnam_vm::graph::VmReloadHeadroom;
 use dnam_vm::graph::slab::ctrl_latch::latch_immediate_at_init_or_reset;
-use zerocopy::FromZeros;
 use zerocopy::byteorder::little_endian::U16;
 
 use super::{DnamEngine, EngineBackend, HostShellPatchbay, TempoSyncState};
@@ -31,10 +30,10 @@ pub(crate) fn build_default_identity_dnam_bin(max_tier: Tier) -> alloc::vec::Vec
         Tier::Pro => 0x0007,
         Tier::Ultra => 0x000F,
     };
-    a0.crossbar.cell_desc.tier_flags = U16::new(tier_mask);
-    let a1 = Arena1FullDeltaWire::new_zeroed();
-    let a2 = Arena2ProDeltaWire::new_zeroed();
-    let a3 = Arena3UltraDeltaWire::new_zeroed();
+    a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(tier_mask);
+    let a1 = Arena1FullDeltaWire::default_v5();
+    let a2 = Arena2ProDeltaWire::default_v5();
+    let a3 = Arena3UltraDeltaWire::default_v5();
     encode_dnam_bin(&DnamBinBuildInput {
         reference_sample_rate_hz: 48_000,
         header_flags: DNBN_FLAG_STEREO_OUT | DNBN_FLAG_AUTO_UNITY,
@@ -44,13 +43,10 @@ pub(crate) fn build_default_identity_dnam_bin(max_tier: Tier) -> alloc::vec::Vec
         declared_max_delay_48k: 128,
         dc_blocker_pole_5hz: dnam_vm::math::TANK_DC_BLOCKER_48K_F32,
         tail_time_ms: 0.0,
-        ro_pole_48k: 0.0,
         switch_xfade_samples: 128,
         content_hash_prefix: [0; 8],
         controls: &[],
-        cp1_overflow: &[],
         tsyn: &[],
-        cext: None,
         arena0: &a0,
         arena1: (max_tier >= Tier::Full).then_some(&a1),
         arena2: (max_tier >= Tier::Pro).then_some(&a2),
@@ -83,8 +79,8 @@ fn compute_model_384k_transport_headroom(
     let wires = [
         Some(&bin_view.arena0.transport_lite),
         bin_view.arena1.map(|a| &a.transport_full),
-        bin_view.arena2.map(|a| &a.transport_pro[0]),
-        bin_view.arena3.map(|a| &a.transport_ultra[0]),
+        bin_view.arena2.map(|a| &a.transport_pro),
+        bin_view.arena3.map(|a| &a.transport_ultra),
     ];
     let mut max_fp16_frames = 0_usize;
     let mut max_f32_frames = 0_usize;
@@ -500,11 +496,11 @@ mod tests {
         assert_eq!(live_zoh.host_rate_hz, 192_000.0);
         assert_eq!(live_zoh.f_s_vm, 192_000.0);
         assert_eq!(live_zoh.render_mode, dnam_vm::RenderMode::Live);
-        assert_eq!(engine.vm.get_latency_samples(), 7);
+        assert_eq!(engine.vm.get_latency_samples(), 16);
         assert_eq!(bounce_zoh.host_rate_hz, 192_000.0);
         assert_eq!(bounce_zoh.f_s_vm, 192_000.0);
         assert_eq!(bounce_zoh.render_mode, dnam_vm::RenderMode::Master);
-        assert_eq!(engine.bounce_vm.get_latency_samples(), 31);
+        assert_eq!(engine.bounce_vm.get_latency_samples(), 32);
         assert!((engine.patchbay.return_align_l.delay_samples() - 16.0).abs() < 1.0e-4);
 
         let in_l = [0.2_f32; 48];

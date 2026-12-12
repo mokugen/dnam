@@ -292,8 +292,7 @@ mod tests {
     use alloc::collections::BTreeMap;
     use alloc::string::String;
     use alloc::vec;
-    use dnam_vm::bin::{DnamBinView, PIPE_CANONICAL_V4_SONA};
-    use dnam_vm::control::Cp1ContributorSlot;
+    use dnam_vm::bin::{CONTROL_BUS_V5_MAGIC, CTRL_BUS_V5_FLAG_ACTIVE, DnamBinView};
     use dnam_vm::math::ScalarBackend;
     use dnam_vm::types::Tier as VmTier;
 
@@ -347,10 +346,7 @@ mod tests {
             .unwrap();
         assert!(engine.header().is_none());
         assert_eq!(engine.tier(), Tier::Ultra);
-        assert_eq!(
-            engine.vm.slab().cold().wire_crossbar.pipeline_flags.get(),
-            PIPE_CANONICAL_V4_SONA
-        );
+        assert_eq!(engine.vm.get_latency_samples(), 16);
 
         let mut small_engine =
             DnamEngine::<ScalarBackend>::from_bytes_owned(&lite_c, Tier::Lite, 48_000).unwrap();
@@ -467,16 +463,12 @@ mod tests {
 
         let descriptors = hdr.compile_clamp_descriptors().unwrap();
         let wire_ctrls: vec::Vec<_> = descriptors.iter().map(|d| d.to_wire()).collect();
-        let mut slot = Cp1ContributorSlot::zero();
-        slot.lanes = 1;
-        slot.control_idx = 0;
-        slot.main_base[0][0] = 0.25;
-        slot.emb[0] = 1.0;
-        slot.v_base[0] = 0.1;
-
-        let cp1_stream = crate::container::encode_cp1_shared_stream(&[slot]).unwrap();
         let dbin = {
-            let a0 = dnam_vm::bin::DnamBinBuildInput::default_arena0_lite();
+            let mut a0 = dnam_vm::bin::DnamBinBuildInput::default_arena0_lite();
+            a0.control_bus.magic = CONTROL_BUS_V5_MAGIC;
+            a0.control_bus.flags = CTRL_BUS_V5_FLAG_ACTIVE;
+            a0.control_bus.xi_dim = 1;
+            a0.control_bus.active_protos = 1;
             dnam_vm::bin::encode_dnam_bin(&dnam_vm::bin::DnamBinBuildInput {
                 reference_sample_rate_hz: 48_000,
                 header_flags: dnam_vm::bin::DNBN_FLAG_STEREO_OUT,
@@ -486,13 +478,10 @@ mod tests {
                 declared_max_delay_48k: 128,
                 dc_blocker_pole_5hz: 0.995,
                 tail_time_ms: 0.0,
-                ro_pole_48k: 0.0,
                 switch_xfade_samples: 128,
                 content_hash_prefix: [0; 8],
                 controls: &wire_ctrls,
-                cp1_overflow: &cp1_stream,
                 tsyn: &[],
-                cext: None,
                 arena0: &a0,
                 arena1: None,
                 arena2: None,
@@ -504,7 +493,7 @@ mod tests {
 
         let view =
             DnamContainerView::from_bytes(&c_cp1, &DefaultCryptoProvider::default()).unwrap();
-        assert_eq!(view.cp1_contributors.len(), 1);
+        assert_eq!(view.clamp_descriptors.len(), 1);
 
         let mut eng = DnamEngine::<ScalarBackend>::with_max_capacity();
         assert!(matches!(
@@ -513,16 +502,7 @@ mod tests {
         ));
         eng.reload_model_in_place(&c_cp1, Tier::Lite, 48_000)
             .unwrap();
-        assert_eq!(
-            eng.vm
-                .slab()
-                .cold()
-                .ctrl_bus
-                .as_ref()
-                .unwrap()
-                .num_contributors,
-            1
-        );
+        assert!(eng.vm.slab().cold().ctrl_bus.is_some());
 
         let base_zero_dbin = build_test_dnam_bin(
             Tier::Lite,

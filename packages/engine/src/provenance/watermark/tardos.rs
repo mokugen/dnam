@@ -1,6 +1,6 @@
-//! Layer 3 Two-Seed Arcsine Tardos Traitor-Tracing Codebook (`TardosCodebook7680`),
-//! Coordinate-Space `EMR`-Masked Envelopes, `fp16` `W_readout` Watermarking with
-//! `2 * fp16_ulp(w)` survival floor, and `SO(4)` `Q_buyer^-1` Unrotation (`watermark/tardos.rs`).
+//! Layer 1 Live-Carrier Two-Seed Arcsine Tardos Traitor-Tracing Codebook (`TardosCodebook7680`),
+//! Coordinate-Space `EMR`-Masked Envelopes, `fp16` `2 * fp16_ulp(w)` Survival Floor, and
+//! `SO(4)`/`SO(8)` `Q_head^T` Unrotation (`watermark/tardos.rs`).
 //!
 //! Canonical Reference: `docs/specs/security/watermarking_and_marketplace.md` (`ref[sec.watermark.tardos-code]`).
 
@@ -9,16 +9,14 @@ pub(crate) mod layout_7680;
 pub(crate) mod masking;
 
 use alloc::vec::Vec;
-use core::mem::offset_of;
 use core::ops::Deref;
 
 use dnam_kernels::{f32_to_fp16, fp16_to_f32};
-use dnam_vm::bin::{ARENA_TIER_BYTES, Arena0ControlBusWire, Arena0LiteWire};
+use dnam_vm::bin::ARENA_TIER_BYTES;
 use zerocopy::byteorder::little_endian::{F32, U16, U32};
 use zerocopy::{FromBytes, IntoBytes};
 
 const ARENA_LITE_BYTES: usize = ARENA_TIER_BYTES[0];
-const A0_CONTROL_BUS_OFFSET: usize = offset_of!(Arena0LiteWire, control_bus_lite);
 
 use crate::provenance::TARDOS_CASCADE_WEIGHTS;
 use crate::provenance::chacha20::chacha20_block_64b;
@@ -27,17 +25,15 @@ use crate::provenance::sha256::sha256_digest;
 use crate::schema::{DnamError, cold_sqrt_f64};
 
 use super::max_tiers_for_arena_len;
+use super::{apply_z_head_so4_rotation, apply_z_head_so8_rotation, transpose_4x4, transpose_8x8};
 pub use buyer_reframe::reframe_buyer_container_with_dbin;
 #[cfg(feature = "crypto")]
 pub use buyer_reframe::reframe_buyer_dau1_container_with_dbin;
-pub use layout_7680::{
-    TARDOS_CASCADE_RANGES, TARDOS_ULTRA_RESERVE_RANGE, TARDOS_W_READOUT_FP16_RANGES,
-};
+pub use layout_7680::{TARDOS_ACTIVE_COORDS, TARDOS_CASCADE_RANGES, TARDOS_W_READOUT_FP16_RANGES};
 pub(crate) use layout_7680::{TARDOS_F32_SPANS, TARDOS_FP16_SPANS, TARDOS_TIER_INDEX_BOUNDS};
 pub use masking::{
-    TARDOS_ACTIVE_LATENT_MASK_THRESH, TARDOS_DEFAULT_KNOBS_END, TARDOS_DEFAULT_KNOBS_START,
-    TARDOS_GLOBAL_LATENT_MODS_END, TARDOS_GLOBAL_LATENT_MODS_START, TARDOS_LITE_LATENT_MODS_END,
-    TARDOS_LITE_LATENT_MODS_START, TARDOS_ULTRA_LATENT_MODS_END, TARDOS_ULTRA_LATENT_MODS_START,
+    TARDOS_ACTIVE_LATENT_MASK_THRESH, TARDOS_GRA_V_PROTO_END, TARDOS_GRA_V_PROTO_START,
+    TARDOS_GRA_W_RAT_DIRECT_END, TARDOS_GRA_W_RAT_DIRECT_START,
     mask_tardos_stage_latent_active_coords,
 };
 
@@ -75,7 +71,7 @@ pub(crate) fn write_u16_le(arena: &mut [u8], byte_offset: usize, val: u16) {
 
 /// Computes `binary16` (`fp16`) unit-in-last-place at `w`: `2^(max(-24, floor(log2|w|) - 10))`.
 #[inline]
-pub(crate) fn fp16_ulp(w: f32) -> f32 {
+pub fn fp16_ulp(w: f32) -> f32 {
     let aw = w.abs();
     if !aw.is_finite() || aw <= 6.103_515_6e-5 {
         5.960_464_5e-8 // 2^-24 subnormal fp16 ULP
@@ -87,16 +83,21 @@ pub(crate) fn fp16_ulp(w: f32) -> f32 {
 }
 
 /// Returns `true` if `global_idx` (`0..7,680`) belongs to the `64` Role A coordinates
-/// (`0..16`, `655..671`, `1,159..1,175`, `3,051..3,067`).
+/// (`0..16`, `3_055..3_071`, `3_567..3_583`, `4_575..4_591`).
 #[inline]
 pub const fn is_role_a_cascade_index(global_idx: usize) -> bool {
-    global_idx < 16
-        || (global_idx >= 655 && global_idx < 671)
-        || (global_idx >= 1_159 && global_idx < 1_175)
-        || (global_idx >= 3_051 && global_idx < 3_067)
+    let mut i = 0;
+    while i < 4 {
+        let start = TARDOS_TIER_INDEX_BOUNDS[i].0;
+        if global_idx >= start && global_idx < start + 16 {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
-/// Visits `(global_idx, byte_offset)` of all `2,447` non-backbone `F32` Role B Tardos weights in `arena_len`.
+/// Visits `(global_idx, byte_offset)` of all `768` live `F32` Role B Tardos weights in `arena_len`.
 pub fn for_each_tardos_f32_offset_up_to<F: FnMut(usize, usize)>(
     arena_len: usize,
     mut f: F,
@@ -115,7 +116,7 @@ pub fn for_each_tardos_f32_offset_up_to<F: FnMut(usize, usize)>(
     count
 }
 
-/// Visits `(global_idx, byte_offset)` of all `3,360` linear `fp16` (`U16`) Role B carriers in `arena_len`.
+/// Visits `(global_idx, byte_offset)` of all `5,583` live `fp16` (`U16`) Role B carriers in `arena_len`.
 pub fn for_each_tardos_fp16_offset_up_to<F: FnMut(usize, usize)>(
     arena_len: usize,
     mut f: F,
@@ -134,11 +135,11 @@ pub fn for_each_tardos_fp16_offset_up_to<F: FnMut(usize, usize)>(
     count
 }
 
-/// Maps a Role B global coordinate `global_idx` (`0..5,871`) to `(tier, slot_32, lane_4)`
-/// (`None` for the `64` Role A coordinates and `5,871..7,680` unassigned tail).
+/// Maps a Role B global coordinate `global_idx` (`0..6,415`) to `(tier, slot_32, lane_4)`
+/// (`None` for the `64` Role A coordinates and `6,415..7,680` unassigned tail).
 #[inline]
 pub const fn role_b_head_slot_for_index(global_idx: usize) -> Option<(usize, usize, usize)> {
-    if global_idx >= 5_871 || is_role_a_cascade_index(global_idx) {
+    if global_idx >= TARDOS_ACTIVE_COORDS || is_role_a_cascade_index(global_idx) {
         return None;
     }
     let mut i = 0;
@@ -157,7 +158,7 @@ pub const fn role_b_head_slot_for_index(global_idx: usize) -> Option<(usize, usi
 }
 
 /// Two-Seed Arcsine Tardos Traitor-Tracing Codebook (`7,680` coordinate view across `Arena 0..3`:
-/// `64` Role A zeroed + `5,807` Role B `F32`/`fp16` carriers + `1,809` unassigned `0.0` tail,
+/// `64` Role A zeroed + `6,351` live Role B `F32`/`fp16` carriers + `1,265` unassigned `0.0` tail,
 /// `ref[sec.watermark.tardos-code]`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TardosCodebook7680 {
@@ -351,7 +352,7 @@ pub fn generate_tardos_code_7680(
 }
 
 /// Computes strictly positive coordinate-space `EMR`-masked perturbation envelopes
-/// $\epsilon_i \in [5 \times 10^{-5},\, 2 \times 10^{-4}]$ across all `5,807` Role B coordinates
+/// $\epsilon_i \in [5 \times 10^{-5},\, 2 \times 10^{-4}]$ across all `6,351` live Role B coordinates
 /// (`0.0` on Role A and unassigned tail coordinates, `ref[sec.watermark.tardos-code]`).
 pub fn compute_emr_masked_tardos_envelopes(
     gram_diag_256: &[f64; 256],
@@ -359,13 +360,13 @@ pub fn compute_emr_masked_tardos_envelopes(
 ) -> [f32; TARDOS_CASCADE_WEIGHTS] {
     let mut envelopes = [0.0_f32; TARDOS_CASCADE_WEIGHTS];
     let min_mask = epsilon_mask_lr[0].min(epsilon_mask_lr[1]).max(0.0);
-    for idx in 0..TARDOS_CASCADE_WEIGHTS {
+    for (idx, slot) in envelopes.iter_mut().enumerate() {
         if let Some((tier, slot_32, lane)) = role_b_head_slot_for_index(idx) {
             let group_16 = slot_32 % 16;
             let feat_idx = tier * 64 + group_16 * 4 + lane;
             let g_diag = gram_diag_256[feat_idx].max(1e-12);
             let raw_eps = min_mask / cold_sqrt_f64(g_diag);
-            envelopes[idx] = raw_eps.clamp(5e-5, 2e-4) as f32;
+            *slot = raw_eps.clamp(5e-5, 2e-4) as f32;
         }
     }
     envelopes
@@ -416,8 +417,8 @@ fn write_fp16_tardos_sample(arena: &mut [u8], byte_off: usize, chip: f32, eps: f
     }
 }
 
-/// Embeds **Layer 3 (`fp16` `W_readout` Tardos Perturbation)** enforcing the `2 * fp16_ulp(w)` survival
-/// floor across all retained linear `fp16` Role B coordinates in `Arena 0..3`.
+/// Embeds live `fp16` Role B Tardos perturbation (`W_ro_head`, `GRA` `v_proto` / `w_rat_direct`)
+/// enforcing the `>= 2 * fp16_ulp(w)` survival floor across all retained tiers in `Arena 0..3`.
 pub fn apply_tardos_w_readout_fp16(
     arena: &mut [u8],
     code: &[f32],
@@ -430,7 +431,7 @@ pub fn apply_tardos_w_readout_fp16(
     Ok(())
 }
 
-/// Scores **Layer 3 (`fp16` Role B Tardos Perturbation)** on `suspect_arena` vs `master_arena`.
+/// Scores live `fp16` Role B Tardos perturbation on `suspect_arena` vs `master_arena`.
 pub fn score_tardos_w_readout_fp16(
     master_arena: &[u8],
     suspect_arena: &[u8],
@@ -460,8 +461,9 @@ pub fn score_tardos_w_readout_fp16(
     Ok(corr / cold_sqrt_f64(active_y2.max(1.0)))
 }
 
-/// Embeds **Layer 3 (Prefix-Composable Spread-Spectrum Tardos Watermark)** across all retained
-/// `5,807` Role B `F32` and `fp16` carriers (`Role A` untouched).
+/// Embeds **Layer 1 (Live-Carrier Prefix-Composable Spread-Spectrum Tardos Watermark)** across all
+/// retained `6,351` Role B `F32` (`W_ro`, `T_dense`, `L_modal`) and `fp16` (`W_ro_head`, `GRA`)
+/// carriers (`Role A` untouched).
 pub fn apply_tardos_watermark_7680(
     arena: &mut [u8],
     code: &[f32],
@@ -471,15 +473,15 @@ pub fn apply_tardos_watermark_7680(
     for_each_tardos_f32_offset_up_to(arena.len(), |idx, byte_off| {
         let chip = chip_sign(code[idx]);
         let w = read_f32_wire(arena, byte_off);
-        if w.is_finite() {
+        if w.is_finite() && chip != 0.0 && epsilon > 0.0 {
             write_f32_wire(arena, byte_off, w + epsilon * chip);
         }
     });
     apply_tardos_w_readout_fp16(arena, code, epsilon)
 }
 
-/// Embeds **Layer 3 (`EMR`-Masked Spread-Spectrum Tardos Watermark)** using per-coordinate
-/// envelopes $\epsilon_i$ on Role B (`2 * fp16_ulp(w)` floor on `fp16`; `0.0` on Role A).
+/// Embeds **Layer 1 (`EMR`-Masked Live-Carrier Spread-Spectrum Tardos Watermark)** using
+/// per-coordinate envelopes $\epsilon_i$ on Role B (`>= 2 * fp16_ulp(w)` floor on `fp16`; `0.0` on Role A).
 pub fn apply_tardos_watermark_7680_envelopes(
     arena: &mut [u8],
     code: &[f32],
@@ -490,7 +492,7 @@ pub fn apply_tardos_watermark_7680_envelopes(
         let chip = chip_sign(code[idx]);
         let eps = envelopes[idx].max(0.0);
         let w = read_f32_wire(arena, byte_off);
-        if w.is_finite() {
+        if w.is_finite() && chip != 0.0 && eps > 0.0 {
             write_f32_wire(arena, byte_off, w + eps * chip);
         }
     });
@@ -505,55 +507,19 @@ pub fn apply_tardos_watermark_7680_envelopes(
     Ok(())
 }
 
-/// Computes the symmetric Škorić–Tardos Z-score ($\sigma$) of `suspect_arena` against `master_arena`
-/// and `code` (`Q_buyer == None` for unrotated master comparison).
-pub fn score_tardos_watermark_7680(
+fn score_unrotated_arenas(
     master_arena: &[u8],
     suspect_arena: &[u8],
     code: &[f32],
-) -> Result<f64, DnamError> {
-    score_tardos_watermark_7680_with_buyer_gauge(master_arena, suspect_arena, code, None)
-}
-
-/// Computes the symmetric Škorić–Tardos Z-score ($\sigma$) of `suspect_arena` against `master_arena`,
-/// inverse-rotating `control_bus_lite.w_ctrl[1..16][0..4]` by `Q_buyer^-1` when `q_buyer_4x4` is `Some`.
-pub fn score_tardos_watermark_7680_with_buyer_gauge(
-    master_arena: &[u8],
-    suspect_arena: &[u8],
-    code: &[f32],
-    q_buyer_4x4: Option<&[[f32; 4]; 4]>,
 ) -> Result<f64, DnamError> {
     let shared_len = master_arena.len().min(suspect_arena.len());
     let _ = validate_tardos_args(shared_len, code.len())?;
     let mut corr = 0.0_f64;
     let mut active_y2 = 0.0_f64;
 
-    let suspect_w_ctrl_opt = q_buyer_4x4.and_then(|_| {
-        Arena0ControlBusWire::ref_from_prefix(suspect_arena.get(A0_CONTROL_BUS_OFFSET..)?)
-            .ok()
-            .map(|(cb, _)| cb.w_ctrl)
-    });
-
     for_each_tardos_f32_offset_up_to(shared_len, |idx, byte_off| {
         let w_m = read_f32_wire(master_arena, byte_off);
-        let w_s = if (120..360).contains(&idx)
-            && let (Some(q), Some(w_ctrl)) = (q_buyer_4x4, suspect_w_ctrl_opt.as_ref())
-        {
-            let rel = idx - 120;
-            let row = 1 + (rel / 16);
-            let col = rel % 16;
-            if col < 4 {
-                let mut acc = 0.0_f32;
-                for k in 0..4 {
-                    acc += w_ctrl[row][k].get() * q[col][k];
-                }
-                acc
-            } else {
-                read_f32_wire(suspect_arena, byte_off)
-            }
-        } else {
-            read_f32_wire(suspect_arena, byte_off)
-        };
+        let w_s = read_f32_wire(suspect_arena, byte_off);
         if !w_m.is_finite() || !w_s.is_finite() {
             return;
         }
@@ -587,6 +553,53 @@ pub fn score_tardos_watermark_7680_with_buyer_gauge(
         active_y2 += y_i * y_i;
     });
     Ok(corr / cold_sqrt_f64(active_y2.max(1.0)))
+}
+
+/// Computes the symmetric Škorić–Tardos Z-score ($\sigma$) of `suspect_arena` against `master_arena`
+/// and `code` (`Q_buyer == None` for unrotated master comparison).
+pub fn score_tardos_watermark_7680(
+    master_arena: &[u8],
+    suspect_arena: &[u8],
+    code: &[f32],
+) -> Result<f64, DnamError> {
+    score_tardos_watermark_7680_with_buyer_gauge(master_arena, suspect_arena, code, None)
+}
+
+/// Computes the symmetric Škorić–Tardos Z-score ($\sigma$) of `suspect_arena` against `master_arena`,
+/// inverse-rotating `z_head[0..4]` (`v_proto_fp16`, `w_rat_direct_fp16`, `w_ro_head_fp16`) by
+/// `Q_buyer^T` when `q_buyer_4x4` is `Some`.
+pub fn score_tardos_watermark_7680_with_buyer_gauge(
+    master_arena: &[u8],
+    suspect_arena: &[u8],
+    code: &[f32],
+    q_buyer_4x4: Option<&[[f32; 4]; 4]>,
+) -> Result<f64, DnamError> {
+    let shared_len = master_arena.len().min(suspect_arena.len());
+    let _ = validate_tardos_args(shared_len, code.len())?;
+    if let Some(q) = q_buyer_4x4 {
+        let mut unrotated = suspect_arena[..shared_len].to_vec();
+        let qt = transpose_4x4(q);
+        apply_z_head_so4_rotation(&mut unrotated, &qt)?;
+        score_unrotated_arenas(master_arena, &unrotated, code)
+    } else {
+        score_unrotated_arenas(master_arena, suspect_arena, code)
+    }
+}
+
+/// Computes the symmetric Škorić–Tardos Z-score ($\sigma$) after inverse-rotating the full `SO(8)`
+/// `z_head[0..8]` latent subspace by `Q_head^T`.
+pub fn score_tardos_watermark_7680_with_so8_gauge(
+    master_arena: &[u8],
+    suspect_arena: &[u8],
+    code: &[f32],
+    q_buyer_8x8: &[[f32; 8]; 8],
+) -> Result<f64, DnamError> {
+    let shared_len = master_arena.len().min(suspect_arena.len());
+    let _ = validate_tardos_args(shared_len, code.len())?;
+    let mut unrotated = suspect_arena[..shared_len].to_vec();
+    let qt = transpose_8x8(q_buyer_8x8);
+    apply_z_head_so8_rotation(&mut unrotated, &qt)?;
+    score_unrotated_arenas(master_arena, &unrotated, code)
 }
 
 /// Standalone Role B reciprocal bilinear gauge helper strictly inside Role B `F32` carriers for `tier`.
@@ -657,23 +670,22 @@ mod tests {
     fn test_tardos_codebook_7680_partition_and_ulp_floor() {
         assert_eq!(role_b_head_slot_for_index(TARDOS_CASCADE_WEIGHTS), None);
         assert_eq!(role_b_head_slot_for_index(0), None);
-        assert_eq!(role_b_head_slot_for_index(655), None);
-        assert_eq!(role_b_head_slot_for_index(1_159), None);
-        assert_eq!(role_b_head_slot_for_index(3_051), None);
-        assert_eq!(role_b_head_slot_for_index(5_871), None);
+        assert_eq!(role_b_head_slot_for_index(3_055), None);
+        assert_eq!(role_b_head_slot_for_index(3_567), None);
+        assert_eq!(role_b_head_slot_for_index(4_575), None);
+        assert_eq!(role_b_head_slot_for_index(TARDOS_ACTIVE_COORDS), None);
         assert!(role_b_head_slot_for_index(16).is_some());
-        assert!(role_b_head_slot_for_index(383).is_some());
-        assert!(role_b_head_slot_for_index(5_619).is_some());
+        assert!(role_b_head_slot_for_index(160).is_some());
+        assert!(role_b_head_slot_for_index(6_414).is_some());
 
         let codebook = generate_tardos_code_7680(&[0u8; 32], "model-x", "lic-y");
         assert_eq!(codebook.as_ref().len(), TARDOS_CASCADE_WEIGHTS);
-        // Verify 5,871..7,680 tail (and the reclaimed [160..164] gap in stage_latent_ctrl_ultra_fp16) is strictly 0.0
-        for idx in 5_871..TARDOS_CASCADE_WEIGHTS {
+        for idx in TARDOS_ACTIVE_COORDS..TARDOS_CASCADE_WEIGHTS {
             assert_eq!(codebook.chips[idx], 0.0);
             assert_eq!(codebook.accusation_weights[idx], 0.0);
         }
 
-        // Verify tiny perturbation still survives on large |w| via 2 * fp16_ulp(w) floor
+        // Verify tiny perturbation still survives on large |w| via >= 2 * fp16_ulp(w) floor
         let mut big_w_arena = alloc::vec![0u8; ARENA_LITE_BYTES];
         let first_fp16_off = TARDOS_FP16_SPANS[0].byte_base;
         let orig_bits = f32_to_fp16(4.0);
@@ -709,7 +721,7 @@ mod tests {
                 score_tardos_w_readout_fp16(&alloc::vec![0u8; size], &arena, &codebook).unwrap();
             assert!(
                 ro_z > 8.0,
-                "fp16 W_readout Z-score on size {size} too low: {ro_z}"
+                "fp16 Role B Z-score on size {size} too low: {ro_z}"
             );
             let zero_score = score_tardos_watermark_7680(&arena, &arena, &codebook).unwrap();
             assert_eq!(zero_score, 0.0);
@@ -719,9 +731,10 @@ mod tests {
         let mut ultra = alloc::vec![0u8; ARENA_OFFSET_ULTRA_END as usize];
         apply_cascade_head_gauge(&mut ultra, 3, &[[0.5; 4]; 32]).unwrap();
         assert!(apply_cascade_head_gauge(&mut ultra, 1, &[[0.5; 4]; 32]).is_err());
+        let mut fresh_ultra = alloc::vec![0u8; ARENA_OFFSET_ULTRA_END as usize];
         let mut bad_delta = [[0.0_f32; 4]; 32];
         bad_delta[0][0] = -1.0;
-        assert!(apply_cascade_head_gauge(&mut ultra, 0, &bad_delta).is_err());
+        assert!(apply_cascade_head_gauge(&mut fresh_ultra, 3, &bad_delta).is_err());
     }
 
     #[test]
@@ -733,9 +746,9 @@ mod tests {
         let mut code = alloc::vec![0.0_f32; TARDOS_CASCADE_WEIGHTS];
         code[16] = 1.0;
         code[17] = -1.0;
-        code[383] = 1.0;
-        code[384] = 1.0;
-        code[385] = 0.0;
+        code[160] = 1.0;
+        code[161] = 1.0;
+        code[162] = 0.0;
         let envs = [1e-4_f32; TARDOS_CASCADE_WEIGHTS];
 
         let mut a1 = alloc::vec![0u8; ARENA_LITE_BYTES];

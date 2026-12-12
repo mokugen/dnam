@@ -6,13 +6,12 @@ use alloc::vec::Vec;
 
 use dnam_vm::VmError;
 use dnam_vm::bin::DnamBinView;
-use dnam_vm::control::{ControlClampDescriptor, Cp1ContributorSlot};
+use dnam_vm::control::ControlClampDescriptor;
 
 use super::super::wire::{
-    ContainerWireError, V4_PREAMBLE_SIZE, decode_cp1_shared_stream_into_slice,
-    parse_dcrc_record_rt, validate_v4_dnam_layout_no_alloc_rt,
+    ContainerWireError, V4_PREAMBLE_SIZE, parse_dcrc_record_rt, validate_v4_dnam_layout_no_alloc_rt,
 };
-use super::super::{CP1_MAGIC, DNAM_MAGIC, FLAG_ENCRYPTED_ARENA, crc32c_update};
+use super::super::{DNAM_MAGIC, FLAG_ENCRYPTED_ARENA, crc32c_update};
 use crate::schema::DnamError;
 
 #[cold]
@@ -173,13 +172,13 @@ pub(crate) fn extract_or_assemble_dnam_bin_cold<'b>(
     Ok(Cow::Owned(assembled))
 }
 
-/// Validates embedded `.dnam-bin` framing and decodes control descriptors and `CP1\0` slots
+/// Validates embedded `.dnam-bin` framing and decodes control descriptors
 /// from its `shared_controls` section.
 pub(super) fn decode_controls_from_embedded_dbin(
     dbin_prefix: &[u8],
     plain_arena: &[u8],
     expected_retained_tier: u8,
-) -> Result<(Vec<ControlClampDescriptor>, Vec<Cp1ContributorSlot>), DnamError> {
+) -> Result<Vec<ControlClampDescriptor>, DnamError> {
     let mut assembled = Vec::with_capacity(dbin_prefix.len() + plain_arena.len());
     assembled.extend_from_slice(dbin_prefix);
     assembled.extend_from_slice(plain_arena);
@@ -198,39 +197,7 @@ pub(super) fn decode_controls_from_embedded_dbin(
         .iter()
         .map(ControlClampDescriptor::from_wire)
         .collect();
-    let mut cp1_contributors = Vec::new();
-    if dbin_view.cp1_overflow.len() >= 8 && dbin_view.cp1_overflow.starts_with(&CP1_MAGIC) {
-        let count = zerocopy::FromBytes::ref_from_bytes(&dbin_view.cp1_overflow[4..6])
-            .map_or(0_usize, |v: &zerocopy::byteorder::little_endian::U16| {
-                v.get() as usize
-            });
-        cp1_contributors.resize(count, Cp1ContributorSlot::zero());
-        let decoded =
-            decode_cp1_shared_stream_into_slice(dbin_view.cp1_overflow, &mut cp1_contributors)?;
-        cp1_contributors.truncate(decoded);
-    } else {
-        let count = usize::from(
-            dbin_view
-                .arena0
-                .control_bus_lite
-                .cp1_dir
-                .cp1_dir_count
-                .get(),
-        );
-        if count > 0 {
-            cp1_contributors.resize(count, Cp1ContributorSlot::zero());
-            let decoded = dnam_vm::control::cp1::decode_cp1_contributors(
-                &dbin_view.arena0.control_bus_lite,
-                dbin_view.arena3.map(|w| &w.control_bus_ultra_delta),
-                &[],
-                dbin_view.control_descriptors.len(),
-                &mut cp1_contributors,
-            )
-            .map_err(map_vm_error)?;
-            cp1_contributors.truncate(decoded);
-        }
-    }
-    Ok((clamp_descriptors, cp1_contributors))
+    Ok(clamp_descriptors)
 }
 
 #[cfg(test)]
@@ -251,15 +218,15 @@ mod tests {
     };
     use dnam_vm::types::Tier as VmTier;
     use proptest::prelude::*;
-    use zerocopy::FromZeros;
 
-    fn make_test_dnam_bin(tier: VmTier, ro_pole_48k: f32) -> Vec<u8> {
+    fn make_test_dnam_bin(tier: VmTier) -> Vec<u8> {
         let mut a0 = DnamBinBuildInput::default_arena0_lite();
         let tier_mask = (1_u16 << (tier.index() + 1)) - 1;
-        a0.crossbar.cell_desc.tier_flags = zerocopy::byteorder::little_endian::U16::new(tier_mask);
-        let a1 = Arena1FullDeltaWire::new_zeroed();
-        let a2 = Arena2ProDeltaWire::new_zeroed();
-        let a3 = Arena3UltraDeltaWire::new_zeroed();
+        a0.meta_and_pooled_pq.cell_desc.tier_flags =
+            zerocopy::byteorder::little_endian::U16::new(tier_mask);
+        let a1 = Arena1FullDeltaWire::default_v5();
+        let a2 = Arena2ProDeltaWire::default_v5();
+        let a3 = Arena3UltraDeltaWire::default_v5();
         let ctrl = ControlClampDescriptor::range(0.0, 10.0, 5.0, 2, [0.0, -1.0, 1.0]).to_wire();
         encode_dnam_bin(&DnamBinBuildInput {
             reference_sample_rate_hz: 48_000,
@@ -270,13 +237,10 @@ mod tests {
             declared_max_delay_48k: 64,
             dc_blocker_pole_5hz: 0.995,
             tail_time_ms: 120.0,
-            ro_pole_48k,
             switch_xfade_samples: 128,
             content_hash_prefix: [1, 2, 3, 4, 5, 6, 7, 8],
             controls: &[ctrl],
-            cp1_overflow: &[],
             tsyn: &[],
-            cext: None,
             arena0: &a0,
             arena1: (tier >= VmTier::Full).then_some(&a1),
             arena2: (tier >= VmTier::Pro).then_some(&a2),
@@ -285,9 +249,8 @@ mod tests {
         .unwrap()
     }
 
-    fn header_with_one_control(ro_pole_48k: f32) -> DnamJsonHeader {
+    fn header_with_one_control() -> DnamJsonHeader {
         let mut hdr = DnamJsonHeader::default_reference();
-        hdr.linear_readout.ro_pole_48k = ro_pole_48k;
         hdr.controls_schema.push(ControlSchemaDef {
             id: String::from("drive"),
             name: String::from("Drive"),
@@ -312,8 +275,8 @@ mod tests {
 
     #[test]
     fn test_extract_dnam_bin_zero_copy_strip_and_fail_closed() {
-        let ultra_bin = make_test_dnam_bin(VmTier::Ultra, 0.25);
-        let mut hdr = header_with_one_control(0.25);
+        let ultra_bin = make_test_dnam_bin(VmTier::Ultra);
+        let mut hdr = header_with_one_control();
         let hybrid = build_dnam_container_from_dnam_bin(&mut hdr, &ultra_bin).unwrap();
 
         let extracted = extract_dnam_bin(&hybrid).unwrap();
@@ -333,7 +296,7 @@ mod tests {
         );
 
         // Legacy container without dbin_prefix rejects extract_dnam_bin cleanly.
-        let mut legacy_hdr = header_with_one_control(0.0);
+        let mut legacy_hdr = header_with_one_control();
         let arena = alloc::vec![0u8; crate::container::ARENA_OFFSET_LITE_END as usize];
         let legacy = build_dnam_container(&mut legacy_hdr, &arena, &arena, false).unwrap();
         assert!(extract_dnam_bin(&legacy).is_err());
@@ -352,18 +315,17 @@ mod tests {
     }
 
     #[test]
-    fn test_inline_cp1_dir_decodes_into_container_view() {
-        use zerocopy::IntoBytes;
+    fn test_control_bus_v5_embedded_in_arena0_roundtrips_through_hybrid_container() {
         let mut a0 = DnamBinBuildInput::default_arena0_lite();
-        let mut a1 = Arena1FullDeltaWire::new_zeroed();
-        let mut a2 = Arena2ProDeltaWire::new_zeroed();
-        let mut a3 = Arena3UltraDeltaWire::new_zeroed();
-        a0.crossbar.cell_desc.tier_flags = zerocopy::byteorder::little_endian::U16::new(0x000F);
-        a0.control_bus_lite.cp1_dir.cp1_dir_count = zerocopy::byteorder::little_endian::U16::new(1);
-        a0.control_bus_lite.cp1_dir.entries[0] = [0, 3, 0xFF];
-        let mut w = [zerocopy::byteorder::little_endian::F32::new(0.0); 31];
-        w[0] = zerocopy::byteorder::little_endian::F32::new(0.25);
-        a0.control_bus_lite.gra_lite[..w.as_bytes().len()].copy_from_slice(w.as_bytes());
+        a0.meta_and_pooled_pq.cell_desc.tier_flags =
+            zerocopy::byteorder::little_endian::U16::new(0x000F);
+        a0.control_bus.magic = dnam_vm::bin::CONTROL_BUS_V5_MAGIC;
+        a0.control_bus.flags = dnam_vm::bin::CTRL_BUS_V5_FLAG_ACTIVE;
+        a0.control_bus.xi_dim = 1;
+        a0.control_bus.active_protos = 1;
+        let a1 = Arena1FullDeltaWire::default_v5();
+        let a2 = Arena2ProDeltaWire::default_v5();
+        let a3 = Arena3UltraDeltaWire::default_v5();
         let ctrl = ControlClampDescriptor::range(0.0, 10.0, 5.0, 3, [0.0, -1.0, 1.0]).to_wire();
         let dbin = encode_dnam_bin(&DnamBinBuildInput {
             reference_sample_rate_hz: 48_000,
@@ -374,72 +336,26 @@ mod tests {
             declared_max_delay_48k: 64,
             dc_blocker_pole_5hz: 0.995,
             tail_time_ms: 10.0,
-            ro_pole_48k: 0.0,
             switch_xfade_samples: 64,
             content_hash_prefix: [5; 8],
             controls: &[ctrl],
-            cp1_overflow: &[],
             tsyn: &[],
-            cext: None,
             arena0: &a0,
             arena1: Some(&a1),
             arena2: Some(&a2),
             arena3: Some(&a3),
         })
         .unwrap();
-        let _ = (&mut a1, &mut a2, &mut a3);
-        let mut hdr = header_with_one_control(0.0);
+        let mut hdr = header_with_one_control();
         hdr.controls_schema[0].lobatto_degree = Some(3);
         let hybrid = build_dnam_container_from_dnam_bin(&mut hdr, &dbin).unwrap();
         let view =
             DnamContainerView::from_bytes(&hybrid, &DefaultCryptoProvider::default()).unwrap();
-        assert_eq!(view.cp1_contributors.len(), 1);
-        assert_eq!(view.cp1_contributors[0].control_idx, 0);
-        assert_eq!(view.cp1_contributors[0].lanes, 3);
-        assert_eq!(view.cp1_contributors[0].main_base[0][0], 0.25);
-
-        // Co-resident valid `"GRA\0"` overflow without `"CP1\0"` prefix must still decode inline `cp1_dir`.
-        let mut gra =
-            dnam_vm::control::GraBaseWeights::zeros(dnam_vm::control::GraTierProfile::Lite);
-        gra.active = true;
-        gra.xi_dim = 1;
-        let mut gra_buf = [0_u8; 4096];
-        let gra_len = dnam_vm::control::bus::load::wire_gra::encode_overflow_gra_stream_into(
-            Some(&gra),
-            None,
-            &mut gra_buf,
-        )
-        .unwrap();
-        let gra_only_overflow = &gra_buf[..gra_len];
-        let dbin_with_gra = encode_dnam_bin(&DnamBinBuildInput {
-            reference_sample_rate_hz: 48_000,
-            header_flags: 0,
-            ext_ring_pow2_frames: 0,
-            ext_ring_lines: 0,
-            ext_ring_format: 0,
-            declared_max_delay_48k: 64,
-            dc_blocker_pole_5hz: 0.995,
-            tail_time_ms: 10.0,
-            ro_pole_48k: 0.0,
-            switch_xfade_samples: 64,
-            content_hash_prefix: [6; 8],
-            controls: &[ctrl],
-            cp1_overflow: gra_only_overflow,
-            tsyn: &[],
-            cext: None,
-            arena0: &a0,
-            arena1: Some(&a1),
-            arena2: Some(&a2),
-            arena3: Some(&a3),
-        })
-        .unwrap();
-        let hybrid_gra = build_dnam_container_from_dnam_bin(&mut hdr, &dbin_with_gra).unwrap();
-        let view_gra =
-            DnamContainerView::from_bytes(&hybrid_gra, &DefaultCryptoProvider::default()).unwrap();
-        assert_eq!(view_gra.cp1_contributors.len(), 1);
-        assert_eq!(view_gra.cp1_contributors[0].control_idx, 0);
-        assert_eq!(view_gra.cp1_contributors[0].lanes, 3);
-        assert_eq!(view_gra.cp1_contributors[0].main_base[0][0], 0.25);
+        assert_eq!(view.clamp_descriptors.len(), 1);
+        assert_eq!(
+            view.arena_storage.as_bytes().len(),
+            crate::container::ARENA_OFFSET_ULTRA_END as usize
+        );
     }
 
     proptest! {
@@ -448,18 +364,17 @@ mod tests {
         #[test]
         fn prop_hybrid_dnam_bin_roundtrip_and_strip(
             tier_idx in 0usize..4usize,
-            ro_raw in 0.0f32..=0.95f32,
             ctrl_val in 0.0f32..=10.0f32,
         ) {
             let vm_tier = VmTier::from_u8(tier_idx as u8);
             let eng_tier = Tier::from_u8(tier_idx as u8);
             let mut a0 = DnamBinBuildInput::default_arena0_lite();
             let tier_mask = (1_u16 << (vm_tier.index() + 1)) - 1;
-            a0.crossbar.cell_desc.tier_flags =
+            a0.meta_and_pooled_pq.cell_desc.tier_flags =
                 zerocopy::byteorder::little_endian::U16::new(tier_mask);
-            let a1 = Arena1FullDeltaWire::new_zeroed();
-            let a2 = Arena2ProDeltaWire::new_zeroed();
-            let a3 = Arena3UltraDeltaWire::new_zeroed();
+            let a1 = Arena1FullDeltaWire::default_v5();
+            let a2 = Arena2ProDeltaWire::default_v5();
+            let a3 = Arena3UltraDeltaWire::default_v5();
             let ctrl = ControlClampDescriptor::range(0.0, 10.0, ctrl_val, 2, [0.0, -1.0, 1.0]).to_wire();
             let controls_slice: &[ControlClampDescriptorWire] = &[ctrl];
             let dbin = encode_dnam_bin(&DnamBinBuildInput {
@@ -471,19 +386,16 @@ mod tests {
                 declared_max_delay_48k: 64,
                 dc_blocker_pole_5hz: 0.995,
                 tail_time_ms: 10.0,
-                ro_pole_48k: ro_raw,
                 switch_xfade_samples: 64,
                 content_hash_prefix: [9; 8],
                 controls: controls_slice,
-                cp1_overflow: &[],
                 tsyn: &[],
-                cext: None,
                 arena0: &a0,
                 arena1: (vm_tier >= VmTier::Full).then_some(&a1),
                 arena2: (vm_tier >= VmTier::Pro).then_some(&a2),
                 arena3: (vm_tier >= VmTier::Ultra).then_some(&a3),
             }).unwrap();
-            let mut hdr = header_with_one_control(ro_raw);
+            let mut hdr = header_with_one_control();
             let hybrid = build_dnam_container_from_dnam_bin(&mut hdr, &dbin).unwrap();
             let sliced = extract_dnam_bin(&hybrid).unwrap();
             prop_assert_eq!(sliced, dbin.as_slice());

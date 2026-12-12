@@ -7,7 +7,6 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use dnam_vm::bin::DnamBinView;
-use dnam_vm::control::Cp1ContributorSlot;
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::provenance::canonicalize_jcs_value;
@@ -16,9 +15,8 @@ use crate::schema::{DnamError, DnamJsonHeader, SchemaOptionExt, SchemaVersion, r
 use super::wire::{
     DCRC_RECORD_SIZE, DEFAULT_DMU1_TRAILER_CAPACITY, DMU1_HEADER_SIZE, DcrcAuthRecord,
     DnamDirectoryWire, V4_HEADER_OFFSET, V4_PREAMBLE_SIZE, V4ContainerBuildSpec,
-    build_dmu1_mutable_frame, build_v4_dnam_container_with_dbin, encode_cp1_shared_stream,
-    parse_strict_json_object_bytes, validate_mutable_json_schema,
-    validate_v4_dnam_layout_with_max_profile,
+    build_dmu1_mutable_frame, build_v4_dnam_container_with_dbin, parse_strict_json_object_bytes,
+    validate_mutable_json_schema, validate_v4_dnam_layout_with_max_profile,
 };
 use super::{
     ARENA_OFFSET_FULL_END, ARENA_OFFSET_LITE_END, ARENA_OFFSET_PRO_END, ARENA_OFFSET_ULTRA_END,
@@ -104,7 +102,7 @@ fn strip_mutable_and_crc_fields_for_in_place_comparison(val: &mut serde_json::Va
     }
 }
 
-/// Builds a canonical `v4.0` (`"sona"`) 64B-aligned runtime `.dnam` container byte vector.
+/// Builds a canonical `v5.0` (`"sona"`) 64B-aligned runtime `.dnam` container byte vector.
 pub fn build_dnam_container(
     header: &mut DnamJsonHeader,
     plaintext_arena_crc_source: &[u8],
@@ -117,30 +115,10 @@ pub fn build_dnam_container(
         stored_arena_bytes,
         encrypted_arena,
         &[],
-        &[],
     )
 }
 
-/// Builds a canonical `v4.0` (`"sona"`) 64B-aligned runtime `.dnam` container byte vector with optional
-/// packed `CP1\0` control contributors in Region 4 `shared_extent`.
-pub fn build_dnam_container_with_cp1(
-    header: &mut DnamJsonHeader,
-    plaintext_arena_crc_source: &[u8],
-    stored_arena_bytes: &[u8],
-    encrypted_arena: bool,
-    cp1_slots: &[Cp1ContributorSlot],
-) -> Result<Vec<u8>, DnamError> {
-    build_dnam_container_inner(
-        header,
-        plaintext_arena_crc_source,
-        stored_arena_bytes,
-        encrypted_arena,
-        cp1_slots,
-        &[],
-    )
-}
-
-/// Builds a canonical `v4.0` (`"sona"`) `.dnam` hybrid container embedding a verbatim Layer 0
+/// Builds a canonical `v5.0` (`"sona"`) `.dnam` hybrid container embedding a verbatim Layer 0
 /// `.dnam-bin` prefix (`dbin_prefix_bytes`) immediately after `auth_extent`, leaving Region 4 empty.
 pub fn build_dnam_container_with_dbin(
     header: &mut DnamJsonHeader,
@@ -158,12 +136,11 @@ pub fn build_dnam_container_with_dbin(
         plaintext_arena_crc_source,
         stored_arena_bytes,
         encrypted_arena,
-        &[],
         dbin_prefix_bytes,
     )
 }
 
-/// Builds a canonical `v4.0` (`"sona"`) Open hybrid `.dnam` container directly from a validated
+/// Builds a canonical `v5.0` (`"sona"`) Open hybrid `.dnam` container directly from a validated
 /// Layer 0 `.dnam-bin` byte buffer so `[dbin_offset..retained_tier_end]` is byte-identical to `dnam_bin_bytes`.
 pub fn build_dnam_container_from_dnam_bin(
     header: &mut DnamJsonHeader,
@@ -181,7 +158,6 @@ fn build_dnam_container_inner(
     plaintext_arena_crc_source: &[u8],
     stored_arena_bytes: &[u8],
     encrypted_arena: bool,
-    cp1_slots: &[Cp1ContributorSlot],
     dbin_prefix_bytes: &[u8],
 ) -> Result<Vec<u8>, DnamError> {
     let lite_end = ARENA_OFFSET_LITE_END as usize;
@@ -214,10 +190,10 @@ fn build_dnam_container_inner(
         ],
         _ => {
             const _: () = assert!(
-                ARENA_OFFSET_LITE_END == 5_440
-                    && ARENA_OFFSET_FULL_END == 8_896
-                    && ARENA_OFFSET_PRO_END == 17_216
-                    && ARENA_OFFSET_ULTRA_END == 30_464
+                ARENA_OFFSET_LITE_END == 15_552
+                    && ARENA_OFFSET_FULL_END == 18_496
+                    && ARENA_OFFSET_PRO_END == 23_936
+                    && ARENA_OFFSET_ULTRA_END == 33_728
             );
             return Err(DnamError::SchemaValidationError(alloc::format!(
                 "runtime .dnam arena must equal canonical Lite ({lite_end} B), Full ({full_end} B), Pro ({pro_end} B), or Ultra ({ultra_end} B)"
@@ -242,7 +218,7 @@ fn build_dnam_container_inner(
     }
     reject_if(
         header.sample_rate_train_hz != 48_000,
-        "v4.0 .dnam container requires sample_rate_train_hz == 48000",
+        "v5.0 .dnam container requires sample_rate_train_hz == 48000",
     )?;
 
     let weights_len = stored_arena_bytes.len();
@@ -288,18 +264,12 @@ fn build_dnam_container_inner(
 
     let compiled_descs = header.compile_clamp_descriptors()?;
     let shared_bytes = if dbin_prefix_bytes.is_empty() {
-        let cp1_bytes = encode_cp1_shared_stream(cp1_slots)?;
-        let mut buf = Vec::with_capacity(compiled_descs.len() * 64 + cp1_bytes.len());
+        let mut buf = Vec::with_capacity(compiled_descs.len() * 64);
         for desc in &compiled_descs {
             buf.extend_from_slice(desc.to_wire().as_bytes());
         }
-        buf.extend_from_slice(&cp1_bytes);
         buf
     } else {
-        reject_if(
-            !cp1_slots.is_empty(),
-            "cp1_slots must be empty when embedding dbin_prefix_bytes",
-        )?;
         Vec::new()
     };
 
@@ -558,13 +528,10 @@ mod tests {
             declared_max_delay_48k: 64,
             dc_blocker_pole_5hz: 0.995,
             tail_time_ms: 0.0,
-            ro_pole_48k: 0.0,
             switch_xfade_samples: 128,
             content_hash_prefix: [0; 8],
             controls: &[],
-            cp1_overflow: &[],
             tsyn: &[],
-            cext: None,
             arena0: &a0,
             arena1: None,
             arena2: None,

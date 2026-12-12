@@ -12,25 +12,23 @@ mod calibration_fixture;
 use core::mem::{align_of, size_of};
 
 use arena_builder::{
-    build_cext_dispatch, build_creator_dau1_container_from_dnam_bin,
-    build_dnam_bin_from_header_wires, build_populated_sona_container,
-    build_sona_container_from_header_options, build_sona_extended_container, build_sona_header,
-    build_sona_wires,
+    build_creator_dau1_container_from_dnam_bin, build_dnam_bin_from_header_wires,
+    build_populated_sona_container, build_sona_container_from_header_options,
+    build_sona_extended_container, build_sona_header, build_sona_wires,
 };
 use calibration_fixture::build_calibration_controls_schema;
 use dnam_engine::container::{
     ARENA_FULL_END_CL, ARENA_LITE_END_CL, ARENA_OFFSET_FULL_END, ARENA_OFFSET_LITE_END,
     ARENA_OFFSET_PRO_END, ARENA_OFFSET_ULTRA_END, ARENA_PRO_END_CL, ARENA_ULTRA_END_CL,
     DnamContainerView, DnamDirectoryWire, DnamPreamble, DnamPreambleWire, V4ContainerBuildSpec,
-    build_dnam_container_from_dnam_bin, build_v4_dnam_container_with_dbin,
-    cp1_contributor_record_bytes, strip_container_to_tier,
+    build_dnam_container_from_dnam_bin, build_v4_dnam_container_with_dbin, strip_container_to_tier,
 };
 use dnam_engine::engine::patchbay::eval_wdw_routing_outputs;
 use dnam_engine::engine::{HostShellPatchbay, IoRoutingMode, ParallelAlignmentMode, WdwDryTapMode};
 use dnam_engine::memory::AlignedFp16Block;
 use dnam_engine::provenance::{
     Dme1HeaderWire, DnplPreambleWire, DnslPreambleWire, RustCryptoProvider, VerificationStatus,
-    apply_sona_sign_gauge_watermark, derive_sona_sign_gauge_40, extract_structural_hash_224d,
+    apply_sona_sign_gauge_watermark, derive_sona_sign_gauge_128, extract_structural_hash_224d,
     structural_cosine_similarity,
 };
 use dnam_engine::schema::{DnamError, DnamJsonHeader, TempoSubdivision};
@@ -38,20 +36,18 @@ use dnam_engine::{
     DnamAudioIo, DnamEngine, DynamicDnamEngine, FtzDazGuard, Tier, extract_dnam_bin,
 };
 use dnam_kernels::{
-    FULL_SPEC, GpuVec4, HilbertH1Kernel, KernelVec4, LITE_SPEC, OpNPreHotState, PRO_SPEC,
-    QuadratureHysteresis2D, T1DcBlockerKernel, T1SubHarmonicKernel, ULTRA_SPEC,
+    ApModalBank8, FULL_SPEC, GpuVec4, HilbertH1Kernel, KernelVec4, LITE_SPEC, OpNPreHotState,
+    PRO_SPEC, QuadratureHysteresis2D, T1DcBlockerKernel, T1SubHarmonicKernel, ULTRA_SPEC,
     eval_c2_wavefolder_adaa_vec4, f32_to_fp16, fp16_to_f32, prewarp_tan_pi_f_over_fs_f32,
-    read_pitch_grain_m2_f32, step_core_quad_v4_stereo8,
+    read_pitch_grain_m2_f32, step_strip_v5_stereo8,
 };
 use dnam_vm::bin::{
+    ARENA0_LITE_BYTES, ARENA1_FULL_DELTA_BYTES, ARENA2_PRO_DELTA_BYTES, ARENA3_ULTRA_DELTA_BYTES,
     Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire,
     DnamBinHeaderWire, DnamBinView,
 };
-use dnam_vm::control::{Cp1ContributorSlot, ExactIntFactorAccumulator, control_stride_for_rate};
-use dnam_vm::graph::{
-    CONVOLVER_KAUTZ_ONSET_DELAY_48K, CoreOversampler, KautzStereoBank4, RenderMode,
-    SONA_LITE_HOT_BYTES, SonaHotSlab,
-};
+use dnam_vm::control::control_stride_for_rate;
+use dnam_vm::graph::{CoreOversampler, RenderMode, SONA_LITE_HOT_BYTES, SonaHotSlab};
 use dnam_vm::math::{
     DefaultMathBackend, ScalarBackend, eval_monotone_log2_f32_bits, saturation_flags,
 };
@@ -72,10 +68,10 @@ const CANONICAL_SAMPLE_RATES: [u32; 15] = [
 /// verify[arch.tiers.transition-contract]
 #[test]
 fn test_exact_tier_equivalence_unstripped_vs_stripped_with_dbin_and_bounce() {
-    assert_eq!(ARENA_OFFSET_LITE_END, 5_440);
-    assert_eq!(ARENA_OFFSET_FULL_END, 8_896);
-    assert_eq!(ARENA_OFFSET_PRO_END, 17_216);
-    assert_eq!(ARENA_OFFSET_ULTRA_END, 30_464);
+    assert_eq!(ARENA_OFFSET_LITE_END, 15_552);
+    assert_eq!(ARENA_OFFSET_FULL_END, 18_496);
+    assert_eq!(ARENA_OFFSET_PRO_END, 23_936);
+    assert_eq!(ARENA_OFFSET_ULTRA_END, 33_728);
     assert_eq!(
         (
             ARENA_LITE_END_CL,
@@ -83,10 +79,10 @@ fn test_exact_tier_equivalence_unstripped_vs_stripped_with_dbin_and_bounce() {
             ARENA_PRO_END_CL,
             ARENA_ULTRA_END_CL
         ),
-        (85, 139, 269, 476)
+        (243, 289, 374, 527)
     );
-    const { assert!(SONA_LITE_HOT_BYTES <= 5_440) };
-    assert!(SonaHotSlab::<'_, DefaultMathBackend>::active_hot_bytes(Tier::Lite, false) <= 5_440);
+    const { assert!(SONA_LITE_HOT_BYTES == 3_904) };
+    assert!(SonaHotSlab::<'_, DefaultMathBackend>::active_hot_bytes(Tier::Lite) <= 4_096);
     assert_eq!(
         (
             LITE_SPEC.total_lanes(),
@@ -95,6 +91,15 @@ fn test_exact_tier_equivalence_unstripped_vs_stripped_with_dbin_and_bounce() {
             ULTRA_SPEC.total_lanes()
         ),
         (16, 24, 32, 40)
+    );
+    assert_eq!(
+        (
+            Tier::Lite.v5_spec().strips,
+            Tier::Full.v5_spec().strips,
+            Tier::Pro.v5_spec().strips,
+            Tier::Ultra.v5_spec().strips
+        ),
+        (1, 2, 4, 8)
     );
     assert_eq!(
         (
@@ -117,11 +122,23 @@ fn test_exact_tier_equivalence_unstripped_vs_stripped_with_dbin_and_bounce() {
 
     let (_hdr, _arena, ultra_container) = build_populated_sona_container();
     let preamble = DnamPreamble::from_bytes(&ultra_container).unwrap();
-    assert_eq!(preamble.version_major, 4);
-    assert_eq!(preamble.arena_lite_end_cl, 85);
-    assert_eq!(preamble.arena_full_end_cl, 139);
-    assert_eq!(preamble.arena_pro_end_cl, 269);
-    assert_eq!(preamble.arena_ultra_end_cl, 476);
+    assert_eq!(preamble.version_major, 5);
+    assert_eq!(
+        preamble.arena_lite_end_cl,
+        dnam_engine::container::ARENA_LITE_END_CL
+    );
+    assert_eq!(
+        preamble.arena_full_end_cl,
+        dnam_engine::container::ARENA_FULL_END_CL
+    );
+    assert_eq!(
+        preamble.arena_pro_end_cl,
+        dnam_engine::container::ARENA_PRO_END_CL
+    );
+    assert_eq!(
+        preamble.arena_ultra_end_cl,
+        dnam_engine::container::ARENA_ULTRA_END_CL
+    );
     assert_eq!(preamble.tensor_arena_offset % 64, 0);
     assert!(preamble.dbin_prefix_bytes > 0);
     let _ = DnamBinView::parse(extract_dnam_bin(&ultra_container).unwrap()).unwrap();
@@ -335,28 +352,17 @@ fn test_sona_constructors_calibration_roles_cext_isomorphism_and_dau1() {
         .unwrap();
     assert_eq!(eng_cap.tier(), Tier::Lite);
 
-    let cp1_slot = Cp1ContributorSlot {
-        lanes: 2,
-        ctrl_kind: 0,
-        control_idx: 0,
-        aux: 0xFF,
-        main_base: [[0.1; 8]; 3],
-        emb: [0.5, 0.25, 0.0],
-        v_base: [0.1, -0.05, 0.02, 0.01],
-        main_ultra: [[0.04; 8]; 3],
-        v_ultra: [0.02; 4],
-        has_ultra: true,
-    };
-    let (_, _, cp1_container) = build_sona_container_from_header_options(
+    // Active ControlBusV5Wire container preset + processing path
+    let (_, _, cb_container) = build_sona_container_from_header_options(
         &mut build_sona_header(),
         Tier::Ultra,
         false,
         false,
         true,
-        &[cp1_slot],
+        &[],
     );
     let mut eng_cp1 =
-        DnamEngine::<DefaultMathBackend>::from_bytes(&cp1_container, Tier::Ultra, 48_000).unwrap();
+        DnamEngine::<DefaultMathBackend>::from_bytes(&cb_container, Tier::Ultra, 48_000).unwrap();
     eng_cp1.apply_preset("tight_lead").unwrap();
     eng_cp1.apply_preset_by_index(0).unwrap();
     let (mut pl, mut pr) = ([0.0_f32; 32], [0.0_f32; 32]);
@@ -393,46 +399,12 @@ fn test_sona_constructors_calibration_roles_cext_isomorphism_and_dau1() {
         assert!((side2 - 2.0 * side1).abs() < 1e-5);
     }
 
-    // Legacy CEXT dispatch chunk is retired in v4.0 (rejected fail-closed), while `GRA`
-    // dynamic dispatch alters processed audio.
+    // Unified Arena 0 `ControlBusV5Wire` `GRA` dynamic dispatch alters processed audio.
     let hdr_wctrl = build_sona_header();
     let (a0_base, _a1, _a2, _a3) =
-        build_sona_wires(&hdr_wctrl.controls_schema, Tier::Lite, false, false, true);
-    let cext = build_cext_dispatch();
-    let descriptors = hdr_wctrl.compile_clamp_descriptors().unwrap();
-    let wire_ctrls: Vec<_> = descriptors.iter().map(|d| d.to_wire()).collect();
-    let tsyn = arena_builder::build_tsyn_entries(&hdr_wctrl);
-    assert!(
-        dnam_vm::bin::encode_dnam_bin(&dnam_vm::bin::DnamBinBuildInput {
-            reference_sample_rate_hz: hdr_wctrl.sample_rate_train_hz,
-            header_flags: arena_builder::header_dnbn_flags(&hdr_wctrl),
-            ext_ring_pow2_frames: 0,
-            ext_ring_lines: 0,
-            ext_ring_format: 0,
-            declared_max_delay_48k: 128,
-            dc_blocker_pole_5hz: hdr_wctrl.transport.dc_blocker_pole,
-            tail_time_ms: hdr_wctrl.io_config.tail_time_ms,
-            ro_pole_48k: hdr_wctrl.linear_readout.ro_pole_48k,
-            switch_xfade_samples: hdr_wctrl.transport.switch_xfade_samples,
-            content_hash_prefix: [0; 8],
-            controls: &wire_ctrls,
-            cp1_overflow: &[],
-            tsyn: &tsyn,
-            cext: Some(&cext),
-            arena0: &a0_base,
-            arena1: None,
-            arena2: None,
-            arena3: None,
-        })
-        .is_err()
-    );
-    let dbin_base = build_dnam_bin_from_header_wires(
-        &hdr_wctrl,
-        Tier::Lite,
-        (&a0_base, None, None, None),
-        None,
-        &[],
-    );
+        build_sona_wires(&hdr_wctrl.controls_schema, Tier::Lite, false, false, false);
+    let dbin_base =
+        build_dnam_bin_from_header_wires(&hdr_wctrl, Tier::Lite, (&a0_base, None, None, None));
     let dbin_mod = arena_builder::build_dnam_bin_lite_with_gra_slot0(&hdr_wctrl, &a0_base, 0.85);
     let c_base = build_dnam_container_from_dnam_bin(&mut hdr_wctrl.clone(), &dbin_base).unwrap();
     let c_mod = build_dnam_container_from_dnam_bin(&mut hdr_wctrl.clone(), &dbin_mod).unwrap();
@@ -446,11 +418,11 @@ fn test_sona_constructors_calibration_roles_cext_isomorphism_and_dau1() {
     eng_c.process_block(&[0.3; 32], &[-0.3; 32], &mut cl, &mut cr);
     assert!(ncl.iter().zip(cl.iter()).any(|(a, b)| (a - b).abs() > 1e-6));
 
-    // Stage II 40-lane SONA sign-flip 0-ULP invariance + DAU1 signing with dbin_prefix
+    // Stage II 128-lane SONA v5.0 sign-flip 0-ULP invariance + DAU1 signing with dbin_prefix
     let view_master = DnamBinView::parse(&dbin).unwrap();
     let master_arena = &dbin[view_master.header.arena0_offset.get() as usize..];
     let mut gauged = master_arena.to_vec();
-    let signs = derive_sona_sign_gauge_40(&[0x77; 32]);
+    let signs = derive_sona_sign_gauge_128(&[0x77; 32]);
     apply_sona_sign_gauge_watermark(&mut gauged, &signs).unwrap();
     let h_a = extract_structural_hash_224d(master_arena).unwrap();
     let h_b = extract_structural_hash_224d(&gauged).unwrap();
@@ -570,28 +542,36 @@ fn test_host_shell_multiport_4cm_wdw_align_zoh_bounce_and_trails() {
     }
     eng.set_sample_rate(48_000).unwrap();
 
-    // 4. Unified Master/Live oversampling PDC (7 / 37 / 31 / 0) & 4CM send downsampling alias rejection
+    // 4. Unified Master/Live oversampling PDC (16 / 16 / 2 Live; 38 / 32 / 2 Master) & 4CM send downsampling alias rejection
     assert_eq!(
         CoreOversampler::resolve_m_core_and_pdc(RenderMode::Live, 48_000.0),
-        (2, 7)
+        (2, 16)
+    );
+    assert_eq!(
+        CoreOversampler::resolve_m_core_and_pdc(RenderMode::Live, 192_000.0),
+        (2, 16)
+    );
+    assert_eq!(
+        CoreOversampler::resolve_m_core_and_pdc(RenderMode::Live, 384_000.0),
+        (1, 2)
     );
     assert_eq!(
         CoreOversampler::resolve_m_core_and_pdc(RenderMode::Master, 48_000.0),
-        (4, 37)
+        (4, 38)
     );
     assert_eq!(
         CoreOversampler::resolve_m_core_and_pdc(RenderMode::Master, 192_000.0),
-        (2, 31)
+        (2, 32)
     );
     assert_eq!(
         CoreOversampler::resolve_m_core_and_pdc(RenderMode::Master, 384_000.0),
-        (1, 0)
+        (1, 2)
     );
     let run_4cm = |offline: bool, il: &[f32; 64], ir: &[f32; 64], ret: &[f32; 64]| {
         let mut e =
             DnamEngine::<ScalarBackend>::from_bytes(&container, Tier::Lite, 48_000).unwrap();
         e.set_offline_bounce(offline);
-        assert_eq!(e.latency_samples(), if offline { 37 } else { 7 });
+        assert_eq!(e.latency_samples(), if offline { 38 } else { 16 });
         let (mut ml, mut mr, mut sl, mut sr_out) =
             ([0.0_f32; 64], [0.0_f32; 64], [0.0_f32; 64], [0.0_f32; 64]);
         e.process_block_4cm(il, ir, ret, ret, &mut ml, &mut mr, &mut sl, &mut sr_out);
@@ -651,30 +631,23 @@ fn test_operators_zerocopy_wires_kernels_guards_and_seven_families() {
     assert_eq!(size_of::<DnamPreambleWire>(), 64);
     assert_eq!(align_of::<DnamPreambleWire>(), 64);
     assert_eq!(size_of::<DnamDirectoryWire>(), 128);
-    assert_eq!(size_of::<Arena0LiteWire>(), 5_440);
-    assert_eq!(size_of::<Arena1FullDeltaWire>(), 3_456);
-    assert_eq!(size_of::<Arena2ProDeltaWire>(), 8_320);
-    assert_eq!(size_of::<Arena3UltraDeltaWire>(), 13_248);
+    assert_eq!(size_of::<Arena0LiteWire>(), ARENA0_LITE_BYTES);
+    assert_eq!(size_of::<Arena1FullDeltaWire>(), ARENA1_FULL_DELTA_BYTES);
+    assert_eq!(size_of::<Arena2ProDeltaWire>(), ARENA2_PRO_DELTA_BYTES);
+    assert_eq!(size_of::<Arena3UltraDeltaWire>(), ARENA3_ULTRA_DELTA_BYTES);
     assert_eq!(size_of::<DnslPreambleWire>(), 64);
     assert_eq!(size_of::<DnplPreambleWire>(), 64);
     assert_eq!(size_of::<Dme1HeaderWire>(), 20);
-    assert_eq!(cp1_contributor_record_bytes(3, false), Some(124));
-    assert_eq!(cp1_contributor_record_bytes(3, true), Some(112));
     assert_eq!(control_stride_for_rate(48_000.0), 16);
 
-    // 2. Shared #![no_std] kernels + exact-int ANOVA FM accumulator
+    // 2. Shared #![no_std] kernels + SONA v5.0 atomic strip
     assert_eq!(fp16_to_f32(f32_to_fp16(0.5)), 0.5);
     let g = prewarp_tan_pi_f_over_fs_f32(1_000.0 / 48_000.0);
     assert!(g.is_finite() && g > 0.06 && g < 0.07);
     let (wf_o, wf_e) = eval_c2_wavefolder_adaa_vec4(GpuVec4::splat(0.1), GpuVec4::splat(0.5));
     assert!(wf_o.0[0].is_finite() && wf_e.0[0] >= 0.0);
-    let _ = step_core_quad_v4_stereo8::<<DefaultMathBackend as dnam_vm::math::MathBackend>::Stereo8>
-        as fn(_, _, _) -> _;
-
-    let mut acc = ExactIntFactorAccumulator::new(2);
-    acc.update_contributor(0, (0.5_f32).to_bits()).unwrap();
-    acc.update_contributor(1, (0.25_f32).to_bits()).unwrap();
-    assert_eq!(acc.interaction_f32_bits(), Some((0.125_f32).to_bits()));
+    let _ = step_strip_v5_stereo8::<<DefaultMathBackend as dnam_vm::math::MathBackend>::Stereo8>
+        as fn(_, _, _, _, _, _, _) -> _;
 
     // 3. Seven hardware families F1..F7 via dnam_kernels + dnam_vm + DnamEngine
     let mut dc = T1DcBlockerKernel::new();
@@ -704,16 +677,8 @@ fn test_operators_zerocopy_wires_kernels_guards_and_seven_families() {
     let (pl_pre, pr_pre) = pre.step_stereo(0.33, -0.33, 0.5, 8.0);
     assert!(pl_pre.is_finite() && pr_pre.is_finite());
 
-    let mut k_bank = KautzStereoBank4 {
-        b_gamma: [1.0, 0.0, 0.0, 0.0],
-        lambda_re: [0.95, 0.0, 0.0, 0.0],
-        lambda_im: [0.25, 0.0, 0.0, 0.0],
-        c_re_l: [0.5, 0.0, 0.0, 0.0],
-        c_re_r: [-0.5, 0.0, 0.0, 0.0],
-        ..Default::default()
-    };
-    let (kl, kr) = k_bank.step_stereo::<DefaultMathBackend>(1.0, -1.0);
-    assert!(kl.is_finite() && kr.is_finite() && CONVOLVER_KAUTZ_ONSET_DELAY_48K == 16);
+    let modal_bank = ApModalBank8::default();
+    assert!(modal_bank.a1[0].is_finite());
 
     // 4. End-to-end runtime NaN / Inf / range-saturation guards & telemetry flags in DnamEngine
     let (_, _, container) = build_populated_sona_container();

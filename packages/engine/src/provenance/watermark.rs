@@ -1,18 +1,18 @@
-//! 3-Layer Buyer Watermarking (`Test 8H`: Layer 1 Coupled Bilinear / `0-ULP` `SONA` Sign-Flip Gauge,
-//! Layer 2 Pole-Angle Phase Coding, Layer 3 Two-Seed Arcsine Tardos) & Prefix-Composable
-//! `4 × 56-D = 224-D` Gauge-Invariant Structural Hash.
+//! 3-Layer Buyer Watermarking (`Test 8H`: Layer 1 Live-Carrier Two-Seed Arcsine Tardos,
+//! Layer 2 `0.000000 ULP` Signed-Permutation Strip-Lane & Continuous `SO(4)`/`SO(8)` Buyer Gauge +
+//! `L_modal` Pole-Frequency Phase Coding) & Prefix-Composable `4 × 56-D = 224-D` Structural Hash.
 
-use crate::container::{CP1_MAGIC, decode_cp1_shared_stream_into_slice, encode_cp1_shared_stream};
 use crate::schema::DnamError;
 use dnam_kernels::{f32_to_fp16, fp16_to_f32};
 use dnam_vm::bin::{
-    ARENA_TIER_BYTES, Arena0LiteWire, Arena3UltraDeltaWire, Cp1InlineDirWire, KautzSoaBlockWire,
-    LINEAR_READOUT_BASES, LinearReadoutFullWire, LinearReadoutProWire, LinearReadoutUltraWire,
-    PIPE_FLAG_V4_MATRYOSHKA, PIPE_MAGIC_HI, PIPE_MAGIC_MASK, SONA_META_CONVOLVER_PREFIX_OVERRIDES,
+    ARENA_TIER_BYTES, Arena0LiteWire, LModalSvfQuadWire, SONA_V5_STRIP_WIRE_BYTES, STRIP_BASES,
+    SonaV5AtomicStripWire,
 };
-use dnam_vm::control::Cp1ContributorSlot;
+use dnam_vm::control::gra::{
+    GRA_MAX_M, GRA_OFF_Z_HEAD, GRA_OFF_Z_STAGE, GRA_Z_HEAD_DIM, GRA_Z_STAGE_DIM,
+};
+use zerocopy::FromBytes;
 use zerocopy::byteorder::little_endian::{F32, U16};
-use zerocopy::{FromBytes, IntoBytes};
 
 const ARENA_LITE_BYTES: usize = ARENA_TIER_BYTES[0];
 const ARENA_FULL_BYTES: usize = ARENA_TIER_BYTES[1];
@@ -24,37 +24,51 @@ pub(crate) mod sona_gauge;
 pub(crate) mod tardos;
 
 pub use dnam_vm::bin::{
-    CONVOLVER_EARLY_FIR_BASES as STAGE3_EARLY_FIR_BASES,
-    CONVOLVER_KAUTZ_BASES as STAGE3_KAUTZ_BASES,
     CONVOLVER_KAUTZ_BLOCKS_PER_TIER as STAGE3_KAUTZ_BLOCKS_PER_TIER,
+    L_MODAL_BASES as STAGE3_KAUTZ_BASES, T_DENSE_BASES as STAGE3_EARLY_FIR_BASES,
 };
-/// Cumulative Kautz resonator channel start index across `Lite / Full / Pro / Ultra`.
-pub const STAGE3_KAUTZ_TIER_CHANNEL_BASE: [usize; 4] = [0, 8, 12, 24];
+/// Cumulative `L_modal` biquad channel start index across `Lite / Full / Pro / Ultra` (`8` per tier).
+pub const STAGE3_KAUTZ_TIER_CHANNEL_BASE: [usize; 4] = [0, 8, 16, 24];
+
 pub use phase::{
     PHASE_CODING_MAX_RAD, apply_phase_coding_watermark, score_phase_coding_arena,
     score_phase_coding_blackbox,
 };
 pub use sona_gauge::{
     SONA_SIGN_LANES_PER_TIER, SONA_TOTAL_LANES, apply_sona_sign_gauge_watermark,
-    derive_sona_sign_gauge_40,
+    apply_sona_signed_permutation_gauge, derive_sona_sign_gauge_40, derive_sona_sign_gauge_128,
+    derive_sona_strip_pair_perm_8,
 };
 #[cfg(feature = "crypto")]
 pub use tardos::reframe_buyer_dau1_container_with_dbin;
 pub use tardos::{
-    TARDOS_ACTIVE_LATENT_MASK_THRESH, TARDOS_CASCADE_RANGES, TARDOS_DEFAULT_KNOBS_END,
-    TARDOS_DEFAULT_KNOBS_START, TARDOS_GLOBAL_LATENT_MODS_END, TARDOS_GLOBAL_LATENT_MODS_START,
-    TARDOS_LITE_LATENT_MODS_END, TARDOS_LITE_LATENT_MODS_START, TARDOS_ULTRA_LATENT_MODS_END,
-    TARDOS_ULTRA_LATENT_MODS_START, TARDOS_ULTRA_RESERVE_RANGE, TARDOS_W_READOUT_FP16_RANGES,
-    TardosCodebook7680, apply_cascade_head_gauge, apply_tardos_w_readout_fp16,
-    apply_tardos_watermark_7680, apply_tardos_watermark_7680_envelopes,
-    compute_emr_masked_tardos_envelopes, for_each_tardos_f32_offset_up_to,
-    for_each_tardos_fp16_offset_up_to, generate_tardos_code_7680, generate_tardos_codebook_7680,
-    is_role_a_cascade_index, mask_tardos_stage_latent_active_coords,
-    reframe_buyer_container_with_dbin, role_b_head_slot_for_index, score_tardos_w_readout_fp16,
-    score_tardos_watermark_7680, score_tardos_watermark_7680_with_buyer_gauge,
+    TARDOS_ACTIVE_COORDS, TARDOS_ACTIVE_LATENT_MASK_THRESH, TARDOS_CASCADE_RANGES,
+    TARDOS_GRA_V_PROTO_END, TARDOS_GRA_V_PROTO_START, TARDOS_GRA_W_RAT_DIRECT_END,
+    TARDOS_GRA_W_RAT_DIRECT_START, TARDOS_W_READOUT_FP16_RANGES, TardosCodebook7680,
+    apply_cascade_head_gauge, apply_tardos_w_readout_fp16, apply_tardos_watermark_7680,
+    apply_tardos_watermark_7680_envelopes, compute_emr_masked_tardos_envelopes,
+    for_each_tardos_f32_offset_up_to, for_each_tardos_fp16_offset_up_to, fp16_ulp,
+    generate_tardos_code_7680, generate_tardos_codebook_7680, is_role_a_cascade_index,
+    mask_tardos_stage_latent_active_coords, reframe_buyer_container_with_dbin,
+    role_b_head_slot_for_index, score_tardos_w_readout_fp16, score_tardos_watermark_7680,
+    score_tardos_watermark_7680_with_buyer_gauge, score_tardos_watermark_7680_with_so8_gauge,
 };
 
 pub use super::fingerprint::{extract_structural_hash_224d, structural_cosine_similarity};
+
+const STRIPS_PER_TIER_CUMULATIVE: [usize; 4] = [1, 2, 4, 8];
+
+/// Exact byte offsets of all `8` `SonaV5AtomicStripWire` strips (`0..8`) across `Arena 0..3`.
+pub(crate) const STRIP_WIRE_OFFSETS_8: [usize; 8] = [
+    STRIP_BASES[0],
+    STRIP_BASES[1],
+    STRIP_BASES[2],
+    STRIP_BASES[2] + SONA_V5_STRIP_WIRE_BYTES,
+    STRIP_BASES[3],
+    STRIP_BASES[3] + SONA_V5_STRIP_WIRE_BYTES,
+    STRIP_BASES[3] + 2 * SONA_V5_STRIP_WIRE_BYTES,
+    STRIP_BASES[3] + 3 * SONA_V5_STRIP_WIRE_BYTES,
+];
 
 #[inline]
 pub(crate) const fn max_tiers_for_arena_len(arena_len: usize) -> usize {
@@ -71,8 +85,7 @@ pub(crate) const fn max_tiers_for_arena_len(arena_len: usize) -> usize {
     }
 }
 
-/// Returns the byte offset of the 128-byte modal/Kautz SoA struct (`[8, 4]` floats)
-/// for `(tier, block_idx)` inside `Arena 0..3`.
+/// Returns the byte offset of the `128 B` `LModalSvfQuadWire` block for `(tier, block_idx)`.
 #[inline]
 pub const fn kautz_soa_byte_offset(tier: usize, block_idx: usize) -> usize {
     let t = if tier < 4 { tier } else { 3 };
@@ -85,149 +98,223 @@ fn scale_f32_le(slot: &mut F32, factor: f32) {
 }
 
 #[inline]
-fn scale_fp16_le(slot: &mut U16, factor: f32) {
-    let bits = slot.get();
-    if (bits & 0x7FFF) != 0 {
-        *slot = U16::new(f32_to_fp16(fp16_to_f32(bits) * factor));
+pub(crate) fn transpose_4x4(q: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    let mut qt = [[0.0_f32; 4]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            qt[r][c] = q[c][r];
+        }
     }
+    qt
 }
 
 #[inline]
-fn rotate_row_4_f32(row: &mut [F32], q_buyer_4x4: &[[f32; 4]; 4]) {
-    let old = [row[0].get(), row[1].get(), row[2].get(), row[3].get()];
-    for k in 0..4 {
-        let mut rotated = 0.0_f32;
-        for m in 0..4 {
-            rotated += old[m] * q_buyer_4x4[m][k];
+pub(crate) fn transpose_8x8(q: &[[f32; 8]; 8]) -> [[f32; 8]; 8] {
+    let mut qt = [[0.0_f32; 8]; 8];
+    for r in 0..8 {
+        for c in 0..8 {
+            qt[r][c] = q[c][r];
         }
-        row[k] = F32::new(rotated);
     }
+    qt
 }
 
 #[inline]
-fn cp1_inline_v_base_nonzero(cp1_base_words: &[F32], dir: &Cp1InlineDirWire) -> bool {
-    let count = dir.cp1_dir_count.get() as usize;
-    if !(1..=8).contains(&count) || dir.flags.get() != 0 {
-        return false;
-    }
-    let mut cursor = 0usize;
-    for c in 0..count {
-        let lanes = (dir.entries[c][1] & 0x0F) as usize;
-        let slot_words = 9 * lanes + 4;
-        if !(1..=3).contains(&lanes) || cursor + slot_words > cp1_base_words.len() {
-            break;
+fn embed_so4_in_so8(q4: &[[f32; 4]; 4]) -> [[f32; 8]; 8] {
+    let mut q8 = [[0.0_f32; 8]; 8];
+    for r in 0..4 {
+        for c in 0..4 {
+            q8[r][c] = q4[r][c];
         }
-        let v_off = cursor + 9 * lanes;
-        if cp1_base_words[v_off..v_off + 4]
-            .iter()
-            .any(|w| w.get().abs() > 1e-12)
-        {
-            return true;
-        }
-        cursor += slot_words;
     }
-    false
+    for i in 4..8 {
+        q8[i][i] = 1.0;
+    }
+    q8
 }
 
-/// Applies the `SO(4)` `Q_buyer` prefix rotation to overflow `CP1\0` contributors inside Region 4
-/// `shared_extent` (`main_base[l][0..4]`, leaving `4..8`, `main_ultra`, and `v_base` untouched).
-pub fn apply_isometric_gauge_shared_cp1_stream(
-    shared_extent: &mut [u8],
-    q_buyer_4x4: &[[f32; 4]; 4],
+/// Applies `v' = Q * v` (`Q` in `SO(8)`) to an 8-element `fp16` vector (`f64` dot accumulation).
+#[inline]
+fn rotate_vec8_fp16(vec: &mut [U16; 8], q: &[[f32; 8]; 8]) {
+    let mut old = [0.0_f64; 8];
+    let mut any_nz = false;
+    for i in 0..8 {
+        let bits = vec[i].get();
+        if (bits & 0x7FFF) != 0 {
+            old[i] = f64::from(fp16_to_f32(bits));
+            any_nz = true;
+        }
+    }
+    if !any_nz {
+        return;
+    }
+    for r in 0..8 {
+        let mut acc = 0.0_f64;
+        for c in 0..8 {
+            acc += f64::from(q[r][c]) * old[c];
+        }
+        vec[r] = U16::new(f32_to_fp16(acc as f32));
+    }
+}
+
+/// Rotates the coupled `z_head[0..8]` latent basis across `ControlBusV5Wire` (`v_proto_fp16`,
+/// `w_rat_direct_fp16`, `dyn_to_out_fp16`) and every retained strip's `w_ro_head_fp16[0..8][ch][f]`
+/// by `Q in SO(8)` so `(Q z_head)^T (Q W_ro_head) === z_head^T W_ro_head` (`ref[sec.watermark.orthogonal-gauge]`).
+pub(crate) fn apply_z_head_so8_rotation(
+    arena: &mut [u8],
+    q8: &[[f32; 8]; 8],
 ) -> Result<(), DnamError> {
-    let Some(cp1_pos) = shared_extent.windows(4).position(|w| w == CP1_MAGIC) else {
-        return Ok(());
-    };
-    let cp1_tail = &shared_extent[cp1_pos..];
-    let count = U16::read_from_prefix(&cp1_tail[4..])
-        .map(|(v, _)| v.get() as usize)
-        .unwrap_or(0);
-    if count == 0 {
-        return Ok(());
+    let max_tiers = max_tiers_for_arena_len(arena.len());
+    if max_tiers == 0 {
+        return Err(DnamError::BufferTooSmall {
+            expected: ARENA_LITE_BYTES,
+            actual: arena.len(),
+        });
     }
-    let mut slots = alloc::vec![Cp1ContributorSlot::zero(); count];
-    decode_cp1_shared_stream_into_slice(cp1_tail, &mut slots)?;
-    for slot in &mut slots {
-        for l in 0..(slot.lanes as usize).min(3) {
-            let old = [
-                slot.main_base[l][0],
-                slot.main_base[l][1],
-                slot.main_base[l][2],
-                slot.main_base[l][3],
-            ];
-            for k in 0..4 {
-                let mut rot = 0.0_f32;
-                for m in 0..4 {
-                    rot += old[m] * q_buyer_4x4[m][k];
-                }
-                slot.main_base[l][k] = rot;
+    // 1. Arena 0 ControlBusV5Wire output rows `GRA_OFF_Z_HEAD..GRA_OFF_Z_HEAD + 8`
+    if let Ok((a0, _)) = Arena0LiteWire::mut_from_prefix(arena) {
+        let cb = &mut a0.control_bus;
+        // v_proto_fp16[m][49..57]
+        for row in &mut cb.v_proto_fp16 {
+            let mut slice8 = [U16::new(0); 8];
+            slice8.copy_from_slice(&row[GRA_OFF_Z_HEAD..GRA_OFF_Z_HEAD + GRA_Z_HEAD_DIM]);
+            rotate_vec8_fp16(&mut slice8, q8);
+            row[GRA_OFF_Z_HEAD..GRA_OFF_Z_HEAD + GRA_Z_HEAD_DIM].copy_from_slice(&slice8);
+        }
+        // w_rat_direct_fp16[49..57][k] for each k in 0..GRA_MAX_M
+        for k in 0..GRA_MAX_M {
+            let mut col8 = [U16::new(0); 8];
+            for r in 0..GRA_Z_HEAD_DIM {
+                col8[r] = cb.w_rat_direct_fp16[GRA_OFF_Z_HEAD + r][k];
+            }
+            rotate_vec8_fp16(&mut col8, q8);
+            for r in 0..GRA_Z_HEAD_DIM {
+                cb.w_rat_direct_fp16[GRA_OFF_Z_HEAD + r][k] = col8[r];
+            }
+        }
+        // dyn_to_out_fp16[49..57][c] for each c in 0..12
+        for c in 0..dnam_vm::bin::GRA_V5_DYN_CHANNELS {
+            let mut col8 = [U16::new(0); 8];
+            for r in 0..GRA_Z_HEAD_DIM {
+                col8[r] = cb.dyn_to_out_fp16[GRA_OFF_Z_HEAD + r][c];
+            }
+            rotate_vec8_fp16(&mut col8, q8);
+            for r in 0..GRA_Z_HEAD_DIM {
+                cb.dyn_to_out_fp16[GRA_OFF_Z_HEAD + r][c] = col8[r];
             }
         }
     }
-    let reencoded = encode_cp1_shared_stream(&slots)?;
-    if reencoded.len() > cp1_tail.len() {
-        return Err(DnamError::BufferTooSmall {
-            expected: cp1_pos + reencoded.len(),
-            actual: shared_extent.len(),
-        });
+
+    // 2. Every retained strip's `w_ro_head_fp16[0..8][ch][f]`
+    let num_strips = STRIPS_PER_TIER_CUMULATIVE[max_tiers - 1];
+    for &base in &STRIP_WIRE_OFFSETS_8[..num_strips] {
+        if let Ok((strip, _)) = SonaV5AtomicStripWire::mut_from_prefix(&mut arena[base..]) {
+            for ch in 0..2 {
+                for f in 0..dnam_kernels::SONA_V5_FEATURES_PER_STRIP {
+                    let mut col8 = [U16::new(0); 8];
+                    for m in 0..GRA_Z_HEAD_DIM {
+                        col8[m] = strip.w_ro_head_fp16[m][ch][f];
+                    }
+                    rotate_vec8_fp16(&mut col8, q8);
+                    for m in 0..GRA_Z_HEAD_DIM {
+                        strip.w_ro_head_fp16[m][ch][f] = col8[m];
+                    }
+                }
+            }
+        }
     }
-    shared_extent[cp1_pos..cp1_pos + reencoded.len()].copy_from_slice(&reencoded);
     Ok(())
 }
 
-fn scale_prefix_override_kautz(
-    prefix_override: &mut [u8],
-    fir_bytes: usize,
-    k_pre: usize,
-    kappa: &[f32],
-) {
-    if let Some(tail) = prefix_override.get_mut(fir_bytes..)
-        && let Ok(c_words) = <[F32]>::mut_from_bytes(tail)
-        && c_words.len() == 4 * k_pre
-    {
-        for m in 0..k_pre {
-            let inv_kappa = 1.0 / kappa[m];
-            scale_f32_le(&mut c_words[m], inv_kappa);
-            scale_f32_le(&mut c_words[k_pre + m], inv_kappa);
-            scale_f32_le(&mut c_words[2 * k_pre + m], inv_kappa);
-            scale_f32_le(&mut c_words[3 * k_pre + m], inv_kappa);
-        }
-    }
+/// Applies `SO(4)` rotation `q4` embedded in the leading `z_head[0..4]` subspace (`diag(Q_4, I_4)`).
+pub(crate) fn apply_z_head_so4_rotation(
+    arena: &mut [u8],
+    q4: &[[f32; 4]; 4],
+) -> Result<(), DnamError> {
+    let q8 = embed_so4_in_so8(q4);
+    apply_z_head_so8_rotation(arena, &q8)
 }
 
-fn scale_readout_kautz_extra_slots(
-    w_ro_and_mods: &mut [U16],
-    extra_start: usize,
-    b_start: usize,
-    total_prev: usize,
-    new_start: usize,
-    new_count: usize,
-    kappa: &[f32],
-) {
-    let extra = &mut w_ro_and_mods[extra_start..];
-    for m in 0..total_prev {
-        scale_fp16_le(&mut extra[b_start + m], kappa[m]);
+/// Applies an exact `0.000000 ULP` diagonal sign gauge `s_stage[0..16] in {-1, +1}` across
+/// `ControlBusV5Wire` `z_stage[0..16]` outputs (`v_proto_fp16`, `w_rat_direct_fp16`, `dyn_to_out_fp16`)
+/// paired with inverse signs on every retained strip's cold `z_stage_*` weights.
+pub fn apply_z_stage_sign_gauge(
+    arena: &mut [u8],
+    signs_16: &[f32; GRA_Z_STAGE_DIM],
+) -> Result<(), DnamError> {
+    let max_tiers = max_tiers_for_arena_len(arena.len());
+    if max_tiers == 0 {
+        return Err(DnamError::BufferTooSmall {
+            expected: ARENA_LITE_BYTES,
+            actual: arena.len(),
+        });
     }
-    let c_start = b_start + total_prev;
-    for m in 0..new_count {
-        let inv_kappa = 1.0 / kappa[new_start + m];
-        let b = c_start + m * 4;
-        for slot in &mut extra[b..b + 4] {
-            scale_fp16_le(slot, inv_kappa);
+    let flip = |slot: &mut U16, s: f32| {
+        if s < 0.0 {
+            let bits = slot.get();
+            if (bits & 0x7FFF) != 0 {
+                *slot = U16::new(bits ^ 0x8000);
+            }
+        }
+    };
+    if let Ok((a0, _)) = Arena0LiteWire::mut_from_prefix(arena) {
+        let cb = &mut a0.control_bus;
+        for row in &mut cb.v_proto_fp16 {
+            for (i, &s) in signs_16.iter().enumerate() {
+                flip(&mut row[GRA_OFF_Z_STAGE + i], s);
+            }
+        }
+        for (i, &s) in signs_16.iter().enumerate() {
+            for k in 0..GRA_MAX_M {
+                flip(&mut cb.w_rat_direct_fp16[GRA_OFF_Z_STAGE + i][k], s);
+            }
+            for c in 0..dnam_vm::bin::GRA_V5_DYN_CHANNELS {
+                flip(&mut cb.dyn_to_out_fp16[GRA_OFF_Z_STAGE + i][c], s);
+            }
         }
     }
+    let num_strips = STRIPS_PER_TIER_CUMULATIVE[max_tiers - 1];
+    for &base in &STRIP_WIRE_OFFSETS_8[..num_strips] {
+        if let Ok((strip, _)) = SonaV5AtomicStripWire::mut_from_prefix(&mut arena[base..]) {
+            for c in 0..4 {
+                for l in 0..4 {
+                    let s = signs_16[c * 4 + l];
+                    flip(&mut strip.z_stage_l_g_fp16[c][l], s);
+                    flip(&mut strip.z_stage_l_k_fp16[c][l], s);
+                    flip(&mut strip.z_stage_s_drive_fp16[c][l], s);
+                    flip(&mut strip.z_stage_d_bias_fp16[c][l], s);
+                }
+            }
+            // L_4 uses z_stage[12..16] (cell 3) in hydrate.rs
+            for l in 0..4 {
+                let s = signs_16[12 + l];
+                flip(&mut strip.z_stage_l_g_fp16[4][l], s);
+                flip(&mut strip.z_stage_l_k_fp16[4][l], s);
+            }
+        }
+    }
+    Ok(())
 }
 
-/// Applies **Mechanism A (Exact Isometric Gauge Watermark)** in-place on `Arena 0..3`:
-/// 1. Scales Kautz $b_{\gamma,b,c}$ by $\kappa_{b,c}$ and $(c_{\text{re},L/R}, c_{\text{im},L/R})$ by $\kappa_{b,c}^{-1}$
-///    across Stage III Kautz blocks + `LinearReadout{Full,Pro,Ultra}Wire` prefix overrides & `fp16` slots.
-/// 2. Post-multiplies `z_head[0..4]` subspaces (`cp1_base.main_base[l][0..4]`, `u_int_base[r][0..4]`,
-///    Block `0` `u_int_ultra[0][r][0..4]`, and `w_ctrl[0..16][0..4]`) by `Q_buyer in SO(4)` while
-///    leaving `v_base`, `z_stage`, `u_int_base[r][4..8]`, `u_int_ultra[1..3]`, and `cp1_ultra` untouched.
+/// Applies **Layer 2 Reciprocal `L_modal` + `SO(4)` `z_head` Buyer Gauge** in-place on `Arena 0..3`:
+/// 1. Scales `L_modal` `b_gamma` by $\kappa_m$ and `(w_lp_l, w_lp_r, w_bp_l, w_bp_r)` by $\kappa_m^{-1}$.
+/// 2. Rotates `ControlBusV5Wire` `z_head[0..4]` and every retained strip's `w_ro_head_fp16[0..4]`
+///    by `q_buyer_4x4 in SO(4)` (`(Q z)^T (Q W) === z^T W`, `ref[sec.watermark.orthogonal-gauge]`).
 pub fn apply_isometric_gauge_watermark(
     arena: &mut [u8],
     kappa: &[f32],
     q_buyer_4x4: &[[f32; 4]; 4],
+) -> Result<(), DnamError> {
+    let q8 = embed_so4_in_so8(q_buyer_4x4);
+    apply_so8_buyer_gauge_watermark(arena, kappa, &q8)
+}
+
+/// Applies **Layer 2 Reciprocal `L_modal` + Continuous `SO(8)` `z_head` Buyer Gauge** in-place on
+/// `Arena 0..3` (`ref[sec.watermark.orthogonal-gauge]`).
+pub fn apply_so8_buyer_gauge_watermark(
+    arena: &mut [u8],
+    kappa: &[f32],
+    q_buyer_8x8: &[[f32; 8]; 8],
 ) -> Result<(), DnamError> {
     let max_tiers = max_tiers_for_arena_len(arena.len());
     if max_tiers == 0 {
@@ -245,122 +332,35 @@ pub fn apply_isometric_gauge_watermark(
         });
     }
 
-    // 1. Modal/Kautz reciprocal scaling gauge
+    // 1. `L_modal` reciprocal scaling gauge (`b_gamma * kappa`, readouts `/ kappa`)
     for tier in 0..max_tiers {
         let blocks = STAGE3_KAUTZ_BLOCKS_PER_TIER[tier];
         let ch_tier_base = STAGE3_KAUTZ_TIER_CHANNEL_BASE[tier];
         for blk in 0..blocks {
             let base = kautz_soa_byte_offset(tier, blk);
-            let Ok((k_blk, _)) = KautzSoaBlockWire::mut_from_prefix(&mut arena[base..]) else {
+            let Ok((m_blk, _)) = LModalSvfQuadWire::mut_from_prefix(&mut arena[base..]) else {
                 continue;
             };
             for lane in 0..4 {
                 let k_val = kappa[ch_tier_base + blk * 4 + lane];
                 let inv_kappa = 1.0 / k_val;
-                scale_f32_le(&mut k_blk.b_gamma[lane], k_val);
-                scale_f32_le(&mut k_blk.c_re_l[lane], inv_kappa);
-                scale_f32_le(&mut k_blk.c_im_l[lane], inv_kappa);
-                scale_f32_le(&mut k_blk.c_re_r[lane], inv_kappa);
-                scale_f32_le(&mut k_blk.c_im_r[lane], inv_kappa);
+                scale_f32_le(&mut m_blk.b_gamma[lane], k_val);
+                scale_f32_le(&mut m_blk.w_lp_l[lane], inv_kappa);
+                scale_f32_le(&mut m_blk.w_lp_r[lane], inv_kappa);
+                scale_f32_le(&mut m_blk.w_bp_l[lane], inv_kappa);
+                scale_f32_le(&mut m_blk.w_bp_r[lane], inv_kappa);
             }
         }
     }
 
-    let has_prefix_overrides = Arena0LiteWire::ref_from_prefix(arena).is_ok_and(|(a0, _)| {
-        let pf = a0.crossbar.pipeline_flags.get();
-        let mf = a0.crossbar.sona_meta_flags.get();
-        (pf & PIPE_MAGIC_MASK) == PIPE_MAGIC_HI
-            && (pf & PIPE_FLAG_V4_MATRYOSHKA) != 0
-            && (mf & SONA_META_CONVOLVER_PREFIX_OVERRIDES) != 0
-    });
-    if has_prefix_overrides {
-        if max_tiers >= 2
-            && let Ok((w, _)) =
-                LinearReadoutFullWire::mut_from_prefix(&mut arena[LINEAR_READOUT_BASES[1]..])
-        {
-            scale_prefix_override_kautz(&mut w.prefix_override, 128, 4, kappa);
-            scale_readout_kautz_extra_slots(&mut w.w_ro_and_mods_fp16, 296, 32, 8, 4, 4, kappa);
-        }
-        if max_tiers >= 3
-            && let Ok((w, _)) =
-                LinearReadoutProWire::mut_from_prefix(&mut arena[LINEAR_READOUT_BASES[2]..])
-        {
-            scale_prefix_override_kautz(&mut w.prefix_override, 256, 8, kappa);
-            scale_readout_kautz_extra_slots(&mut w.w_ro_and_mods_fp16, 392, 32, 12, 8, 4, kappa);
-        }
-        if max_tiers >= 4
-            && let Ok((w, _)) =
-                LinearReadoutUltraWire::mut_from_prefix(&mut arena[LINEAR_READOUT_BASES[3]..])
-        {
-            scale_prefix_override_kautz(&mut w.prefix_override, 384, 12, kappa);
-            scale_readout_kautz_extra_slots(&mut w.w_ro_and_mods_fp16, 488, 96, 24, 12, 12, kappa);
-        }
-    }
-
-    // 2. Rotate ControlBus z_head[0..4] projections in Arena 0 and Block 0 u_int_ultra in Arena 3
-    if let Ok((a0, _)) = Arena0LiteWire::mut_from_prefix(arena) {
-        let cb = &mut a0.control_bus_lite;
-        let cp1_dir = cb.cp1_dir;
-        let cp1_count = cp1_dir.cp1_dir_count.get() as usize;
-        if let Ok(cp1_words) = <[F32]>::mut_from_bytes(&mut cb.gra_lite) {
-            if cb.u_int_base.as_bytes().iter().all(|&b| b == 0)
-                && cp1_inline_v_base_nonzero(cp1_words, &cp1_dir)
-            {
-                for r in 0..4 {
-                    cb.u_int_base[r][r] = F32::new(1.0);
-                }
-            }
-            if (1..=8).contains(&cp1_count) && cp1_dir.flags.get() == 0 {
-                let mut cursor = 0usize;
-                for c in 0..cp1_count {
-                    let lanes = (cp1_dir.entries[c][1] & 0x0F) as usize;
-                    let slot_words = 9 * lanes + 4;
-                    if !(1..=3).contains(&lanes) || cursor + slot_words > cp1_words.len() {
-                        break;
-                    }
-                    for l in 0..lanes {
-                        rotate_row_4_f32(
-                            &mut cp1_words[cursor + l * 8..cursor + l * 8 + 4],
-                            q_buyer_4x4,
-                        );
-                    }
-                    cursor += slot_words;
-                }
-            }
-        }
-        for r in 0..4 {
-            rotate_row_4_f32(&mut cb.u_int_base[r][..4], q_buyer_4x4);
-        }
-        for row in 0..16 {
-            rotate_row_4_f32(&mut cb.w_ctrl[row][..4], q_buyer_4x4);
-        }
-    }
-
-    if max_tiers >= 4
-        && let Ok((a3, _)) = Arena3UltraDeltaWire::mut_from_prefix(&mut arena[ARENA_PRO_BYTES..])
-    {
-        for r in 0..4 {
-            rotate_row_4_f32(
-                &mut a3.control_bus_ultra_delta.u_int_ultra[r][..4],
-                q_buyer_4x4,
-            );
-        }
-    }
-
-    Ok(())
+    // 2. Continuous `SO(8)` orthogonal rotation on coupled `z_head[0..8]` & `w_ro_head_fp16[0..8]`
+    apply_z_head_so8_rotation(arena, q_buyer_8x8)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provenance::KAUTZ_TOTAL_CHANNELS;
-    use core::mem::offset_of;
-    use dnam_vm::bin::Arena0ControlBusWire;
-    use proptest::prelude::*;
-    use zerocopy::byteorder::little_endian::U16 as LeU16;
-
-    const ARENA0_CP1_DIR_OFFSET: usize =
-        offset_of!(Arena0LiteWire, control_bus_lite) + offset_of!(Arena0ControlBusWire, cp1_dir);
+    use zerocopy::IntoBytes;
 
     #[inline]
     fn read_f32_wire(arena: &[u8], byte_offset: usize) -> f32 {
@@ -399,7 +399,7 @@ mod tests {
 
         let mut master = alloc::vec![0u8; ARENA_ULTRA_BYTES];
         for_each_tardos_f32_offset_up_to(master.len(), |idx, off| {
-            let v = (((idx * 37) % 101) as f32 - 50.0) * 0.01;
+            let v = (((idx * 37) % 101) as f32 - 50.0) * 0.002;
             write_f32_le(&mut master, off, v);
         });
         for_each_tardos_fp16_offset_up_to(master.len(), |idx, off| {
@@ -514,7 +514,7 @@ mod tests {
             let z_ro_avg = score_tardos_w_readout_fp16(&master, &pirated_avg, code).unwrap();
             assert!(
                 z_ro_avg > 5.0,
-                "fp16 W_readout colluder Z-score too low: {z_ro_avg:.2}"
+                "fp16 Role B colluder Z-score too low: {z_ro_avg:.2}"
             );
         }
         assert!(
@@ -524,7 +524,7 @@ mod tests {
                 < 4.5
         );
 
-        // Verify SO(4) Q_buyer rotation leaves Tardos Z-score detectable via Q_buyer^-1 unrotation
+        // Verify SO(4) Q_buyer rotation leaves Tardos Z-score detectable via Q_buyer^T unrotation
         let ang = 0.7_f32;
         let q = [
             [ang.cos(), -ang.sin(), 0.0, 0.0],
@@ -539,204 +539,7 @@ mod tests {
                 .unwrap();
         assert!(
             z_unrot > 15.0,
-            "Q_buyer^-1 Tardos Z-score too low: {z_unrot:.2}"
+            "Q_buyer^T Tardos Z-score too low: {z_unrot:.2}"
         );
-        // Verify GRA ultra weights remain untouched under SO(4) Q_buyer rotation
-        let (a3_orig, _) = Arena3UltraDeltaWire::ref_from_prefix(&b1[ARENA_PRO_BYTES..]).unwrap();
-        let (a3_rot, _) =
-            Arena3UltraDeltaWire::ref_from_prefix(&rotated_b1[ARENA_PRO_BYTES..]).unwrap();
-        assert_eq!(
-            a3_orig.control_bus_ultra_delta.gra_ultra_delta,
-            a3_rot.control_bus_ultra_delta.gra_ultra_delta
-        );
-
-        // Phase coding & 224-D structural hash checks
-        for tier in 0..4 {
-            for blk in 0..STAGE3_KAUTZ_BLOCKS_PER_TIER[tier] {
-                let base = kautz_soa_byte_offset(tier, blk);
-                for lane in 0..4 {
-                    write_f32_le(
-                        &mut master,
-                        base + (8 + lane) * 4,
-                        0.155 + 0.05 * (lane as f32),
-                    );
-                }
-            }
-        }
-        let hash_pre = extract_structural_hash_224d(&master).unwrap();
-        let mut phase_arena = master.clone();
-        apply_phase_coding_watermark(&mut phase_arena, &[0x3Cu8; 32], PHASE_CODING_MAX_RAD)
-            .unwrap();
-        let hash_post = extract_structural_hash_224d(&phase_arena).unwrap();
-        assert!((1.0 - structural_cosine_similarity(&hash_pre, &hash_post)) < 1e-12);
-
-        // EMR envelopes & cascade gauge
-        let gram_diag = [4.0_f64; 256];
-        let envs = compute_emr_masked_tardos_envelopes(&gram_diag, [2e-4, 2e-4]);
-        assert_eq!(envs[0], 0.0);
-        assert!((envs[16] - 1e-4).abs() < 1e-7);
-
-        let mut gauge_arena = alloc::vec![0u8; ARENA_ULTRA_BYTES];
-        let tier0_first = tardos::TARDOS_F32_SPANS[0].byte_base;
-        apply_cascade_head_gauge(&mut gauge_arena, 0, &[[1.0_f32; 4]; 32]).unwrap();
-        let _ = (
-            tier0_first,
-            ARENA0_CP1_DIR_OFFSET,
-            Cp1InlineDirWire {
-                cp1_dir_count: LeU16::new(0),
-                flags: LeU16::new(0),
-                entries: [[0; 3]; 8],
-            },
-        );
-    }
-
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(32))]
-
-        #[test]
-        fn prop_isometric_gauge_preserves_224d_structural_hash(
-            kappa in prop::array::uniform16(0.985f32..1.015f32),
-            angle1 in -3.0f32..3.0f32,
-            angle2 in -3.0f32..3.0f32,
-        ) {
-            let mut master = alloc::vec![0u8; ARENA_ULTRA_BYTES];
-            for_each_tardos_f32_offset_up_to(master.len(), |i, off| {
-                let v = (((i * 29 + 7) % 97) as f32 - 48.0) * 0.015;
-                write_f32_le(&mut master, off, v);
-            });
-            for_each_tardos_fp16_offset_up_to(master.len(), |i, off| {
-                let v = (((i * 19 + 3) % 73) as f32 - 36.0) * 0.002;
-                tardos::write_u16_le(&mut master, off, f32_to_fp16(v));
-            });
-            for tier in 0..4 {
-                for blk in 0..STAGE3_KAUTZ_BLOCKS_PER_TIER[tier] {
-                    let base = kautz_soa_byte_offset(tier, blk);
-                    for lane in 0..4 {
-                        write_f32_le(&mut master, base + lane * 4, 0.85);
-                        write_f32_le(&mut master, base + (4 + lane) * 4, 0.10);
-                        write_f32_le(&mut master, base + (8 + lane) * 4, 0.25);
-                        write_f32_le(&mut master, base + (12 + lane) * 4, 0.30);
-                        write_f32_le(&mut master, base + (16 + lane) * 4, 0.45);
-                        write_f32_le(&mut master, base + (20 + lane) * 4, -0.20);
-                        write_f32_le(&mut master, base + (24 + lane) * 4, 0.35);
-                        write_f32_le(&mut master, base + (28 + lane) * 4, -0.15);
-                    }
-                }
-            }
-            let mut kappa_32 = [1.0f32; KAUTZ_TOTAL_CHANNELS];
-            for i in 0..KAUTZ_TOTAL_CHANNELS {
-                kappa_32[i] = kappa[i % 16];
-            }
-            let (c1, s1) = (angle1.cos(), angle1.sin());
-            let (c2, s2) = (angle2.cos(), angle2.sin());
-            let q = [
-                [c1, -s1, 0.0, 0.0],
-                [s1, c1, 0.0, 0.0],
-                [0.0, 0.0, c2, -s2],
-                [0.0, 0.0, s2, c2],
-            ];
-            let mut watermarked = master.clone();
-            apply_isometric_gauge_watermark(&mut watermarked, &kappa_32, &q).unwrap();
-
-            let f_master = extract_structural_hash_224d(&master).unwrap();
-            let f_watermarked = extract_structural_hash_224d(&watermarked).unwrap();
-            prop_assert!((structural_cosine_similarity(&f_master, &f_watermarked) - 1.0).abs() < 1e-11);
-        }
-    }
-
-    #[test]
-    fn test_isometric_gauge_prefix_overrides_inline_and_shared_cp1() {
-        use zerocopy::byteorder::little_endian::{F32 as LeF32, U32 as LeU32};
-
-        // OOB write_f32_le no-op path
-        let mut tiny = [0u8; 4];
-        write_f32_le(&mut tiny, 8, 1.0);
-
-        let q_rot = [
-            [0.0_f32, -1.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ];
-
-        // Shared CP1 stream: absent, zero count, invalid stream, and valid rotation
-        let mut no_cp1 = alloc::vec![0u8; 32];
-        apply_isometric_gauge_shared_cp1_stream(&mut no_cp1, &q_rot).unwrap();
-        let mut zero_cp1 = b"CP1\0\0\0\0\0".to_vec();
-        apply_isometric_gauge_shared_cp1_stream(&mut zero_cp1, &q_rot).unwrap();
-        let mut bad_cp1 = b"CP1\0\x01\0\0\0".to_vec();
-        assert!(apply_isometric_gauge_shared_cp1_stream(&mut bad_cp1, &q_rot).is_err());
-
-        let mut slot = Cp1ContributorSlot::zero();
-        slot.lanes = 2;
-        slot.control_idx = 0;
-        slot.main_base[0][0] = 2.0;
-        slot.main_base[0][4] = 5.0;
-        slot.main_base[1][1] = 3.0;
-        slot.v_base = [7.0, 0.0, 0.0, 0.0];
-        let encoded = encode_cp1_shared_stream(&[slot]).unwrap();
-        let mut shared = alloc::vec![0u8; 64];
-        shared.extend_from_slice(&encoded);
-        apply_isometric_gauge_shared_cp1_stream(&mut shared, &q_rot).unwrap();
-        let mut decoded = [Cp1ContributorSlot::zero(); 1];
-        assert_eq!(
-            decode_cp1_shared_stream_into_slice(&shared[64..], &mut decoded).unwrap(),
-            1
-        );
-        assert!((decoded[0].main_base[0][1] + 2.0).abs() < 1e-6);
-        assert!((decoded[0].main_base[0][4] - 5.0).abs() < 1e-6);
-        assert!((decoded[0].v_base[0] - 7.0).abs() < 1e-6);
-
-        // Lite arena with prefix_overrides enabled + inline CP1 variants
-        let mut lite = alloc::vec![0u8; ARENA_LITE_BYTES];
-        {
-            let (a0, _) = Arena0LiteWire::mut_from_prefix(&mut lite).unwrap();
-            a0.crossbar.pipeline_flags = LeU32::new(PIPE_MAGIC_HI | PIPE_FLAG_V4_MATRYOSHKA);
-            a0.crossbar.sona_meta_flags = LeU32::new(SONA_META_CONVOLVER_PREFIX_OVERRIDES);
-            a0.control_bus_lite.cp1_dir = Cp1InlineDirWire {
-                cp1_dir_count: LeU16::new(2),
-                flags: LeU16::new(0),
-                entries: [[0; 3]; 8],
-            };
-            a0.control_bus_lite.cp1_dir.entries[0] = [0, 1, 0xFF];
-            a0.control_bus_lite.cp1_dir.entries[1] = [1, 2, 0xFF];
-            let words = <[LeF32]>::mut_from_bytes(&mut a0.control_bus_lite.gra_lite).unwrap();
-            words[13 + 18] = LeF32::new(1.5);
-        }
-        apply_isometric_gauge_watermark(&mut lite, &[1.25; KAUTZ_TOTAL_CHANNELS], &q_rot).unwrap();
-        let (a0_check, _) = Arena0LiteWire::ref_from_prefix(&lite).unwrap();
-        assert!((a0_check.control_bus_lite.u_int_base[0][1].get() + 1.0).abs() < 1e-6);
-
-        // Inline CP1 with all-zero v_base, then invalid lanes (0) hitting break
-        {
-            let (a0, _) = Arena0LiteWire::mut_from_prefix(&mut lite).unwrap();
-            a0.control_bus_lite.gra_lite.fill(0);
-            a0.control_bus_lite.cp1_dir.cp1_dir_count = LeU16::new(1);
-        }
-        apply_isometric_gauge_watermark(&mut lite, &[1.0; KAUTZ_TOTAL_CHANNELS], &q_rot).unwrap();
-        {
-            let (a0, _) = Arena0LiteWire::mut_from_prefix(&mut lite).unwrap();
-            a0.control_bus_lite.cp1_dir.entries[0] = [0, 0, 0xFF];
-        }
-        apply_isometric_gauge_watermark(&mut lite, &[1.0; KAUTZ_TOTAL_CHANNELS], &q_rot).unwrap();
-
-        // Ultra arena with prefix_overrides enabled and both zero & non-zero fp16 slots
-        let mut ultra = alloc::vec![0u8; ARENA_ULTRA_BYTES];
-        {
-            let (a0, _) = Arena0LiteWire::mut_from_prefix(&mut ultra).unwrap();
-            a0.crossbar.pipeline_flags = LeU32::new(PIPE_MAGIC_HI | PIPE_FLAG_V4_MATRYOSHKA);
-            a0.crossbar.sona_meta_flags = LeU32::new(SONA_META_CONVOLVER_PREFIX_OVERRIDES);
-        }
-        let half = U16::new(f32_to_fp16(0.5));
-        let (wf, _) =
-            LinearReadoutFullWire::mut_from_prefix(&mut ultra[LINEAR_READOUT_BASES[1]..]).unwrap();
-        wf.w_ro_and_mods_fp16[296 + 32] = half;
-        let (wp, _) =
-            LinearReadoutProWire::mut_from_prefix(&mut ultra[LINEAR_READOUT_BASES[2]..]).unwrap();
-        wp.w_ro_and_mods_fp16[392 + 32] = half;
-        let (wu, _) =
-            LinearReadoutUltraWire::mut_from_prefix(&mut ultra[LINEAR_READOUT_BASES[3]..]).unwrap();
-        wu.w_ro_and_mods_fp16[488 + 96] = half;
-        apply_isometric_gauge_watermark(&mut ultra, &[1.25; KAUTZ_TOTAL_CHANNELS], &q_rot).unwrap();
     }
 }

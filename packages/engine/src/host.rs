@@ -23,7 +23,8 @@ pub use spsc::{
     SpscControlRing, pack_lane1_slot, spsc_control_channel, unpack_lane1_slot,
 };
 pub use telemetry::{
-    RawTelemetryRecord, TelemetryCell, TelemetryReader, TelemetryWriter, telemetry_channel,
+    DNPR_MODAL_POLES_COUNT, RawTelemetryRecord, TelemetryCell, TelemetryReader, TelemetryWriter,
+    decode_dnpr_modal_poles_words_56_64, encode_dnpr_modal_poles_words_56_64, telemetry_channel,
 };
 
 #[cfg(any(test, feature = "std"))]
@@ -274,7 +275,7 @@ mod tests {
         host.flush_pending_controls();
         assert!(!host.offline_bounce());
         assert!(!host.maximize_tier_on_bounce());
-        assert_eq!(host.latency_samples(), 7);
+        assert_eq!(host.latency_samples(), 16);
         assert_eq!(host.effective_tier(), Tier::Lite);
 
         // Run render_offline_bounce_with_options(maximize_tier=Some(true)) while another thread
@@ -308,7 +309,7 @@ mod tests {
 
         assert!(!host.offline_bounce());
         assert!(!host.maximize_tier_on_bounce());
-        assert_eq!(host.latency_samples(), 7);
+        assert_eq!(host.latency_samples(), 16);
         assert_eq!(host.effective_tier(), Tier::Lite);
     }
 

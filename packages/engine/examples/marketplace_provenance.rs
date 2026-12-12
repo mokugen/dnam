@@ -4,11 +4,11 @@
 //! Demonstrates:
 //! 1. Extracting the 224-D Gauge-Invariant Structural Hash (`extract_structural_hash_224d`).
 //! 2. Embedding a buyer-specific Exact Isometric Gauge Watermark (`apply_isometric_gauge_watermark`)
-//!    and 40-lane `0-ULP` `SONA` sign-flip gauge (`apply_sona_sign_gauge_watermark`) that preserve
-//!    the 224-D structural hash (`cosine_similarity == 1.000000`).
-//! 3. Embedding and scoring the 7,680-coordinate `TardosCodebook7680` (`5,807` active Role B weights)
+//!    and 128-lane `0-ULP` `SONA v5.0` signed-permutation strip gauge (`apply_sona_signed_permutation_gauge`)
+//!    that preserve the 224-D structural hash (`cosine_similarity == 1.000000`).
+//! 3. Embedding and scoring the 7,680-coordinate `TardosCodebook7680` live-carrier watermark
 //!    with `Q_buyer` unrotation (`score_tardos_watermark_7680_with_buyer_gauge`).
-//! 4. License-scoped HMAC-SHA256 seed derivation and Cabinet tier-local structural fingerprinting.
+//! 4. License-scoped HMAC-SHA256 seed derivation and `L_modal` tier-local structural fingerprinting.
 //! 5. Anti-clone revocation gate evaluation and `.dnam-prev` storefront preview containment.
 //!
 //! Run with:
@@ -22,40 +22,40 @@ use dnam_engine::provenance::security::{
     extract_cabinet_tier_fingerprint_component,
 };
 use dnam_engine::provenance::{
-    KAUTZ_TOTAL_CHANNELS, OpenArenaCryptoProvider, STAGE3_EARLY_FIR_BASES, STAGE3_KAUTZ_BASES,
-    apply_isometric_gauge_watermark, apply_sona_sign_gauge_watermark, apply_tardos_watermark_7680,
-    derive_sona_sign_gauge_40, extract_structural_hash_224d, generate_tardos_code_7680,
+    KAUTZ_TOTAL_CHANNELS, OpenArenaCryptoProvider, STAGE3_KAUTZ_BASES,
+    apply_isometric_gauge_watermark, apply_sona_signed_permutation_gauge,
+    apply_tardos_watermark_7680, derive_sona_sign_gauge_128, derive_sona_strip_pair_perm_8,
+    extract_structural_hash_224d, generate_tardos_code_7680,
     score_tardos_watermark_7680_with_buyer_gauge, structural_cosine_similarity,
 };
 use dnam_engine::schema::{DnamError, DnamJsonHeader};
 use dnam_kernels::f32_to_fp16;
 use dnam_vm::bin::{
     Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire,
-    DNBN_FLAG_AUTO_UNITY, DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, KautzSoaBlockWire,
-    encode_dnam_bin,
+    DNBN_FLAG_AUTO_UNITY, DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, LModalSvfQuadWire,
+    SonaV5AtomicStripWire, encode_dnam_bin,
 };
 use dnam_vm::math::TANK_DC_BLOCKER_48K_F32;
+use zerocopy::IntoBytes;
 use zerocopy::byteorder::little_endian::{F32, U16};
-use zerocopy::{FromZeros, IntoBytes};
 
-fn populate_kautz_block(blk: &mut KautzSoaBlockWire, base_phase: f32) {
+fn populate_modal_bank(blk: &mut LModalSvfQuadWire, base_log2_fc: f32) {
     for lane in 0..4 {
-        blk.r_low[lane] = F32::new(0.91);
-        blk.theta[lane] = F32::new(base_phase + 0.03 * (lane as f32));
+        blk.log2_fc_hz[lane] = F32::new(base_log2_fc + 0.25 * (lane as f32));
+        blk.k_fp16[lane] = U16::new(f32_to_fp16(0.22));
         blk.b_gamma[lane] = F32::new(0.35);
-        blk.c_re_l[lane] = F32::new(0.20);
-        blk.c_im_l[lane] = F32::new(-0.10);
-        blk.c_re_r[lane] = F32::new(0.16);
-        blk.c_im_r[lane] = F32::new(-0.08);
+        blk.w_lp_l[lane] = F32::new(0.20);
+        blk.w_bp_l[lane] = F32::new(-0.10);
+        blk.w_lp_r[lane] = F32::new(0.16);
+        blk.w_bp_r[lane] = F32::new(-0.08);
     }
 }
 
-fn populate_fir_slice(fir_l: &mut [F32], fir_r: &mut [F32]) {
-    for tap in fir_l {
-        *tap = F32::new(0.04);
-    }
-    for tap in fir_r {
-        *tap = F32::new(0.03);
+fn populate_strip(strip: &mut SonaV5AtomicStripWire) {
+    for ch in 0..2 {
+        for tap in 0..24 {
+            strip.w_ro_lr_f32[ch][tap] = F32::new(0.05 * (((tap + ch) % 5) as f32 + 1.0));
+        }
     }
 }
 
@@ -66,46 +66,40 @@ fn build_populated_tiers() -> (
     Arena3UltraDeltaWire,
 ) {
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
-    a0.crossbar.cell_desc.tier_flags = U16::new(0x000F);
-    a0.linear_readout_lite.direct_s2_u_gain = [F32::new(1.0), F32::new(1.0)];
-    for cq in &mut a0.core_quads {
-        cq.in_mid_weight_fp16 = [U16::new(f32_to_fp16(0.6)); 4];
-    }
-    populate_fir_slice(&mut a0.conv_fir_lite.fir_l, &mut a0.conv_fir_lite.fir_r);
-    for (idx, blk) in a0.conv_kautz_lite.iter_mut().enumerate() {
-        populate_kautz_block(blk, 0.14 + 0.02 * (idx as f32));
+    a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x000F);
+    a0.meta_and_pooled_pq.g_di_lr = [F32::new(1.0), F32::new(1.0)];
+    populate_strip(&mut a0.strip_0);
+    for (idx, blk) in a0.l_modal_lite.iter_mut().enumerate() {
+        populate_modal_bank(blk, 7.0 + 0.5 * (idx as f32));
     }
 
-    let mut a1 = Arena1FullDeltaWire::new_zeroed();
-    for cq in &mut a1.core_quads {
-        cq.in_mid_weight_fp16 = [U16::new(f32_to_fp16(0.6)); 4];
-    }
-    populate_fir_slice(&mut a1.conv_fir_full.fir_l, &mut a1.conv_fir_full.fir_r);
-    populate_kautz_block(&mut a1.conv_kautz_full, 0.18);
-
-    let mut a2 = Arena2ProDeltaWire::new_zeroed();
-    for cq in &mut a2.core_quads {
-        cq.in_mid_weight_fp16 = [U16::new(f32_to_fp16(0.6)); 4];
-    }
-    populate_fir_slice(&mut a2.conv_fir_pro.fir_l, &mut a2.conv_fir_pro.fir_r);
-    for (idx, blk) in a2.conv_kautz_pro.iter_mut().enumerate() {
-        populate_kautz_block(blk, 0.22 + 0.02 * (idx as f32));
+    let mut a1 = Arena1FullDeltaWire::default_v5();
+    populate_strip(&mut a1.strip_1);
+    for (idx, blk) in a1.l_modal_full.iter_mut().enumerate() {
+        populate_modal_bank(blk, 8.0 + 0.5 * (idx as f32));
     }
 
-    let mut a3 = Arena3UltraDeltaWire::new_zeroed();
-    for cq in &mut a3.core_quads {
-        cq.in_mid_weight_fp16 = [U16::new(f32_to_fp16(0.6)); 4];
+    let mut a2 = Arena2ProDeltaWire::default_v5();
+    for s in &mut a2.strips_pro {
+        populate_strip(s);
     }
-    populate_fir_slice(&mut a3.conv_fir_ultra.fir_l, &mut a3.conv_fir_ultra.fir_r);
-    for (idx, blk) in a3.conv_kautz_ultra.iter_mut().enumerate() {
-        populate_kautz_block(blk, 0.28 + 0.02 * (idx as f32));
+    for (idx, blk) in a2.l_modal_pro.iter_mut().enumerate() {
+        populate_modal_bank(blk, 9.0 + 0.5 * (idx as f32));
+    }
+
+    let mut a3 = Arena3UltraDeltaWire::default_v5();
+    for s in &mut a3.strips_ultra {
+        populate_strip(s);
+    }
+    for (idx, blk) in a3.l_modal_ultra.iter_mut().enumerate() {
+        populate_modal_bank(blk, 10.0 + 0.5 * (idx as f32));
     }
 
     (a0, a1, a2, a3)
 }
 
 fn main() {
-    // 1. Construct a 30,464-byte `SONA` `v4.0` `Arena 0..3` buffer from SONA v4.0 wire structs
+    // 1. Construct a 33,728-byte `SONA v5.0` `Arena 0..3` buffer from wire structs
     let (a0, a1, a2, a3) = build_populated_tiers();
     let mut master_arena = Vec::with_capacity(ARENA_OFFSET_ULTRA_END as usize);
     master_arena.extend_from_slice(a0.as_bytes());
@@ -117,7 +111,7 @@ fn main() {
     // 2. Extract the 224-D gauge-invariant structural hash from the master model
     let hash_master = extract_structural_hash_224d(&master_arena).expect("valid master arena");
 
-    // 3. Embed Mechanism A watermarks: 32-ch modal reciprocal scaling + SO(4) rotation + 40-lane 0-ULP SONA sign-flip
+    // 3. Embed Mechanism A watermarks: 32-ch modal reciprocal scaling + SO(4) rotation + 128-lane 0-ULP SONA sign/perm gauge
     let mut buyer1_arena = master_arena.clone();
     let mut kappa = [1.0_f32; KAUTZ_TOTAL_CHANNELS];
     for (c, k) in kappa.iter_mut().enumerate() {
@@ -133,9 +127,10 @@ fn main() {
     ];
     apply_isometric_gauge_watermark(&mut buyer1_arena, &kappa, &q_rot)
         .expect("isometric gauge watermark applied");
-    let sona_signs = derive_sona_sign_gauge_40(&[0x42_u8; 32]);
-    apply_sona_sign_gauge_watermark(&mut buyer1_arena, &sona_signs)
-        .expect("SONA 0-ULP sign-flip gauge watermark applied");
+    let sona_signs = derive_sona_sign_gauge_128(&[0x42_u8; 32]);
+    let sona_perms = derive_sona_strip_pair_perm_8(&[0x42_u8; 32]);
+    apply_sona_signed_permutation_gauge(&mut buyer1_arena, &sona_signs, Some(&sona_perms))
+        .expect("SONA v5.0 0-ULP signed-permutation gauge watermark applied");
 
     // 4. Verify the 224-D structural hash is invariant under both gauge transformations
     let hash_buyer1 = extract_structural_hash_224d(&buyer1_arena).expect("valid buyer1 arena");
@@ -172,7 +167,7 @@ fn main() {
         );
     }
 
-    // 6. License-scoped HMAC-SHA256 watermark seed derivation & Cabinet tier-local fingerprint (`Lite`: 8 pairs = 256 B)
+    // 6. License-scoped HMAC-SHA256 watermark seed derivation & L_modal tier-local fingerprint (`Lite`: 2 banks = 256 B)
     let wm_key = [0x5A_u8; 32];
     let scope = WatermarkSeedScope {
         marketplace_pubkey: [0x11; 32],
@@ -185,21 +180,17 @@ fn main() {
     let buyer_seed =
         derive_watermark_seed_hmac_sha256(&wm_key, &scope, Some((&[0xAA; 16], &[0xBB; 16])))
             .expect("valid buyer seed");
-    let fir0 = STAGE3_EARLY_FIR_BASES[0];
-    let kautz0 = STAGE3_KAUTZ_BASES[0];
-    let cabinet_fp = extract_cabinet_tier_fingerprint_component(
-        &master_arena[fir0..fir0 + 256],
-        &master_arena[kautz0..kautz0 + 256],
-        8,
-    )
-    .expect("valid Cabinet tier-local fingerprint");
+    let modal0 = STAGE3_KAUTZ_BASES[0];
+    let cabinet_fp =
+        extract_cabinet_tier_fingerprint_component(&[], &master_arena[modal0..modal0 + 256], 8)
+            .expect("valid L_modal tier-local fingerprint");
     println!(
-        "Derived Buyer HMAC-SHA256 Seed[0..4]: {:02x?} | Cabinet Fingerprint Dims: {}",
+        "Derived Buyer HMAC-SHA256 Seed[0..4]: {:02x?} | L_modal Fingerprint Dims: {}",
         &buyer_seed[..4],
         cabinet_fp.len(),
     );
 
-    // 7. Verify 3-stage anti-cloning gate policy & `v4.0` `"container_kind": "preview"` rejection (`PreviewContainerRejected`)
+    // 7. Verify 3-stage anti-cloning gate policy & `v5.0` `"container_kind": "preview"` rejection (`PreviewContainerRejected`)
     let gate_action = evaluate_anticlone_revocation_policy(true, true, false);
     let mut prev_hdr = DnamJsonHeader::default_reference();
     prev_hdr.container_kind = String::from("preview");
@@ -212,13 +203,10 @@ fn main() {
         declared_max_delay_48k: 128,
         dc_blocker_pole_5hz: TANK_DC_BLOCKER_48K_F32,
         tail_time_ms: prev_hdr.io_config.tail_time_ms,
-        ro_pole_48k: prev_hdr.linear_readout.ro_pole_48k,
         switch_xfade_samples: prev_hdr.transport.switch_xfade_samples,
         content_hash_prefix: [0; 8],
         controls: &[],
-        cp1_overflow: &[],
         tsyn: &[],
-        cext: None,
         arena0: &a0,
         arena1: Some(&a1),
         arena2: Some(&a2),

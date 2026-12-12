@@ -314,8 +314,10 @@ fn exercise_math_backend<B: EngineBackend>() {
         assert!(((s3[i] - ref_rsq) / ref_rsq).abs() < 2.0e-5);
     }
 
-    let (d16_l, d16_r) = B::dot16_stereo(&mat, &mat, &mat, &mat);
-    assert!((d16_l - 0.16).abs() < 1e-6 && (d16_r - 0.16).abs() < 1e-6);
+    let v_mat = B::Vec4::from_array(mat[0]);
+    let dot_acc = v_mat.mul(v_mat).to_array();
+    let d4 = (dot_acc[0] + dot_acc[1]) + (dot_acc[2] + dot_acc[3]);
+    assert!((d4 - 0.04).abs() < 1e-6);
 
     let fp16_4 = B::f32x4_to_fp16x4(&[0.5, -0.5, 1.0, 0.0]);
     let f32_4 = B::fp16x4_to_f32x4(&fp16_4);

@@ -79,7 +79,7 @@ fn make_test_container_with_kind(container_kind: &str) -> (AlignedBuffer<CacheLi
     let mut header = DnamJsonHeader::default_reference();
     header.container_kind = container_kind.to_string();
     header.metadata.name = "RT Safety Model".to_string();
-    header.controls_schema = (0..20)
+    header.controls_schema = (0..16)
         .map(|idx| ControlSchemaDef {
             id: format!("ctrl_{idx}"),
             name: format!("Control {idx}"),

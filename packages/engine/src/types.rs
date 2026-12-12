@@ -148,6 +148,11 @@ mod tests {
         assert_eq!(Tier::Pro.simd_groups(), 8);
         assert_eq!(Tier::Ultra.simd_groups(), 10);
 
+        assert_eq!(Tier::Lite.v5_spec().strips, 1);
+        assert_eq!(Tier::Full.v5_spec().strips, 2);
+        assert_eq!(Tier::Pro.v5_spec().strips, 4);
+        assert_eq!(Tier::Ultra.v5_spec().strips, 8);
+
         assert_eq!(Tier::Lite.tank_groups(), 1);
         assert_eq!(Tier::Full.tank_groups(), 2);
         assert_eq!(Tier::Pro.tank_groups(), 3);
@@ -158,23 +163,23 @@ mod tests {
         assert_eq!(Tier::Pro.tank_lines(), 12);
         assert_eq!(Tier::Ultra.tank_lines(), 16);
 
-        assert_eq!(Tier::Lite.svd_control_modes(), 4);
-        assert_eq!(Tier::Pro.svd_control_modes(), 4);
+        assert_eq!(Tier::Lite.svd_control_modes(), 8);
+        assert_eq!(Tier::Pro.svd_control_modes(), 8);
         assert_eq!(Tier::Ultra.svd_control_modes(), 8);
-        assert_eq!(Tier::Lite.fm_interaction_rank(), 4);
-        assert_eq!(Tier::Full.fm_interaction_rank(), 4);
-        assert_eq!(Tier::Pro.fm_interaction_rank(), 4);
-        assert_eq!(Tier::Ultra.fm_interaction_rank(), 8);
+        assert_eq!(Tier::Lite.fm_interaction_rank(), 16);
+        assert_eq!(Tier::Full.fm_interaction_rank(), 16);
+        assert_eq!(Tier::Pro.fm_interaction_rank(), 16);
+        assert_eq!(Tier::Ultra.fm_interaction_rank(), 16);
 
-        assert_eq!(Tier::Lite.expected_arena_bytes(), 5_440);
-        assert_eq!(Tier::Full.expected_arena_bytes(), 8_896);
-        assert_eq!(Tier::Pro.expected_arena_bytes(), 17_216);
-        assert_eq!(Tier::Ultra.expected_arena_bytes(), 30_464);
+        assert_eq!(Tier::Lite.expected_arena_bytes(), 15_552);
+        assert_eq!(Tier::Full.expected_arena_bytes(), 18_496);
+        assert_eq!(Tier::Pro.expected_arena_bytes(), 23_936);
+        assert_eq!(Tier::Ultra.expected_arena_bytes(), 33_728);
 
-        assert_eq!(Tier::Lite.expected_cache_lines(), 85);
-        assert_eq!(Tier::Full.expected_cache_lines(), 139);
-        assert_eq!(Tier::Pro.expected_cache_lines(), 269);
-        assert_eq!(Tier::Ultra.expected_cache_lines(), 476);
+        assert_eq!(Tier::Lite.expected_cache_lines(), 243);
+        assert_eq!(Tier::Full.expected_cache_lines(), 289);
+        assert_eq!(Tier::Pro.expected_cache_lines(), 374);
+        assert_eq!(Tier::Ultra.expected_cache_lines(), 527);
 
         let guard1 = FtzDazGuard::default();
         let guard2 = FtzDazGuard::new();

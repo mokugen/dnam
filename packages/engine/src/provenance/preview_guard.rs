@@ -334,20 +334,29 @@ impl PreviewGuardState {
         self.tick_sum_sq = 0.0;
     }
 
-    /// Processes one stereo host frame through Layer 5 probe guard + Layer 6 micro-echoes
-    /// (`0 FDIV`, `0 FSQRT`, `0 IDIV`, `0 libm`, `0` heap allocs).
+    /// Processes one stereo host frame through Layer 5 probe guard + Layer 6 micro-echoes,
+    /// monitoring the detector input `(det_l, det_r)` (`x[n]`) while applying phase flutter and
+    /// sparse micro-echoes to `(out_l, out_r)` (`y[n]`, `0 FDIV`, `0 FSQRT`, `0 IDIV`, `0 libm`).
     #[inline]
-    pub fn process_sample_lr(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
-        let l = if in_l.is_finite() { in_l } else { 0.0 };
-        let r = if in_r.is_finite() { in_r } else { 0.0 };
+    pub fn process_sample_with_input_lr(
+        &mut self,
+        det_l: f32,
+        det_r: f32,
+        out_l: f32,
+        out_r: f32,
+    ) -> (f32, f32) {
+        let xl = if det_l.is_finite() { det_l } else { 0.0 };
+        let xr = if det_r.is_finite() { det_r } else { 0.0 };
+        let l = if out_l.is_finite() { out_l } else { 0.0 };
+        let r = if out_r.is_finite() { out_r } else { 0.0 };
 
-        let peak_lr = l.abs().max(r.abs());
+        let peak_lr = xl.abs().max(xr.abs());
         if peak_lr > self.tick_peak {
             self.tick_peak = peak_lr;
         }
-        self.tick_sum_sq += 0.5 * (l * l + r * r);
+        self.tick_sum_sq += 0.5 * (xl * xl + xr * xr);
 
-        let det = 0.75 * l + 0.25 * r;
+        let det = 0.75 * xl + 0.25 * xr;
         if (self.prev_det_sample < 0.0 && det >= 0.0) || (self.prev_det_sample >= 0.0 && det < 0.0)
         {
             self.subwin_zcr += 1;
@@ -414,12 +423,41 @@ impl PreviewGuardState {
         (wm_l, wm_r)
     }
 
+    /// Processes one stereo host frame through Layer 5 probe guard + Layer 6 micro-echoes
+    /// (`0 FDIV`, `0 FSQRT`, `0 IDIV`, `0 libm`, `0` heap allocs).
+    #[inline]
+    pub fn process_sample_lr(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
+        self.process_sample_with_input_lr(in_l, in_r, in_l, in_r)
+    }
+
     /// Processes stereo audio buffers in-place through Layer 5 probe guard + Layer 6 micro-echoes.
     pub fn process_block_in_place(&mut self, left: &mut [f32], right: &mut [f32]) {
         for (l_slot, r_slot) in left.iter_mut().zip(right.iter_mut()) {
             let (out_l, out_r) = self.process_sample_lr(*l_slot, *r_slot);
             *l_slot = out_l;
             *r_slot = out_r;
+        }
+    }
+
+    /// Processes stereo output buffers in-place while monitoring `det_left`/`det_right` (`x[n]`)
+    /// in the Layer 5 synthetic-probe detector (`ref[sec.preview.containment]`).
+    pub fn process_block_with_input_in_place(
+        &mut self,
+        det_left: &[f32],
+        det_right: &[f32],
+        left: &mut [f32],
+        right: &mut [f32],
+    ) {
+        let n = det_left
+            .len()
+            .min(det_right.len())
+            .min(left.len())
+            .min(right.len());
+        for i in 0..n {
+            let (out_l, out_r) =
+                self.process_sample_with_input_lr(det_left[i], det_right[i], left[i], right[i]);
+            left[i] = out_l;
+            right[i] = out_r;
         }
     }
 }

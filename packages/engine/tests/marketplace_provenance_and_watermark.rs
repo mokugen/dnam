@@ -42,11 +42,10 @@ use dnam_engine::schema::{
 use dnam_engine::{DnamEngine, Tier};
 use dnam_kernels::{f32_to_fp16, fp16_to_f32};
 use dnam_vm::bin::{
-    ARENA_TIER_BYTES, Arena0LiteWire, Arena3ControlBusWire, Arena3UltraDeltaWire, DnamBinView,
-    SONA_META_CONVOLVER_PREFIX_OVERRIDES, TRANSPORT_DELAY_BASES, TransportQuadWire,
+    ARENA_TIER_BYTES, Arena0LiteWire, DnamBinView, TRANSPORT_DELAY_BASES, TransportQuadWire,
 };
 use dnam_vm::math::DefaultMathBackend;
-use zerocopy::byteorder::little_endian::{F32, U16, U32};
+use zerocopy::byteorder::little_endian::{F32, U16};
 use zerocopy::{FromBytes, IntoBytes};
 
 fn build_reference_header_and_arena_with_kautz_override(
@@ -149,33 +148,14 @@ fn build_reference_header_and_arena_with_kautz_override(
         user_metadata: BTreeMap::new(),
     }];
 
-    let (mut a0, a1, a2, mut a3) =
+    let (a0, a1, a2, a3) =
         build_sona_wires(&header.controls_schema, Tier::Ultra, false, false, true);
-    if with_prefix_override {
-        let mf = a0.crossbar.sona_meta_flags.get() | SONA_META_CONVOLVER_PREFIX_OVERRIDES;
-        a0.crossbar.sona_meta_flags = U32::new(mf);
-        a0.crossbar.cell_desc.cell_flags = U32::new(mf);
-        if let Ok(c_words) =
-            <[F32]>::mut_from_bytes(&mut a3.linear_readout_ultra.prefix_override[384..])
-        {
-            for w in c_words {
-                *w = F32::new(0.08);
-            }
-        }
-        for i in 0..24 {
-            a3.linear_readout_ultra.w_ro_and_mods_fp16[488 + 96 + i] = U16::new(f32_to_fp16(0.25));
-        }
-        for i in 24..72 {
-            a3.linear_readout_ultra.w_ro_and_mods_fp16[488 + 96 + i] = U16::new(f32_to_fp16(0.10));
-        }
-    }
+    let _ = with_prefix_override;
 
     let template_dbin = build_dnam_bin_from_header_wires(
         &header,
         Tier::Ultra,
         (&a0, Some(&a1), Some(&a2), Some(&a3)),
-        None,
-        &[],
     );
     let arena = assemble_arena_bytes(&a0, &a1, &a2, &a3);
     (header, arena, template_dbin)
@@ -320,14 +300,9 @@ fn test_marketplace_provenance_enclave_encryption_and_gauge_audio_equivalence() 
         "SO(4) + fp16 gauge audio diff={max_audio_diff}"
     );
 
-    // 2b. Verify SONA_META_CONVOLVER_PREFIX_OVERRIDES gauge parity with embedded dbin_prefix
+    // 2b. Verify v5.0 additive-tier gauge parity with embedded dbin_prefix
     let (mut ov_header, ov_master_arena, ov_dbin) =
         build_reference_header_and_arena_with_kautz_override(true);
-    let (a0_ov, _) = Arena0LiteWire::ref_from_prefix(&ov_master_arena).unwrap();
-    assert_ne!(
-        a0_ov.crossbar.sona_meta_flags.get() & SONA_META_CONVOLVER_PREFIX_OVERRIDES,
-        0
-    );
     let mut ov_buyer_arena = ov_master_arena.clone();
     apply_isometric_gauge_watermark(&mut ov_buyer_arena, &kappa, &q_buyer).unwrap();
     apply_sona_sign_gauge_watermark(&mut ov_buyer_arena, &sona_signs).unwrap();
@@ -366,11 +341,11 @@ fn test_marketplace_provenance_enclave_encryption_and_gauge_audio_equivalence() 
         .fold(0.0_f32, |acc, (&a, &b)| acc.max((a - b).abs()));
     assert!(
         ov_audio_diff < 1e-3,
-        "SONA_META_CONVOLVER_PREFIX_OVERRIDES audio diff={ov_audio_diff}"
+        "v5.0 additive-tier gauge audio diff={ov_audio_diff}"
     );
 
-    // 3. Verify 5,807 Role B Tardos coordinates (with Arena3ControlBusWire::stage_latent_ctrl_ultra_fp16[160..164]
-    //    reclaimed bytes untouched) + 4-buyer collusion survival + DAU1/DCRC buyer re-framing preserving L_master!
+    // 3. Verify 6,351 live Role B Tardos coordinates (with Arena 0 meta_and_pooled_pq untouched)
+    //    + 4-buyer collusion survival + DAU1/DCRC buyer re-framing preserving L_master!
     let mut role_a_count = 0usize;
     let mut role_b_count = 0usize;
     let n_f32 = for_each_tardos_f32_offset_up_to(master_arena.len(), |idx, _| {
@@ -388,14 +363,11 @@ fn test_marketplace_provenance_enclave_encryption_and_gauge_audio_equivalence() 
         }
     });
     assert_eq!(role_a_count, 0);
-    assert_eq!(n_f32 + n_fp16, 5_807);
-    assert_eq!(role_b_count, 5_807);
+    assert_eq!(n_f32 + n_fp16, 6_351);
+    assert_eq!(role_b_count, 6_351);
 
-    let reclaimed_ctrl_start = ARENA_TIER_BYTES[2]
-        + core::mem::offset_of!(Arena3UltraDeltaWire, control_bus_ultra_delta)
-        + core::mem::offset_of!(Arena3ControlBusWire, stage_latent_ctrl_ultra_fp16)
-        + 160 * core::mem::size_of::<u16>();
-    let reclaimed_ctrl_end = reclaimed_ctrl_start + 4 * core::mem::size_of::<u16>();
+    let reclaimed_ctrl_start = core::mem::offset_of!(Arena0LiteWire, meta_and_pooled_pq);
+    let reclaimed_ctrl_end = core::mem::offset_of!(Arena0LiteWire, strip_0);
     let reclaimed_ctrl_slice_before =
         master_arena[reclaimed_ctrl_start..reclaimed_ctrl_end].to_vec();
     let colluder_ids = ["lic_017", "lic_042", "lic_108", "lic_163"];
@@ -644,11 +616,11 @@ fn test_marketplace_provenance_enclave_encryption_and_gauge_audio_equivalence() 
             .unwrap();
     assert!(prev_eng.is_preview_mode());
     assert_eq!(prev_eng.effective_tier(), Tier::Lite);
-    let mut probe_sine = [0.0_f32; 1536];
+    let mut probe_sine = vec![0.0_f32; 6144];
     for (i, s) in probe_sine.iter_mut().enumerate() {
         *s = 0.5 * (2.0 * core::f32::consts::PI * 1000.0 * (i as f32) / 48_000.0).sin();
     }
-    let (mut pl, mut pr) = ([0.0_f32; 1536], [0.0_f32; 1536]);
+    let (mut pl, mut pr) = (vec![0.0_f32; 6144], vec![0.0_f32; 6144]);
     prev_eng.process_block(&probe_sine, &probe_sine, &mut pl, &mut pr);
     assert!(prev_eng.preview_guard().poison_level() > 0.0);
 }

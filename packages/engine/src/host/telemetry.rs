@@ -16,7 +16,47 @@ use crate::dynamic::DynamicDnamEngine;
 use crate::types::{DnamTelemetrySnapshot, TELEMETRY_CONTROL_SLOTS, Tier};
 
 /// Number of 64-bit atomic words used to store a [`RawTelemetryRecord`] inside [`TelemetryCell`].
-const TELEMETRY_WORDS: usize = 29;
+/// Words `0..29` hold the core telemetry snapshot + ZOH + metadata; words `29..33` (`32 B` = 8 × `u32le`)
+/// hold the 16 quantized `(r_u8, f_u8)` modal pole pairs mapped to `DNPR` words `56..64`.
+const TELEMETRY_WORDS: usize = 33;
+
+/// Number of quantized `(r_u8, f_u8)` modal pole pairs carried in `DNPR` words `56..64` (`32 B`).
+pub const DNPR_MODAL_POLES_COUNT: usize = 16;
+
+/// Packs `16` quantized `(r_u8, f_u8)` modal pole pairs into the 8 little-endian `u32` words
+/// occupying `DNPR` words `56..64` (`byte offsets 224..256`, `ref[arch.telemetry.seqlock-publication]`).
+#[inline]
+pub const fn encode_dnpr_modal_poles_words_56_64(
+    poles: [(u8, u8); DNPR_MODAL_POLES_COUNT],
+) -> [u32; 8] {
+    let mut words = [0_u32; 8];
+    let mut i = 0;
+    while i < 8 {
+        let p0 = poles[i * 2];
+        let p1 = poles[i * 2 + 1];
+        words[i] =
+            (p0.0 as u32) | ((p0.1 as u32) << 8) | ((p1.0 as u32) << 16) | ((p1.1 as u32) << 24);
+        i += 1;
+    }
+    words
+}
+
+/// Decodes `DNPR` words `56..64` (`8 × u32le`) back into `16` `(r_u8, f_u8)` modal pole pairs
+/// (`ref[arch.telemetry.seqlock-publication]`).
+#[inline]
+pub const fn decode_dnpr_modal_poles_words_56_64(
+    words: [u32; 8],
+) -> [(u8, u8); DNPR_MODAL_POLES_COUNT] {
+    let mut poles = [(0_u8, 0_u8); DNPR_MODAL_POLES_COUNT];
+    let mut i = 0;
+    while i < 8 {
+        let w = words[i];
+        poles[i * 2] = ((w & 0xFF) as u8, ((w >> 8) & 0xFF) as u8);
+        poles[i * 2 + 1] = (((w >> 16) & 0xFF) as u8, ((w >> 24) & 0xFF) as u8);
+        i += 1;
+    }
+    poles
+}
 
 /// Maximum wait-free Seqlock read retries before returning the latest snapshot (`ref[arch.telemetry.seqlock-publication]`).
 const MAX_SEQLOCK_READ_RETRIES: usize = 64;
@@ -70,8 +110,10 @@ pub struct RawTelemetryRecord {
     pub stereo_width: f32,
     /// Active host tempo in BPM.
     pub current_bpm: f32,
-    /// Current Plugin Delay Compensation (`PDC`) latency in host samples (`0` or `12`).
+    /// Current Plugin Delay Compensation (`PDC`) latency in host samples (`16/16/2` Live, `38/32/2` Master).
     pub latency_samples: usize,
+    /// Quantized `(r_u8, f_u8)` modal pole pairs mapped directly to `DNPR` words `56..64` (`32 B`).
+    pub modal_poles_q8: [(u8, u8); DNPR_MODAL_POLES_COUNT],
     /// Number of active user controls in the loaded container (`0..=255`).
     pub num_controls: u8,
     /// Active hardware math backend kind.
@@ -105,6 +147,7 @@ impl RawTelemetryRecord {
             stereo_width: engine.stereo_width(),
             current_bpm: engine.current_bpm(),
             latency_samples: engine.latency_samples(),
+            modal_poles_q8: engine.modal_poles_q8(),
             num_controls: engine.num_controls().min(u8::MAX as usize) as u8,
             backend_kind: engine.backend_kind(),
             sample_rate_hz: engine.sample_rate_hz(),
@@ -193,7 +236,17 @@ impl RawTelemetryRecord {
             | ((flags as u32) << 24);
         w[27] = Self::pack_u32_pair(self.zoh.k_ctrl.min(u32::MAX as usize) as u32, meta_hi);
         w[28] = self.causal_epoch;
+        let pole_words = encode_dnpr_modal_poles_words_56_64(self.modal_poles_q8);
+        for j in 0..4 {
+            w[29 + j] = Self::pack_u32_pair(pole_words[j * 2], pole_words[j * 2 + 1]);
+        }
         w
+    }
+
+    /// Returns the 8 little-endian `u32` words for `DNPR` words `56..64` (`modal_poles_q8[16]`).
+    #[inline]
+    pub const fn dnpr_modal_poles_words_56_64(&self) -> [u32; 8] {
+        encode_dnpr_modal_poles_words_56_64(self.modal_poles_q8)
     }
 
     #[inline]
@@ -241,6 +294,13 @@ impl RawTelemetryRecord {
         let f_s_vm = f64::from_bits(w[26]);
         let (k_ctrl_u32, meta_hi) = Self::unpack_u32_pair(w[27]);
         let causal_epoch = w[28];
+        let mut pole_words = [0_u32; 8];
+        for j in 0..4 {
+            let (lo, hi) = Self::unpack_u32_pair(w[29 + j]);
+            pole_words[j * 2] = lo;
+            pole_words[j * 2 + 1] = hi;
+        }
+        let modal_poles_q8 = decode_dnpr_modal_poles_words_56_64(pole_words);
 
         let num_controls = (meta_hi & 0xFF) as u8;
         let backend_kind = backend_from_u8(((meta_hi >> 8) & 0xFF) as u8);
@@ -256,6 +316,8 @@ impl RawTelemetryRecord {
             CoreOversampler::resolve_m_core_and_pdc(render_mode, f_s_vm);
         let f_s_core = (m_core as f64) * f_s_vm;
         let inv_k_ctrl_f32 = dnam_vm::math::rcp_nr6_f64(k_ctrl_u32 as f64) as f32;
+        let inv_k_ctrl_m_core_f32 =
+            dnam_vm::math::rcp_nr6_f64((k_ctrl_u32 as usize * m_core) as f64) as f32;
 
         Self {
             snapshot: DnamTelemetrySnapshot {
@@ -297,10 +359,12 @@ impl RawTelemetryRecord {
                 rho_core,
                 k_ctrl: k_ctrl_u32 as usize,
                 inv_k_ctrl_f32,
+                inv_k_ctrl_m_core_f32,
             },
             stereo_width,
             current_bpm: tempo_bpm,
             latency_samples: latency_samples as usize,
+            modal_poles_q8,
             num_controls,
             backend_kind,
             sample_rate_hz,
@@ -423,6 +487,12 @@ impl TelemetryReader {
         self.cell.read().snapshot
     }
 
+    /// Reads the 16 quantized `(r_u8, f_u8)` modal pole pairs (`DNPR` words `56..64`) wait-free.
+    #[inline]
+    pub fn read_modal_poles_q8(&self) -> [(u8, u8); DNPR_MODAL_POLES_COUNT] {
+        self.cell.read().modal_poles_q8
+    }
+
     /// Returns the current sequence counter of the underlying [`TelemetryCell`].
     #[inline]
     pub fn sequence(&self) -> usize {
@@ -462,7 +532,7 @@ mod tests {
                 verification_status: 2,
                 active_clamp_mask: 0x05A5,
                 control_decimation_host: 16,
-                latency_samples: 37,
+                latency_samples: 38,
                 sample_rate_hz: 96_000,
                 saturation_flags: 7,
                 mix_dry_gain: 0.25,
@@ -484,7 +554,25 @@ mod tests {
             zoh: ZohRateContext::compute(48_000.0, 96_000.0, RenderMode::Master).unwrap(),
             stereo_width: 1.25,
             current_bpm: 128.5,
-            latency_samples: 37,
+            latency_samples: 38,
+            modal_poles_q8: [
+                (240, 12),
+                (235, 24),
+                (220, 36),
+                (210, 48),
+                (200, 60),
+                (190, 72),
+                (180, 84),
+                (170, 96),
+                (160, 108),
+                (150, 120),
+                (140, 132),
+                (130, 144),
+                (120, 156),
+                (110, 168),
+                (100, 180),
+                (90, 192),
+            ],
             num_controls: 6,
             backend_kind: BackendKind::Neon,
             sample_rate_hz: 96_000,
@@ -528,6 +616,11 @@ mod tests {
         assert_eq!(reader.sequence(), 0);
         assert_eq!(reader.read(), rec);
         assert_eq!(reader.read_snapshot(), rec.snapshot);
+        assert_eq!(reader.read_modal_poles_q8(), rec.modal_poles_q8);
+        assert_eq!(
+            decode_dnpr_modal_poles_words_56_64(rec.dnpr_modal_poles_words_56_64()),
+            rec.modal_poles_q8
+        );
 
         // Toggle boolean flags false and publish
         rec.offline_bounce = false;

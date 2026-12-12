@@ -139,7 +139,7 @@ mod tests {
         Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, DnamBinBuildInput,
         encode_dnam_bin,
     };
-    use zerocopy::{FromBytes, FromZeros};
+    use zerocopy::FromBytes;
 
     fn make_non_dbin_shared_header() -> DnamJsonHeader {
         let mut hdr = DnamJsonHeader::default_reference();
@@ -167,10 +167,11 @@ mod tests {
 
     fn make_hybrid_ultra_container() -> Vec<u8> {
         let mut a0 = DnamBinBuildInput::default_arena0_lite();
-        a0.crossbar.cell_desc.tier_flags = zerocopy::byteorder::little_endian::U16::new(0x000F);
-        let a1 = Arena1FullDeltaWire::new_zeroed();
-        let a2 = Arena2ProDeltaWire::new_zeroed();
-        let a3 = Arena3UltraDeltaWire::new_zeroed();
+        a0.meta_and_pooled_pq.cell_desc.tier_flags =
+            zerocopy::byteorder::little_endian::U16::new(0x000F);
+        let a1 = Arena1FullDeltaWire::default_v5();
+        let a2 = Arena2ProDeltaWire::default_v5();
+        let a3 = Arena3UltraDeltaWire::default_v5();
         let dnam_bin = encode_dnam_bin(&DnamBinBuildInput {
             reference_sample_rate_hz: 48_000,
             header_flags: 0,
@@ -180,13 +181,10 @@ mod tests {
             declared_max_delay_48k: 64,
             dc_blocker_pole_5hz: dnam_vm::math::TANK_DC_BLOCKER_48K_F32,
             tail_time_ms: 0.0,
-            ro_pole_48k: 0.99,
             switch_xfade_samples: 64,
             content_hash_prefix: [7; 8],
             controls: &[],
-            cp1_overflow: &[],
             tsyn: &[],
-            cext: None,
             arena0: &a0,
             arena1: Some(&a1),
             arena2: Some(&a2),
@@ -249,11 +247,11 @@ mod tests {
         let pr_ultra = DnamPreamble::from_bytes(&ultra_stripped).unwrap();
         assert_eq!(pr_ultra.highest_tier(), Tier::Ultra);
 
-        // Stripping to Lite clears Full/Pro/Ultra flags and sets highest_tier to Lite (4 SVD modes)
+        // Stripping to Lite clears Full/Pro/Ultra flags and sets highest_tier to Lite (8 SVD modes)
         let lite_stripped = strip_container_to_tier(&container, Tier::Lite).unwrap();
         let pr_lite = DnamPreamble::from_bytes(&lite_stripped).unwrap();
         assert_eq!(pr_lite.highest_tier(), Tier::Lite);
-        assert_eq!(pr_lite.highest_tier().svd_control_modes(), 4);
+        assert_eq!(pr_lite.highest_tier().svd_control_modes(), 8);
 
         // Stripping an already-Lite container to Pro clamps cleanly to Lite
         let clamped_lite = strip_container_to_tier(&lite_stripped, Tier::Pro).unwrap();

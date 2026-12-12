@@ -11,9 +11,8 @@ use alloc::string::ToString;
 use alloc::vec::Vec;
 
 use dnam_vm::bin::ControlClampDescriptorWire;
-use dnam_vm::control::{ControlClampDescriptor, Cp1ContributorSlot};
+use dnam_vm::control::ControlClampDescriptor;
 use zerocopy::FromBytes;
-use zerocopy::byteorder::little_endian::U16;
 
 use crate::memory::{AlignedBuffer, ArenaStorage, CacheLine64};
 use crate::provenance::{
@@ -24,9 +23,8 @@ use crate::types::Tier;
 
 use super::preamble::DnamPreamble;
 use super::wire::{
-    CP1_MAGIC, DnamPreambleWire, V4_PREAMBLE_SIZE, decode_cp1_shared_stream_into_slice,
-    parse_and_validate_dmu1_frame, parse_dcrc_record, parse_strict_json_object_bytes,
-    validate_v4_dnam_layout_with_max_profile_no_alloc,
+    DnamPreambleWire, V4_PREAMBLE_SIZE, parse_and_validate_dmu1_frame, parse_dcrc_record,
+    parse_strict_json_object_bytes, validate_v4_dnam_layout_with_max_profile_no_alloc,
 };
 use super::{
     CONTAINER_VERSION_MAJOR, CONTAINER_VERSION_MINOR, DNAM_MAGIC, FLAG_ENCRYPTED_ARENA,
@@ -36,11 +34,10 @@ use super::{
 
 const FORBIDDEN_DCRC_RESERVED_FLAG: u16 = 1 << 12;
 
-/// Decoded shared control descriptors and `CP1\0` contributor slots.
-pub type SharedControlsExtent = (Vec<ControlClampDescriptor>, Vec<Cp1ContributorSlot>);
+/// Decoded shared control descriptors (`P x 64 B`).
+pub type SharedControlsExtent = Vec<ControlClampDescriptor>;
 
-/// Decodes the shared controls extent (`ControlClampDescriptor[0..P]` + optional `CP1\0` stream)
-/// for a runtime `.dnam` header.
+/// Decodes the shared controls extent (`ControlClampDescriptor[0..P]`) for a runtime `.dnam` header.
 pub fn decode_shared_controls_extent(
     shared_slice: &[u8],
     header: &DnamJsonHeader,
@@ -49,37 +46,25 @@ pub fn decode_shared_controls_extent(
     let desc_bytes_len = p_ctrls.checked_mul(64).ok_or_else(|| {
         DnamError::SchemaValidationError("controls_schema count overflow".to_string())
     })?;
-    let starts_with_cp1 = shared_slice.len() >= 4 && shared_slice[0..4] == CP1_MAGIC;
-    let (clamp_descriptors, cp1_slice) =
-        if p_ctrls > 0 && shared_slice.len() >= desc_bytes_len && !starts_with_cp1 {
-            let mut descs = Vec::with_capacity(p_ctrls);
-            for p in 0..p_ctrls {
-                let off = p * 64;
-                let wire = ControlClampDescriptorWire::ref_from_bytes(&shared_slice[off..off + 64])
-                    .map_err(|_| {
-                        DnamError::SchemaValidationError(
-                            "invalid ControlClampDescriptorWire in shared_extent".to_string(),
-                        )
-                    })?;
-                descs.push(ControlClampDescriptor::from_wire(wire));
-            }
-            (descs, &shared_slice[desc_bytes_len..])
-        } else {
-            (
-                header.compile_clamp_descriptors().unwrap_or_default(),
-                shared_slice,
-            )
-        };
-    let mut cp1_contributors = Vec::new();
-    if cp1_slice.len() >= 8 && cp1_slice[0..4] == CP1_MAGIC {
-        let count = U16::ref_from_bytes(&cp1_slice[4..6]).map_or(0, |v| v.get()) as usize;
-        cp1_contributors.resize(count, Cp1ContributorSlot::zero());
-        decode_cp1_shared_stream_into_slice(cp1_slice, &mut cp1_contributors)?;
+    if p_ctrls > 0 && shared_slice.len() >= desc_bytes_len {
+        let mut descs = Vec::with_capacity(p_ctrls);
+        for p in 0..p_ctrls {
+            let off = p * 64;
+            let wire = ControlClampDescriptorWire::ref_from_bytes(&shared_slice[off..off + 64])
+                .map_err(|_| {
+                    DnamError::SchemaValidationError(
+                        "invalid ControlClampDescriptorWire in shared_extent".to_string(),
+                    )
+                })?;
+            descs.push(ControlClampDescriptor::from_wire(wire));
+        }
+        Ok(descs)
+    } else {
+        Ok(header.compile_clamp_descriptors().unwrap_or_default())
     }
-    Ok((clamp_descriptors, cp1_contributors))
 }
 
-/// Zero-copy or decrypted view over a validated canonical `v4.0` (`"sona"`) `.dnam` or
+/// Zero-copy or decrypted view over a validated canonical `v5.0` (`"sona"`) `.dnam` or
 /// `.dnam-seal` (`b"DNSL"`) container.
 #[derive(Debug)]
 pub struct DnamContainerView<'a> {
@@ -93,8 +78,6 @@ pub struct DnamContainerView<'a> {
     pub protection_profile: DnamProtectionProfile,
     /// Compiled 64-byte `ControlClampDescriptor[0..P]` table from Region 4 `shared_extent` or embedded `.dnam-bin`.
     pub clamp_descriptors: Vec<ControlClampDescriptor>,
-    /// Decoded `CP1\0` variable-length contributor slots from Region 4 `shared_extent` or embedded `.dnam-bin` (if present).
-    pub cp1_contributors: Vec<Cp1ContributorSlot>,
     /// 64-byte aligned tensor arena storage (`Borrowed` on aligned `mmap`, or `Owned` if decrypted/copied).
     pub arena_storage: ArenaStorage<'a>,
 }
@@ -353,7 +336,7 @@ impl<'a> DnamContainerView<'a> {
 
         let shared_slice =
             &bytes[layout.shared_extent.0..layout.shared_extent.0 + layout.shared_extent.1];
-        let (clamp_descriptors, cp1_contributors) = if layout.dbin_extent.1 > 0 {
+        let clamp_descriptors = if layout.dbin_extent.1 > 0 {
             let dbin_prefix_slice =
                 &bytes[layout.dbin_extent.0..layout.dbin_extent.0 + layout.dbin_extent.1];
             dbin::decode_controls_from_embedded_dbin(
@@ -397,7 +380,6 @@ impl<'a> DnamContainerView<'a> {
             verification_status,
             protection_profile,
             clamp_descriptors,
-            cp1_contributors,
             arena_storage,
         })
     }
@@ -440,7 +422,7 @@ mod tests {
             ..crate::schema::io_and_tiers::default_pro_tier_profile()
         };
         DnamJsonHeader {
-            version: "4.0.0".to_string(),
+            version: "5.0.0".to_string(),
             container_kind: "dnam".to_string(),
             architecture: "sona".to_string(),
             sample_rate_train_hz: 48_000,
@@ -594,8 +576,12 @@ mod tests {
         // 1. Forbidden reserved flag in DCRC
         let mut bad_calib = ultra_bytes.clone();
         let flags_off = layout.auth_extent.0 + 26;
-        let (flags_wire, _) = U16::mut_from_prefix(&mut bad_calib[flags_off..]).unwrap();
-        *flags_wire = U16::new(flags_wire.get() | FORBIDDEN_DCRC_RESERVED_FLAG);
+        let (flags_wire, _) =
+            zerocopy::byteorder::little_endian::U16::mut_from_prefix(&mut bad_calib[flags_off..])
+                .unwrap();
+        *flags_wire = zerocopy::byteorder::little_endian::U16::new(
+            flags_wire.get() | FORBIDDEN_DCRC_RESERVED_FLAG,
+        );
         assert!(DnamContainerView::from_bytes(&bad_calib, &crypto).is_err());
 
         // 2. Truncated buffer

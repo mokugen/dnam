@@ -16,27 +16,21 @@ use dnam_engine::ffi::{
     dnam_engine_set_sample_rate, dnam_engine_set_tier,
 };
 use dnam_engine::schema::DnamJsonHeader;
-use dnam_kernels::f32_to_fp16;
 use dnam_vm::bin::{
     Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, DNBN_FLAG_AUTO_UNITY,
     DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, encode_dnam_bin,
 };
 use dnam_vm::math::TANK_DC_BLOCKER_48K_F32;
-use zerocopy::FromZeros;
 use zerocopy::byteorder::little_endian::{F32, U16};
 
 fn build_demo_hybrid_container() -> Vec<u8> {
     let mut header = DnamJsonHeader::default_reference();
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
-    a0.crossbar.cell_desc.tier_flags = U16::new(0x000F);
-    a0.linear_readout_lite.direct_s2_u_gain = [F32::new(1.0), F32::new(1.0)];
-    let mut a1 = Arena1FullDeltaWire::new_zeroed();
-    let mut a2 = Arena2ProDeltaWire::new_zeroed();
-    let mut a3 = Arena3UltraDeltaWire::new_zeroed();
-    let one_fp16 = U16::new(f32_to_fp16(1.0));
-    a1.linear_readout_full.w_ro_and_mods_fp16[24 * 12 + 4..24 * 12 + 6].fill(one_fp16);
-    a2.linear_readout_pro.w_ro_and_mods_fp16[32 * 12 + 4..32 * 12 + 6].fill(one_fp16);
-    a3.linear_readout_ultra.w_ro_and_mods_fp16[40 * 12 + 4..40 * 12 + 6].fill(one_fp16);
+    a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x000F);
+    a0.meta_and_pooled_pq.g_di_lr = [F32::new(1.0), F32::new(1.0)];
+    let a1 = Arena1FullDeltaWire::default_v5();
+    let a2 = Arena2ProDeltaWire::default_v5();
+    let a3 = Arena3UltraDeltaWire::default_v5();
 
     let dnam_bin = encode_dnam_bin(&DnamBinBuildInput {
         reference_sample_rate_hz: header.sample_rate_train_hz,
@@ -47,13 +41,10 @@ fn build_demo_hybrid_container() -> Vec<u8> {
         declared_max_delay_48k: 128,
         dc_blocker_pole_5hz: TANK_DC_BLOCKER_48K_F32,
         tail_time_ms: header.io_config.tail_time_ms,
-        ro_pole_48k: header.linear_readout.ro_pole_48k,
         switch_xfade_samples: header.transport.switch_xfade_samples,
         content_hash_prefix: [0; 8],
         controls: &[],
-        cp1_overflow: &[],
         tsyn: &[],
-        cext: None,
         arena0: &a0,
         arena1: Some(&a1),
         arena2: Some(&a2),

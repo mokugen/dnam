@@ -114,6 +114,14 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
             .unwrap_or(cold.zoh)
     }
 
+    /// Returns the Top-16 quantized `(r_u8, f_u8)` `L_modal` biquad poles for `DNPR` words
+    /// `56..64` telemetry (`0` heap allocations, `0 FDIV`).
+    #[inline]
+    #[must_use]
+    pub fn modal_poles_q8(&self) -> [(u8, u8); 16] {
+        self.vm.modal_poles_q8()
+    }
+
     /// Builds a wait-free-compatible [`DnamTelemetrySnapshot`] from `self.vm`, `patchbay`, and
     /// host shell metadata (`0` heap allocations).
     pub fn telemetry_snapshot(&self) -> DnamTelemetrySnapshot {
@@ -145,7 +153,8 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
                     active_clamp_mask |= 1_u16 << i;
                 }
             }
-            z_head = bus.z_head;
+            let zh = bus.ramp_bank.current_z_head();
+            z_head = [zh[0], zh[1], zh[2], zh[3]];
             env_states = bus.env_states;
             for j in 0..2 {
                 let x = bus.lfo_phasors[j][0];
@@ -159,14 +168,14 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
             }
         }
 
-        let active_kautz_pairs = self
-            .effective_tier()
-            .kautz_pairs()
-            .min(cold.kautz_slew.host_poles.len());
         let mut max_pole_radius = 0.0_f32;
-        for &(r, _) in &cold.kautz_slew.host_poles[..active_kautz_pairs] {
-            if r > max_pole_radius {
-                max_pole_radius = r;
+        const INV_255_HALF: f32 = 0.5 / 255.0;
+        for &(r_u8, f_u8) in &cold.modal_poles_q8 {
+            if r_u8 != 0 || f_u8 != 0 {
+                let r = 0.5_f32 + (r_u8 as f32) * INV_255_HALF;
+                if r > max_pole_radius {
+                    max_pole_radius = r;
+                }
             }
         }
 

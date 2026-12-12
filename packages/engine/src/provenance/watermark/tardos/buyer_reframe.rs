@@ -296,17 +296,17 @@ mod tests {
     use crate::provenance::{DefaultCryptoProvider, VerificationStatus};
     use crate::schema::DnamJsonHeader;
     use dnam_vm::bin::{
-        Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3ControlBusWire, Arena3UltraDeltaWire,
+        Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire,
         DnamBinBuildInput, DnamBinView, encode_dnam_bin,
     };
-    use zerocopy::FromZeros;
 
     fn build_ultra_dnam_bin() -> Vec<u8> {
         let mut a0 = DnamBinBuildInput::default_arena0_lite();
-        a0.crossbar.cell_desc.tier_flags = zerocopy::byteorder::little_endian::U16::new(0x000F);
-        let a1 = Arena1FullDeltaWire::new_zeroed();
-        let a2 = Arena2ProDeltaWire::new_zeroed();
-        let a3 = Arena3UltraDeltaWire::new_zeroed();
+        a0.meta_and_pooled_pq.cell_desc.tier_flags =
+            zerocopy::byteorder::little_endian::U16::new(0x000F);
+        let a1 = Arena1FullDeltaWire::default_v5();
+        let a2 = Arena2ProDeltaWire::default_v5();
+        let a3 = Arena3UltraDeltaWire::default_v5();
         encode_dnam_bin(&DnamBinBuildInput {
             reference_sample_rate_hz: 48_000,
             header_flags: 0,
@@ -316,13 +316,10 @@ mod tests {
             declared_max_delay_48k: 64,
             dc_blocker_pole_5hz: dnam_vm::math::TANK_DC_BLOCKER_48K_F32,
             tail_time_ms: 0.0,
-            ro_pole_48k: 0.99,
             switch_xfade_samples: 64,
             content_hash_prefix: [7; 8],
             controls: &[],
-            cp1_overflow: &[],
             tsyn: &[],
-            cext: None,
             arena0: &a0,
             arena1: Some(&a1),
             arena2: Some(&a2),
@@ -332,28 +329,27 @@ mod tests {
     }
 
     #[test]
-    fn test_tardos_excludes_ou_to_z_ultra_and_reframes_buyer_dcrc_with_dbin() {
+    fn test_tardos_excludes_nonlinear_strip_atoms_and_reframes_buyer_dcrc_with_dbin() {
         let master_bin = build_ultra_dnam_bin();
         let mut hdr = DnamJsonHeader::default_reference();
         let master_container = build_dnam_container_from_dnam_bin(&mut hdr, &master_bin).unwrap();
         let layout = validate_v4_dnam_layout_with_max_profile(&master_container, 1).unwrap();
         let mut arena = master_container[layout.tier_start..layout.tier_ends[3]].to_vec();
 
-        // Confirm reclaimed `stage_latent_ctrl_ultra_fp16[160..164]` starts zeroed and Tardos leaves it untouched.
-        let reclaimed_start = ARENA_TIER_BYTES[2]
-            + core::mem::offset_of!(Arena3UltraDeltaWire, control_bus_ultra_delta)
-            + core::mem::offset_of!(Arena3ControlBusWire, stage_latent_ctrl_ultra_fp16)
-            + 160 * core::mem::size_of::<u16>();
-        let reclaimed_end = reclaimed_start + 4 * core::mem::size_of::<u16>();
-        let reclaimed_bytes = [0u8; 8];
-        assert_eq!(&arena[reclaimed_start..reclaimed_end], &reclaimed_bytes);
+        // Confirm excluded Arena 0 meta/pooled PQ block remains bit-exact after Tardos embedding.
+        let excluded_start = core::mem::offset_of!(Arena0LiteWire, meta_and_pooled_pq);
+        let excluded_end = core::mem::offset_of!(Arena0LiteWire, strip_0);
+        let excluded_before = arena[excluded_start..excluded_end].to_vec();
         let master_dbin_prefix = master_container
             [layout.dbin_extent.0..layout.dbin_extent.0 + layout.dbin_extent.1]
             .to_vec();
 
         let code = generate_tardos_code_7680(&[0x42; 32], "m-reframe", "lic-reframe");
         apply_tardos_watermark_7680(&mut arena, &code, 1e-3).unwrap();
-        assert_eq!(&arena[reclaimed_start..reclaimed_end], &reclaimed_bytes);
+        assert_eq!(
+            &arena[excluded_start..excluded_end],
+            excluded_before.as_slice()
+        );
 
         let reframed = reframe_buyer_container_with_dbin(&master_container, &arena).unwrap();
         let out_layout = validate_v4_dnam_layout_with_max_profile(&reframed, 1).unwrap();
@@ -376,7 +372,7 @@ mod tests {
         assert_eq!(view.verification_status, VerificationStatus::Unsigned);
         assert_eq!(
             TARDOS_FP16_SPANS.iter().map(|s| s.len()).sum::<usize>(),
-            3_360
+            5_583
         );
     }
 

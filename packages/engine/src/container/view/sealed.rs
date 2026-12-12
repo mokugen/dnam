@@ -19,7 +19,7 @@ use crate::schema::{DnamError, DnamJsonHeader};
 use crate::types::Tier;
 
 impl<'a> DnamContainerView<'a> {
-    /// Loads, cryptographically verifies, and decrypts a canonical `v4.0` `.dnam-seal` (`b"DNSL"`)
+    /// Loads, cryptographically verifies, and decrypts a canonical `v5.0` `.dnam-seal` (`b"DNSL"`)
     /// container directly via `DnslPreambleWire`, `DnslDirectoryWire`, `DSA1`, `DNPL`, `DAI1`, and
     /// `DME1` AEAD records (`ref[sec.drm.dnsl-public-framing]`).
     pub fn from_sealed_bytes<C: CryptoProvider>(
@@ -75,7 +75,7 @@ impl<'a> DnamContainerView<'a> {
             }
         };
 
-        let (clamp_descriptors, cp1_contributors) = if !unsealed.dbin_prefix.is_empty() {
+        let clamp_descriptors = if !unsealed.dbin_prefix.is_empty() {
             super::dbin::decode_controls_from_embedded_dbin(
                 &unsealed.dbin_prefix,
                 &unsealed.arena_bytes,
@@ -159,7 +159,6 @@ impl<'a> DnamContainerView<'a> {
             verification_status,
             protection_profile,
             clamp_descriptors,
-            cp1_contributors,
             arena_storage,
         };
         Ok((view, assembled_dbin))
@@ -170,9 +169,9 @@ impl<'a> DnamContainerView<'a> {
 mod tests {
     #[cfg(feature = "crypto")]
     #[test]
-    fn test_sealed_hybrid_container_decodes_embedded_dbin_controls_and_cp1() {
+    fn test_sealed_hybrid_container_decodes_embedded_dbin_controls() {
         use super::*;
-        use crate::container::{build_dnam_container_from_dnam_bin, encode_cp1_shared_stream};
+        use crate::container::build_dnam_container_from_dnam_bin;
         use crate::provenance::{RustCryptoProvider, seal_dnam_container};
         use crate::schema::{ControlKind, ControlSchemaDef, ControlUiHints};
         use alloc::collections::BTreeMap;
@@ -182,8 +181,7 @@ mod tests {
             Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire,
             ControlClampDescriptorWire, DnamBinBuildInput, DnamBinView, encode_dnam_bin,
         };
-        use dnam_vm::control::{ControlClampDescriptor, Cp1ContributorSlot};
-        use zerocopy::FromZeros;
+        use dnam_vm::control::ControlClampDescriptor;
 
         let mut hdr = DnamJsonHeader::default_reference();
         hdr.controls_schema.push(ControlSchemaDef {
@@ -212,26 +210,12 @@ mod tests {
             .map(ControlClampDescriptor::to_wire)
             .collect();
 
-        let mut cp1_slot = Cp1ContributorSlot::zero();
-        cp1_slot.control_idx = 0;
-        cp1_slot.ctrl_kind = 0;
-        cp1_slot.lanes = 2;
-        cp1_slot.aux = 0xFF;
-        cp1_slot.has_ultra = true;
-        cp1_slot.main_base[0][0] = 0.45;
-        cp1_slot.main_base[1][1] = -0.35;
-        cp1_slot.emb[0] = 0.75;
-        cp1_slot.emb[1] = -0.25;
-        cp1_slot.v_base = [0.1, 0.2, 0.3, 0.4];
-        cp1_slot.main_ultra[0][0] = 0.05;
-        cp1_slot.v_ultra = [0.01, 0.02, 0.03, 0.04];
-        let cp1_overflow = encode_cp1_shared_stream(&[cp1_slot]).unwrap();
-
         let mut a0 = DnamBinBuildInput::default_arena0_lite();
-        a0.crossbar.cell_desc.tier_flags = zerocopy::byteorder::little_endian::U16::new(0x000F);
-        let a1 = Arena1FullDeltaWire::new_zeroed();
-        let a2 = Arena2ProDeltaWire::new_zeroed();
-        let a3 = Arena3UltraDeltaWire::new_zeroed();
+        a0.meta_and_pooled_pq.cell_desc.tier_flags =
+            zerocopy::byteorder::little_endian::U16::new(0x000F);
+        let a1 = Arena1FullDeltaWire::default_v5();
+        let a2 = Arena2ProDeltaWire::default_v5();
+        let a3 = Arena3UltraDeltaWire::default_v5();
         let dnam_bin = encode_dnam_bin(&DnamBinBuildInput {
             reference_sample_rate_hz: 48_000,
             header_flags: 0,
@@ -241,13 +225,10 @@ mod tests {
             declared_max_delay_48k: 64,
             dc_blocker_pole_5hz: dnam_vm::math::TANK_DC_BLOCKER_48K_F32,
             tail_time_ms: 0.0,
-            ro_pole_48k: 0.99,
             switch_xfade_samples: 64,
             content_hash_prefix: [5; 8],
             controls: &wire_descs,
-            cp1_overflow: &cp1_overflow,
             tsyn: &[],
-            cext: None,
             arena0: &a0,
             arena1: Some(&a1),
             arena2: Some(&a2),
@@ -256,7 +237,6 @@ mod tests {
         .unwrap();
         let dbin_view = DnamBinView::parse(&dnam_bin).unwrap();
         assert_eq!(dbin_view.control_descriptors.len(), 1);
-        assert_eq!(dbin_view.cp1_overflow, cp1_overflow.as_slice());
 
         let hybrid = build_dnam_container_from_dnam_bin(&mut hdr, &dnam_bin).unwrap();
 
@@ -292,13 +272,11 @@ mod tests {
 
         let view = DnamContainerView::from_bytes(&sealed, &crypto).unwrap();
         assert_eq!(view.clamp_descriptors, expected_descs);
-        assert_eq!(view.cp1_contributors, alloc::vec![cp1_slot]);
         assert!(view.preamble.dbin_prefix_bytes > 0);
 
         let lite_view =
             DnamContainerView::from_bytes_with_max_tier(&sealed, &crypto, Tier::Lite).unwrap();
         assert_eq!(lite_view.preamble.highest_tier(), Tier::Lite);
         assert_eq!(lite_view.clamp_descriptors, expected_descs);
-        assert_eq!(lite_view.cp1_contributors, alloc::vec![cp1_slot]);
     }
 }

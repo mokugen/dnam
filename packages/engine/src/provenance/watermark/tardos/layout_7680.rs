@@ -1,15 +1,15 @@
-//! Canonical `0..7,680` Disjoint Coordinate Partition (`64` Role A + `5,807` Role B + `1,809` Unassigned)
-//! derived strictly from `dnam_vm::bin` `#[repr(C)]` wire offsets (`ref[sec.watermark.tardos-code]`,
-//! `ref[repo.code.constant-eval-and-derivations]`).
+//! Canonical `0..7,680` Disjoint Live-Carrier Coordinate Partition (`64` Role A, `768` Role B `F32`,
+//! and `5,583` Role B `fp16` = `6,415` active + `1,265` zero tail) derived strictly from
+//! `dnam_vm::bin` `#[repr(C)]` SONA v5.0 wire offsets via `core::mem::offset_of!`
+//! (`ref[sec.watermark.tardos-code]`, `ref[repo.code.constant-eval-and-derivations]`).
 
-use core::mem::offset_of;
+use core::mem::{offset_of, size_of};
 
 use crate::provenance::TARDOS_CASCADE_WEIGHTS;
 use dnam_vm::bin::{
-    ARENA_TIER_BYTES, Arena0ControlBusWire, Arena0LiteWire, Arena1FullDeltaWire,
-    Arena2ProDeltaWire, Arena3ControlBusWire, Arena3UltraDeltaWire, KautzSoaBlockWire,
-    LinearReadoutFullWire, LinearReadoutLiteWire, LinearReadoutProWire, LinearReadoutUltraWire,
-    TransportQuadWire,
+    ARENA_TIER_BYTES, Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire,
+    Arena3UltraDeltaWire, CONTROL_BUS_V5_WIRE_BYTES, ControlBusV5Wire, LModalSvfQuadWire,
+    SONA_V5_STRIP_WIRE_BYTES, STRIP_BASES, SonaV5AtomicStripWire,
 };
 
 const ARENA_LITE_BYTES: usize = ARENA_TIER_BYTES[0];
@@ -17,14 +17,36 @@ const ARENA_FULL_BYTES: usize = ARENA_TIER_BYTES[1];
 const ARENA_PRO_BYTES: usize = ARENA_TIER_BYTES[2];
 const ARENA_ULTRA_BYTES: usize = ARENA_TIER_BYTES[3];
 
-/// Descriptor for one contiguous carrier span in the `0..7,680` Tardos partition.
+const STRIP_W_RO_OFF: usize = offset_of!(SonaV5AtomicStripWire, w_ro_lr_f32);
+const STRIP_W_RO_HEAD_OFF: usize = offset_of!(SonaV5AtomicStripWire, w_ro_head_fp16);
+const L_MODAL_READOUT_OFF: usize = offset_of!(LModalSvfQuadWire, w_lp_l);
+const L_MODAL_QUAD_BYTES: usize = size_of::<LModalSvfQuadWire>();
+
+const A0_STRIP0: usize = offset_of!(Arena0LiteWire, strip_0);
+const A0_TDENSE: usize = offset_of!(Arena0LiteWire, t_dense_lite);
+const A0_LMODAL: usize = offset_of!(Arena0LiteWire, l_modal_lite);
+const A0_CTRL: usize = offset_of!(Arena0LiteWire, control_bus);
+
+const A1_STRIP1: usize = ARENA_LITE_BYTES + offset_of!(Arena1FullDeltaWire, strip_1);
+const A1_TDENSE: usize = ARENA_LITE_BYTES + offset_of!(Arena1FullDeltaWire, t_dense_full);
+const A1_LMODAL: usize = ARENA_LITE_BYTES + offset_of!(Arena1FullDeltaWire, l_modal_full);
+
+const A2_STRIPS: usize = ARENA_FULL_BYTES + offset_of!(Arena2ProDeltaWire, strips_pro);
+const A2_TDENSE: usize = ARENA_FULL_BYTES + offset_of!(Arena2ProDeltaWire, t_dense_pro);
+const A2_LMODAL: usize = ARENA_FULL_BYTES + offset_of!(Arena2ProDeltaWire, l_modal_pro);
+
+const A3_STRIPS: usize = ARENA_PRO_BYTES + offset_of!(Arena3UltraDeltaWire, strips_ultra);
+const A3_TDENSE: usize = ARENA_PRO_BYTES + offset_of!(Arena3UltraDeltaWire, t_dense_ultra);
+const A3_LMODAL: usize = ARENA_PRO_BYTES + offset_of!(Arena3UltraDeltaWire, l_modal_ultra);
+
+/// Descriptor for one contiguous live-carrier span in the `0..7,680` Tardos partition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TardosSpan {
     pub(crate) tier: u8,
     pub(crate) start_idx: usize,
     pub(crate) end_idx: usize,
     pub(crate) byte_base: usize,
-    pub(crate) is_w_ctrl_role_b: bool,
+    pub(crate) is_z_head_coupled: bool,
 }
 
 impl TardosSpan {
@@ -34,365 +56,255 @@ impl TardosSpan {
     }
 }
 
-/// Cumulative `[start, end, byte_base)` tier headers for backward API compatibility (`w_ctrl[0]` Role A starts each tier).
+/// Cumulative `[start, end, role_a_protected_base)` tier headers (`Role A` `16` zeroed coords lead each tier).
+/// `role_a_protected_base` points to the tier's first strip's excluded nonlinear header atoms (`64 B`).
 pub const TARDOS_CASCADE_RANGES: [(usize, usize, usize); 4] = [
-    (
-        0,
-        383,
-        offset_of!(Arena0LiteWire, control_bus_lite) + offset_of!(Arena0ControlBusWire, w_ctrl),
-    ),
-    (
-        655,
-        751,
-        ARENA_LITE_BYTES + offset_of!(Arena1FullDeltaWire, linear_readout_full),
-    ),
-    (
-        1_159,
-        2_103,
-        ARENA_FULL_BYTES + offset_of!(Arena2ProDeltaWire, linear_readout_pro),
-    ),
-    (
-        3_051,
-        3_995,
-        ARENA_PRO_BYTES
-            + offset_of!(Arena3UltraDeltaWire, control_bus_ultra_delta)
-            + offset_of!(Arena3ControlBusWire, w_ctrl_ultra),
-    ),
+    (0, 160, STRIP_BASES[0]),
+    (3_055, 3_183, STRIP_BASES[1]),
+    (3_567, 3_807, STRIP_BASES[2]),
+    (4_575, 4_879, STRIP_BASES[3]),
 ];
 
-/// `Arena 3` (`Ultra`) `ControlBus` reserve `f32` span (`3,995..4,139` at `30,144..30,720`, `144` Role B carriers).
-pub const TARDOS_ULTRA_RESERVE_RANGE: (usize, usize, usize) = (
-    3_995,
-    4_139,
-    ARENA_PRO_BYTES
-        + offset_of!(Arena3UltraDeltaWire, control_bus_ultra_delta)
-        + offset_of!(Arena3ControlBusWire, reserve),
-);
-
-/// Contiguous linear `fp16` (`U16`) Role B span bounds per tier `[start, end, byte_base)`.
+/// Contiguous `fp16` (`U16`) Role B span bounds per tier `[start, end, byte_base)`.
 pub const TARDOS_W_READOUT_FP16_RANGES: [(usize, usize, usize); 4] = [
-    (
-        383,
-        655,
-        offset_of!(Arena0LiteWire, linear_readout_lite)
-            + offset_of!(LinearReadoutLiteWire, stage_latent_mods_fp16),
-    ),
-    (
-        751,
-        1_159,
-        ARENA_LITE_BYTES
-            + offset_of!(Arena1FullDeltaWire, linear_readout_full)
-            + offset_of!(LinearReadoutFullWire, w_ro_and_mods_fp16),
-    ),
-    (
-        2_103,
-        3_051,
-        ARENA_FULL_BYTES
-            + offset_of!(Arena2ProDeltaWire, linear_readout_pro)
-            + offset_of!(LinearReadoutProWire, w_ro_and_mods_fp16),
-    ),
-    (
-        4_139,
-        5_871,
-        ARENA_PRO_BYTES
-            + offset_of!(Arena3UltraDeltaWire, linear_readout_ultra)
-            + offset_of!(LinearReadoutUltraWire, w_ro_and_mods_fp16),
-    ),
+    (160, 3_055, A0_STRIP0 + STRIP_W_RO_HEAD_OFF),
+    (3_183, 3_567, A1_STRIP1 + STRIP_W_RO_HEAD_OFF),
+    (3_807, 4_575, A2_STRIPS + STRIP_W_RO_HEAD_OFF),
+    (4_879, 6_415, A3_STRIPS + STRIP_W_RO_HEAD_OFF),
 ];
 
-/// Exact per-tier coordinate bounds `(tier_start_idx, tier_end_idx)` across `0..5,871` (`[655, 504, 1892, 2820]`).
+/// Total active Tardos coordinate count across `Arena 0..3` (`64` Role A + `768` F32 + `5,583` fp16).
+pub const TARDOS_ACTIVE_COORDS: usize = 6_415;
+
+/// Exact per-tier coordinate bounds `(tier_start_idx, tier_end_idx)` across `0..6,415`
+/// (`[3_055, 512, 1_008, 1_840]`).
 pub(crate) const TARDOS_TIER_INDEX_BOUNDS: [(usize, usize); 4] =
-    [(0, 655), (655, 1_159), (1_159, 3_051), (3_051, 5_871)];
+    [(0, 3_055), (3_055, 3_567), (3_567, 4_575), (4_575, 6_415)];
 
-const A0_WCTRL: usize =
-    offset_of!(Arena0LiteWire, control_bus_lite) + offset_of!(Arena0ControlBusWire, w_ctrl);
-const A0_KAUTZ: usize = offset_of!(Arena0LiteWire, conv_kautz_lite);
-const A0_RO: usize = offset_of!(Arena0LiteWire, linear_readout_lite);
-const A0_TAIL: usize = offset_of!(Arena0LiteWire, control_bus_lite)
-    + offset_of!(Arena0ControlBusWire, rho_head_and_ctrl_tail);
-
-const A1_KAUTZ: usize = ARENA_LITE_BYTES + offset_of!(Arena1FullDeltaWire, conv_kautz_full);
-const A1_RO: usize = ARENA_LITE_BYTES + offset_of!(Arena1FullDeltaWire, linear_readout_full);
-
-const A2_PRO_RES: usize = ARENA_FULL_BYTES + offset_of!(Arena2ProDeltaWire, reserve_core);
-const A2_S4_1: usize = ARENA_FULL_BYTES
-    + offset_of!(Arena2ProDeltaWire, transport_pro)
-    + core::mem::size_of::<TransportQuadWire>();
-const A2_KAUTZ: usize = ARENA_FULL_BYTES + offset_of!(Arena2ProDeltaWire, conv_kautz_pro);
-const A2_RO: usize = ARENA_FULL_BYTES + offset_of!(Arena2ProDeltaWire, linear_readout_pro);
-
-const A3_ULTRA_RES: usize = ARENA_PRO_BYTES + offset_of!(Arena3UltraDeltaWire, reserve_core);
-const A3_S4_1: usize = ARENA_PRO_BYTES
-    + offset_of!(Arena3UltraDeltaWire, transport_ultra)
-    + core::mem::size_of::<TransportQuadWire>();
-const A3_KAUTZ: usize = ARENA_PRO_BYTES + offset_of!(Arena3UltraDeltaWire, conv_kautz_ultra);
-const A3_RO: usize = ARENA_PRO_BYTES + offset_of!(Arena3UltraDeltaWire, linear_readout_ultra);
-const A3_CTRL: usize = ARENA_PRO_BYTES + offset_of!(Arena3UltraDeltaWire, control_bus_ultra_delta);
-const A3_LATENT_CTRL_RECLAIMED_START: usize = A3_CTRL
-    + offset_of!(Arena3ControlBusWire, stage_latent_ctrl_ultra_fp16)
-    + 160 * core::mem::size_of::<u16>();
-const A3_LATENT_CTRL_RECLAIMED_END: usize =
-    A3_LATENT_CTRL_RECLAIMED_START + 4 * core::mem::size_of::<u16>();
-const A0_GRA_LITE_START: usize =
-    offset_of!(Arena0LiteWire, control_bus_lite) + offset_of!(Arena0ControlBusWire, gra_lite);
-const A0_GRA_LITE_END: usize = A0_GRA_LITE_START + 768;
-const A3_GRA_ULTRA_START: usize = A3_CTRL + offset_of!(Arena3ControlBusWire, gra_ultra_delta);
-const A3_GRA_ULTRA_END: usize = A3_GRA_ULTRA_START + 2_432;
-
-/// Complete disjoint Role B `F32` carrier spans across `Arena 0..3` (`2,447` floats total).
+/// Complete disjoint Role B live `F32` carrier spans across `Arena 0..3` (`768` binary32 weights).
 pub(crate) const TARDOS_F32_SPANS: &[TardosSpan] = &[
-    // Tier 0 (Arena 0): 16..383 (367 Role B F32)
+    // Tier 0 (Arena 0): 16..160 (144 live F32)
     TardosSpan {
         tier: 0,
         start_idx: 16,
-        end_idx: 80,
-        byte_base: offset_of!(Arena0LiteWire, conv_fir_lite),
-        is_w_ctrl_role_b: false,
+        end_idx: 64,
+        byte_base: A0_STRIP0 + STRIP_W_RO_OFF,
+        is_z_head_coupled: false,
     },
     TardosSpan {
         tier: 0,
-        start_idx: 80,
-        end_idx: 96,
-        byte_base: A0_KAUTZ + offset_of!(KautzSoaBlockWire, c_re_l),
-        is_w_ctrl_role_b: false,
+        start_idx: 64,
+        end_idx: 128,
+        byte_base: A0_TDENSE,
+        is_z_head_coupled: false,
     },
     TardosSpan {
         tier: 0,
-        start_idx: 96,
-        end_idx: 112,
-        byte_base: A0_KAUTZ + 128 + offset_of!(KautzSoaBlockWire, c_re_l),
-        is_w_ctrl_role_b: false,
+        start_idx: 128,
+        end_idx: 144,
+        byte_base: A0_LMODAL + L_MODAL_READOUT_OFF,
+        is_z_head_coupled: false,
     },
     TardosSpan {
         tier: 0,
-        start_idx: 112,
-        end_idx: 120,
-        byte_base: A0_RO + offset_of!(LinearReadoutLiteWire, pre_conv_u_gain),
-        is_w_ctrl_role_b: false,
+        start_idx: 144,
+        end_idx: 160,
+        byte_base: A0_LMODAL + L_MODAL_QUAD_BYTES + L_MODAL_READOUT_OFF,
+        is_z_head_coupled: false,
     },
-    TardosSpan {
-        tier: 0,
-        start_idx: 120,
-        end_idx: 360,
-        byte_base: A0_WCTRL + 64,
-        is_w_ctrl_role_b: true,
-    },
-    TardosSpan {
-        tier: 0,
-        start_idx: 360,
-        end_idx: 383,
-        byte_base: A0_TAIL + 4,
-        is_w_ctrl_role_b: false,
-    },
-    // Tier 1 (Arena 1): 671..751 (80 Role B F32)
+    // Tier 1 (Arena 1): 3_071..3_183 (112 live F32)
     TardosSpan {
         tier: 1,
-        start_idx: 671,
-        end_idx: 703,
-        byte_base: ARENA_LITE_BYTES + offset_of!(Arena1FullDeltaWire, conv_fir_full),
-        is_w_ctrl_role_b: false,
+        start_idx: 3_071,
+        end_idx: 3_119,
+        byte_base: A1_STRIP1 + STRIP_W_RO_OFF,
+        is_z_head_coupled: false,
     },
     TardosSpan {
         tier: 1,
-        start_idx: 703,
-        end_idx: 719,
-        byte_base: A1_KAUTZ + offset_of!(KautzSoaBlockWire, c_re_l),
-        is_w_ctrl_role_b: false,
+        start_idx: 3_119,
+        end_idx: 3_151,
+        byte_base: A1_TDENSE,
+        is_z_head_coupled: false,
     },
     TardosSpan {
         tier: 1,
-        start_idx: 719,
-        end_idx: 751,
-        byte_base: A1_RO + 64,
-        is_w_ctrl_role_b: false,
-    },
-    // Tier 2 (Arena 2): 1,175..2,103 (928 Role B F32)
-    TardosSpan {
-        tier: 2,
-        start_idx: 1_175,
-        end_idx: 1_847,
-        byte_base: A2_PRO_RES,
-        is_w_ctrl_role_b: false,
+        start_idx: 3_151,
+        end_idx: 3_167,
+        byte_base: A1_LMODAL + L_MODAL_READOUT_OFF,
+        is_z_head_coupled: false,
     },
     TardosSpan {
-        tier: 2,
-        start_idx: 1_847,
-        end_idx: 1_879,
-        byte_base: A2_S4_1,
-        is_w_ctrl_role_b: false,
+        tier: 1,
+        start_idx: 3_167,
+        end_idx: 3_183,
+        byte_base: A1_LMODAL + L_MODAL_QUAD_BYTES + L_MODAL_READOUT_OFF,
+        is_z_head_coupled: false,
     },
+    // Tier 2 (Arena 2): 3_583..3_807 (224 live F32)
     TardosSpan {
         tier: 2,
-        start_idx: 1_879,
-        end_idx: 1_975,
-        byte_base: ARENA_FULL_BYTES + offset_of!(Arena2ProDeltaWire, conv_fir_pro),
-        is_w_ctrl_role_b: false,
+        start_idx: 3_583,
+        end_idx: 3_631,
+        byte_base: A2_STRIPS + STRIP_W_RO_OFF,
+        is_z_head_coupled: false,
     },
     TardosSpan {
         tier: 2,
-        start_idx: 1_975,
-        end_idx: 1_991,
-        byte_base: A2_KAUTZ + offset_of!(KautzSoaBlockWire, c_re_l),
-        is_w_ctrl_role_b: false,
+        start_idx: 3_631,
+        end_idx: 3_679,
+        byte_base: A2_STRIPS + SONA_V5_STRIP_WIRE_BYTES + STRIP_W_RO_OFF,
+        is_z_head_coupled: false,
     },
     TardosSpan {
         tier: 2,
-        start_idx: 1_991,
-        end_idx: 2_007,
-        byte_base: A2_KAUTZ + 128 + offset_of!(KautzSoaBlockWire, c_re_l),
-        is_w_ctrl_role_b: false,
+        start_idx: 3_679,
+        end_idx: 3_775,
+        byte_base: A2_TDENSE,
+        is_z_head_coupled: false,
     },
     TardosSpan {
         tier: 2,
-        start_idx: 2_007,
-        end_idx: 2_023,
-        byte_base: A2_KAUTZ + 256 + offset_of!(KautzSoaBlockWire, c_re_l),
-        is_w_ctrl_role_b: false,
+        start_idx: 3_775,
+        end_idx: 3_791,
+        byte_base: A2_LMODAL + L_MODAL_READOUT_OFF,
+        is_z_head_coupled: false,
     },
     TardosSpan {
         tier: 2,
-        start_idx: 2_023,
-        end_idx: 2_103,
-        byte_base: A2_RO + 64,
-        is_w_ctrl_role_b: false,
+        start_idx: 3_791,
+        end_idx: 3_807,
+        byte_base: A2_LMODAL + L_MODAL_QUAD_BYTES + L_MODAL_READOUT_OFF,
+        is_z_head_coupled: false,
     },
-    // Tier 3 (Arena 3): 3,067..4,139 (1,072 Role B F32)
+    // Tier 3 (Arena 3): 4_591..4_879 (288 live F32)
     TardosSpan {
         tier: 3,
-        start_idx: 3_067,
-        end_idx: 3_675,
-        byte_base: A3_ULTRA_RES,
-        is_w_ctrl_role_b: false,
-    },
-    TardosSpan {
-        tier: 3,
-        start_idx: 3_675,
-        end_idx: 3_707,
-        byte_base: A3_S4_1,
-        is_w_ctrl_role_b: false,
+        start_idx: 4_591,
+        end_idx: 4_639,
+        byte_base: A3_STRIPS + STRIP_W_RO_OFF,
+        is_z_head_coupled: false,
     },
     TardosSpan {
         tier: 3,
-        start_idx: 3_707,
-        end_idx: 3_771,
-        byte_base: ARENA_PRO_BYTES + offset_of!(Arena3UltraDeltaWire, conv_fir_ultra),
-        is_w_ctrl_role_b: false,
+        start_idx: 4_639,
+        end_idx: 4_687,
+        byte_base: A3_STRIPS + SONA_V5_STRIP_WIRE_BYTES + STRIP_W_RO_OFF,
+        is_z_head_coupled: false,
     },
     TardosSpan {
         tier: 3,
-        start_idx: 3_771,
-        end_idx: 3_787,
-        byte_base: A3_KAUTZ + offset_of!(KautzSoaBlockWire, c_re_l),
-        is_w_ctrl_role_b: false,
+        start_idx: 4_687,
+        end_idx: 4_735,
+        byte_base: A3_STRIPS + 2 * SONA_V5_STRIP_WIRE_BYTES + STRIP_W_RO_OFF,
+        is_z_head_coupled: false,
     },
     TardosSpan {
         tier: 3,
-        start_idx: 3_787,
-        end_idx: 3_803,
-        byte_base: A3_KAUTZ + 128 + offset_of!(KautzSoaBlockWire, c_re_l),
-        is_w_ctrl_role_b: false,
+        start_idx: 4_735,
+        end_idx: 4_783,
+        byte_base: A3_STRIPS + 3 * SONA_V5_STRIP_WIRE_BYTES + STRIP_W_RO_OFF,
+        is_z_head_coupled: false,
     },
     TardosSpan {
         tier: 3,
-        start_idx: 3_803,
-        end_idx: 3_947,
-        byte_base: A3_RO + offset_of!(LinearReadoutUltraWire, prefix_override),
-        is_w_ctrl_role_b: false,
+        start_idx: 4_783,
+        end_idx: 4_847,
+        byte_base: A3_TDENSE,
+        is_z_head_coupled: false,
     },
     TardosSpan {
         tier: 3,
-        start_idx: 3_947,
-        end_idx: 3_995,
-        byte_base: A3_CTRL + offset_of!(Arena3ControlBusWire, w_ctrl_ultra) + 64,
-        is_w_ctrl_role_b: false,
+        start_idx: 4_847,
+        end_idx: 4_863,
+        byte_base: A3_LMODAL + L_MODAL_READOUT_OFF,
+        is_z_head_coupled: false,
     },
     TardosSpan {
         tier: 3,
-        start_idx: 3_995,
-        end_idx: 4_139,
-        byte_base: A3_CTRL + offset_of!(Arena3ControlBusWire, reserve),
-        is_w_ctrl_role_b: false,
+        start_idx: 4_863,
+        end_idx: 4_879,
+        byte_base: A3_LMODAL + L_MODAL_QUAD_BYTES + L_MODAL_READOUT_OFF,
+        is_z_head_coupled: false,
     },
 ];
 
-/// Complete disjoint Role B `U16` (`fp16`) carrier spans across `Arena 0..3` (`3,360` half-floats total).
+/// Complete disjoint Role B live `fp16` (`U16`) carrier spans across `Arena 0..3`
+/// (`5,583` binary16 weights: `W_ro_head[8][2][24]` across strips `0..8` + Arena 0 `GRA` `v_proto` / `w_rat_direct`).
 pub(crate) const TARDOS_FP16_SPANS: &[TardosSpan] = &[
-    // Tier 0 (Arena 0): 383..655 (272 Role B U16; excludes crossbar [80..96] & [192..208])
+    // Tier 0 (Arena 0): 160..3_055 (2_895 live fp16)
     TardosSpan {
         tier: 0,
-        start_idx: 383,
-        end_idx: 463,
-        byte_base: A0_RO + offset_of!(LinearReadoutLiteWire, stage_latent_mods_fp16),
-        is_w_ctrl_role_b: false,
+        start_idx: 160,
+        end_idx: 544,
+        byte_base: A0_STRIP0 + STRIP_W_RO_HEAD_OFF,
+        is_z_head_coupled: true,
     },
     TardosSpan {
         tier: 0,
-        start_idx: 463,
-        end_idx: 655,
-        byte_base: A0_RO + offset_of!(LinearReadoutLiteWire, w_ro_fp16),
-        is_w_ctrl_role_b: false,
+        start_idx: 544,
+        end_idx: 1_759,
+        byte_base: A0_CTRL + offset_of!(ControlBusV5Wire, v_proto_fp16),
+        is_z_head_coupled: true,
     },
-    // Tier 1 (Arena 1): 751..1,159 (408 Role B U16; excludes b_gamma[328..336])
+    TardosSpan {
+        tier: 0,
+        start_idx: 1_759,
+        end_idx: 3_055,
+        byte_base: A0_CTRL + offset_of!(ControlBusV5Wire, w_rat_direct_fp16),
+        is_z_head_coupled: true,
+    },
+    // Tier 1 (Arena 1): 3_183..3_567 (384 live fp16)
     TardosSpan {
         tier: 1,
-        start_idx: 751,
-        end_idx: 1_079,
-        byte_base: A1_RO + offset_of!(LinearReadoutFullWire, w_ro_and_mods_fp16),
-        is_w_ctrl_role_b: false,
+        start_idx: 3_183,
+        end_idx: 3_567,
+        byte_base: A1_STRIP1 + STRIP_W_RO_HEAD_OFF,
+        is_z_head_coupled: true,
     },
-    TardosSpan {
-        tier: 1,
-        start_idx: 1_079,
-        end_idx: 1_159,
-        byte_base: A1_RO + offset_of!(LinearReadoutFullWire, w_ro_and_mods_fp16) + 336 * 2,
-        is_w_ctrl_role_b: false,
-    },
-    // Tier 2 (Arena 2): 2,103..3,051 (948 Role B U16; excludes b_gamma[424..436])
+    // Tier 2 (Arena 2): 3_807..4_575 (768 live fp16)
     TardosSpan {
         tier: 2,
-        start_idx: 2_103,
-        end_idx: 2_527,
-        byte_base: A2_RO + offset_of!(LinearReadoutProWire, w_ro_and_mods_fp16),
-        is_w_ctrl_role_b: false,
+        start_idx: 3_807,
+        end_idx: 4_191,
+        byte_base: A2_STRIPS + STRIP_W_RO_HEAD_OFF,
+        is_z_head_coupled: true,
     },
     TardosSpan {
         tier: 2,
-        start_idx: 2_527,
-        end_idx: 3_051,
-        byte_base: A2_RO + offset_of!(LinearReadoutProWire, w_ro_and_mods_fp16) + 436 * 2,
-        is_w_ctrl_role_b: false,
+        start_idx: 4_191,
+        end_idx: 4_575,
+        byte_base: A2_STRIPS + SONA_V5_STRIP_WIRE_BYTES + STRIP_W_RO_HEAD_OFF,
+        is_z_head_coupled: true,
     },
-    // Tier 3 (Arena 3): 4,139..5,871 (1,732 Role B U16; excludes b_gamma[584..608], core_mods,
-    // and the reclaimed [160..164] gap in `stage_latent_ctrl_ultra_fp16`)
+    // Tier 3 (Arena 3): 4_879..6_415 (1_536 live fp16)
     TardosSpan {
         tier: 3,
-        start_idx: 4_139,
-        end_idx: 4_723,
-        byte_base: A3_RO + offset_of!(LinearReadoutUltraWire, w_ro_and_mods_fp16),
-        is_w_ctrl_role_b: false,
-    },
-    TardosSpan {
-        tier: 3,
-        start_idx: 4_723,
-        end_idx: 5_619,
-        byte_base: A3_RO + offset_of!(LinearReadoutUltraWire, w_ro_and_mods_fp16) + 608 * 2,
-        is_w_ctrl_role_b: false,
+        start_idx: 4_879,
+        end_idx: 5_263,
+        byte_base: A3_STRIPS + STRIP_W_RO_HEAD_OFF,
+        is_z_head_coupled: true,
     },
     TardosSpan {
         tier: 3,
-        start_idx: 5_619,
-        end_idx: 5_779,
-        byte_base: A3_CTRL + offset_of!(Arena3ControlBusWire, stage_latent_ctrl_ultra_fp16),
-        is_w_ctrl_role_b: false,
+        start_idx: 5_263,
+        end_idx: 5_647,
+        byte_base: A3_STRIPS + SONA_V5_STRIP_WIRE_BYTES + STRIP_W_RO_HEAD_OFF,
+        is_z_head_coupled: true,
     },
     TardosSpan {
         tier: 3,
-        start_idx: 5_779,
-        end_idx: 5_871,
-        byte_base: A3_CTRL
-            + offset_of!(Arena3ControlBusWire, stage_latent_ctrl_ultra_fp16)
-            + 164 * 2,
-        is_w_ctrl_role_b: false,
+        start_idx: 5_647,
+        end_idx: 6_031,
+        byte_base: A3_STRIPS + 2 * SONA_V5_STRIP_WIRE_BYTES + STRIP_W_RO_HEAD_OFF,
+        is_z_head_coupled: true,
+    },
+    TardosSpan {
+        tier: 3,
+        start_idx: 6_031,
+        end_idx: 6_415,
+        byte_base: A3_STRIPS + 3 * SONA_V5_STRIP_WIRE_BYTES + STRIP_W_RO_HEAD_OFF,
+        is_z_head_coupled: true,
     },
 ];
 
@@ -400,189 +312,201 @@ const fn sum_span_counts(spans: &[TardosSpan]) -> usize {
     let mut sum = 0;
     let mut i = 0;
     while i < spans.len() {
-        assert!(spans[i].end_idx > spans[i].start_idx);
-        sum += spans[i].end_idx - spans[i].start_idx;
+        sum += spans[i].len();
         i += 1;
     }
     sum
 }
 
-const fn spans_exclude_byte_range(
-    spans: &[TardosSpan],
-    elem_bytes: usize,
-    excl_start: usize,
-    excl_end: usize,
-) -> bool {
-    let mut i = 0;
-    while i < spans.len() {
-        let ba0 = spans[i].byte_base;
-        let ba1 = ba0 + (spans[i].end_idx - spans[i].start_idx) * elem_bytes;
-        if ba0 < excl_end && excl_start < ba1 {
-            return false;
-        }
-        i += 1;
+const fn tier_byte_range(tier: u8) -> (usize, usize) {
+    match tier {
+        0 => (0, ARENA_LITE_BYTES),
+        1 => (ARENA_LITE_BYTES, ARENA_FULL_BYTES),
+        2 => (ARENA_FULL_BYTES, ARENA_PRO_BYTES),
+        _ => (ARENA_PRO_BYTES, ARENA_ULTRA_BYTES),
     }
-    true
 }
 
-const fn check_spans_disjoint(spans: &[TardosSpan], elem_bytes: usize, arena_limit: usize) -> bool {
+const fn ranges_disjoint(a: (usize, usize), b: (usize, usize)) -> bool {
+    a.1 <= b.0 || b.1 <= a.0
+}
+
+const fn span_byte_range(span: TardosSpan, elem_bytes: usize) -> (usize, usize) {
+    (span.byte_base, span.byte_base + span.len() * elem_bytes)
+}
+
+const fn verify_all_spans_disjoint_and_in_bounds() -> bool {
     let mut i = 0;
-    while i < spans.len() {
-        let end_byte = spans[i].byte_base + (spans[i].end_idx - spans[i].start_idx) * elem_bytes;
-        if end_byte > arena_limit {
+    while i < TARDOS_F32_SPANS.len() {
+        let a = TARDOS_F32_SPANS[i];
+        let r_a = span_byte_range(a, 4);
+        let t_a = tier_byte_range(a.tier);
+        if a.end_idx <= a.start_idx || r_a.0 < t_a.0 || r_a.1 > t_a.1 {
             return false;
         }
         let mut j = i + 1;
-        while j < spans.len() {
-            let a0 = spans[i].start_idx;
-            let a1 = spans[i].end_idx;
-            let b0 = spans[j].start_idx;
-            let b1 = spans[j].end_idx;
-            if a0 < b1 && b0 < a1 {
-                return false;
-            }
-            let ba0 = spans[i].byte_base;
-            let ba1 = ba0 + (a1 - a0) * elem_bytes;
-            let bb0 = spans[j].byte_base;
-            let bb1 = bb0 + (b1 - b0) * elem_bytes;
-            if ba0 < bb1 && bb0 < ba1 {
+        while j < TARDOS_F32_SPANS.len() {
+            let b = TARDOS_F32_SPANS[j];
+            if !ranges_disjoint((a.start_idx, a.end_idx), (b.start_idx, b.end_idx))
+                || !ranges_disjoint(r_a, span_byte_range(b, 4))
+            {
                 return false;
             }
             j += 1;
         }
+        let mut k = 0;
+        while k < TARDOS_FP16_SPANS.len() {
+            let c = TARDOS_FP16_SPANS[k];
+            if !ranges_disjoint((a.start_idx, a.end_idx), (c.start_idx, c.end_idx))
+                || !ranges_disjoint(r_a, span_byte_range(c, 2))
+            {
+                return false;
+            }
+            k += 1;
+        }
         i += 1;
+    }
+    let mut p = 0;
+    while p < TARDOS_FP16_SPANS.len() {
+        let a = TARDOS_FP16_SPANS[p];
+        let r_a = span_byte_range(a, 2);
+        let t_a = tier_byte_range(a.tier);
+        if a.end_idx <= a.start_idx || r_a.0 < t_a.0 || r_a.1 > t_a.1 {
+            return false;
+        }
+        let mut q = p + 1;
+        while q < TARDOS_FP16_SPANS.len() {
+            let b = TARDOS_FP16_SPANS[q];
+            if !ranges_disjoint((a.start_idx, a.end_idx), (b.start_idx, b.end_idx))
+                || !ranges_disjoint(r_a, span_byte_range(b, 2))
+            {
+                return false;
+            }
+            q += 1;
+        }
+        p += 1;
     }
     true
 }
 
-const F32_ROLE_B_COUNT: usize = sum_span_counts(TARDOS_F32_SPANS);
-const FP16_ROLE_B_COUNT: usize = sum_span_counts(TARDOS_FP16_SPANS);
+const fn verify_excluded_regions_untouched() -> bool {
+    let excluded: [(usize, usize); 14] = [
+        // Arena 0 meta + pooled P/Q/T node routing
+        (
+            offset_of!(Arena0LiteWire, meta_and_pooled_pq),
+            offset_of!(Arena0LiteWire, strip_0),
+        ),
+        // Nonlinear strip 0..3 atoms (w_in..stages_s)
+        (A0_STRIP0, A0_STRIP0 + STRIP_W_RO_OFF),
+        (A1_STRIP1, A1_STRIP1 + STRIP_W_RO_OFF),
+        (A2_STRIPS, A2_STRIPS + STRIP_W_RO_OFF),
+        (A3_STRIPS, A3_STRIPS + STRIP_W_RO_OFF),
+        // Strip 0 z_stage weights & trailing padding
+        (
+            A0_STRIP0 + offset_of!(SonaV5AtomicStripWire, z_stage_l_g_fp16),
+            A0_STRIP0 + STRIP_W_RO_HEAD_OFF,
+        ),
+        (
+            A0_STRIP0 + offset_of!(SonaV5AtomicStripWire, _pad_64),
+            A0_STRIP0 + SONA_V5_STRIP_WIRE_BYTES,
+        ),
+        // L_modal poles (log2_fc_hz, k, onset, c_cross, b_gamma) in Arena 0
+        (A0_LMODAL, A0_LMODAL + L_MODAL_READOUT_OFF),
+        // T_sparse_ER & TransportQuadWire across Arena 0..3
+        (
+            offset_of!(Arena0LiteWire, t_sparse_er_lite),
+            offset_of!(Arena0LiteWire, control_bus),
+        ),
+        (
+            ARENA_LITE_BYTES + offset_of!(Arena1FullDeltaWire, t_sparse_er_full),
+            ARENA_FULL_BYTES,
+        ),
+        (
+            ARENA_FULL_BYTES + offset_of!(Arena2ProDeltaWire, t_sparse_er_pro),
+            ARENA_PRO_BYTES,
+        ),
+        (
+            ARENA_PRO_BYTES + offset_of!(Arena3UltraDeltaWire, t_sparse_er_ultra),
+            ARENA_ULTRA_BYTES,
+        ),
+        // ControlBusV5Wire header + SwiGLU/Padé + Stage 4 LFO/env dynamic weights + _pad_64
+        (
+            A0_CTRL,
+            A0_CTRL + offset_of!(ControlBusV5Wire, v_proto_fp16),
+        ),
+        (
+            A0_CTRL + offset_of!(ControlBusV5Wire, lfo_rate_knob_fp16),
+            A0_CTRL + CONTROL_BUS_V5_WIRE_BYTES,
+        ),
+    ];
 
-const _: () = assert!(F32_ROLE_B_COUNT == 2_447);
-const _: () = assert!(FP16_ROLE_B_COUNT == 3_360);
-const _: () = assert!(F32_ROLE_B_COUNT + FP16_ROLE_B_COUNT == 5_807);
-const _: () = assert!(64 + F32_ROLE_B_COUNT + FP16_ROLE_B_COUNT + 1_809 == TARDOS_CASCADE_WEIGHTS);
-const _: () = assert!(check_spans_disjoint(TARDOS_F32_SPANS, 4, ARENA_ULTRA_BYTES));
-const _: () = assert!(check_spans_disjoint(
-    TARDOS_FP16_SPANS,
-    2,
-    ARENA_ULTRA_BYTES
-));
-const _: () = assert!(spans_exclude_byte_range(
-    TARDOS_F32_SPANS,
-    4,
-    A3_LATENT_CTRL_RECLAIMED_START,
-    A3_LATENT_CTRL_RECLAIMED_END,
-));
-const _: () = assert!(spans_exclude_byte_range(
-    TARDOS_FP16_SPANS,
-    2,
-    A3_LATENT_CTRL_RECLAIMED_START,
-    A3_LATENT_CTRL_RECLAIMED_END,
-));
-const _: () = assert!(spans_exclude_byte_range(
-    TARDOS_F32_SPANS,
-    4,
-    A0_GRA_LITE_START,
-    A0_GRA_LITE_END,
-));
-const _: () = assert!(spans_exclude_byte_range(
-    TARDOS_FP16_SPANS,
-    2,
-    A0_GRA_LITE_START,
-    A0_GRA_LITE_END,
-));
-const _: () = assert!(spans_exclude_byte_range(
-    TARDOS_F32_SPANS,
-    4,
-    A3_GRA_ULTRA_START,
-    A3_GRA_ULTRA_END,
-));
-const _: () = assert!(spans_exclude_byte_range(
-    TARDOS_FP16_SPANS,
-    2,
-    A3_GRA_ULTRA_START,
-    A3_GRA_ULTRA_END,
-));
+    let mut e = 0;
+    while e < excluded.len() {
+        let ex = excluded[e];
+        let mut i = 0;
+        while i < TARDOS_F32_SPANS.len() {
+            if !ranges_disjoint(ex, span_byte_range(TARDOS_F32_SPANS[i], 4)) {
+                return false;
+            }
+            i += 1;
+        }
+        let mut j = 0;
+        while j < TARDOS_FP16_SPANS.len() {
+            if !ranges_disjoint(ex, span_byte_range(TARDOS_FP16_SPANS[j], 2)) {
+                return false;
+            }
+            j += 1;
+        }
+        e += 1;
+    }
+    true
+}
+
+const _: () = assert!(sum_span_counts(TARDOS_F32_SPANS) == 768);
+const _: () = assert!(sum_span_counts(TARDOS_FP16_SPANS) == 5_583);
 const _: () = assert!(
-    ARENA_LITE_BYTES == 5_440
-        && ARENA_FULL_BYTES == 8_896
-        && ARENA_PRO_BYTES == 17_216
-        && ARENA_ULTRA_BYTES == 30_464
+    64 + sum_span_counts(TARDOS_F32_SPANS) + sum_span_counts(TARDOS_FP16_SPANS)
+        == TARDOS_ACTIVE_COORDS
 );
-const _: () = assert!(A0_WCTRL.is_multiple_of(64) && A0_WCTRL < ARENA_LITE_BYTES);
-const _: () = assert!(A0_TAIL + 4 + 23 * 4 <= ARENA_LITE_BYTES);
-const _: () = assert!(A1_RO.is_multiple_of(64) && A1_RO < ARENA_FULL_BYTES);
-const _: () =
-    assert!(A2_PRO_RES.is_multiple_of(4) && A2_RO.is_multiple_of(64) && A2_RO < ARENA_PRO_BYTES);
-const _: () = assert!(
-    A3_ULTRA_RES.is_multiple_of(4)
-        && A3_RO.is_multiple_of(64)
-        && A3_CTRL.is_multiple_of(64)
-        && A3_LATENT_CTRL_RECLAIMED_END <= ARENA_ULTRA_BYTES
-);
+const _: () = assert!(TARDOS_ACTIVE_COORDS <= TARDOS_CASCADE_WEIGHTS);
+const _: () = assert!(verify_all_spans_disjoint_and_in_bounds());
+const _: () = assert!(verify_excluded_regions_untouched());
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::hint::black_box;
 
+    /// verify[sec.watermark.tardos-code]
     #[test]
-    fn test_tardos_7680_runtime_span_verification() {
-        let f32_spans = black_box(TARDOS_F32_SPANS);
-        let fp16_spans = black_box(TARDOS_FP16_SPANS);
-        assert_eq!(sum_span_counts(f32_spans), 2_447);
-        assert_eq!(sum_span_counts(fp16_spans), 3_360);
-        assert!(check_spans_disjoint(f32_spans, 4, ARENA_ULTRA_BYTES));
-        assert!(check_spans_disjoint(fp16_spans, 2, ARENA_ULTRA_BYTES));
-        assert!(spans_exclude_byte_range(
-            f32_spans,
-            4,
-            A3_LATENT_CTRL_RECLAIMED_START,
-            A3_LATENT_CTRL_RECLAIMED_END,
-        ));
-        assert!(spans_exclude_byte_range(
-            fp16_spans,
-            2,
-            A3_LATENT_CTRL_RECLAIMED_START,
-            A3_LATENT_CTRL_RECLAIMED_END,
-        ));
-        assert!(!check_spans_disjoint(f32_spans, 4, ARENA_LITE_BYTES));
+    fn test_tardos_live_carrier_layout_disjoint_and_excludes_all_nonlinear_and_pole_regions() {
+        assert_eq!(sum_span_counts(TARDOS_F32_SPANS), 768);
+        assert_eq!(sum_span_counts(TARDOS_FP16_SPANS), 5_583);
+        assert!(verify_all_spans_disjoint_and_in_bounds());
+        assert!(verify_excluded_regions_untouched());
 
-        let idx_overlap = [
-            TardosSpan {
-                tier: 0,
-                start_idx: 10,
-                end_idx: 20,
-                byte_base: 0,
-                is_w_ctrl_role_b: false,
-            },
-            TardosSpan {
-                tier: 0,
-                start_idx: 15,
-                end_idx: 25,
-                byte_base: 100,
-                is_w_ctrl_role_b: false,
-            },
-        ];
-        assert!(!check_spans_disjoint(black_box(&idx_overlap), 4, 4_096));
-
-        let byte_overlap = [
-            TardosSpan {
-                tier: 0,
-                start_idx: 0,
-                end_idx: 4,
-                byte_base: 0,
-                is_w_ctrl_role_b: false,
-            },
-            TardosSpan {
-                tier: 0,
-                start_idx: 4,
-                end_idx: 8,
-                byte_base: 8,
-                is_w_ctrl_role_b: false,
-            },
-        ];
-        assert!(!check_spans_disjoint(black_box(&byte_overlap), 4, 4_096));
+        // Verify all 8 strips' nonlinear atoms, z_stage weights, and padding are strictly untouched.
+        for &strip_base in &crate::provenance::watermark::STRIP_WIRE_OFFSETS_8 {
+            let nl_range = (strip_base, strip_base + STRIP_W_RO_OFF);
+            let z_stage_range = (
+                strip_base + offset_of!(SonaV5AtomicStripWire, z_stage_l_g_fp16),
+                strip_base + STRIP_W_RO_HEAD_OFF,
+            );
+            let pad_range = (
+                strip_base + offset_of!(SonaV5AtomicStripWire, _pad_64),
+                strip_base + SONA_V5_STRIP_WIRE_BYTES,
+            );
+            for span in TARDOS_F32_SPANS {
+                let r = span_byte_range(*span, 4);
+                assert!(ranges_disjoint(r, nl_range));
+                assert!(ranges_disjoint(r, z_stage_range));
+                assert!(ranges_disjoint(r, pad_range));
+            }
+            for span in TARDOS_FP16_SPANS {
+                let r = span_byte_range(*span, 2);
+                assert!(ranges_disjoint(r, nl_range));
+                assert!(ranges_disjoint(r, z_stage_range));
+                assert!(ranges_disjoint(r, pad_range));
+            }
+        }
     }
 }

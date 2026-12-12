@@ -491,6 +491,9 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
         let _ = self.vm.set_control_physical(ctrl_idx, physical_value);
         if let Some(bus) = self.vm.slab_mut().cold_mut().ctrl_bus.as_mut() {
             bus.clamp_and_eval_static_if_dirty();
+            // Keep `is_dirty = true` so the next `3 kHz` control boundary dispatches the updated
+            // static `GRA` outputs into the `4`-frame micro-ramp bank.
+            bus.is_dirty = true;
         }
         self.refresh_calibrated_control_and_dependents(ctrl_idx, physical_value);
     }

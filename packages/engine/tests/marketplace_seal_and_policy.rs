@@ -187,7 +187,7 @@ fn test_dnam_seal_dnsl_envelope_oem_certificate_and_distribution_policy() {
     let unsealed_inner = unseal_dnam_container(&sealed_bytes, &crypto).unwrap();
     let (unsealed_preamble, _) = DnamPreambleWire::ref_from_prefix(&unsealed_inner).unwrap();
     assert_eq!(&unsealed_preamble.magic, b"DNAM");
-    assert_eq!(unsealed_preamble.version_major.get(), 4);
+    assert_eq!(unsealed_preamble.version_major.get(), 5);
     let recovered_dbin = extract_dnam_bin(&unsealed_inner).unwrap();
     let _ = DnamBinView::parse(recovered_dbin).unwrap();
 

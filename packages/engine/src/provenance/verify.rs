@@ -744,16 +744,16 @@ mod tests {
             assert!(h_future.validate().is_err());
             assert!(compute_immutable_header_sha256(&h_future).is_err());
             assert!(
-                compute_immutable_header_sha256_for_version(&h1, SchemaVersion::new(5, 0, 0))
+                compute_immutable_header_sha256_for_version(&h1, SchemaVersion::new(6, 0, 0))
                     .is_err()
             );
 
             // SchemaVersion parsing and preamble matching
-            let v4 = SchemaVersion::parse("4.0.0").unwrap();
-            assert_eq!(v4, SchemaVersion::V4_0_0);
-            assert!(v4.is_supported());
-            assert!(v4.ensure_matches_preamble(4, 0).is_ok());
-            assert!(v4.ensure_matches_preamble(4, 1).is_err());
+            let v5 = SchemaVersion::parse("5.0.0").unwrap();
+            assert_eq!(v5, SchemaVersion::V5_0_0);
+            assert!(v5.is_supported());
+            assert!(v5.ensure_matches_preamble(5, 0).is_ok());
+            assert!(v5.ensure_matches_preamble(5, 1).is_err());
             assert!(SchemaVersion::parse("invalid").is_err());
             assert!(SchemaVersion::parse("3.0.0.1").is_err());
 

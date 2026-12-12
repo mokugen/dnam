@@ -17,14 +17,12 @@ use dnam_engine::container::{build_dnam_container_from_dnam_bin, extract_dnam_bi
 use dnam_engine::memory::{AlignedBuffer, AlignedFp16Block, CacheLine64};
 use dnam_engine::schema::DnamJsonHeader;
 use dnam_engine::{DnamEngine, Tier};
-use dnam_kernels::f32_to_fp16;
 use dnam_vm::SonaVm;
 use dnam_vm::bin::{
     Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, DNBN_FLAG_AUTO_UNITY,
     DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, encode_dnam_bin,
 };
 use dnam_vm::math::{DefaultMathBackend, TANK_DC_BLOCKER_48K_F32};
-use zerocopy::FromZeros;
 use zerocopy::byteorder::little_endian::{F32, U16};
 
 fn build_demo_model(name: &str, seed: u8) -> AlignedBuffer<CacheLine64> {
@@ -32,16 +30,12 @@ fn build_demo_model(name: &str, seed: u8) -> AlignedBuffer<CacheLine64> {
     header.metadata.name = name.to_string();
 
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
-    a0.crossbar.cell_desc.tier_flags = U16::new(0x000F);
+    a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x000F);
     let gain = 1.0 + 0.01 * f32::from(seed);
-    a0.linear_readout_lite.direct_s2_u_gain = [F32::new(gain), F32::new(gain)];
-    let mut a1 = Arena1FullDeltaWire::new_zeroed();
-    let mut a2 = Arena2ProDeltaWire::new_zeroed();
-    let mut a3 = Arena3UltraDeltaWire::new_zeroed();
-    let gain_fp16 = U16::new(f32_to_fp16(gain));
-    a1.linear_readout_full.w_ro_and_mods_fp16[24 * 12 + 4..24 * 12 + 6].fill(gain_fp16);
-    a2.linear_readout_pro.w_ro_and_mods_fp16[32 * 12 + 4..32 * 12 + 6].fill(gain_fp16);
-    a3.linear_readout_ultra.w_ro_and_mods_fp16[40 * 12 + 4..40 * 12 + 6].fill(gain_fp16);
+    a0.meta_and_pooled_pq.g_di_lr = [F32::new(gain), F32::new(gain)];
+    let a1 = Arena1FullDeltaWire::default_v5();
+    let a2 = Arena2ProDeltaWire::default_v5();
+    let a3 = Arena3UltraDeltaWire::default_v5();
 
     let dnam_bin = encode_dnam_bin(&DnamBinBuildInput {
         reference_sample_rate_hz: header.sample_rate_train_hz,
@@ -52,13 +46,10 @@ fn build_demo_model(name: &str, seed: u8) -> AlignedBuffer<CacheLine64> {
         declared_max_delay_48k: 128,
         dc_blocker_pole_5hz: TANK_DC_BLOCKER_48K_F32,
         tail_time_ms: header.io_config.tail_time_ms,
-        ro_pole_48k: header.linear_readout.ro_pole_48k,
         switch_xfade_samples: header.transport.switch_xfade_samples,
         content_hash_prefix: [0; 8],
         controls: &[],
-        cp1_overflow: &[],
         tsyn: &[],
-        cext: None,
         arena0: &a0,
         arena1: Some(&a1),
         arena2: Some(&a2),

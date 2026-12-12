@@ -28,7 +28,7 @@ pub fn default_output_mode() -> String {
 }
 
 pub const fn default_head_svd_rank() -> u8 {
-    4
+    8
 }
 
 /// Host dry/wet blend capability mode (`IoConfig::capabilities.blend_mode`).
@@ -177,13 +177,13 @@ pub fn default_pro_tier_profile() -> TierProfile {
     TierProfile {
         feature_bus_dim: 192,
         channels: 32,
-        tiles: 24,
+        tiles: 4,
         oversample_factor: 2,
         early_fir_taps: 96,
-        er_sparse_taps: 16,
+        er_sparse_taps: 24,
         kautz_modes: 24,
         tank_lines: 12,
-        head_svd_rank: 4,
+        head_svd_rank: 8,
         loudness_lufs: -20.5,
         output_trim_db: 0.0,
         arena_end_byte_offset: crate::container::ARENA_OFFSET_PRO_END,
@@ -196,14 +196,14 @@ pub fn default_pro_tier_profile() -> TierProfile {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SlimmableTiersConfig {
-    /// `Lite` (`5,440 B`) tier profile.
+    /// `Lite` (`15,552 B`) tier profile.
     pub lite: TierProfile,
-    /// `Full` (`8,896 B`) tier profile.
+    /// `Full` (`18,496 B`) tier profile.
     pub full: TierProfile,
-    /// `Pro` (`17,216 B`) tier profile.
+    /// `Pro` (`23,936 B`) tier profile.
     #[serde(default = "default_pro_tier_profile")]
     pub pro: TierProfile,
-    /// `Ultra` (`30,464 B`) tier profile.
+    /// `Ultra` (`33,728 B`) tier profile.
     pub ultra: TierProfile,
 }
 
@@ -214,9 +214,9 @@ pub struct TierProfile {
     /// Dimension of the shared physical feature bus ($D_{\text{feat}} \in \{64, 128, 192, 256\}$).
     #[serde(default)]
     pub feature_bus_dim: u16,
-    /// Active `SONA` core lanes ($C \in \{16, 24, 32, 40\}$).
+    /// Active `SONA` core stereo lanes ($C \in \{8, 16, 32, 64\}$ across `[1, 2, 4, 8]` strips).
     pub channels: u8,
-    /// Cumulative active `SONA` tiles (`5 | 13 | 24 | 37`).
+    /// Cumulative active `SONA` atomic strips (`1 | 2 | 4 | 8`).
     #[serde(default)]
     pub tiles: u8,
     /// Core oversampling factor (`2` base Live, `4` Master core).
@@ -225,15 +225,15 @@ pub struct TierProfile {
     /// Active `ModalConvolver` direct SIMD early-reflection FIR taps ($M_{\text{early}} \in \{32, 48, 96, 128\}$).
     #[serde(default)]
     pub early_fir_taps: u8,
-    /// Active `ErSparseBank` sparse MIMO early-reflection taps (`8 | 16`).
+    /// Active `ErSparseBank` sparse MIMO early-reflection taps (`8 | 16 | 24 | 32`).
     #[serde(default = "default_tier_er_sparse_taps")]
     pub er_sparse_taps: u8,
-    /// Active `ModalConvolver` orthonormal Kautz modal bank pole pairs ($M_{\text{kautz}} \in \{8, 12, 24, 32\}$).
+    /// Active `ModalConvolver` `L_modal` biquad pole pairs ($M_{\text{modal}} \in \{8, 16, 24, 32\}$).
     #[serde(default)]
     pub kautz_modes: u8,
     /// Active `Transport` delay lines ($M \in \{4, 8, 12, 16\}$).
     pub tank_lines: u8,
-    /// SVD output head rank ($D_h \in \{4, 8\}$).
+    /// Latent readout head rank ($D_h = 8$).
     #[serde(default = "default_head_svd_rank")]
     pub head_svd_rank: u8,
     /// Integrated loudness in LUFS (`-20.5` target).
@@ -276,7 +276,7 @@ mod tests {
         assert_eq!(default_input_ref_dbfs(), -20.5);
         assert_eq!(default_inputs(), 2);
         assert_eq!(default_output_mode(), "stereo");
-        assert_eq!(default_head_svd_rank(), 4);
+        assert_eq!(default_head_svd_rank(), 8);
 
         let mc = ModelCapabilities::default();
         assert_eq!(mc.blend_mode, BlendMode::None);

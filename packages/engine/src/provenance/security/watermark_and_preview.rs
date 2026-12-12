@@ -192,55 +192,56 @@ pub fn derive_watermark_seed_hmac_sha256(
     Ok(hmac_sha256(key, &msg))
 }
 
-/// Extracts the gauge-invariant cabinet tier-local fingerprint component (`120` `f64` values in
-/// `Lite`/`Ultra`, `60` in `Full`, `180` in `Pro`; `120 / 180 / 360 / 480` cumulative values across
-/// `Lite` / `Full` / `Pro` / `Ultra`, `ref[sec.anticlone.cabinet-fingerprint]`):
-/// `[b_early_L[0..K_fir-1], b_early_R[0..K_fir-1], (r_low, f64(onset_delay_samp_u16), floor_1e2(theta), b_gamma*c_re_l, b_gamma*c_im_l, b_gamma*c_re_r, b_gamma*c_im_r) x M_tier]`.
+/// Extracts the gauge-invariant cabinet tier-local fingerprint component across `T_dense` early FIR
+/// taps (`256 / 128 / 384 / 256 B`) and `L_modal` biquad quads (`added_modes` biquads × `32 B`,
+/// `8` biquads per tier in SONA v5.0, `ref[sec.anticlone.cabinet-fingerprint]`):
+/// `[b_early_L, b_early_R, (k, f64(onset_delay_samp_48k), floor_1e2(log2_fc_hz), b_gamma*w_lp_l, b_gamma*w_lp_r, b_gamma*w_bp_l, b_gamma*w_bp_r) x M_tier]`.
 pub fn extract_cabinet_tier_fingerprint_component(
     early_fir_bytes: &[u8],
     kautz_modal_bytes: &[u8],
     added_modes: usize,
 ) -> Result<Vec<f64>, DnamError> {
+    use dnam_kernels::fp16_to_f32;
     use zerocopy::FromBytes;
     use zerocopy::byteorder::little_endian::F32;
 
     reject_if(
         !matches!(added_modes, 4 | 8 | 12)
-            || early_fir_bytes.len() != added_modes * 32
+            || !matches!(early_fir_bytes.len(), 128 | 256 | 384)
             || kautz_modal_bytes.len() != added_modes * 32,
         "incorrect tier-local slice length",
     )?;
     let fir_words = <[F32]>::ref_from_bytes(early_fir_bytes)
         .map_err(|_| DnamError::SchemaValidationError("invalid FIR slice alignment".into()))?;
-    let kautz_blocks = <[dnam_vm::bin::KautzSoaBlockWire]>::ref_from_bytes(kautz_modal_bytes)
-        .map_err(|_| DnamError::SchemaValidationError("invalid Kautz slice length".into()))?;
-    let mut values = Vec::with_capacity(added_modes * 15);
+    let modal_blocks = <[dnam_vm::bin::LModalSvfQuadWire]>::ref_from_bytes(kautz_modal_bytes)
+        .map_err(|_| DnamError::SchemaValidationError("invalid LModal slice length".into()))?;
+    let mut values = Vec::with_capacity(fir_words.len() + added_modes * 7);
     for word in fir_words {
         let v = f64::from(word.get());
         reject_if(!v.is_finite(), "nonfinite FIR value")?;
         values.push(if v == 0.0 { 0.0 } else { v });
     }
-    for block in kautz_blocks {
+    for block in modal_blocks {
         for lane in 0..4 {
-            let r_low = f64::from(block.r_low[lane].get());
-            let onset_delay = f64::from(block.onset_delay_samp[lane].get());
-            let theta = f64::from(block.theta[lane].get());
+            let k_val = f64::from(fp16_to_f32(block.k_fp16[lane].get()));
+            let onset_delay = f64::from(block.onset_delay_samp_48k[lane].get());
+            let log2_fc = f64::from(block.log2_fc_hz[lane].get());
             let b_gamma = f64::from(block.b_gamma[lane].get());
-            let c_re_l = f64::from(block.c_re_l[lane].get());
-            let c_im_l = f64::from(block.c_im_l[lane].get());
-            let c_re_r = f64::from(block.c_re_r[lane].get());
-            let c_im_r = f64::from(block.c_im_r[lane].get());
-            for v in [r_low, theta, b_gamma, c_re_l, c_im_l, c_re_r, c_im_r] {
+            let w_lp_l = f64::from(block.w_lp_l[lane].get());
+            let w_lp_r = f64::from(block.w_lp_r[lane].get());
+            let w_bp_l = f64::from(block.w_bp_l[lane].get());
+            let w_bp_r = f64::from(block.w_bp_r[lane].get());
+            for v in [k_val, log2_fc, b_gamma, w_lp_l, w_lp_r, w_bp_l, w_bp_r] {
                 reject_if(!v.is_finite(), "nonfinite modal value")?;
             }
             let items = [
-                r_low,
+                k_val,
                 onset_delay,
-                crate::provenance::fingerprint::quantize_pole_angle_1e2(theta),
-                b_gamma * c_re_l,
-                b_gamma * c_im_l,
-                b_gamma * c_re_r,
-                b_gamma * c_im_r,
+                crate::provenance::fingerprint::quantize_pole_angle_1e2(log2_fc),
+                b_gamma * w_lp_l,
+                b_gamma * w_lp_r,
+                b_gamma * w_bp_l,
+                b_gamma * w_bp_r,
             ];
             for item in items {
                 reject_if(!item.is_finite(), "nonfinite fingerprint product")?;
@@ -460,31 +461,32 @@ mod spec_tests {
         let build_modal_block = |eta: f32| -> [u8; 128] {
             let mut blk = [0u8; 128];
             let (kw, _) =
-                <dnam_vm::bin::KautzSoaBlockWire as zerocopy::FromBytes>::mut_from_prefix(&mut blk)
+                <dnam_vm::bin::LModalSvfQuadWire as zerocopy::FromBytes>::mut_from_prefix(&mut blk)
                     .unwrap();
             let set4 = |dst: &mut [zerocopy::byteorder::little_endian::F32; 4], src: [f32; 4]| {
                 for (d, s) in dst.iter_mut().zip(src) {
                     *d = zerocopy::byteorder::little_endian::F32::new(s);
                 }
             };
-            set4(&mut kw.r_low, [0.9, 0.91, 0.92, 0.93]);
-            kw.onset_delay_samp = [zerocopy::byteorder::little_endian::U16::new(2); 4];
-            set4(&mut kw.theta, [0.1, 0.2, 0.3, 0.4]);
+            set4(&mut kw.log2_fc_hz, [6.5, 7.5, 8.5, 9.5]);
+            kw.k_fp16 =
+                [zerocopy::byteorder::little_endian::U16::new(dnam_kernels::f32_to_fp16(0.707)); 4];
+            kw.onset_delay_samp_48k = [zerocopy::byteorder::little_endian::U16::new(2); 4];
             set4(&mut kw.b_gamma, [0.5 * eta; 4]);
             set4(
-                &mut kw.c_re_l,
+                &mut kw.w_lp_l,
                 [0.25 / eta, 0.5 / eta, 0.75 / eta, 1.0 / eta],
             );
             set4(
-                &mut kw.c_im_l,
+                &mut kw.w_lp_r,
                 [-0.125 / eta, -0.25 / eta, -0.375 / eta, -0.5 / eta],
             );
             set4(
-                &mut kw.c_re_r,
+                &mut kw.w_bp_l,
                 [0.125 / eta, 0.25 / eta, 0.375 / eta, 0.5 / eta],
             );
             set4(
-                &mut kw.c_im_r,
+                &mut kw.w_bp_r,
                 [-0.0625 / eta, -0.125 / eta, -0.1875 / eta, -0.25 / eta],
             );
             blk
@@ -502,21 +504,18 @@ mod spec_tests {
         assert_eq!(fp_master.len(), 120);
         assert_eq!(fp_master, fp_buyer);
         assert_eq!(
-            extract_cabinet_tier_fingerprint_component(&fir_256b[..128], &kautz_256b_m[..128], 4)
+            extract_cabinet_tier_fingerprint_component(&fir_256b[..128], &kautz_256b_m, 8)
                 .unwrap()
                 .len(),
-            60
+            88
         );
         let mut fir_384b = [0u8; 384];
         fir_384b[..256].copy_from_slice(&fir_256b);
-        let mut kautz_384b = [0u8; 384];
-        kautz_384b[..256].copy_from_slice(&kautz_256b_m);
-        kautz_384b[256..384].copy_from_slice(&build_modal_block(1.0));
         assert_eq!(
-            extract_cabinet_tier_fingerprint_component(&fir_384b, &kautz_384b, 12)
+            extract_cabinet_tier_fingerprint_component(&fir_384b, &kautz_256b_m, 8)
                 .unwrap()
                 .len(),
-            180
+            152
         );
 
         let mut arena = vec![0u8; ARENA_OFFSET_ULTRA_END as usize];
@@ -524,12 +523,15 @@ mod spec_tests {
             for blk in 0..crate::provenance::STAGE3_KAUTZ_BLOCKS_PER_TIER[t] {
                 let base = kautz_soa_byte_offset(t, blk);
                 let (kw, _) = zerocopy::FromBytes::mut_from_prefix(&mut arena[base..]).unwrap();
-                let _: &mut dnam_vm::bin::KautzSoaBlockWire = kw;
+                let _: &mut dnam_vm::bin::LModalSvfQuadWire = kw;
                 for l in 0..4 {
-                    kw.r_low[l] = zerocopy::byteorder::little_endian::F32::new(0.9);
+                    kw.log2_fc_hz[l] = zerocopy::byteorder::little_endian::F32::new(8.5);
+                    kw.k_fp16[l] = zerocopy::byteorder::little_endian::U16::new(
+                        dnam_kernels::f32_to_fp16(0.707),
+                    );
                     kw.b_gamma[l] = zerocopy::byteorder::little_endian::F32::new(0.5);
-                    kw.c_re_l[l] = zerocopy::byteorder::little_endian::F32::new(0.25);
-                    kw.c_re_r[l] = zerocopy::byteorder::little_endian::F32::new(0.15);
+                    kw.w_lp_l[l] = zerocopy::byteorder::little_endian::F32::new(0.25);
+                    kw.w_lp_r[l] = zerocopy::byteorder::little_endian::F32::new(0.15);
                 }
             }
         }

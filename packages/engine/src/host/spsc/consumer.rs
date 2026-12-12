@@ -488,7 +488,7 @@ mod tests {
         let mut header = DnamJsonHeader::default_reference();
         let mut controls = Vec::with_capacity(num_controls);
         for i in 0..num_controls {
-            if i == 1 || i == 34 {
+            if i == 1 || i == 14 {
                 controls.push(ControlSchemaDef {
                     id: alloc::format!("sw_ctrl_{i}"),
                     name: alloc::format!("Switch {i}"),
@@ -537,7 +537,7 @@ mod tests {
     #[test]
     fn test_consumer_insertion_sort_extended_controls_and_lane3_fallback() {
         // verify[dsp.ctrl.op-m.spsc-ingress]
-        let container = build_consumer_test_container(36);
+        let container = build_consumer_test_container(16);
         let mut engine = DynamicDnamEngine::from_bytes_owned_with_backend(
             &container,
             Tier::Ultra,
@@ -558,24 +558,24 @@ mod tests {
         assert_eq!(consumer.drain_into(&mut engine), 4);
         assert!(!consumer.has_pending());
 
-        // Extended Lane 1 slots (`idx >= 32`)
-        producer.set_control_value(33, 7.5);
-        producer.set_control_immediate(34, 1.0);
+        // Upper Lane 1 slots (`idx` 12..15 within v5.0 MAX_NUM_CONTROLS = 16)
+        producer.set_control_value(13, 7.5);
+        producer.set_control_immediate(14, 1.0);
         assert!(consumer.has_pending());
         consumer.drain_into(&mut engine);
-        assert!((engine.clamped_control_values()[33] - 7.5).abs() < 1e-6);
-        assert!((engine.clamped_control_values()[34] - 1.0).abs() < 1e-6);
+        assert!((engine.clamped_control_values()[13] - 7.5).abs() < 1e-6);
+        assert!((engine.clamped_control_values()[14] - 1.0).abs() < 1e-6);
 
         // Overflow Lane 2 (> 64 commands) with early reset_to_dc_equilibrium (at i == 5, before
-        // ring overflow at i == 64), extended controls (idx >= 32), host_mix, and bounce flags
+        // ring overflow at i == 64), upper controls, host_mix, and bounce flags
         producer.configure_host_mix_and_leveling(0.6, -2.0, true);
         producer.set_offline_bounce(true);
         producer.set_maximize_tier_on_bounce(false);
         producer.set_control_immediate(0, 8.0);
         producer.set_control_value(2, 3.0);
-        producer.set_control_value(32, 6.25);
-        producer.set_control_immediate(34, 0.0);
-        producer.set_control_immediate(35, 4.5);
+        producer.set_control_value(12, 6.25);
+        producer.set_control_immediate(14, 0.0);
+        producer.set_control_immediate(15, 4.5);
         for i in 0..70 {
             if i == 5 {
                 producer.reset_to_dc_equilibrium();
@@ -590,10 +590,10 @@ mod tests {
             producer.ring.fallback_gen.load(Ordering::Acquire),
             producer.overflow_latch_count() as u64
         );
-        // Latch stereo_width into Lane 3, then queue post-latch Lane 1 updates (both inline and extended)
+        // Latch stereo_width into Lane 3, then queue post-latch Lane 1 updates
         producer.set_stereo_width(1.3);
         producer.set_control_value(0, 9.0);
-        producer.set_control_value(33, 8.75);
+        producer.set_control_value(13, 8.75);
         let (applied, overrides) = consumer.drain_into_tracking_bounce(&mut engine);
         assert_eq!(applied, 3);
         assert_eq!(overrides.offline_bounce, Some(true));
@@ -604,11 +604,11 @@ mod tests {
         );
         assert!((engine.stereo_width() - 1.3).abs() < 1e-6);
 
-        // Simultaneous 29-bit epoch rollover (MAX_EPOCH_29 -> 2) with extended Lane 1 controls
-        producer.set_control_value(32, 3.25);
-        producer.set_control_immediate(34, 1.0);
+        // Simultaneous 29-bit epoch rollover (MAX_EPOCH_29 -> 2) with upper Lane 1 controls
+        producer.set_control_value(12, 3.25);
+        producer.set_control_immediate(14, 1.0);
         producer.next_epoch_29 = crate::host::spsc::ring::MAX_EPOCH_29;
-        producer.set_control_value(35, 9.5);
+        producer.set_control_value(15, 9.5);
         producer.set_control_value(0, 4.25);
         consumer.drain_into(&mut engine);
         assert_eq!(consumer.drained_causal_epoch(), producer.causal_epoch());
@@ -626,7 +626,7 @@ mod tests {
             ops in proptest::collection::vec((0u8..14, 0.0f32..10.0f32), 1..80)
         ) {
             // verify[dsp.ctrl.op-m.spsc-ingress]
-            let container = build_consumer_test_container(36);
+            let container = build_consumer_test_container(16);
             let mut engine = DynamicDnamEngine::from_bytes_owned_with_backend(
                 &container,
                 Tier::Ultra,
@@ -648,12 +648,12 @@ mod tests {
                     7 => producer.set_stereo_width(val * 0.2),
                     8 => producer.set_tier(Tier::from_u8((val as u8) % 4)),
                     9 => producer.set_max_supported_tier(Tier::from_u8(((val as u8) % 3) + 1)),
-                    10 => producer.set_control_value(33, val),
-                    11 => producer.set_control_immediate(34, ((val as u32) % 2) as f32),
-                    12 => { let _ = producer.reset_control(33); }
+                    10 => producer.set_control_value(13, val),
+                    11 => producer.set_control_immediate(14, ((val as u32) % 2) as f32),
+                    12 => { let _ = producer.reset_control(13); }
                     _ => {
                         producer.next_epoch_29 = crate::host::spsc::ring::MAX_EPOCH_29;
-                        producer.set_control_value(35, val);
+                        producer.set_control_value(15, val);
                     }
                 }
             }
@@ -677,7 +677,7 @@ mod tests {
     #[cfg(feature = "std")]
     #[test]
     fn test_spsc_2thread_concurrent_overflow_and_epoch_wrap_stress() {
-        let container = build_consumer_test_container(40);
+        let container = build_consumer_test_container(16);
         let mut engine = DynamicDnamEngine::from_bytes_owned_with_backend(
             &container,
             Tier::Ultra,
@@ -694,10 +694,10 @@ mod tests {
             let prod_handle = scope.spawn(move || {
                 for step in 0..4_000_usize {
                     let v = ((step % 97) as f32) * 0.1;
-                    producer.set_control_value(step % 32, v);
-                    producer.set_control_immediate(32 + (step % 8), v * 0.5);
+                    producer.set_control_value(step % 12, v);
+                    producer.set_control_immediate(12 + (step % 4), v * 0.5);
                     if step % 17 == 0 {
-                        producer.set_control_immediate(34, (step & 1) as f32);
+                        producer.set_control_immediate(14, (step & 1) as f32);
                     }
                     if step % 23 == 0 {
                         producer.set_bypass((step & 1) != 0, (step & 2) != 0);
@@ -714,7 +714,7 @@ mod tests {
                     }
                     if step % 199 == 0 {
                         producer.next_epoch_29 = crate::host::spsc::ring::MAX_EPOCH_29;
-                        producer.set_control_value(35, (step % 10) as f32);
+                        producer.set_control_value(15, (step % 10) as f32);
                     }
                     if step % 311 == 0 {
                         producer.set_tier(Tier::from_u8(((step / 311) % 4) as u8));

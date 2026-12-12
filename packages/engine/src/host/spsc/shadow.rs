@@ -540,7 +540,7 @@ mod tests {
         assert_eq!(shadow.effective_tier(), Tier::Lite);
         assert!(!shadow.offline_bounce());
         assert!(shadow.maximize_tier_on_bounce());
-        assert_eq!(shadow.latency_samples(), 7);
+        assert_eq!(shadow.latency_samples(), 16);
         assert_eq!(shadow.sample_rate_hz(), 48_000);
         let _ = shadow.zoh();
         assert_eq!(shadow.bypass_state(), (false, false));
@@ -567,14 +567,14 @@ mod tests {
         shadow.recompute_zoh();
         shadow.maximize_tier_on_bounce = true;
         assert_eq!(shadow.effective_tier(), Tier::Ultra);
-        assert_eq!(shadow.latency_samples(), 37);
+        assert_eq!(shadow.latency_samples(), 38);
 
         // Overlay telemetry & fallback snapshot
         let base_rec = RawTelemetryRecord::from_engine(&engine, 1);
         let overlaid = shadow.overlay_telemetry(base_rec, 99);
         assert_eq!(overlaid.causal_epoch, 99);
         assert_eq!(overlaid.snapshot.active_tier, Tier::Ultra as u8);
-        assert_eq!(overlaid.latency_samples, 37);
+        assert_eq!(overlaid.latency_samples, 38);
 
         let fb = shadow.to_fallback_snapshot(77, true);
         assert_eq!(fb.epoch, 77);

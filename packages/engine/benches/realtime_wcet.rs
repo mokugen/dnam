@@ -193,10 +193,7 @@ fn bench_sona_vm_row(dbin: &[u8], tier: Tier, mode: dnam_vm::RenderMode, label: 
     let budget_ns = 1_000_000_000.0 / 48_000.0;
     let x_rt = budget_ns / ns_per_sample;
     let cpu_pct = (ns_per_sample / budget_ns) * 100.0;
-    let hot_b = SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(
-        tier,
-        matches!(mode, dnam_vm::RenderMode::Master),
-    );
+    let hot_b = SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(tier);
     let tier_ceiling = tier.expected_arena_bytes();
     assert!(
         hot_b <= tier_ceiling,
@@ -272,26 +269,31 @@ fn main() {
         bench_tier::<DefaultMathBackend>(
             container_full.as_bytes(),
             Tier::Lite,
-            "Lite (C=16)",
+            "Lite (1 strip, 16 lanes)",
             false,
         );
         bench_tier::<DefaultMathBackend>(
             container_full.as_bytes(),
             Tier::Full,
-            "Full (C=24)",
-            false,
-        );
-        bench_tier::<DefaultMathBackend>(container_full.as_bytes(), Tier::Pro, "Pro (C=32)", false);
-        bench_tier::<DefaultMathBackend>(
-            container_full.as_bytes(),
-            Tier::Ultra,
-            "Ultra (C=40)",
+            "Full (2 strips, 32 lanes)",
             false,
         );
         bench_tier::<DefaultMathBackend>(
             container_full.as_bytes(),
+            Tier::Pro,
+            "Pro (4 strips, 64 lanes)",
+            false,
+        );
+        bench_tier::<DefaultMathBackend>(
+            container_full.as_bytes(),
             Tier::Ultra,
-            "Ultra (C=40, 4x Offline Bounce)",
+            "Ultra (8 strips, 128 lanes)",
+            false,
+        );
+        bench_tier::<DefaultMathBackend>(
+            container_full.as_bytes(),
+            Tier::Ultra,
+            "Ultra (8 strips, 4x Bounce)",
             true,
         );
         #[cfg(target_arch = "aarch64")]
@@ -300,14 +302,14 @@ fn main() {
             bench_tier::<ArmSmeBackend>(
                 container_full.as_bytes(),
                 Tier::Full,
-                "Full (C=24, ARM SME)",
+                "Full (2 strips, ARM SME)",
                 false,
             );
         }
         bench_tier::<ScalarBackend>(
             container_full.as_bytes(),
             Tier::Full,
-            "Full (C=24, Scalar Baseline)",
+            "Full (2 strips, Scalar)",
             false,
         );
         println!(
@@ -328,22 +330,22 @@ fn main() {
         bench_wcet_tail_latency::<DefaultMathBackend>(
             container_full.as_bytes(),
             Tier::Lite,
-            "Lite (C=16, Modulated)",
+            "Lite (1 strip, Modulated)",
         );
         bench_wcet_tail_latency::<DefaultMathBackend>(
             container_full.as_bytes(),
             Tier::Full,
-            "Full (C=24, Modulated)",
+            "Full (2 strips, Modulated)",
         );
         bench_wcet_tail_latency::<DefaultMathBackend>(
             container_full.as_bytes(),
             Tier::Pro,
-            "Pro (C=32, Modulated)",
+            "Pro (4 strips, Modulated)",
         );
         bench_wcet_tail_latency::<DefaultMathBackend>(
             container_full.as_bytes(),
             Tier::Ultra,
-            "Ultra (C=40, Modulated)",
+            "Ultra (8 strips, Modulated)",
         );
         println!(
             "==========================================================================================\n"
@@ -352,7 +354,7 @@ fn main() {
 
     let core_bytes = core::mem::size_of::<SonaHotSlab<'_, DefaultMathBackend>>();
     println!(
-        " DNAM SONA v4.0 Layer 0 VM Slab Throughput (48 kHz, 128-Sample Blocks, sizeof(SonaHotSlab)={core_bytes} B)"
+        " DNAM SONA v5.0 Layer 0 VM Slab Throughput (48 kHz, 128-Sample Blocks, sizeof(SonaHotSlab)={core_bytes} B)"
     );
     println!(
         "| {:<32} | {:>9} | {:>13} | {:>11} | {:>8} |",
@@ -365,31 +367,31 @@ fn main() {
         dbin,
         Tier::Lite,
         dnam_vm::RenderMode::Live,
-        "SONA Lite (Live 2x, C=16)",
+        "SONA Lite (Live 2x, 1 strip)",
     );
     bench_sona_vm_row(
         dbin,
         Tier::Full,
         dnam_vm::RenderMode::Live,
-        "SONA Full (Live 2x, C=24)",
+        "SONA Full (Live 2x, 2 strips)",
     );
     bench_sona_vm_row(
         dbin,
         Tier::Pro,
         dnam_vm::RenderMode::Live,
-        "SONA Pro (Live 2x, C=32)",
+        "SONA Pro (Live 2x, 4 strips)",
     );
     bench_sona_vm_row(
         dbin,
         Tier::Ultra,
         dnam_vm::RenderMode::Live,
-        "SONA Ultra (Live 2x, C=40)",
+        "SONA Ultra (Live 2x, 8 strips)",
     );
     bench_sona_vm_row(
         dbin,
         Tier::Ultra,
         dnam_vm::RenderMode::Master,
-        "SONA Ultra (Master 4x, C=40)",
+        "SONA Ultra (Master 4x, 8 strips)",
     );
     println!(
         "|------------------------------|-------------|-------------|-------------|-------------|-----------|"

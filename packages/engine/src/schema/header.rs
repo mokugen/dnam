@@ -48,11 +48,11 @@ pub struct SchemaVersion {
 }
 
 impl SchemaVersion {
-    /// Canonical `4.0.0` (`"sona"`) schema release (`ref[container.dnam.formats]`).
-    pub const V4_0_0: Self = Self::new(4, 0, 0);
+    /// Canonical `5.0.0` (`"sona"`) schema release (`ref[container.dnam.formats]`).
+    pub const V5_0_0: Self = Self::new(5, 0, 0);
 
     /// Current container schema version supported by this engine build.
-    pub const CURRENT: Self = Self::V4_0_0;
+    pub const CURRENT: Self = Self::V5_0_0;
 
     /// Constructs a new [`SchemaVersion`].
     #[inline]
@@ -155,7 +155,7 @@ const _: () = assert!(
 );
 
 fn default_version() -> String {
-    SchemaVersion::V4_0_0.as_semver_string()
+    SchemaVersion::V5_0_0.as_semver_string()
 }
 
 fn default_container_kind() -> String {
@@ -174,7 +174,7 @@ const fn default_sample_rate() -> u32 {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct DnamJsonHeader {
-    /// Semantic version of the container schema (`"4.0.0"`).
+    /// Semantic version of the container schema (`"5.0.0"`).
     #[serde(default = "default_version")]
     pub version: String,
     /// Container kind: `"dnam"` or `"preview"`.
@@ -258,7 +258,7 @@ impl DnamJsonHeader {
     /// Constructs a canonical reference [`DnamJsonHeader`] (used by tests and container builders).
     pub fn default_reference() -> Self {
         Self {
-            version: SchemaVersion::V4_0_0.as_semver_string(),
+            version: SchemaVersion::V5_0_0.as_semver_string(),
             container_kind: "dnam".to_string(),
             architecture: default_architecture(),
             sample_rate_train_hz: 48_000,
@@ -279,14 +279,14 @@ impl DnamJsonHeader {
             slimmable_tiers: SlimmableTiersConfig {
                 lite: TierProfile {
                     feature_bus_dim: 64,
-                    channels: 16,
-                    tiles: 5,
+                    channels: 8,
+                    tiles: 1,
                     oversample_factor: 2,
                     early_fir_taps: 32,
                     er_sparse_taps: 8,
                     kautz_modes: 8,
                     tank_lines: 4,
-                    head_svd_rank: 4,
+                    head_svd_rank: 8,
                     loudness_lufs: -20.5,
                     output_trim_db: 0.0,
                     arena_end_byte_offset: crate::container::ARENA_OFFSET_LITE_END,
@@ -295,14 +295,14 @@ impl DnamJsonHeader {
                 },
                 full: TierProfile {
                     feature_bus_dim: 128,
-                    channels: 24,
-                    tiles: 13,
+                    channels: 16,
+                    tiles: 2,
                     oversample_factor: 2,
                     early_fir_taps: 48,
                     er_sparse_taps: 16,
-                    kautz_modes: 12,
+                    kautz_modes: 16,
                     tank_lines: 8,
-                    head_svd_rank: 4,
+                    head_svd_rank: 8,
                     loudness_lufs: -20.5,
                     output_trim_db: 0.0,
                     arena_end_byte_offset: crate::container::ARENA_OFFSET_FULL_END,
@@ -312,13 +312,13 @@ impl DnamJsonHeader {
                 pro: TierProfile {
                     feature_bus_dim: 192,
                     channels: 32,
-                    tiles: 24,
+                    tiles: 4,
                     oversample_factor: 2,
                     early_fir_taps: 96,
-                    er_sparse_taps: 16,
+                    er_sparse_taps: 24,
                     kautz_modes: 24,
                     tank_lines: 12,
-                    head_svd_rank: 4,
+                    head_svd_rank: 8,
                     loudness_lufs: -20.5,
                     output_trim_db: 0.0,
                     arena_end_byte_offset: crate::container::ARENA_OFFSET_PRO_END,
@@ -327,11 +327,11 @@ impl DnamJsonHeader {
                 },
                 ultra: TierProfile {
                     feature_bus_dim: 256,
-                    channels: 40,
-                    tiles: 37,
+                    channels: 64,
+                    tiles: 8,
                     oversample_factor: 2,
                     early_fir_taps: 128,
-                    er_sparse_taps: 16,
+                    er_sparse_taps: 32,
                     kautz_modes: 32,
                     tank_lines: 16,
                     head_svd_rank: 8,
@@ -602,14 +602,14 @@ mod tests {
             ]
         }"#;
         let mut h: DnamJsonHeader = serde_json::from_str(minimal_json).unwrap();
-        assert_eq!(h.version, "4.0.0");
+        assert_eq!(h.version, "5.0.0");
         assert_eq!(h.container_kind, "dnam");
         assert_eq!(h.architecture, "sona");
         assert_eq!(h.sample_rate_train_hz, 48_000);
         assert_eq!(h.metadata.input_reference_dbfs, -20.5);
         assert_eq!(h.io_config.inputs, 2);
-        assert_eq!(h.slimmable_tiers.lite.head_svd_rank, 4);
-        assert_eq!(h.slimmable_tiers.pro.arena_end_byte_offset, 17_216);
+        assert_eq!(h.slimmable_tiers.lite.head_svd_rank, 8);
+        assert_eq!(h.slimmable_tiers.pro.arena_end_byte_offset, 23_936);
         assert_eq!(h.control_bus.envelopes, 4);
         assert_eq!(h.modal_convolver.fir_taps, 32);
         assert_eq!(h.linear_readout.ro_pole_48k, 0.0);
@@ -632,12 +632,12 @@ mod tests {
             h.validate(),
             Err(DnamError::UnsupportedVersion { major: 2, minor: 0 })
         ));
-        h.version = "4.0.0".to_string();
+        h.version = "5.0.0".to_string();
 
         h.architecture = "DNAM_TORA".to_string();
         assert!(matches!(
             h.validate(),
-            Err(DnamError::UnsupportedVersion { major: 4, minor: 0 })
+            Err(DnamError::UnsupportedVersion { major: 5, minor: 0 })
         ));
         h.architecture = "sona".to_string();
 
@@ -763,11 +763,11 @@ mod tests {
         assert!(SchemaVersion::parse("a.0.0").is_err());
         assert!(SchemaVersion::parse("1.b.0").is_err());
         assert!(SchemaVersion::parse("1.0.c").is_err());
-        assert_eq!(SchemaVersion::V4_0_0.as_semver_string(), "4.0.0");
-        assert_eq!(SchemaVersion::CURRENT, SchemaVersion::V4_0_0);
+        assert_eq!(SchemaVersion::V5_0_0.as_semver_string(), "5.0.0");
+        assert_eq!(SchemaVersion::CURRENT, SchemaVersion::V5_0_0);
 
         let norm_json = DnamJsonHeader::validate_and_normalize_json_str(minimal_json).unwrap();
-        assert!(norm_json.contains("\"version\":\"4.0.0\""));
+        assert!(norm_json.contains("\"version\":\"5.0.0\""));
         assert!(norm_json.contains("\"architecture\":\"sona\""));
         assert!(DnamJsonHeader::validate_and_normalize_json_str("not json").is_err());
         let bad_unknown = minimal_json.replace(

@@ -98,6 +98,7 @@ impl DnamHostHandle {
             merged.snapshot.env_states = audio_rec.snapshot.env_states;
             merged.snapshot.lfo_harmonics = audio_rec.snapshot.lfo_harmonics;
             merged.snapshot.saturation_flags = audio_rec.snapshot.saturation_flags;
+            merged.modal_poles_q8 = audio_rec.modal_poles_q8;
             merged
         } else {
             audio_rec
@@ -108,6 +109,13 @@ impl DnamHostHandle {
     #[inline]
     pub fn telemetry_snapshot(&self) -> DnamTelemetrySnapshot {
         self.telemetry_record().snapshot
+    }
+
+    /// Reads the Top-16 quantized `(r_u8, f_u8)` `L_modal` biquad poles wait-free for `DNPR`
+    /// words `56..64` telemetry (`0` allocations, `0` mutex locks).
+    #[inline]
+    pub fn modal_poles_q8(&self) -> [(u8, u8); 16] {
+        self.audio_telemetry_reader.read_modal_poles_q8()
     }
 
     /// Returns the active [`BackendKind`] wait-free without acquiring any mutex.
@@ -328,7 +336,7 @@ mod tests {
         host.set_maximize_tier_on_bounce(false);
         assert!(host.offline_bounce());
         assert!(!host.maximize_tier_on_bounce());
-        assert_eq!(host.latency_samples(), 37);
+        assert_eq!(host.latency_samples(), 38);
 
         host.set_sample_rate(96_000).unwrap();
         assert_eq!(host.sample_rate_hz(), 96_000);
@@ -384,7 +392,7 @@ mod tests {
             prop_assert_eq!(host.maximize_tier_on_bounce(), max_on_bounce);
             prop_assert_eq!(
                 host.latency_samples(),
-                if bounce { 37 } else { 7 }
+                if bounce { 38 } else { 16 }
             );
         }
     }

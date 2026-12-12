@@ -539,7 +539,6 @@ mod tests {
             DnamBinBuildInput, TempoSyncEntryWire, encode_dnam_bin,
         };
         use dnam_vm::control::TransportJumpPolicy;
-        use zerocopy::FromZeros;
         use zerocopy::byteorder::little_endian::{F32, U16, U32};
 
         let mut header = DnamJsonHeader::default_reference();
@@ -571,10 +570,10 @@ mod tests {
         let descriptors = header.compile_clamp_descriptors().unwrap();
         let wire_ctrls: alloc::vec::Vec<_> = descriptors.iter().map(|d| d.to_wire()).collect();
         let mut a0 = DnamBinBuildInput::default_arena0_lite();
-        a0.crossbar.cell_desc.tier_flags = U16::new(0x000F);
-        let a1 = Arena1FullDeltaWire::new_zeroed();
-        let a2 = Arena2ProDeltaWire::new_zeroed();
-        let a3 = Arena3UltraDeltaWire::new_zeroed();
+        a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x000F);
+        let a1 = Arena1FullDeltaWire::default_v5();
+        let a2 = Arena2ProDeltaWire::default_v5();
+        let a3 = Arena3UltraDeltaWire::default_v5();
         let tsyn = [TempoSyncEntryWire {
             ctrl_idx: U16::new(0),
             switch_ctrl_idx: U16::new(0),
@@ -598,13 +597,10 @@ mod tests {
             declared_max_delay_48k: 128,
             dc_blocker_pole_5hz: header.transport.dc_blocker_pole,
             tail_time_ms: header.io_config.tail_time_ms,
-            ro_pole_48k: header.linear_readout.ro_pole_48k,
             switch_xfade_samples: header.transport.switch_xfade_samples,
             content_hash_prefix: [0; 8],
             controls: &wire_ctrls,
-            cp1_overflow: &[],
             tsyn: &tsyn,
-            cext: None,
             arena0: &a0,
             arena1: Some(&a1),
             arena2: Some(&a2),

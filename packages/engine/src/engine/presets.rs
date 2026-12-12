@@ -416,9 +416,43 @@ mod tests {
 
         assert!(resolve_preset_batch_by_id(Some(&header), &[], "missing").is_err());
         assert!(resolve_preset_batch_by_index(Some(&header), &[], 99).is_err());
+        let batch_255 = resolve_preset_batch_by_id(Some(&header), &[], "p_full").unwrap();
+        assert_eq!(batch_255.range_count, 2);
+        assert_eq!(batch_255.switch_count, 3);
+        assert_eq!(batch_255.restore_count, 250);
 
-        let mut header_clone = header.clone();
-        let container = build_test_dnam_container(&mut header_clone, Tier::Lite, false);
+        // Runtime SONA v5.0 containers support up to MAX_NUM_CONTROLS = 16 controls.
+        let mut rt_header = DnamJsonHeader::default_reference();
+        rt_header.controls_schema.clear();
+        for i in 0..16 {
+            let mut c = sample_range_ctrl(&format!("c{i}"));
+            if i == 1 || i == 14 || i == 15 {
+                c.kind = ControlKind::Switch;
+                c.declared_range = None;
+                c.safe_clamped_range = None;
+                c.lobatto_degree = None;
+                c.anchor_nodes_norm = None;
+                c.declared_options = Some(vec![String::from("Off"), String::from("On")]);
+                c.active_options = Some(vec![String::from("Off"), String::from("On")]);
+                c.default = serde_json::json!("Off");
+            }
+            rt_header.controls_schema.push(c);
+        }
+        let mut rt_ctrls = BTreeMap::new();
+        rt_ctrls.insert(String::from("c0"), serde_json::json!(2.5));
+        rt_ctrls.insert(String::from("c1"), serde_json::json!("On"));
+        rt_ctrls.insert(String::from("c13"), serde_json::json!(3.5));
+        rt_ctrls.insert(String::from("c14"), serde_json::json!("On"));
+        rt_ctrls.insert(String::from("c15"), serde_json::json!(1));
+        rt_header.presets.push(PresetDef {
+            id: String::from("p_full"),
+            name: String::from("Full"),
+            description: None,
+            controls: rt_ctrls,
+            user_metadata: BTreeMap::new(),
+        });
+
+        let container = build_test_dnam_container(&mut rt_header, Tier::Lite, false);
         let mut engine =
             DnamEngine::<ScalarBackend>::from_bytes(&container, Tier::Lite, 48_000).unwrap();
 
@@ -426,8 +460,9 @@ mod tests {
         engine.apply_preset("p_full").unwrap();
         assert!((engine.clamped_control_values()[0] - 2.5).abs() < 1e-6);
         assert!((engine.clamped_control_values()[1] - 1.0).abs() < 1e-6);
-        assert!((engine.clamped_control_values()[252] - 3.5).abs() < 1e-6);
-        assert!((engine.clamped_control_values()[253] - 1.0).abs() < 1e-6);
+        assert!((engine.clamped_control_values()[13] - 3.5).abs() < 1e-6);
+        assert!((engine.clamped_control_values()[14] - 1.0).abs() < 1e-6);
+        assert!((engine.clamped_control_values()[15] - 1.0).abs() < 1e-6);
         assert!(engine.apply_preset_by_index(0).is_ok());
         assert!(engine.apply_preset_by_index_rt(0));
     }

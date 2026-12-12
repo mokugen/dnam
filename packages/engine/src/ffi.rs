@@ -399,9 +399,9 @@ mod tests {
 
             dnam_engine_set_max_supported_tier(handle, 1);
             dnam_engine_set_offline_bounce(handle, true);
-            assert_eq!(dnam_engine_get_latency_samples(handle), 37);
+            assert_eq!(dnam_engine_get_latency_samples(handle), 38);
             dnam_engine_set_offline_bounce(handle, false);
-            assert_eq!(dnam_engine_get_latency_samples(handle), 7);
+            assert_eq!(dnam_engine_get_latency_samples(handle), 16);
             dnam_engine_set_maximize_tier_on_bounce(handle, true);
 
             let l_in = [0.1f32; 16];

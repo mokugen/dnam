@@ -16,9 +16,9 @@ pub const DNSL_WIRE_MAGIC: [u8; 4] = *b"DNSL";
 pub const DNPL_WIRE_MAGIC: [u8; 4] = *b"DNPL";
 /// Canonical magic bytes for `DME1` encrypted mutable frames.
 pub const DME1_WIRE_MAGIC: [u8; 4] = *b"DME1";
-/// Canonical `v4.0` container wire major version.
-pub const DRM_WIRE_VERSION_MAJOR: u16 = 4;
-/// Canonical `v4.0` container wire minor version.
+/// Canonical `v5.0` container wire major version.
+pub const DRM_WIRE_VERSION_MAJOR: u16 = 5;
+/// Canonical `v5.0` container wire minor version.
 pub const DRM_WIRE_VERSION_MINOR: u16 = 0;
 
 /// Fixed 64-byte `DNSL` public preamble (`#[repr(C, align(64))]`, `ref[sec.drm.dnsl-public-framing]`).

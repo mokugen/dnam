@@ -209,13 +209,17 @@ pub(crate) fn process_stereo_vm_block<B: EngineBackend>(
             &mut lo[off..off + n],
             &mut ro[off..off + n],
         );
+        if params.preview_mode
+            && let Some(guard) = params.preview_guard.as_deref_mut()
+        {
+            guard.process_block_with_input_in_place(
+                &san_l[..n],
+                &san_r[..n],
+                &mut lo[off..off + n],
+                &mut ro[off..off + n],
+            );
+        }
         off += n;
-    }
-
-    if params.preview_mode
-        && let Some(guard) = params.preview_guard.as_deref_mut()
-    {
-        guard.process_block_in_place(lo, ro);
     }
 }
 
@@ -283,7 +287,9 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
         yl = sanitize_output_sample(dry_g * sl + wet_g * yl, &mut self.saturation_flags);
         yr = sanitize_output_sample(dry_g * sr + wet_g * yr, &mut self.saturation_flags);
         if self.preview_mode {
-            (yl, yr) = self.preview_guard.process_sample_lr(yl, yr);
+            (yl, yr) = self
+                .preview_guard
+                .process_sample_with_input_lr(sl, sr, yl, yr);
         }
         if mono_only {
             let m = 0.5 * (yl + yr);
@@ -693,7 +699,7 @@ mod tests {
         for i in 0..24 {
             let wet_ff_l = l_ff[i] - dry_l;
             let wet_ff_r = r_ff[i] - dry_r;
-            if i >= 8 {
+            if i >= 17 {
                 assert!(wet_ff_l.abs() > 1.0e-4);
             }
             for (l_inv, r_inv) in [(&l_tf, &r_tf), (&l_ft, &r_ft), (&l_tt, &r_tt)] {

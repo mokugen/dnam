@@ -206,7 +206,7 @@ mod tests {
         assert_eq!(engine.vm.slab().lite.sample_tick, tick_before);
         assert!(!engine.offline_bounce);
         assert_eq!(engine.zoh().render_mode, dnam_vm::RenderMode::Live);
-        assert_eq!(engine.latency_samples(), 7);
+        assert_eq!(engine.latency_samples(), 16);
         assert!(b_l.iter().all(|v| v.is_finite()) && b_r.iter().all(|v| v.is_finite()));
 
         let (mut out_l2, mut out_r2) = ([0.0_f32; 32], [0.0_f32; 32]);
@@ -220,10 +220,10 @@ mod tests {
 
         engine.set_offline_bounce(true);
         assert_eq!(engine.zoh().render_mode, dnam_vm::RenderMode::Master);
-        assert_eq!(engine.latency_samples(), 37);
+        assert_eq!(engine.latency_samples(), 38);
         engine.set_offline_bounce(false);
         assert_eq!(engine.zoh().render_mode, dnam_vm::RenderMode::Live);
-        assert_eq!(engine.latency_samples(), 7);
+        assert_eq!(engine.latency_samples(), 16);
     }
 
     #[test]
@@ -272,8 +272,8 @@ mod tests {
             build_spatial_test_dnam_container_with_dnbn_polarity(&mut header, Tier::Lite, false);
 
         for (sr_hz, expected_live_pdc, expected_master_pdc) in [
-            (192_000_u32, 7_usize, 31_usize),
-            (384_000_u32, 0_usize, 0_usize),
+            (192_000_u32, 16_usize, 32_usize),
+            (384_000_u32, 2_usize, 2_usize),
         ] {
             let mut eng =
                 DnamEngine::<ScalarBackend>::from_bytes(&container, Tier::Lite, sr_hz).unwrap();
@@ -310,7 +310,7 @@ mod tests {
         }
 
         let host_384k = DnamHostHandle::from_bytes_owned(&container, Tier::Lite, 384_000).unwrap();
-        assert_eq!(host_384k.latency_samples(), 0);
+        assert_eq!(host_384k.latency_samples(), 2);
         let in_l = [0.25_f32; 64];
         let in_r = [-0.15_f32; 64];
         let (mut hl, mut hr) = ([0.0_f32; 64], [0.0_f32; 64]);
@@ -328,7 +328,6 @@ mod tests {
             Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, DNBN_FLAG_STEREO_OUT,
             DnamBinBuildInput, DnamBinView, encode_dnam_bin,
         };
-        use zerocopy::FromZeros;
         use zerocopy::byteorder::little_endian::{F32, U16};
 
         let mut hdr = DnamJsonHeader::default_reference();
@@ -338,24 +337,21 @@ mod tests {
         hdr.linear_readout.ro_pole_48k = 0.99;
 
         let mut a0 = DnamBinBuildInput::default_arena0_lite();
-        a0.crossbar.cell_desc.tier_flags = U16::new(0x000F);
-        a0.core_quads[0].in_mid_weight_fp16 =
-            [0.6, 0.3, 0.0, 0.0].map(|v| U16::new(f32_to_fp16(v)));
-        a0.core_quads[0].in_side_weight_fp16 =
-            [0.25, -0.15, 0.0, 0.0].map(|v| U16::new(f32_to_fp16(v)));
-        a0.core_quads[0].svf_g = [0.28; 4].map(F32::new);
-        a0.core_quads[0].svf_k_fp16 = [U16::new(f32_to_fp16(0.707)); 4];
-        a0.core_quads[0].adaa_drive_fp16 = [U16::new(f32_to_fp16(1.2)); 4];
-        a0.core_quads[0].c_lp_fp16 = [U16::new(f32_to_fp16(0.4)); 4];
-        a0.core_quads[0].c_u_fp16 = [U16::new(f32_to_fp16(0.8)); 4];
-        a0.core_quads[0].lru_alpha_rel = [0.2; 4].map(F32::new);
-        a0.core_quads[0].lru_alpha_atk = [0.9; 4].map(F32::new);
-        a0.core_quads[0].lru_kappa_fp16 = [U16::new(f32_to_fp16(0.25)); 4];
-        a0.conv_fir_lite.fir_l[0] = F32::new(0.75);
-        a0.conv_fir_lite.fir_r[0] = F32::new(0.65);
-        a0.linear_readout_lite.direct_s2_u_gain = [F32::new(0.8), F32::new(0.7)];
-        a0.linear_readout_lite.w_ro_fp16[0] = U16::new(f32_to_fp16(0.4));
-        a0.linear_readout_lite.w_ro_fp16[1] = U16::new(f32_to_fp16(0.3));
+        a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x000F);
+        a0.meta_and_pooled_pq.g_di_lr = [F32::new(0.8), F32::new(0.7)];
+        a0.strip_0.w_in_mid_fp16 = [0.6, 0.3, 0.1, 0.05].map(|v| U16::new(f32_to_fp16(v)));
+        a0.strip_0.w_in_side_fp16 = [0.25, -0.15, 0.05, -0.05].map(|v| U16::new(f32_to_fp16(v)));
+        a0.strip_0.stages_l[0].c_lp_fp16 = [U16::new(f32_to_fp16(0.4)); 4];
+        a0.strip_0.stages_l[0].c_u_fp16 = [U16::new(f32_to_fp16(0.8)); 4];
+        a0.strip_0.stages_d[0].tau_atk_inv_hz = [F32::new(120.0); 4];
+        a0.strip_0.stages_d[0].tau_rel_inv_hz = [F32::new(20.0); 4];
+        a0.strip_0.stages_d[0].beta_rect_fp16 = [U16::new(f32_to_fp16(0.5)); 4];
+        a0.strip_0.stages_s[0].drive_fp16 = [U16::new(f32_to_fp16(1.2)); 4];
+        a0.strip_0.stages_s[0].lin_mix_fp16 = [U16::new(f32_to_fp16(0.3)); 4];
+        a0.strip_0.w_ro_lr_f32[0][0] = F32::new(0.4);
+        a0.strip_0.w_ro_lr_f32[0][1] = F32::new(0.3);
+        a0.t_dense_lite.fir_l[0] = F32::new(0.75);
+        a0.t_dense_lite.fir_r[0] = F32::new(0.65);
         a0.transport_lite.delay_samples = [42.5, 48.0, 56.0, 64.0].map(F32::new);
         a0.transport_lite.g_loop = F32::new(0.55);
         a0.transport_lite.input_gains_fp16 =
@@ -364,14 +360,14 @@ mod tests {
             [0.4, -0.25, 0.3, 0.15].map(|v| U16::new(f32_to_fp16(v)));
         a0.transport_lite.wet_tap_r_fp16 =
             [-0.25, 0.45, 0.15, 0.3].map(|v| U16::new(f32_to_fp16(v)));
-        a0.control_bus_lite.tank_dry_mix_fp16 = U16::new(f32_to_fp16(0.75));
+        a0.control_bus.tank_dry_mix_fp16 = U16::new(f32_to_fp16(0.75));
 
-        let mut a1 = Arena1FullDeltaWire::new_zeroed();
-        a1.core_quads[0].svf_g = [0.22; 4].map(F32::new);
-        let mut a2 = Arena2ProDeltaWire::new_zeroed();
-        a2.core_quads[0].svf_g = [0.31; 4].map(F32::new);
-        let mut a3 = Arena3UltraDeltaWire::new_zeroed();
-        a3.core_quads[0].svf_g = [0.19; 4].map(F32::new);
+        let mut a1 = Arena1FullDeltaWire::default_v5();
+        a1.strip_1.stages_l[0].log2_fc_hz = [F32::new(9.2); 4];
+        let mut a2 = Arena2ProDeltaWire::default_v5();
+        a2.strips_pro[0].stages_l[0].log2_fc_hz = [F32::new(9.5); 4];
+        let mut a3 = Arena3UltraDeltaWire::default_v5();
+        a3.strips_ultra[0].stages_l[0].log2_fc_hz = [F32::new(8.8); 4];
 
         let dbin = encode_dnam_bin(&DnamBinBuildInput {
             reference_sample_rate_hz: 48_000,
@@ -382,13 +378,10 @@ mod tests {
             declared_max_delay_48k: 128,
             dc_blocker_pole_5hz: hdr.transport.dc_blocker_pole,
             tail_time_ms: hdr.io_config.tail_time_ms,
-            ro_pole_48k: hdr.linear_readout.ro_pole_48k,
             switch_xfade_samples: hdr.transport.switch_xfade_samples,
             content_hash_prefix: [0; 8],
             controls: &[],
-            cp1_overflow: &[],
             tsyn: &[],
-            cext: None,
             arena0: &a0,
             arena1: Some(&a1),
             arena2: Some(&a2),
@@ -398,7 +391,7 @@ mod tests {
         let dnam_bytes = build_dnam_container_from_dnam_bin(&mut hdr, &dbin).unwrap();
         let bin_view = DnamBinView::parse(extract_dnam_bin(&dnam_bytes).unwrap()).unwrap();
 
-        for (sr_hz, expected_pdc) in [(44_100_u32, 37_usize), (384_000_u32, 0_usize)] {
+        for (sr_hz, expected_pdc) in [(44_100_u32, 38_usize), (384_000_u32, 2_usize)] {
             let mut eng =
                 DnamEngine::<ScalarBackend>::from_bytes(&dnam_bytes, Tier::Lite, sr_hz).unwrap();
             assert_eq!(eng.max_available_tier(), Tier::Ultra);

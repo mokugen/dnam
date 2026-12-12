@@ -203,7 +203,6 @@ pub(crate) fn build_test_dnam_bin(
         Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, DnamBinBuildInput,
         encode_dnam_bin,
     };
-    use zerocopy::FromZeros;
     use zerocopy::byteorder::little_endian::{F32, U16};
 
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
@@ -213,13 +212,13 @@ pub(crate) fn build_test_dnam_bin(
         crate::types::Tier::Pro => 0x0007,
         crate::types::Tier::Ultra => 0x000F,
     };
-    a0.crossbar.cell_desc.tier_flags = U16::new(tier_mask);
+    a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(tier_mask);
     if passthrough {
-        a0.linear_readout_lite.direct_s2_u_gain = [F32::new(1.0), F32::new(1.0)];
+        a0.meta_and_pooled_pq.g_di_lr = [F32::new(1.0), F32::new(1.0)];
     }
-    let a1 = Arena1FullDeltaWire::new_zeroed();
-    let a2 = Arena2ProDeltaWire::new_zeroed();
-    let a3 = Arena3UltraDeltaWire::new_zeroed();
+    let a1 = Arena1FullDeltaWire::default_v5();
+    let a2 = Arena2ProDeltaWire::default_v5();
+    let a3 = Arena3UltraDeltaWire::default_v5();
     encode_dnam_bin(&DnamBinBuildInput {
         reference_sample_rate_hz: ref_sr_hz,
         header_flags,
@@ -229,13 +228,10 @@ pub(crate) fn build_test_dnam_bin(
         declared_max_delay_48k: 128,
         dc_blocker_pole_5hz: 0.995,
         tail_time_ms: 0.0,
-        ro_pole_48k: 0.0,
         switch_xfade_samples: 128,
         content_hash_prefix: [0; 8],
         controls,
-        cp1_overflow: &[],
         tsyn,
-        cext: None,
         arena0: &a0,
         arena1: (max_tier >= crate::types::Tier::Full).then_some(&a1),
         arena2: (max_tier >= crate::types::Tier::Pro).then_some(&a2),
@@ -256,7 +252,6 @@ pub(crate) fn build_test_dnam_container_with_arena0_and_dnbn_pol(
         DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT, DNBN_FLAG_WET_POLARITY_INV,
         DnamBinBuildInput, encode_dnam_bin,
     };
-    use zerocopy::FromZeros;
     use zerocopy::byteorder::little_endian::U16;
 
     let descriptors = header
@@ -282,10 +277,10 @@ pub(crate) fn build_test_dnam_container_with_arena0_and_dnbn_pol(
         crate::types::Tier::Pro => 0x0007,
         crate::types::Tier::Ultra => 0x000F,
     };
-    a0.crossbar.cell_desc.tier_flags = U16::new(tier_mask);
-    let a1 = Arena1FullDeltaWire::new_zeroed();
-    let a2 = Arena2ProDeltaWire::new_zeroed();
-    let a3 = Arena3UltraDeltaWire::new_zeroed();
+    a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(tier_mask);
+    let a1 = Arena1FullDeltaWire::default_v5();
+    let a2 = Arena2ProDeltaWire::default_v5();
+    let a3 = Arena3UltraDeltaWire::default_v5();
     let dbin = encode_dnam_bin(&DnamBinBuildInput {
         reference_sample_rate_hz: header.sample_rate_train_hz,
         header_flags: flags,
@@ -295,13 +290,10 @@ pub(crate) fn build_test_dnam_container_with_arena0_and_dnbn_pol(
         declared_max_delay_48k: 128,
         dc_blocker_pole_5hz: header.transport.dc_blocker_pole,
         tail_time_ms: header.io_config.tail_time_ms,
-        ro_pole_48k: header.linear_readout.ro_pole_48k,
         switch_xfade_samples: header.transport.switch_xfade_samples,
         content_hash_prefix: [0; 8],
         controls: &wire_ctrls,
-        cp1_overflow: &[],
         tsyn: &[],
-        cext: None,
         arena0: &a0,
         arena1: (max_tier >= crate::types::Tier::Full).then_some(&a1),
         arena2: (max_tier >= crate::types::Tier::Pro).then_some(&a2),
@@ -333,7 +325,7 @@ pub(crate) fn build_test_dnam_container(
 
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
     if passthrough {
-        a0.linear_readout_lite.direct_s2_u_gain = [F32::new(1.0), F32::new(1.0)];
+        a0.meta_and_pooled_pq.g_di_lr = [F32::new(1.0), F32::new(1.0)];
     }
     build_test_dnam_container_with_arena0(header, max_tier, a0)
 }
@@ -349,36 +341,31 @@ pub(crate) fn build_spatial_test_dnam_container_with_dnbn_polarity(
     use zerocopy::byteorder::little_endian::{F32, U16};
 
     header.io_config.tail_time_ms = header.io_config.tail_time_ms.max(120.0);
-    if header.linear_readout.ro_pole_48k == 0.0 {
-        header.linear_readout.ro_pole_48k = 0.99;
-    }
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
-    a0.core_quads[0].in_mid_weight_fp16 = [0.6, 0.3, 0.0, 0.0].map(|v| U16::new(f32_to_fp16(v)));
-    a0.core_quads[0].in_side_weight_fp16 =
-        [0.25, -0.15, 0.0, 0.0].map(|v| U16::new(f32_to_fp16(v)));
-    a0.core_quads[0].svf_g = [0.28; 4].map(F32::new);
-    a0.core_quads[0].svf_k_fp16 = [U16::new(f32_to_fp16(0.707)); 4];
-    a0.core_quads[0].adaa_drive_fp16 = [U16::new(f32_to_fp16(1.2)); 4];
-    a0.core_quads[0].c_lp_fp16 = [U16::new(f32_to_fp16(0.4)); 4];
-    a0.core_quads[0].c_u_fp16 = [U16::new(f32_to_fp16(0.8)); 4];
-    a0.core_quads[0].lru_alpha_rel = [0.2; 4].map(F32::new);
-    a0.core_quads[0].lru_alpha_atk = [0.9; 4].map(F32::new);
-    a0.core_quads[0].lru_kappa_fp16 = [U16::new(f32_to_fp16(0.25)); 4];
-    a0.conv_fir_lite.fir_l[0] = F32::new(0.75);
-    a0.conv_fir_lite.fir_r[0] = F32::new(0.65);
-    a0.conv_fir_lite.fir_l[1] = F32::new(0.15);
-    a0.conv_fir_lite.fir_r[1] = F32::new(-0.1);
-    a0.linear_readout_lite.direct_s2_u_gain = [F32::new(0.8), F32::new(0.7)];
-    a0.linear_readout_lite.w_ro_fp16[0] = U16::new(f32_to_fp16(0.4));
-    a0.linear_readout_lite.w_ro_fp16[1] = U16::new(f32_to_fp16(0.3));
-    a0.linear_readout_lite.w_ro_fp16[6] = U16::new(f32_to_fp16(0.5));
-    a0.linear_readout_lite.w_ro_fp16[7] = U16::new(f32_to_fp16(0.45));
+    a0.meta_and_pooled_pq.g_di_lr = [F32::new(0.8), F32::new(0.7)];
+    a0.strip_0.w_in_mid_fp16 = [0.6, 0.3, 0.1, 0.05].map(|v| U16::new(f32_to_fp16(v)));
+    a0.strip_0.w_in_side_fp16 = [0.25, -0.15, 0.05, -0.05].map(|v| U16::new(f32_to_fp16(v)));
+    a0.strip_0.stages_l[0].c_lp_fp16 = [U16::new(f32_to_fp16(0.4)); 4];
+    a0.strip_0.stages_l[0].c_u_fp16 = [U16::new(f32_to_fp16(0.8)); 4];
+    a0.strip_0.stages_d[0].tau_atk_inv_hz = [F32::new(120.0); 4];
+    a0.strip_0.stages_d[0].tau_rel_inv_hz = [F32::new(20.0); 4];
+    a0.strip_0.stages_d[0].beta_rect_fp16 = [U16::new(f32_to_fp16(0.5)); 4];
+    a0.strip_0.stages_s[0].drive_fp16 = [U16::new(f32_to_fp16(1.2)); 4];
+    a0.strip_0.stages_s[0].lin_mix_fp16 = [U16::new(f32_to_fp16(0.3)); 4];
+    a0.strip_0.w_ro_lr_f32[0][0] = F32::new(0.4);
+    a0.strip_0.w_ro_lr_f32[0][1] = F32::new(0.3);
+    a0.strip_0.w_ro_lr_f32[1][0] = F32::new(0.5);
+    a0.strip_0.w_ro_lr_f32[1][1] = F32::new(0.45);
+    a0.t_dense_lite.fir_l[0] = F32::new(0.75);
+    a0.t_dense_lite.fir_r[0] = F32::new(0.65);
+    a0.t_dense_lite.fir_l[1] = F32::new(0.15);
+    a0.t_dense_lite.fir_r[1] = F32::new(-0.1);
     a0.transport_lite.delay_samples = [4.0, 7.0, 11.0, 15.0].map(F32::new);
     a0.transport_lite.g_loop = F32::new(0.55);
     a0.transport_lite.input_gains_fp16 = [0.5, 0.35, -0.25, 0.3].map(|v| U16::new(f32_to_fp16(v)));
     a0.transport_lite.wet_tap_l_fp16 = [0.4, -0.25, 0.3, 0.15].map(|v| U16::new(f32_to_fp16(v)));
     a0.transport_lite.wet_tap_r_fp16 = [-0.25, 0.45, 0.15, 0.3].map(|v| U16::new(f32_to_fp16(v)));
-    a0.control_bus_lite.tank_dry_mix_fp16 = U16::new(f32_to_fp16(0.75));
+    a0.control_bus.tank_dry_mix_fp16 = U16::new(f32_to_fp16(0.75));
     build_test_dnam_container_with_arena0_and_dnbn_pol(header, max_tier, a0, dnbn_wet_pol_inv)
 }
 

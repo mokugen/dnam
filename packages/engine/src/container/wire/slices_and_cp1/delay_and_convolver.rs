@@ -5,7 +5,8 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use dnam_vm::bin::CONVOLVER_KAUTZ_BLOCKS_PER_TIER;
+use dnam_kernels::fp16_to_f32;
+use dnam_vm::bin::{CONVOLVER_KAUTZ_BLOCKS_PER_TIER, LModalSvfQuadWire};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zerocopy::FromBytes;
@@ -25,8 +26,8 @@ const _: () = assert!(
 );
 const _: () = assert!(
     CONVOLVER_KAUTZ_BLOCKS_PER_TIER[0] == 2
-        && CONVOLVER_KAUTZ_BLOCKS_PER_TIER[1] == 1
-        && CONVOLVER_KAUTZ_BLOCKS_PER_TIER[2] == 3
+        && CONVOLVER_KAUTZ_BLOCKS_PER_TIER[1] == 2
+        && CONVOLVER_KAUTZ_BLOCKS_PER_TIER[2] == 2
         && CONVOLVER_KAUTZ_BLOCKS_PER_TIER[3] == 2
 );
 
@@ -36,7 +37,7 @@ fn default_delay_sample_format() -> String {
     String::from("fp16")
 }
 
-/// Structured `delay_histories` JSON entry serialized in the canonical `v4.0` immutable header
+/// Structured `delay_histories` JSON entry serialized in the canonical `v5.0` immutable header
 /// (`ref[container.dnam.delay-histories]`).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -163,7 +164,7 @@ where
         "duplicate or empty delay history id",
     )?;
     reject_if(
-        !matches!(fields.owner, "transport" | "crossbar"),
+        !matches!(fields.owner, "transport" | "node0" | "node1" | "crossbar"),
         "invalid delay history owner",
     )?;
     reject_if(
@@ -267,8 +268,8 @@ pub fn validate_delay_histories(
 }
 
 /// Validates that a `ModalConvolver` early FIR slice (`[256, 128, 384, 256] B` across `Lite..Ultra`)
-/// and Kautz modal slice (`[2, 1, 3, 2]` `128 B` blocks = `[256, 128, 384, 256] B` in `v4.0`) are
-/// `64 B`-aligned, non-overlapping, within their tier bounds, and contain only finite `f32`
+/// and `L_modal` SVF quad slice (`[2, 2, 2, 2]` `128 B` blocks = `256 B` per tier in `v5.0`) are
+/// `64 B`-aligned, non-overlapping, within their tier bounds, and contain only finite `f32`/`fp16`
 /// values (`ref[container.dnam.cabinet-slices]`, `ref[container.dnam.load-validation]`).
 pub fn validate_convolver_tier_slices(
     tier_index: u8,
@@ -285,7 +286,8 @@ pub fn validate_convolver_tier_slices(
         ));
     }
     let expected_fir_len = CONVOLVER_FIR_SLICE_BYTES_BY_TIER[idx];
-    let expected_kautz_len = CONVOLVER_KAUTZ_BLOCKS_PER_TIER[idx] * 128;
+    let expected_kautz_len =
+        CONVOLVER_KAUTZ_BLOCKS_PER_TIER[idx] * core::mem::size_of::<LModalSvfQuadWire>();
     reject_if(
         early_fir_len != expected_fir_len || kautz_len != expected_kautz_len,
         "invalid ModalConvolver slice byte length",
@@ -304,15 +306,30 @@ pub fn validate_convolver_tier_slices(
         early_fir_offset_in_tier < kautz_end && kautz_offset_in_tier < fir_end,
         "overlapping ModalConvolver slices",
     )?;
-    for slice in [
-        &tier_bytes[early_fir_offset_in_tier..fir_end],
-        &tier_bytes[kautz_offset_in_tier..kautz_end],
-    ] {
-        let words = <[F32]>::ref_from_bytes(slice)
+    let fir_words = <[F32]>::ref_from_bytes(&tier_bytes[early_fir_offset_in_tier..fir_end])
+        .ok()
+        .or_schema_err("invalid f32 slice")?;
+    for w in fir_words {
+        reject_if(!w.get().is_finite(), "nonfinite coefficient")?;
+    }
+    let modal_quads =
+        <[LModalSvfQuadWire]>::ref_from_bytes(&tier_bytes[kautz_offset_in_tier..kautz_end])
             .ok()
-            .or_schema_err("invalid f32 slice")?;
-        for w in words {
-            reject_if(!w.get().is_finite(), "nonfinite coefficient")?;
+            .or_schema_err("invalid LModalSvfQuadWire slice")?;
+    for quad in modal_quads {
+        for v in quad.k_fp16.iter().chain(quad.c_cross_fp16.iter()) {
+            reject_if(!fp16_to_f32(v.get()).is_finite(), "nonfinite modal pole")?;
+        }
+        for v in quad
+            .log2_fc_hz
+            .iter()
+            .chain(quad.b_gamma.iter())
+            .chain(quad.w_lp_l.iter())
+            .chain(quad.w_lp_r.iter())
+            .chain(quad.w_bp_l.iter())
+            .chain(quad.w_bp_r.iter())
+        {
+            reject_if(!v.get().is_finite(), "nonfinite modal readout")?;
         }
     }
     Ok(())
@@ -355,7 +372,14 @@ mod tests {
         assert!(validate_delay_history_entries(&[legacy], 0).is_ok());
 
         let lite_tier = [0u8; crate::container::ARENA_OFFSET_LITE_END as usize];
-        assert!(validate_convolver_tier_slices(0, &lite_tier, 1_408, 256, 1_664, 256).is_ok());
-        assert!(validate_convolver_tier_slices(0, &lite_tier, 1_408, 256, 1_536, 256).is_err());
+        let fir_off = dnam_vm::bin::T_DENSE_BASES[0];
+        let modal_off = dnam_vm::bin::L_MODAL_BASES[0];
+        assert!(
+            validate_convolver_tier_slices(0, &lite_tier, fir_off, 256, modal_off, 256).is_ok()
+        );
+        assert!(
+            validate_convolver_tier_slices(0, &lite_tier, fir_off, 256, fir_off + 128, 256)
+                .is_err()
+        );
     }
 }

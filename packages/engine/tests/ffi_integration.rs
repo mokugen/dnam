@@ -103,9 +103,9 @@ fn test_c_abi_ffi_lifecycle_and_null_pointer_safety() {
         dnam_engine_set_max_supported_tier(capped_handle, 2);
         dnam_engine_set_maximize_tier_on_bounce(capped_handle, true);
         dnam_engine_set_offline_bounce(capped_handle, true);
-        assert_eq!(dnam_engine_get_latency_samples(capped_handle), 37);
+        assert_eq!(dnam_engine_get_latency_samples(capped_handle), 38);
         dnam_engine_set_offline_bounce(capped_handle, false);
-        assert_eq!(dnam_engine_get_latency_samples(capped_handle), 7);
+        assert_eq!(dnam_engine_get_latency_samples(capped_handle), 16);
         dnam_engine_destroy(capped_handle);
 
         let handle = dnam_engine_create_from_bytes(container.as_ptr(), container.len(), 2, 48_000);
