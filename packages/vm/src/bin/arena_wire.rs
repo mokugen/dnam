@@ -3,6 +3,35 @@
 
 pub mod arenas;
 pub mod blocks;
+pub mod control_bus;
+pub mod strip;
+pub mod v5_arenas;
+pub mod v5_blocks;
+
+pub use control_bus::{
+    CONTROL_BUS_V5_MAGIC, CONTROL_BUS_V5_WIRE_BYTES, CTRL_BUS_V5_ALL_FLAGS,
+    CTRL_BUS_V5_FLAG_ACTIVE, CTRL_BUS_V5_FLAG_LOG_INERTIA, CTRL_BUS_V5_FLAG_QUAD_LFO,
+    CTRL_BUS_V5_FLAG_RAT_DIRECT, ControlBusV5Wire, DecodedControlBusV5Meta, GRA_V5_DYN_CHANNELS,
+    GRA_V5_NON_ANCHOR_PROTOS, quantize_log_inertia_v5_q8,
+};
+pub use strip::{
+    SONA_V5_STRIP_WIRE_BYTES, STRIP_D_STAGE_BYTES, STRIP_L_STAGE_BYTES, STRIP_M_STAGE_BYTES,
+    STRIP_RECT_SIGN_MASK_VALID, STRIP_S_STAGE_BYTES, SonaV5AtomicStripWire, StripDStageWire,
+    StripLStageWire, StripMStageWire, StripSStageWire,
+};
+pub use v5_arenas::{
+    ARENA_TIER_V5_BYTES, ARENA0_LITE_V5_BYTES, ARENA1_FULL_DELTA_V5_BYTES,
+    ARENA2_PRO_DELTA_V5_BYTES, ARENA3_ULTRA_DELTA_V5_BYTES, Arena0LiteV5Wire,
+    Arena1FullDeltaV5Wire, Arena2ProDeltaV5Wire, Arena3UltraDeltaV5Wire, L_MODAL_QUADS_PER_TIER,
+    STRIPS_PER_TIER_DELTA,
+};
+pub use v5_blocks::{
+    L_MODAL_SVF_QUAD_WIRE_BYTES, LModalSvfQuadWire, NODE1_MIN_TAU_FB_48K, PIPE_CANONICAL_V5_SONA,
+    POOLED_QUANTIZER_ROUTE_BYTES, PooledQuantizerRouteWire, SONA_V5_CELL_VERSION_MAJOR,
+    SONA_V5_CELL_VERSION_MINOR, SONA_V5_META_AND_POOLED_PQ_BYTES, SPARSE_ER_BANK8_WIRE_BYTES,
+    STAGE_TEMPORAL_NODE_ROUTE_BYTES, SonaV5MetaAndPooledPQWire, SparseErBank8Wire,
+    StageTemporalNodeRouteWire,
+};
 
 pub use arenas::{
     ARENA0_LITE_BYTES, ARENA1_FULL_CUMULATIVE_BYTES, ARENA2_PRO_CUMULATIVE_BYTES,
