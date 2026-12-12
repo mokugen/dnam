@@ -17,6 +17,7 @@ Every document in [docs/](index.md) has a strict engineering role separating **W
 | **3. Zero Spec-Text Parsing in Tests** | Unit, integration, and arithmetic reference tests must never parse Markdown prose from `docs/`; only the guardrail suites under `tests/` inspect `docs/` files directly. |
 | **4. Zero Duplication in Routing Docs** | Never copy equations, clamp tables, or JSON schemas into `AGENTS.md` routing maps or package `README.md` files; link directly to the canonical section anchor or cite `r[...]`. |
 | **5. Calm Engineering-Manual Prose** | Write focused 2–4 sentence prose paragraphs (`<= 650` characters) paired with crisp tables, Mermaid diagrams, and monospaced ASCII layouts—never 100–200 word bullet walls or backtick pill soup. |
+| **6. Timeless Domain-Qualified Prose** | Describe the architecture in timeless present tense using domain-qualified nouns (such as *four-stage cascade*, *anchor co-training stage*, or *step 0 initialization*); never leak bare planning labels (`Stage <A–Z>`, `Wave <N>`, `Track <X>`, `Option <X>`), ticket IDs, or historical migration commentary into `docs/specs/` (keep rationale and history in `docs/adr/` and commit bodies). |
 
 ---
 
