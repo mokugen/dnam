@@ -32,7 +32,7 @@ fn c_div(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
 }
 
 /// Inputs for analytic Gauss–Newton refinement of `L_modal` poles `(ln g_m, k_m)`.
-pub(in super::super) struct ModalPoleGnCtx<'a> {
+pub(crate) struct ModalPoleGnCtx<'a> {
     pub freqs_hz: &'a [f64],
     pub t_dense_l: &'a [[f64; 2]],
     pub t_dense_r: &'a [[f64; 2]],
@@ -169,7 +169,7 @@ fn eval_modal_and_jac_bin(
 /// Refines `L_modal` pole coordinates `(log2_fc_hz, k)` in place via exact analytic
 /// Levenberg–Marquardt Gauss–Newton steps directly on the cascade error
 /// `||(1 + T_dense + L_modal) * (1 + T_er) - H_BLA||_W^2`.
-pub(in super::super) fn refine_l_modal_poles_gn(
+pub(crate) fn refine_l_modal_poles_gn(
     biquads: &mut [LModalBiquadF64],
     ctx: &ModalPoleGnCtx<'_>,
 ) -> Result<(), TrainError> {

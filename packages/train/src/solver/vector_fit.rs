@@ -519,14 +519,36 @@ pub fn seed_v5_acoustic_and_temporal_from_audio(
     cfg: &ErbVectorFitConfig,
 ) -> Result<ErbVectorFitResult, TrainError> {
     let sr = model.sample_rate_hz;
-    let spec = estimate_erb_bla_spectrum(dry_l, dry_r, target_l, target_r, sr, cfg.num_erb_bins)?;
-    let mut fit = fit_acoustic_erb_vector_fit_with_audio(&spec, Some(dry_l), Some(target_l), cfg)?;
-
     let avail = dry_l
         .len()
         .min(dry_r.len())
         .min(target_l.len())
         .min(target_r.len());
+    // Strip the known core oversampling PDC (`16` samples in Live 2x, `2` in 1x bypass) before
+    // estimating H_BLA so Node 2's T_dense / L_modal / T_sparse_ER fit at exact zero lag relative
+    // to `u_1x[n - PDC]` / `s_core[n]`.
+    let pdc = if cfg.core_os_delay_samples.is_finite() && cfg.core_os_delay_samples > 0.0 {
+        cfg.core_os_delay_samples.round() as usize
+    } else {
+        0
+    };
+    let (dl_ac, dr_ac, tl_ac, tr_ac) = if pdc > 0 && avail > pdc + 256 {
+        (
+            &dry_l[..avail - pdc],
+            &dry_r[..avail - pdc],
+            &target_l[pdc..avail],
+            &target_r[pdc..avail],
+        )
+    } else {
+        (
+            &dry_l[..avail],
+            &dry_r[..avail],
+            &target_l[..avail],
+            &target_r[..avail],
+        )
+    };
+    let spec = estimate_erb_bla_spectrum(dl_ac, dr_ac, tl_ac, tr_ac, sr, cfg.num_erb_bins)?;
+    let mut fit = fit_acoustic_erb_vector_fit_with_audio(&spec, Some(dl_ac), Some(tl_ac), cfg)?;
     let max_lag = scaled_gcc_max_lag(avail, sr);
     let gcc = detect_gcc_phat_cepstrum_peaks(dry_l, dry_r, target_l, target_r, 0, max_lag);
     let scale_48k = 48_000.0 / sr.max(8_000.0);

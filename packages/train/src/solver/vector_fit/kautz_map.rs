@@ -16,7 +16,7 @@ use super::sk_solver::RelocatedModalPole;
 mod joint_er;
 mod pole_gn;
 pub(super) use joint_er::solve_joint_cab_and_er_gains_erb;
-pub(super) use pole_gn::{ModalPoleGnCtx, refine_l_modal_poles_gn};
+pub(crate) use pole_gn::{ModalPoleGnCtx, refine_l_modal_poles_gn};
 
 /// Evaluated AP-chained `L_modal` frequency-domain basis `(LP, BP)` across ERB bins.
 pub(super) struct ApModalBasis {
