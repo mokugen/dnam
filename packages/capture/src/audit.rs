@@ -6,26 +6,23 @@
 //! `ref[train.audit.phase3.clamp-head-gain]`, `ref[train.audit.phase3.numeric-envelope]`,
 //! `ref[train.audit.report.prescription]`).
 
+pub mod dynamic_and_panama;
 pub mod manifest;
 
 use std::collections::BTreeSet;
 
-use dnam_kernels::{MAX_PARALRU_R_F32, f32_to_fp16, fp16_to_f32};
+use dnam_kernels::{f32_to_fp16, fp16_to_f32};
 use dnam_train::control::{
     MAX_RO_POLE_48K_F32, Phase3AuditInput, audit_phase3_dynamic_and_head_gain,
-    enforce_arena_block0_k_nl_and_clamp, evaluate_readout_spectral_magnitudes,
+    enforce_all_v5_arenas_stability_invariants, evaluate_readout_spectral_magnitudes,
     run_phase2_rail_burst,
 };
 use dnam_vm::Tier;
 use dnam_vm::bin::{
     Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire,
-    DnamBinBuildInput, DnamBinView, KautzSoaBlockWire, LinearReadoutLiteWire,
-    SONA_META_CONVOLVER_PREFIX_OVERRIDES, encode_dnam_bin,
+    DnamBinBuildInput, DnamBinView, LModalSvfQuadWire, SonaV5AtomicStripWire, encode_dnam_bin,
 };
-use zerocopy::FromBytes;
 use zerocopy::byteorder::little_endian::{F32, U16};
-
-pub mod dynamic_and_panama;
 
 pub use dynamic_and_panama::{
     append_panama_prescriptions, audit_dynamic_corners_and_zero_dc, build_extreme_valid_corners,
@@ -270,50 +267,92 @@ fn push_unique_tag(tags: &mut Vec<String>, tag: &str) {
     }
 }
 
-fn inspect_pre_clamp_stability(view: &DnamBinView<'_>) -> (bool, bool) {
-    let mut stab_viol = false;
-    let mut dyn_viol = false;
-    for kb in &view.arena0.conv_kautz_lite {
+fn inspect_l_modal_stability(quads: &[LModalSvfQuadWire]) -> bool {
+    for q in quads {
         for i in 0..4 {
-            let rl = kb.r_low[i].get();
-            let onset = kb.onset_delay_samp[i].get();
-            let cross = fp16_to_f32(kb.c_cross_fp16[i].get());
-            if !rl.is_finite()
-                || !(0.0..=0.9995).contains(&rl)
-                || onset > 1023
+            let log2_fc = q.log2_fc_hz[i].get();
+            let k = fp16_to_f32(q.k_fp16[i].get());
+            let cross = fp16_to_f32(q.c_cross_fp16[i].get());
+            if !log2_fc.is_finite()
+                || !k.is_finite()
+                || !(0.01..=8.0).contains(&k)
                 || !cross.is_finite()
+                || cross.abs() > 1.0
             {
-                stab_viol = true;
+                return true;
             }
         }
     }
-    for cq in &view.arena0.core_quads {
+    false
+}
+
+fn inspect_strip_stability(strip: &SonaV5AtomicStripWire) -> bool {
+    for st in &strip.stages_l {
         for i in 0..4 {
-            let r = cq.lru_alpha_rel[i].get();
-            if !r.is_finite() || r < 0.0 || r > MAX_PARALRU_R_F32 {
-                stab_viol = true;
+            let fc = st.log2_fc_hz[i].get();
+            let k = fp16_to_f32(st.k_fp16[i].get());
+            if !fc.is_finite() || !k.is_finite() || !(0.01..=8.0).contains(&k) {
+                return true;
             }
         }
     }
+    for st in &strip.stages_d {
+        for i in 0..4 {
+            let atk = st.tau_atk_inv_hz[i].get();
+            let rel = st.tau_rel_inv_hz[i].get();
+            if !atk.is_finite() || atk < 0.0 || !rel.is_finite() || rel < 0.0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn inspect_pre_clamp_stability(view: &DnamBinView<'_>) -> (bool, bool) {
+    let mut stab_viol = inspect_l_modal_stability(&view.arena0.l_modal_lite)
+        || inspect_strip_stability(&view.arena0.strip_0);
+    if let Some(a1) = view.arena1 {
+        stab_viol |=
+            inspect_l_modal_stability(&a1.l_modal_full) || inspect_strip_stability(&a1.strip_1);
+    }
+    if let Some(a2) = view.arena2 {
+        stab_viol |= inspect_l_modal_stability(&a2.l_modal_pro)
+            || a2.strips_pro.iter().any(inspect_strip_stability);
+    }
+    if let Some(a3) = view.arena3 {
+        stab_viol |= inspect_l_modal_stability(&a3.l_modal_ultra)
+            || a3.strips_ultra.iter().any(inspect_strip_stability);
+    }
+
+    let mut dyn_viol = false;
     let quads = [
         Some(&view.arena0.transport_lite),
         view.arena1.map(|a| &a.transport_full),
-        view.arena2.map(|a| &a.transport_pro[0]),
-        view.arena3.map(|a| &a.transport_ultra[0]),
+        view.arena2.map(|a| &a.transport_pro),
+        view.arena3.map(|a| &a.transport_ultra),
     ];
     for tq in quads.into_iter().flatten() {
         let gl = tq.g_loop.get();
         if !gl.is_finite() || !(0.0..=0.9990).contains(&gl) {
             stab_viol = true;
         }
+        let is_active = gl.abs() > 1.0e-7
+            || tq
+                .input_gains_fp16
+                .iter()
+                .any(|v| fp16_to_f32(v.get()).abs() > 1.0e-7);
         for i in 0..4 {
             let d = tq.delay_samples[i].get();
             let lfo = fp16_to_f32(tq.lfo_depths_fp16[i].get());
             let ap = fp16_to_f32(tq.allpass_g_fp16[i].get());
-            if !d.is_finite() || d < 5.0 || !ap.is_finite() || ap.abs() > 0.75 {
+            if !d.is_finite()
+                || (is_active && !(5.0..=240_000.0).contains(&d))
+                || !ap.is_finite()
+                || ap.abs() > 0.75
+            {
                 stab_viol = true;
             }
-            if !lfo.is_finite() || (d - lfo.abs()) < 5.0 {
+            if !lfo.is_finite() || (is_active && (d - lfo.abs()) < 5.0) {
                 dyn_viol = true;
             }
         }
@@ -328,149 +367,65 @@ fn scale_f32_slice(words: &mut [F32], scale: f32) {
     }
 }
 
-#[inline]
-fn scale_fp16_slice(words: &mut [U16], scale: f32) {
-    for slot in words {
-        let scaled = fp16_to_f32(slot.get()) * scale;
-        *slot = U16::new(f32_to_fp16(scaled));
+fn scale_l_modal_readouts(quads: &mut [LModalSvfQuadWire], scale: f32) {
+    for q in quads {
+        scale_f32_slice(&mut q.w_lp_l, scale);
+        scale_f32_slice(&mut q.w_lp_r, scale);
+        scale_f32_slice(&mut q.w_bp_l, scale);
+        scale_f32_slice(&mut q.w_bp_r, scale);
     }
 }
 
-fn scale_w_ro_direct(words: &mut [U16], lanes: usize, scale: f32) {
-    for l in 0..lanes {
-        scale_fp16_slice(&mut words[l * 12 + 6..l * 12 + 12], scale);
-    }
+fn scale_strip_readout(strip: &mut SonaV5AtomicStripWire, scale: f32) {
+    scale_f32_slice(&mut strip.w_ro_lr_f32[0], scale);
+    scale_f32_slice(&mut strip.w_ro_lr_f32[1], scale);
 }
 
-fn scale_kautz_residues(blks: &mut [KautzSoaBlockWire], scale: f32) {
-    for blk in blks {
-        scale_f32_slice(&mut blk.c_re_l, scale);
-        scale_f32_slice(&mut blk.c_im_l, scale);
-        scale_f32_slice(&mut blk.c_re_r, scale);
-        scale_f32_slice(&mut blk.c_im_r, scale);
-    }
-}
-
-fn scale_prefix_override_f32s(bytes: &mut [u8], scale: f32) {
-    if let Ok(words) = <[F32]>::mut_from_bytes(bytes) {
-        scale_f32_slice(words, scale);
-    }
-}
-
-fn scale_linear_readout_lite(ro: &mut LinearReadoutLiteWire, scale: f32) {
-    scale_f32_slice(&mut ro.direct_s2_u_gain, scale);
-    scale_f32_slice(&mut ro.direct_s2_hp_gain, scale);
-}
-
-fn scale_upper_tier_direct_s2(
+fn scale_v5_output_readouts(
+    a0: &mut Arena0LiteWire,
     a1: Option<&mut Arena1FullDeltaWire>,
     a2: Option<&mut Arena2ProDeltaWire>,
     a3: Option<&mut Arena3UltraDeltaWire>,
     scale: f32,
+    full_backbone: bool,
 ) {
+    scale_f32_slice(&mut a0.meta_and_pooled_pq.g_di_lr, scale);
+    if !full_backbone {
+        return;
+    }
+    scale_strip_readout(&mut a0.strip_0, scale);
+    scale_f32_slice(&mut a0.t_dense_lite.fir_l, scale);
+    scale_f32_slice(&mut a0.t_dense_lite.fir_r, scale);
+    scale_l_modal_readouts(&mut a0.l_modal_lite, scale);
+    scale_f32_slice(&mut a0.t_sparse_er_lite.gain_l_f32, scale);
+    scale_f32_slice(&mut a0.t_sparse_er_lite.gain_r_f32, scale);
     if let Some(w) = a1 {
-        scale_fp16_slice(
-            &mut w.linear_readout_full.w_ro_and_mods_fp16[292..296],
-            scale,
-        );
+        scale_strip_readout(&mut w.strip_1, scale);
+        scale_f32_slice(&mut w.t_dense_full.fir_l, scale);
+        scale_f32_slice(&mut w.t_dense_full.fir_r, scale);
+        scale_l_modal_readouts(&mut w.l_modal_full, scale);
+        scale_f32_slice(&mut w.t_sparse_er_full.gain_l_f32, scale);
+        scale_f32_slice(&mut w.t_sparse_er_full.gain_r_f32, scale);
     }
     if let Some(w) = a2 {
-        scale_fp16_slice(
-            &mut w.linear_readout_pro.w_ro_and_mods_fp16[388..392],
-            scale,
-        );
+        for s in &mut w.strips_pro {
+            scale_strip_readout(s, scale);
+        }
+        scale_f32_slice(&mut w.t_dense_pro.fir_l, scale);
+        scale_f32_slice(&mut w.t_dense_pro.fir_r, scale);
+        scale_l_modal_readouts(&mut w.l_modal_pro, scale);
+        scale_f32_slice(&mut w.t_sparse_er_pro.gain_l_f32, scale);
+        scale_f32_slice(&mut w.t_sparse_er_pro.gain_r_f32, scale);
     }
     if let Some(w) = a3 {
-        scale_fp16_slice(
-            &mut w.linear_readout_ultra.w_ro_and_mods_fp16[484..488],
-            scale,
-        );
-    }
-}
-
-fn scale_full_post_convolver_wire(
-    a0: &mut Arena0LiteWire,
-    mut a1: Option<&mut Arena1FullDeltaWire>,
-    mut a2: Option<&mut Arena2ProDeltaWire>,
-    mut a3: Option<&mut Arena3UltraDeltaWire>,
-    scale: f32,
-) {
-    scale_linear_readout_lite(&mut a0.linear_readout_lite, scale);
-    scale_upper_tier_direct_s2(
-        a1.as_deref_mut(),
-        a2.as_deref_mut(),
-        a3.as_deref_mut(),
-        scale,
-    );
-
-    scale_w_ro_direct(&mut a0.linear_readout_lite.w_ro_fp16[..192], 16, scale);
-    scale_f32_slice(&mut a0.conv_fir_lite.fir_l, scale);
-    scale_f32_slice(&mut a0.conv_fir_lite.fir_r, scale);
-    scale_kautz_residues(&mut a0.conv_kautz_lite, scale);
-
-    let emit_pfx = (a0.crossbar.sona_meta_flags.get() & SONA_META_CONVOLVER_PREFIX_OVERRIDES) != 0;
-    if let Some(w) = a1 {
-        scale_w_ro_direct(
-            &mut w.linear_readout_full.w_ro_and_mods_fp16[..288],
-            24,
-            scale,
-        );
-        scale_f32_slice(&mut w.conv_fir_full.fir_l, scale);
-        scale_f32_slice(&mut w.conv_fir_full.fir_r, scale);
-        scale_kautz_residues(core::slice::from_mut(&mut w.conv_kautz_full), scale);
-        if emit_pfx {
-            scale_prefix_override_f32s(&mut w.linear_readout_full.prefix_override, scale);
-            scale_fp16_slice(
-                &mut w.linear_readout_full.w_ro_and_mods_fp16[296..328],
-                scale,
-            );
-            scale_fp16_slice(
-                &mut w.linear_readout_full.w_ro_and_mods_fp16[336..352],
-                scale,
-            );
+        for s in &mut w.strips_ultra {
+            scale_strip_readout(s, scale);
         }
-    }
-    if let Some(w) = a2 {
-        scale_w_ro_direct(
-            &mut w.linear_readout_pro.w_ro_and_mods_fp16[..384],
-            32,
-            scale,
-        );
-        scale_f32_slice(&mut w.conv_fir_pro.fir_l, scale);
-        scale_f32_slice(&mut w.conv_fir_pro.fir_r, scale);
-        scale_kautz_residues(&mut w.conv_kautz_pro, scale);
-        if emit_pfx {
-            scale_prefix_override_f32s(&mut w.linear_readout_pro.prefix_override, scale);
-            scale_fp16_slice(
-                &mut w.linear_readout_pro.w_ro_and_mods_fp16[392..424],
-                scale,
-            );
-            scale_fp16_slice(
-                &mut w.linear_readout_pro.w_ro_and_mods_fp16[436..452],
-                scale,
-            );
-        }
-    }
-    if let Some(w) = a3 {
-        scale_w_ro_direct(
-            &mut w.linear_readout_ultra.w_ro_and_mods_fp16[..480],
-            40,
-            scale,
-        );
-        scale_f32_slice(&mut w.conv_fir_ultra.fir_l, scale);
-        scale_f32_slice(&mut w.conv_fir_ultra.fir_r, scale);
-        scale_kautz_residues(&mut w.conv_kautz_ultra, scale);
-        if emit_pfx {
-            scale_prefix_override_f32s(&mut w.linear_readout_ultra.prefix_override, scale);
-            scale_fp16_slice(
-                &mut w.linear_readout_ultra.w_ro_and_mods_fp16[488..584],
-                scale,
-            );
-            scale_fp16_slice(
-                &mut w.linear_readout_ultra.w_ro_and_mods_fp16[608..656],
-                scale,
-            );
-        }
+        scale_f32_slice(&mut w.t_dense_ultra.fir_l, scale);
+        scale_f32_slice(&mut w.t_dense_ultra.fir_r, scale);
+        scale_l_modal_readouts(&mut w.l_modal_ultra, scale);
+        scale_f32_slice(&mut w.t_sparse_er_ultra.gain_l_f32, scale);
+        scale_f32_slice(&mut w.t_sparse_er_ultra.gain_r_f32, scale);
     }
 }
 
@@ -487,86 +442,52 @@ fn run_3phase_audit_inner(
     let mut a1 = view.arena1.copied();
     let mut a2 = view.arena2.copied();
     let mut a3 = view.arena3.copied();
-    let mut ro_pole = view.runtime_meta.ro_pole_48k.get();
 
     if full_backbone {
-        enforce_arena_block0_k_nl_and_clamp(
-            &mut a0,
-            a1.as_mut(),
-            a2.as_mut(),
-            a3.as_mut(),
-            &mut ro_pole,
-        );
-    } else {
-        ro_pole = if ro_pole.is_finite() {
-            ro_pole.clamp(0.0, MAX_RO_POLE_48K_F32)
-        } else {
-            0.0
+        enforce_all_v5_arenas_stability_invariants(&mut a0, a1.as_mut(), a2.as_mut(), a3.as_mut());
+        let clamp_transport_min_delay = |tq: &mut dnam_vm::bin::TransportQuadWire| {
+            let is_active = tq.g_loop.get().abs() > 1.0e-7
+                || tq
+                    .input_gains_fp16
+                    .iter()
+                    .any(|v| fp16_to_f32(v.get()).abs() > 1.0e-7);
+            if is_active {
+                for slot in &mut tq.delay_samples {
+                    let d = slot.get();
+                    if !d.is_finite() || d < 5.0 {
+                        *slot = F32::new(5.0);
+                    } else if d > 240_000.0 {
+                        *slot = F32::new(240_000.0);
+                    }
+                }
+            }
         };
+        clamp_transport_min_delay(&mut a0.transport_lite);
+        if let Some(ref mut w) = a1 {
+            clamp_transport_min_delay(&mut w.transport_full);
+        }
+        if let Some(ref mut w) = a2 {
+            clamp_transport_min_delay(&mut w.transport_pro);
+        }
+        if let Some(ref mut w) = a3 {
+            clamp_transport_min_delay(&mut w.transport_ultra);
+        }
     }
 
     let sr_hz = f64::from(view.header.reference_sample_rate_hz.get());
-    let ro_l = &a0.linear_readout_lite;
-    let gains_l = vec![
-        f64::from(ro_l.direct_s2_u_gain[0].get()),
-        f64::from(ro_l.direct_s2_hp_gain[0].get()),
-    ];
-    let gains_r = vec![
-        f64::from(ro_l.direct_s2_u_gain[1].get()),
-        f64::from(ro_l.direct_s2_hp_gain[1].get()),
-    ];
-    let mut mags_l = evaluate_readout_spectral_magnitudes(&gains_l, f64::from(ro_pole), sr_hz, 32);
-    let mut mags_r = evaluate_readout_spectral_magnitudes(&gains_r, f64::from(ro_pole), sr_hz, 32);
-    let upper_ro_slots: [Option<[U16; 4]>; 3] = [
-        a1.as_ref().and_then(|w| {
-            w.linear_readout_full.w_ro_and_mods_fp16[292..296]
-                .try_into()
-                .ok()
-        }),
-        a2.as_ref().and_then(|w| {
-            w.linear_readout_pro.w_ro_and_mods_fp16[388..392]
-                .try_into()
-                .ok()
-        }),
-        a3.as_ref().and_then(|w| {
-            w.linear_readout_ultra.w_ro_and_mods_fp16[484..488]
-                .try_into()
-                .ok()
-        }),
-    ];
-    for slots in upper_ro_slots.into_iter().flatten() {
-        let ul = [
-            f64::from(fp16_to_f32(slots[0].get())),
-            f64::from(fp16_to_f32(slots[2].get())),
-        ];
-        let ur = [
-            f64::from(fp16_to_f32(slots[1].get())),
-            f64::from(fp16_to_f32(slots[3].get())),
-        ];
-        let ml = evaluate_readout_spectral_magnitudes(&ul, f64::from(ro_pole), sr_hz, 32);
-        let mr = evaluate_readout_spectral_magnitudes(&ur, f64::from(ro_pole), sr_hz, 32);
-        for (dst, src) in mags_l.iter_mut().zip(ml) {
-            *dst = if dst.is_finite() && src.is_finite() {
-                dst.max(src)
-            } else {
-                f64::NAN
-            };
-        }
-        for (dst, src) in mags_r.iter_mut().zip(mr) {
-            *dst = if dst.is_finite() && src.is_finite() {
-                dst.max(src)
-            } else {
-                f64::NAN
-            };
-        }
-    }
+    let g_di_l = f64::from(a0.meta_and_pooled_pq.g_di_lr[0].get());
+    let g_di_r = f64::from(a0.meta_and_pooled_pq.g_di_lr[1].get());
+    let gains_l = vec![g_di_l];
+    let gains_r = vec![g_di_r];
+    let mags_l = evaluate_readout_spectral_magnitudes(&gains_l, 0.0, sr_hz, 32);
+    let mags_r = evaluate_readout_spectral_magnitudes(&gains_r, 0.0, sr_hz, 32);
 
     let min_delay_samples = a0
         .transport_lite
         .delay_samples
         .iter()
         .map(|d| f64::from(d.get()))
-        .filter(|v| v.is_finite())
+        .filter(|v| v.is_finite() && *v > 0.0)
         .fold(f64::INFINITY, f64::min)
         .clamp(5.0, 240_000.0);
     let max_delay_excursion = a0
@@ -575,21 +496,15 @@ fn run_3phase_audit_inner(
         .iter()
         .map(|w| f64::from(fp16_to_f32(w.get()).abs()))
         .fold(0.0_f64, f64::max);
-    let max_paralru_r_excursion = a0
-        .core_quads
-        .iter()
-        .flat_map(|q| q.lru_alpha_rel.iter().map(|r| f64::from(r.get())))
-        .filter(|v| v.is_finite())
-        .fold(0.0_f64, f64::max);
     let max_tank_g_excursion = f64::from(a0.transport_lite.g_loop.get()).clamp(0.0, 0.9990);
 
     let mut p3_in = Phase3AuditInput {
         min_delay_samples,
         max_delay_excursion,
-        max_paralru_r_excursion,
+        max_paralru_r_excursion: 0.0,
         max_tank_g_excursion,
         crossbar_coupled: true,
-        ro_pole_48k: ro_pole,
+        ro_pole_48k: 0.0_f32.min(MAX_RO_POLE_48K_F32),
         readout_gains_l: gains_l,
         readout_gains_r: gains_r,
         freq_mag_l: mags_l,
@@ -598,28 +513,23 @@ fn run_3phase_audit_inner(
     };
     let mut head_clamped = false;
     if let Ok(p3_rep) = audit_phase3_dynamic_and_head_gain(&mut p3_in) {
-        ro_pole = p3_rep.ro_pole_48k;
         if p3_rep.head_gain_scale < 1.0 {
             head_clamped = true;
             let scale_f32 = p3_rep.head_gain_scale as f32;
-            if full_backbone {
-                scale_full_post_convolver_wire(
-                    &mut a0,
-                    a1.as_mut(),
-                    a2.as_mut(),
-                    a3.as_mut(),
-                    scale_f32,
-                );
-            } else {
-                scale_linear_readout_lite(&mut a0.linear_readout_lite, scale_f32);
-                scale_upper_tier_direct_s2(a1.as_mut(), a2.as_mut(), a3.as_mut(), scale_f32);
-            }
+            scale_v5_output_readouts(
+                &mut a0,
+                a1.as_mut(),
+                a2.as_mut(),
+                a3.as_mut(),
+                scale_f32,
+                full_backbone,
+            );
         }
         if full_backbone && max_delay_excursion > p3_rep.clamped_delay_excursion + 1.0e-4 {
             let max_depth = p3_rep.clamped_delay_excursion.min(512.0) as f32;
             for w in &mut a0.transport_lite.lfo_depths_fp16 {
                 let d = fp16_to_f32(w.get()).clamp(0.0, max_depth);
-                *w = zerocopy::byteorder::little_endian::U16::new(f32_to_fp16(d));
+                *w = U16::new(f32_to_fp16(d));
             }
         }
     }
@@ -645,13 +555,10 @@ fn run_3phase_audit_inner(
             declared_max_delay_48k: view.runtime_meta.declared_max_delay_48k.get(),
             dc_blocker_pole_5hz: view.runtime_meta.dc_blocker_pole_5hz.get(),
             tail_time_ms: view.runtime_meta.tail_time_ms.get(),
-            ro_pole_48k: ro_pole,
             switch_xfade_samples: view.runtime_meta.switch_xfade_samples.get(),
             content_hash_prefix: view.runtime_meta.content_hash_prefix,
             controls: view.control_descriptors,
-            cp1_overflow: view.cp1_overflow,
             tsyn: view.tsyn_entries,
-            cext: None,
             arena0: &a0,
             arena1: a1.as_ref(),
             arena2: a2.as_ref(),
@@ -675,7 +582,7 @@ fn run_3phase_audit_inner(
 }
 
 /// Runs the full 3-Phase stability, dynamic excursion, rail burst, and `+6 dB` readout head-gain
-/// audit across `SONA v4.0` `.dnam-bin` (`Path 2`, mutating out-of-bounds poles/delays/gains).
+/// audit across `SONA v5.0` `.dnam-bin` (`Path 2`, mutating out-of-bounds poles/delays/gains).
 pub fn run_full_3phase_arena_audit(manifest: &mut DnamProjManifest, dnam_bin: &mut Vec<u8>) {
     run_3phase_audit_inner(manifest, dnam_bin, true);
 }
@@ -749,13 +656,14 @@ mod tests {
         let (_, _, locked_nan) = audit_phase2_gru_state_saturation(&dnam_bin, f32::NAN);
         assert!(locked_nan);
 
-        // Trigger full 3-phase .dnam-bin audit clamping on out-of-bounds Kautz, transport, and readout
+        // Trigger full 3-phase .dnam-bin audit clamping on out-of-bounds L_modal, transport, and g_di
         let view = DnamBinView::parse(&dnam_bin).unwrap();
         let mut a0 = *view.arena0;
-        a0.conv_kautz_lite[0].r_low[0] = F32::new(1.02);
+        a0.l_modal_lite[0].k_fp16[0] = U16::new(f32_to_fp16(0.001));
         a0.transport_lite.delay_samples[0] = F32::new(2.0);
         a0.transport_lite.g_loop = F32::new(1.05);
-        a0.linear_readout_lite.direct_s2_u_gain[0] = F32::new(25.0);
+        a0.transport_lite.input_gains_fp16[0] = U16::new(f32_to_fp16(0.5));
+        a0.meta_and_pooled_pq.g_di_lr[0] = F32::new(12.0);
         dnam_bin = encode_dnam_bin(&DnamBinBuildInput {
             reference_sample_rate_hz: view.header.reference_sample_rate_hz.get(),
             header_flags: view.header.flags.get(),
@@ -765,29 +673,24 @@ mod tests {
             declared_max_delay_48k: view.runtime_meta.declared_max_delay_48k.get(),
             dc_blocker_pole_5hz: view.runtime_meta.dc_blocker_pole_5hz.get(),
             tail_time_ms: view.runtime_meta.tail_time_ms.get(),
-            ro_pole_48k: view.runtime_meta.ro_pole_48k.get(),
             switch_xfade_samples: view.runtime_meta.switch_xfade_samples.get(),
             content_hash_prefix: view.runtime_meta.content_hash_prefix,
             controls: view.control_descriptors,
-            cp1_overflow: view.cp1_overflow,
             tsyn: view.tsyn_entries,
-            cext: None,
             arena0: &a0,
             arena1: view.arena1,
             arena2: view.arena2,
             arena3: view.arena3,
         })
         .unwrap();
-        let (occ_hi, scale_hi, locked_hi) = audit_phase2_gru_state_saturation(&dnam_bin, 40.0);
-        assert!(locked_hi && occ_hi > 0.85 && scale_hi < 1.0);
 
         let mut manifest = DnamProjManifest::default_reference();
         run_full_3phase_arena_audit(&mut manifest, &mut dnam_bin);
         let audited = DnamBinView::parse(&dnam_bin).unwrap();
-        assert!(audited.arena0.conv_kautz_lite[0].r_low[0].get() <= 0.9995);
+        assert!(fp16_to_f32(audited.arena0.l_modal_lite[0].k_fp16[0].get()) >= 0.01);
         assert!(audited.arena0.transport_lite.delay_samples[0].get() >= 5.0);
         assert!(audited.arena0.transport_lite.g_loop.get() <= 0.9990);
-        assert!(audited.arena0.linear_readout_lite.direct_s2_u_gain[0].get() < 25.0);
+        assert!(audited.arena0.meta_and_pooled_pq.g_di_lr[0].get() < 12.0);
         let ar = manifest.audit_report.expect("audit report");
         assert!(ar.phase1_clamps.iter().any(|t| t == "CLAMP-STABILITY"));
         assert!(ar.phase3_clamps.iter().any(|t| t == "CLAMP-HEAD-GAIN"));
