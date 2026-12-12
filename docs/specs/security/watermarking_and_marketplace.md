@@ -232,7 +232,7 @@ flowchart TD
 
 All structural parameter hashing and extraction MUST decode little-endian binary fields directly from their fixed byte offsets with strict bounds validation rather than assuming host endianness or unaligned pointer casts.
 
-For each retained tier, tier-local fingerprint extraction collects the incremental ModalConvolver component of 15 * M_tier dimensions from incremental L/R early FIR taps and 7 binary64 values per added Kautz pole pair ([convolver slice layout](../containers/dnam_binary_format.md#24-tier-local-projection--modalconvolver-slice-layout)). It canonicalizes -0.0 to +0.0 and fails closed on non-finite values, decoding `onset_delay_samp` strictly as `u16le` widened to `f64` (never binary32 bit reinterpretation over `onset_delay_samp` or `c_cross_fp16`):
+For each retained tier, tier-local fingerprint extraction collects the incremental ModalConvolver component of 15 * M_tier dimensions from incremental L/R early FIR taps and 7 binary64 values per added Kautz pole pair ([acoustic slice layout](../containers/dnam_binary_format.md#24-tier-local-projection--acoustic-slice-layout)). It canonicalizes -0.0 to +0.0 and fails closed on non-finite values, decoding `onset_delay_samp` strictly as `u16le` widened to `f64` (never binary32 bit reinterpretation over `onset_delay_samp` or `c_cross_fp16`):
 
 | Tier | Incremental `K_fir` (L/R Taps) | Added Kautz Pairs (`M_tier`) | Component Dim (`15 * M_tier`) | Cumulative Dim |
 | :--- | :---: | :---: | :---: | :---: |

@@ -2,7 +2,7 @@
 id: spec.container.proj
 title: "Single-File Cloud-Ready Project & Capture Vault Container (.dnam-proj / DNPJ)"
 status: canonical
-version: "4.0.0"
+version: "5.0.0"
 domain: containers
 rule_prefixes:
   - "r[container.proj."
@@ -17,15 +17,15 @@ requirements:
 adrs:
   - ADR-0020
   - ADR-0022
-  - ADR-0024
   - ADR-0027
+  - ADR-0030
 ---
 
 # Single-File Cloud-Ready Project & Capture Vault Container (`.dnam-proj` / `DNPJ`)
 
-This specification defines the `.dnam-proj` (`"DNPJ"`, v4.0, `"architecture": "sona"`) Project & Capture Vault Binary Format using packed little-endian 64 B-aligned binary records.
+This specification defines the `.dnam-proj` (`"DNPJ"`, v5.0, `"architecture": "sona"`) Project & Capture Vault Binary Format using packed little-endian 64 B-aligned binary records.
 
-It pairs with [dnam_binary_format.md](dnam_binary_format.md) and `DNWB` white-box pipe headers (64-byte `DNWB` Header, wire framing version 1) to fulfill [REQ-3.1–REQ-3.3, REQ-5.3, REQ-8.1, REQ-8.2, REQ-8.8](../../requirements/system_goals_and_requirements.md), [ADR-0020](../../adr/0020-modular-monorepo-and-dnam-proj-container.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [ADR-0024](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md), and [ADR-0027](../../adr/0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md).
+It pairs with [dnam_binary_format.md](dnam_binary_format.md) and `DNWB` white-box pipe headers (64-byte `DNWB` Header, wire framing version 1) to fulfill [REQ-3.1–REQ-3.3, REQ-5.3, REQ-8.1, REQ-8.2, REQ-8.8](../../requirements/system_goals_and_requirements.md), [ADR-0020](../../adr/0020-modular-monorepo-and-dnam-proj-container.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [ADR-0027](../../adr/0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md), and [ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md).
 
 ---
 
@@ -44,16 +44,16 @@ stateDiagram-v2
 
 ```text
 +===================================================================================================+
-| .dnam-proj ("DNPJ", v4.0, "sona") FRONT-LOADED 64-BYTE-ALIGNED BINARY LAYOUT                      |
+| .dnam-proj ("DNPJ", v5.0, "sona") FRONT-LOADED 64-BYTE-ALIGNED BINARY LAYOUT                      |
 +===================================================================================================+
 | [0 .. 64)                  Project Container Preamble (64 B, 64-byte aligned, little-endian)        |
-|   [0..4]    magic = "DNPJ"            | [4..6]   version_major = 4 (u16le)| [6..8] version_minor=0|
+|   [0..4]    magic = "DNPJ"            | [4..6]   version_major = 5 (u16le)| [6..8] version_minor=0|
 |   [8..12]   lifecycle_flags (u32le)   | [12..16] chunk_count (N, u32le)   | [16..24] chunk_dir_off|
 |   [24..32]  manifest_offset (u64le)   | [32..40] manifest_len (u64le)     | [40..44] header_crc32c|
 |   [44..64]  reserved = 20 zero bytes  |                                                           |
 +---------------------------------------------------------------------------------------------------+
 | [64 .. 64 + 64*N)          Chunk Directory: N x 64-byte Directory Entry (little-endian)           |
-|   [0..4]    kind FourCC ("CALB"|"SPCM"|"INPC"|"STMC"|"STAT"|"WGHT"|"AUTH")                        |
+|   [0..4]    kind FourCC ("CALB"|"SPCM"|"INPC"|"STMC"|"STAT"|"GRAS"|"WGHT"|"AUTH")                 |
 |   [4..8]    chunk_id (u32le)          | [8..12]  flags (u32le)          | [12..16] crc32c (u32le) |
 |   [16..24]  offset (64 B align u64le) | [24..32] length (exact u64le)   | [32..64] sha256 (32 B)  |
 +---------------------------------------------------------------------------------------------------+
@@ -64,8 +64,9 @@ stateDiagram-v2
 |   • SPCM (optional raw PCM stems)      Active-session lossless audio (stripped on compaction)     |
 |   • INPC (640 B INPC Header + fp32)    Shared 2.0-2.5 s (96k-120k) full-bandwidth fp32 dry capsule|
 |   • STMC (128 B STMC Header + fp32)    128 B hdr + R<=36 16 B Trajectory Windows + 4096 B + fp32  |
-|   • STAT (cached trajectories + uploU) StarCenter SONA trajectories + f64 uplo='U' fixed Gram     |
-|   • WGHT (canonical v4.0 .dnam bytes)  "sona" .dnam wrapper around embedded .dnam-bin VM (< 0.2 ms)|
+|   • STAT (block-triangular uplo='U')   StarCenter SONA v5.0 trajectories + f64 uplo='U' Gram      |
+|   • GRAS (64 B-aligned 81-D GN sum)    Per-stem 81-D Gauss-Newton GRA summary (< 10 ms re-solve)  |
+|   • WGHT (canonical v5.0 .dnam bytes)  "sona" .dnam wrapper around embedded .dnam-bin VM (< 0.2 ms)|
 |   • AUTH (128 B AUTH Record)           Creator signature ("DNPJ-PROJECT-MANIFEST-V3")             |
 +===================================================================================================+
 ```
@@ -74,15 +75,15 @@ stateDiagram-v2
 
 `r[container.proj.preamble-and-directory]`
 
-Every v4.0 `.dnam-proj` container is a declarative, code-execution-free binary file (REQ-8.8) parsed from fixed little-endian binary records with strict bounds validation.
+Every v5.0 `.dnam-proj` container is a declarative, code-execution-free binary file (REQ-8.8) parsed from fixed little-endian binary records with strict bounds validation.
 
-Parsing begins with the 64-byte Project Container Preamble at byte 0 (`magic = "DNPJ"`, `version_major = 4`, `version_minor = 0`), rejecting any mismatched version fail-fast with `UnsupportedVersion`.
+Parsing begins with the 64-byte Project Container Preamble at byte 0 (`magic = "DNPJ"`, `version_major = 5`, `version_minor = 0`), rejecting any mismatched version fail-fast with `UnsupportedVersion`.
 
 To enable single-request cloud inspection via HTTP Range (`bytes=0-65535`), `chunk_dir_offset` must equal 64 and `manifest_offset` must equal `64 + 64 * chunk_count`. Cloud clients issue a single range read to inspect all project metadata and chunk SHA-256 digests in one round-trip, issuing a second exact range read to `align64(manifest_offset + manifest_len)` only when the manifest exceeds 64 KB.
 
 The total file length, `manifest_offset`, `align64(manifest_offset + manifest_len)`, and every chunk `offset` must be exact multiples of 64 B. Checksum `header_crc32c` covers preamble bytes 0..40 concatenated with the `64 * chunk_count` directory bytes and `manifest_len` unpadded JCS manifest bytes, while padding in `[manifest_offset + manifest_len .. align64(manifest_offset + manifest_len))` must equal `0x00`.
 
-Each 64-byte Chunk Directory Entry must specify a known FourCC (`CALB`, `SPCM`, `INPC`, `STMC`, `STAT`, `WGHT`, or `AUTH`). Entries must declare contiguous ascending 64 B-aligned bounds and zeroed trailing padding to the next 64 B boundary.
+Each 64-byte Chunk Directory Entry must specify a known FourCC (`CALB`, `SPCM`, `INPC`, `STMC`, `STAT`, `GRAS`, `WGHT`, or `AUTH`). Entries must declare contiguous ascending 64 B-aligned bounds and zeroed trailing padding to the next 64 B boundary.
 
 Every chunk payload must also satisfy matching CRC-32C and SHA-256 digests over its `byte_len` bytes. Unknown `lifecycle_flags` bits, non-zero reserved bytes in `[44..64)`, truncated payloads, or digest mismatches fail fast with a validation error.
 
@@ -91,9 +92,9 @@ Every chunk payload must also satisfy matching CRC-32C and SHA-256 digests over 
 | Offset | Bytes | LE Wire Type | Field Name | Clean-Room Validation Invariant |
 | :---: | :---: | :--- | :--- | :--- |
 | 0..4 | 4 | `u8[4]` | `magic` | Exact `"DNPJ"` |
-| 4..6 | 2 | `u16le` | `version_major` | Must equal 4 |
+| 4..6 | 2 | `u16le` | `version_major` | Must equal 5 |
 | 6..8 | 2 | `u16le` | `version_minor` | Must equal 0 |
-| 8..12 | 4 | `u32le` | `lifecycle_flags` | `PROJ_FLAG_*`: `1<<0` `HAS_CALIBRATION`, `1<<1` `HAS_RAW_STEMS`, `1<<2` `HAS_CAPSULES`, `1<<3` `HAS_STAT`, `1<<4` `HAS_WGHT`, `1<<5` `HAS_AUTH`, `1<<6` `STEREO_OUT`, `1<<7` `COMPACTED_CAPSULES` (`KNOWN_MASK = 0x00FF`) |
+| 8..12 | 4 | `u32le` | `lifecycle_flags` | `PROJ_FLAG_*`: `1<<0` `HAS_CALIBRATION`, `1<<1` `HAS_RAW_STEMS`, `1<<2` `HAS_CAPSULES`, `1<<3` `HAS_STAT`, `1<<4` `HAS_WGHT`, `1<<5` `HAS_AUTH`, `1<<6` `STEREO_OUT`, `1<<7` `COMPACTED_CAPSULES`, `1<<8` `HAS_GRAS` (`KNOWN_MASK = 0x01FF`) |
 | 12..16 | 4 | `u32le` | `chunk_count` | Number of 64 B TOC records `N` (0–4,096 = `MAX_PROJ_CHUNKS`) |
 | 16..24 | 8 | `u64le` | `chunk_dir_offset` | Must equal 64 |
 | 24..32 | 8 | `u64le` | `manifest_offset` | Must equal `64 + 64 * chunk_count` |
@@ -105,8 +106,8 @@ Every chunk payload must also satisfy matching CRC-32C and SHA-256 digests over 
 
 | Offset | Bytes | LE Wire Type | Field Name | Clean-Room Validation Invariant |
 | :---: | :---: | :--- | :--- | :--- |
-| 0..4 | 4 | `u8[4]` | `fourcc` | `"CALB"`, `"SPCM"`, `"INPC"`, `"STMC"`, `"STAT"`, `"WGHT"`, or `"AUTH"` |
-| 4..8 | 4 | `u32le` | `chunk_id` | 0 for singletons (`CALB`/`INPC`/`STAT`/`WGHT`/`AUTH`); `stem_index` matching `stems_registry` for `SPCM`/`STMC` |
+| 0..4 | 4 | `u8[4]` | `fourcc` | `"CALB"`, `"SPCM"`, `"INPC"`, `"STMC"`, `"STAT"`, `"GRAS"`, `"WGHT"`, or `"AUTH"` |
+| 4..8 | 4 | `u32le` | `chunk_id` | 0 for singletons (`CALB`/`INPC`/`STAT`/`WGHT`/`AUTH`); `stem_index` matching `stems_registry` for `SPCM`/`STMC`/`GRAS` |
 | 8..12 | 4 | `u32le` | `flags` | Must equal 0 |
 | 12..16 | 4 | `u32le` | `crc32c` | Castagnoli CRC-32C over `bytes[offset..offset + byte_len]` |
 | 16..24 | 8 | `u64le` | `offset` | 64 B-aligned Region 3 offset (`(offset & 0x3F) == 0`, ascending non-overlapping) |
@@ -118,7 +119,7 @@ Every chunk payload must also satisfy matching CRC-32C and SHA-256 digests over 
 | Chunk | Offset | Bytes | LE Wire Type | Field & Invariant |
 | :--- | :---: | :---: | :--- | :--- |
 | `CALB` (64 B) | 0..4 | 4 | `u8[4]` | `magic`: ASCII `"CALB"` |
-| `CALB` | 4..6 | 2 | `u16le` | `version`: Must equal 4 |
+| `CALB` | 4..6 | 2 | `u16le` | `version`: Must equal 5 |
 | `CALB` | 6..7 | 1 | `u8` | `bit_depth_code`: 0=Int12, 1=Int16, 2=Int24, 3=Int32, 4=Float32 (> 4 rejected) |
 | `CALB` | 7..8 | 1 | `u8` | `polarity_inverted`: 0 or 1 (> 1 rejected) |
 | `CALB` | 8..12 | 4 | `u32le` | `sample_rate_device_hz`: 8,000–384,000 |
@@ -146,7 +147,7 @@ Every chunk payload must also satisfy matching CRC-32C and SHA-256 digests over 
 | `DNWB` | 28..36 | 8 | `u64le` | `payload_byte_len`: `<= MAX_DNWB_PAYLOAD_BYTES` = 64 MiB (67,108,864 B); followed by request (`u16le stem_id_len \|\| stem_id \|\| f32le[ctrl] \|\| u8[sw] \|\| f32le[ch*frames] \|\| opt. (u16le traj_count \|\| f32le[traj_count*frames]) \|\| opt. u64le[2] hold_window`) or response (`u16le stem_id_len \|\| stem_id \|\| f32le[out_ch*frames] \|\| internal_nodes`) |
 | `DNWB` | 36..64 | 28 | `u8[28]` | `reserved`: All `0x00` |
 | `DNPR` (256 B) | 0..64 | 64 | `16 × u32le` | Words 0..16: `w[0..7]` (`w[0] seq` odd=writing/even=consistent, `w[1] status\|phase<<8\|tier<<16\|permille<<20`, `w[2] step\|total<<16`, `w[3] stg_step\|stg_total<<16`, `w[4] best_loss f32`, `w[5] phase_lock_db / dyn_env_db f32`, `w[6] clamped_ctrls\|vis<<16`), `w[7..11] tier_phase_lock_db[4]` (per-tier `PhaseLock_dB` / `Dyn_env`), `w[11..15] tier_ltas_db[4]` (per-tier ERB `LTAS_max`), `w[15] = PROGRESS_MAGIC_DNPR = 0x444E_5052` |
-| `DNPR` | 64..256 | 192 | `48 × u32le` | Words 16..64: 16..32 `target_wave_i8[64]`, 32..48 `model_wave_i8[64]`, 48..56 `ltas_error_q20_i8[32]` (0.05 dB/step via `b_erb(i)` from 36 ERB bands, ±6.35 dB), 56..64 `kautz_poles_q8[16]` (`16 × (r_u8, f_u8)`) |
+| `DNPR` | 64..256 | 192 | `48 × u32le` | Words 16..64: 16..32 `target_wave_i8[64]`, 32..48 `model_wave_i8[64]`, 48..56 `ltas_error_q20_i8[32]` (0.05 dB/step via `b_erb(i)` from 36 ERB bands, ±6.35 dB), 56..64 `modal_poles_q8[16]` (`16 × (r_u8, f_u8)` from `L_modal` top-16 poles) |
 | WAV `RIFF` | 0..12 | 12 | `4+u32le+4` | `"RIFF" \|\| riff_size u32le (>= 4, <= len-8) \|\| "WAVE"`, followed by even-padded `(id[4], len u32le, body[len], opt pad0)` chunks |
 | WAV `fmt ` | 0..16+ | >= 16 | LE fields | `audio_format` (1 = PCM, 3 = IEEE Float, `0xFFFE` = `WAVE_FORMAT_EXTENSIBLE` >= 40 B, `cbSize >= 22`), `channels >= 1`, `sample_rate_hz >= 1`, `avg_bytes_per_sec == sample_rate_hz * block_align`, `block_align == channels * container_bytes`, `bits_per_sample`: Int12 (2 B via `0xFFFE`), Int16 (2 B), Int24 (3 B), Int32 (4 B), Float32 (4 B, `SubFormat` 1/3 + `KSDATAFORMAT_SUBTYPE_TAIL`) |
 | WAV `data` | 0..8+ | `4+u32le+N` | PCM/`f32le` | Must follow `fmt ` chunk; finite Float32, exact multiple of `channels * container_bytes` bytes |
@@ -155,7 +156,7 @@ Inside `DNPR` telemetry words 48..64, `ltas_error_q20_i8[32]` (bytes 192..224) p
 
 Each slot i in 0..32 maps deterministically from the 36 Glasberg–Moore ERBlet bands (0..36 across `[20 Hz, min(20,000 Hz, 0.48 f_s)]`) via integer nearest-index projection `b_erb(i) = floor((i * 35 + 15) / 31)`, spanning endpoints 0..35 monotonically and aligning 1:1 with the UI's four EQ display groups (0..8 Bass, 8..18 Mids, 18..26 Presence, 26..32 Air).
 
-Words 56..64 (bytes 224..256) encode `kautz_poles_q8[16]` as `(r_u8, f_u8)` pairs where `r_u8 = round(clamp((r - 0.5) / 0.5, 0, 1) * 255)` and `f_u8 = round(clamp(ln(clamp(theta * sr / (2 * pi), 20, 20000) / 20) / ln(1000), 0, 1) * 255)`.
+Words 56..64 (bytes 224..256) encode `modal_poles_q8[16]` mapped from `L_modal`'s top-16 `(r_u8, f_u8)` biquad poles where `r_u8 = round(clamp((r - 0.5) / 0.5, 0, 1) * 255)` and `f_u8 = round(clamp(ln(clamp(theta * sr / (2 * pi), 20, 20000) / 20) / ln(1000), 0, 1) * 255)`.
 
 ### 1.2 RFC 8785 JCS Project Manifest
 
@@ -165,8 +166,8 @@ The manifest slice at `[manifest_offset .. manifest_offset + manifest_len)` stor
 
 | Manifest Section | Required Fields | Normative Invariant |
 | :--- | :--- | :--- |
-| Envelope & Nested `base` Header | `version = "4.0.0"`, `container_kind = "dnam-proj"`, `base` (v4.0 JSON header with `base.container_kind = "dnam"`, `base.architecture = "sona"`) | Shares the exact validated v4.0 `"sona"` JSON header schema (`ref[container.dnam.jcs-header-schema]`). |
-| `project_meta`, `rig_routing` & `calibration_summary` | `project_meta.{project_id, rig_notes, updated_at}`, `rig_routing.{sample_rate_device_hz, bit_depth, input_channels, output_channels, reamp_send_channel}`, `calibration_summary` | Tracks project identity, native hardware rate (8..384 kHz), bit depth (`int12`, `int16`, `int24`, `int32`, `float32`), and 64-byte `CALB` v4 telemetry. |
+| Envelope & Nested `base` Header | `version = "5.0.0"`, `container_kind = "dnam-proj"`, `base` (v5.0 JSON header with `base.container_kind = "dnam"`, `base.architecture = "sona"`) | Shares the exact validated v5.0 `"sona"` JSON header schema (`ref[container.dnam.jcs-header-schema]`). |
+| `project_meta`, `rig_routing` & `calibration_summary` | `project_meta.{project_id, rig_notes, updated_at}`, `rig_routing.{sample_rate_device_hz, bit_depth, input_channels, output_channels, reamp_send_channel}`, `calibration_summary` | Tracks project identity, native hardware rate (8..384 kHz), bit depth (`int12`, `int16`, `int24`, `int32`, `float32`), and 64-byte `CALB` v5 telemetry. |
 | `stems_registry` | Ordered `StemRegistryEntry` list (`stem_id`, `chunk_id`, `enabled`, `is_star_center`, `controls_meta`, `provenance`, `user_metadata`, `extracted_physics`) | Binds each stem's `chunk_id` (`u16` `STMC` `stem_index`), SHA-256 dry/wet `<f4` PCM provenance, and `DNAM-GRAM-INPUT-V3` fingerprint (REQ-3.2); optional `extracted_physics` carries the 12 physical descriptor fields defined below under strict unknown-key rejection. |
 | `audit_report` & `solver_telemetry` | `audit_report` (`AuditReport`), `solver_telemetry.{active_stem_count, total_solve_ms, tier_phase_lock_db, fidelity_advisory?}` | Persists `O(P+M)` convex-hull BIBO clamps, deterministic 54-D `NW-PANAMA` recommendations inside `audit_report.prescriptions`, 4-tier PhaseLock_dB plus optional non-blocking `fidelity_advisory` (`FidelityAdvisoryReport` / `TierFidelityProfile` schema in [dnam_binary_format.md §5](dnam_binary_format.md#5-canonical-dnam-json-header-schema) and [psychoacoustic_quality_and_tiers.md §3](../architecture/psychoacoustic_quality_and_tiers.md#3-hard-safety-gates-vs-non-blocking-creator-advisory), never blocking vault export or signing) |
 
@@ -193,8 +194,8 @@ Trained and signed containers add `HAS_STAT`, `HAS_WGHT`, and `HAS_AUTH` to trac
 | Lifecycle State | Embedded Chunks | Key Behavioral Invariant |
 | :--- | :--- | :--- |
 | Active Capture | `CALB` + `SPCM` + `INPC`/`STMC` | Retains lossless raw `SPCM` stems (spanning full 8.0–12.0 s StarCenter 4-regime sequences for Pass 1 physics identification) alongside extracted condensed `INPC`/`STMC` capsules |
-| Trained Full Project | `+ STAT + WGHT` (+ optional `AUTH`) | Embeds `StarCenter` `uplo='U'` sufficient statistics (`STAT`) and certified 4-tier v4.0 `.dnam` weights (`WGHT`, wrapping the compiled `.dnam-bin` `"DNBN"` register program) |
-| Capsule Compaction | Strips `SPCM`, keeps `INPC`/`STMC`/`STAT`/`WGHT` | Requires condensed `INPC`/`STMC` whenever `stems_registry` is non-empty; preserves `PROJ_FLAG_COMPACTED_CAPSULES` across capsule edits and shrinks 16-stem stereo captures to <= 16.4 MB of capsules (~16.7 MB / <= 16.0 MiB full `.dnam-proj` with `STAT` and `WGHT`, under < 20 MB REQ-3.3) |
+| Trained Full Project | `+ STAT + GRAS + WGHT` (+ optional `AUTH`) | Embeds `StarCenter` Block-Triangular `uplo='U'` sufficient statistics (`STAT`), per-stem 81-D Gauss-Newton `GRA` summaries (`GRAS`), and certified 4-tier v5.0 `.dnam` weights (`WGHT`, wrapping the compiled `.dnam-bin` `"DNBN"` register program) |
+| Capsule Compaction | Strips `SPCM`, keeps `INPC`/`STMC`/`STAT`/`GRAS`/`WGHT` | Requires condensed `INPC`/`STMC` whenever `stems_registry` is non-empty; preserves `PROJ_FLAG_COMPACTED_CAPSULES` across capsule edits and shrinks 16-stem stereo captures to <= 16.4 MB of capsules (~16.7 MB / <= 16.0 MiB full `.dnam-proj` with `STAT`, `GRAS`, and `WGHT`, under < 20 MB REQ-3.3) |
 
 ---
 
@@ -209,7 +210,7 @@ The `INPC` chunk (`chunk_id = 0`) stores the shared 2.0–2.5 s (96,000–120,00
 | Offset | Bytes | LE Wire Type | Field Name | Clean-Room Invariant |
 | :---: | :---: | :--- | :--- | :--- |
 | 0..4 | 4 | `u8[4]` | `magic` | Exact `"INPC"` |
-| 4..6 | 2 | `u16le` | `version` | Must equal 4 |
+| 4..6 | 2 | `u16le` | `version` | Must equal 5 |
 | 6..8 | 2 | `u16le` | `channels` | 1 (mono) or 2 (stereo) |
 | 8..12 | 4 | `u32le` | `sample_rate_hz` | Must equal 48,000 |
 | 12..16 | 4 | `u32le` | `num_frames` | Coreset frame count (96,000–120,000, divisible by 16) |
@@ -233,7 +234,7 @@ Each stem s in `stems_registry` owns a dedicated STMC chunk (`chunk_id == stem_i
 | Offset | Bytes | LE Wire Type | Field Name | Clean-Room Invariant |
 | :---: | :---: | :--- | :--- | :--- |
 | 0..4 | 4 | `u8[4]` | `magic` | Exact `"STMC"` |
-| 4..6 | 2 | `u16le` | `version` | Must equal 4 |
+| 4..6 | 2 | `u16le` | `version` | Must equal 5 |
 | 6..8 | 2 | `u16le` | `stem_index` | Matches `stems_registry[*].chunk_id` |
 | 8..10 | 2 | `u16le` | `flags` | `1<<0 ENABLED`, `1<<1 STAR_CENTER`, `1<<2 MODE_A_SWEEP`, `1<<3 STEREO`, `1<<4 WET_POLARITY_INVERTED` (`KNOWN_MASK = 0x001F`) |
 | 10..12 | 2 | `u16le` | `n_windows` | Active trajectory window count `R` (1–36 = `STMC_MAX_TRAJECTORY_WINDOWS`) |
@@ -261,14 +262,16 @@ Normalized frequency `s = k / 2,048` splits `P[k]` via degree-7 Bezout polynomia
 
 Immediately after the trajectory windows, `spectral_summary_4096` (`[704..4,800)`) packs 1,024 `f32le` 2:1 averaged DFT magnitude bins `0.5 * (|X[2k]| + |X[2k+1]|) * (2 / 4,096)` for `k = 0..1,023`, and sets `total_power = sum(band_power)`.
 
-### 2.3 Tier-Ordered Upper-Triangular `StarCenter` Statistics (`STAT`)
+### 2.3 Block-Triangular `STAT` (`uplo = 'U'`) & Per-Stem 81-D `GRAS` Summaries
 
 `r[container.proj.stat-uplo-u]`
 
-The `STAT` chunk (`chunk_id = 0`) stores cached StarCenter Pass 2 SONA trajectories paired with fixed nested tier dimensions (Lite through Ultra, zero capture-time resizing) as tier-ordered column-major upper-triangular (`uplo = 'U'`) IEEE-754 float64 VarPro sufficient statistics (Lite ⊂ Full ⊂ Pro ⊂ Ultra, REQ-5.3):
+The `STAT` chunk (`chunk_id = 0`) stores cached StarCenter SONA v5.0 trajectories paired with fixed nested tier dimensions (26 / 50 / 98 / 194 active columns inside the 256-column ceiling, zero capture-time resizing) as tier-ordered column-major upper-triangular (`uplo = 'U'`) IEEE-754 float64 VarPro sufficient statistics (Lite ⊂ Full ⊂ Pro ⊂ Ultra, REQ-5.3):
 $$\mathrm{idx}(i, j) = i + \frac{j(j + 1)}{2}, \qquad 0 \le i \le j < D_T$$
 
-At active tier readout dimension $D_T$ (fixed per tier), `STAT` packs $D_T(D_T + 1) / 2$ upper-triangular `f64le` Gram entries for $\mathbf{G}_0$ starting at byte 0, followed immediately by $2 \times D_T$ `f64le` two-channel cross-correlation entries for $\mathbf{C}_0$ (`16 * D_T` bytes). Loaders verify exact tier byte size, finite `f64` values, and non-negative diagonal entries $G_{ii} \ge 0$, guaranteeing < 50 ms Path 1 Vault edits with 0-ULP StarCenter invariance.
+Block-Triangular Residual `STAT` solves each tier block sequentially against locked lower-tier weights via $\mathbf{G}_{tt}\mathbf{w}_t^* = \mathbf{c}_t - \sum_{j < t}\mathbf{G}_{tj}\mathbf{w}_j^*$ in < 0.2 ms with zero WAV re-scanning and zero lower-tier byte mutation.
+
+At active tier readout dimension $D_T$ (fixed per tier), `STAT` packs $D_T(D_T + 1) / 2$ upper-triangular `f64le` Gram entries for $\mathbf{G}_0$ starting at byte 0, followed immediately by $2 \times D_T$ `f64le` two-channel cross-correlation entries for $\mathbf{C}_0$ (`16 * D_T` bytes). Loaders verify exact tier byte size, finite `f64` values, and non-negative diagonal entries $G_{ii} \ge 0$, guaranteeing < 0.2 ms Path 1 Vault readout edits with 0-ULP StarCenter invariance.
 
 | Retained Tier (`STAT` Constant) | Dimension `D_T` | Packed `uplo='U'` `G_0` Elements (`j(j+1)/2 + i`) | `G_0` Bytes (0..) | `C_0` Bytes (`16 * D_T`) | Exact Chunk Byte Size |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -276,6 +279,8 @@ At active tier readout dimension $D_T$ (fixed per tier), `STAT` packs $D_T(D_T +
 | `PROJ_STAT_BYTES_FULL` | 128 | 8,256 (128 × 129 / 2) | 66,048 B | 2,048 B | 68,096 B (1,064 CL) |
 | `PROJ_STAT_BYTES_PRO` | 192 | 18,528 (192 × 193 / 2) | 148,224 B | 3,072 B | 151,296 B (2,364 CL) |
 | `PROJ_STAT_BYTES_ULTRA` | 256 | 32,896 (256 × 257 / 2) | 263,168 B | 4,096 B | 267,264 B (4,176 CL) |
+
+Alongside `STAT`, each active control stem optionally persists a 64 B-aligned `"GRAS"` chunk (`chunk_id == stem_index`, `PROJ_FLAG_HAS_GRAS`) storing its 81-D control-space gradient and low-rank Gauss-Newton curvature summary (`J_m^T H_m J_m` over the 81 `ControlBus` targets). Vault stem toggling or re-weighting re-solves the unified Arena 0 `GRA` hypernetwork from `"GRAS"` summaries in < 10 ms without retaining or re-scanning raw training WAV stems.
 
 ---
 
@@ -285,15 +290,15 @@ At active tier readout dimension $D_T$ (fixed per tier), `STAT` packs $D_T(D_T +
 
 `r[container.proj.wght-and-export]`
 
-Every trained v4.0 `.dnam-proj` embeds a complete, self-contained v4.0 (`"architecture": "sona"`) `.dnam` byte stream inside its `WGHT` chunk (`chunk_id = 0`), wrapping the compiled Layer 0 `.dnam-bin` (`"DNBN"`) VM register image together with the shell JCS header, security tables, and mutable trailer footer; see [dnam_binary_format.md](dnam_binary_format.md).
+Every trained v5.0 `.dnam-proj` embeds a complete, self-contained v5.0 (`"architecture": "sona"`) `.dnam` byte stream inside its `WGHT` chunk (`chunk_id = 0`), wrapping the compiled Layer 0 `.dnam-bin` (`"DNBN"`) VM register image together with the shell JCS header, security tables, and mutable trailer footer; see [dnam_binary_format.md](dnam_binary_format.md).
 
-Container assembly and validation enforce `[STAB-ZERO-DC]` invariants across Arena 0..3 (`b_head == 0.0`, resting DC <= 1e-5), rejecting non-zero DC bias payloads immediately.
+Container assembly and validation enforce `[STAB-ZERO-DC]` invariants across Arena 0..3 (`b_0 == 0.0`, resting DC <= 1e-5), rejecting non-zero DC bias payloads immediately.
 
 Runtime `.dnam` export completes in < 0.2 ms at any target tier (Lite, Full, Pro, or Ultra) with zero solver recomputation, and can also yield the bare Layer 0 `.dnam-bin` register program directly from the embedded wrapper.
 
 Export validates `DistributionPolicy` and merges mutable `presets`, `user_metadata`, `stem_user_metadata`, and `controls_schema[*].user_metadata` into the `DMU1` suffix, growing compact 48 B frames up to the 4,096 B mutable `DMU1` + `DMUE` trailer ceiling.
 
-Export then applies lossless keyless prefix truncation (`ref[container.dnam.tier-prefix]`), slicing both the shell prefix and the embedded `.dnam-bin` payload at its immutable `tier_end_offsets[t]`. This preserves self-contained 2×-calibrated 15-tap HB-FIR Arena 0 controls, 2,048 B Arena 0 `control_bus_lite` `GRA`, retained half-precision `W_ro_head`, and Lite `CP1` slices without re-signing.
+Export then applies lossless keyless prefix truncation (`ref[container.dnam.tier-prefix]`), slicing both the shell prefix and the embedded `.dnam-bin` payload at its immutable `tier_end_offsets[t]`. This preserves the unified Arena 0 D = 16 ControlBus GRA, `HB31_LIVE` 2× oversampling calibration, and single cold half-precision `W_ro_head` across all four tiers without re-signing.
 
 ### 3.2 Cryptographic Provenance Envelope (`AUTH`)
 
@@ -304,7 +309,7 @@ When signed (`PROJ_FLAG_HAS_AUTH`), the `AUTH` chunk (`chunk_id = 0`) stores an 
 | Offset / Segment | Bytes | LE Wire Type | Field & Signing Transcript |
 | :--- | :---: | :--- | :--- |
 | `AUTH` 0..4 | 4 | `u8[4]` | `magic`: Exact `"AUTH"` |
-| `AUTH` 4..6 | 2 | `u16le` | `version`: Must equal 4 |
+| `AUTH` 4..6 | 2 | `u16le` | `version`: Must equal 5 |
 | `AUTH` 6..32 | 26 | `u8[26]` | `reserved`: All 26 bytes must equal `0x00` |
 | `AUTH` 32..64 | 32 | `u8[32]` | `signer_pubkey_ed25519`: Creator Ed25519 verifying public key |
 | `AUTH` 64..128 | 64 | `u8[64]` | `signature_ed25519`: Ed25519 signature over concatenated `encode_domain_field` tuples below |

@@ -2,7 +2,7 @@
 id: spec.arch.quality
 title: "Psychoacoustic Quality Standard (8-Domain UATT & Min-Phase ERBlet) & 4-Tier Benchmarks"
 status: canonical
-version: "4.0.0"
+version: "5.0.0"
 domain: architecture
 rule_prefixes:
   - "r[qual."
@@ -21,17 +21,16 @@ requirements:
 adrs:
   - ADR-0016
   - ADR-0022
-  - ADR-0024
   - ADR-0026
   - ADR-0027
-  - ADR-0029
+  - ADR-0030
 ---
 
 # Psychoacoustic Quality Standard (8-Domain UATT & Min-Phase ERBlet) & 4-Tier Benchmarks
 
-This specification defines the **8-Domain Unified Auditory Target Fidelity (`UATT`)** evaluation framework built on a shared Paired Real-FFT and Minimum-Phase 36-band ERBlet Tight Frame, label-free repeatability baselines (`R = 3`), the governance boundary separating mandatory safety gates from strictly non-blocking creator advisories, and internal SONA v4.0 4-tier (Lite, Full, Pro, and Ultra) qualification ceilings under Core-Only 2-mode multirate rendering (`Live` and `Master`) for **Dynamic Neural Audio Modeler (DNAM)**.
+This specification defines the **8-Domain Unified Auditory Target Fidelity (`UATT`)** evaluation framework built on a shared Paired Real-FFT and Minimum-Phase 36-band ERBlet Tight Frame, label-free repeatability baselines (`R = 3`), the governance boundary separating mandatory safety gates from strictly non-blocking creator advisories, and internal SONA v5.0 4-tier (Lite, Full, Pro, and Ultra) qualification ceilings under Core-Only 2-mode multirate rendering (`Live` and `Master`) for **Dynamic Neural Audio Modeler (DNAM)**.
 
-For overarching system goals and hardware budgets, see the [system goals and requirements](../../requirements/system_goals_and_requirements.md). For perceptual design rationales and UATT-native training pipeline decisions, see [ADR-0027](../../adr/0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md) and [ADR-0029](../../adr/0029-uatt-native-trainer-architecture.md); for SONA v4.0 tier sizing, 2-mode core oversampling, and optimization budgets, see [sona_architecture.md §2.2](sona_architecture.md#22-hardware--dsp-benchmark-summary), [ADR-0024](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md), and [ADR-0026](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md).
+For overarching system goals and hardware budgets, see the [system goals and requirements](../../requirements/system_goals_and_requirements.md). For perceptual design rationales and seven-atom architecture decisions, see [ADR-0027](../../adr/0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md) and [ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md); for SONA v5.0 tier sizing, 2-mode core oversampling, and optimization budgets, see [sona_architecture.md §2.2](sona_architecture.md#22-hardware--dsp-benchmark-summary) and [ADR-0026](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md).
 
 ---
 
@@ -160,13 +159,13 @@ DNAM cleanly partitions mandatory physical/container safety enforcement from non
 
 `r[qual.tiers.benchmark-matrix]`
 
-Each compile-time fixed-capacity tier (Lite, Full, Pro, and Ultra; hardware dimensions in [sona_architecture.md §2.1](sona_architecture.md#21-lower-block-triangular-arena-hierarchy)) and output channel executes natively in Live mode (2× 15-tap HB-FIR, 7-sample PDC) and Master mode (4× 63/23-tap plus half-sample delay and Box2 quadrature, 37/31/0-sample PDC) under host-rate perimeter parity (`f_{s,vm} == f_{s,host}`).
+Each compile-time fixed-capacity tier (Lite, Full, Pro, and Ultra; 1, 2, 4, or 8 homogeneous `[L -> M -> D -> S] × 4 + L_4` strips carrying 8, 16, 32, or 64 stereo lanes; hardware dimensions in [sona_architecture.md §2.1](sona_architecture.md#21-lower-block-triangular-arena-hierarchy)) executes natively in Live mode (2× 31-tap equiripple Chebyshev `HB31_LIVE`, ±0.060 dB at <= 20 kHz, -49.2 dB at >= 28 kHz, PDC = 16 / 16 / 2 across 44.1..96 / 176.4..192 / 352.8..384 kHz) and Master mode (4× 63/23-tap plus exact `Box2` quadrature, PDC = 38 / 32 / 2) under host-rate perimeter parity (`f_{s,vm} == f_{s,host}`).
 
-Adding the `[1, 2, 2, 3]` Block-0 Matched Front SVF Pre-Bank with cold `ErSparseBank` preserves `CoreQuad[0..4]` prefix sharing (`REQ-5.1`–`REQ-5.6`), click-free switching (`REQ-5.4`), and Master parity (-74.8 dB alias floor, -37.6 dB high-gain / -42.6 dB clean / -27.2 dB 24-tone parity, `REQ-5.5`), keeping Lite hot L1D at 4,608 B (4,600 B active + 8 B pad, 72 CL, 14× = 63.00 KiB ≤ 64 KiB, `REQ-6.1`).
+Qualification is mode-matched: Lite and Full certify in `Live` 2× mode, Pro and Ultra certify in `Master` 4× mode, and single-weight `Live` ↔ `Master` passband parity stays within < 0.06 dB across 0..20 kHz (`REQ-5.5`), keeping Lite hot L1D at 3,904 B (61 CL, 16× = 61.0 KiB ≤ 64 KiB, `REQ-6.1`) with zero-latency tier switching (`REQ-5.4`).
 
-Universal internal CI qualification spans an 18-archetype black-box matrix across StarCenter and observed anchors, unseen holdouts (including -24..-36 dBFS quiet probes), continuous `MODE_A_SWEEP` trajectories, and multi-rate parity (44.1 / 48 / 96 / 192 kHz in Live 2× and Master 4×) with zero pretraining and zero archetype carve-outs (`REQ-1.9`, `REQ-2.2`, `REQ-2.5`, `REQ-5.5`):
+Universal internal CI qualification spans an 18-archetype black-box matrix across StarCenter and observed anchors, unseen holdouts (including -24..-36 dBFS quiet probes), continuous `MODE_A_SWEEP` trajectories, and multi-rate parity (44.1..384 kHz in Live 2× and Master 4×) with zero pretraining and zero archetype carve-outs (`REQ-1.9`, `REQ-2.2`, `REQ-2.5`, `REQ-5.5`):
 
-| Domain / Sub-Metric (Internal CI Ceilings) | Lite (`[1,1,1,1]` + 1 Front) | Full (`[2,2,1,1]` + 2 Front) | Pro (`[2,2,2,2]` + 2 Front) | Ultra (`[3,3,2,2]` + 3 Front) | Holdout / Topology Scope |
+| Domain / Sub-Metric (Internal CI Ceilings) | Lite (1 Strip / 8 Lanes) | Full (2 Strips / 16 Lanes) | Pro (4 Strips / 32 Lanes) | Ultra (8 Strips / 64 Lanes) | Holdout / Topology Scope |
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | **1a. Global ERB `LTAS_max` (dB)** | `<= 0.75` | `<= 0.35` | `<= 0.15` | `<= 0.10` | 1.5× on sparse holdouts |
 | **1b. Worst `L_in` Zone RMS (dB)** | `<= 1.50` | `<= 0.90` | `<= 0.50` | `<= 0.30` | Zones 0..3 (< -30 to > -6 dB) |
@@ -179,13 +178,17 @@ Universal internal CI qualification spans an 18-archetype black-box matrix acros
 | **7. Coherence-Gated `PhaseLock` (dB)** | `<= -18.0` | `<= -23.0` | `<= -30.0` | `<= -34.0` | Active iff `coh_r > 0.15` (-16..-32 dB holdouts) |
 | **8. `Subsonic / Alias_Zwicker / Ultrasonic` (dB)** | `<= 9.0` | `<= 6.0` | `<= 3.0` | `<= 1.5` | Excess above OOB / Zwicker masking |
 
-### 4.1 Internal CI Stratification & Standalone-Oracle Structural Contracts
+### 4.1 Internal CI Stratification, Coherence-Gated `UattScore` & JND Monotonicity
 
 `r[qual.tiers.stratification]`
 
-When an idealized standalone VM oracle proves that a complex rig's irreducible mathematical DOF ceiling exceeds a lower tier's global CI floor (for instance, > 5 simultaneous crossover bands or dense FDN tails exceeding Lite's 4,608 B hot budget), internal CI stratifies acceptance via a fixture-level `min_certified_tier` rather than loosening global Lite ceilings (`REQ-1.9`, `REQ-5.2`).
+When an idealized standalone VM oracle proves that a complex rig's irreducible mathematical DOF ceiling exceeds a lower tier's global CI floor (for instance, > 5 simultaneous crossover bands or dense FDN tails exceeding Lite's 3,904 B hot footprint), internal CI stratifies acceptance via a fixture-level `min_certified_tier` rather than loosening global Lite ceilings (`REQ-1.9`, `REQ-5.2`).
 
-Waiving a lower tier purely from a failed blind capture run without a standalone oracle proof is prohibited. On every tier below `min_certified_tier`, CI still enforces four non-vacuous structural contracts: (1) strict adjacent-tier monotonicity (`Ultra <= Pro <= Full <= Lite`, `REQ-5.1`), (2) `<= 0.05 LU` loudness parity (`REQ-5.4`) and Zero-DC stability, (3) coarse LTAS spectral balance integrity, and (4) a pinned oracle regression guard (`<= oracle_floor_db + margin`).
+Waiving a lower tier purely from a failed blind capture run without a standalone oracle proof is prohibited. On every adjacent tier pair (`lo -> hi`), CI enforces three conjunctive monotonicity invariants over a ceiling-normalized, fail-closed composite `UattScore` (`NaN -> +inf`):
+
+1. **No New Ceiling Breach:** Every domain satisfying `lo`'s tier ceiling remains within `hi`'s ceiling, and certified tiers satisfy `meets_reference_profile`.
+2. **Composite Non-Regression:** `UattScore(hi) <= UattScore(lo) + 1e-4`, paired with `<= 0.05 LU` loudness parity (`REQ-5.4`) and Zero-DC stability.
+3. **Per-Domain JND Guard (`hi_d <= lo_d + eps_JND,d`):** Bounds regressions to 0.05 dB (LTAS/DynEnv/Crest), 0.10 dB (ZMax), 0.25 dB (coherent PhaseLock when `coh_r > 0.15`, Subsonic/Alias/Ultrasonic), and 0.03 (Harm/Skew/Spin).
 
 ### 4.2 Qualification Floors Are Not Solver Stopping Criteria
 
@@ -193,4 +196,4 @@ Waiving a lower tier purely from a failed blind capture run without a standalone
 
 The 8-Domain UATT ceilings above (`PhaseLock` <= -18 / -23 / -30 / -34 dB, `LTAS_max` <= 0.75 / 0.35 / 0.15 / 0.10 dB, and Domains 1b–8 bounds) are minimum internal CI qualification floors, never solver stopping criteria or early-exit threshold stops (`REQ-2.1`, `REQ-5.2`).
 
-SONA maximizes per-tier perceptual fidelity inside the fixed compile-time hardware and 64 KiB L1D budgets (`ref[arch.tiers.maximize-quality-within-budget]`, [sona_architecture.md §2.2](sona_architecture.md#22-hardware--dsp-benchmark-summary)) via asymptotic diminishing-returns convergence (`|ΔUATT| < 0.01` dB/epoch across full 2.0–2.5 s capsules, 64–128-seed exploration, and continuous Kautz pole and Op-T lag polish), enforcing adjacent-tier monotone non-regression directly during wire-precision multi-tier optimization via stop-gradient monotone hinge regularization rather than post-hoc multi-stage alpha-blending cascades (`ADR-0029`).
+SONA maximizes per-tier perceptual fidelity inside the fixed compile-time hardware and 64 KiB L1D budgets (`ref[arch.tiers.maximize-quality-within-budget]`, [sona_architecture.md §2.2](sona_architecture.md#22-hardware--dsp-benchmark-summary)) via sequential wire-snapped constructive strip boosting (`Lite -> Full -> Pro -> Ultra`, locking `Tier t - 1` at `fp16` wire precision and initializing `Tier t` at `W_ro,t = 0` on the exact wire residual) paired with Block-Diagonal Empirical-Fisher L-BFGS / damped Gauss-Newton polish and end-to-end differentiable `GRA(u)` hypernetwork co-training (`ADR-0030`).
