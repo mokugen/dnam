@@ -1,35 +1,45 @@
 #![forbid(unsafe_code)]
-//! Stage D (`3-Phase Audit`, `LUFS` Inter-Tier Loudness Parity, `[STAB-ZERO-DC]` Certification &
-//! `3-Layer Buyer Watermarking`, `solver::stage_d_audit`).
+//! Stage D (`3-Phase Audit`, Mode-Matched `Live 2x` / `Master 4x` Certification, `REQ-5.5`
+//! Single-Weight `Live <-> Master` Passband Parity, Psychoacoustic-JND Monotonicity,
+//! `LUFS` Inter-Tier Loudness Parity, `[STAB-ZERO-DC]` Certification & `3-Layer Buyer Watermarking`,
+//! `solver::stage_d_audit`).
 //!
 //! Canonical References:
 //! - `docs/specs/training/webgpu_and_varpro_solver.md` (`ref[train.pipeline.host-parity-and-export]`)
+//! - `docs/specs/architecture/psychoacoustic_quality_and_tiers.md` (`ref[qual.tiers.stratification]`)
 //! - `docs/specs/security/watermarking_and_marketplace.md` (`ref[sec.watermark.reciprocal-gauge]`)
 
+mod mode_cert;
 pub mod watermark;
 
+pub use mode_cert::{
+    REQ_5_5_LIVE_MASTER_PARITY_MAX_DB, certification_offline_bounce_for_tier,
+    compute_integrated_lufs, measure_live_master_passband_parity_db,
+};
 pub use watermark::{
     BuyerWatermarkConfig, derive_buyer_gauge_params, derive_buyer_phase_seed,
-    derive_buyer_tardos_codebook, export_runtime_dnam_watermarked, extract_arena_pole_angles_16,
-    extract_arena_pole_angles_32, extract_arena_pole_angles_34,
-    identify_pole_angles_blackbox_from_audio, render_blackbox_probe_response,
+    derive_buyer_so8_gauge, derive_buyer_tardos_codebook, export_runtime_dnam_preview,
+    export_runtime_dnam_watermarked, extract_arena_pole_angles_16, extract_arena_pole_angles_32,
+    extract_arena_pole_angles_34, identify_pole_angles_blackbox_from_audio,
+    render_blackbox_probe_response,
 };
 
 use dnam_engine::schema::{DnamError, FidelityAdvisoryReport};
-use dnam_train::perceptual::{UattCertTargetCache, UattEvaluator, UattTierSummary};
-use dnam_train::{
-    Pass5EmitConfig, compute_itu_bs1770_lufs, decode_dnam_bin_to_model, run_pass5_emit_and_certify,
+use dnam_train::perceptual::{
+    UattCertTargetCache, UattEvaluator, UattTierSummary, check_uatt_adjacent_monotone,
 };
-use dnam_vm::bin::{DNBN_FLAG_STEREO_OUT, DnamBinView};
-use dnam_vm::math::DefaultMathBackend;
-use dnam_vm::{SonaVm, Tier};
+use dnam_train::{decode_dnam_bin_to_v5_model, encode_v5_model_to_dnam_bin};
+use dnam_vm::Tier;
+use dnam_vm::bin::DnamBinView;
 
+use self::mode_cert::render_vm_tier_mode;
 use crate::audit::{run_full_3phase_arena_audit, run_head_only_3phase_arena_audit};
 use crate::metrics::{build_fidelity_advisory_report, to_engine_tier_fidelity_profile};
 use crate::proj::bundle::sync_manifest_transport_delay_history;
 use crate::proj::schema::{DnamProjManifest, SolverTelemetrySummary};
 use crate::proj::verify_dnam_bin_zero_dc;
 use crate::solver::canonical_eval_warmup;
+use crate::solver::stage_a_probe::encode_v5_with_preserved_controls;
 
 const ALL_TIERS: [Tier; 4] = [Tier::Lite, Tier::Full, Tier::Pro, Tier::Ultra];
 
@@ -40,22 +50,22 @@ pub struct StageDAuditOptions {
     pub full_backbone_audit: bool,
     /// `true` on Path 2 to calibrate `<= 0.05 LU` inter-tier `tier_gain_trim` multipliers.
     pub calibrate_tier_trims: bool,
-    /// `true` to re-run `run_pass5_emit_and_certify` on the `StarCenter` backbone during Stage D.
+    /// `true` to re-run mode-matched v5.0 `StarCenter` loudness trim re-emission during Stage D.
     pub reemit_pass5_backbone: bool,
     /// `true` to cap post-Stage-B `eval_tiers_via_vm` evaluation length to `16_384` samples in fast threshold-stop mode.
     pub fast_eval_cap: bool,
 }
 
 impl StageDAuditOptions {
-    /// Path 2 full backbone audit with inter-tier loudness trim calibration and Pass-5 emission.
+    /// Path 2 full backbone audit with inter-tier loudness trim calibration and re-emission.
     pub const PATH2_FULL: Self = Self {
         full_backbone_audit: true,
         calibrate_tier_trims: true,
         reemit_pass5_backbone: true,
         fast_eval_cap: false,
     };
-    /// Path 2 full audit after Stage B already certified Pass-5 `StarCenter` trims and overrides,
-    /// avoiding post-Stage-C `tier_gain_trim` or `tier_overrides` mutations.
+    /// Path 2 full audit after Stage B already certified `StarCenter` trims,
+    /// avoiding post-Stage-C `tier_gain_trim` mutations.
     pub const PATH2_POST_STAGE_B_CERTIFIED: Self = Self {
         full_backbone_audit: true,
         calibrate_tier_trims: false,
@@ -84,10 +94,17 @@ impl StageDAuditOptions {
 pub struct StageDSolveOutput {
     /// Wall-clock Stage D execution time in milliseconds.
     pub elapsed_ms: f32,
-    /// Post-warmup `[Lite, Full, Pro, Ultra]` `StarCenter` `PhaseLock_dB` in dB.
+    /// Post-warmup `[Lite, Full, Pro, Ultra]` `StarCenter` `PhaseLock_dB` in dB
+    /// (`Lite`/`Full` rendered in `RenderMode::Live`; `Pro`/`Ultra` in `RenderMode::Master`).
     pub tier_phase_lock_db: [f32; 4],
     /// Post-warmup `[Lite, Full, Pro, Ultra]` `StarCenter` integrated loudness in LUFS.
     pub tier_lufs: [f64; 4],
+    /// Adjacent-tier psychoacoustic-JND monotonicity verdict (`check_uatt_adjacent_monotone`)
+    /// when `StarCenter` UATT summaries were evaluated (`[Lite->Full, Full->Pro, Pro->Ultra]`).
+    pub adjacent_monotone_ok: Option<bool>,
+    /// Measured single-weight `REQ-5.5` `Live 2x <-> Master 4x` passband (`0..20 kHz`) delta in dB
+    /// on the retained top tier when audio evaluation was active.
+    pub live_master_parity_db: Option<f64>,
 }
 
 #[inline]
@@ -110,36 +127,6 @@ fn elapsed_ms_since(token: Option<std::time::Instant>) -> f32 {
 #[inline]
 fn map_stage_err(err: impl core::fmt::Display) -> DnamError {
     DnamError::SchemaValidationError(format!("{err}"))
-}
-
-/// Computes ITU-R BS.1770-4 K-weighted integrated loudness in LUFS (`ref[train.pipeline.host-parity-and-export]`).
-#[must_use]
-pub fn compute_integrated_lufs(samples_lr: &[[f32; 2]], sample_rate_hz: u32) -> f64 {
-    if samples_lr.is_empty() {
-        return -120.0;
-    }
-    let sr = f64::from(sample_rate_hz.clamp(8_000, 384_000));
-    let l: Vec<f64> = samples_lr
-        .iter()
-        .map(|lr| {
-            if lr[0].is_finite() {
-                f64::from(lr[0])
-            } else {
-                0.0
-            }
-        })
-        .collect();
-    let r: Vec<f64> = samples_lr
-        .iter()
-        .map(|lr| {
-            if lr[1].is_finite() {
-                f64::from(lr[1])
-            } else {
-                0.0
-            }
-        })
-        .collect();
-    compute_itu_bs1770_lufs(&l, &r, sr, 0)
 }
 
 fn eval_rendered_phase_lock_db(
@@ -249,7 +236,7 @@ fn eval_tiers_via_vm(
         .iter()
         .map(|lr| if keep_in_r { lr[1] } else { lr[0] })
         .collect();
-    let uatt_ctx = if let Some(wet_slice) = star_wet_lr
+    let mut uatt_ctx = if let Some(wet_slice) = star_wet_lr
         && len > warmup + 8
     {
         let dry_mid: Vec<f64> = in_l[warmup..len]
@@ -272,28 +259,11 @@ fn eval_tiers_via_vm(
     } else {
         None
     };
-    let mut uatt_ctx = uatt_ctx;
+
     let mut summaries = Vec::with_capacity(4);
-    let max_t = view.retained_tier;
     for (t_idx, &tier) in ALL_TIERS.iter().enumerate() {
-        let eff_tier = if tier.index() <= max_t.index() {
-            tier
-        } else {
-            max_t
-        };
-        let mut vm =
-            SonaVm::<DefaultMathBackend>::from_view_owned(&view, eff_tier, 48_000.0, false)
-                .map_err(map_stage_err)?;
-        let lat = vm.get_latency_samples();
-        let mut pad_in_l = in_l.clone();
-        pad_in_l.resize(len + lat, 0.0);
-        let mut pad_in_r = in_r.clone();
-        pad_in_r.resize(len + lat, 0.0);
-        let (mut pad_out_l, mut pad_out_r) = (vec![0.0_f32; len + lat], vec![0.0_f32; len + lat]);
-        vm.process_block(&pad_in_l, &pad_in_r, &mut pad_out_l, &mut pad_out_r)
-            .map_err(map_stage_err)?;
-        let out_l = &pad_out_l[lat..lat + len];
-        let out_r = &pad_out_r[lat..lat + len];
+        let offline_bounce = certification_offline_bounce_for_tier(tier);
+        let (out_l, out_r) = render_vm_tier_mode(&view, tier, offline_bounce, &in_l, &in_r)?;
         let post: Vec<[f32; 2]> = out_l[warmup..]
             .iter()
             .zip(&out_r[warmup..])
@@ -314,8 +284,8 @@ fn eval_tiers_via_vm(
             summaries.push(summary);
         } else if let Some(wet_slice) = star_wet_lr {
             tier_phase_lock_db[t_idx] = eval_rendered_phase_lock_db(
-                out_l,
-                out_r,
+                &out_l,
+                &out_r,
                 Some(&dry_lr[..len]),
                 &wet_slice[..len],
                 mono_out,
@@ -324,6 +294,47 @@ fn eval_tiers_via_vm(
         }
     }
     Ok(<[UattTierSummary; 4]>::try_from(summaries).ok())
+}
+
+fn calibrate_v5_lufs_trims_in_place(
+    dnam_bin: &mut Vec<u8>,
+    dry_lr: &[[f32; 2]],
+    len: usize,
+    warmup: usize,
+    mono_out: bool,
+    dual_in: bool,
+) -> Result<(), DnamError> {
+    let mut model = decode_dnam_bin_to_v5_model(dnam_bin).map_err(map_stage_err)?;
+    model.tier_gain_trim = [1.0; 4];
+    let raw_bin = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).map_err(map_stage_err)?;
+    let raw_view = DnamBinView::parse(&raw_bin).map_err(map_stage_err)?;
+    let keep_in_r = dual_in || !mono_out;
+    let in_l: Vec<f32> = dry_lr[..len].iter().map(|lr| lr[0]).collect();
+    let in_r: Vec<f32> = dry_lr[..len]
+        .iter()
+        .map(|lr| if keep_in_r { lr[1] } else { lr[0] })
+        .collect();
+    let mut lufs = [-120.0_f64; 4];
+    for (t_idx, &tier) in ALL_TIERS.iter().enumerate() {
+        let offline_bounce = certification_offline_bounce_for_tier(tier);
+        let (out_l, out_r) = render_vm_tier_mode(&raw_view, tier, offline_bounce, &in_l, &in_r)?;
+        let post: Vec<[f32; 2]> = out_l[warmup..len]
+            .iter()
+            .zip(&out_r[warmup..len])
+            .map(|(&l, &r)| [l, if mono_out { l } else { r }])
+            .collect();
+        lufs[t_idx] = compute_integrated_lufs(&post, 48_000);
+    }
+    if lufs[3] > -100.0 {
+        for t in 0..3 {
+            if lufs[t] > -100.0 {
+                let delta_lu = (lufs[3] - lufs[t]).clamp(-12.0, 12.0);
+                model.tier_gain_trim[t] = 10.0_f64.powf(delta_lu / 20.0).clamp(0.0625, 16.0);
+            }
+        }
+    }
+    *dnam_bin = encode_v5_with_preserved_controls(&mut model, dnam_bin, mono_out, dual_in)?;
+    Ok(())
 }
 
 /// Input slices and options for [`finalize_stage_d_and_audit_with_panama_rows`].
@@ -343,10 +354,11 @@ pub struct StageDFinalizeInputs<'a> {
     pub panama_sample_rows: &'a [dnam_train::PanamaSampleRow],
 }
 
-/// Finalizes Stage D (`3-Phase Audit`, `LUFS` trim calibration on Path 2, closed-form
-/// `[CLAMP-DYNAMIC]` + 256-frame extreme-corner `[STAB-ZERO-DC]` certification, `< 10 ms` `PANAMA`
-/// corner recommendations, transport delay history synchronization, and zero-DC check)
-/// (`ref[train.pipeline.host-parity-and-export]`, `ref[train.audit.report.prescription]`).
+/// Finalizes Stage D (`3-Phase Audit`, mode-matched `Live 2x` / `Master 4x` certification, `REQ-5.5`
+/// passband parity, psychoacoustic-JND monotonicity, `LUFS` trim calibration on Path 2,
+/// closed-form `[CLAMP-DYNAMIC]` + 256-frame extreme-corner `[STAB-ZERO-DC]` certification,
+/// `< 10 ms` `PANAMA` corner recommendations, transport delay history synchronization, and zero-DC
+/// verification) (`ref[train.pipeline.host-parity-and-export]`, `ref[train.audit.report.prescription]`).
 pub fn finalize_stage_d_and_audit_with_panama_rows(
     manifest: &mut DnamProjManifest,
     dnam_bin: &mut Vec<u8>,
@@ -359,11 +371,10 @@ pub fn finalize_stage_d_and_audit_with_panama_rows(
     let audit_opts = inputs.audit_opts;
     let panama_sample_rows = inputs.panama_sample_rows;
 
-    let view_pre = DnamBinView::parse(dnam_bin).map_err(|_| DnamError::BufferTooSmall {
+    let _view_pre = DnamBinView::parse(dnam_bin).map_err(|_| DnamError::BufferTooSmall {
         expected: 128,
         actual: dnam_bin.len(),
     })?;
-    let prev_stereo = (view_pre.header.flags.get() & DNBN_FLAG_STEREO_OUT) != 0;
     let timer = now_ms_token();
 
     if audit_opts.full_backbone_audit {
@@ -376,95 +387,62 @@ pub fn finalize_stage_d_and_audit_with_panama_rows(
     let dual_in = manifest.base.io_config.inputs >= 2;
     let raw_n_eval = star_wet_lr.map_or(dry_lr.len(), |w| dry_lr.len().min(w.len()));
     let n_eval = crate::solver::resolve_eval_active_len(manifest, dry_lr, star_wet_lr, raw_n_eval);
-    let warmup = canonical_eval_warmup(n_eval).min(n_eval.saturating_sub(1));
+    let eval_len = if audit_opts.fast_eval_cap {
+        n_eval.min(16_384)
+    } else {
+        n_eval
+    };
+    let eval_warmup = canonical_eval_warmup(eval_len).min(eval_len.saturating_sub(1));
+
+    if audit_opts.reemit_pass5_backbone
+        && audit_opts.calibrate_tier_trims
+        && star_wet_lr.is_some()
+        && eval_len > eval_warmup + 8
+    {
+        calibrate_v5_lufs_trims_in_place(
+            dnam_bin,
+            dry_lr,
+            eval_len,
+            eval_warmup,
+            mono_out,
+            dual_in,
+        )?;
+    }
 
     let mut tier_lufs = [-120.0_f64; 4];
     let mut tier_phase_lock_db = fallback_phase_lock.unwrap_or([0.0; 4]);
-    let mut uatt_summaries: Option<[UattTierSummary; 4]> = None;
-
-    if audit_opts.reemit_pass5_backbone
-        && let Some(wet_slice) = star_wet_lr
-        && n_eval > warmup + 8
-    {
-        let mut model = decode_dnam_bin_to_model(dnam_bin).map_err(map_stage_err)?;
-        let keep_in_r = dual_in || !mono_out;
-        let in_l: Vec<f64> = dry_lr[..n_eval].iter().map(|lr| f64::from(lr[0])).collect();
-        let in_r: Vec<f64> = dry_lr[..n_eval]
-            .iter()
-            .map(|lr| f64::from(if keep_in_r { lr[1] } else { lr[0] }))
-            .collect();
-        let tgt_l: Vec<f64> = wet_slice[..n_eval]
-            .iter()
-            .map(|lr| f64::from(lr[0]))
-            .collect();
-        let tgt_r: Vec<f64> = wet_slice[..n_eval]
-            .iter()
-            .map(|lr| f64::from(if mono_out { lr[0] } else { lr[1] }))
-            .collect();
-
-        let emit_cfg = Pass5EmitConfig {
-            stereo_out: prev_stereo,
-            single_input: !dual_in && !prev_stereo,
-            calibrate_lufs_trims: audit_opts.calibrate_tier_trims,
-            ..Default::default()
-        };
-        let res =
-            run_pass5_emit_and_certify(&mut model, &in_l, &in_r, &tgt_l, &tgt_r, warmup, emit_cfg)
-                .map_err(map_stage_err)?;
-        *dnam_bin = res.dnam_bin;
-        tier_lufs = res.tier_lufs;
-        for (t, rep) in res.tier_reports.iter().enumerate() {
-            tier_phase_lock_db[t] = rep.phase_lock_db as f32;
-        }
-        let dry_mid: Vec<f64> = in_l[warmup..n_eval]
-            .iter()
-            .zip(&in_r[warmup..n_eval])
-            .map(|(&l, &r)| 0.5 * (l + r))
-            .collect();
-        let eval = UattEvaluator::new(
-            &dry_mid,
-            &tgt_l[warmup..n_eval],
-            &tgt_r[warmup..n_eval],
-            48_000.0,
-            0.0,
-            !mono_out,
-        )
-        .map_err(map_stage_err)?;
-        let mut ws = eval.new_workspace();
-        let mut tier_vec = Vec::with_capacity(4);
-        for (t_idx, &tier) in ALL_TIERS.iter().enumerate() {
-            let (ref ml, ref mr) = res.vm_renders[t_idx];
-            let end = ml.len().min(mr.len()).min(n_eval);
-            let s = eval
-                .evaluate_with_workspace(tier, &ml[warmup..end], &mr[warmup..end], false, &mut ws)
-                .map_err(map_stage_err)?;
-            tier_phase_lock_db[t_idx] = s.domains.phase_lock_db as f32;
-            tier_vec.push(s);
-        }
-        uatt_summaries = <[UattTierSummary; 4]>::try_from(tier_vec).ok();
+    let uatt_summaries: Option<[UattTierSummary; 4]> = if eval_len > eval_warmup + 8 {
+        eval_tiers_via_vm(
+            dnam_bin,
+            &VmEvalInputs {
+                dry_lr,
+                star_wet_lr,
+                len: eval_len,
+                warmup: eval_warmup,
+                mono_out,
+                dual_in,
+            },
+            &mut tier_lufs,
+            &mut tier_phase_lock_db,
+        )?
     } else {
-        let eval_len = if audit_opts.fast_eval_cap {
-            n_eval.min(16_384)
-        } else {
-            n_eval
-        };
-        let eval_warmup = canonical_eval_warmup(eval_len).min(eval_len.saturating_sub(1));
-        if eval_len > eval_warmup + 8 {
-            uatt_summaries = eval_tiers_via_vm(
-                dnam_bin,
-                &VmEvalInputs {
-                    dry_lr,
-                    star_wet_lr,
-                    len: eval_len,
-                    warmup: eval_warmup,
-                    mono_out,
-                    dual_in,
-                },
-                &mut tier_lufs,
-                &mut tier_phase_lock_db,
-            )?;
-        }
-    }
+        None
+    };
+
+    let live_master_parity_db = if eval_len > eval_warmup + 8 {
+        let ref_tier = DnamBinView::parse(dnam_bin)
+            .map_err(map_stage_err)?
+            .retained_tier;
+        Some(measure_live_master_passband_parity_db(
+            dnam_bin,
+            ref_tier,
+            &dry_lr[..eval_len],
+            mono_out,
+            dual_in,
+        )?)
+    } else {
+        None
+    };
 
     crate::audit::audit_dynamic_corners_and_zero_dc(
         manifest,
@@ -474,6 +452,8 @@ pub fn finalize_stage_d_and_audit_with_panama_rows(
     let _ = crate::audit::append_panama_prescriptions(manifest, dnam_bin, panama_sample_rows)?;
     sync_manifest_transport_delay_history(&mut manifest.base, dnam_bin);
     verify_dnam_bin_zero_dc(dnam_bin)?;
+
+    let adjacent_monotone_ok = uatt_summaries.as_ref().map(check_uatt_adjacent_monotone);
 
     let fidelity_advisory: Option<FidelityAdvisoryReport> =
         if let Some(ref summaries) = uatt_summaries {
@@ -506,6 +486,8 @@ pub fn finalize_stage_d_and_audit_with_panama_rows(
         elapsed_ms: stage_d_ms,
         tier_phase_lock_db,
         tier_lufs,
+        adjacent_monotone_ok,
+        live_master_parity_db,
     })
 }
 
@@ -541,8 +523,13 @@ mod tests {
     use std::f64::consts::TAU;
 
     #[test]
-    fn test_lufs_and_stage_d_audit_path1_vs_path2() {
+    fn test_lufs_mode_matched_parity_and_stage_d_path1_vs_path2() {
         assert_eq!(compute_integrated_lufs(&[], 48_000), -120.0);
+        assert!(!certification_offline_bounce_for_tier(Tier::Lite));
+        assert!(!certification_offline_bounce_for_tier(Tier::Full));
+        assert!(certification_offline_bounce_for_tier(Tier::Pro));
+        assert!(certification_offline_bounce_for_tier(Tier::Ultra));
+
         let n = 24_000usize; // 0.5 s > 400 ms BS.1770 gating window
         let tone: Vec<[f32; 2]> = (0..n)
             .map(|i| {
@@ -559,14 +546,20 @@ mod tests {
         let d_out = finalize_stage_d_and_audit(
             &mut manifest,
             &mut dnam_bin,
-            &tone[..2_048],
-            Some(&tone[..2_048]),
+            &tone[..4_096],
+            Some(&tone[..4_096]),
             None,
             1.5,
             StageDAuditOptions::PATH2_FULL,
         )
         .expect("stage d path 2 should succeed");
         assert!(d_out.tier_lufs.iter().all(|v| v.is_finite()));
+        assert!(d_out.adjacent_monotone_ok.is_some());
+        let parity_db = d_out.live_master_parity_db.expect("Live/Master parity");
+        assert!(
+            parity_db < REQ_5_5_LIVE_MASTER_PARITY_MAX_DB,
+            "neutral v5 passband parity must be < 0.06 dB, got {parity_db:.5} dB"
+        );
         assert!(manifest.solver_telemetry.is_some());
 
         let head_only = finalize_stage_d_and_audit(
@@ -652,7 +645,6 @@ mod tests {
                 [s, s]
             })
             .collect();
-        // Intentionally strongly altered target so the neutral model misses reference thresholds.
         let mismatched_wet: Vec<[f32; 2]> = (0..n)
             .map(|i| {
                 let t = (i as f64) / 48_000.0;
