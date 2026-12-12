@@ -25,7 +25,7 @@ use dnam_fixtures::{
     PotTaperAndSwitchDecorator, ScratchyPotAndSteppedAttenuatorDecorator, SpringChirpDecorator,
     TaperCurveKind, TubeThermalHysteresisDecorator,
 };
-use dnam_train::{Pass5EmitConfig, SonaModelF64, encode_model_to_dnam_bin};
+use dnam_train::{SonaV5ModelF64, encode_v5_model_to_dnam_bin};
 use dnam_vm::math::DefaultMathBackend;
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
@@ -588,9 +588,8 @@ fn test_all_12_chains_14_decorators_trajectories_freeze_4ch_and_sidechain_key() 
 fn test_trainer_multi_sample_rate_and_5_bit_depth_device_certification() {
     // 1. Multi-sample-rate (44.1 / 48 / 88.2 / 96 / 192 kHz) across Fixtures, DnamEngine, SpiceRunner & FaustRunner
     let mut hdr = DnamJsonHeader::default_reference();
-    let mut model = SonaModelF64::new(48_000.0);
-    model.ro_pole_48k = 0.9993;
-    let dbin = encode_model_to_dnam_bin(&model, Pass5EmitConfig::default()).unwrap();
+    let model = SonaV5ModelF64::new(48_000.0);
+    let dbin = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).unwrap();
     let container = build_dnam_container_from_dnam_bin(&mut hdr, &dbin).unwrap();
     let mut dnam_target =
         DnamEngine::<DefaultMathBackend>::from_bytes(&container, Tier::Lite, 48_000).unwrap();

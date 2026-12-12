@@ -7,7 +7,9 @@ use dnam_capture::metrics::certification::universal::{
 use dnam_capture::metrics::repeatability::TargetRepeatabilityProfile;
 use dnam_capture::metrics::{MAX_TIER_LOUDNESS_STEP_LU, UattSummary, check_uatt_adjacent_monotone};
 use dnam_capture::proj::bundle::export_runtime_dnam;
-use dnam_capture::solver::{ComputeBackendPreference, compute_integrated_lufs};
+use dnam_capture::solver::{
+    ComputeBackendPreference, certification_offline_bounce_for_tier, compute_integrated_lufs,
+};
 use dnam_engine::schema::DnamError;
 use dnam_engine::{DnamEngine, Tier};
 use dnam_vm::math::DefaultMathBackend;
@@ -98,6 +100,7 @@ pub(crate) fn render_dnam_tiers(
     for (t_idx, &tier) in ALL_TIERS.iter().enumerate() {
         let tier_dnam = export_runtime_dnam(proj_bytes, Some(tier))?;
         let mut eng = DnamEngine::<DefaultMathBackend>::from_bytes_owned(&tier_dnam, tier, 48_000)?;
+        eng.set_offline_bounce(certification_offline_bounce_for_tier(tier));
         eng.reset_to_dc_equilibrium();
         for (p, &v) in ctrls.iter().enumerate() {
             eng.set_control_immediate(p, v);

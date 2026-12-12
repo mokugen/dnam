@@ -8,10 +8,10 @@
 use std::collections::BTreeMap;
 
 use dnam_capture::proj::{DnamProjManifest, DnamProjView, ProjChunkKind};
-use dnam_capture::solver::SolverQualityMode;
+use dnam_capture::solver::{SolverOptions, SolverQualityMode};
 use dnam_capture::stimulus::{
     AdaptiveTrainingOptions, BatchStimulusOptions, TopologyProbeMode, generate_stimulus_batch,
-    run_live_null_test_and_autopatch, solve_from_responses, train_adaptive_target,
+    run_live_null_test_and_autopatch, solve_from_responses_with_options, train_adaptive_target,
 };
 use dnam_capture::{DistillationTarget, StemResponse, StemStimulus};
 use dnam_engine::provenance::DefaultCryptoProvider;
@@ -116,7 +116,13 @@ fn test_live_null_test_stereo_out2_sensitivity_stat_preservation_and_nonstationa
             stereo_resp(&s.stem_id, 48_000, half.clone(), half)
         })
         .collect();
-    let solved = solve_from_responses(manifest, &[(&batch, &resps)], None).unwrap();
+    let solved = solve_from_responses_with_options(
+        manifest,
+        &[(&batch, &resps)],
+        None,
+        SolverOptions::fast_threshold_stop(),
+    )
+    .unwrap();
 
     let crypto = DefaultCryptoProvider::default();
     let view_before = DnamProjView::from_bytes(&solved.proj_bytes, &crypto).unwrap();
@@ -191,7 +197,13 @@ fn test_live_null_test_stereo_out2_sensitivity_stat_preservation_and_nonstationa
         96_000,
         b96.stems[0].in_1.iter().map(|&x| 0.4 * x).collect(),
     )];
-    let s96 = solve_from_responses(m96, &[(&b96, &r96)], None).unwrap();
+    let s96 = solve_from_responses_with_options(
+        m96,
+        &[(&b96, &r96)],
+        None,
+        SolverOptions::fast_threshold_stop(),
+    )
+    .unwrap();
     let mut t96 = StereoRightMismatchTarget {
         ref_dnam: s96.runtime_dnam_bytes,
         seen_sample_rates: Vec::new(),

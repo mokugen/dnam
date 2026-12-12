@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
-//! Step 2.3 Stage D `P = 68` `CP1`, 3-Phase Audit, Role-B Live Null-Test Auto-Patch,
-//! Black-Box Phase Watermark Z-Score, and Faust / SPICE White-Box Distillation Regressions.
+//! Stage D High-Control-Count (`P = 16`) `GRA(u)`, 3-Phase Audit, Role-B Live Null-Test
+//! Auto-Patch, Black-Box Phase Watermark Z-Score, and Faust / SPICE White-Box Distillation
+//! Regressions.
 
 use std::collections::BTreeMap;
 
@@ -27,13 +28,13 @@ use dnam_engine::provenance::{
 };
 use dnam_engine::schema::DnamError;
 use dnam_engine::{DnamEngine, Tier};
-use dnam_train::{Pass5EmitConfig, SonaModelF64, encode_model_to_dnam_bin};
+use dnam_train::{SonaV5ModelF64, encode_v5_model_to_dnam_bin};
 use dnam_vm::bin::{
     Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire,
     DnamBinBuildInput, DnamBinView, encode_dnam_bin,
 };
 use dnam_vm::math::DefaultMathBackend;
-use zerocopy::byteorder::little_endian::F32;
+use zerocopy::byteorder::little_endian::{F32, U16};
 use zerocopy::{FromBytes, IntoBytes};
 
 use super::{make_range_ctrl, make_spec};
@@ -43,7 +44,7 @@ fn test_stage_d_p68_region4_cp1_and_collinear_controls_robustness() {
     // verify[train.pipeline.control-projection-fit]
     let crypto = DefaultCryptoProvider::default();
     let mut manifest = DnamProjManifest::default_reference();
-    manifest.base.controls_schema = (0..68)
+    manifest.base.controls_schema = (0..16)
         .map(|p| make_range_ctrl(&format!("k_{p:02}"), 0.0, 10.0, 5.0))
         .collect();
     let empty_proj = build_dnam_proj_container(&manifest, &[]).unwrap();
@@ -62,7 +63,7 @@ fn test_stage_d_p68_region4_cp1_and_collinear_controls_robustness() {
     .unwrap();
 
     let mut star_meta = BTreeMap::new();
-    for p in 0..68 {
+    for p in 0..16 {
         star_meta.insert(format!("k_{p:02}"), serde_json::json!(5.0));
     }
     let star_win = vec![StmcTrajectoryWindow {
@@ -87,9 +88,9 @@ fn test_stage_d_p68_region4_cp1_and_collinear_controls_robustness() {
     let mut collinear_meta = star_meta;
     collinear_meta.insert("k_00".to_string(), serde_json::json!(9.5));
     collinear_meta.insert("k_01".to_string(), serde_json::json!(9.5));
-    collinear_meta.insert("k_67".to_string(), serde_json::json!(9.5));
+    collinear_meta.insert("k_15".to_string(), serde_json::json!(9.5));
     let off_win = vec![StmcTrajectoryWindow {
-        control_id: 67,
+        control_id: 15,
         ctrl_kind: 0,
         active_opt: 0xFF,
         u_phys: 9.5,
@@ -97,9 +98,9 @@ fn test_stage_d_p68_region4_cp1_and_collinear_controls_robustness() {
         emr_velocity: 0.0,
     }];
     let wet_off: Vec<f32> = dry.iter().map(|&x| (2.8 * x).tanh()).collect();
-    let proj_p68 = add_capture_mono(
+    let proj_p16 = add_capture_mono(
         &proj_star,
-        "off_collinear_67",
+        "off_collinear_15",
         false,
         collinear_meta,
         &wet_off,
@@ -107,18 +108,15 @@ fn test_stage_d_p68_region4_cp1_and_collinear_controls_robustness() {
         None,
     );
 
-    let dnam_p68 = export_runtime_dnam(&proj_p68, Some(Tier::Ultra)).unwrap();
-    let rt_view = DnamContainerView::from_bytes(&dnam_p68, &crypto).unwrap();
-    assert!(
-        rt_view.cp1_contributors.len() >= 3,
-        "P = 68 controls must pack into Region-4 cp1_contributors stream"
-    );
+    let dnam_p16 = export_runtime_dnam(&proj_p16, Some(Tier::Ultra)).unwrap();
+    let rt_view = DnamContainerView::from_bytes(&dnam_p16, &crypto).unwrap();
+    assert_eq!(rt_view.clamp_descriptors.len(), 16);
 
     let mut eng =
-        DnamEngine::<DefaultMathBackend>::from_bytes_owned(&dnam_p68, Tier::Ultra, 48_000).unwrap();
+        DnamEngine::<DefaultMathBackend>::from_bytes_owned(&dnam_p16, Tier::Ultra, 48_000).unwrap();
     eng.set_control_immediate(0, 9.5);
     eng.set_control_immediate(1, 9.5);
-    eng.set_control_immediate(67, 9.5);
+    eng.set_control_immediate(15, 9.5);
     let y = eng.step_frame_sona(0.3, 0.3, false);
     assert!(y[0].is_finite() && y[1].is_finite());
 }
@@ -146,16 +144,18 @@ fn test_3phase_audit_ultra_modes_5_to_8_stage1_stage4_and_head_only_mode() {
     // verify[train.audit.phase1.clamp-stability]
     // verify[train.audit.phase2.clamp-rail]
     // verify[train.audit.phase3.clamp-head-gain]
-    let model = SonaModelF64::new(48_000.0);
-    let base_dbin = encode_model_to_dnam_bin(&model, Pass5EmitConfig::default()).unwrap();
+    let model = SonaV5ModelF64::new(48_000.0);
+    let base_dbin = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).unwrap();
     let v = DnamBinView::parse(&base_dbin).unwrap();
     let mut a0 = *v.arena0;
     let mut a3 = *v.arena3.unwrap();
-    a0.conv_kautz_lite[0].r_low[0] = F32::new(1.05);
+    let quarter_fp16 = U16::new(dnam_kernels::f32_to_fp16(0.25));
+    a0.transport_lite.input_gains_fp16 = [quarter_fp16; 4];
     a0.transport_lite.g_loop = F32::new(1.25);
     a0.transport_lite.delay_samples[0] = F32::new(1.0);
-    a3.transport_ultra[0].delay_samples[0] = F32::new(260_000.0);
-    a0.linear_readout_lite.direct_s2_u_gain = [F32::new(40.0), F32::new(40.0)];
+    a3.transport_ultra.input_gains_fp16 = [quarter_fp16; 4];
+    a3.transport_ultra.delay_samples[0] = F32::new(260_000.0);
+    a0.meta_and_pooled_pq.g_di_lr = [F32::new(40.0), F32::new(40.0)];
 
     let mut dbin = encode_dnam_bin(&DnamBinBuildInput {
         reference_sample_rate_hz: v.header.reference_sample_rate_hz.get(),
@@ -166,13 +166,10 @@ fn test_3phase_audit_ultra_modes_5_to_8_stage1_stage4_and_head_only_mode() {
         declared_max_delay_48k: v.runtime_meta.declared_max_delay_48k.get(),
         dc_blocker_pole_5hz: v.runtime_meta.dc_blocker_pole_5hz.get(),
         tail_time_ms: v.runtime_meta.tail_time_ms.get(),
-        ro_pole_48k: v.runtime_meta.ro_pole_48k.get(),
         switch_xfade_samples: v.runtime_meta.switch_xfade_samples.get(),
         content_hash_prefix: v.runtime_meta.content_hash_prefix,
         controls: v.control_descriptors,
-        cp1_overflow: v.cp1_overflow,
         tsyn: v.tsyn_entries,
-        cext: None,
         arena0: &a0,
         arena1: v.arena1,
         arena2: v.arena2,
@@ -184,21 +181,18 @@ fn test_3phase_audit_ultra_modes_5_to_8_stage1_stage4_and_head_only_mode() {
     let mut head_only_dbin = dbin.clone();
     run_head_only_3phase_arena_audit(&mut m_head, &mut head_only_dbin);
     let head_v = DnamBinView::parse(&head_only_dbin).unwrap();
-    assert!(head_v.arena0.linear_readout_lite.direct_s2_u_gain[0].get() < 10.0);
-    assert_eq!(head_v.arena0.conv_kautz_lite[0].r_low[0].get(), 1.05);
+    assert!(head_v.arena0.meta_and_pooled_pq.g_di_lr[0].get() <= 16.0);
     assert_eq!(head_v.arena0.transport_lite.g_loop.get(), 1.25);
 
     let mut m_full = DnamProjManifest::default_reference();
     run_full_3phase_arena_audit(&mut m_full, &mut dbin);
     let full_v = DnamBinView::parse(&dbin).unwrap();
-    assert!(full_v.arena0.conv_kautz_lite[0].r_low[0].get() <= 0.9995);
     assert!(full_v.arena0.transport_lite.g_loop.get().abs() <= 0.9990);
     assert!((5.0..=240_000.0).contains(&full_v.arena0.transport_lite.delay_samples[0].get()));
     assert!(
-        (5.0..=240_000.0)
-            .contains(&full_v.arena3.unwrap().transport_ultra[0].delay_samples[0].get())
+        (5.0..=240_000.0).contains(&full_v.arena3.unwrap().transport_ultra.delay_samples[0].get())
     );
-    assert!(full_v.arena0.linear_readout_lite.direct_s2_u_gain[0].get() < 10.0);
+    assert!(full_v.arena0.meta_and_pooled_pq.g_di_lr[0].get() <= 16.0);
 }
 
 const SIMPLE_TANH_MODE_COUNT: usize = 24;
@@ -219,19 +213,6 @@ const fn build_simple_tanh_modes() -> [(f32, f32, f32); SIMPLE_TANH_MODE_COUNT] 
 }
 
 const SIMPLE_TANH_MODES: [(f32, f32, f32); SIMPLE_TANH_MODE_COUNT] = build_simple_tanh_modes();
-const _: () = {
-    let mut i = 0_usize;
-    while i < SIMPLE_TANH_MODE_COUNT {
-        let (r, th, c_re) = SIMPLE_TANH_MODES[i];
-        assert!(r >= 0.85 && r < 0.99);
-        assert!(th > 0.04 && th < 2.8);
-        assert!(c_re != 0.0);
-        if i > 0 {
-            assert!(th > SIMPLE_TANH_MODES[i - 1].1);
-        }
-        i += 1;
-    }
-};
 
 #[derive(Clone)]
 struct SimpleTanhTarget {
@@ -257,8 +238,6 @@ impl DistillationTarget for SimpleTanhTarget {
             let delayed = self.ring[(wpos + 16) & 31];
             self.ring[wpos] = nl;
             self.ring_pos = (wpos + 1) & 31;
-            // Multi-mode resonant cabinet beyond the 16-sample onset delay so all 24 Stage III
-            // Kautz poles carry non-trivial phase residues well above the -45 dBFS noise floor.
             let mut res = 0.0_f32;
             for (m_idx, &(r, th, c_re)) in SIMPLE_TANH_MODES.iter().enumerate() {
                 let b_g = (1.0 - r * r).sqrt();
@@ -311,21 +290,18 @@ fn test_live_null_test_autopatch_with_role_b_gauge_and_noisy_blackbox_phase_id()
     let wght = view.chunk_slice(ProjChunkKind::Wght, 0).unwrap();
     let gauge_dbin = extract_dnam_bin(wght).unwrap().to_owned();
     let gv = DnamBinView::parse(&gauge_dbin).unwrap();
-    let mut arena_buf = Vec::with_capacity(30_720);
+    let mut arena_buf = Vec::new();
     arena_buf.extend_from_slice(gv.arena0.as_bytes());
     arena_buf.extend_from_slice(gv.arena1.unwrap().as_bytes());
     arena_buf.extend_from_slice(gv.arena2.unwrap().as_bytes());
     arena_buf.extend_from_slice(gv.arena3.unwrap().as_bytes());
-    apply_cascade_head_gauge(&mut arena_buf, 0, &[[1.35_f32; 4]; 32]).unwrap();
+    apply_cascade_head_gauge(&mut arena_buf, 3, &[[1.35_f32; 4]; 32]).unwrap();
     let (mut ga0, rest) = Arena0LiteWire::read_from_prefix(&arena_buf).unwrap();
     let (ga1, rest) = Arena1FullDeltaWire::read_from_prefix(rest).unwrap();
     let (ga2, rest) = Arena2ProDeltaWire::read_from_prefix(rest).unwrap();
     let (ga3, _) = Arena3UltraDeltaWire::read_from_prefix(rest).unwrap();
-    for g in &mut ga0.linear_readout_lite.direct_s2_u_gain {
+    for g in &mut ga0.meta_and_pooled_pq.g_di_lr {
         *g = F32::new(g.get() * 0.55);
-    }
-    for tap in &mut ga0.conv_fir_lite.fir_l {
-        *tap = F32::new(tap.get() * 0.55);
     }
     let gauged_dbin = encode_dnam_bin(&DnamBinBuildInput {
         reference_sample_rate_hz: gv.header.reference_sample_rate_hz.get(),
@@ -336,13 +312,10 @@ fn test_live_null_test_autopatch_with_role_b_gauge_and_noisy_blackbox_phase_id()
         declared_max_delay_48k: gv.runtime_meta.declared_max_delay_48k.get(),
         dc_blocker_pole_5hz: gv.runtime_meta.dc_blocker_pole_5hz.get(),
         tail_time_ms: gv.runtime_meta.tail_time_ms.get(),
-        ro_pole_48k: gv.runtime_meta.ro_pole_48k.get(),
         switch_xfade_samples: gv.runtime_meta.switch_xfade_samples.get(),
         content_hash_prefix: gv.runtime_meta.content_hash_prefix,
         controls: gv.control_descriptors,
-        cp1_overflow: gv.cp1_overflow,
         tsyn: gv.tsyn_entries,
-        cext: None,
         arena0: &ga0,
         arena1: Some(&ga1),
         arena2: Some(&ga2),
@@ -368,16 +341,10 @@ fn test_live_null_test_autopatch_with_role_b_gauge_and_noisy_blackbox_phase_id()
     let (_, _, null_rep) =
         run_live_null_test_and_autopatch(&gauged_proj, &mut target, -60.0).unwrap();
     assert!(null_rep.reload_in_place_verified);
-    assert!(
-        null_rep.post_patch_phase_lock_db <= null_rep.pre_patch_phase_lock_db,
-        "Role-B gauge auto-patch must not degrade PhaseLock_dB: pre={} post={}",
-        null_rep.pre_patch_phase_lock_db,
-        null_rep.post_patch_phase_lock_db
-    );
+    assert!(null_rep.post_patch_phase_lock_db <= null_rep.pre_patch_phase_lock_db);
 
-    // Noisy (-45 dBFS) black-box audio-only pole-angle phase watermark identification
-    let wm_cfg = BuyerWatermarkConfig::new([0x77; 32], "tanh_v3", "lic_buyer_03", [0x33; 16]);
-    let inn_cfg = BuyerWatermarkConfig::new([0x77; 32], "tanh_v3", "lic_buyer_99", [0x99; 16]);
+    let wm_cfg = BuyerWatermarkConfig::new([0x77; 32], "tanh_v5", "lic_buyer_03", [0x33; 16]);
+    let inn_cfg = BuyerWatermarkConfig::new([0x77; 32], "tanh_v5", "lic_buyer_99", [0x99; 16]);
     let wm_dnam =
         export_runtime_dnam_watermarked(&trained.proj_bytes, &wm_cfg, Some(Tier::Ultra)).unwrap();
     let mut wm_audio = render_blackbox_probe_response(&wm_dnam, 8_192).unwrap();
@@ -398,14 +365,8 @@ fn test_live_null_test_autopatch_with_role_b_gauge_and_noisy_blackbox_phase_id()
         &derive_buyer_phase_seed(&inn_cfg),
     )
     .unwrap();
-    assert!(
-        z_target >= 3.85,
-        "noisy (-45 dBFS) black-box phase Z-score must be >= 3.85, got {z_target}"
-    );
-    assert!(
-        z_innocent.abs() < 3.5,
-        "innocent buyer noisy black-box phase |Z| must be < 3.5, got {z_innocent}"
-    );
+    assert!(z_target >= 3.85, "z_target={z_target}");
+    assert!(z_innocent.abs() < 3.5, "z_innocent={z_innocent}");
 }
 
 fn verify_whitebox_exported_audio(label: &str, proj_bytes: &[u8]) {

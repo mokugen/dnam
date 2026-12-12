@@ -3,17 +3,18 @@
 use dnam_capture::proj::{
     DnamProjView, export_runtime_dnam, export_runtime_dnam_bin, verify_wght_zero_dc,
 };
+use dnam_capture::solver::SolverOptions;
 use dnam_capture::stimulus::{
-    BatchStimulusOptions, TopologyProbeMode, generate_stimulus_batch, solve_from_responses,
+    BatchStimulusOptions, TopologyProbeMode, generate_stimulus_batch,
+    solve_from_responses_with_options,
 };
 use dnam_capture::{DistillationTarget, StemResponse};
 use dnam_engine::Tier;
 use dnam_engine::provenance::DefaultCryptoProvider;
 use dnam_fixtures::BlackBoxModel;
 use dnam_kernels::fp16_to_f32;
+use dnam_train::GraParamsF64;
 use dnam_vm::bin::DnamBinView;
-use dnam_vm::control::bus::load::wire_gra::decode_gra_weights;
-use dnam_vm::control::{GraBaseWeights, GraTierProfile, GraUltraWeights};
 
 use super::super::{BlackBoxDistillationAdapter, manifest_for_fixture};
 
@@ -198,8 +199,13 @@ pub(crate) fn verify_quad_lfo_skew_solve_from_responses_case(
         .iter()
         .map(|s| adapter.render_stem(s).unwrap())
         .collect();
-    let solved = solve_from_responses(manifest, &[(&batch, &resps)], None)
-        .unwrap_or_else(|e| panic!("{label} solve_from_responses failed cleanly? err={e}"));
+    let solved = solve_from_responses_with_options(
+        manifest,
+        &[(&batch, &resps)],
+        None,
+        SolverOptions::fast_threshold_stop(),
+    )
+    .unwrap_or_else(|e| panic!("{label} solve_from_responses failed cleanly? err={e}"));
     let view = DnamProjView::from_bytes(&solved.proj_bytes, &crypto).unwrap();
     let star = view
         .manifest
@@ -230,8 +236,8 @@ pub(crate) fn verify_quad_lfo_skew_solve_from_responses_case(
     let rt = export_runtime_dnam(&solved.proj_bytes, Some(Tier::Ultra)).unwrap();
     verify_wght_zero_dc(&rt).unwrap();
     assert!(
-        dbin.arena0.control_bus_lite.lfo_dphi_train[0].get() > 0.0,
-        "{label}: lfo_dphi_train[0] must be > 0"
+        dbin.arena0.control_bus.lfo_base_hz[0].get() > 0.0,
+        "{label}: lfo_base_hz[0] must be > 0"
     );
     if skew.abs() > 0.0 {
         let phys_skew_0: f64 = star
@@ -243,35 +249,23 @@ pub(crate) fn verify_quad_lfo_skew_solve_from_responses_case(
             phys_skew_0 * skew > 0.0,
             "{label}: expected phys_lfo_skew_0 sign matching {skew}, got {phys_skew_0}"
         );
-        let wire_skew = fp16_to_f32(dbin.arena0.control_bus_lite.lfo_skew_fp16[0].get());
+        let wire_skew = fp16_to_f32(dbin.arena0.control_bus.lfo_skew_fp16[0].get());
         assert!(
             wire_skew * (skew as f32) > 0.0,
             "{label}: expected lfo_skew_fp16[0] sign matching {skew}, got {wire_skew}"
         );
     }
-    let mut gra_base = GraBaseWeights::zeros(GraTierProfile::Lite);
-    let mut gra_ultra = GraUltraWeights::zeros(GraTierProfile::Ultra);
-    let mut has_ultra = false;
-    decode_gra_weights(
-        &dbin.arena0.control_bus_lite,
-        dbin.arena3.map(|a| &a.control_bus_ultra_delta),
-        dbin.cp1_overflow,
-        &mut gra_base,
-        &mut gra_ultra,
-        &mut has_ultra,
-    )
-    .unwrap();
+    let gra = GraParamsF64::from_wire(&dbin.arena0.control_bus).unwrap();
     if freqs_hz[2] > 0.0 {
         assert!(
-            gra_base.dyn_gate.lfo_dphi_train_ext[0] > 0.0
-                && gra_base.dyn_gate.lfo_dphi_train_ext[1] > 0.0,
-            "{label}: expected non-zero Quad-LFO ext dphi for LFO 2..3, got {:?}",
-            gra_base.dyn_gate.lfo_dphi_train_ext
+            gra.lfo_base_hz[2] > 0.0 && gra.lfo_base_hz[3] > 0.0,
+            "{label}: expected non-zero Quad-LFO base Hz for LFO 2..3, got {:?}",
+            gra.lfo_base_hz
         );
     }
     assert!(
-        gra_base.dyn_gate.lfo_alpha_up_3k.iter().all(|&a| a > 0.0)
-            && gra_base.dyn_gate.lfo_alpha_dn_3k.iter().all(|&a| a > 0.0),
+        gra.mat.dyn_gate.lfo_alpha_up_3k.iter().all(|&a| a > 0.0)
+            && gra.mat.dyn_gate.lfo_alpha_dn_3k.iter().all(|&a| a > 0.0),
         "{label}: expected non-zero lfo_alpha_up/dn_3k"
     );
 }
@@ -515,8 +509,13 @@ pub(crate) fn verify_hardclip_tilt_37haas_e2e(label: &str, lfo_hz: Option<f64>) 
         .iter()
         .map(|s| adapter.render_stem(s).unwrap())
         .collect();
-    let solved = solve_from_responses(manifest, &[(&batch, &resps)], None)
-        .unwrap_or_else(|e| panic!("{label} solve_from_responses failed: {e}"));
+    let solved = solve_from_responses_with_options(
+        manifest,
+        &[(&batch, &resps)],
+        None,
+        SolverOptions::fast_threshold_stop(),
+    )
+    .unwrap_or_else(|e| panic!("{label} solve_from_responses failed: {e}"));
     let view = DnamProjView::from_bytes(&solved.proj_bytes, &crypto).unwrap();
     let star = view
         .manifest

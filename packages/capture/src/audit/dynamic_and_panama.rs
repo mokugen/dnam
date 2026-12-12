@@ -216,4 +216,30 @@ mod tests {
         let ar = manifest.audit_report.as_ref().unwrap();
         assert!(ar.phase3_clamps.iter().any(|t| t == "CLAMP-DYNAMIC"));
     }
+
+    #[test]
+    fn test_dynamic_audit_lite_tier_inactive_bus_and_tag_dedup() {
+        assert_eq!(checked_tiers(Tier::Lite), vec![Tier::Lite]);
+        assert_eq!(checked_tiers(Tier::Ultra), vec![Tier::Lite, Tier::Ultra]);
+
+        let mut tags = vec!["CLAMP-DYNAMIC".to_string()];
+        push_unique_tag(&mut tags, "CLAMP-DYNAMIC");
+        push_unique_tag(&mut tags, "CLAMP-STABILITY");
+        assert_eq!(tags.len(), 2);
+
+        // Inactive ControlBus exercises non-GRA static corner sweep cleanly on Lite-only binary.
+        let mut d = ControlClampDescriptor::empty();
+        d.ctrl_kind = 0;
+        d.lobatto_degree = 2;
+        d.safe_min_base = 0.0;
+        d.safe_max_base = 1.0;
+        let mut model = SonaV5ModelF64::new(48_000.0);
+        model.controls = vec![d.to_wire()];
+        let ultra = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).unwrap();
+        let mut lite = dnam_vm::bin::strip_dnam_bin_to_tier(&ultra, Tier::Lite)
+            .unwrap()
+            .to_vec();
+        let mut manifest = DnamProjManifest::default_reference();
+        audit_dynamic_corners_and_zero_dc(&mut manifest, &mut lite, false).unwrap();
+    }
 }

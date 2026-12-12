@@ -5,11 +5,12 @@
 
 use dnam_capture::proj::{
     DnamProjManifest, DnamProjView, PROJ_FLAG_HAS_AUTH, ProjChunkInput, ProjChunkKind,
-    attach_proj_auth_signature, build_dnam_proj_container, build_dnam_proj_container_with_cp1,
+    attach_proj_auth_signature, build_dnam_proj_container, build_dnam_proj_container_from_arenas,
     export_runtime_dnam_with_crypto,
 };
 use dnam_capture::whitebox::{DnwbCommand, FaustRunner, SpiceRunner, write_dnwb_stem_response};
 use dnam_capture::{DistillationTarget, StemResponse, StemStimulus, StimulusFrame};
+use dnam_engine::Tier;
 use dnam_engine::container::{
     DnamContainerView, build_dmu1_mutable_frame, build_dnam_container_from_dnam_bin,
     build_v4_open_dnam_container,
@@ -24,7 +25,7 @@ use dnam_engine::schema::{
     ControlKind, ControlSchemaDef, ControlUiHints, DistributionPolicy, DnamError, DnamJsonHeader,
     DnamProtectionProfile, PresetDef,
 };
-use dnam_train::{Pass5EmitConfig, SonaModelF64, encode_model_to_dnam_bin};
+use dnam_train::{SonaV5ModelF64, encode_v5_model_to_dnam_bin};
 use dnam_vm::bin::ARENA_TIER_BYTES;
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
@@ -52,8 +53,7 @@ fn test_proj_auth_signature_mutable_manifest_preservation_and_tamper_rejection()
 
     let mut manifest = DnamProjManifest::default_reference();
     let arena = super::test_support::neutral_arena_bytes(false);
-    let unsigned_proj =
-        build_dnam_proj_container_with_cp1(&mut manifest, &[], &arena, &[]).unwrap();
+    let unsigned_proj = build_dnam_proj_container_from_arenas(&mut manifest, &[], &arena).unwrap();
     let unsigned_view = DnamProjView::from_bytes(&unsigned_proj, &crypto).unwrap();
     assert_eq!(
         unsigned_view.preamble.lifecycle_flags & PROJ_FLAG_HAS_AUTH,
@@ -132,9 +132,9 @@ fn test_proj_auth_signature_mutable_manifest_preservation_and_tamper_rejection()
     ));
 
     // Tampering with WGHT payload while keeping old AUTH must also fail closed!
-    let mut forged_model = SonaModelF64::new(48_000.0);
-    forged_model.pre_conv_u_gain = [0.25, 0.25];
-    let forged_dbin = encode_model_to_dnam_bin(&forged_model, Pass5EmitConfig::default()).unwrap();
+    let mut forged_model = SonaV5ModelF64::new(48_000.0);
+    forged_model.g_di_lr = [0.25, 0.25];
+    let forged_dbin = encode_v5_model_to_dnam_bin(&forged_model, Tier::Ultra).unwrap();
     let mut tmp_hdr = signed_view.manifest.base.clone();
     let forged_wght = build_dnam_container_from_dnam_bin(&mut tmp_hdr, &forged_dbin).unwrap();
     let forged_chunk_proj = build_dnam_proj_container_with_crypto_unchecked(

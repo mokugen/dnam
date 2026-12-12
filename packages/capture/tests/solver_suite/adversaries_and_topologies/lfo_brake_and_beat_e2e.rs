@@ -444,7 +444,7 @@ fn test_t2_braked_with_tri_control_bus_plumbing_fast() {
     assert!((phys_brake - 1.0).abs() < 0.1, "brake={phys_brake}");
     let dbin_bytes = export_runtime_dnam_bin(&solved.proj_bytes, Some(Tier::Ultra)).unwrap();
     let dbin = DnamBinView::parse(&dbin_bytes).unwrap();
-    assert!(dbin.arena0.control_bus_lite.lfo_dphi_train[0].get() > 0.0);
+    assert!(dbin.arena0.control_bus.lfo_base_hz[0].get() > 0.0);
 }
 
 #[test]

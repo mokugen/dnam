@@ -769,12 +769,7 @@ describe("DNAM Documentation Registry, Rules, ADRs & Traceability Guardrails", (
   });
 
   it("test_spec_rules_verified_in_tests", () => {
-    const specFirstPendingVerifyRules: ReadonlySet<string> = new Set(
-      [
-        "train.pipeline.offline-attention,train.pipeline.qualification-pyramid",
-        "train.capture.attention-and-qualification,sec.sig.suite-agile-pqc",
-      ].flatMap((group) => group.split(",")),
-    );
+    const specFirstPendingVerifyRules: ReadonlySet<string> = new Set(["sec.sig.suite-agile-pqc"]);
     const rules = collectSpecRules();
     const verifiedIds = new Set(collectTestVerifyTokens().map(([ruleId]) => ruleId));
     for (const pendingId of specFirstPendingVerifyRules) {

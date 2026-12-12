@@ -15,7 +15,7 @@ use dnam_capture::proj::{
     ProjChunkKind, STMC_FLAG_ENABLED, STMC_FLAG_MODE_A_SWEEP, STMC_FLAG_STAR_CENTER,
     STMC_FLAG_STEREO, STMC_MONO_BYTES, STMC_STEREO_BYTES, StemProvenance, StemRegistryEntry,
     StmcTrajectoryWindow, VaultCaptureSpec, add_capture_with_options, build_dnam_proj_container,
-    build_dnam_proj_container_with_cp1, build_proj_inpc_capsule, build_proj_stmc_capsule,
+    build_dnam_proj_container_from_arenas, build_proj_inpc_capsule, build_proj_stmc_capsule,
     compact_to_capsules, export_runtime_dnam, parse_proj_manifest_range,
     remove_capture_with_options, replace_capture_with_options, set_capture_enabled_with_options,
     set_stmc_capsule_enabled_flag, verify_proj_inpc_capsule, verify_proj_stat_uplo_u,
@@ -48,7 +48,6 @@ use dnam_vm::bin::{
     ARENA_TIER_BYTES, Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire,
     Arena3UltraDeltaWire, DnamBinView,
 };
-use dnam_vm::control::Cp1ContributorSlot;
 use dnam_vm::math::DefaultMathBackend;
 use std::collections::BTreeMap;
 use zerocopy::{FromBytes, IntoBytes};
@@ -240,15 +239,7 @@ fn test_dnam_proj_lifecycle_range_parse_capsules_and_zero_dc_guards() {
         }),
     }];
 
-    let mut cp1_slot = Cp1ContributorSlot::zero();
-    cp1_slot.lanes = 1;
-    cp1_slot.ctrl_kind = 0;
-    cp1_slot.control_idx = 0;
-    cp1_slot.aux = 0xFF;
-    cp1_slot.main_base[0] = [0.5; 8];
-    cp1_slot.emb = [1.0, 0.0, 0.0];
-
-    let full_proj = build_dnam_proj_container_with_cp1(
+    let full_proj = build_dnam_proj_container_from_arenas(
         &mut manifest,
         &[
             ProjChunkInput {
@@ -278,7 +269,6 @@ fn test_dnam_proj_lifecycle_range_parse_capsules_and_zero_dc_guards() {
             },
         ],
         &arena_64k,
-        std::slice::from_ref(&cp1_slot),
     )
     .unwrap();
     assert!(full_proj.len() > 65_536);
@@ -297,16 +287,16 @@ fn test_dnam_proj_lifecycle_range_parse_capsules_and_zero_dc_guards() {
         0
     );
 
-    // Full container parse + runtime .dnam export preserves CP1 contributors
+    // Full container parse + runtime .dnam export preserves SONA v5.0 WGHT container bit-for-bit
     let full_view = DnamProjView::from_bytes(&full_proj, &crypto).unwrap();
     let wght_in_proj = full_view.chunk_slice(ProjChunkKind::Wght, 0).unwrap();
-    let wght_rt_view = DnamContainerView::from_bytes(wght_in_proj, &crypto).unwrap();
-    assert_eq!(wght_rt_view.cp1_contributors, vec![cp1_slot]);
+    let wght_dbin = extract_dnam_bin(wght_in_proj).unwrap();
+    assert!(DnamBinView::parse(wght_dbin).is_ok());
     let exported_dnam = export_runtime_dnam(&full_proj, None).unwrap();
-    let rt_view = DnamContainerView::from_bytes(&exported_dnam, &crypto).unwrap();
-    assert_eq!(rt_view.cp1_contributors, vec![cp1_slot]);
+    let rt_dbin = extract_dnam_bin(&exported_dnam).unwrap();
+    assert_eq!(rt_dbin, wght_dbin);
 
-    // Reject .dnam magic passed to DnamProjView, trailing bytes, v1.0, corrupted CRC, non-zero b_head
+    // Reject .dnam magic passed to DnamProjView, trailing bytes, < v5.0 (v1 & v4), corrupted CRC
     assert!(matches!(
         DnamProjView::from_bytes(&exported_dnam, &crypto),
         Err(DnamError::InvalidMagic([b'D', b'N', b'A', b'M']))
@@ -315,9 +305,11 @@ fn test_dnam_proj_lifecycle_range_parse_capsules_and_zero_dc_guards() {
     trailing.push(0);
     assert!(DnamProjView::from_bytes(&trailing, &crypto).is_err());
 
-    let mut bad_ver = full_proj.clone();
-    bad_ver[4..6].copy_from_slice(&1u16.to_le_bytes());
-    assert!(parse_proj_manifest_range(&bad_ver[..4096]).is_err());
+    for legacy_major in [1u16, 4u16] {
+        let mut bad_ver = full_proj.clone();
+        bad_ver[4..6].copy_from_slice(&legacy_major.to_le_bytes());
+        assert!(parse_proj_manifest_range(&bad_ver[..4096]).is_err());
+    }
 
     let mut bad_crc = full_proj.clone();
     bad_crc[65] ^= 0xFF;
@@ -397,7 +389,7 @@ fn test_dnam_proj_lifecycle_range_parse_capsules_and_zero_dc_guards() {
         allowed_oem_vendors: Vec::new(),
     });
     let lite_arena = neutral_arena_bytes(false);
-    assert!(build_dnam_proj_container_with_cp1(&mut enclave_man, &[], &lite_arena, &[]).is_err());
+    assert!(build_dnam_proj_container_from_arenas(&mut enclave_man, &[], &lite_arena).is_err());
 }
 
 #[test]
@@ -445,7 +437,16 @@ fn test_two_path_capture_vault_editing_and_wav_subsample_alignment() {
     let empty_proj = build_dnam_proj_container(&manifest, &[]).unwrap();
 
     let n = CORESET_FP32_FRAMES_PER_STEM;
-    let dry_0: Vec<f32> = (0..n).map(|i| 0.35 * ((i as f32) * 0.029).sin()).collect();
+    let dry_0: Vec<f32> = (0..n)
+        .map(|i| {
+            let t = i as f32;
+            0.12 * (t * 0.017).sin()
+                + 0.11 * (t * 0.053).sin()
+                + 0.10 * (t * 0.137).sin()
+                + 0.09 * (t * 0.331).sin()
+                + 0.08 * (t * 0.719).sin()
+        })
+        .collect();
     let wet_0: Vec<f32> = dry_0.iter().map(|&x| (1.5 * x).tanh()).collect();
     let mut sched_0 = [0x44_u8; 320];
     sched_0[8..12].copy_from_slice(&1_024_u32.to_le_bytes());
@@ -515,34 +516,29 @@ fn test_two_path_capture_vault_editing_and_wav_subsample_alignment() {
     let (a3_s0, _) =
         Arena3UltraDeltaWire::ref_from_prefix(&s0_arena[ARENA_TIER_BYTES[2]..]).unwrap();
     let star_mode0_slices: Vec<Vec<u8>> = vec![
-        a0_s0.crossbar.as_bytes().to_vec(),
-        a0_s0.core_quads.as_bytes().to_vec(),
-        a0_s0.tiles.as_bytes().to_vec(),
-        a0_s0.conv_fir_lite.as_bytes().to_vec(),
-        a0_s0.conv_kautz_lite.as_bytes().to_vec(),
+        a0_s0.meta_and_pooled_pq.as_bytes().to_vec(),
+        a0_s0.strip_0.stages_l.as_bytes().to_vec(),
+        a0_s0.strip_0.stages_m.as_bytes().to_vec(),
+        a0_s0.strip_0.stages_d.as_bytes().to_vec(),
+        a0_s0.strip_0.stages_s.as_bytes().to_vec(),
+        a0_s0.strip_0.w_ro_lr_f32.as_bytes().to_vec(),
+        a0_s0.t_dense_lite.as_bytes().to_vec(),
+        a0_s0.l_modal_lite.as_bytes().to_vec(),
+        a0_s0.t_sparse_er_lite.as_bytes().to_vec(),
         a0_s0.transport_lite.as_bytes().to_vec(),
-        a0_s0.linear_readout_lite.as_bytes().to_vec(),
-        a1_s0.crossbar_full.as_bytes().to_vec(),
-        a1_s0.core_quads.as_bytes().to_vec(),
-        a1_s0.tiles.as_bytes().to_vec(),
-        a1_s0.conv_fir_full.as_bytes().to_vec(),
-        a1_s0.conv_kautz_full.as_bytes().to_vec(),
+        a1_s0.strip_1.stages_l.as_bytes().to_vec(),
+        a1_s0.strip_1.w_ro_lr_f32.as_bytes().to_vec(),
+        a1_s0.t_dense_full.as_bytes().to_vec(),
+        a1_s0.l_modal_full.as_bytes().to_vec(),
         a1_s0.transport_full.as_bytes().to_vec(),
-        a1_s0.linear_readout_full.as_bytes().to_vec(),
-        a2_s0.crossbar_pro.as_bytes().to_vec(),
-        a2_s0.core_quads.as_bytes().to_vec(),
-        a2_s0.tiles.as_bytes().to_vec(),
-        a2_s0.conv_fir_pro.as_bytes().to_vec(),
-        a2_s0.conv_kautz_pro.as_bytes().to_vec(),
+        a2_s0.strips_pro[0].w_ro_lr_f32.as_bytes().to_vec(),
+        a2_s0.t_dense_pro.as_bytes().to_vec(),
+        a2_s0.l_modal_pro.as_bytes().to_vec(),
         a2_s0.transport_pro.as_bytes().to_vec(),
-        a2_s0.linear_readout_pro.as_bytes().to_vec(),
-        a3_s0.crossbar_ultra.as_bytes().to_vec(),
-        a3_s0.core_quads.as_bytes().to_vec(),
-        a3_s0.tiles.as_bytes().to_vec(),
-        a3_s0.conv_fir_ultra.as_bytes().to_vec(),
-        a3_s0.conv_kautz_ultra.as_bytes().to_vec(),
+        a3_s0.strips_ultra[0].w_ro_lr_f32.as_bytes().to_vec(),
+        a3_s0.t_dense_ultra.as_bytes().to_vec(),
+        a3_s0.l_modal_ultra.as_bytes().to_vec(),
         a3_s0.transport_ultra.as_bytes().to_vec(),
-        a3_s0.linear_readout_ultra.as_bytes().to_vec(),
     ];
     let stat_s0_bytes = view_s0
         .chunk_slice(ProjChunkKind::Stat, 0)
@@ -606,34 +602,29 @@ fn test_two_path_capture_vault_editing_and_wav_subsample_alignment() {
     let (a3_s1, _) =
         Arena3UltraDeltaWire::ref_from_prefix(&s0_s1_arena[ARENA_TIER_BYTES[2]..]).unwrap();
     let after_slices: Vec<Vec<u8>> = vec![
-        a0_s1.crossbar.as_bytes().to_vec(),
-        a0_s1.core_quads.as_bytes().to_vec(),
-        a0_s1.tiles.as_bytes().to_vec(),
-        a0_s1.conv_fir_lite.as_bytes().to_vec(),
-        a0_s1.conv_kautz_lite.as_bytes().to_vec(),
+        a0_s1.meta_and_pooled_pq.as_bytes().to_vec(),
+        a0_s1.strip_0.stages_l.as_bytes().to_vec(),
+        a0_s1.strip_0.stages_m.as_bytes().to_vec(),
+        a0_s1.strip_0.stages_d.as_bytes().to_vec(),
+        a0_s1.strip_0.stages_s.as_bytes().to_vec(),
+        a0_s1.strip_0.w_ro_lr_f32.as_bytes().to_vec(),
+        a0_s1.t_dense_lite.as_bytes().to_vec(),
+        a0_s1.l_modal_lite.as_bytes().to_vec(),
+        a0_s1.t_sparse_er_lite.as_bytes().to_vec(),
         a0_s1.transport_lite.as_bytes().to_vec(),
-        a0_s1.linear_readout_lite.as_bytes().to_vec(),
-        a1_s1.crossbar_full.as_bytes().to_vec(),
-        a1_s1.core_quads.as_bytes().to_vec(),
-        a1_s1.tiles.as_bytes().to_vec(),
-        a1_s1.conv_fir_full.as_bytes().to_vec(),
-        a1_s1.conv_kautz_full.as_bytes().to_vec(),
+        a1_s1.strip_1.stages_l.as_bytes().to_vec(),
+        a1_s1.strip_1.w_ro_lr_f32.as_bytes().to_vec(),
+        a1_s1.t_dense_full.as_bytes().to_vec(),
+        a1_s1.l_modal_full.as_bytes().to_vec(),
         a1_s1.transport_full.as_bytes().to_vec(),
-        a1_s1.linear_readout_full.as_bytes().to_vec(),
-        a2_s1.crossbar_pro.as_bytes().to_vec(),
-        a2_s1.core_quads.as_bytes().to_vec(),
-        a2_s1.tiles.as_bytes().to_vec(),
-        a2_s1.conv_fir_pro.as_bytes().to_vec(),
-        a2_s1.conv_kautz_pro.as_bytes().to_vec(),
+        a2_s1.strips_pro[0].w_ro_lr_f32.as_bytes().to_vec(),
+        a2_s1.t_dense_pro.as_bytes().to_vec(),
+        a2_s1.l_modal_pro.as_bytes().to_vec(),
         a2_s1.transport_pro.as_bytes().to_vec(),
-        a2_s1.linear_readout_pro.as_bytes().to_vec(),
-        a3_s1.crossbar_ultra.as_bytes().to_vec(),
-        a3_s1.core_quads.as_bytes().to_vec(),
-        a3_s1.tiles.as_bytes().to_vec(),
-        a3_s1.conv_fir_ultra.as_bytes().to_vec(),
-        a3_s1.conv_kautz_ultra.as_bytes().to_vec(),
+        a3_s1.strips_ultra[0].w_ro_lr_f32.as_bytes().to_vec(),
+        a3_s1.t_dense_ultra.as_bytes().to_vec(),
+        a3_s1.l_modal_ultra.as_bytes().to_vec(),
         a3_s1.transport_ultra.as_bytes().to_vec(),
-        a3_s1.linear_readout_ultra.as_bytes().to_vec(),
     ];
     for (idx, (actual_slice, expected_slice)) in
         after_slices.iter().zip(&star_mode0_slices).enumerate()
@@ -652,15 +643,8 @@ fn test_two_path_capture_vault_editing_and_wav_subsample_alignment() {
     let dv = DnamBinView::parse(dbin).unwrap();
     let w_nz = |b: &[u8]| b.iter().any(|&x| x != 0);
     assert!(
-        w_nz(a0_s1.control_bus_lite.w_ctrl.as_bytes())
-            || w_nz(&a0_s1.control_bus_lite.gra_lite)
-            || w_nz(dv.cp1_overflow),
-        "Stage C must populate non-zero 31-slot W_ctrl/GRA weights for off_1"
-    );
-    assert!(
-        a0_s1.control_bus_lite.cp1_dir.cp1_dir_count.get() > 0
-            && (w_nz(&a0_s1.control_bus_lite.gra_lite) || w_nz(dv.cp1_overflow)),
-        "Stage C must populate non-zero CP1/GRA weights for off_1"
+        w_nz(a0_s1.control_bus.as_bytes()),
+        "Stage C must populate unified Arena 0 ControlBusV5Wire GRA weights for off_1"
     );
     let es = (n / 8).max(512).min(n.saturating_sub(64));
     let render_mse = |ctrls: &[(usize, f32)]| -> f64 {

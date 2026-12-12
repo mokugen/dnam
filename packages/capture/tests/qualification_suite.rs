@@ -3,6 +3,8 @@
 
 #[path = "qualification_suite/adapter.rs"]
 pub(crate) mod adapter;
+#[path = "qualification_suite/canary_and_pyramid.rs"]
+mod canary_and_pyramid;
 #[path = "qualification_suite/excitations.rs"]
 pub(crate) mod excitations;
 #[path = "qualification_suite/harness.rs"]

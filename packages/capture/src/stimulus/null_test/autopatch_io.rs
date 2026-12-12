@@ -500,3 +500,70 @@ pub(super) fn update_stat_and_rebuild_proj(
     let patched_dnam = export_runtime_dnam(&patched_proj, None)?;
     Ok((patched_proj, patched_dnam))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cholesky_patch_and_calibrate_trims_with_and_without_star_pair() {
+        let mut model = SonaV5ModelF64::new(48_000.0);
+        model.g_di_lr = [0.6, 0.6];
+        let init_dbin = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).unwrap();
+
+        let n = 512_usize;
+        let dry: Vec<[f32; 2]> = (0..n)
+            .map(|i| {
+                let s = 0.25 * ((i as f32) * 0.11).sin() + 0.15 * ((i as f32) * 0.37).sin();
+                [s, 0.9 * s]
+            })
+            .collect();
+        let wet: Vec<[f32; 2]> = dry.iter().map(|&[l, r]| [0.8 * l, 0.8 * r]).collect();
+
+        // 1. Without star_core_pair: preserves valid trims and sanitizes non-finite/out-of-range trims.
+        let mut m_no_star = model.clone();
+        m_no_star.tier_gain_trim = [1.5, f64::NAN, 100.0, 1.0];
+        let patched_no_star = apply_cholesky_patch_and_calibrate_trims(
+            &mut m_no_star,
+            &CholeskyPatchSpec {
+                init_dbin: &init_dbin,
+                star_core_pair: None,
+                live_dry: &dry,
+                live_wet: &wet,
+                rig_drifted_pre: false,
+                mono_out: true,
+                need_stereo_in: false,
+                tail_time_ms: 25.0,
+            },
+        )
+        .unwrap();
+        assert!(!patched_no_star.is_empty());
+        assert_eq!(m_no_star.tier_gain_trim, [1.5, 1.0, 1.0, 1.0]);
+
+        // 2. With star_core_pair + rig_drifted_pre + stereo: runs full 4-tier mode-matched LUFS calibration.
+        let pair = (dry.clone(), wet.clone());
+        let mut m_star = model.clone();
+        m_star.oversample_factor = 1;
+        let patched_star = apply_cholesky_patch_and_calibrate_trims(
+            &mut m_star,
+            &CholeskyPatchSpec {
+                init_dbin: &init_dbin,
+                star_core_pair: Some(&pair),
+                live_dry: &dry,
+                live_wet: &wet,
+                rig_drifted_pre: true,
+                mono_out: false,
+                need_stereo_in: true,
+                tail_time_ms: 40.0,
+            },
+        )
+        .unwrap();
+        assert!(!patched_star.is_empty());
+        assert!(
+            m_star
+                .tier_gain_trim
+                .iter()
+                .all(|v| v.is_finite() && *v > 0.0)
+        );
+    }
+}

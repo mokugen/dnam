@@ -111,3 +111,58 @@ pub(super) fn contract_all_control_excursions(
     }
     Ok(changed)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dnam_train::{SonaV5ModelF64, encode_v5_model_to_dnam_bin};
+    use dnam_vm::Tier;
+    use dnam_vm::control::ControlClampDescriptor;
+
+    #[test]
+    fn test_contract_excursions_and_bibo_projection_branches() {
+        let mut d = ControlClampDescriptor::empty();
+        d.ctrl_kind = 0;
+        d.lobatto_degree = 3;
+        d.safe_min_base = 0.0;
+        d.safe_max_base = 1.0;
+
+        // Inactive ControlBus returns Ok(false) on both projection and contraction.
+        let mut model = SonaV5ModelF64::new(48_000.0);
+        model.controls = vec![d.to_wire()];
+        let mut dbin = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).unwrap();
+        assert!(!contract_all_control_excursions(&mut dbin, 0.5).unwrap());
+        assert!(!project_v5_control_bus_bibo(&mut dbin).unwrap());
+
+        // Active GRA with static, rat_direct, dyn_to_out, and lfo_ext weights contracts by 0.5
+        // while keeping V_0 (StarCenter anchor) strictly 0.0.
+        let mut gra = GraParamsF64::zeros(1);
+        gra.active = true;
+        gra.has_rat_direct = true;
+        gra.mat.w_in[0][0] = 1.0;
+        gra.mat.w_g[0][0] = 1.0;
+        gra.mat.w_v[0][0] = 1.0;
+        gra.mat.w_o[0][0] = 1.0;
+        gra.mat.w_num[1][0] = 1.0;
+        gra.mat.v_proto[1][0] = 0.8;
+        gra.mat.w_rat_direct[0][1] = 0.6;
+        gra.mat.dyn_gate.dyn_to_out[0][0] = 0.4;
+        gra.mat.dyn_gate.dyn_to_out_lfo_ext[0][0] = 0.2;
+        *model.control_bus = gra.to_wire().unwrap();
+        let mut active_bin = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).unwrap();
+
+        assert!(contract_all_control_excursions(&mut active_bin, 0.5).unwrap());
+        let after =
+            GraParamsF64::from_wire(&DnamBinView::parse(&active_bin).unwrap().arena0.control_bus)
+                .unwrap();
+        assert_eq!(after.mat.v_proto[0][0], 0.0);
+        assert!((after.mat.v_proto[1][0] - 0.4).abs() < 1.0e-2);
+        assert!((after.mat.w_rat_direct[0][1] - 0.3).abs() < 1.0e-2);
+        assert!((after.mat.dyn_gate.dyn_to_out[0][0] - 0.2).abs() < 1.0e-2);
+        assert!((after.mat.dyn_gate.dyn_to_out_lfo_ext[0][0] - 0.1).abs() < 1.0e-2);
+
+        // Contracting to 0.0 zeroes all rows cleanly so a subsequent pass returns false.
+        assert!(contract_all_control_excursions(&mut active_bin, 0.0).unwrap());
+        assert!(!contract_all_control_excursions(&mut active_bin, 0.5).unwrap());
+    }
+}

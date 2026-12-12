@@ -14,11 +14,12 @@ use dnam_capture::proj::{
     export_runtime_dnam,
 };
 use dnam_capture::solver::{
-    Pass5EmitConfig, SonaModelF64, accumulate_uplo_u_gram_and_cross, encode_model_to_dnam_bin,
-    solve_uplo_u_cholesky_2ch, uplo_u_packed_len,
+    SonaV5ModelF64, encode_v5_model_to_dnam_bin, solve_uplo_u_cholesky_2ch, uplo_u_index,
+    uplo_u_packed_len,
 };
 use dnam_capture::stimulus::{AdaptiveStimulusController, StimulusConfig, encode_coreset_fp32};
 use dnam_capture::targets::StemResponse;
+use dnam_engine::Tier;
 use hotpath::criterion::{Criterion, criterion_group, criterion_main};
 use zerocopy::IntoBytes;
 use zerocopy::byteorder::little_endian::U32;
@@ -31,7 +32,13 @@ fn bench_uplo_u_cholesky_lite(c: &mut Criterion) {
     for (i, item) in row.iter_mut().enumerate() {
         *item = ((i as f64) * 0.13).sin();
     }
-    accumulate_uplo_u_gram_and_cross(&mut g, &mut cross, &row, [0.5, -0.25], 1.0);
+    for j in 0..n {
+        cross[j][0] += row[j] * 0.5;
+        cross[j][1] += row[j] * -0.25;
+        for i in 0..=j {
+            g[uplo_u_index(i, j)] += row[i] * row[j];
+        }
+    }
 
     c.bench_function("capture_uplo_u_cholesky_64d", |b| {
         b.iter(|| {
@@ -44,7 +51,13 @@ fn bench_uplo_u_cholesky_lite(c: &mut Criterion) {
     let mut g_ultra = vec![0.0_f64; uplo_u_packed_len(n_ultra)];
     let mut cross_ultra = vec![[0.0_f64; 2]; n_ultra];
     let row_ultra: Vec<f64> = (0..n_ultra).map(|i| ((i as f64) * 0.09).cos()).collect();
-    accumulate_uplo_u_gram_and_cross(&mut g_ultra, &mut cross_ultra, &row_ultra, [0.4, -0.3], 1.0);
+    for j in 0..n_ultra {
+        cross_ultra[j][0] += row_ultra[j] * 0.4;
+        cross_ultra[j][1] += row_ultra[j] * -0.3;
+        for i in 0..=j {
+            g_ultra[uplo_u_index(i, j)] += row_ultra[i] * row_ultra[j];
+        }
+    }
     c.bench_function("capture_uplo_u_cholesky_256d_autopatch", |b| {
         b.iter(|| {
             solve_uplo_u_cholesky_2ch(
@@ -96,9 +109,8 @@ fn bench_adaptive_stimulus_next_frame(c: &mut Criterion) {
 
 fn bench_dnam_proj_compact_and_export(c: &mut Criterion) {
     let mut manifest = DnamProjManifest::default_reference();
-    let dnam_bin =
-        encode_model_to_dnam_bin(&SonaModelF64::new(48_000.0), Pass5EmitConfig::default())
-            .expect("benchmark .dnam-bin build must succeed");
+    let dnam_bin = encode_v5_model_to_dnam_bin(&SonaV5ModelF64::new(48_000.0), Tier::Ultra)
+        .expect("benchmark .dnam-bin build must succeed");
     let mut spcm = vec![0u8; 48_000 * 4];
     spcm[0..4].copy_from_slice(b"SPCM");
     let proj_with_spcm = build_dnam_proj_container_with_dnam_bin(

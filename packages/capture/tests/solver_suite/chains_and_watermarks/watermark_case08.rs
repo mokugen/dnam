@@ -105,7 +105,7 @@ fn test_case_08_three_layer_buyer_watermark_collusion_and_blackbox_phase_id() {
             }
         }
         assert_eq!(role_a_zeros, 64);
-        assert_eq!(role_b_pm1, 5_807);
+        assert_eq!(role_b_pm1, 4_336);
 
         let wm_dnam = export_runtime_dnam_watermarked(&proj_bytes, cfg, Some(Tier::Ultra)).unwrap();
         let wm_view = DnamContainerView::from_bytes(&wm_dnam, &crypto).unwrap();
@@ -164,13 +164,10 @@ fn test_case_08_three_layer_buyer_watermark_collusion_and_blackbox_phase_id() {
         declared_max_delay_48k: master_bin_view.runtime_meta.declared_max_delay_48k.get(),
         dc_blocker_pole_5hz: master_bin_view.runtime_meta.dc_blocker_pole_5hz.get(),
         tail_time_ms: master_bin_view.runtime_meta.tail_time_ms.get(),
-        ro_pole_48k: master_bin_view.runtime_meta.ro_pole_48k.get(),
         switch_xfade_samples: master_bin_view.runtime_meta.switch_xfade_samples.get(),
         content_hash_prefix: master_bin_view.runtime_meta.content_hash_prefix,
         controls: master_bin_view.control_descriptors,
-        cp1_overflow: master_bin_view.cp1_overflow,
         tsyn: master_bin_view.tsyn_entries,
-        cext: None,
         arena0: a0,
         arena1: Some(a1),
         arena2: Some(a2),

@@ -223,3 +223,99 @@ pub(super) fn eval_all_four_tier_phase_lock_db_at_rate(
             .map_or(0.0_f32, |m| m.phase_lock_db as f32)
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dnam_train::{SonaV5ModelF64, encode_v5_model_to_dnam_bin};
+
+    #[test]
+    fn test_eval_cert_mode_dispatch_coherence_and_edge_branches() {
+        assert!(!is_master_certification_tier(Tier::Lite));
+        assert!(!is_master_certification_tier(Tier::Full));
+        assert!(is_master_certification_tier(Tier::Pro));
+        assert!(is_master_certification_tier(Tier::Ultra));
+
+        assert!((resolve_mean_phase_coherence(None, true) - 0.95).abs() < 1.0e-12);
+        let coh = TargetRepeatabilityProfile {
+            phase_coherence: 0.82,
+            ..TargetRepeatabilityProfile::default()
+        };
+        let incoh = TargetRepeatabilityProfile {
+            phase_coherence: 0.05,
+            ..TargetRepeatabilityProfile::default()
+        };
+        assert!((resolve_mean_phase_coherence(Some([coh, incoh]), true) - 0.82).abs() < 1.0e-12);
+        assert_eq!(resolve_mean_phase_coherence(Some([incoh, coh]), true), 0.0);
+        assert_eq!(resolve_mean_phase_coherence(Some([coh, incoh]), false), 0.0);
+        assert!((resolve_mean_phase_coherence(Some([coh, coh]), false) - 0.82).abs() < 1.0e-12);
+
+        let mut model = SonaV5ModelF64::new(48_000.0);
+        model.g_di_lr = [1.0, 1.0];
+        let dbin = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).unwrap();
+
+        // Empty and short buffers return Ok(None).
+        assert!(
+            eval_tier_fast_cert(&dbin, Tier::Lite, true, false, &[], &[], 48_000.0, None)
+                .unwrap()
+                .is_none()
+        );
+        let short = vec![[0.1_f32; 2]; 8];
+        assert!(
+            eval_tier_fast_cert(
+                &dbin,
+                Tier::Lite,
+                true,
+                false,
+                &short,
+                &short,
+                f64::NAN,
+                None
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Silent target with nonzero output yields 0.0 dB; silent dry+wet yields -120.0 dB.
+        let dry: Vec<[f32; 2]> = (0..512)
+            .map(|i| {
+                let s = 0.25 * ((i as f32) * 0.17).sin();
+                [s, s]
+            })
+            .collect();
+        let zero = vec![[0.0_f32; 2]; 512];
+        let m_nz = eval_tier_fast_cert(&dbin, Tier::Lite, false, true, &dry, &zero, 48_000.0, None)
+            .unwrap()
+            .expect("zero target metric");
+        assert_eq!(m_nz.phase_lock_db, 0.0);
+        let m_zz = eval_tier_fast_cert(
+            &dbin,
+            Tier::Ultra,
+            true,
+            false,
+            &zero,
+            &zero,
+            48_000.0,
+            None,
+        )
+        .unwrap()
+        .expect("silent metric");
+        assert_eq!(m_zz.phase_lock_db, -120.0);
+
+        // Uncached stereo and mono paths populate finite metrics.
+        let m_st = eval_tier_fast_cert(&dbin, Tier::Pro, false, true, &dry, &dry, 48_000.0, None)
+            .unwrap()
+            .expect("stereo uncached");
+        assert!(m_st.phase_lock_db.is_finite());
+        let m_mo = eval_tier_fast_cert(&dbin, Tier::Full, true, false, &dry, &dry, 48_000.0, None)
+            .unwrap()
+            .expect("mono uncached");
+        assert!(m_mo.phase_lock_db.is_finite());
+
+        // Short 4-tier batch handles None cache cleanly.
+        let pl_short =
+            eval_all_four_tier_phase_lock_db_at_rate(&dbin, true, false, &short, &short, f64::NAN)
+                .unwrap();
+        assert_eq!(pl_short, [0.0; 4]);
+    }
+}

@@ -342,26 +342,8 @@ fn test_p12_mode_a_r36_sweep_and_large_64kb_two_step_http_range() {
     assert_eq!(rt_view.clamp_descriptors[0].lobatto_degree, 3);
     assert_eq!(rt_view.clamp_descriptors[1].lobatto_degree, 0);
     assert_eq!(rt_view.clamp_descriptors[8].lobatto_degree, 3);
-    assert!(
-        rt_view
-            .cp1_contributors
-            .iter()
-            .any(|c| c.control_idx == 0 && c.lanes == 3)
-    );
-    assert!(
-        rt_view
-            .cp1_contributors
-            .iter()
-            .any(|c| c.control_idx == 8 && c.lanes == 3)
-    );
-    assert_eq!(
-        rt_view
-            .cp1_contributors
-            .iter()
-            .filter(|c| c.control_idx == 9)
-            .count(),
-        2
-    );
+    assert_eq!(rt_view.clamp_descriptors[9].active_options_mask, 0b111);
+    assert_eq!(rt_view.clamp_descriptors[10].active_options_mask, 0b001);
 
     // Large > 64 KB manifest: verify 2-step HTTP Range contract (`bytes=0-65535` -> exact `expected` header end)
     let mut big_manifest = view_p12.manifest.clone();
@@ -552,13 +534,9 @@ fn test_compacted_star_center_mute_promote_and_all_muted() {
     .unwrap();
     let (a0_muted, _) =
         Arena0LiteWire::ref_from_prefix(wght_muted.arena_storage.as_bytes()).unwrap();
-    assert!(
-        a0_muted
-            .control_bus_lite
-            .w_ctrl
-            .iter()
-            .flatten()
-            .all(|v| v.get() == 0.0)
+    assert_eq!(
+        a0_muted.control_bus.flags & dnam_vm::bin::CTRL_BUS_V5_FLAG_ACTIVE,
+        0
     );
 
     // 3. Re-enabling "star_0" promotes it back to active StarCenter and restores STAT; then re-enable "sweep_1"
@@ -629,12 +607,7 @@ fn test_compacted_replace_capture_and_grown_dmu1_export() {
         &crypto,
     )
     .unwrap();
-    assert!(
-        rt_after_rep
-            .cp1_contributors
-            .iter()
-            .all(|c| c.control_idx != 0)
-    );
+    assert_eq!(rt_after_rep.clamp_descriptors[0].lobatto_degree, 0);
 
     // 5. Runtime .dnam export propagates controls_schema[*].user_metadata AND grows a compact 48B DMU1
     //    suffix cleanly up to the 4 KB DMU1 ceiling (while rejecting > 4,080 B with HeaderCapacityExceeded)!

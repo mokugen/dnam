@@ -9,13 +9,14 @@ use dnam_capture::proj::{
     PROJ_FLAG_COMPACTED_CAPSULES, PROJ_FLAG_HAS_CALIBRATION, ProjAuthRecord, ProjChunkDirEntry,
     ProjChunkInput, ProjChunkKind, StemProvenance, StmcTrajectoryWindow, VaultCaptureSpec,
     add_capture_with_options, attach_proj_auth_signature, build_dnam_proj_container,
-    build_dnam_proj_container_with_cp1, build_proj_inpc_capsule, compact_to_capsules,
+    build_dnam_proj_container_from_arenas, build_proj_inpc_capsule, compact_to_capsules,
     compute_proj_header_crc32c, export_runtime_dnam, parse_proj_manifest_range,
     remove_capture_with_options, replace_capture_with_options, set_capture_enabled_with_options,
     verify_dnam_bin_zero_dc,
 };
 use dnam_capture::{CORESET_FP32_FRAMES_PER_STEM, CORESET_FP32_MONO_BYTES, SolverOptions};
-use dnam_train::{Pass5EmitConfig, SonaModelF64, encode_model_to_dnam_bin};
+use dnam_engine::Tier;
+use dnam_train::{SonaV5ModelF64, encode_v5_model_to_dnam_bin};
 
 fn fp32_bytes(samples: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(samples.len() * 4);
@@ -24,7 +25,6 @@ fn fp32_bytes(samples: &[f32]) -> Vec<u8> {
     }
     out
 }
-use dnam_engine::Tier;
 use dnam_engine::provenance::{DefaultCryptoProvider, RustCryptoProvider};
 use dnam_engine::schema::{ControlSchemaDef, PresetDef};
 
@@ -186,16 +186,15 @@ fn test_proj_directory_bundle_auth_and_export_edges() {
     );
 
     assert!(verify_dnam_bin_zero_dc(&[0u8; 1024]).is_err());
-    let ok_dbin =
-        encode_model_to_dnam_bin(&SonaModelF64::new(48_000.0), Pass5EmitConfig::default())
-            .expect("neutral dnam-bin");
+    let ok_dbin = encode_v5_model_to_dnam_bin(&SonaV5ModelF64::new(48_000.0), Tier::Ultra)
+        .expect("neutral dnam-bin");
     assert!(verify_dnam_bin_zero_dc(&ok_dbin).is_ok());
 
     let seed = [0x42_u8; 32];
     let vk_bytes = RustCryptoProvider::ed25519_pubkey_from_seed(&seed);
 
     let mut m_wght = DnamProjManifest::default_reference();
-    let proj_wght = build_dnam_proj_container_with_cp1(
+    let proj_wght = build_dnam_proj_container_from_arenas(
         &mut m_wght,
         &[ProjChunkInput {
             kind: ProjChunkKind::Spcm,
@@ -207,7 +206,6 @@ fn test_proj_directory_bundle_auth_and_export_edges() {
             },
         }],
         &ok_dbin,
-        &[],
     )
     .unwrap();
     let signed_uncompacted = attach_proj_auth_signature(
@@ -495,7 +493,7 @@ fn test_forged_header_crc_and_bijection_tamper_rejections() {
     let minimal_json = serde_json::json!({ "base": base_val }).to_string();
     let norm = DnamProjManifest::validate_and_normalize_json_str(&minimal_json).unwrap();
     assert!(norm.contains(r#""container_kind":"dnam-proj""#));
-    assert!(norm.contains(r#""version":"4.0.0""#));
+    assert!(norm.contains(r#""version":"5.0.0""#));
 
     let recompute_hdr_crc = |buf: &mut [u8]| {
         let pre = DnamProjPreamble::from_bytes(&buf[..64]).unwrap();

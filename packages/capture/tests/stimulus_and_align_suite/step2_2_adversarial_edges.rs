@@ -26,8 +26,8 @@ use dnam_capture::stimulus::{
     AdaptiveStimulusController, AdaptiveTrainingOptions, BatchStimulusOptions, CaptureWarning,
     ExcitationBranch, KnobAcousticClass, LtvRegime, PEDESTAL_BIN_MONO, StimulusConfig,
     TopologyProbeMode, build_disjoint_comb_schedule, build_orthogonal_hadamard_diagonals,
-    classify_knob_from_endpoint_probe, generate_stimulus_batch, solve_from_responses,
-    solve_from_responses_with_options, train_adaptive_target,
+    classify_knob_from_endpoint_probe, generate_stimulus_batch, solve_from_responses_with_options,
+    train_adaptive_target,
 };
 use dnam_capture::{
     CORESET_FP32_STEREO_BYTES, DistillationTarget, StemResponse, StemStimulus, StimulusFrame,
@@ -691,8 +691,13 @@ fn test_mode2_batch_96khz_switches_mode_b_controls_and_bulk_latency_alignment() 
     };
     let resps_0delay = render_od_batch_96k(&mut od, &batch_0.stems, 0);
 
-    let solved = solve_from_responses(manifest.clone(), &[(&batch, &resps)], None)
-        .expect("96 kHz solve_from_responses");
+    let solved = solve_from_responses_with_options(
+        manifest.clone(),
+        &[(&batch, &resps)],
+        None,
+        SolverOptions::fast_threshold_stop(),
+    )
+    .expect("96 kHz solve_from_responses");
     assert_eq!(solved.stem_count, 7);
     let crypto = DefaultCryptoProvider::default();
     let view = DnamProjView::from_bytes(&solved.proj_bytes, &crypto).unwrap();
@@ -708,7 +713,13 @@ fn test_mode2_batch_96khz_switches_mode_b_controls_and_bulk_latency_alignment() 
             .unwrap(),
     )
     .unwrap();
-    let solved_0 = solve_from_responses(manifest, &[(&batch_0, &resps_0delay)], None).unwrap();
+    let solved_0 = solve_from_responses_with_options(
+        manifest,
+        &[(&batch_0, &resps_0delay)],
+        None,
+        SolverOptions::fast_threshold_stop(),
+    )
+    .unwrap();
     let view_0 = DnamProjView::from_bytes(&solved_0.proj_bytes, &crypto).unwrap();
     let stop1_0_reg = view_0
         .manifest

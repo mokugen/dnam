@@ -10,7 +10,7 @@ use dnam_capture::metrics::{
 };
 use dnam_capture::proj::{
     DnamProjManifest, INPC_MONO_BYTES, INPC_STEREO_BYTES, PROJ_STAT_BYTES_ULTRA, ProjChunkInput,
-    ProjChunkKind, STMC_MONO_BYTES, STMC_STEREO_BYTES, build_dnam_proj_container_with_cp1,
+    ProjChunkKind, STMC_MONO_BYTES, STMC_STEREO_BYTES, build_dnam_proj_container_from_arenas,
     export_runtime_dnam, pack_uplo_u_f64, unpack_uplo_u_f64, verify_proj_stat_uplo_u,
 };
 use dnam_capture::solver::stages::{
@@ -36,12 +36,12 @@ use dnam_engine::provenance::{
 use dnam_engine::schema::DnamJsonHeader;
 use dnam_engine::{DnamAudioIo, DnamEngine, Tier};
 use dnam_kernels::{f32_to_fp16, fp16_to_f32};
-use dnam_train::{Pass5EmitConfig, SonaModelF64, encode_model_to_dnam_bin};
+use dnam_train::{SonaV5ModelF64, encode_v5_model_to_dnam_bin};
 use dnam_vm::bin::{
     ARENA_TIER_BYTES, Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire,
     Arena3UltraDeltaWire, DnamBinBuildInput, DnamBinView, encode_dnam_bin,
 };
-use dnam_vm::control::{ControlClampDescriptor, ExactIntFactorAccumulator};
+use dnam_vm::control::ControlClampDescriptor;
 use dnam_vm::math::DefaultMathBackend;
 use proptest::prelude::*;
 use std::f64::consts::PI;
@@ -538,13 +538,10 @@ fn wrap_v3_arena_into_dnam(
         declared_max_delay_48k: view.runtime_meta.declared_max_delay_48k.get(),
         dc_blocker_pole_5hz: view.runtime_meta.dc_blocker_pole_5hz.get(),
         tail_time_ms: view.runtime_meta.tail_time_ms.get(),
-        ro_pole_48k: view.runtime_meta.ro_pole_48k.get(),
         switch_xfade_samples: view.runtime_meta.switch_xfade_samples.get(),
         content_hash_prefix: view.runtime_meta.content_hash_prefix,
         controls: &[],
-        cp1_overflow: &[],
         tsyn: &[],
-        cext: None,
         arena0: a0,
         arena1: Some(a1),
         arena2: Some(a2),
@@ -559,27 +556,24 @@ fn test_oracles_01_02_03_and_cases_08_09_19_engine_trainer_harnesses() {
     // verify[train.pipeline.fixtures-matrix]
     // 1. Oracle-01-256D-Schur-And-Gauge & Case #8 (ProvenanceWatermarkHarness)
     let mut header = DnamJsonHeader::default_reference();
-    let mut model = SonaModelF64::new(48_000.0);
-    model.ro_pole_48k = 0.9993;
-    model.pre_conv_u_gain = [1.0, 1.0];
-    model.active_kautz_pairs = 32;
-    for (idx, kp) in model.kautz.iter_mut().enumerate() {
-        kp.r_low = 0.90;
-        kp.theta = 0.14 + 0.085 * (idx as f64);
-        kp.b_gamma = 0.35;
-        kp.c_re_l = 0.25;
-        kp.c_im_l = 0.12;
-        kp.c_re_r = 0.20;
-        kp.c_im_r = -0.08;
+    let mut model = SonaV5ModelF64::new(48_000.0);
+    model.g_di_lr = [0.5, 0.5];
+    for (idx, bm) in model.l_modal.iter_mut().enumerate() {
+        bm.log2_fc_hz = 5.5 + 0.25 * (idx as f64);
+        bm.k = 0.22;
+        bm.b_gamma = 0.35;
+        bm.w_lp_l = 0.25;
+        bm.w_bp_l = 0.12;
+        bm.w_lp_r = 0.20;
+        bm.w_bp_r = -0.08;
     }
     for l in 0..4 {
-        model.core_quads[0].adaa_drive[l] = 0.75;
-        model.core_quads[0].in_mid_weight[l] = 0.25;
-        model.core_quads[0].tone_dir[l] = 1.0;
-        model.w_ro[l][6] = 0.15;
-        model.w_ro[l][7] = 0.15;
+        model.strips[0].stages_s[0].drive[l] = 0.75;
+        model.strips[0].w_in_mid[l] = 0.25;
+        model.strips[0].w_ro_lr[0][12 + l] = 0.15;
+        model.strips[0].w_ro_lr[1][12 + l] = 0.15;
     }
-    let master_dbin = encode_model_to_dnam_bin(&model, Pass5EmitConfig::default()).unwrap();
+    let master_dbin = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).unwrap();
     let master_arena = extract_arena_from_dbin(&master_dbin);
     let hash_master = extract_structural_hash_224d(&master_arena).unwrap();
 
@@ -602,7 +596,7 @@ fn test_oracles_01_02_03_and_cases_08_09_19_engine_trainer_harnesses() {
 
     let mut role_b_arena = master_arena.clone();
     let role_b_dyadic = [[1.0_f32; 4]; 32]; // 1 + delta = 2.0
-    apply_cascade_head_gauge(&mut role_b_arena, 0, &role_b_dyadic).unwrap();
+    apply_cascade_head_gauge(&mut role_b_arena, 3, &role_b_dyadic).unwrap();
 
     let cont_master = wrap_v3_arena_into_dnam(&mut header, &master_dbin, &master_arena);
     let cont_gauged = wrap_v3_arena_into_dnam(&mut header, &master_dbin, &sign_gauged_arena);
@@ -692,17 +686,13 @@ fn test_oracles_01_02_03_and_cases_08_09_19_engine_trainer_harnesses() {
         "N=5 max colluder Z-score {max_colluder_z} failed separation vs innocent {z_colluded_innocent}"
     );
 
-    // 2. Oracle-02-CP1-ArbitraryP-And-Hadamard-FM (P = 6 and P = 16 controls, StarCenter 0 ULP)
+    // 2. Oracle-02-GRA-ArbitraryP-And-StarCenter (P = 6 and P = 16 controls, StarCenter 0 ULP)
     for num_controls in [6usize, 16usize] {
-        let mut acc = ExactIntFactorAccumulator::new(num_controls);
         let desc = ControlClampDescriptor::range(0.0, 10.0, 5.0, 3, [0.0, -1.0, 1.0]);
-        for p in 0..num_controls {
+        for _p in 0..num_controls {
             let b = desc.eval_lobatto_basis(0.0);
             assert_eq!(b, [0.0, 0.0, 0.0]);
-            assert!(acc.update_contributor_rt(p, 0));
         }
-        assert_eq!(acc.sum.to_rounded_f32_bits(), Some(0));
-        assert_eq!(acc.interaction_f32_bits(), Some(0));
     }
 
     // 3. Oracle-03-Zero-WAV-Project-Resume (267,264 B StarCenter STAT + < 0.2 ms runtime export)
@@ -720,9 +710,9 @@ fn test_oracles_01_02_03_and_cases_08_09_19_engine_trainer_harnesses() {
 
     let mut proj_manifest = DnamProjManifest::default_reference();
     proj_manifest.base = header.clone();
-    proj_manifest.base.version = "4.0.0".to_string();
+    proj_manifest.base.version = "5.0.0".to_string();
     proj_manifest.base.container_kind = "dnam".to_string();
-    let proj_bytes = build_dnam_proj_container_with_cp1(
+    let proj_bytes = build_dnam_proj_container_from_arenas(
         &mut proj_manifest,
         &[ProjChunkInput {
             kind: ProjChunkKind::Stat,
@@ -730,7 +720,6 @@ fn test_oracles_01_02_03_and_cases_08_09_19_engine_trainer_harnesses() {
             payload: stat_zero,
         }],
         &master_arena,
-        &[],
     )
     .unwrap();
     let exported_dnam = export_runtime_dnam(&proj_bytes, None).unwrap();

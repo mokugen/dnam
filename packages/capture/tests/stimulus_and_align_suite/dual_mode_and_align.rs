@@ -24,6 +24,7 @@ use dnam_capture::proj::{
     CalbChunk64B, DnamProjManifest, DnamProjView, compact_to_capsules, export_runtime_dnam,
     parse_proj_manifest_range,
 };
+use dnam_capture::solver::SolverOptions;
 use dnam_capture::stimulus::{
     AdaptiveStimulusController, AdaptiveTrainingOptions, BatchStimulusOptions,
     Disambiguated2To1Mode, HadamardLaw4dTracker, KinematicAlphaBetaPoleTracker, KnobAcousticClass,
@@ -31,7 +32,8 @@ use dnam_capture::stimulus::{
     build_disjoint_comb_schedule, classify_knob_from_endpoint_probe, deterministic_seed_256,
     generate_refinement_stimulus_batch, generate_stimulus_batch, recapture_clipped_stem,
     run_live_null_test_and_autopatch, select_coupled_hadamard_pairs, select_sweep_execution_mode,
-    solve_from_responses, synthesize_a5_musical_transient_coreset, train_adaptive_target,
+    solve_from_responses, solve_from_responses_with_options,
+    synthesize_a5_musical_transient_coreset, train_adaptive_target,
 };
 use dnam_capture::{
     CaptureBitDepth, DistillationTarget, StemResponse, StemStimulus, StemStimulusBatch,
@@ -736,10 +738,12 @@ fn test_mode2_sans_io_batch_1_or_2_pass_and_refinement_triggers() {
         "well-excited OD should not require Pass 2"
     );
 
-    let solved_1pass = solve_from_responses(
+    let fast_opts = SolverOptions::fast_threshold_stop();
+    let solved_1pass = solve_from_responses_with_options(
         manifest.clone(),
         &[(&batch1, &pass1_resps)],
         Some(sample_calb()),
+        fast_opts,
     )
     .expect("solve_from_responses 1-pass");
     assert_eq!(solved_1pass.stem_count, 2);
@@ -763,7 +767,8 @@ fn test_mode2_sans_io_batch_1_or_2_pass_and_refinement_triggers() {
     assert!(ref_oc2.stems[0].stem_id == "refinement_sub_harmonic_glissando");
     let pass2_resps = render_batch(&mut oc2_target, &ref_oc2);
     let pairs = [(&batch1, &oc2_resps[..]), (&ref_oc2, &pass2_resps[..])];
-    let solved_2pass = solve_from_responses(manifest.clone(), &pairs, None).expect("2-pass");
+    let solved_2pass = solve_from_responses_with_options(manifest.clone(), &pairs, None, fast_opts)
+        .expect("2-pass");
     assert_eq!(solved_2pass.stem_count, 3);
 
     // 3. Pass-2 refinement trigger on heavily gated target (`Branch 1A`)

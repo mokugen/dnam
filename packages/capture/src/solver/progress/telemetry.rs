@@ -359,6 +359,77 @@ mod tests {
         );
         let snap = slot.poll();
         assert!(snap.has_visual_frame);
+
+        // Direct encode_l_modal_poles_q8, short probe, inactive handle, and NaN/finite fallbacks.
+        let poles = encode_l_modal_poles_q8(&model, 48_000.0);
+        assert!(poles[..4].iter().all(|&p| p != (0, 0)));
+        assert!(VisualProbeAnchor::from_stereo_probe(&dry[..32], 0, 48_000.0).is_none());
+
+        let inactive = TrainerProgressHandle::default();
+        emit_sona_visual_milestone(
+            &inactive,
+            &model,
+            &dry,
+            &dry,
+            &mut anchor,
+            VisualMilestoneMeta {
+                phase: TrainingPhase::StageBBackbone,
+                permille: 100,
+                step: 1,
+                total_steps: 2,
+                stage_step: 1,
+                stage_total_steps: 2,
+                tier: Tier::Lite,
+                best_loss: f32::NAN,
+                dyn_env_db: 0.25,
+                tier_phase_lock_db: [f32::NAN; 4],
+                tier_ltas_db: [f32::NAN; 4],
+            },
+        );
+        emit_sona_visual_milestone(
+            &handle,
+            &model,
+            &dry[..32],
+            &dry[..32],
+            &mut anchor,
+            VisualMilestoneMeta {
+                phase: TrainingPhase::StageBBackbone,
+                permille: 200,
+                step: 1,
+                total_steps: 2,
+                stage_step: 1,
+                stage_total_steps: 2,
+                tier: Tier::Lite,
+                best_loss: f32::NAN,
+                dyn_env_db: 0.25,
+                tier_phase_lock_db: [f32::NAN; 4],
+                tier_ltas_db: [f32::NAN; 4],
+            },
+        );
+        emit_sona_visual_milestone(
+            &handle,
+            &model,
+            &dry,
+            &dry,
+            &mut anchor,
+            VisualMilestoneMeta {
+                phase: TrainingPhase::StageBBackbone,
+                permille: 700,
+                step: 2,
+                total_steps: 2,
+                stage_step: 2,
+                stage_total_steps: 2,
+                tier: Tier::Lite,
+                best_loss: f32::NAN,
+                dyn_env_db: 0.25,
+                tier_phase_lock_db: [f32::NAN; 4],
+                tier_ltas_db: [f32::NAN; 4],
+            },
+        );
+        assert_eq!(slot.poll().progress_permille, 700);
+        assert!(slot.poll().best_loss.is_finite());
+        assert_eq!(slot.poll().dyn_env_db, 0.25);
+        assert!(snap.has_visual_frame);
         assert_eq!(snap.status, TrainingStatus::Running);
         assert_eq!(snap.progress_permille, 450);
         assert_eq!(snap.target_wave_i8, snap.model_wave_i8);

@@ -37,11 +37,9 @@ use dnam_fixtures::{
     BlackBoxModel, Chain01SymmetricOd, Chain13TriBandVcaCompressor, Chain14TriBandCompDistortion,
     Chain15TubeAmpHeadDi,
 };
-use dnam_train::control::StageStabilityConstraint;
-use dnam_train::{
-    Pass5EmitConfig, SonaSolverConfig, SonaTrainDataset, TrainRunner, solve_sona_model,
-};
+use dnam_train::{ConstructiveBoosterConfig, TrainRunner, run_constructive_strip_booster};
 use dnam_vm::SonaVm;
+use dnam_vm::bin::{DnamBinView, strip_dnam_bin_to_tier};
 use dnam_vm::math::{DefaultMathBackend, ScalarBackend};
 
 struct ValidationAdapter<M: BlackBoxModel> {
@@ -322,45 +320,49 @@ fn verify_blind_nondefault_fit<M: BlackBoxModel>(
     let warmup = canonical_eval_warmup(dry.len());
     let dry64: Vec<f64> = dry.iter().map(|&v| f64::from(v)).collect();
     let tgt64: Vec<f64> = tgt.iter().map(|&v| f64::from(v)).collect();
-    let ds = SonaTrainDataset {
+    let mut tgt_pdc = vec![0.0_f64; tgt64.len()];
+    if tgt64.len() > 16 {
+        tgt_pdc[16..].copy_from_slice(&tgt64[..tgt64.len() - 16]);
+    }
+    let cfg = ConstructiveBoosterConfig {
         sample_rate_hz: 48_000.0,
-        warmup_frames: warmup,
-        input_l: dry64.clone(),
-        input_r: dry64,
-        target_l: tgt64.clone(),
-        target_r: tgt64.clone(),
-        controls: Vec::new(),
-        stability_constraint: StageStabilityConstraint::default(),
-        control_samples: Vec::new(),
-        control_audio_stems: Vec::new(),
-        tsyn_entries: Vec::new(),
+        oversample_factor: 2,
+        warmup_frames: warmup + 16,
+        is_stereo: false,
+        lite_lbfgs_steps: 16,
+        tier_lbfgs_steps: 10,
+        ..ConstructiveBoosterConfig::default()
     };
-    let mut cfg = SonaSolverConfig::default();
-    cfg.pass2.sample_rate_hz = 48_000.0;
-    cfg.pass2.warmup_frames = warmup;
-    cfg.pass2.max_epochs = 8;
-    cfg.pass5 = Pass5EmitConfig {
-        stereo_out: false,
-        single_input: true,
-        ..Pass5EmitConfig::default()
-    };
-    let fitted = solve_sona_model(&TrainRunner::cpu(), &ds, &cfg, None)
-        .unwrap_or_else(|e| panic!("{label} solve_sona_model failed: {e:?}"));
+    let fitted = run_constructive_strip_booster(
+        &dry64,
+        &dry64,
+        &tgt_pdc,
+        &tgt_pdc,
+        &cfg,
+        Some(&TrainRunner::cpu()),
+    )
+    .unwrap_or_else(|e| panic!("{label} run_constructive_strip_booster failed: {e:?}"));
     let prof = TargetRepeatabilityProfile::deterministic();
     let mut sums = Vec::with_capacity(4);
-    for (t_idx, tier) in [Tier::Lite, Tier::Full, Tier::Pro, Tier::Ultra]
-        .into_iter()
-        .enumerate()
-    {
-        let mut vm = SonaVm::<ScalarBackend>::open_dnam_bin_owned(
-            &fitted.pass5.stripped_tiers[t_idx],
+    for tier in [Tier::Lite, Tier::Full, Tier::Pro, Tier::Ultra] {
+        let stripped = strip_dnam_bin_to_tier(&fitted.dnam_bin, tier).unwrap();
+        let view = DnamBinView::parse(stripped).unwrap();
+        let mut vm = SonaVm::<ScalarBackend>::from_view_owned(
+            &view,
             tier,
             48_000.0,
+            matches!(tier, Tier::Pro | Tier::Ultra),
         )
         .unwrap();
-        let (mut ol, mut or_) = (vec![0.0_f32; dry.len()], vec![0.0_f32; dry.len()]);
-        vm.process_block(&dry, &dry, &mut ol, &mut or_).unwrap();
-        let mdl64: Vec<f64> = ol.iter().map(|&v| f64::from(v)).collect();
+        let lat = vm.get_latency_samples();
+        let mut pad = dry.to_vec();
+        pad.resize(dry.len() + lat, 0.0);
+        let (mut ol, mut or_) = (vec![0.0_f32; pad.len()], vec![0.0_f32; pad.len()]);
+        vm.process_block(&pad, &pad, &mut ol, &mut or_).unwrap();
+        let mdl64: Vec<f64> = ol[lat..lat + dry.len()]
+            .iter()
+            .map(|&v| f64::from(v))
+            .collect();
         let dry64: Vec<f64> = dry.iter().map(|&v| f64::from(v)).collect();
         sums.push(
             certify_uatt_universal(UniversalUattEvalSpec {

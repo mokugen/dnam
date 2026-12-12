@@ -273,3 +273,100 @@ pub(super) fn emit_stage_b_milestone(
         },
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dnam_train::encode_v5_model_to_dnam_bin;
+    use dnam_vm::bin::strip_dnam_bin_to_tier;
+
+    #[test]
+    fn test_stat_helpers_validation_pdc_serialization_and_booster_modes() {
+        let mut model = SonaV5ModelF64::new(48_000.0);
+        model.g_di_lr = [0.8, 0.8];
+        let ultra_bin = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).unwrap();
+        validate_ultra_dnam_bin(&ultra_bin).unwrap();
+        assert!(validate_ultra_dnam_bin(&ultra_bin[..32]).is_err());
+        let lite_bin = strip_dnam_bin_to_tier(&ultra_bin, Tier::Lite).unwrap();
+        assert!(validate_ultra_dnam_bin(lite_bin).is_err());
+
+        // PDC target shift edge cases.
+        let sig = vec![1.0, 2.0, 3.0, 4.0];
+        assert_eq!(shift_target_right_by_pdc(&sig, 0), sig);
+        assert_eq!(shift_target_right_by_pdc(&sig, 8), sig);
+        assert_eq!(shift_target_right_by_pdc(&sig, 2), vec![0.0, 0.0, 1.0, 2.0]);
+
+        // Ultra STAT serialization sanitizes non-finite inputs and preserves exact wire size.
+        let mut gram = vec![0.0_f64; uplo_u_packed_len(256)];
+        gram[0] = f64::NAN;
+        gram[1] = 1.5;
+        let mut cross = [[0.0_f64; 2]; 256];
+        cross[0] = [f64::INFINITY, f64::NEG_INFINITY];
+        cross[1] = [0.25, -0.5];
+        let packed = serialize_v3_stat_chunk_ultra(&gram, &cross);
+        assert_eq!(packed.len(), PROJ_STAT_BYTES_ULTRA);
+
+        // Short and active compute_v3_stat_chunk_bytes paths (both stereo & mono).
+        let short_lr = vec![[0.1_f32; 2]; 8];
+        let short_stat =
+            compute_v3_stat_chunk_bytes(&ultra_bin, true, &short_lr, &short_lr, 8, 1).unwrap();
+        assert_eq!(short_stat.len(), PROJ_STAT_BYTES_ULTRA);
+
+        let dry_lr: Vec<[f32; 2]> = (0..512)
+            .map(|i| {
+                let s = 0.25 * ((i as f32) * 0.13).sin();
+                [s, 0.8 * s]
+            })
+            .collect();
+        let active_stat =
+            compute_v3_stat_chunk_bytes(&ultra_bin, false, &dry_lr, &dry_lr, 512, 1).unwrap();
+        assert_eq!(active_stat.len(), PROJ_STAT_BYTES_ULTRA);
+        let active_mono_stat =
+            compute_v3_stat_chunk_bytes(&ultra_bin, true, &dry_lr, &dry_lr, 512, 1).unwrap();
+        assert_eq!(active_mono_stat.len(), PROJ_STAT_BYTES_ULTRA);
+
+        // All three quality mode branches of select_booster_config.
+        let c_best = select_booster_config(
+            SolverQualityMode::BestUntilDiminishingReturns,
+            48_000.0,
+            64,
+            true,
+            0.9,
+        );
+        assert_eq!(c_best.lite_lbfgs_steps, 28);
+        assert_eq!(c_best.candidates_per_tier, 4);
+        let c_fast = select_booster_config(
+            SolverQualityMode::ThresholdStop {
+                target_slack_milli_db: 0,
+                max_polish_iters: 1,
+            },
+            48_000.0,
+            64,
+            false,
+            0.9,
+        );
+        assert_eq!(c_fast.lite_lbfgs_steps, 8);
+        let c_mid = select_booster_config(
+            SolverQualityMode::ThresholdStop {
+                target_slack_milli_db: 0,
+                max_polish_iters: 3,
+            },
+            48_000.0,
+            64,
+            true,
+            0.5,
+        );
+        assert_eq!(c_mid.lite_lbfgs_steps, 18);
+        assert_eq!(c_mid.tier_lbfgs_steps, 9);
+
+        // Visual milestone emission: None no-op and Some active anchor.
+        let slot = std::sync::Arc::new(crate::solver::AtomicTrainerProgress::new());
+        let handle = TrainerProgressHandle::from_slot(std::sync::Arc::clone(&slot));
+        let mut no_anchor = None;
+        emit_stage_b_milestone(&handle, &model, &dry_lr, &mut no_anchor, 100, 1);
+        let dl: Vec<f32> = dry_lr.iter().map(|lr| lr[0]).collect();
+        let mut anchor = VisualProbeAnchor::from_stereo_probe(&dl, 64, 48_000.0);
+        emit_stage_b_milestone(&handle, &model, &dry_lr, &mut anchor, 500, 2);
+        assert_eq!(slot.poll().progress_permille, 500);
+    }
+}
