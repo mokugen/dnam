@@ -773,4 +773,41 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_wdw_pre_spatial_core_s_cab_plus_wet_delta_zero_ulp_sum() {
+        let mut header = DnamJsonHeader::default_reference();
+        let container = build_spatial_test_dnam_container(&mut header, Tier::Ultra);
+
+        for tier in [Tier::Lite, Tier::Full, Tier::Pro, Tier::Ultra] {
+            let mut eng =
+                DnamEngine::<ScalarBackend>::from_bytes(&container, tier, 48_000).unwrap();
+            eng.set_wdw_mode(WdwDryTapMode::PreSpatialCore);
+            eng.set_wdw_enabled(true);
+            let mut any_nonzero = false;
+            for n in 0..64 {
+                let il = 0.4 * ((n as f32) * 0.19).sin();
+                let ir = -0.3 * ((n as f32) * 0.11).cos();
+                let (full_l, full_r) = eng.vm.step_frame(il, ir).unwrap();
+                let (core_lr, wet_lr) = eng.vm.last_wdw_partition();
+                assert_eq!(
+                    (core_lr[0] + wet_lr[0]).to_bits(),
+                    full_l.to_bits(),
+                    "WDW s_cab + wet_delta L must sum 0-ULP on {tier:?} frame {n}"
+                );
+                assert_eq!(
+                    (core_lr[1] + wet_lr[1]).to_bits(),
+                    full_r.to_bits(),
+                    "WDW s_cab + wet_delta R must sum 0-ULP on {tier:?} frame {n}"
+                );
+                if core_lr[0].abs() > 1.0e-4 && wet_lr[0].abs() > 1.0e-5 {
+                    any_nonzero = true;
+                }
+            }
+            assert!(
+                any_nonzero,
+                "expected active core and wet delta on {tier:?}"
+            );
+        }
+    }
 }

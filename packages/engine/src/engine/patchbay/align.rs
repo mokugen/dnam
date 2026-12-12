@@ -36,7 +36,7 @@ const FRAC_SNAP_EPS: f64 = 1.0e-6;
 
 const _: () = assert!(RETURN_ALIGN_CAPACITY.is_power_of_two() && RETURN_ALIGN_CAPACITY >= 157);
 const _: () = assert!(PARALLEL_ALIGN_CAPACITY.is_power_of_two() && PARALLEL_ALIGN_CAPACITY >= 157);
-const _: () = assert!(PARALLEL_ALIGN_CAPACITY >= KAISER_FULL_BAND_TAPS + 37);
+const _: () = assert!(PARALLEL_ALIGN_CAPACITY >= KAISER_FULL_BAND_TAPS + 38);
 
 #[inline(always)]
 fn clamp_finite_f32_nonneg(val: f32, hi: f32) -> f32 {
@@ -555,7 +555,7 @@ mod tests {
         assert_eq!(line.base_offset_b(), 93);
         assert!(!line.kaiser_active());
         assert!((line.effective_delay_samples() - 124.0).abs() < 1.0e-12);
-        assert_eq!(line.pdc_host_samples(37), 68);
+        assert_eq!(line.pdc_host_samples(38), 69);
 
         for n in 0..160 {
             let x = if n == 0 { 1.0 } else { 0.0 };
@@ -608,14 +608,14 @@ mod tests {
     #[test]
     fn test_parallel_align_line_host_rate_master_pdc() {
         let mut line = ParallelAlignLine::new(ParallelAlignmentMode::FullBand64Tap);
-        line.set_delta_48k_host(0.0, 48_000.0, 37);
+        line.set_delta_48k_host(0.0, 48_000.0, 38);
         assert_eq!(line.oversampling(), 1);
         assert_eq!(line.base_offset_b(), 0);
-        assert_eq!(line.pdc_host_samples(37), 68);
-        assert!((line.effective_delay_samples() - 68.0).abs() < 1.0e-12);
+        assert_eq!(line.pdc_host_samples(38), 69);
+        assert!((line.effective_delay_samples() - 69.0).abs() < 1.0e-12);
         for n in 0..80 {
             let y = line.step(if n == 0 { 1.0 } else { 0.0 });
-            if n == 68 {
+            if n == 69 {
                 assert_eq!(y, 1.0);
             } else {
                 assert_eq!(y, 0.0);
@@ -623,12 +623,12 @@ mod tests {
         }
 
         line.reset();
-        line.set_delta_48k_host(1.5, 96_000.0, 37);
+        line.set_delta_48k_host(1.5, 96_000.0, 38);
         assert_eq!(line.oversampling(), 1);
         assert!(!line.kaiser_active());
-        assert!((line.effective_delay_samples() - 71.0).abs() < 1.0e-5);
+        assert!((line.effective_delay_samples() - 72.0).abs() < 1.0e-5);
         line.reconfigure_host_rate(f64::NAN, 0);
-        assert!((line.effective_delay_samples() - 71.0).abs() < 1.0e-5);
+        assert!((line.effective_delay_samples() - 72.0).abs() < 1.0e-5);
     }
 
     proptest! {

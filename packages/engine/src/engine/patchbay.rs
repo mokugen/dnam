@@ -26,7 +26,7 @@ const MAX_MS_WIDTH_F32: f32 = 2.0;
 const DRY_PDC_RING_CAPACITY: usize = 64;
 const DRY_PDC_RING_MASK: usize = DRY_PDC_RING_CAPACITY - 1;
 
-const _: () = assert!(DRY_PDC_RING_CAPACITY.is_power_of_two() && 37 < DRY_PDC_RING_CAPACITY);
+const _: () = assert!(DRY_PDC_RING_CAPACITY.is_power_of_two() && 38 < DRY_PDC_RING_CAPACITY);
 
 /// Wet-Dry-Wet (`WDW`) center dry tap mode (`ref[dsp.router.wdw-contract]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -625,16 +625,16 @@ mod tests {
         assert!((dir_ports[2] - exp_l).abs() < 1.0e-6);
         assert!((dir_ports[3] - exp_r).abs() < 1.0e-6);
 
-        // Parallel alignment Master (31 + 31 = 62 host PDC at 192 kHz) + 48k-anchored 1x host return alignment ZOH.
+        // Parallel alignment Master (32 + 31 = 63 host PDC at 192 kHz) + 48k-anchored 1x host return alignment ZOH.
         patchbay.set_alignment_mode(ParallelAlignmentMode::FullBand64Tap);
         patchbay.configure_parallel_alignment(ParallelAlignmentMode::FullBand64Tap, true, 0.0, 0.0);
         patchbay.configure_return_alignment_48k(8.0, 8.0);
-        patchbay.reconfigure_sample_rate(192_000.0, 31);
-        assert_eq!(patchbay.pdc_host_samples(), 62);
+        patchbay.reconfigure_sample_rate(192_000.0, 32);
+        assert_eq!(patchbay.pdc_host_samples(), 63);
         assert!((patchbay.return_align_l.delay_samples() - 32.0).abs() < 1.0e-5);
 
-        patchbay.reconfigure_sample_rate(88_200.0, 7);
-        assert_eq!(patchbay.pdc_host_samples(), 38);
+        patchbay.reconfigure_sample_rate(88_200.0, 16);
+        assert_eq!(patchbay.pdc_host_samples(), 47);
         patchbay.configure_parallel_alignment(
             ParallelAlignmentMode::LowLatency16Tap,
             true,
@@ -642,14 +642,14 @@ mod tests {
             1.5,
         );
         assert!(patchbay.parallel_align_l.kaiser_active());
-        assert_eq!(patchbay.pdc_host_samples(), 14);
+        assert_eq!(patchbay.pdc_host_samples(), 23);
         patchbay.reset();
 
         // Non-finite sample rate leaves existing alignment setup untouched.
         patchbay.reconfigure_sample_rate(0.0, 0);
-        assert_eq!(patchbay.pdc_host_samples(), 14);
+        assert_eq!(patchbay.pdc_host_samples(), 23);
         patchbay.set_parallel_alignment_enabled(false);
-        assert_eq!(patchbay.pdc_host_samples(), 7);
+        assert_eq!(patchbay.pdc_host_samples(), 16);
     }
 
     #[test]
@@ -657,8 +657,8 @@ mod tests {
         let mut pb = HostShellPatchbay::new();
         pb.set_routing_mode(IoRoutingMode::WetDryWet);
         pb.set_wdw_mode(WdwDryTapMode::DirectDry);
-        pb.reconfigure_sample_rate(96_000.0, 37);
-        assert_eq!(pb.pdc_host_samples(), 37);
+        pb.reconfigure_sample_rate(96_000.0, 38);
+        assert_eq!(pb.pdc_host_samples(), 38);
 
         let mut unaligned = [0.0_f32; 48];
         for (i, slot) in unaligned.iter_mut().enumerate() {
@@ -666,30 +666,49 @@ mod tests {
             let (_, _, dry_tap) = pb.route_pre_vm([x, x, 0.0, 0.0]);
             *slot = dry_tap;
         }
-        assert_eq!(unaligned[37], 1.0);
+        assert_eq!(unaligned[38], 1.0);
         assert!(
             unaligned
                 .iter()
                 .enumerate()
-                .all(|(i, &v)| (i == 37) || v == 0.0)
+                .all(|(i, &v)| (i == 38) || v == 0.0)
         );
 
         pb.reset();
         pb.configure_parallel_alignment(ParallelAlignmentMode::FullBand64Tap, true, 0.0, 0.0);
-        assert_eq!(pb.pdc_host_samples(), 68);
+        assert_eq!(pb.pdc_host_samples(), 69);
         let mut aligned = [0.0_f32; 80];
         for (i, slot) in aligned.iter_mut().enumerate() {
             let x = if i == 0 { 1.0 } else { 0.0 };
             let (_, _, dry_tap) = pb.route_pre_vm([x, x, 0.0, 0.0]);
             *slot = dry_tap;
         }
-        assert_eq!(aligned[68], 1.0);
+        assert_eq!(aligned[69], 1.0);
         assert!(
             aligned
                 .iter()
                 .enumerate()
-                .all(|(i, &v)| (i == 68) || v == 0.0)
+                .all(|(i, &v)| (i == 69) || v == 0.0)
         );
+
+        // Verify v5.0 Live (16/16/2) and Master (38/32/2) host PDC across 44.1..384 kHz.
+        for &(sr_hz, live_pdc, master_pdc) in &[
+            (44_100.0_f64, 16_usize, 38_usize),
+            (48_000.0, 16, 38),
+            (96_000.0, 16, 38),
+            (176_400.0, 16, 32),
+            (192_000.0, 16, 32),
+            (352_800.0, 2, 2),
+            (384_000.0, 2, 2),
+        ] {
+            pb.set_parallel_alignment_enabled(false);
+            pb.reconfigure_sample_rate(sr_hz, live_pdc);
+            assert_eq!(pb.pdc_host_samples(), live_pdc);
+            pb.reconfigure_sample_rate(sr_hz, master_pdc);
+            assert_eq!(pb.pdc_host_samples(), master_pdc);
+            pb.configure_parallel_alignment(ParallelAlignmentMode::FullBand64Tap, true, 0.0, 0.0);
+            assert_eq!(pb.pdc_host_samples(), master_pdc + 31);
+        }
     }
 
     proptest! {

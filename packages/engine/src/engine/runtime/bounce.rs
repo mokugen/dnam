@@ -453,4 +453,64 @@ mod tests {
             assert_eq!(max_diff, 0.0);
         }
     }
+
+    #[test]
+    fn test_render_offline_bounce_zero_ulp_streaming_parity_44k_to_384k() {
+        use crate::test_support::build_spatial_test_dnam_container;
+
+        let mut header = DnamJsonHeader::default_reference();
+        let container = build_spatial_test_dnam_container(&mut header, Tier::Full);
+
+        for &(sr_hz, expected_live_pdc, expected_master_pdc) in &[
+            (44_100_u32, 16_usize, 38_usize),
+            (48_000, 16, 38),
+            (88_200, 16, 38),
+            (96_000, 16, 38),
+            (176_400, 16, 32),
+            (192_000, 16, 32),
+            (352_800, 2, 2),
+            (384_000, 2, 2),
+        ] {
+            let mut eng_bounce =
+                DnamEngine::<ScalarBackend>::from_bytes(&container, Tier::Full, sr_hz).unwrap();
+            let mut eng_stream =
+                DnamEngine::<ScalarBackend>::from_bytes(&container, Tier::Full, sr_hz).unwrap();
+            assert_eq!(eng_bounce.latency_samples(), expected_live_pdc);
+            eng_stream.set_offline_bounce(true);
+            assert_eq!(eng_stream.latency_samples(), expected_master_pdc);
+
+            let n = 128_usize;
+            let in_l: alloc::vec::Vec<f32> =
+                (0..n).map(|i| 0.35 * ((i as f32) * 0.17).sin()).collect();
+            let in_r: alloc::vec::Vec<f32> = (0..n)
+                .map(|i| -0.25 * ((i as f32) * 0.13 + 0.4).cos())
+                .collect();
+            let (mut b_l, mut b_r) = (alloc::vec![0.0_f32; n], alloc::vec![0.0_f32; n]);
+            eng_bounce.render_offline_bounce(&in_l, &in_r, &mut b_l, &mut b_r);
+
+            let mut pad_l = in_l.clone();
+            let mut pad_r = in_r.clone();
+            pad_l.resize(n + expected_master_pdc, 0.0);
+            pad_r.resize(n + expected_master_pdc, 0.0);
+            let (mut s_l, mut s_r) = (
+                alloc::vec![0.0_f32; n + expected_master_pdc],
+                alloc::vec![0.0_f32; n + expected_master_pdc],
+            );
+            eng_stream.process_block(&pad_l, &pad_r, &mut s_l, &mut s_r);
+
+            assert!(b_l.iter().any(|&v| v.abs() > 1.0e-4));
+            for i in 0..n {
+                assert_eq!(
+                    b_l[i].to_bits(),
+                    s_l[i + expected_master_pdc].to_bits(),
+                    "0-ULP streaming-to-bounce mismatch L @ sr={sr_hz} i={i}"
+                );
+                assert_eq!(
+                    b_r[i].to_bits(),
+                    s_r[i + expected_master_pdc].to_bits(),
+                    "0-ULP streaming-to-bounce mismatch R @ sr={sr_hz} i={i}"
+                );
+            }
+        }
+    }
 }
