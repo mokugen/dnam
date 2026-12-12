@@ -6,20 +6,30 @@ pub mod pooled;
 pub mod progress;
 pub mod seeders;
 
-pub use model::{NUM_TRANSPORT_QUADS_ULTRA, StereoTrainingPairs, TransportQuadF64};
+pub use model::{
+    DEFAULT_LOG2_FC_1KHZ, L_MODAL_BIQUADS_PER_TIER, LModalBiquadF64, MAX_LOG2_FC_HZ,
+    MIN_LOG2_FC_HZ, NUM_L_MODAL_BIQUADS_ULTRA, NUM_SPARSE_ER_TAPS_ULTRA, NUM_T_DENSE_TAPS_ULTRA,
+    NUM_TRANSPORT_QUADS_ULTRA, PooledBusPF64, PooledQuantizerF64, SONA_V5_MODEL_MAX_STACK_BYTES,
+    SPARSE_ER_TAPS_PER_TIER, SonaV5ModelF64, SonaV5StripF64, SonaV5WireArenas, SparseErTapF64,
+    StageTemporalRouteF64, StereoTrainingPairs, StripDStageF64, StripLStageF64, StripMStageF64,
+    StripSStageF64, T_DENSE_TAPS_PER_TIER, TRANSPORT_QUADS_PER_TIER, TransportQuadF64,
+    decode_dnam_bin_to_v5_model, encode_v5_model_to_arenas, encode_v5_model_to_dnam_bin,
+};
 pub use pooled::{
     CbLfoBindingCandidate, OP_T_CB_LFO_MATCH_TOL_HZ, OpNPreGrads, OpNPreParams, OpTBankEvalSpec,
     OpTCbLfoContext, OpTQuadAdjointGrads, OpTQuadAdjointSlices, eval_op_n_pre_and_adjoint,
     eval_op_n_pre_with_kappa_and_adjoint, eval_op_t_bank_stereo_and_adjoint,
-    eval_op_t_bank_stereo_with_cb_lfo_and_adjoint, eval_op_t_quad_stereo_and_adjoint,
-    eval_op_t_quad_stereo_with_cb_lfo_and_adjoint, has_wet_op_t_output, is_op_t_quad_active,
-    match_op_t_lfo_lanes_to_control_bus,
+    eval_op_t_bank_stereo_with_cb_lfo_and_adjoint, eval_op_t_quad_single_channel_forward,
+    eval_op_t_quad_stereo_and_adjoint, eval_op_t_quad_stereo_with_cb_lfo_and_adjoint,
+    has_wet_op_t_output, is_op_t_quad_active, match_op_t_lfo_lanes_to_control_bus,
 };
 pub use progress::{
     AtomicDnprProgress, DNPR_MAGIC, DnprProgressWire, PROGRESS_MAGIC_DNPR, ProgressMetrics,
     TrainingPhase, TrainingStatus, quantize_kautz_pole_q8,
 };
 pub use seeders::{
-    GCC_LS_EVAL_CAP, GCC_MAX_FFT_LEN, GCC_MAX_LAG_48K, GccPeakStats,
-    detect_gcc_phat_cepstrum_peaks, scaled_gcc_max_lag,
+    GCC_LS_EVAL_CAP, GCC_MAX_FFT_LEN, GCC_MAX_LAG_48K, GccPeakStats, OpPProbeSummary,
+    SSM_LFO_MAX_HZ, SSM_QUAD_LFO_COUNT, SSM_SHIMMER_MAX_HZ, SsmLfoSeed,
+    detect_gcc_phat_cepstrum_peaks, run_cpu_op_p_probe, scaled_gcc_max_lag,
+    seed_sparse_er_from_gcc_phat, seed_ssm_lfo_and_shimmer,
 };
