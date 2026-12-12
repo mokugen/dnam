@@ -12,9 +12,9 @@ Consult the [root `AGENTS.md`](../../AGENTS.md) for the workspace discovery map 
 
 - **`src/engine/` & `src/engine/patchbay/`:** `DnamEngine<'a, B>` wrapper over `dnam_vm::SonaVm`, Layer 1 `HostShellPatchbay` (Stereo, Mono, `4CM`, `WDW`, DualAmp, return/parallel alignment, M-S width), presets, tempo sync, and offline bounce.
 - **`src/dynamic/`:** Runtime SIMD backend dispatch (`DynamicDnamEngine<'a>`) with zero per-sample branching.
-- **`src/host/`:** Lock-free 3-lane SPSC control ingress, `AcceptedStateShadow`, 64 B Seqlock telemetry, ping-pong model swap, and `DnamHostHandle`.
-- **`src/container/`:** 64 B `.dnam` preamble, `zerocopy` v4.0 `DnamContainerView`, `DMU1`/`DMUE` mutable suffix framing, prefix tier slimming, and zero-copy `.dnam-bin` extraction (`extract_dnam_bin`).
-- **`src/provenance/`:** `DAU1` authentication envelopes, RFC 8785 JCS header digests, Ed25519 prefix commitments, `OemDeviceCertificate` attestation, RFC 9180 HPKE + ChaCha20-Poly1305 `.dnam-seal` (`DNSL`), buyer watermarking, and `.dnam-prev` containment (`PreviewGuardState`).
+- **`src/host/`:** Lock-free 3-lane SPSC control ingress, `AcceptedStateShadow`, 256 B `DNPR` Seqlock telemetry (including words `56..64` `modal_poles_q8[16]`), ping-pong model swap, and `DnamHostHandle`.
+- **`src/container/`:** 64 B `.dnam` preamble, `zerocopy` SONA v5.0 `DnamContainerView` (`15,552 / 18,496 / 23,936 / 33,728 B` cumulative `Arena 0..3`), `DMU1`/`DME1` mutable suffix framing, prefix tier slimming, and zero-copy `.dnam-bin` extraction (`extract_dnam_bin`).
+- **`src/provenance/`:** `DAU1` authentication envelopes, RFC 8785 JCS header digests, Ed25519 prefix commitments, `OemDeviceCertificate` attestation, RFC 9180 HPKE + ChaCha20-Poly1305 `.dnam-seal` (`DNSL`), live-carrier Tardos + `128`-lane signed-permutation & `SO(4)`/`SO(8)` buyer watermarking, `< 0.1 ms` stage-fused `.dnam-prev` synthesis (`synthesize_dnam_preview`), and real-time `.dnam-prev` containment (`PreviewGuardState`).
 - **`src/schema/`:** `#![no_std]` `serde` JSON header types, UI skew curves, `ControlClampDescriptor` compilation, and `DnamError`.
 
 ### Specification Rule Scope (`spec_scope.toml`)
