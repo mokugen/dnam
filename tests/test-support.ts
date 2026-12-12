@@ -703,3 +703,44 @@ export function checkEngineScopeEntry(
     errors.push(`r[${ruleId}]: scope='engine', but no verify[${ruleId}] in packages/engine`);
   }
 }
+
+export function collectSpecHeadingHierarchyViolations(
+  rel: string,
+  clean: string,
+  violations: string[],
+): void {
+  const headings = Array.from(clean.matchAll(HEADING_RE));
+  if (headings.length === 0) {
+    violations.push(`${rel}: spec has no Markdown headings`);
+    return;
+  }
+  let prevLevel = 0;
+  for (let idx = 0; idx < headings.length; idx++) {
+    const match = headings[idx];
+    if (!match) continue;
+    const level = (match[1] ?? "").length;
+    const title = (match[2] ?? "").trim();
+    const lineNo = clean.slice(0, match.index ?? 0).split("\n").length;
+    if (idx === 0) {
+      if (level !== 1) {
+        violations.push(`${rel}:${lineNo}: first heading must be H1 '#', found H${level}`);
+      }
+      prevLevel = level;
+      continue;
+    }
+    if (level === 1) {
+      violations.push(`${rel}:${lineNo}: duplicate H1 '#' heading '${title}'`);
+    } else if (idx === 1 && level !== 2) {
+      violations.push(
+        `${rel}:${lineNo}: first section heading after H1 must be H2 '##', found H${level}`,
+      );
+    } else if (level >= 5) {
+      violations.push(`${rel}:${lineNo}: H${level} heading '${title}' exceeds H4 ceiling`);
+    } else if (level > prevLevel + 1) {
+      violations.push(
+        `${rel}:${lineNo}: skipped heading level H${prevLevel} -> H${level} '${title}'`,
+      );
+    }
+    prevLevel = level;
+  }
+}
