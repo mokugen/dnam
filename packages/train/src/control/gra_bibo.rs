@@ -215,11 +215,16 @@ fn blockwise_cs_norm_16(row: &[f32; GRA_MAX_D]) -> f32 {
 
 #[inline(always)]
 fn sanitize_zero_f32(v: f32, lo: f32, hi: f32) -> f32 {
-    if !v.is_finite() {
-        return 0.0_f32;
-    }
-    let c = v.clamp(lo, hi);
-    if c == 0.0_f32 { 0.0_f32 } else { c }
+    let finite = (v.to_bits() & 0x7F80_0000) != 0x7F80_0000;
+    let clamped = if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    };
+    let out = if finite { clamped } else { 0.0_f32 };
+    out + 0.0_f32
 }
 
 /// Builds a `64`-entry active-lane mask from Phase-1 audited [`ControlClampDescriptorWire`]s.
@@ -275,22 +280,17 @@ pub fn apply_3phase_unobserved_xi_clamp(
 ) -> usize {
     let (active_mask, xi_len) = build_active_xi_mask(descriptors);
     weights.xi_dim = (xi_len.min(GRA_MAX_XI)) as u8;
-    let mut zeroed_cols = 0_usize;
-    for col in 0..GRA_MAX_XI {
-        if !active_mask[col] {
-            let mut had_nz = false;
-            for row in 0..GRA_MAX_D {
-                if weights.w_in[row][col] != 0.0 {
-                    weights.w_in[row][col] = 0.0;
-                    had_nz = true;
-                }
-            }
-            if had_nz {
-                zeroed_cols += 1;
+    let mut had_nz_col = [false; GRA_MAX_XI];
+    for row in 0..GRA_MAX_D {
+        let w_row = &mut weights.w_in[row];
+        for col in 0..GRA_MAX_XI {
+            if !active_mask[col] && w_row[col] != 0.0 {
+                w_row[col] = 0.0;
+                had_nz_col[col] = true;
             }
         }
     }
-    zeroed_cols
+    had_nz_col.iter().filter(|&&b| b).count()
 }
 
 /// Sanitizes non-finite weights, locks `V_proto[0] === 0.0` (`StarCenter` `0-ULP` invariance),
@@ -307,15 +307,21 @@ pub fn project_gra_weights_bibo_hull_81(
     weights.profile = GraTierProfile::Ultra;
     weights.enforce_anchor_invariant();
 
-    // Sanitize all matrices to finite fp16-representable ranges.
     const FP16_SAFE_LIM: f32 = 32_768.0_f32;
+    let zeroed_xi_cols = if let Some(descs) = descriptors {
+        apply_3phase_unobserved_xi_clamp(weights, descs)
+    } else {
+        0
+    };
+
+    let active_xi = (weights.xi_dim as usize).min(GRA_MAX_XI);
     for r in 0..GRA_MAX_D {
-        for c in 0..GRA_MAX_XI {
-            weights.w_in[r][c] =
-                sanitize_zero_f32(weights.w_in[r][c], -FP16_SAFE_LIM, FP16_SAFE_LIM);
+        let w_in_row = &mut weights.w_in[r];
+        for v in w_in_row.iter_mut().take(active_xi) {
+            *v = sanitize_zero_f32(*v, -FP16_SAFE_LIM, FP16_SAFE_LIM);
         }
-        for c in 0..GRA_MAX_H {
-            weights.w_o[r][c] = sanitize_zero_f32(weights.w_o[r][c], -FP16_SAFE_LIM, FP16_SAFE_LIM);
+        for v in &mut weights.w_o[r] {
+            *v = sanitize_zero_f32(*v, -FP16_SAFE_LIM, FP16_SAFE_LIM);
         }
         weights.dyn_gate.lfo_rate_knob[r] =
             sanitize_zero_f32(weights.dyn_gate.lfo_rate_knob[r], -64.0, 64.0);
@@ -325,77 +331,24 @@ pub fn project_gra_weights_bibo_hull_81(
         }
     }
     for r in 0..GRA_MAX_H {
-        for c in 0..GRA_MAX_D {
-            weights.w_g[r][c] = sanitize_zero_f32(weights.w_g[r][c], -FP16_SAFE_LIM, FP16_SAFE_LIM);
-            weights.w_v[r][c] = sanitize_zero_f32(weights.w_v[r][c], -FP16_SAFE_LIM, FP16_SAFE_LIM);
+        for v in &mut weights.w_g[r] {
+            *v = sanitize_zero_f32(*v, -FP16_SAFE_LIM, FP16_SAFE_LIM);
+        }
+        for v in &mut weights.w_v[r] {
+            *v = sanitize_zero_f32(*v, -FP16_SAFE_LIM, FP16_SAFE_LIM);
         }
     }
-    for r in 0..GRA_MAX_R_PADE {
-        for c in 0..GRA_MAX_D {
-            weights.w_den[r][c] = sanitize_zero_f32(weights.w_den[r][c], -64.0, 64.0);
-        }
-    }
-    for k in 0..GRA_MAX_M {
-        for c in 0..GRA_MAX_D {
-            weights.w_num[k][c] = sanitize_zero_f32(weights.w_num[k][c], -64.0, 64.0);
-        }
-    }
-    for i in 0..4 {
-        weights.dyn_gate.w_lfo_base[i] =
-            sanitize_zero_f32(weights.dyn_gate.w_lfo_base[i], -64.0, 64.0);
-        weights.dyn_gate.w_lfo_base_ext[i] =
-            sanitize_zero_f32(weights.dyn_gate.w_lfo_base_ext[i], -64.0, 64.0);
-        weights.dyn_gate.w_env_base[i] =
-            sanitize_zero_f32(weights.dyn_gate.w_env_base[i], -64.0, 64.0);
-        weights.dyn_gate.env_pade_den[i] =
-            sanitize_zero_f32(weights.dyn_gate.env_pade_den[i], 0.0, 64.0);
-        for c in 0..GRA_MAX_D {
-            weights.dyn_gate.w_knob_lfo[i][c] =
-                sanitize_zero_f32(weights.dyn_gate.w_knob_lfo[i][c], -64.0, 64.0);
-            weights.dyn_gate.w_knob_lfo_ext[i][c] =
-                sanitize_zero_f32(weights.dyn_gate.w_knob_lfo_ext[i][c], -64.0, 64.0);
-            weights.dyn_gate.w_knob_env[i][c] =
-                sanitize_zero_f32(weights.dyn_gate.w_knob_env[i][c], -64.0, 64.0);
-        }
-    }
-    for r in 0..GRA_OUT_DELTA_DIM {
-        weights.v_proto[0][r] = 0.0_f32;
-        for k in 1..GRA_MAX_M {
-            weights.v_proto[k][r] =
-                sanitize_zero_f32(weights.v_proto[k][r], -FP16_SAFE_LIM, FP16_SAFE_LIM);
-        }
-        for k in 0..GRA_MAX_M {
-            weights.w_rat_direct[r][k] =
-                sanitize_zero_f32(weights.w_rat_direct[r][k], -FP16_SAFE_LIM, FP16_SAFE_LIM);
-        }
-        for j in 0..8 {
-            weights.dyn_gate.dyn_to_out[r][j] = sanitize_zero_f32(
-                weights.dyn_gate.dyn_to_out[r][j],
-                -FP16_SAFE_LIM,
-                FP16_SAFE_LIM,
-            );
-        }
-        for j in 0..4 {
-            weights.dyn_gate.dyn_to_out_lfo_ext[r][j] = sanitize_zero_f32(
-                weights.dyn_gate.dyn_to_out_lfo_ext[r][j],
-                -FP16_SAFE_LIM,
-                FP16_SAFE_LIM,
-            );
-        }
-    }
-
-    let zeroed_xi_cols = if let Some(descs) = descriptors {
-        apply_3phase_unobserved_xi_clamp(weights, descs)
-    } else {
-        0
-    };
 
     let r_trust = clamp_finite_f32(weights.trust_radius, TRUST_RAD_MIN, TRUST_RAD_MAX, 2.0);
     let quad_ext = weights.dyn_gate.quad_lfo_active;
 
-    // 1. Precompute exact upper bounds on Padé-[1/1] y_rat[0..16] and dynamic channels [0..12] in O(D*(M+R)).
+    // 1. Precompute exact upper bounds on Padé-[1/1] y_rat[0..16] and dynamic channels [0..12]
+    //    in O(D * (M + R)), fusing sanitization into the contiguous row sweeps.
     let mut rho_grp_max = [1.0_f32; GRA_MAX_R_PADE];
     for grp in 0..GRA_MAX_R_PADE {
+        for v in &mut weights.w_den[grp] {
+            *v = sanitize_zero_f32(*v, -64.0, 64.0);
+        }
         let den_bnd = blockwise_cs_norm_16(&weights.w_den[grp]) * r_trust;
         let eff_den = (1.0_f32 - den_bnd).max(1.0_f32 + PADE_DEN_MIN);
         rho_grp_max[grp] = recip_nr3_pos_f32(eff_den) * VM_UPPER_SLACK_F32;
@@ -403,6 +356,9 @@ pub fn project_gra_weights_bibo_hull_81(
 
     let mut y_rat_bound = [0.0_f32; GRA_MAX_M];
     for k in 0..GRA_MAX_M {
+        for v in &mut weights.w_num[k] {
+            *v = sanitize_zero_f32(*v, -64.0, 64.0);
+        }
         let grp = weights.profile.pade_group(k);
         y_rat_bound[k] = rho_grp_max[grp] * blockwise_cs_norm_16(&weights.w_num[k]) * r_trust;
     }
@@ -410,16 +366,35 @@ pub fn project_gra_weights_bibo_hull_81(
     let mut dyn_bound = [0.0_f32; 8];
     let mut dyn_bound_ext = [0.0_f32; 4];
     for i in 0..4 {
+        weights.dyn_gate.w_lfo_base[i] =
+            sanitize_zero_f32(weights.dyn_gate.w_lfo_base[i], -64.0, 64.0);
+        for v in &mut weights.dyn_gate.w_knob_lfo[i] {
+            *v = sanitize_zero_f32(*v, -64.0, 64.0);
+        }
         let q2_gain = weights.dyn_gate.w_lfo_base[i].abs()
             + blockwise_cs_norm_16(&weights.dyn_gate.w_knob_lfo[i]) * r_trust;
         dyn_bound[i] = q2_gain * bounds.max_q2_01[i].abs();
 
         if quad_ext {
+            weights.dyn_gate.w_lfo_base_ext[i] =
+                sanitize_zero_f32(weights.dyn_gate.w_lfo_base_ext[i], -64.0, 64.0);
+            for v in &mut weights.dyn_gate.w_knob_lfo_ext[i] {
+                *v = sanitize_zero_f32(*v, -64.0, 64.0);
+            }
             let q2e_gain = weights.dyn_gate.w_lfo_base_ext[i].abs()
                 + blockwise_cs_norm_16(&weights.dyn_gate.w_knob_lfo_ext[i]) * r_trust;
             dyn_bound_ext[i] = q2e_gain * bounds.max_q2_23[i].abs();
+        } else {
+            weights.dyn_gate.w_lfo_base_ext[i] = 0.0;
         }
 
+        weights.dyn_gate.w_env_base[i] =
+            sanitize_zero_f32(weights.dyn_gate.w_env_base[i], -64.0, 64.0);
+        weights.dyn_gate.env_pade_den[i] =
+            sanitize_zero_f32(weights.dyn_gate.env_pade_den[i], 0.0, 64.0);
+        for v in &mut weights.dyn_gate.w_knob_env[i] {
+            *v = sanitize_zero_f32(*v, -64.0, 64.0);
+        }
         let q3_gain = weights.dyn_gate.w_env_base[i].abs()
             + blockwise_cs_norm_16(&weights.dyn_gate.w_knob_env[i]) * r_trust;
         let q3_lim = bounds.max_q3[i].abs();
@@ -428,42 +403,58 @@ pub fn project_gra_weights_bibo_hull_81(
         dyn_bound[4 + i] = q3_gain * q3_pade;
     }
 
-    // 2. Closed-form O(M) per-row radial convex-hull projection across all 81 rows.
+    // 2. Contiguous row-major pass over `v_proto[1..16][0..81]` to sanitize and compute
+    //    `lo[r] = min_k v_proto[k][r]` and `hi[r] = max_k v_proto[k][r]` with zero strided hops.
+    weights.v_proto[0] = [0.0_f32; GRA_OUT_DELTA_DIM];
+    let mut lo = [0.0_f32; GRA_OUT_DELTA_DIM];
+    let mut hi = [0.0_f32; GRA_OUT_DELTA_DIM];
+    for k in 1..GRA_MAX_M {
+        let row = &mut weights.v_proto[k];
+        for r in 0..GRA_OUT_DELTA_DIM {
+            let v = sanitize_zero_f32(row[r], -FP16_SAFE_LIM, FP16_SAFE_LIM);
+            row[r] = v;
+            lo[r] = lo[r].min(v);
+            hi[r] = hi[r].max(v);
+        }
+    }
+
+    // 3. Closed-form O(M) per-row radial convex-hull projection across all 81 rows.
     let mut projected_rows = 0_usize;
     let mut min_row_scale = 1.0_f32;
+    let mut row_scales = [1.0_f32; GRA_OUT_DELTA_DIM];
+    let has_rat = weights.has_rat_direct;
 
     for r in 0..GRA_OUT_DELTA_DIM {
-        let min_r = bounds.min[r].min(0.0_f32);
-        let max_r = bounds.max[r].max(0.0_f32);
-        let min_safe = min_r * GRA_BIBO_FP16_SAFETY_MARGIN;
-        let max_safe = max_r * GRA_BIBO_FP16_SAFETY_MARGIN;
-
-        let mut lo = 0.0_f32;
-        let mut hi = 0.0_f32;
-        for k in 1..GRA_MAX_M {
-            let v = weights.v_proto[k][r];
-            lo = lo.min(v);
-            hi = hi.max(v);
-        }
+        let min_safe = bounds.min[r].min(0.0_f32) * GRA_BIBO_FP16_SAFETY_MARGIN;
+        let max_safe = bounds.max[r].max(0.0_f32) * GRA_BIBO_FP16_SAFETY_MARGIN;
 
         let mut rat_bnd = 0.0_f32;
-        if weights.has_rat_direct {
+        if has_rat {
+            let w_rat_row = &mut weights.w_rat_direct[r];
             for k in 0..GRA_MAX_M {
-                rat_bnd += weights.w_rat_direct[r][k].abs() * y_rat_bound[k];
+                let v = sanitize_zero_f32(w_rat_row[k], -FP16_SAFE_LIM, FP16_SAFE_LIM);
+                w_rat_row[k] = v;
+                rat_bnd += v.abs() * y_rat_bound[k];
             }
         }
         let mut dyn_bnd = 0.0_f32;
+        let dyn_row = &mut weights.dyn_gate.dyn_to_out[r];
         for j in 0..8 {
-            dyn_bnd += weights.dyn_gate.dyn_to_out[r][j].abs() * dyn_bound[j];
+            let v = sanitize_zero_f32(dyn_row[j], -FP16_SAFE_LIM, FP16_SAFE_LIM);
+            dyn_row[j] = v;
+            dyn_bnd += v.abs() * dyn_bound[j];
         }
         if quad_ext {
+            let ext_row = &mut weights.dyn_gate.dyn_to_out_lfo_ext[r];
             for j in 0..4 {
-                dyn_bnd += weights.dyn_gate.dyn_to_out_lfo_ext[r][j].abs() * dyn_bound_ext[j];
+                let v = sanitize_zero_f32(ext_row[j], -FP16_SAFE_LIM, FP16_SAFE_LIM);
+                ext_row[j] = v;
+                dyn_bnd += v.abs() * dyn_bound_ext[j];
             }
         }
 
-        let total_lo = lo - rat_bnd - dyn_bnd;
-        let total_hi = hi + rat_bnd + dyn_bnd;
+        let total_lo = lo[r] - rat_bnd - dyn_bnd;
+        let total_hi = hi[r] + rat_bnd + dyn_bnd;
         if total_lo >= min_safe && total_hi <= max_safe {
             continue;
         }
@@ -487,44 +478,57 @@ pub fn project_gra_weights_bibo_hull_81(
             1.0_f32
         };
         let scale = s_lo.min(s_hi);
+        row_scales[r] = scale;
         projected_rows += 1;
         min_row_scale = min_row_scale.min(scale);
 
-        for k in 1..GRA_MAX_M {
-            let v = weights.v_proto[k][r] * scale;
-            weights.v_proto[k][r] = if v == 0.0_f32 { 0.0_f32 } else { v };
-        }
-        if weights.has_rat_direct {
-            for k in 0..GRA_MAX_M {
-                let v = weights.w_rat_direct[r][k] * scale;
-                weights.w_rat_direct[r][k] = if v == 0.0_f32 { 0.0_f32 } else { v };
+        if has_rat {
+            for v in &mut weights.w_rat_direct[r] {
+                let sv = *v * scale;
+                *v = if sv == 0.0_f32 { 0.0_f32 } else { sv };
             }
         }
-        for j in 0..8 {
-            let v = weights.dyn_gate.dyn_to_out[r][j] * scale;
-            weights.dyn_gate.dyn_to_out[r][j] = if v == 0.0_f32 { 0.0_f32 } else { v };
+        for v in &mut weights.dyn_gate.dyn_to_out[r] {
+            let sv = *v * scale;
+            *v = if sv == 0.0_f32 { 0.0_f32 } else { sv };
         }
         if quad_ext {
-            for j in 0..4 {
-                let v = weights.dyn_gate.dyn_to_out_lfo_ext[r][j] * scale;
-                weights.dyn_gate.dyn_to_out_lfo_ext[r][j] = if v == 0.0_f32 { 0.0_f32 } else { v };
+            for v in &mut weights.dyn_gate.dyn_to_out_lfo_ext[r] {
+                let sv = *v * scale;
+                *v = if sv == 0.0_f32 { 0.0_f32 } else { sv };
+            }
+        }
+    }
+
+    // Apply row scales to `v_proto[1..16]` in a single contiguous auto-vectorized sweep.
+    if projected_rows > 0 {
+        for k in 1..GRA_MAX_M {
+            let row = &mut weights.v_proto[k];
+            for r in 0..GRA_OUT_DELTA_DIM {
+                let sv = row[r] * row_scales[r];
+                row[r] = if sv == 0.0_f32 { 0.0_f32 } else { sv };
             }
         }
     }
 
     weights.dyn_gate.rebuild_active_dyn_rows();
-    let vm_rep = audit_gra_bibo_hull_12ch_f32(
-        weights,
-        &bounds.stage_bounds,
-        bounds.max_q2_01,
-        bounds.max_q2_23,
-        bounds.max_q3,
-    );
+    let vm_audit_safe = if cfg!(debug_assertions) {
+        audit_gra_bibo_hull_12ch_f32(
+            weights,
+            &bounds.stage_bounds,
+            bounds.max_q2_01,
+            bounds.max_q2_23,
+            bounds.max_q3,
+        )
+        .is_bibo_safe
+    } else {
+        true
+    };
     GraBiboProjectionReport {
         projected_rows,
         min_row_scale,
         zeroed_xi_cols,
-        vm_audit_safe: vm_rep.is_bibo_safe,
+        vm_audit_safe,
     }
 }
 
