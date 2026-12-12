@@ -87,6 +87,28 @@ pub const fn is_finite_bits(x: f32) -> bool {
     (x.to_bits() & IEEE754_F32_EXP_MASK) != IEEE754_F32_EXP_MASK
 }
 
+/// Pure-bitmask NaN test avoiding `f32::is_nan()` float comparisons.
+#[inline(always)]
+#[must_use]
+pub const fn is_nan_bits(x: f32) -> bool {
+    (x.to_bits() & IEEE754_F32_ABS_MASK) > IEEE754_F32_EXP_MASK
+}
+
+/// Value-only inclusive float range check avoiding `RangeInclusive::contains(&f32)` (which
+/// materializes a non-logical pointer in SPIR-V logical addressing mode).
+#[inline(always)]
+#[must_use]
+pub const fn in_range_f32(x: f32, lo: f32, hi: f32) -> bool {
+    x >= lo && x <= hi
+}
+
+/// Value-only inclusive `i32` range check avoiding `RangeInclusive::contains(&i32)` in SPIR-V.
+#[inline(always)]
+#[must_use]
+pub const fn in_range_i32(x: i32, lo: i32, hi: i32) -> bool {
+    x >= lo && x <= hi
+}
+
 /// Scrubs `NaN`/`±Inf` to `+0.0`, flushes subnormals, and maps `-0.0` to `+0.0`.
 #[inline(always)]
 #[must_use]
@@ -248,16 +270,16 @@ pub fn eval_ltv_step_coeffs(lp: &LtvLaneParams, e_prev: f32, p_carrier: f32) -> 
     let p_c = clamp_f32_fallback(p_carrier, -MAX_LTV_MOD_INPUT, MAX_LTV_MOD_INPUT, 0.0);
 
     let oct_raw = lp.w_g * e_c + lp.w_p * p_c;
-    let oct_open = (-5.0..=5.0).contains(&oct_raw);
+    let oct_open = in_range_f32(oct_raw, -5.0, 5.0);
     let g_scale = exp2_clamped5_f32(oct_raw);
     let g_eff_raw = lp.g_base * g_scale;
-    let g_open = (MIN_TPT_G..=MAX_LTV_TPT_G).contains(&g_eff_raw);
+    let g_open = in_range_f32(g_eff_raw, MIN_TPT_G, MAX_LTV_TPT_G);
     let g = clamp_f32_fallback(g_eff_raw, MIN_TPT_G, MAX_LTV_TPT_G, MIN_TPT_G);
 
     let e_pos_open = e_c > 0.0;
     let e_pos = if e_pos_open { e_c } else { 0.0 };
     let k_eff_raw = lp.k_base + lp.w_k * e_pos;
-    let k_open = (0.0..=MAX_LTV_TPT_K_EFF).contains(&k_eff_raw);
+    let k_open = in_range_f32(k_eff_raw, 0.0, MAX_LTV_TPT_K_EFF);
     let k = clamp_f32_fallback(k_eff_raw, 0.0, MAX_LTV_TPT_K_EFF, 0.0);
 
     let a1 = scalar_rcp_ge1_nr2_f32(1.0 + g * (g + k));
@@ -483,7 +505,7 @@ pub fn backprop_mix_m_stereo(
     let xc_r = flush_vec4(x_r);
     let y_l = apply_mix_m_vec4(xc_l, cols);
     let y_r = apply_mix_m_vec4(xc_r, cols);
-    let c_open = (0.0..=MAX_MIX_M_MS_COUPLE).contains(&ms_couple);
+    let c_open = in_range_f32(ms_couple, 0.0, MAX_MIX_M_MS_COUPLE);
     let c = clamp_f32_fallback(ms_couple, 0.0, MAX_MIX_M_MS_COUPLE, 0.0);
     let mid = (y_l + y_r) * 0.5;
     let d_ms = if c_open {

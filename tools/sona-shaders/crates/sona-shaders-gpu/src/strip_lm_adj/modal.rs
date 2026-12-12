@@ -11,7 +11,7 @@ use crate::abi::{
 };
 use crate::strip_math::{
     LmParamsUnpacked, add_lane, build_tpt_adj_elem, clamp_f32_fallback, flush_zero, get_lane,
-    load_vec4, set_lane, store_vec4,
+    in_range_f32, load_vec4, set_lane, store_vec4,
 };
 use crate::strip_scans::{
     reduce_sum_f32_4_in_lm_scratch, tpt_adjoint_reverse_suffix_256,
@@ -44,8 +44,8 @@ fn eval_modal_biquad_grads(
 ) -> (f32, f32, f32) {
     let g = clamp_f32_fallback(g_raw, MIN_TPT_G, MAX_LTV_TPT_G, MIN_TPT_G);
     let k = clamp_f32_fallback(k_raw, L_MODAL_MIN_K, L_MODAL_MAX_K, L_MODAL_MIN_K);
-    let g_open = (MIN_TPT_G..=MAX_LTV_TPT_G).contains(&g_raw);
-    let k_open = (L_MODAL_MIN_K..=L_MODAL_MAX_K).contains(&k_raw);
+    let g_open = in_range_f32(g_raw, MIN_TPT_G, MAX_LTV_TPT_G);
+    let k_open = in_range_f32(k_raw, L_MODAL_MIN_K, L_MODAL_MAX_K);
 
     let v3 = u - s2_prev;
     let v1 = a1 * s1_prev + a2 * v3;

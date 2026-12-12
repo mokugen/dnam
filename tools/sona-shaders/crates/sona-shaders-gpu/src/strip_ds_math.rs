@@ -7,15 +7,18 @@
 //! `ref[train.pipeline.webgpu-scans-and-ozaki]`, `ref[arch.operators.differentiability]`).
 
 use crate::abi::{DS_PARAMS_VEC4_STRIDE, ds_param_slots};
-use crate::strip_math::{clamp_f32_fallback, flush_zero, get_lane, is_finite_bits, load_vec4};
+use crate::strip_math::{
+    clamp_f32_fallback, flush_zero, get_lane, in_range_i32, is_finite_bits, is_nan_bits, load_vec4,
+};
 use dnam_kernels::{
-    DYN_D_SAFETY_RAIL, IEEE754_F32_EXP_ALL_ONES, IEEE754_F32_EXP_BIAS, IEEE754_F32_EXP_MASK,
-    IEEE754_F32_MANTISSA_BITS, IEEE754_F32_MANTISSA_MASK, IEEE754_F32_ONE_BITS, LOG_VCA_MAX_C_KNEE,
-    LOG_VCA_MAX_ENV, LOG_VCA_MAX_OCT, LOG_VCA_MIN_C_KNEE, LOG_VCA_MIN_OCT, MAX_ALG_R,
-    MAX_DYN_D_B_DYN, MAX_DYN_D_BETA, MAX_DYN_D_CARRIER, MAX_DYN_D_W_P, MAX_PARALRU_R_F32,
-    MAX_SHAPE_S_DRIVE, MAX_SHAPE_S_G_EVEN, SHAPE_S_SAFETY_RAIL, const_abs_f32, const_f32_pow2,
+    DYN_D_SAFETY_RAIL, FAST_LOG2_CEIL, FAST_LOG2_FLOOR, IEEE754_F32_EXP_ALL_ONES,
+    IEEE754_F32_EXP_BIAS, IEEE754_F32_EXP_MASK, IEEE754_F32_MANTISSA_BITS,
+    IEEE754_F32_MANTISSA_MASK, IEEE754_F32_ONE_BITS, LOG_VCA_MAX_C_KNEE, LOG_VCA_MAX_ENV,
+    LOG_VCA_MAX_OCT, LOG_VCA_MIN_C_KNEE, LOG_VCA_MIN_OCT, MAX_ALG_R, MAX_DYN_D_B_DYN,
+    MAX_DYN_D_BETA, MAX_DYN_D_CARRIER, MAX_DYN_D_W_P, MAX_PARALRU_R_F32, MAX_SHAPE_S_DRIVE,
+    MAX_SHAPE_S_G_EVEN, SHAPE_S_SAFETY_RAIL, const_abs_f32, const_f32_pow2,
     eval_alg_adaa1_backward_f32, eval_alg_adaa1_f32, eval_c2_wf_odd_val_and_deriv_f32,
-    exp2_clamped5_f32, fast_log2_f32, scrub_clamped_alg_endpoint_f32, soft_rect_quartic_f32,
+    exp2_clamped5_f32, scrub_clamped_alg_endpoint_f32, soft_rect_quartic_f32,
 };
 use spirv_std::glam::Vec4;
 
@@ -154,13 +157,40 @@ pub fn smooth_full_wave_val_and_deriv(u: f32) -> (f32, f32) {
     (flush_zero(p + n), dp - dn)
 }
 
-/// Evaluates `fast_log2_f32(x)` and exact piecewise-smooth `d(fast_log2)/dx` (`0 FDIV`,
+/// Pure-bitmask `0-ULP` GPU mirror of `dnam_kernels::fast_log2_f32` avoiding `OpConstant Inf`.
+#[inline(always)]
+#[must_use]
+pub fn fast_log2_gpu(x: f32) -> f32 {
+    if is_nan_bits(x) || x <= 0.0 {
+        return FAST_LOG2_FLOOR;
+    }
+    if !is_finite_bits(x) {
+        return FAST_LOG2_CEIL;
+    }
+    let bits = x.to_bits();
+    let (norm_bits, exp_adj) = if (bits & IEEE754_F32_EXP_MASK) == 0 {
+        let scaled = x * const_f32_pow2(24);
+        (scaled.to_bits(), -24_i32)
+    } else {
+        (bits, 0_i32)
+    };
+    let exp_unbiased = (((norm_bits >> IEEE754_F32_MANTISSA_BITS) & IEEE754_F32_EXP_ALL_ONES)
+        as i32)
+        - (IEEE754_F32_EXP_BIAS as i32)
+        + exp_adj;
+    let mant_bits = (norm_bits & IEEE754_F32_MANTISSA_MASK) | IEEE754_F32_ONE_BITS;
+    let f = f32::from_bits(mant_bits) - 1.0;
+    let poly = LOG2_A0 + f * (LOG2_A1 + f * LOG2_A2);
+    (exp_unbiased as f32) + f + f * (1.0 - f) * poly
+}
+
+/// Evaluates `fast_log2_gpu(x)` and exact piecewise-smooth `d(fast_log2)/dx` (`0 FDIV`,
 /// zero `OpConstant Inf`).
 #[inline(always)]
 #[must_use]
 pub fn fast_log2_val_and_deriv_gpu(x: f32) -> (f32, f32) {
     if !is_finite_bits(x) || x <= 0.0 {
-        return (fast_log2_f32(x), 0.0);
+        return (fast_log2_gpu(x), 0.0);
     }
     let bits = x.to_bits();
     let (norm_bits, exp_adj) = if (bits & IEEE754_F32_EXP_MASK) == 0 {
@@ -179,7 +209,7 @@ pub fn fast_log2_val_and_deriv_gpu(x: f32) -> (f32, f32) {
     let dpoly = LOG2_A1 + 2.0 * LOG2_A2 * f;
     let val = (exp_unbiased as f32) + f + f * (1.0 - f) * poly;
     let dval_df = 1.0 + (1.0 - 2.0 * f) * poly + f * (1.0 - f) * dpoly;
-    let inv_pow2_e = if (-126..=126).contains(&exp_unbiased) {
+    let inv_pow2_e = if in_range_i32(exp_unbiased, -126, 126) {
         f32::from_bits(((IEEE754_F32_EXP_BIAS as i32 - exp_unbiased) as u32) << 23)
     } else {
         0.0
@@ -194,7 +224,7 @@ pub fn eval_vca_fwd(e: f32, p: &DsLaneParams) -> f32 {
     let e_c = clamp_f32_fallback(e, 0.0, LOG_VCA_MAX_ENV, 0.0);
     let excess_lin = e_c - p.theta_lin;
     let e_excess = (if excess_lin > 0.0 { excess_lin } else { 0.0 }) + p.c_knee;
-    let oct_raw = fast_log2_f32(e_excess) - p.l_scale;
+    let oct_raw = fast_log2_gpu(e_excess) - p.l_scale;
     let excess_oct = if oct_raw > 0.0 { oct_raw } else { 0.0 };
     let exp_arg = clamp_f32_fallback(
         p.b_makeup - p.slope * excess_oct,
