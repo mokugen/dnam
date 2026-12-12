@@ -19,13 +19,14 @@ adrs:
   - ADR-0022
   - ADR-0027
   - ADR-0030
+  - ADR-0031
 ---
 
 # Single-File Cloud-Ready Project & Capture Vault Container (`.dnam-proj` / `DNPJ`)
 
 This specification defines the `.dnam-proj` (`"DNPJ"`, v5.0, `"architecture": "sona"`) Project & Capture Vault Binary Format using packed little-endian 64 B-aligned binary records.
 
-It pairs with [dnam_binary_format.md](dnam_binary_format.md) and `DNWB` white-box pipe headers (64-byte `DNWB` Header, wire framing version 1) to fulfill [REQ-3.1–REQ-3.3, REQ-5.3, REQ-8.1, REQ-8.2, REQ-8.8](../../requirements/system_goals_and_requirements.md), [ADR-0020](../../adr/0020-modular-monorepo-and-dnam-proj-container.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [ADR-0027](../../adr/0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md), and [ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md).
+It pairs with [dnam_binary_format.md](dnam_binary_format.md) and `DNWB` white-box pipe headers (64-byte `DNWB` Header, wire framing version 1) to fulfill [REQ-3.1–REQ-3.3, REQ-5.3, REQ-8.1, REQ-8.2, REQ-8.8](../../requirements/system_goals_and_requirements.md), [ADR-0020](../../adr/0020-modular-monorepo-and-dnam-proj-container.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [ADR-0027](../../adr/0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md), [ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md), and [ADR-0031](../../adr/0031-suite-agile-post-quantum-container-security.md).
 
 ---
 
@@ -304,18 +305,22 @@ Export then applies lossless keyless prefix truncation (`ref[container.dnam.tier
 
 `r[container.proj.auth-signature]`
 
-When signed (`PROJ_FLAG_HAS_AUTH`), the `AUTH` chunk (`chunk_id = 0`) stores an exact 128 B (2-CL) `AUTH` record (`PROJ_AUTH_RECORD_BYTES = 128`) containing an Ed25519 signature over the domain-separated transcript encoded with `encode_domain_field(k, v) = u32le(len(k)) || k || u64le(len(v)) || v`:
+When signed (`PROJ_FLAG_HAS_AUTH`), the `AUTH` chunk (`chunk_id = 0`) stores a 64 B-aligned suite-agile `AUTH` header followed by the creator's RFC 10073 `MLDSA87-ECDSA-P384-SHA384` composite public key and composite signature (zero-padded to a 64 B boundary) over the domain-separated transcript encoded with `encode_domain_field(k, v) = u32le(len(k)) || k || u64le(len(v)) || v`:
 
 | Offset / Segment | Bytes | LE Wire Type | Field & Signing Transcript |
 | :--- | :---: | :--- | :--- |
 | `AUTH` 0..4 | 4 | `u8[4]` | `magic`: Exact `"AUTH"` |
-| `AUTH` 4..6 | 2 | `u16le` | `version`: Must equal 5 |
-| `AUTH` 6..32 | 26 | `u8[26]` | `reserved`: All 26 bytes must equal `0x00` |
-| `AUTH` 32..64 | 32 | `u8[32]` | `signer_pubkey_ed25519`: Creator Ed25519 verifying public key |
-| `AUTH` 64..128 | 64 | `u8[64]` | `signature_ed25519`: Ed25519 signature over concatenated `encode_domain_field` tuples below |
-| Sign Msg Field 1 | 42 | UTF-8 + bytes | `encode_domain_field("domain", "DNPJ-PROJECT-MANIFEST-V3")` |
-| Sign Msg Field 2 | 65 | bytes | `encode_domain_field("signer_pubkey_ed25519", signer_pubkey_ed25519[32])` |
-| Sign Msg Field 3 | 69 | bytes | `encode_domain_field("manifest_immutable_sha256", immutable_jcs_sha256[32])` |
-| Sign Msg Field 4 | `34 + 52 * M` | bytes | `encode_domain_field("chunk_directory_v3", u32le(M) \|\| M × (fourcc[4] \|\| chunk_id u32le \|\| flags u32le \|\| byte_len u64le \|\| sha256[32]))` for all `M` non-`AUTH` chunks |
+| `AUTH` 4..6 | 2 | `u16le` | `version_major`: Must equal 5 |
+| `AUTH` 6..8 | 2 | `u16le` | `sig_suite_id`: Canonical `0x0002` (`SUITE_SIG_MLDSA87_ECDSA_P384_SHA384`) |
+| `AUTH` 8..12 | 4 | `u32le` | `pubkey_len`: Strictly 2,689 for suite `0x0002` |
+| `AUTH` 12..16 | 4 | `u32le` | `sig_len`: Canonical RFC 10073 composite signature byte length |
+| `AUTH` 16..64 | 48 | `u8[48]` | `reserved`: All 48 bytes must equal `0x00` |
+| `AUTH` 64..`64+pubkey_len` | `pubkey_len` | `u8[pubkey_len]` | `signer_pubkey`: 2,689 B composite creator verifying key (2,592 B ML-DSA-87 \|\| 97 B uncompressed SEC1 P-384) |
+| `AUTH` `+0..+sig_len` | `sig_len` | `u8[sig_len]` | `signature`: RFC 10073 composite signature over concatenated `encode_domain_field` tuples below, zero-padded to 64 B |
+| Sign Msg Field 1 | 42 | UTF-8 + bytes | `encode_domain_field("domain", "DNPJ-PROJECT-MANIFEST-V5")` |
+| Sign Msg Field 2 | 26 | bytes | `encode_domain_field("sig_suite_id", u16le(sig_suite_id))` |
+| Sign Msg Field 3 | `25 + pubkey_len` | bytes | `encode_domain_field("signer_pubkey", signer_pubkey[pubkey_len])` |
+| Sign Msg Field 4 | 69 | bytes | `encode_domain_field("manifest_immutable_sha256", immutable_jcs_sha256[32])` |
+| Sign Msg Field 5 | `34 + 52 * M` | bytes | `encode_domain_field("chunk_directory_v5", u32le(M) \|\| M × (fourcc[4] \|\| chunk_id u32le \|\| flags u32le \|\| byte_len u64le \|\| sha256[32]))` for all `M` non-`AUTH` chunks |
 
 Any tampering with the immutable manifest fields, chunk directory, `STMC` stem capsules, `STAT` Gram entries, or `WGHT` weights fails fast with `CryptoVerificationFailed`.

@@ -22,11 +22,12 @@ adrs:
   - ADR-0026
   - ADR-0027
   - ADR-0030
+  - ADR-0031
 ---
 
 # `.dnam` Hybrid Binary Container & < 50 ns Zero-Copy Hardware Loader
 
-DNAM defines five companion 64 B cache-line and SIMD-aligned v5.0 (`"architecture": "sona"`) binary container formats across a three-layer stack using declarative little-endian binary records. Together these containers satisfy [REQ-2.5](../../requirements/system_goals_and_requirements.md), [REQ-5.1, REQ-5.6](../../requirements/system_goals_and_requirements.md#6-goal-5--single-run-slimmable-multi-tier-architecture-lite--full--pro--ultra), [REQ-6.1](../../requirements/system_goals_and_requirements.md#7-goal-6--real-time-commodity-hardware-budget--execution-constraints), [REQ-8.1, REQ-8.5, REQ-8.8](../../requirements/system_goals_and_requirements.md#9-goal-8--model-provenance-hardware-drm-forensic-watermarking--marketplace-security), [ADR-0007](../../adr/0007-exact-integer-control-bus-and-tempo-inversion.md), [ADR-0009](../../adr/0009-jcs-prefix-signing-hpke-and-preview-containment.md), [ADR-0020](../../adr/0020-modular-monorepo-and-dnam-proj-container.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [ADR-0026](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md), [ADR-0027](../../adr/0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md), and [ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md).
+DNAM defines five companion 64 B cache-line and SIMD-aligned v5.0 (`"architecture": "sona"`) binary container formats across a three-layer stack using declarative little-endian binary records. Together these containers satisfy [REQ-2.5](../../requirements/system_goals_and_requirements.md), [REQ-5.1, REQ-5.6](../../requirements/system_goals_and_requirements.md#6-goal-5--single-run-slimmable-multi-tier-architecture-lite--full--pro--ultra), [REQ-6.1](../../requirements/system_goals_and_requirements.md#7-goal-6--real-time-commodity-hardware-budget--execution-constraints), [REQ-8.1, REQ-8.5, REQ-8.8](../../requirements/system_goals_and_requirements.md#9-goal-8--model-provenance-hardware-drm-forensic-watermarking--marketplace-security), [ADR-0007](../../adr/0007-exact-integer-control-bus-and-tempo-inversion.md), [ADR-0009](../../adr/0009-jcs-prefix-signing-hpke-and-preview-containment.md), [ADR-0020](../../adr/0020-modular-monorepo-and-dnam-proj-container.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [ADR-0026](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md), [ADR-0027](../../adr/0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md), [ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md), and [ADR-0031](../../adr/0031-suite-agile-post-quantum-container-security.md).
 
 ---
 
@@ -49,12 +50,12 @@ Loaders validate header fields fail-closed and reject any container with `versio
 | `.dnam-bin` | `"DNBN"` | v5.0, `"sona"` | Layer 0 zero-JSON VM binary carrying 64 B `"DNBN"` header, 64 B `"DBRM"` runtime metadata, `shared_controls`, `"TSYN"` tempo array, and nested continuous-time Arena 0..3 payloads (`§1.4`) | This specification (`§1.4`) |
 | `.dnam` | `"DNAM"` | v5.0, `"sona"` | Layer 1 runtime shell wrapping verbatim embedded `.dnam-bin` (at `dbin_offset`, Region 4 == 0 B) alongside 64 B preamble, 128 B directory, RFC 8785 JCS header, Region 5 `auth_extent`, and `DMU1` + `DMUE` suffix | This specification (`§1.2–§1.3`) |
 | `.dnam-proj` | `"DNPJ"` | v5.0, `"sona"` | Layer 2 cloud-ready Capture Vault front-loading a 64 B preamble, SHA-256 chunk directory, and JCS manifest alongside `CALB`, `SPCM`, `INPC`/`STMC` 2.0–2.5 s fp32 capsules, `STAT`, `GRAS`, `WGHT`, and `AUTH` | [project_container_format.md](project_container_format.md) |
-| `.dnam-seal` | `"DNSL"` | v5.0 | Opaque 64 B-aligned OEM hardware-enclave wrapper using `EnclaveSealed`, `DSA1` manifest, optional verbatim `dbin_prefix` inside `logical_prefix` (`DAI1`-signed), and `DME1` + `DMUE` suffix | [provenance_and_enclave_drm.md §3](../security/provenance_and_enclave_drm.md#3-pillar-2-hardware-enclave--oem-drm-oemdevicecertificate-attestation--dnam-seal-dnsl-wrapper) |
+| `.dnam-seal` | `"DNSL"` | v5.0 | Opaque 64 B-aligned OEM hardware-enclave wrapper using `EnclaveSealed`, `DSA2` manifest, optional verbatim `dbin_prefix` inside `logical_prefix` (`DAI2`-signed), and `DME1` + `DMUE` suffix | [provenance_and_enclave_drm.md §3](../security/provenance_and_enclave_drm.md#3-pillar-2-hardware-enclave--oem-drm-oemdevicecertificate-attestation--dnam-seal-dnsl-wrapper) |
 | `.dnam-prev` | `container_kind: "preview"` | v5.0, `"sona"` | Lite-only storefront auditioning container synthesized in < 0.1 ms from Arena 0 (`Strip 0` `SO(4)` gauge + flat-magnitude `[1, -k, 1]` all-pass perturbation on `L_0..L_3`), physically omitting Full, Pro, and Ultra payloads | [watermarking_and_marketplace.md §3](../security/watermarking_and_marketplace.md#3-commercial-storefront-platform-auditioning-royalty-splits--storefront-metadata) |
 
 When a `.dnam` wrapper embeds an aligned `.dnam-bin` prefix (`dbin_prefix_bytes > 0` after Region 5), Region 4 (`shared_extent`) has zero length so control descriptors reside once inside `dbin_prefix`. When absent, Region 4 stores the `P` × 64 B control descriptor table.
 
-Region 5 (`auth_extent`) holds a 64-byte DCRC Authentication Record (`"DCRC"`) storing `crc_dbin_prefix` at bytes 32..36 when an embedded Layer 0 prefix is active. Authentication flags track creator signatures (`FLAG_HAS_SIGNATURES`) and ChaCha20 encryption over `[tier_start..retained_end]` (`FLAG_ENCRYPTED_ARENA`); Open containers may instead use `DAU1`.
+Region 5 (`auth_extent`) holds a 64-byte DCRC Authentication Record (`"DCRC"`) storing `crc_dbin_prefix` at bytes 32..36 when an embedded Layer 0 prefix is active. Authentication flags track creator signatures (`FLAG_HAS_SIGNATURES`) and ChaCha20 encryption over `[tier_start..retained_end]` (`FLAG_ENCRYPTED_ARENA`); Open containers may instead use suite-agile `DAU2`.
 
 All four nested fixed-shape tier payloads obey Lite ⊂ Full ⊂ Pro ⊂ Ultra (1, 2, 4, or 8 homogeneous `[L -> M -> D -> S] × 4 + L_4` strips carrying 8 / 16 / 32 / 64 stereo lanes) across Core-Only 2-mode multirate (`HB31_LIVE` 2× 31-tap / Master 4× `HB63+z^-1+HB23+Box2` under unconditional `f_{s,vm} == f_{s,host}`).
 
@@ -66,7 +67,7 @@ flowchart LR
         direction TB
         P["Region 1 (0..63, 64 B): Container Preamble<br/>Magic DNAM, Version 5.0, Profile, AuthKind, MaxTier, Train SR"]
         D["Region 2 (64..191, 128 B): Chunk Directory<br/>u64le Offsets, dbin_offset/dbin_prefix_bytes & 4 Original Tier Ends"]
-        H["Region 3 (192..): RFC 8785 JCS Header + Opt. Region 4 (0 B w/ dbin)<br/>+ Region 5 auth_extent (DCRC w/ crc_dbin_prefix or Open DAU1)"]
+        H["Region 3 (192..): RFC 8785 JCS Header + Opt. Region 4 (0 B w/ dbin)<br/>+ Region 5 auth_extent (DCRC w/ crc_dbin_prefix or Open DAU2)"]
         P --> D --> H
     end
 
@@ -110,7 +111,7 @@ flowchart LR
 | 4. Shared Binary Descriptors (0 B when dbin_prefix_bytes > 0; else    |
 |    P * 64 B Control Descriptors) + Zero Pad to 64 B                   |
 +-----------------------------------------------------------------------+ authentication_envelope_offset (64B)
-| 5. Region 5 auth_extent (64 B DCRC or Open DAU1) + Zero Pad to 64 B   |
+| 5. Region 5 auth_extent (64 B DCRC or Open DAU2) + Zero Pad to 64 B   |
 +-----------------------------------------------------------------------+ dbin_offset (optional, 64B-aligned)
 | 5B. Opt. Verbatim Layer 0 .dnam-bin Prefix [dbin_offset..tier_start)  |
 |     ("DNBN" + "DBRM" + shared_controls + "TSYN")                      |
@@ -167,7 +168,7 @@ When absent (`dbin_prefix_bytes == 0`), Region 4 (`shared_extent`) packs the `P`
 | 16..24 | 8 | `u64le` | `shared_binary_offset` | 64 B-aligned, `>= align64(immutable_header_offset + immutable_header_length)` |
 | 24..32 | 8 | `u64le` | `shared_binary_length` | Equals 0 when `dbin_prefix_bytes > 0`; else unpadded byte span of `P` × 64 B descriptors |
 | 32..40 | 8 | `u64le` | `authentication_envelope_offset` | 64 B-aligned, `>= align64(shared_binary_offset + shared_binary_length)` |
-| 40..48 | 8 | `u64le` | `authentication_envelope_length` | Byte span of Region 5 `auth_extent`: 64 B `DCRC` Authentication Record (`magic = "DCRC"`), or exclusively for Open (`protection_profile == 0`) a binary `DAU1` envelope |
+| 40..48 | 8 | `u64le` | `authentication_envelope_length` | Byte span of Region 5 `auth_extent`: 64 B `DCRC` Authentication Record (`magic = "DCRC"`), or exclusively for Open (`protection_profile == 0`) a suite-agile binary `DAU2` envelope |
 | 48..56 | 8 | `u64le` | `dbin_offset` | Equals 0 when absent; else 64 B-aligned offset immediately after `auth_extent` (`>= align64(auth_offset + auth_len)`) |
 | 56..64 | 8 | `u64le` | `dbin_prefix_bytes` | Equals 0 when absent; else > 0 and 64 B-aligned (`dbin_prefix_bytes % 64 == 0`), matching the byte span `[dbin_offset .. tier_start)` |
 | 64..72 | 8 | `u64le` | `tier_start` | 64 B-aligned start of Arena 0 (`>= align64(auth_offset + auth_len)` when `dbin_prefix_bytes == 0`, else `== align64(dbin_offset + dbin_prefix_bytes)`) |
@@ -176,7 +177,7 @@ When absent (`dbin_prefix_bytes == 0`), Region 4 (`shared_extent`) packs the `P`
 
 **3. 64-byte `DCRC` Authentication Record (64 B, 1-byte aligned, Region 5 `auth_extent`) & In-Memory `FLAG_*` Bitmask:**
 
-Region 5 (`auth_extent`) holds a 64-byte `DCRC` Authentication Record (`"DCRC"`) for Open and DeviceAllowlisted containers, tracking `FLAG_HAS_SIGNATURES` when signed and `FLAG_ENCRYPTED_ARENA` when `[tier_start..retained_end]` is ChaCha20-encrypted. Exclusively for Open containers, Region 5 may instead hold a binary `DAU1` envelope binding any non-empty `dbin_prefix`.
+Region 5 (`auth_extent`) holds a 64-byte `DCRC` Authentication Record (`"DCRC"`) for Open and DeviceAllowlisted containers, tracking `FLAG_HAS_SIGNATURES` when signed and `FLAG_ENCRYPTED_ARENA` when `[tier_start..retained_end]` is ChaCha20-encrypted. Exclusively for Open containers, Region 5 may instead hold a suite-agile binary `DAU2` envelope binding any non-empty `dbin_prefix`.
 
 | Offset | Bytes | LE Wire Type | Field Name | Clean-Room Validation Invariant |
 | :---: | :---: | :--- | :--- | :--- |
@@ -541,6 +542,6 @@ At runtime, mutable suffix entries from `DMU1` or `DME1` (§1.3) overlay these s
 | Preset-Safe Canonical Digest | SHA-256 of the projected RFC 8785 JCS immutable header (`immutable_header_sha256`). | [provenance_and_enclave_drm.md §2.1](../security/provenance_and_enclave_drm.md#21-preset-safe-canonical-header-digest-rfc-8785-jcs) |
 | Creator Exclusivity Policy | `metadata.distribution_policy` (`allowed_protection_profiles`, `allowed_oem_vendors`). | [provenance_and_enclave_drm.md §2.2](../security/provenance_and_enclave_drm.md#22-creator-signed-distributionpolicy--protection-profile-exclusivity) |
 | 2-Certificate Suite-Agile Delegation & 4-Tier Stripping | Binary `DAU2` (Open `.dnam`, binding `dbin_prefix` when present) and `DAI2` (inner `DNPL` / `.dnam-seal` with `logical_prefix` `dbin_prefix`) envelopes plus Region 3 JSON `metadata.signatures` (`DCRC` `crc_dbin_prefix`) binding 4-tier prefix-digest lists + Arena 0 `D = 16` controls via RFC 10073 `MLDSA87-ECDSA-P384-SHA384`. | [provenance_and_enclave_drm.md §2.3](../security/provenance_and_enclave_drm.md#23-two-certificate-suite-agile-delegation-chain--4-tier-cumulative-arena-digests) |
-| OEM Hardware Enclave & `.dnam-seal` (`"DNSL"`) | `DSA1` outer manifest + optional `dbin_prefix` after aligned JCS header + RFC 9180 HPKE recipient slots + ChaCha20-Poly1305 tier records (v5.0 little-endian binary). | [provenance_and_enclave_drm.md §3](../security/provenance_and_enclave_drm.md#3-pillar-2-hardware-enclave--oem-drm-oemdevicecertificate-attestation--dnam-seal-dnsl-wrapper) |
+| OEM Hardware Enclave & `.dnam-seal` (`"DNSL"`) | `DSA2` outer manifest + optional `dbin_prefix` after aligned JCS header + `draft-ietf-hpke-pq` ML-KEM-1024 + P-384 variable-stride HPKE recipient slots + ChaCha20-Poly1305 tier records (v5.0 little-endian binary). | [provenance_and_enclave_drm.md §3](../security/provenance_and_enclave_drm.md#3-pillar-2-hardware-enclave--oem-drm-oemdevicecertificate-attestation--dnam-seal-dnsl-wrapper) |
 | Dual-Mechanism Buyer Watermarking (Arena 0..3) | Live-carrier Tardos (`>= 2 × fp16_ulp` on `f32` `W_ro`, `T_dense`, `L_modal`, `fp16` `W_ro_head`, and active Arena 0 `GRA` weights) paired with 0-ULP signed-permutation strip-lane gauge (`rect_sign_mask`, `w_in_mid/side`) and continuous `SO(4)`/`SO(8)` buyer gauge rotations on `z_head`/`W_ro_head` and `z_stage` (`<= -110 dB` null). | [watermarking_and_marketplace.md §1](../security/watermarking_and_marketplace.md#1-pillar-3-forensic-traitor-tracing--02-ms-dual-mechanism-buyer-watermarking) |
 | 3 Container Protection Profiles | Open, `DeviceAllowlisted`, and `EnclaveSealed`. | [provenance_and_enclave_drm.md §4](../security/provenance_and_enclave_drm.md#4-three-container-protection-profiles--loader-auto-detection) |
