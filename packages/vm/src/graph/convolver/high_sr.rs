@@ -50,7 +50,7 @@ pub const EXT_FIR_STORAGE_F32_LEN: usize = EXT_DENSE_R_OFF + STAGE3_EXT_FIR_CAP;
 
 const RATE_REF_48K_F64: f64 = 48_000.0;
 const RATE_44K1_F64: f64 = 44_100.0;
-const RATE_192K_F64: f64 = 192_000.0;
+const RATE_384K_F64: f64 = 384_000.0;
 const INV_48000_F64: f64 = 1.0 / RATE_REF_48K_F64;
 const INV_3900_F64: f64 = 1.0 / 3_900.0;
 const MAX_FIR_TAP_ABS: f32 = 16.0;
@@ -68,10 +68,10 @@ pub enum ConvolverHighSrMode {
     Native48k,
     /// `Case (b)`: live `1×` `44,100 <= f_{s,vm} < 48,000 Hz` (`64`-tap first-tap diff + tail).
     CaseB,
-    /// Kaiser-windowed polyphase sinc interpolation (`beta = 8.6`) for `48,000 < f_{s,vm} <= 192,000 Hz`
-    /// without zero-stuffing (`ref[dsp.zoh.cabinet-fir-onset]`, `ref[dsp.op-m.kautz.rate-convert]`).
+    /// Kaiser-windowed polyphase sinc interpolation (`beta = 8.6`) for `48,000 < f_{s,vm} <= 384,000 Hz`
+    /// (`<= 1,024` cold taps / `4 KiB` per channel at `8x`, lifting v4's `<= 192 kHz` cap).
     HighSrKaiser,
-    /// DC-normalized Catmull-Rom FIR resampler fallback for `f_{s,vm} > 192,000 Hz`.
+    /// DC-normalized Catmull-Rom FIR resampler fallback for `f_{s,vm} > 384,000 Hz`.
     CatmullRomFallback,
 }
 
@@ -86,7 +86,7 @@ fn classify_rate_mode(fs_vm: f64, _is_bounce_4x: bool) -> Result<ConvolverHighSr
     if (RATE_44K1_F64..RATE_REF_48K_F64).contains(&fs_vm) {
         return Ok(ConvolverHighSrMode::CaseB);
     }
-    if fs_vm > RATE_REF_48K_F64 && fs_vm <= RATE_192K_F64 + 1.0e-6 {
+    if fs_vm > RATE_REF_48K_F64 && fs_vm <= RATE_384K_F64 + 1.0e-6 {
         return Ok(ConvolverHighSrMode::HighSrKaiser);
     }
     Ok(ConvolverHighSrMode::CatmullRomFallback)
@@ -676,15 +676,20 @@ mod tests {
         ext_b.reset();
         assert_eq!(ext_b.step_frame(0.0, 0.0), ((0.0, 0.0), (0.0, 0.0)));
 
-        // CatmullRomFallback (> 192 kHz): e.g., 352.8 kHz, unit DC, chunk parity.
-        let mut ext_fb = ConvolverHighSrFirExt::from_slice(&mut buf, 352_800.0, true).unwrap();
-        ext_fb.prepare(&fir_l, &fir_r, 352_800.0, true).unwrap();
-        assert_eq!(ext_fb.mode(), ConvolverHighSrMode::CatmullRomFallback);
+        // HighSrKaiser through 384 kHz (8x = <= 1,024 cold taps): e.g., 352.8 kHz, unit DC, chunk parity.
+        let mut ext_hi = ConvolverHighSrFirExt::from_slice(&mut buf, 352_800.0, true).unwrap();
+        ext_hi.prepare(&fir_l, &fir_r, 352_800.0, true).unwrap();
+        assert_eq!(ext_hi.mode(), ConvolverHighSrMode::HighSrKaiser);
         let (mut early_chk, mut onset_chk) = ([[0.0_f32; 2]; 4], [[0.0_f32; 2]; 4]);
         for _ in 0..80 {
-            ext_fb.step_chunk(&[[1.0, 1.0]; 4], &mut early_chk, &mut onset_chk);
+            ext_hi.step_chunk(&[[1.0, 1.0]; 4], &mut early_chk, &mut onset_chk);
         }
         assert!(const_abs_f32(early_chk[3][0] - 1.0) < 1.0e-5 && onset_chk[3][0] == 1.0);
+
+        // CatmullRomFallback strictly above 384 kHz (e.g. 400 kHz).
+        let mut ext_fb = ConvolverHighSrFirExt::from_slice(&mut buf, 400_000.0, false).unwrap();
+        ext_fb.prepare(&fir_l, &fir_r, 400_000.0, false).unwrap();
+        assert_eq!(ext_fb.mode(), ConvolverHighSrMode::CatmullRomFallback);
 
         // Non-integer 88.2 kHz uses HighSrKaiser (out_len = 59, onset = 29, unit DC).
         let mut ext_88 = ConvolverHighSrFirExt::from_slice(&mut buf, 88_200.0, false).unwrap();

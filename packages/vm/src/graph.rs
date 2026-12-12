@@ -8,6 +8,7 @@
 
 pub mod convolver;
 pub mod oversample;
+pub mod pooled_bus;
 pub mod sensory;
 pub mod slab;
 pub mod transport;

@@ -424,16 +424,8 @@ fn test_multi_rate_zoh_cases_abcd_os2x_bypass_retime_and_4x_pdc() {
         (96_000.0_f32, ConvolverHighSrMode::HighSrKaiser, true),
         (176_400.0_f32, ConvolverHighSrMode::HighSrKaiser, true),
         (192_000.0_f32, ConvolverHighSrMode::HighSrKaiser, true),
-        (
-            220_500.0_f32,
-            ConvolverHighSrMode::CatmullRomFallback,
-            false,
-        ),
-        (
-            384_000.0_f32,
-            ConvolverHighSrMode::CatmullRomFallback,
-            false,
-        ),
+        (220_500.0_f32, ConvolverHighSrMode::HighSrKaiser, false),
+        (384_000.0_f32, ConvolverHighSrMode::HighSrKaiser, false),
     ];
     for (rate, exp_mode, exp_os2x) in rate_cases {
         let mut vm =

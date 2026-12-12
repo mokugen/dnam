@@ -119,7 +119,7 @@ fn test_retime_384k_and_failure_atomic_offline_bounce_192k() {
     );
     assert_eq!(
         owned_vm.slab().cold().convolver_fir_ext.mode(),
-        ConvolverHighSrMode::CatmullRomFallback
+        ConvolverHighSrMode::HighSrKaiser
     );
     assert!(!owned_vm.telemetry().os2x_active);
     owned_vm
