@@ -11,7 +11,7 @@
 1. **Zero Stalls (`REQ-6.2`, `REQ-6.3`):** Zero `FDIV`/`FSQRT`/`IDIV`/`libm`, unbounded loops, heap allocs, locks, or uncached syscalls in `48 kHz`/`3 kHz` loops ([`op_n_paralru_and_polyadaa`](docs/specs/dsp/op_n_paralru_and_polyadaa.md), [`op_m_modal_kautz`](docs/specs/dsp/op_m_modal_kautz.md), [`op_t_transport`](docs/specs/dsp/op_t_transport.md)).
 2. **Unconditional Stability:** Enforce [`control_space_audit`](docs/specs/training/control_space_audit.md) BIBO, Lyapunov, $\mathcal{H}_2$ & Zero-DC bounds across crossbar, core, cabinet, and tank.
 3. **3-Phase Clamping:** Clamp unobserved ranges/switches/corners via `ControlBus` ([`parametric_control_bus`](docs/specs/dsp/parametric_control_bus.md)) across `WebGPU` + CPU `VarPro`.
-4. **`64B` `zerocopy` `v4.0` Containers:** Validate `"sona"` `.dnam`/`.dnam-proj` via `zerocopy`, `Ed25519`, and `uplo='U'` ([`dnam_binary_format`](docs/specs/containers/dnam_binary_format.md), [`project_container_format`](docs/specs/containers/project_container_format.md)).
+4. **`64B` `zerocopy` `v5.0` Containers:** Validate `"sona"` `.dnam`/`.dnam-proj` via `zerocopy`, `Ed25519`, and `uplo='U'` ([`dnam_binary_format`](docs/specs/containers/dnam_binary_format.md), [`project_container_format`](docs/specs/containers/project_container_format.md)).
 
 ## 3. Codebase & Specification Discovery Map
 

@@ -1,11 +1,11 @@
 ---
 id: ADR-0028
 title: "Unified Quad-LFO Control Bus, Per-Block Modal/Control Coupling, and 5-Second Op-T Transport Binding"
-status: accepted
+status: superseded
 version: "4.0.0"
 date: "2026-11-29"
 supersedes: []
-superseded_by: null
+superseded_by: ADR-0030
 specs:
   - ../specs/dsp/parametric_control_bus.md
   - ../specs/dsp/op_t_transport.md

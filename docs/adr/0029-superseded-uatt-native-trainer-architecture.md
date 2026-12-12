@@ -1,11 +1,11 @@
 ---
 id: ADR-0029
 title: "UATT-Native Two-Scale Trainer, Repeatability-Budget Dual Optimization, Joint 4-Tier STE-QAT & Stereo Divergence Control Fit"
-status: accepted
+status: superseded
 version: "4.0.0"
 date: "2026-12-06"
 supersedes: []
-superseded_by: null
+superseded_by: ADR-0030
 specs:
   - ../specs/training/webgpu_and_varpro_solver.md
   - ../specs/architecture/psychoacoustic_quality_and_tiers.md
@@ -36,7 +36,7 @@ requirements:
 
 This architectural decision record formalizes the **SONA v4.0 UATT-Native Trainer Architecture** across [webgpu_and_varpro_solver.md](../specs/training/webgpu_and_varpro_solver.md), [psychoacoustic_quality_and_tiers.md](../specs/architecture/psychoacoustic_quality_and_tiers.md), [sona_architecture.md](../specs/architecture/sona_architecture.md), [capture_and_alignment.md](../specs/training/capture_and_alignment.md), [control_space_audit.md](../specs/training/control_space_audit.md), [iterative_resume_and_caching.md](../specs/training/iterative_resume_and_caching.md), [project_container_format.md](../specs/containers/project_container_format.md), [rust_sdk.md](../specs/sdks/rust_sdk.md), and [typescript_sdk.md](../specs/sdks/typescript_sdk.md), fulfilling [REQ-1.5, REQ-1.6, REQ-1.9, REQ-2.1, REQ-2.2, REQ-4.1–REQ-4.3, REQ-5.1–REQ-5.4, REQ-8.5](../requirements/system_goals_and_requirements.md).
 
-It extends [`ADR-0027`](0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md) and [`ADR-0025`](0025-unified-runtime-and-non-causal-trainer-attention.md) without superseding their perceptual or attention definitions, adds **`0 B`** to `.dnam-bin` / `.dnam` wire formats, adds **`0`** branches or cycles in `dnam-kernels` / `dnam-vm` (`REQ-6.1`, `REQ-6.2`), preserves unified `Live 2×` / `Master 4×` `Box2` parity (`ADR-0026`), and preserves exact unwhitened `256 × 256` `uplo='U'` `STAT` sufficient statistics (`REQ-5.3`). All line anchors below reflect the baseline SONA v4.0 tree (`HEAD = 875f766`, where `MAX_ULTRA_PHASE_LOCK_REGRESSION_DB` is already renamed and Pass 5 monotone repair is retired by Pillar 4).
+It extends [`ADR-0027`](0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md) and [`ADR-0025`](0025-superseded-unified-runtime-and-non-causal-trainer-attention.md) without superseding their perceptual or attention definitions, adds **`0 B`** to `.dnam-bin` / `.dnam` wire formats, adds **`0`** branches or cycles in `dnam-kernels` / `dnam-vm` (`REQ-6.1`, `REQ-6.2`), preserves unified `Live 2×` / `Master 4×` `Box2` parity (`ADR-0026`), and preserves exact unwhitened `256 × 256` `uplo='U'` `STAT` sufficient statistics (`REQ-5.3`). All line anchors below reflect the baseline SONA v4.0 tree (`HEAD = 875f766`, where `MAX_ULTRA_PHASE_LOCK_REGRESSION_DB` is already renamed and Pass 5 monotone repair is retired by Pillar 4).
 
 ---
 
