@@ -315,6 +315,36 @@ pub fn step_strip_forward_f64(
     state: &mut StripStateF64,
     tape_out: Option<&mut StripStepTapeF64>,
 ) -> StripFwdStepOutF64 {
+    step_strip_forward_with_mode_f64(
+        strip,
+        g_strip,
+        u_lr,
+        p_car,
+        node1_inj,
+        f_s_core_hz,
+        mono_4lane,
+        state,
+        None,
+        tape_out,
+    )
+}
+
+/// Mode-aware strip forward step supporting both `Live 2x` (`master_box2 = None`) and `Master 4x`
+/// (`master_box2 = Some(...)`, applying `Box2(nonlin)` and `d_aligned = d_prev` matching
+/// `dnam_kernels::step_strip_v5_stereo8(StripCoreMode::Master4x)`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn step_strip_forward_with_mode_f64(
+    strip: &SonaV5StripF64,
+    g_strip: f64,
+    u_lr: [f64; 2],
+    p_car: [[f64; 4]; 2],
+    node1_inj: [f64; 2],
+    f_s_core_hz: f64,
+    mono_4lane: bool,
+    state: &mut StripStateF64,
+    mut master_box2: Option<&mut [[[f64; 4]; 2]; SONA_V5_CELLS_PER_STRIP]>,
+    tape_out: Option<&mut StripStepTapeF64>,
+) -> StripFwdStepOutF64 {
     let num_ch = if mono_4lane { 1 } else { 2 };
     let mut x = [[0.0_f64; 4]; 2];
     if mono_4lane {
@@ -531,8 +561,14 @@ pub fn step_strip_forward_f64(
                     ao
                 };
                 let nonlin = odd_wf + g_ev * ae;
-                let d_al = 0.5 * (dc + dp);
-                ys[ch][l] = (1.0 - lin_m) * nonlin + lin_m * d_al;
+                let (nonlin_eff, d_al) = if let Some(b2) = master_box2.as_deref_mut() {
+                    let prev = b2[c][ch][l];
+                    b2[c][ch][l] = nonlin;
+                    (0.5 * (nonlin + prev), dp)
+                } else {
+                    (nonlin, 0.5 * (dc + dp))
+                };
+                ys[ch][l] = (1.0 - lin_m) * nonlin_eff + lin_m * d_al;
                 state.s_r_prev[c][ch][l] = rc;
                 state.s_d_prev[c][ch][l] = dc;
             }

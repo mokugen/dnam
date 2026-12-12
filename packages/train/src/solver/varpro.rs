@@ -8,6 +8,7 @@
 
 mod alternating;
 mod basis;
+mod basis_master4x;
 mod weights;
 
 pub use alternating::{
@@ -20,6 +21,7 @@ pub use basis::{
     pack_model_readout_weights, strip_basis_col_offset, tier_basis_dim,
     unpack_readout_weights_into_model,
 };
+pub use basis_master4x::extract_v5_basis_matrix_master4x;
 pub use weights::{
     DryGuideZoneWeights, Erb36WhiteningFilter, VARPRO_COHERENCE_GATE, VARPRO_ERB_NOTCH_FLOOR_RATIO,
     VARPRO_MAX_ZONE_WEIGHT, VARPRO_MIN_ZONE_WEIGHT,
