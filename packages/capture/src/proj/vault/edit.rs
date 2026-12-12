@@ -33,6 +33,7 @@ fn extract_vault_state(proj_bytes: &[u8]) -> Result<VaultState, DnamError> {
     let mut stmc_by_id = BTreeMap::new();
     let mut stmc_digests = BTreeMap::new();
     let mut stat = None;
+    let mut gras_by_id = BTreeMap::new();
     let wght_dnam_bin = wght_pair_opt
         .and_then(|(wght_bytes, _)| extract_dnam_bin(wght_bytes).ok().map(|c| c.to_owned()));
 
@@ -49,6 +50,9 @@ fn extract_vault_state(proj_bytes: &[u8]) -> Result<VaultState, DnamError> {
                 stmc_digests.insert(entry.chunk_id, (entry.crc32c, entry.sha256));
             }
             ProjChunkKind::Stat => stat = Some((slice.to_vec(), dig)),
+            ProjChunkKind::Gras => {
+                gras_by_id.insert(entry.chunk_id, (slice.to_vec(), dig));
+            }
             ProjChunkKind::Wght | ProjChunkKind::Auth => {}
         }
     }
@@ -61,6 +65,7 @@ fn extract_vault_state(proj_bytes: &[u8]) -> Result<VaultState, DnamError> {
         stmc_by_id,
         stmc_digests,
         stat,
+        gras_by_id,
         wght_dnam_bin,
         compacted,
     })
@@ -301,6 +306,7 @@ pub fn remove_capture_with_options(
     let removed = state.manifest.stems_registry.remove(pos);
     state.spcm_by_id.remove(&removed.chunk_id);
     state.stmc_digests.remove(&removed.chunk_id);
+    state.gras_by_id.remove(&removed.chunk_id);
     let windows = state
         .stmc_by_id
         .remove(&removed.chunk_id)
@@ -407,6 +413,7 @@ pub fn replace_capture_with_options(
     ));
 
     state.stmc_digests.remove(&chunk_id);
+    state.gras_by_id.remove(&chunk_id);
     state
         .stmc_by_id
         .insert(chunk_id, replacement.to_stmc_bytes(stem_idx)?);

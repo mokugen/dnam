@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! `64 B` `.dnam-proj` (`DNPJ`, `v4.0`) Preamble, `64 B` Chunk Directory, Front-Loaded `HTTP Range`
+//! `64 B` `.dnam-proj` (`DNPJ`, `v5.0`) Preamble, `64 B` Chunk Directory, Front-Loaded `HTTP Range`
 //! Manifest Parser, and `AUTH` Provenance Verifier (`proj::directory`).
 //!
 //! Canonical Reference: `docs/specs/containers/project_container_format.md`
@@ -40,9 +40,11 @@ pub enum ProjChunkKind {
     Inpc,
     /// `b"STMC"`: `StemCaptureRecord` capsule (`4,800 B` header + `2.0–2.5 s` `fp32` wet coreset).
     Stmc,
-    /// `b"STAT"`: `StarCenter` `uplo='U'` `G_0` + `C_0` sufficient statistics (`267,264 B` at `Ultra`).
+    /// `b"STAT"`: `StarCenter` `uplo='U'` `G_0` + `C_0` Block-Triangular sufficient statistics (`267,264 B` at `Ultra`).
     Stat,
-    /// `b"WGHT"`: Latest solved `v4.0` (`"sona"`) runtime `.dnam` weights (`< 0.2 ms` direct export).
+    /// `b"GRAS"`: Per-stem `64 B`-aligned `81-D` Gauss-Newton `GRA` summary (`15,808 B`, `chunk_id == stem_index`).
+    Gras,
+    /// `b"WGHT"`: Latest solved `v5.0` (`"sona"`) runtime `.dnam` weights (`< 0.2 ms` direct export).
     Wght,
     /// `b"AUTH"`: `128 B` `Ed25519` creator provenance & chunk-directory `sha256` attestation.
     Auth,
@@ -58,6 +60,7 @@ impl ProjChunkKind {
             Self::Inpc => *b"INPC",
             Self::Stmc => *b"STMC",
             Self::Stat => *b"STAT",
+            Self::Gras => *b"GRAS",
             Self::Wght => *b"WGHT",
             Self::Auth => *b"AUTH",
         }
@@ -71,6 +74,7 @@ impl ProjChunkKind {
             b"INPC" => Ok(Self::Inpc),
             b"STMC" => Ok(Self::Stmc),
             b"STAT" => Ok(Self::Stat),
+            b"GRAS" => Ok(Self::Gras),
             b"WGHT" => Ok(Self::Wght),
             b"AUTH" => Ok(Self::Auth),
             _ => Err(DnamError::SchemaValidationError(format!(
@@ -98,7 +102,7 @@ impl ProjChunkKind {
 pub struct DnamProjPreambleWire {
     /// Magic `"DNPJ"`.
     pub magic: [u8; 4],
-    /// Major version (`3`).
+    /// Major version (`5`).
     pub version_major: U16,
     /// Minor version (`0`).
     pub version_minor: U16,
@@ -132,7 +136,7 @@ const _: () = assert!(offset_of!(DnamProjPreambleWire, reserved) == 44);
 pub struct DnamProjPreamble {
     /// Magic bytes (`*b"DNPJ"`).
     pub magic: [u8; 4],
-    /// Major wire version (`3`).
+    /// Major wire version (`5`).
     pub version_major: u16,
     /// Minor wire version (`0`).
     pub version_minor: u16,
@@ -270,7 +274,7 @@ impl DnamProjPreamble {
 pub struct ProjChunkDirEntryWire {
     /// FourCC chunk tag.
     pub fourcc: [u8; 4],
-    /// Chunk ID within FourCC (`0` for singletons, `stem_index` for `SPCM`/`STMC`).
+    /// Chunk ID within FourCC (`0` for singletons, `stem_index` for `SPCM`/`STMC`/`GRAS`).
     pub chunk_id: U32,
     /// Reserved chunk flags (`0`).
     pub flags: U32,
@@ -293,9 +297,9 @@ const _: () = assert!(offset_of!(ProjChunkDirEntryWire, sha256) == 32);
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProjChunkDirEntry {
-    /// FourCC chunk tag (`CALB`, `SPCM`, `INPC`, `STMC`, `STAT`, `WGHT`, `AUTH`).
+    /// FourCC chunk tag (`CALB`, `SPCM`, `INPC`, `STMC`, `STAT`, `GRAS`, `WGHT`, `AUTH`).
     pub fourcc: [u8; 4],
-    /// Unique chunk identifier within `fourcc` (`0` for singletons, `stem_index` for `STMC`/`SPCM`).
+    /// Unique chunk identifier within `fourcc` (`0` for singletons, `stem_index` for `STMC`/`SPCM`/`GRAS`).
     pub chunk_id: u32,
     /// Chunk-specific flags (`0` unless defined by the chunk spec).
     pub flags: u32,
@@ -513,7 +517,7 @@ pub fn parse_proj_manifest_range(range_bytes: &[u8]) -> Result<ParsedProjManifes
 pub struct ProjAuthRecordWire {
     /// Magic `"AUTH"`.
     pub magic: [u8; 4],
-    /// Wire version (`3`).
+    /// Wire version (`5`).
     pub version: U16,
     /// Reserved zeros (`26 B`).
     pub reserved: [u8; 26],

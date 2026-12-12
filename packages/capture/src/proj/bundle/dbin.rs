@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use dnam_engine::Tier;
-use dnam_engine::container::{encode_cp1_shared_stream, extract_dnam_bin};
+use dnam_engine::container::extract_dnam_bin;
 use dnam_engine::schema::{
     ControlCalibrationRole, ControlKind, DelayHistoryEntry, DnamError, DnamJsonHeader,
     TempoSubdivision,
@@ -17,9 +17,9 @@ use dnam_vm::bin::{
     Arena3UltraDeltaWire, DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT, DnamBinBuildInput,
     DnamBinView, TRANSPORT_FLAG_EXT_F32, TempoSyncEntryWire, TransportQuadWire, encode_dnam_bin,
 };
-use dnam_vm::control::Cp1ContributorSlot;
 use dnam_vm::math::DefaultMathBackend;
 use sha2::{Digest, Sha256};
+use zerocopy::byteorder::little_endian::{F32, U16, U32};
 use zerocopy::{FromBytes, IntoBytes};
 
 use super::super::schema::DnamProjManifest;
@@ -68,8 +68,8 @@ pub(crate) fn sync_manifest_transport_delay_history(
     let quads: [Option<&TransportQuadWire>; 4] = [
         Some(&view.arena0.transport_lite),
         view.arena1.map(|a| &a.transport_full),
-        view.arena2.map(|a| &a.transport_pro[0]),
-        view.arena3.map(|a| &a.transport_ultra[0]),
+        view.arena2.map(|a| &a.transport_pro),
+        view.arena3.map(|a| &a.transport_ultra),
     ];
 
     for (q_idx, q_opt) in quads.iter().enumerate() {
@@ -127,6 +127,55 @@ pub fn verify_wght_zero_dc(wght_dnam: &[u8]) -> Result<(), DnamError> {
     verify_dnam_bin_zero_dc(dbin)
 }
 
+/// Canonical default `"TSYN"` subdivision index (`Quarter = 5`, matching `TempoSubdivision::ALL`).
+const TSYN_SUBDIV_QUARTER: u8 = 5;
+
+/// Parameters for constructing a validated `40 B` [`TempoSyncEntryWire`] row.
+pub(crate) struct TsynEntrySpec {
+    pub ctrl_idx: u16,
+    pub is_freq_hz: bool,
+    pub default_subdiv: u8,
+    pub div_ratio: f32,
+    pub bpm_factor: f32,
+    pub lobatto_anchors: [f32; 3],
+    pub declared_range: (f32, f32),
+    pub clamp_only: bool,
+}
+
+/// Constructs a validated `40 B` [`TempoSyncEntryWire`] row (`ref[dsp.tempo.subdivisions]`).
+pub(crate) fn build_tsyn_entry_wire(spec: TsynEntrySpec) -> Option<TempoSyncEntryWire> {
+    if !spec.div_ratio.is_finite()
+        || spec.div_ratio <= 0.0
+        || !spec.bpm_factor.is_finite()
+        || spec.bpm_factor <= 0.0
+        || !spec.declared_range.0.is_finite()
+        || !spec.declared_range.1.is_finite()
+        || spec.declared_range.0 > spec.declared_range.1
+        || spec.lobatto_anchors.iter().any(|v| !v.is_finite())
+        || spec.default_subdiv > 11
+    {
+        return None;
+    }
+    Some(TempoSyncEntryWire {
+        ctrl_idx: U16::new(spec.ctrl_idx),
+        switch_ctrl_idx: U16::new(0),
+        switch_opt_idx: 0,
+        has_switch_cond: 0,
+        mode: u8::from(spec.is_freq_hz),
+        default_subdiv: spec.default_subdiv,
+        flags: U32::new(if spec.clamp_only {
+            dnam_vm::bin::TSYN_FLAG_CLAMP_ONLY
+        } else {
+            0
+        }),
+        div_ratio: F32::new(spec.div_ratio),
+        bpm_factor: F32::new(spec.bpm_factor),
+        lobatto_anchors: spec.lobatto_anchors.map(F32::new),
+        declared_min: F32::new(spec.declared_range.0),
+        declared_max: F32::new(spec.declared_range.1),
+    })
+}
+
 /// Compiles `"TSYN"` tempo-sync entries declared on `manifest.base.controls_schema` calibration blocks.
 pub(crate) fn compile_tsyn_entries_from_schema(
     manifest: &DnamProjManifest,
@@ -150,7 +199,7 @@ pub(crate) fn compile_tsyn_entries_from_schema(
         let subdiv_idx = TempoSubdivision::ALL
             .iter()
             .position(|&s| s == subdiv)
-            .unwrap_or(dnam_train::TSYN_SUBDIV_QUARTER as usize) as u8;
+            .unwrap_or(TSYN_SUBDIV_QUARTER as usize) as u8;
         let div_ratio = subdiv.beat_multiplier();
         let decl = ctrl.declared_range.unwrap_or([0.0, 1.0]);
         let d_min = decl[0];
@@ -158,38 +207,37 @@ pub(crate) fn compile_tsyn_entries_from_schema(
         let default_anchors =
             cal.lobatto_physical_anchors
                 .unwrap_or([d_min, 0.5 * (d_min + d_max), d_max]);
-        if let Ok(row) = dnam_train::build_tsyn_entry_wire_with_cond(
-            ctrl_idx as u16,
+        if let Some(row) = build_tsyn_entry_wire(TsynEntrySpec {
+            ctrl_idx: ctrl_idx as u16,
             is_freq_hz,
-            (subdiv_idx, None),
-            (div_ratio, 1.0),
-            default_anchors,
-            (d_min, d_max),
-            false,
-        ) {
+            default_subdiv: subdiv_idx,
+            div_ratio,
+            bpm_factor: 1.0,
+            lobatto_anchors: default_anchors,
+            declared_range: (d_min, d_max),
+            clamp_only: false,
+        }) {
             rows.push(row);
         }
     }
     rows
 }
 
-/// Compiles raw `SONA v4.0` `Arena 0..3` bytes (`4,608 / 7,936 / 15,872 / 30,720 B`) and `CP1`
-/// slots into a validated Layer 0 `.dnam-bin` (`"DNBN"`) image (or returns a pre-encoded `.dnam-bin`).
-pub(crate) fn compile_arena_and_cp1_to_dnam_bin(
+/// Compiles raw `SONA v5.0` `Arena 0..3` bytes (`15,552 / 18,496 / 23,936 / 33,728 B`)
+/// into a validated Layer 0 `.dnam-bin` (`"DNBN"`) image (or returns a pre-encoded `.dnam-bin`).
+pub(crate) fn compile_arena_to_dnam_bin(
     manifest: &DnamProjManifest,
     arena_or_dbin: &[u8],
-    cp1_contributors: &[Cp1ContributorSlot],
 ) -> Result<Vec<u8>, DnamError> {
     let tsyn = compile_tsyn_entries_from_schema(manifest);
-    compile_arena_and_cp1_with_ext_to_dnam_bin(manifest, arena_or_dbin, cp1_contributors, &tsyn)
+    compile_arena_with_tsyn_to_dnam_bin(manifest, arena_or_dbin, &tsyn)
 }
 
-/// Compiles raw `SONA v4.0` `Arena 0..3` bytes, `CP1` slots, and optional `"TSYN"` tempo rows
+/// Compiles raw `SONA v5.0` `Arena 0..3` bytes and optional `"TSYN"` tempo rows
 /// into a validated Layer 0 `.dnam-bin` (`"DNBN"`) image.
-pub(crate) fn compile_arena_and_cp1_with_ext_to_dnam_bin(
+pub(crate) fn compile_arena_with_tsyn_to_dnam_bin(
     manifest: &DnamProjManifest,
     arena_or_dbin: &[u8],
-    cp1_contributors: &[Cp1ContributorSlot],
     tsyn: &[TempoSyncEntryWire],
 ) -> Result<Vec<u8>, DnamError> {
     if arena_or_dbin.len() >= 4 && &arena_or_dbin[0..4] == b"DNBN" {
@@ -246,21 +294,16 @@ pub(crate) fn compile_arena_and_cp1_with_ext_to_dnam_bin(
 
     let compiled_descs = manifest.base.compile_clamp_descriptors()?;
     let wire_descs: Vec<_> = compiled_descs.iter().map(|d| d.to_wire()).collect();
-    let cp1_overflow = if cp1_contributors.is_empty() {
-        Vec::new()
-    } else {
-        encode_cp1_shared_stream(cp1_contributors)?
-    };
 
     let mut quads: Vec<&TransportQuadWire> = vec![&a0.transport_lite];
     if let Some(q1) = a1 {
         quads.push(&q1.transport_full);
     }
     if let Some(q2) = a2 {
-        quads.push(&q2.transport_pro[0]);
+        quads.push(&q2.transport_pro);
     }
     if let Some(q3) = a3 {
-        quads.push(&q3.transport_ultra[0]);
+        quads.push(&q3.transport_ultra);
     }
     let any_ext = quads
         .iter()
@@ -289,7 +332,7 @@ pub(crate) fn compile_arena_and_cp1_with_ext_to_dnam_bin(
     };
 
     let mut hasher = Sha256::new();
-    hasher.update(b"DNAM-BIN-CONTENT-V4\0");
+    hasher.update(b"DNAM-BIN-CONTENT-V5\0");
     hasher.update(a0.as_bytes());
     let digest: [u8; 32] = hasher.finalize().into();
     let mut prefix8 = [0_u8; 8];
@@ -304,11 +347,6 @@ pub(crate) fn compile_arena_and_cp1_with_ext_to_dnam_bin(
     }
     let dc_pole = a0.transport_lite.r_dc.get().clamp(0.95, MAX_PARALRU_R_F32);
     let tail_ms = manifest.base.io_config.tail_time_ms.clamp(0.0, 60_000.0);
-    let ro_pole = manifest
-        .base
-        .linear_readout
-        .ro_pole_48k
-        .clamp(0.0, MAX_PARALRU_R_F32);
 
     encode_dnam_bin(&DnamBinBuildInput {
         reference_sample_rate_hz: manifest.base.sample_rate_train_hz,
@@ -319,13 +357,10 @@ pub(crate) fn compile_arena_and_cp1_with_ext_to_dnam_bin(
         declared_max_delay_48k: max_delay_48k,
         dc_blocker_pole_5hz: dc_pole,
         tail_time_ms: tail_ms,
-        ro_pole_48k: ro_pole,
         switch_xfade_samples: 64,
         content_hash_prefix: prefix8,
         controls: &wire_descs,
-        cp1_overflow: &cp1_overflow,
         tsyn,
-        cext: None,
         arena0: a0,
         arena1: a1,
         arena2: a2,
@@ -338,8 +373,7 @@ pub(crate) fn compile_arena_and_cp1_with_ext_to_dnam_bin(
 mod tests {
     use super::*;
     use dnam_kernels::f32_to_fp16;
-    use dnam_vm::control::bus::load::wire_gra::{decode_gra_weights, encode_inline_gra0_lite};
-    use dnam_vm::{GRA_OUT_DELTA_DIM, GraBaseWeights, GraTierProfile, GraUltraWeights};
+    use dnam_train::GraParamsF64;
     use zerocopy::byteorder::little_endian::{F32, U16};
 
     #[test]
@@ -381,29 +415,27 @@ mod tests {
         assert_eq!(schema_tsyn.len(), 1);
         assert_eq!(schema_tsyn[0].bpm_factor.get(), 1.0);
 
-        let tsyn_row = dnam_train::build_tsyn_entry_wire(
-            0,
-            false,
-            1.0,
-            1.0,
-            [20.0, 250.0, 2_000.0],
-            (20.0, 2_000.0),
-            true,
-        )
+        let tsyn_row = build_tsyn_entry_wire(TsynEntrySpec {
+            ctrl_idx: 0,
+            is_freq_hz: false,
+            default_subdiv: TSYN_SUBDIV_QUARTER,
+            div_ratio: 1.0,
+            bpm_factor: 1.0,
+            lobatto_anchors: [20.0, 250.0, 2_000.0],
+            declared_range: (20.0, 2_000.0),
+            clamp_only: true,
+        })
         .expect("tsyn row builds");
-        let mut gra = GraBaseWeights::zeros(GraTierProfile::Lite);
+        let mut gra = GraParamsF64::zeros(1);
         gra.active = true;
-        gra.xi_dim = 1;
-        gra.v_proto[1][4] = 0.25;
-        gra.v_proto[1][10] = -0.5;
-        encode_inline_gra0_lite(&gra, GRA_OUT_DELTA_DIM, false, &mut a0.control_bus_lite)
-            .expect("inline GRA0 encodes");
+        gra.mat.v_proto[1][4] = 0.25;
+        gra.mat.v_proto[1][10] = -0.5;
+        a0.control_bus = gra.to_wire().expect("GRA encodes");
 
-        let dbin =
-            compile_arena_and_cp1_with_ext_to_dnam_bin(&manifest, a0.as_bytes(), &[], &[tsyn_row])
-                .expect("compile with tsyn + gra should succeed");
+        let dbin = compile_arena_with_tsyn_to_dnam_bin(&manifest, a0.as_bytes(), &[tsyn_row])
+            .expect("compile with tsyn + gra should succeed");
 
-        let dbin_schema_tsyn = compile_arena_and_cp1_to_dnam_bin(&manifest, a0.as_bytes(), &[])
+        let dbin_schema_tsyn = compile_arena_to_dnam_bin(&manifest, a0.as_bytes())
             .expect("compile with schema tsyn should succeed");
         assert_eq!(
             DnamBinView::parse(&dbin_schema_tsyn)
@@ -417,21 +449,10 @@ mod tests {
         assert_eq!(view.runtime_meta.ext_ring_pow2_frames, 8);
         assert_eq!(view.tsyn_entries.len(), 1);
         assert_eq!(view.tsyn_entries[0].ctrl_idx.get(), 0);
-        let mut dec_base = GraBaseWeights::zeros(GraTierProfile::Lite);
-        let mut dec_ultra = GraUltraWeights::zeros(GraTierProfile::Ultra);
-        let mut has_ultra = false;
-        decode_gra_weights(
-            &view.arena0.control_bus_lite,
-            None,
-            view.cp1_overflow,
-            &mut dec_base,
-            &mut dec_ultra,
-            &mut has_ultra,
-        )
-        .expect("inline GRA0 decodes");
-        assert!(!has_ultra);
-        assert_eq!(dec_base.v_proto[1][4], 0.25);
-        assert_eq!(dec_base.v_proto[1][10], -0.5);
+        let dec_gra = GraParamsF64::from_wire(&view.arena0.control_bus).expect("GRA decodes");
+        assert!(dec_gra.active);
+        assert!((dec_gra.mat.v_proto[1][4] - 0.25).abs() < 1.0e-3);
+        assert!((dec_gra.mat.v_proto[1][10] + 0.5).abs() < 1.0e-3);
 
         let mut hdr = manifest.base.clone();
         sync_manifest_transport_delay_history(&mut hdr, &dbin);

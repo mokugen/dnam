@@ -103,7 +103,7 @@ fn build_merged_stem_user_metadata(
     merged
 }
 
-/// Exports a validated runtime `v4.0` `.dnam` container from the project's `WGHT` chunk in `< 0.2 ms`
+/// Exports a validated runtime `v5.0` `.dnam` container from the project's `WGHT` chunk in `< 0.2 ms`
 /// (`r[container.proj.wght-and-export]`).
 pub fn export_runtime_dnam(
     proj_bytes: &[u8],
@@ -137,7 +137,7 @@ pub fn export_runtime_dnam_bin(
     Ok(dbin.to_owned())
 }
 
-/// Exports a validated runtime `v4.0` `.dnam` container from `WGHT` using `crypto`, enforcing
+/// Exports a validated runtime `v5.0` `.dnam` container from `WGHT` using `crypto`, enforcing
 /// `[STAB-ZERO-DC]`, `DistributionPolicy`, and `DAU1` buyer tier-slimming rules (`r[container.proj.wght-and-export]`).
 pub fn export_runtime_dnam_with_crypto<C: CryptoProvider>(
     proj_bytes: &[u8],
@@ -220,7 +220,7 @@ mod tests {
     use super::*;
     use crate::proj::schema::{StemProvenance, StemRegistryEntry};
     use dnam_engine::schema::{ControlSchemaDef, PresetDef};
-    use dnam_train::{Pass5EmitConfig, SonaModelF64, encode_model_to_dnam_bin};
+    use dnam_train::{SonaV5ModelF64, encode_v5_model_to_dnam_bin};
 
     #[test]
     fn test_export_runtime_dnam_and_bin_metadata_growth_and_errors() {
@@ -241,8 +241,7 @@ mod tests {
         .unwrap();
         manifest.base.controls_schema = vec![ctrl];
         let dbin =
-            encode_model_to_dnam_bin(&SonaModelF64::new(48_000.0), Pass5EmitConfig::default())
-                .unwrap();
+            encode_v5_model_to_dnam_bin(&SonaV5ModelF64::new(48_000.0), Tier::Ultra).unwrap();
         let proj = build_dnam_proj_container_with_dnam_bin(&mut manifest, &[], &dbin).unwrap();
 
         let bin_full = export_runtime_dnam_bin(&proj, None).unwrap();

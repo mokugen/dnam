@@ -1,12 +1,14 @@
 #![forbid(unsafe_code)]
-//! Live Waveform, 32-Band ERBlet Spectral Error & 16-Pole Kautz Annealing Telemetry
-//! (`solver::progress::telemetry`).
+//! Live Waveform, 32-Band ERBlet Spectral Error & Top-16 `L_modal` Pole Projection into `DNPR`
+//! Words `56..64` (`solver::progress::telemetry`, `ref[container.proj.preamble-and-directory]`).
 //!
 //! Invoked strictly at coarse training boundaries when `TrainerProgressHandle::is_active()` is `true`
 //! (`0` allocations and `0` CPU cycles when no UI listener/seqlock is attached).
 
+use core::f64::consts::{PI, TAU};
+
 use dnam_train::perceptual::{UattCertTargetCache, project_36erb_to_dnpr_q20_i8};
-use dnam_train::{Pass5EmitConfig, SonaModelF64, encode_model_to_dnam_bin, quantize_kautz_pole_q8};
+use dnam_train::{SonaV5ModelF64, encode_v5_model_to_dnam_bin, quantize_kautz_pole_q8};
 use dnam_vm::bin::DnamBinView;
 use dnam_vm::math::DefaultMathBackend;
 use dnam_vm::{SonaVm, Tier};
@@ -94,15 +96,35 @@ impl VisualProbeAnchor {
     }
 }
 
-/// Encodes up to `16` leading `SonaModelF64` Kautz modal poles into normalized `(radius_u8, log_freq_u8)` bytes.
+/// Projects `SonaV5ModelF64`'s top-16 `L_modal` biquad poles (ranked by readout energy) into
+/// normalized `(r_u8, f_u8)` bytes for `DNPR` `256 B` seqlock words `56..64`
+/// (`modal_poles_q8[16]`, `ref[container.proj.preamble-and-directory]`).
 #[must_use]
-pub fn encode_kautz_poles_q8(model: &SonaModelF64, sr_hz: f64) -> [(u8, u8); 16] {
+pub fn encode_l_modal_poles_q8(model: &SonaV5ModelF64, sr_hz: f64) -> [(u8, u8); 16] {
+    let sr = sr_hz.max(8_000.0);
+    let mut ranked: Vec<(f64, usize, (u8, u8))> = Vec::with_capacity(model.l_modal.len());
+    for (idx, b) in model.l_modal.iter().enumerate() {
+        let energy =
+            b.w_lp_l * b.w_lp_l + b.w_lp_r * b.w_lp_r + b.w_bp_l * b.w_bp_l + b.w_bp_r * b.w_bp_r;
+        if energy <= 1.0e-18 || !energy.is_finite() {
+            continue;
+        }
+        let fc_hz = 2.0_f64
+            .powf(b.log2_fc_hz.clamp(core::f64::consts::LOG2_10, 14.3))
+            .clamp(20.0, 0.48 * sr);
+        let g = (PI * fc_hz / sr).tan();
+        let k = b.k.clamp(0.01, 8.0);
+        let num = (1.0 - g * k + g * g).max(0.0);
+        let den = (1.0 + g * k + g * g).max(1.0e-12);
+        let r = (num / den).sqrt().clamp(0.5, 0.9999);
+        let theta = TAU * fc_hz / sr;
+        let [rq, fq] = quantize_kautz_pole_q8(r, theta, sr);
+        ranked.push((energy, idx, (rq, fq)));
+    }
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let mut out = [(0_u8, 0_u8); 16];
-    let n = model.active_kautz_pairs.min(16).min(model.kautz.len());
-    for (idx, dst) in out.iter_mut().take(n).enumerate() {
-        let kp = model.kautz[idx];
-        let [rq, fq] = quantize_kautz_pole_q8(kp.r_low, kp.theta, sr_hz);
-        *dst = (rq, fq);
+    for (dst, &(_, _, q)) in out.iter_mut().zip(ranked.iter()) {
+        *dst = q;
     }
     out
 }
@@ -147,10 +169,11 @@ pub struct VisualMilestoneMeta {
     pub tier_ltas_db: [f32; 4],
 }
 
-/// Renders a short `<= 16,384`-sample prefix of `model` via `SonaVm` and publishes a `256 B` `DNPR` frame.
+/// Renders a short `<= 16,384`-sample prefix of `model` via `SonaVm` and publishes a `256 B`
+/// `DNPR` frame with `L_modal` top-16 `(r_u8, f_u8)` poles in words `56..64`.
 pub fn emit_sona_visual_milestone(
     handle: &TrainerProgressHandle,
-    model: &SonaModelF64,
+    model: &SonaV5ModelF64,
     in_l: &[f32],
     in_r: &[f32],
     anchor: &mut VisualProbeAnchor,
@@ -163,16 +186,19 @@ pub fn emit_sona_visual_milestone(
     if render_n <= anchor.win_start + 127 {
         return;
     }
-    let cfg = Pass5EmitConfig::default();
-    let Ok(dbin) = encode_model_to_dnam_bin(model, cfg) else {
+    let Ok(dbin) = encode_v5_model_to_dnam_bin(model, meta.tier) else {
         return;
     };
     let Ok(view) = DnamBinView::parse(&dbin) else {
         return;
     };
-    let Ok(mut vm) =
-        SonaVm::<DefaultMathBackend>::from_view_owned(&view, meta.tier, anchor.sr_hz as f32, false)
-    else {
+    let offline_master = matches!(meta.tier, Tier::Pro | Tier::Ultra);
+    let Ok(mut vm) = SonaVm::<DefaultMathBackend>::from_view_owned(
+        &view,
+        meta.tier,
+        anchor.sr_hz as f32,
+        offline_master,
+    ) else {
         return;
     };
     let lat = vm.get_latency_samples();
@@ -211,8 +237,8 @@ pub fn emit_sona_visual_milestone(
         sig_sq += y * y;
         err_sq += d * d;
     }
-    let mut tier_phase_lock_db = [f32::NAN; 4];
-    let mut tier_ltas_db = [f32::NAN; 4];
+    let mut tier_phase_lock_db = meta.tier_phase_lock_db;
+    let mut tier_ltas_db = meta.tier_ltas_db;
     let t_idx = meta.tier.index();
     if !tier_phase_lock_db[t_idx].is_finite() && meas_phase_lock.is_finite() {
         tier_phase_lock_db[t_idx] = meas_phase_lock;
@@ -233,6 +259,13 @@ pub fn emit_sona_visual_milestone(
         meas_dyn_env
     };
 
+    let vm_poles = vm.modal_poles_q8();
+    let modal_poles = if vm_poles.iter().any(|&p| p != (0, 0)) {
+        vm_poles
+    } else {
+        encode_l_modal_poles_q8(model, anchor.sr_hz)
+    };
+
     handle.emit(&TrainerProgressSnapshot {
         status: TrainingStatus::Running,
         phase: meta.phase,
@@ -251,7 +284,7 @@ pub fn emit_sona_visual_milestone(
         target_wave_i8: anchor.target_wave_i8,
         model_wave_i8,
         ltas_error_q20_i8,
-        kautz_poles_q8: encode_kautz_poles_q8(model, anchor.sr_hz),
+        kautz_poles_q8: modal_poles,
     });
 }
 
@@ -259,11 +292,10 @@ pub fn emit_sona_visual_milestone(
 mod tests {
     use super::*;
     use crate::solver::AtomicTrainerProgress;
-    use std::f64::consts::TAU;
     use std::sync::Arc;
 
     #[test]
-    fn test_visual_probe_anchor_and_sona_visual_milestone() {
+    fn test_visual_probe_anchor_and_sona_v5_modal_poles_dnpr() {
         let n = 4_096;
         let dry: Vec<f32> = (0..n)
             .map(|i| {
@@ -276,20 +308,20 @@ mod tests {
                 (0.08 * s) as f32
             })
             .collect();
-        let mut model = SonaModelF64::new(48_000.0);
-        model.active_fir_taps = 4;
-        model.fir_l[0] = 0.5;
-        model.fir_r[0] = 0.5;
-        model.active_kautz_pairs = 4;
+        let mut model = SonaV5ModelF64::new(48_000.0);
+        model.g_di_lr = [0.5, 0.5];
         for i in 0..4 {
-            let f = 40.0 + (i as f64) * 120.0;
-            model.kautz[i].r_low = 0.95;
-            model.kautz[i].theta = TAU * f / 48_000.0;
+            let f = 120.0 + (i as f64) * 240.0;
+            model.l_modal[i].log2_fc_hz = f.log2();
+            model.l_modal[i].k = 0.08;
+            model.l_modal[i].b_gamma = 1.0;
+            model.l_modal[i].w_bp_l = 0.25;
+            model.l_modal[i].w_bp_r = 0.25;
         }
-        let raw = encode_model_to_dnam_bin(&model, Pass5EmitConfig::default()).expect("encode");
+        let raw = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).expect("encode");
         let view = DnamBinView::parse(&raw).expect("parse");
         let mut vm =
-            SonaVm::<DefaultMathBackend>::from_view_owned(&view, Tier::Ultra, 48_000.0, false)
+            SonaVm::<DefaultMathBackend>::from_view_owned(&view, Tier::Ultra, 48_000.0, true)
                 .expect("vm");
         let lat = vm.get_latency_samples();
         let mut pad_dry = dry.clone();
@@ -330,7 +362,7 @@ mod tests {
         assert_eq!(snap.status, TrainingStatus::Running);
         assert_eq!(snap.progress_permille, 450);
         assert_eq!(snap.target_wave_i8, snap.model_wave_i8);
-        assert!(snap.kautz_poles_q8[0].0 > 200);
+        assert!(snap.kautz_poles_q8[0].0 > 180);
         assert!(
             snap.tier_ltas_db[3].is_finite() && snap.tier_ltas_db[3] < 0.05,
             "unexpected tier_ltas_db={:?}",

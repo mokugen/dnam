@@ -1,13 +1,15 @@
 #![forbid(unsafe_code)]
-//! Single-File Cloud-Ready `.dnam-proj` (`DNPJ`, `v4.0`, `"sona"`) Project & Capture Vault Container (`dnam_capture::proj`).
+//! Single-File Cloud-Ready `.dnam-proj` (`DNPJ`, `v5.0`, `"sona"`) Project & Capture Vault Container (`dnam_capture::proj`).
 //!
 //! Unifies capture projects, stem capsules, sufficient statistics, and runtime `.dnam` weights
 //! inside a single `64 B`-aligned cloud-ready container featuring:
 //! - Front-loaded `64 B` Preamble + `64 B * N` Chunk Directory (`crc32c` + `sha256`) + RFC 8785 JCS
 //!   `DnamProjManifest` at byte `0` for `HTTP Range: bytes=0-65535` inspection (`parse_proj_manifest_range`).
 //! - `CALB`, `SPCM`, `INPC` (`384,640 B` / `768,640 B`), `STMC` (`388,800 B` / `772,800 B`), `STAT`
-//!   (`267,264 B` `StarCenter` `uplo='U'`), `WGHT` (`v4.0` `"sona"` `.dnam` wrapping `.dnam-bin`), and `AUTH` chunks.
-//! - `< 1 ms` `compact_to_capsules`, `< 0.2 ms` `export_runtime_dnam`, and Two-Path Capture Vault
+//!   (`267,264 B` `StarCenter` `uplo='U'` Block-Triangular), `GRAS` (`15,808 B` per-stem `81-D`
+//!   Gauss-Newton `GRA` summary), `WGHT` (`v5.0` `"sona"` `.dnam` wrapping `.dnam-bin`), and `AUTH` chunks.
+//! - `< 1 ms` `compact_to_capsules`, `< 0.2 ms` `export_runtime_dnam` & zero-WAV `STAT` re-solve,
+//!   `< 10 ms` zero-WAV `GRAS` stem-toggle / corner-append re-solve, and Two-Path Capture Vault
 //!   editing (`add_capture`, `remove_capture`, `replace_capture`, `set_capture_enabled`).
 //!
 //! Canonical Reference: `docs/specs/containers/project_container_format.md` (`ref[container.proj.preamble-and-directory]`).
@@ -20,10 +22,15 @@ pub mod vault;
 
 pub use bundle::{
     DnamProjView, ProjChunkInput, attach_proj_auth_signature, build_dnam_proj_container,
-    build_dnam_proj_container_with_cp1, build_dnam_proj_container_with_crypto,
+    build_dnam_proj_container_from_arenas, build_dnam_proj_container_with_crypto,
     build_dnam_proj_container_with_dnam_bin, compact_to_capsules, export_runtime_dnam,
     export_runtime_dnam_bin, export_runtime_dnam_with_crypto, verify_dnam_bin_zero_dc,
     verify_wght_zero_dc,
+};
+pub use capsules::stat::{
+    pack_block_triangular_stat_uplo_u, resolve_proj_gras_zero_wav,
+    resolve_proj_stat_stems_zero_wav, resolve_proj_stat_zero_wav,
+    unpack_block_triangular_stat_uplo_u, verify_proj_gras_chunk,
 };
 pub use directory::{
     CalbChunk64B, DnamProjPreamble, InpcCapsuleView, ParsedProjManifestRange, ProjAuthRecord,
@@ -34,6 +41,7 @@ pub use directory::{
     verify_proj_auth_chunk, verify_proj_inpc_capsule, verify_proj_stat_uplo_u,
     verify_proj_stmc_capsule,
 };
+pub use dnam_train::{GRAS_CHUNK_MAGIC, GRAS_WIRE_BYTES, GrasVaultSummaryWire};
 pub use schema::{
     AuditReport, CalibrationSummary, DnamProjManifest, ExtractedPhysics, ProjectMeta,
     RigRoutingConfig, SolverTelemetrySummary, StemProvenance, StemRegistryEntry,
@@ -55,8 +63,8 @@ pub const INPC_MAGIC: [u8; 4] = *b"INPC";
 /// Magic bytes for an `STMC` `StemCaptureRecord` capsule (`b"STMC"`).
 pub const STMC_MAGIC: [u8; 4] = *b"STMC";
 
-/// Canonical `.dnam-proj` major wire version (`4`).
-pub const PROJ_VERSION_MAJOR: u16 = 4;
+/// Canonical `.dnam-proj` major wire version (`5`).
+pub const PROJ_VERSION_MAJOR: u16 = 5;
 
 /// Canonical `.dnam-proj` minor wire version (`0`).
 pub const PROJ_VERSION_MINOR: u16 = 0;
@@ -105,8 +113,10 @@ pub const PROJ_FLAG_HAS_AUTH: u32 = 1 << 5;
 pub const PROJ_FLAG_STEREO_OUT: u32 = 1 << 6;
 /// Bit 7: Project was compacted via [`compact_to_capsules`] (`0` `SPCM` chunks retained).
 pub const PROJ_FLAG_COMPACTED_CAPSULES: u32 = 1 << 7;
+/// Bit 8: Per-stem `64 B`-aligned `81-D` Gauss-Newton `"GRAS"` summaries are present.
+pub const PROJ_FLAG_HAS_GRAS: u32 = 1 << 8;
 
-/// Bitmask of all defined `PROJ_FLAG_*` bits in `v4.0`.
+/// Bitmask of all defined `PROJ_FLAG_*` bits in `v5.0` (`0x01FF`).
 pub const PROJ_FLAG_KNOWN_MASK: u32 = PROJ_FLAG_HAS_CALIBRATION
     | PROJ_FLAG_HAS_RAW_STEMS
     | PROJ_FLAG_HAS_CAPSULES
@@ -114,7 +124,10 @@ pub const PROJ_FLAG_KNOWN_MASK: u32 = PROJ_FLAG_HAS_CALIBRATION
     | PROJ_FLAG_HAS_WGHT
     | PROJ_FLAG_HAS_AUTH
     | PROJ_FLAG_STEREO_OUT
-    | PROJ_FLAG_COMPACTED_CAPSULES;
+    | PROJ_FLAG_COMPACTED_CAPSULES
+    | PROJ_FLAG_HAS_GRAS;
+
+const _: () = assert!(PROJ_FLAG_KNOWN_MASK == 0x01FF);
 
 // ============================================================================
 // STMC Capsule `flags` (`u16`)
@@ -131,12 +144,14 @@ pub const STMC_FLAG_STEREO: u16 = 1 << 3;
 /// Bit 4: Wet return was polarity-inverted prior to alignment normalization.
 pub const STMC_FLAG_WET_POLARITY_INVERTED: u16 = 1 << 4;
 
-/// Bitmask of all defined `STMC_FLAG_*` bits in `v4.0`.
+/// Bitmask of all defined `STMC_FLAG_*` bits in `v5.0` (`0x001F`).
 pub const STMC_FLAG_KNOWN_MASK: u16 = STMC_FLAG_ENABLED
     | STMC_FLAG_STAR_CENTER
     | STMC_FLAG_MODE_A_SWEEP
     | STMC_FLAG_STEREO
     | STMC_FLAG_WET_POLARITY_INVERTED;
+
+const _: () = assert!(STMC_FLAG_KNOWN_MASK == 0x001F);
 
 // ============================================================================
 // `STAT` `StarCenter` `uplo='U'` Byte Lengths (`r[container.proj.stat-uplo-u]`)

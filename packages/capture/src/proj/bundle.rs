@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! `.dnam-proj` (`DNPJ`, `v4.0`) Container View, Builder, `< 1 ms` Capsule Compaction,
+//! `.dnam-proj` (`DNPJ`, `v5.0`) Container View, Builder, `< 1 ms` Capsule Compaction,
 //! and `< 0.2 ms` Runtime `.dnam` / `.dnam-bin` Exporter (`proj::bundle`).
 //!
 //! Canonical Reference: `docs/specs/containers/project_container_format.md`
@@ -8,7 +8,10 @@
 mod dbin;
 mod export;
 
-pub(crate) use dbin::{compile_arena_and_cp1_to_dnam_bin, sync_manifest_transport_delay_history};
+pub(crate) use dbin::{
+    compile_arena_to_dnam_bin, compile_tsyn_entries_from_schema,
+    sync_manifest_transport_delay_history,
+};
 pub use dbin::{verify_dnam_bin_zero_dc, verify_wght_zero_dc};
 pub use export::{export_runtime_dnam, export_runtime_dnam_bin, export_runtime_dnam_with_crypto};
 
@@ -21,8 +24,8 @@ use dnam_engine::provenance::{
     CryptoProvider, DefaultCryptoProvider, enforce_distribution_policy, sha256_digest,
 };
 use dnam_engine::schema::DnamError;
-use dnam_vm::control::Cp1ContributorSlot;
 
+use super::capsules::stat::verify_proj_gras_chunk;
 use super::directory::{
     CalbChunk64B, DnamProjPreamble, ProjAuthRecord, ProjChunkDirEntry, ProjChunkKind,
     build_proj_auth_signing_message, compute_proj_header_crc32c, parse_proj_manifest_range,
@@ -32,9 +35,9 @@ use super::directory::{
 use super::schema::DnamProjManifest;
 use super::{
     DNPJ_MAGIC, MAX_PROJ_CHUNKS, PROJ_FLAG_COMPACTED_CAPSULES, PROJ_FLAG_HAS_AUTH,
-    PROJ_FLAG_HAS_CALIBRATION, PROJ_FLAG_HAS_CAPSULES, PROJ_FLAG_HAS_RAW_STEMS, PROJ_FLAG_HAS_STAT,
-    PROJ_FLAG_HAS_WGHT, PROJ_FLAG_STEREO_OUT, PROJ_PREAMBLE_SIZE, PROJ_VERSION_MAJOR,
-    PROJ_VERSION_MINOR,
+    PROJ_FLAG_HAS_CALIBRATION, PROJ_FLAG_HAS_CAPSULES, PROJ_FLAG_HAS_GRAS, PROJ_FLAG_HAS_RAW_STEMS,
+    PROJ_FLAG_HAS_STAT, PROJ_FLAG_HAS_WGHT, PROJ_FLAG_STEREO_OUT, PROJ_PREAMBLE_SIZE,
+    PROJ_VERSION_MAJOR, PROJ_VERSION_MINOR,
 };
 
 /// Input chunk specification passed to [`build_dnam_proj_container`].
@@ -59,7 +62,7 @@ pub(crate) struct VaultChunkInput {
 
 type ValidatedWghtPair<'a> = (&'a [u8], DnamContainerView<'a>);
 
-/// Zero-copy validated view over a canonical `v4.0` (`.dnam-proj` / `"DNPJ"`) container (`r[container.proj.framing]`).
+/// Zero-copy validated view over a canonical `v5.0` (`.dnam-proj` / `"DNPJ"`) container (`r[container.proj.framing]`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct DnamProjView<'a> {
     /// Validated `64 B` preamble.
@@ -123,6 +126,7 @@ impl<'a> DnamProjView<'a> {
         let mut has_inpc = false;
         let mut has_stmc = false;
         let mut has_stat = false;
+        let mut has_gras = false;
         let mut wght_view_opt: Option<ValidatedWghtPair<'a>> = None;
         let mut auth_bytes_opt: Option<&'a [u8]> = None;
         let mut stmc_flags_by_id = BTreeMap::new();
@@ -188,6 +192,17 @@ impl<'a> DnamProjView<'a> {
                     let _ = verify_proj_stat_uplo_u(payload)?;
                     has_stat = true;
                 }
+                ProjChunkKind::Gras => {
+                    let gras = verify_proj_gras_chunk(payload)?;
+                    if u32::from(gras.stem_index.get()) != entry.chunk_id {
+                        return Err(DnamError::SchemaValidationError(format!(
+                            "GRAS stem_index ({}) != chunk directory chunk_id ({})",
+                            gras.stem_index.get(),
+                            entry.chunk_id
+                        )));
+                    }
+                    has_gras = true;
+                }
                 ProjChunkKind::Wght => {
                     let rt_view = DnamContainerView::from_bytes(payload, crypto)?;
                     if !rt_view.preamble.is_encrypted_arena() {
@@ -208,6 +223,7 @@ impl<'a> DnamProjView<'a> {
             && ((fl & PROJ_FLAG_HAS_RAW_STEMS != 0) == has_spcm)
             && ((fl & PROJ_FLAG_HAS_CAPSULES != 0) == (has_inpc && has_stmc))
             && ((fl & PROJ_FLAG_HAS_STAT != 0) == has_stat)
+            && ((fl & PROJ_FLAG_HAS_GRAS != 0) == has_gras)
             && ((fl & PROJ_FLAG_HAS_WGHT != 0) == has_wght)
             && ((fl & PROJ_FLAG_HAS_AUTH != 0) == auth_bytes_opt.is_some())
             && !(has_spcm && (fl & PROJ_FLAG_COMPACTED_CAPSULES != 0));
@@ -355,6 +371,7 @@ fn assemble_proj_bytes_with_digests(
             ProjChunkKind::Inpc => has_inpc = true,
             ProjChunkKind::Stmc => has_stmc = true,
             ProjChunkKind::Stat => lifecycle_flags |= PROJ_FLAG_HAS_STAT,
+            ProjChunkKind::Gras => lifecycle_flags |= PROJ_FLAG_HAS_GRAS,
             ProjChunkKind::Wght => lifecycle_flags |= PROJ_FLAG_HAS_WGHT,
             ProjChunkKind::Auth => lifecycle_flags |= PROJ_FLAG_HAS_AUTH,
         }
@@ -415,7 +432,7 @@ fn assemble_proj_bytes_with_digests(
     Ok(out)
 }
 
-/// Builds and validates a canonical `v4.0` `.dnam-proj` (`DNPJ`) container from `manifest` and `chunks`.
+/// Builds and validates a canonical `v5.0` `.dnam-proj` (`DNPJ`) container from `manifest` and `chunks`.
 pub fn build_dnam_proj_container(
     manifest: &DnamProjManifest,
     chunks: &[ProjChunkInput],
@@ -423,7 +440,7 @@ pub fn build_dnam_proj_container(
     build_dnam_proj_container_with_crypto(manifest, chunks, &DefaultCryptoProvider::default())
 }
 
-/// Builds and validates a canonical `v4.0` `.dnam-proj` (`DNPJ`) container using a custom `crypto` provider.
+/// Builds and validates a canonical `v5.0` `.dnam-proj` (`DNPJ`) container using a custom `crypto` provider.
 pub fn build_dnam_proj_container_with_crypto<C: CryptoProvider>(
     manifest: &DnamProjManifest,
     chunks: &[ProjChunkInput],
@@ -434,7 +451,7 @@ pub fn build_dnam_proj_container_with_crypto<C: CryptoProvider>(
     Ok(bytes)
 }
 
-/// Builds a canonical `v4.0` `.dnam-proj` (`DNPJ`) container embedding a compiled Layer 0 `.dnam-bin`
+/// Builds a canonical `v5.0` `.dnam-proj` (`DNPJ`) container embedding a compiled Layer 0 `.dnam-bin`
 /// inside its `WGHT` `.dnam` wrapper (`ref[container.proj.wght-and-export]`).
 pub fn build_dnam_proj_container_with_dnam_bin(
     manifest: &mut DnamProjManifest,
@@ -461,21 +478,16 @@ pub fn build_dnam_proj_container_with_dnam_bin(
     Ok(bytes)
 }
 
-/// Builds a canonical `v4.0` `.dnam-proj` (`DNPJ`) container from `arena_0_to_3` (`5,440..30,464 B`)
-/// and `cp1_contributors`, compiling a Layer 0 `.dnam-bin` into the `[STAB-ZERO-DC]`-verified `WGHT` chunk.
-pub fn build_dnam_proj_container_with_cp1(
+/// Builds a canonical `v5.0` `.dnam-proj` (`DNPJ`) container from raw `SONA v5.0` `Arena 0..3`
+/// bytes (`15,552..33,728 B`), compiling a Layer 0 `.dnam-bin` into the `[STAB-ZERO-DC]`-verified
+/// `WGHT` chunk (`ref[container.proj.wght-and-export]`).
+pub fn build_dnam_proj_container_from_arenas(
     manifest: &mut DnamProjManifest,
     non_wght_chunks: &[ProjChunkInput],
     arena_0_to_3: &[u8],
-    cp1_contributors: &[Cp1ContributorSlot],
 ) -> Result<Vec<u8>, DnamError> {
-    build_dnam_proj_container_with_cp1_and_compacted(
-        manifest,
-        non_wght_chunks,
-        arena_0_to_3,
-        cp1_contributors,
-        false,
-    )
+    let dnam_bin = compile_arena_to_dnam_bin(manifest, arena_0_to_3)?;
+    build_dnam_proj_container_with_dnam_bin(manifest, non_wght_chunks, &dnam_bin)
 }
 
 pub(crate) fn build_dnam_proj_container_from_vault_dbin(
@@ -500,34 +512,6 @@ pub(crate) fn build_dnam_proj_container_from_vault_dbin(
         cached_digest: None,
     });
     assemble_proj_bytes_with_digests(manifest, &vault_chunks, compacted_flag)
-}
-
-pub(crate) fn build_dnam_proj_container_with_cp1_and_compacted(
-    manifest: &mut DnamProjManifest,
-    non_wght_chunks: &[ProjChunkInput],
-    arena_0_to_3: &[u8],
-    cp1_contributors: &[Cp1ContributorSlot],
-    compacted_flag: bool,
-) -> Result<Vec<u8>, DnamError> {
-    let dnam_bin = compile_arena_and_cp1_to_dnam_bin(manifest, arena_0_to_3, cp1_contributors)?;
-    verify_dnam_bin_zero_dc(&dnam_bin)?;
-    sync_manifest_transport_delay_history(&mut manifest.base, &dnam_bin);
-    let _ = manifest.base.compile_clamp_descriptors()?;
-    let wght_dnam = build_dnam_container_from_dnam_bin(&mut manifest.base, &dnam_bin)?;
-    let mut all_chunks: Vec<ProjChunkInput> = non_wght_chunks
-        .iter()
-        .filter(|c| c.kind != ProjChunkKind::Wght)
-        .cloned()
-        .collect();
-    all_chunks.push(ProjChunkInput {
-        kind: ProjChunkKind::Wght,
-        chunk_id: 0,
-        payload: wght_dnam,
-    });
-    let crypto = DefaultCryptoProvider::default();
-    let bytes = assemble_proj_bytes(manifest, &all_chunks, compacted_flag)?;
-    let _ = DnamProjView::from_bytes_inner(&bytes, &crypto, false)?;
-    Ok(bytes)
 }
 
 /// Signs a `.dnam-proj` container with an `AUTH` (`"DNPJ-PROJECT-MANIFEST-V3"`) `Ed25519` chunk.

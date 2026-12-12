@@ -1,10 +1,13 @@
 #![forbid(unsafe_code)]
-//! Binary Builders & Verifiers for `.dnam-proj` (`DNPJ`, `v4.0`) Payload Capsules (`proj::capsules`):
+//! Binary Builders & Verifiers for `.dnam-proj` (`DNPJ`, `v5.0`) Payload Capsules (`proj::capsules`):
 //! `CALB` (`64 B`), `INPC` (`2.0–2.5 s` `fp32`), `STMC` (`4,800 B` header + `2.0–2.5 s` `fp32`),
-//! and `STAT` (`uplo='U'` `StarCenter` sufficient statistics).
+//! `STAT` (`uplo='U'` Block-Triangular `StarCenter` sufficient statistics), and `GRAS` (`15,808 B`
+//! per-stem `81-D` Gauss-Newton `GRA` summaries).
 //!
 //! Canonical Reference: `docs/specs/containers/project_container_format.md`
 //! (`ref[container.proj.inpc-capsule]`, `ref[container.proj.stmc-capsule]`, `ref[container.proj.stat-uplo-u]`).
+
+pub mod stat;
 
 use core::mem::{align_of, offset_of, size_of};
 
@@ -30,7 +33,7 @@ use super::{
 pub struct CalbChunk64BWire {
     /// Magic `"CALB"`.
     pub magic: [u8; 4],
-    /// Wire format version (`3`).
+    /// Wire format version (`5`).
     pub version: U16,
     /// Bit-depth code (`0..=4`).
     pub bit_depth_code: u8,
@@ -181,7 +184,7 @@ impl CalbChunk64B {
 pub struct InpcHeader64BWire {
     /// Magic `"INPC"`.
     pub magic: [u8; 4],
-    /// Wire format version (`3`).
+    /// Wire format version (`5`).
     pub version: U16,
     /// Channel count (`1` or `2`).
     pub channels: U16,
@@ -496,7 +499,7 @@ impl StmcTrajectoryWindow {
 pub struct StmcHeader128BWire {
     /// Magic `"STMC"`.
     pub magic: [u8; 4],
-    /// Wire format version (`3`).
+    /// Wire format version (`5`).
     pub version: U16,
     /// Numeric stem index.
     pub stem_index: U16,

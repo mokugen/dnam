@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
-//! Non-Destructive `.dnam-proj` (`DNPJ`, `v4.0`) Capture Vault Editing (`proj::vault`):
+//! Non-Destructive `.dnam-proj` (`DNPJ`, `v5.0`) Capture Vault Editing (`proj::vault`):
 //! `add_capture`, `remove_capture`, `replace_capture`, `set_capture_enabled`,
-//! `solve_captures_batch_into_proj`, and Two-Path (`Path 1` `0-ULP` Incremental vs. `Path 2`
-//! Deterministic Full Re-Pool) `SONA v4.0` Solve.
+//! `solve_captures_batch_into_proj`, and Two-Path (`Path 1` `0-ULP` `< 10 ms` Zero-WAV `GRAS`
+//! Incremental vs. `Path 2` Deterministic Full Re-Pool) `SONA v5.0` Solve.
 //!
 //! Canonical References:
 //! - `docs/specs/containers/project_container_format.md` (`ref[container.proj.lifecycle-states]`)
@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use dnam_engine::Tier;
 use dnam_engine::schema::DnamError;
-use dnam_train::{Pass5EmitConfig, SonaModelF64, encode_model_to_dnam_bin};
+use dnam_train::{GrasResolveConfig, SonaV5ModelF64, encode_v5_model_to_dnam_bin};
 use dnam_vm::bin::DnamBinView;
 use zerocopy::FromBytes;
 use zerocopy::byteorder::little_endian::{U16, U32};
@@ -31,6 +31,7 @@ use crate::solver::{
 };
 
 use super::bundle::{VaultChunkInput, build_dnam_proj_container_from_vault_dbin};
+use super::capsules::stat::resolve_proj_gras_zero_wav;
 use super::directory::{
     InpcHeader64BWire, ProjChunkKind, StmcHeader128BWire, StmcTrajectoryWindow,
     build_proj_stmc_capsule, verify_proj_inpc_capsule, verify_proj_stmc_capsule,
@@ -122,7 +123,7 @@ impl VaultCaptureSpec {
     }
 }
 
-/// Initializes a canonical 4-tier `SONA v4.0` `.dnam-bin` (`Ultra = 30,720 B` arena) from
+/// Initializes a canonical 4-tier `SONA v5.0` `.dnam-bin` (`Ultra = 33,728 B` arena) from
 /// `existing_dbin` or resting neutral identity.
 pub(crate) fn initialize_backbone_dnam_bin_if_needed(
     existing_dbin: Option<&[u8]>,
@@ -133,8 +134,8 @@ pub(crate) fn initialize_backbone_dnam_bin_if_needed(
     {
         return Ok(bytes.to_vec());
     }
-    let model = SonaModelF64::new(48_000.0);
-    encode_model_to_dnam_bin(&model, Pass5EmitConfig::default())
+    let model = SonaV5ModelF64::new(48_000.0);
+    encode_v5_model_to_dnam_bin(&model, Tier::Ultra)
         .map_err(|e| DnamError::SchemaValidationError(format!("{e}")))
 }
 
@@ -148,6 +149,7 @@ pub(super) struct VaultState {
     pub stmc_by_id: BTreeMap<u32, Vec<u8>>,
     pub stmc_digests: BTreeMap<u32, ChunkDigest>,
     pub stat: Option<(Vec<u8>, Option<ChunkDigest>)>,
+    pub gras_by_id: BTreeMap<u32, (Vec<u8>, Option<ChunkDigest>)>,
     pub wght_dnam_bin: Option<Vec<u8>>,
     pub compacted: bool,
 }
@@ -377,14 +379,6 @@ pub(super) fn rebuild_vault_container_with_progress(
                 }
             }
 
-            let spectral_control_pivot_hz =
-                crate::solver::stage_b_backbone::spectral_bus::detect_offcenter_spectral_pivot_hz(
-                    &state.manifest,
-                    &state.stmc_by_id,
-                    &wet_lr,
-                    active_frames,
-                );
-
             let (contrastive_stems, star_regime_offsets) = if stage_a_rep.preserved_backbone {
                 (Vec::new(), None)
             } else {
@@ -401,7 +395,7 @@ pub(super) fn rebuild_vault_container_with_progress(
                 )
             };
 
-            // Stage B: Joint 4-Tier SONA Backbone, Pass-5 Certification & 256-D uplo='U' STAT Contraction
+            // Stage B: Constructive Strip Booster, Anchor Co-Training & Block-Triangular STAT
             let stage_b = solve_stage_b_backbone_with_pass1(
                 &state.manifest,
                 &mut dnam_bin,
@@ -415,7 +409,6 @@ pub(super) fn rebuild_vault_container_with_progress(
                         quality_mode: options.quality_mode,
                         backend_preference: options.backend_preference,
                         rep_profiles: options.rep_profiles,
-                        spectral_control_pivot_hz,
                         finalize_pass5: true,
                     },
                     precomputed_pass1: pass1_res,
@@ -432,13 +425,14 @@ pub(super) fn rebuild_vault_container_with_progress(
             star_wet_opt = Some(wet_lr);
         } else {
             stat_out = None;
+            state.gras_by_id.clear();
             if !options.stage_a.preserve_existing_backbone {
                 dnam_bin = initialize_backbone_dnam_bin_if_needed(None)?;
             }
         }
     }
 
-    // Stage C: Multi-Knob & Switch Conditioning (`CP1` + `CEXT` + `TSYN` + `W_ctrl` + `U_int`)
+    // Stage C: Unified Arena 0 GRA(u) Hypernetwork & `< 10 ms` Zero-WAV GRAS Incremental Resume
     emit_vault_phase(
         progress,
         TrainingPhase::StageCKnobs,
@@ -446,25 +440,62 @@ pub(super) fn rebuild_vault_container_with_progress(
         audit_clamp_count(&state.manifest),
         fallback_phase_lock.unwrap_or([f32::NAN; 4]),
     );
-    let fast_stage_c = matches!(
-        options.quality_mode,
-        SolverQualityMode::ThresholdStop {
-            max_polish_iters, ..
-        } if max_polish_iters <= 1
-    );
-    let stage_c = crate::solver::stage_c_knobs::solve_stage_c_knobs_with_options(
-        &state.manifest,
-        &mut dnam_bin,
-        &state.stmc_by_id,
-        &dry_lr,
-        crate::solver::stage_c_knobs::StageCKnobsOptions {
-            active_frames_hint: active_frames,
-            clear_dynamic_w_ctrl: need_path2 && options.clear_dynamic_w_ctrl,
-            fast_mode: fast_stage_c,
-            rep_profiles: options.rep_profiles,
-        },
-    )?;
-    accum_solve_ms += stage_c.elapsed_ms;
+    let enabled_non_star: Vec<u32> = state
+        .manifest
+        .stems_registry
+        .iter()
+        .filter(|s| s.enabled && !s.is_star_center)
+        .map(|s| s.chunk_id)
+        .collect();
+    let can_zero_wav_gras_resume = !need_path2
+        && !state.manifest.base.controls_schema.is_empty()
+        && !state.gras_by_id.is_empty()
+        && enabled_non_star
+            .iter()
+            .all(|cid| state.gras_by_id.contains_key(cid));
+
+    let panama_sample_rows = if can_zero_wav_gras_resume {
+        let t_gras = std::time::Instant::now();
+        let mut gras_inputs: Vec<(&[u8], bool, f64)> = Vec::new();
+        for stem in &state.manifest.stems_registry {
+            if let Some((raw, _)) = state.gras_by_id.get(&stem.chunk_id) {
+                gras_inputs.push((raw.as_slice(), stem.enabled, 1.0));
+            }
+        }
+        let (updated_dbin, resolved) =
+            resolve_proj_gras_zero_wav(&gras_inputs, &dnam_bin, &GrasResolveConfig::default())?;
+        dnam_bin = updated_dbin;
+        accum_solve_ms += t_gras.elapsed().as_secs_f32() * 1_000.0;
+        let _ = resolved;
+        crate::solver::stage_c_knobs::build_panama_rows_for_dnam_bin(&state.manifest, &dnam_bin)
+    } else {
+        let fast_stage_c = matches!(
+            options.quality_mode,
+            SolverQualityMode::ThresholdStop {
+                max_polish_iters, ..
+            } if max_polish_iters <= 1
+        );
+        let stage_c = crate::solver::stage_c_knobs::solve_stage_c_knobs_with_options(
+            &state.manifest,
+            &mut dnam_bin,
+            &state.stmc_by_id,
+            &dry_lr,
+            crate::solver::stage_c_knobs::StageCKnobsOptions {
+                active_frames_hint: active_frames,
+                clear_dynamic_w_ctrl: need_path2 && options.clear_dynamic_w_ctrl,
+                fast_mode: fast_stage_c,
+                rep_profiles: options.rep_profiles,
+            },
+        )?;
+        accum_solve_ms += stage_c.elapsed_ms;
+        if need_path2 {
+            state.gras_by_id.clear();
+        }
+        for (cid, raw_gras) in stage_c.gras_chunks_by_id {
+            state.gras_by_id.insert(cid, (raw_gras, None));
+        }
+        stage_c.panama_sample_rows
+    };
 
     // Stage D: 3-Phase Audit, LUFS Loudness Trims (on Path 2), and `[STAB-ZERO-DC]` Certification
     emit_vault_phase(
@@ -504,7 +535,7 @@ pub(super) fn rebuild_vault_container_with_progress(
             fallback_phase_lock,
             prior_solve_ms: accum_solve_ms,
             audit_opts,
-            panama_sample_rows: &stage_c.panama_sample_rows,
+            panama_sample_rows: &panama_sample_rows,
         },
     )?;
 
@@ -550,6 +581,16 @@ pub(super) fn rebuild_vault_container_with_progress(
             payload: stat,
             cached_digest: stat_dig,
         });
+    }
+    for stem in &state.manifest.stems_registry {
+        if let Some((gras, gras_dig)) = state.gras_by_id.get(&stem.chunk_id) {
+            chunks.push(VaultChunkInput {
+                kind: ProjChunkKind::Gras,
+                chunk_id: stem.chunk_id,
+                payload: gras.clone(),
+                cached_digest: *gras_dig,
+            });
+        }
     }
 
     let keep_compacted =
