@@ -11,9 +11,12 @@ pub use transport_and_sensory::*;
 
 use core::f32::consts::PI;
 
-use dnam_kernels::{OP_N_PRE_MAX_BETA_Q, OP_N_PRE_V4_MAX_ZOH_HOLD_DEPTH, fp16_to_f32};
+use dnam_kernels::{
+    MAX_CORE_QUADS_V4 as MAX_CORE_QUADS, NUM_SONA_BLOCKS_V4 as NUM_SONA_BLOCKS,
+    OP_N_PRE_MAX_BETA_Q, OP_N_PRE_V4_MAX_ZOH_HOLD_DEPTH,
+    SONA_V4_CORE_QUAD_BLOCK_AND_LOCAL as SONA_CORE_QUAD_BLOCK_AND_LOCAL, fp16_to_f32,
+};
 
-use crate::graph::slab::layout::{MAX_CORE_QUADS, NUM_SONA_BLOCKS, SONA_CORE_QUAD_BLOCK_AND_LOCAL};
 use crate::math::{clamp_finite_f32, exp2_signed_oct_f32, sanitize_finite_f32};
 
 /// Sequential unfused `binary32` dot product over `z_stage[0..active_dim]` starting from `+0.0`.

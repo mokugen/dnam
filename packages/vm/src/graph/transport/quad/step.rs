@@ -3,7 +3,6 @@
 //! (`ref[dsp.op-t.reader.catmull-rom]`).
 
 mod chunk4;
-mod end_chunk4;
 
 use dnam_kernels::{
     OpTFeedbackParams, OpTFeedbackState, Q32_INV_2POW32_F32, apply_so4_even_vec4,

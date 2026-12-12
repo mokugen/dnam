@@ -1,58 +1,57 @@
-//! Real-time Layer 0 `SONA v4.0` DSP graph, `ConvolverBackend` / `GraphBackend` traits, and
-//! cache-locked L1D `SonaHotSlab` (`#![no_std]`, `#![forbid(unsafe_code)]`, `0 FDIV`, `0 FSQRT`).
+//! Real-time Layer 0 `SONA v5.0` DSP graph, [`GraphBackend`] trait across all 8 SIMD ISA targets,
+//! and cache-locked L1D [`SonaHotSlab`] (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`,
+//! `0 FDIV`, `0 FSQRT`, `ADR-0030`).
 //!
-//! Organizes dual-rate [`zoh`], continuous `4`-lane [`sensory`] bank, zero-lag `2x`/`4x`
-//! [`oversample`], lag-ordered [`convolver`] (`FIR` + `Kautz`), multi-quad orthogonal
-//! [`transport`], and prefix-nested [`slab`] (`ref[arch.pillars.universal-black-box]`,
-//! `ref[dsp.router.signal-flow]`).
+//! Organizes continuous-time [`zoh`], `HB31_LIVE` / `Master` [`oversample`], `T_dense` [`t_dense`],
+//! Stage-Addressable Pooled `{P, Q, T}` [`pooled_bus`], multi-quad orthogonal [`transport`], and
+//! prefix-nested [`slab`] (`ref[arch.pillars.universal-black-box]`, `ref[dsp.router.signal-flow]`).
 
-pub mod convolver;
 pub mod oversample;
 pub mod pooled_bus;
-pub mod sensory;
 pub mod slab;
+pub mod t_dense;
 pub mod transport;
-pub(crate) mod v5_compat;
 pub mod zoh;
 
-pub use convolver::high_sr::{
-    ConvolverHighSrFirExt, ConvolverHighSrMode, ER_SPARSE_RING_CAP, ER_SPARSE_RING_MASK,
-    EXT_FIR_STORAGE_F32_LEN, ErSparseRingView, step_er_sparse_and_kautz_onsets,
-};
-pub use convolver::kautz::{
-    KautzColdSlewState, KautzPrefixOverride, KautzStereoBank4, MAX_KAUTZ_BANKS, MAX_KAUTZ_PAIRS,
-    init_log_octave_poles_h2_into, retune_kautz_banks_3khz,
-};
-pub use convolver::{
-    CONVOLVER_FULL_DELTA_FIR_TAPS, CONVOLVER_KAUTZ_ONSET_DELAY_48K, CONVOLVER_LITE_FIR_TAPS,
-    CONVOLVER_MAX_CHUNK_FRAMES, CONVOLVER_MAX_FIR_TAPS, CONVOLVER_PRO_DELTA_FIR_TAPS,
-    CONVOLVER_SEG_TAPS, CONVOLVER_ULTRA_DELTA_FIR_TAPS, CONVOLVER_WORK_LEN,
-    ConvolverFirHistorySlices, ConvolverFirWeightSlices, dot16_stereo_simd,
-    process_convolver_48k_chunk,
-};
 pub use oversample::{
-    CoreOversampler, CoreOversamplerLiveHot, CoreOversamplerMasterCold,
-    MASTER_CTRL_DELAY_MICROCHUNKS, MasterCtrlDelayRingCold, MasterCtrlSnapshotCold, RenderMode,
+    CoreOversampler, CoreOversamplerLiveHot, CoreOversamplerLiveHotV5, CoreOversamplerLiveMono1Ch,
+    CoreOversamplerMasterCold, CoreOversamplerMasterV5Cold, MASTER_CTRL_DELAY_MICROCHUNKS,
+    MASTER_V5_CTRL_DELAY_2X_CHUNKS, MASTER_V5_CTRL_DELAY_4X_CHUNKS, MASTER_V5_FIR_2CH_BYTES,
+    MasterCtrlDelayRingCold, MasterCtrlDelayRingV5Cold, MasterCtrlSnapshotCold,
+    MasterCtrlSnapshotV5Cold, MasterFir1ChBank, MasterFir2ChBank, RenderMode,
+    resolve_v5_m_core_and_pdc, strip_core_mode_for,
 };
-pub use sensory::{SensoryChunkRegs, SensoryParamsHot, SensoryQuadCold, SensoryQuadHot};
+pub use pooled_bus::{
+    NODE1_BRIDGE_DELAY_2X, NODE1_BRIDGE_DELAY_4X, NODE1_MAX_FB_GAIN, NODE1_MIN_TAU_RING,
+    NODE1_RING_CAP, NODE1_RING_MASK, Node1MidStripBridgeCold, POOLED_BUS_P_HOT_BYTES,
+    POOLED_BUS_Q_HOT_BYTES, PooledBusPHot, PooledBusQHot, PooledPStepParams,
+    SPARSE_ER_BANK8_HOT_BYTES, SPARSE_ER_DAMP_STATE_BYTES, SparseErBank8Hot, SparseErDampState,
+    compute_node1_tau_ring, compute_phasor_inc_1x_and_core, node1_bridge_delay_samples,
+    step_pooled_p_subsample, step_pooled_p_subsample_mono4,
+};
 pub use slab::{
-    CoreQuadExtCold, CoreQuadHot, CoreQuadModulation, CoreQuadReadoutHot, CoreQuadReadoutRegs,
-    CrossbarFrame, FLAG_COLD_FIR_EXT, FLAG_CROSSBAR_ACTIVE, FLAG_FRONT_SVF_ACTIVE, FLAG_MONO_OUT,
-    FLAG_OS2X, FLAG_SINGLE_INPUT, FLAG_WET_POLARITY_INV, FLAG_XFADE_ACTIVE, FrontSvfHot,
-    MAX_CORE_QUADS, MAX_SONA_TILES, MAX_TOTAL_SONA_LANES, NUM_SONA_BLOCKS, SONA_BLOCK_QUAD_SLOTS,
-    SONA_CORE_QUAD_BLOCK_AND_LOCAL, SONA_FULL_HOT_DELTA_BYTES, SONA_INTERBLOCK_TILES,
+    AtomicStripParamsHot, AtomicStripStateHot, FLAG_COLD_FIR_EXT, FLAG_CROSSBAR_ACTIVE,
+    FLAG_MONO_OUT, FLAG_OS2X, FLAG_SINGLE_INPUT, FLAG_WET_POLARITY_INV, FLAG_XFADE_ACTIVE,
+    LModalColdMeta, MAX_L_MODAL_BANKS, MAX_L_MODAL_BIQUADS, SONA_FULL_HOT_DELTA_BYTES,
     SONA_LITE_HOT_BYTES, SONA_PRO_HOT_DELTA_BYTES, SONA_ULTRA_HOT_DELTA_BYTES,
-    SONA_ULTRA_QUAD_TRAVERSAL_ORDER, SonaColdTail, SonaFullHotDelta, SonaHotSlab,
-    SonaInterBlockTileHot, SonaLiteHotPrefix, SonaProHotDelta, SonaSlabBacking, SonaUltraHotDelta,
-    TIER_SWITCH_XFADE_SAMPLES, TierCrossbarSnapshot, evaluate_matryoshka_core_quads,
-    hoist_core_quads_and_readouts, hydrate_slab_from_dnam_bin, latch_immediate_at_init_or_reset,
-    process_block_sona, process_tick16_const, reset_to_dc_equilibrium, retime_sample_rate,
-    set_offline_bounce, set_op_t_write_enable, set_quad_write_enable, set_render_mode,
-    step_control_tick_3khz, step_frame_sona, switch_tier,
+    SONA_V5_STRIP_HOT_PARAMS_BYTES, SONA_V5_STRIP_TOTAL_HOT_BYTES, SonaColdTail, SonaFullHotDelta,
+    SonaHotSlab, SonaLiteHotPrefix, SonaProHotDelta, SonaSlabBacking, SonaUltraHotDelta,
+    StripColdMeta, TIER_SWITCH_XFADE_SAMPLES, U1X_PDC_RING_CAP, U1X_PDC_RING_MASK,
+    VmReloadHeadroom, apply_strip_ctrl_latch, check_reload_slab_capacity, compute_pooled_q_hoisted,
+    hoist_core_quads_and_readouts, hydrate_slab_from_dnam_bin, hydrate_strip_from_wire,
+    latch_immediate_at_init_or_reset, process_block_sona, process_tick16_const,
+    reload_slab_from_dnam_bin_in_place, reset_to_dc_equilibrium, retime_sample_rate,
+    retime_strip_core_rate, set_offline_bounce, set_op_t_write_enable, set_quad_write_enable,
+    set_render_mode, step_control_tick_3khz, step_frame_sona, switch_tier,
 };
 #[cfg(feature = "alloc")]
 pub use slab::{SonaSlabOwnedBacking, hydrate_slab_owned, hydrate_slab_owned_with_headroom};
-pub use slab::{VmReloadHeadroom, check_reload_slab_capacity, reload_slab_from_dnam_bin_in_place};
+pub use t_dense::{
+    ConvolverHighSrFirExt, ConvolverHighSrMode, ER_SPARSE_RING_CAP, ER_SPARSE_RING_MASK,
+    EXT_FIR_STORAGE_F32_LEN, T_DENSE_FULL_DELTA_TAPS, T_DENSE_LITE_TAPS, T_DENSE_MAX_TAPS,
+    T_DENSE_PRO_DELTA_TAPS, T_DENSE_RING_CAP, T_DENSE_RING_MASK, T_DENSE_ULTRA_DELTA_TAPS,
+    eval_t_dense_slice_mono, eval_t_dense_slice_stereo,
+};
 #[cfg(feature = "alloc")]
 pub use transport::ExtRingAllocSpec;
 pub use transport::{
@@ -73,19 +72,8 @@ pub use zoh::{ZohRateContext, ballistic_alpha_f32, rescale_paralru_lane, round_s
 use crate::math::{DefaultMathBackend, MathBackend, ScalarBackend};
 use crate::types::VmError;
 
-/// ISA-specialized `16`-tap stereo `ModalConvolver` Early FIR inner product backend (`0 FDIV`, `0 alloc`).
-pub trait ConvolverBackend: MathBackend {
-    /// Evaluates one `16`-tap stereo FIR segment across four `4`-lane tiles (`w_l/r`, `x_l/r`).
-    fn dot16_stereo(
-        w_l: &[[f32; 4]; 4],
-        w_r: &[[f32; 4]; 4],
-        x_l: &[[f32; 4]; 4],
-        x_r: &[[f32; 4]; 4],
-    ) -> (f32, f32);
-}
-
-/// Complete real-time `SONA v4.0` DSP graph SIMD backend capability trait across all 8 ISA targets.
-pub trait GraphBackend: MathBackend + ConvolverBackend {
+/// Complete real-time `SONA v5.0` DSP graph SIMD backend capability trait across all 8 ISA targets.
+pub trait GraphBackend: MathBackend {
     /// Processes a stereo audio block on `slab` (`#[target_feature]`-specialized on `X86Avx2Fma`).
     #[inline(always)]
     fn process_block_slab(
@@ -127,113 +115,17 @@ pub trait GraphBackend: MathBackend + ConvolverBackend {
     }
 }
 
-impl ConvolverBackend for ScalarBackend {
-    #[inline(always)]
-    fn dot16_stereo(
-        w_l: &[[f32; 4]; 4],
-        w_r: &[[f32; 4]; 4],
-        x_l: &[[f32; 4]; 4],
-        x_r: &[[f32; 4]; 4],
-    ) -> (f32, f32) {
-        convolver::dot16_stereo_simd::<Self>(w_l, w_r, x_l, x_r)
-    }
-}
-
 impl GraphBackend for ScalarBackend {}
-
-#[cfg(target_arch = "aarch64")]
-impl ConvolverBackend for crate::math::aarch64::NeonBackend {
-    #[inline(always)]
-    fn dot16_stereo(
-        w_l: &[[f32; 4]; 4],
-        w_r: &[[f32; 4]; 4],
-        x_l: &[[f32; 4]; 4],
-        x_r: &[[f32; 4]; 4],
-    ) -> (f32, f32) {
-        convolver::dot16_stereo_simd::<Self>(w_l, w_r, x_l, x_r)
-    }
-}
-
 #[cfg(target_arch = "aarch64")]
 impl GraphBackend for crate::math::aarch64::NeonBackend {}
-
-#[cfg(target_arch = "aarch64")]
-impl ConvolverBackend for crate::math::aarch64::ArmSve2Backend {
-    #[inline(always)]
-    fn dot16_stereo(
-        w_l: &[[f32; 4]; 4],
-        w_r: &[[f32; 4]; 4],
-        x_l: &[[f32; 4]; 4],
-        x_r: &[[f32; 4]; 4],
-    ) -> (f32, f32) {
-        convolver::dot16_stereo_simd::<Self>(w_l, w_r, x_l, x_r)
-    }
-}
-
 #[cfg(target_arch = "aarch64")]
 impl GraphBackend for crate::math::aarch64::ArmSve2Backend {}
-
-#[cfg(target_arch = "aarch64")]
-impl ConvolverBackend for crate::math::aarch64::ArmSmeBackend {
-    #[inline(always)]
-    fn dot16_stereo(
-        w_l: &[[f32; 4]; 4],
-        w_r: &[[f32; 4]; 4],
-        x_l: &[[f32; 4]; 4],
-        x_r: &[[f32; 4]; 4],
-    ) -> (f32, f32) {
-        convolver::dot16_stereo_simd::<Self>(w_l, w_r, x_l, x_r)
-    }
-}
-
 #[cfg(target_arch = "aarch64")]
 impl GraphBackend for crate::math::aarch64::ArmSmeBackend {}
-
-#[cfg(target_arch = "x86_64")]
-impl ConvolverBackend for crate::math::x86::X86Sse2Backend {
-    #[inline(always)]
-    fn dot16_stereo(
-        w_l: &[[f32; 4]; 4],
-        w_r: &[[f32; 4]; 4],
-        x_l: &[[f32; 4]; 4],
-        x_r: &[[f32; 4]; 4],
-    ) -> (f32, f32) {
-        convolver::dot16_stereo_simd::<Self>(w_l, w_r, x_l, x_r)
-    }
-}
-
 #[cfg(target_arch = "x86_64")]
 impl GraphBackend for crate::math::x86::X86Sse2Backend {}
-
-#[cfg(target_arch = "x86_64")]
-impl ConvolverBackend for crate::math::x86::X86Sse42Backend {
-    #[inline(always)]
-    fn dot16_stereo(
-        w_l: &[[f32; 4]; 4],
-        w_r: &[[f32; 4]; 4],
-        x_l: &[[f32; 4]; 4],
-        x_r: &[[f32; 4]; 4],
-    ) -> (f32, f32) {
-        convolver::dot16_stereo_simd::<Self>(w_l, w_r, x_l, x_r)
-    }
-}
-
 #[cfg(target_arch = "x86_64")]
 impl GraphBackend for crate::math::x86::X86Sse42Backend {}
-
-#[cfg(target_arch = "x86_64")]
-impl ConvolverBackend for crate::math::x86::X86Avx2FmaBackend {
-    #[inline(always)]
-    fn dot16_stereo(
-        w_l: &[[f32; 4]; 4],
-        w_r: &[[f32; 4]; 4],
-        x_l: &[[f32; 4]; 4],
-        x_r: &[[f32; 4]; 4],
-    ) -> (f32, f32) {
-        convolver::dot16_stereo_simd::<Self>(w_l, w_r, x_l, x_r)
-    }
-}
-
 #[cfg(target_arch = "x86_64")]
 impl GraphBackend for crate::math::x86::X86Avx2FmaBackend {
     #[inline(always)]
@@ -272,50 +164,62 @@ impl GraphBackend for crate::math::x86::X86Avx2FmaBackend {
         crate::math::x86::avx2::dispatch_avx2_step_control_tick(slab);
     }
 }
-
-#[cfg(target_arch = "wasm32")]
-impl ConvolverBackend for crate::math::wasm::WasmSimd128Backend {
-    #[inline(always)]
-    fn dot16_stereo(
-        w_l: &[[f32; 4]; 4],
-        w_r: &[[f32; 4]; 4],
-        x_l: &[[f32; 4]; 4],
-        x_r: &[[f32; 4]; 4],
-    ) -> (f32, f32) {
-        convolver::dot16_stereo_simd::<Self>(w_l, w_r, x_l, x_r)
-    }
-}
-
 #[cfg(target_arch = "wasm32")]
 impl GraphBackend for crate::math::wasm::WasmSimd128Backend {}
 
-/// Concrete `DefaultMathBackend` audit entry point evaluating active Matryoshka core quads.
+/// Concrete `DefaultMathBackend` audit entry point stepping a single `SONA v5.0` stereo strip.
 #[inline(never)]
-pub fn sona_graph_eval_core_quads_default(
-    slab: &mut SonaHotSlab<'_, DefaultMathBackend>,
-    crossbar: &CrossbarFrame<<DefaultMathBackend as MathBackend>::Vec4>,
-    u_lr: (f32, f32),
-) -> ((f32, f32), (f32, f32)) {
-    evaluate_matryoshka_core_quads::<DefaultMathBackend>(slab, crossbar, u_lr)
+pub fn sona_graph_step_strip_v5_default(
+    u_lr: [f32; 2],
+    state: &mut AtomicStripStateHot,
+    params: &AtomicStripParamsHot,
+    meta: &StripColdMeta,
+) -> [f32; 2] {
+    let mut st = state.load_stereo8::<DefaultMathBackend>();
+    let kp = params.decode_to_kernel_params::<DefaultMathBackend>(meta);
+    let step = dnam_kernels::step_strip_v5_stereo8(
+        u_lr,
+        dnam_kernels::StereoVec8::zero(),
+        dnam_kernels::StereoVec8::zero(),
+        dnam_kernels::StripCoreMode::Live2x,
+        &mut st,
+        None,
+        &kp,
+    );
+    state.store_stereo8::<DefaultMathBackend>(&st);
+    step.out
 }
 
-/// Concrete `DefaultMathBackend` audit entry point evaluating a `4`-frame convolver FIR chunk.
+/// Concrete `DefaultMathBackend` audit entry point stepping an `ApModalBank8` `L_modal` bank.
 #[inline(never)]
-pub fn sona_graph_convolver_chunk_default(
-    hist: &mut ConvolverFirHistorySlices<'_>,
-    weights: &ConvolverFirWeightSlices<'_>,
-    inputs_lr: &[[f32; 2]; 4],
-    early_out: &mut [[f32; 2]; 4],
-    onset_out: &mut [[f32; 2]; 4],
-) {
-    process_convolver_48k_chunk::<4, _>(
-        hist,
-        weights,
-        inputs_lr,
-        early_out,
-        onset_out,
-        dot16_stereo_simd::<DefaultMathBackend>,
-    );
+pub fn sona_graph_l_modal_step_default(
+    bank: &mut dnam_kernels::ApModalBank8,
+    u_lr: [f32; 2],
+) -> ([f32; 2], [f32; 2]) {
+    bank.step_stereo(u_lr)
+}
+
+/// Concrete `DefaultMathBackend` audit entry point stepping a `SparseErBank8Hot` bank.
+#[inline(never)]
+pub fn sona_graph_sparse_er_step_default(
+    bank: &SparseErBank8Hot,
+    damp: &mut SparseErDampState,
+    ring_l: &[f32; ER_SPARSE_RING_CAP],
+    ring_r: &[f32; ER_SPARSE_RING_CAP],
+    write_idx: usize,
+) -> [f32; 2] {
+    bank.step_stereo(damp, ring_l, ring_r, write_idx, ER_SPARSE_RING_MASK)
+}
+
+/// Concrete `DefaultMathBackend` audit entry point stepping `PooledBusPHot`.
+#[inline(never)]
+pub fn sona_graph_pooled_p_step_default(
+    bus_p: &mut PooledBusPHot,
+    phasors: &mut dnam_kernels::PhasorQ32Bank4,
+    u_core_lr: [f32; 2],
+    params: &PooledPStepParams<<DefaultMathBackend as MathBackend>::Vec4>,
+) -> [f32; 2] {
+    step_pooled_p_subsample::<DefaultMathBackend>(bus_p, phasors, u_core_lr, params).1
 }
 
 /// Concrete `DefaultMathBackend` audit entry point executing Top-of-Frame transport reads.
@@ -354,19 +258,7 @@ pub fn sona_graph_transport_end_default(
     )
 }
 
-/// Concrete `DefaultMathBackend` audit entry point stepping the `4`-lane [`SensoryQuadCold`] bank.
-#[inline(never)]
-pub fn sona_graph_sensory_step_default(
-    cold: &SensoryQuadCold,
-    hot: &mut SensoryQuadHot,
-    x_l: f32,
-    x_r: f32,
-    vca_bias_slot30: f32,
-) -> (f32, f32) {
-    cold.step_frame::<DefaultMathBackend>(hot, x_l, x_r, vca_bias_slot30)
-}
-
-/// Concrete `DefaultMathBackend` audit entry point stepping `Op-N[Pre] v4` stereo hysteresis.
+/// Concrete `DefaultMathBackend` audit entry point stepping `Op-N[Pre] v4` (`Pooled Q`).
 #[inline(never)]
 pub fn sona_graph_op_n_pre_step_default(
     state: &mut dnam_kernels::OpNPreV4HotState,
@@ -407,109 +299,45 @@ pub fn sona_graph_t1_plus_step_default(
     kernel.step_stereo(i_l, q_l, i_r, q_r, params)
 }
 
-/// Concrete `DefaultMathBackend` audit entry point evaluating `ErSparseBank` + Kautz onsets.
-#[inline(never)]
-pub fn sona_graph_er_sparse_onsets_default(
-    ring: ErSparseRingView<'_>,
-    er_lite: &dnam_kernels::ErSparseBankHot<8>,
-    er_full: Option<&dnam_kernels::ErSparseBankHot<8>>,
-    onset_delay_samp: &[[u16; 4]],
-    c_cross: &[[f32; 4]],
-    onset_u_l_out: &mut [[f32; 4]],
-    onset_u_r_out: &mut [[f32; 4]],
-) -> (f32, f32) {
-    step_er_sparse_and_kautz_onsets(
-        ring,
-        er_lite,
-        er_full,
-        onset_delay_samp,
-        c_cross,
-        onset_u_l_out,
-        onset_u_r_out,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::math::{DefaultMathBackend, SimdVec4};
-    use crate::types::ColdBuf;
-
-    fn verify_dot16<B: GraphBackend>() {
-        let w_l = [[0.25_f32; 4], [-0.5; 4], [0.125; 4], [0.5; 4]];
-        let w_r = [[-0.25_f32; 4], [0.75; 4], [-0.125; 4], [0.25; 4]];
-        let x_l = [[1.0_f32, 2.0, -1.0, 0.5]; 4];
-        let x_r = [[-1.0_f32, 0.5, 2.0, -0.25]; 4];
-
-        let (dl, dr) = B::dot16_stereo(&w_l, &w_r, &x_l, &x_r);
-        let mut ref_l = 0.0_f64;
-        let mut ref_r = 0.0_f64;
-        for seg in 0..4 {
-            for lane in 0..4 {
-                ref_l += f64::from(w_l[seg][lane]) * f64::from(x_l[seg][lane]);
-                ref_r += f64::from(w_r[seg][lane]) * f64::from(x_r[seg][lane]);
-            }
-        }
-        assert!((f64::from(dl) - ref_l).abs() < 1.0e-5);
-        assert!((f64::from(dr) - ref_r).abs() < 1.0e-5);
-    }
+    use dnam_kernels::KernelVec4;
 
     #[test]
-    fn test_convolver_and_graph_backend_dispatch() {
-        verify_dot16::<ScalarBackend>();
-        verify_dot16::<DefaultMathBackend>();
-        #[cfg(target_arch = "aarch64")]
-        {
-            verify_dot16::<crate::math::aarch64::NeonBackend>();
-            verify_dot16::<crate::math::aarch64::ArmSve2Backend>();
-            verify_dot16::<crate::math::aarch64::ArmSmeBackend>();
-        }
-        #[cfg(target_arch = "x86_64")]
-        {
-            verify_dot16::<crate::math::x86::X86Sse2Backend>();
-            verify_dot16::<crate::math::x86::X86Sse42Backend>();
-            if crate::math::x86::X86Avx2FmaBackend::is_supported_cached() {
-                verify_dot16::<crate::math::x86::X86Avx2FmaBackend>();
-            }
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            verify_dot16::<crate::math::wasm::WasmSimd128Backend>();
-        }
-    }
+    fn test_sona_graph_v5_default_audit_entrypoints() {
+        let mut st = AtomicStripStateHot::zero();
+        let params = AtomicStripParamsHot::identity_silent();
+        let meta = StripColdMeta::identity_silent();
+        let out = sona_graph_step_strip_v5_default([0.25, -0.25], &mut st, &params, &meta);
+        assert!(out[0].is_finite() && out[1].is_finite());
 
-    #[test]
-    fn test_sona_graph_default_audit_entrypoints() {
-        let mut cold_tail = SonaColdTail::<DefaultMathBackend>::empty();
-        let mut slab =
-            SonaHotSlab::empty_with_cold(ColdBuf::Borrowed(core::slice::from_mut(&mut cold_tail)));
-        let zero_v = <DefaultMathBackend as MathBackend>::Vec4::zero();
-        let crossbar = CrossbarFrame {
-            active: false,
-            op_p_vec: zero_v,
-            car_l: zero_v,
-            car_r: zero_v,
+        let mut modal = dnam_kernels::ApModalBank8::new();
+        let (ym, ap) = sona_graph_l_modal_step_default(&mut modal, [0.2, -0.1]);
+        assert!(ym[0].is_finite() && ap[0].is_finite());
+
+        let er = SparseErBank8Hot::zero();
+        let mut damp = SparseErDampState::zero();
+        let ring = [0.0_f32; ER_SPARSE_RING_CAP];
+        let ye = sona_graph_sparse_er_step_default(&er, &mut damp, &ring, &ring, 0);
+        assert!(ye[0].is_finite() && ye[1].is_finite());
+
+        let mut bp = PooledBusPHot::new_48k();
+        let mut ph = dnam_kernels::PhasorQ32Bank4::new([0; 4], [0; 4]);
+        let v0 = <<DefaultMathBackend as MathBackend>::Vec4 as KernelVec4>::zero();
+        let p_params = PooledPStepParams {
+            t1_params: dnam_kernels::T1PlusParams::default(),
+            basis_w: dnam_kernels::CarrierBasisWeightsVec4 {
+                w0: v0,
+                w1: v0,
+                w2: v0,
+            },
+            st_cos: <<DefaultMathBackend as MathBackend>::Vec4 as KernelVec4>::splat(1.0),
+            st_sin: v0,
+            op_p_gain: 0.0,
         };
-        let (core_u, core_hp) =
-            sona_graph_eval_core_quads_default(&mut slab, &crossbar, (0.25, -0.25));
-        assert!(core_u.0.is_finite() && core_hp.0.is_finite());
-
-        let (mut hist_l, mut hist_r) = ([0.0_f32; 32], [0.0_f32; 32]);
-        let (mut w_l, mut w_r) = ([0.0_f32; 32], [0.0_f32; 32]);
-        w_l[0] = 0.5;
-        w_r[0] = 0.5;
-        let mut hist = ConvolverFirHistorySlices::lite(&mut hist_l, &mut hist_r);
-        let weights = ConvolverFirWeightSlices::lite(&w_l, &w_r);
-        let inputs = [[0.2, -0.1]; 4];
-        let (mut early_out, mut onset_out) = ([[0.0_f32; 2]; 4], [[0.0_f32; 2]; 4]);
-        sona_graph_convolver_chunk_default(
-            &mut hist,
-            &weights,
-            &inputs,
-            &mut early_out,
-            &mut onset_out,
-        );
-        assert!(early_out[0][0].is_finite() && onset_out[0][0].is_finite());
+        let sub = sona_graph_pooled_p_step_default(&mut bp, &mut ph, [0.1, -0.1], &p_params);
+        assert!(sub[0].is_finite() && sub[1].is_finite());
 
         let mut quads = [TransportQuadHotCompact::default()];
         let metas = [QuadColdMeta::default()];
@@ -542,12 +370,6 @@ mod tests {
                 .unwrap();
         assert!(end_lr.0.is_finite() && end_lr.1.is_finite());
 
-        let sensory_cold = SensoryQuadCold::default();
-        let mut sensory_hot = SensoryQuadHot::default();
-        let s_out =
-            sona_graph_sensory_step_default(&sensory_cold, &mut sensory_hot, 0.3, -0.2, 0.0);
-        assert!(s_out.0.is_finite() && s_out.1.is_finite());
-
         let mut op_n_pre = dnam_kernels::OpNPreV4HotState::zero();
         let hoisted = dnam_kernels::OpNPreV4Hoisted::bypass();
         let n_out = sona_graph_op_n_pre_step_default(&mut op_n_pre, 0.3, -0.2, &hoisted);
@@ -558,25 +380,5 @@ mod tests {
         let f_bands =
             sona_graph_t1_plus_step_default(&mut t1_plus, 0.1, -0.1, 0.2, -0.2, &t1_params);
         assert!(f_bands.iter().all(|v| v.is_finite()));
-
-        let ring_l = [0.0_f32; ER_SPARSE_RING_CAP];
-        let ring_r = [0.0_f32; ER_SPARSE_RING_CAP];
-        let er_lite = dnam_kernels::ErSparseBankHot::<8>::zero();
-        let mut onset_u_l = [[0.0_f32; 4]; 1];
-        let mut onset_u_r = [[0.0_f32; 4]; 1];
-        let er_out = sona_graph_er_sparse_onsets_default(
-            ErSparseRingView {
-                ring_l: &ring_l,
-                ring_r: &ring_r,
-                write_pos: 0,
-            },
-            &er_lite,
-            None,
-            &[[0; 4]],
-            &[[0.0; 4]],
-            &mut onset_u_l,
-            &mut onset_u_r,
-        );
-        assert!(er_out.0.is_finite() && er_out.1.is_finite());
     }
 }

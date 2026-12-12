@@ -131,7 +131,7 @@ fn test_gra_unified_arena0_and_req56_stripped_lite_zero_ulp_equivalence() {
     }
     let lr = vm_strip.slab().cold().latched_slot31_lr;
     assert!(lr[0] > 1.0 && lr[1] < 1.0, "slot31_lr={lr:?}");
-    assert!(vm_strip.slab().cold().g_edge_eff[0] > 1.0);
+    assert!(vm_strip.slab().cold().latched_g_strip[0] > 1.0);
     assert!(vm_strip.slab().cold().latched_op_t_q[0] < 0.0);
 }
 

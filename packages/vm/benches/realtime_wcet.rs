@@ -304,14 +304,14 @@ fn main() {
             EXPECTED_PRO_HOT,
             EXPECTED_ULTRA_HOT,
         ],
-        [4_608, 7_040, 10_304, 13_568]
+        [3_904, 6_400, 11_008, 19_008]
     );
     assert_eq!(
         [
-            SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(Tier::Lite, false),
-            SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(Tier::Full, true),
-            SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(Tier::Pro, true),
-            SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(Tier::Ultra, true),
+            SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(Tier::Lite),
+            SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(Tier::Full),
+            SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(Tier::Pro),
+            SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(Tier::Ultra),
         ],
         [
             EXPECTED_LITE_HOT,

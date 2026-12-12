@@ -14,7 +14,7 @@ impl<'a, B: GraphBackend> SonaVm<'a, B> {
     pub fn reset_with_latched_stage_targets(
         &mut self,
         stage_targets: &[f32; STAGE_TARGET_SLOTS],
-        z_stage: &[f32; 8],
+        z_stage: &[f32; 16],
     ) {
         self.slab.cold_mut().ctrl_bus = None;
         self.reset();
@@ -33,7 +33,7 @@ impl<'a, B: GraphBackend> SonaVm<'a, B> {
     pub fn set_latched_stage_targets_tick(
         &mut self,
         stage_targets: &[f32; STAGE_TARGET_SLOTS],
-        z_stage: &[f32; 8],
+        z_stage: &[f32; 16],
     ) {
         let cold = self.slab.cold_mut();
         cold.ctrl_bus = None;
@@ -198,7 +198,9 @@ mod tests {
         targets[0] = 0.35;
         targets[2] = 0.55;
         targets[STAGE_TARGET_SLOTS - 1] = 123.0; // must be forced to 0.0
-        let z_stage = [0.1, -0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let mut z_stage = [0.0_f32; 16];
+        z_stage[0] = 0.1;
+        z_stage[1] = -0.05;
 
         vm_ref.slab.cold_mut().ctrl_bus = None;
         vm_ref.reset();

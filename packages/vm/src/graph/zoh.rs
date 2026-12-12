@@ -41,7 +41,7 @@ pub struct ZohRateContext {
     pub rho_vm: f64,
     /// Effective Core integer oversampling factor `m_core in {1, 2, 4}` (`m_core * f_host <= 384 kHz`).
     pub m_core: usize,
-    /// Exact Core oversampling PDC latency `D_os` in `1x` host samples (`7`, `37`, `31`, or `0`).
+    /// Exact Core oversampling PDC latency `D_os` in `1x` host samples (`16`, `38`, `32`, or `2`).
     pub os_latency_samples: usize,
     /// 4-block SONA Core execution rate in Hz (`m_core * f_host <= 384_000.0`).
     pub f_s_core: f64,
@@ -49,8 +49,10 @@ pub struct ZohRateContext {
     pub rho_core: f64,
     /// Control-bus decimation stride `4 * max(2, round(f_host / 12_000.0))` (`k_ctrl(44.1k) == 16`).
     pub k_ctrl: usize,
-    /// Precomputed `1.0 / (k_ctrl as f32)` for `0-FDIV` `SensoryQuad` CIC-16 `q3` decimation.
+    /// Precomputed `1.0 / (k_ctrl as f32)` for `0-FDIV` `1x` CIC decimation.
     pub inv_k_ctrl_f32: f32,
+    /// Precomputed `1.0 / ((k_ctrl * m_core) as f32)` for `0-FDIV` core-rate `D_0` CIC decimation.
+    pub inv_k_ctrl_m_core_f32: f32,
 }
 
 impl ZohRateContext {
@@ -90,6 +92,7 @@ impl ZohRateContext {
             .max(MIN_CTRL_QUADS);
         let k_ctrl = 4 * k_quads;
         let inv_k_ctrl_f32 = rcp_nr6_f64(k_ctrl as f64) as f32;
+        let inv_k_ctrl_m_core_f32 = rcp_nr6_f64((k_ctrl * m_core) as f64) as f32;
 
         Ok(Self {
             reference_rate_hz,
@@ -103,6 +106,7 @@ impl ZohRateContext {
             rho_core,
             k_ctrl,
             inv_k_ctrl_f32,
+            inv_k_ctrl_m_core_f32,
         })
     }
 
@@ -120,7 +124,7 @@ impl ZohRateContext {
 }
 
 impl Default for ZohRateContext {
-    /// Returns a nominal `48,000 Hz` Live `2x` (`96 kHz` core, `D_os = 7`, `k_ctrl = 16`) context.
+    /// Returns a nominal `48,000 Hz` Live `2x` (`96 kHz` core, `D_os = 16`, `k_ctrl = 16`) context.
     #[inline]
     fn default() -> Self {
         Self {
@@ -130,11 +134,12 @@ impl Default for ZohRateContext {
             f_s_vm: 48_000.0,
             rho_vm: 1.0,
             m_core: 2,
-            os_latency_samples: 7,
+            os_latency_samples: 16,
             f_s_core: 96_000.0,
             rho_core: 0.5,
             k_ctrl: 16,
             inv_k_ctrl_f32: 0.0625,
+            inv_k_ctrl_m_core_f32: 0.03125,
         }
     }
 }
@@ -255,7 +260,7 @@ mod tests {
 
         let live48 = ZohRateContext::compute(48_000.0, 48_000.0, RenderMode::Live).unwrap();
         assert_eq!(live48.m_core, 2);
-        assert_eq!(live48.os_latency_samples, 7);
+        assert_eq!(live48.os_latency_samples, 16);
         assert_eq!(live48.f_s_vm.to_bits(), 48_000.0_f64.to_bits());
         assert_eq!(live48.f_s_core.to_bits(), 96_000.0_f64.to_bits());
         assert!((live48.rho_vm - 1.0).abs() < 1.0e-12);
@@ -270,21 +275,21 @@ mod tests {
         let sr192_master =
             ZohRateContext::compute(48_000.0, 192_000.0, RenderMode::Master).unwrap();
         assert_eq!(sr192_master.m_core, 2);
-        assert_eq!(sr192_master.os_latency_samples, 31);
+        assert_eq!(sr192_master.os_latency_samples, 32);
         assert_eq!(sr192_master.f_s_vm.to_bits(), 192_000.0_f64.to_bits());
         assert_eq!(sr192_master.f_s_core.to_bits(), 384_000.0_f64.to_bits());
         assert_eq!(sr192_master.k_ctrl, 64);
 
         let sr384 = ZohRateContext::compute(48_000.0, 384_000.0, RenderMode::Master).unwrap();
         assert_eq!(sr384.m_core, 1);
-        assert_eq!(sr384.os_latency_samples, 0);
+        assert_eq!(sr384.os_latency_samples, 2);
         assert_eq!(sr384.f_s_vm.to_bits(), 384_000.0_f64.to_bits());
         assert_eq!(sr384.f_s_core.to_bits(), 384_000.0_f64.to_bits());
         assert_eq!(sr384.k_ctrl, 128);
 
         let master96 = ZohRateContext::compute(48_000.0, 96_000.0, RenderMode::Master).unwrap();
         assert_eq!(master96.m_core, 4);
-        assert_eq!(master96.os_latency_samples, 37);
+        assert_eq!(master96.os_latency_samples, 38);
         assert_eq!(master96.f_s_vm.to_bits(), 96_000.0_f64.to_bits());
         assert_eq!(master96.f_s_core.to_bits(), 384_000.0_f64.to_bits());
         assert_eq!(master96.k_ctrl, 32);

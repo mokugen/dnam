@@ -1,50 +1,38 @@
-//! Runtime tier switching, host sample-rate re-timing, `4x` bounce toggling, deterministic zero-DC
-//! reset, and dual-latch `Op-T` host write locking (`#![no_std]`, `#![forbid(unsafe_code)]`).
+//! `SONA v5.0` runtime tier switching (`48`-frame click-free crossfade, preserving Strip 0 &
+//! phasors), host sample-rate re-timing (`44.1..384 kHz`), `Live`/`Master` bounce switching,
+//! deterministic zero-DC reset, and dual-latch `Op-T` host write locking
+//! (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, `ADR-0030`).
 
 #![forbid(unsafe_code)]
 
 use dnam_kernels::{
-    MAX_FRONT_SVF_QUADS_V4, QUAD_FLAG_HAS_EXT, SONA_V4_FRONT_SVF_QUADS,
+    QUAD_FLAG_HAS_EXT, QUAD_FLAG_HOST_WRITE_LOCK, SONA_V5_MAX_STRIPS,
     compute_t1_dc_blocker_coeffs_clamped, interpolate_hilbert_h1_alphas_f64,
 };
 
-use crate::bin::CONVOLVER_KAUTZ_BLOCKS_PER_TIER;
+use crate::bin::TRANSPORT_FLAG_EXT_F32;
 use crate::control::bus::laws::{
     eval_op_t_freeze_mix_eff, eval_phasor_inc_core_multirate_q32, eval_phasor_inc_vm_q32,
 };
 use crate::graph::GraphBackend;
-use crate::graph::convolver::high_sr::ConvolverHighSrFirExt;
-use crate::graph::convolver::kautz::MAX_KAUTZ_BANKS;
 use crate::graph::oversample::RenderMode;
-use crate::graph::sensory::{SensoryParamsHot, SensoryQuadCold};
+use crate::graph::pooled_bus::SparseErBank8Hot;
+use crate::graph::t_dense::ConvolverHighSrFirExt;
 use crate::graph::transport::{
     QuadCtrlRoute, QuadEffectiveTargets, QuadHydrateConfig, TRANSPORT_MAX_QUADS, TransportModSlots,
-    compute_quad_ext_requirements, compute_schroeder_requirements, latch_quad_nonslew_targets,
+    TransportQuadHotCompact, compute_quad_ext_requirements, compute_schroeder_requirements,
+    latch_quad_nonslew_targets,
 };
 use crate::graph::zoh::ZohRateContext;
 use crate::types::{Tier, VmError};
 
 use super::super::ctrl_latch::latch_immediate_at_init_or_reset;
+use super::super::hot_tiers::MAX_L_MODAL_BANKS;
 use super::super::layout::{
-    FLAG_COLD_FIR_EXT, FLAG_OS2X, FLAG_XFADE_ACTIVE, MAX_CORE_QUADS, SonaHotSlab,
-    TIER_SWITCH_XFADE_SAMPLES,
+    FLAG_COLD_FIR_EXT, FLAG_OS2X, FLAG_XFADE_ACTIVE, SonaHotSlab, TIER_SWITCH_XFADE_SAMPLES,
 };
-use super::apply_tier::{
-    apply_tier_weights_and_rescale, rescale_core_blocks_zoh_for_mode,
-    sync_transport_crossbar_latency_masks,
-};
-
-#[inline]
-const fn cum_kautz_banks(tier: Tier) -> usize {
-    let idx = tier.index();
-    let mut sum = 0_usize;
-    let mut i = 0_usize;
-    while i <= idx {
-        sum += CONVOLVER_KAUTZ_BLOCKS_PER_TIER[i];
-        i += 1;
-    }
-    sum
-}
+use super::super::strip_hot::{AtomicStripStateHot, retime_strip_core_rate};
+use super::{banks_for_tier, strips_for_tier, sync_transport_crossbar_latency_masks};
 
 pub(super) fn setup_phasor_increments_with_mod<B: GraphBackend>(
     slab: &mut SonaHotSlab<'_, B>,
@@ -70,54 +58,30 @@ pub(super) fn setup_phasor_increments<B: GraphBackend>(
     setup_phasor_increments_with_mod(slab, zoh, 0.0);
 }
 
-fn zero_inactive_tier_states<B: GraphBackend>(
+fn zero_newly_activated_tier_states<B: GraphBackend>(
     slab: &mut SonaHotSlab<'_, B>,
     from_tier: Tier,
     to_tier: Tier,
 ) {
-    let from_q = from_tier.simd_groups();
-    let to_q = to_tier.simd_groups();
-    if to_q > from_q {
-        for q in from_q..to_q {
-            *slab.state_mut(q) = dnam_kernels::SonaBlockStateStereo8::zero();
-            if let Some(phs) = slab.block0_phs_state_mut(q) {
-                *phs = [dnam_kernels::StereoVec8::zero(); 2];
-            }
+    let from_s = strips_for_tier(from_tier);
+    let to_s = strips_for_tier(to_tier);
+    if to_s > from_s {
+        for s in from_s..to_s {
+            *slab.strip_state_mut(s) = AtomicStripStateHot::zero();
         }
     }
-    let from_fronts = SONA_V4_FRONT_SVF_QUADS[from_tier.index()];
-    let to_fronts = SONA_V4_FRONT_SVF_QUADS[to_tier.index()];
-    if to_fronts > from_fronts {
-        for front_idx in from_fronts..to_fronts {
-            *slab.front_svf_state_mut(front_idx) = [dnam_kernels::StereoVec8::zero(); 2];
-        }
-    }
-    let from_b = cum_kautz_banks(from_tier);
-    let to_b = cum_kautz_banks(to_tier);
+    let from_b = banks_for_tier(from_tier);
+    let to_b = banks_for_tier(to_tier);
     if to_b > from_b {
         for b in from_b..to_b {
-            slab.kautz_bank_mut(b).reset();
-        }
-    }
-    if to_tier.index() < from_tier.index() {
-        let to_taps = to_tier.early_fir_taps();
-        if to_taps <= 32 {
-            slab.full_delta.fir_hist_l_full.fill(0.0);
-            slab.full_delta.fir_hist_r_full.fill(0.0);
-        }
-        if to_taps <= 48 {
-            slab.pro_delta.fir_hist_l_pro.fill(0.0);
-            slab.pro_delta.fir_hist_r_pro.fill(0.0);
-        }
-        if to_taps <= 96 {
-            slab.ultra_delta.fir_hist_l_ultra.fill(0.0);
-            slab.ultra_delta.fir_hist_r_ultra.fill(0.0);
+            slab.l_modal_bank_mut(b).reset_state();
+            slab.cold_mut().er_damp[b].reset();
         }
     }
 }
 
-/// Switches active tier in-place (`0` RT allocs, `0` core reset), preserving `phasors.phase`
-/// and starting the deterministic `48`-frame output crossfade when switching across tiers.
+/// Switches active tier in-place (`0` RT allocs, `0` Strip 0 reset, preserving `phasors.phase`
+/// and starting the deterministic `48`-frame output crossfade; `REQ-5.4`).
 pub fn switch_tier<B: GraphBackend>(
     slab: &mut SonaHotSlab<'_, B>,
     to_tier: Tier,
@@ -136,25 +100,35 @@ pub fn switch_tier<B: GraphBackend>(
         prev_zoh.render_mode,
     )?;
 
-    zero_inactive_tier_states(slab, from_tier, to_tier);
+    zero_newly_activated_tier_states(slab, from_tier, to_tier);
 
+    let new_strips = strips_for_tier(to_tier);
+    let new_banks = banks_for_tier(to_tier);
     slab.set_flag(FLAG_OS2X, zoh.m_core >= 2);
     slab.lite.tier = to_tier;
-    slab.cold_mut().zoh = zoh;
-    if let Some(bus) = slab.cold_mut().ctrl_bus.as_mut() {
-        bus.mark_dirty_for_tier_switch(to_tier);
+    {
+        let cold = slab.cold_mut();
+        cold.zoh = zoh;
+        cold.active_strips = new_strips;
+        cold.active_l_modal_banks = new_banks;
+        cold.active_transport_quads = new_banks;
+        if let Some(bus) = cold.ctrl_bus.as_mut() {
+            bus.mark_dirty_for_tier_switch(to_tier);
+        }
+        cold.modal_poles_q8 = cold
+            .l_modal_meta
+            .compute_modal_poles_q8(new_banks, zoh.f_s_vm);
     }
 
     setup_phasor_increments(slab, &zoh);
-    apply_tier_weights_and_rescale(slab, to_tier, &zoh)?;
+    sync_transport_crossbar_latency_masks(slab, to_tier, &zoh);
     if slab.cold_fir_ext() {
         let active_taps = to_tier.early_fir_taps();
         let (fl, fr) = (
             slab.cold().tier_fir_l[to_tier.index()],
             slab.cold().tier_fir_r[to_tier.index()],
         );
-        let cold = slab.cold_mut();
-        cold.convolver_fir_ext.prepare(
+        slab.cold_mut().convolver_fir_ext.prepare(
             &fl[..active_taps],
             &fr[..active_taps],
             zoh.f_s_vm,
@@ -188,12 +162,12 @@ fn retime_with_mode<B: GraphBackend>(
         slab.cold().ext_ring_pow2_frames,
         slab.cold().dc_blocker_pole_5hz,
     );
-    let retained_q = (slab.cold().retained_tier.index() + 1).min(TRANSPORT_MAX_QUADS);
+    let retained_q = banks_for_tier(slab.cold().retained_tier).min(TRANSPORT_MAX_QUADS);
     {
         let cold = slab.cold();
         for (q, wire) in wires.iter().enumerate().take(retained_q) {
             let (has_ext, cap) = compute_quad_ext_requirements(wire, q, zoh.rho_vm, decl_max, pow2);
-            let want_f32 = (wire.flags & crate::bin::TRANSPORT_FLAG_EXT_F32) != 0;
+            let want_f32 = (wire.flags & TRANSPORT_FLAG_EXT_F32) != 0;
             if has_ext && cold.transport_ext[q].backing_frame_capacity_for(want_f32) < cap {
                 return Err(VmError::InsufficientBackingCapacity);
             }
@@ -209,27 +183,54 @@ fn retime_with_mode<B: GraphBackend>(
         let cold = slab.cold_mut();
         cold.render_mode = new_mode;
         cold.master_os.reset();
+        cold.live_os_mono.reset();
         slab.lite.live_os.reset();
     }
 
     slab.set_flag(FLAG_OS2X, zoh.m_core >= 2);
-    let use_cold_fir = req_fir_len > 0;
-    slab.set_flag(FLAG_COLD_FIR_EXT, use_cold_fir);
+    slab.set_flag(FLAG_COLD_FIR_EXT, req_fir_len > 0);
 
+    // Retime Pooled P (`H1` + `T1` DC).
     let (ai, aq) = interpolate_hilbert_h1_alphas_f64(zoh.f_s_core);
     let rem_hist = slab.cold().rem_hist;
     slab.lite
+        .pooled_p
         .hilbert
         .remap_section_states_from_outputs(ai, aq, &rem_hist);
     let (dc_pole, _) = compute_t1_dc_blocker_coeffs_clamped(zoh.f_s_core);
-    slab.lite.t1_dc.set_pole(dc_pole);
+    slab.lite.pooled_p.t1_dc.set_pole(dc_pole);
 
+    // Retime all strips (`L` prewarped tan + `D` ZOH pole).
+    let retained_strips = strips_for_tier(slab.cold().retained_tier);
+    for s in 0..retained_strips {
+        let meta = slab.cold().strip_meta[s];
+        retime_strip_core_rate(slab.strip_params_mut(s), &meta, zoh.f_s_core);
+    }
+
+    // Retime `L_modal` banks + `T_sparse_ER` banks.
+    let l_modal_meta = slab.cold().l_modal_meta;
+    let er_wires = slab.cold().wire_er_banks;
+    for b in 0..retained_q.min(MAX_L_MODAL_BANKS) {
+        l_modal_meta.hydrate_bank(
+            b,
+            zoh.f_s_vm,
+            l_modal_meta.last_oct_mod,
+            l_modal_meta.last_damp_mod,
+            slab.l_modal_bank_mut(b),
+        );
+        *slab.er_sparse_bank_mut(b) = SparseErBank8Hot::from_wire(&er_wires[b], zoh.f_s_vm);
+    }
+
+    // Retime `ControlBus`, `T_dense`, `Node 1`, and `modal_poles_q8`.
     {
-        let cb = slab.cold().wire_crossbar;
-        let sensory_cold = SensoryQuadCold::from_crossbar_wire(&cb, zoh.rho_vm);
+        let active_banks = banks_for_tier(tier);
+        let poles_q8 = l_modal_meta.compute_modal_poles_q8(active_banks, zoh.f_s_vm);
+        let tr = slab.cold().wire_temporal_route;
         let cold = slab.cold_mut();
         cold.zoh = zoh;
-        cold.sensory_cold = sensory_cold;
+        cold.modal_poles_q8 = poles_q8;
+        cold.node1_bridge
+            .hydrate_from_wire(&tr, zoh.f_s_vm, zoh.m_core);
         if let Some(bus) = cold.ctrl_bus.as_mut() {
             bus.retime_sample_rate(zoh.f_s_vm as f32);
         }
@@ -241,22 +242,11 @@ fn retime_with_mode<B: GraphBackend>(
             zoh.f_s_vm,
             false,
         )?;
-        slab.sensory_params = SensoryParamsHot::from_cold(&sensory_cold);
-        slab.lite.sensory_vca_theta_lin = sensory_cold.vca_params.theta_lin;
-        slab.lite.sensory_vca_c_knee = sensory_cold.vca_params.c_knee;
-        slab.lite.sensory_vca_l_scale_fp16 =
-            crate::math::f32_to_fp16(sensory_cold.vca_params.l_scale);
-        slab.lite.sensory_vca_s_slope_fp16 =
-            crate::math::f32_to_fp16(sensory_cold.vca_params.slope);
-        slab.lite.sensory_vca_b_makeup_eff_fp16 =
-            crate::math::f32_to_fp16(sensory_cold.vca_params.b_makeup);
-        slab.lite.sensory_peak_rms_mix_fp16 = crate::math::f32_to_fp16(sensory_cold.peak_rms_mix);
     }
 
-    setup_phasor_increments(slab, &zoh);
-    apply_tier_weights_and_rescale(slab, tier, &zoh)?;
-
+    // Retime `Transport` quads & Schroeder banks (preserving host write-lock bit).
     for (q, wire) in wires.iter().enumerate().take(retained_q) {
+        let prev_lock = slab.transport_quad_hot(q).flags & QUAD_FLAG_HOST_WRITE_LOCK;
         let cfg = QuadHydrateConfig {
             quad_idx: q,
             fs_vm: zoh.f_s_vm,
@@ -265,38 +255,35 @@ fn retime_with_mode<B: GraphBackend>(
             ext_ring_pow2_frames: pow2,
             dc_blocker_pole_5hz: dc5,
         };
-        let mut q_hot = *slab.transport_quad_hot(q);
-        let inline_opt = if q == 0 {
-            Some(&mut slab.lite.transport0_ring)
-        } else {
-            None
-        };
+        let (mut hot_q, meta_q) = TransportQuadHotCompact::from_wire(wire, &cfg)?;
+        hot_q.flags |= prev_lock;
+        let (has_ext, cap) = compute_quad_ext_requirements(wire, q, zoh.rho_vm, decl_max, pow2);
+        let want_f32 = (wire.flags & TRANSPORT_FLAG_EXT_F32) != 0;
         {
-            let cold = &mut slab.cold.as_mut_slice()[0];
-            let meta_q = q_hot.reconfigure_sample_rate(
-                wire,
-                &cfg,
-                Some(&mut cold.transport_ext[q]),
-                inline_opt,
-                Some(&mut cold.transport_schroeder[q]),
-            )?;
-            let has_ext = (q_hot.flags & QUAD_FLAG_HAS_EXT) != 0;
-            let want_f32 = (wire.flags & crate::bin::TRANSPORT_FLAG_EXT_F32) != 0;
-            cold.transport_ext[q].reconfigure_for_reload(has_ext, want_f32, meta_q.cap)?;
+            let cold = slab.cold_mut();
+            cold.transport_ext[q].reconfigure_for_reload(has_ext, want_f32, cap)?;
+            if has_ext {
+                hot_q.flags |= QUAD_FLAG_HAS_EXT;
+            } else {
+                hot_q.flags &= !QUAD_FLAG_HAS_EXT;
+            }
+            cold.transport_schroeder[q].reconfigure_sample_rate(wire, zoh.rho_vm)?;
             cold.transport_quad_meta[q] = meta_q;
-            cold.transport_quad_eff[q] = QuadEffectiveTargets::from_quad_and_meta(&q_hot, &meta_q);
-            cold.transport_quad_runtime[q].init_from_quad_and_meta(&q_hot, &meta_q);
+            cold.transport_quad_eff[q] = QuadEffectiveTargets::from_quad_and_meta(&hot_q, &meta_q);
+            cold.transport_quad_runtime[q].init_from_quad_and_meta(&hot_q, &meta_q);
         }
-        *slab.transport_quad_hot_mut(q) = q_hot;
+        *slab.transport_quad_hot_mut(q) = hot_q;
     }
 
-    latch_immediate_at_init_or_reset(slab);
+    let slot29 = slab.cold().latched_stage_params[29];
+    setup_phasor_increments_with_mod(slab, &zoh, slot29);
     sync_transport_crossbar_latency_masks(slab, tier, &zoh);
+    slab.cold_mut().hoisted_initialized = false;
+    latch_immediate_at_init_or_reset(slab);
     Ok(())
 }
 
-/// Re-times all ZOH poles, `SensoryQuad`, Hilbert H1 sections (`remap_section_states_from_outputs`),
-/// `T1` DC blockers, `ModalConvolver` FIR/Kautz, `Transport`, and `ControlBus` upon a host rate change.
+/// Re-times all continuous-time operators across `44.1..384 kHz` with zero heap allocations.
 pub fn retime_sample_rate<B: GraphBackend>(
     slab: &mut SonaHotSlab<'_, B>,
     new_host_rate_hz: f32,
@@ -305,9 +292,25 @@ pub fn retime_sample_rate<B: GraphBackend>(
     retime_with_mode(slab, new_host_rate_hz, mode)
 }
 
-/// Switches Core oversampling [`RenderMode`] between `Live` (`2x`) and `Master` (`4x`/`2x` `Box2`)
-/// using zero allocations and zero `FDIV`/`FSQRT`/`IDIV`/`libm`, remapping only Core-rate blocks
-/// and `Op-T` crossbar `d_os_tap` while preserving `1x` host-rate perimeter audio/control states.
+/// Selects [`RenderMode::Live`] (`false`) or [`RenderMode::Master`] (`true`).
+pub fn set_offline_bounce<B: GraphBackend>(
+    slab: &mut SonaHotSlab<'_, B>,
+    offline: bool,
+) -> Result<(), VmError> {
+    set_render_mode(
+        slab,
+        if offline {
+            RenderMode::Master
+        } else {
+            RenderMode::Live
+        },
+    )
+}
+
+/// Explicitly switches Core oversampling [`RenderMode`] between `Live` (`HB31_LIVE` `2x`) and
+/// `Master` (`HB63 + z^-1 + HB23 + Box2` `4x`/`2x`) with zero heap allocations, updating only
+/// Core-rate coefficients and `Op-T` crossbar `d_os_tap` while preserving `1x` host-rate perimeter
+/// audio/control states (`ref[arch.bounce.oversampling]`).
 pub fn set_render_mode<B: GraphBackend>(
     slab: &mut SonaHotSlab<'_, B>,
     mode: RenderMode,
@@ -324,192 +327,140 @@ pub fn set_render_mode<B: GraphBackend>(
     let (ai, aq) = interpolate_hilbert_h1_alphas_f64(zoh.f_s_core);
     let rem_hist = slab.cold().rem_hist;
     slab.lite
+        .pooled_p
         .hilbert
         .remap_section_states_from_outputs(ai, aq, &rem_hist);
     let (dc_pole, _) = compute_t1_dc_blocker_coeffs_clamped(zoh.f_s_core);
-    slab.lite.t1_dc.set_pole(dc_pole);
+    slab.lite.pooled_p.t1_dc.set_pole(dc_pole);
+
+    let retained_strips = strips_for_tier(slab.cold().retained_tier).min(SONA_V5_MAX_STRIPS);
+    for s in 0..retained_strips {
+        let meta = slab.cold().strip_meta[s];
+        retime_strip_core_rate(slab.strip_params_mut(s), &meta, zoh.f_s_core);
+    }
 
     let slot29 = {
         let cold = slab.cold_mut();
-        cold.render_mode = mode;
         cold.zoh = zoh;
+        cold.render_mode = mode;
+        cold.live_os_mono.reset();
         cold.master_os.reset();
-        let snap = cold.master_ctrl_snapshot();
-        cold.master_os.ctrl_delay_ring.seed(snap);
-        cold.master_os.active_master_core_ctrl = snap;
+        let tr = cold.wire_temporal_route;
+        cold.node1_bridge
+            .hydrate_from_wire(&tr, zoh.f_s_vm, zoh.m_core);
+        cold.hoisted_initialized = false;
         cold.latched_stage_params[29]
     };
 
     setup_phasor_increments_with_mod(slab, &zoh, slot29);
-    rescale_core_blocks_zoh_for_mode(slab, tier, &zoh);
     sync_transport_crossbar_latency_masks(slab, tier, &zoh);
-    crate::graph::slab::microchunk::core_step::lin_bypass::refresh_quad_lin_bypass_mask(slab);
-    crate::graph::slab::layout::refresh_core_static_cache(slab);
-    slab.cold_mut().core_cache.hoist_initialized = false;
     Ok(())
 }
 
-/// Adapter switching between [`RenderMode::Live`] (`offline = false`) and [`RenderMode::Master`].
-pub fn set_offline_bounce<B: GraphBackend>(
-    slab: &mut SonaHotSlab<'_, B>,
-    offline: bool,
-) -> Result<(), VmError> {
-    set_render_mode(
-        slab,
-        if offline {
-            RenderMode::Master
-        } else {
-            RenderMode::Live
-        },
-    )
-}
-
-/// Restores deterministic resting zero-DC equilibrium while strictly preserving bit 2
-/// (`QUAD_FLAG_HOST_WRITE_LOCK`) across all `TransportQuad`s.
-#[inline(never)]
+/// Restores deterministic resting zero equilibrium across every strip, `L_modal`, `T_dense`,
+/// `T_sparse`, `Pooled P/Q`, oversamplers, and `ControlBus`, preserving `HOST_WRITE_LOCK` (bit 2).
 pub fn reset_to_dc_equilibrium<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>) {
-    for q in 0..MAX_CORE_QUADS {
-        *slab.state_mut(q) = dnam_kernels::SonaBlockStateStereo8::zero();
-        if let Some(phs) = slab.block0_phs_state_mut(q) {
-            *phs = [dnam_kernels::StereoVec8::zero(); 2];
-        }
+    for s in 0..SONA_V5_MAX_STRIPS {
+        *slab.strip_state_mut(s) = AtomicStripStateHot::zero();
     }
-    for front_idx in 0..MAX_FRONT_SVF_QUADS_V4 {
-        *slab.front_svf_state_mut(front_idx) = [dnam_kernels::StereoVec8::zero(); 2];
+    for b in 0..MAX_L_MODAL_BANKS {
+        slab.l_modal_bank_mut(b).reset_state();
+        slab.cold_mut().er_damp[b].reset();
     }
-    for b in 0..MAX_KAUTZ_BANKS {
-        slab.kautz_bank_mut(b).reset();
-    }
-    slab.lite.fir_hist_l.fill(0.0);
-    slab.lite.fir_hist_r.fill(0.0);
-    slab.full_delta.fir_hist_l_full.fill(0.0);
-    slab.full_delta.fir_hist_r_full.fill(0.0);
-    slab.pro_delta.fir_hist_l_pro.fill(0.0);
-    slab.pro_delta.fir_hist_r_pro.fill(0.0);
-    slab.ultra_delta.fir_hist_l_ultra.fill(0.0);
-    slab.ultra_delta.fir_hist_r_ultra.fill(0.0);
     slab.lite.live_os.reset();
-    slab.lite.sensory_quad.reset();
-    slab.lite.hilbert.reset();
-    slab.lite.t1.reset();
-    slab.lite.t1_dc.reset();
-    slab.lite.op_n_pre.held = [0.0; 2];
-    slab.lite.op_n_pre.phase_q32 = 0;
-    slab.lite.hp_lp_state = [0.0; 2];
-    slab.lite.sample_tick = 0;
+    slab.lite.pooled_p.reset_state();
+    slab.lite.pooled_q.reset();
     slab.lite.phasors.phase = slab.cold().base_phasor_init_phase_q32;
-    slab.lite.slot31_lr_gain_fp16 = [crate::math::f32_to_fp16(1.0); 2];
+    slab.lite.transport0_ring = [[0; 4]; crate::graph::transport::TRANSPORT_INLINE_QUAD0_CAP];
+    slab.lite.sample_tick = 0;
     slab.set_flag(FLAG_XFADE_ACTIVE, false);
-    slab.lite.transport0_ring.fill([0; 4]);
 
-    let retained_q = (slab.cold().retained_tier.index() + 1).min(TRANSPORT_MAX_QUADS);
-    for q in 0..retained_q {
-        let mut q_hot = *slab.transport_quad_hot(q);
+    for q in 0..TRANSPORT_MAX_QUADS {
+        let mut hot = *slab.transport_quad_hot(q);
         {
             let cold = slab.cold_mut();
-            q_hot.reset(
-                Some(&mut cold.transport_ext[q]),
-                None,
-                Some(&mut cold.transport_schroeder[q]),
-            );
-            cold.transport_quad_runtime[q].reset_preserving_inc(&q_hot);
+            let ext_opt = Some(&mut cold.transport_ext[q]);
+            let sch_opt = Some(&mut cold.transport_schroeder[q]);
+            hot.reset(ext_opt, None, sch_opt);
+            cold.transport_quad_runtime[q].reset_preserving_inc(&hot);
         }
-        *slab.transport_quad_hot_mut(q) = q_hot;
+        *slab.transport_quad_hot_mut(q) = hot;
     }
 
-    {
-        let cold = slab.cold_mut();
-        cold.convolver_fir_ext.reset();
-        cold.conv_ring_l.fill(0.0);
-        cold.conv_ring_r.fill(0.0);
-        cold.conv_ring_pos = 0;
-        cold.kautz_slew.reset_slew();
-        cold.master_os.reset();
-        cold.rem_hist.reset();
-        cold.xfade_rem = 0;
-        cold.xfade_prev_out = [0.0; 2];
-        cold.xfade_prev_core = [0.0; 2];
-        cold.xfade_prev_wet = [0.0; 2];
-        cold.last_in = [0.0; 2];
-        cold.last_s2_dir = [0.0; 4];
-        cold.last_op_p_iq_lr = [0.0; 4];
-        cold.last_op_p_feat = [0.0; 4];
-        cold.last_core_lr = [0.0; 2];
-        cold.last_transport_wet_lr = [0.0; 2];
-        cold.saturation_flags = 0;
-        cold.latched_z_head = [0.0; 8];
-        cold.latched_op_t_q = [0.0; 16];
-        cold.latched_slot31_lr = [1.0; 2];
-        cold.g_edge_eff = [1.0; 6];
-        if let Some(bus) = cold.ctrl_bus.as_mut() {
-            bus.reset();
-        }
+    let cold = slab.cold_mut();
+    cold.master_os.reset();
+    cold.live_os_mono.reset();
+    cold.node1_bridge.reset();
+    cold.pooled_q_post.reset();
+    cold.convolver_fir_ext.reset();
+    cold.u_1x_ring_l.fill(0.0);
+    cold.u_1x_ring_r.fill(0.0);
+    cold.u_1x_ring_pos = 0;
+    cold.s_core_ring_l.fill(0.0);
+    cold.s_core_ring_r.fill(0.0);
+    cold.s_core_ring_pos = 0;
+    cold.s_cab_ring_l.fill(0.0);
+    cold.s_cab_ring_r.fill(0.0);
+    cold.s_cab_ring_pos = 0;
+    cold.d0_env_accum = [0.0; 4];
+    cold.d0_env_sub_count = 0;
+    cold.last_d0_q_env = [0.0; 4];
+    cold.node1_prev_s1_send = [[0.0; 2]; 4];
+    cold.rem_hist = dnam_kernels::HilbertH1RemapHistory::default();
+    cold.xfade_rem = 0;
+    cold.xfade_prev_out = [0.0; 2];
+    cold.xfade_prev_core = [0.0; 2];
+    cold.xfade_prev_wet = [0.0; 2];
+    cold.last_core_lr = [0.0; 2];
+    cold.last_transport_wet_lr = [0.0; 2];
+    cold.saturation_flags = 0;
+    cold.hoisted_initialized = false;
+    if let Some(bus) = cold.ctrl_bus.as_mut() {
+        bus.reset();
     }
     latch_immediate_at_init_or_reset(slab);
 }
 
-/// Sets or clears bit 2 (`QUAD_FLAG_HOST_WRITE_LOCK`) across retained transport quads and
-/// immediately re-latches active `QuadEffectiveTargets` and `PartitionedSchroederBank` gains
-/// (`0-ULP` write lock / continuous freeze-hold coordination without control-boundary race).
-pub fn set_op_t_write_enable<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>, locked: bool) {
-    let slots = TransportModSlots::from_targets_32(&slab.cold().latched_stage_params);
-    let active_q = slab.cold().active_transport_quads.min(TRANSPORT_MAX_QUADS);
-    let retained_q = (slab.cold().retained_tier.index() + 1).min(TRANSPORT_MAX_QUADS);
+/// Sets or clears `QUAD_FLAG_HOST_WRITE_LOCK` (bit 2) across all retained `TransportQuad`s and
+/// refreshes effective `freeze_mix` (`0` allocs, `0 FDIV`).
+pub fn set_quad_write_enable<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>, locked: bool) {
+    let (retained_q, t, op_t_q) = {
+        let cold = slab.cold();
+        (
+            banks_for_tier(cold.retained_tier).min(TRANSPORT_MAX_QUADS),
+            cold.latched_stage_params,
+            cold.latched_op_t_q,
+        )
+    };
+    let slots = TransportModSlots::from_targets_32(&t);
     for q in 0..retained_q {
-        let mut q_hot = *slab.transport_quad_hot(q);
+        let mut quad = *slab.transport_quad_hot(q);
+        let base = q * 4;
+        let route = QuadCtrlRoute::from_op_t_q4([
+            op_t_q[base],
+            op_t_q[base + 1],
+            op_t_q[base + 2],
+            op_t_q[base + 3],
+        ]);
         {
             let cold = slab.cold_mut();
             let meta = &cold.transport_quad_meta[q];
-            let mu_freeze_eff =
-                eval_op_t_freeze_mix_eff(meta.base_freeze_mix, slots.op_t_freeze_mix_delta, locked);
-            q_hot.set_host_write_lock(locked, cold.transport_ext.get_mut(q), mu_freeze_eff);
-            if q < active_q {
-                let op_t_q = cold.latched_op_t_q;
-                let base = q * 4;
-                let route = QuadCtrlRoute::from_op_t_q4([
-                    op_t_q[base],
-                    op_t_q[base + 1],
-                    op_t_q[base + 2],
-                    op_t_q[base + 3],
-                ]);
-                let (ext, sch, meta, eff, rt) = (
-                    cold.transport_ext.get_mut(q),
-                    cold.transport_schroeder.get_mut(q),
-                    &cold.transport_quad_meta[q],
-                    &mut cold.transport_quad_eff[q],
-                    &mut cold.transport_quad_runtime[q],
-                );
-                latch_quad_nonslew_targets(&mut q_hot, meta, &slots, &route, (ext, sch), eff, rt);
-            }
+            let mu_eff = eval_op_t_freeze_mix_eff(meta.base_freeze_mix, t[16], locked);
+            quad.set_host_write_lock(locked, cold.transport_ext.get_mut(q), mu_eff);
+            let (ext, sch, eff, rt) = (
+                cold.transport_ext.get_mut(q),
+                cold.transport_schroeder.get_mut(q),
+                &mut cold.transport_quad_eff[q],
+                &mut cold.transport_quad_runtime[q],
+            );
+            latch_quad_nonslew_targets(&mut quad, meta, &slots, &route, (ext, sch), eff, rt);
         }
-        *slab.transport_quad_hot_mut(q) = q_hot;
+        *slab.transport_quad_hot_mut(q) = quad;
     }
 }
 
-/// Alias matching `SonaVm::set_quad_write_enable`, updating `QUAD_FLAG_HOST_WRITE_LOCK` and
-/// immediately re-latching active transport targets.
+/// Alias matching [`SonaHotSlab`] naming (`set_op_t_write_enable`).
 #[inline]
-pub fn set_quad_write_enable<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>, locked: bool) {
-    set_op_t_write_enable(slab, locked);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use dnam_kernels::QUAD_FLAG_HOST_WRITE_LOCK;
-
-    /// verify[dsp.op-m.kautz.tier-allocation]
-    #[test]
-    fn test_lifecycle_constants_and_kautz_cum_banks() {
-        assert_eq!(TIER_SWITCH_XFADE_SAMPLES, 48);
-        assert_eq!(MAX_CORE_QUADS, 10);
-        assert_eq!(cum_kautz_banks(Tier::Lite), 2);
-        assert_eq!(cum_kautz_banks(Tier::Full), 4);
-        assert_eq!(cum_kautz_banks(Tier::Pro), 6);
-        assert_eq!(cum_kautz_banks(Tier::Ultra), 8);
-        assert_eq!(
-            QUAD_FLAG_HAS_EXT | QUAD_FLAG_HOST_WRITE_LOCK,
-            (1 << 1) | (1 << 2)
-        );
-    }
+pub fn set_op_t_write_enable<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>, locked: bool) {
+    set_quad_write_enable(slab, locked);
 }

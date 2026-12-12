@@ -1,105 +1,139 @@
-//! `3 kHz` control-bus target latching, gauge-invariant `z_stage` `Op` modulation laws, and
-//! `#[inline(never)]` L1 register hoisting (`#![no_std]`, `#![forbid(unsafe_code)]`).
+//! `SONA v5.0` `3 kHz` / `4`-frame control latching, per-`(cell, lane)` `z_stage[16]` +
+//! `W_ro_eff` hoisting, `L_modal` `0-FDIV` retuning, and `Transport` slew stepping
+//! (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, `ADR-0030`).
 
 #![forbid(unsafe_code)]
 
 use core::f32::consts::PI;
 
-use dnam_kernels::{LOG_VCA_MAX_OCT, LOG_VCA_MIN_OCT, algebraic_unit_rotor_f32};
+use dnam_kernels::{OpNPreV4Hoisted, algebraic_unit_rotor_f32};
 
 use crate::control::bus::laws::{
-    eval_block_and_group_adaa_lru, eval_global_stage_mods, eval_op_n_pre_modulated,
-    eval_phasor_inc_core_multirate_q32, eval_phasor_inc_vm_q32, eval_sensory_vca_bias_slot30,
-    eval_svf_g_oct, eval_svf_k_delta, eval_transport_dry_mix_stage, eval_transport_target_psi,
+    eval_op_n_pre_modulated, eval_phasor_inc_core_multirate_q32, eval_phasor_inc_vm_q32,
+    eval_transport_dry_mix_stage, eval_transport_target_psi,
 };
 use crate::graph::GraphBackend;
-use crate::graph::convolver::kautz::{MAX_KAUTZ_BANKS, retune_kautz_banks_3khz};
 use crate::graph::transport::{
     QuadCtrlRoute, TRANSPORT_MAX_QUADS, TransportModSlots, latch_bound_lfo_lanes_3khz,
     latch_quad_nonslew_targets,
 };
-use crate::math::{clamp_finite_f32, exp2_signed_oct_f32, f32_to_fp16, fp16_to_f32};
-use crate::types::Tier;
+use crate::math::{clamp_finite_f32, f32_to_fp16, fp16_to_f32, rcp_nr6_f64};
 
-use super::hydrate::apply_tier::compute_op_n_pre_hoisted;
-use super::layout::{SONA_CORE_QUAD_BLOCK_AND_LOCAL, SonaHotSlab};
+use super::hot_tiers::MAX_L_MODAL_BANKS;
+use super::layout::SonaHotSlab;
+use super::strip_hot::apply_strip_ctrl_latch;
 
 const PSI_SLEW_MAX_RAD: f32 = 0.25;
 
-/// Always-inlined `hoist_core_quads_and_readouts` helper for `#[target_feature]` block dispatch,
-/// delta-gating each stage-slot group against the cached hoisted bit snapshot (`0-ULP`).
+/// Computes `OpNPreV4Hoisted` for Pooled `Q` from continuous-time `zoh_rate_hz` and modulated
+/// `(gamma_bc, zoh_hold_depth, beta_q)` (`0 FDIV`).
+#[inline]
+#[must_use]
+pub fn compute_pooled_q_hoisted(
+    gamma_bc: f32,
+    zoh_rate_hz: f32,
+    beta_q: f32,
+    kappa_h: f32,
+    f_s_vm_hz: f64,
+    rho_vm: f32,
+) -> OpNPreV4Hoisted {
+    let rate = clamp_finite_f32(zoh_rate_hz, 0.0, 384_000.0, 0.0);
+    let zoh_hold = if rate <= 0.0 {
+        0.0
+    } else {
+        let ratio = (f64::from(rate) * rcp_nr6_f64(f_s_vm_hz.max(44_100.0))) as f32;
+        (1.0 - ratio.clamp(0.0, 1.0)).clamp(0.0, 1.0)
+    };
+    OpNPreV4Hoisted::from_params(gamma_bc, zoh_hold, 0.0, beta_q, 0.5, kappa_h, rho_vm)
+}
+
+/// Delta-gated `4`-frame / `3 kHz` hoisting of all `81` `ControlBus` targets (`stage_targets[32]`,
+/// `slot31_lr`, `z_stage[16]`, `z_head[8]`, `g_strip[8]`, `op_t_q[16]`) into hot `SonaHotSlab`
+/// strip parameters, `Pooled Q`, `PhasorQ32Bank4`, and `TransportQuad` non-slew registers (`0 FDIV`).
 #[inline(always)]
 pub(crate) fn hoist_core_quads_and_readouts_inline<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>) {
     let (
         t,
-        z,
+        z_stage,
+        z_head,
+        g_strip,
         op_t_q,
-        sense_g_oct,
-        g_edge_eff,
         slot31_lr,
         force_all,
-        prev_t_bits,
-        prev_z_bits,
-        prev_op_t_q_bits,
-        prev_sense_bits,
-        prev_edge_bits,
-        prev_slot31_bits,
+        prev_t,
+        prev_zs,
+        prev_zh,
+        prev_gs,
+        prev_otq,
+        prev_s31,
     ) = {
         let cold = slab.cold();
-        let cache = &cold.core_cache;
         (
             cold.latched_stage_params,
             cold.latched_z_stage,
+            cold.latched_z_head,
+            cold.latched_g_strip,
             cold.latched_op_t_q,
-            cold.sense_svf_g_oct,
-            cold.g_edge_eff,
             cold.latched_slot31_lr,
-            !cache.hoist_initialized,
-            cache.hoisted_stage_bits,
-            cache.hoisted_z_bits,
-            cache.hoisted_op_t_q_bits,
-            cache.hoisted_sense_g_oct_bits,
-            cache.hoisted_g_edge_bits,
-            cache.hoisted_slot31_lr_bits,
+            !cold.hoisted_initialized,
+            cold.hoisted_stage_bits,
+            cold.hoisted_z_stage_bits,
+            cold.hoisted_z_head_bits,
+            cold.hoisted_g_strip_bits,
+            cold.hoisted_op_t_q_bits,
+            cold.hoisted_slot31_bits,
         )
     };
+
     let t_bits = t.map(f32::to_bits);
-    let z_bits = z.map(f32::to_bits);
-    let op_t_q_bits = op_t_q.map(f32::to_bits);
-    let sense_bits = sense_g_oct.map(f32::to_bits);
-    let edge_bits = g_edge_eff.map(f32::to_bits);
-    let slot31_bits = slot31_lr.map(f32::to_bits);
+    let zs_bits = z_stage.map(f32::to_bits);
+    let zh_bits = z_head.map(f32::to_bits);
+    let gs_bits = g_strip.map(f32::to_bits);
+    let otq_bits = op_t_q.map(f32::to_bits);
+    let s31_bits = slot31_lr.map(f32::to_bits);
 
-    let op_n_dirty = force_all || t_bits[26..=28] != prev_t_bits[26..=28];
-    let dry_mix_dirty = force_all || t_bits[22] != prev_t_bits[22];
-    let sensory_vca_dirty = force_all || t_bits[30] != prev_t_bits[30];
-    let sensory_svf_dirty = force_all || sense_bits != prev_sense_bits;
-    let g_edge_dirty = force_all || edge_bits != prev_edge_bits;
-    let slot31_dirty = force_all || slot31_bits != prev_slot31_bits;
-    let svf_gk_dirty = force_all || t_bits[0..=1] != prev_t_bits[0..=1] || z_bits != prev_z_bits;
-    let adaa_lru_dirty = force_all || t_bits[2..=9] != prev_t_bits[2..=9] || z_bits != prev_z_bits;
-    let phasor_dirty = force_all || t_bits[29] != prev_t_bits[29];
-    let transport_dirty =
-        force_all || t_bits[12..=25] != prev_t_bits[12..=25] || op_t_q_bits != prev_op_t_q_bits;
+    let strips_dirty = force_all
+        || t_bits[0..=9] != prev_t[0..=9]
+        || zs_bits != prev_zs
+        || zh_bits != prev_zh
+        || gs_bits != prev_gs;
+    let q_dirty = force_all || t_bits[26..=28] != prev_t[26..=28];
+    let dry_mix_dirty = force_all || t_bits[22] != prev_t[22];
+    let slot31_dirty = force_all || s31_bits != prev_s31;
+    let phasor_dirty = force_all || t_bits[29] != prev_t[29];
+    let transport_dirty = force_all || t_bits[12..=25] != prev_t[12..=25] || otq_bits != prev_otq;
 
-    if op_n_dirty {
-        let (base_op_n, rho_vm) = (slab.cold().base_op_n_pre, slab.cold().zoh.rho_vm as f32);
-        let (gamma_bc, zoh_hold, beta_q) = eval_op_n_pre_modulated(
-            base_op_n.gamma_bc.get(),
-            base_op_n.zoh_hold_depth.get(),
-            crate::math::fp16_to_f32(base_op_n.beta_q_fp16.get()),
-            &t,
+    if strips_dirty {
+        let active_strips = slab.cold().active_strips;
+        let f_s_core = slab.cold().zoh.f_s_core;
+        for s in 0..active_strips {
+            let meta = slab.cold().strip_meta[s];
+            let hot = slab.strip_params_mut(s);
+            apply_strip_ctrl_latch(hot, &meta, &t, &z_stage, &z_head, g_strip[s], f_s_core);
+        }
+    }
+
+    if q_dirty {
+        let (wq, f_s_vm, rho_vm) = (
+            slab.cold().wire_quantizer,
+            slab.cold().zoh.f_s_vm,
+            slab.cold().zoh.rho_vm as f32,
         );
-        let hoisted = compute_op_n_pre_hoisted(
+        let base_gamma = clamp_finite_f32(wq.gamma_bc.get(), 0.0, 1.0, 0.0);
+        let base_beta = clamp_finite_f32(fp16_to_f32(wq.beta_q_fp16.get()), 0.0, 16.0, 0.0);
+        let base_kappa = clamp_finite_f32(fp16_to_f32(wq.kappa_h_fp16.get()), 0.0, 1.0, 0.0);
+        let (gamma_bc, _zoh_mod, beta_q) = eval_op_n_pre_modulated(base_gamma, 0.0, base_beta, &t);
+        let hoisted = compute_pooled_q_hoisted(
             gamma_bc,
-            zoh_hold,
+            wq.zoh_rate_hz.get(),
             beta_q,
-            1.0,
-            fp16_to_f32(base_op_n.kappa_h_fp16.get()),
+            base_kappa,
+            f_s_vm,
             rho_vm,
         );
         slab.cold_mut().op_n_pre_hoisted = hoisted;
-        slab.lite.op_n_pre.apply_hoisted(&hoisted);
+        slab.lite.pooled_q.state.apply_hoisted(&hoisted);
+        slab.cold_mut().pooled_q_post.state.apply_hoisted(&hoisted);
     }
 
     if dry_mix_dirty {
@@ -107,60 +141,11 @@ pub(crate) fn hoist_core_quads_and_readouts_inline<B: GraphBackend>(slab: &mut S
         slab.lite.tank_dry_mix_eff_fp16 = f32_to_fp16(tank_dry_mix_eff);
     }
 
-    if sensory_vca_dirty {
-        let b_makeup_base = slab.cold().sensory_cold.vca_params.b_makeup;
-        let b_makeup_eff = (b_makeup_base + eval_sensory_vca_bias_slot30(t[30]))
-            .clamp(LOG_VCA_MIN_OCT, LOG_VCA_MAX_OCT);
-        slab.lite.sensory_vca_b_makeup_eff_fp16 = f32_to_fp16(b_makeup_eff);
-    }
-
-    if sensory_svf_dirty {
-        let sensory_cold = slab.cold().sensory_cold;
-        slab.sensory_params
-            .update_svf_mod_g_oct(&sensory_cold, sense_g_oct);
-    }
-
-    if g_edge_dirty {
-        for (dst, &g) in slab.lite.g_edge_eff_fp16.iter_mut().zip(g_edge_eff.iter()) {
-            *dst = f32_to_fp16(clamp_finite_f32(g, 0.0, 4.0, 1.0));
-        }
-    }
-
     if slot31_dirty {
         slab.lite.slot31_lr_gain_fp16 = [
             f32_to_fp16(clamp_finite_f32(slot31_lr[0], 0.0625, 16.0, 1.0)),
             f32_to_fp16(clamp_finite_f32(slot31_lr[1], 0.0625, 16.0, 1.0)),
         ];
-    }
-
-    if svf_gk_dirty {
-        let dims = slab.lite.tier.stage_latent_dim().min(8);
-        let cold = slab.cold_mut();
-        let svf_g_base = eval_svf_g_oct(t[0], &cold.stage_latent_mods_fp16[8..16], &z, dims);
-        let svf_k_base = eval_svf_k_delta(t[1], &cold.stage_latent_mods_fp16[16..24], &z, dims);
-        let mut blk_g = [1.0_f32; 4];
-        let mut blk_k = [0.0_f32; 4];
-        for b in 0..4 {
-            blk_g[b] = exp2_signed_oct_f32(clamp_finite_f32(svf_g_base + z[b], -4.0, 4.0, 0.0));
-            blk_k[b] = clamp_finite_f32(svf_k_base + z[4 + b], -0.8, 1.5, 0.0);
-        }
-        for (q, &(blk, _)) in SONA_CORE_QUAD_BLOCK_AND_LOCAL.iter().enumerate() {
-            let l0 = q * 4;
-            cold.lane_g_scale[l0..l0 + 4].fill(blk_g[blk]);
-            cold.lane_k_delta[l0..l0 + 4].fill(blk_k[blk]);
-        }
-    }
-
-    if adaa_lru_dirty {
-        let is_ultra = matches!(slab.lite.tier, Tier::Ultra);
-        let cold = slab.cold_mut();
-        eval_block_and_group_adaa_lru(
-            (&t, &z),
-            &cold.stage_latent_mods_fp16,
-            &cold.stage_latent_ctrl_ultra_fp16,
-            is_ultra,
-            (&mut cold.quad_adaa_scale, &mut cold.quad_lru_bias),
-        );
     }
 
     if phasor_dirty {
@@ -205,25 +190,40 @@ pub(crate) fn hoist_core_quads_and_readouts_inline<B: GraphBackend>(slab: &mut S
         }
     }
 
-    let cache = &mut slab.cold_mut().core_cache;
-    cache.hoist_initialized = true;
-    cache.hoisted_stage_bits = t_bits;
-    cache.hoisted_z_bits = z_bits;
-    cache.hoisted_op_t_q_bits = op_t_q_bits;
-    cache.hoisted_sense_g_oct_bits = sense_bits;
-    cache.hoisted_g_edge_bits = edge_bits;
-    cache.hoisted_slot31_lr_bits = slot31_bits;
-    if sensory_vca_dirty || sensory_svf_dirty {
-        cache.sensory_valid = false;
-    }
+    let cold = slab.cold_mut();
+    cold.hoisted_initialized = true;
+    cold.hoisted_stage_bits = t_bits;
+    cold.hoisted_z_stage_bits = zs_bits;
+    cold.hoisted_z_head_bits = zh_bits;
+    cold.hoisted_g_strip_bits = gs_bits;
+    cold.hoisted_op_t_q_bits = otq_bits;
+    cold.hoisted_slot31_bits = s31_bits;
 }
 
-/// Hoists latched `ControlBus` `(current_stage_params, eff_z_stage)` targets into hot
-/// `Op-N[Pre]`, Crossbar gains/phasor increments, `Transport` dry mix and non-slew targets, and
-/// per-lane `CoreQuad` modulation arrays (`0` slew step).
+/// Hoists latched `ControlBus` targets into hot strip, pooled `Q`, `Phasor`, and `Transport`
+/// registers (`#[inline(never)]`).
 #[inline(never)]
 pub fn hoist_core_quads_and_readouts<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>) {
     hoist_core_quads_and_readouts_inline(slab);
+}
+
+/// Retunes active `L_modal` (`ApModalBank8`) banks at `3 kHz` (`0 FDIV`, `0 FSQRT`, `!libm`).
+#[inline(never)]
+pub(crate) fn retune_l_modal_banks_3khz<B: GraphBackend>(
+    slab: &mut SonaHotSlab<'_, B>,
+    l_oct: f32,
+    l_damp: f32,
+    active_banks: usize,
+    f_s_vm: f64,
+) {
+    slab.cold_mut().l_modal_meta.last_oct_mod = l_oct;
+    slab.cold_mut().l_modal_meta.last_damp_mod = l_damp;
+    let meta = slab.cold().l_modal_meta;
+    for b in 0..active_banks {
+        meta.hydrate_bank(b, f_s_vm, l_oct, l_damp, slab.l_modal_bank_mut(b));
+    }
+    let poles = meta.compute_modal_poles_q8(active_banks, f_s_vm);
+    slab.cold_mut().modal_poles_q8 = poles;
 }
 
 #[inline(always)]
@@ -232,36 +232,32 @@ fn step_control_tick_3khz_inner<B: GraphBackend>(
     immediate_snap: bool,
 ) {
     let t = slab.cold().latched_stage_params;
-    let z = slab.cold().latched_z_stage;
-    let dims = slab.lite.tier.stage_latent_dim().min(8);
-    let [_, _, k_oct, k_damp, tank_psi_delta] =
-        eval_global_stage_mods(&slab.cold().stage_latent_mods_fp16, &t, &z, dims);
+    let l_oct = clamp_finite_f32(t[10], -4.0, 4.0, 0.0);
+    let l_damp = clamp_finite_f32(t[11], -0.8, 2.0, 0.0);
+    let tank_psi_delta = clamp_finite_f32(t[14], -PI, PI, 0.0);
 
-    let active_banks = slab.cold().active_kautz_blocks;
-    let mut banks_tmp = [Default::default(); MAX_KAUTZ_BANKS];
-    for b in 0..active_banks {
-        banks_tmp[b] = *slab.kautz_bank_mut(b);
-    }
-    let mut slew = slab.cold().kautz_slew;
-    retune_kautz_banks_3khz::<B>(
-        &mut banks_tmp[..active_banks],
-        active_banks,
-        &mut slew,
-        k_oct,
-        k_damp,
-        immediate_snap,
-    );
-    slab.cold_mut().kautz_slew = slew;
-    for b in 0..active_banks {
-        *slab.kautz_bank_mut(b) = banks_tmp[b];
+    let (active_banks, f_s_vm, l_modal_dirty) = {
+        let cold = slab.cold();
+        let dirty = immediate_snap
+            || l_oct.to_bits() != cold.l_modal_meta.last_oct_mod.to_bits()
+            || l_damp.to_bits() != cold.l_modal_meta.last_damp_mod.to_bits();
+        (
+            cold.active_l_modal_banks.min(MAX_L_MODAL_BANKS),
+            cold.zoh.f_s_vm,
+            dirty,
+        )
+    };
+    if l_modal_dirty {
+        retune_l_modal_banks_3khz(slab, l_oct, l_damp, active_banks, f_s_vm);
     }
 
-    let bound_lfo = slab
-        .cold()
-        .ctrl_bus
-        .as_ref()
-        .map(|bus| (bus.lfo_phase_q32, bus.lfo_inc_vm_q32, bus.lfo_skew));
     let active_q = slab.cold().active_transport_quads.min(TRANSPORT_MAX_QUADS);
+    let (bus_lfo_phase, bus_lfo_inc, bus_lfo_skew) =
+        if let Some(bus) = slab.cold().ctrl_bus.as_ref() {
+            (bus.lfo_phase_q32, bus.lfo_inc_vm_q32, bus.lfo_skew)
+        } else {
+            ([0; 4], [0; 4], [0.0; 4])
+        };
     for q in 0..active_q {
         let mut quad = *slab.transport_quad_hot(q);
         {
@@ -269,362 +265,64 @@ fn step_control_tick_3khz_inner<B: GraphBackend>(
             let meta = &cold.transport_quad_meta[q];
             let eff = &mut cold.transport_quad_eff[q];
             let rt = &mut cold.transport_quad_runtime[q];
-            if let Some((ref phases, ref incs, ref skews)) = bound_lfo {
-                latch_bound_lfo_lanes_3khz(&quad, meta, phases, incs, skews, rt);
-            }
             let target_psi = eval_transport_target_psi(meta.base_psi, tank_psi_delta);
-            if immediate_snap {
-                quad.current_psi = target_psi;
+            let next_psi = if immediate_snap {
+                target_psi
             } else {
-                let step_psi =
+                let delta =
                     (target_psi - quad.current_psi).clamp(-PSI_SLEW_MAX_RAD, PSI_SLEW_MAX_RAD);
-                quad.current_psi = (quad.current_psi + step_psi).clamp(-PI, PI);
+                (quad.current_psi + delta).clamp(-PI, PI)
+            };
+            if next_psi.to_bits() != quad.current_psi.to_bits() {
+                quad.current_psi = next_psi;
+                let (c, s) = algebraic_unit_rotor_f32(next_psi);
+                quad.cos_psi = c;
+                quad.sin_psi = s;
+                eff.cos_psi = c;
+                eff.sin_psi = s;
             }
-            (quad.cos_psi, quad.sin_psi) = algebraic_unit_rotor_f32(quad.current_psi);
-            (eff.cos_psi, eff.sin_psi) = (quad.cos_psi, quad.sin_psi);
+            latch_bound_lfo_lanes_3khz(
+                &quad,
+                meta,
+                &bus_lfo_phase,
+                &bus_lfo_inc,
+                &bus_lfo_skew,
+                rt,
+            );
         }
         *slab.transport_quad_hot_mut(q) = quad;
     }
 
-    hoist_core_quads_and_readouts_inline(slab);
+    hoist_core_quads_and_readouts(slab);
 }
 
-/// Always-inlined `3 kHz` boundary control tick for `#[target_feature]` block dispatch.
 #[inline(always)]
 pub(crate) fn step_control_tick_3khz_inline<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>) {
     step_control_tick_3khz_inner(slab, false);
 }
 
-/// Executes one `3 kHz` boundary control tick (`Kautz` slew, `TransportQuad` Givens `psi` slew,
-/// plus hot `CoreQuad`/readout hoisting).
+/// Executes one `3 kHz` control boundary tick (`L_modal` retune, `Transport` slew, strip hoist).
 #[inline(never)]
 pub fn step_control_tick_3khz<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>) {
     step_control_tick_3khz_inner(slab, false);
 }
 
-/// Immediately latches current `ControlBus` targets (`stage_params`, `z_stage`, `z_head`, `g_edge`,
-/// `op_t_q`, `slot31_lr`) and snaps `Kautz` and `Transport` slews at init, tier switch, or reset.
-#[inline(never)]
+/// Evaluates `ControlBus` at initialization, `reset`, or `switch_tier` and snaps all targets
+/// immediately (`0` slew lag).
 pub fn latch_immediate_at_init_or_reset<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>) {
-    if let Some(bus) = slab.cold_mut().ctrl_bus.as_mut() {
-        bus.eval_static_and_snap_if_dirty();
-        let stage = bus.current_stage_params;
-        let zs = bus.current_z_stage();
-        let zh = bus.z_head_full();
-        let ge = bus.g_edge_eff();
-        let otq = bus.op_t_q();
-        let s31 = bus.slot31_lr_gains();
+    {
         let cold = slab.cold_mut();
-        cold.latched_stage_params = stage;
-        cold.latched_z_stage = zs;
-        cold.latched_z_head = zh;
-        cold.g_edge_eff = ge;
-        cold.latched_op_t_q = otq;
-        cold.latched_slot31_lr = s31;
+        if let Some(bus) = cold.ctrl_bus.as_mut() {
+            bus.eval_static_and_snap_if_dirty();
+            cold.latched_stage_params = *bus.current_stage_params();
+            cold.latched_z_stage = bus.current_z_stage_16();
+            cold.latched_z_head = bus.z_head_full();
+            cold.latched_g_strip = bus.g_strip_eff();
+            cold.latched_op_t_q = bus.op_t_q();
+            cold.latched_slot31_lr = bus.slot31_lr_gains();
+        }
+        cold.hoisted_initialized = false;
         cold.ctrl_latch_pending = false;
     }
-    slab.cold_mut().core_cache.hoist_initialized = false;
     step_control_tick_3khz_inner(slab, true);
-    let cold = slab.cold_mut();
-    let snap = cold.master_ctrl_snapshot();
-    cold.master_os.ctrl_delay_ring.seed(snap);
-    cold.master_os.active_master_core_ctrl = snap;
-    super::layout::refresh_sensory_regs_cache(slab);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::bin::{
-        ARENA0_LITE_BYTES, ControlBusV5Wire, DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, DnamBinView,
-        SONA_META_GRA_CONTROL_BUS, SONA_META_OS2X, encode_dnam_bin_into,
-    };
-    use crate::control::{ControlBusBacking, ControlClampDescriptor};
-    use crate::graph::oversample::{MasterCtrlSnapshotCold, RenderMode};
-    use crate::graph::slab::hydrate::{
-        hydrate_slab_from_dnam_bin, reset_to_dc_equilibrium, set_render_mode,
-    };
-    use crate::graph::slab::layout::{MAX_CORE_QUADS, SonaColdTail, SonaSlabBacking};
-    use crate::graph::slab::microchunk::{process_block_sona, step_frame_sona};
-    use crate::math::DefaultMathBackend;
-    use zerocopy::byteorder::little_endian::{F32, U16, U32};
-
-    fn build_master_seed_test_bin() -> ([u8; 128 + ARENA0_LITE_BYTES + 256], usize) {
-        let mut a0 = DnamBinBuildInput::default_arena0_lite();
-        let meta = SONA_META_OS2X | SONA_META_GRA_CONTROL_BUS;
-        a0.meta_and_pooled_pq.sona_meta_flags = U32::new(meta);
-        a0.meta_and_pooled_pq.cell_desc.cell_flags = U32::new(meta);
-        a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x0001);
-        a0.meta_and_pooled_pq.cell_desc.oversample_factor = U16::new(2);
-        a0.meta_and_pooled_pq.crossbar_op_gains_fp16 = [U16::new(f32_to_fp16(0.5)), U16::new(0)];
-        a0.meta_and_pooled_pq.phasor_freq_hz = [110.0, 220.0, 330.0, 440.0].map(F32::new);
-        a0.meta_and_pooled_pq.carrier_basis_w_fp16 = [[U16::new(f32_to_fp16(0.25)); 4]; 3];
-        a0.meta_and_pooled_pq.quantizer.gamma_bc = F32::new(0.2);
-        a0.meta_and_pooled_pq.g_di_lr = [F32::new(0.6), F32::new(0.6)];
-
-        a0.strip_0.w_in_mid_fp16 = [U16::new(f32_to_fp16(0.5)); 4];
-        a0.strip_0.stages_l[0].k_fp16 = [U16::new(f32_to_fp16(0.7)); 4];
-        a0.strip_0.stages_l[0].c_lp_fp16 = [U16::new(f32_to_fp16(0.4)); 4];
-        a0.strip_0.stages_l[0].c_u_fp16 = [U16::new(f32_to_fp16(0.6)); 4];
-        a0.strip_0.stages_s[0].drive_fp16 = [U16::new(f32_to_fp16(1.2)); 4];
-        a0.strip_0.stages_s[0].lin_mix_fp16 = [U16::new(0); 4];
-        for l in 0..4 {
-            a0.strip_0.w_ro_lr_f32[0][l] = F32::new(0.15);
-            a0.strip_0.w_ro_lr_f32[1][l] = F32::new(0.15);
-            a0.strip_0.w_ro_lr_f32[0][16 + l] = F32::new(0.20);
-            a0.strip_0.w_ro_lr_f32[1][16 + l] = F32::new(0.20);
-        }
-
-        // Control 0 defaults to 0.85 -> non-zero norm & stage_targets[2, 6, 15] at t = 0.
-        let mut gra =
-            crate::control::gra::GraBaseWeights::zeros(crate::control::gra::GraTierProfile::Lite);
-        gra.active = true;
-        gra.xi_dim = 1;
-        gra.w_in[0][0] = 1.0;
-        gra.w_num[1][0] = 1.0;
-        gra.v_proto[1][2] = 0.6;
-        gra.v_proto[1][6] = -0.5;
-        gra.v_proto[1][15] = 0.8;
-        gra.enforce_anchor_invariant();
-        a0.control_bus = ControlBusV5Wire::from_gra_weights(&gra, [0.0; 4], [0.0; 4], 1.0).unwrap();
-
-        let desc = ControlClampDescriptor::range(0.0, 1.0, 0.85, 1, [0.0; 3]).to_wire();
-        let input = DnamBinBuildInput {
-            reference_sample_rate_hz: 48_000,
-            header_flags: DNBN_FLAG_STEREO_OUT,
-            ext_ring_pow2_frames: 0,
-            ext_ring_lines: 0,
-            ext_ring_format: 0,
-            declared_max_delay_48k: 128,
-            dc_blocker_pole_5hz: crate::math::TANK_DC_BLOCKER_48K_F32,
-            tail_time_ms: 0.0,
-            switch_xfade_samples: 0,
-            content_hash_prefix: [0; 8],
-            controls: &[desc],
-            tsyn: &[],
-            arena0: &a0,
-            arena1: None,
-            arena2: None,
-            arena3: None,
-        };
-        let mut buf = [0_u8; 128 + ARENA0_LITE_BYTES + 256];
-        let n = encode_dnam_bin_into(&input, &mut buf).unwrap();
-        (buf, n)
-    }
-
-    #[test]
-    fn test_compute_global_mods_clamps_non_finite_and_phasor_q32() {
-        let mut mods = [0_u16; 96];
-        mods[8] = f32_to_fp16(4.0);
-        let mut t = [0.0_f32; 32];
-        t[0] = 2.0;
-        t[14] = f32::NAN;
-        let z = [1.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let [g_oct, _, _, _, psi] = eval_global_stage_mods(&mods, &t, &z, 4);
-        assert_eq!(g_oct, 3.0);
-        assert_eq!(psi, 0.0);
-        assert_eq!(MAX_CORE_QUADS, 10);
-
-        let inv_48k = crate::math::rcp_nr6_f64(48_000.0);
-        let inc_1x = eval_phasor_inc_vm_q32(-12_000.0, 0.0, 48_000.0, inv_48k);
-        assert_eq!(inc_1x, -1_073_741_824);
-        assert_eq!(eval_phasor_inc_core_multirate_q32(inc_1x, 2), -536_870_912);
-        assert_eq!(eval_phasor_inc_core_multirate_q32(inc_1x, 4), -268_435_456);
-        assert_eq!(eval_transport_dry_mix_stage(0.75, 0.5), 1.25);
-    }
-
-    struct StackSlabBufs<'a> {
-        cold: [SonaColdTail<'a, DefaultMathBackend>; 1],
-        descs: [ControlClampDescriptor; 1],
-        raw: [f32; 1],
-        cl: [f32; 1],
-        norm: [f32; 1],
-        sw: [u8; 1],
-    }
-
-    impl<'a> StackSlabBufs<'a> {
-        fn new() -> Self {
-            Self {
-                cold: [SonaColdTail::empty()],
-                descs: [ControlClampDescriptor::empty(); 1],
-                raw: [0.0; 1],
-                cl: [0.0; 1],
-                norm: [0.0; 1],
-                sw: [0; 1],
-            }
-        }
-    }
-
-    fn hydrate_stack_slab<'a>(
-        view: &DnamBinView<'_>,
-        offline: bool,
-        bufs: &'a mut StackSlabBufs<'a>,
-    ) -> SonaHotSlab<'a, DefaultMathBackend> {
-        let ctrl = ControlBusBacking::from_slices(
-            &mut bufs.descs,
-            &mut bufs.raw,
-            &mut bufs.cl,
-            &mut bufs.norm,
-            &mut bufs.sw,
-            &[],
-        )
-        .unwrap();
-        hydrate_slab_from_dnam_bin::<DefaultMathBackend>(
-            view,
-            Tier::Lite,
-            48_000.0,
-            offline,
-            SonaSlabBacking {
-                control_bus: ctrl,
-                convolver_fir_ext: &mut [],
-                transport_ext_fp16: [&mut [], &mut [], &mut [], &mut []],
-                transport_ext_f32: [&mut [], &mut [], &mut [], &mut []],
-                transport_schroeder: [&mut [], &mut [], &mut [], &mut []],
-                cold_tail: &mut bufs.cold,
-            },
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn test_master_4x_seeds_ctrl_delay_ring_and_routes_slot15_via_delayed_snapshot() {
-        let (buf, n) = build_master_seed_test_bin();
-        let view = DnamBinView::parse(&buf[..n]).unwrap();
-
-        let mut bufs_a = StackSlabBufs::new();
-        let mut slab_a = hydrate_stack_slab(&view, true, &mut bufs_a);
-
-        let initial_snap = slab_a.cold().master_ctrl_snapshot();
-        assert_ne!(initial_snap, MasterCtrlSnapshotCold::default());
-        assert_ne!(initial_snap.latched_stage_params[15], 0.0);
-        assert_ne!(initial_snap.quad_adaa_scale[0], 1.0);
-        assert_ne!(initial_snap.quad_lru_bias[0], 0.0);
-        assert_eq!(
-            slab_a.cold().master_os.active_master_core_ctrl,
-            initial_snap
-        );
-        assert_eq!(
-            slab_a.cold().master_os.ctrl_delay_ring.slots,
-            [initial_snap; 4]
-        );
-
-        // Hydrate an identical slab for quad-major block processing and verify 0..16 frames stay
-        // seeded (never MasterCtrlSnapshotCold::default()) and match step_frame_sona 0-ULP.
-        let mut bufs_b = StackSlabBufs::new();
-        let mut slab_b = hydrate_stack_slab(&view, true, &mut bufs_b);
-
-        let in_l = [0.25_f32; 16];
-        let in_r = [-0.20_f32; 16];
-        let (mut out_blk_l, mut out_blk_r) = ([0.0_f32; 16], [0.0_f32; 16]);
-        process_block_sona(&mut slab_b, &in_l, &in_r, &mut out_blk_l, &mut out_blk_r).unwrap();
-        assert_eq!(
-            slab_b.cold().master_os.active_master_core_ctrl,
-            initial_snap
-        );
-
-        for f in 0..16 {
-            let (yl, yr) = step_frame_sona(&mut slab_a, in_l[f], in_r[f]).unwrap();
-            assert_eq!(
-                slab_a.cold().master_os.active_master_core_ctrl,
-                initial_snap
-            );
-            assert_eq!(yl.to_bits(), out_blk_l[f].to_bits());
-            assert_eq!(yr.to_bits(), out_blk_r[f].to_bits());
-        }
-
-        // Verify Core-bound controls use delayed active_master_core_ctrl for frames 0..15 and
-        // only take effect at frame 16 (delta_D_up = 16).
-        reset_to_dc_equilibrium(&mut slab_a);
-        reset_to_dc_equilibrium(&mut slab_b);
-        slab_a.cold_mut().ctrl_bus = None;
-        slab_b.cold_mut().ctrl_bus = None;
-        slab_b.cold_mut().latched_stage_params[15] = -0.95;
-        slab_b.cold_mut().quad_adaa_scale[0] = 3.0;
-        slab_b.cold_mut().lane_g_scale[0] = 2.0;
-
-        let mut step_out_l = [0.0_f32; 16];
-        let mut step_out_r = [0.0_f32; 16];
-        for f in 0..16 {
-            let (al, ar) = step_frame_sona(&mut slab_a, in_l[f], in_r[f]).unwrap();
-            let (bl, br) = step_frame_sona(&mut slab_b, in_l[f], in_r[f]).unwrap();
-            step_out_l[f] = bl;
-            step_out_r[f] = br;
-            assert_eq!(
-                slab_b
-                    .cold()
-                    .master_os
-                    .active_master_core_ctrl
-                    .latched_stage_params[15],
-                initial_snap.latched_stage_params[15]
-            );
-            assert_eq!(
-                al.to_bits(),
-                bl.to_bits(),
-                "frame {f} L diverged prematurely"
-            );
-            assert_eq!(
-                ar.to_bits(),
-                br.to_bits(),
-                "frame {f} R diverged prematurely"
-            );
-        }
-        // Frame 16 pops the modified snapshot pushed at chunk 0.
-        let (al16, _) = step_frame_sona(&mut slab_a, in_l[0], in_r[0]).unwrap();
-        let (bl16, _) = step_frame_sona(&mut slab_b, in_l[0], in_r[0]).unwrap();
-        assert_eq!(
-            slab_b
-                .cold()
-                .master_os
-                .active_master_core_ctrl
-                .latched_stage_params[15],
-            -0.95
-        );
-        assert_eq!(
-            slab_b
-                .cold()
-                .master_os
-                .active_master_core_ctrl
-                .quad_adaa_scale[0],
-            3.0
-        );
-        assert_ne!(al16.to_bits(), bl16.to_bits());
-
-        // Also check quad_major block path matches step_frame_sona 0-ULP over frames 0..16 with
-        // modified delayed Core controls.
-        slab_b.cold_mut().latched_stage_params[15] = initial_snap.latched_stage_params[15];
-        slab_b.cold_mut().quad_adaa_scale[0] = initial_snap.quad_adaa_scale[0];
-        slab_b.cold_mut().lane_g_scale[0] = initial_snap.lane_g_scale[0];
-        reset_to_dc_equilibrium(&mut slab_b);
-        slab_b.cold_mut().latched_stage_params[15] = -0.95;
-        slab_b.cold_mut().quad_adaa_scale[0] = 3.0;
-        slab_b.cold_mut().lane_g_scale[0] = 2.0;
-        process_block_sona(&mut slab_b, &in_l, &in_r, &mut out_blk_l, &mut out_blk_r).unwrap();
-        for f in 0..16 {
-            assert_eq!(out_blk_l[f].to_bits(), step_out_l[f].to_bits());
-            assert_eq!(out_blk_r[f].to_bits(), step_out_r[f].to_bits());
-        }
-
-        // Re-switching Live -> Master via set_render_mode re-seeds cleanly with zero allocs.
-        let mut bufs_c = StackSlabBufs::new();
-        let mut slab_c = hydrate_stack_slab(&view, false, &mut bufs_c);
-        for f in 0..12 {
-            let _ = step_frame_sona(&mut slab_c, in_l[f], in_r[f]).unwrap();
-        }
-        set_render_mode(&mut slab_c, RenderMode::Master).unwrap();
-        assert_eq!(
-            slab_c.cold().master_os.active_master_core_ctrl,
-            initial_snap
-        );
-        assert_eq!(
-            slab_c.cold().master_os.ctrl_delay_ring.slots,
-            [initial_snap; 4]
-        );
-        for f in 0..16 {
-            let _ = step_frame_sona(&mut slab_c, in_l[f], in_r[f]).unwrap();
-            assert_eq!(
-                slab_c.cold().master_os.active_master_core_ctrl,
-                initial_snap
-            );
-        }
-    }
 }

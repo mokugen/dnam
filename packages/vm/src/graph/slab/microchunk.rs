@@ -1,43 +1,43 @@
-//! Causal `4`-frame micro-chunking, `1`-frame peel, `2x2` pure stereo / `4x` bounce frame
-//! stepping, and `0-ULP` chunk-split invariant SONA block execution (`#![no_std]`, `#![forbid(unsafe_code)]`).
+//! Causal `SONA v5.0` `4`-frame micro-chunking, `1`-frame peel, `Node 0/1/2` pooled `{T, P, Q}`,
+//! `1 -> 1` mono fast path, and `0-ULP` chunk-split invariant block execution
+//! (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, `ADR-0030`).
 
 #![forbid(unsafe_code)]
 
-pub(super) mod convolver_chunk;
-pub mod core_step;
+pub(super) mod core_runner;
 mod inline_hot;
-pub(super) mod quad_major;
+pub(super) mod node2;
 pub(super) mod telemetry;
 
-use dnam_kernels::scrub_and_flush_f32_bits;
-
-use crate::control::bus::laws::eval_crossbar_wet_scale;
 use crate::graph::GraphBackend;
-use crate::graph::transport::{
-    INV_ACTIVE_QUADS, QuadTopRead, TRANSPORT_MAX_QUADS, resolve_quad_ring,
+use crate::graph::slab::ctrl_latch::{
+    hoist_core_quads_and_readouts, hoist_core_quads_and_readouts_inline, step_control_tick_3khz,
+    step_control_tick_3khz_inline,
 };
-use crate::math::{fp16_to_f32, saturation_flags};
+use crate::graph::transport::{QuadTopRead, TRANSPORT_MAX_QUADS, resolve_quad_ring};
+use crate::math::{CERTIFIED_INPUT_ENVELOPE_MIN_F32, fp16_to_f32, sanitize_input_sample};
 use crate::types::VmError;
 
 use super::layout::SonaHotSlab;
-use convolver_chunk::step_convolver_frame;
-use core_step::step_core_subsample;
+use core_runner::{capture_tsyn_relock, run_core_chunk4, run_core_single_frame};
+use node2::{step_node2_post_and_transport_end, step_node2_s_cab};
 use telemetry::{BlockTelemetry, finalize_frame_output_with_telem};
 
-pub use core_step::evaluate_matryoshka_core_quads;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use inline_hot::{
     process_block_sona_inline, process_tick16_const_inline, step_frame_sona_inline,
 };
 
 #[inline(always)]
-fn eval_op_t_crossbar_taps<B: GraphBackend>(
+fn eval_node0_temporal_taps<B: GraphBackend>(
     slab: &SonaHotSlab<'_, B>,
     reads: &[QuadTopRead; TRANSPORT_MAX_QUADS],
-    op_t_gain: f32,
-) -> (f32, f32) {
-    if op_t_gain == 0.0 {
-        return (0.0, 0.0);
+) -> [f32; 2] {
+    let op_t_gain = fp16_to_f32(slab.lite.op_t_gain_fp16);
+    let ret_l = fp16_to_f32(slab.lite.node0_t_route_fp16[2]);
+    let ret_r = fp16_to_f32(slab.lite.node0_t_route_fp16[3]);
+    if op_t_gain == 0.0 && ret_l == 0.0 && ret_r == 0.0 {
+        return [0.0, 0.0];
     }
     let active_lines = slab.cold().active_transport_quads.min(TRANSPORT_MAX_QUADS) * 4;
     let mut acc_l = 0.0_f32;
@@ -48,7 +48,9 @@ fn eval_op_t_crossbar_taps<B: GraphBackend>(
         acc_l += v * fp16_to_f32(wl);
         acc_r += v * fp16_to_f32(wr);
     }
-    (op_t_gain * acc_l, op_t_gain * acc_r)
+    let scale_l = op_t_gain + ret_l;
+    let scale_r = op_t_gain + ret_r;
+    [scale_l * acc_l, scale_r * acc_r]
 }
 
 #[inline(always)]
@@ -81,8 +83,7 @@ fn step_transport_top_via_slab<B: GraphBackend>(
     Ok(reads)
 }
 
-#[cfg_attr(feature = "profile-stages", inline(never))]
-#[cfg_attr(not(feature = "profile-stages"), inline(always))]
+#[inline(always)]
 fn step_transport_top_chunk4_via_slab<B: GraphBackend>(
     slab: &mut SonaHotSlab<'_, B>,
     reads_4: &mut [[QuadTopRead; TRANSPORT_MAX_QUADS]; 4],
@@ -115,315 +116,266 @@ fn step_transport_top_chunk4_via_slab<B: GraphBackend>(
     Ok(())
 }
 
-pub(super) struct TransportEndFrameOut {
-    pub tank_lr: (f32, f32),
-    pub core_lr: [f32; 2],
-    pub wet_lr: [f32; 2],
-}
-
+/// Evaluates `ControlBus` at the start of a host frame, draining stereo-symmetric `D_0` CIC
+/// envelope feedback (`0.5 * (|e_{0,L}| + |e_{0,R}|) / (K_ctrl * m_core)`) on `3 kHz` boundaries
+/// and latching strictly on `4`-frame microchunk boundaries (`0-ULP` `process(1) == process(16)`).
 #[inline(always)]
-fn step_transport_end_via_slab_with_telem<B: GraphBackend>(
+fn control_step_frame_inner<B: GraphBackend, const INLINE_HOT: bool>(
     slab: &mut SonaHotSlab<'_, B>,
-    reads: &[QuadTopRead; TRANSPORT_MAX_QUADS],
-    x_tank_lr: (f32, f32),
-    tel: &mut BlockTelemetry,
-) -> Result<TransportEndFrameOut, VmError> {
-    let cold = &mut slab.cold.as_mut_slice()[0];
-    let active_q = cold.active_transport_quads.min(TRANSPORT_MAX_QUADS);
-    let quad_refs = [
-        &mut slab.lite.transport_quad0,
-        &mut slab.full_delta.transport_quad1,
-        &mut slab.pro_delta.transport_quad2,
-        &mut slab.ultra_delta.transport_quad3,
-    ];
-    let mut y_wet = [(0.0_f32, 0.0_f32); TRANSPORT_MAX_QUADS];
-    let (mut sum_l, mut sum_r) = (0.0_f32, 0.0_f32);
-    for q in 0..active_q {
-        let eff = &cold.transport_quad_eff[q];
-        let (yl, yr) = quad_refs[q].finish_post_convolver_output::<B>(eff, &reads[q]);
-        y_wet[q] = (yl, yr);
-        sum_l += yl;
-        sum_r += yr;
-    }
-    let inv_q = INV_ACTIVE_QUADS[active_q];
-    let (mean_l, mean_r) = (sum_l * inv_q, sum_r * inv_q);
-    let mut sat = false;
-    for q in 0..active_q {
-        let eff = &cold.transport_quad_eff[q];
-        let (mut ser_l, mut ser_r) = (0.0_f32, 0.0_f32);
-        if q > 0 {
-            let row = &cold.transport_quad_meta[q].m_series_row;
-            for (src, &y_s) in y_wet.iter().enumerate().take(q) {
-                let w = row[src];
-                ser_l += w * y_s.0;
-                ser_r += w * y_s.1;
-            }
+) {
+    let (should_tick, latch_pending, was_zero) = match slab.cold().ctrl_bus.as_ref() {
+        Some(bus) => {
+            let ticking = bus.should_tick();
+            (
+                ticking,
+                slab.cold().ctrl_latch_pending,
+                ticking && bus.ctrl_sub_counter == 0,
+            )
         }
-        let x_q = (x_tank_lr.0 + ser_l, x_tank_lr.1 + ser_r);
-        let s_sum = (eff.alpha_sum_fb * mean_l, eff.alpha_sum_fb * mean_r);
-        let ring = resolve_quad_ring(
-            q,
-            quad_refs[q].flags,
-            &mut slab.lite.transport0_ring,
-            &mut cold.transport_ext,
-        )?;
-        sat |= quad_refs[q].step_end_of_frame_write::<B>(
-            ring,
-            eff,
-            reads[q],
-            x_q,
-            s_sum,
-            &mut cold.transport_quad_runtime[q],
-        );
-    }
-    let wet_scale = if active_q > 0 {
-        cold.transport_quad_eff[0].wet_scale
-    } else {
-        1.0
+        None => return,
     };
-    if sat {
-        tel.sat_flags |= saturation_flags::FP16_SATURATED;
-    }
-    let stage_dry_mix_eff = fp16_to_f32(slab.lite.tank_dry_mix_eff_fp16);
-    let (clean_xl, clean_xr) = (
-        scrub_and_flush_f32_bits(x_tank_lr.0),
-        scrub_and_flush_f32_bits(x_tank_lr.1),
-    );
-    let core_l = stage_dry_mix_eff * clean_xl;
-    let core_r = stage_dry_mix_eff * clean_xr;
-    let wet_l = wet_scale * sum_l;
-    let wet_r = wet_scale * sum_r;
-    let g_stereo_l = fp16_to_f32(slab.lite.slot31_lr_gain_fp16[0]);
-    let g_stereo_r = fp16_to_f32(slab.lite.slot31_lr_gain_fp16[1]);
-    Ok(TransportEndFrameOut {
-        tank_lr: (g_stereo_l * (core_l + wet_l), g_stereo_r * (core_r + wet_r)),
-        core_lr: [g_stereo_l * core_l, g_stereo_r * core_r],
-        wet_lr: [g_stereo_l * wet_l, g_stereo_r * wet_r],
-    })
-}
-
-/// Quad-major 4-frame `Op-T` end-of-frame output + feedback writeback + output finalization
-/// (`0-ULP` identical to 4 sequential [`step_transport_end_via_slab_with_telem`] +
-/// [`finalize_frame_output_with_telem`] calls).
-#[inline(always)]
-fn step_transport_end_chunk4_via_slab_with_telem<B: GraphBackend>(
-    slab: &mut SonaHotSlab<'_, B>,
-    reads_4: &[[QuadTopRead; TRANSPORT_MAX_QUADS]; 4],
-    dir_lr: &[[f32; 2]; 4],
-    conv_lr: &[[f32; 2]; 4],
-    out_l: &mut [f32],
-    out_r: &mut [f32],
-    tel: &mut BlockTelemetry,
-) -> Result<(), VmError> {
-    let cold = &mut slab.cold.as_mut_slice()[0];
-    let active_q = cold.active_transport_quads.min(TRANSPORT_MAX_QUADS);
-    let quad_refs = [
-        &mut slab.lite.transport_quad0,
-        &mut slab.full_delta.transport_quad1,
-        &mut slab.pro_delta.transport_quad2,
-        &mut slab.ultra_delta.transport_quad3,
-    ];
-    let mut y_wet_4 = [[(0.0_f32, 0.0_f32); TRANSPORT_MAX_QUADS]; 4];
-    for q in 0..active_q {
-        let eff = &cold.transport_quad_eff[q];
-        let q_reads = [reads_4[0][q], reads_4[1][q], reads_4[2][q], reads_4[3][q]];
-        let q_wet = quad_refs[q].finish_post_convolver_output_chunk4::<B>(eff, &q_reads);
-        for f in 0..4 {
-            y_wet_4[f][q] = q_wet[f];
-        }
+    if !should_tick && !latch_pending {
+        return;
     }
 
-    let inv_q = INV_ACTIVE_QUADS[active_q];
-    let mut sum_lr = [(0.0_f32, 0.0_f32); 4];
-    let mut mean_lr = [(0.0_f32, 0.0_f32); 4];
-    let mut x_tank_4 = [(0.0_f32, 0.0_f32); 4];
-    for f in 0..4 {
-        x_tank_4[f] = (dir_lr[f][0] + conv_lr[f][0], dir_lr[f][1] + conv_lr[f][1]);
-        let (mut sl, mut sr) = (0.0_f32, 0.0_f32);
-        for q in 0..active_q {
-            sl += y_wet_4[f][q].0;
-            sr += y_wet_4[f][q].1;
-        }
-        sum_lr[f] = (sl, sr);
-        mean_lr[f] = (sl * inv_q, sr * inv_q);
-    }
-
-    let mut sat = false;
-    for q in 0..active_q {
-        let eff = &cold.transport_quad_eff[q];
-        let q_reads = [reads_4[0][q], reads_4[1][q], reads_4[2][q], reads_4[3][q]];
-        let mut x_q_4 = x_tank_4;
-        if q > 0 {
-            let row = &cold.transport_quad_meta[q].m_series_row;
-            for f in 0..4 {
-                let (mut ser_l, mut ser_r) = (0.0_f32, 0.0_f32);
-                for (src, &y_s) in y_wet_4[f].iter().enumerate().take(q) {
-                    let w = row[src];
-                    ser_l += w * y_s.0;
-                    ser_r += w * y_s.1;
-                }
-                x_q_4[f] = (x_tank_4[f].0 + ser_l, x_tank_4[f].1 + ser_r);
-            }
-        }
-        let s_sum_4 = [
-            (
-                eff.alpha_sum_fb * mean_lr[0].0,
-                eff.alpha_sum_fb * mean_lr[0].1,
-            ),
-            (
-                eff.alpha_sum_fb * mean_lr[1].0,
-                eff.alpha_sum_fb * mean_lr[1].1,
-            ),
-            (
-                eff.alpha_sum_fb * mean_lr[2].0,
-                eff.alpha_sum_fb * mean_lr[2].1,
-            ),
-            (
-                eff.alpha_sum_fb * mean_lr[3].0,
-                eff.alpha_sum_fb * mean_lr[3].1,
-            ),
+    let tick_mod4 = (slab.lite.sample_tick & 3) == 0;
+    let env_opt = if was_zero {
+        let cold = slab.cold_mut();
+        let inv = cold.zoh.inv_k_ctrl_m_core_f32;
+        let q_env = [
+            (cold.d0_env_accum[0] * inv).clamp(0.0, 1.0),
+            (cold.d0_env_accum[1] * inv).clamp(0.0, 1.0),
+            (cold.d0_env_accum[2] * inv).clamp(0.0, 1.0),
+            (cold.d0_env_accum[3] * inv).clamp(0.0, 1.0),
         ];
-        let ring = resolve_quad_ring(
-            q,
-            quad_refs[q].flags,
-            &mut slab.lite.transport0_ring,
-            &mut cold.transport_ext,
-        )?;
-        sat |= quad_refs[q].step_end_of_frame_write_chunk4::<B>(
-            ring,
-            eff,
-            &q_reads,
-            x_q_4,
-            s_sum_4,
-            &mut cold.transport_quad_runtime[q],
-        );
+        cold.d0_env_accum = [0.0; 4];
+        cold.d0_env_sub_count = 0;
+        cold.last_d0_q_env = q_env;
+        Some(q_env)
+    } else {
+        None
+    };
+
+    let cold = &mut slab.cold.as_mut_slice()[0];
+    let mut need_hoist = false;
+    if let Some(bus) = cold.ctrl_bus.as_mut() {
+        if should_tick {
+            let sub_before = bus.ctrl_sub_counter;
+            if INLINE_HOT {
+                bus.step_frame_inline(env_opt);
+            } else {
+                bus.step_frame(env_opt);
+            }
+            if (sub_before & 3) == 0 && !(tick_mod4 || was_zero) {
+                cold.ctrl_latch_pending = true;
+            }
+        }
+        if tick_mod4 || was_zero {
+            cold.ctrl_latch_pending = false;
+            let new_zs = bus.current_z_stage_16();
+            let new_zh = bus.z_head_full();
+            let new_gs = bus.g_strip_eff();
+            let new_otq = bus.op_t_q();
+            let new_s31 = bus.slot31_lr_gains();
+            let changed = (0..32).any(|i| {
+                bus.current_stage_params[i].to_bits() != cold.latched_stage_params[i].to_bits()
+            }) || (0..16)
+                .any(|i| new_zs[i].to_bits() != cold.latched_z_stage[i].to_bits())
+                || (0..8).any(|i| new_zh[i].to_bits() != cold.latched_z_head[i].to_bits())
+                || (0..8).any(|i| new_gs[i].to_bits() != cold.latched_g_strip[i].to_bits())
+                || (0..16).any(|i| new_otq[i].to_bits() != cold.latched_op_t_q[i].to_bits())
+                || (0..2).any(|i| new_s31[i].to_bits() != cold.latched_slot31_lr[i].to_bits());
+            if changed {
+                cold.latched_stage_params = bus.current_stage_params;
+                cold.latched_z_stage = new_zs;
+                cold.latched_z_head = new_zh;
+                cold.latched_g_strip = new_gs;
+                cold.latched_op_t_q = new_otq;
+                cold.latched_slot31_lr = new_s31;
+                need_hoist = true;
+            }
+        }
     }
 
-    let wet_scale = if active_q > 0 {
-        cold.transport_quad_eff[0].wet_scale
-    } else {
-        1.0
-    };
-    if sat {
-        tel.sat_flags |= saturation_flags::FP16_SATURATED;
+    if was_zero {
+        if INLINE_HOT {
+            step_control_tick_3khz_inline(slab);
+        } else {
+            step_control_tick_3khz(slab);
+        }
+    } else if need_hoist {
+        if INLINE_HOT {
+            hoist_core_quads_and_readouts_inline(slab);
+        } else {
+            hoist_core_quads_and_readouts(slab);
+        }
     }
-    let stage_dry_mix_eff = fp16_to_f32(slab.lite.tank_dry_mix_eff_fp16);
-    let g_stereo_l = fp16_to_f32(slab.lite.slot31_lr_gain_fp16[0]);
-    let g_stereo_r = fp16_to_f32(slab.lite.slot31_lr_gain_fp16[1]);
-    for f in 0..4 {
-        let (clean_xl, clean_xr) = (
-            scrub_and_flush_f32_bits(x_tank_4[f].0),
-            scrub_and_flush_f32_bits(x_tank_4[f].1),
-        );
-        let core_l = stage_dry_mix_eff * clean_xl;
-        let core_r = stage_dry_mix_eff * clean_xr;
-        let wet_l = wet_scale * sum_lr[f].0;
-        let wet_r = wet_scale * sum_lr[f].1;
-        let (ol, or) = finalize_frame_output_with_telem(
-            g_stereo_l * (core_l + wet_l),
-            g_stereo_r * (core_r + wet_r),
-            [g_stereo_l * core_l, g_stereo_r * core_r],
-            [g_stereo_l * wet_l, g_stereo_r * wet_r],
-            tel,
-        );
-        out_l[f] = ol;
-        out_r[f] = or;
-    }
-    Ok(())
 }
 
 #[inline(always)]
-fn step_post_sensory_with_reads<B: GraphBackend>(
+fn apply_node0_q<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>, u_lr: [f32; 2]) -> [f32; 2] {
+    let mix = fp16_to_f32(slab.lite.q_node0_mix_fp16);
+    if mix <= 0.0 {
+        return u_lr;
+    }
+    let hoisted = slab.cold().op_n_pre_hoisted;
+    slab.lite
+        .pooled_q
+        .step_blended_stereo(u_lr[0], u_lr[1], mix, &hoisted)
+}
+
+#[inline]
+fn step_frame_with_telem<B: GraphBackend, const INLINE_HOT: bool>(
     slab: &mut SonaHotSlab<'_, B>,
-    reads: &[QuadTopRead; TRANSPORT_MAX_QUADS],
-    u_sense_l: f32,
-    u_sense_r: f32,
+    in_l: f32,
+    in_r: f32,
     tel: &mut BlockTelemetry,
 ) -> Result<(f32, f32), VmError> {
-    let wet_scale = eval_crossbar_wet_scale(slab.cold().latched_stage_params[15]);
-    let op_t_gain = slab.cold().base_op_t_gain * wet_scale;
-    let (t_cb_l, t_cb_r) = eval_op_t_crossbar_taps(slab, reads, op_t_gain);
-    let (s0_l, s0_r) = (u_sense_l + t_cb_l, u_sense_r + t_cb_r);
+    control_step_frame_inner::<B, INLINE_HOT>(slab);
+    let tsyn_relock = capture_tsyn_relock(slab);
+    let in_r = if slab.single_input() { in_l } else { in_r };
+    let clean_l = sanitize_input_sample(in_l, CERTIFIED_INPUT_ENVELOPE_MIN_F32, &mut tel.sat_flags);
+    let clean_r = sanitize_input_sample(in_r, CERTIFIED_INPUT_ENVELOPE_MIN_F32, &mut tel.sat_flags);
+    let mono_fast = slab.can_use_mono_fast_path();
 
-    let op_n_hoisted = slab.cold().op_n_pre_hoisted;
-    let (ux_l, ux_r) = slab.lite.op_n_pre.step_stereo(s0_l, s0_r, &op_n_hoisted);
-    tel.last_in = [ux_l, ux_r];
-
-    let (m_core, is_master) = {
-        let cold = slab.cold();
-        (
-            cold.zoh.m_core,
-            matches!(
-                cold.render_mode,
-                crate::graph::oversample::RenderMode::Master
-            ),
-        )
-    };
-    if is_master && m_core == 4 && (slab.lite.sample_tick & 3) == 0 {
-        core_step::advance_master_ctrl_delay_if_chunk_start(slab);
-    }
-    let [pre_l, pre_r, dir_l, dir_r] = match (is_master, m_core) {
-        (false, 2) => {
-            let up = slab.lite.live_os.upsample_stereo(ux_l, ux_r);
-            let s0 = step_core_subsample(slab, m_core, (up[0][0], up[0][1]), tel);
-            let s1 = step_core_subsample(slab, m_core, (up[1][0], up[1][1]), tel);
-            slab.lite.live_os.downsample_4ch::<B>(s0, s1)
-        }
-        (true, 4) => {
-            let up = slab.cold_mut().master_os.upsample_1x_to_4x(ux_l, ux_r);
-            let mut sub = [[0.0_f32; 4]; 4];
-            for s in 0..4 {
-                sub[s] = step_core_subsample(slab, m_core, (up[s][0], up[s][1]), tel);
-            }
-            slab.cold_mut().master_os.downsample_4x_to_1x::<B>(sub)
-        }
-        (true, 2) => {
-            let up = slab.cold_mut().master_os.upsample_1x_to_2x(ux_l, ux_r);
-            let s0 = step_core_subsample(slab, m_core, (up[0][0], up[0][1]), tel);
-            let s1 = step_core_subsample(slab, m_core, (up[1][0], up[1][1]), tel);
-            slab.cold_mut().master_os.downsample_2x_to_1x::<B>([s0, s1])
-        }
-        _ => step_core_subsample(slab, m_core, (ux_l, ux_r), tel),
-    };
-    tel.last_s2_dir = [pre_l, pre_r, dir_l, dir_r];
-
-    let (conv_l, conv_r) = step_convolver_frame(slab, pre_l, pre_r);
-    let x_tank = (dir_l + conv_l, dir_r + conv_r);
-    let end = step_transport_end_via_slab_with_telem(slab, reads, x_tank, tel)?;
+    let reads = step_transport_top_via_slab(slab)?;
+    let cb_t = eval_node0_temporal_taps(slab, &reads);
+    let u_node0 = apply_node0_q(slab, [clean_l + cb_t[0], clean_r + cb_t[1]]);
+    let s_core = run_core_single_frame(slab, u_node0, mono_fast, tsyn_relock);
+    let s_cab = step_node2_s_cab(slab, s_core, [clean_l, clean_r], mono_fast);
+    let post = step_node2_post_and_transport_end(slab, &reads, s_cab, mono_fast, tel)?;
     let out = finalize_frame_output_with_telem(
-        end.tank_lr.0,
-        end.tank_lr.1,
-        end.core_lr,
-        end.wet_lr,
+        post.tank_lr.0,
+        post.tank_lr.1,
+        post.core_lr,
+        post.wet_lr,
         tel,
     );
     slab.lite.sample_tick = slab.lite.sample_tick.wrapping_add(1);
     Ok(out)
 }
 
-#[inline(always)]
-fn step_post_sensory<B: GraphBackend>(
+#[inline]
+fn process_microchunk_4_inner<B: GraphBackend, const INLINE_HOT: bool>(
     slab: &mut SonaHotSlab<'_, B>,
-    u_sense_l: f32,
-    u_sense_r: f32,
+    in_l: &[f32],
+    in_r: &[f32],
+    out_l: &mut [f32],
+    out_r: &mut [f32],
     tel: &mut BlockTelemetry,
-) -> Result<(f32, f32), VmError> {
-    let reads = step_transport_top_via_slab(slab)?;
-    step_post_sensory_with_reads(slab, &reads, u_sense_l, u_sense_r, tel)
-}
+) -> Result<(), VmError> {
+    // Advance ControlBus across all 4 frames upfront: frame 0 latches on sample_tick & 3 == 0;
+    // frames 1..3 advance counters without latching (0-ULP parity with 4x step_frame).
+    let mut tsyn_relock_4 = [None; 4];
+    for slot in &mut tsyn_relock_4 {
+        control_step_frame_inner::<B, INLINE_HOT>(slab);
+        *slot = capture_tsyn_relock(slab);
+        slab.lite.sample_tick = slab.lite.sample_tick.wrapping_add(1);
+    }
+    slab.lite.sample_tick = slab.lite.sample_tick.wrapping_sub(4);
 
-/// Executes one complete `2x2` stereo host VM frame (`Steps 1..10`) with deterministic `0-ULP`
-/// invariance against [`process_microchunk_4`] and [`process_block_sona`].
-#[inline(never)]
-pub fn step_frame_sona<B: GraphBackend>(
-    slab: &mut SonaHotSlab<'_, B>,
-    in_l: f32,
-    in_r: f32,
-) -> Result<(f32, f32), VmError> {
-    inline_hot::step_frame_sona_inner::<B, false>(slab, in_l, in_r)
+    let single = slab.single_input();
+    let mono_fast = slab.can_use_mono_fast_path();
+    let mut clean_4 = [[0.0_f32; 2]; 4];
+    for f in 0..4 {
+        let ir = if single { in_l[f] } else { in_r[f] };
+        clean_4[f][0] = sanitize_input_sample(
+            in_l[f],
+            CERTIFIED_INPUT_ENVELOPE_MIN_F32,
+            &mut tel.sat_flags,
+        );
+        clean_4[f][1] =
+            sanitize_input_sample(ir, CERTIFIED_INPUT_ENVELOPE_MIN_F32, &mut tel.sat_flags);
+    }
+
+    let mut reads_4 = [[QuadTopRead::default(); TRANSPORT_MAX_QUADS]; 4];
+    step_transport_top_chunk4_via_slab(slab, &mut reads_4)?;
+
+    let mut u_node0_4 = [[0.0_f32; 2]; 4];
+    for f in 0..4 {
+        let cb_t = eval_node0_temporal_taps(slab, &reads_4[f]);
+        u_node0_4[f] = apply_node0_q(slab, [clean_4[f][0] + cb_t[0], clean_4[f][1] + cb_t[1]]);
+    }
+
+    let s_core_4 = run_core_chunk4(slab, &u_node0_4, mono_fast, &tsyn_relock_4);
+
+    for f in 0..4 {
+        let s_cab = step_node2_s_cab(slab, s_core_4[f], clean_4[f], mono_fast);
+        let post = step_node2_post_and_transport_end(slab, &reads_4[f], s_cab, mono_fast, tel)?;
+        let (ol, or) = finalize_frame_output_with_telem(
+            post.tank_lr.0,
+            post.tank_lr.1,
+            post.core_lr,
+            post.wet_lr,
+            tel,
+        );
+        out_l[f] = ol;
+        out_r[f] = or;
+    }
+    slab.lite.sample_tick = slab.lite.sample_tick.wrapping_add(4);
+    Ok(())
 }
 
 #[inline]
+pub(super) fn process_block_impl<B: GraphBackend, const INLINE_HOT: bool>(
+    slab: &mut SonaHotSlab<'_, B>,
+    in_l: &[f32],
+    in_r: &[f32],
+    out_l: &mut [f32],
+    out_r: &mut [f32],
+) -> Result<(), VmError> {
+    let n = in_l.len();
+    if in_r.len() != n || out_l.len() != n || out_r.len() != n {
+        return Err(VmError::InsufficientBackingCapacity);
+    }
+    if n == 0 {
+        return Ok(());
+    }
+    let mut tel = BlockTelemetry::begin_block(slab);
+    let mut i = 0_usize;
+    while i < n {
+        let rem = n - i;
+        let can_chunk4 = rem >= 4 && (slab.lite.sample_tick & 3) == 0 && {
+            match slab.cold().ctrl_bus.as_ref() {
+                None => true,
+                Some(bus) => !bus.should_tick() || (bus.ctrl_sub_counter & 3) == 0,
+            }
+        };
+        if can_chunk4 {
+            if INLINE_HOT {
+                process_microchunk_4_inner::<B, true>(
+                    slab,
+                    &in_l[i..i + 4],
+                    &in_r[i..i + 4],
+                    &mut out_l[i..i + 4],
+                    &mut out_r[i..i + 4],
+                    &mut tel,
+                )?;
+            } else {
+                process_microchunk_4::<B>(
+                    slab,
+                    &in_l[i..i + 4],
+                    &in_r[i..i + 4],
+                    &mut out_l[i..i + 4],
+                    &mut out_r[i..i + 4],
+                    &mut tel,
+                )?;
+            }
+            i += 4;
+        } else {
+            let (ol, or) =
+                step_frame_with_telem::<B, INLINE_HOT>(slab, in_l[i], in_r[i], &mut tel)?;
+            out_l[i] = ol;
+            out_r[i] = or;
+            i += 1;
+        }
+    }
+    tel.flush_into(slab);
+    Ok(())
+}
+
+/// Executes one `4`-frame aligned `SONA v5.0` micro-chunk (`0-ULP` parity with `4 x step_frame`).
+#[inline(never)]
 fn process_microchunk_4<B: GraphBackend>(
     slab: &mut SonaHotSlab<'_, B>,
     in_l: &[f32],
@@ -432,22 +384,23 @@ fn process_microchunk_4<B: GraphBackend>(
     out_r: &mut [f32],
     tel: &mut BlockTelemetry,
 ) -> Result<(), VmError> {
-    inline_hot::process_microchunk_4_inner::<B, false>(slab, in_l, in_r, out_l, out_r, tel)
+    process_microchunk_4_inner::<B, false>(slab, in_l, in_r, out_l, out_r, tel)
 }
 
-/// Processes a stereo audio block with strict causal `4`-frame micro-chunk gating
-/// `(sample_tick & 3) == 0 && rem_frames >= 4 && rem_tick >= 4` and `0-ULP` chunk invariance.
-pub fn process_block_sona<B: GraphBackend>(
+/// Steps one host sample (`0-ULP` chunk-split identical to `process_block_sona` of length `1`).
+#[inline(never)]
+pub fn step_frame_sona<B: GraphBackend>(
     slab: &mut SonaHotSlab<'_, B>,
-    in_l: &[f32],
-    in_r: &[f32],
-    out_l: &mut [f32],
-    out_r: &mut [f32],
-) -> Result<(), VmError> {
-    inline_hot::process_block_sona_inner::<B, false>(slab, in_l, in_r, out_l, out_r)
+    in_l: f32,
+    in_r: f32,
+) -> Result<(f32, f32), VmError> {
+    let mut tel = BlockTelemetry::begin_block(slab);
+    let out = step_frame_with_telem::<B, false>(slab, in_l, in_r, &mut tel)?;
+    tel.flush_into(slab);
+    Ok(out)
 }
 
-/// Processes a fixed `16`-frame (`48 kHz` `3 kHz` tick) slice via causal [`process_block_sona`].
+/// Processes a fixed `16`-frame (`3 kHz` tick at `48 kHz`) slice (`0-ULP` vs `16 x step_frame`).
 #[inline(never)]
 pub fn process_tick16_const<B: GraphBackend>(
     slab: &mut SonaHotSlab<'_, B>,
@@ -456,15 +409,18 @@ pub fn process_tick16_const<B: GraphBackend>(
     out_l: &mut [f32; 16],
     out_r: &mut [f32; 16],
 ) -> Result<(), VmError> {
-    process_block_sona(slab, in_l, in_r, out_l, out_r)
+    process_block_impl::<B, false>(slab, in_l, in_r, out_l, out_r)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_transport_max_quads_and_telemetry_smoke() {
-        assert_eq!(TRANSPORT_MAX_QUADS, 4);
-    }
+/// Processes an arbitrary-length stereo block with strict `4`-frame micro-chunk gating (`0-ULP`
+/// chunk-split invariance across every block schedule).
+#[inline(never)]
+pub fn process_block_sona<B: GraphBackend>(
+    slab: &mut SonaHotSlab<'_, B>,
+    in_l: &[f32],
+    in_r: &[f32],
+    out_l: &mut [f32],
+    out_r: &mut [f32],
+) -> Result<(), VmError> {
+    process_block_impl::<B, false>(slab, in_l, in_r, out_l, out_r)
 }

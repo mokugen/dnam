@@ -479,6 +479,13 @@ mod tests {
     use super::*;
     use zerocopy::byteorder::little_endian::{F32, U16};
 
+    /// verify[dsp.op-m.kautz.radial-gate]
+    /// verify[dsp.op-m.kautz.rate-convert]
+    /// verify[dsp.op-m.kautz.tier-allocation]
+    /// verify[dsp.zoh.op-m-poles]
+    /// verify[dsp.op-m.ctrl.engine]
+    /// verify[dsp.op-m.init.log-octave-h2]
+    /// verify[dsp.head.tier-equivalence]
     #[test]
     fn test_v5_hot_slab_tier_footprints_and_l_modal_hydration_and_poles_q8() {
         assert_eq!(size_of::<SonaLiteHotPrefixV5>(), 3_904);

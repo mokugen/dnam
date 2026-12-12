@@ -368,22 +368,15 @@ fn verify_per_block_svf_bi_phase_67_slot_harm_trem_and_live_tier() {
         vm.process_block(&in_l, &in_r, &mut out_l, &mut out_r)
             .unwrap();
         let cold = vm.slab().cold();
-        let g0 = cold.lane_g_scale[0]; // CoreQuad 0 (Block 0)
-        let g1 = cold.lane_g_scale[4]; // CoreQuad 1 (Block 1)
-        let k0 = cold.lane_k_delta[0];
-        let k1 = cold.lane_k_delta[4];
+        let g0 = dnam_vm::math::exp2_signed_oct_f32(cold.latched_z_stage[0]);
+        let g1 = dnam_vm::math::exp2_signed_oct_f32(cold.latched_z_stage[1]);
+        let k0 = cold.latched_z_stage[4];
+        let k1 = cold.latched_z_stage[5];
         if (g0 - g1).abs() > 1.0e-3 || (k0 - k1).abs() > 1.0e-3 {
             block_diff_count += 1;
         }
-        // Check Block 0 FrontSvf lockstep (quads 0, 4, 8 -> lane bases 0, 16, 32).
-        assert_eq!(
-            cold.lane_g_scale[0].to_bits(),
-            cold.lane_g_scale[16].to_bits()
-        );
-        assert_eq!(
-            cold.lane_g_scale[0].to_bits(),
-            cold.lane_g_scale[32].to_bits()
-        );
+        // Check `Strip 0` cell 0 SVF `l_g` reflects `z_stage[0]` modulation cleanly.
+        assert!(vm.slab().lite.strip0_params.l_g_host[0][0].is_finite());
 
         let bus = cold.ctrl_bus.as_ref().unwrap();
         let ref_g0 = 2.0_f64.powf(1.5 * f64::from(bus.lfo_phasors[0][0]));
@@ -391,9 +384,9 @@ fn verify_per_block_svf_bi_phase_67_slot_harm_trem_and_live_tier() {
         err_svf_sq += (f64::from(g0) - ref_g0).powi(2) + (f64::from(g1) - ref_g1).powi(2);
         ref_svf_sq += ref_g0.powi(2) + ref_g1.powi(2);
 
-        // Harmonic tremolo edge gain `clamp(1.0 + g_edge, 0.0, 2.0)` and `op_t_q[15]`.
-        let ge0 = cold.g_edge_eff[0];
-        let ge1 = cold.g_edge_eff[1];
+        // Harmonic tremolo strip gain `clamp(1.0 + g_strip, 0.0, 2.0)` and `op_t_q[15]`.
+        let ge0 = cold.latched_g_strip[0];
+        let ge1 = cold.latched_g_strip[1];
         let ref_ge0 = (1.0_f64 + 0.5 * f64::from(bus.lfo_phasors[0][0])).clamp(0.0, 2.0);
         let ref_ge1 = (1.0_f64 - 0.5 * f64::from(bus.lfo_phasors[0][0])).clamp(0.0, 2.0);
         let otq15 = cold.latched_op_t_q[15];

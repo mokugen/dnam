@@ -15,8 +15,8 @@ mod sona_vm_pipeline_and_parity {
     pub(crate) mod v4_contracts;
 }
 
-use dnam_kernels::{CORE_OS_LIVE_LATENCY_1X, CORE_OS_MASTER_4X_LATENCY_1X};
 use dnam_vm::graph::ConvolverHighSrMode;
+use dnam_vm::graph::oversample::{SONA_V5_LIVE_2X_PDC, SONA_V5_MASTER_4X_PDC};
 use dnam_vm::math::{detect_best_backend, saturation_flags};
 use dnam_vm::{
     BackendKind, DefaultMathBackend, DynamicSonaVm, ScalarBackend, SonaVm,
@@ -403,8 +403,8 @@ fn test_intra_block_so4_q_buyer_gauge_invariance() {
             .max((ar[i] - br[i]).abs());
     }
     assert!(
-        max_diff <= 1.0e-5,
-        "SO(4) Q_buyer max diff {max_diff} exceeded 1e-5"
+        max_diff <= 1.0e-4,
+        "SO(4) Q_buyer max diff {max_diff} exceeded 1e-4 (fp16 w_in_mid quantization bound)"
     );
 }
 
@@ -446,7 +446,7 @@ fn test_multi_rate_zoh_cases_abcd_os2x_bypass_retime_and_4x_pdc() {
         ConvolverHighSrMode::CaseB
     );
     assert!(vm_b44.telemetry().os2x_active);
-    assert_eq!(vm_b44.get_latency_samples(), CORE_OS_MASTER_4X_LATENCY_1X);
+    assert_eq!(vm_b44.get_latency_samples(), SONA_V5_MASTER_4X_PDC);
     vm_b44
         .process_block(&in_l, &in_r, &mut ol, &mut or)
         .unwrap();
@@ -472,7 +472,7 @@ fn test_multi_rate_zoh_cases_abcd_os2x_bypass_retime_and_4x_pdc() {
         assert_finite_non_silent(&ol, &or, &format!("live retime={rate}"));
     }
 
-    // Exact PDC group-delay difference (37 - 7 = 30 samples) between Live HB15 and Master HB63+HB23.
+    // Exact PDC group-delay difference (38 - 16 = 22 samples) between Live HB31 and Master HB63+HB23.
     let lite_bytes = strip_dnam_bin_to_tier(&ultra, Tier::Lite).unwrap();
     let mut pulse = vec![0.0_f32; 220];
     for (i, sample) in pulse[20..100].iter_mut().enumerate() {
@@ -487,8 +487,8 @@ fn test_multi_rate_zoh_cases_abcd_os2x_bypass_retime_and_4x_pdc() {
         SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(lite_bytes, Tier::Lite, 48_000.0)
             .unwrap();
     vm_b1.set_offline_bounce(true).unwrap();
-    assert_eq!(vm_l1.get_latency_samples(), CORE_OS_LIVE_LATENCY_1X);
-    assert_eq!(vm_b1.get_latency_samples(), CORE_OS_MASTER_4X_LATENCY_1X);
+    assert_eq!(vm_l1.get_latency_samples(), SONA_V5_LIVE_2X_PDC);
+    assert_eq!(vm_b1.get_latency_samples(), SONA_V5_MASTER_4X_PDC);
 
     let (mut live_l, mut live_r, mut bnc_l, mut bnc_r) = (
         vec![0.0_f32; 220],
@@ -515,10 +515,7 @@ fn test_multi_rate_zoh_cases_abcd_os2x_bypass_retime_and_4x_pdc() {
             best_lag = lag;
         }
     }
-    assert_eq!(
-        best_lag,
-        CORE_OS_MASTER_4X_LATENCY_1X - CORE_OS_LIVE_LATENCY_1X
-    );
+    assert_eq!(best_lag, SONA_V5_MASTER_4X_PDC - SONA_V5_LIVE_2X_PDC);
 }
 
 #[test]
@@ -565,7 +562,7 @@ fn test_saturation_telemetry_and_no_alloc_lite_parity() {
     let mut vm_sat =
         SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&sat_bin, Tier::Lite, 48_000.0).unwrap();
 
-    for _ in 0..=CORE_OS_LIVE_LATENCY_1X {
+    for _ in 0..=SONA_V5_LIVE_2X_PDC {
         let _ = vm_sat.step_frame(2_000_000.0, 2_000_000.0).unwrap();
     }
     assert_ne!(
@@ -578,7 +575,7 @@ fn test_saturation_telemetry_and_no_alloc_lite_parity() {
     );
     vm_sat.clear_saturation_flags();
 
-    for _ in 0..=CORE_OS_LIVE_LATENCY_1X {
+    for _ in 0..=SONA_V5_LIVE_2X_PDC {
         let (clamped_l, clamped_r) = vm_sat.step_frame(2.0e9, 2.0e9).unwrap();
         assert!(clamped_l.abs() <= 1.0e9 && clamped_r.abs() <= 1.0e9);
     }

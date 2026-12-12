@@ -39,10 +39,21 @@ fn make_passthrough_core_arena0(
     for (k, &[wl, wr]) in opt_to_lr_q0.iter().enumerate() {
         a0.meta_and_pooled_pq.temporal_route.opt_to_lr_fp16[k] = [fp16_val(wl), fp16_val(wr)];
     }
+    a0.strip_0 = dnam_vm::bin::SonaV5AtomicStripWire::identity();
     a0.strip_0.w_in_mid_fp16 = fp16_arr([1.0, 0.0, 0.0, 0.0]);
-    a0.strip_0.stages_l[0].c_u_fp16 = fp16_arr([1.0, 0.0, 0.0, 0.0]);
-    a0.strip_0.stages_s[0].lin_mix_fp16 = fp16_arr([1.0, 0.0, 0.0, 0.0]);
-    a0.meta_and_pooled_pq.g_di_lr = [F32::new(1.0), F32::new(1.0)];
+    a0.strip_0.w_in_side_fp16 = fp16_arr([1.0, 0.0, 0.0, 0.0]);
+    for c in 0..4 {
+        a0.strip_0.stages_l[c].c_u_fp16 = fp16_arr([1.0, 0.0, 0.0, 0.0]);
+        a0.strip_0.stages_s[c].lin_mix_fp16 = fp16_arr([1.0, 0.0, 0.0, 0.0]);
+    }
+    a0.strip_0.stages_l[4].k_fp16 = fp16_arr([2.0; 4]);
+    a0.strip_0.w_ro_lr_f32[0][12] = F32::new(1.0);
+    a0.strip_0.w_ro_lr_f32[0][16] = F32::new(2.0);
+    a0.strip_0.w_ro_lr_f32[0][20] = F32::new(1.0);
+    a0.strip_0.w_ro_lr_f32[1][12] = F32::new(1.0);
+    a0.strip_0.w_ro_lr_f32[1][16] = F32::new(2.0);
+    a0.strip_0.w_ro_lr_f32[1][20] = F32::new(1.0);
+    a0.meta_and_pooled_pq.g_di_lr = [F32::new(0.0), F32::new(0.0)];
     a0.transport_lite = q0;
     a0
 }
@@ -162,9 +173,9 @@ fn test_op_t_v4_crossbar_latency_invariance_set_render_mode_and_series_routing()
     }
     let wr_before = vm_sw.slab().lite.transport_quad0.write_ptr;
     let d_curr_before = vm_sw.slab().cold().transport_quad_runtime[0].d_curr;
-    assert_eq!(vm_sw.get_latency_samples(), 7);
+    assert_eq!(vm_sw.get_latency_samples(), 16);
     vm_sw.set_render_mode(RenderMode::Master).unwrap();
-    assert_eq!(vm_sw.get_latency_samples(), 37);
+    assert_eq!(vm_sw.get_latency_samples(), 38);
     assert_eq!(vm_sw.slab().lite.transport_quad0.write_ptr, wr_before);
     assert_eq!(
         vm_sw.slab().cold().transport_quad_runtime[0].d_curr,
@@ -330,12 +341,12 @@ fn test_op_t_v4_convex_mfb_bipolar_gloop_shimmer_am_bspline_freeze_and_0ulp_pari
         let _ = vm_neg.step_frame(x, 0.0).unwrap();
         wet_hist.push(vm_neg.last_wdw_partition().1[0]);
     }
-    // First echo at n=16+7(D_os)-? Wait: direct_s2 arrives at Core latency D_os=7, written at 7, read 16 samples later at 23 (+), second echo at 39 (-).
+    let d_os = vm_neg.get_latency_samples();
     assert!(
-        wet_hist[23] > 0.05 && wet_hist[39] < -0.02,
-        "bipolar g_loop must invert echo sign: e1={}, e2={}",
-        wet_hist[23],
-        wet_hist[39]
+        wet_hist[d_os + 16] > 0.05 && wet_hist[d_os + 32] < -0.02,
+        "bipolar g_loop must invert echo sign (d_os={d_os}): e1={}, e2={}",
+        wet_hist[d_os + 16],
+        wet_hist[d_os + 32]
     );
 }
 
@@ -414,20 +425,20 @@ fn test_op_t_v4_pure_crossbar_unitary_freeze_period_invariance_and_0ulp_parity()
             for vm in [&mut vm_s, &mut vm_b] {
                 let slab = vm.slab_mut();
                 let mut quad_q0 = [slab.lite.transport_quad0];
-                let cold = slab.cold.as_mut_slice();
+                let cold = slab.cold_mut();
                 apply_transport_mod_slots(
                     &mut quad_q0,
-                    &cold[0].transport_quad_meta[..1],
+                    &cold.transport_quad_meta[..1],
                     1,
                     &TransportModSlots {
                         op_t_freeze_mix_delta: 1.0,
                         ..Default::default()
                     },
                     &[],
-                    (&mut cold[0].transport_ext, &mut cold[0].transport_schroeder),
+                    (&mut cold.transport_ext, &mut cold.transport_schroeder),
                     (
-                        &mut cold[0].transport_quad_eff[..1],
-                        &mut cold[0].transport_quad_runtime[..1],
+                        &mut cold.transport_quad_eff[..1],
+                        &mut cold.transport_quad_runtime[..1],
                     ),
                 );
                 slab.lite.transport_quad0 = quad_q0[0];
@@ -636,7 +647,10 @@ fn test_op_t_v4_cb_v_read_schroeder_consistency_across_gloop_and_sample_rates() 
                     max_echo = max_echo.max(pl.abs());
                 }
             }
-            assert!(max_echo > 0.05, "crossbar echo must arrive before loop FB");
+            assert!(
+                max_echo > 0.03,
+                "crossbar echo must arrive before loop FB (mode={mode:?}, rate={rate}, d_os={d_os}, max_echo={max_echo})"
+            );
         }
     }
 

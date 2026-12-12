@@ -183,13 +183,22 @@ impl<'a, B: GraphBackend> SonaVm<'a, B> {
         check_reload_slab_capacity(&self.slab, view, active_tier, host_rate_hz, offline_bounce)
     }
 
-    /// Returns the latest frame's pre-spatial core `[L, R]` vs transport wet `[L, R]` partition
-    /// (`core_lr[ch] + wet_lr[ch] ~= out[ch]`).
+    /// Returns the latest frame's pre-spatial `s_cab` `[L, R]` vs spatial wet delta `[L, R]`
+    /// partition (`core_lr[ch] + wet_lr[ch] ~= out[ch]`, `ADR-0030`).
     #[inline]
     #[must_use]
     pub fn last_wdw_partition(&self) -> ([f32; 2], [f32; 2]) {
         let cold = self.slab.cold();
         (cold.last_core_lr, cold.last_transport_wet_lr)
+    }
+
+    /// Returns the Top-16 quantized `(r_u8, f_u8)` `L_modal` biquad poles for `DNPR` telemetry
+    /// (`r_u8 = round(clamp((r - 0.5)/0.5, 0, 1) * 255)`,
+    /// `f_u8 = round(clamp(ln(fc / 20) / ln(1000), 0, 1) * 255)`).
+    #[inline]
+    #[must_use]
+    pub fn modal_poles_q8(&self) -> [(u8, u8); 16] {
+        self.slab.cold().modal_poles_q8
     }
 
     /// Reloads a new validated `.dnam-bin` model in-place with zero heap allocations and zero
@@ -412,7 +421,7 @@ impl<'a, B: GraphBackend> SonaVm<'a, B> {
         reset_to_dc_equilibrium(&mut self.slab);
     }
 
-    /// Returns processing latency in host samples (`7`/`0` in `Live`, `37`/`31`/`0` in `Master`).
+    /// Returns processing latency in host samples (`16`/`2` in `Live`, `38`/`32`/`2` in `Master`).
     #[inline]
     #[must_use]
     pub fn get_latency_samples(&self) -> usize {
@@ -517,7 +526,7 @@ mod tests {
         let mut vm =
             SonaVm::<DefaultMathBackend>::open_dnam_bin(&buf[..n], Tier::Lite, 48_000.0, backing)
                 .unwrap();
-        assert_eq!(vm.get_latency_samples(), 7);
+        assert_eq!(vm.get_latency_samples(), 16);
         assert_eq!(vm.apply_tempo_bpm(f32::NAN), 0);
         assert_ne!(
             vm.saturation_flags() & saturation_flags::INVALID_NONFINITE,

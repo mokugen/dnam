@@ -7,7 +7,9 @@
 
 use crate::control::ControlClampDescriptor;
 use crate::control::gra::{GRA_MAX_XI, canonicalize_zero_f32};
-use crate::graph::sensory::CONTROL_BUS_ENV_MAX;
+
+/// Maximum clamped envelope coordinate forwarded into `ControlBus` `q_env[0..4]`.
+const CONTROL_BUS_ENV_MAX: f32 = 4.0;
 use crate::math::{
     IEEE754_F32_ABS_MASK, IEEE754_F32_SIGN_MASK, MAX_ROTOR_ANGLE_F32_BITS, MathBackend,
     Q0_192Phase, clamp_finite_f32, exp2_signed_oct_f32, flush_subnormal_f32_bits,

@@ -127,12 +127,12 @@ fn test_retime_384k_and_failure_atomic_offline_bounce_192k() {
         .unwrap();
     assert_finite_non_silent(&ol, &or, "SonaVm retime 384k");
 
-    // 192 kHz Master oversampling activates 2x core (384 kHz) with PDC = 31 and HighSrKaiser.
+    // 192 kHz Master oversampling activates 2x core (384 kHz) with PDC = 32 and HighSrKaiser.
     let mut vm_192 =
         SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&ultra, Tier::Ultra, 192_000.0).unwrap();
     vm_192.set_offline_bounce(true).unwrap();
     assert_eq!(vm_192.slab().cold().render_mode, RenderMode::Master);
-    assert_eq!(vm_192.get_latency_samples(), 31);
+    assert_eq!(vm_192.get_latency_samples(), 32);
     assert_eq!(
         vm_192.slab().cold().convolver_fir_ext.mode(),
         ConvolverHighSrMode::HighSrKaiser
@@ -159,7 +159,7 @@ fn test_retime_384k_and_failure_atomic_offline_bounce_192k() {
         Err(VmError::InvalidSampleRate)
     );
     assert_eq!(vm_fail.slab().cold().render_mode, RenderMode::Live);
-    assert_eq!(vm_fail.get_latency_samples(), 7);
+    assert_eq!(vm_fail.get_latency_samples(), 16);
     assert_eq!(
         vm_fail.slab().cold().convolver_fir_ext.mode(),
         ConvolverHighSrMode::HighSrKaiser
@@ -185,7 +185,7 @@ fn test_retime_384k_and_failure_atomic_offline_bounce_192k() {
         Err(VmError::InvalidSampleRate)
     );
     assert!(!dyn_fail.telemetry().offline_bounce);
-    assert_eq!(dyn_fail.telemetry().latency_samples, 7);
+    assert_eq!(dyn_fail.telemetry().latency_samples, 16);
 }
 
 /// verify[dsp.crossbar.top-of-frame]
@@ -201,19 +201,16 @@ fn test_unconditional_opp_and_phasor_stepping_across_tier_switch() {
     vm.process_block(&in_l, &in_r, &mut ol, &mut or).unwrap();
     assert_finite_non_silent(&ol, &or, "zero-crossbar Lite audio");
     let lite_phases = vm.slab().lite.phasors.phase;
-    let lite_hilbert = vm.slab().lite.hilbert;
-    let lite_t1 = vm.slab().lite.t1;
-    let last_iq = vm.slab().cold().last_op_p_iq_lr;
-    let last_feat = vm.slab().cold().last_op_p_feat;
+    let lite_hilbert = vm.slab().lite.pooled_p.hilbert;
+    let lite_t1 = vm.slab().lite.pooled_p.t1_plus;
     assert_ne!(lite_phases, [0_u32; 4]);
-    assert!(last_iq.iter().any(|&v| v.abs() > 1.0e-6));
-    assert!(last_feat.iter().any(|&v| v.abs() > 1.0e-6));
+    assert_ne!(lite_t1, dnam_kernels::T1PlusKernel::default());
 
     // Switch Lite -> Full: native f_s_core Hilbert/T1+ and phasors preserve across tier switches.
     vm.switch_tier(Tier::Full).unwrap();
-    assert_eq!(vm.slab().lite.hilbert, lite_hilbert);
+    assert_eq!(vm.slab().lite.pooled_p.hilbert, lite_hilbert);
     assert_eq!(vm.slab().lite.phasors.phase, lite_phases);
-    assert_eq!(vm.slab().lite.t1, lite_t1);
+    assert_eq!(vm.slab().lite.pooled_p.t1_plus, lite_t1);
     vm.process_block(&in_l, &in_r, &mut ol, &mut or).unwrap();
     assert_ne!(vm.slab().lite.phasors.phase, lite_phases);
 }
@@ -339,7 +336,7 @@ fn test_mid_window_ctrl_dirty_waits_for_3khz_boundary_with_zero_ulp_chunk_parity
         .stage_targets;
     let psi_5 = vm_step.slab().lite.transport_quad0.current_psi;
     let gloop_5 = vm_step.slab().lite.transport_quad0.g_loop;
-    let oct_5 = vm_step.slab().cold().kautz_slew.prev_oct;
+    let oct_5 = vm_step.slab().cold().l_modal_meta.last_oct_mod;
 
     // Mid-window writes at frame 5 (ctrl_sub_counter == 5) must defer until the 3 kHz boundary.
     vm_step
@@ -373,7 +370,7 @@ fn test_mid_window_ctrl_dirty_waits_for_3khz_boundary_with_zero_ulp_chunk_parity
             gloop_5.to_bits()
         );
         assert_eq!(
-            vm_step.slab().cold().kautz_slew.prev_oct.to_bits(),
+            vm_step.slab().cold().l_modal_meta.last_oct_mod.to_bits(),
             oct_5.to_bits()
         );
     }
@@ -659,14 +656,13 @@ fn test_wdw_partition_tier_switch_crossfade_parity() {
 
 #[test]
 fn test_wdw_partition_4x_bounce_dirac_pdc_and_sinusoid_parity() {
-    use dnam_kernels::CORE_OS_MASTER_4X_LATENCY_1X;
-    use dnam_vm::graph::oversample::CoreOversamplerMasterCold;
+    use dnam_vm::graph::oversample::{CoreOversamplerMasterCold, SONA_V5_MASTER_4X_PDC};
 
     let bin = build_wdw_core_conv_transport_multi_tier_bin(true);
     let mut vm =
         SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin, Tier::Lite, 48_000.0).unwrap();
     vm.set_offline_bounce(true).unwrap();
-    assert_eq!(vm.get_latency_samples(), CORE_OS_MASTER_4X_LATENCY_1X);
+    assert_eq!(vm.get_latency_samples(), SONA_V5_MASTER_4X_PDC);
 
     let mut os_ref = CoreOversamplerMasterCold::new();
     let mut dirac_ref = [0.0_f32; 96];
@@ -679,9 +675,8 @@ fn test_wdw_partition_4x_bounce_dirac_pdc_and_sinusoid_parity() {
         } else {
             (0.0, 0.0)
         };
-        let up_ref = os_ref.upsample_1x_to_4x(in_l, in_r);
-        let sub4 = up_ref.map(|[l, r]| [l, r, 0.0, 0.0]);
-        dirac_ref[n] = os_ref.downsample_4x_to_1x::<DefaultMathBackend>(sub4)[0];
+        let up_ref = os_ref.fir_2ch.upsample_1x_to_4x(in_l, in_r);
+        dirac_ref[n] = os_ref.fir_2ch.downsample_4x_to_1x(up_ref)[0];
 
         let (ol, or) = vm.step_frame(in_l, in_r).unwrap();
         let (core_lr, wet_lr) = vm.last_wdw_partition();
@@ -709,7 +704,7 @@ fn test_wdw_partition_4x_bounce_dirac_pdc_and_sinusoid_parity() {
         .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
         .map(|(idx, _)| idx)
         .unwrap();
-    assert_eq!(ref_peak_idx, CORE_OS_MASTER_4X_LATENCY_1X);
+    assert_eq!(ref_peak_idx + 1, SONA_V5_MASTER_4X_PDC);
 
     let (core_peak_idx, core_peak) = core_l_hist
         .iter()

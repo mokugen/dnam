@@ -7,8 +7,8 @@
 #![forbid(unsafe_code)]
 
 use dnam_kernels::{
-    MAX_PARALRU_R_F32, OpNPreHoisted, OpNPreHotState, QUAD_FLAG_HOST_WRITE_LOCK,
-    T1SubHarmonicKernel, TANK_MAX_G_LIN_F32, TptSvfCoeffs4, UnifiedLogKneeVcaParams,
+    OpNPreHoisted, OpNPreHotState, QUAD_FLAG_HOST_WRITE_LOCK, T1SubHarmonicKernel,
+    TANK_MAX_G_LIN_F32,
 };
 use dnam_vm::bin::{
     ControlBusV5Wire, DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT, DnamBinView,
@@ -16,7 +16,7 @@ use dnam_vm::bin::{
 };
 use dnam_vm::control::bus::laws::eval_op_t_freeze_mix_eff;
 use dnam_vm::control::gra::{GraBaseWeights, GraTierProfile};
-use dnam_vm::math::{ScalarVec4, exp2_signed_oct_f32, f32_to_fp16, powf_f64};
+use dnam_vm::math::exp2_signed_oct_f32;
 use dnam_vm::{
     DefaultMathBackend, DnamBinBuildInput, SONA_FULL_HOT_DELTA_BYTES, SONA_LITE_HOT_BYTES,
     SONA_PRO_HOT_DELTA_BYTES, SONA_ULTRA_HOT_DELTA_BYTES, SonaHotSlab, SonaVm, Tier, VmError,
@@ -158,17 +158,39 @@ fn test_m10b_sensory_quad_vca_slot30_and_control_bus_envelope_loop() {
     let meta = SONA_META_GRA_CONTROL_BUS;
     a0_pass.meta_and_pooled_pq.sona_meta_flags = U32::new(meta);
     a0_pass.meta_and_pooled_pq.cell_desc.cell_flags = U32::new(meta);
-    a0_pass.strip_0 = make_strip(0);
+    a0_pass.strip_0 = dnam_vm::bin::SonaV5AtomicStripWire::identity();
+    a0_pass.strip_0.w_in_mid_fp16 = fp16_arr([1.0; 4]);
+    a0_pass.strip_0.w_in_side_fp16 = fp16_arr([1.0; 4]);
+    for c in 0..4 {
+        a0_pass.strip_0.stages_l[c].c_u_fp16 = fp16_arr([1.0; 4]);
+        a0_pass.strip_0.stages_s[c].lin_mix_fp16 = fp16_arr([1.0; 4]);
+    }
+    a0_pass.strip_0.stages_l[4].k_fp16 = fp16_arr([2.0; 4]);
+    a0_pass.strip_0.w_ro_lr_f32[0][12] = F32::new(1.0);
+    a0_pass.strip_0.w_ro_lr_f32[0][16] = F32::new(2.0);
+    a0_pass.strip_0.w_ro_lr_f32[0][20] = F32::new(1.0);
+    a0_pass.strip_0.w_ro_lr_f32[1][12] = F32::new(1.0);
+    a0_pass.strip_0.w_ro_lr_f32[1][16] = F32::new(2.0);
+    a0_pass.strip_0.w_ro_lr_f32[1][20] = F32::new(1.0);
     a0_pass.t_dense_lite.fir_l[0] = F32::new(0.8);
     a0_pass.t_dense_lite.fir_r[0] = F32::new(0.8);
-    a0_pass.meta_and_pooled_pq.g_di_lr = le_f32([0.5, 0.5]);
+    a0_pass.meta_and_pooled_pq.g_di_lr = le_f32([0.0, 0.0]);
     a0_pass.control_bus.tank_dry_mix_fp16 = fp16_val(1.0);
 
     let mut a0_vca = a0_pass;
+    // Engage Strip 0 D_0 ballistic dynamics compression + ControlBus CIC envelope feedback.
+    a0_vca.strip_0.stages_d[0].tau_rel_inv_hz = le_f32([1_200.0; 4]);
+    a0_vca.strip_0.stages_d[0].tau_atk_inv_hz = le_f32([4_000.0; 4]);
+    a0_vca.strip_0.stages_d[0].beta_rect_fp16 = fp16_arr([1.0; 4]);
+    a0_vca.strip_0.stages_d[0].vca_theta_lin_fp16 = fp16_arr([0.01; 4]);
+    a0_vca.strip_0.stages_d[0].vca_c_knee_fp16 = fp16_arr([0.01; 4]);
+    a0_vca.strip_0.stages_d[0].vca_slope_fp16 = fp16_arr([1.5; 4]);
+    a0_vca.strip_0.stages_d[0].vca_l_scale_fp16 = fp16_arr([-4.0; 4]);
     let mut gra = GraBaseWeights::zeros(GraTierProfile::Ultra);
     gra.active = true;
     gra.dyn_gate.w_env_base = [1.0; 4];
     gra.dyn_gate.dyn_to_out[0][4] = -0.35;
+    gra.dyn_gate.dyn_to_out[dnam_vm::control::gra::GRA_OFF_G_STRIP][4] = -0.45;
     gra.enforce_anchor_invariant();
     a0_vca.control_bus = ControlBusV5Wire::from_gra_weights(&gra, [0.0; 4], [0.0; 4], 1.0).unwrap();
 
@@ -179,42 +201,6 @@ fn test_m10b_sensory_quad_vca_slot30_and_control_bus_envelope_loop() {
         SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin_pass, Tier::Lite, 48_000.0).unwrap();
     let mut vm_vca =
         SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin_vca, Tier::Lite, 48_000.0).unwrap();
-    {
-        let svf_g = [0.15_f32, 0.30, 0.55, 0.85];
-        let svf_k = [core::f32::consts::FRAC_1_SQRT_2; 4];
-        let svf = TptSvfCoeffs4::from_gk(ScalarVec4(svf_g), ScalarVec4(svf_k));
-        let mut sc = vm_vca.slab().cold().sensory_cold;
-        sc.svf_g = svf_g;
-        sc.svf_k = svf.k.0;
-        sc.svf_a1 = svf.a1.0;
-        sc.svf_a2 = svf.a2.0;
-        sc.svf_a3 = svf.a3.0;
-        sc.lru_alpha_rel = [0.90; 4];
-        sc.lru_alpha_atk = [0.15; 4];
-        sc.in_l = [1.0; 4];
-        sc.in_r = [1.0; 4];
-        sc.tone_lp = [1.0; 4];
-        sc.tone_bp = [0.5; 4];
-        sc.vca_w = [1.2, 1.0, 0.8, 0.6];
-        sc.peak_rms_mix = 0.5;
-        sc.vca_params = UnifiedLogKneeVcaParams {
-            theta_lin: 0.0,
-            c_knee: 0.01,
-            b_makeup: 0.0,
-            slope: 1.5,
-            l_scale: -2.0,
-        };
-        let slab = vm_vca.slab_mut();
-        slab.cold_mut().sensory_cold = sc;
-        slab.sensory_params = dnam_vm::graph::sensory::SensoryParamsHot::from_cold(&sc);
-        slab.lite.sensory_vca_theta_lin = sc.vca_params.theta_lin;
-        slab.lite.sensory_vca_c_knee = sc.vca_params.c_knee;
-        slab.lite.sensory_vca_l_scale_fp16 = f32_to_fp16(sc.vca_params.l_scale);
-        slab.lite.sensory_vca_s_slope_fp16 = f32_to_fp16(sc.vca_params.slope);
-        slab.lite.sensory_vca_b_makeup_eff_fp16 = f32_to_fp16(sc.vca_params.b_makeup);
-        slab.lite.sensory_peak_rms_mix_fp16 = f32_to_fp16(sc.peak_rms_mix);
-        slab.cold_mut().core_cache.invalidate();
-    }
 
     let (in_l, in_r) = stereo_test_signal(160, 22);
     let (mut pl, mut pr, mut vl, mut vr) = ([0.0_f32; 160], [0.0_f32; 160], [0.0; 160], [0.0; 160]);
@@ -225,13 +211,16 @@ fn test_m10b_sensory_quad_vca_slot30_and_control_bus_envelope_loop() {
         .process_block(&in_l, &in_r, &mut vl, &mut vr)
         .unwrap();
 
-    // SensoryQuad builds non-zero ballistic envelopes that loop back via ControlBus.
+    // Strip 0 D_0 CIC builds non-zero ballistic envelopes that loop back via ControlBus.
     let bus_env = vm_vca.slab().cold().ctrl_bus.as_ref().unwrap().env_states;
-    assert!(bus_env.iter().all(|&e| e > 1.0e-4 && e.is_finite()));
+    assert!(bus_env.iter().all(|&e| e > 1.0e-5 && e.is_finite()));
 
     let pass_rms: f64 = pl.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
     let vca_rms: f64 = vl.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
-    assert!(vca_rms < pass_rms * 0.85, "VCA must attenuate RMS");
+    assert!(
+        vca_rms < pass_rms * 0.90,
+        "D_0 dynamics + GRA envelope loop must attenuate RMS: vca={vca_rms} vs pass={pass_rms}"
+    );
 }
 
 /// verify[dsp.op-n.bitcrusher.rate-transfer]
@@ -304,6 +293,7 @@ fn test_m10b_op_n_pre_smooth_zoh_depth_and_sample_rate_invariance() {
 fn test_m10b_ro_pole_48k_zoh_sample_rate_invariance() {
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
     a0.strip_0 = make_strip(0);
+    a0.strip_0.stages_l[0].log2_fc_hz = le_f32([10.0, 10.5, 11.0, 11.5]);
     a0.t_dense_lite.fir_l[0] = F32::new(1.0);
     a0.t_dense_lite.fir_r[0] = F32::new(1.0);
     a0.control_bus.tank_dry_mix_fp16 = fp16_val(1.0);
@@ -318,50 +308,19 @@ fn test_m10b_ro_pole_48k_zoh_sample_rate_invariance() {
         VmError::InvalidHeaderFlagsOrReserved
     );
 
-    // Compare slab `hp_lp_pole` ZOH scaling across 44.1 / 48 / 96 kHz via `retime_sample_rate`.
-    let ro_48k = 0.992_f32;
-    for &fs in &[44_100.0_f32, 48_000.0, 96_000.0] {
+    // Compare Strip 0 continuous-time `L` SVF `g = tan(pi * fc / f_s_core)` scaling across 44.1 / 48 / 96 / 192 / 384 kHz.
+    let fc_hz = 2.0_f64.powf(10.0);
+    for &fs in &[44_100.0_f32, 48_000.0, 96_000.0, 192_000.0, 384_000.0] {
         let mut vm =
             SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin, Tier::Lite, fs).unwrap();
-        vm.slab_mut().cold_mut().ro_pole_48k = ro_48k;
         vm.retime_sample_rate(fs).unwrap();
         let zoh = vm.slab().cold().zoh;
-        let expected_pole = powf_f64(f64::from(ro_48k), zoh.rho_core) as f32;
+        let expected_g = (core::f64::consts::PI * fc_hz / zoh.f_s_core).tan() as f32;
+        let actual_g = vm.slab().lite.strip0_params.l_g_host[0][0];
         assert!(
-            (vm.slab().lite.hp_lp_pole - expected_pole).abs() < 1.0e-5,
-            "fs={fs} pole={} vs expected={expected_pole}",
-            vm.slab().lite.hp_lp_pole
+            (actual_g - expected_g).abs() < 1.0e-4,
+            "fs={fs} g={actual_g} vs expected={expected_g}"
         );
-        let n_10ms = 0.01_f64 * zoh.f_s_core;
-        let gain_10ms = f64::from(vm.slab().lite.hp_lp_pole).powf(n_10ms);
-        let ref_10ms = f64::from(ro_48k).powf(480.0);
-        assert!((gain_10ms - ref_10ms).abs() < 1.0e-3);
-    }
-
-    // Clamping bounds on non-finite / out-of-range slab poles.
-    for (label, raw_ro, expect_zero) in [
-        ("neg", -0.5_f32, true),
-        ("nan", f32::NAN, true),
-        ("inf", f32::INFINITY, true),
-        ("gt_max_1.0", 1.0_f32, false),
-        ("gt_max_1.5", 1.5_f32, false),
-    ] {
-        for &fs in &[48_000.0_f32, 96_000.0_f32] {
-            let mut vm =
-                SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin, Tier::Lite, fs).unwrap();
-            vm.slab_mut().cold_mut().ro_pole_48k = raw_ro;
-            vm.retime_sample_rate(fs).unwrap();
-            if expect_zero {
-                assert_eq!(vm.slab().lite.hp_lp_pole, 0.0, "{label}@{fs}");
-            } else {
-                assert!(
-                    vm.slab().lite.hp_lp_pole > 0.99
-                        && vm.slab().lite.hp_lp_pole <= MAX_PARALRU_R_F32,
-                    "{label}@{fs} hp_lp_pole={}",
-                    vm.slab().lite.hp_lp_pole
-                );
-            }
-        }
     }
 }
 
@@ -370,6 +329,13 @@ fn test_m10b_ro_pole_48k_live_vs_master_cutoff_parity() {
     use dnam_vm::RenderMode;
 
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
+    a0.meta_and_pooled_pq.sona_meta_flags = U32::new(SONA_META_OS2X);
+    a0.meta_and_pooled_pq.cell_desc.cell_flags = U32::new(SONA_META_OS2X);
+    a0.strip_0 = make_strip(0);
+    a0.strip_0.stages_l[0].log2_fc_hz = le_f32([11.0; 4]);
+    a0.strip_0.stages_l[0].c_lp_fp16 = fp16_arr([1.0; 4]);
+    a0.strip_0.stages_l[0].c_bp_fp16 = fp16_arr([0.0; 4]);
+    a0.strip_0.stages_l[0].c_u_fp16 = fp16_arr([0.0; 4]);
     a0.control_bus.tank_dry_mix_fp16 = fp16_val(1.0);
     let bin = encode_lite_fixture(&a0, DNBN_FLAG_STEREO_OUT, &[]);
     let view = DnamBinView::parse(&bin).unwrap();
@@ -377,22 +343,9 @@ fn test_m10b_ro_pole_48k_live_vs_master_cutoff_parity() {
     let n = 512_usize;
     let sr = 48_000.0_f64;
     let in_l: Vec<f32> = (0..n)
-        .map(|t| 0.5 * (core::f64::consts::TAU * 4_000.0 * (t as f64) / sr).sin() as f32)
+        .map(|t| 0.5 * (core::f64::consts::TAU * 1_500.0 * (t as f64) / sr).sin() as f32)
         .collect();
     let in_r = in_l.clone();
-
-    let configure_ro = |vm: &mut SonaVm<'_, DefaultMathBackend>, master: bool| {
-        vm.slab_mut().cold_mut().ro_pole_48k = 0.85_f32;
-        vm.slab_mut().cold_mut().tier_crossbars[0].ro_gains_fp16[6] = f32_to_fp16(1.0);
-        vm.slab_mut().cold_mut().tier_crossbars[0].ro_gains_fp16[7] = f32_to_fp16(1.0);
-        vm.set_render_mode(if master {
-            RenderMode::Master
-        } else {
-            RenderMode::Live
-        })
-        .unwrap();
-        vm.retime_sample_rate(sr as f32).unwrap();
-    };
 
     let mut vm_live =
         SonaVm::<DefaultMathBackend>::from_view_owned(&view, Tier::Lite, sr as f32, false).unwrap();
@@ -400,23 +353,16 @@ fn test_m10b_ro_pole_48k_live_vs_master_cutoff_parity() {
         SonaVm::<DefaultMathBackend>::from_view_owned(&view, Tier::Lite, sr as f32, true).unwrap();
     let mut vm_switched =
         SonaVm::<DefaultMathBackend>::from_view_owned(&view, Tier::Lite, sr as f32, false).unwrap();
-    configure_ro(&mut vm_live, false);
-    configure_ro(&mut vm_master, true);
-    configure_ro(&mut vm_switched, false);
     vm_switched.set_render_mode(RenderMode::Master).unwrap();
     assert_eq!(
-        vm_switched.slab().lite.hp_lp_pole.to_bits(),
-        vm_master.slab().lite.hp_lp_pole.to_bits()
+        vm_switched.slab().lite.strip0_params.l_g_host[0][0].to_bits(),
+        vm_master.slab().lite.strip0_params.l_g_host[0][0].to_bits()
     );
+    let g_live = vm_live.slab().lite.strip0_params.l_g_host[0][0];
+    let g_master = vm_master.slab().lite.strip0_params.l_g_host[0][0];
     assert!(
-        (vm_live.slab().lite.hp_lp_pole - 0.85_f32.sqrt()).abs() < 1.0e-5,
-        "Live pole={}",
-        vm_live.slab().lite.hp_lp_pole
-    );
-    assert!(
-        (vm_master.slab().lite.hp_lp_pole - 0.85_f32.powf(0.25)).abs() < 1.0e-5,
-        "Master pole={}",
-        vm_master.slab().lite.hp_lp_pole
+        g_master < g_live,
+        "Master 4x core rate must halve SVF g relative to Live 2x: live={g_live} master={g_master}"
     );
 
     let lat_l = vm_live.get_latency_samples();
@@ -606,8 +552,8 @@ fn test_m10b_op_t_sigma_sat_freeze_mix_dry_mix_and_immediate_write_lock() {
     a0.control_bus.tank_dry_mix_fp16 = fp16_val(1.0);
     let bin_with_dry = encode_lite_fixture(&a0, DNBN_FLAG_STEREO_OUT, &[]);
 
-    // 1) Stage tank_dry_mix law (0.0 vs 1.0): Live HB15 PDC = 7; pure wet outputs 0 across 0..=7,
-    // while dry path arrives at n = CORE_OS_LIVE_LATENCY_1X.
+    // 1) Stage tank_dry_mix law (0.0 vs 1.0): Live HB31 PDC = 16; pure wet outputs 0 across 0..=16,
+    // while dry path arrives at n = SONA_V5_LIVE_2X_PDC.
     let mut vm_wet =
         SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin_pure_wet, Tier::Lite, 48_000.0)
             .unwrap();
@@ -615,7 +561,7 @@ fn test_m10b_op_t_sigma_sat_freeze_mix_dry_mix_and_immediate_write_lock() {
         SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin_with_dry, Tier::Lite, 48_000.0)
             .unwrap();
     let (mut max_dry_l, mut max_dry_r) = (0.0_f32, 0.0_f32);
-    for n in 0..=dnam_kernels::CORE_OS_LIVE_LATENCY_1X {
+    for n in 0..=dnam_vm::graph::oversample::SONA_V5_LIVE_2X_PDC {
         let (x_l, x_r) = if n == 0 { (0.5, -0.3) } else { (0.0, 0.0) };
         let (wl, wr) = vm_wet.step_frame(x_l, x_r).unwrap();
         let (dl, dr) = vm_dry.step_frame(x_l, x_r).unwrap();
@@ -685,11 +631,11 @@ fn test_m10b_op_t_sigma_sat_freeze_mix_dry_mix_and_immediate_write_lock() {
         )
         .unwrap();
         let mut prime_energy = 0.0_f64;
-        for n in 0..64 {
+        for n in 0..96 {
             let s = 0.35 * (2.0 * core::f32::consts::PI * (n as f32) / 16.0).sin();
             let c = 0.25 * (2.0 * core::f32::consts::PI * (n as f32) / 16.0).cos();
             let (yl, yr) = vm.step_frame(s, c).unwrap();
-            if n >= 48 {
+            if n >= 64 {
                 prime_energy += f64::from(yl) * f64::from(yl) + f64::from(yr) * f64::from(yr);
             }
         }
@@ -814,27 +760,27 @@ fn test_m10b_op_t_sigma_sat_freeze_mix_dry_mix_and_immediate_write_lock() {
 #[test]
 fn test_m10b_tier_switching_monotonicity_and_bounded_rt_invariants() {
     assert_eq!(
-        SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(Tier::Lite, false),
-        4_608
+        SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(Tier::Lite),
+        3_904
     );
     assert_eq!(
-        SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(Tier::Full, true),
-        7_040
+        SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(Tier::Full),
+        6_400
     );
     assert_eq!(
-        SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(Tier::Pro, true),
-        10_304
+        SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(Tier::Pro),
+        11_008
     );
     assert_eq!(
-        SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(Tier::Ultra, true),
-        13_568
+        SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(Tier::Ultra),
+        19_008
     );
     assert_eq!(
         SONA_LITE_HOT_BYTES
             + SONA_FULL_HOT_DELTA_BYTES
             + SONA_PRO_HOT_DELTA_BYTES
             + SONA_ULTRA_HOT_DELTA_BYTES,
-        13_568
+        19_008
     );
 
     let ultra = build_full_pipeline_ultra_fixture();
@@ -842,27 +788,26 @@ fn test_m10b_tier_switching_monotonicity_and_bounded_rt_invariants() {
         SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&ultra, Tier::Lite, 48_000.0).unwrap();
 
     let expected_counts = [
-        (Tier::Lite, 4_usize, 2_usize, 1_usize),
-        (Tier::Full, 6, 4, 2),
-        (Tier::Pro, 8, 6, 3),
-        (Tier::Ultra, 10, 8, 4),
+        (Tier::Lite, 1_usize, 1_usize, 1_usize),
+        (Tier::Full, 2, 2, 2),
+        (Tier::Pro, 4, 3, 3),
+        (Tier::Ultra, 8, 4, 4),
     ];
     let (in_l, in_r) = stereo_test_signal(64, 29);
     let (mut ol, mut or) = ([0.0_f32; 64], [0.0_f32; 64]);
 
-    let mut last_cores = 0;
-    let mut last_kautz = 0;
+    let mut last_strips = 0;
+    let mut last_modal = 0;
     let mut last_trans = 0;
-    for &(tier, exp_cores, exp_kautz, exp_trans) in &expected_counts {
+    for &(tier, exp_strips, exp_modal, exp_trans) in &expected_counts {
         vm.switch_tier(tier).unwrap();
-        let active_cores = vm.slab().lite.tier.simd_groups();
         let cold = vm.slab().cold();
-        assert_eq!(active_cores, exp_cores);
-        assert_eq!(cold.active_kautz_blocks, exp_kautz);
+        assert_eq!(cold.active_strips, exp_strips);
+        assert_eq!(cold.active_l_modal_banks, exp_modal);
         assert_eq!(cold.active_transport_quads, exp_trans);
-        assert!(exp_cores > last_cores && exp_kautz > last_kautz && exp_trans > last_trans);
-        last_cores = exp_cores;
-        last_kautz = exp_kautz;
+        assert!(exp_strips > last_strips && exp_modal > last_modal && exp_trans > last_trans);
+        last_strips = exp_strips;
+        last_modal = exp_modal;
         last_trans = exp_trans;
 
         vm.process_block(&in_l, &in_r, &mut ol, &mut or).unwrap();

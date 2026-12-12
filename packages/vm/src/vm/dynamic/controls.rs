@@ -568,6 +568,29 @@ impl DynamicSonaVm {
         }
     }
 
+    /// Returns Top-16 quantized `(r_u8, f_u8)` `L_modal` biquad poles for `DNPR` telemetry.
+    #[inline(never)]
+    #[must_use]
+    pub fn modal_poles_q8(&self) -> [(u8, u8); 16] {
+        match self {
+            Self::Scalar(vm) => vm.modal_poles_q8(),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmNeon(vm) => vm.modal_poles_q8(),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmSve2(vm) => vm.modal_poles_q8(),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmSme(vm) => vm.modal_poles_q8(),
+            #[cfg(target_arch = "x86_64")]
+            Self::X86Sse2(vm) => vm.modal_poles_q8(),
+            #[cfg(target_arch = "x86_64")]
+            Self::X86Sse42(vm) => vm.modal_poles_q8(),
+            #[cfg(target_arch = "x86_64")]
+            Self::X86Avx2Fma(vm) => vm.modal_poles_q8(),
+            #[cfg(target_arch = "wasm32")]
+            Self::WasmSimd128(vm) => vm.modal_poles_q8(),
+        }
+    }
+
     /// Returns a snapshot of active tier, OS mode, lock bits, latency, and telemetry flags.
     #[inline(never)]
     #[must_use]

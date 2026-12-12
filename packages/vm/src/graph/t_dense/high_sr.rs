@@ -18,9 +18,7 @@ pub use sub48k::GAIN_BOUNDED_FIRST_TAP_64_BITS;
 use alloc::vec;
 
 pub use dnam_kernels::{ER_SPARSE_RING_CAP, ER_SPARSE_RING_MASK};
-use dnam_kernels::{ErSparseBankHot, step_er_sparse_bank};
 
-use crate::graph::v5_compat::ErSparseBank8Wire;
 use crate::math::{
     ceil_f64, clamp_finite_f32, const_abs_f64, flush_recursive_state_f32, rcp_nr6_f64,
     round_half_away_f64,
@@ -437,83 +435,6 @@ fn resample_stereo_pair_kaiser(
     }
 }
 
-/// Converts a wire [`ErSparseBank8Wire`] block to a host-rate [`ErSparseBankHot<8>`] bank using
-/// cold `1 / rho_vm` ZOH delay scaling (`ref[dsp.op-m.kautz.er-sparse-bank]`, `0 FDIV`).
-#[inline]
-#[must_use]
-pub(crate) fn hydrate_er_sparse_bank_wire(
-    wire: &ErSparseBank8Wire,
-    rho_vm: f64,
-) -> ErSparseBankHot<8> {
-    let inv_rho = if rho_vm.is_finite() && rho_vm > 0.0 {
-        rcp_nr6_f64(rho_vm) as f32
-    } else {
-        1.0
-    };
-    let mut bank = ErSparseBankHot::<8>::zero();
-    for i in 0..8 {
-        let d_host = f32::from(wire.tap_delay_48k[i].get()) * inv_rho;
-        bank.taps[i] = dnam_kernels::ErSparseTapHot::from_host_delay_and_fp16(
-            d_host,
-            wire.tap_gain_ll_fp16[i].get(),
-            wire.tap_gain_lr_fp16[i].get(),
-            wire.tap_gain_rl_fp16[i].get(),
-            wire.tap_gain_rr_fp16[i].get(),
-        );
-    }
-    bank
-}
-
-/// Stereo `1,024`-sample extended FIR ring view and current write index.
-#[derive(Clone, Copy, Debug)]
-pub struct ErSparseRingView<'a> {
-    /// Left ring buffer (`ER_SPARSE_RING_CAP` frames).
-    pub ring_l: &'a [f32; ER_SPARSE_RING_CAP],
-    /// Right ring buffer (`ER_SPARSE_RING_CAP` frames).
-    pub ring_r: &'a [f32; ER_SPARSE_RING_CAP],
-    /// Current write cursor in the ring buffer.
-    pub write_pos: usize,
-}
-
-/// Evaluates `ErSparseBank` (`8` Lite, `+8 = 16` Full–Ultra) and gathers per-pair Kautz onset
-/// inputs with stereo cross-feed `c_cross` from the `1,024`-sample extended FIR ring (`mask = 1_023`,
-/// `ref[dsp.op-m.kautz.er-sparse-bank]`, `0 FDIV`).
-#[inline(always)]
-pub fn step_er_sparse_and_kautz_onsets(
-    ring: ErSparseRingView<'_>,
-    er_lite: &ErSparseBankHot<8>,
-    er_full: Option<&ErSparseBankHot<8>>,
-    onset_delay_samp: &[[u16; 4]],
-    c_cross: &[[f32; 4]],
-    onset_u_l_out: &mut [[f32; 4]],
-    onset_u_r_out: &mut [[f32; 4]],
-) -> (f32, f32) {
-    let (mut er_l, mut er_r) =
-        step_er_sparse_bank(er_lite, ring.ring_l, ring.ring_r, ring.write_pos);
-    if let Some(full_bank) = er_full {
-        let (fl, fr) = step_er_sparse_bank(full_bank, ring.ring_l, ring.ring_r, ring.write_pos);
-        er_l += fl;
-        er_r += fr;
-    }
-    let banks = onset_delay_samp
-        .len()
-        .min(c_cross.len())
-        .min(onset_u_l_out.len())
-        .min(onset_u_r_out.len());
-    for b in 0..banks {
-        for p in 0..4 {
-            let d = usize::from(onset_delay_samp[b][p]) & ER_SPARSE_RING_MASK;
-            let idx = ring.write_pos.wrapping_sub(d) & ER_SPARSE_RING_MASK;
-            let xl = ring.ring_l[idx];
-            let xr = ring.ring_r[idx];
-            let cc = c_cross[b][p];
-            onset_u_l_out[b][p] = xl + cc * xr;
-            onset_u_r_out[b][p] = xr + cc * xl;
-        }
-    }
-    (er_l, er_r)
-}
-
 fn resample_stereo_pair_catmull_rom(
     buf: &mut [f32],
     fir_lr: [&[f32]; 2],
@@ -698,37 +619,5 @@ mod tests {
             (ext_88.mode(), ext_88.out_len(), ext_88.onset_delay()),
             (ConvolverHighSrMode::HighSrKaiser, 59, 29)
         );
-
-        // ErSparseBank + per-bank Kautz onset delay + c_cross evaluation at 48 kHz & 96 kHz.
-        let mut er_wire = ErSparseBank8Wire::default();
-        er_wire.tap_delay_48k[0] = zerocopy::byteorder::little_endian::U16::new(200);
-        er_wire.tap_gain_ll_fp16[0] =
-            zerocopy::byteorder::little_endian::U16::new(dnam_kernels::f32_to_fp16(0.5));
-        let er_96 = hydrate_er_sparse_bank_wire(&er_wire, 0.5);
-        let mut ring_l = [0.0_f32; ER_SPARSE_RING_CAP];
-        let mut ring_r = [0.0_f32; ER_SPARSE_RING_CAP];
-        ring_l[100] = 0.8;
-        ring_r[498] = -0.4;
-        ring_l[498] = 0.2;
-        let onsets = [[2_u16, 4, 6, 8]];
-        let c_cross = [[0.25_f32; 4]];
-        let mut u_l = [[0.0_f32; 4]];
-        let mut u_r = [[0.0_f32; 4]];
-        let (el, _er) = step_er_sparse_and_kautz_onsets(
-            ErSparseRingView {
-                ring_l: &ring_l,
-                ring_r: &ring_r,
-                write_pos: 500,
-            },
-            &er_96,
-            None,
-            &onsets,
-            &c_cross,
-            &mut u_l,
-            &mut u_r,
-        );
-        assert!((el - 0.4).abs() < 1.0e-5);
-        assert!((u_l[0][0] - (0.2 + 0.25 * -0.4)).abs() < 1.0e-6);
-        assert!((u_r[0][0] - (-0.4 + 0.25 * 0.2)).abs() < 1.0e-6);
     }
 }

@@ -17,20 +17,23 @@ mod realtime_disassembly_audit {
 use std::collections::{BTreeMap, BTreeSet};
 
 use dnam_kernels::{
-    ErSparseBankHot, OpNPreHotState, OpNPreV4Hoisted, OpNPreV4HotState, T1PlusKernel, T1PlusParams,
-    step_er_sparse_bank,
+    ApModalBank8, ErSparseBankHot, OpNPreHotState, OpNPreV4Hoisted, OpNPreV4HotState,
+    PhasorQ32Bank4, T1PlusKernel, T1PlusParams, step_er_sparse_bank,
+};
+use dnam_vm::graph::{
+    AtomicStripParamsHot, AtomicStripStateHot, PooledBusPHot, PooledPStepParams, SparseErBank8Hot,
+    SparseErDampState, StripColdMeta, sona_graph_l_modal_step_default,
+    sona_graph_pooled_p_step_default, sona_graph_sparse_er_step_default,
+    sona_graph_step_strip_v5_default,
 };
 use dnam_vm::{
-    ControlBus, ConvolverFirHistorySlices, ConvolverFirWeightSlices, CrossbarFrame,
-    DefaultControlBus, DefaultMathBackend, DnamBinView, DynamicSonaVm, ER_SPARSE_RING_CAP,
-    ErSparseRingView, MathBackend, PartitionedSchroederBank, QuadColdMeta, QuadColdRuntime,
-    QuadCtrlRoute, QuadEffectiveTargets, QuadTopRead, RenderMode, SensoryQuadCold, SensoryQuadHot,
-    SonaHotSlab, SonaTelemetrySnapshot, SonaVm, TRANSPORT_MAX_QUADS, Tier, TransportExtRing,
-    TransportModSlots, TransportQuadHotCompact, TransportStageState, TransportTopOfFrameResult,
-    VmError, bind_dnam_bin_prevalidated, reload_slab_from_dnam_bin_in_place,
-    sona_graph_convolver_chunk_default, sona_graph_dispatch_transport_3khz_default,
-    sona_graph_er_sparse_onsets_default, sona_graph_eval_core_quads_default,
-    sona_graph_op_n_pre_step_default, sona_graph_sensory_step_default,
+    ControlBus, DefaultControlBus, DefaultMathBackend, DnamBinView, DynamicSonaVm,
+    ER_SPARSE_RING_CAP, MathBackend, PartitionedSchroederBank, QuadColdMeta, QuadColdRuntime,
+    QuadCtrlRoute, QuadEffectiveTargets, QuadTopRead, RenderMode, SonaHotSlab,
+    SonaTelemetrySnapshot, SonaVm, TRANSPORT_MAX_QUADS, Tier, TransportExtRing, TransportModSlots,
+    TransportQuadHotCompact, TransportStageState, TransportTopOfFrameResult, VmError,
+    bind_dnam_bin_prevalidated, reload_slab_from_dnam_bin_in_place,
+    sona_graph_dispatch_transport_3khz_default, sona_graph_op_n_pre_step_default,
     sona_graph_t1_plus_step_default, sona_graph_transport_end_default,
     sona_graph_transport_top_default, sona_vm_apply_tempo_bpm_with_subdiv_default,
     sona_vm_clear_saturation_flags_default, sona_vm_process_block_default,
@@ -188,21 +191,28 @@ fn retain_vm_realtime_roots() {
         SonaVm::<'static, DefaultMathBackend>::set_op_t_write_enable,
     );
     core::hint::black_box::<
-        fn(
-            &mut SonaHotSlab<'_, DefaultMathBackend>,
-            &CrossbarFrame<<DefaultMathBackend as MathBackend>::Vec4>,
-            (f32, f32),
-        ) -> ((f32, f32), (f32, f32)),
-    >(sona_graph_eval_core_quads_default);
+        fn([f32; 2], &mut AtomicStripStateHot, &AtomicStripParamsHot, &StripColdMeta) -> [f32; 2],
+    >(sona_graph_step_strip_v5_default);
+    core::hint::black_box::<fn(&mut ApModalBank8, [f32; 2]) -> ([f32; 2], [f32; 2])>(
+        sona_graph_l_modal_step_default,
+    );
     core::hint::black_box::<
         fn(
-            &mut ConvolverFirHistorySlices<'_>,
-            &ConvolverFirWeightSlices<'_>,
-            &[[f32; 2]; 4],
-            &mut [[f32; 2]; 4],
-            &mut [[f32; 2]; 4],
-        ),
-    >(sona_graph_convolver_chunk_default);
+            &SparseErBank8Hot,
+            &mut SparseErDampState,
+            &[f32; ER_SPARSE_RING_CAP],
+            &[f32; ER_SPARSE_RING_CAP],
+            usize,
+        ) -> [f32; 2],
+    >(sona_graph_sparse_er_step_default);
+    core::hint::black_box::<
+        fn(
+            &mut PooledBusPHot,
+            &mut PhasorQ32Bank4,
+            [f32; 2],
+            &PooledPStepParams<<DefaultMathBackend as MathBackend>::Vec4>,
+        ) -> [f32; 2],
+    >(sona_graph_pooled_p_step_default);
     core::hint::black_box::<
         fn(
             &mut TransportStageState<'_, '_>,
@@ -221,12 +231,6 @@ fn retain_vm_realtime_roots() {
             f32,
         ) -> Result<((f32, f32), bool), VmError>,
     >(sona_graph_transport_end_default);
-    core::hint::black_box::<fn(&SensoryQuadCold, &mut SensoryQuadHot, f32, f32, f32) -> (f32, f32)>(
-        sona_graph_sensory_step_default,
-    );
-    core::hint::black_box::<fn(&SensoryQuadCold, &mut SensoryQuadHot, f32, f32, f32) -> (f32, f32)>(
-        SensoryQuadCold::step_frame::<DefaultMathBackend>,
-    );
     core::hint::black_box::<fn(&mut OpNPreV4HotState, f32, f32, &OpNPreV4Hoisted) -> (f32, f32)>(
         sona_graph_op_n_pre_step_default,
     );
@@ -240,17 +244,6 @@ fn retain_vm_realtime_roots() {
             &dnam_kernels::T1PlusParams,
         ) -> [f32; 8],
     >(sona_graph_t1_plus_step_default);
-    core::hint::black_box::<
-        fn(
-            ErSparseRingView<'_>,
-            &ErSparseBankHot<8>,
-            Option<&ErSparseBankHot<8>>,
-            &[[u16; 4]],
-            &[[f32; 4]],
-            &mut [[f32; 4]],
-            &mut [[f32; 4]],
-        ) -> (f32, f32),
-    >(sona_graph_er_sparse_onsets_default);
     core::hint::black_box::<
         fn(
             &mut [TransportQuadHotCompact],
@@ -300,14 +293,14 @@ const EXACT_OR_SUBSTR_ROOTS: &[&str] = &[
     "eval_gra_static_stages",
     "eval_gra_dynamic_stage_12ch",
     "entmax15_forward_f32",
-    "sona_graph_eval_core_quads_default",
-    "sona_graph_convolver_chunk_default",
+    "sona_graph_step_strip_v5_default",
+    "sona_graph_l_modal_step_default",
+    "sona_graph_sparse_er_step_default",
+    "sona_graph_pooled_p_step_default",
     "sona_graph_transport_top_default",
     "sona_graph_transport_end_default",
-    "sona_graph_sensory_step_default",
     "sona_graph_op_n_pre_step_default",
     "sona_graph_t1_plus_step_default",
-    "sona_graph_er_sparse_onsets_default",
     "sona_graph_dispatch_transport_3khz_default",
     "ConvolverHighSrFirExt>::step_frame",
     "bind_dnam_bin_prevalidated",
@@ -319,7 +312,7 @@ const EXACT_OR_SUBSTR_ROOTS: &[&str] = &[
     "process_tick16_const",
     "process_microchunk_4",
     "step_frame_sona",
-    "retune_kautz_banks_3khz",
+    "retune_l_modal_banks_3khz",
     "latch_quad_nonslew_targets",
     "tick_quad_3khz",
     "tick_transport_3khz",
@@ -395,8 +388,8 @@ fn is_vm_realtime_root_symbol(sym: &str) -> bool {
         || sym.contains("SonaVm>::")
         || sym.contains("SonaHotSlab<")
         || sym.contains("SonaHotSlab>::")
-        || sym.contains("SensoryQuadCold")
-        || sym.contains("CoreQuadHot")
+        || sym.contains("AtomicStripStateHot")
+        || sym.contains("AtomicStripParamsHot")
         || sym.contains("TransportQuadHotCompact")
         || sym.contains("ControlBus<")
         || sym.contains("ControlBus>::");
@@ -599,14 +592,14 @@ fn test_vm_release_disassembly_zero_pipeline_stalls_and_nondeterministic_calls()
         "step_control_tick_3khz_default",
         "ControlBus<dnam_vm::math::scalar::ScalarBackend>>::step_frame",
         "tick_control_boundary",
-        "sona_graph_eval_core_quads_default",
-        "sona_graph_convolver_chunk_default",
+        "sona_graph_step_strip_v5_default",
+        "sona_graph_l_modal_step_default",
+        "sona_graph_sparse_er_step_default",
+        "sona_graph_pooled_p_step_default",
         "sona_graph_transport_top_default",
         "sona_graph_transport_end_default",
-        "sona_graph_sensory_step_default",
         "sona_graph_op_n_pre_step_default",
         "sona_graph_t1_plus_step_default",
-        "sona_graph_er_sparse_onsets_default",
         "sona_graph_dispatch_transport_3khz_default",
         "ConvolverHighSrFirExt>::step_frame",
         "bind_dnam_bin_prevalidated",
@@ -618,7 +611,7 @@ fn test_vm_release_disassembly_zero_pipeline_stalls_and_nondeterministic_calls()
         "process_tick16_const",
         "process_microchunk_4",
         "step_frame_sona",
-        "retune_kautz_banks_3khz",
+        "retune_l_modal_banks_3khz",
         "set_op_t_write_enable",
         "step_control_tick_3khz",
         "hoist_core_quads_and_readouts",

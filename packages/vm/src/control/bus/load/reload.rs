@@ -11,6 +11,20 @@ use super::super::state::ControlBus;
 use super::{decode_control_wire_params, populate_control_backing_from_view};
 
 impl<'a, B: MathBackend> ControlBus<'a, B> {
+    /// Checks whether the pre-allocated backing slices have enough capacity to reload `view`
+    /// without mutating any runtime state (`0` allocs, fail-closed).
+    pub fn check_reload_capacity(&self, view: &DnamBinView<'_>) -> Result<(), VmError> {
+        let num_controls = view.header.num_controls.get() as usize;
+        let (ctrl_cap, tsyn_cap) = self.backing.capacity_limits();
+        if num_controls > ctrl_cap {
+            return Err(VmError::InsufficientBackingCapacity);
+        }
+        if !view.tsyn_entries.is_empty() && view.tsyn_entries.len() > tsyn_cap {
+            return Err(VmError::InsufficientBackingCapacity);
+        }
+        Ok(())
+    }
+
     /// Reloads all descriptors, `"TSYN"` rows, unified Arena 0 `GRA` weights, and LFO parameters
     /// in-place from `view` (`0` heap allocations, `0` drops, fail-closed capacity).
     pub fn reload_from_dnam_bin_in_place(
@@ -22,14 +36,8 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
         if tier > view.retained_tier {
             return Err(VmError::InvalidTier);
         }
+        self.check_reload_capacity(view)?;
         let num_controls = view.header.num_controls.get() as usize;
-        let (ctrl_cap, tsyn_cap) = self.backing.capacity_limits();
-        if num_controls > ctrl_cap {
-            return Err(VmError::InsufficientBackingCapacity);
-        }
-        if !view.tsyn_entries.is_empty() && view.tsyn_entries.len() > tsyn_cap {
-            return Err(VmError::InsufficientBackingCapacity);
-        }
         populate_control_backing_from_view(view, num_controls, &mut self.backing, true)?;
 
         let meta = view.arena0.control_bus.decode_into(&mut self.gra)?;
