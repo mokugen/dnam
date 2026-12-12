@@ -113,7 +113,7 @@ At $f_s = 48\text{ kHz}$, an uncompensated converter clock drift or USB stream s
 
 Deterministic models must not memorize random analog thermal noise. Whenever measured target-to-floor SNR lies below a tier's requirement and the residual stays within +1.0 dB of the measured repeatability floor, qualifying bands satisfy their acceptance gate without distorting raw reported domain telemetry.
 
-During Pass 2A–2C differentiable optimization ([webgpu_and_varpro_solver.md §2.2](../training/webgpu_and_varpro_solver.md#22-pass-2a2c--two-scale-population-screening-adaptive-dual-trajectory-optimization--macro-capsule-polish)), empirical macro-region coherence $\gamma_r^2$ gates phase lock via smooth $C^1$ ramp $g_{\mathrm{coh}}(\gamma_r^2)$ over $[0.15, 0.25]$, while per-domain residuals $e_d$ above repeatability floor $f_d$ apply smooth $C^1$ excess $\phi_{\mathrm{ex}}$ with deterministic fallback $\gamma_r^2 = 1.0, d_{\mathrm{rep}} = 0.0$ when `R = 1`:
+During Pass 2A–2C differentiable optimization ([webgpu_and_varpro_solver.md §2.2](../training/webgpu_and_varpro_solver.md#22-pass-2a2c--constructive-wire-snapped-strip-booster--macro-capsule-polish)), empirical macro-region coherence $\gamma_r^2$ gates phase lock via smooth $C^1$ ramp $g_{\mathrm{coh}}(\gamma_r^2)$ over $[0.15, 0.25]$, while per-domain residuals $e_d$ above repeatability floor $f_d$ apply smooth $C^1$ excess $\phi_{\mathrm{ex}}$ with deterministic fallback $\gamma_r^2 = 1.0, d_{\mathrm{rep}} = 0.0$ when `R = 1`:
 
 $$g_{\mathrm{coh}}(\gamma_r^2) = \frac{1}{2}\left(1 - \cos\left(\pi \mathrm{clamp}\left(\frac{\gamma_r^2 - 0.15}{0.10}, 0, 1\right)\right)\right)$$
 
