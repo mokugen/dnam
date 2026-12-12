@@ -5,10 +5,11 @@
 use std::hint::black_box;
 
 use dnam_train::{
-    ErbSpectrum2048, ErbVectorFitConfig, LModalBiquadF64, NUM_ERB_VF_BINS, SonaV5EvalConfig,
-    SonaV5ModelF64, build_erb_frequency_grid, contract_256d_gram_tiled_wide192,
-    eval_acoustic_transfer_at_bins, eval_v5_model_chunked_bptt, eval_v5_model_forward,
-    fit_acoustic_erb_vector_fit, solve_uplo_u_cholesky_2ch,
+    ErbSpectrum2048, ErbVectorFitConfig, LModalBiquadF64, NUM_ERB_VF_BINS, SonaV5BasisMatrix,
+    SonaV5EvalConfig, SonaV5ModelF64, VarProConfig, build_erb_frequency_grid,
+    contract_256d_gram_tiled_wide192, eval_acoustic_transfer_at_bins, eval_v5_model_chunked_bptt,
+    eval_v5_model_forward, fit_acoustic_erb_vector_fit, solve_preweighted_varpro_uplo_u,
+    solve_uplo_u_cholesky_2ch,
 };
 use hotpath::criterion::{Criterion, Throughput, criterion_group, criterion_main};
 
@@ -157,10 +158,46 @@ fn bench_erb_vector_fit_2048(c: &mut Criterion) {
     });
 }
 
+fn bench_varpro_uplo_u_lite(c: &mut Criterion) {
+    let n = 4_096_usize;
+    let dim = 26_usize;
+    let mut cols_l = vec![0.0_f64; dim * n];
+    for col in 0..dim {
+        for i in 0..n {
+            cols_l[col * n + i] = (((i * (col + 3)) as f64) * 0.017).sin();
+        }
+    }
+    let psi_w = SonaV5BasisMatrix {
+        dim,
+        num_frames: n,
+        tier: dnam_vm::Tier::Lite,
+        mono_4lane: false,
+        cols_r: cols_l.clone(),
+        cols_l,
+    };
+    let y_l: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.041).sin()).collect();
+    let y_r: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.053).cos()).collect();
+    let vp_cfg = VarProConfig::default();
+    c.bench_function("varpro_uplo_u_26d_4096f", |b| {
+        b.iter(|| {
+            solve_preweighted_varpro_uplo_u(
+                black_box(&psi_w),
+                black_box(&y_l),
+                black_box(&y_r),
+                black_box(&vp_cfg),
+                None,
+                None,
+            )
+            .expect("VarPro uplo='U' bench must succeed")
+        });
+    });
+}
+
 criterion_group!(
     benches,
     bench_wide192_and_cholesky,
     bench_sona_v5_forward_and_bptt,
-    bench_erb_vector_fit_2048
+    bench_erb_vector_fit_2048,
+    bench_varpro_uplo_u_lite
 );
 criterion_main!(benches);

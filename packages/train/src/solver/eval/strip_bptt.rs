@@ -220,6 +220,27 @@ impl Default for StripStepTapeF64 {
     }
 }
 
+impl StripStepTapeF64 {
+    /// Extracts the `12`-D `L_2` and `12`-D `L_4` readout taps `[lp(0..4), bp(0..4), hp(0..4)]`
+    /// per stereo channel matching [`dot12_f64`].
+    #[inline]
+    pub(crate) fn l2_and_l4_taps(&self) -> ([[f64; 12]; 2], [[f64; 12]; 2]) {
+        let mut l2 = [[0.0_f64; 12]; 2];
+        let mut l4 = [[0.0_f64; 12]; 2];
+        for ch in 0..2 {
+            for l in 0..4 {
+                l2[ch][l] = self.l_lp[2][ch][l];
+                l2[ch][4 + l] = self.l_bp[2][ch][l];
+                l2[ch][8 + l] = self.l_hp[2][ch][l];
+                l4[ch][l] = self.l_lp[4][ch][l];
+                l4[ch][4 + l] = self.l_bp[4][ch][l];
+                l4[ch][8 + l] = self.l_hp[4][ch][l];
+            }
+        }
+        (l2, l4)
+    }
+}
+
 /// Output of one strip subsample forward step.
 #[derive(Clone, Copy, Debug)]
 pub struct StripFwdStepOutF64 {

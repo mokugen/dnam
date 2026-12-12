@@ -1,0 +1,524 @@
+//! `< 1 ms` Zone/ERB weighted monic `VarPro` normal equations (`Psi^T Omega_{zone,ERB} Psi`),
+//! `f64` `uplo='U'` Cholesky readout solver with 2-sweep Gauss–Seidel conditioning, and alternating
+//! closed-form updates across `[W_ro,t, G_di] <-> [T_dense, L_modal] <-> T_sparse_ER` (`ADR-0030`,
+//! `ref[train.pipeline.nested-varpro-schur]`).
+
+use dnam_vm::Tier;
+
+use crate::error::TrainError;
+use crate::linalg::cholesky::{solve_uplo_u_cholesky, symv_uplo_u};
+use crate::solver::eval::SonaV5EvalConfig;
+use crate::solver::model::{SonaV5ModelF64, StereoTrainingPairs};
+use crate::solver::vector_fit::{
+    ErbVectorFitConfig, estimate_erb_bla_spectrum, fit_acoustic_erb_vector_fit,
+};
+use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
+
+use super::basis::{
+    SonaV5BasisMatrix, filter_basis_by_node2_acoustic, unpack_readout_weights_into_model,
+};
+use super::weights::{DryGuideZoneWeights, Erb36WhiteningFilter};
+
+/// Configuration for Zone/ERB perceptually weighted monic `VarPro`.
+#[derive(Clone, Copy, Debug)]
+pub struct VarProConfig {
+    /// Warmup host frames excluded from Gram contraction (`64` default).
+    pub warmup_frames: usize,
+    /// Relative diagonal ridge regularization (`1e-6` default).
+    pub ridge_rel: f64,
+    /// Empirical phase coherence $\gamma_{\text{phase}}^2$ (`> 0.15` enables `36`-ERB whitening).
+    pub mean_gamma_phase_sq: f64,
+    /// Number of alternating `[W_ro, G_di] <-> [T_dense, L_modal] <-> T_sparse_ER` rounds (`2` default).
+    pub alternating_rounds: usize,
+    /// Apply 2 cyclic Gauss–Seidel conditioning sweeps post-Cholesky (`true` default).
+    pub gauss_seidel_polish: bool,
+    /// Unlock columns `>= unlock_from_col` (`0` for `Lite`; `tier_basis_dim(prev)` for incremental tiers).
+    pub unlock_from_col: usize,
+}
+
+impl Default for VarProConfig {
+    fn default() -> Self {
+        Self {
+            warmup_frames: 64,
+            ridge_rel: 1.0e-6,
+            mean_gamma_phase_sq: 0.95,
+            alternating_rounds: 2,
+            gauss_seidel_polish: true,
+            unlock_from_col: 0,
+        }
+    }
+}
+
+/// Output of a Zone/ERB weighted `VarPro` readout or alternating solve.
+#[derive(Clone, Debug)]
+pub struct VarProReadoutSolution {
+    /// Solved Left readout vector `[dim]`.
+    pub w_l: Vec<f64>,
+    /// Solved Right readout vector `[dim]`.
+    pub w_r: Vec<f64>,
+    /// Weighted relative residual energy in dB (`10 * log10(||r||_W^2 / ||y||_W^2)`).
+    pub weighted_err_db: f64,
+    /// `true` if `36`-ERB whitening was active (`mean_gamma_phase_sq > 0.15`).
+    pub erb_whitening_active: bool,
+}
+
+/// Applies `DryGuide` Zone-0..3 weights and optional zero-phase `36`-ERB whitening to every
+/// column of `psi` and target `(y_l, y_r)`, returning the pre-weighted matrix and target.
+pub fn apply_zone_and_erb_weighting(
+    psi: &SonaV5BasisMatrix,
+    target_l: &[f64],
+    target_r: &[f64],
+    zone_weights: &DryGuideZoneWeights,
+    erb_filter: &Erb36WhiteningFilter,
+    warmup: usize,
+) -> (SonaV5BasisMatrix, Vec<f64>, Vec<f64>) {
+    let n = psi.num_frames.min(target_l.len()).min(target_r.len());
+    let d = psi.dim;
+    let w_start = warmup.min(n);
+
+    // 1. Apply zero-phase 36-ERB whitening via paired real-FFT (2 columns per FFT!).
+    let mut yw_l = vec![0.0_f64; n];
+    let mut yw_r = vec![0.0_f64; n];
+    erb_filter.apply_pair(&target_l[..n], &target_r[..n], &mut yw_l, &mut yw_r);
+
+    let mut cols_l = vec![0.0_f64; d * n];
+    let mut cols_r = vec![0.0_f64; d * n];
+    if erb_filter.is_active {
+        if psi.mono_4lane {
+            let mut c = 0_usize;
+            while c + 2 <= d {
+                let (left, right) = cols_l.split_at_mut((c + 1) * n);
+                erb_filter.apply_pair(
+                    &psi.col_l(c)[..n],
+                    &psi.col_l(c + 1)[..n],
+                    &mut left[c * n..(c + 1) * n],
+                    &mut right[..n],
+                );
+                c += 2;
+            }
+            if c < d {
+                let mut scratch = vec![0.0_f64; n];
+                erb_filter.apply_pair(
+                    &psi.col_l(c)[..n],
+                    &psi.col_l(c)[..n],
+                    &mut cols_l[c * n..(c + 1) * n],
+                    &mut scratch,
+                );
+            }
+            cols_r.copy_from_slice(&cols_l);
+        } else {
+            for c in 0..d {
+                erb_filter.apply_pair(
+                    &psi.col_l(c)[..n],
+                    &psi.col_r(c)[..n],
+                    &mut cols_l[c * n..(c + 1) * n],
+                    &mut cols_r[c * n..(c + 1) * n],
+                );
+            }
+        }
+    } else {
+        for c in 0..d {
+            cols_l[c * n..(c + 1) * n].copy_from_slice(&psi.col_l(c)[..n]);
+            cols_r[c * n..(c + 1) * n].copy_from_slice(&psi.col_r(c)[..n]);
+        }
+    }
+
+    // 2. Multiply by sqrt(w_zone[t]) and zero out warmup prefix 0..w_start.
+    for i in 0..w_start {
+        yw_l[i] = 0.0;
+        yw_r[i] = 0.0;
+    }
+    let mut sw_vec = vec![0.0_f64; n];
+    for i in w_start..n {
+        let sw = zone_weights.frame_weights[i].max(0.0).sqrt();
+        sw_vec[i] = sw;
+        yw_l[i] *= sw;
+        yw_r[i] *= sw;
+    }
+    for c in 0..d {
+        let cl = &mut cols_l[c * n..(c + 1) * n];
+        let cr = &mut cols_r[c * n..(c + 1) * n];
+        for i in 0..w_start {
+            cl[i] = 0.0;
+            cr[i] = 0.0;
+        }
+        for i in w_start..n {
+            let sw = sw_vec[i];
+            cl[i] *= sw;
+            cr[i] *= sw;
+        }
+    }
+
+    (
+        SonaV5BasisMatrix {
+            dim: d,
+            num_frames: n,
+            tier: psi.tier,
+            mono_4lane: psi.mono_4lane,
+            cols_l,
+            cols_r,
+        },
+        yw_l,
+        yw_r,
+    )
+}
+
+/// Forms and solves the `< 1 ms` `uplo='U'` normal equations `G_c w_c = rhs_c` on pre-weighted
+/// columns `psi_w` and targets `(yw_l, yw_r)` (solving only `unlock_from_col..dim` if prefix
+/// columns are frozen by `locked_w_l/r`), followed by 2 cyclic Gauss–Seidel conditioning sweeps.
+pub fn solve_preweighted_varpro_uplo_u(
+    psi_w: &SonaV5BasisMatrix,
+    yw_l: &[f64],
+    yw_r: &[f64],
+    cfg: &VarProConfig,
+    locked_w_l: Option<&[f64]>,
+    locked_w_r: Option<&[f64]>,
+) -> Result<VarProReadoutSolution, TrainError> {
+    let n = psi_w.num_frames.min(yw_l.len()).min(yw_r.len());
+    let dim = psi_w.dim;
+    let start_col = cfg.unlock_from_col.min(dim);
+    let free_dim = dim - start_col;
+    if free_dim == 0 {
+        let wl = locked_w_l.map_or_else(|| vec![0.0; dim], |s| s[..dim].to_vec());
+        let wr = locked_w_r.map_or_else(|| vec![0.0; dim], |s| s[..dim].to_vec());
+        return Ok(VarProReadoutSolution {
+            w_l: wl,
+            w_r: wr,
+            weighted_err_db: 0.0,
+            erb_whitening_active: cfg.mean_gamma_phase_sq > super::weights::VARPRO_COHERENCE_GATE,
+        });
+    }
+
+    // Subtract any locked prefix contribution from the weighted target residual.
+    let mut res_l = yw_l[..n].to_vec();
+    let mut res_r = yw_r[..n].to_vec();
+    if start_col > 0 {
+        if let Some(lw) = locked_w_l {
+            for c in 0..start_col.min(lw.len()) {
+                let g = lw[c];
+                if g != 0.0 {
+                    let col = psi_w.col_l(c);
+                    for i in 0..n {
+                        res_l[i] -= g * col[i];
+                    }
+                }
+            }
+        }
+        if let Some(rw) = locked_w_r {
+            for c in 0..start_col.min(rw.len()) {
+                let g = rw[c];
+                if g != 0.0 {
+                    let col = psi_w.col_r(c);
+                    for i in 0..n {
+                        res_r[i] -= g * col[i];
+                    }
+                }
+            }
+        }
+    }
+
+    let w_free_l = solve_single_channel_uplo_u(
+        &psi_w.cols_l,
+        n,
+        start_col,
+        free_dim,
+        &res_l,
+        cfg.warmup_frames,
+        cfg.ridge_rel,
+        cfg.gauss_seidel_polish,
+    )?;
+    let w_free_r = if psi_w.mono_4lane && res_l == res_r {
+        w_free_l.clone()
+    } else {
+        solve_single_channel_uplo_u(
+            &psi_w.cols_r,
+            n,
+            start_col,
+            free_dim,
+            &res_r,
+            cfg.warmup_frames,
+            cfg.ridge_rel,
+            cfg.gauss_seidel_polish,
+        )?
+    };
+
+    let mut w_l = vec![0.0_f64; dim];
+    let mut w_r = vec![0.0_f64; dim];
+    if let Some(lw) = locked_w_l {
+        let k = start_col.min(lw.len());
+        w_l[..k].copy_from_slice(&lw[..k]);
+    }
+    if let Some(rw) = locked_w_r {
+        let k = start_col.min(rw.len());
+        w_r[..k].copy_from_slice(&rw[..k]);
+    }
+    w_l[start_col..].copy_from_slice(&w_free_l);
+    w_r[start_col..].copy_from_slice(&w_free_r);
+
+    // Measure weighted relative residual energy.
+    let mut err_e = 0.0_f64;
+    let mut ref_e = 0.0_f64;
+    let (hat_l, hat_r) = psi_w.contract_weights(&w_l, &w_r);
+    for i in cfg.warmup_frames.min(n)..n {
+        let dl = hat_l[i] - yw_l[i];
+        let dr = hat_r[i] - yw_r[i];
+        err_e += dl * dl + dr * dr;
+        ref_e += yw_l[i] * yw_l[i] + yw_r[i] * yw_r[i];
+    }
+    let err_db = 10.0 * (err_e / ref_e.max(1.0e-24)).max(1.0e-18).log10();
+
+    Ok(VarProReadoutSolution {
+        w_l,
+        w_r,
+        weighted_err_db: err_db,
+        erb_whitening_active: cfg.mean_gamma_phase_sq > super::weights::VARPRO_COHERENCE_GATE,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_single_channel_uplo_u(
+    cols: &[f64],
+    n: usize,
+    start_col: usize,
+    free_dim: usize,
+    target: &[f64],
+    warmup: usize,
+    ridge_rel: f64,
+    gs_polish: bool,
+) -> Result<Vec<f64>, TrainError> {
+    let w_start = warmup.min(n);
+    let len = n - w_start;
+    let mut gram = vec![0.0_f64; uplo_u_packed_len(free_dim)];
+    let mut rhs = vec![0.0_f64; free_dim];
+    let t_slice = &target[w_start..n];
+
+    for c in 0..free_dim {
+        let col_c = &cols[(start_col + c) * n + w_start..(start_col + c) * n + n];
+        let mut r_acc = [0.0_f64; 4];
+        let cc_chunks = col_c.chunks_exact(4);
+        let tt_chunks = t_slice.chunks_exact(4);
+        let cc_rem = cc_chunks.remainder();
+        let tt_rem = tt_chunks.remainder();
+        for (a, b) in cc_chunks.zip(tt_chunks) {
+            r_acc[0] += a[0] * b[0];
+            r_acc[1] += a[1] * b[1];
+            r_acc[2] += a[2] * b[2];
+            r_acc[3] += a[3] * b[3];
+        }
+        let mut r_sum = (r_acc[0] + r_acc[1]) + (r_acc[2] + r_acc[3]);
+        for (&a, &b) in cc_rem.iter().zip(tt_rem) {
+            r_sum += a * b;
+        }
+        rhs[c] = r_sum;
+
+        let col_off = uplo_u_index(0, c);
+        let g_col = &mut gram[col_off..col_off + c + 1];
+        for (r, dst) in g_col.iter_mut().enumerate() {
+            let col_r = &cols[(start_col + r) * n + w_start..(start_col + r) * n + n];
+            let mut acc = [0.0_f64; 4];
+            let rc_chunks = col_r.chunks_exact(4);
+            let cc_chunks = col_c.chunks_exact(4);
+            let rc_rem = rc_chunks.remainder();
+            let cc_rem = cc_chunks.remainder();
+            for (a, b) in rc_chunks.zip(cc_chunks) {
+                acc[0] += a[0] * b[0];
+                acc[1] += a[1] * b[1];
+                acc[2] += a[2] * b[2];
+                acc[3] += a[3] * b[3];
+            }
+            let mut sum = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+            for (&a, &b) in rc_rem.iter().zip(cc_rem) {
+                sum += a * b;
+            }
+            *dst = sum;
+        }
+    }
+    let _ = len;
+
+    let mut dmax = 0.0_f64;
+    for c in 0..free_dim {
+        dmax = dmax.max(gram[uplo_u_index(c, c)]);
+    }
+    let ridge = (dmax * ridge_rel).max(1.0e-12);
+    let mut w = solve_uplo_u_cholesky(&gram, &rhs, ridge)?;
+
+    if gs_polish && free_dim > 1 {
+        // Two cyclic Gauss–Seidel conditioning sweeps over (G + Lambda) maintaining exact residual
+        // r = (G + Lambda) * w - rhs for clean binary16/binary32 readout conditioning.
+        let mut g_reg = gram;
+        for c in 0..free_dim {
+            g_reg[uplo_u_index(c, c)] += ridge;
+        }
+        for _sweep in 0..2 {
+            let gw = symv_uplo_u(free_dim, &g_reg, &w);
+            let mut res: Vec<f64> = (0..free_dim).map(|i| gw[i] - rhs[i]).collect();
+            for j in 0..free_dim {
+                let diag = g_reg[uplo_u_index(j, j)];
+                if diag <= 1.0e-18 {
+                    continue;
+                }
+                let delta = (-res[j] / diag).clamp(-0.5, 0.5);
+                if delta == 0.0 {
+                    continue;
+                }
+                w[j] += delta;
+                // Update residual vector r += delta * G[:, j].
+                let col_off = uplo_u_index(0, j);
+                for r in 0..=j {
+                    res[r] += delta * g_reg[col_off + r];
+                }
+                for c in (j + 1)..free_dim {
+                    res[c] += delta * g_reg[uplo_u_index(j, c)];
+                }
+            }
+        }
+    }
+
+    Ok(w)
+}
+
+/// Runs alternating closed-form `f64` `uplo='U'` Cholesky `VarPro` updates across:
+/// `[W_ro,t, G_di]` <-> `[T_dense, L_modal]` <-> `T_sparse_ER`
+/// on aligned stereo audio, keeping strictly monotone Zone+ERB weighted fit quality.
+pub fn solve_alternating_monic_varpro(
+    model: &mut SonaV5ModelF64,
+    phi_1x: &SonaV5BasisMatrix,
+    audio: StereoTrainingPairs<'_>,
+    eval_cfg: &SonaV5EvalConfig,
+    vp_cfg: &VarProConfig,
+    update_acoustic: bool,
+) -> Result<VarProReadoutSolution, TrainError> {
+    let (dry_l, dry_r, target_l, target_r) =
+        (audio.in_l, audio.in_r, audio.target_l, audio.target_r);
+    let n = phi_1x.num_frames.min(target_l.len()).min(target_r.len());
+    let zone_w = DryGuideZoneWeights::build(
+        &dry_l[..n],
+        &dry_r[..n],
+        &target_l[..n],
+        &target_r[..n],
+        vp_cfg.warmup_frames,
+        eval_cfg.sample_rate_hz,
+    );
+    let erb_flt = Erb36WhiteningFilter::build(
+        &target_l[..n],
+        &target_r[..n],
+        None,
+        vp_cfg.mean_gamma_phase_sq,
+        eval_cfg.sample_rate_hz,
+    )?;
+
+    let rounds = if update_acoustic {
+        vp_cfg.alternating_rounds.clamp(1, 4)
+    } else {
+        1
+    };
+    let mut best_sol: Option<VarProReadoutSolution> = None;
+    let mut best_model = model.clone();
+
+    for round in 0..rounds {
+        // 1. Filter strip basis Phi through current Node 2 H_ac -> Psi = H_ac * Phi.
+        let psi = filter_basis_by_node2_acoustic(phi_1x, model, eval_cfg);
+        let (psi_w, yw_l, yw_r) = apply_zone_and_erb_weighting(
+            &psi,
+            target_l,
+            target_r,
+            &zone_w,
+            &erb_flt,
+            vp_cfg.warmup_frames,
+        );
+        let (cur_wl, cur_wr) = super::basis::pack_model_readout_weights(model, eval_cfg.tier);
+        let sol = solve_preweighted_varpro_uplo_u(
+            &psi_w,
+            &yw_l,
+            &yw_r,
+            vp_cfg,
+            if vp_cfg.unlock_from_col > 0 {
+                Some(&cur_wl)
+            } else {
+                None
+            },
+            if vp_cfg.unlock_from_col > 0 {
+                Some(&cur_wr)
+            } else {
+                None
+            },
+        )?;
+        unpack_readout_weights_into_model(
+            model,
+            eval_cfg.tier,
+            &sol.w_l,
+            &sol.w_r,
+            vp_cfg.unlock_from_col,
+        );
+
+        let improved = best_sol
+            .as_ref()
+            .is_none_or(|b| sol.weighted_err_db <= b.weighted_err_db);
+        if improved {
+            best_sol = Some(sol.clone());
+            best_model = model.clone();
+        }
+        if !update_acoustic
+            || round + 1 == rounds
+            || eval_cfg.tier != Tier::Lite && vp_cfg.unlock_from_col > 0
+        {
+            break;
+        }
+
+        // 2. Holding [W_ro, G_di] fixed, reconstruct s_core = Phi_strips * W_ro and re-solve
+        //    [T_dense, L_modal, T_sparse_ER] via 2,048-bin ERB Vector Fitting on (s_core -> y - G_di * u).
+        let mut s_core_l = vec![0.0_f64; n];
+        let mut s_core_r = vec![0.0_f64; n];
+        for c in 0..phi_1x.dim {
+            if c == super::basis::SONA_V5_G_DI_COL || c == super::basis::SONA_V5_AUX_COL {
+                continue;
+            }
+            let gl = sol.w_l[c];
+            let gr = sol.w_r[c];
+            if gl != 0.0 {
+                let col = phi_1x.col_l(c);
+                for i in 0..n {
+                    s_core_l[i] += gl * col[i];
+                }
+            }
+            if gr != 0.0 {
+                let col = phi_1x.col_r(c);
+                for i in 0..n {
+                    s_core_r[i] += gr * col[i];
+                }
+            }
+        }
+        let u_pdc_l = phi_1x.col_l(super::basis::SONA_V5_G_DI_COL);
+        let u_pdc_r = phi_1x.col_r(super::basis::SONA_V5_G_DI_COL);
+        let g_di_l = model.g_di_lr[0];
+        let g_di_r = model.g_di_lr[1];
+        let y_no_di_l: Vec<f64> = (0..n).map(|i| target_l[i] - g_di_l * u_pdc_l[i]).collect();
+        let y_no_di_r: Vec<f64> = (0..n).map(|i| target_r[i] - g_di_r * u_pdc_r[i]).collect();
+
+        if let Ok(spec) = estimate_erb_bla_spectrum(
+            &s_core_l,
+            &s_core_r,
+            &y_no_di_l,
+            &y_no_di_r,
+            eval_cfg.sample_rate_hz,
+            crate::solver::vector_fit::NUM_ERB_VF_BINS,
+        ) {
+            let vf_cfg = ErbVectorFitConfig {
+                num_l_modal: SonaV5ModelF64::tier_l_modal_count(eval_cfg.tier),
+                num_t_dense: SonaV5ModelF64::tier_t_dense_taps(eval_cfg.tier),
+                max_sparse_er: SonaV5ModelF64::tier_t_sparse_er_count(eval_cfg.tier),
+                ..ErbVectorFitConfig::default()
+            };
+            if let Ok(vf) = fit_acoustic_erb_vector_fit(&spec, &vf_cfg) {
+                *model.t_dense_l = *vf.t_dense_l;
+                *model.t_dense_r = *vf.t_dense_r;
+                *model.l_modal = *vf.l_modal;
+                *model.t_sparse_er = *vf.t_sparse_er;
+                model.clamp_stability_bounds();
+            }
+        }
+    }
+
+    *model = best_model;
+    Ok(best_sol.expect("rounds >= 1 produces at least one solution"))
+}

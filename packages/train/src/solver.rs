@@ -6,6 +6,7 @@ pub mod model;
 pub mod pooled;
 pub mod progress;
 pub mod seeders;
+pub mod varpro;
 pub mod vector_fit;
 
 pub use eval::{
@@ -45,6 +46,15 @@ pub use seeders::{
     SSM_LFO_MAX_HZ, SSM_QUAD_LFO_COUNT, SSM_SHIMMER_MAX_HZ, SsmLfoSeed,
     detect_gcc_phat_cepstrum_peaks, run_cpu_op_p_probe, scaled_gcc_max_lag,
     seed_sparse_er_from_gcc_phat, seed_ssm_lfo_and_shimmer,
+};
+pub use varpro::{
+    DryGuideZoneWeights, Erb36WhiteningFilter, SONA_V5_AUX_COL, SONA_V5_G_DI_COL,
+    SONA_V5_TIER_BLOCK_DIMS, SONA_V5_TIER_CUMULATIVE_DIMS, SonaV5BasisMatrix,
+    VARPRO_COHERENCE_GATE, VARPRO_ERB_NOTCH_FLOOR_RATIO, VARPRO_MAX_ZONE_WEIGHT,
+    VARPRO_MIN_ZONE_WEIGHT, VarProConfig, VarProReadoutSolution, apply_zone_and_erb_weighting,
+    extract_v5_basis_matrix_1x, filter_basis_by_node2_acoustic, pack_model_readout_weights,
+    solve_alternating_monic_varpro, solve_preweighted_varpro_uplo_u, strip_basis_col_offset,
+    tier_basis_dim, unpack_readout_weights_into_model,
 };
 pub use vector_fit::{
     ERB_VF_MAX_HZ, ERB_VF_MIN_HZ, ErbSpectrum2048, ErbVectorFitConfig, ErbVectorFitResult,
