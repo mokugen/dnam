@@ -1,6 +1,7 @@
 //! Universal black-box `SONA v5.0` training model containers, pooled node adjoints,
 //! physics seeders, and `DNPR` live telemetry (`ref[train.pipeline.webgpu-scans-and-ozaki]`).
 
+pub mod booster;
 pub mod eval;
 pub mod model;
 pub mod pooled;
@@ -10,6 +11,13 @@ pub mod stat;
 pub mod varpro;
 pub mod vector_fit;
 
+pub use booster::{
+    ConstructiveBoosterConfig, ConstructiveBoosterResult, EmpiricalFisherLbfgs,
+    MAX_LOCKED_PHI0_CACHE_BYTES, TierParamMask, enforce_lower_tier_lock,
+    find_top_erb_residual_peaks, pack_tier_grads, pack_tier_params, run_constructive_strip_booster,
+    snap_tier_to_exact_wire, tier_new_er_range, tier_new_l_modal_range, tier_new_strip_range,
+    tier_new_t_dense_range, unpack_tier_params, zero_init_additive_tier,
+};
 pub use eval::{
     CORE_PDC_BYPASS_1X, CORE_PDC_LIVE_2X, Hb31DownStateF64, Hb31UpStateF64, LModalBiquadGradsF64,
     Node1BridgeParamsF64, Node1BridgeStateF64, Node2CabAndErStateF64, PooledPGradsF64,
