@@ -64,6 +64,44 @@ pub struct OpTQuadAdjointGrads {
     pub d_cb_lfo_skew: [f64; 4],
 }
 
+impl OpTQuadAdjointGrads {
+    /// Element-wise canonical accumulation of `rhs` into `self`.
+    pub fn accumulate(&mut self, rhs: &Self) {
+        for k in 0..4 {
+            self.d_delay_samples[k] += rhs.d_delay_samples[k];
+            self.d_ramp_spans_samples[k] += rhs.d_ramp_spans_samples[k];
+            self.d_lfo_depths[k] += rhs.d_lfo_depths[k];
+            self.d_input_gains[k] += rhs.d_input_gains[k];
+            self.d_allpass_g[k] += rhs.d_allpass_g[k];
+            self.d_lfo_rate_ratio[k] += rhs.d_lfo_rate_ratio[k];
+            self.d_wet_tap_l[k] += rhs.d_wet_tap_l[k];
+            self.d_wet_tap_r[k] += rhs.d_wet_tap_r[k];
+            self.d_m_tap[k] += rhs.d_m_tap[k];
+            self.d_cb_lfo_hz[k] += rhs.d_cb_lfo_hz[k];
+            self.d_cb_lfo_skew[k] += rhs.d_cb_lfo_skew[k];
+        }
+        for i in 0..6 {
+            self.d_m_series[i] += rhs.d_m_series[i];
+        }
+        self.d_g_loop += rhs.d_g_loop;
+        self.d_r_dc += rhs.d_r_dc;
+        self.d_damp_pole += rhs.d_damp_pole;
+        self.d_lfo_rate_hz += rhs.d_lfo_rate_hz;
+        self.d_ramp_rate_hz += rhs.d_ramp_rate_hz;
+        self.d_fb_psi += rhs.d_fb_psi;
+        self.d_sigma_knee += rhs.d_sigma_knee;
+        self.d_freeze_mix += rhs.d_freeze_mix;
+        self.d_window_depth += rhs.d_window_depth;
+        self.d_scat_psi += rhs.d_scat_psi;
+        self.d_m_fb_alpha += rhs.d_m_fb_alpha;
+        self.d_m_fb_beta += rhs.d_m_fb_beta;
+        self.d_am_depth += rhs.d_am_depth;
+        self.d_eta_even += rhs.d_eta_even;
+        self.d_alpha_sum_fb += rhs.d_alpha_sum_fb;
+        self.d_freeze_ortho_mix += rhs.d_freeze_ortho_mix;
+    }
+}
+
 /// Maps `(dst_quad_idx, src_quad_idx)` with `src_quad_idx < dst_quad_idx < 4` to its
 /// canonical `m_series[0..6]` storage slot (`q=1 -> [0]`, `q=2 -> [1,2]`, `q=3 -> [3,4,5]`).
 #[inline]

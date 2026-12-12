@@ -72,8 +72,22 @@ pub(crate) struct OpTEndFrameTrace {
     pub wr_sum: f64,
 }
 
+/// Compact scalar checkpoint enabling exact chunked-BPTT replay of [`OpTQuadStepState`]
+/// without storing monolithic per-frame [`OpTEndFrameTrace`] tapes across chunks.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct OpTQuadChunkCheckpoint {
+    pub damp_state: [f64; 4],
+    pub dc_x_prev: [f64; 4],
+    pub dc_y_prev: [f64; 4],
+    pub eta_lpf_state: [f64; 4],
+    pub wet_raw_prev: [f64; 2],
+    pub wet_out_prev: [f64; 2],
+    pub last_wet_sums: [f64; 2],
+    pub t_idx: usize,
+}
+
 /// Stateful per-quad streaming evaluator used both in standalone batch calls and inside
-/// frame-coupled [`super::super::causal_loop`] execution.
+/// frame-coupled chunked-BPTT execution.
 pub(crate) struct OpTQuadStepState {
     pub p: OpTResolvedParams,
     pub w_ring: Vec<[f64; 4]>,
@@ -86,6 +100,9 @@ pub(crate) struct OpTQuadStepState {
     pub wet_out_prev: [f64; 2],
     pub last_wet_sums: [f64; 2],
     pub frames: Vec<OpTEndFrameTrace>,
+    pub frame_offset: usize,
+    pub prev_v_damp_before_chunk: [f64; 4],
+    pub prev_y_dc_before_chunk: [f64; 4],
     pub t_idx: usize,
 }
 
@@ -107,7 +124,75 @@ impl OpTQuadStepState {
             } else {
                 Vec::new()
             },
+            frame_offset: 0,
+            prev_v_damp_before_chunk: [0.0; 4],
+            prev_y_dc_before_chunk: [0.0; 4],
             t_idx: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn capture_checkpoint(&self) -> OpTQuadChunkCheckpoint {
+        OpTQuadChunkCheckpoint {
+            damp_state: self.damp_state,
+            dc_x_prev: self.dc_x_prev,
+            dc_y_prev: self.dc_y_prev,
+            eta_lpf_state: self.eta_lpf_state,
+            wet_raw_prev: self.wet_raw_prev,
+            wet_out_prev: self.wet_out_prev,
+            last_wet_sums: self.last_wet_sums,
+            t_idx: self.t_idx,
+        }
+    }
+
+    pub(crate) fn restore_for_chunk_replay(
+        &mut self,
+        ckpt: &OpTQuadChunkCheckpoint,
+        chunk_len: usize,
+    ) {
+        self.w_ring.truncate(ckpt.t_idx);
+        self.ap_buf.truncate(ckpt.t_idx);
+        self.damp_state = ckpt.damp_state;
+        self.dc_x_prev = ckpt.dc_x_prev;
+        self.dc_y_prev = ckpt.dc_y_prev;
+        self.eta_lpf_state = ckpt.eta_lpf_state;
+        self.wet_raw_prev = ckpt.wet_raw_prev;
+        self.wet_out_prev = ckpt.wet_out_prev;
+        self.last_wet_sums = ckpt.last_wet_sums;
+        self.t_idx = ckpt.t_idx;
+        self.frame_offset = ckpt.t_idx;
+        self.prev_v_damp_before_chunk = ckpt.damp_state;
+        self.prev_y_dc_before_chunk = ckpt.dc_y_prev;
+        self.frames.clear();
+        if self.frames.capacity() < chunk_len {
+            self.frames.reserve(chunk_len - self.frames.capacity());
+        }
+    }
+
+    #[inline]
+    pub(crate) fn frame_at(&self, t: usize) -> &OpTEndFrameTrace {
+        &self.frames[t - self.frame_offset]
+    }
+
+    #[inline]
+    pub(crate) fn prev_v_damp_at(&self, t: usize, k: usize) -> f64 {
+        if t == 0 {
+            0.0
+        } else if t == self.frame_offset {
+            self.prev_v_damp_before_chunk[k]
+        } else {
+            self.frames[t - 1 - self.frame_offset].v_damp[k]
+        }
+    }
+
+    #[inline]
+    pub(crate) fn prev_y_dc_at(&self, t: usize, k: usize) -> f64 {
+        if t == 0 {
+            0.0
+        } else if t == self.frame_offset {
+            self.prev_y_dc_before_chunk[k]
+        } else {
+            self.frames[t - 1 - self.frame_offset].y_dc[k]
         }
     }
 

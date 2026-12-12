@@ -62,7 +62,7 @@ impl OpNPreGrads {
 
 /// Single-frame forward cache passed into [`OpNPreResolved::step_reverse_frame`].
 #[derive(Clone, Copy, Debug)]
-pub(super) struct OpNPreFrameSample {
+pub(crate) struct OpNPreFrameSample {
     pub dy: f64,
     pub xt: f64,
     pub ht: f64,
@@ -74,7 +74,7 @@ pub(super) struct OpNPreFrameSample {
 /// Pre-resolved `Op-N[Pre]` frame-step parameters shared across batch evaluation and
 /// frame-interleaved `CausalLoop` execution.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct OpNPreResolved {
+pub(crate) struct OpNPreResolved {
     gamma: f64,
     z_h: f64,
     z_open: bool,
@@ -92,7 +92,7 @@ pub(super) struct OpNPreResolved {
 
 impl OpNPreResolved {
     #[must_use]
-    pub(super) fn new_with_kappa(
+    pub(crate) fn new_with_kappa(
         gamma_bc: f64,
         zoh_hold_depth: f64,
         kappa_h: f64,
@@ -193,7 +193,7 @@ impl OpNPreResolved {
     }
 
     #[inline]
-    pub(super) fn step_forward_frame(
+    pub(crate) fn step_forward_frame(
         &self,
         t: usize,
         xt: f64,
@@ -274,7 +274,7 @@ impl OpNPreResolved {
     }
 
     #[inline]
-    pub(super) fn step_reverse_frame(
+    pub(crate) fn step_reverse_frame(
         &self,
         frame: OpNPreFrameSample,
         adj_h_next: &mut f64,

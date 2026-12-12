@@ -1,0 +1,384 @@
+//! Double-precision (`f64`) mathematical forward + exact derivative primitives for `SONA v5.0`
+//! strip atoms `L` (LTV `TPT-SVF`), `M` (`4x4` mixer + `ms_couple`), `D` (soft full-wave
+//! ballistics + `UnifiedLogKneeVca`), and `S` (`AlgADAA1(4096)` + $C^2$ wavefolder; `ADR-0030`,
+//! `ref[arch.operators.differentiability]`).
+
+use dnam_kernels::{
+    LOG_VCA_MAX_C_KNEE, LOG_VCA_MAX_ENV, LOG_VCA_MAX_OCT, LOG_VCA_MIN_C_KNEE, LOG_VCA_MIN_OCT,
+    MAX_ALG_R, MAX_LTV_MOD_INPUT, MAX_LTV_TPT_G, MAX_LTV_TPT_K_EFF, MIN_TPT_G, SOFT_RECT_EPS,
+};
+
+/// Smooth quartic soft-rectifier matching `dnam_kernels::soft_rect_quartic_f32` in `f64`.
+#[inline]
+pub(super) fn soft_rect_quartic_f64(x: f64) -> (f64, f64) {
+    let eps = f64::from(SOFT_RECT_EPS);
+    if x <= -eps {
+        return (0.0, 0.0);
+    }
+    if x >= eps {
+        return (x, 1.0);
+    }
+    let u = (x + eps) / (2.0 * eps);
+    let u2 = u * u;
+    let u3 = u2 * u;
+    let u4 = u2 * u2;
+    let p = eps * u3 * (2.0 - u);
+    let dp = u2 * (3.0 - 2.0 * u);
+    let _ = u4;
+    (p, dp)
+}
+
+/// Even-symmetric $C^2$ full-wave soft rectification and exact derivative in `f64`.
+#[inline]
+pub(super) fn smooth_full_wave_f64(u: f64) -> (f64, f64) {
+    let (p, dp) = soft_rect_quartic_f64(u);
+    let (n, dn) = soft_rect_quartic_f64(-u);
+    (p + n, dp - dn)
+}
+
+/// Evaluated LTV `TPT-SVF` forward coefficients and clamp openness flags for one lane.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LtvCoeffsF64 {
+    pub a1: f64,
+    pub a2: f64,
+    pub a3: f64,
+    pub g: f64,
+    pub k: f64,
+    pub g_scale: f64,
+    pub g_eff_raw: f64,
+    pub e_c: f64,
+    pub p_c: f64,
+    pub e_pos: f64,
+    pub oct_open: bool,
+    pub g_open: bool,
+    pub k_open: bool,
+    pub e_pos_open: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(super) fn eval_ltv_coeffs_f64(
+    g_base: f64,
+    k_base: f64,
+    w_g: f64,
+    w_p: f64,
+    w_k: f64,
+    e_prev: f64,
+    p_carrier: f64,
+) -> LtvCoeffsF64 {
+    let mod_lim = f64::from(MAX_LTV_MOD_INPUT);
+    let e_c = e_prev.clamp(-mod_lim, mod_lim);
+    let p_c = p_carrier.clamp(-mod_lim, mod_lim);
+    let oct_raw = w_g * e_c + w_p * p_c;
+    let oct_open = (-5.0..=5.0).contains(&oct_raw);
+    let g_scale = 2.0_f64.powf(oct_raw.clamp(-5.0, 5.0));
+    let g_eff_raw = g_base * g_scale;
+    let min_g = f64::from(MIN_TPT_G);
+    let max_g = f64::from(MAX_LTV_TPT_G);
+    let g_open = (min_g..=max_g).contains(&g_eff_raw);
+    let g = g_eff_raw.clamp(min_g, max_g);
+
+    let e_pos_open = e_c > 0.0;
+    let e_pos = if e_pos_open { e_c } else { 0.0 };
+    let max_k = f64::from(MAX_LTV_TPT_K_EFF);
+    let k_eff_raw = k_base + w_k * e_pos;
+    let k_open = (0.0..=max_k).contains(&k_eff_raw);
+    let k = k_eff_raw.clamp(0.0, max_k);
+
+    let a1 = 1.0 / (1.0 + g * (g + k));
+    let a2 = g * a1;
+    let a3 = g * a2;
+    LtvCoeffsF64 {
+        a1,
+        a2,
+        a3,
+        g,
+        k,
+        g_scale,
+        g_eff_raw,
+        e_c,
+        p_c,
+        e_pos,
+        oct_open,
+        g_open,
+        k_open,
+        e_pos_open,
+    }
+}
+
+/// Forward gain and exact derivatives of `UnifiedLogKneeVca` in `f64`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct VcaDerivsF64 {
+    pub g: f64,
+    pub dg_de: f64,
+    pub dg_dtheta: f64,
+    pub dg_dcknee: f64,
+    pub dg_dlscale: f64,
+    pub dg_dslope: f64,
+    pub dg_dbmakeup: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(super) fn eval_vca_f64(
+    e: f64,
+    theta_lin: f64,
+    c_knee: f64,
+    l_scale: f64,
+    slope: f64,
+    b_makeup: f64,
+) -> VcaDerivsF64 {
+    let max_env = f64::from(LOG_VCA_MAX_ENV);
+    let min_ck = f64::from(LOG_VCA_MIN_C_KNEE);
+    let max_ck = f64::from(LOG_VCA_MAX_C_KNEE);
+    let min_oct = f64::from(LOG_VCA_MIN_OCT);
+    let max_oct = f64::from(LOG_VCA_MAX_OCT);
+
+    let th = theta_lin.clamp(0.0, max_env);
+    let ck = c_knee.clamp(min_ck, max_ck);
+    let ls = l_scale.clamp(-40.0, 40.0);
+    let sl = slope.clamp(-32.0, 32.0);
+    let bm = b_makeup.clamp(min_oct, max_oct);
+
+    let e_open = e > 0.0 && e < max_env;
+    let e_c = e.clamp(0.0, max_env);
+    let excess_lin = e_c - th;
+    let ex_open = excess_lin > 0.0;
+    let e_excess = (if ex_open { excess_lin } else { 0.0 }) + ck;
+    let log_v = e_excess.log2();
+    let dlog_dx = 1.0 / (e_excess * core::f64::consts::LN_2);
+    let oct_raw = log_v - ls;
+    let oct_open = oct_raw > 0.0;
+    let excess_oct = if oct_open { oct_raw } else { 0.0 };
+    let exp_arg_raw = bm - sl * excess_oct;
+    let arg_open = exp_arg_raw > min_oct && exp_arg_raw < max_oct;
+    let g = 2.0_f64.powf(exp_arg_raw.clamp(min_oct, max_oct));
+    if !arg_open {
+        return VcaDerivsF64 {
+            g,
+            dg_de: 0.0,
+            dg_dtheta: 0.0,
+            dg_dcknee: 0.0,
+            dg_dlscale: 0.0,
+            dg_dslope: 0.0,
+            dg_dbmakeup: 0.0,
+        };
+    }
+    let dg_darg = g * core::f64::consts::LN_2;
+    let dg_dbmakeup = dg_darg;
+    let dg_dslope = -dg_darg * excess_oct;
+    if !oct_open {
+        return VcaDerivsF64 {
+            g,
+            dg_de: 0.0,
+            dg_dtheta: 0.0,
+            dg_dcknee: 0.0,
+            dg_dlscale: 0.0,
+            dg_dslope,
+            dg_dbmakeup,
+        };
+    }
+    let dg_doct = -dg_darg * sl;
+    let dg_dlscale = -dg_doct;
+    let dg_dexcess = dg_doct * dlog_dx;
+    let dg_dcknee = dg_dexcess;
+    let dg_de = if ex_open && e_open { dg_dexcess } else { 0.0 };
+    let dg_dtheta = if ex_open { -dg_dexcess } else { 0.0 };
+    VcaDerivsF64 {
+        g,
+        dg_de,
+        dg_dtheta,
+        dg_dcknee,
+        dg_dlscale,
+        dg_dslope,
+        dg_dbmakeup,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Dual2 {
+    v: f64,
+    dp: f64,
+    dn: f64,
+}
+
+impl Dual2 {
+    #[inline]
+    const fn c(v: f64) -> Self {
+        Self {
+            v,
+            dp: 0.0,
+            dn: 0.0,
+        }
+    }
+    #[inline]
+    fn add(self, o: Self) -> Self {
+        Self {
+            v: self.v + o.v,
+            dp: self.dp + o.dp,
+            dn: self.dn + o.dn,
+        }
+    }
+    #[inline]
+    fn mul(self, o: Self) -> Self {
+        Self {
+            v: self.v * o.v,
+            dp: self.dp * o.v + self.v * o.dp,
+            dn: self.dn * o.v + self.v * o.dn,
+        }
+    }
+    #[inline]
+    fn rcp(self) -> Self {
+        let inv = 1.0 / self.v;
+        let m = -inv * inv;
+        Self {
+            v: inv,
+            dp: self.dp * m,
+            dn: self.dn * m,
+        }
+    }
+    #[inline]
+    fn scale(self, s: f64) -> Self {
+        Self {
+            v: self.v * s,
+            dp: self.dp * s,
+            dn: self.dn * s,
+        }
+    }
+}
+
+/// Evaluates `AlgADAA1(0.5)` `(odd, even)` and exact analytic `f64` partial derivatives
+/// `(d_odd_drp, d_odd_drn, d_even_drp, d_even_drn)` matching `dnam_kernels::eval_alg_adaa1_f32`.
+#[inline]
+pub(super) fn eval_alg_adaa1_f64_val_and_derivs(
+    r_prev: f64,
+    r_curr: f64,
+) -> (f64, f64, f64, f64, f64, f64) {
+    let lim = f64::from(MAX_ALG_R);
+    let rp_v = r_prev.clamp(-lim, lim);
+    let rn_v = r_curr.clamp(-lim, lim);
+    if rp_v.abs().max(rn_v.abs()) == 0.0 {
+        return (0.0, 0.0, 0.75, 0.75, 0.0, 0.0);
+    }
+    let rp = Dual2 {
+        v: rp_v,
+        dp: if r_prev.abs() < lim { 1.0 } else { 0.0 },
+        dn: 0.0,
+    };
+    let rn = Dual2 {
+        v: rn_v,
+        dp: 0.0,
+        dn: if r_curr.abs() < lim { 1.0 } else { 0.0 },
+    };
+    let sp_v = (1.0 + rp_v * rp_v).sqrt();
+    let sn_v = (1.0 + rn_v * rn_v).sqrt();
+    let sp = Dual2 {
+        v: sp_v,
+        dp: (rp_v / sp_v) * rp.dp,
+        dn: 0.0,
+    };
+    let sn = Dual2 {
+        v: sn_v,
+        dp: 0.0,
+        dn: (rn_v / sn_v) * rn.dn,
+    };
+    let inv_sp = sp.rcp();
+    let inv_sn = sn.rcp();
+    let inv_sum = sn.add(sp).rcp();
+    let tn = Dual2 {
+        v: (rn_v * rn_v) / (sn_v + 1.0),
+        dp: 0.0,
+        dn: sn.dn,
+    };
+    let tp = Dual2 {
+        v: (rp_v * rp_v) / (sp_v + 1.0),
+        dp: sp.dp,
+        dn: 0.0,
+    };
+
+    let raw_odd = rn
+        .add(rp)
+        .mul(inv_sum)
+        .mul(Dual2::c(1.0).add(inv_sn.mul(inv_sp).scale(0.5)));
+
+    let t_sum = tn.add(tp);
+    let t_prod = tn.mul(tp);
+    let even_num = t_sum
+        .scale(2.0)
+        .add(t_sum.mul(t_sum))
+        .add(t_prod.mul(Dual2::c(1.0).add(t_sum)))
+        .add(rn.mul(rp));
+    let raw_even = even_num.mul(inv_sum).mul(inv_sn).mul(inv_sp);
+
+    let odd_open = raw_odd.v.abs() < 1.0;
+    let even_open = raw_even.v > 0.0 && raw_even.v < 1.0;
+    (
+        raw_odd.v.clamp(-1.0, 1.0),
+        raw_even.v.clamp(0.0, 1.0),
+        if odd_open { raw_odd.dp } else { 0.0 },
+        if odd_open { raw_odd.dn } else { 0.0 },
+        if even_open { raw_even.dp } else { 0.0 },
+        if even_open { raw_even.dn } else { 0.0 },
+    )
+}
+
+/// Evaluates odd $C^2$ wavefolder ADAA1 and exact analytic `f64` derivatives `(val, d_rp, d_rn)`
+/// matching `dnam_kernels::eval_c2_wf_odd_val_and_deriv_f32`.
+#[inline]
+pub(super) fn eval_c2_wf_odd_f64_val_and_derivs(r_prev: f64, r_curr: f64) -> (f64, f64, f64) {
+    let lim = f64::from(MAX_ALG_R);
+    let rp = r_prev.clamp(-lim, lim);
+    let rn = r_curr.clamp(-lim, lim);
+    let max_abs = rp.abs().max(rn.abs());
+    if max_abs == 0.0 {
+        return (0.0, 0.5, 0.5);
+    }
+    let lower = rp.min(rn);
+    let upper = rp.max(rn);
+    let cl_lo = lower.clamp(-1.0, 1.0);
+    let cl_hi = upper.clamp(-1.0, 1.0);
+    let inside = (cl_hi - cl_lo).max(0.0);
+    let m = 0.5 * (cl_hi + cl_lo);
+    let d = 0.5 * (cl_hi - cl_lo);
+    let m2 = m * m;
+    let d2 = d * d;
+    let om = 1.0 - (m2 + d2);
+    let q = om * om + 4.0 * m2 * d2;
+    let wf_int = m * om * q;
+
+    if max_abs <= 1.0 {
+        let dq_dm = 4.0 * m * (2.0 * d2 - om);
+        let dq_dd = 4.0 * d * (2.0 * m2 - om);
+        let dwf_dm = (om - 2.0 * m2) * q + m * om * dq_dm;
+        let dwf_dd = m * (-2.0 * d * q + om * dq_dd);
+        let sign = if rn >= rp { 1.0 } else { -1.0 };
+        let dwf_drn = 0.5 * (dwf_dm + sign * dwf_dd);
+        let dwf_drp = 0.5 * (dwf_dm - sign * dwf_dd);
+        return (wf_int, dwf_drp, dwf_drn);
+    }
+    let dist = upper - lower;
+    if inside <= 0.0 || dist <= 1.0e-12 {
+        return (0.0, 0.0, 0.0);
+    }
+    let wf_val = wf_int * (inside / dist);
+    let w_pt = |r: f64| -> f64 {
+        if r.abs() >= 1.0 {
+            0.0
+        } else {
+            let t = 1.0 - r * r;
+            r * t * t * t
+        }
+    };
+    let diff = rn - rp;
+    let d_rn = if r_curr.abs() < lim {
+        (w_pt(rn) - wf_val) / diff
+    } else {
+        0.0
+    };
+    let d_rp = if r_prev.abs() < lim {
+        (wf_val - w_pt(rp)) / diff
+    } else {
+        0.0
+    };
+    (wf_val, d_rp, d_rn)
+}

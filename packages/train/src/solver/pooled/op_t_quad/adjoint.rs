@@ -84,7 +84,7 @@ impl OpTQuadReverseState {
         d_out_r: f64,
     ) -> [f64; 4] {
         let p = &fwd.p;
-        let tr = &fwd.frames[t];
+        let tr = fwd.frame_at(t);
         let top = &tr.top;
 
         let d_yl = d_out_l + p.wet_dc_pole * self.adj_out_wet_next[0];
@@ -165,7 +165,7 @@ impl OpTQuadReverseState {
         x_r: f64,
     ) -> ([f64; 4], [f64; 4], f64, f64, f64, f64) {
         let p = &fwd.p;
-        let tr = &fwd.frames[t];
+        let tr = fwd.frame_at(t);
         let top = &tr.top;
 
         let mut d_vr_fb = [0.0_f64; 4];
@@ -189,16 +189,8 @@ impl OpTQuadReverseState {
 
             let adj_ydc = p.taper * aw + p.r_dc_eff * self.adj_ydc_next[k];
             self.adj_ydc_next[k] = adj_ydc;
-            let vd_prev = if t > 0 {
-                fwd.frames[t - 1].v_damp[k]
-            } else {
-                0.0
-            };
-            let ydc_prev = if t > 0 {
-                fwd.frames[t - 1].y_dc[k]
-            } else {
-                0.0
-            };
+            let vd_prev = fwd.prev_v_damp_at(t, k);
+            let ydc_prev = fwd.prev_y_dc_at(t, k);
             self.d_r_dc_eff += adj_ydc * (0.5 * (tr.v_damp[k] - vd_prev) + ydc_prev);
 
             let adj_vd = p.alpha_loop_dc * adj_ydc
@@ -333,7 +325,7 @@ impl OpTQuadReverseState {
         d_r_win_freeze: [f64; 4],
     ) {
         let p = &fwd.p;
-        let top = &fwd.frames[t].top;
+        let top = &fwd.frame_at(t).top;
         let [d_vr_end, d_vr_cb] = d_v_reads;
         let (d_vr_primary, stateless_cb) = if !p.need_dual && p.cb_tap_mask != 0 && p.has_any_ap {
             (d_vr_end, true)

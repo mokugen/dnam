@@ -20,7 +20,7 @@ impl OpTQuadReverseState {
             return;
         }
         let p = &fwd.p;
-        let top = &fwd.frames[t].top;
+        let top = &fwd.frame_at(t).top;
         let (r_raw, d_half_v, d_tau_vread, tau_open, dk, mu) = if is_cb_dual {
             (
                 top.cb_r_raw[k],

@@ -9,7 +9,9 @@ pub mod wire;
 
 use dnam_kernels::SONA_V5_STRIPS_PER_TIER;
 use dnam_vm::Tier;
-use dnam_vm::bin::{ControlBusV5Wire, ControlClampDescriptorWire, TempoSyncEntryWire};
+use dnam_vm::bin::{
+    ControlBusV5Wire, ControlClampDescriptorWire, DNBN_FLAG_STEREO_OUT, TempoSyncEntryWire,
+};
 use dnam_vm::math::TANK_DC_BLOCKER_48K_F32;
 
 pub use pooled::{
@@ -53,6 +55,9 @@ pub struct SonaV5ModelF64 {
     pub sample_rate_hz: f64,
     /// Canonical core oversampling base factor (`2` live `HB31_LIVE`; `4` Master; `1` bypass).
     pub oversample_factor: u16,
+    /// Binary header flags (`DNBN_FLAG_STEREO_OUT`, `DNBN_FLAG_SINGLE_INPUT`,
+    /// `DNBN_FLAG_WET_POLARITY_INV`, `DNBN_FLAG_AUTO_UNITY`).
+    pub header_flags: u16,
     /// Active metadata flags (`SONA_META_*`).
     pub sona_meta_flags: u32,
     /// Per-tier output loudness calibration scalars `[Lite, Full, Pro, Ultra]`.
@@ -113,6 +118,7 @@ impl SonaV5ModelF64 {
         Self {
             sample_rate_hz: sr,
             oversample_factor: 2,
+            header_flags: DNBN_FLAG_STEREO_OUT,
             sona_meta_flags: 0,
             tier_gain_trim: [1.0; 4],
             g_di_lr: [0.0; 2],

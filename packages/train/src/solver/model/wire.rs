@@ -5,6 +5,7 @@
 use dnam_vm::Tier;
 use dnam_vm::bin::{
     Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire,
+    DNBN_FLAG_AUTO_UNITY, DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT, DNBN_FLAG_WET_POLARITY_INV,
     DnamBinBuildInput, DnamBinView, PIPE_CANONICAL_V5_SONA, SonaV5MetaAndPooledPQWire,
     encode_dnam_bin,
 };
@@ -224,9 +225,13 @@ pub fn encode_v5_model_to_dnam_bin(
         0
     };
 
+    let allowed_hdr_flags = DNBN_FLAG_SINGLE_INPUT
+        | DNBN_FLAG_WET_POLARITY_INV
+        | DNBN_FLAG_AUTO_UNITY
+        | DNBN_FLAG_STEREO_OUT;
     let build_in = DnamBinBuildInput {
         reference_sample_rate_hz: model.sample_rate_hz.round().clamp(44_100.0, 192_000.0) as u32,
-        header_flags: 0,
+        header_flags: model.header_flags & allowed_hdr_flags,
         ext_ring_pow2_frames: ext_pow2,
         ext_ring_lines: ext_lines,
         ext_ring_format: u8::from(any_ext_f32),
@@ -262,6 +267,11 @@ pub fn decode_dnam_bin_to_v5_model(bytes: &[u8]) -> Result<SonaV5ModelF64, Train
     let view = DnamBinView::parse(bytes)?;
     let sr = f64::from(view.header.reference_sample_rate_hz.get());
     let mut model = SonaV5ModelF64::new(sr);
+    let allowed_hdr_flags = DNBN_FLAG_SINGLE_INPUT
+        | DNBN_FLAG_WET_POLARITY_INV
+        | DNBN_FLAG_AUTO_UNITY
+        | DNBN_FLAG_STEREO_OUT;
+    model.header_flags = view.header.flags.get() & allowed_hdr_flags;
     model.dc_blocker_pole_5hz = f64::from(view.runtime_meta.dc_blocker_pole_5hz.get());
     model.tail_time_ms = f64::from(view.runtime_meta.tail_time_ms.get());
     model.switch_xfade_samples = view.runtime_meta.switch_xfade_samples.get();

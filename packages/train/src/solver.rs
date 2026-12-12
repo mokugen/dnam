@@ -1,10 +1,22 @@
 //! Universal black-box `SONA v5.0` training model containers, pooled node adjoints,
 //! physics seeders, and `DNPR` live telemetry (`ref[train.pipeline.webgpu-scans-and-ozaki]`).
 
+pub mod eval;
 pub mod model;
 pub mod pooled;
 pub mod progress;
 pub mod seeders;
+
+pub use eval::{
+    CORE_PDC_BYPASS_1X, CORE_PDC_LIVE_2X, Hb31DownStateF64, Hb31UpStateF64, LModalBiquadGradsF64,
+    Node1BridgeParamsF64, Node1BridgeStateF64, Node2CabAndErStateF64, PooledPGradsF64,
+    PooledPParamsF64, PooledPStateF64, SONA_V5_CHUNK_BPTT_FRAMES, SonaV5BpttOutput,
+    SonaV5EvalConfig, SonaV5EvalGrads, SonaV5EvalState, SonaV5ForwardOutput,
+    SonaV5ParallelStemResult, SonaV5StripGradsF64, SparseErTapGradsF64, StereoAdjointStem,
+    StripFwdStepOutF64, StripStateF64, StripStepTapeF64, eval_v5_model_chunked_bptt,
+    eval_v5_model_forward, eval_v5_model_forward_and_bptt, eval_v5_model_uatt_trajectory,
+    eval_v5_stems_parallel_0ulp, step_strip_forward_f64, step_strip_reverse_f64,
+};
 
 pub use model::{
     DEFAULT_LOG2_FC_1KHZ, L_MODAL_BIQUADS_PER_TIER, LModalBiquadF64, MAX_LOG2_FC_HZ,
