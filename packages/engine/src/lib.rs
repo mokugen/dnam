@@ -38,5 +38,5 @@ pub mod types;
 pub use container::{extract_dnam_bin, strip_container_to_tier};
 pub use dynamic::DynamicDnamEngine;
 pub use engine::{DnamAudioIo, DnamEngine, EngineBackend, HostShellPatchbay};
-pub use provenance::PreviewGuardState;
+pub use provenance::{PreviewGuardState, synthesize_dnam_preview};
 pub use types::{DnamTelemetrySnapshot, FtzDazGuard, Tier};

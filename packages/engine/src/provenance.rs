@@ -22,6 +22,8 @@ pub mod fingerprint;
 #[forbid(unsafe_code)]
 pub mod preview_guard;
 #[forbid(unsafe_code)]
+pub mod preview_synth;
+#[forbid(unsafe_code)]
 mod provider;
 #[forbid(unsafe_code)]
 pub mod seal;
@@ -64,6 +66,10 @@ pub use chacha20::{chacha20_block_64b, chacha20_xor_arena_blocks};
 pub use preview_guard::{
     MICRO_ECHO_MAX_ABS_GAIN, MICRO_ECHO_MAX_DELAY_SAMPLES, MICRO_ECHO_MIN_DELAY_SAMPLES,
     MICRO_ECHO_TAPS, PreviewGuardState,
+};
+pub use preview_synth::{
+    apply_preview_allpass_dispersion_l0_l3, apply_stage_fused_preview_arena0_in_place,
+    derive_so4_rotation_from_seed, synthesize_dnam_preview,
 };
 #[cfg(feature = "crypto")]
 pub use provider::RustCryptoProvider;
