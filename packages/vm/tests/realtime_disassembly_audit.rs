@@ -17,8 +17,8 @@ mod realtime_disassembly_audit {
 use std::collections::{BTreeMap, BTreeSet};
 
 use dnam_kernels::{
-    ApModalBank8, ErSparseBankHot, OpNPreHotState, OpNPreV4Hoisted, OpNPreV4HotState,
-    PhasorQ32Bank4, T1PlusKernel, T1PlusParams, step_er_sparse_bank,
+    ApModalBank8, OpNPreHotState, OpNPreV4Hoisted, OpNPreV4HotState, PhasorQ32Bank4, T1PlusKernel,
+    T1PlusParams,
 };
 use dnam_vm::graph::{
     AtomicStripParamsHot, AtomicStripStateHot, PooledBusPHot, PooledPStepParams, SparseErBank8Hot,
@@ -65,14 +65,6 @@ fn retain_vm_realtime_roots() {
     core::hint::black_box::<fn(&mut T1PlusKernel, f32, f32, f32, f32, &T1PlusParams) -> [f32; 8]>(
         T1PlusKernel::step_stereo,
     );
-    core::hint::black_box::<
-        fn(
-            &ErSparseBankHot<8>,
-            &[f32; ER_SPARSE_RING_CAP],
-            &[f32; ER_SPARSE_RING_CAP],
-            usize,
-        ) -> (f32, f32),
-    >(step_er_sparse_bank::<8>);
     core::hint::black_box::<fn(&[u8]) -> Result<dnam_vm::DnamBinView<'_>, VmError>>(
         bind_dnam_bin_prevalidated,
     );

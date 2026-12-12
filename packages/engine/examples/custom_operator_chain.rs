@@ -1,15 +1,16 @@
-//! Example 5: Host-Shell Patchbay & Standalone `SONA` Zero-`FDIV` Operator Chain
+//! Example 5: Host-Shell Patchbay & Standalone `SONA v5.0` Zero-`FDIV` Operator Chain
 //! (`examples/custom_operator_chain.rs`).
 //!
 //! Demonstrates composing Layer 1 [`HostShellPatchbay`] with shared `dnam-kernels` and `dnam-vm`
-//! 32-bit operators inside a caller-held [`FtzDazGuard`]:
+//! 32-bit `SONA v5.0` operators inside a caller-held [`FtzDazGuard`]:
 //! - `HostShellPatchbay` (`IoRoutingMode::FourCableMethod`, zero runtime crossovers, structural
 //!   `S_{ret->send} == 0_{2x2}` isolation, and voltage-normalized M/S width)
 //! - `Op-P` (`T1DcBlockerKernel` + `HilbertH1Kernel` + `T1SubHarmonicKernel` + `PhasorQ32Bank4`)
 //! - `Q0_192Phase` + `contractive_rotor_f32` (`c^2 + s^2 <= 1.0`)
-//! - `Op-N` stereo `CoreQuad` (`step_core_quad_v4_stereo8` on `InterleavedStereo8<GpuVec4>`) +
-//!   `eval_c2_wavefolder_adaa_vec4`
-//! - `Op-M` 4-pole stereo Kautz modal cabinet resonator (`step_kautz_quad_vec4`)
+//! - `HB31_LIVE` `2x` oversampling (`HbFir31UpsamplerStereo` / `HbFir31Downsampler2Ch`)
+//! - Homogeneous `SONA v5.0` strip (`StripParamsV5` + `step_strip_v5_stereo8` on
+//!   `InterleavedStereo8<GpuVec4>`)
+//! - AP-chained orthonormal modal bank (`ApModalBank8`)
 //!
 //! Run with:
 //!   `cargo run -p dnam-engine --example custom_operator_chain`
@@ -19,11 +20,10 @@
 use dnam_engine::engine::patchbay::IoRoutingMode;
 use dnam_engine::{FtzDazGuard, HostShellPatchbay};
 use dnam_kernels::{
-    CoreQuadV4ParamsStereo4, GpuVec4, HilbertH1Kernel, InterleavedStereo8, KautzQuadState,
-    KernelVec4, PhasorQ32Bank4, SonaBlockStateStereo8, SonaParaLruDuhemCoeffs4,
-    SonaToneFoldedBlock0, SonaToneWeights4, T1DcBlockerKernel, T1SubHarmonicKernel, TptSvfCoeffs4,
-    compute_op_p_and_phasor_pair, eval_c2_wavefolder_adaa_vec4, step_core_quad_v4_stereo8,
-    step_kautz_quad_vec4,
+    ApModalBank8, GpuVec4, HbFir31Downsampler2Ch, HbFir31UpsamplerStereo, HilbertH1Kernel,
+    InterleavedStereo8, KernelVec4, PhasorQ32Bank4, StereoVec8, StripCoreMode,
+    StripHotStateStereo8, StripParamsV5, T1DcBlockerKernel, T1SubHarmonicKernel,
+    compute_op_p_and_phasor_pair, prewarp_tan_pi_f_over_fs_f32, step_strip_v5_stereo8,
 };
 use dnam_vm::math::{Q0_192Phase, contractive_rotor_f32};
 
@@ -42,47 +42,41 @@ fn main() {
     let mut phasors = PhasorQ32Bank4::from_freqs_hz([1.5, 3.0, 4.5, 6.0], 1.0 / 48_000.0);
     let mut lfo_phase = Q0_192Phase::default();
 
-    // 3. Op-N 4-lane stereo CoreQuad (TPT-SVF -> Selective-Duhem ParaLRU -> AlgADAA1 + GLU)
-    let svf_g = GpuVec4([0.08, 0.16, 0.32, 0.55]);
-    let svf_k = GpuVec4([0.707, 0.707, 0.707, 0.707]);
-    let core_params = CoreQuadV4ParamsStereo4 {
-        svf: TptSvfCoeffs4::from_gk(svf_g, svf_k),
-        tone: SonaToneFoldedBlock0::from_weights(&SonaToneWeights4::lp_only()),
-        lru: SonaParaLruDuhemCoeffs4::from_clamped(
-            GpuVec4::splat(0.95),
-            GpuVec4::splat(0.25),
-            GpuVec4::splat(0.35),
-            GpuVec4::splat(1.2),
-            GpuVec4::splat(0.5),
-            GpuVec4::splat(0.25),
-        ),
-        two_svf_g: svf_g.add(svf_g),
-        svf_k_nl: GpuVec4::zero(),
-        rect_sign: GpuVec4::splat(1.0),
-        g0: GpuVec4::splat(0.9),
-        g_inf: GpuVec4::splat(1.1),
-        d_pre: GpuVec4::splat(0.1),
-        se_w_sq: GpuVec4::splat(0.25),
-        se_d_bus: GpuVec4::splat(0.1),
-        adaa_drive: GpuVec4::splat(1.25),
-        lru_bias_drive: GpuVec4::splat(0.05),
-        lin_mix: GpuVec4::zero(),
-        wavefolder_mix: GpuVec4::splat(0.2),
-        glu_mix: GpuVec4::splat(0.15),
-        out_gain: GpuVec4::splat(1.0),
-    };
-    let mut core_state = SonaBlockStateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
-    let mut prev_wf_in = GpuVec4::zero();
+    // 3. HB31_LIVE 2x oversampler + SONA v5.0 homogeneous [L -> M -> D -> S] x 4 + L_4 strip
+    let mut hb_up = HbFir31UpsamplerStereo::new();
+    let mut hb_dn = HbFir31Downsampler2Ch::new();
+    let mut strip_params = StripParamsV5::<GpuVec4>::identity_bypass();
+    strip_params.w_in_mid = GpuVec4::splat(0.75);
+    strip_params.w_in_side = GpuVec4::splat(0.5);
+    strip_params.cells[0].l.g_base = GpuVec4::from_array([
+        prewarp_tan_pi_f_over_fs_f32(0.02),
+        prewarp_tan_pi_f_over_fs_f32(0.06),
+        prewarp_tan_pi_f_over_fs_f32(0.14),
+        prewarp_tan_pi_f_over_fs_f32(0.26),
+    ]);
+    strip_params.cells[0].s.drive = GpuVec4::splat(1.5);
+    strip_params.cells[0].s.lin_mix = GpuVec4::splat(0.25);
+    strip_params.cells[0].s.wf_mix = GpuVec4::splat(0.2);
+    let mut strip_state = StripHotStateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
 
-    // 4. Op-M 4-pole stereo Kautz modal bank
-    let mut kautz = KautzQuadState::new(
-        GpuVec4([0.96, 0.94, 0.91, 0.88]),
-        GpuVec4([0.12, 0.24, 0.36, 0.48]),
-        GpuVec4::splat(0.25),
-        GpuVec4::splat(0.22),
-        GpuVec4::splat(-0.08),
-        GpuVec4::splat(0.20),
-        GpuVec4::splat(0.07),
+    // 4. AP-chained orthonormal L_modal cabinet resonator bank
+    let mut modal = ApModalBank8::new();
+    modal.set_params(
+        [
+            prewarp_tan_pi_f_over_fs_f32(110.0 / 48_000.0),
+            prewarp_tan_pi_f_over_fs_f32(220.0 / 48_000.0),
+            prewarp_tan_pi_f_over_fs_f32(440.0 / 48_000.0),
+            prewarp_tan_pi_f_over_fs_f32(880.0 / 48_000.0),
+            prewarp_tan_pi_f_over_fs_f32(1_600.0 / 48_000.0),
+            prewarp_tan_pi_f_over_fs_f32(2_800.0 / 48_000.0),
+            prewarp_tan_pi_f_over_fs_f32(4_400.0 / 48_000.0),
+            prewarp_tan_pi_f_over_fs_f32(6_500.0 / 48_000.0),
+        ],
+        [0.35; 8],
+        [0.25, 0.20, 0.18, 0.15, 0.12, 0.10, 0.08, 0.05],
+        [0.10, 0.12, 0.14, 0.12, 0.10, 0.08, 0.06, 0.04],
+        [0.25, 0.20, 0.18, 0.15, 0.12, 0.10, 0.08, 0.05],
+        [-0.10, -0.12, -0.14, -0.12, -0.10, -0.08, -0.06, -0.04],
     );
 
     let mut peak_out = 0.0_f32;
@@ -108,29 +102,40 @@ fn main() {
             vm_in[0] + 0.02 * lfo_sin,
         );
 
-        let core_in_l = GpuVec4::splat(vm_in[0] + 0.10 * op_p.features[0]);
-        let core_in_r = GpuVec4::splat(vm_in[1] + 0.10 * op_p.features[1]);
-        let core_out = step_core_quad_v4_stereo8(
-            InterleavedStereo8 {
-                left: core_in_l,
-                right: core_in_r,
-            },
-            &mut core_state,
-            &core_params,
-        );
-        let (wf_l, wf_r) = eval_c2_wavefolder_adaa_vec4(prev_wf_in, core_out.o_tilde.left);
-        prev_wf_in = core_out.o_tilde.left;
+        let up_in = [
+            vm_in[0] + 0.10 * op_p.features[0],
+            vm_in[1] + 0.10 * op_p.features[1],
+        ];
+        let sub = hb_up.step(up_in);
+        let y_sub0 = step_strip_v5_stereo8(
+            sub[0],
+            InterleavedStereo8::zero(),
+            InterleavedStereo8::zero(),
+            StripCoreMode::Live2x,
+            &mut strip_state,
+            None,
+            &strip_params,
+        )
+        .out;
+        let y_sub1 = step_strip_v5_stereo8(
+            sub[1],
+            InterleavedStereo8::zero(),
+            InterleavedStereo8::zero(),
+            StripCoreMode::Live2x,
+            &mut strip_state,
+            None,
+            &strip_params,
+        )
+        .out;
+        let core_1x = hb_dn.step(y_sub0, y_sub1);
+        let (modal_out, _) = modal.step_stereo(core_1x);
 
-        let drive_l = 0.25 * (core_out.o_tilde.left.add(wf_l)).to_array()[0];
-        let drive_r = 0.25 * (core_out.o_tilde.right.add(wf_r)).to_array()[0];
-        let vm_out = step_kautz_quad_vec4(&mut kautz, drive_l, drive_r);
-
-        let ports_out = patchbay.route_post_vm([vm_out.0, vm_out.1], dry_tap, send_out);
+        let ports_out = patchbay.route_post_vm(modal_out, dry_tap, send_out);
         peak_out = peak_out.max(ports_out[2].abs()).max(ports_out[3].abs());
     }
 
     println!(
-        "Patchbay + SONA kernel chain processed 256 frames | Peak Main Out: {:.6} | Max Rotor Norm (<= 1.0): {:.8}",
+        "Patchbay + SONA v5.0 kernel chain processed 256 frames | Peak Main Out: {:.6} | Max Rotor Norm (<= 1.0): {:.8}",
         peak_out, max_rotor_norm,
     );
     assert!(max_rotor_norm <= 1.0);
