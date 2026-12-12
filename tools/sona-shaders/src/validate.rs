@@ -284,11 +284,11 @@ mod tests {
 
     #[test]
     fn rejects_64bit_types_and_sram_overflow() {
-        let spec = KernelId::PrescreenPopulation.expected_spec();
+        let spec = KernelId::StripLmFwd256.expected_spec();
         let bad_64bit = r#"
 @group(0) @binding(0) var<storage, read_write> buf: array<u64>;
 @compute @workgroup_size(256, 1, 1)
-fn prescreen_population() {
+fn strip_lm_fwd_256() {
     buf[0] = 1lu;
 }
 "#;
@@ -300,18 +300,22 @@ fn prescreen_population() {
         );
 
         let big_sram = r#"
-struct Uniforms { a: u32, b: u32, c: u32, d: u32, e: f32, f: f32, g: u32, h: u32 }
+struct Uniforms { a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32, h: u32 }
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
-@group(0) @binding(1) var<storage> input_audio: array<vec2<f32>>;
-@group(0) @binding(2) var<storage> target_audio: array<vec2<f32>>;
-@group(0) @binding(3) var<storage> seed_params: array<f32>;
-@group(0) @binding(4) var<storage, read_write> seed_losses: array<f32>;
-var<workgroup> huge: array<f32, 4096>;
+@group(0) @binding(1) var<storage> inputs: array<vec4<f32>>;
+@group(0) @binding(2) var<storage> mod_inputs: array<vec4<f32>>;
+@group(0) @binding(3) var<storage> stage_params: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> tile_checkpoints: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read_write> outputs: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read_write> aux_outputs: array<vec4<f32>>;
+var<workgroup> huge: array<f32, 1025>;
 @compute @workgroup_size(256, 1, 1)
-fn prescreen_population(@builtin(local_invocation_index) lid: u32) {
-    huge[lid] = input_audio[0].x + target_audio[0].x + seed_params[0] + f32(uniforms.a);
+fn strip_lm_fwd_256(@builtin(local_invocation_index) lid: u32) {
+    huge[lid] = inputs[0].x + mod_inputs[0].x + stage_params[0].x + f32(uniforms.a);
     workgroupBarrier();
-    seed_losses[lid] = huge[lid];
+    tile_checkpoints[lid] = vec4<f32>(huge[lid]);
+    outputs[lid] = vec4<f32>(huge[lid]);
+    aux_outputs[lid] = vec4<f32>(huge[lid]);
 }
 "#;
         let overflow_err = validate_kernel_wgsl(spec, big_sram, false).unwrap_err();

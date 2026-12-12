@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Canonical 6-kernel registry, expected binding ABI specs, browser WebGPU preparation, and
-//! JSON manifest types (`ref[train.pipeline.webgpu-scans-and-ozaki]`).
+//! Canonical 7-kernel SONA v5.0 registry, expected binding ABI specs, browser WebGPU preparation,
+//! and JSON manifest types (`ADR-0030`, `ref[train.pipeline.webgpu-scans-and-ozaki]`).
 
 use crate::abi::{UNIFORM_STRUCT_BYTES, WORKGROUP_SIZE};
 use serde::{Deserialize, Serialize};
@@ -12,14 +12,15 @@ pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 /// Target triple passed to `spirv-builder`.
 pub const SHADER_TARGET_TRIPLE: &str = "spirv-unknown-naga-wgsl";
 
-/// Canonical identifiers of all six 32-bit SONA v4.0 WebGPU compute kernels.
+/// Canonical identifiers of all seven 32-bit SONA v5.0 WebGPU compute kernels (`<= 4,096 B` SRAM).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KernelId {
-    PrescreenPopulation,
-    FusedCoreScan256,
-    AdjointScan256,
-    TileMixFwdAdj,
+    StripLmFwd256,
+    StripLmAdj256,
+    StripDsFwd256,
+    StripDsAdj256,
+    ReadoutDownsample256,
     OzakiGramRhsI32,
     InnerOptStep,
 }
@@ -29,10 +30,11 @@ impl KernelId {
     #[must_use]
     pub const fn entry_point(self) -> &'static str {
         match self {
-            Self::PrescreenPopulation => "prescreen_population",
-            Self::FusedCoreScan256 => "fused_core_scan_256",
-            Self::AdjointScan256 => "adjoint_scan_256",
-            Self::TileMixFwdAdj => "tile_mix_fwd_adj",
+            Self::StripLmFwd256 => "strip_lm_fwd_256",
+            Self::StripLmAdj256 => "strip_lm_adj_256",
+            Self::StripDsFwd256 => "strip_ds_fwd_256",
+            Self::StripDsAdj256 => "strip_ds_adj_256",
+            Self::ReadoutDownsample256 => "readout_downsample_256",
             Self::OzakiGramRhsI32 => "ozaki_gram_rhs_i32",
             Self::InnerOptStep => "inner_opt_step",
         }
@@ -42,12 +44,13 @@ impl KernelId {
     #[must_use]
     pub const fn expected_spec(self) -> &'static ExpectedKernelSpec {
         match self {
-            Self::PrescreenPopulation => &EXPECTED_KERNELS[0],
-            Self::FusedCoreScan256 => &EXPECTED_KERNELS[1],
-            Self::AdjointScan256 => &EXPECTED_KERNELS[2],
-            Self::TileMixFwdAdj => &EXPECTED_KERNELS[3],
-            Self::OzakiGramRhsI32 => &EXPECTED_KERNELS[4],
-            Self::InnerOptStep => &EXPECTED_KERNELS[5],
+            Self::StripLmFwd256 => &EXPECTED_KERNELS[0],
+            Self::StripLmAdj256 => &EXPECTED_KERNELS[1],
+            Self::StripDsFwd256 => &EXPECTED_KERNELS[2],
+            Self::StripDsAdj256 => &EXPECTED_KERNELS[3],
+            Self::ReadoutDownsample256 => &EXPECTED_KERNELS[4],
+            Self::OzakiGramRhsI32 => &EXPECTED_KERNELS[5],
+            Self::InnerOptStep => &EXPECTED_KERNELS[6],
         }
     }
 }
@@ -79,7 +82,7 @@ pub struct ExpectedKernelSpec {
     pub bindings: &'static [BindingSpec],
 }
 
-const PRESCREEN_BINDINGS: &[BindingSpec] = &[
+const STRIP_LM_FWD_BINDINGS: &[BindingSpec] = &[
     BindingSpec {
         binding: 0,
         name: "uniforms",
@@ -87,103 +90,37 @@ const PRESCREEN_BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         binding: 1,
-        name: "input_audio",
+        name: "inputs",
         access: BindingAccess::StorageRead,
     },
     BindingSpec {
         binding: 2,
-        name: "target_audio",
+        name: "mod_inputs",
         access: BindingAccess::StorageRead,
     },
     BindingSpec {
         binding: 3,
-        name: "seed_params",
+        name: "stage_params",
         access: BindingAccess::StorageRead,
     },
     BindingSpec {
         binding: 4,
-        name: "seed_losses",
-        access: BindingAccess::StorageReadWrite,
-    },
-];
-
-const FUSED_CORE_BINDINGS: &[BindingSpec] = &[
-    BindingSpec {
-        binding: 0,
-        name: "uniforms",
-        access: BindingAccess::Uniform,
-    },
-    BindingSpec {
-        binding: 1,
-        name: "core_inputs",
-        access: BindingAccess::StorageRead,
-    },
-    BindingSpec {
-        binding: 2,
-        name: "quad_params",
-        access: BindingAccess::StorageRead,
-    },
-    BindingSpec {
-        binding: 3,
         name: "tile_checkpoints",
         access: BindingAccess::StorageReadWrite,
-    },
-    BindingSpec {
-        binding: 4,
-        name: "feature_outputs",
-        access: BindingAccess::StorageReadWrite,
-    },
-];
-
-const ADJOINT_BINDINGS: &[BindingSpec] = &[
-    BindingSpec {
-        binding: 0,
-        name: "uniforms",
-        access: BindingAccess::Uniform,
-    },
-    BindingSpec {
-        binding: 1,
-        name: "core_inputs",
-        access: BindingAccess::StorageRead,
-    },
-    BindingSpec {
-        binding: 2,
-        name: "quad_params",
-        access: BindingAccess::StorageRead,
-    },
-    BindingSpec {
-        binding: 3,
-        name: "tile_checkpoints",
-        access: BindingAccess::StorageRead,
-    },
-    BindingSpec {
-        binding: 4,
-        name: "d_loss_d_features",
-        access: BindingAccess::StorageRead,
     },
     BindingSpec {
         binding: 5,
-        name: "d_loss_d_inputs",
+        name: "outputs",
         access: BindingAccess::StorageReadWrite,
     },
     BindingSpec {
         binding: 6,
-        name: "param_grads",
+        name: "aux_outputs",
         access: BindingAccess::StorageReadWrite,
-    },
-    BindingSpec {
-        binding: 7,
-        name: "tile_adj_boundaries",
-        access: BindingAccess::StorageReadWrite,
-    },
-    BindingSpec {
-        binding: 8,
-        name: "feature_outputs",
-        access: BindingAccess::StorageRead,
     },
 ];
 
-const TILE_MIX_BINDINGS: &[BindingSpec] = &[
+const STRIP_LM_ADJ_BINDINGS: &[BindingSpec] = &[
     BindingSpec {
         binding: 0,
         name: "uniforms",
@@ -191,27 +128,171 @@ const TILE_MIX_BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         binding: 1,
-        name: "block_inputs_or_d_loss_d_inputs",
-        access: BindingAccess::StorageReadWrite,
+        name: "inputs",
+        access: BindingAccess::StorageRead,
     },
     BindingSpec {
         binding: 2,
-        name: "tile_descriptors",
+        name: "mod_inputs",
         access: BindingAccess::StorageRead,
     },
     BindingSpec {
         binding: 3,
-        name: "feature_outputs",
+        name: "stage_params",
         access: BindingAccess::StorageRead,
     },
     BindingSpec {
         binding: 4,
-        name: "tile_weight_grads",
+        name: "tile_checkpoints",
+        access: BindingAccess::StorageRead,
+    },
+    BindingSpec {
+        binding: 5,
+        name: "upstream_adjs",
+        access: BindingAccess::StorageRead,
+    },
+    BindingSpec {
+        binding: 6,
+        name: "downstream_adjs",
+        access: BindingAccess::StorageReadWrite,
+    },
+    BindingSpec {
+        binding: 7,
+        name: "param_grads",
+        access: BindingAccess::StorageReadWrite,
+    },
+    BindingSpec {
+        binding: 8,
+        name: "tile_adj_boundaries",
+        access: BindingAccess::StorageReadWrite,
+    },
+];
+
+const STRIP_DS_FWD_BINDINGS: &[BindingSpec] = &[
+    BindingSpec {
+        binding: 0,
+        name: "uniforms",
+        access: BindingAccess::Uniform,
+    },
+    BindingSpec {
+        binding: 1,
+        name: "inputs",
+        access: BindingAccess::StorageRead,
+    },
+    BindingSpec {
+        binding: 2,
+        name: "p_carrier",
+        access: BindingAccess::StorageRead,
+    },
+    BindingSpec {
+        binding: 3,
+        name: "cell_params",
+        access: BindingAccess::StorageRead,
+    },
+    BindingSpec {
+        binding: 4,
+        name: "tile_checkpoints",
         access: BindingAccess::StorageReadWrite,
     },
     BindingSpec {
         binding: 5,
-        name: "d_loss_d_features",
+        name: "y_s_outputs",
+        access: BindingAccess::StorageReadWrite,
+    },
+    BindingSpec {
+        binding: 6,
+        name: "e_outputs",
+        access: BindingAccess::StorageReadWrite,
+    },
+];
+
+const STRIP_DS_ADJ_BINDINGS: &[BindingSpec] = &[
+    BindingSpec {
+        binding: 0,
+        name: "uniforms",
+        access: BindingAccess::Uniform,
+    },
+    BindingSpec {
+        binding: 1,
+        name: "inputs",
+        access: BindingAccess::StorageRead,
+    },
+    BindingSpec {
+        binding: 2,
+        name: "p_carrier",
+        access: BindingAccess::StorageRead,
+    },
+    BindingSpec {
+        binding: 3,
+        name: "cell_params",
+        access: BindingAccess::StorageRead,
+    },
+    BindingSpec {
+        binding: 4,
+        name: "tile_checkpoints",
+        access: BindingAccess::StorageRead,
+    },
+    BindingSpec {
+        binding: 5,
+        name: "upstream_adjs",
+        access: BindingAccess::StorageRead,
+    },
+    BindingSpec {
+        binding: 6,
+        name: "downstream_adjs",
+        access: BindingAccess::StorageReadWrite,
+    },
+    BindingSpec {
+        binding: 7,
+        name: "param_grads",
+        access: BindingAccess::StorageReadWrite,
+    },
+    BindingSpec {
+        binding: 8,
+        name: "tile_adj_boundaries",
+        access: BindingAccess::StorageReadWrite,
+    },
+];
+
+const READOUT_DOWNSAMPLE_BINDINGS: &[BindingSpec] = &[
+    BindingSpec {
+        binding: 0,
+        name: "uniforms",
+        access: BindingAccess::Uniform,
+    },
+    BindingSpec {
+        binding: 1,
+        name: "l2_taps",
+        access: BindingAccess::StorageRead,
+    },
+    BindingSpec {
+        binding: 2,
+        name: "l4_taps",
+        access: BindingAccess::StorageRead,
+    },
+    BindingSpec {
+        binding: 3,
+        name: "readout_params",
+        access: BindingAccess::StorageRead,
+    },
+    BindingSpec {
+        binding: 4,
+        name: "dry_or_upstream_adj",
+        access: BindingAccess::StorageRead,
+    },
+    BindingSpec {
+        binding: 5,
+        name: "primary_out",
+        access: BindingAccess::StorageReadWrite,
+    },
+    BindingSpec {
+        binding: 6,
+        name: "l4_adj_out",
+        access: BindingAccess::StorageReadWrite,
+    },
+    BindingSpec {
+        binding: 7,
+        name: "weight_grads",
         access: BindingAccess::StorageReadWrite,
     },
 ];
@@ -282,35 +363,42 @@ const INNER_OPT_BINDINGS: &[BindingSpec] = &[
     },
 ];
 
-/// Canonical specification table for all six SONA v4.0 WebGPU compute kernels.
-pub const EXPECTED_KERNELS: [ExpectedKernelSpec; 6] = [
+/// Canonical specification table for all seven SONA v5.0 WebGPU compute kernels.
+pub const EXPECTED_KERNELS: [ExpectedKernelSpec; 7] = [
     ExpectedKernelSpec {
-        id: KernelId::PrescreenPopulation,
-        entry_point: KernelId::PrescreenPopulation.entry_point(),
+        id: KernelId::StripLmFwd256,
+        entry_point: KernelId::StripLmFwd256.entry_point(),
         workgroup_size: [WORKGROUP_SIZE, 1, 1],
         uniform_bytes: UNIFORM_STRUCT_BYTES as u32,
-        bindings: PRESCREEN_BINDINGS,
+        bindings: STRIP_LM_FWD_BINDINGS,
     },
     ExpectedKernelSpec {
-        id: KernelId::FusedCoreScan256,
-        entry_point: KernelId::FusedCoreScan256.entry_point(),
+        id: KernelId::StripLmAdj256,
+        entry_point: KernelId::StripLmAdj256.entry_point(),
         workgroup_size: [WORKGROUP_SIZE, 1, 1],
         uniform_bytes: UNIFORM_STRUCT_BYTES as u32,
-        bindings: FUSED_CORE_BINDINGS,
+        bindings: STRIP_LM_ADJ_BINDINGS,
     },
     ExpectedKernelSpec {
-        id: KernelId::AdjointScan256,
-        entry_point: KernelId::AdjointScan256.entry_point(),
+        id: KernelId::StripDsFwd256,
+        entry_point: KernelId::StripDsFwd256.entry_point(),
         workgroup_size: [WORKGROUP_SIZE, 1, 1],
         uniform_bytes: UNIFORM_STRUCT_BYTES as u32,
-        bindings: ADJOINT_BINDINGS,
+        bindings: STRIP_DS_FWD_BINDINGS,
     },
     ExpectedKernelSpec {
-        id: KernelId::TileMixFwdAdj,
-        entry_point: KernelId::TileMixFwdAdj.entry_point(),
+        id: KernelId::StripDsAdj256,
+        entry_point: KernelId::StripDsAdj256.entry_point(),
         workgroup_size: [WORKGROUP_SIZE, 1, 1],
         uniform_bytes: UNIFORM_STRUCT_BYTES as u32,
-        bindings: TILE_MIX_BINDINGS,
+        bindings: STRIP_DS_ADJ_BINDINGS,
+    },
+    ExpectedKernelSpec {
+        id: KernelId::ReadoutDownsample256,
+        entry_point: KernelId::ReadoutDownsample256.entry_point(),
+        workgroup_size: [WORKGROUP_SIZE, 1, 1],
+        uniform_bytes: UNIFORM_STRUCT_BYTES as u32,
+        bindings: READOUT_DOWNSAMPLE_BINDINGS,
     },
     ExpectedKernelSpec {
         id: KernelId::OzakiGramRhsI32,
@@ -328,7 +416,7 @@ pub const EXPECTED_KERNELS: [ExpectedKernelSpec; 6] = [
     },
 ];
 
-const _: () = assert!(EXPECTED_KERNELS.len() == 6);
+const _: () = assert!(EXPECTED_KERNELS.len() == 7);
 
 /// Binding record persisted into `wgsl/manifest.json`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
