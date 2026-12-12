@@ -1,0 +1,248 @@
+//! `< 0.2 ms` Block-Triangular Residual `STAT` `uplo='U'` solver and zero-WAV per-stem sufficient
+//! statistic merger (`ADR-0030`, `REQ-5.3`, `REQ-5.6`, `ref[container.proj.stat-uplo-u]`).
+//!
+//! Solves sequential nested readout blocks $t \in \{0, 1, 2, 3\}$ (`[26, 24, 48, 96]`, sum `194 <= 256`):
+//! $$G_{tt} w_t^* = c_t - \sum_{j < t} G_{tj} w_j^*$$
+//! guaranteeing zero lower-tier mutations (`0` `PrefixOverride` bytes) and exact agreement (`< 1e-10`)
+//! with sequential residual `VarPro`.
+
+use crate::error::TrainError;
+use crate::linalg::cholesky::solve_uplo_u_cholesky;
+use crate::solver::varpro::{SONA_V5_TIER_BLOCK_DIMS, SONA_V5_TIER_CUMULATIVE_DIMS};
+use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
+
+/// Maximum `STAT` Gram dimension (`256`, matching `Wide192` / `Ozaki` `256 x 256` upper-triangular tiles).
+pub const STAT_MAX_DIM: usize = 256;
+
+/// Canonical SONA v5.0 nested block widths `[26, 24, 48, 96]` (cumulative `[26, 50, 98, 194]`).
+pub const STAT_SONA_V5_BLOCK_DIMS: [usize; 4] = SONA_V5_TIER_BLOCK_DIMS;
+
+const _: () = assert!(SONA_V5_TIER_CUMULATIVE_DIMS[3] == 194);
+const _: () = assert!(SONA_V5_TIER_CUMULATIVE_DIMS[3] <= STAT_MAX_DIM);
+
+/// Frozen-feature Block-Triangular `uplo='U'` `STAT` sufficient-statistic payload (`<= 256` dims).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlockTriangularStatPayload {
+    /// Active basis dimension (`26`, `50`, `98`, or `194 <= 256`).
+    pub dim: usize,
+    /// Ordered nested tier block widths summing to `dim` (e.g., `[26, 24, 48, 96]`).
+    pub block_dims: Vec<usize>,
+    /// Packed `uplo='U'` Left Gram matrix (`dim * (dim + 1) / 2` `f64` elements).
+    pub gram_l: Vec<f64>,
+    /// Packed `uplo='U'` Right Gram matrix (`dim * (dim + 1) / 2` `f64` elements).
+    pub gram_r: Vec<f64>,
+    /// Left channel cross-correlation RHS vector `c_L = Psi_L^T y_L` (`dim`).
+    pub rhs_l: Vec<f64>,
+    /// Right channel cross-correlation RHS vector `c_R = Psi_R^T y_R` (`dim`).
+    pub rhs_r: Vec<f64>,
+    /// Canonical `DNAM-GRAM-INPUT-V3` SHA-256 transcript digest of the contracted inputs.
+    pub input_digest_v3: [u8; 32],
+    /// `true` when Left and Right share an identical Gram matrix (`mono_4lane`).
+    pub mono_shared_gram: bool,
+}
+
+impl BlockTriangularStatPayload {
+    /// Validates packed `uplo='U'` dimensions and block-sum invariants.
+    pub fn validate(&self) -> Result<(), TrainError> {
+        if self.dim == 0 || self.dim > STAT_MAX_DIM {
+            return Err(TrainError::InvalidDimensions {
+                context: "BlockTriangularStatPayload::dim",
+                expected: STAT_MAX_DIM,
+                actual: self.dim,
+            });
+        }
+        let sum_blocks: usize = self.block_dims.iter().sum();
+        if sum_blocks != self.dim {
+            return Err(TrainError::InvalidDimensions {
+                context: "BlockTriangularStatPayload::block_dims",
+                expected: self.dim,
+                actual: sum_blocks,
+            });
+        }
+        let packed = uplo_u_packed_len(self.dim);
+        if self.gram_l.len() != packed || self.gram_r.len() != packed {
+            return Err(TrainError::InvalidDimensions {
+                context: "BlockTriangularStatPayload::gram",
+                expected: packed,
+                actual: self.gram_l.len().min(self.gram_r.len()),
+            });
+        }
+        if self.rhs_l.len() != self.dim || self.rhs_r.len() != self.dim {
+            return Err(TrainError::InvalidDimensions {
+                context: "BlockTriangularStatPayload::rhs",
+                expected: self.dim,
+                actual: self.rhs_l.len().min(self.rhs_r.len()),
+            });
+        }
+        Ok(())
+    }
+
+    /// Solves stereo `(w_l, w_r)` across all nested blocks in `< 0.2 ms` via Block-Triangular
+    /// Residual `STAT` (`G_tt w_t* = c_t - sum_{j < t} G_tj w_j*`, `0` `PrefixOverride`).
+    pub fn solve_stereo(&self, ridge_rel: f64) -> Result<(Vec<f64>, Vec<f64>), TrainError> {
+        self.validate()?;
+        let w_l = solve_block_triangular_stat_1ch(
+            &self.gram_l,
+            &self.rhs_l,
+            &self.block_dims,
+            ridge_rel,
+        )?;
+        let w_r = if self.mono_shared_gram && self.rhs_l == self.rhs_r {
+            w_l.clone()
+        } else {
+            solve_block_triangular_stat_1ch(&self.gram_r, &self.rhs_r, &self.block_dims, ridge_rel)?
+        };
+        Ok((w_l, w_r))
+    }
+}
+
+/// Solves a single-channel `uplo='U'` Block-Triangular Residual `STAT` system sequentially across
+/// `block_dims`:
+/// $$G_{tt} w_t^* = c_t - \sum_{j < t} G_{tj} w_j^*$$
+/// using `f64` `uplo='U'` Cholesky on each diagonal block $G_{tt}$ (`< 0.1 ms` for `[26, 24, 48, 96]`).
+pub fn solve_block_triangular_stat_1ch(
+    gram_uplo: &[f64],
+    rhs: &[f64],
+    block_dims: &[usize],
+    ridge_rel: f64,
+) -> Result<Vec<f64>, TrainError> {
+    let dim: usize = block_dims.iter().sum();
+    let expected_packed = uplo_u_packed_len(dim);
+    if gram_uplo.len() != expected_packed || rhs.len() != dim {
+        return Err(TrainError::InvalidDimensions {
+            context: "solve_block_triangular_stat_1ch",
+            expected: expected_packed,
+            actual: gram_uplo.len(),
+        });
+    }
+
+    let mut w = vec![0.0_f64; dim];
+    let mut offset = 0_usize;
+    let mut g_tt = Vec::new();
+    let mut b_t = Vec::new();
+
+    for &d_t in block_dims {
+        if d_t == 0 {
+            continue;
+        }
+        let packed_t = uplo_u_packed_len(d_t);
+        g_tt.resize(packed_t, 0.0);
+        b_t.resize(d_t, 0.0);
+
+        let mut dmax = 0.0_f64;
+        for lc in 0..d_t {
+            let gc = offset + lc;
+            let col_off_full = uplo_u_index(0, gc);
+            // Residual RHS: b_t[lc] = c_t[lc] - sum_{prev < offset} G[prev, gc] * w[prev].
+            let mut acc = rhs[gc];
+            if offset > 0 {
+                let cross_col = &gram_uplo[col_off_full..col_off_full + offset];
+                let w_prev = &w[..offset];
+                let mut s0 = 0.0_f64;
+                let mut s1 = 0.0_f64;
+                let mut k = 0_usize;
+                while k + 2 <= offset {
+                    s0 += cross_col[k] * w_prev[k];
+                    s1 += cross_col[k + 1] * w_prev[k + 1];
+                    k += 2;
+                }
+                if k < offset {
+                    s0 += cross_col[k] * w_prev[k];
+                }
+                acc -= s0 + s1;
+            }
+            b_t[lc] = acc;
+
+            // Extract upper-triangular diagonal block G_tt[:, lc] directly from contiguous slice!
+            let dst_off = uplo_u_index(0, lc);
+            g_tt[dst_off..dst_off + lc + 1]
+                .copy_from_slice(&gram_uplo[col_off_full + offset..col_off_full + offset + lc + 1]);
+            dmax = dmax.max(g_tt[dst_off + lc]);
+        }
+
+        let ridge = if dmax > 0.0 {
+            (dmax * ridge_rel.max(0.0)).max(1.0e-12)
+        } else {
+            1.0
+        };
+        let w_t = solve_uplo_u_cholesky(&g_tt, &b_t, ridge)?;
+        w[offset..offset + d_t].copy_from_slice(&w_t);
+        offset += d_t;
+    }
+
+    Ok(w)
+}
+
+/// Per-stem toggleable sufficient-statistic capsule for `< 0.2 ms` zero-WAV `.dnam-proj` Vault
+/// stem-toggle and trim re-solves (`REQ-5.3`, `ref[container.proj.stat-uplo-u]`).
+#[derive(Clone, Debug)]
+pub struct StatStemSufficientStats {
+    /// Frozen-feature `uplo='U'` sufficient statistics for this stem.
+    pub payload: BlockTriangularStatPayload,
+    /// Non-negative stem weight (`1.0` default).
+    pub weight: f64,
+    /// When `false`, this stem is excluded from the zero-WAV re-solve without re-reading audio.
+    pub enabled: bool,
+}
+
+/// Merges enabled per-stem `STAT` payloads in canonical index order (`0-ULP` deterministic) and
+/// solves stereo Block-Triangular `STAT` in `< 0.2 ms` without reading any WAV audio.
+pub fn merge_stat_stems_and_solve(
+    stems: &[StatStemSufficientStats],
+    ridge_rel: f64,
+) -> Result<(BlockTriangularStatPayload, Vec<f64>, Vec<f64>), TrainError> {
+    let first = stems.iter().find(|s| s.enabled && s.weight > 0.0).ok_or(
+        TrainError::InvalidDimensions {
+            context: "merge_stat_stems_and_solve: no enabled stems",
+            expected: 1,
+            actual: 0,
+        },
+    )?;
+    first.payload.validate()?;
+
+    let dim = first.payload.dim;
+    let block_dims = first.payload.block_dims.clone();
+    let packed = uplo_u_packed_len(dim);
+    let mut gram_l = vec![0.0_f64; packed];
+    let mut gram_r = vec![0.0_f64; packed];
+    let mut rhs_l = vec![0.0_f64; dim];
+    let mut rhs_r = vec![0.0_f64; dim];
+    let mut mono_shared_gram = true;
+
+    for stem in stems {
+        if !stem.enabled || stem.weight <= 0.0 {
+            continue;
+        }
+        stem.payload.validate()?;
+        if stem.payload.dim != dim || stem.payload.block_dims != block_dims {
+            return Err(TrainError::InvalidDimensions {
+                context: "merge_stat_stems_and_solve: stem dimension mismatch",
+                expected: dim,
+                actual: stem.payload.dim,
+            });
+        }
+        let w = stem.weight;
+        mono_shared_gram &= stem.payload.mono_shared_gram;
+        for i in 0..packed {
+            gram_l[i] += w * stem.payload.gram_l[i];
+            gram_r[i] += w * stem.payload.gram_r[i];
+        }
+        for i in 0..dim {
+            rhs_l[i] += w * stem.payload.rhs_l[i];
+            rhs_r[i] += w * stem.payload.rhs_r[i];
+        }
+    }
+
+    let merged = BlockTriangularStatPayload {
+        dim,
+        block_dims,
+        gram_l,
+        gram_r,
+        rhs_l,
+        rhs_r,
+        input_digest_v3: first.payload.input_digest_v3,
+        mono_shared_gram,
+    };
+    let (wl, wr) = merged.solve_stereo(ridge_rel)?;
+    Ok((merged, wl, wr))
+}

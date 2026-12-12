@@ -5,11 +5,11 @@
 use std::hint::black_box;
 
 use dnam_train::{
-    ErbSpectrum2048, ErbVectorFitConfig, LModalBiquadF64, NUM_ERB_VF_BINS, SonaV5BasisMatrix,
-    SonaV5EvalConfig, SonaV5ModelF64, VarProConfig, build_erb_frequency_grid,
+    ErbSpectrum2048, ErbVectorFitConfig, LModalBiquadF64, NUM_ERB_VF_BINS, STAT_SONA_V5_BLOCK_DIMS,
+    SonaV5BasisMatrix, SonaV5EvalConfig, SonaV5ModelF64, VarProConfig, build_erb_frequency_grid,
     contract_256d_gram_tiled_wide192, eval_acoustic_transfer_at_bins, eval_v5_model_chunked_bptt,
-    eval_v5_model_forward, fit_acoustic_erb_vector_fit, solve_preweighted_varpro_uplo_u,
-    solve_uplo_u_cholesky_2ch,
+    eval_v5_model_forward, fit_acoustic_erb_vector_fit, solve_block_triangular_stat_1ch,
+    solve_preweighted_varpro_uplo_u, solve_uplo_u_cholesky_2ch, uplo_u_index, uplo_u_packed_len,
 };
 use hotpath::criterion::{Criterion, Throughput, criterion_group, criterion_main};
 
@@ -193,11 +193,38 @@ fn bench_varpro_uplo_u_lite(c: &mut Criterion) {
     });
 }
 
+fn bench_stat_block_triangular_194d(c: &mut Criterion) {
+    let dim = 194_usize;
+    let mut gram = vec![0.0_f64; uplo_u_packed_len(dim)];
+    for col in 0..dim {
+        for row in 0..=col {
+            gram[uplo_u_index(row, col)] = if row == col {
+                10.0 + (col as f64) * 0.05
+            } else {
+                0.02 * (((row * 7 + col * 13) as f64) * 0.1).cos()
+            };
+        }
+    }
+    let rhs: Vec<f64> = (0..dim).map(|i| ((i as f64) * 0.37).sin()).collect();
+    c.bench_function("stat_block_triangular_194d", |b| {
+        b.iter(|| {
+            solve_block_triangular_stat_1ch(
+                black_box(&gram),
+                black_box(&rhs),
+                black_box(&STAT_SONA_V5_BLOCK_DIMS),
+                black_box(1.0e-6),
+            )
+            .expect("STAT block-triangular bench must succeed")
+        });
+    });
+}
+
 criterion_group!(
     benches,
     bench_wide192_and_cholesky,
     bench_sona_v5_forward_and_bptt,
     bench_erb_vector_fit_2048,
-    bench_varpro_uplo_u_lite
+    bench_varpro_uplo_u_lite,
+    bench_stat_block_triangular_194d
 );
 criterion_main!(benches);

@@ -295,11 +295,9 @@ fn solve_single_channel_uplo_u(
     for c in 0..free_dim {
         let col_c = &cols[(start_col + c) * n + w_start..(start_col + c) * n + n];
         let mut r_acc = [0.0_f64; 4];
-        let cc_chunks = col_c.chunks_exact(4);
-        let tt_chunks = t_slice.chunks_exact(4);
-        let cc_rem = cc_chunks.remainder();
-        let tt_rem = tt_chunks.remainder();
-        for (a, b) in cc_chunks.zip(tt_chunks) {
+        let (cc_chunks, cc_rem) = col_c.as_chunks::<4>();
+        let (tt_chunks, tt_rem) = t_slice.as_chunks::<4>();
+        for (a, b) in cc_chunks.iter().zip(tt_chunks) {
             r_acc[0] += a[0] * b[0];
             r_acc[1] += a[1] * b[1];
             r_acc[2] += a[2] * b[2];
@@ -316,11 +314,9 @@ fn solve_single_channel_uplo_u(
         for (r, dst) in g_col.iter_mut().enumerate() {
             let col_r = &cols[(start_col + r) * n + w_start..(start_col + r) * n + n];
             let mut acc = [0.0_f64; 4];
-            let rc_chunks = col_r.chunks_exact(4);
-            let cc_chunks = col_c.chunks_exact(4);
-            let rc_rem = rc_chunks.remainder();
-            let cc_rem = cc_chunks.remainder();
-            for (a, b) in rc_chunks.zip(cc_chunks) {
+            let (rc_chunks, rc_rem) = col_r.as_chunks::<4>();
+            let (cc_chunks, cc_rem) = col_c.as_chunks::<4>();
+            for (a, b) in rc_chunks.iter().zip(cc_chunks) {
                 acc[0] += a[0] * b[0];
                 acc[1] += a[1] * b[1];
                 acc[2] += a[2] * b[2];

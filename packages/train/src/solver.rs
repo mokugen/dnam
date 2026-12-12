@@ -6,6 +6,7 @@ pub mod model;
 pub mod pooled;
 pub mod progress;
 pub mod seeders;
+pub mod stat;
 pub mod varpro;
 pub mod vector_fit;
 
@@ -46,6 +47,11 @@ pub use seeders::{
     SSM_LFO_MAX_HZ, SSM_QUAD_LFO_COUNT, SSM_SHIMMER_MAX_HZ, SsmLfoSeed,
     detect_gcc_phat_cepstrum_peaks, run_cpu_op_p_probe, scaled_gcc_max_lag,
     seed_sparse_er_from_gcc_phat, seed_ssm_lfo_and_shimmer,
+};
+pub use stat::{
+    BlockTriangularStatPayload, STAT_MAX_DIM, STAT_SONA_V5_BLOCK_DIMS, StatStemSufficientStats,
+    apply_block_triangular_stat_to_model, contract_v5_stat_from_basis, merge_stat_stems_and_solve,
+    solve_block_triangular_stat_1ch, stat_block_dims_for_tier,
 };
 pub use varpro::{
     DryGuideZoneWeights, Erb36WhiteningFilter, SONA_V5_AUX_COL, SONA_V5_G_DI_COL,
