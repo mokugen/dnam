@@ -4,9 +4,11 @@
 #![forbid(unsafe_code)]
 
 pub mod ctrl_latch;
+pub mod hot_tiers;
 pub mod hydrate;
 pub mod layout;
 pub mod microchunk;
+pub mod strip_hot;
 
 #[allow(unused_imports)]
 pub(crate) use ctrl_latch::step_control_tick_3khz_inline;

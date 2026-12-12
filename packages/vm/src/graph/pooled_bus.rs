@@ -14,7 +14,9 @@ pub use node1::{
     NODE1_RING_CAP, NODE1_RING_MASK, Node1MidStripBridgeCold, compute_node1_tau_ring,
     node1_bridge_delay_samples,
 };
-pub use sparse_er::{SPARSE_ER_BANK8_HOT_BYTES, SparseErBank8Hot};
+pub use sparse_er::{
+    SPARSE_ER_BANK8_HOT_BYTES, SPARSE_ER_DAMP_STATE_BYTES, SparseErBank8Hot, SparseErDampState,
+};
 
 use core::mem::{align_of, size_of};
 
