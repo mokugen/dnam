@@ -7,17 +7,58 @@
 
 use crate::abi::{LM_PARAMS_VEC4_STRIDE, lm_param_slots};
 use dnam_kernels::{
-    IEEE754_F32_ABS_MASK, IEEE754_F32_EXP_MASK, IEEE754_F32_SIGN_MASK, MAX_LTV_MOD_INPUT,
-    MAX_LTV_OCT_WEIGHT, MAX_LTV_TPT_G, MAX_LTV_TPT_K_BASE, MAX_LTV_TPT_K_EFF, MAX_LTV_TPT_W_K,
-    MAX_MIX_M_MS_COUPLE, MIN_TPT_G, TptAdjointElem, canonicalize_zero_f32_bits, exp2_clamped5_f32,
-    scalar_rcp_ge1_nr2_f32,
+    BIASED_INT_MAGIC_F32, IEEE754_F32_ABS_MASK, IEEE754_F32_EXP_BIAS, IEEE754_F32_EXP_MASK,
+    IEEE754_F32_MANTISSA_BITS, IEEE754_F32_SIGN_MASK, MAX_LTV_MOD_INPUT, MAX_LTV_OCT_WEIGHT,
+    MAX_LTV_TPT_G, MAX_LTV_TPT_K_BASE, MAX_LTV_TPT_K_EFF, MAX_LTV_TPT_W_K, MAX_MIX_M_MS_COUPLE,
+    MIN_TPT_G, TptAdjointElem, canonicalize_zero_f32_bits, const_abs_f32, scalar_rcp_ge1_nr2_f32,
 };
 use spirv_std::glam::Vec4;
+
+// Degree-5 constrained minimax coefficients for `2^f` on `[-0.5, 0.5]` matching
+// `dnam_kernels::simd` (`ref[dsp.op-n.polyadaa.midpoint]`).
+const EXP2_C2: f32 = 0.240_221_09;
+const EXP2_C3: f32 = 0.055_504_11;
+const EXP2_C4: f32 = 0.009_675_892;
+const EXP2_C5: f32 = 0.001_333_355_8;
+const BIASED_INT_MAGIC_I32: i32 = BIASED_INT_MAGIC_F32.to_bits() as i32;
 
 const _: () = assert!(LM_PARAMS_VEC4_STRIDE == 16);
 const _: () = assert!(MIN_TPT_G > 0.0 && MAX_LTV_TPT_G == 64.0);
 const _: () = assert!(MAX_LTV_TPT_K_BASE == 8.0 && MAX_LTV_TPT_K_EFF == 64.0);
 const _: () = assert!(MAX_MIX_M_MS_COUPLE == 2.0);
+const _: () = assert!(BIASED_INT_MAGIC_F32.to_bits() == 0x4B40_0000);
+const _: () = {
+    let f = 0.5_f32;
+    let p = 1.0
+        + (core::f32::consts::LN_2 + (EXP2_C2 + (EXP2_C3 + (EXP2_C4 + EXP2_C5 * f) * f) * f) * f)
+            * f;
+    assert!(const_abs_f32(p - core::f32::consts::SQRT_2) < 2.5e-7);
+};
+
+/// Pure-IEEE-754 `2^clamp(x, -5.0, 5.0)` for `spirv-unknown-naga-wgsl` (`0-ULP` parity with
+/// `dnam_kernels::exp2_clamped5_f32`).
+///
+/// Extracts the nearest-even integer `k` via `bitcast<i32>` subtraction against
+/// `BIASED_INT_MAGIC_F32.to_bits()` rather than `(xc + MAGIC) - MAGIC`, preventing `spirv-opt`
+/// algebraic reassociation from cancelling the rounding bias into `f = xc - xc == 0`.
+#[inline(always)]
+#[must_use]
+pub fn exp2_clamped5_gpu(x: f32) -> f32 {
+    let x_ge_lo = if x >= -5.0 { x } else { -5.0 };
+    let xc = if x_ge_lo <= 5.0 { x_ge_lo } else { 5.0 };
+    let k_biased_bits = (xc + BIASED_INT_MAGIC_F32).to_bits();
+    let k_i32 = (k_biased_bits as i32).wrapping_sub(BIASED_INT_MAGIC_I32);
+    let f = xc - (k_i32 as f32);
+    let pow2_k = f32::from_bits(
+        k_biased_bits.wrapping_add(IEEE754_F32_EXP_BIAS) << IEEE754_F32_MANTISSA_BITS,
+    );
+    let poly = EXP2_C4 + EXP2_C5 * f;
+    let poly = EXP2_C3 + poly * f;
+    let poly = EXP2_C2 + poly * f;
+    let poly = core::f32::consts::LN_2 + poly * f;
+    let poly = 1.0 + poly * f;
+    pow2_k * poly
+}
 
 /// Reads lane `lane & 3` of a `Vec4` without array-indexing panic checks.
 #[inline(always)]
@@ -271,7 +312,7 @@ pub fn eval_ltv_step_coeffs(lp: &LtvLaneParams, e_prev: f32, p_carrier: f32) -> 
 
     let oct_raw = lp.w_g * e_c + lp.w_p * p_c;
     let oct_open = in_range_f32(oct_raw, -5.0, 5.0);
-    let g_scale = exp2_clamped5_f32(oct_raw);
+    let g_scale = exp2_clamped5_gpu(oct_raw);
     let g_eff_raw = lp.g_base * g_scale;
     let g_open = in_range_f32(g_eff_raw, MIN_TPT_G, MAX_LTV_TPT_G);
     let g = clamp_f32_fallback(g_eff_raw, MIN_TPT_G, MAX_LTV_TPT_G, MIN_TPT_G);

@@ -8,7 +8,8 @@
 
 use crate::abi::{DS_PARAMS_VEC4_STRIDE, ds_param_slots};
 use crate::strip_math::{
-    clamp_f32_fallback, flush_zero, get_lane, in_range_i32, is_finite_bits, is_nan_bits, load_vec4,
+    clamp_f32_fallback, exp2_clamped5_gpu, flush_zero, get_lane, in_range_i32, is_finite_bits,
+    is_nan_bits, load_vec4,
 };
 use dnam_kernels::{
     DYN_D_SAFETY_RAIL, FAST_LOG2_CEIL, FAST_LOG2_FLOOR, IEEE754_F32_EXP_ALL_ONES,
@@ -18,7 +19,7 @@ use dnam_kernels::{
     MAX_DYN_D_BETA, MAX_DYN_D_CARRIER, MAX_DYN_D_W_P, MAX_PARALRU_R_F32, MAX_SHAPE_S_DRIVE,
     MAX_SHAPE_S_G_EVEN, SHAPE_S_SAFETY_RAIL, const_abs_f32, const_f32_pow2,
     eval_alg_adaa1_backward_f32, eval_alg_adaa1_f32, eval_c2_wf_odd_val_and_deriv_f32,
-    exp2_clamped5_f32, scrub_clamped_alg_endpoint_f32, soft_rect_quartic_f32,
+    scrub_clamped_alg_endpoint_f32, soft_rect_quartic_f32,
 };
 use spirv_std::glam::Vec4;
 
@@ -232,7 +233,7 @@ pub fn eval_vca_fwd(e: f32, p: &DsLaneParams) -> f32 {
         LOG_VCA_MAX_OCT,
         0.0,
     );
-    exp2_clamped5_f32(exp_arg)
+    exp2_clamped5_gpu(exp_arg)
 }
 
 /// Forward gain and exact derivatives of `UnifiedLogKneeVca`.
@@ -263,7 +264,7 @@ pub fn eval_vca_val_and_derivs_gpu(e: f32, p: &DsLaneParams) -> VcaValAndDerivs 
     let exp_arg_raw = p.b_makeup - p.slope * excess_oct;
     let arg_open = exp_arg_raw > LOG_VCA_MIN_OCT && exp_arg_raw < LOG_VCA_MAX_OCT;
     let exp_arg = clamp_f32_fallback(exp_arg_raw, LOG_VCA_MIN_OCT, LOG_VCA_MAX_OCT, 0.0);
-    let g = exp2_clamped5_f32(exp_arg);
+    let g = exp2_clamped5_gpu(exp_arg);
     if !arg_open {
         return VcaValAndDerivs {
             g,

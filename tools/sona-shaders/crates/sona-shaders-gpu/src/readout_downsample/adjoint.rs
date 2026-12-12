@@ -5,8 +5,9 @@
 //! `ref[train.pipeline.webgpu-scans-and-ozaki]`, `ref[arch.operators.differentiability]`).
 
 use crate::abi::{
-    READOUT_DOWNSAMPLE_BUF_FLOATS, READOUT_FILTER_BYPASS_1X, READOUT_FILTER_HB23_4X_TO_2X,
-    READOUT_FLAG_MONO_4LANE, READOUT_PARAMS_VEC4_STRIDE, ReadoutDownsampleUniforms, TILE_FRAMES,
+    READOUT_DOWNSAMPLE_BUF_FLOATS, READOUT_DOWNSAMPLE_HALO_FRAMES, READOUT_FILTER_BYPASS_1X,
+    READOUT_FILTER_HB23_4X_TO_2X, READOUT_FLAG_MONO_4LANE, READOUT_PARAMS_VEC4_STRIDE,
+    ReadoutDownsampleUniforms, TILE_FRAMES,
 };
 use crate::reduce::wg_barrier;
 use crate::strip_math::{flush_vec4, flush_zero, load_vec4, store_f32, store_vec4};
@@ -133,6 +134,16 @@ pub(crate) fn run_downsample_contract_adj(
     };
     buf_l[lid] = flush_zero(adj_y_v.x);
     buf_r[lid] = if is_mono { 0.0 } else { flush_zero(adj_y_v.y) };
+    if lid < READOUT_DOWNSAMPLE_HALO_FRAMES {
+        let out_h = out_tile0 + TILE_FRAMES + lid;
+        let adj_h = if out_h < num_out {
+            load_vec4(upstream_adj, stem_idx * num_out + out_h)
+        } else {
+            Vec4::ZERO
+        };
+        buf_l[TILE_FRAMES + lid] = flush_zero(adj_h.x);
+        buf_r[TILE_FRAMES + lid] = if is_mono { 0.0 } else { flush_zero(adj_h.y) };
+    }
     wg_barrier();
 
     let m_core = tile_frame0 + lid;
