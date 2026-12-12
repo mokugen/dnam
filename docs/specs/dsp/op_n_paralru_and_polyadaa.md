@@ -89,7 +89,7 @@ Software `fp16` serialization extracts sign `(bits >> 16) & 0x8000`, exponent `(
 
 Inside strip saturators S_c, clamped `AlgADAA1(0.5)` evaluates $f(r) = r / \sqrt{1 + r^2}$ over clamped endpoints $r_p, r_n \in [-4096.0, +4096.0]$ using 3-step Newton-Raphson NR3 primitives (`rsqrt_pos_nr3` and `rcp_ge1_nr3`). Precomputation forms `q_k = 1 + r_k^2`, `inv_s_k = rsqrt_pos_nr3(q_k)`, `s_k = q_k * inv_s_k`, `t_k = r_k^2 * rcp_ge1_nr3(s_k + 1)`, and `inv_sum = rcp_ge1_nr3(s_n + s_p)`.
 
-`AlgADAA1(0.5)` `A_even` natively spans [0.0, 1.0] directly without a runtime 4.0× scale factor, whereas legacy `PolyADAA1` `A_even` in [0.0, 0.25] uses 4.0× normalization to map onto [0.0, 1.0] (16× better `w_even` conditioning, max odd err <= 7.59e-8, max even err <= 1.79e-7 across [-1e9, +1e9]):
+`AlgADAA1(0.5)` `A_even` natively spans [0.0, 1.0] directly without a runtime 4.0× scale factor, yielding 16× tighter `w_even` conditioning (max odd err <= 7.59e-8, max even err <= 1.79e-7 across [-1e9, +1e9]), while standalone reference `PolyADAA1` `A_even` spans [0.0, 0.25] with 4.0× normalization:
 
 $$\mathcal{A}_{\text{odd}}^{\text{alg}}(r_p, r_n) = (r_n + r_p) \mathrm{invsum} \cdot \big(1.0 + 0.5 \mathrm{invs}_n \mathrm{invs}_p\big)$$
 $$\mathcal{A}_{\text{even}}^{\text{alg}}(r_p, r_n) = \mathrm{clamp}\Big(\big(2(t_n + t_p) + (t_n + t_p)^2 + t_n t_p (1 + t_n + t_p) + r_n r_p\big) \mathrm{invsum} \mathrm{invs}_n \mathrm{invs}_p, 0.0, 1.0\Big)$$
@@ -205,7 +205,7 @@ $$Q(x_c) = \Delta_q \Big(n + \mathrm{sgn}(r) \cdot 0.5 t^2(3 - 2t)\Big)$$
 
 `r[dsp.op-n.bitcrusher.zoh-phase]`
 
-Executing once per VM frame at $f_{s,\text{vm}}$ ahead of `CoreOversampler`, `Op-N[Pre]` v4 applies `Q(x_c)` first (`q_c = clamp(x_c, -100.0, 100.0)` when `beta_q <= 1e-6`, else 4-FMA $C^1$ Hermite staircase), blends wet quantized signal `q_wet = x_c + gamma_bc * (q_c - x_c)`, and feeds the **decoupled hard-capable `Q0.32` phase-wrap ZOH** using strictly 32-bit runtime integers:
+Executing once per VM frame at $f_{s,\text{vm}}$ ahead of `CoreOversampler`, `Q` (`Op-N[Pre]`) applies `Q(x_c)` first (`q_c = clamp(x_c, -100.0, 100.0)` when `beta_q <= 1e-6`, else 4-FMA $C^1$ Hermite staircase), blends wet quantized signal `q_wet = x_c + gamma_bc * (q_c - x_c)`, and feeds the **decoupled hard-capable `Q0.32` phase-wrap ZOH** using strictly 32-bit runtime integers:
 
 - **Log-Frequency Clock:** `rho_eff = exp2_clamped16(log2_rho_zoh) * rho_vm` maps across 44.1–192 kHz into `inc_q32 = (rho_eff >= 1.0 - 1.0e-7 || z_h_eff <= 0.0) ? 0 : max(1, round(rho_eff * 2^32))`.
 - **Phase-Wrap Hold Latch:** Wrapping `phase_q32` sets `wrap = (new_phase < phase_q32) ? 1.0 : 0.0` alongside soft raised-cosine edge `w(phi) = 0.25 * (1 + cos(2*pi*phi))^2`.
@@ -263,7 +263,7 @@ All Top-of-Frame Crossbar Op-T reads (`tau_eff >= 42.0` so `tau_ring_cb = tau_ef
 
 `r[dsp.op-n.commuted.project-then-filter]`
 
-Under 3 kHz control modulation of core filters, drive nonlinearities, routing gates, and readout deltas, `ControlBus` v4 uses 4-frame aligned stride $K_{\text{ctrl}}(f_{s,\text{vm}}) = 4 \cdot \max(2, \mathrm{round}(f_{s,\text{vm}} / 12{,}000.0))$ (`K_ctrl(44.1 kHz) = 16`, `gcd(16, 4) = 4`, eliminating 196 Hz beat jitter and scalar peeling) and micro-ramps `[stage_targets(32), z_stage(8), z_head(8), g_edge(6), op_t_q(16)]` once per 4-frame micro-chunk (`alpha_chunk = 4 / K_ctrl = 0.25`), while recursive slews (Kautz `prev_oct` and Op-T `current_psi`) update strictly when `ctrl_sub_counter == 0`.
+Under 3 kHz control modulation of core filters, drive nonlinearities, routing gates, and readout deltas, ControlBus v5 uses 4-frame aligned stride $K_{\text{ctrl}}(f_{s,\text{vm}}) = 4 \cdot \max(2, \mathrm{round}(f_{s,\text{vm}} / 12{,}000.0))$ (`K_ctrl(44.1 kHz) = 16`, `gcd(16, 4) = 4`, eliminating 196 Hz beat jitter and scalar peeling). It micro-ramps all 81 targets (stage_targets, slot31_r, z_stage, z_head, g_edge, op_t_q) once per 4-frame micro-chunk (`alpha_chunk = 0.25`), while recursive slews (`L_modal` `prev_oct` and Op-T `current_psi`) update strictly when `ctrl_sub_counter == 0`.
 
 Hot strip, crossbar, `Q`, and `Op-T` registers latch strictly at 4-frame chunk boundaries (`(sample_tick & 3) == 0 || ctrl_sub_counter == 0`), guaranteeing 0-ULP equivalence `process(1) * N == process(4) * (N/4) == process(16) * (N/16)` across every sample rate including 44.1 kHz (`K_ctrl = 16`) with zero tile rewrites:
 
@@ -282,15 +282,15 @@ With decoupled 1-D `ParaLRU` recurrence using the $C^2$ quartic spline `soft_rec
 
 ---
 
-## 4. Seven-Atom Interleaved Strip Stack (`TPT-SVF`, Selective-Duhem `ParaLRU`, `PolyADAA1` & `GLU`)
+## 4. Seven-Atom Interleaved Strip Stack (`TPT-SVF`, Contractive `M`, Ballistic `D` & Static `S`)
 
 `r[dsp.op-n.core.matryoshka-blocks]`
 
 SONA v5.0 models nonlinear preamps, resonant diode filters, magnetic hysteresis, stereo-linked bus compression, crossovers, and sweeps via strictly nested `[1, 2, 4, 8]` homogeneous seven-atom `[L -> M -> D -> S] × 4 + L_4` strips (Lite ⊂ Full ⊂ Pro ⊂ Ultra).
 
-Each strip cell chains M/S input coupling (`in_mid_weight_fp16`, `in_side_weight_fp16`), 3-tap folded TPT-SVF (Predictor-Corrector passive PHS on Stage 0 and linear ZDF TPT-SVF on Stages 1..4), and smooth Selective-Duhem stereo-linked ParaLRU with C² quartic spline `soft_rect`.
+Each strip chains linear ZDF TPT-SVF (`L_c`), stateless 4×4 contractive mixer (`M_c`, 0 B state), 1-pole ballistic/signed-flux dynamic atom (`D_c`, `stereo_link` in [0, 1], bidirectional 0-FDIV `UnifiedLogKneeVca`, P -> D AM/ring-mod, zero-at-silence `b_dyn * e`, causal `e_c -> L_{c+1}` modulation), and pure static waveshaper (`S_c`).
 
-Nonlinear drive applies `g_pre(v²)` and clamped AlgADAA1(0.5) (`MAX_ALG_R = 4096.0`, NR3) with `lin_mix` (chunk `lin_mix == 1.0` bypass via `quad_lin_bypass_mask`), C² wavefolder (`rect_sign_mask`), post-ADAA rank-1 SE-Bus, bounded GLU, and micro-ramped `out_gain`:
+Each static saturator S_c applies clamped AlgADAA1(0.5) (`MAX_ALG_R = 4096.0`, NR3), C² wavefolder (`wf_mix`, 0 cycles when 0, explicit `rect_sign_mask`), drive, zero-DC `g_even`, delay-matched `lin_mix` (chunk bypass via `quad_lin_bypass_mask`), and `b_0 = 0` (`[STAB-ZERO-DC]`):
 
 | Tier Profile | Active Strips (`[L -> M -> D -> S] × 4 + L_4`) | Core Rate | `TPT-SVF` Stages / Modes | `T_dense` / `T_sparse_ER` / `L_modal` | `TransportQuad`s (`Lines`) | Hot L1D Working Set |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -303,7 +303,7 @@ The **C² quartic spline `soft_rect`** rectifier (12–14 NEON ops, zero `rsqrt`
 
 $$\phi_{\text{rect}}(z) = \epsilon t^3(2 - t) + \max(z - 2\epsilon, 0), \qquad \phi_{\text{rect}}'(z) = t^2(3 - 2t) \in [0, 1]$$
 
-Every `ParaLRU` lane clamps $\alpha_{\text{rel}} \in [0.0, r_{\max}]$ (`MAX_PARALRU_R_F32 = 0x3F7F_FFAC`), $\alpha_{\text{atk}} \in [0.0, 1.0]$ in continuous-time log coordinates where ZOH scaling is exact scalar $\lambda \mapsto \rho\lambda$, $\kappa \in [0.0, 1.0]$, stereo link $\lambda \in [0.0, 1.0]$, Duhem gate $\gamma_{\text{duhem}} \in [0.0, 64.0]$, and signed blend $\eta \in [0.0, 1.0]$. Replacing hard-clamped `rho` with the **smooth non-saturating `ParaLRU` ODE** (zero gradient collapse):
+Every `ParaLRU` lane clamps $\alpha_{\text{rel}} \in [0.0, r_{\max}]$ (`MAX_PARALRU_R_F32 = 0x3F7F_FFAC`), $\alpha_{\text{atk}} \in [0.0, 1.0]$ in continuous-time log coordinates where ZOH scaling is exact scalar $\lambda \mapsto \rho\lambda$, $\kappa \in [0.0, 1.0]$, stereo link $\lambda \in [0.0, 1.0]$, Duhem gate $\gamma_{\text{duhem}} \in [0.0, 64.0]$, and signed blend $\eta \in [0.0, 1.0]$. The **smooth non-saturating `ParaLRU` ODE** guarantees non-vanishing gradients:
 
 $$\rho_i[n] = 1.0 - \alpha_{\text{atk},i}\cdot\mathrm{rcp-ge1-nr2}\big(1.0 + \gamma_{\text{duhem},i} \lvert 2 g_i \cdot \mathrm{BP}_i[n] \rvert\big)$$
 $$d_i[n] = \alpha_{\text{rel},i} v_i[n-1], \qquad z_i[n] = s_i u_{\text{tone},i}[n] - \kappa_i (1 - \eta_i) d_i[n]$$
@@ -316,11 +316,11 @@ Because $J_i[n] \in [(1 - \rho_i[n])\alpha_{\text{rel},i}, \alpha_{\text{rel},i}
 
 WebGPU training executes an **8-thread L/R × 4-lane `ParaLRU` split** in SRAM (<= 15.0 KiB, eliminating 97%–99.6% thread starvation) with an exact $O(\log_2 N)$ associative scan fast path whenever $\kappa(1 - \eta) == 0$ (feedforward and pure-Duhem lanes).
 
-Audio-rate stereo linking $v_{\mathrm{eff},c,i} = v_{c,i} + \lambda_i(v_{\mathrm{mid},i} - v_{c,i})$ feeds $C^\infty$ bounded pre-ADAA gain $g_{\mathrm{pre}}(v_{\mathrm{eff}}^2)$ and clamped AlgADAA1 (`r_curr = clamp(g_pre * d_adaa_eff * tone_in + b_lru_eff, -4096.0, +4096.0)`), where $s_{\mathrm{rect}}$ denotes explicit `u16` `rect_sign_mask` (replacing bit-15 XOR of `wavefolder_mix_fp16` so `f32` never carries -0.0):
+Audio-rate stereo linking $v_{\mathrm{eff},c,i} = v_{c,i} + \lambda_i(v_{\mathrm{mid},i} - v_{c,i})$ drives the bidirectional 0-FDIV `UnifiedLogKneeVca` and zero-at-silence bias `b_dyn * e` ahead of clamped `AlgADAA1(0.5)` (`r_curr = clamp(g_vca * d_adaa_eff * tone_in + b_lru_eff, -4096.0, +4096.0)`), where $s_{\mathrm{rect}}$ denotes explicit `u16` `rect_sign_mask` so `f32` never carries -0.0:
 
 $$b_{\mathrm{lru,eff}} = \mathrm{clamp}\big(b_{\mathrm{lru,base}} + s_{\mathrm{rect}} \cdot \theta_{\mathrm{lru}}, -16.0, +16.0\big)$$
 
-Mechanism A2 watermarking flips `in_mid_weight`, `in_side_weight`, `b_lru_base`, `rect_sign_mask`, and `W_ro_head_odd` cleanly by lane sign $s_l \in \lbrace -1, +1 \rbrace$ while keeping $|2 g \cdot \mathrm{BP}_l|$, $\rho_l$, $g_{\mathrm{pre}}(v_{\mathrm{eff}}^2)$, $p_{\mathrm{bus}}$, and Block 0 PHS damping $k_{\mathrm{nl}} \min(v_{1,\mathrm{lin}}^2, 64.0)$ strictly even-symmetric (0-ULP A2 invariant). For backward gradients, `adj_rho -> adj_BP` propagates smoothly through $\partial\rho_i / \partial |\mathrm{BP}_i|$ with zero hard clipping mask `1_{rho in (0, 1)}`.
+Mechanism A2 signed-permutation strip-lane gauges flip `in_mid_weight`, `in_side_weight`, `b_lru_base`, `rect_sign_mask`, and odd readout weights cleanly by lane sign $s_l \in \lbrace -1, +1 \rbrace$ while keeping $|2 g \cdot \mathrm{BP}_l|$, $\rho_l$, and `UnifiedLogKneeVca` envelopes strictly even-symmetric (0-ULP A2 invariant). For backward gradients, `adj_rho -> adj_BP` propagates smoothly through $\partial\rho_i / \partial |\mathrm{BP}_i|$ with zero hard clipping mask `1_{rho in (0, 1)}`.
 
 ```text
 // Inclusive Reverse-Time Adjoint Suffix Scan Kernel (N + 1 Slots per Lane, Joint 4-Thread L/R Workgroup)
@@ -422,7 +422,7 @@ At every 3 kHz microchunk hoist, `z_stage[0..16]` projects per (cell, lane) dire
 
 `r[dsp.op-n.ctrl.incremental-update]`
 
-When control $p \in \mathcal{I}_{\text{moved}}$ moves from $u_{p,\text{old}}$ to $u_{p,\text{new}}$, Op-N[Ctrl] updates the cubic Lobatto basis (`deg = min(lobatto_degree, 3)`, `GRA_MAX_XI = 64` fail-closed) and projects `h_0 = W_in * xi` in $\mathbb{R}^{16}$ directly inside unified Arena 0 across all four tiers per [parametric_control_bus.md §2.3](parametric_control_bus.md#23-o1-additive-latent-sufficient-statistic-control-scaling):
+When control $p \in \mathcal{I}_{\text{moved}}$ moves from $u_{p,\text{old}}$ to $u_{p,\text{new}}$, Op-N[Ctrl] updates the cubic Lobatto basis (`deg = min(lobatto_degree, 3)`, `GRA_MAX_XI = 64` fail-closed) and projects `h_0 = W_in * xi` in $\mathbb{R}^{16}$ directly inside unified Arena 0 across all four tiers per [parametric_control_bus.md §2.3](parametric_control_bus.md#23-unified-arena-0-controlbus-v5-latent-scaling):
 
 $$\Delta\mathbf{z}_{\text{main}} = \mathbf{W}_{\text{main}, p} \cdot \big(\boldsymbol{\psi}_p(u_{p, \text{new}}) - \boldsymbol{\psi}_p(u_{p, \text{old}})\big)$$
 

@@ -62,7 +62,7 @@ Longer lines (up to 240,000 reference samples, or 5.0 s at 48 kHz, executing unc
 | Pro | 3 | 12 | 64 frames `fp16` (512 B = 8 CL) | Optional `"fp16"` or `"f32"` (2 B or 4 B) |
 | Ultra | 4 | 16 | 64 frames `fp16` (512 B = 8 CL) | Optional `"fp16"` or `"f32"` (2 B or 4 B) |
 
-Each `TransportQuad` serializes in the tier arena as a 192-byte little-endian descriptor (128-byte base plus 64-byte v4 extension) encoding delays, ramp spans, bipolar feedback, damping poles, modulation gains, `freeze_mix_fp16`, Schroeder delays, `M_fb`, `M_series`, alpha_sum_fb, eta_even, freeze_ortho_mix, and `lfo_lane_src_packed` at bytes 168..170 (`reserved_v4_ext[0]`, +0 B growth) ([dnam_binary_format.md](../containers/dnam_binary_format.md)):
+Each `TransportQuad` serializes in the tier arena as a 192-byte little-endian descriptor encoding delays, ramp spans, bipolar feedback, damping poles, modulation gains, `freeze_mix_fp16`, Schroeder delays, `M_fb`, `M_series`, alpha_sum_fb, eta_even, freeze_ortho_mix, and `lfo_lane_src_packed` at bytes 168..170 ([dnam_binary_format.md](../containers/dnam_binary_format.md)):
 
 | Wire Offset | Bytes | LE Type | Field Name | Clean-Room Role & Cold-Load Constraint |
 | :---: | :---: | :--- | :--- | :--- |
@@ -361,9 +361,9 @@ While a fade runs, its two endpoints stay frozen and newer accepted delay change
 
 `r[dsp.op-t.routing.per-quad-and-series]`
 
-To prevent multi-effect modulation collisions across `P_Q` active quads (such as delay taps colliding with FDN reverb damping or modulation depth), `Op-T` v4 replaces uniform quad broadcast with per-quad `QuadCtrlRoute` modulation targets (`op_t_q[0..16]`), per-tap soft-attention readout weights, post-sum feedback, and strictly causal inter-quad series routing:
+To prevent multi-effect modulation collisions across `P_Q` active quads (such as delay taps colliding with FDN reverb damping or modulation depth), `Op-T` routes per-quad `QuadCtrlRoute` modulation targets (`op_t_q[0..16]`), per-tap soft-attention readout weights, post-sum feedback, and strictly causal inter-quad series coupling:
 
-| `Op-T` v4 Routing Mechanism | Mathematical Definition & Bounds | Architectural Invariant |
+| `Op-T` Routing Mechanism | Mathematical Definition & Bounds | Architectural Invariant |
 | :--- | :--- | :--- |
 | **Per-Quad Modulation (`QuadCtrlRoute`)** | Independent `(delay_oct[q], g_loop_delta[q], damp_delta[q], lfo_rate_delta[q], lfo_depth_scale[q], ramp_span_scale[q])` per quad `q in 0..P_Q` | Allows Delay, Chorus, Rotary, Shifter, and Reverb quads to modulate independently (zero extra audio MACs) |
 | **Per-Tap Soft-Attention (`m_tap[q][0..4]`)** | Scales per-lane wet tap sums `sum_k m_tap[q][k] * w_{c,k} * v_k` (`0 <= m_tap[q][k] <= 1`) | Shapes stereo ping-pong and diffused echo patterns without altering loop stability |

@@ -83,7 +83,7 @@ Each `K_ctrl` tick updates the unified Arena 0 D = 16 ControlBus GRA (`deg <= 3`
 
 SONA v5.0 supports $P \in [0, 16]$ physical controls with cubic Lobatto basis (`deg = min(lobatto_degree, 3)`, `GRA_MAX_XI = 64` fail-closed), unified D = 16, H = 16, M = 16, R = 8 ControlBus weights, TSYN tempo tables, and binary32 base `W_ro` (192 B per strip) stored inside Layer 0 Arena 0 per [dnam_binary_format.md](../containers/dnam_binary_format.md).
 
-Because the entire D = 16 ControlBus resides in Arena 0 across all four tiers (Lite, Full, Pro, Ultra), lossless prefix truncation to Lite (`REQ-5.6`) preserves 100% of 16-knob control rank with zero overflow streams. At every 3 kHz microchunk hoist, `z_stage[0..16]` projects per `(cell, lane)` directly into strip registers at 0 B extra 48 kHz hot state, while `O(P + M)` convex-hull BIBO certification (< 5 µs) bounds all 81 emitted targets ([parametric_control_bus.md §2.3](../dsp/parametric_control_bus.md#23-o1-additive-latent-sufficient-statistic-control-scaling)).
+Because the entire D = 16 ControlBus resides in Arena 0 across all four tiers (Lite, Full, Pro, Ultra), lossless prefix truncation to Lite (`REQ-5.6`) preserves 100% of 16-knob control rank with zero overflow streams. At every 3 kHz microchunk hoist, `z_stage[0..16]` projects per `(cell, lane)` directly into strip registers at 0 B extra 48 kHz hot state, while `O(P + M)` convex-hull BIBO certification (< 5 µs) bounds all 81 emitted targets ([parametric_control_bus.md §2.3](../dsp/parametric_control_bus.md#23-unified-arena-0-controlbus-v5-latent-scaling)).
 
 #### 1.1.4 Pillar 4: Universal Trainable & Data-Programmable Black-Box Runtime (`REQ-1.9`)
 

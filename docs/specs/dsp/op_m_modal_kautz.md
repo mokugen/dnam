@@ -284,7 +284,7 @@ flowchart LR
     Tracker -->|"op_p_to_core_fp16"| Crossbar
 ```
 
-The input-only `Op-P` v4 pipeline executes one identical stereo-input analytic chain natively at `f_{s,core}` across real-time audio execution and CPU training precomputation, separating the 24 B stereo 5 Hz `T1` DC blocker, true-stereo `H1` lattice, learned 1-pole pre-`T1` tracking LPF (`g_trk`), 24 B 3-basis carrier readout, and 56 B 8-feature `T1+` sub-harmonic and octave tracker:
+The input-only `Op-P` pipeline executes one identical stereo-input analytic chain natively at `f_{s,core}` across real-time audio execution and CPU training precomputation, separating the 24 B stereo 5 Hz `T1` DC blocker, true-stereo `H1` lattice, learned 1-pole pre-`T1` tracking LPF (`g_trk`), 24 B 3-basis carrier readout, and 56 B 8-feature `T1+` sub-harmonic and octave tracker:
 
 | Pipeline Component | Placement, Footprint & Constants | Runtime & ZOH Rate Law |
 | :--- | :--- | :--- |
@@ -377,7 +377,7 @@ The 56 B T1+ sub-harmonic and octave rotor extends the base sub-harmonic core (`
 
 $$\mathbf{feat}[0..4] = \mathrm{env-gate} \cdot \big[\cos(\theta/2), \sin(\theta/2), \cos(\theta/4), \sin(\theta/4)\big]$$
 
-This quadrature basis feeds the `ControlBus` v4 `GRA` crossbar routing gates (`op_p_to_core` and `phasor_to_core` across active quads, 0-ULP sign-flip compatible across lanes and decoupled from `Op-T` `wet_scale`), stepping unconditionally every sample even when crossbar gains are zero ([router_and_crossbar_topology.md §4](router_and_crossbar_topology.md#4-top-of-frame-causal-operator-crossbar)).
+This quadrature basis feeds the `ControlBus` v5 `GRA` crossbar routing gates (`op_p_to_core` and `phasor_to_core` across active quads, 0-ULP sign-flip compatible across lanes and decoupled from `Op-T` `wet_scale`), stepping unconditionally every sample even when crossbar gains are zero ([router_and_crossbar_topology.md §4](router_and_crossbar_topology.md#4-top-of-frame-causal-operator-crossbar)).
 
 ---
 
@@ -385,13 +385,13 @@ This quadrature basis feeds the `ControlBus` v4 `GRA` crossbar routing gates (`o
 
 `r[dsp.op-m.tracker.training]`
 
-Because `Op-P` v4 depends strictly on dry input $x[n]$, training pipelines precompute exact native `f_{s,core}` `H1`, pre-`T1` `g_trk` LPF, and 8-feature `T1+` trajectories on CPU in under 0.5 ms while propagating exact `T1+` adjoint sensitivities with respect to `g_trk`, Octavia/OC-2 blend, and decoupled crossbar gates.
+Because `Op-P` depends strictly on dry input $x[n]$, training pipelines precompute exact native `f_{s,core}` `H1`, pre-`T1` `g_trk` LPF, and 8-feature `T1+` trajectories on CPU in under 0.5 ms while propagating exact `T1+` adjoint sensitivities with respect to `g_trk`, Octavia/OC-2 blend, and decoupled crossbar gates.
 
 ### 3.5 Expanded 8-Feature `T1+` Analytic Basis & Pre-`T1` LPF
 
 `r[dsp.op-m.tracker.t1-plus]`
 
-To model analog octave dividers, upper-octave rectifiers, and ring-modulated tracking cleanly inside the 56 B `T1+` hot state with zero `FDIV` or `FSQRT`, `Op-P` v4 inserts a learned 1-pole pre-`T1` tracking LPF (`pole_trk`, ZOH-rescaled across sample rates at cold load via `pole_trk^rho_core`) ahead of `T1+` normalization and expands the 4-feature vector to 8 features:
+To model analog octave dividers, upper-octave rectifiers, and ring-modulated tracking cleanly inside the 56 B `T1+` hot state with zero `FDIV` or `FSQRT`, `Op-P` inserts a learned 1-pole pre-`T1` tracking LPF (`pole_trk`, ZOH-rescaled across sample rates at cold load via `pole_trk^rho_core`) ahead of `T1+` normalization and provides an 8-feature vector:
 
 | Feature Slice | Mathematical Formulation (Zero `FDIV`, Zero `FSQRT`) | Physical & Spectral Role |
 | :--- | :--- | :--- |

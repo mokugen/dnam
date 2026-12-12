@@ -42,7 +42,7 @@ For architectural background and derivations, see [sona_architecture.md](../arch
 ```mermaid
 flowchart TD
     subgraph ControlPlaneGroup ["3 kHz / 4-Frame Unified Arena 0 ControlBus v5 (GRA, D=H=M=16, R=8, 0 Static MACs)"]
-        CtrlSrc["CP1 (GRA_MAX_XI=64) + SO(4)-Isolated z_head[0..4] + SwiGLU + Padé-[1/1]"] --> OpN["Anchored 1.5-Entmax Prototypes (A.1) + O(P+M) BIBO"]
+        CtrlSrc["Zero-Anchored Basis h_0 = W_in * xi (GRA_MAX_XI=64) + SwiGLU + Padé-[1/1]"] --> OpN["Anchored 1.5-Entmax Prototypes (A.1) + O(P+M) BIBO"]
         EnvLfo["CIC-16 D_0 Detector q3 + Inertia/TSYN Quad-LFO q2 + Bilinear Gate"] --> CtrlDispatch["4-Frame Micro-Ramp (K_ctrl = 16 @ 44.1/48 kHz)<br/>81 Targets (84 SIMD): stage_targets(32), slot31_r, z_stage(16), z_head(8), g_edge(8), op_t_q(16)"]
         OpN --> CtrlDispatch
     end
@@ -54,10 +54,10 @@ flowchart TD
     PreRouter -->|"Dual-Amp Modes"| Out1["Port Out 1: Send R / WDW Dry"]
     DryTap["WDW Dry Selector<br/>(PreSpatialCore / DirectDry, s_cab Partition)"] -->|"WDW"| Out1
 
-    PreRouter & DownRouter -->|"2x2 Stereo L/R"| Sense["D_0 Front-End Sensing @ f_s,vm<br/>• Modulated SVF + Peak/RMS + CIC-16 -> q3<br/>• Unified 0-FDIV Log-Knee VCA (-30..+24 dB) + 4-Frame Block VCA"]
+    PreRouter & DownRouter -->|"2x2 Stereo L/R"| Sense["D_0 Front-End Dynamic Atom @ f_s,vm<br/>• 1-Pole Ballistic/Signed-Flux Detector + Stereo Link + CIC-16 -> q3<br/>• Bidirectional 0-FDIV Log-Knee VCA (-30..+24 dB) + P -> D AM/Ring-Mod"]
     Sense -.-> EnvLfo
     Sense -->|"g_vca * (x_L, x_R)"| Crossbar["Node 0 Pooled Crossbar & Q @ f_s,vm == f_s,host<br/>• Op-T Read (tau_ring_cb = tau_eff - D_os >= 5.0) -> s0<br/>• Q (4-FMA Hermite Quantize -> Hard-Capable ZOH) -> u_1x"]
-    Crossbar -->|"CoreOversampler Up (Live 2x HB31_LIVE / Master 4x 63-23-tap)"| Core["Seven-Atom Interleaved Strips ([1,2,4,8] Strips: [L->M->D->S]x4 + L_4)<br/>+ Native Op-P (H1 + T1+) @ f_s,core<br/>• Decoupled op_p_to_core & phasor_to_core Gates + 3-Tap Folded TPT-SVF<br/>• ParaLRU -> g_pre -> PolyADAA1 -> SE-Bus -> GLU -> out_gain + Split W_ro_head"]
+    Crossbar -->|"CoreOversampler Up (Live 2x HB31_LIVE / Master 4x 63-23-tap)"| Core["Seven-Atom Interleaved Strips ([1,2,4,8] Strips: [L->M->D->S]x4 + L_4)<br/>+ Native Op-P (H1 + T1+) @ f_s,core<br/>• Decoupled op_p_to_core & phasor_to_core Gates + ZDF TPT-SVF L_0..L_4<br/>• Contractive Mixer M -> Ballistic D -> AlgADAA1/Wavefolder S + W_ro/W_ro_head"]
     Core -->|"CoreOversampler Down (PDC: 16/16/2 Live, 38/32/2 Master) -> pre_conv @ f_s,vm"| Conv["Node 1: T_dense Polyphase FIR (<= 384k) + Cascaded T_sparse_ER + All-Pass-Chained L_modal -> conv_out"]
     Core -->|"CoreOversampler Down -> direct_s2 @ f_s,vm"| Tank["Node 2 Pooled Op-T @ f_s,vm<br/>• Per-Quad Mod + Convex M_fb + Bipolar g_loop + Causal Series M_series<br/>• ±64 Hz Ramp + 3-Phase B-Spline + Quadrature AM + Unitary Freeze + Slot 31 L/R"]
     Conv -->|"conv_out @ f_s,vm"| Tank
@@ -77,12 +77,12 @@ Rate ratios follow `rho_vm = 48_000.0 / f_{s,vm}` and 4-frame aligned `K_ctrl(f_
 | Step | Stage & Rate | Exact Per-VM-Frame Operation |
 | :---: | :--- | :--- |
 | 1 | `ControlBus` v5 (`f_{s,vm}`) | Run deterministic unified Arena 0 `GRA` tick when active (`K_ctrl = 16` at 44.1/48 kHz, zero static MACs when idle), latching CIC-16 `q3` and inertia/TSYN `q2`, advance all 81 targets (`stage_targets[0..32]`, `slot31_r`, `z_stage[0..16]`, `z_head[0..8]`, `g_edge[0..8]`, `op_t_q[0..16]`) per 4-frame microchunk (`alpha_chunk = 0.25`), and delay core snapshots via cold microchunk ring (`delta_D_up`) in `Master` mode |
-| 2 | `D_0` Front-End (`f_{s,vm}`) | Mix `(x_L, x_R)` via `sense_in_l/r`, step 4-lane modulated `TPT-SVF` (`sense_svf_g_oct`), Peak/RMS + `ParaLRU` -> CIC-16 `e[0..4]`, Unified 0-FDIV Log-Knee VCA (-30..+24 dB), and 4-frame per-block `block_vca_gain[0..4]` |
+| 2 | `D_0` Front-End (`f_{s,vm}`) | Step the unified 1-pole ballistic/signed-flux dynamic atom (`stereo_link` in `[0, 1]`, zero fractional delay, `P -> D` AM/ring-mod), integrate stereo-symmetric CIC-16 `0.5*(|e_{0,L}| + |e_{0,R}|)/(K_ctrl * m_core) -> q_env[0..4]`, and apply bidirectional 0-FDIV Log-Knee VCA (-30..+24 dB, compression + gating) |
 | 3 | `Op-T` Read (`f_{s,vm}`) | Read Top-of-Frame `Op-T` crossbar delays `v_read` at `tau_ring_cb = tau_eff - D_os >= 5.0` VM frames for crossbar taps serialized with `tau_eff >= 42.0` (64-frame inline Quad 0 ring or external ring) |
 | 4 | `Op-T` Crossbar Tap (`f_{s,vm}`) | Form `(s0_L, s0_R) = g_vca * (x_L, x_R) + op_t_gain * sum_line(opt_to_lr * v_read)` ahead of `Q` (`Op-N[Pre]`) |
 | 5 | `Q` (`Op-N[Pre]`, `f_{s,vm}`) | Step `quantize -> ZOH`: 4-FMA C¹ Hermite staircase quantizer -> wet blend -> decoupled hard-capable `Q0.32` phase-wrap ZOH (`log2_rho_zoh`, `kappa_h`) -> `u_1x` |
 | 6 | `CoreOversampler` Up (`f_{s,vm} -> f_{s,core}`) | Upsample `u_1x` via `Live` 2× 31-tap `HB31_LIVE` (`PDC = 16/16/2`) or `Master` 4× 63/23-tap + half-sample delay (`PDC = 38/32/2`), or pass through when `M_core == 1` |
-| 7 | `Op-P` & Seven-Atom Strips (`f_{s,core}`) | Step native `Op-P` (`H1`, `g_trk` LPF, 8-feat `T1+`, `Q0.32` phasors) with decoupled crossbar gates; run `[1, 2, 4, 8]` seven-atom `[L -> M -> D -> S] × 4 + L_4` strips (`lin_mix == 1.0` bypass via `quad_lin_bypass_mask`; 3-tap SVF / Pred-Corr PHS -> `ParaLRU` -> `g_pre` -> `PolyADAA1` -> `SE-Bus` -> `GLU` -> `out_gain`) + `g_edge[0..8]` routing + split `W_ro_head` |
+| 7 | `Op-P` & Seven-Atom Strips (`f_{s,core}`) | Step native `Op-P` (`H1`, `g_trk` LPF, 8-feat `T1+`, `Q0.32` phasors) with decoupled crossbar gates; run `[1, 2, 4, 8]` seven-atom `[L -> M -> D -> S] × 4 + L_4` strips (`lin_mix == 1.0` bypass via `quad_lin_bypass_mask`; ZDF `TPT-SVF` `L` -> 4×4 contractive mixer `M` -> ballistic `D` -> `AlgADAA1`/`C²` wavefolder `S` -> `L_4`) + `g_edge[0..8]` routing + `W_ro`/`W_ro_head` |
 | 8 | `CoreOversampler` Down (`f_{s,core} -> f_{s,vm}`) | Decimate `(pre_conv, direct_s2)` back to `f_{s,vm} == f_{s,host}` via matched `Live` 31-tap `HB31_LIVE` or `Master` 63/23-tap HB-FIR (`PDC = 16/16/2` Live, `38/32/2` Master), or pass through when `M_core == 1` |
 | 9 | `T_dense`, `T_sparse_ER` & `L_modal` (`f_{s,vm}`) | Run Kaiser polyphase high-SR `T_dense` FIR (<= 384 kHz), cascaded `T_sparse_ER` (8/16/24/32 MIMO taps), 2-basis `fp16` morph, and unified All-Pass-Chained `L_modal` (`[8, 16, 24, 32]` biquads) on `pre_conv` -> `conv_out` |
 | 10 | `Op-T` & Output (`f_{s,vm}`) | Feed `x_tank = (direct_s2 + conv_out)` into pooled `Node 2` `Op-T` (`M_fb`, bipolar `g_loop`, `M_series`, `alpha_sum_fb`, ±64 Hz ramp, 3-phase B-spline, quad AM, shimmer, unitary freeze), apply `slot 31 L/R` stereo diff gain, `mono_out`, 48-fr crossfade, `eff_trim`, and ±1.0e9 clamp |
@@ -161,14 +161,14 @@ $$\Vert\widehat{\mathbf{y}} - G\mathbf{x}\Vert_2 \le u\Vert G\mathbf{x}\Vert_2, 
 
 `r[dsp.router.ballistic-envelope-bank]`
 
-At input, `D_0` front-end sensing runs four modulated sensing lanes at $f_{s,\mathrm{vm}}$ using 2×2 `ZDF` `TPT-SVF` (`sense_svf_g_oct`), Peak/RMS dual-branch rectification, contractive `ParaLRU`, and 16-sample CIC accumulation inside 64 B hot state (`env_state` + `cic_acc` + SVF + LRU), feeding Unified 0-FDIV Log-Knee VCA and 4-frame `block_vca_gain[0..4]`:
+At input, the unified `D_0` dynamic atom runs four 1-pole ballistic/signed-flux dynamic lanes at $f_{s,\mathrm{vm}}$ (`stereo_link` in [0, 1], zero fractional delay, P -> D AM/ring-mod, zero-at-silence `b_dyn * e`, causal `e_c -> L_{c+1}` modulation, and stereo-symmetric CIC-16 accumulation into `q_env[0..4]`), feeding the bidirectional 0-FDIV Log-Knee VCA across compression (slope > 0) and gating (slope < 0):
 
-| Step | `D_0` Sensing Operation (`k` in 0..4 @ `f_{s,vm}`) | Clamped Wire Domain & ZOH Law |
+| Step | `D_0` Dynamic Atom Operation (`k` in 0..4 @ `f_{s,vm}`) | Clamped Wire Domain & ZOH Law |
 | :--- | :--- | :--- |
 | 1. Stereo Key Mix | `u_sense,k = w_in_L,k * x_L + w_in_R,k * x_R` | `sense_in_l_fp16`, `sense_in_r_fp16` in `[-4.0, 4.0]` (0.0 default; expresses Mid, Side, or R-channel aux key with zero mode bits) |
-| 2. Modulated `TPT-SVF` | `g_k = g0,k * exp2(clamp(mod_k, -4, 4))`, `s_k = c_lp*LP + c_bp*BP + c_hp*HP` | `sense_svf_g` `[1e-5, 64.0]` (`rescale_tpt_svf_g_zoh`); `sense_svf_k` `[0.0, 8.0]`; `sense_tone_{lp,bp,hp}` `[-16.0, 16.0]`; `sense_svf_g_oct[0..4]` |
-| 3. Peak/RMS + `ParaLRU` | Mix `abs(s_k)` and `s_k^2`, step `ParaLRU`, integrate CIC-16 `cic_acc[0..4]` | `sense_lru_alpha_rel` (`^rho_vm`), `sense_lru_alpha_atk`, `sense_lru_kappa`; CIC-16 normalized via bit-shift/reciprocal at `K_ctrl` tick into `q3` |
-| 4. Unified Log-Knee VCA | `g_vca(e) = exp2(clamp(b_makeup - s * max(fast_log2(max(e - theta_lin, 0) + c_knee) - l_scale, 0), -5.0, +4.0))` | Unified 0-FDIV law spanning optical hyperbolic (`s=1, c_knee=1/k`) and power-law VCA (`theta_lin=0, c_knee=eps`) across `[-30 dB, +24 dB]` (`0-ULP 1.0` when idle); per-block `block_vca_gain[0..4]` updated once per 4 frames |
+| 2. Ballistic / Signed-Flux Detector | 1-pole contractive envelope/flux recurrence with `stereo_link` in `[0, 1]` and `P -> D` AM/ring-mod | `sense_lru_alpha_rel` (`^rho_vm`), `sense_lru_alpha_atk`, `sense_lru_kappa`, zero fractional delay |
+| 3. Stereo-Symmetric CIC-16 | Integrate `0.5*(|e_{0,L}| + |e_{0,R}|)/(K_ctrl * m_core)` into `q_env[0..4]` | Normalized via bit-shift/reciprocal at `K_ctrl` tick into `ControlBus` v5 `q3` |
+| 4. Bidirectional Log-Knee VCA | `g_vca(e) = exp2(clamp(b_makeup - s * max(fast_log2(max(e - theta_lin, 0) + c_knee) - l_scale, 0), -5.0, +4.0))` | Unified 0-FDIV law spanning compression (`s > 0`), optical hyperbolic (`s=1, c_knee=1/k`), and gating (`s < 0`) across `[-30 dB, +24 dB]` (`0-ULP 1.0` when idle) |
 
 $$g_{\mathrm{vca}}(e) = \exp_2\Big(\mathrm{clamp}\big(b_{\mathrm{makeup}} - s \cdot \max(\mathrm{fastLog2}(\max(e - \theta_{\mathrm{lin}},\ 0) + c_{\mathrm{knee}}) - \ell_{\mathrm{scale}},\ 0),\ -5.0,\ +4.0\big)\Big)$$
 
@@ -244,7 +244,7 @@ Multi-band compression, gating, ducking, and sidechain keying are learned direct
 
 | Crossbar Kernel | State Allocation | Operational Modes & Physical Roles |
 | :--- | :--- | :--- |
-| `D_0` Front-End Sensing | 64 B hot state | Learned 4-lane modulated `TPT-SVF` + Peak/RMS + `ParaLRU` + CIC-16 `q3` + Log-Knee VCA `g_vca` + `block_vca_gain[0..4]` |
+| `D_0` Front-End Dynamic Atom | 1-pole ballistic/signed-flux state | Stereo-linked `D_0` detector (`stereo_link` in `[0, 1]`, `P -> D` AM/ring-mod, CIC-16 `q_env[0..4]`) + bidirectional Log-Knee VCA `g_vca` |
 | `Op-T` (`tau_eff >= 42.0` CB / `tau_min = 5.0` FB) | Inline `fp16` Quad 0 (512 B, 64 frames) + 512 B hot state + cold ext buffers | Pooled `Node 0/1/2` 4-lane delay/chorus/TZF, convex `M_fb`, bipolar `g_loop`, causal `M_series`, ±64 Hz ramp, 3-phase B-spline, quad AM, shimmer, unitary freeze |
 | `Op-P` (`H1` + `T1+` @ `f_{s,core}`) | Native `f_{s,core}` stereo `H1` (128 B) + stereo 5 Hz `T1` DC (24 B) + `T1+` (56 B) + 3-basis (24 B) | <= 0.128° Hilbert quadrature across 20 Hz..Nyquist at native `f_{s,core}`, 1-pole pre-`T1` LPF (`g_trk`), 8-feature `T1+`, decoupled crossbar gates |
 | 4× `Q0.32` Quadrature Phasors | 4-lane `u32` phase + Hermite-5 sin/cos (`[-0.49 * fs, +0.49 * fs]`) | Chorus/rotary LFOs, live `TSYN` tempo lock (`REQ-2.5`), AM/ring-mod carriers (stepped natively at `f_{s,core}`; decoupled `phasor_to_core`) |
@@ -418,15 +418,9 @@ SONA v5.0 accumulates `pre_conv` and `direct_s2` readout sums directly in SIMD r
 
 `r[dsp.head.mid-side-factorization]`
 
-At load and tier switch, the tier LinearReadout block unpacks compact fp16 base matrix `W_ro,0` (`REQ-8.5`) storing Left and Right channel readout vectors $\mathbf{w}_{L,0}$ and $\mathbf{w}_{R,0}$, paired with additive split `W_ro_head` (odd + even_lru) updated cleanly by ControlBus v5 `z_head[0..8]` across 4-frame micro-ramps (`alpha_chunk = 0.25`, zero tile rewrites).
+At load and tier switch, each strip LinearReadout retains exact f32 base readout weights `W_ro` (192 B per strip, preserving collinear readout cancellation precision) paired with cold fp16 `W_ro_head[8][2][24]` modulated by ControlBus v5 `z_head[0..8]` across 4-frame micro-ramps (`alpha_chunk = 0.25`, zero tile rewrites), with SO(4)/SO(8) buyer gauge rotations applied across `z_head` and `W_ro_head`.
 
-The active-hot slab allocates 12 B (three 32-bit floats) for 1-pole tilt/shelf readout conditioning via `hp_lp_pole` and stereo `hp_lp_state[2]`. Cold setup decodes `ro_pole_48k` ([0.0, 0x3F7F_FFAC]) via ZOH scaling (`p_ro = 0.0` when `ro_pole_48k <= 0.0`, else `clamp(ro_pole_48k^rho_core, 0.0, 0.99999)`).
-
-Input `u_c` for $c \in \lbrace L, R \rbrace$ is the core input sample after `Q` and `CoreOversampler` `HB-FIR` upsampling (Live 2× / Master 4× / 1× bypass), feeding `ro_gains_fp16[8]` (gains rg 0..8); because $\mathrm{LP}_p(u) = u - \mathrm{HP}_p(u)$, $\lbrace u, \mathrm{HP}_p(u) \rbrace$ spans all 1st-order low-shelf, high-shelf, tilt, and all-pass blends:
-
-$$\mathrm{lp}_c' = \mathrm{flush}\big(\mathrm{lp}_c + (1 - p_{\mathrm{ro}})(u_c - \mathrm{lp}_c)\big), \qquad \mathrm{hp}_c = u_c - \mathrm{lp}_c'$$
-$$\mathrm{pre}_L = \mathrm{pre}_L + \big((rg_0 u_L) + (rg_2 \mathrm{hp}_L)\big), \qquad \mathrm{pre}_R = \mathrm{pre}_R + \big((rg_1 u_R) + (rg_3 \mathrm{hp}_R)\big)$$
-$$\mathrm{dir}_L = \mathrm{dir}_L + \big((rg_4 u_L) + (rg_6 \mathrm{hp}_L)\big), \qquad \mathrm{dir}_R = \mathrm{dir}_R + \big((rg_5 u_R) + (rg_7 \mathrm{hp}_R)\big)$$
+All output spectral tilt, shelving, and phase shaping runs directly through the terminal `L_4` linear ZDF `TPT-SVF` atom of every `[L -> M -> D -> S] × 4 + L_4` strip without any separate post-readout 1-pole filter state, feeding `(pre_conv, direct_s2)` directly into `CoreOversampler` decimation.
 
 Following paired horizontal reduction of `pre_conv_acc` and `dir_acc`, those direct `u` and `hp` sums evaluate in unfused IEEE-754 `binary32` (`FP_CONTRACT OFF`).
 

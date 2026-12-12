@@ -24,7 +24,7 @@ adrs:
 
 This specification defines the SONA v5.0 nominal 3 kHz Dual-Rate Control Plane (`ControlBus` v5 `GRA` — Gated Rational Attention) operating at host rate (`f_{s,vm} == f_{s,host}`) on a 4-frame-aligned stride (`K_ctrl(44.1 kHz) = K_ctrl(48 kHz) = 16`, `gcd(16, 4) = 4`) inside a single unified Arena 0 control table (`D = 16, H = 16, M = 16, R = 8`, `GRA_MAX_XI = 64`, cubic Lobatto `deg <= 3`, zero static MACs) ([sona_architecture.md](../architecture/sona_architecture.md), [REQ-2.4, REQ-2.5, REQ-6.2](../../requirements/system_goals_and_requirements.md)).
 
-Keeping base descriptors, `ExactIntMainAccumulator` on SO(4)-isolated `z_head[0..4]`, unrotated `CP1`, Zero-Anchored SwiGLU + Padé-[1/1], and anchored 1.5-Entmax prototypes (`A.1`) inside Arena 0 lets Lite tier stripping retain full parametric conditioning (`REQ-5.6`) with zero static 48 kHz MACs, 0-ULP StarCenter invariance, and O(P + M) global BIBO stability.
+Keeping base descriptors, the unrotated `GRA_MAX_XI = 64` basis projection `h_0 = W_in * xi`, Zero-Anchored SwiGLU + Padé-[1/1], anchored 1.5-Entmax prototypes (`A.1`), and single cold `fp16` `W_ro_head[8][2][24]` readout coupling inside Arena 0 lets Lite tier stripping retain full parametric conditioning (`REQ-5.6`) with zero static 48 kHz MACs, 0-ULP StarCenter invariance, and O(P + M) global BIBO stability.
 
 The specification also covers outward-checked trust clipping, 4-frame aligned micro-ramped dispatch over all 81 control targets padded to 84 SIMD floats (`stage_targets[0..32]`, `slot31_r`, per-cell/lane `z_stage[0..16]`, `z_head[0..8]`, `g_edge[0..8]`, and `op_t_q[0..16]`), and cold Master `delta_D_up` alignment.
 
@@ -44,7 +44,7 @@ flowchart LR
     subgraph CtrlTick ["2. 3 kHz / 4-Frame Control Boundary (K_ctrl = 16 @ 44.1/48 kHz)"]
         direction TB
         OpM["Op-M[Ctrl]: Dynamic & Inertia Gate<br/>• CIC-16 Anti-Aliased D_0 Detector q3<br/>• Quad-LFO (4x Q0.192) + Log-u8 Inertia + Polyrhythmic TSYN<br/>• Bilinear Knob x Modulator Gate (12-Ch -> 81 Rows / 84 SIMD)"]
-        OpN["Op-N[Ctrl]: Unified Arena 0 ControlBus v5 GRA (D=H=M=16, R=8, 0 Static MACs)<br/>• Step 1: Unrotated CP1 (GRA_MAX_XI=64) + SO(4)-Isolated z_head[0..4]<br/>• Step 2: Zero-Anchored SwiGLU + Padé-[1/1] (0 FDIV)<br/>• Step 3: Anchored 1.5-Entmax Prototypes (A.1) + O(P+M) BIBO"]
+        OpN["Op-N[Ctrl]: Unified Arena 0 ControlBus v5 GRA (D=H=M=16, R=8, 0 Static MACs)<br/>• Step 1: Zero-Anchored Basis h_0 = W_in * xi (GRA_MAX_XI=64, deg <= 3)<br/>• Step 2: Zero-Anchored SwiGLU + Padé-[1/1] (0 FDIV)<br/>• Step 3: Anchored 1.5-Entmax Prototypes (A.1) + O(P+M) BIBO"]
     end
 
     subgraph Dispatch ["3. 4-Frame Aligned Micro-Ramp (0 Tile Rewrites)"]
@@ -144,9 +144,9 @@ Six `f64` Newton steps seeded from $y_0 = 2^{-\lfloor (E_s + 2)/2 \rfloor}$, whe
 
 Control-bus ticking gates strictly on `is_dirty || ramp_chunks_remaining > 0 || has_internal_modulators`, yielding zero static control MACs when controls and modulators are idle (`REQ-6.1`, [ADR-0019](../../adr/0019-simd-kernel-architecture-and-realtime-execution-optimizations.md), [ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)).
 
-When `is_dirty == false`, Op-N[Ctrl] skips static CP1 and GRA evaluation and retains cached `z_head`, `z_stage`, `g_edge`, `op_t_q`, and `W_ro_head` vectors intact, stepping only active dynamic gates when modulators or ramp chunks remain active.
+When `is_dirty == false`, Op-N[Ctrl] skips static GRA evaluation and retains cached `z_head`, `z_stage`, `g_edge`, `op_t_q`, and `W_ro_head` vectors intact, stepping only active dynamic gates when modulators or ramp chunks remain active.
 
-At the StarCenter anchor, CP1 accumulators vanish to exact +0.0 (`xi === +0.0`), GRA hits the `k* == 1` fast-exit with `V_0 = 0`, and `trust_clip_outward_4d` returns interior vectors satisfying $\sum_{i=0}^3 z_i^2 + 10^{-9} < \rho_{\max}^2$ unmodified, preserving 0-ULP StarCenter equivalence across tiers and after Lite stripping.
+At the StarCenter anchor, every Lobatto and switch basis coordinate vanishes to exact +0.0 (`xi === +0.0`), `h_0 = W_in * xi === +0.0`, GRA hits the `k* == 1` fast-exit with `V_0 = 0`, and `trust_clip_outward_4d` returns interior vectors satisfying $\sum_{i=0}^3 z_i^2 + 10^{-9} < \rho_{\max}^2$ unmodified, preserving 0-ULP StarCenter equivalence across tiers and after Lite stripping.
 
 ---
 
@@ -194,37 +194,37 @@ Unused lanes above $K_p$ stay zero, and $K_p = 0$ emits no contributor.
 
 ---
 
-### 2.3 `O(1)` Additive Latent Sufficient-Statistic Control Scaling
+### 2.3 Unified Arena 0 `ControlBus` v5 Latent Scaling
 
 `r[dsp.ctrl.accum.cp1-scaling]`
 
-$$\hat{y}(\mathbf{u}) = w_0 + \sum_{p=1}^P \mathbf{w}_p^\top \boldsymbol{\psi}_p(u_p) + \frac{1}{2} \sum_{f=1}^R \left[ \left(\sum_{p=1}^P v_{p,f} z_p\right)^2 - \sum_{p=1}^P v_{p,f}^2 z_p^2 \right]$$
+$$\mathbf{h}_0 = \mathbf{W}_{\text{in}} \boldsymbol{\xi}(\mathbf{u}) \in \mathbb{R}^{16}, \qquad \mathbf{y}_{\text{ctrl}}(\mathbf{u}) = \mathcal{G}_{\text{GRA}}(\mathbf{h}_0) \in \mathbb{R}^{81}$$
 
-All base control descriptors, `ExactIntMainAccumulator` on SO(4)-isolated `z_head[0..4]`, unified ControlBus v5 GRA weights (`D = 16, H = 16, M = 16, R = 8`, SwiGLU, Padé-[1/1], anchored 1.5-Entmax, 81 target rows padded to 84 SIMD floats), and static `fp16` `W_ro,0` reside inside Arena 0.
+All base control descriptors, unified ControlBus v5 GRA weights (`D = 16, H = 16, M = 16, R = 8`, `GRA_MAX_XI = 64`, `deg <= 3`, SwiGLU, Padé-[1/1], anchored 1.5-Entmax, 81 target rows padded to 84 SIMD floats), static `fp16` `W_ro,0`, and single cold `fp16` `W_ro_head[8][2][24]` reside inside Arena 0.
 
-Because the entire GRA table resides in Arena 0 with zero tier-delta split, Lite stripping retains full `D = 16, H = 16, M = 16, R = 8` parametric capacity while leaving `z_head[0..4]`, `ExactIntMainAccumulator`, and Tardos Role A/B carriers untouched ([dnam_binary_format.md](../containers/dnam_binary_format.md)).
+Because the entire GRA table resides in Arena 0 with zero tier-delta split, Lite stripping retains full `D = 16, H = 16, M = 16, R = 8` parametric capacity while buyer watermarking applies `SO(4)`/`SO(8)` orthogonal gauge rotations to `z_head[0..8]` and `W_ro_head` (plus `z_stage`) and leaves live-carrier Tardos channels intact ([dnam_binary_format.md](../containers/dnam_binary_format.md)).
 
 ```text
 +---------------------------------------------------------------------------------------------------+
 | UNIFIED ARENA 0 CONTROLBUS v5 GRA ARCHITECTURE (D=16, H=16, M=16, R=8, 81 TARGETS / 84 SIMD)      |
 +---------------------------------------------------------------------------------------------------+
-|  Preserved SO(4) & Watermark Carriers (Untouched):                                                |
-|    • ExactIntMainAccumulator on SO(4)-rotated z_head[0..4] + U_int^base[:,0..4] + Role A/B Tardos |
 |  Unified Arena 0 GRA Allocation (All Tiers Identical, Zero Tier-Delta Split):                     |
-|    • Unrotated CP1 (W_in, GRA_MAX_XI=64, deg <= 3) + Zero-Anchored SwiGLU (D=16, H=16)            |
-|    • Padé-[1/1] (R=8) + Anchored 1.5-Entmax Prototypes (M=16, m=0 StarCenter) + 81-Row Gate       |
+|    • Zero-Anchored Basis Projection (W_in, GRA_MAX_XI=64, deg <= 3) -> h_0 in R^16                |
+|    • Zero-Anchored SwiGLU (D=16, H=16) + Padé-[1/1] (R=8) + Anchored 1.5-Entmax (M=16, V_0=0)     |
+|    • 81-Row (84 SIMD) Target Dispatch -> stage_targets(32), slot31_r, z_stage(16), z_head(8),     |
+|      g_edge(8), op_t_q(16); single cold fp16 W_ro_head[8][2][24] w/ SO(4)/SO(8) buyer gauge       |
 +---------------------------------------------------------------------------------------------------+
 ```
 
-| Tier Slice | `GRA` Hidden Dim (`D = H`) | `1.5-Entmax` Prototypes (`M`) | `SO(4)` Gauge Isolation | Arena Location |
+| Tier Slice | `GRA` Hidden Dim (`D = H`) | `1.5-Entmax` Prototypes (`M`) | `SO(4)`/`SO(8)` Buyer Gauge | Arena Location |
 | :--- | :---: | :---: | :--- | :--- |
-| Lite / Full / Pro / Ultra | 16 | 16 (`m = 0` anchor + 15) | `z_head[0..4]` isolated in `ExactIntMainAccumulator`; `z_stage[0..16]` unrotated | Unified Arena 0 (identical across all tiers) |
+| Lite / Full / Pro / Ultra | 16 | 16 (`m = 0` anchor + 15) | Orthogonal rotations on `z_head[0..8]`/`W_ro_head` and `z_stage` | Unified Arena 0 (identical across all tiers) |
 
 ---
 
-### 2.4 Multi-Option Switch Contributors & Exact-Integer Realization
+### 2.4 Multi-Option Switch Contributors & Deterministic Basis Realization
 
-#### 2.4.1 Multi-Option Switch Contributors, Inline Conditional Slots & `CP1` Precedence
+#### 2.4.1 Multi-Option Switch Contributors, Inline Conditional Slots & Basis Directory
 
 `r[dsp.ctrl.switch.option-contributors]`
 
@@ -232,7 +232,7 @@ For discrete switch $q$ with reference option `default_val`, each represented no
 
 Each 64-byte Control Clamp Descriptor directly embeds up to 3 inline 8-byte conditional clamp slots (24 B inline at descriptor bytes 40..64: `switch_ctrl_idx`, `switch_opt_idx`, `rule_op`, `bound_val`), with zero external conditional-clamp rule tables, failing closed at container compilation if a control requires more than 3 rules.
 
-Inside the Arena 0 control-bus section (bytes 36..64), the 28-byte `cp1_dir` array encodes the inline CP1 directory (`cp1_dir_count <= 8`, `flags = 0`, entries `[ctrl_idx, (ctrl_kind << 4) | lanes, aux]` with kinds Range = 0, Switch = 1, BilinearCrossTerm = 2) routing contributors into `ExactIntMainAccumulator` (`z_head[0..4]`) and the unrotated GRA input `h_0 = W_in * xi` (up to `GRA_MAX_XI = 64` basis lanes).
+Inside the Arena 0 control-bus descriptor block, each basis contributor entry (`[ctrl_idx, (ctrl_kind << 4) | lanes, aux]` with kinds Range = 0, Switch = 1, BilinearCrossTerm = 2) packs normalized Lobatto, indicator, and pairwise cross-term coordinates into the bounded basis vector $\boldsymbol{\xi} \in \mathbb{R}^{64}$ (`GRA_MAX_XI = 64`), driving `h_0 = W_in * xi` in $\mathbb{R}^{16}$.
 
 A `BilinearCrossTerm` contributor (`ctrl_kind == 2`) pairs primary control `p = control_idx` with partner `q = aux` across smoothed normalized coordinates.
 
@@ -246,9 +246,9 @@ ctrl_kind == 1 (Switch):            lob = [s, 0.0, 0.0],               scalar = 
 ctrl_kind == 2 (BilinearCrossTerm): lob = [lob_p[0]*lob_q[0], lob_p[1]*lob_q[0], lob_p[0]*lob_q[1]],  scalar = lob_p[0]*lob_q[0]
 ```
 
-Across all contributor kinds (0, 1, and 2), latent contribution `z_c` uses the embedded projection whenever any weight satisfies `|slot.emb[e]| > 1.0e-12`: `z_c = ((slot.emb[0] * lob[0]) + (slot.emb[1] * lob[1])) + (slot.emb[2] * lob[2])` in unfused `binary32` (`FP_CONTRACT OFF`), and otherwise falls back to `z_c = scalar`.
+Across all contributor kinds (0, 1, and 2), each active lane populates $\boldsymbol{\xi}$ in deterministic descriptor order using unfused IEEE-754 `binary32` arithmetic (`FP_CONTRACT OFF`), with unused lanes zero-filled to +0.0.
 
-Overflow `"CP1\0"` streams (> 8 contributors, up to `GRA_MAX_XI = 64` basis lanes) reside inside binary container `shared_controls` (`num_controls * 64 + cp1_overflow_bytes` with zeroed `shared_extent` in Region 4 when `dbin_prefix_bytes > 0`, or inside Region 4 otherwise), taking canonical precedence whenever non-empty while stripped Lite containers retain full Arena 0 `GRA` tables.
+All `P` 64-byte Control Clamp Descriptors reside in binary container `shared_controls` (`num_controls * 64` bytes with zeroed `shared_extent` in Region 4 when `dbin_prefix_bytes > 0`, or inside Region 4 otherwise), while stripped Lite containers retain the full Arena 0 `GRA` tables and `W_ro_head`.
 
 #### 2.4.2 Conditional Batch Safety
 
@@ -260,29 +260,22 @@ Preset and batch updates validate all affected controls atomically to keep delay
 2. Fade-endpoint protection: defer or reject batches whose new safety bounds invalidate an active delay crossfade endpoint.
 3. Disjoint-interval two-path blend: when a switch moves a dependent control between disjoint safe intervals, crossfade isolated old and new paths linearly without cross-feeding states.
 
-#### 2.4.3 Centered ANOVA + Rank-R FM Projection
+#### 2.4.3 Centered `GRA` Projection & Unrotated `z_head[8]` Coupling
 
 `r[dsp.ctrl.accum.anova-fm]`
 
-$$\mathbf{z}_{\text{main}} = \sum_{p=0}^{P-1} \mathbf{W}_{\text{main},p} \boldsymbol{\psi}_p(u_p) \in \mathbb{R}^4, \qquad z_p = \mathbf{w}_{\text{proj},p}^\top \boldsymbol{\psi}_p(u_p) \in \mathbb{R}$$
-$$\mathbf{s}_{vx} = \sum_{p=0}^{P-1} \mathbf{v}_p z_p \in \mathbb{R}^4, \qquad \mathbf{s}_{v2x2} = \sum_{p=0}^{P-1} (\mathbf{v}_p \odot \mathbf{v}_p) z_p^2 \in \mathbb{R}^4, \qquad \mathbf{z}_{\text{fm}} = \frac{1}{2} (\mathbf{s}_{vx} \odot \mathbf{s}_{vx} - \mathbf{s}_{v2x2}) \in \mathbb{R}^4$$
-$$\mathbf{z}_{\text{head}}^{(0..3)} = \mathrm{clip}_{\text{trust}}\Big(\mathbf{z}_{\text{main}}^{(0..3)} + \big(\mathbf{U}_{\text{int}}^{\text{base},(0..3,0..3)}\big)^\top \mathbf{z}_{\text{fm}}^{(0..3)}\Big)$$
-$$\big[\mathbf{z}_{\text{head}}^{(4..7)},\ \mathbf{z}_{\text{stage}}^{(0..15)},\ \mathbf{g}_{\text{edge}}^{(0..7)},\ \mathbf{q}_{\text{op-t}}^{(0..15)},\ \Delta\boldsymbol{\theta}_{\text{stage}}\big] = \mathcal{G}_{\text{GRA}}\big(\mathbf{h}_0\big), \qquad \mathbf{h}_0 = \mathbf{W}_{\text{in}}\boldsymbol{\xi} \in \mathbb{R}^{16}$$
+$$\mathbf{h}_0 = \mathbf{W}_{\text{in}}\boldsymbol{\xi} \in \mathbb{R}^{16}, \qquad \big[\mathbf{z}_{\text{head}}^{(0..7)},\ \mathbf{z}_{\text{stage}}^{(0..15)},\ \mathbf{g}_{\text{edge}}^{(0..7)},\ \mathbf{q}_{\text{op-t}}^{(0..15)},\ \Delta\boldsymbol{\theta}_{\text{stage}}\big] = \mathcal{G}_{\text{GRA}}\big(\mathbf{h}_0\big)$$
 
-The preserved 4×4 block of `U_int^base[:,0..4]` maps the 4 SO(4)-isolated FM factors into `z_head[0..4]`, whereas `z_head[4..8]`, `z_stage[0..16]`, `g_edge[0..8]`, `op_t_q[0..16]`, `slot31_r`, and `stage_targets[0..32]` evaluate via the unified Arena 0 SwiGLU + Padé-[1/1] + Anchored 1.5-Entmax pipeline.
+All 81 targets—including `z_head[0..8]`, `z_stage[0..16]`, `g_edge[0..8]`, `op_t_q[0..16]`, `slot31_r`, and `stage_targets[0..32]`—evaluate through the unified Arena 0 SwiGLU + Padé-[1/1] + Anchored 1.5-Entmax pipeline, with `z_head` contracting against cold fp16 `W_ro_head[8][2][24]`.
 
-#### 2.4.4 Exact-Integer Sufficient-Statistic Realization (0-ULP `StarCenter`)
+#### 2.4.4 Exact Zero-Anchored Basis Realization (0-ULP `StarCenter`)
 
 `r[dsp.ctrl.accum.exact-int]`
 
-Exact fixed-point accumulators eliminate floating-point drift across repeated closed control sweeps back to `StarCenter`:
+Zero-anchored Lobatto and switch basis construction guarantees zero floating-point drift across repeated closed control sweeps back to `StarCenter`:
 
-- Each materialized contributor decodes from exact `binary32` products to integer $a_p = b_p 2^{-149}$ with $|b_p| < 2^{277}$ inside 9-word `S` and 18-word `D` accumulators alongside 9-word main sums.
-- Moving contributor $p$ from $b_o$ to $b_n$ updates `D` via two shifted 24-bit products without wide squaring before clipping via §1.2.1:
-
-$$R = S - b_o, \qquad D_{\text{new}} = D - 2 b_o R + 2 b_n R, \qquad S_{\text{new}} = R + b_n, \qquad z_{\text{fm},f} = D_{\text{new}} \cdot 2^{-299}$$
-
-Per lane `j` and coordinate `d`, main deltas materialize unfused `f32(W_main[j][d] * lob[j])`, and each FM factor `f` materializes `a_p = f32(v[f] * z_c)` with `FP_CONTRACT OFF`.
+- At StarCenter, every Range contributor satisfies $u_p = a_{p,1}$ yielding $\psi_{p,1..3}(u_p) = +0.0$, every Switch matches `default_val` yielding $s = +0.0$, and every BilinearCrossTerm equals +0.0.
+- Evaluating $\mathbf{h}_0 = \mathbf{W}_{\text{in}}\boldsymbol{\xi}$ in unfused binary32 (`FP_CONTRACT OFF`) yields exact $\mathbf{h}_0 = \mathbf{0}$ at StarCenter, triggering the `k* == 1` fast-exit (`V_0 = 0`) for 0-ULP invariance.
 
 ---
 
@@ -298,7 +291,7 @@ Cold init and reset zero `lfo_phases_q192`, `rate_delta_state[0..4]`, and `env_s
 
 `r[dsp.ctrl.dispatch.matrix]`
 
-Every tier evaluates unified Arena 0 ControlBus v5 GRA over CP1 (`z_head[0..4]` + unrotated `h_0`), SwiGLU + Padé-[1/1], anchored 1.5-Entmax, and the bilinear gate to emit 4-frame micro-ramped `stage_targets[0..32]`, `slot31_r`, `z_stage[0..16]`, `z_head[0..8]`, `g_edge[0..8]`, and `op_t_q[0..16]` (81 target rows padded to 84 SIMD floats).
+Every tier evaluates unified Arena 0 ControlBus v5 GRA over the zero-anchored basis projection `h_0 = W_in * xi`, SwiGLU + Padé-[1/1], anchored 1.5-Entmax, and the bilinear gate to emit 4-frame micro-ramped `stage_targets[0..32]`, `slot31_r`, `z_stage[0..16]`, `z_head[0..8]`, `g_edge[0..8]`, and `op_t_q[0..16]` (81 target rows padded to 84 SIMD floats).
 
 Containers without active GRA tables emit 0.0 across `stage_targets`, `slot31_r`, `z_stage`, `g_edge`, and `op_t_q`, keeping deterministic 0-ULP StarCenter pass-through ([dnam_binary_format.md](../containers/dnam_binary_format.md)).
 
@@ -337,9 +330,9 @@ Non-recursive send safety is enforced structurally by $S_{\text{ret}\to\text{sen
 
 `r[dsp.ctrl.dispatch.modulation-laws]`
 
-At 4-frame control ticks, ControlBus v5 updates `stage_targets[0..32]`, `slot31_r`, `z_stage[0..16]`, `z_head[0..8]`, `g_edge[0..8]`, and `op_t_q[0..16]` (including `m_tap` and per-quad Op-T deltas) without FDIV, FSQRT, or static 48 kHz MACs while keeping SO(4) buyer-watermark invariance on `z_head[0..4]`.
+At 4-frame control ticks, ControlBus v5 updates stage_targets[0..32], slot31_r, z_stage[0..16], z_head[0..8], g_edge[0..8], and op_t_q[0..16] (including `m_tap` and per-quad Op-T deltas) without FDIV, FSQRT, or static 48 kHz MACs while keeping SO(4)/SO(8) buyer-watermark invariance on `z_head` and `W_ro_head`.
 
-Each tier LinearReadout block stores static base `W_ro,0` plus additive split `W_ro_head` (odd and even_lru deltas) unpacked into `pre_conv` and `direct_s2` stereo accumulators. Mechanism A2 flips `b_lru_base`, `rect_sign_mask` (u16), and `W_ro_head_odd` cleanly so StarCenter-muted lanes activate without bias drift (~1e-6 f32 invariance; [op_n_paralru_and_polyadaa.md §4](op_n_paralru_and_polyadaa.md#4-seven-atom-interleaved-strip-stack-tpt-svf-selective-duhem-paralru-polyadaa1--glu)).
+Each tier LinearReadout block stores static base `W_ro,0` coupled with cold fp16 `W_ro_head[8][2][24]` unpacked into stereo accumulators. Mechanism A2 flips `b_lru_base`, `rect_sign_mask` (u16), and odd readout weights cleanly so StarCenter-muted lanes activate without bias drift (~1e-6 f32 invariance; [op_n_paralru_and_polyadaa.md §4](op_n_paralru_and_polyadaa.md#4-seven-atom-interleaved-strip-stack-tpt-svf-contractive-m-ballistic-d--static-s)).
 
 | Modulation Law | Exact Combining Equation (`dot_s = sum_{k=0..D_s-1} fp16_to_f32(w[k]) * z_stage[k]`, `FP_CONTRACT OFF`) |
 | :--- | :--- |
@@ -357,7 +350,7 @@ Each tier LinearReadout block stores static base `W_ro,0` plus additive split `W
 
 Inside the unified Arena 0 `ControlBus` v5 allocation (`D = 16, H = 16, M = 16, R = 8`, `GRA_MAX_XI = 64`), `ControlBus` v5 evaluates five deterministic steps on active control ticks (zero static MACs when idle):
 
-- **Step 1 (Unrotated Input & Isolation):** ExactIntMainAccumulator maintains SO(4)-rotated `z_head[0..4]`, while unrotated `h_0 = W_in * xi` in $\mathbb{R}^{16}$ equals +0.0 at StarCenter.
+- **Step 1 (Zero-Anchored Basis Projection):** Projects up to `GRA_MAX_XI = 64` Lobatto/switch/cross-term lanes via `h_0 = W_in * xi` in $\mathbb{R}^{16}$, vanishing to exact +0.0 at StarCenter.
 - **Step 2 (Zero-Anchored SwiGLU + Padé-[1/1]):** SwiGLU (`H = 16`) and Padé-[1/1] rational projections (`R = 8`, `1.0 + d_r >= 0.25`) evaluate via `recip_nr3_pos_vec4` with zero FDIV.
 - **Step 3 (Anchored 1.5-Entmax Prototypes, A.1):** Over $M = 16$ prototypes (`m = 0` StarCenter anchor, `V_0 = 0`), a branchless sorting network and `k* == 1` fast-exit emit sparse regime deltas.
 - **Step 4 (Bilinear Gate, Quad-LFO & TSYN):** Steps the 4-oscillator bank with inertia/LFO-FM, couples 12 dynamic channels into all 81 `dyn_to_out` rows (84 SIMD floats), and locks polyrhythmic TSYN.
@@ -457,10 +450,10 @@ $$d = \mathrm{RNE}_{f32}(T_{j+1} - T_j), \qquad p = \min\Big(T_{j+1},\ \mathrm{R
 | UNIFIED ARENA 0 CONTROLBUS v5 (GRA), TSYN & SUFFICIENT-STATISTIC LEDGER (D=H=M=16, R=8, 81 ROWS) |
 +---------------------------------------------------------------------------------------------------+
 |  .dnam-bin Prefix (64 B-Aligned Ahead of Arena 0; Embedded Verbatim at dbin_offset when in .dnam): |
-|    • shared_controls (P * 64 B Descriptors w/ 3x8 B Inline Cond Rules + opt. "CP1\0" Overflow)    |
+|    • shared_controls (P * 64 B Descriptors w/ 3x8 B Inline Cond Rules)                            |
 |    • "TSYN" Pure-Binary Tempo Array (40 B x tsyn_count)                                           |
-|  Preserved SO(4) & Tardos Control Regions (Untouched):                                            |
-|    • ExactIntMainAccumulator on SO(4)-rotated z_head[0..4], U_int^base[:,0..4], Role A/B Tardos   |
+|  Buyer Gauge & Readout Coupling (Arena 0):                                                        |
+|    • Unrotated z_head[0..8] + single cold fp16 W_ro_head[8][2][24] (SO(4)/SO(8) buyer gauge)      |
 |  Unified Arena 0 GRA Tensors (Identical Across All Tiers, Zero Static MACs):                      |
 |    • W_in (GRA_MAX_XI=64, deg <= 3), Zero-Anchored SwiGLU (W_g, W_v, W_o, D=H=16), Padé-[1/1] R=8 |
 |    • Anchored 1.5-Entmax Prototypes (M=16, m=0 StarCenter, V_m) + 81-Row (84 SIMD) Bilinear Gate  |
