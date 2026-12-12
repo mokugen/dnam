@@ -7,7 +7,7 @@ use crate::error::TrainError;
 use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
 use super::cholesky::{solve_uplo_adaptive_ridge, solve_uplo_u_cholesky, symv_uplo_u};
-pub(crate) use affine_box::{AffineBoxKktProblem, solve_ltas_affine_box_kkt};
+pub use affine_box::{AffineBoxKktProblem, solve_ltas_affine_box_kkt};
 
 const DEFAULT_DB_NOISE_FLOOR: f64 = 1.0e-12;
 const EMR_LOCK_HZ: f64 = 1_500.0;

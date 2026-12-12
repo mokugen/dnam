@@ -1,68 +1,75 @@
-//! Embedded AOT-compiled WGSL compute shaders, zero-`serde` `manifest.json` verification
-//! (`sha2::Sha256` + `<= 15,872 B` workgroup SRAM checks), and browser WebGPU `enable subgroups;`
-//! helper (`ref[train.pipeline.webgpu-scans-and-ozaki]`).
+//! Embedded AOT-compiled SONA v5.0 WGSL compute shaders, zero-`serde` `manifest.json`
+//! verification (`sha2::Sha256` + `<= 4,096 B` strict workgroup SRAM checks), and browser WebGPU
+//! `enable subgroups;` helper (`ADR-0030`, `ref[train.pipeline.webgpu-scans-and-ozaki]`).
 
 use sha2::{Digest, Sha256};
 
 use super::abi::{
-    ADJOINT_CORE_SRAM_BYTES, FUSED_CORE_SRAM_BYTES, INNER_OPT_SRAM_BYTES, MAX_WORKGROUP_SRAM_BYTES,
-    OZAKI_GRAM_SRAM_BYTES, PRESCREEN_SRAM_BYTES, TILE_MIX_SRAM_BYTES,
+    INNER_OPT_SRAM_BYTES, MAX_WORKGROUP_SRAM_BYTES, OZAKI_GRAM_SRAM_BYTES,
+    READOUT_DOWNSAMPLE_SRAM_BYTES, STRIP_DS_SRAM_BYTES, STRIP_LM_SRAM_BYTES,
 };
 use crate::error::TrainError;
 
 /// Canonical checked-in WGSL manifest JSON emitted by `tools/sona-shaders`.
 pub const MANIFEST_JSON: &str = include_str!("../../../../tools/sona-shaders/wgsl/manifest.json");
 
-const PORTABLE_PRESCREEN: &str =
-    include_str!("../../../../tools/sona-shaders/wgsl/prescreen_population.wgsl");
-const PORTABLE_FUSED_CORE: &str =
-    include_str!("../../../../tools/sona-shaders/wgsl/fused_core_scan_256.wgsl");
-const PORTABLE_ADJOINT: &str =
-    include_str!("../../../../tools/sona-shaders/wgsl/adjoint_scan_256.wgsl");
-const PORTABLE_TILE_MIX: &str =
-    include_str!("../../../../tools/sona-shaders/wgsl/tile_mix_fwd_adj.wgsl");
+const PORTABLE_STRIP_LM_FWD: &str =
+    include_str!("../../../../tools/sona-shaders/wgsl/strip_lm_fwd_256.wgsl");
+const PORTABLE_STRIP_LM_ADJ: &str =
+    include_str!("../../../../tools/sona-shaders/wgsl/strip_lm_adj_256.wgsl");
+const PORTABLE_STRIP_DS_FWD: &str =
+    include_str!("../../../../tools/sona-shaders/wgsl/strip_ds_fwd_256.wgsl");
+const PORTABLE_STRIP_DS_ADJ: &str =
+    include_str!("../../../../tools/sona-shaders/wgsl/strip_ds_adj_256.wgsl");
+const PORTABLE_READOUT_DOWNSAMPLE: &str =
+    include_str!("../../../../tools/sona-shaders/wgsl/readout_downsample_256.wgsl");
 const PORTABLE_OZAKI: &str =
     include_str!("../../../../tools/sona-shaders/wgsl/ozaki_gram_rhs_i32.wgsl");
 const PORTABLE_INNER_OPT: &str =
     include_str!("../../../../tools/sona-shaders/wgsl/inner_opt_step.wgsl");
 
-const SUBGROUPS_PRESCREEN: &str =
-    include_str!("../../../../tools/sona-shaders/wgsl/subgroups/prescreen_population.wgsl");
-const SUBGROUPS_FUSED_CORE: &str =
-    include_str!("../../../../tools/sona-shaders/wgsl/subgroups/fused_core_scan_256.wgsl");
-const SUBGROUPS_ADJOINT: &str =
-    include_str!("../../../../tools/sona-shaders/wgsl/subgroups/adjoint_scan_256.wgsl");
-const SUBGROUPS_TILE_MIX: &str =
-    include_str!("../../../../tools/sona-shaders/wgsl/subgroups/tile_mix_fwd_adj.wgsl");
+const SUBGROUPS_STRIP_LM_FWD: &str =
+    include_str!("../../../../tools/sona-shaders/wgsl/subgroups/strip_lm_fwd_256.wgsl");
+const SUBGROUPS_STRIP_LM_ADJ: &str =
+    include_str!("../../../../tools/sona-shaders/wgsl/subgroups/strip_lm_adj_256.wgsl");
+const SUBGROUPS_STRIP_DS_FWD: &str =
+    include_str!("../../../../tools/sona-shaders/wgsl/subgroups/strip_ds_fwd_256.wgsl");
+const SUBGROUPS_STRIP_DS_ADJ: &str =
+    include_str!("../../../../tools/sona-shaders/wgsl/subgroups/strip_ds_adj_256.wgsl");
+const SUBGROUPS_READOUT_DOWNSAMPLE: &str =
+    include_str!("../../../../tools/sona-shaders/wgsl/subgroups/readout_downsample_256.wgsl");
 const SUBGROUPS_OZAKI: &str =
     include_str!("../../../../tools/sona-shaders/wgsl/subgroups/ozaki_gram_rhs_i32.wgsl");
 const SUBGROUPS_INNER_OPT: &str =
     include_str!("../../../../tools/sona-shaders/wgsl/subgroups/inner_opt_step.wgsl");
 
-/// Identifier for the 6 canonical 32-bit GPU/CPU compute kernels.
+/// Identifier for all seven canonical 32-bit SONA v5.0 GPU/CPU compute kernels (`<= 4,096 B` SRAM).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum KernelId {
-    /// Seed population prescreening (`8,192 B` SRAM).
-    PrescreenPopulation,
-    /// Fused CoreQuad forward tile scan with checkpointing (`15,360 B` SRAM).
-    FusedCoreScan256,
-    /// 3-pass multi-tile reverse BPTT adjoint scan (`14,848 B` SRAM).
-    AdjointScan256,
-    /// Wave-level inter-block DAG forward mix, pullback, and weight grad reduction (`2,048 B` SRAM).
-    TileMixFwdAdj,
-    /// Integer `i32` Ozaki `(2^8, 2^16, 2^24)` Gram and RHS contraction (`5,120 B` SRAM).
+    /// Fused `L + M` forward scan (`4,096 B` SRAM).
+    StripLmFwd256,
+    /// Fused `L + M` 3-pass reverse BPTT adjoint scan (`4,096 B` SRAM).
+    StripLmAdj256,
+    /// Fused `D + S` forward scan (`2,064 B` SRAM).
+    StripDsFwd256,
+    /// Fused `D + S` 3-pass reverse BPTT adjoint scan (`2,064 B` SRAM).
+    StripDsAdj256,
+    /// Pre-downsample `W_ro * Phi` contraction, `Phi` assembly, and FIR-transpose adjoint (`2,560 B` SRAM).
+    ReadoutDownsample256,
+    /// Integer `i32` Ozaki `(2^8, 2^16, 2^24)` Gram and RHS contraction (`4,096 B` SRAM).
     OzakiGramRhsI32,
-    /// Multi-candidate `(1, num_candidates, 1)` strided AdamW / L-SSBroyden / STE-fp16 inner step (`2,560 B` SRAM).
+    /// Multi-candidate `(1, num_candidates, 1)` strided AdamW / L-SSBroyden inner step (`2,560 B` SRAM).
     InnerOptStep,
 }
 
 impl KernelId {
-    /// Ordered slice of all 6 canonical compute kernels.
-    pub const ALL: [Self; 6] = [
-        Self::PrescreenPopulation,
-        Self::FusedCoreScan256,
-        Self::AdjointScan256,
-        Self::TileMixFwdAdj,
+    /// Ordered slice of all seven canonical SONA v5.0 compute kernels.
+    pub const ALL: [Self; 7] = [
+        Self::StripLmFwd256,
+        Self::StripLmAdj256,
+        Self::StripDsFwd256,
+        Self::StripDsAdj256,
+        Self::ReadoutDownsample256,
         Self::OzakiGramRhsI32,
         Self::InnerOptStep,
     ];
@@ -72,24 +79,24 @@ impl KernelId {
     #[must_use]
     pub const fn entry_point(self) -> &'static str {
         match self {
-            Self::PrescreenPopulation => "prescreen_population",
-            Self::FusedCoreScan256 => "fused_core_scan_256",
-            Self::AdjointScan256 => "adjoint_scan_256",
-            Self::TileMixFwdAdj => "tile_mix_fwd_adj",
+            Self::StripLmFwd256 => "strip_lm_fwd_256",
+            Self::StripLmAdj256 => "strip_lm_adj_256",
+            Self::StripDsFwd256 => "strip_ds_fwd_256",
+            Self::StripDsAdj256 => "strip_ds_adj_256",
+            Self::ReadoutDownsample256 => "readout_downsample_256",
             Self::OzakiGramRhsI32 => "ozaki_gram_rhs_i32",
             Self::InnerOptStep => "inner_opt_step",
         }
     }
 
-    /// Expected per-workgroup shared memory footprint in bytes (`<= 15,872 B`).
+    /// Expected per-workgroup shared memory footprint in bytes (`<= 4,096 B`).
     #[inline]
     #[must_use]
     pub const fn expected_sram_bytes(self) -> usize {
         match self {
-            Self::PrescreenPopulation => PRESCREEN_SRAM_BYTES as usize,
-            Self::FusedCoreScan256 => FUSED_CORE_SRAM_BYTES,
-            Self::AdjointScan256 => ADJOINT_CORE_SRAM_BYTES,
-            Self::TileMixFwdAdj => TILE_MIX_SRAM_BYTES as usize,
+            Self::StripLmFwd256 | Self::StripLmAdj256 => STRIP_LM_SRAM_BYTES,
+            Self::StripDsFwd256 | Self::StripDsAdj256 => STRIP_DS_SRAM_BYTES,
+            Self::ReadoutDownsample256 => READOUT_DOWNSAMPLE_SRAM_BYTES,
             Self::OzakiGramRhsI32 => OZAKI_GRAM_SRAM_BYTES as usize,
             Self::InnerOptStep => INNER_OPT_SRAM_BYTES as usize,
         }
@@ -122,16 +129,18 @@ impl ShaderVariant {
 #[must_use]
 pub const fn embedded_wgsl(id: KernelId, variant: ShaderVariant) -> &'static str {
     match (variant, id) {
-        (ShaderVariant::Portable, KernelId::PrescreenPopulation) => PORTABLE_PRESCREEN,
-        (ShaderVariant::Portable, KernelId::FusedCoreScan256) => PORTABLE_FUSED_CORE,
-        (ShaderVariant::Portable, KernelId::AdjointScan256) => PORTABLE_ADJOINT,
-        (ShaderVariant::Portable, KernelId::TileMixFwdAdj) => PORTABLE_TILE_MIX,
+        (ShaderVariant::Portable, KernelId::StripLmFwd256) => PORTABLE_STRIP_LM_FWD,
+        (ShaderVariant::Portable, KernelId::StripLmAdj256) => PORTABLE_STRIP_LM_ADJ,
+        (ShaderVariant::Portable, KernelId::StripDsFwd256) => PORTABLE_STRIP_DS_FWD,
+        (ShaderVariant::Portable, KernelId::StripDsAdj256) => PORTABLE_STRIP_DS_ADJ,
+        (ShaderVariant::Portable, KernelId::ReadoutDownsample256) => PORTABLE_READOUT_DOWNSAMPLE,
         (ShaderVariant::Portable, KernelId::OzakiGramRhsI32) => PORTABLE_OZAKI,
         (ShaderVariant::Portable, KernelId::InnerOptStep) => PORTABLE_INNER_OPT,
-        (ShaderVariant::Subgroups, KernelId::PrescreenPopulation) => SUBGROUPS_PRESCREEN,
-        (ShaderVariant::Subgroups, KernelId::FusedCoreScan256) => SUBGROUPS_FUSED_CORE,
-        (ShaderVariant::Subgroups, KernelId::AdjointScan256) => SUBGROUPS_ADJOINT,
-        (ShaderVariant::Subgroups, KernelId::TileMixFwdAdj) => SUBGROUPS_TILE_MIX,
+        (ShaderVariant::Subgroups, KernelId::StripLmFwd256) => SUBGROUPS_STRIP_LM_FWD,
+        (ShaderVariant::Subgroups, KernelId::StripLmAdj256) => SUBGROUPS_STRIP_LM_ADJ,
+        (ShaderVariant::Subgroups, KernelId::StripDsFwd256) => SUBGROUPS_STRIP_DS_FWD,
+        (ShaderVariant::Subgroups, KernelId::StripDsAdj256) => SUBGROUPS_STRIP_DS_ADJ,
+        (ShaderVariant::Subgroups, KernelId::ReadoutDownsample256) => SUBGROUPS_READOUT_DOWNSAMPLE,
         (ShaderVariant::Subgroups, KernelId::OzakiGramRhsI32) => SUBGROUPS_OZAKI,
         (ShaderVariant::Subgroups, KernelId::InnerOptStep) => SUBGROUPS_INNER_OPT,
     }
@@ -257,8 +266,8 @@ fn split_entry_objects(section: &str) -> Vec<&str> {
     out
 }
 
-/// Verifies all 12 embedded `.wgsl` shader sources against the given `manifest_json` string
-/// (`sha2::Sha256` digest equality and `workgroup_sram_bytes <= 15,872 B`).
+/// Verifies all 14 embedded SONA v5.0 `.wgsl` shader sources against `manifest_json`
+/// (`sha2::Sha256` digest equality and `workgroup_sram_bytes <= 4,096 B`).
 pub fn verify_manifest_digests(manifest_json: &str) -> Result<(), TrainError> {
     for variant in [ShaderVariant::Portable, ShaderVariant::Subgroups] {
         let section =
@@ -313,7 +322,7 @@ pub fn verify_manifest_digests(manifest_json: &str) -> Result<(), TrainError> {
     Ok(())
 }
 
-/// Verifies all 12 embedded `.wgsl` shaders against the checked-in `tools/sona-shaders/wgsl/manifest.json`.
+/// Verifies all 14 embedded `.wgsl` shaders against `tools/sona-shaders/wgsl/manifest.json`.
 pub fn verify_embedded_shader_digests() -> Result<(), TrainError> {
     verify_manifest_digests(MANIFEST_JSON)
 }
@@ -333,10 +342,10 @@ mod tests {
         let browser_sub_idem = prepare_for_browser_webgpu(&browser_sub, ShaderVariant::Subgroups);
         assert_eq!(browser_sub, browser_sub_idem);
 
-        let sub_core = embedded_wgsl(KernelId::FusedCoreScan256, ShaderVariant::Subgroups);
+        let sub_lm = embedded_wgsl(KernelId::StripLmFwd256, ShaderVariant::Subgroups);
         assert_eq!(
-            prepare_for_browser_webgpu(sub_core, ShaderVariant::Subgroups),
-            sub_core
+            prepare_for_browser_webgpu(sub_lm, ShaderVariant::Subgroups),
+            sub_lm
         );
         let port_wgsl = embedded_wgsl(KernelId::OzakiGramRhsI32, ShaderVariant::Portable);
         assert_eq!(
@@ -352,25 +361,25 @@ mod tests {
             })
         );
         let sha_key = "\"sha256\": \"";
-        let pre_sha_idx = MANIFEST_JSON
+        let first_sha_idx = MANIFEST_JSON
             .find(sha_key)
-            .expect("manifest must contain prescreen_population sha256")
+            .expect("manifest must contain strip_lm_fwd_256 sha256")
             + sha_key.len();
-        let pre_sha6 = &MANIFEST_JSON[pre_sha_idx..pre_sha_idx + 6];
-        let replacement_hex = if pre_sha6 == "000000" {
+        let first_sha6 = &MANIFEST_JSON[first_sha_idx..first_sha_idx + 6];
+        let replacement_hex = if first_sha6 == "000000" {
             "111111"
         } else {
             "000000"
         };
-        let tampered = MANIFEST_JSON.replacen(pre_sha6, replacement_hex, 1);
+        let tampered = MANIFEST_JSON.replacen(first_sha6, replacement_hex, 1);
         assert!(matches!(
             verify_manifest_digests(&tampered),
             Err(TrainError::ShaderManifestMismatch {
-                kernel: "prescreen_population",
+                kernel: "strip_lm_fwd_256",
                 ..
             })
         ));
-        let bad_hex = MANIFEST_JSON.replacen(&format!("\"{pre_sha6}"), "\"zzzzzz", 1);
+        let bad_hex = MANIFEST_JSON.replacen(&format!("\"{first_sha6}"), "\"zzzzzz", 1);
         assert!(matches!(
             verify_manifest_digests(&bad_hex),
             Err(TrainError::KernelMismatch {
@@ -378,7 +387,7 @@ mod tests {
                 ..
             })
         ));
-        let bad_sram = MANIFEST_JSON.replacen("8192", "99999", 1);
+        let bad_sram = MANIFEST_JSON.replacen("4096", "99999", 1);
         assert!(matches!(
             verify_manifest_digests(&bad_sram),
             Err(TrainError::KernelMismatch {
@@ -386,7 +395,7 @@ mod tests {
                 ..
             })
         ));
-        let no_sram = MANIFEST_JSON.replacen("\"workgroup_sram_bytes\": 8192", "\"other\": 1", 1);
+        let no_sram = MANIFEST_JSON.replacen("\"workgroup_sram_bytes\": 4096", "\"other\": 1", 1);
         assert!(matches!(
             verify_manifest_digests(&no_sram),
             Err(TrainError::KernelMismatch {
@@ -394,7 +403,7 @@ mod tests {
                 ..
             })
         ));
-        let no_kernel = MANIFEST_JSON.replacen("prescreen_population", "unknown_kernel", 1);
+        let no_kernel = MANIFEST_JSON.replacen("strip_lm_fwd_256", "unknown_kernel", 1);
         assert!(matches!(
             verify_manifest_digests(&no_kernel),
             Err(TrainError::KernelMismatch {

@@ -1,23 +1,48 @@
-//! Deterministic CPU fallback compute runner (`CpuRunner`) executing all 6 32-bit compute
-//! kernels plus wave-batched core cascade/adjoint (`ref[train.pipeline.webgpu-scans-and-ozaki]`,
+//! Deterministic CPU compute runner (`CpuRunner`) executing SONA v5.0 32-bit compute kernels
+//! (`ADR-0030`, `ref[train.pipeline.webgpu-scans-and-ozaki]`,
 //! `ref[train.pipeline.isomorphism-parity]`).
 
-pub mod core_and_adjoint;
 pub mod ozaki_and_opt;
-pub mod prescreen;
-pub mod tile_mix;
+
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::error::TrainError;
 use crate::math::{BackendKind, detect_best_backend};
-use crate::planner::CoreScanPlan;
 use crate::runner::types::{
-    AdjointScanInput, AdjointScanOutput, FusedCoreScanInput, FusedCoreScanOutput, InnerOptInput,
-    InnerOptOutput, OzakiGramInput, OzakiGramOutput, OzakiSplit64Output, PrescreenInput,
-    TileMixInput, TileMixOutput, WaveCoreAdjointInput, WaveCoreAdjointOutput, WaveCoreCascadeInput,
-    WaveCoreCascadeOutput,
+    InnerOptInput, InnerOptOutput, OzakiGramInput, OzakiGramOutput, OzakiSplit64Output,
 };
 
-/// Deterministic host CPU implementation of all 6 GPU/CPU training kernels.
+#[cfg(not(target_arch = "wasm32"))]
+static PARALLEL_OUTER_DEPTH: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns `true` when inner parallel worker pools are permitted (not nested inside an outer pool).
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub(crate) fn inner_quad_threads_allowed() -> bool {
+    PARALLEL_OUTER_DEPTH.load(Ordering::Relaxed) == 0
+}
+
+/// RAII guard suppressing nested inner worker thread spawns while an outer parallel scope runs.
+#[cfg(all(not(target_arch = "wasm32"), test))]
+pub(crate) struct ParallelTierGuard;
+
+#[cfg(all(not(target_arch = "wasm32"), test))]
+impl Drop for ParallelTierGuard {
+    fn drop(&mut self) {
+        PARALLEL_OUTER_DEPTH.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Enters an outer parallel scope, preventing inner Ozaki/strip kernels from oversubscribing threads.
+#[cfg(all(not(target_arch = "wasm32"), test))]
+#[must_use]
+pub(crate) fn enter_parallel_tier() -> ParallelTierGuard {
+    PARALLEL_OUTER_DEPTH.fetch_add(1, Ordering::Relaxed);
+    ParallelTierGuard
+}
+
+/// Deterministic host CPU implementation of SONA v5.0 training compute kernels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CpuRunner {
     backend_kind: BackendKind,
@@ -54,57 +79,6 @@ impl CpuRunner {
     #[must_use]
     pub const fn backend_kind(self) -> BackendKind {
         self.backend_kind
-    }
-
-    /// Evaluates `prescreen_population` deterministically on CPU.
-    pub fn prescreen_population(&self, input: &PrescreenInput<'_>) -> Result<Vec<f32>, TrainError> {
-        prescreen::run_prescreen_population_cpu(input)
-    }
-
-    /// Evaluates `fused_core_scan_256` deterministically on CPU.
-    pub fn fused_core_scan_256(
-        &self,
-        input: &FusedCoreScanInput<'_>,
-    ) -> Result<FusedCoreScanOutput, TrainError> {
-        core_and_adjoint::run_fused_core_scan_cpu(input)
-    }
-
-    /// Evaluates `fused_core_scan_256` according to a 2-D [`CoreScanPlan`].
-    pub fn run_fused_core_scan_planned(
-        &self,
-        input: &FusedCoreScanInput<'_>,
-        plan: &CoreScanPlan,
-    ) -> Result<FusedCoreScanOutput, TrainError> {
-        core_and_adjoint::run_fused_core_scan_planned_cpu(input, plan)
-    }
-
-    /// Evaluates exact reverse BPTT `adjoint_scan_256` on CPU.
-    pub fn adjoint_scan_256(
-        &self,
-        input: &AdjointScanInput<'_>,
-    ) -> Result<AdjointScanOutput, TrainError> {
-        core_and_adjoint::run_adjoint_scan_cpu(input)
-    }
-
-    /// Evaluates `tile_mix_fwd_adj` deterministically on CPU.
-    pub fn tile_mix_fwd_adj(&self, input: &TileMixInput<'_>) -> Result<TileMixOutput, TrainError> {
-        tile_mix::run_tile_mix_fwd_adj_cpu(input)
-    }
-
-    /// Evaluates wave-batched forward cascade (`Waves 0..=3` + `tile_mix(0)`) on CPU.
-    pub fn run_wave_core_cascade(
-        &self,
-        input: &WaveCoreCascadeInput<'_>,
-    ) -> Result<WaveCoreCascadeOutput, TrainError> {
-        tile_mix::run_wave_core_cascade_cpu(input)
-    }
-
-    /// Evaluates wave-batched reverse BPTT (`Waves 3..=0` + `tile_mix(1,2,3)`) on CPU.
-    pub fn run_wave_core_adjoint(
-        &self,
-        input: &WaveCoreAdjointInput<'_>,
-    ) -> Result<WaveCoreAdjointOutput, TrainError> {
-        tile_mix::run_wave_core_adjoint_cpu(input)
     }
 
     /// Evaluates integer-exact `ozaki_gram_rhs_i32` deterministically on CPU.

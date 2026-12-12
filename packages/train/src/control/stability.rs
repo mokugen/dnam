@@ -7,10 +7,10 @@ use core::f64::consts::PI;
 
 mod rail_and_arena;
 
-pub(crate) use rail_and_arena::enforce_post_quant_transport_delay_floor;
 pub use rail_and_arena::{
-    RailBurstReport, check_preact_occupancy, enforce_arena_block0_k_nl_and_clamp,
-    enforce_arena0_stability_invariants, run_phase2_rail_burst, run_phase2_rail_burst_reuse,
+    RailBurstReport, check_preact_occupancy, enforce_all_v5_arenas_stability_invariants,
+    enforce_arena0_stability_invariants, enforce_post_quant_transport_delay_floor,
+    run_phase2_rail_burst, run_phase2_rail_burst_reuse,
 };
 
 use dnam_kernels::{

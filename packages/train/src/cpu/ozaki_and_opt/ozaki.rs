@@ -221,7 +221,7 @@ pub fn run_ozaki_gram_rhs_i32_cpu(
                 .map_or(4, |n| n.get())
                 .min(active_pairs);
             if workers > 1
-                && crate::cpu::core_and_adjoint::inner_quad_threads_allowed()
+                && crate::cpu::inner_quad_threads_allowed()
                 && active_pairs * num_frames >= PARALLEL_OZAKI_MIN_WORK
             {
                 let chunk_pairs = active_pairs.div_ceil(workers);
@@ -336,7 +336,7 @@ pub fn run_ozaki_gram_rhs_split64_cpu(
             .map_or(4, |n| n.get())
             .min(active_pairs);
         if workers > 1
-            && crate::cpu::core_and_adjoint::inner_quad_threads_allowed()
+            && crate::cpu::inner_quad_threads_allowed()
             && active_pairs * num_frames >= PARALLEL_OZAKI_MIN_WORK
         {
             let chunk_pairs = active_pairs.div_ceil(workers);
@@ -571,7 +571,7 @@ mod tests {
 
         let (seq_split, seq_p0) = {
             #[cfg(not(target_arch = "wasm32"))]
-            let _guard = crate::cpu::core_and_adjoint::enter_parallel_tier();
+            let _guard = crate::cpu::enter_parallel_tier();
             let s = run_ozaki_gram_rhs_split64_cpu(
                 &features,
                 &targets,

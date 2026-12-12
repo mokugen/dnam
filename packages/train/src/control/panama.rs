@@ -13,8 +13,10 @@ use dnam_vm::math::DefaultMathBackend;
 use sha2::{Digest, Sha256};
 
 use crate::control::clamp::dynamic::compute_dynamic_excursion_bounds_32_for_tier;
-use crate::control::cp1::CP1_DELAY_VARIANCE_GATE_SAMPLES2;
 use crate::error::TrainError;
+
+/// Delay modulation population variance gate in samples² (`ref[dsp.ctrl.calib.variance-gating]`).
+pub const DELAY_VARIANCE_GATE_SAMPLES2: f64 = 0.2;
 use crate::linalg::{checked_uplo_u_packed_len, factorize_uplo_u_cholesky};
 use crate::wide_gram::uplo_u_index;
 
@@ -245,7 +247,7 @@ pub fn recommend_panama_corners(input: &PanamaInput<'_>) -> Result<PanamaOutput,
         })
         .sum::<f64>()
         / n_samp;
-    let gate_slot12 = var12 < CP1_DELAY_VARIANCE_GATE_SAMPLES2;
+    let gate_slot12 = var12 < DELAY_VARIANCE_GATE_SAMPLES2;
 
     let mut targets: Vec<[f64; PANAMA_TARGET_DIM]> = Vec::with_capacity(sorted_rows.len());
     let mut min_slots = [f64::INFINITY; PANAMA_TARGET_DIM];
@@ -423,17 +425,15 @@ pub fn recommend_panama_corners(input: &PanamaInput<'_>) -> Result<PanamaOutput,
 #[cfg(test)]
 mod tests {
     use dnam_vm::bin::{
-        ConditionalClampRuleWire, ControlClampDescriptorWire, DnamBinBuildInput, DnamBinView,
+        Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, ConditionalClampRuleWire,
+        ControlBusV5Wire, ControlClampDescriptorWire, DnamBinBuildInput, DnamBinView,
         encode_dnam_bin,
     };
-    use dnam_vm::control::cp1::Cp1ContributorSlot;
+    use dnam_vm::control::GraTierProfile;
     use dnam_vm::control::descriptor::compute_scale_offset_norm;
+    use dnam_vm::control::gra::{GRA_MAX_D, GRA_MAX_H, GRA_MAX_M, GRA_MAX_R_PADE};
     use zerocopy::FromZeros;
     use zerocopy::byteorder::little_endian::{F32, U16};
-
-    use crate::control::cp1::pack_cp1_slots_into_wire;
-    use crate::solver::model::SonaModelF64;
-    use crate::solver::pass5_emit::{Pass5EmitConfig, encode_model_to_dnam_bin};
 
     use super::*;
 
@@ -468,40 +468,17 @@ mod tests {
         descs: Vec<ControlClampDescriptorWire>,
         delay_mod_weight: f32,
     ) -> Vec<u8> {
-        let mut model = SonaModelF64::new(48_000.0);
-        for tq in &mut model.transport_quads {
-            tq.delay_samples = [16.0; 4];
-            tq.g_loop = 0.5;
-        }
-        let base_bytes = encode_model_to_dnam_bin(
-            &model,
-            Pass5EmitConfig {
-                calibrate_lufs_trims: false,
-                ..Pass5EmitConfig::default()
-            },
-        )
-        .unwrap();
-        let base_view = DnamBinView::parse(&base_bytes).unwrap();
-        let mut a0 = *base_view.arena0;
-        let mut a3 = *base_view.arena3.unwrap();
-        let mut cp1_ov = Vec::new();
+        let mut a0 = DnamBinBuildInput::default_arena0_lite();
+        a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x000F);
+        a0.transport_lite.delay_samples = [F32::new(16.0); 4];
+        a0.transport_lite.g_loop = F32::new(0.5);
         if delay_mod_weight != 0.0 && !descs.is_empty() {
-            let mut slot0 = Cp1ContributorSlot::zero();
-            slot0.control_idx = 0;
-            slot0.ctrl_kind = 0;
-            slot0.lanes = 1;
-            slot0.main_base[0][4] = 1.0;
-            cp1_ov = pack_cp1_slots_into_wire(
-                &[slot0],
-                descs.len(),
-                true,
-                &mut a0.control_bus_lite,
-                &mut a3.control_bus_ultra_delta,
-            )
-            .unwrap();
-            let mut gra = dnam_vm::control::gra::GraBaseWeights::zeros(
-                dnam_vm::control::gra::GraTierProfile::Lite,
-            );
+            let mut gra = dnam_vm::control::gra::GraWeights::<
+                GRA_MAX_D,
+                GRA_MAX_H,
+                GRA_MAX_M,
+                GRA_MAX_R_PADE,
+            >::zeros(GraTierProfile::Ultra);
             gra.active = true;
             gra.xi_dim = 1;
             gra.has_rat_direct = true;
@@ -509,34 +486,34 @@ mod tests {
             gra.w_num[1][0] = 1.0;
             gra.w_rat_direct[12][1] = delay_mod_weight;
             gra.enforce_anchor_invariant();
-            let mut gra_buf = [0_u8; 4_096];
-            let gra_len = dnam_vm::control::bus::load::wire_gra::encode_overflow_gra_stream_into(
-                Some(&gra),
-                None,
-                &mut gra_buf,
-            )
-            .unwrap();
-            cp1_ov.extend_from_slice(&gra_buf[..gra_len]);
+            a0.control_bus =
+                ControlBusV5Wire::from_gra_weights(&gra, [0.0; 4], [0.0; 4], 1.0).unwrap();
         }
+        let mut a1 = Arena1FullDeltaWire::default_v5();
+        a1.transport_full.delay_samples = [F32::new(16.0); 4];
+        a1.transport_full.g_loop = F32::new(0.5);
+        let mut a2 = Arena2ProDeltaWire::default_v5();
+        a2.transport_pro.delay_samples = [F32::new(16.0); 4];
+        a2.transport_pro.g_loop = F32::new(0.5);
+        let mut a3 = Arena3UltraDeltaWire::default_v5();
+        a3.transport_ultra.delay_samples = [F32::new(16.0); 4];
+        a3.transport_ultra.g_loop = F32::new(0.5);
         let input = DnamBinBuildInput {
             reference_sample_rate_hz: 48_000,
-            header_flags: base_view.header.flags.get(),
+            header_flags: 0,
             ext_ring_pow2_frames: 7,
             ext_ring_lines: 16,
             ext_ring_format: 0,
             declared_max_delay_48k: 64,
-            dc_blocker_pole_5hz: 0.999,
+            dc_blocker_pole_5hz: dnam_vm::math::TANK_DC_BLOCKER_48K_F32,
             tail_time_ms: 80.0,
-            ro_pole_48k: 0.99,
             switch_xfade_samples: 64,
             content_hash_prefix: [0; 8],
             controls: &descs,
-            cp1_overflow: &cp1_ov,
             tsyn: &[],
-            cext: base_view.cext,
             arena0: &a0,
-            arena1: base_view.arena1,
-            arena2: base_view.arena2,
+            arena1: Some(&a1),
+            arena2: Some(&a2),
             arena3: Some(&a3),
         };
         encode_dnam_bin(&input).unwrap()

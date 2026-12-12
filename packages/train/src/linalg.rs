@@ -1,5 +1,5 @@
 //! High-precision `f64` linear algebra, dense `uplo='U'` Cholesky, Schur/EMR/LTAS-KKT
-//! VarPro solvers, shared coordinate transforms, `AdamW` + `PCGrad`, `L-SSBroyden`, and L-BFGS.
+//! VarPro solvers, shared coordinate transforms, `AdamW`, `L-SSBroyden`, and L-BFGS.
 
 pub mod adamw;
 pub mod cholesky;
@@ -10,7 +10,7 @@ pub mod spectral_kkt;
 pub mod ssbroyden;
 pub mod varpro;
 
-pub use adamw::{AdamWConfig, AdamWState, apply_arena_scoped_pcgrad, cosine_lr_with_warmup};
+pub use adamw::{AdamWConfig, AdamWState, cosine_lr_with_warmup};
 pub use cholesky::{
     MIN_CHOLESKY_RIDGE, PcgRefinementSpec, checked_uplo_u_packed_len, factorize_uplo_u_cholesky,
     refine_cholesky_lsq_pcg_f64, solve_factorized_uplo_u, solve_factorized_uplo_u_2ch,
@@ -27,8 +27,8 @@ pub use lbfgs::{
     step_runner_inner_opt, step_runner_inner_opt_precond,
 };
 pub use spectral_kkt::{
-    EmrMmConfig, EmrMmResult, EmrSpectralProblem, LtasKktConfig, LtasKktResult,
-    solve_emr_mm_cholesky, solve_ltas_newton_kkt,
+    AffineBoxKktProblem, EmrMmConfig, EmrMmResult, EmrSpectralProblem, LtasKktConfig,
+    LtasKktResult, solve_emr_mm_cholesky, solve_ltas_affine_box_kkt, solve_ltas_newton_kkt,
 };
 pub use ssbroyden::{SsBroydenConfig, SsBroydenState};
 pub use varpro::{

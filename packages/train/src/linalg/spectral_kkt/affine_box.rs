@@ -10,14 +10,22 @@ use super::{KKT_PRIMAL_RIDGE_MIN, LtasKktConfig, LtasKktResult};
 /// Affine-box quadratic problem `0.5 w^T G w - rhs^T w + 0.5 ridge ||w||_2^2` subject to
 /// `band_lo[b] <= band_const[b] + band_rows[b]^T w <= band_hi[b]` (`b = 0..num_bands`).
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct AffineBoxKktProblem<'a> {
+pub struct AffineBoxKktProblem<'a> {
+    /// Number of affine band constraints.
     pub num_bands: usize,
+    /// Feature vector dimension `D`.
     pub feature_dim: usize,
+    /// Packed upper-triangular (`uplo='U'`) Gram matrix.
     pub gram_uplo: &'a [f64],
+    /// Linear right-hand-side vector (`len == feature_dim`).
     pub rhs: &'a [f64],
+    /// Row-major constraint matrix (`num_bands * feature_dim`).
     pub band_rows: &'a [f64],
+    /// Constant band offset vector (`len == num_bands`).
     pub band_const: &'a [f64],
+    /// Lower band bounds (`len == num_bands`).
     pub band_lo: &'a [f64],
+    /// Upper band bounds (`len == num_bands`).
     pub band_hi: &'a [f64],
 }
 
@@ -280,7 +288,7 @@ fn compute_box_kkt_metrics(
 
 /// Active-set augmented-Lagrangian Newton-KKT solver for quadratic MSE + ridge subject to affine
 /// `Welch-33` RMS box bounds (`ref[train.pipeline.nested-varpro-schur]`).
-pub(crate) fn solve_ltas_affine_box_kkt(
+pub fn solve_ltas_affine_box_kkt(
     prob: &AffineBoxKktProblem<'_>,
     cfg: LtasKktConfig,
 ) -> Result<LtasKktResult, TrainError> {

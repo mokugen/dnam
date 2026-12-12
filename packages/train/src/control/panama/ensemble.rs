@@ -200,28 +200,39 @@ pub(super) fn score_candidate_sigma2(
 
 #[cfg(test)]
 mod tests {
-    use dnam_vm::bin::{ControlClampDescriptorWire, DnamBinView};
+    use dnam_vm::bin::{
+        ControlClampDescriptorWire, DnamBinBuildInput, DnamBinView, encode_dnam_bin,
+    };
     use dnam_vm::control::descriptor::compute_scale_offset_norm;
     use zerocopy::FromZeros;
     use zerocopy::byteorder::little_endian::{F32, U16};
 
     use crate::control::panama::{PanamaControlDesc, PanamaControlKind};
-    use crate::solver::model::SonaModelF64;
-    use crate::solver::pass5_emit::{Pass5EmitConfig, encode_model_to_dnam_bin};
 
     use super::super::candidates::build_varying_axes;
     use super::*;
 
     #[test]
     fn test_eval_main_effect_psi_vanishes_at_star_center_and_ensemble_fit_determinism() {
-        let model = SonaModelF64::new(48_000.0);
-        let bytes = encode_model_to_dnam_bin(
-            &model,
-            Pass5EmitConfig {
-                calibrate_lufs_trims: false,
-                ..Pass5EmitConfig::default()
-            },
-        )
+        let a0 = DnamBinBuildInput::default_arena0_lite();
+        let bytes = encode_dnam_bin(&DnamBinBuildInput {
+            reference_sample_rate_hz: 48_000,
+            header_flags: 0,
+            ext_ring_pow2_frames: 0,
+            ext_ring_lines: 0,
+            ext_ring_format: 0,
+            declared_max_delay_48k: 128,
+            dc_blocker_pole_5hz: dnam_vm::math::TANK_DC_BLOCKER_48K_F32,
+            tail_time_ms: 10.0,
+            switch_xfade_samples: 64,
+            content_hash_prefix: [0; 8],
+            controls: &[],
+            tsyn: &[],
+            arena0: &a0,
+            arena1: None,
+            arena2: None,
+            arena3: None,
+        })
         .unwrap();
         let mut view = DnamBinView::parse(&bytes).unwrap();
         let (scale, offset) = compute_scale_offset_norm(0.0, 10.0);
