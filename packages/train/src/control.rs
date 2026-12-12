@@ -3,8 +3,15 @@
 //! (`ADR-0030`, `docs/specs/training/control_space_audit.md`).
 
 pub mod clamp;
+pub mod gra_bibo;
 pub mod panama;
 pub mod stability;
+
+pub use gra_bibo::{
+    GRA_BIBO_DEFAULT_MAX_Q3, GRA_BIBO_FP16_SAFETY_MARGIN, GraBiboProjectionBounds,
+    GraBiboProjectionReport, apply_3phase_unobserved_xi_clamp, build_active_xi_mask,
+    project_control_bus_v5_wire_bibo, project_gra_weights_bibo_hull_81,
+};
 
 pub use clamp::{
     ControlKindSpec, ControlSpec, DYNAMIC_ALLPASS_G_MAX, DYNAMIC_DAMP_POLE_MAX, DYNAMIC_G_LOOP_MAX,
