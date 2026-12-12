@@ -99,10 +99,10 @@ function verifySupersededAdrsNotCited(
 }
 
 const STANDALONE_SPEC_RULE_LINE_RE = /^\s*`r\[[a-z0-9.-]+\]`\s*$/;
-const LEGACY_SPEC_STAGE_RE =
-  /\b(?:Stage\s*(?:0|I{1,3}|IV|[0-4]|[A-E])(?:[–-](?:IV|[0-4]|[A-E]))?|Stages\s*(?:0|I{1,3}|IV|[0-4]|[A-E])[–-](?:IV|[0-4]|[A-E])|Step[-\s]?0|Four-Stage|Five-Stage|Gate\s+0b|Refinement\s+\d+)\b/i;
+const SPEC_PLANNING_LEAK_RE =
+  /\b(?:Stages?\s+(?:I{1,3}|IV|[A-E])(?:\b|[–-](?:IV|[A-E])\b)|Gate\s+0[a-z]|Refinement\s+\d+|(?:Issue|PR)\s+#\d+)\b/;
 const RETIRED_SPEC_TOKEN_RE =
-  /\b(?:rate_1x_cal|V3_META_[A-Z0-9_]+|V3_TANK_[A-Z0-9_]+|stage2_gru|V3PostStageConditioner|Stage[0-4][A-Za-z0-9_]*|stage[0-4]_[A-Za-z0-9_]*|s[0-4]_[a-z0-9_]*|eval_stage[0-4]_[A-Za-z0-9_]*|STAGE[0-4]_[A-Z0-9_]+|PIPE_FLAG_STAGE[0-4]_[A-Z0-9_]+|HB_STAGE[12]_TAPS|V3Stage[0-9A-Za-z_]*|Op[MNT]Backend|fir_rev_history|specialty\.rs|src\/stages\b|DNAM-GRAM-INPUT-v2|Windowed-BPTT|Live16Tap|IntegerDelayOnly)\b/;
+  /\b(?:rate_1x_cal|V3_META_[A-Z0-9_]+|V3_TANK_[A-Z0-9_]+|stage2_gru|V3PostStageConditioner|Stage[0-4][A-Za-z0-9_]+|stage[0-4]_[A-Za-z0-9_]*|s[0-4]_[a-z0-9_]*|eval_stage[0-4]_[A-Za-z0-9_]*|STAGE[0-4]_[A-Z0-9_]+|PIPE_FLAG_STAGE[0-4]_[A-Z0-9_]+|HB_STAGE[12]_TAPS|V3Stage[0-9A-Za-z_]*|Op[MNT]Backend|fir_rev_history|specialty\.rs|src\/stages\b|DNAM-GRAM-INPUT-v2|Windowed-BPTT|Live16Tap|IntegerDelayOnly)\b/;
 const SPEC_CHAIN_ID_RE = /\bChain-\d+\b/;
 const CHAIN_SPEC_ALLOWED_REL = "docs/specs/training/webgpu_and_varpro_solver.md";
 
@@ -152,9 +152,9 @@ function collectNonSpecDocCleanlinessViolations(filePath: string, violations: st
   const rawLines = fs.readFileSync(filePath, "utf8").split("\n");
   for (let idx = 0; idx < rawLines.length; idx++) {
     const rawLine = rawLines[idx] ?? "";
-    const stageMatch = LEGACY_SPEC_STAGE_RE.exec(rawLine);
-    if (stageMatch) {
-      violations.push(`${rel}:${idx + 1}: legacy stage label '${stageMatch[0]}'`);
+    const leakMatch = SPEC_PLANNING_LEAK_RE.exec(rawLine);
+    if (leakMatch) {
+      violations.push(`${rel}:${idx + 1}: planning/legacy label '${leakMatch[0]}'`);
     }
     const retiredMatch = RETIRED_SPEC_TOKEN_RE.exec(rawLine);
     if (retiredMatch) {
@@ -180,9 +180,9 @@ function collectSpecCleanlinessViolations(specPath: string, violations: string[]
   const rawLines = rawText.split("\n");
   for (let idx = 0; idx < rawLines.length; idx++) {
     const rawLine = rawLines[idx] ?? "";
-    const stageMatch = LEGACY_SPEC_STAGE_RE.exec(rawLine);
-    if (stageMatch) {
-      violations.push(`${rel}:${idx + 1}: legacy stage label '${stageMatch[0]}'`);
+    const leakMatch = SPEC_PLANNING_LEAK_RE.exec(rawLine);
+    if (leakMatch) {
+      violations.push(`${rel}:${idx + 1}: planning/legacy label '${leakMatch[0]}'`);
     }
     const retiredMatch = RETIRED_SPEC_TOKEN_RE.exec(rawLine);
     if (retiredMatch) {
@@ -745,7 +745,13 @@ describe("DNAM Documentation Registry, Rules, ADRs & Traceability Guardrails", (
     expect(collectSpecTextParseViolations()).toEqual([]);
   });
 
-  it("test_specs_have_monotonic_headings_standalone_rules_and_zero_legacy_stage_tokens", () => {
+  it("test_specs_have_monotonic_headings_standalone_rules_and_zero_planning_leak_tokens", () => {
+    for (const ok of ["four-stage cascade", "stage 0", "Stages 0-3", "step 0", "Step-0 init"]) {
+      expect(SPEC_PLANNING_LEAK_RE.test(ok), `False positive on '${ok}'`).toBe(false);
+    }
+    for (const bad of ["Stage A", "Stage II", "Gate 0b", "Refinement 2", "Issue #9", "PR #12"]) {
+      expect(SPEC_PLANNING_LEAK_RE.test(bad), `Missed planning leak '${bad}'`).toBe(true);
+    }
     const violations: string[] = [];
     for (const specPath of walkMarkdownFiles(SPECS_DIR)) {
       collectSpecCleanlinessViolations(specPath, violations);
