@@ -15,7 +15,8 @@ use dnam_kernels::{
 
 use crate::bin::SparseErBank8Wire;
 use crate::math::{
-    clamp_finite_f32, exp_f64, f32_to_fp16, fp16_to_f32, powf_f64, rcp_nr6_f64, round_half_away_f64,
+    MathBackend, clamp_finite_f32, exp_f64, f32_to_fp16, fp16_to_f32, powf_f64, rcp_nr6_f64,
+    round_half_away_f64,
 };
 
 /// Exact hot L1D footprint of [`SparseErBank8Hot`] (`64 B == 1 CL`).
@@ -227,6 +228,167 @@ impl SparseErBank8Hot {
         }
         canonicalize_zero_f32_bits(acc_l)
     }
+    /// Hardware-SIMD `fp16`-decoded stereo step (`0-ULP` bit-identical to [`Self::step_stereo`]).
+    #[inline]
+    pub(crate) fn step_stereo_backend<B: MathBackend>(
+        &self,
+        damp: &mut SparseErDampState,
+        ring_l: &[f32],
+        ring_r: &[f32],
+        write_idx: usize,
+        mask: usize,
+    ) -> [f32; 2] {
+        if self.delay_q6 == [0; 8] {
+            return [0.0, 0.0];
+        }
+        let gl0 = B::fp16x4_to_f32x4(&[
+            self.gain_l_fp16[0],
+            self.gain_l_fp16[1],
+            self.gain_l_fp16[2],
+            self.gain_l_fp16[3],
+        ]);
+        let gl1 = B::fp16x4_to_f32x4(&[
+            self.gain_l_fp16[4],
+            self.gain_l_fp16[5],
+            self.gain_l_fp16[6],
+            self.gain_l_fp16[7],
+        ]);
+        let gr0 = B::fp16x4_to_f32x4(&[
+            self.gain_r_fp16[0],
+            self.gain_r_fp16[1],
+            self.gain_r_fp16[2],
+            self.gain_r_fp16[3],
+        ]);
+        let gr1 = B::fp16x4_to_f32x4(&[
+            self.gain_r_fp16[4],
+            self.gain_r_fp16[5],
+            self.gain_r_fp16[6],
+            self.gain_r_fp16[7],
+        ]);
+        let p0 = B::fp16x4_to_f32x4(&[
+            self.damp_pole_fp16[0],
+            self.damp_pole_fp16[1],
+            self.damp_pole_fp16[2],
+            self.damp_pole_fp16[3],
+        ]);
+        let p1 = B::fp16x4_to_f32x4(&[
+            self.damp_pole_fp16[4],
+            self.damp_pole_fp16[5],
+            self.damp_pole_fp16[6],
+            self.damp_pole_fp16[7],
+        ]);
+        let gl = [
+            gl0[0], gl0[1], gl0[2], gl0[3], gl1[0], gl1[1], gl1[2], gl1[3],
+        ];
+        let gr = [
+            gr0[0], gr0[1], gr0[2], gr0[3], gr1[0], gr1[1], gr1[2], gr1[3],
+        ];
+        let poles = [p0[0], p0[1], p0[2], p0[3], p1[0], p1[1], p1[2], p1[3]];
+
+        let mut acc_l = 0.0_f32;
+        let mut acc_r = 0.0_f32;
+        let mut i = 0_usize;
+        while i < 8 {
+            let q6 = self.delay_q6[i];
+            if q6 != 0 {
+                let d_int = (q6 >> 6) as usize;
+                let frac = (q6 & ER_SPARSE_DELAY_FRAC_MASK) as f32 * ER_SPARSE_DELAY_FRAC_INV_F32;
+                let idx0 = write_idx.wrapping_sub(d_int) & mask;
+                let idx1 = write_idx.wrapping_sub(d_int + 1) & mask;
+                let xl0 = ring_l[idx0];
+                let xr0 = ring_r[idx0];
+                let raw_l = xl0 + frac * (ring_l[idx1] - xl0);
+                let raw_r = xr0 + frac * (ring_r[idx1] - xr0);
+                let (yl, yr) = if self.damp_pole_fp16[i] != 0 {
+                    let p = poles[i];
+                    let one_m_p = 1.0 - p;
+                    let sl = canonicalize_zero_f32_bits(one_m_p * raw_l + p * damp.state_l[i]);
+                    let sr = canonicalize_zero_f32_bits(one_m_p * raw_r + p * damp.state_r[i]);
+                    damp.state_l[i] = sl;
+                    damp.state_r[i] = sr;
+                    (sl, sr)
+                } else {
+                    (raw_l, raw_r)
+                };
+                acc_l += gl[i] * yl;
+                acc_r += gr[i] * yr;
+            }
+            i += 1;
+        }
+        [
+            canonicalize_zero_f32_bits(acc_l),
+            canonicalize_zero_f32_bits(acc_r),
+        ]
+    }
+
+    /// Hardware-SIMD `fp16`-decoded mono step (`0-ULP` bit-identical to [`Self::step_mono`]).
+    #[inline]
+    pub(crate) fn step_mono_backend<B: MathBackend>(
+        &self,
+        damp: &mut SparseErDampState,
+        ring_l: &[f32],
+        write_idx: usize,
+        mask: usize,
+    ) -> f32 {
+        if self.delay_q6 == [0; 8] {
+            return 0.0;
+        }
+        let gl0 = B::fp16x4_to_f32x4(&[
+            self.gain_l_fp16[0],
+            self.gain_l_fp16[1],
+            self.gain_l_fp16[2],
+            self.gain_l_fp16[3],
+        ]);
+        let gl1 = B::fp16x4_to_f32x4(&[
+            self.gain_l_fp16[4],
+            self.gain_l_fp16[5],
+            self.gain_l_fp16[6],
+            self.gain_l_fp16[7],
+        ]);
+        let p0 = B::fp16x4_to_f32x4(&[
+            self.damp_pole_fp16[0],
+            self.damp_pole_fp16[1],
+            self.damp_pole_fp16[2],
+            self.damp_pole_fp16[3],
+        ]);
+        let p1 = B::fp16x4_to_f32x4(&[
+            self.damp_pole_fp16[4],
+            self.damp_pole_fp16[5],
+            self.damp_pole_fp16[6],
+            self.damp_pole_fp16[7],
+        ]);
+        let gl = [
+            gl0[0], gl0[1], gl0[2], gl0[3], gl1[0], gl1[1], gl1[2], gl1[3],
+        ];
+        let poles = [p0[0], p0[1], p0[2], p0[3], p1[0], p1[1], p1[2], p1[3]];
+
+        let mut acc_l = 0.0_f32;
+        let mut i = 0_usize;
+        while i < 8 {
+            let q6 = self.delay_q6[i];
+            if q6 != 0 {
+                let d_int = (q6 >> 6) as usize;
+                let frac = (q6 & ER_SPARSE_DELAY_FRAC_MASK) as f32 * ER_SPARSE_DELAY_FRAC_INV_F32;
+                let idx0 = write_idx.wrapping_sub(d_int) & mask;
+                let idx1 = write_idx.wrapping_sub(d_int + 1) & mask;
+                let xl0 = ring_l[idx0];
+                let raw_l = xl0 + frac * (ring_l[idx1] - xl0);
+                let yl = if self.damp_pole_fp16[i] != 0 {
+                    let p = poles[i];
+                    let one_m_p = 1.0 - p;
+                    let sl = canonicalize_zero_f32_bits(one_m_p * raw_l + p * damp.state_l[i]);
+                    damp.state_l[i] = sl;
+                    damp.state_r[i] = sl;
+                    sl
+                } else {
+                    raw_l
+                };
+                acc_l += gl[i] * yl;
+            }
+            i += 1;
+        }
+        canonicalize_zero_f32_bits(acc_l)
+    }
 }
 
 #[cfg(test)]
@@ -262,6 +424,62 @@ mod tests {
         assert_eq!(y_st[0].to_bits(), y_st[1].to_bits());
         assert_eq!(y_st[0].to_bits(), y_mo.to_bits());
         assert!(y_st[0] > 0.0);
+
+        let mut damp_stb = SparseErDampState::zero();
+        let mut damp_mob = SparseErDampState::zero();
+        let y_stb = bank_48.step_stereo_backend::<crate::math::DefaultMathBackend>(
+            &mut damp_stb,
+            &ring,
+            &ring,
+            5,
+            63,
+        );
+        let y_mob = bank_48.step_mono_backend::<crate::math::DefaultMathBackend>(
+            &mut damp_mob,
+            &ring,
+            5,
+            63,
+        );
+        assert_eq!(y_stb[0].to_bits(), y_st[0].to_bits());
+        assert_eq!(y_stb[1].to_bits(), y_st[1].to_bits());
+        assert_eq!(y_mob.to_bits(), y_mo.to_bits());
+
+        let mut undamped = bank_48;
+        undamped.damp_pole_fp16[0] = 0;
+        let y_ust = undamped.step_stereo_backend::<crate::math::DefaultMathBackend>(
+            &mut damp_stb,
+            &ring,
+            &ring,
+            5,
+            63,
+        );
+        let y_umo = undamped.step_mono_backend::<crate::math::DefaultMathBackend>(
+            &mut damp_mob,
+            &ring,
+            5,
+            63,
+        );
+        assert_eq!(y_ust[0].to_bits(), y_umo.to_bits());
+        assert_eq!(
+            SparseErBank8Hot::zero().step_stereo_backend::<crate::math::DefaultMathBackend>(
+                &mut damp_stb,
+                &ring,
+                &ring,
+                5,
+                63
+            ),
+            [0.0, 0.0]
+        );
+        assert_eq!(
+            SparseErBank8Hot::zero().step_mono_backend::<crate::math::DefaultMathBackend>(
+                &mut damp_mob,
+                &ring,
+                5,
+                63
+            ),
+            0.0
+        );
+
         damp_st.reset();
         assert_eq!(damp_st.state_l[0], 0.0);
     }
