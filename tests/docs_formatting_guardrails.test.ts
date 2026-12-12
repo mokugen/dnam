@@ -56,7 +56,7 @@ const BANNED_NUMERIC_PILL_RE = new RegExp(
   "i",
 );
 const BANNED_PROSE_WORD_PILL_RE =
-  /^(?:Lite|Full|Pro|Ultra|Open|Arena\s+\d+(?:\.\.\d+)?|Quad\s+\d+|WebGPU|SHA-256|HMAC-SHA256|Ed25519|X25519|ChaCha20-Poly1305|HTTP\s+Range|SONA|VarPro|Schur|Kautz|FIR|ZOH|SVD|OMP|LTAS|BPTT)$/;
+  /^(?:Lite|Full|Pro|Ultra|Open|Arena\s+\d+(?:\.\.\d+)?|Quad\s+\d+|WebGPU|SHA-256|SHA-384|SHAKE256|HMAC-SHA256|Ed25519|X25519|SLH-DSA(?:-SHAKE-192s)?|ML-DSA-87|ML-KEM-1024|P-384|HPKE|ChaCha20-Poly1305|HTTP\s+Range|SONA|VarPro|Schur|Kautz|FIR|ZOH|SVD|OMP|LTAS|BPTT)$/;
 
 function stripFrontmatterPreserveLines(text: string): string {
   return text.replace(FRONTMATTER_STRIP_RE, (m) => "\n".repeat((m.match(/\n/g) ?? []).length));
@@ -418,6 +418,18 @@ describe("DNAM Documentation Formatting, Links & Progressive Disclosure Guardrai
       "0-ULP",
     ]) {
       expect(BANNED_NUMERIC_PILL_RE.test(bad), `Missed numeric pill '${bad}'`).toBe(true);
+    }
+    for (const bad of [
+      "SLH-DSA",
+      "SLH-DSA-SHAKE-192s",
+      "ML-DSA-87",
+      "ML-KEM-1024",
+      "P-384",
+      "SHA-384",
+      "SHAKE256",
+      "HPKE",
+    ]) {
+      expect(BANNED_PROSE_WORD_PILL_RE.test(bad), `Missed PQC prose pill '${bad}'`).toBe(true);
     }
     const violations: string[] = [];
     for (const specPath of walkMarkdownFiles(SPECS_DIR)) {
