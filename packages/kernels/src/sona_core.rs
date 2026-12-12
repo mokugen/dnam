@@ -38,11 +38,17 @@ pub use op_n_pre::{
 pub use os2x_hbfir::{
     CORE_OS_LIVE_LATENCY_1X, CORE_OS_MASTER_2X_LATENCY_1X, CORE_OS_MASTER_4X_LATENCY_1X,
     HB15_DELAY_SAMPLES_1X, HB15_HIST_LEN, HB15_ODD_DELAY_LEN, HB23_DELAY_SAMPLES_4X, HB23_HIST_LEN,
-    HB23_ODD_DELAY_LEN, HB63_DELAY_SAMPLES_2X, HB63_HIST_LEN, HB63_ODD_DELAY_LEN,
-    HbFir15Downsampler4Ch, HbFir15UpsamplerStereo, HbFir23Downsampler4Ch, HbFir23UpsamplerStereo,
-    HbFir63Downsampler4Ch, HbFir63UpsamplerStereo, box2_quadrature_f32, box2_quadrature_stereo8,
+    HB23_ODD_DELAY_LEN, HB31_DELAY_SAMPLES_1X, HB31_HIST_LEN, HB31_LIVE_1CH_BYTES,
+    HB31_LIVE_2CH_BYTES, HB31_ODD_DELAY_LEN, HB63_DELAY_SAMPLES_2X, HB63_HIST_LEN,
+    HB63_ODD_DELAY_LEN, HbFir15Downsampler2Ch, HbFir15Downsampler4Ch, HbFir15UpsamplerStereo,
+    HbFir23Downsampler1Ch, HbFir23Downsampler2Ch, HbFir23Downsampler4Ch, HbFir23UpsamplerMono,
+    HbFir23UpsamplerStereo, HbFir31Downsampler1Ch, HbFir31Downsampler2Ch, HbFir31UpsamplerMono,
+    HbFir31UpsamplerStereo, HbFir63Downsampler1Ch, HbFir63Downsampler2Ch, HbFir63Downsampler4Ch,
+    HbFir63UpsamplerMono, HbFir63UpsamplerStereo, box2_quadrature_f32, box2_quadrature_stereo8,
     eval_hb15_downsample_4ch_vec4, eval_hb15_downsample_stereo, eval_hb15_upsample_stereo,
-    eval_hb23_downsample_4ch_vec4, eval_hb23_upsample_stereo, eval_hb63_downsample_4ch_vec4,
+    eval_hb23_downsample_2ch, eval_hb23_downsample_4ch_vec4, eval_hb23_upsample_stereo,
+    eval_hb31_downsample_1ch, eval_hb31_downsample_2ch, eval_hb31_upsample_mono,
+    eval_hb31_upsample_stereo, eval_hb63_downsample_2ch, eval_hb63_downsample_4ch_vec4,
     eval_hb63_upsample_stereo,
 };
 

@@ -6,8 +6,21 @@
 //! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, zero `FDIV`/`FSQRT`/`IDIV`/`libm`,
 //! and `spirv-unknown-naga-wgsl`-clean.
 
+pub mod down2ch;
+pub mod live31;
 pub mod master;
 
+pub use down2ch::{
+    HbFir15Downsampler2Ch, HbFir23Downsampler1Ch, HbFir23Downsampler2Ch, HbFir23UpsamplerMono,
+    HbFir63Downsampler1Ch, HbFir63Downsampler2Ch, HbFir63UpsamplerMono, eval_hb23_downsample_2ch,
+    eval_hb63_downsample_2ch,
+};
+pub use live31::{
+    HB31_DELAY_SAMPLES_1X, HB31_HIST_LEN, HB31_LIVE_1CH_BYTES, HB31_LIVE_2CH_BYTES,
+    HB31_ODD_DELAY_LEN, HbFir31Downsampler1Ch, HbFir31Downsampler2Ch, HbFir31UpsamplerMono,
+    HbFir31UpsamplerStereo, eval_hb31_downsample_1ch, eval_hb31_downsample_2ch,
+    eval_hb31_upsample_mono, eval_hb31_upsample_stereo,
+};
 pub use master::{
     CORE_OS_LIVE_LATENCY_1X, CORE_OS_MASTER_2X_LATENCY_1X, CORE_OS_MASTER_4X_LATENCY_1X,
     HB23_DELAY_SAMPLES_4X, HB23_HIST_LEN, HB23_ODD_DELAY_LEN, HB63_DELAY_SAMPLES_2X, HB63_HIST_LEN,
