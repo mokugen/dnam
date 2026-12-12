@@ -1,285 +1,308 @@
 #![cfg_attr(target_arch = "spirv", no_std)]
 #![forbid(unsafe_code)]
 
-//! Single-source SPIR-V compute entry points for SONA v4.0 WebGPU training
-//! (`ref[train.pipeline.webgpu-scans-and-ozaki]`).
+//! Single-source SPIR-V compute entry points for SONA v5.0 WebGPU training (`<= 4,096 B`
+//! workgroup SRAM per entrypoint, `<= 8` storage buffers per stage; `ADR-0030`, `REQ-4.1`–`REQ-4.3`,
+//! `ref[train.pipeline.webgpu-scans-and-ozaki]`).
 
 pub mod abi;
-mod adjoint_core;
-mod core_math;
-mod fused_core;
 mod inner_opt;
 mod ozaki_gram;
-mod prescreen;
+mod readout_downsample;
 mod reduce;
-mod tile_mix;
+mod strip_ds_adj;
+mod strip_ds_fwd;
+mod strip_ds_math;
+mod strip_lm_adj;
+mod strip_lm_fwd;
+mod strip_math;
+mod strip_scans;
 
 use abi::{
-    ADJOINT_AUX_FLOATS, ADJOINT_S_PREV2_VEC4S, ADJOINT_SCAN_SCRATCH_FLOATS, ADJOINT_U_TONE2_VEC2S,
-    ADJOINT_V_TRAJ2_VEC2S, AdjointScanUniforms, FORWARD_AUX_SCRATCH_FLOATS,
-    FORWARD_LANE_BUF_FLOATS, FORWARD_SCAN_SCRATCH_FLOATS, FusedScanUniforms, InnerOptUniforms,
-    OzakiGramUniforms, PrescreenUniforms, TILE_MIX_REDUCE_A_FLOATS, TILE_MIX_REDUCE_B_FLOATS,
-    TileMixUniforms,
+    InnerOptUniforms, OZAKI_REDUCE_I32_WORDS, OzakiGramUniforms, READOUT_DOWNSAMPLE_BUF_FLOATS,
+    ReadoutDownsampleUniforms, STRIP_DS_HALO_FLOATS, STRIP_DS_SCAN_FLOATS, STRIP_LM_SCAN_FLOATS,
+    StripDsUniforms, StripLmUniforms,
 };
-use adjoint_core::adjoint_scan_256_impl;
-use fused_core::fused_core_scan_256_impl;
 use inner_opt::{
     INNER_OPT_DOT_FLOATS, INNER_OPT_Q_FLOATS, INNER_OPT_SCALAR_FLOATS, inner_opt_step_impl,
 };
-use ozaki_gram::{OZAKI_REDUCE_I32_WORDS, ozaki_gram_rhs_i32_impl};
-use prescreen::{
-    PRESCREEN_ERR_SCRATCH_FLOATS, PRESCREEN_SCAN_SCRATCH_FLOATS, PRESCREEN_TGT_SCRATCH_FLOATS,
-    prescreen_population_impl,
-};
+use ozaki_gram::ozaki_gram_rhs_i32_impl;
+use readout_downsample::readout_downsample_256_impl;
 use spirv_std::glam::{UVec3, Vec2, Vec4};
 use spirv_std::spirv;
-use tile_mix::tile_mix_fwd_adj_impl;
+use strip_ds_adj::strip_ds_adj_256_impl;
+use strip_ds_fwd::strip_ds_fwd_256_impl;
+use strip_lm_adj::strip_lm_adj_256_impl;
+use strip_lm_fwd::strip_lm_fwd_256_impl;
 
-#[cfg(not(all(target_arch = "spirv", feature = "subgroups")))]
+/// Fused `SONA v5.0` Atom `L` + Atom `M` forward scan (`4,096 B` workgroup SRAM).
 #[allow(clippy::too_many_arguments)]
 #[spirv(compute(threads(256, 1, 1)))]
-pub fn prescreen_population(
+pub fn strip_lm_fwd_256(
     #[spirv(workgroup_id)] wg_id: UVec3,
-    #[spirv(local_invocation_index)] lid: u32,
-    #[spirv(uniform, descriptor_set = 0, binding = 0)] uniforms: &PrescreenUniforms,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] input_audio: &[Vec2],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] target_audio: &[Vec2],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] seed_params: &[f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] seed_losses: &mut [f32],
-    #[spirv(workgroup)] scan_scratch: &mut [f32; PRESCREEN_SCAN_SCRATCH_FLOATS],
-    #[spirv(workgroup)] err_scratch: &mut [f32; PRESCREEN_ERR_SCRATCH_FLOATS],
-    #[spirv(workgroup)] tgt_scratch: &mut [f32; PRESCREEN_TGT_SCRATCH_FLOATS],
+    #[spirv(local_invocation_id)] local_id: UVec3,
+    #[spirv(uniform, descriptor_set = 0, binding = 0)] uniforms: &StripLmUniforms,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] inputs: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] mod_inputs: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] stage_params: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] tile_checkpoints: &mut [Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] outputs: &mut [Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] aux_outputs: &mut [Vec4],
+    #[spirv(workgroup)] scan_scratch: &mut [f32; STRIP_LM_SCAN_FLOATS],
 ) {
-    prescreen_population_impl(
+    strip_lm_fwd_256_impl(
         wg_id,
-        lid,
-        0,
+        local_id,
         uniforms,
-        input_audio,
-        target_audio,
-        seed_params,
-        seed_losses,
-        scan_scratch,
-        err_scratch,
-        tgt_scratch,
-    );
-}
-
-#[cfg(all(target_arch = "spirv", feature = "subgroups"))]
-#[allow(clippy::too_many_arguments)]
-#[spirv(compute(threads(256, 1, 1)))]
-pub fn prescreen_population(
-    #[spirv(workgroup_id)] wg_id: UVec3,
-    #[spirv(local_invocation_index)] lid: u32,
-    #[spirv(subgroup_local_invocation_id)] sg_lid: u32,
-    #[spirv(uniform, descriptor_set = 0, binding = 0)] uniforms: &PrescreenUniforms,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] input_audio: &[Vec2],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] target_audio: &[Vec2],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] seed_params: &[f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] seed_losses: &mut [f32],
-    #[spirv(workgroup)] scan_scratch: &mut [f32; PRESCREEN_SCAN_SCRATCH_FLOATS],
-    #[spirv(workgroup)] err_scratch: &mut [f32; PRESCREEN_ERR_SCRATCH_FLOATS],
-    #[spirv(workgroup)] tgt_scratch: &mut [f32; PRESCREEN_TGT_SCRATCH_FLOATS],
-) {
-    prescreen_population_impl(
-        wg_id,
-        lid,
-        sg_lid,
-        uniforms,
-        input_audio,
-        target_audio,
-        seed_params,
-        seed_losses,
-        scan_scratch,
-        err_scratch,
-        tgt_scratch,
-    );
-}
-
-/// Forward `CoreQuad` tile scan (`fused_core_scan_256`). Both `portable` and `subgroups` builds
-/// share identical workgroup-barrier sub-tile scans inside `15,360 B` SRAM.
-#[allow(clippy::too_many_arguments)]
-#[spirv(compute(threads(256, 1, 1)))]
-pub fn fused_core_scan_256(
-    #[spirv(workgroup_id)] wg_id: UVec3,
-    #[spirv(num_workgroups)] num_wg: UVec3,
-    #[spirv(local_invocation_index)] lid: u32,
-    #[spirv(uniform, descriptor_set = 0, binding = 0)] uniforms: &FusedScanUniforms,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] core_inputs: &[Vec4],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] quad_params: &[Vec4],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] tile_checkpoints: &mut [Vec4],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] feature_outputs: &mut [Vec4],
-    #[spirv(workgroup)] scan_scratch: &mut [f32; FORWARD_SCAN_SCRATCH_FLOATS],
-    #[spirv(workgroup)] lane_buf: &mut [f32; FORWARD_LANE_BUF_FLOATS],
-    #[spirv(workgroup)] aux_scratch: &mut [f32; FORWARD_AUX_SCRATCH_FLOATS],
-) {
-    fused_core_scan_256_impl(
-        UVec3::ZERO,
-        wg_id,
-        num_wg,
-        lid,
-        uniforms,
-        core_inputs,
-        quad_params,
+        inputs,
+        mod_inputs,
+        stage_params,
         tile_checkpoints,
-        feature_outputs,
+        outputs,
+        aux_outputs,
         scan_scratch,
-        lane_buf,
-        aux_scratch,
     );
 }
 
 #[cfg(not(all(target_arch = "spirv", feature = "subgroups")))]
 #[allow(clippy::too_many_arguments)]
 #[spirv(compute(threads(256, 1, 1)))]
-pub fn adjoint_scan_256(
+pub fn strip_lm_adj_256(
     #[spirv(workgroup_id)] wg_id: UVec3,
-    #[spirv(num_workgroups)] num_wg: UVec3,
-    #[spirv(local_invocation_index)] lid: u32,
-    #[spirv(uniform, descriptor_set = 0, binding = 0)] uniforms: &AdjointScanUniforms,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] core_inputs: &[Vec4],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] quad_params: &[Vec4],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] tile_checkpoints: &[Vec4],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] d_loss_d_features: &[Vec4],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] d_loss_d_inputs: &mut [Vec4],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] param_grads: &mut [Vec4],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] tile_adj_boundaries: &mut [Vec4],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 8)] feature_outputs: &[Vec4],
-    #[spirv(workgroup)] s_prev2: &mut [Vec4; ADJOINT_S_PREV2_VEC4S],
-    #[spirv(workgroup)] u_tone2: &mut [Vec2; ADJOINT_U_TONE2_VEC2S],
-    #[spirv(workgroup)] v_traj2: &mut [Vec2; ADJOINT_V_TRAJ2_VEC2S],
-    #[spirv(workgroup)] scan_scratch: &mut [f32; ADJOINT_SCAN_SCRATCH_FLOATS],
-    #[spirv(workgroup)] aux: &mut [f32; ADJOINT_AUX_FLOATS],
+    #[spirv(local_invocation_id)] local_id: UVec3,
+    #[spirv(uniform, descriptor_set = 0, binding = 0)] uniforms: &StripLmUniforms,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] inputs: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] mod_inputs: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] stage_params: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] tile_checkpoints: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] upstream_adjs: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] downstream_adjs: &mut [Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] param_grads: &mut [Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 8)] tile_adj_boundaries: &mut [Vec4],
+    #[spirv(workgroup)] scan_scratch: &mut [f32; STRIP_LM_SCAN_FLOATS],
 ) {
-    adjoint_scan_256_impl(
-        UVec3::ZERO,
+    strip_lm_adj_256_impl(
         wg_id,
-        num_wg,
-        lid,
+        local_id,
         0,
         uniforms,
-        core_inputs,
-        quad_params,
+        inputs,
+        mod_inputs,
+        stage_params,
         tile_checkpoints,
-        d_loss_d_features,
-        d_loss_d_inputs,
+        upstream_adjs,
+        downstream_adjs,
         param_grads,
         tile_adj_boundaries,
-        feature_outputs,
-        s_prev2,
-        u_tone2,
-        v_traj2,
         scan_scratch,
-        aux,
     );
 }
 
 #[cfg(all(target_arch = "spirv", feature = "subgroups"))]
 #[allow(clippy::too_many_arguments)]
 #[spirv(compute(threads(256, 1, 1)))]
-pub fn adjoint_scan_256(
+pub fn strip_lm_adj_256(
     #[spirv(workgroup_id)] wg_id: UVec3,
-    #[spirv(num_workgroups)] num_wg: UVec3,
-    #[spirv(local_invocation_index)] lid: u32,
+    #[spirv(local_invocation_id)] local_id: UVec3,
     #[spirv(subgroup_local_invocation_id)] sg_lid: u32,
-    #[spirv(uniform, descriptor_set = 0, binding = 0)] uniforms: &AdjointScanUniforms,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] core_inputs: &[Vec4],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] quad_params: &[Vec4],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] tile_checkpoints: &[Vec4],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] d_loss_d_features: &[Vec4],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] d_loss_d_inputs: &mut [Vec4],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] param_grads: &mut [Vec4],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] tile_adj_boundaries: &mut [Vec4],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 8)] feature_outputs: &[Vec4],
-    #[spirv(workgroup)] s_prev2: &mut [Vec4; ADJOINT_S_PREV2_VEC4S],
-    #[spirv(workgroup)] u_tone2: &mut [Vec2; ADJOINT_U_TONE2_VEC2S],
-    #[spirv(workgroup)] v_traj2: &mut [Vec2; ADJOINT_V_TRAJ2_VEC2S],
-    #[spirv(workgroup)] scan_scratch: &mut [f32; ADJOINT_SCAN_SCRATCH_FLOATS],
-    #[spirv(workgroup)] aux: &mut [f32; ADJOINT_AUX_FLOATS],
+    #[spirv(uniform, descriptor_set = 0, binding = 0)] uniforms: &StripLmUniforms,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] inputs: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] mod_inputs: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] stage_params: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] tile_checkpoints: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] upstream_adjs: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] downstream_adjs: &mut [Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] param_grads: &mut [Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 8)] tile_adj_boundaries: &mut [Vec4],
+    #[spirv(workgroup)] scan_scratch: &mut [f32; STRIP_LM_SCAN_FLOATS],
 ) {
-    adjoint_scan_256_impl(
-        UVec3::ZERO,
+    strip_lm_adj_256_impl(
         wg_id,
-        num_wg,
-        lid,
+        local_id,
         sg_lid,
         uniforms,
-        core_inputs,
-        quad_params,
+        inputs,
+        mod_inputs,
+        stage_params,
         tile_checkpoints,
-        d_loss_d_features,
-        d_loss_d_inputs,
+        upstream_adjs,
+        downstream_adjs,
         param_grads,
         tile_adj_boundaries,
-        feature_outputs,
-        s_prev2,
-        u_tone2,
-        v_traj2,
         scan_scratch,
-        aux,
+    );
+}
+
+/// Fused `SONA v5.0` Atom `D` + Atom `S` forward scan (`2,064 B` exact workgroup SRAM).
+#[allow(clippy::too_many_arguments)]
+#[spirv(compute(threads(256, 1, 1)))]
+pub fn strip_ds_fwd_256(
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(local_invocation_id)] local_id: UVec3,
+    #[spirv(uniform, descriptor_set = 0, binding = 0)] uniforms: &StripDsUniforms,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] inputs: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] p_carrier: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] cell_params: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] tile_checkpoints: &mut [Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] y_s_outputs: &mut [Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] e_outputs: &mut [Vec4],
+    #[spirv(workgroup)] scan_scratch: &mut [f32; STRIP_DS_SCAN_FLOATS],
+    #[spirv(workgroup)] halo: &mut [f32; STRIP_DS_HALO_FLOATS],
+) {
+    strip_ds_fwd_256_impl(
+        wg_id,
+        local_id,
+        uniforms,
+        inputs,
+        p_carrier,
+        cell_params,
+        tile_checkpoints,
+        y_s_outputs,
+        e_outputs,
+        scan_scratch,
+        halo,
     );
 }
 
 #[cfg(not(all(target_arch = "spirv", feature = "subgroups")))]
 #[allow(clippy::too_many_arguments)]
 #[spirv(compute(threads(256, 1, 1)))]
-pub fn tile_mix_fwd_adj(
+pub fn strip_ds_adj_256(
     #[spirv(workgroup_id)] wg_id: UVec3,
-    #[spirv(local_invocation_index)] lid: u32,
-    #[spirv(uniform, descriptor_set = 0, binding = 0)] uniforms: &TileMixUniforms,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)]
-    block_inputs_or_d_loss_d_inputs: &mut [Vec4],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] tile_descriptors: &[Vec4],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] feature_outputs: &[Vec4],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] tile_weight_grads: &mut [f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] d_loss_d_features: &mut [Vec4],
-    #[spirv(workgroup)] reduce_a: &mut [f32; TILE_MIX_REDUCE_A_FLOATS],
-    #[spirv(workgroup)] reduce_b: &mut [f32; TILE_MIX_REDUCE_B_FLOATS],
+    #[spirv(local_invocation_id)] local_id: UVec3,
+    #[spirv(uniform, descriptor_set = 0, binding = 0)] uniforms: &StripDsUniforms,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] inputs: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] p_carrier: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] cell_params: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] tile_checkpoints: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] upstream_adjs: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] downstream_adjs: &mut [Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] param_grads: &mut [Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 8)] tile_adj_boundaries: &mut [Vec4],
+    #[spirv(workgroup)] scan_scratch: &mut [f32; STRIP_DS_SCAN_FLOATS],
+    #[spirv(workgroup)] halo: &mut [f32; STRIP_DS_HALO_FLOATS],
 ) {
-    tile_mix_fwd_adj_impl(
+    strip_ds_adj_256_impl(
         wg_id,
-        lid,
+        local_id,
         0,
         uniforms,
-        block_inputs_or_d_loss_d_inputs,
-        tile_descriptors,
-        feature_outputs,
-        tile_weight_grads,
-        d_loss_d_features,
-        reduce_a,
-        reduce_b,
+        inputs,
+        p_carrier,
+        cell_params,
+        tile_checkpoints,
+        upstream_adjs,
+        downstream_adjs,
+        param_grads,
+        tile_adj_boundaries,
+        scan_scratch,
+        halo,
     );
 }
 
 #[cfg(all(target_arch = "spirv", feature = "subgroups"))]
 #[allow(clippy::too_many_arguments)]
 #[spirv(compute(threads(256, 1, 1)))]
-pub fn tile_mix_fwd_adj(
+pub fn strip_ds_adj_256(
     #[spirv(workgroup_id)] wg_id: UVec3,
-    #[spirv(local_invocation_index)] lid: u32,
+    #[spirv(local_invocation_id)] local_id: UVec3,
     #[spirv(subgroup_local_invocation_id)] sg_lid: u32,
-    #[spirv(uniform, descriptor_set = 0, binding = 0)] uniforms: &TileMixUniforms,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)]
-    block_inputs_or_d_loss_d_inputs: &mut [Vec4],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] tile_descriptors: &[Vec4],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] feature_outputs: &[Vec4],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] tile_weight_grads: &mut [f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] d_loss_d_features: &mut [Vec4],
-    #[spirv(workgroup)] reduce_a: &mut [f32; TILE_MIX_REDUCE_A_FLOATS],
-    #[spirv(workgroup)] reduce_b: &mut [f32; TILE_MIX_REDUCE_B_FLOATS],
+    #[spirv(uniform, descriptor_set = 0, binding = 0)] uniforms: &StripDsUniforms,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] inputs: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] p_carrier: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] cell_params: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] tile_checkpoints: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] upstream_adjs: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] downstream_adjs: &mut [Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] param_grads: &mut [Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 8)] tile_adj_boundaries: &mut [Vec4],
+    #[spirv(workgroup)] scan_scratch: &mut [f32; STRIP_DS_SCAN_FLOATS],
+    #[spirv(workgroup)] halo: &mut [f32; STRIP_DS_HALO_FLOATS],
 ) {
-    tile_mix_fwd_adj_impl(
+    strip_ds_adj_256_impl(
         wg_id,
-        lid,
+        local_id,
         sg_lid,
         uniforms,
-        block_inputs_or_d_loss_d_inputs,
-        tile_descriptors,
-        feature_outputs,
-        tile_weight_grads,
-        d_loss_d_features,
-        reduce_a,
-        reduce_b,
+        inputs,
+        p_carrier,
+        cell_params,
+        tile_checkpoints,
+        upstream_adjs,
+        downstream_adjs,
+        param_grads,
+        tile_adj_boundaries,
+        scan_scratch,
+        halo,
+    );
+}
+
+#[cfg(not(all(target_arch = "spirv", feature = "subgroups")))]
+#[allow(clippy::too_many_arguments)]
+#[spirv(compute(threads(256, 1, 1)))]
+pub fn readout_downsample_256(
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(local_invocation_id)] local_id: UVec3,
+    #[spirv(uniform, descriptor_set = 0, binding = 0)] uniforms: &ReadoutDownsampleUniforms,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] l2_taps: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] l4_taps: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] readout_params: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] dry_or_upstream_adj: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] primary_out: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] l4_adj_out: &mut [Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] weight_grads: &mut [Vec4],
+    #[spirv(workgroup)] buf_l: &mut [f32; READOUT_DOWNSAMPLE_BUF_FLOATS],
+    #[spirv(workgroup)] buf_r: &mut [f32; READOUT_DOWNSAMPLE_BUF_FLOATS],
+) {
+    readout_downsample_256_impl(
+        wg_id,
+        local_id,
+        0,
+        uniforms,
+        l2_taps,
+        l4_taps,
+        readout_params,
+        dry_or_upstream_adj,
+        primary_out,
+        l4_adj_out,
+        weight_grads,
+        buf_l,
+        buf_r,
+    );
+}
+
+#[cfg(all(target_arch = "spirv", feature = "subgroups"))]
+#[allow(clippy::too_many_arguments)]
+#[spirv(compute(threads(256, 1, 1)))]
+pub fn readout_downsample_256(
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(local_invocation_id)] local_id: UVec3,
+    #[spirv(subgroup_local_invocation_id)] sg_lid: u32,
+    #[spirv(uniform, descriptor_set = 0, binding = 0)] uniforms: &ReadoutDownsampleUniforms,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] l2_taps: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] l4_taps: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] readout_params: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] dry_or_upstream_adj: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] primary_out: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] l4_adj_out: &mut [Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] weight_grads: &mut [Vec4],
+    #[spirv(workgroup)] buf_l: &mut [f32; READOUT_DOWNSAMPLE_BUF_FLOATS],
+    #[spirv(workgroup)] buf_r: &mut [f32; READOUT_DOWNSAMPLE_BUF_FLOATS],
+) {
+    readout_downsample_256_impl(
+        wg_id,
+        local_id,
+        sg_lid,
+        uniforms,
+        l2_taps,
+        l4_taps,
+        readout_params,
+        dry_or_upstream_adj,
+        primary_out,
+        l4_adj_out,
+        weight_grads,
+        buf_l,
+        buf_r,
     );
 }
 

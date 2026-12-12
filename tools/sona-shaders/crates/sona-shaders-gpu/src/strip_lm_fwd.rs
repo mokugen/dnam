@@ -8,8 +8,8 @@
 use crate::abi::{
     LM_CKPT_VEC4_STRIDE, LM_PARAMS_VEC4_STRIDE, STRIP_LM_FLAG_EMIT_ORTHO_TAPS,
     STRIP_LM_FLAG_HAS_MOD_INPUTS, STRIP_LM_FLAG_MONO_4LANE, STRIP_LM_SCAN_FLOATS,
-    STRIP_LM_STAGE_CELL_LM, STRIP_LM_STAGE_L_MODAL_AP, STRIP_LM_STAGE_L0_MS_ENTRY,
-    STRIP_LM_STAGE_L4_TERMINAL, StripLmUniforms, TILE_FRAMES,
+    STRIP_LM_STAGE_L_MODAL_AP, STRIP_LM_STAGE_L0_MS_ENTRY, STRIP_LM_STAGE_L4_TERMINAL,
+    StripLmUniforms, TILE_FRAMES,
 };
 use crate::reduce::wg_barrier;
 use crate::strip_math::{
@@ -50,21 +50,18 @@ fn store_lm_ckpt(
     tile_checkpoints: &mut [Vec4],
     ckpt_ss_base: usize,
     tile_idx: usize,
-    s1_l: Vec4,
-    s2_l: Vec4,
-    s1_r: Vec4,
-    s2_r: Vec4,
+    states: [Vec4; 4],
     is_mono: bool,
 ) {
     let base = ckpt_ss_base + tile_idx * LM_CKPT_VEC4_STRIDE;
-    store_vec4(tile_checkpoints, base, flush_vec4(s1_l));
-    store_vec4(tile_checkpoints, base + 1, flush_vec4(s2_l));
+    store_vec4(tile_checkpoints, base, flush_vec4(states[0]));
+    store_vec4(tile_checkpoints, base + 1, flush_vec4(states[1]));
     if is_mono {
         store_vec4(tile_checkpoints, base + 2, Vec4::ZERO);
         store_vec4(tile_checkpoints, base + 3, Vec4::ZERO);
     } else {
-        store_vec4(tile_checkpoints, base + 2, flush_vec4(s1_r));
-        store_vec4(tile_checkpoints, base + 3, flush_vec4(s2_r));
+        store_vec4(tile_checkpoints, base + 2, flush_vec4(states[2]));
+        store_vec4(tile_checkpoints, base + 3, flush_vec4(states[3]));
     }
 }
 
@@ -423,10 +420,7 @@ pub fn strip_lm_fwd_256_impl(
                 tile_checkpoints,
                 ckpt_ss_base,
                 tile_idx,
-                s1_l,
-                s2_l,
-                s1_r,
-                s2_r,
+                [s1_l, s2_l, s1_r, s2_r],
                 is_mono,
             );
         }
@@ -580,10 +574,7 @@ pub fn strip_lm_fwd_256_impl(
             tile_checkpoints,
             ckpt_ss_base,
             t_end,
-            s1_l,
-            s2_l,
-            s1_r,
-            s2_r,
+            [s1_l, s2_l, s1_r, s2_r],
             is_mono,
         );
     }

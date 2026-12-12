@@ -10,8 +10,8 @@ use crate::abi::{
     STRIP_LM_SCAN_FLOATS, StripLmUniforms, TILE_FRAMES, lm_param_slots,
 };
 use crate::strip_math::{
-    LmParamsUnpacked, build_tpt_adj_elem, clamp_f32_fallback, flush_zero, get_lane, load_vec4,
-    set_lane, store_vec4,
+    LmParamsUnpacked, add_lane, build_tpt_adj_elem, clamp_f32_fallback, flush_zero, get_lane,
+    load_vec4, set_lane, store_vec4,
 };
 use crate::strip_scans::{
     reduce_sum_f32_4_in_lm_scratch, tpt_adjoint_reverse_suffix_256,
@@ -44,8 +44,8 @@ fn eval_modal_biquad_grads(
 ) -> (f32, f32, f32) {
     let g = clamp_f32_fallback(g_raw, MIN_TPT_G, MAX_LTV_TPT_G, MIN_TPT_G);
     let k = clamp_f32_fallback(k_raw, L_MODAL_MIN_K, L_MODAL_MAX_K, L_MODAL_MIN_K);
-    let g_open = g_raw >= MIN_TPT_G && g_raw <= MAX_LTV_TPT_G;
-    let k_open = k_raw >= L_MODAL_MIN_K && k_raw <= L_MODAL_MAX_K;
+    let g_open = (MIN_TPT_G..=MAX_LTV_TPT_G).contains(&g_raw);
+    let k_open = (L_MODAL_MIN_K..=L_MODAL_MAX_K).contains(&k_raw);
 
     let v3 = u - s2_prev;
     let v1 = a1 * s1_prev + a2 * v3;
@@ -309,8 +309,8 @@ pub fn run_l_modal_adj_tile(
                     psi_l,
                 );
                 adj_u_l = next_u;
-                set_lane(&mut d_g, bq, get_lane(d_g, bq) + gl);
-                set_lane(&mut d_k, bq, get_lane(d_k, bq) + kl);
+                add_lane(&mut d_g, bq, gl);
+                add_lane(&mut d_k, bq, kl);
             }
         }
 
@@ -369,8 +369,8 @@ pub fn run_l_modal_adj_tile(
                         psi_r,
                     );
                     adj_u_r = next_u;
-                    set_lane(&mut d_g, bq, get_lane(d_g, bq) + gr);
-                    set_lane(&mut d_k, bq, get_lane(d_k, bq) + kr);
+                    add_lane(&mut d_g, bq, gr);
+                    add_lane(&mut d_k, bq, kr);
                 }
             }
         }

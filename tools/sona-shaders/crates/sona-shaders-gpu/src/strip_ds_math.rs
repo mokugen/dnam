@@ -294,7 +294,6 @@ pub fn eval_shape_s_nonlin_fwd(r_prev: f32, r_curr: f32, p: &DsLaneParams) -> f3
 /// Local Atom `S` pullback outputs before cross-sample `adj_r_prev`/`adj_d_prev` shift.
 #[derive(Copy, Clone)]
 pub struct ShapeSLocalPullback {
-    pub nonlin: f32,
     pub adj_r_prev_loc: f32,
     pub adj_r_curr_loc: f32,
     pub adj_d_prev_loc: f32,
@@ -361,7 +360,6 @@ pub fn eval_shape_s_local_pullback(
         + adj_wf_odd * dwf_drn;
 
     ShapeSLocalPullback {
-        nonlin,
         adj_r_prev_loc,
         adj_r_curr_loc,
         adj_d_prev_loc,

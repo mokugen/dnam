@@ -73,7 +73,7 @@ pub(super) fn exp_f32(x: f32) -> f32 {
     let k = if y >= 0.0 {
         (y + 0.5) as i32
     } else {
-        -(((-y + 0.5) as i32) as i32)
+        -((-y + 0.5) as i32)
     };
     let f = y - k_f;
     let p = EXP2_C4 + EXP2_C5 * f;

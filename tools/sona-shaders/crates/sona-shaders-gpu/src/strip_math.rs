@@ -42,6 +42,17 @@ pub fn set_lane(v: &mut Vec4, lane: usize, val: f32) {
     }
 }
 
+/// Adds `delta` to lane `lane & 3` of a `Vec4` without array-indexing panic checks.
+#[inline(always)]
+pub fn add_lane(v: &mut Vec4, lane: usize, delta: f32) {
+    match lane & 3 {
+        0 => v.x += delta,
+        1 => v.y += delta,
+        2 => v.z += delta,
+        _ => v.w += delta,
+    }
+}
+
 /// Loads `buf[idx]` cleanly, returning `Vec4::ZERO` when out of bounds.
 #[inline(always)]
 #[must_use]
@@ -59,13 +70,6 @@ pub fn store_vec4(buf: &mut [Vec4], idx: usize, val: Vec4) {
     if idx < buf.len() {
         buf[idx] = val;
     }
-}
-
-/// Loads `buf[idx]` cleanly, returning `0.0` when out of bounds.
-#[inline(always)]
-#[must_use]
-pub fn load_f32(buf: &[f32], idx: usize) -> f32 {
-    if idx < buf.len() { buf[idx] } else { 0.0 }
 }
 
 /// Stores `val` at `buf[idx]` cleanly when `idx < buf.len()`.
@@ -193,9 +197,6 @@ impl LmParamsUnpacked {
                 0.0,
             ),
             w_k: clamp_f32_fallback(get_lane(self.w_k, lane), 0.0, MAX_LTV_TPT_W_K, 0.0),
-            c_lp: flush_zero(get_lane(self.c_lp, lane)),
-            c_bp: flush_zero(get_lane(self.c_bp, lane)),
-            c_u: flush_zero(get_lane(self.c_u, lane)),
         }
     }
 }
@@ -208,9 +209,6 @@ pub struct LtvLaneParams {
     pub w_g: f32,
     pub w_p: f32,
     pub w_k: f32,
-    pub c_lp: f32,
-    pub c_bp: f32,
-    pub c_u: f32,
 }
 
 impl LtvLaneParams {
@@ -250,16 +248,16 @@ pub fn eval_ltv_step_coeffs(lp: &LtvLaneParams, e_prev: f32, p_carrier: f32) -> 
     let p_c = clamp_f32_fallback(p_carrier, -MAX_LTV_MOD_INPUT, MAX_LTV_MOD_INPUT, 0.0);
 
     let oct_raw = lp.w_g * e_c + lp.w_p * p_c;
-    let oct_open = oct_raw >= -5.0 && oct_raw <= 5.0;
+    let oct_open = (-5.0..=5.0).contains(&oct_raw);
     let g_scale = exp2_clamped5_f32(oct_raw);
     let g_eff_raw = lp.g_base * g_scale;
-    let g_open = g_eff_raw >= MIN_TPT_G && g_eff_raw <= MAX_LTV_TPT_G;
+    let g_open = (MIN_TPT_G..=MAX_LTV_TPT_G).contains(&g_eff_raw);
     let g = clamp_f32_fallback(g_eff_raw, MIN_TPT_G, MAX_LTV_TPT_G, MIN_TPT_G);
 
     let e_pos_open = e_c > 0.0;
     let e_pos = if e_pos_open { e_c } else { 0.0 };
     let k_eff_raw = lp.k_base + lp.w_k * e_pos;
-    let k_open = k_eff_raw >= 0.0 && k_eff_raw <= MAX_LTV_TPT_K_EFF;
+    let k_open = (0.0..=MAX_LTV_TPT_K_EFF).contains(&k_eff_raw);
     let k = clamp_f32_fallback(k_eff_raw, 0.0, MAX_LTV_TPT_K_EFF, 0.0);
 
     let a1 = scalar_rcp_ge1_nr2_f32(1.0 + g * (g + k));
@@ -485,7 +483,7 @@ pub fn backprop_mix_m_stereo(
     let xc_r = flush_vec4(x_r);
     let y_l = apply_mix_m_vec4(xc_l, cols);
     let y_r = apply_mix_m_vec4(xc_r, cols);
-    let c_open = ms_couple >= 0.0 && ms_couple <= MAX_MIX_M_MS_COUPLE;
+    let c_open = (0.0..=MAX_MIX_M_MS_COUPLE).contains(&ms_couple);
     let c = clamp_f32_fallback(ms_couple, 0.0, MAX_MIX_M_MS_COUPLE, 0.0);
     let mid = (y_l + y_r) * 0.5;
     let d_ms = if c_open {

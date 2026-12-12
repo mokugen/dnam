@@ -11,9 +11,9 @@ use crate::abi::{
     lm_param_slots,
 };
 use crate::strip_math::{
-    LmParamsUnpacked, backprop_mix_m_stereo, build_tpt_adj_elem, eval_ltv_step_adjoint_from_coeffs,
-    eval_ltv_step_coeffs, flush_vec4, flush_zero, get_lane, load_vec4, project_ms_entry, set_lane,
-    store_vec4,
+    LmParamsUnpacked, add_lane, backprop_mix_m_stereo, build_tpt_adj_elem,
+    eval_ltv_step_adjoint_from_coeffs, eval_ltv_step_coeffs, flush_vec4, flush_zero, get_lane,
+    load_vec4, project_ms_entry, set_lane, store_vec4,
 };
 use crate::strip_scans::{
     tpt_adjoint_reverse_suffix_256, tpt_const_m_forward_scan_256_lr,
@@ -428,22 +428,14 @@ pub fn run_ltv_lm_adj_tile(
                 psi_l,
                 has_mod,
             );
-            set_lane(&mut adj_x_l, lane, get_lane(adj_x_l, lane) + gl.adj_u);
+            add_lane(&mut adj_x_l, lane, gl.adj_u);
             set_lane(&mut adj_e_l, lane, gl.adj_e_prev);
             set_lane(&mut adj_p_l, lane, gl.adj_p_carrier);
-            set_lane(
-                &mut d_g_base,
-                lane,
-                get_lane(d_g_base, lane) + gl.adj_g_base,
-            );
-            set_lane(
-                &mut d_k_base,
-                lane,
-                get_lane(d_k_base, lane) + gl.adj_k_base,
-            );
-            set_lane(&mut d_w_g, lane, get_lane(d_w_g, lane) + gl.adj_w_g);
-            set_lane(&mut d_w_p, lane, get_lane(d_w_p, lane) + gl.adj_w_p);
-            set_lane(&mut d_w_k, lane, get_lane(d_w_k, lane) + gl.adj_w_k);
+            add_lane(&mut d_g_base, lane, gl.adj_g_base);
+            add_lane(&mut d_k_base, lane, gl.adj_k_base);
+            add_lane(&mut d_w_g, lane, gl.adj_w_g);
+            add_lane(&mut d_w_p, lane, gl.adj_w_p);
+            add_lane(&mut d_w_k, lane, gl.adj_w_k);
         }
 
         if !is_mono {
@@ -500,22 +492,14 @@ pub fn run_ltv_lm_adj_tile(
                     psi_r,
                     has_mod,
                 );
-                set_lane(&mut adj_x_r, lane, get_lane(adj_x_r, lane) + gr.adj_u);
+                add_lane(&mut adj_x_r, lane, gr.adj_u);
                 set_lane(&mut adj_e_r, lane, gr.adj_e_prev);
                 set_lane(&mut adj_p_r, lane, gr.adj_p_carrier);
-                set_lane(
-                    &mut d_g_base,
-                    lane,
-                    get_lane(d_g_base, lane) + gr.adj_g_base,
-                );
-                set_lane(
-                    &mut d_k_base,
-                    lane,
-                    get_lane(d_k_base, lane) + gr.adj_k_base,
-                );
-                set_lane(&mut d_w_g, lane, get_lane(d_w_g, lane) + gr.adj_w_g);
-                set_lane(&mut d_w_p, lane, get_lane(d_w_p, lane) + gr.adj_w_p);
-                set_lane(&mut d_w_k, lane, get_lane(d_w_k, lane) + gr.adj_w_k);
+                add_lane(&mut d_g_base, lane, gr.adj_g_base);
+                add_lane(&mut d_k_base, lane, gr.adj_k_base);
+                add_lane(&mut d_w_g, lane, gr.adj_w_g);
+                add_lane(&mut d_w_p, lane, gr.adj_w_p);
+                add_lane(&mut d_w_k, lane, gr.adj_w_k);
             }
         }
         lane += 1;

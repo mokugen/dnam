@@ -21,7 +21,7 @@ pub const WG_THREADS: usize = TILE_FRAMES;
 const TWO_POW_64_F32: f32 = const_f32_pow2(64);
 
 const _: () = assert!(WG_THREADS == 256);
-const _: () = assert!(MAX_WORKGROUP_SRAM_BYTES == 15_872);
+const _: () = assert!(MAX_WORKGROUP_SRAM_BYTES == 4_096);
 
 /// Issues a workgroup memory + execution barrier on `spirv` targets (`no-op` on host CPU).
 #[inline(always)]
@@ -41,13 +41,6 @@ pub const fn clamp_idx(idx: usize, len: usize) -> usize {
         let max_idx = len - 1;
         if idx < max_idx { idx } else { max_idx }
     }
-}
-
-/// Panic-free saturating `usize` subtraction.
-#[inline(always)]
-#[must_use]
-pub const fn sub_sat_usize(a: usize, b: usize) -> usize {
-    if a > b { a - b } else { 0 }
 }
 
 /// Pure-bitmask finiteness check avoiding `f32::is_finite()` (`OpConstant Inf` fails Naga validation).
@@ -196,15 +189,15 @@ pub fn reduce_sum_f32_pair_256(
     total
 }
 
-/// Bit-exact `0-ULP` integer workgroup reduction of `5` Ozaki diagonal accumulators across all
-/// `256` invocations using SoA `[5 * 256]` workgroup SRAM (`5,120 B`).
+/// Bit-exact `0-ULP` integer workgroup reduction of `4` `i32` accumulators across all `256`
+/// invocations using SoA `[4 * 256]` workgroup SRAM (`4,096 B`).
 #[inline]
-pub fn reduce_sum_i32_5_256(
-    scratch: &mut [i32; 5 * WG_THREADS],
+pub fn reduce_sum_i32_4_256(
+    scratch: &mut [i32; 4 * WG_THREADS],
     lid: usize,
-    acc: [i32; 5],
+    acc: [i32; 4],
     sg_lid: u32,
-) -> [i32; 5] {
+) -> [i32; 4] {
     let contribs = {
         #[cfg(all(target_arch = "spirv", feature = "subgroups"))]
         {
@@ -212,11 +205,10 @@ pub fn reduce_sum_i32_5_256(
             let s1 = subgroup_i_add(acc[1]);
             let s2 = subgroup_i_add(acc[2]);
             let s3 = subgroup_i_add(acc[3]);
-            let s4 = subgroup_i_add(acc[4]);
             if sg_lid == 0 {
-                [s0, s1, s2, s3, s4]
+                [s0, s1, s2, s3]
             } else {
-                [0; 5]
+                [0; 4]
             }
         }
         #[cfg(not(all(target_arch = "spirv", feature = "subgroups")))]
@@ -226,14 +218,14 @@ pub fn reduce_sum_i32_5_256(
         }
     };
 
-    for k in 0..5 {
-        scratch[clamp_idx(k * WG_THREADS + lid, 5 * WG_THREADS)] = contribs[k];
+    for k in 0..4 {
+        scratch[clamp_idx(k * WG_THREADS + lid, 4 * WG_THREADS)] = contribs[k];
     }
     wg_barrier();
     let mut stride = WG_THREADS >> 1;
     while stride > 0 {
         if lid < stride {
-            for k in 0..5 {
+            for k in 0..4 {
                 let base = k * WG_THREADS;
                 let a = scratch[base + lid];
                 let b = scratch[base + lid + stride];
@@ -248,8 +240,45 @@ pub fn reduce_sum_i32_5_256(
         scratch[WG_THREADS],
         scratch[2 * WG_THREADS],
         scratch[3 * WG_THREADS],
-        scratch[4 * WG_THREADS],
     ];
+    wg_barrier();
+    out
+}
+
+/// Bit-exact `0-ULP` integer workgroup reduction of `1` `i32` accumulator inside `[4 * 256]` SRAM.
+#[inline]
+pub fn reduce_sum_i32_1_in_4_256(
+    scratch: &mut [i32; 4 * WG_THREADS],
+    lid: usize,
+    val: i32,
+    sg_lid: u32,
+) -> i32 {
+    let contrib = {
+        #[cfg(all(target_arch = "spirv", feature = "subgroups"))]
+        {
+            let s = subgroup_i_add(val);
+            if sg_lid == 0 { s } else { 0 }
+        }
+        #[cfg(not(all(target_arch = "spirv", feature = "subgroups")))]
+        {
+            let _ = sg_lid;
+            val
+        }
+    };
+
+    scratch[clamp_idx(lid, 4 * WG_THREADS)] = contrib;
+    wg_barrier();
+    let mut stride = WG_THREADS >> 1;
+    while stride > 0 {
+        if lid < stride {
+            let a = scratch[lid];
+            let b = scratch[lid + stride];
+            scratch[lid] = a.wrapping_add(b);
+        }
+        wg_barrier();
+        stride >>= 1;
+    }
+    let out = scratch[0];
     wg_barrier();
     out
 }

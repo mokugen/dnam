@@ -1,14 +1,17 @@
 #![forbid(unsafe_code)]
 
 //! Division-free 2D upper-triangle Gram & RHS `i32` Ozaki mantissa-sliced accumulator & split-64
-//! cross-chunk reduction (`ozaki_gram_rhs_i32`) in `5,120 B` workgroup SRAM
-//! (`ref[train.pipeline.webgpu-scans-and-ozaki]`).
+//! cross-chunk reduction (`ozaki_gram_rhs_i32`) in exact `4,096 B` workgroup SRAM
+//! (`ADR-0030`, `REQ-4.2`, `ref[train.pipeline.webgpu-scans-and-ozaki]`).
 
 use crate::abi::{
     MAX_WORKGROUP_SRAM_BYTES, OZAKI_FLAG_ACCUMULATE_SPLIT64, OZAKI_PAIR_TILE_ROWS_DEFAULT,
-    OZAKI_SPLIT64_WORDS_PER_PAIR, OZAKI_WORDS_PER_PAIR, OzakiGramUniforms,
+    OZAKI_REDUCE_I32_WORDS, OZAKI_SPLIT64_WORDS_PER_PAIR, OZAKI_WORDS_PER_PAIR, OzakiGramUniforms,
 };
-use crate::reduce::{WG_THREADS, clamp_idx, is_finite_bits, reduce_sum_i32_5_256, wg_barrier};
+use crate::reduce::{
+    WG_THREADS, clamp_idx, is_finite_bits, reduce_sum_i32_1_in_4_256, reduce_sum_i32_4_256,
+    wg_barrier,
+};
 use core::mem::size_of;
 use dnam_kernels::{
     IEEE754_F32_ABS_MASK, IEEE754_F32_EXP_ALL_ONES, IEEE754_F32_MANTISSA_BITS,
@@ -17,15 +20,13 @@ use dnam_kernels::{
 };
 use spirv_std::glam::{UVec3, Vec2};
 
-/// Workgroup `reduce_i32` capacity (`5 × 256 = 1,280 × i32 = 5,120 B`).
-pub const OZAKI_REDUCE_I32_WORDS: usize = 5 * WG_THREADS;
-
-/// Total `ozaki_gram_rhs_i32` workgroup SRAM footprint (`5,120 B <= 15,872 B`).
+/// Total `ozaki_gram_rhs_i32` workgroup SRAM footprint (`4,096 B <= 4,096 B`).
 pub const OZAKI_GRAM_SRAM_BYTES: usize = OZAKI_REDUCE_I32_WORDS * size_of::<i32>();
 
 const _: () = assert!(OZAKI_WORDS_PER_PAIR == 6 && OZAKI_SPLIT64_WORDS_PER_PAIR == 4);
 const _: () = assert!(OZAKI_MAX_CHUNK_LEN == 1024);
-const _: () = assert!(OZAKI_GRAM_SRAM_BYTES == 5_120);
+const _: () = assert!(OZAKI_REDUCE_I32_WORDS == 4 * WG_THREADS);
+const _: () = assert!(OZAKI_GRAM_SRAM_BYTES == 4_096);
 const _: () = assert!(OZAKI_GRAM_SRAM_BYTES <= MAX_WORKGROUP_SRAM_BYTES);
 
 #[derive(Copy, Clone)]
@@ -201,7 +202,7 @@ fn reduce_split64_256(
 }
 
 /// Executes 2D pair-tiled `ozaki_gram_rhs_i32` (`reduce_pass = 0` chunk buckets into tail,
-/// `reduce_pass = 1` exact split-64 `4 × u32` pair reduction into leading region) inside `5,120 B` SRAM.
+/// `reduce_pass = 1` exact split-64 `4 × u32` pair reduction into leading region) inside `4,096 B` SRAM.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn ozaki_gram_rhs_i32_impl(
@@ -259,18 +260,17 @@ pub fn ozaki_gram_rhs_i32_impl(
             }
         }
 
-        let sums = reduce_sum_i32_5_256(
-            reduce_i32,
-            lid,
-            [acc[0], acc[1], acc[2], acc[3], acc[4]],
-            sg_lid,
-        );
+        let sums03 =
+            reduce_sum_i32_4_256(reduce_i32, lid, [acc[0], acc[1], acc[2], acc[3]], sg_lid);
+        let sum4 = reduce_sum_i32_1_in_4_256(reduce_i32, lid, acc[4], sg_lid);
 
         if lid == 0 && active_pair {
             let out_base = tail_base + (pair_idx * num_chunks + chunk_idx) * OZAKI_WORDS_PER_PAIR;
-            for k in 0..5 {
-                ozaki_buckets[clamp_idx(out_base + k, ozaki_buckets.len())] = sums[k];
-            }
+            ozaki_buckets[clamp_idx(out_base, ozaki_buckets.len())] = sums03[0];
+            ozaki_buckets[clamp_idx(out_base + 1, ozaki_buckets.len())] = sums03[1];
+            ozaki_buckets[clamp_idx(out_base + 2, ozaki_buckets.len())] = sums03[2];
+            ozaki_buckets[clamp_idx(out_base + 3, ozaki_buckets.len())] = sums03[3];
+            ozaki_buckets[clamp_idx(out_base + 4, ozaki_buckets.len())] = sum4;
             ozaki_buckets[clamp_idx(out_base + 5, ozaki_buckets.len())] = 0;
         }
     } else {
