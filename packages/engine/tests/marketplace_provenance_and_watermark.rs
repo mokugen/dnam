@@ -25,14 +25,17 @@ use dnam_engine::container::{
 use dnam_engine::provenance::{
     Dau1Envelope, PHASE_CODING_MAX_RAD, RustCryptoProvider, STAGE3_KAUTZ_BLOCKS_PER_TIER,
     TARDOS_CASCADE_WEIGHTS, VerificationStatus, apply_isometric_gauge_watermark,
-    apply_phase_coding_watermark, apply_sona_sign_gauge_watermark, apply_tardos_watermark_7680,
+    apply_phase_coding_watermark, apply_so8_buyer_gauge_watermark, apply_sona_sign_gauge_watermark,
+    apply_sona_signed_permutation_gauge, apply_tardos_watermark_7680, apply_z_stage_sign_gauge,
     build_creator_signing_message_for_tiers, build_marketplace_receipt_signing_message,
-    chacha20_xor_arena_blocks, compute_immutable_header_sha256, derive_sona_sign_gauge_40,
-    encode_hex, extract_structural_hash_224d, for_each_tardos_f32_offset_up_to,
-    for_each_tardos_fp16_offset_up_to, generate_tardos_code_7680, is_role_a_cascade_index,
+    chacha20_xor_arena_blocks, compute_immutable_header_sha256, derive_so8_buyer_gauge,
+    derive_sona_sign_gauge_40, derive_sona_sign_gauge_128, derive_sona_strip_pair_perm_8,
+    derive_z_stage_sign_gauge_16, encode_hex, extract_structural_hash_224d,
+    for_each_tardos_f32_offset_up_to, for_each_tardos_fp16_offset_up_to, generate_tardos_code_7680,
+    is_role_a_cascade_index, mask_tardos_stage_latent_active_coords,
     reframe_buyer_container_with_dbin, reframe_buyer_dau1_container_with_dbin,
-    score_phase_coding_arena, score_tardos_watermark_7680, sha256_digest,
-    structural_cosine_similarity,
+    score_phase_coding_arena, score_tardos_watermark_7680,
+    score_tardos_watermark_7680_with_so8_gauge, sha256_digest, structural_cosine_similarity,
 };
 use dnam_engine::schema::{
     AuthorizedDevice, ControlKind, ControlSchemaDef, ControlUiHints, CreatorSignature,
@@ -363,8 +366,8 @@ fn test_marketplace_provenance_enclave_encryption_and_gauge_audio_equivalence() 
         }
     });
     assert_eq!(role_a_count, 0);
-    assert_eq!(n_f32 + n_fp16, 6_351);
-    assert_eq!(role_b_count, 6_351);
+    assert_eq!(n_f32 + n_fp16, 4_336);
+    assert_eq!(role_b_count, 4_336);
 
     let reclaimed_ctrl_start = core::mem::offset_of!(Arena0LiteWire, meta_and_pooled_pq);
     let reclaimed_ctrl_end = core::mem::offset_of!(Arena0LiteWire, strip_0);
@@ -623,4 +626,267 @@ fn test_marketplace_provenance_enclave_encryption_and_gauge_audio_equivalence() 
     let (mut pl, mut pr) = (vec![0.0_f32; 6144], vec![0.0_f32; 6144]);
     prev_eng.process_block(&probe_sine, &probe_sine, &mut pl, &mut pr);
     assert!(prev_eng.preview_guard().poison_level() > 0.0);
+}
+
+fn rms_null_db(ref_l: &[f32], ref_r: &[f32], test_l: &[f32], test_r: &[f32]) -> f64 {
+    let mut sig_sq = 0.0_f64;
+    let mut err_sq = 0.0_f64;
+    for i in 0..ref_l.len() {
+        let rl = f64::from(ref_l[i]);
+        let rr = f64::from(ref_r[i]);
+        let dl = f64::from(test_l[i]) - rl;
+        let dr = f64::from(test_r[i]) - rr;
+        sig_sq += rl * rl + rr * rr;
+        err_sq += dl * dl + dr * dr;
+    }
+    if err_sq == 0.0 {
+        return -200.0;
+    }
+    10.0 * (err_sq / sig_sq.max(1.0e-30)).log10()
+}
+
+/// verify[sec.watermark.tardos-code]
+/// verify[sec.watermark.orthogonal-gauge]
+/// verify[sec.watermark.reciprocal-gauge]
+#[test]
+fn test_live_carrier_tardos_fp16_survival_dead_zeroing_and_so8_gauge_null_110db() {
+    use dnam_vm::bin::{
+        L_MODAL_BASES, LModalSvfQuadWire, STRIP_BASES, SonaV5AtomicStripWire, T_DENSE_BASES,
+    };
+
+    let (header, master_arena, template_dbin) =
+        build_reference_header_and_arena_with_kautz_override(false);
+    let secret = *b"dnam-tardos-live-carrier-2026-v5";
+
+    let in_l: Vec<f32> = (0..256).map(|n| 0.35 * ((n as f32) * 0.11).sin()).collect();
+    let in_r: Vec<f32> = (0..256).map(|n| 0.30 * ((n as f32) * 0.07).cos()).collect();
+    let render = |arena: &[u8], tier: Tier| -> (Vec<f32>, Vec<f32>) {
+        let bytes = build_hybrid_container_for_arena(
+            &mut header.clone(),
+            &template_dbin,
+            arena,
+            arena,
+            false,
+        );
+        let mut eng = DnamEngine::<DefaultMathBackend>::from_bytes(&bytes, tier, 48_000).unwrap();
+        eng.apply_preset("dub_swell").unwrap();
+        let (mut ol, mut or) = (vec![0.0_f32; 256], vec![0.0_f32; 256]);
+        eng.process_block(&in_l, &in_r, &mut ol, &mut or);
+        (ol, or)
+    };
+
+    // 1. Live-carrier Tardos embedding: < -80 dB legitimate audio distortion + f32->fp16 truncation survival.
+    let mut c1 = generate_tardos_code_7680(&secret, "live_model", "buyer_1");
+    let mut c2 = generate_tardos_code_7680(&secret, "live_model", "buyer_2");
+    let mut c3 = generate_tardos_code_7680(&secret, "live_model", "buyer_3");
+    let mut c4 = generate_tardos_code_7680(&secret, "live_model", "buyer_4");
+    let mut c_innocent = generate_tardos_code_7680(&secret, "live_model", "innocent_9");
+    for code in [&mut c1, &mut c2, &mut c3, &mut c4, &mut c_innocent] {
+        let _ = mask_tardos_stage_latent_active_coords(&master_arena, code, None);
+    }
+
+    let mut buyers = [
+        master_arena.clone(),
+        master_arena.clone(),
+        master_arena.clone(),
+        master_arena.clone(),
+    ];
+    for (b, code) in buyers.iter_mut().zip([&c1, &c2, &c3, &c4]) {
+        apply_tardos_watermark_7680(b, &code.chips, 1.0e-5).unwrap();
+    }
+
+    let (ref_l, ref_r) = render(&master_arena, Tier::Ultra);
+    let (wm_l, wm_r) = render(&buyers[0], Tier::Ultra);
+    let wm_dist_db = rms_null_db(&ref_l, &ref_r, &wm_l, &wm_r);
+    assert!(
+        wm_dist_db < -80.0,
+        "Tardos legitimate audio distortion exceeded -80 dB: {wm_dist_db:.2} dB"
+    );
+
+    // 4-buyer average collusion PLUS adversarial f32 -> fp16 -> f32 truncation across all F32 carriers.
+    let mut pirated_fp16 = master_arena.clone();
+    for_each_tardos_f32_offset_up_to(master_arena.len(), |_idx, off| {
+        let avg = 0.25
+            * (read_f32(&buyers[0], off)
+                + read_f32(&buyers[1], off)
+                + read_f32(&buyers[2], off)
+                + read_f32(&buyers[3], off));
+        let truncated = fp16_to_f32(f32_to_fp16(avg));
+        put_f32(&mut pirated_fp16, off, truncated);
+    });
+    for_each_tardos_fp16_offset_up_to(master_arena.len(), |_idx, off| {
+        let rd = |buf: &[u8]| fp16_to_f32(u16::from_le_bytes([buf[off], buf[off + 1]]));
+        let avg = 0.25 * (rd(&buyers[0]) + rd(&buyers[1]) + rd(&buyers[2]) + rd(&buyers[3]));
+        let h = f32_to_fp16(avg).to_le_bytes();
+        pirated_fp16[off..off + 2].copy_from_slice(&h);
+    });
+    for code in [&c1, &c2, &c3, &c4] {
+        let z = score_tardos_watermark_7680(&master_arena, &pirated_fp16, code).unwrap();
+        assert!(
+            z > 8.5,
+            "Tardos failed to survive 4-buyer collusion + f32->fp16 truncation: Z={z:.2}"
+        );
+    }
+    let z_inn = score_tardos_watermark_7680(&master_arena, &pirated_fp16, &c_innocent).unwrap();
+    assert!(z_inn.abs() < 4.5, "False-positive innocent Z={z_inn:.2}");
+
+    // 2. Dead-zeroing proof: zeroing ANY live carrier group degrades audio/control fidelity >> -80 dB.
+    // 2a. Strip w_ro_lr_f32
+    let mut zero_wro = master_arena.clone();
+    {
+        let (strip0, _) =
+            SonaV5AtomicStripWire::mut_from_prefix(&mut zero_wro[STRIP_BASES[0]..]).unwrap();
+        strip0.w_ro_lr_f32 = [[F32::new(0.0); 24]; 2];
+    }
+    let (zl, zr) = render(&zero_wro, Tier::Lite);
+    let (ref_lite_l, ref_lite_r) = render(&master_arena, Tier::Lite);
+    let dz_wro = rms_null_db(&ref_lite_l, &ref_lite_r, &zl, &zr);
+    assert!(
+        dz_wro > -60.0,
+        "dead-zeroing w_ro_lr_f32 too small: {dz_wro:.2} dB"
+    );
+
+    // 2b. T_dense FIR taps
+    let mut zero_tdense = master_arena.clone();
+    zero_tdense[T_DENSE_BASES[0]..T_DENSE_BASES[0] + 256].fill(0);
+    let (zl, zr) = render(&zero_tdense, Tier::Lite);
+    let dz_tdense = rms_null_db(&ref_lite_l, &ref_lite_r, &zl, &zr);
+    assert!(
+        dz_tdense > -60.0,
+        "dead-zeroing T_dense too small: {dz_tdense:.2} dB"
+    );
+
+    // 2c. L_modal readouts
+    let mut zero_lmodal = master_arena.clone();
+    {
+        let (blk, _) =
+            LModalSvfQuadWire::mut_from_prefix(&mut zero_lmodal[L_MODAL_BASES[0]..]).unwrap();
+        blk.w_lp_l = [F32::new(0.0); 4];
+        blk.w_lp_r = [F32::new(0.0); 4];
+        blk.w_bp_l = [F32::new(0.0); 4];
+        blk.w_bp_r = [F32::new(0.0); 4];
+    }
+    let (zl, zr) = render(&zero_lmodal, Tier::Lite);
+    let dz_lmodal = rms_null_db(&ref_lite_l, &ref_lite_r, &zl, &zr);
+    assert!(
+        dz_lmodal > -60.0,
+        "dead-zeroing L_modal too small: {dz_lmodal:.2} dB"
+    );
+
+    // 2d. Strip w_ro_head_fp16
+    let mut zero_head = master_arena.clone();
+    {
+        let (strip0, _) =
+            SonaV5AtomicStripWire::mut_from_prefix(&mut zero_head[STRIP_BASES[0]..]).unwrap();
+        strip0.w_ro_head_fp16 = [[[U16::new(0); 24]; 2]; 8];
+    }
+    let (zl, zr) = render(&zero_head, Tier::Lite);
+    let dz_head = rms_null_db(&ref_lite_l, &ref_lite_r, &zl, &zr);
+    assert!(
+        dz_head > -78.0 && dz_head > wm_dist_db + 3.0,
+        "dead-zeroing w_ro_head_fp16 too small: {dz_head:.2} dB (wm_dist_db={wm_dist_db:.2} dB)"
+    );
+
+    // 2e. Active Arena 0 GRA linear readout rows 49..65 (z_head[0..8] + g_strip[0..8])
+    let mut zero_gra = master_arena.clone();
+    {
+        let (a0, _) = Arena0LiteWire::mut_from_prefix(&mut zero_gra).unwrap();
+        for proto in &mut a0.control_bus.v_proto_fp16 {
+            for slot in &mut proto[49..65] {
+                *slot = U16::new(0);
+            }
+        }
+        for row in &mut a0.control_bus.w_rat_direct_fp16[49..65] {
+            *row = [U16::new(0); 16];
+        }
+    }
+    let (zl, zr) = render(&zero_gra, Tier::Lite);
+    let dz_gra = rms_null_db(&ref_lite_l, &ref_lite_r, &zl, &zr);
+    assert!(
+        dz_gra > -60.0,
+        "dead-zeroing GRA linear rows too small: {dz_gra:.2} dB"
+    );
+
+    // 3. Layer 2 full continuous SO(8) Q_head + z_stage sign gauge + 0-ULP signed-permutation strip
+    //    gauge: 0-ULP signed-perm parity and <= -110 dB SO(8) external audio equivalence across
+    //    Lite..Ultra + Tardos Q_head^T recovery.
+    let buyer_seed = [0xA7_u8; 32];
+    let q8 = derive_so8_buyer_gauge(&buyer_seed);
+    let z_stage_signs = derive_z_stage_sign_gauge_16(&buyer_seed);
+    let strip_signs = derive_sona_sign_gauge_128(&buyer_seed);
+    let strip_perms = derive_sona_strip_pair_perm_8(&buyer_seed);
+
+    let mut only_perm = master_arena.clone();
+    apply_sona_signed_permutation_gauge(&mut only_perm, &strip_signs, Some(&strip_perms)).unwrap();
+    for tier in [Tier::Lite, Tier::Full, Tier::Pro, Tier::Ultra] {
+        let (rl, rr) = render(&master_arena, tier);
+        let (pl, pr) = render(&only_perm, tier);
+        for i in 0..rl.len() {
+            assert_eq!(
+                rl[i].to_bits(),
+                pl[i].to_bits(),
+                "signed-perm strip gauge deviated from 0-ULP on {tier:?} L[{i}]"
+            );
+            assert_eq!(
+                rr[i].to_bits(),
+                pr[i].to_bits(),
+                "signed-perm strip gauge deviated from 0-ULP on {tier:?} R[{i}]"
+            );
+        }
+    }
+
+    // Build an f32-tank reference (TRANSPORT_FLAG_EXT_F32) so fp16 tank tie-break quantization
+    // does not mask sub-1e-8 f32 null measurements across Lite..Ultra.
+    let (mut a0_f32, mut a1_f32, mut a2_f32, mut a3_f32) =
+        build_sona_wires(&header.controls_schema, Tier::Ultra, false, false, true);
+    a0_f32.transport_lite.flags |= dnam_vm::bin::TRANSPORT_FLAG_EXT_F32;
+    a1_f32.transport_full.flags |= dnam_vm::bin::TRANSPORT_FLAG_EXT_F32;
+    a2_f32.transport_pro.flags |= dnam_vm::bin::TRANSPORT_FLAG_EXT_F32;
+    a3_f32.transport_ultra.flags |= dnam_vm::bin::TRANSPORT_FLAG_EXT_F32;
+    let f32_dbin = build_dnam_bin_from_header_wires(
+        &header,
+        Tier::Ultra,
+        (&a0_f32, Some(&a1_f32), Some(&a2_f32), Some(&a3_f32)),
+    );
+    let f32_master = assemble_arena_bytes(&a0_f32, &a1_f32, &a2_f32, &a3_f32);
+    let mut f32_gauged = f32_master.clone();
+    apply_so8_buyer_gauge_watermark(&mut f32_gauged, &[1.0; 32], &q8).unwrap();
+    apply_z_stage_sign_gauge(&mut f32_gauged, &z_stage_signs).unwrap();
+    apply_sona_signed_permutation_gauge(&mut f32_gauged, &strip_signs, Some(&strip_perms)).unwrap();
+    assert_ne!(f32_gauged, f32_master);
+
+    for tier in [Tier::Lite, Tier::Full, Tier::Pro, Tier::Ultra] {
+        let render_f32 = |arena: &[u8]| -> (Vec<f32>, Vec<f32>) {
+            let bytes = build_hybrid_container_for_arena(
+                &mut header.clone(),
+                &f32_dbin,
+                arena,
+                arena,
+                false,
+            );
+            let mut eng =
+                DnamEngine::<DefaultMathBackend>::from_bytes(&bytes, tier, 48_000).unwrap();
+            eng.apply_preset("dub_swell").unwrap();
+            let (mut ol, mut or) = (vec![0.0_f32; 256], vec![0.0_f32; 256]);
+            eng.process_block(&in_l, &in_r, &mut ol, &mut or);
+            (ol, or)
+        };
+        let (rl, rr) = render_f32(&f32_master);
+        let (gl, gr) = render_f32(&f32_gauged);
+        let null_db = rms_null_db(&rl, &rr, &gl, &gr);
+        assert!(
+            null_db <= -110.0,
+            "SO(8) + z_stage + signed-perm buyer gauge exceeded -110 dB on {tier:?}: {null_db:.2} dB"
+        );
+    }
+
+    // Tardos applied before SO(8) gauge remains detectable via Q_head^T unrotation.
+    let mut wm_then_so8 = buyers[0].clone();
+    apply_so8_buyer_gauge_watermark(&mut wm_then_so8, &[1.0; 32], &q8).unwrap();
+    let z_so8 =
+        score_tardos_watermark_7680_with_so8_gauge(&master_arena, &wm_then_so8, &c1, &q8).unwrap();
+    assert!(
+        z_so8 > 15.0,
+        "Tardos Q_head^T SO(8) unrotation score too low: {z_so8:.2}"
+    );
 }

@@ -83,7 +83,7 @@ pub fn fp16_ulp(w: f32) -> f32 {
 }
 
 /// Returns `true` if `global_idx` (`0..7,680`) belongs to the `64` Role A coordinates
-/// (`0..16`, `3_055..3_071`, `3_567..3_583`, `4_575..4_591`).
+/// (`0..16`, `1_040..1_056`, `1_552..1_568`, `2_560..2_576`).
 #[inline]
 pub const fn is_role_a_cascade_index(global_idx: usize) -> bool {
     let mut i = 0;
@@ -116,7 +116,7 @@ pub fn for_each_tardos_f32_offset_up_to<F: FnMut(usize, usize)>(
     count
 }
 
-/// Visits `(global_idx, byte_offset)` of all `5,583` live `fp16` (`U16`) Role B carriers in `arena_len`.
+/// Visits `(global_idx, byte_offset)` of all `3,568` live `fp16` (`U16`) Role B carriers in `arena_len`.
 pub fn for_each_tardos_fp16_offset_up_to<F: FnMut(usize, usize)>(
     arena_len: usize,
     mut f: F,
@@ -135,8 +135,8 @@ pub fn for_each_tardos_fp16_offset_up_to<F: FnMut(usize, usize)>(
     count
 }
 
-/// Maps a Role B global coordinate `global_idx` (`0..6,415`) to `(tier, slot_32, lane_4)`
-/// (`None` for the `64` Role A coordinates and `6,415..7,680` unassigned tail).
+/// Maps a Role B global coordinate `global_idx` (`0..4,400`) to `(tier, slot_32, lane_4)`
+/// (`None` for the `64` Role A coordinates and `4,400..7,680` unassigned tail).
 #[inline]
 pub const fn role_b_head_slot_for_index(global_idx: usize) -> Option<(usize, usize, usize)> {
     if global_idx >= TARDOS_ACTIVE_COORDS || is_role_a_cascade_index(global_idx) {
@@ -158,7 +158,7 @@ pub const fn role_b_head_slot_for_index(global_idx: usize) -> Option<(usize, usi
 }
 
 /// Two-Seed Arcsine Tardos Traitor-Tracing Codebook (`7,680` coordinate view across `Arena 0..3`:
-/// `64` Role A zeroed + `6,351` live Role B `F32`/`fp16` carriers + `1,265` unassigned `0.0` tail,
+/// `64` Role A zeroed + `4,336` live Role B `F32`/`fp16` carriers + `3,280` unassigned `0.0` tail,
 /// `ref[sec.watermark.tardos-code]`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TardosCodebook7680 {
@@ -352,7 +352,7 @@ pub fn generate_tardos_code_7680(
 }
 
 /// Computes strictly positive coordinate-space `EMR`-masked perturbation envelopes
-/// $\epsilon_i \in [5 \times 10^{-5},\, 2 \times 10^{-4}]$ across all `6,351` live Role B coordinates
+/// $\epsilon_i \in [5 \times 10^{-5},\, 2 \times 10^{-4}]$ across all `4,336` live Role B coordinates
 /// (`0.0` on Role A and unassigned tail coordinates, `ref[sec.watermark.tardos-code]`).
 pub fn compute_emr_masked_tardos_envelopes(
     gram_diag_256: &[f64; 256],
@@ -462,7 +462,7 @@ pub fn score_tardos_w_readout_fp16(
 }
 
 /// Embeds **Layer 1 (Live-Carrier Prefix-Composable Spread-Spectrum Tardos Watermark)** across all
-/// retained `6,351` Role B `F32` (`W_ro`, `T_dense`, `L_modal`) and `fp16` (`W_ro_head`, `GRA`)
+/// retained `4,336` Role B `F32` (`W_ro`, `T_dense`, `L_modal`) and `fp16` (`W_ro_head`, `GRA`)
 /// carriers (`Role A` untouched).
 pub fn apply_tardos_watermark_7680(
     arena: &mut [u8],
@@ -670,13 +670,13 @@ mod tests {
     fn test_tardos_codebook_7680_partition_and_ulp_floor() {
         assert_eq!(role_b_head_slot_for_index(TARDOS_CASCADE_WEIGHTS), None);
         assert_eq!(role_b_head_slot_for_index(0), None);
-        assert_eq!(role_b_head_slot_for_index(3_055), None);
-        assert_eq!(role_b_head_slot_for_index(3_567), None);
-        assert_eq!(role_b_head_slot_for_index(4_575), None);
+        assert_eq!(role_b_head_slot_for_index(1_040), None);
+        assert_eq!(role_b_head_slot_for_index(1_552), None);
+        assert_eq!(role_b_head_slot_for_index(2_560), None);
         assert_eq!(role_b_head_slot_for_index(TARDOS_ACTIVE_COORDS), None);
         assert!(role_b_head_slot_for_index(16).is_some());
         assert!(role_b_head_slot_for_index(160).is_some());
-        assert!(role_b_head_slot_for_index(6_414).is_some());
+        assert!(role_b_head_slot_for_index(4_399).is_some());
 
         let codebook = generate_tardos_code_7680(&[0u8; 32], "model-x", "lic-y");
         assert_eq!(codebook.as_ref().len(), TARDOS_CASCADE_WEIGHTS);

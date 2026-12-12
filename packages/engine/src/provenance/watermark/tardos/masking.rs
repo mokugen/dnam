@@ -1,47 +1,49 @@
-//! Normative Role B masking for active `ControlBusV5Wire` `GRA` `v_proto_fp16` / `w_rat_direct_fp16`
-//! stage-target sensitivity weights (`ref[sec.watermark.tardos-code]`).
+//! Normative Role B masking for active `ControlBusV5Wire` `GRA` linear strip-gain (`g_strip`)
+//! weights inside `v_proto_fp16[*][49..65]` and `w_rat_direct_fp16[49..65][*]`
+//! (`ref[sec.watermark.tardos-code]`).
 
 use dnam_kernels::fp16_to_f32;
-use dnam_vm::control::gra::{GRA_MAX_M, GRA_OFF_Z_HEAD, GRA_OUT_DELTA_DIM};
+use dnam_vm::control::gra::{GRA_MAX_M, GRA_Z_HEAD_DIM};
 
 use crate::provenance::TARDOS_CASCADE_WEIGHTS;
 
-use super::layout_7680::TARDOS_FP16_SPANS;
+use super::layout_7680::{TARDOS_FP16_SPANS, TARDOS_GRA_LINEAR_ROWS};
 use super::{TardosCodebook7680, for_each_tardos_fp16_offset_up_to, read_u16_le};
 
-/// First Role B Tardos coordinate of Arena 0 `ControlBusV5Wire::v_proto_fp16` (`15 x 81 = 1_215`).
+/// First Role B Tardos coordinate of Arena 0 `ControlBusV5Wire::v_proto_fp16[*][49..65]` (`15 x 16 = 240`).
 pub const TARDOS_GRA_V_PROTO_START: usize = 544;
-/// Exclusive end coordinate of `ControlBusV5Wire::v_proto_fp16`.
-pub const TARDOS_GRA_V_PROTO_END: usize = 1_759;
-/// First Role B Tardos coordinate of Arena 0 `ControlBusV5Wire::w_rat_direct_fp16` (`81 x 16 = 1_296`).
-pub const TARDOS_GRA_W_RAT_DIRECT_START: usize = 1_759;
-/// Exclusive end coordinate of `ControlBusV5Wire::w_rat_direct_fp16`.
-pub const TARDOS_GRA_W_RAT_DIRECT_END: usize = 3_055;
-/// Minimum active stage-target weight magnitude triggering Role B Tardos masking (`>= 1e-4`).
+/// Exclusive end coordinate of `ControlBusV5Wire::v_proto_fp16[*][49..65]`.
+pub const TARDOS_GRA_V_PROTO_END: usize = 784;
+/// First Role B Tardos coordinate of Arena 0 `ControlBusV5Wire::w_rat_direct_fp16[49..65][*]` (`16 x 16 = 256`).
+pub const TARDOS_GRA_W_RAT_DIRECT_START: usize = 784;
+/// Exclusive end coordinate of `ControlBusV5Wire::w_rat_direct_fp16[49..65][*]`.
+pub const TARDOS_GRA_W_RAT_DIRECT_END: usize = 1_040;
+/// Minimum active strip-gain weight magnitude triggering Role B Tardos masking (`>= 1e-4`).
 pub const TARDOS_ACTIVE_LATENT_MASK_THRESH: f32 = 1.0e-4;
 
 const _: () = assert!(TARDOS_FP16_SPANS[1].start_idx == TARDOS_GRA_V_PROTO_START);
-const _: () = assert!(TARDOS_FP16_SPANS[1].end_idx == TARDOS_GRA_V_PROTO_END);
-const _: () = assert!(TARDOS_FP16_SPANS[2].start_idx == TARDOS_GRA_W_RAT_DIRECT_START);
-const _: () = assert!(TARDOS_FP16_SPANS[2].end_idx == TARDOS_GRA_W_RAT_DIRECT_END);
+const _: () = assert!(TARDOS_FP16_SPANS[15].end_idx == TARDOS_GRA_V_PROTO_END);
+const _: () = assert!(TARDOS_FP16_SPANS[16].start_idx == TARDOS_GRA_W_RAT_DIRECT_START);
+const _: () = assert!(TARDOS_FP16_SPANS[16].end_idx == TARDOS_GRA_W_RAT_DIRECT_END);
 
 #[inline]
 const fn is_gra_stage_target_coord(idx: usize) -> bool {
     if idx >= TARDOS_GRA_V_PROTO_START && idx < TARDOS_GRA_V_PROTO_END {
-        let out_col = (idx - TARDOS_GRA_V_PROTO_START) % GRA_OUT_DELTA_DIM;
-        out_col < GRA_OFF_Z_HEAD
+        let linear_col = (idx - TARDOS_GRA_V_PROTO_START) % TARDOS_GRA_LINEAR_ROWS;
+        linear_col >= GRA_Z_HEAD_DIM
     } else if idx >= TARDOS_GRA_W_RAT_DIRECT_START && idx < TARDOS_GRA_W_RAT_DIRECT_END {
-        let out_row = (idx - TARDOS_GRA_W_RAT_DIRECT_START) / GRA_MAX_M;
-        out_row < GRA_OFF_Z_HEAD
+        let linear_row = (idx - TARDOS_GRA_W_RAT_DIRECT_START) / GRA_MAX_M;
+        linear_row >= GRA_Z_HEAD_DIM
     } else {
         false
     }
 }
 
-/// Masks Role B coordinates belonging to active nonzero `ControlBusV5Wire` stage-target weights
-/// (`|w_i| >= 1e-4` in `v_proto_fp16[*][0..49]` and `w_rat_direct_fp16[0..49][*]`) post codebook
-/// generation (`chips`, `accusation_weights`, and optional `envelopes`), preserving all linear
-/// readout (`w_ro_lr_f32`, `w_ro_head_fp16`), `T_dense`, `L_modal`, and `z_head` carriers.
+/// Masks Role B coordinates belonging to active nonzero `ControlBusV5Wire` `g_strip[0..8]`
+/// strip-gain weights (`|w_i| >= 1e-4` in `v_proto_fp16[*][57..65]` and
+/// `w_rat_direct_fp16[57..65][*]`) post codebook generation (`chips`, `accusation_weights`, and
+/// optional `envelopes`), preserving all linear readout (`w_ro_lr_f32`, `w_ro_head_fp16`),
+/// `T_dense`, `L_modal`, and `z_head[0..8]` carriers.
 pub fn mask_tardos_stage_latent_active_coords(
     master_arena: &[u8],
     codebook: &mut TardosCodebook7680,
@@ -102,10 +104,10 @@ mod tests {
     #[test]
     fn test_mask_tardos_stage_latent_active_coords_protects_active_gra_stage_targets() {
         let mut master = alloc::vec![0_u8; ARENA_TIER_BYTES[3]];
-        let idx_vproto_active = TARDOS_GRA_V_PROTO_START + 5; // col 5 < 49
-        let idx_vproto_zhead = TARDOS_GRA_V_PROTO_START + GRA_OFF_Z_HEAD; // col 49 (z_head)
-        let idx_wrat_active = TARDOS_GRA_W_RAT_DIRECT_START + 2 * GRA_MAX_M; // row 2 < 49
-        let idx_wrat_small = TARDOS_GRA_W_RAT_DIRECT_START + 3 * GRA_MAX_M; // below threshold
+        let idx_vproto_active = TARDOS_GRA_V_PROTO_START + GRA_Z_HEAD_DIM; // g_strip[0]
+        let idx_vproto_zhead = TARDOS_GRA_V_PROTO_START + 3; // z_head[3]
+        let idx_wrat_active = TARDOS_GRA_W_RAT_DIRECT_START + (GRA_Z_HEAD_DIM + 2) * GRA_MAX_M; // g_strip[2]
+        let idx_wrat_small = TARDOS_GRA_W_RAT_DIRECT_START + (GRA_Z_HEAD_DIM + 3) * GRA_MAX_M; // below threshold
         let idx_wro_head = 200; // strip_0.w_ro_head_fp16
 
         let master_len = master.len();

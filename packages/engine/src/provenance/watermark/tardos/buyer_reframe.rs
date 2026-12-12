@@ -372,7 +372,7 @@ mod tests {
         assert_eq!(view.verification_status, VerificationStatus::Unsigned);
         assert_eq!(
             TARDOS_FP16_SPANS.iter().map(|s| s.len()).sum::<usize>(),
-            5_583
+            3_568
         );
     }
 

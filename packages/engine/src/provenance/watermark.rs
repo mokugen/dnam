@@ -235,6 +235,80 @@ pub(crate) fn apply_z_head_so4_rotation(
     apply_z_head_so8_rotation(arena, &q8)
 }
 
+/// Deterministically derives an orthogonal matrix `Q in SO(8)` (`Q^T Q = I_8`, `det(Q) = +1`)
+/// from a 32-byte buyer seed as a product of 16 Givens plane rotations (zero `libm`).
+#[must_use]
+pub fn derive_so8_buyer_gauge(buyer_seed: &[u8; 32]) -> [[f32; 8]; 8] {
+    const PAIRS: [(usize, usize); 16] = [
+        (0, 1),
+        (2, 3),
+        (4, 5),
+        (6, 7),
+        (0, 2),
+        (1, 3),
+        (4, 6),
+        (5, 7),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+        (0, 7),
+        (1, 6),
+        (2, 5),
+        (3, 4),
+    ];
+    let mut msg_a = [0_u8; 52];
+    msg_a[..32].copy_from_slice(buyer_seed);
+    msg_a[32..52].copy_from_slice(b"dnam-so8-gauge-v5-a!");
+    let digest_a = super::sha256::sha256_digest(&msg_a);
+    let mut msg_b = msg_a;
+    msg_b[50] = b'b';
+    let digest_b = super::sha256::sha256_digest(&msg_b);
+
+    let mut q = [[0.0_f64; 8]; 8];
+    for i in 0..8 {
+        q[i][i] = 1.0;
+    }
+    for (idx, &(a, b)) in PAIRS.iter().enumerate() {
+        let src = if idx < 8 { &digest_a } else { &digest_b };
+        let off = (idx & 7) * 4;
+        let phase_word =
+            zerocopy::byteorder::little_endian::U32::read_from_prefix(&src[off..off + 4])
+                .map(|(w, _)| w.get())
+                .unwrap_or(0x1234_5679);
+        let (c, s) = super::preview_synth::unit_rotor_f64_from_q32(phase_word | 0x0400_0001);
+        for col in 0..8 {
+            let qa = q[a][col];
+            let qb = q[b][col];
+            q[a][col] = c * qa - s * qb;
+            q[b][col] = s * qa + c * qb;
+        }
+    }
+    let mut out = [[0.0_f32; 8]; 8];
+    for r in 0..8 {
+        for c in 0..8 {
+            out[r][c] = q[r][c] as f32;
+        }
+    }
+    out
+}
+
+/// Deterministically derives a `{-1.0, +1.0}^16` sign vector for `0.000000 ULP` `z_stage[0..16]`
+/// buyer gauging from a 32-byte buyer seed.
+#[must_use]
+pub fn derive_z_stage_sign_gauge_16(buyer_seed: &[u8; 32]) -> [f32; GRA_Z_STAGE_DIM] {
+    let mut msg = [0_u8; 52];
+    msg[..32].copy_from_slice(buyer_seed);
+    msg[32..52].copy_from_slice(b"dnam-zstage-sign-v5!");
+    let digest = super::sha256::sha256_digest(&msg);
+    let mut out = [1.0_f32; GRA_Z_STAGE_DIM];
+    for (i, dst) in out.iter_mut().enumerate() {
+        let bit = (digest[i >> 3] >> (i & 7)) & 1;
+        *dst = if bit != 0 { -1.0 } else { 1.0 };
+    }
+    out
+}
+
 /// Applies an exact `0.000000 ULP` diagonal sign gauge `s_stage[0..16] in {-1, +1}` across
 /// `ControlBusV5Wire` `z_stage[0..16]` outputs (`v_proto_fp16`, `w_rat_direct_fp16`, `dyn_to_out_fp16`)
 /// paired with inverse signs on every retained strip's cold `z_stage_*` weights.
@@ -541,5 +615,34 @@ mod tests {
             z_unrot > 15.0,
             "Q_buyer^T Tardos Z-score too low: {z_unrot:.2}"
         );
+
+        // Verify SO(8) derivation orthogonality + SO(8) unrotation + z_stage sign gauge roundtrip.
+        let q8 = derive_so8_buyer_gauge(&[0x55_u8; 32]);
+        for r in 0..8 {
+            for c in 0..8 {
+                let mut dot = 0.0_f64;
+                for k in 0..8 {
+                    dot += f64::from(q8[k][r]) * f64::from(q8[k][c]);
+                }
+                let expected = if r == c { 1.0 } else { 0.0 };
+                assert!(
+                    (dot - expected).abs() < 1.0e-5,
+                    "SO(8) Q^T Q[{r}][{c}]={dot}"
+                );
+            }
+        }
+        let mut rotated8 = b1.clone();
+        apply_so8_buyer_gauge_watermark(&mut rotated8, &[1.0; 32], &q8).unwrap();
+        let z_unrot8 =
+            score_tardos_watermark_7680_with_so8_gauge(&master, &rotated8, &c1, &q8).unwrap();
+        assert!(
+            z_unrot8 > 15.0,
+            "SO(8) Q_buyer^T Tardos Z-score too low: {z_unrot8:.2}"
+        );
+        let z_signs = derive_z_stage_sign_gauge_16(&[0x55_u8; 32]);
+        let mut z_signed = master.clone();
+        apply_z_stage_sign_gauge(&mut z_signed, &z_signs).unwrap();
+        apply_z_stage_sign_gauge(&mut z_signed, &z_signs).unwrap();
+        assert_eq!(z_signed, master);
     }
 }
