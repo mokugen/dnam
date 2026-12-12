@@ -85,7 +85,9 @@ It evaluates CoreOversampler (`RenderMode::Live` 2× 31-tap `HB31_LIVE` PDC 16/1
 
 The dnam-engine crate wraps SonaVm over `extract_dnam_bin(bytes)` as the outer `HostShellPatchbay` (4CM/WDW with `s_cab` partition, S_router, `ReturnAligner` + `ParallelAlignLine` driven by `vm.latency_samples()` at 1× host rate, post-VM `ms_width`, and `render_offline_bounce` parity).
 
-It also provides the v5.0 .dnam / .dnam-seal / .dnam-prev shell, SPSC host, suite-agile PQC `CryptoProvider` (pure-Rust `libcrux-ml-kem`, `libcrux-ml-dsa`, `slh-dsa`, `p384`, `sha3`, and `chacha20poly1305` under no_std + alloc + zeroize, wasm32-clean, zero C/OpenSSL FFI, zero 256-bit ECC crates), `sona_gauge.rs` watermarker (REQ-8.5), and C-ABI boundary.
+It also provides the v5.0 .dnam / .dnam-seal / .dnam-prev shell, SPSC host, `sona_gauge.rs` watermarker (REQ-8.5), and C-ABI boundary, enforcing `#![forbid(unsafe_code)]` across its suite-agile PQC `CryptoProvider`.
+
+That provider wires the pure-Rust RustCrypto suite (`ml-kem`, `ml-dsa`, `slh-dsa`, `p384`, `sha3`, `sha2`, and `chacha20poly1305`) under no_std + alloc + zeroize, staying wasm32-clean with zero C/OpenSSL FFI and zero 256-bit ECC crates.
 
 It forbids dependencies on `dnam-train`, `dnam-capture`, `dnam-fixtures`, or trainer math backends, exposing zero clean-path crossovers, host freeze methods, or string heuristics.
 
