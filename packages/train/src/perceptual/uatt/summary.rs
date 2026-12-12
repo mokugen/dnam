@@ -11,6 +11,8 @@ use crate::perceptual::erblet::{N_ERB_BANDS, dnpr_erb_bin_index};
 use crate::perceptual::uatt::domains::UattDomainMetrics;
 
 pub use monotone::{
+    JND_ARTIFACTS_DB, JND_CREST_ERR_DB, JND_DYN_ENV_DB, JND_HARM_FINE_DB, JND_PHASE_LOCK_DB,
+    JND_SKEW_AMP_ERR, JND_SKEW_SLOPE_ERR, JND_SPIN_2D_DB, JND_TONE_LTAS_DB, JND_TONE_ZMAX_DB,
     MONOTONE_PAIR_ROUNDING_TOL, check_uatt_adjacent_monotone, is_uatt_pair_monotone,
 };
 

@@ -260,9 +260,7 @@ mod tests {
         let (_, tb, _) =
             super::super::helpers::re_eval(&mut teacher, &in_l, &in_r, &in_l, &in_r, 64, cfg)
                 .unwrap();
-        let tgt_l: Vec<f64> = (0..n)
-            .map(|i| tb.renders[3].0[i] + 0.14 * (3.5 * in_l[i]).tanh())
-            .collect();
+        let tgt_l: Vec<f64> = (0..n).map(|i| 1.35 * (tb.renders[0].0[i] / 0.60)).collect();
         let tgt_r = tgt_l.clone();
 
         let cert_unconv =
