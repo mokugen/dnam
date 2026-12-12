@@ -32,12 +32,18 @@ pub use eval::{
 };
 
 pub use gra::{
-    Gra3kTrajectoryOutput, GraDynGateParamsF64, GraDynamicTapeF64, GraGradsF64, GraParamsF64,
-    GraParamsStorageF64, GraStaticTapeF64, GraStationaryOutput, StripCtrlGradsF64,
-    apply_gra_81_ctrl_latch_into, build_3khz_microchunk_schedule_81, eval_gra_dynamic_forward_f64,
-    eval_gra_dynamic_reverse_f64, eval_gra_static_forward_f64, eval_gra_static_reverse_f64,
-    eval_v5_gra_3khz_trajectory_forward, eval_v5_gra_3khz_trajectory_uatt_and_grads,
-    eval_v5_gra_stationary_uatt_and_grads, fill_xi_from_controls_f64, pullback_gra_81_ctrl_latch,
+    ANCHOR_CO_TRAIN_MAX_K, ANCHOR_CO_TRAIN_MIN_K, AnchorCoTrainConfig, AnchorCoTrainResult,
+    Gra3kTrajectoryOutput, GraControlStem, GraDynGateParamsF64, GraDynamicTapeF64, GraGradsF64,
+    GraParamsF64, GraParamsStorageF64, GraStaticTapeF64, GraStationaryOutput, GraTrainConfig,
+    GraTrainResult, STEM_DIV_WEIGHT_BASE, STEM_DIV_WEIGHT_KAPPA, StripCtrlGradsF64,
+    apply_gra_81_ctrl_latch_into, build_3khz_microchunk_schedule_81, build_panama_rows_from_gra_81,
+    compute_audio_only_stem_uatt_weights, decode_sweep_knots_to_3khz_ticks,
+    eval_gra_dynamic_forward_f64, eval_gra_dynamic_reverse_f64, eval_gra_static_forward_f64,
+    eval_gra_static_reverse_f64, eval_v5_gra_3khz_trajectory_forward,
+    eval_v5_gra_3khz_trajectory_uatt_and_grads, eval_v5_gra_stationary_uatt_and_grads,
+    fill_xi_from_controls_f64, pullback_gra_81_ctrl_latch, run_anchor_co_training,
+    seed_strip_ctrl_modulation_basis, select_max_divergence_anchor_stems,
+    train_gra_hypernetwork_end_to_end,
 };
 pub use model::{
     DEFAULT_LOG2_FC_1KHZ, L_MODAL_BIQUADS_PER_TIER, LModalBiquadF64, MAX_LOG2_FC_HZ,

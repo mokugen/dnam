@@ -3,8 +3,11 @@
 //! adjoints, and `ControlBusV5Wire` lossless round-trip (`ADR-0030`, `REQ-5.6`,
 //! `ref[dsp.ctrl.gra.rational-and-entmax]`, `ref[train.pipeline.control-projection-fit]`).
 
+pub mod anchor;
 pub mod ctrl_latch;
 pub mod forward_bwd;
+mod packing;
+pub mod trainer;
 pub mod trajectory;
 
 use dnam_kernels::{SONA_V5_CELLS_PER_STRIP, SONA_V5_FEATURES_PER_STRIP, SONA_V5_STAGES_L};
@@ -21,6 +24,12 @@ use crate::control::gra_bibo::{
 use crate::error::TrainError;
 use crate::solver::model::SONA_V5_MODEL_MAX_STACK_BYTES;
 
+pub use anchor::{
+    ANCHOR_CO_TRAIN_MAX_K, ANCHOR_CO_TRAIN_MIN_K, AnchorCoTrainConfig, AnchorCoTrainResult,
+    GraControlStem, STEM_DIV_WEIGHT_BASE, STEM_DIV_WEIGHT_KAPPA, build_panama_rows_from_gra_81,
+    compute_audio_only_stem_uatt_weights, decode_sweep_knots_to_3khz_ticks, run_anchor_co_training,
+    seed_strip_ctrl_modulation_basis, select_max_divergence_anchor_stems,
+};
 pub use ctrl_latch::{
     apply_gra_81_ctrl_latch_into, build_3khz_microchunk_schedule_81, pullback_gra_81_ctrl_latch,
 };
@@ -29,6 +38,7 @@ pub use forward_bwd::{
     eval_gra_dynamic_reverse_f64, eval_gra_static_forward_f64, eval_gra_static_reverse_f64,
     fill_xi_from_controls_f64,
 };
+pub use trainer::{GraTrainConfig, GraTrainResult, train_gra_hypernetwork_end_to_end};
 pub use trajectory::{
     Gra3kTrajectoryOutput, GraStationaryOutput, eval_v5_gra_3khz_trajectory_forward,
     eval_v5_gra_3khz_trajectory_uatt_and_grads, eval_v5_gra_stationary_uatt_and_grads,
