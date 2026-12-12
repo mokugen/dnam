@@ -65,20 +65,24 @@ pub const SONA_V5_T_SPARSE_ER_TAPS: [usize; SONA_V5_TIER_COUNT] = [8, 16, 24, 32
 /// Pooled `T_sparse_Mod` delay quad counts per tier `[Lite, Full, Pro, Ultra]` (`1..=4`).
 pub const SONA_V5_T_MOD_QUADS: [usize; SONA_V5_TIER_COUNT] = [1, 2, 3, 4];
 
-/// Exact integer `Live 2x` (`HB31_LIVE` `15` + 4-`S` core `1`) `PDC` in `1x` host samples (`16`).
-pub const SONA_V5_LIVE_2X_PDC: usize = 16;
+/// Exact integer `Live 2x` (`HB31_LIVE` up `7.5` + 4-`S` core `1.0` + `DECIM47_LIVE` down `11.5`)
+/// `PDC` in `1x` host samples (`20`).
+pub const SONA_V5_LIVE_2X_PDC: usize = 20;
 
-/// Exact integer `Master 4x` (`HB63 + z^-1@2x + HB23` `37` + 4-`S` core `1`) `PDC` in `1x` host samples (`38`).
+/// Exact integer `Master 4x` (`HB63 + z^-1@2x + HB23` up + 4-`S` core `1` + `HB23 + DECIM63_MASTER`
+/// down) `PDC` in `1x` host samples (`38`).
 pub const SONA_V5_MASTER_4X_PDC: usize = 38;
 
-/// Exact integer `Master 2x` (`176.4/192 kHz`: `HB63` `31` + 4-`S` core `1`) `PDC` in `1x` host samples (`32`).
+/// Exact integer `Master 2x` (`176.4/192 kHz`: `HB63` up `15.5` + 4-`S` core `1.0` +
+/// `DECIM63_MASTER` down `15.5`) `PDC` in `1x` host samples (`32`).
 pub const SONA_V5_MASTER_2X_PDC: usize = 32;
 
-/// Exact integer `1x` bypass (`352.8..384 kHz`: 4-`S` core `4 * 0.5`) `PDC` in `1x` host samples (`2`).
-pub const SONA_V5_BYPASS_1X_PDC: usize = 2;
+/// Exact integer `1x` bypass (`352.8..384 kHz`: 4-`S` core `2.0` + `SHARP3` `1.0`) `PDC` in `1x`
+/// host samples (`3`).
+pub const SONA_V5_BYPASS_1X_PDC: usize = 3;
 
-/// Active-hot L1D working-set bytes per tier `[Lite, Full, Pro, Ultra]` (`3,904..19,008 B`).
-pub const SONA_V5_HOT_L1D_BYTES: [usize; SONA_V5_TIER_COUNT] = [3_904, 6_400, 11_008, 19_008];
+/// Active-hot L1D working-set bytes per tier `[Lite, Full, Pro, Ultra]` (`4,032..19,136 B`).
+pub const SONA_V5_HOT_L1D_BYTES: [usize; SONA_V5_TIER_COUNT] = [4_032, 6_528, 11_136, 19_136];
 
 /// Active-hot L1D ceiling bytes per tier `[Lite, Full, Pro, Ultra]` (`4,608..32,768 B`).
 pub const SONA_V5_HOT_L1D_CEILINGS: [usize; SONA_V5_TIER_COUNT] = [4_608, 8_192, 16_384, 32_768];
@@ -97,7 +101,7 @@ pub struct SonaV5TierSpec {
     pub t_sparse_er_taps: usize,
     /// Active pooled `T_sparse_Mod` delay quads (`1, 2, 3, 4`).
     pub t_mod_quads: usize,
-    /// Active-hot L1D footprint in bytes (`3,904 / 6,400 / 11,008 / 19,008`).
+    /// Active-hot L1D footprint in bytes (`4,032 / 6,528 / 11,136 / 19,136`).
     pub hot_l1d_bytes: usize,
     /// Normative active-hot L1D ceiling in bytes (`4,608 / 8,192 / 16,384 / 32,768`).
     pub hot_l1d_ceiling_bytes: usize,
@@ -148,16 +152,16 @@ impl SonaV5TierSpec {
     }
 }
 
-/// `SONA v5.0` `Lite` tier specification (`1` strip = `8` stereo lanes, `26` `VarPro` cols, `3,904 B` L1D).
+/// `SONA v5.0` `Lite` tier specification (`1` strip = `8` stereo lanes, `26` `VarPro` cols, `4,032 B` L1D).
 pub const LITE_V5_SPEC: SonaV5TierSpec = SonaV5TierSpec::for_tier(0);
 
-/// `SONA v5.0` `Full` tier specification (`2` strips = `16` stereo lanes, `50` `VarPro` cols, `6,400 B` L1D).
+/// `SONA v5.0` `Full` tier specification (`2` strips = `16` stereo lanes, `50` `VarPro` cols, `6,528 B` L1D).
 pub const FULL_V5_SPEC: SonaV5TierSpec = SonaV5TierSpec::for_tier(1);
 
-/// `SONA v5.0` `Pro` tier specification (`4` strips = `32` stereo lanes, `98` `VarPro` cols, `11,008 B` L1D).
+/// `SONA v5.0` `Pro` tier specification (`4` strips = `32` stereo lanes, `98` `VarPro` cols, `11,136 B` L1D).
 pub const PRO_V5_SPEC: SonaV5TierSpec = SonaV5TierSpec::for_tier(2);
 
-/// `SONA v5.0` `Ultra` tier specification (`8` strips = `64` stereo lanes, `194` `VarPro` cols, `19,008 B` L1D).
+/// `SONA v5.0` `Ultra` tier specification (`8` strips = `64` stereo lanes, `194` `VarPro` cols, `19,136 B` L1D).
 pub const ULTRA_V5_SPEC: SonaV5TierSpec = SonaV5TierSpec::for_tier(3);
 
 /// Verifies strict `SONA v5.0` Matryoshka prefix monotonicity `lo ⊂ hi`.
@@ -188,10 +192,10 @@ const _: () = assert!(SONA_V5_VARPRO_COLUMNS[0] == 26);
 const _: () = assert!(SONA_V5_VARPRO_COLUMNS[1] == 50);
 const _: () = assert!(SONA_V5_VARPRO_COLUMNS[2] == 98);
 const _: () = assert!(SONA_V5_VARPRO_COLUMNS[3] == 194);
-const _: () = assert!(SONA_V5_LIVE_2X_PDC == 16);
+const _: () = assert!(SONA_V5_LIVE_2X_PDC == 20);
 const _: () = assert!(SONA_V5_MASTER_4X_PDC == 38);
 const _: () = assert!(SONA_V5_MASTER_2X_PDC == 32);
-const _: () = assert!(SONA_V5_BYPASS_1X_PDC == 2);
+const _: () = assert!(SONA_V5_BYPASS_1X_PDC == 3);
 const _: () = assert!(LITE_V5_SPEC.hot_l1d_bytes * 16 <= 65_536);
 const _: () = assert!(LITE_V5_SPEC.hot_l1d_bytes % 64 == 0);
 const _: () = assert!(FULL_V5_SPEC.hot_l1d_bytes % 64 == 0);
@@ -230,9 +234,9 @@ mod tests {
                 assert!(!is_v5_matryoshka_monotonic(&specs[i + 1], &specs[i]));
             }
         }
-        assert_eq!(SONA_V5_LIVE_2X_PDC, 16);
+        assert_eq!(SONA_V5_LIVE_2X_PDC, 20);
         assert_eq!(SONA_V5_MASTER_4X_PDC, 38);
         assert_eq!(SONA_V5_MASTER_2X_PDC, 32);
-        assert_eq!(SONA_V5_BYPASS_1X_PDC, 2);
+        assert_eq!(SONA_V5_BYPASS_1X_PDC, 3);
     }
 }

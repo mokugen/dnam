@@ -121,18 +121,34 @@ pub fn step_strip_v5_stereo8<S: StereoVec8>(
     let l4_ro_l = dot12_fixed_tree(lp4_l, bp4_l, hp4_l, &params.w_ro[0], 12);
     let l4_ro_r = dot12_fixed_tree(lp4_r, bp4_r, hp4_r, &params.w_ro[1], 12);
 
-    // Exact integer shift on L_2 pre-contracted readout: z^-1 @ 1x/2x, z^-2 @ Master 4x.
-    let l2_delayed = match mode {
-        StripCoreMode::Master4x => state.l2_ro_delay[1],
-        StripCoreMode::Bypass1x | StripCoreMode::Live2x => state.l2_ro_delay[0],
+    // Binomial sinc-matched alignment on L_2 readout:
+    // - 1x / Live 2x: 0.25 * (l2[m] + 2 * l2[m - 1] + l2[m - 2]) matches cos^2 droop of S_2, S_3.
+    // - Master 4x:    [1, 4, 6, 4, 1] / 16 matches cos^4 droop of Box2(S_2), Box2(S_3).
+    let d0 = state.l2_ro_delay[0];
+    let d1 = state.l2_ro_delay[1];
+    let l2_aligned = match (mode, master_box2) {
+        (StripCoreMode::Master4x, Some(b2)) => {
+            let d2 = b2.l2_ro_delay_ext[0];
+            let d3 = b2.l2_ro_delay_ext[1];
+            b2.l2_ro_delay_ext[1] = d2;
+            b2.l2_ro_delay_ext[0] = d1;
+            [
+                0.0625 * ((l2_ro_curr[0] + d3[0]) + 4.0 * (d0[0] + d2[0]) + 6.0 * d1[0]),
+                0.0625 * ((l2_ro_curr[1] + d3[1]) + 4.0 * (d0[1] + d2[1]) + 6.0 * d1[1]),
+            ]
+        }
+        _ => [
+            0.25 * ((l2_ro_curr[0] + d1[0]) + 2.0 * d0[0]),
+            0.25 * ((l2_ro_curr[1] + d1[1]) + 2.0 * d0[1]),
+        ],
     };
-    state.l2_ro_delay[1] = state.l2_ro_delay[0];
+    state.l2_ro_delay[1] = d0;
     state.l2_ro_delay[0] = l2_ro_curr;
 
     let g = canonicalize_zero_f32_bits(params.g_strip);
     let out = [
-        canonicalize_zero_f32_bits(g * (l2_delayed[0] + l4_ro_l)),
-        canonicalize_zero_f32_bits(g * (l2_delayed[1] + l4_ro_r)),
+        canonicalize_zero_f32_bits(g * (l2_aligned[0] + l4_ro_l)),
+        canonicalize_zero_f32_bits(g * (l2_aligned[1] + l4_ro_r)),
     ];
     StripStepOutStereo8 {
         out,
@@ -213,16 +229,24 @@ pub fn step_strip_v5_mono4<V: KernelVec4>(
     );
     let l4_ro = dot12_fixed_tree(l4_out.lp, l4_out.bp, l4_out.hp, &params.w_ro[0], 12);
 
-    let l2_delayed = match mode {
-        StripCoreMode::Master4x => state.l2_ro_delay[1],
-        StripCoreMode::Bypass1x | StripCoreMode::Live2x => state.l2_ro_delay[0],
+    let d0 = state.l2_ro_delay[0];
+    let d1 = state.l2_ro_delay[1];
+    let l2_aligned = match (mode, master_box2) {
+        (StripCoreMode::Master4x, Some(b2)) => {
+            let d2 = b2.l2_ro_delay_ext[0];
+            let d3 = b2.l2_ro_delay_ext[1];
+            b2.l2_ro_delay_ext[1] = d2;
+            b2.l2_ro_delay_ext[0] = d1;
+            0.0625 * ((l2_ro_curr + d3) + 4.0 * (d0 + d2) + 6.0 * d1)
+        }
+        _ => 0.25 * ((l2_ro_curr + d1) + 2.0 * d0),
     };
-    state.l2_ro_delay[1] = state.l2_ro_delay[0];
+    state.l2_ro_delay[1] = d0;
     state.l2_ro_delay[0] = l2_ro_curr;
 
     let g = canonicalize_zero_f32_bits(params.g_strip);
     StripStepOutMono4 {
-        out: canonicalize_zero_f32_bits(g * (l2_delayed + l4_ro)),
+        out: canonicalize_zero_f32_bits(g * (l2_aligned + l4_ro)),
         s1_out,
         d0_env,
     }
@@ -332,10 +356,14 @@ pub fn run_strip_v5_chunk_mono4_d0_sum<V: KernelVec4, const M: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::simd::{
+        DECIM47_TABLE_COUNT, decim47_live_table_index, decim63_master_table_index,
+        os_rate_bracket_from_sr_hz, sharp3_table_index,
+    };
     use crate::simd::{GpuVec4, InterleavedStereo8, UnifiedLogKneeVcaParams};
     use crate::sona_core::os2x_hbfir::{
-        HbFir23Downsampler2Ch, HbFir23UpsamplerStereo, HbFir31Downsampler2Ch,
-        HbFir31UpsamplerStereo, HbFir63Downsampler2Ch, HbFir63UpsamplerStereo,
+        Decim47Downsampler2Ch, Decim63Downsampler2Ch, HbFir23Downsampler2Ch,
+        HbFir23UpsamplerStereo, HbFir31UpsamplerStereo, HbFir63UpsamplerStereo, Sharpener3Stereo,
     };
     use crate::sona_core::strip::dyn_d::{DynDParams4, UnifiedLogKneeVcaParamsVec4};
     use crate::sona_core::strip::mix_m::MixMParams;
@@ -369,11 +397,12 @@ mod tests {
         let mut st = StripHotStateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
         let mut b2 = StripMasterBox2StateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
         let mut up31 = HbFir31UpsamplerStereo::new();
-        let mut dn31 = HbFir31Downsampler2Ch::new();
+        let mut dn47 = Decim47Downsampler2Ch::new();
         let mut up63 = HbFir63UpsamplerStereo::new();
         let mut up23 = HbFir23UpsamplerStereo::new();
         let mut dn23 = HbFir23Downsampler2Ch::new();
-        let mut dn63 = HbFir63Downsampler2Ch::new();
+        let mut dn63 = Decim63Downsampler2Ch::new();
+        let mut sharp3 = Sharpener3Stereo::new();
         let mut z1_2x = [0.0_f32; 2];
 
         let mut re = 0.0_f64;
@@ -382,7 +411,7 @@ mod tests {
             let x = amp * (omega * (m as f64)).cos() as f32;
             let y_lr = match mode {
                 StripCoreMode::Bypass1x => {
-                    step_strip_v5_stereo8(
+                    let y = step_strip_v5_stereo8(
                         [x, x],
                         InterleavedStereo8::zero(),
                         InterleavedStereo8::zero(),
@@ -391,7 +420,8 @@ mod tests {
                         None,
                         &params,
                     )
-                    .out
+                    .out;
+                    sharp3.step_with_table(y, 1)
                 }
                 StripCoreMode::Live2x => {
                     let subs = up31.step([x, x]);
@@ -415,7 +445,7 @@ mod tests {
                         &params,
                     )
                     .out;
-                    dn31.step(o0, o1)
+                    dn47.step_with_table(o0, o1, 1)
                 }
                 StripCoreMode::Master4x => {
                     let s2 = up63.step([x, x]);
@@ -442,7 +472,7 @@ mod tests {
                     let o3 = step4(s4_b[1]);
                     let d2_out0 = dn23.step(o0, o1);
                     let d2_out1 = dn23.step(o2, o3);
-                    dn63.step(d2_out0, d2_out1)
+                    dn63.step_with_table(d2_out0, d2_out1, 1)
                 }
             };
             if m >= 2 * n {
@@ -478,6 +508,200 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    fn measure_strip_tone_gain_db(
+        is_master: bool,
+        host_sr_hz: f32,
+        freq_hz: f32,
+        lin_mix: f32,
+        use_l2: bool,
+    ) -> f64 {
+        let mut params = StripParamsV5::<GpuVec4>::identity_bypass();
+        // AlgADAA1 small-signal slope is 1.5 * drive; drive = 2/3 gives exact 0 dB unity slope
+        // so L_2, L_4, and all lin_mix in [0, 1] share identical 0.000 dB small-signal gain.
+        for c in 0..4 {
+            params.cells[c].s.drive = GpuVec4::splat(2.0 / 3.0);
+            params.cells[c].s.lin_mix = GpuVec4::splat(lin_mix);
+        }
+        if use_l2 {
+            params.w_ro = [[0.0; 24]; 2];
+            params.w_ro[0][0] = 1.0;
+            params.w_ro[0][4] = 2.0;
+            params.w_ro[0][8] = 1.0;
+            params.w_ro[1] = params.w_ro[0];
+        }
+        let bracket = os_rate_bracket_from_sr_hz(host_sr_hz);
+        let live_tbl = decim47_live_table_index(bracket).min(DECIM47_TABLE_COUNT - 1);
+        let master_tbl = decim63_master_table_index(bracket);
+        let sharp_tbl = sharp3_table_index(bracket);
+
+        let mut st = StripHotStateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
+        let mut b2 = StripMasterBox2StateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
+        let mut up31 = HbFir31UpsamplerStereo::new();
+        let mut dn47 = Decim47Downsampler2Ch::new();
+        let mut up63 = HbFir63UpsamplerStereo::new();
+        let mut up23 = HbFir23UpsamplerStereo::new();
+        let mut dn23 = HbFir23Downsampler2Ch::new();
+        let mut dn63 = Decim63Downsampler2Ch::new();
+        let mut sharp3 = Sharpener3Stereo::new();
+        let mut z1_2x = [0.0_f32; 2];
+
+        let warmup = 192_usize;
+        let meas = 1024_usize;
+        let k_bin = (f64::from(freq_hz) * (meas as f64) / f64::from(host_sr_hz))
+            .floor()
+            .max(1.0);
+        let omega = 2.0 * core::f64::consts::PI * k_bin / (meas as f64);
+        let amp = 1.0e-3_f32;
+        let mut re = 0.0_f64;
+        let mut im = 0.0_f64;
+        for m in 0..(warmup + meas) {
+            let x = amp * (omega * (m as f64)).cos() as f32;
+            let y_lr = if host_sr_hz >= 300_000.0 {
+                let y = step_strip_v5_stereo8(
+                    [x, x],
+                    InterleavedStereo8::zero(),
+                    InterleavedStereo8::zero(),
+                    StripCoreMode::Bypass1x,
+                    &mut st,
+                    None,
+                    &params,
+                )
+                .out;
+                sharp3.step_with_table(y, sharp_tbl)
+            } else if !is_master {
+                let subs = up31.step([x, x]);
+                let o0 = step_strip_v5_stereo8(
+                    subs[0],
+                    InterleavedStereo8::zero(),
+                    InterleavedStereo8::zero(),
+                    StripCoreMode::Live2x,
+                    &mut st,
+                    None,
+                    &params,
+                )
+                .out;
+                let o1 = step_strip_v5_stereo8(
+                    subs[1],
+                    InterleavedStereo8::zero(),
+                    InterleavedStereo8::zero(),
+                    StripCoreMode::Live2x,
+                    &mut st,
+                    None,
+                    &params,
+                )
+                .out;
+                dn47.step_with_table(o0, o1, live_tbl)
+            } else if host_sr_hz <= 100_000.0 {
+                let s2 = up63.step([x, x]);
+                let d2_0 = z1_2x;
+                let d2_1 = s2[0];
+                z1_2x = s2[1];
+                let s4_a = up23.step(d2_0);
+                let s4_b = up23.step(d2_1);
+                let mut step4 = |sub: [f32; 2]| {
+                    step_strip_v5_stereo8(
+                        sub,
+                        InterleavedStereo8::zero(),
+                        InterleavedStereo8::zero(),
+                        StripCoreMode::Master4x,
+                        &mut st,
+                        Some(&mut b2),
+                        &params,
+                    )
+                    .out
+                };
+                let o0 = step4(s4_a[0]);
+                let o1 = step4(s4_a[1]);
+                let o2 = step4(s4_b[0]);
+                let o3 = step4(s4_b[1]);
+                dn63.step_with_table(dn23.step(o0, o1), dn23.step(o2, o3), master_tbl)
+            } else {
+                let s2 = up63.step([x, x]);
+                let o0 = step_strip_v5_stereo8(
+                    s2[0],
+                    InterleavedStereo8::zero(),
+                    InterleavedStereo8::zero(),
+                    StripCoreMode::Live2x,
+                    &mut st,
+                    None,
+                    &params,
+                )
+                .out;
+                let o1 = step_strip_v5_stereo8(
+                    s2[1],
+                    InterleavedStereo8::zero(),
+                    InterleavedStereo8::zero(),
+                    StripCoreMode::Live2x,
+                    &mut st,
+                    None,
+                    &params,
+                )
+                .out;
+                dn63.step_with_table(o0, o1, master_tbl)
+            };
+            if m >= warmup {
+                let ang = omega * (m as f64);
+                re += f64::from(y_lr[0]) * ang.cos();
+                im -= f64::from(y_lr[0]) * ang.sin();
+            }
+        }
+        let mag = (2.0 * re.hypot(im)) / ((meas as f64) * f64::from(amp));
+        20.0 * mag.log10()
+    }
+
+    /// verify[arch.bounce.oversampling]
+    /// verify[dsp.op-n.polyadaa.linear-residual]
+    #[test]
+    fn test_active_strip_single_weight_multirate_passband_parity_under_0_06_db() {
+        let rates = [
+            44_100.0_f32,
+            48_000.0,
+            88_200.0,
+            96_000.0,
+            176_400.0,
+            192_000.0,
+            352_800.0,
+            384_000.0,
+        ];
+        let freqs = [1_000.0_f32, 8_000.0, 14_000.0, 18_000.0, 19_500.0, 20_000.0];
+        for &freq in &freqs {
+            let mut min_db = f64::INFINITY;
+            let mut max_db = f64::NEG_INFINITY;
+            for &sr in &rates {
+                for &is_master in &[false, true] {
+                    let g_l4_lin0 = measure_strip_tone_gain_db(is_master, sr, freq, 0.0, false);
+                    let g_l4_lin05 = measure_strip_tone_gain_db(is_master, sr, freq, 0.5, false);
+                    let g_l4_lin1 = measure_strip_tone_gain_db(is_master, sr, freq, 1.0, false);
+                    let g_l2_lin0 = measure_strip_tone_gain_db(is_master, sr, freq, 0.0, true);
+                    let g_l2_lin1 = measure_strip_tone_gain_db(is_master, sr, freq, 1.0, true);
+                    assert!(
+                        (g_l4_lin0 - g_l4_lin1).abs() < 0.005
+                            && (g_l4_lin0 - g_l4_lin05).abs() < 0.005,
+                        "lin_mix mismatch sr={sr} master={is_master} f={freq}: {g_l4_lin0:.4} vs {g_l4_lin05:.4} vs {g_l4_lin1:.4}"
+                    );
+                    assert!(
+                        (g_l4_lin0 - g_l2_lin0).abs() < 0.005
+                            && (g_l4_lin1 - g_l2_lin1).abs() < 0.005,
+                        "L2 vs L4 mismatch sr={sr} master={is_master} f={freq}: L4={g_l4_lin0:.4} L2={g_l2_lin0:.4}"
+                    );
+                    for g in [g_l4_lin0, g_l4_lin05, g_l4_lin1, g_l2_lin0, g_l2_lin1] {
+                        assert!(
+                            g.abs() < 0.035,
+                            "passband flatness exceeded 0.035 dB sr={sr} master={is_master} f={freq}: {g:.4} dB"
+                        );
+                        min_db = min_db.min(g);
+                        max_db = max_db.max(g);
+                    }
+                }
+            }
+            assert!(
+                (max_db - min_db) < 0.055,
+                "pairwise multirate delta at {freq} Hz exceeded 0.055 dB: {:.5} dB",
+                max_db - min_db
+            );
         }
     }
 

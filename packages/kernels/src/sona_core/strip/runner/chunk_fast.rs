@@ -33,7 +33,7 @@ use super::types::{
     StripCoreMode, StripHotStateStereo8, StripMasterBox2StateStereo8, StripParamsV5,
     project_ms_strip_input_stereo8,
 };
-use linear_l::{run_cell_l_folded_stereo8, run_l4_readout_stereo8};
+use linear_l::{L4ReadoutInputs, run_cell_l_folded_stereo8, run_l4_readout_stereo8};
 
 #[inline(always)]
 fn run_cell_m_stereo8<S: StereoVec8, const M: usize>(x_buf: &mut [S; M], params: &MixMParams) {
@@ -255,6 +255,7 @@ fn run_cell_s_stereo8<S: StereoVec8, const M: usize>(
     let zero_h = S::Half::zero();
     let one_h = S::Half::splat(1.0);
     let half = S::splat(0.5);
+    let quarter = S::splat(0.25);
     let rail = S::splat(SHAPE_S_SAFETY_RAIL);
     let neg_rail = S::splat(-SHAPE_S_SAFETY_RAIL);
 
@@ -282,10 +283,13 @@ fn run_cell_s_stereo8<S: StereoVec8, const M: usize>(
     }
 
     let mut prev_ep = prepare_alg_adaa1_endpoint_stereo8(*adaa_prev_slot);
-    let mut nonlin_prev = if let Some(b2) = box2_slot.as_deref() {
-        b2.nonlin_prev.flush_recursive_state()
+    let (mut nonlin_prev, mut d_prev2) = if let Some(b2) = box2_slot.as_deref() {
+        (
+            b2.nonlin_prev.flush_recursive_state(),
+            b2.d_prev2.flush_recursive_state().clamp(neg_rail, rail),
+        )
     } else {
-        S::zero()
+        (S::zero(), S::zero())
     };
 
     let mut m = 0_usize;
@@ -309,13 +313,15 @@ fn run_cell_s_stereo8<S: StereoVec8, const M: usize>(
             let box2_1 = nonlin1.add(nl0_flushed).mul(half);
             nonlin_prev = nonlin1.flush_recursive_state();
 
+            let d_al0 = d_c0.add(d_prev2).add(d_prev.add(d_prev)).mul(quarter);
+            let d_al1 = d_c1.add(d_prev).add(d_c0.add(d_c0)).mul(quarter);
             x_buf[m] = box2_0
                 .mul_half(one_m_lin_h)
-                .fma_half(p.lin_mix, d_prev)
+                .fma_half(p.lin_mix, d_al0)
                 .flush_recursive_state();
             x_buf[m + 1] = box2_1
                 .mul_half(one_m_lin_h)
-                .fma_half(p.lin_mix, d_c0)
+                .fma_half(p.lin_mix, d_al1)
                 .flush_recursive_state();
         } else {
             let d_al0 = d_c0.add(d_prev).mul(half);
@@ -330,6 +336,7 @@ fn run_cell_s_stereo8<S: StereoVec8, const M: usize>(
                 .flush_recursive_state();
         }
         prev_ep = ep1;
+        d_prev2 = d_c0;
         d_prev = d_c1;
         m += 2;
     }
@@ -344,9 +351,10 @@ fn run_cell_s_stereo8<S: StereoVec8, const M: usize>(
         if is_master4x {
             let box2 = nonlin.add(nonlin_prev).mul(half);
             nonlin_prev = nonlin.flush_recursive_state();
+            let d_al = d_c.add(d_prev2).add(d_prev.add(d_prev)).mul(quarter);
             x_buf[m] = box2
                 .mul_half(one_m_lin_h)
-                .fma_half(p.lin_mix, d_prev)
+                .fma_half(p.lin_mix, d_al)
                 .flush_recursive_state();
         } else {
             let d_al = d_c.add(d_prev).mul(half);
@@ -356,6 +364,7 @@ fn run_cell_s_stereo8<S: StereoVec8, const M: usize>(
                 .flush_recursive_state();
         }
         prev_ep = curr_ep;
+        d_prev2 = d_prev;
         d_prev = d_c;
     }
 
@@ -365,6 +374,7 @@ fn run_cell_s_stereo8<S: StereoVec8, const M: usize>(
         && is_master4x
     {
         b2.nonlin_prev = nonlin_prev;
+        b2.d_prev2 = d_prev2;
     }
 }
 
@@ -489,12 +499,23 @@ pub(super) fn run_strip_v5_chunk_stereo8_inner<S: StereoVec8, const M: usize>(
             mode,
             &mut state.s_adaa_prev[3],
             &mut state.s_d_prev[3],
-            master_box2.map(|b| &mut b.s_box2[3]),
+            master_box2.as_deref_mut().map(|b| &mut b.s_box2[3]),
             &cell.s,
         );
     }
 
-    let out = run_l4_readout_stereo8(&x_buf, &e_buf, p_carrier, &l2_ro, mode, state, params);
+    let out = run_l4_readout_stereo8(
+        &L4ReadoutInputs {
+            x_buf: &x_buf,
+            e_prev: &e_buf,
+            p_carrier,
+            l2_ro: &l2_ro,
+        },
+        mode,
+        state,
+        master_box2,
+        params,
+    );
     (out, d0_last, d0_sum)
 }
 

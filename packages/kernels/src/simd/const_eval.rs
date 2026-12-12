@@ -5,10 +5,23 @@
 //! `u128`, `i128`, or `libm` dependencies) so this module compiles identically on `#![no_std]` CPU
 //! targets and 32-bit `spirv-unknown-naga-wgsl` shaders.
 
+pub mod decim;
 mod fixed_point;
 pub mod hbfir;
 pub mod tiers;
 pub mod v5_tiers;
+
+pub use decim::{
+    DECIM47_CENTER_TAPS, DECIM47_EVEN_PAIR_COUNT, DECIM47_EVEN_PAIRS_OUTER, DECIM47_HALF_ORDER,
+    DECIM47_ODD_PAIR_COUNT, DECIM47_ODD_PAIRS_OUTER, DECIM47_SIDE_TAPS, DECIM47_TABLE_COUNT,
+    DECIM63_CENTER_TAPS, DECIM63_EVEN_PAIR_COUNT, DECIM63_EVEN_PAIRS_OUTER, DECIM63_HALF_ORDER,
+    DECIM63_ODD_PAIR_COUNT, DECIM63_ODD_PAIRS_OUTER, DECIM63_SIDE_TAPS, DECIM63_TABLE_COUNT,
+    OS_RATE_THRESH_44K1_48K_HZ, OS_RATE_THRESH_48K_88K2_HZ, OS_RATE_THRESH_96K_176K4_HZ,
+    OS_RATE_THRESH_192K_352K8_HZ, OS_RATE_THRESH_352K8_384K_HZ, SHARP3_ALPHA_TABLES,
+    SHARP3_TABLE_COUNT, const_decim_zero_phase_response_f32, const_sharp3_zero_phase_response_f32,
+    const_symmetric_center_tap_f32, decim47_live_table_index, decim63_master_table_index,
+    os_rate_bracket_from_sr_hz, sharp3_table_index,
+};
 
 pub use hbfir::{
     HB23_DN_ODD_TAPS_OUTER, HB23_HALF_ORDER, HB23_ODD_TAP_COUNT, HB23_ODD_TAPS_OUTER,

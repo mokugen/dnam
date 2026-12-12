@@ -244,6 +244,7 @@ fn run_cell_s_mono4<V: KernelVec4, const M: usize>(
     let zero = V::zero();
     let one = V::splat(1.0);
     let half = V::splat(0.5);
+    let quarter = V::splat(0.25);
     let rail = V::splat(SHAPE_S_SAFETY_RAIL);
     let neg_rail = V::splat(-SHAPE_S_SAFETY_RAIL);
 
@@ -270,10 +271,13 @@ fn run_cell_s_mono4<V: KernelVec4, const M: usize>(
     }
 
     let mut prev_ep = prepare_alg_adaa1_endpoint_vec4(*adaa_prev_slot);
-    let mut nonlin_prev = if let Some(b2) = box2_slot.as_deref() {
-        b2.nonlin_prev.flush_recursive_state()
+    let (mut nonlin_prev, mut d_prev2) = if let Some(b2) = box2_slot.as_deref() {
+        (
+            b2.nonlin_prev.flush_recursive_state(),
+            b2.d_prev2.flush_recursive_state().clamp(neg_rail, rail),
+        )
     } else {
-        zero
+        (zero, zero)
     };
 
     let mut m = 0_usize;
@@ -290,9 +294,10 @@ fn run_cell_s_mono4<V: KernelVec4, const M: usize>(
         if is_master4x {
             let box2 = nonlin.add(nonlin_prev).mul(half);
             nonlin_prev = nonlin.flush_recursive_state();
+            let d_al = d_c.add(d_prev2).add(d_prev.add(d_prev)).mul(quarter);
             x_buf[m] = one_m_lin
                 .mul(box2)
-                .fma(p.lin_mix, d_prev)
+                .fma(p.lin_mix, d_al)
                 .flush_recursive_state();
         } else {
             let d_al = d_c.add(d_prev).mul(half);
@@ -302,6 +307,7 @@ fn run_cell_s_mono4<V: KernelVec4, const M: usize>(
                 .flush_recursive_state();
         }
         prev_ep = curr_ep;
+        d_prev2 = d_prev;
         d_prev = d_c;
         m += 1;
     }
@@ -312,6 +318,7 @@ fn run_cell_s_mono4<V: KernelVec4, const M: usize>(
         && is_master4x
     {
         b2.nonlin_prev = nonlin_prev;
+        b2.d_prev2 = d_prev2;
     }
 }
 
@@ -431,7 +438,7 @@ pub(super) fn run_strip_v5_chunk_mono4_inner<V: KernelVec4, const M: usize>(
             mode,
             &mut state.s_adaa_prev[3],
             &mut state.s_d_prev[3],
-            master_box2.map(|b| &mut b.s_box2[3]),
+            master_box2.as_deref_mut().map(|b| &mut b.s_box2[3]),
             &cell.s,
         );
     }
@@ -443,11 +450,16 @@ pub(super) fn run_strip_v5_chunk_mono4_inner<V: KernelVec4, const M: usize>(
         p_l4.w_g.abs().all_le(zero) && p_l4.w_p.abs().all_le(zero) && p_l4.w_k.abs().all_le(zero);
     let w_l4 = load_w_ro_mono::<V>(&params.w_ro[0], 12);
     let g = canonicalize_zero_f32_bits(params.g_strip);
-    let is_master4x = matches!(mode, StripCoreMode::Master4x);
+    let is_master4x = matches!(mode, StripCoreMode::Master4x) && master_box2.is_some();
     let mut s1 = state.l_s1[4];
     let mut s2 = state.l_s2[4];
     let mut l2_d0 = state.l2_ro_delay[0];
     let mut l2_d1 = state.l2_ro_delay[1];
+    let (mut l2_d2, mut l2_d3) = if let Some(b2) = master_box2.as_deref() {
+        (b2.l2_ro_delay_ext[0], b2.l2_ro_delay_ext[1])
+    } else {
+        (0.0_f32, 0.0_f32)
+    };
     let mut out = [0.0_f32; M];
 
     if is_lti {
@@ -462,10 +474,18 @@ pub(super) fn run_strip_v5_chunk_mono4_inner<V: KernelVec4, const M: usize>(
             s2 = v2.add(v2).sub(s2).flush_recursive_state();
             let hp = u_c.fms(coeffs.k, v1).sub(v2);
             let l4_ro = dot12_mono_preloaded(v2, v1, hp, w_l4);
-            let l2_del = if is_master4x { l2_d1 } else { l2_d0 };
+            let l2_curr = l2_ro[i];
+            let l2_aligned = if is_master4x {
+                let y = 0.0625 * ((l2_curr + l2_d3) + 4.0 * (l2_d0 + l2_d2) + 6.0 * l2_d1);
+                l2_d3 = l2_d2;
+                l2_d2 = l2_d1;
+                y
+            } else {
+                0.25 * ((l2_curr + l2_d1) + 2.0 * l2_d0)
+            };
             l2_d1 = l2_d0;
-            l2_d0 = l2_ro[i];
-            out[i] = canonicalize_zero_f32_bits(g * (l2_del + l4_ro));
+            l2_d0 = l2_curr;
+            out[i] = canonicalize_zero_f32_bits(g * (l2_aligned + l4_ro));
             i += 1;
         }
     } else {
@@ -480,10 +500,18 @@ pub(super) fn run_strip_v5_chunk_mono4_inner<V: KernelVec4, const M: usize>(
             s2 = v2.add(v2).sub(s2).flush_recursive_state();
             let hp = u_c.fms(coeffs.k, v1).sub(v2);
             let l4_ro = dot12_mono_preloaded(v2, v1, hp, w_l4);
-            let l2_del = if is_master4x { l2_d1 } else { l2_d0 };
+            let l2_curr = l2_ro[i];
+            let l2_aligned = if is_master4x {
+                let y = 0.0625 * ((l2_curr + l2_d3) + 4.0 * (l2_d0 + l2_d2) + 6.0 * l2_d1);
+                l2_d3 = l2_d2;
+                l2_d2 = l2_d1;
+                y
+            } else {
+                0.25 * ((l2_curr + l2_d1) + 2.0 * l2_d0)
+            };
             l2_d1 = l2_d0;
-            l2_d0 = l2_ro[i];
-            out[i] = canonicalize_zero_f32_bits(g * (l2_del + l4_ro));
+            l2_d0 = l2_curr;
+            out[i] = canonicalize_zero_f32_bits(g * (l2_aligned + l4_ro));
             i += 1;
         }
     }
@@ -491,6 +519,11 @@ pub(super) fn run_strip_v5_chunk_mono4_inner<V: KernelVec4, const M: usize>(
     state.l_s1[4] = s1;
     state.l_s2[4] = s2;
     state.l2_ro_delay = [l2_d0, l2_d1];
+    if let Some(b2) = master_box2
+        && is_master4x
+    {
+        b2.l2_ro_delay_ext = [l2_d2, l2_d3];
+    }
     (out, d0_last, d0_sum)
 }
 

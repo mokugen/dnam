@@ -70,6 +70,7 @@ pub fn eval_strip_v5_step_adjoint_stereo8(
     let mut x_curr = project_ms_strip_input_stereo8::<S8>(u_lr, params.w_in_mid, params.w_in_side);
     let mut e_curr = S8::zero();
 
+    let mut l2_ro_curr = [0.0_f32; 2];
     let mut c = 0_usize;
     while c < 4 {
         if c == 2 {
@@ -78,7 +79,7 @@ pub fn eval_strip_v5_step_adjoint_stereo8(
         x_in[c] = x_curr;
         e_in[c] = e_curr;
         let cell_p = &params.cells[c];
-        let (y_l, _) = step_tpt_svf_ltv_folded_stereo8(
+        let (y_l, l_out) = step_tpt_svf_ltv_folded_stereo8(
             x_curr,
             e_curr,
             p_carrier,
@@ -87,6 +88,24 @@ pub fn eval_strip_v5_step_adjoint_stereo8(
             &cell_p.l,
             &cell_p.l_tone,
         );
+        if c == 2 {
+            let lp2_l = l_out.lp.left.to_array();
+            let lp2_r = l_out.lp.right.to_array();
+            let bp2_l = l_out.bp.left.to_array();
+            let bp2_r = l_out.bp.right.to_array();
+            let hp2_l = l_out.hp.left.to_array();
+            let hp2_r = l_out.hp.right.to_array();
+            let mut k2 = 0_usize;
+            while k2 < 4 {
+                l2_ro_curr[0] += lp2_l[k2] * params.w_ro[0][k2]
+                    + bp2_l[k2] * params.w_ro[0][4 + k2]
+                    + hp2_l[k2] * params.w_ro[0][8 + k2];
+                l2_ro_curr[1] += lp2_r[k2] * params.w_ro[1][k2]
+                    + bp2_r[k2] * params.w_ro[1][4 + k2]
+                    + hp2_r[k2] * params.w_ro[1][8 + k2];
+                k2 += 1;
+            }
+        }
         y_l_arr[c] = y_l;
         let y_m = step_mix_m_stereo8(y_l, &cell_p.m);
         y_m_arr[c] = y_m;
@@ -132,11 +151,21 @@ pub fn eval_strip_v5_step_adjoint_stereo8(
             + hp4_r[k] * params.w_ro[1][20 + k];
         k += 1;
     }
-    let l2_del = state_in.l2_ro_delay[0];
+    let l2_del = [
+        0.25 * ((l2_ro_curr[0] + state_in.l2_ro_delay[1][0]) + 2.0 * state_in.l2_ro_delay[0][0]),
+        0.25 * ((l2_ro_curr[1] + state_in.l2_ro_delay[1][1]) + 2.0 * state_in.l2_ro_delay[0][1]),
+    ];
     let g_strip = canonicalize_zero_f32_bits(params.g_strip);
     let adj_g_strip = adj_out_lr[0] * (l2_del[0] + l4_ro_l) + adj_out_lr[1] * (l2_del[1] + l4_ro_r);
     let adj_ro_l = adj_out_lr[0] * g_strip;
     let adj_ro_r = adj_out_lr[1] * g_strip;
+    let mut adj_l2_extra_lr = [[0.0_f32; 12]; 2];
+    let mut j2 = 0_usize;
+    while j2 < 12 {
+        adj_l2_extra_lr[0][j2] = 0.25 * adj_ro_l * params.w_ro[0][j2];
+        adj_l2_extra_lr[1][j2] = 0.25 * adj_ro_r * params.w_ro[1][j2];
+        j2 += 1;
+    }
 
     let mut adj_w_ro_l4 = [[0.0_f32; 12]; 2];
     let mut adj_l_g_base = [[0.0_f32; 4]; 5];
@@ -242,6 +271,11 @@ pub fn eval_strip_v5_step_adjoint_stereo8(
             y_d: y_d_arr[c_idx],
             p_carrier,
         };
+        let ex_lr = if c_idx == 2 {
+            Some(&adj_l2_extra_lr)
+        } else {
+            None
+        };
         let pb = backprop_cell_stereo8(
             &tape,
             &params.cells[c_idx],
@@ -249,6 +283,7 @@ pub fn eval_strip_v5_step_adjoint_stereo8(
             adj_x_r,
             adj_e_l,
             adj_e_r,
+            ex_lr,
         );
         adj_x_l = pb.adj_x_l;
         adj_x_r = pb.adj_x_r;
@@ -477,6 +512,7 @@ mod tests {
             }
             let mut e = [[0.0_f64; 4]; 2];
 
+            let mut l2_ro_curr = [0.0_f64; 2];
             for c in 0..4 {
                 if c == 2 {
                     for ch in 0..2 {
@@ -507,6 +543,12 @@ mod tests {
                         let a1 = 1.0 / (1.0 + g * (g + k));
                         let v1 = a1 * f64::from(s1a[i]) + a1 * g * (x[ch][i] - f64::from(s2a[i]));
                         let v2 = f64::from(s2a[i]) + g * v1;
+                        if c == 2 {
+                            let hp = x[ch][i] - k * v1 - v2;
+                            l2_ro_curr[ch] += self.w_ro[ch][i] * v2
+                                + self.w_ro[ch][4 + i] * v1
+                                + self.w_ro[ch][8 + i] * hp;
+                        }
                         yl[ch][i] =
                             self.c_lp[c][i] * v2 + self.c_bp[c][i] * v1 + self.c_u[c][i] * x[ch][i];
                     }
@@ -575,8 +617,10 @@ mod tests {
             }
 
             let mut ro = [
-                f64::from(st.l2_ro_delay[0][0]),
-                f64::from(st.l2_ro_delay[0][1]),
+                0.25 * ((l2_ro_curr[0] + f64::from(st.l2_ro_delay[1][0]))
+                    + 2.0 * f64::from(st.l2_ro_delay[0][0])),
+                0.25 * ((l2_ro_curr[1] + f64::from(st.l2_ro_delay[1][1]))
+                    + 2.0 * f64::from(st.l2_ro_delay[0][1])),
             ];
             for ch in 0..2 {
                 let s1a = if ch == 0 {

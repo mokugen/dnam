@@ -6,9 +6,18 @@
 //! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, zero `FDIV`/`FSQRT`/`IDIV`/`libm`,
 //! and `spirv-unknown-naga-wgsl`-clean.
 
+pub mod decim;
 pub mod down2ch;
 pub mod live31;
 pub mod master;
+
+pub use decim::{
+    DECIM47_HIST_LEN, DECIM47_LIVE_1CH_BYTES, DECIM47_LIVE_2CH_BYTES, DECIM47_ODD_CENTER_IDX,
+    DECIM63_HIST_LEN, DECIM63_ODD_CENTER_IDX, Decim47Downsampler1Ch, Decim47Downsampler2Ch,
+    Decim63Downsampler1Ch, Decim63Downsampler2Ch, Sharpener3Mono, Sharpener3Stereo,
+    eval_decim47_downsample_1ch, eval_decim47_downsample_2ch, eval_decim63_downsample_1ch,
+    eval_decim63_downsample_2ch, eval_sharpener3_mono, eval_sharpener3_stereo,
+};
 
 pub use down2ch::{
     HbFir15Downsampler2Ch, HbFir23Downsampler1Ch, HbFir23Downsampler2Ch, HbFir23UpsamplerMono,

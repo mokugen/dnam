@@ -29,11 +29,11 @@ pub const SONA_V5_STRIP_W_RO_BYTES: usize = 2 * SONA_V5_FEATURES_PER_STRIP * 4;
 /// Core oversampling execution mode for a `SONA v5.0` homogeneous strip (`ref[arch.tiers.efficiency]`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum StripCoreMode {
-    /// `1x` direct core (`352.8..384 kHz` host bypass, `Box2` off, `L_2` shift `z^-1`, `PDC = 2`).
+    /// `1x` direct core (`352.8..384 kHz` host bypass + `SHARP3`, `Box2` off, `L_2` binomial `[1,2,1]/4`, `PDC = 3`).
     Bypass1x,
-    /// `Live 2x` (`HB31_LIVE`, `Box2` off, `L_2` shift `z^-1`, `PDC = 16`).
+    /// `Live 2x` (`HB31_LIVE` + `DECIM47_LIVE`, `Box2` off, `L_2` binomial `[1,2,1]/4`, `PDC = 20`).
     Live2x,
-    /// `Master 4x` (`HB63 + z^-1 + HB23 + Box2`, `L_2` shift `z^-2`, `PDC = 38`).
+    /// `Master 4x` (`HB63 + z^-1 + HB23 + DECIM63_MASTER + Box2`, `L_2` binomial `[1,4,6,4,1]/16`, `PDC = 38`).
     Master4x,
 }
 
@@ -56,7 +56,7 @@ impl StripCoreMode {
         4 * self.subsamples_per_frame()
     }
 
-    /// Exact integer host-rate latency `PDC` in `1x` samples (`2`, `16`, or `38`).
+    /// Exact integer host-rate latency `PDC` in `1x` samples (`3`, `20`, or `38`).
     #[inline]
     #[must_use]
     pub const fn core_pdc_1x(self) -> usize {
@@ -193,10 +193,12 @@ impl<V: KernelVec4> StripHotStateMono4<V> {
     }
 }
 
-/// Cold `Master 4x` `Box2` quadrature state across `S_0..S_3` (`128 B`, zero L1D cost in `Live 2x`).
+/// Cold `Master 4x` `Box2` quadrature and `L_2` binomial delay state (`272 B`, zero L1D cost in `Live 2x`).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct StripMasterBox2StateStereo8<S: StereoVec8> {
     pub s_box2: [ShapeSMasterBox2StateStereo8<S>; 4],
+    /// Extended `L_2` readout history `[m - 3, m - 4]` for 5-tap binomial `[1, 4, 6, 4, 1] / 16` (`16 B`).
+    pub l2_ro_delay_ext: [[f32; 2]; 2],
 }
 
 impl<S: StereoVec8> StripMasterBox2StateStereo8<S> {
@@ -206,14 +208,17 @@ impl<S: StereoVec8> StripMasterBox2StateStereo8<S> {
     pub fn zero() -> Self {
         Self {
             s_box2: [ShapeSMasterBox2StateStereo8::zero(); 4],
+            l2_ro_delay_ext: [[0.0; 2]; 2],
         }
     }
 }
 
-/// Cold `Master 4x` `Box2` quadrature state for mono fast path (`64 B`).
+/// Cold `Master 4x` `Box2` quadrature and `L_2` binomial delay state for mono fast path (`136 B`).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct StripMasterBox2StateMono4<V: KernelVec4> {
     pub s_box2: [ShapeSMasterBox2StateMono4<V>; 4],
+    /// Extended `L_2` mono readout history `[m - 3, m - 4]` for 5-tap binomial `[1, 4, 6, 4, 1] / 16` (`8 B`).
+    pub l2_ro_delay_ext: [f32; 2],
 }
 
 impl<V: KernelVec4> StripMasterBox2StateMono4<V> {
@@ -223,6 +228,7 @@ impl<V: KernelVec4> StripMasterBox2StateMono4<V> {
     pub fn zero() -> Self {
         Self {
             s_box2: [ShapeSMasterBox2StateMono4::zero(); 4],
+            l2_ro_delay_ext: [0.0; 2],
         }
     }
 }
@@ -300,14 +306,14 @@ mod tests {
         assert_eq!(core::mem::size_of::<StripHotStateMono4<GpuVec4>>(), 360);
         assert_eq!(
             core::mem::size_of::<StripMasterBox2StateStereo8<InterleavedStereo8<GpuVec4>>>(),
-            128
+            272
         );
         assert_eq!(
             core::mem::size_of::<StripMasterBox2StateMono4<GpuVec4>>(),
-            64
+            136
         );
-        assert_eq!(StripCoreMode::Bypass1x.core_pdc_1x(), 2);
-        assert_eq!(StripCoreMode::Live2x.core_pdc_1x(), 16);
+        assert_eq!(StripCoreMode::Bypass1x.core_pdc_1x(), 3);
+        assert_eq!(StripCoreMode::Live2x.core_pdc_1x(), 20);
         assert_eq!(StripCoreMode::Master4x.core_pdc_1x(), 38);
         assert_eq!(StripCoreMode::Bypass1x.subsamples_per_chunk4(), 4);
         assert_eq!(StripCoreMode::Live2x.subsamples_per_chunk4(), 8);

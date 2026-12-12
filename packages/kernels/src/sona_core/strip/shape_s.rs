@@ -123,11 +123,13 @@ impl<V: KernelVec4> ShapeSStateMono4<V> {
     }
 }
 
-/// Cold `Master 4x` `Box2` quadrature state for one stereo Atom `S` stage (`32 B`, zero L1D cost in `Live 2x`).
+/// Cold `Master 4x` `Box2` quadrature state for one stereo Atom `S` stage (`64 B`, zero L1D cost in `Live 2x`).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct ShapeSMasterBox2StateStereo8<S: StereoVec8> {
     /// Previous pre-`Box2` nonlinear output `A[m - 1]`.
     pub nonlin_prev: S,
+    /// Two-step-ago scrubbed input `d[m - 2]` for binomial `[1, 2, 1] / 4` `d_aligned`.
+    pub d_prev2: S,
 }
 
 impl<S: StereoVec8> ShapeSMasterBox2StateStereo8<S> {
@@ -137,15 +139,18 @@ impl<S: StereoVec8> ShapeSMasterBox2StateStereo8<S> {
     pub fn zero() -> Self {
         Self {
             nonlin_prev: S::zero(),
+            d_prev2: S::zero(),
         }
     }
 }
 
-/// Cold `Master 4x` `Box2` quadrature state for one mono Atom `S` stage (`16 B`).
+/// Cold `Master 4x` `Box2` quadrature state for one mono Atom `S` stage (`32 B`).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct ShapeSMasterBox2StateMono4<V: KernelVec4> {
     /// Previous pre-`Box2` nonlinear output `A[m - 1]`.
     pub nonlin_prev: V,
+    /// Two-step-ago scrubbed input `d[m - 2]` for binomial `[1, 2, 1] / 4` `d_aligned`.
+    pub d_prev2: V,
 }
 
 impl<V: KernelVec4> ShapeSMasterBox2StateMono4<V> {
@@ -155,6 +160,7 @@ impl<V: KernelVec4> ShapeSMasterBox2StateMono4<V> {
     pub fn zero() -> Self {
         Self {
             nonlin_prev: V::zero(),
+            d_prev2: V::zero(),
         }
     }
 }
@@ -163,9 +169,9 @@ const _: () =
     assert!(core::mem::size_of::<ShapeSStateStereo8<InterleavedStereo8<GpuVec4>>>() == 64);
 const _: () = assert!(core::mem::size_of::<ShapeSStateMono4<GpuVec4>>() == 32);
 const _: () = assert!(
-    core::mem::size_of::<ShapeSMasterBox2StateStereo8<InterleavedStereo8<GpuVec4>>>() == 32
+    core::mem::size_of::<ShapeSMasterBox2StateStereo8<InterleavedStereo8<GpuVec4>>>() == 64
 );
-const _: () = assert!(core::mem::size_of::<ShapeSMasterBox2StateMono4<GpuVec4>>() == 16);
+const _: () = assert!(core::mem::size_of::<ShapeSMasterBox2StateMono4<GpuVec4>>() == 32);
 
 /// Steps 4-lane mono Atom `S` at `1x` or `Live 2x` (`Box2` off):
 /// `d_aligned = 0.5 * (d[m] + d[m - 1])` matches the `+0.5`-tick `AlgADAA1` group delay to `0.000 deg`
@@ -238,8 +244,10 @@ pub fn step_shape_s_stereo8<S: StereoVec8>(
 }
 
 /// Steps 4-lane mono Atom `S` at `Master 4x` (`Box2` on):
-/// `Box2(nonlin) = 0.5 * (nonlin[m] + nonlin[m - 1])` has `+1.0`-tick linear-phase group delay,
-/// paired with `d_aligned = d[m - 1]` (`z^-1@4x`) for exact `0.000 deg` skew across `lin_mix in [0, 1]`.
+/// `Box2(nonlin) = 0.5 * (nonlin[m] + nonlin[m - 1])` has small-signal transfer function
+/// `cos^2(pi * f / f_{s,4x}) * e^{-j 2 pi f / f_{s,4x}}`, paired with binomial
+/// `d_aligned = 0.25 * (d[m] + 2 * d[m - 1] + d[m - 2])` for exact `0.000 dB` and `0.000 deg`
+/// invariance across `lin_mix in [0, 1]`.
 #[inline(always)]
 #[must_use]
 pub fn step_shape_s_master4x_vec4<V: KernelVec4>(
@@ -251,16 +259,20 @@ pub fn step_shape_s_master4x_vec4<V: KernelVec4>(
     let p = params.clamped();
     let one = V::splat(1.0);
     let half = V::splat(0.5);
+    let quarter = V::splat(0.25);
     let rail = V::splat(SHAPE_S_SAFETY_RAIL);
     let neg_rail = V::splat(-SHAPE_S_SAFETY_RAIL);
 
     let d_c = d_curr.flush_recursive_state().clamp(neg_rail, rail);
-    let d_aligned = state.d_prev.flush_recursive_state().clamp(neg_rail, rail);
+    let d_prev = state.d_prev.flush_recursive_state().clamp(neg_rail, rail);
+    let d_prev2 = box2.d_prev2.flush_recursive_state().clamp(neg_rail, rail);
+    let d_aligned = d_c.add(d_prev2).add(d_prev.add(d_prev)).mul(quarter);
     let r_curr = d_c.mul(p.drive);
 
     let (odd_wf, alg_even, r_curr_safe) =
         eval_alg_adaa1_with_wavefolder_vec4(state.adaa_prev, r_curr, p.wf_mix);
     state.adaa_prev = r_curr_safe;
+    box2.d_prev2 = d_prev;
     state.d_prev = d_c;
 
     let nonlin_curr = odd_wf.fma(p.g_even, alg_even);
@@ -288,11 +300,14 @@ pub fn step_shape_s_master4x_stereo8<S: StereoVec8>(
     let p = params.clamped();
     let one = S::splat(1.0);
     let half = S::splat(0.5);
+    let quarter = S::splat(0.25);
     let rail = S::splat(SHAPE_S_SAFETY_RAIL);
     let neg_rail = S::splat(-SHAPE_S_SAFETY_RAIL);
 
     let d_c = d_curr.flush_recursive_state().clamp(neg_rail, rail);
-    let d_aligned = state.d_prev.flush_recursive_state().clamp(neg_rail, rail);
+    let d_prev = state.d_prev.flush_recursive_state().clamp(neg_rail, rail);
+    let d_prev2 = box2.d_prev2.flush_recursive_state().clamp(neg_rail, rail);
+    let d_aligned = d_c.add(d_prev2).add(d_prev.add(d_prev)).mul(quarter);
 
     let drive_s = S::broadcast_half(p.drive);
     let g_even_s = S::broadcast_half(p.g_even);
@@ -302,6 +317,7 @@ pub fn step_shape_s_master4x_stereo8<S: StereoVec8>(
     let (odd_wf, alg_even, r_curr_safe) =
         eval_alg_adaa1_with_wavefolder_stereo8(state.adaa_prev, r_curr, p.wf_mix);
     state.adaa_prev = r_curr_safe;
+    box2.d_prev2 = d_prev;
     state.d_prev = d_c;
 
     let nonlin_curr = odd_wf.fma(g_even_s, alg_even);

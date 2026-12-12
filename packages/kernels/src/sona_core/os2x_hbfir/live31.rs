@@ -416,7 +416,8 @@ mod tests {
             .expect("non-empty")
             .0;
         assert_eq!(peak_idx, HB31_DELAY_SAMPLES_1X);
-        assert_eq!(HB31_DELAY_SAMPLES_1X + 1, SONA_V5_LIVE_2X_PDC);
+        // Live 2x PDC (20) = HB31_LIVE up (7.5) + 4-S core (1.0) + DECIM47_LIVE down (11.5).
+        assert_eq!(HB31_DELAY_SAMPLES_1X + 5, SONA_V5_LIVE_2X_PDC);
         for d in 1..=HB31_DELAY_SAMPLES_1X {
             assert!(
                 (ir[HB31_DELAY_SAMPLES_1X - d] - ir[HB31_DELAY_SAMPLES_1X + d]).abs() < 1.0e-7,

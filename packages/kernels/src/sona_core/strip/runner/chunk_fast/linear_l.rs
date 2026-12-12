@@ -6,7 +6,9 @@ use crate::simd::{KernelVec4, StereoVec8, canonicalize_zero_f32_bits};
 use crate::sona_core::tpt_svf::TptSvfCoeffs4;
 use crate::sona_core::tpt_svf::ltv::eval_tpt_svf_ltv_coeffs_preclamped_vec4;
 
-use super::super::types::{StripCoreMode, StripHotStateStereo8, StripParamsV5};
+use super::super::types::{
+    StripCoreMode, StripHotStateStereo8, StripMasterBox2StateStereo8, StripParamsV5,
+};
 
 #[inline(always)]
 fn dot12_stereo_preloaded<V: KernelVec4>(
@@ -191,16 +193,25 @@ pub(super) fn run_cell_l_folded_stereo8<
     }
 }
 
+pub(super) struct L4ReadoutInputs<'a, S: StereoVec8, const M: usize> {
+    pub(super) x_buf: &'a [S; M],
+    pub(super) e_prev: &'a [S; M],
+    pub(super) p_carrier: &'a [S; M],
+    pub(super) l2_ro: &'a [[f32; 2]; M],
+}
+
 #[inline(always)]
 pub(super) fn run_l4_readout_stereo8<S: StereoVec8, const M: usize>(
-    x_buf: &[S; M],
-    e_prev: &[S; M],
-    p_carrier: &[S; M],
-    l2_ro: &[[f32; 2]; M],
+    inputs: &L4ReadoutInputs<'_, S, M>,
     mode: StripCoreMode,
     state: &mut StripHotStateStereo8<S>,
+    master_box2: Option<&mut StripMasterBox2StateStereo8<S>>,
     params: &StripParamsV5<S::Half>,
 ) -> [[f32; 2]; M] {
+    let x_buf = inputs.x_buf;
+    let e_prev = inputs.e_prev;
+    let p_carrier = inputs.p_carrier;
+    let l2_ro = inputs.l2_ro;
     let p_l4 = params.l4.clamped();
     let zero_h = S::Half::zero();
     let is_lti = p_l4.w_g.abs().all_le(zero_h)
@@ -208,9 +219,14 @@ pub(super) fn run_l4_readout_stereo8<S: StereoVec8, const M: usize>(
         && p_l4.w_k.abs().all_le(zero_h);
     let (w_l, w_r) = load_w_ro_pair::<S::Half>(&params.w_ro, 12);
     let g = canonicalize_zero_f32_bits(params.g_strip);
-    let is_master4x = matches!(mode, StripCoreMode::Master4x);
+    let is_master4x = matches!(mode, StripCoreMode::Master4x) && master_box2.is_some();
     let mut l2_d0 = state.l2_ro_delay[0];
     let mut l2_d1 = state.l2_ro_delay[1];
+    let (mut l2_d2, mut l2_d3) = if let Some(b2) = master_box2.as_deref() {
+        (b2.l2_ro_delay_ext[0], b2.l2_ro_delay_ext[1])
+    } else {
+        ([0.0_f32; 2], [0.0_f32; 2])
+    };
     let mut out = [[0.0_f32; 2]; M];
 
     if is_lti {
@@ -234,12 +250,28 @@ pub(super) fn run_l4_readout_stereo8<S: StereoVec8, const M: usize>(
             let (bp_l, bp_r) = v1.into_lr();
             let (hp_l, hp_r) = hp.into_lr();
             let l4_ro = dot12_stereo_preloaded([lp_l, bp_l, hp_l], [lp_r, bp_r, hp_r], w_l, w_r);
-            let l2_del = if is_master4x { l2_d1 } else { l2_d0 };
+            let l2_curr = l2_ro[m];
+            let l2_aligned = if is_master4x {
+                let y = [
+                    0.0625
+                        * ((l2_curr[0] + l2_d3[0]) + 4.0 * (l2_d0[0] + l2_d2[0]) + 6.0 * l2_d1[0]),
+                    0.0625
+                        * ((l2_curr[1] + l2_d3[1]) + 4.0 * (l2_d0[1] + l2_d2[1]) + 6.0 * l2_d1[1]),
+                ];
+                l2_d3 = l2_d2;
+                l2_d2 = l2_d1;
+                y
+            } else {
+                [
+                    0.25 * ((l2_curr[0] + l2_d1[0]) + 2.0 * l2_d0[0]),
+                    0.25 * ((l2_curr[1] + l2_d1[1]) + 2.0 * l2_d0[1]),
+                ]
+            };
             l2_d1 = l2_d0;
-            l2_d0 = l2_ro[m];
+            l2_d0 = l2_curr;
             out[m] = [
-                canonicalize_zero_f32_bits(g * (l2_del[0] + l4_ro[0])),
-                canonicalize_zero_f32_bits(g * (l2_del[1] + l4_ro[1])),
+                canonicalize_zero_f32_bits(g * (l2_aligned[0] + l4_ro[0])),
+                canonicalize_zero_f32_bits(g * (l2_aligned[1] + l4_ro[1])),
             ];
             m += 1;
         }
@@ -273,12 +305,28 @@ pub(super) fn run_l4_readout_stereo8<S: StereoVec8, const M: usize>(
             let hp_r = u_r.fms(cr.k, v1_r).sub(v2_r);
 
             let l4_ro = dot12_stereo_preloaded([v2_l, v1_l, hp_l], [v2_r, v1_r, hp_r], w_l, w_r);
-            let l2_del = if is_master4x { l2_d1 } else { l2_d0 };
+            let l2_curr = l2_ro[m];
+            let l2_aligned = if is_master4x {
+                let y = [
+                    0.0625
+                        * ((l2_curr[0] + l2_d3[0]) + 4.0 * (l2_d0[0] + l2_d2[0]) + 6.0 * l2_d1[0]),
+                    0.0625
+                        * ((l2_curr[1] + l2_d3[1]) + 4.0 * (l2_d0[1] + l2_d2[1]) + 6.0 * l2_d1[1]),
+                ];
+                l2_d3 = l2_d2;
+                l2_d2 = l2_d1;
+                y
+            } else {
+                [
+                    0.25 * ((l2_curr[0] + l2_d1[0]) + 2.0 * l2_d0[0]),
+                    0.25 * ((l2_curr[1] + l2_d1[1]) + 2.0 * l2_d0[1]),
+                ]
+            };
             l2_d1 = l2_d0;
-            l2_d0 = l2_ro[m];
+            l2_d0 = l2_curr;
             out[m] = [
-                canonicalize_zero_f32_bits(g * (l2_del[0] + l4_ro[0])),
-                canonicalize_zero_f32_bits(g * (l2_del[1] + l4_ro[1])),
+                canonicalize_zero_f32_bits(g * (l2_aligned[0] + l4_ro[0])),
+                canonicalize_zero_f32_bits(g * (l2_aligned[1] + l4_ro[1])),
             ];
             m += 1;
         }
@@ -287,5 +335,10 @@ pub(super) fn run_l4_readout_stereo8<S: StereoVec8, const M: usize>(
     }
 
     state.l2_ro_delay = [l2_d0, l2_d1];
+    if let Some(b2) = master_box2
+        && is_master4x
+    {
+        b2.l2_ro_delay_ext = [l2_d2, l2_d3];
+    }
     out
 }
