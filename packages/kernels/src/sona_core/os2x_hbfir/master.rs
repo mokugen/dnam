@@ -15,14 +15,8 @@ pub const HB63_DELAY_SAMPLES_2X: usize = 31;
 /// Stage-2 (`2x <-> 4x`) half-order group delay in `4x` samples for `HB23` (`11`).
 pub const HB23_DELAY_SAMPLES_4X: usize = 11;
 
-/// Live-mode (`15`-tap `2x`) exact integer round-trip PDC latency in `1x` host samples (`7`).
-pub const CORE_OS_LIVE_LATENCY_1X: usize = 7;
-
 /// Master-mode `4x` (`44.1..96 kHz`: `HB63` + `z^-1@2x` + `HB23`) exact integer PDC latency (`37`).
 pub const CORE_OS_MASTER_4X_LATENCY_1X: usize = 37;
-
-/// Master-mode `2x` (`176.4/192 kHz`: `HB63` only) exact integer PDC latency (`31`).
-pub const CORE_OS_MASTER_2X_LATENCY_1X: usize = 31;
 
 /// Past `1x`-frame history depth for symmetric `63`-tap polyphase even pairs (`31`).
 pub const HB63_HIST_LEN: usize = 31;
@@ -40,8 +34,6 @@ const _: () = assert!(HB63_DELAY_SAMPLES_2X == 31 && HB63_HIST_LEN == 31);
 const _: () = assert!(HB63_ODD_DELAY_LEN == HB63_ODD_TAP_COUNT);
 const _: () = assert!(HB23_DELAY_SAMPLES_4X == 11 && HB23_HIST_LEN == 11);
 const _: () = assert!(HB23_ODD_DELAY_LEN == HB23_ODD_TAP_COUNT);
-const _: () = assert!(CORE_OS_LIVE_LATENCY_1X == 7);
-const _: () = assert!(CORE_OS_MASTER_2X_LATENCY_1X == 31);
 const _: () = assert!(CORE_OS_MASTER_4X_LATENCY_1X == 37);
 
 /// Evaluates scalar `Box2` 2-subpanel composite antiderivative quadrature over consecutive
@@ -477,7 +469,7 @@ mod tests {
             .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
             .expect("non-empty")
             .0;
-        assert_eq!(peak63, CORE_OS_MASTER_2X_LATENCY_1X);
+        assert_eq!(peak63, HB63_DELAY_SAMPLES_2X);
         for d in 1..=31 {
             assert!(
                 (ir63[31 - d] - ir63[31 + d]).abs() < 1.0e-6,

@@ -17,21 +17,20 @@ use crate::simd::{
     GpuVec4, InterleavedStereo8, KernelVec4, StereoVec8, canonicalize_zero_f32_bits, const_abs_f32,
     scalar_rcp_pos_nr3_f32,
 };
-use crate::sona_core::core_quad::MAX_ADAA_DRIVE;
 use crate::sona_core::poly_adaa::{
     MAX_ALG_R, TINY_CROSSING_EPS, eval_alg_adaa1_backward_f32, eval_alg_adaa1_f32,
     eval_alg_adaa1_with_wavefolder_stereo8, eval_alg_adaa1_with_wavefolder_vec4,
     scrub_clamped_alg_endpoint_f32,
 };
 
-/// Upper bound on Atom `S` pre-drive (matching `MAX_ADAA_DRIVE`).
-pub const MAX_SHAPE_S_DRIVE: f32 = MAX_ADAA_DRIVE;
+/// Upper bound on Atom `S` pre-drive (`32.0`).
+pub const MAX_SHAPE_S_DRIVE: f32 = 32.0;
 /// Upper magnitude bound on zero-DC even-harmonic weight `g_even in [-1.0, 1.0]`.
 pub const MAX_SHAPE_S_G_EVEN: f32 = 1.0;
 /// Finite safety rail on Atom `S` linear residual path (`1.0e6`, preserving `+-100` headroom).
 pub const SHAPE_S_SAFETY_RAIL: f32 = 1.0e6;
 
-const _: () = assert!(MAX_SHAPE_S_DRIVE > 0.0 && MAX_SHAPE_S_DRIVE == MAX_ADAA_DRIVE);
+const _: () = assert!(MAX_SHAPE_S_DRIVE == 32.0);
 const _: () = assert!(MAX_SHAPE_S_G_EVEN > 0.0 && MAX_SHAPE_S_G_EVEN <= 1.0);
 const _: () = assert!(SHAPE_S_SAFETY_RAIL >= 100.0);
 

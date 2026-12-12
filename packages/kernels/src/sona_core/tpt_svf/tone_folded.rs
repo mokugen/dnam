@@ -121,17 +121,6 @@ impl<V: KernelVec4> SonaToneFoldedBlock0<V> {
         }
     }
 
-    /// Returns the raw `(c_lp, c_bp, c_u)` taps without folding `c_kbp * k`.
-    #[inline(always)]
-    #[must_use]
-    pub(crate) const fn raw_folded3(&self) -> SonaToneFolded3<V> {
-        SonaToneFolded3 {
-            c_lp: self.c_lp,
-            c_bp: self.c_bp,
-            c_u: self.c_u,
-        }
-    }
-
     /// Selects pure low-pass output (`c_lp = 1.0`).
     #[inline(always)]
     #[must_use]

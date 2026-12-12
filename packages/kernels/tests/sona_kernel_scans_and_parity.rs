@@ -1,38 +1,26 @@
 #![forbid(unsafe_code)]
 
-//! Cross-module `SONA` kernel scan, `0-ULP` stereo/watermark parity, Zero-DC equilibrium,
+//! Cross-module `SONA v5.0` kernel scan, `0-ULP` stereo/watermark parity, Zero-DC equilibrium,
 //! and exact `i32` Ozaki reconstruction integration suites.
 //!
 //! verify[sdk.rust.shared-nostd-kernels]
 //! verify[train.pipeline.webgpu-scans-and-ozaki]
 
 use dnam_kernels::{
-    ComplexModalScanElem, CoreQuadV4Block0StateStereo8, CoreQuadV4ParamsStereo4, FULL_SPEC,
-    GpuVec4, HilbertH1Kernel, InterleavedStereo8, KautzQuadState, KernelVec4, LITE_SPEC,
-    OpNPreHoisted, OpNPreHotState, OpTFeedbackParams, OpTFeedbackState, PRO_SPEC,
-    ParaLruDuhemAdjointTrace, ParaLruDuhemParams, ParaLruParams, SonaBlockStateStereo8,
-    SonaParaLruDuhemCoeffs4, SonaToneFoldedBlock0, SonaToneWeights4, StereoVec8, T1DcBlockerKernel,
-    T1SubHarmonicKernel, TptScanElem, TptSvfCoeffs4, ULTRA_SPEC, accum_ozaki_chunk_i32,
-    apply_tpt_init, clamp_transport_delay_f32, compose_complex_modal_scan, compose_tpt_scan,
-    couple_ms_input_stereo8, eval_alg_adaa1_stereo8, eval_alg_adaa1_vec4, pow2_ceil_fp32,
-    prewarp_tan_pi_f_over_fs_f32, reconstruct_ozaki_dot_f64, run_paralru_adjoint_scan_tile,
-    run_paralru_duhem_adjoint_scan_tile, run_paralru_duhem_forward_tile, run_paralru_forward_tile,
-    step_core_quad_v4_phs_stereo8, step_core_quad_v4_stereo8, step_kautz_quad_stereo8,
-    step_kautz_quad_vec4, step_op_t_feedback_vec4, step_paralru_duhem_stereo8, step_paralru_vec4,
+    ApModalBank8, FULL_V5_SPEC, GpuVec4, HbFir31Downsampler2Ch, HbFir31UpsamplerStereo,
+    HilbertH1Kernel, InterleavedStereo8, KernelVec4, LITE_V5_SPEC, OpNPreHoisted, OpNPreHotState,
+    OpTFeedbackParams, OpTFeedbackState, PRO_V5_SPEC, ParaLruDuhemAdjointTrace, ParaLruDuhemParams,
+    ParaLruParams, SonaParaLruDuhemCoeffs4, SonaToneFolded3, SonaToneWeights4, StereoVec8,
+    StripCoreMode, StripHotStateStereo8, StripParamsV5, T1DcBlockerKernel, T1SubHarmonicKernel,
+    TptScanElem, TptSvfCoeffs4, ULTRA_V5_SPEC, accum_ozaki_chunk_i32, apply_tpt_init,
+    clamp_transport_delay_f32, compose_tpt_scan, eval_alg_adaa1_stereo8, eval_alg_adaa1_vec4,
+    pow2_ceil_fp32, prewarp_tan_pi_f_over_fs_f32, reconstruct_ozaki_dot_f64,
+    run_paralru_adjoint_scan_tile, run_paralru_duhem_adjoint_scan_tile,
+    run_paralru_duhem_forward_tile, run_paralru_forward_tile, step_op_t_feedback_vec4,
+    step_paralru_duhem_stereo8, step_paralru_vec4, step_strip_v5_stereo8,
     step_tpt_svf_folded3_stereo8, step_tpt_svf_folded3_vec4, step_tpt_svf_vec4,
 };
 use proptest::prelude::*;
-
-fn ulp_distance_f32(a: f32, b: f32) -> u32 {
-    if a == b {
-        return 0;
-    }
-    let ia = a.to_bits() as i32;
-    let ib = b.to_bits() as i32;
-    let oa = if ia < 0 { i32::MIN - ia } else { ia };
-    let ob = if ib < 0 { i32::MIN - ib } else { ib };
-    oa.abs_diff(ob)
-}
 
 #[test]
 fn test_sona_kernels_zero_dc_and_0ulp_stereo_and_watermark_invariance() {
@@ -51,53 +39,30 @@ fn test_sona_kernels_zero_dc_and_0ulp_stereo_and_watermark_invariance() {
         ap: GpuVec4::from_array([0.1, 0.05, 0.1, 0.2]),
         dir: GpuVec4::from_array([0.1, 0.1, 0.1, 0.1]),
     };
-    let folded_tone = SonaToneFoldedBlock0::from_weights(&tone);
-    let folded3 = folded_tone.to_folded3(svf.k);
-    let params = CoreQuadV4ParamsStereo4 {
-        svf,
-        tone: folded_tone,
-        lru: SonaParaLruDuhemCoeffs4::from_clamped(
-            GpuVec4::from_array([0.99, 0.96, 0.92, 0.85]),
-            GpuVec4::from_array([0.2, 0.4, 0.6, 0.8]),
-            GpuVec4::from_array([0.1, 0.3, 0.7, 0.95]),
-            GpuVec4::from_array([0.5, 1.0, 2.0, 4.0]),
-            GpuVec4::from_array([0.0, 0.25, 0.5, 0.75]),
-            GpuVec4::from_array([0.0, 0.25, 0.5, 1.0]),
-        ),
-        two_svf_g: g.add(g),
-        svf_k_nl: GpuVec4::zero(),
-        rect_sign: GpuVec4::splat(1.0),
-        g0: GpuVec4::splat(1.0),
-        g_inf: GpuVec4::splat(1.2),
-        d_pre: GpuVec4::splat(0.5),
-        se_w_sq: GpuVec4::splat(0.25),
-        se_d_bus: GpuVec4::splat(0.2),
-        adaa_drive: GpuVec4::from_array([0.5, 1.25, 2.5, 5.0]),
-        lru_bias_drive: GpuVec4::splat(0.1),
-        lin_mix: GpuVec4::zero(),
-        wavefolder_mix: GpuVec4::from_array([0.0, 0.2, 0.5, 0.8]),
-        glu_mix: GpuVec4::from_array([0.1, -0.2, 0.3, -0.4]),
-        out_gain: GpuVec4::splat(1.0),
-    };
+    let folded3 = SonaToneFolded3::from_weights(&tone, svf.k);
 
-    let mut stereo_state = SonaBlockStateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
+    let mut strip_params = StripParamsV5::<GpuVec4>::identity_bypass();
+    strip_params.cells[0].s.drive = GpuVec4::from_array([0.5, 1.25, 2.5, 5.0]);
+    strip_params.cells[0].s.lin_mix = GpuVec4::zero();
+    strip_params.cells[0].s.wf_mix = GpuVec4::from_array([0.0, 0.2, 0.5, 0.8]);
+
+    let mut strip_state = StripHotStateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
     for _ in 0..256 {
-        let out = step_core_quad_v4_stereo8(InterleavedStereo8::zero(), &mut stereo_state, &params);
-        let (ll, lr) = out.lru_state.into_lr();
-        let (ol, or) = out.o_tilde.into_lr();
-        let (el, er) = out.e_tilde.into_lr();
-        for lane in 0..4 {
-            assert_eq!(ll.to_array()[lane].to_bits(), 0);
-            assert_eq!(lr.to_array()[lane].to_bits(), 0);
-            assert_eq!(ol.to_array()[lane].to_bits(), 0);
-            assert_eq!(or.to_array()[lane].to_bits(), 0);
-            assert_eq!(el.to_array()[lane].to_bits(), 0);
-            assert_eq!(er.to_array()[lane].to_bits(), 0);
-        }
+        let out = step_strip_v5_stereo8(
+            [0.0, 0.0],
+            InterleavedStereo8::zero(),
+            InterleavedStereo8::zero(),
+            StripCoreMode::Live2x,
+            &mut strip_state,
+            None,
+            &strip_params,
+        );
+        assert_eq!(out.out[0].to_bits(), 0);
+        assert_eq!(out.out[1].to_bits(), 0);
     }
 
     // Separate Vec4 left/right paths vs StereoVec8 across folded SVF + AlgADAA1 match 0 ULP,
-    // and dual-mono CoreQuadV4 preserves L == R at 0 ULP.
+    // and dual-mono SONA v5.0 strip preserves L == R at 0 ULP.
     let mut s1_l = GpuVec4::zero();
     let mut s2_l = GpuVec4::zero();
     let mut s1_r = GpuVec4::zero();
@@ -107,7 +72,8 @@ fn test_sona_kernels_zero_dc_and_0ulp_stereo_and_watermark_invariance() {
     let mut ts1 = InterleavedStereo8::<GpuVec4>::zero();
     let mut ts2 = InterleavedStereo8::<GpuVec4>::zero();
     let mut ap_st = InterleavedStereo8::<GpuVec4>::zero();
-    let mut st_mono = SonaBlockStateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
+    let mut st_mono = StripHotStateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
+    let adaa_drive = strip_params.cells[0].s.drive;
 
     for t in 0..128 {
         let xl = ((t as f32) * 0.13 - 8.0) * 0.4;
@@ -115,15 +81,13 @@ fn test_sona_kernels_zero_dc_and_0ulp_stereo_and_watermark_invariance() {
         let ul = GpuVec4::splat_pair(xl, xl * 0.75);
         let ur = GpuVec4::splat_pair(xr, xr * 1.25);
 
-        let (tone_l, bp_l) =
-            step_tpt_svf_folded3_vec4(ul, &mut s1_l, &mut s2_l, &params.svf, &folded3);
-        let (tone_r, bp_r) =
-            step_tpt_svf_folded3_vec4(ur, &mut s1_r, &mut s2_r, &params.svf, &folded3);
+        let (tone_l, bp_l) = step_tpt_svf_folded3_vec4(ul, &mut s1_l, &mut s2_l, &svf, &folded3);
+        let (tone_r, bp_r) = step_tpt_svf_folded3_vec4(ur, &mut s1_r, &mut s2_r, &svf, &folded3);
         let (tone_st, bp_st) = step_tpt_svf_folded3_stereo8(
             InterleavedStereo8::from_lr(ul, ur),
             &mut ts1,
             &mut ts2,
-            &params.svf,
+            &svf,
             &folded3,
         );
         assert_eq!(tone_st.into_lr().0.to_array(), tone_l.to_array());
@@ -131,8 +95,8 @@ fn test_sona_kernels_zero_dc_and_0ulp_stereo_and_watermark_invariance() {
         assert_eq!(bp_st.into_lr().0.to_array(), bp_l.to_array());
         assert_eq!(bp_st.into_lr().1.to_array(), bp_r.to_array());
 
-        let rl = tone_l.mul(params.adaa_drive);
-        let rr = tone_r.mul(params.adaa_drive);
+        let rl = tone_l.mul(adaa_drive);
+        let rr = tone_r.mul(adaa_drive);
         let (odd_l, even_l, prev_l_next) = eval_alg_adaa1_vec4(adaa_prev_l, rl);
         let (odd_r, even_r, prev_r_next) = eval_alg_adaa1_vec4(adaa_prev_r, rr);
         adaa_prev_l = prev_l_next;
@@ -147,41 +111,34 @@ fn test_sona_kernels_zero_dc_and_0ulp_stereo_and_watermark_invariance() {
         assert_eq!(e8_l.to_array(), even_l.to_array());
         assert_eq!(e8_r.to_array(), even_r.to_array());
 
-        let dm_out =
-            step_core_quad_v4_stereo8(InterleavedStereo8::from_lr(ul, ul), &mut st_mono, &params);
-        assert_eq!(
-            dm_out.o_tilde.into_lr().0.to_array().map(f32::to_bits),
-            dm_out.o_tilde.into_lr().1.to_array().map(f32::to_bits)
+        let dm_out = step_strip_v5_stereo8(
+            [xl, xl],
+            InterleavedStereo8::zero(),
+            InterleavedStereo8::zero(),
+            StripCoreMode::Live2x,
+            &mut st_mono,
+            None,
+            &strip_params,
         );
-        assert_eq!(
-            dm_out.e_tilde.into_lr().0.to_array().map(f32::to_bits),
-            dm_out.e_tilde.into_lr().1.to_array().map(f32::to_bits)
-        );
+        assert_eq!(dm_out.out[0].to_bits(), dm_out.out[1].to_bits());
     }
 
-    // Kautz Vec4 vs StereoVec8 0-ULP parity + Op-P zero-DC equilibrium.
-    let mut kz_v4 = KautzQuadState::new(
-        GpuVec4::from_array([0.92, 0.88, 0.80, 0.72]),
-        GpuVec4::from_array([0.18, 0.25, 0.35, 0.45]),
-        GpuVec4::from_array([0.3, 0.4, 0.5, 0.6]),
-        GpuVec4::from_array([1.0, -0.5, 0.25, 0.8]),
-        GpuVec4::from_array([0.1, 0.2, -0.3, 0.4]),
-        GpuVec4::from_array([-0.5, 0.9, 0.1, -0.2]),
-        GpuVec4::from_array([0.2, -0.1, 0.3, -0.4]),
-    );
-    let mut kz_s8 = kz_v4;
+    // ApModalBank8 dual-mono 0-ULP parity + HB31 live oversampling zero-DC equilibrium.
+    let mut modal = ApModalBank8::new();
+    let mut hb_up = HbFir31UpsamplerStereo::new();
+    let mut hb_dn = HbFir31Downsampler2Ch::new();
     for t in 0..64 {
-        let xl = (t as f32) * 0.02 - 0.5;
-        let xr = 0.5 - (t as f32) * 0.03;
-        let (yv4_l, yv4_r) = step_kautz_quad_vec4(&mut kz_v4, xl, xr);
-        let (ys8_l, ys8_r) =
-            step_kautz_quad_stereo8::<InterleavedStereo8<GpuVec4>>(&mut kz_s8, xl, xr);
-        assert_eq!(yv4_l.to_bits(), ys8_l.to_bits());
-        assert_eq!(yv4_r.to_bits(), ys8_r.to_bits());
+        let x = (t as f32) * 0.02 - 0.5;
+        let (ym, _) = modal.step_stereo([x, x]);
+        assert_eq!(ym[0].to_bits(), ym[1].to_bits());
+        let sub = hb_up.step([0.0, 0.0]);
+        let dn = hb_dn.step(sub[0], sub[1]);
+        assert_eq!(dn[0].to_bits(), 0);
+        assert_eq!(dn[1].to_bits(), 0);
     }
 
-    for spec in [LITE_SPEC, FULL_SPEC, PRO_SPEC, ULTRA_SPEC] {
-        assert_eq!(spec.svf_quads * 4, spec.lanes());
+    for spec in [LITE_V5_SPEC, FULL_V5_SPEC, PRO_V5_SPEC, ULTRA_V5_SPEC] {
+        assert_eq!(spec.stereo_lanes(), spec.strips * 8);
     }
     assert_eq!(clamp_transport_delay_f32(200.0, 128, false), 126.0);
     assert_eq!(clamp_transport_delay_f32(200.0, 128, true), 125.0);
@@ -195,37 +152,6 @@ fn test_sona_kernels_zero_dc_and_0ulp_stereo_and_watermark_invariance() {
         assert_eq!(hi.to_bits(), 0);
         assert_eq!(hq.to_bits(), 0);
         assert_eq!(tracker.step(hi, hq).map(f32::to_bits), [0; 4]);
-    }
-
-    // Check Kautz associative complex modal scan parity on lane 0.
-    let mut kz_seq = KautzQuadState::new(
-        GpuVec4::splat(0.9),
-        GpuVec4::splat(0.2),
-        GpuVec4::splat(0.4),
-        GpuVec4::splat(1.0),
-        GpuVec4::splat(0.5),
-        GpuVec4::splat(1.0),
-        GpuVec4::splat(0.5),
-    );
-    let mut scan_acc = ComplexModalScanElem::identity();
-    for t in 0..32 {
-        let x = ((t as f32) * 0.21).wrap_burst();
-        let _ = step_kautz_quad_vec4(&mut kz_seq, x, 0.0);
-        scan_acc =
-            compose_complex_modal_scan(scan_acc, ComplexModalScanElem::from_step(0.9, 0.2, 0.4, x));
-    }
-    assert!(ulp_distance_f32(kz_seq.z_re_l.to_array()[0], scan_acc.b_re) <= 2);
-    assert!(ulp_distance_f32(kz_seq.z_im_l.to_array()[0], scan_acc.b_im) <= 2);
-}
-
-trait BurstHelper {
-    fn wrap_burst(self) -> f32;
-}
-
-impl BurstHelper for f32 {
-    fn wrap_burst(self) -> f32 {
-        let k = (self * 0.1) as i32;
-        self - (k as f32) * 10.0 - 0.4
     }
 }
 
@@ -362,7 +288,7 @@ proptest! {
 }
 
 #[test]
-fn test_m10b_upgrades_cross_kernel_continuity_parity_and_invariants() {
+fn test_cross_kernel_continuity_parity_and_invariants() {
     assert_eq!(core::mem::size_of::<T1SubHarmonicKernel>(), 28);
     assert_eq!(core::mem::size_of::<OpNPreHotState>(), 28);
     assert_eq!(core::mem::size_of::<OpNPreHoisted>(), 24);
@@ -388,7 +314,7 @@ fn test_m10b_upgrades_cross_kernel_continuity_parity_and_invariants() {
     assert!(y0.0.is_finite() && y0.1.is_finite());
     assert!(y1.0.is_finite() && y1.1.is_finite());
 
-    // 3. Selective-Duhem ParaLRU forward tile matches sequential stereo8 + M/S + GLU CoreQuad.
+    // 3. Selective-Duhem ParaLRU forward tile matches sequential stereo8 + SONA v5.0 strip step.
     let duhem = ParaLruDuhemParams::clamped(0.92, 0.25, 0.35, 1.4, 0.6, 0.3, 0.5);
     let mut x_l = [0.0_f32; 8];
     let mut x_r = [0.0_f32; 8];
@@ -428,43 +354,23 @@ fn test_m10b_upgrades_cross_kernel_continuity_parity_and_invariants() {
     );
     assert!(adj.adj_gamma_duhem.is_finite() && adj.adj_stereo_link.is_finite());
 
-    let core_params = CoreQuadV4ParamsStereo4 {
-        svf: TptSvfCoeffs4::from_gk(GpuVec4::splat(0.25), GpuVec4::splat(0.7)),
-        tone: SonaToneFoldedBlock0::from_weights(&SonaToneWeights4::lp_only()),
-        lru: coeffs_d,
-        two_svf_g: GpuVec4::splat(0.5),
-        svf_k_nl: GpuVec4::zero(),
-        rect_sign: GpuVec4::splat(1.0),
-        g0: GpuVec4::splat(0.9),
-        g_inf: GpuVec4::splat(1.1),
-        d_pre: GpuVec4::splat(0.2),
-        se_w_sq: GpuVec4::splat(0.25),
-        se_d_bus: GpuVec4::splat(0.1),
-        adaa_drive: GpuVec4::splat(1.5),
-        lru_bias_drive: GpuVec4::splat(0.1),
-        lin_mix: GpuVec4::zero(),
-        wavefolder_mix: GpuVec4::splat(0.3),
-        glu_mix: GpuVec4::splat(0.25),
-        out_gain: GpuVec4::splat(1.0),
-    };
-    let mut core_state = SonaBlockStateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
-    let u_ms = couple_ms_input_stereo8(
+    let mut strip_params = StripParamsV5::<GpuVec4>::identity_bypass();
+    strip_params.w_in_mid = GpuVec4::splat(0.6);
+    strip_params.w_in_side = GpuVec4::splat(-0.4);
+    strip_params.cells[0].s.drive = GpuVec4::splat(1.5);
+    strip_params.cells[0].s.lin_mix = GpuVec4::zero();
+    strip_params.cells[0].s.wf_mix = GpuVec4::splat(0.3);
+    let mut strip_state = StripHotStateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
+    let strip_out = step_strip_v5_stereo8(
+        [0.5, -0.25],
         InterleavedStereo8::zero(),
-        0.5,
-        -0.25,
-        GpuVec4::splat(0.6),
-        GpuVec4::splat(-0.4),
+        InterleavedStereo8::zero(),
+        StripCoreMode::Live2x,
+        &mut strip_state,
+        None,
+        &strip_params,
     );
-    let core_out = step_core_quad_v4_stereo8(u_ms, &mut core_state, &core_params);
-    assert!(core_out.o_tilde.into_lr().0.to_array()[0].is_finite());
-
-    let mut phs_state = CoreQuadV4Block0StateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
-    let phs_params = CoreQuadV4ParamsStereo4 {
-        svf_k_nl: GpuVec4::splat(4.0),
-        ..core_params
-    };
-    let phs_out = step_core_quad_v4_phs_stereo8(u_ms, &mut phs_state, &phs_params);
-    assert!(phs_out.o_tilde.into_lr().0.to_array()[0].is_finite());
+    assert!(strip_out.out[0].is_finite() && strip_out.out[1].is_finite());
 
     // 4. Op-T unified sigma_sat limiter + continuous mu_freeze writeback.
     let fb_params = OpTFeedbackParams {

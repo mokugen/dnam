@@ -14,14 +14,9 @@ pub use er_sparse::{
     ER_SPARSE_DELAY_FRAC_BITS, ER_SPARSE_DELAY_FRAC_INV_F32, ER_SPARSE_DELAY_FRAC_MASK,
     ER_SPARSE_DELAY_FRAC_SCALE_F32, ER_SPARSE_FULL_TAPS, ER_SPARSE_LITE_TAPS,
     ER_SPARSE_MAX_DELAY_INT, ER_SPARSE_MAX_DELAY_Q6, ER_SPARSE_RING_CAP, ER_SPARSE_RING_MASK,
-    ErSparseBankHot, ErSparseTapHot, step_er_sparse_bank,
 };
 
-pub use kautz::{
-    ComplexModalScanElem, KautzQuadState, PhasorQ32Bank4, algebraic_unit_rotor_f32,
-    compose_complex_modal_scan, eval_kautz_sweep_contraction_f32, eval_q32_quadrature_f32,
-    step_kautz_quad_stereo8, step_kautz_quad_vec4,
-};
+pub use kautz::{PhasorQ32Bank4, algebraic_unit_rotor_f32, eval_q32_quadrature_f32};
 pub use op_p::{
     CarrierBasisWeightsVec4, HILBERT_ALPHA_I, HILBERT_ALPHA_I_BITS, HILBERT_ALPHA_Q,
     HILBERT_ALPHA_Q_BITS, HILBERT_H1_ANCHOR_BITS, HILBERT_H1_ANCHOR_RATES_HZ, HILBERT_H1_STAGES,
@@ -101,7 +96,8 @@ pub fn compute_op_p_and_phasor_pair(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::simd::{GpuVec4, InterleavedStereo8, KernelVec4};
+    use crate::simd::{GpuVec4, KernelVec4};
+    use crate::sona_core::ApModalBank8;
     use proptest::prelude::*;
 
     /// verify[dsp.crossbar.top-of-frame]
@@ -109,7 +105,7 @@ mod tests {
     /// verify[dsp.op-t.window.m2-pitch]
     /// verify[dsp.op-t.window.m3-barberpole]
     #[test]
-    fn test_compute_op_p_and_phasor_pair_with_op_t_and_kautz_pipeline() {
+    fn test_compute_op_p_and_phasor_pair_with_op_t_and_ap_modal_pipeline() {
         let mut dc_blocker = T1DcBlockerKernel::new();
         let mut hilbert = HilbertH1Kernel::new();
         let mut tracker = T1SubHarmonicKernel::new();
@@ -117,15 +113,7 @@ mod tests {
 
         let mut ring_l = [0.0_f32; 64];
         let mut ring_ap = [0.0_f32; 32];
-        let mut kautz = KautzQuadState::new(
-            GpuVec4::splat(0.85),
-            GpuVec4::splat(0.20),
-            GpuVec4::splat(0.15),
-            GpuVec4::splat(0.40),
-            GpuVec4::splat(0.05),
-            GpuVec4::splat(0.40),
-            GpuVec4::splat(-0.05),
-        );
+        let mut modal = ApModalBank8::new();
 
         let mut freeze_snapshot = [0.0_f32; 64];
         for n in 0..256 {
@@ -177,12 +165,10 @@ mod tests {
                 assert_eq!(ring_l.map(f32::to_bits), freeze_snapshot.map(f32::to_bits));
             }
 
-            let (yl, yr) = step_kautz_quad_stereo8::<InterleavedStereo8<GpuVec4>>(
-                &mut kautz,
-                op_p.features[0],
-                diffused,
+            let (yl, yr) = modal.step_stereo([op_p.features[0], diffused]);
+            assert!(
+                yl[0].is_finite() && yl[1].is_finite() && yr[0].is_finite() && yr[1].is_finite()
             );
-            assert!(yl.is_finite() && yr.is_finite());
         }
     }
 

@@ -6,7 +6,6 @@ use crate::simd::{KernelVec4, StereoVec8, const_taylor_inv_fact_f32};
 
 pub mod ap_modal;
 pub mod ltv;
-pub mod phs;
 pub mod scans;
 pub mod tone_folded;
 
@@ -20,15 +19,6 @@ pub use ltv::{
     TptSvfLtvStepContext, eval_tpt_svf_ltv_coeffs_vec4, eval_tpt_svf_ltv_step_adjoint,
     step_tpt_svf_ltv_folded_stereo8, step_tpt_svf_ltv_folded_vec4, step_tpt_svf_ltv_stereo8,
     step_tpt_svf_ltv_vec4,
-};
-pub use phs::{
-    MAX_SVF_K_NL, PhsPredCorrAdjointTerms, PhsPredCorrPassBCoeffs, PhsPredCorrStepContext,
-    SVF_PHS_E_MAX, TptSvfPhsPredCorrState, eval_phs_pred_corr_pass_b_coeffs,
-    eval_phs_pred_corr_step_adjoint, phs_pred_corr_pass_a_adjoint_elem,
-    phs_pred_corr_pass_a_scan_elem, phs_pred_corr_pass_b_adjoint_elem,
-    phs_pred_corr_pass_b_scan_elem, step_tpt_svf_phs_stereo8, step_tpt_svf_phs_vec4,
-    step_tpt_svf_pred_corr_phs_folded_stereo8, step_tpt_svf_pred_corr_phs_stereo8,
-    step_tpt_svf_pred_corr_phs_vec4,
 };
 pub use scans::{
     TptAdjointElem, TptScanElem, apply_tpt_adjoint, apply_tpt_init, compose_tpt_adjoint_scan,

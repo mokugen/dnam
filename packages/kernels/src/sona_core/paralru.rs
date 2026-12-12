@@ -5,7 +5,6 @@
 pub mod adjoint;
 pub mod duhem_adjoint;
 pub mod duhem_scans;
-pub mod duhem_v4;
 pub mod scans;
 pub mod soft_rect;
 
@@ -22,12 +21,6 @@ pub use duhem_adjoint::{
 pub use duhem_scans::{
     MAX_PARALRU_TWO_SVF_G_F32, ParaLruDuhemForwardOut, ParaLruDuhemParams,
     run_paralru_duhem_forward_partial_tile, run_paralru_duhem_forward_tile,
-};
-pub use duhem_v4::{
-    paralru_duhem_v4_adjoint_step_elem, run_paralru_duhem_v4_adjoint_scan_partial_tile,
-    run_paralru_duhem_v4_adjoint_scan_tile, run_paralru_duhem_v4_forward_partial_tile,
-    run_paralru_duhem_v4_forward_tile, step_paralru_duhem_v4_stereo8, step_paralru_duhem_v4_vec4,
-    step_paralru_v4_stereo8, step_paralru_v4_vec4,
 };
 pub use scans::{
     LinearScanElem, apply_linear_scan, compose_linear_scan, run_paralru_forward_partial_tile,

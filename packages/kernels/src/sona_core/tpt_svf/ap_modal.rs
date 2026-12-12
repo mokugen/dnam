@@ -327,6 +327,8 @@ mod tests {
     /// verify[dsp.op-m.kautz.tier-allocation]
     /// verify[dsp.op-m.kautz.coupled-form]
     /// verify[dsp.op-m.kautz.radial-gate]
+    /// verify[dsp.op-m.kautz.dual-state]
+    /// verify[dsp.op-m.kautz.sweep-contraction]
     #[test]
     fn test_ap_chained_l_modal_orthogonality_gram_conditioning_44k1_to_384k() {
         let rates_hz = [44_100.0_f64, 48_000.0, 96_000.0, 192_000.0, 384_000.0];
