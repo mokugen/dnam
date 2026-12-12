@@ -6,6 +6,7 @@ pub mod model;
 pub mod pooled;
 pub mod progress;
 pub mod seeders;
+pub mod vector_fit;
 
 pub use eval::{
     CORE_PDC_BYPASS_1X, CORE_PDC_LIVE_2X, Hb31DownStateF64, Hb31UpStateF64, LModalBiquadGradsF64,
@@ -44,4 +45,12 @@ pub use seeders::{
     SSM_LFO_MAX_HZ, SSM_QUAD_LFO_COUNT, SSM_SHIMMER_MAX_HZ, SsmLfoSeed,
     detect_gcc_phat_cepstrum_peaks, run_cpu_op_p_probe, scaled_gcc_max_lag,
     seed_sparse_er_from_gcc_phat, seed_ssm_lfo_and_shimmer,
+};
+pub use vector_fit::{
+    ERB_VF_MAX_HZ, ERB_VF_MIN_HZ, ErbSpectrum2048, ErbVectorFitConfig, ErbVectorFitResult,
+    NUM_ERB_VF_BINS, RelocatedModalPole, build_erb_frequency_grid, estimate_erb_bla_spectrum,
+    eval_acoustic_transfer_at_bins, eval_l_modal_at_freqs, eval_sparse_er_at_freqs,
+    eval_t_dense_at_freqs, extract_sparse_er_candidates, fit_acoustic_erb_vector_fit, hz_to_erb,
+    real_matrix_eigenvalues, relocate_poles_vector_fitting,
+    seed_v5_acoustic_and_temporal_from_audio,
 };

@@ -5,8 +5,10 @@
 use std::hint::black_box;
 
 use dnam_train::{
-    SonaV5EvalConfig, SonaV5ModelF64, contract_256d_gram_tiled_wide192, eval_v5_model_chunked_bptt,
-    eval_v5_model_forward, solve_uplo_u_cholesky_2ch,
+    ErbSpectrum2048, ErbVectorFitConfig, LModalBiquadF64, NUM_ERB_VF_BINS, SonaV5EvalConfig,
+    SonaV5ModelF64, build_erb_frequency_grid, contract_256d_gram_tiled_wide192,
+    eval_acoustic_transfer_at_bins, eval_v5_model_chunked_bptt, eval_v5_model_forward,
+    fit_acoustic_erb_vector_fit, solve_uplo_u_cholesky_2ch,
 };
 use hotpath::criterion::{Criterion, Throughput, criterion_group, criterion_main};
 
@@ -93,9 +95,72 @@ fn bench_sona_v5_forward_and_bptt(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_erb_vector_fit_2048(c: &mut Criterion) {
+    let sr = 48_000.0;
+    let freqs = build_erb_frequency_grid(sr, NUM_ERB_VF_BINS);
+    let biquads = [
+        LModalBiquadF64 {
+            log2_fc_hz: 110.0_f64.log2(),
+            k: 0.22,
+            b_gamma: 1.0,
+            w_lp_l: 0.28,
+            w_lp_r: 0.25,
+            w_bp_l: -0.18,
+            w_bp_r: -0.19,
+            ..LModalBiquadF64::default()
+        },
+        LModalBiquadF64 {
+            log2_fc_hz: 640.0_f64.log2(),
+            k: 0.14,
+            b_gamma: 1.0,
+            w_lp_l: 0.19,
+            w_lp_r: 0.17,
+            w_bp_l: 0.21,
+            w_bp_r: 0.22,
+            ..LModalBiquadF64::default()
+        },
+        LModalBiquadF64 {
+            log2_fc_hz: 2_950.0_f64.log2(),
+            k: 0.20,
+            b_gamma: 1.0,
+            w_lp_l: 0.17,
+            w_lp_r: 0.15,
+            w_bp_l: -0.22,
+            w_bp_r: -0.23,
+            ..LModalBiquadF64::default()
+        },
+    ];
+    let t_dense: Vec<f64> = (0..16)
+        .map(|k| 0.12 * (-0.28 * (k as f64)).exp() * ((k as f64) * 0.9 + 0.4).cos())
+        .collect();
+    let (h_l, h_r) = eval_acoustic_transfer_at_bins(&t_dense, &t_dense, &biquads, &[], &freqs, sr);
+    let spec = ErbSpectrum2048 {
+        sample_rate_hz: sr,
+        freqs_hz: freqs,
+        h_l,
+        h_r,
+        weights: vec![1.0; NUM_ERB_VF_BINS],
+        ir_l: Vec::new(),
+        ir_r: Vec::new(),
+    };
+    let cfg = ErbVectorFitConfig {
+        num_l_modal: 16,
+        num_t_dense: 64,
+        max_sparse_er: 0,
+        ..ErbVectorFitConfig::default()
+    };
+    c.bench_function("erb_vector_fit_2048_cab", |b| {
+        b.iter(|| {
+            fit_acoustic_erb_vector_fit(black_box(&spec), black_box(&cfg))
+                .expect("ERB VF bench must succeed")
+        });
+    });
+}
+
 criterion_group!(
     benches,
     bench_wide192_and_cholesky,
-    bench_sona_v5_forward_and_bptt
+    bench_sona_v5_forward_and_bptt,
+    bench_erb_vector_fit_2048
 );
 criterion_main!(benches);
