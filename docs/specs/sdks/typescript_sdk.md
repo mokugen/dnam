@@ -32,13 +32,14 @@ adrs:
   - ADR-0026
   - ADR-0027
   - ADR-0030
+  - ADR-0031
 ---
 
 # TypeScript SDK (`@dnam-project/dnam`): Idiomatic TypeScript 7 Interface, Dual-Target N-API v10 + WASM SIMD128 Runtime, WebGPU Trainer & WebAudio Contract
 
 This specification defines the normative architecture, feature-module layout, TypeScript 7 typing and Biome hygiene rules, dual-target N-API v10 plus WebAssembly SIMD128 runtime invariants, WebGPU trainer driver, WebAudio `AudioWorklet` bridge, and native behavioral parity contracts for `@dnam-project/dnam` ([JavaScript SDK README](../../../packages/js/README.md)).
 
-The TypeScript SDK consumes the native runtime engine and shared mathematical kernels defined in the [Rust Implementation Specification](rust_sdk.md) for SONA v5.0 ([SONA architecture](../architecture/sona_architecture.md)). Rationales appear in [`ADR-0013`](../../adr/0013-typescript-sdk-architecture-and-dual-target-runtime.md), [`ADR-0015`](../../adr/0015-realtime-host-concurrency-spsc-and-telemetry-seqlock.md), [`ADR-0022`](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [`ADR-0026`](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md), [`ADR-0027`](../../adr/0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md), and [`ADR-0030`](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md).
+The TypeScript SDK consumes the native runtime engine and shared mathematical kernels defined in the [Rust Implementation Specification](rust_sdk.md) for SONA v5.0 ([SONA architecture](../architecture/sona_architecture.md)). Rationales appear in [`ADR-0013`](../../adr/0013-typescript-sdk-architecture-and-dual-target-runtime.md), [`ADR-0015`](../../adr/0015-realtime-host-concurrency-spsc-and-telemetry-seqlock.md), [`ADR-0022`](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [`ADR-0026`](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md), [`ADR-0027`](../../adr/0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md), [`ADR-0030`](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md), and [`ADR-0031`](../../adr/0031-suite-agile-post-quantum-container-security.md).
 
 ---
 
@@ -58,7 +59,7 @@ flowchart LR
         Eng["engine/: Engine, process, render, stream, bypass scopes"]
         Par["parameters/ & tempo/: Parameter, ControlSpace, clampParameters, Tempo, Subdivisions"]
         Sch["schema/: Pure TS Interfaces, v5.0 sona camelCase Codec, Native Schema + JCS"]
-        Prov["provenance/: verify, sign, seal/unseal, dau1, preview, watermark"]
+        Prov["provenance/: verify, sign, seal/unseal, dau2, preview, watermark"]
         Dsp["dsp/: SONA v5.0 Reference Kernels (transport, modal, tpt-svf, paralru, algadaa1, gra-bus, mixing)"]
         Web["web-audio/: DnamAudioNode, AudioWorkletProcessor, SAB + Atomics"]
         Gpu["trainer/: Desktop/Worker WebGPU .wgsl Driver (4,096 B L+M / 2,064 B D+S) + Async WASM Worker Pool"]
@@ -373,8 +374,8 @@ Both `verify` and `unseal` MUST fail closed (`"ERR_DNAM_PROVENANCE"`) whenever a
 
 | Exported Group (`@dnam-project/dnam/provenance`) | Key Functions & Wire Contracts | Specification Reference |
 | :--- | :--- | :--- |
-| **Verification & Signing** | `verify`, `enforcePolicy`, `immutableHeaderSha256`, `signCreatorHeader`, `signMarketplaceReceipt`, `signDeviceCertificate`, `verifyDeviceCertificate` | `ref[sec.sig.prefix-delegation]`, `ref[sec.drm.oem-certificate]` |
-| **HPKE `.dnam-seal` (`DNSL`) & Envelopes** | `seal`, `unseal` (RFC 9180 HPKE `0x0020` / `0x0001` / `0x0003` + ChaCha20-Poly1305 AEAD), `encodeDau1`, `decodeDau1`, `buildDme1Header`, `parseDme1Plaintext` | `ref[sec.drm.dnsl-public-framing]`, `ref[sec.sig.dau1-envelope]` |
+| **Verification & Signing** | `verify`, `enforcePolicy`, `immutableHeaderSha256`, `signCreatorHeader`, `signMarketplaceReceipt` (RFC 10073 `MLDSA87-ECDSA-P384-SHA384`, suite `0x0002`), `signDeviceCertificate`, `verifyDeviceCertificate` (SLH-DSA-SHAKE-192s, suite `0x0001`) | `ref[sec.sig.suite-agile-pqc]`, `ref[sec.sig.prefix-delegation]`, `ref[sec.drm.oem-certificate]` |
+| **HPKE `.dnam-seal` (`DNSL`) & Envelopes** | `seal`, `unseal` (`draft-ietf-hpke-pq` ML-KEM-1024 + P-384 + SHAKE256 + ChaCha20-Poly1305 AEAD, suite `0x0001`), `encodeDau2`, `decodeDau2`, `buildDme1Header`, `parseDme1Plaintext` | `ref[sec.drm.dnsl-public-framing]`, `ref[sec.sig.dau1-envelope]` |
 | **Preview Containment (`.dnam-prev`)** | `computePreviewWindow`, `validatePreviewSwitchOptions`, plus DAW/hardware host rejection of `containerKind === "preview"` on load and hot-swap `reload` | `ref[sec.preview.containment]` |
 | **Buyer Watermarking & Structural Hash** | `applyGaugeWatermark` (`L_modal` reciprocal + `<= -110 dB` `SO(4)`/`SO(8)` + 0-ULP signed-permutation strip gauge), `generateTardosCode`, `applyTardosWatermark` (live-carrier `f32` `W_ro`/`T_dense`/`L_modal` + `fp16` `W_ro_head`/`GRA` under `REQ-8.5` with `2 * fp16_ulp(w)` floor), `scoreTardosWatermark`, `extractStructuralHash` (224-D / `15*M_tier`), `structuralCosineSimilarity` | `ref[sec.watermark.reciprocal-gauge]`, `ref[sec.watermark.tardos-code]`, `ref[sec.anticlone.cabinet-fingerprint]` |
 
