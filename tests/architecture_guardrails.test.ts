@@ -315,10 +315,11 @@ function checkSonaShadersArtifacts(): void {
   expect(manifest.version).toBe(1);
 
   const expectedKernels = [
-    "prescreen_population",
-    "fused_core_scan_256",
-    "adjoint_scan_256",
-    "tile_mix_fwd_adj",
+    "strip_lm_fwd_256",
+    "strip_lm_adj_256",
+    "strip_ds_fwd_256",
+    "strip_ds_adj_256",
+    "readout_downsample_256",
     "ozaki_gram_rhs_i32",
     "inner_opt_step",
   ].sort();
@@ -337,12 +338,12 @@ function checkSonaShadersArtifacts(): void {
       expect(entry.sha256, `${wgslRel} manifest sha256 mismatch`).toBe(actualSha);
       expect(
         entry.workgroup_sram_bytes,
-        `${wgslRel} workgroup_sram_bytes must fit <= 15,872 B`,
+        `${wgslRel} workgroup_sram_bytes must fit <= 4,096 B`,
       ).toBeGreaterThanOrEqual(0);
       expect(
         entry.workgroup_sram_bytes,
-        `${wgslRel} workgroup_sram_bytes must fit <= 15,872 B`,
-      ).toBeLessThanOrEqual(15_872);
+        `${wgslRel} workgroup_sram_bytes must fit <= 4,096 B`,
+      ).toBeLessThanOrEqual(4_096);
       expect(wgsl.trim().length, `${wgslRel} must be non-empty`).toBeGreaterThan(0);
       expect(wgsl, `${wgslRel} missing @workgroup_size(256, 1, 1)`).toContain(
         "@workgroup_size(256, 1, 1)",

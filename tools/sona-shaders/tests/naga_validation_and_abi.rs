@@ -1,21 +1,23 @@
 #![forbid(unsafe_code)]
 
-//! Integration tests verifying ABI layouts, SRAM ceilings, checked-in `.wgsl` artifacts,
-//! `wgsl/manifest.json` SHA-256 digests, and Naga/WebGPU validation (`ref[train.pipeline.webgpu-scans-and-ozaki]`).
+//! Integration tests verifying SONA v5.0 ABI layouts, `<= 4,096 B` SRAM ceilings, checked-in
+//! `.wgsl` artifacts, `wgsl/manifest.json` SHA-256 digests, and Naga/WebGPU validation
+//! (`ADR-0030`, `REQ-4.1`–`REQ-4.3`, `ref[train.pipeline.webgpu-scans-and-ozaki]`).
 
 use proptest::prelude::*;
 use sha2::{Digest, Sha256};
 use sona_shaders::abi::{
-    ADJOINT_CORE_SRAM_BYTES, AdjointScanUniforms, BLOCK_QUAD_SLOTS, EXIT_ADJ_BOUNDARY_VEC4_STRIDE,
-    FEATURE_VEC4_STRIDE, FUSED_CORE_SRAM_BYTES, FusedScanUniforms, INNER_OPT_SRAM_BYTES,
-    INVALID_QUAD_SLOT, InnerOptUniforms, LBFGS_MAX_HISTORY_M, LSSBROYDEN_MAX_HISTORY_M,
-    MAX_OUTGOING_PER_QUAD, MAX_SONA_TILES, MAX_WEBGPU_STORAGE_BUFFERS_PER_STAGE,
-    MAX_WORKGROUP_SRAM_BYTES, OZAKI_GRAM_SRAM_BYTES, OZAKI_SPLIT64_WORDS_PER_PAIR,
-    OZAKI_WORDS_PER_PAIR, OzakiGramUniforms, PRESCREEN_SEED_PARAM_STRIDE, PRESCREEN_SRAM_BYTES,
-    PrescreenUniforms, QUAD_PARAMS_VEC4_STRIDE, SONA_INTERBLOCK_TILES, SONA_TILE_COUNTS,
-    TILE_ADJ_BOUNDARY_VEC4_STRIDE, TILE_ADJ_LANE_VEC4_STRIDE, TILE_CKPT_VEC4_STRIDE,
-    TILE_DESC_VEC4_STRIDE, TILE_FRAMES, TILE_MIX_SRAM_BYTES, TILE_WEIGHT_GRAD_FLOATS,
-    TileMixUniforms, UNIFORM_STRUCT_BYTES, WORKGROUP_SIZE,
+    DS_CKPT_VEC4_STRIDE, DS_EXIT_ADJ_VEC4_STRIDE, DS_PARAMS_VEC4_STRIDE, DS_TILE_ADJ_VEC4_STRIDE,
+    GPU_DRY_COLUMNS, GPU_FEATURES_PER_STRIP, GPU_L_MODAL_BIQUADS, GPU_MAX_STRIPS,
+    GPU_STAT_MAX_COLUMNS, GPU_STRIPS_PER_TIER, GPU_VARPRO_COLUMNS, INNER_OPT_SRAM_BYTES,
+    InnerOptUniforms, LBFGS_MAX_HISTORY_M, LM_CKPT_VEC4_STRIDE, LM_EXIT_ADJ_VEC4_STRIDE,
+    LM_PARAMS_VEC4_STRIDE, LM_TILE_ADJ_VEC4_STRIDE, LSSBROYDEN_MAX_HISTORY_M,
+    MAX_WEBGPU_STORAGE_BUFFERS_PER_STAGE, MAX_WORKGROUP_SRAM_BYTES, OZAKI_GRAM_SRAM_BYTES,
+    OZAKI_SPLIT64_WORDS_PER_PAIR, OZAKI_WORDS_PER_PAIR, OzakiGramUniforms,
+    READOUT_DOWNSAMPLE_SRAM_BYTES, READOUT_PARAMS_VEC4_STRIDE,
+    REQ_4_2_WORKGROUP_SRAM_CEILING_BYTES, ReadoutDownsampleUniforms, STRIP_DS_SRAM_BYTES,
+    STRIP_LM_SRAM_BYTES, StripDsUniforms, StripLmUniforms, TILE_FRAMES, UNIFORM_STRUCT_BYTES,
+    WORKGROUP_SIZE,
 };
 use sona_shaders::compiler::ShaderPaths;
 use sona_shaders::manifest::{
@@ -38,10 +40,9 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 fn expected_sram_bytes(id: KernelId) -> u32 {
     match id {
-        KernelId::PrescreenPopulation => PRESCREEN_SRAM_BYTES,
-        KernelId::FusedCoreScan256 => FUSED_CORE_SRAM_BYTES as u32,
-        KernelId::AdjointScan256 => ADJOINT_CORE_SRAM_BYTES as u32,
-        KernelId::TileMixFwdAdj => TILE_MIX_SRAM_BYTES,
+        KernelId::StripLmFwd256 | KernelId::StripLmAdj256 => STRIP_LM_SRAM_BYTES as u32,
+        KernelId::StripDsFwd256 | KernelId::StripDsAdj256 => STRIP_DS_SRAM_BYTES as u32,
+        KernelId::ReadoutDownsample256 => READOUT_DOWNSAMPLE_SRAM_BYTES as u32,
         KernelId::OzakiGramRhsI32 => OZAKI_GRAM_SRAM_BYTES,
         KernelId::InnerOptStep => INNER_OPT_SRAM_BYTES,
     }
@@ -99,6 +100,7 @@ fn verify_artifact_records(
             .count();
         assert!(storage_bindings <= MAX_WEBGPU_STORAGE_BUFFERS_PER_STAGE);
         assert!(rec.workgroup_sram_bytes <= MAX_WORKGROUP_SRAM_BYTES as u32);
+        assert!(rec.workgroup_sram_bytes <= REQ_4_2_WORKGROUP_SRAM_CEILING_BYTES as u32);
     }
 }
 
@@ -107,32 +109,31 @@ fn test_abi_uniform_sizes_sram_ceilings_and_browser_helper() {
     assert_eq!(WORKGROUP_SIZE, 256);
     assert_eq!(TILE_FRAMES, 256);
     assert_eq!(UNIFORM_STRUCT_BYTES, 32);
-    assert_eq!(MAX_WORKGROUP_SRAM_BYTES, 15_872);
-    assert_eq!(FUSED_CORE_SRAM_BYTES, 15_360);
-    assert_eq!(ADJOINT_CORE_SRAM_BYTES, 14_848);
-    assert_eq!(TILE_MIX_SRAM_BYTES, 2_048);
-    assert_eq!(QUAD_PARAMS_VEC4_STRIDE, 28);
-    assert_eq!(TILE_CKPT_VEC4_STRIDE, 12);
-    assert_eq!(FEATURE_VEC4_STRIDE, 6);
-    assert_eq!(TILE_ADJ_LANE_VEC4_STRIDE, 11);
-    assert_eq!(TILE_ADJ_BOUNDARY_VEC4_STRIDE, 44);
-    assert_eq!(EXIT_ADJ_BOUNDARY_VEC4_STRIDE, 24);
-    assert_eq!(MAX_OUTGOING_PER_QUAD, 7);
-    assert_eq!(MAX_SONA_TILES, 37);
-    assert_eq!(SONA_TILE_COUNTS, [5, 13, 24, 37]);
-    assert_eq!(SONA_INTERBLOCK_TILES.len(), 37);
-    assert_eq!(
-        BLOCK_QUAD_SLOTS,
-        [
-            [0, 4, 8, INVALID_QUAD_SLOT],
-            [1, 5, 9, INVALID_QUAD_SLOT],
-            [2, 6, INVALID_QUAD_SLOT, INVALID_QUAD_SLOT],
-            [3, 7, INVALID_QUAD_SLOT, INVALID_QUAD_SLOT],
-        ]
-    );
-    assert_eq!(TILE_DESC_VEC4_STRIDE, 13);
-    assert_eq!(TILE_WEIGHT_GRAD_FLOATS, 48);
-    assert_eq!(PRESCREEN_SEED_PARAM_STRIDE, 16);
+    assert_eq!(MAX_WORKGROUP_SRAM_BYTES, 4_096);
+    assert_eq!(REQ_4_2_WORKGROUP_SRAM_CEILING_BYTES, 15_360);
+    assert_eq!(STRIP_LM_SRAM_BYTES, 4_096);
+    assert_eq!(STRIP_DS_SRAM_BYTES, 2_064);
+    assert_eq!(READOUT_DOWNSAMPLE_SRAM_BYTES, 2_560);
+    assert_eq!(OZAKI_GRAM_SRAM_BYTES, 4_096);
+    assert_eq!(INNER_OPT_SRAM_BYTES, 2_560);
+
+    assert_eq!(GPU_STRIPS_PER_TIER, [1, 2, 4, 8]);
+    assert_eq!(GPU_MAX_STRIPS, 8);
+    assert_eq!(GPU_FEATURES_PER_STRIP, 24);
+    assert_eq!(GPU_DRY_COLUMNS, 2);
+    assert_eq!(GPU_VARPRO_COLUMNS, [26, 50, 98, 194]);
+    assert_eq!(GPU_STAT_MAX_COLUMNS, 256);
+    assert_eq!(GPU_L_MODAL_BIQUADS, [8, 16, 24, 32]);
+
+    assert_eq!(LM_PARAMS_VEC4_STRIDE, 16);
+    assert_eq!(LM_CKPT_VEC4_STRIDE, 4);
+    assert_eq!(LM_EXIT_ADJ_VEC4_STRIDE, 8);
+    assert_eq!(LM_TILE_ADJ_VEC4_STRIDE, 16);
+    assert_eq!(DS_PARAMS_VEC4_STRIDE, 16);
+    assert_eq!(DS_CKPT_VEC4_STRIDE, 8);
+    assert_eq!(DS_EXIT_ADJ_VEC4_STRIDE, 12);
+    assert_eq!(DS_TILE_ADJ_VEC4_STRIDE, 10);
+    assert_eq!(READOUT_PARAMS_VEC4_STRIDE, 16);
     assert_eq!(OZAKI_WORDS_PER_PAIR, 6);
     assert_eq!(OZAKI_SPLIT64_WORDS_PER_PAIR, 4);
     assert_eq!(LSSBROYDEN_MAX_HISTORY_M, 32);
@@ -246,45 +247,35 @@ proptest! {
         g in any::<u32>(),
         h in any::<u32>(),
     ) {
-        check_uniform_zerocopy_roundtrip(&PrescreenUniforms {
-            num_seeds: a,
-            num_frames: b,
-            num_quads: c,
-            num_stems: d,
-            sample_rate_hz: e,
-            eps_floor: f,
-            _pad0: g,
-            _pad1: h,
-        })?;
-        check_uniform_zerocopy_roundtrip(&FusedScanUniforms {
+        check_uniform_zerocopy_roundtrip(&StripLmUniforms {
             num_frames: a,
             num_tiles: b,
-            num_quads: c,
+            num_strips: c,
             num_stems: d,
             tile_start: g,
-            soft_rect_eps: e,
-            tiny_crossing_eps: f,
-            block_idx: h,
+            pass_mode: h,
+            stage_mode: e.to_bits(),
+            mode_flags: f.to_bits(),
         })?;
-        check_uniform_zerocopy_roundtrip(&AdjointScanUniforms {
+        check_uniform_zerocopy_roundtrip(&StripDsUniforms {
             num_frames: a,
             num_tiles: b,
-            num_quads: c,
+            num_strips: c,
             num_stems: d,
-            pass_mode: g,
-            soft_rect_eps: e,
-            tiny_crossing_eps: f,
-            block_idx: h,
+            tile_start: g,
+            pass_mode: h,
+            mode_flags: e.to_bits(),
+            _pad0: f.to_bits(),
         })?;
-        check_uniform_zerocopy_roundtrip(&TileMixUniforms {
-            num_frames: a,
-            num_tiles: b,
-            num_active_tiles: c,
-            dir_mode: d,
-            num_stems: g,
-            block_wave: h,
-            num_quads: e.to_bits(),
-            _pad1: f.to_bits(),
+        check_uniform_zerocopy_roundtrip(&ReadoutDownsampleUniforms {
+            num_core_frames: a,
+            num_out_frames: b,
+            num_strips: c,
+            num_stems: d,
+            dir_mode: g,
+            filter_mode: h,
+            mode_flags: e.to_bits(),
+            feature_dim: f.to_bits(),
         })?;
         check_uniform_zerocopy_roundtrip(&OzakiGramUniforms {
             num_frames: a,
