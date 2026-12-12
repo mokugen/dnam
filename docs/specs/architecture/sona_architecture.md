@@ -388,7 +388,7 @@ The strip-major hot working-set slab packs hot weights and recursive states cont
 +---------------------------------------------------------------------------------------------------+
 | COLD TAIL [ActiveHot..) — Zero L1D Footprint on Hot 48 kHz Audio Loops:                           |
 |   - Master Cold Oversampler (HB63+z^-1+HB23 + Box2 regs) + Rate-Aware 3/2-Microchunk Ctrl Ring    |
-|   - Node 1 Gated Cold 2Ch HB15 m_core<->1x Crossing + Unified Arena 0 D=16 ControlBus GRA + TSYN  |
+|   - Node 1 Gated Cold 2Ch HB-FIR m_core<->1x Crossing + Unified Arena 0 D=16 ControlBus GRA + TSYN |
 |   - Cold fp16 W_ro_head[8][2][24] + Per-Quad Partitioned Schroeder Banks (44.1..384 kHz)          |
 |   - Cold T_dense Kaiser Polyphase High-SR Taps (<= 1,024 taps / 4 KiB @ 384 kHz, +0 B @ 48 kHz)   |
 |   - Cold T Extended Ring (1x f_host RAM, up to 5.0 s / 2^20 frames) & Lock-Free Ping-Pong Swap    |

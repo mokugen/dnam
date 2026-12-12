@@ -40,7 +40,7 @@ For requirements and architectural context, see [sona_architecture.md](../archit
 
 `r[dsp.op-m.recurrence.symplectic]`
 
-Inside the `CoreOversampler` (Live 2× 15-tap / Master 4× 63/23-tap symmetric linear-phase HB-FIR, 1× bypass at 352.8–384 kHz) 4-block Matryoshka SONA core, resonant and crossover filter quads occupy 4, 6, 8, or 10 `svf_quads` across Lite, Full, Pro, and Ultra with strict `CoreQuad[0..4]` prefix sharing, yielding 16, 24, 32, or 40 scalar TPT-SVF modes (one quad per 4-lane CoreQuad). Block 0 applies 1-step Predictor-Corrector passive PHS (`k_eff[n] = k + k_nl * min(v_1lin[n]², 64.0)`), while Blocks 1..3 run linear passive 2×2 ZDF trapezoidal state-variable filters with zero `FDIV`, `log`, or `exp` instructions in the audio loop.
+Inside the CoreOversampler (Live 2× 31-tap `HB31_LIVE` / Master 4× 63/23-tap symmetric linear-phase HB-FIR, 1× bypass at 352.8–384 kHz) seven-atom interleaved strip core, resonant and crossover TPT-SVF filters occupy 5 stages per strip (1, 2, 4, or 8 strips = 20, 40, 80, or 160 scalar TPT-SVF modes across Lite..Ultra). Stage 0 supports 1-step Predictor-Corrector passive PHS (`k_eff[n] = k + k_nl * min(v_1lin[n]², 64.0)`), while remaining stages run linear passive 2×2 ZDF trapezoidal state-variable filters with zero `FDIV`, `log`, or `exp` instructions in the audio loop.
 
 For a mode with cutoff frequency $f_c[n]$, prewarped ZOH tangent gain $g[n] = \tan(\pi f_c[n] / f_{s,\text{eff}}) > 0$, damping $k[n] = 1/Q[n] \ge 0$, $a_1 = 1 / (1 + g(g + k))$, $a_2 = g a_1$, and $a_3 = g a_2$, the nodal update and state transition follow:
 
@@ -280,7 +280,7 @@ $$s'[n-i] = s[n-i] + (\beta - \alpha)y[n-i], \qquad i \in \lbrace 1, 2 \rbrace$$
 flowchart LR
     X["Gated Input (g_in * x_L, g_in * x_R) @ f_s,core"] --> DC["Stereo 5 Hz DC Blocker (24 B)"] --> H1["Native f_s,core True Stereo H1 Lattice (128 B hot)"] --> Mid["Mid Analytic Pair 0.5*(i_L+i_R, q_L+q_R)"] --> LPF["1-Pole Pre-T1 LPF (g_trk)"] --> Tracker["8-Feature T1+ Rotor (56 B, rsqrt_pos_nr3):<br/>feat[0..4] Sub + feat[4..6] 2theta + feat[6] Octavia + feat[7] Stereo"]
     H1 -->|"carrier_basis_w_fp16 (24 B) * Q0.32"| Crossbar["Top-of-Frame Crossbar (Decoupled from Op-T wet_scale)"]
-    X --> Crossbar --> Core["4-Block CoreQuad Cascade"]
+    X --> Crossbar --> Core["Seven-Atom Interleaved Strip Cascade"]
     Tracker -->|"op_p_to_core_fp16"| Crossbar
 ```
 

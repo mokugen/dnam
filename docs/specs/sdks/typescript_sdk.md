@@ -2,7 +2,7 @@
 id: spec.sdks.typescript
 title: "TypeScript SDK (@dnam-project/dnam): Idiomatic TypeScript 7 Interface, Dual-Target N-API v10 + WASM SIMD128 Runtime, WebGPU Trainer & WebAudio Contract"
 status: canonical
-version: "4.0.0"
+version: "5.0.0"
 domain: sdks
 rule_prefixes:
   - "r[sdk.ts."
@@ -29,18 +29,16 @@ adrs:
   - ADR-0018
   - ADR-0019
   - ADR-0022
-  - ADR-0024
-  - ADR-0025
   - ADR-0026
   - ADR-0027
-  - ADR-0028
+  - ADR-0030
 ---
 
 # TypeScript SDK (`@dnam-project/dnam`): Idiomatic TypeScript 7 Interface, Dual-Target N-API v10 + WASM SIMD128 Runtime, WebGPU Trainer & WebAudio Contract
 
 This specification defines the normative architecture, feature-module layout, TypeScript 7 typing and Biome hygiene rules, dual-target N-API v10 plus WebAssembly SIMD128 runtime invariants, WebGPU trainer driver, WebAudio `AudioWorklet` bridge, and native behavioral parity contracts for `@dnam-project/dnam` ([JavaScript SDK README](../../../packages/js/README.md)).
 
-The TypeScript SDK consumes the native runtime engine and shared mathematical kernels defined in the [Rust Implementation Specification](rust_sdk.md) for SONA v4.0 ([SONA architecture](../architecture/sona_architecture.md)). Rationales appear in [`ADR-0013`](../../adr/0013-typescript-sdk-architecture-and-dual-target-runtime.md), [`ADR-0015`](../../adr/0015-realtime-host-concurrency-spsc-and-telemetry-seqlock.md), [`ADR-0022`](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [`ADR-0024`](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md), [`ADR-0025`](../../adr/0025-unified-runtime-and-non-causal-trainer-attention.md), [`ADR-0026`](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md), [`ADR-0027`](../../adr/0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md), and [`ADR-0028`](../../adr/0028-unified-quad-lfo-control-bus-and-op-t-binding.md).
+The TypeScript SDK consumes the native runtime engine and shared mathematical kernels defined in the [Rust Implementation Specification](rust_sdk.md) for SONA v5.0 ([SONA architecture](../architecture/sona_architecture.md)). Rationales appear in [`ADR-0013`](../../adr/0013-typescript-sdk-architecture-and-dual-target-runtime.md), [`ADR-0015`](../../adr/0015-realtime-host-concurrency-spsc-and-telemetry-seqlock.md), [`ADR-0022`](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [`ADR-0026`](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md), [`ADR-0027`](../../adr/0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md), and [`ADR-0030`](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md).
 
 ---
 
@@ -59,11 +57,11 @@ flowchart LR
         Mod["model/: Model, .dnam-bin VM loader/inspector, GramMatrix"]
         Eng["engine/: Engine, process, render, stream, bypass scopes"]
         Par["parameters/ & tempo/: Parameter, ControlSpace, clampParameters, Tempo, Subdivisions"]
-        Sch["schema/: Pure TS Interfaces, v4.0 sona camelCase Codec, Native Schema + JCS"]
+        Sch["schema/: Pure TS Interfaces, v5.0 sona camelCase Codec, Native Schema + JCS"]
         Prov["provenance/: verify, sign, seal/unseal, dau1, preview, watermark"]
-        Dsp["dsp/: SONA v4.0 Reference Kernels (transport, modal, tpt-svf, paralru, algadaa1, gra-bus, mixing)"]
+        Dsp["dsp/: SONA v5.0 Reference Kernels (transport, modal, tpt-svf, paralru, algadaa1, gra-bus, mixing)"]
         Web["web-audio/: DnamAudioNode, AudioWorkletProcessor, SAB + Atomics"]
-        Gpu["trainer/: Desktop/Worker WebGPU .wgsl Driver (<= 128 MiB/bind, <= 1.5 GiB WebGPU / <= 512 MiB WASM) + Fallback"]
+        Gpu["trainer/: Desktop/Worker WebGPU .wgsl Driver (4,096 B L+M / 2,064 B D+S) + Async WASM Worker Pool"]
         Int["internal/native/: NativeDriver, NapiDriver, WasmDriver (Private)"]
     end
 
@@ -150,7 +148,7 @@ Worklet runtime modules `src/web-audio/processor.ts` and `src/web-audio/shared-s
 
 `r[sdk.ts.api.resources-and-data]`
 
-The public API separates explicit-lifetime native wrappers from deeply frozen plain objects. `@dnam-project/dnam` targets strictly the v4.0 (`"architecture": "sona"`, `version_major = 4`, `version_minor = 0`) container and DSP schema:
+The public API separates explicit-lifetime native wrappers from deeply frozen plain objects. `@dnam-project/dnam` targets strictly the v5.0 (`"architecture": "sona"`, `version_major = 5`, `version_minor = 0`) container and DSP schema:
 
 | Category | Public Types / Classes | Ownership & Immutability Contract |
 | :--- | :--- | :--- |
@@ -246,7 +244,7 @@ Every native runtime error maps exhaustively from the native engine error taxono
 
 `packages/js/src/` and its thin native binding glue must never reimplement any algorithm, validation rule, or domain constant already owned by the native engine and shared kernels ([Rust Implementation Specification](rust_sdk.md), `ref[sdk.rust.shared-nostd-kernels]`).
 
-All DSP, ZOH rescaling (`ref[dsp.zoh.ctrl-stride]`), 3-Phase control clamping, Lobatto calibration inversion, preset loading, tempo sync, and v4.0 `"sona"` header validation execute in compiled native code via the unified runtime seam.
+All DSP, ZOH rescaling (`ref[dsp.zoh.ctrl-stride]`), 3-Phase control clamping, Lobatto calibration inversion, preset loading, tempo sync, and v5.0 `"sona"` header validation execute in compiled native code via the unified runtime seam.
 
 RFC 8785 JCS canonicalization, immutable-header projection (`ref[sec.jcs.immutable-header-digest]`), and creator or marketplace tier-prefix signing (`ref[sec.sig.prefix-delegation]`) likewise execute natively. The TypeScript layer handles only idiomatic API ergonomics, camelCase/snake_case key translation, input coercion, WebGPU `.wgsl` dispatch orchestration (§4.5), and handle lifecycle management.
 
@@ -282,7 +280,7 @@ Concurrent rendering or `.dispose()` calls during an in-flight `processAsync` re
 
 `engine.render(input, options?: { sampleRate?: number; blockSize?: number; reset?: boolean; oversample?: 1 | 4; maxTier?: boolean })` optionally updates `sampleRate`, resets to analytical resting equilibrium (`ref[dsp.op-n.commuted.dc-equilibrium]`) when `reset ?? true`, and renders in chunks of `blockSize`.
 
-Setting `oversample: 4` engages Core-Only Master mode (4× 63/23-tap HB-FIR + `Box2` at 44.1–96 kHz, 2× at 176.4–192 kHz, 1× bypass at 352.8–384 kHz, stripping exact `latencySamples` 37 / 31 / 0 with 0-ULP streaming parity, `ref[arch.bounce.oversampling]`), while `engine.bounce(input, { maxTier? })` provides a Master shorthand.
+Setting `oversample: 4` engages Core-Only Master mode (4× 63/23-tap HB-FIR at 44.1–96 kHz, 2× at 176.4–192 kHz, 1× bypass at 352.8–384 kHz, stripping exact `latencySamples` 38 / 32 / 2 vs Live 16 / 16 / 2 with 0-ULP streaming parity, `ref[arch.bounce.oversampling]`), while `engine.bounce(input, { maxTier? })` provides a Master shorthand.
 
 `engine.stream(options?: { blockSize?: number }): TransformStream<Float32Array | readonly Float32Array[], Float32Array[]>` exposes a standard WHATWG Web Streams stage for piping chunked audio through the engine.
 
@@ -300,20 +298,20 @@ On hardware SIMD backends (`neon`, `x86-simd`, `wasm-simd128`), `NapiDriver` mat
 
 ## 4. Schema Codec, Containers, Provenance, DSP, WebAudio Worklet & WebGPU Trainer
 
-### 4.1 Bijective CamelCase v4.0 `"sona"` Schema Codec & RFC 8785 JCS Parity
+### 4.1 Bijective CamelCase v5.0 `"sona"` Schema Codec & RFC 8785 JCS Parity
 
 `r[sdk.ts.schema.camel-case-codec-parity]`
 
-`@dnam-project/dnam/schema` provides pure `readonly` TypeScript interfaces with zero runtime JS dependencies for every v4.0 `"sona"` schema object and union defined in [dnam_binary_format.md](../containers/dnam_binary_format.md).
+`@dnam-project/dnam/schema` provides pure `readonly` TypeScript interfaces with zero runtime JS dependencies for every v5.0 `"sona"` schema object and union defined in [dnam_binary_format.md](../containers/dnam_binary_format.md).
 
 Mirrored definitions cover header metadata, I/O capabilities, slimmable tier profiles, operator topology, delay histories, tensor slices, controls, presets, and cryptographic provenance:
 
 | Canonical Wire Schema ([dnam_binary_format.md](../containers/dnam_binary_format.md)) | `@dnam-project/dnam/schema` TypeScript Interface | Schema Domain |
 | :--- | :--- | :--- |
 | Layer 0 `.dnam-bin` VM preamble (`"DNBN"` / `"DBRM"` / `"TSYN"`, `cext_len == 0`) | `DnamBinHeader`, `DnamBinRuntimeMeta`, `TempoSyncEntry` | Fixed-VM binary header, active-hot metadata (`128 <= shared_controls <= TSYN <= arena0_offset`), and tempo-sync `subdivision_override` table |
-| Top-level header & `metadata` (`"4.0.0"`, `"sona"`, 48000 Hz, `"dnam" \| "preview"`) | `ModelHeader`, `ModelMetadata` | Discriminants (`"4.0.0"`, `"sona"`, 48000 Hz, `"dnam" \| "preview"`), identity, and attribution |
-| `io_config`, `capabilities`, `leveling`, `slimmable_tiers` | `IoConfig`, `ModelCapabilities`, `LevelingConfig`, `SlimmableTiersConfig`, `TierProfile`, `TierFidelityProfile`, `FidelityAdvisoryReport` | Channel topology, capabilities (without dedicated freeze flags), auto-unity leveling, per-tier arena profiles (`[1,1,1,1]..[3,3,2,2]`), optional `fidelityProfile?: TierFidelityProfile` (`schema_version = 1`), and non-blocking 8-Domain UATT advisories |
-| `crossbar_and_sensory`, `modal_convolver`, `transport`, `linear_readout`, `control_bus` | `CrossbarSensoryConfig`, `ModalConvolverConfig`, `TransportConfig`, `LinearReadoutConfig`, `ControlBusConfig` | `SensoryQuad` (Log-Knee VCA `[-5.0, +4.0]` octaves), `ModalConvolver` (`ErSparseBank` 8/16, `ro_pole_48k` optional), `Op-T v4` (`V_ceil = 4.0`, `lfoLaneSrcPacked`), split `W_ro_head`, and 3 kHz `GRA` control bus (`K_ctrl = 16`, `lfoOscillators: 2 \| 4`) |
+| Top-level header & `metadata` (`"5.0.0"`, `"sona"`, 48000 Hz, `"dnam" \| "preview"`) | `ModelHeader`, `ModelMetadata` | Discriminants (`"5.0.0"`, `"sona"`, 48000 Hz, `"dnam" \| "preview"`), identity, and attribution |
+| `io_config`, `capabilities`, `leveling`, `slimmable_tiers` | `IoConfig`, `ModelCapabilities`, `LevelingConfig`, `SlimmableTiersConfig`, `TierProfile`, `TierFidelityProfile`, `FidelityAdvisoryReport` | Channel topology, capabilities (without dedicated freeze flags), auto-unity leveling, per-tier arena profiles (`[1, 2, 4, 8]` strips), optional `fidelityProfile?: TierFidelityProfile` (`schema_version = 1`), and non-blocking 8-Domain UATT advisories |
+| `crossbar_and_sensory`, `acoustic_stage`, `transport`, `linear_readout`, `control_bus` | `CrossbarSensoryConfig`, `AcousticStageConfig`, `TransportConfig`, `LinearReadoutConfig`, `ControlBusConfig` | `D_0` sensing (Log-Knee VCA `[-5.0, +4.0]` octaves), `T_dense`/`T_sparse_ER`/`L_modal` (`ro_pole_48k` optional), pooled `Op-T` (`V_ceil = 4.0`, `lfoLaneSrcPacked`), split `W_ro_head`, and unified Arena 0 3 kHz `GRA` control bus (`K_ctrl = 16`, 81 targets) |
 | `delay_histories`, `tensor_directory`, `controls_schema`, `presets` | `DelayHistoryEntry`, `TensorSliceEntry`, `ParameterDescriptor`, `ParameterCalibration`, `ParameterUiHints`, `Preset` | Delay capacities (`owner: "transport" \| "crossbar"`), 64 B-aligned tensor slices, 10 calibration roles, macro controls, and factory presets |
 | `metadata.signatures`, `authorized_devices`, `royalty_splits`, `distribution_policy`, `provenance` | `ModelSignatures`, `CreatorSignature`, `MarketplaceReceipt`, `AuthorizedDevice`, `RoyaltySplit`, `DistributionPolicy`, `DatasetProvenance`, `OemDeviceCertificate` | Cryptographic provenance, distribution policies, receipts, and OEM device certs |
 
@@ -329,7 +327,7 @@ Mirrored definitions cover header metadata, I/O capabilities, slimmable tier pro
 
 `decodeHeader(wireJson)` and `encodeHeader(header)` delegate validation and default population directly to the native schema validator ([Rust Implementation Specification](rust_sdk.md)), returning deeply frozen camelCase `ModelHeader` values or canonical snake_case wire JSON.
 
-Decoding any natively emitted v4.0 `"sona"` header (both minimal reference headers and fully populated headers exercising every optional field and union variant) via `decodeHeader` and re-encoding via `encodeHeader` plus `canonicalJson` produces byte-identical UTF-8 output and identical `immutableHeaderSha256` digests.
+Decoding any natively emitted v5.0 `"sona"` header (both minimal reference headers and fully populated headers exercising every optional field and union variant) via `decodeHeader` and re-encoding via `encodeHeader` plus `canonicalJson` produces byte-identical UTF-8 output and identical `immutableHeaderSha256` digests.
 
 `canonicalJson` delegates natively to enforce -0.0 normalization to `"0"`, UTF-16 code-unit sorting, finite checks, and absent/null optional field omission (`ref[sec.jcs.immutable-header-digest]`).
 
@@ -343,11 +341,11 @@ Asynchronous `await Model.load(source)` accepts Node.js paths as well as `URL`, 
 
 Raw Layer 0 `.dnam-bin` VM executables load directly via `inspectDnamBin(bytes)`, `Model.fromDnamBin(bytes)`, and `stripDnamBinToTier(bytes, maxTier)`.
 
-Together with `Model.from(bytes)`, `Model.reference(options?)`, and `Model.build(header, arenaBytes)`, every factory validates 64 B-aligned v4.0 `.dnam-bin` and `.dnam` containers fail-fast (`ref[container.dnam.load-validation]`, `ref[sdk.rust.zerocopy-wire-structs]`, `REQ-8.8`).
+Together with `Model.from(bytes)`, `Model.reference(options?)`, and `Model.build(header, arenaBytes)`, every factory validates 64 B-aligned v5.0 `.dnam-bin` and `.dnam` containers fail-fast (`ref[container.dnam.load-validation]`, `ref[sdk.rust.zerocopy-wire-structs]`, `REQ-8.8`).
 
-Cumulative SONA v4.0 tiers span `[1,1,1,1]`, `[2,2,1,1]`, `[2,2,2,2]`, and `[3,3,2,2]` CoreQuads plus `[1, 2, 2, 3]` Block-0 Matched Front SVF Pre-Bank quads (5 / 13 / 24 / 37 tiles; 4,608 / 7,040 / 10,304 / 13,568 B hot L1D inside 4,608 / 8,192 / 16,384 / 32,768 B ceilings; 5,440 / 8,896 / 17,216 / 30,464 B cumulative wire).
+Cumulative SONA v5.0 tiers span `[1, 2, 4, 8]` seven-atom `[L -> M -> D -> S] × 4 + L_4` strips (3,904 B Lite hot L1D inside 4,608 / 8,192 / 16,384 / 32,768 B ceilings).
 
-Arena 0 carries Lite weights calibrated at Live 2× HB-FIR CoreOversampler (with Master 4× Box2 parity) and self-contained 2,048 B `control_bus_lite` GRA parametric controls (`cext_len == 0`), while Arena 1..3 carry incremental tier deltas (including Arena 3 `control_bus_ultra_delta` <= 9,280 B cum.); loaders reject invalid versions (`version_major != 4`) or non-"sona" / non-"DNBN" headers with `"ERR_DNAM_CONTAINER"`.
+Arena 0 carries Lite weights calibrated at Live 2× `HB31_LIVE` CoreOversampler (with Master 4× parity) and the unified Arena 0 `GRA` parametric control table (`D = H = M = 16, R = 8`, `cext_len == 0`), while Arena 1..3 carry strictly additive strip deltas; loaders reject invalid versions (`version_major != 5`) or non-"sona" / non-"DNBN" headers with `"ERR_DNAM_CONTAINER"`.
 
 When a `.dnam` container embeds an executable `dbin_prefix`, its Region 4 payload stays 0 B so weights are never duplicated; `model.extractDnamBin()` slices that embedded binary directly, while `stripDnamBinToTier` truncates `.dnam-bin` at `tierEndOffsets[maxTier]` with zero-mutation parity (`REQ-5.6`).
 
@@ -378,9 +376,9 @@ Both `verify` and `unseal` MUST fail closed (`"ERR_DNAM_PROVENANCE"`) whenever a
 | **Verification & Signing** | `verify`, `enforcePolicy`, `immutableHeaderSha256`, `signCreatorHeader`, `signMarketplaceReceipt`, `signDeviceCertificate`, `verifyDeviceCertificate` | `ref[sec.sig.prefix-delegation]`, `ref[sec.drm.oem-certificate]` |
 | **HPKE `.dnam-seal` (`DNSL`) & Envelopes** | `seal`, `unseal` (RFC 9180 HPKE `0x0020` / `0x0001` / `0x0003` + ChaCha20-Poly1305 AEAD), `encodeDau1`, `decodeDau1`, `buildDme1Header`, `parseDme1Plaintext` | `ref[sec.drm.dnsl-public-framing]`, `ref[sec.sig.dau1-envelope]` |
 | **Preview Containment (`.dnam-prev`)** | `computePreviewWindow`, `validatePreviewSwitchOptions`, plus DAW/hardware host rejection of `containerKind === "preview"` on load and hot-swap `reload` | `ref[sec.preview.containment]` |
-| **Buyer Watermarking & Structural Hash** | `applyGaugeWatermark` (`ModalConvolver` Kautz + `~1e-6` `SO(4)` + `CoreQuad` `rect_sign_mask` / cyclic `GLU` + `W_ro_head_odd` + 5/8/11/13 tiles), `generateTardosCode`, `applyTardosWatermark` (retained `fp16` Role B coordinates under `REQ-8.5` with `2 * fp16_ulp(w)` floor), `scoreTardosWatermark`, `extractStructuralHash` (224-D / `15*M_tier` omitting `dr`), `structuralCosineSimilarity` | `ref[sec.watermark.reciprocal-gauge]`, `ref[sec.watermark.tardos-code]`, `ref[sec.anticlone.cabinet-fingerprint]` |
+| **Buyer Watermarking & Structural Hash** | `applyGaugeWatermark` (`L_modal` reciprocal + `<= -110 dB` `SO(4)`/`SO(8)` + 0-ULP signed-permutation strip gauge), `generateTardosCode`, `applyTardosWatermark` (live-carrier `f32` `W_ro`/`T_dense`/`L_modal` + `fp16` `W_ro_head`/`GRA` under `REQ-8.5` with `2 * fp16_ulp(w)` floor), `scoreTardosWatermark`, `extractStructuralHash` (224-D / `15*M_tier`), `structuralCosineSimilarity` | `ref[sec.watermark.reciprocal-gauge]`, `ref[sec.watermark.tardos-code]`, `ref[sec.anticlone.cabinet-fingerprint]` |
 
-`applyTardosWatermark` mutates only retained half-precision linear Role B coordinates (`W_ro_head` and `W_mod` plus linear reserves) in place. It leaves DBRM, `shared_controls`, TSYN, Arena 0/3 GRA control tables (`control_bus_lite` 2,048 B and `control_bus_ultra_delta` <= 9,280 B cum.), 128 B Kautz `dr`, ErSparseBank, crossbar, SensoryQuad, Op-N[Pre], and nonlinear core trajectories untouched.
+`applyTardosWatermark` mutates only live linear Role B coordinates (W_ro, T_dense, L_modal readouts, `W_ro_head`, and GRA linear weights) in place. It leaves DBRM, `shared_controls`, TSYN, `T_sparse_ER`, crossbar, D_0, Q, and nonlinear strip trajectories untouched.
 
 When emitting a signed or sealed buyer container carrying `dbin_prefix_bytes > 0` (`authKind === 1` or `.dnam-seal`), buyer issuance updates integrity digests over the watermarked arenas.
 
@@ -394,10 +392,10 @@ Specifically, issuance recomputes `tier_arena_crc32c`, `prefix_crc32c`, `crc_dbi
 
 | Submodule / Operator | Exported Reference Kernels | Specification Reference |
 | :--- | :--- | :--- |
-| `transport` (`Op-T v4`) | `catmullRomHermite`, `catmullRomHermiteSlice`, `coerciveStep`, `tankSlice` | `ref[dsp.op-t.reader.catmull-rom]` |
+| `transport` (`Op-T`) | `catmullRomHermite`, `catmullRomHermiteSlice`, `coerciveStep`, `tankSlice` | `ref[dsp.op-t.reader.catmull-rom]` |
 | `modal` (`Op-M`) | `modalStep`, `modalSlice`, `unitRotor`, `unitRotorSlice` | `ref[dsp.op-m.recurrence.symplectic]`, `ref[dsp.op-m.rotor.contractive]` |
 | `nonlinear` (`Op-N` & SONA Core) | `polyAdaaAlgebraic`, `polyAdaaStep`, `polyAdaaSlice` (`AlgADAA1(4096, NR3)`) | `ref[dsp.op-n.polyadaa.midpoint]` |
-| `control-bus` (`GRA` v4) | `lobattoBasis`, `lobattoBasisSlice`, `rank4Fm`, `rank4FmSlice`, `chebyshevLfo`, `chebyshevLfoSlice`, `trustRegionSoftclip`, `trustRegionSoftclipSlice` | `ref[dsp.ctrl.basis.lobatto]`, `ref[dsp.ctrl.op-n.trust-clip]` |
+| `control-bus` (`GRA` v5) | `lobattoBasis`, `lobattoBasisSlice`, `rank4Fm`, `rank4FmSlice`, `chebyshevLfo`, `chebyshevLfoSlice`, `trustRegionSoftclip`, `trustRegionSoftclipSlice` | `ref[dsp.ctrl.basis.lobatto]`, `ref[dsp.ctrl.op-n.trust-clip]` |
 | `mixing` | `cubicLagrangeWeights`, `cubicLagrangeWeightsSlice`, `givensHouseholder8ch`, `givensHouseholder8chSlice`, `givensHouseholder16ch`, `givensHouseholder16chSlice` | `ref[dsp.tank.feedback-loop]` |
 
 All slice-accepting DSP functions execute in compiled native loops (`ref[sdk.rust.shared-nostd-kernels]`) with zero per-sample JavaScript iteration, accept optional `{ output }` pre-allocated `Float64Array` buffers, and agree with their single-sample counterparts to 0 ULP.
@@ -406,7 +404,7 @@ All slice-accepting DSP functions execute in compiled native loops (`ref[sdk.rus
 
 `r[sdk.ts.web-audio.realtime-bridge]`
 
-`DnamAudioNode.create(context, model, options?)` in `@dnam-project/dnam/web-audio` registers the standalone zero-dependency `web-audio-processor.js` module and forwards the pre-compiled `WebAssembly.Module`, optional shared `WebAssembly.Memory`, and v4.0 container bytes via `processorOptions`.
+`DnamAudioNode.create(context, model, options?)` in `@dnam-project/dnam/web-audio` registers the standalone zero-dependency `web-audio-processor.js` module and forwards the pre-compiled `WebAssembly.Module`, optional shared `WebAssembly.Memory`, and v5.0 container bytes via `processorOptions`.
 
 Each node instance exposes the identical `node.parameters`, `node.applyPreset(id)`, `node.tempo`, `node.bypass(...)`, and typed `"telemetry"` events as the synchronous `Engine` API.
 
@@ -414,14 +412,14 @@ End-to-end Worklet rendering is verified in headless Chromium (`OfflineAudioCont
 
 When `crossOriginIsolated === true`, parameter updates, transport commands, and telemetry snapshots flow across a lock-free `SharedArrayBuffer` (`Int32Array` / `Float32Array` + `Atomics`) with zero allocations on the audio thread. When `crossOriginIsolated === false`, the bridge falls back transparently to `MessagePort`.
 
-The `navigator.gpu` and WASM SIMD128 trainer driver (`src/trainer/`) accelerates SONA v4.0 capture training strictly inside background Web Workers (`WorkerGlobalScope`, REQ-4.1, REQ-4.2, REQ-4.3, `ref[train.pipeline.webgpu-scans-and-ozaki]`):
+The `navigator.gpu` and async WASM SIMD128 Worker Pool trainer driver (`src/trainer/`) accelerates SONA v5.0 capture training strictly inside background Web Workers (`WorkerGlobalScope`, REQ-4.1, REQ-4.2, REQ-4.3, `ref[train.pipeline.webgpu-scans-and-ozaki]`):
 
 | WebGPU Trainer Component | Normative Resource & Shader Contract |
 | :--- | :--- |
-| **Decoupled Worker Trainer Binary** | Compiles speed-optimized `dnam_capture_worker.wasm` (`opt-level = 3`, `+simd128`, LTO, `wasm-opt -O3 --enable-simd`) separately from lean runtime `dnam.wasm` (0 KB `.wgsl` in both binaries), instantiating exclusively off the main thread via async `WebAssembly.instantiateStreaming` or `WebAssembly.instantiate`. |
+| **Decoupled Worker Trainer Binary** | Compiles speed-optimized `dnam_capture_worker.wasm` (`opt-level = 3`, `+simd128`, LTO, `wasm-opt -O3 --enable-simd`) separately from lean runtime `dnam.wasm` (0 KB `.wgsl` in both binaries), instantiating exclusively off the main thread via async `WebAssembly.instantiateStreaming` or `WebAssembly.instantiate` (eliminating main-thread synchronous module-size ceilings). |
 | **Coordinator + Compute Worker Pool** | When `crossOriginIsolated === true`, a Coordinator Worker and compute workers share an external JS `SharedArrayBuffer` arena (planar stems, task descriptors, 256 B `DNPR` seqlock) synchronized via `Atomics.wait` and `Atomics.notify` with per-worker isolated 512 MiB (8,192-page) `WebAssembly.Memory`; when not isolated, execution falls back to a single background worker over `MessagePort` with 0-ULP equivalence. |
-| **Checked-In AOT `.wgsl` Pipelines** | Compiles the six AOT `naga`-validated `.wgsl` compute kernels (`prescreen_population.wgsl`, `fused_core_scan_256.wgsl`, `adjoint_scan_256.wgsl`, `tile_mix_fwd_adj.wgsl`, `ozaki_gram_rhs_i32.wgsl`, `inner_opt_step.wgsl`) inside `<= 15.0 KiB` workgroup SRAM via `device.createShaderModule` with 0 KB added to `dnam.wasm`. |
-| **Pipelined `WorkerGlobalScope` `navigator.gpu`** | Runs < 1 ms startup WGSL numerics probes (`i32` Ozaki dot exactness, `pow2_ceil_fp32`, `>= 16 KiB` workgroup SRAM) and pipelines `queue.submit` plus `await buffer.mapAsync(...)` Ozaki readbacks with host WASM `f64` VarPro solves inside `WorkerGlobalScope` (`<= 128 MiB` binding, `<= 1.5 GiB` WebGPU ceiling), falling back to the WASM SIMD128 CPU worker pool (`<= 512 MiB`) when `navigator.gpu` is absent or fails probes. |
+| **Checked-In AOT `.wgsl` Pipelines** | Compiles the six AOT `naga`-validated `.wgsl` compute kernels (`prescreen_population.wgsl`, `fused_core_scan_256.wgsl` at 4,096 B `L+M` / 2,064 B `D+S` SRAM, `adjoint_scan_256.wgsl`, `tile_mix_fwd_adj.wgsl`, `ozaki_gram_rhs_i32.wgsl`, `inner_opt_step.wgsl`) via `device.createShaderModule` with 0 KB added to `dnam.wasm`. |
+| **Pipelined `WorkerGlobalScope` `navigator.gpu`** | Runs < 1 ms startup WGSL numerics probes (`i32` Ozaki dot exactness, `pow2_ceil_fp32`, `>= 16 KiB` workgroup SRAM) and pipelines `queue.submit` plus `await buffer.mapAsync(...)` Ozaki readbacks with host WASM `f64` VarPro solves inside `WorkerGlobalScope` (`<= 128 MiB` binding, `<= 1.5 GiB` WebGPU ceiling), falling back to the async WASM SIMD128 CPU Worker Pool when `navigator.gpu` is absent or fails probes. |
 
 ### 4.6 Profiling Methodology & Real-Time FFI Overhead Budgets
 
@@ -443,13 +441,13 @@ Throughput suites also profile `ControlSpace.clampNumericInto` (alongside `Contr
 
 The WebAssembly SIMD128 and shared portable math backends defined in the [Rust Implementation Specification](rust_sdk.md) (`ref[sdk.rust.explicit-simd-and-coverage]`, `ref[sdk.rust.shared-nostd-kernels]`) implement 4-lane SIMD128 floating-point, `fp16` packing, subnormal-flushing, and Newton–Raphson reciprocal primitives.
 
-Floating-point and SIMD lane layouts follow `ref[arch.fp.callback-env]` and `ref[arch.simd.lane-packing]`, pairing interleaved 8-lane stereo SIMD cascade kernels across all four v4.0 SONA tiers (`[1,1,1,1]` Lite, `[2,2,1,1]` Full, `[2,2,2,2]` Pro, `[3,3,2,2]` Ultra + `[1, 2, 2, 3]` Front SVF Pre-Bank; 5 / 13 / 24 / 37 tiles; 4,608 B Lite 2× inside 4,608 / 8,192 / 16,384 / 32,768 B L1D ceilings with 7,040 / 10,304 / 13,568 B Full..Ultra hot footprints; 1–4 TransportQuad blocks) and the 3 kHz GRA control bus (K_ctrl = 16, 4-frame micro-ramp).
+Floating-point and SIMD lane layouts follow `ref[arch.fp.callback-env]` and `ref[arch.simd.lane-packing]`, pairing interleaved 8-lane stereo SIMD cascade kernels (and 4-lane mono fast paths) across all four v5.0 SONA tiers (`[1, 2, 4, 8]` seven-atom strips; 3,904 B Lite hot L1D inside 4,608 / 8,192 / 16,384 / 32,768 B L1D ceilings; 1–4 TransportQuad blocks) and the unified Arena 0 3 kHz GRA control bus (K_ctrl = 16, 4-frame micro-ramp).
 
 To preserve L1 instruction-cache locality and keep `dnam.wasm` compact (with 0 KB added for `.wgsl` shaders), the native audio-loop and JSON schema boundaries prevent cross-unit inlining and monomorphization bloat per the [Rust Implementation Specification](rust_sdk.md) (`ref[sdk.rust.c-abi-and-host-handle]`).
 
 At 48 kHz stereo (where a 128-frame WebAudio quantum equals 2,666.67 us), in-place `engine.process(input, { output })` on both N-API v10 and WASM SIMD128 (bounded or `SharedArrayBuffer` `WebAssembly.Memory`) must meet these budgets with zero JS heap allocations:
 
-| Target & Memory Mode | `lite` (`[1,1,1,1]` + 1 Front SVF @ 2× / 5 tiles / 32 FIR) | `full` (`[2,2,1,1]` + 2 Front SVF @ 2× / 13 tiles / 48 FIR) | `pro` (`[2,2,2,2]` + 2 Front SVF @ 2× / 24 tiles / 96 FIR) | `ultra` (`[3,3,2,2]` + 3 Front SVF @ 2× / 37 tiles / 128 FIR) | Real-Time Block Budget (128 Frames @ 48 kHz) |
+| Target & Memory Mode | `lite` (1 strip / 32 FIR / 8 `L_modal`) | `full` (2 strips / 48 FIR / 16 `L_modal`) | `pro` (4 strips / 96 FIR / 24 `L_modal`) | `ultra` (8 strips / 128 FIR / 32 `L_modal`) | Real-Time Block Budget (128 Frames @ 48 kHz) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **Node.js 26 N-API v10 (`neon` / `avx2` / `sme`)** | In-place < 250 us | In-place < 250 us | In-place < 250 us | In-place < 250 us | < 250 us (> 10x real-time headroom, 0 JS allocs) |
 | **Node.js 26 / Chromium WASM SIMD128 (`bounded` / `shared`)** | In-place < 250 us | In-place < 250 us | In-place < 250 us | In-place < 250 us | < 250 us (> 10x real-time headroom, 0 JS allocs) |
