@@ -246,3 +246,71 @@ pub fn merge_stat_stems_and_solve(
     let (wl, wr) = merged.solve_stereo(ridge_rel)?;
     Ok((merged, wl, wr))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_block_triangular_stat_validation_zero_block_odd_offset_and_errors() {
+        let valid = BlockTriangularStatPayload {
+            dim: 3,
+            block_dims: vec![1, 0, 2],
+            gram_l: vec![2.0, 0.1, 3.0, 0.2, 0.3, 4.0],
+            gram_r: vec![2.0, 0.1, 3.0, 0.2, 0.3, 4.0],
+            rhs_l: vec![1.0, 2.0, 3.0],
+            rhs_r: vec![1.0, 2.0, 3.0],
+            input_digest_v3: [0; 32],
+            mono_shared_gram: true,
+        };
+        let (wl, wr) = valid.solve_stereo(1e-6).unwrap();
+        assert_eq!(wl, wr);
+
+        let zero_g = solve_block_triangular_stat_1ch(&[0.0; 6], &[0.0; 3], &[1, 2], 1e-6).unwrap();
+        assert_eq!(zero_g, vec![0.0; 3]);
+
+        let mut bad_dim = valid.clone();
+        bad_dim.dim = 0;
+        assert!(bad_dim.validate().is_err());
+
+        let mut bad_blocks = valid.clone();
+        bad_blocks.block_dims = vec![2, 2];
+        assert!(bad_blocks.validate().is_err());
+
+        let mut bad_gram = valid.clone();
+        bad_gram.gram_l.pop();
+        assert!(bad_gram.validate().is_err());
+
+        let mut bad_rhs = valid.clone();
+        bad_rhs.rhs_r.pop();
+        assert!(bad_rhs.validate().is_err());
+
+        assert!(solve_block_triangular_stat_1ch(&[1.0], &[1.0, 2.0], &[2], 1e-6).is_err());
+
+        let disabled = StatStemSufficientStats {
+            payload: valid.clone(),
+            weight: 1.0,
+            enabled: false,
+        };
+        assert!(merge_stat_stems_and_solve(core::slice::from_ref(&disabled), 1e-6).is_err());
+
+        let s_ok = StatStemSufficientStats {
+            payload: valid.clone(),
+            weight: 1.0,
+            enabled: true,
+        };
+        let mut p2 = valid.clone();
+        p2.dim = 2;
+        p2.block_dims = vec![2];
+        p2.gram_l = vec![1.0, 0.0, 1.0];
+        p2.gram_r = vec![1.0, 0.0, 1.0];
+        p2.rhs_l = vec![1.0, 1.0];
+        p2.rhs_r = vec![1.0, 1.0];
+        let s_mismatch = StatStemSufficientStats {
+            payload: p2,
+            weight: 1.0,
+            enabled: true,
+        };
+        assert!(merge_stat_stems_and_solve(&[s_ok, disabled, s_mismatch], 1e-6).is_err());
+    }
+}

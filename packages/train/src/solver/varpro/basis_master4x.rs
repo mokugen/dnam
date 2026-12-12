@@ -282,4 +282,33 @@ mod tests {
             "Master 4x basis contraction diverged from SonaVm offline_bounce: max_err={max_err:.3e} rms_err={rms_err:.3e}"
         );
     }
+
+    #[test]
+    fn test_master4x_basis_stereo_q_node0_and_empty_error() {
+        let sr = 48_000.0;
+        let mut model = SonaV5ModelF64::new(sr);
+        model.header_flags = DNBN_FLAG_STEREO_OUT;
+        model.pooled_q.node0_mix = 0.35;
+        model.pooled_q.gamma_bc = 0.25;
+        model.strips[0].w_in_mid = [1.0; 4];
+        model.strips[0].w_in_side = [0.8; 4];
+        let cfg = SonaV5EvalConfig {
+            tier: Tier::Lite,
+            sample_rate_hz: sr,
+            oversample_factor: 2,
+            ..SonaV5EvalConfig::default()
+        };
+        assert!(extract_v5_basis_matrix_master4x(&model, &[], &[], &cfg).is_err());
+        let in_l: Vec<f64> = (0..128)
+            .map(|i| 0.4 * (TAU * 220.0 * (i as f64) / sr).sin())
+            .collect();
+        let in_r: Vec<f64> = (0..128)
+            .map(|i| 0.35 * (TAU * 330.0 * (i as f64) / sr).cos())
+            .collect();
+        let phi = extract_v5_basis_matrix_master4x(&model, &in_l, &in_r, &cfg).unwrap();
+        assert!(!phi.mono_4lane);
+        assert!(
+            phi.cols_l.iter().all(|v| v.is_finite()) && phi.cols_r.iter().all(|v| v.is_finite())
+        );
+    }
 }

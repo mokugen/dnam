@@ -484,3 +484,71 @@ impl EmpiricalFisherLbfgs {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::solver::model::SparseErTapF64;
+
+    use super::*;
+
+    #[test]
+    fn test_pack_unpack_grads_acoustic_mono_and_stereo_and_lbfgs_edge_paths() {
+        let mut model = SonaV5ModelF64::new(48_000.0);
+        model.t_sparse_er[0] = SparseErTapF64 {
+            delay_samples_48k: 144.0,
+            gain_l: 0.15,
+            gain_r: -0.12,
+            damp_log2_fc_hz: 11.5,
+        };
+        let mut grads = SonaV5EvalGrads {
+            g_di_lr: [0.2, -0.1],
+            ..SonaV5EvalGrads::default()
+        };
+        grads.t_dense_l[0] = 0.05;
+        grads.t_dense_r[0] = -0.04;
+        grads.l_modal[0].log2_fc_hz = 0.01;
+        grads.l_modal[0].w_lp_l = 0.03;
+        grads.l_modal[0].w_lp_r = 0.02;
+        grads.t_sparse_er[0].gain_l = 0.07;
+        grads.t_sparse_er[0].gain_r = -0.06;
+
+        for is_stereo in [false, true] {
+            let mask = TierParamMask {
+                tier: Tier::Lite,
+                is_stereo,
+                opt_acoustic: true,
+            };
+            let (mut x, lo, hi) = pack_tier_params(&model, mask);
+            let g = pack_tier_grads(&model, &grads, mask);
+            assert_eq!(x.len(), g.len());
+            for k in 0..x.len() {
+                assert!(x[k] >= lo[k] && x[k] <= hi[k]);
+                x[k] = (x[k] + 0.01).clamp(lo[k], hi[k]);
+            }
+            let mut m2 = model.clone();
+            unpack_tier_params(&mut m2, mask, &x);
+            let (x2, _, _) = pack_tier_params(&m2, mask);
+            assert_eq!(x, x2);
+        }
+
+        // Exercise L-BFGS history ring eviction (> 7 pairs), step cap (> 0.75), and non-descent fallback.
+        let mut opt = EmpiricalFisherLbfgs::new(4);
+        let d0 = opt.compute_direction(&[10.0, -5.0, 2.0, -1.0]);
+        assert!(d0.iter().all(|v| v.is_finite() && v.abs() <= 0.75 + 1e-12));
+        for i in 0..9 {
+            let s = vec![0.1 + 0.01 * (i as f64); 4];
+            let y = vec![0.5 + 0.02 * (i as f64); 4];
+            opt.record_curvature(s, y);
+            let d = opt.compute_direction(&[100.0, -80.0, 60.0, -40.0]);
+            assert!(d.iter().all(|v| v.is_finite() && v.abs() <= 0.75 + 1e-12));
+        }
+        // Trigger non-descent fallback (`gd >= 0`) via negative curvature + reset_history.
+        opt.s_hist.push(vec![1.0; 4]);
+        opt.y_hist.push(vec![-10.0; 4]);
+        opt.rho_hist.push(-1.0);
+        let d_fb = opt.compute_direction(&[1.0, 1.0, 1.0, 1.0]);
+        assert!(d_fb[0] < 0.0);
+        opt.reset_history();
+        assert!(opt.s_hist.is_empty());
+    }
+}

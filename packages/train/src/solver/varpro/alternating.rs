@@ -518,3 +518,133 @@ pub fn solve_alternating_monic_varpro(
     *model = best_model;
     Ok(best_sol.expect("rounds >= 1 produces at least one solution"))
 }
+
+#[cfg(test)]
+mod tests {
+    use core::f64::consts::TAU;
+
+    use crate::solver::varpro::{extract_v5_basis_matrix_1x, tier_basis_dim};
+
+    use super::*;
+
+    #[test]
+    fn test_alternating_varpro_acoustic_update_incoherent_and_locked_branches() {
+        let sr = 48_000.0;
+        let n = 512;
+        let dry_l: Vec<f64> = (0..n)
+            .map(|i| {
+                0.5 * (TAU * 220.0 * (i as f64) / sr).sin()
+                    + 0.3 * (TAU * 880.0 * (i as f64) / sr).cos()
+            })
+            .collect();
+        let dry_r: Vec<f64> = (0..n)
+            .map(|i| {
+                0.45 * (TAU * 270.0 * (i as f64) / sr).cos()
+                    + 0.25 * (TAU * 1_120.0 * (i as f64) / sr).sin()
+            })
+            .collect();
+        let mut target_l = vec![0.0_f64; n];
+        let mut target_r = vec![0.0_f64; n];
+        for i in 2..n {
+            target_l[i] = 0.6 * dry_l[i - 2] + 0.15 * dry_l[i - 1];
+            target_r[i] = 0.55 * dry_r[i - 2] - 0.12 * dry_r[i - 1];
+        }
+
+        let mut model = SonaV5ModelF64::new(sr);
+        model.oversample_factor = 1;
+        model.header_flags = dnam_vm::bin::DNBN_FLAG_STEREO_OUT;
+        model.strips[0].w_in_mid = [1.0; 4];
+        model.strips[0].w_in_side = [1.0; 4];
+        let eval_cfg = SonaV5EvalConfig {
+            tier: Tier::Lite,
+            sample_rate_hz: sr,
+            oversample_factor: 1,
+            ..SonaV5EvalConfig::default()
+        };
+        let phi = extract_v5_basis_matrix_1x(&model, &dry_l, &dry_r, &eval_cfg).unwrap();
+
+        // 1. Alternating acoustic update (`update_acoustic = true`, `alternating_rounds = 2`).
+        let vp_ac = VarProConfig {
+            warmup_frames: 32,
+            alternating_rounds: 2,
+            ..VarProConfig::default()
+        };
+        let sol_ac = solve_alternating_monic_varpro(
+            &mut model,
+            &phi,
+            StereoTrainingPairs {
+                in_l: &dry_l,
+                in_r: &dry_r,
+                target_l: &target_l,
+                target_r: &target_r,
+            },
+            &eval_cfg,
+            &vp_ac,
+            true,
+        )
+        .unwrap();
+        assert!(sol_ac.weighted_err_db.is_finite() && sol_ac.erb_whitening_active);
+
+        // 2. Phase-incoherent mode (`mean_gamma_phase_sq = 0.05` -> erb_filter.is_active == false).
+        let vp_incoh = VarProConfig {
+            warmup_frames: 32,
+            mean_gamma_phase_sq: 0.05,
+            alternating_rounds: 1,
+            gauss_seidel_polish: false,
+            ..VarProConfig::default()
+        };
+        let sol_incoh = solve_alternating_monic_varpro(
+            &mut model,
+            &phi,
+            StereoTrainingPairs {
+                in_l: &dry_l,
+                in_r: &dry_r,
+                target_l: &target_l,
+                target_r: &target_r,
+            },
+            &eval_cfg,
+            &vp_incoh,
+            false,
+        )
+        .unwrap();
+        assert!(!sol_incoh.erb_whitening_active);
+
+        // 3. Fully locked (`free_dim == 0`) early-return path and odd-column mono weighting.
+        let vp_locked = VarProConfig {
+            unlock_from_col: tier_basis_dim(Tier::Lite),
+            ..VarProConfig::default()
+        };
+        let sol_locked =
+            solve_preweighted_varpro_uplo_u(&phi, &target_l, &target_r, &vp_locked, None, None)
+                .unwrap();
+        assert_eq!(sol_locked.w_l.len(), tier_basis_dim(Tier::Lite));
+
+        let odd_mono = SonaV5BasisMatrix {
+            dim: 3,
+            num_frames: 128,
+            tier: Tier::Lite,
+            mono_4lane: true,
+            cols_l: vec![0.1; 3 * 128],
+            cols_r: vec![0.1; 3 * 128],
+        };
+        let zw = DryGuideZoneWeights::build(
+            &dry_l[..128],
+            &dry_l[..128],
+            &target_l[..128],
+            &target_l[..128],
+            16,
+            sr,
+        );
+        let ef = Erb36WhiteningFilter::build(&target_l[..128], &target_l[..128], None, 0.95, sr)
+            .unwrap();
+        let (pw, _, _) = apply_zone_and_erb_weighting(
+            &odd_mono,
+            &target_l[..128],
+            &target_l[..128],
+            &zw,
+            &ef,
+            16,
+        );
+        assert_eq!(pw.dim, 3);
+    }
+}
