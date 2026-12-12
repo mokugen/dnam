@@ -9,6 +9,8 @@ mod cpu_wgpu_parity {
     #[cfg(feature = "gpu-wgpu")]
     pub(crate) mod inner_opt;
     #[cfg(feature = "gpu-wgpu")]
+    pub(crate) mod strip_v5;
+    #[cfg(feature = "gpu-wgpu")]
     pub(crate) mod support;
 }
 
@@ -25,6 +27,10 @@ mod gpu_parity {
     };
     use proptest::prelude::*;
 
+    use super::cpu_wgpu_parity::strip_v5::{
+        verify_readout_and_ultra_ozaki_parity, verify_strip_ds_cpu_gpu_parity,
+        verify_strip_lm_cpu_gpu_parity,
+    };
     use super::cpu_wgpu_parity::support::{
         acquire_variants, verify_auto_detect_and_wgpu_validation_guards,
     };
@@ -191,6 +197,11 @@ mod gpu_parity {
             for (c, g) in th_c.iter().zip(&th_g) {
                 assert!((c - g).abs() <= 1.0e-5);
             }
+
+            // 3. SONA v5.0 strip L+M, D+S, readout_downsample, and Ultra D=194 Ozaki parity
+            verify_strip_lm_cpu_gpu_parity(&cpu, gpu, label);
+            verify_strip_ds_cpu_gpu_parity(&cpu, gpu, label);
+            verify_readout_and_ultra_ozaki_parity(&cpu, gpu, label);
         }
 
         verify_auto_detect_and_wgpu_validation_guards();

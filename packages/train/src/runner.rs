@@ -13,6 +13,9 @@ pub use parallel::{
 };
 pub use types::{
     InnerOptInput, InnerOptOutput, OzakiGramInput, OzakiGramOutput, OzakiSplit64Output,
+    ReadoutDownsampleInput, ReadoutDownsampleOutput, StripDsAdjInput, StripDsAdjOutput,
+    StripDsFwdInput, StripDsFwdOutput, StripLmAdjInput, StripLmAdjOutput, StripLmFwdInput,
+    StripLmFwdOutput, reduce_tile_param_grads,
 };
 
 use crate::cpu::CpuRunner;
@@ -94,6 +97,66 @@ impl TrainRunner {
                 max_storage_binding_bytes: gpu.context().max_storage_binding_bytes(),
                 max_workgroup_storage_bytes: gpu.context().max_workgroup_storage_bytes(),
             },
+        }
+    }
+
+    /// Evaluates `strip_lm_fwd_256` on the active compute backend.
+    pub fn strip_lm_fwd_256(
+        &self,
+        input: &StripLmFwdInput<'_>,
+    ) -> Result<StripLmFwdOutput, TrainError> {
+        match self {
+            Self::Cpu(cpu) => cpu.strip_lm_fwd_256(input),
+            #[cfg(feature = "gpu-wgpu")]
+            Self::Wgpu(gpu) => gpu.strip_lm_fwd_256(input),
+        }
+    }
+
+    /// Evaluates 3-pass `strip_lm_adj_256` on the active compute backend.
+    pub fn strip_lm_adj_256(
+        &self,
+        input: &StripLmAdjInput<'_>,
+    ) -> Result<StripLmAdjOutput, TrainError> {
+        match self {
+            Self::Cpu(cpu) => cpu.strip_lm_adj_256(input),
+            #[cfg(feature = "gpu-wgpu")]
+            Self::Wgpu(gpu) => gpu.strip_lm_adj_256(input),
+        }
+    }
+
+    /// Evaluates `strip_ds_fwd_256` on the active compute backend.
+    pub fn strip_ds_fwd_256(
+        &self,
+        input: &StripDsFwdInput<'_>,
+    ) -> Result<StripDsFwdOutput, TrainError> {
+        match self {
+            Self::Cpu(cpu) => cpu.strip_ds_fwd_256(input),
+            #[cfg(feature = "gpu-wgpu")]
+            Self::Wgpu(gpu) => gpu.strip_ds_fwd_256(input),
+        }
+    }
+
+    /// Evaluates 3-pass `strip_ds_adj_256` on the active compute backend.
+    pub fn strip_ds_adj_256(
+        &self,
+        input: &StripDsAdjInput<'_>,
+    ) -> Result<StripDsAdjOutput, TrainError> {
+        match self {
+            Self::Cpu(cpu) => cpu.strip_ds_adj_256(input),
+            #[cfg(feature = "gpu-wgpu")]
+            Self::Wgpu(gpu) => gpu.strip_ds_adj_256(input),
+        }
+    }
+
+    /// Evaluates `readout_downsample_256` on the active compute backend.
+    pub fn readout_downsample_256(
+        &self,
+        input: &ReadoutDownsampleInput<'_>,
+    ) -> Result<ReadoutDownsampleOutput, TrainError> {
+        match self {
+            Self::Cpu(cpu) => cpu.readout_downsample_256(input),
+            #[cfg(feature = "gpu-wgpu")]
+            Self::Wgpu(gpu) => gpu.readout_downsample_256(input),
         }
     }
 

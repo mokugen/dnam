@@ -16,6 +16,9 @@ use crate::error::TrainError;
 use crate::planner::MemoryBudgetProfile;
 use crate::runner::types::{
     InnerOptInput, InnerOptOutput, OzakiGramInput, OzakiGramOutput, OzakiSplit64Output,
+    ReadoutDownsampleInput, ReadoutDownsampleOutput, StripDsAdjInput, StripDsAdjOutput,
+    StripDsFwdInput, StripDsFwdOutput, StripLmAdjInput, StripLmAdjOutput, StripLmFwdInput,
+    StripLmFwdOutput,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -112,6 +115,46 @@ impl WgpuRunner {
     #[must_use]
     pub fn arena_allocated_bytes(&self) -> u64 {
         self.arena.allocated_bytes()
+    }
+
+    /// Dispatches `strip_lm_fwd_256` on GPU via the persistent arena.
+    pub fn strip_lm_fwd_256(
+        &self,
+        input: &StripLmFwdInput<'_>,
+    ) -> Result<StripLmFwdOutput, TrainError> {
+        self.arena.strip_lm_fwd_256(input)
+    }
+
+    /// Dispatches 3-pass `strip_lm_adj_256` on GPU via the persistent arena.
+    pub fn strip_lm_adj_256(
+        &self,
+        input: &StripLmAdjInput<'_>,
+    ) -> Result<StripLmAdjOutput, TrainError> {
+        self.arena.strip_lm_adj_256(input)
+    }
+
+    /// Dispatches `strip_ds_fwd_256` on GPU via the persistent arena.
+    pub fn strip_ds_fwd_256(
+        &self,
+        input: &StripDsFwdInput<'_>,
+    ) -> Result<StripDsFwdOutput, TrainError> {
+        self.arena.strip_ds_fwd_256(input)
+    }
+
+    /// Dispatches 3-pass `strip_ds_adj_256` on GPU via the persistent arena.
+    pub fn strip_ds_adj_256(
+        &self,
+        input: &StripDsAdjInput<'_>,
+    ) -> Result<StripDsAdjOutput, TrainError> {
+        self.arena.strip_ds_adj_256(input)
+    }
+
+    /// Dispatches `readout_downsample_256` on GPU via the persistent arena.
+    pub fn readout_downsample_256(
+        &self,
+        input: &ReadoutDownsampleInput<'_>,
+    ) -> Result<ReadoutDownsampleOutput, TrainError> {
+        self.arena.readout_downsample_256(input)
     }
 
     /// Dispatches raw pass-0 / pass-1 `ozaki_gram_rhs_i32` on GPU via the persistent arena.

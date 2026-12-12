@@ -1,0 +1,467 @@
+//! Persistent [`GpuTrainArena`] dispatches for all five SONA v5.0 strip and readout WGSL
+//! compute kernels (`strip_lm_fwd_256`, `strip_lm_adj_256`, `strip_ds_fwd_256`, `strip_ds_adj_256`,
+//! and `readout_downsample_256`; `ADR-0030`, `ref[train.pipeline.webgpu-scans-and-ozaki]`).
+
+mod ds_and_readout;
+
+pub(in super::super) use ds_and_readout::{
+    readout_downsample_256, strip_ds_adj_256, strip_ds_fwd_256,
+};
+
+use core::mem::size_of;
+
+use zerocopy::IntoBytes;
+
+use super::super::super::abi::{
+    LM_CKPT_VEC4_STRIDE, LM_EXIT_ADJ_VEC4_STRIDE, LM_PARAMS_VEC4_STRIDE, LM_TILE_ADJ_VEC4_STRIDE,
+    STRIP_LM_FLAG_EMIT_ORTHO_TAPS, STRIP_LM_FLAG_HAS_MOD_INPUTS, STRIP_LM_FLAG_MODAL_SINGLE_BIQUAD,
+    STRIP_LM_FLAG_MONO_4LANE, STRIP_LM_STAGE_L_MODAL_AP, STRIP_LM_STAGE_L0_MS_ENTRY,
+    STRIP_LM_STAGE_L4_TERMINAL, StripLmUniforms, TILE_FRAMES,
+};
+use super::super::super::dispatch::read_vec4_vec;
+use super::super::super::shaders::KernelId;
+use super::super::{
+    ArenaLimits, GpuTrainArena, aligned_upload, create_and_record_pass, encode_readback_copy,
+    finish_readbacks,
+};
+use super::upload_or_dummy;
+use crate::error::TrainError;
+use crate::runner::types::{StripLmAdjInput, StripLmAdjOutput, StripLmFwdInput, StripLmFwdOutput};
+
+const VEC4_BYTES: usize = size_of::<[f32; 4]>();
+
+/// Dispatches `strip_lm_fwd_256` inside [`GpuTrainArena`].
+pub(in super::super) fn strip_lm_fwd_256(
+    arena: &GpuTrainArena,
+    input: &StripLmFwdInput<'_>,
+) -> Result<StripLmFwdOutput, TrainError> {
+    let u = &input.uniforms;
+    let num_frames = u.num_frames as usize;
+    let num_strips = u.num_strips as usize;
+    let num_stems = u.num_stems as usize;
+    let num_tiles = (u.num_tiles as usize).max(num_frames.div_ceil(TILE_FRAMES));
+    if num_frames == 0 || num_strips == 0 || num_stems == 0 {
+        return Err(TrainError::InvalidDimensions {
+            context: "strip_lm_fwd_256",
+            expected: 1,
+            actual: 0,
+        });
+    }
+    let stage = u.stage_mode;
+    if stage > STRIP_LM_STAGE_L_MODAL_AP {
+        return Err(TrainError::InvalidDimensions {
+            context: "strip_lm_fwd_256(stage_mode)",
+            expected: STRIP_LM_STAGE_L_MODAL_AP as usize,
+            actual: stage as usize,
+        });
+    }
+    let total_ss = num_stems * num_strips;
+    let is_mono = (u.mode_flags & STRIP_LM_FLAG_MONO_4LANE) != 0;
+    let emit_ortho = (u.mode_flags & STRIP_LM_FLAG_EMIT_ORTHO_TAPS) != 0;
+    let has_mod = (u.mode_flags & STRIP_LM_FLAG_HAS_MOD_INPUTS) != 0;
+    let ch_stride = if is_mono { 1 } else { 2 };
+    let taps_stride = if is_mono { 3 } else { 6 };
+    let mod_stride = if is_mono { 2 } else { 4 };
+
+    let need_in = match stage {
+        STRIP_LM_STAGE_L0_MS_ENTRY => num_stems * num_frames,
+        STRIP_LM_STAGE_L_MODAL_AP => total_ss * num_frames,
+        _ => total_ss * num_frames * ch_stride,
+    };
+    if input.inputs.len() < need_in || input.stage_params.len() < total_ss * LM_PARAMS_VEC4_STRIDE {
+        return Err(TrainError::InvalidDimensions {
+            context: "strip_lm_fwd_256(inputs/params)",
+            expected: need_in,
+            actual: input.inputs.len(),
+        });
+    }
+    if has_mod && stage != STRIP_LM_STAGE_L_MODAL_AP {
+        let need_mod = total_ss * num_frames * mod_stride;
+        if input.mod_inputs.len() < need_mod {
+            return Err(TrainError::InvalidDimensions {
+                context: "strip_lm_fwd_256(mod_inputs)",
+                expected: need_mod,
+                actual: input.mod_inputs.len(),
+            });
+        }
+    }
+
+    let ckpt_len = total_ss * (num_tiles + 1) * LM_CKPT_VEC4_STRIDE;
+    let out_len = match stage {
+        STRIP_LM_STAGE_L4_TERMINAL => total_ss * num_frames * taps_stride,
+        STRIP_LM_STAGE_L_MODAL_AP => total_ss * num_frames * if is_mono { 2 } else { 4 },
+        _ => total_ss * num_frames * ch_stride,
+    };
+    let aux_len = if stage == STRIP_LM_STAGE_L_MODAL_AP {
+        total_ss * num_frames
+    } else if emit_ortho && stage != STRIP_LM_STAGE_L4_TERMINAL {
+        total_ss * num_frames * taps_stride
+    } else {
+        0
+    };
+
+    let ctx = arena.context();
+    let cap = ctx.max_storage_binding_bytes();
+    let pipe = ctx.pipeline(KernelId::StripLmFwd256);
+    let dev = ctx.device();
+    let queue = ctx.queue();
+    let u_eff = StripLmUniforms {
+        num_tiles: num_tiles as u32,
+        tile_start: 0,
+        pass_mode: 0,
+        ..*u
+    };
+
+    let mut st_guard = arena.lock_state();
+    let (encoder, staging) = {
+        let st = &mut *st_guard;
+        let budget = st.total_budget_bytes;
+        let limits = ArenaLimits {
+            cap_bytes: cap,
+            budget_bytes: budget,
+        };
+        let alloc = &mut st.allocated_bytes;
+        let b_in = upload_or_dummy(
+            dev,
+            queue,
+            &mut st.strip_in,
+            &mut st.dummy_tiny,
+            &input.inputs[..need_in],
+            limits,
+            alloc,
+        )?;
+        let mod_slice = if has_mod && stage != STRIP_LM_STAGE_L_MODAL_AP {
+            &input.mod_inputs[..total_ss * num_frames * mod_stride]
+        } else {
+            &[][..]
+        };
+        let b_mod = upload_or_dummy(
+            dev,
+            queue,
+            &mut st.strip_mod,
+            &mut st.dummy_tiny,
+            mod_slice,
+            limits,
+            alloc,
+        )?;
+        let b_params = upload_or_dummy(
+            dev,
+            queue,
+            &mut st.strip_params,
+            &mut st.dummy_tiny,
+            &input.stage_params[..total_ss * LM_PARAMS_VEC4_STRIDE],
+            limits,
+            alloc,
+        )?;
+        let ckpt_bytes = ckpt_len * VEC4_BYTES;
+        let out_bytes = out_len * VEC4_BYTES;
+        let aux_bytes = aux_len.max(1) * VEC4_BYTES;
+        let b_ckpt = st
+            .strip_ckpts
+            .ensure_storage(dev, ckpt_bytes as u64, cap, budget, alloc)?;
+        let b_out = st
+            .strip_out
+            .ensure_storage(dev, out_bytes as u64, cap, budget, alloc)?;
+        let b_aux = st
+            .strip_aux
+            .ensure_storage(dev, aux_bytes as u64, cap, budget, alloc)?;
+
+        let mut encoder = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("arena_strip_lm_fwd"),
+        });
+        if let Some(init) = input.init_checkpoints {
+            let mut buf = vec![[0.0_f32; 4]; ckpt_len];
+            let n = init.len().min(ckpt_len);
+            buf[..n].copy_from_slice(&init[..n]);
+            aligned_upload(queue, &b_ckpt, &buf);
+        } else {
+            encoder.clear_buffer(&b_ckpt, 0, Some(ckpt_bytes as u64));
+        }
+
+        create_and_record_pass(
+            dev,
+            &mut encoder,
+            &pipe,
+            "strip_lm_fwd_256",
+            (1, num_strips as u32, num_stems as u32),
+            u_eff.as_bytes(),
+            &[&b_in, &b_mod, &b_params, &b_ckpt, &b_out, &b_aux],
+        );
+
+        let rb_ckpt = encode_readback_copy(
+            dev,
+            &mut encoder,
+            &b_ckpt,
+            &mut st.readbacks[0],
+            ckpt_bytes,
+            limits,
+            &mut st.allocated_bytes,
+        )?;
+        let rb_out = encode_readback_copy(
+            dev,
+            &mut encoder,
+            &b_out,
+            &mut st.readbacks[1],
+            out_bytes,
+            limits,
+            &mut st.allocated_bytes,
+        )?;
+        let mut rbs = vec![rb_ckpt, rb_out];
+        if aux_len > 0 {
+            rbs.push(encode_readback_copy(
+                dev,
+                &mut encoder,
+                &b_aux,
+                &mut st.readbacks[2],
+                aux_len * VEC4_BYTES,
+                limits,
+                &mut st.allocated_bytes,
+            )?);
+        }
+        (encoder, rbs)
+    };
+
+    let out = finish_readbacks(ctx, encoder, staging, &mut st_guard)?;
+    drop(st_guard);
+    Ok(StripLmFwdOutput {
+        tile_checkpoints: read_vec4_vec(&out[0])?,
+        outputs: read_vec4_vec(&out[1])?,
+        aux_outputs: if aux_len > 0 {
+            read_vec4_vec(&out[2])?
+        } else {
+            Vec::new()
+        },
+    })
+}
+
+/// Dispatches 3-pass `strip_lm_adj_256` inside [`GpuTrainArena`] in a single command submission.
+pub(in super::super) fn strip_lm_adj_256(
+    arena: &GpuTrainArena,
+    input: &StripLmAdjInput<'_>,
+) -> Result<StripLmAdjOutput, TrainError> {
+    let u = &input.uniforms;
+    let num_frames = u.num_frames as usize;
+    let num_strips = u.num_strips as usize;
+    let num_stems = u.num_stems as usize;
+    let num_tiles = (u.num_tiles as usize).max(num_frames.div_ceil(TILE_FRAMES));
+    if num_frames == 0 || num_strips == 0 || num_stems == 0 || num_tiles > TILE_FRAMES {
+        return Err(TrainError::InvalidDimensions {
+            context: "strip_lm_adj_256",
+            expected: TILE_FRAMES,
+            actual: num_tiles,
+        });
+    }
+    let stage = u.stage_mode;
+    let is_mono = (u.mode_flags & STRIP_LM_FLAG_MONO_4LANE) != 0;
+    let has_mod = (u.mode_flags & STRIP_LM_FLAG_HAS_MOD_INPUTS) != 0;
+    let single_bq = (u.mode_flags & STRIP_LM_FLAG_MODAL_SINGLE_BIQUAD) != 0;
+    if stage == STRIP_LM_STAGE_L_MODAL_AP && !single_bq && num_tiles > 1 {
+        return Err(TrainError::InvalidDimensions {
+            context: "strip_lm_adj_256(l_modal_multi_tile_requires_single_biquad)",
+            expected: 1,
+            actual: num_tiles,
+        });
+    }
+
+    let total_ss = num_stems * num_strips;
+    let ch_stride = if is_mono { 1 } else { 2 };
+    let mod_stride = if is_mono { 2 } else { 4 };
+    let total_frames = total_ss * num_frames;
+    let in_section_stride = match stage {
+        STRIP_LM_STAGE_L0_MS_ENTRY | STRIP_LM_STAGE_L_MODAL_AP => 1,
+        _ => ch_stride,
+    };
+    let down_len = total_frames * in_section_stride
+        + if has_mod && stage != STRIP_LM_STAGE_L_MODAL_AP {
+            total_frames * mod_stride
+        } else {
+            0
+        };
+    let grad_len = total_ss * num_tiles * LM_PARAMS_VEC4_STRIDE;
+    let bounds_hdr_len = total_ss * LM_EXIT_ADJ_VEC4_STRIDE;
+    let bounds_len = bounds_hdr_len + total_ss * num_tiles * LM_TILE_ADJ_VEC4_STRIDE;
+
+    let ctx = arena.context();
+    let cap = ctx.max_storage_binding_bytes();
+    let pipe = ctx.pipeline(KernelId::StripLmAdj256);
+    let dev = ctx.device();
+    let queue = ctx.queue();
+
+    let mut st_guard = arena.lock_state();
+    let (encoder, staging) = {
+        let st = &mut *st_guard;
+        let budget = st.total_budget_bytes;
+        let limits = ArenaLimits {
+            cap_bytes: cap,
+            budget_bytes: budget,
+        };
+        let alloc = &mut st.allocated_bytes;
+        let b_in = upload_or_dummy(
+            dev,
+            queue,
+            &mut st.strip_in,
+            &mut st.dummy_tiny,
+            input.inputs,
+            limits,
+            alloc,
+        )?;
+        let mod_slice = if has_mod && stage != STRIP_LM_STAGE_L_MODAL_AP {
+            input.mod_inputs
+        } else {
+            &[][..]
+        };
+        let b_mod = upload_or_dummy(
+            dev,
+            queue,
+            &mut st.strip_mod,
+            &mut st.dummy_tiny,
+            mod_slice,
+            limits,
+            alloc,
+        )?;
+        let b_params = upload_or_dummy(
+            dev,
+            queue,
+            &mut st.strip_params,
+            &mut st.dummy_tiny,
+            input.stage_params,
+            limits,
+            alloc,
+        )?;
+        let b_ckpt = upload_or_dummy(
+            dev,
+            queue,
+            &mut st.strip_ckpts,
+            &mut st.dummy_tiny,
+            input.tile_checkpoints,
+            limits,
+            alloc,
+        )?;
+        let b_up = upload_or_dummy(
+            dev,
+            queue,
+            &mut st.strip_up_adj,
+            &mut st.dummy_tiny,
+            input.upstream_adjs,
+            limits,
+            alloc,
+        )?;
+
+        let down_bytes = down_len * VEC4_BYTES;
+        let grad_bytes = grad_len * VEC4_BYTES;
+        let bounds_bytes = bounds_len * VEC4_BYTES;
+        let b_down =
+            st.strip_down_adj
+                .ensure_storage(dev, down_bytes as u64, cap, budget, alloc)?;
+        let b_grad = st
+            .strip_grads
+            .ensure_storage(dev, grad_bytes as u64, cap, budget, alloc)?;
+        let b_bounds =
+            st.strip_bounds
+                .ensure_storage(dev, bounds_bytes as u64, cap, budget, alloc)?;
+
+        let mut encoder = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("arena_strip_lm_adj"),
+        });
+        encoder.clear_buffer(&b_down, 0, Some(down_bytes as u64));
+        encoder.clear_buffer(&b_grad, 0, Some(grad_bytes as u64));
+        if let Some(exit) = input.exit_state_adjs {
+            let mut hdr = vec![[0.0_f32; 4]; bounds_hdr_len];
+            for ss in 0..total_ss {
+                for k in 0..4 {
+                    if let Some(&v) = exit.get(ss * 4 + k) {
+                        hdr[ss * LM_EXIT_ADJ_VEC4_STRIDE + k] = v;
+                    }
+                }
+            }
+            aligned_upload(queue, &b_bounds, &hdr);
+            let tail_off = (bounds_hdr_len * VEC4_BYTES) as u64;
+            encoder.clear_buffer(&b_bounds, tail_off, Some(bounds_bytes as u64 - tail_off));
+        } else {
+            encoder.clear_buffer(&b_bounds, 0, Some(bounds_bytes as u64));
+        }
+
+        let bindings = [
+            &b_in, &b_mod, &b_params, &b_ckpt, &b_up, &b_down, &b_grad, &b_bounds,
+        ];
+        if stage == STRIP_LM_STAGE_L_MODAL_AP && !single_bq {
+            let u_p2 = StripLmUniforms {
+                num_tiles: num_tiles as u32,
+                tile_start: 0,
+                pass_mode: 2,
+                ..*u
+            };
+            create_and_record_pass(
+                dev,
+                &mut encoder,
+                &pipe,
+                "strip_lm_adj_modal_p2",
+                (1, num_strips as u32, num_stems as u32),
+                u_p2.as_bytes(),
+                &bindings,
+            );
+        } else {
+            for (pass_mode, wg_x) in [(0_u32, num_tiles as u32), (1, 1), (2, num_tiles as u32)] {
+                let u_p = StripLmUniforms {
+                    num_tiles: num_tiles as u32,
+                    tile_start: 0,
+                    pass_mode,
+                    ..*u
+                };
+                create_and_record_pass(
+                    dev,
+                    &mut encoder,
+                    &pipe,
+                    "strip_lm_adj_256",
+                    (wg_x, num_strips as u32, num_stems as u32),
+                    u_p.as_bytes(),
+                    &bindings,
+                );
+            }
+        }
+
+        let rb_down = encode_readback_copy(
+            dev,
+            &mut encoder,
+            &b_down,
+            &mut st.readbacks[0],
+            down_bytes,
+            limits,
+            &mut st.allocated_bytes,
+        )?;
+        let rb_grad = encode_readback_copy(
+            dev,
+            &mut encoder,
+            &b_grad,
+            &mut st.readbacks[1],
+            grad_bytes,
+            limits,
+            &mut st.allocated_bytes,
+        )?;
+        let rb_hdr = encode_readback_copy(
+            dev,
+            &mut encoder,
+            &b_bounds,
+            &mut st.readbacks[2],
+            bounds_hdr_len * VEC4_BYTES,
+            limits,
+            &mut st.allocated_bytes,
+        )?;
+        (encoder, vec![rb_down, rb_grad, rb_hdr])
+    };
+
+    let out = finish_readbacks(ctx, encoder, staging, &mut st_guard)?;
+    drop(st_guard);
+    let hdr_vec = read_vec4_vec(&out[2])?;
+    let mut entry_state_adjs = vec![[0.0_f32; 4]; total_ss * 4];
+    for ss in 0..total_ss {
+        for k in 0..4 {
+            entry_state_adjs[ss * 4 + k] = hdr_vec[ss * LM_EXIT_ADJ_VEC4_STRIDE + 4 + k];
+        }
+    }
+    Ok(StripLmAdjOutput {
+        downstream_adjs: read_vec4_vec(&out[0])?,
+        param_grads: read_vec4_vec(&out[1])?,
+        entry_state_adjs,
+    })
+}

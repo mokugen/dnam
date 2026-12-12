@@ -2,8 +2,12 @@
 //! `ref[train.pipeline.webgpu-scans-and-ozaki]`).
 
 mod ozaki_and_opt;
+mod strip_v5;
 
 pub(super) use ozaki_and_opt::{inner_opt_step, ozaki_gram_rhs_i32, ozaki_gram_rhs_split64};
+pub(super) use strip_v5::{
+    readout_downsample_256, strip_ds_adj_256, strip_ds_fwd_256, strip_lm_adj_256, strip_lm_fwd_256,
+};
 
 use core::mem::size_of_val;
 

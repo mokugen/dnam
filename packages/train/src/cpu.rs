@@ -3,6 +3,7 @@
 //! `ref[train.pipeline.isomorphism-parity]`).
 
 pub mod ozaki_and_opt;
+pub mod strip_v5;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,6 +12,9 @@ use crate::error::TrainError;
 use crate::math::{BackendKind, detect_best_backend};
 use crate::runner::types::{
     InnerOptInput, InnerOptOutput, OzakiGramInput, OzakiGramOutput, OzakiSplit64Output,
+    ReadoutDownsampleInput, ReadoutDownsampleOutput, StripDsAdjInput, StripDsAdjOutput,
+    StripDsFwdInput, StripDsFwdOutput, StripLmAdjInput, StripLmAdjOutput, StripLmFwdInput,
+    StripLmFwdOutput,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -79,6 +83,46 @@ impl CpuRunner {
     #[must_use]
     pub const fn backend_kind(self) -> BackendKind {
         self.backend_kind
+    }
+
+    /// Evaluates `strip_lm_fwd_256` deterministically on CPU.
+    pub fn strip_lm_fwd_256(
+        &self,
+        input: &StripLmFwdInput<'_>,
+    ) -> Result<StripLmFwdOutput, TrainError> {
+        strip_v5::run_strip_lm_fwd_cpu(input)
+    }
+
+    /// Evaluates 3-pass `strip_lm_adj_256` deterministically on CPU.
+    pub fn strip_lm_adj_256(
+        &self,
+        input: &StripLmAdjInput<'_>,
+    ) -> Result<StripLmAdjOutput, TrainError> {
+        strip_v5::run_strip_lm_adj_cpu(input)
+    }
+
+    /// Evaluates `strip_ds_fwd_256` deterministically on CPU.
+    pub fn strip_ds_fwd_256(
+        &self,
+        input: &StripDsFwdInput<'_>,
+    ) -> Result<StripDsFwdOutput, TrainError> {
+        strip_v5::run_strip_ds_fwd_cpu(input)
+    }
+
+    /// Evaluates 3-pass `strip_ds_adj_256` deterministically on CPU.
+    pub fn strip_ds_adj_256(
+        &self,
+        input: &StripDsAdjInput<'_>,
+    ) -> Result<StripDsAdjOutput, TrainError> {
+        strip_v5::run_strip_ds_adj_cpu(input)
+    }
+
+    /// Evaluates `readout_downsample_256` deterministically on CPU.
+    pub fn readout_downsample_256(
+        &self,
+        input: &ReadoutDownsampleInput<'_>,
+    ) -> Result<ReadoutDownsampleOutput, TrainError> {
+        strip_v5::run_readout_downsample_cpu(input)
     }
 
     /// Evaluates integer-exact `ozaki_gram_rhs_i32` deterministically on CPU.

@@ -16,6 +16,9 @@ use crate::error::TrainError;
 use crate::planner::MemoryBudgetProfile;
 use crate::runner::types::{
     InnerOptInput, InnerOptOutput, OzakiGramInput, OzakiGramOutput, OzakiSplit64Output,
+    ReadoutDownsampleInput, ReadoutDownsampleOutput, StripDsAdjInput, StripDsAdjOutput,
+    StripDsFwdInput, StripDsFwdOutput, StripLmAdjInput, StripLmAdjOutput, StripLmFwdInput,
+    StripLmFwdOutput,
 };
 use pass::{aligned_upload, create_and_record_pass, encode_readback_copy, finish_readbacks};
 use state::{ArenaLimits, ArenaSlot, ArenaState};
@@ -78,6 +81,46 @@ impl GpuTrainArena {
     #[must_use]
     pub fn total_budget_bytes(&self) -> u64 {
         self.lock_state().total_budget_bytes
+    }
+
+    /// Executes `strip_lm_fwd_256` using persistent arena buffers.
+    pub fn strip_lm_fwd_256(
+        &self,
+        input: &StripLmFwdInput<'_>,
+    ) -> Result<StripLmFwdOutput, TrainError> {
+        kernels::strip_lm_fwd_256(self, input)
+    }
+
+    /// Executes 3-pass `strip_lm_adj_256` using persistent arena buffers.
+    pub fn strip_lm_adj_256(
+        &self,
+        input: &StripLmAdjInput<'_>,
+    ) -> Result<StripLmAdjOutput, TrainError> {
+        kernels::strip_lm_adj_256(self, input)
+    }
+
+    /// Executes `strip_ds_fwd_256` using persistent arena buffers.
+    pub fn strip_ds_fwd_256(
+        &self,
+        input: &StripDsFwdInput<'_>,
+    ) -> Result<StripDsFwdOutput, TrainError> {
+        kernels::strip_ds_fwd_256(self, input)
+    }
+
+    /// Executes 3-pass `strip_ds_adj_256` using persistent arena buffers.
+    pub fn strip_ds_adj_256(
+        &self,
+        input: &StripDsAdjInput<'_>,
+    ) -> Result<StripDsAdjOutput, TrainError> {
+        kernels::strip_ds_adj_256(self, input)
+    }
+
+    /// Executes `readout_downsample_256` using persistent arena buffers.
+    pub fn readout_downsample_256(
+        &self,
+        input: &ReadoutDownsampleInput<'_>,
+    ) -> Result<ReadoutDownsampleOutput, TrainError> {
+        kernels::readout_downsample_256(self, input)
     }
 
     /// Executes raw pass-0 / pass-1 `ozaki_gram_rhs_i32` using persistent arena buffers.

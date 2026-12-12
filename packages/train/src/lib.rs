@@ -105,9 +105,12 @@ pub use planner::{
 };
 pub use runner::{
     ActiveComputeBackend, InnerOptInput, InnerOptOutput, OzakiGramInput, OzakiGramOutput,
-    OzakiSplit64Output, ParallelRunnerConfig, ShardRange, TrainRunner, deterministic_map_ordered,
-    deterministic_map_reduce, execute_indexed_slice, partition_canonical_shards,
-    reduce_f64_grads_canonical, reduce_indexed_slices_canonical, reduce_wide192_slices_canonical,
+    OzakiSplit64Output, ParallelRunnerConfig, ReadoutDownsampleInput, ReadoutDownsampleOutput,
+    ShardRange, StripDsAdjInput, StripDsAdjOutput, StripDsFwdInput, StripDsFwdOutput,
+    StripLmAdjInput, StripLmAdjOutput, StripLmFwdInput, StripLmFwdOutput, TrainRunner,
+    deterministic_map_ordered, deterministic_map_reduce, execute_indexed_slice,
+    partition_canonical_shards, reduce_f64_grads_canonical, reduce_indexed_slices_canonical,
+    reduce_tile_param_grads, reduce_wide192_slices_canonical,
 };
 pub use solver::{
     AtomicDnprProgress, CbLfoBindingCandidate, DEFAULT_LOG2_FC_1KHZ, DNPR_MAGIC, DnprProgressWire,
