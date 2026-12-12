@@ -4,7 +4,9 @@
 //! Block-Triangular `STAT` emission (`ADR-0030`, `REQ-5.3`, `REQ-5.6`,
 //! `ref[train.pipeline.joint-qat-monotone-and-stat]`).
 
+mod acoustic_stage;
 mod params;
+mod seeding;
 mod tier_stage;
 mod wire_snap;
 
@@ -15,28 +17,32 @@ use crate::error::TrainError;
 use crate::perceptual::loss::build_dry_guide_signal;
 use crate::perceptual::uatt::{UattEvaluator, UattTierSummary, check_uatt_adjacent_monotone};
 use crate::runner::TrainRunner;
-use crate::runner::parallel::ParallelRunnerConfig;
+use crate::runner::parallel::{ParallelRunnerConfig, deterministic_map_ordered};
 use crate::solver::eval::{SonaV5EvalConfig, eval_v5_model_forward};
-use crate::solver::model::{SonaV5ModelF64, encode_v5_model_to_dnam_bin};
+use crate::solver::model::{SonaV5ModelF64, SparseErTapF64, encode_v5_model_to_dnam_bin};
 use crate::solver::stat::{BlockTriangularStatPayload, contract_v5_stat_from_basis};
 use crate::solver::varpro::{
     SonaV5BasisMatrix, extract_v5_basis_matrix_1x, filter_basis_by_node2_acoustic,
 };
-use crate::solver::vector_fit::{ErbVectorFitConfig, seed_v5_acoustic_and_temporal_from_audio};
+use crate::solver::vector_fit::{
+    ErbSpectrum2048, ErbVectorFitConfig, NUM_ERB_VF_BINS, estimate_erb_bla_spectrum,
+    seed_v5_acoustic_and_temporal_from_audio,
+};
+
+use acoustic_stage::{eval_acoustic_complex_err_db, fit_incremental_acoustic_tier_delta};
 
 pub use params::{
     EmpiricalFisherLbfgs, TierParamMask, pack_tier_grads, pack_tier_params, unpack_tier_params,
 };
-pub use tier_stage::find_top_erb_residual_peaks;
+pub use seeding::find_top_erb_residual_peaks;
 pub use wire_snap::{
-    enforce_lower_tier_lock, snap_tier_to_exact_wire, tier_new_er_range, tier_new_l_modal_range,
-    tier_new_strip_range, tier_new_t_dense_range, zero_init_additive_tier,
+    enforce_lower_tier_lock, set_strip_unity_passthrough, snap_tier_to_exact_wire,
+    tier_new_er_range, tier_new_l_modal_range, tier_new_strip_range, tier_new_t_dense_range,
+    zero_init_additive_tier,
 };
 
-use tier_stage::{
-    TierCandidateCtx, optimize_single_tier_candidate, run_incremental_tier_stage,
-    seed_strip_at_erb_peak,
-};
+use seeding::{eval_master4x_aligned_uatt, seed_strip_at_erb_peak};
+use tier_stage::{TierCandidateCtx, optimize_single_tier_candidate, run_incremental_tier_stage};
 
 /// Maximum locked `Arena 0` `Phi_0` `f32` feature-cache footprint (`12 MiB` budget per `ADR-0030`).
 pub const MAX_LOCKED_PHI0_CACHE_BYTES: usize = 12 * 1024 * 1024;
@@ -163,28 +169,65 @@ pub fn run_constructive_strip_booster(
         0
     };
 
-    // Pass-1: < 5 ms ERB Vector Fitting acoustic seed (L_modal, T_dense, T_sparse_ER) into model.
+    // Pass-1: < 5 ms ERB Vector Fitting acoustic seed driven by exact unity-passthrough Strip 0
+    // stream `s_core_unity`. Fit up to 16 energy-ranked modes + 32 T_dense + full ER pool once so
+    // Arena 0 locks modes 0..8 + ER 0..8 without unmodeled-mode t_dense contamination, Full unlocks
+    // modes 8..16 + ER 8..16, and Pro/Ultra constructively boost residual deltas on locked Arena 0..1.
+    let mut acoustic_spec: Option<ErbSpectrum2048> = None;
+    let mut er_pool: Vec<SparseErTapF64> = Vec::new();
+    let mut pass1_full_acoustic: Option<SonaV5ModelF64> = None;
+    let mut pass1_is_pure_lti = false;
     if cfg.run_erb_vector_fit {
-        let vf_cfg = ErbVectorFitConfig {
-            num_l_modal: cfg.vf_num_l_modal.min(32),
-            num_t_dense: cfg.vf_num_t_dense.min(128),
+        // Strip core oversampling PDC directly from (dry, target) so Pass-1 ERB Vector Fitting
+        // identifies the exact physical Node 2 acoustic transfer function without baking in
+        // Live-2x ADAA1 linear-bypass droop (preserving exact Master 4x parity where `d_aligned = d[m-1]`).
+        let core_pdc_f = if cfg.oversample_factor >= 2 {
+            16.0
+        } else {
+            2.0
+        };
+        let pdc_u = core_pdc_f as usize;
+        let (dl_ac, dr_ac, tl_ac, tr_ac) = if n > pdc_u + 256 {
+            (
+                &dl[..n - pdc_u],
+                &dr[..n - pdc_u],
+                &tl[pdc_u..n],
+                &tr[pdc_u..n],
+            )
+        } else {
+            (dl, dr, tl, tr)
+        };
+        let spec = estimate_erb_bla_spectrum(
+            dl_ac,
+            dr_ac,
+            tl_ac,
+            tr_ac,
+            cfg.sample_rate_hz,
+            NUM_ERB_VF_BINS,
+        )?;
+        let vf_prefix_cfg = ErbVectorFitConfig {
+            num_l_modal: cfg.vf_num_l_modal.clamp(8, 16),
+            num_t_dense: cfg.vf_num_t_dense.min(32),
             max_sparse_er: cfg.vf_max_sparse_er.min(32),
-            core_os_delay_samples: if cfg.oversample_factor >= 2 {
-                16.0
-            } else {
-                0.0
-            },
+            core_os_delay_samples: core_pdc_f,
             ..ErbVectorFitConfig::default()
         };
-        let _ = seed_v5_acoustic_and_temporal_from_audio(&mut model, dl, dr, tl, tr, &vf_cfg)?;
+        let fit_prefix =
+            seed_v5_acoustic_and_temporal_from_audio(&mut model, dl, dr, tl, tr, &vf_prefix_cfg)?;
+        pass1_is_pure_lti = fit_prefix.complex_fit_err_db <= -30.0;
+        er_pool.extend_from_slice(&fit_prefix.t_sparse_er[..fit_prefix.active_er_count]);
+        pass1_full_acoustic = Some(model.clone());
+        // Zero higher-tier additive slots on `model` before Stage 0 (Lite) starts.
+        for t in [Tier::Full, Tier::Pro, Tier::Ultra] {
+            zero_init_additive_tier(&mut model, t);
+        }
+        acoustic_spec = Some(spec);
     }
 
-    // Preserve any Pass-1 full-order acoustic slots outside Lite so later tiers can opt into them,
-    // while strictly zeroing additive delta slots during Lite -> Full -> Pro -> Ultra construction.
-    let pass1_acoustic = model.clone();
+    let pass1_lite_acoustic = model.clone();
 
     // =========================================================================
-    // Stage t = 0: Lite (Arena 0, Strip 0 + Lite acoustic slice)
+    // Stage t = 0: Lite (Arena 0, Strip 0 + Lite acoustic slice, K-candidate 0-ULP parallel)
     // =========================================================================
     let eval_lite_cfg = SonaV5EvalConfig {
         tier: Tier::Lite,
@@ -192,33 +235,79 @@ pub fn run_constructive_strip_booster(
         oversample_factor: cfg.oversample_factor,
         ..SonaV5EvalConfig::default()
     };
-    let lite_peaks = find_top_erb_residual_peaks(tl, tr, cfg.sample_rate_hz, cfg.warmup_frames);
-    let mut lite_seed = model.clone();
-    seed_strip_at_erb_peak(
-        &mut lite_seed.strips[0],
-        lite_peaks[0],
-        0,
-        cfg.sample_rate_hz,
-    );
-    // Keep identity fallback in case acoustic-only path already clears the target.
-    let lite_ctx = TierCandidateCtx {
-        locked_base: &model,
-        dry_guide: &dry_guide,
-        dry_l: dl,
-        dry_r: dr,
-        target_l: tl,
-        target_r: tr,
-        eval_cfg: eval_lite_cfg,
-        warmup: cfg.warmup_frames,
-        is_stereo: cfg.is_stereo,
-        opt_acoustic: true,
-        lbfgs_steps: cfg.lite_lbfgs_steps,
-        ste_polish_steps: cfg.ste_polish_steps,
-        ridge_rel: cfg.ridge_rel,
-        mean_gamma_phase_sq: cfg.mean_gamma_phase_sq,
+    let (mut cur_model, sum_lite) = if pass1_is_pure_lti {
+        // When Pass-1 ERB Vector Fitting already explains >99.9% of target energy purely linearly,
+        // lock unity-passthrough Strip 0 + Arena 0 acoustic slice so Full/Pro/Ultra constructive
+        // acoustic tiers unlock cleanly without nonlinear strip drift.
+        let mut ac_lite = pass1_lite_acoustic;
+        for t in [Tier::Full, Tier::Pro, Tier::Ultra] {
+            zero_init_additive_tier(&mut ac_lite, t);
+        }
+        set_strip_unity_passthrough(&mut ac_lite.strips[0]);
+        ac_lite.g_di_lr = [0.0, 0.0];
+        snap_tier_to_exact_wire(&mut ac_lite, Tier::Lite)?;
+        let fwd_ac0 = eval_v5_model_forward(&ac_lite, dl, dr, &eval_lite_cfg)?;
+        let sum_ac0 = uatt_eval.evaluate(Tier::Lite, &fwd_ac0.out_l, &fwd_ac0.out_r, false)?;
+        (ac_lite, sum_ac0)
+    } else {
+        let lite_peaks = find_top_erb_residual_peaks(tl, tr, cfg.sample_rate_hz, cfg.warmup_frames);
+        let lite_ctx = TierCandidateCtx {
+            locked_base: &model,
+            dry_guide: &dry_guide,
+            dry_l: dl,
+            dry_r: dr,
+            target_l: tl,
+            target_r: tr,
+            eval_cfg: eval_lite_cfg,
+            warmup: cfg.warmup_frames,
+            is_stereo: cfg.is_stereo,
+            opt_acoustic: cfg.run_erb_vector_fit,
+            lbfgs_steps: cfg.lite_lbfgs_steps,
+            ste_polish_steps: cfg.ste_polish_steps,
+            ridge_rel: cfg.ridge_rel,
+            mean_gamma_phase_sq: cfg.mean_gamma_phase_sq,
+        };
+        let k_lite = cfg.candidates_per_tier.clamp(1, 4);
+        let lite_results = deterministic_map_ordered(k_lite, cfg.parallel, |c_idx| {
+            let mut lite_seed = model.clone();
+            seed_strip_at_erb_peak(
+                &mut lite_seed.strips[0],
+                lite_peaks[c_idx % lite_peaks.len()],
+                c_idx,
+                cfg.sample_rate_hz,
+                false,
+            );
+            optimize_single_tier_candidate(lite_seed, &lite_ctx, &uatt_eval, None, None)
+        })?;
+        let mut lite_iter = lite_results.into_iter();
+        let (mut best_m, mut best_s) = lite_iter.next().expect("k_lite >= 1");
+        for (m, s) in lite_iter {
+            if s.composite_score(cfg.is_stereo, false)
+                < best_s.composite_score(cfg.is_stereo, false)
+            {
+                best_m = m;
+                best_s = s;
+            }
+        }
+        if cfg.run_erb_vector_fit {
+            let mut ac_lite = pass1_lite_acoustic;
+            for t in [Tier::Full, Tier::Pro, Tier::Ultra] {
+                zero_init_additive_tier(&mut ac_lite, t);
+            }
+            set_strip_unity_passthrough(&mut ac_lite.strips[0]);
+            ac_lite.g_di_lr = [0.0, 0.0];
+            snap_tier_to_exact_wire(&mut ac_lite, Tier::Lite)?;
+            let fwd_ac0 = eval_v5_model_forward(&ac_lite, dl, dr, &eval_lite_cfg)?;
+            let sum_ac0 = uatt_eval.evaluate(Tier::Lite, &fwd_ac0.out_l, &fwd_ac0.out_r, false)?;
+            if sum_ac0.composite_score(cfg.is_stereo, false)
+                < best_s.composite_score(cfg.is_stereo, false)
+            {
+                best_m = ac_lite;
+                best_s = sum_ac0;
+            }
+        }
+        (best_m, best_s)
     };
-    let (mut cur_model, sum_lite) =
-        optimize_single_tier_candidate(lite_seed, &lite_ctx, &uatt_eval)?;
 
     // Permanently lock Arena 0 and cache Phi_0 (< 12 MiB).
     let phi0_locked = extract_v5_basis_matrix_1x(&cur_model, dl, dr, &eval_lite_cfg)?;
@@ -272,37 +361,91 @@ pub fn run_constructive_strip_booster(
         // Evaluate both strip-residual candidates AND optional Pass-1 acoustic delta unlock
         // (for LTI cabinet/room targets where extra L_modal/T_dense/T_sparse_ER slots reside in
         // Full/Pro/Ultra) — accepting ONLY if JND-guarded monotonicity holds!
-        let (mut next_model, mut next_sum) = run_incremental_tier_stage(
-            prev_sum,
-            &res_l,
-            &res_r,
-            &tier_ctx,
+        // When Pass-1 already identified a pure LTI acoustic system (`<= -30 dB` complex fit),
+        // constructively boost Node 2 directly against `spec` so Live-2x ADAA1 droop never
+        // induces spurious droop-compensating nonlinear strips that would over-boost Master 4x.
+        let prev_master_sum = eval_master4x_aligned_uatt(
+            &cur_model,
+            prev_tier,
+            dl,
+            dr,
+            cfg.sample_rate_hz,
+            cfg.oversample_factor,
             &uatt_eval,
-            cfg.candidates_per_tier,
-            cfg.parallel,
-        )?;
+        );
+        let (mut next_model, mut next_sum) = if pass1_is_pure_lti {
+            let mut z = cur_model.clone();
+            zero_init_additive_tier(&mut z, tier);
+            snap_tier_to_exact_wire(&mut z, tier)?;
+            let fwd_z = eval_v5_model_forward(&z, dl, dr, &eval_tier_cfg)?;
+            let sum_z = uatt_eval.evaluate(tier, &fwd_z.out_l, &fwd_z.out_r, false)?;
+            (z, sum_z)
+        } else {
+            run_incremental_tier_stage(
+                prev_sum,
+                prev_master_sum.as_ref(),
+                &res_l,
+                &res_r,
+                &tier_ctx,
+                &uatt_eval,
+                cfg.candidates_per_tier,
+                cfg.parallel,
+            )?
+        };
 
-        if cfg.run_erb_vector_fit {
+        if let Some(spec) = acoustic_spec.as_ref() {
+            let mut best_ac_err = eval_acoustic_complex_err_db(&next_model, tier, spec);
+            // Pass-1 acoustic prefix unlock: on Full, try unlocking Pass-1's energy-ranked 8..16 modes & ERs first.
+            if tier == Tier::Full
+                && let Some(p1_full) = pass1_full_acoustic.as_ref()
+            {
+                let mut ac_p1 = cur_model.clone();
+                zero_init_additive_tier(&mut ac_p1, tier);
+                for m in tier_new_l_modal_range(tier) {
+                    ac_p1.l_modal[m] = p1_full.l_modal[m];
+                }
+                for r in tier_new_er_range(tier) {
+                    ac_p1.t_sparse_er[r] = p1_full.t_sparse_er[r];
+                }
+                enforce_lower_tier_lock(&mut ac_p1, &cur_model, tier);
+                snap_tier_to_exact_wire(&mut ac_p1, tier)?;
+                let fwd_p1 = eval_v5_model_forward(&ac_p1, dl, dr, &eval_tier_cfg)?;
+                let sum_p1 = uatt_eval.evaluate(tier, &fwd_p1.out_l, &fwd_p1.out_r, false)?;
+                let err_p1 = eval_acoustic_complex_err_db(&ac_p1, tier, spec);
+                let better = if pass1_is_pure_lti {
+                    err_p1 < best_ac_err
+                } else {
+                    sum_p1.composite_score(cfg.is_stereo, false)
+                        < next_sum.composite_score(cfg.is_stereo, false)
+                };
+                if crate::perceptual::uatt::is_uatt_pair_monotone(prev_sum, &sum_p1) && better {
+                    next_model = ac_p1;
+                    next_sum = sum_p1;
+                    best_ac_err = err_p1;
+                }
+            }
+            // Constructive residual acoustic delta: fit unlocked Node 2 slots on locked Arena 0..t-1.
             let mut ac_cand = cur_model.clone();
             zero_init_additive_tier(&mut ac_cand, tier);
-            for k in tier_new_t_dense_range(tier) {
-                ac_cand.t_dense_l[k] = pass1_acoustic.t_dense_l[k];
-                ac_cand.t_dense_r[k] = pass1_acoustic.t_dense_r[k];
-            }
-            for m in tier_new_l_modal_range(tier) {
-                ac_cand.l_modal[m] = pass1_acoustic.l_modal[m];
-            }
-            for r in tier_new_er_range(tier) {
-                ac_cand.t_sparse_er[r] = pass1_acoustic.t_sparse_er[r];
-            }
-            enforce_lower_tier_lock(&mut ac_cand, &cur_model, tier);
+            fit_incremental_acoustic_tier_delta(
+                &mut ac_cand,
+                &cur_model,
+                tier,
+                spec,
+                &er_pool,
+                cfg.ridge_rel,
+            )?;
             snap_tier_to_exact_wire(&mut ac_cand, tier)?;
             let fwd_ac = eval_v5_model_forward(&ac_cand, dl, dr, &eval_tier_cfg)?;
             let sum_ac = uatt_eval.evaluate(tier, &fwd_ac.out_l, &fwd_ac.out_r, false)?;
-            if crate::perceptual::uatt::is_uatt_pair_monotone(prev_sum, &sum_ac)
-                && sum_ac.composite_score(cfg.is_stereo, false)
+            let err_ac = eval_acoustic_complex_err_db(&ac_cand, tier, spec);
+            let better = if pass1_is_pure_lti {
+                err_ac + 0.05 < best_ac_err
+            } else {
+                sum_ac.composite_score(cfg.is_stereo, false) + 1.0e-3
                     < next_sum.composite_score(cfg.is_stereo, false)
-            {
+            };
+            if crate::perceptual::uatt::is_uatt_pair_monotone(prev_sum, &sum_ac) && better {
                 next_model = ac_cand;
                 next_sum = sum_ac;
             }

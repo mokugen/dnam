@@ -356,6 +356,7 @@ pub struct EmpiricalFisherLbfgs {
     y_hist: Vec<Vec<f64>>,
     rho_hist: Vec<f64>,
     fisher_ema: Vec<f64>,
+    initialized: bool,
 }
 
 impl EmpiricalFisherLbfgs {
@@ -368,8 +369,16 @@ impl EmpiricalFisherLbfgs {
             s_hist: Vec::with_capacity(7),
             y_hist: Vec::with_capacity(7),
             rho_hist: Vec::with_capacity(7),
-            fisher_ema: vec![1.0_f64; dim],
+            fisher_ema: vec![0.0_f64; dim],
+            initialized: false,
         }
+    }
+
+    /// Clears `(s, y)` curvature history while retaining the empirical Fisher scale estimate.
+    pub fn reset_history(&mut self) {
+        self.s_hist.clear();
+        self.y_hist.clear();
+        self.rho_hist.clear();
     }
 
     /// Computes a preconditioned `L-BFGS` descent direction `-H_k g_k` using two-loop recursion
@@ -377,10 +386,21 @@ impl EmpiricalFisherLbfgs {
     #[must_use]
     pub fn compute_direction(&mut self, grad: &[f64]) -> Vec<f64> {
         let d = self.dim.min(grad.len());
-        for i in 0..d {
-            let g2 = grad[i] * grad[i];
-            self.fisher_ema[i] = 0.85 * self.fisher_ema[i] + 0.15 * g2;
+        if !self.initialized {
+            for i in 0..d {
+                self.fisher_ema[i] = grad[i] * grad[i];
+            }
+            self.initialized = true;
+        } else {
+            for i in 0..d {
+                let g2 = grad[i] * grad[i];
+                self.fisher_ema[i] = 0.80 * self.fisher_ema[i] + 0.20 * g2;
+            }
         }
+        let mean_f = (self.fisher_ema[..d].iter().sum::<f64>() / (d.max(1) as f64)).max(1.0e-12);
+        let damp = 0.01 * mean_f + 1.0e-8;
+        let ref_scale = (mean_f + damp).sqrt();
+
         let mut q = grad[..d].to_vec();
         let m = self.s_hist.len();
         let mut alphas = vec![0.0_f64; m];
@@ -392,21 +412,31 @@ impl EmpiricalFisherLbfgs {
                 q[k] -= a * self.y_hist[i][k];
             }
         }
-        let gamma = if let (Some(sl), Some(yl)) = (self.s_hist.last(), self.y_hist.last()) {
+        let mut r = vec![0.0_f64; d];
+        if let (Some(sl), Some(yl)) = (self.s_hist.last(), self.y_hist.last()) {
             let sy: f64 = (0..d).map(|k| sl[k] * yl[k]).sum();
             let yy: f64 = (0..d).map(|k| yl[k] * yl[k]).sum();
-            if sy > 1.0e-18 && yy > 1.0e-18 {
-                (sy / yy).clamp(1.0e-4, 10.0)
+            let gamma = if sy > 1.0e-18 && yy > 1.0e-18 {
+                (sy / yy).clamp(1.0e-5, 200.0)
             } else {
                 1.0
+            };
+            // Blend BB curvature scale with damped empirical diagonal Fisher (`<= 6x` relative
+            // boost so log2_fc_hz & drive accelerate without turning tiny grads into SignSGD).
+            for k in 0..d {
+                let rel_inv = (ref_scale / (self.fisher_ema[k] + damp).sqrt()).clamp(0.15, 6.0);
+                r[k] = q[k] * gamma * rel_inv;
             }
         } else {
-            1.0
-        };
-        let mut r = vec![0.0_f64; d];
-        for k in 0..d {
-            let inv_f = 1.0 / (self.fisher_ema[k].sqrt() + 1.0e-3);
-            r[k] = q[k] * gamma * inv_f.clamp(0.05, 50.0);
+            for k in 0..d {
+                let rel_inv = (ref_scale / (self.fisher_ema[k] + damp).sqrt()).clamp(0.15, 6.0);
+                r[k] = q[k] * rel_inv;
+            }
+            let r_inf = r.iter().fold(0.0_f64, |mx, &v| mx.max(v.abs()));
+            let scale = if r_inf > 1.0e-12 { 0.25 / r_inf } else { 0.0 };
+            for v in &mut r {
+                *v *= scale;
+            }
         }
         for i in 0..m {
             let dot: f64 = (0..d).map(|k| self.y_hist[i][k] * r[k]).sum();
@@ -420,15 +450,16 @@ impl EmpiricalFisherLbfgs {
         let mut dir: Vec<f64> = r.into_iter().map(|v| -v).collect();
         let gd: f64 = (0..d).map(|k| grad[k] * dir[k]).sum();
         if !gd.is_finite() || gd >= 0.0 {
+            let g_inf = grad[..d].iter().fold(0.0_f64, |mx, &v| mx.max(v.abs()));
+            let scale = if g_inf > 1.0e-12 { 0.15 / g_inf } else { 0.0 };
             for k in 0..d {
-                let inv_f = 1.0 / (self.fisher_ema[k].sqrt() + 1.0e-3);
-                dir[k] = -grad[k] * inv_f.clamp(0.05, 20.0);
+                dir[k] = -grad[k] * scale;
             }
         }
         // Cap max component step so line search stays well-behaved across log2_fc_hz & drive.
-        let max_d = dir.iter().fold(0.0_f64, |m, &v| m.max(v.abs()));
-        if max_d > 0.35 {
-            let s = 0.35 / max_d;
+        let max_d = dir.iter().fold(0.0_f64, |mx, &v| mx.max(v.abs()));
+        if max_d > 0.75 {
+            let s = 0.75 / max_d;
             for v in &mut dir {
                 *v *= s;
             }

@@ -15,8 +15,9 @@ pub use booster::{
     ConstructiveBoosterConfig, ConstructiveBoosterResult, EmpiricalFisherLbfgs,
     MAX_LOCKED_PHI0_CACHE_BYTES, TierParamMask, enforce_lower_tier_lock,
     find_top_erb_residual_peaks, pack_tier_grads, pack_tier_params, run_constructive_strip_booster,
-    snap_tier_to_exact_wire, tier_new_er_range, tier_new_l_modal_range, tier_new_strip_range,
-    tier_new_t_dense_range, unpack_tier_params, zero_init_additive_tier,
+    set_strip_unity_passthrough, snap_tier_to_exact_wire, tier_new_er_range,
+    tier_new_l_modal_range, tier_new_strip_range, tier_new_t_dense_range, unpack_tier_params,
+    zero_init_additive_tier,
 };
 pub use eval::{
     CORE_PDC_BYPASS_1X, CORE_PDC_LIVE_2X, Hb31DownStateF64, Hb31UpStateF64, LModalBiquadGradsF64,
@@ -66,9 +67,9 @@ pub use varpro::{
     SONA_V5_TIER_BLOCK_DIMS, SONA_V5_TIER_CUMULATIVE_DIMS, SonaV5BasisMatrix,
     VARPRO_COHERENCE_GATE, VARPRO_ERB_NOTCH_FLOOR_RATIO, VARPRO_MAX_ZONE_WEIGHT,
     VARPRO_MIN_ZONE_WEIGHT, VarProConfig, VarProReadoutSolution, apply_zone_and_erb_weighting,
-    extract_v5_basis_matrix_1x, filter_basis_by_node2_acoustic, pack_model_readout_weights,
-    solve_alternating_monic_varpro, solve_preweighted_varpro_uplo_u, strip_basis_col_offset,
-    tier_basis_dim, unpack_readout_weights_into_model,
+    extract_v5_basis_matrix_1x, extract_v5_basis_matrix_master4x, filter_basis_by_node2_acoustic,
+    pack_model_readout_weights, solve_alternating_monic_varpro, solve_preweighted_varpro_uplo_u,
+    strip_basis_col_offset, tier_basis_dim, unpack_readout_weights_into_model,
 };
 pub use vector_fit::{
     ERB_VF_MAX_HZ, ERB_VF_MIN_HZ, ErbSpectrum2048, ErbVectorFitConfig, ErbVectorFitResult,

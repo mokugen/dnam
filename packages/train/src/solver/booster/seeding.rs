@@ -1,0 +1,347 @@
+//! Residual ERB peak seeding, multi-stage strip topology initialization, and mode-matched
+//! `Master 4x` (`HB63 + z^-1@2x + HB23 + Box2`, `REQ-5.5`) `VarPro` readout projection & dual-mode
+//! UATT evaluation helpers for the Constructive Strip Booster (`ADR-0030`,
+//! `ref[train.pipeline.joint-qat-monotone-and-stat]`).
+
+use dnam_kernels::SONA_V5_MASTER_4X_PDC;
+use dnam_vm::bin::DnamBinView;
+use dnam_vm::{SonaVm, Tier};
+
+use crate::error::TrainError;
+use crate::losses::fft::Radix2FftPlan;
+use crate::math::DefaultMathBackend;
+use crate::perceptual::erblet::{N_ERB_BANDS, erb_to_hz};
+use crate::perceptual::uatt::{UattEvaluator, UattTierSummary};
+use crate::solver::eval::SonaV5EvalConfig;
+use crate::solver::eval::hb31::CORE_PDC_LIVE_2X;
+use crate::solver::model::{
+    SonaV5ModelF64, SonaV5StripF64, StereoTrainingPairs, encode_v5_model_to_dnam_bin,
+};
+use crate::solver::varpro::{
+    VarProConfig, extract_v5_basis_matrix_master4x, solve_alternating_monic_varpro,
+};
+use crate::solver::vector_fit::hz_to_erb;
+
+use super::wire_snap::{enforce_lower_tier_lock, snap_tier_to_exact_wire};
+
+/// Finds the top `4` ERB-band spectral peak frequencies (Hz) of the exact wire residual
+/// $r_t = y - \hat{y}_{t-1,\text{wire}}$ to seed new strips' `L_0` pre-filters cleanly.
+#[must_use]
+pub fn find_top_erb_residual_peaks(
+    res_l: &[f64],
+    res_r: &[f64],
+    sample_rate_hz: f64,
+    warmup: usize,
+) -> [f64; 4] {
+    let fallback = [220.0_f64, 720.0, 2_100.0, 5_400.0];
+    let n_total = res_l.len().min(res_r.len());
+    let w_start = warmup.min(n_total);
+    let n_act = n_total.saturating_sub(w_start);
+    if n_act < 64 {
+        return fallback;
+    }
+    let n_fft = n_act.next_power_of_two().clamp(256, 16_384);
+    let Ok(plan) = Radix2FftPlan::new(n_fft) else {
+        return fallback;
+    };
+    let len_use = n_act.min(n_fft);
+    let mut re = vec![0.0_f64; n_fft];
+    let mut im = vec![0.0_f64; n_fft];
+    re[..len_use].copy_from_slice(&res_l[w_start..w_start + len_use]);
+    im[..len_use].copy_from_slice(&res_r[w_start..w_start + len_use]);
+    plan.fft_in_place(&mut re, &mut im);
+
+    let df = sample_rate_hz / (n_fft as f64);
+    let f_hi = 16_000.0_f64.min(0.45 * sample_rate_hz);
+    let erb_lo = hz_to_erb(50.0);
+    let erb_hi = hz_to_erb(f_hi.max(1_000.0));
+    let erb_step = (erb_hi - erb_lo) / ((N_ERB_BANDS - 1) as f64);
+    let mut band_e = [0.0_f64; N_ERB_BANDS];
+    let half = n_fft / 2;
+    for k in 1..half {
+        let f = (k as f64) * df;
+        if f < 40.0 || f > f_hi {
+            continue;
+        }
+        let km = n_fft - k;
+        let xl_r = 0.5 * (re[k] + re[km]);
+        let xl_i = 0.5 * (im[k] - im[km]);
+        let xr_r = 0.5 * (im[k] + im[km]);
+        let xr_i = 0.5 * (re[km] - re[k]);
+        let p = xl_r * xl_r + xl_i * xl_i + xr_r * xr_r + xr_i * xr_i;
+        let b = (((hz_to_erb(f) - erb_lo) / erb_step).round() as isize)
+            .clamp(0, (N_ERB_BANDS - 1) as isize) as usize;
+        band_e[b] += p;
+    }
+
+    let mut ranked: Vec<(usize, f64)> = band_e.iter().copied().enumerate().collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    // Greedily pick 4 well-separated ERB peaks (>= 3 ERB bands apart).
+    let mut chosen: Vec<usize> = Vec::with_capacity(4);
+    for (b, e) in ranked {
+        if e <= 0.0 {
+            continue;
+        }
+        if chosen.iter().all(|&cb| cb.abs_diff(b) >= 3) {
+            chosen.push(b);
+            if chosen.len() == 4 {
+                break;
+            }
+        }
+    }
+    let mut out = fallback;
+    for (i, &b) in chosen.iter().enumerate() {
+        let fc = erb_to_hz(erb_lo + (b as f64) * erb_step).clamp(60.0, f_hi);
+        out[i] = fc;
+    }
+    out
+}
+
+/// Initializes a strip's `L_0..L_4`, `M`, `D`, `S` parameters around target peak frequency `fc_hz`
+/// and drive profile `seed_idx`, with exact **`w_ro_lr = 0`** (`0.000 dB` step-0 identity).
+/// When `is_residual_tier` is `false` (`Lite`), candidates `0..3` favor clean single-stage `S_0`
+/// ladders (`S_1..S_3` linear) so Stage 0 captures the primary nonlinearity cleanly; when `true`
+/// (`Full..Ultra`), candidates `1..3` enable 2- and 3-stage `S_0 -> S_1 (-> S_2)` cascades to
+/// refine higher-order nonlinear knees on top of the locked lower-tier signal.
+pub(super) fn seed_strip_at_erb_peak(
+    strip: &mut SonaV5StripF64,
+    fc_hz: f64,
+    seed_idx: usize,
+    sample_rate_hz: f64,
+    is_residual_tier: bool,
+) {
+    *strip = SonaV5StripF64::identity();
+    let max_fc = (0.42 * sample_rate_hz).max(2_000.0);
+    let drive_profiles = [
+        [0.75_f64, 1.55, 2.60, 4.20],
+        [1.15, 2.10, 3.30, 5.20],
+        [0.55, 1.25, 2.25, 3.65],
+        [1.40, 2.45, 3.80, 6.00],
+    ];
+    let dp = drive_profiles[seed_idx % drive_profiles.len()];
+    let g_even_sign = if seed_idx.is_multiple_of(2) {
+        0.0
+    } else {
+        0.02
+    };
+
+    strip.w_in_mid = [1.0, 1.0, 1.0, 1.0];
+    strip.w_in_side = [1.0, 1.0, 1.0, 1.0];
+
+    let pre_fc = match seed_idx % 4 {
+        0 => (0.28 * fc_hz).clamp(60.0, 320.0),
+        1 => (0.45 * fc_hz).clamp(80.0, 600.0),
+        2 => fc_hz.clamp(120.0, max_fc),
+        _ => (0.18 * fc_hz).clamp(50.0, 240.0),
+    };
+    let post_fc = match seed_idx % 4 {
+        0 => (4.0 * fc_hz).clamp(2_000.0, 6_000.0),
+        1 => (2.5 * fc_hz).clamp(1_400.0, 4_400.0),
+        2 => (1.5 * fc_hz).clamp(900.0, 3_200.0),
+        _ => (6.0 * fc_hz).clamp(2_800.0, 8_400.0),
+    };
+    let l4_fc = (2.6 * post_fc).clamp(3_200.0, 12_000.0);
+
+    for l in 0..4 {
+        strip.stages_l[0].log2_fc_hz[l] = pre_fc.log2();
+        strip.stages_l[0].k[l] = 2.0;
+        match seed_idx % 4 {
+            0 | 1 => {
+                strip.stages_l[0].c_u[l] = 1.0;
+                strip.stages_l[0].c_lp[l] = -1.0;
+                strip.stages_l[0].c_bp[l] = -1.0;
+            }
+            2 => {
+                strip.stages_l[0].c_u[l] = 0.85;
+                strip.stages_l[0].c_lp[l] = -0.35;
+                strip.stages_l[0].c_bp[l] = 0.25;
+            }
+            _ => {
+                strip.stages_l[0].c_u[l] = 1.0;
+                strip.stages_l[0].c_lp[l] = 0.0;
+                strip.stages_l[0].c_bp[l] = 0.0;
+            }
+        }
+        for stage in 1..4 {
+            strip.stages_l[stage].log2_fc_hz[l] = post_fc.log2();
+            strip.stages_l[stage].k[l] = 2.0;
+            strip.stages_l[stage].c_u[l] = 1.0;
+            strip.stages_l[stage].c_lp[l] = 0.0;
+            strip.stages_l[stage].c_bp[l] = 0.0;
+        }
+        strip.stages_l[4].log2_fc_hz[l] = l4_fc.log2();
+        strip.stages_l[4].k[l] = 2.0;
+    }
+
+    for c in 0..4 {
+        for l in 0..4 {
+            if c == 0 {
+                strip.stages_s[c].drive[l] = dp[l];
+                strip.stages_s[c].g_even[l] = g_even_sign;
+                strip.stages_s[c].wf_mix[l] = 0.0;
+                strip.stages_s[c].lin_mix[l] = 0.0;
+            } else if c == 1 {
+                if !is_residual_tier {
+                    if seed_idx % 4 == 3 {
+                        strip.stages_s[c].drive[l] = 1.15;
+                        strip.stages_s[c].lin_mix[l] = 0.0;
+                    } else {
+                        strip.stages_s[c].drive[l] = 1.0;
+                        strip.stages_s[c].lin_mix[l] = 1.0;
+                    }
+                } else {
+                    match seed_idx % 4 {
+                        0 => {
+                            strip.stages_s[c].drive[l] = 1.0;
+                            strip.stages_s[c].lin_mix[l] = 1.0;
+                        }
+                        1 => {
+                            strip.stages_s[c].drive[l] = 1.15;
+                            strip.stages_s[c].lin_mix[l] = 0.0;
+                        }
+                        2 => {
+                            strip.stages_s[c].drive[l] = 0.85;
+                            strip.stages_s[c].lin_mix[l] = 0.0;
+                        }
+                        _ => {
+                            strip.stages_s[c].drive[l] = 1.35;
+                            strip.stages_s[c].lin_mix[l] = 0.0;
+                        }
+                    }
+                }
+                strip.stages_s[c].g_even[l] = 0.0;
+                strip.stages_s[c].wf_mix[l] = 0.0;
+            } else {
+                if is_residual_tier && c == 2 && seed_idx % 4 == 3 {
+                    strip.stages_s[c].drive[l] = 0.90;
+                    strip.stages_s[c].lin_mix[l] = 0.0;
+                } else {
+                    strip.stages_s[c].drive[l] = 1.0;
+                    strip.stages_s[c].lin_mix[l] = 1.0;
+                }
+                strip.stages_s[c].g_even[l] = 0.0;
+                strip.stages_s[c].wf_mix[l] = 0.0;
+            }
+        }
+    }
+    strip.w_ro_lr = [[0.0; 24]; 2];
+}
+
+/// Evaluates a wire-snapped `SonaV5ModelF64` at `tier` through `SonaVm` in `Master 4x`
+/// (`offline_bounce = true`, `REQ-5.5`), time-aligned to the `Live 2x` training target (`PDC = 16`),
+/// returning `None` when `oversample_factor < 2` or `pdc_master < pdc_live`.
+pub(super) fn eval_master4x_aligned_uatt(
+    model: &SonaV5ModelF64,
+    tier: Tier,
+    dry_l: &[f64],
+    dry_r: &[f64],
+    sample_rate_hz: f64,
+    oversample_factor: u16,
+    uatt_eval: &UattEvaluator,
+) -> Option<UattTierSummary> {
+    if oversample_factor < 2 {
+        return None;
+    }
+    let bin = encode_v5_model_to_dnam_bin(model, tier).ok()?;
+    let view = DnamBinView::parse(&bin).ok()?;
+    let mut vm =
+        SonaVm::<DefaultMathBackend>::from_view_owned(&view, tier, sample_rate_hz as f32, true)
+            .ok()?;
+    let pdc_master = vm.get_latency_samples();
+    let delta_pdc = pdc_master.checked_sub(CORE_PDC_LIVE_2X)?;
+    let n = dry_l.len().min(dry_r.len());
+    let n_pad = n + delta_pdc;
+    let mut in_l = vec![0.0_f32; n_pad];
+    let mut in_r = vec![0.0_f32; n_pad];
+    for i in 0..n {
+        in_l[i] = dry_l[i] as f32;
+        in_r[i] = dry_r[i] as f32;
+    }
+    let mut out_l = vec![0.0_f32; n_pad];
+    let mut out_r = vec![0.0_f32; n_pad];
+    vm.process_block(&in_l, &in_r, &mut out_l, &mut out_r)
+        .ok()?;
+    let yl: Vec<f64> = out_l[delta_pdc..delta_pdc + n]
+        .iter()
+        .map(|&v| f64::from(v))
+        .collect();
+    let yr: Vec<f64> = out_r[delta_pdc..delta_pdc + n]
+        .iter()
+        .map(|&v| f64::from(v))
+        .collect();
+    uatt_eval.evaluate(tier, &yl, &yr, false).ok()
+}
+
+/// Projects `model`'s newly unlocked linear readouts (`unlock_from_col..`) onto the exact
+/// `Master 4x` (`HB63 + z^-1@2x + HB23 + Box2`, `PDC = 38`) basis via `VarPro`, time-aligned
+/// to `Live 2x`-PDC training targets (`delta_pdc = 38 - 16 = 22`), then enforces lower-tier
+/// lock and exact wire-snapping (`REQ-5.5`, `REQ-5.6`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn solve_master4x_varpro_readout(
+    src: &SonaV5ModelF64,
+    locked_base: &SonaV5ModelF64,
+    dry_l: &[f64],
+    dry_r: &[f64],
+    target_l: &[f64],
+    target_r: &[f64],
+    eval_cfg: &SonaV5EvalConfig,
+    vp_cfg: &VarProConfig,
+) -> Result<Option<SonaV5ModelF64>, TrainError> {
+    if eval_cfg.oversample_factor < 2 || eval_cfg.sample_rate_hz > 100_000.0 {
+        return Ok(None);
+    }
+    let delta_pdc = SONA_V5_MASTER_4X_PDC.saturating_sub(CORE_PDC_LIVE_2X);
+    let n = dry_l
+        .len()
+        .min(dry_r.len())
+        .min(target_l.len())
+        .min(target_r.len());
+    let n_pad = n + delta_pdc;
+    let mut dl_pad = vec![0.0_f64; n_pad];
+    let mut dr_pad = vec![0.0_f64; n_pad];
+    let mut tl_pad = vec![0.0_f64; n_pad];
+    let mut tr_pad = vec![0.0_f64; n_pad];
+    dl_pad[..n].copy_from_slice(&dry_l[..n]);
+    dr_pad[..n].copy_from_slice(&dry_r[..n]);
+    tl_pad[delta_pdc..n_pad].copy_from_slice(&target_l[..n]);
+    tr_pad[delta_pdc..n_pad].copy_from_slice(&target_r[..n]);
+
+    let mut out = src.clone();
+    let phi_m4 = extract_v5_basis_matrix_master4x(&out, &dl_pad, &dr_pad, eval_cfg)?;
+    let mut vp_m4 = *vp_cfg;
+    vp_m4.warmup_frames = vp_cfg.warmup_frames + delta_pdc;
+    let _ = solve_alternating_monic_varpro(
+        &mut out,
+        &phi_m4,
+        StereoTrainingPairs {
+            in_l: &dl_pad,
+            in_r: &dr_pad,
+            target_l: &tl_pad,
+            target_r: &tr_pad,
+        },
+        eval_cfg,
+        &vp_m4,
+        false,
+    )?;
+    enforce_lower_tier_lock(&mut out, locked_base, eval_cfg.tier);
+    snap_tier_to_exact_wire(&mut out, eval_cfg.tier)?;
+    Ok(Some(out))
+}
+
+/// Combined dual-mode (`Live 2x` + `Master 4x`, `REQ-5.5`) UATT composite score preventing
+/// upper tiers from overfitting `Live 2x` half-band/ADAA1 droop at the expense of `Master 4x`.
+#[inline]
+pub(super) fn dual_mode_score(
+    live: &UattTierSummary,
+    master: Option<&UattTierSummary>,
+    is_stereo: bool,
+) -> f64 {
+    let s_live = live.composite_score(is_stereo, false);
+    if let Some(m) = master {
+        let s_master = m.composite_score(is_stereo, false);
+        0.25 * s_live + 0.75 * s_master
+    } else {
+        s_live
+    }
+}

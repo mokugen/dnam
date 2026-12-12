@@ -23,14 +23,15 @@ pub const fn tier_new_strip_range(tier: Tier) -> core::ops::Range<usize> {
     }
 }
 
-/// Returns the newly unlocked `T_dense` tap range for `tier` (`0..32`, `32..64`, `64..96`, `96..128`).
+/// Returns the newly unlocked `T_dense` tap range for `tier` (`0..32`, `32..48`, `48..96`, `96..128`),
+/// matching `Arena0..3` wire layout in `solver/model/wire.rs` bit-for-bit.
 #[inline]
 #[must_use]
 pub const fn tier_new_t_dense_range(tier: Tier) -> core::ops::Range<usize> {
     match tier {
         Tier::Lite => 0..32,
-        Tier::Full => 32..64,
-        Tier::Pro => 64..96,
+        Tier::Full => 32..48,
+        Tier::Pro => 48..96,
         Tier::Ultra => 96..128,
     }
 }
@@ -56,6 +57,23 @@ pub const fn tier_new_er_range(tier: Tier) -> core::ops::Range<usize> {
         Tier::Full => 8..16,
         Tier::Pro => 16..24,
         Tier::Ultra => 24..32,
+    }
+}
+
+/// Configures `strip` as a pure linear unity pass-through (`s_core = u_1x[n - PDC]` through `L_2`'s
+/// exact `y_lp + k * y_bp + y_hp == u` identity, using only `2` `ADAA1` cells + `1` pure subsample
+/// delay to halve high-frequency `cos^2` droop while keeping exact `PDC = 16`) so `Node 2`
+/// (`(I + T_dense + L_modal)(I + T_sparse_ER)`) receives the clean core input (`ADR-0030`).
+pub fn set_strip_unity_passthrough(strip: &mut crate::solver::model::SonaV5StripF64) {
+    *strip = crate::solver::model::SonaV5StripF64::identity();
+    strip.w_in_mid = [1.0, 0.0, 0.0, 0.0];
+    strip.w_in_side = [1.0, 0.0, 0.0, 0.0];
+    strip.w_ro_lr = [[0.0; 24]; 2];
+    let k = strip.stages_l[2].k[0];
+    for ch in 0..2 {
+        strip.w_ro_lr[ch][0] = 1.0;
+        strip.w_ro_lr[ch][4] = k;
+        strip.w_ro_lr[ch][8] = 1.0;
     }
 }
 
