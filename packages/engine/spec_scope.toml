@@ -819,6 +819,9 @@ scope = "engine"
 [rules."sec.policy.distribution-policy"]
 scope = "engine"
 
+[rules."sec.sig.suite-agile-pqc"]
+scope = "engine"
+
 [rules."sec.sig.prefix-delegation"]
 scope = "engine"
 

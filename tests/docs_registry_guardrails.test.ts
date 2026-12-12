@@ -772,7 +772,7 @@ describe("DNAM Documentation Registry, Rules, ADRs & Traceability Guardrails", (
     const specFirstPendingVerifyRules: ReadonlySet<string> = new Set(
       [
         "train.pipeline.offline-attention,train.pipeline.qualification-pyramid",
-        "train.capture.attention-and-qualification",
+        "train.capture.attention-and-qualification,sec.sig.suite-agile-pqc",
       ].flatMap((group) => group.split(",")),
     );
     const rules = collectSpecRules();
@@ -820,7 +820,7 @@ describe("DNAM Documentation Registry, Rules, ADRs & Traceability Guardrails", (
       }
     }
 
-    const engineSpecFirstPendingVerifyRules = new Set<string>();
+    const engineSpecFirstPendingVerifyRules = new Set<string>(["sec.sig.suite-agile-pqc"]);
     for (const pid of engineSpecFirstPendingVerifyRules) {
       expect(rulesMap.get(pid)?.scope, `pending engine rule ${pid}`).toBe("engine");
     }

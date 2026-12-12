@@ -18,11 +18,12 @@ adrs:
   - ADR-0022
   - ADR-0026
   - ADR-0030
+  - ADR-0031
 ---
 
 # Forensic Watermarking, 3-Gate Anti-Cloning Pipeline & Marketplace Edge Infrastructure
 
-Complementing Cryptographic Provenance and Hardware Enclave DRM ([provenance and enclave DRM](provenance_and_enclave_drm.md), [`ADR-0009`](../../adr/0009-jcs-prefix-signing-hpke-and-preview-containment.md), [`ADR-0022`](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [`ADR-0026`](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md), [`ADR-0030`](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)), this specification defines Pillar 3 (Dual-Mechanism Buyer Watermarking for SONA v5.0), Pillar 4 (the 3-Gate Anti-Cloning Pipeline), the Commercial Storefront Platform (`.dnam-prev`), and the Cloudflare and TiDB Edge Infrastructure. Together, these subsystems fulfill [`REQ-8.5`–`REQ-8.7`](../../requirements/system_goals_and_requirements.md#9-goal-8--model-provenance-hardware-drm-forensic-watermarking--marketplace-security).
+Complementing Cryptographic Provenance and Hardware Enclave DRM ([provenance and enclave DRM](provenance_and_enclave_drm.md), [`ADR-0009`](../../adr/0009-jcs-prefix-signing-hpke-and-preview-containment.md), [`ADR-0022`](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [`ADR-0026`](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md), [`ADR-0030`](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md), [`ADR-0031`](../../adr/0031-suite-agile-post-quantum-container-security.md)), this specification defines Pillar 3 (Dual-Mechanism Buyer Watermarking for SONA v5.0), Pillar 4 (the 3-Gate Anti-Cloning Pipeline), the Commercial Storefront Platform (`.dnam-prev`), and the Cloudflare and TiDB Edge Infrastructure. Together, these subsystems fulfill [`REQ-8.5`–`REQ-8.7`](../../requirements/system_goals_and_requirements.md#9-goal-8--model-provenance-hardware-drm-forensic-watermarking--marketplace-security).
 
 ---
 
@@ -118,7 +119,7 @@ Tardos watermark embedding and extraction operate strictly on live Role B coordi
 
 When issuing a watermarked buyer container with `dbin_prefix_bytes > 0` (`auth_kind == 1` or `.dnam-seal`), buyer issuance MUST recompute layer-0 `tier_arena_crc32c` and `prefix_crc32c` digests over the buyer arenas.
 
-Outer DCRC `crc_dbin_prefix` and `crc_tiers`, along with buyer prefix commitments (`L_buyer`, `DAI1/DSA1`), then commit to the updated `dbin_prefix` while preserving creator `L_master` and `creator_signature` verbatim.
+Outer DCRC `crc_dbin_prefix` and `crc_tiers`, along with buyer prefix commitments (`L_buyer`, `DAI2/DSA2`), then commit to the updated `dbin_prefix` while preserving creator `L_master` and `creator_signature` verbatim.
 
 Retaining IEEE-754 binary16 storage for `W_ro_head` and `GRA` preserves Tardos survival (REQ-8.5): because 10-bit half-precision mantissas erase sub-0.5 ULP shifts, every binary16 Role B coordinate $i$ with master weight $w_i$ enforces a minimum `2 * fp16_ulp(w_i)` amplitude floor (`rn_16` = round-to-nearest-even) paired with finite magnitude bounds (`|w_i| <= 65,504 - delta_i` and optional `delta_max` guard):
 
@@ -140,20 +141,21 @@ $$\epsilon_i = \mathrm{clamp}\left(\frac{\max(\min(\epsilon_{\text{mask},L}, \ep
 
 `r[sec.watermark.seed-derivation]`
 
-Using the length-framed `F(label, value)` encoding defined in [the cryptographic delegation specification](provenance_and_enclave_drm.md#23-two-certificate-ed25519-delegation-chain--4-tier-cumulative-arena-digests) and a 32-byte secret key `K_wm`, encoders derive tier-scoped shared codebook (356 B message) and buyer-specific (429 B message) seeds via HMAC-SHA256. Here `owning_tier` in 0..3 identifies the tier slice that owns the embedded symbols so stripping higher tiers never alters retained-tier seeds:
+Using the length-framed `F(label, value)` encoding defined in [the cryptographic delegation specification](provenance_and_enclave_drm.md#23-two-certificate-suite-agile-delegation-chain--4-tier-cumulative-arena-digests) and a 32-byte secret key `K_wm`, encoders derive tier-scoped shared codebook and buyer-specific seeds via HMAC-SHA256. Here `owning_tier` in 0..3 identifies the tier slice that owns the embedded symbols so stripping higher tiers never alters retained-tier seeds:
 
 ```text
-Shared Codebook Seed ("DNAM-WM-SHARED-SEED-V1"):
-  F("domain", ASCII("DNAM-WM-SHARED-SEED-V1"))
-  || F("marketplace_pubkey_ed25519", marketplace_public_key[32])
+Shared Codebook Seed ("DNAM-WM-SHARED-SEED-V2"):
+  F("domain", ASCII("DNAM-WM-SHARED-SEED-V2"))
+  || F("sig_suite_id", u16le(sig_suite_id))
+  || F("marketplace_pubkey", marketplace_public_key[2689])
   || F("watermark_key_id", watermark_key_id[16])
   || F("creator_signed_manifest_sha256", creator_signed_manifest_sha256[32])
   || F("model_id", model_id[16])
   || F("watermark_profile_sha256", watermark_profile_sha256[32])
   || F("owning_tier", u8(tier))
 
-Buyer Seed ("DNAM-WM-BUYER-SEED-V1"):
-  [Shared Codebook Seed fields with domain = "DNAM-WM-BUYER-SEED-V1"]
+Buyer Seed ("DNAM-WM-BUYER-SEED-V2"):
+  [Shared Codebook Seed fields with domain = "DNAM-WM-BUYER-SEED-V2"]
   || F("license_id", license_id[16])
   || F("buyer_id", buyer_id[16])
 
@@ -174,7 +176,7 @@ Every marketplace upload passes through a sequential three-gate screening pipeli
 
 ```mermaid
 flowchart TD
-    Upload["Uploaded v5.0 .dnam Model"] --> Gate1["Gate 1 (< 0.1 ms): Cryptographic Provenance<br/>Verify Ed25519 Signatures & Dataset SHA-256"]
+    Upload["Uploaded v5.0 .dnam Model"] --> Gate1["Gate 1 (< 2 ms): Cryptographic Provenance<br/>Verify RFC 10073 Signatures & Dataset SHA-256"]
     Gate1 --> Gate2["Gate 2: Structural Fingerprint<br/>Compare Retained Tier-Local Components"]
     Gate2 --> Match{"Fingerprint Match?"}
     Match -- "Yes" --> Trace["Pillar 3 Forensic Extractor: Decode Buyer Watermark"]
@@ -189,7 +191,7 @@ flowchart TD
 
 | Ingestion Gate | Latency Budget | Verification & Revocation Policy |
 | :--- | :---: | :--- |
-| **Gate 1: Cryptographic Provenance** | < 0.1 ms | Verifies `creator_signature`, `marketplace_receipt`, and `dataset_manifest_sha256`. |
+| **Gate 1: Cryptographic Provenance** | < 2 ms | Verifies RFC 10073 `creator_signature`, `marketplace_receipt`, and `dataset_manifest_sha256`. |
 | **Gate 2: Structural Fingerprint** | < 1 ms | Compares retained-tier structural fingerprints and extracts buyer watermarks. A device is revoked from future licensing only when independent evidence identifies that device as the leak source (`REQ-8.6`); a watermark or transferred file alone never triggers blind hardware revocation. |
 | **Gate 3: Synthetic Probe** | < 5 ms | Renders a 2-second synthetic chirp probe in host SIMD to detect black-box re-captured clones. |
 
@@ -296,7 +298,7 @@ erDiagram
     USERS ||--o{ MODELS : "creates"
     USERS ||--o{ LICENSES : "purchases"
     USERS ||--o{ HARDWARE_DEVICES : "registers (N <= 5)"
-    OEM_VENDORS ||--o{ HARDWARE_DEVICES : "attests via V2 OemDeviceCertificate"
+    OEM_VENDORS ||--o{ HARDWARE_DEVICES : "attests via V3 SLH-DSA OemDeviceCertificate"
     MODELS ||--|| MODEL_MANIFESTS : "1:1 manifest & fingerprint index"
     MODELS ||--o{ LICENSES : "licensed via"
     LICENSES }o--o{ HARDWARE_DEVICES : "seals v5.0 .dnam-seal (DNSL) for"
@@ -304,10 +306,10 @@ erDiagram
 
 | Logical Entity | Primary Key & Indexing Strategy | Core Attributes & Cryptographic Invariants |
 | :--- | :--- | :--- |
-| `users` | `id` (`BINARY(16)` UUIDv7), unique `handle` | `handle`, `display_name`, `creator_pubkey` (32 B Ed25519), `is_verified` |
+| `users` | `id` (`BINARY(16)` UUIDv7), unique `handle` | `handle`, `display_name`, `creator_pubkey` (2,689 B RFC 10073 composite key), `sig_suite_id`, `is_verified` |
 | `models` | `id` (`BINARY(16)`), cursor indices | `slug`, `format_kind`, `category_kind`, `allowed_profiles_mask`, `license_tier`, `price_cents` |
 | `model_manifests` | `model_id` (`BINARY(16)`) | `r2_master_key`, `immutable_header_sha256`, `dataset_manifest_sha256`, `creator_signature`, `structural_fingerprint`, `allowed_oem_vendors_json` |
-| `oem_vendors` | `id` (`VARCHAR(32)`, e.g. `'darkglass'`) | `display_name`, `oem_pubkey_ed25519` (32 B pinned root key), `api_key_sha256`, `max_devices_per_user` |
-| `hardware_devices` | `device_id_hash` (`BINARY(16)`) | `oem_vendor`, `model_code`, `owner_user_id`, `pubkey_x25519`, `oem_sig_ed25519`, `assurance`, `status` |
+| `oem_vendors` | `id` (`VARCHAR(32)`, e.g. `'darkglass'`) | `display_name`, `oem_root_pubkey_slh_dsa_192s` (48 B pinned FIPS 205 root key), `api_key_sha256`, `max_devices_per_user` |
+| `hardware_devices` | `device_id_hash` (`BINARY(16)`) | `oem_vendor`, `model_code`, `owner_user_id`, `recipient_pubkey_mlkem1024_p384` (1,665 B), `oem_sig_slh_dsa` (16,224 B), `assurance`, `status` |
 | `licenses` | `id` (`BINARY(16)` UUIDv7) | `model_id`, `buyer_id`, `license_tier`, `protection_profile`, `watermark_key_id`, `watermark_profile_sha256` |
 | `credit_wallets` & `training_jobs` | `user_id` / `id` (`BINARY(16)` UUIDv7) | `balance_credits`, `reserved_credits`, `parent_job_id`, `job_kind`, per-tier UATT advisory, `audit_report_json` |
