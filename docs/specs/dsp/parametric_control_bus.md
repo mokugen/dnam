@@ -2,7 +2,7 @@
 id: spec.dsp.control-bus
 title: "Self-Similar 3 kHz Dual-Rate Control Plane & Parametric Control Bus"
 status: canonical
-version: "4.0.0"
+version: "5.0.0"
 domain: dsp
 rule_prefixes:
   - "r[dsp.ctrl."
@@ -16,21 +16,19 @@ adrs:
   - ADR-0015
   - ADR-0019
   - ADR-0022
-  - ADR-0024
-  - ADR-0025
   - ADR-0026
-  - ADR-0028
+  - ADR-0030
 ---
 
 # Self-Similar 3 kHz Dual-Rate Control Plane & Parametric Control Bus
 
-This specification defines the SONA v4.0 nominal 3 kHz Dual-Rate Control Plane (`ControlBus` v4 `GRA` — Gated Rational Attention) operating at host rate (`f_{s,vm} == f_{s,host}`) on a 4-frame-aligned stride (`K_ctrl(44.1 kHz) = K_ctrl(48 kHz) = 16`, `gcd(16, 4) = 4`) within the reclaimed 6,336 B + 24 B non-Tardos, non-`SO(4)` budget (`<= 9,280 B`, zero static MACs) ([sona_architecture.md](../architecture/sona_architecture.md), [REQ-2.4, REQ-2.5, REQ-6.2](../../requirements/system_goals_and_requirements.md)).
+This specification defines the SONA v5.0 nominal 3 kHz Dual-Rate Control Plane (`ControlBus` v5 `GRA` — Gated Rational Attention) operating at host rate (`f_{s,vm} == f_{s,host}`) on a 4-frame-aligned stride (`K_ctrl(44.1 kHz) = K_ctrl(48 kHz) = 16`, `gcd(16, 4) = 4`) inside a single unified Arena 0 control table (`D = 16, H = 16, M = 16, R = 8`, `GRA_MAX_XI = 64`, cubic Lobatto `deg <= 3`, zero static MACs) ([sona_architecture.md](../architecture/sona_architecture.md), [REQ-2.4, REQ-2.5, REQ-6.2](../../requirements/system_goals_and_requirements.md)).
 
-Keeping base descriptors, `ExactIntMainAccumulator` on SO(4)-isolated `z_head[0..4]`, unrotated CP1, Zero-Anchored SwiGLU + Padé-[1/1], and anchored 1.5-Entmax prototypes (`A.1`) inside Arena 0 lets Lite tier stripping retain full parametric conditioning (`REQ-5.6`) with zero static 48 kHz MACs, 0-ULP StarCenter invariance, and O(P + M) global BIBO stability.
+Keeping base descriptors, `ExactIntMainAccumulator` on SO(4)-isolated `z_head[0..4]`, unrotated `CP1`, Zero-Anchored SwiGLU + Padé-[1/1], and anchored 1.5-Entmax prototypes (`A.1`) inside Arena 0 lets Lite tier stripping retain full parametric conditioning (`REQ-5.6`) with zero static 48 kHz MACs, 0-ULP StarCenter invariance, and O(P + M) global BIBO stability.
 
-The specification also covers outward-checked trust clipping, 4-frame aligned micro-ramped dispatch over `stage_targets`, `z_stage`, `z_head`, `g_edge`, and `op_t_q` (including slot 31 stereo quadrature AM, 6-edge soft routing, per-quad Op-T deltas, per-block `z_stage` SVF scaling, 67-row `dyn_to_out`, and cold Master `delta_D_up` alignment).
+The specification also covers outward-checked trust clipping, 4-frame aligned micro-ramped dispatch over all 81 control targets padded to 84 SIMD floats (`stage_targets[0..32]`, `slot31_r`, per-cell/lane `z_stage[0..16]`, `z_head[0..8]`, `g_edge[0..8]`, and `op_t_q[0..16]`), and cold Master `delta_D_up` alignment.
 
-It further defines the cold Quad-LFO Bank with Log-u8 inertia LUT and 0.0 Hz brake, bilinear dynamic/inertia gates, and polyrhythmic TSYN Q32/Q64 locking across 20–400 BPM ([ADR-0007](../../adr/0007-exact-integer-control-bus-and-tempo-inversion.md), [ADR-0015](../../adr/0015-realtime-host-concurrency-spsc-and-telemetry-seqlock.md), [ADR-0019](../../adr/0019-simd-kernel-architecture-and-realtime-execution-optimizations.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [ADR-0024..0028](../../adr/0028-unified-quad-lfo-control-bus-and-op-t-binding.md)).
+It further defines the cold Quad-LFO Bank with Log-u8 inertia LUT and 0.0 Hz brake, bilinear dynamic/inertia gates, and polyrhythmic TSYN Q32/Q64 locking across 20–400 BPM ([ADR-0007](../../adr/0007-exact-integer-control-bus-and-tempo-inversion.md), [ADR-0015](../../adr/0015-realtime-host-concurrency-spsc-and-telemetry-seqlock.md), [ADR-0019](../../adr/0019-simd-kernel-architecture-and-realtime-execution-optimizations.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [ADR-0026](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md), [ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)).
 
 ---
 
@@ -45,12 +43,12 @@ flowchart LR
 
     subgraph CtrlTick ["2. 3 kHz / 4-Frame Control Boundary (K_ctrl = 16 @ 44.1/48 kHz)"]
         direction TB
-        OpM["Op-M[Ctrl]: Dynamic & Inertia Gate<br/>• CIC-16 Anti-Aliased SensoryQuad q3<br/>• Quad-LFO (4x Q0.192) + Log-u8 Inertia + Polyrhythmic TSYN<br/>• Bilinear Knob x Modulator Gate (12-Ch -> 67 Rows)"]
-        OpN["Op-N[Ctrl]: ControlBus v4 GRA (6,336 B Reclaimed, 0 Static MACs)<br/>• Step 1: Unrotated CP1 + SO(4)-Isolated z_head[0..4]<br/>• Step 2: Zero-Anchored SwiGLU + Padé-[1/1] (0 FDIV)<br/>• Step 3: Anchored 1.5-Entmax Prototypes (A.1) + O(P+M) BIBO"]
+        OpM["Op-M[Ctrl]: Dynamic & Inertia Gate<br/>• CIC-16 Anti-Aliased D_0 Detector q3<br/>• Quad-LFO (4x Q0.192) + Log-u8 Inertia + Polyrhythmic TSYN<br/>• Bilinear Knob x Modulator Gate (12-Ch -> 81 Rows / 84 SIMD)"]
+        OpN["Op-N[Ctrl]: Unified Arena 0 ControlBus v5 GRA (D=H=M=16, R=8, 0 Static MACs)<br/>• Step 1: Unrotated CP1 (GRA_MAX_XI=64) + SO(4)-Isolated z_head[0..4]<br/>• Step 2: Zero-Anchored SwiGLU + Padé-[1/1] (0 FDIV)<br/>• Step 3: Anchored 1.5-Entmax Prototypes (A.1) + O(P+M) BIBO"]
     end
 
     subgraph Dispatch ["3. 4-Frame Aligned Micro-Ramp (0 Tile Rewrites)"]
-        Bus["4-Frame Micro-Ramp (alpha_chunk = 4 / K_ctrl = 0.25)<br/>• stage_targets(32) w/ Slot 31 L/R + z_stage(8) + z_head(8)<br/>• 6-Edge Routing g_edge[0..6] + Per-Quad Op-T op_t_q[0..16]"]
+        Bus["4-Frame Micro-Ramp (alpha_chunk = 4 / K_ctrl = 0.25)<br/>• stage_targets(32) + slot31_r + z_stage(16) + z_head(8)<br/>• Routing g_edge[0..8] + Per-Quad Op-T op_t_q[0..16] (81 Targets / 84 SIMD)"]
     end
 
     Cut --> OpN
@@ -63,11 +61,11 @@ flowchart LR
 
 At each control boundary with 4-frame aligned stride $K_{\text{ctrl}}(f_{s,\mathrm{vm}}) = 4 \cdot \max(2, \mathrm{round}(f_{s,\mathrm{vm}} / 12{,}000.0))$ (`K_ctrl(44,100) = 16`, `gcd(16, 4) = 4`, 2,756.25 Hz, eliminating 196 Hz beat jitter and discarded ramp steps) and tick ratio $\rho_{\text{ctrl}} = \frac{48000 \cdot K_{\text{ctrl}}(f_{s,\mathrm{vm}})}{16 \cdot f_{s,\mathrm{vm}}}$, the 3 kHz control tick runs whenever any dynamic or dirty source is active.
 
-Across each control window at `f_{s,vm} == f_{s,host}`, ControlBus v4 micro-ramps `[stage_targets(32), z_stage(8), z_head(8), g_edge(6), op_t_q(16)]` **once per 4-frame microchunk** (alpha_chunk = 4 / K_ctrl = 0.25; Master mode delays core-bound snapshots through a cold 4-slot microchunk delay ring `delta_D_up = 16`), while recursive slews (`prev_oct`, `current_psi`) update strictly when `ctrl_sub_counter == 0`. Under 4-frame aligned `K_ctrl`, execution runs in 4-frame microchunk latches with zero 1-frame peeling, preserving 0-ULP equivalence `process(1) * N == process(4) * (N/4) == process(16) * (N/16)` across 44.1–384 kHz.
+Across each control window at `f_{s,vm} == f_{s,host}`, ControlBus v5 micro-ramps all 81 targets (padded to 84 SIMD floats: stage_targets, slot31_r, z_stage, z_head, g_edge, op_t_q) **once per 4-frame microchunk** (alpha_chunk = 4 / K_ctrl = 0.25; Master mode delays core-bound snapshots through a cold microchunk delay ring `delta_D_up`), while recursive slews update strictly when `ctrl_sub_counter == 0`. Under 4-frame aligned K_ctrl, execution runs in 4-frame microchunk latches with zero 1-frame peeling, preserving 0-ULP equivalence across 44.1–384 kHz.
 
 Ticking is gated strictly on `is_dirty || ramp_chunks_remaining > 0 || has_internal_modulators`, yielding 100% deterministic execution with zero static CPU control MACs when idle and preserving 0-ULP `StarCenter` pass-through identity across `Live` and `Master` render modes.
 
-At every `K_ctrl` boundary, a full-graph VM latches the **16-sample CIC-boxcar anti-aliased** SensoryQuad ParaLRU rectifier outputs `[e_0, e_1, e_2, e_3]` ([router_and_crossbar_topology.md §2.6](router_and_crossbar_topology.md#26-sensoryquad-op-mnsense-sensing-bank--input-vca)) into ControlBus `env_states[0..4]` (`q3`).
+At every `K_ctrl` boundary, a full-graph VM latches the **16-sample CIC-boxcar anti-aliased** `D_0` front-end detector outputs `[e_0, e_1, e_2, e_3]` ([router_and_crossbar_topology.md §2.6](router_and_crossbar_topology.md#26-d_0-front-end-dynamics-sensing--input-vca)) into ControlBus `env_states[0..4]` (`q3`).
 
 Simultaneously, the four `Q0.192` LFO accumulators step with Log-u8 asymmetric inertia slew (`alpha_up` vs `alpha_dn`), lower-triangular causal LFO-FM, and polyrhythmic `TSYN` Q32/Q64 phase locking, projecting skewed quadrature `q_lfo` via `algebraic_unit_rotor_f32` and exporting `lfo_phase_q32` plus `lfo_inc_vm_q32` to bound Op-T lanes ([op_m_modal_kautz.md §1.2.4](op_m_modal_kautz.md#124-q0192-control-lfo--4-lane-q032-crossbar-phasors)).
 
@@ -98,9 +96,9 @@ Preallocated single-producer single-consumer queues linearize acceptance via one
 
 `r[dsp.ctrl.lfo.quad-bank]`
 
-The cold 3 kHz control plane hosts four independent `Q0.192` oscillators gated by `lfo_active_mask` (zero extra CPU cycles for inactive bits) with zero growth in hot L1D working memory (`ADR-0028`). Each active oscillator emits skewed cosine `q_lfo[2j] = c_j + beta_j * (2 c_j^2 - 1)` and sine `q_lfo[2j + 1] = s_j` for skew in [-1.0, 1.0], combining with `q_env` into a 12-channel dynamic basis.
+The cold 3 kHz control plane hosts four independent `Q0.192` oscillators gated by `lfo_active_mask` (zero extra CPU cycles for inactive bits) with zero growth in hot L1D working memory ([ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)). Each active oscillator emits skewed cosine `q_lfo[2j] = c_j + beta_j * (2 c_j^2 - 1)` and sine `q_lfo[2j + 1] = s_j` for skew in [-1.0, 1.0], combining with `q_env` into a 12-channel dynamic basis.
 
-Runtime ControlBus execution runs solely through this unified 4-oscillator Q0.192 Quad-LFO bank; the legacy 2-oscillator fallback path is retired. Non-extended containers execute oscillators 0..2 with lfo_active_mask set to 0x03, lfo_base_hz 0..2 derived from lfo_dphi_train, and zero-cycle inactive skip on oscillators 2 and 3.
+Runtime ControlBus execution runs solely through this unified 4-oscillator Q0.192 Quad-LFO bank. Containers with two active oscillators set `lfo_active_mask = 0x03` with zero-cycle inactive skip on oscillators 2 and 3.
 
 Asymmetric acceleration and deceleration time constants (0.33 ms..21.85 s at 3 kHz, `<= 2.2%` quantization error) derive at compile time from a 256-entry logarithmic lookup table (`q = 255` -> 1.0 instantaneous, `q = 0` -> 2^-16), rescaled once on cold setup in IEEE-754 binary64 (44.1..192 kHz) so ramp times stay invariant across host rates (0 divisions, 0 math libraries):
 
@@ -128,7 +126,7 @@ $$\rho^2 = \Vert\mathbf{z}\Vert_2^2, \qquad \mathbf{z} \leftarrow \mathbf{z} \cd
 
 `r[dsp.ctrl.op-n.trust-clip]`
 
-To preserve exact tier stripping and SO(4) buyer-watermark isolation, runtime applies outward-checked 4-D trust-region clipping (`trust_clip_outward_4d`) independently to SO(4)-rotated `z_head[0..4]` and each 4-D slice of the unrotated GRA hidden vector `h_1` (D = 8 Lite–Pro or D = 16 Ultra, `||h_1||_2 <= R_trust`) instead of coupling norms across watermarked and unrotated spaces.
+To preserve exact tier stripping and SO(4) buyer-watermark isolation, runtime applies outward-checked 4-D trust-region clipping (`trust_clip_outward_4d`) independently to SO(4)-rotated `z_head[0..4]` and each 4-D slice of the unrotated GRA hidden vector `h_1` (`D = 16` across all tiers, `||h_1||_2 <= R_trust`) instead of coupling norms across watermarked and unrotated spaces.
 
 Single scalar `trust_radius_mh` (clamped to `[0.01, 16.0]`, default 2.5, falling back to 1.0 when `<= 0.0` or non-finite, stored at byte +32 inside the Arena 0 ControlBus GRA scalar block and mirrored at `rho_head_and_ctrl_tail[0]`) governs these clips.
 
@@ -144,7 +142,7 @@ Six `f64` Newton steps seeded from $y_0 = 2^{-\lfloor (E_s + 2)/2 \rfloor}$, whe
 
 `r[dsp.ctrl.op-n.static-and-interior-fastpath]`
 
-Control-bus ticking gates strictly on `is_dirty || ramp_chunks_remaining > 0 || has_internal_modulators`, yielding zero static control MACs when controls and modulators are idle (`REQ-6.1`, [ADR-0019](../../adr/0019-simd-kernel-architecture-and-realtime-execution-optimizations.md), [ADR-0024](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md)).
+Control-bus ticking gates strictly on `is_dirty || ramp_chunks_remaining > 0 || has_internal_modulators`, yielding zero static control MACs when controls and modulators are idle (`REQ-6.1`, [ADR-0019](../../adr/0019-simd-kernel-architecture-and-realtime-execution-optimizations.md), [ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)).
 
 When `is_dirty == false`, Op-N[Ctrl] skips static CP1 and GRA evaluation and retains cached `z_head`, `z_stage`, `g_edge`, `op_t_q`, and `W_ro_head` vectors intact, stepping only active dynamic gates when modulators or ramp chunks remain active.
 
@@ -202,29 +200,25 @@ Unused lanes above $K_p$ stay zero, and $K_p = 0$ emits no contributor.
 
 $$\hat{y}(\mathbf{u}) = w_0 + \sum_{p=1}^P \mathbf{w}_p^\top \boldsymbol{\psi}_p(u_p) + \frac{1}{2} \sum_{f=1}^R \left[ \left(\sum_{p=1}^P v_{p,f} z_p\right)^2 - \sum_{p=1}^P v_{p,f}^2 z_p^2 \right]$$
 
-All base control descriptors, `ExactIntMainAccumulator` on SO(4)-isolated `z_head[0..4]`, ControlBus v4 GRA weights (SwiGLU, Padé-[1/1], anchored 1.5-Entmax), and static `fp16` `W_ro,0` reside inside Arena 0.
+All base control descriptors, `ExactIntMainAccumulator` on SO(4)-isolated `z_head[0..4]`, unified ControlBus v5 GRA weights (`D = 16, H = 16, M = 16, R = 8`, SwiGLU, Padé-[1/1], anchored 1.5-Entmax, 81 target rows padded to 84 SIMD floats), and static `fp16` `W_ro,0` reside inside Arena 0.
 
-Reclaiming 6,336 B of strictly non-Tardos, non-SO(4) regions (`cp1_base` 576 B + `u_int_base` 64 B + CEXT 1,280 B + `u_int_ultra` 256 B + `cp1_ultra` 2,112 B + `stage_latent_core_mods` 2,048 B) fits GRA within the <= 9,280 B control footprint (2,048 B in Arena 0 plus 3,840 B in Arena 3 = 5,888 B active). Dedicated 64 B-aligned Block-0 Matched Front SVF Pre-Bank wire slots leave `z_head[0..4]`, `ExactIntMainAccumulator`, and Tardos Role A/B carriers in Arena 0 and Arena 3 100% untouched ([dnam_binary_format.md](../containers/dnam_binary_format.md)).
+Because the entire GRA table resides in Arena 0 with zero tier-delta split, Lite stripping retains full `D = 16, H = 16, M = 16, R = 8` parametric capacity while leaving `z_head[0..4]`, `ExactIntMainAccumulator`, and Tardos Role A/B carriers untouched ([dnam_binary_format.md](../containers/dnam_binary_format.md)).
 
 ```text
 +---------------------------------------------------------------------------------------------------+
-| ARENA 0 & ULTRA CONTROL ARCHITECTURE: 6,336 B RECLAIMED FOR CONTROLBUS v4 GRA (<= 9,280 B TOTAL)  |
+| UNIFIED ARENA 0 CONTROLBUS v5 GRA ARCHITECTURE (D=16, H=16, M=16, R=8, 81 TARGETS / 84 SIMD)      |
 +---------------------------------------------------------------------------------------------------+
 |  Preserved SO(4) & Watermark Carriers (Untouched):                                                |
 |    • ExactIntMainAccumulator on SO(4)-rotated z_head[0..4] + U_int^base[:,0..4] + Role A/B Tardos |
-|  Reclaimed Non-Tardos, Non-SO(4) Bytes (6,336 B Total = 0 B ControlBus Growth):                   |
-|    • cp1_base (576 B) + u_int_base[:,4..8] (64 B) + CEXT (1,280 B)                                |
-|    • u_int_ultra[1..3] (256 B) + cp1_ultra (2,112 B) + stage_latent_core_mods_fp16 (2,048 B)      |
-|  ControlBus v4 GRA Allocation inside Reclaimed Space:                                             |
-|    • Unrotated CP1 (W_in) + Zero-Anchored SwiGLU (H=8 Lite / 16 Ultra) + Padé-[1/1]               |
-|    • Anchored 1.5-Entmax Prototypes (M=8 Lite..Pro / 16 Ultra, m=0 StarCenter) + Bilinear Gates   |
+|  Unified Arena 0 GRA Allocation (All Tiers Identical, Zero Tier-Delta Split):                     |
+|    • Unrotated CP1 (W_in, GRA_MAX_XI=64, deg <= 3) + Zero-Anchored SwiGLU (D=16, H=16)            |
+|    • Padé-[1/1] (R=8) + Anchored 1.5-Entmax Prototypes (M=16, m=0 StarCenter) + 81-Row Gate       |
 +---------------------------------------------------------------------------------------------------+
 ```
 
-| Tier Slice | `GRA` Hidden Dim (`D = H`) | `1.5-Entmax` Prototypes (`M`) | `SO(4)` Gauge Isolation | Control Footprint vs 9,280 B Budget |
+| Tier Slice | `GRA` Hidden Dim (`D = H`) | `1.5-Entmax` Prototypes (`M`) | `SO(4)` Gauge Isolation | Arena Location |
 | :--- | :---: | :---: | :--- | :--- |
-| Lite / Full / Pro (Arena 0) | 8 | 8 (`m = 0` anchor + 7) | `z_head[0..4]` isolated in `ExactIntMainAccumulator` | Self-contained in Arena 0 (zero growth) |
-| Ultra (+ Arena 3 Delta) | 16 | 16 (`m = 0` anchor + 15) | `z_head[0..4]` isolated; `z_stage[0..8]` unrotated | <= 9,280 B total (6,336 B reclaimed) |
+| Lite / Full / Pro / Ultra | 16 | 16 (`m = 0` anchor + 15) | `z_head[0..4]` isolated in `ExactIntMainAccumulator`; `z_stage[0..16]` unrotated | Unified Arena 0 (identical across all tiers) |
 
 ---
 
@@ -238,7 +232,7 @@ For discrete switch $q$ with reference option `default_val`, each represented no
 
 Each 64-byte Control Clamp Descriptor directly embeds up to 3 inline 8-byte conditional clamp slots (24 B inline at descriptor bytes 40..64: `switch_ctrl_idx`, `switch_opt_idx`, `rule_op`, `bound_val`), with zero external conditional-clamp rule tables, failing closed at container compilation if a control requires more than 3 rules.
 
-Inside the Arena 0 control-bus section (bytes 36..64), the 28-byte `cp1_dir` array encodes the inline CP1 directory (`cp1_dir_count <= 8`, `flags = 0`, entries `[ctrl_idx, (ctrl_kind << 4) | lanes, aux]` with kinds Range = 0, Switch = 1, BilinearCrossTerm = 2) routing contributors into `ExactIntMainAccumulator` (`z_head[0..4]`) and the unrotated GRA input `h_0 = W_in * xi` within the reclaimed 6,336 B GRA budget.
+Inside the Arena 0 control-bus section (bytes 36..64), the 28-byte `cp1_dir` array encodes the inline CP1 directory (`cp1_dir_count <= 8`, `flags = 0`, entries `[ctrl_idx, (ctrl_kind << 4) | lanes, aux]` with kinds Range = 0, Switch = 1, BilinearCrossTerm = 2) routing contributors into `ExactIntMainAccumulator` (`z_head[0..4]`) and the unrotated GRA input `h_0 = W_in * xi` (up to `GRA_MAX_XI = 64` basis lanes).
 
 A `BilinearCrossTerm` contributor (`ctrl_kind == 2`) pairs primary control `p = control_idx` with partner `q = aux` across smoothed normalized coordinates.
 
@@ -254,7 +248,7 @@ ctrl_kind == 2 (BilinearCrossTerm): lob = [lob_p[0]*lob_q[0], lob_p[1]*lob_q[0],
 
 Across all contributor kinds (0, 1, and 2), latent contribution `z_c` uses the embedded projection whenever any weight satisfies `|slot.emb[e]| > 1.0e-12`: `z_c = ((slot.emb[0] * lob[0]) + (slot.emb[1] * lob[1])) + (slot.emb[2] * lob[2])` in unfused `binary32` (`FP_CONTRACT OFF`), and otherwise falls back to `z_c = scalar`.
 
-Overflow `"CP1\0"` streams (> 8 contributors) reside inside binary container `shared_controls` (`num_controls * 64 + cp1_overflow_bytes` with zeroed `shared_extent` in Region 4 when `dbin_prefix_bytes > 0`, or inside Region 4 otherwise), taking canonical precedence whenever non-empty while stripped Lite containers fall back directly to `cp1_dir` and Arena 0 `GRA` weights (legacy `cp1_base` slab reclaimed).
+Overflow `"CP1\0"` streams (> 8 contributors, up to `GRA_MAX_XI = 64` basis lanes) reside inside binary container `shared_controls` (`num_controls * 64 + cp1_overflow_bytes` with zeroed `shared_extent` in Region 4 when `dbin_prefix_bytes > 0`, or inside Region 4 otherwise), taking canonical precedence whenever non-empty while stripped Lite containers retain full Arena 0 `GRA` tables.
 
 #### 2.4.2 Conditional Batch Safety
 
@@ -273,9 +267,9 @@ Preset and batch updates validate all affected controls atomically to keep delay
 $$\mathbf{z}_{\text{main}} = \sum_{p=0}^{P-1} \mathbf{W}_{\text{main},p} \boldsymbol{\psi}_p(u_p) \in \mathbb{R}^4, \qquad z_p = \mathbf{w}_{\text{proj},p}^\top \boldsymbol{\psi}_p(u_p) \in \mathbb{R}$$
 $$\mathbf{s}_{vx} = \sum_{p=0}^{P-1} \mathbf{v}_p z_p \in \mathbb{R}^4, \qquad \mathbf{s}_{v2x2} = \sum_{p=0}^{P-1} (\mathbf{v}_p \odot \mathbf{v}_p) z_p^2 \in \mathbb{R}^4, \qquad \mathbf{z}_{\text{fm}} = \frac{1}{2} (\mathbf{s}_{vx} \odot \mathbf{s}_{vx} - \mathbf{s}_{v2x2}) \in \mathbb{R}^4$$
 $$\mathbf{z}_{\text{head}}^{(0..3)} = \mathrm{clip}_{\text{trust}}\Big(\mathbf{z}_{\text{main}}^{(0..3)} + \big(\mathbf{U}_{\text{int}}^{\text{base},(0..3,0..3)}\big)^\top \mathbf{z}_{\text{fm}}^{(0..3)}\Big)$$
-$$\big[\mathbf{z}_{\text{head}}^{(4..7)},\ \mathbf{z}_{\text{stage}}^{(0..7)},\ \mathbf{g}_{\text{edge}}^{(0..5)},\ \mathbf{q}_{\text{op-t}}^{(0..15)},\ \Delta\boldsymbol{\theta}_{\text{stage}}\big] = \mathcal{G}_{\text{GRA}}\big(\mathbf{h}_0\big), \qquad \mathbf{h}_0 = \mathbf{W}_{\text{in}}\boldsymbol{\xi} \in \mathbb{R}^D$$
+$$\big[\mathbf{z}_{\text{head}}^{(4..7)},\ \mathbf{z}_{\text{stage}}^{(0..15)},\ \mathbf{g}_{\text{edge}}^{(0..7)},\ \mathbf{q}_{\text{op-t}}^{(0..15)},\ \Delta\boldsymbol{\theta}_{\text{stage}}\big] = \mathcal{G}_{\text{GRA}}\big(\mathbf{h}_0\big), \qquad \mathbf{h}_0 = \mathbf{W}_{\text{in}}\boldsymbol{\xi} \in \mathbb{R}^{16}$$
 
-The preserved 4×4 block of `U_int^base[:,0..4]` maps the 4 SO(4)-isolated FM factors into `z_head[0..4]`, whereas `z_head[4..8]`, `z_stage[0..8]`, `g_edge[0..6]`, `op_t_q[0..16]`, and `stage_targets[0..32]` evaluate via the unrotated SwiGLU + Padé-[1/1] + Anchored 1.5-Entmax pipeline inside reclaimed u_int_base[:,4..8] and u_int_ultra[1..3] space.
+The preserved 4×4 block of `U_int^base[:,0..4]` maps the 4 SO(4)-isolated FM factors into `z_head[0..4]`, whereas `z_head[4..8]`, `z_stage[0..16]`, `g_edge[0..8]`, `op_t_q[0..16]`, `slot31_r`, and `stage_targets[0..32]` evaluate via the unified Arena 0 SwiGLU + Padé-[1/1] + Anchored 1.5-Entmax pipeline.
 
 #### 2.4.4 Exact-Integer Sufficient-Statistic Realization (0-ULP `StarCenter`)
 
@@ -296,7 +290,7 @@ Per lane `j` and coordinate `d`, main deltas materialize unfused `f32(W_main[j][
 
 `r[dsp.ctrl.modulators.dynamic]`
 
-Every 3 kHz control boundary combines Op-M[Ctrl] and Op-N[Ctrl] into the 12-channel dynamic basis—four skewed Quad-LFO quadrature pairs `q_lfo` and four 16-sample CIC-boxcar SensoryQuad envelopes `q_env`—coupled through a bilinear dynamic gate (Knob × LFO with asymmetric Log-u8 inertia, plus Knob × Env) driving all 67 `dyn_to_out` rows across `stage_targets`, `slot31_r`, `z_stage`, `g_edge`, and `op_t_q`.
+Every 3 kHz control boundary combines Op-M[Ctrl] and Op-N[Ctrl] into the 12-channel dynamic basis—four skewed Quad-LFO quadrature pairs `q_lfo` and four 16-sample CIC-boxcar `D_0` detector envelopes `q_env`—coupled through a bilinear dynamic gate (Knob × LFO with asymmetric Log-u8 inertia, plus Knob × Env) driving all 81 `dyn_to_out` rows (padded to 84 SIMD floats) across stage_targets, slot31_r, z_stage, z_head, g_edge, and op_t_q.
 
 Cold init and reset zero `lfo_phases_q192`, `rate_delta_state[0..4]`, and `env_states`, set `lfo_phasors` to unity cosine identity, evaluate static dispatch with `q_env` zeroed, snap `current_stage_params`, and pre-fill any Master 4-slot cold control delay ring with the snapped core snapshot for 100% deterministic execution across `Live` and `Master` render modes.
 
@@ -304,20 +298,20 @@ Cold init and reset zero `lfo_phases_q192`, `rate_delta_state[0..4]`, and `env_s
 
 `r[dsp.ctrl.dispatch.matrix]`
 
-Every tier evaluates ControlBus v4 GRA over CP1 (`z_head[0..4]` + unrotated `h_0`), SwiGLU + Padé-[1/1], anchored 1.5-Entmax, and the bilinear gate to emit 4-frame micro-ramped `stage_targets[0..32]` (`slot 31 L/R` stereo AM), `z_stage`, `z_head`, `g_edge[0..6]`, and `op_t_q[0..16]`.
+Every tier evaluates unified Arena 0 ControlBus v5 GRA over CP1 (`z_head[0..4]` + unrotated `h_0`), SwiGLU + Padé-[1/1], anchored 1.5-Entmax, and the bilinear gate to emit 4-frame micro-ramped `stage_targets[0..32]`, `slot31_r`, `z_stage[0..16]`, `z_head[0..8]`, `g_edge[0..8]`, and `op_t_q[0..16]` (81 target rows padded to 84 SIMD floats).
 
-Legacy W_ctrl and W_ctrl_ultra runtime dispatch fallback is retired. Containers without active GRA tables emit 0.0 across stage_targets, slot31_r, g_edge, and op_t_q, while `.dnam` arenas preserve wire w_ctrl and w_ctrl_ultra fields solely for SO(4) gauge and Role A/B Tardos forensic provenance ([dnam_binary_format.md](../containers/dnam_binary_format.md)).
+Containers without active GRA tables emit 0.0 across `stage_targets`, `slot31_r`, `z_stage`, `g_edge`, and `op_t_q`, keeping deterministic 0-ULP StarCenter pass-through ([dnam_binary_format.md](../containers/dnam_binary_format.md)).
 
-Non-recursive send safety is enforced structurally by $S_{\text{ret}\to\text{send}} = 0$ in the host-shell patchbay, while all ramped targets (`stage_targets[0..32]`, `z_stage[0..8]`, `z_head[0..8]`, `g_edge[0..6]`, and `op_t_q[0..16]`) update once per 4-frame microchunk (`alpha_chunk = 4 / K_ctrl = 0.25`, [§3.2](#32-division-free-linear-micro-ramping)).
+Non-recursive send safety is enforced structurally by $S_{\text{ret}\to\text{send}} = 0$ in the host-shell patchbay, while all 81 ramped targets (`stage_targets[0..32]`, `slot31_r`, `z_stage[0..16]`, `z_head[0..8]`, `g_edge[0..8]`, and `op_t_q[0..16]`) update once per 4-frame microchunk (`alpha_chunk = 4 / K_ctrl = 0.25`, [§3.2](#32-division-free-linear-micro-ramping)).
 
 | `stage_targets` Slice | Target Operator | Modulation Parameter & Domain |
 | :--- | :--- | :--- |
-| `stage_targets[0]` | Core `TPT-SVF` & Front SVF Pre-Bank | `svf_g_oct` in `[-3.0, +3.0]` octaves scaling `svf_g` inside `[1e-5, 64.0]` in 1:1 lockstep across `CoreQuad`s and paired Block-0 `Front SVF` quads |
-| `stage_targets[1]` | Core `TPT-SVF` | `svf_k_delta` in `[-0.8, +1.5]` offsetting `svf_k` inside `[0.0, 8.0]` |
-| `stage_targets[2..6]` | Core `AlgADAA1` | `block_adaa_oct[0..4]` in `[-1.5, +1.5]` octaves across cascade blocks 0..3 |
-| `stage_targets[6..10]` | Core `ParaLRU` | `block_lru_bias[0..4]` in `[-2.0, +2.0]` bias offsets across cascade blocks 0..3 |
-| `stage_targets[10]` | `ModalConvolver` Kautz Bank | `kautz_oct_delta` in `[-1.5, +1.5]` octaves shifting modal angles (`w_kautz_oct`) |
-| `stage_targets[11]` | `ModalConvolver` Kautz Bank | `kautz_damp_delta` in `[-1.5, +1.5]` modulating radial damping (`w_kautz_damp`) |
+| `stage_targets[0]` | Core `L` (`TPT-SVF`) | `svf_g_oct` in `[-3.0, +3.0]` octaves scaling `svf_g` inside `[1e-5, 64.0]` across strip `L_0..L_4` |
+| `stage_targets[1]` | Core `L` (`TPT-SVF`) | `svf_k_delta` in `[-0.8, +1.5]` offsetting `svf_k` inside `[0.0, 8.0]` |
+| `stage_targets[2..6]` | Core `S` (`PolyADAA1`) | `block_adaa_oct[0..4]` in `[-1.5, +1.5]` octaves across stages 0..3 |
+| `stage_targets[6..10]` | Core `D` (`ParaLRU`) | `block_lru_bias[0..4]` in `[-2.0, +2.0]` bias offsets across stages 0..3 |
+| `stage_targets[10]` | `L_modal` Biquad Bank | `kautz_oct_delta` in `[-1.5, +1.5]` octaves shifting modal angles (`w_kautz_oct`) |
+| `stage_targets[11]` | `L_modal` Biquad Bank | `kautz_damp_delta` in `[-1.5, +1.5]` modulating radial damping (`w_kautz_damp`) |
 | `stage_targets[12]` | `Transport` (`Op-T`) | `tank_delay_mod` in 48 kHz samples (`[-(240,000 - delay_floor), +240,000]`), rescaled by `1 / rho_vm` into `[5.0, max_tau]` |
 | `stage_targets[13]` | `Transport` (`Op-T`) | `tank_gain_mod` (`[-1.998, +1.998]`) added to `base_g[q]`, clamped to bipolar `[-0.9990, +0.9990]` (`±0x3F7F_BE76`) |
 | `stage_targets[14]` | `Transport` (`Op-T`) | `tank_psi_delta` in `[-pi, +pi]` rad modulating Givens angle |
@@ -336,40 +330,40 @@ Non-recursive send safety is enforced structurally by $S_{\text{ret}\to\text{sen
 | `stage_targets[27]` | `Op-N[Pre]` ZOH Hold | `op_n_pre_zoh_hold_delta` in `[-1.0, +0.9999]` offsetting `zoh_hold_depth` inside `[0.0, 0.9999]` |
 | `stage_targets[28]` | `Op-N[Pre]` Quantizer | `op_n_pre_beta_q_delta` in `[-16.0, +16.0]` offsetting log2 quantizer scale `beta_q` inside `[0.0, 16.0]` |
 | `stage_targets[29]` | Crossbar Phasors | `op_p_phasor_rate_oct` in `[-4.0, +4.0]` octaves scaling 4× `Q0.32` carrier frequencies |
-| `stage_targets[30]` | `SensoryQuad` VCA | `sense_vca_log_bias_delta` offsetting log-knee VCA threshold/makeup bias across `[-5.0, +4.0]` octaves (`-30..+24 dB`) |
+| `stage_targets[30]` | `D_0` Front-End VCA | `sense_vca_log_bias_delta` offsetting log-knee VCA threshold/makeup bias across `[-5.0, +4.0]` octaves (`-30..+24 dB`) |
 | `stage_targets[31]` | Stereo Diff Gain (`L/R`) | `slot 31 L/R` differential stereo quadrature AM output gain (rotary speaker amplitude modulation) |
 
 #### 3.1.1 Gauge-Invariant `z_stage` Operator Sensitivity & Split `W_ro_head` Readout Laws
 
 `r[dsp.ctrl.dispatch.modulation-laws]`
 
-At 4-frame control ticks, ControlBus v4 updates `stage_targets[0..32]`, `z_stage`, `z_head`, `g_edge[0..6]`, and `op_t_q[0..16]` (including `m_tap` and per-quad Op-T deltas) without FDIV, FSQRT, or static 48 kHz MACs while keeping SO(4) buyer-watermark invariance on `z_head[0..4]`.
+At 4-frame control ticks, ControlBus v5 updates `stage_targets[0..32]`, `slot31_r`, `z_stage[0..16]`, `z_head[0..8]`, `g_edge[0..8]`, and `op_t_q[0..16]` (including `m_tap` and per-quad Op-T deltas) without FDIV, FSQRT, or static 48 kHz MACs while keeping SO(4) buyer-watermark invariance on `z_head[0..4]`.
 
 Each tier LinearReadout block stores static base `W_ro,0` plus additive split `W_ro_head` (odd and even_lru deltas) unpacked into `pre_conv` and `direct_s2` stereo accumulators. Mechanism A2 flips `b_lru_base`, `rect_sign_mask` (u16), and `W_ro_head_odd` cleanly so StarCenter-muted lanes activate without bias drift (~1e-6 f32 invariance; [op_n_paralru_and_polyadaa.md §4](op_n_paralru_and_polyadaa.md#4-4-block-matryoshka-corequad-stack-tpt-svf-selective-duhem-paralru-polyadaa1--glu)).
 
 | Modulation Law | Exact Combining Equation (`dot_s = sum_{k=0..D_s-1} fp16_to_f32(w[k]) * z_stage[k]`, `FP_CONTRACT OFF`) |
 | :--- | :--- |
-| `svf_g_oct` & `svf_k_delta` | Per-block `b in 0..4`: `eval_svf_g_oct` (`clamp(t[0] + z_stage[b], -4.0, 4.0)`) via `exp2_signed_oct_f32` scales cutoffs independently per Matryoshka block (Block 0 synced 1:1 with paired Front SVF quads `q0/q4/q8`; `front_svf_k` unmodulated); `k_delta[b]` evaluates `t[1] + z_stage[4 + b]` added to base damping and clamped to `[0.05, 8.0]` |
-| `kautz_oct_delta` & `kautz_damp_delta` | `clamp(t[10] + dot_s(w_kautz_oct), -1.5, 1.5)` and `clamp(t[11] + dot_s(w_kautz_damp), -1.5, 1.5)` driving 3 kHz Kautz retuning |
+| `svf_g_oct` & `svf_k_delta` | Per-stage/lane `z_stage[0..16]`: `eval_svf_g_oct` (`clamp(t[0] + z_stage[s], -4.0, 4.0)`) via `exp2_signed_oct_f32` scales cutoffs independently per stage; `k_delta[s]` evaluates `t[1] + z_stage[8 + s]` added to base damping and clamped to `[0.05, 8.0]` |
+| `kautz_oct_delta` & `kautz_damp_delta` | `clamp(t[10] + dot_s(w_kautz_oct), -1.5, 1.5)` and `clamp(t[11] + dot_s(w_kautz_damp), -1.5, 1.5)` driving 3 kHz `L_modal` retuning |
 | `tank_delay_mod` & `op_t_delay_scale_oct` | Per-quad `q`: `delay_samples[q][l] * exp2_clamped5(clamp(t[17] + delay_oct[q], -3.0, 3.0)) + lfo + ramp + t[12] / rho_vm`, clamped `[5.0, max_tau]` |
 | `tank_gain_mod` & `op_t_ramp_rate_hz_delta` | Per-quad `q`: `g_loop = clamp(base_g[q] + t[13] + g_loop_delta[q], -0.9990, +0.9990)`; `ramp_rate = clamp(base_ramp[q] + t[18], -64.0, +64.0)` Hz |
 | `crossbar_wet_mod` & `Op-P` Isolation | `wet_scale = clamp(1.0 + clamp(t[15], -1.0, 1.0), 0.0, 2.0)` scales `Op-T` wet outputs only; `op_p_to_core` & `phasor_to_core` are decoupled |
-| `sense_vca_log_bias_delta` (slot 30) & `slot 31 L/R` | Slot 30 shifts `SensoryQuad` log-knee VCA makeup/threshold (`[-5.0, +4.0]` oct); `slot 31 L/R` applies differential stereo quadrature AM gain |
-| `g_edge[0..6]` & `op_t_q[0..16]` | 6 scalar block-pair routing gates on `CoreQuad` tile sums (zero tile rewrites); per-quad `Op-T` deltas + `m_tap[q][0..4]` tap attention |
+| `sense_vca_log_bias_delta` (slot 30) & `slot 31 L/R` | Slot 30 shifts `D_0` log-knee VCA makeup/threshold (`[-5.0, +4.0]` oct); `slot 31 L/R` applies differential stereo quadrature AM gain |
+| `g_edge[0..8]` & `op_t_q[0..16]` | 8 scalar strip/edge routing gates on inter-stage sums (zero tile rewrites); per-quad `Op-T` deltas + `m_tap[q][0..4]` tap attention |
 
-#### 3.1.2 `ControlBus` v4 Gated Rational Attention (`GRA`) Pipeline
+#### 3.1.2 `ControlBus` v5 Gated Rational Attention (`GRA`) Pipeline
 
 `r[dsp.ctrl.gra.rational-and-entmax]`
 
-Inside the 6,336 B reclaimed non-Tardos, non-`SO(4)` budget (<= 9,280 B, 0 B growth), `ControlBus` v4 evaluates five deterministic steps on active control ticks (zero static MACs when idle):
+Inside the unified Arena 0 `ControlBus` v5 allocation (`D = 16, H = 16, M = 16, R = 8`, `GRA_MAX_XI = 64`), `ControlBus` v5 evaluates five deterministic steps on active control ticks (zero static MACs when idle):
 
-- **Step 1 (Unrotated Input & Isolation):** ExactIntMainAccumulator maintains SO(4)-rotated `z_head[0..4]`, while unrotated `h_0 = W_in * xi` in $\mathbb{R}^D$, where $D = 8$ Lite or $16$ Full–Ultra, equals +0.0 at StarCenter.
-- **Step 2 (Zero-Anchored SwiGLU + Padé-[1/1]):** SwiGLU, with $H = 8$ Lite or $16$ Full–Ultra, and Padé-[1/1] rational projections (`1.0 + d_r >= 0.25`) evaluate via `recip_nr3_pos_vec4` with zero FDIV.
-- **Step 3 (Anchored 1.5-Entmax Prototypes, A.1):** Over $M = 8$ Lite–Pro or $M = 16$ Ultra prototypes (`m = 0` StarCenter anchor, `V_0 = 0`), a branchless sorting network and `k* == 1` fast-exit emit sparse regime deltas.
-- **Step 4 (Bilinear Gate, Quad-LFO & TSYN):** Steps the 4-oscillator bank with inertia/LFO-FM, couples 12 dynamic channels into 67 `dyn_to_out` rows (`slot31`, `z_stage`, `g_edge`, `op_t_q`), and locks polyrhythmic TSYN.
-- **Step 5 (4-Frame Micro-Ramp & Zero-Cost Idle):** Micro-ramps `[stage_targets, z_stage, z_head, g_edge, op_t_q]` (`K_ctrl = 16`, `alpha_chunk = 0.25`) skip with 0 MACs unless `is_dirty || ramp_chunks > 0 || modulators`.
+- **Step 1 (Unrotated Input & Isolation):** ExactIntMainAccumulator maintains SO(4)-rotated `z_head[0..4]`, while unrotated `h_0 = W_in * xi` in $\mathbb{R}^{16}$ equals +0.0 at StarCenter.
+- **Step 2 (Zero-Anchored SwiGLU + Padé-[1/1]):** SwiGLU (`H = 16`) and Padé-[1/1] rational projections (`R = 8`, `1.0 + d_r >= 0.25`) evaluate via `recip_nr3_pos_vec4` with zero FDIV.
+- **Step 3 (Anchored 1.5-Entmax Prototypes, A.1):** Over $M = 16$ prototypes (`m = 0` StarCenter anchor, `V_0 = 0`), a branchless sorting network and `k* == 1` fast-exit emit sparse regime deltas.
+- **Step 4 (Bilinear Gate, Quad-LFO & TSYN):** Steps the 4-oscillator bank with inertia/LFO-FM, couples 12 dynamic channels into all 81 `dyn_to_out` rows (84 SIMD floats), and locks polyrhythmic TSYN.
+- **Step 5 (4-Frame Micro-Ramp & Zero-Cost Idle):** Micro-ramps all 81 targets (`K_ctrl = 16`, `alpha_chunk = 0.25`) and skips with 0 MACs unless `is_dirty || ramp_chunks > 0 || modulators`.
 
-In Step 2, $g = W_g h_0$, $v = W_v h_0$, $a = v \odot (g \sigma_{\text{poly}}(g))$, $h_1 = \mathrm{trust-clip}(h_0 + W_o a)$, $d_r = \mathrm{clamp}(W_{\text{den}}[r] \cdot h_1, -0.75, +7.0)$, $\rho_r = \mathrm{recip-nr3-pos-vec4}(1.0 + d_r)$, and $y_{\text{rat},m} = (W_{\text{num}}[m] \cdot h_1) \rho_{r(m)}$. In Step 3, the compile-time `INV_K` exact Welford scan uses 1 `rsqrt_pos_nr3` call and emits deltas onto `stage_targets`, `z_stage`, `g_edge[0..6]`, and `op_t_q[0..16]`:
+In Step 2, $g = W_g h_0$, $v = W_v h_0$, $a = v \odot (g \sigma_{\text{poly}}(g))$, $h_1 = \mathrm{trust-clip}(h_0 + W_o a)$, $d_r = \mathrm{clamp}(W_{\text{den}}[r] \cdot h_1, -0.75, +7.0)$, $\rho_r = \mathrm{recip-nr3-pos-vec4}(1.0 + d_r)$, and $y_{\text{rat},m} = (W_{\text{num}}[m] \cdot h_1) \rho_{r(m)}$. In Step 3, the compile-time `INV_K` exact Welford scan uses 1 `rsqrt_pos_nr3` call and emits deltas onto `stage_targets`, `slot31_r`, `z_stage[0..16]`, `z_head[4..8]`, `g_edge[0..8]`, and `op_t_q[0..16]`:
 
 $$g = W_g h_0, \qquad v = W_v h_0, \qquad a = v \odot \big(g \sigma_{\text{poly}}(g)\big), \qquad h_1 = \mathrm{trust-clip}(h_0 + W_o a)$$
 $$d_r = \mathrm{clamp}(W_{\text{den}}[r] \cdot h_1, -0.75, +7.0), \qquad \rho_r = \mathrm{recip-nr3-pos-vec4}(1.0 + d_r), \qquad y_{\text{rat},m} = (W_{\text{num}}[m] \cdot h_1) \rho_{r(m)}$$
@@ -378,19 +372,19 @@ $$d_r = \mathrm{clamp}(W_{\text{den}}[r] \cdot h_1, -0.75, +7.0), \qquad \rho_r 
 
 `r[dsp.ctrl.gra.bibo-convex-hull]`
 
-To certify all $3^P$ control-space corners without exponential corner enumeration, `ControlBus` v4 (`GRA`) enforces global stability analytically in $O(P + M)$ time (< 5 µs) across all 12 dynamic basis channels (`q_lfo[0..8]` bounded by `1 + |beta_j| <= 2.0`, `q_env[0..4]` in `[0, 1]`) and all 67 `dyn_to_out` rows:
+To certify all $3^P$ control-space corners without exponential corner enumeration, `ControlBus` v5 (`GRA`) enforces global stability analytically in $O(P + M)$ time (< 5 µs) across all 12 dynamic basis channels (`q_lfo[0..8]` bounded by `1 + |beta_j| <= 2.0`, `q_env[0..4]` in `[0, 1]`) and all 81 `dyn_to_out` rows:
 
 Because `h_1` is outward-clipped to $\Vert \mathbf{h}_1 \Vert_2 \le R_{\text{trust}}$ and the `Padé-[1/1]` denominator satisfies $1 + d_r \ge 0.25$ identically, so $\rho_r \le 4.0$, Cauchy-Schwarz bounds every rational score $|y_{\text{rat},m}| \le 4.0 \cdot \Vert W_{\text{num}}[m] \Vert_2 \cdot R_{\text{trust}} < \infty$ across all inputs.
 
 Downstream, anchored `1.5-Entmax` weights satisfy $p_m \ge 0$, $\sum_{m=0}^{M-1} p_m = 1$, and $V_0 = 0$, guaranteeing the exact convex-hull enclosure $\min_m V_{m,r} \le \delta_{\text{attn},r} \le \max_m V_{m,r}$ identically across every corner of $[-1, +1]^P$ (`REQ-7.2`).
 
-#### 3.1.4 Per-Block SVF Coupling & Full 67-Row `dyn_to_out` Dynamic Gate
+#### 3.1.4 Per-Stage SVF Coupling & Full 81-Row `dyn_to_out` Dynamic Gate
 
 `r[dsp.ctrl.dispatch.per-block-svf-and-slots]`
 
-Control latch decoding evaluates per-block SVF frequency scaling `g_scale[b]` (`z_stage[0..4]`) and damping offsets `k_delta[b]` (`z_stage[4..8]`) independently per Matryoshka block rather than broadcasting one scalar across all core quads (`ADR-0028`). Every CoreQuad assigned to block b receives `g_scale[b]`, while active Front SVF Pre-Bank quads track `g_scale[0]` in exact 1:1 lockstep.
+Control latch decoding evaluates per-stage SVF frequency scaling `g_scale[s]` (`z_stage[0..8]`) and damping offsets `k_delta[s]` (`z_stage[8..16]`) independently per strip stage rather than broadcasting one scalar across all strips ([ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)).
 
-Dynamic output projection expands from 41 to all 67 wire slots (`dyn_rows <= 67`, skipping trailing inactive rows) so `dyn_to_out` drives `stage_targets` (rows 0..32), `slot31_r` (row 32), `z_stage` (rows 33..41), `z_head_dyn` (rows 41..45), `g_edge` (rows 45..51, enabling harmonic tremolo), and `op_t_q` (rows 51..67, enabling dynamic per-quad delay/feedback/damping modulation) with zero-MAC skip on inactive mask bits.
+Dynamic output projection drives all 81 wire target rows padded to 84 SIMD floats (`dyn_rows <= 81`, skipping trailing inactive rows): `stage_targets` (rows 0..32), `slot31_r` (row 32), `z_stage` (rows 33..49), `z_head_dyn` (rows 49..57), `g_edge` (rows 57..65, enabling harmonic tremolo), and `op_t_q` (rows 65..81, enabling dynamic per-quad delay/feedback/damping modulation) with zero-MAC skip on inactive mask bits.
 
 ---
 
@@ -398,11 +392,11 @@ Dynamic output projection expands from 41 to all 67 wire slots (`dyn_rows <= 67`
 
 `r[dsp.ctrl.dispatch.micro-ramp]`
 
-Across all sample rates, `ControlBus` v4 aligns its control decimation stride to 4-frame microchunk boundaries via $K_{\text{ctrl}}(f_{s,\text{vm}}) = 4 \cdot \max(2, \mathrm{round}(f_{s,\text{vm}} / 12{,}000.0))$ (`K_ctrl(44.1 kHz) = K_ctrl(48 kHz) = 16`, `gcd(16, 4) = 4`, zero discarded steps, zero scalar peeling, and zero 196 Hz beat jitter). Cold setup computes $\alpha_{\text{chunk}}(f_{s,\text{vm}}) = \mathrm{clamp}(4.0 / K_{\text{ctrl}}(f_{s,\text{vm}}), 0.0, 1.0)$ (0.25 at 44.1/48 kHz):
+Across all sample rates, `ControlBus` v5 aligns its control decimation stride to 4-frame microchunk boundaries via $K_{\text{ctrl}}(f_{s,\text{vm}}) = 4 \cdot \max(2, \mathrm{round}(f_{s,\text{vm}} / 12{,}000.0))$ (`K_ctrl(44.1 kHz) = K_ctrl(48 kHz) = 16`, `gcd(16, 4) = 4`, zero discarded steps, zero scalar peeling, and zero 196 Hz beat jitter). Cold setup computes $\alpha_{\text{chunk}}(f_{s,\text{vm}}) = \mathrm{clamp}(4.0 / K_{\text{ctrl}}(f_{s,\text{vm}}), 0.0, 1.0)$ (0.25 at 44.1/48 kHz):
 
 $$\Delta\boldsymbol{\theta}_{\text{chunk}}[k] = \big(\boldsymbol{\theta}_{\text{target}}[k+1] - \boldsymbol{\theta}_{\text{curr}}[k]\big) \cdot \alpha_{\text{chunk}}, \qquad \boldsymbol{\theta}_{\text{curr}}[c+1] = \boldsymbol{\theta}_{\text{curr}}[c] + \Delta\boldsymbol{\theta}_{\text{chunk}}[k]$$
 
-Once per 4-frame microchunk (`(sample_tick & 3) == 0`), ControlBus advances its compact ramped targets (`stage_targets`, `z_stage`, `z_head`, `g_edge`, `op_t_q`) and snaps when `ctrl_sub_counter + 4 >= K_ctrl`. Recursive slews update at control boundaries, while out_gain and g_edge scale directly without rewriting InterBlockTiles.
+Once per 4-frame microchunk (`(sample_tick & 3) == 0`), ControlBus advances all 81 ramped targets (stage_targets, slot31_r, z_stage, z_head, g_edge, op_t_q) and snaps when `ctrl_sub_counter + 4 >= K_ctrl`. Recursive slews update at control boundaries, while `out_gain` and `g_edge` scale directly without rewriting inter-stage tiles.
 
 #### 3.2.1 Sparse Fast-Path, 4-Frame Micro-Ramp & Master Snapshot Delay
 
@@ -410,9 +404,9 @@ Once per 4-frame microchunk (`(sample_tick & 3) == 0`), ControlBus advances its 
 
 When `is_dirty == false && ramp_chunks_remaining == 0 && !has_internal_modulators`, control evaluation exits immediately with zero static MACs.
 
-Active ticks accumulate `stage_targets`, `z_stage`, `z_head`, `g_edge`, and `op_t_q` deterministically in 4-lane SIMD vectors ([ADR-0019](../../adr/0019-simd-kernel-architecture-and-realtime-execution-optimizations.md)), yielding identical trajectories in streaming and offline render (+24 B reclaimed across Arena 0 and Arena 3).
+Active ticks accumulate all 81 targets (84 SIMD floats) deterministically in 4-lane SIMD vectors ([ADR-0019](../../adr/0019-simd-kernel-architecture-and-realtime-execution-optimizations.md)), yielding identical trajectories in streaming and offline render.
 
-In Master mode (4× core oversampling at 44.1–96 kHz), a cold 4-slot microchunk delay ring delays core-bound snapshots (`svf_g_oct` for both `CoreQuad`s and `Front SVF` Pre-Bank quads) by `delta_D_up = 16` host samples (< 16 us delta vs `K_ctrl = 16` at 48 kHz) to align with the Master FIR upsampler group delay (0 slots in Live mode or 352.8–384 kHz bypass, pre-filled at cold init/reset and reset on mode transitions without audio-thread allocations).
+In Master mode (4× core oversampling at 44.1–96 kHz), a cold microchunk delay ring delays core-bound snapshots (`svf_g_oct` across strip `L` stages) by `delta_D_up` host samples to align with the Master 63/23-tap HB-FIR upsampler group delay (`PDC = 38/32/2` Master vs `16/16/2` Live, 0 slots in Live mode or 352.8–384 kHz bypass, pre-filled at cold init/reset without audio-thread allocations).
 
 ---
 
@@ -460,19 +454,16 @@ $$d = \mathrm{RNE}_{f32}(T_{j+1} - T_j), \qquad p = \min\Big(T_{j+1},\ \mathrm{R
 
 ```text
 +---------------------------------------------------------------------------------------------------+
-| CONTROLBUS v4 (GRA) ARENA 0 + RECLAIMED 6,336 B, TSYN & SUFFICIENT-STATISTIC LEDGER (<= 9,280 B)  |
+| UNIFIED ARENA 0 CONTROLBUS v5 (GRA), TSYN & SUFFICIENT-STATISTIC LEDGER (D=H=M=16, R=8, 81 ROWS) |
 +---------------------------------------------------------------------------------------------------+
 |  .dnam-bin Prefix (64 B-Aligned Ahead of Arena 0; Embedded Verbatim at dbin_offset when in .dnam): |
 |    • shared_controls (P * 64 B Descriptors w/ 3x8 B Inline Cond Rules + opt. "CP1\0" Overflow)    |
 |    • "TSYN" Pure-Binary Tempo Array (40 B x tsyn_count)                                           |
 |  Preserved SO(4) & Tardos Control Regions (Untouched):                                            |
 |    • ExactIntMainAccumulator on SO(4)-rotated z_head[0..4], U_int^base[:,0..4], Role A/B Tardos   |
-|  Reclaimed Non-Tardos, Non-SO(4) Bytes (6,336 B = 0 B ControlBus Growth, 0 Static MACs):          |
-|    • cp1_base (576 B) + u_int_base[:,4..8] (64 B) + CEXT (1,280 B) + u_int_ultra[1..3] (256 B)    |
-|    • + cp1_ultra (2,112 B) + stage_latent_core_mods_fp16 (2,048 B) = 6,336 B for GRA Tensors      |
-|  GRA Tensor Shapes inside Reclaimed Space:                                                        |
-|    • W_in, Zero-Anchored SwiGLU (W_g, W_v, W_o, H=8/16), Padé-[1/1] (W_num, W_den)                |
-|    • Anchored 1.5-Entmax Prototypes (M=8/16, m=0 StarCenter, V_m) + Bilinear Dynamic Gates        |
+|  Unified Arena 0 GRA Tensors (Identical Across All Tiers, Zero Static MACs):                      |
+|    • W_in (GRA_MAX_XI=64, deg <= 3), Zero-Anchored SwiGLU (W_g, W_v, W_o, D=H=16), Padé-[1/1] R=8 |
+|    • Anchored 1.5-Entmax Prototypes (M=16, m=0 StarCenter, V_m) + 81-Row (84 SIMD) Bilinear Gate  |
 +---------------------------------------------------------------------------------------------------+
 ```
 
@@ -501,7 +492,7 @@ Pure-binary virtual machine initialization reads tempo mappings strictly from th
 | 32..36 | 4 | `f32le` | `declared_min` | Finite lower bound (`declared_min <= declared_max`; fails closed otherwise) |
 | 36..40 | 4 | `f32le` | `declared_max` | Finite upper bound (`declared_min <= declared_max`; fails closed otherwise) |
 
-Before binary inversion (§7.3), each active `"TSYN"` row converts host BPM (`bpm_safe = clamp(BPM, 20.0, 400.0)`) into raw target `t_raw` for `PeriodMs` (mode 0) or `FrequencyHz` (mode 1) via `rcp_nr6_f64` ([router_and_crossbar_topology.md §9.1](router_and_crossbar_topology.md#91-causal-crossbar-sensoryquad-core-tpt-svf--kautz-conversion)), then bounds onto validated declared limits without `FDIV` or math libraries:
+Before binary inversion (§7.3), each active `"TSYN"` row converts host BPM (`bpm_safe = clamp(BPM, 20.0, 400.0)`) into raw target `t_raw` for `PeriodMs` (mode 0) or `FrequencyHz` (mode 1) via `rcp_nr6_f64` ([router_and_crossbar_topology.md §9.1](router_and_crossbar_topology.md#91-causal-crossbar-core-tpt-svf--l_modal-conversion)), then bounds onto validated declared limits without `FDIV` or math libraries:
 
 ```text
 // Zero-FDIV / Zero-libm TSYN Rate & Octave-Fold Evaluation (validated is_finite(declared_min, declared_max) && declared_min <= declared_max)
@@ -556,7 +547,7 @@ $$P_p = P_{p-1} + g_p\big((t_p - t_{p-1}) - P_{p-1}\big), \qquad \hat t_p = \hat
 
 `r[dsp.tempo.physical-inversion]`
 
-Given target $t$ prepared via the deterministic `flags` rule (§7) and `[v_min, v_mid, v_max]` from `"TSYN"` `lobatto_anchors` on $u \in [-1, +1]$, inversion solves for normalized `u` using math-library-free `rcp_nr6_f64` and `sqrt_f64` ([router_and_crossbar_topology.md §9.1](router_and_crossbar_topology.md#91-causal-crossbar-sensoryquad-core-tpt-svf--kautz-conversion)):
+Given target $t$ prepared via the deterministic `flags` rule (§7) and `[v_min, v_mid, v_max]` from `"TSYN"` `lobatto_anchors` on $u \in [-1, +1]$, inversion solves for normalized `u` using math-library-free `rcp_nr6_f64` and `sqrt_f64` ([router_and_crossbar_topology.md §9.1](router_and_crossbar_topology.md#91-causal-crossbar-core-tpt-svf--l_modal-conversion)):
 
 ```text
 lo = min(v_min, v_max); hi = max(v_min, v_max); ascending = (v_max >= v_min)
@@ -599,6 +590,6 @@ All 144 `(idx_L, idx_R)` stereo subdivision pairs retain distinct coprime delay 
 
 `r[dsp.tempo.polyrhythmic-lock]`
 
-The host tempo lock state supports independent per-LFO rhythmic subdivisions `subdiv_idx[0..4]` gated by a 4-bit `lock_mask` (`bits 0..4`) across all four `ControlBus` oscillators (`ADR-0028`).
+The host tempo lock state supports independent per-LFO rhythmic subdivisions `subdiv_idx[0..4]` gated by a 4-bit `lock_mask` (`bits 0..4`) across all four `ControlBus` oscillators ([ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)).
 
 At each `K_ctrl` control boundary, every oscillator with its `lock_mask` bit set locks its `lfo_phases_q192`, `lfo_phasors`, `lfo_phase_q32`, and `lfo_inc_vm_q32` directly from the host Q64 -> Q32 beat timebase at `subdiv_idx[j]`, propagating sample-accurate polyrhythmic phase automatically to every bound Op-T lane (`ref[dsp.op-t.lfo.lane-binding]`).

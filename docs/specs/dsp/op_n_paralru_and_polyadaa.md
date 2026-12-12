@@ -2,7 +2,7 @@
 id: spec.dsp.op-n
 title: "Op-N: Contractive ParaLRU, Divided-Difference PolyADAA1, Wavefolder & Bitcrusher"
 status: canonical
-version: "4.0.0"
+version: "5.0.0"
 domain: dsp
 rule_prefixes:
   - "r[dsp.op-n."
@@ -16,18 +16,18 @@ requirements:
 adrs:
   - ADR-0019
   - ADR-0022
-  - ADR-0024
   - ADR-0026
+  - ADR-0030
 ---
 
-# Op-N: Contractive `ParaLRU`, Divided-Difference `PolyADAA1`, Wavefolder & Bitcrusher
+# Op-N: Dynamic Atom `D_c`, Waveshaper `S_c`, `AlgADAA1(4096)` & Pooled `Q`
 
-This specification defines Op-N (Nonlinear and Parallel State-Space) for Dynamic Neural Audio Modeler (DNAM) SONA v4.0 ([sona_architecture.md](../architecture/sona_architecture.md), [REQ-1.1, REQ-6.2](../../requirements/system_goals_and_requirements.md), [ADR-0019](../../adr/0019-simd-kernel-architecture-and-realtime-execution-optimizations.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [ADR-0024](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md), [ADR-0026](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md)), covering four interlocking primitives:
+This specification defines the nonlinear and dynamic stream atoms (`D_c` and `S_c`) together with pooled quantizer bus Q and ControlBus algebraic primitives for Dynamic Neural Audio Modeler (DNAM) SONA v5.0 ([sona_architecture.md](../architecture/sona_architecture.md), [REQ-1.1, REQ-6.2](../../requirements/system_goals_and_requirements.md), [ADR-0019](../../adr/0019-simd-kernel-architecture-and-realtime-execution-optimizations.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [ADR-0026](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md), [ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)), covering four interlocking primitives:
 
-1. CoreOversampler (Live 2× / Master 4× + Box2), Block-0 Matched Front SVF Pre-Bank (`[1, 2, 2, 3]` -> `q0/q4/q8`), and 4-block Matryoshka core (`[1,1,1,1]..[3,3,2,2]`, max 7 tiles/quad) with chunk `lin_mix == 1.0` bypass.
-2. Smooth non-saturating `ParaLRU` (C² quartic `soft_rect`), 3-tap folded `TPT-SVF`, Predictor-Corrector passive PHS (Block 0), and 2-block partial-fraction LR4 scans.
-3. Clamped `AlgADAA1(0.5)` (`MAX_ALG_R = 4096.0`, NR3) with GL/Möbius backward adjoints, `g_pre(v²)` + SE-Bus + GLU, explicit `rect_sign_mask`, and division-free reference math.
-4. Op-N[Pre] v4 (`quantize -> ZOH`: 4-FMA Hermite quantizer + hard-capable `Q0.32` wrap ZOH) and `Op-N[Ctrl]` (`ControlBus` v4 GRA).
+1. CoreOversampler (`HB31_LIVE` 2× / Master 4× + Box2) and homogeneous `[L -> M -> D -> S] × 4 + L_4` strips at `[1, 2, 4, 8]` (8..64 stereo lanes) with exact integer 4-S core delay.
+2. Per-cell dynamic atom `D_c`: 1-pole ballistic/signed-flux envelope, `stereo_link`, 0-FDIV `UnifiedLogKneeVca`, P -> D AM/ring-mod, dynamic bias `b_dyn * e`, causal `e_c -> L_{c+1}`, and stereo D_0 -> q_env.
+3. Pure static waveshaper `S_c`: clamped `AlgADAA1(4096, NR3)` with GL/Möbius adjoints, C² wavefolder (`wf_mix`), zero-DC g_even, delay-matched `lin_mix`, `rect_sign_mask`, and zero-DC equilibrium.
+4. Pooled bus Q (36 B shared once across Node 0 and Node 2: 4-FMA Hermite quantizer + `Q0.32` wrap ZOH) and unified Arena 0 D = 16 ControlBus GRA algebraic basis.
 
 ---
 
@@ -37,15 +37,15 @@ This specification defines Op-N (Nonlinear and Parallel State-Space) for Dynamic
 
 `r[dsp.op-n.polyadaa.clamp]`
 
-Inside every SONA v4.0 CoreQuad block, linear signal paths clamp only at the ±1e9 safety boundary (`REQ-7.1`, `REQ-7.2`). `AlgADAA1(0.5)` clamps `r_curr = clamp(g_pre * d_adaa * u_tone + b_bias, -4096.0, +4096.0)` (`MAX_ALG_R = 4096.0`, where cubic 4096³ = 6.87e10 << 3.40e38) **before** storing `adaa_prev`, eliminating `f32` overflow under ±1e9 inputs.
+Inside every SONA v5.0 strip cell, linear signal paths clamp only at the ±1e9 safety boundary (`REQ-7.1`, `REQ-7.2`). `AlgADAA1(0.5)` inside `S_c` clamps `r_curr = clamp(drive * d_c, -4096.0, +4096.0)` (`MAX_ALG_R = 4096.0`, where cubic 4096³ = 6.87e10 << 3.40e38) **before** storing `adaa_prev`, preventing `f32` overflow under ±1e9 inputs.
 
-Core sag scaling replaces `max(0.05, 1.0 - d_sag * v_lru)` with $C^\infty$ bounded pre-ADAA gain $g_{\mathrm{pre}}(v_{\mathrm{eff}}^2)$ using $e_i = \min(v_{\mathrm{eff},i}^2, 10^6)$ and `g0_i`, `g_inf_i` in `[0.0, 2.5]`—realizing a 12 dB/oct noise gate and B+ sag drive with zero kink under Duhem `eta > 0`.
+Per-cell dynamic atom `D_c` provides bidirectional 0-FDIV `UnifiedLogKneeVca` gain control (compression `slope > 0` and downward expansion/gating `slope < 0`), `P -> D` carrier AM/ring-mod, and zero-at-silence dynamic bias `b_dyn * e_c` ahead of `S_c`.
 
 Lane polarity uses explicit `u16` `rect_sign_mask` (+1.0 / -1.0, never -0.0 in `f32`), emitting canonical +0.0 (`0x0000_0000`) whenever $\max(|r_{n-1}|, |r_n|) \le 0.0$.
 
 | Evaluation Context | Pre-Activation Drive Formula | Parameter Domains & Scaling Semantics |
 | :--- | :--- | :--- |
-| SONA Core (`AlgADAA1(0.5)`) | `r_n = clamp(g_pre * d_adaa * u_tone + b_bias, -4096.0, +4096.0)` | `g_pre = (g0 + g_inf * d_pre * e) * rcp_ge1_nr2(1.0 + d_pre * e)` (`g0, g_inf` in `[0, 2.5]`); `d_adaa` in `[-32.0, 32.0]`, `b_bias` in `[-16.0, 16.0]` |
+| SONA Strip `S_c` (`AlgADAA1(0.5)`) | `r_n = clamp(drive * d_c, -4096.0, +4096.0)` | `drive` in `[-32.0, 32.0]`, zero static bias `b_0 == 0` (`[STAB-ZERO-DC]`) |
 | Standalone Reference (`PolyADAA1`) | Pre-clamp endpoints `bar_r = clamp(r_n, -1.0, +1.0)` | Drive `(2 / 3) * d` pre-multiplied upstream; standalone 1× kernels evaluate piecewise polynomial ADAA1 directly |
 
 ### 1.2 Pure-`f32` Division-Free Primitives & Midpoint Factorization
@@ -142,9 +142,9 @@ For standalone `PolyADAA1` kernels, whenever all lanes satisfy $|r_{n-1}| \le 1.
 
 `r[dsp.op-n.polyadaa.linear-residual]`
 
-Inside CoreQuad blocks, bounded linear bypass weight $\mu_{\mathrm{lin}} \in [0, 1]$ (`lin_mix`) blends `A_odd_wf` with `g_pre * u_tone` before post-ADAA SE-Bus (`o_pre = (1 - mu_lin) * A_odd_wf + mu_lin * g_pre * u_tone`) while zeroing the even channel by `(1 - mu_lin)`. Under unified 2× oversampling (96 kHz), 0.5 2×-sample ADAA1 delay equals 0.25 1×-sample (-1.41 dB at 20 kHz), and `lin_mix` polarizes toward 0 or 1 lanes to avoid single-lane mixed-phase blends.
+Inside `S_c`, bounded linear blend weight $\lambda_{\mathrm{lin}} \in [0, 1]$ (`lin_mix`) mixes odd_wf with delay-matched dry input `d_aligned` (`y_{S,i} = (1 - lin_mix) * odd_wf + g_even * even + lin_mix * d_aligned`). When Box2 is off (m_core in 1 or 2), `d_aligned = 0.5 * (d[m] + d[m-1])` matches the 0.5-tick AlgADAA1 group delay; at 4× with Box2, `d_aligned = d[m-1]` guarantees 0.000° group-delay skew across `lin_mix` in [0, 1].
 
-When all four lanes of a CoreQuad set `lin_mix == 1.0` (`0x3C00`) with unused `w_lru_4x4` and `readout.lru` tracked at load time via `quad_lin_bypass_mask`, chunk execution skips ParaLRU, `g_pre`, AlgADAA1, Wavefolder, SE-Bus, GLU, and `w_even_4x4` with 0-ULP parity (-12.6% CoreQuad CPU on linear-stage presets, leaving all-active `lin_mix == 0.0` worst-case execution unchanged).
+Four serial `S_c` stages sum naturally to +1.000000 exact integer host sample at `m_core in {2, 4}` (+2.000000 at `m_core == 1`), aligning `L_4` on an exact integer sample boundary with zero completion filter loss.
 
 ---
 
@@ -186,7 +186,7 @@ $$h_{\text{hyst}}[n] = s_{\text{re}}[n] \cdot \big(s_{\text{re}}[n] - s_{\text{r
 
 `r[dsp.op-n.bitcrusher.quantizer]`
 
-At the Top-of-Frame Crossbar, continuous pre-core conditioning executes `Op-N[Pre]` v4 strictly in **`quantize -> ZOH -> post-DAC CoreQuad SVF`** order ahead of `CoreOversampler`, configured by a base wire descriptor (`Crossbar[180..192)` plus `s_q` / `kappa_h` / `log2_rho_zoh` controls) and a 4-byte-aligned `OpNPreHotState` with zero 64-bit runtime integers:
+At Node 0 and Node 2, pooled bus Q (36 B shared once) executes strictly in **`quantize -> ZOH`** order using the **4-FMA $C^1$ Hermite deadzone staircase quantizer** followed by a `Q0.32` phase-wrap ZOH track-and-hold, configured by continuous-time wire parameters (`gamma_bc`, `zoh_rate_hz`, `beta_q`, `kappa_h`) with zero 64-bit runtime integers:
 
 | Region / Offset | Bytes | Fields & Types | Clamped Domain, Zero-Init & Control-Bus Invariant |
 | :--- | :---: | :--- | :--- |
@@ -194,7 +194,7 @@ At the Top-of-Frame Crossbar, continuous pre-core conditioning executes `Op-N[Pr
 | Active-Hot State 0..16 | 16 | `held: f32[2]`, `phase_q32: u32`, `inc_q32: u32` | `OpNPreHotState` prefix: unclipped L/R ZOH latch states plus 32-bit `Q0.32` ZOH accumulator and increment |
 | Active-Hot State 16..28+ | 12+ | `gamma_bc: f32`, `beta_q: f32`, `zoh_hold_depth_eff: f32`, `s_q`, `kappa_h` | Effective wet blend `[0.0, 1.0]`, hoisted log2 scale `[0.0, 16.0]`, ZOH hold depth `[0.0, 0.9999]`, quantizer sharpness `s_q`, and hold sharpness `kappa_h` |
 
-Encoding `zoh_hold_depth = 1.0 - rho_zoh` in `[0.0, 0.9999]` and `log2_rho_zoh` enforces zero-init pass-through (`g_clk == 1.0`) while keeping clock scaling rate-invariant across 44.1–192 kHz. Positioned after Op-T addition and ahead of `CoreOversampler`, Op-N[Pre] v4 replaces the 1-harmonic Fourier quantizer with the **4-FMA $C^1$ Hermite deadzone staircase quantizer** (zero FDIV, faster than sine evaluation).
+Encoding `zoh_hold_depth = 1.0 - rho_zoh` in `[0.0, 0.9999]` and `log2_rho_zoh` enforces zero-init pass-through (`g_clk == 1.0`) while keeping clock scaling rate-invariant across 44.1–384 kHz. Pooled bus Q evaluates the **4-FMA $C^1$ Hermite deadzone staircase quantizer** (zero FDIV, smooth derivative) ahead of the `Q0.32` phase-wrap ZOH latch.
 
 For sharpness $s_q \in [0, 1]$, deadzone width $w = \max(1 - s_q, 2^{-12})$, pre-multiplied inverse width $w_{\text{inv}} = \mathrm{rcp}(w)$, and step $\Delta_q = 2^{-\mathrm{clamp}(\beta_q, -16, 16)}$ over $x_{\text{clip}} = \mathrm{clamp}(x_c, -100.0, +100.0)$:
 
@@ -336,7 +336,7 @@ Mechanism A2 watermarking flips `in_mid_weight`, `in_side_weight`, `b_lru_base`,
       adj_v_init = suffix[0].a * adj_v_out + suffix[0].b   // passed backward as adj_v_out of tile - 1
 ```
 
-For ZOH sample-rate transfer at $\rho_{\text{sr}} = f_{s,\text{ref}} / f_{s,\text{eff}}$, cold helpers `rescale_tpt_svf_g_zoh` and `powf_f64` ([router_and_crossbar_topology.md §9.1](router_and_crossbar_topology.md#91-causal-crossbar-sensoryquad-core-tpt-svf--kautz-conversion)) clamp $g_{\text{ref}} \in [10^{-5}, 64.0]$ for `TPT-SVF` while `ParaLRU` rescales $(\alpha_{\text{rel}}', \alpha_{\text{atk}}', \kappa')$ with $\beta = 1 - \alpha_{\text{atk}}$ and $a_{\text{atk}} = \alpha_{\text{rel}}(1 - \kappa\beta)$:
+For ZOH sample-rate transfer at $\rho_{\text{sr}} = f_{s,\text{ref}} / f_{s,\text{eff}}$, cold helpers `rescale_tpt_svf_g_zoh` and `powf_f64` ([router_and_crossbar_topology.md §9.1](router_and_crossbar_topology.md#91-causal-crossbar-core-tpt-svf--l_modal-conversion)) clamp $g_{\text{ref}} \in [10^{-5}, 64.0]$ for `TPT-SVF` while `ParaLRU` rescales $(\alpha_{\text{rel}}', \alpha_{\text{atk}}', \kappa')$ with $\beta = 1 - \alpha_{\text{atk}}$ and $a_{\text{atk}} = \alpha_{\text{rel}}(1 - \kappa\beta)$:
 
 $$g_{\text{host}} = \mathrm{clamp}\Big(\tan\big(\mathrm{clamp}(\rho_{\text{sr}} \arctan(g_{\text{ref}}),\ 10^{-5}\pi,\ 0.495\pi)\big),\ 10^{-5},\ 64.0\Big)$$
 $$\alpha_{\text{rel}}' = \mathrm{clamp}\big(\alpha_{\text{rel}}^{\rho_{\text{sr}}}, 0.0, r_{\max}\big), \qquad \beta' = \mathrm{clamp}\left(\beta \frac{1 - a_{\text{atk}}^{\rho_{\text{sr}}}}{1 - a_{\text{atk}}}, 0.0, 1.0\right), \qquad \alpha_{\text{atk}}' = 1 - \beta'$$
@@ -394,43 +394,35 @@ o_tilde   = g_out * g_se * o_pre
 e_tilde   = canonical_zero_pos(g_out * (1 - mu_lin) * (g_se * A_even + mu_glu * (g_se * A_odd_wf) * rotl1(g_se * A_odd_wf)))
 ```
 
-For each destination CoreQuad `g = SONA_BLOCK_QUAD_SLOTS[blk][d]`, the inter-block loop evaluates edges inside tier prefix `0..T_CAP` (`T_CAP` in `{5, 13, 24, 37}`, `MAX_OUTGOING_PER_QUAD = 7`) and scales the 6 block-pair tile sums directly by micro-ramped `g_edge[0..6]` without ever rewriting tile matrices at 12 kHz.
+For each strip cell c in 0..4, `[L_c -> M_c -> D_c -> S_c]` executes in fixed homogeneous order across 1, 2, 4, or 8 strips (8..64 stereo lanes). Per-cell `D_c` updates its 1-pole ballistic/signed-flux envelope `e_c` with `stereo_link`, applies bidirectional 0-FDIV `UnifiedLogKneeVca` (slope > 0 compression, slope < 0 gating), P -> D AM/ring-mod, and `b_dyn * e_c`, and feeds `e_c` causally into L_{c+1} while D_0 exports stereo `q_env[0..4]` to Arena 0 ControlBus.
 
-Inside each quad, post-ADAA rank-1 SE-Bus computes `g_se[i] = rcp_ge1_nr2(1.0 + d_bus[i] * p_bus)` from `v_eff` (+0 B WebGPU SRAM via `Slot 8` pullback), followed by bounded GLU evaluated strictly on `g_se * A_odd_wf` (never unbounded `o_pre`) and micro-ramped `out_gain` in `[-4.0, +4.0]`.
-
-Every inter-block tile uses column-major `[src_lane][dst_lane]` storage decoded once per 8 subsamples in Quad-Major order (8× fewer `fp16` decodes). Binary LinearReadout (`W_ro,0` plus additive split `W_ro_head` `odd` and `even_lru` deltas) traverses quads in block-major sequence `[0, 4, 8, 1, 5, 9, 2, 6, 3, 7]` and accumulates `(pre_conv, direct_s2)` ahead of ModalConvolver and Op-T.
-
-The 4-block `CoreQuad` stack omits legacy B-spline or AC-coupling post-filters and passes `(o_tilde, e_tilde, v_eff)` directly into downstream tiles and `LinearReadout` weights.
+Pure static `S_c` then evaluates clamped `AlgADAA1(4096, NR3)`, optional C² wavefolder (`wf_mix`, 0 cycles when 0), zero-DC `g_even`, and delay-matched `lin_mix` (b_0 == 0, `[STAB-ZERO-DC]`). Each strip emits 24 orthogonal [LP, BP, HP] features (12 from L_2 delayed by exact integer registers + 12 from L_4 at 0 completion delay) through binary32 `W_ro_L/R[24]` and `g_strip[0..8]` into CoreOversampler decimation.
 
 ---
 
-### 4.3 Quad-Major 8-Subsample Register-Resident Execution & Wide-ISA SIMD
+### 4.3 Strip-Major Register-Resident Execution & Wide-ISA SIMD
 
 `r[dsp.op-n.core.stereo-simd]`
 
-Inside each 4-frame / 8-subsample micro-chunk, SONA executes Quad-Major in topological order: run active Front SVF Pre-Bank quads (Front 0..2, `FLAG_FRONT_SVF_ACTIVE`), load `state[q]` once, decode `fp16` CoreQuad, Readout, and outgoing Tile coefficients **once per 8 subsamples** (8× fewer `fp16` tile decodes at Ultra: 2,240 -> 280, skipping linear quads via `quad_lin_bypass_mask` when `lin_mix == 1.0`, zero cold spills).
-
-Each active quad steps all 8 subsamples in 256-bit 8-lane stereo SIMD registers or interleaved 4-lane 128-bit vector pairs (with 3-op subnormal scrubbing and target-ISA block-entry dispatch), and stores `state[q]` once. Fixed 4-lane pair reduction trees guarantee 0-ULP parity across same-FMA-class targets (`<= 1.5` ULP/step across FMA vs non-FMA targets per [sona_architecture.md §1.5.3](../architecture/sona_architecture.md#153-single-library-per-architecture-runtime-simd-dispatch--0000000-ulp-parity), [ADR-0019](../../adr/0019-simd-kernel-architecture-and-realtime-execution-optimizations.md), [ADR-0024](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md)).
+Inside each 4-frame micro-chunk (`4 * m_core` subsamples: 8 in Live 2×, 16 in Master 4×), SONA executes strip-major in topological order: pin each strip's hot state (720 B) and hoisted parameters (1,072 B) in 256-bit 8-lane stereo SIMD registers (or interleaved 4-lane 128-bit vector pairs, and 4-lane mono vectors on `1 -> 1` containers when `ms_couple == 0`), stepping all `4 * m_core` subsamples with 3-op subnormal scrubbing and storing state once. Fixed 4-lane pair reduction trees guarantee 0-ULP parity across same-FMA-class targets (`<= 1.5` ULP/step across FMA vs non-FMA targets per [sona_architecture.md §1.5.3](../architecture/sona_architecture.md#153-single-library-per-architecture-runtime-simd-dispatch--0000000-ulp-parity), [ADR-0019](../../adr/0019-simd-kernel-architecture-and-realtime-execution-optimizations.md), [ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)).
 
 ---
 
-### 4.4 4-Frame Gauge-Invariant `z_stage` Sensitivity & Split `W_ro_head`
+### 4.4 4-Frame Gauge-Invariant `z_stage` Sensitivity & `W_ro_head`
 
 `r[dsp.op-n.core.control-sensitivity]`
 
-SO(4) buyer gauge `Q_buyer` rotates only `z_head[0..4]` along with watermarked main and interaction blocks, while `z_stage[0..8]` (driving CoreQuads and paired Front SVF Pre-Bank quads in 1:1 `eval_svf_g_oct` cutoff lockstep), `z_head[0..8]`, and the 6 edge gates `g_edge[0..6]` micro-ramp once per 4-frame micro-chunk (`alpha_chunk = 0.25`).
-
-The readout block stores static base matrix `W_ro,0` plus additive split `W_ro_head` (`odd` and `even_lru` deltas) so Mechanism A2 flips `W_ro_head_odd` cleanly and StarCenter-muted lanes activate without bias drift (~1e-6 `f32` invariance; [parametric_control_bus.md §3.1](parametric_control_bus.md#31-operator-parameter-dispatch-matrix--sensitivity-laws), [dnam_binary_format.md](../containers/dnam_binary_format.md)).
+At every 3 kHz microchunk hoist, `z_stage[0..16]` projects per (cell, lane) directly into strip registers at 0 B extra 48 kHz hot state, while `z_head[0..8]` modulates the single cold half-precision `W_ro_head[8][2][24]` basis and `g_strip[0..8]` scales strip outputs. Continuous SO(4)/SO(8) buyer gauge rotations pair orthogonal Q_head on z_head/W_ro_head and optional Q_stage on z_stage with 0-ULP signed-permutation strip-lane gauges (`rect_sign_mask` + `w_in_mid/side`) at <= -110 dB external audio null ([parametric_control_bus.md §3.1](parametric_control_bus.md#31-operator-parameter-dispatch-matrix--sensitivity-laws), [dnam_binary_format.md](../containers/dnam_binary_format.md)).
 
 ---
 
-## 5. `Op-N[Ctrl]`: 3 kHz `ControlBus` v4 (`GRA`) Algebraic Polynomial & Sufficient-Statistic Engine
+## 5. `Op-N[Ctrl]`: 3 kHz Unified Arena 0 `ControlBus` (`GRA`) Algebraic Engine
 
 ### 5.1 Incremental Sufficient-Statistic Update
 
 `r[dsp.op-n.ctrl.incremental-update]`
 
-When control $p \in \mathcal{I}_{\text{moved}}$ moves from $u_{p,\text{old}}$ to $u_{p,\text{new}}$, Op-N[Ctrl] updates `ExactIntMainAccumulator` on SO(4)-isolated `z_head[0..4]` (preserving 0-ULP StarCenter and buyer watermark isolation) and builds unrotated `CP1` basis `h_0 = W_in * xi` in $\mathbb{R}^D$, with $D = 8$ Lite or $16$ Full–Ultra, inside reclaimed Arena 0 space per [parametric_control_bus.md §2.3](parametric_control_bus.md#23-o1-additive-latent-sufficient-statistic-control-scaling):
+When control $p \in \mathcal{I}_{\text{moved}}$ moves from $u_{p,\text{old}}$ to $u_{p,\text{new}}$, Op-N[Ctrl] updates the cubic Lobatto basis (`deg = min(lobatto_degree, 3)`, `GRA_MAX_XI = 64` fail-closed) and projects `h_0 = W_in * xi` in $\mathbb{R}^{16}$ directly inside unified Arena 0 across all four tiers per [parametric_control_bus.md §2.3](parametric_control_bus.md#23-o1-additive-latent-sufficient-statistic-control-scaling):
 
 $$\Delta\mathbf{z}_{\text{main}} = \mathbf{W}_{\text{main}, p} \cdot \big(\boldsymbol{\psi}_p(u_{p, \text{new}}) - \boldsymbol{\psi}_p(u_{p, \text{old}})\big)$$
 
@@ -438,22 +430,22 @@ $$\Delta\mathbf{z}_{\text{main}} = \mathbf{W}_{\text{main}, p} \cdot \big(\bolds
 
 `r[dsp.op-n.ctrl.lobatto-basis]`
 
-Basis evaluation interpolates persisted observed anchor nodes and switch contributor slices (`xi == +0.0` at StarCenter), feeding Zero-Anchored SwiGLU, with $H = 8$ Lite or $16$ Full–Ultra, and a Padé-[1/1] rational head (`recip_nr3_pos_vec4`) followed by anchored 1.5-Entmax residual prototypes (`M = 8` Lite–Pro or 16 Ultra, `m = 0` implicit StarCenter anchor, `O(P + M)` global BIBO) per [parametric_control_bus.md §2.2](parametric_control_bus.md#22-cardinality-bounded-node-anchored-newtonlobatto-basis) and [§3.1.2](parametric_control_bus.md#312-controlbus-v4-gated-rational-attention-gra-pipeline).
+Basis evaluation interpolates persisted observed cubic Lobatto anchor nodes and switch contributor slices (`xi == +0.0` at StarCenter, `GRA(0) == 0` exact), feeding Zero-Anchored SwiGLU (H = 16) and a Padé-[1/1] rational head (`recip_nr3_pos_vec4`) followed by anchored 1.5-Entmax residual prototypes (M = 16, m = 0 implicit StarCenter anchor, < 5 µs `O(P + M)` global BIBO across all 81 rows) per [parametric_control_bus.md §2.2](parametric_control_bus.md#22-cardinality-bounded-node-anchored-newtonlobatto-basis) and [§3.1.2](parametric_control_bus.md#312-controlbus-v5-gated-rational-attention-gra-pipeline).
 
 ### 5.3 Skewed Quadrature LFO Waveshaping (Second-Harmonic Chebyshev)
 
 `r[dsp.op-n.ctrl.chebyshev-lfo]`
 
-Quadrature LFO states evaluate `(c_j, s_j)` per oscillator with asymmetric inertia slew and live `TSYN` lock, applying learned second-degree Chebyshev harmonic skew `T_2(x) = 2x^2 - 1` weighted by `beta_j = lfo_skew_fp16[j]` in `[-1.0, 1.0]` into control vector `q2`, while higher-order Chebyshev terms $T_3(x)$ and $T_4(x)$ remain available in standalone control kernels.
+Quadrature LFO states evaluate `(c_j, s_j)` per oscillator with asymmetric Log-u8 inertia slew and live `TSYN` lock, applying learned second-degree Chebyshev harmonic skew `T_2(x) = 2x^2 - 1` weighted by `beta_j = lfo_skew_fp16[j]` in `[-1.0, 1.0]` into control vector `q2`, while higher-order Chebyshev terms $T_3(x)$ and $T_4(x)$ remain available in standalone control kernels.
 
-### 5.4 Rank-4/8 FM Bilinear Interaction
+### 5.4 Rank-8 FM Bilinear Interaction
 
 `r[dsp.op-n.ctrl.fm-interaction]`
 
-Pairwise FM interactions and SwiGLU bilinear couplings (`(v, +g)` / `(v, -g)` symmetric pairs reproducing `v * g` to 1.776e-15) combine scalar embeddings over `U_int^base` (128 B on SO4-isolated `z_head[0..4]`) and `W_g`/`W_v` within the unified ControlBus v4 (`GRA`) pipeline ([parametric_control_bus.md §3.1.2](parametric_control_bus.md#312-controlbus-v4-gated-rational-attention-gra-pipeline)).
+Pairwise FM interactions and SwiGLU bilinear couplings (`(v, +g)` / `(v, -g)` symmetric pairs reproducing `v * g` to 1.776e-15) combine scalar embeddings (R = 8) within the unified Arena 0 ControlBus (`GRA`) pipeline ([parametric_control_bus.md §3.1.2](parametric_control_bus.md#312-controlbus-v5-gated-rational-attention-gra-pipeline)).
 
 ### 5.5 Groupwise Trust-Region Clipping
 
 `r[dsp.op-n.ctrl.trust-clip]`
 
-Outward-checked trust-region clipping runs independently on `SO(4)`-isolated `z_head[0..4]` via `trust_clip_outward_4d`, while `GRA` hidden vector `h_1 = trust_clip(h_0 + W_o * a)` enforces $\Vert \mathbf{h}_1 \Vert_2 \le R_{\text{trust}}$ to certify global `O(P + M)` convex-hull BIBO bounds per [parametric_control_bus.md §1.2.1](parametric_control_bus.md#121-outward-checked-trust-region-clip) and [§3.1.3](parametric_control_bus.md#313-global-op--m-convex-hull-bibo-stability).
+Outward-checked trust-region clipping bounds hidden vector `h_1 = trust_clip(h_0 + W_o * a)` via $\Vert \mathbf{h}_1 \Vert_2 \le R_{\text{trust}}$ to certify global `O(P + M)` convex-hull BIBO bounds across all 81 emitted targets per [parametric_control_bus.md §1.2.1](parametric_control_bus.md#121-outward-checked-trust-region-clip) and [§3.1.3](parametric_control_bus.md#313-global-op--m-convex-hull-bibo-stability).

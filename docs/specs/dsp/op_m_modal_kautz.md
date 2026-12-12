@@ -2,7 +2,7 @@
 id: spec.dsp.op-m
 title: "Op-M: Universal TPT-SVF Scan, Symplectic Modal, Op-P Hilbert/Tracker & Kautz Operator"
 status: canonical
-version: "4.0.0"
+version: "5.0.0"
 domain: dsp
 rule_prefixes:
   - "r[dsp.op-m."
@@ -15,21 +15,20 @@ adrs:
   - ADR-0005
   - ADR-0019
   - ADR-0022
-  - ADR-0024
   - ADR-0026
-  - ADR-0028
+  - ADR-0030
 ---
 
-# Op-M: Universal `TPT-SVF` Scan, Symplectic Modal, `Op-P` Hilbert/Tracker & Kautz Operator
+# Op-M & Pooled Bus `P`: `TPT-SVF`, All-Pass-Chained `L_modal`, Hilbert `H1` & `T1+`
 
-This specification defines Op-M (Modal and Linear State-Space) along with the input-only Op-P analytic basis for Dynamic Neural Audio Modeler (DNAM) SONA v4.0. Op-M governs four coupled subsystems across real-time execution and GPU training:
+This specification defines linear modal atom L (strip `TPT-SVF` `L_0..L_4` and All-Pass-Chained `L_modal`) along with pooled phase, oscillator, and sub-octave bus P for Dynamic Neural Audio Modeler (DNAM) SONA v5.0. It governs four coupled subsystems across real-time execution and GPU training:
 
-1. Unconditionally passive 2×2 ZDF TPT-SVF associative scans inside the Core-Only Multirate (Live 2× / Master 4×) 4-block Matryoshka SONA core (with Block 0 Predictor-Corrector passive PHS) across 44.1–384 kHz.
-2. Top-of-Frame Causal Crossbar signed `Q0.32` quadrature phasors (spanning `[-0.49 f_s, +0.49 f_s]`, typical audible magnitudes 0.05 Hz–20 kHz) and `Q0.192` contractive control rotors (`Op-M[Ctrl]`).
-3. Input-only Op-P v4 analytic basis executing natively at `f_{s,core}` (6-section H1 Hilbert lattice, learned 1-pole pre-T1 LPF `g_trk`, 8-feature T1+ tracker, and decoupled crossbar gates).
-4. ModalConvolver v4 (Kaiser polyphase high-SR FIR up to 192 kHz at `f_{s,vm} == f_{s,host}`, `ErSparseBank` MIMO early taps, 2-basis `fp16` FIR voicing morph, and shared-pole Kautz banks with per-bank onset/cross-feed).
+1. Unconditionally passive 2×2 ZDF TPT-SVF associative scans inside the Core-Only Multirate (`HB31_LIVE` 2× / Master 4×) homogeneous `[L -> M -> D -> S] × 4 + L_4` strips across 44.1–384 kHz.
+2. Signed `Q0.32` quadrature phasors (`[-0.49 f_s, +0.49 f_s]`) and `Q0.192` contractive control rotors (`Op-M[Ctrl]`).
+3. Pooled bus P (328 B shared once, clocked post-upsampler at `f_{s,core}` via `inc_core = inc_1x >> log2(m_core)` with `sub == 0` TSYN lock: 6-section H1 Hilbert lattice, `g_trk` LPF, and 8-feature T1+ sub-octaves).
+4. All-Pass-Chained ZDF `TPT-SVF` `L_modal` (8, 16, 24, or 32 biquads realizing the exact bilinear continuous-time Kautz orthonormal basis, paired with `T_dense` 32..128 monic taps and cascaded `T_sparse_ER` 8..32 across 44.1..384 kHz).
 
-For requirements and architectural context, see [sona_architecture.md](../architecture/sona_architecture.md) and [REQ-1.2, REQ-1.3, REQ-2.5, REQ-6.2](../../requirements/system_goals_and_requirements.md). For mathematical derivations and counterexamples, see [ADR-0005](../../adr/0005-contractive-rotor-hilbert-and-t1-tracker.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [ADR-0024](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md), [ADR-0026](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md), and [ADR-0028](../../adr/0028-unified-quad-lfo-control-bus-and-op-t-binding.md).
+For requirements and architectural context, see [sona_architecture.md](../architecture/sona_architecture.md) and [REQ-1.2, REQ-1.3, REQ-2.5, REQ-6.2](../../requirements/system_goals_and_requirements.md). For mathematical derivations and counterexamples, see [ADR-0005](../../adr/0005-contractive-rotor-hilbert-and-t1-tracker.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [ADR-0026](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md), and [ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md).
 
 ---
 
@@ -52,7 +51,7 @@ $$\mathrm{LP}[n] = v_2[n], \qquad \mathrm{BP}[n] = v_1[n], \qquad \mathrm{HP}[n]
 
 Because $\Vert \mathbf{A}_{\text{tpt}}[n] \Vert_2 \le 1$, the discrete energy identity $(s_1'[n])^2 + (s_2'[n])^2 = s_1[n-1]^2 + s_2[n-1]^2 - 4 g[n] k[n] v_1[n]^2 \le s_1[n-1]^2 + s_2[n-1]^2$ holds for zero input $u[n] = 0$. Consequently, every matrix prefix product in a $2 \times 2$ Blelloch $O(\log_2 L)$ associative prefix scan (eight `f32` values per mode inside 16 KiB GPU workgroup shared SRAM) stays bounded in 32-bit float under arbitrary audio-rate modulation (`Q = 12` sweeps).
 
-Sample-rate adaptation prepares $g_{\text{host}} = \tan(\pi f_c / f_{s,\text{core}})$ or ZOH $\tan(\rho_{\text{core}}\arctan(g_{\text{ref}}))$ strictly via the math-library-free cold helpers of [router_and_crossbar_topology.md §9.1](router_and_crossbar_topology.md#91-causal-crossbar-sensoryquad-core-tpt-svf--kautz-conversion), while 3 kHz and micro-chunk modulation scales $g_{\text{host}}$ via `exp2_clamped5(g_oct_lane)` without transcendental math or `FDIV`. Simultaneous `(LP, BP, HP, AP)` taps allow optimizer weights to express Linkwitz-Riley crossovers, interactive tone stacks, and multi-pole phasers without device-specific sub-circuits (`REQ-1.9`).
+Sample-rate adaptation prepares $g_{\text{host}} = \tan(\pi f_c / f_{s,\text{core}})$ or ZOH $\tan(\rho_{\text{core}}\arctan(g_{\text{ref}}))$ strictly via the math-library-free cold helpers of [router_and_crossbar_topology.md §9.1](router_and_crossbar_topology.md#91-causal-crossbar-core-tpt-svf--l_modal-conversion), while 3 kHz and micro-chunk modulation scales $g_{\text{host}}$ via `exp2_clamped5(g_oct_lane)` without transcendental math or `FDIV`. Simultaneous `(LP, BP, HP, AP)` taps allow optimizer weights to express Linkwitz-Riley crossovers, interactive tone stacks, and multi-pole phasers without device-specific sub-circuits (`REQ-1.9`).
 
 Dedicated 4-lane symplectic complex modal blocks update $z_c[n] = z_{\mathrm{re},c}[n] + i z_{\mathrm{im},c}[n] \in \mathbb{C}$ for lane $c \in \lbrace 0, 1, 2, 3 \rbrace$ using Cartesian products of radius and contractive unit rotation:
 
@@ -64,7 +63,7 @@ Expanded in real arithmetic, $z_{\mathrm{re},c}[n] = \alpha_{\mathrm{re},c}[n] z
 
 `r[dsp.op-m.recurrence.stereo-simd]`
 
-Both 4-mode `TPT-SVF` / symplectic modal blocks and `ModalConvolver` 4-pair stereo Kautz slices (2, 3, 6, or 8 blocks across Lite..Ultra) step Left and Right channel states together in 4-lane or 8-lane stereo 32-bit SIMD registers. Inside the core, Quad-Major 4-frame / 8-subsample register-resident execution decodes `fp16` coefficients and tiles once per 8 subsamples (8× fewer coefficient decodes and zero cold spills), while Kautz coefficient vectors stay register-resident across each 4-frame micro-chunk with 0-ULP parity ([ADR-0019](../../adr/0019-simd-kernel-architecture-and-realtime-execution-optimizations.md), [ADR-0024](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md)).
+Both 4-mode `TPT-SVF` strip stages (`L_0..L_4`) and `L_modal` All-Pass-Chained 8-biquad stereo banks (`ApModalBank8`, 320 B per 8 biquads across Lite..Ultra) step Left and Right channel states together in 4-lane or 8-lane stereo 32-bit SIMD registers. Inside the core, strip-major register-resident execution pins each strip across all `4 * m_core` subsamples with 0-ULP parity ([ADR-0019](../../adr/0019-simd-kernel-architecture-and-realtime-execution-optimizations.md), [ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)).
 
 ---
 
@@ -188,7 +187,7 @@ Contractive ULP Guard (<= 2 iterations, unfused binary32 norm2 = (cos_out * cos_
 
 Arbitrary `f32` angles wrap into $[-\pi, \pi)$ via `k = floor((theta_rad + PI) * INV_TAU)` followed by `theta_rad - k * TAU` with zero `FDIV`, standard math library remainder calls, or loops.
 
-During 3 kHz ModalConvolver modulation, retuning follows §4.3: immediate snaps set `last_oct`, `last_damp`, and `prev_oct` with slew inactive before running the restore-or-step update, while regular ticks skip work when none of the change or slew flags are active.
+During 3 kHz `L_modal` modulation, retuning follows §4.3: immediate snaps set `last_oct` and `last_damp` before running the update, while regular ticks skip work when neither parameter changes.
 
 Fast restore checks `|oct| <= 1e-7 && |damp| <= 1e-7 && |oct - prev_oct_used| <= 1e-7` so step jumps contract for one tick before restoring cached poles via `algebraic_unit_rotor_f32`.
 
@@ -208,7 +207,7 @@ Both `TPT-SVF` and Kautz modal poles are initialized logarithmically across 25 H
 
 `r[dsp.op-m.hilbert.lattice]`
 
-Shared across CPU execution and GPU training precomputation as part of the input-only Op-P basis, analytic signal generation cascades six real-coefficient second-order transposed direct-form II all-pass sections per branch (`HILBERT_ALPHA_I_BITS` and `HILBERT_ALPHA_Q_BITS`). Standalone H1 descriptors occupy 248 B (48 B shared `alpha_i[6]`/`alpha_q[6]` plus 200 B L/R $z^{-2}$ and `q_prev` states), whereas the SONA v4.0 active-hot working set packs true-stereo H1 into a 128 B compact hot layout inside the 376 B Op-P / Op-N[Pre] / crossbar hot slice.
+Shared across CPU execution and GPU training precomputation as part of pooled bus P (328 B total hot state clocked post-upsampler at `f_{s,core}`), analytic signal generation cascades six real-coefficient second-order transposed direct-form II all-pass sections per branch (`HILBERT_ALPHA_I_BITS` and `HILBERT_ALPHA_Q_BITS`), paired with `g_trk` LPF, `T1+` sub-octaves, and 4× `Q0.32` phasors (`inc_core = inc_1x >> log2(m_core)`, `sub == 0` TSYN lock).
 
 $$H_I(z) = \prod_{k=0}^{5} \frac{\alpha_{I,k} - z^{-2}}{1 - \alpha_{I,k} z^{-2}}, \qquad H_Q(z) = z^{-1} \prod_{k=0}^{5} \frac{\alpha_{Q,k} - z^{-2}}{1 - \alpha_{Q,k} z^{-2}}$$
 
@@ -360,7 +359,7 @@ After flushing subnormals and sanitizing non-finite inputs, the `T1` sub-harmoni
 
 True-stereo `H1` lattice stepping updates independent Left and Right quadrature delay histories across all 6 cascaded sections natively at `f_{s,core}`, passing $(i_{\mathrm{mid}}, q_{\mathrm{mid}}) = 0.5(i_L + i_R, q_L + q_R)$ through the learned 1-pole pre-`T1` tracking LPF (`g_trk`) into the 56 B `T1+` rotor without storing 1× midpoint history buffers.
 
-Paired downstream, the `T1` sub-harmonic rotor evaluates its pure 32-bit `f32` branch-cut guard and 3-step `rsqrt_pos_nr3` inverse square root normalization across both stages with zero `f64` instructions across both mono and stereo L/R pairs ([ADR-0019](../../adr/0019-simd-kernel-architecture-and-realtime-execution-optimizations.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [ADR-0024](../../adr/0024-sona-v4-kernel-hb-fir-perimeter-and-control-bus-gra.md)).
+Paired downstream, the `T1` sub-harmonic rotor evaluates its pure 32-bit `f32` branch-cut guard and 3-step `rsqrt_pos_nr3` inverse square root normalization across both stages with zero `f64` instructions across both mono and stereo L/R pairs ([ADR-0019](../../adr/0019-simd-kernel-architecture-and-realtime-execution-optimizations.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)).
 
 ---
 
@@ -405,133 +404,68 @@ All `Op-P` and `Q0.32` phasor crossbar injection gains (`op_p_to_core` and `phas
 
 ---
 
-## 4. Shared-Pole Kautz Modal Bank
+## 4. All-Pass-Chained ZDF `TPT-SVF` Orthonormal Modal Bank (`L_modal`)
 
-### 4.1 `ModalConvolver` Architecture & Tier Allocation
+### 4.1 `L_modal` Architecture & Tier Allocation
 
 `r[dsp.op-m.kautz.tier-allocation]`
 
-`ModalConvolver` (`modal_convolver`) models speaker early reflections and resonant modal tails (`REQ-1.2`). Single lag-ordered L/R early FIR histories (`[x[n-1], x[n-2], ..., x[n-N]]`) allocate 32, 48, 96, or 128 taps/ch across Lite, Full, Pro, and Ultra, paired with $M_{\mathrm{kautz}} \in \lbrace 8, 12, 24, 32 \rbrace$ complex conjugate pole pairs (16, 24, 48, or 64 real poles) driven at reference onset $K_{\mathrm{tail}} = 16$ samples at 48 kHz:
+All-Pass-Chained `L_modal` realizes the exact bilinear continuous-time Kautz orthonormal basis using 8, 16, 24, or 32 passive 2×2 ZDF `TPT-SVF` biquads across Lite, Full, Pro, and Ultra (`REQ-1.2`), paired with monic early FIR `T_dense` (32, 48, 96, or 128 taps for `k >= 1`) inside Node 2:
 
-$$s_{m,a}[n] = \lambda_m[n] s_{m,a}[n-1] + b_{\gamma,m} x_a[n - K_{\mathrm{tail}}], \qquad y_{\mathrm{tail},a}[n] = \sum_{m=1}^{M_{\mathrm{kautz}}} 2\mathrm{Re}\big(c_{m,a} s_{m,a}[n]\big)$$
-$$H_{\mathrm{conv},a}(z) = \sum_{k=0}^{K_{\mathrm{early}}-1} b_{\mathrm{early},a}[k] z^{-k} + z^{-K_{\mathrm{tail}}} \sum_{m=1}^{M_{\mathrm{kautz}}} \left(\frac{b_{\gamma,m} c_{m,a}}{1 - \lambda_m z^{-1}} + \frac{b_{\gamma,m} \overline{c_{m,a}}}{1 - \overline{\lambda_m} z^{-1}}\right), \qquad K_{\mathrm{tail}} = 16$$
+$$\Psi_m(s) = \frac{\sqrt{2 k_m \omega_m} (s \text{ or } \omega_m)}{s^2 + k_m \omega_m s + \omega_m^2} \prod_{j < m} \frac{s^2 - k_j \omega_j s + \omega_j^2}{s^2 + k_j \omega_j s + \omega_j^2}, \qquad u_{j+1} = u_j - 2 k_j v_{\mathrm{BP},j}$$
 
-Container serialization and runtime execution intentionally use distinct SoA layouts. On disk, each 128 B serialized Kautz SoA wire block packs `[r_low, onset_and_cross, theta, b_gamma, c_re_l, c_im_l, c_re_r, c_im_r]` (2, 3, 6, or 8 cumulative blocks across tiers = 256, 384, 768, or 1,024 B), reclaiming the non-Tardos, non-SO(4) bytes 16..32 (`dr` slot, 128 B across 8 blocks) for per-bank Kautz onset delay `onset_delay_samp[4]` (`u16[4]`, 8 B, ZOH-rescaled as `clamp(round(onset_48k / rho_vm), 0, 1023)` replacing fixed `K_tail = 16`) and stereo cross-feed `c_cross_fp16[4]` (8 B).
-
-Deserialization reconstructs `r_base_48k[m] = clamp(r_low[m], 0.0, 0.9995)` (falling back to 0.0 when non-finite), preserving `r_base_48k[m] <= 0.0` as the wire sentinel for inactive slots (`b_gamma_stored[m] <= 0.0` or non-finite). Active ModalConvolver v4 pairs 32..128 early FIR taps with an `ErSparseBank` (8 Lite / 16 Full–Ultra 2×2 MIMO taps on the 1,024-sample extended FIR ring) and a 2-basis `fp16` early-FIR voicing morph (0-ULP StarCenter delta).
-
-Cold synthesis and ZOH rescaling map active poles `(r_base_48k, th_base_48k)` into cached `host_poles[m] = (r_host, th_host)` inside `[0.25, 0.9995] × [0, pi - 1e-4]` after `[0.25, 0.9985]` ZOH pre-clamping per [dnam_binary_format.md §2.3](../containers/dnam_binary_format.md#23-pre-packed-simd-data-cell-descriptors--load-time-validation), while 3 kHz `w_kautz_*` modulation drives `kautz_oct_delta` and `kautz_damp_delta` via §4.3.
-
-Inactive Kautz poles with `r_base_48k[m] <= 0.0` or `b_gamma_stored[m] <= 0.0` keep `host_b_gamma[m] = 0.0` verbatim during cold load and 3 kHz retuning, guaranteeing exact 0.0 modal output even though pole radius state `r_host` clamps inside `[0.25, 0.9995]` instead of coercing to `sqrt(1 - r^2)`.
-
-At runtime, each 16-byte-aligned 4-pair stereo Kautz bank expands a block into eleven 4-lane `f32` vectors totaling 176 B: `[s_re_l, s_im_l, s_re_r, s_im_r, lambda_re, lambda_im, b_gamma, c_re_l, c_im_l, c_re_r, c_im_r]`.
+Each biquad stores continuous-time `log2(fc_hz)` and damping `k` on wire, hydrating $g = \tan(\pi f_c / f_{s,\mathrm{vm}})$ once at cold load across 44.1–384 kHz with zero standalone complex-pole duplication. At runtime, each 8-biquad stereo bank (`ApModalBank8`) occupies 320 B in hot L1D (1, 2, 3, or 4 banks across Lite..Ultra = 320 / 640 / 960 / 1,280 B).
 
 ```text
 +---------------------------------------------------------------------------------------------------+
-| MODALCONVOLVER 64B-ALIGNED EARLY FIR, SERIALIZED KAUTZ (128 B/BLK) & RUNTIME BANK (176 B/BANK) SLICES |
+| UNIFIED [T_dense, L_modal, T_sparse_ER] 64B-ALIGNED ACOUSTIC TIER ALLOCATION (SONA v5.0)         |
 +---------------------------------------------------------------------------------------------------+
-|  Tier          | Cum. Early FIR (L/R Taps) | Serialized Kautz (8-Vec)   | Runtime Bank (11-Vec)   |
-|  Lite (Arena 0)| 32 taps/ch  ( 256 B taps) | 2 blks /  8 pairs ( 256 B) |  352 B (128 B state)    |
-|  Full (Arena 1)| 48 taps/ch  ( 384 B taps) | 3 blks / 12 pairs ( 384 B) |  528 B (192 B state)    |
-|  Pro  (Arena 2)| 96 taps/ch  ( 768 B taps) | 6 blks / 24 pairs ( 768 B) | 1,056 B (384 B state)   |
-|  Ultra(Arena 3)|128 taps/ch  (1,024 B taps)| 8 blks / 32 pairs (1,024 B)| 1,408 B (512 B state)   |
+|  Tier          | Cum. T_dense (k >= 1)     | Cum. L_modal (AP-SVF)      | Cascaded T_sparse_ER    |
+|  Lite (Arena 0)|  32 taps/ch               |  8 biquads (1 bank, 320 B) |  8 static room taps     |
+|  Full (Arena 1)|  48 taps/ch               | 16 biquads (2 banks, 640 B)| 16 static room taps     |
+|  Pro  (Arena 2)|  96 taps/ch               | 24 biquads (3 banks, 960 B)| 24 static room taps     |
+|  Ultra(Arena 3)| 128 taps/ch               | 32 biquads (4 banks,1280 B)| 32 static room taps     |
 +---------------------------------------------------------------------------------------------------+
 ```
 
-Across tiers, incremental slices add 2, 1, 3, and 2 serialized Kautz SoA blocks, while inside each 4-frame host micro-chunk executed post-`CoreOversampler` downsampling at `f_{s,vm} == f_{s,host}` (with `Box2` + midpoint `lin_mix` preserving phase parity), all 11 SoA vectors of active 4-pair stereo Kautz banks stay register-resident across 4-frame batches synchronized with batched FIR ring shifts. See [dnam_binary_format.md](../containers/dnam_binary_format.md) for container arena offsets.
-
 ---
 
-### 4.2 Dual-Channel State & Per-Tier Prefix Overrides
+### 4.2 Dual-Channel State & Strictly Additive Tier Expansion
 
 `r[dsp.op-m.kautz.dual-state]`
 
-Both L/R FIR histories and L/R modal states step on every sample across all I/O topologies (`1 -> 1`, `2 -> 1`, `1 -> 2`, `2 -> 2`). Decoders apply **complete prefix override semantics** over `[0..N_prefix]` when unpacking higher tiers rather than subtractive deltas, preventing cross-tier quantization drift:
-
-| Override Record | Retained FIR Taps | Retained Kautz Residues & Delta Storage |
-| :--- | :---: | :--- |
-| Full Prefix Override | 16 taps/ch | 4 Kautz residues `c_0..3` plus `fp16` extensions `[296..352]` (taps 16..32, `b_gamma[0..8]`, `c_4..7`) |
-| Pro Prefix Override | 32 taps/ch | 8 Kautz residues `c_0..7` plus `fp16` extensions `[392..452]` (taps 32..48, `b_gamma[0..12]`, `c_8..11`) |
-| Ultra Prefix Override | 48 taps/ch | 12 Kautz residues `c_0..11` plus `fp16` extensions `[488..656]` (taps 48..96, `b_gamma[0..24]`, `c_12..23`) |
+Both L/R `T_dense` histories and L/R `L_modal` states step on every sample across all I/O topologies (1 -> 1, 2 -> 1, 1 -> 2, 2 -> 2). Because higher tiers append new `T_dense` taps, `L_modal` banks, and `T_sparse_ER` taps strictly additively over locked lower-tier wire weights, zero prefix override blocks are stored or decoded on load.
 
 ---
 
-### 4.3 Shared Radial Gate, 3 kHz Kautz Retuning & H2 Normalizer
+### 4.3 Continuous-Time Passivity, 3 kHz `L_modal` Retuning & H2 Normalizer
 
 `r[dsp.op-m.kautz.radial-gate]`
 
-At load, continuous-time ZOH pole rescaling converts 48 kHz `(r_base_48k, th_base_48k)` into cached `host_poles[m] = (r_host, th_host)` in `[0.25, 0.9995] × [0, pi - 1e-4]` (clamping directly at 48 kHz `|rho_sr - 1.0| < 1e-12`, else pre-clamping to `[0.25, 0.9985] × [0, pi - 1e-3]`). Any inactive pole with `r_base_48k <= 0.0` or `b_gamma_stored <= 0.0` (or non-finite) sets `host_b_gamma = 0.0` verbatim despite clamped radius state.
-
-Standalone radial-gate validation enforces $0.85 \le r_{\mathrm{low}} \le r_{\mathrm{high}} = r_{\mathrm{low}} + dr \le 0.9995$, $dr \ge 0$, $\theta \in (0, \pi)$, and $\kappa \in [0.5, 2.0]$. Standalone kernels interpolate between `r_low` and `r_low + dr` via `clamp(0.5 + theta_10_mod, 0.0, 1.0)` with $b_\gamma = \kappa \sqrt{\max(1 - r_{\mathrm{high}}^2, 0)}$, whereas ModalConvolver v4 wire blocks reclaim bytes 16..32 (`dr`) for per-bank `onset_delay_samp[4]` and `c_cross_fp16[4]` (§4.1) and wire 3 kHz `w_kautz_oct` / `w_kautz_damp` laws directly onto slots 10 (oct) and 11 (damp).
-
-In real-time execution, 3 kHz Kautz retuning updates active 4-pair stereo banks from cached `host_poles` via slots 10 (`oct`) and 11 (`damp`) clamped to [-1.5, 1.5], governed by the deterministic slew state machine below:
+At cold load, continuous-time `(log2(fc_hz), k)` hydrates $g_{\mathrm{host}} = \tan(\pi f_c / f_{s,\mathrm{vm}})$ and passive damping $k \in [0.01, 8.0]$ across 44.1–384 kHz. At 3 kHz control boundaries, 0-FDIV `L_modal` retuning scales `g_eff = g_host * exp2_clamped5(oct)` and `k_eff = clamp(k_host * exp2_clamped5(damp), 0.01, 8.0)` using the exact passive 2×2 ZDF `TPT-SVF` invariant (`||A_tpt||_2 <= 1`) with deterministic skip-when-idle guards:
 
 ```text
 Immediate Snap (init / reset / tier switch):
-  prev_oct_used = oct;  slew_active = false
-  last_oct = oct;  last_damp = damp;  prev_oct = oct
-  execute Restore / Update Branch below with prev_oct = prev_oct_used (dtheta = 0.0, no sweep contraction)
-
-Regular 3 kHz Tick Skip & Restore Guards:
-  oct_changed = |oct - last_oct| > 1e-7;  damp_changed = |damp - last_damp| > 1e-7
-  settling    = slew_active && (|oct - prev_oct| > 1e-7)
-  if !oct_changed && !damp_changed && !settling && !slew_active -> return (0 work)
-  prev_oct_used = prev_oct;  slew_active = oct_changed || (|oct - prev_oct| > 1e-7)
-  last_oct = oct;  last_damp = damp;  prev_oct = oct
-  execute Restore / Update Branch below with prev_oct = prev_oct_used
-
-Restore / Update Branch (common to Immediate Snap and active Regular Tick):
-  if |oct| <= 1e-7 && |damp| <= 1e-7 && |oct - prev_oct_used| <= 1e-7:
-    restore host_poles (r_host in [0.25, 0.9995], th_host in [0.0, pi - 1e-4]) & host_b_gamma via algebraic_unit_rotor_f32
-  else -> execute Steps 1..4 below with prev_oct = prev_oct_used
+  last_oct = oct;  last_damp = damp;  recompute g_eff, k_eff, a1 = rcp_ge1_nr2(1 + g_eff*(g_eff + k_eff))
+Regular 3 kHz Tick Skip Guard:
+  if |oct - last_oct| <= 1e-7 && |damp - last_damp| <= 1e-7 -> return (0 work)
 ```
-
-| Step | Formula & Clamped Domain (3 kHz Kautz Retuning) |
-| :--- | :--- |
-| 1. Frequency Scaling | `freq_scale = 2^clamp(oct, -1.5, +1.5)`, `prev_scale = 2^clamp(prev_oct, -1.5, +1.5)`; if `th_host <= 1e-6`, `th_new = 0.0, dtheta = 0.0`, else `th_new = clamp(th_host * freq_scale, 1e-4, pi - 1e-4)`, `th_prev = clamp(th_host * prev_scale, 1e-4, pi - 1e-4)`, `dtheta = abs(th_new - th_prev)` |
-| 2. Damping & Contraction | `damp_scale = 2^clamp(damp, -1.5, +1.5)`; `r_damped = clamp(1.0 - (1.0 - r_host) * damp_scale, 0.25, 0.9995)`; if `dtheta > 1e-6`, `r_eff = min(r_damped, max(0.9950 - 0.15 * dtheta, 0.25))` else `r_damped` |
-| 3. Unit Rotor & Pole Matrix | `(cos_th, sin_th)` from contractive rotor at `th_new`; `lambda_re = r_eff * cos_th`, `lambda_im = r_eff * sin_th` |
-| 4. Orthonormal Rescaling | `omr2 = max(1 - r_eff^2, 1e-7)`, `ratio_sq = omr2 * host_inv_1mr2[m]`, `ratio = ratio_sq * (ratio_sq)^(-1/2)`, `b_gamma_eff = host_b_gamma[m] * ratio` (0.0 automatically when `r_base_48k <= 0.0` or `b_gamma_stored <= 0.0` since `host_b_gamma[m] == 0.0`) |
-
-Here `2^clamp(x, -1.5, +1.5)` uses the degree-5 `exp2_clamped5` minimax base-2 exponential (`[-1.5, +1.5]` fits inside `[-5.0, +5.0]`), `(cos_th, sin_th)` uses pure-32-bit `algebraic_unit_rotor_f32` (§1.2.4), and `(ratio_sq)^(-1/2)` uses a 3-step Newton inverse square root:
-
-$$b_{\gamma,\mathrm{eff},m} = b_{\gamma,\mathrm{host},m} \sqrt{\frac{\max(1 - r_{\mathrm{eff},m}^2, 10^{-7})}{\max(1 - r_{\mathrm{host},m}^2, 10^{-7})}}$$
-
-Caching `host_inv_1mr2[m]` equal to $1 / \max(1 - r_{\mathrm{host},m}^2, 10^{-7})$ on the cold boundary keeps active 3 kHz retuning down to `omr2`, one 3-step Newton inverse square root, and two multiplications, while inactive poles with `r_base_48k[m] <= 0.0` or `b_gamma_stored[m] <= 0.0` preserve `host_b_gamma[m] = 0.0` and `b_gamma_eff = 0.0` verbatim (producing exact 0.0 modal output despite clamped radius state) without coercing to `sqrt(1 - r^2)`.
 
 ---
 
-### 4.4 Effective-Rate Modal & FIR Conversion
+### 4.4 Effective-Rate Modal & `T_dense` Polyphase Conversion (44.1..384 kHz)
 
 `r[dsp.op-m.kautz.rate-convert]`
 
-At rate ratio $\rho = 48000 / f_{s,\mathrm{eff}}$, cold setup clamps deserialized `(r_base_48k, th_base_48k)` into `[0.25, 0.9995] × [0, pi - 1e-4]` when $|\rho - 1| < 10^{-12}$. Otherwise, it pre-clamps $r_{\mathrm{pre}} = \mathrm{clamp}(r_{\mathrm{base,48k}}, 0.25, 0.9985)$ and $\theta_{\mathrm{pre}} = \mathrm{clamp}(\theta_{\mathrm{base,48k}}, 0, \pi - 10^{-3})$, evaluates `r_host = powf_f64(r_pre, rho)` and `th_host = clamp(rho * th_pre, 1e-4, pi - 1e-4)` per [router_and_crossbar_topology.md §9.1](router_and_crossbar_topology.md#91-causal-crossbar-sensoryquad-core-tpt-svf--kautz-conversion), and post-clamps `host_poles[m]` to `[0.25, 0.9995] × [0, pi - 1e-4]`.
-
-Active poles initialize `host_b_gamma[m]` and `host_inv_1mr2[m]` with explicit `f64`/`f32` narrowing and math-library-free `sqrt_f64` and `rcp_nr6_f64`, while inactive poles with non-positive `r_base_48k` or `b_gamma_stored` force zero gain:
-
-```text
-rcp_nr6_f64(d): see router_and_crossbar_topology.md §9.1
-cold_b_gamma(r)    = f32(sqrt_f64(max(1.0 - f64(r) * f64(r), 1.0e-7)))
-ratio              = cold_b_gamma(r_host[m]) * f32(rcp_nr6_f64(f64(cold_b_gamma(clamp(r_base_48k[m], 0.25, 0.9995)))))   // unfused f32 mul
-host_b_gamma[m]    = inactive[m] ? 0.0 : (|rho - 1.0| < 1.0e-12 ? b_gamma_stored[m] : (b_gamma_stored[m] * ratio))       // unfused f32 mul
-host_inv_1mr2[m]   = f32(rcp_nr6_f64(max(1.0 - f64(r_host[m]) * f64(r_host[m]), 1.0e-7)))
-```
-
-For cold $48{,}000 < f_{s,\text{vm}} \le 192{,}000\text{ Hz}$ (since `f_{s,vm} == f_{s,host}` caps ModalConvolver rates at 192 kHz, covering integer multiples `2 * 48,000` and `4 * 48,000` Hz with zero Lagrange or `q = 8` paths), ModalConvolver v4 replaces `q = 2` zero-stuffing with cold-load Kaiser-windowed polyphase sinc interpolation over the 48 kHz reference FIR taps, keeping native 48 kHz taps bit-for-bit verbatim. Per-bank Kautz onset delays read the 1,024-sample (`mask = 1,023`) extended FIR history ring at `clamp(round(onset_48k / rho), 0, 1023)` alongside [router_and_crossbar_topology.md §9](router_and_crossbar_topology.md#9-continuous-time-zoh-rate-adaptation).
+Across 44.1–384 kHz host rates (`f_{s,vm} == f_{s,host}`), `L_modal` prewarps $\tan(\pi f_c / f_{s,\mathrm{vm}})$ directly from continuous-time wire units. For high sample rates $48{,}000 < f_{s,\mathrm{vm}} \le 384{,}000\text{ Hz}$ (extending through 8× at 352.8–384 kHz), cold load synthesizes `T_dense` taps via Kaiser-windowed polyphase sinc interpolation (up to 1,024 cold taps / 4 KiB at 384 kHz, 0 B extra hot L1D at 48 kHz) while keeping native 48 kHz taps bit-for-bit verbatim.
 
 ---
 
-### 4.5 Normalized Coupled-Form State-Space & `Op-M` Matrix Recurrence
+### 4.5 Passive State-Space Contraction & Coupled-Form Equivalence
 
 `r[dsp.op-m.kautz.coupled-form]`
 
-Under time-varying parameter sweeps with $0 \le r_m[n] \le r_{\max} < 1$ and contractive rotor $|u_{\mathrm{rot},m}| \le 1$, each Kautz mode evolves via the `Op-M` 2×2 scaled rotation $\mathbf{x}_m[n] = r_m[n] \mathbf{R}(\theta_m[n]) \mathbf{x}_m[n-1] + \mathbf{b}_m u[n]$, where $\mathbf{x}_m = [x_{\mathrm{re}}, x_{\mathrm{im}}]^\top$ and $\mathbf{b}_m = [b_{\mathrm{re},m}, b_{\mathrm{im},m}]^\top$:
-
-$$x_{\mathrm{re}}[n] = r_m[n] \big(\cos\theta_m[n] x_{\mathrm{re}}[n-1] - \sin\theta_m[n] x_{\mathrm{im}}[n-1]\big) + b_{\mathrm{re},m} u[n]$$
-$$x_{\mathrm{im}}[n] = r_m[n] \big(\sin\theta_m[n] x_{\mathrm{re}}[n-1] + \cos\theta_m[n] x_{\mathrm{im}}[n-1]\big) + b_{\mathrm{im},m} u[n]$$
-$$\Vert x[n] \Vert \le r_{\max} \Vert x[n-1] \Vert + \Vert b_m \Vert |u[n]|$$
-
-For a prepared onset filter $u[n] = \sum_j h_j x[n-j]$ with $\ell_1$ sum $H_1 = \sum_j |h_j|$ and bounded input $|x[n]| \le A$, the state stays strictly bounded by $\Vert s_m[n] \Vert \le r_{\max}^{n+1}\Vert s_m[-1]\Vert + |b_{\gamma,m}| H_1 A \frac{1 - r_{\max}^{n+1}}{1 - r_{\max}}$.
+Each All-Pass-Chained ZDF `TPT-SVF` biquad satisfies strict passivity $\Vert \mathbf{A}_{\mathrm{tpt}} \Vert_2 \le 1$ for every $g > 0$ and $k > 0$, bounding modal energy unconditionally under arbitrary 3 kHz frequency and damping sweeps without requiring per-sample square roots or trigonometric evaluations.
 
 ---
 
@@ -539,31 +473,23 @@ For a prepared onset filter $u[n] = \sum_j h_j x[n-j]$ with $\ell_1$ sum $H_1 = 
 
 `r[dsp.op-m.kautz.sweep-contraction]`
 
-During rapid formant sweeps with angular step $|\Delta\theta_m|$ per control tick, polar interpolation preserves over 99% of the uncontracted decay proxy $1/(1-r)$ while tightening the post-gate radius. Standalone kernel sweep contraction enforces a 0.9995 ceiling, while 3 kHz runtime slice modulation caps swept modes at 0.9950 whenever $|\Delta\theta_m| > 10^{-6}$:
-
-$$r_{\text{eff}, m} = \min\Big(r_{\mathrm{damped},m}, \max\big(0.25, r_{\mathrm{ceil}} - 0.15 |\Delta\theta_m|\big)\Big)$$
-
-Here $r_{\mathrm{ceil}} = 0.9950$ during 3 kHz runtime retuning and $0.9995$ in standalone sweep contraction.
+During rapid formant sweeps with angular step $|\Delta\theta_m|$ per control tick, standalone polar contraction enforces $r_{\text{eff}, m} = \min(r_{\mathrm{damped},m}, \max(0.25, r_{\mathrm{ceil}} - 0.15 |\Delta\theta_m|))$ while runtime `L_modal` ZDF `TPT-SVF` preserves unconditional passivity via $k_{\mathrm{eff}} \ge 0.01$.
 
 ---
 
-### 4.7 Two-Step Warped Laguerre/Kautz Modal Pole Extraction
+### 4.7 Fast ERB Frequency-Domain Vector Fitting
 
 `r[dsp.op-m.kautz.pole-extraction]`
 
-Modal extraction first initializes acoustic eigenmode frequencies logarithmically across 40–4,500 Hz via OMP, then refines continuous Kautz radii and angles $(r_m, \theta_m)$ via `i32` Ozaki Gauss-Newton and `L-BFGS` polish beyond dictionary quantization (loss delta under 0.01 dB/epoch). Shared pole dynamics pair with independent L/R residues $c_{m,L}, c_{m,R}$ while preserving lower-tier prefixes.
+Acoustic modal identification fits `[T_dense, L_modal, T_sparse_ER]` to the empirical quiet Zone-0 Best Linear Approximation across 2,048 ERB-spaced complex frequency bins via Sanathanan-Koerner / Vector Fitting in < 5 ms, followed by alternating closed-form binary64 `uplo='U'` Cholesky VarPro updates over `[W_ro, G_di]`, `[T_dense, L_modal]`, and `T_sparse_ER`.
 
 ---
 
-### 4.8 Sparse Early-Reflection Bank, Voicing Morph & High-SR Polyphase FIR
+### 4.8 Cascaded Early Reflections (`T_sparse_ER`) & High-SR Polyphase `T_dense`
 
 `r[dsp.op-m.kautz.er-sparse-bank]`
 
-To capture early room reflections spanning 50–1,000 samples (up to 21.3 ms at 48 kHz) without consuming `Op-T` transport lines, `ModalConvolver` v4 maintains an `ErSparseBank` of 8 (Lite) or 16 (Full–Ultra) 2×2 MIMO taps (80 B Lite to 160 B Full–Ultra) reading the 1,024-sample extended FIR ring (`mask = 1,023`) unconditionally at all sample rates including 48 kHz.
-
-Each sparse tap stores a 48 kHz fractional delay index (`[0.0, 1020.0]`) and 2×2 MIMO gain matrix `(g_ll, g_lr, g_rl, g_rr)` scaled via linear sub-sample interpolation under `1 / rho_vm` ZOH rate conversion (FDIV-free). Combined with per-bank `onset_delay_samp[4]` (`u16[4]` in reclaimed `dr` bytes) and `c_cross_fp16[4]` stereo cross-feed, a 2-basis `fp16` early-FIR voicing morph enables parametric cabinet-voicing interpolation with zero StarCenter ULP drift.
-
-For high sample rates where $48{,}000 < f_{s,\text{vm}} \le 192{,}000\text{ Hz}$ at `f_{s,vm} == f_{s,host}`, cold load synthesizes early-FIR taps via Kaiser-windowed polyphase sinc interpolation from the 48 kHz canonical taps instead of zero-stuffing, rejecting Nyquist mirror images while keeping native 48 kHz taps exact.
+Inside Node 2, static early reflections (`T_sparse_ER`: 8, 16, 24, or 32 taps across Lite..Ultra) cascade strictly **after** the speaker cabinet `(I + T_dense + L_modal) * s_core + G_di * u_1x[n - PDC]` inside pooled bus T (`y_out = s_cab + (T_sparse_ER + T_sparse_Mod + Q_post_delta) * s_cab`). Cascading ensures 2.7..85 ms room bounces carry the cabinet's modal ringing while cleanly defining the WDW `PreSpatialCore` dry/wet partition (`s_cab` vs `y_out - s_cab`).
 
 ---
 
@@ -571,6 +497,6 @@ For high sample rates where $48{,}000 < f_{s,\text{vm}} \le 192{,}000\text{ Hz}$
 
 `r[dsp.op-m.ctrl.engine]`
 
-At every 4-frame-aligned `K_ctrl` control boundary (`K_ctrl = 16` at 44.1/48 kHz), Op-M[Ctrl] steps the four Q0.192 control LFO accumulators with Log-u8 asymmetric inertia slew and polyrhythmic TSYN beat-phase locking via §1.2.4, emitting skewed quadrature `q2` and exporting `lfo_phase_q32` and `lfo_inc_vm_q32` for Op-T 48 kHz lane binding (`ADR-0028`). At the same boundary it latches 16-sample CIC-boxcar anti-aliased SensoryQuad ParaLRU envelopes into `env_states` (`q3`, zero-initialized when standalone).
+At every 4-frame-aligned `K_ctrl` control boundary (`K_ctrl = 16` at 44.1/48 kHz, `128` at 352.8/384 kHz), Op-M[Ctrl] steps the four Q0.192 control LFO accumulators with Log-u8 asymmetric inertia slew and polyrhythmic TSYN beat-phase locking (`sub == 0` locked with pooled P and T), emitting skewed quadrature `q2`. At the same boundary it latches stereo-symmetric `D_0` envelope feedback `q_env[0..4] = 0.5 * (|e_{0,L}| + |e_{0,R}|) / (K_ctrl * m_core)`.
 
-Inside ControlBus v4 (`GRA`), bilinear knob-by-modulator gates combine `q2` and `q3` with anchored 1.5-Entmax prototype regimes and SwiGLU + Padé-[1/1] projections. This emits 4-frame micro-ramped `stage_targets[0..32]` (slot 29 phasor rate, slot 30 log-knee VCA bias, slot 31 L/R differential quadrature AM), `z_stage[0..8]`, `z_head[0..8]`, 6 routing gates `g_edge[0..6]`, and per-quad Op-T deltas `op_t_q[0..16]` ([parametric_control_bus.md §1.1](parametric_control_bus.md#11-op-mctrl-3-khz-4-lane-symplectic-complex--ballistic-engine), [router_and_crossbar_topology.md §2.6](router_and_crossbar_topology.md#26-sensoryquad-op-mnsense-sensing-bank--input-vca)).
+Inside unified Arena 0 D = 16 ControlBus GRA, cubic Lobatto basis (deg <= 3, `GRA_MAX_XI = 64`), `q2`, and `q_env` drive SwiGLU + Padé-[1/1] + anchored 1.5-Entmax projections, emitting 81 micro-ramped targets (84 SIMD floats: stage_targets, slot31_r, z_stage, z_head, g_strip, and op_t_q; [parametric_control_bus.md §1.1](parametric_control_bus.md#11-op-mctrl-3-khz-4-lane-symplectic-complex--ballistic-engine)).
