@@ -13,10 +13,17 @@
 #![forbid(unsafe_code)]
 
 pub mod master;
+pub mod v5;
 
 pub use master::{
     CoreOversamplerMasterCold, MASTER_CTRL_DELAY_MICROCHUNKS, MasterCtrlDelayRingCold,
     MasterCtrlSnapshotCold,
+};
+pub use v5::{
+    CoreOversamplerLiveHotV5, CoreOversamplerLiveMono1Ch, CoreOversamplerMasterV5Cold,
+    MASTER_V5_CTRL_DELAY_2X_CHUNKS, MASTER_V5_CTRL_DELAY_4X_CHUNKS, MASTER_V5_FIR_2CH_BYTES,
+    MasterCtrlDelayRingV5Cold, MasterCtrlSnapshotV5Cold, MasterFir1ChBank, MasterFir2ChBank,
+    resolve_v5_m_core_and_pdc, strip_core_mode_for,
 };
 
 use core::mem::{align_of, size_of};
