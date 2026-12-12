@@ -190,6 +190,7 @@ pub(crate) fn populate_control_backing_from_view(
     let distinct_contributor_controls =
         count_distinct_contributor_controls(&backing.contributors[..num_contributors]);
 
+    let _xi_dim = ControlClampDescriptor::total_wire_xi_dim(view.control_descriptors)?;
     for (i, wire_desc) in view.control_descriptors.iter().enumerate() {
         let desc = ControlClampDescriptor::from_wire(wire_desc);
         backing.descriptors[i] = desc;

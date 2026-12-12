@@ -14,7 +14,10 @@ pub use fp_env::FtzDazGuard;
 
 use core::mem::{align_of, size_of};
 
-use dnam_kernels::{FULL_SPEC, LITE_SPEC, PRO_SPEC, SonaTierSpec, ULTRA_SPEC};
+use dnam_kernels::{
+    FULL_SPEC, FULL_V5_SPEC, LITE_SPEC, LITE_V5_SPEC, PRO_SPEC, PRO_V5_SPEC, SonaTierSpec,
+    SonaV5TierSpec, ULTRA_SPEC, ULTRA_V5_SPEC,
+};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 /// Slimmable `SONA v4.0` execution tier (`Lite`, `Full`, `Pro`, or `Ultra`).
@@ -149,25 +152,57 @@ impl Tier {
         self.spec().kautz_pairs
     }
 
-    /// Returns the active SVD control subspace rank (`4` for `Lite..=Pro`, `8` for `Ultra`).
+    /// Returns the canonical compile-time `SONA v5.0` [`SonaV5TierSpec`] from `dnam-kernels`.
     #[inline]
-    pub const fn svd_control_modes(self) -> usize {
+    pub const fn v5_spec(self) -> SonaV5TierSpec {
         match self {
-            Self::Lite | Self::Full | Self::Pro => 4,
-            Self::Ultra => 8,
+            Self::Lite => LITE_V5_SPEC,
+            Self::Full => FULL_V5_SPEC,
+            Self::Pro => PRO_V5_SPEC,
+            Self::Ultra => ULTRA_V5_SPEC,
         }
     }
 
-    /// Returns the active stage-latent coordinate dimension (`4` for `Lite..=Pro`, `8` for `Ultra`).
+    /// Returns the cumulative `SONA v5.0` homogeneous strip count (`1`, `2`, `4`, or `8`).
     #[inline]
-    pub const fn stage_latent_dim(self) -> usize {
-        self.svd_control_modes()
+    pub const fn strips(self) -> usize {
+        self.v5_spec().strips
     }
 
-    /// Returns the active Factorization Machine interaction rank (`4` for `Lite..=Pro`, `8` for `Ultra`).
+    /// Returns the cumulative `SONA v5.0` All-Pass-Chained `L_modal` biquad count (`8`, `16`, `24`, or `32`).
+    #[inline]
+    pub const fn l_modal_biquads(self) -> usize {
+        self.v5_spec().l_modal_biquads
+    }
+
+    /// Returns the cumulative `SONA v5.0` cascaded `T_sparse_ER` tap count (`8`, `16`, `24`, or `32`).
+    #[inline]
+    pub const fn t_sparse_er_taps(self) -> usize {
+        self.v5_spec().t_sparse_er_taps
+    }
+
+    /// Returns the convex `VarPro`/`STAT` readout column count (`26`, `50`, `98`, or `194`).
+    #[inline]
+    pub const fn varpro_columns(self) -> usize {
+        self.v5_spec().varpro_columns()
+    }
+
+    /// Returns the active readout head latent rank (`8` across all `SONA v5.0` tiers).
+    #[inline]
+    pub const fn svd_control_modes(self) -> usize {
+        8
+    }
+
+    /// Returns the unified Arena 0 `ControlBus` stage-latent coordinate dimension (`16` across all tiers).
+    #[inline]
+    pub const fn stage_latent_dim(self) -> usize {
+        16
+    }
+
+    /// Returns the unified Arena 0 `ControlBus` latent rank (`16` across all tiers).
     #[inline]
     pub const fn fm_interaction_rank(self) -> usize {
-        self.svd_control_modes()
+        16
     }
 
     /// Returns the cumulative `SONA v4.0` arena byte footprint (`5,440`, `8,896`, `17,216`, or `30,464`).
@@ -250,9 +285,21 @@ mod tests {
         assert_eq!(Tier::Lite.kautz_pairs(), 8);
         assert_eq!(Tier::Ultra.kautz_pairs(), 32);
 
-        assert_eq!(Tier::Pro.svd_control_modes(), 4);
-        assert_eq!(Tier::Ultra.stage_latent_dim(), 8);
-        assert_eq!(Tier::Ultra.fm_interaction_rank(), 8);
+        assert_eq!(Tier::Lite.strips(), 1);
+        assert_eq!(Tier::Full.strips(), 2);
+        assert_eq!(Tier::Pro.strips(), 4);
+        assert_eq!(Tier::Ultra.strips(), 8);
+        assert_eq!(Tier::Lite.l_modal_biquads(), 8);
+        assert_eq!(Tier::Ultra.l_modal_biquads(), 32);
+        assert_eq!(Tier::Lite.t_sparse_er_taps(), 8);
+        assert_eq!(Tier::Ultra.t_sparse_er_taps(), 32);
+        assert_eq!(Tier::Lite.varpro_columns(), 26);
+        assert_eq!(Tier::Ultra.varpro_columns(), 194);
+        for tier in Tier::ALL {
+            assert_eq!(tier.stage_latent_dim(), 16);
+            assert_eq!(tier.svd_control_modes(), 8);
+            assert_eq!(tier.fm_interaction_rank(), 16);
+        }
 
         assert_eq!(Tier::Lite.arena_bytes(), 5_440);
         assert_eq!(Tier::Full.arena_bytes(), 8_896);

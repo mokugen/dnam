@@ -12,8 +12,8 @@ use crate::math::{MathBackend, Q0_192Phase, q32_phase_to_phasor, rcp_nr6_f64, ro
 
 use super::dispatch::{STAGE_TARGET_SLOTS, micro_ramp_alpha_chunk};
 use super::state::{
-    ControlBus, RAMP_OFF_G_EDGE, RAMP_OFF_OP_T_Q, RAMP_OFF_SLOT31_R, RAMP_OFF_Z_HEAD,
-    RAMP_OFF_Z_STAGE,
+    ControlBus, RAMP_OFF_G_STRIP, RAMP_OFF_OP_T_Q, RAMP_OFF_SLOT31_PAD, RAMP_OFF_SLOT31_R,
+    RAMP_OFF_Z_HEAD, RAMP_OFF_Z_STAGE,
 };
 use super::tick::{step_lfos_quad_bank, update_env_states};
 
@@ -100,15 +100,14 @@ pub(super) fn eval_dispatch_into_ramp_targets<B: MathBackend>(
         bus.stage_targets = out.stage_targets;
         bus.ctrl_basis_4.copy_from_slice(&out.z_stage[0..4]);
         bus.z_stage_ultra.copy_from_slice(&out.z_stage[4..8]);
-        bus.z_head_ultra = out.z_head_4_8;
+        bus.z_head_ultra.copy_from_slice(&out.z_head[4..8]);
 
         bus.ramp_bank.target[0..32].copy_from_slice(&out.stage_targets);
         bus.ramp_bank.target[RAMP_OFF_SLOT31_R] = out.slot31_lr[1];
-        bus.ramp_bank.target[RAMP_OFF_Z_STAGE..RAMP_OFF_Z_STAGE + 8].copy_from_slice(&out.z_stage);
-        bus.ramp_bank.target[RAMP_OFF_Z_HEAD..RAMP_OFF_Z_HEAD + 4].copy_from_slice(&bus.z_head);
-        bus.ramp_bank.target[RAMP_OFF_Z_HEAD + 4..RAMP_OFF_Z_HEAD + 8]
-            .copy_from_slice(&out.z_head_4_8);
-        bus.ramp_bank.target[RAMP_OFF_G_EDGE..RAMP_OFF_G_EDGE + 6].copy_from_slice(&out.g_edge);
+        bus.ramp_bank.target[RAMP_OFF_SLOT31_PAD..RAMP_OFF_Z_STAGE].fill(0.0);
+        bus.ramp_bank.target[RAMP_OFF_Z_STAGE..RAMP_OFF_Z_STAGE + 16].copy_from_slice(&out.z_stage);
+        bus.ramp_bank.target[RAMP_OFF_Z_HEAD..RAMP_OFF_Z_HEAD + 8].copy_from_slice(&out.z_head);
+        bus.ramp_bank.target[RAMP_OFF_G_STRIP..RAMP_OFF_G_STRIP + 8].copy_from_slice(&out.g_strip);
         bus.ramp_bank.target[RAMP_OFF_OP_T_Q..RAMP_OFF_OP_T_Q + 16].copy_from_slice(&out.op_t_q);
         return;
     }
@@ -116,13 +115,15 @@ pub(super) fn eval_dispatch_into_ramp_targets<B: MathBackend>(
     bus.stage_targets = [0.0; STAGE_TARGET_SLOTS];
     bus.ramp_bank.target[0..32].fill(0.0);
     bus.ramp_bank.target[RAMP_OFF_SLOT31_R] = 0.0;
+    bus.ramp_bank.target[RAMP_OFF_SLOT31_PAD..RAMP_OFF_Z_STAGE].fill(0.0);
+    bus.ramp_bank.target[RAMP_OFF_Z_STAGE..RAMP_OFF_Z_STAGE + 16].fill(0.0);
     bus.ramp_bank.target[RAMP_OFF_Z_STAGE..RAMP_OFF_Z_STAGE + 4].copy_from_slice(&bus.ctrl_basis_4);
     bus.ramp_bank.target[RAMP_OFF_Z_STAGE + 4..RAMP_OFF_Z_STAGE + 8]
         .copy_from_slice(&bus.z_stage_ultra);
     bus.ramp_bank.target[RAMP_OFF_Z_HEAD..RAMP_OFF_Z_HEAD + 4].copy_from_slice(&bus.z_head);
     bus.ramp_bank.target[RAMP_OFF_Z_HEAD + 4..RAMP_OFF_Z_HEAD + 8]
         .copy_from_slice(&bus.z_head_ultra);
-    bus.ramp_bank.target[RAMP_OFF_G_EDGE..RAMP_OFF_G_EDGE + 6].fill(0.0);
+    bus.ramp_bank.target[RAMP_OFF_G_STRIP..RAMP_OFF_G_STRIP + 8].fill(0.0);
     bus.ramp_bank.target[RAMP_OFF_OP_T_Q..RAMP_OFF_OP_T_Q + 16].fill(0.0);
 }
 

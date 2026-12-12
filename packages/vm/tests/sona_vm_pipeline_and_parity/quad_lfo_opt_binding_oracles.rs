@@ -314,16 +314,18 @@ fn verify_quad_lfo_horn_inertia_brake_causal_fm_and_bibo_12ch() {
     bibo_w.dyn_gate.w_lfo_base = [0.4; 4];
     bibo_w.dyn_gate.w_lfo_base_ext = [0.4; 4];
     bibo_w.dyn_gate.dyn_to_out[12][0] = 100_000.0; // slot 12 <= 240_000
-    bibo_w.dyn_gate.dyn_to_out[45][0] = 0.25;
-    bibo_w.dyn_gate.dyn_to_out_lfo_ext[55][2] = 0.5;
+    bibo_w.dyn_gate.dyn_to_out[dnam_vm::control::gra::GRA_OFF_G_STRIP][0] = 0.25;
+    bibo_w.dyn_gate.dyn_to_out_lfo_ext[dnam_vm::control::gra::GRA_OFF_OP_T_Q + 4][2] = 0.5;
     bibo_w.enforce_anchor_invariant();
     let bounds = GraStageTargetBoundsF32::canonical_v4(5.0);
     let (q01_max, q23_max) = quad_lfo_q2_bounds([0.5, 0.0, 0.5, -0.5]);
     let rep_ok = audit_gra_bibo_hull_12ch_f32(&bibo_w, &bounds, q01_max, q23_max, [1.0; 4]);
     assert!(rep_ok.is_bibo_safe);
-    bibo_w.dyn_gate.dyn_to_out_lfo_ext[55][2] = 10.0; // exceeds |op_t_q| <= 4.0
+    bibo_w.dyn_gate.dyn_to_out_lfo_ext[dnam_vm::control::gra::GRA_OFF_OP_T_Q + 4][2] = 10.0; // exceeds |op_t_q| <= 4.0
     let rep_bad = audit_gra_bibo_hull_12ch_f32(&bibo_w, &bounds, q01_max, q23_max, [1.0; 4]);
-    assert!(!rep_bad.is_bibo_safe && rep_bad.violating_slots[55]);
+    assert!(
+        !rep_bad.is_bibo_safe && rep_bad.violating_slots[dnam_vm::control::gra::GRA_OFF_OP_T_Q + 4]
+    );
 }
 
 /// verify[dsp.ctrl.dispatch.per-block-svf-and-slots]
@@ -347,11 +349,11 @@ fn verify_per_block_svf_bi_phase_67_slot_harm_trem_and_live_tier() {
     gra.dyn_gate.dyn_to_out[34][2] = -1.2; // LFO 1 cos -> Block 1 SVF g
     gra.dyn_gate.dyn_to_out[37][1] = 0.4; // LFO 0 sin -> Block 0 SVF k
     gra.dyn_gate.dyn_to_out[38][3] = -0.35; // LFO 1 sin -> Block 1 SVF k
-    // Harmonic Tremolo 67-slot dynamic coupling (`g_edge[0..2]` rows 45..46, `op_t_q[0, 15]` rows 51, 66):
-    gra.dyn_gate.dyn_to_out[45][0] = 0.5;
-    gra.dyn_gate.dyn_to_out[46][0] = -0.5;
-    gra.dyn_gate.dyn_to_out_lfo_ext[51][0] = 0.75; // LFO 2 cos -> op_t_q[0]
-    gra.dyn_gate.dyn_to_out_lfo_ext[66][3] = -0.6; // LFO 3 sin -> op_t_q[15]
+    // Harmonic Tremolo 81-slot dynamic coupling (`g_strip[0..2]` rows 57..58, `op_t_q[0, 15]` rows 65, 80):
+    gra.dyn_gate.dyn_to_out[dnam_vm::control::gra::GRA_OFF_G_STRIP][0] = 0.5;
+    gra.dyn_gate.dyn_to_out[dnam_vm::control::gra::GRA_OFF_G_STRIP + 1][0] = -0.5;
+    gra.dyn_gate.dyn_to_out_lfo_ext[dnam_vm::control::gra::GRA_OFF_OP_T_Q][0] = 0.75; // LFO 2 cos -> op_t_q[0]
+    gra.dyn_gate.dyn_to_out_lfo_ext[dnam_vm::control::gra::GRA_OFF_OP_T_Q + 15][3] = -0.6; // LFO 3 sin -> op_t_q[15]
     gra.enforce_anchor_invariant();
 
     let bin = build_quad_lfo_bin(QuadLfoFixtureSpec {

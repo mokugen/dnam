@@ -11,8 +11,9 @@ use crate::math::{clamp_finite_f32, recip_nr3_pos_f32, rsqrt_nr3_f32};
 use super::entmax::GRA_MAX_M;
 use super::eval::GraWeights;
 use super::{
-    GRA_MAX_D, GRA_MAX_H, GRA_MAX_R_PADE, GRA_MAX_XI, GRA_NUM_EDGES, GRA_NUM_OP_T_MODS,
-    GRA_OUT_DELTA_DIM, PADE_DEN_MIN, STAGE_TARGET_SLOTS_COUNT, TRUST_RAD_MAX, TRUST_RAD_MIN,
+    GRA_MAX_D, GRA_MAX_H, GRA_MAX_R_PADE, GRA_MAX_XI, GRA_NUM_OP_T_MODS, GRA_NUM_STRIPS,
+    GRA_OFF_G_STRIP, GRA_OFF_OP_T_Q, GRA_OFF_SLOT31_R, GRA_OUT_DELTA_DIM, PADE_DEN_MIN,
+    STAGE_TARGET_SLOTS_COUNT, TRUST_RAD_MAX, TRUST_RAD_MIN,
 };
 
 const UPPER_SLACK_F32: f32 = 1.000_01_f32;
@@ -330,11 +331,11 @@ pub fn audit_gra_bibo_hull_12ch_f32<
             false
         } else if r < STAGE_TARGET_SLOTS_COUNT {
             t_lo >= bounds.min[r] && t_hi <= bounds.max[r]
-        } else if r == 32 {
+        } else if r == GRA_OFF_SLOT31_R {
             t_lo >= bounds.min[31] && t_hi <= bounds.max[31]
-        } else if (45..45 + GRA_NUM_EDGES).contains(&r) {
+        } else if (GRA_OFF_G_STRIP..GRA_OFF_G_STRIP + GRA_NUM_STRIPS).contains(&r) {
             t_lo >= -1.0_f32 && t_hi <= 1.0_f32
-        } else if (51..51 + GRA_NUM_OP_T_MODS).contains(&r) {
+        } else if (GRA_OFF_OP_T_Q..GRA_OFF_OP_T_Q + GRA_NUM_OP_T_MODS).contains(&r) {
             t_lo >= -4.0_f32 && t_hi <= 4.0_f32
         } else {
             t_lo >= -16.0_f32 && t_hi <= 16.0_f32
@@ -481,17 +482,21 @@ mod tests {
                 out.slot31_lr[1] >= report.total_min[32]
                     && out.slot31_lr[1] <= report.total_max[32]
             );
-            for i in 0..8 {
+            for i in 0..16 {
                 assert!(out.z_stage[i] >= report.total_min[33 + i]);
                 assert!(out.z_stage[i] <= report.total_max[33 + i]);
             }
-            for i in 0..6 {
-                assert!(out.g_edge[i] >= report.total_min[45 + i]);
-                assert!(out.g_edge[i] <= report.total_max[45 + i]);
+            for i in 0..8 {
+                assert!(out.z_head[i] >= report.total_min[49 + i]);
+                assert!(out.z_head[i] <= report.total_max[49 + i]);
+            }
+            for i in 0..8 {
+                assert!(out.g_strip[i] >= report.total_min[GRA_OFF_G_STRIP + i]);
+                assert!(out.g_strip[i] <= report.total_max[GRA_OFF_G_STRIP + i]);
             }
             for i in 0..16 {
-                assert!(out.op_t_q[i] >= report.total_min[51 + i]);
-                assert!(out.op_t_q[i] <= report.total_max[51 + i]);
+                assert!(out.op_t_q[i] >= report.total_min[GRA_OFF_OP_T_Q + i]);
+                assert!(out.op_t_q[i] <= report.total_max[GRA_OFF_OP_T_Q + i]);
             }
         }
 
@@ -510,14 +515,14 @@ mod tests {
             assert!(val >= report.total_min[i] && val <= report.total_max[i]);
         }
 
-        // Reject out-of-range prototype & dynamic excursions cleanly.
+        // Reject out-of-range prototype & dynamic excursions cleanly across all 81 rows.
         let mut bad = w;
         bad.v_proto[1][32] = 4.5;
-        bad.v_proto[1][47] = -1.25;
+        bad.v_proto[1][GRA_OFF_G_STRIP + 2] = -1.25;
         let bad_report = audit_gra_bibo_hull_f32(&bad, &bounds, q2_max, q3_max);
         assert!(!bad_report.is_bibo_safe);
         assert!(bad_report.violating_slots[32]);
-        assert!(bad_report.violating_slots[47]);
+        assert!(bad_report.violating_slots[GRA_OFF_G_STRIP + 2]);
     }
 
     /// verify[dsp.ctrl.gra.bibo-convex-hull]

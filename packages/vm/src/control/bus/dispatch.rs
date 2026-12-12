@@ -17,7 +17,8 @@ pub const ANTI_ZIPPER_SNAP_EPS: f32 = 1.0e-7;
 pub const MICRO_RAMP_FRAMES: u32 = 4;
 
 /// Computes $K_{\text{ctrl}}(f_{s,\text{vm}}) = 4 \cdot \max(2, \mathrm{round}(f_{s,\text{vm}} / 12\,000.0))$
-/// (`44.1k => 16`, `48k => 16`, `88.2k => 28`, `96k => 32`, `192k => 64`, `0 FDIV`).
+/// (`44.1k => 16`, `48k => 16`, `88.2k => 28`, `96k => 32`, `176.4k => 60`, `192k => 64`,
+/// `352.8k => 116`, `384k => 128`, `0 FDIV`).
 #[inline]
 #[must_use]
 pub fn control_stride_for_rate(sample_rate_hz: f32) -> u32 {
@@ -72,7 +73,8 @@ pub fn micro_ramp_alpha_chunk(ctrl_stride: u32) -> f32 {
 mod tests {
     use super::*;
     use crate::control::bus::state::{
-        GraRampBank, RAMP_OFF_G_EDGE, RAMP_OFF_OP_T_Q, RAMP_OFF_SLOT31_R,
+        GraRampBank, RAMP_OFF_G_STRIP, RAMP_OFF_OP_T_Q, RAMP_OFF_SLOT31_R, RAMP_OFF_Z_HEAD,
+        RAMP_OFF_Z_STAGE,
     };
     use crate::math::ScalarBackend;
 
@@ -80,46 +82,63 @@ mod tests {
     /// verify[dsp.ctrl.dispatch.micro-ramp]
     /// verify[dsp.zoh.ctrl-stride]
     #[test]
-    fn test_control_stride_4_frame_aligned_and_71_target_micro_ramp() {
+    fn test_control_stride_4_frame_aligned_and_81_target_micro_ramp() {
         assert_eq!(control_stride_for_rate(44_100.0), 16);
         assert_eq!(control_stride_for_rate(48_000.0), 16);
         assert_eq!(control_stride_for_rate(88_200.0), 28);
         assert_eq!(control_stride_for_rate(96_000.0), 32);
+        assert_eq!(control_stride_for_rate(176_400.0), 60);
         assert_eq!(control_stride_for_rate(192_000.0), 64);
+        assert_eq!(control_stride_for_rate(352_800.0), 116);
+        assert_eq!(control_stride_for_rate(384_000.0), 128);
         assert_eq!(micro_ramp_alpha_chunk(16), 0.25);
+        assert_eq!(micro_ramp_alpha_chunk(64), 0.0625);
+        assert_eq!(micro_ramp_alpha_chunk(128), 0.03125);
         assert!((control_tick_ratio(48_000.0, 48_000.0) - 1.0).abs() < 1.0e-12);
         assert!((control_tick_ratio(96_000.0, 48_000.0) - 1.0).abs() < 1.0e-12);
+        assert!((control_tick_ratio(384_000.0, 48_000.0) - 1.0).abs() < 1.0e-12);
 
         let mut bank = GraRampBank::zeroed();
         bank.target[0] = 1.0;
-        bank.target[10] = -0.75; // Un-ramped Kautz oct
-        bank.target[11] = 0.5; // Un-ramped Kautz damp
+        bank.target[10] = -0.75; // Un-ramped modal oct
+        bank.target[11] = 0.5; // Un-ramped modal damp
         bank.target[14] = 1.25; // Un-ramped Psi
         bank.target[31] = 0.8; // Slot 31 L
         bank.target[RAMP_OFF_SLOT31_R] = -0.4; // Slot 31 R
-        bank.target[RAMP_OFF_G_EDGE] = 0.6;
+        bank.target[RAMP_OFF_Z_STAGE + 15] = 0.5;
+        bank.target[RAMP_OFF_Z_HEAD + 7] = -0.25;
+        bank.target[RAMP_OFF_G_STRIP] = 0.6;
+        bank.target[RAMP_OFF_G_STRIP + 7] = -0.6;
         bank.target[RAMP_OFF_OP_T_Q + 15] = -0.8;
 
         bank.start_window_and_step_chunk0::<ScalarBackend>(0.25, 4);
-        // Un-ramped slots {10, 11, 14} snap on chunk 0!
+        // Un-ramped slots {10, 11, 14} snap on chunk 0, and alignment pad [33..36] stays zero!
         assert_eq!(bank.current[10], -0.75);
         assert_eq!(bank.current[11], 0.5);
         assert_eq!(bank.current[14], 1.25);
-        // Ramped targets step 0.25 per 4-frame microchunk (`slot 31 L/R`, `g_edge`, `op_t_q`).
+        assert_eq!(&bank.current[33..36], &[0.0, 0.0, 0.0]);
+        // Ramped targets step 0.25 per 4-frame microchunk.
         assert!((bank.current[0] - 0.25).abs() < 1.0e-6);
         assert!((bank.current[31] - 0.20).abs() < 1.0e-6);
         assert!((bank.current[RAMP_OFF_SLOT31_R] - (-0.10)).abs() < 1.0e-6);
-        assert!((bank.current[RAMP_OFF_G_EDGE] - 0.15).abs() < 1.0e-6);
+        assert!((bank.current[RAMP_OFF_Z_STAGE + 15] - 0.125).abs() < 1.0e-6);
+        assert!((bank.current[RAMP_OFF_Z_HEAD + 7] - (-0.0625)).abs() < 1.0e-6);
+        assert!((bank.current[RAMP_OFF_G_STRIP] - 0.15).abs() < 1.0e-6);
+        assert!((bank.current[RAMP_OFF_G_STRIP + 7] - (-0.15)).abs() < 1.0e-6);
         assert!((bank.current[RAMP_OFF_OP_T_Q + 15] - (-0.20)).abs() < 1.0e-6);
 
         for _ in 0..3 {
             bank.advance_chunk::<ScalarBackend>();
         }
         assert_eq!(bank.chunks_remaining, 0);
+        assert_eq!(&bank.current[33..36], &[0.0, 0.0, 0.0]);
         assert_eq!(bank.current[0], 1.0);
         assert_eq!(bank.current[31], 0.8);
         assert_eq!(bank.current[RAMP_OFF_SLOT31_R], -0.4);
-        assert_eq!(bank.current[RAMP_OFF_G_EDGE], 0.6);
+        assert_eq!(bank.current[RAMP_OFF_Z_STAGE + 15], 0.5);
+        assert_eq!(bank.current[RAMP_OFF_Z_HEAD + 7], -0.25);
+        assert_eq!(bank.current[RAMP_OFF_G_STRIP], 0.6);
+        assert_eq!(bank.current[RAMP_OFF_G_STRIP + 7], -0.6);
         assert_eq!(bank.current[RAMP_OFF_OP_T_Q + 15], -0.8);
     }
 }

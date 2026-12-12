@@ -25,38 +25,46 @@ pub use eval::{
 
 /// `32` base `stage_targets` slots (`slot 31` carries Left differential stereo AM delta).
 pub const STAGE_TARGET_SLOTS_COUNT: usize = 32;
-/// Maximum `GRA` latent dimension (`Ultra` uses `D = 16`, `Lite..Pro` use `D = 8`).
+/// Maximum `GRA` latent dimension (`D = 16` across unified `SONA v5.0` Arena 0).
 pub const GRA_MAX_D: usize = 16;
-/// Maximum `GRA` SwiGLU hidden width (`Ultra` uses `H = 16`, `Lite..Pro` use `H = 8`).
+/// Maximum `GRA` SwiGLU hidden width (`H = 16` across unified `SONA v5.0` Arena 0).
 pub const GRA_MAX_H: usize = 16;
-/// Maximum `GRA` Padé denominator group count (`Ultra` uses `R = 8`, `Lite..Pro` use `R = 4`).
+/// Maximum `GRA` Padé denominator group count (`R = 8` across unified `SONA v5.0` Arena 0).
 pub const GRA_MAX_R_PADE: usize = 8;
-/// Maximum unrotated `CP1` basis width fed into `GRA` (`<= 32`).
-pub const GRA_MAX_XI: usize = 32;
-/// Stage latent vector dimension (`z_stage[0..8]`).
-pub const GRA_Z_STAGE_DIM: usize = 8;
-/// Unrotated readout head coordinates (`z_head[4..8]`; `[0..4]` stay `SO(4)` gauge-covariant).
-pub const GRA_Z_HEAD_UNROTATED_DIM: usize = 4;
-/// Number of lower-triangular `g_edge[0..6]` inter-block routing gates.
+/// Maximum unrotated cubic Lobatto + switch basis width fed into `GRA` (`<= 64`, fail-closed).
+pub const GRA_MAX_XI: usize = 64;
+/// Stage latent vector dimension (`z_stage[0..16]`).
+pub const GRA_Z_STAGE_DIM: usize = 16;
+/// Unrotated readout head coordinates (`z_head[0..8]`, rotated externally with `W_ro_head`).
+pub const GRA_Z_HEAD_DIM: usize = 8;
+/// Legacy alias for `GRA_Z_HEAD_DIM` (`8`).
+pub const GRA_Z_HEAD_UNROTATED_DIM: usize = GRA_Z_HEAD_DIM;
+/// Number of homogeneous strip gain gates (`g_strip[0..8]`).
+pub const GRA_NUM_STRIPS: usize = 8;
+/// Legacy alias for inter-block edge count (`6` transition slice of `g_strip[0..8]`).
 pub const GRA_NUM_EDGES: usize = 6;
 /// Number of `op_t_q[0..16]` per-quad `Op-T` modulation slots.
 pub const GRA_NUM_OP_T_MODS: usize = 16;
-/// Flat `GRA` output vector length: `32 + 1 (slot31_r) + 8 (z_stage) + 4 (z_head[4..8]) + 6 (g_edge) + 16 (op_t_q) = 67`.
-pub const GRA_OUT_DELTA_DIM: usize = STAGE_TARGET_SLOTS_COUNT
-    + 1
-    + GRA_Z_STAGE_DIM
-    + GRA_Z_HEAD_UNROTATED_DIM
-    + GRA_NUM_EDGES
-    + GRA_NUM_OP_T_MODS;
-/// Legacy Stage 4 dynamic target row count (`stage_targets[0..32] + slot31_r + z_stage[0..8] = 41`).
+
+/// Flat `GRA` output offsets inside the `81`-row output vector (`ref[dsp.ctrl.dispatch.matrix]`).
+pub const GRA_OFF_STAGE_TARGETS: usize = 0;
+pub const GRA_OFF_SLOT31_R: usize = GRA_OFF_STAGE_TARGETS + STAGE_TARGET_SLOTS_COUNT;
+pub const GRA_OFF_Z_STAGE: usize = GRA_OFF_SLOT31_R + 1;
+pub const GRA_OFF_Z_HEAD: usize = GRA_OFF_Z_STAGE + GRA_Z_STAGE_DIM;
+pub const GRA_OFF_G_STRIP: usize = GRA_OFF_Z_HEAD + GRA_Z_HEAD_DIM;
+pub const GRA_OFF_OP_T_Q: usize = GRA_OFF_G_STRIP + GRA_NUM_STRIPS;
+
+/// Flat `GRA` output vector length:
+/// `32 (stage_targets) + 1 (slot31_r) + 16 (z_stage) + 8 (z_head) + 8 (g_strip) + 16 (op_t_q) = 81`.
+pub const GRA_OUT_DELTA_DIM: usize = GRA_OFF_OP_T_Q + GRA_NUM_OP_T_MODS;
+/// Legacy Stage 4 dynamic target row count (`stage_targets[0..32] + slot31_r + z_stage[0..16] = 49`).
 pub const GRA_LEGACY_DYN_WIRE_SLOTS: usize = STAGE_TARGET_SLOTS_COUNT + 1 + GRA_Z_STAGE_DIM;
-/// Wire-active Stage 4 dynamic target row count across the full `67`-delta vector
-/// (`stage_targets[0..32] + slot31_r + z_stage[0..8] + z_head[4..8] + g_edge[0..6] + op_t_q[0..16] = 67`).
+/// Wire-active Stage 4 dynamic target row count across the full `81`-delta vector.
 pub const GRA_DYN_WIRE_SLOTS: usize = GRA_OUT_DELTA_DIM;
-/// Full micro-ramp target vector length (`67` GRA deltas + `4` `SO(4)` `z_head[0..4]` = `71`).
-pub const GRA_RAMP_VEC_LEN: usize = GRA_OUT_DELTA_DIM + 4;
-/// `16`-byte aligned micro-ramp storage lane count (`72` floats = `18 x 4` SIMD lanes).
-pub const GRA_RAMP_ALIGNED_LEN: usize = 72;
+/// Active micro-ramped target count (`81` targets packed with `3` alignment pad floats after `slot31_r`).
+pub const GRA_RAMP_VEC_LEN: usize = GRA_OUT_DELTA_DIM;
+/// `16`-byte aligned micro-ramp storage lane count (`84` floats = `21 x 4` SIMD lanes).
+pub const GRA_RAMP_ALIGNED_LEN: usize = 84;
 
 pub const PADE_DEN_MIN: f32 = -0.75;
 pub const PADE_DEN_MAX: f32 = 7.0;
@@ -65,11 +73,17 @@ pub const TRUST_RAD_MAX: f32 = 16.0;
 pub const ANCHOR_MARGIN_MIN: f32 = 1.0;
 pub const ANCHOR_MARGIN_MAX: f32 = 16.0;
 
-const _: () = assert!(GRA_OUT_DELTA_DIM == 67);
-const _: () = assert!(GRA_LEGACY_DYN_WIRE_SLOTS == 41);
-const _: () = assert!(GRA_DYN_WIRE_SLOTS == 67);
-const _: () = assert!(GRA_RAMP_VEC_LEN == 71);
-const _: () = assert!(GRA_RAMP_ALIGNED_LEN == 72 && GRA_RAMP_ALIGNED_LEN.is_multiple_of(4));
+const _: () = assert!(GRA_MAX_XI == 64);
+const _: () = assert!(GRA_OFF_SLOT31_R == 32);
+const _: () = assert!(GRA_OFF_Z_STAGE == 33);
+const _: () = assert!(GRA_OFF_Z_HEAD == 49);
+const _: () = assert!(GRA_OFF_G_STRIP == 57);
+const _: () = assert!(GRA_OFF_OP_T_Q == 65);
+const _: () = assert!(GRA_OUT_DELTA_DIM == 81);
+const _: () = assert!(GRA_LEGACY_DYN_WIRE_SLOTS == 49);
+const _: () = assert!(GRA_DYN_WIRE_SLOTS == 81);
+const _: () = assert!(GRA_RAMP_VEC_LEN == 81);
+const _: () = assert!(GRA_RAMP_ALIGNED_LEN == 84 && GRA_RAMP_ALIGNED_LEN.is_multiple_of(4));
 const _: () = assert!(1.0_f32 + PADE_DEN_MIN >= 0.25_f32);
 
 /// Tier-matched `ControlBus v4 (GRA)` capacity profile.

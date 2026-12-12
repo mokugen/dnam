@@ -16,8 +16,8 @@ use crate::control::ControlClampDescriptor;
 use crate::control::cp1::Cp1ContributorSlot;
 use crate::control::exact_int::ExactIntFactorAccumulator;
 use crate::control::gra::{
-    GRA_NUM_EDGES, GRA_NUM_OP_T_MODS, GRA_RAMP_ALIGNED_LEN, GRA_RAMP_VEC_LEN, GRA_Z_STAGE_DIM,
-    GraBaseWeights, GraStaticCache, GraUltraWeights, eval_slot31_stereo_am_gains,
+    GRA_NUM_EDGES, GRA_NUM_OP_T_MODS, GRA_NUM_STRIPS, GRA_RAMP_ALIGNED_LEN, GRA_Z_HEAD_DIM,
+    GRA_Z_STAGE_DIM, GraBaseWeights, GraStaticCache, GraUltraWeights, eval_slot31_stereo_am_gains,
 };
 use crate::control::tempo::{
     CANONICAL_SUBDIV_QUARTER_IDX, OrderedClockPulseTracker, TransportJumpPolicy,
@@ -28,16 +28,27 @@ use crate::types::{ColdBuf, Tier, VmError};
 
 use super::dispatch::STAGE_TARGET_SLOTS;
 
-/// Packed slice layout for the `71`-target `4`-frame micro-ramp vector inside [`GraRampBank`].
+/// Packed SIMD-aligned slice layout for the `81`-target (`84`-float = `21 x Vec4`)
+/// `4`-frame micro-ramp vector inside [`GraRampBank`]:
+/// `stage_targets[0..32]`, `slot31_r` (`32`) + `3` zero pad floats (`33..36`),
+/// `z_stage[0..16]` (`36..52`), `z_head[0..8]` (`52..60`), `g_strip[0..8]` (`60..68`),
+/// and `op_t_q[0..16]` (`68..84`).
 pub const RAMP_OFF_STAGE_TARGETS: usize = 0;
 pub const RAMP_OFF_SLOT31_R: usize = 32;
-pub const RAMP_OFF_Z_STAGE: usize = 33;
-pub const RAMP_OFF_Z_HEAD: usize = 41;
-pub const RAMP_OFF_G_EDGE: usize = 49;
-pub const RAMP_OFF_OP_T_Q: usize = 55;
+pub const RAMP_OFF_SLOT31_PAD: usize = 33;
+pub const RAMP_OFF_Z_STAGE: usize = 36;
+pub const RAMP_OFF_Z_HEAD: usize = 52;
+pub const RAMP_OFF_G_STRIP: usize = 60;
+/// Transition alias for [`RAMP_OFF_G_STRIP`].
+pub const RAMP_OFF_G_EDGE: usize = RAMP_OFF_G_STRIP;
+pub const RAMP_OFF_OP_T_Q: usize = 68;
 
-const _: () = assert!(RAMP_OFF_OP_T_Q + GRA_NUM_OP_T_MODS == GRA_RAMP_VEC_LEN);
-const _: () = assert!(GRA_RAMP_ALIGNED_LEN == 72);
+const _: () = assert!(RAMP_OFF_Z_STAGE.is_multiple_of(4));
+const _: () = assert!(RAMP_OFF_Z_HEAD == RAMP_OFF_Z_STAGE + GRA_Z_STAGE_DIM);
+const _: () = assert!(RAMP_OFF_G_STRIP == RAMP_OFF_Z_HEAD + GRA_Z_HEAD_DIM);
+const _: () = assert!(RAMP_OFF_OP_T_Q == RAMP_OFF_G_STRIP + GRA_NUM_STRIPS);
+const _: () = assert!(RAMP_OFF_OP_T_Q + GRA_NUM_OP_T_MODS == GRA_RAMP_ALIGNED_LEN);
+const _: () = assert!(GRA_RAMP_ALIGNED_LEN == 84);
 
 /// Pure-binary `"TSYN"` table backing (`ReadOnly` zero-alloc slice or mutable scratch storage).
 #[derive(Debug)]
@@ -253,9 +264,11 @@ impl GraRampBank {
             self.delta[slot] = 0.0;
             self.current[slot] = self.target[slot];
         }
-        self.target[GRA_RAMP_VEC_LEN] = 0.0;
-        self.current[GRA_RAMP_VEC_LEN] = 0.0;
-        self.delta[GRA_RAMP_VEC_LEN] = 0.0;
+        for pad in RAMP_OFF_SLOT31_PAD..RAMP_OFF_Z_STAGE {
+            self.target[pad] = 0.0;
+            self.current[pad] = 0.0;
+            self.delta[pad] = 0.0;
+        }
 
         self.chunks_remaining = total_chunks.max(1);
         self.advance_chunk::<B>();
@@ -269,6 +282,7 @@ impl GraRampBank {
         self.chunks_remaining -= 1;
         if self.chunks_remaining == 0 {
             self.current = self.target;
+            self.current[RAMP_OFF_SLOT31_PAD..RAMP_OFF_Z_STAGE].fill(0.0);
             return;
         }
         let (cur_quads, _) = self.current.as_chunks_mut::<4>();
@@ -278,10 +292,10 @@ impl GraRampBank {
             let d = B::Vec4::load(delta_q);
             cur.add(d).store(cur_q);
         }
-        self.current[GRA_RAMP_VEC_LEN] = 0.0;
+        self.current[RAMP_OFF_SLOT31_PAD..RAMP_OFF_Z_STAGE].fill(0.0);
     }
 
-    /// Returns current ramped `z_stage[0..8]` (`[f32; 8]`).
+    /// Returns current ramped `z_stage[0..16]` (`[f32; 16]`).
     #[inline]
     #[must_use]
     pub fn current_z_stage(&self) -> [f32; GRA_Z_STAGE_DIM] {
@@ -290,24 +304,34 @@ impl GraRampBank {
         out
     }
 
-    /// Returns current ramped `z_head[0..8]` (`[0..4]` `SO(4)` + `[4..8]` unrotated `GRA`).
+    /// Returns current ramped `z_head[0..8]` (unrotated `GRA` readout coordinates).
     #[inline]
     #[must_use]
-    pub fn current_z_head(&self) -> [f32; 8] {
-        let mut out = [0.0_f32; 8];
-        out.copy_from_slice(&self.current[RAMP_OFF_Z_HEAD..RAMP_OFF_Z_HEAD + 8]);
+    pub fn current_z_head(&self) -> [f32; GRA_Z_HEAD_DIM] {
+        let mut out = [0.0_f32; GRA_Z_HEAD_DIM];
+        out.copy_from_slice(&self.current[RAMP_OFF_Z_HEAD..RAMP_OFF_Z_HEAD + GRA_Z_HEAD_DIM]);
         out
     }
 
-    /// Returns current ramped effective `g_edge[0..6]` (`clamp(1.0 + delta, 0.0, 2.0)`).
+    /// Returns current ramped effective `g_strip[0..8]` (`clamp(1.0 + delta, 0.0, 2.0)`).
+    #[inline]
+    #[must_use]
+    pub fn current_g_strip_eff(&self) -> [f32; GRA_NUM_STRIPS] {
+        let mut out = [1.0_f32; GRA_NUM_STRIPS];
+        for (i, dst) in out.iter_mut().enumerate() {
+            *dst = clamp_finite_f32(1.0_f32 + self.current[RAMP_OFF_G_STRIP + i], 0.0, 2.0, 1.0);
+        }
+        out
+    }
+
+    /// Returns the first `6` entries of `g_strip_eff` for transition callers.
     #[inline]
     #[must_use]
     pub fn current_g_edge_eff(&self) -> [f32; GRA_NUM_EDGES] {
-        let mut out = [1.0_f32; GRA_NUM_EDGES];
-        for (i, dst) in out.iter_mut().enumerate() {
-            *dst = clamp_finite_f32(1.0_f32 + self.current[RAMP_OFF_G_EDGE + i], 0.0, 2.0, 1.0);
-        }
-        out
+        let strips = self.current_g_strip_eff();
+        [
+            strips[0], strips[1], strips[2], strips[3], strips[4], strips[5],
+        ]
     }
 
     /// Returns current ramped `op_t_q[0..16]`.

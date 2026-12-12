@@ -53,9 +53,9 @@ fn build_gra_fixture_bin(include_ultra: bool, with_tsyn: bool) -> Vec<u8> {
     base_gra.v_proto[1][14] = 0.6; // unramped psi
     base_gra.v_proto[1][31] = 1.0; // slot 31 L (+1 oct = 2x)
     base_gra.v_proto[1][32] = -1.0; // slot 31 R (-1 oct = 0.5x)
-    base_gra.v_proto[1][45] = 0.5; // g_edge[0] (+0.5 -> 1.5)
-    base_gra.v_proto[1][51] = -0.4; // op_t_q[0] (quad 0 delay oct)
-    base_gra.v_proto[1][52] = 0.2; // op_t_q[1] (quad 0 g_loop delta)
+    base_gra.v_proto[1][dnam_vm::control::gra::GRA_OFF_G_STRIP] = 0.5; // g_strip[0] (+0.5 -> 1.5)
+    base_gra.v_proto[1][dnam_vm::control::gra::GRA_OFF_OP_T_Q] = -0.4; // op_t_q[0] (quad 0 delay oct)
+    base_gra.v_proto[1][dnam_vm::control::gra::GRA_OFF_OP_T_Q + 1] = 0.2; // op_t_q[1] (quad 0 g_loop delta)
     base_gra.enforce_anchor_invariant();
 
     let mut ultra_gra = GraUltraWeights::zeros(GraTierProfile::Ultra);

@@ -315,8 +315,8 @@ pub(crate) fn update_env_states(env_states: &mut [f32; 4], sensory_env: Option<[
     }
 }
 
-/// Extracts the unrotated `CP1` centered basis vector `xi` (`<= 32`, exact `+0.0` at
-/// `StarCenter`) isolated from `SO(4)` rotated `z_head[0..4]` for `ControlBus v4 (GRA)`.
+/// Extracts the unrotated cubic Lobatto + switch basis vector `xi` (`<= 64`, exact `+0.0` at
+/// `StarCenter`) for `ControlBus` `GRA` evaluation (`deg = min(lobatto_degree, 3)`).
 pub(crate) fn fill_unrotated_xi_basis(
     descriptors: &[ControlClampDescriptor],
     norm_vals: &[f32],
@@ -335,7 +335,7 @@ pub(crate) fn fill_unrotated_xi_basis(
                 .copied()
                 .unwrap_or(desc.anchor_nodes_norm[0]);
             let lob = desc.eval_lobatto_basis(u);
-            let deg = usize::from(desc.lobatto_degree).min(2);
+            let deg = usize::from(desc.lobatto_degree).min(3);
             for &val in lob.iter().take(deg) {
                 if len >= GRA_MAX_XI {
                     break;
@@ -508,5 +508,32 @@ mod tests {
             },
         );
         assert!(zh[0].is_finite() && zhu[0].is_finite());
+    }
+
+    #[test]
+    fn test_fill_unrotated_xi_basis_preserves_cubic_lobatto_and_16_controls_up_to_64() {
+        let descs = [ControlClampDescriptor::range(0.0, 1.0, 0.5, 3, [0.0, -0.5, 0.5]); 16];
+        assert_eq!(ControlClampDescriptor::total_xi_dim(&descs).unwrap(), 48);
+        let norm_vals = [0.75_f32; 16];
+        let sw = [0_u8; 16];
+        let mut xi = [0.0_f32; GRA_MAX_XI];
+        let len = fill_unrotated_xi_basis(&descs, &norm_vals, &sw, &mut xi);
+        assert_eq!(len, 48);
+        let expected = descs[0].eval_lobatto_basis(0.75);
+        for k in 0..16 {
+            assert_eq!(xi[k * 3], expected[0]);
+            assert_eq!(xi[k * 3 + 1], expected[1]);
+            assert_eq!(xi[k * 3 + 2], expected[2]);
+            assert!(
+                xi[k * 3 + 2].abs() > 0.0,
+                "cubic Lobatto lane must not truncate"
+            );
+        }
+        // 5 switches of 16 options (15 active non-default each) => 75 > 64 fails closed.
+        let wide_switches = [ControlClampDescriptor::switch(16, 0xFFFF, 0); 5];
+        assert_eq!(
+            ControlClampDescriptor::total_xi_dim(&wide_switches),
+            Err(crate::types::VmError::InvalidControlDescriptor)
+        );
     }
 }

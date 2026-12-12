@@ -358,6 +358,64 @@ impl ControlClampDescriptor {
         (clamped, u_norm, was_clamped)
     }
 
+    /// Returns the number of unrotated basis coordinates contributed by this descriptor
+    /// (`deg = min(lobatto_degree, 3)` for range controls, active non-default options for switches).
+    #[inline]
+    #[must_use]
+    pub fn basis_dim(&self) -> usize {
+        if self.ctrl_kind == 0 {
+            let deg = self.lobatto_degree as usize;
+            if deg > 3 { 3 } else { deg }
+        } else if self.ctrl_kind == 1 {
+            let def_opt = self.default_switch_option();
+            let max_opt = if self.lobatto_degree > 15 {
+                15
+            } else {
+                self.lobatto_degree
+            };
+            let mut count = 0_usize;
+            let mut opt = 0_u8;
+            while opt <= max_opt {
+                if opt != def_opt && (self.active_options_mask & (1_u16 << opt)) != 0 {
+                    count += 1;
+                }
+                opt += 1;
+            }
+            count
+        } else {
+            0
+        }
+    }
+
+    /// Computes total unrotated `GRA` basis width across `descriptors`, failing closed with
+    /// [`crate::types::VmError::InvalidControlDescriptor`] when `xi_dim > GRA_MAX_XI` (`64`).
+    pub fn total_xi_dim(descriptors: &[Self]) -> Result<usize, crate::types::VmError> {
+        let mut total = 0_usize;
+        for desc in descriptors {
+            total += desc.basis_dim();
+            if total > crate::control::gra::GRA_MAX_XI {
+                return Err(crate::types::VmError::InvalidControlDescriptor);
+            }
+        }
+        Ok(total)
+    }
+
+    /// Computes total unrotated `GRA` basis width directly from wire descriptors, failing closed
+    /// when `xi_dim > GRA_MAX_XI` (`64`).
+    pub fn total_wire_xi_dim(
+        descriptors: &[ControlClampDescriptorWire],
+    ) -> Result<usize, crate::types::VmError> {
+        let mut total = 0_usize;
+        for w in descriptors {
+            let desc = Self::from_wire(w);
+            total += desc.basis_dim();
+            if total > crate::control::gra::GRA_MAX_XI {
+                return Err(crate::types::VmError::InvalidControlDescriptor);
+            }
+        }
+        Ok(total)
+    }
+
     /// Evaluates the Node-Anchored Newton/Lobatto polynomial basis (`ref[dsp.ctrl.basis.lobatto]`).
     #[inline]
     pub fn eval_lobatto_basis(&self, u_p: f32) -> [f32; 3] {

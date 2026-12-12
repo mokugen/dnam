@@ -6,9 +6,10 @@
 use crate::math::clamp_finite_f32;
 
 use super::super::{
-    ANCHOR_MARGIN_MAX, ANCHOR_MARGIN_MIN, GRA_MAX_D, GRA_MAX_XI, GRA_NUM_EDGES, GRA_NUM_OP_T_MODS,
-    GRA_OUT_DELTA_DIM, GRA_Z_HEAD_UNROTATED_DIM, GRA_Z_STAGE_DIM, GraTierProfile,
-    STAGE_TARGET_SLOTS_COUNT, TRUST_RAD_MAX, TRUST_RAD_MIN,
+    ANCHOR_MARGIN_MAX, ANCHOR_MARGIN_MIN, GRA_MAX_D, GRA_MAX_XI, GRA_NUM_OP_T_MODS, GRA_NUM_STRIPS,
+    GRA_OFF_G_STRIP, GRA_OFF_OP_T_Q, GRA_OFF_SLOT31_R, GRA_OFF_Z_HEAD, GRA_OFF_Z_STAGE,
+    GRA_OUT_DELTA_DIM, GRA_Z_HEAD_DIM, GRA_Z_STAGE_DIM, GraTierProfile, STAGE_TARGET_SLOTS_COUNT,
+    TRUST_RAD_MAX, TRUST_RAD_MIN,
 };
 
 /// Bilinear dynamic/inertia gate weights (`Stage 4`) stored cleanly without heap allocation.
@@ -279,37 +280,41 @@ impl GraStaticCache {
     }
 }
 
-/// Unpacked `67`-delta `GRA` forward output + next LFO rate state (`binary32`).
+/// Unpacked `81`-delta `GRA` forward output + next LFO rate state (`binary32`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GraOutputsF32 {
     pub stage_targets: [f32; STAGE_TARGET_SLOTS_COUNT],
     pub slot31_lr: [f32; 2],
     pub z_stage: [f32; GRA_Z_STAGE_DIM],
-    pub z_head_4_8: [f32; GRA_Z_HEAD_UNROTATED_DIM],
-    pub g_edge: [f32; GRA_NUM_EDGES],
+    pub z_head: [f32; GRA_Z_HEAD_DIM],
+    pub g_strip: [f32; GRA_NUM_STRIPS],
     pub op_t_q: [f32; GRA_NUM_OP_T_MODS],
     pub lfo_rate_next: f32,
 }
 
 impl GraOutputsF32 {
-    /// Unpacks a flat `67`-delta slice (`[stage_targets(32), slot31_r(1), z_stage(8),
-    /// z_head[4..8](4), g_edge(6), op_t_q(16)]`) into typed output slices.
+    /// Unpacks a flat `81`-delta slice (`[stage_targets(32), slot31_r(1), z_stage(16),
+    /// z_head(8), g_strip(8), op_t_q(16)]`) into typed output slices.
     #[must_use]
     pub fn from_flat(flat: &[f32; GRA_OUT_DELTA_DIM], lfo_rate_next: f32) -> Self {
         let mut out = Self {
             stage_targets: [0.0; STAGE_TARGET_SLOTS_COUNT],
-            slot31_lr: [flat[31], flat[32]],
+            slot31_lr: [flat[31], flat[GRA_OFF_SLOT31_R]],
             z_stage: [0.0; GRA_Z_STAGE_DIM],
-            z_head_4_8: [0.0; GRA_Z_HEAD_UNROTATED_DIM],
-            g_edge: [0.0; GRA_NUM_EDGES],
+            z_head: [0.0; GRA_Z_HEAD_DIM],
+            g_strip: [0.0; GRA_NUM_STRIPS],
             op_t_q: [0.0; GRA_NUM_OP_T_MODS],
             lfo_rate_next,
         };
         out.stage_targets.copy_from_slice(&flat[0..32]);
-        out.z_stage.copy_from_slice(&flat[33..41]);
-        out.z_head_4_8.copy_from_slice(&flat[41..45]);
-        out.g_edge.copy_from_slice(&flat[45..51]);
-        out.op_t_q.copy_from_slice(&flat[51..67]);
+        out.z_stage
+            .copy_from_slice(&flat[GRA_OFF_Z_STAGE..GRA_OFF_Z_STAGE + GRA_Z_STAGE_DIM]);
+        out.z_head
+            .copy_from_slice(&flat[GRA_OFF_Z_HEAD..GRA_OFF_Z_HEAD + GRA_Z_HEAD_DIM]);
+        out.g_strip
+            .copy_from_slice(&flat[GRA_OFF_G_STRIP..GRA_OFF_G_STRIP + GRA_NUM_STRIPS]);
+        out.op_t_q
+            .copy_from_slice(&flat[GRA_OFF_OP_T_Q..GRA_OFF_OP_T_Q + GRA_NUM_OP_T_MODS]);
         out
     }
 }

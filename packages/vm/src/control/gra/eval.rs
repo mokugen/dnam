@@ -492,10 +492,10 @@ mod tests {
             for v in out_star.z_stage {
                 assert_eq!(v.to_bits(), 0);
             }
-            for v in out_star.z_head_4_8 {
+            for v in out_star.z_head {
                 assert_eq!(v.to_bits(), 0);
             }
-            for v in out_star.g_edge {
+            for v in out_star.g_strip {
                 assert_eq!(v.to_bits(), 0);
             }
             for v in out_star.op_t_q {
@@ -548,10 +548,10 @@ mod tests {
             got_flat[0..32].copy_from_slice(&got.stage_targets);
             got_flat[31] = got.slot31_lr[0];
             got_flat[32] = got.slot31_lr[1];
-            got_flat[33..41].copy_from_slice(&got.z_stage);
-            got_flat[41..45].copy_from_slice(&got.z_head_4_8);
-            got_flat[45..51].copy_from_slice(&got.g_edge);
-            got_flat[51..67].copy_from_slice(&got.op_t_q);
+            got_flat[33..49].copy_from_slice(&got.z_stage);
+            got_flat[49..57].copy_from_slice(&got.z_head);
+            got_flat[57..65].copy_from_slice(&got.g_strip);
+            got_flat[65..81].copy_from_slice(&got.op_t_q);
             for i in 0..GRA_OUT_DELTA_DIM {
                 prop_assert!((f64::from(got_flat[i]) - exp_flat[i]).abs() < 2.0e-5, "lane {i}");
             }
@@ -580,10 +580,10 @@ mod tests {
             got_flat[0..32].copy_from_slice(&got.stage_targets);
             got_flat[31] = got.slot31_lr[0];
             got_flat[32] = got.slot31_lr[1];
-            got_flat[33..41].copy_from_slice(&got.z_stage);
-            got_flat[41..45].copy_from_slice(&got.z_head_4_8);
-            got_flat[45..51].copy_from_slice(&got.g_edge);
-            got_flat[51..67].copy_from_slice(&got.op_t_q);
+            got_flat[33..49].copy_from_slice(&got.z_stage);
+            got_flat[49..57].copy_from_slice(&got.z_head);
+            got_flat[57..65].copy_from_slice(&got.g_strip);
+            got_flat[65..81].copy_from_slice(&got.op_t_q);
             for i in 0..GRA_OUT_DELTA_DIM {
                 assert!(
                     (f64::from(got_flat[i]) - exp_flat[i]).abs() < 1.0e-5,

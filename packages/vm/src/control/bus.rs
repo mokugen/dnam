@@ -472,15 +472,24 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
         ]
     }
 
-    /// Returns the active `4`-frame micro-ramped `8`-D stage sensitivity vector `z_stage[0..8]`.
+    /// Returns the active `4`-frame micro-ramped `16`-D stage sensitivity vector `z_stage[0..16]`.
     #[inline]
     #[must_use]
-    pub fn current_z_stage(&self) -> [f32; 8] {
+    pub fn current_z_stage_16(&self) -> [f32; 16] {
         self.ramp_bank.current_z_stage()
     }
 
-    /// Returns the active micro-ramped `8`-D readout head coordinates (`[0..4]` `SO(4)` rotated,
-    /// `[4..8]` unrotated `GRA`).
+    /// Returns the leading `8` entries of `current_z_stage_16` for transition callers.
+    #[inline]
+    #[must_use]
+    pub fn current_z_stage(&self) -> [f32; 8] {
+        let z16 = self.ramp_bank.current_z_stage();
+        [
+            z16[0], z16[1], z16[2], z16[3], z16[4], z16[5], z16[6], z16[7],
+        ]
+    }
+
+    /// Returns the active micro-ramped `8`-D readout head coordinates (`z_head[0..8]`).
     #[inline]
     #[must_use]
     pub fn z_head_full(&self) -> [f32; 8] {
@@ -494,7 +503,14 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
         self.ramp_bank.current_slot31_lr_gains()
     }
 
-    /// Returns active micro-ramped `6`-edge routing gate gains `g_edge_eff[0..6]`.
+    /// Returns active micro-ramped `8`-strip gain gates `g_strip_eff[0..8]`.
+    #[inline]
+    #[must_use]
+    pub fn g_strip_eff(&self) -> [f32; 8] {
+        self.ramp_bank.current_g_strip_eff()
+    }
+
+    /// Returns the leading `6` entries of `g_strip_eff` for transition callers.
     #[inline]
     #[must_use]
     pub fn g_edge_eff(&self) -> [f32; 6] {
@@ -551,7 +567,7 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
         }
         let p = self.num_controls;
         let is_ultra = self.tier == Tier::Ultra;
-        let mut xi = [0.0_f32; 32];
+        let mut xi = [0.0_f32; crate::control::gra::GRA_MAX_XI];
         if p > 0 {
             crate::control::ControlClampDescriptor::clamp_and_normalize_all(
                 &self.backing.descriptors[..p],
@@ -679,8 +695,8 @@ mod tests {
         base_gra.v_proto[1][0] = 0.5;
         base_gra.v_proto[1][31] = 0.25;
         base_gra.v_proto[1][32] = -0.25;
-        base_gra.v_proto[1][45] = 0.4;
-        base_gra.v_proto[1][51] = -0.6;
+        base_gra.v_proto[1][crate::control::gra::GRA_OFF_G_STRIP] = 0.4;
+        base_gra.v_proto[1][crate::control::gra::GRA_OFF_OP_T_Q] = -0.6;
         base_gra.enforce_anchor_invariant();
 
         let mut gra_stream = [0_u8; 4_096];

@@ -134,7 +134,7 @@ pub(crate) fn hoist_core_quads_and_readouts_inline<B: GraphBackend>(slab: &mut S
     }
 
     if svf_gk_dirty {
-        let dims = slab.lite.tier.stage_latent_dim();
+        let dims = slab.lite.tier.stage_latent_dim().min(8);
         let cold = slab.cold_mut();
         let svf_g_base = eval_svf_g_oct(t[0], &cold.stage_latent_mods_fp16[8..16], &z, dims);
         let svf_k_base = eval_svf_k_delta(t[1], &cold.stage_latent_mods_fp16[16..24], &z, dims);
@@ -233,7 +233,7 @@ fn step_control_tick_3khz_inner<B: GraphBackend>(
 ) {
     let t = slab.cold().latched_stage_params;
     let z = slab.cold().latched_z_stage;
-    let dims = slab.lite.tier.stage_latent_dim();
+    let dims = slab.lite.tier.stage_latent_dim().min(8);
     let [_, _, k_oct, k_damp, tank_psi_delta] =
         eval_global_stage_mods(&slab.cold().stage_latent_mods_fp16, &t, &z, dims);
 
