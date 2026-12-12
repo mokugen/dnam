@@ -15,7 +15,7 @@ use arena_builder::{build_sona_container_from_header_options, build_sona_header}
 use dnam_engine::container::DnamContainerView;
 use dnam_engine::engine::EngineBackend;
 use dnam_engine::memory::{AlignedBuffer, CacheLine64};
-use dnam_engine::provenance::DefaultCryptoProvider;
+use dnam_engine::provenance::{DefaultCryptoProvider, synthesize_dnam_preview};
 use dnam_engine::schema::{PresetDef, TempoSubdivision};
 use dnam_engine::{DnamEngine, FtzDazGuard, Tier, extract_dnam_bin};
 use dnam_vm::graph::SonaHotSlab;
@@ -249,6 +249,19 @@ fn main() {
         }
         let load_us = (t_load.elapsed().as_nanos() as f64) / (iters as f64 * 1000.0);
 
+        let prev_seed = [0x3C_u8; 32];
+        let prev_iters = 500;
+        let _warmup = synthesize_dnam_preview(container_full.as_bytes(), &prev_seed).unwrap();
+        let t_prev = Instant::now();
+        for i in 0..prev_iters {
+            let mut s = prev_seed;
+            s[0] = i as u8;
+            let prev = synthesize_dnam_preview(black_box(container_full.as_bytes()), black_box(&s))
+                .unwrap();
+            black_box(prev.len());
+        }
+        let prev_us = (t_prev.elapsed().as_nanos() as f64) / (prev_iters as f64 * 1000.0);
+
         println!(
             "=========================================================================================="
         );
@@ -256,6 +269,9 @@ fn main() {
             " DNAM Real-Time SIMD Engine Telemetry Benchmark (48 kHz Stereo, 128-Sample Blocks)"
         );
         println!(" #![no_std] Container Load + CRC32C Verification: {load_us:.2} us");
+        println!(
+            " Stage-Fused .dnam-prev Arena 0 Synthesis:        {prev_us:.2} us (budget < 100.00 us)"
+        );
         println!(
             "=========================================================================================="
         );

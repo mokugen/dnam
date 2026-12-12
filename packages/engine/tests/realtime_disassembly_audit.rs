@@ -36,6 +36,7 @@ const RT_ROOT_EXACT_OR_SUBSTRS: &[&str] = &[
     "DnamHostHandle>::render_offline_bounce_with_options",
     "ParallelAlignLine>::configure",
     "PreviewGuardState>::process_block_in_place",
+    "PreviewGuardState>::process_block_with_input_in_place",
     "PreviewGuardState>::reset",
     "ControlConsumer>::drain_into_tracking_bounce",
     "dnam_engine_process_block",
@@ -60,10 +61,13 @@ const RT_ROOT_EXACT_OR_SUBSTRS: &[&str] = &[
     "DynamicSonaVm>::",
     "ControlBus",
     "step_control_tick_3khz_default",
-    "sona_graph_eval_core_quads_default",
-    "sona_graph_convolver_chunk_default",
+    "sona_graph_step_strip_v5_default",
+    "sona_graph_l_modal_step_default",
+    "sona_graph_sparse_er_step_default",
+    "sona_graph_pooled_p_step_default",
     "sona_graph_transport_top_default",
     "sona_graph_transport_end_default",
+    "sona_graph_t1_plus_step_default",
 ];
 
 fn is_realtime_root_symbol(sym: &str) -> bool {
@@ -453,6 +457,7 @@ fn test_release_disassembly_zero_pipeline_stalls_and_nondeterministic_calls() {
         "HostShellPatchbay>::configure_parallel_alignment",
         "ParallelAlignLine>::configure",
         "PreviewGuardState>::process_block_in_place",
+        "PreviewGuardState>::process_block_with_input_in_place",
     ] {
         let found = rt_closure.iter().any(|k| {
             k.starts_with("engine::")
@@ -468,19 +473,22 @@ fn test_release_disassembly_zero_pipeline_stalls_and_nondeterministic_calls() {
 
     for required_vm_sym in [
         "sona_vm_process_block_default",
+        "sona_vm_process_tick16_default",
         "sona_vm_step_frame_default",
         "sona_vm_step_control_tick_default",
         "sona_vm_apply_tempo_bpm_with_subdiv_default",
         "sona_vm_sync_transport_beat_phase_default",
         "step_frame_sona",
         "process_block_sona",
-        "sona_graph_eval_core_quads_default",
-        "sona_graph_convolver_chunk_default",
+        "sona_graph_step_strip_v5_default",
+        "sona_graph_l_modal_step_default",
+        "sona_graph_sparse_er_step_default",
+        "sona_graph_pooled_p_step_default",
         "sona_graph_transport_top_default",
         "sona_graph_transport_end_default",
-        "sona_graph_sensory_step_default",
         "sona_graph_op_n_pre_step_default",
         "sona_graph_dispatch_transport_3khz_default",
+        "sona_graph_t1_plus_step_default",
         "step_control_tick_3khz_default",
     ] {
         let found = rt_closure.iter().any(|k| {
