@@ -10,6 +10,7 @@ pub mod dyn_d_adjoint;
 pub mod mix_m;
 pub mod runner;
 pub mod shape_s;
+pub mod strip_adjoint;
 
 pub use dyn_d::{
     DYN_D_SAFETY_RAIL, DynDParams4, MAX_DYN_D_B_DYN, MAX_DYN_D_BETA, MAX_DYN_D_CARRIER,
@@ -39,3 +40,4 @@ pub use shape_s::{
     eval_shape_s_step_adjoint, step_shape_s_master4x_stereo8, step_shape_s_master4x_vec4,
     step_shape_s_stereo8, step_shape_s_vec4,
 };
+pub use strip_adjoint::{StripV5StepGrads, eval_strip_v5_step_adjoint_stereo8};
