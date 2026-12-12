@@ -1,10 +1,16 @@
 //! Unified runtime-dispatched [`TrainRunner`] (`Wgpu` with automatic `< 1 ms` startup probe +
 //! fallback to deterministic SIMD [`CpuRunner`]) and kernel I/O bundle types (`types`).
 
+pub mod parallel;
 pub mod types;
 
 use core::fmt;
 
+pub use parallel::{
+    ParallelRunnerConfig, ShardRange, deterministic_map_ordered, deterministic_map_reduce,
+    execute_indexed_slice, partition_canonical_shards, reduce_f64_grads_canonical,
+    reduce_indexed_slices_canonical, reduce_wide192_slices_canonical,
+};
 pub use types::{
     InnerOptInput, InnerOptOutput, OzakiGramInput, OzakiGramOutput, OzakiSplit64Output,
 };

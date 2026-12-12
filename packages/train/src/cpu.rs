@@ -24,10 +24,10 @@ pub(crate) fn inner_quad_threads_allowed() -> bool {
 }
 
 /// RAII guard suppressing nested inner worker thread spawns while an outer parallel scope runs.
-#[cfg(all(not(target_arch = "wasm32"), test))]
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct ParallelTierGuard;
 
-#[cfg(all(not(target_arch = "wasm32"), test))]
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for ParallelTierGuard {
     fn drop(&mut self) {
         PARALLEL_OUTER_DEPTH.fetch_sub(1, Ordering::Relaxed);
@@ -35,7 +35,7 @@ impl Drop for ParallelTierGuard {
 }
 
 /// Enters an outer parallel scope, preventing inner Ozaki/strip kernels from oversubscribing threads.
-#[cfg(all(not(target_arch = "wasm32"), test))]
+#[cfg(not(target_arch = "wasm32"))]
 #[must_use]
 pub(crate) fn enter_parallel_tier() -> ParallelTierGuard {
     PARALLEL_OUTER_DEPTH.fetch_add(1, Ordering::Relaxed);
