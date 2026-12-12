@@ -149,7 +149,7 @@ DNAM cleanly partitions mandatory physical/container safety enforcement from non
 
 | Governance Boundary | Enforced Surface & Creator Contract |
 | :--- | :--- |
-| **Mandatory Safety Gates (Blocking)** | Three-phase Control-Space Audit bounds (`BIBO`, Lyapunov, `H2`, `[STAB-ZERO-DC]`), `REQ-7.2 ±1e9` finite rail safety, 64 B wire framing / CRC-32C / Ed25519 digests, and auto inter-tier loudness trim (`<= 0.05 LU`, `REQ-5.4`) enforce fail-closed rejection. |
+| **Mandatory Safety Gates (Blocking)** | Three-phase Control-Space Audit bounds (`BIBO`, Lyapunov, `H2`, `[STAB-ZERO-DC]`), `REQ-7.2 ±1e9` finite rail safety, 64 B wire framing / CRC-32C / suite-agile PQC signatures, and auto inter-tier loudness trim (`<= 0.05 LU`, `REQ-5.4`) enforce fail-closed rejection. |
 | **Creator Advisory (0 B `.dnam-bin`)** | Layer 0 `.dnam-bin` carries zero perceptual score payload (0 B overhead); Layer 1 `.dnam` `TierProfile` carries optional `fidelity_profile` (`schema_version = 1`) with 8-domain telemetry and `meets_reference_profile` per the canonical JCS schema ([dnam_binary_format.md §5](../containers/dnam_binary_format.md#5-canonical-dnam-json-header-schema), [project_container_format.md §1.2](../containers/project_container_format.md#12-rfc-8785-jcs-project-manifest)). |
 | **Progressive Plain-English UX** | Host tools emit `FidelityAdvisoryReport` plain-English callouts strictly for diverged domains alongside an expandable 8-domain breakdown, Target vs. Model A/B auditioning, and Export / Publish Anyway, never blocking signing or publishing. |
 

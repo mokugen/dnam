@@ -155,7 +155,7 @@ All math blocks, Mermaid diagrams, and canonical specifications must satisfy Git
 | **Structured Prose Paragraphs** | Each prose paragraph in canonical specs must stay within 650 normalized characters and 8 inline code spans; every spec must contain at least 6 prose paragraphs, with `proseParagraphCount + tableDataRowCount > listItemCount`. |
 | **Short Parallel Lists Only** | List items must stay within 240 normalized characters and 5 inline code spans; multi-sentence explanations belong in prose paragraphs or Markdown tables. |
 | **Zero Nested Parentheticals** | Avoid `(outer (inner))` nesting in prose and list items outside inline code, math, or URLs. |
-| **Strict Inline Code Pill Discipline** | Never wrap plain numbers, dimensions, byte sizes, frequencies, durations, multipliers, versions, bit widths, or domain/tier words (such as Lite, Full, Pro, Ultra, SONA, VarPro, WebGPU, Kautz, FIR, ZOH, LTAS, SHA-256, or Ed25519) in backticks; reserve backticks for concrete code, wire, schema, FourCC, and rule identifiers. |
+| **Strict Inline Code Pill Discipline** | Never wrap plain numbers, dimensions, byte sizes, frequencies, durations, multipliers, versions, bit widths, or domain/tier words (such as Lite, Full, Pro, Ultra, SONA, VarPro, WebGPU, Kautz, FIR, ZOH, LTAS, SHA-256, SHA-384, SHAKE256, SLH-DSA, ML-DSA-87, ML-KEM-1024, P-384, or HPKE) in backticks; reserve backticks for concrete code, wire, schema, FourCC, and rule identifiers. |
 
 ### 4.3 Relative Markdown Link & Heading Anchor Integrity
 
