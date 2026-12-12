@@ -3,10 +3,10 @@
   "target": "spirv-unknown-naga-wgsl",
   "portable": [
     {
-      "name": "prescreen_population",
-      "wgsl_path": "prescreen_population.wgsl",
-      "sha256": "bb1c725ddd51936a77b158cedadb184bc294affe325ab787890bf1022d477acd",
-      "workgroup_sram_bytes": 8192,
+      "name": "strip_lm_fwd_256",
+      "wgsl_path": "strip_lm_fwd_256.wgsl",
+      "sha256": "9e70b8768a6ddd5a271cff77861a2bbde2b3a29d892166445ed2ef1b740cc895",
+      "workgroup_sram_bytes": 4096,
       "bindings": [
         {
           "group": 0,
@@ -32,14 +32,24 @@
           "group": 0,
           "binding": 4,
           "access": "storage_read_write"
+        },
+        {
+          "group": 0,
+          "binding": 5,
+          "access": "storage_read_write"
+        },
+        {
+          "group": 0,
+          "binding": 6,
+          "access": "storage_read_write"
         }
       ]
     },
     {
-      "name": "fused_core_scan_256",
-      "wgsl_path": "fused_core_scan_256.wgsl",
-      "sha256": "a3541fade54e668f0ecf3bb23f5a36d97fb76ce089b78fd1e4e3af627a1267d0",
-      "workgroup_sram_bytes": 15360,
+      "name": "strip_lm_adj_256",
+      "wgsl_path": "strip_lm_adj_256.wgsl",
+      "sha256": "e99206809058755f4f4793c77116354048d2cab4eeef9ae95122e4439d8d95c5",
+      "workgroup_sram_bytes": 4096,
       "bindings": [
         {
           "group": 0,
@@ -59,20 +69,136 @@
         {
           "group": 0,
           "binding": 3,
-          "access": "storage_read_write"
+          "access": "storage_read"
         },
         {
           "group": 0,
           "binding": 4,
+          "access": "storage_read"
+        },
+        {
+          "group": 0,
+          "binding": 5,
+          "access": "storage_read"
+        },
+        {
+          "group": 0,
+          "binding": 6,
+          "access": "storage_read_write"
+        },
+        {
+          "group": 0,
+          "binding": 7,
+          "access": "storage_read_write"
+        },
+        {
+          "group": 0,
+          "binding": 8,
           "access": "storage_read_write"
         }
       ]
     },
     {
-      "name": "adjoint_scan_256",
-      "wgsl_path": "adjoint_scan_256.wgsl",
-      "sha256": "4de06f0b2da1570992d27a8de82556c20d5b1ca8fbffacd820953be7e6bc8813",
-      "workgroup_sram_bytes": 14848,
+      "name": "strip_ds_fwd_256",
+      "wgsl_path": "strip_ds_fwd_256.wgsl",
+      "sha256": "295398148e2c8c3c4d5d3371c04457e19bb5c0138c69fa78b147f4a6eecd3c22",
+      "workgroup_sram_bytes": 2064,
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "access": "uniform"
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "access": "storage_read"
+        },
+        {
+          "group": 0,
+          "binding": 2,
+          "access": "storage_read"
+        },
+        {
+          "group": 0,
+          "binding": 3,
+          "access": "storage_read"
+        },
+        {
+          "group": 0,
+          "binding": 4,
+          "access": "storage_read_write"
+        },
+        {
+          "group": 0,
+          "binding": 5,
+          "access": "storage_read_write"
+        },
+        {
+          "group": 0,
+          "binding": 6,
+          "access": "storage_read_write"
+        }
+      ]
+    },
+    {
+      "name": "strip_ds_adj_256",
+      "wgsl_path": "strip_ds_adj_256.wgsl",
+      "sha256": "841ef6787e341750e6c968fa0f5970e380c1e1f7e1dffd9cb4fc9cebd95c133d",
+      "workgroup_sram_bytes": 2064,
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "access": "uniform"
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "access": "storage_read"
+        },
+        {
+          "group": 0,
+          "binding": 2,
+          "access": "storage_read"
+        },
+        {
+          "group": 0,
+          "binding": 3,
+          "access": "storage_read"
+        },
+        {
+          "group": 0,
+          "binding": 4,
+          "access": "storage_read"
+        },
+        {
+          "group": 0,
+          "binding": 5,
+          "access": "storage_read"
+        },
+        {
+          "group": 0,
+          "binding": 6,
+          "access": "storage_read_write"
+        },
+        {
+          "group": 0,
+          "binding": 7,
+          "access": "storage_read_write"
+        },
+        {
+          "group": 0,
+          "binding": 8,
+          "access": "storage_read_write"
+        }
+      ]
+    },
+    {
+      "name": "readout_downsample_256",
+      "wgsl_path": "readout_downsample_256.wgsl",
+      "sha256": "dd00024ea45542642a598d939862c057c2187f458edb41d00eb114e80599940f",
+      "workgroup_sram_bytes": 2560,
       "bindings": [
         {
           "group": 0,
@@ -113,57 +239,14 @@
           "group": 0,
           "binding": 7,
           "access": "storage_read_write"
-        },
-        {
-          "group": 0,
-          "binding": 8,
-          "access": "storage_read"
-        }
-      ]
-    },
-    {
-      "name": "tile_mix_fwd_adj",
-      "wgsl_path": "tile_mix_fwd_adj.wgsl",
-      "sha256": "3380b805d25b66977fc9e0a9fdb98a773b9697d11ab67535d5bb7450f82355e1",
-      "workgroup_sram_bytes": 2048,
-      "bindings": [
-        {
-          "group": 0,
-          "binding": 0,
-          "access": "uniform"
-        },
-        {
-          "group": 0,
-          "binding": 1,
-          "access": "storage_read_write"
-        },
-        {
-          "group": 0,
-          "binding": 2,
-          "access": "storage_read"
-        },
-        {
-          "group": 0,
-          "binding": 3,
-          "access": "storage_read"
-        },
-        {
-          "group": 0,
-          "binding": 4,
-          "access": "storage_read_write"
-        },
-        {
-          "group": 0,
-          "binding": 5,
-          "access": "storage_read_write"
         }
       ]
     },
     {
       "name": "ozaki_gram_rhs_i32",
       "wgsl_path": "ozaki_gram_rhs_i32.wgsl",
-      "sha256": "531d3d5540d7cdd80389be1672c4ea1a8bccc0e4a77c01444c1defa07b29ba47",
-      "workgroup_sram_bytes": 5120,
+      "sha256": "2c9ba89d7c82a50d49fa780a10b35e5e4e4409e7f738fbb7df229151d26edac2",
+      "workgroup_sram_bytes": 4096,
       "bindings": [
         {
           "group": 0,
@@ -238,10 +321,10 @@
   ],
   "subgroups": [
     {
-      "name": "prescreen_population",
-      "wgsl_path": "subgroups/prescreen_population.wgsl",
-      "sha256": "71b5e2e1f637df087e5f0262cbdae770e0b1eab1d4eb221bbd1471dae3629dee",
-      "workgroup_sram_bytes": 8192,
+      "name": "strip_lm_fwd_256",
+      "wgsl_path": "subgroups/strip_lm_fwd_256.wgsl",
+      "sha256": "9e70b8768a6ddd5a271cff77861a2bbde2b3a29d892166445ed2ef1b740cc895",
+      "workgroup_sram_bytes": 4096,
       "bindings": [
         {
           "group": 0,
@@ -267,14 +350,24 @@
           "group": 0,
           "binding": 4,
           "access": "storage_read_write"
+        },
+        {
+          "group": 0,
+          "binding": 5,
+          "access": "storage_read_write"
+        },
+        {
+          "group": 0,
+          "binding": 6,
+          "access": "storage_read_write"
         }
       ]
     },
     {
-      "name": "fused_core_scan_256",
-      "wgsl_path": "subgroups/fused_core_scan_256.wgsl",
-      "sha256": "a3541fade54e668f0ecf3bb23f5a36d97fb76ce089b78fd1e4e3af627a1267d0",
-      "workgroup_sram_bytes": 15360,
+      "name": "strip_lm_adj_256",
+      "wgsl_path": "subgroups/strip_lm_adj_256.wgsl",
+      "sha256": "fa7c1d3417b9769bcd63c67ae0a7069e427b809aa82533453b3a6b9213ce7b6b",
+      "workgroup_sram_bytes": 4096,
       "bindings": [
         {
           "group": 0,
@@ -294,20 +387,136 @@
         {
           "group": 0,
           "binding": 3,
-          "access": "storage_read_write"
+          "access": "storage_read"
         },
         {
           "group": 0,
           "binding": 4,
+          "access": "storage_read"
+        },
+        {
+          "group": 0,
+          "binding": 5,
+          "access": "storage_read"
+        },
+        {
+          "group": 0,
+          "binding": 6,
+          "access": "storage_read_write"
+        },
+        {
+          "group": 0,
+          "binding": 7,
+          "access": "storage_read_write"
+        },
+        {
+          "group": 0,
+          "binding": 8,
           "access": "storage_read_write"
         }
       ]
     },
     {
-      "name": "adjoint_scan_256",
-      "wgsl_path": "subgroups/adjoint_scan_256.wgsl",
-      "sha256": "71d52a9bec17f8e5f7a454d7ead2c4c1ea8f5fffada026eb0a3b2a731291ad3c",
-      "workgroup_sram_bytes": 14848,
+      "name": "strip_ds_fwd_256",
+      "wgsl_path": "subgroups/strip_ds_fwd_256.wgsl",
+      "sha256": "295398148e2c8c3c4d5d3371c04457e19bb5c0138c69fa78b147f4a6eecd3c22",
+      "workgroup_sram_bytes": 2064,
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "access": "uniform"
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "access": "storage_read"
+        },
+        {
+          "group": 0,
+          "binding": 2,
+          "access": "storage_read"
+        },
+        {
+          "group": 0,
+          "binding": 3,
+          "access": "storage_read"
+        },
+        {
+          "group": 0,
+          "binding": 4,
+          "access": "storage_read_write"
+        },
+        {
+          "group": 0,
+          "binding": 5,
+          "access": "storage_read_write"
+        },
+        {
+          "group": 0,
+          "binding": 6,
+          "access": "storage_read_write"
+        }
+      ]
+    },
+    {
+      "name": "strip_ds_adj_256",
+      "wgsl_path": "subgroups/strip_ds_adj_256.wgsl",
+      "sha256": "70d5263d582541c05a4566e8f154aca74b8b2313ccdb0209a86df7bda4b36c0e",
+      "workgroup_sram_bytes": 2064,
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "access": "uniform"
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "access": "storage_read"
+        },
+        {
+          "group": 0,
+          "binding": 2,
+          "access": "storage_read"
+        },
+        {
+          "group": 0,
+          "binding": 3,
+          "access": "storage_read"
+        },
+        {
+          "group": 0,
+          "binding": 4,
+          "access": "storage_read"
+        },
+        {
+          "group": 0,
+          "binding": 5,
+          "access": "storage_read"
+        },
+        {
+          "group": 0,
+          "binding": 6,
+          "access": "storage_read_write"
+        },
+        {
+          "group": 0,
+          "binding": 7,
+          "access": "storage_read_write"
+        },
+        {
+          "group": 0,
+          "binding": 8,
+          "access": "storage_read_write"
+        }
+      ]
+    },
+    {
+      "name": "readout_downsample_256",
+      "wgsl_path": "subgroups/readout_downsample_256.wgsl",
+      "sha256": "64ae7468479fad46772a13c436b5b45d88c86315949c9fc2b43ef5af39dd86dd",
+      "workgroup_sram_bytes": 2560,
       "bindings": [
         {
           "group": 0,
@@ -348,57 +557,14 @@
           "group": 0,
           "binding": 7,
           "access": "storage_read_write"
-        },
-        {
-          "group": 0,
-          "binding": 8,
-          "access": "storage_read"
-        }
-      ]
-    },
-    {
-      "name": "tile_mix_fwd_adj",
-      "wgsl_path": "subgroups/tile_mix_fwd_adj.wgsl",
-      "sha256": "0d9e92a34ea5a18e8540c8bf4947006776b6766b4d37512dce6a97cc629b1844",
-      "workgroup_sram_bytes": 2048,
-      "bindings": [
-        {
-          "group": 0,
-          "binding": 0,
-          "access": "uniform"
-        },
-        {
-          "group": 0,
-          "binding": 1,
-          "access": "storage_read_write"
-        },
-        {
-          "group": 0,
-          "binding": 2,
-          "access": "storage_read"
-        },
-        {
-          "group": 0,
-          "binding": 3,
-          "access": "storage_read"
-        },
-        {
-          "group": 0,
-          "binding": 4,
-          "access": "storage_read_write"
-        },
-        {
-          "group": 0,
-          "binding": 5,
-          "access": "storage_read_write"
         }
       ]
     },
     {
       "name": "ozaki_gram_rhs_i32",
       "wgsl_path": "subgroups/ozaki_gram_rhs_i32.wgsl",
-      "sha256": "bcf6dc1ca3e12f11c53b43ae00fc51ed798801749a8e2e40f71d3248a97623c8",
-      "workgroup_sram_bytes": 5120,
+      "sha256": "eae31a4cb318e901c6b61691d5b9741031cb8656dc8cf0c460373fa8f4d5be2c",
+      "workgroup_sram_bytes": 4096,
       "bindings": [
         {
           "group": 0,
