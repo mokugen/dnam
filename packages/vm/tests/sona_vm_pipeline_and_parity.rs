@@ -13,6 +13,7 @@ mod sona_vm_pipeline_and_parity {
     pub(crate) mod op_t_v4_contracts;
     pub(crate) mod quad_lfo_opt_binding_oracles;
     pub(crate) mod v4_contracts;
+    pub(crate) mod v5_contracts;
 }
 
 use dnam_vm::graph::ConvolverHighSrMode;
