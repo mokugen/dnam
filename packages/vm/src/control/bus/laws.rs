@@ -100,7 +100,6 @@ pub fn eval_tank_psi_delta(
 }
 
 /// Evaluates all 5 shared stage modulation deltas `[g_oct, k_delta, k_oct, k_damp, psi_delta]`.
-#[inline]
 pub fn eval_global_stage_mods(
     mods_fp16: &[u16; 96],
     stage_targets: &[f32; 32],
