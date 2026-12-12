@@ -102,7 +102,7 @@ const STANDALONE_SPEC_RULE_LINE_RE = /^\s*`r\[[a-z0-9.-]+\]`\s*$/;
 const SPEC_PLANNING_LEAK_RE =
   /\b(?:Stages?\s+(?:I{1,3}|IV|[A-E])(?:\b|[–-](?:IV|[A-E])\b)|Gate\s+0[a-z]|Refinement\s+\d+|(?:Issue|PR)\s+#\d+)\b/;
 const RETIRED_SPEC_TOKEN_RE =
-  /\b(?:rate_1x_cal|V3_META_[A-Z0-9_]+|V3_TANK_[A-Z0-9_]+|stage2_gru|V3PostStageConditioner|Stage[0-4][A-Za-z0-9_]+|stage[0-4]_[A-Za-z0-9_]*|s[0-4]_[a-z0-9_]*|eval_stage[0-4]_[A-Za-z0-9_]*|STAGE[0-4]_[A-Z0-9_]+|PIPE_FLAG_STAGE[0-4]_[A-Z0-9_]+|HB_STAGE[12]_TAPS|V3Stage[0-9A-Za-z_]*|Op[MNT]Backend|fir_rev_history|specialty\.rs|src\/stages\b|DNAM-GRAM-INPUT-v2|Windowed-BPTT|Live16Tap|IntegerDelayOnly)\b/;
+  /\b(?:rate_1x_cal|V3_META_[A-Z0-9_]+|V3_TANK_[A-Z0-9_]+|stage2_gru|V3PostStageConditioner|Stage[0-4][A-Za-z0-9_]+|stage[0-4]_[A-Za-z0-9_]*|s(?:0_router|1_pre|2_gru|3_cab|4_tank)[a-z0-9_]*|eval_stage[0-4]_[A-Za-z0-9_]*|STAGE[0-4]_[A-Z0-9_]+|PIPE_FLAG_STAGE[0-4]_[A-Z0-9_]+|HB_STAGE[12]_TAPS|V3Stage[0-9A-Za-z_]*|Op[MNT]Backend|fir_rev_history|specialty\.rs|src\/stages\b|DNAM-GRAM-INPUT-v2|Windowed-BPTT|Live16Tap|IntegerDelayOnly)\b/;
 const SPEC_CHAIN_ID_RE = /\bChain-\d+\b/;
 const CHAIN_SPEC_ALLOWED_REL = "docs/specs/training/webgpu_and_varpro_solver.md";
 
@@ -751,6 +751,12 @@ describe("DNAM Documentation Registry, Rules, ADRs & Traceability Guardrails", (
     }
     for (const bad of ["Stage A", "Stage II", "Gate 0b", "Refinement 2", "Issue #9", "PR #12"]) {
       expect(SPEC_PLANNING_LEAK_RE.test(bad), `Missed planning leak '${bad}'`).toBe(true);
+    }
+    for (const ok of ["s0_drive", "s1_state", "s2_tap", "s3_even", "s4_out"]) {
+      expect(RETIRED_SPEC_TOKEN_RE.test(ok), `False positive on '${ok}'`).toBe(false);
+    }
+    for (const bad of ["s0_router", "s1_pre_eq", "s2_gru", "s3_cab_fir", "s4_tank_mix"]) {
+      expect(RETIRED_SPEC_TOKEN_RE.test(bad), `Missed retired token '${bad}'`).toBe(true);
     }
     const violations: string[] = [];
     for (const specPath of walkMarkdownFiles(SPECS_DIR)) {

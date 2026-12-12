@@ -713,7 +713,13 @@ describe("DNAM Code Quality, Real-Time & Modular Decomposition Guardrails", () =
   it("test_no_non_descriptive_option_or_variant_labels", () => {
     const labelRe = /\b(?:Option|Variant|Alternative|Candidate)[\s-]+(?:[A-Z][0-9]*|[0-9]+)\b/;
     const campaignIdRe =
-      /\b(?:C[0-9]+\.[0-9]+[a-z0-9-]*|Phase[\s]+(?:0[a-z]?|[4-9])|Phase-[4-9]|Milestone[\s-]+[0-9]+)\b/;
+      /\b(?:C[0-9]+\.[0-9]+[a-z0-9-]*|Phase[\s-]+0[a-z]|Milestone[\s-]+[0-9]+)\b/;
+    for (const ok of ["Phase 0 calibration", "Phase-0 loopback", "Phase 4 polyphase tap"]) {
+      expect(campaignIdRe.test(ok), `False positive on '${ok}'`).toBe(false);
+    }
+    for (const bad of ["Phase 0a", "Phase-0b", "C1.2", "Milestone 2"]) {
+      expect(campaignIdRe.test(bad), `Missed campaign token '${bad}'`).toBe(true);
+    }
     const repoRoot = path.dirname(PACKAGES_DIR);
     const docsDir = path.join(repoRoot, "docs");
     const adrDir = path.join(docsDir, "adr");

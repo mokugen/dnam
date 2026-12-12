@@ -38,8 +38,23 @@ const ALLOWED_INLINE_MATH_NEXT_RE = /[\s,.;:?!]/;
 const FRONTMATTER_STRIP_RE = /^---\n[\s\S]*?\n---\n/;
 const STANDALONE_RULE_RE = /^\s*`r\[[a-z0-9.-]+\]`\s*$/;
 const LIST_ITEM_RE = /^\s*(?:[-*+]|\d+\.)\s+/;
-const BANNED_NUMERIC_PILL_RE =
-  /^(?:[<>≤≥~±+-]?\s*\d[\d,_./–—×x%\s-]*(?:\s*(?:B|KiB|MiB|GiB|KB|MB|GB|ns|us|µs|ms|s|Hz|kHz|MHz|dB|dBFS|LUFS|ULP|CL|bit|bits|D|ch|taps|samples|oct|ppm))?|v?\d+\.\d+(?:\.\d+)?|\d+-bit|0-ULP)$/i;
+const NUMERIC_UNIT_SUFFIX_SRC =
+  "(?:B|KiB|MiB|GiB|KB|MB|GB|ns|us|µs|ms|s|Hz|kHz|MHz|dB|dBFS|LUFS|ULP|CL|bit|bits|D|ch|taps|samples|oct|ppm)";
+const BANNED_NUMERIC_PILL_RE = new RegExp(
+  [
+    "^(?:",
+    `[<>≤≥~±+-]?\\s*\\d[\\d,_./–—×x%\\s-]*\\s*${NUMERIC_UNIT_SUFFIX_SRC}`,
+    "|[<>≤≥~±]\\s*\\d[\\d,_./–—×x%\\s-]*",
+    "|[+-]?\\d+(?:\\.\\d+)?\\s*[×x%](?:\\s*[–—-]\\s*\\d+(?:\\.\\d+)?\\s*[×x%])?",
+    "|[+-]?\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?",
+    "|\\d+(?:\\.\\d+)?\\s*[–—]\\s*\\d+(?:\\.\\d+)?",
+    "|v\\d+\\.\\d+(?:\\.\\d+)?",
+    "|\\d+\\.\\d+\\.\\d+",
+    "|\\d+-bit|0-ULP",
+    ")$",
+  ].join(""),
+  "i",
+);
 const BANNED_PROSE_WORD_PILL_RE =
   /^(?:Lite|Full|Pro|Ultra|Open|Arena\s+\d+(?:\.\.\d+)?|Quad\s+\d+|WebGPU|SHA-256|HMAC-SHA256|Ed25519|X25519|ChaCha20-Poly1305|HTTP\s+Range|SONA|VarPro|Schur|Kautz|FIR|ZOH|SVD|OMP|LTAS|BPTT)$/;
 
@@ -384,6 +399,26 @@ describe("DNAM Documentation Formatting, Links & Progressive Disclosure Guardrai
   });
 
   it("test_specs_use_structured_prose_not_bullet_walls_or_pill_soup", () => {
+    for (const ok of ["0", "1", "4", "64", "-1", "0.0", "1e-4", "< 1e-12", "0..4"]) {
+      expect(BANNED_NUMERIC_PILL_RE.test(ok), `False positive on '${ok}'`).toBe(false);
+    }
+    for (const bad of [
+      "64 B",
+      "48 kHz",
+      "0.5 dB",
+      "≤ 64",
+      "< 64",
+      "±100",
+      "2×",
+      "95%",
+      "1,024",
+      "4–8",
+      "v4.0",
+      "32-bit",
+      "0-ULP",
+    ]) {
+      expect(BANNED_NUMERIC_PILL_RE.test(bad), `Missed numeric pill '${bad}'`).toBe(true);
+    }
     const violations: string[] = [];
     for (const specPath of walkMarkdownFiles(SPECS_DIR)) {
       collectSpecProseStructureViolations(specPath, violations);

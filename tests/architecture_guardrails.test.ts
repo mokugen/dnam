@@ -467,7 +467,10 @@ describe("DNAM Monorepo Boundaries, Black-Box Purity & Tooling Guardrails", () =
     expect(retiredQualRules).toEqual([]);
 
     const mrStftRe = /\bmr[-_]?stft\b/i;
-    const mrStftHits = collectTreeMatches([DOCS_DIR, PACKAGES_DIR], scanExts, mrStftRe);
+    const adrRelPrefix = `${relPath(ADR_DIR)}/`;
+    const mrStftHits = collectTreeMatches([DOCS_DIR, PACKAGES_DIR], scanExts, mrStftRe).filter(
+      (hit) => !hit.startsWith(adrRelPrefix),
+    );
     for (const rootMd of ["AGENTS.md", "README.md", "CONTRIBUTING.md", "CLA.md"]) {
       const p = path.join(REPO_ROOT, rootMd);
       if (fs.existsSync(p) && mrStftRe.test(fs.readFileSync(p, "utf8")))
