@@ -5,7 +5,7 @@
     {
       "name": "strip_lm_fwd_256",
       "wgsl_path": "strip_lm_fwd_256.wgsl",
-      "sha256": "bd6744036eea48b3a93ae1aac8bda054510ea5b73bffef7ba548c23d0330e845",
+      "sha256": "01d7378d9b9bb6209e986d6e8b0c90c1a5f625acc1f9c6abf170461d23f36060",
       "workgroup_sram_bytes": 4096,
       "bindings": [
         {
@@ -48,7 +48,7 @@
     {
       "name": "strip_lm_adj_256",
       "wgsl_path": "strip_lm_adj_256.wgsl",
-      "sha256": "4f07174f65640a824bee97c8293da0d1b440b1e36f787213fa2a6c4015a062be",
+      "sha256": "194ab831826a9d749d6c2973b78c7382caf9c0d7fb4abcc568883406c6983bad",
       "workgroup_sram_bytes": 4096,
       "bindings": [
         {
@@ -101,7 +101,7 @@
     {
       "name": "strip_ds_fwd_256",
       "wgsl_path": "strip_ds_fwd_256.wgsl",
-      "sha256": "8fe665dedf27957e0fc84067e34838b6d7bb1e8a5baa8f15dfe82eb8fe8f783a",
+      "sha256": "27ebc3db58950e4f988639c7a1a8ba04b7676028c47de6f8681a880e1da33eea",
       "workgroup_sram_bytes": 2064,
       "bindings": [
         {
@@ -144,7 +144,7 @@
     {
       "name": "strip_ds_adj_256",
       "wgsl_path": "strip_ds_adj_256.wgsl",
-      "sha256": "52efc685663274d28446e32f55b5f443425b3fbab93ab3c1a0819c96efb7aa25",
+      "sha256": "8d9665c17b00b0761ff1fa1cc7722a4d734551b27a3c989d1507cb5690776dfe",
       "workgroup_sram_bytes": 2064,
       "bindings": [
         {
@@ -197,7 +197,7 @@
     {
       "name": "readout_downsample_256",
       "wgsl_path": "readout_downsample_256.wgsl",
-      "sha256": "fdf9e1d608d1473476bd9cc9079567d7199b8ee63d3da5a271a251a1a161e4b2",
+      "sha256": "94558d5d30a52f7539762d50a0255691745e2d19454cc5d5419ab687fa6f5c4d",
       "workgroup_sram_bytes": 2560,
       "bindings": [
         {
@@ -323,7 +323,7 @@
     {
       "name": "strip_lm_fwd_256",
       "wgsl_path": "subgroups/strip_lm_fwd_256.wgsl",
-      "sha256": "bd6744036eea48b3a93ae1aac8bda054510ea5b73bffef7ba548c23d0330e845",
+      "sha256": "01d7378d9b9bb6209e986d6e8b0c90c1a5f625acc1f9c6abf170461d23f36060",
       "workgroup_sram_bytes": 4096,
       "bindings": [
         {
@@ -366,7 +366,7 @@
     {
       "name": "strip_lm_adj_256",
       "wgsl_path": "subgroups/strip_lm_adj_256.wgsl",
-      "sha256": "9587f47c179a35862901c6308fa6c11c52d5d78c2be7ffade033e387364f085a",
+      "sha256": "4717e2281131b308679c07d29cc129a19ed9ecabebd508694a336ccf01049087",
       "workgroup_sram_bytes": 4096,
       "bindings": [
         {
@@ -419,7 +419,7 @@
     {
       "name": "strip_ds_fwd_256",
       "wgsl_path": "subgroups/strip_ds_fwd_256.wgsl",
-      "sha256": "8fe665dedf27957e0fc84067e34838b6d7bb1e8a5baa8f15dfe82eb8fe8f783a",
+      "sha256": "27ebc3db58950e4f988639c7a1a8ba04b7676028c47de6f8681a880e1da33eea",
       "workgroup_sram_bytes": 2064,
       "bindings": [
         {
@@ -462,7 +462,7 @@
     {
       "name": "strip_ds_adj_256",
       "wgsl_path": "subgroups/strip_ds_adj_256.wgsl",
-      "sha256": "df466487b82c988fc543c24eec7297ff252d2c3aa3ba0bc62d73be42c7a5accd",
+      "sha256": "9a37e2d0ebe98e457ce5e96beb650fbb399eea5cae1e790cb58cd469b604e997",
       "workgroup_sram_bytes": 2064,
       "bindings": [
         {
@@ -515,7 +515,7 @@
     {
       "name": "readout_downsample_256",
       "wgsl_path": "subgroups/readout_downsample_256.wgsl",
-      "sha256": "6d4817c0ace90b04569e8bc01e4012b245ad9a38b61f04e678a3757bbf2f36e5",
+      "sha256": "56f837954c9035e4749c62267ce1b3269789abc2d0702a248b7e9329f55806d8",
       "workgroup_sram_bytes": 2560,
       "bindings": [
         {

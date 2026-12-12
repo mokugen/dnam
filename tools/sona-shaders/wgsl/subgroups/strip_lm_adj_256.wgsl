@@ -17,7 +17,7 @@ struct type_15_ {
     member: type_14_,
 }
 
-struct type_17_ {
+struct type_20_ {
     member: f32,
     member_1_: f32,
     member_2_: f32,
@@ -229,21 +229,21 @@ fn function_() {
     var phi_8687_: f32;
     var phi_8688_: f32;
     var phi_8747_: f32;
-    var phi_8777_: type_17_;
+    var phi_8777_: type_20_;
     var phi_8788_: f32;
     var phi_8799_: f32;
-    var phi_8945_: type_17_;
-    var phi_8946_: type_17_;
-    var phi_9052_: type_17_;
+    var phi_8945_: type_20_;
+    var phi_8946_: type_20_;
+    var phi_9052_: type_20_;
     var phi_9054_: u32;
-    var phi_9057_: type_17_;
-    var phi_9157_: type_17_;
-    var phi_9159_: type_17_;
+    var phi_9057_: type_20_;
+    var phi_9157_: type_20_;
+    var phi_9159_: type_20_;
     var phi_9160_: bool;
-    var phi_9164_: type_17_;
-    var phi_9217_: type_17_;
+    var phi_9164_: type_20_;
+    var phi_9217_: type_20_;
     var phi_9055_: u32;
-    var phi_9058_: type_17_;
+    var phi_9058_: type_20_;
     var phi_22500_: bool;
     var phi_9281_: array<f32, 2>;
     var phi_9304_: array<f32, 2>;
@@ -285,21 +285,21 @@ fn function_() {
     var phi_10000_: f32;
     var phi_10001_: f32;
     var phi_10060_: f32;
-    var phi_10090_: type_17_;
+    var phi_10090_: type_20_;
     var phi_10101_: f32;
     var phi_10112_: f32;
-    var phi_10258_: type_17_;
-    var phi_10259_: type_17_;
-    var phi_10365_: type_17_;
+    var phi_10258_: type_20_;
+    var phi_10259_: type_20_;
+    var phi_10365_: type_20_;
     var phi_10367_: u32;
-    var phi_10370_: type_17_;
-    var phi_10470_: type_17_;
-    var phi_10472_: type_17_;
+    var phi_10370_: type_20_;
+    var phi_10470_: type_20_;
+    var phi_10472_: type_20_;
     var phi_10473_: bool;
-    var phi_10477_: type_17_;
-    var phi_10530_: type_17_;
+    var phi_10477_: type_20_;
+    var phi_10530_: type_20_;
     var phi_10368_: u32;
-    var phi_10371_: type_17_;
+    var phi_10371_: type_20_;
     var phi_22777_: bool;
     var phi_10594_: array<f32, 2>;
     var phi_10617_: array<f32, 2>;
@@ -665,24 +665,24 @@ fn function_() {
     var phi_14629_: f32;
     var phi_14640_: f32;
     var phi_14651_: f32;
-    var phi_14670_: type_17_;
+    var phi_14670_: type_20_;
     var phi_14697_: vec4<f32>;
     var phi_14701_: array<f32, 2>;
-    var phi_14846_: type_17_;
-    var phi_14847_: type_17_;
-    var phi_14953_: type_17_;
+    var phi_14846_: type_20_;
+    var phi_14847_: type_20_;
+    var phi_14953_: type_20_;
     var phi_14955_: u32;
-    var phi_14958_: type_17_;
-    var phi_15059_: type_17_;
-    var phi_15061_: type_17_;
+    var phi_14958_: type_20_;
+    var phi_15059_: type_20_;
+    var phi_15061_: type_20_;
     var phi_15062_: bool;
-    var phi_15066_: type_17_;
-    var phi_15119_: type_17_;
+    var phi_15066_: type_20_;
+    var phi_15119_: type_20_;
     var phi_14956_: u32;
-    var phi_14959_: type_17_;
+    var phi_14959_: type_20_;
     var phi_22967_: bool;
-    var phi_15177_: type_17_;
-    var phi_15228_: type_17_;
+    var phi_15177_: type_20_;
+    var phi_15228_: type_20_;
     var phi_15339_: f32;
     var local_24_: vec4<f32>;
     var local_25_: vec4<f32>;
@@ -758,24 +758,24 @@ fn function_() {
     var phi_16250_: f32;
     var phi_16261_: f32;
     var phi_16272_: f32;
-    var phi_16291_: type_17_;
+    var phi_16291_: type_20_;
     var phi_16318_: vec4<f32>;
     var phi_16322_: array<f32, 2>;
-    var phi_16467_: type_17_;
-    var phi_16468_: type_17_;
-    var phi_16574_: type_17_;
+    var phi_16467_: type_20_;
+    var phi_16468_: type_20_;
+    var phi_16574_: type_20_;
     var phi_16576_: u32;
-    var phi_16579_: type_17_;
-    var phi_16680_: type_17_;
-    var phi_16682_: type_17_;
+    var phi_16579_: type_20_;
+    var phi_16680_: type_20_;
+    var phi_16682_: type_20_;
     var phi_16683_: bool;
-    var phi_16687_: type_17_;
-    var phi_16740_: type_17_;
+    var phi_16687_: type_20_;
+    var phi_16740_: type_20_;
     var phi_16577_: u32;
-    var phi_16580_: type_17_;
+    var phi_16580_: type_20_;
     var phi_23259_: bool;
-    var phi_16798_: type_17_;
-    var phi_16849_: type_17_;
+    var phi_16798_: type_20_;
+    var phi_16849_: type_20_;
     var phi_16960_: f32;
     var local_32_: vec4<f32>;
     var local_33_: vec4<f32>;
@@ -1307,27 +1307,27 @@ fn function_() {
     var phi_3209_: f32;
     var phi_3237_: f32;
     var phi_3248_: f32;
-    var phi_3272_: type_17_;
+    var phi_3272_: type_20_;
     var phi_3316_: f32;
     var phi_3327_: f32;
     var phi_3302_: vec4<f32>;
     var phi_3329_: array<f32, 2>;
     var phi_3330_: array<f32, 2>;
-    var phi_3475_: type_17_;
-    var phi_3476_: type_17_;
-    var phi_3582_: type_17_;
+    var phi_3475_: type_20_;
+    var phi_3476_: type_20_;
+    var phi_3582_: type_20_;
     var phi_3584_: u32;
-    var phi_3587_: type_17_;
-    var phi_3688_: type_17_;
-    var phi_3690_: type_17_;
+    var phi_3587_: type_20_;
+    var phi_3688_: type_20_;
+    var phi_3690_: type_20_;
     var phi_3691_: bool;
-    var phi_3695_: type_17_;
-    var phi_3748_: type_17_;
+    var phi_3695_: type_20_;
+    var phi_3748_: type_20_;
     var phi_3585_: u32;
-    var phi_3588_: type_17_;
+    var phi_3588_: type_20_;
     var phi_23936_: bool;
-    var phi_3806_: type_17_;
-    var phi_3857_: type_17_;
+    var phi_3806_: type_20_;
+    var phi_3857_: type_20_;
     var phi_3993_: bool;
     var phi_4009_: vec4<f32>;
     var phi_4020_: bool;
@@ -1377,27 +1377,27 @@ fn function_() {
     var phi_4427_: f32;
     var phi_4441_: f32;
     var phi_4452_: f32;
-    var phi_4476_: type_17_;
+    var phi_4476_: type_20_;
     var phi_4520_: f32;
     var phi_4531_: f32;
     var phi_4506_: vec4<f32>;
     var phi_4533_: array<f32, 2>;
     var phi_4534_: array<f32, 2>;
-    var phi_4679_: type_17_;
-    var phi_4680_: type_17_;
-    var phi_4786_: type_17_;
+    var phi_4679_: type_20_;
+    var phi_4680_: type_20_;
+    var phi_4786_: type_20_;
     var phi_4788_: u32;
-    var phi_4791_: type_17_;
-    var phi_4892_: type_17_;
-    var phi_4894_: type_17_;
+    var phi_4791_: type_20_;
+    var phi_4892_: type_20_;
+    var phi_4894_: type_20_;
     var phi_4895_: bool;
-    var phi_4899_: type_17_;
-    var phi_4952_: type_17_;
+    var phi_4899_: type_20_;
+    var phi_4952_: type_20_;
     var phi_4789_: u32;
-    var phi_4792_: type_17_;
+    var phi_4792_: type_20_;
     var phi_24007_: bool;
-    var phi_5010_: type_17_;
-    var phi_5061_: type_17_;
+    var phi_5010_: type_20_;
+    var phi_5061_: type_20_;
     var phi_5197_: bool;
     var phi_5213_: vec4<f32>;
     var phi_5224_: bool;
@@ -1551,27 +1551,27 @@ fn function_() {
     var phi_331_: u32;
     var phi_363_: vec4<f32>;
     var phi_376_: vec4<f32>;
-    var phi_385_: type_17_;
+    var phi_385_: type_20_;
     var phi_423_: f32;
     var phi_434_: f32;
     var phi_400_: f32;
     var phi_411_: f32;
     var phi_436_: array<f32, 2>;
-    var phi_581_: type_17_;
-    var phi_582_: type_17_;
-    var phi_688_: type_17_;
+    var phi_581_: type_20_;
+    var phi_582_: type_20_;
+    var phi_688_: type_20_;
     var phi_690_: u32;
-    var phi_693_: type_17_;
-    var phi_794_: type_17_;
-    var phi_796_: type_17_;
+    var phi_693_: type_20_;
+    var phi_794_: type_20_;
+    var phi_796_: type_20_;
     var phi_797_: bool;
-    var phi_801_: type_17_;
-    var phi_854_: type_17_;
+    var phi_801_: type_20_;
+    var phi_854_: type_20_;
     var phi_691_: u32;
-    var phi_694_: type_17_;
+    var phi_694_: type_20_;
     var phi_24209_: bool;
-    var phi_912_: type_17_;
-    var phi_963_: type_17_;
+    var phi_912_: type_20_;
+    var phi_963_: type_20_;
     var phi_1055_: vec4<f32>;
     var phi_1069_: bool;
     var phi_1085_: bool;
@@ -1842,9 +1842,9 @@ fn function_() {
                                                         phi_376_ = vec4<f32>(0f, 0f, 0f, 0f);
                                                     }
                                                     let _e11666_ = phi_376_;
-                                                    phi_385_ = type_17_(_e11659_.x, _e11659_.y, _e11659_.z, _e11659_.w, _e11666_.x, _e11666_.y);
+                                                    phi_385_ = type_20_(_e11659_.x, _e11659_.y, _e11659_.z, _e11659_.w, _e11666_.x, _e11666_.y);
                                                 } else {
-                                                    phi_385_ = type_17_(1f, 0f, 0f, 1f, 0f, 0f);
+                                                    phi_385_ = type_20_(1f, 0f, 0f, 1f, 0f, 0f);
                                                 }
                                                 let _e11675_ = phi_385_;
                                                 let _e11676_ = (_e11629_ == 0u);
@@ -1981,8 +1981,8 @@ fn function_() {
                                                 }
                                                 workgroupBarrier();
                                                 if _e11715_ {
-                                                    phi_581_ = type_17_(1f, 0f, 0f, 1f, 0f, 0f);
-                                                    phi_582_ = type_17_(1f, 0f, 0f, 1f, 0f, 0f);
+                                                    phi_581_ = type_20_(1f, 0f, 0f, 1f, 0f, 0f);
+                                                    phi_582_ = type_20_(1f, 0f, 0f, 1f, 0f, 0f);
                                                 } else {
                                                     let _e11740_ = (_e11713_ & 127u);
                                                     if (_e11740_ < 1024u) {
@@ -2026,8 +2026,8 @@ fn function_() {
                                                         break;
                                                     }
                                                     let _e11763_ = scan_scratch[_e11760_];
-                                                    phi_581_ = type_17_(((_e11675_.member * _e11743_) + (_e11675_.member_1_ * _e11751_)), ((_e11675_.member * _e11747_) + (_e11675_.member_1_ * _e11755_)), ((_e11675_.member_2_ * _e11743_) + (_e11675_.member_3_ * _e11751_)), ((_e11675_.member_2_ * _e11747_) + (_e11675_.member_3_ * _e11755_)), (((_e11675_.member * _e11759_) + (_e11675_.member_1_ * _e11763_)) + _e11675_.member_4_), (((_e11675_.member_2_ * _e11759_) + (_e11675_.member_3_ * _e11763_)) + _e11675_.member_5_));
-                                                    phi_582_ = type_17_(_e11743_, _e11747_, _e11751_, _e11755_, _e11759_, _e11763_);
+                                                    phi_581_ = type_20_(((_e11675_.member * _e11743_) + (_e11675_.member_1_ * _e11751_)), ((_e11675_.member * _e11747_) + (_e11675_.member_1_ * _e11755_)), ((_e11675_.member_2_ * _e11743_) + (_e11675_.member_3_ * _e11751_)), ((_e11675_.member_2_ * _e11747_) + (_e11675_.member_3_ * _e11755_)), (((_e11675_.member * _e11759_) + (_e11675_.member_1_ * _e11763_)) + _e11675_.member_4_), (((_e11675_.member_2_ * _e11759_) + (_e11675_.member_3_ * _e11763_)) + _e11675_.member_5_));
+                                                    phi_582_ = type_20_(_e11743_, _e11747_, _e11751_, _e11755_, _e11759_, _e11763_);
                                                 }
                                                 let _e11793_ = phi_581_;
                                                 let _e11795_ = phi_582_;
@@ -2122,9 +2122,9 @@ fn function_() {
                                                         break;
                                                     }
                                                     let _e11844_ = scan_scratch[_e11841_];
-                                                    phi_688_ = type_17_(_e11824_, _e11828_, _e11832_, _e11836_, _e11840_, _e11844_);
+                                                    phi_688_ = type_20_(_e11824_, _e11828_, _e11832_, _e11836_, _e11840_, _e11844_);
                                                 } else {
-                                                    phi_688_ = type_17_(1f, 0f, 0f, 1f, 0f, 0f);
+                                                    phi_688_ = type_20_(1f, 0f, 0f, 1f, 0f, 0f);
                                                 }
                                                 let _e11847_ = phi_688_;
                                                 phi_690_ = 1u;
@@ -2180,15 +2180,15 @@ fn function_() {
                                                                     break;
                                                                 }
                                                                 let _e11878_ = scan_scratch[_e11875_];
-                                                                phi_794_ = type_17_(((_e11851_.member * _e11858_) + (_e11851_.member_1_ * _e11866_)), ((_e11851_.member * _e11862_) + (_e11851_.member_1_ * _e11870_)), ((_e11851_.member_2_ * _e11858_) + (_e11851_.member_3_ * _e11866_)), ((_e11851_.member_2_ * _e11862_) + (_e11851_.member_3_ * _e11870_)), (((_e11851_.member * _e11874_) + (_e11851_.member_1_ * _e11878_)) + _e11851_.member_4_), (((_e11851_.member_2_ * _e11874_) + (_e11851_.member_3_ * _e11878_)) + _e11851_.member_5_));
+                                                                phi_794_ = type_20_(((_e11851_.member * _e11858_) + (_e11851_.member_1_ * _e11866_)), ((_e11851_.member * _e11862_) + (_e11851_.member_1_ * _e11870_)), ((_e11851_.member_2_ * _e11858_) + (_e11851_.member_3_ * _e11866_)), ((_e11851_.member_2_ * _e11862_) + (_e11851_.member_3_ * _e11870_)), (((_e11851_.member * _e11874_) + (_e11851_.member_1_ * _e11878_)) + _e11851_.member_4_), (((_e11851_.member_2_ * _e11874_) + (_e11851_.member_3_ * _e11878_)) + _e11851_.member_5_));
                                                             } else {
-                                                                phi_794_ = type_17_();
+                                                                phi_794_ = type_20_();
                                                             }
                                                             let _e11907_ = phi_794_;
                                                             phi_796_ = _e11907_;
                                                             phi_797_ = select(true, false, _e11854_);
                                                         } else {
-                                                            phi_796_ = type_17_();
+                                                            phi_796_ = type_20_();
                                                             phi_797_ = true;
                                                         }
                                                         let _e11910_ = phi_796_;
@@ -2253,7 +2253,7 @@ fn function_() {
                                                         phi_694_ = _e11940_;
                                                     } else {
                                                         phi_691_ = u32();
-                                                        phi_694_ = type_17_();
+                                                        phi_694_ = type_20_();
                                                     }
                                                     let _e11944_ = phi_691_;
                                                     let _e11946_ = phi_694_;
@@ -2313,15 +2313,15 @@ fn function_() {
                                                         break;
                                                     }
                                                     let _e11975_ = scan_scratch[_e11972_];
-                                                    phi_912_ = type_17_(_e11955_, _e11959_, _e11963_, _e11967_, _e11971_, _e11975_);
+                                                    phi_912_ = type_20_(_e11955_, _e11959_, _e11963_, _e11967_, _e11971_, _e11975_);
                                                 } else {
-                                                    phi_912_ = type_17_(1f, 0f, 0f, 1f, 0f, 0f);
+                                                    phi_912_ = type_20_(1f, 0f, 0f, 1f, 0f, 0f);
                                                 }
                                                 let _e11978_ = phi_912_;
                                                 if _e11715_ {
                                                     phi_963_ = _e11978_;
                                                 } else {
-                                                    phi_963_ = type_17_(((_e11795_.member * _e11978_.member) + (_e11795_.member_1_ * _e11978_.member_2_)), ((_e11795_.member * _e11978_.member_1_) + (_e11795_.member_1_ * _e11978_.member_3_)), ((_e11795_.member_2_ * _e11978_.member) + (_e11795_.member_3_ * _e11978_.member_2_)), ((_e11795_.member_2_ * _e11978_.member_1_) + (_e11795_.member_3_ * _e11978_.member_3_)), (((_e11795_.member * _e11978_.member_4_) + (_e11795_.member_1_ * _e11978_.member_5_)) + _e11795_.member_4_), (((_e11795_.member_2_ * _e11978_.member_4_) + (_e11795_.member_3_ * _e11978_.member_5_)) + _e11795_.member_5_));
+                                                    phi_963_ = type_20_(((_e11795_.member * _e11978_.member) + (_e11795_.member_1_ * _e11978_.member_2_)), ((_e11795_.member * _e11978_.member_1_) + (_e11795_.member_1_ * _e11978_.member_3_)), ((_e11795_.member_2_ * _e11978_.member) + (_e11795_.member_3_ * _e11978_.member_2_)), ((_e11795_.member_2_ * _e11978_.member_1_) + (_e11795_.member_3_ * _e11978_.member_3_)), (((_e11795_.member * _e11978_.member_4_) + (_e11795_.member_1_ * _e11978_.member_5_)) + _e11795_.member_4_), (((_e11795_.member_2_ * _e11978_.member_4_) + (_e11795_.member_3_ * _e11978_.member_5_)) + _e11795_.member_5_));
                                                 }
                                                 let _e12013_ = phi_963_;
                                                 let _e12015_ = scan_scratch[0];
@@ -4353,9 +4353,9 @@ fn function_() {
                                                 let _e9600_ = (_e9598_ - (_e9584_ * _e9498_));
                                                 if _e8583_ {
                                                     let _e9601_ = (_e9582_ + _e9582_);
-                                                    phi_3272_ = type_17_(((_e9581_ + _e9581_) - 1f), _e9601_, -(_e9601_), (1f - (_e9583_ + _e9583_)), ((_e9581_ * _e9600_) + (_e9582_ * _e9591_)), (_e9591_ - ((_e9582_ * _e9600_) + (_e9583_ * _e9591_))));
+                                                    phi_3272_ = type_20_(((_e9581_ + _e9581_) - 1f), _e9601_, -(_e9601_), (1f - (_e9583_ + _e9583_)), ((_e9581_ * _e9600_) + (_e9582_ * _e9591_)), (_e9591_ - ((_e9582_ * _e9600_) + (_e9583_ * _e9591_))));
                                                 } else {
-                                                    phi_3272_ = type_17_(1f, 0f, 0f, 1f, 0f, 0f);
+                                                    phi_3272_ = type_20_(1f, 0f, 0f, 1f, 0f, 0f);
                                                 }
                                                 let _e9616_ = phi_3272_;
                                                 let _e9617_ = (_e139_ == 0u);
@@ -4472,8 +4472,8 @@ fn function_() {
                                                 }
                                                 workgroupBarrier();
                                                 if _e9658_ {
-                                                    phi_3475_ = type_17_(1f, 0f, 0f, 1f, 0f, 0f);
-                                                    phi_3476_ = type_17_(1f, 0f, 0f, 1f, 0f, 0f);
+                                                    phi_3475_ = type_20_(1f, 0f, 0f, 1f, 0f, 0f);
+                                                    phi_3476_ = type_20_(1f, 0f, 0f, 1f, 0f, 0f);
                                                 } else {
                                                     let _e9683_ = (_e9656_ & 127u);
                                                     if (_e9683_ < 1024u) {
@@ -4517,8 +4517,8 @@ fn function_() {
                                                         break;
                                                     }
                                                     let _e9706_ = scan_scratch[_e9703_];
-                                                    phi_3475_ = type_17_(((_e9616_.member * _e9686_) + (_e9616_.member_1_ * _e9694_)), ((_e9616_.member * _e9690_) + (_e9616_.member_1_ * _e9698_)), ((_e9616_.member_2_ * _e9686_) + (_e9616_.member_3_ * _e9694_)), ((_e9616_.member_2_ * _e9690_) + (_e9616_.member_3_ * _e9698_)), (((_e9616_.member * _e9702_) + (_e9616_.member_1_ * _e9706_)) + _e9616_.member_4_), (((_e9616_.member_2_ * _e9702_) + (_e9616_.member_3_ * _e9706_)) + _e9616_.member_5_));
-                                                    phi_3476_ = type_17_(_e9686_, _e9690_, _e9694_, _e9698_, _e9702_, _e9706_);
+                                                    phi_3475_ = type_20_(((_e9616_.member * _e9686_) + (_e9616_.member_1_ * _e9694_)), ((_e9616_.member * _e9690_) + (_e9616_.member_1_ * _e9698_)), ((_e9616_.member_2_ * _e9686_) + (_e9616_.member_3_ * _e9694_)), ((_e9616_.member_2_ * _e9690_) + (_e9616_.member_3_ * _e9698_)), (((_e9616_.member * _e9702_) + (_e9616_.member_1_ * _e9706_)) + _e9616_.member_4_), (((_e9616_.member_2_ * _e9702_) + (_e9616_.member_3_ * _e9706_)) + _e9616_.member_5_));
+                                                    phi_3476_ = type_20_(_e9686_, _e9690_, _e9694_, _e9698_, _e9702_, _e9706_);
                                                 }
                                                 let _e9736_ = phi_3475_;
                                                 let _e9738_ = phi_3476_;
@@ -4613,9 +4613,9 @@ fn function_() {
                                                         break;
                                                     }
                                                     let _e9787_ = scan_scratch[_e9784_];
-                                                    phi_3582_ = type_17_(_e9767_, _e9771_, _e9775_, _e9779_, _e9783_, _e9787_);
+                                                    phi_3582_ = type_20_(_e9767_, _e9771_, _e9775_, _e9779_, _e9783_, _e9787_);
                                                 } else {
-                                                    phi_3582_ = type_17_(1f, 0f, 0f, 1f, 0f, 0f);
+                                                    phi_3582_ = type_20_(1f, 0f, 0f, 1f, 0f, 0f);
                                                 }
                                                 let _e9790_ = phi_3582_;
                                                 phi_3584_ = 1u;
@@ -4671,15 +4671,15 @@ fn function_() {
                                                                     break;
                                                                 }
                                                                 let _e9821_ = scan_scratch[_e9818_];
-                                                                phi_3688_ = type_17_(((_e9794_.member * _e9801_) + (_e9794_.member_1_ * _e9809_)), ((_e9794_.member * _e9805_) + (_e9794_.member_1_ * _e9813_)), ((_e9794_.member_2_ * _e9801_) + (_e9794_.member_3_ * _e9809_)), ((_e9794_.member_2_ * _e9805_) + (_e9794_.member_3_ * _e9813_)), (((_e9794_.member * _e9817_) + (_e9794_.member_1_ * _e9821_)) + _e9794_.member_4_), (((_e9794_.member_2_ * _e9817_) + (_e9794_.member_3_ * _e9821_)) + _e9794_.member_5_));
+                                                                phi_3688_ = type_20_(((_e9794_.member * _e9801_) + (_e9794_.member_1_ * _e9809_)), ((_e9794_.member * _e9805_) + (_e9794_.member_1_ * _e9813_)), ((_e9794_.member_2_ * _e9801_) + (_e9794_.member_3_ * _e9809_)), ((_e9794_.member_2_ * _e9805_) + (_e9794_.member_3_ * _e9813_)), (((_e9794_.member * _e9817_) + (_e9794_.member_1_ * _e9821_)) + _e9794_.member_4_), (((_e9794_.member_2_ * _e9817_) + (_e9794_.member_3_ * _e9821_)) + _e9794_.member_5_));
                                                             } else {
-                                                                phi_3688_ = type_17_();
+                                                                phi_3688_ = type_20_();
                                                             }
                                                             let _e9850_ = phi_3688_;
                                                             phi_3690_ = _e9850_;
                                                             phi_3691_ = select(true, false, _e9797_);
                                                         } else {
-                                                            phi_3690_ = type_17_();
+                                                            phi_3690_ = type_20_();
                                                             phi_3691_ = true;
                                                         }
                                                         let _e9853_ = phi_3690_;
@@ -4744,7 +4744,7 @@ fn function_() {
                                                         phi_3588_ = _e9883_;
                                                     } else {
                                                         phi_3585_ = u32();
-                                                        phi_3588_ = type_17_();
+                                                        phi_3588_ = type_20_();
                                                     }
                                                     let _e9887_ = phi_3585_;
                                                     let _e9889_ = phi_3588_;
@@ -4805,15 +4805,15 @@ fn function_() {
                                                         break;
                                                     }
                                                     let _e9918_ = scan_scratch[_e9915_];
-                                                    phi_3806_ = type_17_(_e9898_, _e9902_, _e9906_, _e9910_, _e9914_, _e9918_);
+                                                    phi_3806_ = type_20_(_e9898_, _e9902_, _e9906_, _e9910_, _e9914_, _e9918_);
                                                 } else {
-                                                    phi_3806_ = type_17_(1f, 0f, 0f, 1f, 0f, 0f);
+                                                    phi_3806_ = type_20_(1f, 0f, 0f, 1f, 0f, 0f);
                                                 }
                                                 let _e9921_ = phi_3806_;
                                                 if _e9658_ {
                                                     phi_3857_ = _e9921_;
                                                 } else {
-                                                    phi_3857_ = type_17_(((_e9738_.member * _e9921_.member) + (_e9738_.member_1_ * _e9921_.member_2_)), ((_e9738_.member * _e9921_.member_1_) + (_e9738_.member_1_ * _e9921_.member_3_)), ((_e9738_.member_2_ * _e9921_.member) + (_e9738_.member_3_ * _e9921_.member_2_)), ((_e9738_.member_2_ * _e9921_.member_1_) + (_e9738_.member_3_ * _e9921_.member_3_)), (((_e9738_.member * _e9921_.member_4_) + (_e9738_.member_1_ * _e9921_.member_5_)) + _e9738_.member_4_), (((_e9738_.member_2_ * _e9921_.member_4_) + (_e9738_.member_3_ * _e9921_.member_5_)) + _e9738_.member_5_));
+                                                    phi_3857_ = type_20_(((_e9738_.member * _e9921_.member) + (_e9738_.member_1_ * _e9921_.member_2_)), ((_e9738_.member * _e9921_.member_1_) + (_e9738_.member_1_ * _e9921_.member_3_)), ((_e9738_.member_2_ * _e9921_.member) + (_e9738_.member_3_ * _e9921_.member_2_)), ((_e9738_.member_2_ * _e9921_.member_1_) + (_e9738_.member_3_ * _e9921_.member_3_)), (((_e9738_.member * _e9921_.member_4_) + (_e9738_.member_1_ * _e9921_.member_5_)) + _e9738_.member_4_), (((_e9738_.member_2_ * _e9921_.member_4_) + (_e9738_.member_3_ * _e9921_.member_5_)) + _e9738_.member_5_));
                                                 }
                                                 let _e9956_ = phi_3857_;
                                                 let _e9958_ = scan_scratch[0];
@@ -5198,9 +5198,9 @@ fn function_() {
                                                     let _e10306_ = (_e10304_ - (_e9584_ * _e9496_));
                                                     if _e8583_ {
                                                         let _e10307_ = (_e9582_ + _e9582_);
-                                                        phi_4476_ = type_17_(((_e9581_ + _e9581_) - 1f), _e10307_, -(_e10307_), (1f - (_e9583_ + _e9583_)), ((_e9581_ * _e10306_) + (_e9582_ * _e10297_)), (_e10297_ - ((_e9582_ * _e10306_) + (_e9583_ * _e10297_))));
+                                                        phi_4476_ = type_20_(((_e9581_ + _e9581_) - 1f), _e10307_, -(_e10307_), (1f - (_e9583_ + _e9583_)), ((_e9581_ * _e10306_) + (_e9582_ * _e10297_)), (_e10297_ - ((_e9582_ * _e10306_) + (_e9583_ * _e10297_))));
                                                     } else {
-                                                        phi_4476_ = type_17_(1f, 0f, 0f, 1f, 0f, 0f);
+                                                        phi_4476_ = type_20_(1f, 0f, 0f, 1f, 0f, 0f);
                                                     }
                                                     let _e10322_ = phi_4476_;
                                                     if _e9617_ {
@@ -5313,8 +5313,8 @@ fn function_() {
                                                     }
                                                     workgroupBarrier();
                                                     if _e9658_ {
-                                                        phi_4679_ = type_17_(1f, 0f, 0f, 1f, 0f, 0f);
-                                                        phi_4680_ = type_17_(1f, 0f, 0f, 1f, 0f, 0f);
+                                                        phi_4679_ = type_20_(1f, 0f, 0f, 1f, 0f, 0f);
+                                                        phi_4680_ = type_20_(1f, 0f, 0f, 1f, 0f, 0f);
                                                     } else {
                                                         let _e10384_ = (_e9656_ & 127u);
                                                         if (_e10384_ < 1024u) {
@@ -5358,8 +5358,8 @@ fn function_() {
                                                             break;
                                                         }
                                                         let _e10407_ = scan_scratch[_e10404_];
-                                                        phi_4679_ = type_17_(((_e10322_.member * _e10387_) + (_e10322_.member_1_ * _e10395_)), ((_e10322_.member * _e10391_) + (_e10322_.member_1_ * _e10399_)), ((_e10322_.member_2_ * _e10387_) + (_e10322_.member_3_ * _e10395_)), ((_e10322_.member_2_ * _e10391_) + (_e10322_.member_3_ * _e10399_)), (((_e10322_.member * _e10403_) + (_e10322_.member_1_ * _e10407_)) + _e10322_.member_4_), (((_e10322_.member_2_ * _e10403_) + (_e10322_.member_3_ * _e10407_)) + _e10322_.member_5_));
-                                                        phi_4680_ = type_17_(_e10387_, _e10391_, _e10395_, _e10399_, _e10403_, _e10407_);
+                                                        phi_4679_ = type_20_(((_e10322_.member * _e10387_) + (_e10322_.member_1_ * _e10395_)), ((_e10322_.member * _e10391_) + (_e10322_.member_1_ * _e10399_)), ((_e10322_.member_2_ * _e10387_) + (_e10322_.member_3_ * _e10395_)), ((_e10322_.member_2_ * _e10391_) + (_e10322_.member_3_ * _e10399_)), (((_e10322_.member * _e10403_) + (_e10322_.member_1_ * _e10407_)) + _e10322_.member_4_), (((_e10322_.member_2_ * _e10403_) + (_e10322_.member_3_ * _e10407_)) + _e10322_.member_5_));
+                                                        phi_4680_ = type_20_(_e10387_, _e10391_, _e10395_, _e10399_, _e10403_, _e10407_);
                                                     }
                                                     let _e10437_ = phi_4679_;
                                                     let _e10439_ = phi_4680_;
@@ -5453,9 +5453,9 @@ fn function_() {
                                                             break;
                                                         }
                                                         let _e10487_ = scan_scratch[_e10484_];
-                                                        phi_4786_ = type_17_(_e10467_, _e10471_, _e10475_, _e10479_, _e10483_, _e10487_);
+                                                        phi_4786_ = type_20_(_e10467_, _e10471_, _e10475_, _e10479_, _e10483_, _e10487_);
                                                     } else {
-                                                        phi_4786_ = type_17_(1f, 0f, 0f, 1f, 0f, 0f);
+                                                        phi_4786_ = type_20_(1f, 0f, 0f, 1f, 0f, 0f);
                                                     }
                                                     let _e10490_ = phi_4786_;
                                                     phi_4788_ = 1u;
@@ -5511,15 +5511,15 @@ fn function_() {
                                                                         break;
                                                                     }
                                                                     let _e10521_ = scan_scratch[_e10518_];
-                                                                    phi_4892_ = type_17_(((_e10494_.member * _e10501_) + (_e10494_.member_1_ * _e10509_)), ((_e10494_.member * _e10505_) + (_e10494_.member_1_ * _e10513_)), ((_e10494_.member_2_ * _e10501_) + (_e10494_.member_3_ * _e10509_)), ((_e10494_.member_2_ * _e10505_) + (_e10494_.member_3_ * _e10513_)), (((_e10494_.member * _e10517_) + (_e10494_.member_1_ * _e10521_)) + _e10494_.member_4_), (((_e10494_.member_2_ * _e10517_) + (_e10494_.member_3_ * _e10521_)) + _e10494_.member_5_));
+                                                                    phi_4892_ = type_20_(((_e10494_.member * _e10501_) + (_e10494_.member_1_ * _e10509_)), ((_e10494_.member * _e10505_) + (_e10494_.member_1_ * _e10513_)), ((_e10494_.member_2_ * _e10501_) + (_e10494_.member_3_ * _e10509_)), ((_e10494_.member_2_ * _e10505_) + (_e10494_.member_3_ * _e10513_)), (((_e10494_.member * _e10517_) + (_e10494_.member_1_ * _e10521_)) + _e10494_.member_4_), (((_e10494_.member_2_ * _e10517_) + (_e10494_.member_3_ * _e10521_)) + _e10494_.member_5_));
                                                                 } else {
-                                                                    phi_4892_ = type_17_();
+                                                                    phi_4892_ = type_20_();
                                                                 }
                                                                 let _e10550_ = phi_4892_;
                                                                 phi_4894_ = _e10550_;
                                                                 phi_4895_ = select(true, false, _e10497_);
                                                             } else {
-                                                                phi_4894_ = type_17_();
+                                                                phi_4894_ = type_20_();
                                                                 phi_4895_ = true;
                                                             }
                                                             let _e10553_ = phi_4894_;
@@ -5584,7 +5584,7 @@ fn function_() {
                                                             phi_4792_ = _e10583_;
                                                         } else {
                                                             phi_4789_ = u32();
-                                                            phi_4792_ = type_17_();
+                                                            phi_4792_ = type_20_();
                                                         }
                                                         let _e10587_ = phi_4789_;
                                                         let _e10589_ = phi_4792_;
@@ -5643,15 +5643,15 @@ fn function_() {
                                                             break;
                                                         }
                                                         let _e10616_ = scan_scratch[_e10613_];
-                                                        phi_5010_ = type_17_(_e10596_, _e10600_, _e10604_, _e10608_, _e10612_, _e10616_);
+                                                        phi_5010_ = type_20_(_e10596_, _e10600_, _e10604_, _e10608_, _e10612_, _e10616_);
                                                     } else {
-                                                        phi_5010_ = type_17_(1f, 0f, 0f, 1f, 0f, 0f);
+                                                        phi_5010_ = type_20_(1f, 0f, 0f, 1f, 0f, 0f);
                                                     }
                                                     let _e10619_ = phi_5010_;
                                                     if _e9658_ {
                                                         phi_5061_ = _e10619_;
                                                     } else {
-                                                        phi_5061_ = type_17_(((_e10439_.member * _e10619_.member) + (_e10439_.member_1_ * _e10619_.member_2_)), ((_e10439_.member * _e10619_.member_1_) + (_e10439_.member_1_ * _e10619_.member_3_)), ((_e10439_.member_2_ * _e10619_.member) + (_e10439_.member_3_ * _e10619_.member_2_)), ((_e10439_.member_2_ * _e10619_.member_1_) + (_e10439_.member_3_ * _e10619_.member_3_)), (((_e10439_.member * _e10619_.member_4_) + (_e10439_.member_1_ * _e10619_.member_5_)) + _e10439_.member_4_), (((_e10439_.member_2_ * _e10619_.member_4_) + (_e10439_.member_3_ * _e10619_.member_5_)) + _e10439_.member_5_));
+                                                        phi_5061_ = type_20_(((_e10439_.member * _e10619_.member) + (_e10439_.member_1_ * _e10619_.member_2_)), ((_e10439_.member * _e10619_.member_1_) + (_e10439_.member_1_ * _e10619_.member_3_)), ((_e10439_.member_2_ * _e10619_.member) + (_e10439_.member_3_ * _e10619_.member_2_)), ((_e10439_.member_2_ * _e10619_.member_1_) + (_e10439_.member_3_ * _e10619_.member_3_)), (((_e10439_.member * _e10619_.member_4_) + (_e10439_.member_1_ * _e10619_.member_5_)) + _e10439_.member_4_), (((_e10439_.member_2_ * _e10619_.member_4_) + (_e10439_.member_3_ * _e10619_.member_5_)) + _e10439_.member_5_));
                                                     }
                                                     let _e10654_ = phi_5061_;
                                                     let _e10655_ = scan_scratch[0];
@@ -7953,9 +7953,9 @@ fn function_() {
                                                         if _e263_ {
                                                             let _e1038_ = (_e1036_ + _e1036_);
                                                             let _e1039_ = (_e1037_ + _e1037_);
-                                                            phi_8777_ = type_17_(((_e1035_ + _e1035_) - 1f), -(_e1038_), _e1038_, (1f - _e1039_), (_e1038_ * _e854_), (_e1039_ * _e854_));
+                                                            phi_8777_ = type_20_(((_e1035_ + _e1035_) - 1f), -(_e1038_), _e1038_, (1f - _e1039_), (_e1038_ * _e854_), (_e1039_ * _e854_));
                                                         } else {
-                                                            phi_8777_ = type_17_(1f, 0f, 0f, 1f, 0f, 0f);
+                                                            phi_8777_ = type_20_(1f, 0f, 0f, 1f, 0f, 0f);
                                                         }
                                                         let _e1048_ = phi_8777_;
                                                         switch bitcast<i32>(_e690_) {
@@ -8088,11 +8088,11 @@ fn function_() {
                                                                 break;
                                                             }
                                                             let _e1116_ = scan_scratch[_e1113_];
-                                                            phi_8945_ = type_17_(((_e1048_.member * _e1096_) + (_e1048_.member_1_ * _e1104_)), ((_e1048_.member * _e1100_) + (_e1048_.member_1_ * _e1108_)), ((_e1048_.member_2_ * _e1096_) + (_e1048_.member_3_ * _e1104_)), ((_e1048_.member_2_ * _e1100_) + (_e1048_.member_3_ * _e1108_)), (((_e1048_.member * _e1112_) + (_e1048_.member_1_ * _e1116_)) + _e1048_.member_4_), (((_e1048_.member_2_ * _e1112_) + (_e1048_.member_3_ * _e1116_)) + _e1048_.member_5_));
-                                                            phi_8946_ = type_17_(_e1096_, _e1100_, _e1104_, _e1108_, _e1112_, _e1116_);
+                                                            phi_8945_ = type_20_(((_e1048_.member * _e1096_) + (_e1048_.member_1_ * _e1104_)), ((_e1048_.member * _e1100_) + (_e1048_.member_1_ * _e1108_)), ((_e1048_.member_2_ * _e1096_) + (_e1048_.member_3_ * _e1104_)), ((_e1048_.member_2_ * _e1100_) + (_e1048_.member_3_ * _e1108_)), (((_e1048_.member * _e1112_) + (_e1048_.member_1_ * _e1116_)) + _e1048_.member_4_), (((_e1048_.member_2_ * _e1112_) + (_e1048_.member_3_ * _e1116_)) + _e1048_.member_5_));
+                                                            phi_8946_ = type_20_(_e1096_, _e1100_, _e1104_, _e1108_, _e1112_, _e1116_);
                                                         } else {
-                                                            phi_8945_ = type_17_(1f, 0f, 0f, 1f, 0f, 0f);
-                                                            phi_8946_ = type_17_(1f, 0f, 0f, 1f, 0f, 0f);
+                                                            phi_8945_ = type_20_(1f, 0f, 0f, 1f, 0f, 0f);
+                                                            phi_8946_ = type_20_(1f, 0f, 0f, 1f, 0f, 0f);
                                                         }
                                                         let _e1146_ = phi_8945_;
                                                         let _e1148_ = phi_8946_;
@@ -8186,9 +8186,9 @@ fn function_() {
                                                                 break;
                                                             }
                                                             let _e1197_ = scan_scratch[_e1194_];
-                                                            phi_9052_ = type_17_(_e1177_, _e1181_, _e1185_, _e1189_, _e1193_, _e1197_);
+                                                            phi_9052_ = type_20_(_e1177_, _e1181_, _e1185_, _e1189_, _e1193_, _e1197_);
                                                         } else {
-                                                            phi_9052_ = type_17_(1f, 0f, 0f, 1f, 0f, 0f);
+                                                            phi_9052_ = type_20_(1f, 0f, 0f, 1f, 0f, 0f);
                                                         }
                                                         let _e1200_ = phi_9052_;
                                                         phi_9054_ = 1u;
@@ -8243,15 +8243,15 @@ fn function_() {
                                                                             break;
                                                                         }
                                                                         let _e1231_ = scan_scratch[_e1228_];
-                                                                        phi_9157_ = type_17_(((_e1204_.member * _e1211_) + (_e1204_.member_1_ * _e1219_)), ((_e1204_.member * _e1215_) + (_e1204_.member_1_ * _e1223_)), ((_e1204_.member_2_ * _e1211_) + (_e1204_.member_3_ * _e1219_)), ((_e1204_.member_2_ * _e1215_) + (_e1204_.member_3_ * _e1223_)), (((_e1204_.member * _e1227_) + (_e1204_.member_1_ * _e1231_)) + _e1204_.member_4_), (((_e1204_.member_2_ * _e1227_) + (_e1204_.member_3_ * _e1231_)) + _e1204_.member_5_));
+                                                                        phi_9157_ = type_20_(((_e1204_.member * _e1211_) + (_e1204_.member_1_ * _e1219_)), ((_e1204_.member * _e1215_) + (_e1204_.member_1_ * _e1223_)), ((_e1204_.member_2_ * _e1211_) + (_e1204_.member_3_ * _e1219_)), ((_e1204_.member_2_ * _e1215_) + (_e1204_.member_3_ * _e1223_)), (((_e1204_.member * _e1227_) + (_e1204_.member_1_ * _e1231_)) + _e1204_.member_4_), (((_e1204_.member_2_ * _e1227_) + (_e1204_.member_3_ * _e1231_)) + _e1204_.member_5_));
                                                                     } else {
-                                                                        phi_9157_ = type_17_();
+                                                                        phi_9157_ = type_20_();
                                                                     }
                                                                     let _e1260_ = phi_9157_;
                                                                     phi_9159_ = _e1260_;
                                                                     phi_9160_ = select(true, false, _e1206_);
                                                                 } else {
-                                                                    phi_9159_ = type_17_();
+                                                                    phi_9159_ = type_20_();
                                                                     phi_9160_ = true;
                                                                 }
                                                                 let _e1263_ = phi_9159_;
@@ -8316,7 +8316,7 @@ fn function_() {
                                                                 phi_9058_ = _e1293_;
                                                             } else {
                                                                 phi_9055_ = u32();
-                                                                phi_9058_ = type_17_();
+                                                                phi_9058_ = type_20_();
                                                             }
                                                             let _e1297_ = phi_9055_;
                                                             let _e1299_ = phi_9058_;
@@ -8751,9 +8751,9 @@ fn function_() {
                                                             if _e263_ {
                                                                 let _e1685_ = (_e1683_ + _e1683_);
                                                                 let _e1686_ = (_e1684_ + _e1684_);
-                                                                phi_10090_ = type_17_(((_e1682_ + _e1682_) - 1f), -(_e1685_), _e1685_, (1f - _e1686_), (_e1685_ * _e867_), (_e1686_ * _e867_));
+                                                                phi_10090_ = type_20_(((_e1682_ + _e1682_) - 1f), -(_e1685_), _e1685_, (1f - _e1686_), (_e1685_ * _e867_), (_e1686_ * _e867_));
                                                             } else {
-                                                                phi_10090_ = type_17_(1f, 0f, 0f, 1f, 0f, 0f);
+                                                                phi_10090_ = type_20_(1f, 0f, 0f, 1f, 0f, 0f);
                                                             }
                                                             let _e1695_ = phi_10090_;
                                                             switch bitcast<i32>(_e690_) {
@@ -8883,11 +8883,11 @@ fn function_() {
                                                                     break;
                                                                 }
                                                                 let _e1758_ = scan_scratch[_e1755_];
-                                                                phi_10258_ = type_17_(((_e1695_.member * _e1738_) + (_e1695_.member_1_ * _e1746_)), ((_e1695_.member * _e1742_) + (_e1695_.member_1_ * _e1750_)), ((_e1695_.member_2_ * _e1738_) + (_e1695_.member_3_ * _e1746_)), ((_e1695_.member_2_ * _e1742_) + (_e1695_.member_3_ * _e1750_)), (((_e1695_.member * _e1754_) + (_e1695_.member_1_ * _e1758_)) + _e1695_.member_4_), (((_e1695_.member_2_ * _e1754_) + (_e1695_.member_3_ * _e1758_)) + _e1695_.member_5_));
-                                                                phi_10259_ = type_17_(_e1738_, _e1742_, _e1746_, _e1750_, _e1754_, _e1758_);
+                                                                phi_10258_ = type_20_(((_e1695_.member * _e1738_) + (_e1695_.member_1_ * _e1746_)), ((_e1695_.member * _e1742_) + (_e1695_.member_1_ * _e1750_)), ((_e1695_.member_2_ * _e1738_) + (_e1695_.member_3_ * _e1746_)), ((_e1695_.member_2_ * _e1742_) + (_e1695_.member_3_ * _e1750_)), (((_e1695_.member * _e1754_) + (_e1695_.member_1_ * _e1758_)) + _e1695_.member_4_), (((_e1695_.member_2_ * _e1754_) + (_e1695_.member_3_ * _e1758_)) + _e1695_.member_5_));
+                                                                phi_10259_ = type_20_(_e1738_, _e1742_, _e1746_, _e1750_, _e1754_, _e1758_);
                                                             } else {
-                                                                phi_10258_ = type_17_(1f, 0f, 0f, 1f, 0f, 0f);
-                                                                phi_10259_ = type_17_(1f, 0f, 0f, 1f, 0f, 0f);
+                                                                phi_10258_ = type_20_(1f, 0f, 0f, 1f, 0f, 0f);
+                                                                phi_10259_ = type_20_(1f, 0f, 0f, 1f, 0f, 0f);
                                                             }
                                                             let _e1788_ = phi_10258_;
                                                             let _e1790_ = phi_10259_;
@@ -8980,9 +8980,9 @@ fn function_() {
                                                                     break;
                                                                 }
                                                                 let _e1838_ = scan_scratch[_e1835_];
-                                                                phi_10365_ = type_17_(_e1818_, _e1822_, _e1826_, _e1830_, _e1834_, _e1838_);
+                                                                phi_10365_ = type_20_(_e1818_, _e1822_, _e1826_, _e1830_, _e1834_, _e1838_);
                                                             } else {
-                                                                phi_10365_ = type_17_(1f, 0f, 0f, 1f, 0f, 0f);
+                                                                phi_10365_ = type_20_(1f, 0f, 0f, 1f, 0f, 0f);
                                                             }
                                                             let _e1841_ = phi_10365_;
                                                             phi_10367_ = 1u;
@@ -9037,15 +9037,15 @@ fn function_() {
                                                                                 break;
                                                                             }
                                                                             let _e1872_ = scan_scratch[_e1869_];
-                                                                            phi_10470_ = type_17_(((_e1845_.member * _e1852_) + (_e1845_.member_1_ * _e1860_)), ((_e1845_.member * _e1856_) + (_e1845_.member_1_ * _e1864_)), ((_e1845_.member_2_ * _e1852_) + (_e1845_.member_3_ * _e1860_)), ((_e1845_.member_2_ * _e1856_) + (_e1845_.member_3_ * _e1864_)), (((_e1845_.member * _e1868_) + (_e1845_.member_1_ * _e1872_)) + _e1845_.member_4_), (((_e1845_.member_2_ * _e1868_) + (_e1845_.member_3_ * _e1872_)) + _e1845_.member_5_));
+                                                                            phi_10470_ = type_20_(((_e1845_.member * _e1852_) + (_e1845_.member_1_ * _e1860_)), ((_e1845_.member * _e1856_) + (_e1845_.member_1_ * _e1864_)), ((_e1845_.member_2_ * _e1852_) + (_e1845_.member_3_ * _e1860_)), ((_e1845_.member_2_ * _e1856_) + (_e1845_.member_3_ * _e1864_)), (((_e1845_.member * _e1868_) + (_e1845_.member_1_ * _e1872_)) + _e1845_.member_4_), (((_e1845_.member_2_ * _e1868_) + (_e1845_.member_3_ * _e1872_)) + _e1845_.member_5_));
                                                                         } else {
-                                                                            phi_10470_ = type_17_();
+                                                                            phi_10470_ = type_20_();
                                                                         }
                                                                         let _e1901_ = phi_10470_;
                                                                         phi_10472_ = _e1901_;
                                                                         phi_10473_ = select(true, false, _e1847_);
                                                                     } else {
-                                                                        phi_10472_ = type_17_();
+                                                                        phi_10472_ = type_20_();
                                                                         phi_10473_ = true;
                                                                     }
                                                                     let _e1904_ = phi_10472_;
@@ -9110,7 +9110,7 @@ fn function_() {
                                                                     phi_10371_ = _e1934_;
                                                                 } else {
                                                                     phi_10368_ = u32();
-                                                                    phi_10371_ = type_17_();
+                                                                    phi_10371_ = type_20_();
                                                                 }
                                                                 let _e1938_ = phi_10368_;
                                                                 let _e1940_ = phi_10371_;
@@ -11810,9 +11810,9 @@ fn function_() {
                                                     let _e4390_ = (_e4367_ + _e4367_);
                                                     let _e4393_ = (_e4382_ - (_e4352_ * _e4389_));
                                                     let _e4394_ = (_e4375_ - _e4389_);
-                                                    phi_14670_ = type_17_(((_e4366_ + _e4366_) - 1f), _e4390_, -(_e4390_), (1f - (_e4368_ + _e4368_)), ((_e4366_ * _e4393_) + (_e4367_ * _e4394_)), (_e4394_ - ((_e4367_ * _e4393_) + (_e4368_ * _e4394_))));
+                                                    phi_14670_ = type_20_(((_e4366_ + _e4366_) - 1f), _e4390_, -(_e4390_), (1f - (_e4368_ + _e4368_)), ((_e4366_ * _e4393_) + (_e4367_ * _e4394_)), (_e4394_ - ((_e4367_ * _e4393_) + (_e4368_ * _e4394_))));
                                                 } else {
-                                                    phi_14670_ = type_17_(1f, 0f, 0f, 1f, 0f, 0f);
+                                                    phi_14670_ = type_20_(1f, 0f, 0f, 1f, 0f, 0f);
                                                 }
                                                 let _e4408_ = phi_14670_;
                                                 let _e4413_ = ((_e128_ * 8u) + (((_e127_ * _e121_) + _e145_) * 16u));
@@ -11887,8 +11887,8 @@ fn function_() {
                                                 }
                                                 workgroupBarrier();
                                                 if _e4433_ {
-                                                    phi_14846_ = type_17_(1f, 0f, 0f, 1f, 0f, 0f);
-                                                    phi_14847_ = type_17_(1f, 0f, 0f, 1f, 0f, 0f);
+                                                    phi_14846_ = type_20_(1f, 0f, 0f, 1f, 0f, 0f);
+                                                    phi_14847_ = type_20_(1f, 0f, 0f, 1f, 0f, 0f);
                                                 } else {
                                                     let _e4458_ = (_e4431_ & 127u);
                                                     if (_e4458_ < 1024u) {
@@ -11932,8 +11932,8 @@ fn function_() {
                                                         break;
                                                     }
                                                     let _e4481_ = scan_scratch[_e4478_];
-                                                    phi_14846_ = type_17_(((_e4408_.member * _e4461_) + (_e4408_.member_1_ * _e4469_)), ((_e4408_.member * _e4465_) + (_e4408_.member_1_ * _e4473_)), ((_e4408_.member_2_ * _e4461_) + (_e4408_.member_3_ * _e4469_)), ((_e4408_.member_2_ * _e4465_) + (_e4408_.member_3_ * _e4473_)), (((_e4408_.member * _e4477_) + (_e4408_.member_1_ * _e4481_)) + _e4408_.member_4_), (((_e4408_.member_2_ * _e4477_) + (_e4408_.member_3_ * _e4481_)) + _e4408_.member_5_));
-                                                    phi_14847_ = type_17_(_e4461_, _e4465_, _e4469_, _e4473_, _e4477_, _e4481_);
+                                                    phi_14846_ = type_20_(((_e4408_.member * _e4461_) + (_e4408_.member_1_ * _e4469_)), ((_e4408_.member * _e4465_) + (_e4408_.member_1_ * _e4473_)), ((_e4408_.member_2_ * _e4461_) + (_e4408_.member_3_ * _e4469_)), ((_e4408_.member_2_ * _e4465_) + (_e4408_.member_3_ * _e4473_)), (((_e4408_.member * _e4477_) + (_e4408_.member_1_ * _e4481_)) + _e4408_.member_4_), (((_e4408_.member_2_ * _e4477_) + (_e4408_.member_3_ * _e4481_)) + _e4408_.member_5_));
+                                                    phi_14847_ = type_20_(_e4461_, _e4465_, _e4469_, _e4473_, _e4477_, _e4481_);
                                                 }
                                                 let _e4511_ = phi_14846_;
                                                 let _e4513_ = phi_14847_;
@@ -12028,9 +12028,9 @@ fn function_() {
                                                         break;
                                                     }
                                                     let _e4562_ = scan_scratch[_e4559_];
-                                                    phi_14953_ = type_17_(_e4542_, _e4546_, _e4550_, _e4554_, _e4558_, _e4562_);
+                                                    phi_14953_ = type_20_(_e4542_, _e4546_, _e4550_, _e4554_, _e4558_, _e4562_);
                                                 } else {
-                                                    phi_14953_ = type_17_(1f, 0f, 0f, 1f, 0f, 0f);
+                                                    phi_14953_ = type_20_(1f, 0f, 0f, 1f, 0f, 0f);
                                                 }
                                                 let _e4565_ = phi_14953_;
                                                 phi_14955_ = 1u;
@@ -12086,15 +12086,15 @@ fn function_() {
                                                                     break;
                                                                 }
                                                                 let _e4596_ = scan_scratch[_e4593_];
-                                                                phi_15059_ = type_17_(((_e4569_.member * _e4576_) + (_e4569_.member_1_ * _e4584_)), ((_e4569_.member * _e4580_) + (_e4569_.member_1_ * _e4588_)), ((_e4569_.member_2_ * _e4576_) + (_e4569_.member_3_ * _e4584_)), ((_e4569_.member_2_ * _e4580_) + (_e4569_.member_3_ * _e4588_)), (((_e4569_.member * _e4592_) + (_e4569_.member_1_ * _e4596_)) + _e4569_.member_4_), (((_e4569_.member_2_ * _e4592_) + (_e4569_.member_3_ * _e4596_)) + _e4569_.member_5_));
+                                                                phi_15059_ = type_20_(((_e4569_.member * _e4576_) + (_e4569_.member_1_ * _e4584_)), ((_e4569_.member * _e4580_) + (_e4569_.member_1_ * _e4588_)), ((_e4569_.member_2_ * _e4576_) + (_e4569_.member_3_ * _e4584_)), ((_e4569_.member_2_ * _e4580_) + (_e4569_.member_3_ * _e4588_)), (((_e4569_.member * _e4592_) + (_e4569_.member_1_ * _e4596_)) + _e4569_.member_4_), (((_e4569_.member_2_ * _e4592_) + (_e4569_.member_3_ * _e4596_)) + _e4569_.member_5_));
                                                             } else {
-                                                                phi_15059_ = type_17_();
+                                                                phi_15059_ = type_20_();
                                                             }
                                                             let _e4625_ = phi_15059_;
                                                             phi_15061_ = _e4625_;
                                                             phi_15062_ = select(true, false, _e4572_);
                                                         } else {
-                                                            phi_15061_ = type_17_();
+                                                            phi_15061_ = type_20_();
                                                             phi_15062_ = true;
                                                         }
                                                         let _e4628_ = phi_15061_;
@@ -12159,7 +12159,7 @@ fn function_() {
                                                         phi_14959_ = _e4658_;
                                                     } else {
                                                         phi_14956_ = u32();
-                                                        phi_14959_ = type_17_();
+                                                        phi_14959_ = type_20_();
                                                     }
                                                     let _e4662_ = phi_14956_;
                                                     let _e4664_ = phi_14959_;
@@ -12220,15 +12220,15 @@ fn function_() {
                                                         break;
                                                     }
                                                     let _e4693_ = scan_scratch[_e4690_];
-                                                    phi_15177_ = type_17_(_e4673_, _e4677_, _e4681_, _e4685_, _e4689_, _e4693_);
+                                                    phi_15177_ = type_20_(_e4673_, _e4677_, _e4681_, _e4685_, _e4689_, _e4693_);
                                                 } else {
-                                                    phi_15177_ = type_17_(1f, 0f, 0f, 1f, 0f, 0f);
+                                                    phi_15177_ = type_20_(1f, 0f, 0f, 1f, 0f, 0f);
                                                 }
                                                 let _e4696_ = phi_15177_;
                                                 if _e4433_ {
                                                     phi_15228_ = _e4696_;
                                                 } else {
-                                                    phi_15228_ = type_17_(((_e4513_.member * _e4696_.member) + (_e4513_.member_1_ * _e4696_.member_2_)), ((_e4513_.member * _e4696_.member_1_) + (_e4513_.member_1_ * _e4696_.member_3_)), ((_e4513_.member_2_ * _e4696_.member) + (_e4513_.member_3_ * _e4696_.member_2_)), ((_e4513_.member_2_ * _e4696_.member_1_) + (_e4513_.member_3_ * _e4696_.member_3_)), (((_e4513_.member * _e4696_.member_4_) + (_e4513_.member_1_ * _e4696_.member_5_)) + _e4513_.member_4_), (((_e4513_.member_2_ * _e4696_.member_4_) + (_e4513_.member_3_ * _e4696_.member_5_)) + _e4513_.member_5_));
+                                                    phi_15228_ = type_20_(((_e4513_.member * _e4696_.member) + (_e4513_.member_1_ * _e4696_.member_2_)), ((_e4513_.member * _e4696_.member_1_) + (_e4513_.member_1_ * _e4696_.member_3_)), ((_e4513_.member_2_ * _e4696_.member) + (_e4513_.member_3_ * _e4696_.member_2_)), ((_e4513_.member_2_ * _e4696_.member_1_) + (_e4513_.member_3_ * _e4696_.member_3_)), (((_e4513_.member * _e4696_.member_4_) + (_e4513_.member_1_ * _e4696_.member_5_)) + _e4513_.member_4_), (((_e4513_.member_2_ * _e4696_.member_4_) + (_e4513_.member_3_ * _e4696_.member_5_)) + _e4513_.member_5_));
                                                 }
                                                 let _e4731_ = phi_15228_;
                                                 let _e4733_ = scan_scratch[0];
@@ -12929,9 +12929,9 @@ fn function_() {
                                                         let _e5354_ = (_e5331_ + _e5331_);
                                                         let _e5357_ = (_e5346_ - (_e5316_ * _e5353_));
                                                         let _e5358_ = (_e5339_ - _e5353_);
-                                                        phi_16291_ = type_17_(((_e5330_ + _e5330_) - 1f), _e5354_, -(_e5354_), (1f - (_e5332_ + _e5332_)), ((_e5330_ * _e5357_) + (_e5331_ * _e5358_)), (_e5358_ - ((_e5331_ * _e5357_) + (_e5332_ * _e5358_))));
+                                                        phi_16291_ = type_20_(((_e5330_ + _e5330_) - 1f), _e5354_, -(_e5354_), (1f - (_e5332_ + _e5332_)), ((_e5330_ * _e5357_) + (_e5331_ * _e5358_)), (_e5358_ - ((_e5331_ * _e5357_) + (_e5332_ * _e5358_))));
                                                     } else {
-                                                        phi_16291_ = type_17_(1f, 0f, 0f, 1f, 0f, 0f);
+                                                        phi_16291_ = type_20_(1f, 0f, 0f, 1f, 0f, 0f);
                                                     }
                                                     let _e5372_ = phi_16291_;
                                                     let _e5375_ = (_e4413_ + ((4u + _e4037_) * 2u));
@@ -13001,8 +13001,8 @@ fn function_() {
                                                     }
                                                     workgroupBarrier();
                                                     if _e4433_ {
-                                                        phi_16467_ = type_17_(1f, 0f, 0f, 1f, 0f, 0f);
-                                                        phi_16468_ = type_17_(1f, 0f, 0f, 1f, 0f, 0f);
+                                                        phi_16467_ = type_20_(1f, 0f, 0f, 1f, 0f, 0f);
+                                                        phi_16468_ = type_20_(1f, 0f, 0f, 1f, 0f, 0f);
                                                     } else {
                                                         let _e5412_ = (_e4431_ & 127u);
                                                         if (_e5412_ < 1024u) {
@@ -13046,8 +13046,8 @@ fn function_() {
                                                             break;
                                                         }
                                                         let _e5435_ = scan_scratch[_e5432_];
-                                                        phi_16467_ = type_17_(((_e5372_.member * _e5415_) + (_e5372_.member_1_ * _e5423_)), ((_e5372_.member * _e5419_) + (_e5372_.member_1_ * _e5427_)), ((_e5372_.member_2_ * _e5415_) + (_e5372_.member_3_ * _e5423_)), ((_e5372_.member_2_ * _e5419_) + (_e5372_.member_3_ * _e5427_)), (((_e5372_.member * _e5431_) + (_e5372_.member_1_ * _e5435_)) + _e5372_.member_4_), (((_e5372_.member_2_ * _e5431_) + (_e5372_.member_3_ * _e5435_)) + _e5372_.member_5_));
-                                                        phi_16468_ = type_17_(_e5415_, _e5419_, _e5423_, _e5427_, _e5431_, _e5435_);
+                                                        phi_16467_ = type_20_(((_e5372_.member * _e5415_) + (_e5372_.member_1_ * _e5423_)), ((_e5372_.member * _e5419_) + (_e5372_.member_1_ * _e5427_)), ((_e5372_.member_2_ * _e5415_) + (_e5372_.member_3_ * _e5423_)), ((_e5372_.member_2_ * _e5419_) + (_e5372_.member_3_ * _e5427_)), (((_e5372_.member * _e5431_) + (_e5372_.member_1_ * _e5435_)) + _e5372_.member_4_), (((_e5372_.member_2_ * _e5431_) + (_e5372_.member_3_ * _e5435_)) + _e5372_.member_5_));
+                                                        phi_16468_ = type_20_(_e5415_, _e5419_, _e5423_, _e5427_, _e5431_, _e5435_);
                                                     }
                                                     let _e5465_ = phi_16467_;
                                                     let _e5467_ = phi_16468_;
@@ -13141,9 +13141,9 @@ fn function_() {
                                                             break;
                                                         }
                                                         let _e5515_ = scan_scratch[_e5512_];
-                                                        phi_16574_ = type_17_(_e5495_, _e5499_, _e5503_, _e5507_, _e5511_, _e5515_);
+                                                        phi_16574_ = type_20_(_e5495_, _e5499_, _e5503_, _e5507_, _e5511_, _e5515_);
                                                     } else {
-                                                        phi_16574_ = type_17_(1f, 0f, 0f, 1f, 0f, 0f);
+                                                        phi_16574_ = type_20_(1f, 0f, 0f, 1f, 0f, 0f);
                                                     }
                                                     let _e5518_ = phi_16574_;
                                                     phi_16576_ = 1u;
@@ -13199,15 +13199,15 @@ fn function_() {
                                                                         break;
                                                                     }
                                                                     let _e5549_ = scan_scratch[_e5546_];
-                                                                    phi_16680_ = type_17_(((_e5522_.member * _e5529_) + (_e5522_.member_1_ * _e5537_)), ((_e5522_.member * _e5533_) + (_e5522_.member_1_ * _e5541_)), ((_e5522_.member_2_ * _e5529_) + (_e5522_.member_3_ * _e5537_)), ((_e5522_.member_2_ * _e5533_) + (_e5522_.member_3_ * _e5541_)), (((_e5522_.member * _e5545_) + (_e5522_.member_1_ * _e5549_)) + _e5522_.member_4_), (((_e5522_.member_2_ * _e5545_) + (_e5522_.member_3_ * _e5549_)) + _e5522_.member_5_));
+                                                                    phi_16680_ = type_20_(((_e5522_.member * _e5529_) + (_e5522_.member_1_ * _e5537_)), ((_e5522_.member * _e5533_) + (_e5522_.member_1_ * _e5541_)), ((_e5522_.member_2_ * _e5529_) + (_e5522_.member_3_ * _e5537_)), ((_e5522_.member_2_ * _e5533_) + (_e5522_.member_3_ * _e5541_)), (((_e5522_.member * _e5545_) + (_e5522_.member_1_ * _e5549_)) + _e5522_.member_4_), (((_e5522_.member_2_ * _e5545_) + (_e5522_.member_3_ * _e5549_)) + _e5522_.member_5_));
                                                                 } else {
-                                                                    phi_16680_ = type_17_();
+                                                                    phi_16680_ = type_20_();
                                                                 }
                                                                 let _e5578_ = phi_16680_;
                                                                 phi_16682_ = _e5578_;
                                                                 phi_16683_ = select(true, false, _e5525_);
                                                             } else {
-                                                                phi_16682_ = type_17_();
+                                                                phi_16682_ = type_20_();
                                                                 phi_16683_ = true;
                                                             }
                                                             let _e5581_ = phi_16682_;
@@ -13272,7 +13272,7 @@ fn function_() {
                                                             phi_16580_ = _e5611_;
                                                         } else {
                                                             phi_16577_ = u32();
-                                                            phi_16580_ = type_17_();
+                                                            phi_16580_ = type_20_();
                                                         }
                                                         let _e5615_ = phi_16577_;
                                                         let _e5617_ = phi_16580_;
@@ -13331,15 +13331,15 @@ fn function_() {
                                                             break;
                                                         }
                                                         let _e5644_ = scan_scratch[_e5641_];
-                                                        phi_16798_ = type_17_(_e5624_, _e5628_, _e5632_, _e5636_, _e5640_, _e5644_);
+                                                        phi_16798_ = type_20_(_e5624_, _e5628_, _e5632_, _e5636_, _e5640_, _e5644_);
                                                     } else {
-                                                        phi_16798_ = type_17_(1f, 0f, 0f, 1f, 0f, 0f);
+                                                        phi_16798_ = type_20_(1f, 0f, 0f, 1f, 0f, 0f);
                                                     }
                                                     let _e5647_ = phi_16798_;
                                                     if _e4433_ {
                                                         phi_16849_ = _e5647_;
                                                     } else {
-                                                        phi_16849_ = type_17_(((_e5467_.member * _e5647_.member) + (_e5467_.member_1_ * _e5647_.member_2_)), ((_e5467_.member * _e5647_.member_1_) + (_e5467_.member_1_ * _e5647_.member_3_)), ((_e5467_.member_2_ * _e5647_.member) + (_e5467_.member_3_ * _e5647_.member_2_)), ((_e5467_.member_2_ * _e5647_.member_1_) + (_e5467_.member_3_ * _e5647_.member_3_)), (((_e5467_.member * _e5647_.member_4_) + (_e5467_.member_1_ * _e5647_.member_5_)) + _e5467_.member_4_), (((_e5467_.member_2_ * _e5647_.member_4_) + (_e5467_.member_3_ * _e5647_.member_5_)) + _e5467_.member_5_));
+                                                        phi_16849_ = type_20_(((_e5467_.member * _e5647_.member) + (_e5467_.member_1_ * _e5647_.member_2_)), ((_e5467_.member * _e5647_.member_1_) + (_e5467_.member_1_ * _e5647_.member_3_)), ((_e5467_.member_2_ * _e5647_.member) + (_e5467_.member_3_ * _e5647_.member_2_)), ((_e5467_.member_2_ * _e5647_.member_1_) + (_e5467_.member_3_ * _e5647_.member_3_)), (((_e5467_.member * _e5647_.member_4_) + (_e5467_.member_1_ * _e5647_.member_5_)) + _e5467_.member_4_), (((_e5467_.member_2_ * _e5647_.member_4_) + (_e5467_.member_3_ * _e5647_.member_5_)) + _e5467_.member_5_));
                                                     }
                                                     let _e5682_ = phi_16849_;
                                                     let _e5683_ = scan_scratch[0];
