@@ -145,7 +145,7 @@ F(label, value) = u32le(len(label_utf8)) || label_utf8 || u64le(len(value_bytes)
 
 All tier prefix lists encode `L = u8(count) || (u8(tier[0]) || digest[0][32]) || ... || (u8(tier[count-1]) || digest[count-1][32])` across `1 + 33 * count` bytes, where `count = max_tier + 1` spans 1 through 4 and `tier[k] == k` is strictly contiguous.
 
-Because the Arena 0 Lite payload embeds self-contained Lite control descriptors, `CP1`, `U_int`, `W_ctrl`, and Lite `W_readout`, container tier stripping preserves authenticated parametric control descriptors and signatures without re-signing (`REQ-5.6`).
+Because the Arena 0 Lite payload embeds self-contained unified Arena 0 `ControlBus` v5 `GRA` tables (`D = H = M = 16, R = 8`, `GRA_MAX_XI = 64`), `W_ro_head`, and Lite `W_ro`, container tier stripping preserves authenticated parametric control descriptors and signatures without re-signing (`REQ-5.6`).
 
 ```text
 +---------------------------------------------------------------------------------------------------+
@@ -496,7 +496,7 @@ The `DNPL` logical metadata prefix spans `logical_prefix = inner[192..plan_offse
 
 | `logical_prefix` Offset | Structure / Content | Addressing Base & Invariant |
 | :--- | :--- | :--- |
-| 0..64 | Plaintext `DNPL` Inner Preamble | `magic = "DNPL"`, version 4.0, `protection_profile`, `auth_kind`, `buyer_max_tier`, `sample_rate_train_hz = 48000` |
+| 0..64 | Plaintext `DNPL` Inner Preamble | `magic = "DNPL"`, version 5.0, `protection_profile`, `auth_kind`, `buyer_max_tier`, `sample_rate_train_hz = 48000` |
 | 64..192 | Logical 128-byte Chunk Directory | Virtual plaintext `.dnam` offsets (`immutable_header_offset = 192`, `shared_binary_length == 0` when `dbin_prefix_bytes > 0`, `dbin_offset`, `dbin_prefix_bytes`, `tier_start`, `original_tier_ends[4]`, `reserved_tail` = 24 zero bytes) |
 | 192..`align64(192 + l_hdr_len)` | Canonical RFC 8785 JCS Immutable Header | Unencrypted `"architecture": "sona"`, `"version": "5.0.0"` JSON zero-padded to a 64 B boundary (`l_hdr_len = immutable_header_length`) |
 | `align64(192 + l_hdr_len)`..`logical_prefix_len` | Embedded `.dnam-bin` Register Prefix (`dbin_prefix`) | Verbatim 64 B-aligned `dbin_prefix` (0 B only in empty-dbin test fixtures; otherwise trailing length strictly equals `logical_dnam_dir.dbin_prefix_bytes` and inner `shared_record` `shared_bytes` is 0 B) |

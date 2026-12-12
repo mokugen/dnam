@@ -51,7 +51,7 @@ For each tier t in 0..4 owning range [start_t .. end_t):
 
 Encoders propagate signs across strip wire regions via IEEE-754 sign-bit XOR (`0x8000` on nonzero `fp16` magnitudes and negation on nonzero `f32`, leaving +0.0 untouched), paired with toggling the explicit `u16` `rect_sign_mask` bit for lane `l` whenever `s[lane] < 0.0`.
 
-Because clamped AlgADAA1(4096) odd/even channels preserve parity, `g_pre` and `SE-Bus` are strictly even, cyclic GLU cancels pair signs, ParaLRU `rho_i` and `C^2` `soft_rect` commute with `rect_sign_mask`, and Predictor-Corrector PHS `k_eff` is strictly even, forward audio parity stays 0.000000 ULP across Arena 0..3 and commutes losslessly with tier stripping:
+Because clamped AlgADAA1(4096) odd/even channels preserve parity, 1-pole ballistic D_c envelopes and `UnifiedLogKneeVca` are strictly even, ParaLRU `rho_i` and C^2 `soft_rect` commute with `rect_sign_mask`, and linear ZDF TPT-SVF `L_c` is sign-equivariant, forward audio parity stays 0.000000 ULP across Arena 0..3 and commutes losslessly with tier stripping:
 
 | SONA Wire Target | Per-Arena Strip Span | Sign-Flip Transformation |
 | :--- | :--- | :--- |
@@ -67,11 +67,10 @@ The continuous buyer gauge applies orthogonal rotations $\mathbf{Q}_{\text{head}
 
 | `SO(4)`/`SO(8)` Rotation Target | Arena Location / Indexing | Rotated Columns & Strict Exclusions |
 | :--- | :--- | :--- |
-| Arena 0 `cp1_base.main_base[l][0..4]` | `ExactIntMainAccumulator` `CP1` contributors (inline or `"CP1\0"` overflow) | Rotate 4-float prefix `main_base[l][0..4]` across each `CP1` contributor; pair with `Q_head` on `W_ro_head` |
-| Arena 0 `u_int_base[r][0..4]` | `ExactIntMainAccumulator` `U_int^base[:,0..4]` for row `r` in 0..4 | Rotate strictly elements 0..4 (16 B) of each row feeding `z_head[0..4]` |
-| Unified Arena 0 `GRA` `z_head`/`z_stage` | `z_head[0..8]` and `z_stage[0..16]` readout/projection pairs | Pair orthogonal `Q_head`/`Q_stage` rotations with inverse transpose on `W_ro_head` and stage sensitivity matrices (`<= -110 dB` null) |
+| Unified Arena 0 `GRA` `z_head[0..8]` | `z_head[0..8]` output rows + cold fp16 `W_ro_head[8][2][24]` | Pair orthogonal `Q_head` in `SO(4)`/`SO(8)` on `z_head[0..8]` with inverse transpose `Q_head^T` on `W_ro_head` (`<= -110 dB` null) |
+| Unified Arena 0 `GRA` `z_stage[0..16]` | `z_stage[0..16]` output rows + stage sensitivity projections | Pair orthogonal `Q_stage` in `SO(4)`/`SO(8)` on `z_stage` with inverse transpose on stage sensitivity matrices (`<= -110 dB` null) |
 
-The rotation excludes `v_base` to preserve FM $0.5 \cdot ((\sum v_p z_p)^2 - \sum v_p^2 z_p^2)$ invariance. Because `Q_head` and `Q_stage` rotate binary32 inner products across `z_head`/`z_stage` and split `W_ro_head`, isometric invariance achieves `<= -110 dB` external audio null while Mechanism A2 signed-permutation strip gauges retain exact 0-ULP invariance.
+Because `Q_head` and `Q_stage` rotate binary32 inner products across `z_head`/`W_ro_head` and `z_stage` without touching the zero-anchored basis projection `h_0 = W_in * xi`, isometric invariance achieves `<= -110 dB` external audio null while Mechanism A2 signed-permutation strip gauges retain exact 0-ULP invariance.
 
 Layer 2 `L_modal` pole-angle phase coding perturbs pole angles within quantized 0.01 rad cells using a `[0.2, 0.8]` guard-band snap (leaving `onset_delay_samp` and `c_cross_fp16` untouched) so quantized structural hashes remain 100% invariant:
 
@@ -109,8 +108,8 @@ All nonlinear strip trajectories, crossbar weights, control basis descriptors, a
 | Excluded Subsystem | Protected Wire Fields & Byte Ranges |
 | :--- | :--- |
 | **Crossbar, `Q` & `D_0` Sensing** | Crossbar & `D_0` Sensing Block (`Q` quantizer/ZOH, `sense_*` / Log-Knee VCA / `Op-P` `T1+` fields) and crossbar coupling matrices |
-| **Nonlinear Strip Core & `TransportQuad`** | All seven-atom strip nonlinear atoms (`L`, `M`, `D`, `S`, `rect_sign_mask`, `g_pre`, `SE-Bus`, `lin_mix`, `out_gain`) and active `TransportQuad` blocks (`TRANSPORT_DELAY_BASES[0..4]`) |
-| **Control Descriptors, `T_sparse_ER` & `L_modal` Poles** | `U_int`, `CP1`, `trust_radius_mh`, `opt_to_lr`, cascaded `T_sparse_ER` (8/16/24/32), 2-basis FIR morph, `onset_delay_samp[4]`, `c_cross_fp16[4]`, and `L_modal` pole fields (`log2_fc`, `k`) |
+| **Nonlinear Strip Core & `TransportQuad`** | All seven-atom strip nonlinear atoms (`L`, `M`, `D`, `S`, `rect_sign_mask`, `lin_mix`, `wf_mix`, `b_dyn`) and active `TransportQuad` blocks (`TRANSPORT_DELAY_BASES[0..4]`) |
+| **Control Descriptors, `T_sparse_ER` & `L_modal` Poles** | Control clamp descriptors, `trust_radius_mh`, `opt_to_lr`, cascaded `T_sparse_ER` (8/16/24/32), 2-basis FIR morph, `onset_delay_samp[4]`, `c_cross_fp16[4]`, and `L_modal` pole fields (`log2_fc`, `k`) |
 | **`.dnam-bin` Prefix (`dbin_prefix`) & Framing** | Region 4 (0 B when `dbin_prefix_bytes > 0`), Region 5 `auth_extent`, and embedded `dbin_prefix` (`[dbin_offset..tier_start)`: `"DNBN"`, `"DBRM"` with `cext_len == 0`, `shared_controls`, `"TSYN"`) |
 
 When a container embeds a Layer 0 prefix (`dbin_prefix_bytes > 0`), Region 4 (`shared_extent`) MUST equal zero bytes (0 B) while `dbin_prefix` precedes `tier_start` (Arena 0..3).

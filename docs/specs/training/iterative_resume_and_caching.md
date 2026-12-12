@@ -60,7 +60,7 @@ Updated `GRA` routing spans slot 16 (`op_t_freeze_mix_delta` and `freeze_ortho_m
 
 Stationary stems at fixed coordinates $(\mathbf{u}_s, \boldsymbol{\sigma}_s)$ retain 2.0–2.5 s fp32 `STMC` capsules (`spectral_summary_4096` and `band_psd_summary_88`) and cached per-stem 32-slot target vectors, without storing per-stem Gram arrays in `.dnam-proj`.
 
-They re-combine algebraically in host `f64` `uplo = 'U'` control-subspace Cholesky solves whenever `CP1` Newton/Lobatto nodes expand (`U_p -> U_p + 1, K_p -> K_p + 1`), emitting `"CP1\0"` overflow streams in `.dnam-bin` `shared_controls` when exceeding 8 contributors or 576 B in `cp1_base`.
+They re-combine algebraically in host `f64` `uplo = 'U'` control-subspace Cholesky solves whenever Lobatto basis nodes expand (`U_p -> U_p + 1, K_p -> K_p + 1`) up to `GRA_MAX_XI = 64` basis lanes inside the unified Arena 0 `ControlBus` v5 `GRA` table.
 
 #### Time-Varying Trajectory & Transition Stems
 
@@ -78,7 +78,7 @@ Vault mutations execute through either an incremental host fast-path or a full c
 
 | Execution Path | Trigger Condition | Execution Scope & Guarantees |
 | :--- | :--- | :--- |
-| Path 1 — Incremental Fast-Path (< 10 ms `GRAS`, < 0.2 ms `STAT`) | `extracted_physics` and StarCenter (`s = 0`) remain valid across stem addition, removal, replacement, or enablement changes (including corners added from 54-D `NW-PANAMA` prescriptions) | Freezes SONA v5.0 core (`[L -> M -> D -> S] × 4 + L_4` strips, `T_dense`, `L_modal`, `T_sparse_ER`) and Block-Triangular StarCenter `STAT` (0-ULP invariance, REQ-4.2); fits `CP1` (inline or `"CP1\0"`), `U_int`, unified Arena 0 `GRA` over all 81 targets via 81-D `GRAS`, 40 B `"TSYN"`, and `lfo_skew_fp16` in host float64 while holding static `W_ro_head` untouched; runs `O(P+M)` global convex-hull BIBO clamps (< 5 µs) and updates `WGHT` |
+| Path 1 — Incremental Fast-Path (< 10 ms `GRAS`, < 0.2 ms `STAT`) | `extracted_physics` and StarCenter (`s = 0`) remain valid across stem addition, removal, replacement, or enablement changes (including corners added from 54-D `NW-PANAMA` prescriptions) | Freezes SONA v5.0 core (`[L -> M -> D -> S] × 4 + L_4` strips, `T_dense`, `L_modal`, `T_sparse_ER`) and Block-Triangular StarCenter `STAT` (0-ULP invariance, REQ-4.2); fits unified Arena 0 `GRA` (`W_in`, SwiGLU, Padé-[1/1], 1.5-Entmax, `W_ro_head`) over all 81 targets via 81-D `GRAS`, 40 B `"TSYN"`, and `lfo_skew_fp16` in host float64 while holding static `W_ro` untouched; runs `O(P+M)` global convex-hull BIBO clamps (< 5 µs) and updates `WGHT` |
 | Path 2 — Full Re-Pool (Zero Raw Audio) | StarCenter is replaced or a new capture invalidates the upstream basis | Re-runs the constructive wire-snapped strip booster, < 5 ms ERB Vector Fitting, Zone/ERB VarPro, and end-to-end `GRA(u)` co-training over embedded `SPCM` stems or compacted 2.5 s (120,000-frame, 2.0–2.5 s contract) 4-regime `INPC` + enabled `STMC` capsules (< 20 MB, REQ-3.3) via 4,096 B `L+M` / 2,064 B `D+S` WebGPU or async WASM Worker Pool without external WAVs, emitting updated `STAT`, `GRAS`, 54-D `NW-PANAMA` prescriptions, and `WGHT` |
 
 #### Cryptographic Provenance & Dependency Invalidation

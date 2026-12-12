@@ -363,35 +363,20 @@ On Blocks 1..3 where $k_{\mathrm{nl}} = 0$, GPU forward scans execute constant-M
 
 ---
 
-### 4.2 Stereo M/S Input, 6-Edge Routing, Post-ADAA `SE-Bus`, `GLU` & Split `W_ro_head`
+### 4.2 Stereo M/S Input, Strip Inter-Cell Routing & Readout `W_ro`/`W_ro_head`
 
 `r[dsp.op-n.core.interblock-tiles]`
 
-Inter-lane mixing across the `[1, 2, 4, 8]` seven-atom strip stack visits active strips in strictly additive tier prefix order with chunk `lin_mix == 1.0` bypass (`quad_lin_bypass_mask`) and 8 scalar routing gates `g_edge[0..8]`.
-
-| Block (`blk`) | Active Count (`B_{blk}` at Lite / Full / Pro / Ultra) | `SONA_BLOCK_QUAD_SLOTS[blk]` (`-` unused) |
-| :--- | :---: | :--- |
-| Block 0 | 1 / 2 / 2 / 3 | `[0, 4, 8, -]` |
-| Block 1 | 1 / 2 / 2 / 3 | `[1, 5, 9, -]` |
-| Block 2 | 1 / 1 / 2 / 2 | `[2, 6, -, -]` |
-| Block 3 | 1 / 1 / 2 / 2 | `[3, 7, -, -]` |
+Inter-lane mixing across the `[1, 2, 4, 8]` seven-atom strip stack visits active strips in strictly additive tier prefix order with chunk `lin_mix == 1.0` bypass (`quad_lin_bypass_mask`) and 8 scalar routing gates `g_strip[0..8]`:
 
 ```text
 u_mid = 0.5 * (u_L + u_R);  u_side = 0.5 * (u_L - u_R)
-u_acc_pair[0..6] = 0.0  // 6 causal block-pair accumulators: (0->1, 0->2, 0->3, 1->2, 1->3, 2->3)
-for prev_blk = 0..blk, s = 0..B_{prev_blk}, src_g = SONA_BLOCK_QUAD_SLOTS[prev_blk][s]:
-  if edge_in_tier_prefix(src_g, dst_g, T_CAP): // Lite (T_CAP=5): adj + (0,2),(1,3); Full..Ultra: 13, 24, 37
-    u_acc_pair[pair_idx(prev_blk, blk)] += tile_odd(w_odd, o_tilde[src_g]) + tile_even(w_even_fp16, e_tilde[src_g]) + tile_lru(w_lru_fp16, v_eff[src_g])
-u_acc = sum_{prev_blk < blk} g_edge[pair_idx(prev_blk, blk)] * u_acc_pair[pair_idx(prev_blk, blk)]
-u_{g,L/R}[n] = (u_acc_L/R + in_mid_weight * u_mid ± in_side_weight * u_side) + ((op_p_to_core * T1_feat) + (phasor_to_core * car_L/R))
-
-// Bounded Pre-Gain -> AlgADAA1 -> Post-ADAA Rank-1 SE-Bus -> Bounded GLU -> out_gain:
-A_odd_wf  = (1 - mu_wf) * A_odd + mu_wf * wf_odd
-p_bus     = sum_{j=0..3} w_sq[j] * min(|v_eff[j]|, 1e6)
-g_se      = rcp_ge1_nr2(1.0 + d_bus * p_bus)                 // (0, 1], +0 B WebGPU SRAM via Slot 8
-o_pre     = (1 - mu_lin) * A_odd_wf + mu_lin * g_pre * u_tone
-o_tilde   = g_out * g_se * o_pre
-e_tilde   = canonical_zero_pos(g_out * (1 - mu_lin) * (g_se * A_even + mu_glu * (g_se * A_odd_wf) * rotl1(g_se * A_odd_wf)))
+// Homogeneous Strip Execution [L_c -> M_c -> D_c -> S_c] for c in 0..4, followed by terminal L_4:
+u_in      = in_mid_weight * u_mid ± in_side_weight * u_side + op_p_to_core * T1_feat + phasor_to_core * car_L/R
+y_L       = step_tpt_svf_zdf(u_in, g_eff(e_{c-1}), k_eff(e_{c-1}))
+y_M       = M_c * y_L                                         // stateless 4x4 contractive mixer (0 B state)
+(y_D,e_c) = step_dynamic_atom_vca(y_M, stereo_link, P_am)     // 1-pole ballistic D_c + 0-FDIV Log-Knee VCA
+y_S       = (1 - mu_lin) * ((1 - mu_wf) * A_odd + mu_wf * wf_odd + g_even * A_even) + mu_lin * y_D
 ```
 
 For each strip cell c in 0..4, `[L_c -> M_c -> D_c -> S_c]` executes in fixed homogeneous order across 1, 2, 4, or 8 strips (8..64 stereo lanes). Per-cell `D_c` updates its 1-pole ballistic/signed-flux envelope `e_c` with `stereo_link`, applies bidirectional 0-FDIV `UnifiedLogKneeVca` (slope > 0 compression, slope < 0 gating), P -> D AM/ring-mod, and `b_dyn * e_c`, and feeds `e_c` causally into L_{c+1} while D_0 exports stereo `q_env[0..4]` to Arena 0 ControlBus.

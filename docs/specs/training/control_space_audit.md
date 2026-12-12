@@ -68,7 +68,7 @@ If $U_p = 1$ (control never moved across stems), Phase 1 locks the polynomial de
 
 `r[train.audit.phase1.clamp-switch]`
 
-Phase 1 restricts `active_options` of each discrete `switch` control $q$ to the observed option subset $\mathcal{O}_{q,\text{obs}}$ seen on at least one valid recorded frame. Unobserved switch masking applies uniformly across every discrete switch control regardless of control name, label, or role—such as `stereo_mode` or any other selector—keeping unobserved options masked while the declared default serves as the mathematical reference for `CP1` projections (`ref[dsp.ctrl.switch.option-contributors]`).
+Phase 1 restricts `active_options` of each discrete `switch` control $q$ to the observed option subset $\mathcal{O}_{q,\text{obs}}$ seen on at least one valid recorded frame. Unobserved switch masking applies uniformly across every discrete switch control regardless of control name, label, or role—such as `stereo_mode` or any other selector—keeping unobserved options masked while the declared default serves as the mathematical reference for zero-anchored `GRA` basis projections (`ref[dsp.ctrl.switch.option-contributors]`).
 
 #### `[CLAMP-STABILITY]` — `O(P + M)` Global Convex-Hull BIBO & Multi-Knob Corner Audit
 
@@ -76,14 +76,14 @@ Phase 1 restricts `active_options` of each discrete `switch` control $q$ to the 
 
 Rather than exponential corner enumeration over $3^{P_{\text{range}}} \times \prod_q |\mathcal{O}_{q,\text{obs}}|$, Phase 1 certifies unified Arena 0 ControlBus v5 GRA in exact analytical $O(P + M)$ time (< 5 us) across all $3^P$ corners of $[-1, +1]^P$ (`ref[dsp.ctrl.gra.bibo-convex-hull]`, `ref[dsp.ctrl.gra.rational-and-entmax]`) covering all 81 target rows (stage_targets, slot31_r, z_stage, z_head, g_edge, and op_t_q):
 
-1. **0-ULP StarCenter Anchor:** Unrotated `CP1` (with xi == +0.0) enforces zero input drift, zero-anchored SwiGLU and Padé-[1/1], Entmax fast-exit (V_0 = 0), and `z_head[0..4]`.
+1. **0-ULP StarCenter Anchor:** Zero-anchored `h_0 = W_in * xi` (`xi === +0.0` at StarCenter) enforces zero input drift, zero-anchored SwiGLU and Padé-[1/1], and Entmax fast-exit (`V_0 = 0`) across all 81 targets.
 2. **Cauchy–Schwarz Rational Bound:** Clamping $\mathbf{h}_1 = \mathrm{trustClip}(\mathbf{h}_0 + \mathbf{W}_o \mathbf{a})$ within $R_{\text{trust}}$ and Padé-[1/1] $1 + d_r \ge 0.25$, $\rho_r \le 4.0$ keeps outputs finite.
 3. **Convex-Hull 1.5-Entmax Bound:** Normalized weights (`V_0 = 0`) bound $3^P$ corner residuals alongside `stage_latent_mods_fp16` and <= 3 `conditional_bounds` (`ref[container.dnam.conditional-rules]`).
 
 | Operator Domain (`stage_targets`) | Enforced Corner Stability Bound | Canonical Reference |
 | :--- | :--- | :--- |
-| `TPT-SVF` & Block 0 `PHS` (slots 0..1) | Passive contraction `||A_tpt[n]||_2 <= 1`, Block 0 Predictor-Corrector PHS `k_eff = k + k_nl * min(v_{1,lin}^2, 64.0)` (`svf_k_nl` in `[0.0, 16.0]` on Block 0, strictly 0.0 on Blocks 1..3), 3-tap folded `(c_lp, c_bp, c_u)`, `svf_g_oct` in [-3.0, +3.0], `svf_k_delta` in [-0.8, +1.5] | [op_n_paralru_and_polyadaa.md](../dsp/op_n_paralru_and_polyadaa.md) |
-| `g_pre(v²)`, `AlgADAA1(4096)`, `SE-Bus` & `GLU` (slots 2..5) | `g0, g_inf` in `[0.0, 2.5]` (`e = min(v_eff², 1e6)`), `|r_curr| <= 4096.0`, post-ADAA `SE-Bus` `g_se` in `(0.0, 1.0]`, `GLU` strictly on `g_se * A_odd` (`glu_mix` in `[-4.0, +4.0]`), `out_gain` in `[-4.0, +4.0]`, `block_adaa_oct[0..4]` in [-1.5, +1.5], explicit `u16` `rect_sign_mask` | [op_n_paralru_and_polyadaa.md](../dsp/op_n_paralru_and_polyadaa.md) |
+| `TPT-SVF` `L_c` & Contractive Mixer `M_c` (slots 0..1) | Passive contraction `\|\|A_tpt[n]\|\|_2 <= 1` across `L_0..L_4`, contractive 4×4 `M_c` (`\|\|M_c\|\|_2 <= 1`), `svf_g_oct` in [-3.0, +3.0], `svf_k_delta` in [-0.8, +1.5] | [op_n_paralru_and_polyadaa.md](../dsp/op_n_paralru_and_polyadaa.md) |
+| Static Waveshaper `S_c` (`AlgADAA1(4096)` & Wavefolder, slots 2..5) | `\|r_curr\| <= 4096.0`, `C²` wavefolder (`wf_mix` in `[0.0, 1.0]`), zero-DC `g_even`, delay-matched `lin_mix`, `b_0 = 0` `[STAB-ZERO-DC]`, `block_adaa_oct[0..4]` in [-1.5, +1.5], explicit `u16` `rect_sign_mask` | [op_n_paralru_and_polyadaa.md](../dsp/op_n_paralru_and_polyadaa.md) |
 | Smooth `ParaLRU` Core (slots 6..9) | C^2 quartic spline `soft_rect`, smooth `rho = 1 - alpha_atk * rcp_ge1_nr2(1 + gamma_duhem * |2*g*BP|)`, scalar contraction `J_i[n] in [(1 - rho_i[n]) * alpha_rel,i, alpha_rel,i] ⊂ [0, r_max]` (`block_lru_bias` in [-2.0, +2.0], `lru_stereo_link` & `eta` in [0.0, 1.0], `gamma_duhem` in [0.0, 64.0]) | [op_n_paralru_and_polyadaa.md](../dsp/op_n_paralru_and_polyadaa.md) |
 | `T_dense`, `T_sparse_ER` & `L_modal` (slots 10..11) | `L_modal` biquad passivity (`k >= 0.01`), `T_sparse_ER` (8/16/24/32 taps in `[0, 1020]`), `onset_delay_samp[4]` in `[0, 1023]`, `kautz_oct_delta` & `kautz_damp_delta` in [-1.5, +1.5]; `"DBRM"` `ro_pole_48k` in `[0.0, 0x3F7F_FFAC]` | `ref[dsp.op-m.recurrence.symplectic]` |
 | Crossbar Wet (slot 15) | `crossbar_wet_mod` clamped in [-1.0, +1.0], forming `wet_scale = clamp(1.0 + mod, 0.0, 2.0)` strictly decoupled from `op_p_to_core` & `phasor_to_core` | [parametric_control_bus.md](../dsp/parametric_control_bus.md#31-operator-parameter-dispatch-matrix--sensitivity-laws) |
@@ -117,7 +117,7 @@ Each sample `n` increments `sat_hits` whenever any active core pre-activation sa
 
 | Dynamic Rail Check | Verified Contraction & Saturation Invariant |
 | :--- | :--- |
-| Seven-Atom Strip Core (`[L -> M -> D -> S] × 4 + L_4`) | Passive `TPT-SVF` (`\|\|A_tpt\|\|_2 <= 1`, Block 0 Pred-Corr PHS `svf_k_nl` in `[0.0, 16.0]`, zero overflow), smooth `C²` `soft_rect` `ParaLRU` contraction (`J_i in [(1 - rho_i) * alpha_rel, alpha_rel] ⊂ [0, r_max]`), `g_pre(v²)` in `[0, 2.5]`, `AlgADAA1(4096, NR3)`, `SE-Bus` `g_se` in `(0, 1]`, and bounded `glu_mix` / `out_gain` in `[-4.0, +4.0]` |
+| Seven-Atom Strip Core (`[L -> M -> D -> S] × 4 + L_4`) | Passive ZDF `TPT-SVF` (`\|\|A_tpt\|\|_2 <= 1`, zero overflow), contractive 4×4 `M_c`, smooth `C²` `soft_rect` `ParaLRU` contraction (`J_i in [(1 - rho_i) * alpha_rel, alpha_rel] ⊂ [0, r_max]`), bidirectional 0-FDIV `UnifiedLogKneeVca`, `AlgADAA1(4096, NR3)`, `C²` wavefolder, and `b_0 = 0` `[STAB-ZERO-DC]` |
 | `Op-T` & `T_dense`/`T_sparse_ER`/`L_modal` | Passive `Op-T` feedback (`\|\|M_fb\|\|_2 <= 1`, `|g_loop| <= 0.9990`, causal lower-tri `M_series`, ±64 Hz ramp, unified `sigma_knee <= 4.0` `0x4400`, `V_ceil = 4.0`), boundary window clamp `mu_win_k`, continuous unitary `mu_freeze in [0, 1]`, `L_modal` biquads (`k >= 0.01`), `T_sparse_ER`, and finite envelopes <= 100.0 |
 | `D_0`, `Q` & Saturation | Bounded `zoh_hold_depth in [0.0, 0.9999]` & `kappa_h in [0.0, 1.0]`, `op_p_phasor_rate_oct in [-4.0, +4.0]`, `D_0` Log-Knee VCA (`[-5.0, +4.0]` octaves), `slot 31 L/R` quadrature AM, and occupancy check (`\|u_nl\| >= 8.0` or `\|y_c[n]\| >= 25.0` -> `sat_hits / 2048 > 0.95` emits `safe_scale` per `ref[dsp.op-n.polyadaa.clamp]`) |
 
