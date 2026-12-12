@@ -9,7 +9,8 @@
 use dnam_kernels::{
     CarrierBasisWeightsVec4, GpuVec4, InterleavedStereo8, KernelVec4, StereoVec8, StripCoreMode,
     StripMasterBox2StateMono4, StripMasterBox2StateStereo8, run_strip_v5_chunk_mono4,
-    run_strip_v5_chunk_stereo8, step_strip_v5_mono4, step_strip_v5_stereo8,
+    run_strip_v5_chunk_mono4_d0_sum, run_strip_v5_chunk_stereo8, run_strip_v5_chunk_stereo8_d0_sum,
+    step_strip_v5_stereo8,
 };
 
 #[inline(always)]
@@ -74,23 +75,15 @@ use super::super::layout::SonaHotSlab;
 
 #[inline(always)]
 fn build_pooled_p_params<B: GraphBackend>(slab: &SonaHotSlab<'_, B>) -> PooledPStepParams<B::Vec4> {
-    let decode4 = |raw: [u16; 4]| -> B::Vec4 {
-        <B::Vec4 as KernelVec4>::from_array([
-            fp16_to_f32(raw[0]),
-            fp16_to_f32(raw[1]),
-            fp16_to_f32(raw[2]),
-            fp16_to_f32(raw[3]),
-        ])
-    };
     PooledPStepParams {
         t1_params: slab.cold().t1_plus_params,
         basis_w: CarrierBasisWeightsVec4 {
-            w0: decode4(slab.lite.carrier_basis_w_fp16[0]),
-            w1: decode4(slab.lite.carrier_basis_w_fp16[1]),
-            w2: decode4(slab.lite.carrier_basis_w_fp16[2]),
+            w0: B::fp16x4_to_vec4(&slab.lite.carrier_basis_w_fp16[0]),
+            w1: B::fp16x4_to_vec4(&slab.lite.carrier_basis_w_fp16[1]),
+            w2: B::fp16x4_to_vec4(&slab.lite.carrier_basis_w_fp16[2]),
         },
-        st_cos: decode4(slab.lite.phasor_st_cos_fp16),
-        st_sin: decode4(slab.lite.phasor_st_sin_fp16),
+        st_cos: B::fp16x4_to_vec4(&slab.lite.phasor_st_cos_fp16),
+        st_sin: B::fp16x4_to_vec4(&slab.lite.phasor_st_sin_fp16),
         op_p_gain: fp16_to_f32(slab.lite.op_p_gain_fp16),
     }
 }
@@ -154,31 +147,46 @@ fn run_strips_stereo_m<B: GraphBackend, const M: usize>(
         } else {
             None
         };
-        let mut d0_sum = <B::Vec4 as KernelVec4>::zero();
-        let mut m = 0_usize;
-        while m < M {
-            let step = step_strip_v5_stereo8(
-                u_core[m],
-                p_car[m],
-                node1_inj[m],
+        let d0_sum = if !capture_s1 {
+            let (out0, sum_d0) = run_strip_v5_chunk_stereo8_d0_sum::<B::Stereo8, M>(
+                u_core,
+                p_car,
+                node1_inj,
                 mode,
                 &mut st0,
                 b2_opt.as_mut(),
                 &params0,
             );
-            sum[m] = step.out;
-            d0_sum = d0_sum.add(step.d0_sym_env);
-            if capture_s1 && m < 4 {
-                let (sl, sr) = step.s1_out.into_lr();
-                let la = sl.to_array();
-                let ra = sr.to_array();
-                s1_capture[m] = [
-                    0.25 * ((la[0] + la[1]) + (la[2] + la[3])),
-                    0.25 * ((ra[0] + ra[1]) + (ra[2] + ra[3])),
-                ];
+            sum = out0;
+            sum_d0
+        } else {
+            let mut acc_d0 = <B::Vec4 as KernelVec4>::zero();
+            let mut m = 0_usize;
+            while m < M {
+                let step = step_strip_v5_stereo8(
+                    u_core[m],
+                    p_car[m],
+                    node1_inj[m],
+                    mode,
+                    &mut st0,
+                    b2_opt.as_mut(),
+                    &params0,
+                );
+                sum[m] = step.out;
+                acc_d0 = acc_d0.add(step.d0_sym_env);
+                if m < 4 {
+                    let (sl, sr) = step.s1_out.into_lr();
+                    let la = sl.to_array();
+                    let ra = sr.to_array();
+                    s1_capture[m] = [
+                        0.25 * ((la[0] + la[1]) + (la[2] + la[3])),
+                        0.25 * ((ra[0] + ra[1]) + (ra[2] + ra[3])),
+                    ];
+                }
+                m += 1;
             }
-            m += 1;
-        }
+            acc_d0
+        };
         slab.lite.strip0_state.store_stereo8::<B>(&st0);
         if let Some(b2) = b2_opt {
             store_box2_stereo8::<B>(&mut slab.cold_mut().master_os.box2_stereo[0], &b2);
@@ -239,7 +247,7 @@ fn run_strips_mono_m<B: GraphBackend, const M: usize>(
     let active_strips = slab.cold().active_strips;
     let is_master4x = matches!(mode, StripCoreMode::Master4x);
     let zeros = [<B::Vec4 as KernelVec4>::zero(); M];
-    let mut sum = [0.0_f32; M];
+    let mut sum;
 
     {
         let meta0 = slab.cold().strip_meta[0];
@@ -250,22 +258,16 @@ fn run_strips_mono_m<B: GraphBackend, const M: usize>(
         } else {
             None
         };
-        let mut d0_sum = <B::Vec4 as KernelVec4>::zero();
-        let mut m = 0_usize;
-        while m < M {
-            let step = step_strip_v5_mono4(
-                u_core[m],
-                p_car[m],
-                zeros[m],
-                mode,
-                &mut st0,
-                b2_opt.as_mut(),
-                &params0,
-            );
-            sum[m] = step.out;
-            d0_sum = d0_sum.add(step.d0_env);
-            m += 1;
-        }
+        let (out0, d0_sum) = run_strip_v5_chunk_mono4_d0_sum::<B::Vec4, M>(
+            u_core,
+            p_car,
+            &zeros,
+            mode,
+            &mut st0,
+            b2_opt.as_mut(),
+            &params0,
+        );
+        sum = out0;
         slab.lite.strip0_state.store_mono4::<B>(&st0);
         if let Some(b2) = b2_opt {
             store_box2_mono4::<B>(&mut slab.cold_mut().master_os.box2_mono[0], &b2);

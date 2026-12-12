@@ -5,11 +5,11 @@ pub mod backend;
 
 use core::arch::aarch64::{
     float32x4_t, uint32x4_t, vabsq_f32, vaddq_f32, vaddq_u32, vandq_u32, vbslq_u32, vcleq_f32,
-    vcltq_u32, vdupq_laneq_f64, vdupq_n_f32, vdupq_n_u32, veorq_u32, vextq_f32, vfmaq_f32,
-    vfmaq_laneq_f32, vfmsq_f32, vld1q_f32, vmaxq_f32, vminq_f32, vminvq_u32, vmulq_f32,
-    vmulq_laneq_f32, vnegq_f32, vreinterpretq_f32_f64, vreinterpretq_f32_u32,
-    vreinterpretq_f64_f32, vreinterpretq_u32_f32, vrev64q_f32, vshlq_n_u32, vshrq_n_u32, vst1q_f32,
-    vsubq_f32, vsubq_u32,
+    vcltq_u32, vcvtq_f32_s32, vdupq_laneq_f64, vdupq_n_f32, vdupq_n_s32, vdupq_n_u32, veorq_u32,
+    vextq_f32, vfmaq_f32, vfmaq_laneq_f32, vfmsq_f32, vld1q_f32, vmaxq_f32, vminq_f32, vminvq_u32,
+    vmulq_f32, vmulq_laneq_f32, vnegq_f32, vorrq_u32, vreinterpretq_f32_f64, vreinterpretq_f32_u32,
+    vreinterpretq_f64_f32, vreinterpretq_s32_u32, vreinterpretq_u32_f32, vrev64q_f32, vshlq_n_u32,
+    vshrq_n_u32, vst1q_f32, vsubq_f32, vsubq_s32, vsubq_u32,
 };
 use core::fmt;
 
@@ -19,15 +19,17 @@ pub use backend::{
 
 use crate::math::{
     IEEE754_F32_ABS_MASK, IEEE754_F32_EXP_BIAS, IEEE754_F32_EXP_MASK, IEEE754_F32_IMPLICIT_BIT,
-    IEEE754_F32_MANTISSA_BITS, IEEE754_F32_RCP_SEED, IEEE754_F32_RSQRT_SEED, IEEE754_F32_SIGN_MASK,
-    SimdVec4,
+    IEEE754_F32_MANTISSA_BITS, IEEE754_F32_MANTISSA_MASK, IEEE754_F32_ONE_BITS,
+    IEEE754_F32_RCP_SEED, IEEE754_F32_RSQRT_SEED, IEEE754_F32_SIGN_MASK, SimdVec4,
 };
 
 const SCRUB_SHIFTED_EXP_STEP: u32 = IEEE754_F32_IMPLICIT_BIT << 1;
 const SCRUB_SHIFTED_NORMAL_SPAN: u32 = (IEEE754_F32_EXP_MASK - IEEE754_F32_IMPLICIT_BIT) << 1;
+const LOG2_POS_NORMAL_SPAN: u32 = IEEE754_F32_EXP_MASK - IEEE754_F32_IMPLICIT_BIT;
 
 const _: () = assert!(SCRUB_SHIFTED_EXP_STEP == 0x0100_0000);
 const _: () = assert!(SCRUB_SHIFTED_NORMAL_SPAN == 0xFE00_0000);
+const _: () = assert!(LOG2_POS_NORMAL_SPAN == 0x7F00_0000);
 
 /// ARM64 128-bit NEON 4-lane `f32` vector register (`float32x4_t`).
 #[repr(transparent)]
@@ -435,6 +437,47 @@ impl dnam_kernels::KernelVec4 for NeonVec4 {
     fn pow2_from_biased_int_bits(self) -> Self {
         <Self as SimdVec4>::pow2_from_biased_int_bits(self)
     }
+
+    #[inline(always)]
+    fn fast_log2(self) -> Self {
+        // SAFETY: Baseline AArch64 NEON intrinsics; normal-positive fast path matches
+        // `dnam_kernels::fast_log2_f32` to 0 ULP (strict non-FMA multiply-then-add) and falls
+        // back to scalar `fast_log2_f32` whenever any lane is subnormal, `<= 0.0`, `NaN`, or `+Inf`.
+        unsafe {
+            let bits = vreinterpretq_u32_f32(self.0);
+            let shifted = vsubq_u32(bits, vdupq_n_u32(IEEE754_F32_IMPLICIT_BIT));
+            let is_pos_normal = vcltq_u32(shifted, vdupq_n_u32(LOG2_POS_NORMAL_SPAN));
+            if vminvq_u32(is_pos_normal) != u32::MAX {
+                let lanes = SimdVec4::to_array(self);
+                return <Self as SimdVec4>::from_array([
+                    dnam_kernels::fast_log2_f32(lanes[0]),
+                    dnam_kernels::fast_log2_f32(lanes[1]),
+                    dnam_kernels::fast_log2_f32(lanes[2]),
+                    dnam_kernels::fast_log2_f32(lanes[3]),
+                ]);
+            }
+            let exp_u32 = vshrq_n_u32::<{ IEEE754_F32_MANTISSA_BITS as i32 }>(bits);
+            let exp_i32 = vsubq_s32(
+                vreinterpretq_s32_u32(exp_u32),
+                vdupq_n_s32(IEEE754_F32_EXP_BIAS as i32),
+            );
+            let exp_f32 = vcvtq_f32_s32(exp_i32);
+            let mant_bits = vorrq_u32(
+                vandq_u32(bits, vdupq_n_u32(IEEE754_F32_MANTISSA_MASK)),
+                vdupq_n_u32(IEEE754_F32_ONE_BITS),
+            );
+            let one = vdupq_n_f32(1.0);
+            let f = vsubq_f32(vreinterpretq_f32_u32(mant_bits), one);
+            let p1 = vaddq_f32(
+                vdupq_n_f32(dnam_kernels::LOG2_MINIMAX_A1),
+                vmulq_f32(f, vdupq_n_f32(dnam_kernels::LOG2_MINIMAX_A2)),
+            );
+            let poly = vaddq_f32(vdupq_n_f32(dnam_kernels::LOG2_MINIMAX_A0), vmulq_f32(f, p1));
+            let one_m_f = vsubq_f32(one, f);
+            let frac = vaddq_f32(f, vmulq_f32(vmulq_f32(f, one_m_f), poly));
+            Self(vaddq_f32(exp_f32, frac))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -481,6 +524,22 @@ mod tests {
             NeonVec4::load(&dirty),
             NeonVec4::splat(100.0)
         ));
+        // Verify 0-ULP fast_log2 parity across normal, power-of-2, subnormal, zero, negative, Inf, NaN.
+        let log2_cases: [[f32; 4]; 3] = [
+            [1.0e-12, 0.25, 1.0, 1.0e9],
+            [f32::from_bits(1), -0.0, 0.0, -5.0],
+            [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, f32::MAX],
+        ];
+        for case in log2_cases {
+            let got =
+                <NeonVec4 as dnam_kernels::KernelVec4>::fast_log2(NeonVec4::load(&case)).to_array();
+            for i in 0..4 {
+                assert_eq!(
+                    got[i].to_bits(),
+                    dnam_kernels::fast_log2_f32(case[i]).to_bits()
+                );
+            }
+        }
         crate::math::backend::simd_vec4::tests::verify_all_simd_and_kernel_ops::<NeonVec4>();
     }
 
@@ -507,6 +566,11 @@ mod tests {
             let rcp_s = sc.rcp_pos_nr2().to_array();
             for i in 0..4 {
                 prop_assert!((rcp_n[i] - rcp_s[i]).abs() <= 1.0e-5 * rcp_s[i].abs().max(1.0));
+            }
+            let log_n = <NeonVec4 as dnam_kernels::KernelVec4>::fast_log2(nc).to_array();
+            let log_s = <ScalarVec4 as dnam_kernels::KernelVec4>::fast_log2(sc).to_array();
+            for i in 0..4 {
+                prop_assert_eq!(log_n[i].to_bits(), log_s[i].to_bits());
             }
         }
     }

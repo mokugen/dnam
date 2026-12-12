@@ -21,7 +21,7 @@ use dnam_kernels::{
     UnifiedLogKneeVcaParamsVec4,
 };
 
-use crate::math::{MathBackend, f32_to_fp16, fp16_to_f32};
+use crate::math::{MathBackend, f32_to_fp16};
 
 /// Exact L1D hot parameter footprint per homogeneous strip (`1,072 B`).
 pub const SONA_V5_STRIP_HOT_PARAMS_BYTES: usize = 1_072;
@@ -286,22 +286,15 @@ impl AtomicStripParamsHot {
     }
 
     /// Decodes this `1,072 B` hot parameter block (plus gated cold Cells `1..3` VCA when active)
-    /// into register-ready [`StripParamsV5<B::Vec4>`] once per `4`-frame microchunk (`0 FDIV`).
+    /// into register-ready [`StripParamsV5<B::Vec4>`] once per `4`-frame microchunk (`0 FDIV`)
+    /// using hardware SIMD `B::fp16x4_to_vec4` / `B::fp16x4_to_f32x4`.
     #[inline]
     #[must_use]
     pub fn decode_to_kernel_params<B: MathBackend>(
         &self,
         cold: &StripColdMeta,
     ) -> StripParamsV5<B::Vec4> {
-        let decode_v4 = |raw: [u16; 4]| -> B::Vec4 {
-            <B::Vec4 as KernelVec4>::from_array([
-                fp16_to_f32(raw[0]),
-                fp16_to_f32(raw[1]),
-                fp16_to_f32(raw[2]),
-                fp16_to_f32(raw[3]),
-            ])
-        };
-
+        let m_ms_couple = B::fp16x4_to_f32x4(&self.m_ms_couple_fp16);
         let mut cells = [StripCellParams4::<B::Vec4>::identity_bypass(); SONA_V5_CELLS_PER_STRIP];
         let mut c = 0_usize;
         while c < SONA_V5_CELLS_PER_STRIP {
@@ -312,70 +305,65 @@ impl AtomicStripParamsHot {
                 )
             } else {
                 (
-                    decode_v4(self.l_env_w_g_fp16[c - 1]),
-                    decode_v4(self.l_env_w_k_fp16[c - 1]),
+                    B::fp16x4_to_vec4(&self.l_env_w_g_fp16[c - 1]),
+                    B::fp16x4_to_vec4(&self.l_env_w_k_fp16[c - 1]),
                 )
             };
             let l = TptSvfLtvParams4 {
                 g_base: <B::Vec4 as KernelVec4>::load(&self.l_g_host[c]),
-                k_base: decode_v4(self.l_k_fp16[c]),
+                k_base: B::fp16x4_to_vec4(&self.l_k_fp16[c]),
                 w_g,
-                w_p: decode_v4(self.l_p_w_g_fp16[c]),
+                w_p: B::fp16x4_to_vec4(&self.l_p_w_g_fp16[c]),
                 w_k,
             };
             let l_tone = SonaToneFolded3 {
-                c_lp: decode_v4(self.l_tone_fp16[c][0]),
-                c_bp: decode_v4(self.l_tone_fp16[c][1]),
-                c_u: decode_v4(self.l_tone_fp16[c][2]),
+                c_lp: B::fp16x4_to_vec4(&self.l_tone_fp16[c][0]),
+                c_bp: B::fp16x4_to_vec4(&self.l_tone_fp16[c][1]),
+                c_u: B::fp16x4_to_vec4(&self.l_tone_fp16[c][2]),
             };
-            let mut m_cols = [[0.0_f32; 4]; 4];
-            let mut col = 0_usize;
-            while col < 4 {
-                let mut row = 0_usize;
-                while row < 4 {
-                    m_cols[col][row] = fp16_to_f32(self.m_cols_fp16[c][col][row]);
-                    row += 1;
-                }
-                col += 1;
-            }
             let m = MixMParams {
-                cols: m_cols,
-                ms_couple: fp16_to_f32(self.m_ms_couple_fp16[c]),
+                cols: [
+                    B::fp16x4_to_f32x4(&self.m_cols_fp16[c][0]),
+                    B::fp16x4_to_f32x4(&self.m_cols_fp16[c][1]),
+                    B::fp16x4_to_f32x4(&self.m_cols_fp16[c][2]),
+                    B::fp16x4_to_f32x4(&self.m_cols_fp16[c][3]),
+                ],
+                ms_couple: m_ms_couple[c],
             };
             let vca = if (self.vca_active_mask & (1 << c)) == 0 {
                 UnifiedLogKneeVcaParamsVec4::idle()
             } else if c == 0 {
                 UnifiedLogKneeVcaParamsVec4 {
-                    theta_lin: decode_v4(self.d0_vca_inline_fp16[0]),
-                    c_knee: decode_v4(self.d0_vca_inline_fp16[1]),
-                    l_scale: decode_v4(self.d0_vca_inline_fp16[2]),
-                    slope: decode_v4(self.d0_vca_inline_fp16[3]),
-                    b_makeup: decode_v4(self.d0_vca_inline_fp16[4]),
+                    theta_lin: B::fp16x4_to_vec4(&self.d0_vca_inline_fp16[0]),
+                    c_knee: B::fp16x4_to_vec4(&self.d0_vca_inline_fp16[1]),
+                    l_scale: B::fp16x4_to_vec4(&self.d0_vca_inline_fp16[2]),
+                    slope: B::fp16x4_to_vec4(&self.d0_vca_inline_fp16[3]),
+                    b_makeup: B::fp16x4_to_vec4(&self.d0_vca_inline_fp16[4]),
                 }
             } else {
                 let cv = &cold.cells_vca_1_to_3[c - 1];
                 UnifiedLogKneeVcaParamsVec4 {
-                    theta_lin: decode_v4(cv[0]),
-                    c_knee: decode_v4(cv[1]),
-                    l_scale: decode_v4(cv[2]),
-                    slope: decode_v4(cv[3]),
-                    b_makeup: decode_v4(cv[4]),
+                    theta_lin: B::fp16x4_to_vec4(&cv[0]),
+                    c_knee: B::fp16x4_to_vec4(&cv[1]),
+                    l_scale: B::fp16x4_to_vec4(&cv[2]),
+                    slope: B::fp16x4_to_vec4(&cv[3]),
+                    b_makeup: B::fp16x4_to_vec4(&cv[4]),
                 }
             };
             let d = DynDParams4 {
                 alpha: <B::Vec4 as KernelVec4>::load(&self.d_alpha[c]),
-                beta_signed: decode_v4(self.d_beta_signed_fp16[c]),
-                beta_rect: decode_v4(self.d_beta_rect_fp16[c]),
-                stereo_link: decode_v4(self.d_stereo_link_fp16[c]),
+                beta_signed: B::fp16x4_to_vec4(&self.d_beta_signed_fp16[c]),
+                beta_rect: B::fp16x4_to_vec4(&self.d_beta_rect_fp16[c]),
+                stereo_link: B::fp16x4_to_vec4(&self.d_stereo_link_fp16[c]),
                 vca,
-                w_p: decode_v4(self.d_w_p_fp16[c]),
-                b_dyn: decode_v4(self.d_b_dyn_fp16[c]),
+                w_p: B::fp16x4_to_vec4(&self.d_w_p_fp16[c]),
+                b_dyn: B::fp16x4_to_vec4(&self.d_b_dyn_fp16[c]),
             };
             let s = ShapeSParams4 {
-                drive: decode_v4(self.s_drive_fp16[c]),
-                g_even: decode_v4(self.s_g_even_fp16[c]),
-                wf_mix: decode_v4(self.s_wf_mix_fp16[c]),
-                lin_mix: decode_v4(self.s_lin_mix_fp16[c]),
+                drive: B::fp16x4_to_vec4(&self.s_drive_fp16[c]),
+                g_even: B::fp16x4_to_vec4(&self.s_g_even_fp16[c]),
+                wf_mix: B::fp16x4_to_vec4(&self.s_wf_mix_fp16[c]),
+                lin_mix: B::fp16x4_to_vec4(&self.s_lin_mix_fp16[c]),
             };
             cells[c] = StripCellParams4 { l, l_tone, m, d, s };
             c += 1;
@@ -383,15 +371,15 @@ impl AtomicStripParamsHot {
 
         let l4 = TptSvfLtvParams4 {
             g_base: <B::Vec4 as KernelVec4>::load(&self.l_g_host[4]),
-            k_base: decode_v4(self.l_k_fp16[4]),
-            w_g: decode_v4(self.l_env_w_g_fp16[3]),
-            w_p: decode_v4(self.l_p_w_g_fp16[4]),
-            w_k: decode_v4(self.l_env_w_k_fp16[3]),
+            k_base: B::fp16x4_to_vec4(&self.l_k_fp16[4]),
+            w_g: B::fp16x4_to_vec4(&self.l_env_w_g_fp16[3]),
+            w_p: B::fp16x4_to_vec4(&self.l_p_w_g_fp16[4]),
+            w_k: B::fp16x4_to_vec4(&self.l_env_w_k_fp16[3]),
         };
 
         StripParamsV5 {
-            w_in_mid: decode_v4(self.w_in_mid_fp16),
-            w_in_side: decode_v4(self.w_in_side_fp16),
+            w_in_mid: B::fp16x4_to_vec4(&self.w_in_mid_fp16),
+            w_in_side: B::fp16x4_to_vec4(&self.w_in_side_fp16),
             cells,
             l4,
             w_ro: self.w_ro_eff,
@@ -404,7 +392,7 @@ impl AtomicStripParamsHot {
 mod tests {
     use super::*;
     use crate::bin::SonaV5AtomicStripWire;
-    use crate::math::ScalarBackend;
+    use crate::math::{ScalarBackend, fp16_to_f32};
     use zerocopy::byteorder::little_endian::{F32, U16};
 
     /// verify[dsp.op-n.core.interblock-tiles]

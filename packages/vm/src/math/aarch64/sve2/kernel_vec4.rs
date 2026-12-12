@@ -145,6 +145,11 @@ impl KernelVec4 for Sve2Vec4 {
     fn pow2_from_biased_int_bits(self) -> Self {
         <Self as SimdVec4>::pow2_from_biased_int_bits(self)
     }
+
+    #[inline(always)]
+    fn fast_log2(self) -> Self {
+        Self(KernelVec4::fast_log2(self.0))
+    }
 }
 
 #[cfg(test)]
