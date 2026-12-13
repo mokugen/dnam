@@ -30,15 +30,15 @@ test.describe("DNAM Desktop Studio End-to-End (Playwright E2E)", () => {
 
     await page.getByTestId("studio-reveal-export-btn").click();
     await expect(
-      page.getByText("opener: Revealed dist/reference_sona_v4_mk1.dnam in Finder/Explorer"),
+      page.getByText("opener: Revealed dist/reference_sona_v5_mk1.dnam in Finder/Explorer"),
     ).toBeVisible();
 
     await page.getByTestId("studio-open-report-btn").click();
     await expect(
-      page.getByText("opener: Opened models/reference_sona_v4_mk1/reports/telemetry.html"),
+      page.getByText("opener: Opened models/reference_sona_v5_mk1/reports/telemetry.html"),
     ).toBeVisible();
 
-    // 2. Rack Audition tab: adjust rotary slider and discrete switch
+    // 2. Rack Audition tab: adjust rotary slider, discrete switch, strip tier, and Live/Master toggle
     const driveSlider = page.locator('input[aria-label="Input Drive"]');
     await driveSlider.fill("8.2");
     await page.getByRole("button", { name: "Crunch" }).click();
@@ -46,6 +46,12 @@ test.describe("DNAM Desktop Studio End-to-End (Playwright E2E)", () => {
       "aria-pressed",
       "true",
     );
+    await expect(page.getByTestId("fidelity-mode-badge")).toContainText("Live 2x");
+    await expect(page.getByTestId("fidelity-mode-badge")).toContainText("PDC 20");
+    await page.getByRole("button", { name: "Master 4x" }).click();
+    await expect(page.getByTestId("fidelity-mode-badge")).toContainText("Master 4x");
+    await expect(page.getByTestId("fidelity-mode-badge")).toContainText("PDC 38");
+    await page.getByRole("button", { name: "Ultra 8S" }).click();
 
     // 3. Capture Schedule workflow: record remaining stem
     await page.getByRole("tab", { name: "Capture Schedule" }).click();
@@ -57,15 +63,26 @@ test.describe("DNAM Desktop Studio End-to-End (Playwright E2E)", () => {
       page.getByText(/notification: Captured and aligned stem stem_axis_drive_max/),
     ).toBeVisible();
 
-    // 4. Two-Sweep Analytical Capture Fit workflow
+    // 4. Two-Sweep Analytical Capture Fit + Instant STAT/GRAS Vault workflow
     await page.getByRole("tab", { name: "Capture Fit (.dnam-proj)" }).click();
     await page.getByRole("button", { name: "Run Capture Fit" }).click();
     await expect(
       page.getByText("notification: Sweep 2 STAT .dnam-proj Vault & 3-Phase Audit completed"),
     ).toBeVisible();
 
-    // 5. Interactive SONA v4.0 Visualizers workflow
-    await page.getByRole("tab", { name: "SONA v4.0 Visualizers" }).click();
+    await page.getByTestId("vault-stem-toggle-stem_axis_drive_max").click();
+    await expect(
+      page.getByText(/GRAS zero-WAV re-solve \(< 10 ms\): stem_axis_drive_max muted/),
+    ).toBeVisible();
+    await page.getByTestId("studio-resolve-stat-btn").click();
+    await expect(
+      page.getByText(/STAT zero-WAV re-solve \(< 0\.2 ms\): uplo='U' weights updated/),
+    ).toBeVisible();
+
+    // 5. Interactive SONA v5.0 Visualizers workflow (including 256 B DNPR ERBlet + modal_poles_q8[16])
+    await page.getByRole("tab", { name: "SONA v5.0 Visualizers" }).click();
+    await expect(page.getByTestId("visualizer-trainer-telemetry")).toBeVisible();
+    await expect(page.getByText("modal_poles_q8[16] L_modal Distribution")).toBeVisible();
     await expect(page.getByRole("slider", { name: "AlgADAA1 Drive" })).toBeVisible();
     await expect(page.getByRole("slider", { name: "ParaLRU Blend" })).toBeVisible();
     await expect(page.getByTestId("visualizer-clamp-audit")).toBeVisible();
@@ -110,7 +127,7 @@ test.describe("DNAM Desktop Studio End-to-End (Playwright E2E)", () => {
               return "/Users/studio/SLO100_Ultra.dnam";
             }
             if (cmd === "prepare_studio_export") {
-              return "/tmp/dnam-studio/reference_sona_v4_mk1.dnam";
+              return "/tmp/dnam-studio/reference_sona_v5_mk1.dnam";
             }
             if (cmd === "prepare_studio_report") {
               return "/tmp/dnam-studio/telemetry_audit_report.html";
@@ -131,7 +148,7 @@ test.describe("DNAM Desktop Studio End-to-End (Playwright E2E)", () => {
 
     await page.getByTestId("studio-reveal-export-btn").click();
     await expect(
-      page.getByText("opener: Revealed /tmp/dnam-studio/reference_sona_v4_mk1.dnam in Finder"),
+      page.getByText("opener: Revealed /tmp/dnam-studio/reference_sona_v5_mk1.dnam in Finder"),
     ).toBeVisible();
 
     await page.getByTestId("studio-open-report-btn").click();

@@ -359,6 +359,10 @@ describe("StudioIpcClient, JSONL/SSE parser, and Tauri v2 Isolation Hook", () =>
       { cmd: "studio_ipc", req: { command: "get_telemetry", args: {} }, extra: 1 },
       /malformed studio_ipc/,
     );
+    checkBothAllow({ cmd: "set_render_mode", args: { mode: "master" } });
+    checkBothAllow({ cmd: "toggle_vault_stem", args: { stemId: "stem_1", enabled: false } });
+    checkBothAllow({ cmd: "resolve_vault_stat", args: { ridgeRel: 1e-6 } });
+    checkBothReject({ cmd: "set_render_mode", args: { mode: "invalid" } }, /invalid render mode/);
 
     iframe.remove();
   });
@@ -375,10 +379,13 @@ describe("StudioIpcClient, JSONL/SSE parser, and Tauri v2 Isolation Hook", () =>
     const client = new StudioIpcClient(customTransport);
     await client.setParameter("drive", 7.2);
     await client.setSwitch("voice", 1);
+    await client.setRenderMode("master");
+    await client.toggleVaultStem("stem_axis_drive_max", false);
+    await client.resolveVaultStat(1e-6);
     await client.getPlugins();
     await client.handleDeepLink("dnam://models/b7k_ultra");
     await client.saveWindowState({ width: 1360, height: 880, x: 100, y: 80, maximized: false });
     await client.sendNotification("DNAM Trainer", "Completed");
-    expect(customTransport).toHaveBeenCalledTimes(6);
+    expect(customTransport).toHaveBeenCalledTimes(9);
   });
 });

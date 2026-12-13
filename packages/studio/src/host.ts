@@ -1,10 +1,14 @@
 import {
   clampTierToMaxSupported,
+  computeSonaV5PdcSamples,
   type DnamAudioHost,
   type DnamBackendAcceleration,
   type DnamModelTier,
+  type DnamRenderMode,
   type DnamTelemetrySnapshot,
   type DnamTrainerBackendLabel,
+  type DnamTrainerSessionLike,
+  type DnamTrainerTelemetrySnapshot,
 } from "@dnam-project/ui/host/types";
 import { clampNumber } from "@dnam-project/ui/utils";
 import { StudioIpcClient } from "./ipc.js";
@@ -17,6 +21,7 @@ export interface TauriNativeAudioHostOptions {
   readonly initialTier?: DnamModelTier | undefined;
   readonly maxSupportedTier?: DnamModelTier | undefined;
   readonly offlineBounce?: boolean | undefined;
+  readonly renderMode?: DnamRenderMode | undefined;
   readonly maximizeTierOnBounce?: boolean | undefined;
   readonly ipcClient?: StudioIpcClient | undefined;
 }
@@ -43,7 +48,9 @@ export class TauriNativeAudioHost implements DnamAudioHost {
     this.ipcClient = options.ipcClient ?? new StudioIpcClient();
     this.maxSupportedTier = options.maxSupportedTier ?? "ultra";
     this.activeTier = clampTierToMaxSupported(options.initialTier ?? "full", this.maxSupportedTier);
-    this.offlineBounce = options.offlineBounce ?? false;
+    const initialMode: DnamRenderMode =
+      options.renderMode ?? (options.offlineBounce === true ? "master" : "live");
+    this.offlineBounce = initialMode === "master";
     this.maximizeTierOnBounce = options.maximizeTierOnBounce ?? true;
     const sr = options.sampleRateHz ?? 48_000;
     this.telemetryState = {
@@ -65,6 +72,8 @@ export class TauriNativeAudioHost implements DnamAudioHost {
         this.offlineBounce && this.maximizeTierOnBounce ? this.maxSupportedTier : this.activeTier,
       maxSupportedTier: this.maxSupportedTier,
       offlineBounce: this.offlineBounce,
+      renderMode: initialMode,
+      latencySamples: computeSonaV5PdcSamples(sr, initialMode),
       maximizeTierOnBounce: this.maximizeTierOnBounce,
       trainerBackend: options.trainerBackend ?? "Native Host SIMD",
       crossOriginIsolated: true,
@@ -76,6 +85,7 @@ export class TauriNativeAudioHost implements DnamAudioHost {
   }
 
   private syncTierTelemetry(): void {
+    const mode: DnamRenderMode = this.offlineBounce ? "master" : "live";
     this.telemetryState = {
       ...this.telemetryState,
       activeTier: this.activeTier,
@@ -83,6 +93,8 @@ export class TauriNativeAudioHost implements DnamAudioHost {
         this.offlineBounce && this.maximizeTierOnBounce ? this.maxSupportedTier : this.activeTier,
       maxSupportedTier: this.maxSupportedTier,
       offlineBounce: this.offlineBounce,
+      renderMode: mode,
+      latencySamples: computeSonaV5PdcSamples(this.telemetryState.sampleRateHz, mode),
       maximizeTierOnBounce: this.maximizeTierOnBounce,
     };
     this.notify();
@@ -113,7 +125,38 @@ export class TauriNativeAudioHost implements DnamAudioHost {
 
   public setOfflineBounce(enabled: boolean): void {
     this.offlineBounce = enabled;
+    void this.ipcClient.setRenderMode(enabled ? "master" : "live").catch(() => {});
     this.syncTierTelemetry();
+  }
+
+  public getRenderMode(): DnamRenderMode {
+    return this.offlineBounce ? "master" : "live";
+  }
+
+  public setRenderMode(mode: DnamRenderMode): void {
+    this.offlineBounce = mode === "master";
+    void this.ipcClient.setRenderMode(mode).catch(() => {});
+    this.syncTierTelemetry();
+  }
+
+  public attachTrainerSession(session: DnamTrainerSessionLike): () => void {
+    this.updateTrainerTelemetry(session.getTelemetry());
+    return session.subscribeTelemetry((snapshot) => {
+      this.updateTrainerTelemetry(snapshot);
+    });
+  }
+
+  public updateTrainerTelemetry(trainer: DnamTrainerTelemetrySnapshot): void {
+    this.telemetryState = {
+      ...this.telemetryState,
+      trainerBackend: trainer.activeBackend,
+      crossOriginIsolated: trainer.crossOriginIsolated,
+      sharedArrayBufferActive: trainer.sharedArrayBufferActive,
+      trainerWorkerCount: trainer.computeWorkerCount,
+      trainerWebGpuAvailable: trainer.webgpuAvailable,
+      trainerCrashRespawnCount: trainer.crashRespawnCount,
+    };
+    this.notify();
   }
 
   public getMaximizeTierOnBounce(): boolean {

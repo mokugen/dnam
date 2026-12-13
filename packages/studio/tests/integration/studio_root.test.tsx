@@ -24,13 +24,13 @@ describe("InteractiveStudioRoot component + IPC integration", () => {
     await userEvent.click(page.getByTestId("studio-reveal-export-btn"));
     await expect
       .element(
-        page.getByText("opener: Revealed dist/reference_sona_v4_mk1.dnam in Finder/Explorer"),
+        page.getByText("opener: Revealed dist/reference_sona_v5_mk1.dnam in Finder/Explorer"),
       )
       .toBeVisible();
 
     await userEvent.click(page.getByTestId("studio-open-report-btn"));
     await expect
-      .element(page.getByText("opener: Opened models/reference_sona_v4_mk1/reports/telemetry.html"))
+      .element(page.getByText("opener: Opened models/reference_sona_v5_mk1/reports/telemetry.html"))
       .toBeVisible();
 
     // 2. Capture Schedule workflow: record remaining stem
@@ -53,8 +53,17 @@ describe("InteractiveStudioRoot component + IPC integration", () => {
       )
       .toBeVisible();
 
-    // 4. Interactive SONA v4.0 Visualizers workflow
-    await userEvent.click(page.getByRole("tab", { name: "SONA v4.0 Visualizers" }));
+    await userEvent.click(page.getByTestId("vault-stem-toggle-stem_axis_drive_max"));
+    await expect
+      .element(page.getByText(/GRAS zero-WAV re-solve \(< 10 ms\): stem_axis_drive_max muted/))
+      .toBeVisible();
+    await userEvent.click(page.getByTestId("studio-resolve-stat-btn"));
+    await expect
+      .element(page.getByText(/STAT zero-WAV re-solve \(< 0\.2 ms\): uplo='U' weights updated/))
+      .toBeVisible();
+
+    // 4. Interactive SONA v5.0 Visualizers workflow
+    await userEvent.click(page.getByRole("tab", { name: "SONA v5.0 Visualizers" }));
     const sliders = screen.container.querySelectorAll('input[type="range"]');
     for (const slider of sliders) {
       setRangeInputValue(slider as HTMLInputElement, 5);
@@ -114,7 +123,7 @@ describe("InteractiveStudioRoot component + IPC integration", () => {
             return "/Users/studio/SLO100_Ultra.dnam";
           }
           if (cmd === "prepare_studio_export") {
-            return "/tmp/dnam-studio/reference_sona_v4_mk1.dnam";
+            return "/tmp/dnam-studio/reference_sona_v5_mk1.dnam";
           }
           if (cmd === "prepare_studio_report") {
             return "/tmp/dnam-studio/telemetry_audit_report.html";
@@ -140,7 +149,7 @@ describe("InteractiveStudioRoot component + IPC integration", () => {
     await userEvent.click(page.getByTestId("studio-reveal-export-btn"));
     await expect
       .element(
-        page.getByText("opener: Revealed /tmp/dnam-studio/reference_sona_v4_mk1.dnam in Finder"),
+        page.getByText("opener: Revealed /tmp/dnam-studio/reference_sona_v5_mk1.dnam in Finder"),
       )
       .toBeVisible();
 
@@ -156,6 +165,8 @@ describe("InteractiveStudioRoot component + IPC integration", () => {
 
     await userEvent.click(page.getByRole("tab", { name: "Capture Fit (.dnam-proj)" }));
     await userEvent.click(page.getByRole("button", { name: "Run Capture Fit" }));
+    await userEvent.click(page.getByTestId("vault-stem-toggle-stem_axis_drive_max"));
+    await userEvent.click(page.getByTestId("studio-resolve-stat-btn"));
 
     bridgeState.deepLinkHandler?.({ payload: { kind: "model", target: "b7k_ultra" } });
     await expect.element(page.getByText("deep-link: Routed model → b7k_ultra")).toBeVisible();

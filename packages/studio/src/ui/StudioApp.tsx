@@ -10,12 +10,14 @@ import { ControlBusVisualizer } from "@dnam-project/ui/visualizers/ControlBusVis
 import { KroneckerResumeVisualizer } from "@dnam-project/ui/visualizers/KroneckerResumeVisualizer";
 import { OpTTransportVisualizer } from "@dnam-project/ui/visualizers/OpTTransportVisualizer";
 import { ParaLruPoleVisualizer } from "@dnam-project/ui/visualizers/ParaLruPoleVisualizer";
+import { TrainerTelemetryVisualizer } from "@dnam-project/ui/visualizers/TrainerTelemetryVisualizer";
 import { ZohRescalerVisualizer } from "@dnam-project/ui/visualizers/ZohRescalerVisualizer";
 import { CapturePlanPanel } from "@dnam-project/ui/workflows/CapturePlanPanel";
 import { TrainingTimelinePanel } from "@dnam-project/ui/workflows/TrainingTimelinePanel";
 import { ExternalLink, FolderOpen, Layers } from "lucide-react";
 import { TauriNativeAudioHost } from "../host.js";
 import { DEFAULT_STUDIO_VIEW_MODEL, type StudioWorkspaceViewModel } from "./studio_store.js";
+import { VaultControlPanel } from "./VaultControlPanel.js";
 
 export interface StudioVisualizerState {
   readonly drive: number;
@@ -53,8 +55,11 @@ export interface StudioAppProps {
   readonly visualizerCallbacks?: StudioVisualizerCallbacks | undefined;
   readonly desktopActions?: StudioDesktopActions | undefined;
   readonly desktopStatusMessage?: string | undefined;
+  readonly lastVaultSummary?: string | undefined;
   readonly onCaptureStep?: ((stemId: string) => void) | undefined;
   readonly onStartTraining?: (() => void) | undefined;
+  readonly onToggleVaultStem?: ((stemId: string, enabled: boolean) => void) | undefined;
+  readonly onResolveVaultStat?: (() => void) | undefined;
 }
 
 export function StudioApp({
@@ -65,8 +70,11 @@ export function StudioApp({
   visualizerCallbacks,
   desktopActions,
   desktopStatusMessage,
+  lastVaultSummary,
   onCaptureStep,
   onStartTraining,
+  onToggleVaultStem,
+  onResolveVaultStat,
 }: StudioAppProps) {
   const resolvedHost = host ?? new TauriNativeAudioHost();
 
@@ -130,7 +138,7 @@ export function StudioApp({
             <TabsTrigger value="rack">Rack Audition</TabsTrigger>
             <TabsTrigger value="capture">Capture Schedule</TabsTrigger>
             <TabsTrigger value="trainer">Capture Fit (.dnam-proj)</TabsTrigger>
-            <TabsTrigger value="visualizers">SONA v4.0 Visualizers</TabsTrigger>
+            <TabsTrigger value="visualizers">SONA v5.0 Visualizers</TabsTrigger>
           </TabsList>
 
           <TabsContent value="rack">
@@ -146,44 +154,55 @@ export function StudioApp({
           </TabsContent>
 
           <TabsContent value="trainer">
-            <TrainingTimelinePanel
-              timeline={viewModel.trainingTimeline}
-              onStartTraining={onStartTraining}
-            />
+            <div className="flex flex-col gap-4">
+              <TrainingTimelinePanel
+                timeline={viewModel.trainingTimeline}
+                onStartTraining={onStartTraining}
+              />
+              <VaultControlPanel
+                stems={viewModel.vaultStems}
+                lastVaultSummary={lastVaultSummary}
+                onToggleVaultStem={onToggleVaultStem}
+                onResolveVaultStat={onResolveVaultStat}
+              />
+            </div>
           </TabsContent>
 
           <TabsContent value="visualizers">
-            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-              <AlgAdaaVisualizer
-                drive={visualizerState?.drive}
-                freqHz={visualizerState?.freqHz}
-                onDriveChange={visualizerCallbacks?.onDriveChange}
-                onFreqChange={visualizerCallbacks?.onFreqChange}
-              />
-              <ParaLruPoleVisualizer
-                blend={visualizerState?.blend}
-                onBlendChange={visualizerCallbacks?.onBlendChange}
-              />
-              <OpTTransportVisualizer
-                sampleIndex={visualizerState?.sampleIndex}
-                onSampleIndexChange={visualizerCallbacks?.onSampleIndexChange}
-              />
-              <ControlBusVisualizer
-                nodes={visualizerState?.nodes}
-                onNodesChange={visualizerCallbacks?.onNodesChange}
-              />
-              <KroneckerResumeVisualizer
-                lagError={visualizerState?.lagError}
-                onLagErrorChange={visualizerCallbacks?.onLagErrorChange}
-              />
-              <ClampAuditVisualizer
-                r2={visualizerState?.r2}
-                onR2Change={visualizerCallbacks?.onR2Change}
-              />
-              <ZohRescalerVisualizer
-                sampleRateHz={visualizerState?.sampleRateHz}
-                onSampleRateChange={visualizerCallbacks?.onSampleRateChange}
-              />
+            <div className="flex flex-col gap-4">
+              <TrainerTelemetryVisualizer frame={viewModel.trainerProgress} />
+              <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                <AlgAdaaVisualizer
+                  drive={visualizerState?.drive}
+                  freqHz={visualizerState?.freqHz}
+                  onDriveChange={visualizerCallbacks?.onDriveChange}
+                  onFreqChange={visualizerCallbacks?.onFreqChange}
+                />
+                <ParaLruPoleVisualizer
+                  blend={visualizerState?.blend}
+                  onBlendChange={visualizerCallbacks?.onBlendChange}
+                />
+                <OpTTransportVisualizer
+                  sampleIndex={visualizerState?.sampleIndex}
+                  onSampleIndexChange={visualizerCallbacks?.onSampleIndexChange}
+                />
+                <ControlBusVisualizer
+                  nodes={visualizerState?.nodes}
+                  onNodesChange={visualizerCallbacks?.onNodesChange}
+                />
+                <KroneckerResumeVisualizer
+                  lagError={visualizerState?.lagError}
+                  onLagErrorChange={visualizerCallbacks?.onLagErrorChange}
+                />
+                <ClampAuditVisualizer
+                  r2={visualizerState?.r2}
+                  onR2Change={visualizerCallbacks?.onR2Change}
+                />
+                <ZohRescalerVisualizer
+                  sampleRateHz={visualizerState?.sampleRateHz}
+                  onSampleRateChange={visualizerCallbacks?.onSampleRateChange}
+                />
+              </div>
             </div>
           </TabsContent>
         </Tabs>

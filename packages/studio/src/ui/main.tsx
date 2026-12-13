@@ -13,6 +13,8 @@ import { DEFAULT_STUDIO_VIEW_MODEL } from "./studio_store.js";
 export function InteractiveStudioRoot() {
   const host = useMemo(() => new TauriNativeAudioHost({ backend: "arm-sme" }), []);
   const [steps, setSteps] = useState(DEFAULT_STUDIO_VIEW_MODEL.captureSteps);
+  const [vaultStems, setVaultStems] = useState(DEFAULT_STUDIO_VIEW_MODEL.vaultStems);
+  const [lastVaultSummary, setLastVaultSummary] = useState<string | undefined>(undefined);
   const [timeline, setTimeline] = useState(DEFAULT_STUDIO_VIEW_MODEL.trainingTimeline);
   const [desktopStatus, setDesktopStatus] = useState<string | undefined>(undefined);
 
@@ -56,10 +58,12 @@ export function InteractiveStudioRoot() {
       viewModel={{
         ...DEFAULT_STUDIO_VIEW_MODEL,
         captureSteps: steps,
+        vaultStems,
         trainingTimeline: timeline,
       }}
       visualizerState={vizState}
       desktopStatusMessage={desktopStatus}
+      lastVaultSummary={lastVaultSummary}
       desktopActions={{
         onOpenModelDialog: () => {
           void (async () => {
@@ -92,7 +96,7 @@ export function InteractiveStudioRoot() {
               setDesktopStatus(`opener: Revealed ${exportPath} in Finder`);
             } else {
               setDesktopStatus(
-                "opener: Revealed dist/reference_sona_v4_mk1.dnam in Finder/Explorer",
+                "opener: Revealed dist/reference_sona_v5_mk1.dnam in Finder/Explorer",
               );
             }
           })();
@@ -104,7 +108,7 @@ export function InteractiveStudioRoot() {
               setDesktopStatus(`opener: Opened ${reportPath}`);
             } else {
               setDesktopStatus(
-                "opener: Opened models/reference_sona_v4_mk1/reports/telemetry.html",
+                "opener: Opened models/reference_sona_v5_mk1/reports/telemetry.html",
               );
             }
           })();
@@ -131,6 +135,28 @@ export function InteractiveStudioRoot() {
           void invoke("notify_studio_event", {
             title: "DNAM Capture Complete",
             body: `Stem ${stemId} aligned (SNR 78.1 dB, lag 6 samples)`,
+          });
+        }
+      }}
+      onToggleVaultStem={(stemId, enabled) => {
+        setVaultStems((prev) =>
+          prev.map((stem) => (stem.stemId === stemId ? { ...stem, enabled } : stem)),
+        );
+        const label = enabled ? "enabled" : "muted";
+        setLastVaultSummary(`GRAS zero-WAV re-solve (< 10 ms): ${stemId} ${label}`);
+        setDesktopStatus(`vault: Toggled ${stemId} (${label}) via instant GRAS zero-WAV re-solve`);
+        if (isTauri()) {
+          void invoke("studio_ipc", {
+            req: { command: "toggle_vault_stem", args: { stemId, enabled } },
+          });
+        }
+      }}
+      onResolveVaultStat={() => {
+        setLastVaultSummary("STAT zero-WAV re-solve (< 0.2 ms): uplo='U' weights updated");
+        setDesktopStatus("vault: Completed instant STAT uplo='U' zero-WAV re-solve (< 0.2 ms)");
+        if (isTauri()) {
+          void invoke("studio_ipc", {
+            req: { command: "resolve_vault_stat", args: { ridgeRel: 1e-6 } },
           });
         }
       }}

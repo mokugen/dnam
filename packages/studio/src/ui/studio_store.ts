@@ -1,19 +1,29 @@
+import type { TrainerProgressFrame } from "@dnam-project/ui/host/trainer-progress";
 import type { DnamPluginRackModel } from "@dnam-project/ui/rack/models";
 import type { CapturePlanStepView, TrainingTimelineView } from "@dnam-project/ui/workflows/models";
+
+export interface StudioVaultStemItem {
+  readonly stemId: string;
+  readonly label: string;
+  readonly isStarCenter: boolean;
+  readonly enabled: boolean;
+}
 
 export interface StudioWorkspaceViewModel {
   readonly workspaceName: string;
   readonly rackModel: DnamPluginRackModel;
   readonly captureSteps: readonly CapturePlanStepView[];
+  readonly vaultStems: readonly StudioVaultStemItem[];
   readonly trainingTimeline: TrainingTimelineView;
+  readonly trainerProgress?: TrainerProgressFrame | undefined;
 }
 
 export const DEFAULT_STUDIO_VIEW_MODEL: StudioWorkspaceViewModel = {
   workspaceName: "DNAM Desktop Studio Workspace",
   rackModel: {
-    modelId: "Sona_v4_Master_MK1",
-    title: "SONA v4.0 Reference Master MK1",
-    subtitle: "SONA v4.0 AlgADAA1 + Log-Polar ParaLRU + Op-T Transport",
+    modelId: "Sona_v5_Master_MK1",
+    title: "SONA v5.0 Reference Master MK1",
+    subtitle: "SONA v5.0 PolyADAA1 + ParaLRU + Op-T Transport",
     parameters: [
       {
         id: "drive",
@@ -84,16 +94,36 @@ export const DEFAULT_STUDIO_VIEW_MODEL: StudioWorkspaceViewModel = {
       captured: false,
     },
   ],
+  vaultStems: [
+    {
+      stemId: "stem_00_star_center",
+      label: "stem_00_star_center (Drive=5.0, Crunch)",
+      isStarCenter: true,
+      enabled: true,
+    },
+    {
+      stemId: "stem_axis_drive_max",
+      label: "stem_axis_drive_max (Drive=9.0, Crunch)",
+      isStarCenter: false,
+      enabled: true,
+    },
+    {
+      stemId: "stem_axis_presence_bright",
+      label: "stem_axis_presence_bright (Presence=8.5, Crunch)",
+      isStarCenter: false,
+      enabled: true,
+    },
+  ],
   trainingTimeline: {
-    modelId: "Sona_v4_Master_MK1",
+    modelId: "Sona_v5_Master_MK1",
     status: "completed",
-    backendDevice: "Rust Host SIMD (f64 STAT .dnam-proj)",
+    backendDevice: "Rust Host SIMD (f64 STAT/GRAS .dnam-proj v5.0)",
     clampedParameterCount: 2,
     history: [
       {
         epoch: 40,
         totalEpochs: 40,
-        stage: "Sweep 2: STAT .dnam-proj Vault & 3-Phase Audit",
+        stage: "Sweep 2: STAT/GRAS .dnam-proj v5.0 Vault & 3-Phase Audit",
         compositeLoss: 0.00294,
         dynEnvDb: 0.0142,
         maxPoleRadius: 0.9912,

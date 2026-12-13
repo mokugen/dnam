@@ -3,6 +3,7 @@
 
 mod deep_link;
 mod paths;
+mod vault;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -22,6 +23,7 @@ pub use deep_link::{DnamDeepLinkRoute, parse_dnam_deep_link, validate_isolated_i
 pub use paths::{
     default_user_config_dir, detect_native_backend_str, write_private_studio_export_file,
 };
+pub use vault::sona_v5_pdc_samples;
 
 /// Descriptor for an official Tauri v2 plugin integrated into `dnam-studio`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,6 +146,7 @@ pub struct StudioIpcHandler {
     parameters: BTreeMap<String, f32>,
     switches: BTreeMap<String, usize>,
     sample_rate_hz: u32,
+    render_mode: String,
     window_state: WindowStateGeometry,
     last_deep_link: Option<DnamDeepLinkRoute>,
     notifications: Vec<String>,
@@ -162,6 +165,7 @@ impl StudioIpcHandler {
             parameters: BTreeMap::new(),
             switches: BTreeMap::new(),
             sample_rate_hz,
+            render_mode: "live".to_string(),
             window_state: WindowStateGeometry::default(),
             last_deep_link: None,
             notifications: Vec::new(),
@@ -241,6 +245,16 @@ impl StudioIpcHandler {
                 ok: true,
                 data: self.telemetry_json(),
             }),
+            "set_render_mode" => {
+                let mode = vault::parse_render_mode(req)?;
+                self.render_mode = mode.to_string();
+                Ok(StudioIpcResponse {
+                    ok: true,
+                    data: self.telemetry_json(),
+                })
+            }
+            "toggle_vault_stem" => vault::handle_toggle_vault_stem(req, project_path),
+            "resolve_vault_stat" => vault::handle_resolve_vault_stat(req, project_path),
             "list_backends" => {
                 let backends = list_capture_backends();
                 let devices = list_backend_devices("software");
@@ -445,6 +459,9 @@ impl StudioIpcHandler {
             "mahalanobisR2": r2,
             "activeTrustRegionAlpha": alpha,
             "bypassActive": false,
+            "renderMode": self.render_mode,
+            "offlineBounce": self.render_mode == "master",
+            "latencySamples": sona_v5_pdc_samples(self.sample_rate_hz, self.render_mode == "master"),
             "trainerBackend": caps.trainer_backend,
             "crossOriginIsolated": true,
             "sharedArrayBufferActive": false,
@@ -766,6 +783,20 @@ mod tests {
             .expect("get_telemetry");
         assert_eq!(tel.data["trainerBackend"], json!("Native Host SIMD"));
         assert_eq!(tel.data["crossOriginIsolated"], json!(true));
+        assert_eq!(tel.data["renderMode"], json!("live"));
+        assert_eq!(tel.data["latencySamples"], json!(20));
+        let master_tel = handler
+            .handle(
+                &StudioIpcRequest {
+                    command: "set_render_mode".to_string(),
+                    args: json!({"mode": "master"}),
+                },
+                None,
+            )
+            .expect("set_render_mode master");
+        assert!(master_tel.ok);
+        assert_eq!(master_tel.data["renderMode"], json!("master"));
+        assert_eq!(master_tel.data["latencySamples"], json!(38));
         let backends = handler
             .handle(
                 &StudioIpcRequest {

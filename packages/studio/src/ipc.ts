@@ -1,4 +1,4 @@
-import type { DnamTelemetrySnapshot } from "@dnam-project/ui/host/types";
+import type { DnamRenderMode, DnamTelemetrySnapshot } from "@dnam-project/ui/host/types";
 import { isTauri, invoke as tauriInvoke } from "@tauri-apps/api/core";
 
 export type StudioIpcCommand =
@@ -10,6 +10,9 @@ export type StudioIpcCommand =
   | "get_telemetry"
   | "set_parameter"
   | "set_switch"
+  | "set_render_mode"
+  | "toggle_vault_stem"
+  | "resolve_vault_stat"
   | "list_backends"
   | "get_workspace"
   | "get_capture_plan"
@@ -28,6 +31,9 @@ export const STUDIO_IPC_COMMANDS: readonly StudioIpcCommand[] = [
   "get_telemetry",
   "set_parameter",
   "set_switch",
+  "set_render_mode",
+  "toggle_vault_stem",
+  "resolve_vault_stat",
   "list_backends",
   "get_workspace",
   "get_capture_plan",
@@ -376,6 +382,13 @@ function validateCommandArgs(cmdRaw: string, effectiveArgs: Record<string, unkno
   ) {
     throw new Error("Tauri Isolation blocked non-finite or out-of-range f32 parameter value");
   }
+  if (
+    cmdRaw === "set_render_mode" &&
+    effectiveArgs["mode"] !== "live" &&
+    effectiveArgs["mode"] !== "master"
+  ) {
+    throw new Error("Tauri Isolation blocked invalid render mode");
+  }
   if (cmdRaw === "parse_deep_link") {
     if (
       typeof effectiveArgs["uri"] !== "string" ||
@@ -609,6 +622,37 @@ export class StudioIpcClient {
     index: number,
   ): Promise<StudioIpcEnvelope<DnamTelemetrySnapshot>> {
     return this.invoke<DnamTelemetrySnapshot>("set_switch", { id, index });
+  }
+
+  public async setRenderMode(
+    mode: DnamRenderMode,
+  ): Promise<StudioIpcEnvelope<DnamTelemetrySnapshot>> {
+    return this.invoke<DnamTelemetrySnapshot>("set_render_mode", { mode });
+  }
+
+  public async toggleVaultStem(
+    stemId: string,
+    enabled: boolean,
+  ): Promise<
+    StudioIpcEnvelope<{
+      readonly stemId: string;
+      readonly enabled: boolean;
+      readonly elapsedMs: number;
+      readonly activeStems: number;
+      readonly totalStems: number;
+    }>
+  > {
+    return this.invoke("toggle_vault_stem", { stemId, enabled });
+  }
+
+  public async resolveVaultStat(ridgeRel = 1e-6): Promise<
+    StudioIpcEnvelope<{
+      readonly ridgeRel: number;
+      readonly elapsedMs: number;
+      readonly dnamBinBytesLen: number;
+    }>
+  > {
+    return this.invoke("resolve_vault_stat", { ridgeRel });
   }
 
   public async getPlugins(): Promise<

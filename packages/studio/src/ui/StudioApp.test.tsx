@@ -14,7 +14,7 @@ describe("StudioApp Tauri v2 React 19 shell", () => {
     );
 
     await expect.element(page.getByText(DEFAULT_STUDIO_VIEW_MODEL.workspaceName)).toBeVisible();
-    await expect.element(page.getByText("SONA v4.0 Reference Master MK1")).toBeVisible();
+    await expect.element(page.getByText("SONA v5.0 Reference Master MK1")).toBeVisible();
     await expect.element(page.getByText("dialog: Opened model")).toBeVisible();
 
     await expect
@@ -24,7 +24,7 @@ describe("StudioApp Tauri v2 React 19 shell", () => {
         - tab "Rack Audition" [selected]
         - tab "Capture Schedule"
         - tab "Capture Fit (.dnam-proj)"
-        - tab "SONA v4.0 Visualizers"
+        - tab "SONA v5.0 Visualizers"
     `);
 
     await userEvent.click(page.getByRole("tab", { name: "Capture Schedule" }));
@@ -32,8 +32,10 @@ describe("StudioApp Tauri v2 React 19 shell", () => {
 
     await userEvent.click(page.getByRole("tab", { name: "Capture Fit (.dnam-proj)" }));
     await expect.element(page.getByText(/Two-Sweep Analytical Trainer/)).toBeVisible();
+    await expect.element(page.getByTestId("studio-vault-panel")).toBeVisible();
 
-    await userEvent.click(page.getByRole("tab", { name: "SONA v4.0 Visualizers" }));
+    await userEvent.click(page.getByRole("tab", { name: "SONA v5.0 Visualizers" }));
+    await expect.element(page.getByTestId("visualizer-trainer-telemetry")).toBeVisible();
     await expect.element(page.getByTestId("visualizer-alg-adaa")).toBeVisible();
     await expect.element(page.getByTestId("visualizer-zoh-rescaler")).toBeVisible();
 
