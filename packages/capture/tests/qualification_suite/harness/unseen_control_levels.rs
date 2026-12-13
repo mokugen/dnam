@@ -9,9 +9,9 @@
 //!   switch+range combinations strictly inside `[CLAMP-CORNER]` `conditional_bounds`, and
 //!   simultaneous multi-knob Lissajous `MODE_A_SWEEP` trajectories.
 
+use dnam_capture::TopologyProbeMode;
 use dnam_capture::metrics::repeatability::TargetRepeatabilityProfile;
 use dnam_capture::solver::canonical_eval_warmup;
-use dnam_capture::{DistillationTarget, StemStimulus, TopologyProbeMode};
 use dnam_engine::schema::DnamError;
 use dnam_engine::{DnamEngine, Tier};
 use dnam_fixtures::BlackBoxModel;
@@ -27,7 +27,7 @@ use super::eval::{
     evaluate_tier_outputs_uatt_with_bridge, log_level_summary, render_dnam_tiers,
     render_dnam_tiers_from_spec, render_single_dnam_container, target_diverges_from_star_jnd,
 };
-use super::{StarAlignmentParams, align_live_response};
+use super::{FlushedLiveStemSpec, StarAlignmentParams, render_and_align_flushed_live_stem};
 
 /// Verifies `0-ULP` `StarCenter` invariance (`GRA(0) === 0`) across untouched equilibrium,
 /// explicit `star_ctrls`, and `unseen_ctrls -> reset -> star_ctrls` on both `Ultra` and the
@@ -140,24 +140,17 @@ pub(super) fn evaluate_out_of_sample_control_cases<M: BlackBoxModel>(
         true
     };
 
-    let live_star = adapter
-        .render_stem(&StemStimulus {
+    let star_targets = render_and_align_flushed_live_stem(
+        adapter,
+        FlushedLiveStemSpec {
             stem_id: format!("qualify_{}_star_ref", inp.level_prefix),
-            sample_rate_hz: 48_000,
-            in_1: dry_l.clone(),
-            in_2: dry_r.clone(),
-            in_3: None,
-            in_4: None,
-            control_values: inp.star_ctrls.to_vec(),
+            dry_l: &dry_l,
+            dry_r: dry_r.as_deref(),
+            control_values: inp.star_ctrls,
             control_trajectories: None,
-            freeze_transition_window: None,
-        })
-        .expect("star reference render");
-    let star_targets = align_live_response(
-        &live_star.out_1,
-        live_star.out_2.as_deref(),
-        inp.n_out,
-        inp.star_align,
+            n_out: inp.n_out,
+            align: inp.star_align,
+        },
     );
 
     let frozen_render = render_dnam_tiers(
@@ -211,24 +204,17 @@ pub(super) fn evaluate_out_of_sample_control_cases<M: BlackBoxModel>(
 
     let mut reports = Vec::with_capacity(inp.cases.len());
     for (idx, case) in inp.cases.iter().enumerate() {
-        let live_case = adapter
-            .render_stem(&StemStimulus {
+        let case_targets = render_and_align_flushed_live_stem(
+            adapter,
+            FlushedLiveStemSpec {
                 stem_id: format!("qualify_{}_{}", inp.level_prefix, case.label),
-                sample_rate_hz: 48_000,
-                in_1: dry_l.clone(),
-                in_2: dry_r.clone(),
-                in_3: None,
-                in_4: None,
-                control_values: case.control_values.clone(),
-                control_trajectories: case.control_trajectories.clone(),
-                freeze_transition_window: None,
-            })
-            .expect("out-of-sample target render");
-        let case_targets = align_live_response(
-            &live_case.out_1,
-            live_case.out_2.as_deref(),
-            inp.n_out,
-            inp.star_align,
+                dry_l: &dry_l,
+                dry_r: dry_r.as_deref(),
+                control_values: &case.control_values,
+                control_trajectories: case.control_trajectories.as_deref(),
+                n_out: inp.n_out,
+                align: inp.star_align,
+            },
         );
         let prof_for_case = if case.flips_switch {
             measure_empirical_repeatability_at_setting(

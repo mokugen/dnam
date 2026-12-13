@@ -241,6 +241,71 @@ pub(crate) fn align_live_response(
     channels
 }
 
+/// Trailing zero-flush guard appended to live target stems before `realign_fractional_kaiser64`
+/// (`32`-tap half-width Kaiser-64 sinc + safety margin) so `lag_samples`-delayed target frames
+/// through `n - 1` are never zero-truncated at the end of the evaluation window (mirroring
+/// `eval.rs::render_single_dnam_container`'s `+ lat` flush).
+const KAISER64_TRAILING_FLUSH_GUARD_SAMPLES: usize = 64;
+
+pub(crate) struct FlushedLiveStemSpec<'a> {
+    pub stem_id: String,
+    pub dry_l: &'a [f32],
+    pub dry_r: Option<&'a [f32]>,
+    pub control_values: &'a [f32],
+    pub control_trajectories: Option<&'a [Vec<f32>]>,
+    pub n_out: usize,
+    pub align: StarAlignmentParams,
+}
+
+pub(crate) fn render_and_align_flushed_live_stem<T: DistillationTarget>(
+    adapter: &mut T,
+    spec: FlushedLiveStemSpec<'_>,
+) -> Vec<Vec<f64>> {
+    let n = spec.dry_l.len();
+    let flush_pad =
+        (spec.align.lag_samples.ceil().max(0.0) as usize) + KAISER64_TRAILING_FLUSH_GUARD_SAMPLES;
+    let mut in_1 = Vec::with_capacity(n + flush_pad);
+    in_1.extend_from_slice(spec.dry_l);
+    in_1.resize(n + flush_pad, 0.0);
+    let in_2 = spec.dry_r.map(|r| {
+        let mut v = Vec::with_capacity(r.len() + flush_pad);
+        v.extend_from_slice(r);
+        v.resize(r.len() + flush_pad, 0.0);
+        v
+    });
+    let padded_trajs = spec.control_trajectories.map(|trajs| {
+        trajs
+            .iter()
+            .map(|tr| {
+                let hold = tr.last().copied().unwrap_or(0.0);
+                let mut v = Vec::with_capacity(tr.len() + flush_pad);
+                v.extend_from_slice(tr);
+                v.resize(tr.len() + flush_pad, hold);
+                v
+            })
+            .collect::<Vec<Vec<f32>>>()
+    });
+    let live = adapter
+        .render_stem(&StemStimulus {
+            stem_id: spec.stem_id,
+            sample_rate_hz: 48_000,
+            in_1,
+            in_2,
+            in_3: None,
+            in_4: None,
+            control_values: spec.control_values.to_vec(),
+            control_trajectories: padded_trajs,
+            freeze_transition_window: None,
+        })
+        .expect("flushed live qualification stem render");
+    let mut channels =
+        align_live_response(&live.out_1, live.out_2.as_deref(), spec.n_out, spec.align);
+    for ch in &mut channels {
+        ch.truncate(n);
+    }
+    channels
+}
+
 /// Runs the unified 1-capture-per-chain SONA v5.0 6-level (`L1`–`L6`) qualification pipeline with
 /// default `min_certified_tier = Tier::Lite`.
 pub(crate) fn qualify_fixture_v5<M, F>(
@@ -418,21 +483,18 @@ where
             config.holdout_frames_48k,
         );
         let warmup_l2 = canonical_eval_warmup(holdout_l.len());
-        let live_l2 = adapter
-            .render_stem(&StemStimulus {
+        let l2_targets = render_and_align_flushed_live_stem(
+            &mut adapter,
+            FlushedLiveStemSpec {
                 stem_id: "qualify_l2_holdout_and_quiet_probe".to_string(),
-                sample_rate_hz: 48_000,
-                in_1: holdout_l.clone(),
-                in_2: holdout_r.clone(),
-                in_3: None,
-                in_4: None,
-                control_values: star_ctrls.clone(),
+                dry_l: &holdout_l,
+                dry_r: holdout_r.as_deref(),
+                control_values: &star_ctrls,
                 control_trajectories: None,
-                freeze_transition_window: None,
-            })
-            .unwrap();
-        let l2_targets =
-            align_live_response(&live_l2.out_1, live_l2.out_2.as_deref(), n_out, star_align);
+                n_out,
+                align: star_align,
+            },
+        );
         let mut l2_dry = vec![
             holdout_l
                 .iter()
