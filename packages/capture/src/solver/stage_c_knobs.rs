@@ -8,24 +8,32 @@
 //! - `docs/specs/dsp/parametric_control_bus.md` (`ref[dsp.ctrl.gra.bibo-convex-hull]`)
 //! - `docs/specs/containers/project_container_format.md` (`ref[container.proj.stat-uplo-u]`)
 
+mod bus_helpers;
 mod panama_rows;
 mod sweep_windows;
 
 use std::collections::BTreeMap;
 
 use dnam_engine::provenance::sha256_digest;
-use dnam_engine::schema::{ControlKind, DnamError};
-use dnam_kernels::f32_to_fp16;
+use dnam_engine::schema::DnamError;
 use dnam_train::control::PanamaSampleRow;
+use dnam_train::solver::gra::{
+    GrasStemCaptureRequest, GrasTrajectoryCaptureRequest, capture_gras_vault_summary,
+    capture_gras_vault_summary_for_trajectory,
+};
 use dnam_train::{
-    GraControlStem, GraTrainConfig, SonaV5EvalConfig, capture_gras_vault_summary_for_stem,
-    decode_dnam_bin_to_v5_model, encode_v5_model_to_dnam_bin, train_gra_hypernetwork_end_to_end,
+    GraControlStem, GraTrainConfig, SonaV5EvalConfig, decode_dnam_bin_to_v5_model,
+    encode_v5_model_to_dnam_bin, train_gra_hypernetwork_end_to_end,
 };
 use dnam_vm::Tier;
-use dnam_vm::bin::{ControlBusV5Wire, DnamBinBuildInput, DnamBinView, encode_dnam_bin};
 use dnam_vm::control::bus::dispatch::control_stride_for_rate;
-use zerocopy::byteorder::little_endian::{F32, U16};
-use zerocopy::{FromBytes, IntoBytes};
+use zerocopy::IntoBytes;
+
+use self::bus_helpers::apply_extracted_lfo_physics_to_control_bus;
+pub(crate) use self::bus_helpers::{
+    build_panama_rows_for_dnam_bin, clear_dnam_bin_control_bus_state, parse_stem_control_values,
+};
+pub use self::bus_helpers::{decode_coreset_lr, star_center_control_values};
 
 use self::panama_rows::build_panama_sample_rows_from_fitted_bus;
 use self::sweep_windows::{build_mode_a_sweep_schedule, eval_sweep_schedule_at_frame};
@@ -78,127 +86,6 @@ fn map_stage_err(err: impl core::fmt::Display) -> DnamError {
     DnamError::SchemaValidationError(format!("{err}"))
 }
 
-/// Clears unified Arena 0 `ControlBusV5Wire` back to resting inactive default while preserving
-/// every other arena byte bit-for-bit.
-pub(crate) fn clear_dnam_bin_control_bus_state(dnam_bin: &mut Vec<u8>) -> Result<(), DnamError> {
-    let view = DnamBinView::parse(dnam_bin).map_err(map_stage_err)?;
-    let mut a0 = *view.arena0;
-    a0.control_bus = ControlBusV5Wire::inactive_default();
-    *dnam_bin = encode_dnam_bin(&DnamBinBuildInput {
-        reference_sample_rate_hz: view.header.reference_sample_rate_hz.get(),
-        header_flags: view.header.flags.get(),
-        ext_ring_pow2_frames: view.runtime_meta.ext_ring_pow2_frames,
-        ext_ring_lines: view.runtime_meta.ext_ring_lines,
-        ext_ring_format: view.runtime_meta.ext_ring_format,
-        declared_max_delay_48k: view.runtime_meta.declared_max_delay_48k.get(),
-        dc_blocker_pole_5hz: view.runtime_meta.dc_blocker_pole_5hz.get(),
-        tail_time_ms: view.runtime_meta.tail_time_ms.get(),
-        switch_xfade_samples: view.runtime_meta.switch_xfade_samples.get(),
-        content_hash_prefix: view.runtime_meta.content_hash_prefix,
-        controls: view.control_descriptors,
-        tsyn: view.tsyn_entries,
-        arena0: &a0,
-        arena1: view.arena1,
-        arena2: view.arena2,
-        arena3: view.arena3,
-    })
-    .map_err(map_stage_err)?;
-    Ok(())
-}
-
-/// Builds `NW-PANAMA` `54-D` sample rows directly from a solved `.dnam-bin` (zero-WAV Path-1
-/// vault resume helper).
-#[must_use]
-pub(crate) fn build_panama_rows_for_dnam_bin(
-    manifest: &DnamProjManifest,
-    dnam_bin: &[u8],
-) -> Vec<PanamaSampleRow> {
-    build_panama_sample_rows_from_fitted_bus(manifest, dnam_bin, &BTreeMap::new(), 0)
-        .unwrap_or_default()
-}
-
-/// Returns the default `StarCenter` (`s = 0`) physical/index control vector `[0..P]` from `manifest`.
-#[must_use]
-pub fn star_center_control_values(manifest: &DnamProjManifest) -> Vec<f32> {
-    manifest
-        .base
-        .controls_schema
-        .iter()
-        .map(|ctrl| match ctrl.kind {
-            ControlKind::Range => ctrl.default.as_f64().unwrap_or(0.0) as f32,
-            ControlKind::Switch => {
-                let def_str = ctrl.default.as_str().unwrap_or("");
-                let idx = ctrl
-                    .declared_options
-                    .as_ref()
-                    .and_then(|opts| opts.iter().position(|o| o == def_str))
-                    .unwrap_or(0);
-                idx as f32
-            }
-        })
-        .collect()
-}
-
-/// Decodes little-endian `fp32` (`<f4`) interleaved PCM bytes (`INPC` or `STMC`) into `[L, R]` frames.
-#[must_use]
-pub fn decode_coreset_lr(bytes_fp32: &[u8], channels: usize) -> Vec<[f32; 2]> {
-    let ch = channels.max(1);
-    let bytes_per_frame = ch * 4;
-    let n_frames = bytes_fp32.len() / bytes_per_frame;
-    let raw = &bytes_fp32[..n_frames * bytes_per_frame];
-    let Ok(words) = <[F32]>::ref_from_bytes(raw) else {
-        return Vec::new();
-    };
-    let mut out = Vec::with_capacity(n_frames);
-    for f in 0..n_frames {
-        let base = f * ch;
-        let l = words[base].get();
-        let r = if ch >= 2 { words[base + 1].get() } else { l };
-        out.push([
-            if l.is_finite() { l } else { 0.0 },
-            if r.is_finite() { r } else { 0.0 },
-        ]);
-    }
-    out
-}
-
-pub(crate) fn parse_stem_control_values(
-    manifest: &DnamProjManifest,
-    controls_meta: &BTreeMap<String, serde_json::Value>,
-    base_ctrls: &[f32],
-) -> Vec<f32> {
-    let mut out = base_ctrls.to_vec();
-    for (p, ctrl) in manifest.base.controls_schema.iter().enumerate() {
-        let Some(val) = controls_meta.get(&ctrl.id) else {
-            continue;
-        };
-        match ctrl.kind {
-            ControlKind::Range => {
-                if let Some(v) = val.as_f64()
-                    && v.is_finite()
-                {
-                    out[p] = v as f32;
-                }
-            }
-            ControlKind::Switch => {
-                if let Some(opt_name) = val.as_str()
-                    && let Some(idx) = ctrl
-                        .declared_options
-                        .as_ref()
-                        .and_then(|opts| opts.iter().position(|o| o == opt_name))
-                {
-                    out[p] = idx as f32;
-                } else if let Some(v) = val.as_f64()
-                    && v.is_finite()
-                {
-                    out[p] = v.round().max(0.0) as f32;
-                }
-            }
-        }
-    }
-    out
-}
-
 struct OwnedGraStem {
     chunk_id: u32,
     stem_id: String,
@@ -233,75 +120,6 @@ pub fn solve_stage_c_knobs(
             rep_profiles: None,
         },
     )
-}
-
-/// Projects data-driven `StarCenter` extracted Quad-LFO rates, skews, active bitmask, and
-/// brake/inertia slew coefficients from `manifest.stems_registry` onto `ControlBusV5Wire`
-/// (`REQ-1.6`, `REQ-1.9`).
-fn apply_extracted_lfo_physics_to_control_bus(
-    manifest: &DnamProjManifest,
-    bus: &mut ControlBusV5Wire,
-) -> bool {
-    let Some(star) = manifest
-        .stems_registry
-        .iter()
-        .find(|s| s.enabled && s.is_star_center)
-    else {
-        return false;
-    };
-    let Some(ep) = star.extracted_physics.as_ref() else {
-        return false;
-    };
-    if ep.lfo_freqs_hz.is_empty() {
-        return false;
-    }
-
-    let mut active_mask = 0_u8;
-    for j in 0..4 {
-        let hz = ep.lfo_freqs_hz.get(j).copied().unwrap_or(0.0);
-        if hz.is_finite() && hz > 0.0 {
-            bus.lfo_base_hz[j] = F32::new(hz.clamp(0.01, 40.0));
-            active_mask |= 1_u8 << j;
-            let key = format!("phys_lfo_skew_{j}");
-            let skew = star
-                .user_metadata
-                .get(&key)
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
-            let skew_f32 = if skew.is_finite() {
-                (skew as f32).clamp(-0.98, 0.98)
-            } else {
-                0.0
-            };
-            bus.lfo_skew_fp16[j] = U16::new(f32_to_fp16(skew_f32));
-        } else {
-            bus.lfo_base_hz[j] = F32::new(0.0);
-            bus.lfo_skew_fp16[j] = U16::new(0);
-        }
-    }
-    if active_mask == 0 {
-        return false;
-    }
-    bus.lfo_active_mask = active_mask & 0x0F;
-    let brake_detected = star
-        .user_metadata
-        .get("phys_lfo_brake")
-        .and_then(|v| v.as_f64())
-        .is_some_and(|v| v > 0.5);
-    for j in 0..4 {
-        if brake_detected {
-            bus.lfo_alpha_up_q8[j] = 144;
-            bus.lfo_alpha_dn_q8[j] = 128;
-        } else {
-            if bus.lfo_alpha_up_q8[j] == 0 {
-                bus.lfo_alpha_up_q8[j] = 239;
-            }
-            if bus.lfo_alpha_dn_q8[j] == 0 {
-                bus.lfo_alpha_dn_q8[j] = 239;
-            }
-        }
-    }
-    true
 }
 
 pub(crate) fn solve_stage_c_knobs_with_options(
@@ -343,12 +161,12 @@ pub(crate) fn solve_stage_c_knobs_with_options(
     } else {
         options.active_frames_hint.min(avail)
     };
-    let fit_len = if options.fast_mode {
+    let stationary_fit_len = if options.fast_mode {
         active_len.min(1_536)
     } else {
         active_len.min(4_096)
     };
-    if fit_len < 64 {
+    if stationary_fit_len < 64 {
         *dnam_bin = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).map_err(map_stage_err)?;
         return Ok(StageCKnobsOutput {
             elapsed_ms: elapsed_ms_since(timer),
@@ -358,19 +176,38 @@ pub(crate) fn solve_stage_c_knobs_with_options(
     }
 
     let keep_in_r = dual_in || !mono_out;
-    let in_l: Vec<f64> = dry_lr[..fit_len]
-        .iter()
-        .map(|lr| f64::from(lr[0]))
-        .collect();
-    let in_r: Vec<f64> = dry_lr[..fit_len]
-        .iter()
-        .map(|lr| f64::from(if keep_in_r { lr[1] } else { lr[0] }))
-        .collect();
     let base_ctrls = star_center_control_values(manifest);
     let tick_stride = (control_stride_for_rate(sr_hz as f32) as usize).max(4);
+    let star_input_sha = manifest
+        .stems_registry
+        .iter()
+        .find(|s| s.enabled && s.is_star_center)
+        .map(|s| s.provenance.input_pcm_sha256.as_str())
+        .filter(|h| !h.is_empty());
+    let matches_inpc_dry = |stem: &crate::proj::schema::StemRegistryEntry| -> bool {
+        match star_input_sha {
+            Some(ref_sha) if !stem.provenance.input_pcm_sha256.is_empty() => {
+                stem.provenance.input_pcm_sha256 == ref_sha
+            }
+            _ => true,
+        }
+    };
+    let any_sweep_enabled = manifest.stems_registry.iter().any(|stem| {
+        stem.enabled
+            && matches_inpc_dry(stem)
+            && stmc_by_id
+                .get(&stem.chunk_id)
+                .and_then(|raw| verify_proj_stmc_capsule(raw).ok())
+                .is_some_and(|sv| (sv.flags & STMC_FLAG_MODE_A_SWEEP) != 0)
+    });
 
     let mut owned_stems: Vec<OwnedGraStem> = Vec::new();
-    for stem in manifest.stems_registry.iter().filter(|s| s.enabled) {
+    let mut max_stem_len = 0_usize;
+    for stem in manifest
+        .stems_registry
+        .iter()
+        .filter(|s| s.enabled && matches_inpc_dry(s))
+    {
         let Some(stmc_raw) = stmc_by_id.get(&stem.chunk_id) else {
             continue;
         };
@@ -382,12 +219,25 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         } else {
             1
         };
+        let is_sweep = (sv.flags & STMC_FLAG_MODE_A_SWEEP) != 0;
         let wet_lr = decode_coreset_lr(sv.wet_coreset_fp32, ch);
         let full_wet_len = wet_lr.len();
-        let n_s = full_wet_len.min(fit_len);
+        let prov_frames = usize::try_from(stem.provenance.num_frames).unwrap_or(0);
+        let stem_active_len = if options.active_frames_hint == 0 && prov_frames >= 64 {
+            prov_frames.min(active_len)
+        } else {
+            active_len
+        };
+        let stem_cap = if is_sweep || (stem.is_star_center && any_sweep_enabled) {
+            stem_active_len
+        } else {
+            stationary_fit_len.min(stem_active_len)
+        };
+        let n_s = full_wet_len.min(stem_cap);
         if n_s < 64 {
             continue;
         }
+        max_stem_len = max_stem_len.max(n_s);
         let target_l_raw: Vec<f64> = wet_lr[..n_s].iter().map(|lr| f64::from(lr[0])).collect();
         let target_r_raw: Vec<f64> = wet_lr[..n_s]
             .iter()
@@ -403,14 +253,13 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         );
         let phys_f32 = parse_stem_control_values(manifest, &stem.controls_meta, &base_ctrls);
         let phys_controls: Vec<f64> = phys_f32.iter().copied().map(f64::from).collect();
-        let is_sweep = (sv.flags & STMC_FLAG_MODE_A_SWEEP) != 0;
         let sweep_ticks = if is_sweep {
             let sched = build_mode_a_sweep_schedule(&sv.windows, &phys_f32);
             let n_ticks = n_s.div_ceil(tick_stride).max(1);
             let ticks: Vec<Vec<f64>> = (0..n_ticks)
                 .map(|tk| {
-                    let frame = (tk * tick_stride).min(full_wet_len.saturating_sub(1));
-                    eval_sweep_schedule_at_frame(&sched, frame, full_wet_len)
+                    let frame = (tk * tick_stride).min(n_s.saturating_sub(1));
+                    eval_sweep_schedule_at_frame(&sched, frame, n_s)
                         .into_iter()
                         .map(f64::from)
                         .collect()
@@ -432,6 +281,16 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         });
     }
 
+    let decode_dry_len = max_stem_len.min(avail);
+    let in_l: Vec<f64> = dry_lr[..decode_dry_len]
+        .iter()
+        .map(|lr| f64::from(lr[0]))
+        .collect();
+    let in_r: Vec<f64> = dry_lr[..decode_dry_len]
+        .iter()
+        .map(|lr| f64::from(if keep_in_r { lr[1] } else { lr[0] }))
+        .collect();
+
     let has_non_star = owned_stems.iter().any(|s| !s.is_star_center);
     let mut gras_chunks_by_id = BTreeMap::new();
 
@@ -442,17 +301,13 @@ pub(crate) fn solve_stage_c_knobs_with_options(
                 && (st.w_ro_lr[0].iter().any(|&v| v.abs() > 1.0e-7)
                     || st.w_ro_lr[1].iter().any(|&v| v.abs() > 1.0e-7))
         };
-        let modal_active = |range: core::ops::Range<usize>| -> bool {
-            model.l_modal[range].iter().any(|m| {
-                m.b_gamma.abs() > 1.0e-7
-                    && (m.w_lp_l.abs() + m.w_lp_r.abs() + m.w_bp_l.abs() + m.w_bp_r.abs()) > 1.0e-7
-            })
-        };
-        if (4..8).any(strip_active) || modal_active(24..32) {
+        let quad_active =
+            |q: usize| -> bool { dnam_train::is_op_t_quad_active(&model.transport_quads[q]) };
+        if (4..8).any(strip_active) || (2..4).any(quad_active) {
             Tier::Ultra
-        } else if (2..4).any(strip_active) || modal_active(16..24) {
+        } else if (2..4).any(strip_active) || quad_active(1) {
             Tier::Pro
-        } else if strip_active(1) || modal_active(8..16) {
+        } else if strip_active(1) {
             Tier::Full
         } else {
             Tier::Lite
@@ -502,34 +357,63 @@ pub(crate) fn solve_stage_c_knobs_with_options(
 
         // Capture per-stem `15,808 B` `"GRAS"` Gauss-Newton vault summaries for `< 10 ms` zero-WAV resume.
         let dep_digest = sha256_digest(dnam_bin);
-        let gras_len = fit_len.min(1_024);
+        let stationary_gras_len = stationary_fit_len.min(1_024);
         let base_eval_cfg = SonaV5EvalConfig {
             tier: active_tier_for_gra,
             sample_rate_hz: sr_hz,
             oversample_factor: 2,
+            allow_mono_4lane: mono_out,
             ..SonaV5EvalConfig::default()
         };
         for stem in &owned_stems {
-            let n_g = stem.target_l.len().min(gras_len);
-            if n_g < 64 {
-                continue;
-            }
-            if let Ok(wire) = capture_gras_vault_summary_for_stem(
-                stem.chunk_id as u16,
-                stem.is_star_center,
-                1.0,
-                dep_digest,
-                &model,
-                &train_res.gra,
-                &stem.phys_controls,
-                &in_l[..n_g],
-                &in_r[..n_g],
-                &stem.target_l[..n_g],
-                &stem.target_r[..n_g],
-                &base_eval_cfg,
-                !mono_out,
-            ) {
-                gras_chunks_by_id.insert(stem.chunk_id, wire.as_bytes().to_vec());
+            if stem.is_sweep
+                && let Some(ref sweep_ticks) = stem.sweep_ticks
+            {
+                let n_traj = stem.target_l.len().min(in_l.len());
+                if n_traj < 64 {
+                    continue;
+                }
+                if let Ok(wire) =
+                    capture_gras_vault_summary_for_trajectory(&GrasTrajectoryCaptureRequest {
+                        stem_index: stem.chunk_id as u16,
+                        stem_weight: 1.0,
+                        dependency_digest: dep_digest,
+                        base_model: &model,
+                        gra: &train_res.gra,
+                        sweep_phys_ticks: sweep_ticks,
+                        in_l: &in_l[..n_traj],
+                        in_r: &in_r[..n_traj],
+                        target_l: &stem.target_l[..n_traj],
+                        target_r: &stem.target_r[..n_traj],
+                        base_cfg: &base_eval_cfg,
+                        snap_initial_tick: true,
+                        is_stereo: !mono_out,
+                    })
+                {
+                    gras_chunks_by_id.insert(stem.chunk_id, wire.as_bytes().to_vec());
+                }
+            } else {
+                let n_g = stem.target_l.len().min(stationary_gras_len).min(in_l.len());
+                if n_g < 64 {
+                    continue;
+                }
+                if let Ok(wire) = capture_gras_vault_summary(&GrasStemCaptureRequest {
+                    stem_index: stem.chunk_id as u16,
+                    is_star_center: stem.is_star_center,
+                    stem_weight: 1.0,
+                    dependency_digest: dep_digest,
+                    base_model: &model,
+                    gra: &train_res.gra,
+                    phys_controls: &stem.phys_controls,
+                    in_l: &in_l[..n_g],
+                    in_r: &in_r[..n_g],
+                    target_l: &stem.target_l[..n_g],
+                    target_r: &stem.target_r[..n_g],
+                    base_cfg: &base_eval_cfg,
+                    is_stereo: !mono_out,
+                }) {
+                    gras_chunks_by_id.insert(stem.chunk_id, wire.as_bytes().to_vec());
+                }
             }
         }
     }
@@ -548,4 +432,354 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         gras_chunks_by_id,
         panama_sample_rows,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use core::f64::consts::TAU;
+
+    use dnam_engine::schema::ControlSchemaDef;
+    use dnam_train::{
+        GRAS_FLAG_ENABLED, GRAS_FLAG_MODE_A_SWEEP, GRAS_FLAG_STAR_CENTER, GrasResolveConfig,
+        SonaV5ModelF64, set_strip_unity_passthrough, uplo_u_index,
+    };
+    use dnam_vm::SonaVm;
+    use dnam_vm::math::DefaultMathBackend;
+    use zerocopy::byteorder::little_endian::F32;
+
+    use super::*;
+    use crate::CORESET_FP32_MIN_FRAMES_PER_STEM;
+    use crate::proj::STMC_FLAG_ENABLED;
+    use crate::proj::STMC_FLAG_STAR_CENTER;
+    use crate::proj::capsules::build_proj_stmc_capsule;
+    use crate::proj::capsules::stat::{resolve_proj_gras_zero_wav, verify_proj_gras_chunk};
+    use crate::proj::directory::StmcTrajectoryWindow;
+    use crate::proj::schema::{StemProvenance, StemRegistryEntry};
+
+    fn encode_mono_fp32_bytes(samples: &[f32]) -> Vec<u8> {
+        let words: Vec<F32> = samples.iter().copied().map(F32::new).collect();
+        words.as_bytes().to_vec()
+    }
+
+    fn dummy_provenance(num_frames: usize) -> StemProvenance {
+        StemProvenance {
+            input_pcm_sha256: "0".repeat(64),
+            target_pcm_sha256: "1".repeat(64),
+            num_frames: num_frames as u64,
+        }
+    }
+
+    fn measure_vm_rms_gain(dnam_bin: &[u8], dry: &[f32], u_val: f32) -> f64 {
+        let mut vm =
+            SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(dnam_bin, Tier::Lite, 48_000.0)
+                .expect("open solved .dnam-bin");
+        vm.reset_and_set_controls_immediate(&[(0, u_val)])
+            .expect("set control immediate");
+        let lat = vm.get_latency_samples();
+        let mut pad = dry.to_vec();
+        pad.resize(dry.len() + lat, 0.0);
+        let mut out_l = vec![0.0_f32; pad.len()];
+        let mut out_r = vec![0.0_f32; pad.len()];
+        vm.process_block(&pad, &pad, &mut out_l, &mut out_r)
+            .expect("process block");
+        let warm = 512_usize;
+        let aligned = &out_l[lat..lat + dry.len()];
+        let e_in: f64 = dry[warm..].iter().map(|&x| f64::from(x).powi(2)).sum();
+        let e_out: f64 = aligned[warm..].iter().map(|&y| f64::from(y).powi(2)).sum();
+        (e_out / e_in.max(1.0e-12)).sqrt()
+    }
+
+    #[test]
+    fn test_stage_c_mode_a_sweep_fits_full_trajectory_beyond_4096_prefix_and_gras_resolves() {
+        let n_frames = CORESET_FP32_MIN_FRAMES_PER_STEM;
+        let active_sweep_frames = 8_192_usize;
+        assert!(n_frames >= 24_576 && active_sweep_frames > 4_096);
+
+        let mut manifest = DnamProjManifest::default_reference();
+        manifest.base.io_config.inputs = 1;
+        manifest.base.io_config.output_mode = "mono".to_string();
+        let ctrl_def: ControlSchemaDef = serde_json::from_value(serde_json::json!({
+            "id": "boost",
+            "name": "Upper-Half Boost",
+            "type": "range",
+            "lobatto_degree": 3,
+            "declared_range": [-1.0, 1.0],
+            "safe_clamped_range": [-1.0, 1.0],
+            "default": 0.0
+        }))
+        .expect("valid range schema");
+        manifest.base.controls_schema = vec![ctrl_def];
+
+        // Multi-tone wideband excitation with stationary envelope across `[0..n_frames]`.
+        let dry_mono: Vec<f32> = (0..n_frames)
+            .map(|t| {
+                let ts = t as f64 / 48_000.0;
+                (0.22 * (TAU * 185.0 * ts).sin()
+                    + 0.16 * (TAU * 670.0 * ts).cos()
+                    + 0.11 * (TAU * 2_150.0 * ts).sin()
+                    + 0.07 * (TAU * 5_400.0 * ts).cos()) as f32
+            })
+            .collect();
+        let dry_lr: Vec<[f32; 2]> = dry_mono.iter().map(|&x| [x, x]).collect();
+
+        // Hardware response across `[0..active_sweep_frames]` (`8,192` frames, `2x` past `4,096`)
+        // is 100% identical to StarCenter across the entire first `4,505` frames (`u <= +0.10`,
+        // strictly beyond the `4,096`-frame stationary prefix!) and boosts strictly in the upper
+        // sweep tail `4,506..8,192` (`u in (+0.10, +1.0] -> 1.85x`).
+        let star_wet: Vec<f32> = dry_mono.clone();
+        let sweep_wet: Vec<f32> = dry_mono
+            .iter()
+            .enumerate()
+            .map(|(t, &x)| {
+                let u = if t < active_sweep_frames {
+                    -1.0 + 2.0 * (t as f64 / (active_sweep_frames - 1) as f64)
+                } else {
+                    1.0
+                };
+                let gain = 1.0 + 0.85 * ((u - 0.10) / 0.90).max(0.0);
+                (f64::from(x) * gain) as f32
+            })
+            .collect();
+
+        let star_stmc = build_proj_stmc_capsule(
+            0,
+            STMC_FLAG_ENABLED | STMC_FLAG_STAR_CENTER,
+            1.0,
+            0.0,
+            &[0_u8; 88],
+            0,
+            &[StmcTrajectoryWindow {
+                control_id: 0,
+                ctrl_kind: 0,
+                active_opt: 0,
+                u_phys: 0.0,
+                window_weight: 1.0,
+                emr_velocity: 0.0,
+            }],
+            &[0_u8; 4_096],
+            &encode_mono_fp32_bytes(&star_wet),
+        )
+        .expect("build star STMC");
+
+        let sweep_stmc = build_proj_stmc_capsule(
+            1,
+            STMC_FLAG_ENABLED | STMC_FLAG_MODE_A_SWEEP,
+            1.0,
+            0.0,
+            &[0_u8; 88],
+            0,
+            &[
+                StmcTrajectoryWindow {
+                    control_id: 0,
+                    ctrl_kind: 0,
+                    active_opt: 0,
+                    u_phys: -1.0,
+                    window_weight: 1.0,
+                    emr_velocity: 0.1,
+                },
+                StmcTrajectoryWindow {
+                    control_id: 0,
+                    ctrl_kind: 0,
+                    active_opt: 0,
+                    u_phys: 1.0,
+                    window_weight: 1.0,
+                    emr_velocity: 0.1,
+                },
+            ],
+            &[0_u8; 4_096],
+            &encode_mono_fp32_bytes(&sweep_wet),
+        )
+        .expect("build sweep STMC");
+
+        manifest.stems_registry = vec![
+            StemRegistryEntry {
+                stem_id: "star_center".to_string(),
+                chunk_id: 10,
+                enabled: true,
+                is_star_center: true,
+                controls_meta: BTreeMap::from([("boost".to_string(), serde_json::json!(0.0))]),
+                provenance: dummy_provenance(n_frames),
+                user_metadata: BTreeMap::new(),
+                extracted_physics: None,
+            },
+            StemRegistryEntry {
+                stem_id: "sweep_ctrl_0".to_string(),
+                chunk_id: 11,
+                enabled: true,
+                is_star_center: false,
+                // Metadata stores terminal `end_v = +1.0` just like fullband `Mode A` sweeps.
+                controls_meta: BTreeMap::from([("boost".to_string(), serde_json::json!(1.0))]),
+                provenance: dummy_provenance(n_frames),
+                user_metadata: BTreeMap::new(),
+                extracted_physics: None,
+            },
+            StemRegistryEntry {
+                stem_id: "mismatched_dry_stem".to_string(),
+                chunk_id: 12,
+                enabled: true,
+                is_star_center: false,
+                controls_meta: BTreeMap::from([("boost".to_string(), serde_json::json!(-1.0))]),
+                provenance: StemProvenance {
+                    input_pcm_sha256: "f".repeat(64),
+                    target_pcm_sha256: "e".repeat(64),
+                    num_frames: n_frames as u64,
+                },
+                user_metadata: BTreeMap::new(),
+                extracted_physics: None,
+            },
+        ];
+
+        let mismatched_wet: Vec<f32> = dry_mono.iter().map(|&x| -8.0 * x).collect();
+        let mismatched_stmc = build_proj_stmc_capsule(
+            2,
+            STMC_FLAG_ENABLED,
+            1.0,
+            0.0,
+            &[0_u8; 88],
+            0,
+            &[StmcTrajectoryWindow {
+                control_id: 0,
+                ctrl_kind: 0,
+                active_opt: 0,
+                u_phys: -1.0,
+                window_weight: 1.0,
+                emr_velocity: 0.0,
+            }],
+            &[0_u8; 4_096],
+            &encode_mono_fp32_bytes(&mismatched_wet),
+        )
+        .expect("build mismatched STMC");
+
+        let mut stmc_by_id = BTreeMap::new();
+        stmc_by_id.insert(10, star_stmc);
+        stmc_by_id.insert(11, sweep_stmc);
+        stmc_by_id.insert(12, mismatched_stmc);
+
+        let mut base_model = SonaV5ModelF64::default();
+        set_strip_unity_passthrough(&mut base_model.strips[0]);
+        let compiled = manifest.base.compile_clamp_descriptors().unwrap();
+        base_model.controls = compiled.iter().map(|d| d.to_wire()).collect();
+        let mut dnam_bin = encode_v5_model_to_dnam_bin(&base_model, Tier::Ultra).unwrap();
+
+        let eval_dry = &dry_mono[..4_096];
+        let g_star_before = measure_vm_rms_gain(&dnam_bin, eval_dry, 0.0);
+
+        let out = solve_stage_c_knobs(
+            &manifest,
+            &mut dnam_bin,
+            &stmc_by_id,
+            &dry_lr,
+            active_sweep_frames,
+            false,
+        )
+        .expect("solve_stage_c_knobs full-span MODE_A_SWEEP");
+
+        let g_lo = measure_vm_rms_gain(&dnam_bin, eval_dry, -1.0);
+        let g_center = measure_vm_rms_gain(&dnam_bin, eval_dry, 0.0);
+        let g_hi = measure_vm_rms_gain(&dnam_bin, eval_dry, 1.0);
+
+        // 0-ULP StarCenter lock (`V_0 == 0`) while recovering upper-half `+1.0` boost (`~1.80x`)
+        // that lies completely outside the first `12,288` frames (`> 3x` past `4,096`).
+        assert!(
+            (g_center - g_star_before).abs() < 1.0e-6,
+            "StarCenter gain shifted: before={g_star_before:.6}, after={g_center:.6}"
+        );
+        assert!(
+            (g_lo - 1.0).abs() < 0.18,
+            "Lower sweep half u=-1.0 should stay near unity (1.0), got {g_lo:.4}"
+        );
+        assert!(
+            g_hi > 1.45,
+            "Upper sweep half u=+1.0 must recover boost beyond 4,096-frame prefix, got {g_hi:.4}"
+        );
+
+        // Verify mismatched-INPC dry stem was excluded and trajectory `"GRAS"` summaries verified.
+        assert!(!out.gras_chunks_by_id.contains_key(&12));
+        let star_gras_raw = out.gras_chunks_by_id.get(&10).expect("star GRAS chunk");
+        let sweep_gras_raw = out.gras_chunks_by_id.get(&11).expect("sweep GRAS chunk");
+        let star_gras = verify_proj_gras_chunk(star_gras_raw).expect("valid star GRAS");
+        let sweep_gras = verify_proj_gras_chunk(sweep_gras_raw).expect("valid sweep GRAS");
+        assert_ne!(star_gras.flags.get() & GRAS_FLAG_STAR_CENTER, 0);
+        assert_eq!(
+            sweep_gras.flags.get() & (GRAS_FLAG_ENABLED | GRAS_FLAG_MODE_A_SWEEP),
+            GRAS_FLAG_ENABLED | GRAS_FLAG_MODE_A_SWEEP
+        );
+        let xi_energy: f64 = sweep_gras.xi_64.iter().map(|v| v.get().powi(2)).sum();
+        assert!(
+            xi_energy > 1.0e-4,
+            "Sweep GRAS anchor must avoid StarCenter nullspace, got xi_energy={xi_energy}"
+        );
+        for i in 0..81 {
+            let h_ii = sweep_gras.hess_uplo_u[uplo_u_index(i, i)].get();
+            assert!(
+                h_ii.is_finite() && h_ii >= 2.0,
+                "Sweep GRAS diagonal H[{i},{i}]={h_ii}"
+            );
+        }
+
+        // Mute sweep via `< 10 ms` zero-WAV GRAS re-solve, then re-enable from neutral bus.
+        let max_resolve_ms = if cfg!(debug_assertions) { 50.0 } else { 10.0 };
+        let mut mute_ms = f64::INFINITY;
+        let mut muted_pair = None;
+        for _ in 0..3 {
+            let t0 = std::time::Instant::now();
+            let res = resolve_proj_gras_zero_wav(
+                &[
+                    (star_gras_raw.as_slice(), true, 1.0),
+                    (sweep_gras_raw.as_slice(), false, 1.0),
+                ],
+                &dnam_bin,
+                &GrasResolveConfig::default(),
+            )
+            .expect("mute sweep zero-WAV");
+            mute_ms = mute_ms.min(t0.elapsed().as_secs_f64() * 1_000.0);
+            muted_pair = Some(res);
+        }
+        let (muted_dbin, muted_res) = muted_pair.unwrap();
+        assert!(
+            mute_ms < max_resolve_ms,
+            "zero-WAV mute exceeded {max_resolve_ms} ms: {mute_ms:.2} ms"
+        );
+        assert!(muted_res.bibo_report.vm_audit_safe);
+        let g_hi_muted = measure_vm_rms_gain(&muted_dbin, eval_dry, 1.0);
+        assert!(
+            (g_hi_muted - 1.0).abs() < 0.01,
+            "muting all non-center stems must clamp +1.0 back to StarCenter, got {g_hi_muted:.4}"
+        );
+
+        let mut cleared_dbin = muted_dbin;
+        clear_dnam_bin_control_bus_state(&mut cleared_dbin).unwrap();
+        let mut reenable_ms = f64::INFINITY;
+        let mut reenabled_pair = None;
+        for _ in 0..3 {
+            let t1 = std::time::Instant::now();
+            let res = resolve_proj_gras_zero_wav(
+                &[
+                    (star_gras_raw.as_slice(), true, 1.0),
+                    (sweep_gras_raw.as_slice(), true, 1.0),
+                ],
+                &cleared_dbin,
+                &GrasResolveConfig::default(),
+            )
+            .expect("re-enable sweep zero-WAV");
+            reenable_ms = reenable_ms.min(t1.elapsed().as_secs_f64() * 1_000.0);
+            reenabled_pair = Some(res);
+        }
+        let (reenabled_dbin, reenabled_res) = reenabled_pair.unwrap();
+        assert!(
+            reenable_ms < max_resolve_ms,
+            "zero-WAV re-enable exceeded {max_resolve_ms} ms: {reenable_ms:.2} ms"
+        );
+        assert!(
+            reenabled_res.final_surrogate <= reenabled_res.initial_surrogate,
+            "surrogate failed to decrease: init={} final={}",
+            reenabled_res.initial_surrogate,
+            reenabled_res.final_surrogate
+        );
+        let g_hi_reenabled = measure_vm_rms_gain(&reenabled_dbin, eval_dry, 1.0);
+        assert!(
+            g_hi_reenabled > 1.05,
+            "zero-WAV GRAS re-enable from neutral bus must move +1.0 corner toward boost, got {g_hi_reenabled:.4}"
+        );
+    }
 }
