@@ -35,8 +35,9 @@ pub(in super::super) fn solve_joint_cab_and_er_gains_erb(
 ) -> Result<JointCabSolution, TrainError> {
     let m = poles.len();
     let d_mod = 2 * m;
+    let n_fir = num_taps + 1;
     let d_er = er_taps.len();
-    let cab_dim = d_mod + num_taps;
+    let cab_dim = d_mod + n_fir;
     let dim = cab_dim + d_er;
     let n = freqs_hz
         .len()
@@ -160,13 +161,13 @@ pub(in super::super) fn solve_joint_cab_and_er_gains_erb(
             }
         }
 
-        // Target residual: y_gn = sw * (H_BLA - (1 + T_er_cur))
+        // Target residual: y_gn = sw * H_BLA (lag-0 g_0 column is included at FIR index d = 0).
         let mut y_re = vec![0.0_f64; n];
         let mut y_im = vec![0.0_f64; n];
         for i in 0..n {
             let sw = sw_vec[i];
-            y_re[i] = (h_bla[i][0] - (1.0 + er_cur[i][0])) * sw;
-            y_im[i] = (h_bla[i][1] - er_cur[i][1]) * sw;
+            y_re[i] = h_bla[i][0] * sw;
+            y_im[i] = h_bla[i][1] * sw;
         }
 
         let mut gram = vec![0.0_f64; uplo_u_packed_len(dim)];
@@ -193,10 +194,10 @@ pub(in super::super) fn solve_joint_cab_and_er_gains_erb(
             }
         }
 
-        // 2. Toeplitz FIR block weighted by `w_eff = w_i * |1 + T_er_cur|^2` + Modal x FIR + FIR x ER
-        let mut r_lag = vec![0.0_f64; num_taps];
-        let mut cross_mf = vec![0.0_f64; num_taps * d_mod];
-        let mut cross_fe = vec![0.0_f64; d_er * num_taps];
+        // 2. Toeplitz FIR block (lags 0..=num_taps) weighted by `w_eff = w_i * |1 + T_er_cur|^2` + cross blocks.
+        let mut r_lag = vec![0.0_f64; n_fir];
+        let mut cross_mf = vec![0.0_f64; n_fir * d_mod];
+        let mut cross_fe = vec![0.0_f64; d_er * n_fir];
         for i in 0..n {
             let cw_a = cos_w[i];
             let sw_a = sin_w[i];
@@ -213,26 +214,26 @@ pub(in super::super) fn solve_joint_cab_and_er_gains_erb(
             let e_im_i = &er_im_t[i * d_er..(i + 1) * d_er];
             let mut c_d = 1.0_f64;
             let mut s_d = 0.0_f64;
-            for d in 0..num_taps {
+            for d in 0..n_fir {
                 r_lag[d] += w_eff * c_d;
-                let next_c = c_d * cw_a - s_d * sw_a;
-                let next_s = s_d * cw_a + c_d * sw_a;
-                // Weighted FIR column: (next_c - j*next_s) * (e_r + j*e_i)
-                let fr = next_c * e_r + next_s * e_i;
-                let fi = next_c * e_i - next_s * e_r;
+                // Weighted FIR column at lag d: (c_d - j*s_d) * (e_r + j*e_i)
+                let fr = c_d * e_r + s_d * e_i;
+                let fi = c_d * e_i - s_d * e_r;
                 rhs[d_mod + d] += fr * yr + fi * yi;
                 let mf_row = &mut cross_mf[d * d_mod..(d + 1) * d_mod];
                 for r in 0..d_mod {
                     mf_row[r] += m_re_i[r] * fr + m_im_i[r] * fi;
                 }
                 for r in 0..d_er {
-                    cross_fe[r * num_taps + d] += fr * e_re_i[r] + fi * e_im_i[r];
+                    cross_fe[r * n_fir + d] += fr * e_re_i[r] + fi * e_im_i[r];
                 }
+                let next_c = c_d * cw_a - s_d * sw_a;
+                let next_s = s_d * cw_a + c_d * sw_a;
                 c_d = next_c;
                 s_d = next_s;
             }
         }
-        for d in 0..num_taps {
+        for d in 0..n_fir {
             let col = d_mod + d;
             let col_off = uplo_u_index(0, col);
             gram[col_off..col_off + d_mod].copy_from_slice(&cross_mf[d * d_mod..(d + 1) * d_mod]);
@@ -262,7 +263,7 @@ pub(in super::super) fn solve_joint_cab_and_er_gains_erb(
                 gram[col_off + r] = acc;
             }
             gram[col_off + d_mod..col_off + cab_dim]
-                .copy_from_slice(&cross_fe[e_c * num_taps..(e_c + 1) * num_taps]);
+                .copy_from_slice(&cross_fe[e_c * n_fir..(e_c + 1) * n_fir]);
             for e_r in 0..=e_c {
                 let err = &er_re[e_r * n..(e_r + 1) * n];
                 let eri = &er_im[e_r * n..(e_r + 1) * n];
@@ -279,6 +280,19 @@ pub(in super::super) fn solve_joint_cab_and_er_gains_erb(
             dmax = dmax.max(gram[uplo_u_index(c, c)]);
         }
         let ridge = (dmax * ridge_rel).max(1.0e-12);
+        let oob_scale = r_lag[0] * super::T_DENSE_OOB_H1_WEIGHT_REL;
+        for d in 1..n_fir {
+            let lag_c = d as f64;
+            let col = d_mod + d;
+            let col_off = uplo_u_index(0, col);
+            for row_d in 1..=d {
+                let lag_r = row_d as f64;
+                gram[col_off + d_mod + row_d] += oob_scale
+                    * lag_c
+                    * lag_r
+                    * super::oob_ultrasonic_toeplitz_lag(d - row_d, sample_rate_hz);
+            }
+        }
         sols[ch] = solve_uplo_u_cholesky(&gram, &rhs, ridge)?;
     }
 
@@ -296,13 +310,15 @@ pub(in super::super) fn solve_joint_cab_and_er_gains_erb(
             ..LModalBiquadF64::default()
         })
         .collect();
-    let t_dense_l = sols[0][d_mod..cab_dim].to_vec();
-    let t_dense_r = sols[1][d_mod..cab_dim].to_vec();
+    let g0_lr = [sols[0][d_mod], sols[1][d_mod]];
+    let t_dense_l = sols[0][d_mod + 1..cab_dim].to_vec();
+    let t_dense_r = sols[1][d_mod + 1..cab_dim].to_vec();
     for (r, tap) in er_taps.iter_mut().enumerate() {
         tap.gain_l = (tap.gain_l + sols[0][cab_dim + r]).clamp(-4.0, 4.0);
         tap.gain_r = (tap.gain_r + sols[1][cab_dim + r]).clamp(-4.0, 4.0);
     }
     Ok(JointCabSolution {
+        g0_lr,
         l_modal,
         t_dense_l,
         t_dense_r,

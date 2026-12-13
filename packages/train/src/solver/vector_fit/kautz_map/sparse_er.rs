@@ -12,7 +12,7 @@ use crate::solver::model::SparseErTapF64;
 use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
 /// Input slices for linear ERB `T_sparse_ER` gain solving against `H_BLA - H_cab`.
-pub(in crate::solver::vector_fit) struct SparseErErbCtx<'a> {
+pub(crate) struct SparseErErbCtx<'a> {
     pub freqs_hz: &'a [f64],
     pub h_cab_l: &'a [[f64; 2]],
     pub h_cab_r: &'a [[f64; 2]],

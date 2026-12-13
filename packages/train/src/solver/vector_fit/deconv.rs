@@ -14,22 +14,24 @@ use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
 use super::erb_grid::{eval_sparse_er_at_freqs, extract_sparse_er_candidates};
 use super::kautz_map::{
-    SparseErErbCtx, eval_l_modal_at_freqs, eval_t_dense_at_freqs,
-    solve_joint_l_modal_and_t_dense_erb, solve_sparse_er_gains_erb,
+    ModalPoleGnCtx, SparseErErbCtx, eval_l_modal_at_freqs, eval_t_dense_at_freqs,
+    refine_l_modal_poles_gn, solve_joint_l_modal_and_t_dense_erb, solve_sparse_er_gains_erb,
 };
 use super::sk_solver::{
     RelocatedModalPole, relocate_poles_vector_fitting, relocate_poles_vector_fitting_warm,
 };
 
-/// Intermediate fitted cabinet parameters `[L_modal, T_dense]`.
+/// Intermediate fitted cabinet parameters `[g_0, L_modal, T_dense]`.
 #[derive(Clone)]
 pub(super) struct CabModalDenseFit {
+    pub g0_lr: [f64; 2],
     pub l_modal: Vec<LModalBiquadF64>,
     pub t_dense_l: Vec<f64>,
     pub t_dense_r: Vec<f64>,
 }
 
 pub(super) fn eval_cab_only(
+    g0_lr: [f64; 2],
     td_l: &[f64],
     td_r: &[f64],
     l_modal: &[LModalBiquadF64],
@@ -42,8 +44,8 @@ pub(super) fn eval_cab_only(
     let mut out_l = vec![[0.0_f64; 2]; n];
     let mut out_r = vec![[0.0_f64; 2]; n];
     for i in 0..n {
-        out_l[i] = [1.0 + t_l[i][0] + m_l[i][0], t_l[i][1] + m_l[i][1]];
-        out_r[i] = [1.0 + t_r[i][0] + m_r[i][0], t_r[i][1] + m_r[i][1]];
+        out_l[i] = [g0_lr[0] + t_l[i][0] + m_l[i][0], t_l[i][1] + m_l[i][1]];
+        out_r[i] = [g0_lr[1] + t_r[i][0] + m_r[i][0], t_r[i][1] + m_r[i][1]];
     }
     (out_l, out_r)
 }
@@ -113,7 +115,7 @@ pub(super) fn deconvolve_er_per_channel(
     }
 }
 
-pub(super) fn prune_and_sort_er_taps(er_taps: &mut Vec<SparseErTapF64>) {
+pub(crate) fn prune_and_sort_er_taps(er_taps: &mut Vec<SparseErTapF64>) {
     let max_g2 = er_taps
         .iter()
         .map(|t| t.gain_l * t.gain_l + t.gain_r * t.gain_r)
@@ -139,12 +141,11 @@ pub(super) fn fit_cab_modal_and_dense(
     n_dense: usize,
     ridge_rel: f64,
 ) -> Result<CabModalDenseFit, TrainError> {
-    let target_l: Vec<[f64; 2]> = h_cab_l.iter().map(|&[r, i]| [r - 1.0, i]).collect();
-    let target_r: Vec<[f64; 2]> = h_cab_r.iter().map(|&[r, i]| [r - 1.0, i]).collect();
     let sol = solve_joint_l_modal_and_t_dense_erb(
-        poles, freqs_hz, &target_l, &target_r, weights, sr, n_dense, ridge_rel,
+        poles, freqs_hz, h_cab_l, h_cab_r, weights, sr, n_dense, ridge_rel, true,
     )?;
     Ok(CabModalDenseFit {
+        g0_lr: sol.g0_lr,
         l_modal: sol.l_modal,
         t_dense_l: sol.t_dense_l,
         t_dense_r: sol.t_dense_r,
@@ -164,16 +165,16 @@ pub(super) fn fit_refined_cabinet(
     ridge_rel: f64,
 ) -> Result<CabModalDenseFit, TrainError> {
     let n = freqs_hz.len();
-    let h_mono_m1: Vec<[f64; 2]> = (0..n)
+    let h_mono: Vec<[f64; 2]> = (0..n)
         .map(|i| {
             [
-                0.5 * (h_cab_l[i][0] + h_cab_r[i][0]) - 1.0,
+                0.5 * (h_cab_l[i][0] + h_cab_r[i][0]),
                 0.5 * (h_cab_l[i][1] + h_cab_r[i][1]),
             ]
         })
         .collect();
     let poles1 = if n_modal > 0 {
-        relocate_poles_vector_fitting(freqs_hz, &h_mono_m1, weights, sr, n_modal, vf_iters)
+        relocate_poles_vector_fitting(freqs_hz, &h_mono, weights, sr, n_modal, vf_iters)
     } else {
         Vec::new()
     };
@@ -183,8 +184,8 @@ pub(super) fn fit_refined_cabinet(
         );
     }
 
-    // Pass 1: estimate early T_dense on a fast <= 256-bin subgrid (< 0.25 ms) solely to strip
-    // short FIR structure before relocating Pass 2 modal poles cleanly.
+    // Pass 1: estimate early (g_0, T_dense) on a fast <= 256-bin subgrid (< 0.25 ms) solely to
+    // strip short FIR structure before relocating Pass 2 modal poles cleanly.
     let stride = (n / 256).max(1);
     let sub_f: Vec<f64> = (0..n).step_by(stride).map(|i| freqs_hz[i]).collect();
     let sub_l: Vec<[f64; 2]> = (0..n).step_by(stride).map(|i| h_cab_l[i]).collect();
@@ -194,10 +195,11 @@ pub(super) fn fit_refined_cabinet(
         &poles1, &sub_f, &sub_l, &sub_r, &sub_w, sr, n_dense, ridge_rel,
     )?;
     let (td_l, td_r) = eval_t_dense_at_freqs(&fit1_sub.t_dense_l, &fit1_sub.t_dense_r, &sub_f, sr);
+    let g0_m = 0.5 * (fit1_sub.g0_lr[0] + fit1_sub.g0_lr[1]);
     let modal_only_sub: Vec<[f64; 2]> = (0..sub_f.len())
         .map(|i| {
             [
-                0.5 * ((sub_l[i][0] - td_l[i][0]) + (sub_r[i][0] - td_r[i][0])) - 1.0,
+                0.5 * ((sub_l[i][0] - td_l[i][0]) + (sub_r[i][0] - td_r[i][0])) - g0_m,
                 0.5 * ((sub_l[i][1] - td_l[i][1]) + (sub_r[i][1] - td_r[i][1])),
             ]
         })
@@ -211,10 +213,60 @@ pub(super) fn fit_refined_cabinet(
         vf_iters.min(2),
         Some(&poles1),
     );
-    // Single full-resolution 2,048-bin joint solve in Matryoshka energy-ranked pole order.
-    fit_cab_modal_and_dense(
+    // Single full-resolution 2,048-bin joint solve in Matryoshka energy-ranked pole order,
+    // followed by 4 analytic LM-GN pole refinement steps and one linear re-lock.
+    let mut fit = fit_cab_modal_and_dense(
         &poles2, freqs_hz, h_cab_l, h_cab_r, weights, sr, n_dense, ridge_rel,
-    )
+    )?;
+    if !fit.l_modal.is_empty() {
+        let (mut td_l, mut td_r) =
+            eval_t_dense_at_freqs(&fit.t_dense_l, &fit.t_dense_r, freqs_hz, sr);
+        let g0_off_l = fit.g0_lr[0] - 1.0;
+        let g0_off_r = fit.g0_lr[1] - 1.0;
+        for i in 0..n {
+            td_l[i][0] += g0_off_l;
+            td_r[i][0] += g0_off_r;
+        }
+        let zero_er = vec![[0.0_f64; 2]; n];
+        refine_l_modal_poles_gn(
+            &mut fit.l_modal,
+            &ModalPoleGnCtx {
+                freqs_hz,
+                t_dense_l: &td_l,
+                t_dense_r: &td_r,
+                er_l: &zero_er,
+                er_r: &zero_er,
+                h_bla_l: h_cab_l,
+                h_bla_r: h_cab_r,
+                weights,
+                sample_rate_hz: sr,
+                num_iters: 4,
+            },
+        )?;
+        let refined_poles: Vec<RelocatedModalPole> = fit
+            .l_modal
+            .iter()
+            .map(|b| {
+                let fc = 2.0_f64.powf(b.log2_fc_hz).clamp(15.0, 0.47 * sr);
+                RelocatedModalPole {
+                    g: (core::f64::consts::PI * fc / sr).tan(),
+                    log2_fc_hz: b.log2_fc_hz,
+                    k: b.k,
+                }
+            })
+            .collect();
+        fit = fit_cab_modal_and_dense(
+            &refined_poles,
+            freqs_hz,
+            h_cab_l,
+            h_cab_r,
+            weights,
+            sr,
+            n_dense,
+            ridge_rel,
+        )?;
+    }
+    Ok(fit)
 }
 
 /// Isolates cascaded `T_sparse_ER` room reflections using Oppenheim–Schafer homomorphic causal
@@ -294,7 +346,7 @@ pub(super) fn extract_er_via_homomorphic_cepstrum(
 /// Refines `T_sparse_ER` 1-pole damping `p_r = exp(-2*pi*fc_r/fs)` and stereo gains
 /// `(gain_l, gain_r)` simultaneously via exact analytic coupled Gauss–Newton iterations over all
 /// ERB bins (`< 0.4 ms`), eliminating the `(gain, p)` correlation valley.
-pub(super) fn refine_sparse_er_damping_and_gains(
+pub(crate) fn refine_sparse_er_damping_and_gains(
     taps: &mut [SparseErTapF64],
     ctx: &SparseErErbCtx<'_>,
 ) -> Result<(), TrainError> {

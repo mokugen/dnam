@@ -6,6 +6,7 @@
 mod deconv;
 pub mod erb_grid;
 pub mod kautz_map;
+mod metrics;
 pub mod sk_solver;
 
 use crate::error::TrainError;
@@ -19,8 +20,10 @@ use crate::solver::seeders::{
 
 use deconv::{
     deconvolve_er_per_channel, eval_cab_only, extract_er_via_homomorphic_cepstrum,
-    fit_refined_cabinet, prune_and_sort_er_taps, refine_sparse_er_damping_and_gains,
+    fit_refined_cabinet,
 };
+pub(crate) use deconv::{prune_and_sort_er_taps, refine_sparse_er_damping_and_gains};
+use metrics::{complex_fit_metrics, complex_fit_metrics_raw, normalize_cab_with_g0};
 
 pub use erb_grid::{
     ERB_VF_MAX_HZ, ERB_VF_MIN_HZ, ErbSpectrum2048, NUM_ERB_VF_BINS, build_erb_frequency_grid,
@@ -65,9 +68,14 @@ impl Default for ErbVectorFitConfig {
     }
 }
 
-/// Fitted SONA v5.0 acoustic cascade `[T_dense, L_modal, T_sparse_ER]` and paired temporal seeds.
+/// Fitted SONA v5.0 acoustic cascade `[g_0, T_dense, L_modal, T_sparse_ER]` and paired temporal seeds.
 #[derive(Clone, Debug)]
 pub struct ErbVectorFitResult {
+    /// Algebraically factored scalar lag-0 gain `[L, R]` projected into `Strip 0` `W_ro`.
+    pub g0_lr: [f64; 2],
+    /// `true` when `g0_lr` factored cleanly within `Node 2` wire bounds; `false` when lag-0
+    /// vanishes (zero-direct-tap stopband/bandpass) and routes to `Strip 0` SVF seeding.
+    pub g0_factorizable: bool,
     /// Fitted monic `T_dense` Left FIR taps (`k = 1..=128`).
     pub t_dense_l: Box<[f64; NUM_T_DENSE_TAPS_ULTRA]>,
     /// Fitted monic `T_dense` Right FIR taps (`k = 1..=128`).
@@ -78,6 +86,8 @@ pub struct ErbVectorFitResult {
     pub t_sparse_er: Box<[SparseErTapF64; NUM_SPARSE_ER_TAPS_ULTRA]>,
     /// Active count of fitted `T_sparse_ER` taps.
     pub active_er_count: usize,
+    /// Full cepstrally detected `T_sparse_ER` candidate pool (up to `32`) for incremental tiers.
+    pub er_pool: Vec<SparseErTapF64>,
     /// Optional `SSM-LFO` modulation & shimmer seed extracted when raw audio is supplied.
     pub ssm_lfo_seed: Option<SsmLfoSeed>,
     /// Optional GCC-PHAT `Op-T` crossbar lag seeds (`48 kHz` samples, `>= 42.0`).
@@ -102,6 +112,30 @@ pub fn eval_acoustic_transfer_at_bins(
     freqs_hz: &[f64],
     sample_rate_hz: f64,
 ) -> (Vec<[f64; 2]>, Vec<[f64; 2]>) {
+    eval_acoustic_transfer_with_g0_at_bins(
+        [1.0, 1.0],
+        t_dense_l,
+        t_dense_r,
+        l_modal,
+        t_sparse_er,
+        freqs_hz,
+        sample_rate_hz,
+    )
+}
+
+/// Evaluates the scaled SONA v5.0 acoustic cascade
+/// $H_{\text{ac},c}(e^{j\omega}) = g_{0,c}(1 + T_{\text{dense},c} + L_{\text{modal},c})(1 + T_{\text{sparse,ER},c})$
+/// across `freqs_hz`.
+#[must_use]
+pub fn eval_acoustic_transfer_with_g0_at_bins(
+    g0_lr: [f64; 2],
+    t_dense_l: &[f64],
+    t_dense_r: &[f64],
+    l_modal: &[LModalBiquadF64],
+    t_sparse_er: &[SparseErTapF64],
+    freqs_hz: &[f64],
+    sample_rate_hz: f64,
+) -> (Vec<[f64; 2]>, Vec<[f64; 2]>) {
     let n = freqs_hz.len();
     let (td_l, td_r) = eval_t_dense_at_freqs(t_dense_l, t_dense_r, freqs_hz, sample_rate_hz);
     let (lm_l, lm_r) = eval_l_modal_at_freqs(l_modal, freqs_hz, sample_rate_hz);
@@ -109,14 +143,14 @@ pub fn eval_acoustic_transfer_at_bins(
     let mut out_l = vec![[0.0_f64; 2]; n];
     let mut out_r = vec![[0.0_f64; 2]; n];
     for i in 0..n {
-        let cab_lr = 1.0 + td_l[i][0] + lm_l[i][0];
-        let cab_li = td_l[i][1] + lm_l[i][1];
+        let cab_lr = g0_lr[0] * (1.0 + td_l[i][0] + lm_l[i][0]);
+        let cab_li = g0_lr[0] * (td_l[i][1] + lm_l[i][1]);
         let p_lr = 1.0 + er_l[i][0];
         let p_li = er_l[i][1];
         out_l[i] = [cab_lr * p_lr - cab_li * p_li, cab_lr * p_li + cab_li * p_lr];
 
-        let cab_rr = 1.0 + td_r[i][0] + lm_r[i][0];
-        let cab_ri = td_r[i][1] + lm_r[i][1];
+        let cab_rr = g0_lr[1] * (1.0 + td_r[i][0] + lm_r[i][0]);
+        let cab_ri = g0_lr[1] * (td_r[i][1] + lm_r[i][1]);
         let p_rr = 1.0 + er_r[i][0];
         let p_ri = er_r[i][1];
         out_r[i] = [cab_rr * p_rr - cab_ri * p_ri, cab_rr * p_ri + cab_ri * p_rr];
@@ -163,20 +197,28 @@ fn fit_acoustic_erb_vector_fit_with_audio(
 
     // 1. Isolate cascaded T_sparse_ER reflections directly via Oppenheim–Schafer homomorphic
     //    causal cepstral liftering BEFORE fitting L_modal so cabinet biquads never absorb echoes.
+    //    Detect up to Ultra pool (32) and fit only the active `max_er` prefix on this tier.
     let detect_er = max_er > 0 && !spec.ir_l.is_empty() && !spec.ir_r.is_empty();
     let er_min_lag = cfg.er_min_lag_samples.max(n_dense + 4);
-    let er_taps = if detect_er {
+    let detected_er_pool = if detect_er {
         extract_er_via_homomorphic_cepstrum(
-            &spec.ir_l, &spec.ir_r, dry_l, target_l, sr, er_min_lag, max_er,
+            &spec.ir_l,
+            &spec.ir_r,
+            dry_l,
+            target_l,
+            sr,
+            er_min_lag,
+            NUM_SPARSE_ER_TAPS_ULTRA,
         )
     } else {
         Vec::new()
     };
+    let er_taps: Vec<SparseErTapF64> = detected_er_pool;
 
     // 2. Relocate cabinet poles via notch-free WLS stereo estimate + T_dense-subtracted VF, then
-    //    minimize the exact undeconvolved cascade error `||(1 + T_dense + L_modal)(1 + T_er) - H_BLA||_W^2`
-    //    via alternating ER damping GN, analytic `L_modal` pole GN, and coupled linear GN.
-    let (cab_fit, er_taps) = if !er_taps.is_empty() {
+    //    minimize `||(g_0 + T_dense_raw + L_modal_raw)(1 + T_er) - H_BLA||_W^2` via alternating
+    //    ER damping GN, analytic `L_modal` pole GN, and coupled linear GN.
+    let (mut cab_fit, mut er_taps) = if !er_taps.is_empty() {
         let mut cur_er = er_taps;
         // Pass 1: single-channel deconvolved VF poles (zero stereo comb mixing) -> stereo joint solve.
         let dec0 = deconvolve_er_per_channel(h_l, h_r, &cur_er, freqs, weights, sr);
@@ -186,16 +228,8 @@ fn fit_acoustic_erb_vector_fit_with_audio(
         } else {
             (&dec0.h_l, &dec0.w_l)
         };
-        let h_p0_m1: Vec<[f64; 2]> = h_p0.iter().map(|&[r, i]| [r - 1.0, i]).collect();
         let poles0 = if n_modal > 0 {
-            sk_solver::relocate_poles_vector_fitting(
-                freqs,
-                &h_p0_m1,
-                w_p0,
-                sr,
-                n_modal,
-                cfg.vf_iters,
-            )
+            sk_solver::relocate_poles_vector_fitting(freqs, h_p0, w_p0, sr, n_modal, cfg.vf_iters)
         } else {
             Vec::new()
         };
@@ -210,6 +244,7 @@ fn fit_acoustic_erb_vector_fit_with_audio(
             cfg.ridge_rel,
         )?;
         let (hc_0_l, hc_0_r) = eval_cab_only(
+            cur_cab.g0_lr,
             &cur_cab.t_dense_l,
             &cur_cab.t_dense_r,
             &cur_cab.l_modal,
@@ -230,10 +265,12 @@ fn fit_acoustic_erb_vector_fit_with_audio(
             n_dense,
             cfg.ridge_rel,
         )?;
+        cur_cab.g0_lr = init_stereo.g0_lr;
         cur_cab.l_modal = init_stereo.l_modal;
         cur_cab.t_dense_l = init_stereo.t_dense_l;
         cur_cab.t_dense_r = init_stereo.t_dense_r;
         let (hc_0_l, hc_0_r) = eval_cab_only(
+            cur_cab.g0_lr,
             &cur_cab.t_dense_l,
             &cur_cab.t_dense_r,
             &cur_cab.l_modal,
@@ -265,11 +302,10 @@ fn fit_acoustic_erb_vector_fit_with_audio(
         } else {
             (&dec1.h_l, &dec1.w_l)
         };
-        let h_p1_m1: Vec<[f64; 2]> = h_p1.iter().map(|&[r, i]| [r - 1.0, i]).collect();
         let mut poles_cur = if n_modal > 0 {
             let p1 = sk_solver::relocate_poles_vector_fitting(
                 freqs,
-                &h_p1_m1,
+                h_p1,
                 w_p1,
                 sr,
                 n_modal,
@@ -287,8 +323,9 @@ fn fit_acoustic_erb_vector_fit_with_audio(
             )?;
             let (td_sel, _) =
                 eval_t_dense_at_freqs(&tmp_cab.t_dense_l, &tmp_cab.t_dense_r, freqs, sr);
+            let g0_p1 = tmp_cab.g0_lr[0];
             let mod_only: Vec<[f64; 2]> = (0..n)
-                .map(|i| [h_p1[i][0] - td_sel[i][0] - 1.0, h_p1[i][1] - td_sel[i][1]])
+                .map(|i| [h_p1[i][0] - td_sel[i][0] - g0_p1, h_p1[i][1] - td_sel[i][1]])
                 .collect();
             sk_solver::relocate_poles_vector_fitting(
                 freqs,
@@ -311,10 +348,24 @@ fn fit_acoustic_erb_vector_fit_with_audio(
             n_dense,
             cfg.ridge_rel,
         )?;
+        // Keep `poles_cur` synchronized with the energy-ranked pole order returned by `fit_cab_modal_and_dense`.
+        poles_cur = cur_cab
+            .l_modal
+            .iter()
+            .map(|b| {
+                let fc = 2.0_f64.powf(b.log2_fc_hz).clamp(15.0, 0.47 * sr);
+                RelocatedModalPole {
+                    g: (core::f64::consts::PI * fc / sr).tan(),
+                    log2_fc_hz: b.log2_fc_hz,
+                    k: b.k,
+                }
+            })
+            .collect();
 
         let mut best_cab = cur_cab.clone();
         let mut best_er = cur_er.clone();
-        let mut best_err = complex_fit_metrics(
+        let mut best_err = complex_fit_metrics_raw(
+            best_cab.g0_lr,
             &best_cab.t_dense_l,
             &best_cab.t_dense_r,
             &best_cab.l_modal,
@@ -327,9 +378,10 @@ fn fit_acoustic_erb_vector_fit_with_audio(
         )
         .0;
 
-        for _sweep in 0..3 {
-            // A. Coupled linear Gauss–Newton solve for (L_modal weights, T_dense, delta_g_er).
+        for _sweep in 0..6 {
+            // A. Coupled linear Gauss–Newton solve for (g_0, L_modal weights, T_dense, delta_g_er).
             let (hc_cur_l, hc_cur_r) = eval_cab_only(
+                cur_cab.g0_lr,
                 &cur_cab.t_dense_l,
                 &cur_cab.t_dense_r,
                 &cur_cab.l_modal,
@@ -349,6 +401,7 @@ fn fit_acoustic_erb_vector_fit_with_audio(
                 n_dense,
                 cfg.ridge_rel,
             )?;
+            cur_cab.g0_lr = joint.g0_lr;
             cur_cab.l_modal = joint.l_modal;
             cur_cab.t_dense_l = joint.t_dense_l;
             cur_cab.t_dense_r = joint.t_dense_r;
@@ -356,8 +409,14 @@ fn fit_acoustic_erb_vector_fit_with_audio(
 
             // B. Refine L_modal pole coordinates (ln g, k) directly on exact cascade objective!
             if !cur_cab.l_modal.is_empty() {
-                let (td_l, td_r) =
+                let (mut td_l, mut td_r) =
                     eval_t_dense_at_freqs(&cur_cab.t_dense_l, &cur_cab.t_dense_r, freqs, sr);
+                let g0_off_l = cur_cab.g0_lr[0] - 1.0;
+                let g0_off_r = cur_cab.g0_lr[1] - 1.0;
+                for i in 0..n {
+                    td_l[i][0] += g0_off_l;
+                    td_r[i][0] += g0_off_r;
+                }
                 let (er_l, er_r) = eval_sparse_er_at_freqs(&cur_er, freqs, sr);
                 kautz_map::refine_l_modal_poles_gn(
                     &mut cur_cab.l_modal,
@@ -390,6 +449,7 @@ fn fit_acoustic_erb_vector_fit_with_audio(
 
             // C. Refine ER damping poles & stereo gains at updated H_cab.
             let (hc_after_l, hc_after_r) = eval_cab_only(
+                cur_cab.g0_lr,
                 &cur_cab.t_dense_l,
                 &cur_cab.t_dense_r,
                 &cur_cab.l_modal,
@@ -410,7 +470,7 @@ fn fit_acoustic_erb_vector_fit_with_audio(
                 },
             )?;
 
-            // D. Lock (L_modal weights, T_dense, delta_g_er) at updated poles & damping.
+            // D. Lock (g_0, L_modal weights, T_dense, delta_g_er) at updated poles & damping.
             let joint_lock = kautz_map::solve_joint_cab_and_er_gains_erb(
                 &poles_cur,
                 freqs,
@@ -424,11 +484,13 @@ fn fit_acoustic_erb_vector_fit_with_audio(
                 n_dense,
                 cfg.ridge_rel,
             )?;
+            cur_cab.g0_lr = joint_lock.g0_lr;
             cur_cab.l_modal = joint_lock.l_modal;
             cur_cab.t_dense_l = joint_lock.t_dense_l;
             cur_cab.t_dense_r = joint_lock.t_dense_r;
 
-            let err_cur = complex_fit_metrics(
+            let err_cur = complex_fit_metrics_raw(
+                cur_cab.g0_lr,
                 &cur_cab.t_dense_l,
                 &cur_cab.t_dense_r,
                 &cur_cab.l_modal,
@@ -465,17 +527,36 @@ fn fit_acoustic_erb_vector_fit_with_audio(
         (cab_pure, Vec::new())
     };
 
-    let (complex_fit_err_db, ltas_max_err_db, max_mag_err_db) = complex_fit_metrics(
-        &cab_fit.t_dense_l,
-        &cab_fit.t_dense_r,
-        &cab_fit.l_modal,
-        &er_taps,
-        freqs,
-        h_l,
-        h_r,
-        weights,
-        sr,
-    );
+    // 3. Algebraic lag-0 factorization into Strip 0 scalar gain `g0_lr` and wire-bounded monic
+    //    Node 2 `(1 + T_dense + L_modal)`. Keep full refined ER pool for higher-tier unlocking
+    //    while slicing `er_taps` strictly to this tier's `max_er` prefix (`Arena 0` = 8 taps).
+    let (g0_lr, g0_factorizable) =
+        normalize_cab_with_g0(&mut cab_fit, &mut er_taps, h_l, h_r, weights);
+
+    let er_pool = if g0_factorizable {
+        prune_and_sort_er_taps(&mut er_taps);
+        er_taps.clone()
+    } else {
+        Vec::new()
+    };
+    er_taps.truncate(max_er);
+
+    let (complex_fit_err_db, ltas_max_err_db, max_mag_err_db) = if g0_factorizable {
+        complex_fit_metrics(
+            g0_lr,
+            &cab_fit.t_dense_l,
+            &cab_fit.t_dense_r,
+            &cab_fit.l_modal,
+            &er_taps,
+            freqs,
+            h_l,
+            h_r,
+            weights,
+            sr,
+        )
+    } else {
+        (0.0, 0.0, 0.0)
+    };
 
     let mut t_dense_l = Box::new([0.0_f64; NUM_T_DENSE_TAPS_ULTRA]);
     let mut t_dense_r = Box::new([0.0_f64; NUM_T_DENSE_TAPS_ULTRA]);
@@ -494,11 +575,14 @@ fn fit_acoustic_erb_vector_fit_with_audio(
     }
 
     Ok(ErbVectorFitResult {
+        g0_lr,
+        g0_factorizable,
         t_dense_l,
         t_dense_r,
         l_modal,
         t_sparse_er,
         active_er_count,
+        er_pool,
         ssm_lfo_seed: None,
         op_t_delay_seeds_48k: Vec::new(),
         complex_fit_err_db,
@@ -567,60 +651,15 @@ pub fn seed_v5_acoustic_and_temporal_from_audio(
     *model.t_dense_r = *fit.t_dense_r;
     *model.l_modal = *fit.l_modal;
     *model.t_sparse_er = *fit.t_sparse_er;
+    if fit.g0_factorizable {
+        crate::solver::booster::set_strip_unity_passthrough_with_gain(
+            &mut model.strips[0],
+            fit.g0_lr,
+        );
+    }
     model.clamp_stability_bounds();
 
     Ok(fit)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn complex_fit_metrics(
-    td_l: &[f64],
-    td_r: &[f64],
-    l_modal: &[LModalBiquadF64],
-    er_taps: &[SparseErTapF64],
-    freqs_hz: &[f64],
-    target_l: &[[f64; 2]],
-    target_r: &[[f64; 2]],
-    weights: &[f64],
-    sr: f64,
-) -> (f64, f64, f64) {
-    let n = freqs_hz.len();
-    let (hat_l, hat_r) = eval_acoustic_transfer_at_bins(td_l, td_r, l_modal, er_taps, freqs_hz, sr);
-    let mut err_e = 0.0_f64;
-    let mut ref_e = 0.0_f64;
-    let mut max_mag_db = 0.0_f64;
-    const NUM_LTAS_BANDS: usize = 36;
-    let mut band_hat = [0.0_f64; NUM_LTAS_BANDS];
-    let mut band_ref = [0.0_f64; NUM_LTAS_BANDS];
-    for i in 0..n {
-        let w = weights[i].max(1.0e-12);
-        let dl_r = hat_l[i][0] - target_l[i][0];
-        let dl_i = hat_l[i][1] - target_l[i][1];
-        let dr_r = hat_r[i][0] - target_r[i][0];
-        let dr_i = hat_r[i][1] - target_r[i][1];
-        err_e += w * (dl_r * dl_r + dl_i * dl_i + dr_r * dr_r + dr_i * dr_i);
-        let rl2 = target_l[i][0] * target_l[i][0] + target_l[i][1] * target_l[i][1];
-        let rr2 = target_r[i][0] * target_r[i][0] + target_r[i][1] * target_r[i][1];
-        let hl2 = hat_l[i][0] * hat_l[i][0] + hat_l[i][1] * hat_l[i][1];
-        let hr2 = hat_r[i][0] * hat_r[i][0] + hat_r[i][1] * hat_r[i][1];
-        ref_e += w * (rl2 + rr2);
-        let b = (i * NUM_LTAS_BANDS) / n.max(1);
-        band_hat[b.min(NUM_LTAS_BANDS - 1)] += w * (hl2 + hr2);
-        band_ref[b.min(NUM_LTAS_BANDS - 1)] += w * (rl2 + rr2);
-        if rl2 > 1.0e-6 {
-            let db = (10.0 * (hl2.max(1.0e-12) / rl2).log10()).abs();
-            max_mag_db = max_mag_db.max(db);
-        }
-    }
-    let mut ltas_max_db = 0.0_f64;
-    for b in 0..NUM_LTAS_BANDS {
-        if band_ref[b] > 1.0e-12 {
-            let db = (10.0 * (band_hat[b].max(1.0e-18) / band_ref[b]).log10()).abs();
-            ltas_max_db = ltas_max_db.max(db);
-        }
-    }
-    let ratio = err_e / ref_e.max(1.0e-24);
-    (10.0 * ratio.max(1.0e-18).log10(), ltas_max_db, max_mag_db)
 }
 
 #[cfg(test)]

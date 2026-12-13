@@ -18,7 +18,8 @@ mod pole_gn;
 mod sparse_er;
 pub(super) use joint_er::solve_joint_cab_and_er_gains_erb;
 pub(crate) use pole_gn::{ModalPoleGnCtx, refine_l_modal_poles_gn};
-pub(super) use sparse_er::{SparseErErbCtx, solve_sparse_er_gains_erb};
+pub(crate) use sparse_er::SparseErErbCtx;
+pub(super) use sparse_er::solve_sparse_er_gains_erb;
 
 /// Evaluated AP-chained `L_modal` frequency-domain basis `(LP, BP)` across ERB bins.
 pub(super) struct ApModalBasis {
@@ -173,6 +174,29 @@ pub fn eval_t_dense_at_freqs(
     (out_l, out_r)
 }
 
+/// Relative weight for the Sobolev `H^1` ultrasonic-band (`[ERB_VF_MAX_HZ, fs/2]`) smoothness
+/// penalty on causal `T_dense[k >= 1]` taps (`P_{km} = k * m * R_oob[|k - m|]`, equal to
+/// `(1/pi) int_{w_c}^{pi} |d/dw (g_0 + T(e^{jw}))|^2 dw`), suppressing unexcited high-lag Nyquist
+/// Slepian ringing while leaving constant lag-0 `g_0` (`d/dw g_0 == 0`) and passband taps unbiased.
+pub(crate) const T_DENSE_OOB_H1_WEIGHT_REL: f64 = 2.0e-7;
+
+/// Evaluates the exact symmetric-Toeplitz lag-`d` entry of the ultrasonic-band energy operator
+/// $R_{\mathrm{oob}}[d] = \frac{1}{\pi}\int_{\omega_c}^{\pi} \cos(\omega d)\,d\omega$
+/// for $\omega_c = 2\pi \min(f_{\max}, 0.48 f_s) / f_s$ (`ERB_VF_MAX_HZ = 20 kHz`).
+#[inline]
+#[must_use]
+pub(crate) fn oob_ultrasonic_toeplitz_lag(d: usize, sample_rate_hz: f64) -> f64 {
+    let sr = sample_rate_hz.max(8_000.0);
+    let f_c = super::ERB_VF_MAX_HZ.min(0.48 * sr);
+    let frac = (2.0 * f_c / sr).clamp(0.0, 0.99);
+    if d == 0 {
+        1.0 - frac
+    } else {
+        let df = d as f64;
+        -(PI * frac * df).sin() / (PI * df)
+    }
+}
+
 /// Solves stereo AP-chained `L_modal` readout weights `(w_lp_l/r, w_bp_l/r)` on `2,048` ERB bins
 /// against `target_l/r`, ranks biquads by descending modal energy so Matryoshka prefixes
 /// `[8, 16, 24, 32]` carry maximum energy, and re-solves once in the canonical AP order.
@@ -307,16 +331,18 @@ fn solve_ap_weights_for_order(
         .collect())
 }
 
-/// Jointly solved `[L_modal, T_dense]` cabinet parameters on `2,048` ERB bins.
+/// Jointly solved `[g_0, L_modal, T_dense]` cabinet parameters on `2,048` ERB bins.
 pub(super) struct JointCabSolution {
+    pub g0_lr: [f64; 2],
     pub l_modal: Vec<LModalBiquadF64>,
     pub t_dense_l: Vec<f64>,
     pub t_dense_r: Vec<f64>,
 }
 
-/// Solves AP-chained `L_modal` readout weights (`2*M` columns) and monic `T_dense` causal FIR
-/// taps (`K` columns) **simultaneously** in one `uplo='U'` Cholesky system across `2,048` ERB
-/// bins, using the exact `O(K * N)` Toeplitz lag recurrence for the `K x K` FIR Gram block.
+/// Solves AP-chained `L_modal` readout weights (`2*M` columns), optional scalar lag-0 gain `g_0`
+/// (`include_lag0`), and causal `T_dense` FIR taps (`K` columns) **simultaneously** in one
+/// `uplo='U'` Cholesky system across `2,048` ERB bins, using the exact `O(K * N)` Toeplitz lag
+/// recurrence for the FIR Gram block.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn solve_joint_l_modal_and_t_dense_erb(
     poles: &[RelocatedModalPole],
@@ -327,10 +353,11 @@ pub(super) fn solve_joint_l_modal_and_t_dense_erb(
     sample_rate_hz: f64,
     num_taps: usize,
     ridge_rel: f64,
+    include_lag0: bool,
 ) -> Result<JointCabSolution, TrainError> {
     let m = poles.len();
     if m == 0 {
-        let (hl, hr) = solve_t_dense_toeplitz_erb(
+        let fir = solve_t_dense_toeplitz_erb_impl(
             freqs_hz,
             target_l,
             target_r,
@@ -338,14 +365,16 @@ pub(super) fn solve_joint_l_modal_and_t_dense_erb(
             sample_rate_hz,
             num_taps,
             ridge_rel,
+            include_lag0,
         )?;
         return Ok(JointCabSolution {
+            g0_lr: fir.g0_lr,
             l_modal: Vec::new(),
-            t_dense_l: hl,
-            t_dense_r: hr,
+            t_dense_l: fir.hl,
+            t_dense_r: fir.hr,
         });
     }
-    if num_taps == 0 {
+    if num_taps == 0 && !include_lag0 {
         let l_modal = solve_ap_l_modal_weights(
             poles,
             freqs_hz,
@@ -356,6 +385,7 @@ pub(super) fn solve_joint_l_modal_and_t_dense_erb(
             ridge_rel,
         )?;
         return Ok(JointCabSolution {
+            g0_lr: [1.0, 1.0],
             l_modal,
             t_dense_l: Vec::new(),
             t_dense_r: Vec::new(),
@@ -384,6 +414,7 @@ pub(super) fn solve_joint_l_modal_and_t_dense_erb(
             sample_rate_hz,
             num_taps,
             ridge_rel,
+            include_lag0,
         )?;
         let mut ranked: Vec<(usize, f64)> = first
             .l_modal
@@ -411,6 +442,7 @@ pub(super) fn solve_joint_l_modal_and_t_dense_erb(
         sample_rate_hz,
         num_taps,
         ridge_rel,
+        include_lag0,
     )
 }
 
@@ -424,10 +456,12 @@ fn solve_joint_for_order(
     sample_rate_hz: f64,
     num_taps: usize,
     ridge_rel: f64,
+    include_lag0: bool,
 ) -> Result<JointCabSolution, TrainError> {
     let m = poles.len();
     let d_mod = 2 * m;
-    let dim = d_mod + num_taps;
+    let n_fir = num_taps + usize::from(include_lag0);
+    let dim = d_mod + n_fir;
     let n = freqs_hz
         .len()
         .min(target_l.len())
@@ -502,9 +536,9 @@ fn solve_joint_for_order(
     }
 
     // 2. Toeplitz FIR Gram lags + FIR RHS + cross-block (modal x FIR) in one frequency pass.
-    let mut r_lag = vec![0.0_f64; num_taps];
-    // cross[d * d_mod + r] = Re(sum_i w_i * conj(psi_r[i]) * z^{-(d+1)})
-    let mut cross = vec![0.0_f64; num_taps * d_mod];
+    let mut r_lag = vec![0.0_f64; n_fir];
+    // cross[d * d_mod + r] = Re(sum_i w_i * conj(psi_r[i]) * z^{-lag(d)})
+    let mut cross = vec![0.0_f64; n_fir * d_mod];
     // 4-bin register-blocked outer loop cuts `cross` L1D load/store traffic by 4x.
     let mut i = 0_usize;
     while i + 4 <= n {
@@ -531,7 +565,7 @@ fn solve_joint_for_order(
 
         let mut c_d = [1.0_f64; 4];
         let mut s_d = [0.0_f64; 4];
-        for d in 0..num_taps {
+        for d in 0..n_fir {
             let mut zr = [0.0_f64; 4];
             let mut zi = [0.0_f64; 4];
             for lane in 0..4 {
@@ -539,12 +573,17 @@ fn solve_joint_for_order(
                 r_lag[d] += wi[lane] * c_d[lane];
                 let nc = c_d[lane] * cw_a[lane] - s_d[lane] * sw_a[lane];
                 let ns = s_d[lane] * cw_a[lane] + c_d[lane] * sw_a[lane];
+                let (bc, bs) = if include_lag0 {
+                    (c_d[lane], s_d[lane])
+                } else {
+                    (nc, ns)
+                };
                 let [rl, il] = target_l[idx];
                 let [rr, ir] = target_r[idx];
-                rhs_lr[d_mod + d][0] += wi[lane] * (nc * rl - ns * il);
-                rhs_lr[d_mod + d][1] += wi[lane] * (nc * rr - ns * ir);
-                zr[lane] = nc * sw[lane];
-                zi[lane] = -ns * sw[lane];
+                rhs_lr[d_mod + d][0] += wi[lane] * (bc * rl - bs * il);
+                rhs_lr[d_mod + d][1] += wi[lane] * (bc * rr - bs * ir);
+                zr[lane] = bc * sw[lane];
+                zi[lane] = -bs * sw[lane];
                 c_d[lane] = nc;
                 s_d[lane] = ns;
             }
@@ -582,14 +621,19 @@ fn solve_joint_for_order(
         let m_im_i = &mod_im_t[i * d_mod..(i + 1) * d_mod];
         let mut c_d = 1.0_f64;
         let mut s_d = 0.0_f64;
-        for d in 0..num_taps {
+        for d in 0..n_fir {
             r_lag[d] += wi * c_d;
             let next_c = c_d * cw_a - s_d * sw_a;
             let next_s = s_d * cw_a + c_d * sw_a;
-            rhs_lr[d_mod + d][0] += wi * (next_c * rl_i - next_s * il_i);
-            rhs_lr[d_mod + d][1] += wi * (next_c * rr_i - next_s * ir_i);
-            let zr_w = next_c * sw;
-            let zi_w = -next_s * sw;
+            let (bc, bs) = if include_lag0 {
+                (c_d, s_d)
+            } else {
+                (next_c, next_s)
+            };
+            rhs_lr[d_mod + d][0] += wi * (bc * rl_i - bs * il_i);
+            rhs_lr[d_mod + d][1] += wi * (bc * rr_i - bs * ir_i);
+            let zr_w = bc * sw;
+            let zi_w = -bs * sw;
             let c_row = &mut cross[d * d_mod..(d + 1) * d_mod];
             for r in 0..d_mod {
                 c_row[r] += m_re_i[r] * zr_w + m_im_i[r] * zi_w;
@@ -599,7 +643,7 @@ fn solve_joint_for_order(
         }
         i += 1;
     }
-    for d in 0..num_taps {
+    for d in 0..n_fir {
         let col = d_mod + d;
         let col_off = uplo_u_index(0, col);
         let c_row = &cross[d * d_mod..(d + 1) * d_mod];
@@ -614,6 +658,18 @@ fn solve_joint_for_order(
         diag_max = diag_max.max(gram[uplo_u_index(c, c)]);
     }
     let ridge = (diag_max * ridge_rel).max(1.0e-12);
+    let oob_scale = r_lag[0] * T_DENSE_OOB_H1_WEIGHT_REL;
+    let td_start = usize::from(include_lag0);
+    for d in td_start..n_fir {
+        let lag_c = (d + 1 - td_start) as f64;
+        let col = d_mod + d;
+        let col_off = uplo_u_index(0, col);
+        for row_d in td_start..=d {
+            let lag_r = (row_d + 1 - td_start) as f64;
+            gram[col_off + d_mod + row_d] +=
+                oob_scale * lag_c * lag_r * oob_ultrasonic_toeplitz_lag(d - row_d, sample_rate_hz);
+        }
+    }
     let sol = solve_uplo_u_cholesky_2ch(&gram, &rhs_lr, ridge)?;
     let l_modal = poles
         .iter()
@@ -629,19 +685,31 @@ fn solve_joint_for_order(
             ..LModalBiquadF64::default()
         })
         .collect();
-    let t_dense_l = sol[d_mod..].iter().map(|s| s[0]).collect();
-    let t_dense_r = sol[d_mod..].iter().map(|s| s[1]).collect();
+    let (g0_lr, fir_off) = if include_lag0 {
+        (sol[d_mod], d_mod + 1)
+    } else {
+        ([1.0, 1.0], d_mod)
+    };
+    let t_dense_l = sol[fir_off..].iter().map(|s| s[0]).collect();
+    let t_dense_r = sol[fir_off..].iter().map(|s| s[1]).collect();
     Ok(JointCabSolution {
+        g0_lr,
         l_modal,
         t_dense_l,
         t_dense_r,
     })
 }
 
-/// Solves monic `T_dense` causal FIR taps `k = 1..=num_taps` on `2,048` ERB bins in `O(K * N_bins)`
-/// time by exploiting the exact symmetric-Toeplitz Gram identity
-/// `G[a, b] = sum_i w_i * cos((b - a) * omega_i)`.
-pub(super) fn solve_t_dense_toeplitz_erb(
+struct ToeplitzFirSolution {
+    g0_lr: [f64; 2],
+    hl: Vec<f64>,
+    hr: Vec<f64>,
+}
+
+/// Solves causal `T_dense` FIR taps (`k = 1..=num_taps`, plus optional lag-0 `g_0`) on `2,048` ERB
+/// bins in `O(K * N_bins)` time via the exact symmetric-Toeplitz Gram identity.
+#[allow(clippy::too_many_arguments)]
+fn solve_t_dense_toeplitz_erb_impl(
     freqs_hz: &[f64],
     res_l: &[[f64; 2]],
     res_r: &[[f64; 2]],
@@ -649,17 +717,23 @@ pub(super) fn solve_t_dense_toeplitz_erb(
     sample_rate_hz: f64,
     num_taps: usize,
     ridge_rel: f64,
-) -> Result<(Vec<f64>, Vec<f64>), TrainError> {
-    if num_taps == 0 {
-        return Ok((Vec::new(), Vec::new()));
+    include_lag0: bool,
+) -> Result<ToeplitzFirSolution, TrainError> {
+    let n_fir = num_taps + usize::from(include_lag0);
+    if n_fir == 0 {
+        return Ok(ToeplitzFirSolution {
+            g0_lr: [1.0, 1.0],
+            hl: Vec::new(),
+            hr: Vec::new(),
+        });
     }
     let n = freqs_hz
         .len()
         .min(res_l.len())
         .min(res_r.len())
         .min(weights.len());
-    let mut r_lag = vec![0.0_f64; num_taps];
-    let mut rhs_lr = vec![[0.0_f64; 2]; num_taps];
+    let mut r_lag = vec![0.0_f64; n_fir];
+    let mut rhs_lr = vec![[0.0_f64; 2]; n_fir];
 
     for i in 0..n {
         let w = TAU * freqs_hz[i] / sample_rate_hz;
@@ -668,34 +742,58 @@ pub(super) fn solve_t_dense_toeplitz_erb(
         let [rl_i, il_i] = res_l[i];
         let [rr_i, ir_i] = res_r[i];
 
-        // Recurrence for lag d = 0..num_taps (cos(d*w), sin(d*w)) and basis z^{-(d+1)} = (c_{d+1}, -s_{d+1}).
         let mut c_d = 1.0_f64;
         let mut s_d = 0.0_f64;
-        for d in 0..num_taps {
+        for d in 0..n_fir {
             r_lag[d] += wi * c_d;
             let next_c = c_d * cw - s_d * sw;
             let next_s = s_d * cw + c_d * sw;
-            // Basis at tap d is z^{-(d+1)} = next_c - j*next_s.
-            // Re(conj(z^{-(d+1)}) * res) = next_c * re - next_s * im.
-            rhs_lr[d][0] += wi * (next_c * rl_i - next_s * il_i);
-            rhs_lr[d][1] += wi * (next_c * rr_i - next_s * ir_i);
+            let (bc, bs) = if include_lag0 {
+                (c_d, s_d)
+            } else {
+                (next_c, next_s)
+            };
+            rhs_lr[d][0] += wi * (bc * rl_i - bs * il_i);
+            rhs_lr[d][1] += wi * (bc * rr_i - bs * ir_i);
             c_d = next_c;
             s_d = next_s;
         }
     }
 
-    let mut gram = vec![0.0_f64; uplo_u_packed_len(num_taps)];
-    for col in 0..num_taps {
+    let mut gram = vec![0.0_f64; uplo_u_packed_len(n_fir)];
+    for col in 0..n_fir {
         let col_off = uplo_u_index(0, col);
         for row in 0..=col {
             gram[col_off + row] = r_lag[col - row];
         }
     }
     let ridge = (r_lag[0] * ridge_rel).max(1.0e-10);
+    let oob_scale = r_lag[0] * T_DENSE_OOB_H1_WEIGHT_REL;
+    let td_start = usize::from(include_lag0);
+    for col in td_start..n_fir {
+        let lag_c = (col + 1 - td_start) as f64;
+        let col_off = uplo_u_index(0, col);
+        for row in td_start..=col {
+            let lag_r = (row + 1 - td_start) as f64;
+            gram[col_off + row] +=
+                oob_scale * lag_c * lag_r * oob_ultrasonic_toeplitz_lag(col - row, sample_rate_hz);
+        }
+    }
     let sol = solve_uplo_u_cholesky_2ch(&gram, &rhs_lr, ridge)?;
-    let hl: Vec<f64> = sol.iter().map(|s| s[0]).collect();
-    let hr: Vec<f64> = sol.iter().map(|s| s[1]).collect();
-    Ok((hl, hr))
+    if include_lag0 {
+        let g0_lr = sol[0];
+        let hl: Vec<f64> = sol[1..].iter().map(|s| s[0]).collect();
+        let hr: Vec<f64> = sol[1..].iter().map(|s| s[1]).collect();
+        Ok(ToeplitzFirSolution { g0_lr, hl, hr })
+    } else {
+        let hl: Vec<f64> = sol.iter().map(|s| s[0]).collect();
+        let hr: Vec<f64> = sol.iter().map(|s| s[1]).collect();
+        Ok(ToeplitzFirSolution {
+            g0_lr: [1.0, 1.0],
+            hl,
+            hr,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -727,9 +825,10 @@ mod tests {
             freqs.len()
         );
 
-        let mod_only =
-            solve_joint_l_modal_and_t_dense_erb(&poles, &freqs, &tl, &tr, &weights, sr, 0, 1e-6)
-                .unwrap();
+        let mod_only = solve_joint_l_modal_and_t_dense_erb(
+            &poles, &freqs, &tl, &tr, &weights, sr, 0, 1e-6, false,
+        )
+        .unwrap();
         assert_eq!(mod_only.l_modal.len(), 2);
         assert!(
             solve_ap_l_modal_weights(&[], &freqs, &tl, &tr, &weights, sr, 1e-6)
@@ -737,17 +836,38 @@ mod tests {
                 .is_empty()
         );
 
-        let fir_only =
-            solve_joint_l_modal_and_t_dense_erb(&[], &freqs, &tl, &tr, &weights, sr, 4, 1e-6)
-                .unwrap();
+        let fir_only = solve_joint_l_modal_and_t_dense_erb(
+            &[],
+            &freqs,
+            &tl,
+            &tr,
+            &weights,
+            sr,
+            4,
+            1e-6,
+            false,
+        )
+        .unwrap();
         assert!((fir_only.t_dense_l[0] - 0.2).abs() < 1e-2);
         let empty_fir =
-            solve_t_dense_toeplitz_erb(&freqs, &tl, &tr, &weights, sr, 0, 1e-6).unwrap();
-        assert!(empty_fir.0.is_empty());
-
-        let joint =
-            solve_joint_l_modal_and_t_dense_erb(&poles, &freqs, &tl, &tr, &weights, sr, 3, 1e-6)
+            solve_t_dense_toeplitz_erb_impl(&freqs, &tl, &tr, &weights, sr, 0, 1e-6, false)
                 .unwrap();
+        assert!(empty_fir.hl.is_empty());
+
+        let joint = solve_joint_l_modal_and_t_dense_erb(
+            &poles, &freqs, &tl, &tr, &weights, sr, 3, 1e-6, false,
+        )
+        .unwrap();
         assert_eq!(joint.t_dense_l.len(), 3);
+
+        // Verify algebraic lag-0 g_0 recovery with include_lag0 = true.
+        let tl_g0: Vec<[f64; 2]> = tl.iter().map(|&[r, i]| [0.20 + r, i]).collect();
+        let tr_g0: Vec<[f64; 2]> = tr.iter().map(|&[r, i]| [-0.35 + r, i]).collect();
+        let joint_g0 = solve_joint_l_modal_and_t_dense_erb(
+            &poles, &freqs, &tl_g0, &tr_g0, &weights, sr, 3, 1e-8, true,
+        )
+        .unwrap();
+        assert!((joint_g0.g0_lr[0] - 0.20).abs() < 1e-3);
+        assert!((joint_g0.g0_lr[1] + 0.35).abs() < 1e-3);
     }
 }

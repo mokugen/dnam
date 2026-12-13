@@ -20,7 +20,7 @@ use crate::solver::model::{
 use crate::solver::varpro::{
     VarProConfig, extract_v5_basis_matrix_master4x, solve_alternating_monic_varpro,
 };
-use crate::solver::vector_fit::hz_to_erb;
+use crate::solver::vector_fit::{ErbSpectrum2048, hz_to_erb};
 
 use super::wire_snap::{enforce_lower_tier_lock, snap_tier_to_exact_wire};
 
@@ -224,6 +224,104 @@ pub(super) fn seed_strip_at_erb_peak(
                 strip.stages_s[c].wf_mix[l] = 0.0;
             }
         }
+    }
+    strip.w_ro_lr = [[0.0; 24]; 2];
+}
+
+/// Initializes a pure linear (`lin_mix = 1.0`) 5-stage cascaded TPT-SVF strip (`L_0..L_4`, zero
+/// direct tap) from the dominant spectral passband `(f_lo, f_peak, f_hi)` of `spec` (`|H_BLA|`).
+/// Used algebraically when `g_0` vanishes (zero-direct-tap steep bandpass/stopband systems where
+/// monic `Node 2` cannot cancel lag-0 without exceeding wire bounds).
+pub(super) fn seed_linear_svf_strip_from_spectrum(
+    strip: &mut SonaV5StripF64,
+    spec: &ErbSpectrum2048,
+    seed_idx: usize,
+    sample_rate_hz: f64,
+) {
+    *strip = SonaV5StripF64::identity();
+    strip.w_in_mid = [1.0, 1.0, 1.0, 1.0];
+    strip.w_in_side = [1.0, 1.0, 1.0, 1.0];
+
+    let n = spec.freqs_hz.len().min(spec.h_l.len()).min(spec.h_r.len());
+    let max_fc = (0.42 * sample_rate_hz).max(2_000.0);
+    let mut peak_mag2 = 0.0_f64;
+    let mut peak_idx = 0_usize;
+    for i in 0..n {
+        let m2 = spec.h_l[i][0] * spec.h_l[i][0]
+            + spec.h_l[i][1] * spec.h_l[i][1]
+            + spec.h_r[i][0] * spec.h_r[i][0]
+            + spec.h_r[i][1] * spec.h_r[i][1];
+        if m2 > peak_mag2 {
+            peak_mag2 = m2;
+            peak_idx = i;
+        }
+    }
+    let f_peak = spec
+        .freqs_hz
+        .get(peak_idx)
+        .copied()
+        .unwrap_or(800.0)
+        .clamp(40.0, max_fc);
+    let thresh2 = 0.25 * peak_mag2; // -6 dB passband edge
+    let mut f_lo = f_peak;
+    let mut f_hi = f_peak;
+    if thresh2 > 0.0 {
+        for i in 0..n {
+            let m2 = spec.h_l[i][0] * spec.h_l[i][0]
+                + spec.h_l[i][1] * spec.h_l[i][1]
+                + spec.h_r[i][0] * spec.h_r[i][0]
+                + spec.h_r[i][1] * spec.h_r[i][1];
+            if m2 >= thresh2 {
+                let f = spec.freqs_hz[i].clamp(30.0, max_fc);
+                f_lo = f_lo.min(f);
+                f_hi = f_hi.max(f);
+            }
+        }
+    }
+    let k_profiles = [1.80_f64, 1.40, 2.20, 1.05];
+    let k0 = k_profiles[seed_idx % k_profiles.len()];
+    let f_geo = (f_lo * f_hi).sqrt().clamp(40.0, max_fc);
+
+    // 4 complementary zero-direct-tap linear cascaded SVF lanes (10 poles total with L_4):
+    // Lane 0: 4-stage cascaded BP at f_geo; Lane 1: 4-stage cascaded LP at f_hi;
+    // Lane 2: 2-stage HP (f_lo) + 2-stage LP (f_hi); Lane 3: 2-stage BP (f_peak) + 2-stage LP (f_hi).
+    let lane_fcs = [f_geo, f_hi, f_lo, f_peak];
+    for stage in 0..4 {
+        for l in 0..4 {
+            let fc = match (l, stage) {
+                (2, 2 | 3) | (3, 2 | 3) => f_hi,
+                _ => lane_fcs[l],
+            };
+            strip.stages_l[stage].log2_fc_hz[l] = fc.log2();
+            strip.stages_l[stage].k[l] = k0;
+            match (l, stage) {
+                (0, _) | (3, 0 | 1) => {
+                    strip.stages_l[stage].c_u[l] = 0.0;
+                    strip.stages_l[stage].c_lp[l] = 0.0;
+                    strip.stages_l[stage].c_bp[l] = 1.0;
+                }
+                (1, _) | (2, 2 | 3) | (3, 2 | 3) => {
+                    strip.stages_l[stage].c_u[l] = 0.0;
+                    strip.stages_l[stage].c_lp[l] = 1.0;
+                    strip.stages_l[stage].c_bp[l] = 0.0;
+                }
+                (2, 0 | 1) => {
+                    strip.stages_l[stage].c_u[l] = 1.0;
+                    strip.stages_l[stage].c_lp[l] = -1.0;
+                    strip.stages_l[stage].c_bp[l] = -k0;
+                }
+                _ => {}
+            }
+        }
+        strip.stages_s[stage].drive = [1.0; 4];
+        strip.stages_s[stage].lin_mix = [1.0; 4];
+        strip.stages_s[stage].g_even = [0.0; 4];
+        strip.stages_s[stage].wf_mix = [0.0; 4];
+    }
+    let l4_fcs = [f_geo, f_hi, f_peak, f_lo];
+    for l in 0..4 {
+        strip.stages_l[4].log2_fc_hz[l] = l4_fcs[l].log2();
+        strip.stages_l[4].k[l] = k0;
     }
     strip.w_ro_lr = [[0.0; 24]; 2];
 }

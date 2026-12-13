@@ -443,14 +443,16 @@ pub fn extract_sparse_er_candidates(
         });
     }
 
-    // Augment with GCC-PHAT cepstrum peaks when raw audio is available and slots remain.
+    // Augment with GCC-PHAT delay candidates strictly when they match genuine cepstral reflection
+    // energy (never injecting raw correlation scores as fake gains on echo-free cabinets).
     if selected.len() < max_taps
+        && n > min_lag + 3
         && let (Some(dl), Some(tl)) = (dry_l, target_l)
         && dl.len() >= 128
         && tl.len() >= 128
     {
         let gcc_taps = seed_sparse_er_from_gcc_phat(dl, dl, tl, tl, sample_rate_hz, max_taps);
-        for t in gcc_taps {
+        for mut t in gcc_taps {
             if selected.len() >= max_taps {
                 break;
             }
@@ -461,6 +463,13 @@ pub fn extract_sparse_er_candidates(
             {
                 continue;
             }
+            let gl = ir_er_l[lag_host];
+            let gr = ir_er_r[lag_host];
+            if gl.abs().max(gr.abs()) < 1.0e-2 {
+                continue;
+            }
+            t.gain_l = gl.clamp(-4.0, 4.0);
+            t.gain_r = gr.clamp(-4.0, 4.0);
             used_lags.push(lag_host);
             selected.push(t);
         }

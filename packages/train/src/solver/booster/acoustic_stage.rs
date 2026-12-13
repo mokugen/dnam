@@ -4,31 +4,43 @@
 //! `Arena 0..t-1` bit-identically (`ADR-0030`, `REQ-5.6`,
 //! `ref[train.pipeline.joint-qat-monotone-and-stat]`).
 
+mod residual_solve;
+
 use core::f64::consts::{PI, TAU};
 
 use dnam_kernels::{L_MODAL_MAX_K, L_MODAL_MIN_K, MIN_TPT_G};
 use dnam_vm::Tier;
 
 use crate::error::TrainError;
-use crate::linalg::cholesky::solve_uplo_u_cholesky;
 use crate::solver::model::{LModalBiquadF64, SonaV5ModelF64, SparseErTapF64};
-use crate::solver::vector_fit::kautz_map::{ModalPoleGnCtx, refine_l_modal_poles_gn};
+use crate::solver::vector_fit::kautz_map::{
+    ModalPoleGnCtx, SparseErErbCtx, refine_l_modal_poles_gn,
+};
 use crate::solver::vector_fit::{
-    ErbSpectrum2048, eval_acoustic_transfer_at_bins, eval_l_modal_at_freqs,
-    eval_sparse_er_at_freqs, eval_t_dense_at_freqs, relocate_poles_vector_fitting,
+    ErbSpectrum2048, eval_acoustic_transfer_with_g0_at_bins, eval_l_modal_at_freqs,
+    eval_sparse_er_at_freqs, eval_t_dense_at_freqs, prune_and_sort_er_taps,
+    refine_sparse_er_damping_and_gains, relocate_poles_vector_fitting,
 };
 
+use super::wire_snap::{
+    enforce_lower_tier_lock, tier_new_er_range, tier_new_l_modal_range, tier_new_t_dense_range,
+};
+use residual_solve::{cdiv, cmul, solve_new_er_gains_wls, solve_residual_cholesky_1ch};
+
 /// Computes the weighted complex transfer error (dB) of `model`'s active `Node 2` acoustic slice
-/// at `tier` against `spec` (`H_BLA`), independent of `Live 2x` `ADAA1` linear-bypass droop.
+/// at `tier` (scaled by `Strip 0` scalar lag-0 gain `g0_lr`) against `spec` (`H_BLA`),
+/// independent of `Live 2x` `ADAA1` linear-bypass droop.
 pub(super) fn eval_acoustic_complex_err_db(
     model: &SonaV5ModelF64,
     tier: Tier,
     spec: &ErbSpectrum2048,
+    g0_lr: [f64; 2],
 ) -> f64 {
     let td = SonaV5ModelF64::tier_t_dense_taps(tier);
     let lm = SonaV5ModelF64::tier_l_modal_count(tier);
     let er = SonaV5ModelF64::tier_t_sparse_er_count(tier);
-    let (fl, fr) = eval_acoustic_transfer_at_bins(
+    let (fl, fr) = eval_acoustic_transfer_with_g0_at_bins(
+        g0_lr,
         &model.t_dense_l[..td],
         &model.t_dense_r[..td],
         &model.l_modal[..lm],
@@ -52,25 +64,6 @@ pub(super) fn eval_acoustic_complex_err_db(
                 + spec.h_r[i][1] * spec.h_r[i][1]);
     }
     10.0 * (num / den.max(1.0e-18)).max(1.0e-15).log10()
-}
-use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
-
-use super::wire_snap::{
-    enforce_lower_tier_lock, tier_new_er_range, tier_new_l_modal_range, tier_new_t_dense_range,
-};
-
-#[inline]
-fn cmul(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
-    [a[0] * b[0] - a[1] * b[1], a[0] * b[1] + a[1] * b[0]]
-}
-
-#[inline]
-fn cdiv(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
-    let d = (b[0] * b[0] + b[1] * b[1]).max(1.0e-18);
-    [
-        (a[0] * b[0] + a[1] * b[1]) / d,
-        (a[1] * b[0] - a[0] * b[1]) / d,
-    ]
 }
 
 /// Evaluates the exact unit-magnitude allpass chain prefix $A_{0..m}(e^{j\omega})$ of the locked
@@ -101,14 +94,17 @@ fn eval_allpass_prefix(l_modal: &[LModalBiquadF64], freqs_hz: &[f64], sr: f64) -
 }
 
 /// Fits ONLY the newly unlocked additive acoustic delta for `tier` (`Full`, `Pro`, or `Ultra`)
-/// directly against `spec` (`H_BLA`), keeping locked `Arena 0..t-1` untouched:
+/// directly against `spec / g0_lr` (`H_BLA` normalized by `Strip 0` scalar lag-0 gain `g0_lr`),
+/// keeping locked `Arena 0..t-1` untouched:
 ///
-/// $$H_t(\omega) = \bigl(H_{\text{cab},t-1}(\omega) + \Delta T_{\text{dense}}(\omega) + A_{t-1}(\omega)\,\Delta L_{\text{modal}}(\omega)\bigr)\bigl(E_{t-1}(\omega) + \Delta E_t(\omega)\bigr)$$
+/// $$H_t(\omega) = g_0 \bigl(H_{\text{cab},t-1}(\omega) + \Delta T_{\text{dense}}(\omega) + A_{t-1}(\omega)\,\Delta L_{\text{modal}}(\omega)\bigr)\bigl(E_{t-1}(\omega) + \Delta E_t(\omega)\bigr)$$
+#[allow(clippy::too_many_arguments)]
 pub(super) fn fit_incremental_acoustic_tier_delta(
     model: &mut SonaV5ModelF64,
     locked_base: &SonaV5ModelF64,
     tier: Tier,
     spec: &ErbSpectrum2048,
+    g0_lr: [f64; 2],
     er_pool: &[SparseErTapF64],
     ridge_rel: f64,
 ) -> Result<(), TrainError> {
@@ -116,6 +112,42 @@ pub(super) fn fit_incremental_acoustic_tier_delta(
         return Ok(());
     }
     enforce_lower_tier_lock(model, locked_base, tier);
+
+    let inv_g0_l = if g0_lr[0].is_finite() && g0_lr[0].abs() > 1.0e-9 {
+        1.0 / g0_lr[0]
+    } else {
+        0.0
+    };
+    let inv_g0_r = if g0_lr[1].is_finite() && g0_lr[1].abs() > 1.0e-9 {
+        1.0 / g0_lr[1]
+    } else {
+        0.0
+    };
+    let norm_spec_owned;
+    let spec_eff: &ErbSpectrum2048 =
+        if (g0_lr[0] - 1.0).abs() < 1.0e-12 && (g0_lr[1] - 1.0).abs() < 1.0e-12 {
+            spec
+        } else {
+            norm_spec_owned = ErbSpectrum2048 {
+                sample_rate_hz: spec.sample_rate_hz,
+                freqs_hz: spec.freqs_hz.clone(),
+                h_l: spec
+                    .h_l
+                    .iter()
+                    .map(|&[r, im]| [r * inv_g0_l, im * inv_g0_l])
+                    .collect(),
+                h_r: spec
+                    .h_r
+                    .iter()
+                    .map(|&[r, im]| [r * inv_g0_r, im * inv_g0_r])
+                    .collect(),
+                weights: spec.weights.clone(),
+                ir_l: Vec::new(),
+                ir_r: Vec::new(),
+            };
+            &norm_spec_owned
+        };
+    let spec = spec_eff;
 
     let prev_tier = match tier {
         Tier::Lite => return Ok(()),
@@ -164,8 +196,8 @@ pub(super) fn fit_incremental_acoustic_tier_delta(
         e_prev_r[i] = [1.0 + er_prev_r[i][0], er_prev_r[i][1]];
     }
 
-    // 2. Unlock any remaining ER taps from `er_pool` into this tier's ER slots and fit their
-    //    linear stereo gains against `H_BLA - H_cab_prev * E_prev`.
+    // 2. Unlock any remaining ER taps from `er_pool` into this tier's ER slots, refining both
+    //    1-pole HF damping and stereo gains against `H_BLA - H_cab_prev * T_er_prev`.
     let mut new_er: Vec<SparseErTapF64> = Vec::new();
     for slot in er_range.clone() {
         if let Some(tap) = er_pool.get(slot)
@@ -176,15 +208,28 @@ pub(super) fn fit_incremental_acoustic_tier_delta(
         }
     }
     if !new_er.is_empty() {
-        solve_new_er_gains_wls(
+        let mut h_er_tgt_l = vec![[0.0_f64; 2]; n_bins];
+        let mut h_er_tgt_r = vec![[0.0_f64; 2]; n_bins];
+        for i in 0..n_bins {
+            let p_l = cmul(h_cab_prev_l[i], er_prev_l[i]);
+            let p_r = cmul(h_cab_prev_r[i], er_prev_r[i]);
+            h_er_tgt_l[i] = [spec.h_l[i][0] - p_l[0], spec.h_l[i][1] - p_l[1]];
+            h_er_tgt_r[i] = [spec.h_r[i][0] - p_r[0], spec.h_r[i][1] - p_r[1]];
+        }
+        refine_sparse_er_damping_and_gains(
             &mut new_er,
-            &h_cab_prev_l,
-            &h_cab_prev_r,
-            &e_prev_l,
-            &e_prev_r,
-            spec,
-            ridge_rel,
+            &SparseErErbCtx {
+                freqs_hz: freqs,
+                h_cab_l: &h_cab_prev_l,
+                h_cab_r: &h_cab_prev_r,
+                h_bla_l: &h_er_tgt_l,
+                h_bla_r: &h_er_tgt_r,
+                weights,
+                sample_rate_hz: sr,
+                ridge_rel,
+            },
         )?;
+        prune_and_sort_er_taps(&mut new_er);
         for (idx, tap) in new_er.iter().enumerate() {
             model.t_sparse_er[er_range.start + idx] = *tap;
         }
@@ -203,20 +248,43 @@ pub(super) fn fit_incremental_acoustic_tier_delta(
         ];
     }
 
-    // 3. Relocate 8 new causal L_modal poles directly on the strictly-causal, notch-safe cabinet
-    //    residual `d_l = (H_BLA - H_cab_prev * E_tot) / E_tot` (never multiply by anti-causal
-    //    `conj(A_prev)`, which would inject unstable exterior poles into VF!).
-    let mut res_causal = vec![[0.0_f64; 2]; n_bins];
-    let mut w_reloc = vec![0.0_f64; n_bins];
+    // 3. Relocate `n_new_lm` new passive `L_modal` poles via causal Vector Fitting directly on
+    //    `R_cab(w) = (H_BLA - H_cab_prev * E_tot) / E_tot` (WITHOUT dividing by `A_prev`!):
+    //    because `A_prev` is unit-magnitude allpass whose poles are already locked in `Arena 0..t-1`,
+    //    `R_cab(z)` is strictly causal/stable with zero phase wrapping and shares the exact missing
+    //    resonant poles (and any compromised lower-tier poles needing cancellation).
+    let mut r_l_vec = vec![[0.0_f64; 2]; n_bins];
+    let mut r_r_vec = vec![[0.0_f64; 2]; n_bins];
+    let mut w_res = vec![0.0_f64; n_bins];
+    let mut energy_l = 0.0_f64;
+    let mut energy_r = 0.0_f64;
     for i in 0..n_bins {
         let cur_l = cmul(h_cab_prev_l[i], e_tot_l[i]);
-        let r_l = [spec.h_l[i][0] - cur_l[0], spec.h_l[i][1] - cur_l[1]];
-        res_causal[i] = cdiv(r_l, e_tot_l[i]);
-        let e2 = e_tot_l[i][0] * e_tot_l[i][0] + e_tot_l[i][1] * e_tot_l[i][1];
-        w_reloc[i] = (weights[i] * e2.min(4.0)).max(1.0e-6);
+        let cur_r = cmul(h_cab_prev_r[i], e_tot_r[i]);
+        let r_l = cdiv(
+            [spec.h_l[i][0] - cur_l[0], spec.h_l[i][1] - cur_l[1]],
+            e_tot_l[i],
+        );
+        let r_r = cdiv(
+            [spec.h_r[i][0] - cur_r[0], spec.h_r[i][1] - cur_r[1]],
+            e_tot_r[i],
+        );
+        r_l_vec[i] = r_l;
+        r_r_vec[i] = r_r;
+        let el2 = e_tot_l[i][0] * e_tot_l[i][0] + e_tot_l[i][1] * e_tot_l[i][1];
+        let er2 = e_tot_r[i][0] * e_tot_r[i][0] + e_tot_r[i][1] * e_tot_r[i][1];
+        let w_eff = weights[i].max(1.0e-12) * (0.5 * (el2 + er2)).min(4.0);
+        w_res[i] = w_eff;
+        energy_l += w_eff * (r_l[0] * r_l[0] + r_l[1] * r_l[1]);
+        energy_r += w_eff * (r_r[0] * r_r[0] + r_r[1] * r_r[1]);
     }
+    let r_dom = if energy_r > energy_l * 1.1 {
+        &r_r_vec
+    } else {
+        &r_l_vec
+    };
     let n_new_lm = lm_range.len();
-    let poles = relocate_poles_vector_fitting(freqs, &res_causal, &w_reloc, sr, n_new_lm, 3);
+    let poles = relocate_poles_vector_fitting(freqs, r_dom, &w_res, sr, n_new_lm, 6);
     let m_act = poles.len().min(n_new_lm);
 
     // 4. Solve exact linear WLS for delta_L_modal (2*m_act cols) + delta_T_dense (td_range cols)
@@ -259,20 +327,27 @@ pub(super) fn fit_incremental_acoustic_tier_delta(
         }
     }
 
+    let td_lag_start = td_range.start + 1;
     let wl = solve_residual_cholesky_1ch(
         &basis_base,
+        2 * m_act,
+        td_lag_start,
         &e_tot_l,
         &h_cab_prev_l,
         &spec.h_l,
         weights,
+        sr,
         ridge_rel,
     )?;
     let wr = solve_residual_cholesky_1ch(
         &basis_base,
+        2 * m_act,
+        td_lag_start,
         &e_tot_r,
         &h_cab_prev_r,
         &spec.h_r,
         weights,
+        sr,
         ridge_rel,
     )?;
 
@@ -376,18 +451,24 @@ pub(super) fn fit_incremental_acoustic_tier_delta(
         }
         let wl2 = solve_residual_cholesky_1ch(
             &basis_base,
+            2 * m_act,
+            td_lag_start,
             &e_tot_l,
             &h_cab_prev_l,
             &spec.h_l,
             weights,
+            sr,
             ridge_rel,
         )?;
         let wr2 = solve_residual_cholesky_1ch(
             &basis_base,
+            2 * m_act,
+            td_lag_start,
             &e_tot_r,
             &h_cab_prev_r,
             &spec.h_r,
             weights,
+            sr,
             ridge_rel,
         )?;
         for j in 0..m_act {
@@ -403,9 +484,14 @@ pub(super) fn fit_incremental_acoustic_tier_delta(
         }
     }
 
-    // 5. If new ER taps were unlocked, run 1 quick linear polish of their gains against the updated
-    //    cumulative H_cab_new so cabinet + ER residual updates stay tightly coupled.
-    if !new_er.is_empty() {
+    // 5. Refine newly unlocked ER taps against the updated cumulative `H_cab_cur` and fill any
+    //    unused slots in `er_range` with additive residual gain deltas at the highest-energy
+    //    locked ER delays (`Arena 0..t-1` untouched, 0-ULP invariance).
+    let has_any_er = !new_er.is_empty()
+        || locked_base.t_sparse_er[..prev_er]
+            .iter()
+            .any(|t| t.delay_samples_48k > 0.0 && (t.gain_l != 0.0 || t.gain_r != 0.0));
+    if has_any_er {
         let cur_td = SonaV5ModelF64::tier_t_dense_taps(tier);
         let cur_lm = SonaV5ModelF64::tier_l_modal_count(tier);
         let (td_cur_l, td_cur_r) = eval_t_dense_at_freqs(
@@ -427,17 +513,80 @@ pub(super) fn fit_incremental_acoustic_tier_delta(
                 td_cur_r[i][1] + lm_cur_r[i][1],
             ];
         }
-        solve_new_er_gains_wls(
-            &mut new_er,
-            &h_cab_cur_l,
-            &h_cab_cur_r,
-            &e_prev_l,
-            &e_prev_r,
-            spec,
-            ridge_rel,
-        )?;
-        for (idx, tap) in new_er.iter().enumerate() {
-            model.t_sparse_er[er_range.start + idx] = *tap;
+        // Re-refine damping + gains on newly unlocked taps against the updated `H_cab_cur`.
+        if !new_er.is_empty() {
+            let mut h_er_tgt_l = vec![[0.0_f64; 2]; n_bins];
+            let mut h_er_tgt_r = vec![[0.0_f64; 2]; n_bins];
+            for i in 0..n_bins {
+                let p_l = cmul(h_cab_cur_l[i], er_prev_l[i]);
+                let p_r = cmul(h_cab_cur_r[i], er_prev_r[i]);
+                h_er_tgt_l[i] = [spec.h_l[i][0] - p_l[0], spec.h_l[i][1] - p_l[1]];
+                h_er_tgt_r[i] = [spec.h_r[i][0] - p_r[0], spec.h_r[i][1] - p_r[1]];
+            }
+            refine_sparse_er_damping_and_gains(
+                &mut new_er,
+                &SparseErErbCtx {
+                    freqs_hz: freqs,
+                    h_cab_l: &h_cab_cur_l,
+                    h_cab_r: &h_cab_cur_r,
+                    h_bla_l: &h_er_tgt_l,
+                    h_bla_r: &h_er_tgt_r,
+                    weights,
+                    sample_rate_hz: sr,
+                    ridge_rel,
+                },
+            )?;
+        }
+        // Fill remaining unused `er_range` slots with additive residual gain deltas at locked delays.
+        let mut residual_er = new_er;
+        let rem_slots = er_range.len().saturating_sub(residual_er.len());
+        if rem_slots > 0 && prev_er > 0 {
+            let mut locked_unique: Vec<(f64, SparseErTapF64)> = Vec::new();
+            for tap in &locked_base.t_sparse_er[..prev_er] {
+                if tap.delay_samples_48k <= 0.0 || (tap.gain_l == 0.0 && tap.gain_r == 0.0) {
+                    continue;
+                }
+                let e = tap.gain_l * tap.gain_l + tap.gain_r * tap.gain_r;
+                if !locked_unique
+                    .iter()
+                    .any(|(_, u)| (u.delay_samples_48k - tap.delay_samples_48k).abs() < 2.0)
+                    && !residual_er
+                        .iter()
+                        .any(|u| (u.delay_samples_48k - tap.delay_samples_48k).abs() < 2.0)
+                {
+                    locked_unique.push((e, *tap));
+                }
+            }
+            locked_unique.sort_by(|a, b| b.0.total_cmp(&a.0));
+            for (_, tap) in locked_unique.into_iter().take(rem_slots) {
+                residual_er.push(SparseErTapF64 {
+                    delay_samples_48k: tap.delay_samples_48k,
+                    gain_l: 0.0,
+                    gain_r: 0.0,
+                    damp_log2_fc_hz: tap.damp_log2_fc_hz,
+                });
+            }
+        }
+        if !residual_er.is_empty() {
+            solve_new_er_gains_wls(
+                &mut residual_er,
+                &h_cab_cur_l,
+                &h_cab_cur_r,
+                &e_prev_l,
+                &e_prev_r,
+                spec,
+                ridge_rel,
+            )?;
+            for slot in er_range.clone() {
+                model.t_sparse_er[slot] = SparseErTapF64::default();
+            }
+            let mut out_idx = er_range.start;
+            for tap in residual_er {
+                if tap.gain_l.abs().max(tap.gain_r.abs()) >= 1.0e-4 && out_idx < er_range.end {
+                    model.t_sparse_er[out_idx] = tap;
+                    out_idx += 1;
+                }
+            }
         }
     }
 
@@ -445,134 +594,10 @@ pub(super) fn fit_incremental_acoustic_tier_delta(
     Ok(())
 }
 
-fn solve_residual_cholesky_1ch(
-    basis_base: &[Vec<[f64; 2]>],
-    e_tot: &[[f64; 2]],
-    h_cab_prev: &[[f64; 2]],
-    h_target: &[[f64; 2]],
-    weights: &[f64],
-    ridge_rel: f64,
-) -> Result<Vec<f64>, TrainError> {
-    let dim = basis_base.len();
-    let n_bins = weights.len();
-    let mut cols: Vec<Vec<[f64; 2]>> = Vec::with_capacity(dim);
-    for b in basis_base {
-        let mut col = vec![[0.0_f64; 2]; n_bins];
-        for i in 0..n_bins {
-            col[i] = cmul(b[i], e_tot[i]);
-        }
-        cols.push(col);
-    }
-    let mut res = vec![[0.0_f64; 2]; n_bins];
-    for i in 0..n_bins {
-        let cur = cmul(h_cab_prev[i], e_tot[i]);
-        res[i] = [h_target[i][0] - cur[0], h_target[i][1] - cur[1]];
-    }
-
-    let mut gram = vec![0.0_f64; uplo_u_packed_len(dim)];
-    let mut rhs = vec![0.0_f64; dim];
-    for c in 0..dim {
-        let mut r_acc = 0.0_f64;
-        for i in 0..n_bins {
-            let w = weights[i];
-            r_acc += w * (cols[c][i][0] * res[i][0] + cols[c][i][1] * res[i][1]);
-        }
-        rhs[c] = r_acc;
-        let col_off = uplo_u_index(0, c);
-        for r in 0..=c {
-            let mut acc = 0.0_f64;
-            for i in 0..n_bins {
-                let w = weights[i];
-                acc += w * (cols[r][i][0] * cols[c][i][0] + cols[r][i][1] * cols[c][i][1]);
-            }
-            gram[col_off + r] = acc;
-        }
-    }
-    let mut dmax = 0.0_f64;
-    for c in 0..dim {
-        dmax = dmax.max(gram[uplo_u_index(c, c)]);
-    }
-    let ridge = (dmax * ridge_rel.max(1.0e-8)).max(1.0e-12);
-    solve_uplo_u_cholesky(&gram, &rhs, ridge)
-}
-
-fn solve_new_er_gains_wls(
-    taps: &mut [SparseErTapF64],
-    h_cab_l: &[[f64; 2]],
-    h_cab_r: &[[f64; 2]],
-    e_prev_l: &[[f64; 2]],
-    e_prev_r: &[[f64; 2]],
-    spec: &ErbSpectrum2048,
-    ridge_rel: f64,
-) -> Result<(), TrainError> {
-    let m = taps.len();
-    if m == 0 {
-        return Ok(());
-    }
-    let sr = spec.sample_rate_hz;
-    let freqs = &spec.freqs_hz;
-    let n_bins = freqs.len();
-    let mut unit_cols = Vec::with_capacity(m);
-    for tap in taps.iter() {
-        let mut unit = *tap;
-        unit.gain_l = 1.0;
-        unit.gain_r = 1.0;
-        let (u_l, _) = eval_sparse_er_at_freqs(&[unit], freqs, sr);
-        unit_cols.push(u_l);
-    }
-
-    let solve_1ch = |h_cab: &[[f64; 2]],
-                     e_prev: &[[f64; 2]],
-                     h_tgt: &[[f64; 2]]|
-     -> Result<Vec<f64>, TrainError> {
-        let mut gram = vec![0.0_f64; uplo_u_packed_len(m)];
-        let mut rhs = vec![0.0_f64; m];
-        let mut cols = vec![vec![[0.0_f64; 2]; n_bins]; m];
-        for j in 0..m {
-            for i in 0..n_bins {
-                cols[j][i] = cmul(h_cab[i], unit_cols[j][i]);
-            }
-        }
-        for c in 0..m {
-            let mut r_acc = 0.0_f64;
-            for i in 0..n_bins {
-                let cur = cmul(h_cab[i], e_prev[i]);
-                let res = [h_tgt[i][0] - cur[0], h_tgt[i][1] - cur[1]];
-                r_acc += spec.weights[i] * (cols[c][i][0] * res[0] + cols[c][i][1] * res[1]);
-            }
-            rhs[c] = r_acc;
-            let off = uplo_u_index(0, c);
-            for r in 0..=c {
-                let mut acc = 0.0_f64;
-                for i in 0..n_bins {
-                    acc += spec.weights[i]
-                        * (cols[r][i][0] * cols[c][i][0] + cols[r][i][1] * cols[c][i][1]);
-                }
-                gram[off + r] = acc;
-            }
-        }
-        let mut dmax = 0.0_f64;
-        for c in 0..m {
-            dmax = dmax.max(gram[uplo_u_index(c, c)]);
-        }
-        let ridge = (dmax * ridge_rel.max(1.0e-7)).max(1.0e-12);
-        solve_uplo_u_cholesky(&gram, &rhs, ridge)
-    };
-
-    let gl = solve_1ch(h_cab_l, e_prev_l, &spec.h_l)?;
-    let gr = solve_1ch(h_cab_r, e_prev_r, &spec.h_r)?;
-    for (j, tap) in taps.iter_mut().enumerate() {
-        tap.gain_l = gl[j].clamp(-4.0, 4.0);
-        tap.gain_r = gr[j].clamp(-4.0, 4.0);
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use crate::solver::vector_fit::{
-        ErbVectorFitConfig, NUM_ERB_VF_BINS, build_erb_frequency_grid,
-        eval_acoustic_transfer_at_bins, fit_acoustic_erb_vector_fit,
+        ErbVectorFitConfig, NUM_ERB_VF_BINS, build_erb_frequency_grid, fit_acoustic_erb_vector_fit,
     };
 
     use super::*;
@@ -644,128 +669,107 @@ mod tests {
             er_pool.push(tap);
         }
 
-        let (hl, hr) = eval_acoustic_transfer_at_bins(
-            &target.t_dense_l[..32],
-            &target.t_dense_r[..32],
-            &target.l_modal[..16],
-            &target.t_sparse_er[..10],
-            &freqs,
-            sr,
-        );
-        let spec = ErbSpectrum2048 {
-            sample_rate_hz: sr,
-            freqs_hz: freqs.clone(),
-            h_l: hl.clone(),
-            h_r: hr.clone(),
-            weights: vec![1.0; freqs.len()],
-            ir_l: Vec::new(),
-            ir_r: Vec::new(),
-        };
-
-        // Stage 0 (Lite) + Stage 1 (Full) acoustic prefix: fit 16 energy-ranked modes + 32 T_dense
-        // jointly on the ER-deconvolved cabinet so t_dense[0..32] never absorbs unmodeled modes;
-        // Arena 0 locks modes 0..8 + ER 0..8, Full unlocks modes 8..16 + ER 8..10, and Pro/Ultra
-        // constructively boost residual deltas on top of locked Arena 0..1!
-        let (er_all_l, er_all_r) = eval_sparse_er_at_freqs(&er_pool, &freqs, sr);
-        let mut h_cab_clean_l = vec![[0.0_f64; 2]; freqs.len()];
-        let mut h_cab_clean_r = vec![[0.0_f64; 2]; freqs.len()];
-        for i in 0..freqs.len() {
-            h_cab_clean_l[i] = cdiv(hl[i], [1.0 + er_all_l[i][0], er_all_l[i][1]]);
-            h_cab_clean_r[i] = cdiv(hr[i], [1.0 + er_all_r[i][0], er_all_r[i][1]]);
-        }
-        let spec_clean_cab = ErbSpectrum2048 {
-            sample_rate_hz: sr,
-            freqs_hz: freqs.clone(),
-            h_l: h_cab_clean_l,
-            h_r: h_cab_clean_r,
-            weights: vec![1.0; freqs.len()],
-            ir_l: Vec::new(),
-            ir_r: Vec::new(),
-        };
-        let mut model = SonaV5ModelF64::new(sr);
-        let fit16 = fit_acoustic_erb_vector_fit(
-            &spec_clean_cab,
-            &ErbVectorFitConfig {
-                num_l_modal: 16,
-                num_t_dense: 32,
-                max_sparse_er: 0,
-                ..ErbVectorFitConfig::default()
-            },
-        )
-        .unwrap();
-        // Lock Arena 0 (Lite): t_dense[0..32], l_modal[0..8], t_sparse_er[0..8].
-        for i in 0..32 {
-            model.t_dense_l[i] = fit16.t_dense_l[i];
-            model.t_dense_r[i] = fit16.t_dense_r[i];
-        }
-        for i in 0..8 {
-            model.l_modal[i] = fit16.l_modal[i];
-            model.t_sparse_er[i] = er_pool[i];
-        }
-
-        let eval_err_db = |m: &SonaV5ModelF64, tier: Tier| -> f64 {
-            let td = SonaV5ModelF64::tier_t_dense_taps(tier);
-            let lm = SonaV5ModelF64::tier_l_modal_count(tier);
-            let er = SonaV5ModelF64::tier_t_sparse_er_count(tier);
-            let (fl, fr) = eval_acoustic_transfer_at_bins(
-                &m.t_dense_l[..td],
-                &m.t_dense_r[..td],
-                &m.l_modal[..lm],
-                &m.t_sparse_er[..er],
+        // True sequential constructive [8 -> +8 -> +8 -> +8] residual fit (zero joint-16 truncation!):
+        // Fit Arena 0 (Lite: 8 L_modal, 32 T_dense, 8 ER) FIRST, lock it, then fit Full, Pro, Ultra
+        // sequentially on the locked lower-tier residual — testing both unity and sub-unity g_0 = 0.20!
+        for g0_test in [[1.0_f64, 1.0_f64], [0.20_f64, 0.20_f64]] {
+            let (hl_g, hr_g) = eval_acoustic_transfer_with_g0_at_bins(
+                g0_test,
+                &target.t_dense_l[..32],
+                &target.t_dense_r[..32],
+                &target.l_modal[..16],
+                &target.t_sparse_er[..10],
                 &freqs,
                 sr,
             );
-            let mut num = 0.0_f64;
-            let mut den = 0.0_f64;
+            let spec_g = ErbSpectrum2048 {
+                sample_rate_hz: sr,
+                freqs_hz: freqs.clone(),
+                h_l: hl_g.clone(),
+                h_r: hr_g.clone(),
+                weights: vec![1.0; freqs.len()],
+                ir_l: Vec::new(),
+                ir_r: Vec::new(),
+            };
+            let (er_all_l, er_all_r) = eval_sparse_er_at_freqs(&er_pool, &freqs, sr);
+            let mut h_cab_clean_l = vec![[0.0_f64; 2]; freqs.len()];
+            let mut h_cab_clean_r = vec![[0.0_f64; 2]; freqs.len()];
             for i in 0..freqs.len() {
-                let dl0 = fl[i][0] - hl[i][0];
-                let dl1 = fl[i][1] - hl[i][1];
-                let dr0 = fr[i][0] - hr[i][0];
-                let dr1 = fr[i][1] - hr[i][1];
-                num += dl0 * dl0 + dl1 * dl1 + dr0 * dr0 + dr1 * dr1;
-                den += hl[i][0] * hl[i][0]
-                    + hl[i][1] * hl[i][1]
-                    + hr[i][0] * hr[i][0]
-                    + hr[i][1] * hr[i][1];
+                h_cab_clean_l[i] = cdiv(hl_g[i], [1.0 + er_all_l[i][0], er_all_l[i][1]]);
+                h_cab_clean_r[i] = cdiv(hr_g[i], [1.0 + er_all_r[i][0], er_all_r[i][1]]);
             }
-            10.0 * (num / den.max(1.0e-18)).max(1.0e-15).log10()
-        };
+            let spec_clean_cab = ErbSpectrum2048 {
+                sample_rate_hz: sr,
+                freqs_hz: freqs.clone(),
+                h_l: h_cab_clean_l,
+                h_r: h_cab_clean_r,
+                weights: vec![1.0; freqs.len()],
+                ir_l: Vec::new(),
+                ir_r: Vec::new(),
+            };
+            let mut model = SonaV5ModelF64::new(sr);
+            let fit_lite = fit_acoustic_erb_vector_fit(
+                &spec_clean_cab,
+                &ErbVectorFitConfig {
+                    num_l_modal: 8,
+                    num_t_dense: 32,
+                    max_sparse_er: 0,
+                    ..ErbVectorFitConfig::default()
+                },
+            )
+            .unwrap();
+            assert!(fit_lite.g0_factorizable);
+            for i in 0..32 {
+                model.t_dense_l[i] = fit_lite.t_dense_l[i];
+                model.t_dense_r[i] = fit_lite.t_dense_r[i];
+            }
+            for i in 0..8 {
+                model.l_modal[i] = fit_lite.l_modal[i];
+                model.t_sparse_er[i] = er_pool[i];
+            }
+            let g0_fit = fit_lite.g0_lr;
+            let e_lite = eval_acoustic_complex_err_db(&model, Tier::Lite, &spec_g, g0_fit);
+            let base_lite = model.clone();
+            fit_incremental_acoustic_tier_delta(
+                &mut model,
+                &base_lite,
+                Tier::Full,
+                &spec_g,
+                g0_fit,
+                &er_pool,
+                1e-7,
+            )
+            .unwrap();
+            let e_full = eval_acoustic_complex_err_db(&model, Tier::Full, &spec_g, g0_fit);
+            let base_full = model.clone();
+            fit_incremental_acoustic_tier_delta(
+                &mut model,
+                &base_full,
+                Tier::Pro,
+                &spec_g,
+                g0_fit,
+                &er_pool,
+                1e-7,
+            )
+            .unwrap();
+            let e_pro = eval_acoustic_complex_err_db(&model, Tier::Pro, &spec_g, g0_fit);
+            let base_pro = model.clone();
+            fit_incremental_acoustic_tier_delta(
+                &mut model,
+                &base_pro,
+                Tier::Ultra,
+                &spec_g,
+                g0_fit,
+                &er_pool,
+                1e-7,
+            )
+            .unwrap();
+            let e_ultra = eval_acoustic_complex_err_db(&model, Tier::Ultra, &spec_g, g0_fit);
 
-        let e_lite = eval_err_db(&model, Tier::Lite);
-        // Full unlocks fit16 modes 8..16 + ER 8..10 (leaving Arena 0 strictly frozen!).
-        for i in 8..16 {
-            model.l_modal[i] = fit16.l_modal[i];
+            assert!(
+                e_ultra <= -50.0 && e_ultra <= e_pro && e_pro <= e_full && e_full < e_lite,
+                "Sequential [8,+8,+8,+8] g0={g0_test:?} fit_g0={g0_fit:?} did not converge monotonically <= -50 dB: Lite={e_lite:.2} Full={e_full:.2} Pro={e_pro:.2} Ultra={e_ultra:.2}"
+            );
         }
-        for i in 8..er_pool.len().min(16) {
-            model.t_sparse_er[i] = er_pool[i];
-        }
-        let e_full = eval_err_db(&model, Tier::Full);
-        let base_full = model.clone();
-        fit_incremental_acoustic_tier_delta(
-            &mut model,
-            &base_full,
-            Tier::Pro,
-            &spec,
-            &er_pool,
-            1e-7,
-        )
-        .unwrap();
-        let e_pro = eval_err_db(&model, Tier::Pro);
-        let base_pro = model.clone();
-        fit_incremental_acoustic_tier_delta(
-            &mut model,
-            &base_pro,
-            Tier::Ultra,
-            &spec,
-            &er_pool,
-            1e-7,
-        )
-        .unwrap();
-        let e_ultra = eval_err_db(&model, Tier::Ultra);
-
-        assert!(
-            e_ultra <= -50.0 && e_ultra <= e_pro && e_pro <= e_full && e_full < e_lite,
-            "Constructive acoustic tiers did not converge monotonically <= -50 dB: Lite={e_lite:.2} Full={e_full:.2} Pro={e_pro:.2} Ultra={e_ultra:.2}"
-        );
     }
 }
