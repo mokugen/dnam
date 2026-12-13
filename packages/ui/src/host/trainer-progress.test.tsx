@@ -118,6 +118,8 @@ describe("256 B DNPR trainer progress reader & seqlock", () => {
     expect(parsed?.dynEnvDb).toBeCloseTo(0.018, 4);
     expect(parsed?.kautzPoles[0]?.rU8).toBe(sample.kautzPoles[0]?.rU8);
     expect(parsed?.kautzPoles[15]?.fU8).toBe(sample.kautzPoles[15]?.fU8);
+    expect(parsed?.modalPolesQ8?.[0]?.rU8).toBe(sample.kautzPoles[0]?.rU8);
+    expect(parsed?.modalPolesQ8?.[15]?.fU8).toBe(sample.kautzPoles[15]?.fU8);
     expect(parsed?.tierPhaseLockDb[2]).toBeCloseTo(-26.4, 3);
     expect(Number.isNaN(parsed?.tierPhaseLockDb[3] ?? 0)).toBe(true);
   });

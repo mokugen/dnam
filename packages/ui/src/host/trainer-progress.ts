@@ -31,6 +31,9 @@ export const WORD_LTAS_ERR_WORDS = 32 / 4;
 export const WORD_LTAS_ERR = WORD_MODEL_WAVE + WORD_MODEL_WAVE_WORDS;
 export const WORD_KAUTZ_POLES_WORDS = 16 / 2;
 export const WORD_KAUTZ_POLES = WORD_LTAS_ERR + WORD_LTAS_ERR_WORDS;
+/** Word offset (`56..63`) for `modal_poles_q8[16]` (`L_modal` 16-pole distribution, 2 poles/word). */
+export const WORD_MODAL_POLES_WORDS = WORD_KAUTZ_POLES_WORDS;
+export const WORD_MODAL_POLES = WORD_KAUTZ_POLES;
 
 /** Total `u32` words in the `DNPR` wire frame (`64`). */
 export const PROGRESS_WIRE_WORDS = WORD_KAUTZ_POLES + WORD_KAUTZ_POLES_WORDS;
@@ -52,12 +55,14 @@ export type TrainingPhaseName =
   | "completed"
   | "failed";
 
-export interface KautzPolePoint {
+export interface ModalPolePoint {
   readonly rU8: number;
   readonly fU8: number;
   readonly radius: number;
   readonly freqHz: number;
 }
+
+export type KautzPolePoint = ModalPolePoint;
 
 export interface TrainerProgressFrame {
   readonly seq: number;
@@ -89,7 +94,9 @@ export interface TrainerProgressFrame {
   readonly ltasErrorQ20: readonly number[];
   /** `32`-slot ERBlet spectral deviation in decibels (`ltasErrorQ20 * 0.05`). */
   readonly ltasErrorDb: readonly number[];
-  /** `16` shared Kautz pole positions decoded from normalized quantization bytes. */
+  /** `16` SONA v5.0 `L_modal` pole positions decoded from `modal_poles_q8[16]`. */
+  readonly modalPolesQ8?: readonly ModalPolePoint[] | undefined;
+  /** Backwards-compatible alias for `modalPolesQ8`. */
   readonly kautzPoles: readonly KautzPolePoint[];
 }
 
@@ -97,7 +104,8 @@ export interface TrainerProgressFrame {
 export const DNPR_TELEMETRY_LABELS = {
   phaseLockDb: "Phase Lock",
   ltasMaxDb: "Spectral Balance",
-  erbletResidual32: "32-Band ERBlet Residual",
+  erbletResidual32: "32-Band Q20 i8 ERBlet Residual",
+  modalPolesQ8: "L_modal 16-Pole Resonance Map",
 } as const;
 
 /** Reads per-tier `phaseLockDb` (`Dyn_env` fallback when incoherent) from `WORD_TIER_PHASE_LOCK`. */
@@ -258,6 +266,7 @@ export function parseTrainerProgressWords(words: ArrayLike<number>): TrainerProg
   const tgtWave = unpackSignedWave(words, WORD_TARGET_WAVE, WORD_TARGET_WAVE_WORDS);
   const mdlWave = unpackSignedWave(words, WORD_MODEL_WAVE, WORD_MODEL_WAVE_WORDS);
   const ltasRaw = unpackSignedWave(words, WORD_LTAS_ERR, WORD_LTAS_ERR_WORDS);
+  const decodedPoles = unpackKautzPoles(words);
 
   return {
     seq,
@@ -281,7 +290,8 @@ export function parseTrainerProgressWords(words: ArrayLike<number>): TrainerProg
     modelWaveI8: mdlWave.i8Values,
     ltasErrorQ20: ltasRaw.i8Values,
     ltasErrorDb: ltasRaw.i8Values.map((q) => q * 0.05),
-    kautzPoles: unpackKautzPoles(words),
+    modalPolesQ8: decodedPoles,
+    kautzPoles: decodedPoles,
   };
 }
 
@@ -338,14 +348,15 @@ export function encodeTrainerProgressBytes(frame: TrainerProgressFrame): Uint8Ar
   packI8ToWords(mdlI8, WORD_MODEL_WAVE, WORD_MODEL_WAVE_WORDS, words);
   packI8ToWords(ltasI8, WORD_LTAS_ERR, WORD_LTAS_ERR_WORDS, words);
 
-  for (let i = 0; i < WORD_KAUTZ_POLES_WORDS; i += 1) {
-    const p0 = frame.kautzPoles[2 * i];
-    const p1 = frame.kautzPoles[2 * i + 1];
+  const modalPoles = frame.modalPolesQ8 ?? frame.kautzPoles;
+  for (let i = 0; i < WORD_MODAL_POLES_WORDS; i += 1) {
+    const p0 = modalPoles[2 * i];
+    const p1 = modalPoles[2 * i + 1];
     const r0 = (p0?.rU8 ?? 0) & 0xff;
     const f0 = (p0?.fU8 ?? 0) & 0xff;
     const r1 = (p1?.rU8 ?? 0) & 0xff;
     const f1 = (p1?.fU8 ?? 0) & 0xff;
-    words[WORD_KAUTZ_POLES + i] = (r0 | (f0 << 8) | (r1 << 16) | (f1 << 24)) >>> 0;
+    words[WORD_MODAL_POLES + i] = (r0 | (f0 << 8) | (r1 << 16) | (f1 << 24)) >>> 0;
   }
 
   const out = new Uint8Array(PROGRESS_WIRE_BYTES);

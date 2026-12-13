@@ -2,7 +2,12 @@ import { describe, expect, it, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 import { DnamAudioHostProvider, useDnamAudioHost } from "./context.js";
-import type { DnamTrainerTelemetrySnapshot } from "./types.js";
+import {
+  computeSonaV5PdcSamples,
+  type DnamTrainerTelemetrySnapshot,
+  describeSonaV5FidelityChain,
+  SONA_V5_TIER_CAPABILITIES,
+} from "./types.js";
 import { WebAudioWorkletHost } from "./web_worklet_host.js";
 
 function HostProbe() {
@@ -43,13 +48,34 @@ describe("WebAudioWorkletHost and DnamAudioHostProvider", () => {
     expect(host.getTier()).toBe("full");
     expect(host.getMaxSupportedTier()).toBe("ultra");
     expect(host.getOfflineBounce()).toBe(false);
+    expect(host.getRenderMode()).toBe("live");
+    expect(host.getTelemetry().latencySamples).toBe(20);
     expect(host.getMaximizeTierOnBounce()).toBe(true);
+    expect(SONA_V5_TIER_CAPABILITIES.lite.strips).toBe(1);
+    expect(SONA_V5_TIER_CAPABILITIES.full.strips).toBe(2);
+    expect(SONA_V5_TIER_CAPABILITIES.pro.strips).toBe(4);
+    expect(SONA_V5_TIER_CAPABILITIES.ultra.strips).toBe(8);
+    expect(computeSonaV5PdcSamples(48_000, "live")).toBe(20);
+    expect(computeSonaV5PdcSamples(48_000, "master")).toBe(38);
+    expect(computeSonaV5PdcSamples(192_000, "live")).toBe(20);
+    expect(computeSonaV5PdcSamples(192_000, "master")).toBe(32);
+    expect(computeSonaV5PdcSamples(384_000, "live")).toBe(3);
+    expect(computeSonaV5PdcSamples(384_000, "master")).toBe(3);
+    expect(describeSonaV5FidelityChain(48_000, "live")).toContain("HB31_LIVE");
+    expect(describeSonaV5FidelityChain(48_000, "master")).toContain("DECIM63_MASTER");
+    expect(describeSonaV5FidelityChain(192_000, "live")).toContain("DECIM47_LIVE");
+    expect(describeSonaV5FidelityChain(384_000, "live")).toContain("352.8/384 kHz");
 
     host.setMaxSupportedTier("pro");
     host.setTier("ultra");
     expect(host.getTier()).toBe("pro");
     host.setOfflineBounce(true);
+    expect(host.getRenderMode()).toBe("master");
+    expect(host.getTelemetry().latencySamples).toBe(38);
     expect(host.getTelemetry().effectiveTier).toBe("pro");
+    host.setRenderMode("live");
+    expect(host.getOfflineBounce()).toBe(false);
+    expect(host.getTelemetry().latencySamples).toBe(20);
     host.setMaximizeTierOnBounce(false);
     expect(host.getMaximizeTierOnBounce()).toBe(false);
 

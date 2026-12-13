@@ -1,5 +1,10 @@
-import { Cpu, ShieldAlert, ShieldCheck } from "lucide-react";
-import type { DnamBackendAcceleration } from "../../host/types.js";
+import { Cpu, ShieldAlert, ShieldCheck, Waves } from "lucide-react";
+import {
+  computeSonaV5PdcSamples,
+  type DnamBackendAcceleration,
+  type DnamRenderMode,
+  describeSonaV5FidelityChain,
+} from "../../host/types.js";
 import { Badge } from "../base/badge.js";
 
 export interface AccelerationBadgeProps {
@@ -57,6 +62,29 @@ export function StabilityAuditBadge({
         {allSafe
           ? `3-Phase Audit Verified (r_pole=${maxPoleRadius.toFixed(4)})`
           : `Trust Region Active (R²=${mahalanobisR2.toFixed(2)})`}
+      </span>
+    </Badge>
+  );
+}
+
+export interface FidelityModeBadgeProps {
+  readonly sampleRateHz: number;
+  readonly renderMode: DnamRenderMode;
+  readonly latencySamples?: number | undefined;
+}
+
+export function FidelityModeBadge({
+  sampleRateHz,
+  renderMode,
+  latencySamples,
+}: FidelityModeBadgeProps) {
+  const pdc = latencySamples ?? computeSonaV5PdcSamples(sampleRateHz, renderMode);
+  const chainLabel = describeSonaV5FidelityChain(sampleRateHz, renderMode);
+  return (
+    <Badge data-testid="fidelity-mode-badge" variant={renderMode === "master" ? "core1" : "core2"}>
+      <Waves className="size-3" />
+      <span>
+        {chainLabel} · PDC {pdc}
       </span>
     </Badge>
   );

@@ -1,5 +1,9 @@
 import { Activity, Gauge, Radio } from "lucide-react";
-import type { DnamTelemetrySnapshot } from "../../host/types.js";
+import {
+  computeSonaV5PdcSamples,
+  type DnamTelemetrySnapshot,
+  SONA_V5_TIER_CAPABILITIES,
+} from "../../host/types.js";
 import { clampNumber, formatDecibels } from "../../lib/utils.js";
 import { Card, CardContent, CardHeader, CardTitle } from "../base/card.js";
 import { Progress } from "../base/progress.js";
@@ -17,16 +21,22 @@ export function SonaRealtimeTelemetry({ telemetry }: SonaRealtimeTelemetryProps)
   const inRPct = dbToMeterPercent(telemetry.inputRmsDbR);
   const outLPct = dbToMeterPercent(telemetry.outputRmsDbL);
   const outRPct = dbToMeterPercent(telemetry.outputRmsDbR);
+  const effectiveTier = telemetry.effectiveTier ?? telemetry.activeTier ?? "full";
+  const caps = SONA_V5_TIER_CAPABILITIES[effectiveTier];
+  const renderMode = telemetry.renderMode ?? (telemetry.offlineBounce ? "master" : "live");
+  const pdc =
+    telemetry.latencySamples ?? computeSonaV5PdcSamples(telemetry.sampleRateHz, renderMode);
 
   return (
     <Card data-testid="sona-realtime-telemetry">
       <CardHeader className="flex flex-row items-center justify-between py-2.5">
         <div className="flex items-center gap-2">
           <Activity className="size-4 text-cyan-400" />
-          <CardTitle>SONA v4.0 Real-Time Telemetry</CardTitle>
+          <CardTitle>SONA v5.0 Real-Time Telemetry</CardTitle>
         </div>
         <span className="font-mono text-xs text-slate-400">
-          {telemetry.sampleRateHz / 1000} kHz Audio / {telemetry.controlRateHz / 1000} kHz Control
+          {caps.label} ({caps.strips} {caps.strips === 1 ? "strip" : "strips"}) · PDC {pdc} smp ·{" "}
+          {telemetry.sampleRateHz / 1000} kHz / {telemetry.controlRateHz / 1000} kHz
         </span>
       </CardHeader>
 

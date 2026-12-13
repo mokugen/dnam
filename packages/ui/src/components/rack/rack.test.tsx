@@ -11,7 +11,7 @@ import { dbToMeterPercent } from "./SonaRealtimeTelemetry.js";
 const SAMPLE_MODEL: DnamPluginRackModel = {
   modelId: "SLO100_Lead",
   title: "Soldano SLO-100 Overdrive",
-  subtitle: "SONA v4.0 AlgADAA1 + Log-Polar ParaLRU + Op-T Transport",
+  subtitle: "SONA v5.0 PolyADAA1 + ParaLRU + Op-T Transport",
   parameters: [
     {
       id: "gain",
@@ -67,7 +67,10 @@ describe("DnamPluginRack and SonaRealtimeTelemetry", () => {
     );
 
     await expect.element(page.getByText("Soldano SLO-100 Overdrive")).toBeVisible();
-    await expect.element(page.getByText("SONA v4.0 Real-Time Telemetry")).toBeVisible();
+    await expect.element(page.getByText("SONA v5.0 Real-Time Telemetry")).toBeVisible();
+    await expect
+      .element(page.getByTestId("fidelity-mode-badge"))
+      .toHaveTextContent("Live 2x (HB31_LIVE + DECIM47_LIVE) · PDC 20");
 
     const gainInput = screen.container.querySelector(
       'input[aria-label="Preamp Gain"]',
@@ -78,14 +81,22 @@ describe("DnamPluginRack and SonaRealtimeTelemetry", () => {
     await userEvent.click(page.getByRole("button", { name: "Warm" }));
     expect(host.getSwitchIndex("bright")).toBe(1);
 
-    await userEvent.click(page.getByRole("button", { name: "Pro" }));
+    await userEvent.click(page.getByRole("button", { name: /Pro/ }));
     expect(host.getTier()).toBe("pro");
 
-    await userEvent.click(page.getByRole("button", { name: "Ultra" }));
+    await userEvent.click(page.getByRole("button", { name: /Ultra/ }));
     expect(host.getTier()).toBe("ultra");
 
-    await userEvent.click(page.getByRole("button", { name: "Offline Bounce (4x)" }));
+    await userEvent.click(page.getByRole("button", { name: "Master 4x" }));
     expect(host.getOfflineBounce()).toBe(true);
+    expect(host.getRenderMode()).toBe("master");
+    await expect
+      .element(page.getByTestId("fidelity-mode-badge"))
+      .toHaveTextContent("Master 4x (HB63+23+Box2 + DECIM63_MASTER) · PDC 38");
+
+    await userEvent.click(page.getByRole("button", { name: "Live 2x" }));
+    expect(host.getRenderMode()).toBe("live");
+    expect(host.getOfflineBounce()).toBe(false);
 
     await userEvent.click(page.getByRole("button", { name: "Maximize Tier on Bounce" }));
     expect(host.getMaximizeTierOnBounce()).toBe(false);

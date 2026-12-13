@@ -1,11 +1,21 @@
 import { Sliders } from "lucide-react";
 import { useDnamAudioHost } from "../../host/context.js";
-import { DNAM_MODEL_TIER_LABELS, DNAM_MODEL_TIERS, tierOrderIndex } from "../../host/types.js";
+import {
+  DNAM_MODEL_TIER_LABELS,
+  DNAM_MODEL_TIERS,
+  type DnamRenderMode,
+  SONA_V5_TIER_CAPABILITIES,
+  tierOrderIndex,
+} from "../../host/types.js";
 import { cn } from "../../lib/utils.js";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "../base/card.js";
 import { DiscreteSwitch } from "../controls/DiscreteSwitch.js";
 import { RotaryKnob } from "../controls/RotaryKnob.js";
-import { AccelerationBadge, StabilityAuditBadge } from "../controls/StatusBadges.js";
+import {
+  AccelerationBadge,
+  FidelityModeBadge,
+  StabilityAuditBadge,
+} from "../controls/StatusBadges.js";
 import type { DnamPluginRackModel } from "./models.js";
 import { SonaRealtimeTelemetry } from "./SonaRealtimeTelemetry.js";
 
@@ -20,12 +30,14 @@ export function DnamPluginRack({ model }: DnamPluginRackProps) {
     setParameter,
     setSwitchIndex,
     setTier,
-    setOfflineBounce,
+    setRenderMode,
     setMaximizeTierOnBounce,
   } = useDnamAudioHost();
   const activeTier = telemetry.activeTier ?? host.getTier?.() ?? "full";
   const maxSupportedTier = telemetry.maxSupportedTier ?? host.getMaxSupportedTier?.() ?? "ultra";
   const offlineBounce = telemetry.offlineBounce ?? host.getOfflineBounce?.() ?? false;
+  const renderMode: DnamRenderMode =
+    telemetry.renderMode ?? host.getRenderMode?.() ?? (offlineBounce ? "master" : "live");
   const maximizeTierOnBounce =
     telemetry.maximizeTierOnBounce ?? host.getMaximizeTierOnBounce?.() ?? true;
 
@@ -48,42 +60,65 @@ export function DnamPluginRack({ model }: DnamPluginRackProps) {
               {DNAM_MODEL_TIERS.map((tier) => {
                 const isSelected = activeTier === tier;
                 const isDisabled = tierOrderIndex(tier) > tierOrderIndex(maxSupportedTier);
+                const caps = SONA_V5_TIER_CAPABILITIES[tier];
                 return (
                   <button
                     key={tier}
                     type="button"
                     disabled={isDisabled}
                     aria-pressed={isSelected}
+                    title={`${DNAM_MODEL_TIER_LABELS[tier]}: ${caps.strips} strip${caps.strips === 1 ? "" : "s"}, ${caps.tDenseTaps} early FIR taps, ${caps.lModalBiquads} modal biquads`}
                     onClick={() => {
                       setTier(tier);
                     }}
                     className={cn(
-                      "rounded px-2 py-0.5 font-mono transition",
+                      "inline-flex items-center gap-1 rounded px-2 py-0.5 font-mono transition",
                       isSelected
                         ? "bg-cyan-500/20 text-cyan-200 ring-1 ring-cyan-400/50"
                         : "text-slate-400 hover:text-slate-200 disabled:cursor-not-allowed disabled:opacity-40",
                     )}
                   >
-                    {DNAM_MODEL_TIER_LABELS[tier]}
+                    <span>{DNAM_MODEL_TIER_LABELS[tier]}</span>
+                    <span className="text-xs opacity-75">{caps.strips}S</span>
                   </button>
                 );
               })}
             </fieldset>
-            <button
-              type="button"
-              aria-pressed={offlineBounce}
-              onClick={() => {
-                setOfflineBounce(!offlineBounce);
-              }}
-              className={cn(
-                "rounded border px-2 py-0.5 font-mono text-xs transition",
-                offlineBounce
-                  ? "border-amber-400/60 bg-amber-500/20 text-amber-200"
-                  : "border-slate-800 bg-slate-950/70 text-slate-400 hover:text-slate-200",
-              )}
+            <fieldset
+              aria-label="Render Fidelity Mode"
+              className="inline-flex items-center gap-1 rounded border border-slate-800 bg-slate-950/70 p-0.5 text-xs"
             >
-              Offline Bounce (4x)
-            </button>
+              <button
+                type="button"
+                aria-pressed={renderMode === "live"}
+                onClick={() => {
+                  setRenderMode("live");
+                }}
+                className={cn(
+                  "rounded px-2 py-0.5 font-mono transition",
+                  renderMode === "live"
+                    ? "bg-cyan-500/20 text-cyan-200 ring-1 ring-cyan-400/50"
+                    : "text-slate-400 hover:text-slate-200",
+                )}
+              >
+                Live 2x
+              </button>
+              <button
+                type="button"
+                aria-pressed={renderMode === "master"}
+                onClick={() => {
+                  setRenderMode("master");
+                }}
+                className={cn(
+                  "rounded px-2 py-0.5 font-mono transition",
+                  renderMode === "master"
+                    ? "bg-amber-500/20 text-amber-200 ring-1 ring-amber-400/50"
+                    : "text-slate-400 hover:text-slate-200",
+                )}
+              >
+                Master 4x
+              </button>
+            </fieldset>
             <button
               type="button"
               aria-pressed={maximizeTierOnBounce}
@@ -99,6 +134,11 @@ export function DnamPluginRack({ model }: DnamPluginRackProps) {
             >
               Maximize Tier on Bounce
             </button>
+            <FidelityModeBadge
+              sampleRateHz={telemetry.sampleRateHz}
+              renderMode={renderMode}
+              latencySamples={telemetry.latencySamples}
+            />
             <AccelerationBadge backend={host.backend} />
             <StabilityAuditBadge
               maxPoleRadius={telemetry.maxPoleRadius}

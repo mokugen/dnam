@@ -15,5 +15,5 @@ export default {
   "5. Iterative Resume: Surrogate Delay & STAT": <KroneckerResumeVisualizer />,
   "6. Stability Registry: Mahalanobis Trust Region": <ClampAuditVisualizer />,
   "7. Container: Continuous-Time ZOH Rescaler": <ZohRescalerVisualizer />,
-  "8. Trainer Internals: LTAS & Kautz Telemetry": <TrainerTelemetryVisualizer />,
+  "8. Trainer Internals: Q20 ERBlet & modal_poles_q8[16] Telemetry": <TrainerTelemetryVisualizer />,
 };

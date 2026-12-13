@@ -33,7 +33,7 @@ export default {
       model={{
         modelId: "SLO100_Lead",
         title: "Soldano SLO-100 Overdrive",
-        subtitle: "SONA v4.0 AlgADAA1 + Log-Polar ParaLRU + Op-T Transport",
+        subtitle: "SONA v5.0 PolyADAA1 + ParaLRU + Op-T Transport",
         parameters: [
           {
             id: "gain",
@@ -77,5 +77,5 @@ export default {
       }}
     />
   ),
-  "SONA v4.0 Telemetry Meter": <TelemetryPlayground />,
+  "SONA v5.0 Telemetry Meter": <TelemetryPlayground />,
 };

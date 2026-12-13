@@ -19,7 +19,7 @@ import { OpTTransportVisualizer } from "./OpTTransportVisualizer.js";
 import { ParaLruPoleVisualizer } from "./ParaLruPoleVisualizer.js";
 import { ZohRescalerVisualizer } from "./ZohRescalerVisualizer.js";
 
-describe("SONA v4.0 visualizer mathematical models", () => {
+describe("SONA v5.0 visualizer mathematical models", () => {
   it("computes AlgADAA1, ParaLRU, Op-T, Lobatto, STAT, Trust-Region, and ZOH metrics", () => {
     const adaa = computeAlgAdaaMetrics(4.0, 2000);
     expect(adaa.samplePairWeights).toEqual([0.875, 0.125]);
@@ -56,7 +56,7 @@ describe("SONA v4.0 visualizer mathematical models", () => {
   });
 });
 
-describe("SONA v4.0 interactive visualizer components", () => {
+describe("SONA v5.0 interactive visualizer components", () => {
   it("renders AlgAdaaVisualizer and ParaLruPoleVisualizer and handles slider input", async () => {
     const onDrive = vi.fn();
     const onFreq = vi.fn();

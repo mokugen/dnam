@@ -7,7 +7,12 @@ import {
   useMemo,
   useState,
 } from "react";
-import type { DnamAudioHost, DnamModelTier, DnamTelemetrySnapshot } from "./types.js";
+import type {
+  DnamAudioHost,
+  DnamModelTier,
+  DnamRenderMode,
+  DnamTelemetrySnapshot,
+} from "./types.js";
 import { WebAudioWorkletHost } from "./web_worklet_host.js";
 
 const DnamAudioHostContext = createContext<DnamAudioHost | null>(null);
@@ -32,6 +37,7 @@ export interface UseDnamAudioHostResult {
   readonly setTier: (tier: DnamModelTier) => void;
   readonly setMaxSupportedTier: (tier: DnamModelTier) => void;
   readonly setOfflineBounce: (enabled: boolean) => void;
+  readonly setRenderMode: (mode: DnamRenderMode) => void;
   readonly setMaximizeTierOnBounce: (enabled: boolean) => void;
 }
 
@@ -83,6 +89,17 @@ export function useDnamAudioHost(): UseDnamAudioHostResult {
     [host],
   );
 
+  const setRenderMode = useCallback(
+    (mode: DnamRenderMode) => {
+      if (host.setRenderMode) {
+        host.setRenderMode(mode);
+      } else {
+        host.setOfflineBounce?.(mode === "master");
+      }
+    },
+    [host],
+  );
+
   const setMaximizeTierOnBounce = useCallback(
     (enabled: boolean) => {
       host.setMaximizeTierOnBounce?.(enabled);
@@ -98,6 +115,7 @@ export function useDnamAudioHost(): UseDnamAudioHostResult {
     setTier,
     setMaxSupportedTier,
     setOfflineBounce,
+    setRenderMode,
     setMaximizeTierOnBounce,
   };
 }

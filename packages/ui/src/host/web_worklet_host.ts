@@ -1,9 +1,11 @@
 import { clampNumber } from "../lib/utils.js";
 import {
   clampTierToMaxSupported,
+  computeSonaV5PdcSamples,
   type DnamAudioHost,
   type DnamBackendAcceleration,
   type DnamModelTier,
+  type DnamRenderMode,
   type DnamTelemetrySnapshot,
   type DnamTrainerBackendLabel,
   type DnamTrainerSessionLike,
@@ -25,6 +27,7 @@ export interface WebAudioWorkletHostOptions {
   readonly initialTier?: DnamModelTier | undefined;
   readonly maxSupportedTier?: DnamModelTier | undefined;
   readonly offlineBounce?: boolean | undefined;
+  readonly renderMode?: DnamRenderMode | undefined;
   readonly maximizeTierOnBounce?: boolean | undefined;
   readonly trainerBackend?: DnamTrainerBackendLabel | undefined;
   readonly initialParameters?: Readonly<Record<string, number>> | undefined;
@@ -57,7 +60,9 @@ export class WebAudioWorkletHost implements DnamAudioHost {
     this.onSwitchChange = options.onSwitchChange;
     this.maxSupportedTier = options.maxSupportedTier ?? "ultra";
     this.activeTier = clampTierToMaxSupported(options.initialTier ?? "full", this.maxSupportedTier);
-    this.offlineBounce = options.offlineBounce ?? false;
+    const initialMode: DnamRenderMode =
+      options.renderMode ?? (options.offlineBounce === true ? "master" : "live");
+    this.offlineBounce = initialMode === "master";
     this.maximizeTierOnBounce = options.maximizeTierOnBounce ?? true;
     if (options.initialParameters) {
       for (const [key, val] of Object.entries(options.initialParameters)) {
@@ -70,8 +75,9 @@ export class WebAudioWorkletHost implements DnamAudioHost {
       }
     }
     const isolated = isBrowserCrossOriginIsolated();
+    const sampleRateHz = options.sampleRateHz ?? 48_000;
     this.telemetryState = {
-      sampleRateHz: options.sampleRateHz ?? 48_000,
+      sampleRateHz,
       controlRateHz: options.controlRateHz ?? 3_000,
       backend: this.backend,
       dspLoadPercent: 8.4,
@@ -89,6 +95,8 @@ export class WebAudioWorkletHost implements DnamAudioHost {
         this.offlineBounce && this.maximizeTierOnBounce ? this.maxSupportedTier : this.activeTier,
       maxSupportedTier: this.maxSupportedTier,
       offlineBounce: this.offlineBounce,
+      renderMode: initialMode,
+      latencySamples: computeSonaV5PdcSamples(sampleRateHz, initialMode),
       maximizeTierOnBounce: this.maximizeTierOnBounce,
       trainerBackend:
         options.trainerBackend ??
@@ -109,11 +117,14 @@ export class WebAudioWorkletHost implements DnamAudioHost {
   }
 
   private syncTierTelemetry(): void {
+    const mode: DnamRenderMode = this.offlineBounce ? "master" : "live";
     this.updateTelemetry({
       activeTier: this.activeTier,
       effectiveTier: this.computeEffectiveTier(),
       maxSupportedTier: this.maxSupportedTier,
       offlineBounce: this.offlineBounce,
+      renderMode: mode,
+      latencySamples: computeSonaV5PdcSamples(this.telemetryState.sampleRateHz, mode),
       maximizeTierOnBounce: this.maximizeTierOnBounce,
     });
   }
@@ -143,6 +154,15 @@ export class WebAudioWorkletHost implements DnamAudioHost {
 
   public setOfflineBounce(enabled: boolean): void {
     this.offlineBounce = enabled;
+    this.syncTierTelemetry();
+  }
+
+  public getRenderMode(): DnamRenderMode {
+    return this.offlineBounce ? "master" : "live";
+  }
+
+  public setRenderMode(mode: DnamRenderMode): void {
+    this.offlineBounce = mode === "master";
     this.syncTierTelemetry();
   }
 

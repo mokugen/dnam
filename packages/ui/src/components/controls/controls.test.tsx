@@ -10,7 +10,12 @@ import {
   valueToNormalized,
 } from "./geometry.js";
 import { RotaryKnob } from "./RotaryKnob.js";
-import { AccelerationBadge, formatBackendLabel, StabilityAuditBadge } from "./StatusBadges.js";
+import {
+  AccelerationBadge,
+  FidelityModeBadge,
+  formatBackendLabel,
+  StabilityAuditBadge,
+} from "./StatusBadges.js";
 
 describe("rotary SVG geometry", () => {
   it("computes rotary arcs and handles degenerate ranges", () => {
@@ -95,11 +100,28 @@ describe("RotaryKnob, DiscreteSwitch, and StatusBadges", () => {
       <div>
         <AccelerationBadge backend="arm-sme" />
         <AccelerationBadge backend="wasm-simd128" />
+        <FidelityModeBadge sampleRateHz={48_000} renderMode="live" />
+        <FidelityModeBadge sampleRateHz={48_000} renderMode="master" />
+        <FidelityModeBadge sampleRateHz={192_000} renderMode="live" />
+        <FidelityModeBadge sampleRateHz={192_000} renderMode="master" />
+        <FidelityModeBadge sampleRateHz={384_000} renderMode="master" />
         <StabilityAuditBadge maxPoleRadius={0.991} loopStabilityMargin={0.04} mahalanobisR2={0.8} />
         <StabilityAuditBadge maxPoleRadius={0.991} loopStabilityMargin={0.04} mahalanobisR2={6.5} />
       </div>,
     );
 
+    await expect
+      .element(page.getByText(/Live 2x \(HB31_LIVE \+ DECIM47_LIVE\) · PDC 20/))
+      .toBeVisible();
+    await expect
+      .element(page.getByText(/Master 4x \(HB63\+23\+Box2 \+ DECIM63_MASTER\) · PDC 38/))
+      .toBeVisible();
+    await expect
+      .element(page.getByText(/Master 2x \(HB63 \+ DECIM63_MASTER\) · PDC 32/))
+      .toBeVisible();
+    await expect
+      .element(page.getByText(/Master 1x \(Direct 352\.8\/384 kHz\) · PDC 3/))
+      .toBeVisible();
     await expect.element(page.getByText(/3-Phase Audit Verified/)).toBeVisible();
     await expect.element(page.getByText(/Trust Region Active/)).toBeVisible();
     await expectZeroAxeViolations(screen.container);
