@@ -361,6 +361,7 @@ pub fn run_constructive_strip_booster(
         let zero_direct_tap = cfg.run_erb_vector_fit && !pass1_g0_factorizable;
         let lite_results = deterministic_map_ordered(k_lite, cfg.parallel, |c_idx| {
             let mut lite_seed = model.clone();
+            let mut cand_ctx = lite_ctx;
             if zero_direct_tap
                 && c_idx < 2
                 && let Some(spec) = acoustic_spec.as_ref()
@@ -372,6 +373,16 @@ pub fn run_constructive_strip_booster(
                     cfg.sample_rate_hz,
                 );
             } else {
+                // On candidate 1 when Pass-1 seeded Node 2, also explore a clean identity Node 2
+                // so pre-distortion EQ + waveshaper topologies (e.g. HPF -> tanh -> LPF) can place
+                // pre-clip filtering inside Strip 0 without fighting post-clip BLA weights.
+                if !zero_direct_tap && cfg.run_erb_vector_fit && c_idx == 1 {
+                    lite_seed.t_dense_l.fill(0.0);
+                    lite_seed.t_dense_r.fill(0.0);
+                    lite_seed.l_modal.fill(Default::default());
+                    lite_seed.t_sparse_er.fill(Default::default());
+                    cand_ctx.opt_acoustic = false;
+                }
                 seed_strip_at_erb_peak(
                     &mut lite_seed.strips[0],
                     lite_peaks[c_idx % lite_peaks.len()],
@@ -380,7 +391,7 @@ pub fn run_constructive_strip_booster(
                     false,
                 );
             }
-            optimize_single_tier_candidate(lite_seed, &lite_ctx, &uatt_eval, None, None)
+            optimize_single_tier_candidate(lite_seed, &cand_ctx, &uatt_eval, None, None)
         })?;
         let mut lite_iter = lite_results.into_iter();
         let (mut best_m, mut best_s) = lite_iter.next().expect("k_lite >= 1");

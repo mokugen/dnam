@@ -27,6 +27,7 @@ use super::wire_snap::{
 };
 
 /// Context passed into single-candidate Empirical-Fisher `L-BFGS` + STE wire polish.
+#[derive(Clone, Copy)]
 pub(super) struct TierCandidateCtx<'a> {
     pub locked_base: &'a SonaV5ModelF64,
     pub dry_guide: &'a [f64],
