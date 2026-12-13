@@ -1,24 +1,24 @@
-# `dnam-capture` — Pure-IO Capture, `.dnam-proj` (`DNPJ`) Container & `VarPro` Engine
+# `dnam-capture` — Pure-IO Capture, `.dnam-proj` (`DNPJ` v5.0) Vault & `SONA v5.0` Orchestrator
 
-**`dnam-capture`** (`packages/capture/`) is the 100% safe-Rust (`#![forbid(unsafe_code)]`, `wasm32`-safe) pure IO-buffer capture, single-file `.dnam-proj` (`DNPJ`, `v4.0` `"sona"` `zerocopy`) project container, and `SONA v4.0` orchestration crate for **Dynamic Neural Audio Modeler (DNAM)**.
+**`dnam-capture`** (`packages/capture/`) is the 100% safe-Rust (`#![forbid(unsafe_code)]`, `wasm32`-safe) pure IO-buffer capture, single-file `.dnam-proj` (`DNPJ`, `v5.0` `"sona"` `zerocopy`) project container, and `SONA v5.0` orchestration crate for **Dynamic Neural Audio Modeler (DNAM)**.
 
-By linking [`dnam-engine`](../engine/README.md), [`dnam-train`](../train/README.md), `dnam-vm`, and `dnam-kernels` directly, `dnam-capture` executes the exact `#![no_std]` + `alloc` DSP operators (`Op-T`, `Op-M`, `Op-N`), `SONA v4.0` (`TPT-SVF` + `1D ParaLRU` + `AlgADAA1` + `ModalConvolver` + `Op-T`), `32-bit WebGPU`/CPU adjoint + `VarPro` training kernels, `3 kHz` Parametric Control Bus, and `.dnam` / `.dnam-bin` framing across native hosts (`wgpu` / CPU SIMD), Node.js `N-API`, Browser `WebWorker`s, and Cloudflare Workers (`ref[arch.isomorphism.two-sweep]`, [`sona_architecture.md`](../../docs/specs/architecture/sona_architecture.md), [`ADR-0020`](../../docs/adr/0020-modular-monorepo-and-dnam-proj-container.md), [`ADR-0022`](../../docs/adr/0022-sona-state-space-operator-and-webgpu-architecture.md)).
+By linking [`dnam-engine`](../engine/README.md), [`dnam-train`](../train/README.md), `dnam-vm`, and `dnam-kernels` directly, `dnam-capture` executes the exact `#![no_std]` + `alloc` `SONA v5.0` seven-atom interleaved DSP architecture (`[L -> M -> D -> S] x 4 + L_4` homogeneous strips, `[T_dense, L_modal, T_sparse_ER]` acoustic stage, `Op-T` crossbar, and `3 kHz` `GRA(u)` Parametric Control Bus), Constructive Wire-Snapped `[1, 2, 4, 8]` Strip Booster, `VarPro` / `uplo='U'` Block-Triangular `STAT`, and `.dnam` / `.dnam-seal` / `.dnam-prev` framing across native hosts (`wgpu` / CPU SIMD), Node.js `N-API`, Browser `WebWorker`s, and Cloudflare Workers (`ref[arch.isomorphism.two-sweep]`, [`sona_architecture.md`](../../docs/specs/architecture/sona_architecture.md), [`ADR-0020`](../../docs/adr/0020-modular-monorepo-and-dnam-proj-container.md), [`ADR-0030`](../../docs/adr/0030-sona-v5-seven-atom-interleaved-architecture.md)).
 
 ---
 
 ## Key Capabilities
 
-- **Single-File Cloud-Ready `.dnam-proj` (`DNPJ`, `v4.0` `zerocopy` Target) Container & Two-Path Capture Vault ([`src/proj.rs`](src/proj.rs)):**
-  - Front-loaded `64 B` Preamble + `64 B` Chunk Directory (`CALB`, `SPCM`, `INPC`, `STMC`, `STAT`, `WGHT`, `AUTH` with `crc32c` + `sha256`) + `64 B`-aligned RFC 8785 JCS `DnamProjManifest` inspectable via a single `HTTP Range: bytes=0-65535` read (`parse_proj_manifest_range`, [`project_container_format.md`](../../docs/specs/containers/project_container_format.md)).
-  - Compositional Capture Vault (`add_capture`, `remove_capture`, `replace_capture`, `set_capture_enabled`), `< 1 ms` raw `SPCM` stripping (`compact_to_capsules`), and `< 0.2 ms` runtime `.dnam` emission (`export_runtime_dnam`).
+- **Single-File Cloud-Ready `.dnam-proj` (`DNPJ`, `v5.0` `zerocopy`) Container & Two-Path Capture Vault ([`src/proj.rs`](src/proj.rs)):**
+  - Front-loaded `64 B` Preamble + `64 B` Chunk Directory (`CALB`, `SPCM`, `INPC`, `STMC`, `STAT`, `GRAS`, `WGHT`, `AUTH` with `crc32c` + `sha256`, fail-closed rejection of `< v5`) + `64 B`-aligned RFC 8785 JCS `DnamProjManifest` inspectable via a single `HTTP Range: bytes=0-65535` read (`parse_proj_manifest_range`, [`project_container_format.md`](../../docs/specs/containers/project_container_format.md)).
+  - Compositional Capture Vault (`add_capture`, `remove_capture`, `replace_capture`, `set_capture_enabled`), `< 0.2 ms` zero-WAV Block-Triangular `STAT` stem-toggle re-solve, `< 10 ms` zero-WAV `GRAS` `81-D` Gauss-Newton incremental resume, `< 1 ms` raw `SPCM` stripping (`compact_to_capsules`), and `< 0.2 ms` runtime `.dnam` emission (`export_runtime_dnam`).
 - **Closed-Loop `AdaptiveStimulusController` & Unified Dual-Mode API ([`src/stimulus.rs`](src/stimulus.rs)):**
-  - `< 1.5 ms` per `96 ms` cyclic frame `A1..A6` synthesis, `Laws 0.A–0.F` hardware safeguards (including `Law 0.F` sub-`0 dBFS` microphone capsule / external preamp clip protection & `recapture_clipped_stem`), `Laws 1–3` + `Theorem 4.5–4.8` `D`-optimal active learning & Two-Episode Pump-and-Probe Bloom, Mode-1 streaming (`train_adaptive_target` + `1.0s` `run_live_null_test_and_autopatch`), and Mode-2 sans-IO batch (`generate_stimulus_batch`, `generate_refinement_stimulus_batch`, `solve_from_responses`).
+  - `< 1.5 ms` per `96 ms` cyclic frame `A1..A6` synthesis, `Laws 0.A–0.F` hardware safeguards (`Law 0.F` sub-`0 dBFS` microphone capsule / external preamp clip protection & `recapture_clipped_stem`), level-invariant `SSM-LFO` Quad-Bus extraction, Mode-1 streaming (`train_adaptive_target` + `1.0 s` `run_live_null_test_and_autopatch`), and Mode-2 sans-IO batch (`generate_stimulus_batch`, `generate_refinement_stimulus_batch`, `solve_from_responses`, `solve_from_responses_with_options`).
 - **5-Bit-Depth In-Memory WAV Codec & 4-Regime Sub-Sample Alignment ([`src/align.rs`](src/align.rs), [`src/align/regimes.rs`](src/align/regimes.rs)):**
-  - Buffer-in/buffer-out `Int12`/`Int16`/`Int24`/`Int32`/`Float32` WAV PCM encoding/decoding, `<f4` SHA-256 provenance hashing, Phase-0 `0.5s` `CALB` deconvolution, and `<= 0.02`-sample 4-regime Kaiser-sinc alignment (`CleanLinear`, `PolarityInverted`, `DispersiveAllPass`, `NonlinearEnvelopeFallback`, [`capture_and_alignment.md`](../../docs/specs/training/capture_and_alignment.md)).
-- **`32-Bit WebGPU` + Host-`f64` `VarPro` & `uplo='U'` `MM-Cholesky` Solver ([`src/solver.rs`](src/solver.rs)):**
-  - `i32` Ozaki (`3×8`-bit slices) / `Wide192Accum` Gram accumulation (`uplo='U'`) and regularized `f64` `MM-Cholesky` + `33`-band `LTAS` KKT solver optimizing weights into the fixed compile-time `const` `SONA` tiers (`Lite ⊂ Full ⊂ Pro ⊂ Ultra` locked at `Gate 0b`, full `2.0–2.5 s` capsule trajectories, continuous `Kautz`/`Op-T` polish to `BestUntilDiminishingReturns`, [`webgpu_and_varpro_solver.md`](../../docs/specs/training/webgpu_and_varpro_solver.md)).
+  - Buffer-in/buffer-out `Int12`/`Int16`/`Int24`/`Int32`/`Float32` WAV PCM encoding/decoding, `<f4` SHA-256 provenance hashing, Phase-0 `0.5 s` `CALB` deconvolution, and `<= 0.02`-sample 4-regime Kaiser-sinc alignment (`CleanLinear`, `PolarityInverted`, `DispersiveAllPass`, `NonlinearEnvelopeFallback`, [`capture_and_alignment.md`](../../docs/specs/training/capture_and_alignment.md)).
+- **`SONA v5.0` Constructive Booster, End-to-End `GRA(u)` & Mode-Matched Certification ([`src/solver.rs`](src/solver.rs)):**
+  - Orchestrates `< 5 ms` `2,048`-bin ERB Vector Fitting + `524,288`-pt GCC-PHAT delay dictionary, Anchor Co-Training (`{StarCenter} U K_anchor`), Constructive Wire-Snapped `[1, 2, 4, 8]` Strip Booster + Block-Triangular `uplo='U'` `STAT`, Multi-Stem / `MODE_A_SWEEP` End-to-End `GRA(u)` Hypernetwork with `< 5 us` `O(P + M)` convex-hull BIBO projection, `DNPR` `256 B` seqlock telemetry (`modal_poles_q8[16]`), mode-matched `RenderMode::Live` (`Lite`/`Full`, `PDC = 16/16/2`) / `RenderMode::Master` (`Pro`/`Ultra`, `PDC = 38/32/2`) certification with `REQ-5.5` `< 0.06 dB` passband parity, `< 0.1 ms` `.dnam-prev` synthesis, and live-carrier Tardos + `SO(4)`/`SO(8)` buyer watermarking ([`webgpu_and_varpro_solver.md`](../../docs/specs/training/webgpu_and_varpro_solver.md)).
 - **8-Domain `UATT` Perceptual Certification, Non-Blocking Advisory, Resampler & `DNWB` White-Box Distillation ([`src/metrics.rs`](src/metrics.rs), [`src/resampler.rs`](src/resampler.rs), [`src/whitebox.rs`](src/whitebox.rs)):**
-  - Evaluates the unified 8-Domain `UATT` suite on the shared Paired Real-FFT and Minimum-Phase 36-band `ERBlet` Tight Frame with `R = 3` repeatability baselines and non-blocking `FidelityAdvisoryReport` (`ADR-0027`), plus zero-phase Kaiser-sinc `8..192 kHz` $\leftrightarrow$ `48 kHz` resampling and `64 B` `DNWB` (`FaustRunner`, `SpiceRunner`) pipe execution ([`ADR-0018`](../../docs/adr/0018-signal-chain-fixtures-crate-and-whitebox-distillation.md)).
+  - Evaluates the unified 8-Domain `UATT` suite on the shared Paired Real-FFT and Minimum-Phase 36-band `ERBlet` Tight Frame with coherence-gated `UattScore`, `check_uatt_adjacent_monotone`, `R = 3` repeatability baselines, and non-blocking `FidelityAdvisoryReport` (`ADR-0027`), plus zero-phase Kaiser-sinc `8..192 kHz` $\leftrightarrow$ `48 kHz` resampling and `64 B` `DNWB` (`FaustRunner`, `SpiceRunner`) pipe execution ([`ADR-0018`](../../docs/adr/0018-signal-chain-fixtures-crate-and-whitebox-distillation.md)).
 
 ---
 
@@ -27,50 +27,30 @@ By linking [`dnam-engine`](../engine/README.md), [`dnam-train`](../train/README.
 ```text
 packages/capture/
 ├── Cargo.toml                  # dnam-capture pure library manifest (zero CLI / OS audio)
-├── moon.yml                    # Rust quality, test, coverage (>= 95%) & bench tasks
+├── moon.yml                    # Rust quality, test, coverage (>= 95%), qualify & bench tasks
 ├── src/
 │   ├── lib.rs                  # Crate root (#![forbid(unsafe_code)]), Gram hash & fp16 helpers
 │   ├── align.rs                # 5-bit-depth WAV PCM codec, <f4 SHA-256 & sub-sample alignment
-│   ├── align/
-│   │   └── regimes.rs          # CALB deconvolution, 4-regime Kaiser-sinc align & null/thermal/pad gates
+│   ├── align/                  # CALB deconvolution, 4-regime Kaiser-sinc align & null/thermal/pad gates
 │   ├── stimulus.rs             # AdaptiveStimulusController (<1.5ms/96ms frame) & capsule sealing
-│   ├── stimulus/
-│   │   ├── fft.rs              # Radix-2 f64 FFT/IFFT, disjoint-comb scheduler & Schroeder phases
-│   │   ├── waveforms.rs        # A1..A6 primitives, Theorem 4.7-4.8 Bloom & fp16 coreset/PSD encoders
-│   │   ├── safeguards.rs       # Laws 0.A-0.F hardware safeguards & CaptureWarning
-│   │   ├── laws.rs             # Laws 1-3, Theorem 4.5-4.6 sweeps/topologies & 4-Gate Cramér-Rao stop
-│   │   ├── pipeline.rs         # Mode 1 train_adaptive_target & 1.0s Live Null-Test / <5ms Auto-Patch
-│   │   └── batch.rs            # Mode 2 sans-IO batch API & 400ms mic-pad recapture_clipped_stem
+│   ├── stimulus/               # FFT, A1..A6 waveforms, safeguards, laws, physics_probe, pipeline, null_test, batch
 │   ├── targets.rs              # DistillationTarget, CaptureBitDepth & stem batch types
 │   ├── resampler.rs            # Zero-phase Kaiser-sinc 8..192 kHz <-> 48 kHz resampler
-│   ├── audit.rs                # 3-Phase Control-Space Audit range/switch/corner/stability clamps
-│   ├── proj.rs                 # .dnam-proj (DNPJ) constants, uplo='U' & fp16 helpers (v4.0)
-│   ├── proj/
-│   │   ├── schema.rs           # DnamProjManifest, StemRegistryEntry (enabled) & JCS digest
-│   │   ├── directory.rs        # 64B Preamble, 64B Chunk Directory, Range parser & AUTH
-│   │   ├── capsules.rs         # CALB (64B + IR), INPC (24.6/48.6 KB), STMC (28.8/52.8 KB) & STAT
-│   │   ├── bundle.rs           # DnamProjView, builder, compact_to_capsules & export_runtime_dnam
-│   │   └── vault.rs            # Two-Path Capture Vault (add/remove/replace/set_capture_enabled)
-│   ├── metrics.rs              # 8-Domain UATT certification, noise/repeatability & advisory exports
-│   ├── metrics/
-│   │   ├── advisory.rs         # Non-blocking plain-English creator FidelityAdvisoryReport
-│   │   ├── certification.rs    # Universal UATT certification, quiet/muted & loudness parity
-│   │   └── repeatability.rs    # R = 3 nominal + quiet repeatability profiling
-│   ├── whitebox.rs             # 64B DnwbHeader64B binary request/response wire framing
-│   ├── whitebox/
-│   │   ├── runners.rs          # SpiceRunner (adaptive ODE + PCHIP 4x + 309-tap Kaiser-sinc)
-│   │   ├── faust.rs            # FaustRunner recursive faust -json UI parser & DSP runner
-│   │   ├── ipc.rs              # Concurrent non-deadlocking DNWB stdin/stdout subprocess transport
-│   │   └── session.rs          # Persistent stateful DnwbWorkerSession & stream server
-│   ├── solver.rs               # uplo='U' Gram accumulation, Cholesky solver & UATT PhaseLock_dB helpers
-│   └── solver/
-│       └── stages.rs           # AuditBounds, Step-0 variance gating & Family-5 surrogate
+│   ├── audit.rs                # 3-Phase Control-Space Audit, 81-row GRA BIBO & 54-D NW-PANAMA helpers
+│   ├── proj.rs                 # .dnam-proj (DNPJ v5.0) constants, uplo='U' & fp16 helpers
+│   ├── proj/                   # schema, directory, capsules (CALB/INPC/STMC/STAT/GRAS), bundle & vault
+│   ├── metrics.rs              # 8-Domain UATT certification, repeatability & advisory exports
+│   ├── whitebox.rs             # 64B DnwbHeader64BWire binary request/response wire framing
+│   ├── whitebox/               # SpiceRunner, FaustRunner, DNWB pipe IPC & DnwbWorkerSession
+│   ├── solver.rs               # Stage A/B/C/D orchestration, STAT/GRAS persistence & progress telemetry
+│   └── solver/                 # stage_a_probe, stage_b_backbone, stage_c_knobs, stage_d_audit, progress, stages
 ├── tests/
-│   ├── proj_suite.rs                # .dnam-proj Range, DAU1/AUTH & vault suites (proj_suite/*)
-│   ├── stimulus_and_align_suite.rs  # Stimulus, alignment, bit-depth & spec suites (stimulus_and_align_suite/*)
-│   └── solver_suite.rs              # VarPro oracles, chains, adversaries & audit suites (solver_suite/*)
+│   ├── proj_suite.rs                # .dnam-proj v5.0 Range, STAT/GRAS vault & DAU1 security suites
+│   ├── stimulus_and_align_suite.rs  # Stimulus, alignment, bit-depth & spec suites
+│   ├── solver_suite.rs              # VarPro oracles, LFO plumbing, watermarks & audit suites
+│   └── qualification_suite.rs       # Fast canary quartet, offline attention & #[ignore] 18-chain qual lanes
 └── benches/
-    └── bench_capture.rs        # Criterion Cholesky, compact_to_capsules & export_runtime_dnam
+    └── bench_capture.rs        # Criterion STAT/GRAS vault, compact_to_capsules & export_runtime_dnam benches
 ```
 
 ---
@@ -84,6 +64,6 @@ moon check capture
 # Enforce >= 95% line coverage
 moon run capture:coverage
 
-# Run ignored / extended qualification tests
+# Run ignored / extended 18-chain qualification tests
 moon run capture:qualify
 ```
