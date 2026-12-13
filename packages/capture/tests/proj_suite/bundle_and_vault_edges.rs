@@ -25,7 +25,10 @@ fn fp32_bytes(samples: &[f32]) -> Vec<u8> {
     }
     out
 }
-use dnam_engine::provenance::{DefaultCryptoProvider, RustCryptoProvider};
+use dnam_engine::provenance::{
+    COMPOSITE_SIG_BYTES, COMPOSITE_SIG_PUBKEY_BYTES, DefaultCryptoProvider, RustCryptoProvider,
+    SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+};
 use dnam_engine::schema::{ControlSchemaDef, PresetDef};
 
 #[test]
@@ -98,19 +101,72 @@ fn test_proj_directory_bundle_auth_and_export_edges() {
     assert!(ProjChunkDirEntry::from_bytes(&e.to_bytes()).is_err());
 
     let mut auth_bytes = (ProjAuthRecord {
-        signer_pubkey_ed25519: [1; 32],
-        signature_ed25519: [2; 64],
+        sig_suite_id: SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+        signer_pubkey: vec![1; COMPOSITE_SIG_PUBKEY_BYTES],
+        signature: vec![2; COMPOSITE_SIG_BYTES],
     })
-    .to_bytes();
+    .to_bytes()
+    .unwrap();
     assert_eq!(auth_bytes.len(), PROJ_AUTH_RECORD_BYTES);
+    assert!(ProjAuthRecord::from_bytes(&auth_bytes).is_ok());
+    // Wrong magic
     auth_bytes[0..4].copy_from_slice(b"NOPE");
     assert!(ProjAuthRecord::from_bytes(&auth_bytes).is_err());
     auth_bytes[0..4].copy_from_slice(b"AUTH");
+    // Wrong version_major
     auth_bytes[4..6].copy_from_slice(&1_u16.to_le_bytes());
     assert!(ProjAuthRecord::from_bytes(&auth_bytes).is_err());
-    auth_bytes[4..6].copy_from_slice(&2_u16.to_le_bytes());
-    auth_bytes[10] = 1;
+    auth_bytes[4..6].copy_from_slice(&5_u16.to_le_bytes());
+    // Unknown sig_suite_id
+    auth_bytes[6..8].copy_from_slice(&0x9999_u16.to_le_bytes());
     assert!(ProjAuthRecord::from_bytes(&auth_bytes).is_err());
+    auth_bytes[6..8].copy_from_slice(&SUITE_SIG_MLDSA87_ECDSA_P384_SHA384.to_le_bytes());
+    // Mismatched pubkey_len
+    auth_bytes[8..12].copy_from_slice(&32_u32.to_le_bytes());
+    assert!(ProjAuthRecord::from_bytes(&auth_bytes).is_err());
+    auth_bytes[8..12].copy_from_slice(&(COMPOSITE_SIG_PUBKEY_BYTES as u32).to_le_bytes());
+    // Non-zero reserved byte
+    auth_bytes[20] = 1;
+    assert!(ProjAuthRecord::from_bytes(&auth_bytes).is_err());
+    auth_bytes[20] = 0;
+    // Non-zero trailing 64B pad byte
+    let last_auth_idx = auth_bytes.len() - 1;
+    auth_bytes[last_auth_idx] = 0xAA;
+    assert!(ProjAuthRecord::from_bytes(&auth_bytes).is_err());
+    auth_bytes[last_auth_idx] = 0;
+    // Truncated & oversized AUTH record
+    assert!(ProjAuthRecord::from_bytes(&auth_bytes[..auth_bytes.len() - 1]).is_err());
+    let mut oversized_auth = auth_bytes.clone();
+    oversized_auth.extend_from_slice(&[0u8; 64]);
+    assert!(ProjAuthRecord::from_bytes(&oversized_auth).is_err());
+    // Bad to_bytes suite / lengths
+    assert!(
+        (ProjAuthRecord {
+            sig_suite_id: 0x00FF,
+            signer_pubkey: vec![1; COMPOSITE_SIG_PUBKEY_BYTES],
+            signature: vec![2; COMPOSITE_SIG_BYTES],
+        })
+        .to_bytes()
+        .is_err()
+    );
+    assert!(
+        (ProjAuthRecord {
+            sig_suite_id: SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+            signer_pubkey: vec![1; 32],
+            signature: vec![2; COMPOSITE_SIG_BYTES],
+        })
+        .to_bytes()
+        .is_err()
+    );
+    assert!(
+        (ProjAuthRecord {
+            sig_suite_id: SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+            signer_pubkey: vec![1; COMPOSITE_SIG_PUBKEY_BYTES],
+            signature: vec![2; 64],
+        })
+        .to_bytes()
+        .is_err()
+    );
 
     assert!(parse_proj_manifest_range(&base_proj[..80]).is_err());
     let mut pad_corrupt = base_proj.clone();
@@ -191,7 +247,7 @@ fn test_proj_directory_bundle_auth_and_export_edges() {
     assert!(verify_dnam_bin_zero_dc(&ok_dbin).is_ok());
 
     let seed = [0x42_u8; 32];
-    let vk_bytes = RustCryptoProvider::ed25519_pubkey_from_seed(&seed);
+    let vk_bytes = RustCryptoProvider::composite_pubkey_from_seed(&seed).unwrap();
 
     let mut m_wght = DnamProjManifest::default_reference();
     let proj_wght = build_dnam_proj_container_from_arenas(
@@ -210,8 +266,9 @@ fn test_proj_directory_bundle_auth_and_export_edges() {
     .unwrap();
     let signed_uncompacted = attach_proj_auth_signature(
         &proj_wght,
-        vk_bytes,
-        |msg| RustCryptoProvider::ed25519_sign(&seed, msg),
+        SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+        &vk_bytes,
+        |msg| RustCryptoProvider::composite_sign(&seed, msg),
         &crypto,
     )
     .unwrap();
@@ -225,8 +282,9 @@ fn test_proj_directory_bundle_auth_and_export_edges() {
 
     let signed_compacted = attach_proj_auth_signature(
         &compacted_once,
-        vk_bytes,
-        |msg| RustCryptoProvider::ed25519_sign(&seed, msg),
+        SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+        &vk_bytes,
+        |msg| RustCryptoProvider::composite_sign(&seed, msg),
         &crypto,
     )
     .unwrap();

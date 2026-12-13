@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! Runtime `.dnam` / `.dnam-bin` (`< 0.2 ms`) exporting, `DMU1` mutable metadata suffix
-//! growth, and `DAU1` tier slimming from `proj::bundle` (`ref[container.proj.wght-and-export]`).
+//! growth, and `DAU2` tier slimming from `proj::bundle` (`ref[container.proj.wght-and-export]`).
 
 use std::collections::BTreeMap;
 
@@ -138,7 +138,7 @@ pub fn export_runtime_dnam_bin(
 }
 
 /// Exports a validated runtime `v5.0` `.dnam` container from `WGHT` using `crypto`, enforcing
-/// `[STAB-ZERO-DC]`, `DistributionPolicy`, and `DAU1` buyer tier-slimming rules (`r[container.proj.wght-and-export]`).
+/// `[STAB-ZERO-DC]`, `DistributionPolicy`, and `DAU2` buyer tier-slimming rules (`r[container.proj.wght-and-export]`).
 pub fn export_runtime_dnam_with_crypto<C: CryptoProvider>(
     proj_bytes: &[u8],
     target_tier: Option<Tier>,

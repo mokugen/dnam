@@ -20,9 +20,9 @@ use dnam_engine::container::{
     strip_container_to_tier,
 };
 use dnam_engine::provenance::{
-    DefaultCryptoProvider, KAUTZ_TOTAL_CHANNELS, PHASE_CODING_MAX_RAD,
-    STAGE3_KAUTZ_BLOCKS_PER_TIER, TARDOS_CASCADE_WEIGHTS, WatermarkSeedScope,
-    apply_phase_coding_watermark, apply_so8_buyer_gauge_watermark,
+    COMPOSITE_SIG_PUBKEY_BYTES, DefaultCryptoProvider, KAUTZ_TOTAL_CHANNELS, PHASE_CODING_MAX_RAD,
+    STAGE3_KAUTZ_BLOCKS_PER_TIER, SUITE_SIG_MLDSA87_ECDSA_P384_SHA384, TARDOS_CASCADE_WEIGHTS,
+    WatermarkSeedScope, apply_phase_coding_watermark, apply_so8_buyer_gauge_watermark,
     apply_sona_signed_permutation_gauge, apply_tardos_watermark_7680_envelopes,
     apply_z_stage_sign_gauge, compute_emr_masked_tardos_envelopes, derive_so8_buyer_gauge,
     derive_sona_sign_gauge_128, derive_sona_strip_pair_perm_8, derive_watermark_seed_hmac_sha256,
@@ -105,8 +105,16 @@ fn build_watermark_scope(
     }
     let mut manifest_sha = model_hash;
     manifest_sha[0] |= 1;
+    let mut mkt_pk_bytes = Vec::with_capacity(COMPOSITE_SIG_PUBKEY_BYTES);
+    let mut blk = mkt_pk;
+    while mkt_pk_bytes.len() < COMPOSITE_SIG_PUBKEY_BYTES {
+        blk = sha256_digest(&blk);
+        let take = (COMPOSITE_SIG_PUBKEY_BYTES - mkt_pk_bytes.len()).min(blk.len());
+        mkt_pk_bytes.extend_from_slice(&blk[..take]);
+    }
     let scope = WatermarkSeedScope {
-        marketplace_pubkey: mkt_pk,
+        sig_suite_id: SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+        marketplace_pubkey: mkt_pk_bytes,
         watermark_key_id: model_id_16,
         creator_signed_manifest_sha256: manifest_sha,
         model_id: model_id_16,

@@ -73,7 +73,7 @@ pub struct DnamProjView<'a> {
     pub manifest: DnamProjManifest,
     /// Zero-copy borrowed slices for every chunk in `directory` (same index order).
     pub chunk_slices: Vec<&'a [u8]>,
-    /// Verified `Ed25519` creator provenance record when an `AUTH` chunk is present.
+    /// Verified suite-agile PQC creator provenance record when an `AUTH` chunk is present.
     pub auth_record: Option<ProjAuthRecord>,
 }
 
@@ -514,16 +514,17 @@ pub(crate) fn build_dnam_proj_container_from_vault_dbin(
     assemble_proj_bytes_with_digests(manifest, &vault_chunks, compacted_flag)
 }
 
-/// Signs a `.dnam-proj` container with an `AUTH` (`"DNPJ-PROJECT-MANIFEST-V3"`) `Ed25519` chunk.
+/// Signs a `.dnam-proj` container with a suite-agile `AUTH` (`"DNPJ-PROJECT-MANIFEST-V5"`) chunk.
 pub fn attach_proj_auth_signature<C, F>(
     proj_bytes: &[u8],
-    signer_pubkey_ed25519: [u8; 32],
+    sig_suite_id: u16,
+    signer_pubkey: &[u8],
     sign_fn: F,
     crypto: &C,
 ) -> Result<Vec<u8>, DnamError>
 where
     C: CryptoProvider,
-    F: FnOnce(&[u8]) -> [u8; 64],
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, DnamError>,
 {
     let view = DnamProjView::from_bytes(proj_bytes, crypto)?;
     let mut non_auth_inputs = Vec::new();
@@ -539,17 +540,22 @@ where
             });
         }
     }
-    let msg =
-        build_proj_auth_signing_message(&view.manifest, &signer_pubkey_ed25519, &non_auth_entries)?;
-    let sig = sign_fn(&msg);
+    let msg = build_proj_auth_signing_message(
+        &view.manifest,
+        sig_suite_id,
+        signer_pubkey,
+        &non_auth_entries,
+    )?;
+    let signature = sign_fn(&msg)?;
     let auth_rec = ProjAuthRecord {
-        signer_pubkey_ed25519,
-        signature_ed25519: sig,
+        sig_suite_id,
+        signer_pubkey: signer_pubkey.to_vec(),
+        signature,
     };
     non_auth_inputs.push(ProjChunkInput {
         kind: ProjChunkKind::Auth,
         chunk_id: 0,
-        payload: auth_rec.to_bytes().to_vec(),
+        payload: auth_rec.to_bytes()?,
     });
     let compacted = (view.preamble.lifecycle_flags & PROJ_FLAG_COMPACTED_CAPSULES) != 0;
     let signed_bytes = assemble_proj_bytes(&view.manifest, &non_auth_inputs, compacted)?;

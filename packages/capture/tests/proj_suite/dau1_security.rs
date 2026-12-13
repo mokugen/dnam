@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
-//! `.dnam-proj` `AUTH` (`"DNPJ-PROJECT-MANIFEST-V2"`) cryptographic signature verification,
-//! mutable vs. immutable JCS manifest separation, runtime `DAU1` / `DMU1` security guards,
-//! and live large-payload `DNWB` subprocess pipe worker tests.
+//! `.dnam-proj` `AUTH` (`"DNPJ-PROJECT-MANIFEST-V5"`) suite-agile PQC cryptographic signature verification,
+//! mutable vs. immutable JCS manifest separation, runtime `DAU2` / `DMU1` security guards,
+//! `REQ-5.6` `Ultra -> Lite` tier slimming export, and live large-payload `DNWB` subprocess pipe worker tests.
 
 use dnam_capture::proj::{
     DnamProjManifest, DnamProjView, PROJ_FLAG_HAS_AUTH, ProjChunkInput, ProjChunkKind,
@@ -12,14 +12,16 @@ use dnam_capture::whitebox::{DnwbCommand, FaustRunner, SpiceRunner, write_dnwb_s
 use dnam_capture::{DistillationTarget, StemResponse, StemStimulus, StimulusFrame};
 use dnam_engine::Tier;
 use dnam_engine::container::{
-    DnamContainerView, build_dmu1_mutable_frame, build_dnam_container_from_dnam_bin,
+    DnamContainerView, V4ContainerBuildSpec, build_dmu1_mutable_frame,
+    build_dnam_container_from_dnam_bin, build_v4_dnam_container_with_dbin,
     build_v4_open_dnam_container,
 };
 use dnam_engine::provenance::{
-    Dau1Envelope, DefaultCryptoProvider, RustCryptoProvider, VerificationStatus,
-    build_buyer_receipt_v1, build_creator_manifest_v1, build_plaintext_shared_v1,
-    compute_creator_signed_manifest_sha256, compute_license_policy_sha256,
-    compute_plaintext_prefixes_v1, sha256_digest,
+    COMPOSITE_SIG_BYTES, COMPOSITE_SIG_PUBKEY_BYTES, Dau2Envelope, DefaultCryptoProvider,
+    RustCryptoProvider, SUITE_SIG_MLDSA87_ECDSA_P384_SHA384, VerificationStatus,
+    build_buyer_receipt_v2, build_creator_manifest_v2, build_plaintext_shared_v1,
+    build_plaintext_shared_v1_with_dbin, compute_creator_signed_manifest_sha256,
+    compute_license_policy_sha256, compute_plaintext_prefixes_v1, sha256_digest,
 };
 use dnam_engine::schema::{
     ControlKind, ControlSchemaDef, ControlUiHints, DistributionPolicy, DnamError, DnamJsonHeader,
@@ -49,7 +51,7 @@ fn test_proj_auth_signature_mutable_manifest_preservation_and_tamper_rejection()
     // verify[container.proj.auth-signature]
     let crypto = RustCryptoProvider::default();
     let seed = [0x5A_u8; 32];
-    let pk = RustCryptoProvider::ed25519_pubkey_from_seed(&seed);
+    let pk = RustCryptoProvider::composite_pubkey_from_seed(&seed).unwrap();
 
     let mut manifest = DnamProjManifest::default_reference();
     let arena = super::test_support::neutral_arena_bytes(false);
@@ -66,15 +68,24 @@ fn test_proj_auth_signature_mutable_manifest_preservation_and_tamper_rejection()
 
     let signed_proj = attach_proj_auth_signature(
         &unsigned_proj,
-        pk,
-        |msg| RustCryptoProvider::ed25519_sign(&seed, msg),
+        SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+        &pk,
+        |msg| RustCryptoProvider::composite_sign(&seed, msg),
         &crypto,
     )
     .unwrap();
     let signed_view = DnamProjView::from_bytes(&signed_proj, &crypto).unwrap();
     assert_ne!(signed_view.preamble.lifecycle_flags & PROJ_FLAG_HAS_AUTH, 0);
-    assert_eq!(signed_view.auth_record.unwrap().signer_pubkey_ed25519, pk);
+    let auth_rec = signed_view.auth_record.as_ref().unwrap();
+    assert_eq!(auth_rec.sig_suite_id, SUITE_SIG_MLDSA87_ECDSA_P384_SHA384);
+    assert_eq!(auth_rec.signer_pubkey, pk);
     assert!(export_runtime_dnam_with_crypto(&signed_proj, None, &crypto).is_ok());
+
+    // REQ-5.6 Ultra -> Lite export from an AUTH-signed .dnam-proj preserves validity cleanly.
+    let lite_from_signed =
+        export_runtime_dnam_with_crypto(&signed_proj, Some(Tier::Lite), &crypto).unwrap();
+    let lite_rt_view = DnamContainerView::from_bytes(&lite_from_signed, &crypto).unwrap();
+    assert_eq!(lite_rt_view.preamble.highest_tier(), Tier::Lite);
 
     // Mutable fields (`rig_notes`, `presets`, `user_metadata`) preserve `immutable_jcs_sha256`
     // even when Region 2 grows by > 128 B and shifts Region 3 chunk offsets!
@@ -115,7 +126,7 @@ fn test_proj_auth_signature_mutable_manifest_preservation_and_tamper_rejection()
     assert!(repacked_mutable.len() > signed_proj.len());
     let repacked_view = DnamProjView::from_bytes(&repacked_mutable, &crypto).unwrap();
     assert_eq!(repacked_view.manifest.base.presets.len(), 1);
-    assert_eq!(repacked_view.auth_record.unwrap().signer_pubkey_ed25519, pk);
+    assert_eq!(repacked_view.auth_record.unwrap().signer_pubkey, pk);
 
     // Tampering with an immutable field (`metadata.name`) while keeping old AUTH must fail closed!
     let mut forged_manifest = signed_view.manifest.clone();
@@ -269,23 +280,40 @@ fn test_v2_dau1_relocated_buyer_tier_distribution_policy_and_dmu1_schema_merges(
             .unwrap();
     assert!(DnamContainerView::from_bytes(&bad_ak1, &DefaultCryptoProvider::default()).is_err());
 
-    let mut tampered_dau1 = vec![0u8; 160];
-    tampered_dau1[0..8].copy_from_slice(b"DAU1\x09\x00\x00\x00");
-    let bad_dau1 =
-        build_v4_open_dnam_container(&hdr_json, &shared_1ctrl, &tampered_dau1, &[&t0], None, 0)
+    let mut tampered_dau2 = vec![0u8; 160];
+    tampered_dau2[0..8].copy_from_slice(b"DAU2\x02\x00\x09\x00");
+    let bad_dau2 =
+        build_v4_open_dnam_container(&hdr_json, &shared_1ctrl, &tampered_dau2, &[&t0], None, 0)
             .unwrap();
-    assert!(DnamContainerView::from_bytes(&bad_dau1, &DefaultCryptoProvider::default()).is_err());
+    assert!(DnamContainerView::from_bytes(&bad_dau2, &DefaultCryptoProvider::default()).is_err());
 
     let c_seed = [0x51u8; 32];
     let m_seed = [0x62u8; 32];
-    let c_pk = RustCryptoProvider::ed25519_pubkey_from_seed(&c_seed);
-    let m_pk = RustCryptoProvider::ed25519_pubkey_from_seed(&m_seed);
+    let c_pk = RustCryptoProvider::composite_pubkey_from_seed(&c_seed).unwrap();
+    let m_pk = RustCryptoProvider::composite_pubkey_from_seed(&m_seed).unwrap();
     let hdr_sha = sha256_digest(&hdr_json);
 
+    let master_probe_env_len = Dau2Envelope {
+        creator_sig_suite_id: SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+        auth_kind: 0,
+        creator_pubkey: vec![0u8; COMPOSITE_SIG_PUBKEY_BYTES],
+        creator_max_tier: 3,
+        master_prefixes: vec![[0u8; 32]; 4],
+        creator_signature: vec![0u8; COMPOSITE_SIG_BYTES],
+        buyer_sig_suite_id: None,
+        marketplace_pubkey: None,
+        policy_bytes: Vec::new(),
+        buyer_max_tier: None,
+        buyer_prefixes: Vec::new(),
+        marketplace_signature: None,
+    }
+    .to_bytes()
+    .unwrap()
+    .len();
     let master_probe = build_v4_open_dnam_container(
         &hdr_json,
         &shared_1ctrl,
-        &[0u8; 174],
+        &vec![0u8; master_probe_env_len],
         &[&t0, &t1, &t2, &t3],
         None,
         0,
@@ -300,21 +328,138 @@ fn test_v2_dau1_relocated_buyer_tier_distribution_policy_and_dmu1_schema_merges(
         &[&t0, &t1, &t2, &t3],
     )
     .unwrap();
-    let c_manifest = build_creator_manifest_v1(&c_pk, &hdr_sha, &master_pfxs).unwrap();
-    let c_sig = RustCryptoProvider::ed25519_sign(&c_seed, &c_manifest);
+    let c_manifest = build_creator_manifest_v2(
+        SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+        &c_pk,
+        &hdr_sha,
+        &master_pfxs,
+    )
+    .unwrap();
+    let c_sig = RustCryptoProvider::composite_sign(&c_seed, &c_manifest).unwrap();
+
+    // REQ-5.6 Ultra -> Lite DAU2 export directly from a creator-signed Ultra WGHT (.dnam-bin)
+    // inside an AUTH-signed .dnam-proj!
+    let mut dbin_hdr = base_hdr.clone();
+    dbin_hdr.io_config.output_mode = "stereo".to_string();
+    let dbin_bytes =
+        encode_v5_model_to_dnam_bin(&SonaV5ModelF64::new(48_000.0), Tier::Ultra).unwrap();
+    let dbin_view = dnam_vm::bin::DnamBinView::parse(&dbin_bytes).unwrap();
+    let dbin_prefix_len = dbin_view.header.arena0_offset.get() as usize;
+    let dbin_prefix = &dbin_bytes[..dbin_prefix_len];
+    let dt0 = &dbin_bytes[dbin_prefix_len..dbin_prefix_len + ARENA_TIER_BYTES[0]];
+    let dt1 =
+        &dbin_bytes[dbin_prefix_len + ARENA_TIER_BYTES[0]..dbin_prefix_len + ARENA_TIER_BYTES[1]];
+    let dt2 =
+        &dbin_bytes[dbin_prefix_len + ARENA_TIER_BYTES[1]..dbin_prefix_len + ARENA_TIER_BYTES[2]];
+    let dt3 =
+        &dbin_bytes[dbin_prefix_len + ARENA_TIER_BYTES[2]..dbin_prefix_len + ARENA_TIER_BYTES[3]];
+    let dbin_hdr_json = dbin_hdr.to_json_vec().unwrap();
+    let dbin_hdr_sha = sha256_digest(&dbin_hdr_json);
+    let dbin_probe = build_v4_dnam_container_with_dbin(&V4ContainerBuildSpec {
+        header_bytes: &dbin_hdr_json,
+        shared_bytes: &[],
+        auth_bytes: &vec![0u8; master_probe_env_len],
+        dbin_prefix_bytes: dbin_prefix,
+        tier_slices: &[dt0, dt1, dt2, dt3],
+        mutable_frame_bytes: None,
+        auth_kind: 0,
+        protection_profile: 0,
+    })
+    .unwrap();
+    let dbin_shared = build_plaintext_shared_v1_with_dbin(
+        &dbin_probe[..64],
+        &dbin_probe[64..192],
+        &[],
+        dbin_prefix,
+    );
+    let dbin_master_pfxs = compute_plaintext_prefixes_v1(
+        b"DNAM-MASTER-PREFIX-V1",
+        &dbin_hdr_sha,
+        &dbin_shared,
+        &[dt0, dt1, dt2, dt3],
+    )
+    .unwrap();
+    let dbin_c_manifest = build_creator_manifest_v2(
+        SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+        &c_pk,
+        &dbin_hdr_sha,
+        &dbin_master_pfxs,
+    )
+    .unwrap();
+    let dbin_c_sig = RustCryptoProvider::composite_sign(&c_seed, &dbin_c_manifest).unwrap();
+    let creator_only_env = Dau2Envelope {
+        creator_sig_suite_id: SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+        auth_kind: 0,
+        creator_pubkey: c_pk.clone(),
+        creator_max_tier: 3,
+        master_prefixes: dbin_master_pfxs,
+        creator_signature: dbin_c_sig,
+        buyer_sig_suite_id: None,
+        marketplace_pubkey: None,
+        policy_bytes: Vec::new(),
+        buyer_max_tier: None,
+        buyer_prefixes: Vec::new(),
+        marketplace_signature: None,
+    };
+    let creator_ultra_dnam = build_v4_dnam_container_with_dbin(&V4ContainerBuildSpec {
+        header_bytes: &dbin_hdr_json,
+        shared_bytes: &[],
+        auth_bytes: &creator_only_env.to_bytes().unwrap(),
+        dbin_prefix_bytes: dbin_prefix,
+        tier_slices: &[dt0, dt1, dt2, dt3],
+        mutable_frame_bytes: None,
+        auth_kind: 0,
+        protection_profile: 0,
+    })
+    .unwrap();
+    let mut signed_wght_manifest = DnamProjManifest::default_reference();
+    signed_wght_manifest.base = dbin_hdr;
+    let proj_with_creator_wght = build_dnam_proj_container(
+        &signed_wght_manifest,
+        &[ProjChunkInput {
+            kind: ProjChunkKind::Wght,
+            chunk_id: 0,
+            payload: creator_ultra_dnam,
+        }],
+    )
+    .unwrap();
+    let crypto_default = RustCryptoProvider::default();
+    let auth_signed_proj = attach_proj_auth_signature(
+        &proj_with_creator_wght,
+        SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+        &c_pk,
+        |msg| RustCryptoProvider::composite_sign(&c_seed, msg),
+        &crypto_default,
+    )
+    .unwrap();
+    let exported_lite_dau2 =
+        export_runtime_dnam_with_crypto(&auth_signed_proj, Some(Tier::Lite), &crypto_default)
+            .unwrap();
+    let exported_lite_view =
+        DnamContainerView::from_bytes(&exported_lite_dau2, &crypto_default).unwrap();
+    assert_eq!(exported_lite_view.preamble.highest_tier(), Tier::Lite);
+    assert!(matches!(
+        exported_lite_view.verification_status,
+        VerificationStatus::CreatorVerified {
+            sig_suite_id: SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+            ..
+        }
+    ));
 
     let policy = br#"{"tier":"full"}"#;
-    let probe_env_bytes = Dau1Envelope {
+    let probe_env_bytes = Dau2Envelope {
+        creator_sig_suite_id: SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
         auth_kind: 1,
-        creator_pubkey: c_pk,
+        creator_pubkey: c_pk.clone(),
         creator_max_tier: 3,
         master_prefixes: master_pfxs.clone(),
-        creator_signature: c_sig,
-        marketplace_pubkey: Some(m_pk),
+        creator_signature: c_sig.clone(),
+        buyer_sig_suite_id: Some(SUITE_SIG_MLDSA87_ECDSA_P384_SHA384),
+        marketplace_pubkey: Some(m_pk.clone()),
         policy_bytes: policy.to_vec(),
         buyer_max_tier: Some(1),
         buyer_prefixes: vec![[0u8; 32]; 2],
-        marketplace_signature: Some([0u8; 64]),
+        marketplace_signature: Some(vec![0u8; COMPOSITE_SIG_BYTES]),
     }
     .to_bytes()
     .unwrap();
@@ -338,17 +483,28 @@ fn test_v2_dau1_relocated_buyer_tier_distribution_policy_and_dmu1_schema_merges(
     .unwrap();
     let c_signed_sha = compute_creator_signed_manifest_sha256(&c_manifest, &c_sig);
     let pol_sha = compute_license_policy_sha256(policy);
-    let b_receipt =
-        build_buyer_receipt_v1(&m_pk, &c_signed_sha, &pol_sha, 0, &buyer_pfxs, None, &[]).unwrap();
-    let m_sig = RustCryptoProvider::ed25519_sign(&m_seed, &b_receipt);
+    let b_receipt = build_buyer_receipt_v2(
+        SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+        &m_pk,
+        &c_signed_sha,
+        &pol_sha,
+        0,
+        &buyer_pfxs,
+        None,
+        &[],
+    )
+    .unwrap();
+    let m_sig = RustCryptoProvider::composite_sign(&m_seed, &b_receipt).unwrap();
 
-    let env_reloc = Dau1Envelope {
+    let env_reloc = Dau2Envelope {
+        creator_sig_suite_id: SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
         auth_kind: 1,
         creator_pubkey: c_pk,
         creator_max_tier: 3,
         master_prefixes: master_pfxs,
         creator_signature: c_sig,
-        marketplace_pubkey: Some(m_pk),
+        buyer_sig_suite_id: Some(SUITE_SIG_MLDSA87_ECDSA_P384_SHA384),
+        marketplace_pubkey: Some(m_pk.clone()),
         policy_bytes: policy.to_vec(),
         buyer_max_tier: Some(1),
         buyer_prefixes: buyer_pfxs,
@@ -383,7 +539,8 @@ fn test_v2_dau1_relocated_buyer_tier_distribution_policy_and_dmu1_schema_merges(
         Some(&serde_json::json!(7))
     );
 
-    let pinned_wrong = RustCryptoProvider::new().with_marketplace_pubkey([0xEE_u8; 32]);
+    let pinned_wrong = RustCryptoProvider::new()
+        .with_marketplace_pubkey(vec![0xEE_u8; COMPOSITE_SIG_PUBKEY_BYTES]);
     assert!(matches!(
         DnamContainerView::from_bytes(&reloc_dnam, &pinned_wrong),
         Err(DnamError::CryptoVerificationFailed(_))

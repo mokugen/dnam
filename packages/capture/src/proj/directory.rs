@@ -11,7 +11,10 @@ use dnam_engine::container::{
     align64_u64, crc32c_update, encode_domain_field, parse_strict_json_object_bytes,
     serialize_jcs_value,
 };
-use dnam_engine::provenance::CryptoProvider;
+use dnam_engine::provenance::{
+    COMPOSITE_SIG_BYTES, COMPOSITE_SIG_PUBKEY_BYTES, CryptoProvider,
+    SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+};
 use dnam_engine::schema::{DnamError, check_no_unknown_header_keys};
 use zerocopy::byteorder::little_endian::{U16, U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
@@ -25,7 +28,7 @@ pub use super::capsules::{
 };
 use super::schema::DnamProjManifest;
 use super::{
-    DNPJ_MAGIC, MAX_PROJ_CHUNKS, PROJ_AUTH_RECORD_BYTES, PROJ_FLAG_KNOWN_MASK, PROJ_PREAMBLE_SIZE,
+    DNPJ_MAGIC, MAX_PROJ_CHUNKS, PROJ_AUTH_HEADER_BYTES, PROJ_FLAG_KNOWN_MASK, PROJ_PREAMBLE_SIZE,
     PROJ_VERSION_MAJOR, PROJ_VERSION_MINOR,
 };
 
@@ -46,7 +49,7 @@ pub enum ProjChunkKind {
     Gras,
     /// `b"WGHT"`: Latest solved `v5.0` (`"sona"`) runtime `.dnam` weights (`< 0.2 ms` direct export).
     Wght,
-    /// `b"AUTH"`: `128 B` `Ed25519` creator provenance & chunk-directory `sha256` attestation.
+    /// `b"AUTH"`: Suite-agile PQC creator provenance & chunk-directory `sha256` attestation.
     Auth,
 }
 
@@ -509,30 +512,36 @@ pub fn parse_proj_manifest_range(range_bytes: &[u8]) -> Result<ParsedProjManifes
     })
 }
 
-/// Declarative `128 B` wire layout for a `PROJ_AUTH_RECORD_BYTES` `AUTH` record.
+/// Declarative `64 B` wire header for a suite-agile `AUTH` provenance chunk
+/// (`r[container.proj.auth-signature]`).
 #[repr(C)]
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned,
 )]
-pub struct ProjAuthRecordWire {
+pub struct ProjAuthHeaderWire {
     /// Magic `"AUTH"`.
     pub magic: [u8; 4],
-    /// Wire version (`5`).
-    pub version: U16,
-    /// Reserved zeros (`26 B`).
-    pub reserved: [u8; 26],
-    /// Creator `Ed25519` public key (`32 B`).
-    pub signer_pubkey_ed25519: [u8; 32],
-    /// `Ed25519` signature (`64 B`).
-    pub signature_ed25519: [u8; 64],
+    /// Major wire version (`5`).
+    pub version_major: U16,
+    /// Signature suite identifier (`0x0002` = `SUITE_SIG_MLDSA87_ECDSA_P384_SHA384`).
+    pub sig_suite_id: U16,
+    /// Verifying public key byte length (`2,689` for suite `0x0002`).
+    pub pubkey_len: U32,
+    /// Signature byte length (`4,723` for suite `0x0002`).
+    pub sig_len: U32,
+    /// Reserved zero padding (`48 B`).
+    pub reserved: [u8; 48],
 }
 
-const _: () = assert!(size_of::<ProjAuthRecordWire>() == PROJ_AUTH_RECORD_BYTES);
-const _: () = assert!(align_of::<ProjAuthRecordWire>() == 1);
-const _: () = assert!(offset_of!(ProjAuthRecordWire, signer_pubkey_ed25519) == 32);
-const _: () = assert!(offset_of!(ProjAuthRecordWire, signature_ed25519) == 64);
+const _: () = assert!(size_of::<ProjAuthHeaderWire>() == PROJ_AUTH_HEADER_BYTES);
+const _: () = assert!(align_of::<ProjAuthHeaderWire>() == 1);
+const _: () = assert!(offset_of!(ProjAuthHeaderWire, version_major) == 4);
+const _: () = assert!(offset_of!(ProjAuthHeaderWire, sig_suite_id) == 6);
+const _: () = assert!(offset_of!(ProjAuthHeaderWire, pubkey_len) == 8);
+const _: () = assert!(offset_of!(ProjAuthHeaderWire, sig_len) == 12);
+const _: () = assert!(offset_of!(ProjAuthHeaderWire, reserved) == 16);
 
-/// Declarative `52 B` directory digest entry hashed in `"chunk_directory_v3"`.
+/// Declarative `52 B` directory digest entry hashed in `"chunk_directory_v5"`.
 #[repr(C)]
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned,
@@ -553,43 +562,77 @@ pub struct ProjAuthChunkDigestWire {
 const _: () = assert!(size_of::<ProjAuthChunkDigestWire>() == 52);
 const _: () = assert!(align_of::<ProjAuthChunkDigestWire>() == 1);
 
-/// `128 B` `AUTH` creator provenance record (`r[container.proj.auth]`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Suite-agile `AUTH` creator provenance record (`r[container.proj.auth-signature]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjAuthRecord {
-    /// Verified `32 B` `Ed25519` creator public key.
-    pub signer_pubkey_ed25519: [u8; 32],
-    /// `64 B` `Ed25519` signature over [`build_proj_auth_signing_message`].
-    pub signature_ed25519: [u8; 64],
+    /// Cryptographic signature suite identifier (`SUITE_SIG_MLDSA87_ECDSA_P384_SHA384 = 0x0002`).
+    pub sig_suite_id: u16,
+    /// Verified composite creator public key (`2,689 B` for suite `0x0002`).
+    pub signer_pubkey: Vec<u8>,
+    /// Composite creator signature (`4,723 B` for suite `0x0002`) over
+    /// [`build_proj_auth_signing_message`].
+    pub signature: Vec<u8>,
+}
+
+fn expected_proj_auth_suite_lengths(sig_suite_id: u16) -> Result<(usize, usize), DnamError> {
+    match sig_suite_id {
+        SUITE_SIG_MLDSA87_ECDSA_P384_SHA384 => {
+            Ok((COMPOSITE_SIG_PUBKEY_BYTES, COMPOSITE_SIG_BYTES))
+        }
+        _ => Err(DnamError::CryptoVerificationFailed(
+            "unsupported AUTH sig_suite_id",
+        )),
+    }
 }
 
 impl ProjAuthRecord {
-    /// Serializes this `AUTH` record into an exact `128 B` (`2 × 64 B`) little-endian array.
-    #[must_use]
-    pub fn to_bytes(&self) -> [u8; PROJ_AUTH_RECORD_BYTES] {
-        let wire = ProjAuthRecordWire {
+    /// Serializes this `AUTH` record into a `64 B`-padded little-endian payload.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, DnamError> {
+        let (expected_pk, expected_sig) = expected_proj_auth_suite_lengths(self.sig_suite_id)?;
+        if self.signer_pubkey.len() != expected_pk {
+            return Err(DnamError::CryptoVerificationFailed(
+                "AUTH signer_pubkey length does not match sig_suite_id",
+            ));
+        }
+        if self.signature.len() != expected_sig {
+            return Err(DnamError::CryptoVerificationFailed(
+                "AUTH signature length does not match sig_suite_id",
+            ));
+        }
+        let header = ProjAuthHeaderWire {
             magic: *b"AUTH",
-            version: U16::new(PROJ_VERSION_MAJOR),
-            reserved: [0; 26],
-            signer_pubkey_ed25519: self.signer_pubkey_ed25519,
-            signature_ed25519: self.signature_ed25519,
+            version_major: U16::new(PROJ_VERSION_MAJOR),
+            sig_suite_id: U16::new(self.sig_suite_id),
+            pubkey_len: U32::new(expected_pk as u32),
+            sig_len: U32::new(expected_sig as u32),
+            reserved: [0u8; 48],
         };
-        let mut out = [0u8; PROJ_AUTH_RECORD_BYTES];
-        out.copy_from_slice(wire.as_bytes());
-        out
+        let unpadded_len = PROJ_AUTH_HEADER_BYTES + expected_pk + expected_sig;
+        let padded_len = align64_u64(unpadded_len as u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| {
+                DnamError::SchemaValidationError("AUTH chunk size overflow".to_string())
+            })?;
+        let mut out = vec![0u8; padded_len];
+        out[0..PROJ_AUTH_HEADER_BYTES].copy_from_slice(header.as_bytes());
+        let pk_end = PROJ_AUTH_HEADER_BYTES + expected_pk;
+        out[PROJ_AUTH_HEADER_BYTES..pk_end].copy_from_slice(&self.signer_pubkey);
+        out[pk_end..pk_end + expected_sig].copy_from_slice(&self.signature);
+        Ok(out)
     }
 
-    /// Parses a `128 B` `AUTH` chunk.
+    /// Parses and validates a `64 B`-padded suite-agile `AUTH` chunk.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, DnamError> {
-        let Ok(wire) = ProjAuthRecordWire::ref_from_bytes(bytes) else {
+        let Ok((wire, rest)) = ProjAuthHeaderWire::ref_from_prefix(bytes) else {
             return Err(DnamError::BufferTooSmall {
-                expected: PROJ_AUTH_RECORD_BYTES,
+                expected: PROJ_AUTH_HEADER_BYTES,
                 actual: bytes.len(),
             });
         };
         if &wire.magic != b"AUTH" {
             return Err(DnamError::InvalidMagic(wire.magic));
         }
-        let ver = wire.version.get();
+        let ver = wire.version_major.get();
         if ver != PROJ_VERSION_MAJOR {
             return Err(DnamError::UnsupportedVersion {
                 major: ver,
@@ -598,22 +641,58 @@ impl ProjAuthRecord {
         }
         if wire.reserved.iter().any(|&b| b != 0) {
             return Err(DnamError::SchemaValidationError(
-                "non-zero reserved bytes in AUTH[6..32]".to_string(),
+                "non-zero reserved bytes in AUTH[16..64]".to_string(),
             ));
         }
+        let sig_suite_id = wire.sig_suite_id.get();
+        let (expected_pk, expected_sig) = expected_proj_auth_suite_lengths(sig_suite_id)?;
+        let pk_len = wire.pubkey_len.get() as usize;
+        let sig_len = wire.sig_len.get() as usize;
+        if pk_len != expected_pk || sig_len != expected_sig {
+            return Err(DnamError::CryptoVerificationFailed(
+                "AUTH pubkey_len or sig_len does not match sig_suite_id",
+            ));
+        }
+        let unpadded_len = PROJ_AUTH_HEADER_BYTES + pk_len + sig_len;
+        let padded_len = align64_u64(unpadded_len as u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| {
+                DnamError::SchemaValidationError("AUTH chunk size overflow".to_string())
+            })?;
+        if bytes.len() < padded_len {
+            return Err(DnamError::BufferTooSmall {
+                expected: padded_len,
+                actual: bytes.len(),
+            });
+        }
+        if bytes.len() != padded_len {
+            return Err(DnamError::SchemaValidationError(format!(
+                "unexpected trailing bytes in AUTH chunk: expected {padded_len} B, got {} B",
+                bytes.len()
+            )));
+        }
+        if bytes[unpadded_len..padded_len].iter().any(|&b| b != 0) {
+            return Err(DnamError::SchemaValidationError(
+                "non-zero 64B alignment padding inside AUTH chunk".to_string(),
+            ));
+        }
+        let signer_pubkey = rest[..pk_len].to_vec();
+        let signature = rest[pk_len..pk_len + sig_len].to_vec();
         Ok(Self {
-            signer_pubkey_ed25519: wire.signer_pubkey_ed25519,
-            signature_ed25519: wire.signature_ed25519,
+            sig_suite_id,
+            signer_pubkey,
+            signature,
         })
     }
 }
 
-/// Builds the domain-separated `"DNPJ-PROJECT-MANIFEST-V3"` signing message binding the
-/// immutable JCS manifest SHA-256, creator `Ed25519` public key, and every non-`AUTH` chunk's
-/// `(fourcc, chunk_id, flags, byte_len, sha256)` tuple in Region 1 order.
+/// Builds the domain-separated `"DNPJ-PROJECT-MANIFEST-V5"` signing message binding
+/// `sig_suite_id`, the suite-agile creator public key, the immutable JCS manifest SHA-256,
+/// and every non-`AUTH` chunk's `(fourcc, chunk_id, flags, byte_len, sha256)` tuple in Region 1 order.
 pub fn build_proj_auth_signing_message(
     manifest: &DnamProjManifest,
-    signer_pubkey_ed25519: &[u8; 32],
+    sig_suite_id: u16,
+    signer_pubkey: &[u8],
     non_auth_entries: &[ProjChunkDirEntry],
 ) -> Result<Vec<u8>, DnamError> {
     let immutable_sha = manifest.immutable_jcs_sha256()?;
@@ -630,20 +709,21 @@ pub fn build_proj_auth_signing_message(
         chunk_table.extend_from_slice(row.as_bytes());
     }
     let mut msg = Vec::new();
-    msg.extend_from_slice(&encode_domain_field("domain", b"DNPJ-PROJECT-MANIFEST-V3"));
+    msg.extend_from_slice(&encode_domain_field("domain", b"DNPJ-PROJECT-MANIFEST-V5"));
     msg.extend_from_slice(&encode_domain_field(
-        "signer_pubkey_ed25519",
-        signer_pubkey_ed25519,
+        "sig_suite_id",
+        U16::new(sig_suite_id).as_bytes(),
     ));
+    msg.extend_from_slice(&encode_domain_field("signer_pubkey", signer_pubkey));
     msg.extend_from_slice(&encode_domain_field(
         "manifest_immutable_sha256",
         &immutable_sha,
     ));
-    msg.extend_from_slice(&encode_domain_field("chunk_directory_v3", &chunk_table));
+    msg.extend_from_slice(&encode_domain_field("chunk_directory_v5", &chunk_table));
     Ok(msg)
 }
 
-/// Verifies a `128 B` `AUTH` chunk against `manifest`, `directory`, and `crypto`.
+/// Verifies a suite-agile `AUTH` chunk against `manifest`, `directory`, and `crypto`.
 pub fn verify_proj_auth_chunk(
     auth_bytes: &[u8],
     manifest: &DnamProjManifest,
@@ -656,11 +736,17 @@ pub fn verify_proj_auth_chunk(
         .copied()
         .filter(|e| e.fourcc != *b"AUTH")
         .collect();
-    let msg = build_proj_auth_signing_message(manifest, &record.signer_pubkey_ed25519, &non_auth)?;
-    crypto.ed25519_verify(
-        &record.signer_pubkey_ed25519,
+    let msg = build_proj_auth_signing_message(
+        manifest,
+        record.sig_suite_id,
+        &record.signer_pubkey,
+        &non_auth,
+    )?;
+    crypto.verify_signature(
+        record.sig_suite_id,
+        &record.signer_pubkey,
         &msg,
-        &record.signature_ed25519,
+        &record.signature,
     )?;
     Ok(record)
 }

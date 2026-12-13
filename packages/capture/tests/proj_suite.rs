@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Integration suites for `.dnam-proj` containers, `AUTH`/`DAU1` security, and capture vault flows.
+//! Integration suites for `.dnam-proj` containers, `AUTH`/`DAU2` security, and capture vault flows.
 
 #[path = "proj_suite/adversarial_regressions.rs"]
 mod adversarial_regressions;

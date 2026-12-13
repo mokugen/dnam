@@ -33,8 +33,8 @@ pub use capsules::stat::{
     unpack_block_triangular_stat_uplo_u, verify_proj_gras_chunk,
 };
 pub use directory::{
-    CalbChunk64B, DnamProjPreamble, InpcCapsuleView, ParsedProjManifestRange, ProjAuthRecord,
-    ProjChunkDirEntry, ProjChunkKind, StmcCapsuleView, StmcTrajectoryWindow,
+    CalbChunk64B, DnamProjPreamble, InpcCapsuleView, ParsedProjManifestRange, ProjAuthHeaderWire,
+    ProjAuthRecord, ProjChunkDirEntry, ProjChunkKind, StmcCapsuleView, StmcTrajectoryWindow,
     build_proj_auth_signing_message, build_proj_inpc_capsule, build_proj_stmc_capsule,
     compute_proj_header_crc32c, decode_proj_inpc_f32, decode_proj_stmc_f32,
     parse_proj_manifest_range, set_stmc_capsule_enabled_flag, set_stmc_capsule_star_center_flag,
@@ -75,8 +75,18 @@ pub const PROJ_PREAMBLE_SIZE: usize = 64;
 /// Maximum chunk directory entries permitted in Region 1 (`4,096`).
 pub const MAX_PROJ_CHUNKS: usize = 4_096;
 
-/// Byte length of the `AUTH` `Ed25519` creator attestation chunk (`128 B` = `2 × 64 B`).
-pub const PROJ_AUTH_RECORD_BYTES: usize = 128;
+/// Byte length of the fixed `AUTH` header prefix (`64 B`).
+pub const PROJ_AUTH_HEADER_BYTES: usize = 64;
+
+/// Canonical `64 B`-padded byte length of a suite `0x0002` (`MLDSA87-ECDSA-P384-SHA384`) `AUTH`
+/// creator attestation chunk (`align64(64 + 2,689 + 4,723) = 7,488 B` = `117 × 64 B`).
+pub const PROJ_AUTH_RECORD_BYTES: usize = (PROJ_AUTH_HEADER_BYTES
+    + dnam_engine::provenance::COMPOSITE_SIG_PUBKEY_BYTES
+    + dnam_engine::provenance::COMPOSITE_SIG_BYTES
+    + 63)
+    & !63;
+
+const _: () = assert!(PROJ_AUTH_RECORD_BYTES == 7_488 && PROJ_AUTH_RECORD_BYTES.is_multiple_of(64));
 
 /// Canonical byte length of a `2.0 s` mono `INPC` dry stimulus capsule (`640 + 384,000 = 384,640 B`).
 pub const INPC_MONO_BYTES: usize = 640 + crate::CORESET_FP32_MONO_BYTES;
@@ -107,7 +117,7 @@ pub const PROJ_FLAG_HAS_CAPSULES: u32 = 1 << 2;
 pub const PROJ_FLAG_HAS_STAT: u32 = 1 << 3;
 /// Bit 4: `WGHT` solved runtime `.dnam` weights chunk is present.
 pub const PROJ_FLAG_HAS_WGHT: u32 = 1 << 4;
-/// Bit 5: `AUTH` `Ed25519` creator provenance chunk is present.
+/// Bit 5: `AUTH` suite-agile PQC creator provenance chunk is present.
 pub const PROJ_FLAG_HAS_AUTH: u32 = 1 << 5;
 /// Bit 6: Project output head is configured for stereo (`base.io_config.output_mode == "stereo"`).
 pub const PROJ_FLAG_STEREO_OUT: u32 = 1 << 6;
