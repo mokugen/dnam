@@ -513,7 +513,10 @@ mod tests {
                 kind,
             )
             .unwrap();
-            assert_eq!(vm.get_latency_samples(), 16);
+            assert_eq!(
+                vm.get_latency_samples(),
+                crate::graph::oversample::SONA_V5_LIVE_2X_PDC
+            );
             assert_eq!(vm.saturation_flags(), 0);
             assert_eq!(vm.apply_tempo_bpm(f32::NAN), 0);
             assert_ne!(vm.saturation_flags(), 0);
@@ -536,7 +539,10 @@ mod tests {
             vm.set_offline_bounce(true).unwrap();
             assert_eq!(vm.get_latency_samples(), 38);
             vm.set_offline_bounce(false).unwrap();
-            assert_eq!(vm.get_latency_samples(), 16);
+            assert_eq!(
+                vm.get_latency_samples(),
+                crate::graph::oversample::SONA_V5_LIVE_2X_PDC
+            );
             vm.retime_sample_rate(96_000.0).unwrap();
             let snap = vm.telemetry();
             assert_eq!(snap.active_tier, Tier::Lite);

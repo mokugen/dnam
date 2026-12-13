@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use super::oversample::{CoreOversampler, RenderMode};
+use super::oversample::{CoreOversampler, RenderMode, SONA_V5_LIVE_2X_PDC};
 use crate::math::{
     MAX_PARALRU_R_F32, clamp_finite_f32, const_abs_f64, exp_f64, powf_f64, rcp_nr6_f64,
     round_half_away_f64,
@@ -41,7 +41,7 @@ pub struct ZohRateContext {
     pub rho_vm: f64,
     /// Effective Core integer oversampling factor `m_core in {1, 2, 4}` (`m_core * f_host <= 384 kHz`).
     pub m_core: usize,
-    /// Exact Core oversampling PDC latency `D_os` in `1x` host samples (`16`, `38`, `32`, or `2`).
+    /// Exact Core oversampling PDC latency `D_os` in `1x` host samples (`20`, `38`, `32`, or `3`).
     pub os_latency_samples: usize,
     /// 4-block SONA Core execution rate in Hz (`m_core * f_host <= 384_000.0`).
     pub f_s_core: f64,
@@ -124,7 +124,7 @@ impl ZohRateContext {
 }
 
 impl Default for ZohRateContext {
-    /// Returns a nominal `48,000 Hz` Live `2x` (`96 kHz` core, `D_os = 16`, `k_ctrl = 16`) context.
+    /// Returns a nominal `48,000 Hz` Live `2x` (`96 kHz` core, `D_os = 20`, `k_ctrl = 16`) context.
     #[inline]
     fn default() -> Self {
         Self {
@@ -134,7 +134,7 @@ impl Default for ZohRateContext {
             f_s_vm: 48_000.0,
             rho_vm: 1.0,
             m_core: 2,
-            os_latency_samples: 16,
+            os_latency_samples: SONA_V5_LIVE_2X_PDC,
             f_s_core: 96_000.0,
             rho_core: 0.5,
             k_ctrl: 16,
@@ -260,7 +260,7 @@ mod tests {
 
         let live48 = ZohRateContext::compute(48_000.0, 48_000.0, RenderMode::Live).unwrap();
         assert_eq!(live48.m_core, 2);
-        assert_eq!(live48.os_latency_samples, 16);
+        assert_eq!(live48.os_latency_samples, 20);
         assert_eq!(live48.f_s_vm.to_bits(), 48_000.0_f64.to_bits());
         assert_eq!(live48.f_s_core.to_bits(), 96_000.0_f64.to_bits());
         assert!((live48.rho_vm - 1.0).abs() < 1.0e-12);
@@ -282,7 +282,7 @@ mod tests {
 
         let sr384 = ZohRateContext::compute(48_000.0, 384_000.0, RenderMode::Master).unwrap();
         assert_eq!(sr384.m_core, 1);
-        assert_eq!(sr384.os_latency_samples, 2);
+        assert_eq!(sr384.os_latency_samples, 3);
         assert_eq!(sr384.f_s_vm.to_bits(), 384_000.0_f64.to_bits());
         assert_eq!(sr384.f_s_core.to_bits(), 384_000.0_f64.to_bits());
         assert_eq!(sr384.k_ctrl, 128);

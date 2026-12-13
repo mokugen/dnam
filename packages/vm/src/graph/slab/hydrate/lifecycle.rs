@@ -8,6 +8,7 @@
 use dnam_kernels::{
     QUAD_FLAG_HAS_EXT, QUAD_FLAG_HOST_WRITE_LOCK, SONA_V5_MAX_STRIPS,
     compute_t1_dc_blocker_coeffs_clamped, interpolate_hilbert_h1_alphas_f64,
+    os_rate_bracket_from_sr_hz,
 };
 
 use crate::bin::TRANSPORT_FLAG_EXT_F32;
@@ -184,11 +185,14 @@ fn retime_with_mode<B: GraphBackend>(
         cold.render_mode = new_mode;
         cold.master_os.reset();
         cold.live_os_mono.reset();
+        cold.sharpener_1x_mono.reset();
         slab.lite.live_os.reset();
+        slab.lite.sharpener_1x.reset();
     }
 
     slab.set_flag(FLAG_OS2X, zoh.m_core >= 2);
     slab.set_flag(FLAG_COLD_FIR_EXT, req_fir_len > 0);
+    slab.lite.os_rate_idx = os_rate_bracket_from_sr_hz(zoh.host_rate_hz);
 
     // Retime Pooled P (`H1` + `T1` DC).
     let (ai, aq) = interpolate_hilbert_h1_alphas_f64(zoh.f_s_core);
@@ -324,6 +328,7 @@ pub fn set_render_mode<B: GraphBackend>(
 
     slab.set_flag(FLAG_OS2X, zoh.m_core >= 2);
     slab.lite.live_os.reset();
+    slab.lite.sharpener_1x.reset();
     let (ai, aq) = interpolate_hilbert_h1_alphas_f64(zoh.f_s_core);
     let rem_hist = slab.cold().rem_hist;
     slab.lite
@@ -345,6 +350,7 @@ pub fn set_render_mode<B: GraphBackend>(
         cold.render_mode = mode;
         cold.live_os_mono.reset();
         cold.master_os.reset();
+        cold.sharpener_1x_mono.reset();
         let tr = cold.wire_temporal_route;
         cold.node1_bridge
             .hydrate_from_wire(&tr, zoh.f_s_vm, zoh.m_core);
@@ -368,6 +374,7 @@ pub fn reset_to_dc_equilibrium<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>) {
         slab.cold_mut().er_damp[b].reset();
     }
     slab.lite.live_os.reset();
+    slab.lite.sharpener_1x.reset();
     slab.lite.pooled_p.reset_state();
     slab.lite.pooled_q.reset();
     slab.lite.phasors.phase = slab.cold().base_phasor_init_phase_q32;
@@ -390,6 +397,7 @@ pub fn reset_to_dc_equilibrium<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>) {
     let cold = slab.cold_mut();
     cold.master_os.reset();
     cold.live_os_mono.reset();
+    cold.sharpener_1x_mono.reset();
     cold.node1_bridge.reset();
     cold.pooled_q_post.reset();
     cold.convolver_fir_ext.reset();

@@ -304,7 +304,7 @@ fn main() {
             EXPECTED_PRO_HOT,
             EXPECTED_ULTRA_HOT,
         ],
-        [3_904, 6_400, 11_008, 19_008]
+        [4_032, 6_528, 11_136, 19_136]
     );
     assert_eq!(
         [

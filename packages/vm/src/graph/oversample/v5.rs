@@ -1,6 +1,7 @@
-//! `SONA v5.0` 2-mode (`Live` `HB31_LIVE` `2Ch`/`1Ch` and `Master` `HB63+z^-1+HB23` `2Ch`/`1Ch`,
-//! `8`-strip `Box2`, and rate-aware `3`/`2`-microchunk control delay ring) multirate oversampler
-//! (`ADR-0030`, `ref[arch.bounce.oversampling]`, `ref[dsp.router.signal-flow]`).
+//! `SONA v5.0` 2-mode (`Live` `HB31_LIVE` up / `DECIM47_LIVE` down `2Ch`/`1Ch` and `Master`
+//! `HB63+z^-1+HB23` up / `HB23+DECIM63_MASTER` down `2Ch`/`1Ch`, `8`-strip `Box2`, and rate-aware
+//! `3`/`2`-microchunk control delay ring) multirate oversampler (`ADR-0030`,
+//! `ref[arch.bounce.oversampling]`, `ref[dsp.router.signal-flow]`).
 //!
 //! Strictly `#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, zero `FDIV`/`FSQRT`/`IDIV`/`libm`.
 
@@ -9,10 +10,10 @@
 use core::mem::{align_of, size_of};
 
 use dnam_kernels::{
-    GpuVec4, HB31_LIVE_1CH_BYTES, HB31_LIVE_2CH_BYTES, HbFir23Downsampler1Ch,
-    HbFir23Downsampler2Ch, HbFir23UpsamplerMono, HbFir23UpsamplerStereo, HbFir31Downsampler1Ch,
-    HbFir31Downsampler2Ch, HbFir31UpsamplerMono, HbFir31UpsamplerStereo, HbFir63Downsampler1Ch,
-    HbFir63Downsampler2Ch, HbFir63UpsamplerMono, HbFir63UpsamplerStereo, InterleavedStereo8,
+    DECIM47_LIVE_1CH_BYTES, DECIM47_LIVE_2CH_BYTES, Decim47Downsampler1Ch, Decim47Downsampler2Ch,
+    Decim63Downsampler1Ch, Decim63Downsampler2Ch, GpuVec4, HbFir23Downsampler1Ch,
+    HbFir23Downsampler2Ch, HbFir23UpsamplerMono, HbFir23UpsamplerStereo, HbFir31UpsamplerMono,
+    HbFir31UpsamplerStereo, HbFir63UpsamplerMono, HbFir63UpsamplerStereo, InterleavedStereo8,
     SONA_V5_BYPASS_1X_PDC, SONA_V5_LIVE_2X_PDC, SONA_V5_MASTER_2X_PDC, SONA_V5_MASTER_4X_PDC,
     SONA_V5_MAX_STRIPS, StripCoreMode, StripMasterBox2StateMono4, StripMasterBox2StateStereo8,
 };
@@ -26,15 +27,15 @@ pub const MASTER_V5_CTRL_DELAY_4X_CHUNKS: usize = 3;
 /// Master `2x` (`176.4..192 kHz`) cold control snapshot ring depth (`2` microchunks = `8` frames).
 pub const MASTER_V5_CTRL_DELAY_2X_CHUNKS: usize = 2;
 
-/// Exact `2Ch` stereo `Master` FIR state footprint (`248 + 376 + 88 + 136 + 8 == 856 B`).
-pub const MASTER_V5_FIR_2CH_BYTES: usize = 856;
+/// Exact `2Ch` stereo `Master` FIR state footprint (`248 + 496 + 88 + 136 + 8 == 976 B`).
+pub const MASTER_V5_FIR_2CH_BYTES: usize = 976;
 
-const _: () = assert!(SONA_V5_LIVE_2X_PDC == 16 && SONA_V5_BYPASS_1X_PDC == 2);
+const _: () = assert!(SONA_V5_LIVE_2X_PDC == 20 && SONA_V5_BYPASS_1X_PDC == 3);
 const _: () = assert!(SONA_V5_MASTER_4X_PDC == 38 && SONA_V5_MASTER_2X_PDC == 32);
 
 /// Resolves `(m_core, pdc_samples)` for `SONA v5.0` across `44.1..384 kHz` (`0 FDIV`):
-/// - `Live`: `16 / 16 / 2` across `44.1..96 / 176.4..192 / 352.8..384 kHz`
-/// - `Master`: `38 / 32 / 2` across `44.1..96 / 176.4..192 / 352.8..384 kHz`
+/// - `Live`: `20 / 20 / 3` across `44.1..96 / 176.4..192 / 352.8..384 kHz`
+/// - `Master`: `38 / 32 / 3` across `44.1..96 / 176.4..192 / 352.8..384 kHz`
 #[inline]
 #[must_use]
 pub const fn resolve_v5_m_core_and_pdc(mode: RenderMode, host_rate_hz: f64) -> (usize, usize) {
@@ -80,29 +81,29 @@ pub const fn strip_core_mode_for(mode: RenderMode, m_core: usize) -> StripCoreMo
     }
 }
 
-/// Exact `304 B` (`align(4)`) `Live 2x` stereo `HB31_LIVE` hot oversampler (`120 B + 184 B`)
-/// housed inside `SonaLiteHotPrefix` (`ref[arch.bounce.oversampling]`).
+/// Exact `488 B` (`align(4)`) `Live 2x` stereo `HB31_LIVE` up / `DECIM47_LIVE` down hot
+/// oversampler (`120 B + 368 B`) housed inside `SonaLiteHotPrefix` (`ref[arch.bounce.oversampling]`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct CoreOversamplerLiveHotV5 {
     /// `1x -> 2x` stereo `31`-tap `HB31_LIVE` upsampler (`120 B`).
     pub up31: HbFir31UpsamplerStereo,
-    /// `2x -> 1x` `2Ch` stereo `31`-tap `HB31_LIVE` downsampler (`184 B`).
-    pub dn31: HbFir31Downsampler2Ch,
+    /// `2x -> 1x` `2Ch` stereo `47`-tap sinc-equalized `DECIM47_LIVE` downsampler (`368 B`).
+    pub dn47: Decim47Downsampler2Ch,
 }
 
-const _: () = assert!(size_of::<CoreOversamplerLiveHotV5>() == HB31_LIVE_2CH_BYTES);
-const _: () = assert!(size_of::<CoreOversamplerLiveHotV5>() == 304);
+const _: () = assert!(size_of::<CoreOversamplerLiveHotV5>() == DECIM47_LIVE_2CH_BYTES);
+const _: () = assert!(size_of::<CoreOversamplerLiveHotV5>() == 488);
 const _: () = assert!(align_of::<CoreOversamplerLiveHotV5>() == 4);
 
 impl CoreOversamplerLiveHotV5 {
-    /// Creates a zero-initialized `304 B` `HB31_LIVE` `2Ch` oversampler at canonical `+0.0`.
+    /// Creates a zero-initialized `488 B` `Live 2x` `2Ch` oversampler at canonical `+0.0`.
     #[inline(always)]
     #[must_use]
     pub const fn new() -> Self {
         Self {
             up31: HbFir31UpsamplerStereo::new(),
-            dn31: HbFir31Downsampler2Ch::new(),
+            dn47: Decim47Downsampler2Ch::new(),
         }
     }
 
@@ -110,7 +111,7 @@ impl CoreOversamplerLiveHotV5 {
     #[inline(always)]
     pub fn reset(&mut self) {
         self.up31.reset();
-        self.dn31.reset();
+        self.dn47.reset();
     }
 
     /// Upsamples one `1x` stereo frame `[in_l, in_r]` into two chronological `2x` frames.
@@ -119,36 +120,49 @@ impl CoreOversamplerLiveHotV5 {
         self.up31.step([in_l, in_r])
     }
 
-    /// Decimates two chronological `2x` stereo frames `(sub0, sub1)` back to one `1x` stereo frame.
+    /// Decimates two chronological `2x` stereo frames `(sub0, sub1)` using rate-bracketed
+    /// `DECIM47_LIVE` table `table_idx in 0..3`.
+    #[inline(always)]
+    pub fn downsample_2ch_with_table(
+        &mut self,
+        sub0: [f32; 2],
+        sub1: [f32; 2],
+        table_idx: usize,
+    ) -> [f32; 2] {
+        self.dn47.step_with_table(sub0, sub1, table_idx)
+    }
+
+    /// Decimates two chronological `2x` stereo frames `(sub0, sub1)` using the nominal `48 kHz` table.
     #[inline(always)]
     pub fn downsample_2ch(&mut self, sub0: [f32; 2], sub1: [f32; 2]) -> [f32; 2] {
-        self.dn31.step(sub0, sub1)
+        self.dn47.step_with_table(sub0, sub1, 1)
     }
 }
 
-/// Exact `152 B` (`align(4)`) `Live 2x` `1Ch` mono `HB31_LIVE` oversampler (`60 B + 92 B`)
-/// used by the `1 -> 1` mono fast path (`0-ULP` parity with [`CoreOversamplerLiveHotV5`], `REQ-7.4`).
+/// Exact `244 B` (`align(4)`) `Live 2x` `1Ch` mono `HB31_LIVE` up / `DECIM47_LIVE` down
+/// oversampler (`60 B + 184 B`) used by the `1 -> 1` mono fast path (`0-ULP` parity with
+/// [`CoreOversamplerLiveHotV5`], `REQ-7.4`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct CoreOversamplerLiveMono1Ch {
     /// `1x -> 2x` `1Ch` mono `31`-tap `HB31_LIVE` upsampler (`60 B`).
     pub up31: HbFir31UpsamplerMono,
-    /// `2x -> 1x` `1Ch` mono `31`-tap `HB31_LIVE` downsampler (`92 B`).
-    pub dn31: HbFir31Downsampler1Ch,
+    /// `2x -> 1x` `1Ch` mono `47`-tap sinc-equalized `DECIM47_LIVE` downsampler (`184 B`).
+    pub dn47: Decim47Downsampler1Ch,
 }
 
-const _: () = assert!(size_of::<CoreOversamplerLiveMono1Ch>() == HB31_LIVE_1CH_BYTES);
-const _: () = assert!(size_of::<CoreOversamplerLiveMono1Ch>() == 152);
+const _: () = assert!(size_of::<CoreOversamplerLiveMono1Ch>() == DECIM47_LIVE_1CH_BYTES);
+const _: () = assert!(size_of::<CoreOversamplerLiveMono1Ch>() == 244);
 const _: () = assert!(align_of::<CoreOversamplerLiveMono1Ch>() == 4);
 
 impl CoreOversamplerLiveMono1Ch {
-    /// Creates a zero-initialized `152 B` `HB31_LIVE` `1Ch` oversampler at canonical `+0.0`.
+    /// Creates a zero-initialized `244 B` `Live 2x` `1Ch` oversampler at canonical `+0.0`.
     #[inline(always)]
     #[must_use]
     pub const fn new() -> Self {
         Self {
             up31: HbFir31UpsamplerMono::new(),
-            dn31: HbFir31Downsampler1Ch::new(),
+            dn47: Decim47Downsampler1Ch::new(),
         }
     }
 
@@ -156,7 +170,7 @@ impl CoreOversamplerLiveMono1Ch {
     #[inline(always)]
     pub fn reset(&mut self) {
         self.up31.reset();
-        self.dn31.reset();
+        self.dn47.reset();
     }
 
     /// Upsamples one `1x` mono sample into two chronological `2x` mono samples.
@@ -165,21 +179,29 @@ impl CoreOversamplerLiveMono1Ch {
         self.up31.step(x_1x)
     }
 
-    /// Decimates two chronological `2x` mono samples `(sub0, sub1)` back to one `1x` mono sample.
+    /// Decimates two chronological `2x` mono samples `(sub0, sub1)` using rate-bracketed
+    /// `DECIM47_LIVE` table `table_idx in 0..3`.
+    #[inline(always)]
+    pub fn downsample_1ch_with_table(&mut self, sub0: f32, sub1: f32, table_idx: usize) -> f32 {
+        self.dn47.step_with_table(sub0, sub1, table_idx)
+    }
+
+    /// Decimates two chronological `2x` mono samples `(sub0, sub1)` using the nominal `48 kHz` table.
     #[inline(always)]
     pub fn downsample_1ch(&mut self, sub0: f32, sub1: f32) -> f32 {
-        self.dn31.step(sub0, sub1)
+        self.dn47.step_with_table(sub0, sub1, 1)
     }
 }
 
-/// Exact `856 B` stereo `2Ch` Master-mode FIR filter bank (`HB63 + z^-1@2x + HB23`).
+/// Exact `976 B` stereo `2Ch` Master-mode FIR filter bank (`HB63 + z^-1@2x + HB23` up /
+/// `HB23 + DECIM63_MASTER` down).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct MasterFir2ChBank {
     /// Stage-1 `1x -> 2x` `63`-tap Kaiser half-band FIR upsampler (`248 B`).
     pub up63: HbFir63UpsamplerStereo,
-    /// Stage-1 `2x -> 1x` `63`-tap Kaiser half-band `2Ch` downsampler (`376 B`).
-    pub dn63: HbFir63Downsampler2Ch,
+    /// Stage-1 `2x -> 1x` `63`-tap sinc-equalized `DECIM63_MASTER` `2Ch` downsampler (`496 B`).
+    pub dn63: Decim63Downsampler2Ch,
     /// Stage-2 `2x -> 4x` `23`-tap Remez half-band FIR upsampler (`88 B`).
     pub up23: HbFir23UpsamplerStereo,
     /// Stage-2 `4x -> 2x` `23`-tap Remez half-band `2Ch` downsampler (`136 B`).
@@ -192,13 +214,13 @@ const _: () = assert!(size_of::<MasterFir2ChBank>() == MASTER_V5_FIR_2CH_BYTES);
 const _: () = assert!(align_of::<MasterFir2ChBank>() == 4);
 
 impl MasterFir2ChBank {
-    /// Creates a zero-initialized `856 B` stereo Master FIR bank.
+    /// Creates a zero-initialized `976 B` stereo Master FIR bank.
     #[inline]
     #[must_use]
     pub const fn new() -> Self {
         Self {
             up63: HbFir63UpsamplerStereo::new(),
-            dn63: HbFir63Downsampler2Ch::new(),
+            dn63: Decim63Downsampler2Ch::new(),
             up23: HbFir23UpsamplerStereo::new(),
             dn23: HbFir23Downsampler2Ch::new(),
             z_m1_2x: [0.0; 2],
@@ -226,12 +248,23 @@ impl MasterFir2ChBank {
         [s4_a[0], s4_a[1], s4_b[0], s4_b[1]]
     }
 
-    /// Downsamples four chronological `4x` stereo frames back to one `1x` frame (`HB23 -> HB63`).
+    /// Downsamples four chronological `4x` stereo frames back to one `1x` frame (`HB23 -> DECIM63_MASTER`)
+    /// using rate-bracketed table `table_idx in 0..4`.
     #[inline(always)]
-    pub fn downsample_4x_to_1x(&mut self, sub4: [[f32; 2]; 4]) -> [f32; 2] {
+    pub fn downsample_4x_to_1x_with_table(
+        &mut self,
+        sub4: [[f32; 2]; 4],
+        table_idx: usize,
+    ) -> [f32; 2] {
         let y2_a = self.dn23.step(sub4[0], sub4[1]);
         let y2_b = self.dn23.step(sub4[2], sub4[3]);
-        self.dn63.step(y2_a, y2_b)
+        self.dn63.step_with_table(y2_a, y2_b, table_idx)
+    }
+
+    /// Downsamples four chronological `4x` stereo frames back to one `1x` frame (`48 kHz` table).
+    #[inline(always)]
+    pub fn downsample_4x_to_1x(&mut self, sub4: [[f32; 2]; 4]) -> [f32; 2] {
+        self.downsample_4x_to_1x_with_table(sub4, 1)
     }
 
     /// Upsamples one `1x` stereo frame to two `2x` frames via `HB63` (`176.4/192 kHz` Master `2x`).
@@ -240,19 +273,29 @@ impl MasterFir2ChBank {
         self.up63.step([in_l, in_r])
     }
 
-    /// Downsamples two `2x` stereo frames back to one `1x` frame via `HB63`.
+    /// Downsamples two `2x` stereo frames back to one `1x` frame via `DECIM63_MASTER`.
+    #[inline(always)]
+    pub fn downsample_2x_to_1x_with_table(
+        &mut self,
+        sub2: [[f32; 2]; 2],
+        table_idx: usize,
+    ) -> [f32; 2] {
+        self.dn63.step_with_table(sub2[0], sub2[1], table_idx)
+    }
+
+    /// Downsamples two `2x` stereo frames back to one `1x` frame (`176.4/192 kHz` table `3`).
     #[inline(always)]
     pub fn downsample_2x_to_1x(&mut self, sub2: [[f32; 2]; 2]) -> [f32; 2] {
-        self.dn63.step(sub2[0], sub2[1])
+        self.dn63.step_with_table(sub2[0], sub2[1], 3)
     }
 }
 
-/// Exact `428 B` `1Ch` mono Master-mode FIR filter bank (`0-ULP` parity with [`MasterFir2ChBank`]).
+/// Exact `488 B` `1Ch` mono Master-mode FIR filter bank (`0-ULP` parity with [`MasterFir2ChBank`]).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct MasterFir1ChBank {
     pub up63: HbFir63UpsamplerMono,
-    pub dn63: HbFir63Downsampler1Ch,
+    pub dn63: Decim63Downsampler1Ch,
     pub up23: HbFir23UpsamplerMono,
     pub dn23: HbFir23Downsampler1Ch,
     pub z_m1_2x: f32,
@@ -261,13 +304,13 @@ pub struct MasterFir1ChBank {
 const _: () = assert!(size_of::<MasterFir1ChBank>() == MASTER_V5_FIR_2CH_BYTES / 2);
 
 impl MasterFir1ChBank {
-    /// Creates a zero-initialized `428 B` mono Master FIR bank.
+    /// Creates a zero-initialized `488 B` mono Master FIR bank.
     #[inline]
     #[must_use]
     pub const fn new() -> Self {
         Self {
             up63: HbFir63UpsamplerMono::new(),
-            dn63: HbFir63Downsampler1Ch::new(),
+            dn63: Decim63Downsampler1Ch::new(),
             up23: HbFir23UpsamplerMono::new(),
             dn23: HbFir23Downsampler1Ch::new(),
             z_m1_2x: 0.0,
@@ -292,12 +335,19 @@ impl MasterFir1ChBank {
         [s4_a[0], s4_a[1], s4_b[0], s4_b[1]]
     }
 
-    /// Downsamples four `4x` mono samples back to one `1x` sample (`HB23 -> HB63`).
+    /// Downsamples four `4x` mono samples back to one `1x` sample (`HB23 -> DECIM63_MASTER`)
+    /// using rate-bracketed table `table_idx in 0..4`.
     #[inline(always)]
-    pub fn downsample_4x_to_1x(&mut self, sub4: [f32; 4]) -> f32 {
+    pub fn downsample_4x_to_1x_with_table(&mut self, sub4: [f32; 4], table_idx: usize) -> f32 {
         let y2_a = self.dn23.step(sub4[0], sub4[1]);
         let y2_b = self.dn23.step(sub4[2], sub4[3]);
-        self.dn63.step(y2_a, y2_b)
+        self.dn63.step_with_table(y2_a, y2_b, table_idx)
+    }
+
+    /// Downsamples four `4x` mono samples back to one `1x` sample (`48 kHz` table).
+    #[inline(always)]
+    pub fn downsample_4x_to_1x(&mut self, sub4: [f32; 4]) -> f32 {
+        self.downsample_4x_to_1x_with_table(sub4, 1)
     }
 
     /// Upsamples one `1x` mono sample to two `2x` samples via `HB63`.
@@ -306,10 +356,16 @@ impl MasterFir1ChBank {
         self.up63.step(x_1x)
     }
 
-    /// Downsamples two `2x` mono samples back to one `1x` sample via `HB63`.
+    /// Downsamples two `2x` mono samples back to one `1x` sample via `DECIM63_MASTER`.
+    #[inline(always)]
+    pub fn downsample_2x_to_1x_with_table(&mut self, sub2: [f32; 2], table_idx: usize) -> f32 {
+        self.dn63.step_with_table(sub2[0], sub2[1], table_idx)
+    }
+
+    /// Downsamples two `2x` mono samples back to one `1x` sample (`176.4/192 kHz` table `3`).
     #[inline(always)]
     pub fn downsample_2x_to_1x(&mut self, sub2: [f32; 2]) -> f32 {
-        self.dn63.step(sub2[0], sub2[1])
+        self.dn63.step_with_table(sub2[0], sub2[1], 3)
     }
 }
 
@@ -444,38 +500,38 @@ mod tests {
 
     #[test]
     fn test_v5_pdc_table_and_exact_sizes_across_44k1_to_384k() {
-        assert_eq!(size_of::<CoreOversamplerLiveHotV5>(), 304);
-        assert_eq!(size_of::<CoreOversamplerLiveMono1Ch>(), 152);
-        assert_eq!(size_of::<MasterFir2ChBank>(), 856);
-        assert_eq!(size_of::<MasterFir1ChBank>(), 428);
+        assert_eq!(size_of::<CoreOversamplerLiveHotV5>(), 488);
+        assert_eq!(size_of::<CoreOversamplerLiveMono1Ch>(), 244);
+        assert_eq!(size_of::<MasterFir2ChBank>(), 976);
+        assert_eq!(size_of::<MasterFir1ChBank>(), 488);
 
         assert_eq!(
             resolve_v5_m_core_and_pdc(RenderMode::Live, 44_100.0),
-            (2, 16)
+            (2, 20)
         );
         assert_eq!(
             resolve_v5_m_core_and_pdc(RenderMode::Live, 48_000.0),
-            (2, 16)
+            (2, 20)
         );
         assert_eq!(
             resolve_v5_m_core_and_pdc(RenderMode::Live, 96_000.0),
-            (2, 16)
+            (2, 20)
         );
         assert_eq!(
             resolve_v5_m_core_and_pdc(RenderMode::Live, 176_400.0),
-            (2, 16)
+            (2, 20)
         );
         assert_eq!(
             resolve_v5_m_core_and_pdc(RenderMode::Live, 192_000.0),
-            (2, 16)
+            (2, 20)
         );
         assert_eq!(
             resolve_v5_m_core_and_pdc(RenderMode::Live, 352_800.0),
-            (1, 2)
+            (1, 3)
         );
         assert_eq!(
             resolve_v5_m_core_and_pdc(RenderMode::Live, 384_000.0),
-            (1, 2)
+            (1, 3)
         );
 
         assert_eq!(
@@ -500,11 +556,11 @@ mod tests {
         );
         assert_eq!(
             resolve_v5_m_core_and_pdc(RenderMode::Master, 352_800.0),
-            (1, 2)
+            (1, 3)
         );
         assert_eq!(
             resolve_v5_m_core_and_pdc(RenderMode::Master, 384_000.0),
-            (1, 2)
+            (1, 3)
         );
 
         assert_eq!(

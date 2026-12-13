@@ -5,8 +5,10 @@
 //!   `T_sparse_ER`.
 //! - `Node 1` mid-strip `tau_ring = tau_phys * f_host - D_node1 >= 53` lag subtraction, `0` cycles
 //!   when inactive, and `0-ULP` `process(1) == process(4) == process(16)`.
-//! - `Live 2x` (`PDC = 16 / 16 / 2`) vs `Master` (`PDC = 38 / 32 / 2`) delay-period and `"TSYN"`
-//!   LFO phase parity across `44.1..384 kHz`, plus `modal_poles_q8()` on `SonaVm` & `DynamicSonaVm`.
+//! - `Live 2x` (`PDC = 20 / 20 / 3`) vs `Master` (`PDC = 38 / 32 / 3`) delay-period, `"TSYN"`
+//!   LFO phase parity, and `< 0.06 dB` active-strip (`L_2` & `L_4`, `lin_mix in [0, 1]`)
+//!   single-weight `0..20 kHz` passband parity across `44.1..384 kHz`, plus `modal_poles_q8()` on
+//!   `SonaVm` & `DynamicSonaVm`.
 
 #![forbid(unsafe_code)]
 
@@ -540,5 +542,156 @@ fn test_v5_live_vs_master_tsyn_lfo_phase_parity_and_modal_poles_q8_across_backen
         assert_eq!(dvm.get_latency_samples(), SONA_V5_MASTER_4X_PDC);
         dvm.switch_tier(Tier::Full).unwrap();
         assert_ne!(dvm.modal_poles_q8()[8], (0, 0));
+    }
+}
+
+fn build_v5_active_strip_unity_fixture(lin_mix: f32, use_l2_readout: bool) -> Vec<u8> {
+    let mut a0 = DnamBinBuildInput::default_arena0_lite();
+    a0.meta_and_pooled_pq.pipeline_flags = U32::new(PIPE_CANONICAL_V5_SONA);
+    a0.meta_and_pooled_pq.sona_meta_flags = U32::new(SONA_META_OS2X);
+    a0.meta_and_pooled_pq.cell_desc.cell_flags = U32::new(SONA_META_OS2X);
+    a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x0001);
+    a0.meta_and_pooled_pq.g_di_lr = [F32::new(0.0), F32::new(0.0)];
+
+    // Pure unity active-strip cascade: S_0..S_3 all have drive = 2/3 (unity AlgADAA1 small-signal
+    // gain matching lin_mix = 1.0) and configurable lin_mix; L_0..L_4 pass pure direct feed (c_u = 1).
+    let mut s = SonaV5AtomicStripWire::identity();
+    s.w_in_mid_fp16 = fp16_arr([1.0, 0.0, 0.0, 0.0]);
+    s.w_in_side_fp16 = [U16::new(0); 4];
+    for c in 0..5 {
+        s.stages_l[c].c_lp_fp16 = [U16::new(0); 4];
+        s.stages_l[c].c_bp_fp16 = [U16::new(0); 4];
+        s.stages_l[c].c_u_fp16 = fp16_arr([1.0, 1.0, 1.0, 1.0]);
+    }
+    let drive_unity = 2.0_f32 / 3.0_f32;
+    for c in 0..4 {
+        s.stages_s[c].drive_fp16 = fp16_arr([drive_unity; 4]);
+        s.stages_s[c].lin_mix_fp16 = fp16_arr([lin_mix; 4]);
+    }
+    s.w_ro_lr_f32 = [[F32::new(0.0); 24]; 2];
+    // Orthogonal readout: L_2 HP lane 0 is index 8, L_4 HP lane 0 is index 20 (since L_c has c_u=1,
+    // c_lp=0, c_bp=0, the direct bypass emerges on LP/BP/HP? Wait: in SVF readout, u_out = c_lp*lp
+    // + c_bp*bp + c_u*u, and readout taps are [lp, bp, hp] where hp = u - k*bp - lp; with g->0,
+    // hp == u! So set log2_fc_hz to 3.5 (~11 Hz) and read HP tap, OR read LP with fc=nyq? Even
+    // simpler: with log2_fc_hz = 3.5 (11.3 Hz) -> g ~ 1e-4, wait no, at 100 Hz HP of 11 Hz has 0.05 dB!
+    // Wait: exact all-frequency unity tap on [LP, BP, HP] is LP + k*BP + HP = u identically!)
+    let k_val = 1.0_f32;
+    for c in 0..5 {
+        s.stages_l[c].k_fp16 = fp16_arr([k_val; 4]);
+    }
+    let base = if use_l2_readout { 0 } else { 12 };
+    // LP[0] + k * BP[0] + HP[0] == u identically at all frequencies & all sample rates!
+    s.w_ro_lr_f32[0][base] = F32::new(1.0);
+    s.w_ro_lr_f32[0][base + 4] = F32::new(k_val);
+    s.w_ro_lr_f32[0][base + 8] = F32::new(1.0);
+    s.w_ro_lr_f32[1][base] = F32::new(1.0);
+    s.w_ro_lr_f32[1][base + 4] = F32::new(k_val);
+    s.w_ro_lr_f32[1][base + 8] = F32::new(1.0);
+
+    a0.strip_0 = s;
+    a0.t_dense_lite.fir_l[0] = F32::new(0.0);
+    a0.t_dense_lite.fir_r[0] = F32::new(0.0);
+    a0.control_bus.tank_dry_mix_fp16 = fp16_val(1.0);
+
+    encode_dnam_bin(&DnamBinBuildInput {
+        reference_sample_rate_hz: 48_000,
+        header_flags: DNBN_FLAG_STEREO_OUT,
+        ext_ring_pow2_frames: 0,
+        ext_ring_lines: 0,
+        ext_ring_format: 0,
+        declared_max_delay_48k: 64,
+        dc_blocker_pole_5hz: TANK_DC_BLOCKER_48K_F32,
+        tail_time_ms: 0.0,
+        switch_xfade_samples: 0,
+        content_hash_prefix: [0; 8],
+        controls: &[],
+        tsyn: &[],
+        arena0: &a0,
+        arena1: None,
+        arena2: None,
+        arena3: None,
+    })
+    .expect("encode v5 active-strip unity fixture")
+}
+
+/// verify[arch.bounce.oversampling]
+/// verify[dsp.router.signal-flow]
+#[test]
+fn test_v5_single_weight_multirate_active_strip_passband_parity_under_0_06_db() {
+    let rates: [(f32, usize, usize); 8] = [
+        (44_100.0, SONA_V5_LIVE_2X_PDC, SONA_V5_MASTER_4X_PDC),
+        (48_000.0, SONA_V5_LIVE_2X_PDC, SONA_V5_MASTER_4X_PDC),
+        (88_200.0, SONA_V5_LIVE_2X_PDC, SONA_V5_MASTER_4X_PDC),
+        (96_000.0, SONA_V5_LIVE_2X_PDC, SONA_V5_MASTER_4X_PDC),
+        (176_400.0, SONA_V5_LIVE_2X_PDC, SONA_V5_MASTER_2X_PDC),
+        (192_000.0, SONA_V5_LIVE_2X_PDC, SONA_V5_MASTER_2X_PDC),
+        (352_800.0, SONA_V5_BYPASS_1X_PDC, SONA_V5_BYPASS_1X_PDC),
+        (384_000.0, SONA_V5_BYPASS_1X_PDC, SONA_V5_BYPASS_1X_PDC),
+    ];
+    let probe_freqs: [f64; 6] = [1_000.0, 5_000.0, 10_000.0, 15_000.0, 18_000.0, 20_000.0];
+    let amp = 1.0e-3_f64;
+    let warmup = 160_usize;
+    let meas = 512_usize;
+    let total = warmup + meas;
+
+    for use_l2 in [false, true] {
+        for &lin_mix in &[0.0_f32, 0.5_f32, 1.0_f32] {
+            let bin = build_v5_active_strip_unity_fixture(lin_mix, use_l2);
+            let mut global_min_db = f64::INFINITY;
+            let mut global_max_db = f64::NEG_INFINITY;
+
+            for &(sr, exp_live_pdc, exp_master_pdc) in &rates {
+                for (mode, exp_pdc) in [
+                    (RenderMode::Live, exp_live_pdc),
+                    (RenderMode::Master, exp_master_pdc),
+                ] {
+                    let mut vm =
+                        SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin, Tier::Lite, sr)
+                            .unwrap();
+                    vm.set_render_mode(mode).unwrap();
+                    assert_eq!(vm.get_latency_samples(), exp_pdc);
+
+                    for &f_target in &probe_freqs {
+                        vm.reset();
+                        let sr64 = f64::from(sr);
+                        // Coherent DFT bin <= f_target so window leakage is identically zero.
+                        let k_bin = ((f_target * (meas as f64) / sr64).floor()).max(1.0);
+                        let f_coh = k_bin * sr64 / (meas as f64);
+                        let omega = core::f64::consts::TAU * f_coh / sr64;
+
+                        let inp: Vec<f32> = (0..total)
+                            .map(|n| (amp * (omega * (n as f64)).sin()) as f32)
+                            .collect();
+                        let mut out_l = vec![0.0_f32; total];
+                        let mut out_r = vec![0.0_f32; total];
+                        vm.process_block(&inp, &inp, &mut out_l, &mut out_r)
+                            .unwrap();
+
+                        let mut re = 0.0_f64;
+                        let mut im = 0.0_f64;
+                        for n in warmup..total {
+                            let y = f64::from(out_l[n]);
+                            let ang = omega * (n as f64);
+                            re += y * ang.cos();
+                            im -= y * ang.sin();
+                        }
+                        let mag = 2.0 * (re * re + im * im).sqrt() / (meas as f64);
+                        let db = 20.0 * (mag / amp).log10();
+                        global_min_db = global_min_db.min(db);
+                        global_max_db = global_max_db.max(db);
+                        assert!(
+                            db.abs() < 0.055,
+                            "SonaVm flatness exceeded: l2={use_l2} lin_mix={lin_mix} sr={sr} mode={mode:?} f={f_coh:.1} Hz -> {db:+.4} dB"
+                        );
+                    }
+                }
+            }
+
+            let spread_db = global_max_db - global_min_db;
+            assert!(
+                spread_db < 0.06,
+                "SonaVm cross-rate/mode parity spread exceeded: l2={use_l2} lin_mix={lin_mix} spread={spread_db:.4} dB (min={global_min_db:+.4}, max={global_max_db:+.4})"
+            );
+        }
     }
 }

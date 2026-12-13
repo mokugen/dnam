@@ -2,10 +2,11 @@
 //! (`CoreOversampler`) separating the `1x` host-rate perimeter from the `<= 384 kHz` `Core`
 //! (`ADR-0026`, `ADR-0030`, `ref[arch.bounce.oversampling]`, `ref[dsp.router.signal-flow]`).
 //!
-//! - `Live`: Hot `CoreOversamplerLiveHot` (`HB31_LIVE` `2Ch` `304 B` / `1Ch` `152 B`,
-//!   `PDC = 16` @ `44.1..192 kHz`, `2` @ `352.8..384 kHz`) inside `SonaLiteHotPrefix`.
-//! - `Master`: Cold `CoreOversamplerMasterCold` (`HB63 + z^-1 + HB23` `2Ch` `856 B` / `1Ch` `428 B`
-//!   + `8`-strip `Box2` + rate-aware `3`/`2`-microchunk control ring, `PDC = 38 / 32 / 2`).
+//! - `Live`: Hot `CoreOversamplerLiveHot` (`HB31_LIVE` up + `DECIM47_LIVE` down `2Ch` `488 B` /
+//!   `1Ch` `244 B`, `PDC = 20` @ `44.1..192 kHz`, `3` @ `352.8..384 kHz`) inside `SonaLiteHotPrefix`.
+//! - `Master`: Cold `CoreOversamplerMasterCold` (`HB63 + z^-1 + HB23` up / `HB23 + DECIM63_MASTER`
+//!   down `2Ch` `976 B` / `1Ch` `488 B` + `8`-strip `Box2` + rate-aware `3`/`2`-microchunk control
+//!   ring, `PDC = 38 / 32 / 3`).
 //!
 //! Strictly `#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, zero `FDIV`/`FSQRT`/`IDIV`/`libm`.
 
@@ -31,10 +32,10 @@ pub use v5::{
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub enum RenderMode {
-    /// Low-latency real-time mode (`HB31_LIVE` `2x` capped at `384 kHz`, `PDC = 16 / 16 / 2`).
+    /// Low-latency real-time mode (`HB31_LIVE` up / `DECIM47_LIVE` down `2x`, `PDC = 20 / 20 / 3`).
     #[default]
     Live = 0,
-    /// Offline bounce / mastering mode (`HB63 + z^-1 + HB23 + Box2`, `PDC = 38 / 32 / 2`).
+    /// Offline bounce / mastering mode (`HB63 + z^-1 + HB23` / `DECIM63_MASTER + Box2`, `PDC = 38 / 32 / 3`).
     Master = 1,
 }
 
@@ -45,7 +46,7 @@ pub struct CoreOversampler {
     pub mode: RenderMode,
     /// Effective Core integer oversampling multiplier `m_core in {1, 2, 4}` (`m_core * f_host <= 384 kHz`).
     pub m_core: usize,
-    /// Exact integer Plugin Delay Compensation (`PDC`) in `1x` host samples (`16 / 38 / 32 / 2`).
+    /// Exact integer Plugin Delay Compensation (`PDC`) in `1x` host samples (`20 / 38 / 32 / 3`).
     pub pdc_samples: usize,
 }
 
@@ -83,19 +84,19 @@ mod tests {
     fn test_core_oversampler_v5_pdc_and_m_core_table() {
         assert_eq!(
             CoreOversampler::resolve_m_core_and_pdc(RenderMode::Live, 44_100.0),
-            (2, 16)
+            (2, 20)
         );
         assert_eq!(
             CoreOversampler::resolve_m_core_and_pdc(RenderMode::Live, 48_000.0),
-            (2, 16)
+            (2, 20)
         );
         assert_eq!(
             CoreOversampler::resolve_m_core_and_pdc(RenderMode::Live, 192_000.0),
-            (2, 16)
+            (2, 20)
         );
         assert_eq!(
             CoreOversampler::resolve_m_core_and_pdc(RenderMode::Live, 384_000.0),
-            (1, 2)
+            (1, 3)
         );
         assert_eq!(
             CoreOversampler::resolve_m_core_and_pdc(RenderMode::Master, 48_000.0),
@@ -111,8 +112,8 @@ mod tests {
         );
         assert_eq!(
             CoreOversampler::resolve_m_core_and_pdc(RenderMode::Master, 384_000.0),
-            (1, 2)
+            (1, 3)
         );
-        assert_eq!(CoreOversampler::default().pdc_samples, 16);
+        assert_eq!(CoreOversampler::default().pdc_samples, 20);
     }
 }

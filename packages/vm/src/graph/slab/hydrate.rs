@@ -18,6 +18,7 @@ use dnam_kernels::QUAD_FLAG_HAS_EXT;
 use dnam_kernels::{
     SONA_V5_MAX_STRIPS, T1PlusParams, algebraic_unit_rotor_f32,
     compute_t1_dc_blocker_coeffs_clamped, interpolate_hilbert_h1_alphas_f64,
+    os_rate_bracket_from_sr_hz,
 };
 
 use crate::bin::{
@@ -432,6 +433,7 @@ fn populate_v5_arenas_into_slab<B: GraphBackend>(
     );
     slab.set_flag(FLAG_CROSSBAR_ACTIVE, crossbar_on);
     slab.lite.tier = active_tier;
+    slab.lite.os_rate_idx = os_rate_bracket_from_sr_hz(zoh.host_rate_hz);
     slab.lite.phasors.phase = base_phases;
     slab.lite.tank_dry_mix_eff_fp16 = f32_to_fp16(base_tank_dry_mix);
     slab.cold_mut().base_tank_dry_mix = base_tank_dry_mix;

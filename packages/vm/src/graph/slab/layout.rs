@@ -1,4 +1,4 @@
-//! Prefix-ordered L1D `SONA v5.0` `SonaHotSlab` (`3,904 / 6,400 / 11,008 / 19,008 B`) layout
+//! Prefix-ordered L1D `SONA v5.0` `SonaHotSlab` (`4,032 / 6,528 / 11,136 / 19,136 B`) layout
 //! facade and runtime flags (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, `ADR-0030`,
 //! `ref[arch.tiers.state-ram]`).
 
@@ -39,14 +39,14 @@ pub const FLAG_WET_POLARITY_INV: u8 = 1 << 6;
 /// Fixed linear crossfade duration across runtime tier switches (`48` host frames, `REQ-5.4`).
 pub const TIER_SWITCH_XFADE_SAMPLES: u16 = 48;
 
-const _: () = assert!(SONA_LITE_HOT_BYTES == 3_904 && SONA_LITE_HOT_BYTES <= 4_608);
-const _: () = assert!(SONA_LITE_HOT_BYTES + SONA_FULL_HOT_DELTA_BYTES == 6_400);
+const _: () = assert!(SONA_LITE_HOT_BYTES == 4_032 && SONA_LITE_HOT_BYTES <= 4_608);
+const _: () = assert!(SONA_LITE_HOT_BYTES + SONA_FULL_HOT_DELTA_BYTES == 6_528);
 const _: () =
-    assert!(SONA_LITE_HOT_BYTES + SONA_FULL_HOT_DELTA_BYTES + SONA_PRO_HOT_DELTA_BYTES == 11_008);
+    assert!(SONA_LITE_HOT_BYTES + SONA_FULL_HOT_DELTA_BYTES + SONA_PRO_HOT_DELTA_BYTES == 11_136);
 const _: () = assert!(
     SONA_LITE_HOT_BYTES
         + SONA_FULL_HOT_DELTA_BYTES
         + SONA_PRO_HOT_DELTA_BYTES
         + SONA_ULTRA_HOT_DELTA_BYTES
-        == 19_008
+        == 19_136
 );

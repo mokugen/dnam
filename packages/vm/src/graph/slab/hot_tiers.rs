@@ -1,5 +1,5 @@
-//! `SONA v5.0` cache-locked `4`-tier L1D hot prefix/delta layouts (`3,904 / 6,400 / 11,008 /
-//! 19,008 B`, `align(64)`), continuous-time `L_modal` (`ApModalBank8`) hydrator / `3 kHz` retuner,
+//! `SONA v5.0` cache-locked `4`-tier L1D hot prefix/delta layouts (`4,032 / 6,528 / 11,136 /
+//! 19,136 B`, `align(64)`), continuous-time `L_modal` (`ApModalBank8`) hydrator / `3 kHz` retuner,
 //! and `DNPR` `modal_poles_q8[16]` exporter (`ADR-0030`, `ref[arch.tiers.state-ram]`,
 //! `ref[dsp.op-m.kautz.tier-allocation]`).
 //!
@@ -11,7 +11,8 @@ use core::mem::{align_of, size_of};
 
 use dnam_kernels::{
     AP_MODAL_BANK_BIQUADS, ApModalBank8, L_MODAL_MAX_K, L_MODAL_MIN_K, MIN_TPT_G, PhasorQ32Bank4,
-    SONA_V5_HOT_L1D_BYTES, SONA_V5_HOT_L1D_CEILINGS, prewarp_tan_pi_f_over_fs_f32,
+    SONA_V5_HOT_L1D_BYTES, SONA_V5_HOT_L1D_CEILINGS, Sharpener3Stereo,
+    prewarp_tan_pi_f_over_fs_f32,
 };
 
 use crate::bin::LModalSvfQuadWire;
@@ -33,13 +34,13 @@ pub const MAX_L_MODAL_BANKS: usize = 4;
 /// Maximum number of `L_modal` biquads across `Ultra` (`32`).
 pub const MAX_L_MODAL_BIQUADS: usize = MAX_L_MODAL_BANKS * AP_MODAL_BANK_BIQUADS;
 
-/// Exact `Tier::Lite` hot L1D prefix footprint (`3,904 B == 61 CL <= 4,608 B`).
+/// Exact `Tier::Lite` hot L1D prefix footprint (`4,032 B == 63 CL <= 4,608 B`).
 pub const SONA_V5_LITE_HOT_BYTES: usize = SONA_V5_HOT_L1D_BYTES[0];
-/// Exact `Tier::Full` hot L1D delta footprint (`2,496 B == 39 CL`; cumulative `6,400 B <= 8,192 B`).
+/// Exact `Tier::Full` hot L1D delta footprint (`2,496 B == 39 CL`; cumulative `6,528 B <= 8,192 B`).
 pub const SONA_V5_FULL_HOT_DELTA_BYTES: usize = SONA_V5_HOT_L1D_BYTES[1] - SONA_V5_HOT_L1D_BYTES[0];
-/// Exact `Tier::Pro` hot L1D delta footprint (`4,608 B == 72 CL`; cumulative `11,008 B <= 16,384 B`).
+/// Exact `Tier::Pro` hot L1D delta footprint (`4,608 B == 72 CL`; cumulative `11,136 B <= 16,384 B`).
 pub const SONA_V5_PRO_HOT_DELTA_BYTES: usize = SONA_V5_HOT_L1D_BYTES[2] - SONA_V5_HOT_L1D_BYTES[1];
-/// Exact `Tier::Ultra` hot L1D delta footprint (`8,000 B == 125 CL`; cumulative `19,008 B <= 32,768 B`).
+/// Exact `Tier::Ultra` hot L1D delta footprint (`8,000 B == 125 CL`; cumulative `19,136 B <= 32,768 B`).
 pub const SONA_V5_ULTRA_HOT_DELTA_BYTES: usize =
     SONA_V5_HOT_L1D_BYTES[3] - SONA_V5_HOT_L1D_BYTES[2];
 
@@ -48,7 +49,7 @@ const LOG2_20000_HZ: f64 = 1.0 + 4.0 * core::f64::consts::LOG2_10;
 const LOG2_1000_F32: f32 = 3.0 * core::f32::consts::LOG2_10;
 const INV_LOG2_1000: f64 = 1.0 / (LOG2_20000_HZ - LOG2_20_HZ);
 
-const _: () = assert!(SONA_V5_LITE_HOT_BYTES == 3_904);
+const _: () = assert!(SONA_V5_LITE_HOT_BYTES == 4_032);
 const _: () = assert!(SONA_V5_FULL_HOT_DELTA_BYTES == 2_496);
 const _: () = assert!(SONA_V5_PRO_HOT_DELTA_BYTES == 4_608);
 const _: () = assert!(SONA_V5_ULTRA_HOT_DELTA_BYTES == 8_000);
@@ -67,7 +68,7 @@ const _: () = assert!(
         <= SONA_V5_HOT_L1D_CEILINGS[3]
 );
 
-/// Contiguous `3,904 B` (`61 CL <= 4,608 B`, `align(64)`) L1D hot prefix holding every
+/// Contiguous `4,032 B` (`63 CL <= 4,608 B`, `align(64)`) L1D hot prefix holding every
 /// `Tier::Lite` audio state and parameter (`ref[arch.tiers.state-ram]`).
 #[repr(C, align(64))]
 #[derive(Clone, Debug, PartialEq)]
@@ -88,46 +89,50 @@ pub struct SonaLiteHotPrefixV5 {
     pub transport_quad0: TransportQuadHotCompact,
     /// Inline Quad 0 `fp16[4]` delay ring (`512 B`, off `2520..3032`).
     pub transport0_ring: [[u16; 4]; TRANSPORT_INLINE_QUAD0_CAP],
-    /// `Live 2x` `HB31_LIVE` `2Ch` oversampler (`304 B`, off `3032..3336`).
+    /// `Live 2x` `HB31_LIVE` up / `DECIM47_LIVE` down `2Ch` oversampler (`488 B`, off `3032..3520`).
     pub live_os: CoreOversamplerLiveHotV5,
-    /// Pooled Atom `P` (`H1` + `T1` DC + `T1+`, `328 B`, off `3336..3664`).
+    /// Pooled Atom `P` (`H1` + `T1` DC + `T1+`, `328 B`, off `3520..3848`).
     pub pooled_p: PooledBusPHot,
-    /// Pooled Atom `Q` (`OpNPreV4HotState`, `36 B`, off `3664..3700`).
+    /// Pooled Atom `Q` (`OpNPreV4HotState`, `36 B`, off `3848..3884`).
     pub pooled_q: PooledBusQHot,
-    /// `4x Q0.32` quadrature phasor bank (`32 B`, off `3700..3732`).
+    /// `4x Q0.32` quadrature phasor bank (`32 B`, off `3884..3916`).
     pub phasors: PhasorQ32Bank4,
-    /// Direct dry bypass gains `G_di[L, R]` (`8 B`, off `3732..3740`).
+    /// `352.8..384 kHz` `1x` post-core `3`-tap sinc sharpener (`16 B`, off `3916..3932`).
+    pub sharpener_1x: Sharpener3Stereo,
+    /// Direct dry bypass gains `G_di[L, R]` (`8 B`, off `3932..3940`).
     pub g_di_lr: [f32; 2],
-    /// Deterministic host sample counter (`4 B`, off `3740..3744`).
+    /// Deterministic host sample counter (`4 B`, off `3940..3944`).
     pub sample_tick: u32,
-    /// `3 x 4` pooled `P` carrier basis weights (`24 B` `fp16`, off `3744..3768`).
+    /// `3 x 4` pooled `P` carrier basis weights (`24 B` `fp16`, off `3944..3968`).
     pub carrier_basis_w_fp16: [[u16; 4]; 3],
-    /// Stereo carrier phase offset cosines (`8 B` `fp16`, off `3768..3776`).
+    /// Stereo carrier phase offset cosines (`8 B` `fp16`, off `3968..3976`).
     pub phasor_st_cos_fp16: [u16; 4],
-    /// Stereo carrier phase offset sines (`8 B` `fp16`, off `3776..3784`).
+    /// Stereo carrier phase offset sines (`8 B` `fp16`, off `3976..3984`).
     pub phasor_st_sin_fp16: [u16; 4],
-    /// `Node 0` pre-core temporal send/return `[send_l, send_r, ret_l, ret_r]` (`8 B` `fp16`, off `3784..3792`).
+    /// `Node 0` pre-core temporal send/return `[send_l, send_r, ret_l, ret_r]` (`8 B` `fp16`, off `3984..3992`).
     pub node0_t_route_fp16: [u16; 4],
-    /// `Lite` Quad 0 `opt_to_lr` crossbar taps (`16 B` `fp16`, off `3792..3808`).
+    /// `Lite` Quad 0 `opt_to_lr` crossbar taps (`16 B` `fp16`, off `3992..4008`).
     pub opt_to_lr_lite_fp16: [[u16; 2]; 4],
-    /// Pooled `P` carrier output gain (`2 B` `fp16`, off `3808..3810`).
+    /// Pooled `P` carrier output gain (`2 B` `fp16`, off `4008..4010`).
     pub op_p_gain_fp16: u16,
-    /// Pooled `T` crossbar tap gain (`2 B` `fp16`, off `3810..3812`).
+    /// Pooled `T` crossbar tap gain (`2 B` `fp16`, off `4010..4012`).
     pub op_t_gain_fp16: u16,
-    /// Tank dry mix scale (`2 B` `fp16`, off `3812..3814`).
+    /// Tank dry mix scale (`2 B` `fp16`, off `4012..4014`).
     pub tank_dry_mix_eff_fp16: u16,
-    /// `slot 31 L/R` stereo differential AM linear gains (`4 B` `fp16`, off `3814..3818`).
+    /// `slot 31 L/R` stereo differential AM linear gains (`4 B` `fp16`, off `4014..4018`).
     pub slot31_lr_gain_fp16: [u16; 2],
-    /// `Node 0` pre-core `Q` blend mix (`2 B` `fp16`, off `3818..3820`).
+    /// `Node 0` pre-core `Q` blend mix (`2 B` `fp16`, off `4018..4020`).
     pub q_node0_mix_fp16: u16,
-    /// `Node 2` post-core `Q` blend mix (`2 B` `fp16`, off `3820..3822`).
+    /// `Node 2` post-core `Q` blend mix (`2 B` `fp16`, off `4020..4022`).
     pub q_node2_mix_fp16: u16,
-    /// Active runtime tier (`1 B`, off `3822..3823`).
+    /// Active runtime tier (`1 B`, off `4022..4023`).
     pub tier: Tier,
-    /// Active runtime flags (`FLAG_*`, `1 B`, off `3823..3824`).
+    /// Active runtime flags (`FLAG_*`, `1 B`, off `4023..4024`).
     pub flags: u8,
-    /// Explicit zero padding aligning `SonaLiteHotPrefixV5` to `3,904 B` (`61 CL`, off `3824..3904`).
-    pub _pad_tail: [u8; 80],
+    /// Cold-hydrated host sample-rate bracket (`0..=5`, `os_rate_bracket_from_sr_hz`, `1 B`, off `4024..4025`).
+    pub os_rate_idx: u8,
+    /// Explicit zero padding aligning `SonaLiteHotPrefixV5` to `4,032 B` (`63 CL`, off `4025..4032`).
+    pub _pad_tail: [u8; 7],
 }
 
 impl SonaLiteHotPrefixV5 {
@@ -148,6 +153,7 @@ impl SonaLiteHotPrefixV5 {
             pooled_p: PooledBusPHot::new_48k(),
             pooled_q: PooledBusQHot::zero(),
             phasors: PhasorQ32Bank4::new([0; 4], [0; 4]),
+            sharpener_1x: Sharpener3Stereo::new(),
             g_di_lr: [0.0; 2],
             sample_tick: 0,
             carrier_basis_w_fp16: [[0; 4]; 3],
@@ -163,7 +169,8 @@ impl SonaLiteHotPrefixV5 {
             q_node2_mix_fp16: 0,
             tier: Tier::Lite,
             flags: 0,
-            _pad_tail: [0; 80],
+            os_rate_idx: 1,
+            _pad_tail: [0; 7],
         }
     }
 }
@@ -488,26 +495,26 @@ mod tests {
     /// verify[dsp.head.tier-equivalence]
     #[test]
     fn test_v5_hot_slab_tier_footprints_and_l_modal_hydration_and_poles_q8() {
-        assert_eq!(size_of::<SonaLiteHotPrefixV5>(), 3_904);
+        assert_eq!(size_of::<SonaLiteHotPrefixV5>(), 4_032);
         assert_eq!(size_of::<SonaFullHotDeltaV5>(), 2_496);
         assert_eq!(size_of::<SonaProHotDeltaV5>(), 4_608);
         assert_eq!(size_of::<SonaUltraHotDeltaV5>(), 8_000);
         assert_eq!(
             size_of::<SonaLiteHotPrefixV5>() + size_of::<SonaFullHotDeltaV5>(),
-            6_400
+            6_528
         );
         assert_eq!(
             size_of::<SonaLiteHotPrefixV5>()
                 + size_of::<SonaFullHotDeltaV5>()
                 + size_of::<SonaProHotDeltaV5>(),
-            11_008
+            11_136
         );
         assert_eq!(
             size_of::<SonaLiteHotPrefixV5>()
                 + size_of::<SonaFullHotDeltaV5>()
                 + size_of::<SonaProHotDeltaV5>()
                 + size_of::<SonaUltraHotDeltaV5>(),
-            19_008
+            19_136
         );
 
         let mut q0 = LModalSvfQuadWire::neutral();

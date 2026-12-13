@@ -159,7 +159,10 @@ fn test_retime_384k_and_failure_atomic_offline_bounce_192k() {
         Err(VmError::InvalidSampleRate)
     );
     assert_eq!(vm_fail.slab().cold().render_mode, RenderMode::Live);
-    assert_eq!(vm_fail.get_latency_samples(), 16);
+    assert_eq!(
+        vm_fail.get_latency_samples(),
+        dnam_vm::graph::oversample::SONA_V5_LIVE_2X_PDC
+    );
     assert_eq!(
         vm_fail.slab().cold().convolver_fir_ext.mode(),
         ConvolverHighSrMode::HighSrKaiser
@@ -185,7 +188,10 @@ fn test_retime_384k_and_failure_atomic_offline_bounce_192k() {
         Err(VmError::InvalidSampleRate)
     );
     assert!(!dyn_fail.telemetry().offline_bounce);
-    assert_eq!(dyn_fail.telemetry().latency_samples, 16);
+    assert_eq!(
+        dyn_fail.telemetry().latency_samples,
+        dnam_vm::graph::oversample::SONA_V5_LIVE_2X_PDC
+    );
 }
 
 /// verify[dsp.crossbar.top-of-frame]

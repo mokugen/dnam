@@ -526,7 +526,10 @@ mod tests {
         let mut vm =
             SonaVm::<DefaultMathBackend>::open_dnam_bin(&buf[..n], Tier::Lite, 48_000.0, backing)
                 .unwrap();
-        assert_eq!(vm.get_latency_samples(), 16);
+        assert_eq!(
+            vm.get_latency_samples(),
+            crate::graph::oversample::SONA_V5_LIVE_2X_PDC
+        );
         assert_eq!(vm.apply_tempo_bpm(f32::NAN), 0);
         assert_ne!(
             vm.saturation_flags() & saturation_flags::INVALID_NONFINITE,

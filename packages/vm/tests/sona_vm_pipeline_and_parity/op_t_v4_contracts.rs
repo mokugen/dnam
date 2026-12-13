@@ -173,7 +173,10 @@ fn test_op_t_v4_crossbar_latency_invariance_set_render_mode_and_series_routing()
     }
     let wr_before = vm_sw.slab().lite.transport_quad0.write_ptr;
     let d_curr_before = vm_sw.slab().cold().transport_quad_runtime[0].d_curr;
-    assert_eq!(vm_sw.get_latency_samples(), 16);
+    assert_eq!(
+        vm_sw.get_latency_samples(),
+        dnam_vm::graph::oversample::SONA_V5_LIVE_2X_PDC
+    );
     vm_sw.set_render_mode(RenderMode::Master).unwrap();
     assert_eq!(vm_sw.get_latency_samples(), 38);
     assert_eq!(vm_sw.slab().lite.transport_quad0.write_ptr, wr_before);

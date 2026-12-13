@@ -1,5 +1,5 @@
 //! `SONA v5.0` cold tail storage, `!alloc` [`SonaSlabBacking`], and cumulative [`SonaHotSlab`]
-//! container (`3,904 / 6,400 / 11,008 / 19,008 B` exact hot L1D prefix/delta offsets;
+//! container (`4,032 / 6,528 / 11,136 / 19,136 B` exact hot L1D prefix/delta offsets;
 //! `#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, `ADR-0030`, `ref[arch.tiers.state-ram]`).
 
 #![forbid(unsafe_code)]
@@ -9,7 +9,7 @@ use core::mem::offset_of;
 
 use dnam_kernels::{
     ApModalBank8, ER_SPARSE_RING_CAP, HilbertH1RemapHistory, OpNPreV4Hoisted, SONA_V5_MAX_STRIPS,
-    T1PlusParams,
+    Sharpener3Mono, T1PlusParams,
 };
 use zerocopy::FromZeros;
 
@@ -50,10 +50,10 @@ const CUM_ULTRA_OFFSET: usize = CUM_PRO_OFFSET + SONA_PRO_HOT_DELTA_BYTES;
 const CUM_COLD_OFFSET: usize = CUM_ULTRA_OFFSET + SONA_ULTRA_HOT_DELTA_BYTES;
 
 const _: () = assert!(U1X_PDC_RING_CAP.is_power_of_two() && U1X_PDC_RING_CAP > 38);
-const _: () = assert!(CUM_FULL_OFFSET == 3_904);
-const _: () = assert!(CUM_PRO_OFFSET == 6_400);
-const _: () = assert!(CUM_ULTRA_OFFSET == 11_008);
-const _: () = assert!(CUM_COLD_OFFSET == 19_008);
+const _: () = assert!(CUM_FULL_OFFSET == 4_032);
+const _: () = assert!(CUM_PRO_OFFSET == 6_528);
+const _: () = assert!(CUM_ULTRA_OFFSET == 11_136);
+const _: () = assert!(CUM_COLD_OFFSET == 19_136);
 
 /// Out-of-L1D `SONA v5.0` cold tail holding unified Arena 0 `ControlBus`, per-strip continuous-time
 /// bases & `W_ro_head`, `L_modal` bases & `modal_poles_q8`, `Master` oversampler, `1Ch` mono `Live`
@@ -72,6 +72,7 @@ pub struct SonaColdTail<'a, B: GraphBackend> {
     pub transport_schroeder: [PartitionedSchroederBank<'a>; TRANSPORT_MAX_QUADS],
     pub master_os: CoreOversamplerMasterCold,
     pub live_os_mono: CoreOversamplerLiveMono1Ch,
+    pub sharpener_1x_mono: Sharpener3Mono,
     pub node1_bridge: Node1MidStripBridgeCold,
     pub pooled_q_post: PooledBusQHot,
     pub wire_transport_quads: [TransportQuadWire; TRANSPORT_MAX_QUADS],
@@ -169,6 +170,7 @@ impl<B: GraphBackend> SonaColdTail<'_, B> {
             ],
             master_os: CoreOversamplerMasterCold::new(),
             live_os_mono: CoreOversamplerLiveMono1Ch::new(),
+            sharpener_1x_mono: Sharpener3Mono::new(),
             node1_bridge: Node1MidStripBridgeCold::inactive(),
             pooled_q_post: PooledBusQHot::zero(),
             wire_transport_quads: [TransportQuadWire::new_zeroed(); TRANSPORT_MAX_QUADS],
@@ -254,7 +256,7 @@ impl<B: GraphBackend> fmt::Debug for SonaSlabBacking<'_, B> {
     }
 }
 
-/// Complete `SONA v5.0` cache-locked execution slab (`3,904 / 6,400 / 11,008 / 19,008 B` exact
+/// Complete `SONA v5.0` cache-locked execution slab (`4,032 / 6,528 / 11,136 / 19,136 B` exact
 /// hot L1D tiers strictly preceding the out-of-L1D [`SonaColdTail`] pointer).
 #[repr(C, align(64))]
 #[derive(Debug)]
@@ -283,7 +285,7 @@ const _: () =
     assert!(offset_of!(SonaHotSlab<'static, DefaultMathBackend>, cold) == CUM_COLD_OFFSET);
 
 impl<'a, B: GraphBackend> SonaHotSlab<'a, B> {
-    /// Returns the exact cumulative `Live 2x` hot L1D footprint for `tier` (`3,904 / 6,400 / 11,008 / 19,008 B`).
+    /// Returns the exact cumulative `Live 2x` hot L1D footprint for `tier` (`4,032 / 6,528 / 11,136 / 19,136 B`).
     #[inline(always)]
     #[must_use]
     pub const fn active_hot_bytes(tier: Tier) -> usize {
