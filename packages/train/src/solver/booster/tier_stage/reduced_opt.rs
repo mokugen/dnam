@@ -43,7 +43,7 @@ pub(super) fn run_reduced_manifold_candidate_opt(
     let mut gl_buf = vec![0.0_f64; n];
     let mut gr_buf = vec![0.0_f64; n];
     let coherent = ctx.mean_gamma_phase_sq > 0.15;
-    let switch_step = if coherent && ctx.lbfgs_steps > 0 {
+    let switch_step = if coherent && ctx.lbfgs_steps >= 4 {
         ((ctx.lbfgs_steps * 2) / 3).max(1)
     } else {
         0
@@ -51,38 +51,55 @@ pub(super) fn run_reduced_manifold_candidate_opt(
 
     // =========================================================================
     // Phase 1: Exact Envelope-Theorem Reduced-Manifold VarPro L-BFGS
+    // Freeze post-strip `Node 2` (`opt_acoustic = false`) during inner-eliminated VarPro steps so
+    // L-BFGS cannot exploit the `(1 + T_dense + L_modal) * W_ro` bilinear scale gauge to shrink
+    // the `||W_ro||_2^2` ridge penalty without improving waveform fidelity.
     // =========================================================================
-    let mut opt = EmpiricalFisherLbfgs::new(dim);
-    if switch_step > 0 {
-        let mut best_x = x.clone();
-        let (m0, proj0) = eval_vp_trial(cand, ctx, vp_ctx, mask, &x)?;
+    let vp_mask = TierParamMask {
+        opt_acoustic: false,
+        ..mask
+    };
+    let (mut x_vp, lo_vp, hi_vp) = pack_tier_params(cand, vp_mask);
+    let vp_dim = x_vp.len();
+    if switch_step > 0 && vp_dim > 0 {
+        let mut vp_opt = EmpiricalFisherLbfgs::new(vp_dim);
+        let mut best_x_vp = x_vp.clone();
+        let (m0, proj0) = eval_vp_trial(cand, ctx, vp_ctx, vp_mask, &x_vp)?;
         let mut cur_vp_loss = proj0.vp_loss;
         let mut best_vp_loss = cur_vp_loss;
         *cand = m0;
-        let mut cur_grad = eval_vp_grad(cand, &proj0, ctx, vp_ctx, mask, &mut gl_buf, &mut gr_buf)?;
+        let mut cur_grad =
+            eval_vp_grad(cand, &proj0, ctx, vp_ctx, vp_mask, &mut gl_buf, &mut gr_buf)?;
 
         for _step in 0..switch_step {
-            let dir = opt.compute_direction(&cur_grad);
+            let dir = vp_opt.compute_direction(&cur_grad);
             let mut alpha = 1.0_f64;
             let mut accepted = false;
-            let mut x_next = vec![0.0_f64; dim];
+            let mut x_next = vec![0.0_f64; vp_dim];
             for _ls in 0..8 {
-                for k in 0..dim {
-                    x_next[k] = (x[k] + alpha * dir[k]).clamp(lo[k], hi[k]);
+                for k in 0..vp_dim {
+                    x_next[k] = (x_vp[k] + alpha * dir[k]).clamp(lo_vp[k], hi_vp[k]);
                 }
-                let (m_tr, proj_tr) = eval_vp_trial(cand, ctx, vp_ctx, mask, &x_next)?;
+                let (m_tr, proj_tr) = eval_vp_trial(cand, ctx, vp_ctx, vp_mask, &x_next)?;
                 if proj_tr.vp_loss.is_finite() && proj_tr.vp_loss < cur_vp_loss {
-                    let new_grad =
-                        eval_vp_grad(&m_tr, &proj_tr, ctx, vp_ctx, mask, &mut gl_buf, &mut gr_buf)?;
-                    let s_vec: Vec<f64> = (0..dim).map(|k| x_next[k] - x[k]).collect();
-                    let y_vec: Vec<f64> = (0..dim).map(|k| new_grad[k] - cur_grad[k]).collect();
-                    opt.record_curvature(s_vec, y_vec);
-                    x = x_next;
+                    let new_grad = eval_vp_grad(
+                        &m_tr,
+                        &proj_tr,
+                        ctx,
+                        vp_ctx,
+                        vp_mask,
+                        &mut gl_buf,
+                        &mut gr_buf,
+                    )?;
+                    let s_vec: Vec<f64> = (0..vp_dim).map(|k| x_next[k] - x_vp[k]).collect();
+                    let y_vec: Vec<f64> = (0..vp_dim).map(|k| new_grad[k] - cur_grad[k]).collect();
+                    vp_opt.record_curvature(s_vec, y_vec);
+                    x_vp = x_next;
                     cur_vp_loss = proj_tr.vp_loss;
                     cur_grad = new_grad;
                     if cur_vp_loss < best_vp_loss {
                         best_vp_loss = cur_vp_loss;
-                        best_x = x.clone();
+                        best_x_vp = x_vp.clone();
                         *cand = m_tr;
                     }
                     accepted = true;
@@ -94,10 +111,11 @@ pub(super) fn run_reduced_manifold_candidate_opt(
                 break;
             }
         }
-        x = best_x;
-        unpack_tier_params(cand, mask, &x);
+        unpack_tier_params(cand, vp_mask, &best_x_vp);
         enforce_lower_tier_lock(cand, ctx.locked_base, tier);
         refresh_closed_form_readouts(cand, ctx, vp_ctx, vp_cfg)?;
+        let (x_repacked, _, _) = pack_tier_params(cand, mask);
+        x = x_repacked;
     }
 
     // =========================================================================
@@ -106,6 +124,7 @@ pub(super) fn run_reduced_manifold_candidate_opt(
     if switch_step >= total_steps {
         return Ok(());
     }
+    let mut opt = EmpiricalFisherLbfgs::new(dim);
     let loss_cfg = UattLossConfig {
         sample_rate_hz: ctx.eval_cfg.sample_rate_hz,
         warmup: ctx.warmup,
@@ -258,8 +277,20 @@ pub(super) fn refresh_closed_form_readouts(
         vp_cfg,
         false,
     )?;
-    if ctx.opt_acoustic {
-        let _ = vp_ctx.project_active_er_gains_uplo_u(cand, &phi, &ctx.eval_cfg)?;
+    if ctx.opt_acoustic && vp_ctx.project_active_er_gains_uplo_u(cand, &phi, &ctx.eval_cfg)? {
+        let _ = solve_alternating_monic_varpro(
+            cand,
+            &phi,
+            StereoTrainingPairs {
+                in_l: ctx.dry_l,
+                in_r: ctx.dry_r,
+                target_l: ctx.target_l,
+                target_r: ctx.target_r,
+            },
+            &ctx.eval_cfg,
+            vp_cfg,
+            false,
+        )?;
     }
     enforce_lower_tier_lock(cand, ctx.locked_base, tier);
     Ok(())
@@ -349,4 +380,125 @@ fn build_uatt_refinement_weights(coherent: bool, is_stereo: bool) -> UattLossWei
     w.w_oob = 0.35;
     w.w_stereo = if is_stereo { 0.15 } else { 0.0 };
     w
+}
+
+#[cfg(test)]
+mod tests {
+    use core::f64::consts::TAU;
+
+    use dnam_vm::Tier;
+    use dnam_vm::bin::DNBN_FLAG_SINGLE_INPUT;
+
+    use crate::perceptual::loss::build_dry_guide_signal;
+    use crate::solver::booster::seeding::seed_broadband_modulatable_strip;
+    use crate::solver::eval::SonaV5EvalConfig;
+    use crate::solver::model::SparseErTapF64;
+
+    use super::*;
+
+    #[test]
+    fn test_reduced_manifold_opt_preserves_node2_gauge_and_reprojects_after_er() {
+        let sr = 48_000.0;
+        let n = 512;
+        let dry: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = (i as f64) / sr;
+                0.4 * (TAU * 220.0 * t).sin() + 0.25 * (TAU * 910.0 * t).cos()
+            })
+            .collect();
+        let eval_cfg = SonaV5EvalConfig {
+            tier: Tier::Lite,
+            sample_rate_hz: sr,
+            oversample_factor: 1,
+            allow_mono_4lane: true,
+            ..SonaV5EvalConfig::default()
+        };
+        let mut ref_m = SonaV5ModelF64::new(sr);
+        ref_m.oversample_factor = 1;
+        ref_m.header_flags = DNBN_FLAG_SINGLE_INPUT;
+        seed_broadband_modulatable_strip(&mut ref_m.strips[0], sr);
+        ref_m.strips[0].w_ro_lr[0][12..16].copy_from_slice(&[0.25; 4]);
+        ref_m.strips[0].w_ro_lr[1][12..16].copy_from_slice(&[0.25; 4]);
+        ref_m.t_dense_l[0] = 0.10;
+        ref_m.t_dense_r[0] = 0.10;
+        ref_m.t_sparse_er[0] = SparseErTapF64 {
+            delay_samples_48k: 48.0,
+            gain_l: 0.28,
+            gain_r: 0.28,
+            damp_log2_fc_hz: 0.0,
+        };
+        let ref_fwd = eval_v5_model_forward(&ref_m, &dry, &dry, &eval_cfg).unwrap();
+        let target = ref_fwd.out_l;
+        let dry_guide = build_dry_guide_signal(&dry, &dry, true);
+
+        let mut base = SonaV5ModelF64::new(sr);
+        base.oversample_factor = 1;
+        base.header_flags = DNBN_FLAG_SINGLE_INPUT;
+        base.t_dense_l[0] = 0.10;
+        base.t_dense_r[0] = 0.10;
+        base.t_sparse_er[0] = SparseErTapF64 {
+            delay_samples_48k: 48.0,
+            gain_l: 0.0,
+            gain_r: 0.0,
+            damp_log2_fc_hz: 0.0,
+        };
+
+        let mut cand = base.clone();
+        seed_broadband_modulatable_strip(&mut cand.strips[0], sr);
+        let ctx = TierCandidateCtx {
+            locked_base: &base,
+            dry_guide: &dry_guide,
+            dry_l: &dry,
+            dry_r: &dry,
+            target_l: &target,
+            target_r: &target,
+            eval_cfg,
+            uatt_master: None,
+            warmup: 32,
+            is_stereo: false,
+            opt_acoustic: true,
+            lbfgs_steps: 5,
+            ste_polish_steps: 1,
+            ridge_rel: 1.0e-5,
+            mean_gamma_phase_sq: 0.95,
+        };
+        let vp_ctx = PreweightedVarProContext::build(
+            StereoTrainingPairs {
+                in_l: &dry,
+                in_r: &dry,
+                target_l: &target,
+                target_r: &target,
+            },
+            sr,
+            32,
+            1.0e-5,
+            0.95,
+            0,
+        )
+        .unwrap();
+        let vp_cfg = VarProConfig {
+            warmup_frames: 32,
+            ridge_rel: 1.0e-5,
+            mean_gamma_phase_sq: 0.95,
+            alternating_rounds: 1,
+            gauss_seidel_polish: true,
+            unlock_from_col: 0,
+        };
+        refresh_closed_form_readouts(&mut cand, &ctx, &vp_ctx, &vp_cfg).unwrap();
+        assert!(cand.t_sparse_er[0].gain_l.abs() > 0.05);
+
+        let mask = TierParamMask {
+            tier: Tier::Lite,
+            is_stereo: false,
+            opt_acoustic: true,
+        };
+        run_reduced_manifold_candidate_opt(&mut cand, &ctx, &vp_ctx, &vp_cfg, mask).unwrap();
+        let max_td = cand.t_dense_l[..32]
+            .iter()
+            .fold(0.0_f64, |a, &v| a.max(v.abs()));
+        assert!(
+            max_td < 1.5,
+            "t_dense_l must not blow up to box boundary under Phase 1 VarPro: max_td={max_td}"
+        );
+    }
 }

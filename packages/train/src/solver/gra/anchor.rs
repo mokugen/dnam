@@ -339,13 +339,23 @@ pub fn seed_strip_ctrl_modulation_basis(strip: &mut SonaV5StripF64) {
         .flatten()
         .any(|&v| v.abs() > 1.0e-9);
     if !any_head {
+        let max_base_ro = strip
+            .w_ro_lr
+            .iter()
+            .flatten()
+            .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        let head_seed = if max_base_ro > 1.0e-6 {
+            (1.5 * max_base_ro).clamp(1.0e-2, 0.25)
+        } else {
+            0.25
+        };
         for k in 0..GRA_Z_HEAD_DIM {
             let f_base = k * 3;
             for offset in 0..3 {
                 let f = f_base + offset;
                 if f < SONA_V5_FEATURES_PER_STRIP {
-                    strip.w_ro_head[k][0][f] = 0.25;
-                    strip.w_ro_head[k][1][f] = 0.25;
+                    strip.w_ro_head[k][0][f] = head_seed;
+                    strip.w_ro_head[k][1][f] = head_seed;
                 }
             }
         }
@@ -721,4 +731,31 @@ pub fn run_anchor_co_training(
         final_loss: best_loss,
         star_center_lite_summary,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_seed_strip_ctrl_modulation_basis_scales_with_readout_gauge() {
+        let mut unprojected = SonaV5StripF64::identity();
+        seed_strip_ctrl_modulation_basis(&mut unprojected);
+        assert_eq!(unprojected.w_ro_head[0][0][0], 0.25);
+
+        let mut high_gain_node2 = SonaV5StripF64::identity();
+        high_gain_node2.w_ro_lr[0][1] = -0.044;
+        high_gain_node2.w_ro_lr[1][1] = -0.044;
+        seed_strip_ctrl_modulation_basis(&mut high_gain_node2);
+        assert!(
+            (high_gain_node2.w_ro_head[0][0][0] - 0.066).abs() < 1.0e-12,
+            "expected gauge-covariant head seed 0.066, got {}",
+            high_gain_node2.w_ro_head[0][0][0]
+        );
+
+        let mut moderate_strip = SonaV5StripF64::identity();
+        moderate_strip.w_ro_lr[0][0] = 0.18;
+        seed_strip_ctrl_modulation_basis(&mut moderate_strip);
+        assert_eq!(moderate_strip.w_ro_head[0][0][0], 0.25);
+    }
 }
