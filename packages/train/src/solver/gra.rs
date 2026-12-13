@@ -48,8 +48,10 @@ pub use vault_gras::{
     GRAS_CHUNK_MAGIC, GRAS_FLAG_ENABLED, GRAS_FLAG_MODE_A_SWEEP, GRAS_FLAG_STAR_CENTER,
     GRAS_HEADER_BYTES, GRAS_HESS_UPLO_BYTES, GRAS_KNOWN_FLAGS_MASK, GRAS_PAD64_BYTES,
     GRAS_UPLO_U_81_LEN, GRAS_VEC81_F64_BYTES, GRAS_WIRE_BYTES, GRAS_WIRE_VERSION, GRAS_XI_BYTES,
-    GrasResolveConfig, GrasResolveResult, GrasVaultSummaryWire,
-    capture_gras_vault_summary_for_stem, resolve_gra_from_vault_gras_zero_wav,
+    GrasResolveConfig, GrasResolveResult, GrasStemCaptureRequest, GrasSummaryComponents,
+    GrasTrajectoryCaptureRequest, GrasVaultSummaryWire, capture_gras_vault_summary,
+    capture_gras_vault_summary_for_stem, capture_gras_vault_summary_for_trajectory,
+    resolve_gra_from_vault_gras_zero_wav,
 };
 
 /// Dynamic Stage 4 `12`-channel bilinear/inertia gate parameters in host `binary64`.
