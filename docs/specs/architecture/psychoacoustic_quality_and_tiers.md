@@ -11,6 +11,7 @@ requirements:
   - REQ-2.1
   - REQ-2.2
   - REQ-2.3
+  - REQ-2.5
   - REQ-5.1
   - REQ-5.2
   - REQ-5.3
@@ -163,7 +164,20 @@ Each compile-time fixed-capacity tier (Lite, Full, Pro, and Ultra; 1, 2, 4, or 8
 
 Qualification is mode-matched: Lite and Full certify in Live 2× mode, Pro and Ultra certify in Master 4× mode, and single-weight Live ↔ Master ↔ 384 kHz linear/small-signal active-strip passband parity stays within < 0.06 dB across 0..20 kHz (`REQ-5.5`), keeping Lite hot L1D at 4,032 B (63 CL, 16× = 63.0 KiB ≤ 64 KiB, `REQ-6.1`) with zero-latency tier switching (`REQ-5.4`).
 
-Universal internal CI qualification spans an 18-archetype black-box matrix across StarCenter and observed anchors, unseen holdouts (including -24..-36 dBFS quiet probes), continuous `MODE_A_SWEEP` trajectories, and multi-rate parity (44.1..384 kHz in Live 2× and Master 4×) with zero pretraining and zero archetype carve-outs (`REQ-1.9`, `REQ-2.2`, `REQ-2.5`, `REQ-5.5`):
+Universal internal CI qualification trains a single canonical `.dnam-proj` container per archetype, parametric when $P > 0$ and fixed when $P = 0$, certifying all four runtime capacity tiers (Lite, Full, Pro, and Ultra) across an 18-archetype black-box matrix and multi-rate parity (44.1..384 kHz in Live 2× and Master 4×) with zero pretraining and zero archetype carve-outs (REQ-1.9, REQ-2.2, REQ-2.5, REQ-5.2, REQ-5.5, REQ-5.6).
+
+Because `GRA(0) == 0` guarantees 0 ULP `StarCenter` invariance, one trained `.dnam-proj` capture simultaneously certifies a symmetric six-level generalization ladder (L1 through L6) partitioned by control arity (0, 1, or at least 2 controls moved from `StarCenter`) crossed with stimulus regime (in-sample stored capsules versus out-of-sample unseen holdouts). Every fidelity evaluation keeps each control strictly inside its captured bounds and audited `[CLAMP-RANGE]`, `[CLAMP-SWITCH]`, and `[CLAMP-CORNER]` `conditional_bounds`, while out-of-box clamped boundary coordinates undergo three-phase BIBO and ±100 / ±1e9 finite rail verification:
+
+| Level | Control Arity & Coordinate Domain | Audio Stimulus | Primary Invariant Isolated & 4-Tier Gate (`t >= min_certified_tier`) |
+| :--- | :--- | :--- | :--- |
+| **`L1` — 0 Knobs, In-Sample** | `u = u_0` (`StarCenter`, all archetypes) | Stored `StarCenter` `INPC` / `STMC` stem | Static SONA core expressiveness and constructive booster fit: 1.0× 8-Domain UATT ceilings (`is_holdout = false`), coherence-gated `UattScore` + JND monotonicity, <= 0.05 LU cross-tier loudness parity (REQ-5.4), and `[STAB-ZERO-DC]`. |
+| **`L2` — 0 Knobs, Out-of-Sample** | `u = u_0` (`StarCenter`, all archetypes) | Unseen 48 kHz holdout + -24..-36 dBFS quiet probe | Audio generalization and low-level noise/gate floor at center: 1.5× holdout UATT ceilings (`is_holdout = true`), `ref[qual.eval.quiet-vs-muted]` quiet-probe verification, and JND monotonicity. |
+| **`L3` — 1 Knob, In-Sample** | `card(u != u_0) = 1` stored single-control stems (`P >= 1`) | Stored single-knob / switch `INPC` / `STMC` stems | 1-D Lobatto marginal `phi_p(u_p)` training fit (replaying stationary `controls_meta` or exact stored `STMC` 1-D schedules): 1.0× ceilings on >= 25 s stems (1.5× on sparse stems), JND monotonicity, and active `UattScore(u) < UattScore(frozen_StarCenter)` response. |
+| **`L4` — 1 Knob, Out-of-Sample** | `card(u != u_0) = 1` single-knob corners, off-knot interior, and 1-D `MODE_A_SWEEP` (`P >= 1`) | Unseen 48 kHz holdout audio | Stationary 1-D audio generalization and single-axis pot-taper interpolation within captured bounds: 0 ULP `GRA(0) == 0` reset invariance, 1.5× holdout ceilings, JND monotonicity, and active control response on both Ultra and REQ-5.6 Lite-stripped `.dnam`. |
+| **`L5` — >= 2 Knobs, In-Sample** | `card(u != u_0) >= 2` stored multi-knob diagonal stems (`P >= 2`, when present) | Stored multi-knob `INPC` / `STMC` stems | Rank-16 `GRA` interaction training fit (replaying exact stored multi-knob `STMC` schedules; omitted when `P <= 1` or additive Hadamard pruning captured zero multi-knob stems): 1.0× ceilings on >= 25 s stems (1.5× on sparse stems), JND monotonicity, and active response. |
+| **`L6` — >= 2 Knobs, Out-of-Sample** | `card(u != u_0) >= 2` multi-knob corners, interior, switch+range, and Lissajous `MODE_A_SWEEP` (`P >= 2`) | Unseen 48 kHz holdout audio | Non-additive cross-knob physical coupling (`W_2 sigma(W_1 xi(u))`) within captured + `conditional_bounds`: 1.5× holdout ceilings, JND monotonicity, Ultra + Lite-stripped active response, and 81-row `GRA` BIBO + out-of-box `[CLAMP-CORNER]` clamping safety. |
+
+Per-tier 8-Domain UATT ceilings across the generalization ladder are:
 
 | Domain / Sub-Metric (Internal CI Ceilings) | Lite (1 Strip / 8 Lanes) | Full (2 Strips / 16 Lanes) | Pro (4 Strips / 32 Lanes) | Ultra (8 Strips / 64 Lanes) | Holdout / Topology Scope |
 | :--- | :---: | :---: | :---: | :---: | :--- |
