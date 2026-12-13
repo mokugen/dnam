@@ -67,7 +67,15 @@ const CHAIN07_METADATA: FixtureDeviceMetadata = FixtureDeviceMetadata {
     }],
 };
 
-const CHORUS_RING_LEN: usize = 16_384;
+const BASE_CHORUS_DELAY_192: f64 = 1_632.0; // 8.5 ms @ 192 kHz (4x @ 48 kHz)
+
+#[inline]
+fn chorus_ring_len_for_rate(sample_rate_hz: u32) -> usize {
+    let scale = substep_rate_4x(sample_rate_hz) / 192_000.0;
+    // Ensure base_dly <= 0.65 * ring_len and base_dly + max_mod_excursion < ring_len - 4.
+    let needed = ((BASE_CHORUS_DELAY_192 * scale) / 0.65).ceil() as usize + 16;
+    needed.next_power_of_two().max(4_096)
+}
 
 /// `Chain-07-Stereo-Chorus-And-Rotary`: `2 -> 2` stereo chorus (`~8.5 ms` base delay with independent
 /// polyrhythmic tempo-synced `phase_chorus_l` / `phase_chorus_r`) cascaded into a Leslie rotary horn
@@ -103,12 +111,14 @@ impl Chain07StereoChorusAndRotary {
 
     #[must_use]
     pub fn with_format(sample_rate_hz: u32, bit_depth: FixtureBitDepth) -> Self {
+        let sr = clamp_sample_rate_hz(sample_rate_hz);
+        let ring_len = chorus_ring_len_for_rate(sr);
         Self {
-            sample_rate_hz: clamp_sample_rate_hz(sample_rate_hz),
+            sample_rate_hz: sr,
             bit_depth,
             os: Oversampler4xF64::default(),
-            delay_l: vec![0.0; CHORUS_RING_LEN],
-            delay_r: vec![0.0; CHORUS_RING_LEN],
+            delay_l: vec![0.0; ring_len],
+            delay_r: vec![0.0; ring_len],
             wr_idx: 0,
             phase_chorus_l: 0.0,
             phase_chorus_r: 0.25,
@@ -179,7 +189,9 @@ impl Chain07StereoChorusAndRotary {
 
         let f_l = Self::lfo_hz_for_subdivision(self.bpm, self.subdiv_l);
         let f_r = Self::lfo_hz_for_subdivision(self.bpm, self.subdiv_r);
-        let base_dly = (1632.0 * scale).min((CHORUS_RING_LEN as f64) * 0.65);
+        let ring_len = self.delay_l.len();
+        let ring_len_f = ring_len as f64;
+        let base_dly = (BASE_CHORUS_DELAY_192 * scale).min(ring_len_f * 0.65);
         let chorus_depth = 280.0 * scale * (0.5 + 0.45 * depth_u);
         let rotary_doppler = 65.0 * scale * (0.5 + 0.45 * depth_u);
         let wet_mix = 0.5 * (mix_u + 1.0);
@@ -192,7 +204,7 @@ impl Chain07StereoChorusAndRotary {
                 self.phase_chorus_r = (self.phase_chorus_r + f_r / fs_4x).fract();
                 self.phase_horn = (self.phase_horn + self.current_horn_hz / fs_4x).fract();
 
-                let mask = CHORUS_RING_LEN - 1;
+                let mask = ring_len - 1;
                 self.delay_l[self.wr_idx] = ul;
                 self.delay_r[self.wr_idx] = ur;
 
@@ -201,19 +213,19 @@ impl Chain07StereoChorusAndRotary {
                 let d_l = (base_dly
                     + chorus_depth * (2.0 * PI * self.phase_chorus_l).sin()
                     + rotary_doppler * horn_sin)
-                    .clamp(2.0, (CHORUS_RING_LEN - 4) as f64);
+                    .clamp(2.0, (ring_len - 4) as f64);
                 let d_r = (base_dly
                     + chorus_depth * (2.0 * PI * self.phase_chorus_r).cos()
                     + rotary_doppler * horn_cos)
-                    .clamp(2.0, (CHORUS_RING_LEN - 4) as f64);
+                    .clamp(2.0, (ring_len - 4) as f64);
 
-                let idx_l = (self.wr_idx as f64 - d_l).rem_euclid(CHORUS_RING_LEN as f64);
+                let idx_l = (self.wr_idx as f64 - d_l).rem_euclid(ring_len_f);
                 let i0_l = idx_l.floor() as usize;
                 let frac_l = idx_l - (i0_l as f64);
                 let wet_l = (1.0 - frac_l) * self.delay_l[i0_l & mask]
                     + frac_l * self.delay_l[(i0_l + 1) & mask];
 
-                let idx_r = (self.wr_idx as f64 - d_r).rem_euclid(CHORUS_RING_LEN as f64);
+                let idx_r = (self.wr_idx as f64 - d_r).rem_euclid(ring_len_f);
                 let i0_r = idx_r.floor() as usize;
                 let frac_r = idx_r - (i0_r as f64);
                 let wet_r = (1.0 - frac_r) * self.delay_r[i0_r & mask]
@@ -256,7 +268,11 @@ impl BlackBoxModel for Chain07StereoChorusAndRotary {
     }
 
     fn set_sample_rate_hz(&mut self, sample_rate_hz: u32) {
-        self.sample_rate_hz = clamp_sample_rate_hz(sample_rate_hz);
+        let sr = clamp_sample_rate_hz(sample_rate_hz);
+        let ring_len = chorus_ring_len_for_rate(sr);
+        self.sample_rate_hz = sr;
+        self.delay_l.resize(ring_len, 0.0);
+        self.delay_r.resize(ring_len, 0.0);
         self.reset();
     }
 
@@ -319,5 +335,17 @@ mod tests {
         assert!(fast_horn > 0.8);
         assert_ne!(y_l, y_r);
         assert_ne!(y_l, y_slow_l);
+
+        // Verify 352.8 kHz and 384 kHz size the chorus ring so 8.5 ms base delay + max excursion never clamp.
+        for sr in [352_800_u32, 384_000_u32] {
+            c7.set_sample_rate_hz(sr);
+            let scale = substep_rate_4x(sr) / 192_000.0;
+            let req_base = BASE_CHORUS_DELAY_192 * scale;
+            let ring_len = c7.delay_l.len() as f64;
+            assert!(
+                req_base < ring_len * 0.65 && req_base + 345.0 * scale < ring_len - 4.0,
+                "Chain-07 ring too small at {sr} Hz: ring_len={ring_len}, req_base={req_base}"
+            );
+        }
     }
 }

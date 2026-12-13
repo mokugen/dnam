@@ -51,8 +51,14 @@ const CHAIN08_METADATA: FixtureDeviceMetadata = FixtureDeviceMetadata {
     }],
 };
 
-const FDN_RING_LEN: usize = 131_072; // Covers 33..88 ms hall lines up to 192 kHz base rate
 const FDN_TAPS_192: [usize; 4] = [6_421, 9_199, 12_853, 16_901]; // Coprime 33.4..88.0 ms @ 192 kHz
+
+#[inline]
+fn fdn_ring_len_for_rate(sample_rate_hz: u32) -> usize {
+    let fs_4x = substep_rate_4x(sample_rate_hz);
+    let max_tap = ((FDN_TAPS_192[3] as f64) * (fs_4x / 192_000.0)).ceil() as usize;
+    (max_tap + 32).next_power_of_two().max(32_768)
+}
 
 #[inline]
 fn bbd_ring_len_for_rate(sample_rate_hz: u32) -> usize {
@@ -95,16 +101,17 @@ impl Chain08LongBbdEchoAnd30sShimmer {
     #[must_use]
     pub fn with_format(sample_rate_hz: u32, bit_depth: FixtureBitDepth) -> Self {
         let sr = clamp_sample_rate_hz(sample_rate_hz);
+        let fdn_len = fdn_ring_len_for_rate(sr);
         Self {
             sample_rate_hz: sr,
             bit_depth,
             os: Oversampler4xF64::default(),
             bbd_ring: vec![0.0; bbd_ring_len_for_rate(sr)],
             fdn_rings: [
-                vec![0.0; FDN_RING_LEN],
-                vec![0.0; FDN_RING_LEN],
-                vec![0.0; FDN_RING_LEN],
-                vec![0.0; FDN_RING_LEN],
+                vec![0.0; fdn_len],
+                vec![0.0; fdn_len],
+                vec![0.0; fdn_len],
+                vec![0.0; fdn_len],
             ],
             wr_idx: 0,
             bbd_lp: 0.0,
@@ -153,11 +160,12 @@ impl Chain08LongBbdEchoAnd30sShimmer {
         let a_bbd_lp = scale_alpha_from_192k(0.08, fs_4x);
         let a_shim_dc = scale_alpha_from_192k(0.004, fs_4x);
 
+        let fdn_ring_len = self.fdn_rings[0].len();
         let mut fdn_taps = [0_usize; 4];
         let mut mean_fdn_delay = 0.0_f64;
         for m in 0..4 {
             let t = (((FDN_TAPS_192[m] as f64) * scale).round() as usize)
-                .clamp(31, FDN_RING_LEN - 16)
+                .clamp(31, fdn_ring_len - 16)
                 | 1;
             fdn_taps[m] = t;
             mean_fdn_delay += (t as f64) * 0.25;
@@ -194,7 +202,7 @@ impl Chain08LongBbdEchoAnd30sShimmer {
             .os
             .process_frame_4x(f64::from(xl), f64::from(xr), |_, ul, ur| {
                 let bbd_mask = bbd_ring_len - 1;
-                let fdn_mask = FDN_RING_LEN - 1;
+                let fdn_mask = fdn_ring_len - 1;
                 let mono_in = 0.5 * (ul + ur) * in_scale;
 
                 let bbd_rd = self.bbd_ring[(self.wr_idx.wrapping_sub(bbd_delay)) & bbd_mask];
@@ -284,6 +292,10 @@ impl BlackBoxModel for Chain08LongBbdEchoAnd30sShimmer {
         }
         self.sample_rate_hz = sr;
         self.bbd_ring.resize(bbd_ring_len_for_rate(sr), 0.0);
+        let fdn_len = fdn_ring_len_for_rate(sr);
+        for ring in &mut self.fdn_rings {
+            ring.resize(fdn_len, 0.0);
+        }
         self.reset();
     }
 
@@ -386,5 +398,10 @@ mod tests {
             .unwrap();
         assert_eq!(peak_idx, crate::chains::OVERSAMPLER_4X_LATENCY_1X);
         assert!(peak_val > 0.75, "dry-only impulse peak={peak_val}");
+
+        // Verify 384 kHz scales FDN and 800 ms BBD rings without truncating the 88 ms hall tap (135,208 @4x).
+        c8_dry.set_sample_rate_hz(384_000);
+        assert!(c8_dry.fdn_rings[0].len() >= 262_144);
+        assert!(c8_dry.bbd_ring.len() >= 2_097_152);
     }
 }

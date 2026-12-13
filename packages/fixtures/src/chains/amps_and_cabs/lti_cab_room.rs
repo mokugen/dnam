@@ -5,7 +5,7 @@
 use crate::chains::{Oversampler4xF64, scale_modal_pole_from_192k, substep_rate_4x};
 use crate::{
     BlackBoxModel, DEFAULT_FIXTURE_SAMPLE_RATE_HZ, FixtureBitDepth, FixtureDeviceMetadata,
-    clamp_sample_rate_hz,
+    MAX_FIXTURE_SAMPLE_RATE_HZ, clamp_sample_rate_hz,
 };
 use std::f64::consts::PI;
 
@@ -21,7 +21,21 @@ const CHAIN05_METADATA: FixtureDeviceMetadata = FixtureDeviceMetadata {
     switches: &[],
 };
 
-const ROOM_RING_LEN: usize = 8_192;
+const ROOM_TAP_L1_192: usize = 356;
+const ROOM_TAP_L2_192: usize = 932;
+const ROOM_TAP_R1_192: usize = 576;
+const ROOM_TAP_R2_192: usize = 1_508;
+const ROOM_RING_LEN: usize = ((ROOM_TAP_R2_192 * (MAX_FIXTURE_SAMPLE_RATE_HZ as usize))
+    .div_ceil(DEFAULT_FIXTURE_SAMPLE_RATE_HZ as usize)
+    + 4)
+.next_power_of_two();
+
+const _: () = assert!(
+    ROOM_RING_LEN.is_power_of_two()
+        && ROOM_RING_LEN - 2
+            > ROOM_TAP_R2_192
+                * (MAX_FIXTURE_SAMPLE_RATE_HZ as usize / DEFAULT_FIXTURE_SAMPLE_RATE_HZ as usize)
+);
 
 /// `Chain-05-Pure-LTI-Cab-And-Room`: `1 -> 2` stereo LTI cabinet (`55 Hz` bass-reflex port +
 /// `1.2–4.5 kHz` cone breakup modes + `1.85–7.85 ms` stereo early room reflections).
@@ -73,10 +87,14 @@ impl Chain05PureLtiCabAndRoom {
         let fs_4x = substep_rate_4x(self.sample_rate_hz);
         let scale = fs_4x / 192_000.0;
         // Studio early reflections: L = 1.854 ms & 4.854 ms, R = 3.000 ms & 7.854 ms
-        let tap_l1 = ((356.0 * scale).round() as usize).clamp(1, ROOM_RING_LEN - 2);
-        let tap_l2 = ((932.0 * scale).round() as usize).clamp(2, ROOM_RING_LEN - 2);
-        let tap_r1 = ((576.0 * scale).round() as usize).clamp(1, ROOM_RING_LEN - 2);
-        let tap_r2 = ((1508.0 * scale).round() as usize).clamp(2, ROOM_RING_LEN - 2);
+        let tap_l1 =
+            ((ROOM_TAP_L1_192 as f64 * scale).round() as usize).clamp(1, ROOM_RING_LEN - 2);
+        let tap_l2 =
+            ((ROOM_TAP_L2_192 as f64 * scale).round() as usize).clamp(2, ROOM_RING_LEN - 2);
+        let tap_r1 =
+            ((ROOM_TAP_R1_192 as f64 * scale).round() as usize).clamp(1, ROOM_RING_LEN - 2);
+        let tap_r2 =
+            ((ROOM_TAP_R2_192 as f64 * scale).round() as usize).clamp(2, ROOM_RING_LEN - 2);
 
         let mut poles = [(0.0_f64, 0.0_f64, 0.0_f64); 6];
         for m in 0..6 {
@@ -212,5 +230,20 @@ mod tests {
             assert!((yc_l[i] - (a * y1_l[i] + b * y2_l[i])).abs() < 1.0e-6);
             assert!((yc_r[i] - (a * y1_r[i] + b * y2_r[i])).abs() < 1.0e-6);
         }
+
+        // Verify 7.854 ms right early reflection scales un-truncated at 384 kHz (tap_r2 = 12,064 @4x).
+        let mut c5_384 = Chain05PureLtiCabAndRoom::with_format(384_000, FixtureBitDepth::Float32);
+        let mut imp = vec![0.0_f32; 3_600];
+        imp[0] = 1.0;
+        let (mut ir_l, mut ir_r) = (vec![0.0_f32; imp.len()], vec![0.0_f32; imp.len()]);
+        c5_384.process_block(&[&imp], &mut [&mut ir_l, &mut ir_r], &[], &[]);
+        assert!(ir_l.iter().chain(&ir_r).all(|v| v.is_finite()));
+        // Expected R2 reflection peak near OVERSAMPLER_4X_LATENCY_1X (37) + 12_064 / 4 = 3_053 samples.
+        let r2_window = &ir_r[3_045..3_062];
+        let r2_peak = r2_window.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+        assert!(
+            r2_peak > 1.0e-2,
+            "384 kHz 7.854 ms right room reflection missing or truncated: peak={r2_peak}"
+        );
     }
 }

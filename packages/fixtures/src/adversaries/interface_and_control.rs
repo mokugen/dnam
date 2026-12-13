@@ -110,8 +110,10 @@ impl<M: BlackBoxModel> BlackBoxModel for AdcClipAndPadDecorator<M> {
 }
 
 // Case #2: Converter Loopback Latency, 20 Hz HPF Tilt, Clock Drift & USB Drop
-const LOOPBACK_RING_LEN: usize = 4_096;
+const LOOPBACK_RING_LEN: usize =
+    ((crate::MAX_FIXTURE_SAMPLE_RATE_HZ as usize * 20).div_ceil(1_000) + 4).next_power_of_two();
 const LOOPBACK_RING_MASK: usize = LOOPBACK_RING_LEN - 1;
+const _: () = assert!(LOOPBACK_RING_LEN.is_power_of_two() && LOOPBACK_RING_LEN >= 8_192);
 
 /// `Case #2` (`ConverterLoopbackDecorator`): Injects fractional loopback latency (`tau_hw = 143.62`
 /// samples at `48 kHz`), `20 Hz` AC-coupling HPF phase tilt, `+45 ppm` clock drift, optional USB drop,
@@ -336,7 +338,7 @@ impl<M: BlackBoxModel> BlackBoxModel for ConverterLoopbackDecorator<M> {
 }
 
 // Case #4: Human Hand Trajectory Decorator (`150-400 ms` Lag & Damped Overshoot)
-const MAX_HAND_LAG_SAMPLES: usize = 384_000;
+const MAX_HAND_LAG_SAMPLES: usize = (crate::MAX_FIXTURE_SAMPLE_RATE_HZ as usize) * 2;
 
 /// `Case #4` (`HumanHandTrajectoryDecorator`): Perturbs ideal control trajectories with human reaction
 /// lag (`lag_samples`), `~8 Hz` neuromuscular wrist bandwidth, and calibrated mechanical overshoot
@@ -866,7 +868,7 @@ mod tests {
         pad42.process_frame(&[130.0], &mut out_pad, &[], &[]);
         assert_eq!(pad42.last_clipped_samples, 1);
         let orig_del = d2.delay_samples;
-        for &sr in &[44_100, 96_000, 48_000] {
+        for &sr in &[44_100, 96_000, 384_000, 48_000] {
             d2.set_sample_rate_hz(sr);
         }
         assert_eq!(d2.delay_samples, orig_del);

@@ -100,8 +100,11 @@ impl<M: BlackBoxModel> BlackBoxModel for SpringChirpDecorator<M> {
 // Case #20: Digital Pedal Quirks (12-Bit R-2R DAC + 28 kHz ZOH + 1.8 ms Latency)
 // ============================================================================
 
-const DIGITAL_LATENCY_RING_LEN: usize = 1_024;
+const DIGITAL_LATENCY_RING_LEN: usize =
+    ((crate::MAX_FIXTURE_SAMPLE_RATE_HZ as usize * 5).div_ceil(1_000) + 2).next_power_of_two();
 const DIGITAL_LATENCY_RING_MASK: usize = DIGITAL_LATENCY_RING_LEN - 1;
+const _: () =
+    assert!(DIGITAL_LATENCY_RING_LEN.is_power_of_two() && DIGITAL_LATENCY_RING_LEN >= 2_048);
 
 /// `Case #20` (`DigitalQuirksDecorator`): Applies internal `12`-bit `R-2R` quantization (`dac_bit_depth`),
 /// `28 kHz` ZOH hold, and `1.8 ms` (`+0.5 ms` mode-switch) DSP pipeline latency before emitting at
@@ -175,8 +178,8 @@ impl<M: BlackBoxModel> BlackBoxModel for DigitalQuirksDecorator<M> {
         };
         let min_ratio = 4_000.0 / f64::from(crate::MAX_FIXTURE_SAMPLE_RATE_HZ);
         let ratio = (zoh_hz / fs).clamp(min_ratio, 1.0);
-        let latch = if self.zoh_phase >= 1.0 {
-            self.zoh_phase -= 1.0;
+        let latch = if self.zoh_phase >= 1.0 - 1.0e-12 {
+            self.zoh_phase = (self.zoh_phase - 1.0).max(0.0);
             true
         } else {
             false
@@ -670,20 +673,23 @@ mod tests {
                 .all(|&v| (f64::from(v) * 2048.0).fract().abs() == 0.0)
         );
 
-        let mut d11_192k = DigitalQuirksDecorator::new(Chain01SymmetricOd::with_format(
-            192_000,
-            FixtureBitDepth::Int24,
-        ));
-        d11_192k.zoh_rate_hz = 4_000.0;
-        d11_192k.base_latency_ms = 0.0;
-        assert_eq!(d11_192k.bit_depth(), FixtureBitDepth::Int24);
-        let y_192k = run_mono_block(&mut d11_192k, &sine_wave(96, 1_500.0, 0.6), &ctrls, &[0]);
-        assert_eq!(
-            y_192k[1..48].iter().filter(|&&v| v != y_192k[0]).count(),
-            0,
-            "4 kHz ZOH at 192 kHz must hold for 48 samples without clamping to 0.05"
-        );
-        assert_ne!(y_192k[48], y_192k[0]);
+        for (sr, hold) in [(192_000_u32, 48_usize), (384_000_u32, 96_usize)] {
+            let mut d11_hi = DigitalQuirksDecorator::new(Chain01SymmetricOd::with_format(
+                sr,
+                FixtureBitDepth::Int24,
+            ));
+            d11_hi.zoh_rate_hz = 4_000.0;
+            d11_hi.base_latency_ms = 0.0;
+            assert_eq!(d11_hi.bit_depth(), FixtureBitDepth::Int24);
+            let y_hi = run_mono_block(
+                &mut d11_hi,
+                &sine_wave(hold * 2, 1_500.0, 0.6),
+                &ctrls,
+                &[0],
+            );
+            assert_eq!(y_hi[1..hold].iter().filter(|&&v| v != y_hi[0]).count(), 0);
+            assert_ne!(y_hi[hold], y_hi[0]);
+        }
 
         let mut d11_zero_lat =
             DigitalQuirksDecorator::new(crate::adversaries::PolarityAndDcOffsetDecorator::new(
@@ -842,8 +848,8 @@ mod tests {
         lb.usb_drop_at_sample = Some(4_800);
         lb.set_sample_rate_hz(8_000);
         assert_eq!(lb.usb_drop_at_sample, Some(800));
-        lb.set_sample_rate_hz(192_000);
-        assert_eq!(lb.usb_drop_at_sample, Some(19_200));
+        lb.set_sample_rate_hz(384_000);
+        assert_eq!(lb.usb_drop_at_sample, Some(38_400));
         lb.set_sample_rate_hz(48_000);
         assert_eq!(lb.usb_drop_at_sample, Some(4_800));
 

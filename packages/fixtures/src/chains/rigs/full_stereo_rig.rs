@@ -161,8 +161,14 @@ const CHAIN12_P16_METADATA: FixtureDeviceMetadata = FixtureDeviceMetadata {
     switches: &CHAIN12_P16_SWITCHES,
 };
 
-const RIG_FDN_LEN: usize = 32_768;
 const RIG_FDN_TAPS_192: [usize; 4] = [1_493, 2_267, 3_181, 4_099]; // 7.8..21.3 ms @ 192 kHz
+
+#[inline]
+fn rig_fdn_ring_len_for_rate(sample_rate_hz: u32) -> usize {
+    let fs_4x = substep_rate_4x(sample_rate_hz);
+    let max_tap = ((RIG_FDN_TAPS_192[3] as f64) * (fs_4x / 192_000.0)).ceil() as usize;
+    (max_tap + 32).next_power_of_two().max(8_192)
+}
 
 #[inline]
 fn ping_pong_ring_len_for_rate(sample_rate_hz: u32) -> usize {
@@ -230,6 +236,7 @@ impl Chain12FullEndToEndStereoRig {
     ) -> Self {
         let sr = clamp_sample_rate_hz(sample_rate_hz);
         let pp_len = ping_pong_ring_len_for_rate(sr);
+        let fdn_len = rig_fdn_ring_len_for_rate(sr);
         Self {
             mode,
             sample_rate_hz: sr,
@@ -253,10 +260,10 @@ impl Chain12FullEndToEndStereoRig {
             ping_pong_l: vec![0.0; pp_len],
             ping_pong_r: vec![0.0; pp_len],
             fdn_rings: [
-                vec![0.0; RIG_FDN_LEN],
-                vec![0.0; RIG_FDN_LEN],
-                vec![0.0; RIG_FDN_LEN],
-                vec![0.0; RIG_FDN_LEN],
+                vec![0.0; fdn_len],
+                vec![0.0; fdn_len],
+                vec![0.0; fdn_len],
+                vec![0.0; fdn_len],
             ],
             wr_idx: 0,
             mod_phase: 0.0,
@@ -382,11 +389,12 @@ impl Chain12FullEndToEndStereoRig {
         let dly_r_base = ((dly_ms * 0.75) * 1.0e-3 * fs_4x).clamp(24.0, max_dly_taps);
         let dly_fb = 0.85 * dly_fb_01;
 
+        let fdn_ring_len = self.fdn_rings[0].len();
         let mut fdn_taps = [0_usize; 4];
         let mut mean_fdn_tap = 0.0_f64;
         for m in 0..4 {
             let t = (((RIG_FDN_TAPS_192[m] as f64) * scale).round() as usize)
-                .clamp(15, RIG_FDN_LEN - 16)
+                .clamp(15, fdn_ring_len - 16)
                 | 1;
             fdn_taps[m] = t;
             mean_fdn_tap += (t as f64) * 0.25;
@@ -490,7 +498,7 @@ impl Chain12FullEndToEndStereoRig {
                 self.ping_pong_l[self.wr_idx & pp_mask] = cab_l + dly_fb * dly_r;
                 self.ping_pong_r[self.wr_idx & pp_mask] = cab_r_out + dly_fb * dly_l;
 
-                let fdn_mask = RIG_FDN_LEN - 1;
+                let fdn_mask = fdn_ring_len - 1;
                 let mut fr = [0.0_f64; 4];
                 for m in 0..4 {
                     fr[m] = self.fdn_rings[m][(self.wr_idx.wrapping_sub(fdn_taps[m])) & fdn_mask];
@@ -575,9 +583,13 @@ impl BlackBoxModel for Chain12FullEndToEndStereoRig {
     fn set_sample_rate_hz(&mut self, sample_rate_hz: u32) {
         let sr = clamp_sample_rate_hz(sample_rate_hz);
         let pp_len = ping_pong_ring_len_for_rate(sr);
+        let fdn_len = rig_fdn_ring_len_for_rate(sr);
         self.sample_rate_hz = sr;
         self.ping_pong_l.resize(pp_len, 0.0);
         self.ping_pong_r.resize(pp_len, 0.0);
+        for ring in &mut self.fdn_rings {
+            ring.resize(fdn_len, 0.0);
+        }
         self.reset();
     }
 
@@ -709,5 +721,10 @@ mod tests {
                 );
             }
         }
+
+        // Verify 384 kHz scales FDN and 750 ms ping-pong rings without truncating the 21.3 ms FDN tap (32,792 @4x).
+        c12_p16.set_sample_rate_hz(384_000);
+        assert!(c12_p16.fdn_rings[0].len() >= 65_536);
+        assert!(c12_p16.ping_pong_l.len() >= 2_097_152);
     }
 }

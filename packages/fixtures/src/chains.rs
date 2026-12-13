@@ -1,5 +1,5 @@
 //! `18` Black-Box Physical Musical Signal-Chain Models (`Chain-01..18`),
-//! supporting configurable device sample rates (`8..192 kHz`) and bit depths
+//! supporting configurable device sample rates (`8..384 kHz`) and bit depths
 //! (`Int12`, `Int16`, `Int24`, `Int32`, `Float32`), organized into category and per-chain submodules:
 //! - [`drives`]: [`Chain01SymmetricOd`], [`Chain02GatedAsymmetricFuzz`], [`Chain03ParallelCleanBlend`], [`Chain14TriBandCompDistortion`], [`Chain18ZohQuantizerBitcrusher`]
 //! - [`amps_and_cabs`]: [`Chain04TubeAmpFmv4x12`], [`Chain05PureLtiCabAndRoom`], [`Chain15TubeAmpHeadDi`]
@@ -192,12 +192,18 @@ mod tests {
     fn test_rate_pole_scaling_and_lr4_crossover_parity() {
         assert_eq!(substep_rate_4x(48_000), 192_000.0);
         assert_eq!(substep_rate_4x(96_000), 384_000.0);
+        assert_eq!(substep_rate_4x(384_000), 1_536_000.0);
         assert_eq!(scale_alpha_from_192k(0.05, 192_000.0), 0.05);
         let a_384 = scale_alpha_from_192k(0.05, 384_000.0);
         assert!(((1.0 - a_384).powi(2) - 0.95).abs() < 1.0e-12);
+        let a_1536 = scale_alpha_from_192k(0.05, 1_536_000.0);
+        assert!(((1.0 - a_1536).powi(8) - 0.95).abs() < 1.0e-12);
         let (r_384, w_384) = scale_modal_pole_from_192k(0.99, 0.02, 384_000.0);
         assert!((r_384 * r_384 - 0.99).abs() < 1.0e-12);
         assert!((w_384 - 0.01).abs() < 1.0e-12);
+        let (r_1536, w_1536) = scale_modal_pole_from_192k(0.9985, 0.02, 1_536_000.0);
+        assert!((r_1536.powi(8) - 0.9985).abs() < 1.0e-11);
+        assert!((w_1536 - 0.0025).abs() < 1.0e-12);
 
         let mut xover = TptLr4Crossover2::default();
         assert_eq!(xover.step(0.0, 500.0, 48_000.0), (0.0, 0.0));
