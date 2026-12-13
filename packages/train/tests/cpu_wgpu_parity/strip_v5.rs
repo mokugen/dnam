@@ -25,7 +25,7 @@ use dnam_train::{
     reduce_tile_param_grads,
 };
 
-fn max_vec4_err(a: &[[f32; 4]], b: &[[f32; 4]]) -> (f32, f32) {
+pub(super) fn max_vec4_err(a: &[[f32; 4]], b: &[[f32; 4]]) -> (f32, f32) {
     assert_eq!(a.len(), b.len());
     let mut err = 0.0_f32;
     let mut peak = 1.0_f32;
@@ -49,7 +49,7 @@ fn max_f32_err(a: &[f32], b: &[f32]) -> (f32, f32) {
     (err, peak)
 }
 
-fn sample_lm_params(strip: usize, ms_couple: f32) -> [[f32; 4]; LM_PARAMS_VEC4_STRIDE] {
+pub(super) fn sample_lm_params(strip: usize, ms_couple: f32) -> [[f32; 4]; LM_PARAMS_VEC4_STRIDE] {
     let s = strip as f32;
     let mut out = [[0.0_f32; 4]; LM_PARAMS_VEC4_STRIDE];
     out[lm_param_slots::G_BASE] = [0.12 + 0.03 * s, 0.28, 0.55, 0.95];
@@ -70,7 +70,7 @@ fn sample_lm_params(strip: usize, ms_couple: f32) -> [[f32; 4]; LM_PARAMS_VEC4_S
     out
 }
 
-fn sample_ds_params(strip: usize, link: f32) -> [[f32; 4]; DS_PARAMS_VEC4_STRIDE] {
+pub(super) fn sample_ds_params(strip: usize, link: f32) -> [[f32; 4]; DS_PARAMS_VEC4_STRIDE] {
     let s = strip as f32;
     let mut out = [[0.0_f32; 4]; DS_PARAMS_VEC4_STRIDE];
     out[ds_param_slots::ALPHA] = [0.94 - 0.01 * s, 0.91, 0.87, 0.96];
