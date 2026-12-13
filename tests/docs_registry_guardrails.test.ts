@@ -769,7 +769,7 @@ describe("DNAM Documentation Registry, Rules, ADRs & Traceability Guardrails", (
   });
 
   it("test_spec_rules_verified_in_tests", () => {
-    const specFirstPendingVerifyRules: ReadonlySet<string> = new Set(["sec.sig.suite-agile-pqc"]);
+    const specFirstPendingVerifyRules: ReadonlySet<string> = new Set();
     const rules = collectSpecRules();
     const verifiedIds = new Set(collectTestVerifyTokens().map(([ruleId]) => ruleId));
     for (const pendingId of specFirstPendingVerifyRules) {
@@ -815,7 +815,7 @@ describe("DNAM Documentation Registry, Rules, ADRs & Traceability Guardrails", (
       }
     }
 
-    const engineSpecFirstPendingVerifyRules = new Set<string>(["sec.sig.suite-agile-pqc"]);
+    const engineSpecFirstPendingVerifyRules = new Set<string>();
     for (const pid of engineSpecFirstPendingVerifyRules) {
       expect(rulesMap.get(pid)?.scope, `pending engine rule ${pid}`).toBe("engine");
     }

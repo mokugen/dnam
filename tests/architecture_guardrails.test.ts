@@ -148,6 +148,11 @@ function checkCargoAndMoonBoundaries(): void {
     "serde_json",
     "ed25519-dalek",
     "x25519-dalek",
+    "ml-kem",
+    "ml-dsa",
+    "slh-dsa",
+    "p384",
+    "sha3",
     "chacha20poly1305",
     "hpke",
     "wgpu",
@@ -391,6 +396,19 @@ describe("DNAM Monorepo Boundaries, Black-Box Purity & Tooling Guardrails", () =
       const text = fs.readFileSync(cargoPath, "utf8");
       expect(text, `${relPath(cargoPath)} must not depend on ndarray`).not.toContain("ndarray");
       expect(text, `${relPath(cargoPath)} must not depend on dialoguer`).not.toContain("dialoguer");
+      for (const bannedCrypto of [
+        /\bed25519-dalek\b/,
+        /\bx25519-dalek\b/,
+        /\bp256\b/,
+        /\bk256\b/,
+        /\blibcrux-/,
+        /\bpqcrypto-/,
+      ]) {
+        expect(
+          text,
+          `${relPath(cargoPath)} must not depend on forbidden crypto crate ${bannedCrypto.source} (ADR-0031)`,
+        ).not.toMatch(bannedCrypto);
+      }
     }
     for (const pkg of ["kernels", "vm", "engine", "train", "capture", "studio", "js"]) {
       const text = fs.readFileSync(path.join(PACKAGES_DIR, pkg, "Cargo.toml"), "utf8");
