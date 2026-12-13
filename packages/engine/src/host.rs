@@ -275,7 +275,7 @@ mod tests {
         host.flush_pending_controls();
         assert!(!host.offline_bounce());
         assert!(!host.maximize_tier_on_bounce());
-        assert_eq!(host.latency_samples(), 16);
+        assert_eq!(host.latency_samples(), 20);
         assert_eq!(host.effective_tier(), Tier::Lite);
 
         // Run render_offline_bounce_with_options(maximize_tier=Some(true)) while another thread
@@ -309,7 +309,7 @@ mod tests {
 
         assert!(!host.offline_bounce());
         assert!(!host.maximize_tier_on_bounce());
-        assert_eq!(host.latency_samples(), 16);
+        assert_eq!(host.latency_samples(), 20);
         assert_eq!(host.effective_tier(), Tier::Lite);
     }
 

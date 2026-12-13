@@ -677,8 +677,8 @@ mod tests {
             DnamEngine::<ScalarBackend>::from_bytes_owned(&bytes, Tier::Lite, 48_000).unwrap()
         };
 
-        let in_l = [0.45_f32; 24];
-        let in_r = [-0.25_f32; 24];
+        let in_l = [0.45_f32; 32];
+        let in_r = [-0.25_f32; 32];
         let dry_l = 0.6 * in_l[0];
         let dry_r = 0.6 * in_r[0];
 
@@ -687,19 +687,19 @@ mod tests {
         let mut e_ft = build_case(false, true);
         let mut e_tt = build_case(true, true);
 
-        let (mut l_ff, mut r_ff) = ([0.0_f32; 24], [0.0_f32; 24]);
-        let (mut l_tf, mut r_tf) = ([0.0_f32; 24], [0.0_f32; 24]);
-        let (mut l_ft, mut r_ft) = ([0.0_f32; 24], [0.0_f32; 24]);
-        let (mut l_tt, mut r_tt) = ([0.0_f32; 24], [0.0_f32; 24]);
+        let (mut l_ff, mut r_ff) = ([0.0_f32; 32], [0.0_f32; 32]);
+        let (mut l_tf, mut r_tf) = ([0.0_f32; 32], [0.0_f32; 32]);
+        let (mut l_ft, mut r_ft) = ([0.0_f32; 32], [0.0_f32; 32]);
+        let (mut l_tt, mut r_tt) = ([0.0_f32; 32], [0.0_f32; 32]);
         e_ff.process_block(&in_l, &in_r, &mut l_ff, &mut r_ff);
         e_tf.process_block(&in_l, &in_r, &mut l_tf, &mut r_tf);
         e_ft.process_block(&in_l, &in_r, &mut l_ft, &mut r_ft);
         e_tt.process_block(&in_l, &in_r, &mut l_tt, &mut r_tt);
 
-        for i in 0..24 {
+        for i in 0..32 {
             let wet_ff_l = l_ff[i] - dry_l;
             let wet_ff_r = r_ff[i] - dry_r;
-            if i >= 17 {
+            if i >= 21 {
                 assert!(wet_ff_l.abs() > 1.0e-4);
             }
             for (l_inv, r_inv) in [(&l_tf, &r_tf), (&l_ft, &r_ft), (&l_tt, &r_tt)] {

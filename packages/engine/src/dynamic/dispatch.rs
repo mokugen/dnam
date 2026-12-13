@@ -119,7 +119,7 @@ impl<'a> DynamicDnamEngine<'a> {
         dispatch_engine!(self, e => e.offline_bounce())
     }
 
-    /// Enables or disables Offline Bounce mode (`RenderMode::Master`, `37`/`31`/`0`-sample PDC).
+    /// Enables or disables Offline Bounce mode (`RenderMode::Master`, `38`/`32`/`3`-sample PDC).
     #[inline(never)]
     pub fn set_offline_bounce(&mut self, enabled: bool) {
         dispatch_engine!(self, e => e.set_offline_bounce(enabled))
@@ -595,7 +595,7 @@ mod tests {
             assert!(dyn_eng.offline_bounce());
             assert_eq!(dyn_eng.latency_samples(), 38);
             dyn_eng.set_offline_bounce(false);
-            assert_eq!(dyn_eng.latency_samples(), 16);
+            assert_eq!(dyn_eng.latency_samples(), 20);
             dyn_eng.set_maximize_tier_on_bounce(true);
             assert!(dyn_eng.maximize_tier_on_bounce());
             assert_eq!(dyn_eng.effective_tier(), Tier::Lite);

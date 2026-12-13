@@ -392,7 +392,7 @@ mod tests {
             prop_assert_eq!(host.maximize_tier_on_bounce(), max_on_bounce);
             prop_assert_eq!(
                 host.latency_samples(),
-                if bounce { 38 } else { 16 }
+                if bounce { 38 } else { 20 }
             );
         }
     }

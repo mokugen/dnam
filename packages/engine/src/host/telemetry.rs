@@ -110,7 +110,7 @@ pub struct RawTelemetryRecord {
     pub stereo_width: f32,
     /// Active host tempo in BPM.
     pub current_bpm: f32,
-    /// Current Plugin Delay Compensation (`PDC`) latency in host samples (`16/16/2` Live, `38/32/2` Master).
+    /// Current Plugin Delay Compensation (`PDC`) latency in host samples (`20/20/3` Live, `38/32/3` Master).
     pub latency_samples: usize,
     /// Quantized `(r_u8, f_u8)` modal pole pairs mapped directly to `DNPR` words `56..64` (`32 B`).
     pub modal_poles_q8: [(u8, u8); DNPR_MODAL_POLES_COUNT],

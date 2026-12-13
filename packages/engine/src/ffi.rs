@@ -112,7 +112,7 @@ pub unsafe extern "C" fn dnam_engine_set_max_supported_tier(
     }
 }
 
-/// Enables or disables Offline Bounce mode ($4\times$ linear-phase polyphase oversampling, `12`-sample PDC).
+/// Enables or disables Offline Bounce mode (`RenderMode::Master`, `38 / 32 / 3`-sample PDC).
 ///
 /// # Safety
 /// `handle` must be a valid non-null pointer to a [`DnamEngineHandle`].
@@ -142,7 +142,7 @@ pub unsafe extern "C" fn dnam_engine_set_maximize_tier_on_bounce(
     }
 }
 
-/// Returns the current Plugin Delay Compensation (`PDC`) latency in host samples (`0` or `12`).
+/// Returns the current Plugin Delay Compensation (`PDC`) latency in host samples (`20/20/3` Live, `38/32/3` Master).
 ///
 /// # Safety
 /// `handle` must be a valid non-null pointer to a [`DnamEngineHandle`].
@@ -401,7 +401,7 @@ mod tests {
             dnam_engine_set_offline_bounce(handle, true);
             assert_eq!(dnam_engine_get_latency_samples(handle), 38);
             dnam_engine_set_offline_bounce(handle, false);
-            assert_eq!(dnam_engine_get_latency_samples(handle), 16);
+            assert_eq!(dnam_engine_get_latency_samples(handle), 20);
             dnam_engine_set_maximize_tier_on_bounce(handle, true);
 
             let l_in = [0.1f32; 16];

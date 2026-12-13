@@ -500,14 +500,14 @@ mod tests {
         let mut header = DnamJsonHeader::default_reference();
         let container = build_spatial_test_dnam_container(&mut header, Tier::Lite);
 
-        let in_l = [0.6_f32; 24];
-        let in_r = [-0.2_f32; 24];
-        let mut core_l = [0.0_f32; 24];
-        let mut core_r = [0.0_f32; 24];
-        let mut core_dry = [0.0_f32; 24];
-        let mut dir_l = [0.0_f32; 24];
-        let mut dir_r = [0.0_f32; 24];
-        let mut dir_dry = [0.0_f32; 24];
+        let in_l = [0.6_f32; 32];
+        let in_r = [-0.2_f32; 32];
+        let mut core_l = [0.0_f32; 32];
+        let mut core_r = [0.0_f32; 32];
+        let mut core_dry = [0.0_f32; 32];
+        let mut dir_l = [0.0_f32; 32];
+        let mut dir_r = [0.0_f32; 32];
+        let mut dir_dry = [0.0_f32; 32];
 
         let mut eng_core =
             DnamEngine::<ScalarBackend>::from_bytes(&container, Tier::Lite, 48_000).unwrap();
@@ -528,7 +528,7 @@ mod tests {
         eng_core.process_block_wdw(&in_l, &in_r, &mut core_l, &mut core_r, &mut core_dry);
         eng_dir.process_block_wdw(&in_l, &in_r, &mut dir_l, &mut dir_r, &mut dir_dry);
 
-        for i in 0..24 {
+        for i in 0..32 {
             let [wl, wr, dc, _] = eng_step.step_frame_4port_sona(in_l[i], in_r[i], 0.0, 0.0, false);
             let (vm_core, vm_wet) = eng_step.vm.last_wdw_partition();
             let m_c = 0.5 * (vm_core[0] + vm_core[1]);
@@ -540,10 +540,10 @@ mod tests {
             assert!((dc - core_dry[i]).abs() < 1.0e-6);
             assert!((wl - core_l[i]).abs() < 1.0e-6);
             assert!((wr - core_r[i]).abs() < 1.0e-6);
-            let expected_dry = if i < 16 {
+            let expected_dry = if i < 20 {
                 0.0
             } else {
-                0.5 * (in_l[i - 16] + in_r[i - 16])
+                0.5 * (in_l[i - 20] + in_r[i - 20])
             };
             assert!((dir_dry[i] - expected_dry).abs() < 1.0e-6);
         }
@@ -636,9 +636,9 @@ mod tests {
         hdr_half.io_config.capabilities.default_blend = 0.4;
         let c_half = build_spatial_test_dnam_container(&mut hdr_half, Tier::Lite);
 
-        let in_l = [0.7_f32; 24];
-        let in_r = [-0.3_f32; 24];
-        let zeros = [0.0_f32; 24];
+        let in_l = [0.7_f32; 32];
+        let in_r = [-0.3_f32; 32];
+        let zeros = [0.0_f32; 32];
 
         for mode in [WdwDryTapMode::PreSpatialCore, WdwDryTapMode::DirectDry] {
             let mut e_full =
@@ -647,16 +647,16 @@ mod tests {
                 DnamEngine::<ScalarBackend>::from_bytes(&c_half, Tier::Lite, 48_000).unwrap();
             e_full.set_wdw_mode(mode);
             e_half.set_wdw_mode(mode);
-            let (mut l1, mut r1, mut d1) = ([0.0_f32; 24], [0.0_f32; 24], [0.0_f32; 24]);
-            let (mut l2, mut r2, mut d2) = ([0.0_f32; 24], [0.0_f32; 24], [0.0_f32; 24]);
+            let (mut l1, mut r1, mut d1) = ([0.0_f32; 32], [0.0_f32; 32], [0.0_f32; 32]);
+            let (mut l2, mut r2, mut d2) = ([0.0_f32; 32], [0.0_f32; 32], [0.0_f32; 32]);
             e_full.process_block_wdw(&in_l, &in_r, &mut l1, &mut r1, &mut d1);
             e_half.process_block_wdw(&in_l, &in_r, &mut l2, &mut r2, &mut d2);
             assert!(l1.iter().any(|&v| v.abs() > 1.0e-4));
-            for i in 0..24 {
+            for i in 0..32 {
                 assert!((l2[i] - 0.4 * l1[i]).abs() < 1.0e-5);
                 assert!((r2[i] - 0.4 * r1[i]).abs() < 1.0e-5);
                 if mode == WdwDryTapMode::DirectDry {
-                    let expected_dry = if i < 16 { 0.0 } else { 0.2 };
+                    let expected_dry = if i < 20 { 0.0 } else { 0.2 };
                     assert!((d2[i] - expected_dry).abs() < 1.0e-6);
                 }
             }
@@ -669,18 +669,18 @@ mod tests {
 
             e_half.set_bypass(true, true);
             e_zero_trails.set_bypass(true, true);
-            let (mut tl_in, mut tr_in, mut td_in) = ([0.0_f32; 24], [0.0_f32; 24], [0.0_f32; 24]);
-            let (mut tl_z, mut tr_z, mut td_z) = ([0.0_f32; 24], [0.0_f32; 24], [0.0_f32; 24]);
+            let (mut tl_in, mut tr_in, mut td_in) = ([0.0_f32; 32], [0.0_f32; 32], [0.0_f32; 32]);
+            let (mut tl_z, mut tr_z, mut td_z) = ([0.0_f32; 32], [0.0_f32; 32], [0.0_f32; 32]);
             e_half.process_block_wdw(&in_l, &in_r, &mut tl_in, &mut tr_in, &mut td_in);
             e_zero_trails.process_block_wdw(&zeros, &zeros, &mut tl_z, &mut tr_z, &mut td_z);
             assert!(tl_z.iter().any(|&v| v.abs() > 1.0e-5));
-            for i in 0..24 {
+            for i in 0..32 {
                 assert_eq!(tl_in[i].to_bits(), tl_z[i].to_bits());
                 assert_eq!(tr_in[i].to_bits(), tr_z[i].to_bits());
                 if mode == WdwDryTapMode::DirectDry {
                     assert!((td_in[i] - 0.2).abs() < 1.0e-6);
                 } else {
-                    let expected_dry = if i < 16 { 0.0 } else { 0.2 };
+                    let expected_dry = if i < 20 { 0.0 } else { 0.2 };
                     assert!((td_in[i] - (expected_dry + td_z[i])).abs() < 1.0e-5);
                 }
             }
@@ -733,8 +733,8 @@ mod tests {
             DnamEngine::<ScalarBackend>::from_bytes_owned(&bytes, Tier::Lite, 48_000).unwrap()
         };
 
-        let in_l = [0.55_f32; 24];
-        let in_r = [-0.15_f32; 24];
+        let in_l = [0.55_f32; 32];
+        let in_r = [-0.15_f32; 32];
 
         for mode in [WdwDryTapMode::PreSpatialCore, WdwDryTapMode::DirectDry] {
             let mut e_ff = build_case(false, false);
@@ -745,10 +745,10 @@ mod tests {
                 eng.set_wdw_mode(mode);
             }
 
-            let (mut l_ff, mut r_ff, mut d_ff) = ([0.0_f32; 24], [0.0_f32; 24], [0.0_f32; 24]);
-            let (mut l_tf, mut r_tf, mut d_tf) = ([0.0_f32; 24], [0.0_f32; 24], [0.0_f32; 24]);
-            let (mut l_ft, mut r_ft, mut d_ft) = ([0.0_f32; 24], [0.0_f32; 24], [0.0_f32; 24]);
-            let (mut l_tt, mut r_tt, mut d_tt) = ([0.0_f32; 24], [0.0_f32; 24], [0.0_f32; 24]);
+            let (mut l_ff, mut r_ff, mut d_ff) = ([0.0_f32; 32], [0.0_f32; 32], [0.0_f32; 32]);
+            let (mut l_tf, mut r_tf, mut d_tf) = ([0.0_f32; 32], [0.0_f32; 32], [0.0_f32; 32]);
+            let (mut l_ft, mut r_ft, mut d_ft) = ([0.0_f32; 32], [0.0_f32; 32], [0.0_f32; 32]);
+            let (mut l_tt, mut r_tt, mut d_tt) = ([0.0_f32; 32], [0.0_f32; 32], [0.0_f32; 32]);
             e_ff.process_block_wdw(&in_l, &in_r, &mut l_ff, &mut r_ff, &mut d_ff);
             e_tf.process_block_wdw(&in_l, &in_r, &mut l_tf, &mut r_tf, &mut d_tf);
             e_ft.process_block_wdw(&in_l, &in_r, &mut l_ft, &mut r_ft, &mut d_ft);
@@ -756,7 +756,7 @@ mod tests {
 
             assert!(l_ff.iter().any(|&v| v.abs() > 1.0e-4));
             assert!(d_ff.iter().any(|&v| v.abs() > 1.0e-4));
-            for i in 0..24 {
+            for i in 0..32 {
                 for (li, ri, di) in [
                     (&l_tf, &r_tf, &d_tf),
                     (&l_ft, &r_ft, &d_ft),

@@ -496,7 +496,7 @@ mod tests {
         assert_eq!(live_zoh.host_rate_hz, 192_000.0);
         assert_eq!(live_zoh.f_s_vm, 192_000.0);
         assert_eq!(live_zoh.render_mode, dnam_vm::RenderMode::Live);
-        assert_eq!(engine.vm.get_latency_samples(), 16);
+        assert_eq!(engine.vm.get_latency_samples(), 20);
         assert_eq!(bounce_zoh.host_rate_hz, 192_000.0);
         assert_eq!(bounce_zoh.f_s_vm, 192_000.0);
         assert_eq!(bounce_zoh.render_mode, dnam_vm::RenderMode::Master);

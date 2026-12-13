@@ -81,7 +81,7 @@ fn test_exact_tier_equivalence_unstripped_vs_stripped_with_dbin_and_bounce() {
         ),
         (243, 289, 374, 527)
     );
-    const { assert!(SONA_LITE_HOT_BYTES == 3_904) };
+    const { assert!(SONA_LITE_HOT_BYTES == 4_032) };
     assert!(SonaHotSlab::<'_, DefaultMathBackend>::active_hot_bytes(Tier::Lite) <= 4_096);
     assert_eq!(
         (
@@ -542,18 +542,18 @@ fn test_host_shell_multiport_4cm_wdw_align_zoh_bounce_and_trails() {
     }
     eng.set_sample_rate(48_000).unwrap();
 
-    // 4. Unified Master/Live oversampling PDC (16 / 16 / 2 Live; 38 / 32 / 2 Master) & 4CM send downsampling alias rejection
+    // 4. Unified Master/Live oversampling PDC (20 / 20 / 3 Live; 38 / 32 / 3 Master) & 4CM send downsampling alias rejection
     assert_eq!(
         CoreOversampler::resolve_m_core_and_pdc(RenderMode::Live, 48_000.0),
-        (2, 16)
+        (2, 20)
     );
     assert_eq!(
         CoreOversampler::resolve_m_core_and_pdc(RenderMode::Live, 192_000.0),
-        (2, 16)
+        (2, 20)
     );
     assert_eq!(
         CoreOversampler::resolve_m_core_and_pdc(RenderMode::Live, 384_000.0),
-        (1, 2)
+        (1, 3)
     );
     assert_eq!(
         CoreOversampler::resolve_m_core_and_pdc(RenderMode::Master, 48_000.0),
@@ -565,13 +565,13 @@ fn test_host_shell_multiport_4cm_wdw_align_zoh_bounce_and_trails() {
     );
     assert_eq!(
         CoreOversampler::resolve_m_core_and_pdc(RenderMode::Master, 384_000.0),
-        (1, 2)
+        (1, 3)
     );
     let run_4cm = |offline: bool, il: &[f32; 64], ir: &[f32; 64], ret: &[f32; 64]| {
         let mut e =
             DnamEngine::<ScalarBackend>::from_bytes(&container, Tier::Lite, 48_000).unwrap();
         e.set_offline_bounce(offline);
-        assert_eq!(e.latency_samples(), if offline { 38 } else { 16 });
+        assert_eq!(e.latency_samples(), if offline { 38 } else { 20 });
         let (mut ml, mut mr, mut sl, mut sr_out) =
             ([0.0_f32; 64], [0.0_f32; 64], [0.0_f32; 64], [0.0_f32; 64]);
         e.process_block_4cm(il, ir, ret, ret, &mut ml, &mut mr, &mut sl, &mut sr_out);

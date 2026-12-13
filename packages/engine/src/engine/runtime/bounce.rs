@@ -206,7 +206,7 @@ mod tests {
         assert_eq!(engine.vm.slab().lite.sample_tick, tick_before);
         assert!(!engine.offline_bounce);
         assert_eq!(engine.zoh().render_mode, dnam_vm::RenderMode::Live);
-        assert_eq!(engine.latency_samples(), 16);
+        assert_eq!(engine.latency_samples(), 20);
         assert!(b_l.iter().all(|v| v.is_finite()) && b_r.iter().all(|v| v.is_finite()));
 
         let (mut out_l2, mut out_r2) = ([0.0_f32; 32], [0.0_f32; 32]);
@@ -223,7 +223,7 @@ mod tests {
         assert_eq!(engine.latency_samples(), 38);
         engine.set_offline_bounce(false);
         assert_eq!(engine.zoh().render_mode, dnam_vm::RenderMode::Live);
-        assert_eq!(engine.latency_samples(), 16);
+        assert_eq!(engine.latency_samples(), 20);
     }
 
     #[test]
@@ -272,8 +272,8 @@ mod tests {
             build_spatial_test_dnam_container_with_dnbn_polarity(&mut header, Tier::Lite, false);
 
         for (sr_hz, expected_live_pdc, expected_master_pdc) in [
-            (192_000_u32, 16_usize, 32_usize),
-            (384_000_u32, 2_usize, 2_usize),
+            (192_000_u32, 20_usize, 32_usize),
+            (384_000_u32, 3_usize, 3_usize),
         ] {
             let mut eng =
                 DnamEngine::<ScalarBackend>::from_bytes(&container, Tier::Lite, sr_hz).unwrap();
@@ -310,7 +310,7 @@ mod tests {
         }
 
         let host_384k = DnamHostHandle::from_bytes_owned(&container, Tier::Lite, 384_000).unwrap();
-        assert_eq!(host_384k.latency_samples(), 2);
+        assert_eq!(host_384k.latency_samples(), 3);
         let in_l = [0.25_f32; 64];
         let in_r = [-0.15_f32; 64];
         let (mut hl, mut hr) = ([0.0_f32; 64], [0.0_f32; 64]);
@@ -391,7 +391,7 @@ mod tests {
         let dnam_bytes = build_dnam_container_from_dnam_bin(&mut hdr, &dbin).unwrap();
         let bin_view = DnamBinView::parse(extract_dnam_bin(&dnam_bytes).unwrap()).unwrap();
 
-        for (sr_hz, expected_pdc) in [(44_100_u32, 38_usize), (384_000_u32, 2_usize)] {
+        for (sr_hz, expected_pdc) in [(44_100_u32, 38_usize), (384_000_u32, 3_usize)] {
             let mut eng =
                 DnamEngine::<ScalarBackend>::from_bytes(&dnam_bytes, Tier::Lite, sr_hz).unwrap();
             assert_eq!(eng.max_available_tier(), Tier::Ultra);
@@ -462,14 +462,14 @@ mod tests {
         let container = build_spatial_test_dnam_container(&mut header, Tier::Full);
 
         for &(sr_hz, expected_live_pdc, expected_master_pdc) in &[
-            (44_100_u32, 16_usize, 38_usize),
-            (48_000, 16, 38),
-            (88_200, 16, 38),
-            (96_000, 16, 38),
-            (176_400, 16, 32),
-            (192_000, 16, 32),
-            (352_800, 2, 2),
-            (384_000, 2, 2),
+            (44_100_u32, 20_usize, 38_usize),
+            (48_000, 20, 38),
+            (88_200, 20, 38),
+            (96_000, 20, 38),
+            (176_400, 20, 32),
+            (192_000, 20, 32),
+            (352_800, 3, 3),
+            (384_000, 3, 3),
         ] {
             let mut eng_bounce =
                 DnamEngine::<ScalarBackend>::from_bytes(&container, Tier::Full, sr_hz).unwrap();

@@ -270,9 +270,10 @@ const _: () = assert!(
         .2
         == 31
 );
-const _: () = assert!(ParallelAlignmentMode::FullBand64Tap.pdc_host_samples(7) == 38);
-const _: () = assert!(ParallelAlignmentMode::FullBand64Tap.pdc_host_samples(37) == 68);
-const _: () = assert!(ParallelAlignmentMode::FullBand64Tap.pdc_host_samples(31) == 62);
+const _: () = assert!(ParallelAlignmentMode::FullBand64Tap.pdc_host_samples(20) == 51);
+const _: () = assert!(ParallelAlignmentMode::FullBand64Tap.pdc_host_samples(38) == 69);
+const _: () = assert!(ParallelAlignmentMode::FullBand64Tap.pdc_host_samples(32) == 63);
+const _: () = assert!(ParallelAlignmentMode::FullBand64Tap.pdc_host_samples(3) == 34);
 const _: () = assert!(ParallelAlignmentMode::FullBand64Tap.required_history_samples(4) == 157);
 
 impl ParallelAlignmentMode {
@@ -334,8 +335,8 @@ impl ParallelAlignmentMode {
         (m - 1) * g + self.tap_count()
     }
 
-    /// Returns combined host-sample PDC (`G + vm_latency_samples`: e.g., `38` Live, `68` or `62` Master
-    /// under `FullBand64Tap`).
+    /// Returns combined host-sample PDC (`G + vm_latency_samples`: e.g., `51` Live `2x`, `69` or
+    /// `63` Master, `34` Bypass `1x` under `FullBand64Tap`).
     #[inline]
     #[must_use]
     pub const fn pdc_host_samples(self, vm_latency_samples: usize) -> usize {
@@ -401,15 +402,19 @@ mod tests {
             1
         );
         assert_eq!(ParallelAlignmentMode::MinLatency4Tap.pdc_host_samples(0), 1);
-        assert_eq!(ParallelAlignmentMode::FullBand64Tap.pdc_host_samples(7), 38);
         assert_eq!(
-            ParallelAlignmentMode::FullBand64Tap.pdc_host_samples(37),
-            68
+            ParallelAlignmentMode::FullBand64Tap.pdc_host_samples(20),
+            51
         );
         assert_eq!(
-            ParallelAlignmentMode::FullBand64Tap.pdc_host_samples(31),
-            62
+            ParallelAlignmentMode::FullBand64Tap.pdc_host_samples(38),
+            69
         );
+        assert_eq!(
+            ParallelAlignmentMode::FullBand64Tap.pdc_host_samples(32),
+            63
+        );
+        assert_eq!(ParallelAlignmentMode::FullBand64Tap.pdc_host_samples(3), 34);
         assert_eq!(ParallelAlignmentMode::MinLatency4Tap.kaiser_beta(), 0.0);
 
         let (b_4x, d_eff_4x, g_full) =

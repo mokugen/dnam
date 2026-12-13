@@ -540,7 +540,7 @@ mod tests {
         assert_eq!(shadow.effective_tier(), Tier::Lite);
         assert!(!shadow.offline_bounce());
         assert!(shadow.maximize_tier_on_bounce());
-        assert_eq!(shadow.latency_samples(), 16);
+        assert_eq!(shadow.latency_samples(), 20);
         assert_eq!(shadow.sample_rate_hz(), 48_000);
         let _ = shadow.zoh();
         assert_eq!(shadow.bypass_state(), (false, false));

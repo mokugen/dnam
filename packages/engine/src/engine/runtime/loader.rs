@@ -346,7 +346,10 @@ mod tests {
             .unwrap();
         assert!(engine.header().is_none());
         assert_eq!(engine.tier(), Tier::Ultra);
-        assert_eq!(engine.vm.get_latency_samples(), 16);
+        assert_eq!(
+            engine.vm.get_latency_samples(),
+            dnam_vm::graph::oversample::SONA_V5_LIVE_2X_PDC
+        );
 
         let mut small_engine =
             DnamEngine::<ScalarBackend>::from_bytes_owned(&lite_c, Tier::Lite, 48_000).unwrap();
