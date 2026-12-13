@@ -455,6 +455,7 @@ pub(super) fn rebuild_vault_container_with_progress(
             .all(|cid| state.gras_by_id.contains_key(cid));
 
     let panama_sample_rows = if can_zero_wav_gras_resume {
+        #[cfg(not(target_arch = "wasm32"))]
         let t_gras = std::time::Instant::now();
         let mut gras_inputs: Vec<(&[u8], bool, f64)> = Vec::new();
         for stem in &state.manifest.stems_registry {
@@ -465,7 +466,10 @@ pub(super) fn rebuild_vault_container_with_progress(
         let (updated_dbin, resolved) =
             resolve_proj_gras_zero_wav(&gras_inputs, &dnam_bin, &GrasResolveConfig::default())?;
         dnam_bin = updated_dbin;
-        accum_solve_ms += t_gras.elapsed().as_secs_f32() * 1_000.0;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            accum_solve_ms += t_gras.elapsed().as_secs_f32() * 1_000.0;
+        }
         let _ = resolved;
         crate::solver::stage_c_knobs::build_panama_rows_for_dnam_bin(&state.manifest, &dnam_bin)
     } else {

@@ -38,6 +38,13 @@ pub use strip_bptt::{
 /// Canonical streamed chunked-BPTT frame length (`16,384` host frames, `ref[train.pipeline.webgpu-scans-and-ozaki]`).
 pub const SONA_V5_CHUNK_BPTT_FRAMES: usize = 16_384;
 
+/// Bounded streamed chunked-BPTT frame length on `wasm32` (`1,024` host frames, keeping `Ultra`
+/// `ChunkFrameTape` peak memory well below `50 MiB` inside the `REQ-4.3 <= 512 MiB` browser budget).
+pub const SONA_V5_CHUNK_BPTT_FRAMES_WASM: usize = 1_024;
+
+const _: () =
+    assert!(SONA_V5_CHUNK_BPTT_FRAMES_WASM >= 64 && SONA_V5_CHUNK_BPTT_FRAMES_WASM <= 1_024);
+
 /// Configuration for `SONA v5.0` forward and chunked-BPTT evaluation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SonaV5EvalConfig {
@@ -67,6 +74,9 @@ impl Default for SonaV5EvalConfig {
             tier: Tier::Ultra,
             sample_rate_hz: 48_000.0,
             oversample_factor: 2,
+            #[cfg(target_arch = "wasm32")]
+            chunk_frames: SONA_V5_CHUNK_BPTT_FRAMES_WASM,
+            #[cfg(not(target_arch = "wasm32"))]
             chunk_frames: SONA_V5_CHUNK_BPTT_FRAMES,
             allow_mono_4lane: true,
             tank_dry_mix: 1.0,

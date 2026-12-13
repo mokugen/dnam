@@ -351,6 +351,11 @@ pub fn eval_v5_model_chunked_bptt(
         });
     }
 
+    #[cfg(target_arch = "wasm32")]
+    let chunk_sz = cfg
+        .chunk_frames
+        .clamp(1, super::SONA_V5_CHUNK_BPTT_FRAMES_WASM);
+    #[cfg(not(target_arch = "wasm32"))]
     let chunk_sz = cfg.chunk_frames.max(1);
     let num_chunks = n.div_ceil(chunk_sz);
     let mut state = SonaV5EvalState {
