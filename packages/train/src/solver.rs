@@ -91,8 +91,9 @@ pub use varpro::{
     strip_basis_col_offset, tier_basis_dim, unpack_readout_weights_into_model,
 };
 pub use vector_fit::{
-    ERB_VF_MAX_HZ, ERB_VF_MIN_HZ, ErbSpectrum2048, ErbVectorFitConfig, ErbVectorFitResult,
-    NUM_ERB_VF_BINS, RelocatedModalPole, build_erb_frequency_grid, estimate_erb_bla_spectrum,
+    BlaStimulusFraming, ERB_VF_MAX_HZ, ERB_VF_MIN_HZ, ErbSpectrum2048, ErbVectorFitConfig,
+    ErbVectorFitResult, NUM_ERB_VF_BINS, RelocatedModalPole, build_erb_frequency_grid,
+    estimate_erb_bla_spectrum, estimate_erb_bla_spectrum_with_framing,
     eval_acoustic_transfer_at_bins, eval_acoustic_transfer_with_g0_at_bins, eval_l_modal_at_freqs,
     eval_sparse_er_at_freqs, eval_t_dense_at_freqs, extract_sparse_er_candidates,
     fit_acoustic_erb_vector_fit, hz_to_erb, real_matrix_eigenvalues, relocate_poles_vector_fitting,

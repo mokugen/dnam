@@ -26,14 +26,15 @@ pub(crate) use deconv::{prune_and_sort_er_taps, refine_sparse_er_damping_and_gai
 use metrics::{complex_fit_metrics, complex_fit_metrics_raw, normalize_cab_with_g0};
 
 pub use erb_grid::{
-    ERB_VF_MAX_HZ, ERB_VF_MIN_HZ, ErbSpectrum2048, NUM_ERB_VF_BINS, build_erb_frequency_grid,
-    estimate_erb_bla_spectrum, eval_sparse_er_at_freqs, extract_sparse_er_candidates, hz_to_erb,
+    BlaStimulusFraming, ERB_VF_MAX_HZ, ERB_VF_MIN_HZ, ErbSpectrum2048, NUM_ERB_VF_BINS,
+    build_erb_frequency_grid, estimate_erb_bla_spectrum, estimate_erb_bla_spectrum_with_framing,
+    eval_sparse_er_at_freqs, extract_sparse_er_candidates, hz_to_erb,
 };
 pub use kautz_map::{eval_l_modal_at_freqs, eval_t_dense_at_freqs};
 pub use sk_solver::{RelocatedModalPole, real_matrix_eigenvalues, relocate_poles_vector_fitting};
 
 /// Configuration for `< 5 ms` `2,048`-bin ERB acoustic Vector Fitting.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ErbVectorFitConfig {
     /// Number of ERB frequency bins (`NUM_ERB_VF_BINS = 2,048` canonical).
     pub num_erb_bins: usize,
@@ -49,8 +50,10 @@ pub struct ErbVectorFitConfig {
     pub ridge_rel: f64,
     /// Minimum reflection lag in host samples for `T_sparse_ER` detection (`48` default).
     pub er_min_lag_samples: usize,
-    /// Core oversampler group delay `D_os` subtracted from GCC-PHAT `Op-T` crossbar lags (`16` Live 2x).
+    /// Core oversampler group delay `D_os` subtracted from GCC-PHAT `Op-T` crossbar lags (`20` Live 2x).
     pub core_os_delay_samples: f64,
+    /// Optional explicit stimulus framing (`period_fft_len`, `sample_range`, `excited_bins`).
+    pub bla_framing: Option<BlaStimulusFraming>,
 }
 
 impl Default for ErbVectorFitConfig {
@@ -64,6 +67,7 @@ impl Default for ErbVectorFitConfig {
             ridge_rel: 1.0e-8,
             er_min_lag_samples: 48,
             core_os_delay_samples: crate::solver::eval::CORE_PDC_LIVE_2X as f64,
+            bla_framing: None,
         }
     }
 }
@@ -631,7 +635,15 @@ pub fn seed_v5_acoustic_and_temporal_from_audio(
             &target_r[..avail],
         )
     };
-    let spec = estimate_erb_bla_spectrum(dl_ac, dr_ac, tl_ac, tr_ac, sr, cfg.num_erb_bins)?;
+    let spec = estimate_erb_bla_spectrum_with_framing(
+        dl_ac,
+        dr_ac,
+        tl_ac,
+        tr_ac,
+        sr,
+        cfg.num_erb_bins,
+        cfg.bla_framing.as_ref(),
+    )?;
     let mut fit = fit_acoustic_erb_vector_fit_with_audio(&spec, Some(dl_ac), Some(tl_ac), cfg)?;
     let max_lag = scaled_gcc_max_lag(avail, sr);
     let gcc = detect_gcc_phat_cepstrum_peaks(dry_l, dry_r, target_l, target_r, 0, max_lag);

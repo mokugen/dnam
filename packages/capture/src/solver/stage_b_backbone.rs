@@ -19,8 +19,9 @@ pub use contrastive_stems::ContrastiveStemAudio;
 use dnam_engine::schema::DnamError;
 use dnam_train::perceptual::UattRepeatabilityBaseline;
 use dnam_train::{
-    AnchorCoTrainConfig, GraControlStem, SonaV5EvalConfig, apply_block_triangular_stat_to_model,
-    contract_v5_stat_from_basis, decode_dnam_bin_to_v5_model, extract_v5_basis_matrix_1x,
+    AnchorCoTrainConfig, BlaStimulusFraming, GraControlStem, NUM_ERB_VF_BINS, SonaV5EvalConfig,
+    apply_block_triangular_stat_to_model, contract_v5_stat_from_basis, decode_dnam_bin_to_v5_model,
+    estimate_erb_bla_spectrum_with_framing, extract_v5_basis_matrix_1x,
     filter_basis_by_node2_acoustic, run_anchor_co_training, run_constructive_strip_booster,
     uplo_u_packed_len,
 };
@@ -32,13 +33,14 @@ use eval_cert::{
     eval_all_four_tier_fast_cert_at_rate, eval_all_four_tier_phase_lock_db_at_rate,
     is_master_certification_tier, resolve_mean_phase_coherence,
 };
+pub(crate) use stat_helpers::{
+    TRAIN_CORE_PDC_LIVE_2X as V5_TRAIN_PDC_2X, build_bla_stimulus_framing_from_manifest,
+    shift_target_right_by_pdc as shift_v5_target_by_pdc,
+};
 use stat_helpers::{
     TRAIN_CORE_PDC_LIVE_2X, build_stereo_buffers, elapsed_ms_since, emit_stage_b_milestone,
     map_stage_err, now_ms_token, payload_to_ultra_stat_triple, select_booster_config,
     shift_target_right_by_pdc, validate_ultra_dnam_bin,
-};
-pub(crate) use stat_helpers::{
-    TRAIN_CORE_PDC_LIVE_2X as V5_TRAIN_PDC_2X, shift_target_right_by_pdc as shift_v5_target_by_pdc,
 };
 pub use stat_helpers::{compute_v3_stat_chunk_bytes, serialize_v3_stat_chunk_ultra};
 
@@ -130,6 +132,9 @@ pub struct StageBBackboneSpec {
     pub star_regime_offsets: Option<(usize, usize)>,
     /// Optional lossless empirical `R = 3` repeatability baseline.
     pub repeatability_baseline: Option<UattRepeatabilityBaseline>,
+    /// Optional explicit stimulus framing metadata (`period_fft_len`, `sample_range`,
+    /// `excited_bins`) for zero-leakage periodic multisine Pass-1 BLA estimation.
+    pub bla_framing: Option<BlaStimulusFraming>,
 }
 
 /// Executes Stage B (`Constructive Strip Booster` or white-box preservation) and contracts the
@@ -184,6 +189,7 @@ pub fn solve_stage_b_backbone_with_progress(
             contrastive_stems: Vec::new(),
             star_regime_offsets: None,
             repeatability_baseline: None,
+            bla_framing: None,
         },
         progress,
     )
@@ -320,6 +326,7 @@ pub fn solve_stage_b_backbone_with_pass1(
         contrastive_stems,
         star_regime_offsets: _,
         repeatability_baseline: _,
+        bla_framing,
     } = spec;
     validate_ultra_dnam_bin(dnam_bin)?;
     let timer = now_ms_token();
@@ -433,13 +440,36 @@ pub fn solve_stage_b_backbone_with_pass1(
         payload
     } else {
         let mean_gamma = resolve_mean_phase_coherence(config.rep_profiles, mono_out);
-        let booster_cfg = select_booster_config(
+        let mut booster_cfg = select_booster_config(
             config.quality_mode,
             sr_hz,
             warmup_train,
             !mono_out,
             mean_gamma,
         );
+        if let Some(ref framing) = bla_framing {
+            let bla_end = framing
+                .sample_range
+                .map_or(active_samples, |(_, e)| e.min(active_samples))
+                .min(dry_lr.len())
+                .min(wet_lr.len());
+            if bla_end >= 64 {
+                let (bla_dl, bla_dr, bla_tl, bla_tr) =
+                    build_stereo_buffers(dry_lr, wet_lr, mono_out, dual_in, bla_end);
+                if let Ok(pre_spec) = estimate_erb_bla_spectrum_with_framing(
+                    &bla_dl,
+                    &bla_dr,
+                    &bla_tl,
+                    &bla_tr,
+                    sr_hz,
+                    NUM_ERB_VF_BINS,
+                    Some(framing),
+                ) {
+                    booster_cfg.precomputed_bla_spec = Some(pre_spec);
+                }
+            }
+            booster_cfg.bla_framing = Some(framing.clone());
+        }
         if let Some(ref seed) = precomputed_pass1 {
             emit_stage_b_milestone(progress, &seed.model, dry_lr, &mut anchor, 180, 1);
         }

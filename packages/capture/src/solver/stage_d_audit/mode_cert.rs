@@ -15,12 +15,12 @@ use dnam_vm::{SonaVm, Tier};
 use crate::solver::canonical_eval_warmup;
 
 /// Canonical `REQ-5.5` single-weight `Live 2x <-> Master 4x` passband (`0..20 kHz`) magnitude
-/// parity ceiling (`0.06 dB`, `HB31_LIVE` round-trip passband ripple bound).
+/// parity ceiling (`0.06 dB`, `DECIM47_LIVE` / `DECIM63_MASTER` sinc-equalized passband bound).
 pub const REQ_5_5_LIVE_MASTER_PARITY_MAX_DB: f64 = 0.06;
 
 /// Returns the canonical SONA v5.0 certification render mode (`offline_bounce`):
-/// - `Tier::Lite` & `Tier::Full` -> `false` (`RenderMode::Live`, `HB31_LIVE`, `PDC = 16/16/2`)
-/// - `Tier::Pro` & `Tier::Ultra` -> `true` (`RenderMode::Master`, `HB63+23+Box2`, `PDC = 38/32/2`)
+/// - `Tier::Lite` & `Tier::Full` -> `false` (`RenderMode::Live`, `DECIM47_LIVE`, `PDC = 20/20/3`)
+/// - `Tier::Pro` & `Tier::Ultra` -> `true` (`RenderMode::Master`, `DECIM63_MASTER`, `PDC = 38/32/3`)
 #[inline]
 #[must_use]
 pub const fn certification_offline_bounce_for_tier(tier: Tier) -> bool {
@@ -287,8 +287,8 @@ fn compute_welch_passband_parity_db(
 }
 
 /// Measures single-weight `REQ-5.5` `RenderMode::Live` vs `RenderMode::Master` `40 Hz..20 kHz`
-/// active passband magnitude parity delta in dB (`< 0.06 dB` contract across `HB31_LIVE` and
-/// `HB63+23+Box2`).
+/// active passband magnitude parity delta in dB (`< 0.06 dB` contract across `DECIM47_LIVE` and
+/// `DECIM63_MASTER`).
 pub fn measure_live_master_passband_parity_db(
     dnam_bin: &[u8],
     tier: Tier,

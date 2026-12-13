@@ -43,6 +43,25 @@ pub fn build_erb_frequency_grid(sample_rate_hz: f64, num_bins: usize) -> Vec<f64
         .collect()
 }
 
+/// Explicit stimulus framing metadata passed from `dnam-capture` into Pass-1 ERB BLA estimation
+/// (`ADR-0030`, `ref[train.capture.excitation.codesigned]`).
+///
+/// Periodic multisine captures supply their exact power-of-two period length (`16,384`),
+/// steady-state sample range, rectangular period-aligned averaging (zero spectral leakage), and
+/// explicit excited DFT bin indices; broadband/musical stems omit framing (`None`) and use
+/// Hann-windowed Welch cross-spectral averaging across all coherent bins.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlaStimulusFraming {
+    /// Power-of-two period FFT length (`Some(16_384)` for periodic multisines; `None` for Welch).
+    pub period_fft_len: Option<usize>,
+    /// Optional explicit steady-state sample range `(start, end)` within the aligned buffers.
+    pub sample_range: Option<(usize, usize)>,
+    /// Optional explicit excited DFT bin indices (`k in 1..n_fft/2`) for sparse-tone multisines.
+    /// When `Some` and non-empty, Vector Fitting evaluates complex `H_BLA` strictly over genuinely
+    /// excited coherent bins without heuristic comb-gap guessing or interpolation across gaps.
+    pub excited_bins: Option<Vec<usize>>,
+}
+
 /// Empirical `2,048`-bin ERB-spaced complex transfer spectrum $\hat{H}_{\text{BLA}}(e^{j\omega_k})$
 /// with optional time-domain impulse response estimates for early-reflection lag extraction.
 #[derive(Clone, Debug)]
@@ -73,36 +92,96 @@ pub fn estimate_erb_bla_spectrum(
     sample_rate_hz: f64,
     num_bins: usize,
 ) -> Result<ErbSpectrum2048, TrainError> {
-    let n = dry_l
+    estimate_erb_bla_spectrum_with_framing(
+        dry_l,
+        dry_r,
+        target_l,
+        target_r,
+        sample_rate_hz,
+        num_bins,
+        None,
+    )
+}
+
+/// Estimates an empirical stereo [`ErbSpectrum2048`] using optional explicit stimulus framing
+/// (`period_fft_len`, `sample_range`, and `excited_bins`) for zero-leakage periodic multisine
+/// captures or Hann-windowed Welch averaging when `framing` is `None`.
+pub fn estimate_erb_bla_spectrum_with_framing(
+    dry_l: &[f64],
+    dry_r: &[f64],
+    target_l: &[f64],
+    target_r: &[f64],
+    sample_rate_hz: f64,
+    num_bins: usize,
+    framing: Option<&BlaStimulusFraming>,
+) -> Result<ErbSpectrum2048, TrainError> {
+    let n_total = dry_l
         .len()
         .min(dry_r.len())
         .min(target_l.len())
         .min(target_r.len());
-    if n < 64 {
+    if n_total < 64 {
         return Err(TrainError::InvalidDimensions {
             context: "estimate_erb_bla_spectrum",
             expected: 64,
-            actual: n,
+            actual: n_total,
         });
     }
+    let period_opt = framing
+        .and_then(|f| f.period_fft_len)
+        .filter(|&p| p.is_power_of_two() && (256..=32_768).contains(&p) && n_total >= p);
+
+    let (slice_start, slice_end) =
+        if let Some((req_s, req_e)) = framing.and_then(|f| f.sample_range) {
+            let mut e = req_e.min(n_total);
+            let mut s = req_s.min(e);
+            if let Some(p_len) = period_opt
+                && e.saturating_sub(s) < p_len
+                && e >= p_len
+            {
+                s = e - p_len;
+            }
+            if e.saturating_sub(s) >= 64 {
+                (s, e)
+            } else {
+                e = n_total;
+                (0, e)
+            }
+        } else {
+            (0, n_total)
+        };
+    let dry_l = &dry_l[slice_start..slice_end];
+    let dry_r = &dry_r[slice_start..slice_end];
+    let target_l = &target_l[slice_start..slice_end];
+    let target_r = &target_r[slice_start..slice_end];
+    let n = slice_end - slice_start;
     let sr = sample_rate_hz.clamp(8_000.0, 384_000.0);
     let n_bins = num_bins.max(32);
 
-    // Choose FFT size large enough to resolve ~6 Hz bass modes while keeping latency < 2 ms.
-    let target_fft = 8_192_usize.min(n.next_power_of_two());
-    let n_fft = target_fft.clamp(256, 8_192);
-    let seg_len = n.min(n_fft);
+    // Explicit period-aligned rectangular FFT when `period_fft_len` is provided; otherwise
+    // choose <= 8,192 Welch FFT with Hann windowing for broadband/musical stems.
+    let (n_fft, seg_len, starts, use_window) = if let Some(p_len) = period_opt.filter(|&p| n >= p) {
+        let mut s_vec = Vec::new();
+        let mut st = 0_usize;
+        while st + p_len <= n {
+            s_vec.push(st);
+            st += p_len;
+        }
+        (p_len, p_len, s_vec, false)
+    } else {
+        let target_fft = 8_192_usize.min(n.next_power_of_two());
+        let nf = target_fft.clamp(256, 8_192);
+        let sl = n.min(nf);
+        let s_vec = if n <= nf {
+            vec![0_usize]
+        } else {
+            compute_welch_seg_starts(n, nf).1
+        };
+        let uw = s_vec.len() > 1;
+        (nf, sl, s_vec, uw)
+    };
     let plan = Radix2FftPlan::new(n_fft)?;
     let half = n_fft / 2;
-
-    // Detect whether the capture is an impulse/short response or stationary broadband excitation.
-    let starts = if n <= n_fft {
-        vec![0_usize]
-    } else {
-        let (_, s) = compute_welch_seg_starts(n, n_fft);
-        s
-    };
-    let use_window = starts.len() > 1;
     let (win, _) = if use_window {
         build_hann_window(seg_len)
     } else {
@@ -184,6 +263,116 @@ pub fn estimate_erb_bla_spectrum(
         };
         let energy_gate = (suu_l[k] / (max_suu * 1.0e-4 + 1.0e-24)).clamp(0.0, 1.0);
         fft_coh[k] = (coh_l * energy_gate).max(1.0e-4);
+    }
+
+    // Explicit excited-bin mask path (e.g. Schoukens–Pintelon odd-random multisine): evaluate
+    // complex H_BLA strictly at genuinely excited coherent bins with ERB quadrature weighting,
+    // zero comb-gap guessing, and zero interpolation across unexcited odd/even/hum gaps.
+    let explicit_bins: Option<Vec<usize>> = framing
+        .and_then(|f| f.excited_bins.as_ref())
+        .filter(|b| !b.is_empty())
+        .map(|bins| {
+            let mut valid: Vec<usize> = bins
+                .iter()
+                .copied()
+                .filter(|&k| k > 0 && k < half && suu_l[k].max(suu_r[k]) > ridge)
+                .collect();
+            valid.sort_unstable();
+            valid.dedup();
+            valid
+        })
+        .filter(|v| v.len() >= 16);
+
+    if let Some(valid_bins) = explicit_bins {
+        let mut ir_l_re = vec![0.0_f64; n_fft];
+        let mut ir_l_im = vec![0.0_f64; n_fft];
+        let mut ir_r_re = vec![0.0_f64; n_fft];
+        let mut ir_r_im = vec![0.0_f64; n_fft];
+        let ir_scale = (half as f64) / (valid_bins.len() as f64);
+        for &k in &valid_bins {
+            ir_l_re[k] = fft_hl[k][0] * ir_scale;
+            ir_l_im[k] = fft_hl[k][1] * ir_scale;
+            ir_r_re[k] = fft_hr[k][0] * ir_scale;
+            ir_r_im[k] = fft_hr[k][1] * ir_scale;
+            ir_l_re[n_fft - k] = fft_hl[k][0] * ir_scale;
+            ir_l_im[n_fft - k] = -fft_hl[k][1] * ir_scale;
+            ir_r_re[n_fft - k] = fft_hr[k][0] * ir_scale;
+            ir_r_im[n_fft - k] = -fft_hr[k][1] * ir_scale;
+        }
+        plan.ifft_in_place(&mut ir_l_re, &mut ir_l_im);
+        plan.ifft_in_place(&mut ir_r_re, &mut ir_r_im);
+        let ir_len = half.min(4_096);
+        let ir_l = ir_l_re[..ir_len].to_vec();
+        let ir_r = ir_r_re[..ir_len].to_vec();
+
+        let df = sr / (n_fft as f64);
+        let selected_bins: Vec<usize> = if valid_bins.len() <= n_bins {
+            valid_bins
+        } else {
+            let erb_targets = build_erb_frequency_grid(sr, n_bins);
+            let mut chosen = Vec::with_capacity(n_bins);
+            for &f_t in &erb_targets {
+                let k_t = (f_t / df).round() as usize;
+                let pos = valid_bins.partition_point(|&b| b < k_t);
+                let cand = if pos == 0 {
+                    valid_bins[0]
+                } else if pos >= valid_bins.len() {
+                    valid_bins[valid_bins.len() - 1]
+                } else {
+                    let b0 = valid_bins[pos - 1];
+                    let b1 = valid_bins[pos];
+                    if k_t - b0 <= b1 - k_t { b0 } else { b1 }
+                };
+                if chosen.last().copied() != Some(cand) {
+                    chosen.push(cand);
+                }
+            }
+            chosen
+        };
+        let m = selected_bins.len();
+        let freqs_hz: Vec<f64> = selected_bins.iter().map(|&k| (k as f64) * df).collect();
+        let erbs: Vec<f64> = freqs_hz.iter().map(|&f| hz_to_erb(f)).collect();
+        let mut d_erb = vec![1.0_f64; m];
+        if m >= 2 {
+            d_erb[0] = (erbs[1] - erbs[0]).max(1.0e-6);
+            d_erb[m - 1] = (erbs[m - 1] - erbs[m - 2]).max(1.0e-6);
+            for i in 1..(m - 1) {
+                d_erb[i] = (0.5 * (erbs[i + 1] - erbs[i - 1])).max(1.0e-6);
+            }
+            let mean_de = d_erb.iter().sum::<f64>() / (m as f64);
+            let inv_mean = 1.0 / mean_de.max(1.0e-12);
+            for v in &mut d_erb {
+                *v *= inv_mean;
+            }
+        }
+        let mut h_l = Vec::with_capacity(m);
+        let mut h_r = Vec::with_capacity(m);
+        let mut weights = Vec::with_capacity(m);
+        for (i, &k) in selected_bins.iter().enumerate() {
+            h_l.push(fft_hl[k]);
+            h_r.push(fft_hr[k]);
+            let coh_k = if suu_r[k] > suu_l[k] * 1.5 {
+                let nr = syu_r[k][0] * syu_r[k][0] + syu_r[k][1] * syu_r[k][1];
+                let cr = if suu_r[k] > ridge && syy_r[k] > 1.0e-24 {
+                    (nr / (suu_r[k] * syy_r[k])).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                cr.max(1.0e-4)
+            } else {
+                fft_coh[k]
+            };
+            weights.push((coh_k * d_erb[i]).clamp(1.0e-4, 4.0));
+        }
+        return Ok(ErbSpectrum2048 {
+            sample_rate_hz: sr,
+            freqs_hz,
+            h_l,
+            h_r,
+            weights,
+            ir_l,
+            ir_r,
+        });
     }
 
     // Reconstruct causal time-domain IR via IFFT of H_BLA for ER peak extraction.
@@ -561,6 +750,108 @@ mod tests {
         assert!(
             estimate_erb_bla_spectrum(&[0.0; 16], &[0.0; 16], &[0.0; 16], &[0.0; 16], 48_000.0, 64)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn test_explicit_excited_bin_multisine_framing_zero_leakage_and_er_recovery() {
+        let sr = 48_000.0;
+        let n_per = 16_384_usize;
+        let plan = Radix2FftPlan::new(n_per).unwrap();
+        // Odd-random excited bins (3 of every 4 odd bins across 20 Hz..20 kHz, zero even bins).
+        let mut excited_bins = Vec::new();
+        for g in 0..850_usize {
+            let base = 7 + 8 * g;
+            for j in 0..4_usize {
+                let k = base + 2 * j;
+                if k >= n_per / 2 - 1 {
+                    break;
+                }
+                if j != (g % 4) {
+                    excited_bins.push(k);
+                }
+            }
+        }
+        let mut u_re = vec![0.0_f64; n_per];
+        let mut u_im = vec![0.0_f64; n_per];
+        let mut s = 0x1234_5678_9ABC_DEF0_u64;
+        for &k in &excited_bins {
+            s = s
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let ph = ((s >> 11) as f64) / ((1_u64 << 53) as f64) * TAU;
+            let (si, co) = ph.sin_cos();
+            u_re[k] = co;
+            u_im[k] = si;
+            u_re[n_per - k] = co;
+            u_im[n_per - k] = -si;
+        }
+        plan.ifft_in_place(&mut u_re, &mut u_im);
+        // Repeat 2 periods (`32,768` samples): period 0 settles transients, period 1 is steady-state.
+        let mut dry = Vec::with_capacity(2 * n_per);
+        dry.extend_from_slice(&u_re);
+        dry.extend_from_slice(&u_re);
+        // Causal LTI target: `0.25 * (1 + 0.30 z^-1 - 0.15 z^-2) * (1 + 0.20 z^-180)`.
+        let mut cab = vec![0.0_f64; dry.len()];
+        for i in 0..dry.len() {
+            let x0 = dry[i];
+            let x1 = if i >= 1 { dry[i - 1] } else { 0.0 };
+            let x2 = if i >= 2 { dry[i - 2] } else { 0.0 };
+            cab[i] = 0.25 * (x0 + 0.30 * x1 - 0.15 * x2);
+        }
+        let mut wet = cab.clone();
+        for i in 180..wet.len() {
+            wet[i] += 0.20 * cab[i - 180];
+        }
+        let framing = BlaStimulusFraming {
+            period_fft_len: Some(n_per),
+            sample_range: Some((n_per, 2 * n_per)),
+            excited_bins: Some(excited_bins.clone()),
+        };
+        let spec = estimate_erb_bla_spectrum_with_framing(
+            &dry,
+            &dry,
+            &wet,
+            &wet,
+            sr,
+            NUM_ERB_VF_BINS,
+            Some(&framing),
+        )
+        .unwrap();
+        let df = sr / (n_per as f64);
+        let mut err2 = 0.0_f64;
+        let mut ref2 = 0.0_f64;
+        for (i, &f) in spec.freqs_hz.iter().enumerate() {
+            let k = (f / df).round() as usize;
+            assert!(
+                excited_bins.binary_search(&k).is_ok(),
+                "unexcited bin {k} leaked into explicit-mask spectrum"
+            );
+            let w = TAU * f / sr;
+            let (s1, c1) = (-w).sin_cos();
+            let (s2, c2) = (-2.0 * w).sin_cos();
+            let (se, ce) = (-180.0 * w).sin_cos();
+            let cr = 0.25 * (1.0 + 0.30 * c1 - 0.15 * c2);
+            let ci = 0.25 * (0.30 * s1 - 0.15 * s2);
+            let er = 1.0 + 0.20 * ce;
+            let ei = 0.20 * se;
+            let hr = cr * er - ci * ei;
+            let hi = cr * ei + ci * er;
+            let dr = spec.h_l[i][0] - hr;
+            let di = spec.h_l[i][1] - hi;
+            err2 += dr * dr + di * di;
+            ref2 += hr * hr + hi * hi;
+        }
+        let err_db = 10.0 * (err2 / ref2.max(1.0e-18)).max(1.0e-18).log10();
+        assert!(
+            err_db < -80.0,
+            "explicit excited-bin multisine BLA must clear < -80 dB, got {err_db:.2} dB"
+        );
+        let taps = extract_sparse_er_candidates(&spec.ir_l, &spec.ir_r, None, None, sr, 48, 8);
+        assert!(
+            taps.iter()
+                .any(|t| (t.delay_samples_48k - 180.0).abs() < 1.5),
+            "expected 180-sample ER lag in odd-random multisine IR, got {taps:?}"
         );
     }
 }

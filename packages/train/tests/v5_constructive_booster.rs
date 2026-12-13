@@ -616,6 +616,7 @@ fn test_constructive_booster_pure_lti_cab_and_room_ultra_and_0ulp_invariance() {
         ridge_rel: 1.0e-7,
         mean_gamma_phase_sq: 0.99,
         parallel: ParallelRunnerConfig::with_threads(2),
+        ..ConstructiveBoosterConfig::default()
     };
     let res = run_constructive_strip_booster(
         &dry_l[..n_eval],

@@ -91,7 +91,7 @@ fn test_offline_attention_seeders_contract() {
     assert_eq!(GCC_MAX_FFT_LEN, 524_288);
     assert_eq!(GCC_MAX_LAG_48K, 240_000);
     assert_eq!(scaled_gcc_max_lag(300_000, 48_000.0), 240_000);
-    assert_eq!(CORE_PDC_LIVE_2X, 16);
+    assert_eq!(CORE_PDC_LIVE_2X, 20);
     let n_gcc = 8_192_usize;
     let mut dry = vec![0.0_f64; n_gcc];
     let mut state = 0x5EED_C0DE_u64;
@@ -409,14 +409,14 @@ fn verify_fast_canary_chain<M: BlackBoxModel>(
     let rt_dnam = export_runtime_dnam(&trained.proj_bytes, Some(Tier::Ultra)).unwrap();
     assert!(!rt_dnam.is_empty());
 
-    // Verify mode-matched Live (Lite/Full, PDC=16) and Master (Pro/Ultra, PDC=38) hydration.
+    // Verify mode-matched Live (Lite/Full, PDC=20) and Master (Pro/Ultra, PDC=38) hydration.
     for tier in [Tier::Lite, Tier::Full, Tier::Pro, Tier::Ultra] {
         let stripped = strip_dnam_bin_to_tier(&dbin_bytes, tier).expect("strip tier");
         let view = DnamBinView::parse(stripped).expect("parse tier");
         let offline = certification_offline_bounce_for_tier(tier);
         let vm = SonaVm::<DefaultMathBackend>::from_view_owned(&view, tier, 48_000.0, offline)
             .expect("vm open");
-        let expected_pdc = if offline { 38 } else { 16 };
+        let expected_pdc = if offline { 38 } else { CORE_PDC_LIVE_2X };
         assert_eq!(
             vm.get_latency_samples(),
             expected_pdc,
@@ -465,7 +465,7 @@ fn test_qualification_pyramid_mode_matched_tiers_and_jnd_contract() {
     // verify[train.pipeline.qualification-pyramid]
     // Verifies the T1/T2 qualification pyramid plumbing contract on a deterministic
     // unity-anchored soft-clipping target: fast_self_test framing, INPC/STMC macro-window
-    // persistence, mode-matched Live (Lite/Full PDC=16) and Master (Pro/Ultra PDC=38)
+    // persistence, mode-matched Live (Lite/Full PDC=20) and Master (Pro/Ultra PDC=38)
     // hydration, 4-tier fidelity profiles, 7-axis JND monotonicity governance, and
     // Welch 40 Hz..20 kHz passband parity metric evaluation.
     use std::collections::BTreeMap;
@@ -576,7 +576,7 @@ fn test_qualification_pyramid_mode_matched_tiers_and_jnd_contract() {
         let offline = certification_offline_bounce_for_tier(tier);
         let vm = SonaVm::<DefaultMathBackend>::from_view_owned(&view, tier, 48_000.0, offline)
             .expect("vm open");
-        let expected_pdc = if offline { 38 } else { 16 };
+        let expected_pdc = if offline { 38 } else { CORE_PDC_LIVE_2X };
         assert_eq!(vm.get_latency_samples(), expected_pdc, "{tier:?} PDC");
     }
 

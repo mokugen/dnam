@@ -3,11 +3,14 @@
 //! marshalling, Constructive Strip Booster config selection, and visual milestone emission for
 //! [`super`].
 
+use std::collections::BTreeSet;
+
 use dnam_engine::schema::DnamError;
 use dnam_train::{
-    BlockTriangularStatPayload, ConstructiveBoosterConfig, SonaV5EvalConfig, SonaV5ModelF64,
-    TrainRunner, contract_v5_stat_from_basis, decode_dnam_bin_to_v5_model,
-    extract_v5_basis_matrix_1x, filter_basis_by_node2_acoustic, uplo_u_packed_len,
+    BlaStimulusFraming, BlockTriangularStatPayload, CORE_PDC_LIVE_2X, ConstructiveBoosterConfig,
+    SonaV5EvalConfig, SonaV5ModelF64, TrainRunner, contract_v5_stat_from_basis,
+    decode_dnam_bin_to_v5_model, extract_v5_basis_matrix_1x, filter_basis_by_node2_acoustic,
+    uplo_u_packed_len,
 };
 use dnam_vm::Tier;
 use dnam_vm::bin::{ARENA_TIER_BYTES, DnamBinView};
@@ -17,11 +20,15 @@ use zerocopy::byteorder::little_endian::F64;
 use crate::proj::PROJ_STAT_BYTES_ULTRA;
 use crate::proj::capsules::stat::pack_block_triangular_stat_uplo_u;
 use crate::proj::capsules::verify_proj_stat_uplo_u;
+use crate::proj::schema::DnamProjManifest;
 use crate::solver::progress::telemetry::{
     VisualMilestoneMeta, VisualProbeAnchor, emit_sona_visual_milestone,
 };
 use crate::solver::progress::{TrainerProgressHandle, TrainingPhase};
 use crate::solver::{SolverQualityMode, canonical_eval_warmup};
+use crate::stimulus::pipeline::schoukens::{
+    SCHOUKENS_R1_PERIOD_SAMPLES, build_odd_random_multisine_plan,
+};
 
 #[inline]
 pub(super) fn now_ms_token() -> Option<std::time::Instant> {
@@ -66,11 +73,50 @@ pub(super) fn validate_ultra_dnam_bin(dnam_bin: &[u8]) -> Result<(), DnamError> 
     Ok(())
 }
 
-/// Live `2x` (`HB31_LIVE`) core oversampling PDC in `1x` host samples (`16` @ `48..192 kHz`).
-pub(crate) const TRAIN_CORE_PDC_LIVE_2X: usize = 16;
+/// Live `2x` (`DECIM47_LIVE`) core oversampling PDC in `1x` host samples (`20` @ `48..192 kHz`).
+pub(crate) const TRAIN_CORE_PDC_LIVE_2X: usize = CORE_PDC_LIVE_2X;
+
+/// Builds explicit [`BlaStimulusFraming`] metadata when `manifest`'s `StarCenter` stem records a
+/// canonical `16,384`-period `Schoukens–Pintelon` `Regime 1` odd-random multisine in
+/// `coreset_regime_offsets` and `inpc_seed_256` is available (`None` for broadband/musical stems).
+#[must_use]
+pub(crate) fn build_bla_stimulus_framing_from_manifest(
+    manifest: &DnamProjManifest,
+    inpc_seed_256: Option<&[u8; 256]>,
+    active_frames: usize,
+) -> Option<BlaStimulusFraming> {
+    let seed = inpc_seed_256?;
+    let star = manifest
+        .stems_registry
+        .iter()
+        .find(|s| s.enabled && s.is_star_center)
+        .or_else(|| manifest.stems_registry.iter().find(|s| s.enabled))?;
+    let ep = star.extracted_physics.as_ref()?;
+    let o = ep.coreset_regime_offsets;
+    let r1_end = o[1] as usize;
+    if o[0] != 0
+        || r1_end < SCHOUKENS_R1_PERIOD_SAMPLES
+        || r1_end > active_frames
+        || !r1_end.is_multiple_of(SCHOUKENS_R1_PERIOD_SAMPLES)
+    {
+        return None;
+    }
+    let plan = build_odd_random_multisine_plan(seed, &BTreeSet::new());
+    let excited_bins: Vec<usize> = plan.excited_odd_bins.iter().map(|&(k, _)| k).collect();
+    let sample_range = if r1_end >= 2 * SCHOUKENS_R1_PERIOD_SAMPLES {
+        Some((SCHOUKENS_R1_PERIOD_SAMPLES, r1_end))
+    } else {
+        Some((0, SCHOUKENS_R1_PERIOD_SAMPLES))
+    };
+    Some(BlaStimulusFraming {
+        period_fft_len: Some(SCHOUKENS_R1_PERIOD_SAMPLES),
+        sample_range,
+        excited_bins: Some(excited_bins),
+    })
+}
 
 /// Shifts a zero-latency aligned target waveform right by `pdc` samples so `target_pdc[n]`
-/// aligns causally with `dnam-train`'s `oversample_factor = 2` (`HB31_LIVE`, `PDC = 16`) forward pass.
+/// aligns causally with `dnam-train`'s `oversample_factor = 2` (`DECIM47_LIVE`, `PDC = 20`) forward pass.
 #[must_use]
 pub(crate) fn shift_target_right_by_pdc(target: &[f64], pdc: usize) -> Vec<f64> {
     let n = target.len();
@@ -368,5 +414,45 @@ mod tests {
         let mut anchor = VisualProbeAnchor::from_stereo_probe(&dl, 64, 48_000.0);
         emit_stage_b_milestone(&handle, &model, &dry_lr, &mut anchor, 500, 2);
         assert_eq!(slot.poll().progress_permille, 500);
+
+        // Explicit BLA stimulus framing extraction from canonical Schoukens coreset offsets.
+        let mut manifest = DnamProjManifest::default_reference();
+        let seed = [0x42_u8; 256];
+        assert!(
+            build_bla_stimulus_framing_from_manifest(&manifest, Some(&seed), 120_000).is_none()
+        );
+        manifest
+            .stems_registry
+            .push(crate::proj::schema::StemRegistryEntry {
+                stem_id: "star_center".into(),
+                chunk_id: 0,
+                enabled: true,
+                is_star_center: true,
+                controls_meta: Default::default(),
+                provenance: crate::proj::schema::StemProvenance {
+                    input_pcm_sha256: "0".repeat(64),
+                    target_pcm_sha256: "0".repeat(64),
+                    num_frames: 120_000,
+                },
+                user_metadata: Default::default(),
+                extracted_physics: Some(crate::proj::schema::ExtractedPhysics {
+                    coreset_regime_offsets: [0, 32_768, 73_568, 99_968, 120_000],
+                    ..Default::default()
+                }),
+            });
+        assert!(build_bla_stimulus_framing_from_manifest(&manifest, None, 120_000).is_none());
+        let f25 = build_bla_stimulus_framing_from_manifest(&manifest, Some(&seed), 120_000)
+            .expect("2.5s framing");
+        assert_eq!(f25.period_fft_len, Some(SCHOUKENS_R1_PERIOD_SAMPLES));
+        assert_eq!(f25.sample_range, Some((16_384, 32_768)));
+        assert!(f25.excited_bins.as_ref().is_some_and(|b| b.len() > 2_000));
+        manifest.stems_registry[0]
+            .extracted_physics
+            .as_mut()
+            .unwrap()
+            .coreset_regime_offsets = [0, 16_384, 52_384, 76_384, 96_000];
+        let f20 = build_bla_stimulus_framing_from_manifest(&manifest, Some(&seed), 96_000)
+            .expect("2.0s framing");
+        assert_eq!(f20.sample_range, Some((0, 16_384)));
     }
 }

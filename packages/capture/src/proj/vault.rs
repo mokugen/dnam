@@ -395,6 +395,18 @@ pub(super) fn rebuild_vault_container_with_progress(
                 )
             };
 
+            let inpc_seed_256: Option<&[u8; 256]> =
+                inpc_bytes.get(64..320).and_then(|s| s.try_into().ok());
+            let bla_framing = if stage_a_rep.preserved_backbone {
+                None
+            } else {
+                crate::solver::stage_b_backbone::build_bla_stimulus_framing_from_manifest(
+                    &state.manifest,
+                    inpc_seed_256,
+                    active_frames,
+                )
+            };
+
             // Stage B: Constructive Strip Booster, Anchor Co-Training & Block-Triangular STAT
             let stage_b = solve_stage_b_backbone_with_pass1(
                 &state.manifest,
@@ -415,6 +427,7 @@ pub(super) fn rebuild_vault_container_with_progress(
                     contrastive_stems,
                     star_regime_offsets,
                     repeatability_baseline: None,
+                    bla_framing,
                 },
                 &progress.subrange(120, 760),
             )?;

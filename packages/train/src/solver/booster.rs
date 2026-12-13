@@ -25,7 +25,8 @@ use crate::solver::varpro::{
     SonaV5BasisMatrix, extract_v5_basis_matrix_1x, filter_basis_by_node2_acoustic,
 };
 use crate::solver::vector_fit::{
-    ErbSpectrum2048, ErbVectorFitConfig, NUM_ERB_VF_BINS, estimate_erb_bla_spectrum,
+    BlaStimulusFraming, ErbSpectrum2048, ErbVectorFitConfig, NUM_ERB_VF_BINS,
+    estimate_erb_bla_spectrum_with_framing, fit_acoustic_erb_vector_fit,
     seed_v5_acoustic_and_temporal_from_audio,
 };
 
@@ -52,11 +53,11 @@ pub const MAX_LOCKED_PHI0_CACHE_BYTES: usize = 12 * 1024 * 1024;
 const _: () = assert!(MAX_LOCKED_PHI0_CACHE_BYTES == 12_582_912);
 
 /// Configuration for the Sequential Wire-Snapped Constructive Strip Booster.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ConstructiveBoosterConfig {
     /// Host `1x` sample rate in Hz (`48_000.0` canonical).
     pub sample_rate_hz: f64,
-    /// Core oversampling factor (`2` = direct `HB31_LIVE` `2x`; `1` = `1x` bypass).
+    /// Core oversampling factor (`2` = direct `DECIM47_LIVE` `2x`; `1` = `1x` bypass).
     pub oversample_factor: u16,
     /// Warmup host frames excluded from perceptual and Gram objectives (`64` default).
     pub warmup_frames: usize,
@@ -84,6 +85,12 @@ pub struct ConstructiveBoosterConfig {
     pub mean_gamma_phase_sq: f64,
     /// Deterministic multi-core parallel runner configuration (`0-ULP` `1`-vs-`N`-thread).
     pub parallel: ParallelRunnerConfig,
+    /// Optional explicit stimulus framing (`period_fft_len`, `sample_range`, `excited_bins`)
+    /// forwarded to Pass-1 ERB BLA estimation (`None` -> Hann-windowed Welch).
+    pub bla_framing: Option<BlaStimulusFraming>,
+    /// Optional precomputed Pass-1 [`ErbSpectrum2048`] evaluated over a full settled periodic
+    /// regime (e.g. `16,384`-sample `Regime 1`) when `dry`/`target` use a shorter training window.
+    pub precomputed_bla_spec: Option<ErbSpectrum2048>,
 }
 
 impl Default for ConstructiveBoosterConfig {
@@ -104,6 +111,8 @@ impl Default for ConstructiveBoosterConfig {
             ridge_rel: 1.0e-6,
             mean_gamma_phase_sq: 0.95,
             parallel: ParallelRunnerConfig::default(),
+            bla_framing: None,
+            precomputed_bla_spec: None,
         }
     }
 }
@@ -213,23 +222,52 @@ pub fn run_constructive_strip_booster(
         } else {
             (dl, dr, tl, tr)
         };
-        let spec = estimate_erb_bla_spectrum(
-            dl_ac,
-            dr_ac,
-            tl_ac,
-            tr_ac,
-            cfg.sample_rate_hz,
-            NUM_ERB_VF_BINS,
-        )?;
         let vf_lite_cfg = ErbVectorFitConfig {
             num_l_modal: cfg.vf_num_l_modal.min(8),
             num_t_dense: cfg.vf_num_t_dense.min(32),
             max_sparse_er: cfg.vf_max_sparse_er.min(8),
             core_os_delay_samples: core_pdc_f,
+            bla_framing: cfg.bla_framing.clone(),
             ..ErbVectorFitConfig::default()
         };
-        let fit_lite =
-            seed_v5_acoustic_and_temporal_from_audio(&mut model, dl, dr, tl, tr, &vf_lite_cfg)?;
+        let (spec, fit_lite) = if let Some(ref pre_spec) = cfg.precomputed_bla_spec {
+            let fit = fit_acoustic_erb_vector_fit(pre_spec, &vf_lite_cfg)?;
+            if fit.g0_factorizable {
+                for (i, &v) in fit.t_dense_l.iter().enumerate().take(model.t_dense_l.len()) {
+                    model.t_dense_l[i] = v;
+                }
+                for (i, &v) in fit.t_dense_r.iter().enumerate().take(model.t_dense_r.len()) {
+                    model.t_dense_r[i] = v;
+                }
+                for (i, &b) in fit.l_modal.iter().enumerate().take(model.l_modal.len()) {
+                    model.l_modal[i] = b;
+                }
+                for (i, &t) in fit
+                    .t_sparse_er
+                    .iter()
+                    .enumerate()
+                    .take(model.t_sparse_er.len())
+                {
+                    model.t_sparse_er[i] = t;
+                }
+                set_strip_unity_passthrough_with_gain(&mut model.strips[0], fit.g0_lr);
+                model.g_di_lr = [0.0, 0.0];
+            }
+            (pre_spec.clone(), fit)
+        } else {
+            let spec = estimate_erb_bla_spectrum_with_framing(
+                dl_ac,
+                dr_ac,
+                tl_ac,
+                tr_ac,
+                cfg.sample_rate_hz,
+                NUM_ERB_VF_BINS,
+                cfg.bla_framing.as_ref(),
+            )?;
+            let fit =
+                seed_v5_acoustic_and_temporal_from_audio(&mut model, dl, dr, tl, tr, &vf_lite_cfg)?;
+            (spec, fit)
+        };
         pass1_g0_lr = fit_lite.g0_lr;
         pass1_g0_factorizable = fit_lite.g0_factorizable;
         er_pool = fit_lite.er_pool;

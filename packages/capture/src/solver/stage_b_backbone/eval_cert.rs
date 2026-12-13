@@ -13,8 +13,8 @@ use super::{ALL_TIERS, map_stage_err};
 use crate::metrics::TargetRepeatabilityProfile;
 use crate::solver::canonical_eval_warmup;
 
-/// Returns `true` when `tier` certifies in `RenderMode::Master` (`Pro` / `Ultra`, `PDC = 38/32/2`)
-/// vs `RenderMode::Live` (`Lite` / `Full`, `PDC = 16/16/2`, `ADR-0030`, `REQ-5.5`).
+/// Returns `true` when `tier` certifies in `RenderMode::Master` (`Pro` / `Ultra`, `PDC = 38/32/3`)
+/// vs `RenderMode::Live` (`Lite` / `Full`, `PDC = 20/20/3`, `ADR-0030`, `REQ-5.5`).
 #[inline]
 #[must_use]
 pub(crate) const fn is_master_certification_tier(tier: Tier) -> bool {

@@ -320,14 +320,15 @@ fn verify_blind_nondefault_fit<M: BlackBoxModel>(
     let warmup = canonical_eval_warmup(dry.len());
     let dry64: Vec<f64> = dry.iter().map(|&v| f64::from(v)).collect();
     let tgt64: Vec<f64> = tgt.iter().map(|&v| f64::from(v)).collect();
+    let pdc = dnam_train::CORE_PDC_LIVE_2X;
     let mut tgt_pdc = vec![0.0_f64; tgt64.len()];
-    if tgt64.len() > 16 {
-        tgt_pdc[16..].copy_from_slice(&tgt64[..tgt64.len() - 16]);
+    if tgt64.len() > pdc {
+        tgt_pdc[pdc..].copy_from_slice(&tgt64[..tgt64.len() - pdc]);
     }
     let cfg = ConstructiveBoosterConfig {
         sample_rate_hz: 48_000.0,
         oversample_factor: 2,
-        warmup_frames: warmup + 16,
+        warmup_frames: warmup + pdc,
         is_stereo: false,
         lite_lbfgs_steps: 16,
         tier_lbfgs_steps: 10,

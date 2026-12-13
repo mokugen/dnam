@@ -44,8 +44,9 @@ fn verify_brickwall_sr_monotone(sr_hz: u32, cutoff_hz: f64, seed_val: u64) {
     let n = 4_096_usize;
     let ref_sr_hz = sr_hz.min(96_000);
     let (dry, wet_phys) = synthesize_steep_lpf_pair(ref_sr_hz, n, cutoff_hz, seed_val);
+    let pdc = dnam_train::CORE_PDC_LIVE_2X;
     let mut wet_pdc = vec![0.0_f64; n];
-    wet_pdc[16..].copy_from_slice(&wet_phys[..n - 16]);
+    wet_pdc[pdc..].copy_from_slice(&wet_phys[..n - pdc]);
 
     let cfg = ConstructiveBoosterConfig {
         sample_rate_hz: f64::from(ref_sr_hz),

@@ -291,10 +291,11 @@ fn test_pillar5_spectral_bus_composite_uatt_gate_and_ultra_regression_guard() {
     let (in_l, in_r) = synthesize_broadband_stereo(n, sr_hz, 0x51C0_0004);
     let wet_l_phys: Vec<f64> = in_l.iter().map(|&x| (1.6 * x).tanh() * 0.65).collect();
     let wet_r_phys: Vec<f64> = in_r.iter().map(|&x| (1.5 * x).tanh() * 0.62).collect();
+    let pdc = dnam_train::CORE_PDC_LIVE_2X;
     let mut wet_l_pdc = vec![0.0_f64; n];
     let mut wet_r_pdc = vec![0.0_f64; n];
-    wet_l_pdc[16..].copy_from_slice(&wet_l_phys[..n - 16]);
-    wet_r_pdc[16..].copy_from_slice(&wet_r_phys[..n - 16]);
+    wet_l_pdc[pdc..].copy_from_slice(&wet_l_phys[..n - pdc]);
+    wet_r_pdc[pdc..].copy_from_slice(&wet_r_phys[..n - pdc]);
 
     let boosted = run_constructive_strip_booster(
         &in_l,
