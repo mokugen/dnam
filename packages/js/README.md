@@ -1,11 +1,11 @@
 # `@dnam-project/dnam` — Idiomatic TypeScript 7, Node.js 26 N-API v10 & WebAudio SDK
 
-**`@dnam-project/dnam`** is the official TypeScript 7.0, Node.js 26 LTS (`N-API v10`), and Browser WebAssembly `SIMD128` / WebAudio `AudioWorklet` SDK for the **Dynamic Neural Audio Modeler (DNAM / `SONA` `v4.0`)** architecture ([`docs/specs/sdks/typescript_sdk.md`](../../docs/specs/sdks/typescript_sdk.md), [`docs/specs/architecture/sona_architecture.md`](../../docs/specs/architecture/sona_architecture.md), [`ADR-0013`](../../docs/adr/0013-typescript-sdk-architecture-and-dual-target-runtime.md), [`ADR-0022`](../../docs/adr/0022-sona-state-space-operator-and-webgpu-architecture.md)):
+**`@dnam-project/dnam`** is the official TypeScript 7.0, Node.js 26 LTS (`N-API v10`), and Browser WebAssembly `SIMD128` / WebAudio `AudioWorklet` SDK for the **Dynamic Neural Audio Modeler (DNAM / `SONA` `v5.0`)** architecture ([`docs/specs/sdks/typescript_sdk.md`](../../docs/specs/sdks/typescript_sdk.md), [`docs/specs/architecture/sona_architecture.md`](../../docs/specs/architecture/sona_architecture.md), [`ADR-0013`](../../docs/adr/0013-typescript-sdk-architecture-and-dual-target-runtime.md), [`ADR-0022`](../../docs/adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [`ADR-0031`](../../docs/adr/0031-suite-agile-post-quantum-container-security.md)):
 
-1. **Zero Runtime Dependencies (`0 KB` JS validator overhead):** 100% of DSP, ZOH sample-rate rescaling, 3-Phase control clamping, Lobatto calibration inversion, `v4.0` `"sona"` `zerocopy` `.dnam` schema validation, RFC 8785 JCS canonicalization, `uplo='U'` Gram packing, and `Ed25519`/`X25519`/`ChaCha20-Poly1305` provenance logic delegates directly to compiled Rust (`dnam-engine` and `dnam-capture`).
-2. **Unified Dual-Target Rust Core (`dnam-js`) + Browser `WebGPU`:**
+1. **Zero Runtime Dependencies (`0 KB` JS validator overhead):** 100% of DSP (`[1, 2, 4, 8]` strips across `Lite..Ultra`), ZOH sample-rate rescaling, `Live` (`20 / 20 / 3`) vs. `Master` (`38 / 32 / 3`) multirate `PDC` across `44.1..384 kHz`, 3-Phase control clamping, Lobatto calibration inversion, `v5.0` `"sona"` `zerocopy` `.dnam`/`.dnam-proj` schema validation, RFC 8785 JCS canonicalization, `uplo='U'` Gram packing, and suite-agile post-quantum provenance (`MLDSA87-ECDSA-P384-SHA384`, `SLH-DSA-SHAKE-192s`, `ML-KEM-1024 + P-384` HPKE + `ChaCha20-Poly1305`) delegates directly to compiled Rust (`dnam-engine` and `dnam-capture`).
+2. **Unified Dual-Target Rust Core (`dnam-js`) + Async WASM Worker Pool & Browser `WebGPU`:**
    - **Node.js 26 LTS (`N-API v10`):** Zero-copy `Float32Array`, `Float64Array`, and `Uint8Array` slices backed by hardware `ARM64 NEON` / `x86_64 AVX2+FMA` SIMD plus libuv worker-pool `processAsync(...)`.
-   - **Browser / Edge (`wasm32-unknown-unknown` `+simd128` + `navigator.gpu`):** Synchronous and streaming WASM instantiation (`initWasm`) with persistent pre-allocated linear-memory scratch rings (`0` per-block allocations), plus optional browser `navigator.gpu` (`32-bit WebGPU`) training submitting checked-in `.wgsl` kernels (`0 KB` added to `dnam.wasm`, `WasmSimd128` fallback).
+   - **Browser / Edge (`wasm32-unknown-unknown` `+simd128` + Web Workers + `navigator.gpu`):** Strictly async off-main-thread `WebAssembly.compileStreaming` / `WebAssembly.instantiate` (`initWasm`) with persistent pre-allocated linear-memory scratch rings (`0` audio-thread allocations, `REQ-6.3`), deterministic `0-ULP` `1`-vs-`N` `SharedArrayBuffer` / structured-clone Web Worker training pool (`dnam_capture_worker.wasm`, `<= 512 MiB` budget per `REQ-4.3`), and optional browser `navigator.gpu` (`32-bit WebGPU`) training submitting checked-in `.wgsl` kernels (`0 KB` added to `dnam.wasm`).
 3. **Idiomatic TypeScript-First Ergonomics:**
    - Deeply frozen `camelCase` plain objects (`model.header.ioConfig.outputMode`, `model.presets`) paired with explicit `Disposable` (`using` / `.dispose()` + `FinalizationRegistry`) native handles (`Model`, `Engine`, `ControlSpace`, `DnamAudioNode`).
    - WebAudio `AudioParam`-style `Parameter` controllers (`engine.parameters.get("gain")`) and `TempoController` (`engine.tempo.sync({ bpm: 120, subdivision: "1/8." })`).
@@ -81,23 +81,26 @@ dnamNode.tempo.set({ bpm: 128, subdivision: "1/8" });
 | `@dnam-project/dnam/parameters` | Universal | `Parameter`, `ParameterMap`, `ControlSpace`, `clampParameters`, `defineModelTypes` |
 | `@dnam-project/dnam/tempo` | Universal | `TempoController`, `subdivisions`, `computeZoh`, `controlStride`, `controlTickRatio`, `subdivisionPhase`, `evalCalibration3Node`, `invertTempoCalibration` |
 | `@dnam-project/dnam/schema` | Universal | `ModelHeader`, `decodeHeader`, `encodeHeader`, `headerToJcs`, `canonicalJson`, `parseSchemaVersion`, and stage/parameter TypeScript interfaces |
-| `@dnam-project/dnam/provenance` | Universal | `verify`, `enforcePolicy`, `signCreatorHeader`, `signMarketplaceReceipt`, `seal`, `unseal`, `encodeDau1`/`decodeDau1`, `applyGaugeWatermark`, `applyTardosWatermark`, `scoreTardosWatermark` |
+| `@dnam-project/dnam/provenance` | Universal | `verify`, `enforcePolicy`, `signCreatorHeader`, `signMarketplaceReceipt`, `seal`, `unseal`, `encodeDau2`/`decodeDau2`, `deriveCreatorKeypair`, `deriveOemRootKeypair`, `deriveRecipientKeypair`, `applyGaugeWatermark`, `applyTardosWatermark`, `scoreTardosWatermark` |
 | `@dnam-project/dnam/dsp` | Universal | Reference `SONA` DSP kernels (`catmullRomHermiteSlice`, `tankSlice`, `modalSlice`, `unitRotorSlice`, `polyAdaaSlice`, `lobattoBasisSlice`, `rank4FmSlice`, `chebyshevLfoSlice`, `trustRegionSoftclipSlice`, `givensHouseholder8chSlice`, `givensHouseholder16chSlice`) |
+| `@dnam-project/dnam/trainer/session` | Browser / Worker | Async off-main-thread `TrainerSession`, `createTrainerSession`, sharded `runBoosterShardStep` & `evalGraShards` (`0-ULP` `1`-vs-`N` parity) |
+| `@dnam-project/dnam/trainer/sharded-solver` | Universal | Canonical index-order `f64` reducers, `16,384`-frame Booster chunker, and Web Crypto SHA-256 helpers |
 | `@dnam-project/dnam/web-audio` | Browser / Universal | `DnamAudioNode`, `DnamAudioWorkletProcessor`, `WorkletSharedState`, `registerDnamProcessor`, `isSharedMemorySupported` |
 | `@dnam-project/dnam/web-audio/processor` | `AudioWorkletGlobalScope` | Standalone zero-dependency worklet processor bundle (`dist/web-audio-processor.js`) |
-| `@dnam-project/dnam/dnam.wasm` | Universal | Compiled `wasm32-unknown-unknown` `+simd128` release binary (`dist/wasm/release/dnam.wasm`) |
+| `@dnam-project/dnam/dnam.wasm` | Universal | Compiled `wasm32-unknown-unknown` `+simd128` runtime release binary (`dist/wasm/release/dnam.wasm`) |
+| `@dnam-project/dnam/dnam_capture_worker.wasm` | Web Worker | Compiled `wasm32-unknown-unknown` `+simd128` worker trainer release binary (`dist/wasm/release/dnam_capture_worker.wasm`) |
 
 ---
 
-## 3. `SONA` `v4.0` Target Real-Time & Browser Memory Envelope (`48 kHz`, `128`-Frame Block = `2,666.7 us`)
+## 3. `SONA` `v5.0` Target Real-Time, Multirate `PDC` & Browser Memory Envelope
 
-`SONA` `v4.0` per-tier `Node.js` `N-API` and `WASM SIMD128` latencies are benchmarked via `moon run js:bench` with `const` tier shapes (`LiteSpec..UltraSpec`), `v4.0` `zerocopy` containers, and `navigator.gpu` / CPU training:
+`SONA` `v5.0` delivers `[1, 2, 4, 8]` strips (`Lite..Ultra`), exact `PDC = 20 / 20 / 3` (`Live` `HB31_LIVE + DECIM47_LIVE`) and `PDC = 38 / 32 / 3` (`Master` `HB63+23+Box2 + DECIM63_MASTER`) across `44.1..96k / 176.4..192k / 352.8..384 kHz`, and `v5.0` `zerocopy` containers:
 
 | Runtime Path | Scope | Target Budget / Memory Ceiling |
 | :--- | :--- | :--- |
 | **Node.js 26 `N-API v10`** | Zero-copy `Float32Array` inference (`Lite..Ultra`) | Well inside `2,666.7 us` `128`-frame block budget (`REQ-6.1`; hardware bench target) |
-| **Browser `WASM SIMD128` (`AudioWorklet`)** | Real-time `AudioWorkletProcessor` (`+simd128`) | Real-time `128`-frame block processing (`0` audio-thread heap allocations) |
-| **Browser `navigator.gpu` (`32-bit WebGPU`)** | Optional GPU training (`i32` Ozaki + `16 KiB` SRAM scan) | `0 KB` added to `dnam.wasm`, `<= 128 MiB` storage bindings, `< 256 MiB` worker cap (`< 64 MiB` `WasmSimd128` fallback, `REQ-4.3`) |
+| **Browser `WASM SIMD128` (`AudioWorklet`)** | Real-time `AudioWorkletProcessor` (`+simd128`, async worker/worklet instantiation) | Real-time `128`-frame block processing (`0` audio-thread heap allocations, `REQ-6.3`) |
+| **Browser WASM Worker Pool + `navigator.gpu`** | Sharded `dnam_capture_worker.wasm` (`SharedArrayBuffer` / structured clone) + optional WebGPU | `0-ULP` `1`-vs-`N` weights & SHA-256 parity, `<= 512 MiB` WASM budget (`REQ-4.3`), `<= 128 MiB` WebGPU storage bindings |
 
 ---
 
