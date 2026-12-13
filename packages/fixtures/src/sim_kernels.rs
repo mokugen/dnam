@@ -14,8 +14,8 @@ use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 
 use crate::{
     BlackBoxModel, DEFAULT_FIXTURE_SAMPLE_RATE_HZ, FixtureBitDepth, FixtureControlSpec,
-    FixtureDeviceMetadata, FixtureSwitchSpec, clamp_sample_rate_hz, sanitize_norm,
-    sanitize_sample_f64,
+    FixtureDeviceMetadata, FixtureSwitchSpec, MAX_FIXTURE_SAMPLE_RATE_HZ, clamp_sample_rate_hz,
+    sanitize_norm, sanitize_sample_f64,
 };
 
 /// Unitary / orthogonal `4 x 4` FDN feedback matrix backed by [`nalgebra::Matrix4`].
@@ -440,9 +440,17 @@ const FFT_CAB_SWITCHES: [FixtureSwitchSpec; 1] = [FixtureSwitchSpec {
     default_index: 0,
 }];
 
+const SYNTHETIC_CAB_IR_MS: usize = 32;
+const MAX_SYNTHETIC_CAB_IR_LEN: usize =
+    ((MAX_FIXTURE_SAMPLE_RATE_HZ as usize) * SYNTHETIC_CAB_IR_MS).div_ceil(1_000);
+
+const _: () = assert!(MAX_SYNTHETIC_CAB_IR_LEN == 12_288);
+
 fn synthetic_stereo_cabinet_ir(sample_rate_hz: u32) -> (Vec<f64>, Vec<f64>) {
     let sr = f64::from(clamp_sample_rate_hz(sample_rate_hz));
-    let len = (sr * 0.032).round().clamp(128.0, 8192.0) as usize;
+    let len = (sr * ((SYNTHETIC_CAB_IR_MS as f64) * 1.0e-3))
+        .round()
+        .clamp(128.0, MAX_SYNTHETIC_CAB_IR_LEN as f64) as usize;
     let mut ir_l = vec![0.0_f64; len];
     let mut ir_r = vec![0.0_f64; len];
     let modes = [
@@ -736,6 +744,27 @@ mod tests {
         let mut cout = [0.0_f32; 2];
         custom.process_frame(&[0.25], &mut cout, &[0.0, 1.0, 1.0], &[0]);
         assert!(cout[0].is_finite() && cout[1].is_finite());
+
+        // Verify 352.8 kHz and 384 kHz render full un-truncated 32 ms cabinet IRs and scaled stereo offset.
+        for sr in [352_800_u32, 384_000_u32] {
+            let mut cab_hi = FftCabinetIrModel::with_format(sr, FixtureBitDepth::Float32);
+            let meta = cab_hi.metadata();
+            assert_eq!(meta.sample_rate_hz, sr);
+            assert!(
+                (meta.expected_tail_ms - 32.0).abs() < 0.1,
+                "cabinet IR truncated at {sr} Hz: tail={} ms",
+                meta.expected_tail_ms
+            );
+            let mut imp = vec![0.0_f32; 512];
+            imp[0] = 0.8;
+            let mut yl = vec![0.0_f32; imp.len()];
+            let mut yr = vec![0.0_f32; imp.len()];
+            cab_hi.process_block(&[&imp], &mut [&mut yl, &mut yr], &[0.0, 1.0, 1.0], &[0]);
+            assert!(yl.iter().chain(&yr).all(|v| v.is_finite()));
+            assert!(yl.iter().any(|v| v.abs() > 1.0e-4));
+            assert!(yr.iter().any(|v| v.abs() > 1.0e-4));
+            assert_ne!(yl, yr);
+        }
     }
 
     proptest! {

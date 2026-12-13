@@ -18,8 +18,27 @@ pub const DEFAULT_FIXTURE_SAMPLE_RATE_HZ: u32 = 48_000;
 /// Minimum supported fixture device sample rate (`8,000 Hz`).
 pub const MIN_FIXTURE_SAMPLE_RATE_HZ: u32 = 8_000;
 
-/// Maximum supported fixture device sample rate (`192,000 Hz`).
-pub const MAX_FIXTURE_SAMPLE_RATE_HZ: u32 = 192_000;
+/// Maximum supported fixture device sample rate (`384,000 Hz`).
+pub const MAX_FIXTURE_SAMPLE_RATE_HZ: u32 = 384_000;
+
+/// Canonical eight SONA v5.0 operating sample rates spanning `44.1 kHz..=384 kHz` (`ADR-0030`, `REQ-2.5`).
+pub const SONA_V5_SAMPLE_RATES_HZ: [u32; 8] = [
+    44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000,
+];
+
+const _: () = {
+    assert!(MIN_FIXTURE_SAMPLE_RATE_HZ < DEFAULT_FIXTURE_SAMPLE_RATE_HZ);
+    assert!(DEFAULT_FIXTURE_SAMPLE_RATE_HZ < MAX_FIXTURE_SAMPLE_RATE_HZ);
+    assert!(SONA_V5_SAMPLE_RATES_HZ[0] >= MIN_FIXTURE_SAMPLE_RATE_HZ);
+    assert!(
+        SONA_V5_SAMPLE_RATES_HZ[SONA_V5_SAMPLE_RATES_HZ.len() - 1] == MAX_FIXTURE_SAMPLE_RATE_HZ
+    );
+    let mut i = 1;
+    while i < SONA_V5_SAMPLE_RATES_HZ.len() {
+        assert!(SONA_V5_SAMPLE_RATES_HZ[i - 1] < SONA_V5_SAMPLE_RATES_HZ[i]);
+        i += 1;
+    }
+};
 
 /// Clamps an arbitrary requested device sample rate into `[MIN_FIXTURE_SAMPLE_RATE_HZ, MAX_FIXTURE_SAMPLE_RATE_HZ]`.
 #[inline]
@@ -378,7 +397,7 @@ pub trait BlackBoxModel {
         self.metadata().bit_depth
     }
 
-    /// Reconfigures the device's operating sample rate (`8_000..=192_000 Hz`) and resets internal DSP state.
+    /// Reconfigures the device's operating sample rate (`8_000..=384_000 Hz`) and resets internal DSP state.
     fn set_sample_rate_hz(&mut self, _sample_rate_hz: u32) {
         self.reset();
     }
@@ -560,7 +579,14 @@ mod tests {
     fn test_bit_depth_sample_rate_control_spec_and_zero_input_process_block() {
         assert_eq!(clamp_sample_rate_hz(100), MIN_FIXTURE_SAMPLE_RATE_HZ);
         assert_eq!(clamp_sample_rate_hz(44_100), 44_100);
+        assert_eq!(clamp_sample_rate_hz(192_000), 192_000);
+        assert_eq!(clamp_sample_rate_hz(352_800), 352_800);
+        assert_eq!(clamp_sample_rate_hz(384_000), MAX_FIXTURE_SAMPLE_RATE_HZ);
+        assert_eq!(clamp_sample_rate_hz(384_001), MAX_FIXTURE_SAMPLE_RATE_HZ);
         assert_eq!(clamp_sample_rate_hz(999_999), MAX_FIXTURE_SAMPLE_RATE_HZ);
+        for &sr in &SONA_V5_SAMPLE_RATES_HZ {
+            assert_eq!(clamp_sample_rate_hz(sr), sr);
+        }
 
         assert_eq!(FixtureBitDepth::ALL.len(), 5);
         assert_eq!(FixtureBitDepth::Int12.bits(), 12);
