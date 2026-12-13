@@ -359,7 +359,13 @@ pub fn run_constructive_strip_booster(
         };
         let k_lite = cfg.candidates_per_tier.clamp(1, 4);
         let zero_direct_tap = cfg.run_erb_vector_fit && !pass1_g0_factorizable;
-        let lite_results = deterministic_map_ordered(k_lite, cfg.parallel, |c_idx| {
+        // Alongside the Pass-1 BLA-seeded candidates `0..k_lite`, explore one clean identity-Node-2
+        // candidate so pre-clip EQ + waveshaper topologies (e.g. HPF -> tanh -> LPF) can place
+        // pre-clip filtering inside Strip 0 without fighting post-clip BLA weights or displacing
+        // any Pass-1 BLA seed profile.
+        let add_identity_node2_cand = !zero_direct_tap && cfg.run_erb_vector_fit;
+        let total_lite = k_lite + usize::from(add_identity_node2_cand);
+        let lite_results = deterministic_map_ordered(total_lite, cfg.parallel, |c_idx| {
             let mut lite_seed = model.clone();
             let mut cand_ctx = lite_ctx;
             if zero_direct_tap
@@ -372,17 +378,20 @@ pub fn run_constructive_strip_booster(
                     c_idx,
                     cfg.sample_rate_hz,
                 );
+            } else if add_identity_node2_cand && c_idx == k_lite {
+                lite_seed.t_dense_l.fill(0.0);
+                lite_seed.t_dense_r.fill(0.0);
+                lite_seed.l_modal.fill(Default::default());
+                lite_seed.t_sparse_er.fill(Default::default());
+                cand_ctx.opt_acoustic = false;
+                seed_strip_at_erb_peak(
+                    &mut lite_seed.strips[0],
+                    lite_peaks[1 % lite_peaks.len()],
+                    1,
+                    cfg.sample_rate_hz,
+                    false,
+                );
             } else {
-                // On candidate 1 when Pass-1 seeded Node 2, also explore a clean identity Node 2
-                // so pre-distortion EQ + waveshaper topologies (e.g. HPF -> tanh -> LPF) can place
-                // pre-clip filtering inside Strip 0 without fighting post-clip BLA weights.
-                if !zero_direct_tap && cfg.run_erb_vector_fit && c_idx == 1 {
-                    lite_seed.t_dense_l.fill(0.0);
-                    lite_seed.t_dense_r.fill(0.0);
-                    lite_seed.l_modal.fill(Default::default());
-                    lite_seed.t_sparse_er.fill(Default::default());
-                    cand_ctx.opt_acoustic = false;
-                }
                 seed_strip_at_erb_peak(
                     &mut lite_seed.strips[0],
                     lite_peaks[c_idx % lite_peaks.len()],
