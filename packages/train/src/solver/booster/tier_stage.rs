@@ -1,23 +1,21 @@
 //! Single-tier constructive boosting stage (`K <= 4` deterministic `0-ULP` parallel candidate
-//! evaluation via `runner::parallel`, Empirical-Fisher `L-BFGS` + wire-snapped `STE` polish,
-//! mode-matched `Master 4x` `VarPro` readout projection, and JND-guarded `is_uatt_pair_monotone`
-//! acceptance; `ADR-0030`, `REQ-5.5`, `ref[train.pipeline.joint-qat-monotone-and-stat]`).
+//! evaluation via `runner::parallel`, reduced-manifold Envelope-Theorem `VarPro` + Empirical-Fisher
+//! `L-BFGS` + wire-snapped `STE` polish, mode-matched `Master 4x` `VarPro` readout projection, and
+//! JND-guarded `is_uatt_pair_monotone` acceptance; `ADR-0030`, `REQ-5.5`,
+//! `ref[train.pipeline.backbone-trajectory-opt]`, `ref[train.pipeline.joint-qat-monotone-and-stat]`).
+
+mod reduced_opt;
 
 use dnam_vm::Tier;
 
 use crate::error::TrainError;
-use crate::perceptual::loss::{UattLossConfig, UattLossEvaluator, UattLossWeights};
 use crate::perceptual::uatt::{UattEvaluator, UattTierSummary, is_uatt_pair_monotone};
 use crate::runner::parallel::{ParallelRunnerConfig, deterministic_map_ordered};
-use crate::solver::eval::{SonaV5EvalConfig, eval_v5_model_chunked_bptt, eval_v5_model_forward};
+use crate::solver::eval::{SonaV5EvalConfig, eval_v5_model_forward};
 use crate::solver::model::{SonaV5ModelF64, StereoTrainingPairs};
-use crate::solver::varpro::{
-    VarProConfig, extract_v5_basis_matrix_1x, solve_alternating_monic_varpro, tier_basis_dim,
-};
+use crate::solver::varpro::{PreweightedVarProContext, VarProConfig, tier_basis_dim};
 
-use super::params::{
-    EmpiricalFisherLbfgs, TierParamMask, pack_tier_grads, pack_tier_params, unpack_tier_params,
-};
+use super::params::TierParamMask;
 use super::seeding::{
     dual_mode_score, eval_master4x_aligned_uatt, find_top_erb_residual_peaks,
     seed_strip_at_erb_peak, solve_master4x_varpro_readout,
@@ -25,6 +23,7 @@ use super::seeding::{
 use super::wire_snap::{
     enforce_lower_tier_lock, snap_tier_to_exact_wire, tier_new_strip_range, zero_init_additive_tier,
 };
+use reduced_opt::{refresh_closed_form_readouts, run_reduced_manifold_candidate_opt};
 
 /// Context passed into single-candidate Empirical-Fisher `L-BFGS` + STE wire polish.
 #[derive(Clone, Copy)]
@@ -55,6 +54,14 @@ pub(super) fn optimize_single_tier_candidate(
     prev_master_summary: Option<&UattTierSummary>,
 ) -> Result<(SonaV5ModelF64, UattTierSummary), TrainError> {
     let tier = ctx.eval_cfg.tier;
+    if !ctx.is_stereo {
+        for s in tier_new_strip_range(tier) {
+            cand.strips[s].w_in_side = [0.0; 4];
+            for m in &mut cand.strips[s].stages_m {
+                m.ms_couple = 0.0;
+            }
+        }
+    }
     let unlock_col = match tier {
         Tier::Lite => 0,
         Tier::Full => tier_basis_dim(Tier::Lite),
@@ -62,8 +69,20 @@ pub(super) fn optimize_single_tier_candidate(
         Tier::Ultra => tier_basis_dim(Tier::Pro),
     };
 
-    // 1. Immediate closed-form Zone/ERB VarPro readout projection on newly unlocked columns.
-    let phi0 = extract_v5_basis_matrix_1x(&cand, ctx.dry_l, ctx.dry_r, &ctx.eval_cfg)?;
+    // 1. Pre-weight Zone+ERB operator once and run immediate closed-form VarPro readout projection.
+    let vp_ctx = PreweightedVarProContext::build(
+        StereoTrainingPairs {
+            in_l: ctx.dry_l,
+            in_r: ctx.dry_r,
+            target_l: ctx.target_l,
+            target_r: ctx.target_r,
+        },
+        ctx.eval_cfg.sample_rate_hz,
+        ctx.warmup,
+        ctx.ridge_rel.max(1.0e-6),
+        ctx.mean_gamma_phase_sq,
+        unlock_col,
+    )?;
     let vp_cfg = VarProConfig {
         warmup_frames: ctx.warmup,
         ridge_rel: ctx.ridge_rel.max(1.0e-6),
@@ -72,20 +91,7 @@ pub(super) fn optimize_single_tier_candidate(
         gauss_seidel_polish: true,
         unlock_from_col: unlock_col,
     };
-    let _ = solve_alternating_monic_varpro(
-        &mut cand,
-        &phi0,
-        StereoTrainingPairs {
-            in_l: ctx.dry_l,
-            in_r: ctx.dry_r,
-            target_l: ctx.target_l,
-            target_r: ctx.target_r,
-        },
-        &ctx.eval_cfg,
-        &vp_cfg,
-        false,
-    )?;
-    enforce_lower_tier_lock(&mut cand, ctx.locked_base, tier);
+    refresh_closed_form_readouts(&mut cand, ctx, &vp_ctx, &vp_cfg)?;
     let cand_init_m4 = solve_master4x_varpro_readout(
         &cand,
         ctx.locked_base,
@@ -97,280 +103,21 @@ pub(super) fn optimize_single_tier_candidate(
         &vp_cfg,
     )?;
 
-    // 2. Empirical-Fisher L-BFGS minimizing coherence-gated 8-Domain UATT perceptual objective
-    //    (w_mse = 0.0 per ref[train.pipeline.control-projection-fit]), followed by STE fp16 polish.
-    let loss_cfg = UattLossConfig {
-        sample_rate_hz: ctx.eval_cfg.sample_rate_hz,
-        warmup: ctx.warmup,
-        is_stereo: ctx.is_stereo,
-        ..UattLossConfig::default()
-    };
-    let mut loss_eval =
-        UattLossEvaluator::new(ctx.dry_guide, ctx.target_l, ctx.target_r, loss_cfg)?;
-    let smooth_weights = UattLossWeights {
-        w_mse: 0.0,
-        w_phase_lock: if ctx.mean_gamma_phase_sq > 0.15 {
-            250.0
-        } else {
-            0.0
-        },
-        w_ltas_erb: 1.5,
-        w_dyn_env: 0.10,
-        w_oob: 0.25,
-        w_stereo: if ctx.is_stereo { 0.15 } else { 0.0 },
-        ..UattLossWeights::zero()
-    };
-    let mut full_weights = UattLossWeights::homotopy_at(1.0);
-    full_weights.w_mse = 0.0;
-    full_weights.w_phase_lock = if ctx.mean_gamma_phase_sq > 0.15 {
-        250.0
-    } else {
-        0.0
-    };
-    full_weights.w_ltas_erb = 1.5;
-    full_weights.w_harm_fine *= 0.25;
-    full_weights.w_skew_5view *= 0.25;
-    full_weights.w_dyn_env *= 0.25;
-    full_weights.w_mod_am *= 0.25;
-    full_weights.w_bispectrum *= 0.25;
-    full_weights.w_fm_spin *= 0.25;
-    full_weights.w_env_ot *= 0.25;
-    full_weights.w_rba *= 0.25;
-    full_weights.w_oob = 0.35;
-    full_weights.w_stereo = if ctx.is_stereo { 0.15 } else { 0.0 };
-    let switch_step = (ctx.lbfgs_steps * 2) / 3;
-
+    // 2. Reduced-manifold Envelope-Theorem VarPro + 8-Domain UATT L-BFGS + STE wire polish.
     let mask = TierParamMask {
         tier,
         is_stereo: ctx.is_stereo,
         opt_acoustic: ctx.opt_acoustic,
     };
-    let (mut x, lo, hi) = pack_tier_params(&cand, mask);
-    let dim = x.len();
-    let n = ctx.target_l.len();
-    let mut gl_buf = vec![0.0_f64; n];
-    let mut gr_buf = vec![0.0_f64; n];
+    run_reduced_manifold_candidate_opt(&mut cand, ctx, &vp_ctx, &vp_cfg, mask)?;
 
-    let total_steps = ctx.lbfgs_steps + ctx.ste_polish_steps;
-    if dim > 0 && total_steps > 0 {
-        let template = cand.clone();
-        let eval_fwd = |x_vec: &[f64],
-                        ste_snap: bool|
-         -> Result<(SonaV5ModelF64, Vec<f64>, Vec<f64>), TrainError> {
-            let mut m_tmp = template.clone();
-            unpack_tier_params(&mut m_tmp, mask, x_vec);
-            enforce_lower_tier_lock(&mut m_tmp, ctx.locked_base, tier);
-            if ste_snap {
-                snap_tier_to_exact_wire(&mut m_tmp, tier)?;
-            }
-            let fwd = eval_v5_model_forward(&m_tmp, ctx.dry_l, ctx.dry_r, &ctx.eval_cfg)?;
-            Ok((m_tmp, fwd.out_l, fwd.out_r))
-        };
-
-        let lambda_ro = 2.0e-5_f64;
-        let ro_l2_pen = |m_tmp: &SonaV5ModelF64| -> f64 {
-            let mut sum = 0.0_f64;
-            for s in tier_new_strip_range(tier) {
-                for f in 0..24 {
-                    let wl = m_tmp.strips[s].w_ro_lr[0][f];
-                    sum += wl * wl;
-                    if ctx.is_stereo {
-                        let wr = m_tmp.strips[s].w_ro_lr[1][f];
-                        sum += wr * wr;
-                    }
-                }
-            }
-            0.5 * lambda_ro * sum
-        };
-
-        let eval_grad_from_fwd = |m_tmp: &SonaV5ModelF64,
-                                  out_l: &[f64],
-                                  out_r: &[f64],
-                                  w_cur: &UattLossWeights,
-                                  loss_ev: &mut UattLossEvaluator,
-                                  gl: &mut [f64],
-                                  gr: &mut [f64]|
-         -> Result<(f64, Vec<f64>), TrainError> {
-            let bd = loss_ev.eval_and_adjoint(out_l, out_r, w_cur, Some(gl), Some(gr))?;
-            let mut bptt =
-                eval_v5_model_chunked_bptt(m_tmp, ctx.dry_l, ctx.dry_r, gl, gr, &ctx.eval_cfg)?;
-            for s in tier_new_strip_range(tier) {
-                for f in 0..24 {
-                    bptt.grads.strips[s].w_ro_lr[0][f] += lambda_ro * m_tmp.strips[s].w_ro_lr[0][f];
-                    if ctx.is_stereo {
-                        bptt.grads.strips[s].w_ro_lr[1][f] +=
-                            lambda_ro * m_tmp.strips[s].w_ro_lr[1][f];
-                    }
-                }
-            }
-            let grad = pack_tier_grads(m_tmp, &bptt.grads, mask);
-            Ok((bd.total + ro_l2_pen(m_tmp), grad))
-        };
-
-        let mut opt = EmpiricalFisherLbfgs::new(dim);
-        let mut active_w = if switch_step > 0 {
-            smooth_weights
-        } else {
-            full_weights
-        };
-        let (m0, ol0, or0) = eval_fwd(&x, false)?;
-        let (mut cur_loss, mut cur_grad) = eval_grad_from_fwd(
-            &m0,
-            &ol0,
-            &or0,
-            &active_w,
-            &mut loss_eval,
-            &mut gl_buf,
-            &mut gr_buf,
-        )?;
-        let mut best_x = x.clone();
-        let mut best_loss = cur_loss;
-
-        for step in 0..total_steps {
-            let ste = step >= ctx.lbfgs_steps;
-            if step == switch_step && switch_step > 0 {
-                unpack_tier_params(&mut cand, mask, &best_x);
-                enforce_lower_tier_lock(&mut cand, ctx.locked_base, tier);
-                let phi_mid =
-                    extract_v5_basis_matrix_1x(&cand, ctx.dry_l, ctx.dry_r, &ctx.eval_cfg)?;
-                let _ = solve_alternating_monic_varpro(
-                    &mut cand,
-                    &phi_mid,
-                    StereoTrainingPairs {
-                        in_l: ctx.dry_l,
-                        in_r: ctx.dry_r,
-                        target_l: ctx.target_l,
-                        target_r: ctx.target_r,
-                    },
-                    &ctx.eval_cfg,
-                    &vp_cfg,
-                    false,
-                )?;
-                enforce_lower_tier_lock(&mut cand, ctx.locked_base, tier);
-                let (x_mid, _, _) = pack_tier_params(&cand, mask);
-                active_w = full_weights;
-                opt.reset_history();
-                let (ms0, ols0, ors0) = eval_fwd(&best_x, ste)?;
-                let l0 = loss_eval
-                    .eval_and_adjoint(&ols0, &ors0, &active_w, None, None)?
-                    .total
-                    + ro_l2_pen(&ms0);
-                let (msm, olsm, orsm) = eval_fwd(&x_mid, ste)?;
-                let lm = loss_eval
-                    .eval_and_adjoint(&olsm, &orsm, &active_w, None, None)?
-                    .total
-                    + ro_l2_pen(&msm);
-                let (ms, ols, ors, x_pick) = if lm.is_finite() && lm < l0 {
-                    (msm, olsm, orsm, x_mid)
-                } else {
-                    (ms0, ols0, ors0, best_x.clone())
-                };
-                let (nl, ng) = eval_grad_from_fwd(
-                    &ms,
-                    &ols,
-                    &ors,
-                    &active_w,
-                    &mut loss_eval,
-                    &mut gl_buf,
-                    &mut gr_buf,
-                )?;
-                x = x_pick.clone();
-                best_x = x_pick;
-                cur_loss = nl;
-                cur_grad = ng;
-                best_loss = nl;
-            }
-            let dir = opt.compute_direction(&cur_grad);
-            let mut alpha = if ste { 0.35 } else { 1.0 };
-            let mut accepted = false;
-            let mut x_next = vec![0.0_f64; dim];
-            for _ls in 0..10 {
-                for k in 0..dim {
-                    x_next[k] = (x[k] + alpha * dir[k]).clamp(lo[k], hi[k]);
-                }
-                let (m_tr, ol_tr, or_tr) = eval_fwd(&x_next, ste)?;
-                let trial = loss_eval
-                    .eval_and_adjoint(&ol_tr, &or_tr, &active_w, None, None)?
-                    .total
-                    + ro_l2_pen(&m_tr);
-                if trial.is_finite() && trial < cur_loss {
-                    let (new_loss, new_grad) = eval_grad_from_fwd(
-                        &m_tr,
-                        &ol_tr,
-                        &or_tr,
-                        &active_w,
-                        &mut loss_eval,
-                        &mut gl_buf,
-                        &mut gr_buf,
-                    )?;
-                    let s_vec: Vec<f64> = (0..dim).map(|k| x_next[k] - x[k]).collect();
-                    let y_vec: Vec<f64> = (0..dim).map(|k| new_grad[k] - cur_grad[k]).collect();
-                    opt.record_curvature(s_vec, y_vec);
-                    x = x_next;
-                    cur_loss = new_loss;
-                    cur_grad = new_grad;
-                    if cur_loss < best_loss {
-                        best_loss = cur_loss;
-                        best_x = x.clone();
-                    }
-                    accepted = true;
-                    break;
-                }
-                alpha *= 0.40;
-            }
-            if !accepted {
-                opt.reset_history();
-                unpack_tier_params(&mut cand, mask, &best_x);
-                enforce_lower_tier_lock(&mut cand, ctx.locked_base, tier);
-                let phi_p = extract_v5_basis_matrix_1x(&cand, ctx.dry_l, ctx.dry_r, &ctx.eval_cfg)?;
-                let _ = solve_alternating_monic_varpro(
-                    &mut cand,
-                    &phi_p,
-                    StereoTrainingPairs {
-                        in_l: ctx.dry_l,
-                        in_r: ctx.dry_r,
-                        target_l: ctx.target_l,
-                        target_r: ctx.target_r,
-                    },
-                    &ctx.eval_cfg,
-                    &vp_cfg,
-                    false,
-                )?;
-                enforce_lower_tier_lock(&mut cand, ctx.locked_base, tier);
-                let (x_proj, _, _) = pack_tier_params(&cand, mask);
-                let (m_pr, ol_pr, or_pr) = eval_fwd(&x_proj, ste)?;
-                let proj_loss = loss_eval
-                    .eval_and_adjoint(&ol_pr, &or_pr, &active_w, None, None)?
-                    .total
-                    + ro_l2_pen(&m_pr);
-                if proj_loss.is_finite() && proj_loss < best_loss {
-                    best_loss = proj_loss;
-                    best_x = x_proj.clone();
-                    x = x_proj;
-                    let (nl, ng) = eval_grad_from_fwd(
-                        &m_pr,
-                        &ol_pr,
-                        &or_pr,
-                        &active_w,
-                        &mut loss_eval,
-                        &mut gl_buf,
-                        &mut gr_buf,
-                    )?;
-                    cur_loss = nl;
-                    cur_grad = ng;
-                } else {
-                    break;
-                }
-            }
-        }
-        unpack_tier_params(&mut cand, mask, &best_x);
-        enforce_lower_tier_lock(&mut cand, ctx.locked_base, tier);
-    }
-
-    // 3. Final closed-form VarPro readout lock across BOTH Live 2x and mode-matched Master 4x
-    //    bases (`REQ-5.5`), exact wire-snap, and dual-mode JND-monotone selection.
+    // 3. Snap nonlinear/mixer/dynamic strip fields (`fp16` + `MixMParams::from_cols_contractive`)
+    //    to exact wire precision FIRST, then lock final closed-form `f32` VarPro readouts across
+    //    BOTH Live 2x and mode-matched Master 4x bases (`REQ-5.5`, `REQ-5.6`).
+    let mut cand_wire_pre = cand.clone();
+    snap_tier_to_exact_wire(&mut cand_wire_pre, tier)?;
     let cand_fin_m4 = solve_master4x_varpro_readout(
-        &cand,
+        &cand_wire_pre,
         ctx.locked_base,
         ctx.dry_l,
         ctx.dry_r,
@@ -379,22 +126,8 @@ pub(super) fn optimize_single_tier_candidate(
         &ctx.eval_cfg,
         &vp_cfg,
     )?;
-    let mut cand_vp = cand.clone();
-    let phi_fin = extract_v5_basis_matrix_1x(&cand_vp, ctx.dry_l, ctx.dry_r, &ctx.eval_cfg)?;
-    let _ = solve_alternating_monic_varpro(
-        &mut cand_vp,
-        &phi_fin,
-        StereoTrainingPairs {
-            in_l: ctx.dry_l,
-            in_r: ctx.dry_r,
-            target_l: ctx.target_l,
-            target_r: ctx.target_r,
-        },
-        &ctx.eval_cfg,
-        &vp_cfg,
-        false,
-    )?;
-    enforce_lower_tier_lock(&mut cand_vp, ctx.locked_base, tier);
+    let mut cand_vp = cand_wire_pre;
+    refresh_closed_form_readouts(&mut cand_vp, ctx, &vp_ctx, &vp_cfg)?;
     snap_tier_to_exact_wire(&mut cand, tier)?;
     snap_tier_to_exact_wire(&mut cand_vp, tier)?;
 
@@ -599,7 +332,11 @@ pub(super) fn run_incremental_tier_stage(
 mod tests {
     use core::f64::consts::TAU;
 
-    use crate::perceptual::loss::build_dry_guide_signal;
+    use crate::perceptual::loss::{
+        UattLossConfig, UattLossEvaluator, UattLossWeights, build_dry_guide_signal,
+    };
+    use crate::solver::booster::params::{pack_tier_grads, pack_tier_params, unpack_tier_params};
+    use crate::solver::eval::eval_v5_model_chunked_bptt;
 
     use super::*;
 
@@ -659,6 +396,13 @@ mod tests {
             for c in 0..4 {
                 model.strips[0].stages_s[c].wf_mix = [0.15; 4];
                 model.strips[0].stages_s[c].lin_mix = [0.25; 4];
+                if c > 0 {
+                    model.strips[0].stages_l[c].env_w_k = [0.25; 4];
+                }
+                if is_stereo {
+                    model.strips[0].stages_m[c].ms_couple = 0.22;
+                    model.strips[0].stages_d[c].stereo_link = [0.35; 4];
+                }
             }
             model.strips[0].w_ro_lr[0][12] = 0.35;
             model.strips[0].w_ro_lr[1][12] = if is_stereo { 0.28 } else { 0.35 };

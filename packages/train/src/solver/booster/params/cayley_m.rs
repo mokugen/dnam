@@ -24,6 +24,23 @@ const TRIL_PAIRS: [(usize, usize); 10] = [
 
 const _: () = assert!(SKEW_PAIRS.len() + TRIL_PAIRS.len() == KREIN_CAYLEY_M4_DIM);
 
+/// Returns `true` iff `idx` in `0..KREIN_CAYLEY_M4_DIM` is one of the 4 Cholesky diagonal slots
+/// (`[6, 8, 11, 15]`, corresponding to `L_00, L_11, L_22, L_33`).
+#[inline]
+#[must_use]
+pub(super) const fn is_krein_cayley_chol_diag_slot(idx: usize) -> bool {
+    matches!(idx, 6 | 8 | 11 | 15)
+}
+
+const _: () = {
+    let mut k = 0;
+    while k < KREIN_CAYLEY_M4_DIM {
+        let expected = k >= 6 && TRIL_PAIRS[k - 6].0 == TRIL_PAIRS[k - 6].1;
+        assert!(is_krein_cayley_chol_diag_slot(k) == expected);
+        k += 1;
+    }
+};
+
 /// Decodes `16` unconstrained Krein–Cayley coordinates `u` into a column-major `4x4` contractive
 /// matrix `cols[col][row]` satisfying `||M||_2 <= 1.0` everywhere and `M(0) == I_4` bit-exactly.
 #[must_use]
@@ -66,12 +83,12 @@ pub fn encode_contractive_m4(cols: &[[f64; 4]; 4]) -> [f64; KREIN_CAYLEY_M4_DIM]
         return [0.0; KREIN_CAYLEY_M4_DIM];
     }
 
-    // Ensure strict interior spectral norm (< 1 - 1e-9) so I_4 + M is non-singular and
-    // S = 0.5 * (X + X^T) is positive semi-definite under IEEE-754 rounding.
+    // Project any exterior (> 1.0) matrix back inside the closed unit ball, and regularize only
+    // when I_4 + M is nearly singular (eigenvalue near -1), preserving exact 1-to-1 round-trip
+    // bijection for every interior matrix decoded from positive Cholesky diagonals.
     let s_max = spectral_norm_4x4(&m);
-    let cap = 1.0 - 1.0e-9;
-    if s_max > cap {
-        let scale = cap / s_max;
+    if s_max > 1.0 + 1.0e-11 {
+        let scale = (1.0 - 1.0e-12) / s_max;
         for row in &mut m {
             for v in row {
                 *v *= scale;
@@ -80,9 +97,23 @@ pub fn encode_contractive_m4(cols: &[[f64; 4]; 4]) -> [f64; KREIN_CAYLEY_M4_DIM]
     }
 
     let mut i_plus_m = m;
+    for (r, row) in i_plus_m.iter_mut().enumerate() {
+        row[r] += 1.0;
+    }
+    if min_pivot_abs_4x4(&i_plus_m) < 1.0e-9 {
+        let scale = 1.0 - 1.0e-9;
+        for row in &mut m {
+            for v in row {
+                *v *= scale;
+            }
+        }
+        i_plus_m = m;
+        for (r, row) in i_plus_m.iter_mut().enumerate() {
+            row[r] += 1.0;
+        }
+    }
     let mut i_minus_m = [[0.0_f64; 4]; 4];
     for r in 0..4 {
-        i_plus_m[r][r] += 1.0;
         for c in 0..4 {
             i_minus_m[r][c] = if r == c { 1.0 - m[r][c] } else { -m[r][c] };
         }
@@ -283,6 +314,37 @@ fn invert_4x4(a: &[[f64; 4]; 4]) -> [[f64; 4]; 4] {
         inv[r].copy_from_slice(&aug[r][4..8]);
     }
     inv
+}
+
+fn min_pivot_abs_4x4(a: &[[f64; 4]; 4]) -> f64 {
+    let mut work = *a;
+    let mut min_piv = f64::INFINITY;
+    for col in 0..4 {
+        let mut piv = col;
+        let mut max_abs = work[col][col].abs();
+        for (r, row) in work.iter().enumerate().skip(col + 1) {
+            if row[col].abs() > max_abs {
+                max_abs = row[col].abs();
+                piv = r;
+            }
+        }
+        min_piv = min_piv.min(max_abs);
+        if max_abs <= 1.0e-15 {
+            return 0.0;
+        }
+        if piv != col {
+            work.swap(col, piv);
+        }
+        let inv_d = 1.0 / work[col][col];
+        let piv_row = work[col];
+        for row in work.iter_mut().skip(col + 1) {
+            let f = row[col] * inv_d;
+            for (dst, &src) in row[col..4].iter_mut().zip(&piv_row[col..4]) {
+                *dst -= f * src;
+            }
+        }
+    }
+    min_piv
 }
 
 fn cholesky_psd_4x4(s: &[[f64; 4]; 4]) -> [[f64; 4]; 4] {
