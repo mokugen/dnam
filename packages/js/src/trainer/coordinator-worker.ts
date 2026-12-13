@@ -386,24 +386,21 @@ export async function executeBoosterShardStepInCoordinator(
   } else {
     for (let t = 0; t < numTasks; t += 1) {
       const it = spec.items[t];
-      if (!it) {
-        perItemLosses[t] = Number.NaN;
-        gradVectors[t] = new Float64Array(gradLen);
-        continue;
+      if (it !== undefined) {
+        const res = wasm.evalBoosterShard({
+          dbinBytes: spec.dbinBytes,
+          tier: spec.tier,
+          isStereo: spec.isStereo,
+          chunkFrames,
+          sampleRateHz: spec.sampleRateHz,
+          dryL: it.dryL,
+          dryR: it.dryR,
+          wetL: it.wetL,
+          wetR: it.wetR,
+        });
+        perItemLosses[t] = res.loss;
+        gradVectors[t] = res.grads;
       }
-      const res = wasm.evalBoosterShard({
-        dbinBytes: spec.dbinBytes,
-        tier: spec.tier,
-        isStereo: spec.isStereo,
-        chunkFrames,
-        sampleRateHz: spec.sampleRateHz,
-        dryL: it.dryL,
-        dryR: it.dryR,
-        wetL: it.wetL,
-        wetR: it.wetR,
-      });
-      perItemLosses[t] = res.loss;
-      gradVectors[t] = res.grads;
     }
   }
 
@@ -485,24 +482,21 @@ export function executeGraShardsInCoordinator(
   } else {
     for (let t = 0; t < numTasks; t += 1) {
       const it = spec.items[t];
-      if (!it) {
-        perItemLosses[t] = Number.NaN;
-        adjVectors[t] = new Float64Array(GRA_ADJ_DIM);
-        continue;
+      if (it !== undefined) {
+        const res = wasm.evalGraShard({
+          dbinBytes: spec.dbinBytes,
+          tier: spec.tier,
+          isStereo: spec.isStereo,
+          sampleRateHz: spec.sampleRateHz,
+          xi: it.xi,
+          dryL: it.dryL,
+          dryR: it.dryR,
+          wetL: it.wetL,
+          wetR: it.wetR,
+        });
+        perItemLosses[t] = res.loss;
+        adjVectors[t] = res.adjGra81;
       }
-      const res = wasm.evalGraShard({
-        dbinBytes: spec.dbinBytes,
-        tier: spec.tier,
-        isStereo: spec.isStereo,
-        sampleRateHz: spec.sampleRateHz,
-        xi: it.xi,
-        dryL: it.dryL,
-        dryR: it.dryR,
-        wetL: it.wetL,
-        wetR: it.wetR,
-      });
-      perItemLosses[t] = res.loss;
-      adjVectors[t] = res.adjGra81;
     }
   }
 
