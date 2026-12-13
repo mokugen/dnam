@@ -10,7 +10,11 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { buildShardedCaptureJobs, buildShardedTrainJobs } from "./rust-sharding.mjs";
+import {
+  buildShardedCaptureJobs,
+  buildShardedCaptureQualifyJobs,
+  buildShardedTrainJobs,
+} from "./rust-sharding.mjs";
 
 const CHILD_KILL_GRACE_MS = 2_000;
 
@@ -20,7 +24,9 @@ const CHILD_KILL_GRACE_MS = 2_000;
  *   allFeatures: boolean,
  *   features: string,
  *   bins: boolean,
- *   mode: "bins" | "sharded-capture" | "sharded-train",
+ *   release: boolean,
+ *   filter: string,
+ *   mode: "bins" | "sharded-capture" | "sharded-capture-qualify" | "sharded-train",
  * }} ParallelTestOptions
  *
  * @typedef {{ label: string, cmd: string[], usesGpu?: boolean }} TestJob
@@ -98,6 +104,8 @@ function parseCliArgs(argv) {
         "all-features": { type: "boolean", default: false },
         features: { type: "string", default: "" },
         bins: { type: "boolean", default: false },
+        release: { type: "boolean", default: false },
+        filter: { type: "string", default: "" },
         mode: { type: "string", default: "bins" },
       },
     });
@@ -109,13 +117,17 @@ function parseCliArgs(argv) {
   const vals = parsed.values;
   const pkg = typeof vals["package"] === "string" ? vals["package"].trim() : "";
   const features = typeof vals["features"] === "string" ? vals["features"].trim() : "";
+  const filter = typeof vals["filter"] === "string" ? vals["filter"].trim() : "";
   const mode = typeof vals["mode"] === "string" ? vals["mode"] : "bins";
   if (
     pkg.length === 0 ||
-    (mode !== "bins" && mode !== "sharded-capture" && mode !== "sharded-train")
+    (mode !== "bins" &&
+      mode !== "sharded-capture" &&
+      mode !== "sharded-capture-qualify" &&
+      mode !== "sharded-train")
   ) {
     console.error(
-      "Usage: node scripts/rust-parallel-test.mjs --package <crate> [--all-features] [--features <csv>] [--bins] [--mode bins|sharded-capture|sharded-train]",
+      "Usage: node scripts/rust-parallel-test.mjs --package <crate> [--all-features] [--features <csv>] [--bins] [--release] [--filter <substr>] [--mode bins|sharded-capture|sharded-capture-qualify|sharded-train]",
     );
     process.exit(2);
   }
@@ -125,6 +137,8 @@ function parseCliArgs(argv) {
     allFeatures: Boolean(vals["all-features"]),
     features,
     bins: Boolean(vals["bins"]),
+    release: Boolean(vals["release"]),
+    filter,
     mode,
   };
 }
@@ -134,12 +148,17 @@ function parseCliArgs(argv) {
  * @param {string} cmd
  * @param {string[]} args
  * @param {string} cwd
+ * @param {NodeJS.ProcessEnv} [extraEnv]
  * @returns {Promise<{ code: number, stdout: string, stderr: string, elapsedSec: number }>}
  */
-function captureProcess(cmd, args, cwd) {
+function captureProcess(cmd, args, cwd, extraEnv = {}) {
   return new Promise((resolve, reject) => {
     const started = performance.now();
-    const child = spawn(cmd, args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(cmd, args, {
+      cwd,
+      env: { ...process.env, ...extraEnv },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
     GLOBAL_ACTIVE_CHILDREN.add(child);
     /** @type {Buffer[]} */
     const stdoutChunks = [];
@@ -206,9 +225,10 @@ function collectTestExecutables(stdout) {
  * @param {TestJob[]} jobs
  * @param {number} maxWorkers
  * @param {string} cwd
+ * @param {NodeJS.ProcessEnv} [jobEnv]
  * @returns {Promise<Array<{ name: string, elapsedSec: number }>>}
  */
-async function runShardedPool(jobs, maxWorkers, cwd) {
+async function runShardedPool(jobs, maxWorkers, cwd, jobEnv = {}) {
   /** @type {Array<{ name: string, elapsedSec: number }>} */
   const runs = [];
   const pending = [...jobs];
@@ -252,7 +272,7 @@ async function runShardedPool(jobs, maxWorkers, cwd) {
         abortPool(new Error(`Empty command for job ${job.label}`));
         return;
       }
-      const res = await captureProcess(bin, job.cmd.slice(1), cwd);
+      const res = await captureProcess(bin, job.cmd.slice(1), cwd, jobEnv);
       if (res.code !== 0) {
         abortPool(
           new Error(
@@ -300,12 +320,17 @@ async function main() {
   const repoRoot = path.resolve(scriptDir, "..");
 
   const cargoArgs = ["test", "--package", opts.pkg];
+  if (opts.release) {
+    cargoArgs.push("--release");
+  }
   if (opts.allFeatures) {
     cargoArgs.push("--all-features");
   } else if (opts.features.length > 0) {
     cargoArgs.push("--features", opts.features);
   }
-  cargoArgs.push("--lib");
+  if (opts.mode !== "sharded-capture-qualify") {
+    cargoArgs.push("--lib");
+  }
   if (opts.bins) {
     cargoArgs.push("--bins");
   }
@@ -325,13 +350,34 @@ async function main() {
     throw new Error(`No test binaries found in cargo test --no-run output for ${opts.pkg}`);
   }
 
-  if (opts.mode === "sharded-capture" || opts.mode === "sharded-train") {
+  if (
+    opts.mode === "sharded-capture" ||
+    opts.mode === "sharded-capture-qualify" ||
+    opts.mode === "sharded-train"
+  ) {
+    const totalCores = os.availableParallelism();
+    const isQualify = opts.mode === "sharded-capture-qualify";
     const jobs =
       opts.mode === "sharded-capture"
         ? buildShardedCaptureJobs(bins, opts.pkg, repoRoot)
-        : buildShardedTrainJobs(bins, opts.pkg);
-    const workerCap = Math.max(4, Math.min(8, os.availableParallelism()));
-    const shardedRuns = await runShardedPool(jobs, workerCap, repoRoot);
+        : isQualify
+          ? buildShardedCaptureQualifyJobs(bins, opts.pkg, repoRoot, opts.filter)
+          : buildShardedTrainJobs(bins, opts.pkg);
+    if (jobs.length === 0) {
+      throw new Error(
+        `No matching test jobs found for ${opts.pkg} (mode=${opts.mode}, filter='${opts.filter}')`,
+      );
+    }
+    const workerCap = isQualify
+      ? Math.max(2, Math.min(4, Math.floor(totalCores / 2)))
+      : Math.max(4, Math.min(8, totalCores));
+    /** @type {NodeJS.ProcessEnv} */
+    const jobEnv = isQualify
+      ? {
+          RAYON_NUM_THREADS: String(Math.max(2, Math.floor(totalCores / workerCap))),
+        }
+      : {};
+    const shardedRuns = await runShardedPool(jobs, workerCap, repoRoot, jobEnv);
     const totalSec = (performance.now() - startedAll) / 1000;
     const top5 = [...shardedRuns]
       .sort((a, b) => b.elapsedSec - a.elapsedSec)

@@ -213,24 +213,27 @@ tasks:
 
   qualify:
     type: "run"
-    command: "cargo"
+    command: "pnpm"
     args:
-      - "test"
+      - "run"
+      - "rust-test"
+      - "--"
       - "--package"
       - "dnam-capture"
       - "--features"
       - "solver,wasm-solver,gpu-wgpu"
       - "--release"
-      - "--"
-      - "--ignored"
-      - "--nocapture"
-      - "--test-threads=1"
+      - "--mode"
+      - "sharded-capture-qualify"
     inputs:
       - "Cargo.toml"
       - "src/**/*"
       - "tests/**/*"
       - "/Cargo.toml"
       - "/Cargo.lock"
+      - "/package.json"
+      - "/scripts/rust-parallel-test.mjs"
+      - "/scripts/rust-sharding.mjs"
       - "/packages/kernels/Cargo.toml"
       - "/packages/kernels/src/**/*"
       - "/packages/vm/Cargo.toml"
@@ -244,6 +247,7 @@ tasks:
     options:
       cache: false
       mutex: "cargo"
+      runFromWorkspaceRoot: true
       runInCI: false
     tags:
       - "qualify"

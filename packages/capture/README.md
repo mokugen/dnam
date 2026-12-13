@@ -47,8 +47,8 @@ packages/capture/
 ├── tests/
 │   ├── proj_suite.rs                # .dnam-proj v5.0 Range, STAT/GRAS vault & PQC AUTH/DAU2 security suites
 │   ├── stimulus_and_align_suite.rs  # Stimulus, alignment, bit-depth & spec suites
-│   ├── solver_suite.rs              # VarPro oracles, LFO plumbing, watermarks & audit suites
-│   └── qualification_suite.rs       # Fast canary quartet, offline attention & #[ignore] 18-chain qual lanes
+│   ├── solver_suite.rs              # VarPro oracles, LFO plumbing, topologies & audit suites
+│   └── qualification_suite.rs       # Unified 1-capture L1-L6 harness, VM oracle, 3 shards & 4 wgpu parity gates
 └── benches/
     └── bench_capture.rs        # Criterion STAT/GRAS vault, compact_to_capsules & export_runtime_dnam benches
 ```
@@ -64,6 +64,6 @@ moon check capture
 # Enforce >= 95% line coverage
 moon run capture:coverage
 
-# Run ignored / extended 18-chain qualification tests
+# Run LPT-sharded SONA v5.0 L1-L6 qualification & CPU <-> wgpu parity suite
 moon run capture:qualify
 ```

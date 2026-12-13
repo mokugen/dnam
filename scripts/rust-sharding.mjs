@@ -11,6 +11,9 @@ import path from "node:path";
 const MAX_STDIO_BUFFER_BYTES = 64 * 1024 * 1024;
 
 const HEAVY_CAPTURE_KEYS = [
+  "fast_canary_chain",
+  "plumbing_and_structural_contract",
+  "vm_expressiveness_oracle",
   "coupled_hadamard",
   "test_t2_",
   "48k_window",
@@ -24,8 +27,6 @@ const HEAVY_CAPTURE_KEYS = [
   "zero_name_heuristic",
   "hadamard",
   "two_path_capture_vault",
-  "oracle_01",
-  "oracle_02",
   "oracle_03",
   "compacted_star_center",
   "compacted_replace_capture",
@@ -37,9 +38,7 @@ const HEAVY_CAPTURE_KEYS = [
   "silent_muted",
   "steep_",
   "mode2_batch",
-  "m25_00",
   "spec_verification",
-  "chains_and_watermarks",
   "live_null",
   "case_09",
   "adversaries_and_topologies",
@@ -53,10 +52,35 @@ const GPU_JOB_KEYS = [
   "two_path_capture_vault",
   "step2_3_regressions",
   "oracles::",
-  "self_tests::test_m25_00_backend_preference",
-  "qualify",
+  "wgpu_parity::",
   "cpu_wgpu_parity",
   "solver_end_to_end",
+];
+
+const QUALIFY_LPT_KEYS = [
+  "wgpu_parity::test_cpu_vs_wgpu_e2e_chain01",
+  "chain12",
+  "chain14",
+  "chain11",
+  "chain13",
+  "chain04",
+  "chain15",
+  "chain08",
+  "chain16",
+  "chain07",
+  "chain17",
+  "chain06",
+  "chain10",
+  "chain09",
+  "chain02",
+  "chain03",
+  "chain01",
+  "chain18",
+  "chain05",
+  "multirate_192khz",
+  "wgpu_parity::",
+  "hardware_fault_decorator",
+  "self_tests::",
 ];
 
 /**
@@ -272,4 +296,58 @@ export function buildShardedCaptureJobs(bins, pkg, repoRoot, extraEnv = {}) {
     ...heavyTagged.slice(4).map((item) => item.job),
     ...midJobs,
   ];
+}
+
+/**
+ * Builds LPT-ordered per-test jobs across opt-in `--ignored` qualification targets for
+ * `--mode sharded-capture-qualify`.
+ * @param {string[]} bins
+ * @param {string} pkg
+ * @param {string} repoRoot
+ * @param {string} [filterSubstr]
+ * @param {NodeJS.ProcessEnv} [extraEnv]
+ * @returns {ShardedRustJob[]}
+ */
+export function buildShardedCaptureQualifyJobs(
+  bins,
+  pkg,
+  repoRoot,
+  filterSubstr = "",
+  extraEnv = {},
+) {
+  const crateSnake = pkg.replaceAll("-", "_");
+  const trimmedFilter = filterSubstr.trim();
+  /** @type {Array<{ priority: number, job: ShardedRustJob }>} */
+  const tagged = [];
+
+  for (const bin of bins) {
+    const name = path.basename(bin);
+    if (name.startsWith(`${crateSnake}-`)) {
+      continue;
+    }
+    const ignoredLines = listBinaryTests(bin, repoRoot, ["--ignored"], extraEnv);
+    for (const line of ignoredLines) {
+      if (!line.endsWith(": test")) {
+        continue;
+      }
+      const testName = line.slice(0, -": test".length);
+      if (trimmedFilter.length > 0 && !testName.includes(trimmedFilter)) {
+        continue;
+      }
+      /** @type {ShardedRustJob} */
+      const job = {
+        label: testName,
+        cmd: [bin, "--ignored", "--exact", testName, "--test-threads=1", "--nocapture"],
+        usesGpu: isGpuJob(testName),
+      };
+      const idx = QUALIFY_LPT_KEYS.findIndex((key) => testName.includes(key));
+      tagged.push({
+        priority: idx >= 0 ? idx : QUALIFY_LPT_KEYS.length,
+        job,
+      });
+    }
+  }
+
+  tagged.sort((a, b) => a.priority - b.priority || a.job.label.localeCompare(b.job.label));
+  return tagged.map((item) => item.job);
 }
