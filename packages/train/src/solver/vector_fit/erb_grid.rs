@@ -553,25 +553,33 @@ pub fn extract_sparse_er_candidates(
     let scale_to_48k = 48_000.0 / sample_rate_hz.max(8_000.0);
 
     // Compute 1st-order innovation onset energy `|r[i] - 0.85 * r[i-1]|^2` so smooth low-frequency
-    // cabinet ringing lobes are suppressed while sharp causal ER reflection onsets stand out cleanly.
+    // cabinet ringing lobes are suppressed, while zeroing `peak_e[i]` on falling trailing-edge
+    // rebounds (`||r[i]|| < 0.5 * ||r[i-1]||`, where `i = d + 1` drops toward zero after an
+    // undamped bandlimited reflection spike at `d`) without perturbing `bg_mean`.
     let mut peaks: Vec<(usize, f64, f64, f64)> = Vec::new();
     if n > min_lag + 3 {
         let mut onset_e = vec![0.0_f64; n];
+        let mut peak_e = vec![0.0_f64; n];
         let mut max_e = 0.0_f64;
         for i in min_lag..=max_lag {
             let dl = ir_er_l[i] - 0.85 * ir_er_l[i - 1];
             let dr = ir_er_r[i] - 0.85 * ir_er_r[i - 1];
             let e = dl * dl + dr * dr;
             onset_e[i] = e;
-            if e > max_e {
-                max_e = e;
+            let amp_curr = ir_er_l[i] * ir_er_l[i] + ir_er_r[i] * ir_er_r[i];
+            let amp_prev = ir_er_l[i - 1] * ir_er_l[i - 1] + ir_er_r[i - 1] * ir_er_r[i - 1];
+            if amp_curr * 4.0 >= amp_prev {
+                peak_e[i] = e;
+                if e > max_e {
+                    max_e = e;
+                }
             }
         }
         let global_thresh = max_e * 2.0e-3;
         if max_e > 1.0e-12 {
             for i in (min_lag + 1)..max_lag {
-                let e = onset_e[i];
-                if e <= global_thresh || e < onset_e[i - 1] || e < onset_e[i + 1] {
+                let e = peak_e[i];
+                if e <= global_thresh || e < peak_e[i - 1] || e < peak_e[i + 1] {
                     continue;
                 }
                 // Local background RMS over [i-20..i-3] U [i+4..i+20] rejects broad modal ripples.

@@ -3,8 +3,10 @@
 //! UATT evaluation helpers for the Constructive Strip Booster (`ADR-0030`,
 //! `ref[train.pipeline.joint-qat-monotone-and-stat]`).
 
-use dnam_kernels::SONA_V5_MASTER_4X_PDC;
-use dnam_vm::bin::DnamBinView;
+use core::f64::consts::{PI, TAU};
+
+use dnam_kernels::{OS_RATE_THRESH_192K_352K8_HZ, SONA_V5_MASTER_4X_PDC};
+use dnam_vm::bin::{DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT, DnamBinView};
 use dnam_vm::{SonaVm, Tier};
 
 use crate::error::TrainError;
@@ -12,17 +14,20 @@ use crate::losses::fft::Radix2FftPlan;
 use crate::math::DefaultMathBackend;
 use crate::perceptual::erblet::{N_ERB_BANDS, erb_to_hz};
 use crate::perceptual::uatt::{UattEvaluator, UattTierSummary};
-use crate::solver::eval::SonaV5EvalConfig;
-use crate::solver::eval::hb31::CORE_PDC_LIVE_2X;
+use crate::solver::eval::hb31::{CORE_PDC_BYPASS_1X, CORE_PDC_LIVE_2X};
+use crate::solver::eval::{SonaV5EvalConfig, eval_v5_model_forward};
 use crate::solver::model::{
     SonaV5ModelF64, SonaV5StripF64, StereoTrainingPairs, encode_v5_model_to_dnam_bin,
 };
 use crate::solver::varpro::{
     VarProConfig, extract_v5_basis_matrix_master4x, solve_alternating_monic_varpro,
 };
-use crate::solver::vector_fit::{ErbSpectrum2048, hz_to_erb};
+use crate::solver::vector_fit::{ErbSpectrum2048, ErbVectorFitResult, hz_to_erb};
 
-use super::wire_snap::{enforce_lower_tier_lock, snap_tier_to_exact_wire};
+use super::wire_snap::{
+    enforce_lower_tier_lock, set_strip_unity_passthrough, set_strip_unity_passthrough_with_gain,
+    snap_tier_to_exact_wire,
+};
 
 /// Finds the top `4` ERB-band spectral peak frequencies (Hz) of the exact wire residual
 /// $r_t = y - \hat{y}_{t-1,\text{wire}}$ to seed new strips' `L_0` pre-filters cleanly.
@@ -223,6 +228,53 @@ pub(super) fn seed_strip_at_erb_peak(
                 strip.stages_s[c].g_even[l] = 0.0;
                 strip.stages_s[c].wf_mix[l] = 0.0;
             }
+        }
+    }
+    strip.w_ro_lr = [[0.0; 24]; 2];
+}
+
+/// Initializes a broadband modulatable `Strip 0` (`c_u = 1.0, c_lp = 0.0, c_bp = 0.0` flat
+/// pass-through at `StarCenter` with octave-spaced `L_0..L_4` SVF basis poles and active
+/// `lin_mix = 0.0` multi-regime `PolyADAA1` `S_0` drives `[0.15, 0.45, 1.15, 2.60]`).
+///
+/// Paired with Pass-1 BLA `Node 2` on parametric (`P > 0`) models whose `StarCenter` response is
+/// broadband or mildly nonlinear, this preserves step-0 full-band spectral fidelity while keeping
+/// `Atom S` (`z_stage_s_drive`), `Atom D` (`z_stage_d_bias`), and `L_2`/`L_4` `(LP, BP, u)` SVF
+/// basis taps active for `Stage C` `GRA(u)` modulation (`ADR-0030`, `REQ-1.6`).
+pub(super) fn seed_broadband_modulatable_strip(strip: &mut SonaV5StripF64, sample_rate_hz: f64) {
+    *strip = SonaV5StripF64::identity();
+    strip.w_in_mid = [1.0, 1.0, 1.0, 1.0];
+    strip.w_in_side = [1.0, 1.0, 1.0, 1.0];
+
+    let max_fc = (0.38 * sample_rate_hz).max(2_000.0);
+    let stage_fcs_hz: [[f64; 4]; 5] = [
+        [90.0, 280.0, 900.0, 2_800.0],
+        [160.0, 520.0, 1_700.0, 5_500.0],
+        [250.0, 950.0, 3_400.0, 9_500.0],
+        [350.0, 1_200.0, 4_200.0, 11_000.0],
+        [450.0, 1_600.0, 5_600.0, 13_500.0],
+    ];
+    for (stage, fcs) in stage_fcs_hz.iter().enumerate() {
+        for (l, &fc) in fcs.iter().enumerate() {
+            strip.stages_l[stage].log2_fc_hz[l] = fc.clamp(40.0, max_fc).log2();
+            strip.stages_l[stage].k[l] = core::f64::consts::SQRT_2;
+            strip.stages_l[stage].c_u[l] = 1.0;
+            strip.stages_l[stage].c_lp[l] = 0.0;
+            strip.stages_l[stage].c_bp[l] = 0.0;
+        }
+    }
+
+    let s0_drives = [0.15_f64, 0.45, 1.15, 2.60];
+    for l in 0..4 {
+        strip.stages_s[0].drive[l] = s0_drives[l];
+        strip.stages_s[0].g_even[l] = 0.0;
+        strip.stages_s[0].wf_mix[l] = 0.0;
+        strip.stages_s[0].lin_mix[l] = 0.0;
+        for stage in &mut strip.stages_s[1..4] {
+            stage.drive[l] = 1.0;
+            stage.g_even[l] = 0.0;
+            stage.wf_mix[l] = 0.0;
+            stage.lin_mix[l] = 1.0;
         }
     }
     strip.w_ro_lr = [[0.0; 24]; 2];
@@ -439,5 +491,291 @@ pub(super) fn dual_mode_score(
         0.25 * s_live + 0.75 * s_master
     } else {
         s_live
+    }
+}
+
+/// Applies a factorizable Pass-1 [`ErbVectorFitResult`] onto `model`'s `Node 2` acoustic arrays
+/// and configures `Strip 0` as a unity-passthrough gain carrier (`g0_lr`).
+pub(super) fn apply_factorizable_fit_to_model(
+    model: &mut SonaV5ModelF64,
+    fit: &ErbVectorFitResult,
+) {
+    if !fit.g0_factorizable {
+        return;
+    }
+    for (i, &v) in fit.t_dense_l.iter().enumerate().take(model.t_dense_l.len()) {
+        model.t_dense_l[i] = v;
+    }
+    for (i, &v) in fit.t_dense_r.iter().enumerate().take(model.t_dense_r.len()) {
+        model.t_dense_r[i] = v;
+    }
+    for (i, &b) in fit.l_modal.iter().enumerate().take(model.l_modal.len()) {
+        model.l_modal[i] = b;
+    }
+    for (i, &t) in fit
+        .t_sparse_er
+        .iter()
+        .enumerate()
+        .take(model.t_sparse_er.len())
+    {
+        model.t_sparse_er[i] = t;
+    }
+    set_strip_unity_passthrough_with_gain(&mut model.strips[0], fit.g0_lr);
+    model.g_di_lr = [0.0, 0.0];
+}
+
+/// Divides `spec`'s complex `H_BLA` bins (`h_l`, `h_r`) by the exact PDC-aligned `1x` transfer
+/// function $H_{\text{core,unity}}(e^{j\omega})$ of a wire-snapped unity-passthrough `Strip 0`
+/// (`HB31_LIVE` + `ADAA1` linear bypass + `DECIM47_LIVE` + `fp16` `W_ro` partition of unity),
+/// smoothly tapering back to $1 + 0j$ across `[20.2, 21.4] kHz` (`[0.421, 0.446] f_s`) so
+/// `Strip 0 -> Node 2` cancels `DECIM47` inverse-sinc passband ripple across `0..20 kHz` without
+/// amplifying the anti-aliasing transition band (`REQ-5.5`, `ADR-0030`).
+pub(super) fn compensate_spec_for_unity_core_response(
+    spec: &ErbSpectrum2048,
+    sample_rate_hz: f64,
+    oversample_factor: u16,
+    header_flags: u16,
+) -> Result<ErbSpectrum2048, TrainError> {
+    const IMP_LEN: usize = 512;
+    const IMP_OFFSET: usize = 64;
+
+    let sr = sample_rate_hz.max(44_100.0);
+    let m_core = if oversample_factor >= 2 && (sr as f32) <= OS_RATE_THRESH_192K_352K8_HZ {
+        2
+    } else {
+        1
+    };
+    let use_sharp3 = m_core == 1 && (sr as f32) > OS_RATE_THRESH_192K_352K8_HZ;
+    let pdc = if m_core == 2 {
+        CORE_PDC_LIVE_2X
+    } else if use_sharp3 {
+        CORE_PDC_BYPASS_1X
+    } else {
+        2
+    };
+
+    let mut probe = SonaV5ModelF64::new(sr);
+    probe.oversample_factor = oversample_factor;
+    probe.header_flags = header_flags & (DNBN_FLAG_STEREO_OUT | DNBN_FLAG_SINGLE_INPUT);
+    set_strip_unity_passthrough(&mut probe.strips[0]);
+    probe.g_di_lr = [0.0, 0.0];
+    snap_tier_to_exact_wire(&mut probe, Tier::Lite)?;
+
+    let mut imp = [0.0_f64; IMP_LEN];
+    imp[IMP_OFFSET] = 1.0;
+    let fwd = eval_v5_model_forward(
+        &probe,
+        &imp,
+        &imp,
+        &SonaV5EvalConfig {
+            tier: Tier::Lite,
+            sample_rate_hz: sr,
+            oversample_factor,
+            ..SonaV5EvalConfig::default()
+        },
+    )?;
+
+    let center = (IMP_OFFSET + pdc) as f64;
+    let f_full = 20_200.0_f64.min(0.421 * sr);
+    let f_zero = 21_400.0_f64.min(0.446 * sr).max(f_full + 1.0);
+    let n_bins = spec.freqs_hz.len().min(spec.h_l.len()).min(spec.h_r.len());
+    let mut out = spec.clone();
+
+    for i in 0..n_bins {
+        let f = spec.freqs_hz[i];
+        let alpha = if f <= f_full {
+            1.0
+        } else if f >= f_zero {
+            0.0
+        } else {
+            let t = (f - f_full) / (f_zero - f_full);
+            0.5 * (1.0 + (PI * t).cos())
+        };
+        if alpha <= 0.0 {
+            continue;
+        }
+        let w = TAU * f / sr;
+        let phi0 = w * center;
+        let (mut c, mut s) = (phi0.cos(), phi0.sin());
+        let (dc, ds) = (w.cos(), (-w).sin());
+        let mut hc_re = 0.0_f64;
+        let mut hc_im = 0.0_f64;
+        for &y in &fwd.out_l {
+            hc_re += y * c;
+            hc_im += y * s;
+            let next_c = c * dc - s * ds;
+            let next_s = c * ds + s * dc;
+            c = next_c;
+            s = next_s;
+        }
+        let eff_re = (1.0 - alpha) + alpha * hc_re;
+        let eff_im = alpha * hc_im;
+        let mag_sq = eff_re * eff_re + eff_im * eff_im;
+        if mag_sq >= 0.49 {
+            let hl = out.h_l[i];
+            let hr = out.h_r[i];
+            out.h_l[i] = [
+                (hl[0] * eff_re + hl[1] * eff_im) / mag_sq,
+                (hl[1] * eff_re - hl[0] * eff_im) / mag_sq,
+            ];
+            out.h_r[i] = [
+                (hr[0] * eff_re + hr[1] * eff_im) / mag_sq,
+                (hr[1] * eff_re - hr[0] * eff_im) / mag_sq,
+            ];
+        }
+    }
+    Ok(out)
+}
+
+/// Runs Pass-1 `< 5 ms` ERB Vector Fitting (either from a precomputed `ErbSpectrum2048` or from
+/// PDC-aligned `aligned` audio), compensating `H_BLA` for unity-passthrough `Strip 0`
+/// (`HB31_LIVE`/`DECIM47_LIVE` + `fp16` `W_ro`) ripple whenever `g0_factorizable`.
+pub(super) fn seed_pass1_acoustic_spectrum_and_model(
+    model: &mut SonaV5ModelF64,
+    precomputed_bla_spec: Option<&ErbSpectrum2048>,
+    full: StereoTrainingPairs<'_>,
+    aligned: StereoTrainingPairs<'_>,
+    vf_lite_cfg: &crate::solver::vector_fit::ErbVectorFitConfig,
+) -> Result<(ErbSpectrum2048, ErbVectorFitResult), TrainError> {
+    let sr = model.sample_rate_hz;
+    let os = model.oversample_factor;
+    let flags = model.header_flags;
+    if let Some(pre_spec) = precomputed_bla_spec {
+        let comp_spec = compensate_spec_for_unity_core_response(pre_spec, sr, os, flags)?;
+        let fit = crate::solver::vector_fit::fit_acoustic_erb_vector_fit(&comp_spec, vf_lite_cfg)?;
+        if fit.g0_factorizable {
+            apply_factorizable_fit_to_model(model, &fit);
+            Ok((comp_spec, fit))
+        } else {
+            Ok((pre_spec.clone(), fit))
+        }
+    } else {
+        let raw_spec = crate::solver::vector_fit::estimate_erb_bla_spectrum_with_framing(
+            aligned.in_l,
+            aligned.in_r,
+            aligned.target_l,
+            aligned.target_r,
+            sr,
+            crate::solver::vector_fit::NUM_ERB_VF_BINS,
+            vf_lite_cfg.bla_framing.as_ref(),
+        )?;
+        let mut fit = crate::solver::vector_fit::seed_v5_acoustic_and_temporal_from_audio(
+            model,
+            full.in_l,
+            full.in_r,
+            full.target_l,
+            full.target_r,
+            vf_lite_cfg,
+        )?;
+        if fit.g0_factorizable {
+            let comp_spec = compensate_spec_for_unity_core_response(&raw_spec, sr, os, flags)?;
+            let mut fit_comp =
+                crate::solver::vector_fit::fit_acoustic_erb_vector_fit(&comp_spec, vf_lite_cfg)?;
+            if fit_comp.g0_factorizable {
+                fit_comp.op_t_delay_seeds_48k = fit.op_t_delay_seeds_48k;
+                fit_comp.ssm_lfo_seed = fit.ssm_lfo_seed;
+                apply_factorizable_fit_to_model(model, &fit_comp);
+                fit = fit_comp;
+                return Ok((comp_spec, fit));
+            }
+        }
+        Ok((raw_spec, fit))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::solver::vector_fit::{ErbVectorFitConfig, fit_acoustic_erb_vector_fit};
+
+    #[test]
+    fn test_unity_core_compensation_cancels_decim47_passband_ripple() {
+        let sr = 48_000.0;
+        let freqs: Vec<f64> = (0..256)
+            .map(|k| 25.0 * (21_200.0 / 25.0_f64).powf((k as f64) / 255.0))
+            .collect();
+        let raw_spec = ErbSpectrum2048 {
+            sample_rate_hz: sr,
+            freqs_hz: freqs.clone(),
+            h_l: vec![[1.0, 0.0]; freqs.len()],
+            h_r: vec![[1.0, 0.0]; freqs.len()],
+            weights: vec![1.0; freqs.len()],
+            ir_l: Vec::new(),
+            ir_r: Vec::new(),
+        };
+        let comp = compensate_spec_for_unity_core_response(
+            &raw_spec,
+            sr,
+            2,
+            DNBN_FLAG_STEREO_OUT | DNBN_FLAG_SINGLE_INPUT,
+        )
+        .unwrap();
+        let fit = fit_acoustic_erb_vector_fit(
+            &comp,
+            &ErbVectorFitConfig {
+                num_l_modal: 8,
+                num_t_dense: 32,
+                max_sparse_er: 0,
+                ..ErbVectorFitConfig::default()
+            },
+        )
+        .unwrap();
+        assert!(fit.g0_factorizable);
+        let mut model = SonaV5ModelF64::new(sr);
+        model.oversample_factor = 2;
+        model.header_flags = DNBN_FLAG_STEREO_OUT | DNBN_FLAG_SINGLE_INPUT;
+        apply_factorizable_fit_to_model(&mut model, &fit);
+        snap_tier_to_exact_wire(&mut model, Tier::Lite).unwrap();
+
+        let mut imp = [0.0_f64; 512];
+        imp[64] = 1.0;
+        let fwd = eval_v5_model_forward(
+            &model,
+            &imp,
+            &imp,
+            &SonaV5EvalConfig {
+                tier: Tier::Lite,
+                sample_rate_hz: sr,
+                oversample_factor: 2,
+                ..SonaV5EvalConfig::default()
+            },
+        )
+        .unwrap();
+        // Verify full engine magnitude error at 15,505 Hz drops well below Ultra's 0.10 dB ceiling.
+        let w = TAU * 15_504.63 / sr;
+        let center = (64 + CORE_PDC_LIVE_2X) as f64;
+        let mut re = 0.0_f64;
+        let mut im = 0.0_f64;
+        for (n, &y) in fwd.out_l.iter().enumerate() {
+            let ang = -w * ((n as f64) - center);
+            re += y * ang.cos();
+            im += y * ang.sin();
+        }
+        let err_db = 20.0 * (re * re + im * im).sqrt().log10().abs();
+        assert!(
+            err_db < 0.025,
+            "Expected compensated unity-core + Node 2 ripple < 0.025 dB at 15.5 kHz, got {err_db:.4} dB"
+        );
+    }
+
+    #[test]
+    fn test_seed_broadband_modulatable_strip_preserves_nonlinear_atom_s_and_svf_basis() {
+        let mut strip = SonaV5StripF64::identity();
+        seed_broadband_modulatable_strip(&mut strip, 48_000.0);
+        assert_eq!(strip.w_in_mid, [1.0; 4]);
+        assert_eq!(strip.w_in_side, [1.0; 4]);
+        assert_eq!(strip.stages_s[0].lin_mix, [0.0; 4]);
+        assert!(
+            strip.stages_s[0]
+                .drive
+                .windows(2)
+                .all(|w| w[0] > 0.0 && w[0] < w[1])
+        );
+        for st in &strip.stages_l {
+            assert_eq!(st.c_u, [1.0; 4]);
+            assert_eq!(st.c_lp, [0.0; 4]);
+            assert_eq!(st.c_bp, [0.0; 4]);
+            assert!(st.log2_fc_hz.windows(2).all(|w| w[0] < w[1]));
+        }
     }
 }

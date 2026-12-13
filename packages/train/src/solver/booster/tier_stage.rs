@@ -560,8 +560,11 @@ pub(super) fn run_incremental_tier_stage(
     let mut best_model = zero_fallback;
     let mut best_summary = sum_zero;
     let mut best_score = dual_mode_score(&best_summary, m4_zero.as_ref(), ctx.is_stereo);
+    let zero_live_score = best_summary.composite_score(ctx.is_stereo, false);
     for (m, s) in results {
-        if !is_uatt_pair_monotone(prev_summary, &s) {
+        if !is_uatt_pair_monotone(prev_summary, &s)
+            || s.composite_score(ctx.is_stereo, false) + 5.0e-4 > zero_live_score
+        {
             continue;
         }
         let m4 = eval_master4x_aligned_uatt(

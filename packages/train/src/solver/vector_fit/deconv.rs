@@ -375,7 +375,7 @@ pub(crate) fn refine_sparse_er_damping_and_gains(
                 let fc = 2.0_f64.powf(t.damp_log2_fc_hz.clamp(log2_10, 18.0));
                 (-TAU * fc / sr).exp().clamp(0.0, max_p)
             } else {
-                0.25
+                0.0
             }
         })
         .collect();
@@ -594,7 +594,8 @@ fn pole_to_log2_fc(p: f64, sr: f64) -> f64 {
     if p <= 1.0e-4 {
         0.0
     } else {
-        let fc = (-sr * p.ln() / TAU).clamp(10.0, 0.49 * sr);
-        fc.log2()
+        let max_fc = 262_144.0_f64.min(4.0 * sr);
+        let fc = (-sr * p.ln() / TAU).clamp(10.0, max_fc);
+        fc.log2().min(18.0)
     }
 }

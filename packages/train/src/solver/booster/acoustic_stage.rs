@@ -25,6 +25,7 @@ use crate::solver::vector_fit::{
 use super::wire_snap::{
     enforce_lower_tier_lock, tier_new_er_range, tier_new_l_modal_range, tier_new_t_dense_range,
 };
+pub(super) use residual_solve::fit_incremental_t_dense_only_delta;
 use residual_solve::{cdiv, cmul, solve_new_er_gains_wls, solve_residual_cholesky_1ch};
 
 /// Computes the weighted complex transfer error (dB) of `model`'s active `Node 2` acoustic slice
