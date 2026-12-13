@@ -21,7 +21,7 @@ use crate::stimulus::pipeline::schoukens::{
     condense_spcm_to_coreset_for_topology, coreset_offsets_for_frames, encode_spcm_chunk,
 };
 use crate::stimulus::pipeline::stems::spectral_tilt_from_stmc_4096;
-use crate::stimulus::sealing::SharedStemAlignment;
+use crate::stimulus::sealing::{SharedStemAlignment, clamp_lag_to_coherent_hf_wavefront};
 use crate::targets::DistillationTarget;
 
 use super::causal_guard::{has_causal_probe_activity, refine_causal_probe_tau_coarse};
@@ -195,6 +195,14 @@ fn align_and_analyze_fullband_render(
         false,
     )
     .map_err(|e| DnamError::SchemaValidationError(format!("hybrid alignment failed: {e}")))?;
+    align_l.total_lag_samples = clamp_lag_to_coherent_hf_wavefront(
+        &ctx.dry_full_l[..n_l],
+        &ctx.wet_full_l_raw[..n_l],
+        align_l.total_lag_samples,
+        align_l.polarity_inverted,
+        align_l.linear_coherence,
+        align_l.clock_drift_ppm,
+    );
 
     let mut invert_r = estimate_right_channel_polarity(&ctx, false, align_l.polarity_inverted);
 
@@ -279,6 +287,14 @@ fn align_and_analyze_fullband_render(
             true,
         )
         .map_err(|e| DnamError::SchemaValidationError(format!("hybrid alignment failed: {e}")))?;
+        align_l.total_lag_samples = clamp_lag_to_coherent_hf_wavefront(
+            &ctx.dry_full_l[..n_l],
+            &ctx.wet_full_l_raw[..n_l],
+            align_l.total_lag_samples,
+            align_l.polarity_inverted,
+            align_l.linear_coherence,
+            align_l.clock_drift_ppm,
+        );
         invert_r = estimate_right_channel_polarity(&ctx, true, align_l.polarity_inverted);
         pass = run_pass(
             align_l.total_lag_samples,

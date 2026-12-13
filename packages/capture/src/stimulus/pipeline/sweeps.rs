@@ -409,9 +409,9 @@ pub(super) fn capture_hadamard_diagonal_stems(
                 ]
             })
             .collect();
-        let spec = if ctx.options.fixed_duration
-            && let Some((fb_l, fb_r)) = ctx.full_dry_pair
-        {
+        let spec = if let Some((fb_l, fb_r)) = ctx.full_dry_pair {
+            let max_fb_frames = (fb_l.len() / ADAPTIVE_FRAME_SAMPLES).max(1);
+            let valid_frames = ctx.options.max_frames_per_stem.max(12).min(max_fb_frames);
             let (_, fb_spec) = render_and_seal_fullband_stem(
                 target,
                 FullbandStemRequest {
@@ -420,7 +420,7 @@ pub(super) fn capture_hadamard_diagonal_stems(
                     topology_mode: ctx.options.topology_mode,
                     seed_256: ctx.seed_256,
                     carrier_bins: &ctx.probe_sched.carrier_bins,
-                    valid_frames: ctx.options.max_frames_per_stem.max(12),
+                    valid_frames,
                     full_dry_l_48k: fb_l,
                     full_dry_r_48k: fb_r.as_deref(),
                     aux_in_3_48k: ctx.full_dry_aux.as_deref(),
@@ -472,39 +472,9 @@ pub(super) fn capture_hadamard_diagonal_stems(
                 last_resp = Some(r);
             }
             warnings.extend_from_slice(ctrl.warnings());
-            let (_, mut cl_spec, _, _) = ctrl.seal_inpc_and_vault_spec_with_shared_align(
-                false,
-                meta.clone(),
-                ctx.shared_align,
-            )?;
-            cl_spec.windows.clone_from(&had_windows);
-            if let Some((fb_l, fb_r)) = ctx.full_dry_pair {
-                let (_, fb_spec) = render_and_seal_fullband_stem(
-                    target,
-                    FullbandStemRequest {
-                        stem_id: &format!("hadamard_diag_{diag_idx}"),
-                        sample_rate_hz: ctx.options.sample_rate_hz,
-                        topology_mode: ctx.options.topology_mode,
-                        seed_256: ctx.seed_256,
-                        carrier_bins: &ctx.probe_sched.carrier_bins,
-                        valid_frames: ctx.options.max_frames_per_stem.max(12),
-                        full_dry_l_48k: fb_l,
-                        full_dry_r_48k: fb_r.as_deref(),
-                        aux_in_3_48k: ctx.full_dry_aux.as_deref(),
-                        ctrl_start: &v0,
-                        ctrl_end: Some(&v1),
-                        is_star_center: false,
-                        windows: had_windows,
-                        controls_meta: meta,
-                        user_metadata: cl_spec.user_metadata.clone(),
-                        shared_align: ctx.shared_align_stereo,
-                        optional_spcm: None,
-                        pre_extracted_physics: None,
-                        pre_rendered_aligned_wet: None,
-                    },
-                )?;
-                cl_spec = fb_spec;
-            }
+            let (_, mut cl_spec, _, _) =
+                ctrl.seal_inpc_and_vault_spec_with_shared_align(false, meta, ctx.shared_align)?;
+            cl_spec.windows = had_windows;
             cl_spec
         };
         specs.push(spec);
@@ -710,6 +680,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!((had_b.len(), run_b), (1, 1));
+        assert_eq!(
+            had_b[0].provenance.input_pcm_sha256, sw_b.specs[0].provenance.input_pcm_sha256,
+            "fixed_duration=false Hadamard stem must share exact INPC input_pcm_sha256"
+        );
+        assert_eq!(
+            had_b[0].provenance.input_pcm_sha256,
+            had_a[0].provenance.input_pcm_sha256
+        );
+
+        // 3. Short 24,576-frame full_dry_pair coreset clamps valid_frames and matches INPC SHA-256.
+        let short_pair = Some((pair.as_ref().unwrap().0[..24_576].to_vec(), None));
+        let ctx_short = SweepCaptureContext {
+            full_dry_pair: &short_pair,
+            ..ctx_b
+        };
+        let sw_short = capture_range_and_switch_stems(&mut target, &ctx_short).unwrap();
+        let (had_short, _, run_short, _) = capture_hadamard_diagonal_stems(
+            &mut target,
+            &ctx_short,
+            &sw_short.active_range_indices,
+            &[1.0, 1.0],
+        )
+        .unwrap();
+        assert_eq!((had_short.len(), run_short), (1, 1));
+        assert_eq!(
+            had_short[0].provenance.input_pcm_sha256, sw_short.specs[0].provenance.input_pcm_sha256,
+            "short-coreset Hadamard stem must share exact INPC input_pcm_sha256"
+        );
     }
 
     #[test]

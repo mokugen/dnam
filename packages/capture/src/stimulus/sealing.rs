@@ -13,9 +13,7 @@ use dnam_engine::schema::DnamError;
 use zerocopy::IntoBytes;
 use zerocopy::byteorder::little_endian::U32;
 
-use crate::align::{
-    compute_pcm_sha256, estimate_hybrid_multiregime_alignment, realign_fractional_kaiser64,
-};
+use crate::align::{compute_pcm_sha256, realign_fractional_kaiser64};
 use crate::proj::capsules::build_proj_inpc_capsule;
 use crate::proj::directory::StmcTrajectoryWindow;
 use crate::proj::vault::VaultCaptureSpec;
@@ -27,9 +25,14 @@ use crate::{
 use super::ADAPTIVE_FRAME_SAMPLES;
 use super::waveforms::{compute_stmc_psd_88_and_spectral_4096, encode_coreset_fp32_with_frames};
 
+mod bulk_align;
 pub(crate) mod controls;
 pub(crate) mod freeze_and_pad;
 
+pub(crate) use bulk_align::{
+    clamp_lag_to_coherent_hf_wavefront, estimate_causal_bulk_alignment,
+    refine_causal_wavefront_against_pre_ringing,
+};
 pub(crate) use controls::{
     TrajectoryInterpSpec, build_controls_meta_map, control_declared_bounds, default_control_vector,
     interpolate_frame_trajectories,
@@ -41,7 +44,7 @@ pub use freeze_and_pad::{recapture_clipped_stem, recapture_clipped_stem_with_opt
 pub(crate) const CORESET_A5_FRAMES_48K: usize = 12_000;
 /// `3 * 4,608 = 13,824` samples at `48 kHz` (`12,000` `A5` coreset frames + `1,824` settle zeros).
 pub(crate) const CORESET_WITH_SETTLE_48K: usize = 3 * ADAPTIVE_FRAME_SAMPLES;
-const SETTLE_PAD_SAMPLES_48K: usize = CORESET_WITH_SETTLE_48K - CORESET_A5_FRAMES_48K;
+pub(super) const SETTLE_PAD_SAMPLES_48K: usize = CORESET_WITH_SETTLE_48K - CORESET_A5_FRAMES_48K;
 
 /// Cohesive inputs for encoding `INPC` dry provenance and `STMC` `VaultCaptureSpec` metadata.
 pub(crate) struct StemSealRequest<'a> {
@@ -75,166 +78,6 @@ struct AlignedCoresetSlices<'a> {
     wet_r: Option<&'a [f32]>,
     lag_samples: f64,
     inv_pol: bool,
-}
-
-fn steady_silent_dc(dry_48k: &[f32], wet_48k: &[f32], start: usize, end: usize) -> Option<f64> {
-    let mut vals = Vec::new();
-    for i in start..end {
-        if dry_48k[i].abs() < 1.0e-4 {
-            vals.push(f64::from(wet_48k[i]));
-        }
-    }
-    if vals.len() < 64 {
-        return None;
-    }
-    let tail = &vals[vals.len().saturating_sub(512)..];
-    let mean = tail.iter().sum::<f64>() / (tail.len() as f64);
-    if mean.abs() <= 1.0e-3 {
-        return None;
-    }
-    let max_dev = tail.iter().fold(0.0_f64, |m, &v| m.max((v - mean).abs()));
-    (max_dev < 0.25 * mean.abs()).then_some(mean)
-}
-
-fn estimate_quiet_tail_peak(
-    dry_48k: &[f32],
-    wet_centered: &[f32],
-    n: usize,
-    settle_start: usize,
-    first_dry_active: usize,
-) -> f64 {
-    if first_dry_active >= 64 {
-        return wet_centered[..first_dry_active]
-            .iter()
-            .fold(0.0_f64, |m, &w| m.max(f64::from(w).abs()));
-    }
-    let tail_start = n.saturating_sub(512).max(settle_start);
-    let tail_dry_silent =
-        tail_start < n && dry_48k[tail_start..n].iter().all(|&x| x.abs() < 1.0e-4);
-    if !tail_dry_silent {
-        return 0.0;
-    }
-    let mid = tail_start + (n - tail_start) / 2;
-    let tail_late = wet_centered[mid..n]
-        .iter()
-        .fold(0.0_f64, |m, &w| m.max(f64::from(w).abs()));
-    let tail_early = wet_centered[tail_start..mid]
-        .iter()
-        .fold(0.0_f64, |m, &w| m.max(f64::from(w).abs()));
-    if tail_early > 2.0 * tail_late && tail_late < 5.0e-3 {
-        0.0
-    } else {
-        tail_late
-    }
-}
-
-fn estimate_causal_onset_gap(dry_48k: &[f32], wet_centered: &[f32], quiet_peak: f64) -> f64 {
-    let n = dry_48k.len().min(wet_centered.len());
-    let dry_peak = dry_48k[..n]
-        .iter()
-        .fold(0.0_f64, |m, &x| m.max(f64::from(x).abs()));
-    let wet_peak = wet_centered[..n]
-        .iter()
-        .fold(0.0_f64, |m, &x| m.max(f64::from(x).abs()));
-    if dry_peak <= 1.0e-4 || wet_peak <= 1.0e-4 {
-        return 0.0;
-    }
-    let dry_thresh = (0.002 * dry_peak).max(2.5e-4);
-    let n_dry_idx = dry_48k[..n]
-        .iter()
-        .position(|&x| f64::from(x).abs() >= dry_thresh)
-        .unwrap_or(0);
-    let m_init = (n_dry_idx + 6).clamp(4, n);
-    let e_d_init: f64 = dry_48k[..m_init]
-        .iter()
-        .map(|&x| f64::from(x).powi(2))
-        .sum();
-    let e_w_init: f64 = wet_centered[..m_init]
-        .iter()
-        .map(|&x| f64::from(x).powi(2))
-        .sum();
-    let g_init = if e_d_init > 1.0e-12 {
-        (e_w_init / e_d_init).sqrt()
-    } else {
-        1.0
-    };
-    let min_wet_floor = if g_init < 0.30 { 1.0e-4 } else { 2.5e-4 };
-    let wet_thresh = (3.5 * quiet_peak).max(min_wet_floor).max(1.0e-4 * wet_peak);
-    let n_wet_onset = wet_centered[..n]
-        .iter()
-        .position(|&x| f64::from(x).abs() >= wet_thresh)
-        .unwrap_or(0) as f64;
-    (n_wet_onset - (n_dry_idx as f64)).max(0.0)
-}
-
-/// Estimates `(bulk_lag_samples, polarity_inverted, dc_offset)` causally across dry & wet `48 kHz` stems.
-pub(crate) fn estimate_causal_bulk_alignment(dry_48k: &[f32], wet_48k: &[f32]) -> (f64, bool, f64) {
-    let n = dry_48k.len().min(wet_48k.len());
-    if n < 64 {
-        return (0.0, false, 0.0);
-    }
-    let settle_start = n.saturating_sub(SETTLE_PAD_SAMPLES_48K);
-    let first_dry_active = dry_48k[..n]
-        .iter()
-        .position(|&x| x.abs() >= 1.0e-3)
-        .unwrap_or(0);
-    let dc_offset = steady_silent_dc(dry_48k, wet_48k, settle_start, n)
-        .or_else(|| {
-            (first_dry_active >= 64)
-                .then(|| steady_silent_dc(dry_48k, wet_48k, 0, first_dry_active))
-                .flatten()
-        })
-        .unwrap_or(0.0);
-
-    let wet_centered_buf: Vec<f32>;
-    let wet_centered: &[f32] = if dc_offset.abs() > 0.0 {
-        wet_centered_buf = wet_48k[..n].iter().map(|&w| w - dc_offset as f32).collect();
-        &wet_centered_buf
-    } else {
-        &wet_48k[..n]
-    };
-
-    let quiet_peak =
-        estimate_quiet_tail_peak(dry_48k, wet_centered, n, settle_start, first_dry_active);
-    let causal_gap = estimate_causal_onset_gap(dry_48k, wet_centered, quiet_peak);
-
-    let (raw_lag, raw_inv_pol, _lin_coh) = match estimate_hybrid_multiregime_alignment(
-        &dry_48k[..n],
-        wet_centered,
-        48_000,
-        1_024,
-        None,
-        false,
-    ) {
-        Ok(al) => (
-            al.total_lag_samples,
-            al.polarity_inverted,
-            al.linear_coherence,
-        ),
-        Err(_) => (0.0, false, 0.0),
-    };
-    // Keep genuine converter deadtime aligned while blocking minimum-phase cabinet/oversampler
-    // group delay from shifting causality before `t = 0`.
-    let upper = causal_gap + 1.0;
-    let (bulk_lag, inv_pol) = if raw_lag > upper {
-        let shift = (causal_gap.round().max(0.0) as usize).min(n.saturating_sub(1));
-        let mut num = 0.0_f64;
-        let mut den_d = 0.0_f64;
-        let mut den_w = 0.0_f64;
-        for t in 0..n.saturating_sub(shift) {
-            let d = f64::from(dry_48k[t]);
-            let w = f64::from(wet_centered[t + shift]);
-            num += d * w;
-            den_d += d * d;
-            den_w += w * w;
-        }
-        let denom = (den_d * den_w).sqrt();
-        let causal_inv = denom > 1.0e-12 && (num / denom) < -0.05;
-        (causal_gap, causal_inv)
-    } else {
-        (raw_lag.max(0.0), raw_inv_pol)
-    };
-    (bulk_lag, inv_pol, dc_offset)
 }
 
 fn build_inpc_and_vault_spec(
@@ -472,40 +315,6 @@ pub(crate) fn align_full_stem_and_seal_vault_with_override(
 mod tests {
     use super::super::waveforms::synthesize_a5_musical_transient_coreset;
     use super::*;
-
-    #[test]
-    fn test_steady_silent_dc_and_causal_bulk_alignment_paths() {
-        assert!(steady_silent_dc(&[0.0; 16], &[0.1; 16], 0, 16).is_none());
-        assert!(steady_silent_dc(&[0.0; 128], &[1.0e-4; 128], 0, 128).is_none());
-        let mut noisy = vec![0.1; 128];
-        noisy[127] = 0.25;
-        assert!(steady_silent_dc(&[0.0; 128], &noisy, 0, 128).is_none());
-        let dc_found = steady_silent_dc(&[0.0; 128], &[0.05; 128], 0, 128).unwrap();
-        assert!((dc_found - 0.05).abs() < 1.0e-6);
-
-        assert_eq!(
-            estimate_causal_bulk_alignment(&[0.0; 16], &[0.0; 16]),
-            (0.0, false, 0.0)
-        );
-
-        // Delayed + inverted + DC-offset signal with silent lead-in & trailing settle tail
-        let seed = [0x42u8; 256];
-        let (core, _) = synthesize_a5_musical_transient_coreset(&seed, 8_192, 1, 48_000);
-        let mut dry = vec![0.0_f32; 512];
-        dry.extend_from_slice(&core);
-        dry.resize(dry.len() + SETTLE_PAD_SAMPLES_48K, 0.0);
-
-        let delay = 24_usize;
-        let dc = 0.02_f32;
-        let mut wet = vec![dc; dry.len()];
-        for i in delay..dry.len() {
-            wet[i] = dc - 0.8 * dry[i - delay];
-        }
-        let (lag, inv, dc_est) = estimate_causal_bulk_alignment(&dry, &wet);
-        assert!((dc_est - f64::from(dc)).abs() < 1.0e-3);
-        assert!(inv);
-        assert!((lag - (delay as f64)).abs() < 2.0);
-    }
 
     #[test]
     fn test_seal_coresets_and_align_full_stem_variants() {

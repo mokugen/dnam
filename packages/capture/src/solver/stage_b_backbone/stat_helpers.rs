@@ -6,6 +6,9 @@
 use std::collections::BTreeSet;
 
 use dnam_engine::schema::DnamError;
+use dnam_train::solver::vector_fit::{
+    ErbSpectrum2048, NUM_ERB_VF_BINS, estimate_erb_bla_spectrum_with_framing, hz_to_erb,
+};
 use dnam_train::{
     BlaStimulusFraming, BlockTriangularStatPayload, CORE_PDC_LIVE_2X, ConstructiveBoosterConfig,
     SonaV5EvalConfig, SonaV5ModelF64, TrainRunner, contract_v5_stat_from_basis,
@@ -26,6 +29,7 @@ use crate::solver::progress::telemetry::{
 };
 use crate::solver::progress::{TrainerProgressHandle, TrainingPhase};
 use crate::solver::{SolverQualityMode, canonical_eval_warmup};
+use crate::stimulus::fft::{Complex64, fft_radix2_in_place};
 use crate::stimulus::pipeline::schoukens::{
     SCHOUKENS_R1_PERIOD_SAMPLES, build_odd_random_multisine_plan,
 };
@@ -113,6 +117,243 @@ pub(crate) fn build_bla_stimulus_framing_from_manifest(
         sample_range,
         excited_bins: Some(excited_bins),
     })
+}
+
+fn recompute_erb_quadrature_weights(freqs_hz: &[f64], coh: &[f64]) -> Vec<f64> {
+    let m = freqs_hz.len().min(coh.len());
+    if m < 2 {
+        return vec![1.0_f64; m];
+    }
+    let erbs: Vec<f64> = freqs_hz[..m].iter().map(|&f| hz_to_erb(f)).collect();
+    let mut d_erb = vec![1.0_f64; m];
+    d_erb[0] = (erbs[1] - erbs[0]).max(1.0e-6);
+    d_erb[m - 1] = (erbs[m - 1] - erbs[m - 2]).max(1.0e-6);
+    for i in 1..(m - 1) {
+        d_erb[i] = (0.5 * (erbs[i + 1] - erbs[i - 1])).max(1.0e-6);
+    }
+    let mean_de = d_erb.iter().sum::<f64>() / (m as f64);
+    let inv_mean = 1.0 / mean_de.max(1.0e-12);
+    (0..m)
+        .map(|i| (coh[i].clamp(1.0e-4, 1.0) * d_erb[i] * inv_mean).clamp(1.0e-4, 4.0))
+        .collect()
+}
+
+fn compute_chirp_dft_spectra(
+    dry_lr: &[[f32; 2]],
+    wet_lr: &[[f32; 2]],
+    mono_out: bool,
+    dual_in: bool,
+    r3_s: usize,
+    mono_len: usize,
+) -> (
+    Vec<Complex64>,
+    Vec<Complex64>,
+    Vec<Complex64>,
+    Vec<Complex64>,
+) {
+    let n_fft = SCHOUKENS_R1_PERIOD_SAMPLES;
+    let taper_len = 32_usize.min(mono_len / 16).max(1);
+    let taper_start = mono_len - taper_len;
+    let (dl, dr, tl, tr) = build_stereo_buffers(
+        &dry_lr[r3_s..],
+        &wet_lr[r3_s..],
+        mono_out,
+        dual_in,
+        mono_len,
+    );
+    let mut ul = vec![Complex64::default(); n_fft];
+    let mut ur = vec![Complex64::default(); n_fft];
+    let mut yl = vec![Complex64::default(); n_fft];
+    let mut yr = vec![Complex64::default(); n_fft];
+    for i in 0..mono_len {
+        let w = if i >= taper_start {
+            let rem = (mono_len - 1 - i) as f64 / (taper_len as f64);
+            0.5 * (1.0 - (core::f64::consts::PI * rem).cos())
+        } else {
+            1.0
+        };
+        ul[i] = Complex64::new(dl[i] * w, 0.0);
+        ur[i] = Complex64::new(dr[i] * w, 0.0);
+        yl[i] = Complex64::new(tl[i] * w, 0.0);
+        yr[i] = Complex64::new(tr[i] * w, 0.0);
+    }
+    fft_radix2_in_place(&mut ul, false);
+    fft_radix2_in_place(&mut ur, false);
+    fft_radix2_in_place(&mut yl, false);
+    fft_radix2_in_place(&mut yr, false);
+    (ul, ur, yl, yr)
+}
+
+/// Fills `Law 0.C` mains-hum exclusion notches (`> 4.5 * df` gaps in `Regime 1`) and the
+/// `[20.0..20.6 kHz]` ultrasonic converter guard band using the zero-initial-state `Regime 3`
+/// monophonic logarithmic chirp (`Law 0.E`) whenever boundary transfer agreement confirms
+/// consistent single-port/diagonal linear transfer (`err_sq <= 0.15 * ref_sq`).
+fn augment_bla_spec_with_regime3_chirp(
+    spec: &mut ErbSpectrum2048,
+    manifest: &DnamProjManifest,
+    dry_lr: &[[f32; 2]],
+    wet_lr: &[[f32; 2]],
+    active_samples: usize,
+) {
+    let mono_out = manifest.base.io_config.output_mode == "mono";
+    let dual_in = manifest.base.io_config.inputs >= 2;
+    let Some(star) = manifest
+        .stems_registry
+        .iter()
+        .find(|s| s.enabled && s.is_star_center)
+        .or_else(|| manifest.stems_registry.iter().find(|s| s.enabled))
+    else {
+        return;
+    };
+    let Some(ep) = star.extracted_physics.as_ref() else {
+        return;
+    };
+    let o = ep.coreset_regime_offsets;
+    let r3_s = o[2] as usize;
+    let r3_e = (o[3] as usize)
+        .min(active_samples)
+        .min(dry_lr.len())
+        .min(wet_lr.len());
+    let r3_len = r3_e.saturating_sub(r3_s);
+    if r3_len < 4_096 {
+        return;
+    }
+    let n_fft = SCHOUKENS_R1_PERIOD_SAMPLES;
+    let half = n_fft / 2;
+    let mono_len = ((r3_len * 55) / 100).min(n_fft);
+    if mono_len < 4_096 {
+        return;
+    }
+
+    let (ul, ur, yl, yr) =
+        compute_chirp_dft_spectra(dry_lr, wet_lr, mono_out, dual_in, r3_s, mono_len);
+    let max_u_sq = (1..half)
+        .map(|k| ul[k].norm_sqr().min(ur[k].norm_sqr()))
+        .fold(0.0_f64, f64::max);
+    if max_u_sq <= 1.0e-18 {
+        return;
+    }
+    let min_u_sq = max_u_sq * 1.0e-4;
+    let ridge = (max_u_sq * 1.0e-10).max(1.0e-18);
+    let eval_bin = |k: usize| -> Option<([f64; 2], [f64; 2])> {
+        let pl = ul[k].norm_sqr();
+        let pr = ur[k].norm_sqr();
+        if k == 0 || k >= half || pl < min_u_sq || pr < min_u_sq {
+            return None;
+        }
+        let dl = pl + ridge;
+        let dr = pr + ridge;
+        let hl = [
+            (yl[k].re * ul[k].re + yl[k].im * ul[k].im) / dl,
+            (yl[k].im * ul[k].re - yl[k].re * ul[k].im) / dl,
+        ];
+        let hr = [
+            (yr[k].re * ur[k].re + yr[k].im * ur[k].im) / dr,
+            (yr[k].im * ur[k].re - yr[k].re * ur[k].im) / dr,
+        ];
+        Some((hl, hr))
+    };
+
+    let df = spec.sample_rate_hz / (n_fft as f64);
+    let mut err_sq = 0.0_f64;
+    let mut ref_sq = 0.0_f64;
+    let mut cmp_cnt = 0_usize;
+    for (i, &f_hz) in spec.freqs_hz.iter().enumerate() {
+        if !(75.0..=900.0).contains(&f_hz) {
+            continue;
+        }
+        let k = (f_hz / df).round() as usize;
+        if let Some((hl, hr)) = eval_bin(k) {
+            let dl0 = hl[0] - spec.h_l[i][0];
+            let dl1 = hl[1] - spec.h_l[i][1];
+            let dr0 = hr[0] - spec.h_r[i][0];
+            let dr1 = hr[1] - spec.h_r[i][1];
+            err_sq += dl0 * dl0 + dl1 * dl1 + dr0 * dr0 + dr1 * dr1;
+            ref_sq += spec.h_l[i][0] * spec.h_l[i][0]
+                + spec.h_l[i][1] * spec.h_l[i][1]
+                + spec.h_r[i][0] * spec.h_r[i][0]
+                + spec.h_r[i][1] * spec.h_r[i][1];
+            cmp_cnt += 1;
+        }
+    }
+    if cmp_cnt < 8 || ref_sq <= 1.0e-18 || err_sq > 0.15 * ref_sq {
+        return;
+    }
+
+    let mut entries: Vec<(f64, [f64; 2], [f64; 2], f64)> = (0..spec.freqs_hz.len())
+        .map(|i| (spec.freqs_hz[i], spec.h_l[i], spec.h_r[i], 1.0_f64))
+        .collect();
+    let gap_min_hz = 4.5 * df;
+    for w in spec.freqs_hz.windows(2) {
+        if w[1] - w[0] <= gap_min_hz {
+            continue;
+        }
+        let mut k_lo = ((w[0] / df).ceil() as usize) + 1;
+        if k_lo.is_multiple_of(2) {
+            k_lo += 1;
+        }
+        let k_hi = ((w[1] / df).floor() as usize).saturating_sub(1);
+        let mut k = k_lo;
+        while k <= k_hi {
+            if let Some((hl, hr)) = eval_bin(k) {
+                entries.push(((k as f64) * df, hl, hr, 0.95));
+            }
+            k += 2;
+        }
+    }
+    let last_hz = spec.freqs_hz.last().copied().unwrap_or(0.0);
+    let mut k_hf = (((last_hz / df).ceil() as usize) + 2) | 1;
+    let k_hf_max = ((20_600.0 / df).floor() as usize).min(half.saturating_sub(2));
+    while k_hf <= k_hf_max {
+        if let Some((hl, hr)) = eval_bin(k_hf) {
+            entries.push(((k_hf as f64) * df, hl, hr, 0.90));
+        }
+        k_hf += 6;
+    }
+
+    entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let coh: Vec<f64> = entries.iter().map(|e| e.3).collect();
+    spec.freqs_hz = entries.iter().map(|e| e.0).collect();
+    spec.h_l = entries.iter().map(|e| e.1).collect();
+    spec.h_r = entries.iter().map(|e| e.2).collect();
+    spec.weights = recompute_erb_quadrature_weights(&spec.freqs_hz, &coh);
+}
+
+/// Estimates the Pass-1 [`ErbSpectrum2048`] from `Regime 1` periodic multisine framing and fuses
+/// `Regime 3` monophonic chirp bins (`Law 0.E`) across `Law 0.C` mains-hum exclusion notches and
+/// the `[20.0..20.6 kHz]` ultrasonic transition band when coherent.
+pub(super) fn build_precomputed_bla_spectrum(
+    manifest: &DnamProjManifest,
+    dry_lr: &[[f32; 2]],
+    wet_lr: &[[f32; 2]],
+    active_samples: usize,
+    framing: &BlaStimulusFraming,
+) -> Option<ErbSpectrum2048> {
+    let mono_out = manifest.base.io_config.output_mode == "mono";
+    let dual_in = manifest.base.io_config.inputs >= 2;
+    let sr_hz = f64::from(manifest.base.sample_rate_train_hz.max(8_000));
+    let bla_end = framing
+        .sample_range
+        .map_or(active_samples, |(_, e)| e.min(active_samples))
+        .min(dry_lr.len())
+        .min(wet_lr.len());
+    if bla_end < 64 {
+        return None;
+    }
+    let (bla_dl, bla_dr, bla_tl, bla_tr) =
+        build_stereo_buffers(dry_lr, wet_lr, mono_out, dual_in, bla_end);
+    let mut pre_spec = estimate_erb_bla_spectrum_with_framing(
+        &bla_dl,
+        &bla_dr,
+        &bla_tl,
+        &bla_tr,
+        sr_hz,
+        NUM_ERB_VF_BINS,
+        Some(framing),
+    )
+    .ok()?;
+    augment_bla_spec_with_regime3_chirp(&mut pre_spec, manifest, dry_lr, wet_lr, active_samples);
+    Some(pre_spec)
 }
 
 /// Shifts a zero-latency aligned target waveform right by `pdc` samples so `target_pdc[n]`
@@ -263,6 +504,15 @@ pub(super) fn select_booster_config(
             cfg.tier_lbfgs_steps = 16;
             cfg.ste_polish_steps = 4;
             cfg.candidates_per_tier = 4;
+        }
+        SolverQualityMode::ThresholdStop {
+            max_polish_iters: 0,
+            ..
+        } => {
+            cfg.lite_lbfgs_steps = 2;
+            cfg.tier_lbfgs_steps = 1;
+            cfg.ste_polish_steps = 1;
+            cfg.candidates_per_tier = 1;
         }
         SolverQualityMode::ThresholdStop {
             max_polish_iters, ..

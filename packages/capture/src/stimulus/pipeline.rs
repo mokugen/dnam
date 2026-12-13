@@ -428,7 +428,9 @@ mod tests {
         assert!(!rep.runtime_dnam_bytes.is_empty());
     }
 
-    fn run_parametric_drive_capture_fixture() -> (
+    fn run_parametric_drive_capture_fixture(
+        full_convergence: bool,
+    ) -> (
         f64,
         f64,
         bool,
@@ -526,10 +528,11 @@ mod tests {
         let opts = AdaptiveTrainingOptions {
             max_frames_per_stem: 6,
             coreset_frames_48k: crate::CORESET_FP32_MIN_FRAMES_PER_STEM,
+            prefer_mode_b: !full_convergence,
             run_live_null_test: false,
             quality_mode: SolverQualityMode::ThresholdStop {
                 target_slack_milli_db: 0,
-                max_polish_iters: 1,
+                max_polish_iters: usize::from(full_convergence),
             },
             backend_preference: ComputeBackendPreference::Cpu,
             ..Default::default()
@@ -572,7 +575,12 @@ mod tests {
         let inpc = view.chunk_slice(ProjChunkKind::Inpc, inpc_id).unwrap();
         let inpc_cap = verify_proj_inpc_capsule(inpc).unwrap();
         let (inpc_l, _) = crate::proj::capsules::decode_proj_inpc_f32(&inpc_cap);
-        let n_eval = inpc_l.len().min(wet_star.len());
+        let n_eval_full = inpc_l.len().min(wet_star.len());
+        let n_eval = if full_convergence {
+            n_eval_full
+        } else {
+            n_eval_full.min(8_192)
+        };
         let dry_f64: Vec<f64> = inpc_l[..n_eval].iter().copied().map(f64::from).collect();
         let wet_f64: Vec<f64> = wet_star[..n_eval].iter().copied().map(f64::from).collect();
         let dbin_view = dnam_vm::bin::DnamBinView::parse(dbin).unwrap();
@@ -608,7 +616,8 @@ mod tests {
         let sum_u = cache
             .eval_fast_cert_cached(&pred_f64[w..], &pred_f64[w..])
             .unwrap();
-        // Evaluate Stage C with fast_mode = false on Mono1To1 dry_lr ([x, x]) so point_gn runs full 32 iters.
+        // Evaluate Stage C with fast_mode = false on Mono1To1 dry_lr ([x, x]) so point_gn runs
+        // full 32 iters (stationary Mode-B stops keep default test < 20 s; full 96k MODE_A_SWEEP is #[ignore]).
         let mut dbin_sc = dbin.to_vec();
         crate::solver::stage_c_knobs::clear_dnam_bin_control_bus_state(&mut dbin_sc).unwrap();
         let inpc_lr: Vec<[f32; 2]> = inpc_l.iter().map(|&x| [x, x]).collect();
@@ -618,6 +627,7 @@ mod tests {
             &stmc_map,
             &inpc_lr,
             crate::solver::stage_c_knobs::StageCKnobsOptions {
+                active_frames_hint: if full_convergence { 0 } else { 2_048 },
                 fast_mode: false,
                 ..Default::default()
             },
@@ -676,7 +686,8 @@ mod tests {
 
     #[test]
     fn test_train_adaptive_target_parametric_drive_and_voicing_switch_lpf_convergence() {
-        let (lag, ppm, has_active_readout, sum_u, sum_sw) = run_parametric_drive_capture_fixture();
+        let (lag, ppm, has_active_readout, sum_u, sum_sw) =
+            run_parametric_drive_capture_fixture(false);
         assert!(
             lag.abs() < 0.25
                 && ppm.abs() < 0.5
@@ -686,6 +697,23 @@ mod tests {
                 && sum_sw.phase_lock_db < -16.0
                 && sum_sw.tone_ltas_db < 2.0,
             "parametric capture diagnostic: lag={lag}, ppm={ppm}, sum_u={sum_u:?}, sum_sw={sum_sw:?}",
+        );
+    }
+
+    #[test]
+    #[ignore = "full-span 96k MODE_A_SWEEP Stage C convergence check; run via cargo test -p dnam-capture --lib -- --ignored"]
+    fn test_train_adaptive_target_parametric_drive_and_voicing_switch_lpf_full_convergence() {
+        let (lag, ppm, has_active_readout, sum_u, sum_sw) =
+            run_parametric_drive_capture_fixture(true);
+        assert!(
+            lag.abs() < 0.25
+                && ppm.abs() < 0.5
+                && has_active_readout
+                && sum_u.phase_lock_db < -20.0
+                && sum_u.tone_ltas_db < 1.5
+                && sum_sw.phase_lock_db < -16.0
+                && sum_sw.tone_ltas_db < 2.0,
+            "full parametric capture diagnostic: lag={lag}, ppm={ppm}, sum_u={sum_u:?}, sum_sw={sum_sw:?}",
         );
     }
 }

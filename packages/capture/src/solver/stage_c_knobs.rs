@@ -147,6 +147,15 @@ pub(crate) fn solve_stage_c_knobs_with_options(
     }
 
     let mut model = decode_dnam_bin_to_v5_model(dnam_bin).map_err(map_stage_err)?;
+    if options.clear_dynamic_w_ctrl {
+        for st in &mut model.strips {
+            st.z_stage_l_g = [[0.0; 4]; 5];
+            st.z_stage_l_k = [[0.0; 4]; 5];
+            st.z_stage_s_drive = [[0.0; 4]; 4];
+            st.z_stage_d_bias = [[0.0; 4]; 4];
+            st.w_ro_head = [[[0.0; 24]; 2]; 8];
+        }
+    }
     let _ = apply_extracted_lfo_physics_to_control_bus(manifest, &mut model.control_bus);
     let compiled_descs = manifest.base.compile_clamp_descriptors()?;
     model.controls = compiled_descs.iter().map(|d| d.to_wire()).collect();
@@ -297,17 +306,24 @@ pub(crate) fn solve_stage_c_knobs_with_options(
     let active_tier_for_gra = {
         let strip_active = |s: usize| -> bool {
             let st = &model.strips[s];
-            st.w_in_mid.iter().any(|&v| v.abs() > 1.0e-7)
+            (st.w_in_mid.iter().any(|&v| v.abs() > 1.0e-7)
+                || st.w_in_side.iter().any(|&v| v.abs() > 1.0e-7))
                 && (st.w_ro_lr[0].iter().any(|&v| v.abs() > 1.0e-7)
                     || st.w_ro_lr[1].iter().any(|&v| v.abs() > 1.0e-7))
         };
         let quad_active =
             |q: usize| -> bool { dnam_train::is_op_t_quad_active(&model.transport_quads[q]) };
-        if (4..8).any(strip_active) || (2..4).any(quad_active) {
+        let modal_active = |range: core::ops::Range<usize>| -> bool {
+            model.l_modal[range].iter().any(|m| {
+                m.b_gamma.abs() > 1.0e-7
+                    && (m.w_lp_l.abs() + m.w_lp_r.abs() + m.w_bp_l.abs() + m.w_bp_r.abs()) > 1.0e-7
+            })
+        };
+        if (4..8).any(strip_active) || (2..4).any(quad_active) || modal_active(24..32) {
             Tier::Ultra
-        } else if (2..4).any(strip_active) || quad_active(1) {
+        } else if (2..4).any(strip_active) || quad_active(1) || modal_active(16..24) {
             Tier::Pro
-        } else if strip_active(1) {
+        } else if strip_active(1) || modal_active(8..16) {
             Tier::Full
         } else {
             Tier::Lite

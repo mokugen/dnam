@@ -19,11 +19,10 @@ pub use contrastive_stems::ContrastiveStemAudio;
 use dnam_engine::schema::DnamError;
 use dnam_train::perceptual::UattRepeatabilityBaseline;
 use dnam_train::{
-    AnchorCoTrainConfig, BlaStimulusFraming, GraControlStem, NUM_ERB_VF_BINS, SonaV5EvalConfig,
+    AnchorCoTrainConfig, BlaStimulusFraming, GraControlStem, SonaV5EvalConfig,
     apply_block_triangular_stat_to_model, contract_v5_stat_from_basis, decode_dnam_bin_to_v5_model,
-    estimate_erb_bla_spectrum_with_framing, extract_v5_basis_matrix_1x,
-    filter_basis_by_node2_acoustic, run_anchor_co_training, run_constructive_strip_booster,
-    uplo_u_packed_len,
+    extract_v5_basis_matrix_1x, filter_basis_by_node2_acoustic, run_anchor_co_training,
+    run_constructive_strip_booster, uplo_u_packed_len,
 };
 use dnam_vm::SonaVm;
 use dnam_vm::Tier;
@@ -38,9 +37,9 @@ pub(crate) use stat_helpers::{
     shift_target_right_by_pdc as shift_v5_target_by_pdc,
 };
 use stat_helpers::{
-    TRAIN_CORE_PDC_LIVE_2X, build_stereo_buffers, elapsed_ms_since, emit_stage_b_milestone,
-    map_stage_err, now_ms_token, payload_to_ultra_stat_triple, select_booster_config,
-    shift_target_right_by_pdc, validate_ultra_dnam_bin,
+    TRAIN_CORE_PDC_LIVE_2X, build_precomputed_bla_spectrum, build_stereo_buffers, elapsed_ms_since,
+    emit_stage_b_milestone, map_stage_err, now_ms_token, payload_to_ultra_stat_triple,
+    select_booster_config, shift_target_right_by_pdc, validate_ultra_dnam_bin,
 };
 pub use stat_helpers::{compute_v3_stat_chunk_bytes, serialize_v3_stat_chunk_ultra};
 
@@ -342,13 +341,22 @@ pub fn solve_stage_b_backbone_with_pass1(
         crate::solver::resolve_eval_active_len(manifest, dry_lr, Some(wet_lr), active_samples);
     let runner = config.backend_preference.resolve_runner()?;
     let sr_hz = f64::from(manifest.base.sample_rate_train_hz.max(8_000));
+    let zero_polish_stop = matches!(
+        config.quality_mode,
+        SolverQualityMode::ThresholdStop {
+            max_polish_iters: 0,
+            ..
+        }
+    );
     let fast_threshold_stop = matches!(
         config.quality_mode,
         SolverQualityMode::ThresholdStop {
             max_polish_iters, ..
         } if max_polish_iters <= 1
     );
-    let fit_samples = if fast_threshold_stop {
+    let fit_samples = if zero_polish_stop {
+        active_samples.min(3_072)
+    } else if fast_threshold_stop {
         active_samples.min(12_288)
     } else {
         active_samples.min(48_000)
@@ -447,28 +455,22 @@ pub fn solve_stage_b_backbone_with_pass1(
             !mono_out,
             mean_gamma,
         );
+        if !manifest.base.controls_schema.is_empty()
+            && let Ok(descs) = manifest.base.compile_clamp_descriptors()
+        {
+            booster_cfg.controls = descs.iter().map(|d| d.to_wire()).collect();
+        }
         if let Some(ref framing) = bla_framing {
-            let bla_end = framing
-                .sample_range
-                .map_or(active_samples, |(_, e)| e.min(active_samples))
-                .min(dry_lr.len())
-                .min(wet_lr.len());
-            if bla_end >= 64 {
-                let (bla_dl, bla_dr, bla_tl, bla_tr) =
-                    build_stereo_buffers(dry_lr, wet_lr, mono_out, dual_in, bla_end);
-                if let Ok(pre_spec) = estimate_erb_bla_spectrum_with_framing(
-                    &bla_dl,
-                    &bla_dr,
-                    &bla_tl,
-                    &bla_tr,
-                    sr_hz,
-                    NUM_ERB_VF_BINS,
-                    Some(framing),
-                ) {
-                    booster_cfg.precomputed_bla_spec = Some(pre_spec);
-                }
-            }
+            booster_cfg.precomputed_bla_spec =
+                build_precomputed_bla_spectrum(manifest, dry_lr, wet_lr, active_samples, framing);
             booster_cfg.bla_framing = Some(framing.clone());
+        }
+        if !zero_polish_stop && eval_len >= 512 {
+            let (cl, cr, ctl_phys, ctr_phys) =
+                build_stereo_buffers(dry_lr, wet_lr, mono_out, dual_in, eval_len);
+            let ctl = shift_target_right_by_pdc(&ctl_phys, TRAIN_CORE_PDC_LIVE_2X);
+            let ctr = shift_target_right_by_pdc(&ctr_phys, TRAIN_CORE_PDC_LIVE_2X);
+            booster_cfg.cert_coreset_audio = Some(Box::new([cl, cr, ctl, ctr]));
         }
         if let Some(ref seed) = precomputed_pass1 {
             emit_stage_b_milestone(progress, &seed.model, dry_lr, &mut anchor, 180, 1);
@@ -551,7 +553,13 @@ pub fn solve_stage_b_backbone_with_pass1(
                     sample_rate_hz: sr_hz,
                     oversample_factor: 2,
                     is_stereo: !mono_out,
-                    steps: if fast_threshold_stop { 12 } else { 20 },
+                    steps: if zero_polish_stop {
+                        4
+                    } else if fast_threshold_stop {
+                        12
+                    } else {
+                        20
+                    },
                     lr: 4.0e-2,
                     ..AnchorCoTrainConfig::default()
                 };

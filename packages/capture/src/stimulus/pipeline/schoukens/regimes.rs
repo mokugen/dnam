@@ -456,20 +456,41 @@ pub fn synthesize_regime2_staircase_and_gaps(len: usize) -> Vec<f32> {
     out
 }
 
+/// Lower frequency bound (`26.0 Hz`) for `Regime 3` monophonic logarithmic chirp (`Law 0.E`),
+/// starting below the lowest `Law 0.C` mains-hum exclusion notch (`36.5 Hz`) so all masked LF bins
+/// are swept at settled amplitude after the `64`-sample Hann onset ramp.
+const REGIME3_MONO_CHIRP_F0_HZ: f64 = 26.0;
+
+/// Upper frequency ceiling (`22,000.0 Hz`) for `Regime 3` monophonic logarithmic chirp (`Law 0.E`),
+/// sweeping smoothly past `Regime 1`'s `19,995.1 Hz` ceiling across the converter transition band.
+const REGIME3_MONO_CHIRP_F1_HZ: f64 = 22_000.0;
+
+const _: () = assert!(
+    REGIME3_MONO_CHIRP_F0_HZ >= 20.0
+        && REGIME3_MONO_CHIRP_F0_HZ < 35.0
+        && REGIME3_MONO_CHIRP_F1_HZ > 20_000.0
+        && REGIME3_MONO_CHIRP_F1_HZ < 24_000.0
+);
+
 fn synth_mono_log_chirp(dst: &mut [f32], sr: f64) {
     let n = dst.len();
     if n < 2 {
         return;
     }
-    let f0 = 55.0_f64;
-    let f1 = 16_000.0_f64;
+    // Reserve a 640-sample (13.3 ms @ 48 kHz) zero ring-out guard before Part B IMD begins so
+    // high-frequency (18..22 kHz) cabinet & early-reflection tails settle without DFT truncation.
+    let ringout = if n >= 2_048 { 640 } else { 0 };
+    let chirp_n = n - ringout;
+    dst[chirp_n..].fill(0.0);
+    let f0 = REGIME3_MONO_CHIRP_F0_HZ;
+    let f1 = REGIME3_MONO_CHIRP_F1_HZ;
     let ln_r = (f1 / f0).ln();
-    let dur = (n as f64) / sr;
+    let dur = (chirp_n as f64) / sr;
     let mono_amp = 0.65 * ADC_PEAK_GOVERNOR_FS;
-    for (i, slot) in dst.iter_mut().enumerate() {
+    for (i, slot) in dst[..chirp_n].iter_mut().enumerate() {
         let t = (i as f64) / sr;
         let phase = TAU * f0 * dur * ((t / dur * ln_r).exp() - 1.0) / ln_r;
-        *slot = (mono_amp * hann_fade(i, n, 64) * phase.sin()) as f32;
+        *slot = (mono_amp * hann_fade(i, chirp_n, 64) * phase.sin()) as f32;
     }
 }
 
@@ -503,7 +524,7 @@ fn synth_imd_tritone_sweep(dst: &mut [f32], sr: f64) {
     }
 }
 
-/// Synthesizes `Regime 3`: gapless monophonic log chirp (`55 Hz -> 16 kHz`, `Law 0.E`) + chromatic/tritone IMD sweep.
+/// Synthesizes `Regime 3`: gapless monophonic log chirp (`26 Hz -> 22 kHz`, `Law 0.E`) + chromatic/tritone IMD sweep.
 #[must_use]
 pub fn synthesize_regime3_chirp_and_imd(len: usize) -> Vec<f32> {
     if len == 0 {
@@ -513,9 +534,9 @@ pub fn synthesize_regime3_chirp_and_imd(len: usize) -> Vec<f32> {
     let split = ((len * 55) / 100).max(16).min(len);
     let mut out = vec![0.0_f32; len];
 
-    // Part A [0..split): pure monophonic log chirp (`55 Hz -> 16,000 Hz`, zero polyphonic beating).
+    // Part A [0..split): pure monophonic log chirp (`26 Hz -> 22,000 Hz`, zero polyphonic beating).
     // For Tier-1 SPCM, pack contiguous 2.5s / 2.0s / extended full-band sub-sweeps so condensation
-    // preserves the entire 55 Hz -> 16 kHz decade span.
+    // preserves the entire 26 Hz -> 22 kHz span across Law 0.C mains notches and > 20 kHz roll-off.
     if len == SCHOUKENS_SPCM_R3_LEN {
         let a0 = SCHOUKENS_R3_25S_MONO_LEN;
         let a1 = a0 + SCHOUKENS_R3_20S_MONO_LEN;
