@@ -20,6 +20,8 @@ mod chacha20;
 #[forbid(unsafe_code)]
 pub mod fingerprint;
 #[forbid(unsafe_code)]
+pub mod pqc;
+#[forbid(unsafe_code)]
 pub mod preview_guard;
 #[forbid(unsafe_code)]
 pub mod preview_synth;

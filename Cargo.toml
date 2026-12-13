@@ -29,6 +29,12 @@ x25519-dalek = { version = "2.0", default-features = false, features = ["static_
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 hkdf = { version = "0.12", default-features = false }
 sha2 = { version = "0.10", default-features = false }
+sha3 = { version = "0.12", default-features = false, features = ["alloc", "zeroize"] }
+shake = { version = "0.1", default-features = false, features = ["alloc", "zeroize"] }
+ml-kem = { version = "0.3", default-features = false, features = ["alloc", "zeroize"] }
+ml-dsa = { version = "0.1", default-features = false, features = ["alloc", "zeroize"] }
+slh-dsa = { version = "0.2", default-features = false, features = ["zeroize"] }
+p384 = { version = "0.14", default-features = false, features = ["alloc", "arithmetic", "ecdsa", "ecdh"] }
 zeroize = { version = "1.8", default-features = false, features = ["alloc", "derive"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
 criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
@@ -116,6 +122,33 @@ opt-level = 3
 [profile.test.package.dnam-capture]
 opt-level = 3
 
+[profile.test.package.slh-dsa]
+opt-level = 3
+
+[profile.test.package.ml-dsa]
+opt-level = 3
+
+[profile.test.package.ml-kem]
+opt-level = 3
+
+[profile.test.package.p384]
+opt-level = 3
+
+[profile.test.package.sha3]
+opt-level = 3
+
+[profile.test.package.shake]
+opt-level = 3
+
+[profile.test.package.keccak]
+opt-level = 3
+
+[profile.test.package.sha2]
+opt-level = 3
+
+[profile.test.package.chacha20poly1305]
+opt-level = 3
+
 [profile.cov]
 inherits = "dev"
 opt-level = 2
@@ -140,6 +173,33 @@ opt-level = 3
 opt-level = 3
 
 [profile.cov.package.dnam-capture]
+opt-level = 3
+
+[profile.cov.package.slh-dsa]
+opt-level = 3
+
+[profile.cov.package.ml-dsa]
+opt-level = 3
+
+[profile.cov.package.ml-kem]
+opt-level = 3
+
+[profile.cov.package.p384]
+opt-level = 3
+
+[profile.cov.package.sha3]
+opt-level = 3
+
+[profile.cov.package.shake]
+opt-level = 3
+
+[profile.cov.package.keccak]
+opt-level = 3
+
+[profile.cov.package.sha2]
+opt-level = 3
+
+[profile.cov.package.chacha20poly1305]
 opt-level = 3
 
 [profile.release]
