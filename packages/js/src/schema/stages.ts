@@ -1,5 +1,5 @@
 /**
- * SONA v4.0 Control-Bus, Modal Convolver, Linear Readout, Transport, Delay History, and Tensor
+ * SONA v5.0 Control-Bus, Modal Convolver, Linear Readout, Transport, Delay History, and Tensor
  * Directory interfaces (`ref[sdk.ts.schema.camel-case-codec-parity]`).
  *
  * Zero runtime JS dependencies; validated by native Rust `serde` (`dnam_engine::schema`).
@@ -8,7 +8,7 @@
  */
 
 /**
- * Control-Bus v4 (`GRA`) configuration (`header.controlBus`).
+ * Control-Bus (`GRA(u)`) configuration (`header.controlBus`).
  */
 export interface ControlBusConfig {
   readonly envelopes: number;

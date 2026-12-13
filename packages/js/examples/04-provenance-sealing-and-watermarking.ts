@@ -1,5 +1,6 @@
 /**
- * Example 04 — Provenance Signing, Dual-Mechanism Buyer Watermarking & `.dnam-seal` Envelopes.
+ * Example 04 — Suite-Agile PQC Provenance Signing, Dual-Mechanism Buyer Watermarking &
+ * `.dnam-seal` Envelopes (`ADR-0031`).
  *
  * Run via:
  *   node packages/js/examples/04-provenance-sealing-and-watermarking.ts
@@ -9,19 +10,20 @@ import { Model } from "../dist/node.js";
 import {
   applyGaugeWatermark,
   applyTardosWatermark,
-  ed25519PublicKey,
+  compositePublicKey,
   extractStructuralHash,
   generateTardosCode,
   hexToBytes,
+  hybridKemPublicKey,
   scoreTardosWatermark,
   seal,
   signCreatorHeader,
   signDeviceCertificate,
   signMarketplaceReceipt,
+  slhDsa192sPublicKey,
   structuralCosineSimilarity,
   unseal,
   verify,
-  x25519PublicKey,
 } from "../dist/provenance/index.js";
 
 using baseModel = Model.reference();
@@ -30,7 +32,7 @@ const mktSeed = new Uint8Array(32).fill(0x22);
 const oemSeed = new Uint8Array(32).fill(0x33);
 const deviceSecret = new Uint8Array(32).fill(0x44);
 
-// 1. Creator Ed25519 signature
+// 1. Creator RFC 10073 MLDSA87-ECDSA-P384-SHA384 composite signature
 const creatorHdr = signCreatorHeader({
   header: baseModel.header,
   masterArena: baseModel.arenaBytes,
@@ -38,7 +40,7 @@ const creatorHdr = signCreatorHeader({
   signerId: "did:web:dnam.audio:creators:studio-a",
 });
 
-// 2. Dual-mechanism buyer watermark (Stage 0 Gauge + Stage II Tardos)
+// 2. Dual-mechanism buyer watermark (Isometric Gauge + Coupled Tardos-7680)
 const gaugeArena = applyGaugeWatermark({
   arenaBytes: baseModel.arenaBytes,
   kappa32: new Float32Array(32).fill(1.0),
@@ -68,6 +70,7 @@ console.log(
 );
 
 // 3. Marketplace receipt & hardware .dnam-seal (DNSL) envelope
+const mktPubkeyHex = compositePublicKey(mktSeed);
 const mktHdr = signMarketplaceReceipt({
   header: creatorHdr,
   buyerArena,
@@ -80,7 +83,7 @@ const mktHdr = signMarketplaceReceipt({
 });
 using mktModel = Model.build(mktHdr, buyerArena, {
   hasSignatures: true,
-  trustedMarketplacePubkeyHex: ed25519PublicKey(mktSeed),
+  trustedMarketplacePubkeyHex: mktPubkeyHex,
 });
 
 const deviceIdHash = "aa".repeat(16);
@@ -89,11 +92,11 @@ const cert = signDeviceCertificate({
   oemVendor: "darkglass",
   modelCode: "anagram_rk3582",
   deviceIdHash,
-  pubkeyX25519: hexToBytes(x25519PublicKey(deviceSecret)),
+  recipientPubkey: hexToBytes(hybridKemPublicKey(deviceSecret)),
 });
 const sealedBytes = seal(mktModel, {
   recipientCertificates: [cert],
-  trustedOemPubkeysHex: { darkglass: ed25519PublicKey(oemSeed) },
+  trustedOemPubkeysHex: { darkglass: slhDsa192sPublicKey(oemSeed) },
   marketplaceSeed: mktSeed,
   ephemeralSecret: new Uint8Array(32).fill(0x55),
   cek: new Uint8Array(32).fill(0x66),
@@ -102,11 +105,11 @@ const sealedBytes = seal(mktModel, {
 using unsealed = unseal(sealedBytes, {
   deviceIdHash,
   deviceSecret,
-  trustedMarketplacePubkeyHex: ed25519PublicKey(mktSeed),
+  trustedMarketplacePubkeyHex: mktPubkeyHex,
 });
 console.log(
   "Unsealed hardware model verification:",
   verify(unsealed, {
-    trustedMarketplacePubkeyHex: ed25519PublicKey(mktSeed),
+    trustedMarketplacePubkeyHex: mktPubkeyHex,
   }),
 );

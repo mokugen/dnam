@@ -209,9 +209,11 @@ export interface RawNapiAddon extends NativeTestingBindings {
   immutableHeaderSha256Native(headerJson: string): string;
   sha256HexNative(data: Uint8Array): string;
   hmacSha256HexNative(key32: Uint8Array, message: Uint8Array): string;
-  ed25519PubkeyHexNative(seed32: Uint8Array): string;
-  ed25519SignHexNative(seed32: Uint8Array, message: Uint8Array): string;
-  x25519PubkeyHexNative(secret32: Uint8Array): string;
+  compositePubkeyHexNative(seed32: Uint8Array): string;
+  compositeSignHexNative(seed32: Uint8Array, message: Uint8Array): string;
+  slhDsa192SPubkeyHexNative(seed32: Uint8Array): string;
+  slhDsa192SSignHexNative(seed32: Uint8Array, message: Uint8Array): string;
+  hybridKemPubkeyHexNative(deviceSeed32: Uint8Array): string;
   buildCreatorSigningMessageNative(
     immutableHeaderSha256Hex: string,
     masterArenaSha256Hex: string,
@@ -239,15 +241,15 @@ export interface RawNapiAddon extends NativeTestingBindings {
     oemVendor: string,
     modelCode: string,
     deviceIdHash: string,
-    pubkeyX2551932: Uint8Array,
+    recipientPubkey: Uint8Array,
   ): string;
   verifyOemDeviceCertNative(certJson: string, trustedOemPubkeyHex: string): string;
-  buildOemCertV2SigningMessageNative(
+  buildOemCertV3SigningMessageNative(
     oemVendor: string,
     modelCode: string,
     deviceIdHash16: Uint8Array,
-    pubkeyX2551932: Uint8Array,
-    issuerPubkeyEd2551932: Uint8Array,
+    recipientPubkey: Uint8Array,
+    issuerPubkeySlhDsa: Uint8Array,
     assurance?: number,
     attestationPolicySha25632?: Uint8Array,
     attestationEvidenceSha25632?: Uint8Array,
@@ -258,9 +260,9 @@ export interface RawNapiAddon extends NativeTestingBindings {
     nonce12: Uint8Array,
     startBlockCounter?: number,
   ): Uint8Array;
-  wrapDeviceCekHexNative(
+  wrapDeviceCekNative(
     ephemeralSecret32: Uint8Array,
-    devicePubkey32: Uint8Array,
+    deviceRecipientPubkey: Uint8Array,
     deviceIdHash: string,
     cek32: Uint8Array,
   ): string;
@@ -279,8 +281,8 @@ export interface RawNapiAddon extends NativeTestingBindings {
     deviceSecret32?: Uint8Array,
     trustedMarketplacePubkeyHex?: string,
   ): Uint8Array;
-  encodeDau1EnvelopeNative(specJson: string): Uint8Array;
-  decodeDau1EnvelopeNative(wireBytes: Uint8Array): string;
+  encodeDau2EnvelopeNative(specJson: string): Uint8Array;
+  decodeDau2EnvelopeNative(wireBytes: Uint8Array): string;
   buildDme1HeaderNative(
     profile: number,
     recipientCount: number,
@@ -331,7 +333,7 @@ export interface RawNapiAddon extends NativeTestingBindings {
   structuralCosineSimilarityNative(a: Float64Array, b: Float64Array): number;
   deriveWatermarkSeedHexNative(
     key32: Uint8Array,
-    marketplacePubkey32: Uint8Array,
+    marketplacePubkey: Uint8Array,
     watermarkKeyId16: Uint8Array,
     creatorSignedManifestSha25632: Uint8Array,
     modelId16: Uint8Array,

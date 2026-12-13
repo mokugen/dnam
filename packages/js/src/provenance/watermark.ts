@@ -18,7 +18,7 @@ import { hexToBytes } from "./keys.js";
  */
 export interface WatermarkSeedSpec {
   readonly key32: Uint8Array | string;
-  readonly marketplacePubkey32: Uint8Array | string;
+  readonly marketplacePubkey: Uint8Array | string;
   readonly watermarkKeyId16: Uint8Array | string;
   readonly creatorSignedManifestSha25632: Uint8Array | string;
   readonly modelId16: Uint8Array | string;
@@ -129,7 +129,7 @@ export function structuralCosineSimilarity(
 export function deriveWatermarkSeed(spec: WatermarkSeedSpec): string {
   return getActiveDriver().deriveWatermarkSeedHex(
     toBytes(spec.key32),
-    toBytes(spec.marketplacePubkey32),
+    toBytes(spec.marketplacePubkey),
     toBytes(spec.watermarkKeyId16),
     toBytes(spec.creatorSignedManifestSha25632),
     toBytes(spec.modelId16),

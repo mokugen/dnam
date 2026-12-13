@@ -1,7 +1,7 @@
 /**
  * Creator header signing (`signCreatorHeader`), marketplace receipt signing
- * (`signMarketplaceReceipt`), and `OemDeviceCertificate` V1/V2 attestation
- * (`ref[sdk.ts.provenance.security-and-drm]`, `ref[sec.sig.prefix-delegation]`,
+ * (`signMarketplaceReceipt`), and `SLH-DSA-SHAKE-192s` `OemDeviceCertificate` V3 attestation
+ * (`ADR-0031`, `ref[sdk.ts.provenance.security-and-drm]`, `ref[sec.sig.prefix-delegation]`,
  * `ref[sec.drm.oem-certificate]`).
  *
  * @module
@@ -20,8 +20,8 @@ import type {
 import { hexToBytes } from "./keys.js";
 
 /**
- * Builds the canonical domain-separated `Ed25519` creator signing message
- * (`"DNAM-CREATOR-MANIFEST-V1"` over `immutable_header_sha256` and `master_arena_sha256`).
+ * Builds the canonical domain-separated RFC 10073 composite creator signing message
+ * (`"DNAM-CREATOR-MANIFEST-V2"` over `immutable_header_sha256` and `master_arena_sha256`).
  */
 export function buildCreatorSigningMessage(
   immutableHeaderSha256Hex: string,
@@ -34,7 +34,7 @@ export function buildCreatorSigningMessage(
 }
 
 /**
- * Builds the canonical `Ed25519` marketplace receipt signing message.
+ * Builds the canonical RFC 10073 composite marketplace receipt signing message.
  */
 export function buildMarketplaceSigningMessage(
   immutableHeaderSha256Hex: string,
@@ -50,9 +50,9 @@ export function buildMarketplaceSigningMessage(
 }
 
 /**
- * Signs a `ModelHeader` and `masterArena` using the creator's 32-byte `Ed25519` seed in Rust,
- * returning a new frozen `ModelHeader` with `metadata.signatures` populated
- * (`ref[sec.sig.prefix-delegation]`).
+ * Signs a `ModelHeader` and `masterArena` using the creator's 32-byte RFC 10073
+ * `MLDSA87-ECDSA-P384-SHA384` seed in Rust, returning a new frozen `ModelHeader` with
+ * `metadata.signatures` populated (`ref[sec.sig.prefix-delegation]`).
  */
 export function signCreatorHeader(options: {
   readonly header: ModelHeader | string;
@@ -89,8 +89,8 @@ export function signMarketplaceReceipt(options: {
   readonly licenseTier: string;
   readonly issuedAt?: string;
   readonly encryptionMode?: string;
+  readonly kemSuiteId?: number | null;
   readonly arenaNonce96?: string | null;
-  readonly ephemeralPubkeyX25519?: string | null;
   readonly authorizedDevices?: readonly AuthorizedDevice[];
   readonly royaltySplits?: readonly RoyaltySplit[];
   readonly includeBuyerTierPrefixes?: boolean;
@@ -108,8 +108,8 @@ export function signMarketplaceReceipt(options: {
     licenseTier: options.licenseTier,
     issuedAt: options.issuedAt ?? null,
     encryptionMode: options.encryptionMode ?? null,
+    kemSuiteId: options.kemSuiteId ?? null,
     arenaNonce96: options.arenaNonce96 ?? null,
-    ephemeralPubkeyX25519: options.ephemeralPubkeyX25519 ?? null,
     authorizedDevices: camelToWireObject(options.authorizedDevices ?? []),
     royaltySplits: camelToWireObject(options.royaltySplits ?? []),
     includeBuyerTierPrefixes: options.includeBuyerTierPrefixes ?? false,
@@ -124,21 +124,21 @@ export function signMarketplaceReceipt(options: {
 }
 
 /**
- * Signs an `OemDeviceCertificate` using the OEM vendor's 32-byte `Ed25519` factory seed
- * (`ref[sec.drm.oem-certificate]`).
+ * Signs an `OemDeviceCertificate` using the OEM vendor's 32-byte `SLH-DSA-SHAKE-192s` factory
+ * seed (`ref[sec.drm.oem-certificate]`).
  */
 export function signDeviceCertificate(options: {
   readonly oemSeed: Uint8Array | string;
   readonly oemVendor: string;
   readonly modelCode: string;
   readonly deviceIdHash: string;
-  readonly pubkeyX25519: Uint8Array | string;
+  readonly recipientPubkey: Uint8Array | string;
 }): OemDeviceCertificate {
   const seed = typeof options.oemSeed === "string" ? hexToBytes(options.oemSeed) : options.oemSeed;
   const pk =
-    typeof options.pubkeyX25519 === "string"
-      ? hexToBytes(options.pubkeyX25519)
-      : options.pubkeyX25519;
+    typeof options.recipientPubkey === "string"
+      ? hexToBytes(options.recipientPubkey)
+      : options.recipientPubkey;
   const wireJson = getActiveDriver().signOemDeviceCert(
     seed,
     options.oemVendor,
@@ -151,8 +151,9 @@ export function signDeviceCertificate(options: {
 }
 
 /**
- * Verifies an `OemDeviceCertificate` against a trusted 64-character hex OEM `Ed25519` public key,
- * returning the verified 64-character lowercase hex `pubkeyX25519`.
+ * Verifies an `OemDeviceCertificate` against a trusted `48 B` (`96`-char hex) OEM
+ * `SLH-DSA-SHAKE-192s` public key, returning the verified `1,665 B` (`3,330`-char hex)
+ * hybrid `ML-KEM-1024 + P-384` `recipientPubkey`.
  */
 export function verifyDeviceCertificate(
   certificate: OemDeviceCertificate | string,
@@ -164,26 +165,26 @@ export function verifyDeviceCertificate(
 }
 
 /**
- * Builds the domain-separated V2 OEM device certificate signing message (`"DNAM-OEM-CERT-V2"`).
+ * Builds the domain-separated V3 OEM device certificate signing message (`"DNAM-OEM-CERT-V3"`).
  */
-export function buildOemCertV2SigningMessage(options: {
+export function buildOemCertV3SigningMessage(options: {
   readonly oemVendor: string;
   readonly modelCode: string;
   readonly deviceIdHash16: Uint8Array | string;
-  readonly pubkeyX2551932: Uint8Array | string;
-  readonly issuerPubkeyEd2551932: Uint8Array | string;
+  readonly recipientPubkey: Uint8Array | string;
+  readonly issuerPubkeySlhDsa: Uint8Array | string;
   readonly assurance?: number;
   readonly attestationPolicySha25632?: Uint8Array | string;
   readonly attestationEvidenceSha25632?: Uint8Array | string;
 }): Uint8Array {
   const toBytes = (v: Uint8Array | string | undefined): Uint8Array | undefined =>
     v === undefined ? undefined : typeof v === "string" ? hexToBytes(v) : v;
-  return getActiveDriver().buildOemCertV2SigningMessage(
+  return getActiveDriver().buildOemCertV3SigningMessage(
     options.oemVendor,
     options.modelCode,
     toBytes(options.deviceIdHash16) as Uint8Array,
-    toBytes(options.pubkeyX2551932) as Uint8Array,
-    toBytes(options.issuerPubkeyEd2551932) as Uint8Array,
+    toBytes(options.recipientPubkey) as Uint8Array,
+    toBytes(options.issuerPubkeySlhDsa) as Uint8Array,
     options.assurance ?? 1,
     toBytes(options.attestationPolicySha25632),
     toBytes(options.attestationEvidenceSha25632),

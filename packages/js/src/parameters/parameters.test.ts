@@ -137,7 +137,7 @@ describe("Parameters, ControlSpace & Tempo", () => {
         expect(zoh.fsVm).toBe(96_000);
         expect(zoh.rhoVm).toBeCloseTo(0.5, 6);
         expect(zoh.mCore).toBe(2);
-        expect(zoh.osLatencySamples).toBe(7);
+        expect(zoh.osLatencySamples).toBe(20);
         expect(zoh.fsCore).toBe(192_000);
         expect(zoh.kCtrl).toBe(32);
 

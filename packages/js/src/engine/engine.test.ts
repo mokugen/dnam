@@ -35,14 +35,33 @@ describe("Engine real-time processing, scopes, async & streaming", () => {
         expect(engine.maxAvailableTier).toBe("ultra");
         expect(engine.inputChannels).toBe(2);
         expect(engine.outputChannels).toBe(2);
-        expect(engine.latencySamples).toBe(7);
+        expect(engine.latencySamples).toBe(20);
 
         engine.offlineBounce = true;
         expect(engine.offlineBounce).toBe(true);
-        expect(engine.latencySamples).toBe(37);
+        expect(engine.latencySamples).toBe(38);
         engine.offlineBounce = false;
         expect(engine.offlineBounce).toBe(false);
-        expect(engine.latencySamples).toBe(7);
+        expect(engine.latencySamples).toBe(20);
+
+        // Verify SONA v5.0 PDC table across 44.1..384 kHz (Live: 20/20/3, Master: 38/32/3)
+        for (const [sr, livePdc, masterPdc] of [
+          [44_100, 20, 38],
+          [48_000, 20, 38],
+          [96_000, 20, 38],
+          [176_400, 20, 32],
+          [192_000, 20, 32],
+          [352_800, 3, 3],
+          [384_000, 3, 3],
+        ] as const) {
+          engine.sampleRate = sr;
+          engine.offlineBounce = false;
+          expect(engine.latencySamples).toBe(livePdc);
+          engine.offlineBounce = true;
+          expect(engine.latencySamples).toBe(masterPdc);
+        }
+        engine.offlineBounce = false;
+        engine.sampleRate = 48_000;
 
         engine.maximizeTierOnBounce = false;
         expect(engine.maximizeTierOnBounce).toBe(false);
@@ -186,11 +205,11 @@ describe("Engine real-time processing, scopes, async & streaming", () => {
         expect(snap.fsVm).toBe(96_000);
         expect(snap.rhoVm).toBeCloseTo(0.5, 5);
         expect(snap.mCore).toBe(2);
-        expect(snap.osLatencySamples).toBe(7);
+        expect(snap.osLatencySamples).toBe(20);
         expect(snap.fsCore).toBe(192_000);
         expect(snap.kCtrl).toBe(32);
         expect(snap.invKCtrlF32).toBeCloseTo(1 / 32, 5);
-        expect(snap.latencySamples).toBe(7);
+        expect(snap.latencySamples).toBe(20);
 
         // Reload in place
         engine.reload(stereoModel, { tier: "lite", sampleRate: 48_000 });

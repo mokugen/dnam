@@ -42,7 +42,7 @@ import {
   napiPolyAdaaStep,
 } from "./napi/kernels.js";
 import {
-  napiBuildOemCertV2SigningMessage,
+  napiBuildOemCertV3SigningMessage,
   napiComputePreviewWindow,
   napiDeriveWatermarkSeedHex,
   napiSealContainer,
@@ -211,16 +211,24 @@ export class NapiDriver implements NativeDriver {
     return callNapi(() => this.#addon.hmacSha256HexNative(...args));
   }
 
-  ed25519PubkeyHex(...args: Parameters<NativeDriver["ed25519PubkeyHex"]>): string {
-    return callNapi(() => this.#addon.ed25519PubkeyHexNative(...args));
+  compositePubkeyHex(...args: Parameters<NativeDriver["compositePubkeyHex"]>): string {
+    return callNapi(() => this.#addon.compositePubkeyHexNative(...args));
   }
 
-  ed25519SignHex(...args: Parameters<NativeDriver["ed25519SignHex"]>): string {
-    return callNapi(() => this.#addon.ed25519SignHexNative(...args));
+  compositeSignHex(...args: Parameters<NativeDriver["compositeSignHex"]>): string {
+    return callNapi(() => this.#addon.compositeSignHexNative(...args));
   }
 
-  x25519PubkeyHex(...args: Parameters<NativeDriver["x25519PubkeyHex"]>): string {
-    return callNapi(() => this.#addon.x25519PubkeyHexNative(...args));
+  slhDsa192sPubkeyHex(...args: Parameters<NativeDriver["slhDsa192sPubkeyHex"]>): string {
+    return callNapi(() => this.#addon.slhDsa192SPubkeyHexNative(...args));
+  }
+
+  slhDsa192sSignHex(...args: Parameters<NativeDriver["slhDsa192sSignHex"]>): string {
+    return callNapi(() => this.#addon.slhDsa192SSignHexNative(...args));
+  }
+
+  hybridKemPubkeyHex(...args: Parameters<NativeDriver["hybridKemPubkeyHex"]>): string {
+    return callNapi(() => this.#addon.hybridKemPubkeyHexNative(...args));
   }
 
   buildCreatorSigningMessage(
@@ -251,18 +259,18 @@ export class NapiDriver implements NativeDriver {
     return callNapi(() => this.#addon.verifyOemDeviceCertNative(...args));
   }
 
-  buildOemCertV2SigningMessage(
-    ...args: Parameters<NativeDriver["buildOemCertV2SigningMessage"]>
+  buildOemCertV3SigningMessage(
+    ...args: Parameters<NativeDriver["buildOemCertV3SigningMessage"]>
   ): Uint8Array {
-    return napiBuildOemCertV2SigningMessage(this.#addon, ...args);
+    return napiBuildOemCertV3SigningMessage(this.#addon, ...args);
   }
 
   chacha20XorArena(...args: Parameters<NativeDriver["chacha20XorArena"]>): Uint8Array {
     return callNapi(() => this.#addon.chacha20XorArenaNative(...args));
   }
 
-  wrapDeviceCekHex(...args: Parameters<NativeDriver["wrapDeviceCekHex"]>): string {
-    return callNapi(() => this.#addon.wrapDeviceCekHexNative(...args));
+  wrapDeviceCek(...args: Parameters<NativeDriver["wrapDeviceCek"]>): string {
+    return callNapi(() => this.#addon.wrapDeviceCekNative(...args));
   }
 
   sealContainer(...args: Parameters<NativeDriver["sealContainer"]>): Uint8Array {
@@ -273,12 +281,12 @@ export class NapiDriver implements NativeDriver {
     return napiUnsealContainer(this.#addon, ...args);
   }
 
-  encodeDau1Envelope(...args: Parameters<NativeDriver["encodeDau1Envelope"]>): Uint8Array {
-    return callNapi(() => this.#addon.encodeDau1EnvelopeNative(...args));
+  encodeDau2Envelope(...args: Parameters<NativeDriver["encodeDau2Envelope"]>): Uint8Array {
+    return callNapi(() => this.#addon.encodeDau2EnvelopeNative(...args));
   }
 
-  decodeDau1Envelope(...args: Parameters<NativeDriver["decodeDau1Envelope"]>): string {
-    return callNapi(() => this.#addon.decodeDau1EnvelopeNative(...args));
+  decodeDau2Envelope(...args: Parameters<NativeDriver["decodeDau2Envelope"]>): string {
+    return callNapi(() => this.#addon.decodeDau2EnvelopeNative(...args));
   }
 
   buildDme1Header(...args: Parameters<NativeDriver["buildDme1Header"]>): Uint8Array {

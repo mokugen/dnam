@@ -132,7 +132,7 @@ export function wasmStructuralCosineSimilarity(
 export function wasmDeriveWatermarkSeedHex(
   mem: WasmMemoryArena,
   key32: Uint8Array,
-  marketplacePubkey32: Uint8Array,
+  marketplacePubkey: Uint8Array,
   watermarkKeyId16: Uint8Array,
   creatorSignedManifestSha25632: Uint8Array,
   modelId16: Uint8Array,
@@ -142,7 +142,7 @@ export function wasmDeriveWatermarkSeedHex(
   buyerId16?: Uint8Array,
 ): string {
   return mem.withBytes(key32, (kPtr, kLen) =>
-    mem.withBytes(marketplacePubkey32, (mpPtr, mpLen) =>
+    mem.withBytes(marketplacePubkey, (mpPtr, mpLen) =>
       mem.withBytes(watermarkKeyId16, (wkPtr, wkLen) =>
         mem.withBytes(creatorSignedManifestSha25632, (cmPtr, cmLen) =>
           mem.withBytes(modelId16, (miPtr, miLen) =>

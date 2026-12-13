@@ -6,7 +6,7 @@
 
 import { describe, expect, it } from "vitest";
 import { DnamError, initWasm, Model } from "../browser.js";
-import { getCompiledWasmModule, instantiateWasmDriver } from "../internal/native/wasm.js";
+import { getCompiledWasmModule, instantiateWasmDriverAsync } from "../internal/native/wasm.js";
 import {
   createWasmMemory,
   DnamAudioNode,
@@ -52,13 +52,13 @@ describe("Chromium Browser WASM (--import-memory / SharedArrayBuffer) & WebAudio
 
     // Verify bounded WebAssembly.Memory OOM throws structured DnamError without trapping WASM
     const tinyMem = new WebAssembly.Memory({ initial: 18, maximum: 22 });
-    const tinyDriver = instantiateWasmDriver(unsharedMod, { memory: tinyMem });
+    const tinyDriver = await instantiateWasmDriverAsync(unsharedMod, { memory: tinyMem });
     expect(() => tinyDriver.validateContainer(new Uint8Array(512 * 1024))).toThrow(DnamError);
-    expect(() =>
-      instantiateWasmDriver(unsharedMod, {
+    await expect(
+      instantiateWasmDriverAsync(unsharedMod, {
         memory: new WebAssembly.Memory({ initial: 18, maximum: 20 }),
       }),
-    ).toThrow(DnamError);
+    ).rejects.toThrow(DnamError);
   });
 
   it("executes DnamAudioNode + DnamAudioWorkletProcessor inside real Chromium OfflineAudioContext with shared and unshared WebAssembly.Memory", async () => {

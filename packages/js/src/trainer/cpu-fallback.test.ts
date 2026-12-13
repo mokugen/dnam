@@ -33,10 +33,10 @@ describe("trainer/cpu-fallback isolated worker WASM runtime", () => {
     const wasmBytes = readWorkerTrainerWasmBytes();
     const copiedBuf: ArrayBuffer = wasmBytes.slice().buffer;
     const viaBuffer = await instantiateWorkerTrainerWasm({ bytes: copiedBuf });
-    expect(viaBuffer.abiVersion()).toBe(1);
+    expect(viaBuffer.abiVersion()).toBe(2);
 
     const viaModule = await instantiateWorkerTrainerWasm({ module: viaBuffer.module });
-    expect(viaModule.abiVersion()).toBe(1);
+    expect(viaModule.abiVersion()).toBe(2);
 
     const prevFetch = globalThis.fetch;
     try {
@@ -50,7 +50,7 @@ describe("trainer/cpu-fallback isolated worker WASM runtime", () => {
           headers: { "content-type": "application/wasm" },
         })) as typeof fetch;
       const viaStreaming = await instantiateWorkerTrainerWasm({ url: devUrl });
-      expect(viaStreaming.abiVersion()).toBe(1);
+      expect(viaStreaming.abiVersion()).toBe(2);
 
       globalThis.fetch = (async () =>
         ({
@@ -62,7 +62,7 @@ describe("trainer/cpu-fallback isolated worker WASM runtime", () => {
           },
         }) as unknown as Response) as typeof fetch;
       const viaFetch = await instantiateWorkerTrainerWasm({ url: devUrl });
-      expect(viaFetch.abiVersion()).toBe(1);
+      expect(viaFetch.abiVersion()).toBe(2);
     } finally {
       globalThis.fetch = prevFetch;
     }
@@ -74,7 +74,7 @@ describe("trainer/cpu-fallback isolated worker WASM runtime", () => {
       bytes: wasmBytes,
       maximumPages: TRAINER_WASM_MAXIMUM_PAGES,
     });
-    expect(wasm.abiVersion()).toBe(1);
+    expect(wasm.abiVersion()).toBe(2);
     expect(wasm.isBusy()).toBe(false);
 
     const gram = new Float64Array([4, 1, 3]);

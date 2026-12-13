@@ -240,9 +240,11 @@ export interface NativeDriver {
   immutableHeaderSha256(headerJson: string): string;
   sha256Hex(data: Uint8Array): string;
   hmacSha256Hex(key32: Uint8Array, message: Uint8Array): string;
-  ed25519PubkeyHex(seed32: Uint8Array): string;
-  ed25519SignHex(seed32: Uint8Array, message: Uint8Array): string;
-  x25519PubkeyHex(secret32: Uint8Array): string;
+  compositePubkeyHex(seed32: Uint8Array): string;
+  compositeSignHex(seed32: Uint8Array, message: Uint8Array): string;
+  slhDsa192sPubkeyHex(seed32: Uint8Array): string;
+  slhDsa192sSignHex(seed32: Uint8Array, message: Uint8Array): string;
+  hybridKemPubkeyHex(deviceSeed32: Uint8Array): string;
   buildCreatorSigningMessage(
     immutableHeaderSha256Hex: string,
     masterArenaSha256Hex: string,
@@ -270,15 +272,15 @@ export interface NativeDriver {
     oemVendor: string,
     modelCode: string,
     deviceIdHash: string,
-    pubkeyX2551932: Uint8Array,
+    recipientPubkey: Uint8Array,
   ): string;
   verifyOemDeviceCert(certJson: string, trustedOemPubkeyHex: string): string;
-  buildOemCertV2SigningMessage(
+  buildOemCertV3SigningMessage(
     oemVendor: string,
     modelCode: string,
     deviceIdHash16: Uint8Array,
-    pubkeyX2551932: Uint8Array,
-    issuerPubkeyEd2551932: Uint8Array,
+    recipientPubkey: Uint8Array,
+    issuerPubkeySlhDsa: Uint8Array,
     assurance: number,
     attestationPolicySha25632?: Uint8Array,
     attestationEvidenceSha25632?: Uint8Array,
@@ -289,9 +291,9 @@ export interface NativeDriver {
     nonce12: Uint8Array,
     startBlockCounter: number,
   ): Uint8Array;
-  wrapDeviceCekHex(
+  wrapDeviceCek(
     ephemeralSecret32: Uint8Array,
-    devicePubkey32: Uint8Array,
+    deviceRecipientPubkey: Uint8Array,
     deviceIdHash: string,
     cek32: Uint8Array,
   ): string;
@@ -310,8 +312,8 @@ export interface NativeDriver {
     deviceSecret32?: Uint8Array,
     trustedMarketplacePubkeyHex?: string,
   ): Uint8Array;
-  encodeDau1Envelope(specJson: string): Uint8Array;
-  decodeDau1Envelope(wireBytes: Uint8Array): string;
+  encodeDau2Envelope(specJson: string): Uint8Array;
+  decodeDau2Envelope(wireBytes: Uint8Array): string;
   buildDme1Header(profile: number, recipientCount: number, ciphertextLength: number): Uint8Array;
   parseDme1Plaintext(plaintext: Uint8Array, recipientKeyDigestsHex: readonly string[]): string;
   encodeRecipientKeyIds(keyDigestsHex: readonly string[]): Uint8Array;
@@ -354,7 +356,7 @@ export interface NativeDriver {
   structuralCosineSimilarity(a: Float64Array, b: Float64Array): number;
   deriveWatermarkSeedHex(
     key32: Uint8Array,
-    marketplacePubkey32: Uint8Array,
+    marketplacePubkey: Uint8Array,
     watermarkKeyId16: Uint8Array,
     creatorSignedManifestSha25632: Uint8Array,
     modelId16: Uint8Array,

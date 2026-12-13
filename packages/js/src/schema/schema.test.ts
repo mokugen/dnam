@@ -111,13 +111,14 @@ describe("schema & error parity", () => {
     // verify[sdk.ts.api.literal-unions-and-options]
     for (const driver of [loadNodeDriverSync(), loadNodeWasmDriverSync()]) {
       withDriver(driver, () => {
-        const v40 = parseSchemaVersion("4.0.0");
-        expect(v40.semver).toBe("4.0.0");
-        expect(v40.isSupported).toBe(true);
-        expect(parseSchemaVersion("4.0").semver).toBe("4.0.0");
+        const v50 = parseSchemaVersion("5.0.0");
+        expect(v50.semver).toBe("5.0.0");
+        expect(v50.isSupported).toBe(true);
+        expect(parseSchemaVersion("5.0").semver).toBe("5.0.0");
         expect(parseSchemaVersion("1.1.0").isSupported).toBe(false);
         expect(parseSchemaVersion("2.0.0").isSupported).toBe(false);
         expect(parseSchemaVersion("3.0.0").isSupported).toBe(false);
+        expect(parseSchemaVersion("4.0.0").isSupported).toBe(false);
         expect(() => parseSchemaVersion("bad")).toThrow(DnamError);
         expect(() => parseSchemaVersion("1.x.0")).toThrow(DnamError);
 
@@ -272,7 +273,7 @@ describe("schema & error parity", () => {
           expect(v.major).toBe(major);
           expect(v.minor).toBe(minor);
           expect(v.patch).toBe(patch);
-          expect(v.isSupported).toBe(major === 4 && minor === 0);
+          expect(v.isSupported).toBe(major === 5 && minor === 0);
         },
       ),
       { numRuns: 40 },

@@ -1,6 +1,7 @@
 /**
- * Model metadata, dataset provenance, distribution policy, `Ed25519` signatures, marketplace
- * receipts, and OEM device certificates (`ref[sdk.ts.schema.camel-case-codec-parity]`,
+ * Model metadata, dataset provenance, distribution policy, suite-agile post-quantum signatures
+ * (RFC 10073 `MLDSA87-ECDSA-P384-SHA384`), marketplace receipts, and `SLH-DSA-SHAKE-192s` OEM
+ * device certificates (`ADR-0031`, `ref[sdk.ts.schema.camel-case-codec-parity]`,
  * `ref[sdk.ts.provenance.security-and-drm]`).
  *
  * Zero runtime JS dependencies; validated by native Rust `serde` (`dnam_engine::schema`).
@@ -19,14 +20,21 @@ export interface DistributionPolicy {
 }
 
 /**
- * OEM hardware factory attestation certificate (`OemDeviceCertificate`).
+ * Factory-provisioned V3 OEM hardware attestation certificate binding a device's `1,665 B`
+ * hybrid `ML-KEM-1024 + P-384` recipient public key to the manufacturer's `48 B`
+ * `SLH-DSA-SHAKE-192s` root CA key (`OemDeviceCertificate`).
  */
 export interface OemDeviceCertificate {
+  readonly sigSuiteId: number;
+  readonly kemSuiteId: number;
   readonly oemVendor: string;
   readonly modelCode: string;
   readonly deviceIdHash: string;
-  readonly pubkeyX25519: string;
-  readonly oemSigEd25519: string;
+  readonly recipientPubkey: string;
+  readonly assurance?: number | null;
+  readonly attestationPolicySha256?: string | null;
+  readonly attestationEvidenceSha256?: string | null;
+  readonly oemSig: string;
 }
 
 /**
@@ -39,12 +47,14 @@ export interface DatasetProvenance {
 }
 
 /**
- * Creator `Ed25519` signature block (`signatures.creatorSignature`).
+ * Creator RFC 10073 `MLDSA87-ECDSA-P384-SHA384` composite signature block
+ * (`signatures.creatorSignature`).
  */
 export interface CreatorSignature {
   readonly signerId: string;
-  readonly pubkeyEd25519: string;
-  readonly sigEd25519: string;
+  readonly sigSuiteId: number;
+  readonly pubkey: string;
+  readonly sig: string;
 }
 
 /**
@@ -54,6 +64,7 @@ export interface AuthorizedDevice {
   readonly oemVendor: string;
   readonly modelCode: string;
   readonly deviceIdHash: string;
+  readonly deviceHpkeEnc?: string | null;
   readonly wrappedCek?: string | null;
 }
 
@@ -78,15 +89,17 @@ export interface MarketplaceReceipt {
   readonly buyerArenaSha256: string;
   readonly buyerTierArenaSha256: readonly [string, string, string, string] | null;
   readonly encryptionMode: string;
+  readonly kemSuiteId?: number | null;
   readonly arenaNonce96: string | null;
-  readonly ephemeralPubkeyX25519: string | null;
   readonly authorizedDevices: readonly AuthorizedDevice[];
   readonly royaltySplits: readonly RoyaltySplit[];
-  readonly receiptSigEd25519: string;
+  readonly sigSuiteId: number;
+  readonly receiptSig: string;
 }
 
 /**
- * Split-payload `Ed25519` creator signature and optional marketplace receipt (`metadata.signatures`).
+ * Split-payload suite-agile post-quantum creator signature and optional marketplace receipt
+ * (`metadata.signatures`).
  */
 export interface ModelSignatures {
   readonly immutableHeaderSha256: string;

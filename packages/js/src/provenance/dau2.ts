@@ -1,7 +1,8 @@
 /**
- * Marketplace v2 authentication (`DAU1`), encrypted mutable trailers (`DME1`), plaintext mutable
- * trailers (`DMU1`), HPKE recipient slots, and record directories (`ref[sdk.ts.provenance.security-and-drm]`,
- * `ref[sec.sig.dau1-envelope]`).
+ * Suite-agile post-quantum marketplace authentication (`DAU2`), encrypted mutable trailers
+ * (`DME1`), plaintext mutable trailers (`DMU1`), hybrid `ML-KEM-1024 + P-384` HPKE recipient
+ * slots, and record directories (`ADR-0031`, `ref[sdk.ts.provenance.security-and-drm]`,
+ * `ref[sec.sig.dau2-envelope]`).
  *
  * @module
  */
@@ -9,17 +10,23 @@
 import { coerceBytes } from "../internal/coerce.js";
 import { deepFreeze } from "../internal/freeze.js";
 import { getActiveDriver } from "../internal/native/load.js";
-import { bytesToHex } from "./keys.js";
+import {
+  bytesToHex,
+  SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305,
+  SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+} from "./keys.js";
 
 /**
- * Decoded or input specification for a `DAU1` authentication envelope (`ref[sec.sig.dau1-envelope]`).
+ * Decoded or input specification for a `DAU2` authentication envelope (`ref[sec.sig.dau2-envelope]`).
  */
-export interface Dau1EnvelopeSpec {
+export interface Dau2EnvelopeSpec {
   readonly authKind: 0 | 1 | 2;
+  readonly creatorSigSuiteId?: number;
   readonly creatorPubkeyHex: string;
   readonly creatorMaxTier: number;
   readonly masterPrefixesHex: readonly string[];
   readonly creatorSignatureHex: string;
+  readonly marketplaceSigSuiteId?: number | null;
   readonly marketplacePubkeyHex?: string | null;
   readonly policyBytes?: Uint8Array | string;
   readonly buyerMaxTier?: number | null;
@@ -28,14 +35,16 @@ export interface Dau1EnvelopeSpec {
 }
 
 /**
- * Decoded `DAU1` authentication envelope.
+ * Decoded `DAU2` authentication envelope.
  */
-export interface DecodedDau1Envelope {
+export interface DecodedDau2Envelope {
   readonly authKind: 0 | 1 | 2;
+  readonly creatorSigSuiteId: number;
   readonly creatorPubkeyHex: string;
   readonly creatorMaxTier: number;
   readonly masterPrefixesHex: readonly string[];
   readonly creatorSignatureHex: string;
+  readonly marketplaceSigSuiteId: number | null;
   readonly marketplacePubkeyHex: string | null;
   readonly policyBytesHex: string;
   readonly buyerMaxTier: number | null;
@@ -44,9 +53,18 @@ export interface DecodedDau1Envelope {
 }
 
 /**
- * Serializes a `DAU1` authentication envelope into wire bytes (`ref[sec.sig.dau1-envelope]`).
+ * Suite-agile hybrid HPKE recipient slot (`kemSuiteId`, `1,665 B` `encHex`, `48 B` `wrappedCekAndTagHex`).
  */
-export function encodeDau1(spec: Dau1EnvelopeSpec): Uint8Array {
+export interface HpkeSlotEntry {
+  readonly kemSuiteId: number;
+  readonly encHex: string;
+  readonly wrappedCekAndTagHex: string;
+}
+
+/**
+ * Serializes a `DAU2` authentication envelope into wire bytes (`ref[sec.sig.dau2-envelope]`).
+ */
+export function encodeDau2(spec: Dau2EnvelopeSpec): Uint8Array {
   const policyHex =
     spec.policyBytes === undefined
       ? ""
@@ -55,27 +73,29 @@ export function encodeDau1(spec: Dau1EnvelopeSpec): Uint8Array {
         : bytesToHex(spec.policyBytes);
   const payload = JSON.stringify({
     authKind: spec.authKind,
+    creatorSigSuiteId: spec.creatorSigSuiteId ?? SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
     creatorPubkeyHex: spec.creatorPubkeyHex,
     creatorMaxTier: spec.creatorMaxTier,
     masterPrefixesHex: spec.masterPrefixesHex,
     creatorSignatureHex: spec.creatorSignatureHex,
+    marketplaceSigSuiteId: spec.marketplaceSigSuiteId ?? null,
     marketplacePubkeyHex: spec.marketplacePubkeyHex ?? null,
     policyBytesHex: policyHex,
     buyerMaxTier: spec.buyerMaxTier ?? null,
     buyerPrefixesHex: spec.buyerPrefixesHex ?? [],
     marketplaceSignatureHex: spec.marketplaceSignatureHex ?? null,
   });
-  return getActiveDriver().encodeDau1Envelope(payload);
+  return getActiveDriver().encodeDau2Envelope(payload);
 }
 
 /**
- * Parses and validates a `DAU1` authentication envelope from wire bytes.
+ * Parses and validates a `DAU2` authentication envelope from wire bytes.
  */
-export function decodeDau1(
+export function decodeDau2(
   wireBytes: Uint8Array | ArrayBuffer | ArrayBufferView,
-): DecodedDau1Envelope {
-  const jsonStr = getActiveDriver().decodeDau1Envelope(coerceBytes(wireBytes));
-  return deepFreeze(JSON.parse(jsonStr) as DecodedDau1Envelope);
+): DecodedDau2Envelope {
+  const jsonStr = getActiveDriver().decodeDau2Envelope(coerceBytes(wireBytes));
+  return deepFreeze(JSON.parse(jsonStr) as DecodedDau2Envelope);
 }
 
 /**
@@ -152,22 +172,29 @@ export function parseRecipientKeyIds(
 }
 
 /**
- * Encodes an HPKE slot vector (`S = u32le(N) || (enc[32] || ct_and_tag[48])[0..N]`).
+ * Encodes a suite-agile HPKE slot vector (`S = u32le(N) || (u16le(kem_suite_id) || u32le(enc_len) || enc || ct_and_tag[48])[0..N]`).
  */
-export function encodeHpkeSlots(slotsHex: readonly (readonly [string, string])[]): Uint8Array {
-  return getActiveDriver().encodeHpkeSlots(JSON.stringify(slotsHex));
+export function encodeHpkeSlots(slots: readonly HpkeSlotEntry[]): Uint8Array {
+  const tuples = slots.map((s) => [s.encHex, s.wrappedCekAndTagHex] as const);
+  return getActiveDriver().encodeHpkeSlots(JSON.stringify(tuples));
 }
 
 /**
- * Parses an HPKE slot vector (`S = u32le(N) || (enc[32] || ct_and_tag[48])[0..N]`).
+ * Parses a suite-agile HPKE slot vector into frozen `HpkeSlotEntry` records.
  */
 export function parseHpkeSlots(
   data: Uint8Array | ArrayBuffer | ArrayBufferView,
   expectedCount: number,
   maxRecipients = 16,
-): readonly (readonly [string, string])[] {
+): readonly HpkeSlotEntry[] {
   const jsonStr = getActiveDriver().parseHpkeSlots(coerceBytes(data), expectedCount, maxRecipients);
-  return deepFreeze(JSON.parse(jsonStr) as (readonly [string, string])[]);
+  const tuples = JSON.parse(jsonStr) as readonly (readonly [string, string])[];
+  const entries: HpkeSlotEntry[] = tuples.map(([encHex, wrappedCekAndTagHex]) => ({
+    kemSuiteId: SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305,
+    encHex,
+    wrappedCekAndTagHex,
+  }));
+  return deepFreeze(entries);
 }
 
 /**

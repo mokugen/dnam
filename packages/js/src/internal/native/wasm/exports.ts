@@ -253,14 +253,21 @@ export interface RawWasmExports extends WebAssembly.Exports {
   dnam_wasm_immutable_header_sha256(hdrPtr: number, hdrLen: number): number;
   dnam_wasm_sha256_hex(dataPtr: number, dataLen: number): number;
   dnam_wasm_hmac_sha256_hex(keyPtr: number, keyLen: number, msgPtr: number, msgLen: number): number;
-  dnam_wasm_ed25519_pubkey_hex(seedPtr: number, seedLen: number): number;
-  dnam_wasm_ed25519_sign_hex(
+  dnam_wasm_composite_pubkey_hex(seedPtr: number, seedLen: number): number;
+  dnam_wasm_composite_sign_hex(
     seedPtr: number,
     seedLen: number,
     msgPtr: number,
     msgLen: number,
   ): number;
-  dnam_wasm_x25519_pubkey_hex(secPtr: number, secLen: number): number;
+  dnam_wasm_slh_dsa_192s_pubkey_hex(seedPtr: number, seedLen: number): number;
+  dnam_wasm_slh_dsa_192s_sign_hex(
+    seedPtr: number,
+    seedLen: number,
+    msgPtr: number,
+    msgLen: number,
+  ): number;
+  dnam_wasm_hybrid_kem_pubkey_hex(secPtr: number, secLen: number): number;
   dnam_wasm_build_creator_signing_message(
     hdrShaPtr: number,
     hdrShaLen: number,
@@ -314,7 +321,7 @@ export interface RawWasmExports extends WebAssembly.Exports {
     pkHexPtr: number,
     pkHexLen: number,
   ): number;
-  dnam_wasm_build_oem_cert_v2_signing_message(
+  dnam_wasm_build_oem_cert_v3_signing_message(
     vendorPtr: number,
     vendorLen: number,
     modelPtr: number,
@@ -340,7 +347,7 @@ export interface RawWasmExports extends WebAssembly.Exports {
     nonceLen: number,
     startCounter: number,
   ): number;
-  dnam_wasm_wrap_device_cek_hex(
+  dnam_wasm_wrap_device_cek(
     ephPtr: number,
     ephLen: number,
     devPkPtr: number,
@@ -376,8 +383,8 @@ export interface RawWasmExports extends WebAssembly.Exports {
     mktPtr: number,
     mktLen: number,
   ): number;
-  dnam_wasm_encode_dau1_envelope(specPtr: number, specLen: number): number;
-  dnam_wasm_decode_dau1_envelope(wirePtr: number, wireLen: number): number;
+  dnam_wasm_encode_dau2_envelope(specPtr: number, specLen: number): number;
+  dnam_wasm_decode_dau2_envelope(wirePtr: number, wireLen: number): number;
   dnam_wasm_build_dme1_header(
     profile: number,
     recipientCount: number,

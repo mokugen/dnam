@@ -180,10 +180,26 @@ function tryInstantiateAltMemory(
   }
 }
 
+export function isBrowserMainThreadImpl(): boolean {
+  return (
+    typeof globalThis !== "undefined" &&
+    typeof (globalThis as { window?: unknown }).window === "object" &&
+    (globalThis as { window?: unknown }).window !== null &&
+    typeof (globalThis as { document?: unknown }).document === "object" &&
+    (globalThis as { document?: unknown }).document !== null
+  );
+}
+
 export function instantiateWasmImpl(
   module: WebAssembly.Module,
   options?: WasmMemoryOptions,
 ): InstantiatedWasmResult {
+  if (isBrowserMainThreadImpl()) {
+    throw new DnamError(
+      "ERR_DNAM_VALIDATION",
+      "Synchronous WebAssembly.Instance instantiation is forbidden on the browser main thread; use await initWasm() or instantiateWasmDriverAsync()",
+    );
+  }
   const memory = createWasmMemoryImpl(options);
   const wantShared = isSharedBuffer(memory.buffer);
   try {
@@ -349,6 +365,22 @@ export async function compileWasmModuleImpl(
       "ERR_DNAM_CONTAINER",
       `Failed to fetch dnam.wasm from ${String(targetUrl)} (HTTP ${String(resp.status)})`,
     );
+  }
+  const canStreamCompile =
+    !wantShared &&
+    !customLimits &&
+    typeof WebAssembly.compileStreaming === "function" &&
+    typeof Response !== "undefined" &&
+    resp instanceof Response &&
+    resp.headers.get("content-type")?.includes("application/wasm") === true;
+  if (canStreamCompile) {
+    try {
+      const streamedMod = await WebAssembly.compileStreaming(resp.clone());
+      setCachedWasmBytesImpl(new Uint8Array(await resp.arrayBuffer()));
+      return cacheCompiledModule(streamedMod, false);
+    } catch {
+      // Fall through to Section 2 memory-import patching when streaming limits differ.
+    }
   }
   return compileAndCacheRawBytes(
     new Uint8Array(await resp.arrayBuffer()),

@@ -78,19 +78,20 @@ import {
   wasmBuildCreatorSigningMessage,
   wasmBuildDme1Header,
   wasmBuildMarketplaceSigningMessage,
-  wasmBuildOemCertV2SigningMessage,
+  wasmBuildOemCertV3SigningMessage,
   wasmChacha20XorArena,
+  wasmCompositePubkeyHex,
+  wasmCompositeSignHex,
   wasmComputePreviewWindow,
-  wasmDecodeDau1Envelope,
-  wasmEd25519PubkeyHex,
-  wasmEd25519SignHex,
-  wasmEncodeDau1Envelope,
+  wasmDecodeDau2Envelope,
+  wasmEncodeDau2Envelope,
   wasmEncodeHpkeSlots,
   wasmEncodeRecipientKeyIds,
   wasmEncodeRecordDirectory,
   wasmEnforceDistributionPolicy,
   wasmEvaluateAnticlonePolicy,
   wasmHmacSha256Hex,
+  wasmHybridKemPubkeyHex,
   wasmImmutableHeaderSha256,
   wasmParseDme1Plaintext,
   wasmParseHpkeSlots,
@@ -101,13 +102,14 @@ import {
   wasmSignCreatorHeader,
   wasmSignMarketplaceReceipt,
   wasmSignOemDeviceCert,
+  wasmSlhDsa192sPubkeyHex,
+  wasmSlhDsa192sSignHex,
   wasmUnsealContainer,
   wasmValidatePreviewSwitchOptions,
   wasmValidateRoyaltySplits,
   wasmVerifyContainerProvenance,
   wasmVerifyOemDeviceCert,
-  wasmWrapDeviceCekHex,
-  wasmX25519PubkeyHex,
+  wasmWrapDeviceCek,
 } from "./wasm/provenance.js";
 import {
   wasmApplyIsometricGaugeWatermark,
@@ -320,16 +322,24 @@ export class WasmDriver implements NativeDriver {
     return wasmHmacSha256Hex(this.#mem, ...args);
   }
 
-  ed25519PubkeyHex(...args: Parameters<NativeDriver["ed25519PubkeyHex"]>): string {
-    return wasmEd25519PubkeyHex(this.#mem, ...args);
+  compositePubkeyHex(...args: Parameters<NativeDriver["compositePubkeyHex"]>): string {
+    return wasmCompositePubkeyHex(this.#mem, ...args);
   }
 
-  ed25519SignHex(...args: Parameters<NativeDriver["ed25519SignHex"]>): string {
-    return wasmEd25519SignHex(this.#mem, ...args);
+  compositeSignHex(...args: Parameters<NativeDriver["compositeSignHex"]>): string {
+    return wasmCompositeSignHex(this.#mem, ...args);
   }
 
-  x25519PubkeyHex(...args: Parameters<NativeDriver["x25519PubkeyHex"]>): string {
-    return wasmX25519PubkeyHex(this.#mem, ...args);
+  slhDsa192sPubkeyHex(...args: Parameters<NativeDriver["slhDsa192sPubkeyHex"]>): string {
+    return wasmSlhDsa192sPubkeyHex(this.#mem, ...args);
+  }
+
+  slhDsa192sSignHex(...args: Parameters<NativeDriver["slhDsa192sSignHex"]>): string {
+    return wasmSlhDsa192sSignHex(this.#mem, ...args);
+  }
+
+  hybridKemPubkeyHex(...args: Parameters<NativeDriver["hybridKemPubkeyHex"]>): string {
+    return wasmHybridKemPubkeyHex(this.#mem, ...args);
   }
 
   buildCreatorSigningMessage(
@@ -360,18 +370,18 @@ export class WasmDriver implements NativeDriver {
     return wasmVerifyOemDeviceCert(this.#mem, ...args);
   }
 
-  buildOemCertV2SigningMessage(
-    ...args: Parameters<NativeDriver["buildOemCertV2SigningMessage"]>
+  buildOemCertV3SigningMessage(
+    ...args: Parameters<NativeDriver["buildOemCertV3SigningMessage"]>
   ): Uint8Array {
-    return wasmBuildOemCertV2SigningMessage(this.#mem, ...args);
+    return wasmBuildOemCertV3SigningMessage(this.#mem, ...args);
   }
 
   chacha20XorArena(...args: Parameters<NativeDriver["chacha20XorArena"]>): Uint8Array {
     return wasmChacha20XorArena(this.#mem, ...args);
   }
 
-  wrapDeviceCekHex(...args: Parameters<NativeDriver["wrapDeviceCekHex"]>): string {
-    return wasmWrapDeviceCekHex(this.#mem, ...args);
+  wrapDeviceCek(...args: Parameters<NativeDriver["wrapDeviceCek"]>): string {
+    return wasmWrapDeviceCek(this.#mem, ...args);
   }
 
   sealContainer(...args: Parameters<NativeDriver["sealContainer"]>): Uint8Array {
@@ -382,12 +392,12 @@ export class WasmDriver implements NativeDriver {
     return wasmUnsealContainer(this.#mem, ...args);
   }
 
-  encodeDau1Envelope(...args: Parameters<NativeDriver["encodeDau1Envelope"]>): Uint8Array {
-    return wasmEncodeDau1Envelope(this.#mem, ...args);
+  encodeDau2Envelope(...args: Parameters<NativeDriver["encodeDau2Envelope"]>): Uint8Array {
+    return wasmEncodeDau2Envelope(this.#mem, ...args);
   }
 
-  decodeDau1Envelope(...args: Parameters<NativeDriver["decodeDau1Envelope"]>): string {
-    return wasmDecodeDau1Envelope(this.#mem, ...args);
+  decodeDau2Envelope(...args: Parameters<NativeDriver["decodeDau2Envelope"]>): string {
+    return wasmDecodeDau2Envelope(this.#mem, ...args);
   }
 
   buildDme1Header(...args: Parameters<NativeDriver["buildDme1Header"]>): Uint8Array {

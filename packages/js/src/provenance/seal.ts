@@ -1,12 +1,13 @@
 /**
- * `.dnam-seal` (`DNSL`) hardware envelope sealing (`seal`), unsealing (`unseal`), `X25519` CEK
- * wrapping, and 64B cache-line `ChaCha20` arena encryption (`ref[sdk.ts.provenance.security-and-drm]`,
- * `ref[sec.drm.dnsl-public-framing]`).
+ * `.dnam-seal` (`DNSL`) hardware envelope sealing (`seal`), unsealing (`unseal`), hybrid
+ * `ML-KEM-1024 + P-384` HPKE CEK wrapping, and 64B cache-line `ChaCha20` arena encryption
+ * (`ADR-0031`, `ref[sdk.ts.provenance.security-and-drm]`, `ref[sec.drm.dnsl-public-framing]`).
  *
  * @module
  */
 
 import { coerceBytes } from "../internal/coerce.js";
+import { deepFreeze } from "../internal/freeze.js";
 import { getActiveDriver } from "../internal/native/load.js";
 import { Model } from "../model/model.js";
 import type { ParameterValueMap } from "../parameters/typed-model.js";
@@ -35,7 +36,15 @@ export interface UnsealOptions {
   readonly trustedMarketplacePubkeyHex?: string;
 }
 
-function toBytes32Or12(val: Uint8Array | string): Uint8Array {
+/**
+ * Hybrid `ML-KEM-1024 + P-384` HPKE wrapped CEK payload returned by `wrapDeviceCek`.
+ */
+export interface WrappedDeviceCek {
+  readonly deviceHpkeEncHex: string;
+  readonly wrappedCekHex: string;
+}
+
+function toBytes(val: Uint8Array | string): Uint8Array {
   return typeof val === "string" ? hexToBytes(val) : val;
 }
 
@@ -55,23 +64,23 @@ export function seal<TParams extends ParameterValueMap = Record<string, number |
     innerBytes,
     certsJson,
     oemPksJson,
-    toBytes32Or12(options.marketplaceSeed),
-    toBytes32Or12(options.ephemeralSecret),
-    toBytes32Or12(options.cek),
-    toBytes32Or12(options.nonce12),
+    toBytes(options.marketplaceSeed),
+    toBytes(options.ephemeralSecret),
+    toBytes(options.cek),
+    toBytes(options.nonce12),
   );
 }
 
 /**
- * Unseals a `.dnam-seal` (`b"DNSL"`) hardware-bound envelope using the device's `X25519` secret
- * key, returning the decrypted inner `Model` (`ref[sec.drm.dnsl-public-framing]`).
+ * Unseals a `.dnam-seal` (`b"DNSL"`) hardware-bound envelope using the device's 32-byte
+ * hybrid `ML-KEM-1024 + P-384` secret seed, returning the decrypted inner `Model`
+ * (`ref[sec.drm.dnsl-public-framing]`).
  */
 export function unseal(
   sealedBytes: Uint8Array | ArrayBuffer | ArrayBufferView,
   options?: UnsealOptions,
 ): Model {
-  const devSec =
-    options?.deviceSecret !== undefined ? toBytes32Or12(options.deviceSecret) : undefined;
+  const devSec = options?.deviceSecret !== undefined ? toBytes(options.deviceSecret) : undefined;
   const innerBytes = getActiveDriver().unsealContainer(
     coerceBytes(sealedBytes),
     options?.deviceIdHash,
@@ -88,21 +97,23 @@ export function unseal(
 }
 
 /**
- * Wraps a 32-byte Content Encryption Key (`cek`) for an OEM device (`X25519` + `HKDF-SHA256` +
- * `ChaCha20-Poly1305`), returning the 96-character lowercase hex `wrappedCek`.
+ * Wraps a 32-byte Content Encryption Key (`cek`) for an OEM device (`ML-KEM-1024 + P-384` HPKE +
+ * `SHAKE256` + `ChaCha20-Poly1305`), returning the `1,665 B` `deviceHpkeEncHex` and `48 B`
+ * `wrappedCekHex`.
  */
 export function wrapDeviceCek(options: {
   readonly ephemeralSecret: Uint8Array | string;
-  readonly devicePubkey: Uint8Array | string;
+  readonly deviceRecipientPubkey: Uint8Array | string;
   readonly deviceIdHash: string;
   readonly cek: Uint8Array | string;
-}): string {
-  return getActiveDriver().wrapDeviceCekHex(
-    toBytes32Or12(options.ephemeralSecret),
-    toBytes32Or12(options.devicePubkey),
+}): WrappedDeviceCek {
+  const jsonStr = getActiveDriver().wrapDeviceCek(
+    toBytes(options.ephemeralSecret),
+    toBytes(options.deviceRecipientPubkey),
     options.deviceIdHash,
-    toBytes32Or12(options.cek),
+    toBytes(options.cek),
   );
+  return deepFreeze(JSON.parse(jsonStr) as WrappedDeviceCek);
 }
 
 /**
@@ -116,8 +127,8 @@ export function chacha20XorArena(options: {
 }): Uint8Array {
   return getActiveDriver().chacha20XorArena(
     coerceBytes(options.arenaBytes),
-    toBytes32Or12(options.key),
-    toBytes32Or12(options.nonce12),
+    toBytes(options.key),
+    toBytes(options.nonce12),
     options.startBlockCounter ?? 0,
   );
 }

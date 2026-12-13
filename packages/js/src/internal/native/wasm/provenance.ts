@@ -1,7 +1,7 @@
 /**
- * WebAssembly v2 provenance, Ed25519/X25519 signing, ChaCha20/`DAU1`/`DME1` sealing,
- * and preview/royalty validation delegates (`ref[sdk.ts.provenance.security-and-drm]`).
- * Zero `node:*` dependencies.
+ * WebAssembly suite-agile post-quantum provenance, RFC 10073 composite signing, `SLH-DSA-SHAKE-192s`,
+ * `ML-KEM-1024 + P-384` HPKE, `ChaCha20`/`DAU2`/`DME1` sealing, and preview/royalty validation
+ * delegates (`ADR-0031`, `ref[sdk.ts.provenance.security-and-drm]`). Zero `node:*` dependencies.
  *
  * @module
  */
@@ -100,29 +100,49 @@ export function wasmHmacSha256Hex(
   );
 }
 
-export function wasmEd25519PubkeyHex(mem: WasmMemoryArena, seed32: Uint8Array): string {
+export function wasmCompositePubkeyHex(mem: WasmMemoryArena, seed32: Uint8Array): string {
   return mem.withBytes(seed32, (sPtr, sLen) => {
-    mem.checkStatus(mem.exports.dnam_wasm_ed25519_pubkey_hex(sPtr, sLen));
+    mem.checkStatus(mem.exports.dnam_wasm_composite_pubkey_hex(sPtr, sLen));
     return mem.readResultString();
   });
 }
 
-export function wasmEd25519SignHex(
+export function wasmCompositeSignHex(
   mem: WasmMemoryArena,
   seed32: Uint8Array,
   message: Uint8Array,
 ): string {
   return mem.withBytes(seed32, (sPtr, sLen) =>
     mem.withBytes(message, (mPtr, mLen) => {
-      mem.checkStatus(mem.exports.dnam_wasm_ed25519_sign_hex(sPtr, sLen, mPtr, mLen));
+      mem.checkStatus(mem.exports.dnam_wasm_composite_sign_hex(sPtr, sLen, mPtr, mLen));
       return mem.readResultString();
     }),
   );
 }
 
-export function wasmX25519PubkeyHex(mem: WasmMemoryArena, secret32: Uint8Array): string {
-  return mem.withBytes(secret32, (sPtr, sLen) => {
-    mem.checkStatus(mem.exports.dnam_wasm_x25519_pubkey_hex(sPtr, sLen));
+export function wasmSlhDsa192sPubkeyHex(mem: WasmMemoryArena, seed32: Uint8Array): string {
+  return mem.withBytes(seed32, (sPtr, sLen) => {
+    mem.checkStatus(mem.exports.dnam_wasm_slh_dsa_192s_pubkey_hex(sPtr, sLen));
+    return mem.readResultString();
+  });
+}
+
+export function wasmSlhDsa192sSignHex(
+  mem: WasmMemoryArena,
+  seed32: Uint8Array,
+  message: Uint8Array,
+): string {
+  return mem.withBytes(seed32, (sPtr, sLen) =>
+    mem.withBytes(message, (mPtr, mLen) => {
+      mem.checkStatus(mem.exports.dnam_wasm_slh_dsa_192s_sign_hex(sPtr, sLen, mPtr, mLen));
+      return mem.readResultString();
+    }),
+  );
+}
+
+export function wasmHybridKemPubkeyHex(mem: WasmMemoryArena, deviceSeed32: Uint8Array): string {
+  return mem.withBytes(deviceSeed32, (sPtr, sLen) => {
+    mem.checkStatus(mem.exports.dnam_wasm_hybrid_kem_pubkey_hex(sPtr, sLen));
     return mem.readResultString();
   });
 }
@@ -233,13 +253,13 @@ export function wasmSignOemDeviceCert(
   oemVendor: string,
   modelCode: string,
   deviceIdHash: string,
-  pubkeyX2551932: Uint8Array,
+  recipientPubkey: Uint8Array,
 ): string {
   return mem.withBytes(oemSeed32, (sPtr, sLen) =>
     mem.withString(oemVendor, (vPtr, vLen) =>
       mem.withString(modelCode, (mPtr, mLen) =>
         mem.withString(deviceIdHash, (dPtr, dLen) =>
-          mem.withBytes(pubkeyX2551932, (pPtr, pLen) => {
+          mem.withBytes(recipientPubkey, (pPtr, pLen) => {
             mem.checkStatus(
               mem.exports.dnam_wasm_sign_oem_device_cert(
                 sPtr,
@@ -275,13 +295,13 @@ export function wasmVerifyOemDeviceCert(
   );
 }
 
-export function wasmBuildOemCertV2SigningMessage(
+export function wasmBuildOemCertV3SigningMessage(
   mem: WasmMemoryArena,
   oemVendor: string,
   modelCode: string,
   deviceIdHash16: Uint8Array,
-  pubkeyX2551932: Uint8Array,
-  issuerPubkeyEd2551932: Uint8Array,
+  recipientPubkey: Uint8Array,
+  issuerPubkeySlhDsa: Uint8Array,
   assurance: number,
   attestationPolicySha25632?: Uint8Array,
   attestationEvidenceSha25632?: Uint8Array,
@@ -289,12 +309,12 @@ export function wasmBuildOemCertV2SigningMessage(
   return mem.withString(oemVendor, (vPtr, vLen) =>
     mem.withString(modelCode, (mPtr, mLen) =>
       mem.withBytes(deviceIdHash16, (dPtr, dLen) =>
-        mem.withBytes(pubkeyX2551932, (pPtr, pLen) =>
-          mem.withBytes(issuerPubkeyEd2551932, (iPtr, iLen) =>
+        mem.withBytes(recipientPubkey, (pPtr, pLen) =>
+          mem.withBytes(issuerPubkeySlhDsa, (iPtr, iLen) =>
             mem.withBytes(attestationPolicySha25632, (polPtr, polLen) =>
               mem.withBytes(attestationEvidenceSha25632, (evPtr, evLen) => {
                 mem.checkStatus(
-                  mem.exports.dnam_wasm_build_oem_cert_v2_signing_message(
+                  mem.exports.dnam_wasm_build_oem_cert_v3_signing_message(
                     vPtr,
                     vLen,
                     mPtr,
@@ -349,28 +369,19 @@ export function wasmChacha20XorArena(
   );
 }
 
-export function wasmWrapDeviceCekHex(
+export function wasmWrapDeviceCek(
   mem: WasmMemoryArena,
   ephemeralSecret32: Uint8Array,
-  devicePubkey32: Uint8Array,
+  deviceRecipientPubkey: Uint8Array,
   deviceIdHash: string,
   cek32: Uint8Array,
 ): string {
   return mem.withBytes(ephemeralSecret32, (ePtr, eLen) =>
-    mem.withBytes(devicePubkey32, (dPtr, dLen) =>
+    mem.withBytes(deviceRecipientPubkey, (dPtr, dLen) =>
       mem.withString(deviceIdHash, (idPtr, idLen) =>
         mem.withBytes(cek32, (cPtr, cLen) => {
           mem.checkStatus(
-            mem.exports.dnam_wasm_wrap_device_cek_hex(
-              ePtr,
-              eLen,
-              dPtr,
-              dLen,
-              idPtr,
-              idLen,
-              cPtr,
-              cLen,
-            ),
+            mem.exports.dnam_wasm_wrap_device_cek(ePtr, eLen, dPtr, dLen, idPtr, idLen, cPtr, cLen),
           );
           return mem.readResultString();
         }),
@@ -454,16 +465,16 @@ export function wasmUnsealContainer(
   );
 }
 
-export function wasmEncodeDau1Envelope(mem: WasmMemoryArena, specJson: string): Uint8Array {
+export function wasmEncodeDau2Envelope(mem: WasmMemoryArena, specJson: string): Uint8Array {
   return mem.withString(specJson, (sPtr, sLen) => {
-    mem.checkStatus(mem.exports.dnam_wasm_encode_dau1_envelope(sPtr, sLen));
+    mem.checkStatus(mem.exports.dnam_wasm_encode_dau2_envelope(sPtr, sLen));
     return mem.readResultBytes();
   });
 }
 
-export function wasmDecodeDau1Envelope(mem: WasmMemoryArena, wireBytes: Uint8Array): string {
+export function wasmDecodeDau2Envelope(mem: WasmMemoryArena, wireBytes: Uint8Array): string {
   return mem.withBytes(wireBytes, (wPtr, wLen) => {
-    mem.checkStatus(mem.exports.dnam_wasm_decode_dau1_envelope(wPtr, wLen));
+    mem.checkStatus(mem.exports.dnam_wasm_decode_dau2_envelope(wPtr, wLen));
     return mem.readResultString();
   });
 }

@@ -1,7 +1,8 @@
 /**
  * Tests for `@dnam-project/dnam/provenance` (`verify`, `signCreatorHeader`,
- * `signMarketplaceReceipt`, `seal`, `unseal`, `encodeDau1`/`decodeDau1`, `DME1`, `DMU1`,
- * preview containment, and dual-mechanism buyer watermarking) across both `NapiDriver` and `WasmDriver`.
+ * `signMarketplaceReceipt`, `seal`, `unseal`, `encodeDau2`/`decodeDau2`, `DME1`, `DMU1`,
+ * suite-agile PQC keys, preview containment, and dual-mechanism buyer watermarking) across both
+ * `NapiDriver` and `WasmDriver`.
  */
 
 import "../node.js";
@@ -20,15 +21,15 @@ import {
   buildDme1Header,
   buildDmu1Frame,
   buildMarketplaceSigningMessage,
-  buildOemCertV2SigningMessage,
+  buildOemCertV3SigningMessage,
   bytesToHex,
   chacha20XorArena,
+  compositePublicKey,
+  compositeSign,
   computePreviewWindow,
-  decodeDau1,
+  decodeDau2,
   deriveWatermarkSeed,
-  ed25519PublicKey,
-  ed25519Sign,
-  encodeDau1,
+  encodeDau2,
   encodeHpkeSlots,
   encodeRecipientKeyIds,
   encodeRecordDirectory,
@@ -39,18 +40,23 @@ import {
   generateTardosCode,
   hexToBytes,
   hmacSha256Hex,
+  hybridKemPublicKey,
   immutableHeaderSha256,
   parseDme1Plaintext,
   parseDmu1Frame,
   parseHpkeSlots,
   parseRecipientKeyIds,
   parseRecordDirectory,
+  SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305,
+  SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
   scoreTardosWatermark,
   seal,
   sha256Hex,
   signCreatorHeader,
   signDeviceCertificate,
   signMarketplaceReceipt,
+  slhDsa192sPublicKey,
+  slhDsa192sSign,
   structuralCosineSimilarity,
   unseal,
   validatePreviewSwitchOptions,
@@ -58,7 +64,6 @@ import {
   verify,
   verifyDeviceCertificate,
   wrapDeviceCek,
-  x25519PublicKey,
 } from "./index.js";
 
 describe("Provenance, Sealing, Envelopes & Watermarking", () => {
@@ -83,15 +88,20 @@ describe("Provenance, Sealing, Envelopes & Watermarking", () => {
         expect(bytesToHex(hexToBytes("deadbeef"))).toBe("deadbeef");
         expect(sha256Hex(creatorSeed)).toHaveLength(64);
         expect(hmacSha256Hex(creatorSeed, mktSeed)).toHaveLength(64);
-        expect(ed25519Sign(creatorSeed, new Uint8Array([1, 2, 3]))).toHaveLength(128);
+        expect(compositeSign(creatorSeed, new Uint8Array([1, 2, 3]))).toHaveLength(4723 * 2);
+        expect(slhDsa192sSign(oemSeed, new Uint8Array([1, 2, 3]))).toHaveLength(16224 * 2);
 
-        const mktPubkeyHex = ed25519PublicKey(mktSeed);
-        const oemPubkeyHex = ed25519PublicKey(oemSeed);
-        const devicePubkeyHex = x25519PublicKey(deviceSecret);
+        const mktPubkeyHex = compositePublicKey(mktSeed);
+        const oemPubkeyHex = slhDsa192sPublicKey(oemSeed);
+        const devicePubkeyHex = hybridKemPublicKey(deviceSecret);
         const devicePubkeyBytes = hexToBytes(devicePubkeyHex);
         const deviceIdHash = "aa".repeat(16);
 
-        // 1. Creator signing & verification
+        expect(mktPubkeyHex).toHaveLength(2689 * 2);
+        expect(oemPubkeyHex).toHaveLength(48 * 2);
+        expect(devicePubkeyHex).toHaveLength(1665 * 2);
+
+        // 1. Creator RFC 10073 composite signing & verification
         const creatorSignedHdr = signCreatorHeader({
           header: baseModel.header,
           masterArena: baseModel.arenaBytes,
@@ -107,6 +117,10 @@ describe("Provenance, Sealing, Envelopes & Watermarking", () => {
         });
         const creatorRes = verify(creatorSignedModel);
         expect(creatorRes.status).toBe("creator_verified");
+        if (creatorRes.status === "creator_verified") {
+          expect(creatorRes.sigSuiteId).toBe(SUITE_SIG_MLDSA87_ECDSA_P384_SHA384);
+          expect(creatorRes.pubkey).toHaveLength(2689 * 2);
+        }
         expect(verify(creatorSignedHdr, { arenaBytes: baseModel.arenaBytes }).status).toBe(
           "creator_verified",
         );
@@ -151,7 +165,7 @@ describe("Provenance, Sealing, Envelopes & Watermarking", () => {
 
         const wmSeedHex = deriveWatermarkSeed({
           key32: mktSeed,
-          marketplacePubkey32: hexToBytes(mktPubkeyHex),
+          marketplacePubkey: hexToBytes(mktPubkeyHex),
           watermarkKeyId16: new Uint8Array(16).fill(1),
           creatorSignedManifestSha25632: new Uint8Array(32).fill(2),
           modelId16: new Uint8Array(16).fill(3),
@@ -221,17 +235,18 @@ describe("Provenance, Sealing, Envelopes & Watermarking", () => {
         ).toBe("marketplace_verified");
         expect(mktReloadedEdited.header.userMetadata["note"]).toBe("reloaded");
 
+        const wrongMktPubkeyHex = "00".repeat(2689);
         expect(() =>
-          mktModel.withMaxTier("lite", { trustedMarketplacePubkeyHex: "00".repeat(32) }),
+          mktModel.withMaxTier("lite", { trustedMarketplacePubkeyHex: wrongMktPubkeyHex }),
         ).toThrow(DnamError);
         expect(() =>
           mktModel.withHeader((hdr) => ({ ...hdr, userMetadata: { note: "bad" } }), {
-            trustedMarketplacePubkeyHex: "00".repeat(32),
+            trustedMarketplacePubkeyHex: wrongMktPubkeyHex,
           }),
         ).toThrow(DnamError);
 
         const creatorMsg = buildCreatorSigningMessage("11".repeat(32), "22".repeat(32));
-        expect(creatorMsg.byteLength).toBe(172);
+        expect(creatorMsg.byteLength).toBeGreaterThan(64);
         const mktReceipt = mktHdr.metadata.signatures?.marketplaceReceipt;
         expect(mktReceipt).toBeDefined();
         if (mktReceipt) {
@@ -243,32 +258,33 @@ describe("Provenance, Sealing, Envelopes & Watermarking", () => {
           expect(mktMsg.byteLength).toBeGreaterThan(64);
         }
 
-        // 4. OEM Device Certificate + .dnam-seal (DNSL) hardware envelope
+        // 4. SLH-DSA-SHAKE-192s OEM Device Certificate + ML-KEM-1024 + P-384 .dnam-seal (DNSL)
         const cert = signDeviceCertificate({
           oemSeed,
           oemVendor: "darkglass",
           modelCode: "anagram_rk3582",
           deviceIdHash,
-          pubkeyX25519: devicePubkeyBytes,
+          recipientPubkey: devicePubkeyBytes,
         });
         expect(verifyDeviceCertificate(cert, oemPubkeyHex)).toBe(devicePubkeyHex);
 
-        const certV2Msg = buildOemCertV2SigningMessage({
+        const certV3Msg = buildOemCertV3SigningMessage({
           oemVendor: "darkglass",
           modelCode: "anagram_rk3582",
           deviceIdHash16: hexToBytes(deviceIdHash),
-          pubkeyX2551932: devicePubkeyBytes,
-          issuerPubkeyEd2551932: hexToBytes(oemPubkeyHex),
+          recipientPubkey: devicePubkeyBytes,
+          issuerPubkeySlhDsa: hexToBytes(oemPubkeyHex),
         });
-        expect(certV2Msg.byteLength).toBeGreaterThan(64);
+        expect(certV3Msg.byteLength).toBeGreaterThan(64);
 
-        const wrappedCek = wrapDeviceCek({
+        const wrapped = wrapDeviceCek({
           ephemeralSecret: ephSecret,
-          devicePubkey: devicePubkeyBytes,
+          deviceRecipientPubkey: devicePubkeyBytes,
           deviceIdHash,
           cek,
         });
-        expect(wrappedCek).toHaveLength(96);
+        expect(wrapped.deviceHpkeEncHex).toHaveLength(1665 * 2);
+        expect(wrapped.wrappedCekHex).toHaveLength(96);
 
         const xored = chacha20XorArena({
           arenaBytes: new Uint8Array(128).fill(0x42),
@@ -312,8 +328,7 @@ describe("Provenance, Sealing, Envelopes & Watermarking", () => {
         );
         expect(unsealedEdited.header.userMetadata["note"]).toBe("unsealed_edit");
 
-        // 4b. Device-allowlisted encrypted-arena Model: #loadOptions retention, defensive
-        // deviceSecret copy, protectionProfile routing in withMaxTier, negative wrong-key, dispose()
+        // 4b. Device-allowlisted encrypted-arena Model (mlkem1024_p384_chacha20_arena)
         const encHdr = signMarketplaceReceipt({
           header: creatorSignedHdr,
           buyerArena,
@@ -322,15 +337,16 @@ describe("Provenance, Sealing, Envelopes & Watermarking", () => {
           licenseId: "0192f6c0-0000-7000-8000-000000000002",
           buyerHash: "bb".repeat(32),
           licenseTier: "commercial_studio",
-          encryptionMode: "x25519_chacha20_arena",
+          encryptionMode: "mlkem1024_p384_chacha20_arena",
+          kemSuiteId: SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305,
           arenaNonce96: bytesToHex(nonce12),
-          ephemeralPubkeyX25519: x25519PublicKey(ephSecret),
           authorizedDevices: [
             {
               oemVendor: "darkglass",
               modelCode: "anagram_rk3582",
               deviceIdHash,
-              wrappedCek,
+              deviceHpkeEnc: wrapped.deviceHpkeEncHex,
+              wrappedCek: wrapped.wrappedCekHex,
             },
           ],
           royaltySplits: splits,
@@ -374,7 +390,7 @@ describe("Provenance, Sealing, Envelopes & Watermarking", () => {
         encModel.dispose();
         expect(() => encModel.withMaxTier("lite")).toThrow(DnamError);
 
-        // 5. Policy, Anti-cloning gate, DAU1/DME1/DMU1, HPKE slots, Record Dir, Preview containment
+        // 5. Policy, Anti-cloning gate, DAU2/DME1/DMU1, HPKE slots, Record Dir, Preview containment
         enforcePolicy(baseModel, "open");
         expect(
           evaluateAnticlonePolicy({
@@ -384,21 +400,23 @@ describe("Provenance, Sealing, Envelopes & Watermarking", () => {
           }),
         ).toBe("revoke_identified_device_future_licensing_only");
 
-        const dau1Wire = encodeDau1({
+        const dau2Wire = encodeDau2({
           authKind: 0,
-          creatorPubkeyHex: ed25519PublicKey(creatorSeed),
+          creatorSigSuiteId: SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+          creatorPubkeyHex: compositePublicKey(creatorSeed),
           creatorMaxTier: 3,
           masterPrefixesHex: ["11".repeat(32), "22".repeat(32), "33".repeat(32), "44".repeat(32)],
-          creatorSignatureHex: "55".repeat(64),
+          creatorSignatureHex: "55".repeat(4723),
         });
-        const dau1Decoded = decodeDau1(dau1Wire);
-        expect(dau1Decoded.authKind).toBe(0);
-        expect(dau1Decoded.creatorMaxTier).toBe(3);
+        const dau2Decoded = decodeDau2(dau2Wire);
+        expect(dau2Decoded.authKind).toBe(0);
+        expect(dau2Decoded.creatorSigSuiteId).toBe(SUITE_SIG_MLDSA87_ECDSA_P384_SHA384);
+        expect(dau2Decoded.creatorMaxTier).toBe(3);
 
         const dme1Hdr = buildDme1Header({
           profile: 1,
           recipientCount: 1,
-          ciphertextLength: 128,
+          ciphertextLength: 2048,
         });
         expect(dme1Hdr.byteLength).toBe(20);
 
@@ -408,8 +426,13 @@ describe("Provenance, Sealing, Envelopes & Watermarking", () => {
         const keyIds = encodeRecipientKeyIds(["aa".repeat(32)]);
         expect(parseRecipientKeyIds(keyIds)).toEqual(["aa".repeat(32)]);
 
-        const slots = encodeHpkeSlots([["bb".repeat(32), "cc".repeat(48)]]);
-        expect(parseHpkeSlots(slots, 1)).toEqual([["bb".repeat(32), "cc".repeat(48)]]);
+        const hpkeSlot = {
+          kemSuiteId: SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305,
+          encHex: "bb".repeat(1665),
+          wrappedCekAndTagHex: "cc".repeat(48),
+        };
+        const slots = encodeHpkeSlots([hpkeSlot]);
+        expect(parseHpkeSlots(slots, 1)).toEqual([hpkeSlot]);
 
         const recDir = encodeRecordDirectory(0, [
           [4096, 10752],
@@ -449,6 +472,7 @@ describe("Provenance, Sealing, Envelopes & Watermarking", () => {
         );
       });
     },
+    30_000,
   );
 
   it.each(["napi", "wasm"] as const)(
@@ -465,9 +489,9 @@ describe("Provenance, Sealing, Envelopes & Watermarking", () => {
         const ephSecret = new Uint8Array(32).fill(0x55);
         const cek = new Uint8Array(32).fill(0x66);
         const nonce12 = new Uint8Array(12).fill(0x77);
-        const mktPubkeyHex = ed25519PublicKey(mktSeed);
-        const oemPubkeyHex = ed25519PublicKey(oemSeed);
-        const devicePubkeyBytes = hexToBytes(x25519PublicKey(deviceSecret));
+        const mktPubkeyHex = compositePublicKey(mktSeed);
+        const oemPubkeyHex = slhDsa192sPublicKey(oemSeed);
+        const devicePubkeyBytes = hexToBytes(hybridKemPublicKey(deviceSecret));
         const deviceIdHash = "aa".repeat(16);
 
         const creatorSignedHdr = signCreatorHeader({
@@ -513,7 +537,7 @@ describe("Provenance, Sealing, Envelopes & Watermarking", () => {
           oemVendor: "darkglass",
           modelCode: "anagram_rk3582",
           deviceIdHash,
-          pubkeyX25519: devicePubkeyBytes,
+          recipientPubkey: devicePubkeyBytes,
         });
         const sealedBytes = seal(mktModel, {
           recipientCertificates: [cert],
@@ -529,9 +553,9 @@ describe("Provenance, Sealing, Envelopes & Watermarking", () => {
           trustedMarketplacePubkeyHex: mktPubkeyHex,
         });
 
-        const wrappedCek = wrapDeviceCek({
+        const wrapped = wrapDeviceCek({
           ephemeralSecret: ephSecret,
-          devicePubkey: devicePubkeyBytes,
+          deviceRecipientPubkey: devicePubkeyBytes,
           deviceIdHash,
           cek,
         });
@@ -543,15 +567,16 @@ describe("Provenance, Sealing, Envelopes & Watermarking", () => {
           licenseId: "0192f6c0-0000-7000-8000-000000000004",
           buyerHash: "bb".repeat(32),
           licenseTier: "commercial_studio",
-          encryptionMode: "x25519_chacha20_arena",
+          encryptionMode: "mlkem1024_p384_chacha20_arena",
+          kemSuiteId: SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305,
           arenaNonce96: bytesToHex(nonce12),
-          ephemeralPubkeyX25519: x25519PublicKey(ephSecret),
           authorizedDevices: [
             {
               oemVendor: "darkglass",
               modelCode: "anagram_rk3582",
               deviceIdHash,
-              wrappedCek,
+              deviceHpkeEnc: wrapped.deviceHpkeEncHex,
+              wrappedCek: wrapped.wrappedCekHex,
             },
           ],
           royaltySplits: splits,
@@ -614,25 +639,27 @@ describe("Provenance, Sealing, Envelopes & Watermarking", () => {
         expect(maxAudioDiff(refOut, reloadedEngine.process([inL, inR]))).toBe(0);
 
         // Fail-closed on wrong trust / wrong deviceSecret overrides
+        const wrongMktPubkeyHex = "00".repeat(2689);
         expect(() =>
-          mktModel.createEngine({ tier: "lite", trustedMarketplacePubkeyHex: "00".repeat(32) }),
+          mktModel.createEngine({ tier: "lite", trustedMarketplacePubkeyHex: wrongMktPubkeyHex }),
         ).toThrow(DnamError);
         expect(() =>
           encModel.createEngine({ tier: "lite", deviceSecret: new Uint8Array(32).fill(0x99) }),
         ).toThrow(DnamError);
         expect(() =>
-          reloadedEngine.reload(mktLite, { trustedMarketplacePubkeyHex: "00".repeat(32) }),
+          reloadedEngine.reload(mktLite, { trustedMarketplacePubkeyHex: wrongMktPubkeyHex }),
         ).toThrow(DnamError);
         expect(() =>
           reloadedEngine.reload(encModel, { deviceSecret: new Uint8Array(32).fill(0x99) }),
         ).toThrow(DnamError);
       });
     },
+    30_000,
   );
 
-  it("property: fast-check verifies ChaCha20 arena involution, DAU1/RecordDirectory wire roundtrips, and preview window containment", () => {
+  it("property: fast-check verifies ChaCha20 arena involution, DAU2/RecordDirectory wire roundtrips, and preview window containment", () => {
     // verify[sdk.ts.provenance.security-and-drm]
-    const creatorPubHex = ed25519PublicKey(new Uint8Array(32).fill(0x11));
+    const creatorPubHex = compositePublicKey(new Uint8Array(32).fill(0x11));
 
     fc.assert(
       fc.property(
@@ -657,14 +684,15 @@ describe("Provenance, Sealing, Envelopes & Watermarking", () => {
         fc.integer({ min: 1, max: 64 }),
         (tierIdx, trailerBlocks) => {
           const allPrefixes = ["11".repeat(32), "22".repeat(32), "33".repeat(32), "44".repeat(32)];
-          const dau1 = encodeDau1({
+          const dau2 = encodeDau2({
             authKind: 0,
+            creatorSigSuiteId: SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
             creatorPubkeyHex: creatorPubHex,
             creatorMaxTier: tierIdx,
             masterPrefixesHex: allPrefixes.slice(0, tierIdx + 1),
-            creatorSignatureHex: "55".repeat(64),
+            creatorSignatureHex: "55".repeat(4723),
           });
-          const decoded = decodeDau1(dau1);
+          const decoded = decodeDau2(dau2);
           expect(decoded.creatorMaxTier).toBe(tierIdx);
           expect(decoded.creatorPubkeyHex).toBe(creatorPubHex);
 

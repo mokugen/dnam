@@ -54,31 +54,31 @@ export function napiSignOemDeviceCert(
   oemVendor: string,
   modelCode: string,
   deviceIdHash: string,
-  pubkeyX2551932: Uint8Array,
+  recipientPubkey: Uint8Array,
 ): string {
   return callNapi(() =>
-    addon.signOemDeviceCertNative(oemSeed32, oemVendor, modelCode, deviceIdHash, pubkeyX2551932),
+    addon.signOemDeviceCertNative(oemSeed32, oemVendor, modelCode, deviceIdHash, recipientPubkey),
   );
 }
 
-export function napiBuildOemCertV2SigningMessage(
+export function napiBuildOemCertV3SigningMessage(
   addon: RawNapiAddon,
   oemVendor: string,
   modelCode: string,
   deviceIdHash16: Uint8Array,
-  pubkeyX2551932: Uint8Array,
-  issuerPubkeyEd2551932: Uint8Array,
+  recipientPubkey: Uint8Array,
+  issuerPubkeySlhDsa: Uint8Array,
   assurance: number,
   attestationPolicySha25632?: Uint8Array,
   attestationEvidenceSha25632?: Uint8Array,
 ): Uint8Array {
   return callNapi(() =>
-    addon.buildOemCertV2SigningMessageNative(
+    addon.buildOemCertV3SigningMessageNative(
       oemVendor,
       modelCode,
       deviceIdHash16,
-      pubkeyX2551932,
-      issuerPubkeyEd2551932,
+      recipientPubkey,
+      issuerPubkeySlhDsa,
       assurance,
       attestationPolicySha25632,
       attestationEvidenceSha25632,
@@ -160,7 +160,7 @@ export function napiValidatePreviewSwitchOptions(
 export function napiDeriveWatermarkSeedHex(
   addon: RawNapiAddon,
   key32: Uint8Array,
-  marketplacePubkey32: Uint8Array,
+  marketplacePubkey: Uint8Array,
   watermarkKeyId16: Uint8Array,
   creatorSignedManifestSha25632: Uint8Array,
   modelId16: Uint8Array,
@@ -172,7 +172,7 @@ export function napiDeriveWatermarkSeedHex(
   return callNapi(() =>
     addon.deriveWatermarkSeedHexNative(
       key32,
-      marketplacePubkey32,
+      marketplacePubkey,
       watermarkKeyId16,
       creatorSignedManifestSha25632,
       modelId16,

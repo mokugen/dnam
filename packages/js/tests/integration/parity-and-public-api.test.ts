@@ -236,6 +236,76 @@ describe("Public API surface, 0-ULP behavioral parity, WASM denormals & performa
     }
   });
 
+  it("verifies N-API <-> WASM parity across Lite..Ultra, 1->1 mono & 2->2 stereo, and Live (PDC 20/20/3) vs Master (PDC 38/32/3) across 44.1..384 kHz", () => {
+    // verify[sdk.ts.engine.behavioral-parity]
+    // verify[sdk.ts.runtime.dual-target-drivers]
+    const napiDriver = loadNodeDriverSync();
+    const wasmDriver = loadNodeWasmDriverSync();
+    const stereoContainer = rootMod.Model.reference({ inputs: 2, outputMode: "stereo" }).toBytes();
+    const monoContainer = rootMod.Model.reference({ inputs: 1, outputMode: "mono" }).toBytes();
+    const frames = 64;
+    const shortL = new Float32Array(frames);
+    const shortR = new Float32Array(frames);
+    for (let i = 0; i < frames; i++) {
+      shortL[i] = Math.sin(i * 0.11) * 0.5;
+      shortR[i] = Math.cos(i * 0.07) * 0.4;
+    }
+
+    const assertClose = (a: Float32Array | undefined, b: Float32Array | undefined): void => {
+      for (let i = 0; i < frames; i++) {
+        expect(Math.abs((a?.[i] ?? 0) - (b?.[i] ?? 0))).toBeLessThan(1e-5);
+      }
+    };
+
+    const runPair = (
+      container: Uint8Array,
+      tier: (typeof tiers)[number],
+      sampleRate: number,
+      offlineBounce: boolean,
+      expectedPdc: number,
+      input: Float32Array | readonly [Float32Array, Float32Array],
+    ) => {
+      const runWith = (driver: ReturnType<typeof loadNodeDriverSync>) =>
+        withDriver(driver, () => {
+          using model = rootMod.Model.from(container);
+          using engine = model.createEngine({
+            tier,
+            backend: "scalar",
+            sampleRate,
+            offlineBounce,
+            maximizeTierOnBounce: false,
+          });
+          expect(engine.latencySamples).toBe(expectedPdc);
+          return engine.process(input, { blockSize: 64 });
+        });
+      const napiOut = runWith(napiDriver);
+      const wasmOut = runWith(wasmDriver);
+      assertClose(napiOut[0], wasmOut[0]);
+      if (napiOut.length > 1) {
+        assertClose(napiOut[1], wasmOut[1]);
+      }
+    };
+
+    const rateMatrix = [
+      [44_100, 20, 38],
+      [48_000, 20, 38],
+      [96_000, 20, 38],
+      [176_400, 20, 32],
+      [192_000, 20, 32],
+      [352_800, 3, 3],
+      [384_000, 3, 3],
+    ] as const;
+
+    for (const [sr, livePdc, masterPdc] of rateMatrix) {
+      for (const tier of tiers) {
+        runPair(stereoContainer, tier, sr, false, livePdc, [shortL, shortR]);
+        runPair(stereoContainer, tier, sr, true, masterPdc, [shortL, shortR]);
+        runPair(monoContainer, tier, sr, false, livePdc, shortL);
+        runPair(monoContainer, tier, sr, true, masterPdc, shortL);
+      }
+    }
+  });
+
   it("verifies WASM SIMD128 parity and subnormal/denormal flushing without NaN or underflow traps", () => {
     // verify[sdk.ts.engine.behavioral-parity]
     // verify[sdk.ts.runtime.dual-target-drivers]

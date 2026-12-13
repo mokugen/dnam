@@ -1,6 +1,6 @@
 /**
- * Curated exports for `@dnam-project/dnam/provenance` (`ref[sdk.ts.layout.curated-exports]`,
- * `ref[sdk.ts.provenance.security-and-drm]`).
+ * Curated exports for `@dnam-project/dnam/provenance` (`ADR-0031`,
+ * `ref[sdk.ts.layout.curated-exports]`, `ref[sdk.ts.provenance.security-and-drm]`).
  *
  * @module
  */
@@ -8,27 +8,33 @@
 export {
   buildDme1Header,
   buildDmu1Frame,
-  type Dau1EnvelopeSpec,
-  type DecodedDau1Envelope,
-  decodeDau1,
-  encodeDau1,
+  type Dau2EnvelopeSpec,
+  type DecodedDau2Envelope,
+  decodeDau2,
+  encodeDau2,
   encodeHpkeSlots,
   encodeRecipientKeyIds,
   encodeRecordDirectory,
+  type HpkeSlotEntry,
   parseDme1Plaintext,
   parseDmu1Frame,
   parseHpkeSlots,
   parseRecipientKeyIds,
   parseRecordDirectory,
-} from "./dau1.js";
+} from "./dau2.js";
 export {
   bytesToHex,
-  ed25519PublicKey,
-  ed25519Sign,
+  compositePublicKey,
+  compositeSign,
   hexToBytes,
   hmacSha256Hex,
+  hybridKemPublicKey,
+  SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305,
+  SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+  SUITE_SIG_SLH_DSA_SHAKE_192S,
   sha256Hex,
-  x25519PublicKey,
+  slhDsa192sPublicKey,
+  slhDsa192sSign,
 } from "./keys.js";
 export {
   computePreviewWindow,
@@ -41,12 +47,13 @@ export {
   seal,
   type UnsealOptions,
   unseal,
+  type WrappedDeviceCek,
   wrapDeviceCek,
 } from "./seal.js";
 export {
   buildCreatorSigningMessage,
   buildMarketplaceSigningMessage,
-  buildOemCertV2SigningMessage,
+  buildOemCertV3SigningMessage,
   signCreatorHeader,
   signDeviceCertificate,
   signMarketplaceReceipt,

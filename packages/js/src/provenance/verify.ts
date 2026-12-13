@@ -1,7 +1,7 @@
 /**
  * Container provenance verification (`verify`), distribution policy enforcement (`enforcePolicy`),
  * anti-cloning gate evaluation, and preset-safe RFC 8785 JCS `immutableHeaderSha256`
- * (`ref[sdk.ts.provenance.security-and-drm]`, `ref[sec.jcs.immutable-header-digest]`).
+ * (`ADR-0031`, `ref[sdk.ts.provenance.security-and-drm]`, `ref[sec.jcs.immutable-header-digest]`).
  *
  * @module
  */
@@ -20,7 +20,8 @@ export type VerificationResult =
   | {
       readonly status: "creator_verified";
       readonly signerId: string;
-      readonly pubkeyEd25519: string;
+      readonly sigSuiteId: number;
+      readonly pubkey: string;
     }
   | {
       readonly status: "marketplace_verified";
@@ -49,8 +50,8 @@ export type AnticloneAction =
   | "revoke_identified_device_future_licensing_only";
 
 /**
- * Verifies a `Model` (or `(header, arenaBytes)`) against its embedded `Ed25519` creator
- * signature and optional marketplace receipt (`ref[sdk.ts.provenance.security-and-drm]`).
+ * Verifies a `Model` (or `(header, arenaBytes)`) against its embedded RFC 10073 composite
+ * creator signature and optional marketplace receipt (`ref[sdk.ts.provenance.security-and-drm]`).
  */
 export function verify<TParams extends ParameterValueMap = Record<string, number | string>>(
   modelOrHeader: Model<TParams> | ModelHeader | string,
@@ -83,7 +84,8 @@ export function verify<TParams extends ParameterValueMap = Record<string, number
   const raw = JSON.parse(resJson) as {
     status: string;
     signerId: string | null;
-    pubkeyEd25519: string | null;
+    sigSuiteId: number | null;
+    pubkey: string | null;
     marketplaceId: string | null;
     licenseId: string | null;
     licenseTier: string | null;
@@ -92,7 +94,8 @@ export function verify<TParams extends ParameterValueMap = Record<string, number
     return Object.freeze({
       status: "creator_verified",
       signerId: raw.signerId ?? "",
-      pubkeyEd25519: raw.pubkeyEd25519 ?? "",
+      sigSuiteId: raw.sigSuiteId ?? 0,
+      pubkey: raw.pubkey ?? "",
     });
   }
   if (raw.status === "marketplace_verified") {

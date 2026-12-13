@@ -182,6 +182,31 @@ describe("wasm/loader async instantiation & maximumPages preservation", () => {
       );
       expect(releaseMod).toBeInstanceOf(WebAssembly.Module);
       expect(fetchedUrl).toContain("/wasm/release/dnam.wasm");
+
+      // 9. Verify compileStreaming fast path on application/wasm Response
+      vi.resetModules();
+      const freshStream = await import("./loader.js");
+      g["fetch"] = async () =>
+        new Response(
+          rawBytes.buffer.slice(rawBytes.byteOffset, rawBytes.byteOffset + rawBytes.byteLength),
+          { status: 200, headers: { "content-type": "application/wasm" } },
+        );
+      const streamedMod = await freshStream.compileWasmModuleImpl(import.meta.url, {
+        url: "https://example.invalid/dnam.wasm",
+      });
+      expect(streamedMod).toBeInstanceOf(WebAssembly.Module);
+
+      // 10. Verify synchronous WebAssembly.Instance is rejected on a simulated browser main thread
+      const prevWin = g["window"];
+      const prevDoc = g["document"];
+      try {
+        g["window"] = {};
+        g["document"] = {};
+        expect(() => instantiateWasmImpl(defaultMod)).toThrow(DnamError);
+      } finally {
+        g["window"] = prevWin;
+        g["document"] = prevDoc;
+      }
     } finally {
       g["fetch"] = prevFetch;
     }
