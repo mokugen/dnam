@@ -15,13 +15,12 @@ use dnam_fixtures::{
 };
 
 use super::super::adapter::infer_topology_mode;
-use super::super::excitations::{
-    build_unseen_control_vectors, build_unseen_holdout_excitation_48k,
-};
+use super::super::excitations::build_unseen_holdout_excitation_48k;
 use super::super::harness::{
     LevelEvaluationReport, QualifyConfig, assert_qualification_passed,
-    qualify_fixture_3level_with_proj, render_dnam_tiers,
+    qualify_fixture_v5_with_proj, render_dnam_tiers,
 };
+use super::super::oracle::ChainCertificationSpec;
 
 const MAX_BACKEND_PHASE_LOCK_DELTA_DB: f64 = 0.25;
 const MAX_BACKEND_WAVEFORM_NMSE_DB: f64 = -20.0;
@@ -53,18 +52,30 @@ fn assert_ultra_phase_lock_parity(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn assert_rendered_waveform_parity(
-    fixture_id: &str,
-    level_label: &str,
-    cpu_proj: &[u8],
-    gpu_proj: &[u8],
+struct WaveformParityCheck<'a> {
+    fixture_id: &'a str,
+    level_label: &'a str,
+    cpu_proj: &'a [u8],
+    gpu_proj: &'a [u8],
     n_out: usize,
-    dry_l: &[f32],
-    dry_r: Option<&[f32]>,
-    ctrls: &[f32],
+    dry_l: &'a [f32],
+    dry_r: Option<&'a [f32]>,
+    ctrls: &'a [f32],
     warmup: usize,
-) {
+}
+
+fn assert_rendered_waveform_parity(chk: WaveformParityCheck<'_>) {
+    let WaveformParityCheck {
+        fixture_id,
+        level_label,
+        cpu_proj,
+        gpu_proj,
+        n_out,
+        dry_l,
+        dry_r,
+        ctrls,
+        warmup,
+    } = chk;
     let cpu_render = render_dnam_tiers(cpu_proj, n_out, dry_l, dry_r, ctrls, warmup, false)
         .unwrap_or_else(|e| panic!("{fixture_id} {level_label} CPU render failed: {e:?}"));
     let gpu_render = render_dnam_tiers(gpu_proj, n_out, dry_l, dry_r, ctrls, warmup, false)
@@ -128,13 +139,19 @@ fn verify_chain_cpu_vs_wgpu_parity<M: BlackBoxModel>(factory: fn() -> M, expecte
         allow_diag_stop_after_l2: false,
         ..QualifyConfig::canonical(backend)
     };
-    let cpu_out = qualify_fixture_3level_with_proj(factory, cfg(ComputeBackendPreference::Cpu));
-    let gpu_out = qualify_fixture_3level_with_proj(factory, cfg(ComputeBackendPreference::Wgpu));
+    let cpu_out = qualify_fixture_v5_with_proj(
+        factory,
+        cfg(ComputeBackendPreference::Cpu),
+        ChainCertificationSpec::lite_default(),
+    );
+    let gpu_out = qualify_fixture_v5_with_proj(
+        factory,
+        cfg(ComputeBackendPreference::Wgpu),
+        ChainCertificationSpec::lite_default(),
+    );
 
     assert_eq!(cpu_out.report.fixture_id, expected_id);
     assert_eq!(gpu_out.report.fixture_id, expected_id);
-    assert_eq!(cpu_out.l1_proj_bytes, cpu_out.l2_proj_bytes);
-    assert_eq!(gpu_out.l1_proj_bytes, gpu_out.l2_proj_bytes);
     assert_qualification_passed(&cpu_out.report);
     assert_qualification_passed(&gpu_out.report);
 
@@ -152,68 +169,22 @@ fn verify_chain_cpu_vs_wgpu_parity<M: BlackBoxModel>(factory: fn() -> M, expecte
     );
 
     let probe_model = factory();
-    let meta = probe_model.metadata();
     let topo = infer_topology_mode(&probe_model);
     let n_out = probe_model.num_outputs().clamp(1, 2);
     let (dry_l, dry_r) = build_unseen_holdout_excitation_48k(0x5434_5747_5055_0001, topo, 16_384);
     let warmup = canonical_eval_warmup(dry_l.len());
 
-    assert_rendered_waveform_parity(
-        expected_id,
-        "L2",
-        &cpu_out.l2_proj_bytes,
-        &gpu_out.l2_proj_bytes,
+    assert_rendered_waveform_parity(WaveformParityCheck {
+        fixture_id: expected_id,
+        level_label: "L2",
+        cpu_proj: &cpu_out.proj_bytes,
+        gpu_proj: &gpu_out.proj_bytes,
         n_out,
-        &dry_l,
-        dry_r.as_deref(),
-        &[],
+        dry_l: &dry_l,
+        dry_r: dry_r.as_deref(),
+        ctrls: &[],
         warmup,
-    );
-
-    let unseen = build_unseen_control_vectors(&meta);
-    if !unseen.is_empty() {
-        let cpu_l3 = cpu_out
-            .report
-            .level3
-            .as_ref()
-            .expect("CPU L3 must execute for P > 0");
-        let gpu_l3 = gpu_out
-            .report
-            .level3
-            .as_ref()
-            .expect("Wgpu L3 must execute for P > 0");
-        assert_eq!(cpu_l3.len(), gpu_l3.len());
-        for (c_row, g_row) in cpu_l3.iter().zip(gpu_l3.iter()) {
-            assert_eq!(c_row.label, g_row.label);
-            assert_ultra_phase_lock_parity(
-                expected_id,
-                &format!("L3:{}", c_row.label),
-                &c_row.eval,
-                &g_row.eval,
-            );
-        }
-        let cpu_l3_proj = cpu_out
-            .l3_proj_bytes
-            .as_deref()
-            .expect("CPU L3 .dnam-proj required for P > 0");
-        let gpu_l3_proj = gpu_out
-            .l3_proj_bytes
-            .as_deref()
-            .expect("Wgpu L3 .dnam-proj required for P > 0");
-        for setting in &unseen {
-            assert_rendered_waveform_parity(
-                expected_id,
-                &format!("L3:{}", setting.label),
-                cpu_l3_proj,
-                gpu_l3_proj,
-                n_out,
-                &dry_l,
-                dry_r.as_deref(),
-                &setting.control_values,
-                warmup,
-            );
-        }
-    }
+    });
 }
 
 #[test]

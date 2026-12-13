@@ -282,7 +282,7 @@ fn base_manifest_for_model<M: BlackBoxModel>(model: &M, tag: &str) -> DnamProjMa
     manifest
 }
 
-/// Builds a fixed-setting (`controls_schema = []`) [`DnamProjManifest`] for `L1`/`L2` qualification.
+/// Builds a fixed-setting (`controls_schema = []`) [`DnamProjManifest`] for `P == 0` models.
 #[must_use]
 pub(crate) fn build_star_manifest_for_model<M: BlackBoxModel>(model: &M) -> DnamProjManifest {
     let mut manifest = base_manifest_for_model(model, "StarCenter");
@@ -290,7 +290,7 @@ pub(crate) fn build_star_manifest_for_model<M: BlackBoxModel>(model: &M) -> Dnam
     manifest
 }
 
-/// Builds a parametric (`range` + `switch`) [`DnamProjManifest`] for `L3` qualification.
+/// Builds a parametric (`range` + `switch`) [`DnamProjManifest`] for `P > 0` models.
 #[must_use]
 pub(crate) fn build_parametric_manifest_for_model<M: BlackBoxModel>(model: &M) -> DnamProjManifest {
     let meta = model.metadata();
@@ -323,6 +323,18 @@ pub(crate) fn build_parametric_manifest_for_model<M: BlackBoxModel>(model: &M) -
     }
     manifest.base.controls_schema = schema;
     manifest
+}
+
+/// Builds the single canonical SONA v5.0 [`DnamProjManifest`] for `model`: parametric when
+/// `P > 0` (`range` + `switch` controls), or fixed (`controls_schema = []`) when `P == 0`.
+#[must_use]
+pub(crate) fn build_canonical_manifest_for_model<M: BlackBoxModel>(model: &M) -> DnamProjManifest {
+    let meta = model.metadata();
+    if meta.controls.is_empty() && meta.switches.is_empty() {
+        build_star_manifest_for_model(model)
+    } else {
+        build_parametric_manifest_for_model(model)
+    }
 }
 
 /// Measures empirical `[L, R]` repeatability profiles strictly from `(x, y)` probe renders at `ctrls`.
