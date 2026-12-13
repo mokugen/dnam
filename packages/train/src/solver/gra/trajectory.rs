@@ -3,23 +3,25 @@
 //! [`SonaV5ModelF64`], and per-strip modulation weights (`ADR-0030`,
 //! `ref[train.pipeline.control-projection-fit]`).
 
+mod plan_cache;
+
 use dnam_vm::control::bus::dispatch::MICRO_RAMP_FRAMES;
 use dnam_vm::control::gra::{GRA_MAX_XI, GRA_OUT_DELTA_DIM};
 
 use crate::error::TrainError;
 use crate::perceptual::loss::{UattLossBreakdown, UattLossEvaluator, UattLossWeights};
 use crate::solver::eval::chunked::{
-    ChunkFrameTape, ResolvedEvalPlan, step_host_frame_forward, step_host_frame_reverse,
+    ChunkFrameTape, step_host_frame_forward, step_host_frame_reverse,
 };
 use crate::solver::eval::{
-    LModalBiquadGradsF64, PooledPGradsF64, SonaV5EvalConfig, SonaV5EvalGrads, SonaV5EvalState,
-    SonaV5StripGradsF64, SparseErTapGradsF64, eval_v5_model_chunked_bptt, eval_v5_model_forward,
+    SonaV5EvalConfig, SonaV5EvalGrads, SonaV5EvalState, eval_v5_model_chunked_bptt,
+    eval_v5_model_forward,
 };
 use crate::solver::model::{SONA_V5_STRIPS_ULTRA, SonaV5ModelF64};
-use crate::solver::pooled::op_n_pre::OpNPreGrads;
-use crate::solver::pooled::op_t_quad::OpTQuadAdjointGrads;
 use crate::solver::pooled::op_t_quad::adjoint::OpTQuadReverseState;
-use crate::solver::pooled::op_t_quad::forward::{OpTQuadChunkCheckpoint, OpTQuadStepState};
+use crate::solver::pooled::op_t_quad::forward::OpTQuadStepState;
+
+use self::plan_cache::{TrajectoryChunkCheckpoint, TrajectoryPlanCache, reset_eval_grads_for_tier};
 
 use super::ctrl_latch::{
     apply_gra_81_ctrl_latch_into, build_3khz_microchunk_schedule_81,
@@ -131,49 +133,6 @@ pub struct Gra3kTrajectoryOutput {
     pub strip_ctrl_grads: Box<[StripCtrlGradsF64; SONA_V5_STRIPS_ULTRA]>,
 }
 
-#[derive(Clone)]
-struct TrajectoryChunkCheckpoint {
-    eval_state: SonaV5EvalState,
-    op_t_ckpts: [Option<OpTQuadChunkCheckpoint>; 4],
-}
-
-#[inline]
-fn sentinel_pair_for_equality(inputs_equal: bool) -> (&'static [f64], &'static [f64]) {
-    const ZERO_SENTINEL: [f64; 1] = [0.0];
-    const ONE_SENTINEL: [f64; 1] = [1.0];
-    if inputs_equal {
-        (&ZERO_SENTINEL, &ZERO_SENTINEL)
-    } else {
-        (&ZERO_SENTINEL, &ONE_SENTINEL)
-    }
-}
-
-fn reset_eval_grads_zero(g: &mut SonaV5EvalGrads) {
-    g.strips.fill(SonaV5StripGradsF64::zero());
-    g.t_dense_l.fill(0.0);
-    g.t_dense_r.fill(0.0);
-    g.l_modal.fill(LModalBiquadGradsF64::default());
-    g.t_sparse_er.fill(SparseErTapGradsF64::default());
-    g.transport_quads.fill(OpTQuadAdjointGrads::default());
-    g.g_di_lr = [0.0; 2];
-    g.tier_gain_trim = 0.0;
-    g.pooled_p = PooledPGradsF64::default();
-    g.d_op_t_gain = 0.0;
-    g.d_node0_ret_lr = [0.0; 2];
-    g.d_opt_to_lr = [[0.0; 2]; 16];
-    g.d_node1_send_lr = [0.0; 2];
-    g.d_node1_ret_lr = [0.0; 2];
-    g.d_node1_fb_gain = 0.0;
-    g.d_node1_tau_fb_48k = 0.0;
-    g.d_pooled_q = OpNPreGrads::default();
-    g.d_q_zoh_rate_hz = 0.0;
-    g.d_q_node0_mix = 0.0;
-    g.d_q_node2_mix = 0.0;
-    g.d_tank_dry_mix = 0.0;
-    g.d_wet_scale = 0.0;
-    g.d_slot31_lr = [0.0; 2];
-}
-
 /// Forward-only evaluation of a time-varying `3 kHz` `MODE_A_SWEEP` trajectory (`xi_ticks`
 /// evaluated at `K_ctrl` cadence and linearly micro-ramped every `4` host frames).
 pub fn eval_v5_gra_3khz_trajectory_forward(
@@ -196,7 +155,7 @@ pub fn eval_v5_gra_3khz_trajectory_forward(
     if n == 0 {
         return Ok((Vec::new(), Vec::new()));
     }
-    let (sentinel_l, sentinel_r) = sentinel_pair_for_equality(in_l == in_r);
+    let mut plan_cache = TrajectoryPlanCache::new(in_l == in_r);
     let tick_targets: Vec<[f64; GRA_OUT_DELTA_DIM]> = xi_ticks
         .iter()
         .map(|xi| eval_gra_static_forward_f64(gra, xi).1)
@@ -218,13 +177,17 @@ pub fn eval_v5_gra_3khz_trajectory_forward(
         &mut eff_model,
         &mut eff_cfg,
     );
-    let mut plan = ResolvedEvalPlan::build(&eff_model, &eff_cfg, sentinel_l, sentinel_r);
+    let mut plan_idx = plan_cache.resolve_index(base_model, &eff_model, &eff_cfg, &micro_sched[0]);
     let mut state = SonaV5EvalState {
-        pooled_p: plan.p_params.initial_state(),
+        pooled_p: plan_cache.get(plan_idx).p_params.initial_state(),
         ..SonaV5EvalState::default()
     };
-    let mut op_t_fwd =
-        plan.init_op_t_bank(&eff_model, n, base_cfg.sample_rate_hz.max(44_100.0), false);
+    let mut op_t_fwd = plan_cache.get(plan_idx).init_op_t_bank(
+        &eff_model,
+        n,
+        base_cfg.sample_rate_hz.max(44_100.0),
+        false,
+    );
     let mut out_l = vec![0.0_f64; n];
     let mut out_r = vec![0.0_f64; n];
 
@@ -233,8 +196,9 @@ pub fn eval_v5_gra_3khz_trajectory_forward(
         let end = (start + micro).min(n);
         if m > 0 {
             apply_gra_81_ctrl_latch_into(base_model, base_cfg, gra_m, &mut eff_model, &mut eff_cfg);
-            plan = ResolvedEvalPlan::build(&eff_model, &eff_cfg, sentinel_l, sentinel_r);
+            plan_idx = plan_cache.resolve_index(base_model, &eff_model, &eff_cfg, gra_m);
         }
+        let plan = plan_cache.get(plan_idx);
         for t in start..end {
             let (y, _) = step_host_frame_forward(
                 t,
@@ -242,7 +206,7 @@ pub fn eval_v5_gra_3khz_trajectory_forward(
                 in_r[t],
                 &eff_model,
                 &eff_cfg,
-                &plan,
+                plan,
                 &mut state,
                 &mut op_t_fwd,
                 false,
@@ -278,7 +242,7 @@ pub fn eval_v5_gra_3khz_trajectory_uatt_and_grads(
             actual: in_r.len(),
         });
     }
-    let (sentinel_l, sentinel_r) = sentinel_pair_for_equality(in_l == in_r);
+    let mut plan_cache = TrajectoryPlanCache::new(in_l == in_r);
     let mut tick_tapes = Vec::with_capacity(xi_ticks.len());
     let mut tick_targets = Vec::with_capacity(xi_ticks.len());
     for xi in xi_ticks {
@@ -306,26 +270,33 @@ pub fn eval_v5_gra_3khz_trajectory_uatt_and_grads(
 
     let mut eff_model = base_model.clone();
     let mut eff_cfg = *base_cfg;
+    let init_gra = micro_sched
+        .first()
+        .copied()
+        .unwrap_or([0.0; GRA_OUT_DELTA_DIM]);
     if !micro_sched.is_empty() {
         apply_gra_81_ctrl_latch_into(
             base_model,
             base_cfg,
-            &micro_sched[0],
+            &init_gra,
             &mut eff_model,
             &mut eff_cfg,
         );
     }
-    let first_plan = ResolvedEvalPlan::build(&eff_model, &eff_cfg, sentinel_l, sentinel_r);
+    let first_idx = plan_cache.resolve_index(base_model, &eff_model, &eff_cfg, &init_gra);
     let mut state = SonaV5EvalState {
-        pooled_p: first_plan.p_params.initial_state(),
+        pooled_p: plan_cache.get(first_idx).p_params.initial_state(),
         ..SonaV5EvalState::default()
     };
-    let mut op_t_fwd = first_plan.init_op_t_bank(&eff_model, n, sr, false);
+    let mut op_t_fwd = plan_cache
+        .get(first_idx)
+        .init_op_t_bank(&eff_model, n, sr, false);
     let mut out_l = vec![0.0_f64; n];
     let mut out_r = vec![0.0_f64; n];
     let mut checkpoints = Vec::with_capacity(num_chunks);
+    let mut micro_plan_idx = Vec::with_capacity(micro_sched.len());
 
-    // Pass 1: Streamed forward trajectory recording only chunk-boundary recursive checkpoints.
+    // Pass 1: Streamed forward trajectory recording chunk-boundary checkpoints and plan indices.
     for c in 0..num_chunks {
         let m_start = c * chunk_micros;
         let m_end = (m_start + chunk_micros).min(micro_sched.len());
@@ -341,7 +312,9 @@ pub fn eval_v5_gra_3khz_trajectory_uatt_and_grads(
             let start = m * micro;
             let end = (start + micro).min(n);
             apply_gra_81_ctrl_latch_into(base_model, base_cfg, gra_m, &mut eff_model, &mut eff_cfg);
-            let plan = ResolvedEvalPlan::build(&eff_model, &eff_cfg, sentinel_l, sentinel_r);
+            let p_idx = plan_cache.resolve_index(base_model, &eff_model, &eff_cfg, gra_m);
+            micro_plan_idx.push(p_idx);
+            let plan = plan_cache.get(p_idx);
             for t in start..end {
                 let (y, _) = step_host_frame_forward(
                     t,
@@ -349,7 +322,7 @@ pub fn eval_v5_gra_3khz_trajectory_uatt_and_grads(
                     in_r[t],
                     &eff_model,
                     &eff_cfg,
-                    &plan,
+                    plan,
                     &mut state,
                     &mut op_t_fwd,
                     false,
@@ -370,7 +343,7 @@ pub fn eval_v5_gra_3khz_trajectory_uatt_and_grads(
         Some(&mut adj_r),
     )?;
 
-    // Pass 2: Reverse chunked BPTT replay with bounded chunk tape and reused micro_grads scratch.
+    // Pass 2: Reverse chunked BPTT replay reusing cached micro_plan_idx plans and micro_grads scratch.
     let mut adj_state = SonaV5EvalState::default();
     let mut op_t_rev: [Option<OpTQuadReverseState>; 4] =
         core::array::from_fn(|q| op_t_fwd[q].as_ref().map(|_| OpTQuadReverseState::new(n)));
@@ -380,8 +353,6 @@ pub fn eval_v5_gra_3khz_trajectory_uatt_and_grads(
     let mut micro_grads = SonaV5EvalGrads::zero();
     let max_chunk_frames = (chunk_micros * micro).min(n);
     let mut chunk_tapes: Vec<ChunkFrameTape> = Vec::with_capacity(max_chunk_frames);
-    let mut chunk_plans: Vec<ResolvedEvalPlan> =
-        Vec::with_capacity(chunk_micros.min(micro_sched.len()));
 
     for c in (0..num_chunks).rev() {
         let m_start = c * chunk_micros;
@@ -396,12 +367,11 @@ pub fn eval_v5_gra_3khz_trajectory_uatt_and_grads(
             }
         }
         chunk_tapes.clear();
-        chunk_plans.clear();
         for (m, gra_m) in micro_sched.iter().enumerate().take(m_end).skip(m_start) {
             let start = m * micro;
             let end = (start + micro).min(n);
             apply_gra_81_ctrl_latch_into(base_model, base_cfg, gra_m, &mut eff_model, &mut eff_cfg);
-            let plan = ResolvedEvalPlan::build(&eff_model, &eff_cfg, sentinel_l, sentinel_r);
+            let plan = plan_cache.get(micro_plan_idx[m]);
             for t in start..end {
                 let (_, tape_opt) = step_host_frame_forward(
                     t,
@@ -409,14 +379,13 @@ pub fn eval_v5_gra_3khz_trajectory_uatt_and_grads(
                     in_r[t],
                     &eff_model,
                     &eff_cfg,
-                    &plan,
+                    plan,
                     &mut replay_state,
                     &mut op_t_fwd,
                     true,
                 );
                 chunk_tapes.push(tape_opt.expect("recorded frame tape"));
             }
-            chunk_plans.push(plan);
         }
 
         for m in (m_start..m_end).rev() {
@@ -429,8 +398,8 @@ pub fn eval_v5_gra_3khz_trajectory_uatt_and_grads(
                 &mut eff_model,
                 &mut eff_cfg,
             );
-            let plan = &chunk_plans[m - m_start];
-            reset_eval_grads_zero(&mut micro_grads);
+            let plan = plan_cache.get(micro_plan_idx[m]);
+            reset_eval_grads_for_tier(&mut micro_grads, base_cfg.tier);
             for t in (start..end).rev() {
                 step_host_frame_reverse(
                     t,

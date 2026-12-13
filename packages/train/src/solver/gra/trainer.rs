@@ -190,6 +190,52 @@ pub fn train_gra_hypernetwork_end_to_end(
     let mut best_strips: Vec<_> = (0..active_strips).map(|s| model.strips[s]).collect();
 
     if !active_indices.is_empty() && xi_dim > 0 {
+        // Prebuild per-stem UattLossEvaluator caches once across all optimization steps (`0-ULP`).
+        let active_uatt_evals: Vec<std::sync::Mutex<UattLossEvaluator>> =
+            deterministic_map_ordered(active_indices.len(), cfg.parallel, |k| {
+                let s = &stems[active_indices[k]];
+                let n = s
+                    .dry_l
+                    .len()
+                    .min(s.dry_r.len())
+                    .min(s.target_l.len())
+                    .min(s.target_r.len());
+                let dl = &s.dry_l[..n];
+                let dr = &s.dry_r[..n];
+                let tl = &s.target_l[..n];
+                let tr = &s.target_r[..n];
+                let dry_guide = build_dry_guide_signal(dl, dr, dl == dr);
+                let uatt = UattLossEvaluator::new(
+                    &dry_guide,
+                    tl,
+                    tr,
+                    UattLossConfig {
+                        sample_rate_hz: cfg.sample_rate_hz,
+                        is_stereo: cfg.is_stereo,
+                        ..UattLossConfig::default()
+                    },
+                )?;
+                Ok(std::sync::Mutex::new(uatt))
+            })?;
+
+        let has_long_sweep = active_indices.iter().any(|&idx| {
+            let s = &stems[idx];
+            s.is_sweep && s.target_l.len() >= 16_384
+        });
+        let total_steps = cfg.steps.max(1);
+        let lite_phase_end = if has_long_sweep && cfg.tier != Tier::Lite && total_steps >= 12 {
+            ((total_steps * 2) / 3).clamp(2, total_steps.saturating_sub(4))
+        } else {
+            1
+        };
+        let lite_eval_cfg = SonaV5EvalConfig {
+            tier: Tier::Lite,
+            ..eval_cfg
+        };
+        let mut best_lite_loss = f64::INFINITY;
+        let mut best_lite_gra = gra.clone();
+        let mut best_lite_strip0 = model.strips[0];
+
         let mut theta = Vec::new();
         pack_gra_static_params(&gra, &mut theta);
         if cfg.optimize_strip_ctrl_weights {
@@ -198,7 +244,6 @@ pub fn train_gra_hypernetwork_end_to_end(
             }
         }
         let mut adam = AdamWState::new(theta.len());
-        let total_steps = cfg.steps.max(1);
         let adam_cfg = AdamWConfig {
             beta1: 0.9,
             beta2: 0.99,
@@ -212,6 +257,26 @@ pub fn train_gra_hypernetwork_end_to_end(
         let mut grad_buf = Vec::with_capacity(theta.len());
 
         for step in 0..total_steps {
+            if step == lite_phase_end && lite_phase_end > 1 && best_lite_loss.is_finite() {
+                gra = best_lite_gra.clone();
+                model.strips[0] = best_lite_strip0;
+                theta.clear();
+                pack_gra_static_params(&gra, &mut theta);
+                if cfg.optimize_strip_ctrl_weights {
+                    for s in 0..active_strips {
+                        pack_strip_ctrl_params(&model.strips[s], &mut theta);
+                    }
+                }
+                adam = AdamWState::new(theta.len());
+            }
+            let in_lite_phase = step > 0 && step < lite_phase_end;
+            let step_eval_cfg = if in_lite_phase {
+                &lite_eval_cfg
+            } else {
+                &eval_cfg
+            };
+            let step_strips = SonaV5ModelF64::tier_strip_count(step_eval_cfg.tier);
+
             let per_stem = deterministic_map_ordered(active_indices.len(), cfg.parallel, |k| {
                 let s = &stems[active_indices[k]];
                 let n = s
@@ -222,25 +287,23 @@ pub fn train_gra_hypernetwork_end_to_end(
                     .min(s.target_r.len());
                 let dl = &s.dry_l[..n];
                 let dr = &s.dry_r[..n];
-                let tl = &s.target_l[..n];
-                let tr = &s.target_r[..n];
-                let dry_guide = build_dry_guide_signal(dl, dr, dl == dr);
-                let mut uatt = UattLossEvaluator::new(
-                    &dry_guide,
-                    tl,
-                    tr,
-                    UattLossConfig {
-                        sample_rate_hz: cfg.sample_rate_hz,
-                        is_stereo: cfg.is_stereo,
-                        ..UattLossConfig::default()
-                    },
-                )?;
+                let mut uatt = active_uatt_evals[k]
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let lw = &active_uatt_w[k];
                 if s.is_sweep
                     && let Some(ref xi_ticks) = active_sweeps[k]
                 {
                     let out = eval_v5_gra_3khz_trajectory_uatt_and_grads(
-                        model, &gra, xi_ticks, dl, dr, &eval_cfg, true, &mut uatt, lw,
+                        model,
+                        &gra,
+                        xi_ticks,
+                        dl,
+                        dr,
+                        step_eval_cfg,
+                        true,
+                        &mut uatt,
+                        lw,
                     )?;
                     Ok((out.loss.total, out.gra_grads, out.strip_ctrl_grads))
                 } else {
@@ -250,7 +313,7 @@ pub fn train_gra_hypernetwork_end_to_end(
                         &active_xis[k],
                         dl,
                         dr,
-                        &eval_cfg,
+                        step_eval_cfg,
                         &mut uatt,
                         lw,
                     )?;
@@ -270,7 +333,7 @@ pub fn train_gra_hypernetwork_end_to_end(
                 total_w += w;
                 scale_add_gra_grads(&mut agg_gra, &gg, w);
                 if cfg.optimize_strip_ctrl_weights {
-                    for s in 0..active_strips {
+                    for s in 0..step_strips {
                         scale_add_strip_ctrl_grads(&mut agg_ctrl[s], &scg[s], w);
                     }
                 }
@@ -280,7 +343,13 @@ pub fn train_gra_hypernetwork_end_to_end(
             if step == 0 {
                 initial_loss = mean_loss;
             }
-            if mean_loss < best_loss {
+            if in_lite_phase {
+                if mean_loss < best_lite_loss {
+                    best_lite_loss = mean_loss;
+                    best_lite_gra = gra.clone();
+                    best_lite_strip0 = model.strips[0];
+                }
+            } else if mean_loss < best_loss {
                 best_loss = mean_loss;
                 best_gra = gra.clone();
                 for s in 0..active_strips {
