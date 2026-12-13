@@ -7,7 +7,7 @@
 //! 2. Resting zero-DC equilibrium (`inputs = 0 -> outputs = 0`) across all 18 chains.
 //! 3. `0 ULP` `reset()` == `new()` == `Default::default()` determinism across all chains & decorators.
 //! 4. Stereo channel isolation (zero L/R crosstalk vs dual-mono) on stereo decorators.
-//! 5. Multi-sample-rate (`8 / 16 / 44.1 / 48 / 88.2 / 96 / 192 kHz`) & multi-bit-depth (`12 / 16 / 24 / 32-bit` PCM & `f32`)
+//! 5. Multi-sample-rate (`8 / 16 / 44.1 / 48 / 88.2 / 96 / 176.4 / 192 / 352.8 / 384 kHz`) & multi-bit-depth (`12 / 16 / 24 / 32-bit` PCM & `f32`)
 //!    device contracts across chains and converter decorators.
 //! 6. Property-based (`proptest!`) boundedness including `NaN`/extreme inputs and random formats.
 
@@ -390,16 +390,18 @@ fn test_stereo_decorator_channel_isolation_vs_dual_mono() {
 
 #[test]
 fn test_multi_sample_rate_and_bit_depth_device_contracts() {
-    let sample_rates = [8_000_u32, 16_000, 44_100, 48_000, 88_200, 96_000, 192_000];
+    let sample_rates = [
+        8_000_u32, 16_000, 44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000,
+    ];
     let bit_depths = FixtureBitDepth::ALL;
+    let mut chains = build_all_chains();
 
     for &sr in &sample_rates {
-        for &bd in &bit_depths {
-            let mut chains = build_all_chains();
-            let n_frames = ((sr as usize) / 200).max(128); // ~5 ms block at every rate
-            let in_l = multitone_stimulus(n_frames, sr, 0.45);
-            let in_r = multitone_stimulus(n_frames, sr, 0.30);
+        let n_frames = ((sr as usize) / 200).clamp(128, 512);
+        let in_l = multitone_stimulus(n_frames, sr, 0.45);
+        let in_r = multitone_stimulus(n_frames, sr, 0.30);
 
+        for &bd in &bit_depths {
             for chain in &mut chains {
                 chain.set_sample_rate_hz(sr);
                 chain.set_bit_depth(bd);
@@ -486,6 +488,20 @@ fn test_multi_sample_rate_and_bit_depth_device_contracts() {
     .abs();
     assert!(cross > 1.0e-5);
 
+    // Verify DigitalQuirksDecorator 5.0 ms (1,920 samples) latency does not truncate at 384 kHz.
+    let mut dq_384 = DigitalQuirksDecorator::new(PolarityAndDcOffsetDecorator::new(
+        Chain01SymmetricOd::with_format(384_000, FixtureBitDepth::Float32),
+        false,
+        0.25,
+    ));
+    dq_384.base_latency_ms = 5.0;
+    dq_384.mode_extra_latency_ms = 0.0;
+    let sil_384 = vec![0.0_f32; 2_000];
+    let mut y_dq = vec![0.0_f32; sil_384.len()];
+    dq_384.process_block(&[&sil_384], &mut [&mut y_dq], &[0.0, 0.0, 0.0], &[0]);
+    assert!(y_dq[..1_920].iter().all(|&v| v == 0.0));
+    assert!(y_dq[1_920].abs() > 0.2);
+
     // Growing HumanHandTrajectoryDecorator::lag_samples mid-stream must stay strictly causal & monotone
     struct CtrlProbeFixture;
     impl BlackBoxModel for CtrlProbeFixture {
@@ -560,17 +576,21 @@ proptest! {
         c3 in -1.2f32..1.2f32,
         sw0 in 0u8..4u8,
         temp_c in 10.0f32..50.0f32,
-        sr_idx in 0usize..7usize,
+        sr_idx in 0usize..10usize,
         bd_idx in 0usize..5usize,
     ) {
-        let sr = [8_000_u32, 16_000, 44_100, 48_000, 88_200, 96_000, 192_000][sr_idx];
+        let sr = [
+            8_000_u32, 16_000, 44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000,
+        ][sr_idx];
         let bd = FixtureBitDepth::ALL[bd_idx];
 
         let mut input_l = multitone_stimulus(160, sr, amp);
         let input_r = multitone_stimulus(160, sr, amp * 0.8);
-        // Inject occasional NaN / extreme spike to exercise fault sanitization
+        // Inject occasional NaN / extreme spikes (+-100, +-1e9) to exercise fault sanitization
         input_l[7] = f32::NAN;
         input_l[19] = 250.0;
+        input_l[31] = 1.0e9;
+        input_l[43] = -1.0e9;
         let controls = [c0, c1, c2, c3, f32::NAN];
         let switches = [sw0];
 
@@ -608,9 +628,9 @@ proptest! {
             &controls,
             &switches,
         );
-        // Chain-07 is a linear chorus/rotary without hard clipping, so a +48 dBFS (250.0) input spike stays finite and proportional
-        prop_assert!(out_l.iter().all(|x| x.is_finite() && !x.is_subnormal() && x.abs() <= 400.0));
-        prop_assert!(out_r.iter().all(|x| x.is_finite() && !x.is_subnormal() && x.abs() <= 400.0));
+        // Chain-07 is a linear chorus/rotary without hard clipping, so a sanitized +-1e9 (-> +-1e4) spike stays finite and proportional
+        prop_assert!(out_l.iter().all(|x| x.is_finite() && !x.is_subnormal() && x.abs() <= 15_000.0));
+        prop_assert!(out_r.iter().all(|x| x.is_finite() && !x.is_subnormal() && x.abs() <= 15_000.0));
     }
 }
 

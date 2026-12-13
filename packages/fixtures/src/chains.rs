@@ -209,4 +209,198 @@ mod tests {
         assert_eq!(xover.step(0.0, 500.0, 48_000.0), (0.0, 0.0));
         xover.reset();
     }
+
+    fn build_all_chains_at_rate(
+        sr: u32,
+        bd: crate::FixtureBitDepth,
+    ) -> Vec<Box<dyn crate::BlackBoxModel>> {
+        vec![
+            Box::new(Chain01SymmetricOd::with_format(sr, bd)),
+            Box::new(Chain02GatedAsymmetricFuzz::with_format(sr, bd)),
+            Box::new(Chain03ParallelCleanBlend::with_format(sr, bd)),
+            Box::new(Chain04TubeAmpFmv4x12::with_format(sr, bd)),
+            Box::new(Chain05PureLtiCabAndRoom::with_format(sr, bd)),
+            Box::new(Chain06EnvelopeResonantSvf::with_format(sr, bd)),
+            Box::new(Chain07StereoChorusAndRotary::with_format(sr, bd)),
+            Box::new(Chain08LongBbdEchoAnd30sShimmer::with_format(sr, bd)),
+            Box::new(Chain09La2aOpticalCompressor::with_format(sr, bd)),
+            Box::new(Chain10Oc2OctaveDividerAndRingMod::with_format(sr, bd)),
+            Box::new(Chain11BiAmpBassAndOutputIron::with_format(sr, bd)),
+            Box::new(Chain12FullEndToEndStereoRig::with_format(
+                Chain12RigMode::FixedZeroKnob,
+                sr,
+                bd,
+            )),
+            Box::new(Chain12FullEndToEndStereoRig::with_format(
+                Chain12RigMode::Parametric16,
+                sr,
+                bd,
+            )),
+            Box::new(Chain13TriBandVcaCompressor::with_format(sr, bd)),
+            Box::new(Chain14TriBandCompDistortion::with_format(sr, bd)),
+            Box::new(Chain15TubeAmpHeadDi::with_format(sr, bd)),
+            Box::new(Chain16GranularPitchShimmer::with_format(sr, bd)),
+            Box::new(Chain17BarberpoleSweep::with_format(sr, bd)),
+            Box::new(Chain18ZohQuantizerBitcrusher::with_format(sr, bd)),
+        ]
+    }
+
+    #[test]
+    fn test_all_18_chains_eight_sona_v5_rates_finite_non_silent_and_extreme_sanitization() {
+        use crate::{FixtureBitDepth, SONA_V5_SAMPLE_RATES_HZ};
+
+        let extreme_burst: Vec<f32> = [
+            100.0_f32,
+            -100.0,
+            1.0e9,
+            -1.0e9,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::from_bits(1),
+        ]
+        .into_iter()
+        .cycle()
+        .take(128)
+        .collect();
+
+        for &sr in &SONA_V5_SAMPLE_RATES_HZ {
+            let n = 256_usize;
+            let burst_l: Vec<f32> = (0..n)
+                .map(|i| {
+                    let t = (i as f32) / (sr as f32);
+                    0.55 * (core::f32::consts::TAU * 330.0 * t).sin()
+                        + if i == 0 { 0.45 } else { 0.0 }
+                })
+                .collect();
+            let burst_r: Vec<f32> = (0..n)
+                .map(|i| {
+                    let t = (i as f32) / (sr as f32);
+                    0.45 * (core::f32::consts::TAU * 520.0 * t).sin()
+                        + if i == 0 { 0.35 } else { 0.0 }
+                })
+                .collect();
+
+            for mut chain in build_all_chains_at_rate(sr, FixtureBitDepth::Float32) {
+                let meta = chain.metadata();
+                assert_eq!(chain.sample_rate_hz(), sr);
+                assert_eq!(meta.sample_rate_hz, sr);
+                let ctrls = meta.default_controls();
+                let sws = meta.default_switches();
+                let (mut yl, mut yr) = (vec![0.0_f32; n], vec![0.0_f32; n]);
+                chain.process_block(&[&burst_l, &burst_r], &mut [&mut yl, &mut yr], &ctrls, &sws);
+                assert!(
+                    yl.iter()
+                        .chain(&yr)
+                        .all(|v| v.is_finite() && !v.is_subnormal()),
+                    "{} emitted non-finite or subnormal output at {sr} Hz",
+                    meta.id
+                );
+                let peak = yl
+                    .iter()
+                    .chain(&yr)
+                    .map(|v| v.abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    peak > 1.0e-5,
+                    "{} emitted silent response at {sr} Hz (peak={peak})",
+                    meta.id
+                );
+
+                // Verify +-100 / +-1e9 / NaN / +-Inf / subnormal fault sanitization at 48 / 352.8 / 384 kHz.
+                if matches!(sr, 48_000 | 352_800 | 384_000) {
+                    chain.reset();
+                    let (mut fl, mut fr) = (
+                        vec![0.0_f32; extreme_burst.len()],
+                        vec![0.0_f32; extreme_burst.len()],
+                    );
+                    chain.process_block(
+                        &[&extreme_burst, &extreme_burst],
+                        &mut [&mut fl, &mut fr],
+                        &ctrls,
+                        &sws,
+                    );
+                    assert!(
+                        fl.iter()
+                            .chain(&fr)
+                            .all(|v| v.is_finite() && !v.is_subnormal()),
+                        "{} failed extreme input sanitization at {sr} Hz",
+                        meta.id
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_physical_delay_and_frequency_scaling_48k_to_384k() {
+        use crate::{BlackBoxModel, FixtureBitDepth};
+
+        // 1. Chain-08 40 ms BBD echo scales by exact 8x in 1x samples between 48 kHz and 384 kHz.
+        for (sr, expected_echo_1x) in [(48_000_u32, 1_920_usize), (384_000_u32, 15_360_usize)] {
+            let mut c8 = Chain08LongBbdEchoAnd30sShimmer::with_format(sr, FixtureBitDepth::Float32);
+            let total = expected_echo_1x + OVERSAMPLER_4X_LATENCY_1X + 256;
+            let mut imp = vec![0.0_f32; total];
+            imp[0] = 0.9;
+            let (mut yl, mut yr) = (vec![0.0_f32; total], vec![0.0_f32; total]);
+            // time = -1.0 (40 ms), feedback = -1.0 (minimum FDN), mix = +1.0 (100% wet)
+            c8.process_block(
+                &[&imp, &imp],
+                &mut [&mut yl, &mut yr],
+                &[-1.0, -1.0, 1.0],
+                &[0],
+            );
+            let center = expected_echo_1x + OVERSAMPLER_4X_LATENCY_1X;
+            let pre_peak = yl[center - 64..center - 8]
+                .iter()
+                .map(|v| v.abs())
+                .fold(0.0_f32, f32::max);
+            let echo_peak = yl[center - 4..center + 96]
+                .iter()
+                .map(|v| v.abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                echo_peak > pre_peak * 2.0 && echo_peak > 1.0e-3,
+                "Chain-08 40 ms BBD echo misaligned at {sr} Hz: pre={pre_peak}, echo={echo_peak}"
+            );
+        }
+
+        // 2. Physical 1 kHz tone gain stays within 0.5 dB between 48 kHz, 352.8 kHz, and 384 kHz
+        //    across continuous-time scaled filter/drive/crossover/ZOH chains.
+        let measure_1k_rms = |model: &mut dyn BlackBoxModel, sr: u32| -> f64 {
+            model.set_sample_rate_hz(sr);
+            let ctrls = model.metadata().default_controls();
+            let sws = model.metadata().default_switches();
+            let n = ((sr as usize) * 20) / 1_000; // 20 ms = 20 exact cycles of 1 kHz
+            let settle = n / 2;
+            let stim: Vec<f32> = (0..n)
+                .map(|i| 0.35 * (core::f32::consts::TAU * 1_000.0 * (i as f32) / (sr as f32)).sin())
+                .collect();
+            let (mut yl, mut yr) = (vec![0.0_f32; n], vec![0.0_f32; n]);
+            model.process_block(&[&stim, &stim], &mut [&mut yl, &mut yr], &ctrls, &sws);
+            let energy: f64 = yl[settle..].iter().map(|&v| f64::from(v * v)).sum();
+            (energy / ((n - settle) as f64)).sqrt()
+        };
+
+        let mut freq_models: Vec<Box<dyn BlackBoxModel>> = vec![
+            Box::new(Chain01SymmetricOd::new()),
+            Box::new(Chain04TubeAmpFmv4x12::new()),
+            Box::new(Chain11BiAmpBassAndOutputIron::new()),
+            Box::new(Chain13TriBandVcaCompressor::new()),
+            Box::new(Chain18ZohQuantizerBitcrusher::new()),
+        ];
+        for model in &mut freq_models {
+            let rms_48 = measure_1k_rms(model.as_mut(), 48_000);
+            assert!(rms_48 > 1.0e-3);
+            for sr in [352_800_u32, 384_000_u32] {
+                let rms_hi = measure_1k_rms(model.as_mut(), sr);
+                let delta_db = (20.0 * (rms_hi / rms_48).log10()).abs();
+                assert!(
+                    delta_db < 0.5,
+                    "{} 1 kHz response drifted {delta_db:.3} dB at {sr} Hz (rms_48={rms_48}, rms_hi={rms_hi})",
+                    model.metadata().id
+                );
+            }
+        }
+    }
 }
