@@ -185,8 +185,9 @@ pub mod ds_param_slots {
 
 /// Number of `Vec4` vectors per `(stem, strip)` in `strip_ds` `cell_params` and `param_grads`.
 pub const DS_PARAMS_VEC4_STRIDE: usize = ds_param_slots::TOTAL_SLOTS;
-/// Number of `Vec4` vectors per `(stem, strip, tile)` in `strip_ds` `tile_checkpoints`.
-pub const DS_CKPT_VEC4_STRIDE: usize = 8;
+/// Number of `Vec4` vectors per `(stem, strip, tile)` in `strip_ds` `tile_checkpoints`
+/// (`e_L, e_R, adaa_prev_L, adaa_prev_R, d_prev_L, d_prev_R, nonlin_prev_L, nonlin_prev_R, d_prev2_L, d_prev2_R`).
+pub const DS_CKPT_VEC4_STRIDE: usize = 10;
 /// Number of `Vec4` vectors per `(stem, strip)` in `strip_ds_adj_256` wave boundary header.
 pub const DS_EXIT_ADJ_VEC4_STRIDE: usize = 12;
 /// Number of `Vec4` vectors per `(stem, strip, tile)` in `strip_ds_adj_256` per-tile summaries.
@@ -201,10 +202,14 @@ pub const READOUT_DIR_DOWNSAMPLE_CONTRACT_ADJ: u32 = 2;
 
 /// Half-band filter mode: `1x` direct bypass (zero decimation).
 pub const READOUT_FILTER_BYPASS_1X: u32 = 0;
-/// Half-band filter mode: `Live 2x` 31-tap `HB31_LIVE` decimation.
+/// Half-band filter mode: `Live 2x` 47-tap sinc-equalized `DECIM47_LIVE` decimation (`1`).
 pub const READOUT_FILTER_HB31_LIVE_2X: u32 = 1;
-/// Half-band filter mode: `Master 2x` 63-tap `HB63` decimation.
+/// Canonical alias for `Live 2x` 47-tap `DECIM47_LIVE` decimation (`1`).
+pub const READOUT_FILTER_DECIM47_LIVE_2X: u32 = READOUT_FILTER_HB31_LIVE_2X;
+/// Half-band filter mode: `Master 2x` 63-tap sinc-equalized `DECIM63_MASTER` decimation (`2`).
 pub const READOUT_FILTER_HB63_2X: u32 = 2;
+/// Canonical alias for `Master 2x` 63-tap `DECIM63_MASTER` decimation (`2`).
+pub const READOUT_FILTER_DECIM63_MASTER_2X: u32 = READOUT_FILTER_HB63_2X;
 /// Half-band filter mode: `Master 4x -> 2x` 23-tap `HB23` decimation.
 pub const READOUT_FILTER_HB23_4X_TO_2X: u32 = 3;
 
@@ -212,6 +217,10 @@ pub const READOUT_FILTER_HB23_4X_TO_2X: u32 = 3;
 pub const READOUT_FLAG_MONO_4LANE: u32 = 1 << 0;
 /// Flag appending `2` stereo `G_di` dry columns in `READOUT_DIR_ASSEMBLE_PHI`.
 pub const READOUT_FLAG_INCLUDE_DRY_G_DI: u32 = 1 << 1;
+/// Rate-table selector bit shift in `mode_flags` (`0 = 48 kHz`, `1 = 44.1 kHz`, `2 = 88.2..96 kHz`, `3 = 176.4..192 kHz`).
+pub const READOUT_FLAG_RATE_SHIFT: u32 = 2;
+/// Rate-table selector mask in `mode_flags` (`bits 2..=3`).
+pub const READOUT_FLAG_RATE_MASK: u32 = 0x3 << READOUT_FLAG_RATE_SHIFT;
 
 /// Number of `Vec4` vectors per `(stem, strip)` in `readout_downsample_256` params and grads (`16`).
 pub const READOUT_PARAMS_VEC4_STRIDE: usize = 16;
@@ -392,7 +401,7 @@ const _: () = assert!(GPU_VARPRO_COLUMNS[3] <= GPU_STAT_MAX_COLUMNS && GPU_STAT_
 const _: () = assert!(GPU_L_MODAL_BIQUADS[0] == 8 && GPU_L_MODAL_BIQUADS[3] == 32);
 const _: () = assert!(LM_PARAMS_VEC4_STRIDE == 16 && LM_CKPT_VEC4_STRIDE == 4);
 const _: () = assert!(LM_EXIT_ADJ_VEC4_STRIDE == 8 && LM_TILE_ADJ_VEC4_STRIDE == 16);
-const _: () = assert!(DS_PARAMS_VEC4_STRIDE == 16 && DS_CKPT_VEC4_STRIDE == 8);
+const _: () = assert!(DS_PARAMS_VEC4_STRIDE == 16 && DS_CKPT_VEC4_STRIDE == 10);
 const _: () = assert!(DS_EXIT_ADJ_VEC4_STRIDE == 12 && DS_TILE_ADJ_VEC4_STRIDE == 10);
 const _: () = assert!(READOUT_PARAMS_VEC4_STRIDE == 16);
 const _: () = assert!(OZAKI_WORDS_PER_PAIR == 6 && OZAKI_SPLIT64_WORDS_PER_PAIR == 4);

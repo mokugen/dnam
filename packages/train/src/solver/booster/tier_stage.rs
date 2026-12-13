@@ -35,6 +35,7 @@ pub(super) struct TierCandidateCtx<'a> {
     pub target_l: &'a [f64],
     pub target_r: &'a [f64],
     pub eval_cfg: SonaV5EvalConfig,
+    pub uatt_master: Option<&'a UattEvaluator>,
     pub warmup: usize,
     pub is_stereo: bool,
     pub opt_acoustic: bool,
@@ -415,7 +416,7 @@ pub(super) fn optimize_single_tier_candidate(
             ctx.dry_r,
             ctx.eval_cfg.sample_rate_hz,
             ctx.eval_cfg.oversample_factor,
-            uatt_eval,
+            ctx.uatt_master,
         );
         candidates.push((m, s_live, s_m4));
     }
@@ -429,7 +430,11 @@ pub(super) fn optimize_single_tier_candidate(
             }
             let sc = dual_mode_score(s, m4.as_ref(), ctx.is_stereo);
             let m4_ok = match (prev_master_summary, m4.as_ref()) {
-                (Some(pm), Some(cm)) => is_uatt_pair_monotone(pm, cm),
+                (Some(pm), Some(cm)) => {
+                    is_uatt_pair_monotone(pm, cm)
+                        && cm.composite_score(ctx.is_stereo, false)
+                            <= pm.composite_score(ctx.is_stereo, false) * 0.995
+                }
                 _ => true,
             };
             if m4_ok && best_dual.as_ref().is_none_or(|(_, _, bs)| sc < *bs) {
@@ -522,7 +527,7 @@ pub(super) fn run_incremental_tier_stage(
         ctx.dry_r,
         ctx.eval_cfg.sample_rate_hz,
         ctx.eval_cfg.oversample_factor,
-        uatt_eval,
+        ctx.uatt_master,
     );
 
     let results = deterministic_map_ordered(k_cand, parallel_cfg, |c_idx| {
@@ -565,10 +570,14 @@ pub(super) fn run_incremental_tier_stage(
             ctx.dry_r,
             ctx.eval_cfg.sample_rate_hz,
             ctx.eval_cfg.oversample_factor,
-            uatt_eval,
+            ctx.uatt_master,
         );
         let m4_ok = match (prev_master_summary, m4.as_ref()) {
-            (Some(pm), Some(cm)) => is_uatt_pair_monotone(pm, cm),
+            (Some(pm), Some(cm)) => {
+                is_uatt_pair_monotone(pm, cm)
+                    && cm.composite_score(ctx.is_stereo, false)
+                        <= pm.composite_score(ctx.is_stereo, false) * 0.995
+            }
             _ => true,
         };
         let sc = dual_mode_score(&s, m4.as_ref(), ctx.is_stereo);

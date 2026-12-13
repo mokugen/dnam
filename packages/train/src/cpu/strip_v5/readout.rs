@@ -3,152 +3,21 @@
 //! `BYPASS_1X`, `HB31_LIVE_2X`, `HB63_2X`, and `HB23_4X_TO_2X`; `ADR-0030`,
 //! `ref[train.pipeline.webgpu-scans-and-ozaki]`, `ref[arch.bounce.oversampling]`).
 
-use dnam_kernels::{
-    HB23_DN_ODD_TAPS_OUTER, HB23_HALF_ORDER, HB23_ODD_TAP_COUNT, HB31_DN_ODD_TAPS_OUTER,
-    HB31_HALF_ORDER, HB31_ODD_TAP_COUNT, HB63_DN_ODD_TAPS_OUTER, HB63_HALF_ORDER,
-    HB63_ODD_TAP_COUNT,
-};
+mod filters;
 
 use super::{flush_vec4, flush_zero, load_v4, v4_add_assign, v4_scale};
 use crate::error::TrainError;
 use crate::gpu::abi::{
     READOUT_DIR_ASSEMBLE_PHI, READOUT_DIR_CONTRACT_DOWNSAMPLE_FWD,
     READOUT_DIR_DOWNSAMPLE_CONTRACT_ADJ, READOUT_FILTER_BYPASS_1X, READOUT_FILTER_HB23_4X_TO_2X,
-    READOUT_FILTER_HB31_LIVE_2X, READOUT_FILTER_HB63_2X, READOUT_FLAG_INCLUDE_DRY_G_DI,
-    READOUT_FLAG_MONO_4LANE, READOUT_PARAMS_VEC4_STRIDE, TILE_FRAMES,
+    READOUT_FLAG_INCLUDE_DRY_G_DI, READOUT_FLAG_MONO_4LANE, READOUT_PARAMS_VEC4_STRIDE,
+    TILE_FRAMES,
 };
 use crate::runner::types::{ReadoutDownsampleInput, ReadoutDownsampleOutput};
-
-#[inline(always)]
-fn dot12_fixed_tree(
-    lp: [f32; 4],
-    bp: [f32; 4],
-    hp: [f32; 4],
-    w_lp: [f32; 4],
-    w_bp: [f32; 4],
-    w_hp: [f32; 4],
-) -> f32 {
-    let a0 = lp[0] * w_lp[0] + bp[0] * w_bp[0] + hp[0] * w_hp[0];
-    let a1 = lp[1] * w_lp[1] + bp[1] * w_bp[1] + hp[1] * w_hp[1];
-    let a2 = lp[2] * w_lp[2] + bp[2] * w_bp[2] + hp[2] * w_hp[2];
-    let a3 = lp[3] * w_lp[3] + bp[3] * w_bp[3] + hp[3] * w_hp[3];
-    (a0 + a1) + (a2 + a3)
-}
-
-#[inline(always)]
-fn sample_at(buf: &[f32], idx: isize) -> f32 {
-    if idx < 0 || (idx as usize) >= buf.len() {
-        0.0
-    } else {
-        buf[idx as usize]
-    }
-}
-
-#[inline(always)]
-fn eval_hb_decimate(sig: &[f32], m0: usize, filter_mode: u32) -> f32 {
-    let m0_i = m0 as isize;
-    match filter_mode {
-        READOUT_FILTER_HB31_LIVE_2X => {
-            let d = HB31_DN_ODD_TAPS_OUTER;
-            let h = HB31_HALF_ORDER as isize;
-            let mut out = 0.5 * sample_at(sig, m0_i - h)
-                + d[0] * (sample_at(sig, m0_i) + sample_at(sig, m0_i - 2 * h));
-            for k in 1..HB31_ODD_TAP_COUNT {
-                let k2 = (2 * k) as isize;
-                out += d[k] * (sample_at(sig, m0_i - k2) + sample_at(sig, m0_i - (2 * h - k2)));
-            }
-            flush_zero(out)
-        }
-        READOUT_FILTER_HB63_2X => {
-            let d = HB63_DN_ODD_TAPS_OUTER;
-            let h = HB63_HALF_ORDER as isize;
-            let mut out = 0.5 * sample_at(sig, m0_i - h)
-                + d[0] * (sample_at(sig, m0_i) + sample_at(sig, m0_i - 2 * h));
-            for k in 1..HB63_ODD_TAP_COUNT {
-                let k2 = (2 * k) as isize;
-                out += d[k] * (sample_at(sig, m0_i - k2) + sample_at(sig, m0_i - (2 * h - k2)));
-            }
-            flush_zero(out)
-        }
-        READOUT_FILTER_HB23_4X_TO_2X => {
-            let d = HB23_DN_ODD_TAPS_OUTER;
-            let h = HB23_HALF_ORDER as isize;
-            let mut out = 0.5 * sample_at(sig, m0_i - h)
-                + d[0] * (sample_at(sig, m0_i) + sample_at(sig, m0_i - 2 * h));
-            for k in 1..HB23_ODD_TAP_COUNT {
-                let k2 = (2 * k) as isize;
-                out += d[k] * (sample_at(sig, m0_i - k2) + sample_at(sig, m0_i - (2 * h - k2)));
-            }
-            flush_zero(out)
-        }
-        _ => flush_zero(sample_at(sig, m0_i)),
-    }
-}
-
-#[inline(always)]
-fn eval_hb_transpose(adj_y: &[f32], m_core: usize, filter_mode: u32) -> f32 {
-    if filter_mode == READOUT_FILTER_BYPASS_1X {
-        return flush_zero(adj_y.get(m_core).copied().unwrap_or(0.0));
-    }
-    let is_odd = (m_core & 1) != 0;
-    match filter_mode {
-        READOUT_FILTER_HB31_LIVE_2X => {
-            if is_odd {
-                let n = (m_core + HB31_HALF_ORDER) >> 1;
-                flush_zero(0.5 * adj_y.get(n).copied().unwrap_or(0.0))
-            } else {
-                let half_m = m_core >> 1;
-                let mut acc = 0.0_f32;
-                for (k, &dk) in HB31_DN_ODD_TAPS_OUTER.iter().enumerate() {
-                    let a = adj_y.get(half_m + k).copied().unwrap_or(0.0);
-                    let b = adj_y
-                        .get(half_m + HB31_HALF_ORDER - k)
-                        .copied()
-                        .unwrap_or(0.0);
-                    acc += dk * (a + b);
-                }
-                flush_zero(acc)
-            }
-        }
-        READOUT_FILTER_HB63_2X => {
-            if is_odd {
-                let n = (m_core + HB63_HALF_ORDER) >> 1;
-                flush_zero(0.5 * adj_y.get(n).copied().unwrap_or(0.0))
-            } else {
-                let half_m = m_core >> 1;
-                let mut acc = 0.0_f32;
-                for (k, &dk) in HB63_DN_ODD_TAPS_OUTER.iter().enumerate() {
-                    let a = adj_y.get(half_m + k).copied().unwrap_or(0.0);
-                    let b = adj_y
-                        .get(half_m + HB63_HALF_ORDER - k)
-                        .copied()
-                        .unwrap_or(0.0);
-                    acc += dk * (a + b);
-                }
-                flush_zero(acc)
-            }
-        }
-        READOUT_FILTER_HB23_4X_TO_2X => {
-            if is_odd {
-                let n = (m_core + HB23_HALF_ORDER) >> 1;
-                flush_zero(0.5 * adj_y.get(n).copied().unwrap_or(0.0))
-            } else {
-                let half_m = m_core >> 1;
-                let mut acc = 0.0_f32;
-                for (k, &dk) in HB23_DN_ODD_TAPS_OUTER.iter().enumerate() {
-                    let a = adj_y.get(half_m + k).copied().unwrap_or(0.0);
-                    let b = adj_y
-                        .get(half_m + HB23_HALF_ORDER - k)
-                        .copied()
-                        .unwrap_or(0.0);
-                    acc += dk * (a + b);
-                }
-                flush_zero(acc)
-            }
-        }
-        _ => 0.0,
-    }
-}
+use filters::{
+    dot12_fixed_tree, eval_hb_decimate, eval_hb_transpose, eval_l2_binomial_dot12_ch,
+    eval_l2_binomial_transpose,
+};
 
 /// Evaluates `readout_downsample_256` deterministically on CPU matching the WGSL kernel.
 pub fn run_readout_downsample_cpu(
@@ -170,12 +39,9 @@ pub fn run_readout_downsample_cpu(
     let is_mono = (u.mode_flags & READOUT_FLAG_MONO_4LANE) != 0;
     let include_dry = (u.mode_flags & READOUT_FLAG_INCLUDE_DRY_G_DI) != 0;
     let filter = u.filter_mode;
+    let mode_flags = u.mode_flags;
     let is_decim = filter != READOUT_FILTER_BYPASS_1X;
-    let l2_delay = if filter == READOUT_FILTER_HB23_4X_TO_2X {
-        2_usize
-    } else {
-        1_usize
-    };
+    let is_master4x = filter == READOUT_FILTER_HB23_4X_TO_2X;
     let taps_stride = if is_mono { 3_usize } else { 6_usize };
     let need_taps = total_ss * num_core * taps_stride;
     if input.l2_taps.len() < need_taps || input.l4_taps.len() < need_taps {
@@ -217,19 +83,18 @@ pub fn run_readout_downsample_cpu(
                             input.readout_params[pb + 4],
                             input.readout_params[pb + 5],
                         );
-                        let l2_l = if m_core >= l2_delay {
-                            let f2 = (ss_idx * num_core + (m_core - l2_delay)) * taps_stride;
-                            dot12_fixed_tree(
-                                input.l2_taps[f2],
-                                input.l2_taps[f2 + 1],
-                                input.l2_taps[f2 + 2],
-                                input.readout_params[pb],
-                                input.readout_params[pb + 1],
-                                input.readout_params[pb + 2],
-                            )
-                        } else {
-                            0.0
-                        };
+                        let l2_l = eval_l2_binomial_dot12_ch(
+                            ss_idx,
+                            m_core,
+                            num_core,
+                            taps_stride,
+                            0,
+                            is_master4x,
+                            input.l2_taps,
+                            input.readout_params[pb],
+                            input.readout_params[pb + 1],
+                            input.readout_params[pb + 2],
+                        );
                         sum_l += flush_zero(g_strip * (l2_l + l4_l));
                         if !is_mono {
                             let l4_r = dot12_fixed_tree(
@@ -240,19 +105,18 @@ pub fn run_readout_downsample_cpu(
                                 input.readout_params[pb + 10],
                                 input.readout_params[pb + 11],
                             );
-                            let l2_r = if m_core >= l2_delay {
-                                let f2 = (ss_idx * num_core + (m_core - l2_delay)) * taps_stride;
-                                dot12_fixed_tree(
-                                    input.l2_taps[f2 + 3],
-                                    input.l2_taps[f2 + 4],
-                                    input.l2_taps[f2 + 5],
-                                    input.readout_params[pb + 6],
-                                    input.readout_params[pb + 7],
-                                    input.readout_params[pb + 8],
-                                )
-                            } else {
-                                0.0
-                            };
+                            let l2_r = eval_l2_binomial_dot12_ch(
+                                ss_idx,
+                                m_core,
+                                num_core,
+                                taps_stride,
+                                3,
+                                is_master4x,
+                                input.l2_taps,
+                                input.readout_params[pb + 6],
+                                input.readout_params[pb + 7],
+                                input.readout_params[pb + 8],
+                            );
                             sum_r += flush_zero(g_strip * (l2_r + l4_r));
                         }
                     }
@@ -262,11 +126,11 @@ pub fn run_readout_downsample_cpu(
 
                 for out_f in 0..num_out {
                     let m0 = if is_decim { out_f << 1 } else { out_f };
-                    let yl = eval_hb_decimate(&sig_l, m0, filter);
+                    let yl = eval_hb_decimate(&sig_l, m0, filter, mode_flags);
                     if is_mono {
                         primary_out[stem_idx * num_out + out_f] = yl;
                     } else {
-                        let yr = eval_hb_decimate(&sig_r, m0, filter);
+                        let yr = eval_hb_decimate(&sig_r, m0, filter, mode_flags);
                         let ob = (stem_idx * num_out + out_f) * 2;
                         primary_out[ob] = yl;
                         primary_out[ob + 1] = yr;
@@ -332,19 +196,29 @@ pub fn run_readout_downsample_cpu(
                         let f1 = (f0 + TILE_FRAMES).min(num_core);
                         let mut tile_w = [[0.0_f32; 4]; READOUT_PARAMS_VEC4_STRIDE];
                         for m_core in f0..f1 {
-                            let adj_s_l = eval_hb_transpose(&up_l, m_core, filter);
+                            let adj_s_l = eval_hb_transpose(&up_l, m_core, filter, mode_flags);
                             let adj_s_r = if is_mono {
                                 0.0
                             } else {
-                                eval_hb_transpose(&up_r, m_core, filter)
+                                eval_hb_transpose(&up_r, m_core, filter, mode_flags)
                             };
-                            let adj_s_l2_l = if m_core + l2_delay < num_core {
-                                eval_hb_transpose(&up_l, m_core + l2_delay, filter)
-                            } else {
-                                0.0
-                            };
-                            let adj_s_l2_r = if !is_mono && m_core + l2_delay < num_core {
-                                eval_hb_transpose(&up_r, m_core + l2_delay, filter)
+                            let adj_s_l2_l = eval_l2_binomial_transpose(
+                                &up_l,
+                                m_core,
+                                num_core,
+                                filter,
+                                mode_flags,
+                                is_master4x,
+                            );
+                            let adj_s_l2_r = if !is_mono {
+                                eval_l2_binomial_transpose(
+                                    &up_r,
+                                    m_core,
+                                    num_core,
+                                    filter,
+                                    mode_flags,
+                                    is_master4x,
+                                )
                             } else {
                                 0.0
                             };
@@ -375,19 +249,18 @@ pub fn run_readout_downsample_cpu(
                                 w_l4_l[1],
                                 w_l4_l[2],
                             );
-                            let l2_del_l = if m_core >= l2_delay {
-                                let f2 = (ss_idx * num_core + (m_core - l2_delay)) * taps_stride;
-                                dot12_fixed_tree(
-                                    input.l2_taps[f2],
-                                    input.l2_taps[f2 + 1],
-                                    input.l2_taps[f2 + 2],
-                                    w_l2_l[0],
-                                    w_l2_l[1],
-                                    w_l2_l[2],
-                                )
-                            } else {
-                                0.0
-                            };
+                            let l2_del_l = eval_l2_binomial_dot12_ch(
+                                ss_idx,
+                                m_core,
+                                num_core,
+                                taps_stride,
+                                0,
+                                is_master4x,
+                                input.l2_taps,
+                                w_l2_l[0],
+                                w_l2_l[1],
+                                w_l2_l[2],
+                            );
                             tile_w[12][0] += adj_s_l * (l2_del_l + l4_val_l);
 
                             if !is_mono {
@@ -416,20 +289,18 @@ pub fn run_readout_downsample_cpu(
                                     w_l4_r[1],
                                     w_l4_r[2],
                                 );
-                                let l2_del_r = if m_core >= l2_delay {
-                                    let f2 =
-                                        (ss_idx * num_core + (m_core - l2_delay)) * taps_stride;
-                                    dot12_fixed_tree(
-                                        input.l2_taps[f2 + 3],
-                                        input.l2_taps[f2 + 4],
-                                        input.l2_taps[f2 + 5],
-                                        w_l2_r[0],
-                                        w_l2_r[1],
-                                        w_l2_r[2],
-                                    )
-                                } else {
-                                    0.0
-                                };
+                                let l2_del_r = eval_l2_binomial_dot12_ch(
+                                    ss_idx,
+                                    m_core,
+                                    num_core,
+                                    taps_stride,
+                                    3,
+                                    is_master4x,
+                                    input.l2_taps,
+                                    w_l2_r[0],
+                                    w_l2_r[1],
+                                    w_l2_r[2],
+                                );
                                 tile_w[12][0] += adj_s_r * (l2_del_r + l4_val_r);
                             }
                         }
@@ -478,18 +349,39 @@ pub fn run_readout_downsample_cpu(
                         let lane = local_k & 3;
                         for m_core in 0..num_core {
                             if is_l2 {
-                                if m_core < l2_delay {
-                                    col_l[m_core] = 0.0;
-                                    col_r[m_core] = 0.0;
-                                } else {
-                                    let fb =
-                                        (ss_idx * num_core + (m_core - l2_delay)) * taps_stride;
-                                    col_l[m_core] = flush_zero(input.l2_taps[fb + tap_group][lane]);
-                                    col_r[m_core] = if is_mono {
-                                        0.0
+                                let load_at = |lag: usize| -> (f32, f32) {
+                                    if m_core >= lag {
+                                        let fb = (ss_idx * num_core + (m_core - lag)) * taps_stride;
+                                        (
+                                            flush_zero(input.l2_taps[fb + tap_group][lane]),
+                                            if is_mono {
+                                                0.0
+                                            } else {
+                                                flush_zero(input.l2_taps[fb + 3 + tap_group][lane])
+                                            },
+                                        )
                                     } else {
-                                        flush_zero(input.l2_taps[fb + 3 + tap_group][lane])
-                                    };
+                                        (0.0, 0.0)
+                                    }
+                                };
+                                if is_master4x {
+                                    let (l0, r0) = load_at(0);
+                                    let (l1, r1) = load_at(1);
+                                    let (l2, r2) = load_at(2);
+                                    let (l3, r3) = load_at(3);
+                                    let (l4, r4) = load_at(4);
+                                    col_l[m_core] = flush_zero(
+                                        0.0625 * ((l0 + l4) + 4.0 * (l1 + l3) + 6.0 * l2),
+                                    );
+                                    col_r[m_core] = flush_zero(
+                                        0.0625 * ((r0 + r4) + 4.0 * (r1 + r3) + 6.0 * r2),
+                                    );
+                                } else {
+                                    let (l0, r0) = load_at(0);
+                                    let (l1, r1) = load_at(1);
+                                    let (l2, r2) = load_at(2);
+                                    col_l[m_core] = flush_zero(0.25 * ((l0 + l2) + 2.0 * l1));
+                                    col_r[m_core] = flush_zero(0.25 * ((r0 + r2) + 2.0 * r1));
                                 }
                             } else {
                                 let fb = (ss_idx * num_core + m_core) * taps_stride;
@@ -505,10 +397,10 @@ pub fn run_readout_downsample_cpu(
                         for out_f in 0..num_out {
                             let m0 = if is_decim { out_f << 1 } else { out_f };
                             primary_out[stem_phi_base + col * num_out + out_f] =
-                                eval_hb_decimate(&col_l, m0, filter);
+                                eval_hb_decimate(&col_l, m0, filter, mode_flags);
                             if !is_mono {
                                 primary_out[stem_phi_base + (feat_dim + col) * num_out + out_f] =
-                                    eval_hb_decimate(&col_r, m0, filter);
+                                    eval_hb_decimate(&col_r, m0, filter, mode_flags);
                             }
                         }
                     }
@@ -522,10 +414,10 @@ pub fn run_readout_downsample_cpu(
                     }
                     for out_f in 0..num_out {
                         let m0 = if is_decim { out_f << 1 } else { out_f };
-                        let dl = eval_hb_decimate(&col_l, m0, filter);
+                        let dl = eval_hb_decimate(&col_l, m0, filter, mode_flags);
                         primary_out[stem_phi_base + col_base * num_out + out_f] = dl;
                         if !is_mono {
-                            let dr = eval_hb_decimate(&col_r, m0, filter);
+                            let dr = eval_hb_decimate(&col_r, m0, filter, mode_flags);
                             primary_out[stem_phi_base + (col_base + 1) * num_out + out_f] = dr;
                             primary_out[stem_phi_base + (feat_dim + col_base) * num_out + out_f] =
                                 dl;
@@ -553,7 +445,9 @@ pub fn run_readout_downsample_cpu(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpu::abi::ReadoutDownsampleUniforms;
+    use crate::gpu::abi::{
+        READOUT_FILTER_HB31_LIVE_2X, READOUT_FILTER_HB63_2X, ReadoutDownsampleUniforms,
+    };
 
     #[test]
     fn test_readout_cpu_fwd_adj_inner_product_and_validation() {

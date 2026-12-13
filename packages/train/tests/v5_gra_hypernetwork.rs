@@ -157,7 +157,7 @@ fn test_three_knob_fmv_tone_stack_and_drive_l3_holdout_bibo_and_vm_parity() {
         sample_rate_hz: SAMPLE_RATE_HZ,
         oversample_factor: 1,
         is_stereo: true,
-        steps: 36,
+        steps: 48,
         lr: 4.5e-2,
         weight_decay: 1.0e-5,
         optimize_strip_ctrl_weights: true,

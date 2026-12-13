@@ -36,9 +36,9 @@ pub use params::{
 };
 pub use seeding::find_top_erb_residual_peaks;
 pub use wire_snap::{
-    enforce_lower_tier_lock, set_strip_unity_passthrough, snap_tier_to_exact_wire,
-    tier_new_er_range, tier_new_l_modal_range, tier_new_strip_range, tier_new_t_dense_range,
-    zero_init_additive_tier,
+    enforce_lower_tier_lock, set_strip_unity_passthrough, set_strip_unity_passthrough_with_gain,
+    snap_tier_to_exact_wire, tier_new_er_range, tier_new_l_modal_range, tier_new_strip_range,
+    tier_new_t_dense_range, zero_init_additive_tier,
 };
 
 use seeding::{eval_master4x_aligned_uatt, seed_strip_at_erb_peak};
@@ -156,6 +156,22 @@ pub fn run_constructive_strip_booster(
     let single_input = dl == dr;
     let dry_guide = build_dry_guide_signal(dl, dr, single_input);
     let uatt_eval = UattEvaluator::new(&dry_guide, tl, tr, cfg.sample_rate_hz, 0.0, cfg.is_stereo)?;
+    let pdc_live = crate::solver::eval::CORE_PDC_LIVE_2X;
+    let pdc_master = dnam_kernels::SONA_V5_MASTER_4X_PDC;
+    let uatt_master =
+        if cfg.oversample_factor >= 2 && cfg.sample_rate_hz <= 100_000.0 && n > pdc_master + 256 {
+            let n_m4 = n - pdc_master;
+            Some(UattEvaluator::new(
+                &dry_guide[..n_m4],
+                &tl[pdc_live..pdc_live + n_m4],
+                &tr[pdc_live..pdc_live + n_m4],
+                cfg.sample_rate_hz,
+                0.0,
+                cfg.is_stereo,
+            )?)
+        } else {
+            None
+        };
 
     let mut model = SonaV5ModelF64::new(cfg.sample_rate_hz);
     model.oversample_factor = cfg.oversample_factor;
@@ -182,7 +198,7 @@ pub fn run_constructive_strip_booster(
         // identifies the exact physical Node 2 acoustic transfer function without baking in
         // Live-2x ADAA1 linear-bypass droop (preserving exact Master 4x parity where `d_aligned = d[m-1]`).
         let core_pdc_f = if cfg.oversample_factor >= 2 {
-            16.0
+            crate::solver::eval::CORE_PDC_LIVE_2X as f64
         } else {
             2.0
         };
@@ -259,6 +275,7 @@ pub fn run_constructive_strip_booster(
             target_l: tl,
             target_r: tr,
             eval_cfg: eval_lite_cfg,
+            uatt_master: uatt_master.as_ref(),
             warmup: cfg.warmup_frames,
             is_stereo: cfg.is_stereo,
             opt_acoustic: cfg.run_erb_vector_fit,
@@ -348,6 +365,7 @@ pub fn run_constructive_strip_booster(
             target_l: tl,
             target_r: tr,
             eval_cfg: eval_tier_cfg,
+            uatt_master: uatt_master.as_ref(),
             warmup: cfg.warmup_frames,
             is_stereo: cfg.is_stereo,
             opt_acoustic: false,
@@ -371,7 +389,7 @@ pub fn run_constructive_strip_booster(
             dr,
             cfg.sample_rate_hz,
             cfg.oversample_factor,
-            &uatt_eval,
+            uatt_master.as_ref(),
         );
         let (mut next_model, mut next_sum) = if pass1_is_pure_lti {
             let mut z = cur_model.clone();

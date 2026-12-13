@@ -59,10 +59,12 @@ fn step_ds_channel_adj(
     e_val: f32,
     r_prev: f32,
     d_prev: f32,
+    d_prev2: f32,
     d_val: f32,
     nl_prev: f32,
     adj_y: f32,
     adj_y_next_box2: f32,
+    adj_y_next2_box2: f32,
     adj_e_local: f32,
     adj_e_carry: f32,
     adj_r_from_next: f32,
@@ -73,6 +75,7 @@ fn step_ds_channel_adj(
 ) -> (f32, f32, f32, f32, f32, DsChannelGrads) {
     let d_c = clamp_f32_fallback(d_val, -SHAPE_S_SAFETY_RAIL, SHAPE_S_SAFETY_RAIL, 0.0);
     let d_p = clamp_f32_fallback(d_prev, -SHAPE_S_SAFETY_RAIL, SHAPE_S_SAFETY_RAIL, 0.0);
+    let d_p2 = clamp_f32_fallback(d_prev2, -SHAPE_S_SAFETY_RAIL, SHAPE_S_SAFETY_RAIL, 0.0);
     let r_p = scrub_clamped_alg_endpoint_f32(r_prev);
     let r_curr = scrub_clamped_alg_endpoint_f32(d_c * lp.drive);
 
@@ -85,8 +88,10 @@ fn step_ds_channel_adj(
 
     let (adj_nonlin, adj_d_prev_loc, adj_d_curr_lin, adj_lin_mix) = if is_master4x {
         let nonlin_box2 = 0.5 * (nonlin + flush_zero(nl_prev));
+        let d_aligned = 0.25 * ((d_c + d_p2) + (d_p + d_p));
         let adj_nl = 0.5 * one_m_lin * (adj_y + adj_y_next_box2);
-        (adj_nl, adj_y * lp.lin_mix, 0.0, adj_y * (d_p - nonlin_box2))
+        let adj_d_lin = 0.25 * lp.lin_mix * ((adj_y + adj_y_next2_box2) + 2.0 * adj_y_next_box2);
+        (adj_nl, 0.0, adj_d_lin, adj_y * (d_aligned - nonlin_box2))
     } else {
         let d_aligned = 0.5 * (d_c + d_p);
         let half_lin = 0.5 * adj_y * lp.lin_mix;
@@ -206,6 +211,10 @@ pub fn run_strip_ds_adj_cpu(input: &StripDsAdjInput<'_>) -> Result<StripDsAdjOut
             vec![[0.0_f32; 4]; num_frames],
             vec![[0.0_f32; 4]; num_frames],
         ];
+        let mut d_prev2 = [
+            vec![[0.0_f32; 4]; num_frames],
+            vec![[0.0_f32; 4]; num_frames],
+        ];
         let mut d_cur = [
             vec![[0.0_f32; 4]; num_frames],
             vec![[0.0_f32; 4]; num_frames],
@@ -230,6 +239,10 @@ pub fn run_strip_ds_adj_cpu(input: &StripDsAdjInput<'_>) -> Result<StripDsAdjOut
         let mut st_nl = [
             load_v4(input.tile_checkpoints, ckpt_ss_base + 6),
             load_v4(input.tile_checkpoints, ckpt_ss_base + 7),
+        ];
+        let mut st_d2 = [
+            load_v4(input.tile_checkpoints, ckpt_ss_base + 8),
+            load_v4(input.tile_checkpoints, ckpt_ss_base + 9),
         ];
 
         for frame_idx in 0..num_frames {
@@ -258,6 +271,7 @@ pub fn run_strip_ds_adj_cpu(input: &StripDsAdjInput<'_>) -> Result<StripDsAdjOut
                 e_prev[ch][frame_idx] = st_e[ch];
                 r_prev[ch][frame_idx] = st_r[ch];
                 d_prev[ch][frame_idx] = st_d[ch];
+                d_prev2[ch][frame_idx] = st_d2[ch];
                 nl_prev[ch][frame_idx] = st_nl[ch];
             }
             for lane in 0..4 {
@@ -312,6 +326,12 @@ pub fn run_strip_ds_adj_cpu(input: &StripDsAdjInput<'_>) -> Result<StripDsAdjOut
                     d_cur[ch][frame_idx][lane] = d_v;
                     st_e[ch][lane] = e_n;
                     st_r[ch][lane] = r_c;
+                    st_d2[ch][lane] = clamp_f32_fallback(
+                        st_d[ch][lane],
+                        -SHAPE_S_SAFETY_RAIL,
+                        SHAPE_S_SAFETY_RAIL,
+                        0.0,
+                    );
                     st_d[ch][lane] = d_c;
                     st_nl[ch][lane] = nl_c;
                 }
@@ -376,6 +396,19 @@ pub fn run_strip_ds_adj_cpu(input: &StripDsAdjInput<'_>) -> Result<StripDsAdjOut
                 } else {
                     ([0.0; 4], [0.0; 4])
                 };
+                let (adj_yn2_l, adj_yn2_r) = if is_master4x && frame_idx + 2 < num_frames {
+                    let ib3 = (ss_f + 2) * ch_stride;
+                    (
+                        load_v4(input.upstream_adjs, ib3),
+                        if is_mono {
+                            [0.0; 4]
+                        } else {
+                            load_v4(input.upstream_adjs, ib3 + 1)
+                        },
+                    )
+                } else {
+                    ([0.0; 4], [0.0; 4])
+                };
                 let adj_eloc_l = load_v4(input.upstream_adjs, e_adj_off + ib);
                 let adj_eloc_r = if is_mono {
                     [0.0; 4]
@@ -421,10 +454,12 @@ pub fn run_strip_ds_adj_cpu(input: &StripDsAdjInput<'_>) -> Result<StripDsAdjOut
                         e_cur[0][frame_idx][lane],
                         r_prev[0][frame_idx][lane],
                         d_prev[0][frame_idx][lane],
+                        d_prev2[0][frame_idx][lane],
                         d_cur[0][frame_idx][lane],
                         nl_prev[0][frame_idx][lane],
                         adj_y_l[lane],
                         adj_yn_l[lane],
+                        adj_yn2_l[lane],
                         adj_eloc_l[lane],
                         carry_e[0][lane],
                         carry_r[0][lane],
@@ -457,10 +492,12 @@ pub fn run_strip_ds_adj_cpu(input: &StripDsAdjInput<'_>) -> Result<StripDsAdjOut
                             e_cur[1][frame_idx][lane],
                             r_prev[1][frame_idx][lane],
                             d_prev[1][frame_idx][lane],
+                            d_prev2[1][frame_idx][lane],
                             d_cur[1][frame_idx][lane],
                             nl_prev[1][frame_idx][lane],
                             adj_y_r[lane],
                             adj_yn_r[lane],
+                            adj_yn2_r[lane],
                             adj_eloc_r[lane],
                             carry_e[1][lane],
                             carry_r[1][lane],

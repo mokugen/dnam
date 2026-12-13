@@ -420,8 +420,8 @@ fn test_constructive_booster_symmetric_od_master_4x_and_0ulp_invariance() {
     let dry = make_multizone_broadband_stimulus(n_total, sr, 0.15);
     let target_phys = eval_standalone_symmetric_overdrive(&dry, sr);
 
-    // Align Live 2x training target to CORE_PDC_LIVE_2X (16 host samples).
-    let train_pdc = 16_usize;
+    // Align Live 2x training target to CORE_PDC_LIVE_2X (20 host samples).
+    let train_pdc = dnam_train::CORE_PDC_LIVE_2X;
     let mut target_train = vec![0.0_f64; n_eval];
     target_train[train_pdc..n_eval].copy_from_slice(&target_phys[..(n_eval - train_pdc)]);
 
@@ -593,8 +593,8 @@ fn test_constructive_booster_pure_lti_cab_and_room_ultra_and_0ulp_invariance() {
     let dry_r = make_broadband_lti_stimulus(n_total, sr, 0xD1B5_4A32_D192_ED03);
     let (target_phys_l, target_phys_r) = eval_standalone_lti_cab_and_room(&dry_l, &dry_r, sr);
 
-    // Align Live 2x training target to CORE_PDC_LIVE_2X (16 host samples).
-    let train_pdc = 16_usize;
+    // Align Live 2x training target to CORE_PDC_LIVE_2X (20 host samples).
+    let train_pdc = dnam_train::CORE_PDC_LIVE_2X;
     let mut target_train_l = vec![0.0_f64; n_eval];
     let mut target_train_r = vec![0.0_f64; n_eval];
     target_train_l[train_pdc..n_eval].copy_from_slice(&target_phys_l[..(n_eval - train_pdc)]);

@@ -26,7 +26,7 @@ pub use chunked::{
 };
 pub use hb31::{
     CORE_PDC_BYPASS_1X, CORE_PDC_LIVE_2X, Hb31DownStateF64, Hb31UpStateF64, Node1BridgeParamsF64,
-    Node1BridgeStateF64,
+    Node1BridgeStateF64, Sharp3StateF64,
 };
 pub use node2_bptt::{LModalBiquadGradsF64, Node2CabAndErStateF64, SparseErTapGradsF64};
 pub use pooled_p_bptt::{PooledPGradsF64, PooledPParamsF64, PooledPStateF64};
@@ -82,8 +82,10 @@ impl Default for SonaV5EvalConfig {
 pub struct SonaV5EvalState {
     /// `HB31_LIVE` `1x -> 2x` upsampler state.
     pub hb31_up: Hb31UpStateF64,
-    /// `HB31_LIVE` `2x -> 1x` downsampler state.
+    /// `DECIM47_LIVE` `2x -> 1x` downsampler state.
     pub hb31_dn: Hb31DownStateF64,
+    /// `SHARP3` `1x` post-core sharpener state (`352.8..384 kHz`).
+    pub sharp3: Sharp3StateF64,
     /// `PooledBusP` recursive state (`T1` DC + `H1` Hilbert + `4x Q0.32` phasors).
     pub pooled_p: PooledPStateF64,
     /// Gated `Node 1` mid-strip `tau_fb >= 64` feedback bridge state.
@@ -103,6 +105,7 @@ impl Default for SonaV5EvalState {
         Self {
             hb31_up: Hb31UpStateF64::default(),
             hb31_dn: Hb31DownStateF64::default(),
+            sharp3: Sharp3StateF64::default(),
             pooled_p: PooledPStateF64::default(),
             node1: Node1BridgeStateF64::default(),
             strips: Box::new([StripStateF64::default(); SONA_V5_STRIPS_ULTRA]),

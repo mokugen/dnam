@@ -324,6 +324,10 @@ pub fn run_strip_ds_fwd_cpu(input: &StripDsFwdInput<'_>) -> Result<StripDsFwdOut
             tile_checkpoints[ckpt_ss_base + 6],
             tile_checkpoints[ckpt_ss_base + 7],
         ];
+        let mut st_d2 = [
+            tile_checkpoints[ckpt_ss_base + 8],
+            tile_checkpoints[ckpt_ss_base + 9],
+        ];
 
         for tile_idx in 0..num_tiles {
             if tile_idx > 0 {
@@ -336,6 +340,8 @@ pub fn run_strip_ds_fwd_cpu(input: &StripDsFwdInput<'_>) -> Result<StripDsFwdOut
                 tile_checkpoints[cb + 5] = flush_vec4(st_d[1]);
                 tile_checkpoints[cb + 6] = flush_vec4(st_nl[0]);
                 tile_checkpoints[cb + 7] = flush_vec4(st_nl[1]);
+                tile_checkpoints[cb + 8] = flush_vec4(st_d2[0]);
+                tile_checkpoints[cb + 9] = flush_vec4(st_d2[1]);
             }
             let f0 = tile_idx * TILE_FRAMES;
             let f1 = (f0 + TILE_FRAMES).min(num_frames);
@@ -411,12 +417,19 @@ pub fn run_strip_ds_fwd_cpu(input: &StripDsFwdInput<'_>) -> Result<StripDsFwdOut
                             SHAPE_S_SAFETY_RAIL,
                             0.0,
                         );
+                        let d_prev2 = clamp_f32_fallback(
+                            st_d2[ch][lane],
+                            -SHAPE_S_SAFETY_RAIL,
+                            SHAPE_S_SAFETY_RAIL,
+                            0.0,
+                        );
                         let r_prev = scrub_clamped_alg_endpoint_f32(st_r[ch][lane]);
                         let nonlin = eval_shape_s_nonlin(r_prev, r_curr, &lp);
                         if is_master4x {
                             let box2 = 0.5 * (nonlin + flush_zero(st_nl[ch][lane]));
+                            let d_aligned = 0.25 * ((d_c + d_prev2) + (d_prev + d_prev));
                             ys_out[ch][lane] =
-                                flush_zero((1.0 - lp.lin_mix) * box2 + lp.lin_mix * d_prev);
+                                flush_zero((1.0 - lp.lin_mix) * box2 + lp.lin_mix * d_aligned);
                             st_nl[ch][lane] = nonlin;
                         } else {
                             let d_aligned = 0.5 * (d_c + d_prev);
@@ -426,6 +439,7 @@ pub fn run_strip_ds_fwd_cpu(input: &StripDsFwdInput<'_>) -> Result<StripDsFwdOut
                         }
                         st_e[ch][lane] = e_new;
                         st_r[ch][lane] = r_curr;
+                        st_d2[ch][lane] = d_prev;
                         st_d[ch][lane] = d_c;
                     }
                 }
@@ -447,6 +461,8 @@ pub fn run_strip_ds_fwd_cpu(input: &StripDsFwdInput<'_>) -> Result<StripDsFwdOut
         tile_checkpoints[ce + 5] = flush_vec4(st_d[1]);
         tile_checkpoints[ce + 6] = flush_vec4(st_nl[0]);
         tile_checkpoints[ce + 7] = flush_vec4(st_nl[1]);
+        tile_checkpoints[ce + 8] = flush_vec4(st_d2[0]);
+        tile_checkpoints[ce + 9] = flush_vec4(st_d2[1]);
     }
 
     Ok(StripDsFwdOutput {

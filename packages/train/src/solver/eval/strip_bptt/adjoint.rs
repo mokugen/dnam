@@ -52,9 +52,18 @@ pub fn step_strip_reverse_f64(
         adj_l2_delayed[ch] = adj_out[ch] * g;
     }
 
-    // L_2 delay pullback: state.l2_ro_delay was overwritten with l2_ro_curr.
-    let adj_l2_ro_curr = adj_state.l2_ro_delay;
-    adj_state.l2_ro_delay = adj_l2_delayed;
+    // Binomial [1, 2, 1]/4 L_2 readout pullback:
+    // l2_aligned[t] = 0.25 * l2_curr[t] + 0.5 * d0 + 0.25 * d1; d1_next = d0; d0_next = l2_curr[t].
+    let adj_l2_ro_curr = [
+        0.25 * adj_l2_delayed[0] + adj_state.l2_ro_delay[0][0],
+        0.25 * adj_l2_delayed[1] + adj_state.l2_ro_delay[0][1],
+    ];
+    let next_adj_d0 = [
+        0.5 * adj_l2_delayed[0] + adj_state.l2_ro_delay[1][0],
+        0.5 * adj_l2_delayed[1] + adj_state.l2_ro_delay[1][1],
+    ];
+    let next_adj_d1 = [0.25 * adj_l2_delayed[0], 0.25 * adj_l2_delayed[1]];
+    adj_state.l2_ro_delay = [next_adj_d0, next_adj_d1];
 
     // Terminal L_4 readout pullback.
     let mut adj_p_car = [[0.0_f64; 4]; 2];

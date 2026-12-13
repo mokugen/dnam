@@ -3,7 +3,10 @@
 //! mode-matched `VarPro` readout projection (`ADR-0030`, `REQ-5.5`,
 //! `ref[train.pipeline.nested-varpro-schur]`).
 
-use dnam_kernels::{SONA_V5_CELLS_PER_STRIP, SONA_V5_FEATURES_PER_STRIP, SONA_V5_MASTER_4X_PDC};
+use dnam_kernels::{
+    SONA_V5_FEATURES_PER_STRIP, SONA_V5_MASTER_4X_PDC, decim63_master_table_index,
+    os_rate_bracket_from_sr_hz,
+};
 use dnam_vm::bin::{DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT};
 use dnam_vm::graph::oversample::{MasterFir1ChBank, MasterFir2ChBank};
 
@@ -11,7 +14,7 @@ use crate::error::TrainError;
 use crate::solver::eval::SonaV5EvalConfig;
 use crate::solver::eval::pooled_p_bptt::{PooledPParamsF64, PooledPStateF64};
 use crate::solver::eval::strip_bptt::{
-    StripStateF64, StripStepTapeF64, step_strip_forward_with_mode_f64,
+    StripMasterBox2F64, StripStateF64, StripStepTapeF64, step_strip_forward_with_mode_f64,
 };
 use crate::solver::model::SonaV5ModelF64;
 use crate::solver::pooled::op_n_pre::OpNPreResolved;
@@ -42,6 +45,7 @@ pub fn extract_v5_basis_matrix_master4x(
     let dim = tier_basis_dim(cfg.tier);
     let m_core = 4_usize;
     let sr = cfg.sample_rate_hz.max(44_100.0);
+    let decim63_table = decim63_master_table_index(os_rate_bracket_from_sr_hz(sr as f32));
     let f_s_core = sr * (m_core as f64);
     let pdc_samples = SONA_V5_MASTER_4X_PDC;
     let single_input = (model.header_flags & DNBN_FLAG_SINGLE_INPUT) != 0;
@@ -61,11 +65,11 @@ pub fn extract_v5_basis_matrix_master4x(
     let mut master_up = MasterFir2ChBank::new();
     let mut pooled_p = PooledPStateF64::default();
     let mut strip_states = vec![StripStateF64::default(); active_strips];
-    let mut strip_box2 = vec![[[[0.0_f64; 4]; 2]; SONA_V5_CELLS_PER_STRIP]; active_strips];
+    let mut strip_box2 = vec![StripMasterBox2F64::default(); active_strips];
     let mut q_pre_held = [0.0_f64; 2];
 
-    // Master 4x L_2 readout delay is 2 ticks (`l2_delay[1]`), matching `StripCoreMode::Master4x`.
-    let mut l2_delay = vec![[[[0.0_f64; 12]; 2]; 2]; active_strips];
+    // Master 4x L_2 readout uses binomial [1, 4, 6, 4, 1] / 16 over 4 ticks of history.
+    let mut l2_delay = vec![[[[0.0_f64; 12]; 2]; 4]; active_strips];
     let n_feat_total = active_strips * SONA_V5_FEATURES_PER_STRIP;
     let mut feat_dn_mono = if mono_4lane {
         vec![MasterFir1ChBank::new(); n_feat_total]
@@ -130,21 +134,31 @@ pub fn extract_v5_basis_matrix_master4x(
                 );
 
                 let (l2_curr, l4_curr) = tape.l2_and_l4_taps();
-                let l2_delayed = l2_delay[s][1];
-                l2_delay[s][1] = l2_delay[s][0];
+                let d0 = l2_delay[s][0];
+                let d1 = l2_delay[s][1];
+                let d2 = l2_delay[s][2];
+                let d3 = l2_delay[s][3];
+                l2_delay[s][3] = d2;
+                l2_delay[s][2] = d1;
+                l2_delay[s][1] = d0;
                 l2_delay[s][0] = l2_curr;
 
                 let base = s * SONA_V5_FEATURES_PER_STRIP;
                 for f in 0..12 {
-                    sub_feats[base + f][sub] = [
-                        (g_strip * l2_delayed[0][f]) as f32,
-                        (g_strip
-                            * if mono_4lane {
-                                l2_delayed[0][f]
-                            } else {
-                                l2_delayed[1][f]
-                            }) as f32,
-                    ];
+                    let l2_al_l = 0.0625
+                        * ((l2_curr[0][f] + d3[0][f])
+                            + 4.0 * (d0[0][f] + d2[0][f])
+                            + 6.0 * d1[0][f]);
+                    let l2_al_r = if mono_4lane {
+                        l2_al_l
+                    } else {
+                        0.0625
+                            * ((l2_curr[1][f] + d3[1][f])
+                                + 4.0 * (d0[1][f] + d2[1][f])
+                                + 6.0 * d1[1][f])
+                    };
+                    sub_feats[base + f][sub] =
+                        [(g_strip * l2_al_l) as f32, (g_strip * l2_al_r) as f32];
                     sub_feats[base + 12 + f][sub] = [
                         (g_strip * l4_curr[0][f]) as f32,
                         (g_strip
@@ -171,11 +185,14 @@ pub fn extract_v5_basis_matrix_master4x(
                         sub_feats[fi][2][0],
                         sub_feats[fi][3][0],
                     ];
-                    let y = f64::from(feat_dn_mono[fi].downsample_4x_to_1x(s4));
+                    let y = f64::from(
+                        feat_dn_mono[fi].downsample_4x_to_1x_with_table(s4, decim63_table),
+                    );
                     cols_l[col * n + t] = y;
                     cols_r[col * n + t] = y;
                 } else {
-                    let y = feat_dn_stereo[fi].downsample_4x_to_1x(sub_feats[fi]);
+                    let y = feat_dn_stereo[fi]
+                        .downsample_4x_to_1x_with_table(sub_feats[fi], decim63_table);
                     cols_l[col * n + t] = f64::from(y[0]);
                     cols_r[col * n + t] = f64::from(y[1]);
                 }

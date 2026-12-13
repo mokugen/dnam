@@ -5,6 +5,10 @@
 
 mod frame_step;
 
+use dnam_kernels::{
+    OS_RATE_THRESH_192K_352K8_HZ, decim47_live_table_index, os_rate_bracket_from_sr_hz,
+    sharp3_table_index,
+};
 use dnam_vm::bin::{DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT, DNBN_FLAG_WET_POLARITY_INV};
 
 use crate::error::TrainError;
@@ -75,6 +79,9 @@ pub(crate) struct ResolvedEvalPlan {
     m_core: usize,
     f_s_core: f64,
     pdc_samples: usize,
+    decim47_table: usize,
+    use_sharp3: bool,
+    sharp3_table: usize,
     single_input: bool,
     mono_out: bool,
     mono_4lane: bool,
@@ -105,12 +112,22 @@ impl ResolvedEvalPlan {
     ) -> Self {
         let tier = cfg.tier;
         let sr = cfg.sample_rate_hz.max(44_100.0);
-        let m_core = if cfg.oversample_factor >= 2 { 2 } else { 1 };
+        let rate_bracket = os_rate_bracket_from_sr_hz(sr as f32);
+        let decim47_table = decim47_live_table_index(rate_bracket);
+        let sharp3_table = sharp3_table_index(rate_bracket);
+        let m_core = if cfg.oversample_factor >= 2 && (sr as f32) <= OS_RATE_THRESH_192K_352K8_HZ {
+            2
+        } else {
+            1
+        };
+        let use_sharp3 = m_core == 1 && (sr as f32) > OS_RATE_THRESH_192K_352K8_HZ;
         let f_s_core = sr * (m_core as f64);
         let pdc_samples = if m_core == 2 {
             CORE_PDC_LIVE_2X
-        } else {
+        } else if use_sharp3 {
             CORE_PDC_BYPASS_1X
+        } else {
+            2
         };
         let active_strips = SonaV5ModelF64::tier_strip_count(tier);
         let n_dense = SonaV5ModelF64::tier_t_dense_taps(tier);
@@ -200,6 +217,9 @@ impl ResolvedEvalPlan {
             m_core,
             f_s_core,
             pdc_samples,
+            decim47_table,
+            use_sharp3,
+            sharp3_table,
             single_input,
             mono_out,
             mono_4lane,

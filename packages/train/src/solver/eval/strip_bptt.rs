@@ -37,8 +37,19 @@ pub struct StripStateF64 {
     pub s_r_prev: [[[f64; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
     /// `S_0..S_3` previous linear input `d_prev` `[cell][ch][lane]`.
     pub s_d_prev: [[[f64; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
-    /// Pre-contracted `L_2` readout delayed by 1 core subsample `[ch]`.
-    pub l2_ro_delay: [f64; 2],
+    /// Pre-contracted `L_2` readout history `[l2[m-1], l2[m-2]]` for binomial `[1, 2, 1] / 4` alignment.
+    pub l2_ro_delay: [[f64; 2]; 2],
+}
+
+/// Cold `Master 4x` per-strip `Box2`, binomial `d_prev2`, and extended `L_2` delay history.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct StripMasterBox2F64 {
+    /// Previous `nonlin` value for `Box2` averaging `[cell][ch][lane]`.
+    pub nonlin_prev: [[[f64; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
+    /// Two-step-delayed `d_prev2` for Master 4x binomial `[1, 2, 1] / 4` `d_aligned` `[cell][ch][lane]`.
+    pub d_prev2: [[[f64; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
+    /// Extended `L_2` readout history `[l2[m-3], l2[m-4]]` for binomial `[1, 4, 6, 4, 1] / 16` alignment.
+    pub l2_ro_delay_ext: [[f64; 2]; 2],
 }
 
 /// Exact parameter gradients matching every field of [`SonaV5StripF64`].
@@ -330,8 +341,8 @@ pub fn step_strip_forward_f64(
 }
 
 /// Mode-aware strip forward step supporting both `Live 2x` (`master_box2 = None`) and `Master 4x`
-/// (`master_box2 = Some(...)`, applying `Box2(nonlin)` and `d_aligned = d_prev` matching
-/// `dnam_kernels::step_strip_v5_stereo8(StripCoreMode::Master4x)`).
+/// (`master_box2 = Some(...)`, applying `Box2(nonlin)`, binomial `[1, 2, 1]/4` `d_aligned`, and
+/// binomial `[1, 4, 6, 4, 1]/16` `L_2` readout matching `dnam_kernels::step_strip_v5_stereo8`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn step_strip_forward_with_mode_f64(
     strip: &SonaV5StripF64,
@@ -342,7 +353,7 @@ pub(crate) fn step_strip_forward_with_mode_f64(
     f_s_core_hz: f64,
     mono_4lane: bool,
     state: &mut StripStateF64,
-    mut master_box2: Option<&mut [[[f64; 4]; 2]; SONA_V5_CELLS_PER_STRIP]>,
+    mut master_box2: Option<&mut StripMasterBox2F64>,
     tape_out: Option<&mut StripStepTapeF64>,
 ) -> StripFwdStepOutF64 {
     let num_ch = if mono_4lane { 1 } else { 2 };
@@ -379,7 +390,7 @@ pub(crate) fn step_strip_forward_with_mode_f64(
         d_out: [[[0.0; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
         s_r_prev: [[[0.0; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
         s_d_prev: [[[0.0; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
-        l2_ro_delayed: state.l2_ro_delay,
+        l2_ro_delayed: [0.0; 2],
         l4_ro: [0.0; 2],
     };
 
@@ -562,9 +573,11 @@ pub(crate) fn step_strip_forward_with_mode_f64(
                 };
                 let nonlin = odd_wf + g_ev * ae;
                 let (nonlin_eff, d_al) = if let Some(b2) = master_box2.as_deref_mut() {
-                    let prev = b2[c][ch][l];
-                    b2[c][ch][l] = nonlin;
-                    (0.5 * (nonlin + prev), dp)
+                    let prev = b2.nonlin_prev[c][ch][l];
+                    let dp2 = b2.d_prev2[c][ch][l];
+                    b2.nonlin_prev[c][ch][l] = nonlin;
+                    b2.d_prev2[c][ch][l] = dp;
+                    (0.5 * (nonlin + prev), 0.25 * ((dc + dp2) + 2.0 * dp))
                 } else {
                     (nonlin, 0.5 * (dc + dp))
                 };
@@ -639,8 +652,26 @@ pub(crate) fn step_strip_forward_with_mode_f64(
     }
     tape.l4_ro = l4_ro;
 
-    let l2_delayed = state.l2_ro_delay;
-    state.l2_ro_delay = l2_ro_curr;
+    let d0 = state.l2_ro_delay[0];
+    let d1 = state.l2_ro_delay[1];
+    let l2_delayed = if let Some(b2) = master_box2 {
+        let d2 = b2.l2_ro_delay_ext[0];
+        let d3 = b2.l2_ro_delay_ext[1];
+        b2.l2_ro_delay_ext[1] = d2;
+        b2.l2_ro_delay_ext[0] = d1;
+        [
+            0.0625 * ((l2_ro_curr[0] + d3[0]) + 4.0 * (d0[0] + d2[0]) + 6.0 * d1[0]),
+            0.0625 * ((l2_ro_curr[1] + d3[1]) + 4.0 * (d0[1] + d2[1]) + 6.0 * d1[1]),
+        ]
+    } else {
+        [
+            0.25 * ((l2_ro_curr[0] + d1[0]) + 2.0 * d0[0]),
+            0.25 * ((l2_ro_curr[1] + d1[1]) + 2.0 * d0[1]),
+        ]
+    };
+    state.l2_ro_delay[1] = d0;
+    state.l2_ro_delay[0] = l2_ro_curr;
+    tape.l2_ro_delayed = l2_delayed;
     let g = g_strip.clamp(0.0, 4.0);
     let out_lr = if mono_4lane {
         let y = g * (l2_delayed[0] + l4_ro[0]);

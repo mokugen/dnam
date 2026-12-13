@@ -60,7 +60,7 @@ impl Default for ErbVectorFitConfig {
             vf_iters: 3,
             ridge_rel: 1.0e-8,
             er_min_lag_samples: 48,
-            core_os_delay_samples: 16.0,
+            core_os_delay_samples: crate::solver::eval::CORE_PDC_LIVE_2X as f64,
         }
     }
 }

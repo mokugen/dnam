@@ -61,20 +61,40 @@ pub const fn tier_new_er_range(tier: Tier) -> core::ops::Range<usize> {
 }
 
 /// Configures `strip` as a pure linear unity pass-through (`s_core = u_1x[n - PDC]` through `L_2`'s
-/// exact `y_lp + k * y_bp + y_hp == u` identity, using only `2` `ADAA1` cells + `1` pure subsample
-/// delay to halve high-frequency `cos^2` droop while keeping exact `PDC = 16`) so `Node 2`
-/// (`(I + T_dense + L_modal)(I + T_sparse_ER)`) receives the clean core input (`ADR-0030`).
-pub fn set_strip_unity_passthrough(strip: &mut crate::solver::model::SonaV5StripF64) {
+/// exact `y_lp + k * y_bp + y_hp == u` identity across all 4 log-spaced lanes, scaled by `gain_lr`),
+/// keeping non-degenerate SVF center frequencies (`[220, 720, 2100, 5600] Hz`) so downstream
+/// parametric `GRA(u)` modulation has full 4-band leverage (`ADR-0030`).
+pub fn set_strip_unity_passthrough_with_gain(
+    strip: &mut crate::solver::model::SonaV5StripF64,
+    gain_lr: [f64; 2],
+) {
     *strip = crate::solver::model::SonaV5StripF64::identity();
-    strip.w_in_mid = [1.0, 0.0, 0.0, 0.0];
-    strip.w_in_side = [1.0, 0.0, 0.0, 0.0];
-    strip.w_ro_lr = [[0.0; 24]; 2];
-    let k = strip.stages_l[2].k[0];
-    for ch in 0..2 {
-        strip.w_ro_lr[ch][0] = 1.0;
-        strip.w_ro_lr[ch][4] = k;
-        strip.w_ro_lr[ch][8] = 1.0;
+    strip.w_in_mid = [1.0, 1.0, 1.0, 1.0];
+    strip.w_in_side = [1.0, 1.0, 1.0, 1.0];
+    let log2_fcs = [
+        220.0_f64.log2(),
+        720.0_f64.log2(),
+        2_100.0_f64.log2(),
+        5_600.0_f64.log2(),
+    ];
+    for stage in &mut strip.stages_l {
+        stage.log2_fc_hz = log2_fcs;
     }
+    strip.w_ro_lr = [[0.0; 24]; 2];
+    for ch in 0..2 {
+        let g_lane = 0.25 * gain_lr[ch].clamp(-64.0, 64.0);
+        for l in 0..4 {
+            let k = strip.stages_l[2].k[l];
+            strip.w_ro_lr[ch][l] = g_lane;
+            strip.w_ro_lr[ch][4 + l] = g_lane * k;
+            strip.w_ro_lr[ch][8 + l] = g_lane;
+        }
+    }
+}
+
+/// Configures `strip` as a pure linear unity pass-through (`gain_lr = [1.0, 1.0]`).
+pub fn set_strip_unity_passthrough(strip: &mut crate::solver::model::SonaV5StripF64) {
+    set_strip_unity_passthrough_with_gain(strip, [1.0, 1.0]);
 }
 
 /// Sets every additive parameter newly unlocked at `tier` (`Full`, `Pro`, or `Ultra`) to exact

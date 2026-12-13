@@ -4,7 +4,11 @@
 //! Block-Triangular `STAT`, and Constructive Strip Boosting (`ADR-0030`,
 //! `ref[train.pipeline.nested-varpro-schur]`).
 
-use dnam_kernels::{ER_SPARSE_RING_CAP, ER_SPARSE_RING_MASK, SONA_V5_FEATURES_PER_STRIP};
+use dnam_kernels::{
+    ER_SPARSE_RING_CAP, ER_SPARSE_RING_MASK, OS_RATE_THRESH_192K_352K8_HZ,
+    SONA_V5_FEATURES_PER_STRIP, decim47_live_table_index, os_rate_bracket_from_sr_hz,
+    sharp3_table_index,
+};
 use dnam_vm::Tier;
 use dnam_vm::bin::{DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT, DNBN_FLAG_WET_POLARITY_INV};
 
@@ -12,7 +16,7 @@ use crate::error::TrainError;
 use crate::solver::eval::SonaV5EvalConfig;
 use crate::solver::eval::hb31::{
     CORE_PDC_BYPASS_1X, CORE_PDC_LIVE_2X, Hb31DownStateF64, Hb31UpStateF64, Node1BridgeParamsF64,
-    Node1BridgeStateF64,
+    Node1BridgeStateF64, Sharp3StateF64,
 };
 use crate::solver::eval::node2_bptt::{
     Node2CabAndErStateF64, Node2Step1Params, ResolvedLModalF64, ResolvedSparseErTapF64,
@@ -212,13 +216,23 @@ pub fn extract_v5_basis_matrix_1x(
     }
     let active_strips = SonaV5ModelF64::tier_strip_count(cfg.tier);
     let dim = tier_basis_dim(cfg.tier);
-    let m_core = if cfg.oversample_factor >= 2 { 2 } else { 1 };
     let sr = cfg.sample_rate_hz.max(44_100.0);
+    let rate_bracket = os_rate_bracket_from_sr_hz(sr as f32);
+    let decim47_table = decim47_live_table_index(rate_bracket);
+    let sharp3_table = sharp3_table_index(rate_bracket);
+    let m_core = if cfg.oversample_factor >= 2 && (sr as f32) <= OS_RATE_THRESH_192K_352K8_HZ {
+        2
+    } else {
+        1
+    };
+    let use_sharp3 = m_core == 1 && (sr as f32) > OS_RATE_THRESH_192K_352K8_HZ;
     let f_s_core = sr * (m_core as f64);
     let pdc_samples = if m_core == 2 {
         CORE_PDC_LIVE_2X
-    } else {
+    } else if use_sharp3 {
         CORE_PDC_BYPASS_1X
+    } else {
+        2
     };
     let single_input = (model.header_flags & DNBN_FLAG_SINGLE_INPUT) != 0;
     let mono_out = (model.header_flags & DNBN_FLAG_STEREO_OUT) == 0;
@@ -241,9 +255,14 @@ pub fn extract_v5_basis_matrix_1x(
     let mut strip_states = vec![StripStateF64::default(); active_strips];
     let mut q_pre_held = [0.0_f64; 2];
 
-    // Per-strip 1-subsample L_2 tap delay buffers and per-column HB31_LIVE downsamplers.
-    let mut l2_delay = vec![[[0.0_f64; 12]; 2]; active_strips];
+    // Per-strip binomial [1, 2, 1]/4 L_2 tap history and per-column DECIM47_LIVE / SHARP3 downsamplers.
+    let mut l2_delay = vec![[[[0.0_f64; 12]; 2]; 2]; active_strips];
     let mut feat_dn = vec![Hb31DownStateF64::default(); active_strips * SONA_V5_FEATURES_PER_STRIP];
+    let mut feat_sharp3 = if use_sharp3 {
+        vec![Sharp3StateF64::default(); active_strips * SONA_V5_FEATURES_PER_STRIP]
+    } else {
+        Vec::new()
+    };
     let mut u_ring = [[0.0_f64; 2]; 64];
     let mut u_pos = 0_usize;
 
@@ -303,17 +322,18 @@ pub fn extract_v5_basis_matrix_1x(
                     s1_cap[sub] = out.s1_mean_lr;
                 }
                 let (l2_cur, l4_cur) = tape.l2_and_l4_taps();
-                let l2_prev = l2_delay[s];
-                l2_delay[s] = l2_cur;
+                let d0 = l2_delay[s][0];
+                let d1 = l2_delay[s][1];
+                l2_delay[s][1] = d0;
+                l2_delay[s][0] = l2_cur;
                 for f in 0..12 {
-                    sub_feats[s][sub][f] = [
-                        g_s * l2_prev[0][f],
-                        g_s * if mono_4lane {
-                            l2_prev[0][f]
-                        } else {
-                            l2_prev[1][f]
-                        },
-                    ];
+                    let l2_al_l = 0.25 * ((l2_cur[0][f] + d1[0][f]) + 2.0 * d0[0][f]);
+                    let l2_al_r = if mono_4lane {
+                        l2_al_l
+                    } else {
+                        0.25 * ((l2_cur[1][f] + d1[1][f]) + 2.0 * d0[1][f])
+                    };
+                    sub_feats[s][sub][f] = [g_s * l2_al_l, g_s * l2_al_r];
                     sub_feats[s][sub][12 + f] = [
                         g_s * l4_cur[0][f],
                         g_s * if mono_4lane {
@@ -334,7 +354,13 @@ pub fn extract_v5_basis_matrix_1x(
             let dn_base = s * SONA_V5_FEATURES_PER_STRIP;
             for f in 0..SONA_V5_FEATURES_PER_STRIP {
                 let val = if m_core == 2 {
-                    feat_dn[dn_base + f].step_stereo(sub_feats[s][0][f], sub_feats[s][1][f])
+                    feat_dn[dn_base + f].step_stereo_with_table(
+                        sub_feats[s][0][f],
+                        sub_feats[s][1][f],
+                        decim47_table,
+                    )
+                } else if use_sharp3 {
+                    feat_sharp3[dn_base + f].step_stereo(sub_feats[s][0][f], sharp3_table)
                 } else {
                     sub_feats[s][0][f]
                 };

@@ -229,8 +229,9 @@ pub(super) fn seed_strip_at_erb_peak(
 }
 
 /// Evaluates a wire-snapped `SonaV5ModelF64` at `tier` through `SonaVm` in `Master 4x`
-/// (`offline_bounce = true`, `REQ-5.5`), time-aligned to the `Live 2x` training target (`PDC = 16`),
-/// returning `None` when `oversample_factor < 2` or `pdc_master < pdc_live`.
+/// (`offline_bounce = true`, `REQ-5.5`), aligned to the unpadded physical target window
+/// (`[pdc_master..n]` vs `target[CORE_PDC_LIVE_2X..CORE_PDC_LIVE_2X + (n - pdc_master)]`) when
+/// `uatt_master` is provided, avoiding both pre-PDC ringing and trailing zero-padding edge bias.
 pub(super) fn eval_master4x_aligned_uatt(
     model: &SonaV5ModelF64,
     tier: Tier,
@@ -238,45 +239,44 @@ pub(super) fn eval_master4x_aligned_uatt(
     dry_r: &[f64],
     sample_rate_hz: f64,
     oversample_factor: u16,
-    uatt_eval: &UattEvaluator,
+    uatt_master: Option<&UattEvaluator>,
 ) -> Option<UattTierSummary> {
     if oversample_factor < 2 {
         return None;
     }
+    let uatt = uatt_master?;
     let bin = encode_v5_model_to_dnam_bin(model, tier).ok()?;
     let view = DnamBinView::parse(&bin).ok()?;
     let mut vm =
         SonaVm::<DefaultMathBackend>::from_view_owned(&view, tier, sample_rate_hz as f32, true)
             .ok()?;
     let pdc_master = vm.get_latency_samples();
-    let delta_pdc = pdc_master.checked_sub(CORE_PDC_LIVE_2X)?;
     let n = dry_l.len().min(dry_r.len());
-    let n_pad = n + delta_pdc;
-    let mut in_l = vec![0.0_f32; n_pad];
-    let mut in_r = vec![0.0_f32; n_pad];
-    for i in 0..n {
-        in_l[i] = dry_l[i] as f32;
-        in_r[i] = dry_r[i] as f32;
+    if pdc_master < CORE_PDC_LIVE_2X || n <= pdc_master {
+        return None;
     }
-    let mut out_l = vec![0.0_f32; n_pad];
-    let mut out_r = vec![0.0_f32; n_pad];
+    let n_m4 = n - pdc_master;
+    let in_l: Vec<f32> = dry_l[..n].iter().map(|&v| v as f32).collect();
+    let in_r: Vec<f32> = dry_r[..n].iter().map(|&v| v as f32).collect();
+    let mut out_l = vec![0.0_f32; n];
+    let mut out_r = vec![0.0_f32; n];
     vm.process_block(&in_l, &in_r, &mut out_l, &mut out_r)
         .ok()?;
-    let yl: Vec<f64> = out_l[delta_pdc..delta_pdc + n]
+    let yl: Vec<f64> = out_l[pdc_master..pdc_master + n_m4]
         .iter()
         .map(|&v| f64::from(v))
         .collect();
-    let yr: Vec<f64> = out_r[delta_pdc..delta_pdc + n]
+    let yr: Vec<f64> = out_r[pdc_master..pdc_master + n_m4]
         .iter()
         .map(|&v| f64::from(v))
         .collect();
-    uatt_eval.evaluate(tier, &yl, &yr, false).ok()
+    uatt.evaluate(tier, &yl, &yr, false).ok()
 }
 
 /// Projects `model`'s newly unlocked linear readouts (`unlock_from_col..`) onto the exact
-/// `Master 4x` (`HB63 + z^-1@2x + HB23 + Box2`, `PDC = 38`) basis via `VarPro`, time-aligned
-/// to `Live 2x`-PDC training targets (`delta_pdc = 38 - 16 = 22`), then enforces lower-tier
-/// lock and exact wire-snapping (`REQ-5.5`, `REQ-5.6`).
+/// `Master 4x` (`DECIM63_MASTER + z^-1@2x + HB23 + Box2`, `PDC = 38`) basis via `VarPro`,
+/// time-aligned to `Live 2x`-PDC training targets (`delta_pdc = 38 - 20 = 18`), then enforces
+/// lower-tier lock and exact wire-snapping (`REQ-5.5`, `REQ-5.6`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn solve_master4x_varpro_readout(
     src: &SonaV5ModelF64,
@@ -297,28 +297,26 @@ pub(super) fn solve_master4x_varpro_readout(
         .min(dry_r.len())
         .min(target_l.len())
         .min(target_r.len());
-    let n_pad = n + delta_pdc;
-    let mut dl_pad = vec![0.0_f64; n_pad];
-    let mut dr_pad = vec![0.0_f64; n_pad];
-    let mut tl_pad = vec![0.0_f64; n_pad];
-    let mut tr_pad = vec![0.0_f64; n_pad];
-    dl_pad[..n].copy_from_slice(&dry_l[..n]);
-    dr_pad[..n].copy_from_slice(&dry_r[..n]);
-    tl_pad[delta_pdc..n_pad].copy_from_slice(&target_l[..n]);
-    tr_pad[delta_pdc..n_pad].copy_from_slice(&target_r[..n]);
+    if n <= delta_pdc + vp_cfg.warmup_frames + 64 {
+        return Ok(None);
+    }
+    let mut tl_shift = vec![0.0_f64; n];
+    let mut tr_shift = vec![0.0_f64; n];
+    tl_shift[delta_pdc..n].copy_from_slice(&target_l[..n - delta_pdc]);
+    tr_shift[delta_pdc..n].copy_from_slice(&target_r[..n - delta_pdc]);
 
     let mut out = src.clone();
-    let phi_m4 = extract_v5_basis_matrix_master4x(&out, &dl_pad, &dr_pad, eval_cfg)?;
+    let phi_m4 = extract_v5_basis_matrix_master4x(&out, &dry_l[..n], &dry_r[..n], eval_cfg)?;
     let mut vp_m4 = *vp_cfg;
     vp_m4.warmup_frames = vp_cfg.warmup_frames + delta_pdc;
     let _ = solve_alternating_monic_varpro(
         &mut out,
         &phi_m4,
         StereoTrainingPairs {
-            in_l: &dl_pad,
-            in_r: &dr_pad,
-            target_l: &tl_pad,
-            target_r: &tr_pad,
+            in_l: &dry_l[..n],
+            in_r: &dry_r[..n],
+            target_l: &tl_shift,
+            target_r: &tr_shift,
         },
         eval_cfg,
         &vp_m4,

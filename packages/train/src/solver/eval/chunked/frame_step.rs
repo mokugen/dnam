@@ -10,6 +10,7 @@ use crate::solver::pooled::op_t_quad::forward::{OpTQuadStepState, OpTTopRead};
 
 use super::super::hb31::{
     Hb31DownStateF64, Hb31UpStateF64, Node1BridgeGradsMut, Node1BridgeStateF64, Node1FrameRec,
+    Sharp3StateF64,
 };
 use super::super::node2_bptt::{
     Node2FrameRec, Node2Step1Params, Node2StepGradsMut, step_node2_cab_and_er_forward,
@@ -158,7 +159,11 @@ pub(crate) fn step_host_frame_forward(
     }
 
     let s_core = if plan.m_core == 2 {
-        state.hb31_dn.step_stereo(y_subs[0], y_subs[1])
+        state
+            .hb31_dn
+            .step_stereo_with_table(y_subs[0], y_subs[1], plan.decim47_table)
+    } else if plan.use_sharp3 {
+        state.sharp3.step_stereo(y_subs[0], plan.sharp3_table)
     } else {
         y_subs[0]
     };
@@ -369,10 +374,18 @@ pub(crate) fn step_host_frame_reverse(
         )
     };
 
-    // 5. Reverse HB31_LIVE downsample -> Strips -> Pooled P -> HB31_LIVE upsample + Node 1 bridge.
+    // 5. Reverse DECIM47_LIVE/SHARP3 downsample -> Strips -> Pooled P -> HB31_LIVE upsample + Node 1 bridge.
     let adj_y_subs = if plan.m_core == 2 {
-        let (a0, a1) = Hb31DownStateF64::step_stereo_adj(&mut adj_state.hb31_dn, adj_s_core);
+        let (a0, a1) = Hb31DownStateF64::step_stereo_adj_with_table(
+            &mut adj_state.hb31_dn,
+            adj_s_core,
+            plan.decim47_table,
+        );
         [a0, a1]
+    } else if plan.use_sharp3 {
+        let a0 =
+            Sharp3StateF64::step_stereo_adj(&mut adj_state.sharp3, adj_s_core, plan.sharp3_table);
+        [a0, [0.0; 2]]
     } else {
         [adj_s_core, [0.0; 2]]
     };
