@@ -320,7 +320,7 @@ describe("trainer/worker-pool & session orchestration", () => {
     let sabViews: ReturnType<typeof createSharedArenaViews>;
     try {
       gCoord["crossOriginIsolated"] = true;
-      sabViews = createSharedArenaViews(n, 4, 32 * 1024);
+      sabViews = createSharedArenaViews(n, 4, 64 * 1024);
     } finally {
       gCoord["crossOriginIsolated"] = prevCoordCoi;
     }
@@ -476,7 +476,7 @@ describe("trainer/worker-pool & session orchestration", () => {
       sharedBuffer: sabViews.buffer,
       numFrames: n,
       maxTasks: 4,
-      dbinStrideBytes: 32 * 1024,
+      dbinStrideBytes: 64 * 1024,
     });
     await sabComputeReady;
 
@@ -486,7 +486,7 @@ describe("trainer/worker-pool & session orchestration", () => {
     Atomics.store(sabViews.ctrl, POOL_CTRL_ABORT_FLAG, 0);
     Atomics.store(sabViews.ctrl, POOL_CTRL_SAMPLE_RATE_HZ, 48_000);
     Atomics.store(sabViews.ctrl, POOL_CTRL_NUM_FRAMES, n);
-    Atomics.store(sabViews.ctrl, POOL_CTRL_DBIN_STRIDE_BYTES, 32 * 1024);
+    Atomics.store(sabViews.ctrl, POOL_CTRL_DBIN_STRIDE_BYTES, 64 * 1024);
     Atomics.store(sabViews.ctrl, POOL_CTRL_NUM_TASKS, 2);
     Atomics.store(sabViews.ctrl, POOL_CTRL_TASK_CURSOR, 0);
     Atomics.store(sabViews.ctrl, POOL_CTRL_COMPLETED_TASKS, 0);
@@ -530,7 +530,7 @@ describe("trainer/worker-pool & session orchestration", () => {
       sharedBuffer: sabViews.buffer,
       numFrames: n,
       maxTasks: 4,
-      dbinStrideBytes: 32 * 1024,
+      dbinStrideBytes: 64 * 1024,
     });
     await rawCoordReady;
     const rawCoordAborted = new Promise<void>((resolveAborted) => {

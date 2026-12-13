@@ -6,11 +6,13 @@
 
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { Worker as NodeWorker } from "node:worker_threads";
 import { describe, expect, it } from "vitest";
 import {
   attachComputeWorkerHost,
   drainSharedBoosterShards,
   drainSharedGraShards,
+  runComputeWorkerAtomicsLoop,
   type WorkerPortLike,
 } from "./compute-worker.js";
 import {
@@ -36,11 +38,13 @@ import {
   createSharedArenaViews,
   POOL_CMD_RUN_BOOSTER_SHARDS,
   POOL_CMD_RUN_GRA_SHARDS,
+  POOL_CMD_SHUTDOWN,
   POOL_CTRL_ABORT_FLAG,
   POOL_CTRL_CHUNK_FRAMES,
   POOL_CTRL_COMMAND,
   POOL_CTRL_COMPLETED_TASKS,
   POOL_CTRL_DBIN_STRIDE_BYTES,
+  POOL_CTRL_DONE_NOTIFY,
   POOL_CTRL_FAILED_TASKS,
   POOL_CTRL_IS_STEREO,
   POOL_CTRL_NUM_FRAMES,
@@ -49,6 +53,7 @@ import {
   POOL_CTRL_SHARD_OUT_STRIDE,
   POOL_CTRL_TASK_CURSOR,
   POOL_CTRL_TIER,
+  POOL_CTRL_WAKE_EPOCH,
 } from "./shared-progress.js";
 import type { WorkerLike } from "./worker-pool.js";
 
@@ -462,5 +467,164 @@ describe("trainer/sharded-solver deterministic 0-ULP parity", () => {
     Atomics.store(badViews.ctrl, POOL_CTRL_TASK_CURSOR, 0);
     expect(drainSharedBoosterShards(wasm, badViews)).toBe(0);
     expect(drainSharedGraShards(wasm, badViews)).toBe(0);
+  });
+
+  it("covers Coordinator SAB shard dispatch, failed-task errors, abort break, and Compute Atomics shard loop", async () => {
+    const wasmBytes = readWorkerTrainerWasmBytes();
+    const wasm = await instantiateWorkerTrainerWasm({ bytes: wasmBytes });
+    const stem0 = makeSyntheticStem(128, 1);
+    const stem1 = makeSyntheticStem(128, 2);
+    const stageA = wasm.runStageA(stem0.dryL, stem0.dryR, stem0.wetL, stem0.wetR, 48_000);
+    const baseDbin = stageA.dnamBinBytes;
+
+    const g = globalThis as Record<string, unknown>;
+    const prevCoi = g["crossOriginIsolated"];
+    try {
+      g["crossOriginIsolated"] = true;
+      const sabViews = createSharedArenaViews(512, 4, 64 * 1024);
+      expect(sabViews.buffer).toBeInstanceOf(SharedArrayBuffer);
+
+      // 1. Coordinator SAB booster dispatch completed by a background NodeWorker
+      const boosterNotifier = new NodeWorker(
+        `const { workerData } = require("node:worker_threads");
+         const ctrl = new Int32Array(workerData);
+         const poll = setInterval(() => {
+           if (Atomics.load(ctrl, ${POOL_CTRL_COMMAND}) === ${POOL_CMD_RUN_BOOSTER_SHARDS}) {
+             clearInterval(poll);
+             Atomics.store(ctrl, ${POOL_CTRL_COMPLETED_TASKS}, 2);
+             Atomics.add(ctrl, ${POOL_CTRL_DONE_NOTIFY}, 1);
+             Atomics.notify(ctrl, ${POOL_CTRL_DONE_NOTIFY});
+           }
+         }, 2);`,
+        { eval: true, workerData: sabViews.buffer },
+      );
+      const sabBooster = await executeBoosterShardStepInCoordinator(
+        { wasm, webgpu: null, probe: undefined, sharedViews: sabViews },
+        {
+          dbinBytes: baseDbin,
+          tier: 0,
+          isStereo: true,
+          sampleRateHz: 48_000,
+          stepSize: 1e-4,
+          items: [stem0, stem1],
+        },
+      );
+      await boosterNotifier.terminate();
+      expect(sabBooster.perItemLosses.length).toBe(2);
+      expect(sabBooster.dbinSha256Hex.length).toBe(64);
+
+      // 2. Coordinator SAB GRA dispatch completed by a background NodeWorker
+      const graNotifier = new NodeWorker(
+        `const { workerData } = require("node:worker_threads");
+         const ctrl = new Int32Array(workerData);
+         const poll = setInterval(() => {
+           if (Atomics.load(ctrl, ${POOL_CTRL_COMMAND}) === ${POOL_CMD_RUN_GRA_SHARDS}) {
+             clearInterval(poll);
+             Atomics.store(ctrl, ${POOL_CTRL_COMPLETED_TASKS}, 2);
+             Atomics.add(ctrl, ${POOL_CTRL_DONE_NOTIFY}, 1);
+             Atomics.notify(ctrl, ${POOL_CTRL_DONE_NOTIFY});
+           }
+         }, 2);`,
+        { eval: true, workerData: sabViews.buffer },
+      );
+      const sabGra = executeGraShardsInCoordinator(
+        { wasm, webgpu: null, probe: undefined, sharedViews: sabViews },
+        {
+          dbinBytes: baseDbin,
+          tier: 0,
+          isStereo: true,
+          sampleRateHz: 48_000,
+          items: [
+            { xi: new Float64Array([1.0, 0.25]), ...stem0 },
+            { xi: new Float64Array([1.0, -0.25]), ...stem1 },
+          ],
+        },
+      );
+      await graNotifier.terminate();
+      expect(sabGra.reducedAdjGra81.length).toBe(GRA_ADJ_DIM);
+
+      // 3. Coordinator SAB abort-flag break + failed-task throw
+      const failNotifier = new NodeWorker(
+        `const { workerData } = require("node:worker_threads");
+         const ctrl = new Int32Array(workerData);
+         const poll = setInterval(() => {
+           if (Atomics.load(ctrl, ${POOL_CTRL_COMMAND}) === ${POOL_CMD_RUN_GRA_SHARDS}) {
+             clearInterval(poll);
+             Atomics.store(ctrl, ${POOL_CTRL_FAILED_TASKS}, 1);
+             Atomics.store(ctrl, ${POOL_CTRL_ABORT_FLAG}, 1);
+             Atomics.add(ctrl, ${POOL_CTRL_DONE_NOTIFY}, 1);
+             Atomics.notify(ctrl, ${POOL_CTRL_DONE_NOTIFY});
+           }
+         }, 2);`,
+        { eval: true, workerData: sabViews.buffer },
+      );
+      expect(() =>
+        executeGraShardsInCoordinator(
+          { wasm, webgpu: null, probe: undefined, sharedViews: sabViews },
+          {
+            dbinBytes: baseDbin,
+            tier: 0,
+            isStereo: false,
+            sampleRateHz: 48_000,
+            items: [{ xi: new Float64Array([1.0]), ...stem0 }],
+          },
+        ),
+      ).toThrow(/failed task/);
+      await failNotifier.terminate();
+
+      // 4. Compute worker Atomics loop dispatching BOOSTER -> GRA -> SHUTDOWN commands
+      const loopViews = createSharedArenaViews(256, 2, 64 * 1024);
+      loopViews.dbinLengths[0] = baseDbin.byteLength;
+      loopViews.dbinPayloads.set(baseDbin, 0);
+      loopViews.shardAudioOffsets[0] = 0;
+      loopViews.shardAudioLengths[0] = stem0.dryL.length;
+      loopViews.dryL.set(stem0.dryL, 0);
+      loopViews.dryR.set(stem0.dryR, 0);
+      loopViews.wetL.set(stem0.wetL, 0);
+      loopViews.wetR.set(stem0.wetR, 0);
+      loopViews.shardXiLengths[0] = 2;
+      loopViews.shardXiPayloads.set([1.0, 0.2], 0);
+      Atomics.store(loopViews.ctrl, POOL_CTRL_ABORT_FLAG, 0);
+      Atomics.store(loopViews.ctrl, POOL_CTRL_SAMPLE_RATE_HZ, 48_000);
+      Atomics.store(loopViews.ctrl, POOL_CTRL_TIER, 0);
+      Atomics.store(loopViews.ctrl, POOL_CTRL_IS_STEREO, 0);
+      Atomics.store(loopViews.ctrl, POOL_CTRL_CHUNK_FRAMES, BOOSTER_SHARD_CHUNK_FRAMES);
+      Atomics.store(loopViews.ctrl, POOL_CTRL_SHARD_OUT_STRIDE, 1 + GRA_ADJ_DIM);
+      Atomics.store(loopViews.ctrl, POOL_CTRL_NUM_TASKS, 1);
+      Atomics.store(loopViews.ctrl, POOL_CTRL_TASK_CURSOR, 0);
+      Atomics.store(loopViews.ctrl, POOL_CTRL_COMPLETED_TASKS, 0);
+      Atomics.store(loopViews.ctrl, POOL_CTRL_COMMAND, POOL_CMD_RUN_BOOSTER_SHARDS);
+
+      const driverWorker = new NodeWorker(
+        `const { workerData } = require("node:worker_threads");
+         const ctrl = new Int32Array(workerData);
+         const waitDone = (nextFn) => {
+           const poll = setInterval(() => {
+             if (Atomics.load(ctrl, ${POOL_CTRL_COMPLETED_TASKS}) >= 1) {
+               clearInterval(poll);
+               nextFn();
+             }
+           }, 2);
+         };
+         waitDone(() => {
+           Atomics.store(ctrl, ${POOL_CTRL_TASK_CURSOR}, 0);
+           Atomics.store(ctrl, ${POOL_CTRL_COMPLETED_TASKS}, 0);
+           Atomics.store(ctrl, ${POOL_CTRL_COMMAND}, ${POOL_CMD_RUN_GRA_SHARDS});
+           Atomics.add(ctrl, ${POOL_CTRL_WAKE_EPOCH}, 1);
+           Atomics.notify(ctrl, ${POOL_CTRL_WAKE_EPOCH});
+           waitDone(() => {
+             Atomics.store(ctrl, ${POOL_CTRL_COMMAND}, ${POOL_CMD_SHUTDOWN});
+             Atomics.add(ctrl, ${POOL_CTRL_WAKE_EPOCH}, 1);
+             Atomics.notify(ctrl, ${POOL_CTRL_WAKE_EPOCH});
+           });
+         });`,
+        { eval: true, workerData: loopViews.buffer },
+      );
+      runComputeWorkerAtomicsLoop(wasm, loopViews);
+      await driverWorker.terminate();
+      expect(Atomics.load(loopViews.ctrl, POOL_CTRL_COMMAND)).toBe(POOL_CMD_SHUTDOWN);
+    } finally {
+      g["crossOriginIsolated"] = prevCoi;
+    }
   });
 });
