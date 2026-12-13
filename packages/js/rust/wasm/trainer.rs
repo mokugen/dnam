@@ -9,6 +9,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+pub mod shards;
+
 use dnam_capture::proj::{CalbChunk64B, DnamProjManifest};
 use dnam_capture::solver::{
     AtomicTrainerProgress, ComputeBackendPreference, PROGRESS_WIRE_BYTES, SolverOptions,
@@ -30,7 +32,7 @@ use crate::wasm::abi::{
     set_result, write_bytes_slice, write_f64, write_f64_slice,
 };
 
-const TRAINER_ABI_VERSION: u32 = 1;
+const TRAINER_ABI_VERSION: u32 = 2;
 const OZAKI_SPLIT64_WORDS_PER_PAIR: usize = 4;
 
 thread_local! {
@@ -90,7 +92,7 @@ fn build_neutral_dnam_bin(header: &dnam_engine::schema::DnamJsonHeader) -> Resul
         .map_err(|e| validation_err(format!("control descriptor compile failed: {e}")))?;
     let wire_ctrls: Vec<_> = descriptors.iter().map(|d| d.to_wire()).collect();
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
-    a0.linear_readout_lite.direct_s2_u_gain = [
+    a0.meta_and_pooled_pq.g_di_lr = [
         zerocopy::byteorder::little_endian::F32::new(1.0),
         zerocopy::byteorder::little_endian::F32::new(1.0),
     ];
@@ -103,13 +105,10 @@ fn build_neutral_dnam_bin(header: &dnam_engine::schema::DnamJsonHeader) -> Resul
         declared_max_delay_48k: 128,
         dc_blocker_pole_5hz: header.transport.dc_blocker_pole,
         tail_time_ms: header.io_config.tail_time_ms,
-        ro_pole_48k: header.linear_readout.ro_pole_48k,
         switch_xfade_samples: header.transport.switch_xfade_samples,
         content_hash_prefix: [0; 8],
         controls: &wire_ctrls,
-        cp1_overflow: &[],
         tsyn: &[],
-        cext: None,
         arena0: &a0,
         arena1: None,
         arena2: None,
@@ -675,7 +674,7 @@ mod tests {
 
     #[test]
     fn test_worker_trainer_varpro_ozaki_stage_a_busy_guard_and_progress() {
-        assert_eq!(dnam_wasm_trainer_abi_version(), 1);
+        assert_eq!(dnam_wasm_trainer_abi_version(), 2);
         assert_eq!(dnam_wasm_trainer_is_busy(), 0);
         {
             let _guard = TrainerBusyGuard::acquire().expect("first acquire");

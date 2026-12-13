@@ -1,13 +1,15 @@
-//! WASM v2 provenance verification, hashing, Ed25519/X25519 signing, and OEM certificate
-//! exports (`ref[sdk.ts.provenance.security-and-drm]`, `ref[sdk.ts.runtime.zero-unsafe]`).
+//! WASM suite-agile PQC provenance verification, hashing, RFC 10073 composite / SLH-DSA /
+//! hybrid ML-KEM-1024+P-384 signing, and OEM certificate exports (`ADR-0031`,
+//! `ref[sdk.ts.provenance.security-and-drm]`, `ref[sdk.ts.runtime.zero-unsafe]`).
 
 use crate::core::provenance::{
     build_creator_signing_message_core, build_marketplace_signing_message_core,
-    build_oem_cert_v2_signing_message_core, ed25519_pubkey_hex_core, ed25519_sign_hex_core,
+    build_oem_cert_v3_signing_message_core, composite_pubkey_hex_core, composite_sign_hex_core,
     enforce_distribution_policy_core, evaluate_anticlone_policy_core, hmac_sha256_hex_core,
-    immutable_header_sha256_core, sha256_hex_core, sign_creator_header_core,
-    sign_marketplace_receipt_core, sign_oem_device_cert_core, verify_container_provenance_core,
-    verify_oem_device_cert_core, x25519_pubkey_hex_core,
+    hybrid_kem_pubkey_hex_core, immutable_header_sha256_core, sha256_hex_core,
+    sign_creator_header_core, sign_marketplace_receipt_core, sign_oem_device_cert_core,
+    slh_dsa_192s_pubkey_hex_core, slh_dsa_192s_sign_hex_core, verify_container_provenance_core,
+    verify_oem_device_cert_core,
 };
 use crate::error::validation_err;
 use crate::wasm::abi::{read_bytes, read_opt_bytes, read_opt_str, read_str, set_error, set_result};
@@ -126,16 +128,16 @@ pub extern "C" fn dnam_wasm_hmac_sha256_hex(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn dnam_wasm_ed25519_pubkey_hex(seed_ptr: usize, seed_len: usize) -> i32 {
+pub extern "C" fn dnam_wasm_composite_pubkey_hex(seed_ptr: usize, seed_len: usize) -> i32 {
     let seed = read_bytes(seed_ptr, seed_len);
-    match ed25519_pubkey_hex_core(&seed) {
+    match composite_pubkey_hex_core(&seed) {
         Ok(hex) => set_result(hex.into_bytes()),
         Err(msg) => set_error(msg),
     }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn dnam_wasm_ed25519_sign_hex(
+pub extern "C" fn dnam_wasm_composite_sign_hex(
     seed_ptr: usize,
     seed_len: usize,
     msg_ptr: usize,
@@ -143,16 +145,40 @@ pub extern "C" fn dnam_wasm_ed25519_sign_hex(
 ) -> i32 {
     let seed = read_bytes(seed_ptr, seed_len);
     let msg = read_bytes(msg_ptr, msg_len);
-    match ed25519_sign_hex_core(&seed, &msg) {
+    match composite_sign_hex_core(&seed, &msg) {
         Ok(hex) => set_result(hex.into_bytes()),
         Err(msg) => set_error(msg),
     }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn dnam_wasm_x25519_pubkey_hex(sec_ptr: usize, sec_len: usize) -> i32 {
+pub extern "C" fn dnam_wasm_slh_dsa_192s_pubkey_hex(seed_ptr: usize, seed_len: usize) -> i32 {
+    let seed = read_bytes(seed_ptr, seed_len);
+    match slh_dsa_192s_pubkey_hex_core(&seed) {
+        Ok(hex) => set_result(hex.into_bytes()),
+        Err(msg) => set_error(msg),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dnam_wasm_slh_dsa_192s_sign_hex(
+    seed_ptr: usize,
+    seed_len: usize,
+    msg_ptr: usize,
+    msg_len: usize,
+) -> i32 {
+    let seed = read_bytes(seed_ptr, seed_len);
+    let msg = read_bytes(msg_ptr, msg_len);
+    match slh_dsa_192s_sign_hex_core(&seed, &msg) {
+        Ok(hex) => set_result(hex.into_bytes()),
+        Err(msg) => set_error(msg),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dnam_wasm_hybrid_kem_pubkey_hex(sec_ptr: usize, sec_len: usize) -> i32 {
     let sec = read_bytes(sec_ptr, sec_len);
-    match x25519_pubkey_hex_core(&sec) {
+    match hybrid_kem_pubkey_hex_core(&sec) {
         Ok(hex) => set_result(hex.into_bytes()),
         Err(msg) => set_error(msg),
     }
@@ -319,7 +345,7 @@ pub extern "C" fn dnam_wasm_verify_oem_device_cert(
 
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
-pub extern "C" fn dnam_wasm_build_oem_cert_v2_signing_message(
+pub extern "C" fn dnam_wasm_build_oem_cert_v3_signing_message(
     vendor_ptr: usize,
     vendor_len: usize,
     model_ptr: usize,
@@ -349,7 +375,7 @@ pub extern "C" fn dnam_wasm_build_oem_cert_v2_signing_message(
     let iss_pk = read_bytes(iss_pk_ptr, iss_pk_len);
     let pol = read_opt_bytes(pol_ptr, pol_len);
     let ev = read_opt_bytes(ev_ptr, ev_len);
-    match build_oem_cert_v2_signing_message_core(
+    match build_oem_cert_v3_signing_message_core(
         &vendor,
         &model,
         &dev_id,

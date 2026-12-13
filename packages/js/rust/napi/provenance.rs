@@ -1,5 +1,5 @@
-//! Node-API v10 v2 provenance, signing, sealing, `DAU1`/`DME1`, preview containment,
-//! and buyer watermarking bindings (`ref[sdk.ts.provenance.security-and-drm]`).
+//! Node-API v10 suite-agile PQC provenance, signing, sealing, `DAU2`/`DME1`, preview containment,
+//! and buyer watermarking bindings (`ADR-0031`, `ref[sdk.ts.provenance.security-and-drm]`).
 
 use napi::bindgen_prelude::{Float32Array, Float64Array, Result, Uint8Array};
 use napi_derive::napi;
@@ -7,19 +7,19 @@ use napi_derive::napi;
 use crate::core::provenance::{
     apply_isometric_gauge_watermark_core, apply_tardos_watermark_core,
     build_creator_signing_message_core, build_dme1_header_core,
-    build_marketplace_signing_message_core, build_oem_cert_v2_signing_message_core,
-    chacha20_xor_arena_core, compute_preview_window_core, decode_dau1_envelope_core,
-    derive_watermark_seed_hex_core, ed25519_pubkey_hex_core, ed25519_sign_hex_core,
-    encode_dau1_envelope_core, encode_hpke_slots_core, encode_recipient_key_ids_core,
+    build_marketplace_signing_message_core, build_oem_cert_v3_signing_message_core,
+    chacha20_xor_arena_core, composite_pubkey_hex_core, composite_sign_hex_core,
+    compute_preview_window_core, decode_dau2_envelope_core, derive_watermark_seed_hex_core,
+    encode_dau2_envelope_core, encode_hpke_slots_core, encode_recipient_key_ids_core,
     encode_record_directory_core, enforce_distribution_policy_core, evaluate_anticlone_policy_core,
     extract_cabinet_fingerprint_core, extract_structural_hash_core, generate_tardos_code_core,
-    hmac_sha256_hex_core, immutable_header_sha256_core, parse_dme1_plaintext_core,
-    parse_hpke_slots_core, parse_recipient_key_ids_core, parse_record_directory_core,
-    score_tardos_watermark_core, seal_container_core, sha256_hex_core, sign_creator_header_core,
-    sign_marketplace_receipt_core, sign_oem_device_cert_core, structural_cosine_similarity_core,
+    hmac_sha256_hex_core, hybrid_kem_pubkey_hex_core, immutable_header_sha256_core,
+    parse_dme1_plaintext_core, parse_hpke_slots_core, parse_recipient_key_ids_core,
+    parse_record_directory_core, score_tardos_watermark_core, seal_container_core, sha256_hex_core,
+    sign_creator_header_core, sign_marketplace_receipt_core, sign_oem_device_cert_core,
+    slh_dsa_192s_pubkey_hex_core, slh_dsa_192s_sign_hex_core, structural_cosine_similarity_core,
     unseal_container_core, validate_preview_switch_options_core, validate_royalty_splits_core,
-    verify_container_provenance_core, verify_oem_device_cert_core, wrap_device_cek_hex_core,
-    x25519_pubkey_hex_core,
+    verify_container_provenance_core, verify_oem_device_cert_core, wrap_device_cek_core,
 };
 use crate::error::validation_err;
 use crate::napi::napi_err;
@@ -83,18 +83,28 @@ pub fn hmac_sha256_hex_native(key_32: Uint8Array, message: Uint8Array) -> Result
 }
 
 #[napi]
-pub fn ed25519_pubkey_hex_native(seed_32: Uint8Array) -> Result<String> {
-    ed25519_pubkey_hex_core(&seed_32).map_err(napi_err)
+pub fn composite_pubkey_hex_native(seed_32: Uint8Array) -> Result<String> {
+    composite_pubkey_hex_core(&seed_32).map_err(napi_err)
 }
 
 #[napi]
-pub fn ed25519_sign_hex_native(seed_32: Uint8Array, message: Uint8Array) -> Result<String> {
-    ed25519_sign_hex_core(&seed_32, &message).map_err(napi_err)
+pub fn composite_sign_hex_native(seed_32: Uint8Array, message: Uint8Array) -> Result<String> {
+    composite_sign_hex_core(&seed_32, &message).map_err(napi_err)
 }
 
 #[napi]
-pub fn x25519_pubkey_hex_native(secret_32: Uint8Array) -> Result<String> {
-    x25519_pubkey_hex_core(&secret_32).map_err(napi_err)
+pub fn slh_dsa_192s_pubkey_hex_native(seed_32: Uint8Array) -> Result<String> {
+    slh_dsa_192s_pubkey_hex_core(&seed_32).map_err(napi_err)
+}
+
+#[napi]
+pub fn slh_dsa_192s_sign_hex_native(seed_32: Uint8Array, message: Uint8Array) -> Result<String> {
+    slh_dsa_192s_sign_hex_core(&seed_32, &message).map_err(napi_err)
+}
+
+#[napi]
+pub fn hybrid_kem_pubkey_hex_native(device_seed_32: Uint8Array) -> Result<String> {
+    hybrid_kem_pubkey_hex_core(&device_seed_32).map_err(napi_err)
 }
 
 #[napi]
@@ -157,14 +167,14 @@ pub fn sign_oem_device_cert_native(
     oem_vendor: String,
     model_code: String,
     device_id_hash: String,
-    pubkey_x25519_32: Uint8Array,
+    recipient_pubkey: Uint8Array,
 ) -> Result<String> {
     sign_oem_device_cert_core(
         &oem_seed_32,
         &oem_vendor,
         &model_code,
         &device_id_hash,
-        &pubkey_x25519_32,
+        &recipient_pubkey,
     )
     .map_err(napi_err)
 }
@@ -179,22 +189,22 @@ pub fn verify_oem_device_cert_native(
 
 #[napi]
 #[allow(clippy::too_many_arguments)]
-pub fn build_oem_cert_v2_signing_message_native(
+pub fn build_oem_cert_v3_signing_message_native(
     oem_vendor: String,
     model_code: String,
     device_id_hash_16: Uint8Array,
-    pubkey_x25519_32: Uint8Array,
-    issuer_pubkey_ed25519_32: Uint8Array,
+    recipient_pubkey: Uint8Array,
+    issuer_pubkey_slh_dsa: Uint8Array,
     assurance: Option<u8>,
     attestation_policy_sha256_32: Option<Uint8Array>,
     attestation_evidence_sha256_32: Option<Uint8Array>,
 ) -> Result<Uint8Array> {
-    build_oem_cert_v2_signing_message_core(
+    build_oem_cert_v3_signing_message_core(
         &oem_vendor,
         &model_code,
         &device_id_hash_16,
-        &pubkey_x25519_32,
-        &issuer_pubkey_ed25519_32,
+        &recipient_pubkey,
+        &issuer_pubkey_slh_dsa,
         assurance.unwrap_or(1),
         attestation_policy_sha256_32.as_deref(),
         attestation_evidence_sha256_32.as_deref(),
@@ -221,15 +231,15 @@ pub fn chacha20_xor_arena_native(
 }
 
 #[napi]
-pub fn wrap_device_cek_hex_native(
+pub fn wrap_device_cek_native(
     ephemeral_secret_32: Uint8Array,
-    device_pubkey_32: Uint8Array,
+    device_recipient_pubkey: Uint8Array,
     device_id_hash: String,
     cek_32: Uint8Array,
 ) -> Result<String> {
-    wrap_device_cek_hex_core(
+    wrap_device_cek_core(
         &ephemeral_secret_32,
-        &device_pubkey_32,
+        &device_recipient_pubkey,
         &device_id_hash,
         &cek_32,
     )
@@ -278,15 +288,15 @@ pub fn unseal_container_native(
 }
 
 #[napi]
-pub fn encode_dau1_envelope_native(spec_json: String) -> Result<Uint8Array> {
-    encode_dau1_envelope_core(&spec_json)
+pub fn encode_dau2_envelope_native(spec_json: String) -> Result<Uint8Array> {
+    encode_dau2_envelope_core(&spec_json)
         .map(Uint8Array::new)
         .map_err(napi_err)
 }
 
 #[napi]
-pub fn decode_dau1_envelope_native(wire_bytes: Uint8Array) -> Result<String> {
-    decode_dau1_envelope_core(&wire_bytes).map_err(napi_err)
+pub fn decode_dau2_envelope_native(wire_bytes: Uint8Array) -> Result<String> {
+    decode_dau2_envelope_core(&wire_bytes).map_err(napi_err)
 }
 
 #[napi]
@@ -456,7 +466,7 @@ pub fn structural_cosine_similarity_native(a: Float64Array, b: Float64Array) -> 
 #[allow(clippy::too_many_arguments)]
 pub fn derive_watermark_seed_hex_native(
     key_32: Uint8Array,
-    marketplace_pubkey_32: Uint8Array,
+    marketplace_pubkey: Uint8Array,
     watermark_key_id_16: Uint8Array,
     creator_signed_manifest_sha256_32: Uint8Array,
     model_id_16: Uint8Array,
@@ -467,7 +477,7 @@ pub fn derive_watermark_seed_hex_native(
 ) -> Result<String> {
     derive_watermark_seed_hex_core(
         &key_32,
-        &marketplace_pubkey_32,
+        &marketplace_pubkey,
         &watermark_key_id_16,
         &creator_signed_manifest_sha256_32,
         &model_id_16,

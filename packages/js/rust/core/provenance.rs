@@ -1,6 +1,8 @@
-//! Target-agnostic cryptographic provenance, `Ed25519`/`X25519` signing, `.dnam-seal` (`DNSL`)
-//! HPKE sealing, `DAU1`/`DME1` marketplace framing, preview containment, and dual-mechanism
-//! buyer watermarking (`ref[sdk.ts.provenance.security-and-drm]`).
+//! Target-agnostic suite-agile post-quantum cryptographic provenance (`ADR-0031`), RFC 10073
+//! `MLDSA87-ECDSA-P384-SHA384` signing, `SLH-DSA-SHAKE-192s` OEM attestation, `.dnam-seal`
+//! (`DNSL`) hybrid `ML-KEM-1024 + P-384` HPKE sealing, `DAU2`/`DME1` marketplace framing,
+//! preview containment, and dual-mechanism buyer watermarking
+//! (`ref[sdk.ts.provenance.security-and-drm]`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9,17 +11,21 @@ use dnam_engine::container::{
     seal_dnam_container, unseal_dnam_container,
 };
 use dnam_engine::provenance::{
-    AnticloneGateAction, Dau1Envelope, KAUTZ_TOTAL_CHANNELS, RustCryptoProvider,
-    STRUCTURAL_HASH_DIM, STRUCTURAL_HASH_TIER_DIM, TARDOS_CASCADE_WEIGHTS, VerificationStatus,
-    WatermarkSeedScope, apply_isometric_gauge_watermark, apply_tardos_watermark_7680,
-    build_creator_signing_message, build_dme1_header, build_marketplace_receipt_signing_message,
-    build_oem_cert_v2_signing_message, chacha20_xor_arena_blocks, compute_immutable_header_sha256,
-    compute_preview_single_control_window, decode_hex_array, derive_watermark_seed_hmac_sha256,
-    encode_hex, encode_hpke_slot_vector, encode_recipient_key_ids, encode_record_directory,
-    enforce_distribution_policy, evaluate_anticlone_revocation_policy,
-    extract_cabinet_tier_fingerprint_component, extract_structural_hash_224d,
-    generate_tardos_code_7680, hmac_sha256, parse_dme1_decrypted_plaintext, parse_hpke_slot_vector,
-    parse_recipient_key_ids, parse_record_directory, score_tardos_watermark_7680, sha256_digest,
+    AnticloneGateAction, COMPOSITE_SIG_PUBKEY_BYTES, Dau2Envelope, HPKE_WRAPPED_CEK_BYTES,
+    HYBRID_KEM_ENC_BYTES, HYBRID_KEM_PUBKEY_BYTES, HpkeSlotEntry, KAUTZ_TOTAL_CHANNELS,
+    RustCryptoProvider, SLH_DSA_192S_PUBKEY_BYTES, STRUCTURAL_HASH_DIM, STRUCTURAL_HASH_TIER_DIM,
+    SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305, SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+    SUITE_SIG_SLH_DSA_SHAKE_192S, TARDOS_CASCADE_WEIGHTS, VerificationStatus, WatermarkSeedScope,
+    apply_isometric_gauge_watermark, apply_tardos_watermark_7680, build_creator_signing_message,
+    build_dme1_header, build_marketplace_receipt_signing_message,
+    build_oem_cert_v3_signing_message, chacha20_xor_arena_blocks, compute_immutable_header_sha256,
+    compute_preview_single_control_window, decode_hex_array, decode_hex_vec,
+    derive_watermark_seed_hmac_sha256, encode_hex, encode_hpke_slot_vector,
+    encode_recipient_key_ids, encode_record_directory, enforce_distribution_policy,
+    evaluate_anticlone_revocation_policy, extract_cabinet_tier_fingerprint_component,
+    extract_structural_hash_224d, generate_tardos_code_7680, hmac_sha256,
+    parse_dme1_decrypted_plaintext, parse_hpke_slot_vector, parse_recipient_key_ids,
+    parse_record_directory, score_tardos_watermark_7680, sha256_digest,
     structural_cosine_similarity, validate_license_tier_and_royalty_splits,
     validate_preview_single_switch_options, verify_container_provenance,
     verify_oem_device_certificate,
@@ -49,7 +55,8 @@ fn decode_hex_prefixes(hex_list: &[String]) -> Result<Vec<[u8; 32]>, String> {
 pub struct ProvenanceVerifyInfo {
     pub status: String,
     pub signer_id: Option<String>,
-    pub pubkey_ed25519: Option<String>,
+    pub sig_suite_id: Option<u16>,
+    pub pubkey: Option<String>,
     pub marketplace_id: Option<String>,
     pub license_id: Option<String>,
     pub license_tier: Option<String>,
@@ -76,8 +83,8 @@ pub fn verify_container_provenance_core(
     if let Some(mkt_pk_hex) = trusted_marketplace_pubkey_hex
         && !mkt_pk_hex.is_empty()
     {
-        let mkt_pk =
-            decode_hex_array::<32>(mkt_pk_hex).map_err(|e| format_tagged_dnam_error(&e))?;
+        let mkt_pk = decode_hex_vec(mkt_pk_hex, COMPOSITE_SIG_PUBKEY_BYTES)
+            .map_err(|e| format_tagged_dnam_error(&e))?;
         crypto = crypto.with_marketplace_pubkey(mkt_pk);
     }
     let status =
@@ -87,18 +94,21 @@ pub fn verify_container_provenance_core(
         VerificationStatus::Unsigned => ProvenanceVerifyInfo {
             status: "unsigned".to_string(),
             signer_id: None,
-            pubkey_ed25519: None,
+            sig_suite_id: None,
+            pubkey: None,
             marketplace_id: None,
             license_id: None,
             license_tier: None,
         },
         VerificationStatus::CreatorVerified {
             signer_id,
-            pubkey_ed25519,
+            sig_suite_id,
+            pubkey,
         } => ProvenanceVerifyInfo {
             status: "creator_verified".to_string(),
             signer_id: Some(signer_id),
-            pubkey_ed25519: Some(encode_hex(&pubkey_ed25519)),
+            sig_suite_id: Some(sig_suite_id),
+            pubkey: Some(encode_hex(&pubkey)),
             marketplace_id: None,
             license_id: None,
             license_tier: None,
@@ -111,7 +121,8 @@ pub fn verify_container_provenance_core(
         } => ProvenanceVerifyInfo {
             status: "marketplace_verified".to_string(),
             signer_id: Some(signer_id),
-            pubkey_ed25519: None,
+            sig_suite_id: None,
+            pubkey: None,
             marketplace_id: Some(marketplace_id),
             license_id: Some(license_id),
             license_tier: Some(license_tier),
@@ -166,25 +177,39 @@ pub fn hmac_sha256_hex_core(key_32: &[u8], message: &[u8]) -> Result<String, Str
     Ok(encode_hex(&hmac_sha256(&key, message)))
 }
 
-pub fn ed25519_pubkey_hex_core(seed_32: &[u8]) -> Result<String, String> {
+pub fn composite_pubkey_hex_core(seed_32: &[u8]) -> Result<String, String> {
     let seed = check_len::<32>(seed_32, "seed")?;
-    Ok(encode_hex(&RustCryptoProvider::ed25519_pubkey_from_seed(
-        &seed,
-    )))
+    let pk = RustCryptoProvider::composite_pubkey_from_seed(&seed)
+        .map_err(|e| format_tagged_dnam_error(&e))?;
+    Ok(encode_hex(&pk))
 }
 
-pub fn ed25519_sign_hex_core(seed_32: &[u8], message: &[u8]) -> Result<String, String> {
+pub fn composite_sign_hex_core(seed_32: &[u8], message: &[u8]) -> Result<String, String> {
     let seed = check_len::<32>(seed_32, "seed")?;
-    Ok(encode_hex(&RustCryptoProvider::ed25519_sign(
+    let sig = RustCryptoProvider::composite_sign(&seed, message)
+        .map_err(|e| format_tagged_dnam_error(&e))?;
+    Ok(encode_hex(&sig))
+}
+
+pub fn slh_dsa_192s_pubkey_hex_core(seed_32: &[u8]) -> Result<String, String> {
+    let seed = check_len::<32>(seed_32, "seed")?;
+    Ok(encode_hex(
+        &RustCryptoProvider::slh_dsa_192s_pubkey_from_seed(&seed),
+    ))
+}
+
+pub fn slh_dsa_192s_sign_hex_core(seed_32: &[u8], message: &[u8]) -> Result<String, String> {
+    let seed = check_len::<32>(seed_32, "seed")?;
+    Ok(encode_hex(&RustCryptoProvider::slh_dsa_192s_sign(
         &seed, message,
     )))
 }
 
-pub fn x25519_pubkey_hex_core(secret_32: &[u8]) -> Result<String, String> {
-    let secret = check_len::<32>(secret_32, "secret")?;
-    Ok(encode_hex(&RustCryptoProvider::x25519_pubkey_from_secret(
-        &secret,
-    )))
+pub fn hybrid_kem_pubkey_hex_core(device_seed_32: &[u8]) -> Result<String, String> {
+    let seed = check_len::<32>(device_seed_32, "deviceSeed")?;
+    let pk = RustCryptoProvider::hybrid_kem_pubkey_from_seed(&seed)
+        .map_err(|e| format_tagged_dnam_error(&e))?;
+    Ok(encode_hex(&pk))
 }
 
 pub fn build_creator_signing_message_core(
@@ -195,7 +220,7 @@ pub fn build_creator_signing_message_core(
         .map_err(|e| format_tagged_dnam_error(&e))?;
     let arena_sha = decode_hex_array::<32>(master_arena_sha256_hex)
         .map_err(|e| format_tagged_dnam_error(&e))?;
-    Ok(build_creator_signing_message(&hdr_sha, &arena_sha).to_vec())
+    Ok(build_creator_signing_message(&hdr_sha, &arena_sha))
 }
 
 pub fn build_marketplace_signing_message_core(
@@ -213,7 +238,7 @@ pub fn build_marketplace_signing_message_core(
         .map_err(|e| format_tagged_dnam_error(&e))
 }
 
-/// Signs a `DnamJsonHeader` and `master_arena` using the creator's 32-byte `Ed25519` seed in Rust,
+/// Signs a `DnamJsonHeader` and `master_arena` using the creator's 32-byte RFC 10073 seed in Rust,
 /// returning the updated canonical wire JSON header string (`ref[sec.sig.prefix-delegation]`).
 pub fn sign_creator_header_core(
     header_json: &str,
@@ -253,16 +278,21 @@ pub fn sign_oem_device_cert_core(
     oem_vendor: &str,
     model_code: &str,
     device_id_hash: &str,
-    pubkey_x25519_32: &[u8],
+    recipient_pubkey: &[u8],
 ) -> Result<String, String> {
     let seed = check_len::<32>(oem_seed_32, "oemSeed")?;
-    let pk = check_len::<32>(pubkey_x25519_32, "pubkeyX25519")?;
+    if recipient_pubkey.len() != HYBRID_KEM_PUBKEY_BYTES {
+        return Err(validation_err(format!(
+            "recipientPubkey must be {HYBRID_KEM_PUBKEY_BYTES} bytes, got {}",
+            recipient_pubkey.len()
+        )));
+    }
     let cert = RustCryptoProvider::sign_oem_device_certificate(
         &seed,
         oem_vendor,
         model_code,
         device_id_hash,
-        &pk,
+        recipient_pubkey,
     )
     .map_err(|e| format_tagged_dnam_error(&e))?;
     serde_json::to_string(&cert).map_err(|e| validation_err(e.to_string()))
@@ -274,28 +304,38 @@ pub fn verify_oem_device_cert_core(
 ) -> Result<String, String> {
     let cert: OemDeviceCertificate =
         serde_json::from_str(cert_json).map_err(|e| validation_err(e.to_string()))?;
-    let oem_pk =
-        decode_hex_array::<32>(trusted_oem_pubkey_hex).map_err(|e| format_tagged_dnam_error(&e))?;
-    let crypto = RustCryptoProvider::default();
-    let pk_x25519 = verify_oem_device_certificate(&cert, &oem_pk, &crypto)
+    let oem_pk = decode_hex_vec(trusted_oem_pubkey_hex, SLH_DSA_192S_PUBKEY_BYTES)
         .map_err(|e| format_tagged_dnam_error(&e))?;
-    Ok(encode_hex(&pk_x25519))
+    let crypto = RustCryptoProvider::default();
+    let recipient_pk = verify_oem_device_certificate(&cert, &oem_pk, &crypto)
+        .map_err(|e| format_tagged_dnam_error(&e))?;
+    Ok(encode_hex(&recipient_pk))
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn build_oem_cert_v2_signing_message_core(
+pub fn build_oem_cert_v3_signing_message_core(
     oem_vendor: &str,
     model_code: &str,
     device_id_hash_16: &[u8],
-    pubkey_x25519_32: &[u8],
-    issuer_pubkey_ed25519_32: &[u8],
+    recipient_pubkey: &[u8],
+    issuer_pubkey_slh_dsa: &[u8],
     assurance: u8,
     attestation_policy_sha256_32: Option<&[u8]>,
     attestation_evidence_sha256_32: Option<&[u8]>,
 ) -> Result<Vec<u8>, String> {
     let dev_id = check_len::<16>(device_id_hash_16, "deviceIdHash")?;
-    let pk = check_len::<32>(pubkey_x25519_32, "pubkeyX25519")?;
-    let iss_pk = check_len::<32>(issuer_pubkey_ed25519_32, "issuerPubkeyEd25519")?;
+    if recipient_pubkey.len() != HYBRID_KEM_PUBKEY_BYTES {
+        return Err(validation_err(format!(
+            "recipientPubkey must be {HYBRID_KEM_PUBKEY_BYTES} bytes, got {}",
+            recipient_pubkey.len()
+        )));
+    }
+    if issuer_pubkey_slh_dsa.len() != SLH_DSA_192S_PUBKEY_BYTES {
+        return Err(validation_err(format!(
+            "issuerPubkeySlhDsa must be {SLH_DSA_192S_PUBKEY_BYTES} bytes, got {}",
+            issuer_pubkey_slh_dsa.len()
+        )));
+    }
     let pol = match attestation_policy_sha256_32 {
         Some(p) if !p.is_empty() => check_len::<32>(p, "attestationPolicySha256")?,
         _ => [0u8; 32],
@@ -304,8 +344,17 @@ pub fn build_oem_cert_v2_signing_message_core(
         Some(e) if !e.is_empty() => check_len::<32>(e, "attestationEvidenceSha256")?,
         _ => [0u8; 32],
     };
-    build_oem_cert_v2_signing_message(
-        oem_vendor, model_code, &dev_id, &pk, &iss_pk, assurance, &pol, &ev,
+    build_oem_cert_v3_signing_message(
+        SUITE_SIG_SLH_DSA_SHAKE_192S,
+        SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305,
+        oem_vendor,
+        model_code,
+        &dev_id,
+        recipient_pubkey,
+        issuer_pubkey_slh_dsa,
+        assurance,
+        &pol,
+        &ev,
     )
     .map_err(|e| format_tagged_dnam_error(&e))
 }
@@ -324,18 +373,35 @@ pub fn chacha20_xor_arena_core(
     Ok(buf)
 }
 
-pub fn wrap_device_cek_hex_core(
-    ephemeral_secret_32: &[u8],
-    device_pubkey_32: &[u8],
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WrappedDeviceCekJson {
+    pub device_hpke_enc_hex: String,
+    pub wrapped_cek_hex: String,
+}
+
+pub fn wrap_device_cek_core(
+    ephemeral_seed_32: &[u8],
+    device_recipient_pubkey: &[u8],
     device_id_hash: &str,
     cek_32: &[u8],
 ) -> Result<String, String> {
-    let eph = check_len::<32>(ephemeral_secret_32, "ephemeralSecret")?;
-    let dev_pk = check_len::<32>(device_pubkey_32, "devicePubkey")?;
+    let eph = check_len::<32>(ephemeral_seed_32, "ephemeralSecret")?;
+    if device_recipient_pubkey.len() != HYBRID_KEM_PUBKEY_BYTES {
+        return Err(validation_err(format!(
+            "devicePubkey must be {HYBRID_KEM_PUBKEY_BYTES} bytes, got {}",
+            device_recipient_pubkey.len()
+        )));
+    }
     let cek = check_len::<32>(cek_32, "cek")?;
-    let wrapped = RustCryptoProvider::wrap_device_cek(&eph, &dev_pk, device_id_hash, &cek)
-        .map_err(|e| format_tagged_dnam_error(&e))?;
-    Ok(encode_hex(&wrapped))
+    let (enc, wrapped) =
+        RustCryptoProvider::wrap_device_cek(&eph, device_recipient_pubkey, device_id_hash, &cek)
+            .map_err(|e| format_tagged_dnam_error(&e))?;
+    serde_json::to_string(&WrappedDeviceCekJson {
+        device_hpke_enc_hex: encode_hex(&enc),
+        wrapped_cek_hex: encode_hex(&wrapped),
+    })
+    .map_err(|e| validation_err(e.to_string()))
 }
 
 pub fn seal_container_core(
@@ -351,14 +417,15 @@ pub fn seal_container_core(
         serde_json::from_str(recipient_certs_json).map_err(|e| validation_err(e.to_string()))?;
     let oem_map: BTreeMap<String, String> = serde_json::from_str(trusted_oem_pubkeys_json)
         .map_err(|e| validation_err(e.to_string()))?;
-    let mut trusted_owned: Vec<(String, [u8; 32])> = Vec::with_capacity(oem_map.len());
+    let mut trusted_owned: Vec<(String, Vec<u8>)> = Vec::with_capacity(oem_map.len());
     for (vendor, pk_hex) in oem_map {
-        let pk = decode_hex_array::<32>(&pk_hex).map_err(|e| format_tagged_dnam_error(&e))?;
+        let pk = decode_hex_vec(&pk_hex, SLH_DSA_192S_PUBKEY_BYTES)
+            .map_err(|e| format_tagged_dnam_error(&e))?;
         trusted_owned.push((vendor, pk));
     }
-    let trusted_refs: Vec<(&str, [u8; 32])> = trusted_owned
+    let trusted_refs: Vec<(&str, &[u8])> = trusted_owned
         .iter()
-        .map(|(v, pk)| (v.as_str(), *pk))
+        .map(|(v, pk)| (v.as_str(), pk.as_slice()))
         .collect();
 
     let mkt_seed = check_len::<32>(marketplace_seed_32, "marketplaceSeed")?;
@@ -395,21 +462,28 @@ pub fn unseal_container_core(
     if let Some(mkt_pk_hex) = trusted_marketplace_pubkey_hex
         && !mkt_pk_hex.is_empty()
     {
-        let mkt_pk =
-            decode_hex_array::<32>(mkt_pk_hex).map_err(|e| format_tagged_dnam_error(&e))?;
+        let mkt_pk = decode_hex_vec(mkt_pk_hex, COMPOSITE_SIG_PUBKEY_BYTES)
+            .map_err(|e| format_tagged_dnam_error(&e))?;
         crypto = crypto.with_marketplace_pubkey(mkt_pk);
     }
     unseal_dnam_container(sealed_bytes, &crypto).map_err(|e| format_tagged_dnam_error(&e))
 }
 
+fn default_sig_suite_id() -> u16 {
+    SUITE_SIG_MLDSA87_ECDSA_P384_SHA384
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Dau1EnvelopeJson {
+pub struct Dau2EnvelopeJson {
+    #[serde(default = "default_sig_suite_id")]
+    pub creator_sig_suite_id: u16,
     pub auth_kind: u8,
     pub creator_pubkey_hex: String,
     pub creator_max_tier: u8,
     pub master_prefixes_hex: Vec<String>,
     pub creator_signature_hex: String,
+    pub buyer_sig_suite_id: Option<u16>,
     pub marketplace_pubkey_hex: Option<String>,
     pub policy_bytes_hex: String,
     pub buyer_max_tier: Option<u8>,
@@ -417,34 +491,38 @@ pub struct Dau1EnvelopeJson {
     pub marketplace_signature_hex: Option<String>,
 }
 
-pub fn encode_dau1_envelope_core(spec_json: &str) -> Result<Vec<u8>, String> {
-    let spec: Dau1EnvelopeJson =
+pub fn encode_dau2_envelope_core(spec_json: &str) -> Result<Vec<u8>, String> {
+    let spec: Dau2EnvelopeJson =
         serde_json::from_str(spec_json).map_err(|e| validation_err(e.to_string()))?;
-    let creator_pubkey = decode_hex_array::<32>(&spec.creator_pubkey_hex)
-        .map_err(|e| format_tagged_dnam_error(&e))?;
+    let creator_pubkey = decode_hex_bytes(&spec.creator_pubkey_hex)?;
     let master_prefixes = decode_hex_prefixes(&spec.master_prefixes_hex)?;
-    let creator_signature = decode_hex_array::<64>(&spec.creator_signature_hex)
-        .map_err(|e| format_tagged_dnam_error(&e))?;
+    let creator_signature = decode_hex_bytes(&spec.creator_signature_hex)?;
     let marketplace_pubkey = match spec.marketplace_pubkey_hex.as_deref() {
-        Some(h) if !h.is_empty() => {
-            Some(decode_hex_array::<32>(h).map_err(|e| format_tagged_dnam_error(&e))?)
-        }
+        Some(h) if !h.is_empty() => Some(decode_hex_bytes(h)?),
         _ => None,
     };
     let policy_bytes = decode_hex_bytes(&spec.policy_bytes_hex)?;
     let buyer_prefixes = decode_hex_prefixes(&spec.buyer_prefixes_hex)?;
     let marketplace_signature = match spec.marketplace_signature_hex.as_deref() {
-        Some(h) if !h.is_empty() => {
-            Some(decode_hex_array::<64>(h).map_err(|e| format_tagged_dnam_error(&e))?)
-        }
+        Some(h) if !h.is_empty() => Some(decode_hex_bytes(h)?),
         _ => None,
     };
-    let env = Dau1Envelope {
+    let buyer_sig_suite_id = if spec.auth_kind == 1 {
+        Some(
+            spec.buyer_sig_suite_id
+                .unwrap_or(SUITE_SIG_MLDSA87_ECDSA_P384_SHA384),
+        )
+    } else {
+        spec.buyer_sig_suite_id
+    };
+    let env = Dau2Envelope {
+        creator_sig_suite_id: spec.creator_sig_suite_id,
         auth_kind: spec.auth_kind,
         creator_pubkey,
         creator_max_tier: spec.creator_max_tier,
         master_prefixes,
         creator_signature,
+        buyer_sig_suite_id,
         marketplace_pubkey,
         policy_bytes,
         buyer_max_tier: spec.buyer_max_tier,
@@ -454,14 +532,16 @@ pub fn encode_dau1_envelope_core(spec_json: &str) -> Result<Vec<u8>, String> {
     env.to_bytes().map_err(|e| format_tagged_dnam_error(&e))
 }
 
-pub fn decode_dau1_envelope_core(wire_bytes: &[u8]) -> Result<String, String> {
-    let env = Dau1Envelope::from_bytes(wire_bytes).map_err(|e| format_tagged_dnam_error(&e))?;
-    let out = Dau1EnvelopeJson {
+pub fn decode_dau2_envelope_core(wire_bytes: &[u8]) -> Result<String, String> {
+    let env = Dau2Envelope::from_bytes(wire_bytes).map_err(|e| format_tagged_dnam_error(&e))?;
+    let out = Dau2EnvelopeJson {
+        creator_sig_suite_id: env.creator_sig_suite_id,
         auth_kind: env.auth_kind,
         creator_pubkey_hex: encode_hex(&env.creator_pubkey),
         creator_max_tier: env.creator_max_tier,
         master_prefixes_hex: env.master_prefixes.iter().map(|d| encode_hex(d)).collect(),
         creator_signature_hex: encode_hex(&env.creator_signature),
+        buyer_sig_suite_id: env.buyer_sig_suite_id,
         marketplace_pubkey_hex: env.marketplace_pubkey.as_ref().map(|d| encode_hex(d)),
         policy_bytes_hex: encode_hex(&env.policy_bytes),
         buyer_max_tier: env.buyer_max_tier,
@@ -524,9 +604,15 @@ pub fn parse_recipient_key_ids_core(
 pub fn encode_hpke_slots_core(slots_hex: &[(String, String)]) -> Result<Vec<u8>, String> {
     let mut slots = Vec::with_capacity(slots_hex.len());
     for (enc_hex, ct_hex) in slots_hex {
-        let enc = decode_hex_array::<32>(enc_hex).map_err(|e| format_tagged_dnam_error(&e))?;
-        let ct = decode_hex_array::<48>(ct_hex).map_err(|e| format_tagged_dnam_error(&e))?;
-        slots.push((enc, ct));
+        let enc = decode_hex_vec(enc_hex, HYBRID_KEM_ENC_BYTES)
+            .map_err(|e| format_tagged_dnam_error(&e))?;
+        let wrapped_cek_and_tag = decode_hex_array::<HPKE_WRAPPED_CEK_BYTES>(ct_hex)
+            .map_err(|e| format_tagged_dnam_error(&e))?;
+        slots.push(HpkeSlotEntry {
+            kem_suite_id: SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305,
+            enc,
+            wrapped_cek_and_tag,
+        });
     }
     encode_hpke_slot_vector(&slots).map_err(|e| format_tagged_dnam_error(&e))
 }
@@ -540,7 +626,7 @@ pub fn parse_hpke_slots_core(
         .map_err(|e| format_tagged_dnam_error(&e))?;
     Ok(slots
         .iter()
-        .map(|(e, c)| (encode_hex(e), encode_hex(c)))
+        .map(|s| (encode_hex(&s.enc), encode_hex(&s.wrapped_cek_and_tag)))
         .collect())
 }
 
@@ -709,7 +795,7 @@ pub fn structural_cosine_similarity_core(a: &[f64], b: &[f64]) -> Result<f64, St
 #[allow(clippy::too_many_arguments)]
 pub fn derive_watermark_seed_hex_core(
     key_32: &[u8],
-    marketplace_pubkey_32: &[u8],
+    marketplace_pubkey: &[u8],
     watermark_key_id_16: &[u8],
     creator_signed_manifest_sha256_32: &[u8],
     model_id_16: &[u8],
@@ -719,8 +805,15 @@ pub fn derive_watermark_seed_hex_core(
     buyer_id_16: Option<&[u8]>,
 ) -> Result<String, String> {
     let key = check_len::<32>(key_32, "key")?;
+    if marketplace_pubkey.len() != COMPOSITE_SIG_PUBKEY_BYTES {
+        return Err(validation_err(format!(
+            "marketplacePubkey must be {COMPOSITE_SIG_PUBKEY_BYTES} bytes, got {}",
+            marketplace_pubkey.len()
+        )));
+    }
     let scope = WatermarkSeedScope {
-        marketplace_pubkey: check_len::<32>(marketplace_pubkey_32, "marketplacePubkey")?,
+        sig_suite_id: SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+        marketplace_pubkey: marketplace_pubkey.to_vec(),
         watermark_key_id: check_len::<16>(watermark_key_id_16, "watermarkKeyId")?,
         creator_signed_manifest_sha256: check_len::<32>(
             creator_signed_manifest_sha256_32,

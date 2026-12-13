@@ -1,14 +1,14 @@
-//! WASM v2 container sealing/unsealing, `DAU1`/`DME1` envelopes, HPKE directories, preview
-//! containment, and royalty split exports (`ref[sdk.ts.provenance.security-and-drm]`,
-//! `ref[sdk.ts.runtime.zero-unsafe]`).
+//! WASM suite-agile PQC container sealing/unsealing, `DAU2`/`DME1` envelopes, HPKE directories,
+//! preview containment, and royalty split exports (`ADR-0031`,
+//! `ref[sdk.ts.provenance.security-and-drm]`, `ref[sdk.ts.runtime.zero-unsafe]`).
 
 use crate::core::provenance::{
     build_dme1_header_core, chacha20_xor_arena_core, compute_preview_window_core,
-    decode_dau1_envelope_core, encode_dau1_envelope_core, encode_hpke_slots_core,
+    decode_dau2_envelope_core, encode_dau2_envelope_core, encode_hpke_slots_core,
     encode_recipient_key_ids_core, encode_record_directory_core, parse_dme1_plaintext_core,
     parse_hpke_slots_core, parse_recipient_key_ids_core, parse_record_directory_core,
     seal_container_core, unseal_container_core, validate_preview_switch_options_core,
-    validate_royalty_splits_core, wrap_device_cek_hex_core,
+    validate_royalty_splits_core, wrap_device_cek_core,
 };
 use crate::error::validation_err;
 use crate::wasm::abi::{
@@ -36,7 +36,7 @@ pub extern "C" fn dnam_wasm_chacha20_xor_arena(
 
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
-pub extern "C" fn dnam_wasm_wrap_device_cek_hex(
+pub extern "C" fn dnam_wasm_wrap_device_cek(
     eph_ptr: usize,
     eph_len: usize,
     dev_pk_ptr: usize,
@@ -53,8 +53,8 @@ pub extern "C" fn dnam_wasm_wrap_device_cek_hex(
         Err(msg) => return set_error(msg),
     };
     let cek = read_bytes(cek_ptr, cek_len);
-    match wrap_device_cek_hex_core(&eph, &dev_pk, &dev_id, &cek) {
-        Ok(hex) => set_result(hex.into_bytes()),
+    match wrap_device_cek_core(&eph, &dev_pk, &dev_id, &cek) {
+        Ok(json) => set_result(json.into_bytes()),
         Err(msg) => set_error(msg),
     }
 }
@@ -130,21 +130,21 @@ pub extern "C" fn dnam_wasm_unseal_container(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn dnam_wasm_encode_dau1_envelope(spec_ptr: usize, spec_len: usize) -> i32 {
+pub extern "C" fn dnam_wasm_encode_dau2_envelope(spec_ptr: usize, spec_len: usize) -> i32 {
     let spec = match read_str(spec_ptr, spec_len) {
         Ok(s) => s,
         Err(msg) => return set_error(msg),
     };
-    match encode_dau1_envelope_core(&spec) {
+    match encode_dau2_envelope_core(&spec) {
         Ok(bytes) => set_result(bytes),
         Err(msg) => set_error(msg),
     }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn dnam_wasm_decode_dau1_envelope(wire_ptr: usize, wire_len: usize) -> i32 {
+pub extern "C" fn dnam_wasm_decode_dau2_envelope(wire_ptr: usize, wire_len: usize) -> i32 {
     let wire = read_bytes(wire_ptr, wire_len);
-    match decode_dau1_envelope_core(&wire) {
+    match decode_dau2_envelope_core(&wire) {
         Ok(json) => set_result(json.into_bytes()),
         Err(msg) => set_error(msg),
     }
