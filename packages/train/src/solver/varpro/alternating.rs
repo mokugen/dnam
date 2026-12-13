@@ -3,7 +3,12 @@
 //! closed-form updates across `[W_ro,t, G_di] <-> [T_dense, L_modal] <-> T_sparse_ER` (`ADR-0030`,
 //! `ref[train.pipeline.nested-varpro-schur]`).
 
+mod er_proj;
+mod fast_proj;
+
 use dnam_vm::Tier;
+
+pub use fast_proj::{PreweightedVarProContext, ProjectedVarProEval};
 
 use crate::error::TrainError;
 use crate::linalg::cholesky::{solve_uplo_u_cholesky, symv_uplo_u};

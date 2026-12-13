@@ -12,8 +12,8 @@ mod basis_master4x;
 mod weights;
 
 pub use alternating::{
-    VarProConfig, VarProReadoutSolution, apply_zone_and_erb_weighting,
-    solve_alternating_monic_varpro, solve_preweighted_varpro_uplo_u,
+    PreweightedVarProContext, ProjectedVarProEval, VarProConfig, VarProReadoutSolution,
+    apply_zone_and_erb_weighting, solve_alternating_monic_varpro, solve_preweighted_varpro_uplo_u,
 };
 pub use basis::{
     SONA_V5_AUX_COL, SONA_V5_G_DI_COL, SONA_V5_TIER_BLOCK_DIMS, SONA_V5_TIER_CUMULATIVE_DIMS,

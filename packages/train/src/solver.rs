@@ -82,9 +82,9 @@ pub use stat::{
     solve_block_triangular_stat_1ch, stat_block_dims_for_tier,
 };
 pub use varpro::{
-    DryGuideZoneWeights, Erb36WhiteningFilter, SONA_V5_AUX_COL, SONA_V5_G_DI_COL,
-    SONA_V5_TIER_BLOCK_DIMS, SONA_V5_TIER_CUMULATIVE_DIMS, SonaV5BasisMatrix,
-    VARPRO_COHERENCE_GATE, VARPRO_ERB_NOTCH_FLOOR_RATIO, VARPRO_MAX_ZONE_WEIGHT,
+    DryGuideZoneWeights, Erb36WhiteningFilter, PreweightedVarProContext, ProjectedVarProEval,
+    SONA_V5_AUX_COL, SONA_V5_G_DI_COL, SONA_V5_TIER_BLOCK_DIMS, SONA_V5_TIER_CUMULATIVE_DIMS,
+    SonaV5BasisMatrix, VARPRO_COHERENCE_GATE, VARPRO_ERB_NOTCH_FLOOR_RATIO, VARPRO_MAX_ZONE_WEIGHT,
     VARPRO_MIN_ZONE_WEIGHT, VarProConfig, VarProReadoutSolution, apply_zone_and_erb_weighting,
     extract_v5_basis_matrix_1x, extract_v5_basis_matrix_master4x, filter_basis_by_node2_acoustic,
     pack_model_readout_weights, solve_alternating_monic_varpro, solve_preweighted_varpro_uplo_u,
