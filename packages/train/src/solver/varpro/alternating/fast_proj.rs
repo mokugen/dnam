@@ -4,7 +4,7 @@
 
 use core::f64::consts::FRAC_1_SQRT_2;
 
-use dnam_vm::bin::DNBN_FLAG_STEREO_OUT;
+use dnam_vm::bin::{DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT};
 
 use crate::error::TrainError;
 use crate::linalg::cholesky::solve_uplo_u_cholesky;
@@ -151,8 +151,14 @@ impl PreweightedVarProContext {
             (&cur_wl, &cur_wr),
         )?;
 
-        let (w_free_l, w_free_r) =
-            self.solve_free_readout_channels(&psi_w, &base_yw_l, &base_yw_r, stereo_out)?;
+        let single_input = (model.header_flags & DNBN_FLAG_SINGLE_INPUT) != 0;
+        let (w_free_l, w_free_r) = self.solve_free_readout_channels(
+            &psi_w,
+            &base_yw_l,
+            &base_yw_r,
+            stereo_out,
+            single_input,
+        )?;
 
         let mut w_l = cur_wl;
         let mut w_r = cur_wr;
@@ -259,6 +265,7 @@ impl PreweightedVarProContext {
         base_yw_l: &[f64],
         base_yw_r: &[f64],
         stereo_out: bool,
+        single_input: bool,
     ) -> Result<(Vec<f64>, Vec<f64>), TrainError> {
         let n = psi_w.num_frames;
         let dim = psi_w.dim;
@@ -288,7 +295,7 @@ impl PreweightedVarProContext {
             )?;
             return Ok((wl, wr));
         }
-        if psi_w.mono_4lane {
+        if psi_w.mono_4lane || single_input || psi_w.cols_l == psi_w.cols_r {
             let avg_yw: Vec<f64> = base_yw_l
                 .iter()
                 .zip(base_yw_r)
@@ -537,7 +544,15 @@ pub(super) fn solve_exact_fixed_ridge_1ch(
             *dst = sum;
         }
     }
-    solve_uplo_u_cholesky(&gram, &rhs, fixed_ridge.max(1.0e-12))
+    let ridge = fixed_ridge.max(1.0e-12);
+    if let Ok(w) = solve_uplo_u_cholesky(&gram, &rhs, ridge) {
+        return Ok(w);
+    }
+    let mut dmax = 0.0_f64;
+    for c in 0..free_dim {
+        dmax = dmax.max(gram[uplo_u_index(c, c)]);
+    }
+    solve_uplo_u_cholesky(&gram, &rhs, ridge.max(dmax * 1.0e-10))
 }
 
 #[cfg(test)]

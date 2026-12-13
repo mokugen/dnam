@@ -2,11 +2,18 @@
 //! Block-Diagonal Empirical-Fisher preconditioned `L-BFGS` optimizer with wire-snapped
 //! Straight-Through Estimator (`STE`) polish (`ADR-0030`, `ref[train.pipeline.joint-qat-monotone-and-stat]`).
 
+mod cayley_m;
+
 use dnam_kernels::{
     L_MODAL_MAX_K, L_MODAL_MIN_K, MAX_LTV_TPT_K_BASE, MAX_SHAPE_S_DRIVE, MAX_SHAPE_S_G_EVEN,
     SONA_V5_CELLS_PER_STRIP, SONA_V5_FEATURES_PER_STRIP, SONA_V5_STAGES_L,
 };
 use dnam_vm::Tier;
+
+pub use cayley_m::{
+    KREIN_CAYLEY_M4_DIM, decode_contractive_m4, encode_contractive_m4, pullback_contractive_m4,
+    spectral_norm_4x4,
+};
 
 use crate::solver::eval::SonaV5EvalGrads;
 use crate::solver::model::{MAX_LOG2_FC_HZ, MIN_LOG2_FC_HZ, SonaV5ModelF64};

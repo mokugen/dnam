@@ -35,9 +35,15 @@ use cert_gate::{
 };
 
 pub use params::{
-    EmpiricalFisherLbfgs, TierParamMask, pack_tier_grads, pack_tier_params, unpack_tier_params,
+    EmpiricalFisherLbfgs, KREIN_CAYLEY_M4_DIM, TierParamMask, decode_contractive_m4,
+    encode_contractive_m4, pack_tier_grads, pack_tier_params, pullback_contractive_m4,
+    spectral_norm_4x4, unpack_tier_params,
 };
-pub use seeding::find_top_erb_residual_peaks;
+pub use seeding::{
+    SEEDED_M_INTERIOR_DIAG, STAGGERED_D_DEFAULT_KNEE, STAGGERED_D_DEFAULT_L_SCALE,
+    STAGGERED_D_DEFAULT_THETA_LIN, STAGGERED_D_TAU_INV_HZ, STAGGERED_D_TAU_SECONDS,
+    find_top_erb_residual_peaks, seed_staggered_dynamic_stage, seed_strip_staggered_m_and_d,
+};
 pub use wire_snap::{
     enforce_lower_tier_lock, set_strip_unity_passthrough, set_strip_unity_passthrough_with_gain,
     snap_tier_to_exact_wire, tier_new_er_range, tier_new_l_modal_range, tier_new_strip_range,

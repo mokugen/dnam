@@ -3,7 +3,15 @@
 //! UATT evaluation helpers for the Constructive Strip Booster (`ADR-0030`,
 //! `ref[train.pipeline.joint-qat-monotone-and-stat]`).
 
+mod stagger_d;
+
 use core::f64::consts::{PI, TAU};
+
+pub use stagger_d::{
+    SEEDED_M_INTERIOR_DIAG, STAGGERED_D_DEFAULT_KNEE, STAGGERED_D_DEFAULT_L_SCALE,
+    STAGGERED_D_DEFAULT_THETA_LIN, STAGGERED_D_TAU_INV_HZ, STAGGERED_D_TAU_SECONDS,
+    seed_staggered_dynamic_stage, seed_strip_staggered_m_and_d,
+};
 
 use dnam_kernels::{OS_RATE_THRESH_192K_352K8_HZ, SONA_V5_MASTER_4X_PDC};
 use dnam_vm::bin::{DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT, DnamBinView};
@@ -117,6 +125,7 @@ pub(super) fn seed_strip_at_erb_peak(
     is_residual_tier: bool,
 ) {
     *strip = SonaV5StripF64::identity();
+    seed_strip_staggered_m_and_d(strip);
     let max_fc = (0.42 * sample_rate_hz).max(2_000.0);
     let drive_profiles = [
         [0.75_f64, 1.55, 2.60, 4.20],
@@ -243,6 +252,7 @@ pub(super) fn seed_strip_at_erb_peak(
 /// basis taps active for `Stage C` `GRA(u)` modulation (`ADR-0030`, `REQ-1.6`).
 pub(super) fn seed_broadband_modulatable_strip(strip: &mut SonaV5StripF64, sample_rate_hz: f64) {
     *strip = SonaV5StripF64::identity();
+    seed_strip_staggered_m_and_d(strip);
     strip.w_in_mid = [1.0, 1.0, 1.0, 1.0];
     strip.w_in_side = [1.0, 1.0, 1.0, 1.0];
 
@@ -456,6 +466,8 @@ pub(super) fn solve_master4x_varpro_readout(
     tr_shift[delta_pdc..n].copy_from_slice(&target_r[..n - delta_pdc]);
 
     let mut out = src.clone();
+    enforce_lower_tier_lock(&mut out, locked_base, eval_cfg.tier);
+    snap_tier_to_exact_wire(&mut out, eval_cfg.tier)?;
     let phi_m4 = extract_v5_basis_matrix_master4x(&out, &dry_l[..n], &dry_r[..n], eval_cfg)?;
     let mut vp_m4 = *vp_cfg;
     vp_m4.warmup_frames = vp_cfg.warmup_frames + delta_pdc;
