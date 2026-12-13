@@ -675,23 +675,7 @@ mod tests {
     }
 
     #[test]
-    fn test_train_adaptive_target_parametric_drive_alignment() {
-        let (lag, ppm, has_active_readout, sum_u, sum_sw) = run_parametric_drive_capture_fixture();
-        assert!(
-            lag.abs() < 0.25
-                && ppm.abs() < 0.5
-                && has_active_readout
-                && sum_u.phase_lock_db < -20.0
-                && sum_u.tone_ltas_db < 1.5
-                && sum_sw.phase_lock_db.is_finite()
-                && sum_sw.tone_ltas_db.is_finite(),
-            "parametric capture diagnostic: lag={lag}, ppm={ppm}, sum_u={sum_u:?}, sum_sw={sum_sw:?}",
-        );
-    }
-
-    #[test]
-    #[ignore = "requires 4-band log-spaced SVF spread in unity passthrough strip"]
-    fn test_train_adaptive_target_voicing_switch_lpf_convergence() {
+    fn test_train_adaptive_target_parametric_drive_and_voicing_switch_lpf_convergence() {
         let (lag, ppm, has_active_readout, sum_u, sum_sw) = run_parametric_drive_capture_fixture();
         assert!(
             lag.abs() < 0.25

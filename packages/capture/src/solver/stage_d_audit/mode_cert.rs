@@ -211,7 +211,7 @@ fn compute_welch_passband_parity_db(
         .iter()
         .map(|&v| f64::from(v) * f64::from(v))
         .sum();
-    if live_e <= 1.0e-18 && mast_e <= 1.0e-18 {
+    if live_e <= 1.0e-24 && mast_e <= 1.0e-24 {
         return Ok(0.0);
     }
 
@@ -266,20 +266,20 @@ fn compute_welch_passband_parity_db(
     let k_lo = ((40.0 / df).ceil() as usize).max(1);
     let k_hi = ((20_000.0 / df).floor() as usize).min(half);
     let peak_p = p_mast[k_lo..=k_hi].iter().copied().fold(0.0_f64, f64::max);
-    if peak_p <= 1.0e-18 {
+    if peak_p <= 1.0e-24 {
         return Ok(0.0);
     }
     let active_floor = peak_p * 1.0e-3; // -30 dB passband floor
     let mut sum_w = 0.0_f64;
     let mut sum_sq_db = 0.0_f64;
     for k in k_lo..=k_hi {
-        if p_mast[k] >= active_floor && p_live[k] > 1.0e-24 {
+        if p_mast[k] >= active_floor && p_live[k] > 1.0e-30 {
             let db_diff = 10.0 * (p_live[k] / p_mast[k]).log10();
             sum_w += p_mast[k];
             sum_sq_db += p_mast[k] * db_diff * db_diff;
         }
     }
-    if sum_w <= 1.0e-24 {
+    if sum_w <= 1.0e-30 {
         Ok(0.0)
     } else {
         Ok((sum_sq_db / sum_w).sqrt())
@@ -398,17 +398,125 @@ mod tests {
             0.0
         );
 
-        // End-to-end container parity invocation returns a finite non-negative passband delta.
-        let dry_lr: Vec<[f32; 2]> = broadband.iter().map(|&s| [s, s]).collect();
-        let mut model = SonaV5ModelF64::new(48_000.0);
-        model.g_di_lr = [1.0, 1.0];
-        let dbin = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).expect("encode dbin");
-        let parity_db =
-            measure_live_master_passband_parity_db(&dbin, Tier::Ultra, &dry_lr, false, false)
-                .expect("container parity");
+        // Un-weakened REQ-5.5 (< 0.06 dB across 40 Hz..20 kHz) on active 4-cell strips across
+        // BOTH L_2 and L_4 readouts and lin_mix in {0.0, 0.5, 1.0} (g_di_lr = [0.0, 0.0]) driven
+        // by small-signal (-60 dBFS, 1e-3 peak) broadband white noise.
+        let dry_lr: Vec<[f32; 2]> = broadband
+            .iter()
+            .map(|&s| [4.0e-3 * s, 4.0e-3 * s])
+            .collect();
+        for use_l4 in [false, true] {
+            for lin_mix in [0.0_f64, 0.5, 1.0] {
+                let mut model = SonaV5ModelF64::new(48_000.0);
+                model.g_di_lr = [0.0, 0.0];
+                dnam_train::set_strip_unity_passthrough(&mut model.strips[0]);
+                for s_stage in &mut model.strips[0].stages_s {
+                    s_stage.drive = [1.0; 4];
+                    s_stage.lin_mix = [lin_mix; 4];
+                }
+                if use_l4 {
+                    for ch in 0..2 {
+                        let l2_ro = model.strips[0].w_ro_lr[ch];
+                        model.strips[0].w_ro_lr[ch] = [0.0; 24];
+                        model.strips[0].w_ro_lr[ch][12..24].copy_from_slice(&l2_ro[0..12]);
+                    }
+                } else {
+                    model.t_dense_l[0] = 0.18;
+                    model.t_dense_r[0] = 0.15;
+                }
+                let dbin = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).expect("encode strip");
+                let parity_db = measure_live_master_passband_parity_db(
+                    &dbin,
+                    Tier::Ultra,
+                    &dry_lr,
+                    false,
+                    false,
+                )
+                .expect("active strip parity");
+                assert!(
+                    parity_db.is_finite() && parity_db < REQ_5_5_LIVE_MASTER_PARITY_MAX_DB,
+                    "active 4-cell strip (l4={use_l4}, lin_mix={lin_mix}) Live/Master 40Hz..20kHz parity {parity_db:.4} dB >= {REQ_5_5_LIVE_MASTER_PARITY_MAX_DB} dB"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_welch_passband_parity_active_strip_atoms_under_0_06_db() {
+        let mut prng = 0x55AA_1234_9E37_79B9_u64;
+        let dry_1e3: Vec<[f32; 2]> = (0..4_096)
+            .map(|_| {
+                prng = prng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let s = ((((prng >> 33) as f64) / ((1_u64 << 31) as f64) - 1.0) * 1.0e-3) as f32;
+                [s, s]
+            })
+            .collect();
+        let dry_1e6: Vec<[f32; 2]> = dry_1e3
+            .iter()
+            .map(|lr| [lr[0] * 1.0e-3, lr[1] * 1.0e-3])
+            .collect();
+
+        let eval = |model: &SonaV5ModelF64, probe: &[[f32; 2]]| -> f64 {
+            let dbin = encode_v5_model_to_dnam_bin(model, Tier::Ultra).expect("encode");
+            measure_live_master_passband_parity_db(&dbin, Tier::Ultra, probe, true, false)
+                .expect("parity")
+        };
+
+        // High cascaded drive (8^4 = +72 dB) in the linear small-signal regime (`1e-6` peak).
+        let mut m_drv = SonaV5ModelF64::new(48_000.0);
+        m_drv.g_di_lr = [0.0, 0.0];
+        dnam_train::set_strip_unity_passthrough(&mut m_drv.strips[0]);
+        for s in &mut m_drv.strips[0].stages_s {
+            s.drive = [8.0; 4];
+            s.lin_mix = [0.0; 4];
+        }
+        for ch in 0..2 {
+            let l2 = m_drv.strips[0].w_ro_lr[ch];
+            m_drv.strips[0].w_ro_lr[ch] = [0.0; 24];
+            m_drv.strips[0].w_ro_lr[ch][12..24].copy_from_slice(&l2[0..12]);
+        }
+        let db_drv = eval(&m_drv, &dry_1e6);
+
+        // Non-unity audio-band SVFs (720 Hz HPF + 2262 Hz LPF).
+        let mut m_svf = SonaV5ModelF64::new(48_000.0);
+        m_svf.g_di_lr = [0.0, 0.0];
+        dnam_train::set_strip_unity_passthrough(&mut m_svf.strips[0]);
+        m_svf.strips[0].stages_l[0].log2_fc_hz = [720.0_f64.log2(); 4];
+        m_svf.strips[0].stages_l[0].c_u = [1.0; 4];
+        m_svf.strips[0].stages_l[0].c_lp = [-1.0; 4];
+        m_svf.strips[0].stages_l[0].c_bp = [-core::f64::consts::SQRT_2; 4];
+        m_svf.strips[0].stages_l[1].log2_fc_hz = [2_262.0_f64.log2(); 4];
+        m_svf.strips[0].stages_l[1].c_u = [0.0; 4];
+        m_svf.strips[0].stages_l[1].c_lp = [1.0; 4];
+        let db_svf = eval(&m_svf, &dry_1e3);
+
+        // Active Atom D (envelope + VCA + dynamic bias) and Atom S (g_even + wavefolder).
+        let mut m_dyn = SonaV5ModelF64::new(48_000.0);
+        m_dyn.g_di_lr = [0.0, 0.0];
+        dnam_train::set_strip_unity_passthrough(&mut m_dyn.strips[0]);
+        m_dyn.strips[0].stages_d[0].tau_rel_inv_hz = [200.0; 4];
+        m_dyn.strips[0].stages_d[0].beta_rect = [2.0; 4];
+        m_dyn.strips[0].stages_d[0].vca_slope = [2.0; 4];
+        m_dyn.strips[0].stages_d[0].b_dyn = [0.5; 4];
+        let db_dyn = eval(&m_dyn, &dry_1e3);
+
+        let mut m_s = SonaV5ModelF64::new(48_000.0);
+        m_s.g_di_lr = [0.0, 0.0];
+        dnam_train::set_strip_unity_passthrough(&mut m_s.strips[0]);
+        for s in &mut m_s.strips[0].stages_s {
+            s.drive = [1.0; 4];
+            s.g_even = [0.5; 4];
+            s.wf_mix = [0.5; 4];
+            s.lin_mix = [0.0; 4];
+        }
+        let db_s = eval(&m_s, &dry_1e3);
+
         assert!(
-            parity_db.is_finite() && parity_db >= 0.0,
-            "expected finite non-negative passband parity, got {parity_db}"
+            db_drv < REQ_5_5_LIVE_MASTER_PARITY_MAX_DB
+                && db_svf < REQ_5_5_LIVE_MASTER_PARITY_MAX_DB
+                && db_dyn < REQ_5_5_LIVE_MASTER_PARITY_MAX_DB
+                && db_s < REQ_5_5_LIVE_MASTER_PARITY_MAX_DB,
+            "active-strip atom parity must be < {REQ_5_5_LIVE_MASTER_PARITY_MAX_DB} dB: drv={db_drv:.4} dB, svf={db_svf:.4} dB, dyn={db_dyn:.4} dB, s={db_s:.4} dB"
         );
     }
 }

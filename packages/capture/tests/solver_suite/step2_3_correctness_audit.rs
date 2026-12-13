@@ -723,7 +723,6 @@ fn test_silent_muted_target_phase_lock_safety() {
 }
 
 #[test]
-#[ignore = "requires sequential [8,16,24,32] L_modal residual fitting, algebraic g_0 factorization, and excited-bin BLA"]
 fn test_steep_brickwall_bp_phase_lock_safety() {
     let (dry_l, dry_lr) = synthesize_coreset_dry();
     let mut bp_wet = vec![[0.0_f32; 2]; dry_l.len()];
