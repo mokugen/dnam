@@ -60,14 +60,20 @@ impl Default for T1PlusStateF64 {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct T1PlusParamsF64 {
     pub pole_trk: f64,
+    pub dpole_dlog2: f64,
     pub pole_env_dc: f64,
     pub alpha_oct: f64,
+    pub alpha_oct_open: bool,
     pub beta_oc2: f64,
+    pub beta_oc2_open: bool,
 }
 
 impl T1PlusParamsF64 {
     #[must_use]
     pub(crate) fn from_model(p: &PooledBusPF64, f_s_core_hz: f64) -> Self {
+        let log2_open = p.op_p_fc_trk_log2_hz.is_finite()
+            && p.op_p_fc_trk_log2_hz > LOG2_10_F64
+            && p.op_p_fc_trk_log2_hz < 14.0;
         let log2_trk = if p.op_p_fc_trk_log2_hz.is_finite() {
             p.op_p_fc_trk_log2_hz.clamp(LOG2_10_F64, 14.0)
         } else {
@@ -75,13 +81,24 @@ impl T1PlusParamsF64 {
         };
         let fc_trk = 2.0_f64.powf(log2_trk);
         let max_r = f64::from(MAX_PARALRU_R_F32);
-        let pole_trk = (-TAU * fc_trk / f_s_core_hz).exp().clamp(0.0, max_r);
+        let arg = -TAU * fc_trk / f_s_core_hz;
+        let raw_pole = arg.exp();
+        let pole_trk = raw_pole.clamp(0.0, max_r);
+        let dpole_dlog2 = if log2_open && raw_pole > 0.0 && raw_pole < max_r {
+            pole_trk * arg * core::f64::consts::LN_2
+        } else {
+            0.0
+        };
         let (dc_pole_f32, _) = compute_t1_dc_blocker_coeffs_clamped(f_s_core_hz);
+        let alpha_oct_open =
+            p.op_p_alpha_oct.is_finite() && p.op_p_alpha_oct > 0.0 && p.op_p_alpha_oct < 2.0;
         let alpha_oct = if p.op_p_alpha_oct.is_finite() {
             p.op_p_alpha_oct.clamp(0.0, 2.0)
         } else {
             0.0
         };
+        let beta_oc2_open =
+            p.op_p_beta_oc2.is_finite() && p.op_p_beta_oc2 > 0.0 && p.op_p_beta_oc2 < 2.0;
         let beta_oc2 = if p.op_p_beta_oc2.is_finite() {
             p.op_p_beta_oc2.clamp(0.0, 2.0)
         } else {
@@ -89,9 +106,12 @@ impl T1PlusParamsF64 {
         };
         Self {
             pole_trk,
+            dpole_dlog2,
             pole_env_dc: f64::from(dc_pole_f32),
             alpha_oct,
+            alpha_oct_open,
             beta_oc2,
+            beta_oc2_open,
         }
     }
 }
@@ -99,7 +119,13 @@ impl T1PlusParamsF64 {
 /// Per-subsample `T1+` forward record for exact reverse BPTT.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct T1PlusSubRec {
+    pub prev_trk_i: f64,
+    pub prev_trk_q: f64,
+    pub i_mid: f64,
+    pub q_mid: f64,
     pub trk_i: f64,
+    pub octavia_diff: f64,
+    pub soft_sq: f64,
     pub active_r2: bool,
     pub u_re: f64,
     pub u_im: f64,
@@ -137,6 +163,8 @@ impl T1PlusStateF64 {
         i_lr: [f64; 2],
         q_lr: [f64; 2],
     ) -> ([f64; 4], T1PlusSubRec) {
+        let prev_trk_i = self.trk_lpf_i;
+        let prev_trk_q = self.trk_lpf_q;
         let i_mid = 0.5 * (i_lr[0] + i_lr[1]);
         let q_mid = 0.5 * (q_lr[0] + q_lr[1]);
         let g_trk = 1.0 - params.pole_trk;
@@ -145,7 +173,8 @@ impl T1PlusStateF64 {
 
         let abs_ti = self.trk_lpf_i.abs();
         self.env_dc = params.pole_env_dc * self.env_dc + (1.0 - params.pole_env_dc) * abs_ti;
-        let octavia = params.alpha_oct * (abs_ti - self.env_dc);
+        let octavia_diff = abs_ti - self.env_dc;
+        let octavia = params.alpha_oct * octavia_diff;
 
         let r2 = self.trk_lpf_i * self.trk_lpf_i + self.trk_lpf_q * self.trk_lpf_q;
         if !r2.is_finite() || r2 < T1_PLUS_SILENCE_R2_F64 {
@@ -154,7 +183,13 @@ impl T1PlusStateF64 {
             return (
                 t1_vec,
                 T1PlusSubRec {
+                    prev_trk_i,
+                    prev_trk_q,
+                    i_mid,
+                    q_mid,
                     trk_i: self.trk_lpf_i,
+                    octavia_diff,
+                    soft_sq: 0.0,
                     active_r2: false,
                     t1_vec,
                     ..T1PlusSubRec::default()
@@ -213,7 +248,13 @@ impl T1PlusStateF64 {
         (
             t1_vec,
             T1PlusSubRec {
+                prev_trk_i,
+                prev_trk_q,
+                i_mid,
+                q_mid,
                 trk_i: self.trk_lpf_i,
+                octavia_diff,
+                soft_sq,
                 active_r2: true,
                 u_re,
                 u_im,
@@ -227,20 +268,30 @@ impl T1PlusStateF64 {
     }
 
     /// Exact reverse-mode step matching [`Self::step_forward`], updating `adj_state` and
-    /// returning `(adj_i_lr, adj_q_lr)`.
+    /// returning `(adj_i_lr, adj_q_lr, [d_fc_trk_log2_hz, d_alpha_oct, d_beta_oc2])`.
     #[inline]
     pub(crate) fn step_reverse(
         adj_state: &mut Self,
         params: &T1PlusParamsF64,
         rec: &T1PlusSubRec,
         adj_t1_vec: [f64; 4],
-    ) -> ([f64; 2], [f64; 2]) {
+    ) -> ([f64; 2], [f64; 2], [f64; 3]) {
         let mut adj_ti = adj_state.trk_lpf_i;
         let mut adj_tq = adj_state.trk_lpf_q;
         let mut adj_edc = adj_state.env_dc;
 
         // Octavia term: alpha_oct * (|trk_i| - env_dc)
         let a6 = adj_t1_vec[3];
+        let d_alpha_oct = if params.alpha_oct_open {
+            a6 * rec.octavia_diff
+        } else {
+            0.0
+        };
+        let d_beta_oc2 = if params.beta_oc2_open && rec.active_r2 {
+            a6 * rec.soft_sq
+        } else {
+            0.0
+        };
         adj_edc += -a6 * params.alpha_oct;
         let sgn_ti = if rec.trk_i > 0.0 {
             1.0
@@ -289,11 +340,17 @@ impl T1PlusStateF64 {
             }
         }
 
+        let d_pole = adj_ti * (rec.prev_trk_i - rec.i_mid) + adj_tq * (rec.prev_trk_q - rec.q_mid);
+        let d_fc_trk_log2 = d_pole * params.dpole_dlog2;
         let g_trk = 1.0 - params.pole_trk;
         let adj_i_mid = g_trk * adj_ti;
         let adj_q_mid = g_trk * adj_tq;
         adj_state.trk_lpf_i = params.pole_trk * adj_ti;
         adj_state.trk_lpf_q = params.pole_trk * adj_tq;
-        ([0.5 * adj_i_mid; 2], [0.5 * adj_q_mid; 2])
+        (
+            [0.5 * adj_i_mid; 2],
+            [0.5 * adj_q_mid; 2],
+            [d_fc_trk_log2, d_alpha_oct, d_beta_oc2],
+        )
     }
 }

@@ -12,7 +12,7 @@ use dnam_vm::graph::oversample::{MasterFir1ChBank, MasterFir2ChBank};
 
 use crate::error::TrainError;
 use crate::solver::eval::SonaV5EvalConfig;
-use crate::solver::eval::pooled_p_bptt::{PooledPParamsF64, PooledPStateF64};
+use crate::solver::eval::pooled_p_bptt::PooledPParamsF64;
 use crate::solver::eval::strip_bptt::{
     StripMasterBox2F64, StripStateF64, StripStepTapeF64, step_strip_forward_with_mode_f64,
 };
@@ -63,7 +63,7 @@ pub fn extract_v5_basis_matrix_master4x(
     let p_params = PooledPParamsF64::from_model(&model.pooled_p, sr, m_core);
 
     let mut master_up = MasterFir2ChBank::new();
-    let mut pooled_p = PooledPStateF64::default();
+    let mut pooled_p = p_params.initial_state();
     let mut strip_states = vec![StripStateF64::default(); active_strips];
     let mut strip_box2 = vec![StripMasterBox2F64::default(); active_strips];
     let mut q_pre_held = [0.0_f64; 2];

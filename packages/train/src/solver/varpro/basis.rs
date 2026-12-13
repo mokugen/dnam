@@ -22,7 +22,7 @@ use crate::solver::eval::node2_bptt::{
     Node2CabAndErStateF64, Node2Step1Params, ResolvedLModalF64, ResolvedSparseErTapF64,
     step_node2_cab_and_er_forward,
 };
-use crate::solver::eval::pooled_p_bptt::{PooledPParamsF64, PooledPStateF64};
+use crate::solver::eval::pooled_p_bptt::PooledPParamsF64;
 use crate::solver::eval::strip_bptt::{StripStateF64, StripStepTapeF64, step_strip_forward_f64};
 use crate::solver::model::SonaV5ModelF64;
 use crate::solver::pooled::op_n_pre::OpNPreResolved;
@@ -250,7 +250,7 @@ pub fn extract_v5_basis_matrix_1x(
     let node1_params = Node1BridgeParamsF64::from_route(&model.temporal_route, sr, m_core);
 
     let mut hb31_up = Hb31UpStateF64::default();
-    let mut pooled_p = PooledPStateF64::default();
+    let mut pooled_p = p_params.initial_state();
     let mut node1 = Node1BridgeStateF64::default();
     let mut strip_states = vec![StripStateF64::default(); active_strips];
     let mut q_pre_held = [0.0_f64; 2];

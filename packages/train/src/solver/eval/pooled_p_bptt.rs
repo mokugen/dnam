@@ -34,6 +34,8 @@ pub struct PooledPStateF64 {
     pub h1_q_prev: [f64; 2],
     /// `4x Q0.32` quadrature phasor phase accumulators.
     pub phasor_phase: [u32; 4],
+    /// Monotonic core-subsample counter used for smooth `f64` `phasor_freq_hz` differentiation.
+    pub phasor_sub_step: u64,
     /// `T1+` analytic dual-octave sub-harmonic tracker state.
     pub t1_plus: T1PlusStateF64,
 }
@@ -47,6 +49,7 @@ impl Default for PooledPStateF64 {
             h1_s1: [[0.0; 4]; HILBERT_H1_STAGES],
             h1_q_prev: [0.0; 2],
             phasor_phase: [0; 4],
+            phasor_sub_step: 0,
             t1_plus: T1PlusStateF64::default(),
         }
     }
@@ -57,6 +60,14 @@ impl Default for PooledPStateF64 {
 pub struct PooledPGradsF64 {
     /// Gradient wrt `pooled_p.crossbar_op_gains[0]` (`op_p_gain`).
     pub d_op_p_gain: f64,
+    /// Gradient wrt `pooled_p.op_p_fc_trk_log2_hz`.
+    pub d_op_p_fc_trk_log2_hz: f64,
+    /// Gradient wrt `pooled_p.op_p_alpha_oct`.
+    pub d_op_p_alpha_oct: f64,
+    /// Gradient wrt `pooled_p.op_p_beta_oc2`.
+    pub d_op_p_beta_oc2: f64,
+    /// Gradient wrt `pooled_p.phasor_freq_hz[4]`.
+    pub d_phasor_freq_hz: [f64; 4],
     /// Gradient wrt `pooled_p.carrier_basis_w[3][4]`.
     pub d_carrier_basis_w: [[f64; 4]; 3],
     /// Gradient wrt `pooled_p.phasor_stereo_phase[4]`.
@@ -67,6 +78,12 @@ impl PooledPGradsF64 {
     /// Accumulates `rhs` into `self` in canonical field order.
     pub fn add_assign(&mut self, rhs: &Self) {
         self.d_op_p_gain += rhs.d_op_p_gain;
+        self.d_op_p_fc_trk_log2_hz += rhs.d_op_p_fc_trk_log2_hz;
+        self.d_op_p_alpha_oct += rhs.d_op_p_alpha_oct;
+        self.d_op_p_beta_oc2 += rhs.d_op_p_beta_oc2;
+        for j in 0..4 {
+            self.d_phasor_freq_hz[j] += rhs.d_phasor_freq_hz[j];
+        }
         for r in 0..3 {
             for j in 0..4 {
                 self.d_carrier_basis_w[r][j] += rhs.d_carrier_basis_w[r][j];
@@ -95,6 +112,10 @@ pub struct PooledPParamsF64 {
     pub inc_core: [u32; 4],
     /// Initial `Q0.32` phases for the 4 quadrature phasors.
     pub init_phase: [u32; 4],
+    /// Smooth `f64` per-subsample radian increments `TAU * freq_hz / f_s_core`.
+    pub phase_inc_rad: [f64; 4],
+    /// `TAU / f_s_core` when `freq_hz[j]` lies inside `(-0.49 * fs, 0.49 * fs)`, else `0.0`.
+    pub d_inc_dfreq: [f64; 4],
     /// Stereo phase offset cosines `[4]`.
     pub st_cos: [f64; 4],
     /// Stereo phase offset sines `[4]`.
@@ -115,6 +136,8 @@ impl PooledPParamsF64 {
     #[must_use]
     pub fn from_model(p: &PooledBusPF64, host_rate_hz: f64, m_core: usize) -> Self {
         let f_s_core = host_rate_hz * (m_core as f64);
+        let max_freq = 0.49 * host_rate_hz.max(44_100.0);
+        let tau_over_fs_core = TAU / f_s_core;
         let (ai_f32, aq_f32) = interpolate_hilbert_h1_alphas_f64(f_s_core);
         let (dc_pole_f32, dc_gain_f32) = compute_t1_dc_blocker_coeffs_clamped(f_s_core);
         let op_p_raw = p.crossbar_op_gains[0];
@@ -125,6 +148,8 @@ impl PooledPParamsF64 {
         };
         let op_p_gain_open = op_p_raw.is_finite() && op_p_raw > 0.0 && op_p_raw < 4.0;
         let mut inc_core = [0_u32; 4];
+        let mut phase_inc_rad = [0.0_f64; 4];
+        let mut d_inc_dfreq = [0.0_f64; 4];
         let mut st_cos = [1.0_f64; 4];
         let mut st_sin = [0.0_f64; 4];
         let mut st_open = [false; 4];
@@ -132,6 +157,18 @@ impl PooledPParamsF64 {
             let (_, ic) =
                 compute_phasor_inc_1x_and_core(p.phasor_freq_hz[j] as f32, host_rate_hz, m_core);
             inc_core[j] = ic;
+            let f_raw = p.phasor_freq_hz[j];
+            let f_eff = if f_raw.is_finite() {
+                f_raw.clamp(-max_freq, max_freq)
+            } else {
+                0.0
+            };
+            phase_inc_rad[j] = f_eff * tau_over_fs_core;
+            d_inc_dfreq[j] = if f_raw.is_finite() && f_raw > -max_freq && f_raw < max_freq {
+                tau_over_fs_core
+            } else {
+                0.0
+            };
             let st_raw = p.phasor_stereo_phase[j];
             let st = if st_raw.is_finite() {
                 st_raw.clamp(-core::f64::consts::PI, core::f64::consts::PI)
@@ -145,7 +182,8 @@ impl PooledPParamsF64 {
                 && st_raw > -core::f64::consts::PI
                 && st_raw < core::f64::consts::PI;
         }
-        let active = op_p_gain > 0.0 || inc_core != [0; 4];
+        let active =
+            op_p_gain > 0.0 || inc_core != [0; 4] || phase_inc_rad.iter().any(|&v| v != 0.0);
         Self {
             active,
             dc_pole: f64::from(dc_pole_f32),
@@ -154,6 +192,8 @@ impl PooledPParamsF64 {
             alpha_q: aq_f32.map(f64::from),
             inc_core,
             init_phase: p.phasor_init_phase_q32,
+            phase_inc_rad,
+            d_inc_dfreq,
             st_cos,
             st_sin,
             st_open,
@@ -177,6 +217,7 @@ impl PooledPParamsF64 {
 /// Per-subsample forward trace record for exact reverse BPTT of [`PooledPStateF64`].
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PooledPSubRec {
+    pub sub_step: u64,
     pub i_lr: [f64; 2],
     pub q_lr: [f64; 2],
     pub cos_l: [f64; 4],
@@ -197,6 +238,8 @@ impl PooledPStateF64 {
         if !params.active {
             return ([[0.0; 4]; 2], [0.0; 2], PooledPSubRec::default());
         }
+        let sub_step = self.phasor_sub_step;
+        self.phasor_sub_step = self.phasor_sub_step.wrapping_add(1);
         // 1. T1 5 Hz DC blocker
         let mut dc_lr = [0.0_f64; 2];
         for ch in 0..2 {
@@ -232,12 +275,14 @@ impl PooledPStateF64 {
         // 3. T1+ analytic sub-harmonic tracker
         let (t1_vec, t1_rec) = self.t1_plus.step_forward(&params.t1_params, i_lr, q_lr);
 
-        // 4. 4x Q0.32 quadrature phasors + stereo offset + 3-basis carrier + T1+
+        // 4. 4x quadrature phasors (smooth f64 angle + Q0.32 state mirror) + 3-basis carrier + T1+
         let mut cos_l = [0.0_f64; 4];
         let mut sin_l = [0.0_f64; 4];
         let mut p_car = [[0.0_f64; 4]; 2];
+        let k_f = sub_step as f64;
         for j in 0..4 {
-            let ang = f64::from(self.phasor_phase[j]) * INV_Q32_TAU_F64;
+            let ang =
+                f64::from(params.init_phase[j]) * INV_Q32_TAU_F64 + k_f * params.phase_inc_rad[j];
             let (sl, cl) = ang.sin_cos();
             self.phasor_phase[j] = self.phasor_phase[j].wrapping_add(params.inc_core[j]);
             cos_l[j] = cl;
@@ -257,6 +302,7 @@ impl PooledPStateF64 {
             p_car,
             [sub_common, sub_common],
             PooledPSubRec {
+                sub_step,
                 i_lr,
                 q_lr,
                 cos_l,
@@ -285,6 +331,7 @@ impl PooledPStateF64 {
         let mut adj_t1_vec = [0.0_f64; 4];
         let g = params.op_p_gain;
         let t1v = rec.t1_rec.t1_vec;
+        let k_f = rec.sub_step as f64;
 
         let a_sub = adj_sub_inject[0] + adj_sub_inject[1];
         if params.op_p_gain_open {
@@ -321,20 +368,29 @@ impl PooledPStateF64 {
             adj_i[1] += gr * w0 * cr;
             adj_q[1] += gr * w1 * sr;
 
+            let d_cl = gl * w0 * rec.i_lr[0];
+            let d_sl = gl * (w1 * rec.q_lr[0] + w2);
+            let d_cr = gr * w0 * rec.i_lr[1];
+            let d_sr = gr * (w1 * rec.q_lr[1] + w2);
+            let d_ang = (-d_cl * sl + d_sl * cl) + (-d_cr * sr + d_sr * cr);
+            if params.d_inc_dfreq[j] != 0.0 {
+                grads.d_phasor_freq_hz[j] += d_ang * k_f * params.d_inc_dfreq[j];
+            }
             if params.st_open[j] {
-                let d_cr = gr * w0 * rec.i_lr[1];
-                let d_sr = gr * (w1 * rec.q_lr[1] + w2);
                 grads.d_phasor_stereo_phase[j] += -d_cr * sr + d_sr * cr;
             }
         }
 
         // Reverse T1+ sub-harmonic tracker
-        let (ai_t1, aq_t1) = T1PlusStateF64::step_reverse(
+        let (ai_t1, aq_t1, [d_fc_trk, d_alpha_oct, d_beta_oc2]) = T1PlusStateF64::step_reverse(
             &mut adj_state.t1_plus,
             &params.t1_params,
             &rec.t1_rec,
             adj_t1_vec,
         );
+        grads.d_op_p_fc_trk_log2_hz += d_fc_trk;
+        grads.d_op_p_alpha_oct += d_alpha_oct;
+        grads.d_op_p_beta_oc2 += d_beta_oc2;
         adj_i[0] += ai_t1[0];
         adj_i[1] += ai_t1[1];
         adj_q[0] += aq_t1[0];
@@ -390,8 +446,12 @@ mod tests {
     #[test]
     fn test_pooled_p_bptt_central_fd_all_params_and_input() {
         let p = PooledBusPF64 {
+            op_p_fc_trk_log2_hz: 7.9,
+            op_p_alpha_oct: 0.45,
+            op_p_beta_oc2: 0.30,
             crossbar_op_gains: [0.75, 0.0],
-            phasor_freq_hz: [1.5, 3.25, 0.0, 5.5],
+            phasor_freq_hz: [18.5, 42.25, 0.0, 95.5],
+            phasor_init_phase_q32: [0x1000_0000, 0x3500_0000, 0, 0x7000_0000],
             phasor_stereo_phase: [0.4, -0.6, 0.25, 1.1],
             carrier_basis_w: [
                 [0.3, -0.2, 0.15, 0.25],
@@ -487,6 +547,40 @@ mod tests {
                 (ana - fd).abs() < 1.0e-7 * ana.abs().max(1.0),
                 "st_phase[{j}]: ana={ana} fd={fd}"
             );
+
+            let mut fp = p;
+            let mut fm = p;
+            fp.phasor_freq_hz[j] += eps;
+            fm.phasor_freq_hz[j] -= eps;
+            let fd_f = (eval_obj(&fp, &u) - eval_obj(&fm, &u)) / (2.0 * eps);
+            let ana_f = grads.d_phasor_freq_hz[j];
+            assert!(
+                (ana_f - fd_f).abs() < 1.0e-7 * ana_f.abs().max(1.0),
+                "phasor_freq_hz[{j}]: ana={ana_f} fd={fd_f}"
+            );
+        }
+        let eps_nl = 1.0e-6;
+        for (name, ana, mutate) in [
+            (
+                "op_p_fc_trk_log2_hz",
+                grads.d_op_p_fc_trk_log2_hz,
+                (|x: &mut PooledBusPF64, d: f64| x.op_p_fc_trk_log2_hz += d)
+                    as fn(&mut PooledBusPF64, f64),
+            ),
+            ("op_p_alpha_oct", grads.d_op_p_alpha_oct, |x, d| {
+                x.op_p_alpha_oct += d
+            }),
+            ("op_p_beta_oc2", grads.d_op_p_beta_oc2, |x, d| {
+                x.op_p_beta_oc2 += d
+            }),
+        ] {
+            let mut pp = p;
+            let mut pm = p;
+            mutate(&mut pp, eps_nl);
+            mutate(&mut pm, -eps_nl);
+            let fd = (eval_obj(&pp, &u) - eval_obj(&pm, &u)) / (2.0 * eps_nl);
+            let rel = (ana - fd).abs() / ana.abs().max(fd.abs()).max(1.0e-6);
+            assert!(rel < 1.0e-7, "{name}: ana={ana} fd={fd} rel={rel:.3e}");
         }
         let mut up = u.clone();
         let mut um = u.clone();
