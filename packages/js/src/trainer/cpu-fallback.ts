@@ -94,6 +94,42 @@ export interface RawWorkerTrainerExports extends WebAssembly.Exports {
     audioPtr: number,
     audioLen: number,
   ): number;
+  dnam_wasm_trainer_eval_booster_shard(
+    dbinPtr: number,
+    dbinLen: number,
+    tier: number,
+    isStereo: number,
+    chunkFrames: number,
+    sampleRateHz: number,
+    dryLPtr: number,
+    dryRPtr: number,
+    wetLPtr: number,
+    wetRPtr: number,
+    numFrames: number,
+  ): number;
+  dnam_wasm_trainer_eval_gra_shard(
+    dbinPtr: number,
+    dbinLen: number,
+    tier: number,
+    isStereo: number,
+    sampleRateHz: number,
+    xiPtr: number,
+    xiLen: number,
+    dryLPtr: number,
+    dryRPtr: number,
+    wetLPtr: number,
+    wetRPtr: number,
+    numFrames: number,
+  ): number;
+  dnam_wasm_trainer_apply_canonical_step(
+    dbinPtr: number,
+    dbinLen: number,
+    tier: number,
+    isStereo: number,
+    stepSize: number,
+    gradsPtr: number,
+    gradsLen: number,
+  ): number;
 }
 
 export interface LoadWorkerTrainerOptions {
@@ -628,5 +664,158 @@ export class WorkerTrainerWasm {
         }
       }
     }
+  }
+
+  private readResultF64Array(): Float64Array {
+    const resPtr = this.exports.dnam_wasm_result_ptr();
+    const resLen = this.exports.dnam_wasm_result_len();
+    const raw = this.u8().slice(resPtr, resPtr + resLen);
+    const count = Math.floor(raw.byteLength / 8);
+    const view = new DataView(raw.buffer, raw.byteOffset, count * 8);
+    const out = new Float64Array(count);
+    for (let i = 0; i < count; i += 1) {
+      out[i] = view.getFloat64(i * 8, true);
+    }
+    return out;
+  }
+
+  /**
+   * Evaluates one Constructive Strip Booster / anchor stem / micro-candidate shard inside this
+   * worker's isolated `<= 512 MiB` WASM memory, returning `{ loss, grads }`.
+   */
+  evalBoosterShard(options: {
+    readonly dbinBytes: Uint8Array;
+    readonly tier: 0 | 1 | 2 | 3;
+    readonly isStereo: boolean;
+    readonly chunkFrames?: number | undefined;
+    readonly sampleRateHz: number;
+    readonly dryL: Float32Array;
+    readonly dryR: Float32Array;
+    readonly wetL: Float32Array;
+    readonly wetR: Float32Array;
+  }): { readonly loss: number; readonly grads: Float64Array } {
+    const n = Math.min(
+      options.dryL.length,
+      options.dryR.length,
+      options.wetL.length,
+      options.wetR.length,
+    );
+    const vals = this.withBytes(options.dbinBytes, (dPtr, dLen) =>
+      this.withF32(options.dryL.subarray(0, n), (dlPtr) =>
+        this.withF32(options.dryR.subarray(0, n), (drPtr) =>
+          this.withF32(options.wetL.subarray(0, n), (wlPtr) =>
+            this.withF32(options.wetR.subarray(0, n), (wrPtr) => {
+              this.checkRc(
+                this.exports.dnam_wasm_trainer_eval_booster_shard(
+                  dPtr,
+                  dLen,
+                  options.tier,
+                  options.isStereo ? 1 : 0,
+                  options.chunkFrames ?? 0,
+                  options.sampleRateHz,
+                  dlPtr,
+                  drPtr,
+                  wlPtr,
+                  wrPtr,
+                  n,
+                ),
+              );
+              return this.readResultF64Array();
+            }),
+          ),
+        ),
+      ),
+    );
+    return {
+      loss: vals[0] ?? Number.NaN,
+      grads: vals.slice(1),
+    };
+  }
+
+  /**
+   * Evaluates one stationary `GRA(u)` hypernetwork adjoint shard (`30..90` stems), returning
+   * `{ loss, adjGra81 }`.
+   */
+  evalGraShard(options: {
+    readonly dbinBytes: Uint8Array;
+    readonly tier: 0 | 1 | 2 | 3;
+    readonly isStereo: boolean;
+    readonly sampleRateHz: number;
+    readonly xi: Float64Array;
+    readonly dryL: Float32Array;
+    readonly dryR: Float32Array;
+    readonly wetL: Float32Array;
+    readonly wetR: Float32Array;
+  }): { readonly loss: number; readonly adjGra81: Float64Array } {
+    const n = Math.min(
+      options.dryL.length,
+      options.dryR.length,
+      options.wetL.length,
+      options.wetR.length,
+    );
+    const vals = this.withBytes(options.dbinBytes, (dPtr, dLen) =>
+      this.withF64(options.xi, (xPtr, xLen) =>
+        this.withF32(options.dryL.subarray(0, n), (dlPtr) =>
+          this.withF32(options.dryR.subarray(0, n), (drPtr) =>
+            this.withF32(options.wetL.subarray(0, n), (wlPtr) =>
+              this.withF32(options.wetR.subarray(0, n), (wrPtr) => {
+                this.checkRc(
+                  this.exports.dnam_wasm_trainer_eval_gra_shard(
+                    dPtr,
+                    dLen,
+                    options.tier,
+                    options.isStereo ? 1 : 0,
+                    options.sampleRateHz,
+                    xPtr,
+                    xLen,
+                    dlPtr,
+                    drPtr,
+                    wlPtr,
+                    wrPtr,
+                    n,
+                  ),
+                );
+                return this.readResultF64Array();
+              }),
+            ),
+          ),
+        ),
+      ),
+    );
+    return {
+      loss: vals[0] ?? Number.NaN,
+      adjGra81: vals.slice(1),
+    };
+  }
+
+  /**
+   * Applies canonically reduced `f64` tier gradients onto `dbinBytes` and returns deterministic
+   * updated SONA v5.0 `.dnam-bin` bytes (`0-ULP` identical across `1` vs. `N` workers).
+   */
+  applyCanonicalStep(options: {
+    readonly dbinBytes: Uint8Array;
+    readonly tier: 0 | 1 | 2 | 3;
+    readonly isStereo: boolean;
+    readonly stepSize: number;
+    readonly reducedGrads: Float64Array;
+  }): Uint8Array {
+    return this.withBytes(options.dbinBytes, (dPtr, dLen) =>
+      this.withF64(options.reducedGrads, (gPtr, gLen) => {
+        this.checkRc(
+          this.exports.dnam_wasm_trainer_apply_canonical_step(
+            dPtr,
+            dLen,
+            options.tier,
+            options.isStereo ? 1 : 0,
+            options.stepSize,
+            gPtr,
+            gLen,
+          ),
+        );
+        const resPtr = this.exports.dnam_wasm_result_ptr();
+        const resLen = this.exports.dnam_wasm_result_len();
+        return this.u8().slice(resPtr, resPtr + resLen);
+      }),
+    );
   }
 }

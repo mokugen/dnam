@@ -96,6 +96,10 @@
       "types": "./dist/trainer/shared-progress.d.ts",
       "default": "./dist/trainer/shared-progress.js"
     },
+    "./trainer/sharded-solver": {
+      "types": "./dist/trainer/sharded-solver.d.ts",
+      "default": "./dist/trainer/sharded-solver.js"
+    },
     "./trainer/webgpu-driver": {
       "types": "./dist/trainer/webgpu-driver.d.ts",
       "default": "./dist/trainer/webgpu-driver.js"

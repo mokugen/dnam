@@ -17,6 +17,18 @@ import {
   type WorkerTrainerWasm,
 } from "./cpu-fallback.js";
 import {
+  BOOSTER_SHARD_CHUNK_FRAMES,
+  type BoosterShardStepResult,
+  type BoosterShardStepSpec,
+  boosterGradLengthForTier,
+  GRA_ADJ_DIM,
+  type GraShardEvalResult,
+  type GraShardEvalSpec,
+  reduceMeanLossCanonical,
+  reduceShardVectorsCanonical,
+  sha256HexAsync,
+} from "./sharded-solver.js";
+import {
   createSharedArenaViews,
   isSharedTrainerMemorySupported,
   POOL_CMD_SHUTDOWN,
@@ -200,9 +212,9 @@ export class TrainerWorkerPool {
 
     const useShared =
       this.#options.preferSharedMemory !== false && isSharedTrainerMemorySupported();
-    const numFrames = this.#options.maxFrames ?? 4096;
-    const maxTasks = this.#options.maxTasks ?? 64;
-    const dbinStrideBytes = this.#options.maxDbinStrideBytes ?? 32 * 1024;
+    const numFrames = this.#options.maxFrames ?? 65_536;
+    const maxTasks = this.#options.maxTasks ?? 96;
+    const dbinStrideBytes = this.#options.maxDbinStrideBytes ?? 64 * 1024;
     const factory =
       this.#options.createWorker ?? ((r: "coordinator" | "compute") => defaultWorkerFactory(r));
 
@@ -499,6 +511,96 @@ export class TrainerWorkerPool {
       dbinList,
     });
     return resp.losses;
+  }
+
+  async runBoosterShardStep(spec: BoosterShardStepSpec): Promise<BoosterShardStepResult> {
+    if (!this.#initialized) {
+      await this.init();
+    }
+    if (this.#mode === "async-fallback" && this.#inProcessWasm) {
+      const gradLen = boosterGradLengthForTier(spec.tier);
+      const chunkFrames = spec.chunkFrames ?? BOOSTER_SHARD_CHUNK_FRAMES;
+      const perItemLosses = new Float64Array(spec.items.length);
+      const gradVectors: Float64Array[] = [];
+      for (let i = 0; i < spec.items.length; i += 1) {
+        const it = spec.items[i];
+        if (!it) {
+          perItemLosses[i] = Number.NaN;
+          gradVectors.push(new Float64Array(gradLen));
+          continue;
+        }
+        const res = this.#inProcessWasm.evalBoosterShard({
+          dbinBytes: spec.dbinBytes,
+          tier: spec.tier,
+          isStereo: spec.isStereo,
+          chunkFrames,
+          sampleRateHz: spec.sampleRateHz,
+          dryL: it.dryL,
+          dryR: it.dryR,
+          wetL: it.wetL,
+          wetR: it.wetR,
+        });
+        perItemLosses[i] = res.loss;
+        gradVectors.push(res.grads);
+      }
+      const meanLoss = reduceMeanLossCanonical(perItemLosses);
+      const reducedGrads = reduceShardVectorsCanonical(gradVectors, gradLen);
+      const updatedDbinBytes = this.#inProcessWasm.applyCanonicalStep({
+        dbinBytes: spec.dbinBytes,
+        tier: spec.tier,
+        isStereo: spec.isStereo,
+        stepSize: spec.stepSize,
+        reducedGrads,
+      });
+      const dbinSha256Hex = await sha256HexAsync(updatedDbinBytes);
+      return { meanLoss, perItemLosses, reducedGrads, updatedDbinBytes, dbinSha256Hex };
+    }
+    const resp = await this.dispatchCoordinatorJob<{ readonly result: BoosterShardStepResult }>({
+      type: "run-booster-shard-step",
+      spec,
+    });
+    return resp.result;
+  }
+
+  async evalGraShards(spec: GraShardEvalSpec): Promise<GraShardEvalResult> {
+    if (!this.#initialized) {
+      await this.init();
+    }
+    if (this.#mode === "async-fallback" && this.#inProcessWasm) {
+      const perItemLosses = new Float64Array(spec.items.length);
+      const adjVectors: Float64Array[] = [];
+      for (let i = 0; i < spec.items.length; i += 1) {
+        const it = spec.items[i];
+        if (!it) {
+          perItemLosses[i] = Number.NaN;
+          adjVectors.push(new Float64Array(GRA_ADJ_DIM));
+          continue;
+        }
+        const res = this.#inProcessWasm.evalGraShard({
+          dbinBytes: spec.dbinBytes,
+          tier: spec.tier,
+          isStereo: spec.isStereo,
+          sampleRateHz: spec.sampleRateHz,
+          xi: it.xi,
+          dryL: it.dryL,
+          dryR: it.dryR,
+          wetL: it.wetL,
+          wetR: it.wetR,
+        });
+        perItemLosses[i] = res.loss;
+        adjVectors.push(res.adjGra81);
+      }
+      return {
+        meanLoss: reduceMeanLossCanonical(perItemLosses),
+        perItemLosses,
+        reducedAdjGra81: reduceShardVectorsCanonical(adjVectors, GRA_ADJ_DIM),
+      };
+    }
+    const resp = await this.dispatchCoordinatorJob<{ readonly result: GraShardEvalResult }>({
+      type: "eval-gra-shards",
+      spec,
+    });
+    return resp.result;
   }
 
   abort(): void {

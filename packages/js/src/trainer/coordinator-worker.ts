@@ -16,19 +16,39 @@ import {
   type WorkerTrainerWasm,
 } from "./cpu-fallback.js";
 import {
+  BOOSTER_SHARD_CHUNK_FRAMES,
+  type BoosterShardStepResult,
+  type BoosterShardStepSpec,
+  boosterGradLengthForTier,
+  GRA_ADJ_DIM,
+  GRA_MAX_XI,
+  type GraShardEvalResult,
+  type GraShardEvalSpec,
+  MAX_SHARD_OUT_F64,
+  reduceMeanLossCanonical,
+  reduceShardVectorsCanonical,
+  sha256HexAsync,
+} from "./sharded-solver.js";
+import {
   createSharedArenaViews,
   POOL_CMD_IDLE,
+  POOL_CMD_RUN_BOOSTER_SHARDS,
   POOL_CMD_RUN_EVAL_TASKS,
+  POOL_CMD_RUN_GRA_SHARDS,
   POOL_CTRL_ABORT_FLAG,
+  POOL_CTRL_CHUNK_FRAMES,
   POOL_CTRL_COMMAND,
   POOL_CTRL_COMPLETED_TASKS,
   POOL_CTRL_DBIN_STRIDE_BYTES,
   POOL_CTRL_DONE_NOTIFY,
   POOL_CTRL_FAILED_TASKS,
+  POOL_CTRL_IS_STEREO,
   POOL_CTRL_NUM_FRAMES,
   POOL_CTRL_NUM_TASKS,
   POOL_CTRL_SAMPLE_RATE_HZ,
+  POOL_CTRL_SHARD_OUT_STRIDE,
   POOL_CTRL_TASK_CURSOR,
+  POOL_CTRL_TIER,
   POOL_CTRL_WAKE_EPOCH,
   type SharedArenaViews,
   writeTrainerProgressSeqlock,
@@ -79,6 +99,18 @@ export interface CoordinatorEvalTasksMessage {
   readonly dbinList: readonly Uint8Array[];
 }
 
+export interface CoordinatorRunBoosterShardStepMessage {
+  readonly type: "run-booster-shard-step";
+  readonly jobId: number;
+  readonly spec: BoosterShardStepSpec;
+}
+
+export interface CoordinatorEvalGraShardsMessage {
+  readonly type: "eval-gra-shards";
+  readonly jobId: number;
+  readonly spec: GraShardEvalSpec;
+}
+
 export interface CoordinatorAbortMessage {
   readonly type: "abort";
 }
@@ -88,6 +120,8 @@ export type CoordinatorInboundMessage =
   | CoordinatorRunStageAMessage
   | CoordinatorSolveBatchMessage
   | CoordinatorEvalTasksMessage
+  | CoordinatorRunBoosterShardStepMessage
+  | CoordinatorEvalGraShardsMessage
   | CoordinatorAbortMessage;
 
 export interface CoordinatorState {
@@ -196,6 +230,289 @@ export function executeEvalTasksInCoordinator(
   return out;
 }
 
+function packShardAudioIntoSharedArena(
+  views: SharedArenaViews,
+  items: readonly {
+    readonly dryL: Float32Array;
+    readonly dryR: Float32Array;
+    readonly wetL: Float32Array;
+    readonly wetR: Float32Array;
+  }[],
+): number {
+  let cursor = 0;
+  for (let t = 0; t < items.length; t += 1) {
+    const item = items[t];
+    const len = item
+      ? Math.min(item.dryL.length, item.dryR.length, item.wetL.length, item.wetR.length)
+      : 0;
+    views.shardAudioOffsets[t] = cursor;
+    views.shardAudioLengths[t] = len;
+    if (item && len > 0) {
+      views.dryL.set(item.dryL.subarray(0, len), cursor);
+      views.dryR.set(item.dryR.subarray(0, len), cursor);
+      views.wetL.set(item.wetL.subarray(0, len), cursor);
+      views.wetR.set(item.wetR.subarray(0, len), cursor);
+      cursor += len;
+    }
+  }
+  return cursor;
+}
+
+function dispatchSharedShardCommand(
+  views: SharedArenaViews,
+  command: number,
+  numTasks: number,
+  totalFrames: number,
+  strideBytes: number,
+  sampleRateHz: number,
+  tier: 0 | 1 | 2 | 3,
+  isStereo: boolean,
+  chunkFrames: number,
+  outStride: number,
+): void {
+  Atomics.store(views.ctrl, POOL_CTRL_ABORT_FLAG, 0);
+  Atomics.store(views.ctrl, POOL_CTRL_SAMPLE_RATE_HZ, sampleRateHz | 0);
+  Atomics.store(views.ctrl, POOL_CTRL_NUM_FRAMES, totalFrames | 0);
+  Atomics.store(views.ctrl, POOL_CTRL_DBIN_STRIDE_BYTES, strideBytes | 0);
+  Atomics.store(views.ctrl, POOL_CTRL_TIER, tier | 0);
+  Atomics.store(views.ctrl, POOL_CTRL_IS_STEREO, isStereo ? 1 : 0);
+  Atomics.store(views.ctrl, POOL_CTRL_CHUNK_FRAMES, chunkFrames | 0);
+  Atomics.store(views.ctrl, POOL_CTRL_SHARD_OUT_STRIDE, outStride | 0);
+  Atomics.store(views.ctrl, POOL_CTRL_NUM_TASKS, numTasks | 0);
+  Atomics.store(views.ctrl, POOL_CTRL_TASK_CURSOR, 0);
+  Atomics.store(views.ctrl, POOL_CTRL_COMPLETED_TASKS, 0);
+  Atomics.store(views.ctrl, POOL_CTRL_FAILED_TASKS, 0);
+  const doneSeq = Atomics.load(views.ctrl, POOL_CTRL_DONE_NOTIFY);
+  Atomics.store(views.ctrl, POOL_CTRL_COMMAND, command);
+  Atomics.add(views.ctrl, POOL_CTRL_WAKE_EPOCH, 1);
+  Atomics.notify(views.ctrl, POOL_CTRL_WAKE_EPOCH);
+
+  while (Atomics.load(views.ctrl, POOL_CTRL_COMPLETED_TASKS) < numTasks) {
+    if (Atomics.load(views.ctrl, POOL_CTRL_ABORT_FLAG) !== 0) {
+      break;
+    }
+    Atomics.wait(views.ctrl, POOL_CTRL_DONE_NOTIFY, doneSeq, 25);
+  }
+  Atomics.store(views.ctrl, POOL_CTRL_COMMAND, POOL_CMD_IDLE);
+  const failed = Atomics.load(views.ctrl, POOL_CTRL_FAILED_TASKS);
+  if (failed > 0) {
+    throw new Error(`Shard worker pool encountered ${failed} failed task(s)`);
+  }
+}
+
+function canUseSharedShardArena(
+  views: SharedArenaViews | undefined,
+  numTasks: number,
+  totalFrames: number,
+  dbinByteLength: number,
+  outStride: number,
+): boolean {
+  if (
+    views === undefined ||
+    typeof SharedArrayBuffer === "undefined" ||
+    !(views.buffer instanceof SharedArrayBuffer)
+  ) {
+    return false;
+  }
+  const strideBytes = Math.floor(
+    views.dbinPayloads.byteLength / Math.max(1, views.dbinLengths.length),
+  );
+  return (
+    numTasks <= views.dbinLengths.length &&
+    totalFrames <= views.dryL.length &&
+    dbinByteLength <= strideBytes &&
+    outStride <= MAX_SHARD_OUT_F64
+  );
+}
+
+/**
+ * Evaluates Constructive Strip Booster / anchor / micro-candidate shards across the SAB worker pool
+ * (or deterministic single-worker loop), reduces gradients strictly in canonical index order
+ * `0..M-1`, applies the canonical `f64` update, and hashes the updated `.dnam-bin` via SHA-256
+ * (`0-ULP` `1`-worker vs `N`-worker parity).
+ */
+export async function executeBoosterShardStepInCoordinator(
+  state: CoordinatorState,
+  spec: BoosterShardStepSpec,
+): Promise<BoosterShardStepResult> {
+  const wasm = state.wasm;
+  if (!wasm) {
+    throw new Error("CoordinatorWorker not initialized");
+  }
+  const numTasks = spec.items.length;
+  const gradLen = boosterGradLengthForTier(spec.tier);
+  const outStride = 1 + gradLen;
+  const chunkFrames = spec.chunkFrames ?? BOOSTER_SHARD_CHUNK_FRAMES;
+  const perItemLosses = new Float64Array(numTasks);
+  const gradVectors: Float64Array[] = new Array<Float64Array>(numTasks);
+
+  let totalFrames = 0;
+  for (let t = 0; t < numTasks; t += 1) {
+    const it = spec.items[t];
+    if (it) {
+      totalFrames += Math.min(it.dryL.length, it.dryR.length, it.wetL.length, it.wetR.length);
+    }
+  }
+
+  const views = state.sharedViews;
+  if (
+    numTasks > 0 &&
+    views &&
+    canUseSharedShardArena(views, numTasks, totalFrames, spec.dbinBytes.byteLength, outStride)
+  ) {
+    const strideBytes = Math.floor(
+      views.dbinPayloads.byteLength / Math.max(1, views.dbinLengths.length),
+    );
+    views.dbinLengths[0] = spec.dbinBytes.byteLength;
+    views.dbinPayloads.set(spec.dbinBytes, 0);
+    packShardAudioIntoSharedArena(views, spec.items);
+    dispatchSharedShardCommand(
+      views,
+      POOL_CMD_RUN_BOOSTER_SHARDS,
+      numTasks,
+      totalFrames,
+      strideBytes,
+      spec.sampleRateHz,
+      spec.tier,
+      spec.isStereo,
+      chunkFrames,
+      outStride,
+    );
+    for (let t = 0; t < numTasks; t += 1) {
+      const base = t * outStride;
+      perItemLosses[t] = views.shardOut[base] ?? Number.NaN;
+      gradVectors[t] = views.shardOut.slice(base + 1, base + 1 + gradLen);
+    }
+  } else {
+    for (let t = 0; t < numTasks; t += 1) {
+      const it = spec.items[t];
+      if (!it) {
+        perItemLosses[t] = Number.NaN;
+        gradVectors[t] = new Float64Array(gradLen);
+        continue;
+      }
+      const res = wasm.evalBoosterShard({
+        dbinBytes: spec.dbinBytes,
+        tier: spec.tier,
+        isStereo: spec.isStereo,
+        chunkFrames,
+        sampleRateHz: spec.sampleRateHz,
+        dryL: it.dryL,
+        dryR: it.dryR,
+        wetL: it.wetL,
+        wetR: it.wetR,
+      });
+      perItemLosses[t] = res.loss;
+      gradVectors[t] = res.grads;
+    }
+  }
+
+  const meanLoss = reduceMeanLossCanonical(perItemLosses);
+  const reducedGrads = reduceShardVectorsCanonical(gradVectors, gradLen);
+  const updatedDbinBytes = wasm.applyCanonicalStep({
+    dbinBytes: spec.dbinBytes,
+    tier: spec.tier,
+    isStereo: spec.isStereo,
+    stepSize: spec.stepSize,
+    reducedGrads,
+  });
+  const dbinSha256Hex = await sha256HexAsync(updatedDbinBytes);
+  return { meanLoss, perItemLosses, reducedGrads, updatedDbinBytes, dbinSha256Hex };
+}
+
+/**
+ * Evaluates `30..90`-stem `GRA(u)` hypernetwork stationary adjoints across the SAB worker pool
+ * (or single-worker loop) and reduces the `81`-dim adjoint strictly in canonical index order.
+ */
+export function executeGraShardsInCoordinator(
+  state: CoordinatorState,
+  spec: GraShardEvalSpec,
+): GraShardEvalResult {
+  const wasm = state.wasm;
+  if (!wasm) {
+    throw new Error("CoordinatorWorker not initialized");
+  }
+  const numTasks = spec.items.length;
+  const outStride = 1 + GRA_ADJ_DIM;
+  const perItemLosses = new Float64Array(numTasks);
+  const adjVectors: Float64Array[] = new Array<Float64Array>(numTasks);
+
+  let totalFrames = 0;
+  for (let t = 0; t < numTasks; t += 1) {
+    const it = spec.items[t];
+    if (it) {
+      totalFrames += Math.min(it.dryL.length, it.dryR.length, it.wetL.length, it.wetR.length);
+    }
+  }
+
+  const views = state.sharedViews;
+  if (
+    numTasks > 0 &&
+    views &&
+    canUseSharedShardArena(views, numTasks, totalFrames, spec.dbinBytes.byteLength, outStride)
+  ) {
+    const strideBytes = Math.floor(
+      views.dbinPayloads.byteLength / Math.max(1, views.dbinLengths.length),
+    );
+    views.dbinLengths[0] = spec.dbinBytes.byteLength;
+    views.dbinPayloads.set(spec.dbinBytes, 0);
+    packShardAudioIntoSharedArena(views, spec.items);
+    for (let t = 0; t < numTasks; t += 1) {
+      const xi = spec.items[t]?.xi;
+      const xiLen = Math.min(GRA_MAX_XI, xi?.length ?? 0);
+      views.shardXiLengths[t] = xiLen;
+      if (xi && xiLen > 0) {
+        views.shardXiPayloads.set(xi.subarray(0, xiLen), t * GRA_MAX_XI);
+      }
+    }
+    dispatchSharedShardCommand(
+      views,
+      POOL_CMD_RUN_GRA_SHARDS,
+      numTasks,
+      totalFrames,
+      strideBytes,
+      spec.sampleRateHz,
+      spec.tier,
+      spec.isStereo,
+      0,
+      outStride,
+    );
+    for (let t = 0; t < numTasks; t += 1) {
+      const base = t * outStride;
+      perItemLosses[t] = views.shardOut[base] ?? Number.NaN;
+      adjVectors[t] = views.shardOut.slice(base + 1, base + 1 + GRA_ADJ_DIM);
+    }
+  } else {
+    for (let t = 0; t < numTasks; t += 1) {
+      const it = spec.items[t];
+      if (!it) {
+        perItemLosses[t] = Number.NaN;
+        adjVectors[t] = new Float64Array(GRA_ADJ_DIM);
+        continue;
+      }
+      const res = wasm.evalGraShard({
+        dbinBytes: spec.dbinBytes,
+        tier: spec.tier,
+        isStereo: spec.isStereo,
+        sampleRateHz: spec.sampleRateHz,
+        xi: it.xi,
+        dryL: it.dryL,
+        dryR: it.dryR,
+        wetL: it.wetL,
+        wetR: it.wetR,
+      });
+      perItemLosses[t] = res.loss;
+      adjVectors[t] = res.adjGra81;
+    }
+  }
+
+  return {
+    meanLoss: reduceMeanLossCanonical(perItemLosses),
+    perItemLosses,
+    reducedAdjGra81: reduceShardVectorsCanonical(adjVectors, GRA_ADJ_DIM),
+  };
+}
+
 async function handleCoordinatorInit(
   state: CoordinatorState,
   msg: CoordinatorInitMessage,
@@ -264,11 +581,16 @@ function handleCoordinatorAbort(state: CoordinatorState, scope: WorkerPortLike):
   scope.postMessage({ type: "aborted" });
 }
 
-function dispatchCoordinatorJobMessage(
+async function dispatchCoordinatorJobMessage(
   state: CoordinatorState,
-  msg: CoordinatorRunStageAMessage | CoordinatorSolveBatchMessage | CoordinatorEvalTasksMessage,
+  msg:
+    | CoordinatorRunStageAMessage
+    | CoordinatorSolveBatchMessage
+    | CoordinatorEvalTasksMessage
+    | CoordinatorRunBoosterShardStepMessage
+    | CoordinatorEvalGraShardsMessage,
   scope: WorkerPortLike,
-): void {
+): Promise<void> {
   const wasm = state.wasm;
   if (!wasm) {
     throw new Error("CoordinatorWorker received job before init");
@@ -289,6 +611,16 @@ function dispatchCoordinatorJobMessage(
     const output: WorkerBatchSolveOutput = wasm.solveBatch(msg.spec, msg.audio);
     publishDnprProgress(wasm, state.sharedViews, scope);
     scope.postMessage({ type: "solve-batch-done", jobId: msg.jobId, output });
+    return;
+  }
+  if (msg.type === "run-booster-shard-step") {
+    const result = await executeBoosterShardStepInCoordinator(state, msg.spec);
+    scope.postMessage({ type: "booster-shard-step-done", jobId: msg.jobId, result });
+    return;
+  }
+  if (msg.type === "eval-gra-shards") {
+    const result = executeGraShardsInCoordinator(state, msg.spec);
+    scope.postMessage({ type: "gra-shards-done", jobId: msg.jobId, result });
     return;
   }
   const losses = executeEvalTasksInCoordinator(state, msg);
@@ -314,7 +646,7 @@ export function attachCoordinatorWorkerHost(
       } else if (msg.type === "init") {
         await handleCoordinatorInit(state, msg, scope);
       } else {
-        dispatchCoordinatorJobMessage(state, msg, scope);
+        await dispatchCoordinatorJobMessage(state, msg, scope);
       }
     } catch (err) {
       const poisoned = resetWasmBusyOrPoison(state, err);

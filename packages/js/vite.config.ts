@@ -53,6 +53,7 @@ export default defineConfig(({ mode }) => {
           "trainer/session": resolve(import.meta.dirname, "src/trainer/session.ts"),
           "trainer/worker-pool": resolve(import.meta.dirname, "src/trainer/worker-pool.ts"),
           "trainer/shared-progress": resolve(import.meta.dirname, "src/trainer/shared-progress.ts"),
+          "trainer/sharded-solver": resolve(import.meta.dirname, "src/trainer/sharded-solver.ts"),
           "trainer/webgpu-driver": resolve(import.meta.dirname, "src/trainer/webgpu-driver.ts"),
           "trainer/cpu-fallback": resolve(import.meta.dirname, "src/trainer/cpu-fallback.ts"),
           "trainer/coordinator-worker": resolve(

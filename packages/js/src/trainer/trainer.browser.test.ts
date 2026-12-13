@@ -10,6 +10,13 @@ import { describe, expect, it } from "vitest";
 import { initWasm } from "../internal/native/load.js";
 import { Model } from "../model/model.js";
 import { createTrainerSession } from "./session.js";
+import {
+  BOOSTER_SHARD_CHUNK_FRAMES,
+  type BoosterShardItem,
+  chunkStereoAudioForBooster,
+  GRA_ADJ_DIM,
+  type GraShardItem,
+} from "./sharded-solver.js";
 import { decodeSimpleProgress256b, readTrainerProgressSeqlock } from "./shared-progress.js";
 
 describe("Chromium Browser WASM Worker Trainer Pool (Atomics.wait + Fallback)", () => {
@@ -31,7 +38,7 @@ describe("Chromium Browser WASM Worker Trainer Pool (Atomics.wait + Fallback)", 
       workerCount: 2,
       maxFrames: n,
       maxTasks: 8,
-      maxDbinStrideBytes: 32 * 1024,
+      maxDbinStrideBytes: 64 * 1024,
       preferSharedMemory: true,
       preferWebGpu: false,
     });
@@ -87,6 +94,129 @@ describe("Chromium Browser WASM Worker Trainer Pool (Atomics.wait + Fallback)", 
     }
   });
 
+  it("achieves 0-ULP 1-worker vs 4-worker parity for 16,384-frame Booster chunks and 32-stem GRA(u) adjoints", async () => {
+    expect(globalThis.crossOriginIsolated).toBe(true);
+    const wasmUrl = new URL("../../dist/wasm/debug/dnam_capture_worker.wasm", import.meta.url).href;
+
+    // 32,768 frames split into 2 canonical 16,384-frame Constructive Strip Booster chunks + 2 anchor stems
+    const totalLong = BOOSTER_SHARD_CHUNK_FRAMES * 2;
+    const longDryL = new Float32Array(totalLong);
+    const longDryR = new Float32Array(totalLong);
+    const longWetL = new Float32Array(totalLong);
+    const longWetR = new Float32Array(totalLong);
+    for (let i = 0; i < totalLong; i += 1) {
+      const x = 0.25 * Math.sin(i * 0.03) + 0.1 * Math.cos(i * 0.11);
+      longDryL[i] = x;
+      longDryR[i] = x * 0.9;
+      longWetL[i] = Math.tanh(x * 1.25) * 0.85;
+      longWetR[i] = Math.tanh(x * 1.15) * 0.82;
+    }
+    const boosterChunks = chunkStereoAudioForBooster(longDryL, longDryR, longWetL, longWetR);
+    expect(boosterChunks.length).toBe(2);
+    const anchorItems: BoosterShardItem[] = [
+      ...boosterChunks,
+      {
+        dryL: longDryL.subarray(0, 512),
+        dryR: longDryR.subarray(0, 512),
+        wetL: longWetL.subarray(0, 512),
+        wetR: longWetR.subarray(0, 512),
+      },
+      {
+        dryL: longDryL.subarray(512, 1024),
+        dryR: longDryR.subarray(512, 1024),
+        wetL: longWetL.subarray(512, 1024),
+        wetR: longWetR.subarray(512, 1024),
+      },
+    ];
+
+    const graItems: GraShardItem[] = Array.from({ length: 32 }, (_, idx) => {
+      const start = idx * 128;
+      return {
+        xi: new Float64Array([1.0, (idx - 16) / 16, Math.cos(idx * 0.3), 0.2 * (idx % 3)]),
+        dryL: longDryL.subarray(start, start + 128),
+        dryR: longDryR.subarray(start, start + 128),
+        wetL: longWetL.subarray(start, start + 128),
+        wetR: longWetR.subarray(start, start + 128),
+      };
+    });
+
+    using oneWorker = createTrainerSession({
+      wasmUrl,
+      workerCount: 1,
+      maxFrames: totalLong + 2048,
+      maxTasks: 48,
+      maxDbinStrideBytes: 64 * 1024,
+      preferSharedMemory: true,
+      preferWebGpu: false,
+    });
+    using fourWorkers = createTrainerSession({
+      wasmUrl,
+      workerCount: 4,
+      maxFrames: totalLong + 2048,
+      maxTasks: 48,
+      maxDbinStrideBytes: 64 * 1024,
+      preferSharedMemory: true,
+      preferWebGpu: false,
+    });
+    const diag1 = await oneWorker.initialize();
+    const diag4 = await fourWorkers.initialize();
+    expect(diag1.computeWorkerCount).toBe(1);
+    expect(diag4.computeWorkerCount).toBe(4);
+
+    const stageA = await oneWorker.runStageA(
+      longDryL.subarray(0, 512),
+      longDryR.subarray(0, 512),
+      longWetL.subarray(0, 512),
+      longWetR.subarray(0, 512),
+      48_000,
+    );
+
+    const boosterSpec = {
+      dbinBytes: stageA.dnamBinBytes,
+      tier: 1 as const,
+      isStereo: true,
+      chunkFrames: BOOSTER_SHARD_CHUNK_FRAMES,
+      sampleRateHz: 48_000,
+      stepSize: 1e-4,
+      items: anchorItems,
+    };
+    const [b1, b4] = await Promise.all([
+      oneWorker.runBoosterShardStep(boosterSpec),
+      fourWorkers.runBoosterShardStep(boosterSpec),
+    ]);
+    expect(b1.dbinSha256Hex).toBe(b4.dbinSha256Hex);
+    expect(b1.updatedDbinBytes).toEqual(b4.updatedDbinBytes);
+    expect(
+      new BigUint64Array(
+        b1.reducedGrads.buffer,
+        b1.reducedGrads.byteOffset,
+        b1.reducedGrads.length,
+      ),
+    ).toEqual(
+      new BigUint64Array(
+        b4.reducedGrads.buffer,
+        b4.reducedGrads.byteOffset,
+        b4.reducedGrads.length,
+      ),
+    );
+
+    const graSpec = {
+      dbinBytes: b1.updatedDbinBytes,
+      tier: 1 as const,
+      isStereo: true,
+      sampleRateHz: 48_000,
+      items: graItems,
+    };
+    const [g1, g4] = await Promise.all([
+      oneWorker.evalGraShards(graSpec),
+      fourWorkers.evalGraShards(graSpec),
+    ]);
+    expect(g1.reducedAdjGra81.length).toBe(GRA_ADJ_DIM);
+    expect(new BigUint64Array(g1.reducedAdjGra81.buffer, 0, GRA_ADJ_DIM)).toEqual(
+      new BigUint64Array(g4.reducedAdjGra81.buffer, 0, GRA_ADJ_DIM),
+    );
+  }, 60_000);
+
   it("runs solveBatch end-to-end inside WorkerGlobalScope returning valid .dnam bytes without wasm32 panic or stack overflow", async () => {
     const wasmUrl = new URL("../../dist/wasm/debug/dnam_capture_worker.wasm", import.meta.url).href;
     const dnamWasmUrl = new URL("../../dist/wasm/debug/dnam.wasm", import.meta.url).href;
@@ -108,7 +238,7 @@ describe("Chromium Browser WASM Worker Trainer Pool (Atomics.wait + Fallback)", 
       workerCount: 2,
       maxFrames: numFrames,
       maxTasks: 4,
-      maxDbinStrideBytes: 32 * 1024,
+      maxDbinStrideBytes: 64 * 1024,
       preferSharedMemory: true,
       preferWebGpu: false,
     });

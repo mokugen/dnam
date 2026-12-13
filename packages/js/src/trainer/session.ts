@@ -12,6 +12,12 @@ import type {
   WorkerBatchSolveOutput,
   WorkerBatchSolveSpecInput,
 } from "./cpu-fallback.js";
+import type {
+  BoosterShardStepResult,
+  BoosterShardStepSpec,
+  GraShardEvalResult,
+  GraShardEvalSpec,
+} from "./sharded-solver.js";
 import {
   TRAINER_BROWSER_WEBGPU_BUDGET_BYTES,
   TRAINER_CPU_WASM_BUDGET_BYTES,
@@ -145,6 +151,20 @@ export class TrainerSession {
       await this.initialize();
     }
     return this.#pool.evalTasks(sampleRateHz, dryL, dryR, wetL, wetR, dbinList);
+  }
+
+  async runBoosterShardStep(spec: BoosterShardStepSpec): Promise<BoosterShardStepResult> {
+    if (!this.#pool.isInitialized) {
+      await this.initialize();
+    }
+    return this.#pool.runBoosterShardStep(spec);
+  }
+
+  async evalGraShards(spec: GraShardEvalSpec): Promise<GraShardEvalResult> {
+    if (!this.#pool.isInitialized) {
+      await this.initialize();
+    }
+    return this.#pool.evalGraShards(spec);
   }
 
   async respawn(): Promise<TrainerSessionTelemetry> {
