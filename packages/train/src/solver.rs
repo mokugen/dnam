@@ -63,11 +63,14 @@ pub use model::{
 };
 pub use pooled::{
     CbLfoBindingCandidate, OP_T_CB_LFO_MATCH_TOL_HZ, OpNPreGrads, OpNPreParams, OpTBankEvalSpec,
-    OpTCbLfoContext, OpTQuadAdjointGrads, OpTQuadAdjointSlices, eval_op_n_pre_and_adjoint,
+    OpTCbLfoContext, OpTQuadAdjointGrads, OpTQuadAdjointSlices, PooledRefineConfig,
+    PooledRefineResult, PooledTpqMask, TpqCoordKind, eval_op_n_pre_and_adjoint,
     eval_op_n_pre_with_kappa_and_adjoint, eval_op_t_bank_stereo_and_adjoint,
     eval_op_t_bank_stereo_with_cb_lfo_and_adjoint, eval_op_t_quad_single_channel_forward,
     eval_op_t_quad_stereo_and_adjoint, eval_op_t_quad_stereo_with_cb_lfo_and_adjoint,
     has_wet_op_t_output, is_op_t_quad_active, match_op_t_lfo_lanes_to_control_bus,
+    pack_pooled_tpq_grads, pack_pooled_tpq_params, refine_pooled_tpq_coordinates,
+    unpack_pooled_tpq_params,
 };
 pub use progress::{
     AtomicDnprProgress, DNPR_MAGIC, DnprProgressWire, PROGRESS_MAGIC_DNPR, ProgressMetrics,
