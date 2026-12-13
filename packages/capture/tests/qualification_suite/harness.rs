@@ -53,8 +53,8 @@ use dnam_engine::schema::DnamError;
 use dnam_fixtures::BlackBoxModel;
 
 use super::adapter::{
-    FixtureDistillationAdapter, build_canonical_manifest_for_model, infer_topology_mode,
-    measure_empirical_repeatability_at_setting,
+    FixtureDistillationAdapter, build_canonical_manifest_for_model, build_star_manifest_for_model,
+    infer_topology_mode, measure_empirical_repeatability_at_setting,
 };
 use super::excitations::{
     AuditedControlDomain, build_l4_single_knob_cases, build_l6_multi_knob_cases,
@@ -83,6 +83,8 @@ pub(crate) struct QualifyConfig {
     pub run_live_null_test: bool,
     pub holdout_frames_48k: usize,
     pub allow_diag_stop_after_l2: bool,
+    pub max_level_override: Option<u8>,
+    pub star_only_manifest: bool,
 }
 
 impl QualifyConfig {
@@ -97,6 +99,8 @@ impl QualifyConfig {
             run_live_null_test: true,
             holdout_frames_48k: 48_000,
             allow_diag_stop_after_l2: true,
+            max_level_override: None,
+            star_only_manifest: false,
         }
     }
 
@@ -115,13 +119,18 @@ impl QualifyConfig {
             run_live_null_test: false,
             holdout_frames_48k: 16_384,
             allow_diag_stop_after_l2: false,
+            max_level_override: None,
+            star_only_manifest: false,
         }
     }
 
     /// Resolves the highest generalization level (`1..=6`) to execute, honoring
-    /// `DNAM_DIAG_MAX_LEVEL=1..6` and `DNAM_DIAG_STOP_AFTER_L2=1` when diagnostic stops are enabled.
+    /// [`Self::max_level_override`], `DNAM_DIAG_MAX_LEVEL=1..6`, and `DNAM_DIAG_STOP_AFTER_L2=1`.
     #[must_use]
     pub(crate) fn effective_max_level(self) -> u8 {
+        if let Some(ov) = self.max_level_override {
+            return ov.clamp(1, 6);
+        }
         if !self.allow_diag_stop_after_l2 {
             return 6;
         }
@@ -245,18 +254,6 @@ where
     qualify_fixture_v5_with_proj(factory, config, ChainCertificationSpec::lite_default()).report
 }
 
-/// Compatibility alias returning [`FixtureQualificationReport`] for unstratified `Tier::Lite` chains.
-pub(crate) fn qualify_fixture_3level<M, F>(
-    factory: F,
-    config: QualifyConfig,
-) -> FixtureQualificationReport
-where
-    M: BlackBoxModel,
-    F: Fn() -> M,
-{
-    qualify_fixture_v5(factory, config)
-}
-
 /// Runs the unified 1-capture-per-chain SONA v5.0 symmetric 6-level (`L1`–`L6`) qualification
 /// pipeline under an explicit [`ChainCertificationSpec`] (enforcing `r[qual.tiers.stratification]`)
 /// and returns both [`FixtureQualificationReport`] and the trained `.dnam-proj` v5.0 container.
@@ -280,11 +277,19 @@ where
     let min_certified_tier = spec.min_certified_tier;
     let n_in = model.num_inputs().clamp(1, 2);
     let n_out = model.num_outputs().clamp(1, 2);
-    let num_controls = meta.controls.len() + meta.switches.len();
+    let num_controls = if config.star_only_manifest {
+        0
+    } else {
+        meta.controls.len() + meta.switches.len()
+    };
     let topo = infer_topology_mode(&model);
 
     // ONE unified .dnam-proj v5.0 capture per chain (parametric when P > 0, fixed when P == 0).
-    let manifest = build_canonical_manifest_for_model(&model);
+    let manifest = if config.star_only_manifest {
+        build_star_manifest_for_model(&model)
+    } else {
+        build_canonical_manifest_for_model(&model)
+    };
     let mut adapter = FixtureDistillationAdapter::from_model(model);
     let opts = config.into_training_options(topo);
     let trained = train_adaptive_target(manifest, &mut adapter, &opts)

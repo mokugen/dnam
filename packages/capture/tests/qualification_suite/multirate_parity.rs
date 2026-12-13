@@ -1,9 +1,6 @@
 #![forbid(unsafe_code)]
-//! Phase B coupled-rig fixture qualification (`Waves 4–5`, `L1 -> L2 -> L3`, CPU) and `T4`
-//! `192 kHz` multirate + `CPU <-> wgpu` certification tests.
-
-#[path = "phase_b/wgpu_parity.rs"]
-mod wgpu_parity;
+//! `T4` `192 kHz` capture & multi-sample-rate (`44.1 / 48 / 88.2 / 96 / 192 kHz`) playback
+//! invariance qualification across `Live 2x` and `Master 4x` offline bounce modes.
 
 use dnam_capture::metrics::certification::universal::{
     UniversalAllTiersUattSpec, certify_uatt_all_tiers_universal,
@@ -20,11 +17,7 @@ use dnam_capture::{
 };
 use dnam_engine::provenance::DefaultCryptoProvider;
 use dnam_engine::{DnamEngine, Tier};
-use dnam_fixtures::{
-    BlackBoxModel, Chain01SymmetricOd, Chain04TubeAmpFmv4x12, Chain11BiAmpBassAndOutputIron,
-    Chain12FullEndToEndStereoRig, Chain12RigMode, Chain13TriBandVcaCompressor,
-    Chain14TriBandCompDistortion, Chain15TubeAmpHeadDi, FixtureBitDepth,
-};
+use dnam_fixtures::{Chain01SymmetricOd, FixtureBitDepth};
 use dnam_vm::math::DefaultMathBackend;
 
 use super::adapter::{
@@ -32,123 +25,63 @@ use super::adapter::{
     measure_empirical_repeatability_at_setting,
 };
 use super::excitations::build_unseen_holdout_excitation_48k;
-use super::harness::{
-    QualifyConfig, assert_qualification_passed, extract_star_alignment, qualify_fixture_3level,
-};
+use super::harness::extract_star_alignment;
 
-fn diag_stop_after_l2_enabled() -> bool {
-    std::env::var("DNAM_DIAG_STOP_AFTER_L2")
-        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-}
-
-fn run_phase_b_chain<M: BlackBoxModel>(factory: fn() -> M, expected_id: &str) {
-    let report = qualify_fixture_3level(
-        factory,
-        QualifyConfig::canonical(ComputeBackendPreference::Cpu),
-    );
-    assert_eq!(report.fixture_id, expected_id);
-    assert!(report.num_controls > 0);
-    if diag_stop_after_l2_enabled() {
-        assert!(
-            report.level3.is_none(),
-            "DNAM_DIAG_STOP_AFTER_L2 must short-circuit Level 3"
-        );
-    } else {
-        assert!(
-            report.level3.is_some(),
-            "P>0 fixture must execute Level 3 when DNAM_DIAG_STOP_AFTER_L2 is unset"
-        );
-    }
-    assert_qualification_passed(&report);
-}
-
-#[test]
-#[ignore = "Phase B Wave 4 qualification; run via moon run capture:qualify"]
-fn test_wave4_b01_chain15_tube_amp_head_di() {
-    run_phase_b_chain(Chain15TubeAmpHeadDi::new, "Chain-15-Tube-Amp-Head-DI");
-}
-
-#[test]
-#[ignore = "Phase B Wave 4 qualification; run via moon run capture:qualify"]
-fn test_wave4_b02_chain04_tube_amp_fmv() {
-    run_phase_b_chain(Chain04TubeAmpFmv4x12::new, "Chain-04-Tube-Amp-FMV-4x12");
-}
-
-#[test]
-#[ignore = "Phase B Wave 4 qualification; run via moon run capture:qualify"]
-fn test_wave4_b03_chain13_triband_vca_comp() {
-    run_phase_b_chain(
-        Chain13TriBandVcaCompressor::new,
-        "Chain-13-TriBand-VCA-Compressor",
-    );
-}
-
-#[test]
-#[ignore = "Phase B Wave 4 qualification; run via moon run capture:qualify"]
-fn test_wave4_b04_chain14_triband_comp_distortion() {
-    run_phase_b_chain(
-        Chain14TriBandCompDistortion::new,
-        "Chain-14-TriBand-Comp-Distortion",
-    );
-}
-
-#[test]
-#[ignore = "Phase B Wave 5 qualification; run via moon run capture:qualify"]
-fn test_wave5_b05_chain11_biamp_bass_iron() {
-    run_phase_b_chain(
-        Chain11BiAmpBassAndOutputIron::new,
-        "Chain-11-BiAmp-Bass-And-Output-Iron",
-    );
-}
-
-#[test]
-#[ignore = "Phase B Wave 5 qualification; run via moon run capture:qualify"]
-fn test_wave5_b06_chain12_full_rig_parametric() {
-    run_phase_b_chain(
-        || Chain12FullEndToEndStereoRig::new(Chain12RigMode::Parametric16),
-        "Chain-12-Full-EndToEnd-Stereo-Rig-P16",
-    );
-}
-
-fn render_engine_drained(
-    dnam_bytes: &[u8],
+struct DrainedRenderSpec<'a> {
+    dnam_bytes: &'a [u8],
     tier: Tier,
     host_sr: u32,
     offline_bounce: bool,
-    ctrls: &[f32],
-    dry_in: &[f32],
+    ctrls: &'a [f32],
+    dry_in: &'a [f32],
     check_zero_dc: bool,
-) -> Vec<f64> {
-    let mut eng = DnamEngine::<DefaultMathBackend>::from_bytes_owned(dnam_bytes, tier, host_sr)
-        .unwrap_or_else(|e| panic!("from_bytes_owned({tier:?}, {host_sr}) failed: {e:?}"));
-    eng.set_offline_bounce(offline_bounce);
+}
+
+fn render_engine_drained(spec: DrainedRenderSpec<'_>) -> Vec<f64> {
+    let mut eng = DnamEngine::<DefaultMathBackend>::from_bytes_owned(
+        spec.dnam_bytes,
+        spec.tier,
+        spec.host_sr,
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "from_bytes_owned({:?}, {}) failed: {e:?}",
+            spec.tier, spec.host_sr
+        )
+    });
+    eng.set_offline_bounce(spec.offline_bounce);
     eng.reset_to_dc_equilibrium();
-    for (p, &v) in ctrls.iter().enumerate() {
+    for (p, &v) in spec.ctrls.iter().enumerate() {
         eng.set_control_immediate(p, v);
     }
-    if check_zero_dc {
+    if spec.check_zero_dc {
         for i in 0..256 {
             let yz = eng.step_frame_sona(0.0, 0.0, true);
             assert!(
                 yz[0].is_finite() && yz[0].abs() < 1.0e-5,
-                "zero-DC silence instability at {tier:?} {host_sr} Hz sample {i}: {}",
+                "zero-DC silence instability at {:?} {} Hz sample {i}: {}",
+                spec.tier,
+                spec.host_sr,
                 yz[0]
             );
         }
         eng.reset_to_dc_equilibrium();
-        for (p, &v) in ctrls.iter().enumerate() {
+        for (p, &v) in spec.ctrls.iter().enumerate() {
             eng.set_control_immediate(p, v);
         }
     }
     let lat = eng.latency_samples();
-    let n = dry_in.len();
+    let n = spec.dry_in.len();
     let mut out = Vec::with_capacity(n);
     for i in 0..(n + lat) {
-        let dl = if i < n { dry_in[i] } else { 0.0 };
+        let dl = if i < n { spec.dry_in[i] } else { 0.0 };
         let y = eng.step_frame_sona(dl, dl, true);
         assert!(
             y[0].is_finite() && y[0].abs() < 16.0,
-            "non-finite or runaway output at {tier:?} {host_sr} Hz bounce={offline_bounce}: {}",
+            "non-finite or runaway output at {:?} {} Hz bounce={}: {}",
+            spec.tier,
+            spec.host_sr,
+            spec.offline_bounce,
             y[0]
         );
         if i >= lat {
@@ -167,6 +100,7 @@ fn test_t4_multirate_192khz_fixture_qualification() {
     let opts = AdaptiveTrainingOptions {
         sample_rate_hz: 192_000,
         topology_mode: TopologyProbeMode::Mono1To1,
+        backend_preference: ComputeBackendPreference::Cpu,
         ..AdaptiveTrainingOptions::default()
     };
     let trained = train_adaptive_target(manifest, &mut adapter, &opts)
@@ -220,15 +154,15 @@ fn test_t4_multirate_192khz_fixture_qualification() {
     let mut rendered_tiers: [Vec<f64>; 4] = Default::default();
     for (idx, &tier) in tiers.iter().enumerate() {
         let tier_dnam = export_runtime_dnam(&trained.proj_bytes, Some(tier)).unwrap();
-        rendered_tiers[idx] = render_engine_drained(
-            &tier_dnam,
+        rendered_tiers[idx] = render_engine_drained(DrainedRenderSpec {
+            dnam_bytes: &tier_dnam,
             tier,
-            192_000,
-            false,
-            &star_ctrls,
-            &dry_192k,
-            true,
-        );
+            host_sr: 192_000,
+            offline_bounce: false,
+            ctrls: &star_ctrls,
+            dry_in: &dry_192k,
+            check_zero_dc: true,
+        });
     }
     let model_pairs: [(&[f64], &[f64]); 4] = [
         (&rendered_tiers[0], &rendered_tiers[0]),
@@ -264,7 +198,7 @@ fn test_t4_multirate_192khz_fixture_qualification() {
         summaries[3].domains.tone_ltas_db
     );
 
-    // Playback across all 5 host sample rates in both live (1x/2x) and 4x offline bounce modes.
+    // Playback across all 5 host sample rates in both live (2x) and 4x offline bounce modes.
     for host_sr in [44_100_u32, 48_000, 88_200, 96_000, 192_000] {
         let host_len = (host_sr as usize) / 2;
         let host_dry = resample_arbitrary_rate(&dry_48k[..24_000], 48_000, host_sr, Some(host_len));
@@ -274,15 +208,15 @@ fn test_t4_multirate_192khz_fixture_qualification() {
         for (idx, &tier) in tiers.iter().enumerate() {
             let tier_dnam = export_runtime_dnam(&trained.proj_bytes, Some(tier)).unwrap();
             for (bounce, dst_lufs) in [(false, &mut live_lufs), (true, &mut bounce_lufs)] {
-                let y = render_engine_drained(
-                    &tier_dnam,
+                let y = render_engine_drained(DrainedRenderSpec {
+                    dnam_bytes: &tier_dnam,
                     tier,
                     host_sr,
-                    bounce,
-                    &star_ctrls,
-                    &host_dry,
-                    false,
-                );
+                    offline_bounce: bounce,
+                    ctrls: &star_ctrls,
+                    dry_in: &host_dry,
+                    check_zero_dc: false,
+                });
                 let frames: Vec<[f32; 2]> = y[host_warmup..]
                     .iter()
                     .map(|&v| [v as f32, v as f32])

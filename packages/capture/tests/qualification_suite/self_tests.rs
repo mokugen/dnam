@@ -540,6 +540,8 @@ fn test_sona_v5_unified_single_capture_l1_to_l6_plumbing_and_structural_contract
         run_live_null_test: false,
         holdout_frames_48k: 4_096,
         allow_diag_stop_after_l2: false,
+        max_level_override: None,
+        star_only_manifest: false,
     };
     let out = qualify_fixture_v5_with_proj(
         SynthParametricDriveModel::new,
