@@ -165,16 +165,26 @@ fn gn_loss_norm_scale(sub_loss: f64, weight: f64) -> f64 {
 fn select_max_leverage_anchor_and_alphas(
     gra: &GraParamsF64,
     xi_ticks: &[[f64; GRA_MAX_XI]],
+    tick_targets: &[[f64; GRA_OUT_DELTA_DIM]],
+    adj_ticks: &[[f64; GRA_OUT_DELTA_DIM]],
 ) -> (usize, [f64; GRA_OUT_DELTA_DIM], Vec<f64>) {
     let mut phis = Vec::with_capacity(xi_ticks.len());
     let mut best_idx = 0_usize;
-    let mut best_norm_sq = -1.0_f64;
+    let mut best_score = -1.0_f64;
+    let mut best_norm_sq = 0.0_f64;
     let mut best_y_ref = [0.0_f64; GRA_OUT_DELTA_DIM];
     for (idx, xi) in xi_ticks.iter().enumerate() {
         let (tape, y_hat) = eval_gra_static_forward_f64(gra, xi);
         let phi = extract_readout_phi(&tape);
         let norm_sq: f64 = phi.iter().map(|&v| v * v).sum();
-        if norm_sq >= best_norm_sq {
+        let y_vec = tick_targets.get(idx).unwrap_or(&y_hat);
+        let y_sq: f64 = y_vec.iter().map(|&v| v * v).sum();
+        let g_sq: f64 = adj_ticks
+            .get(idx)
+            .map_or(0.0, |g| g.iter().map(|&v| v * v).sum());
+        let score = norm_sq * (y_sq + g_sq + 1.0e-6);
+        if score >= best_score {
+            best_score = score;
             best_norm_sq = norm_sq;
             best_idx = idx;
             best_y_ref = y_hat;
@@ -360,7 +370,8 @@ pub fn capture_gras_vault_summary_for_stem(
 /// Captures a trajectory-consistent `64 B`-aligned [`GrasVaultSummaryWire`] (`GRAS_FLAG_MODE_A_SWEEP`)
 /// for a continuous `3 kHz` `MODE_A_SWEEP` stem (`REQ-5.3`, `ref[train.resume.two-tier-execution]`).
 ///
-/// Selects the non-nullspace anchor tick $t^* = \arg\max_t \|\boldsymbol{\phi}(\boldsymbol{\xi}_t)\|_2^2$
+/// Selects the active-excursion non-nullspace anchor tick
+/// $t^* = \arg\max_t \|\boldsymbol{\phi}(\boldsymbol{\xi}_t)\|_2^2 (\|\mathbf{y}_t\|_2^2 + \|\mathbf{g}_t\|_2^2 + 10^{-6})$
 /// along the causal `3 kHz` control trajectory, pulls back exact per-tick `8-Domain UATT` adjoints
 /// through `ctrl_latch`, projects directional derivatives onto $\boldsymbol{\phi}(\boldsymbol{\xi}_{t^*})$
 /// via $\alpha_t = (\boldsymbol{\phi}_t^\top \boldsymbol{\phi}_{t^*}) / \|\boldsymbol{\phi}_{t^*}\|_2^2$ so
@@ -399,9 +410,6 @@ pub fn capture_gras_vault_summary_for_trajectory(
         xi_ticks.push(xi_t);
     }
 
-    let (anchor_idx, y_ref_81, alphas) = select_max_leverage_anchor_and_alphas(req.gra, &xi_ticks);
-    let xi_star = xi_ticks[anchor_idx];
-
     let dry_guide = build_dry_guide_signal(dl, dr, dl == dr);
     let mut uatt = UattLossEvaluator::new(
         &dry_guide,
@@ -426,6 +434,13 @@ pub fn capture_gras_vault_summary_for_trajectory(
         &mut uatt,
         &base_w,
     )?;
+    let (anchor_idx, y_ref_81, alphas) = select_max_leverage_anchor_and_alphas(
+        req.gra,
+        &xi_ticks,
+        &full.tick_targets,
+        &full.adj_ticks,
+    );
+    let xi_star = xi_ticks[anchor_idx];
     let eff_len = full.adj_ticks.len().min(alphas.len());
     let g_full_eff = project_tick_adjoints_81(&full.adj_ticks[..eff_len], &alphas[..eff_len]);
 

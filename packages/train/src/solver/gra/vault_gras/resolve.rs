@@ -99,6 +99,14 @@ pub fn resolve_gra_from_vault_gras_zero_wav(
     }
 
     if active.is_empty() || !gra.active {
+        if active.is_empty() && !summaries.is_empty() {
+            for row in &mut gra.mat.v_proto {
+                row.fill(0.0);
+            }
+            for row in &mut gra.mat.w_rat_direct {
+                row.fill(0.0);
+            }
+        }
         let mut wire = gra.to_wire()?;
         let bibo_report = project_control_bus_v5_wire_bibo(&mut wire, bounds, descriptors)?;
         gra = GraParamsF64::from_wire(&wire)?;
