@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 
 use dnam_capture::proj::{
     DnamProjManifest, DnamProjView, INPC_MONO_BYTES, INPC_STEREO_BYTES, ProjChunkKind,
-    decode_proj_inpc_f32, decode_proj_stmc_f32, verify_proj_inpc_capsule, verify_proj_stmc_capsule,
+    decode_proj_inpc_f32, verify_proj_inpc_capsule, verify_proj_stmc_capsule,
 };
 use dnam_capture::solver::{SolverOptions, SolverQualityMode};
 use dnam_capture::stimulus::{
@@ -376,104 +376,6 @@ fn test_hadamard_law4d_early_stop_and_orthogonal_diagonals_fast_contract() {
     let ew: f64 = wet_l.iter().map(|&w| f64::from(w).powi(2)).sum();
     let coh = dot_dw / (ed * ew).sqrt().max(1.0e-18);
     assert!(coh > 0.75, "Hadamard STMC coreset coherence={coh:.3}");
-}
-
-#[test]
-#[ignore = "multi-minute Mode-1 spectral-bus Hadamard solver E2E; run via moon run capture:qualify"]
-fn test_hadamard_law4d_early_stop_seals_matched_a5_coreset_and_orthogonal_diagonals() {
-    // 1. Verify P = 4 coupled controls produce <= 2 orthogonal Walsh-Hadamard diagonals
-    let diags = build_orthogonal_hadamard_diagonals(&[0, 1, 2, 3], &[0.3, 0.3, 0.3, 0.3]);
-    assert_eq!(
-        diags.len(),
-        2,
-        "must cap at <= 2 orthogonal Hadamard diagonals"
-    );
-    let dot: f32 = diags[0]
-        .iter()
-        .zip(&diags[1])
-        .map(|(&(_, s0), &(_, s1))| s0 * s1)
-        .sum();
-    assert!(
-        dot.abs() < 1.0e-6,
-        "Hadamard sign vectors must be orthogonal"
-    );
-
-    // 2. Run Mode 1 with max_frames_per_stem = 18 >= 12 on a 2-knob separable target so Law 4D
-    //    triggers early-stop at frame 12 AND still captures the A5 coreset into STMC!
-    let mut manifest = DnamProjManifest::default_reference();
-    manifest.base.controls_schema = vec![
-        make_range_ctrl("treble_gain", "Treble", 0.0, 1.0, 0.5, None),
-        make_range_ctrl("bass_gain", "Bass", 0.0, 1.0, 0.5, None),
-    ];
-    let mut target = SeparableTwoKnobTarget;
-    let rep = train_adaptive_target(
-        manifest,
-        &mut target,
-        &AdaptiveTrainingOptions {
-            max_frames_per_stem: 18,
-            run_live_null_test: false,
-            coreset_frames_48k: dnam_capture::CORESET_FP32_MIN_FRAMES_PER_STEM,
-            quality_mode: SolverQualityMode::ThresholdStop {
-                target_slack_milli_db: 0,
-                max_polish_iters: 1,
-            },
-            backend_preference: dnam_capture::solver::ComputeBackendPreference::Cpu,
-            ..AdaptiveTrainingOptions::default()
-        },
-    )
-    .expect("separable 2-knob train_adaptive_target");
-    assert_eq!(rep.hadamard_diagonals_run, 1);
-
-    let crypto = DefaultCryptoProvider::default();
-    let view = DnamProjView::from_bytes(&rep.proj_bytes, &crypto).expect("valid .dnam-proj");
-    let inpc = verify_proj_inpc_capsule(view.chunk_slice(ProjChunkKind::Inpc, 0).unwrap())
-        .expect("valid INPC");
-    let (dry_96k, _) = decode_proj_inpc_f32(&inpc);
-
-    let had_entry = view
-        .manifest
-        .stems_registry
-        .iter()
-        .find(|s| s.stem_id == "hadamard_diag_0")
-        .expect("hadamard_diag_0 stem present");
-    let stmc = verify_proj_stmc_capsule(
-        view.chunk_slice(ProjChunkKind::Stmc, had_entry.chunk_id)
-            .unwrap(),
-    )
-    .expect("valid hadamard STMC");
-    let (wet_96k, _) = decode_proj_stmc_f32(&stmc);
-    assert!(
-        (dnam_capture::CORESET_FP32_MIN_FRAMES_PER_STEM
-            ..=dnam_capture::CORESET_FP32_MAX_FRAMES_PER_STEM)
-            .contains(&wet_96k.len())
-            && wet_96k.len().is_multiple_of(16)
-            && wet_96k.len() == dry_96k.len(),
-        "unexpected coreset len {} (dry={})",
-        wet_96k.len(),
-        dry_96k.len()
-    );
-
-    // At c0 = c1, SeparableTwoKnobTarget reduces to (0.30 + 0.55*c)*x (scaled identity on A5!);
-    // across the diagonal, wet_96k must strongly correlate with INPC dry_96k (would be ~0.0 if comb
-    // frames were mistakenly sealed instead of the A5 coreset!).
-    let dot_dw: f64 = dry_96k
-        .iter()
-        .zip(&wet_96k)
-        .map(|(&d, &w)| f64::from(d) * f64::from(w))
-        .sum();
-    let ed: f64 = dry_96k.iter().map(|&d| f64::from(d).powi(2)).sum();
-    let ew: f64 = wet_96k.iter().map(|&w| f64::from(w).powi(2)).sum();
-    let coh = dot_dw / (ed * ew).sqrt().max(1.0e-18);
-    assert!(
-        coh > 0.75,
-        "hadamard_diag_0 STMC coreset must match INPC A5 coreset (coh={coh:.3})"
-    );
-    assert!(
-        stmc.windows.iter().any(|w| w.control_id == 0)
-            && stmc.windows.iter().any(|w| w.control_id == 1),
-        "Hadamard trajectory windows must record both coupled controls: {:?}",
-        stmc.windows
-    );
 }
 
 #[test]

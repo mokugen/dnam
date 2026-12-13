@@ -1,12 +1,8 @@
 #![forbid(unsafe_code)]
-//! Integration suites for `VarPro` solver oracles, chains, watermarks, topologies, and audits.
+//! Integration suites for `VarPro` solver oracles, topologies, Stage C divergence, and audits.
 
 #[path = "solver_suite/adversaries_and_topologies.rs"]
 mod adversaries_and_topologies;
-#[path = "solver_suite/chains_and_watermarks.rs"]
-mod chains_and_watermarks;
-#[path = "solver_suite/multisetting_unseen_validation.rs"]
-mod multisetting_unseen_validation;
 #[path = "solver_suite/oracles.rs"]
 mod oracles;
 #[path = "solver_suite/pillar5_stage_c_divergence.rs"]

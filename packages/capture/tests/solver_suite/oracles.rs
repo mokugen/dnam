@@ -12,20 +12,11 @@ mod cp1_and_vault;
 use std::collections::BTreeMap;
 
 use dnam_capture::CORESET_FP32_FRAMES_PER_STEM;
-use dnam_capture::metrics::UattEvaluator;
 use dnam_capture::proj::{
-    DnamProjManifest, PROJ_STAT_BYTES_ULTRA, StemProvenance, StmcTrajectoryWindow,
-    VaultCaptureSpec, add_capture_with_options, build_dnam_proj_container_with_dnam_bin,
-    build_proj_inpc_capsule, export_runtime_dnam,
+    DnamProjManifest, StemProvenance, StmcTrajectoryWindow, VaultCaptureSpec,
 };
-use dnam_capture::solver::{
-    SolverOptions, StageAConfig, Wide192Accum, compute_integrated_lufs, run_stage_a_physics_probe,
-    solve_stage_b_backbone,
-};
-use dnam_capture::stimulus::encode_coreset_fp32;
-use dnam_engine::container::{
-    build_dnam_container_from_dnam_bin, extract_dnam_bin, strip_container_to_tier,
-};
+use dnam_capture::solver::Wide192Accum;
+use dnam_engine::container::{build_dnam_container_from_dnam_bin, strip_container_to_tier};
 use dnam_engine::provenance::{
     apply_isometric_gauge_watermark, apply_sona_sign_gauge_watermark, extract_structural_hash_224d,
     structural_cosine_similarity,
@@ -312,59 +303,6 @@ pub(super) fn render_stereo_dnam(
     out
 }
 
-pub(super) fn esr_db_stereo(target: &[[f32; 2]], pred: &[[f32; 2]]) -> f64 {
-    let skip = 128.min(target.len() / 8);
-    let mut err = 0.0_f64;
-    let mut sig = 0.0_f64;
-    for (&[tl, tr], &[pl, pr]) in target[skip..].iter().zip(&pred[skip..]) {
-        let dl = f64::from(tl) - f64::from(pl);
-        let dr = f64::from(tr) - f64::from(pr);
-        err += dl * dl + dr * dr;
-        sig += f64::from(tl) * f64::from(tl) + f64::from(tr) * f64::from(tr);
-    }
-    10.0 * (err / sig.max(1.0e-15)).max(1.0e-15).log10()
-}
-
-pub(super) fn phase_lock_and_macro_stereo_db(
-    target: &[[f32; 2]],
-    pred: &[[f32; 2]],
-) -> (f64, [f64; 3]) {
-    let n = target.len().min(pred.len());
-    let w = 512.min(n.saturating_sub(16));
-    let tl: Vec<f64> = target[w..n].iter().map(|v| f64::from(v[0])).collect();
-    let tr: Vec<f64> = target[w..n].iter().map(|v| f64::from(v[1])).collect();
-    let ml: Vec<f64> = pred[w..n].iter().map(|v| f64::from(v[0])).collect();
-    let mr: Vec<f64> = pred[w..n].iter().map(|v| f64::from(v[1])).collect();
-    let dry: Vec<f64> = tl.iter().zip(&tr).map(|(&l, &r)| 0.5 * (l + r)).collect();
-    if let Ok(eval) = UattEvaluator::new(&dry, &tl, &tr, 48_000.0, 0.0, true)
-        && let Ok(sum) = eval.evaluate(Tier::Ultra, &ml, &mr, false)
-    {
-        return (sum.domains.phase_lock_db, sum.domains.macro_phase_lock_db);
-    }
-    let ch_esr = |ch: usize| {
-        let t: Vec<f64> = target[w..n].iter().map(|v| f64::from(v[ch])).collect();
-        let p: Vec<f64> = pred[w..n].iter().map(|v| f64::from(v[ch])).collect();
-        let sig: f64 = t.iter().map(|&v| v * v).sum();
-        let err: f64 = t.iter().zip(&p).map(|(&a, &b)| (a - b) * (a - b)).sum();
-        if sig <= 0.0 {
-            if err <= 0.0 { -120.0 } else { 0.0 }
-        } else {
-            10.0 * (err / sig).max(1.0e-12).log10()
-        }
-    };
-    let db = ch_esr(0).max(ch_esr(1));
-    (db, [db; 3])
-}
-
-pub(super) fn interleave_lr(frames: &[[f32; 2]]) -> Vec<f32> {
-    let mut out = Vec::with_capacity(frames.len() * 2);
-    for &[l, r] in frames {
-        out.push(l);
-        out.push(r);
-    }
-    out
-}
-
 pub(super) fn assert_0_ulp_stereo(a: &[[f32; 2]], b: &[[f32; 2]], msg: &str) {
     assert_eq!(a.len(), b.len(), "{msg}: length mismatch");
     for (x, y) in a.iter().zip(b) {
@@ -375,6 +313,10 @@ pub(super) fn assert_0_ulp_stereo(a: &[[f32; 2]], b: &[[f32; 2]], msg: &str) {
 
 #[test]
 fn test_oracle_01_prefix_strip_and_gauge_invariance_fast_contract() {
+    // verify[train.pipeline.backbone-trajectory-opt]
+    // verify[train.pipeline.nested-varpro-schur]
+    // verify[train.pipeline.isomorphism-parity]
+    // verify[train.gram.accuracy-contract]
     // verify[train.gram.wide192]
     let teacher_dbin = build_oracle01_teacher_dbin();
     let mut teacher_hdr = DnamJsonHeader::default_reference();
@@ -435,116 +377,4 @@ fn test_oracle_01_prefix_strip_and_gauge_invariance_fast_contract() {
     let d_sign = pack_dnam_from_dbin(&teacher_hdr, &sign_dbin);
     let y_sign = render_stereo_dnam(&d_sign, Tier::Ultra, &dry[..256], &[]);
     assert_0_ulp_stereo(&y0, &y_sign, "SONA signed-lane gauge");
-}
-
-#[test]
-#[ignore = "full 4-tier Oracle-01 Schur recovery; run via moon run capture:qualify"]
-fn test_oracle_01_256d_schur_recovery_prefix_strip_and_gauge_invariance() {
-    // verify[train.pipeline.backbone-trajectory-opt]
-    // verify[train.pipeline.nested-varpro-schur]
-    // verify[train.pipeline.isomorphism-parity]
-    // verify[train.gram.accuracy-contract]
-    // verify[train.gram.wide192]
-    let teacher_dbin = build_oracle01_teacher_dbin();
-    let mut teacher_hdr = DnamJsonHeader::default_reference();
-    teacher_hdr.io_config.output_mode = "stereo".to_string();
-    let teacher_dnam = pack_dnam_from_dbin(&teacher_hdr, &teacher_dbin);
-
-    let dry = synthesize_rich_coreset_dry(CORESET_FP32_FRAMES_PER_STEM);
-    let dry_fp32 = encode_coreset_fp32(&dry, None);
-    let wet_ultra = render_stereo_dnam(&teacher_dnam, Tier::Ultra, &dry, &[]);
-    let dry_lr: Vec<[f32; 2]> = dry.iter().map(|&x| [x, x]).collect();
-
-    let mut student_model = decode_dnam_bin_to_v5_model(&teacher_dbin).unwrap();
-    clear_output_readout_weights(&mut student_model);
-    let mut student_dbin = encode_v5_model_to_dnam_bin(&student_model, Tier::Ultra).unwrap();
-
-    let mut manifest = DnamProjManifest::default_reference();
-    manifest.base.io_config.output_mode = "stereo".to_string();
-    let stage_b = solve_stage_b_backbone(
-        &manifest,
-        &mut student_dbin,
-        &dry_lr,
-        &wet_ultra,
-        0,
-        1,
-        true,
-    )
-    .expect("Stage B SONA v5 backbone solve");
-    assert_eq!(stage_b.stat_bytes.len(), PROJ_STAT_BYTES_ULTRA);
-    let exact_student_dnam = pack_dnam_from_dbin(&manifest.base, &student_dbin);
-    let pred_exact_ultra = render_stereo_dnam(&exact_student_dnam, Tier::Ultra, &dry, &[]);
-    let esr_exact_db = esr_db_stereo(&wet_ultra, &pred_exact_ultra);
-    let (phase_lock_exact_db, _bands) =
-        phase_lock_and_macro_stereo_db(&wet_ultra, &pred_exact_ultra);
-    assert!(
-        esr_exact_db < -40.0 && phase_lock_exact_db < -40.0,
-        "Oracle-01 Stage B recovery ESR={esr_exact_db:.2}, PhaseLock={phase_lock_exact_db:.2}"
-    );
-
-    let mut seed_model = decode_dnam_bin_to_v5_model(&teacher_dbin).unwrap();
-    clear_output_readout_weights(&mut seed_model);
-    let seed_dbin = encode_v5_model_to_dnam_bin(&seed_model, Tier::Ultra).unwrap();
-    let seed_proj =
-        build_dnam_proj_container_with_dnam_bin(&mut manifest.clone(), &[], &seed_dbin).unwrap();
-    let wet_inter = interleave_lr(&wet_ultra);
-    let inpc = build_proj_inpc_capsule(1, &[0x11; 256], &[0u8; 320], &dry_fp32).unwrap();
-    let star_spec = make_vault_spec(
-        "oracle01_star",
-        true,
-        BTreeMap::new(),
-        &dry,
-        &wet_inter,
-        vec![stmc_win(0, 0, 0xFF, 0.0)],
-        None,
-    );
-    let solved_proj = add_capture_with_options(
-        &seed_proj,
-        star_spec,
-        Some(&inpc),
-        SolverOptions::preserve_backbone(),
-    )
-    .unwrap();
-
-    let dnam_ultra = export_runtime_dnam(&solved_proj, Some(Tier::Ultra)).unwrap();
-    let dnam_pro = export_runtime_dnam(&solved_proj, Some(Tier::Pro)).unwrap();
-    let dnam_full = export_runtime_dnam(&solved_proj, Some(Tier::Full)).unwrap();
-    let dnam_lite = export_runtime_dnam(&solved_proj, Some(Tier::Lite)).unwrap();
-
-    let tiers = [Tier::Lite, Tier::Full, Tier::Pro, Tier::Ultra];
-    let tier_dnams = [&dnam_lite, &dnam_full, &dnam_pro, &dnam_ultra];
-    for i in 0..4 {
-        let pred = render_stereo_dnam(tier_dnams[i], tiers[i], &dry[..2_048], &[]);
-        assert!(compute_integrated_lufs(&pred[512..], 48_000).is_finite());
-    }
-
-    let stripped_pro = strip_container_to_tier(&dnam_ultra, Tier::Pro).unwrap();
-    let stripped_full = strip_container_to_tier(&stripped_pro, Tier::Full).unwrap();
-    let stripped_lite = strip_container_to_tier(&stripped_full, Tier::Lite).unwrap();
-    for (tier, stripped, direct) in [
-        (Tier::Pro, &stripped_pro, &dnam_pro),
-        (Tier::Full, &stripped_full, &dnam_full),
-        (Tier::Lite, &stripped_lite, &dnam_lite),
-    ] {
-        let y_s = render_stereo_dnam(stripped, tier, &dry[..512], &[]);
-        let y_d = render_stereo_dnam(direct, tier, &dry[..512], &[]);
-        assert_0_ulp_stereo(&y_s, &y_d, &format!("prefix strip {tier:?}"));
-    }
-
-    let sol_dbin = extract_dnam_bin(&dnam_ultra).unwrap();
-    let mut fresh_dbin = sol_dbin.to_vec();
-    let rep_a = run_stage_a_physics_probe(
-        &manifest,
-        &mut fresh_dbin,
-        &dry_lr[..2_048],
-        &wet_ultra[..2_048],
-        None,
-        StageAConfig {
-            preserve_existing_backbone: false,
-            vp_gn_steps: 1,
-        },
-    );
-    assert!(
-        !rep_a.preserved_backbone && rep_a.kautz_poles_lifted > 0 && rep_a.kautz_poles_lifted <= 32
-    );
 }

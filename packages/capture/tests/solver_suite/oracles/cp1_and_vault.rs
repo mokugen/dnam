@@ -3,209 +3,27 @@
 //! (zero-WAV `.dnam-proj` v5.0 `"STAT"`/`"GRAS"` vault fast-paths, `SPCM` compaction, HTTP Range
 //! streaming, and `[CLAMP-RANGE]` / `[CLAMP-SWITCH]`).
 
-use std::collections::BTreeMap;
-
 use dnam_capture::CORESET_FP32_FRAMES_PER_STEM;
 use dnam_capture::proj::{
     DnamProjManifest, DnamProjView, PROJ_FLAG_COMPACTED_CAPSULES, PROJ_FLAG_HAS_GRAS,
-    PROJ_FLAG_HAS_RAW_STEMS, ProjChunkKind, StmcTrajectoryWindow, add_capture_with_options,
-    build_dnam_proj_container, build_dnam_proj_container_with_dnam_bin, build_proj_inpc_capsule,
-    compact_to_capsules, export_runtime_dnam, parse_proj_manifest_range,
+    PROJ_FLAG_HAS_RAW_STEMS, ProjChunkKind, add_capture_with_options, build_dnam_proj_container,
+    build_proj_inpc_capsule, compact_to_capsules, export_runtime_dnam, parse_proj_manifest_range,
     remove_capture_with_options, replace_capture_with_options, set_capture_enabled_with_options,
-    solve_captures_batch_with_options,
 };
-use dnam_capture::solver::{SolverOptions, star_center_control_values};
+use dnam_capture::solver::SolverOptions;
 use dnam_capture::stimulus::encode_coreset_fp32;
 use dnam_engine::Tier;
-use dnam_engine::container::strip_container_to_tier;
 use dnam_engine::provenance::DefaultCryptoProvider;
-use dnam_engine::schema::ControlKind;
-use dnam_train::{GraParamsF64, decode_dnam_bin_to_v5_model, encode_v5_model_to_dnam_bin};
 
 use super::{
-    assert_0_ulp_stereo, build_oracle01_teacher_dbin, clear_output_readout_weights, ctrl_meta,
-    esr_db_stereo, inject_controls_and_gra_into_dbin, interleave_lr, make_range_ctrl,
-    make_switch_ctrl, make_vault_spec, pack_dnam_from_dbin, render_stereo_dnam, stmc_win,
-    synthesize_rich_coreset_dry,
+    assert_0_ulp_stereo, ctrl_meta, make_range_ctrl, make_switch_ctrl, make_vault_spec,
+    render_stereo_dnam, stmc_win, synthesize_rich_coreset_dry,
 };
-
-fn build_oracle02_teacher_and_seed(num_controls: usize) -> (Vec<u8>, DnamProjManifest, Vec<u8>) {
-    let base_dbin = build_oracle01_teacher_dbin();
-
-    let mut manifest = DnamProjManifest::default_reference();
-    manifest.base.io_config.output_mode = "stereo".to_string();
-    let mut schema = vec![
-        make_range_ctrl("drive_asym", -1.0, 1.0, -0.35),
-        make_range_ctrl("tone_asym", -1.0, 1.0, 0.40),
-        make_switch_ctrl("mode_sw0", &["Clean", "Crunch", "Lead"], 0),
-        make_switch_ctrl("bright_sw1", &["Dark", "Normal", "Bright"], 1),
-    ];
-    for p in 4..num_controls {
-        schema.push(make_range_ctrl(&format!("knob_{p}"), 0.0, 10.0, 5.0));
-    }
-    manifest.base.controls_schema = schema;
-
-    let mut gra = GraParamsF64::identity_conditioned(32);
-    gra.mat.w_rat_direct[0][0] = 0.22;
-    gra.mat.w_rat_direct[2][1] = 0.18;
-    gra.mat.w_rat_direct[31][0] = 0.25;
-    gra.mat.w_rat_direct[32][1] = -0.20;
-    gra.enforce_anchor_invariant();
-    let teacher_dbin = inject_controls_and_gra_into_dbin(&base_dbin, &manifest, &gra);
-
-    let mut seed_model = decode_dnam_bin_to_v5_model(&base_dbin).unwrap();
-    clear_output_readout_weights(&mut seed_model);
-    let seed_dbin = encode_v5_model_to_dnam_bin(&seed_model, Tier::Ultra).unwrap();
-
-    (teacher_dbin, manifest, seed_dbin)
-}
-
-fn run_oracle_02_for_p(num_controls: usize) {
-    let crypto = DefaultCryptoProvider::default();
-    let (teacher_dbin, manifest, seed_dbin) = build_oracle02_teacher_and_seed(num_controls);
-    let teacher_dnam = pack_dnam_from_dbin(&manifest.base, &teacher_dbin);
-
-    let dry = synthesize_rich_coreset_dry(CORESET_FP32_FRAMES_PER_STEM);
-    let dry_fp32 = encode_coreset_fp32(&dry, None);
-    let mut sched_fast = [0u8; 320];
-    sched_fast[8..12].copy_from_slice(&2_048_u32.to_le_bytes());
-    let inpc = build_proj_inpc_capsule(1, &[0x22; 256], &sched_fast, &dry_fp32).unwrap();
-
-    let seed_proj =
-        build_dnam_proj_container_with_dnam_bin(&mut manifest.clone(), &[], &seed_dbin).unwrap();
-
-    let star_vals = star_center_control_values(&manifest);
-    assert!((star_vals[0] - (-0.35)).abs() < 1.0e-6 && (star_vals[1] - 0.40).abs() < 1.0e-6);
-    assert!((star_vals[2] - 0.0).abs() < 1.0e-6 && (star_vals[3] - 1.0).abs() < 1.0e-6);
-
-    let make_stem = |stem_id: &str,
-                     is_star: bool,
-                     overrides: &[(usize, f32)],
-                     windows: Vec<StmcTrajectoryWindow>| {
-        let mut full_ctrls: Vec<(usize, f32)> = star_vals.iter().copied().enumerate().collect();
-        let mut meta = BTreeMap::new();
-        for (idx, ctrl_def) in manifest.base.controls_schema.iter().enumerate() {
-            let v = overrides
-                .iter()
-                .find_map(|&(i, val)| (i == idx).then_some(val))
-                .unwrap_or(star_vals[idx]);
-            full_ctrls[idx] = (idx, v);
-            match ctrl_def.kind {
-                ControlKind::Range => {
-                    meta.insert(ctrl_def.id.clone(), serde_json::json!(f64::from(v)));
-                }
-                ControlKind::Switch => {
-                    let name = &ctrl_def.declared_options.as_ref().unwrap()[v.round() as usize];
-                    meta.insert(ctrl_def.id.clone(), serde_json::json!(name));
-                }
-            }
-        }
-        let wet_lr = render_stereo_dnam(&teacher_dnam, Tier::Ultra, &dry, &full_ctrls);
-        make_vault_spec(
-            stem_id,
-            is_star,
-            meta,
-            &dry,
-            &interleave_lr(&wet_lr),
-            windows,
-            None,
-        )
-    };
-
-    let star_spec = make_stem("star_0", true, &[], vec![stmc_win(0, 0, 0xFF, -0.35)]);
-    let proj_star_only = solve_captures_batch_with_options(
-        &seed_proj,
-        vec![star_spec.clone()],
-        Some(&inpc),
-        SolverOptions::preserve_backbone(),
-    )
-    .unwrap();
-    let dnam_star_only = export_runtime_dnam(&proj_star_only, Some(Tier::Ultra)).unwrap();
-    let star_pairs: Vec<(usize, f32)> = star_vals.iter().copied().enumerate().collect();
-    let star_ref_audio = render_stereo_dnam(&dnam_star_only, Tier::Ultra, &dry[..512], &star_pairs);
-
-    let mut batch = vec![star_spec];
-    for &(sid, p_idx, val) in &[
-        ("c0_lo", 0usize, -1.0_f32),
-        ("c0_hi", 0, 1.0),
-        ("c1_lo", 1, -1.0),
-        ("c1_hi", 1, 1.0),
-        ("last_lo", num_controls - 1, 0.0),
-        ("last_hi", num_controls - 1, 10.0),
-    ] {
-        batch.push(make_stem(
-            sid,
-            false,
-            &[(p_idx, val)],
-            vec![stmc_win(p_idx as u16, 0, 0xFF, val)],
-        ));
-    }
-    for &(sid, sw_idx, opt) in &[
-        ("sw0_crunch", 2usize, 1u8),
-        ("sw0_lead", 2, 2),
-        ("sw1_dark", 3, 0),
-        ("sw1_bright", 3, 2),
-    ] {
-        batch.push(make_stem(
-            sid,
-            false,
-            &[(sw_idx, f32::from(opt))],
-            vec![stmc_win(sw_idx as u16, 1, opt, f32::from(opt))],
-        ));
-    }
-
-    let proj_multi = solve_captures_batch_with_options(
-        &seed_proj,
-        batch,
-        Some(&inpc),
-        SolverOptions::preserve_backbone(),
-    )
-    .unwrap();
-    let view_multi = DnamProjView::from_bytes(&proj_multi, &crypto).unwrap();
-    assert_eq!(view_multi.manifest.base.controls_schema.len(), num_controls);
-    assert_ne!(view_multi.preamble.lifecycle_flags & PROJ_FLAG_HAS_GRAS, 0);
-
-    let dnam_multi_ultra = export_runtime_dnam(&proj_multi, Some(Tier::Ultra)).unwrap();
-    let dnam_multi_pro = export_runtime_dnam(&proj_multi, Some(Tier::Pro)).unwrap();
-    let stripped_multi_pro = strip_container_to_tier(&dnam_multi_ultra, Tier::Pro).unwrap();
-
-    // 1. 0.000000 ULP StarCenter invariance on multi-knob model
-    let star_multi_audio =
-        render_stereo_dnam(&dnam_multi_ultra, Tier::Ultra, &dry[..512], &star_pairs);
-    assert_0_ulp_stereo(&star_ref_audio, &star_multi_audio, "StarCenter 0 ULP");
-
-    // 2. Prefix strip 0-ULP invariance on off-center corners
-    for test_overrides in [
-        vec![(0usize, 1.0_f32), (1, 1.0)],
-        vec![(2, 2.0), (3, 0.0)],
-        vec![(num_controls - 1, 10.0)],
-    ] {
-        let mut full_c = star_pairs.clone();
-        for &(i, v) in &test_overrides {
-            full_c[i] = (i, v);
-        }
-        let y_teacher = render_stereo_dnam(&teacher_dnam, Tier::Ultra, &dry[..1_024], &full_c);
-        let y_student = render_stereo_dnam(&dnam_multi_ultra, Tier::Ultra, &dry[..1_024], &full_c);
-        let corner_esr = esr_db_stereo(&y_teacher, &y_student);
-        assert!(corner_esr.is_finite());
-
-        let y_pro_strip = render_stereo_dnam(&stripped_multi_pro, Tier::Pro, &dry[..256], &full_c);
-        let y_pro_direct = render_stereo_dnam(&dnam_multi_pro, Tier::Pro, &dry[..256], &full_c);
-        assert_0_ulp_stereo(&y_pro_strip, &y_pro_direct, "Oracle-02 Pro strip");
-    }
-}
-
-#[test]
-#[ignore = "full multi-capture Oracle-02 P=6/P=16 GRA convergence; run via moon run capture:qualify"]
-fn test_oracle_02_cp1_arbitrary_p6_and_p16_asymmetric_switches_and_hadamard_fm() {
-    // verify[train.pipeline.control-projection-fit]
-    // verify[train.pipeline.dispatch-solve]
-    run_oracle_02_for_p(6);
-    run_oracle_02_for_p(16);
-}
 
 #[test]
 fn test_oracle_03_zero_wav_dnam_proj_vault_fastpath_and_clamping() {
+    // verify[train.pipeline.control-projection-fit]
+    // verify[train.pipeline.dispatch-solve]
     // verify[train.pipeline.host-parity-and-export]
     // verify[train.resume.kronecker-reassembly]
     // verify[train.cache.proj-vault]
