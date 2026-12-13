@@ -12,7 +12,7 @@ mod calibration_fixture;
 use core::mem::{align_of, size_of};
 
 use arena_builder::{
-    build_creator_dau1_container_from_dnam_bin, build_dnam_bin_from_header_wires,
+    build_creator_dau2_container_from_dnam_bin, build_dnam_bin_from_header_wires,
     build_populated_sona_container, build_sona_container_from_header_options,
     build_sona_extended_container, build_sona_header, build_sona_wires,
 };
@@ -418,7 +418,7 @@ fn test_sona_constructors_calibration_roles_cext_isomorphism_and_dau1() {
     eng_c.process_block(&[0.3; 32], &[-0.3; 32], &mut cl, &mut cr);
     assert!(ncl.iter().zip(cl.iter()).any(|(a, b)| (a - b).abs() > 1e-6));
 
-    // Stage II 128-lane SONA v5.0 sign-flip 0-ULP invariance + DAU1 signing with dbin_prefix
+    // Stage II 128-lane SONA v5.0 sign-flip 0-ULP invariance + DAU2 signing with dbin_prefix
     let view_master = DnamBinView::parse(&dbin).unwrap();
     let master_arena = &dbin[view_master.header.arena0_offset.get() as usize..];
     let mut gauged = master_arena.to_vec();
@@ -432,7 +432,7 @@ fn test_sona_constructors_calibration_roles_cext_isomorphism_and_dau1() {
     {
         let creator_seed = [0x42u8; 32];
         let (signed_v3, _, _) =
-            build_creator_dau1_container_from_dnam_bin(&header, &dbin, &creator_seed, true);
+            build_creator_dau2_container_from_dnam_bin(&header, &dbin, &creator_seed, true);
         let eng_signed =
             DnamEngine::<ScalarBackend>::from_bytes(&signed_v3, Tier::Full, 48_000).unwrap();
         assert!(matches!(

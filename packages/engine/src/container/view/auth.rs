@@ -1,4 +1,4 @@
-//! Container protection profile resolution, `DAU1` two-certificate verification,
+//! Container protection profile resolution, `DAU2` two-certificate verification,
 //! and incremental arena prefix `CRC32C` verification.
 
 use alloc::string::ToString;
@@ -74,20 +74,20 @@ pub(super) fn verify_dau1_or_legacy_provenance<C: CryptoProvider>(
     let retained_tier = ctx.retained_tier;
     let plain_bytes = ctx.plain_bytes;
 
-    if !(auth_slice.starts_with(b"DAU1") || layout.auth_kind > 0) {
+    if !(auth_slice.starts_with(b"DAU2") || layout.auth_kind > 0) {
         return verify_container_provenance(header, preamble_has_signatures, plain_bytes, crypto);
     }
 
     if layout.protection_profile != 0 {
         return Err(DnamError::CryptoVerificationFailed(
-            "DAU1 authentication envelope is only permitted for protection_profile == 0",
+            "DAU2 authentication envelope is only permitted for protection_profile == 0",
         ));
     }
 
-    let env = crate::provenance::Dau1Envelope::from_bytes(auth_slice)?;
+    let env = crate::provenance::Dau2Envelope::from_bytes(auth_slice)?;
     if env.auth_kind != layout.auth_kind {
         return Err(DnamError::CryptoVerificationFailed(
-            "DAU1 auth_kind mismatch with preamble",
+            "DAU2 auth_kind mismatch with preamble",
         ));
     }
     let mut shared_framing =
@@ -111,7 +111,7 @@ pub(super) fn verify_dau1_or_legacy_provenance<C: CryptoProvider>(
             plain_bytes
                 .get(rel_start..rel_end)
                 .ok_or(DnamError::CryptoVerificationFailed(
-                    "DAU1 tier prefix exceeds plaintext arena",
+                    "DAU2 tier prefix exceeds plaintext arena",
                 ))?;
         tier_slices_vec.push(tier_slice);
         prev_t = end_t;
@@ -119,7 +119,7 @@ pub(super) fn verify_dau1_or_legacy_provenance<C: CryptoProvider>(
     if env.auth_kind == 0 {
         if env.creator_max_tier != layout.maximum_tier {
             return Err(DnamError::CryptoVerificationFailed(
-                "DAU1 creator_max_tier mismatch with preamble",
+                "DAU2 creator_max_tier mismatch with preamble",
             ));
         }
         let prefixes = crate::provenance::compute_plaintext_prefixes_v1(
@@ -131,52 +131,61 @@ pub(super) fn verify_dau1_or_legacy_provenance<C: CryptoProvider>(
         for (t_idx, pfx) in prefixes.iter().enumerate() {
             if env.master_prefixes.get(t_idx) != Some(pfx) {
                 return Err(DnamError::CryptoVerificationFailed(
-                    "DAU1 master tier prefix digest mismatch",
+                    "DAU2 master tier prefix digest mismatch",
                 ));
             }
         }
     }
-    let creator_manifest = crate::provenance::build_creator_manifest_v1(
+    let creator_manifest = crate::provenance::build_creator_manifest_v2(
+        env.creator_sig_suite_id,
         &env.creator_pubkey,
         &hdr_sha,
         &env.master_prefixes,
     )?;
-    crypto.ed25519_verify(
+    crypto.verify_signature(
+        env.creator_sig_suite_id,
         &env.creator_pubkey,
         &creator_manifest,
         &env.creator_signature,
     )?;
     if env.auth_kind == 1 {
-        let m_pub = env
-            .marketplace_pubkey
+        let b_suite = env
+            .buyer_sig_suite_id
             .ok_or(DnamError::CryptoVerificationFailed(
-                "missing DAU1 marketplace_pubkey",
+                "missing DAU2 buyer_sig_suite_id",
             ))?;
+        let m_pub =
+            env.marketplace_pubkey
+                .as_deref()
+                .ok_or(DnamError::CryptoVerificationFailed(
+                    "missing DAU2 marketplace_pubkey",
+                ))?;
         let pinned_mp = crypto
             .marketplace_pubkey()
             .ok_or(DnamError::CryptoVerificationFailed(
-                "trusted marketplace_pubkey required to verify auth_kind=1 DAU1 container",
+                "trusted marketplace_pubkey required to verify auth_kind=1 DAU2 container",
             ))?;
-        if &m_pub != pinned_mp {
+        if m_pub != pinned_mp {
             return Err(DnamError::CryptoVerificationFailed(
-                "DAU1 marketplace_pubkey mismatch against pinned trusted marketplace key",
+                "DAU2 marketplace_pubkey mismatch against pinned trusted marketplace key",
             ));
         }
         let b_max = env
             .buyer_max_tier
             .ok_or(DnamError::CryptoVerificationFailed(
-                "missing DAU1 buyer_max_tier",
+                "missing DAU2 buyer_max_tier",
             ))?;
         if b_max != layout.maximum_tier || b_max > env.creator_max_tier {
             return Err(DnamError::CryptoVerificationFailed(
-                "DAU1 buyer_max_tier mismatch with preamble or creator_max_tier",
+                "DAU2 buyer_max_tier mismatch with preamble or creator_max_tier",
             ));
         }
-        let m_sig = env
-            .marketplace_signature
-            .ok_or(DnamError::CryptoVerificationFailed(
-                "missing DAU1 marketplace_signature",
-            ))?;
+        let m_sig =
+            env.marketplace_signature
+                .as_deref()
+                .ok_or(DnamError::CryptoVerificationFailed(
+                    "missing DAU2 marketplace_signature",
+                ))?;
         let buyer_prefixes = crate::provenance::compute_plaintext_prefixes_v1(
             b"DNAM-BUYER-PREFIX-V1",
             &hdr_sha,
@@ -186,7 +195,7 @@ pub(super) fn verify_dau1_or_legacy_provenance<C: CryptoProvider>(
         for (t_idx, bpfx) in buyer_prefixes.iter().enumerate() {
             if env.buyer_prefixes.get(t_idx) != Some(bpfx) {
                 return Err(DnamError::CryptoVerificationFailed(
-                    "DAU1 buyer tier prefix digest mismatch",
+                    "DAU2 buyer tier prefix digest mismatch",
                 ));
             }
         }
@@ -195,8 +204,9 @@ pub(super) fn verify_dau1_or_legacy_provenance<C: CryptoProvider>(
             &env.creator_signature,
         );
         let policy_sha = crate::provenance::compute_license_policy_sha256(&env.policy_bytes);
-        let buyer_receipt = crate::provenance::build_buyer_receipt_v1(
-            &m_pub,
+        let buyer_receipt = crate::provenance::build_buyer_receipt_v2(
+            b_suite,
+            m_pub,
             &creator_signed_sha,
             &policy_sha,
             layout.protection_profile,
@@ -204,17 +214,18 @@ pub(super) fn verify_dau1_or_legacy_provenance<C: CryptoProvider>(
             None,
             &[],
         )?;
-        crypto.ed25519_verify(&m_pub, &buyer_receipt, &m_sig)?;
+        crypto.verify_signature(b_suite, m_pub, &buyer_receipt, m_sig)?;
         Ok(VerificationStatus::MarketplaceVerified {
             signer_id: header.metadata.author.clone().unwrap_or_default(),
             marketplace_id: alloc::string::String::from("dnam-marketplace"),
-            license_id: alloc::string::String::from("dau1"),
+            license_id: alloc::string::String::from("dau2"),
             license_tier: Tier::from_u8(b_max).as_str().to_string(),
         })
     } else {
         Ok(VerificationStatus::CreatorVerified {
             signer_id: header.metadata.author.clone().unwrap_or_default(),
-            pubkey_ed25519: env.creator_pubkey,
+            sig_suite_id: env.creator_sig_suite_id,
+            pubkey: env.creator_pubkey,
         })
     }
 }
@@ -356,7 +367,8 @@ mod tests {
         #[cfg(feature = "crypto")]
         {
             use crate::provenance::{
-                Dau1Envelope, RustCryptoProvider, build_creator_manifest_v1,
+                COMPOSITE_SIG_BYTES, Dau2Envelope, RustCryptoProvider,
+                SUITE_SIG_MLDSA87_ECDSA_P384_SHA384, build_creator_manifest_v2,
                 compute_plaintext_prefixes_v1, sha256_digest,
             };
 
@@ -378,17 +390,25 @@ mod tests {
             )
             .unwrap();
             let creator_seed = [9u8; 32];
-            let creator_pk = RustCryptoProvider::ed25519_pubkey_from_seed(&creator_seed);
-            let creator_manifest =
-                build_creator_manifest_v1(&creator_pk, &hdr_sha, &master_pfx).unwrap();
-            let creator_sig = RustCryptoProvider::ed25519_sign(&creator_seed, &creator_manifest);
+            let creator_pk = RustCryptoProvider::composite_pubkey_from_seed(&creator_seed).unwrap();
+            let creator_manifest = build_creator_manifest_v2(
+                SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+                &creator_pk,
+                &hdr_sha,
+                &master_pfx,
+            )
+            .unwrap();
+            let creator_sig =
+                RustCryptoProvider::composite_sign(&creator_seed, &creator_manifest).unwrap();
 
-            let env_creator = Dau1Envelope {
+            let env_creator = Dau2Envelope {
+                creator_sig_suite_id: SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
                 auth_kind: 0,
                 creator_pubkey: creator_pk,
                 creator_max_tier: 0,
                 master_prefixes: master_pfx.clone(),
                 creator_signature: creator_sig,
+                buyer_sig_suite_id: None,
                 marketplace_pubkey: None,
                 policy_bytes: alloc::vec![],
                 buyer_max_tier: None,
@@ -454,13 +474,14 @@ mod tests {
 
             // Valid auth_kind == 1 envelope, trigger buyer_max_tier & buyer_prefix mismatches
             let mkt_seed = [10u8; 32];
-            let mkt_pk = RustCryptoProvider::ed25519_pubkey_from_seed(&mkt_seed);
+            let mkt_pk = RustCryptoProvider::composite_pubkey_from_seed(&mkt_seed).unwrap();
             let mut env_buyer = env_creator;
             env_buyer.auth_kind = 1;
+            env_buyer.buyer_sig_suite_id = Some(SUITE_SIG_MLDSA87_ECDSA_P384_SHA384);
             env_buyer.marketplace_pubkey = Some(mkt_pk);
             env_buyer.buyer_max_tier = Some(0);
             env_buyer.buyer_prefixes = alloc::vec![[0xAA; 32]]; // mismatched digest
-            env_buyer.marketplace_signature = Some([0u8; 64]);
+            env_buyer.marketplace_signature = Some(alloc::vec![0u8; COMPOSITE_SIG_BYTES]);
             let env_buyer_bytes = env_buyer.to_bytes().unwrap();
 
             layout.auth_kind = 1;
@@ -551,7 +572,8 @@ mod tests {
         #[cfg(feature = "crypto")]
         {
             use crate::provenance::{
-                Dau1Envelope, RustCryptoProvider, build_creator_manifest_v1,
+                COMPOSITE_SIG_BYTES, COMPOSITE_SIG_PUBKEY_BYTES, Dau2Envelope, RustCryptoProvider,
+                SUITE_SIG_MLDSA87_ECDSA_P384_SHA384, build_creator_manifest_v2,
                 compute_plaintext_prefixes_v1, sha256_digest,
             };
 
@@ -573,22 +595,30 @@ mod tests {
             )
             .unwrap();
             let creator_seed = [9u8; 32];
-            let creator_pk = RustCryptoProvider::ed25519_pubkey_from_seed(&creator_seed);
-            let creator_manifest =
-                build_creator_manifest_v1(&creator_pk, &hdr_sha, &master_pfx).unwrap();
-            let creator_sig = RustCryptoProvider::ed25519_sign(&creator_seed, &creator_manifest);
-            let mkt_pk = RustCryptoProvider::ed25519_pubkey_from_seed(&[10u8; 32]);
-            let env_buyer = Dau1Envelope {
+            let creator_pk = RustCryptoProvider::composite_pubkey_from_seed(&creator_seed).unwrap();
+            let creator_manifest = build_creator_manifest_v2(
+                SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+                &creator_pk,
+                &hdr_sha,
+                &master_pfx,
+            )
+            .unwrap();
+            let creator_sig =
+                RustCryptoProvider::composite_sign(&creator_seed, &creator_manifest).unwrap();
+            let mkt_pk = RustCryptoProvider::composite_pubkey_from_seed(&[10u8; 32]).unwrap();
+            let env_buyer = Dau2Envelope {
+                creator_sig_suite_id: SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
                 auth_kind: 1,
                 creator_pubkey: creator_pk,
                 creator_max_tier: 0,
                 master_prefixes: master_pfx,
                 creator_signature: creator_sig,
-                marketplace_pubkey: Some(mkt_pk),
+                buyer_sig_suite_id: Some(SUITE_SIG_MLDSA87_ECDSA_P384_SHA384),
+                marketplace_pubkey: Some(mkt_pk.clone()),
                 policy_bytes: alloc::vec![],
                 buyer_max_tier: Some(0),
                 buyer_prefixes: alloc::vec![[0xAA; 32]],
-                marketplace_signature: Some([0u8; 64]),
+                marketplace_signature: Some(alloc::vec![0u8; COMPOSITE_SIG_BYTES]),
             };
             let env_bytes = env_buyer.to_bytes().unwrap();
             let mut layout = V4ContainerLayout {
@@ -607,7 +637,8 @@ mod tests {
                 mutable_extent: (320, 32),
             };
 
-            let wrong_crypto = RustCryptoProvider::new().with_marketplace_pubkey([0xBB; 32]);
+            let wrong_crypto = RustCryptoProvider::new()
+                .with_marketplace_pubkey(alloc::vec![0xBB; COMPOSITE_SIG_PUBKEY_BYTES]);
             assert!(
                 verify_dau1_or_legacy_provenance(
                     &Dau1VerifyContext {
@@ -664,5 +695,128 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[cfg(feature = "crypto")]
+    #[test]
+    fn test_dau2_auth_kind_1_pinned_marketplace_key_and_mono_flag() {
+        use crate::container::ARENA_OFFSET_LITE_END;
+        use crate::container::wire::build_v4_open_dnam_container;
+        use crate::provenance::{
+            COMPOSITE_SIG_BYTES, COMPOSITE_SIG_PUBKEY_BYTES, Dau2Envelope, RustCryptoProvider,
+            SUITE_SIG_MLDSA87_ECDSA_P384_SHA384, build_buyer_receipt_v2, build_creator_manifest_v2,
+            build_plaintext_shared_v1, compute_creator_signed_manifest_sha256,
+            compute_license_policy_sha256, compute_plaintext_prefixes_v1, sha256_digest,
+        };
+
+        let build_signed = |output_mode: &str| {
+            let mut hdr = DnamJsonHeader::default_reference();
+            hdr.io_config.output_mode = output_mode.to_string();
+            let json = serde_json::to_vec(&hdr).unwrap();
+            let hdr_sha = sha256_digest(&json);
+            let t0 = [0u8; ARENA_OFFSET_LITE_END as usize];
+            let tiers: [&[u8]; 1] = [&t0];
+            let c_seed = [0x31u8; 32];
+            let m_seed = [0x42u8; 32];
+            let c_pk = RustCryptoProvider::composite_pubkey_from_seed(&c_seed).unwrap();
+            let m_pk = RustCryptoProvider::composite_pubkey_from_seed(&m_seed).unwrap();
+            let policy = b"tier=lite;offline=1".to_vec();
+            let dummy = Dau2Envelope {
+                creator_sig_suite_id: SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+                auth_kind: 1,
+                creator_pubkey: c_pk.clone(),
+                creator_max_tier: 0,
+                master_prefixes: alloc::vec![[0u8; 32]],
+                creator_signature: alloc::vec![0u8; COMPOSITE_SIG_BYTES],
+                buyer_sig_suite_id: Some(SUITE_SIG_MLDSA87_ECDSA_P384_SHA384),
+                marketplace_pubkey: Some(m_pk.clone()),
+                policy_bytes: policy.clone(),
+                buyer_max_tier: Some(0),
+                buyer_prefixes: alloc::vec![[0u8; 32]],
+                marketplace_signature: Some(alloc::vec![0u8; COMPOSITE_SIG_BYTES]),
+            }
+            .to_bytes()
+            .unwrap();
+            let probe =
+                build_v4_open_dnam_container(&json, &[0u8; 64], &dummy, &tiers, None, 1).unwrap();
+            let shared_f = build_plaintext_shared_v1(&probe[0..64], &probe[64..192], &[0u8; 64]);
+            let m_pfxs = compute_plaintext_prefixes_v1(
+                b"DNAM-MASTER-PREFIX-V1",
+                &hdr_sha,
+                &shared_f,
+                &tiers,
+            )
+            .unwrap();
+            let b_pfxs =
+                compute_plaintext_prefixes_v1(b"DNAM-BUYER-PREFIX-V1", &hdr_sha, &shared_f, &tiers)
+                    .unwrap();
+            let c_man = build_creator_manifest_v2(
+                SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+                &c_pk,
+                &hdr_sha,
+                &m_pfxs,
+            )
+            .unwrap();
+            let c_sig = RustCryptoProvider::composite_sign(&c_seed, &c_man).unwrap();
+            let c_id = compute_creator_signed_manifest_sha256(&c_man, &c_sig);
+            let pol_sha = compute_license_policy_sha256(&policy);
+            let b_rec = build_buyer_receipt_v2(
+                SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+                &m_pk,
+                &c_id,
+                &pol_sha,
+                0,
+                &b_pfxs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let m_sig = RustCryptoProvider::composite_sign(&m_seed, &b_rec).unwrap();
+            let real = Dau2Envelope {
+                creator_sig_suite_id: SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+                auth_kind: 1,
+                creator_pubkey: c_pk,
+                creator_max_tier: 0,
+                master_prefixes: m_pfxs,
+                creator_signature: c_sig,
+                buyer_sig_suite_id: Some(SUITE_SIG_MLDSA87_ECDSA_P384_SHA384),
+                marketplace_pubkey: Some(m_pk.clone()),
+                policy_bytes: policy,
+                buyer_max_tier: Some(0),
+                buyer_prefixes: b_pfxs,
+                marketplace_signature: Some(m_sig),
+            }
+            .to_bytes()
+            .unwrap();
+            let container =
+                build_v4_open_dnam_container(&json, &[0u8; 64], &real, &tiers, None, 1).unwrap();
+            (container, m_pk)
+        };
+
+        let (signed_stereo, m_pk) = build_signed("stereo");
+        let pinned_ok = RustCryptoProvider::new().with_marketplace_pubkey(m_pk);
+        let pinned_bad = RustCryptoProvider::new()
+            .with_marketplace_pubkey(alloc::vec![0x99u8; COMPOSITE_SIG_PUBKEY_BYTES]);
+        let unpinned = RustCryptoProvider::new();
+        assert!(DnamContainerView::from_bytes(&signed_stereo, &pinned_ok).is_ok());
+        assert!(matches!(
+            DnamContainerView::from_bytes(&signed_stereo, &pinned_bad),
+            Err(DnamError::CryptoVerificationFailed(_))
+        ));
+        assert!(matches!(
+            DnamContainerView::from_bytes(&signed_stereo, &unpinned),
+            Err(DnamError::CryptoVerificationFailed(_))
+        ));
+
+        let mut bad_prof = signed_stereo;
+        bad_prof[8] = 1;
+        assert!(matches!(
+            DnamContainerView::from_bytes(&bad_prof, &pinned_ok),
+            Err(DnamError::CryptoVerificationFailed(_))
+        ));
+
+        let (signed_mono, _) = build_signed("mono");
+        let mono_view = DnamContainerView::from_bytes(&signed_mono, &pinned_ok).unwrap();
+        assert!(!mono_view.preamble.is_stereo_out());
     }
 }

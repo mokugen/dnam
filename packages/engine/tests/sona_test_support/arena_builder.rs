@@ -577,24 +577,26 @@ pub fn build_hybrid_container_for_arena(
 }
 
 #[cfg(feature = "crypto")]
-pub fn build_creator_dau1_container_from_dnam_bin(
+pub fn build_creator_dau2_container_from_dnam_bin(
     header: &DnamJsonHeader,
     dbin: &[u8],
     creator_seed: &[u8; 32],
     with_dmu1_presets: bool,
-) -> (Vec<u8>, Vec<[u8; 32]>, [u8; 64]) {
+) -> (Vec<u8>, Vec<[u8; 32]>, Vec<u8>) {
     use dnam_engine::container::{
         DEFAULT_DMU1_TRAILER_CAPACITY, V4_HEADER_OFFSET, V4_PREAMBLE_SIZE, V4ContainerBuildSpec,
         build_dmu1_mutable_frame, build_v4_dnam_container_with_dbin,
         validate_v4_dnam_layout_with_max_profile,
     };
     use dnam_engine::provenance::{
-        Dau1Envelope, RustCryptoProvider, build_creator_manifest_v1,
-        build_plaintext_shared_v1_with_dbin, compute_plaintext_prefixes_v1, sha256_digest,
+        COMPOSITE_SIG_BYTES, Dau2Envelope, RustCryptoProvider, SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+        build_creator_manifest_v2, build_plaintext_shared_v1_with_dbin,
+        compute_plaintext_prefixes_v1, sha256_digest,
     };
     use dnam_vm::bin::DnamBinView;
 
-    let creator_pk = RustCryptoProvider::ed25519_pubkey_from_seed(creator_seed);
+    let creator_pk =
+        RustCryptoProvider::composite_pubkey_from_seed(creator_seed).expect("composite pk");
     let view = DnamBinView::parse(dbin).expect("valid dnam-bin");
     let arena0_off = view.header.arena0_offset.get() as usize;
     let dbin_prefix = &dbin[..arena0_off];
@@ -629,12 +631,14 @@ pub fn build_creator_dau1_container_from_dnam_bin(
         None
     };
 
-    let dummy_dau = Dau1Envelope {
+    let dummy_dau = Dau2Envelope {
+        creator_sig_suite_id: SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
         auth_kind: 0,
-        creator_pubkey: creator_pk,
+        creator_pubkey: creator_pk.clone(),
         creator_max_tier: max_t as u8,
         master_prefixes: vec![[0u8; 32]; max_t + 1],
-        creator_signature: [0u8; 64],
+        creator_signature: vec![0u8; COMPOSITE_SIG_BYTES],
+        buyer_sig_suite_id: None,
         marketplace_pubkey: None,
         policy_bytes: Vec::new(),
         buyer_max_tier: None,
@@ -652,9 +656,9 @@ pub fn build_creator_dau1_container_from_dnam_bin(
         mutable_frame_bytes: mutable_frame.as_deref(),
         auth_kind: 0,
     })
-    .expect("build creator dau1 container");
+    .expect("build creator dau2 container");
 
-    let layout = validate_v4_dnam_layout_with_max_profile(&out, 1).expect("valid dau1 layout");
+    let layout = validate_v4_dnam_layout_with_max_profile(&out, 1).expect("valid dau2 layout");
     let shared_master = build_plaintext_shared_v1_with_dbin(
         &out[..V4_PREAMBLE_SIZE],
         &out[V4_PREAMBLE_SIZE..V4_HEADER_OFFSET],
@@ -669,15 +673,21 @@ pub fn build_creator_dau1_container_from_dnam_bin(
         &tier_slices,
     )
     .expect("master prefixes");
-    let manifest = build_creator_manifest_v1(&creator_pk, &hdr_sha, &l_master).expect("manifest");
-    let sig = RustCryptoProvider::ed25519_sign(creator_seed, &manifest);
-    let signed_auth = Dau1Envelope {
+    let manifest = build_creator_manifest_v2(
+        SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+        &creator_pk,
+        &hdr_sha,
+        &l_master,
+    )
+    .expect("manifest");
+    let sig = RustCryptoProvider::composite_sign(creator_seed, &manifest).expect("composite sign");
+    let signed_auth = Dau2Envelope {
         master_prefixes: l_master.clone(),
-        creator_signature: sig,
+        creator_signature: sig.clone(),
         ..dummy_dau
     }
     .to_bytes()
-    .expect("signed dau1");
+    .expect("signed dau2");
     out[layout.auth_extent.0..layout.auth_extent.0 + signed_auth.len()]
         .copy_from_slice(&signed_auth);
     (out, l_master, sig)

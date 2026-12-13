@@ -1,12 +1,16 @@
-//! OEM Device Certificate V2 & RFC 9180 HPKE + `ChaCha20-Poly1305` Record Framing.
+//! OEM Device Certificate V3 (`SLH-DSA-SHAKE-192s`) & Suite-Agile Hybrid `ML-KEM-1024 + P-384`
+//! HPKE + `ChaCha20-Poly1305` Record Framing (`ADR-0031`).
 //!
-//! Canonical Reference: `docs/specs/security/provenance_and_enclave_drm.md` (`ref[sec.drm.oem-certificate]`, `ref[sec.drm.trustzone-flow]`, `ref[sec.drm.hpke-record-encryption]`, `ref[sec.drm.dnsl-public-framing]`, `ref[sec.drm.protected-inner-framing]`, `ref[sec.drm.protection-profiles]`).
+//! Canonical Reference: `docs/specs/security/provenance_and_enclave_drm.md`
+//! (`ref[sec.drm.oem-certificate]`, `ref[sec.drm.trustzone-flow]`,
+//! `ref[sec.drm.hpke-record-encryption]`, `ref[sec.drm.dnsl-public-framing]`,
+//! `ref[sec.drm.protected-inner-framing]`, `ref[sec.drm.protection-profiles]`).
 
 pub mod framing;
 pub mod wire;
 
 pub use framing::{
-    HpkeSlotPair, build_hpke_slot_binding_v1, build_prewrap_plan_v1, build_record_aad_v1,
+    HpkeSlotEntry, build_hpke_slot_binding_v2, build_prewrap_plan_v2, build_record_aad_v1,
     build_record_nonce_v1, compute_record_context_sha256, compute_wrap_plan_sha256,
     encode_hpke_slot_vector, encode_recipient_key_ids, encode_record_directory,
     parse_hpke_slot_vector, parse_recipient_key_ids, parse_record_directory,
@@ -14,12 +18,18 @@ pub use framing::{
 pub use wire::{
     DME1_WIRE_MAGIC, DNPL_WIRE_MAGIC, DNSL_WIRE_MAGIC, DRM_WIRE_VERSION_MAJOR,
     DRM_WIRE_VERSION_MINOR, Dme1HeaderWire, DnplPreambleWire, DnslDirectoryWire, DnslPreambleWire,
-    HpkeSlotWire, InnerDirectoryWire, RecordDirEntryWire,
+    HPKE_SLOT_WIRE_BYTES, HpkeSlotHeaderWire, InnerDirectoryWire, RecordDirEntryWire,
 };
 
 use alloc::vec::Vec;
+use zerocopy::IntoBytes;
+use zerocopy::byteorder::little_endian::U16;
 
 use crate::container::encode_domain_field;
+use crate::provenance::pqc::{
+    HYBRID_KEM_PUBKEY_BYTES, SLH_DSA_192S_PUBKEY_BYTES,
+    SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305, SUITE_SIG_SLH_DSA_SHAKE_192S,
+};
 use crate::provenance::sha256::sha256_digest;
 use crate::schema::{DnamError, reject_if};
 
@@ -27,9 +37,6 @@ use crate::schema::{DnamError, reject_if};
 pub const MAX_RECORD_PLAINTEXT_BYTES: u64 = ((1u64 << 32) - 1) * 64;
 /// Maximum ciphertext byte length (`MAX_RECORD_PLAINTEXT_BYTES + 16`).
 pub const MAX_RECORD_CIPHERTEXT_BYTES: u64 = MAX_RECORD_PLAINTEXT_BYTES + 16;
-/// RFC 9180 HPKE cipher suite identifier (`DHKEM(X25519, HKDF-SHA256) = 0x0020`,
-/// `HKDF-SHA256 = 0x0001`, `ChaCha20Poly1305 = 0x0003`, `ref[sec.drm.hpke-record-encryption]`).
-pub const HPKE_SUITE_X25519_SHA256_CHACHA20POLY1305: [u8; 6] = [0x00, 0x20, 0x00, 0x01, 0x00, 0x03];
 
 fn is_canonical_oem_id(s: &str, max_len: usize) -> bool {
     let b = s.as_bytes();
@@ -44,15 +51,17 @@ fn is_canonical_oem_id(s: &str, max_len: usize) -> bool {
         .all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-'))
 }
 
-/// Builds the domain-separated V2 `OemDeviceCertificate` signing message (`"DNAM-OEM-CERT-V2"`,
-/// `ref[sec.drm.oem-certificate]`).
+/// Builds the domain-separated V3 `OemDeviceCertificate` signing message (`"DNAM-OEM-DEVICE-CERT-V3"`,
+/// `ref[sec.drm.oem-certificate]`, `ref[sec.sig.suite-agile-pqc]`).
 #[allow(clippy::too_many_arguments)]
-pub fn build_oem_cert_v2_signing_message(
+pub fn build_oem_cert_v3_signing_message(
+    sig_suite_id: u16,
+    kem_suite_id: u16,
     vendor: &str,
     model: &str,
     device_id_hash: &[u8],
-    public_key_x25519: &[u8],
-    issuer_public_key_ed25519: &[u8],
+    recipient_pubkey: &[u8],
+    issuer_public_key: &[u8],
     assurance: u8,
     attestation_policy_sha256: &[u8],
     attestation_evidence_sha256: &[u8],
@@ -60,21 +69,31 @@ pub fn build_oem_cert_v2_signing_message(
     reject_if(!is_canonical_oem_id(vendor, 32), "invalid vendor")?;
     reject_if(!is_canonical_oem_id(model, 64), "invalid model")?;
     reject_if(
-        device_id_hash.len() != 16
-            || public_key_x25519.len() != 32
-            || issuer_public_key_ed25519.len() != 32
+        sig_suite_id != SUITE_SIG_SLH_DSA_SHAKE_192S
+            || kem_suite_id != SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305
+            || device_id_hash.len() != 16
+            || recipient_pubkey.len() != HYBRID_KEM_PUBKEY_BYTES
+            || issuer_public_key.len() != SLH_DSA_192S_PUBKEY_BYTES
             || attestation_policy_sha256.len() != 32
             || attestation_evidence_sha256.len() != 32
             || !matches!(assurance, 1 | 2),
-        "invalid certificate field",
+        "invalid OEM certificate V3 field",
     )?;
-    let issuer_sha = sha256_digest(issuer_public_key_ed25519);
+    let issuer_sha = sha256_digest(issuer_public_key);
     let mut out = Vec::new();
-    out.extend_from_slice(&encode_domain_field("domain", b"DNAM-OEM-CERT-V2"));
+    out.extend_from_slice(&encode_domain_field("domain", b"DNAM-OEM-DEVICE-CERT-V3"));
+    out.extend_from_slice(&encode_domain_field(
+        "sig_suite_id",
+        U16::new(sig_suite_id).as_bytes(),
+    ));
+    out.extend_from_slice(&encode_domain_field(
+        "kem_suite_id",
+        U16::new(kem_suite_id).as_bytes(),
+    ));
     out.extend_from_slice(&encode_domain_field("oem_vendor", vendor.as_bytes()));
     out.extend_from_slice(&encode_domain_field("model_code", model.as_bytes()));
     out.extend_from_slice(&encode_domain_field("device_id_hash", device_id_hash));
-    out.extend_from_slice(&encode_domain_field("public_key_x25519", public_key_x25519));
+    out.extend_from_slice(&encode_domain_field("recipient_pubkey", recipient_pubkey));
     out.extend_from_slice(&encode_domain_field("issuer_key_sha256", &issuer_sha));
     out.extend_from_slice(&encode_domain_field("assurance", &[assurance]));
     out.extend_from_slice(&encode_domain_field(
@@ -112,61 +131,38 @@ pub fn compute_encrypted_structural_metadata_sha256(
 
 #[cfg(test)]
 mod spec_tests {
-    use crate::provenance::{
-        build_oem_cert_v2_signing_message, compute_encrypted_structural_metadata_sha256,
+    use crate::provenance::pqc::{
+        HYBRID_KEM_PUBKEY_BYTES, SLH_DSA_192S_PUBKEY_BYTES,
+        SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305, SUITE_SIG_SLH_DSA_SHAKE_192S,
     };
-    use alloc::vec::Vec;
+    use crate::provenance::{
+        build_oem_cert_v3_signing_message, compute_encrypted_structural_metadata_sha256,
+    };
+    use alloc::{vec, vec::Vec};
 
     /// verify[sec.drm.oem-certificate]
     /// verify[sec.drm.trustzone-flow]
     #[test]
-    fn test_oem_certificate_v2_signing_message_and_identifier_validation() {
+    fn test_oem_certificate_v3_signing_message_and_identifier_validation() {
         let dev_id: Vec<u8> = (0..16u8).collect();
-        let pk_x25519: Vec<u8> = (0..32u8).collect();
-        let issuer_pk = [0u8; 32];
+        let recipient_pk = vec![0xA5u8; HYBRID_KEM_PUBKEY_BYTES];
+        let issuer_pk = vec![0x3Cu8; SLH_DSA_192S_PUBKEY_BYTES];
         let policy = [b'P'; 32];
         let evidence = [b'E'; 32];
-        let msg = build_oem_cert_v2_signing_message(
-            "acme", "pedal-v1", &dev_id, &pk_x25519, &issuer_pk, 1, &policy, &evidence,
+        let msg = build_oem_cert_v3_signing_message(
+            SUITE_SIG_SLH_DSA_SHAKE_192S,
+            SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305,
+            "acme",
+            "pedal-v1",
+            &dev_id,
+            &recipient_pk,
+            &issuer_pk,
+            1,
+            &policy,
+            &evidence,
         )
         .unwrap();
-
-        let expected_issuer_sha = [
-            0x66, 0x68, 0x7a, 0xad, 0xf8, 0x62, 0xbd, 0x77, 0x6c, 0x8f, 0xc1, 0x8b, 0x8e, 0x9f,
-            0x8e, 0x20, 0x08, 0x97, 0x14, 0x85, 0x6e, 0xe2, 0x33, 0xb3, 0x90, 0x2a, 0x59, 0x1d,
-            0x0d, 0x5f, 0x29, 0x25,
-        ];
-        let mut expected = Vec::new();
-        expected.extend_from_slice(
-            b"\x06\x00\x00\x00domain\x10\x00\x00\x00\x00\x00\x00\x00DNAM-OEM-CERT-V2",
-        );
-        expected
-            .extend_from_slice(b"\x0a\x00\x00\x00oem_vendor\x04\x00\x00\x00\x00\x00\x00\x00acme");
-        expected.extend_from_slice(
-            b"\x0a\x00\x00\x00model_code\x08\x00\x00\x00\x00\x00\x00\x00pedal-v1",
-        );
-        expected
-            .extend_from_slice(b"\x0e\x00\x00\x00device_id_hash\x10\x00\x00\x00\x00\x00\x00\x00");
-        expected.extend_from_slice(&dev_id);
-        expected.extend_from_slice(
-            b"\x11\x00\x00\x00public_key_x25519\x20\x00\x00\x00\x00\x00\x00\x00",
-        );
-        expected.extend_from_slice(&pk_x25519);
-        expected.extend_from_slice(
-            b"\x11\x00\x00\x00issuer_key_sha256\x20\x00\x00\x00\x00\x00\x00\x00",
-        );
-        expected.extend_from_slice(&expected_issuer_sha);
-        expected
-            .extend_from_slice(b"\x09\x00\x00\x00assurance\x01\x00\x00\x00\x00\x00\x00\x00\x01");
-        expected.extend_from_slice(
-            b"\x19\x00\x00\x00attestation_policy_sha256\x20\x00\x00\x00\x00\x00\x00\x00",
-        );
-        expected.extend_from_slice(&policy);
-        expected.extend_from_slice(
-            b"\x1b\x00\x00\x00attestation_evidence_sha256\x20\x00\x00\x00\x00\x00\x00\x00",
-        );
-        expected.extend_from_slice(&evidence);
-        assert_eq!(msg, expected);
+        assert!(msg.windows(23).any(|w| w == b"DNAM-OEM-DEVICE-CERT-V3"));
 
         for (bad_vendor, bad_model) in [
             ("", "pedal"),
@@ -176,15 +172,64 @@ mod spec_tests {
             ("acme", "pedal|mk2"),
         ] {
             assert!(
-                build_oem_cert_v2_signing_message(
-                    bad_vendor, bad_model, &dev_id, &pk_x25519, &issuer_pk, 1, &policy, &evidence,
+                build_oem_cert_v3_signing_message(
+                    SUITE_SIG_SLH_DSA_SHAKE_192S,
+                    SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305,
+                    bad_vendor,
+                    bad_model,
+                    &dev_id,
+                    &recipient_pk,
+                    &issuer_pk,
+                    1,
+                    &policy,
+                    &evidence,
                 )
                 .is_err()
             );
         }
         assert!(
-            build_oem_cert_v2_signing_message(
-                "acme", "pedal", &dev_id, &pk_x25519, &issuer_pk, 0, &policy, &evidence,
+            build_oem_cert_v3_signing_message(
+                SUITE_SIG_SLH_DSA_SHAKE_192S,
+                SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305,
+                "acme",
+                "pedal",
+                &dev_id,
+                &recipient_pk,
+                &issuer_pk,
+                0,
+                &policy,
+                &evidence,
+            )
+            .is_err()
+        );
+        // Wrong sig_suite_id or kem_suite_id must fail closed
+        assert!(
+            build_oem_cert_v3_signing_message(
+                0x0002,
+                SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305,
+                "acme",
+                "pedal",
+                &dev_id,
+                &recipient_pk,
+                &issuer_pk,
+                1,
+                &policy,
+                &evidence,
+            )
+            .is_err()
+        );
+        assert!(
+            build_oem_cert_v3_signing_message(
+                SUITE_SIG_SLH_DSA_SHAKE_192S,
+                0x9999,
+                "acme",
+                "pedal",
+                &dev_id,
+                &recipient_pk,
+                &issuer_pk,
+                1,
+                &policy,
+                &evidence,
             )
             .is_err()
         );

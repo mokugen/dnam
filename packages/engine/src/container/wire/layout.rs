@@ -725,8 +725,10 @@ mod tests {
             assert!(validate_v4_dnam_layout_no_alloc(&bad).is_err());
         }
 
-        let mut dme1 = vec![0u8; 170];
-        let dme_hdr = Dme1HeaderWire::new(1, 1, 70).unwrap().to_bytes();
+        let min_ct = Dme1HeaderWire::min_ciphertext_len(1);
+        let dme1_len = 20 + crate::provenance::HPKE_SLOT_WIRE_BYTES + (min_ct as usize) + 16;
+        let mut dme1 = vec![0u8; dme1_len];
+        let dme_hdr = Dme1HeaderWire::new(1, 1, min_ct).unwrap().to_bytes();
         dme1[..20].copy_from_slice(&dme_hdr);
         let sealed_c = build_v4_dnam_container_with_profile(
             1,

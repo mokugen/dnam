@@ -1,14 +1,15 @@
-//! Canonical `v4.0` `.dnam-seal` (`b"DNSL"`) writer (`seal_dnam_container`, feature `"crypto"`).
+//! Canonical `v5.0` `.dnam-seal` (`b"DNSL"`) suite-agile PQC writer (`seal_dnam_container`,
+//! feature `"crypto"`, `ADR-0031`).
 
 use alloc::vec::Vec;
 
 use zerocopy::IntoBytes;
-use zerocopy::byteorder::little_endian::{U32, U64};
+use zerocopy::byteorder::little_endian::{U16, U32, U64};
 
 use super::super::enforce_distribution_policy;
 use super::super::hpke_base::{aead_seal_record, hpke_seal_cek_base};
 use super::{
-    DSA1_MAGIC, Dsa1ManifestHeaderWire, MAX_SEAL_RECIPIENTS, align64_usize,
+    DSA2_MAGIC, Dsa2ManifestHeaderWire, MAX_SEAL_RECIPIENTS, align64_usize,
     extract_mutable_json_bytes, merge_mutable_fields, pad_to_64,
 };
 use crate::container::{
@@ -16,14 +17,18 @@ use crate::container::{
     build_dmu1_mutable_frame, encode_domain_field, parse_and_validate_dmu1_frame,
     validate_v4_dnam_layout_with_max_profile,
 };
+use crate::provenance::pqc::{
+    COMPOSITE_SIG_BYTES, COMPOSITE_SIG_PUBKEY_BYTES, HYBRID_KEM_PUBKEY_BYTES,
+    SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+};
 use crate::provenance::provider::RustCryptoProvider;
 use crate::provenance::security::{
-    Dai1Envelope, Dau1Envelope, DnplPreambleWire, DnslDirectoryWire, DnslPreambleWire,
-    HpkeSlotPair, InnerDirectoryWire, build_buyer_receipt_v1, build_creator_manifest_v1,
-    build_dme1_header, build_hpke_slot_binding_v1, build_mutable_content_aad_v1,
-    build_mutable_hpke_binding_v1, build_outer_manifest_v1, build_plaintext_shared_v1_with_dbin,
-    build_prewrap_plan_v1, build_record_aad_v1, build_record_nonce_v1,
-    compute_ciphertext_prefixes_v1, compute_creator_signed_manifest_sha256,
+    Dai2Envelope, Dau2Envelope, DnplPreambleWire, DnslDirectoryWire, DnslPreambleWire,
+    HPKE_SLOT_WIRE_BYTES, HpkeSlotEntry, InnerDirectoryWire, build_buyer_receipt_v2,
+    build_creator_manifest_v2, build_dme1_header, build_hpke_slot_binding_v2,
+    build_mutable_content_aad_v2, build_mutable_hpke_binding_v2, build_outer_manifest_v2,
+    build_plaintext_shared_v1_with_dbin, build_prewrap_plan_v2, build_record_aad_v1,
+    build_record_nonce_v1, compute_ciphertext_prefixes_v1, compute_creator_signed_manifest_sha256,
     compute_encrypted_structural_metadata_sha256, compute_license_policy_sha256,
     compute_logical_metadata_sha256, compute_mutable_wrap_sha256,
     compute_outer_public_metadata_sha256, compute_plaintext_prefixes_v1,
@@ -48,9 +53,9 @@ struct InnerSealedResult {
 }
 
 struct SealKeys<'a> {
-    mp_pubkey: [u8; 32],
-    marketplace_seed_ed25519: &'a [u8; 32],
-    ephemeral_secret_x25519: &'a [u8; 32],
+    mp_pubkey: Vec<u8>,
+    marketplace_seed_pqc: &'a [u8; 32],
+    ephemeral_seed_hpke: &'a [u8; 32],
     issuance_id: [u8; 16],
     cek_outer: &'a [u8; 32],
     cek_inner: [u8; 32],
@@ -67,11 +72,11 @@ fn derive_secret_32(tag: &[u8], a: &[u8], b: &[u8], c: &[u8], idx: u32) -> [u8; 
     sha256_digest(&msg)
 }
 
-type RecipientKeyLists = (Vec<[u8; 32]>, Vec<[u8; 32]>);
+type RecipientKeyLists = (Vec<[u8; 32]>, Vec<Vec<u8>>);
 
 fn resolve_sorted_recipients(
     recipient_certs: &[OemDeviceCertificate],
-    trusted_oem_pubkeys: &[(&str, [u8; 32])],
+    trusted_oem_pubkeys: &[(&str, &[u8])],
     inner_header: &DnamJsonHeader,
 ) -> Result<RecipientKeyLists, DnamError> {
     if let Some(ref policy) = inner_header.metadata.distribution_policy {
@@ -85,7 +90,7 @@ fn resolve_sorted_recipients(
     }
 
     let verify_provider = RustCryptoProvider::new();
-    let mut recipients: Vec<([u8; 32], [u8; 32])> = Vec::with_capacity(recipient_certs.len());
+    let mut recipients: Vec<([u8; 32], Vec<u8>)> = Vec::with_capacity(recipient_certs.len());
     for cert in recipient_certs {
         let (_, oem_pk) = trusted_oem_pubkeys
             .iter()
@@ -93,21 +98,20 @@ fn resolve_sorted_recipients(
             .ok_or(DnamError::CryptoVerificationFailed(
                 "unknown or untrusted OEM vendor in OemDeviceCertificate",
             ))?;
-        let pk_x25519 = verify_oem_device_certificate(cert, oem_pk, &verify_provider)?;
-        recipients.push((sha256_digest(&pk_x25519), pk_x25519));
+        let recipient_pk = verify_oem_device_certificate(cert, oem_pk, &verify_provider)?;
+        recipients.push((sha256_digest(&recipient_pk), recipient_pk));
     }
     recipients.sort_by_key(|a| a.0);
     for pair in recipients.windows(2) {
         if pair[0].0 == pair[1].0 {
             return Err(DnamError::CryptoVerificationFailed(
-                "duplicate recipient X25519 key in .dnam-seal recipients",
+                "duplicate recipient HPKE key in .dnam-seal recipients",
             ));
         }
     }
-    Ok((
-        recipients.iter().map(|r| r.0).collect(),
-        recipients.iter().map(|r| r.1).collect(),
-    ))
+    let key_ids = recipients.iter().map(|r| r.0).collect();
+    let pubkeys = recipients.into_iter().map(|r| r.1).collect();
+    Ok((key_ids, pubkeys))
 }
 
 fn build_logical_dnpl_framing(
@@ -197,7 +201,7 @@ fn build_logical_dnpl_framing(
 
 struct SealRecipients<'a> {
     key_ids: &'a [[u8; 32]],
-    pubkeys: &'a [[u8; 32]],
+    pubkeys: &'a [Vec<u8>],
 }
 
 fn seal_inner_dnpl_layer(
@@ -212,29 +216,50 @@ fn seal_inner_dnpl_layer(
     let rec_key_ids = recipients.key_ids;
     let rec_pubkeys = recipients.pubkeys;
     let m_tiers = tier_slices.len();
-    let (creator_pubkey, creator_max_tier, master_prefixes, creator_signature) =
-        if auth_slice.starts_with(b"DAU1") {
-            let dau = Dau1Envelope::from_bytes(auth_slice)?;
-            (
-                dau.creator_pubkey,
-                dau.creator_max_tier,
-                dau.master_prefixes,
-                dau.creator_signature,
-            )
-        } else {
-            let pfxs = compute_plaintext_prefixes_v1(
-                b"DNAM-MASTER-PREFIX-V1",
-                &logical.hdr_sha,
-                &logical.shared_framing,
-                tier_slices,
-            )?;
-            let man = build_creator_manifest_v1(&keys.mp_pubkey, &logical.hdr_sha, &pfxs)?;
-            let sig = RustCryptoProvider::ed25519_sign(keys.marketplace_seed_ed25519, &man);
-            (keys.mp_pubkey, max_tier, pfxs, sig)
-        };
+    let (
+        creator_sig_suite_id,
+        creator_pubkey,
+        creator_max_tier,
+        master_prefixes,
+        creator_signature,
+    ) = if auth_slice.starts_with(b"DAU2") {
+        let dau = Dau2Envelope::from_bytes(auth_slice)?;
+        (
+            dau.creator_sig_suite_id,
+            dau.creator_pubkey,
+            dau.creator_max_tier,
+            dau.master_prefixes,
+            dau.creator_signature,
+        )
+    } else {
+        let pfxs = compute_plaintext_prefixes_v1(
+            b"DNAM-MASTER-PREFIX-V1",
+            &logical.hdr_sha,
+            &logical.shared_framing,
+            tier_slices,
+        )?;
+        let man = build_creator_manifest_v2(
+            SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+            &keys.mp_pubkey,
+            &logical.hdr_sha,
+            &pfxs,
+        )?;
+        let sig = RustCryptoProvider::composite_sign(keys.marketplace_seed_pqc, &man)?;
+        (
+            SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+            keys.mp_pubkey.clone(),
+            max_tier,
+            pfxs,
+            sig,
+        )
+    };
 
-    let creator_manifest =
-        build_creator_manifest_v1(&creator_pubkey, &logical.hdr_sha, &master_prefixes)?;
+    let creator_manifest = build_creator_manifest_v2(
+        creator_sig_suite_id,
+        &creator_pubkey,
+        &logical.hdr_sha,
+        &master_prefixes,
+    )?;
     let creator_signed_sha =
         compute_creator_signed_manifest_sha256(&creator_manifest, &creator_signature);
     let buyer_prefixes = compute_plaintext_prefixes_v1(
@@ -259,7 +284,7 @@ fn seal_inner_dnpl_layer(
             rec
         })
         .collect();
-    let dummy_plan = build_prewrap_plan_v1(
+    let dummy_plan = build_prewrap_plan_v2(
         &keys.issuance_id,
         1,
         2,
@@ -269,10 +294,10 @@ fn seal_inner_dnpl_layer(
         &dummy_recs,
     )?;
     let inner_slots_off = align64_usize(inner_plan_off + dummy_plan.len());
-    let slots_len = 4 + 80 * rec_key_ids.len();
+    let slots_len = 4 + HPKE_SLOT_WIRE_BYTES * rec_key_ids.len();
     let inner_auth_off = align64_usize(inner_slots_off + slots_len);
-    let dai1_len = 209 + 33 * ((creator_max_tier as usize) + 1) + 66 * m_tiers + policy_bytes.len();
-    let inner_rec0_off = align64_usize(inner_auth_off + dai1_len);
+    let dai2_len = Dai2Envelope::wire_byte_len(creator_max_tier, max_tier, policy_bytes.len());
+    let inner_rec0_off = align64_usize(inner_auth_off + dai2_len);
     let mut inner_recs: Vec<(u64, u64)> = Vec::with_capacity(1 + m_tiers);
     inner_recs.push((inner_rec0_off as u64, inner_ct_lens[0] as u64));
     let mut i_cursor = align64_usize(inner_rec0_off + inner_ct_lens[0]);
@@ -289,7 +314,7 @@ fn seal_inner_dnpl_layer(
         slots_offset: U64::new(inner_slots_off as u64),
         slots_length: U64::new(slots_len as u64),
         authentication_offset: U64::new(inner_auth_off as u64),
-        authentication_length: U64::new(dai1_len as u64),
+        authentication_length: U64::new(dai2_len as u64),
         shared_record_offset: U64::new(inner_rec0_off as u64),
         shared_ciphertext_length: U64::new(inner_ct_lens[0] as u64),
         original_tier_ends: inner_tier_ends,
@@ -300,7 +325,7 @@ fn seal_inner_dnpl_layer(
         &logical.dnpl_preamble_bytes,
         inner_dir.as_bytes(),
     )?;
-    let inner_plan = build_prewrap_plan_v1(
+    let inner_plan = build_prewrap_plan_v2(
         &keys.issuance_id,
         1,
         2,
@@ -310,23 +335,23 @@ fn seal_inner_dnpl_layer(
         &inner_recs,
     )?;
     let inner_wrap_sha = compute_wrap_plan_sha256(&inner_plan);
-    let inner_slots: Vec<HpkeSlotPair> = rec_key_ids
+    let inner_slots: Vec<HpkeSlotEntry> = rec_key_ids
         .iter()
         .zip(rec_pubkeys.iter())
         .enumerate()
         .map(|(i, (kid, pk))| {
-            let slot_esk = derive_secret_32(
-                b"DNAM-DNSL-HPKE-INNER-ESK",
-                keys.ephemeral_secret_x25519,
+            let slot_seed = derive_secret_32(
+                b"DNAM-DNSL-HPKE-INNER-ESK-V2",
+                keys.ephemeral_seed_hpke,
                 kid,
                 &inner_wrap_sha,
                 i as u32,
             );
             let info =
-                build_hpke_slot_binding_v1(b"DNAM-HPKE-INFO-V1", &inner_wrap_sha, i as u32, kid)?;
+                build_hpke_slot_binding_v2(b"DNAM-HPKE-INFO-V2", &inner_wrap_sha, i as u32, kid)?;
             let aad =
-                build_hpke_slot_binding_v1(b"DNAM-HPKE-AAD-V1", &inner_wrap_sha, i as u32, kid)?;
-            hpke_seal_cek_base(&slot_esk, pk, &info, &aad, &keys.cek_inner)
+                build_hpke_slot_binding_v2(b"DNAM-HPKE-AAD-V2", &inner_wrap_sha, i as u32, kid)?;
+            hpke_seal_cek_base(&slot_seed, pk, &info, &aad, &keys.cek_inner)
         })
         .collect::<Result<Vec<_>, _>>()?;
     let inner_slots_vec = encode_hpke_slot_vector(&inner_slots)?;
@@ -352,7 +377,8 @@ fn seal_inner_dnpl_layer(
         &inner_ct_tier_refs,
     )?;
 
-    let buyer_msg = build_buyer_receipt_v1(
+    let buyer_msg = build_buyer_receipt_v2(
+        SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
         &keys.mp_pubkey,
         &creator_signed_sha,
         &policy_sha,
@@ -361,21 +387,23 @@ fn seal_inner_dnpl_layer(
         Some(&inner_rec_ctx_sha),
         &inner_ct_prefixes,
     )?;
-    let dai1_mp_sig = RustCryptoProvider::ed25519_sign(keys.marketplace_seed_ed25519, &buyer_msg);
-    let dai1 = Dai1Envelope {
+    let dai2_mp_sig = RustCryptoProvider::composite_sign(keys.marketplace_seed_pqc, &buyer_msg)?;
+    let dai2 = Dai2Envelope {
+        creator_sig_suite_id,
         creator_pubkey,
         creator_max_tier,
         master_prefixes,
         creator_signature,
-        marketplace_pubkey: keys.mp_pubkey,
+        buyer_sig_suite_id: SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+        marketplace_pubkey: keys.mp_pubkey.clone(),
         policy_bytes,
         buyer_max_tier: max_tier,
         buyer_prefixes,
         inner_ciphertext_prefixes: inner_ct_prefixes,
-        marketplace_signature: dai1_mp_sig,
+        marketplace_signature: dai2_mp_sig,
     };
-    let dai1_bytes = dai1.to_bytes()?;
-    debug_assert_eq!(dai1_bytes.len(), dai1_len);
+    let dai2_bytes = dai2.to_bytes()?;
+    debug_assert_eq!(dai2_bytes.len(), dai2_len);
 
     let mut outer_rec0_plain =
         Vec::with_capacity(align64_usize(inner_rec0_off + inner_padded_cts[0].len()));
@@ -387,7 +415,7 @@ fn seal_inner_dnpl_layer(
     pad_to_64(&mut outer_rec0_plain);
     outer_rec0_plain.extend_from_slice(&inner_slots_vec);
     pad_to_64(&mut outer_rec0_plain);
-    outer_rec0_plain.extend_from_slice(&dai1_bytes);
+    outer_rec0_plain.extend_from_slice(&dai2_bytes);
     pad_to_64(&mut outer_rec0_plain);
     outer_rec0_plain.extend_from_slice(&inner_padded_cts[0]);
     pad_to_64(&mut outer_rec0_plain);
@@ -402,12 +430,17 @@ fn append_dme1_trailer(
     out: &mut Vec<u8>,
     inner_header: &DnamJsonHeader,
     rec_key_ids: &[[u8; 32]],
-    rec_pubkeys: &[[u8; 32]],
+    rec_pubkeys: &[Vec<u8>],
     outer_rec_ctx_sha: &[u8; 32],
     keys: &SealKeys<'_>,
 ) -> Result<(), DnamError> {
     let mut_json = extract_mutable_json_bytes(inner_header)?;
-    let fixed_overhead = 20 + 80 * rec_pubkeys.len() + 4 + 32 * rec_pubkeys.len() + 16 + 16;
+    let fixed_overhead = 20
+        + HPKE_SLOT_WIRE_BYTES * rec_pubkeys.len()
+        + 4
+        + HYBRID_KEM_PUBKEY_BYTES * rec_pubkeys.len()
+        + 16
+        + 16;
     let min_cap = DEFAULT_DMU1_TRAILER_CAPACITY.min(mut_json.len().max(2) + 16);
     let dmu1_cap = {
         let rem = (fixed_overhead + min_cap) % 64;
@@ -418,7 +451,8 @@ fn append_dme1_trailer(
         }
     };
     let dmu1_frame = build_dmu1_mutable_frame(&mut_json, dmu1_cap)?;
-    let mut dme1_plain = Vec::with_capacity(4 + 32 * rec_pubkeys.len() + dmu1_frame.len());
+    let mut dme1_plain =
+        Vec::with_capacity(4 + HYBRID_KEM_PUBKEY_BYTES * rec_pubkeys.len() + dmu1_frame.len());
     dme1_plain.extend_from_slice(U32::new(rec_pubkeys.len() as u32).as_bytes());
     for pk in rec_pubkeys {
         dme1_plain.extend_from_slice(pk);
@@ -427,37 +461,37 @@ fn append_dme1_trailer(
     let dme1_ct_len = (dme1_plain.len() + 16) as u64;
     let dme1_hdr = build_dme1_header(2, rec_pubkeys.len() as u32, dme1_ct_len)?;
     let mut_wrap_sha = compute_mutable_wrap_sha256(outer_rec_ctx_sha, &dme1_hdr, rec_key_ids)?;
-    let dme1_slots: Vec<HpkeSlotPair> = rec_key_ids
+    let dme1_slots: Vec<HpkeSlotEntry> = rec_key_ids
         .iter()
         .zip(rec_pubkeys.iter())
         .enumerate()
         .map(|(i, (kid, pk))| {
-            let slot_esk = derive_secret_32(
-                b"DNAM-DNSL-HPKE-MUT-ESK",
-                keys.ephemeral_secret_x25519,
+            let slot_seed = derive_secret_32(
+                b"DNAM-DNSL-HPKE-MUT-ESK-V2",
+                keys.ephemeral_seed_hpke,
                 kid,
                 &mut_wrap_sha,
                 i as u32,
             );
-            let info = build_mutable_hpke_binding_v1(
-                b"DNAM-MUTABLE-HPKE-INFO-V1",
+            let info = build_mutable_hpke_binding_v2(
+                b"DNAM-MUTABLE-HPKE-INFO-V2",
                 &mut_wrap_sha,
                 i as u32,
                 kid,
             )?;
-            let aad = build_mutable_hpke_binding_v1(
-                b"DNAM-MUTABLE-HPKE-AAD-V1",
+            let aad = build_mutable_hpke_binding_v2(
+                b"DNAM-MUTABLE-HPKE-AAD-V2",
                 &mut_wrap_sha,
                 i as u32,
                 kid,
             )?;
-            hpke_seal_cek_base(&slot_esk, pk, &info, &aad, &keys.cek_mutable)
+            hpke_seal_cek_base(&slot_seed, pk, &info, &aad, &keys.cek_mutable)
         })
         .collect::<Result<Vec<_>, _>>()?;
     let dme1_slots_vec = encode_hpke_slot_vector(&dme1_slots)?;
-    let dme1_aad = build_mutable_content_aad_v1(&mut_wrap_sha, &dme1_slots)?;
+    let dme1_aad = build_mutable_content_aad_v2(&mut_wrap_sha, &dme1_slots)?;
     let dme1_ct = aead_seal_record(&keys.cek_mutable, &[0u8; 12], &dme1_aad, &dme1_plain)?;
-    let dme1_frame_len = (20 + 80 * rec_pubkeys.len() + dme1_ct.len()) as u64;
+    let dme1_frame_len = (20 + HPKE_SLOT_WIRE_BYTES * rec_pubkeys.len() + dme1_ct.len()) as u64;
     let dmue_footer = DmueFooterWire {
         magic: *b"DMUE",
         frame_len: U64::new(dme1_frame_len),
@@ -476,11 +510,11 @@ fn assemble_outer_dnsl_envelope(
     inner_header: &DnamJsonHeader,
     max_tier: u8,
     rec_key_ids: &[[u8; 32]],
-    rec_pubkeys: &[[u8; 32]],
+    rec_pubkeys: &[Vec<u8>],
     keys: &SealKeys<'_>,
 ) -> Result<Vec<u8>, DnamError> {
     let m_tiers = (max_tier as usize) + 1;
-    let slots_len = 4 + 80 * rec_key_ids.len();
+    let slots_len = 4 + HPKE_SLOT_WIRE_BYTES * rec_key_ids.len();
     let outer_plains: Vec<&[u8]> = core::iter::once(inner.outer_rec0_plain.as_slice())
         .chain(inner.inner_ct_tier_padded.iter().map(Vec::as_slice))
         .collect();
@@ -497,7 +531,7 @@ fn assemble_outer_dnsl_envelope(
             rec
         })
         .collect();
-    let dummy_outer_plan = build_prewrap_plan_v1(
+    let dummy_outer_plan = build_prewrap_plan_v2(
         &keys.issuance_id,
         0,
         2,
@@ -509,8 +543,8 @@ fn assemble_outer_dnsl_envelope(
     let outer_plan_off = 192usize;
     let outer_slots_off = align64_usize(outer_plan_off + dummy_outer_plan.len());
     let outer_manifest_off = align64_usize(outer_slots_off + slots_len);
-    let dsa1_len = 105 + 33 * m_tiers;
-    let outer_rec0_off = align64_usize(outer_manifest_off + dsa1_len);
+    let dsa2_len = Dsa2ManifestHeaderWire::wire_byte_len(m_tiers);
+    let outer_rec0_off = align64_usize(outer_manifest_off + dsa2_len);
     let mut outer_recs: Vec<(u64, u64)> = Vec::with_capacity(1 + m_tiers);
     outer_recs.push((outer_rec0_off as u64, outer_ct_lens[0] as u64));
     let mut o_cursor = align64_usize(outer_rec0_off + outer_ct_lens[0]);
@@ -527,7 +561,7 @@ fn assemble_outer_dnsl_envelope(
         slots_offset: U64::new(outer_slots_off as u64),
         slots_length: U64::new(slots_len as u64),
         manifest_offset: U64::new(outer_manifest_off as u64),
-        manifest_length: U64::new(dsa1_len as u64),
+        manifest_length: U64::new(dsa2_len as u64),
         shared_record_offset: U64::new(outer_rec0_off as u64),
         shared_ciphertext_length: U64::new(outer_ct_lens[0] as u64),
         original_tier_ends: outer_tier_ends,
@@ -535,7 +569,7 @@ fn assemble_outer_dnsl_envelope(
     };
     let outer_struct_sha =
         compute_encrypted_structural_metadata_sha256(0, &dnsl_preamble_bytes, dnsl_dir.as_bytes())?;
-    let outer_plan = build_prewrap_plan_v1(
+    let outer_plan = build_prewrap_plan_v2(
         &keys.issuance_id,
         0,
         2,
@@ -545,23 +579,23 @@ fn assemble_outer_dnsl_envelope(
         &outer_recs,
     )?;
     let outer_wrap_sha = compute_wrap_plan_sha256(&outer_plan);
-    let outer_slots: Vec<HpkeSlotPair> = rec_key_ids
+    let outer_slots: Vec<HpkeSlotEntry> = rec_key_ids
         .iter()
         .zip(rec_pubkeys.iter())
         .enumerate()
         .map(|(i, (kid, pk))| {
-            let slot_esk = derive_secret_32(
-                b"DNAM-DNSL-HPKE-OUTER-ESK",
-                keys.ephemeral_secret_x25519,
+            let slot_seed = derive_secret_32(
+                b"DNAM-DNSL-HPKE-OUTER-ESK-V2",
+                keys.ephemeral_seed_hpke,
                 kid,
                 &outer_wrap_sha,
                 i as u32,
             );
             let info =
-                build_hpke_slot_binding_v1(b"DNAM-HPKE-INFO-V1", &outer_wrap_sha, i as u32, kid)?;
+                build_hpke_slot_binding_v2(b"DNAM-HPKE-INFO-V2", &outer_wrap_sha, i as u32, kid)?;
             let aad =
-                build_hpke_slot_binding_v1(b"DNAM-HPKE-AAD-V1", &outer_wrap_sha, i as u32, kid)?;
-            hpke_seal_cek_base(&slot_esk, pk, &info, &aad, keys.cek_outer)
+                build_hpke_slot_binding_v2(b"DNAM-HPKE-AAD-V2", &outer_wrap_sha, i as u32, kid)?;
+            hpke_seal_cek_base(&slot_seed, pk, &info, &aad, keys.cek_outer)
         })
         .collect::<Result<Vec<_>, _>>()?;
     let outer_slots_vec = encode_hpke_slot_vector(&outer_slots)?;
@@ -592,34 +626,43 @@ fn assemble_outer_dnsl_envelope(
         dnsl_dir.as_bytes(),
         &public_aux,
     );
-    let outer_manifest = build_outer_manifest_v1(
+    let outer_manifest = build_outer_manifest_v2(
+        SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
         &keys.mp_pubkey,
         &outer_pub_meta_sha,
         &outer_rec_ctx_sha,
         &outer_ct_prefixes,
     )?;
-    let outer_sig =
-        RustCryptoProvider::ed25519_sign(keys.marketplace_seed_ed25519, &outer_manifest);
-    let dsa1_hdr = Dsa1ManifestHeaderWire {
-        magic: DSA1_MAGIC,
+    let outer_sig = RustCryptoProvider::composite_sign(keys.marketplace_seed_pqc, &outer_manifest)?;
+    let dsa2_hdr = Dsa2ManifestHeaderWire {
+        magic: DSA2_MAGIC,
+        sig_suite_id: U16::new(SUITE_SIG_MLDSA87_ECDSA_P384_SHA384),
         original_maximum_tier: max_tier,
-        reserved: [0u8; 3],
-        outer_signer_public_key: keys.mp_pubkey,
+        reserved: 0,
+        pubkey_len: U16::new(COMPOSITE_SIG_PUBKEY_BYTES as u16),
+        sig_len: U16::new(COMPOSITE_SIG_BYTES as u16),
     };
-    let mut dsa1_bytes = Vec::with_capacity(dsa1_len);
-    dsa1_bytes.extend_from_slice(dsa1_hdr.as_bytes());
-    dsa1_bytes.extend_from_slice(&encode_prefix_list(&outer_ct_prefixes)?);
-    dsa1_bytes.extend_from_slice(&outer_sig);
+    let mut dsa2_bytes = Vec::with_capacity(dsa2_len);
+    dsa2_bytes.extend_from_slice(dsa2_hdr.as_bytes());
+    dsa2_bytes.extend_from_slice(&keys.mp_pubkey);
+    dsa2_bytes.extend_from_slice(&encode_prefix_list(&outer_ct_prefixes)?);
+    dsa2_bytes.extend_from_slice(&outer_sig);
+    debug_assert_eq!(dsa2_bytes.len(), dsa2_len);
 
     let total_outer = outer_tier_ends[max_tier as usize].get() as usize;
-    let mut out = Vec::with_capacity(total_outer + DEFAULT_DMU1_TRAILER_CAPACITY + 256);
+    let mut out = Vec::with_capacity(
+        total_outer
+            + DEFAULT_DMU1_TRAILER_CAPACITY
+            + (HPKE_SLOT_WIRE_BYTES + HYBRID_KEM_PUBKEY_BYTES) * rec_pubkeys.len()
+            + 256,
+    );
     out.extend_from_slice(&dnsl_preamble_bytes);
     out.extend_from_slice(dnsl_dir.as_bytes());
     out.extend_from_slice(&outer_plan);
     pad_to_64(&mut out);
     out.extend_from_slice(&outer_slots_vec);
     pad_to_64(&mut out);
-    out.extend_from_slice(&dsa1_bytes);
+    out.extend_from_slice(&dsa2_bytes);
     pad_to_64(&mut out);
     for ct in &outer_padded_cts {
         out.extend_from_slice(ct);
@@ -637,15 +680,16 @@ fn assemble_outer_dnsl_envelope(
     Ok(out)
 }
 
-/// Seals a validated `v4.0` `.dnam` container into the canonical `v4.0` `.dnam-seal` (`b"DNSL"`)
-/// envelope (`protection_profile = 2`) with `DNPL` inner framing, `DAI1` + `DSA1` signatures,
-/// RFC 9180 Base HPKE slots, `ChaCha20-Poly1305` AEAD records, and a `DME1` + `DMUE` trailer.
+/// Seals a validated `v5.0` `.dnam` container into the canonical `v5.0` `.dnam-seal` (`b"DNSL"`)
+/// envelope (`protection_profile = 2`) with `DNPL` inner framing, RFC 10073 `DAI2` + `DSA2`
+/// signatures, hybrid `ML-KEM-1024 + P-384` HPKE slots, `ChaCha20-Poly1305` AEAD records, and a
+/// `DME1` + `DMUE` trailer.
 pub fn seal_dnam_container(
     inner_dnam_bytes: &[u8],
     recipient_certs: &[OemDeviceCertificate],
-    trusted_oem_pubkeys: &[(&str, [u8; 32])],
-    marketplace_seed_ed25519: &[u8; 32],
-    ephemeral_secret_x25519: &[u8; 32],
+    trusted_oem_pubkeys: &[(&str, &[u8])],
+    marketplace_seed_pqc: &[u8; 32],
+    ephemeral_seed_hpke: &[u8; 32],
     cek_32: &[u8; 32],
     chacha20_nonce_96: &[u8; 12],
 ) -> Result<Vec<u8>, DnamError> {
@@ -693,8 +737,8 @@ pub fn seal_dnam_container(
     }
 
     let issuance_full = derive_secret_32(
-        b"DNAM-DNSL-ISSUANCE-V1",
-        ephemeral_secret_x25519,
+        b"DNAM-DNSL-ISSUANCE-V2",
+        ephemeral_seed_hpke,
         cek_32,
         chacha20_nonce_96,
         0,
@@ -702,21 +746,21 @@ pub fn seal_dnam_container(
     let mut issuance_id = [0u8; 16];
     issuance_id.copy_from_slice(&issuance_full[0..16]);
     let keys = SealKeys {
-        mp_pubkey: RustCryptoProvider::ed25519_pubkey_from_seed(marketplace_seed_ed25519),
-        marketplace_seed_ed25519,
-        ephemeral_secret_x25519,
+        mp_pubkey: RustCryptoProvider::composite_pubkey_from_seed(marketplace_seed_pqc)?,
+        marketplace_seed_pqc,
+        ephemeral_seed_hpke,
         issuance_id,
         cek_outer: cek_32,
         cek_inner: derive_secret_32(
-            b"DNAM-DNSL-INNER-CEK-V1",
-            ephemeral_secret_x25519,
+            b"DNAM-DNSL-INNER-CEK-V2",
+            ephemeral_seed_hpke,
             cek_32,
             chacha20_nonce_96,
             1,
         ),
         cek_mutable: derive_secret_32(
-            b"DNAM-DNSL-MUTABLE-CEK-V1",
-            ephemeral_secret_x25519,
+            b"DNAM-DNSL-MUTABLE-CEK-V2",
+            ephemeral_seed_hpke,
             cek_32,
             chacha20_nonce_96,
             2,

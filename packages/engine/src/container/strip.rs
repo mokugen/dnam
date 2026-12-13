@@ -26,7 +26,7 @@ const fn tier_region_name(tier_idx: usize) -> &'static str {
 /// Strips a canonical `v4.0` (`"sona"`) `.dnam` container down to `max_tier` (`Lite = 5,440 B`,
 /// `Full = 7,936 B`, `Pro = 15,872 B`, or `Ultra = 30,720 B` arenas) **without modifying the
 /// preamble, directory, Region 3 JCS header, Region 4 shared extent, `auth_extent`, or optional
-/// embedded `dbin_prefix`**, preserving `DAU1` / `metadata.signatures` and `DMU1` mutable metadata
+/// embedded `dbin_prefix`**, preserving `DAU2` / `metadata.signatures` and `DMU1` mutable metadata
 /// with zero re-signing (`ref[container.dnam.tier-prefix]`, `REQ-5.6`).
 pub fn strip_container_to_tier(
     container_bytes: &[u8],
@@ -314,8 +314,9 @@ mod tests {
             tier_arena_sha256: None,
             creator_signature: CreatorSignature {
                 signer_id: String::from("creator:test"),
-                pubkey_ed25519: "11".repeat(32),
-                sig_ed25519: "22".repeat(64),
+                sig_suite_id: crate::provenance::SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+                pubkey: "11".repeat(32),
+                sig: "22".repeat(64),
             },
             marketplace_receipt: Some(MarketplaceReceipt {
                 marketplace_id: String::from("dnam.store"),
@@ -325,12 +326,15 @@ mod tests {
                 issued_at: String::from("2026-01-01T00:00:00Z"),
                 buyer_arena_sha256: "44".repeat(32),
                 buyer_tier_arena_sha256: None,
-                encryption_mode: String::from("x25519_chacha20_arena"),
+                encryption_mode: String::from("mlkem1024_p384_chacha20_arena"),
+                kem_suite_id: Some(
+                    crate::provenance::SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305,
+                ),
                 arena_nonce_96: Some(String::from("00112233445566778899aabb")),
-                ephemeral_pubkey_x25519: Some("55".repeat(32)),
                 authorized_devices: Vec::new(),
                 royalty_splits: Vec::new(),
-                receipt_sig_ed25519: "66".repeat(64),
+                sig_suite_id: crate::provenance::SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+                receipt_sig: "66".repeat(64),
             }),
         });
         let plaintext_arena = vec![0x11u8; ARENA_OFFSET_ULTRA_END as usize];

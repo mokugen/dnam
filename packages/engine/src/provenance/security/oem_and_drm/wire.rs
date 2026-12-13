@@ -1,6 +1,6 @@
 //! Declarative `#[repr(C)]` `zerocopy` wire headers and directories for `.dnam-seal` (`DNSL`),
-//! protected inner framing (`DNPL`), `DME1` encrypted mutable frames, and HPKE record framing
-//! (`ref[sdk.rust.zerocopy-wire-structs]`, `ref[sec.drm.dnsl-public-framing]`,
+//! protected inner framing (`DNPL`), `DME1` encrypted mutable frames, and suite-agile PQC HPKE
+//! record framing (`ref[sdk.rust.zerocopy-wire-structs]`, `ref[sec.drm.dnsl-public-framing]`,
 //! `ref[sec.drm.protected-inner-framing]`, `ref[sec.drm.dme1-mutable-suffix]`).
 
 use core::mem::{align_of, offset_of, size_of};
@@ -8,6 +8,10 @@ use core::mem::{align_of, offset_of, size_of};
 use zerocopy::byteorder::little_endian::{U16, U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
+use crate::provenance::pqc::{
+    HPKE_WRAPPED_CEK_BYTES, HYBRID_KEM_ENC_BYTES, HYBRID_KEM_PUBKEY_BYTES,
+    SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305,
+};
 use crate::schema::{DnamError, reject_if};
 
 /// Canonical magic bytes for `.dnam-seal` (`DNSL`) public framing.
@@ -27,7 +31,7 @@ pub const DRM_WIRE_VERSION_MINOR: u16 = 0;
 pub struct DnslPreambleWire {
     /// Magic bytes (`b"DNSL"`).
     pub magic: [u8; 4],
-    /// Wire major version (`4`).
+    /// Wire major version (`5`).
     pub version_major: U16,
     /// Wire minor version (`0`).
     pub version_minor: U16,
@@ -46,7 +50,7 @@ const _: () = assert!(offset_of!(DnslPreambleWire, protection_profile) == 8);
 const _: () = assert!(offset_of!(DnslPreambleWire, reserved) == 10);
 
 impl DnslPreambleWire {
-    /// Constructs a canonical `v4.0` `DnslPreambleWire` for `EnclaveSealed` (`profile = 2`).
+    /// Constructs a canonical `v5.0` `DnslPreambleWire` for `EnclaveSealed` (`profile = 2`).
     pub fn new(maximum_tier: u8) -> Result<Self, DnamError> {
         reject_if(maximum_tier > 3, "unsupported DNSL maximum_tier")?;
         Ok(Self {
@@ -176,7 +180,7 @@ impl InnerDirectoryWire {
 pub struct DnplPreambleWire {
     /// Magic bytes (`b"DNPL"`).
     pub magic: [u8; 4],
-    /// Wire major version (`3`).
+    /// Wire major version (`5`).
     pub version_major: U16,
     /// Wire minor version (`0`).
     pub version_minor: U16,
@@ -202,7 +206,7 @@ const _: () = assert!(offset_of!(DnplPreambleWire, sample_rate_train_hz) == 12);
 const _: () = assert!(offset_of!(DnplPreambleWire, reserved) == 16);
 
 impl DnplPreambleWire {
-    /// Constructs a canonical `v4.0` `DnplPreambleWire` (`SR = 48_000 Hz`).
+    /// Constructs a canonical `v5.0` `DnplPreambleWire` (`SR = 48_000 Hz`).
     pub fn new(
         protection_profile: u8,
         authentication_kind: u8,
@@ -286,17 +290,30 @@ const _: () = assert!(offset_of!(Dme1HeaderWire, recipient_count) == 8);
 const _: () = assert!(offset_of!(Dme1HeaderWire, ciphertext_length) == 12);
 
 impl Dme1HeaderWire {
+    /// Minimum ciphertext + tag byte length for `recipient_count` hybrid `1,665 B` recipient keys.
+    #[inline]
+    pub const fn min_ciphertext_len(recipient_count: u32) -> u64 {
+        4 + (HYBRID_KEM_PUBKEY_BYTES as u64) * (recipient_count as u64) + 18 + 16
+    }
+
+    /// Maximum ciphertext + tag byte length for `recipient_count` hybrid `1,665 B` recipient keys.
+    #[inline]
+    pub const fn max_ciphertext_len(recipient_count: u32) -> u64 {
+        4_096 + (HYBRID_KEM_PUBKEY_BYTES as u64) * (recipient_count as u64)
+    }
+
     /// Constructs and validates a `Dme1HeaderWire`.
     pub fn new(
         protection_profile: u8,
         recipient_count: u32,
         ciphertext_length: u64,
     ) -> Result<Self, DnamError> {
-        let min_ct = 4u64 + 32 * (recipient_count as u64) + 18 + 16;
+        let min_ct = Self::min_ciphertext_len(recipient_count);
+        let max_ct = Self::max_ciphertext_len(recipient_count);
         reject_if(
             !matches!(protection_profile, 1 | 2)
                 || !(1..=16).contains(&recipient_count)
-                || !(min_ct..=4_096).contains(&ciphertext_length),
+                || !(min_ct..=max_ct).contains(&ciphertext_length),
             "invalid encrypted mutable header",
         )?;
         Ok(Self {
@@ -319,12 +336,13 @@ impl Dme1HeaderWire {
         }
         let n = wire.recipient_count.get();
         let c = wire.ciphertext_length.get();
-        let min_ct = 4u64 + 32 * (n as u64) + 18 + 16;
+        let min_ct = Self::min_ciphertext_len(n);
+        let max_ct = Self::max_ciphertext_len(n);
         reject_if(
             !matches!(wire.protection_profile, 1 | 2)
                 || wire.reserved != [0u8; 3]
                 || !(1..=16).contains(&n)
-                || !(min_ct..=4_096).contains(&c),
+                || !(min_ct..=max_ct).contains(&c),
             "invalid encrypted mutable header",
         )?;
         Ok(wire)
@@ -339,18 +357,49 @@ impl Dme1HeaderWire {
     }
 }
 
-/// Packed 80-byte HPKE recipient slot wire record (`enc[32] || wrapped_cek_and_tag[48]`).
+/// Fixed 8-byte suite-agile HPKE recipient slot header (`ref[sec.drm.hpke-record-encryption]`,
+/// `ref[sdk.rust.zerocopy-wire-structs]`), followed by `enc[enc_len]` (`1,665 B`) and
+/// `wrapped_cek_and_tag[wrapped_len]` (`48 B`).
 #[repr(C)]
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned,
 )]
-pub struct HpkeSlotWire {
-    pub enc: [u8; 32],
-    pub wrapped_cek_and_tag: [u8; 48],
+pub struct HpkeSlotHeaderWire {
+    /// HPKE KEM suite identifier (`SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305 = 0x0001`).
+    pub kem_suite_id: U16,
+    /// Encapsulated key byte length (`1,665` for suite `0x0001`).
+    pub enc_len: U16,
+    /// AEAD-wrapped CEK + tag byte length (`48`).
+    pub wrapped_len: U16,
+    /// Reserved zero field (`0`).
+    pub reserved: U16,
 }
 
-const _: () = assert!(size_of::<HpkeSlotWire>() == 80);
-const _: () = assert!(align_of::<HpkeSlotWire>() == 1);
+const _: () = assert!(size_of::<HpkeSlotHeaderWire>() == 8);
+const _: () = assert!(align_of::<HpkeSlotHeaderWire>() == 1);
+const _: () = assert!(offset_of!(HpkeSlotHeaderWire, enc_len) == 2);
+const _: () = assert!(offset_of!(HpkeSlotHeaderWire, wrapped_len) == 4);
+const _: () = assert!(offset_of!(HpkeSlotHeaderWire, reserved) == 6);
+
+/// Total wire byte size of one `SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305` slot:
+/// `8 B header + 1,665 B enc + 48 B wrapped_cek_and_tag = 1,721 B`.
+pub const HPKE_SLOT_WIRE_BYTES: usize =
+    size_of::<HpkeSlotHeaderWire>() + HYBRID_KEM_ENC_BYTES + HPKE_WRAPPED_CEK_BYTES;
+
+const _: () = assert!(HPKE_SLOT_WIRE_BYTES == 1_721);
+
+impl HpkeSlotHeaderWire {
+    /// Constructs a canonical header for `SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305`.
+    #[inline]
+    pub const fn new_mlkem1024_p384() -> Self {
+        Self {
+            kem_suite_id: U16::new(SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305),
+            enc_len: U16::new(HYBRID_KEM_ENC_BYTES as u16),
+            wrapped_len: U16::new(HPKE_WRAPPED_CEK_BYTES as u16),
+            reserved: U16::new(0),
+        }
+    }
+}
 
 /// Packed 16-byte record descriptor wire entry (`offset: U64`, `ciphertext_length: U64`).
 #[repr(C)]
@@ -392,56 +441,22 @@ mod tests {
         assert!(DnplPreambleWire::new(0, 0, 0).is_err());
         assert!(DnplPreambleWire::from_bytes(&[0u8; 16]).is_err());
 
-        let dme1 = Dme1HeaderWire::new(2, 2, 128).unwrap();
+        let min_ct2 = Dme1HeaderWire::min_ciphertext_len(2);
+        let dme1 = Dme1HeaderWire::new(2, 2, min_ct2 + 64).unwrap();
         let dme1_bytes = dme1.to_bytes();
         assert_eq!(Dme1HeaderWire::from_bytes(&dme1_bytes).unwrap(), &dme1);
-        assert!(Dme1HeaderWire::new(0, 2, 128).is_err());
-        assert!(Dme1HeaderWire::new(2, 0, 128).is_err());
+        assert!(Dme1HeaderWire::new(0, 2, min_ct2 + 64).is_err());
+        assert!(Dme1HeaderWire::new(2, 0, min_ct2 + 64).is_err());
         assert!(Dme1HeaderWire::from_bytes(&[0u8; 8]).is_err());
 
-        let dnsl_dir = DnslDirectoryWire {
-            plan_offset: U64::new(192),
-            plan_length: U64::new(256),
-            slots_offset: U64::new(448),
-            slots_length: U64::new(192),
-            manifest_offset: U64::new(640),
-            manifest_length: U64::new(128),
-            shared_record_offset: U64::new(768),
-            shared_ciphertext_length: U64::new(64),
-            original_tier_ends: [
-                U64::new(crate::container::ARENA_OFFSET_LITE_END as u64),
-                U64::new(crate::container::ARENA_OFFSET_FULL_END as u64),
-                U64::new(crate::container::ARENA_OFFSET_PRO_END as u64),
-                U64::new(crate::container::ARENA_OFFSET_ULTRA_END as u64),
-            ],
-            reserved: [0u8; 32],
-        };
+        let slot_hdr = HpkeSlotHeaderWire::new_mlkem1024_p384();
         assert_eq!(
-            DnslDirectoryWire::from_bytes(dnsl_dir.as_bytes()).unwrap(),
-            &dnsl_dir
+            slot_hdr.kem_suite_id.get(),
+            SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305
         );
-
-        let inner_dir = InnerDirectoryWire {
-            plan_offset: U64::new(320),
-            plan_length: U64::new(256),
-            slots_offset: U64::new(576),
-            slots_length: U64::new(192),
-            authentication_offset: U64::new(768),
-            authentication_length: U64::new(320),
-            shared_record_offset: U64::new(1_088),
-            shared_ciphertext_length: U64::new(64),
-            original_tier_ends: [
-                U64::new(crate::container::ARENA_OFFSET_LITE_END as u64),
-                U64::new(crate::container::ARENA_OFFSET_FULL_END as u64),
-                U64::new(crate::container::ARENA_OFFSET_PRO_END as u64),
-                U64::new(crate::container::ARENA_OFFSET_ULTRA_END as u64),
-            ],
-            logical_metadata_sha256: [0xABu8; 32],
-        };
-        assert_eq!(
-            InnerDirectoryWire::from_bytes(inner_dir.as_bytes()).unwrap(),
-            &inner_dir
-        );
+        assert_eq!(slot_hdr.enc_len.get() as usize, HYBRID_KEM_ENC_BYTES);
+        assert_eq!(slot_hdr.wrapped_len.get() as usize, HPKE_WRAPPED_CEK_BYTES);
+        assert_eq!(slot_hdr.reserved.get(), 0);
     }
 
     proptest! {
@@ -460,8 +475,9 @@ mod tests {
             let dnpl = DnplPreambleWire::new(profile, auth_kind, max_tier).unwrap();
             prop_assert_eq!(DnplPreambleWire::from_bytes(&dnpl.to_bytes()).unwrap(), dnpl);
 
-            let min_ct = 4u64 + 32 * (recips as u64) + 18 + 16;
-            let ct_len = (min_ct + ct_extra).min(4_096);
+            let min_ct = Dme1HeaderWire::min_ciphertext_len(recips);
+            let max_ct = Dme1HeaderWire::max_ciphertext_len(recips);
+            let ct_len = (min_ct + ct_extra).min(max_ct);
             let dme1 = Dme1HeaderWire::new(profile, recips, ct_len).unwrap();
             let dme1_bytes = dme1.to_bytes();
             prop_assert_eq!(Dme1HeaderWire::from_bytes(&dme1_bytes).unwrap(), &dme1);

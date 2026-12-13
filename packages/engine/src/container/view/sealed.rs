@@ -13,14 +13,14 @@ use super::{DnamContainerView, auth, decode_shared_controls_extent};
 use crate::memory::ArenaStorage;
 use crate::provenance::{
     CryptoProvider, VerificationStatus, unseal_dnsl_up_to_tier, verify_container_provenance,
-    verify_container_provenance_for_dai1_prefix,
+    verify_container_provenance_for_dai2_prefix,
 };
 use crate::schema::{DnamError, DnamJsonHeader};
 use crate::types::Tier;
 
 impl<'a> DnamContainerView<'a> {
     /// Loads, cryptographically verifies, and decrypts a canonical `v5.0` `.dnam-seal` (`b"DNSL"`)
-    /// container directly via `DnslPreambleWire`, `DnslDirectoryWire`, `DSA1`, `DNPL`, `DAI1`, and
+    /// container directly via `DnslPreambleWire`, `DnslDirectoryWire`, `DSA2`, `DNPL`, `DAI2`, and
     /// `DME1` AEAD records (`ref[sec.drm.dnsl-public-framing]`).
     pub fn from_sealed_bytes<C: CryptoProvider>(
         bytes: &'a [u8],
@@ -64,13 +64,13 @@ impl<'a> DnamContainerView<'a> {
             if is_full_ultra || has_tier_shas {
                 verify_container_provenance(&header, true, &unsealed.arena_bytes, crypto)?
             } else {
-                verify_container_provenance_for_dai1_prefix(&header, crypto)?
+                verify_container_provenance_for_dai2_prefix(&header, crypto)?
             }
         } else {
             VerificationStatus::MarketplaceVerified {
                 signer_id: header.metadata.author.clone().unwrap_or_default(),
                 marketplace_id: alloc::string::String::from("dnam-marketplace"),
-                license_id: alloc::string::String::from("dai1"),
+                license_id: alloc::string::String::from("dai2"),
                 license_tier: unsealed.retained_tier.as_str().to_string(),
             }
         };
@@ -241,9 +241,9 @@ mod tests {
         let hybrid = build_dnam_container_from_dnam_bin(&mut hdr, &dnam_bin).unwrap();
 
         let oem_seed = [41u8; 32];
-        let oem_pk = RustCryptoProvider::ed25519_pubkey_from_seed(&oem_seed);
-        let dev_sk = [42u8; 32];
-        let dev_pk = RustCryptoProvider::x25519_pubkey_from_secret(&dev_sk);
+        let oem_pk = RustCryptoProvider::slh_dsa_192s_pubkey_from_seed(&oem_seed);
+        let dev_seed = [42u8; 32];
+        let dev_pk = RustCryptoProvider::hybrid_kem_pubkey_from_seed(&dev_seed).unwrap();
         let dev_id = "2122232425262728292a2b2c2d2e2f30";
         let cert = RustCryptoProvider::sign_oem_device_certificate(
             &oem_seed,
@@ -254,15 +254,15 @@ mod tests {
         )
         .unwrap();
         let mp_seed = [51u8; 32];
-        let mp_pk = RustCryptoProvider::ed25519_pubkey_from_seed(&mp_seed);
+        let mp_pk = RustCryptoProvider::composite_pubkey_from_seed(&mp_seed).unwrap();
         let crypto = RustCryptoProvider::new()
-            .with_device_key(dev_id, dev_sk)
+            .with_device_key(dev_id, dev_seed)
             .with_marketplace_pubkey(mp_pk);
 
         let sealed = seal_dnam_container(
             &hybrid,
             &[cert],
-            &[("darkglass", oem_pk)],
+            &[("darkglass", oem_pk.as_slice())],
             &mp_seed,
             &[52u8; 32],
             &[54u8; 32],

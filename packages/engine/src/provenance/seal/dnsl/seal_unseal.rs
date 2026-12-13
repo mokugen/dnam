@@ -1,4 +1,5 @@
-//! Canonical `v4.0` `.dnam-seal` (`b"DNSL"`) reader, verifier, and unsealer.
+//! Canonical `v5.0` `.dnam-seal` (`b"DNSL"`) suite-agile PQC reader, verifier, and unsealer
+//! (`ADR-0031`).
 
 use alloc::vec::Vec;
 
@@ -7,16 +8,17 @@ use zerocopy::{FromBytes, IntoBytes};
 
 use super::unsealed_dnam::{assemble_unsealed_open_dnam, extract_verified_logical_dbin_prefix};
 use super::{
-    DSA1_MAGIC, Dsa1ManifestHeaderWire, MAX_SEAL_RECIPIENTS, UnsealedDnslInner, align64_usize,
+    DSA2_MAGIC, Dsa2ManifestHeaderWire, MAX_SEAL_RECIPIENTS, UnsealedDnslInner, align64_usize,
     extract_section_slice, pad_to_64,
 };
 use crate::container::{DmueFooterWire, DnamDirectoryWire, DnamPreambleWire, align64_u64};
+use crate::provenance::pqc::{SUITE_SIG_MLDSA87_ECDSA_P384_SHA384, validate_sig_suite_lengths};
 use crate::provenance::provider::CryptoProvider;
 use crate::provenance::security::{
-    Dai1Envelope, Dme1HeaderWire, DnplPreambleWire, DnslDirectoryWire, DnslPreambleWire,
-    InnerDirectoryWire, build_buyer_receipt_v1, build_creator_manifest_v1,
-    build_hpke_slot_binding_v1, build_mutable_content_aad_v1, build_mutable_hpke_binding_v1,
-    build_outer_manifest_v1, build_plaintext_shared_v1_with_dbin, build_prewrap_plan_v1,
+    Dai2Envelope, Dme1HeaderWire, DnplPreambleWire, DnslDirectoryWire, DnslPreambleWire,
+    HPKE_SLOT_WIRE_BYTES, InnerDirectoryWire, build_buyer_receipt_v2, build_creator_manifest_v2,
+    build_hpke_slot_binding_v2, build_mutable_content_aad_v2, build_mutable_hpke_binding_v2,
+    build_outer_manifest_v2, build_plaintext_shared_v1_with_dbin, build_prewrap_plan_v2,
     build_record_aad_v1, build_record_nonce_v1, compute_ciphertext_prefixes_v1,
     compute_creator_signed_manifest_sha256, compute_encrypted_structural_metadata_sha256,
     compute_license_policy_sha256, compute_logical_metadata_sha256, compute_mutable_wrap_sha256,
@@ -47,8 +49,8 @@ struct VerifiedInnerDnpl {
     dbin_prefix: Vec<u8>,
     arena_bytes: Vec<u8>,
     tier_ends: [usize; 4],
-    dai1_bytes: Vec<u8>,
-    dai1: Dai1Envelope,
+    dai2_bytes: Vec<u8>,
+    dai2: Dai2Envelope,
 }
 
 fn extract_plan_domain_bytes<'a>(plan: &'a [u8], tag: &[u8]) -> Result<&'a [u8], DnamError> {
@@ -94,7 +96,7 @@ fn build_prewrap_plan_with_same_issuance(
         "invalid issuance_id length in pre-wrap plan",
     )?;
     issuance_id.copy_from_slice(id_slice);
-    build_prewrap_plan_v1(
+    build_prewrap_plan_v2(
         &issuance_id,
         layer,
         profile,
@@ -119,54 +121,62 @@ pub fn parse_and_decrypt_dme1_frame<C: CryptoProvider>(
         n != recipient_key_ids.len(),
         "DME1 recipient count mismatch",
     )?;
-    let expected_len = 20 + 80 * n + c_len;
+    let slots_bytes = HPKE_SLOT_WIRE_BYTES * n;
+    let expected_len = 20 + slots_bytes + c_len;
     reject_if(
         frame_bytes.len() != expected_len,
         "invalid DME1 frame length",
     )?;
 
-    let mut slots_vec = Vec::with_capacity(4 + 80 * n);
+    let mut slots_vec = Vec::with_capacity(4 + slots_bytes);
     slots_vec.extend_from_slice(U32::new(n as u32).as_bytes());
-    slots_vec.extend_from_slice(&frame_bytes[20..20 + 80 * n]);
+    slots_vec.extend_from_slice(&frame_bytes[20..20 + slots_bytes]);
     let slots = parse_hpke_slot_vector(&slots_vec, n, MAX_SEAL_RECIPIENTS)?;
 
     let local_pk = crypto
-        .device_pubkey_x25519()
+        .device_pubkey_hpke()
         .ok_or(DnamError::EncryptedArenaRequiresDeviceKey)?;
     let local_kid = sha256_digest(&local_pk);
     let slot_idx = recipient_key_ids
         .iter()
         .position(|k| k == &local_kid)
         .ok_or(DnamError::CryptoVerificationFailed(
-            "local X25519 key not present in DME1 recipient slots",
+            "local HPKE key not present in DME1 recipient slots",
         ))?;
 
     let (hdr_20b, _) = <[u8; 20]>::read_from_prefix(frame_bytes)
         .map_err(|_| DnamError::CryptoVerificationFailed("truncated DME1 header"))?;
     let mut_wrap_sha =
         compute_mutable_wrap_sha256(record_context_sha256, &hdr_20b, recipient_key_ids)?;
-    let info = build_mutable_hpke_binding_v1(
-        b"DNAM-MUTABLE-HPKE-INFO-V1",
+    let info = build_mutable_hpke_binding_v2(
+        b"DNAM-MUTABLE-HPKE-INFO-V2",
         &mut_wrap_sha,
         slot_idx as u32,
         &local_kid,
     )?;
-    let aad = build_mutable_hpke_binding_v1(
-        b"DNAM-MUTABLE-HPKE-AAD-V1",
+    let aad = build_mutable_hpke_binding_v2(
+        b"DNAM-MUTABLE-HPKE-AAD-V2",
         &mut_wrap_sha,
         slot_idx as u32,
         &local_kid,
     )?;
-    let cek_mut = crypto.hpke_open_slot_cek(&slots[slot_idx].0, &info, &aad, &slots[slot_idx].1)?;
-    let content_aad = build_mutable_content_aad_v1(&mut_wrap_sha, &slots)?;
-    let ct_slice = &frame_bytes[20 + 80 * n..];
+    let slot = &slots[slot_idx];
+    let cek_mut = crypto.hpke_open_slot_cek(
+        slot.kem_suite_id,
+        &slot.enc,
+        &info,
+        &aad,
+        &slot.wrapped_cek_and_tag,
+    )?;
+    let content_aad = build_mutable_content_aad_v2(&mut_wrap_sha, &slots)?;
+    let ct_slice = &frame_bytes[20 + slots_bytes..];
     let pt = crypto.aead_chacha20poly1305_open(&cek_mut, &[0u8; 12], &content_aad, ct_slice)?;
     parse_dme1_decrypted_plaintext(&pt, recipient_key_ids)
 }
 
 fn verify_and_decrypt_outer_dnsl<C: CryptoProvider>(
     sealed_bytes: &[u8],
-    pinned_mp_pk: &[u8; 32],
+    pinned_mp_pk: &[u8],
     crypto: &C,
     max_supported_tier: Tier,
 ) -> Result<VerifiedOuterDnsl, DnamError> {
@@ -200,7 +210,8 @@ fn verify_and_decrypt_outer_dnsl<C: CryptoProvider>(
         !outer_dir.slots_offset.get().is_multiple_of(64)
             || !outer_dir.manifest_offset.get().is_multiple_of(64)
             || !outer_dir.shared_record_offset.get().is_multiple_of(64)
-            || outer_dir.manifest_length.get() != (105 + 33 * m_tiers) as u64,
+            || outer_dir.manifest_length.get()
+                != Dsa2ManifestHeaderWire::wire_byte_len(m_tiers) as u64,
         "invalid DNSL alignment or manifest length",
     )?;
     let outer_tier_ends = outer_dir.original_tier_ends.map(U64::get);
@@ -224,23 +235,31 @@ fn verify_and_decrypt_outer_dnsl<C: CryptoProvider>(
     let rec_key_ids = parse_recipient_key_ids(rec_key_ids_slice, MAX_SEAL_RECIPIENTS)?;
     let outer_slots = parse_hpke_slot_vector(slots_slice, rec_key_ids.len(), MAX_SEAL_RECIPIENTS)?;
 
-    let (dsa1_hdr, dsa1_rest) = Dsa1ManifestHeaderWire::read_from_prefix(manifest_slice)
-        .map_err(|_| DnamError::CryptoVerificationFailed("truncated DSA1 manifest"))?;
+    let (dsa2_hdr, dsa2_rest) = Dsa2ManifestHeaderWire::read_from_prefix(manifest_slice)
+        .map_err(|_| DnamError::CryptoVerificationFailed("truncated DSA2 manifest"))?;
+    let sig_suite_id = dsa2_hdr.sig_suite_id.get();
+    let k_len = dsa2_hdr.pubkey_len.get() as usize;
+    let s_len = dsa2_hdr.sig_len.get() as usize;
     reject_if(
-        dsa1_hdr.magic != DSA1_MAGIC
-            || dsa1_hdr.original_maximum_tier != outer_preamble.maximum_tier
-            || dsa1_hdr.reserved != [0, 0, 0]
-            || &dsa1_hdr.outer_signer_public_key != pinned_mp_pk,
-        "DSA1 manifest header or signer mismatch",
+        dsa2_hdr.magic != DSA2_MAGIC
+            || sig_suite_id != SUITE_SIG_MLDSA87_ECDSA_P384_SHA384
+            || dsa2_hdr.original_maximum_tier != outer_preamble.maximum_tier
+            || dsa2_hdr.reserved != 0,
+        "DSA2 manifest header mismatch",
     )?;
-    let pfxs_end = 1 + 33 * m_tiers;
+    validate_sig_suite_lengths(sig_suite_id, k_len, s_len)?;
+    let pfxs_len = 1 + 33 * m_tiers;
     reject_if(
-        dsa1_rest.len() != pfxs_end + 64,
-        "invalid DSA1 manifest length",
+        dsa2_rest.len() != k_len + pfxs_len + s_len,
+        "invalid DSA2 manifest length",
     )?;
-    let outer_ct_prefixes = parse_prefix_list(&dsa1_rest[..pfxs_end], outer_preamble.maximum_tier)?;
-    let mut outer_sig = [0u8; 64];
-    outer_sig.copy_from_slice(&dsa1_rest[pfxs_end..]);
+    let outer_pk = &dsa2_rest[..k_len];
+    reject_if(outer_pk != pinned_mp_pk, "DSA2 outer signer key mismatch")?;
+    let outer_ct_prefixes = parse_prefix_list(
+        &dsa2_rest[k_len..k_len + pfxs_len],
+        outer_preamble.maximum_tier,
+    )?;
+    let outer_sig = &dsa2_rest[k_len + pfxs_len..];
 
     let outer_wrap_sha = compute_wrap_plan_sha256(plan_slice);
     let outer_rec_ctx_sha = compute_record_context_sha256(&outer_wrap_sha, slots_slice);
@@ -304,13 +323,19 @@ fn verify_and_decrypt_outer_dnsl<C: CryptoProvider>(
         &sealed_bytes[64..192],
         &public_aux,
     );
-    let expected_outer_manifest = build_outer_manifest_v1(
+    let expected_outer_manifest = build_outer_manifest_v2(
+        sig_suite_id,
         pinned_mp_pk,
         &outer_pub_meta,
         &outer_rec_ctx_sha,
         &outer_ct_prefixes,
     )?;
-    crypto.ed25519_verify(pinned_mp_pk, &expected_outer_manifest, &outer_sig)?;
+    crypto.verify_signature(
+        sig_suite_id,
+        pinned_mp_pk,
+        &expected_outer_manifest,
+        outer_sig,
+    )?;
 
     let computed_outer_ct_pfxs = compute_ciphertext_prefixes_v1(
         &outer_rec_ctx_sha,
@@ -320,7 +345,7 @@ fn verify_and_decrypt_outer_dnsl<C: CryptoProvider>(
     for (t_idx, pfx) in computed_outer_ct_pfxs.iter().enumerate() {
         if outer_ct_prefixes.get(t_idx) != Some(pfx) {
             return Err(DnamError::CryptoVerificationFailed(
-                "DSA1 outer ciphertext prefix digest mismatch",
+                "DSA2 outer ciphertext prefix digest mismatch",
             ));
         }
     }
@@ -345,31 +370,33 @@ fn verify_and_decrypt_outer_dnsl<C: CryptoProvider>(
     )?;
 
     let local_pk = crypto
-        .device_pubkey_x25519()
+        .device_pubkey_hpke()
         .ok_or(DnamError::EncryptedArenaRequiresDeviceKey)?;
     let local_kid = sha256_digest(&local_pk);
     let slot_idx = rec_key_ids.iter().position(|k| k == &local_kid).ok_or(
         DnamError::CryptoVerificationFailed(
-            "local hardware X25519 key is not in .dnam-seal recipient slots",
+            "local hardware HPKE key is not in .dnam-seal recipient slots",
         ),
     )?;
-    let outer_info = build_hpke_slot_binding_v1(
-        b"DNAM-HPKE-INFO-V1",
+    let outer_info = build_hpke_slot_binding_v2(
+        b"DNAM-HPKE-INFO-V2",
         &outer_wrap_sha,
         slot_idx as u32,
         &local_kid,
     )?;
-    let outer_aad = build_hpke_slot_binding_v1(
-        b"DNAM-HPKE-AAD-V1",
+    let outer_aad = build_hpke_slot_binding_v2(
+        b"DNAM-HPKE-AAD-V2",
         &outer_wrap_sha,
         slot_idx as u32,
         &local_kid,
     )?;
+    let slot = &outer_slots[slot_idx];
     let cek_outer = crypto.hpke_open_slot_cek(
-        &outer_slots[slot_idx].0,
+        slot.kem_suite_id,
+        &slot.enc,
         &outer_info,
         &outer_aad,
-        &outer_slots[slot_idx].1,
+        &slot.wrapped_cek_and_tag,
     )?;
 
     let mut outer_plains = Vec::with_capacity(outer_rec_slices.len());
@@ -393,7 +420,7 @@ fn verify_and_decrypt_outer_dnsl<C: CryptoProvider>(
 
 fn verify_and_decrypt_inner_dnpl<C: CryptoProvider>(
     outer: &VerifiedOuterDnsl,
-    pinned_mp_pk: &[u8; 32],
+    pinned_mp_pk: &[u8],
     crypto: &C,
 ) -> Result<VerifiedInnerDnpl, DnamError> {
     let inner_rec0 = &outer.outer_plains[0];
@@ -454,7 +481,7 @@ fn verify_and_decrypt_inner_dnpl<C: CryptoProvider>(
         inner_dir.slots_offset.get(),
         inner_dir.slots_length.get(),
     )?;
-    let dai1_slice = extract_section_slice(
+    let dai2_slice = extract_section_slice(
         inner_rec0,
         inner_dir.authentication_offset.get(),
         inner_dir.authentication_length.get(),
@@ -491,29 +518,31 @@ fn verify_and_decrypt_inner_dnpl<C: CryptoProvider>(
     let inner_wrap_sha = compute_wrap_plan_sha256(inner_plan);
     let inner_rec_ctx_sha = compute_record_context_sha256(&inner_wrap_sha, inner_slots_slice);
 
-    let dai1 = Dai1Envelope::from_bytes(dai1_slice)?;
-    if &dai1.marketplace_pubkey != pinned_mp_pk {
+    let dai2 = Dai2Envelope::from_bytes(dai2_slice)?;
+    if dai2.marketplace_pubkey.as_slice() != pinned_mp_pk {
         return Err(DnamError::CryptoVerificationFailed(
-            "DAI1 marketplace_pubkey mismatch against pinned trusted marketplace key",
+            "DAI2 marketplace_pubkey mismatch against pinned trusted marketplace key",
         ));
     }
-    let inner_info = build_hpke_slot_binding_v1(
-        b"DNAM-HPKE-INFO-V1",
+    let inner_info = build_hpke_slot_binding_v2(
+        b"DNAM-HPKE-INFO-V2",
         &inner_wrap_sha,
         outer.slot_idx as u32,
         &outer.local_kid,
     )?;
-    let inner_aad = build_hpke_slot_binding_v1(
-        b"DNAM-HPKE-AAD-V1",
+    let inner_aad = build_hpke_slot_binding_v2(
+        b"DNAM-HPKE-AAD-V2",
         &inner_wrap_sha,
         outer.slot_idx as u32,
         &outer.local_kid,
     )?;
+    let slot = &inner_slots[outer.slot_idx];
     let cek_inner = crypto.hpke_open_slot_cek(
-        &inner_slots[outer.slot_idx].0,
+        slot.kem_suite_id,
+        &slot.enc,
         &inner_info,
         &inner_aad,
-        &inner_slots[outer.slot_idx].1,
+        &slot.wrapped_cek_and_tag,
     )?;
 
     let shared_bytes = crypto.aead_chacha20poly1305_open(
@@ -554,9 +583,9 @@ fn verify_and_decrypt_inner_dnpl<C: CryptoProvider>(
         &inner_tier_ct_refs,
     )?;
     for (t_idx, pfx) in computed_inner_ct_pfxs.iter().enumerate() {
-        if dai1.inner_ciphertext_prefixes.get(t_idx) != Some(pfx) {
+        if dai2.inner_ciphertext_prefixes.get(t_idx) != Some(pfx) {
             return Err(DnamError::CryptoVerificationFailed(
-                "DAI1 inner ciphertext prefix digest mismatch",
+                "DAI2 inner ciphertext prefix digest mismatch",
             ));
         }
     }
@@ -587,35 +616,42 @@ fn verify_and_decrypt_inner_dnpl<C: CryptoProvider>(
         &tier_slices,
     )?;
     for (t_idx, pfx) in buyer_pfxs.iter().enumerate() {
-        if dai1.buyer_prefixes.get(t_idx) != Some(pfx) {
+        if dai2.buyer_prefixes.get(t_idx) != Some(pfx) {
             return Err(DnamError::CryptoVerificationFailed(
-                "DAI1 buyer plaintext prefix digest mismatch",
+                "DAI2 buyer plaintext prefix digest mismatch",
             ));
         }
     }
-    let creator_manifest =
-        build_creator_manifest_v1(&dai1.creator_pubkey, &hdr_sha, &dai1.master_prefixes)?;
-    crypto.ed25519_verify(
-        &dai1.creator_pubkey,
+    let creator_manifest = build_creator_manifest_v2(
+        dai2.creator_sig_suite_id,
+        &dai2.creator_pubkey,
+        &hdr_sha,
+        &dai2.master_prefixes,
+    )?;
+    crypto.verify_signature(
+        dai2.creator_sig_suite_id,
+        &dai2.creator_pubkey,
         &creator_manifest,
-        &dai1.creator_signature,
+        &dai2.creator_signature,
     )?;
     let creator_signed_sha =
-        compute_creator_signed_manifest_sha256(&creator_manifest, &dai1.creator_signature);
-    let policy_sha = compute_license_policy_sha256(&dai1.policy_bytes);
-    let expected_buyer_msg = build_buyer_receipt_v1(
-        &dai1.marketplace_pubkey,
+        compute_creator_signed_manifest_sha256(&creator_manifest, &dai2.creator_signature);
+    let policy_sha = compute_license_policy_sha256(&dai2.policy_bytes);
+    let expected_buyer_msg = build_buyer_receipt_v2(
+        dai2.buyer_sig_suite_id,
+        &dai2.marketplace_pubkey,
         &creator_signed_sha,
         &policy_sha,
         2,
-        &dai1.buyer_prefixes,
+        &dai2.buyer_prefixes,
         Some(&inner_rec_ctx_sha),
-        &dai1.inner_ciphertext_prefixes,
+        &dai2.inner_ciphertext_prefixes,
     )?;
-    crypto.ed25519_verify(
+    crypto.verify_signature(
+        dai2.buyer_sig_suite_id,
         pinned_mp_pk,
         &expected_buyer_msg,
-        &dai1.marketplace_signature,
+        &dai2.marketplace_signature,
     )?;
 
     Ok(VerifiedInnerDnpl {
@@ -626,8 +662,8 @@ fn verify_and_decrypt_inner_dnpl<C: CryptoProvider>(
         dbin_prefix,
         arena_bytes,
         tier_ends,
-        dai1_bytes: dai1_slice.to_vec(),
-        dai1,
+        dai2_bytes: dai2_slice.to_vec(),
+        dai2,
     })
 }
 
@@ -672,8 +708,8 @@ fn maybe_decrypt_dme1_trailer<C: CryptoProvider>(
     Ok(Some(decrypted))
 }
 
-/// Verifies and decrypts a canonical `v4.0` `.dnam-seal` (`b"DNSL"`) envelope up to `max_supported_tier`
-/// fail-closed against `crypto.marketplace_pubkey()` and `crypto.device_pubkey_x25519()`.
+/// Verifies and decrypts a canonical `v5.0` `.dnam-seal` (`b"DNSL"`) envelope up to `max_supported_tier`
+/// fail-closed against `crypto.marketplace_pubkey()` and `crypto.device_pubkey_hpke()`.
 pub fn unseal_dnsl_up_to_tier<C: CryptoProvider>(
     sealed_bytes: &[u8],
     crypto: &C,
@@ -716,16 +752,16 @@ pub fn unseal_dnsl_up_to_tier<C: CryptoProvider>(
         header_json_bytes: inner.header_json_bytes,
         shared_bytes: inner.shared_bytes,
         dbin_prefix: inner.dbin_prefix,
-        auth_bytes: inner.dai1_bytes,
+        auth_bytes: inner.dai2_bytes,
         arena_bytes: inner.arena_bytes,
         tier_ends: inner.tier_ends,
         mutable_json,
-        dai1: inner.dai1,
+        dai2: inner.dai2,
     })
 }
 
-/// Unseals a canonical `v4.0` `.dnam-seal` (`b"DNSL"`) envelope into a validated canonical
-/// `v4.0` plaintext `.dnam` container (`DnamPreambleWire`, `DnamDirectoryWire`, JCS header,
+/// Unseals a canonical `v5.0` `.dnam-seal` (`b"DNSL"`) envelope into a validated canonical
+/// `v5.0` plaintext `.dnam` container (`DnamPreambleWire`, `DnamDirectoryWire`, JCS header,
 /// `shared_extent`, `DCRC`, `Arena 0..retained`, and `DMU1`/`DMUE`), failing closed when
 /// `crypto.marketplace_pubkey()` is absent or verification fails.
 pub fn unseal_dnam_container<C: CryptoProvider>(

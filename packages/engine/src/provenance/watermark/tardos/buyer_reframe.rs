@@ -1,15 +1,15 @@
-//! Buyer Container Re-Framing for `v4.0` (`"sona"`) `.dnam` Containers with Embedded `dbin_prefix`
+//! Buyer Container Re-Framing for `v5.0` (`"sona"`) `.dnam` Containers with Embedded `dbin_prefix`
 //! (`ref[sec.sig.prefix-delegation]`, `ref[sec.watermark.tardos-code]`).
 //!
 //! When a buyer watermark (Mechanism A1/A2/B or Layer 2 phase coding) modifies `Arena 0..=max` inside
-//! an open (`DCRC`) or split-signature (`DAU1`) `.dnam` container carrying an embedded Layer 0
+//! an open (`DCRC`) or split-signature (`DAU2`) `.dnam` container carrying an embedded Layer 0
 //! `.dnam-bin` prefix (`dbin_prefix_bytes > 0`):
 //! - Recomputes `.dnam-bin` `tier_arena_crc32c[0..=max]` and `prefix_crc32c` inside `dbin_prefix`
 //!   (while keeping creator-authored `dbin_prefix` register & control bytes intact).
 //! - Recomputes outer `DCRC` (`crc_prefix`, `crc_dbin_prefix`, `crc_tiers`) for `DCRC` containers.
 //! - Recomputes buyer `L_buyer` prefix digests committing to `F("dbin_prefix", exact_dbin_prefix)`
-//!   and signs the marketplace receipt while preserving `L_master` and `creator_signature` verbatim
-//!   on `DAU1` buyer containers.
+//!   and signs the RFC 10073 marketplace receipt while preserving `L_master` and `creator_signature`
+//!   verbatim on `DAU2` buyer containers.
 
 #[cfg(feature = "crypto")]
 use alloc::vec;
@@ -28,8 +28,10 @@ use crate::container::{V4_HEADER_OFFSET, V4_PREAMBLE_SIZE};
 #[cfg(feature = "crypto")]
 use crate::provenance::RustCryptoProvider;
 #[cfg(feature = "crypto")]
+use crate::provenance::pqc::{COMPOSITE_SIG_BYTES, SUITE_SIG_MLDSA87_ECDSA_P384_SHA384};
+#[cfg(feature = "crypto")]
 use crate::provenance::security::{
-    Dau1Envelope, build_buyer_receipt_v1, build_creator_manifest_v1,
+    Dau2Envelope, build_buyer_receipt_v2, build_creator_manifest_v2,
     build_plaintext_shared_v1_with_dbin, compute_creator_signed_manifest_sha256,
     compute_license_policy_sha256, compute_plaintext_prefixes_v1,
 };
@@ -114,7 +116,7 @@ fn stamp_dcrc_after_build(
     out[auth_off..auth_off + DCRC_RECORD_SIZE].copy_from_slice(&dcrc.to_bytes());
 }
 
-/// Re-frames an unsigned `DCRC`-backed `v4.0` `.dnam` container (`dbin_prefix_bytes > 0`) after
+/// Re-frames an unsigned `DCRC`-backed `v5.0` `.dnam` container (`dbin_prefix_bytes > 0`) after
 /// applying buyer watermarks to `watermarked_arena`:
 /// - Recomputes Layer 0 `.dnam-bin` `tier_arena_crc32c[0..=max]` and `prefix_crc32c`.
 /// - Recomputes outer `DCRC` `crc_prefix`, `crc_dbin_prefix`, and `crc_tiers`.
@@ -131,7 +133,7 @@ pub fn reframe_buyer_container_with_dbin(
         &container_bytes[layout.auth_extent.0..layout.auth_extent.0 + layout.auth_extent.1];
     reject_if(
         !auth_slice.starts_with(b"DCRC"),
-        "DCRC authentication envelope required; use reframe_buyer_dau1_container_with_dbin for DAU1",
+        "DCRC authentication envelope required; use reframe_buyer_dau2_container_with_dbin for DAU2",
     )?;
     let template = parse_dcrc_record(auth_slice)?.ok_or(DnamError::SchemaValidationError(
         "DCRC record missing".into(),
@@ -177,23 +179,23 @@ pub fn reframe_buyer_container_with_dbin(
     Ok(out)
 }
 
-/// Re-frames a `DAU1`-authenticated (or `DCRC`-backed) `v4.0` `.dnam` container with embedded
+/// Re-frames a `DAU2`-authenticated (or `DCRC`-backed) `v5.0` `.dnam` container with embedded
 /// `dbin_prefix` after buyer watermarking (`ref[sec.sig.prefix-delegation]`):
 /// - Recomputes Layer 0 `.dnam-bin` `tier_arena_crc32c[0..=max]` and `prefix_crc32c`.
 /// - Preserves creator `L_master` (`master_prefixes`) and `creator_signature` verbatim.
-/// - Recomputes `L_buyer` with `F("dbin_prefix", exact_dbin_prefix)` and signs the marketplace
-///   receipt (`auth_kind = 1`).
+/// - Recomputes `L_buyer` with `F("dbin_prefix", exact_dbin_prefix)` and signs the RFC 10073
+///   marketplace receipt (`auth_kind = 1`).
 #[cfg(feature = "crypto")]
-pub fn reframe_buyer_dau1_container_with_dbin(
+pub fn reframe_buyer_dau2_container_with_dbin(
     container_bytes: &[u8],
     watermarked_arena: &[u8],
-    marketplace_seed_ed25519: &[u8; 32],
+    marketplace_seed_pqc: &[u8; 32],
     policy_bytes: &[u8],
 ) -> Result<Vec<u8>, DnamError> {
     let layout = validate_v4_dnam_layout_with_max_profile(container_bytes, 1)?;
     reject_if(
         layout.dbin_extent.1 < 128,
-        "reframe_buyer_dau1_container_with_dbin requires non-empty dbin_prefix",
+        "reframe_buyer_dau2_container_with_dbin requires non-empty dbin_prefix",
     )?;
     let auth_slice =
         &container_bytes[layout.auth_extent.0..layout.auth_extent.0 + layout.auth_extent.1];
@@ -201,25 +203,26 @@ pub fn reframe_buyer_dau1_container_with_dbin(
         return reframe_buyer_container_with_dbin(container_bytes, watermarked_arena);
     }
     reject_if(
-        layout.protection_profile != 0 || !auth_slice.starts_with(b"DAU1"),
-        "reframe_buyer_dau1_container_with_dbin requires Open-profile DAU1 container",
+        layout.protection_profile != 0 || !auth_slice.starts_with(b"DAU2"),
+        "reframe_buyer_dau2_container_with_dbin requires Open-profile DAU2 container",
     )?;
 
-    let mut dau = Dau1Envelope::from_bytes(auth_slice)?;
+    let mut dau = Dau2Envelope::from_bytes(auth_slice)?;
     let retained_tier = layout.retained_tier as usize;
     let tier_slices = split_arena_tier_slices(watermarked_arena, retained_tier)?;
     let mut dbin_prefix =
         container_bytes[layout.dbin_extent.0..layout.dbin_extent.0 + layout.dbin_extent.1].to_vec();
     recompute_dbin_prefix_crcs(&mut dbin_prefix, watermarked_arena, retained_tier)?;
 
-    let mp_pubkey = RustCryptoProvider::ed25519_pubkey_from_seed(marketplace_seed_ed25519);
+    let mp_pubkey = RustCryptoProvider::composite_pubkey_from_seed(marketplace_seed_pqc)?;
     let m_tiers = retained_tier + 1;
     dau.auth_kind = 1;
-    dau.marketplace_pubkey = Some(mp_pubkey);
+    dau.buyer_sig_suite_id = Some(SUITE_SIG_MLDSA87_ECDSA_P384_SHA384);
+    dau.marketplace_pubkey = Some(mp_pubkey.clone());
     dau.policy_bytes = policy_bytes.to_vec();
     dau.buyer_max_tier = Some(layout.retained_tier);
     dau.buyer_prefixes = vec![[0u8; 32]; m_tiers];
-    dau.marketplace_signature = Some([0u8; 64]);
+    dau.marketplace_signature = Some(vec![0u8; COMPOSITE_SIG_BYTES]);
     let placeholder_auth = dau.to_bytes()?;
 
     let hdr_slice =
@@ -257,12 +260,17 @@ pub fn reframe_buyer_dau1_container_with_dbin(
         &tier_slices,
     )?;
 
-    let creator_manifest =
-        build_creator_manifest_v1(&dau.creator_pubkey, &hdr_sha, &dau.master_prefixes)?;
+    let creator_manifest = build_creator_manifest_v2(
+        dau.creator_sig_suite_id,
+        &dau.creator_pubkey,
+        &hdr_sha,
+        &dau.master_prefixes,
+    )?;
     let creator_signed_sha =
         compute_creator_signed_manifest_sha256(&creator_manifest, &dau.creator_signature);
     let policy_sha = compute_license_policy_sha256(&dau.policy_bytes);
-    let buyer_receipt = build_buyer_receipt_v1(
+    let buyer_receipt = build_buyer_receipt_v2(
+        SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
         &mp_pubkey,
         &creator_signed_sha,
         &policy_sha,
@@ -271,13 +279,13 @@ pub fn reframe_buyer_dau1_container_with_dbin(
         None,
         &[],
     )?;
-    let mp_sig = RustCryptoProvider::ed25519_sign(marketplace_seed_ed25519, &buyer_receipt);
+    let mp_sig = RustCryptoProvider::composite_sign(marketplace_seed_pqc, &buyer_receipt)?;
     dau.buyer_prefixes = buyer_prefixes;
     dau.marketplace_signature = Some(mp_sig);
     let final_auth = dau.to_bytes()?;
     reject_if(
         final_auth.len() != placeholder_auth.len(),
-        "DAU1 buyer envelope length changed unexpectedly",
+        "DAU2 buyer envelope length changed unexpectedly",
     )?;
     let auth_off = out_layout.auth_extent.0;
     out[auth_off..auth_off + final_auth.len()].copy_from_slice(&final_auth);
@@ -336,7 +344,6 @@ mod tests {
         let layout = validate_v4_dnam_layout_with_max_profile(&master_container, 1).unwrap();
         let mut arena = master_container[layout.tier_start..layout.tier_ends[3]].to_vec();
 
-        // Confirm excluded Arena 0 meta/pooled PQ block remains bit-exact after Tardos embedding.
         let excluded_start = core::mem::offset_of!(Arena0LiteWire, meta_and_pooled_pq);
         let excluded_end = core::mem::offset_of!(Arena0LiteWire, strip_0);
         let excluded_before = arena[excluded_start..excluded_end].to_vec();
@@ -353,7 +360,6 @@ mod tests {
 
         let reframed = reframe_buyer_container_with_dbin(&master_container, &arena).unwrap();
         let out_layout = validate_v4_dnam_layout_with_max_profile(&reframed, 1).unwrap();
-        // Buyer dbin_prefix payload outside header CRCs is verbatim equal to master_dbin_prefix.
         assert_eq!(
             &reframed[out_layout.dbin_extent.0 + 64
                 ..out_layout.dbin_extent.0 + out_layout.dbin_extent.1],
@@ -378,11 +384,11 @@ mod tests {
 
     #[cfg(feature = "crypto")]
     #[test]
-    fn test_reframe_buyer_dau1_with_dbin_preserves_creator_signature_and_passes_view() {
+    fn test_reframe_buyer_dau2_with_dbin_preserves_creator_signature_and_passes_view() {
         let creator_seed = [0x15u8; 32];
         let mp_seed = [0x29u8; 32];
-        let creator_pk = RustCryptoProvider::ed25519_pubkey_from_seed(&creator_seed);
-        let mp_pk = RustCryptoProvider::ed25519_pubkey_from_seed(&mp_seed);
+        let creator_pk = RustCryptoProvider::composite_pubkey_from_seed(&creator_seed).unwrap();
+        let mp_pk = RustCryptoProvider::composite_pubkey_from_seed(&mp_seed).unwrap();
 
         let master_bin = build_ultra_dnam_bin();
         let dbin_view = DnamBinView::parse(&master_bin).unwrap();
@@ -396,13 +402,14 @@ mod tests {
                 .unwrap();
         let hdr_bytes = hdr_json.into_bytes();
 
-        // 1. Creator builds auth_kind == 0 DAU1 container with dbin_prefix.
-        let dummy_dau = Dau1Envelope {
+        let dummy_dau = Dau2Envelope {
+            creator_sig_suite_id: SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
             auth_kind: 0,
-            creator_pubkey: creator_pk,
+            creator_pubkey: creator_pk.clone(),
             creator_max_tier: 3,
             master_prefixes: vec![[0u8; 32]; 4],
-            creator_signature: [0u8; 64],
+            creator_signature: vec![0u8; COMPOSITE_SIG_BYTES],
+            buyer_sig_suite_id: None,
             marketplace_pubkey: None,
             policy_bytes: Vec::new(),
             buyer_max_tier: None,
@@ -437,11 +444,18 @@ mod tests {
             &tier_slices,
         )
         .unwrap();
-        let creator_manifest = build_creator_manifest_v1(&creator_pk, &hdr_sha, &l_master).unwrap();
-        let creator_sig = RustCryptoProvider::ed25519_sign(&creator_seed, &creator_manifest);
-        let signed_master_auth = Dau1Envelope {
+        let creator_manifest = build_creator_manifest_v2(
+            SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+            &creator_pk,
+            &hdr_sha,
+            &l_master,
+        )
+        .unwrap();
+        let creator_sig =
+            RustCryptoProvider::composite_sign(&creator_seed, &creator_manifest).unwrap();
+        let signed_master_auth = Dau2Envelope {
             master_prefixes: l_master.clone(),
-            creator_signature: creator_sig,
+            creator_signature: creator_sig.clone(),
             ..dummy_dau
         }
         .to_bytes()
@@ -449,12 +463,11 @@ mod tests {
         master_container[m_layout.auth_extent.0..m_layout.auth_extent.0 + signed_master_auth.len()]
             .copy_from_slice(&signed_master_auth);
 
-        // 2. Watermark arena & buyer re-frame with auth_kind == 1.
         let mut arena_buyer = arena_master.to_vec();
-        let code = generate_tardos_code_7680(&[0x77; 32], "m-dau1", "buyer-99");
+        let code = generate_tardos_code_7680(&[0x77; 32], "m-dau2", "buyer-99");
         apply_tardos_watermark_7680(&mut arena_buyer, &code, 1e-3).unwrap();
         let policy = br#"{"license_id":"buyer-99","tier":"ultra"}"#;
-        let buyer_container = reframe_buyer_dau1_container_with_dbin(
+        let buyer_container = reframe_buyer_dau2_container_with_dbin(
             &master_container,
             &arena_buyer,
             &mp_seed,
@@ -463,12 +476,11 @@ mod tests {
         .unwrap();
 
         let b_layout = validate_v4_dnam_layout_with_max_profile(&buyer_container, 1).unwrap();
-        let b_dau = Dau1Envelope::from_bytes(
+        let b_dau = Dau2Envelope::from_bytes(
             &buyer_container
                 [b_layout.auth_extent.0..b_layout.auth_extent.0 + b_layout.auth_extent.1],
         )
         .unwrap();
-        // L_master and creator_signature are preserved verbatim.
         assert_eq!(b_dau.master_prefixes, l_master);
         assert_eq!(b_dau.creator_signature, creator_sig);
 
@@ -499,7 +511,6 @@ mod tests {
         let arena = &master_bin[arena0_off..];
         let mut hdr = DnamJsonHeader::default_reference();
 
-        // 1. Encrypted hybrid container (`protection_profile == 1` + `FLAG_ENCRYPTED_ARENA`) fails closed.
         let enc_container =
             build_dnam_container_with_dbin(&mut hdr, arena, arena, dbin_prefix, true).unwrap();
         assert_eq!(enc_container[8], 1);
@@ -508,7 +519,6 @@ mod tests {
             Err(DnamError::SchemaValidationError(_))
         ));
 
-        // 2. Open-built hybrid container with `protection_profile == 1` alone fails closed.
         let open_container = build_dnam_container_from_dnam_bin(&mut hdr, &master_bin).unwrap();
         let mut profile1_only = open_container.clone();
         profile1_only[8] = 1;
@@ -517,7 +527,6 @@ mod tests {
             Err(DnamError::SchemaValidationError(_))
         ));
 
-        // 3. `protection_profile == 0` with `FLAG_ENCRYPTED_ARENA` in DCRC `flags_hint` fails closed.
         let mut flag_enc_only = open_container;
         let layout = validate_v4_dnam_layout_with_max_profile(&flag_enc_only, 0).unwrap();
         let (dcrc_wire, _) =

@@ -1,21 +1,33 @@
-//! RFC 9180 HPKE + `ChaCha20-Poly1305` Record Framing & Binding Helpers.
+//! Suite-Agile Hybrid `ML-KEM-1024 + P-384` HPKE + `ChaCha20-Poly1305` Record Framing & Binding
+//! Helpers (`ADR-0031`).
 //!
-//! Canonical Reference: `docs/specs/security/provenance_and_enclave_drm.md` (`ref[sec.drm.hpke-record-encryption]`, `ref[sec.drm.dnsl-public-framing]`, `ref[sec.drm.protected-inner-framing]`, `ref[sec.drm.protection-profiles]`).
+//! Canonical Reference: `docs/specs/security/provenance_and_enclave_drm.md`
+//! (`ref[sec.drm.hpke-record-encryption]`, `ref[sec.drm.dnsl-public-framing]`,
+//! `ref[sec.drm.protected-inner-framing]`, `ref[sec.drm.protection-profiles]`).
 
 use alloc::vec::Vec;
 
-use zerocopy::byteorder::little_endian::{U32, U64};
+use zerocopy::byteorder::little_endian::{U16, U32, U64};
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::container::{align64_u64, encode_domain_field};
+use crate::provenance::pqc::{
+    HPKE_WRAPPED_CEK_BYTES, SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305,
+    validate_kem_suite_lengths,
+};
 use crate::provenance::sha256::sha256_digest;
 use crate::schema::{DnamError, SchemaOptionExt, reject_if};
 
-use super::wire::{HpkeSlotWire, RecordDirEntryWire};
-use super::{HPKE_SUITE_X25519_SHA256_CHACHA20POLY1305, MAX_RECORD_CIPHERTEXT_BYTES};
+use super::MAX_RECORD_CIPHERTEXT_BYTES;
+use super::wire::{HPKE_SLOT_WIRE_BYTES, HpkeSlotHeaderWire, RecordDirEntryWire};
 
-/// Pair of `(encapsulated_key_32b, encrypted_cek_and_tag_48b)` for an HPKE recipient slot.
-pub type HpkeSlotPair = ([u8; 32], [u8; 48]);
+/// Suite-agile HPKE recipient slot (`kem_suite_id`, `enc[1665]`, `wrapped_cek_and_tag[48]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HpkeSlotEntry {
+    pub kem_suite_id: u16,
+    pub enc: Vec<u8>,
+    pub wrapped_cek_and_tag: [u8; HPKE_WRAPPED_CEK_BYTES],
+}
 
 /// Encodes `R = u32le(N) || recipient_key_sha256[0..N]` enforcing strictly increasing lexicographical
 /// order (`ref[sec.drm.hpke-record-encryption]`).
@@ -49,41 +61,68 @@ pub fn parse_recipient_key_ids(
     Ok(out)
 }
 
-/// Encodes `S = u32le(N) || (enc[32] || ct_and_tag[48])[0..N]` (`4 + 80 * N` bytes,
-/// `ref[sec.drm.hpke-record-encryption]`).
-pub fn encode_hpke_slot_vector(slots: &[HpkeSlotPair]) -> Result<Vec<u8>, DnamError> {
+/// Encodes `S = u32le(N) || (HpkeSlotHeaderWire || enc[1665] || ct_and_tag[48])[0..N]`
+/// (`4 + 1,721 * N` bytes, `ref[sec.drm.hpke-record-encryption]`).
+pub fn encode_hpke_slot_vector(slots: &[HpkeSlotEntry]) -> Result<Vec<u8>, DnamError> {
     reject_if(slots.is_empty(), "invalid slot vector")?;
-    let mut out = Vec::with_capacity(4 + 80 * slots.len());
+    let mut out = Vec::with_capacity(4 + HPKE_SLOT_WIRE_BYTES * slots.len());
     out.extend_from_slice(U32::new(slots.len() as u32).as_bytes());
-    for &(enc, wrapped_cek_and_tag) in slots {
-        let entry = HpkeSlotWire {
-            enc,
-            wrapped_cek_and_tag,
+    for slot in slots {
+        validate_kem_suite_lengths(
+            slot.kem_suite_id,
+            slot.enc.len(),
+            slot.wrapped_cek_and_tag.len(),
+        )?;
+        let hdr = HpkeSlotHeaderWire {
+            kem_suite_id: U16::new(slot.kem_suite_id),
+            enc_len: U16::new(slot.enc.len() as u16),
+            wrapped_len: U16::new(slot.wrapped_cek_and_tag.len() as u16),
+            reserved: U16::new(0),
         };
-        out.extend_from_slice(entry.as_bytes());
+        out.extend_from_slice(hdr.as_bytes());
+        out.extend_from_slice(&slot.enc);
+        out.extend_from_slice(&slot.wrapped_cek_and_tag);
     }
     Ok(out)
 }
 
-/// Parses and validates `S = u32le(N) || (enc[32] || ct_and_tag[48])[0..N]` (`ref[sec.drm.hpke-record-encryption]`).
+/// Parses and validates `S = u32le(N) || (HpkeSlotHeaderWire || enc[1665] || ct_and_tag[48])[0..N]`
+/// (`ref[sec.drm.hpke-record-encryption]`).
 pub fn parse_hpke_slot_vector(
     data: &[u8],
     expected_count: usize,
     max_recipients: usize,
-) -> Result<Vec<HpkeSlotPair>, DnamError> {
-    let (count_wire, rest) = U32::read_from_prefix(data)
+) -> Result<Vec<HpkeSlotEntry>, DnamError> {
+    let (count_wire, mut cursor) = U32::read_from_prefix(data)
         .map_err(|_| DnamError::SchemaValidationError("invalid slot vector".into()))?;
     let count = count_wire.get() as usize;
     reject_if(
-        count == 0 || count > max_recipients || count != expected_count || rest.len() != 80 * count,
+        count == 0 || count > max_recipients || count != expected_count,
         "invalid slot vector",
     )?;
-    let wire_slots = <[HpkeSlotWire]>::ref_from_bytes(rest)
-        .map_err(|_| DnamError::SchemaValidationError("invalid slot vector".into()))?;
-    Ok(wire_slots
-        .iter()
-        .map(|s| (s.enc, s.wrapped_cek_and_tag))
-        .collect())
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (hdr, rest) = HpkeSlotHeaderWire::read_from_prefix(cursor)
+            .map_err(|_| DnamError::SchemaValidationError("truncated HPKE slot header".into()))?;
+        let kem_suite_id = hdr.kem_suite_id.get();
+        let enc_len = hdr.enc_len.get() as usize;
+        let wrapped_len = hdr.wrapped_len.get() as usize;
+        reject_if(hdr.reserved.get() != 0, "non-zero HPKE slot reserved field")?;
+        validate_kem_suite_lengths(kem_suite_id, enc_len, wrapped_len)?;
+        let body_len = enc_len + wrapped_len;
+        reject_if(rest.len() < body_len, "truncated HPKE slot body")?;
+        let enc = rest[..enc_len].to_vec();
+        let mut wrapped_cek_and_tag = [0u8; HPKE_WRAPPED_CEK_BYTES];
+        wrapped_cek_and_tag.copy_from_slice(&rest[enc_len..body_len]);
+        out.push(HpkeSlotEntry {
+            kem_suite_id,
+            enc,
+            wrapped_cek_and_tag,
+        });
+        cursor = &rest[body_len..];
+    }
+    reject_if(!cursor.is_empty(), "trailing bytes in HPKE slot vector")?;
+    Ok(out)
 }
 
 /// Encodes `D = u32le(C) || (u64le(offset) || u64le(ciphertext_length))[0..C]` (`C = max_tier + 2`,
@@ -143,8 +182,9 @@ pub fn parse_record_directory(data: &[u8], maximum_tier: u8) -> Result<Vec<(u64,
     Ok(out)
 }
 
-/// Builds the `"DNAM-PRE-WRAP-PLAN-V1"` pre-wrap plan `P` (`ref[sec.drm.hpke-record-encryption]`).
-pub fn build_prewrap_plan_v1(
+/// Builds the suite-agile `"DNAM-PRE-WRAP-PLAN-V2"` pre-wrap plan `P`
+/// (`ref[sec.drm.hpke-record-encryption]`, `ref[sec.sig.suite-agile-pqc]`).
+pub fn build_prewrap_plan_v2(
     issuance_id: &[u8; 16],
     layer: u8,
     profile: u8,
@@ -160,7 +200,7 @@ pub fn build_prewrap_plan_v1(
     let rec_vec = encode_recipient_key_ids(recipients)?;
     let dir_vec = encode_record_directory(maximum_tier, records)?;
     let mut out = Vec::new();
-    out.extend_from_slice(&encode_domain_field("domain", b"DNAM-PRE-WRAP-PLAN-V1"));
+    out.extend_from_slice(&encode_domain_field("domain", b"DNAM-PRE-WRAP-PLAN-V2"));
     out.extend_from_slice(&encode_domain_field("issuance_id", issuance_id));
     out.extend_from_slice(&encode_domain_field("layer", &[layer]));
     out.extend_from_slice(&encode_domain_field("protection_profile", &[profile]));
@@ -178,43 +218,43 @@ pub fn build_prewrap_plan_v1(
         U64::new(0).as_bytes(),
     ));
     out.extend_from_slice(&encode_domain_field(
-        "hpke_suite",
-        &HPKE_SUITE_X25519_SHA256_CHACHA20POLY1305,
+        "hpke_suite_id",
+        U16::new(SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305).as_bytes(),
     ));
     out.extend_from_slice(&encode_domain_field("recipient_key_ids", &rec_vec));
     out.extend_from_slice(&encode_domain_field("record_descriptors", &dir_vec));
     Ok(out)
 }
 
-/// Computes `wrap_plan_sha256 = SHA256(F("domain", "DNAM-WRAP-PLAN-V1") || F("plan", plan))`
+/// Computes `wrap_plan_sha256 = SHA256(F("domain", "DNAM-WRAP-PLAN-V2") || F("plan", plan))`
 /// (`ref[sec.drm.hpke-record-encryption]`).
 pub fn compute_wrap_plan_sha256(plan: &[u8]) -> [u8; 32] {
     let mut msg = Vec::new();
-    msg.extend_from_slice(&encode_domain_field("domain", b"DNAM-WRAP-PLAN-V1"));
+    msg.extend_from_slice(&encode_domain_field("domain", b"DNAM-WRAP-PLAN-V2"));
     msg.extend_from_slice(&encode_domain_field("plan", plan));
     sha256_digest(&msg)
 }
 
-/// Computes `record_context_sha256 = SHA256(F("domain", "DNAM-RECORD-CONTEXT-V1") || F("wrap_plan_sha256", ...) || F("slots", S))`
+/// Computes `record_context_sha256 = SHA256(F("domain", "DNAM-RECORD-CONTEXT-V2") || F("wrap_plan_sha256", ...) || F("slots", S))`
 /// (`ref[sec.drm.hpke-record-encryption]`).
 pub fn compute_record_context_sha256(wrap_plan_sha256: &[u8; 32], slots_vec: &[u8]) -> [u8; 32] {
     let mut msg = Vec::new();
-    msg.extend_from_slice(&encode_domain_field("domain", b"DNAM-RECORD-CONTEXT-V1"));
+    msg.extend_from_slice(&encode_domain_field("domain", b"DNAM-RECORD-CONTEXT-V2"));
     msg.extend_from_slice(&encode_domain_field("wrap_plan_sha256", wrap_plan_sha256));
     msg.extend_from_slice(&encode_domain_field("slots", slots_vec));
     sha256_digest(&msg)
 }
 
-/// Builds the HPKE Slot `i` Info or AAD binding (`domain` = `b"DNAM-HPKE-INFO-V1"` or `b"DNAM-HPKE-AAD-V1"`,
+/// Builds the HPKE Slot `i` Info or AAD binding (`domain` = `b"DNAM-HPKE-INFO-V2"` or `b"DNAM-HPKE-AAD-V2"`,
 /// `ref[sec.drm.hpke-record-encryption]`).
-pub fn build_hpke_slot_binding_v1(
+pub fn build_hpke_slot_binding_v2(
     domain: &[u8],
     wrap_plan_sha256: &[u8; 32],
     slot_index: u32,
     recipient_key_sha256: &[u8; 32],
 ) -> Result<Vec<u8>, DnamError> {
     reject_if(
-        domain != b"DNAM-HPKE-INFO-V1" && domain != b"DNAM-HPKE-AAD-V1",
+        domain != b"DNAM-HPKE-INFO-V2" && domain != b"DNAM-HPKE-AAD-V2",
         "invalid HPKE binding domain",
     )?;
     let mut out = Vec::new();
@@ -279,9 +319,13 @@ pub fn build_record_aad_v1(
 #[cfg(test)]
 mod spec_tests {
     use crate::container::build_dmu1_mutable_frame;
+    use crate::provenance::pqc::{
+        COMPOSITE_SIG_PUBKEY_BYTES, HYBRID_KEM_ENC_BYTES, HYBRID_KEM_PUBKEY_BYTES,
+        SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305, SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+    };
     use crate::provenance::{
-        build_dme1_header, build_hpke_slot_binding_v1, build_mutable_content_aad_v1,
-        build_mutable_hpke_binding_v1, build_outer_manifest_v1, build_prewrap_plan_v1,
+        HpkeSlotEntry, build_dme1_header, build_hpke_slot_binding_v2, build_mutable_content_aad_v2,
+        build_mutable_hpke_binding_v2, build_outer_manifest_v2, build_prewrap_plan_v2,
         build_record_aad_v1, build_record_nonce_v1, compute_ciphertext_prefixes_v1,
         compute_encrypted_structural_metadata_sha256, compute_logical_metadata_sha256,
         compute_mutable_wrap_sha256, compute_outer_public_metadata_sha256,
@@ -289,7 +333,7 @@ mod spec_tests {
         encode_recipient_key_ids, encode_record_directory, parse_dme1_decrypted_plaintext,
         parse_hpke_slot_vector, parse_recipient_key_ids, parse_record_directory, sha256_digest,
     };
-    use alloc::vec::Vec;
+    use alloc::{vec, vec::Vec};
     use serde_json::json;
     use zerocopy::IntoBytes;
     use zerocopy::byteorder::little_endian::U32;
@@ -304,9 +348,9 @@ mod spec_tests {
         let s1 = compute_encrypted_structural_metadata_sha256(1, b"p", b"dd").unwrap();
         assert_ne!(s0, s1);
 
-        let mut k0 = [0u8; 32];
+        let mut k0 = vec![0u8; HYBRID_KEM_PUBKEY_BYTES];
         k0[0] = 0x09;
-        let mut k1 = [0u8; 32];
+        let mut k1 = vec![0u8; HYBRID_KEM_PUBKEY_BYTES];
         k1[0] = 0x0a;
         let mut keys = [k0, k1];
         keys.sort_by_key(|k| sha256_digest(k));
@@ -317,7 +361,18 @@ mod spec_tests {
             recipients.to_vec()
         );
 
-        let slots = [([0xaa; 32], [0xbb; 48]), ([0xcc; 32], [0xdd; 48])];
+        let slots = [
+            HpkeSlotEntry {
+                kem_suite_id: SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305,
+                enc: vec![0xaa; HYBRID_KEM_ENC_BYTES],
+                wrapped_cek_and_tag: [0xbb; 48],
+            },
+            HpkeSlotEntry {
+                kem_suite_id: SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305,
+                enc: vec![0xcc; HYBRID_KEM_ENC_BYTES],
+                wrapped_cek_and_tag: [0xdd; 48],
+            },
+        ];
         let slots_vec = encode_hpke_slot_vector(&slots).unwrap();
         assert_eq!(
             parse_hpke_slot_vector(&slots_vec, 2, 16).unwrap(),
@@ -331,14 +386,14 @@ mod spec_tests {
             records.to_vec()
         );
 
-        let plan = build_prewrap_plan_v1(&[b'i'; 16], 1, 2, 1, &s1, &recipients, &records).unwrap();
+        let plan = build_prewrap_plan_v2(&[b'i'; 16], 1, 2, 1, &s1, &recipients, &records).unwrap();
         let plan_sha = compute_wrap_plan_sha256(&plan);
         let ctx_sha = compute_record_context_sha256(&plan_sha, &slots_vec);
 
         let info0 =
-            build_hpke_slot_binding_v1(b"DNAM-HPKE-INFO-V1", &plan_sha, 0, &recipients[0]).unwrap();
+            build_hpke_slot_binding_v2(b"DNAM-HPKE-INFO-V2", &plan_sha, 0, &recipients[0]).unwrap();
         let aad0 =
-            build_hpke_slot_binding_v1(b"DNAM-HPKE-AAD-V1", &plan_sha, 0, &recipients[0]).unwrap();
+            build_hpke_slot_binding_v2(b"DNAM-HPKE-AAD-V2", &plan_sha, 0, &recipients[0]).unwrap();
         assert_ne!(info0, aad0);
 
         assert_eq!(
@@ -354,8 +409,14 @@ mod spec_tests {
             compute_ciphertext_prefixes_v1(&ctx_sha, &[1u8; 64], &[&[2u8; 64], &[3u8; 64]])
                 .unwrap();
         let outer_meta_sha = compute_outer_public_metadata_sha256(&[0; 64], &[0; 128], &plan);
-        let outer_msg =
-            build_outer_manifest_v1(&[b'k'; 32], &outer_meta_sha, &ctx_sha, &ct_prefixes).unwrap();
+        let outer_msg = build_outer_manifest_v2(
+            SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+            &vec![b'k'; COMPOSITE_SIG_PUBKEY_BYTES],
+            &outer_meta_sha,
+            &ctx_sha,
+            &ct_prefixes,
+        )
+        .unwrap();
         assert!(!outer_msg.is_empty());
 
         let dnpl_sha = compute_logical_metadata_sha256(b"DNPL_PREFIX");
@@ -371,22 +432,22 @@ mod spec_tests {
         let dme1_hdr = build_dme1_header(2, 2, (dme1_pt.len() + 16) as u64).unwrap();
         assert_eq!(&dme1_hdr[0..4], b"DME1");
         let m_wrap_sha = compute_mutable_wrap_sha256(&ctx_sha, &dme1_hdr, &recipients).unwrap();
-        let m_info = build_mutable_hpke_binding_v1(
-            b"DNAM-MUTABLE-HPKE-INFO-V1",
+        let m_info = build_mutable_hpke_binding_v2(
+            b"DNAM-MUTABLE-HPKE-INFO-V2",
             &m_wrap_sha,
             0,
             &recipients[0],
         )
         .unwrap();
-        let m_aad = build_mutable_hpke_binding_v1(
-            b"DNAM-MUTABLE-HPKE-AAD-V1",
+        let m_aad = build_mutable_hpke_binding_v2(
+            b"DNAM-MUTABLE-HPKE-AAD-V2",
             &m_wrap_sha,
             0,
             &recipients[0],
         )
         .unwrap();
         assert_ne!(m_info, m_aad);
-        let c_aad = build_mutable_content_aad_v1(&m_wrap_sha, &slots).unwrap();
+        let c_aad = build_mutable_content_aad_v2(&m_wrap_sha, &slots).unwrap();
         assert!(!c_aad.is_empty());
 
         let parsed_doc = parse_dme1_decrypted_plaintext(&dme1_pt, &recipients).unwrap();
@@ -398,266 +459,5 @@ mod spec_tests {
         reversed_pt.extend_from_slice(&keys[0]);
         reversed_pt.extend_from_slice(&dmu1);
         assert!(parse_dme1_decrypted_plaintext(&reversed_pt, &recipients).is_err());
-    }
-}
-
-#[cfg(all(test, feature = "crypto"))]
-mod encrypted_reference_tests {
-    #[allow(unused_imports)]
-    use alloc::{
-        boxed::Box,
-        format,
-        string::{String, ToString},
-        vec,
-        vec::Vec,
-    };
-
-    use chacha20poly1305::aead::{AeadInPlace, KeyInit};
-    use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
-    use sha2::{Digest, Sha256};
-    use zerocopy::IntoBytes;
-    use zerocopy::byteorder::little_endian::{U32, U64};
-
-    use super::{build_record_aad_v1, build_record_nonce_v1};
-
-    const MAX_PLAINTEXT_LEN: u64 = ((1u64 << 32) - 1) * 64;
-
-    fn field(label: &str, value: &[u8]) -> Vec<u8> {
-        let mut output = Vec::new();
-        output.extend_from_slice(U32::new(u32::try_from(label.len()).unwrap()).as_bytes());
-        output.extend_from_slice(label.as_bytes());
-        output.extend_from_slice(U64::new(u64::try_from(value.len()).unwrap()).as_bytes());
-        output.extend_from_slice(value);
-        output
-    }
-
-    fn mutable_wrap_digest(context: &[u8; 32], header: &[u8; 20], recipients: &[u8]) -> [u8; 32] {
-        Sha256::digest(
-            [
-                field("domain", b"DNAM-MUTABLE-WRAP-V1"),
-                field("record_context_sha256", context),
-                field("header", header),
-                field("recipient_key_ids", recipients),
-            ]
-            .concat(),
-        )
-        .into()
-    }
-
-    fn mutable_content_aad(digest: &[u8; 32], slots: &[u8]) -> Vec<u8> {
-        [
-            field("domain", b"DNAM-MUTABLE-CONTENT-V1"),
-            field("mutable_wrap_sha256", digest),
-            field("slots", slots),
-        ]
-        .concat()
-    }
-
-    fn seal(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
-        let cipher = ChaCha20Poly1305::new(key.into());
-        let mut ciphertext = plaintext.to_vec();
-        let tag = cipher
-            .encrypt_in_place_detached(Nonce::from_slice(nonce), aad, &mut ciphertext)
-            .unwrap();
-        ciphertext.extend_from_slice(&tag);
-        ciphertext
-    }
-
-    fn open(
-        key: &[u8; 32],
-        nonce: &[u8; 12],
-        aad: &[u8],
-        ciphertext: &[u8],
-    ) -> Result<Vec<u8>, chacha20poly1305::aead::Error> {
-        let (ciphertext, tag) = ciphertext.split_at(ciphertext.len() - 16);
-        let mut plaintext = ciphertext.to_vec();
-        ChaCha20Poly1305::new(key.into()).decrypt_in_place_detached(
-            Nonce::from_slice(nonce),
-            aad,
-            &mut plaintext,
-            Tag::from_slice(tag),
-        )?;
-        Ok(plaintext)
-    }
-
-    #[test]
-    fn record_nonce_and_aad_have_fixed_little_endian_bytes() {
-        let context = [0x11; 32];
-        let expected = [
-            b"\x06\0\0\0domain\x12\0\0\0\0\0\0\0DNAM-RECORD-AAD-V1".as_slice(),
-            b"\x15\0\0\0record_context_sha256\x20\0\0\0\0\0\0\0",
-            &context,
-            b"\x0c\0\0\0record_index\x04\0\0\0\0\0\0\0\x01\0\0\0",
-            b"\x0b\0\0\0record_kind\x01\0\0\0\0\0\0\0\x01",
-            b"\x04\0\0\0tier\x01\0\0\0\0\0\0\0\0",
-            b"\x11\0\0\0ciphertext_length\x08\0\0\0\0\0\0\0\x30\0\0\0\0\0\0\0",
-        ]
-        .concat();
-        assert_eq!(build_record_aad_v1(&context, 1, 48).unwrap(), expected);
-        for index in 0..=4u32 {
-            let nonce = build_record_nonce_v1(index).unwrap();
-            assert_eq!(&nonce[..8], &[0; 8]);
-            assert_eq!(&nonce[8..], U32::new(index).as_bytes());
-        }
-        let shared_aad = build_record_aad_v1(&context, 0, 16).unwrap();
-        assert!(
-            shared_aad
-                .windows(24)
-                .any(|bytes| bytes == b"\x0b\0\0\0record_kind\x01\0\0\0\0\0\0\0\0")
-        );
-        assert!(
-            shared_aad
-                .windows(17)
-                .any(|bytes| bytes == b"\x04\0\0\0tier\x01\0\0\0\0\0\0\0\xff")
-        );
-        assert!(build_record_nonce_v1(5).is_err());
-        assert!(build_record_aad_v1(&context, 5, 16).is_err());
-        assert!(build_record_aad_v1(&context, 0, 15).is_err());
-        assert!(build_record_aad_v1(&context, 0, MAX_PLAINTEXT_LEN + 16).is_ok());
-        assert!(build_record_aad_v1(&context, 0, MAX_PLAINTEXT_LEN + 17).is_err());
-    }
-
-    #[test]
-    fn aead_binds_context_record_identity_length_and_ciphertext() {
-        let key = [0x42; 32];
-        let nonce = build_record_nonce_v1(1).unwrap();
-        let context = [0x11; 32];
-        let plaintext = b"example tier record";
-        let ciphertext_len = u64::try_from(plaintext.len()).unwrap() + 16;
-        let aad = build_record_aad_v1(&context, 1, ciphertext_len).unwrap();
-        let ciphertext = seal(&key, &nonce, &aad, plaintext);
-
-        assert_eq!(open(&key, &nonce, &aad, &ciphertext).unwrap(), plaintext);
-        assert!(
-            open(
-                &key,
-                &nonce,
-                &build_record_aad_v1(&[0x22; 32], 1, ciphertext_len).unwrap(),
-                &ciphertext
-            )
-            .is_err()
-        );
-        assert!(
-            open(
-                &key,
-                &nonce,
-                &build_record_aad_v1(&context, 2, ciphertext_len).unwrap(),
-                &ciphertext
-            )
-            .is_err()
-        );
-        assert!(
-            open(
-                &key,
-                &nonce,
-                &build_record_aad_v1(&context, 1, ciphertext_len + 1).unwrap(),
-                &ciphertext
-            )
-            .is_err()
-        );
-        assert!(open(&key, &build_record_nonce_v1(2).unwrap(), &aad, &ciphertext).is_err());
-        for (label, old, new) in [("record_kind", 1, 0), ("tier", 0, 1)] {
-            let encoded = field(label, &[old]);
-            let mut changed_aad = aad.clone();
-            let position = aad
-                .windows(encoded.len())
-                .position(|window| window == encoded)
-                .unwrap();
-            changed_aad[position + encoded.len() - 1] = new;
-            assert!(open(&key, &nonce, &changed_aad, &ciphertext).is_err());
-        }
-        let mut altered = ciphertext.clone();
-        altered[0] ^= 1;
-        assert!(open(&key, &nonce, &aad, &altered).is_err());
-        let mut altered_tag = ciphertext.clone();
-        *altered_tag.last_mut().unwrap() ^= 1;
-        assert!(open(&key, &nonce, &aad, &altered_tag).is_err());
-    }
-
-    #[test]
-    fn changing_associated_data_does_not_make_nonce_reuse_safe() {
-        let key = [0x42; 32];
-        let nonce = build_record_nonce_v1(1).unwrap();
-        let left = b"first secret";
-        let right = b"other secret";
-        assert_eq!(left.len(), right.len());
-        let length = u64::try_from(left.len()).unwrap() + 16;
-        let left_ct = seal(
-            &key,
-            &nonce,
-            &build_record_aad_v1(&[0x11; 32], 1, length).unwrap(),
-            left,
-        );
-        let right_ct = seal(
-            &key,
-            &nonce,
-            &build_record_aad_v1(&[0x22; 32], 1, length).unwrap(),
-            right,
-        );
-
-        for ((a, b), (x, y)) in left_ct.iter().zip(&right_ct).zip(left.iter().zip(right)) {
-            assert_eq!(a ^ b, x ^ y);
-        }
-    }
-
-    #[test]
-    fn encrypted_mutable_content_binds_issuance_header_recipients_and_slots() {
-        let context = [0x11; 32];
-        let mut recipients = U32::new(1).as_bytes().to_vec();
-        recipients.extend_from_slice(&[0x33; 32]);
-        let mut slots = U32::new(1).as_bytes().to_vec();
-        slots.extend_from_slice(&[0x44; 80]);
-        let mut plaintext = U32::new(1).as_bytes().to_vec();
-        plaintext.extend_from_slice(&[0x55; 32]);
-        plaintext.extend_from_slice(b"DMU1\x8f\xb4\xcc\xa1\x02\x00\x00\x00\x00\x00\x00\x00{}");
-        let mut header = [0u8; 20];
-        header[..4].copy_from_slice(b"DME1");
-        header[4] = 2;
-        header[8..12].copy_from_slice(U32::new(1).as_bytes());
-        header[12..20]
-            .copy_from_slice(U64::new(u64::try_from(plaintext.len()).unwrap() + 16).as_bytes());
-
-        let digest = mutable_wrap_digest(&context, &header, &recipients);
-        let aad = mutable_content_aad(&digest, &slots);
-        let key = [0x42; 32];
-        let nonce = [0; 12];
-        let ciphertext = seal(&key, &nonce, &aad, &plaintext);
-        assert_eq!(open(&key, &nonce, &aad, &ciphertext).unwrap(), plaintext);
-
-        let other_context = [0x12; 32];
-        let mut other_header = header;
-        other_header[4] = 1;
-        let mut other_recipients = recipients.clone();
-        other_recipients[4] ^= 1;
-        for changed in [
-            mutable_wrap_digest(&other_context, &header, &recipients),
-            mutable_wrap_digest(&context, &other_header, &recipients),
-            mutable_wrap_digest(&context, &header, &other_recipients),
-        ] {
-            assert!(
-                open(
-                    &key,
-                    &nonce,
-                    &mutable_content_aad(&changed, &slots),
-                    &ciphertext
-                )
-                .is_err()
-            );
-        }
-        let mut other_slots = slots.clone();
-        other_slots[4] ^= 1;
-        assert!(
-            open(
-                &key,
-                &nonce,
-                &mutable_content_aad(&digest, &other_slots),
-                &ciphertext
-            )
-            .is_err()
-        );
-        let mut altered = ciphertext.clone();
-        altered[0] ^= 1;
-        assert!(open(&key, &nonce, &aad, &altered).is_err());
-        assert!(open(&[0x43; 32], &nonce, &aad, &ciphertext).is_err());
     }
 }

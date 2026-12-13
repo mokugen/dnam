@@ -1,4 +1,5 @@
-//! Pluggable cryptographic and hardware-enclave provider traits and implementations.
+//! Pluggable suite-agile post-quantum cryptographic and hardware-enclave provider traits and
+//! implementations (`ADR-0031`, `ref[sec.sig.suite-agile-pqc]`).
 
 use alloc::string::String;
 #[cfg(feature = "crypto")]
@@ -7,11 +8,18 @@ use alloc::vec::Vec;
 use zeroize::Zeroizing;
 
 #[cfg(feature = "crypto")]
-use crate::schema::OemDeviceCertificate;
-use crate::schema::{AuthorizedDevice, DnamError, MarketplaceReceipt};
-
+use super::pqc::{
+    HYBRID_KEM_ENC_BYTES, SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305,
+    SUITE_SIG_MLDSA87_ECDSA_P384_SHA384, SUITE_SIG_SLH_DSA_SHAKE_192S, composite_pubkey_from_seed,
+    composite_sign_from_seed, composite_verify, decode_hex_vec, hpke_open_cek_pq, hpke_seal_cek_pq,
+    hybrid_kem_pubkey_from_seed, slh_dsa_192s_pubkey_from_seed, slh_dsa_192s_sign_from_seed,
+    slh_dsa_192s_verify,
+};
 #[cfg(feature = "crypto")]
 use super::sha256::{decode_hex_array, encode_hex};
+#[cfg(feature = "crypto")]
+use crate::schema::OemDeviceCertificate;
+use crate::schema::{AuthorizedDevice, DnamError, MarketplaceReceipt};
 
 /// Provenance verification status returned when loading a `.dnam` container.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,8 +30,10 @@ pub enum VerificationStatus {
     CreatorVerified {
         /// Creator identifier (`signer_id`).
         signer_id: String,
-        /// Verified 32-byte `Ed25519` creator public key.
-        pubkey_ed25519: [u8; 32],
+        /// Verified signature suite identifier (`SUITE_SIG_MLDSA87_ECDSA_P384_SHA384 = 0x0002`).
+        sig_suite_id: u16,
+        /// Verified suite-agile creator public key bytes (`2,689 B` for `0x0002`).
+        pubkey: Vec<u8>,
     },
     /// Commercial marketplace model verified against both `creator_signature` and `marketplace_receipt`.
     MarketplaceVerified {
@@ -38,37 +48,38 @@ pub enum VerificationStatus {
     },
 }
 
-/// Pluggable cryptographic and hardware-enclave provider trait (`#![no_std]`).
+/// Pluggable suite-agile PQC cryptographic and hardware-enclave provider trait (`#![no_std]`).
 ///
 /// Unifies:
-/// - Built-in `#![no_std]` software verification (`RustCryptoProvider`),
+/// - Built-in `#![no_std]` pure-Rust verification (`RustCryptoProvider`),
 /// - Embedded Rockchip RK3582 `OTP` + ARM TrustZone `OP-TEE` (`Darkglass Anagram`),
 /// - Desktop/mobile DAW plugins (`Apple Secure Enclave` `SEP` & Windows/Linux `TPM 2.0`).
 pub trait CryptoProvider {
-    /// Verifies an `Ed25519` signature over `message` using the 32-byte `pubkey`.
-    fn ed25519_verify(
+    /// Verifies a suite-agile signature (`sig_suite_id`: `0x0001` `SLH-DSA-SHAKE-192s`,
+    /// `0x0002` IETF RFC 10073 `ML-DSA-87 + canonical low-S ECDSA-P384`) over `message`.
+    fn verify_signature(
         &self,
-        pubkey: &[u8; 32],
+        sig_suite_id: u16,
+        pubkey: &[u8],
         message: &[u8],
-        signature: &[u8; 64],
+        signature: &[u8],
     ) -> Result<(), DnamError>;
 
     /// Unwraps the 32-byte Content Encryption Key (`CEK`) for an authorized hardware device
-    /// inside the platform's secure enclave (`OP-TEE`, `SEP`, `TPM 2.0`, or software `X25519`),
-    /// returning a [`Zeroizing`] buffer that automatically wipes its stack memory on drop.
-    /// X25519 providers must reject non-contributory shared secrets.
+    /// inside the platform's secure enclave (`OP-TEE`, `SEP`, `TPM 2.0`, or software hybrid
+    /// `ML-KEM-1024 + P-384`), returning a [`Zeroizing`] buffer that wipes stack memory on drop.
     fn unwrap_device_cek(
         &self,
         receipt: &MarketplaceReceipt,
         device: &AuthorizedDevice,
     ) -> Result<Zeroizing<[u8; 32]>, DnamError>;
 
-    /// Unwraps a 48-byte `wrapped_cek` from a `v4.0` HPKE slot (`enc[32] || wrapped_cek_and_tag[48]`)
-    /// using RFC 9180 Base mode (`DHKEM(X25519, HKDF-SHA256)` + `ChaCha20Poly1305`) bound to
-    /// `info` and `aad`.
+    /// Unwraps a 48-byte `wrapped_cek` from a suite-agile HPKE slot
+    /// (`kem_suite_id = 0x0001`, `enc[1665] || wrapped_cek_and_tag[48]`) bound to `info` and `aad`.
     fn hpke_open_slot_cek(
         &self,
-        _enc: &[u8; 32],
+        _kem_suite_id: u16,
+        _enc: &[u8],
         _info: &[u8],
         _aad: &[u8],
         _wrapped_cek_and_tag: &[u8; 48],
@@ -89,8 +100,9 @@ pub trait CryptoProvider {
         ))
     }
 
-    /// Optional local device `X25519` public key (`32 B`) for matching HPKE recipient slots.
-    fn device_pubkey_x25519(&self) -> Option<[u8; 32]> {
+    /// Optional local device hybrid `ML-KEM-1024 + P-384` recipient public key (`1,665 B`) for
+    /// matching HPKE recipient slots.
+    fn device_pubkey_hpke(&self) -> Option<Vec<u8>> {
         None
     }
 
@@ -99,21 +111,22 @@ pub trait CryptoProvider {
         None
     }
 
-    /// Optional pinned marketplace `Ed25519` public key (`32 B`).
-    fn marketplace_pubkey(&self) -> Option<&[u8; 32]> {
+    /// Optional pinned marketplace RFC 10073 composite public key (`2,689 B`).
+    fn marketplace_pubkey(&self) -> Option<&[u8]> {
         None
     }
 }
 
 impl<T: CryptoProvider + ?Sized> CryptoProvider for &T {
     #[inline]
-    fn ed25519_verify(
+    fn verify_signature(
         &self,
-        pubkey: &[u8; 32],
+        sig_suite_id: u16,
+        pubkey: &[u8],
         message: &[u8],
-        signature: &[u8; 64],
+        signature: &[u8],
     ) -> Result<(), DnamError> {
-        (**self).ed25519_verify(pubkey, message, signature)
+        (**self).verify_signature(sig_suite_id, pubkey, message, signature)
     }
 
     #[inline]
@@ -128,12 +141,13 @@ impl<T: CryptoProvider + ?Sized> CryptoProvider for &T {
     #[inline]
     fn hpke_open_slot_cek(
         &self,
-        enc: &[u8; 32],
+        kem_suite_id: u16,
+        enc: &[u8],
         info: &[u8],
         aad: &[u8],
         wrapped_cek_and_tag: &[u8; 48],
     ) -> Result<Zeroizing<[u8; 32]>, DnamError> {
-        (**self).hpke_open_slot_cek(enc, info, aad, wrapped_cek_and_tag)
+        (**self).hpke_open_slot_cek(kem_suite_id, enc, info, aad, wrapped_cek_and_tag)
     }
 
     #[inline]
@@ -148,8 +162,8 @@ impl<T: CryptoProvider + ?Sized> CryptoProvider for &T {
     }
 
     #[inline]
-    fn device_pubkey_x25519(&self) -> Option<[u8; 32]> {
-        (**self).device_pubkey_x25519()
+    fn device_pubkey_hpke(&self) -> Option<Vec<u8>> {
+        (**self).device_pubkey_hpke()
     }
 
     #[inline]
@@ -158,7 +172,7 @@ impl<T: CryptoProvider + ?Sized> CryptoProvider for &T {
     }
 
     #[inline]
-    fn marketplace_pubkey(&self) -> Option<&[u8; 32]> {
+    fn marketplace_pubkey(&self) -> Option<&[u8]> {
         (**self).marketplace_pubkey()
     }
 }
@@ -168,14 +182,15 @@ impl<T: CryptoProvider + ?Sized> CryptoProvider for &T {
 pub struct OpenArenaCryptoProvider;
 
 impl CryptoProvider for OpenArenaCryptoProvider {
-    fn ed25519_verify(
+    fn verify_signature(
         &self,
-        _pubkey: &[u8; 32],
+        _sig_suite_id: u16,
+        _pubkey: &[u8],
         _message: &[u8],
-        _signature: &[u8; 64],
+        _signature: &[u8],
     ) -> Result<(), DnamError> {
         Err(DnamError::CryptoVerificationFailed(
-            "Ed25519 verification requires the 'crypto' feature or a custom CryptoProvider",
+            "PQC signature verification requires the 'crypto' feature or a custom CryptoProvider",
         ))
     }
 
@@ -188,16 +203,17 @@ impl CryptoProvider for OpenArenaCryptoProvider {
     }
 }
 
-/// Built-in `#![no_std]` RustCrypto provider (`ed25519-dalek` + `x25519-dalek` + `chacha20poly1305` + `hkdf` + `sha2`).
+/// Built-in `#![no_std]` pure-Rust RustCrypto PQC provider (`ml-kem`, `ml-dsa`, `slh-dsa`, `p384`,
+/// `sha3`, `shake`, `sha2`, `chacha20poly1305`).
 #[cfg(feature = "crypto")]
 #[derive(Clone, Default)]
 pub struct RustCryptoProvider {
     /// Optional local device identifier hash (`16 B` = 32 hex chars).
     device_id_hash: Option<String>,
-    /// Optional local `X25519` device private key (zeroized on drop).
-    device_secret_x25519: Option<Zeroizing<[u8; 32]>>,
-    /// Optional pinned `Ed25519` public key for `marketplace_receipt` verification.
-    trusted_marketplace_pubkey: Option<[u8; 32]>,
+    /// Optional local `32 B` hybrid `ML-KEM-1024 + P-384` device seed (zeroized on drop).
+    device_seed_hpke: Option<Zeroizing<[u8; 32]>>,
+    /// Optional pinned RFC 10073 composite marketplace public key (`2,689 B`).
+    trusted_marketplace_pubkey: Option<Vec<u8>>,
 }
 
 #[cfg(feature = "crypto")]
@@ -205,13 +221,10 @@ impl core::fmt::Debug for RustCryptoProvider {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("RustCryptoProvider")
             .field("device_id_hash", &self.device_id_hash)
+            .field("has_device_seed_hpke", &self.device_seed_hpke.is_some())
             .field(
-                "has_device_secret_x25519",
-                &self.device_secret_x25519.is_some(),
-            )
-            .field(
-                "trusted_marketplace_pubkey",
-                &self.trusted_marketplace_pubkey,
+                "trusted_marketplace_pubkey_len",
+                &self.trusted_marketplace_pubkey.as_ref().map(Vec::len),
             )
             .finish()
     }
@@ -224,178 +237,162 @@ impl RustCryptoProvider {
     pub const fn new() -> Self {
         Self {
             device_id_hash: None,
-            device_secret_x25519: None,
+            device_seed_hpke: None,
             trusted_marketplace_pubkey: None,
         }
     }
 
-    /// Configures a local `X25519` device key and `device_id_hash` for unwrapping `ENCRYPTED_ARENA = 1` models.
+    /// Configures a local `32 B` hybrid `ML-KEM-1024 + P-384` device seed and `device_id_hash`
+    /// for unwrapping `ENCRYPTED_ARENA = 1` and `.dnam-seal` models.
     #[inline]
     pub fn with_device_key(
         mut self,
         device_id_hash: impl Into<String>,
-        secret_x25519: [u8; 32],
+        device_seed_32: [u8; 32],
     ) -> Self {
         self.device_id_hash = Some(device_id_hash.into());
-        self.device_secret_x25519 = Some(Zeroizing::new(secret_x25519));
+        self.device_seed_hpke = Some(Zeroizing::new(device_seed_32));
         self
     }
 
-    /// Configures a pinned marketplace `Ed25519` public key for verifying `marketplace_receipt`.
+    /// Configures a pinned marketplace RFC 10073 composite public key (`2,689 B`).
     #[inline]
-    pub const fn with_marketplace_pubkey(mut self, pubkey: [u8; 32]) -> Self {
-        self.trusted_marketplace_pubkey = Some(pubkey);
+    pub fn with_marketplace_pubkey(mut self, pubkey: impl Into<Vec<u8>>) -> Self {
+        self.trusted_marketplace_pubkey = Some(pubkey.into());
         self
     }
 
-    /// Derives the 32-byte `Ed25519` public key from a 32-byte secret key seed.
+    /// Derives the `2,689 B` RFC 10073 `ML-DSA-87 + P-384` composite public key from a `32 B` seed.
     #[inline]
-    pub fn ed25519_pubkey_from_seed(seed_32: &[u8; 32]) -> [u8; 32] {
-        use ed25519_dalek::SigningKey;
-        let sk = SigningKey::from_bytes(seed_32);
-        sk.verifying_key().to_bytes()
+    pub fn composite_pubkey_from_seed(seed_32: &[u8; 32]) -> Result<Vec<u8>, DnamError> {
+        composite_pubkey_from_seed(seed_32)
     }
 
-    /// Signs `message` using a 32-byte `Ed25519` secret key seed, returning the 64-byte signature.
+    /// Signs `message` using a `32 B` seed under RFC 10073 `ML-DSA-87 + canonical low-S ECDSA-P384`,
+    /// returning the `4,723 B` composite signature.
     #[inline]
-    pub fn ed25519_sign(seed_32: &[u8; 32], message: &[u8]) -> [u8; 64] {
-        use ed25519_dalek::{Signer, SigningKey};
-        let sk = SigningKey::from_bytes(seed_32);
-        sk.sign(message).to_bytes()
+    pub fn composite_sign(seed_32: &[u8; 32], message: &[u8]) -> Result<Vec<u8>, DnamError> {
+        composite_sign_from_seed(seed_32, message)
     }
 
-    /// Derives the 32-byte `X25519` public key from a 32-byte static secret key.
+    /// Derives the `48 B` `SLH-DSA-SHAKE-192s` OEM Root CA public key from a `32 B` seed.
     #[inline]
-    pub fn x25519_pubkey_from_secret(secret_32: &[u8; 32]) -> [u8; 32] {
-        use x25519_dalek::{PublicKey, StaticSecret};
-        let sk = StaticSecret::from(*secret_32);
-        PublicKey::from(&sk).to_bytes()
+    pub fn slh_dsa_192s_pubkey_from_seed(seed_32: &[u8; 32]) -> Vec<u8> {
+        slh_dsa_192s_pubkey_from_seed(seed_32).to_vec()
     }
 
-    /// Signs a factory-provisioned V2 [`OemDeviceCertificate`] (`"DNAM-OEM-CERT-V2"`) binding a
-    /// hardware device's `(oem_vendor, model_code, device_id_hash, pubkey_x25519)` to the OEM's root `Ed25519` key.
+    /// Signs `message` using a `32 B` OEM Root CA seed under `SLH-DSA-SHAKE-192s` (`16,224 B`).
+    #[inline]
+    pub fn slh_dsa_192s_sign(seed_32: &[u8; 32], message: &[u8]) -> Vec<u8> {
+        slh_dsa_192s_sign_from_seed(seed_32, message)
+    }
+
+    /// Derives the `1,665 B` hybrid `ML-KEM-1024 + P-384` device public key from a `32 B` device seed.
+    #[inline]
+    pub fn hybrid_kem_pubkey_from_seed(device_seed_32: &[u8; 32]) -> Result<Vec<u8>, DnamError> {
+        hybrid_kem_pubkey_from_seed(device_seed_32)
+    }
+
+    /// Signs a factory-provisioned V3 [`OemDeviceCertificate`] (`"DNAM-OEM-DEVICE-CERT-V3"`)
+    /// binding a device's `1,665 B` `ML-KEM-1024 + P-384` recipient public key to the OEM's
+    /// `SLH-DSA-SHAKE-192s` root key.
     pub fn sign_oem_device_certificate(
-        oem_seed_ed25519: &[u8; 32],
+        oem_seed_slh_dsa: &[u8; 32],
         oem_vendor: &str,
         model_code: &str,
         device_id_hash: &str,
-        pubkey_x25519: &[u8; 32],
+        recipient_pubkey: &[u8],
     ) -> Result<OemDeviceCertificate, DnamError> {
-        Self::sign_oem_device_certificate_v2(
-            oem_seed_ed25519,
+        Self::sign_oem_device_certificate_v3(
+            oem_seed_slh_dsa,
             oem_vendor,
             model_code,
             device_id_hash,
-            pubkey_x25519,
+            recipient_pubkey,
             1,
             &[0u8; 32],
             &[0u8; 32],
         )
     }
 
-    /// Signs a factory-provisioned V2 [`OemDeviceCertificate`] (`"DNAM-OEM-CERT-V2"`) with explicit
-    /// hardware attestation `assurance`, `attestation_policy_sha256`, and `attestation_evidence_sha256`.
+    /// Signs a factory-provisioned V3 [`OemDeviceCertificate`] (`"DNAM-OEM-DEVICE-CERT-V3"`) with
+    /// explicit hardware attestation `assurance`, `attestation_policy_sha256`, and
+    /// `attestation_evidence_sha256`.
     #[allow(clippy::too_many_arguments)]
-    pub fn sign_oem_device_certificate_v2(
-        oem_seed_ed25519: &[u8; 32],
+    pub fn sign_oem_device_certificate_v3(
+        oem_seed_slh_dsa: &[u8; 32],
         oem_vendor: &str,
         model_code: &str,
         device_id_hash: &str,
-        pubkey_x25519: &[u8; 32],
+        recipient_pubkey: &[u8],
         assurance: u8,
         attestation_policy_sha256: &[u8; 32],
         attestation_evidence_sha256: &[u8; 32],
     ) -> Result<OemDeviceCertificate, DnamError> {
         let raw_id = decode_hex_array::<16>(device_id_hash)?;
         let normalized_id = encode_hex(&raw_id);
-        let issuer_pk = Self::ed25519_pubkey_from_seed(oem_seed_ed25519);
-        let msg = super::security::build_oem_cert_v2_signing_message(
+        let issuer_pk = Self::slh_dsa_192s_pubkey_from_seed(oem_seed_slh_dsa);
+        let msg = super::security::build_oem_cert_v3_signing_message(
+            SUITE_SIG_SLH_DSA_SHAKE_192S,
+            SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305,
             oem_vendor,
             model_code,
             &raw_id,
-            pubkey_x25519,
+            recipient_pubkey,
             &issuer_pk,
             assurance,
             attestation_policy_sha256,
             attestation_evidence_sha256,
         )?;
-        let sig = Self::ed25519_sign(oem_seed_ed25519, &msg);
+        let sig = Self::slh_dsa_192s_sign(oem_seed_slh_dsa, &msg);
         Ok(OemDeviceCertificate {
+            sig_suite_id: SUITE_SIG_SLH_DSA_SHAKE_192S,
+            kem_suite_id: SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305,
             oem_vendor: oem_vendor.to_string(),
             model_code: model_code.to_string(),
             device_id_hash: normalized_id,
-            pubkey_x25519: encode_hex(pubkey_x25519),
+            recipient_pubkey: encode_hex(recipient_pubkey),
             assurance: Some(assurance),
             attestation_policy_sha256: Some(encode_hex(attestation_policy_sha256)),
             attestation_evidence_sha256: Some(encode_hex(attestation_evidence_sha256)),
-            oem_sig_ed25519: encode_hex(&sig),
+            oem_sig: encode_hex(&sig),
         })
     }
 
-    /// X25519/HKDF/ChaCha20-Poly1305 recipient slot CEK wrapping with contributory shared-secret validation.
+    /// Hybrid `ML-KEM-1024 + P-384` + `SHAKE256` + `ChaCha20-Poly1305` CEK wrapping for Path 1
+    /// `DeviceAllowlisted` receipts, returning `(device_hpke_enc[1665], wrapped_cek[48])`.
     pub fn wrap_device_cek(
-        ephemeral_secret_x25519: &[u8; 32],
-        device_pubkey_x25519: &[u8; 32],
+        ephemeral_seed_32: &[u8; 32],
+        device_recipient_pubkey: &[u8],
         device_id_hash: &str,
         cek: &[u8; 32],
-    ) -> Result<[u8; 48], DnamError> {
-        use chacha20poly1305::aead::AeadInPlace;
-        use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
-        use hkdf::Hkdf;
-        use sha2::Sha256;
-        use x25519_dalek::{PublicKey, StaticSecret};
-
-        let esk = StaticSecret::from(*ephemeral_secret_x25519);
-        let dpk = PublicKey::from(*device_pubkey_x25519);
-        let shared = esk.diffie_hellman(&dpk);
-        if !shared.was_contributory() {
-            return Err(DnamError::CryptoVerificationFailed(
-                "non-contributory X25519 shared secret",
-            ));
-        }
-
-        let hk = Hkdf::<Sha256>::new(Some(device_id_hash.as_bytes()), shared.as_bytes());
-        let mut okm = Zeroizing::new([0u8; 44]); // 32B key + 12B nonce
-        hk.expand(b"dnam-hpke-cek-v1", &mut *okm).map_err(|_| {
-            DnamError::CryptoVerificationFailed("HKDF-SHA256 expand failed during CEK wrap")
-        })?;
-
-        let mut key_bytes = Zeroizing::new([0u8; 32]);
-        key_bytes.copy_from_slice(&okm[0..32]);
-        let nonce = Nonce::from_slice(&okm[32..44]);
-
-        let cipher = ChaCha20Poly1305::new((&*key_bytes).into());
-        let mut buffer = [0u8; 32];
-        buffer.copy_from_slice(cek);
-        let tag = cipher
-            .encrypt_in_place_detached(nonce, device_id_hash.as_bytes(), &mut buffer)
-            .map_err(|_| {
-                DnamError::CryptoVerificationFailed("ChaCha20-Poly1305 seal failed during CEK wrap")
-            })?;
-
-        let mut out = [0u8; 48];
-        out[0..32].copy_from_slice(&buffer);
-        out[32..48].copy_from_slice(tag.as_slice());
-        Ok(out)
+    ) -> Result<(Vec<u8>, [u8; 48]), DnamError> {
+        hpke_seal_cek_pq(
+            ephemeral_seed_32,
+            device_recipient_pubkey,
+            b"dnam-hpke-cek-v2",
+            device_id_hash.as_bytes(),
+            cek,
+        )
     }
 }
 
 #[cfg(feature = "crypto")]
 impl CryptoProvider for RustCryptoProvider {
-    fn ed25519_verify(
+    fn verify_signature(
         &self,
-        pubkey: &[u8; 32],
+        sig_suite_id: u16,
+        pubkey: &[u8],
         message: &[u8],
-        signature: &[u8; 64],
+        signature: &[u8],
     ) -> Result<(), DnamError> {
-        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-
-        let vk = VerifyingKey::from_bytes(pubkey)
-            .map_err(|_| DnamError::CryptoVerificationFailed("invalid Ed25519 public key bytes"))?;
-        let sig = Signature::from_bytes(signature);
-        vk.verify(message, &sig).map_err(|_| {
-            DnamError::CryptoVerificationFailed("Ed25519 signature verification failed")
-        })
+        match sig_suite_id {
+            SUITE_SIG_SLH_DSA_SHAKE_192S => slh_dsa_192s_verify(pubkey, message, signature),
+            SUITE_SIG_MLDSA87_ECDSA_P384_SHA384 => composite_verify(pubkey, message, signature),
+            _ => Err(DnamError::CryptoVerificationFailed(
+                "unsupported signature sig_suite_id",
+            )),
+        }
     }
 
     fn unwrap_device_cek(
@@ -403,24 +400,26 @@ impl CryptoProvider for RustCryptoProvider {
         receipt: &MarketplaceReceipt,
         device: &AuthorizedDevice,
     ) -> Result<Zeroizing<[u8; 32]>, DnamError> {
-        use chacha20poly1305::aead::AeadInPlace;
-        use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce, Tag};
-        use hkdf::Hkdf;
-        use sha2::Sha256;
-        use x25519_dalek::{PublicKey, StaticSecret};
-
-        let dsk_bytes = self
-            .device_secret_x25519
+        let dsk_seed = self
+            .device_seed_hpke
             .as_ref()
             .ok_or(DnamError::EncryptedArenaRequiresDeviceKey)?;
-        let epk_hex =
-            receipt
-                .ephemeral_pubkey_x25519
+        let kem_suite_id = receipt
+            .kem_suite_id
+            .unwrap_or(SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305);
+        if kem_suite_id != SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305 {
+            return Err(DnamError::CryptoVerificationFailed(
+                "unsupported kem_suite_id in MarketplaceReceipt",
+            ));
+        }
+        let enc_hex =
+            device
+                .device_hpke_enc
                 .as_ref()
                 .ok_or(DnamError::CryptoVerificationFailed(
-                    "missing ephemeral_pubkey_x25519 in receipt",
+                    "missing device_hpke_enc for authorized device",
                 ))?;
-        let epk_bytes = decode_hex_array::<32>(epk_hex)?;
+        let enc_bytes = decode_hex_vec(enc_hex, HYBRID_KEM_ENC_BYTES)?;
         let wrapped_hex =
             device
                 .wrapped_cek
@@ -430,53 +429,35 @@ impl CryptoProvider for RustCryptoProvider {
                 ))?;
         let wrapped_bytes = decode_hex_array::<48>(wrapped_hex)?;
 
-        let dsk = StaticSecret::from(**dsk_bytes);
-        let epk = PublicKey::from(epk_bytes);
-        let shared = dsk.diffie_hellman(&epk);
-        if !shared.was_contributory() {
-            return Err(DnamError::CryptoVerificationFailed(
-                "non-contributory X25519 shared secret",
-            ));
-        }
-
-        let hk = Hkdf::<Sha256>::new(Some(device.device_id_hash.as_bytes()), shared.as_bytes());
-        let mut okm = Zeroizing::new([0u8; 44]);
-        hk.expand(b"dnam-hpke-cek-v1", &mut *okm).map_err(|_| {
-            DnamError::CryptoVerificationFailed("HKDF-SHA256 expand failed during CEK unwrap")
-        })?;
-
-        let mut key_bytes = Zeroizing::new([0u8; 32]);
-        key_bytes.copy_from_slice(&okm[0..32]);
-        let nonce = Nonce::from_slice(&okm[32..44]);
-
-        let cipher = ChaCha20Poly1305::new((&*key_bytes).into());
-        let mut cek = Zeroizing::new([0u8; 32]);
-        cek.copy_from_slice(&wrapped_bytes[0..32]);
-        let tag = Tag::from_slice(&wrapped_bytes[32..48]);
-
-        cipher
-            .decrypt_in_place_detached(nonce, device.device_id_hash.as_bytes(), &mut *cek, tag)
-            .map_err(|_| {
-                DnamError::CryptoVerificationFailed(
-                    "ChaCha20-Poly1305 authentication tag mismatch when unwrapping device CEK",
-                )
-            })?;
-
-        Ok(cek)
+        hpke_open_cek_pq(
+            dsk_seed,
+            &enc_bytes,
+            b"dnam-hpke-cek-v2",
+            device.device_id_hash.as_bytes(),
+            &wrapped_bytes,
+        )
     }
 
     fn hpke_open_slot_cek(
         &self,
-        enc: &[u8; 32],
+        kem_suite_id: u16,
+        enc: &[u8],
         info: &[u8],
         aad: &[u8],
         wrapped_cek_and_tag: &[u8; 48],
     ) -> Result<Zeroizing<[u8; 32]>, DnamError> {
-        let dsk_bytes = self
-            .device_secret_x25519
+        let dsk_seed = self
+            .device_seed_hpke
             .as_ref()
             .ok_or(DnamError::EncryptedArenaRequiresDeviceKey)?;
-        super::seal::hpke_base::hpke_open_cek_base(dsk_bytes, enc, info, aad, wrapped_cek_and_tag)
+        super::seal::hpke_base::hpke_open_cek_base(
+            kem_suite_id,
+            dsk_seed,
+            enc,
+            info,
+            aad,
+            wrapped_cek_and_tag,
+        )
     }
 
     fn aead_chacha20poly1305_open(
@@ -489,18 +470,18 @@ impl CryptoProvider for RustCryptoProvider {
         super::seal::hpke_base::aead_open_record(key, nonce, aad, ciphertext_and_tag)
     }
 
-    fn device_pubkey_x25519(&self) -> Option<[u8; 32]> {
-        self.device_secret_x25519
+    fn device_pubkey_hpke(&self) -> Option<Vec<u8>> {
+        self.device_seed_hpke
             .as_ref()
-            .map(|sk| Self::x25519_pubkey_from_secret(sk))
+            .and_then(|seed| Self::hybrid_kem_pubkey_from_seed(seed).ok())
     }
 
     fn local_device_id_hash(&self) -> Option<&str> {
         self.device_id_hash.as_deref()
     }
 
-    fn marketplace_pubkey(&self) -> Option<&[u8; 32]> {
-        self.trusted_marketplace_pubkey.as_ref()
+    fn marketplace_pubkey(&self) -> Option<&[u8]> {
+        self.trusted_marketplace_pubkey.as_deref()
     }
 }
 
@@ -522,8 +503,8 @@ mod tests {
         let open = OpenArenaCryptoProvider;
         assert!(open.local_device_id_hash().is_none());
         assert!(open.marketplace_pubkey().is_none());
-        assert!(open.device_pubkey_x25519().is_none());
-        assert!(open.ed25519_verify(&[0u8; 32], b"msg", &[0u8; 64]).is_err());
+        assert!(open.device_pubkey_hpke().is_none());
+        assert!(open.verify_signature(0x0002, &[], b"msg", &[]).is_err());
         assert!(
             open.aead_chacha20poly1305_open(&[0u8; 32], &[0u8; 12], b"", &[0u8; 16])
                 .is_err()
@@ -533,6 +514,7 @@ mod tests {
             oem_vendor: String::from("darkglass"),
             model_code: String::from("anagram_v1"),
             device_id_hash: String::from("0011"),
+            device_hpke_enc: None,
             wrapped_cek: None,
         };
         let dummy_rcpt = MarketplaceReceipt {
@@ -544,42 +526,56 @@ mod tests {
             buyer_arena_sha256: String::from("00"),
             buyer_tier_arena_sha256: None,
             encryption_mode: String::from("none"),
+            kem_suite_id: None,
             arena_nonce_96: None,
-            ephemeral_pubkey_x25519: None,
             authorized_devices: alloc::vec![],
             royalty_splits: alloc::vec![],
-            receipt_sig_ed25519: String::from("00"),
+            sig_suite_id: 2,
+            receipt_sig: String::from("00"),
         };
         assert_eq!(
             open.unwrap_device_cek(&dummy_rcpt, &dummy_dev),
             Err(DnamError::EncryptedArenaRequiresDeviceKey)
         );
         assert_eq!(
-            open.hpke_open_slot_cek(&[0u8; 32], b"info", b"aad", &[0u8; 48]),
+            open.hpke_open_slot_cek(1, &[0u8; 32], b"info", b"aad", &[0u8; 48]),
             Err(DnamError::EncryptedArenaRequiresDeviceKey)
         );
 
         #[cfg(feature = "crypto")]
         {
+            let mp_pk = RustCryptoProvider::composite_pubkey_from_seed(&[9u8; 32]).unwrap();
             let prov = RustCryptoProvider::new()
                 .with_device_key("dev1", [7u8; 32])
-                .with_marketplace_pubkey([9u8; 32]);
+                .with_marketplace_pubkey(mp_pk.clone());
             let dbg = alloc::format!("{prov:?}");
             assert!(dbg.contains("RustCryptoProvider"));
             assert_eq!(prov.local_device_id_hash(), Some("dev1"));
-            assert_eq!(prov.marketplace_pubkey(), Some(&[9u8; 32]));
+            assert_eq!(prov.marketplace_pubkey(), Some(mp_pk.as_slice()));
 
-            // Verify Ed25519 key derivation, signing, and verification roundtrip
+            // Verify RFC 10073 composite key derivation, signing, and verification roundtrip
             let seed = [0x5Au8; 32];
-            let pubkey = RustCryptoProvider::ed25519_pubkey_from_seed(&seed);
+            let pubkey = RustCryptoProvider::composite_pubkey_from_seed(&seed).unwrap();
             let message = b"dnam-creator-signature-test-payload";
-            let sig = RustCryptoProvider::ed25519_sign(&seed, message);
-            assert!(prov.ed25519_verify(&pubkey, message, &sig).is_ok());
+            let sig = RustCryptoProvider::composite_sign(&seed, message).unwrap();
+            assert!(
+                prov.verify_signature(SUITE_SIG_MLDSA87_ECDSA_P384_SHA384, &pubkey, message, &sig)
+                    .is_ok()
+            );
 
             let mut tampered_sig = sig;
             tampered_sig[0] ^= 0xFF;
             assert!(
-                prov.ed25519_verify(&pubkey, message, &tampered_sig)
+                prov.verify_signature(
+                    SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+                    &pubkey,
+                    message,
+                    &tampered_sig,
+                )
+                .is_err()
+            );
+            assert!(
+                prov.verify_signature(0xFFFF, &pubkey, message, &tampered_sig)
                     .is_err()
             );
         }
@@ -588,234 +584,73 @@ mod tests {
     #[cfg(feature = "crypto")]
     #[test]
     fn test_ref_provider_aead_and_unwrap_device_cek_edges() {
-        fn call_ref<P: CryptoProvider>(p: P, dev_pk: [u8; 32]) {
-            assert_eq!(p.device_pubkey_x25519(), Some(dev_pk));
+        fn call_ref<P: CryptoProvider>(p: P, dev_pk: &[u8]) {
+            assert_eq!(p.device_pubkey_hpke().as_deref(), Some(dev_pk));
             assert!(
                 p.aead_chacha20poly1305_open(&[0u8; 32], &[0u8; 12], b"", &[0u8; 16])
                     .is_err()
             );
         }
-        let dev_sk = [9u8; 32];
-        let dev_pk = RustCryptoProvider::x25519_pubkey_from_secret(&dev_sk);
+        let dev_seed = [9u8; 32];
+        let dev_pk = RustCryptoProvider::hybrid_kem_pubkey_from_seed(&dev_seed).unwrap();
         let dev_id = encode_hex(&[3u8; 16]);
-        let prov = RustCryptoProvider::new().with_device_key(&dev_id, dev_sk);
-        call_ref(&prov, dev_pk);
+        let mp_pk = RustCryptoProvider::composite_pubkey_from_seed(&[4u8; 32]).unwrap();
+        let prov = RustCryptoProvider::new()
+            .with_device_key(dev_id.clone(), dev_seed)
+            .with_marketplace_pubkey(mp_pk);
+        call_ref(&prov, &dev_pk);
 
-        let eph_sk = [7u8; 32];
-        let eph_pk = RustCryptoProvider::x25519_pubkey_from_secret(&eph_sk);
-        let cek = [0xABu8; 32];
-        let wrapped = RustCryptoProvider::wrap_device_cek(&eph_sk, &dev_pk, &dev_id, &cek).unwrap();
-        let mut rcpt = MarketplaceReceipt {
-            marketplace_id: String::from("m"),
-            license_id: String::from("l"),
+        let cek = [0x5Au8; 32];
+        let (enc, wrapped) =
+            RustCryptoProvider::wrap_device_cek(&[11u8; 32], &dev_pk, &dev_id, &cek).unwrap();
+        let dev = AuthorizedDevice {
+            oem_vendor: String::from("darkglass"),
+            model_code: String::from("anagram_rk3582"),
+            device_id_hash: dev_id.clone(),
+            device_hpke_enc: Some(encode_hex(&enc)),
+            wrapped_cek: Some(encode_hex(&wrapped)),
+        };
+        let rcpt = MarketplaceReceipt {
+            marketplace_id: String::from("dnam.store"),
+            license_id: String::from("lic"),
             buyer_hash: String::from("00"),
             license_tier: String::from("personal"),
             issued_at: String::from("2026-10-23T00:00:00Z"),
             buyer_arena_sha256: String::from("00"),
             buyer_tier_arena_sha256: None,
-            encryption_mode: String::from("x25519"),
-            arena_nonce_96: None,
-            ephemeral_pubkey_x25519: Some(encode_hex(&[0u8; 32])),
-            authorized_devices: alloc::vec![],
+            encryption_mode: String::from("mlkem1024_p384_chacha20_arena"),
+            kem_suite_id: Some(SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305),
+            arena_nonce_96: Some(encode_hex(&[1u8; 12])),
+            authorized_devices: alloc::vec![dev.clone()],
             royalty_splits: alloc::vec![],
-            receipt_sig_ed25519: String::from("00"),
+            sig_suite_id: SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+            receipt_sig: String::from("00"),
         };
-        let mut dev = AuthorizedDevice {
-            oem_vendor: String::from("oem"),
-            model_code: String::from("m"),
-            device_id_hash: dev_id,
-            wrapped_cek: Some(encode_hex(&wrapped)),
-        };
-        assert!(prov.unwrap_device_cek(&rcpt, &dev).is_err());
-        rcpt.ephemeral_pubkey_x25519 = Some(encode_hex(&eph_pk));
-        assert_eq!(*prov.unwrap_device_cek(&rcpt, &dev).unwrap(), cek);
-        let mut bad_wrapped = wrapped;
-        bad_wrapped[0] ^= 1;
-        dev.wrapped_cek = Some(encode_hex(&bad_wrapped));
-        assert!(prov.unwrap_device_cek(&rcpt, &dev).is_err());
-    }
-}
+        let prov_ref: &RustCryptoProvider = &prov;
+        assert_eq!(*prov_ref.unwrap_device_cek(&rcpt, &dev).unwrap(), cek);
 
-#[cfg(all(test, feature = "crypto"))]
-mod x25519_tests {
-    #[allow(unused_imports)]
-    use alloc::{
-        boxed::Box,
-        format,
-        string::{String, ToString},
-        vec,
-        vec::Vec,
-    };
-
-    use crate::provenance::OpenArenaCryptoProvider;
-    use crate::provenance::seal::hpke_base::hpke_seal_cek_base;
-    use crate::provenance::{CryptoProvider, RustCryptoProvider, encode_hex};
-    use crate::schema::{AuthorizedDevice, DnamError, MarketplaceReceipt};
-    use chacha20poly1305::aead::{AeadInPlace, KeyInit};
-    use chacha20poly1305::{ChaCha20Poly1305, Nonce};
-    use hkdf::Hkdf;
-    use sha2::Sha256;
-
-    const NON_CONTRIBUTORY: DnamError =
-        DnamError::CryptoVerificationFailed("non-contributory X25519 shared secret");
-    const NON_CONTRIBUTORY_HPKE_SEAL: DnamError = DnamError::CryptoVerificationFailed(
-        "non-contributory X25519 shared secret during HPKE seal",
-    );
-    const NON_CONTRIBUTORY_HPKE_OPEN: DnamError = DnamError::CryptoVerificationFailed(
-        "non-contributory X25519 shared secret during HPKE open",
-    );
-
-    #[test]
-    fn wrap_and_unwrap_reject_low_order_x25519_points() {
-        let zero = [0u8; 32];
-        let mut one = [0u8; 32];
-        one[0] = 1;
-        let mut zero_with_high_bit = [0u8; 32];
-        zero_with_high_bit[31] = 0x80;
-        let device_id = [0u8; 16];
-        let device_id_hex = encode_hex(&device_id);
-        let provider = RustCryptoProvider::new().with_device_key(&device_id_hex, [9u8; 32]);
-
-        for public_key in [zero, one, zero_with_high_bit] {
-            assert_eq!(
-                RustCryptoProvider::wrap_device_cek(
-                    &[7u8; 32],
-                    &public_key,
-                    &device_id_hex,
-                    &[42u8; 32]
-                ),
-                Err(NON_CONTRIBUTORY)
-            );
-            assert_eq!(
-                hpke_seal_cek_base(&[7u8; 32], &public_key, b"info", b"aad", &[42u8; 32]),
-                Err(NON_CONTRIBUTORY_HPKE_SEAL)
-            );
-            assert_eq!(
-                provider.hpke_open_slot_cek(&public_key, b"info", b"aad", &[0u8; 48]),
-                Err(NON_CONTRIBUTORY_HPKE_OPEN)
-            );
-        }
-    }
-
-    #[test]
-    fn low_order_ephemeral_key_rejects_a_publicly_forgeable_slot() {
-        let device_id = [3u8; 16];
-        let device_id_hex = encode_hex(&device_id);
-        let hkdf = Hkdf::<Sha256>::new(Some(device_id_hex.as_bytes()), &[0u8; 32]);
-        let mut key_and_nonce = [0u8; 44];
-        hkdf.expand(b"dnam-hpke-cek-v1", &mut key_and_nonce)
-            .unwrap();
-        let cipher = ChaCha20Poly1305::new_from_slice(&key_and_nonce[..32]).unwrap();
-        let mut content_key = [42u8; 32];
-        let tag = cipher
-            .encrypt_in_place_detached(
-                Nonce::from_slice(&key_and_nonce[32..]),
-                device_id_hex.as_bytes(),
-                &mut content_key,
-            )
-            .unwrap();
-        let mut wrapped = [0u8; 48];
-        wrapped[..32].copy_from_slice(&content_key);
-        wrapped[32..].copy_from_slice(&tag);
-        let provider = RustCryptoProvider::new().with_device_key(&device_id_hex, [9u8; 32]);
-        assert_eq!(
-            provider.hpke_open_slot_cek(&[0u8; 32], b"info", b"aad", &wrapped),
-            Err(NON_CONTRIBUTORY_HPKE_OPEN)
-        );
-    }
-
-    #[test]
-    fn contributory_x25519_keys_round_trip_and_reject_tampering() {
-        let device_secret = [9u8; 32];
-        let ephemeral_secret = [7u8; 32];
-        let device_id = [3u8; 16];
-        let device_id_hex = encode_hex(&device_id);
-        let content_key = [42u8; 32];
-        let device_public = RustCryptoProvider::x25519_pubkey_from_secret(&device_secret);
-        let (enc, mut wrapped) = hpke_seal_cek_base(
-            &ephemeral_secret,
-            &device_public,
-            b"info",
-            b"aad",
-            &content_key,
-        )
-        .unwrap();
-        let provider = RustCryptoProvider::new().with_device_key(&device_id_hex, device_secret);
-        let recovered = provider
-            .hpke_open_slot_cek(&enc, b"info", b"aad", &wrapped)
-            .unwrap();
-        assert_eq!(*recovered, content_key);
-
-        wrapped[0] ^= 1;
-        assert!(matches!(
-            provider.hpke_open_slot_cek(&enc, b"info", b"aad", &wrapped),
-            Err(DnamError::CryptoVerificationFailed(_))
-        ));
-
-        // `&T` blanket impl delegation and missing-key / bad-Ed25519 errors
-        fn exercise_ref_provider<P: CryptoProvider>(
-            p: P,
-            epk: &[u8; 32],
-            bad_wrapped: &[u8; 48],
-            receipt: &MarketplaceReceipt,
-            dev: &AuthorizedDevice,
-        ) {
-            assert!(p.local_device_id_hash().is_some());
-            assert!(p.marketplace_pubkey().is_none());
-            assert!(p.ed25519_verify(&[0xff; 32], b"msg", &[0u8; 64]).is_err());
-            assert!(
-                p.hpke_open_slot_cek(epk, b"info", b"aad", bad_wrapped)
-                    .is_err()
-            );
-            assert!(p.unwrap_device_cek(receipt, dev).is_err());
-        }
-
-        let open_provider = OpenArenaCryptoProvider;
-        let receipt = MarketplaceReceipt {
-            marketplace_id: alloc::string::String::from("mkt"),
-            license_id: alloc::string::String::from("lic"),
-            buyer_hash: alloc::string::String::from("00"),
-            license_tier: alloc::string::String::from("personal"),
-            issued_at: alloc::string::String::from("2026-10-23T00:00:00Z"),
-            buyer_arena_sha256: alloc::string::String::from("00"),
-            buyer_tier_arena_sha256: None,
-            encryption_mode: alloc::string::String::from("none"),
-            arena_nonce_96: None,
-            ephemeral_pubkey_x25519: None,
-            authorized_devices: alloc::vec::Vec::new(),
-            royalty_splits: alloc::vec::Vec::new(),
-            receipt_sig_ed25519: alloc::string::String::from("00"),
-        };
-        let dev = AuthorizedDevice {
-            oem_vendor: alloc::string::String::from("oem"),
-            model_code: alloc::string::String::from("dev"),
-            device_id_hash: device_id_hex.clone(),
-            wrapped_cek: None,
-        };
-        exercise_ref_provider(&provider, &enc, &wrapped, &receipt, &dev);
-
-        let mut hit_invalid_pk = false;
-        for b in 0..=255u8 {
-            let mut pk = [0xffu8; 32];
-            pk[0] = b;
-            pk[31] = 0x7f;
-            if matches!(
-                provider.ed25519_verify(&pk, b"m", &[0u8; 64]),
-                Err(DnamError::CryptoVerificationFailed(
-                    "invalid Ed25519 public key bytes"
-                ))
-            ) {
-                hit_invalid_pk = true;
-                break;
-            }
-        }
-        assert!(hit_invalid_pk);
-
+        // Missing key, unsupported suite, missing enc/wrapped_cek, and tampered tag fail closed
         assert!(
-            open_provider
-                .ed25519_verify(&[0u8; 32], b"m", &[0u8; 64])
+            RustCryptoProvider::new()
+                .unwrap_device_cek(&rcpt, &dev)
                 .is_err()
         );
-        assert!(provider.unwrap_device_cek(&receipt, &dev).is_err());
+        let mut bad_suite = rcpt.clone();
+        bad_suite.kem_suite_id = Some(0x9999);
+        assert!(prov.unwrap_device_cek(&bad_suite, &dev).is_err());
+
+        let mut no_enc = dev.clone();
+        no_enc.device_hpke_enc = None;
+        assert!(prov.unwrap_device_cek(&rcpt, &no_enc).is_err());
+
+        let mut no_wrapped = dev.clone();
+        no_wrapped.wrapped_cek = None;
+        assert!(prov.unwrap_device_cek(&rcpt, &no_wrapped).is_err());
+
+        let mut bad_wrapped = wrapped;
+        bad_wrapped[0] ^= 0xFF;
+        let mut tampered_dev = dev;
+        tampered_dev.wrapped_cek = Some(encode_hex(&bad_wrapped));
+        assert!(prov.unwrap_device_cek(&rcpt, &tampered_dev).is_err());
     }
 }

@@ -1,11 +1,18 @@
-//! 2-Certificate `Ed25519` Provenance Verification & Marketplace Receipt Signing.
+//! Two-Certificate Suite-Agile Post-Quantum Provenance Verification & Marketplace Receipt Signing
+//! (`ADR-0031`, `ref[sec.sig.suite-agile-pqc]`, `ref[sec.sig.prefix-delegation]`).
 
 mod jcs;
+#[cfg(feature = "crypto")]
+mod signing;
 
 pub(crate) use jcs::canonicalize_jcs_value;
 pub use jcs::{
     compute_immutable_header_sha256, compute_immutable_header_sha256_for_version,
     project_immutable_header_for_schema_version,
+};
+#[cfg(feature = "crypto")]
+pub use signing::{
+    MarketplaceReceiptSigningSpec, sign_creator_header_json, sign_marketplace_receipt_json,
 };
 
 use alloc::string::String;
@@ -19,20 +26,31 @@ use crate::schema::{
     DnamError, DnamJsonHeader, MarketplaceReceipt, ModelSignatures, OemDeviceCertificate,
 };
 
+use super::pqc::{
+    COMPOSITE_SIG_BYTES, COMPOSITE_SIG_PUBKEY_BYTES, HYBRID_KEM_PUBKEY_BYTES,
+    SLH_DSA_192S_PUBKEY_BYTES, SLH_DSA_192S_SIG_BYTES,
+    SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305, SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+    SUITE_SIG_SLH_DSA_SHAKE_192S, decode_hex_vec,
+};
 use super::provider::{CryptoProvider, VerificationStatus};
-use super::security::{build_oem_cert_v2_signing_message, encode_prefix_list};
+use super::security::{build_oem_cert_v3_signing_message, encode_prefix_list};
 use super::sha256::{decode_hex_array, sha256_digest};
 
-/// Builds the domain-separated creator signing message binding `immutable_header_sha256`,
-/// `master_arena_sha256`, and optional 4-tier `tier_arena_sha256` prefix digests strictly via
-/// length-prefixed `encode_domain_field` (`"DNAM-CREATOR-MANIFEST-V1"`, `ref[sec.sig.prefix-delegation]`).
+/// Builds the domain-separated creator signing message binding `sig_suite_id`,
+/// `immutable_header_sha256`, `master_arena_sha256`, and optional 4-tier `tier_arena_sha256`
+/// prefix digests strictly via length-prefixed `encode_domain_field` (`"DNAM-CREATOR-MANIFEST-V2"`,
+/// `ref[sec.sig.prefix-delegation]`).
 pub fn build_creator_signing_message_for_tiers(
     immutable_header_sha256: &[u8; 32],
     master_arena_sha256: &[u8; 32],
     tier_arena_sha256: Option<&[String; 4]>,
 ) -> Result<Vec<u8>, DnamError> {
-    let mut msg = Vec::with_capacity(288);
-    msg.extend_from_slice(&encode_domain_field("domain", b"DNAM-CREATOR-MANIFEST-V1"));
+    let mut msg = Vec::with_capacity(320);
+    msg.extend_from_slice(&encode_domain_field("domain", b"DNAM-CREATOR-MANIFEST-V2"));
+    msg.extend_from_slice(&encode_domain_field(
+        "sig_suite_id",
+        U16::new(SUITE_SIG_MLDSA87_ECDSA_P384_SHA384).as_bytes(),
+    ));
     msg.extend_from_slice(&encode_domain_field(
         "immutable_header_sha256",
         immutable_header_sha256,
@@ -53,7 +71,7 @@ pub fn build_creator_signing_message_for_tiers(
 }
 
 /// Builds the domain-separated creator signing message (`tier_arena_sha256 = None`) via
-/// length-prefixed `encode_domain_field` (`"DNAM-CREATOR-MANIFEST-V1"`, `ref[sec.sig.prefix-delegation]`).
+/// length-prefixed `encode_domain_field` (`"DNAM-CREATOR-MANIFEST-V2"`, `ref[sec.sig.prefix-delegation]`).
 #[inline]
 pub fn build_creator_signing_message(
     immutable_header_sha256: &[u8; 32],
@@ -63,9 +81,9 @@ pub fn build_creator_signing_message(
         .expect("tierless creator signing message cannot fail")
 }
 
-/// Builds the domain-separated byte payload signed by the marketplace's `Ed25519` key for a
-/// [`MarketplaceReceipt`] using strict `encode_domain_field` framing across all receipt fields
-/// and prefix digests (`"DNAM-BUYER-RECEIPT-V1"`, `ref[sec.sig.prefix-delegation]`).
+/// Builds the domain-separated byte payload signed by the marketplace's RFC 10073 composite key
+/// for a [`MarketplaceReceipt`] using strict `encode_domain_field` framing across all receipt
+/// fields and prefix digests (`"DNAM-BUYER-RECEIPT-V2"`, `ref[sec.sig.prefix-delegation]`).
 pub fn build_marketplace_receipt_signing_message(
     immutable_header_sha256: &[u8; 32],
     master_arena_sha256: &[u8; 32],
@@ -73,7 +91,11 @@ pub fn build_marketplace_receipt_signing_message(
 ) -> Result<Vec<u8>, DnamError> {
     let buyer_arena_sha256 = decode_hex_array::<32>(&receipt.buyer_arena_sha256)?;
     let mut msg = Vec::with_capacity(512);
-    msg.extend_from_slice(&encode_domain_field("domain", b"DNAM-BUYER-RECEIPT-V1"));
+    msg.extend_from_slice(&encode_domain_field("domain", b"DNAM-BUYER-RECEIPT-V2"));
+    msg.extend_from_slice(&encode_domain_field(
+        "sig_suite_id",
+        U16::new(receipt.sig_suite_id).as_bytes(),
+    ));
     msg.extend_from_slice(&encode_domain_field(
         "immutable_header_sha256",
         immutable_header_sha256,
@@ -121,14 +143,14 @@ pub fn build_marketplace_receipt_signing_message(
         "encryption_mode",
         receipt.encryption_mode.as_bytes(),
     ));
+    if let Some(kem_suite_id) = receipt.kem_suite_id {
+        msg.extend_from_slice(&encode_domain_field(
+            "kem_suite_id",
+            U16::new(kem_suite_id).as_bytes(),
+        ));
+    }
     if let Some(ref nonce) = receipt.arena_nonce_96 {
         msg.extend_from_slice(&encode_domain_field("arena_nonce_96", nonce.as_bytes()));
-    }
-    if let Some(ref epk) = receipt.ephemeral_pubkey_x25519 {
-        msg.extend_from_slice(&encode_domain_field(
-            "ephemeral_pubkey_x25519",
-            epk.as_bytes(),
-        ));
     }
     msg.extend_from_slice(&encode_domain_field(
         "authorized_device_count",
@@ -147,6 +169,9 @@ pub fn build_marketplace_receipt_signing_message(
             "device_id_hash",
             dev.device_id_hash.as_bytes(),
         ));
+        if let Some(ref enc) = dev.device_hpke_enc {
+            msg.extend_from_slice(&encode_domain_field("device_hpke_enc", enc.as_bytes()));
+        }
         if let Some(ref wrapped) = dev.wrapped_cek {
             msg.extend_from_slice(&encode_domain_field(
                 "device_wrapped_cek",
@@ -179,7 +204,7 @@ const TIER_END_OFFSETS: [usize; 4] = [
     crate::container::ARENA_OFFSET_ULTRA_END as usize,
 ];
 
-type VerifiedCreatorDigests = ([u8; 32], [u8; 32], [u8; 32]);
+type VerifiedCreatorDigests = ([u8; 32], [u8; 32], u16, Vec<u8>);
 
 fn verify_header_and_creator_signature<C: CryptoProvider>(
     header: &DnamJsonHeader,
@@ -195,15 +220,27 @@ fn verify_header_and_creator_signature<C: CryptoProvider>(
     }
 
     let master_arena_sha = decode_hex_array::<32>(&sigs.master_arena_sha256)?;
-    let creator_pubkey = decode_hex_array::<32>(&sigs.creator_signature.pubkey_ed25519)?;
-    let creator_sig = decode_hex_array::<64>(&sigs.creator_signature.sig_ed25519)?;
+    let sig_suite_id = sigs.creator_signature.sig_suite_id;
+    if sig_suite_id != SUITE_SIG_MLDSA87_ECDSA_P384_SHA384 {
+        return Err(DnamError::CryptoVerificationFailed(
+            "unsupported creator signature sig_suite_id",
+        ));
+    }
+    let creator_pubkey =
+        decode_hex_vec(&sigs.creator_signature.pubkey, COMPOSITE_SIG_PUBKEY_BYTES)?;
+    let creator_sig = decode_hex_vec(&sigs.creator_signature.sig, COMPOSITE_SIG_BYTES)?;
     let creator_msg = build_creator_signing_message_for_tiers(
         &expected_header_sha,
         &master_arena_sha,
         sigs.tier_arena_sha256.as_ref(),
     )?;
-    crypto.ed25519_verify(&creator_pubkey, &creator_msg, &creator_sig)?;
-    Ok((expected_header_sha, master_arena_sha, creator_pubkey))
+    crypto.verify_signature(sig_suite_id, &creator_pubkey, &creator_msg, &creator_sig)?;
+    Ok((
+        expected_header_sha,
+        master_arena_sha,
+        sig_suite_id,
+        creator_pubkey,
+    ))
 }
 
 fn verify_arena_and_tier_shas(
@@ -258,15 +295,20 @@ fn verify_marketplace_receipt_sig<C: CryptoProvider>(
             "local hardware device_id_hash is not in receipt.authorized_devices",
         ));
     }
+    if receipt.sig_suite_id != SUITE_SIG_MLDSA87_ECDSA_P384_SHA384 {
+        return Err(DnamError::CryptoVerificationFailed(
+            "unsupported marketplace receipt sig_suite_id",
+        ));
+    }
     let mp_pubkey = crypto
         .marketplace_pubkey()
         .ok_or(DnamError::CryptoVerificationFailed(
             "trusted marketplace_pubkey required to verify MarketplaceReceipt",
         ))?;
-    let receipt_sig = decode_hex_array::<64>(&receipt.receipt_sig_ed25519)?;
+    let receipt_sig = decode_hex_vec(&receipt.receipt_sig, COMPOSITE_SIG_BYTES)?;
     let receipt_msg =
         build_marketplace_receipt_signing_message(expected_header_sha, master_arena_sha, receipt)?;
-    crypto.ed25519_verify(mp_pubkey, &receipt_msg, &receipt_sig)?;
+    crypto.verify_signature(receipt.sig_suite_id, mp_pubkey, &receipt_msg, &receipt_sig)?;
     Ok(VerificationStatus::MarketplaceVerified {
         signer_id: sigs.creator_signature.signer_id.clone(),
         marketplace_id: receipt.marketplace_id.clone(),
@@ -275,7 +317,7 @@ fn verify_marketplace_receipt_sig<C: CryptoProvider>(
     })
 }
 
-/// Verifies the split-payload `Ed25519` signature chain (`creator_signature` and optional
+/// Verifies the split-payload suite-agile PQC signature chain (`creator_signature` and optional
 /// `marketplace_receipt`) and plaintext `Arena 0..3` SHA-256 integrity.
 pub fn verify_container_provenance<C: CryptoProvider>(
     header: &DnamJsonHeader,
@@ -292,7 +334,7 @@ pub fn verify_container_provenance<C: CryptoProvider>(
         return Ok(VerificationStatus::Unsigned);
     };
 
-    let (expected_header_sha, master_arena_sha, creator_pubkey) =
+    let (expected_header_sha, master_arena_sha, sig_suite_id, creator_pubkey) =
         verify_header_and_creator_signature(header, sigs, crypto)?;
 
     if let Some(ref receipt) = sigs.marketplace_receipt {
@@ -321,16 +363,17 @@ pub fn verify_container_provenance<C: CryptoProvider>(
         )?;
         Ok(VerificationStatus::CreatorVerified {
             signer_id: sigs.creator_signature.signer_id.clone(),
-            pubkey_ed25519: creator_pubkey,
+            sig_suite_id,
+            pubkey: creator_pubkey,
         })
     }
 }
 
 /// Verifies `immutable_header_sha256`, `creator_signature` (against `master_arena_sha256`), and
-/// optional `marketplace_receipt` (`receipt_sig_ed25519` + `authorized_devices`) for a tier-capped
-/// `DAI1`-authenticated `.dnam-seal` prefix (`retained_tier < Tier::Ultra`) when optional per-tier
+/// optional `marketplace_receipt` (`receipt_sig` + `authorized_devices`) for a tier-capped
+/// `DAI2`-authenticated `.dnam-seal` prefix (`retained_tier < Tier::Ultra`) when optional per-tier
 /// JSON SHA-256 arrays are absent.
-pub fn verify_container_provenance_for_dai1_prefix<C: CryptoProvider>(
+pub fn verify_container_provenance_for_dai2_prefix<C: CryptoProvider>(
     header: &DnamJsonHeader,
     crypto: &C,
 ) -> Result<VerificationStatus, DnamError> {
@@ -339,7 +382,7 @@ pub fn verify_container_provenance_for_dai1_prefix<C: CryptoProvider>(
             "HAS_SIGNATURES flag is set in preamble, but metadata.signatures is missing",
         ));
     };
-    let (expected_header_sha, master_arena_sha, creator_pubkey) =
+    let (expected_header_sha, master_arena_sha, sig_suite_id, creator_pubkey) =
         verify_header_and_creator_signature(header, sigs, crypto)?;
     if let Some(ref receipt) = sigs.marketplace_receipt {
         verify_marketplace_receipt_sig(
@@ -352,21 +395,31 @@ pub fn verify_container_provenance_for_dai1_prefix<C: CryptoProvider>(
     } else {
         Ok(VerificationStatus::CreatorVerified {
             signer_id: sigs.creator_signature.signer_id.clone(),
-            pubkey_ed25519: creator_pubkey,
+            sig_suite_id,
+            pubkey: creator_pubkey,
         })
     }
 }
 
-/// Verifies a factory-provisioned V2 [`OemDeviceCertificate`] (`"DNAM-OEM-CERT-V2"`) against the
-/// manufacturer's pinned 32-byte `Ed25519` public key, returning the verified 32-byte TrustZone `X25519` public key.
+/// Verifies a factory-provisioned V3 [`OemDeviceCertificate`] (`"DNAM-OEM-DEVICE-CERT-V3"`)
+/// against the manufacturer's pinned `48 B` `SLH-DSA-SHAKE-192s` root CA public key, returning
+/// the verified `1,665 B` hybrid `ML-KEM-1024 + P-384` recipient public key.
 pub fn verify_oem_device_certificate<C: CryptoProvider>(
     cert: &OemDeviceCertificate,
-    trusted_oem_pubkey_ed25519: &[u8; 32],
+    trusted_oem_pubkey_slh_dsa: &[u8],
     crypto: &C,
-) -> Result<[u8; 32], DnamError> {
+) -> Result<Vec<u8>, DnamError> {
+    if cert.sig_suite_id != SUITE_SIG_SLH_DSA_SHAKE_192S
+        || cert.kem_suite_id != SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305
+        || trusted_oem_pubkey_slh_dsa.len() != SLH_DSA_192S_PUBKEY_BYTES
+    {
+        return Err(DnamError::CryptoVerificationFailed(
+            "unsupported OEM certificate suite or root key length",
+        ));
+    }
     let raw_id = decode_hex_array::<16>(&cert.device_id_hash)?;
-    let pubkey_x25519 = decode_hex_array::<32>(&cert.pubkey_x25519)?;
-    let oem_sig = decode_hex_array::<64>(&cert.oem_sig_ed25519)?;
+    let recipient_pubkey = decode_hex_vec(&cert.recipient_pubkey, HYBRID_KEM_PUBKEY_BYTES)?;
+    let oem_sig = decode_hex_vec(&cert.oem_sig, SLH_DSA_192S_SIG_BYTES)?;
     let assurance = cert.assurance.unwrap_or(1);
     let policy_sha = match cert.attestation_policy_sha256 {
         Some(ref hex) => decode_hex_array::<32>(hex)?,
@@ -376,18 +429,25 @@ pub fn verify_oem_device_certificate<C: CryptoProvider>(
         Some(ref hex) => decode_hex_array::<32>(hex)?,
         None => [0u8; 32],
     };
-    let msg = build_oem_cert_v2_signing_message(
+    let msg = build_oem_cert_v3_signing_message(
+        cert.sig_suite_id,
+        cert.kem_suite_id,
         &cert.oem_vendor,
         &cert.model_code,
         &raw_id,
-        &pubkey_x25519,
-        trusted_oem_pubkey_ed25519,
+        &recipient_pubkey,
+        trusted_oem_pubkey_slh_dsa,
         assurance,
         &policy_sha,
         &evidence_sha,
     )?;
-    crypto.ed25519_verify(trusted_oem_pubkey_ed25519, &msg, &oem_sig)?;
-    Ok(pubkey_x25519)
+    crypto.verify_signature(
+        cert.sig_suite_id,
+        trusted_oem_pubkey_slh_dsa,
+        &msg,
+        &oem_sig,
+    )?;
+    Ok(recipient_pubkey)
 }
 
 pub use super::seal::{DNSL_MAGIC, MAX_SEAL_RECIPIENTS, enforce_distribution_policy};
@@ -396,175 +456,6 @@ pub use super::seal::{DNSL_MAGIC, MAX_SEAL_RECIPIENTS, enforce_distribution_poli
 pub use super::seal::seal_dnam_container;
 
 pub use super::seal::unseal_dnam_container;
-
-/// Specification for signing and attaching a [`MarketplaceReceipt`] to a creator-signed
-/// [`DnamJsonHeader`] (`ref[sec.sig.prefix-delegation]`).
-#[cfg(feature = "crypto")]
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct MarketplaceReceiptSigningSpec {
-    #[serde(alias = "marketplaceId")]
-    pub marketplace_id: String,
-    #[serde(alias = "licenseId")]
-    pub license_id: String,
-    #[serde(alias = "buyerHash")]
-    pub buyer_hash: String,
-    #[serde(alias = "licenseTier")]
-    pub license_tier: String,
-    #[serde(default, alias = "issuedAt")]
-    pub issued_at: Option<String>,
-    #[serde(default, alias = "encryptionMode")]
-    pub encryption_mode: Option<String>,
-    #[serde(default, alias = "arenaNonce96")]
-    pub arena_nonce_96: Option<String>,
-    #[serde(default, alias = "ephemeralPubkeyX25519")]
-    pub ephemeral_pubkey_x25519: Option<String>,
-    #[serde(default, alias = "authorizedDevices")]
-    pub authorized_devices: Vec<crate::schema::AuthorizedDevice>,
-    #[serde(default, alias = "royaltySplits")]
-    pub royalty_splits: Vec<crate::schema::RoyaltySplit>,
-    #[serde(default, alias = "includeBuyerTierPrefixes")]
-    pub include_buyer_tier_prefixes: bool,
-}
-
-/// Signs a [`DnamJsonHeader`] JSON string and `master_arena` using the creator's 32-byte `Ed25519`
-/// seed, returning the updated canonical wire JSON header string (`ref[sec.sig.prefix-delegation]`).
-#[cfg(feature = "crypto")]
-pub fn sign_creator_header_json(
-    header_json: &str,
-    master_arena: &[u8],
-    creator_seed_32: &[u8; 32],
-    signer_id: &str,
-    include_tier_prefixes: bool,
-) -> Result<String, DnamError> {
-    use crate::container::{
-        ARENA_OFFSET_FULL_END, ARENA_OFFSET_LITE_END, ARENA_OFFSET_PRO_END, ARENA_OFFSET_ULTRA_END,
-    };
-    use crate::provenance::RustCryptoProvider;
-    use crate::provenance::sha256::encode_hex;
-    use crate::schema::{CreatorSignature, ModelSignatures};
-
-    let mut header: DnamJsonHeader = DnamJsonHeader::from_json_str(header_json)
-        .map_err(|e| DnamError::InvalidJsonHeader(alloc::format!("{e}")))?;
-    let hdr_sha_bytes = compute_immutable_header_sha256(&header)?;
-    let arena_sha_bytes = sha256_digest(master_arena);
-    let pubkey = RustCryptoProvider::ed25519_pubkey_from_seed(creator_seed_32);
-    let tier_arena_sha256 =
-        if include_tier_prefixes && master_arena.len() >= ARENA_OFFSET_ULTRA_END as usize {
-            Some([
-                encode_hex(&sha256_digest(
-                    &master_arena[..ARENA_OFFSET_LITE_END as usize],
-                )),
-                encode_hex(&sha256_digest(
-                    &master_arena[..ARENA_OFFSET_FULL_END as usize],
-                )),
-                encode_hex(&sha256_digest(
-                    &master_arena[..ARENA_OFFSET_PRO_END as usize],
-                )),
-                encode_hex(&sha256_digest(
-                    &master_arena[..ARENA_OFFSET_ULTRA_END as usize],
-                )),
-            ])
-        } else {
-            None
-        };
-    let msg = build_creator_signing_message_for_tiers(
-        &hdr_sha_bytes,
-        &arena_sha_bytes,
-        tier_arena_sha256.as_ref(),
-    )?;
-    let sig = RustCryptoProvider::ed25519_sign(creator_seed_32, &msg);
-
-    header.metadata.signatures = Some(ModelSignatures {
-        immutable_header_sha256: encode_hex(&hdr_sha_bytes),
-        master_arena_sha256: encode_hex(&arena_sha_bytes),
-        tier_arena_sha256,
-        creator_signature: CreatorSignature {
-            signer_id: String::from(signer_id),
-            pubkey_ed25519: encode_hex(&pubkey),
-            sig_ed25519: encode_hex(&sig),
-        },
-        marketplace_receipt: None,
-    });
-    header
-        .to_json_string()
-        .map_err(|e| DnamError::InvalidJsonHeader(alloc::format!("{e}")))
-}
-
-/// Signs a [`MarketplaceReceipt`] and attaches it to a creator-signed [`DnamJsonHeader`] JSON
-/// string, returning the updated canonical wire JSON header string (`ref[sec.sig.prefix-delegation]`).
-#[cfg(feature = "crypto")]
-pub fn sign_marketplace_receipt_json(
-    header_json: &str,
-    buyer_arena: &[u8],
-    marketplace_seed_32: &[u8; 32],
-    spec: MarketplaceReceiptSigningSpec,
-) -> Result<String, DnamError> {
-    use crate::container::{
-        ARENA_OFFSET_FULL_END, ARENA_OFFSET_LITE_END, ARENA_OFFSET_PRO_END, ARENA_OFFSET_ULTRA_END,
-    };
-    use crate::provenance::RustCryptoProvider;
-    use crate::provenance::sha256::encode_hex;
-
-    let mut header: DnamJsonHeader = DnamJsonHeader::from_json_str(header_json)
-        .map_err(|e| DnamError::InvalidJsonHeader(alloc::format!("{e}")))?;
-    let sigs = header.metadata.signatures.as_mut().ok_or_else(|| {
-        DnamError::SchemaValidationError(String::from(
-            "sign_marketplace_receipt requires a creator-signed header",
-        ))
-    })?;
-
-    let hdr_sha = decode_hex_array::<32>(&sigs.immutable_header_sha256)?;
-    let master_sha = decode_hex_array::<32>(&sigs.master_arena_sha256)?;
-    let buyer_arena_sha256 = encode_hex(&sha256_digest(buyer_arena));
-
-    let buyer_tier_arena_sha256 = if spec.include_buyer_tier_prefixes
-        && buyer_arena.len() >= ARENA_OFFSET_ULTRA_END as usize
-    {
-        Some([
-            encode_hex(&sha256_digest(
-                &buyer_arena[..ARENA_OFFSET_LITE_END as usize],
-            )),
-            encode_hex(&sha256_digest(
-                &buyer_arena[..ARENA_OFFSET_FULL_END as usize],
-            )),
-            encode_hex(&sha256_digest(
-                &buyer_arena[..ARENA_OFFSET_PRO_END as usize],
-            )),
-            encode_hex(&sha256_digest(
-                &buyer_arena[..ARENA_OFFSET_ULTRA_END as usize],
-            )),
-        ])
-    } else {
-        None
-    };
-
-    let mut receipt = MarketplaceReceipt {
-        marketplace_id: spec.marketplace_id,
-        license_id: spec.license_id,
-        buyer_hash: spec.buyer_hash,
-        license_tier: spec.license_tier,
-        issued_at: spec
-            .issued_at
-            .unwrap_or_else(|| String::from("2026-11-04T00:00:00Z")),
-        buyer_arena_sha256,
-        buyer_tier_arena_sha256,
-        encryption_mode: spec.encryption_mode.unwrap_or_else(|| String::from("none")),
-        arena_nonce_96: spec.arena_nonce_96,
-        ephemeral_pubkey_x25519: spec.ephemeral_pubkey_x25519,
-        authorized_devices: spec.authorized_devices,
-        royalty_splits: spec.royalty_splits,
-        receipt_sig_ed25519: String::new(),
-    };
-
-    let msg = build_marketplace_receipt_signing_message(&hdr_sha, &master_sha, &receipt)?;
-    let sig = RustCryptoProvider::ed25519_sign(marketplace_seed_32, &msg);
-    receipt.receipt_sig_ed25519 = encode_hex(&sig);
-    sigs.marketplace_receipt = Some(receipt);
-
-    header
-        .to_json_string()
-        .map_err(|e| DnamError::InvalidJsonHeader(alloc::format!("{e}")))
-}
 
 #[cfg(test)]
 mod tests {
@@ -592,7 +483,6 @@ mod tests {
         let sha2 = compute_immutable_header_sha256(&h1).unwrap();
         assert_eq!(sha1, sha2);
 
-        // Missing signatures when HAS_SIGNATURES is set must fail
         let crypto = DefaultCryptoProvider::default();
         assert!(verify_container_provenance(&h1, true, &[0u8; 64], &crypto).is_err());
         assert_eq!(
@@ -610,9 +500,9 @@ mod tests {
             let arena = [0x42u8; 64];
             let arena_sha = sha256_digest(&arena);
             let seed = [11u8; 32];
-            let pk = RustCryptoProvider::ed25519_pubkey_from_seed(&seed);
+            let pk = RustCryptoProvider::composite_pubkey_from_seed(&seed).unwrap();
             let msg = build_creator_signing_message(&imm_sha, &arena_sha);
-            let sig = RustCryptoProvider::ed25519_sign(&seed, &msg);
+            let sig = RustCryptoProvider::composite_sign(&seed, &msg).unwrap();
 
             h1.metadata.signatures = Some(ModelSignatures {
                 immutable_header_sha256: encode_hex(&imm_sha),
@@ -620,8 +510,9 @@ mod tests {
                 tier_arena_sha256: None,
                 creator_signature: CreatorSignature {
                     signer_id: String::from("creator-1"),
-                    pubkey_ed25519: encode_hex(&pk),
-                    sig_ed25519: encode_hex(&sig),
+                    sig_suite_id: SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+                    pubkey: encode_hex(&pk),
+                    sig: encode_hex(&sig),
                 },
                 marketplace_receipt: None,
             });
@@ -630,14 +521,13 @@ mod tests {
                 status,
                 VerificationStatus::CreatorVerified {
                     signer_id: String::from("creator-1"),
-                    pubkey_ed25519: pk,
+                    sig_suite_id: SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+                    pubkey: pk.clone(),
                 }
             );
 
-            // Tampered arena must fail
             assert!(verify_container_provenance(&h1, true, &[0u8; 64], &crypto).is_err());
 
-            // Test tier_arena_sha256 prefix verification and mismatch on creator-only signed container
             let full_arena = [0x42u8; crate::container::ARENA_OFFSET_ULTRA_END as usize];
             let full_arena_sha = sha256_digest(&full_arena);
             let tier_shas = [
@@ -658,15 +548,16 @@ mod tests {
                 Some(&tier_shas),
             )
             .unwrap();
-            let sig_full = RustCryptoProvider::ed25519_sign(&seed, &msg_full);
+            let sig_full = RustCryptoProvider::composite_sign(&seed, &msg_full).unwrap();
             h1.metadata.signatures = Some(ModelSignatures {
                 immutable_header_sha256: encode_hex(&imm_sha),
                 master_arena_sha256: encode_hex(&full_arena_sha),
                 tier_arena_sha256: Some(tier_shas.clone()),
                 creator_signature: CreatorSignature {
                     signer_id: String::from("creator-1"),
-                    pubkey_ed25519: encode_hex(&pk),
-                    sig_ed25519: encode_hex(&sig_full),
+                    sig_suite_id: SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+                    pubkey: encode_hex(&pk),
+                    sig: encode_hex(&sig_full),
                 },
                 marketplace_receipt: None,
             });
@@ -689,8 +580,6 @@ mod tests {
                 .is_err()
             );
 
-            // Test marketplace_receipt error branches: buyer_tier_arena_sha256 mismatch,
-            // buyer_arena_sha256 mismatch, and unauthorized local_device_id_hash
             let mut rcpt = crate::schema::MarketplaceReceipt {
                 marketplace_id: String::from("mkt-1"),
                 license_id: String::from("lic-1"),
@@ -700,20 +589,21 @@ mod tests {
                 buyer_arena_sha256: encode_hex(&full_arena_sha),
                 buyer_tier_arena_sha256: Some(tier_shas.clone()),
                 encryption_mode: String::from("none"),
+                kem_suite_id: None,
                 arena_nonce_96: None,
-                ephemeral_pubkey_x25519: None,
                 authorized_devices: alloc::vec![crate::schema::AuthorizedDevice {
                     oem_vendor: String::from("darkglass"),
                     model_code: String::from("anagram"),
                     device_id_hash: String::from("0102030405060708090a0b0c0d0e0f10"),
+                    device_hpke_enc: None,
                     wrapped_cek: None,
                 }],
                 royalty_splits: alloc::vec![],
-                receipt_sig_ed25519: encode_hex(&[0u8; 64]),
+                sig_suite_id: SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+                receipt_sig: encode_hex(&alloc::vec![0u8; COMPOSITE_SIG_BYTES]),
             };
             h1.metadata.signatures.as_mut().unwrap().marketplace_receipt = Some(rcpt.clone());
 
-            // 1. buyer_tier_arena_sha256 mismatch on prefix
             assert!(
                 verify_container_provenance(
                     &h1,
@@ -724,21 +614,17 @@ mod tests {
                 .is_err()
             );
 
-            // 2. buyer_arena_sha256 mismatch when buyer_tier_arena_sha256 is None
             rcpt.buyer_tier_arena_sha256 = None;
             h1.metadata.signatures.as_mut().unwrap().marketplace_receipt = Some(rcpt.clone());
             assert!(verify_container_provenance(&h1, true, &[0u8; 64], &crypto).is_err());
 
-            // 3. Unauthorized local_device_id_hash
             let unauth_crypto = RustCryptoProvider::new()
                 .with_device_key("ffffffffffffffffffffffffffffffff", [1u8; 32]);
             assert!(verify_container_provenance(&h1, true, &full_arena, &unauth_crypto).is_err());
 
-            // Tampered header must fail
             h1.metadata.name = String::from("Tampered");
             assert!(verify_container_provenance(&h1, true, &arena, &crypto).is_err());
 
-            // Unsupported future schema version must fail validation and JCS projection
             let mut h_future = DnamJsonHeader::default_reference();
             h_future.version = String::from("1.99.0");
             assert!(h_future.validate().is_err());
@@ -748,7 +634,6 @@ mod tests {
                     .is_err()
             );
 
-            // SchemaVersion parsing and preamble matching
             let v5 = SchemaVersion::parse("5.0.0").unwrap();
             assert_eq!(v5, SchemaVersion::V5_0_0);
             assert!(v5.is_supported());
@@ -757,7 +642,6 @@ mod tests {
             assert!(SchemaVersion::parse("invalid").is_err());
             assert!(SchemaVersion::parse("3.0.0.1").is_err());
 
-            // Test sign_creator_header_json and sign_marketplace_receipt_json
             let base_hdr = DnamJsonHeader::default_reference();
             let base_json = serde_json::to_string(&base_hdr).unwrap();
             assert!(
@@ -772,8 +656,8 @@ mod tests {
                         license_tier: String::from("lite"),
                         issued_at: None,
                         encryption_mode: None,
+                        kem_suite_id: None,
                         arena_nonce_96: None,
-                        ephemeral_pubkey_x25519: None,
                         authorized_devices: alloc::vec![],
                         royalty_splits: alloc::vec![],
                         include_buyer_tier_prefixes: false,
@@ -785,7 +669,7 @@ mod tests {
                 sign_creator_header_json(&base_json, &full_arena, &seed, "creator-1", true)
                     .unwrap();
             let mkt_seed = [22u8; 32];
-            let mkt_pk = RustCryptoProvider::ed25519_pubkey_from_seed(&mkt_seed);
+            let mkt_pk = RustCryptoProvider::composite_pubkey_from_seed(&mkt_seed).unwrap();
             let signed_mkt_json = sign_marketplace_receipt_json(
                 &signed_creator_json,
                 &full_arena,
@@ -797,8 +681,8 @@ mod tests {
                     license_tier: String::from("pro"),
                     issued_at: None,
                     encryption_mode: None,
+                    kem_suite_id: None,
                     arena_nonce_96: None,
-                    ephemeral_pubkey_x25519: None,
                     authorized_devices: alloc::vec![],
                     royalty_splits: alloc::vec![],
                     include_buyer_tier_prefixes: true,
@@ -820,7 +704,6 @@ mod tests {
                 }
             );
 
-            // Fail closed when marketplace_pubkey is None even if MarketplaceReceipt signatures match!
             assert!(
                 verify_container_provenance(
                     &signed_mkt_hdr,
@@ -831,7 +714,6 @@ mod tests {
                 .is_err()
             );
 
-            // Receipt field tampering (issued_at / royalty_splits / tier_arena_sha256) must fail!
             let mut tampered_issued = signed_mkt_hdr.clone();
             tampered_issued
                 .metadata

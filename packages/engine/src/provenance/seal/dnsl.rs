@@ -1,5 +1,5 @@
-//! Canonical `v4.0` `.dnam-seal` (`b"DNSL"` + `DNPL` + `DAI1` + `DSA1` + `DME1`) HPKE &
-//! `ChaCha20-Poly1305` AEAD sealing and unsealing (`#![forbid(unsafe_code)]`,
+//! Canonical `v5.0` `.dnam-seal` (`b"DNSL"` + `DNPL` + `DAI2` + `DSA2` + `DME1`) suite-agile PQC
+//! HPKE & `ChaCha20-Poly1305` AEAD sealing and unsealing (`#![forbid(unsafe_code)]`,
 //! `ref[sec.drm.hpke-record-encryption]`, `ref[sec.drm.dnsl-public-framing]`,
 //! `ref[sec.drm.protected-inner-framing]`, `ref[sec.drm.dme1-mutable-suffix]`).
 
@@ -17,33 +17,56 @@ pub use seal_unseal::{
 use alloc::vec::Vec;
 use core::mem::{align_of, offset_of, size_of};
 
+use zerocopy::byteorder::little_endian::U16;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use crate::container::{DnamDirectoryWire, DnamPreambleWire, validate_mutable_json_schema};
-use crate::provenance::security::Dai1Envelope;
+use crate::provenance::pqc::{COMPOSITE_SIG_BYTES, COMPOSITE_SIG_PUBKEY_BYTES};
+use crate::provenance::security::Dai2Envelope;
 use crate::schema::{DnamError, DnamJsonHeader};
 use crate::types::Tier;
 
-pub(crate) const DSA1_MAGIC: [u8; 4] = *b"DSA1";
+pub(crate) const DSA2_MAGIC: [u8; 4] = *b"DSA2";
 pub(crate) const MAX_SEAL_RECIPIENTS: usize = 16;
 
-/// Public `DSA1` outer manifest fixed 40-byte header (`ref[sec.drm.dnsl-public-framing]`).
+/// Public suite-agile `DSA2` outer manifest fixed 12-byte header (`ref[sec.drm.dnsl-public-framing]`,
+/// `ref[sec.sig.suite-agile-pqc]`, `ref[sdk.rust.zerocopy-wire-structs]`).
 #[repr(C)]
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned,
 )]
-pub struct Dsa1ManifestHeaderWire {
+pub struct Dsa2ManifestHeaderWire {
+    /// Envelope magic (`b"DSA2"`).
     pub magic: [u8; 4],
+    /// Outer signer signature suite identifier (`SUITE_SIG_MLDSA87_ECDSA_P384_SHA384 = 0x0002`).
+    pub sig_suite_id: U16,
+    /// Original maximum tier index (`0..=3`).
     pub original_maximum_tier: u8,
-    pub reserved: [u8; 3],
-    pub outer_signer_public_key: [u8; 32],
+    /// Zero reserved byte.
+    pub reserved: u8,
+    /// Outer signer public key byte length (`2,689` for suite `0x0002`).
+    pub pubkey_len: U16,
+    /// Outer signer signature byte length (`4,723` for suite `0x0002`).
+    pub sig_len: U16,
 }
 
-const _: () = assert!(size_of::<Dsa1ManifestHeaderWire>() == 40);
-const _: () = assert!(align_of::<Dsa1ManifestHeaderWire>() == 1);
-const _: () = assert!(offset_of!(Dsa1ManifestHeaderWire, outer_signer_public_key) == 8);
+const _: () = assert!(size_of::<Dsa2ManifestHeaderWire>() == 12);
+const _: () = assert!(align_of::<Dsa2ManifestHeaderWire>() == 1);
+const _: () = assert!(offset_of!(Dsa2ManifestHeaderWire, sig_suite_id) == 4);
+const _: () = assert!(offset_of!(Dsa2ManifestHeaderWire, original_maximum_tier) == 6);
+const _: () = assert!(offset_of!(Dsa2ManifestHeaderWire, reserved) == 7);
+const _: () = assert!(offset_of!(Dsa2ManifestHeaderWire, pubkey_len) == 8);
+const _: () = assert!(offset_of!(Dsa2ManifestHeaderWire, sig_len) == 10);
 
-/// Decrypted and cryptographically verified payload extracted from a `v4.0` `.dnam-seal` (`b"DNSL"`).
+impl Dsa2ManifestHeaderWire {
+    /// Exact serialized byte length of a `SUITE_SIG_MLDSA87_ECDSA_P384_SHA384` `DSA2` outer
+    /// manifest carrying `m_tiers` cumulative ciphertext prefix digests.
+    pub const fn wire_byte_len(m_tiers: usize) -> usize {
+        size_of::<Self>() + COMPOSITE_SIG_PUBKEY_BYTES + (1 + 33 * m_tiers) + COMPOSITE_SIG_BYTES
+    }
+}
+
+/// Decrypted and cryptographically verified payload extracted from a `v5.0` `.dnam-seal` (`b"DNSL"`).
 #[derive(Debug)]
 pub struct UnsealedDnslInner {
     pub maximum_tier: u8,
@@ -57,7 +80,7 @@ pub struct UnsealedDnslInner {
     pub arena_bytes: Vec<u8>,
     pub tier_ends: [usize; 4],
     pub mutable_json: Option<serde_json::Value>,
-    pub dai1: Dai1Envelope,
+    pub dai2: Dai2Envelope,
 }
 
 #[inline]

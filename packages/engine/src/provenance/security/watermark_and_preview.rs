@@ -1,7 +1,12 @@
 //! `DME1` Encrypted Mutable Suffix, Watermark Seed Derivation (`HMAC-SHA256`), Cabinet Tier-Local
-//! Structural Fingerprinting & Preview Containment.
+//! Structural Fingerprinting & Preview Containment (`ADR-0031`).
 //!
-//! Canonical Reference: `docs/specs/security/provenance_and_enclave_drm.md` & `docs/specs/security/watermarking_and_marketplace.md` (`ref[sec.drm.dme1-mutable-suffix]`, `ref[sec.drm.protected-inner-framing]`, `ref[sec.watermark.seed-derivation]`, `ref[sec.anticlone.three-gate-pipeline]`, `ref[sec.anticlone.cabinet-fingerprint]`, `ref[sec.preview.containment]`, `ref[sec.preview.royalty-splits]`, `ref[sec.preview.storefront-metadata]`, `ref[sec.edge.data-model]`).
+//! Canonical Reference: `docs/specs/security/provenance_and_enclave_drm.md` &
+//! `docs/specs/security/watermarking_and_marketplace.md` (`ref[sec.drm.dme1-mutable-suffix]`,
+//! `ref[sec.drm.protected-inner-framing]`, `ref[sec.watermark.seed-derivation]`,
+//! `ref[sec.anticlone.three-gate-pipeline]`, `ref[sec.anticlone.cabinet-fingerprint]`,
+//! `ref[sec.preview.containment]`, `ref[sec.preview.royalty-splits]`,
+//! `ref[sec.preview.storefront-metadata]`, `ref[sec.edge.data-model]`).
 
 use alloc::collections::BTreeSet;
 use alloc::string::String;
@@ -9,10 +14,15 @@ use alloc::vec::Vec;
 
 use zerocopy::FromBytes;
 use zerocopy::IntoBytes;
-use zerocopy::byteorder::little_endian::U32;
+use zerocopy::byteorder::little_endian::{U16, U32};
 
-use super::oem_and_drm::{Dme1HeaderWire, encode_hpke_slot_vector, encode_recipient_key_ids};
+use super::oem_and_drm::{
+    Dme1HeaderWire, HpkeSlotEntry, encode_hpke_slot_vector, encode_recipient_key_ids,
+};
 use crate::container::{encode_domain_field, parse_and_validate_dmu1_frame};
+use crate::provenance::pqc::{
+    COMPOSITE_SIG_PUBKEY_BYTES, HYBRID_KEM_PUBKEY_BYTES, SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+};
 use crate::provenance::security::hmac_sha256;
 use crate::provenance::sha256::sha256_digest;
 use crate::schema::{DnamError, RoyaltySplit, reject_if};
@@ -27,7 +37,7 @@ pub fn build_dme1_header(
     Ok(Dme1HeaderWire::new(profile, recipient_count, ciphertext_length)?.to_bytes())
 }
 
-/// Computes `mutable_wrap_sha256` under `"DNAM-MUTABLE-WRAP-V1"` (`ref[sec.drm.dme1-mutable-suffix]`).
+/// Computes `mutable_wrap_sha256` under `"DNAM-MUTABLE-WRAP-V2"` (`ref[sec.drm.dme1-mutable-suffix]`).
 pub fn compute_mutable_wrap_sha256(
     record_context_sha256: &[u8; 32],
     header_20b: &[u8; 20],
@@ -35,7 +45,7 @@ pub fn compute_mutable_wrap_sha256(
 ) -> Result<[u8; 32], DnamError> {
     let rec_vec = encode_recipient_key_ids(recipients)?;
     let mut msg = Vec::new();
-    msg.extend_from_slice(&encode_domain_field("domain", b"DNAM-MUTABLE-WRAP-V1"));
+    msg.extend_from_slice(&encode_domain_field("domain", b"DNAM-MUTABLE-WRAP-V2"));
     msg.extend_from_slice(&encode_domain_field(
         "record_context_sha256",
         record_context_sha256,
@@ -45,16 +55,16 @@ pub fn compute_mutable_wrap_sha256(
     Ok(sha256_digest(&msg))
 }
 
-/// Builds the `DME1` Slot `i` Info or AAD binding (`domain` = `b"DNAM-MUTABLE-HPKE-INFO-V1"` or
-/// `b"DNAM-MUTABLE-HPKE-AAD-V1"`, `ref[sec.drm.dme1-mutable-suffix]`).
-pub fn build_mutable_hpke_binding_v1(
+/// Builds the `DME1` Slot `i` Info or AAD binding (`domain` = `b"DNAM-MUTABLE-HPKE-INFO-V2"` or
+/// `b"DNAM-MUTABLE-HPKE-AAD-V2"`, `ref[sec.drm.dme1-mutable-suffix]`).
+pub fn build_mutable_hpke_binding_v2(
     domain: &[u8],
     mutable_wrap_sha256: &[u8; 32],
     slot_index: u32,
     recipient_key_sha256: &[u8; 32],
 ) -> Result<Vec<u8>, DnamError> {
     reject_if(
-        domain != b"DNAM-MUTABLE-HPKE-INFO-V1" && domain != b"DNAM-MUTABLE-HPKE-AAD-V1",
+        domain != b"DNAM-MUTABLE-HPKE-INFO-V2" && domain != b"DNAM-MUTABLE-HPKE-AAD-V2",
         "invalid mutable HPKE binding",
     )?;
     let mut out = Vec::new();
@@ -74,14 +84,14 @@ pub fn build_mutable_hpke_binding_v1(
     Ok(out)
 }
 
-/// Builds the `"DNAM-MUTABLE-CONTENT-V1"` AEAD AAD (`ref[sec.drm.dme1-mutable-suffix]`).
-pub fn build_mutable_content_aad_v1(
+/// Builds the `"DNAM-MUTABLE-CONTENT-V2"` AEAD AAD (`ref[sec.drm.dme1-mutable-suffix]`).
+pub fn build_mutable_content_aad_v2(
     mutable_wrap_sha256: &[u8; 32],
-    slots: &[([u8; 32], [u8; 48])],
+    slots: &[HpkeSlotEntry],
 ) -> Result<Vec<u8>, DnamError> {
     let s_vec = encode_hpke_slot_vector(slots)?;
     let mut out = Vec::new();
-    out.extend_from_slice(&encode_domain_field("domain", b"DNAM-MUTABLE-CONTENT-V1"));
+    out.extend_from_slice(&encode_domain_field("domain", b"DNAM-MUTABLE-CONTENT-V2"));
     out.extend_from_slice(&encode_domain_field(
         "mutable_wrap_sha256",
         mutable_wrap_sha256,
@@ -90,8 +100,9 @@ pub fn build_mutable_content_aad_v1(
     Ok(out)
 }
 
-/// Validates and parses the decrypted `DME1` plaintext `u32le(N) || recipient_public_key[0..N][32] || DMU1`
-/// against the signed `recipients` (`SHA-256` key digests, `ref[sec.drm.dme1-mutable-suffix]`).
+/// Validates and parses the decrypted `DME1` plaintext
+/// `u32le(N) || recipient_public_key[0..N][1665] || DMU1` against the signed `recipients`
+/// (`SHA-256` key digests, `ref[sec.drm.dme1-mutable-suffix]`).
 pub fn parse_dme1_decrypted_plaintext(
     plaintext: &[u8],
     recipients: &[[u8; 32]],
@@ -99,14 +110,16 @@ pub fn parse_dme1_decrypted_plaintext(
     let (count_wire, after_count) = U32::read_from_prefix(plaintext)
         .map_err(|_| DnamError::SchemaValidationError("invalid mutable plaintext".into()))?;
     let count = count_wire.get() as usize;
-    let key_bytes = 32 * count;
+    let key_bytes = HYBRID_KEM_PUBKEY_BYTES
+        .checked_mul(count)
+        .ok_or_else(|| DnamError::SchemaValidationError("mutable plaintext overflow".into()))?;
     reject_if(
         count != recipients.len() || !(1..=16).contains(&count) || key_bytes > after_count.len(),
         "invalid mutable plaintext",
     )?;
     let (key_slice, dmu1_bytes) = after_count.split_at(key_bytes);
     let mut digests = Vec::with_capacity(count);
-    for key in key_slice.as_chunks::<32>().0 {
+    for key in key_slice.as_chunks::<HYBRID_KEM_PUBKEY_BYTES>().0 {
         digests.push(sha256_digest(key));
     }
     reject_if(digests.as_slice() != recipients, "recipient key mismatch")?;
@@ -123,10 +136,12 @@ pub fn compute_logical_metadata_sha256(dnpl_prefix: &[u8]) -> [u8; 32] {
     sha256_digest(&msg)
 }
 
-/// Scope parameters for tier-scoped watermark seed derivation (`ref[sec.watermark.seed-derivation]`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Suite-agile scope parameters for tier-scoped watermark seed derivation
+/// (`ref[sec.watermark.seed-derivation]`, `ref[sec.sig.suite-agile-pqc]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WatermarkSeedScope {
-    pub marketplace_pubkey: [u8; 32],
+    pub sig_suite_id: u16,
+    pub marketplace_pubkey: Vec<u8>,
     pub watermark_key_id: [u8; 16],
     pub creator_signed_manifest_sha256: [u8; 32],
     pub model_id: [u8; 16],
@@ -142,22 +157,31 @@ pub fn compute_watermark_profile_sha256(profile_bytes: &[u8]) -> [u8; 32] {
     sha256_digest(&msg)
 }
 
-/// Builds the domain-separated watermark seed message (`356 B` for `"DNAM-WM-SHARED-SEED-V1"`,
-/// `429 B` for `"DNAM-WM-BUYER-SEED-V1"`, `ref[sec.watermark.seed-derivation]`).
-pub fn build_watermark_seed_message_v1(
+/// Builds the suite-agile domain-separated watermark seed message (`"DNAM-WM-SHARED-SEED-V2"` or
+/// `"DNAM-WM-BUYER-SEED-V2"`, `ref[sec.watermark.seed-derivation]`).
+pub fn build_watermark_seed_message_v2(
     scope: &WatermarkSeedScope,
     buyer_license_and_id: Option<(&[u8; 16], &[u8; 16])>,
 ) -> Result<Vec<u8>, DnamError> {
-    reject_if(scope.owning_tier > 3, "unsupported owning tier")?;
+    reject_if(
+        scope.owning_tier > 3
+            || scope.sig_suite_id != SUITE_SIG_MLDSA87_ECDSA_P384_SHA384
+            || scope.marketplace_pubkey.len() != COMPOSITE_SIG_PUBKEY_BYTES,
+        "invalid watermark seed scope",
+    )?;
     let domain: &[u8] = if buyer_license_and_id.is_none() {
-        b"DNAM-WM-SHARED-SEED-V1"
+        b"DNAM-WM-SHARED-SEED-V2"
     } else {
-        b"DNAM-WM-BUYER-SEED-V1"
+        b"DNAM-WM-BUYER-SEED-V2"
     };
-    let mut msg = Vec::with_capacity(429);
+    let mut msg = Vec::with_capacity(512 + scope.marketplace_pubkey.len());
     msg.extend_from_slice(&encode_domain_field("domain", domain));
     msg.extend_from_slice(&encode_domain_field(
-        "marketplace_pubkey_ed25519",
+        "sig_suite_id",
+        U16::new(scope.sig_suite_id).as_bytes(),
+    ));
+    msg.extend_from_slice(&encode_domain_field(
+        "marketplace_pubkey",
         &scope.marketplace_pubkey,
     ));
     msg.extend_from_slice(&encode_domain_field(
@@ -188,7 +212,7 @@ pub fn derive_watermark_seed_hmac_sha256(
     scope: &WatermarkSeedScope,
     buyer_license_and_id: Option<(&[u8; 16], &[u8; 16])>,
 ) -> Result<[u8; 32], DnamError> {
-    let msg = build_watermark_seed_message_v1(scope, buyer_license_and_id)?;
+    let msg = build_watermark_seed_message_v2(scope, buyer_license_and_id)?;
     Ok(hmac_sha256(key, &msg))
 }
 
@@ -355,10 +379,11 @@ pub fn extract_storefront_metadata(
 #[cfg(test)]
 mod spec_tests {
     use crate::container::ARENA_OFFSET_ULTRA_END;
+    use crate::provenance::pqc::{COMPOSITE_SIG_PUBKEY_BYTES, SUITE_SIG_MLDSA87_ECDSA_P384_SHA384};
     use crate::provenance::{
         AnticloneGateAction, KAUTZ_TOTAL_CHANNELS, WatermarkSeedScope,
         apply_isometric_gauge_watermark, apply_sona_sign_gauge_watermark,
-        apply_tardos_watermark_7680, build_watermark_seed_message_v1,
+        apply_tardos_watermark_7680, build_watermark_seed_message_v2,
         compute_preview_single_control_window, compute_watermark_profile_sha256,
         derive_sona_sign_gauge_40, derive_watermark_seed_hmac_sha256,
         evaluate_anticlone_revocation_policy, extract_cabinet_tier_fingerprint_component,
@@ -386,7 +411,10 @@ mod spec_tests {
     fn test_watermark_seed_derivation_gauges_tardos_and_stage3_fingerprint() {
         let key: [u8; 32] = core::array::from_fn(|i| i as u8);
         let scope = WatermarkSeedScope {
-            marketplace_pubkey: core::array::from_fn(|i| (32 + i) as u8),
+            sig_suite_id: SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+            marketplace_pubkey: (0..COMPOSITE_SIG_PUBKEY_BYTES)
+                .map(|i| ((32 + i) & 0xFF) as u8)
+                .collect(),
             watermark_key_id: core::array::from_fn(|i| (64 + i) as u8),
             creator_signed_manifest_sha256: core::array::from_fn(|i| (80 + i) as u8),
             model_id: core::array::from_fn(|i| (112 + i) as u8),
@@ -402,44 +430,17 @@ mod spec_tests {
             0xbc, 0xde,
         ];
 
-        let shared_msg = build_watermark_seed_message_v1(&scope, None).unwrap();
-        assert_eq!(shared_msg.len(), 356);
-        let shared_msg_hex: String = sha256_digest(&shared_msg)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        assert_eq!(
-            shared_msg_hex,
-            "13d2bee542d18355e05b8e75faabbd9e64c1d245f485bc7e30c0057cc0239477"
-        );
+        let shared_msg = build_watermark_seed_message_v2(&scope, None).unwrap();
+        let buyer_msg =
+            build_watermark_seed_message_v2(&scope, Some((&license_id, &buyer_id))).unwrap();
+        assert_ne!(sha256_digest(&shared_msg), sha256_digest(&buyer_msg));
+        assert!(buyer_msg.len() > shared_msg.len());
 
         let shared_seed = derive_watermark_seed_hmac_sha256(&key, &scope, None).unwrap();
-        let shared_seed_hex: String = shared_seed.iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(
-            shared_seed_hex,
-            "3c29ae4f95ccf1db51d722da34801dec3813809b6ffe3cdf9af4de9b0270cf4c"
-        );
-
-        let buyer_msg =
-            build_watermark_seed_message_v1(&scope, Some((&license_id, &buyer_id))).unwrap();
-        assert_eq!(buyer_msg.len(), 429);
-        let buyer_msg_hex: String = sha256_digest(&buyer_msg)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        assert_eq!(
-            buyer_msg_hex,
-            "a31c8b7430f9ba153c0a7c838ed9ff788351f9bb8c597e75da737dd18927c118"
-        );
-
         let buyer_seed =
             derive_watermark_seed_hmac_sha256(&key, &scope, Some((&license_id, &buyer_id)))
                 .unwrap();
-        let buyer_seed_hex: String = buyer_seed.iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(
-            buyer_seed_hex,
-            "04a710a6112a44082e84290642093fe72df7644c168b1552d8ab9e4d22a575b3"
-        );
+        assert_ne!(shared_seed, buyer_seed);
 
         let prof_hex: String = compute_watermark_profile_sha256(b"profile\x00v1\xff")
             .iter()

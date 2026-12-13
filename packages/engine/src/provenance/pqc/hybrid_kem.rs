@@ -233,8 +233,9 @@ pub fn hpke_seal_cek_pq(
     let (key, nonce) = hpke_pq_key_schedule_base(&shared_secret, info)?;
 
     let cipher = ChaCha20Poly1305::new((&*key).into());
+    let nonce_arr = Nonce::from(*nonce);
     let ct_and_tag = cipher
-        .encrypt(Nonce::from_slice(&*nonce), Payload { msg: cek_32, aad })
+        .encrypt(&nonce_arr, Payload { msg: cek_32, aad })
         .map_err(|_| DnamError::CryptoVerificationFailed("HPKE ChaCha20-Poly1305 seal failed"))?;
     let mut wrapped = [0u8; HPKE_WRAPPED_CEK_BYTES];
     wrapped.copy_from_slice(&ct_and_tag);
@@ -286,9 +287,10 @@ pub fn hpke_open_cek_pq(
     let (key, nonce) = hpke_pq_key_schedule_base(&shared_secret, info)?;
 
     let cipher = ChaCha20Poly1305::new((&*key).into());
+    let nonce_arr = Nonce::from(*nonce);
     let pt = cipher
         .decrypt(
-            Nonce::from_slice(&*nonce),
+            &nonce_arr,
             Payload {
                 msg: wrapped_cek_and_tag,
                 aad,

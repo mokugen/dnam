@@ -13,7 +13,7 @@ mod arena_builder;
 use std::collections::BTreeMap;
 
 use arena_builder::{
-    assemble_arena_bytes, build_creator_dau1_container_from_dnam_bin,
+    assemble_arena_bytes, build_creator_dau2_container_from_dnam_bin,
     build_dnam_bin_from_header_wires, build_hybrid_container_for_arena, build_sona_wires, put_f32,
     read_f32,
 };
@@ -23,7 +23,8 @@ use dnam_engine::container::{
     validate_v4_dnam_layout_with_max_profile,
 };
 use dnam_engine::provenance::{
-    Dau1Envelope, PHASE_CODING_MAX_RAD, RustCryptoProvider, STAGE3_KAUTZ_BLOCKS_PER_TIER,
+    Dau2Envelope, PHASE_CODING_MAX_RAD, RustCryptoProvider, STAGE3_KAUTZ_BLOCKS_PER_TIER,
+    SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305, SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
     TARDOS_CASCADE_WEIGHTS, VerificationStatus, apply_isometric_gauge_watermark,
     apply_phase_coding_watermark, apply_so8_buyer_gauge_watermark, apply_sona_sign_gauge_watermark,
     apply_sona_signed_permutation_gauge, apply_tardos_watermark_7680, apply_z_stage_sign_gauge,
@@ -33,7 +34,7 @@ use dnam_engine::provenance::{
     derive_z_stage_sign_gauge_16, encode_hex, extract_structural_hash_224d,
     for_each_tardos_f32_offset_up_to, for_each_tardos_fp16_offset_up_to, generate_tardos_code_7680,
     is_role_a_cascade_index, mask_tardos_stage_latent_active_coords,
-    reframe_buyer_container_with_dbin, reframe_buyer_dau1_container_with_dbin,
+    reframe_buyer_container_with_dbin, reframe_buyer_dau2_container_with_dbin,
     score_phase_coding_arena, score_tardos_watermark_7680,
     score_tardos_watermark_7680_with_so8_gauge, sha256_digest, structural_cosine_similarity,
 };
@@ -415,17 +416,17 @@ fn test_marketplace_provenance_enclave_encryption_and_gauge_audio_equivalence() 
         score_tardos_watermark_7680(&master_arena, &pirated_arena, &innocent_code).unwrap();
     assert!(z_innocent.abs() < 4.5 && TARDOS_CASCADE_WEIGHTS == 7_680);
 
-    // DAU1 creator-signed + buyer Tardos reframe with embedded dbin_prefix preserving L_master & creator_signature
+    // DAU2 creator-signed + buyer Tardos reframe with embedded dbin_prefix preserving L_master & creator_signature
     let creator_seed_dau = [7u8; 32];
     let mp_seed_dau = [19u8; 32];
-    let mp_pk_dau = RustCryptoProvider::ed25519_pubkey_from_seed(&mp_seed_dau);
-    let (dau_master, l_master, creator_sig_dau) = build_creator_dau1_container_from_dnam_bin(
+    let mp_pk_dau = RustCryptoProvider::composite_pubkey_from_seed(&mp_seed_dau).unwrap();
+    let (dau_master, l_master, creator_sig_dau) = build_creator_dau2_container_from_dnam_bin(
         &header,
         &template_dbin,
         &creator_seed_dau,
         true,
     );
-    let dau_buyer = reframe_buyer_dau1_container_with_dbin(
+    let dau_buyer = reframe_buyer_dau2_container_with_dbin(
         &dau_master,
         &colluder_arenas[0],
         &mp_seed_dau,
@@ -433,7 +434,7 @@ fn test_marketplace_provenance_enclave_encryption_and_gauge_audio_equivalence() 
     )
     .unwrap();
     let dau_layout = validate_v4_dnam_layout_with_max_profile(&dau_buyer, 1).unwrap();
-    let parsed_dau = Dau1Envelope::from_bytes(
+    let parsed_dau = Dau2Envelope::from_bytes(
         &dau_buyer[dau_layout.auth_extent.0..dau_layout.auth_extent.0 + dau_layout.auth_extent.1],
     )
     .unwrap();
@@ -450,25 +451,21 @@ fn test_marketplace_provenance_enclave_encryption_and_gauge_audio_equivalence() 
     let dcrc_buyer = reframe_buyer_container_with_dbin(&master_bytes, &buyer_arena).unwrap();
     assert!(extract_dnam_bin(&dcrc_buyer).is_ok());
 
-    // 4. Split-Payload Ed25519 + X25519 + ChaCha20 encrypted arena with embedded dbin_prefix + strip + DMU1 update
-    use ed25519_dalek::{Signer, SigningKey};
-    use x25519_dalek::{PublicKey as XPublicKey, StaticSecret as XSecret};
-
-    let creator_sk = SigningKey::from_bytes(&[7u8; 32]);
-    let creator_pk = creator_sk.verifying_key().to_bytes();
-    let mp_sk = SigningKey::from_bytes(&[19u8; 32]);
-    let mp_pk = mp_sk.verifying_key().to_bytes();
+    // 4. Split-Payload RFC 10073 + ML-KEM-1024+P-384 HPKE + ChaCha20 encrypted arena with embedded dbin_prefix + strip + DMU1 update
+    let creator_seed = [7u8; 32];
+    let creator_pk = RustCryptoProvider::composite_pubkey_from_seed(&creator_seed).unwrap();
+    let mp_seed = [19u8; 32];
+    let mp_pk = RustCryptoProvider::composite_pubkey_from_seed(&mp_seed).unwrap();
 
     let device_id_hash = "9c1185a5c5e9fc54612808977ee8f548";
-    let dev_sk_bytes = [42u8; 32];
-    let dev_pk_bytes = XPublicKey::from(&XSecret::from(dev_sk_bytes)).to_bytes();
-    let eph_sk_bytes = [99u8; 32];
-    let eph_pk_bytes = XPublicKey::from(&XSecret::from(eph_sk_bytes)).to_bytes();
+    let dev_seed = [42u8; 32];
+    let dev_pk_bytes = RustCryptoProvider::hybrid_kem_pubkey_from_seed(&dev_seed).unwrap();
+    let eph_seed = [99u8; 32];
 
     let cek = [0x5A_u8; 32];
     let nonce_96 = [0x11_u8; 12];
-    let wrapped_cek =
-        RustCryptoProvider::wrap_device_cek(&eph_sk_bytes, &dev_pk_bytes, device_id_hash, &cek)
+    let (device_hpke_enc, wrapped_cek) =
+        RustCryptoProvider::wrap_device_cek(&eph_seed, &dev_pk_bytes, device_id_hash, &cek)
             .unwrap();
 
     let imm_sha = compute_immutable_header_sha256(&header).unwrap();
@@ -490,7 +487,7 @@ fn test_marketplace_provenance_enclave_encryption_and_gauge_audio_equivalence() 
     let creator_msg =
         build_creator_signing_message_for_tiers(&imm_sha, &master_sha, Some(&master_tier_shas))
             .unwrap();
-    let creator_sig = creator_sk.sign(&creator_msg).to_bytes();
+    let creator_sig = RustCryptoProvider::composite_sign(&creator_seed, &creator_msg).unwrap();
 
     let mut receipt = MarketplaceReceipt {
         marketplace_id: "dnam.store".to_string(),
@@ -500,21 +497,24 @@ fn test_marketplace_provenance_enclave_encryption_and_gauge_audio_equivalence() 
         issued_at: "2026-10-23T00:00:00Z".to_string(),
         buyer_arena_sha256: encode_hex(&buyer_sha),
         buyer_tier_arena_sha256: Some(buyer_tier_shas),
-        encryption_mode: "x25519_chacha20_arena".to_string(),
+        encryption_mode: "mlkem1024_p384_chacha20_arena".to_string(),
+        kem_suite_id: Some(SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305),
         arena_nonce_96: Some(encode_hex(&nonce_96)),
-        ephemeral_pubkey_x25519: Some(encode_hex(&eph_pk_bytes)),
         authorized_devices: vec![AuthorizedDevice {
             oem_vendor: "darkglass".to_string(),
             model_code: "anagram_rk3582".to_string(),
             device_id_hash: device_id_hash.to_string(),
+            device_hpke_enc: Some(encode_hex(&device_hpke_enc)),
             wrapped_cek: Some(encode_hex(&wrapped_cek)),
         }],
         royalty_splits: Vec::new(),
-        receipt_sig_ed25519: String::new(),
+        sig_suite_id: SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+        receipt_sig: String::new(),
     };
     let receipt_msg =
         build_marketplace_receipt_signing_message(&imm_sha, &master_sha, &receipt).unwrap();
-    receipt.receipt_sig_ed25519 = encode_hex(&mp_sk.sign(&receipt_msg).to_bytes());
+    receipt.receipt_sig =
+        encode_hex(&RustCryptoProvider::composite_sign(&mp_seed, &receipt_msg).unwrap());
 
     header.metadata.signatures = Some(ModelSignatures {
         immutable_header_sha256: encode_hex(&imm_sha),
@@ -522,8 +522,9 @@ fn test_marketplace_provenance_enclave_encryption_and_gauge_audio_equivalence() 
         tier_arena_sha256: Some(master_tier_shas),
         creator_signature: CreatorSignature {
             signer_id: "did:web:studio.example".to_string(),
-            pubkey_ed25519: encode_hex(&creator_pk),
-            sig_ed25519: encode_hex(&creator_sig),
+            sig_suite_id: SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+            pubkey: encode_hex(&creator_pk),
+            sig: encode_hex(&creator_sig),
         },
         marketplace_receipt: Some(receipt),
     });
@@ -545,7 +546,7 @@ fn test_marketplace_provenance_enclave_encryption_and_gauge_audio_equivalence() 
     update_header_in_place(&mut container_bytes, &header).unwrap();
 
     let crypto = RustCryptoProvider::new()
-        .with_device_key(device_id_hash, dev_sk_bytes)
+        .with_device_key(device_id_hash, dev_seed)
         .with_marketplace_pubkey(mp_pk);
 
     let loaded_view = DnamContainerView::from_bytes(&container_bytes, &crypto).unwrap();

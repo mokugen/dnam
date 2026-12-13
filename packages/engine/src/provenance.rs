@@ -1,15 +1,16 @@
-//! Marketplace Provenance, `Ed25519` Signatures, Hardware Enclaves & Traitor Tracing (`provenance.rs`).
+//! Marketplace Provenance, Suite-Agile Post-Quantum Signatures, Hardware Enclaves & Traitor
+//! Tracing (`provenance.rs`, `ADR-0031`).
 //!
 //! Implements the 5-Layer Defense-in-Depth architecture from
 //! [`docs/specs/security/provenance_and_enclave_drm.md`](../../../docs/specs/security/provenance_and_enclave_drm.md)
 //! and [`docs/specs/security/watermarking_and_marketplace.md`](../../../docs/specs/security/watermarking_and_marketplace.md):
-//! 1. **Preset-Safe RFC 8785 JCS `immutable_header_sha256` & 2-Certificate `Ed25519` Chain**
-//!    ([`VerificationStatus`], [`verify_container_provenance`]).
+//! 1. **Preset-Safe RFC 8785 JCS `immutable_header_sha256` & Two-Certificate Suite-Agile PQC Chain**
+//!    (RFC 10073 `ML-DSA-87 + ECDSA-P384` `DAU2`/`DAI2`/`DSA2` and `SLH-DSA-SHAKE-192s` OEM roots;
+//!    [`VerificationStatus`], [`verify_container_provenance`]).
 //! 2. **Hardware-Agnostic [`CryptoProvider`] Trait** supporting the built-in `#![no_std]`
-//!    [`RustCryptoProvider`] (`ENCRYPTED_ARENA = 0` & software-keyed `ENCRYPTED_ARENA = 1`),
-//!    Rockchip RK3582 `OP-TEE` TrustZone, Apple Secure Enclave (`SEP`), and Windows/Linux `TPM 2.0`.
-//! 3. **RFC 8439 `ChaCha20` 64-Byte Cache-Line Arena Stream Encryption** (`Lite=72`, `Full=124`,
-//!    `Pro=248`, `Ultra=480` blocks, `0` bytes padding overhead).
+//!    [`RustCryptoProvider`] (`ML-KEM-1024 + P-384` HPKE, RFC 10073 composite signatures,
+//!    `SLH-DSA-SHAKE-192s`), Rockchip RK3582 `OP-TEE`, Apple Secure Enclave (`SEP`), and `TPM 2.0`.
+//! 3. **RFC 8439 `ChaCha20` 64-Byte Cache-Line Arena Stream Encryption** (`0` bytes padding overhead).
 //! 4. **Dual-Mechanism Buyer Watermarking (`Test 8H`):**
 //!    - **Mechanism A:** 32-channel modal/Kautz reciprocal scaling ($\kappa_{b,c}$) + $SO(4)$ control subspace rotation ($\mathbf{Q}_{\text{buyer}}$) + `0-ULP` 40-lane `SONA` (`TPT-SVF`/`ParaLRU`/`PolyADAA1`) sign-flip gauge.
 //!    - **Mechanism B:** Coupled Spread-Spectrum Tardos code surviving 4-buyer collusion + `fp16` truncation (`7,680`-coordinate `TardosCodebook7680` view across non-backbone `f32` & linear `fp16` `W_readout`).
@@ -42,16 +43,26 @@ pub(crate) use verify::canonicalize_jcs_value;
 #[forbid(unsafe_code)]
 pub(crate) mod watermark;
 
+pub use pqc::{
+    COMPOSITE_SIG_BYTES, COMPOSITE_SIG_PUBKEY_BYTES, HPKE_WRAPPED_CEK_BYTES, HYBRID_KEM_ENC_BYTES,
+    HYBRID_KEM_PUBKEY_BYTES, MLDSA87_PUBKEY_BYTES, MLDSA87_SIG_BYTES, MLKEM1024_CT_BYTES,
+    MLKEM1024_EK_BYTES, P384_FIELD_BYTES, P384_PUBKEY_UNCOMPRESSED_BYTES, P384_SIG_RAW_BYTES,
+    SLH_DSA_192S_PUBKEY_BYTES, SLH_DSA_192S_SIG_BYTES,
+    SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305, SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+    SUITE_SIG_SLH_DSA_SHAKE_192S, decode_hex_vec, validate_kem_suite_lengths,
+    validate_sig_suite_lengths,
+};
 pub use security::{
     AnticloneGateAction, DME1_WIRE_MAGIC, DNPL_WIRE_MAGIC, DNSL_WIRE_MAGIC, DRM_WIRE_VERSION_MAJOR,
-    DRM_WIRE_VERSION_MINOR, Dau1Envelope, Dme1HeaderWire, DnplPreambleWire, DnslDirectoryWire,
-    DnslPreambleWire, HPKE_SUITE_X25519_SHA256_CHACHA20POLY1305, HpkeSlotWire, InnerDirectoryWire,
+    DRM_WIRE_VERSION_MINOR, Dai2Envelope, Dau2BuyerHeaderWire, Dau2CreatorPreambleWire,
+    Dau2Envelope, Dme1HeaderWire, DnplPreambleWire, DnslDirectoryWire, DnslPreambleWire,
+    HPKE_SLOT_WIRE_BYTES, HpkeSlotEntry, HpkeSlotHeaderWire, InnerDirectoryWire,
     MAX_RECORD_CIPHERTEXT_BYTES, MAX_RECORD_PLAINTEXT_BYTES, RecordDirEntryWire,
-    WatermarkSeedScope, build_buyer_receipt_v1, build_creator_manifest_v1, build_dme1_header,
-    build_hpke_slot_binding_v1, build_mutable_content_aad_v1, build_mutable_hpke_binding_v1,
-    build_oem_cert_v2_signing_message, build_outer_manifest_v1, build_plaintext_shared_v1,
-    build_plaintext_shared_v1_with_dbin, build_prewrap_plan_v1, build_record_aad_v1,
-    build_record_nonce_v1, build_watermark_seed_message_v1, compute_ciphertext_prefixes_v1,
+    WatermarkSeedScope, build_buyer_receipt_v2, build_creator_manifest_v2, build_dme1_header,
+    build_hpke_slot_binding_v2, build_mutable_content_aad_v2, build_mutable_hpke_binding_v2,
+    build_oem_cert_v3_signing_message, build_outer_manifest_v2, build_plaintext_shared_v1,
+    build_plaintext_shared_v1_with_dbin, build_prewrap_plan_v2, build_record_aad_v1,
+    build_record_nonce_v1, build_watermark_seed_message_v2, compute_ciphertext_prefixes_v1,
     compute_creator_signed_manifest_sha256, compute_encrypted_structural_metadata_sha256,
     compute_license_policy_sha256, compute_logical_metadata_sha256, compute_mutable_wrap_sha256,
     compute_outer_public_metadata_sha256, compute_plaintext_prefixes_v1,
@@ -78,7 +89,9 @@ pub use provider::RustCryptoProvider;
 pub use provider::{
     CryptoProvider, DefaultCryptoProvider, OpenArenaCryptoProvider, VerificationStatus,
 };
-pub use seal::{UnsealedDnslInner, parse_and_decrypt_dme1_frame, unseal_dnsl_up_to_tier};
+pub use seal::{
+    Dsa2ManifestHeaderWire, UnsealedDnslInner, parse_and_decrypt_dme1_frame, unseal_dnsl_up_to_tier,
+};
 pub use sha256::{decode_hex_array, encode_hex, sha256_digest, sha256_software_digest};
 pub use verify::{
     DNSL_MAGIC, MAX_SEAL_RECIPIENTS, build_creator_signing_message,
@@ -86,7 +99,7 @@ pub use verify::{
     compute_immutable_header_sha256, compute_immutable_header_sha256_for_version,
     enforce_distribution_policy, project_immutable_header_for_schema_version,
     unseal_dnam_container, verify_container_provenance,
-    verify_container_provenance_for_dai1_prefix, verify_oem_device_certificate,
+    verify_container_provenance_for_dai2_prefix, verify_oem_device_certificate,
 };
 #[cfg(feature = "crypto")]
 pub use verify::{
@@ -94,7 +107,7 @@ pub use verify::{
     sign_marketplace_receipt_json,
 };
 #[cfg(feature = "crypto")]
-pub use watermark::reframe_buyer_dau1_container_with_dbin;
+pub use watermark::reframe_buyer_dau2_container_with_dbin;
 pub use watermark::{
     PHASE_CODING_MAX_RAD, SONA_SIGN_LANES_PER_TIER, SONA_TOTAL_LANES, STAGE3_EARLY_FIR_BASES,
     STAGE3_KAUTZ_BASES, STAGE3_KAUTZ_BLOCKS_PER_TIER, STAGE3_KAUTZ_TIER_CHANNEL_BASE,
@@ -118,13 +131,10 @@ pub use watermark::{
 };
 
 /// Number of coordinates in the `TardosCodebook7680` watermark view across `Arena 0..3`.
-pub const TARDOS_CASCADE_WEIGHTS: usize = 7680;
-
+pub const TARDOS_CASCADE_WEIGHTS: usize = 7_680;
 /// Number of cabinet modal/Kautz complex resonator channels across `Arena 0..3` (`8 + 4 + 12 + 8 = 32`).
 pub const KAUTZ_TOTAL_CHANNELS: usize = 32;
-
 /// Per-tier dimension of the prefix-composable gauge-invariant structural hash (`56-D` per tier).
 pub const STRUCTURAL_HASH_TIER_DIM: usize = 56;
-
 /// Dimension of the 4-tier prefix-composable gauge-invariant structural hash vector $\mathbf{f}_{\text{struct}} \in \mathbb{R}^{224}$ (`4 × 56-D`).
 pub const STRUCTURAL_HASH_DIM: usize = 224;

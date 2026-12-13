@@ -170,7 +170,8 @@ fn main() {
     // 6. License-scoped HMAC-SHA256 watermark seed derivation & L_modal tier-local fingerprint (`Lite`: 2 banks = 256 B)
     let wm_key = [0x5A_u8; 32];
     let scope = WatermarkSeedScope {
-        marketplace_pubkey: [0x11; 32],
+        sig_suite_id: dnam_engine::provenance::SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+        marketplace_pubkey: vec![0x11; dnam_engine::provenance::COMPOSITE_SIG_PUBKEY_BYTES],
         watermark_key_id: [0x22; 16],
         creator_signed_manifest_sha256: [0x33; 32],
         model_id: [0x44; 16],

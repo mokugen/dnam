@@ -215,7 +215,7 @@ impl DnamPreamble {
         let mut crc_dbin_prefix = 0u32;
         let mut crc_tiers = [0u32; 4];
 
-        if auth_slice.starts_with(b"DAU1") {
+        if auth_slice.starts_with(b"DAU2") {
             flags |= FLAG_HAS_SIGNATURES;
             num_controls = fallback_num_controls();
         } else if let Some(dcrc) = parse_dcrc_record_rt(auth_slice)? {

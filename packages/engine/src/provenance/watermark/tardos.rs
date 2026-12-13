@@ -28,7 +28,7 @@ use super::max_tiers_for_arena_len;
 use super::{apply_z_head_so4_rotation, apply_z_head_so8_rotation, transpose_4x4, transpose_8x8};
 pub use buyer_reframe::reframe_buyer_container_with_dbin;
 #[cfg(feature = "crypto")]
-pub use buyer_reframe::reframe_buyer_dau1_container_with_dbin;
+pub use buyer_reframe::reframe_buyer_dau2_container_with_dbin;
 pub use layout_7680::{TARDOS_ACTIVE_COORDS, TARDOS_CASCADE_RANGES, TARDOS_W_READOUT_FP16_RANGES};
 pub(crate) use layout_7680::{TARDOS_F32_SPANS, TARDOS_FP16_SPANS, TARDOS_TIER_INDEX_BOUNDS};
 pub use masking::{
@@ -289,10 +289,8 @@ pub fn generate_tardos_codebook_7680(
     let mut accusation_weights = [0.0_f32; TARDOS_CASCADE_WEIGHTS];
 
     for (tier, &(start, end)) in TARDOS_TIER_INDEX_BOUNDS.iter().enumerate() {
-        let tier_scope = WatermarkSeedScope {
-            owning_tier: tier as u8,
-            ..*scope_base
-        };
+        let mut tier_scope = scope_base.clone();
+        tier_scope.owning_tier = tier as u8;
         let shared_seed = derive_watermark_seed_hmac_sha256(wm_key, &tier_scope, None)?;
         let buyer_seed =
             derive_watermark_seed_hmac_sha256(wm_key, &tier_scope, Some((license_id, buyer_id)))?;
@@ -333,12 +331,16 @@ pub fn generate_tardos_code_7680(
 
     let mut manifest_sha = model_digest;
     manifest_sha[0] |= 1;
-    let mut mkt_pk = *marketplace_secret;
-    if mkt_pk.iter().all(|&b| b == 0) {
-        mkt_pk[0] = 1;
+    let mut mkt_seed = *marketplace_secret;
+    if mkt_seed.iter().all(|&b| b == 0) {
+        mkt_seed[0] = 1;
     }
+    let mkt_pk: alloc::vec::Vec<u8> = (0..crate::provenance::COMPOSITE_SIG_PUBKEY_BYTES)
+        .map(|i| mkt_seed[i % 32] ^ (i as u8))
+        .collect();
 
     let scope_base = WatermarkSeedScope {
+        sig_suite_id: crate::provenance::SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
         marketplace_pubkey: mkt_pk,
         watermark_key_id: model_id_16,
         creator_signed_manifest_sha256: manifest_sha,

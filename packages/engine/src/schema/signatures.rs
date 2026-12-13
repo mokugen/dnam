@@ -1,8 +1,9 @@
-//! Split-payload `Ed25519` signature envelope (`ModelSignatures`), creator signature (`CreatorSignature`),
-//! creator distribution policy (`DistributionPolicy`), container protection profile (`DnamProtectionProfile`),
-//! OEM hardware factory attestation certificate (`OemDeviceCertificate`), marketplace download receipt
-//! (`MarketplaceReceipt`), OEM hardware device allowlist (`AuthorizedDevice`), and multi-creator
-//! royalty split records (`RoyaltySplit`).
+//! Split-payload suite-agile post-quantum signature envelope (`ModelSignatures`), creator signature
+//! (`CreatorSignature`), creator distribution policy (`DistributionPolicy`), container protection
+//! profile (`DnamProtectionProfile`), `SLH-DSA-SHAKE-192s` OEM hardware factory attestation
+//! certificate (`OemDeviceCertificate`), marketplace download receipt (`MarketplaceReceipt`), OEM
+//! hardware device allowlist (`AuthorizedDevice`), and multi-creator royalty split records
+//! (`RoyaltySplit`).
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -10,6 +11,10 @@ use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
 use super::error::DnamError;
+use crate::provenance::pqc::{
+    SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305, SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+    SUITE_SIG_SLH_DSA_SHAKE_192S,
+};
 
 /// Canonical container cryptographic protection profile (`"open"`, `"device_allowlisted"`, or `"enclave_sealed"`).
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -19,7 +24,7 @@ pub enum DnamProtectionProfile {
     #[default]
     Open,
     /// Device-allowlisted `.dnam` container (`ENCRYPTED_ARENA = 1` or signed `authorized_devices`);
-    /// keeps the 4 KB JSON header in plaintext while binding `Arena 0..2` to `authorized_devices`.
+    /// keeps the 4 KB JSON header in plaintext while binding `Arena 0..3` to `authorized_devices`.
     DeviceAllowlisted,
     /// Enclave-sealed `.dnam-seal` (`b"DNSL"`) 64-byte aligned binary wrapper with nested `ENCRYPTED_ARENA = 1`.
     EnclaveSealed,
@@ -93,29 +98,48 @@ impl DistributionPolicy {
     }
 }
 
-/// Factory-provisioned OEM hardware attestation certificate binding a device's non-exportable
-/// TrustZone `X25519` public key (`pubkey_x25519`) to the manufacturer's root `Ed25519` key (`oem_sig_ed25519`).
+fn default_oem_sig_suite_id() -> u16 {
+    SUITE_SIG_SLH_DSA_SHAKE_192S
+}
+
+fn default_kem_suite_id() -> u16 {
+    SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305
+}
+
+fn default_composite_sig_suite_id() -> u16 {
+    SUITE_SIG_MLDSA87_ECDSA_P384_SHA384
+}
+
+/// Factory-provisioned V3 OEM hardware attestation certificate binding a device's non-exportable
+/// `1,665 B` hybrid `ML-KEM-1024 + P-384` recipient public key (`recipient_pubkey`) to the
+/// manufacturer's pinned `48 B` `SLH-DSA-SHAKE-192s` root CA key (`oem_sig`, `16,224 B`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OemDeviceCertificate {
+    /// OEM Root CA signature suite identifier (`SUITE_SIG_SLH_DSA_SHAKE_192S = 0x0001`).
+    #[serde(default = "default_oem_sig_suite_id")]
+    pub sig_suite_id: u16,
+    /// Recipient HPKE KEM suite identifier (`SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305 = 0x0001`).
+    #[serde(default = "default_kem_suite_id")]
+    pub kem_suite_id: u16,
     /// OEM vendor identifier (e.g., `"darkglass"`).
     pub oem_vendor: String,
     /// Hardware model code (e.g., `"anagram_rk3582"`).
     pub model_code: String,
     /// 16-byte (`32` lowercase hex chars) hardware `device_id_hash`.
     pub device_id_hash: String,
-    /// 32-byte (`64` lowercase hex chars) TrustZone `X25519` public key.
-    pub pubkey_x25519: String,
-    /// Optional V2 attestation assurance level (`1 = remote_ota`, `2 = factory_hsm`).
+    /// `1,665 B` (`3,330` hex chars) hybrid `ML-KEM-1024 ek || P-384 uncompressed` recipient public key.
+    pub recipient_pubkey: String,
+    /// Optional V3 attestation assurance level (`1 = remote_ota`, `2 = factory_hsm`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assurance: Option<u8>,
-    /// Optional V2 hex SHA-256 digest of the OEM attestation policy (`32 B` = 64 hex chars).
+    /// Optional V3 hex SHA-256 digest of the OEM attestation policy (`32 B` = 64 hex chars).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attestation_policy_sha256: Option<String>,
-    /// Optional V2 hex SHA-256 digest of the OEM attestation evidence (`32 B` = 64 hex chars).
+    /// Optional V3 hex SHA-256 digest of the OEM attestation evidence (`32 B` = 64 hex chars).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attestation_evidence_sha256: Option<String>,
-    /// 64-byte (`128` lowercase hex chars) OEM factory `Ed25519` attestation signature.
-    pub oem_sig_ed25519: String,
+    /// `16,224 B` (`32,448` lowercase hex chars) `SLH-DSA-SHAKE-192s` OEM factory attestation signature.
+    pub oem_sig: String,
 }
 
 /// Content-addressable dataset and recipe provenance.
@@ -132,32 +156,35 @@ pub struct DatasetProvenance {
     pub epochs_trained: u32,
 }
 
-/// Split-payload `Ed25519` signature envelope (`HAS_SIGNATURES` bit 10).
+/// Split-payload suite-agile post-quantum signature envelope (`HAS_SIGNATURES` bit 10).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelSignatures {
     /// Hex SHA-256 digest of the RFC 8785 JCS canonical JSON header excluding mutable fields.
     pub immutable_header_sha256: String,
-    /// Hex SHA-256 digest of the creator's un-watermarked master `Arena 0..3` (`64,000 B`).
+    /// Hex SHA-256 digest of the creator's un-watermarked master `Arena 0..3`.
     pub master_arena_sha256: String,
     /// Optional cumulative hex SHA-256 digests `[lite, full, pro, ultra]` enabling zero-re-signing tier stripping.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier_arena_sha256: Option<[String; 4]>,
-    /// Creator's offline `Ed25519` signature over `immutable_header_sha256 || master_arena_sha256` (and `tier_arena_sha256` when present).
+    /// Creator's offline RFC 10073 composite signature over `immutable_header_sha256 || master_arena_sha256` (and `tier_arena_sha256` when present).
     pub creator_signature: CreatorSignature,
     /// Optional marketplace counter-signature binding `master_arena_sha256 -> buyer_arena_sha256`.
     #[serde(default)]
     pub marketplace_receipt: Option<MarketplaceReceipt>,
 }
 
-/// Creator's `Ed25519` signature block.
+/// Creator's suite-agile RFC 10073 `ML-DSA-87 + ECDSA-P384` composite signature block.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CreatorSignature {
     /// Creator identifier or `did:web` URI.
     pub signer_id: String,
-    /// 32-byte `Ed25519` public key encoded as 64 lowercase hex characters.
-    pub pubkey_ed25519: String,
-    /// 64-byte `Ed25519` signature encoded as 128 lowercase hex characters.
-    pub sig_ed25519: String,
+    /// Signature suite identifier (`SUITE_SIG_MLDSA87_ECDSA_P384_SHA384 = 0x0002`).
+    #[serde(default = "default_composite_sig_suite_id")]
+    pub sig_suite_id: u16,
+    /// `2,689 B` (`5,378` lowercase hex chars) composite `ML-DSA-87 || P-384` public key.
+    pub pubkey: String,
+    /// `4,723 B` (`9,446` lowercase hex chars) composite `ML-DSA-87 || canonical low-S P-384` signature.
+    pub sig: String,
 }
 
 /// Marketplace download receipt (`< 0.1 ms` edge personalization & OEM hardware authorization).
@@ -173,28 +200,31 @@ pub struct MarketplaceReceipt {
     pub license_tier: String,
     /// ISO-8601 UTC timestamp of receipt issuance.
     pub issued_at: String,
-    /// Hex SHA-256 digest of the personalized buyer `Arena 0..3` (`30,720 B`, pre-encryption).
+    /// Hex SHA-256 digest of the personalized buyer `Arena 0..3` (pre-encryption).
     pub buyer_arena_sha256: String,
     /// Optional cumulative hex SHA-256 digests `[lite, full, pro, ultra]` of the buyer's watermarked arena.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buyer_tier_arena_sha256: Option<[String; 4]>,
-    /// Arena encryption mode: `"none"` (`ENCRYPTED_ARENA = 0`) or `"x25519_chacha20_arena"` (`ENCRYPTED_ARENA = 1`).
+    /// Arena encryption mode: `"none"` (`ENCRYPTED_ARENA = 0`) or `"mlkem1024_p384_chacha20_arena"` (`ENCRYPTED_ARENA = 1`).
     #[serde(default = "default_encryption_mode")]
     pub encryption_mode: String,
-    /// 96-bit (`12 B`, 24 hex chars) ChaCha20 nonce when `encryption_mode == "x25519_chacha20_arena"`.
+    /// Hybrid HPKE KEM suite identifier (`Some(0x0001)`) when `encryption_mode == "mlkem1024_p384_chacha20_arena"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kem_suite_id: Option<u16>,
+    /// 96-bit (`12 B`, 24 hex chars) ChaCha20 nonce when `encryption_mode == "mlkem1024_p384_chacha20_arena"`.
     #[serde(default)]
     pub arena_nonce_96: Option<String>,
-    /// 32-byte (`64` hex chars) ephemeral `X25519` public key when `encryption_mode == "x25519_chacha20_arena"`.
-    #[serde(default)]
-    pub ephemeral_pubkey_x25519: Option<String>,
-    /// Authorized OEM hardware devices and optional wrapped Content Encryption Keys (`wrapped_cek`).
+    /// Authorized OEM hardware devices and optional HPKE-wrapped Content Encryption Keys (`device_hpke_enc`, `wrapped_cek`).
     #[serde(default)]
     pub authorized_devices: Vec<AuthorizedDevice>,
     /// Optional multi-creator royalty split records (`sum(share_bps) == 10000`).
     #[serde(default)]
     pub royalty_splits: Vec<RoyaltySplit>,
-    /// 64-byte `Ed25519` marketplace signature encoded as 128 lowercase hex characters.
-    pub receipt_sig_ed25519: String,
+    /// Signature suite identifier (`SUITE_SIG_MLDSA87_ECDSA_P384_SHA384 = 0x0002`).
+    #[serde(default = "default_composite_sig_suite_id")]
+    pub sig_suite_id: u16,
+    /// `4,723 B` (`9,446` lowercase hex chars) composite marketplace signature.
+    pub receipt_sig: String,
 }
 
 fn default_encryption_mode() -> String {
@@ -210,6 +240,9 @@ pub struct AuthorizedDevice {
     pub model_code: String,
     /// Hex digest of the hardware device unique identifier.
     pub device_id_hash: String,
+    /// Optional `1,665 B` (`3,330` hex chars) per-device hybrid `ML-KEM-1024 ct || P-384 eph pk` HPKE `enc` share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_hpke_enc: Option<String>,
     /// Optional 48-byte (`96` hex chars) `ChaCha20-Poly1305` wrapped CEK (`32 B` ciphertext + `16 B` tag).
     #[serde(default)]
     pub wrapped_cek: Option<String>,
@@ -265,5 +298,14 @@ mod tests {
         assert!(!policy.is_oem_device_allowed("other_vendor", "model"));
 
         assert_eq!(default_encryption_mode(), "none");
+        assert_eq!(default_oem_sig_suite_id(), SUITE_SIG_SLH_DSA_SHAKE_192S);
+        assert_eq!(
+            default_kem_suite_id(),
+            SUITE_HPKE_MLKEM1024_P384_SHAKE256_CHACHA20POLY1305
+        );
+        assert_eq!(
+            default_composite_sig_suite_id(),
+            SUITE_SIG_MLDSA87_ECDSA_P384_SHA384
+        );
     }
 }

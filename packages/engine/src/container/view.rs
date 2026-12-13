@@ -601,9 +601,9 @@ mod tests {
             };
 
             let oem_seed = [21u8; 32];
-            let oem_pk = RustCryptoProvider::ed25519_pubkey_from_seed(&oem_seed);
-            let dev_sk = [22u8; 32];
-            let dev_pk = RustCryptoProvider::x25519_pubkey_from_secret(&dev_sk);
+            let oem_pk = RustCryptoProvider::slh_dsa_192s_pubkey_from_seed(&oem_seed);
+            let dev_seed = [22u8; 32];
+            let dev_pk = RustCryptoProvider::hybrid_kem_pubkey_from_seed(&dev_seed).unwrap();
             let dev_id = "0102030405060708090a0b0c0d0e0f10";
             let cert = RustCryptoProvider::sign_oem_device_certificate(
                 &oem_seed,
@@ -614,12 +614,12 @@ mod tests {
             )
             .unwrap();
             let mp_seed = [1u8; 32];
-            let mp_pk = RustCryptoProvider::ed25519_pubkey_from_seed(&mp_seed);
+            let mp_pk = RustCryptoProvider::composite_pubkey_from_seed(&mp_seed).unwrap();
             let seal_with = |open: &[u8]| {
                 seal_dnam_container(
                     open,
                     core::slice::from_ref(&cert),
-                    &[("darkglass", oem_pk)],
+                    &[("darkglass", oem_pk.as_slice())],
                     &mp_seed,
                     &[2u8; 32],
                     &[4u8; 32],
@@ -629,7 +629,7 @@ mod tests {
             };
             let sealed = seal_with(&ultra_bytes);
             let dev_crypto = RustCryptoProvider::new()
-                .with_device_key(dev_id, dev_sk)
+                .with_device_key(dev_id, dev_seed)
                 .with_marketplace_pubkey(mp_pk);
             let owned_view = DnamContainerView::from_bytes(&sealed, &dev_crypto).unwrap();
             assert_eq!(
@@ -637,7 +637,7 @@ mod tests {
                 DnamProtectionProfile::EnclaveSealed
             );
             // Missing trusted marketplace_pubkey must fail closed!
-            let no_mp_crypto = RustCryptoProvider::new().with_device_key(dev_id, dev_sk);
+            let no_mp_crypto = RustCryptoProvider::new().with_device_key(dev_id, dev_seed);
             assert!(DnamContainerView::from_bytes(&sealed, &no_mp_crypto).is_err());
 
             // Tier-capped .dnam-seal with omitted tier_arena_sha256 succeeds & keeps DME1 presets
@@ -720,150 +720,5 @@ mod tests {
         let mut corrupt_dnsl = [0u8; 128];
         corrupt_dnsl[0..4].copy_from_slice(&DNSL_MAGIC);
         assert!(DnamContainerView::from_bytes(&corrupt_dnsl, &crypto).is_err());
-
-        // 7. v3 DAU1 auth_kind=1 enforces pinned marketplace_pubkey on CryptoProvider
-        #[cfg(feature = "crypto")]
-        {
-            use crate::container::wire::build_v4_open_dnam_container;
-            use crate::provenance::{
-                Dau1Envelope, RustCryptoProvider, build_buyer_receipt_v1,
-                build_creator_manifest_v1, build_plaintext_shared_v1,
-                compute_creator_signed_manifest_sha256, compute_license_policy_sha256,
-                compute_plaintext_prefixes_v1, sha256_digest,
-            };
-
-            let v3_hdr_json = serde_json::to_vec(&make_base_header("Dau1Market")).unwrap();
-            let hdr_sha = sha256_digest(&v3_hdr_json);
-            let t0 = [0u8; ARENA_OFFSET_LITE_END as usize];
-            let tiers: [&[u8]; 1] = [&t0];
-            let c_seed = [0x31u8; 32];
-            let m_seed = [0x42u8; 32];
-            let c_pk = RustCryptoProvider::ed25519_pubkey_from_seed(&c_seed);
-            let m_pk = RustCryptoProvider::ed25519_pubkey_from_seed(&m_seed);
-            let policy = b"tier=lite;offline=1".to_vec();
-            let dummy_dau = Dau1Envelope {
-                auth_kind: 1,
-                creator_pubkey: c_pk,
-                creator_max_tier: 0,
-                master_prefixes: alloc::vec![[0u8; 32]],
-                creator_signature: [0u8; 64],
-                marketplace_pubkey: Some(m_pk),
-                policy_bytes: policy.clone(),
-                buyer_max_tier: Some(0),
-                buyer_prefixes: alloc::vec![[0u8; 32]],
-                marketplace_signature: Some([0u8; 64]),
-            }
-            .to_bytes()
-            .unwrap();
-            let probe =
-                build_v4_open_dnam_container(&v3_hdr_json, &[0u8; 64], &dummy_dau, &tiers, None, 1)
-                    .unwrap();
-            let shared_f = build_plaintext_shared_v1(&probe[0..64], &probe[64..192], &[0u8; 64]);
-            let m_pfxs = compute_plaintext_prefixes_v1(
-                b"DNAM-MASTER-PREFIX-V1",
-                &hdr_sha,
-                &shared_f,
-                &tiers,
-            )
-            .unwrap();
-            let b_pfxs =
-                compute_plaintext_prefixes_v1(b"DNAM-BUYER-PREFIX-V1", &hdr_sha, &shared_f, &tiers)
-                    .unwrap();
-            let c_man = build_creator_manifest_v1(&c_pk, &hdr_sha, &m_pfxs).unwrap();
-            let c_sig = RustCryptoProvider::ed25519_sign(&c_seed, &c_man);
-            let c_id = compute_creator_signed_manifest_sha256(&c_man, &c_sig);
-            let pol_sha = compute_license_policy_sha256(&policy);
-            let b_rec =
-                build_buyer_receipt_v1(&m_pk, &c_id, &pol_sha, 0, &b_pfxs, None, &[]).unwrap();
-            let m_sig = RustCryptoProvider::ed25519_sign(&m_seed, &b_rec);
-            let real_dau = Dau1Envelope {
-                auth_kind: 1,
-                creator_pubkey: c_pk,
-                creator_max_tier: 0,
-                master_prefixes: m_pfxs,
-                creator_signature: c_sig,
-                marketplace_pubkey: Some(m_pk),
-                policy_bytes: policy.clone(),
-                buyer_max_tier: Some(0),
-                buyer_prefixes: b_pfxs,
-                marketplace_signature: Some(m_sig),
-            }
-            .to_bytes()
-            .unwrap();
-            let signed_v3 =
-                build_v4_open_dnam_container(&v3_hdr_json, &[0u8; 64], &real_dau, &tiers, None, 1)
-                    .unwrap();
-            let pinned_ok = RustCryptoProvider::new().with_marketplace_pubkey(m_pk);
-            let pinned_bad = RustCryptoProvider::new().with_marketplace_pubkey([0x99u8; 32]);
-            let unpinned = RustCryptoProvider::new();
-            assert!(DnamContainerView::from_bytes(&signed_v3, &pinned_ok).is_ok());
-            assert!(matches!(
-                DnamContainerView::from_bytes(&signed_v3, &pinned_bad),
-                Err(DnamError::CryptoVerificationFailed(_))
-            ));
-            assert!(matches!(
-                DnamContainerView::from_bytes(&signed_v3, &unpinned),
-                Err(DnamError::CryptoVerificationFailed(_))
-            ));
-
-            // DAU1 with protection_profile != 0 must be rejected fail-closed
-            let mut bad_prof = signed_v3.clone();
-            bad_prof[8] = 1;
-            assert!(matches!(
-                DnamContainerView::from_bytes(&bad_prof, &pinned_ok),
-                Err(DnamError::CryptoVerificationFailed(_))
-            ));
-
-            // Mono DAU1 without DCRC must clear FLAG_STEREO_OUT from header.io_config.output_mode
-            let mut mono_hdr = make_base_header("Dau1Mono");
-            mono_hdr.io_config.output_mode = alloc::string::String::from("mono");
-            let mono_json = serde_json::to_vec(&mono_hdr).unwrap();
-            let mono_hdr_sha = sha256_digest(&mono_json);
-            let mono_probe =
-                build_v4_open_dnam_container(&mono_json, &[0u8; 64], &dummy_dau, &tiers, None, 1)
-                    .unwrap();
-            let mono_shared =
-                build_plaintext_shared_v1(&mono_probe[0..64], &mono_probe[64..192], &[0u8; 64]);
-            let mono_m_pfxs = compute_plaintext_prefixes_v1(
-                b"DNAM-MASTER-PREFIX-V1",
-                &mono_hdr_sha,
-                &mono_shared,
-                &tiers,
-            )
-            .unwrap();
-            let mono_b_pfxs = compute_plaintext_prefixes_v1(
-                b"DNAM-BUYER-PREFIX-V1",
-                &mono_hdr_sha,
-                &mono_shared,
-                &tiers,
-            )
-            .unwrap();
-            let mono_c_man = build_creator_manifest_v1(&c_pk, &mono_hdr_sha, &mono_m_pfxs).unwrap();
-            let mono_c_sig = RustCryptoProvider::ed25519_sign(&c_seed, &mono_c_man);
-            let mono_c_id = compute_creator_signed_manifest_sha256(&mono_c_man, &mono_c_sig);
-            let mono_b_rec =
-                build_buyer_receipt_v1(&m_pk, &mono_c_id, &pol_sha, 0, &mono_b_pfxs, None, &[])
-                    .unwrap();
-            let mono_m_sig = RustCryptoProvider::ed25519_sign(&m_seed, &mono_b_rec);
-            let mono_dau = Dau1Envelope {
-                auth_kind: 1,
-                creator_pubkey: c_pk,
-                creator_max_tier: 0,
-                master_prefixes: mono_m_pfxs,
-                creator_signature: mono_c_sig,
-                marketplace_pubkey: Some(m_pk),
-                policy_bytes: policy.clone(),
-                buyer_max_tier: Some(0),
-                buyer_prefixes: mono_b_pfxs,
-                marketplace_signature: Some(mono_m_sig),
-            }
-            .to_bytes()
-            .unwrap();
-            let mono_v3 =
-                build_v4_open_dnam_container(&mono_json, &[0u8; 64], &mono_dau, &tiers, None, 1)
-                    .unwrap();
-            let mono_view = DnamContainerView::from_bytes(&mono_v3, &pinned_ok).unwrap();
-            assert!(!mono_view.preamble.is_stereo_out());
-        }
     }
 }

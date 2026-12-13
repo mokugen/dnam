@@ -500,7 +500,7 @@ mod spec_tests {
             let container = build_v4_open_dnam_container(
                 b"{\"schema_version\":\"3.0\"}",
                 &[0u8; 64],
-                b"DAU1-TEST",
+                b"DAU2-TEST",
                 &[&s0, &s1, &s2, &s3],
                 None,
                 0,

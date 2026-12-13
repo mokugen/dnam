@@ -100,7 +100,7 @@ pub fn validate_dme1_frame_no_alloc(frame: &[u8], expected_profile: u8) -> Resul
         "DME1 protection_profile mismatch",
     )?;
     let slots_bytes = (wire.recipient_count.get() as usize)
-        .checked_mul(80)
+        .checked_mul(crate::provenance::HPKE_SLOT_WIRE_BYTES)
         .or_schema_err("DME1 slot count overflow")?;
     let ct_bytes = usize::try_from(wire.ciphertext_length.get())
         .ok()
@@ -249,14 +249,16 @@ mod tests {
         let array_frame = build_dmu1_mutable_frame(b"[]", 24).unwrap();
         assert!(validate_dmu1_frame_no_alloc(&array_frame).is_err());
 
-        let mut dme1 = vec![0u8; 192];
-        let dme_hdr = Dme1HeaderWire::new(1, 1, 70).unwrap().to_bytes();
+        let min_ct = Dme1HeaderWire::min_ciphertext_len(1);
+        let used = 20 + crate::provenance::HPKE_SLOT_WIRE_BYTES + (min_ct as usize);
+        let mut dme1 = vec![0u8; used + 32];
+        let dme_hdr = Dme1HeaderWire::new(1, 1, min_ct).unwrap().to_bytes();
         dme1[..20].copy_from_slice(&dme_hdr);
         validate_dme1_frame_no_alloc(&dme1, 1).unwrap();
         assert!(validate_dme1_frame_no_alloc(&dme1, 2).is_err());
-        assert!(validate_dme1_frame_no_alloc(&dme1[..100], 1).is_err());
+        assert!(validate_dme1_frame_no_alloc(&dme1[..used - 1], 1).is_err());
         let mut dme1_pad = dme1.clone();
-        dme1_pad[180] = 1;
+        dme1_pad[used + 8] = 1;
         assert!(validate_dme1_frame_no_alloc(&dme1_pad, 1).is_err());
         assert!(validate_dme1_frame_no_alloc(&[0u8; 32], 1).is_err());
 

@@ -68,7 +68,7 @@ impl ContainerWireError {
     }
 }
 
-/// Local 64-byte Castagnoli `CRC32C` integrity record stored in `auth_extent` for non-`DAU1` v3 `.dnam` containers.
+/// Local 64-byte Castagnoli `CRC32C` integrity record stored in `auth_extent` for non-`DAU2` `.dnam` containers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DcrcAuthRecord {
     pub crc_prefix: u32,

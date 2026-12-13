@@ -1,4 +1,5 @@
-//! Canonical `v4.0` `.dnam-seal` (`b"DNSL"`) hardware enclave framing and `DistributionPolicy` enforcement.
+//! Canonical `v5.0` `.dnam-seal` (`b"DNSL"`) hardware enclave framing and `DistributionPolicy`
+//! enforcement (`ADR-0031`).
 //!
 //! Canonical Reference: `docs/specs/security/provenance_and_enclave_drm.md` (`ref[sec.policy.distribution-policy]`,
 //! `ref[sec.drm.oem-certificate]`, `ref[sec.drm.hpke-record-encryption]`, `ref[sec.drm.dnsl-public-framing]`).
@@ -9,7 +10,7 @@ pub mod hpke_base;
 #[cfg(feature = "crypto")]
 pub use dnsl::seal_dnam_container;
 pub use dnsl::{
-    Dsa1ManifestHeaderWire, UnsealedDnslInner, parse_and_decrypt_dme1_frame, unseal_dnam_container,
+    Dsa2ManifestHeaderWire, UnsealedDnslInner, parse_and_decrypt_dme1_frame, unseal_dnam_container,
     unseal_dnsl_up_to_tier,
 };
 
@@ -76,6 +77,7 @@ pub fn enforce_distribution_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provenance::pqc::SUITE_SIG_MLDSA87_ECDSA_P384_SHA384;
     use crate::schema::{
         AuthorizedDevice, DistributionPolicy, DnamJsonHeader, MarketplaceReceipt, ModelSignatures,
     };
@@ -85,18 +87,15 @@ mod tests {
     fn test_distribution_policy_enforcement_branches() {
         let mut header = DnamJsonHeader::default_reference();
 
-        // 1. No distribution policy: always Ok
         header.metadata.distribution_policy = None;
         assert!(enforce_distribution_policy(&header, DnamProtectionProfile::Open).is_ok());
 
-        // 2. Profile not allowed
         header.metadata.distribution_policy = Some(DistributionPolicy {
             allowed_protection_profiles: alloc::vec![DnamProtectionProfile::EnclaveSealed],
             allowed_oem_vendors: alloc::vec![],
         });
         assert!(enforce_distribution_policy(&header, DnamProtectionProfile::Open).is_err());
 
-        // 3. Vendor restricted + Open profile -> Err
         header.metadata.distribution_policy = Some(DistributionPolicy {
             allowed_protection_profiles: alloc::vec![
                 DnamProtectionProfile::Open,
@@ -106,21 +105,20 @@ mod tests {
         });
         assert!(enforce_distribution_policy(&header, DnamProtectionProfile::Open).is_err());
 
-        // 4. DeviceAllowlisted without receipt -> Err
         header.metadata.signatures = None;
         assert!(
             enforce_distribution_policy(&header, DnamProtectionProfile::DeviceAllowlisted).is_err()
         );
 
-        // 5. DeviceAllowlisted with empty authorized_devices -> Err
         header.metadata.signatures = Some(ModelSignatures {
             immutable_header_sha256: "0".repeat(64),
             master_arena_sha256: "0".repeat(64),
             tier_arena_sha256: None,
             creator_signature: crate::schema::CreatorSignature {
                 signer_id: "creator".to_string(),
-                pubkey_ed25519: "0".repeat(64),
-                sig_ed25519: "0".repeat(128),
+                sig_suite_id: SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+                pubkey: "0".repeat(64),
+                sig: "0".repeat(128),
             },
             marketplace_receipt: Some(MarketplaceReceipt {
                 marketplace_id: "mkt".to_string(),
@@ -131,18 +129,18 @@ mod tests {
                 buyer_arena_sha256: "0".repeat(64),
                 buyer_tier_arena_sha256: None,
                 encryption_mode: "none".to_string(),
+                kem_suite_id: None,
                 arena_nonce_96: None,
-                ephemeral_pubkey_x25519: None,
                 authorized_devices: alloc::vec![],
                 royalty_splits: alloc::vec![],
-                receipt_sig_ed25519: "0".repeat(128),
+                sig_suite_id: SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
+                receipt_sig: "0".repeat(128),
             }),
         });
         assert!(
             enforce_distribution_policy(&header, DnamProtectionProfile::DeviceAllowlisted).is_err()
         );
 
-        // 6. DeviceAllowlisted with matching authorized device -> Ok
         if let Some(ref mut sigs) = header.metadata.signatures
             && let Some(ref mut rcpt) = sigs.marketplace_receipt
         {
@@ -150,6 +148,7 @@ mod tests {
                 oem_vendor: "darkglass".to_string(),
                 model_code: "anagram".to_string(),
                 device_id_hash: "0".repeat(32),
+                device_hpke_enc: None,
                 wrapped_cek: None,
             });
         }
@@ -157,7 +156,6 @@ mod tests {
             enforce_distribution_policy(&header, DnamProtectionProfile::DeviceAllowlisted).is_ok()
         );
 
-        // 7. Disallowed device vendor -> Err
         if let Some(ref mut sigs) = header.metadata.signatures
             && let Some(ref mut rcpt) = sigs.marketplace_receipt
         {
@@ -165,6 +163,7 @@ mod tests {
                 oem_vendor: "disallowed".to_string(),
                 model_code: "other".to_string(),
                 device_id_hash: "0".repeat(32),
+                device_hpke_enc: None,
                 wrapped_cek: None,
             });
         }
@@ -199,9 +198,9 @@ mod tests {
         let dnam = build_dnam_container(&mut header, &arena, &arena, false).unwrap();
 
         let oem_seed = [21u8; 32];
-        let oem_pk = RustCryptoProvider::ed25519_pubkey_from_seed(&oem_seed);
-        let dev_sk = [22u8; 32];
-        let dev_pk = RustCryptoProvider::x25519_pubkey_from_secret(&dev_sk);
+        let oem_pk = RustCryptoProvider::slh_dsa_192s_pubkey_from_seed(&oem_seed);
+        let dev_seed = [22u8; 32];
+        let dev_pk = RustCryptoProvider::hybrid_kem_pubkey_from_seed(&dev_seed).unwrap();
         let dev_id = "0102030405060708090a0b0c0d0e0f10";
         let cert = RustCryptoProvider::sign_oem_device_certificate(
             &oem_seed,
@@ -211,14 +210,13 @@ mod tests {
             &dev_pk,
         )
         .unwrap();
-        let trusted = [("darkglass", oem_pk)];
+        let trusted = [("darkglass", oem_pk.as_slice())];
         let mp_seed = [1u8; 32];
-        let mp_pk = RustCryptoProvider::ed25519_pubkey_from_seed(&mp_seed);
+        let mp_pk = RustCryptoProvider::composite_pubkey_from_seed(&mp_seed).unwrap();
         let crypto = RustCryptoProvider::new()
-            .with_device_key(dev_id, dev_sk)
-            .with_marketplace_pubkey(mp_pk);
+            .with_device_key(dev_id, dev_seed)
+            .with_marketplace_pubkey(mp_pk.clone());
 
-        // Invalid seal inputs
         assert!(
             seal_dnam_container(
                 &[0u8; 4095],
@@ -243,20 +241,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(&sealed[0..4], &DNSL_MAGIC);
-        assert_eq!(sealed[8], 2); // canonical protection_profile = 2 at byte offset 8
+        assert_eq!(sealed[8], 2);
         assert_eq!(sealed.len() % 64, 0);
 
-        // Missing marketplace_pubkey MUST fail closed!
-        let missing_mp = RustCryptoProvider::new().with_device_key(dev_id, dev_sk);
+        let missing_mp = RustCryptoProvider::new().with_device_key(dev_id, dev_seed);
         assert!(unseal_dnam_container(&sealed, &missing_mp).is_err());
 
-        // Missing/wrong device X25519 key MUST fail closed!
         let wrong_sk_crypto = RustCryptoProvider::new()
             .with_device_key(dev_id, [99u8; 32])
             .with_marketplace_pubkey(mp_pk);
         assert!(unseal_dnam_container(&sealed, &wrong_sk_crypto).is_err());
 
-        // Valid unseal recovers matching canonical plaintext .dnam
         let unsealed = unseal_dnam_container(&sealed, &crypto).unwrap();
         let view = DnamContainerView::from_bytes(&unsealed, &crypto).unwrap();
         assert_eq!(view.arena_storage.as_bytes(), arena.as_slice());
@@ -266,7 +261,6 @@ mod tests {
             Some(&serde_json::json!("studio"))
         );
 
-        // Truncation and AEAD tag/ciphertext tampering fail closed!
         assert!(unseal_dnam_container(&sealed[..256], &crypto).is_err());
         let mut bad_payload = sealed;
         let last_record_byte = bad_payload.len() - 64;
@@ -308,9 +302,9 @@ mod tests {
         let hybrid = build_dnam_container_from_dnam_bin(&mut hdr, &dnam_bin).unwrap();
 
         let oem_seed = [31u8; 32];
-        let oem_pk = RustCryptoProvider::ed25519_pubkey_from_seed(&oem_seed);
-        let dev_sk = [32u8; 32];
-        let dev_pk = RustCryptoProvider::x25519_pubkey_from_secret(&dev_sk);
+        let oem_pk = RustCryptoProvider::slh_dsa_192s_pubkey_from_seed(&oem_seed);
+        let dev_seed = [32u8; 32];
+        let dev_pk = RustCryptoProvider::hybrid_kem_pubkey_from_seed(&dev_seed).unwrap();
         let dev_id = "1112131415161718191a1b1c1d1e1f20";
         let cert = RustCryptoProvider::sign_oem_device_certificate(
             &oem_seed,
@@ -320,11 +314,11 @@ mod tests {
             &dev_pk,
         )
         .unwrap();
-        let trusted = [("darkglass", oem_pk)];
+        let trusted = [("darkglass", oem_pk.as_slice())];
         let mp_seed = [11u8; 32];
-        let mp_pk = RustCryptoProvider::ed25519_pubkey_from_seed(&mp_seed);
+        let mp_pk = RustCryptoProvider::composite_pubkey_from_seed(&mp_seed).unwrap();
         let crypto = RustCryptoProvider::new()
-            .with_device_key(dev_id, dev_sk)
+            .with_device_key(dev_id, dev_seed)
             .with_marketplace_pubkey(mp_pk);
 
         let sealed = seal_dnam_container(
@@ -412,9 +406,9 @@ mod tests {
         let signed_dnam = build_dnam_container_from_dnam_bin(&mut signed_hdr, dbin).unwrap();
 
         let oem_seed = [51u8; 32];
-        let oem_pk = RustCryptoProvider::ed25519_pubkey_from_seed(&oem_seed);
-        let dev_sk = [52u8; 32];
-        let dev_pk = RustCryptoProvider::x25519_pubkey_from_secret(&dev_sk);
+        let oem_pk = RustCryptoProvider::slh_dsa_192s_pubkey_from_seed(&oem_seed);
+        let dev_seed = [52u8; 32];
+        let dev_pk = RustCryptoProvider::hybrid_kem_pubkey_from_seed(&dev_seed).unwrap();
         let dev_id = "2122232425262728292a2b2c2d2e2f30";
         let cert = RustCryptoProvider::sign_oem_device_certificate(
             &oem_seed,
@@ -424,11 +418,11 @@ mod tests {
             &dev_pk,
         )
         .unwrap();
-        let trusted = [("darkglass", oem_pk)];
+        let trusted = [("darkglass", oem_pk.as_slice())];
         let mp_seed = [61u8; 32];
-        let mp_pk = RustCryptoProvider::ed25519_pubkey_from_seed(&mp_seed);
+        let mp_pk = RustCryptoProvider::composite_pubkey_from_seed(&mp_seed).unwrap();
         let crypto = RustCryptoProvider::new()
-            .with_device_key(dev_id, dev_sk)
+            .with_device_key(dev_id, dev_seed)
             .with_marketplace_pubkey(mp_pk);
 
         let sealed = seal_dnam_container(

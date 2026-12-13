@@ -40,7 +40,7 @@ pub use sona_gauge::{
     derive_sona_strip_pair_perm_8,
 };
 #[cfg(feature = "crypto")]
-pub use tardos::reframe_buyer_dau1_container_with_dbin;
+pub use tardos::reframe_buyer_dau2_container_with_dbin;
 pub use tardos::{
     TARDOS_ACTIVE_COORDS, TARDOS_ACTIVE_LATENT_MASK_THRESH, TARDOS_CASCADE_RANGES,
     TARDOS_GRA_V_PROTO_END, TARDOS_GRA_V_PROTO_START, TARDOS_GRA_W_RAT_DIRECT_END,

@@ -1,7 +1,7 @@
 //! # Dynamic Neural Audio Modeler (DNAM) Layer 1 `.dnam` Shell & Provenance Engine (`dnam-engine`)
 //!
 //! Provides `#![no_std]` (`alloc`) `.dnam` / `.dnam-seal` / `.dnam-prev` container parsing,
-//! cryptographic provenance (`DAU1` / `DNSL` / `Ed25519` / HPKE), Layer 0 `.dnam-bin` extraction
+//! cryptographic provenance (`DAU2` / `DAI2` / `DNSL` / RFC 10073 `ML-DSA-87 + P-384` / `SLH-DSA` / `ML-KEM-1024 + P-384` HPKE), Layer 0 `.dnam-bin` extraction
 //! ([`extract_dnam_bin`]), Layer 1 [`HostShellPatchbay`] multi-port routing, storefront
 //! [`PreviewGuardState`] probe defense, real-time [`DnamEngine`] / [`DynamicDnamEngine`] wrappers
 //! over [`dnam_vm::SonaVm`], wait-free [`host`] concurrency, and `15` `dnam_engine_*` C-ABI

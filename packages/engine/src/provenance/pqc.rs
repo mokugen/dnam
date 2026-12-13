@@ -15,6 +15,18 @@ pub mod hybrid_kem;
 #[cfg(feature = "crypto")]
 pub mod slh_dsa_root;
 
+#[cfg(feature = "crypto")]
+pub use composite_sig::{
+    composite_pubkey_from_seed, composite_sign_from_components_with_context,
+    composite_sign_from_seed, composite_verify, composite_verify_with_context,
+};
+#[cfg(feature = "crypto")]
+pub use hybrid_kem::{hpke_open_cek_pq, hpke_seal_cek_pq, hybrid_kem_pubkey_from_seed};
+#[cfg(feature = "crypto")]
+pub use slh_dsa_root::{
+    slh_dsa_192s_pubkey_from_seed, slh_dsa_192s_sign_from_seed, slh_dsa_192s_verify,
+};
+
 use alloc::vec::Vec;
 
 use crate::schema::DnamError;
