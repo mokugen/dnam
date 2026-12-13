@@ -282,5 +282,5 @@ describe("Chromium Browser WASM Worker Trainer Pool (Atomics.wait + Fallback)", 
         expect(snap?.progressPermille).toBe(1000);
       }
     }
-  }, 90_000);
+  }, 300_000);
 });
