@@ -21,7 +21,7 @@ It targets embedded ARMv8.2-A/ARMv9.2-A pedalboards, desktop VST3/CLAP/AU plugin
 - **Wait-Free Host Concurrency & C-ABI (`src/host/`, `src/ffi.rs`):**
   - Provides lock-free 3-lane SPSC control ingress (`SpscControlRing`, `AcceptedStateShadow`), 64 B-aligned `DNPR` Seqlock telemetry including `modal_poles_q8[16]` ([`TelemetryCell`](src/host/telemetry.rs), [`DnamTelemetrySnapshot`](src/types.rs)), non-blocking ping-pong model hot-swap ([`RealtimeEngineSwap`](src/host/swap.rs)), unified [`DnamHostHandle`](src/host/handle.rs), and 15 zero-allocation `dnam_engine_*` `extern "C"` exports ([`src/ffi.rs`](src/ffi.rs)).
 - **Marketplace Provenance, Hardware DRM & Watermarking (`src/provenance/`):**
-  - Implements preset-safe RFC 8785 JCS canonicalization, Ed25519 prefix commitments (`DAU1`/`DAI1`/`DSA1`) with fail-closed `DistributionPolicy` enforcement, `OemDeviceCertificate` verification, `.dnam-seal` (`DNSL`/`DNPL`/`DME1`) RFC 9180 HPKE + ChaCha20-Poly1305 AEAD framing, HMAC-SHA256 seed derivation, 224-D gauge-invariant structural hashing, `< 0.1 ms` stage-fused `.dnam-prev` storefront preview synthesis (`synthesize_dnam_preview`), multi-layer buyer watermarking (`0-ULP` `128`-lane signed-permutation strip gauge, continuous `SO(4)`/`SO(8)` latent gauge, pole-angle phase coding, and live-carrier Tardos codes with `>= 2 * fp16_ulp` floors), and `.dnam-prev` containment via real-time [`PreviewGuardState`](src/provenance/preview_guard.rs).
+  - Implements preset-safe RFC 8785 JCS canonicalization, suite-agile post-quantum prefix commitments (`DAU2`/`DAI2`/`DSA2` via IETF RFC 10073 `MLDSA87-ECDSA-P384-SHA384`, `ADR-0031`) with fail-closed `DistributionPolicy` enforcement, FIPS 205 `SLH-DSA-SHAKE-192s` `OemDeviceCertificate` verification, `.dnam-seal` (`DNSL`/`DNPL`/`DME1`) hybrid `ML-KEM-1024 + ECDH-P384` `SHAKE256` HPKE + `ChaCha20-Poly1305` AEAD framing, HMAC-SHA256 seed derivation, 224-D gauge-invariant structural hashing, `< 0.1 ms` stage-fused `.dnam-prev` storefront preview synthesis (`synthesize_dnam_preview`), multi-layer buyer watermarking (`0-ULP` `128`-lane signed-permutation strip gauge, continuous `SO(4)`/`SO(8)` latent gauge, pole-angle phase coding, and live-carrier Tardos codes with `>= 2 * fp16_ulp` floors), and `.dnam-prev` containment via real-time [`PreviewGuardState`](src/provenance/preview_guard.rs).
 
 ---
 
@@ -47,12 +47,12 @@ packages/engine/
 │   ├── dynamic.rs & dynamic/ # Runtime-dispatched DynamicDnamEngine<'a>
 │   ├── host.rs & host/     # 3-lane SPSC rings, AcceptedStateShadow, Seqlock telemetry, DnamHostHandle
 │   ├── container.rs & container/ # SONA v5.0 .dnam parser, builder, stripper, DMU1, .dnam-bin extractor
-│   ├── provenance.rs & provenance/ # JCS, Ed25519 DAU1, DNSL HPKE+AEAD, Watermarking, PreviewGuard
+│   ├── provenance.rs & provenance/ # JCS, PQC DAU2/DAI2, SLH-DSA OEM roots, ML-KEM-1024+P-384 HPKE, Watermarking
 │   ├── schema.rs & schema/ # #![no_std] serde/serde_json .dnam header, UI hints, Clamp compiler
 │   └── test_support.rs     # #[cfg(test)] exact rational, PRNG & test container helpers
 ├── tests/                  # Integration suites (backend_parity, realtime_safety,
 │                           # realtime_disassembly_audit, ffi_integration, marketplace_*,
-│                           # sona_tier_and_multiport_lifecycle)
+│                           # pqc_kat_and_negative_vectors, sona_tier_and_multiport_lifecycle)
 ├── benches/                # Throughput & WCET suites (pipeline, container_and_provenance,
 │                           # realtime_wcet)
 └── examples/               # Runnable API examples (realtime_audio_block, embedded_zero_alloc,

@@ -9,7 +9,7 @@ By linking [`dnam-engine`](../engine/README.md), [`dnam-train`](../train/README.
 ## Key Capabilities
 
 - **Single-File Cloud-Ready `.dnam-proj` (`DNPJ`, `v5.0` `zerocopy`) Container & Two-Path Capture Vault ([`src/proj.rs`](src/proj.rs)):**
-  - Front-loaded `64 B` Preamble + `64 B` Chunk Directory (`CALB`, `SPCM`, `INPC`, `STMC`, `STAT`, `GRAS`, `WGHT`, `AUTH` with `crc32c` + `sha256`, fail-closed rejection of `< v5`) + `64 B`-aligned RFC 8785 JCS `DnamProjManifest` inspectable via a single `HTTP Range: bytes=0-65535` read (`parse_proj_manifest_range`, [`project_container_format.md`](../../docs/specs/containers/project_container_format.md)).
+  - Front-loaded `64 B` Preamble + `64 B` Chunk Directory (`CALB`, `SPCM`, `INPC`, `STMC`, `STAT`, `GRAS`, `WGHT`, suite-agile PQC `AUTH` via RFC 10073 `MLDSA87-ECDSA-P384-SHA384` with `crc32c` + `sha256`, fail-closed rejection of `< v5`) + `64 B`-aligned RFC 8785 JCS `DnamProjManifest` inspectable via a single `HTTP Range: bytes=0-65535` read (`parse_proj_manifest_range`, [`project_container_format.md`](../../docs/specs/containers/project_container_format.md)).
   - Compositional Capture Vault (`add_capture`, `remove_capture`, `replace_capture`, `set_capture_enabled`), `< 0.2 ms` zero-WAV Block-Triangular `STAT` stem-toggle re-solve, `< 10 ms` zero-WAV `GRAS` `81-D` Gauss-Newton incremental resume, `< 1 ms` raw `SPCM` stripping (`compact_to_capsules`), and `< 0.2 ms` runtime `.dnam` emission (`export_runtime_dnam`).
 - **Closed-Loop `AdaptiveStimulusController` & Unified Dual-Mode API ([`src/stimulus.rs`](src/stimulus.rs)):**
   - `< 1.5 ms` per `96 ms` cyclic frame `A1..A6` synthesis, `Laws 0.A–0.F` hardware safeguards (`Law 0.F` sub-`0 dBFS` microphone capsule / external preamp clip protection & `recapture_clipped_stem`), level-invariant `SSM-LFO` Quad-Bus extraction, Mode-1 streaming (`train_adaptive_target` + `1.0 s` `run_live_null_test_and_autopatch`), and Mode-2 sans-IO batch (`generate_stimulus_batch`, `generate_refinement_stimulus_batch`, `solve_from_responses`, `solve_from_responses_with_options`).
@@ -45,7 +45,7 @@ packages/capture/
 │   ├── solver.rs               # Stage A/B/C/D orchestration, STAT/GRAS persistence & progress telemetry
 │   └── solver/                 # stage_a_probe, stage_b_backbone, stage_c_knobs, stage_d_audit, progress, stages
 ├── tests/
-│   ├── proj_suite.rs                # .dnam-proj v5.0 Range, STAT/GRAS vault & DAU1 security suites
+│   ├── proj_suite.rs                # .dnam-proj v5.0 Range, STAT/GRAS vault & PQC AUTH/DAU2 security suites
 │   ├── stimulus_and_align_suite.rs  # Stimulus, alignment, bit-depth & spec suites
 │   ├── solver_suite.rs              # VarPro oracles, LFO plumbing, watermarks & audit suites
 │   └── qualification_suite.rs       # Fast canary quartet, offline attention & #[ignore] 18-chain qual lanes
