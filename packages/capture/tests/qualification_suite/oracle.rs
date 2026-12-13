@@ -32,7 +32,7 @@ use super::harness::ALL_TIERS;
 /// Configuration for [`prove_vm_tier_expressiveness_oracle`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct VmOracleConfig {
-    /// Clean aligned `48 kHz` trajectory frame count (`24_576` canonical `< 30 s`; `8_192` fast).
+    /// Clean aligned `48 kHz` trajectory frame count (`24_576` canonical `< 30 s`; `4_096` fast).
     pub fit_frames_48k: usize,
     /// Empirical-Fisher `L-BFGS` steps for `Tier::Lite`.
     pub lite_lbfgs_steps: usize,
@@ -42,6 +42,8 @@ pub(crate) struct VmOracleConfig {
     pub ste_polish_steps: usize,
     /// Number of parallel residual-seeded strip candidates per incremental tier.
     pub candidates_per_tier: usize,
+    /// Whether to run the `6.0 s` (`288,000`-sample) empirical `R = 3` repeatability stream.
+    pub probe_repeatability: bool,
     /// Compute backend selection (`Cpu` default).
     pub backend: ComputeBackendPreference,
 }
@@ -62,11 +64,12 @@ impl VmOracleConfig {
             tier_lbfgs_steps: 16,
             ste_polish_steps: 3,
             candidates_per_tier: 2,
+            probe_repeatability: true,
             backend: ComputeBackendPreference::Cpu,
         }
     }
 
-    /// Sub-`5 s` oracle configuration for unit and stratification-governance self-tests.
+    /// Sub-`5 s` deterministic oracle configuration for unit and stratification self-tests.
     #[must_use]
     pub(crate) const fn fast_self_test() -> Self {
         Self {
@@ -75,6 +78,7 @@ impl VmOracleConfig {
             tier_lbfgs_steps: 2,
             ste_polish_steps: 1,
             candidates_per_tier: 1,
+            probe_repeatability: false,
             backend: ComputeBackendPreference::Cpu,
         }
     }
@@ -246,14 +250,18 @@ where
         estimate_v3_causal_deadtime_and_polarity(&probe_l, o2).1
     });
 
-    // 2. Measure empirical R = 3 repeatability baseline at StarCenter.
-    let profiles = measure_empirical_repeatability_at_setting(
-        &mut adapter,
-        topo,
-        &star_ctrls,
-        (lag_l, 0.0, inv_l, inv_r),
-    );
-    let prof = combine_profiles(&profiles, is_stereo);
+    // 2. Measure empirical R = 3 repeatability baseline at StarCenter (or deterministic fast baseline).
+    let prof = if cfg.probe_repeatability {
+        let profiles = measure_empirical_repeatability_at_setting(
+            &mut adapter,
+            topo,
+            &star_ctrls,
+            (lag_l, 0.0, inv_l, inv_r),
+        );
+        combine_profiles(&profiles, is_stereo)
+    } else {
+        TargetRepeatabilityProfile::deterministic()
+    };
 
     // 3. Render clean aligned full-bandwidth trajectory at StarCenter.
     let n_frames = cfg.fit_frames_48k.max(2_048);

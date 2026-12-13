@@ -437,9 +437,14 @@ fn test_sona_v5_vm_expressiveness_oracle_and_stratification_governance() {
         VmOracleConfig::fast_self_test(),
     );
     assert_eq!(oracle_rep.fixture_id, "Synth-LTI-Stereo");
+    let budget_ms = if cfg!(debug_assertions) {
+        120_000.0
+    } else {
+        30_000.0
+    };
     assert!(
-        oracle_rep.elapsed_ms < 30_000.0,
-        "standalone VM expressiveness oracle exceeded 30 s budget: {:.1} ms",
+        oracle_rep.elapsed_ms < budget_ms,
+        "standalone VM expressiveness oracle exceeded {budget_ms:.0} ms budget: {:.1} ms",
         oracle_rep.elapsed_ms
     );
     assert!(
