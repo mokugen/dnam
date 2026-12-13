@@ -2,7 +2,7 @@
  * Suite-agile post-quantum marketplace authentication (`DAU2`), encrypted mutable trailers
  * (`DME1`), plaintext mutable trailers (`DMU1`), hybrid `ML-KEM-1024 + P-384` HPKE recipient
  * slots, and record directories (`ADR-0031`, `ref[sdk.ts.provenance.security-and-drm]`,
- * `ref[sec.sig.dau2-envelope]`).
+ * `ref[sec.sig.suite-agile-pqc]`).
  *
  * @module
  */
@@ -17,7 +17,7 @@ import {
 } from "./keys.js";
 
 /**
- * Decoded or input specification for a `DAU2` authentication envelope (`ref[sec.sig.dau2-envelope]`).
+ * Decoded or input specification for a `DAU2` authentication envelope (`ref[sec.sig.suite-agile-pqc]`).
  */
 export interface Dau2EnvelopeSpec {
   readonly authKind: 0 | 1 | 2;
@@ -62,7 +62,7 @@ export interface HpkeSlotEntry {
 }
 
 /**
- * Serializes a `DAU2` authentication envelope into wire bytes (`ref[sec.sig.dau2-envelope]`).
+ * Serializes a `DAU2` authentication envelope into wire bytes (`ref[sec.sig.suite-agile-pqc]`).
  */
 export function encodeDau2(spec: Dau2EnvelopeSpec): Uint8Array {
   const policyHex =
