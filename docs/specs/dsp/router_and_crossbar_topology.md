@@ -25,11 +25,11 @@ adrs:
 
 # Pure 2×2 VM Boundary, Causal Crossbar, SONA Signal Graph & ZOH Rate Adaptation
 
-This specification defines the clean boundary between the outer Host-Shell 8-Port Patchbay (4CM, WDW, host-rate parallel latency alignment tracking reported VM causal latency `D_os`, M/S output width) and the SONA v5.0 pure 2-in / 2-out DSP virtual machine running unconditionally at host rate `f_{s,vm} == f_{s,host}`. Inside the VM, `D_0` front-end sensing (Unified Log-Knee VCA, modulated SVF, Peak/RMS, 16-sample CIC, 4-frame block VCA) feeds the Top-of-Frame Causal Operator Crossbar (`Op-P` native `f_{s,core}` H1 + T1+ with decoupled gates, `Q` front-end quantizer/ZOH, Q0.32 phasors, `tau_eff >= 42.0` `Op-T` reads).
+This specification defines the clean boundary between the outer Host-Shell 8-Port Patchbay (4CM, DirectDry WDW, host-rate parallel latency alignment tracking reported VM causal latency `PDC`, and M/S output width) and the SONA v5.0 pure 2-in / 2-out DSP virtual machine running unconditionally at host rate `f_{s,vm} == f_{s,host}`. Inside the VM, `D_0` front-end sensing (Unified Log-Knee VCA, Peak/RMS, 16-sample CIC, 4-frame block VCA) and optional pre-core pooled Q feed the Pure 2×2 Causal Strip-Highway (`Op-P` native `f_{s,core}` H1 + T1+ with decoupled gates, Q0.32 phasors, and top-of-frame `tau >= 4` `v_T` reads).
 
-The crossbar feeds 2-mode `CoreOversampler` (Live 2× `HB31_LIVE` + `DECIM47_LIVE` with PDC = 20/20/3, Master 4× `HB63+23` + `DECIM63_MASTER` + z^-1@2x with PDC = 38/32/3, plus 1× `SHARP3` at 352.8..384 kHz) and the seven-atom interleaved `[L -> M -> D -> S] × 4 + L_4` strip stack ([1, 2, 4, 8] strips across Lite/Full/Pro/Ultra) inside a cache-compact active-hot working set (4,032 B Lite true-hot L1D, 63 CL, 16× = 63.00 KiB <= 64 KiB, zero cold spills).
+`CoreOversampler` (Live 2× `HB31_LIVE` + `DECIM47_LIVE` with PDC = 20/20/3, Master 4× `HB63+23` + `DECIM63_MASTER` + `Box2` with PDC = 38/32/3, plus 1× `SHARP3` at 352.8..384 kHz) wraps pooled P and the seven-atom interleaved `[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]` strip stack (1, 2, 4, or 8 strips = 24, 48, 96, or 192 coupled biquads/ch and 28 readout features/strip across Lite, Full, Pro, and Ultra) inside a cache-compact active-hot working set (<= 4,032 B <= 4,608 B Lite hot L1D, <= 63 CL, 16× <= 63.00 KiB <= 64 KiB, zero cold spills).
 
-It also specifies the unified All-Pass-Chained `L_modal` biquad bank (8, 16, 24, or 32 biquads), `T_dense` early FIR (2-basis morph, Kaiser polyphase through 384 kHz), cascaded `T_sparse_ER` (8/16/24/32 MIMO taps), pooled `Op-T` across Node 0/1/2 (QuadCtrlRoute, convex M_fb, bipolar g_loop, M_series, ±64 Hz ramp, 3-phase B-spline, quadrature AM, unitary freeze), split `W_ro_head` readout, unified Arena 0 `ControlBus` v5 (GRA, 81 targets / 84 SIMD floats), and continuous-time Zero-Order Hold (ZOH) rate adaptation across 44.1–384 kHz.
+It also specifies causal lower-triangular 3-source Strip-Highway ingress `(u_in, s_core_<t, v_T)`, the single unified 1× pooled temporal delay bus T (16, 32, 48, or 64 continuous-lag damped reflection taps in `O(K)` MACs across 44.1..384 kHz, 1 to 4 modulated/feedback quads with convex `M_fb`, bipolar `g_loop`, `M_series`, ±64 Hz ramp, 3-phase B-spline, quadrature AM, and unitary freeze, plus 0, 8, 12, or 16 Schroeder FDN stages), `W_ro_head[8][2][28]` readout, unified Arena 0 `ControlBus` v5 (GRA, 81 targets / 84 SIMD floats), and continuous-time Zero-Order Hold (ZOH) rate adaptation across 44.1–384 kHz.
 
 For architectural background and derivations, see [sona_architecture.md](../architecture/sona_architecture.md), [REQ-7.4](../../requirements/system_goals_and_requirements.md), [ADR-0006](../../adr/0006-model-declared-delays-and-tank-feedback-guard.md), [ADR-0019](../../adr/0019-simd-kernel-architecture-and-realtime-execution-optimizations.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [ADR-0026](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md), and [ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md).
 
@@ -43,7 +43,7 @@ For architectural background and derivations, see [sona_architecture.md](../arch
 flowchart TD
     subgraph ControlPlaneGroup ["3 kHz / 4-Frame Unified Arena 0 ControlBus v5 (GRA, D=H=M=16, R=8, 0 Static MACs)"]
         CtrlSrc["Zero-Anchored Basis h_0 = W_in * xi (GRA_MAX_XI=64) + SwiGLU + Padé-[1/1]"] --> OpN["Anchored 1.5-Entmax Prototypes (A.1) + O(P+M) BIBO"]
-        EnvLfo["CIC-16 D_0 Detector q3 + Inertia/TSYN Quad-LFO q2 + Bilinear Gate"] --> CtrlDispatch["4-Frame Micro-Ramp (K_ctrl = 16 @ 44.1/48 kHz)<br/>81 Targets (84 SIMD): stage_targets(32), slot31_r, z_stage(16), z_head(8), g_edge(8), op_t_q(16)"]
+        EnvLfo["CIC-16 D_0 Detector q3 + Inertia/TSYN Quad-LFO q2 + Bilinear Gate"] --> CtrlDispatch["4-Frame Micro-Ramp (K_ctrl = 16 @ 44.1/48 kHz)<br/>81 Targets (84 SIMD): stage_targets(32), slot31_r, z_stage(16), z_head(8), g_strip(8), op_t_q(16)"]
         OpN --> CtrlDispatch
     end
 
@@ -52,46 +52,44 @@ flowchart TD
 
     PreRouter --> Out0["Port Out 0: Send L<br/>(External Amp 1)"]
     PreRouter -->|"Dual-Amp Modes"| Out1["Port Out 1: Send R / WDW Dry"]
-    DryTap["WDW Dry Selector<br/>(PreSpatialCore / DirectDry, s_cab Partition)"] -->|"WDW"| Out1
+    DryTap["Outer WDW Dry Tap<br/>(DirectDry Aligned via PDC, 0 Internal VM State)"] -->|"WDW"| Out1
 
-    PreRouter & DownRouter -->|"2x2 Stereo L/R"| Sense["D_0 Front-End Dynamic Atom @ f_s,vm<br/>• 1-Pole Ballistic/Signed-Flux Detector + Stereo Link + CIC-16 -> q3<br/>• Bidirectional 0-FDIV Log-Knee VCA (-30..+24 dB) + P -> D AM/Ring-Mod"]
+    PreRouter & DownRouter -->|"2x2 Stereo L/R"| Sense["D_0 Front-End Dynamic Atom & Optional Pre-Core Q @ f_s,vm<br/>• 1-Pole Ballistic/Signed-Flux Detector + Stereo Link + CIC-16 -> q3<br/>• Bidirectional 0-FDIV Log-Knee VCA + Optional 4-FMA Q Quantize/ZOH -> u_in"]
     Sense -.-> EnvLfo
-    Sense -->|"g_vca * (x_L, x_R)"| Crossbar["Node 0 Pooled Crossbar & Q @ f_s,vm == f_s,host<br/>• Op-T Read (tau_ring_cb = tau_eff - D_os >= 5.0) -> s0<br/>• Q (4-FMA Hermite Quantize -> Hard-Capable ZOH) -> u_1x"]
-    Crossbar -->|"CoreOversampler Up (Live 2x HB31_LIVE / Master 4x 63-23-tap)"| Core["Seven-Atom Interleaved Strips ([1,2,4,8] Strips: [L->M->D->S]x4 + L_4)<br/>+ Native Op-P (H1 + T1+) @ f_s,core<br/>• Decoupled op_p_to_core & phasor_to_core Gates + ZDF TPT-SVF L_0..L_4<br/>• Contractive Mixer M -> Ballistic D -> AlgADAA1/Wavefolder S + W_ro/W_ro_head"]
-    Core -->|"CoreOversampler Down (PDC: 20/20/3 Live, 38/32/3 Master) -> pre_conv @ f_s,vm"| Conv["Node 1: T_dense Polyphase FIR (<= 384k) + Cascaded T_sparse_ER + All-Pass-Chained L_modal -> conv_out"]
-    Core -->|"CoreOversampler Down -> direct_s2 @ f_s,vm"| Tank["Node 2 Pooled Op-T @ f_s,vm<br/>• Per-Quad Mod + Convex M_fb + Bipolar g_loop + Causal Series M_series<br/>• ±64 Hz Ramp + 3-Phase B-Spline + Quadrature AM + Unitary Freeze + Slot 31 L/R"]
-    Conv -->|"conv_out @ f_s,vm"| Tank
+    Sense -->|"CoreOversampler Up (Live 2x HB31_LIVE / Master 4x HB63+z^-1+HB23)"| Core["Pure 2x2 Causal Strip-Highway ([1,2,4,8] Strips: [L->M->D->S]x4 + [L_4->M_4->L_5])<br/>+ Native Op-P (H1 + T1+ + 4x Q0.32) @ f_s,core<br/>• 3-Source M/S Ingress: (u_in, frozen s_core_<t @ f_s,core, top-of-frame v_T @ tau >= 4)<br/>• 6 ZDF TPT-SVF L_0..L_5 + 5 Contractive M_0..M_4 + 4 Ballistic D + 4 AlgADAA1 S<br/>• 28 Features/Strip (8 L_2 + 8 L_4 + 12 L_5) -> f32 W_ro[28] + W_ro_head[8][2][28]"]
+    Core -.->|"Frozen Lower-Tier s_core_<t @ f_s,core"| Core
+    Core -->|"CoreOversampler Down (DECIM47_LIVE / DECIM63_MASTER / SHARP3, PDC: 20/20/3 or 38/32/3) -> y_strips"| Tank["Unified 1x Pooled Temporal Bus T @ f_s,vm<br/>• [16, 32, 48, 64] Continuous-Lag Damped Reflections (tau >= 1, O(K) MACs)<br/>• [1, 2, 3, 4] Modulated Quads (Convex M_fb, Bipolar g_loop, M_series, ±64 Hz Ramp, Freeze)<br/>• [0, 8, 12, 16] Schroeder FDN Stages -> y_T"]
 
-    CtrlDispatch --> Sense & Crossbar & Core & Conv & Tank
+    CtrlDispatch --> Sense & Core & Tank
 
-    Tank --> DirectOut["Post-VM Host-Shell Patchbay (Aligns via D_os)<br/>• Host M/S Width & Multi-Port Routing"]
-    Tank -. "z^-tau_eff (tau_eff >= 42.0, ring >= 5.0; Self-FB tau_min = 5.0)" .-> Crossbar
+    Core & Tank --> DirectOut["1x Output y = y_strips + y_T + G_di * u_pdc (+ Opt. Post-Core Q)<br/>• Slot 31 L/R, 48-fr Crossfade, eff_trim & ±1e9 Clamp -> Host-Shell Patchbay"]
+    Tank -. "Top-of-Frame v_T (tau >= 4, Tier-Causal Quad q <= t(s), 0 Cycles if w_in_t == 0)" .-> Core
     DirectOut --> Out2["Port Out 2: Main L / WDW Wet L"]
     DirectOut --> Out3["Port Out 3: Main R / WDW Wet R"]
 ```
 
-SONA v5.0 executes a two-rate pure 2-in / 2-out virtual machine loop locking perimeter stages unconditionally at host rate `f_{s,vm} == f_{s,host}` across all live and offline rendering modes (44.1–384 kHz, with `T_dense` polyphase FIR and `Op-T` Schroeder scaling smoothly through 384 kHz), wrapped externally by the 1× host-shell patchbay.
+SONA v5.0 executes a two-rate pure 2-in / 2-out virtual machine loop locking perimeter stages unconditionally at host rate `f_{s,vm} == f_{s,host}` across all live and offline rendering modes (44.1–384 kHz, with continuous-lag 1× `T` reflections and Schroeder diffusers scaling smoothly through 384 kHz), wrapped externally by the 1× host-shell patchbay.
 
 Rate ratios follow `rho_vm = 48_000.0 / f_{s,vm}` and 4-frame aligned `K_ctrl(f_{s,vm}) = 4 * max(2, round(f_{s,vm} / 12_000.0))` (16 at 44.1/48 kHz, gcd 4). All four tiers run `CoreOversampler` with `M_core = min(M_target, floor(384_000.0 / f_{s,host}))` (`M_target = 2` in Live, 4 in Master), setting `f_{s,core} = M_core * f_{s,vm}` and `rho_core = 48_000.0 / f_{s,core}`. Every VM frame executes strictly in the order below:
 
 | Step | Stage & Rate | Exact Per-VM-Frame Operation |
 | :---: | :--- | :--- |
-| 1 | `ControlBus` v5 (`f_{s,vm}`) | Run deterministic unified Arena 0 `GRA` tick when active (`K_ctrl = 16` at 44.1/48 kHz, zero static MACs when idle), latching CIC-16 `q3` and inertia/TSYN `q2`, advance all 81 targets (`stage_targets[0..32]`, `slot31_r`, `z_stage[0..16]`, `z_head[0..8]`, `g_edge[0..8]`, `op_t_q[0..16]`) per 4-frame microchunk (`alpha_chunk = 0.25`), and delay core snapshots via cold microchunk ring (`delta_D_up`) in `Master` mode |
+| 1 | `ControlBus` v5 (`f_{s,vm}`) | Run deterministic unified Arena 0 `GRA` tick when active (`K_ctrl = 16` at 44.1/48 kHz, zero static MACs when idle), latching CIC-16 `q3` and inertia/TSYN `q2`, advance all 81 targets (`stage_targets[0..32]`, `slot31_r`, `z_stage[0..16]`, `z_head[0..8]`, `g_strip[0..8]`, `op_t_q[0..16]`) per 4-frame microchunk (`alpha_chunk = 0.25`), and delay core snapshots via cold microchunk ring (`delta_D_up`) in `Master` mode |
 | 2 | `D_0` Front-End (`f_{s,vm}`) | Step the unified 1-pole ballistic/signed-flux dynamic atom (`stereo_link` in `[0, 1]`, zero fractional delay, `P -> D` AM/ring-mod), integrate stereo-symmetric CIC-16 `0.5*(|e_{0,L}| + |e_{0,R}|)/(K_ctrl * m_core) -> q_env[0..4]`, and apply bidirectional 0-FDIV Log-Knee VCA (-30..+24 dB, compression + gating) |
-| 3 | `Op-T` Read (`f_{s,vm}`) | Read Top-of-Frame `Op-T` crossbar delays `v_read` at `tau_ring_cb = tau_eff - D_os >= 5.0` VM frames for crossbar taps serialized with `tau_eff >= 42.0` (64-frame inline Quad 0 ring or external ring) |
-| 4 | `Op-T` Crossbar Tap (`f_{s,vm}`) | Form `(s0_L, s0_R) = g_vca * (x_L, x_R) + op_t_gain * sum_line(opt_to_lr * v_read)` ahead of `Q` (`Op-N[Pre]`) |
-| 5 | `Q` (`Op-N[Pre]`, `f_{s,vm}`) | Step `quantize -> ZOH`: 4-FMA C¹ Hermite staircase quantizer -> wet blend -> decoupled hard-capable `Q0.32` phase-wrap ZOH (`log2_rho_zoh`, `kappa_h`) -> `u_1x` |
-| 6 | `CoreOversampler` Up (`f_{s,vm} -> f_{s,core}`) | Upsample `u_1x` via `Live` 2× 31-tap `HB31_LIVE` (`PDC = 16/16/2`) or `Master` 4× 63/23-tap + half-sample delay (`PDC = 38/32/2`), or pass through when `M_core == 1` |
-| 7 | `Op-P` & Seven-Atom Strips (`f_{s,core}`) | Step native `Op-P` (`H1`, `g_trk` LPF, 8-feat `T1+`, `Q0.32` phasors) with decoupled crossbar gates; run `[1, 2, 4, 8]` seven-atom `[L -> M -> D -> S] × 4 + L_4` strips (`lin_mix == 1.0` bypass via `quad_lin_bypass_mask`; ZDF `TPT-SVF` `L` -> 4×4 contractive mixer `M` -> ballistic `D` -> `AlgADAA1`/`C²` wavefolder `S` -> `L_4`) + `g_edge[0..8]` routing + `W_ro`/`W_ro_head` |
-| 8 | `CoreOversampler` Down (`f_{s,core} -> f_{s,vm}`) | Decimate `(pre_conv, direct_s2)` back to `f_{s,vm} == f_{s,host}` via matched `Live` 31-tap `HB31_LIVE` or `Master` 63/23-tap HB-FIR (`PDC = 16/16/2` Live, `38/32/2` Master), or pass through when `M_core == 1` |
-| 9 | `T_dense`, `T_sparse_ER` & `L_modal` (`f_{s,vm}`) | Run Kaiser polyphase high-SR `T_dense` FIR (<= 384 kHz), cascaded `T_sparse_ER` (8/16/24/32 MIMO taps), 2-basis `fp16` morph, and unified All-Pass-Chained `L_modal` (`[8, 16, 24, 32]` biquads) on `pre_conv` -> `conv_out` |
-| 10 | `Op-T` & Output (`f_{s,vm}`) | Feed `x_tank = (direct_s2 + conv_out)` into pooled `Node 2` `Op-T` (`M_fb`, bipolar `g_loop`, `M_series`, `alpha_sum_fb`, ±64 Hz ramp, 3-phase B-spline, quad AM, shimmer, unitary freeze), apply `slot 31 L/R` stereo diff gain, `mono_out`, 48-fr crossfade, `eff_trim`, and ±1.0e9 clamp |
+| 3 | Top-of-Frame `v_T` Read (`f_{s,vm}`) | Read causal 1× temporal return `v_T` from tier-causal `TransportQuad` rings (`Quad q <= t(s)`, `tau >= 4` host frames so 4-frame microchunking preserves 0-ULP `process(1) == process(4)`) |
+| 4 | Optional Pre-Core `Q` (`f_{s,vm}`) | Step `quantize -> ZOH`: 4-FMA C¹ Hermite staircase quantizer -> wet blend -> decoupled hard-capable `Q0.32` phase-wrap ZOH (`log2_rho_zoh`, `kappa_h`) -> host-rate `u_in` |
+| 5 | `CoreOversampler` Up (`f_{s,vm} -> f_{s,core}`) | Upsample `u_in` (and `v_T`, gated to 0 cycles whenever strip `w_in_t == 0`) via `Live` 2× 31-tap `HB31_LIVE` or `Master` 4× `HB63+z^-1+HB23`, or pass through when `M_core == 1` |
+| 6 | `Op-P` & Strip-Highway (`f_{s,core}`) | Step native `Op-P` (`H1`, `g_trk` LPF, 8-feat `T1+`, `Q0.32` phasors); run `[1, 2, 4, 8]` homogeneous `[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]` strips fed by 3-source M/S `(u_in, s_core_<t @ f_{s,core}, v_T)`, accumulating frozen lower-tier `s_core_<t` at `f_{s,core}` (`0` extra oversampler crossings) and 28 readout features/strip via `f32 W_ro[28]` + `W_ro_head[8][2][28]` + `g_strip[0..8]` |
+| 7 | `CoreOversampler` Down (`f_{s,core} -> f_{s,vm}`) | Decimate summed strip output back to `f_{s,vm} == f_{s,host}` (`y_strips`) via rate-bracketed `DECIM47_LIVE` (`PDC = 20/20/3` Live), `HB23 + DECIM63_MASTER` (`PDC = 38/32/3` Master), or 3-tap `SHARP3` when `M_core == 1` |
+| 8 | Unified 1× `T` Reflections (`f_{s,vm}`) | Evaluate `[16, 32, 48, 64]` continuous-lag damped reflection taps (`tau >= 1` host frame = 0.02..85 ms, `O(K)` constant MACs across 44.1..384 kHz) over `y_strips` |
+| 9 | Unified 1× `T` Quads & FDN (`f_{s,vm}`) | Step `[1, 2, 3, 4]` modulated/feedback `TransportQuad` blocks (`M_fb`, bipolar `g_loop`, `M_series`, `alpha_sum_fb`, ±64 Hz ramp, 3-phase B-spline, quad AM, shimmer, unitary freeze) and `[0, 8, 12, 16]` Schroeder FDN stages -> `y_T` |
+| 10 | 1× Output Sum (`f_{s,vm}`) | Form `y = y_strips + y_T + G_di * u_pdc` (plus optional post-core `Q` delta), apply `slot 31 L/R` stereo diff gain, `mono_out`, 48-fr crossfade, `eff_trim`, and ±1.0e9 clamp |
 
 ---
 
 ## 2. Outer Host-Shell 8-Port Patchbay, `D_0` Sensing & Pure 2×2 VM Coupling
 
-Multi-port hardware routing (4CM/7CM send/return matrices, `ParallelAlignLine`, `WDW` tapping with `s_cab` partition, and post-VM M/S output width) resides cleanly in the outer host engine shell composing pure 2-in / 2-out VM instances, while per-instance dynamics sensing and stereo coupling run unconditionally inside the VM via `D_0` sensing and strip Mid/Side projection.
+Multi-port hardware routing (4CM/7CM send/return matrices, `ParallelAlignLine`, outer `DirectDry` WDW tapping aligned via `PDC`, and post-VM M/S output width) resides cleanly in the outer host engine shell composing pure 2-in / 2-out VM instances, while per-instance dynamics sensing and stereo coupling run unconditionally inside the VM via `D_0` sensing and strip Mid/Side projection.
 
 ### 2.1 Port Allocation & Physical Signal Roles
 
@@ -104,7 +102,7 @@ Multi-port hardware routing (4CM/7CM send/return matrices, `ParallelAlignLine`, 
 | Port In 2 (FX Return L) | `x_ret,L[n]` | External amplifier effects return for Amp 1 / Left channel |
 | Port In 3 (FX Return R / Aux Key) | `x_ret,R[n]` or `x_aux[n]` | External return for Amp 2 / Right or host sidechain key; normaled to Port In 2 |
 | Port Out 0 (Send L) | `y_send,L[n]` | Pre-loop preamp send driving Amp 1 or optional mono WDW send |
-| Port Out 1 (Send R / WDW Dry) | `y_send,R[n]` or `y_dry[n]` | Right send in dual-amp rigs or center dry feed in WDW (`PreSpatialCore` / `DirectDry`) |
+| Port Out 1 (Send R / WDW Dry) | `y_send,R[n]` or `y_dry[n]` | Right send in dual-amp rigs or outer `DirectDry` center dry feed in WDW |
 | Port Out 2 (Main Out L) | `y_out,L[n]` or `y_wet,L[n]` | Main Left output, or wet-only Left in WDW mode |
 | Port Out 3 (Main Out R) | `y_out,R[n]` or `y_wet,R[n]` | Main Right output, or wet-only Right in WDW mode |
 
@@ -142,7 +140,7 @@ Each strip projects `(u_mid, u_side)` across dual 4-lane weights (`in_mid_weight
 | :--- | :---: | :---: | :---: | :---: |
 | Channel Topology | `1 -> 1` | `2 -> 1` | `1 -> 2` | `2 -> 2` |
 | `D_0`, Crossbar & Strips | Mono 4-lane fast path (`1 -> 1`) or normaled L/R | Full stereo L/R paths, `w_in_l/r` keying & M/S coupling | Normaled L/R paths & 4×4 coupling retained | Full stereo L/R paths & M/S coupling |
-| `T_dense`, `T_sparse_ER` & `L_modal` | Single-channel or L/R histories advance | Both L/R histories & modes advance | Both L/R histories & modes advance | Both L/R histories & modes advance |
+| Unified 1× `T` Reflections & Quads | Single-channel or L/R histories advance | Both L/R histories & reflections advance | Both L/R histories & reflections advance | Both L/R histories & reflections advance |
 | Output Finalization | Mono fold `0.5*(y_L + y_R)` inside VM | Mono fold `0.5*(y_L + y_R)` inside VM | Stereo output (host-shell M/S width `(y_L, y_R)`) | Stereo output (host-shell M/S width `(y_L, y_R)`) |
 
 ### 2.5 Stereo-Linked Dynamics Imaging (`D_0` VCA & `ParaLRU` Link)
@@ -196,13 +194,12 @@ Autonomous modulators supply learned 2nd-harmonic skewed quadrature oscillators 
 
 | WDW Dry-Tap Mode | Center Dry on Port Out 1 | Wet-Only L/R on Ports Out 2/3 | Host-Shell Applicability |
 | :--- | :--- | :--- | :--- |
-| `PreSpatialCore` | Mid `m_c` of Crossbar + Strips + `T_dense`/`L_modal` (`s_cab` partition) | Coercive `Op-T` `Transport` output `m_w ± alpha*s_w` | Full-rig host chaining (`DirectDry` around wet VM instance) |
-| `DirectDry` | Voltage-normalized Mid `0.5*(x_L + x_R)` input or aligned return | Effect-only VM response relative to direct source | Wet effects or external center rigs in host patchbay |
+| `DirectDry` | `PDC`-aligned voltage-normalized Mid `0.5*(x_L + x_R)` input or aligned return | Pure 2×2 VM stereo wet output `(y_wet,L, y_wet,R)` with host-shell M/S width `alpha` | All WDW rigs and chained preamp-into-wet VM instances (0 internal VM WDW partition state) |
 
-For `PreSpatialCore`, partitioning the non-recirculating core and `s_cab` cabinet $(m_c, s_c)$ from spatial `Transport` contribution $(m_w, s_w)$ with host-shell stereo width $\alpha$ satisfies:
+Routing `DirectDry` cleanly in the outer `HostShellPatchbay` aligns the direct or preamp-return center dry tap to reported VM causal latency `PDC` while the pure 2×2 VM emits stereo wet output $(y_L, y_R)$ scaled by post-VM stereo width $\alpha$:
 
-$$y_L = m_c + m_w + \alpha(s_c + s_w), \qquad y_R = m_c + m_w - \alpha(s_c + s_w)$$
-$$y_{\text{dry}} = m_c, \qquad y_{\text{wet},L} = m_w + \alpha s_w, \qquad y_{\text{wet},R} = m_w - \alpha s_w$$
+$$y_{\mathrm{mid}} = \frac{1}{2}(y_L + y_R), \qquad y_{\mathrm{side}} = \frac{1}{2}(y_L - y_R)$$
+$$y_{\text{dry}} = u_{\text{mid}}[n - D_{\mathrm{os}}], \qquad y_{\text{wet},L} = y_{\mathrm{mid}} + \alpha y_{\mathrm{side}}, \qquad y_{\text{wet},R} = y_{\mathrm{mid}} - \alpha y_{\mathrm{side}}$$
 
 ### 3.2 Host-Shell Parallel-Path Sub-Sample Alignment
 
@@ -230,7 +227,7 @@ $$c_{-1}(\mu) = -0.5\mu(1 - \mu)^2, \quad c_0(\mu) = 1 - 0.5\mu^2(5 - 3\mu), \qu
 
 `r[dsp.router.lr4-crossover]`
 
-SONA v5.0 contains no fixed runtime crossover or discrete hysteretic noise gate inside the pure 2×2 VM. `D_0` front-end sensing (§2.6) computes `(g_vca * x_L, g_vca * x_R)` via the Unified 0-FDIV Log-Knee VCA (-30..+24 dB) and feeds 4-frame `block_vca_gain[0..4]` into the seven-atom strip cascade (`[L -> M -> D -> S] × 4 + L_4`), providing five learned `TPT-SVF` filter layers per strip without hardcoded crossovers.
+SONA v5.0 contains no fixed runtime crossover or discrete hysteretic noise gate inside the pure 2×2 VM. `D_0` front-end sensing (§2.6) computes `(g_vca * x_L, g_vca * x_R)` via the Unified 0-FDIV Log-Knee VCA (-30..+24 dB) and feeds 4-frame `block_vca_gain[0..4]` into the seven-atom strip cascade (`[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]`), providing six learned `TPT-SVF` filter layers per strip without hardcoded crossovers.
 
 Crossbar `anti_zipper_ramp_scale` defaults to 0.25 (exact 4-frame microchunk step `4 / K_ctrl = 0.25` when `K_ctrl = 16` at 44.1/48 kHz) whenever non-finite or at most `1.0e-7`.
 
@@ -245,16 +242,18 @@ Multi-band compression, gating, ducking, and sidechain keying are learned direct
 | Crossbar Kernel | State Allocation | Operational Modes & Physical Roles |
 | :--- | :--- | :--- |
 | `D_0` Front-End Dynamic Atom | 1-pole ballistic/signed-flux state | Stereo-linked `D_0` detector (`stereo_link` in `[0, 1]`, `P -> D` AM/ring-mod, CIC-16 `q_env[0..4]`) + bidirectional Log-Knee VCA `g_vca` |
-| `Op-T` (`tau_eff >= 42.0` CB / `tau_min = 5.0` FB) | Inline `fp16` Quad 0 (512 B, 64 frames) + 512 B hot state + cold ext buffers | Pooled `Node 0/1/2` 4-lane delay/chorus/TZF, convex `M_fb`, bipolar `g_loop`, causal `M_series`, ±64 Hz ramp, 3-phase B-spline, quad AM, shimmer, unitary freeze |
+| `Op-T` (`tau >= 4` Highway Return / `tau_min = 5.0` FB) | Inline `fp16` Quad 0 (512 B, 64 frames) + hot state + cold ext buffers | Unified 1× pooled temporal bus: `[16, 32, 48, 64]` damped reflections + `[1, 2, 3, 4]` quads (`M_fb`, bipolar `g_loop`, `M_series`, ±64 Hz ramp, 3-phase B-spline, quad AM, shimmer, unitary freeze) + `[0, 8, 12, 16]` Schroeder FDN |
 | `Op-P` (`H1` + `T1+` @ `f_{s,core}`) | Native `f_{s,core}` stereo `H1` (128 B) + stereo 5 Hz `T1` DC (24 B) + `T1+` (56 B) + 3-basis (24 B) | <= 0.128° Hilbert quadrature across 20 Hz..Nyquist at native `f_{s,core}`, 1-pole pre-`T1` LPF (`g_trk`), 8-feature `T1+`, decoupled crossbar gates |
 | 4× `Q0.32` Quadrature Phasors | 4-lane `u32` phase + Hermite-5 sin/cos (`[-0.49 * fs, +0.49 * fs]`) | Chorus/rotary LFOs, live `TSYN` tempo lock (`REQ-2.5`), AM/ring-mod carriers (stepped natively at `f_{s,core}`; decoupled `phasor_to_core`) |
 | `Q` (`Op-N[Pre]`, Front-End) | 28 B hot state (`quantize -> ZOH`, zero 64-bit RT ints) | 4-FMA C¹ Hermite staircase quantizer -> wet blend -> decoupled hard-capable `Q0.32` phase-wrap ZOH (`log2_rho_zoh`, `kappa_h`) at `f_{s,vm}` |
 
-On every VM frame at $f_{s,\mathrm{vm}} = f_{s,\mathrm{host}}$, the Top-of-Frame Crossbar executes sequentially before `CoreOversampler` and the seven-atom strip stack. First `D_0` sensing steps on `(x_L, x_R)` to compute `e[0..4]`, `g_vca`, and `block_vca_gain[0..4]`; next `Op-T` reads causal crossbar taps $v_{\mathrm{read}}$ serialized with $\tau_{\mathrm{eff}} \ge 42.0$ at $\tau_{\mathrm{ring,cb}} = \tau_{\mathrm{eff}} - D_{\mathrm{os}} \ge 5.0$ VM frames (`s0 = g_vca * x + op_t_gain * sum_line(opt_to_lr * v_read)`), while self-feedback keeps $\tau_{\min} = 5.0$.
+On every VM frame at $f_{s,\mathrm{vm}} = f_{s,\mathrm{host}}$, the Top-of-Frame Crossbar and Causal Strip-Highway ingress execute sequentially before `CoreOversampler` and the seven-atom strip stack. First `D_0` sensing steps on `(x_L, x_R)` to compute `e[0..4]`, `g_vca`, and `block_vca_gain[0..4]`, followed by optional pre-core Q (`quantize -> ZOH`) yielding host-rate `u_in`.
 
-Crossbar tap vector `cb_v_read` applies memoryless `SO(4)` scattering `Q(theta_eff)` ahead of the stateful per-quad Schroeder all-pass ring, preserving identical crossbar dispersion across pure-crossbar, mixed feedback/wet/freeze, and 384 kHz configurations.
+Next, unified 1× `Op-T` reads causal top-of-frame temporal return $v_T$ at $\tau \ge 4$ host frames (`tau_ring_cb = tau_eff - D_os >= 4.0`, keeping self-feedback at $\tau_{\min} = 5.0$ frames), constrained strictly to tier-causal quads $q \le t(s)$ so 4-frame microchunking preserves 0-ULP `process(1) == process(4)` parity and 0-ULP lower-tier truncation (`REQ-5.6`).
 
-Immediately after that crossbar addition at $f_{s,\mathrm{vm}}$, Q steps quantize -> ZOH on `(s0_L, s0_R)` into core input `u_1x` ahead of CoreOversampler, while native Op-P steps directly at $f_{s,\mathrm{core}}$ on oversampled `(u_c,L, u_c,R)` with `op_p_to_core` and `phasor_to_core` decoupled from Op-T `wet_scale`.
+Top-of-frame return vector $v_T$ applies memoryless `SO(4)` scattering `Q(theta_eff)` ahead of the stateful per-quad Schroeder all-pass ring, preserving identical dispersion across pure-return, mixed feedback/wet/freeze, and 384 kHz configurations.
+
+Upsampling $v_T$ into $f_{s,\mathrm{core}}$ is gated to 0 cycles whenever a strip's `w_in_t == 0`, while `CoreOversampler` upsamples `u_in` into $f_{s,\mathrm{core}}$ and native `Op-P` steps directly at $f_{s,\mathrm{core}}$ with `op_p_to_core` and `phasor_to_core` decoupled from `Op-T` `wet_scale`.
 
 Cold initialization sets the `Op-P` T1+ tracker to `prev_w1_re = 1.0`, `prev_w1_im = 0.0`, `sheet = +1`, `sheet2 = +1`, `prev_valid = false`, and `(prev_re, prev_im) = (1.0, 0.0)`, with D_0 sensing, g_trk LPF, 5 Hz DC blocker, and H1 states zeroed. At control ticks, slot 29 `op_p_phasor_rate_oct` scales each phasor:
 
@@ -274,24 +273,26 @@ Crucially, `op_p_gain`, `op_p_to_core`, and `phasor_to_core` are completely deco
 
 $$u_{g,c}[l] \mathrel{+}= w_{\mathrm{opP}}[g][l] \cdot \big(g_{\mathrm{opP}} \cdot T_1[l]\big) + w_{\mathrm{ph}}[g][l] \cdot \mathrm{car}_c[l], \qquad c \in \lbrace L, R \rbrace, \quad l \in \lbrace 0, 1, 2, 3 \rbrace$$
 
-Sequential execution at $f_{s,\mathrm{vm}}$ first performs Op-T crossbar tap addition `s0_L = g_vca * x_L + op_t_gain * sum_line(opt_to_lr_L[line] * v_read[line])` and `s0_R = g_vca * x_R + op_t_gain * sum_line(opt_to_lr_R[line] * v_read[line])`, passes `(s0_L, s0_R)` through Q (`u_1x`) ahead of CoreOversampler, and then steps native Op-P at $f_{s,\mathrm{core}}$ (Live 2× / Master 4× / 1× bypass).
+Each strip $s$ in tier $t \in \lbrace 0, 1, 2, 3 \rbrace$ enters `L_0` via causal lower-triangular 3-source M/S Strip-Highway ingress combining oversampled host input `u_in` with frozen lower-tier core output `s_core_<t` directly at $f_{s,\mathrm{core}}$ for $t \ge 1$ (Full Strip 1 reads tiers < 1, Pro Strips 2..3 read tiers < 2, and Ultra Strips 4..7 read tiers < 3, chaining up to 16 serial nonlinear stages with 0 extra oversampler crossings).
+
+Top-of-frame upsampled temporal return $v_T$ supplies the third causal ingress source at lag $\tau \ge 4$ host frames from tier-causal `Quad q <= t(s)`, with highway inter-tier and return gains modulated by `stage_targets[10..=11]`.
 
 ---
 
-## 5. Seven-Atom Interleaved SONA Core (`[L -> M -> D -> S] × 4 + L_4`)
+## 5. Seven-Atom Interleaved SONA Core (`[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]`)
 
 `r[dsp.core.matryoshka-cascade]`
 
-The SONA v5.0 core executes strictly nested `[1, 2, 4, 8]` seven-atom `[L -> M -> D -> S] × 4 + L_4` strips (Lite ⊂ Full ⊂ Pro ⊂ Ultra), connecting five `TPT-SVF` layers (`L_0..L_4`) with four interleaved M (static mix), D (ParaLRU dynamics), and S (PolyADAA1 saturator) stages per strip ([op_n_paralru_and_polyadaa.md §3–§4](op_n_paralru_and_polyadaa.md#3-exact-lti-basis-commutativity-theorem-theorem-1)).
+The SONA v5.0 core executes strictly nested `[1, 2, 4, 8]` seven-atom `[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]` strips (Lite ⊂ Full ⊂ Pro ⊂ Ultra), connecting six `TPT-SVF` layers (`L_0..L_5`) and five 4×4 contractive mixers (`M_0..M_4`) with four interleaved D (`ParaLRU` dynamics) and S (`PolyADAA1` saturator) stages per strip ([op_n_paralru_and_polyadaa.md §3–§4](op_n_paralru_and_polyadaa.md#3-exact-lti-basis-commutativity-theorem-theorem-1)).
 
-Runtime strip-major execution advances each active strip across all `4 * M_core` subsamples of a 4-frame micro-chunk (8 in Live 2×, 16 in Master 4×; skipping linear stages via `quad_lin_bypass_mask` on `lin_mix == 1.0`) while holding strip state and split `W_ro_head` accumulators in registers:
+Runtime strip-major execution advances each active strip across all `4 * M_core` subsamples of a 4-frame micro-chunk (8 in Live 2×, 16 in Master 4×; skipping linear stages via `quad_lin_bypass_mask` on `lin_mix == 1.0`) while holding strip state, frozen lower-tier `s_core_<t` accumulators, and `W_ro_head` readout accumulators in registers:
 
-| Tier Profile | Active Strips (`[L -> M -> D -> S] × 4 + L_4`) | `L` (`TPT-SVF`) Stages | Core Rate | Active-Hot L1D / Ceiling |
+| Tier Profile | Active Strips (`[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]`) | Coupled `L` Stages (`TPT-SVF`) | Core Rate | Active-Hot L1D / Ceiling |
 | :--- | :---: | :---: | :---: | :---: |
-| Lite | 1 strip (4 lanes) | 5 stages (20 modes) | Live 2× / Master 4× | 4,032 B (63 CL, 16× = 63.00 KiB <= 64 KiB) |
-| Full | 2 strips (8 lanes) | 10 stages (40 modes) | Live 2× / Master 4× | <= 8,192 B (Core-only multirate to 384 kHz) |
-| Pro | 4 strips (16 lanes) | 20 stages (80 modes) | Live 2× / Master 4× | <= 16,384 B (Core-only multirate to 384 kHz) |
-| Ultra | 8 strips (32 lanes) | 40 stages (160 modes) | Live 2× / Master 4× | <= 32,768 B (Core-only multirate to 384 kHz) |
+| Lite | 1 strip (8 stereo / 4 mono lanes, 28 features) | 6 stages (24 biquads/ch, 8 post-`S_3`) | Live 2× / Master 4× | <= 4,032 B <= 4,608 B (<= 63 CL, 16× <= 63.00 KiB <= 64 KiB) |
+| Full | 2 strips (16 stereo lanes, reads tiers < 1, 56 features) | 12 stages (48 biquads/ch, 16 post-`S_3`) | Live 2× / Master 4× | <= 8,192 B (Core-only multirate to 384 kHz) |
+| Pro | 4 strips (32 stereo lanes, reads tiers < 2, 112 features) | 24 stages (96 biquads/ch, 32 post-`S_3`) | Live 2× / Master 4× | <= 16,384 B (Core-only multirate to 384 kHz) |
+| Ultra | 8 strips (64 stereo lanes, reads tiers < 3, 224 features) | 48 stages (192 biquads/ch, 64 post-`S_3`) | Live 2× / Master 4× | <= 32,768 B (Core-only multirate to 384 kHz) |
 
 Cold init and reset clear deterministic dynamic modulator state (`lfo_phases_q192`, `rate_delta_state`, `env_states`) and any active Master `delta_D_up` ring with skewed unity cosine `q2`, evaluate static GRA dispatch ahead of frame 0, and snap `current_stage_params` directly to `stage_targets`:
 
@@ -318,25 +319,27 @@ Across all four tiers, `CoreOversampler` runs under fixed `f_{s,vm} == f_{s,host
 
 $$H_{\mathrm{decim}}(z) = h_0 z^{-R} + \sum_{k = 1}^{R} h_k \big(z^{-(R-k)} + z^{-(R+k)}\big), \qquad h_0 + 2\sum_{k = 1}^{R} h_k = 1, \qquad R \in \lbrace 23, 31 \rbrace$$
 
-Because perimeter blocks (D_0, Q, L_modal, T_dense, T_sparse_ER, Op-T, and ControlBus) run unconditionally at `f_{s,vm} == f_{s,host}`, crossbar taps maintain `tau_eff = tau_ring_cb + D_os >= 42.0` (`tau_ring_cb >= 5.0` at `D_os = 38`), yielding <= 0.04 dB < 0.06 dB linear active-strip parity across all 8 rates (44.1..384 kHz) and `tier_gain_trim` in `[0.0625, 16.0]`.
+Because perimeter blocks (D_0, pre/post Q, unified 1× Op-T reflections/quads/FDN, `G_di * u_pdc`, and ControlBus) run unconditionally at `f_{s,vm} == f_{s,host}`, top-of-frame `v_T -> Strip` returns maintain $\tau \ge 4$ host frames (with $\tau_{\min} = 5.0$ on self-feedback loops), yielding <= 0.04 dB < 0.06 dB linear active-strip parity across all 8 rates (44.1..384 kHz) and `tier_gain_trim` in `[0.0625, 16.0]`.
 
-Across all tiers, passive `TPT-SVF` with $\Vert\mathbf{A}_{\text{tpt}}\Vert_2 \le 1$, contractive `ParaLRU` satisfying $J_i \in [0, r_{\max}]$, and `PolyADAA1` maintain analytical 0.000000 DC equilibrium (`h_eq == +0.0`), while linear `pre_conv` and `direct_s2` readouts carry ±100.0 (+40 dBFS) unclipped range (`REQ-7.1`).
+Across all tiers, passive `TPT-SVF` (`L_0..L_5`) with $\Vert\mathbf{A}_{\text{tpt}}\Vert_2 \le 1$, contractive `ParaLRU` satisfying $J_i \in [0, r_{\max}]$, and `PolyADAA1` maintain analytical 0.000000 DC equilibrium (`h_eq == +0.0`), while strip `y_strips` and temporal `y_T` readouts carry ±100.0 (+40 dBFS) unclipped range (`REQ-7.1`).
 
 ---
 
-## 6. `T_dense`, Cascaded `T_sparse_ER` & All-Pass-Chained `L_modal`
+## 6. Unified 1× Continuous-Lag Reflections & Coupled Post-`S_3` Modal Tail
 
 `r[dsp.cabinet.fir-kautz-bank]`
 
-The Node 1 linear acoustic stage executes between `CoreOversampler` decimation and the end-of-frame `Op-T` stage. It unifies independent L/R `T_dense` early FIR slices (32, 48, 96, or 128 taps/ch) with 2-basis fp16 voicing morphing, a cascaded sparse early-reflection 2×2 MIMO tap bank (`T_sparse_ER`: 8, 16, 24, or 32 taps across Lite/Full/Pro/Ultra), and the unified All-Pass-Chained `L_modal` biquad bank (8, 16, 24, or 32 biquads with per-bank `onset_delay_samp[4]` and cross-feed `c_cross_fp16[4]`; [op_m_modal_kautz.md §4](op_m_modal_kautz.md#4-all-pass-chained-zdf-tpt-svf-orthonormal-modal-bank-l_modal)).
+Every resonant and modal pole—spanning pre-EQ, tone stacks, wah sweeps, speaker cone breakup, Helmholtz port resonance, output transformer iron, and cabinet voicing switches—executes inside the coupled SIMD/GPU strip `[L -> M]` stages, concluding each strip with the zero-completion-delay post-`S_3` `[L_4 -> M_4 -> L_5]` modal tail (8, 16, 32, or 64 post-`S_3` coupled modal biquads modulated by 16-knob `z_stage`; [op_m_modal_kautz.md §4](op_m_modal_kautz.md#4-coupled-post-s_3-zdf-tpt-svf-orthonormal-modal-tail-l_4---m_4---l_5)).
 
-### 6.1 Contiguous FIR Ring, Polyphase High-SR & Batched Shift
+Downstream of `CoreOversampler` decimation (`y_strips`), the single unified 1× pooled temporal bus `T` evaluates 16, 32, 48, or 64 continuous-lag damped reflection taps (`tau >= 1` host frame = 0.02..85 ms across Lite, Full, Pro, and Ultra) alongside 1 to 4 modulated/feedback quads and 0, 8, 12, or 16 Schroeder FDN stages to emit `y_T` in `y = y_strips + y_T + G_di * u_pdc`.
+
+### 6.1 Contiguous 1× Temporal Reflection Ring & Constant-`O(K)` High-SR Scaling
 
 `r[dsp.cabinet.mirrored-fir-simd]`
 
-Each channel stores one contiguous 1,024-sample linear history ring `[x[n-1], ..., x[n-1024]]` (or cold extension ring), reading `T_dense` early FIR taps, 2-basis morph deltas, cascaded `T_sparse_ER` integer/interpolated delays, and per-bank `onset_delay_samp[4]` lookbacks directly without double-mirroring, and shifting in a single batched block once per 4 frames ([ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)).
+Each channel of the unified 1× temporal bus `T` reads its 16, 32, 48, or 64 continuous-lag damped reflection taps directly from a contiguous power-of-two 1× history ring (`y_strips[n - tau_k]`, $\tau_k \ge 1$ host frame) with 1-pole damped reflection filtering and batched 4-frame cursor updates ([ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)).
 
-When `f_{s,vm} > 48,000` Hz (through 384,000 Hz for `f_{s,vm} == f_{s,host}`), cold load synthesizes native-rate `f_{s,vm}` FIR coefficients via Kaiser-windowed polyphase sinc (`beta = 8.6`) without modifying 48 kHz native taps. Across `44,100 <= f_{s,vm} < 48,000` Hz it uses the 64-tap bounded difference plus Catmull-Rom tail (§9.6), and across all non-48 kHz rates cold setup converts `onset_delay_samp[4]` by `f_{s,vm} / 48_000.0`.
+Because reflection delays serialize in continuous time (48 kHz reference samples rescaled by $1 / \rho_{\mathrm{vm}} = f_{s,\mathrm{vm}} / 48{,}000$ on load), runtime evaluation across 44.1–384 kHz requires strictly constant `O(K)` MACs per host frame (`K` in `{16, 32, 48, 64}`) with zero polyphase tap expansion and zero high-sample-rate hot-cache growth.
 
 ---
 
@@ -346,7 +349,7 @@ When `f_{s,vm} > 48,000` Hz (through 384,000 Hz for `f_{s,vm} == f_{s,host}`), c
 
 | Transport Stage Component (`transport`) | Architectural & Mathematical Specification |
 | :--- | :--- |
-| Inline Ring & Per-Quad Routing | `M = 4 * P_Q` lines (`P_Q` in `{1..4}`) pooled across `Node 0/1/2`, read at Top-of-Frame Crossbar (`tau_eff >= 42.0`, `tau_ring_cb = tau_eff - D_os >= 5.0`, self-FB `tau_min = 5.0`, 4-frame micro-chunks) and written at frame end using 64-frame (512 B) `fp16` inline Quad 0 (`has_ext[0]` if `delay > 56.0` or `req_frames[0] > 64`) plus `QuadCtrlRoute` (`op_t_q[0..16]`) and per-tap Hermite-5 / ±64 Hz ramp attention ([op_t_transport.md §1.1](op_t_transport.md#11-exact-sized-delay-histories-and-branchless-wrap)) |
+| Inline Ring & Per-Quad Routing | `M = 4 * P_Q` lines (`P_Q` in `{1..4}`) inside unified 1× temporal bus `T`, read at Top-of-Frame (`tau >= 4` host frames on tier-causal `v_T -> Strip` returns `Quad q <= t(s)`, self-FB `tau_min = 5.0`, 4-frame micro-chunks) and written at frame end using 64-frame (512 B) `fp16` inline Quad 0 (`has_ext[0]` if `delay > 56.0` or `req_frames[0] > 64`) plus `QuadCtrlRoute` (`op_t_q[0..16]`) and per-tap Hermite-5 / ±64 Hz ramp attention ([op_t_transport.md §1.1](op_t_transport.md#11-exact-sized-delay-histories-and-branchless-wrap)) |
 | Partitioned Schroeder Diffusers | `4 quads × 4 lanes = 16` Schroeder all-pass stages inside passive `SO(4)` `Q(scat_psi)` (`abs(a_diff) <= 0.75`), stepped before tap weight and loop write with `(1 - mu_freeze)` tapering of `allpass_g` and `scat_psi` ([op_t_transport.md §3.1](op_t_transport.md#31-memory-partitioning--rate-aware-capacity)) |
 | Convex `M_fb`, `M_series` & Shimmer | Passive norm-contractive cross-quad feedback matrix `M_fb(alpha, beta)` (`‖M_fb‖₂ <= 1`, convex hull of orthogonal `H_4(1)` and `cos(beta) I_4 + sin(beta) J_{2×2}`), causal `M_series`, `alpha_sum_fb`, quadrature stereo AM (`lfo_rate_ratio_fp16[4]` plus `lfo_lane_src_packed` 48 kHz `ControlBus` LFO binding), and `eta_even` octave shimmer with `V_ceil = 4.0` |
 | Bipolar Loop Limiter & Unitary Freeze | Bipolar feedback slope `g_loop` in `[-0.9990, +0.9990]`, unified `sigma_sat` cubic limiter (`||G_loop|| < 1`), wired 3-phase B-spline modulation, and passive unitary `H_4(1)` `freeze_mix` hold with 0.25 delay slew |
@@ -359,7 +362,7 @@ On each quadrant $u \in [0, 1]$, $P(u) = c_1 u - c_3 u^3 + c_5 u^5$ satisfies $c
 
 Sustained hold transitions captured in training stems ([capture_and_alignment.md §1.3](../training/capture_and_alignment.md#sustain-hold-and-write-enable-transition-capture)) calibrate naturally onto uniformly micro-ramped `ControlBus` slot 16 (`op_t_freeze_mix_delta`), while unobserved actuator ranges or options clamp via non-stop 3-phase auditing ([control_space_audit.md](../training/control_space_audit.md)) with zero dedicated container freeze flags and zero host freeze APIs.
 
-Each quad forms effective recirculation ratio `mu_freeze = clamp(base_freeze_mix[q] + t[16], 0.0, 1.0)` (forced to 1.0 whenever host `QUAD_FLAG_HOST_WRITE_LOCK` bit 2 is set), tapers half_alpha_cubic, lfo_depths, ramp_spans, Schroeder allpass_g, and scat_psi by 1 - mu_freeze, and writes passive blend w_ring = (1 - mu_freeze) * y_dc + mu_freeze * r_win into both fp16 and f32 rings. At mu_freeze >= 1.0 - 1.0e-6, `we_hold_off` holds ring addresses bit-for-bit at 0 ULP with zero re-quantization hiss while Crossbar, strips, `T_dense`/`L_modal`, and non-recirculating readouts continue processing live audio.
+Each quad forms effective recirculation ratio `mu_freeze = clamp(base_freeze_mix[q] + t[16], 0.0, 1.0)` (forced to 1.0 whenever host `QUAD_FLAG_HOST_WRITE_LOCK` bit 2 is set), tapers half_alpha_cubic, lfo_depths, ramp_spans, Schroeder allpass_g, and scat_psi by 1 - mu_freeze, and writes passive blend w_ring = (1 - mu_freeze) * y_dc + mu_freeze * r_win into both fp16 and f32 rings. At mu_freeze >= 1.0 - 1.0e-6, `we_hold_off` holds ring addresses bit-for-bit at 0 ULP with zero re-quantization hiss while strips, 1× T reflections, `G_di * u_pdc`, and non-recirculating readouts continue processing live audio.
 
 ### 7.2 `Transport` Passband-Normalized DC Blocker
 
@@ -405,30 +408,29 @@ Whenever the slewed Givens angle stays stationary (`abs(target_psi - current_psi
 
 `r[dsp.head.direct-register-readout]`
 
-SONA v5.0 accumulates `pre_conv` and `direct_s2` readout sums directly in SIMD registers ([ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)) via split `W_ro_head` (`odd` + `even_lru` additive deltas) inside a strip-major active-hot L1D working set (4,032 B Lite true-hot L1D, 63 CL, 16× = 63.00 KiB <= 64 KiB, zero cold spills):
+SONA v5.0 accumulates 28 strip readout features per strip directly in SIMD registers ([ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)) via `f32` base `W_ro[28]` (224 B/strip) and `W_ro_head[8][2][28]` inside a strip-major active-hot L1D working set (<= 4,032 B <= 4,608 B Lite hot L1D, <= 63 CL, 16× <= 63.00 KiB <= 64 KiB, zero cold spills):
 
-| Tier Profile | SONA Core (`[L -> M -> D -> S] × 4 + L_4`) | `T_dense` + `T_sparse_ER` + `L_modal` | `TransportQuad` (`Op-T`) | Active-Hot L1D / Ceiling |
+| Tier Profile | SONA Core (`[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]`) | Unified 1× `T` Damped Reflections | Unified 1× `TransportQuad` (`Op-T`) | Active-Hot L1D / Ceiling |
 | :--- | :---: | :---: | :---: | :---: |
-| Lite | 1 strip (5 `TPT-SVF` stages / 20 modes) | 32 taps + 8 `T_sparse_ER` + 8 `L_modal` biquads | 1 quad (512 B + 512 B inline) | 4,032 B (63 CL, 16× = 63.00 KiB <= 64 KiB) |
-| Full | 2 strips (10 `TPT-SVF` stages / 40 modes) | 48 taps + 16 `T_sparse_ER` + 16 `L_modal` biquads | 2 quads + `M_fb`/`M_series` + Schroeder | <= 8,192 B (Core-only Live/Master) |
-| Pro | 4 strips (20 `TPT-SVF` stages / 80 modes) | 96 taps + 24 `T_sparse_ER` + 24 `L_modal` biquads | 3 quads + `M_fb`/`M_series` + shimmer | <= 16,384 B (Core-only Live/Master) |
-| Ultra | 8 strips (40 `TPT-SVF` stages / 160 modes) | 128 taps + 32 `T_sparse_ER` + 32 `L_modal` biquads | 4 quads (16 Schroeder stages + freeze) | <= 32,768 B (Core-only Live/Master) |
+| Lite | 1 strip (6 `L` stages / 24 biquads/ch, 28 features) | 16 continuous-lag taps (`O(K)`) | 1 quad (512 B inline, 0 Schroeder) | <= 4,032 B <= 4,608 B (<= 63 CL, 16× <= 63.00 KiB <= 64 KiB) |
+| Full | 2 strips (12 `L` stages / 48 biquads/ch, 56 features) | 32 continuous-lag taps (`O(K)`) | 2 quads + `M_fb`/`M_series` + 8 Schroeder | <= 8,192 B (Core-only Live/Master) |
+| Pro | 4 strips (24 `L` stages / 96 biquads/ch, 112 features) | 48 continuous-lag taps (`O(K)`) | 3 quads + `M_fb`/`M_series` + shimmer + 12 Schroeder | <= 16,384 B (Core-only Live/Master) |
+| Ultra | 8 strips (48 `L` stages / 192 biquads/ch, 224 features) | 64 continuous-lag taps (`O(K)`) | 4 quads (16 Schroeder stages + freeze) | <= 32,768 B (Core-only Live/Master) |
 
 ### 8.1 Canonical Mid/Side Output Head Factorization
 
 `r[dsp.head.mid-side-factorization]`
 
-At load and tier switch, each strip LinearReadout retains exact f32 base readout weights `W_ro` (192 B per strip, preserving collinear readout cancellation precision) paired with cold fp16 `W_ro_head[8][2][24]` modulated by ControlBus v5 `z_head[0..8]` across 4-frame micro-ramps (`alpha_chunk = 0.25`, zero tile rewrites), with SO(4)/SO(8) buyer gauge rotations applied across `z_head` and `W_ro_head`.
+At load and tier switch, each strip LinearReadout retains exact f32 base readout weights `W_ro` (28 × 2 = 56 floats = 224 B per strip, preserving collinear readout cancellation precision) paired with cold fp16 `W_ro_head[8][2][28]` modulated by ControlBus v5 `z_head[0..8]` across 4-frame micro-ramps (`alpha_chunk = 0.25`, zero tile rewrites), with SO(4)/SO(8) buyer gauge rotations applied across `z_head` and `W_ro_head`.
 
-All output spectral tilt, shelving, and phase shaping runs directly through the terminal `L_4` linear ZDF `TPT-SVF` atom of every `[L -> M -> D -> S] × 4 + L_4` strip without any separate post-readout 1-pole filter state, feeding `(pre_conv, direct_s2)` directly into `CoreOversampler` decimation.
+All output spectral tilt, speaker cone breakup, Helmholtz port resonance, and phase shaping runs directly through the coupled zero-delay `[L_4 -> M_4 -> L_5]` ZDF `TPT-SVF` tail of every `[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]` strip (8 LP/BP taps from L_2, 8 LP/BP taps from L_4, and 12 LP/BP/HP taps from L_5) without separate post-core cabinet state, emitting `s_core` at $f_{s,\mathrm{core}}$ and feeding CoreOversampler decimation (`y_strips`).
 
-Following paired horizontal reduction of `pre_conv_acc` and `dir_acc`, those direct `u` and `hp` sums evaluate in unfused IEEE-754 `binary32` (`FP_CONTRACT OFF`).
+Following horizontal reduction across active strips in unfused IEEE-754 `binary32` (`FP_CONTRACT OFF`), `CoreOversampler` decimates `s_core` back to $f_{s,\mathrm{vm}}$ (`y_strips`).
 
-After CoreOversampler HB-FIR decimates `(pre_conv, direct_s2)` back to $f_{s,\mathrm{vm}}$ when active (Live 2× / Master 4×), Node 1 (T_dense + T_sparse_ER + L_modal) evaluates `pre_conv` at $f_{s,\mathrm{vm}}$ to emit `(conv_l, conv_r)` and feeds `x_tank = (direct_s2_l + conv_l, direct_s2_r + conv_r)` into Op-T combining `tank_dry_mix_eff`, per-quad wet outputs scaled by `w_scale`, and slot 31 L/R differential AM gain (`g_stereo,c`):
+At $f_{s,\mathrm{vm}}$, the unified 1× temporal bus T combines 16, 32, 48, or 64 continuous-lag damped reflection outputs $y_{\mathrm{refl},c}$ with per-quad wet outputs $y_{\mathrm{wet},q,c}$ scaled by temporal gain modulation (`stage_targets[22]` and `w_scale`) into $y_{T,c}$, sums `y = y_strips + y_T + G_di * u_pdc` (plus optional post-core pooled Q delta), and applies slot 31 L/R differential AM gain (`g_stereo,c`):
 
-$$g_{\mathrm{dry,eff}} = \mathrm{clamp}\big(\mathrm{tank-dry-mix} + t_{22}, -2.0, +2.0\big), \qquad y_{\mathrm{tank},c} = g_{\mathrm{stereo},c} \left(g_{\mathrm{dry,eff}} x_{\mathrm{tank},c} + w_{\mathrm{scale}} \sum_{q=0}^{P_Q - 1} y_{\mathrm{wet},q,c}\right)$$
-
-Stage-level `tank_dry_mix_fp16` in the Arena 0 Control Plane decodes `0x0000` verbatim as 0.0 and falls back to 1.0 on non-finite values, yielding `y_tank,c` directly before `mono_out` folding.
+$$g_{\mathrm{refl,eff}} = \mathrm{clamp}\big(1.0 + t_{22}, 0.0, 2.0\big), \qquad y_{T,c} = g_{\mathrm{refl,eff}} y_{\mathrm{refl},c} + w_{\mathrm{scale}} \sum_{q=0}^{P_Q - 1} y_{\mathrm{wet},q,c}$$
+$$y_{\mathrm{vm},c}[n] = g_{\mathrm{stereo},c}\Big(y_{\mathrm{strips},c}[n] + y_{T,c}[n] + \big(\mathbf{G}_{\mathrm{di}}\mathbf{u}_{\mathrm{pdc}}[n]\big)_c + \Delta y_{Q,\mathrm{post},c}[n]\Big)$$
 
 ```text
 Tier Crossfade (init/reset: prev = (0.0, 0.0), xfade_rem = 0; tier switch sets xfade_rem = 48; unfused binary32 FP_CONTRACT OFF):
@@ -470,9 +472,9 @@ W_head = [ W_lite           0             0             0           ]
 
 `r[dsp.head.precollapse-and-zerocopy]`
 
-Hot weights and audio states pack contiguously inside the 64-byte-aligned active-hot working set (4,032 B Lite true-hot L1D, 63 CL, with `T_sparse_ER`, control definitions, unified Arena 0 `GRA`, `"TSYN"`, and compact `fp16` `W_ro,0` at the cold tail; 0 B transient heap allocation and zero cold spills; [ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)).
+Hot weights and audio states pack contiguously inside the 64-byte-aligned active-hot working set (<= 4,032 B <= 4,608 B Lite hot L1D, <= 63 CL, with 1× `T` reflection descriptors, control definitions, unified Arena 0 `GRA`, `"TSYN"`, and compact `fp16` `W_ro_head[8][2][28]` at the cold tail; 0 B transient heap allocation and zero cold spills; [ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)).
 
-Strip-major subsample fusion advances each active `[L -> M -> D -> S] × 4 + L_4` strip (skipping linear stages via `quad_lin_bypass_mask` when `lin_mix == 1.0`) across all `4 * M_core` subsamples of a 4-frame micro-chunk while holding strip state, `g_edge[0..8]`, and split `W_ro_head` gains strictly in registers. Across 4-frame micro-ramps (0.25 step at 44.1/48 kHz), only `g_edge[0..8]` and `W_ro_head` scale, eliminating per-frame matrix tile rewrites.
+Strip-major subsample fusion advances each active `[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]` strip (skipping linear stages via `quad_lin_bypass_mask` when `lin_mix == 1.0`) across all `4 * M_core` subsamples of a 4-frame micro-chunk while holding strip state, frozen lower-tier `s_core_<t`, `g_strip[0..8]`, and W_ro_head gains strictly in registers. Across 4-frame micro-ramps (0.25 step at 44.1/48 kHz), only `g_strip[0..8]` and W_ro_head scale, eliminating per-frame matrix tile rewrites.
 
 At every `K_ctrl` control boundary when active (`num_controls > 0`, `tsyn_count > 0`, active modulators, or dirty controls), `ControlBus` v5 evaluates deterministic unified Arena 0 GRA to update all 81 targets with zero static MACs when idle.
 
@@ -484,15 +486,15 @@ Containers anchor parameters at $f_{s,\mathrm{train}} = 48{,}000$ Hz. For host s
 
 `CoreOversampler` wraps `Op-P` (H1, T1+, Q0.32 phasors) and the seven-atom strip core across all four tiers (Live 2× `HB31_LIVE`/`DECIM47_LIVE` at <= 192 kHz or 1× + `SHARP3` above; Master 4× at <= 96 kHz, 2× at 176.4–192 kHz, or 1× + `SHARP3` above), giving `rho_core = 48_000.0 / f_{s,core}`.
 
-### 9.1 Causal Crossbar, Core `TPT-SVF` & `L_modal` Conversion
+### 9.1 Causal Crossbar, Strip `TPT-SVF` & Coupled Modal Conversion
 
 `r[dsp.zoh.op-m-poles]`
 
 $$g_{\text{core}} = \tan\left(\frac{\pi f_c}{f_{s,\text{core}}}\right), \qquad r_c(f_{s,\text{vm}}) = \big(r_{\text{ref},c}\big)^{\rho_{\text{vm}}} \in \big[0.25^{\rho_{\text{vm}}},\ 0.9995^{\rho_{\text{vm}}}\big], \qquad \theta_c(f_{s,\text{vm}}) = \mathrm{clamp}\Big(\rho_{\text{vm}} \theta_c(f_{s,\text{train}}),\ 10^{-4},\ \pi - 10^{-4}\Big)$$
 
-Native `f_{s,core}` `Op-P` (H1, pre-T1 g_trk LPF, T1+, Q0.32 phasors) and strip `L_0..L_4` TPT-SVF prewarp at $f_{s,\mathrm{core}}$, whereas `D_0` sensing (§2.6), Q (`inc_q32` scaled by $48000 / f_{s,\mathrm{vm}}$ + `log2_rho_zoh`), and `L_modal` biquad poles adapt at $f_{s,\mathrm{vm}}$. At 48 kHz 1×, stored parameters run directly; at `K_ctrl` ticks, all blocks retune dynamically with 0-FDIV / 0-libm arithmetic.
+Native $f_{s,\mathrm{core}}$ `Op-P` (H1, pre-T1 `g_trk` LPF, T1+, Q0.32 phasors) and strip `L_0..L_5` TPT-SVF stages (including the coupled post-S_3 `[L_4 -> M_4 -> L_5]` modal tail) prewarp at $f_{s,\mathrm{core}}$, whereas `D_0` sensing (§2.6), pre/post Q (`inc_q32` scaled by $48000 / f_{s,\mathrm{vm}}$ + `log2_rho_zoh`), and unified 1× T reflection damping poles adapt at $f_{s,\mathrm{vm}}$. At 48 kHz 1×, stored parameters run directly; at `K_ctrl` ticks, all blocks retune dynamically with 0-FDIV / 0-libm arithmetic.
 
-All cold setup and ZOH rate conversions across host alignment, `D_0` sensing, `TPT-SVF`, `ParaLRU`, `Q`, `Op-T`, `ro_pole_48k`, `L_modal` poles, and `ControlBus` execute deterministic math-library-free 64-bit and 32-bit routines without FDIV or FSQRT:
+All cold setup and ZOH rate conversions across host alignment, D_0 sensing, strip TPT-SVF, ParaLRU, Q, unified 1× Op-T, `ro_pole_48k`, and ControlBus execute deterministic math-library-free 64-bit and 32-bit routines without FDIV or FSQRT:
 
 ```text
 // Cold-Boundary Math-Library-Free Transcendental Reference (FP_CONTRACT OFF, 0 FDIV, 0 FSQRT)
@@ -577,7 +579,7 @@ For each `ParaLRU` lane at $f_{s,\mathrm{core}}$ with $\beta = 1 - \alpha_{\text
 $$\alpha_{\text{rel}}' = \mathrm{clamp}\big(\alpha_{\text{rel}}^{\rho_{\text{core}}}, 0, r_{\max}\big), \qquad \beta' = \mathrm{clamp}\left(\beta \frac{1 - a_{\text{atk}}^{\rho_{\text{core}}}}{1 - a_{\text{atk}}}, 0, 1\right), \qquad \alpha_{\text{atk}}' = 1 - \beta'$$
 $$\kappa' = \mathrm{clamp}\left(\frac{1 - (1 - \kappa\beta)^{\rho_{\text{core}}}}{\beta'}, 0, 1\right) \ (\beta' > 10^{-12}, \text{ else } \kappa), \qquad R_{\text{ac}}(f_{s,\text{core}}) = \big(R_{\text{ac}}(f_{s,\text{train}})\big)^{\rho_{\text{core}}}$$
 
-Strip `L_0..L_4` `TPT-SVF` stages rescale via tangent prewarping `rescale_tpt_svf_g_zoh` with $g_{\mathrm{core}} = \tan(\pi f_c / f_{s,\mathrm{core}})$, and LinearReadout conditioning adapts `ro_pole_48k` via $\rho_{\mathrm{core}}$. Native `f_{s,core}` `Op-P` adapts its upstream 5 Hz DC blocker and 50 Hz pre-T1 `g_trk` LPF (`1 - exp(-2*pi*50 / f_{s,core})`) directly at $f_{s,\mathrm{core}}$, while T1+ phase-difference features run rate-invariantly across 44.1–384 kHz.
+Strip `L_0..L_5` `TPT-SVF` stages rescale via tangent prewarping `rescale_tpt_svf_g_zoh` with $g_{\mathrm{core}} = \tan(\pi f_c / f_{s,\mathrm{core}})$, and LinearReadout conditioning adapts `ro_pole_48k` via $\rho_{\mathrm{core}}$. Native `f_{s,core}` `Op-P` adapts its upstream 5 Hz DC blocker and 50 Hz pre-T1 `g_trk` LPF (`1 - exp(-2*pi*50 / f_{s,core})`) directly at $f_{s,\mathrm{core}}$, while T1+ phase-difference features run rate-invariantly across 44.1–384 kHz.
 
 ### 9.4 `Op-T` Delays, All-Pass Diffusers, Crossfades & DC Blocker
 
@@ -586,7 +588,7 @@ Strip `L_0..L_4` `TPT-SVF` stages rescale via tangent prewarping `rescale_tpt_sv
 $$\tau_{0,m}^{\text{samples}}(f_{s,\text{vm}}) = \max\left(\tau_{\min},\ \frac{\tau_{0,m}^{\text{samples}}(f_{s,\text{train}})}{\rho_{\text{vm}}}\right), \qquad D_{\text{ap},m}(f_{s,\text{vm}}) = \max\left(1,\ \mathrm{round}\left(\frac{D_{\text{ap},m}(f_{s,\text{train}})}{\rho_{\text{vm}}}\right)\right)$$
 $$L_{\text{xfade}}(f_{s,\text{vm}}) = \max\left(16,\ \mathrm{round}\left(\frac{L_{\text{xfade}}(f_{s,\text{train}})}{\rho_{\text{vm}}}\right)\right), \qquad R_{\text{dc}}(f_{s,\text{vm}}) = \big(R_{\text{dc}}(f_{s,\text{train}})\big)^{\rho_{\text{vm}}}$$
 
-Here `tau_eff >= 42.0` (`tau_ring_cb = tau_eff - D_os >= 5.0`) governs Top-of-Frame crossbar taps (`tau_min = 5.0` on self-feedback Transport micro-chunks, or 4.0 standalone). Fields `ramp_spans_samples`, `lfo_depths_fp16`, and `tank_delay_mod` rescale by `1 / rho_vm` into VM frames, while 48 kHz Schroeder `allpass_delays[4]` scale smoothly across 44.1–384 kHz.
+Here $\tau \ge 4.0$ host frames governs Top-of-Frame `v_T -> Strip` returns (with $\tau_{\min} = 5.0$ on self-feedback Transport micro-chunks, or 4.0 standalone), and continuous-lag 1× T reflections enforce $\tau \ge 1.0$ host frame. Fields `ramp_spans_samples`, `lfo_depths_fp16`, and `tank_delay_mod` rescale by `1 / rho_vm` into VM frames, while 48 kHz Schroeder `allpass_delays[4]` scale smoothly across 44.1–384 kHz.
 
 ### 9.5 Control-Bus Decimation Stride, 4-Frame Micro-Ramp & `TSYN`
 
@@ -599,19 +601,19 @@ Because $K_{\mathrm{ctrl}}$ is a strict multiple of 4 (`K_ctrl = 16` at both 44.
 
 During full-graph VM execution, `ControlBus` v5 (`GRA`) samples `D_0` CIC-16 envelopes `[e_0..e_3]` (§2.6) directly at each `K_ctrl` tick with inertia slew and optional live `TSYN` lock (`inc_q32` when unlocked; exact phase reset/scale when locked), executing with zero static MACs when idle.
 
-### 9.6 `T_dense` FIR, `T_sparse_ER` & `L_modal` Onset Conversion
+### 9.6 Continuous-Lag 1× Temporal Reflection & Standalone Impulse Conversion
 
 `r[dsp.zoh.cabinet-fir-onset]`
 
-`T_dense` FIR, cascaded `T_sparse_ER`, and `L_modal` onset conversion execute at `f_{s,vm}` across three priority rate domains without `q * k` high-rate zero-stuffing:
+Unified 1× `T` continuous-lag damped reflections (`[16, 32, 48, 64]` taps) and standalone impulse-response resampling utilities convert reference 48 kHz lags and taps at `f_{s,vm}` across three priority rate domains without high-rate zero-stuffing:
 
-| Case | Rate Domain (`f_{s,vm}`) | `T_dense`, `T_sparse_ER` & Onset Rule |
+| Case | Rate Domain (`f_{s,vm}`) | 1× Continuous-Lag Reflection & Standalone Impulse Rule |
 | :--- | :--- | :--- |
-| Native 48 kHz | `f_{s,vm} == 48,000 Hz` | Native `fp16`/decoded taps (32/48/96/128), integer `T_sparse_ER` taps, and per-bank `onset_delay_samp[4]` directly ([op_m_modal_kautz.md §4.1](op_m_modal_kautz.md#41-l_modal-architecture--tier-allocation)) |
-| Sub-48 kHz Live | `44,100 <= f_{s,vm} < 48,000 Hz` | 64-tap bounded difference `y_{tap1}[n]` + Case (d) Catmull-Rom tail, interpolated `T_sparse_ER`, and `round(onset_48k / rho_vm)` |
-| High-SR Convolver | `48,000 < f_{s,vm} <= 384,000 Hz` (or non-48k Catmull-Rom fallback) | Cold-load Kaiser-windowed polyphase sinc (`beta = 8.6`) FIR synthesis without zero-stuffing, interpolated `T_sparse_ER`, and `round(onset_48k / rho_vm)` |
+| Native 48 kHz | `f_{s,vm} == 48,000 Hz` | Native continuous reflection lags `tau_48k >= 1.0`, ZOH damping poles, and native standalone taps ([op_m_modal_kautz.md §4.1](op_m_modal_kautz.md#41-coupled-modal-tail-architecture--tier-allocation)) |
+| Sub-48 kHz Live | `44,100 <= f_{s,vm} < 48,000 Hz` | Interpolated reflection lags `tau_48k / rho_vm` (`O(K)` MACs); standalone impulse utilities apply 64-tap bounded difference `y_{tap1}[n]` + Catmull-Rom tail |
+| High-SR Host | `48,000 < f_{s,vm} <= 384,000 Hz` | Interpolated reflection lags `tau_48k / rho_vm` (`O(K)` MACs) + `damp_pole^rho_vm`; standalone impulse utilities apply Kaiser-windowed polyphase sinc (`beta = 8.6`) |
 
-At 44.1–<48 kHz live rates, cold preparation computes $\lambda = (48{,}000 - f_{s,\mathrm{vm}}) / 3{,}900$ and prefix sums $p_0 = t_0$, $p_j = (\sum_{i=0}^j t_i) - 1.0$ over $j = 1 \dots 62$ from `GAIN_BOUNDED_FIRST_TAP_64_BITS[0..64]` (`b_0 * x[n] + b_1 * y_{tap1}[n] + sum_k b_out[k] * x[n-k]`, tap-1 complex error < 0.0177 through 20 kHz), while `[0.0, 0.0, b_2..b_{N-1}, 0.0]` resamples via DC-normalized Catmull-Rom.
+At 44.1–<48 kHz live rates, standalone first-tap bounded-difference conversion computes $\lambda = (48{,}000 - f_{s,\mathrm{vm}}) / 3{,}900$ and prefix sums $p_0 = t_0$, $p_j = (\sum_{i=0}^j t_i) - 1.0$ over $j = 1 \dots 62$ from `GAIN_BOUNDED_FIRST_TAP_64_BITS[0..64]` (`b_0 * x[n] + b_1 * y_{tap1}[n] + sum_k b_out[k] * x[n-k]`, tap-1 complex error < 0.0177 through 20 kHz), while `[0.0, 0.0, b_2..b_{N-1}, 0.0]` resamples via DC-normalized Catmull-Rom.
 
 ```text
 GAIN_BOUNDED_FIRST_TAP_64_BITS[0..64] = [
@@ -628,8 +630,8 @@ GAIN_BOUNDED_FIRST_TAP_64_BITS[0..64] = [
 
 All 64 little-endian words in `GAIN_BOUNDED_FIRST_TAP_64_BITS[0..64]` (ending with `0x386dc990` at index 63) have SHA-256 `befa94d57b6450d5533034cb06c7b4d1b7c96fd738eca0cc6ab35586845250d5` and `f32` accumulator sum `0x3f80_0002`. Difference-coefficient synthesis consumes prefixes 0..63 over indices 0..62, whose leading 63 `u32le` words have SHA-256 `44744b3b9f80f8bc9ff88a98e298485916368b0370ab7153d8d0fda0c4cca4e4`.
 
-In high-SR regimes where $48{,}000 < f_{s,\mathrm{vm}} \le 384{,}000$ Hz (`f_{s,vm} == f_{s,host}`), cold load synthesizes native-rate taps via Kaiser-windowed polyphase sinc interpolation with $\beta = 8.6$ over native 48 kHz impulse taps `b[0..N_48k]` up to 1,024 history slots:
+In standalone high-SR impulse utilities where $48{,}000 < f_{s,\mathrm{vm}} \le 384{,}000$ Hz (`f_{s,vm} == f_{s,host}`), cold preparation synthesizes native-rate taps via Kaiser-windowed polyphase sinc interpolation with $\beta = 8.6$ over native 48 kHz impulse taps `b[0..N_48k]` up to 1,024 history slots:
 
 $$b_{\mathrm{out}}[n] = m_{\mathrm{dc}} \cdot \rho_{\mathrm{vm}} \sum_{m=0}^{N_{48\mathrm{k}}-1} b_{48\mathrm{k}}[m] \mathrm{sinc}(n \rho_{\mathrm{vm}} - m) w_{\beta}(n \rho_{\mathrm{vm}} - m)$$
 
-Sub-sample `T_sparse_ER` taps and per-bank `L_modal` `onset_delay_samp[4]` scale smoothly via $\tau_{\mathrm{eff}} = \tau_{48\mathrm{k}} / \rho_{\mathrm{vm}}$ (`round(onset_48k / rho_vm)`), while non-48 kHz Catmull-Rom rescaling keeps exact DC sum preservation (`|S_out| > 1e-9`) and Case (b) bounds 44.1–<48 kHz tap-1 error under 0.0177 across 20 Hz..20 kHz.
+Continuous-lag 1× `T` reflection taps (`[16, 32, 48, 64]`) scale smoothly via $\tau_{\mathrm{eff}} = \max(1.0, \tau_{48\mathrm{k}} / \rho_{\mathrm{vm}})$ in constant `O(K)` runtime MACs across 44.1..384 kHz, while non-48 kHz standalone Catmull-Rom rescaling keeps exact DC sum preservation (`|S_out| > 1e-9`) and bounds 44.1–<48 kHz tap-1 error under 0.0177 across 20 Hz..20 kHz.
