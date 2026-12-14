@@ -383,6 +383,8 @@ Control latch decoding evaluates per-stage SVF frequency scaling `g_scale[s]` (`
 
 Dynamic output projection drives all 81 wire target rows padded to 84 SIMD floats (`dyn_rows <= 81`, skipping trailing inactive rows): `stage_targets` (rows 0..32), `slot31_r` (row 32), `z_stage` (rows 33..49), `z_head_dyn` (rows 49..57), `g_strip` (rows 57..65, enabling harmonic tremolo and row-partitioned tier unlocking), and `op_t_q` (rows 65..81, enabling dynamic per-quad delay/feedback/damping modulation) with zero-MAC skip on inactive mask bits.
 
+During progressive tier boosting (`t = 0 -> 1 -> 2 -> 3`), tier `t = 0` preserves full-rank orthogonal `z_stage[0..16]` and `z_head[0..8]` control directions across unused channels and locks the Arena 0 GRA trunk alongside Lite-read output rows. Each upper tier `t >= 1` unlocks only its tier-exclusive linear readout rows—`g_strip` for tier-t strips and `op_t_q[4t..4t+4]` for Quad t under `O(P + M)` convex-hull BIBO in under 5 µs—preserving 0-ULP lower-tier invariance (REQ-5.6).
+
 ---
 
 ### 3.2 Division-Free Linear Micro-Ramping
