@@ -148,7 +148,7 @@ Every chunk payload must also satisfy matching CRC-32C and SHA-256 digests over 
 | `DNWB` | 28..36 | 8 | `u64le` | `payload_byte_len`: `<= MAX_DNWB_PAYLOAD_BYTES` = 64 MiB (67,108,864 B); followed by request (`u16le stem_id_len \|\| stem_id \|\| f32le[ctrl] \|\| u8[sw] \|\| f32le[ch*frames] \|\| opt. (u16le traj_count \|\| f32le[traj_count*frames]) \|\| opt. u64le[2] hold_window`) or response (`u16le stem_id_len \|\| stem_id \|\| f32le[out_ch*frames] \|\| internal_nodes`) |
 | `DNWB` | 36..64 | 28 | `u8[28]` | `reserved`: All `0x00` |
 | `DNPR` (256 B) | 0..64 | 64 | `16 × u32le` | Words 0..16: `w[0..7]` (`w[0] seq` odd=writing/even=consistent, `w[1] status\|phase<<8\|tier<<16\|permille<<20`, `w[2] step\|total<<16`, `w[3] stg_step\|stg_total<<16`, `w[4] best_loss f32`, `w[5] phase_lock_db / dyn_env_db f32`, `w[6] clamped_ctrls\|vis<<16`), `w[7..11] tier_phase_lock_db[4]` (per-tier `PhaseLock_dB` / `Dyn_env`), `w[11..15] tier_ltas_db[4]` (per-tier ERB `LTAS_max`), `w[15] = PROGRESS_MAGIC_DNPR = 0x444E_5052` |
-| `DNPR` | 64..256 | 192 | `48 × u32le` | Words 16..64: 16..32 `target_wave_i8[64]`, 32..48 `model_wave_i8[64]`, 48..56 `ltas_error_q20_i8[32]` (0.05 dB/step via `b_erb(i)` from 36 ERB bands, ±6.35 dB), 56..64 `modal_poles_q8[16]` (`16 × (r_u8, f_u8)` from `L_modal` top-16 poles) |
+| `DNPR` | 64..256 | 192 | `48 × u32le` | Words 16..64: 16..32 `target_wave_i8[64]`, 32..48 `model_wave_i8[64]`, 48..56 `ltas_error_q20_i8[32]` (0.05 dB/step via `b_erb(i)` from 36 ERB bands, ±6.35 dB), 56..64 `modal_poles_q8[16]` (`16 × (r_u8, f_u8)` exported from highest-Q active strip `L` stages) |
 | WAV `RIFF` | 0..12 | 12 | `4+u32le+4` | `"RIFF" \|\| riff_size u32le (>= 4, <= len-8) \|\| "WAVE"`, followed by even-padded `(id[4], len u32le, body[len], opt pad0)` chunks |
 | WAV `fmt ` | 0..16+ | >= 16 | LE fields | `audio_format` (1 = PCM, 3 = IEEE Float, `0xFFFE` = `WAVE_FORMAT_EXTENSIBLE` >= 40 B, `cbSize >= 22`), `channels >= 1`, `sample_rate_hz >= 1`, `avg_bytes_per_sec == sample_rate_hz * block_align`, `block_align == channels * container_bytes`, `bits_per_sample`: Int12 (2 B via `0xFFFE`), Int16 (2 B), Int24 (3 B), Int32 (4 B), Float32 (4 B, `SubFormat` 1/3 + `KSDATAFORMAT_SUBTYPE_TAIL`) |
 | WAV `data` | 0..8+ | `4+u32le+N` | PCM/`f32le` | Must follow `fmt ` chunk; finite Float32, exact multiple of `channels * container_bytes` bytes |
@@ -157,7 +157,7 @@ Inside `DNPR` telemetry words 48..64, `ltas_error_q20_i8[32]` (bytes 192..224) p
 
 Each slot i in 0..32 maps deterministically from the 36 Glasberg–Moore ERBlet bands (0..36 across `[20 Hz, min(20,000 Hz, 0.48 f_s)]`) via integer nearest-index projection `b_erb(i) = floor((i * 35 + 15) / 31)`, spanning endpoints 0..35 monotonically and aligning 1:1 with the UI's four EQ display groups (0..8 Bass, 8..18 Mids, 18..26 Presence, 26..32 Air).
 
-Words 56..64 (bytes 224..256) encode `modal_poles_q8[16]` mapped from `L_modal`'s top-16 `(r_u8, f_u8)` biquad poles where `r_u8 = round(clamp((r - 0.5) / 0.5, 0, 1) * 255)` and `f_u8 = round(clamp(ln(clamp(theta * sr / (2 * pi), 20, 20000) / 20) / ln(1000), 0, 1) * 255)`.
+Words 56..64 (bytes 224..256) encode `modal_poles_q8[16]` exported directly from the top-16 highest-Q (lowest damping `k`) active strip `L_0..L_5` stages as `(r_u8, f_u8)` biquad poles where `r_u8 = round(clamp((r - 0.5) / 0.5, 0, 1) * 255)` and `f_u8 = round(clamp(ln(clamp(fc_hz, 20, 20000) / 20) / ln(1000), 0, 1) * 255)`.
 
 ### 1.2 RFC 8785 JCS Project Manifest
 
@@ -267,7 +267,7 @@ Immediately after the trajectory windows, `spectral_summary_4096` (`[704..4,800)
 
 `r[container.proj.stat-uplo-u]`
 
-The `STAT` chunk (`chunk_id = 0`) stores cached StarCenter SONA v5.0 trajectories paired with fixed nested tier dimensions (26 / 50 / 98 / 194 active columns inside the 256-column ceiling, zero capture-time resizing) as tier-ordered column-major upper-triangular (`uplo = 'U'`) IEEE-754 float64 VarPro sufficient statistics (Lite ⊂ Full ⊂ Pro ⊂ Ultra, REQ-5.3):
+The `STAT` chunk (`chunk_id = 0`) stores cached StarCenter SONA v5.0 trajectories paired with fixed nested tier dimensions (30 / 58 / 114 / 226 active columns = `28 * strips + 2` `G_di` inside the 64 / 128 / 192 / 256 tier block dimensions and 256-column ceiling, zero capture-time resizing) as tier-ordered column-major upper-triangular (`uplo = 'U'`) IEEE-754 float64 VarPro sufficient statistics (Lite ⊂ Full ⊂ Pro ⊂ Ultra, REQ-5.3):
 $$\mathrm{idx}(i, j) = i + \frac{j(j + 1)}{2}, \qquad 0 \le i \le j < D_T$$
 
 Block-Triangular Residual `STAT` solves each tier block sequentially against locked lower-tier weights via $\mathbf{G}_{tt}\mathbf{w}_t^* = \mathbf{c}_t - \sum_{j < t}\mathbf{G}_{tj}\mathbf{w}_j^*$ in < 0.2 ms with zero WAV re-scanning and zero lower-tier byte mutation.
