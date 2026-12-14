@@ -16,6 +16,8 @@
 
 #![forbid(unsafe_code)]
 
+mod highway_causal_and_mode_switch;
+
 use zerocopy::FromZeros;
 use zerocopy::byteorder::little_endian::{F32, U16, U32};
 

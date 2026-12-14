@@ -30,18 +30,21 @@ pub(super) fn eval_tier_causal_vt_1x<B: GraphBackend>(
     slab: &SonaHotSlab<'_, B>,
     reads: &[QuadTopRead; TRANSPORT_MAX_QUADS],
 ) -> [[f32; 2]; 4] {
-    if slab.lite.vt_tier_active_mask == 0 {
+    let vt_mask = slab.lite.vt_tier_active_mask;
+    if vt_mask == 0 {
         return [[0.0; 2]; 4];
     }
     let op_t_gain = fp16_to_f32(slab.lite.op_t_gain_fp16);
     if op_t_gain == 0.0 {
         return [[0.0; 2]; 4];
     }
-    let active_q = slab.cold().active_transport_quads.min(TRANSPORT_MAX_QUADS);
+    let max_vt_q = ((8 - vt_mask.leading_zeros()) as usize)
+        .min(slab.cold().active_transport_quads)
+        .min(TRANSPORT_MAX_QUADS);
     let mut out = [[0.0_f32; 2]; 4];
     let mut cum_l = 0.0_f32;
     let mut cum_r = 0.0_f32;
-    for q in 0..active_q {
+    for q in 0..max_vt_q {
         let base = q * 4;
         for l in 0..4 {
             let v = reads[q].cb_v_read[l];
@@ -64,17 +67,20 @@ pub(super) fn eval_tier_causal_vt_1x_chunk4<B: GraphBackend>(
     slab: &SonaHotSlab<'_, B>,
     reads_4: &[[QuadTopRead; TRANSPORT_MAX_QUADS]; 4],
 ) -> [[[f32; 2]; 4]; 4] {
-    if slab.lite.vt_tier_active_mask == 0 {
+    let vt_mask = slab.lite.vt_tier_active_mask;
+    if vt_mask == 0 {
         return [[[0.0; 2]; 4]; 4];
     }
     let op_t_gain = fp16_to_f32(slab.lite.op_t_gain_fp16);
     if op_t_gain == 0.0 {
         return [[[0.0; 2]; 4]; 4];
     }
-    let active_q = slab.cold().active_transport_quads.min(TRANSPORT_MAX_QUADS);
+    let max_vt_q = ((8 - vt_mask.leading_zeros()) as usize)
+        .min(slab.cold().active_transport_quads)
+        .min(TRANSPORT_MAX_QUADS);
     let mut wl = [[0.0_f32; 4]; TRANSPORT_MAX_QUADS];
     let mut wr = [[0.0_f32; 4]; TRANSPORT_MAX_QUADS];
-    for q in 0..active_q {
+    for q in 0..max_vt_q {
         let base = q * 4;
         let p0 = slab.opt_to_lr_fp16(base);
         let p1 = slab.opt_to_lr_fp16(base + 1);
@@ -87,7 +93,7 @@ pub(super) fn eval_tier_causal_vt_1x_chunk4<B: GraphBackend>(
     for f in 0..4 {
         let mut cum_l = 0.0_f32;
         let mut cum_r = 0.0_f32;
-        for q in 0..active_q {
+        for q in 0..max_vt_q {
             let v = &reads_4[f][q].cb_v_read;
             for l in 0..4 {
                 cum_l += v[l] * wl[q][l];

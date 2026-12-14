@@ -55,6 +55,7 @@ use super::layout::{
 };
 use super::strip_hot::{AtomicStripStateHot, hydrate_strip_from_wire};
 
+use lifecycle::sync_transport_crossbar_latency_masks;
 pub use lifecycle::{
     reset_to_dc_equilibrium, retime_sample_rate, set_offline_bounce, set_op_t_write_enable,
     set_quad_write_enable, set_render_mode, switch_tier,
@@ -399,85 +400,6 @@ fn populate_v5_arenas_into_slab<B: GraphBackend>(
     slab.refresh_modal_poles_q8();
 
     Ok(())
-}
-
-/// Synchronizes per-quad `v_T` crossbar tap masks, `quad_vt_causal_mask`, `vt_tier_active_mask`
-/// (`0` cycles upsampling `v_T` when `w_vt == 0`), and `D_os` latency subtraction.
-pub(super) fn sync_transport_crossbar_latency_masks<B: GraphBackend>(
-    slab: &mut SonaHotSlab<'_, B>,
-    tier: Tier,
-    zoh: &ZohRateContext,
-) {
-    let active_q = banks_for_tier(tier).min(TRANSPORT_MAX_QUADS);
-    let d_os = zoh.os_latency_samples as f32;
-    let op_t_nonzero = (slab.lite.op_t_gain_fp16 & 0x7FFF) != 0;
-    let mut cb_masks = [0_u8; TRANSPORT_MAX_QUADS];
-    let mut has_wet_taps = [false; TRANSPORT_MAX_QUADS];
-    let mut quad_vt_causal_mask = 0_u8;
-
-    for q in 0..active_q {
-        let mut mask = 0_u8;
-        for k in 0..4 {
-            let [wl, wr] = slab.opt_to_lr_fp16(q * 4 + k);
-            if (wl & 0x7FFF) != 0 || (wr & 0x7FFF) != 0 {
-                mask |= 1 << k;
-            }
-        }
-        cb_masks[q] = mask;
-        if op_t_nonzero && mask != 0 {
-            quad_vt_causal_mask |= 1 << q;
-        }
-        let q_hot = slab.transport_quad_hot(q);
-        has_wet_taps[q] = q_hot.wet_tap_l_fp16.iter().any(|&w| (w & 0x7FFF) != 0)
-            || q_hot.wet_tap_r_fp16.iter().any(|&w| (w & 0x7FFF) != 0);
-    }
-
-    let mut vt_tier_active_mask = 0_u8;
-    for t in 0..active_q {
-        let tier_strip_range = match t {
-            0 => 0..1,
-            1 => 1..2,
-            2 => 2..4,
-            _ => 4..8,
-        };
-        let tier_reads_vt = tier_strip_range
-            .into_iter()
-            .any(|s| slab.strip_params(s).vt_active != 0);
-        let prefix_quads_export = (quad_vt_causal_mask & ((1_u8 << (t + 1)) - 1)) != 0;
-        if tier_reads_vt && prefix_quads_export {
-            vt_tier_active_mask |= 1 << t;
-        }
-    }
-    slab.lite.quad_vt_causal_mask = quad_vt_causal_mask;
-    slab.lite.vt_tier_active_mask = vt_tier_active_mask;
-
-    let cold = slab.cold_mut();
-    for q in 0..active_q {
-        let mut series_out = false;
-        for dst in (q + 1)..active_q {
-            if cold.transport_quad_meta[dst].m_series_row[q].abs() > 0.0 {
-                series_out = true;
-            }
-        }
-        let has_wet_or_series =
-            has_wet_taps[q] || series_out || cold.transport_quad_meta[q].alpha_sum_fb.abs() > 0.0;
-        let mask = cb_masks[q];
-        let mut d_os_tap = [0.0_f32; 4];
-        for (k, dst_d) in d_os_tap.iter_mut().enumerate() {
-            if (mask & (1 << k)) != 0 {
-                *dst_d = d_os;
-            }
-        }
-        cold.transport_quad_meta[q].cb_tap_mask = mask;
-        cold.transport_quad_meta[q].d_os = d_os;
-        cold.transport_quad_meta[q].d_os_tap = d_os_tap;
-        cold.transport_quad_meta[q].has_wet_or_series_out = has_wet_or_series;
-
-        cold.transport_quad_eff[q].cb_tap_mask = mask;
-        cold.transport_quad_eff[q].d_os = d_os;
-        cold.transport_quad_eff[q].d_os_tap = d_os_tap;
-        cold.transport_quad_eff[q].has_wet_or_series_out = has_wet_or_series;
-    }
 }
 
 fn validate_and_hydrate_transport_quads<B: GraphBackend>(

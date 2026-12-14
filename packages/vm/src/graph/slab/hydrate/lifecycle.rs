@@ -28,7 +28,7 @@ use crate::graph::transport::{
 use crate::graph::zoh::ZohRateContext;
 use crate::types::{Tier, VmError};
 
-use super::super::ctrl_latch::latch_immediate_at_init_or_reset;
+use super::super::ctrl_latch::{hoist_core_quads_and_readouts, latch_immediate_at_init_or_reset};
 use super::super::hot_tiers::MAX_T_REFL_BANKS;
 use super::super::layout::{
     FLAG_OS2X, FLAG_REFL_EXT_RING, FLAG_XFADE_ACTIVE, SonaHotSlab, TIER_SWITCH_XFADE_SAMPLES,
@@ -36,7 +36,6 @@ use super::super::layout::{
 use super::super::strip_hot::{AtomicStripStateHot, retime_strip_core_rate};
 use super::{
     banks_for_tier, hydrate_d0_front_from_wire, refl_wires_need_ext_ring, strips_for_tier,
-    sync_transport_crossbar_latency_masks,
 };
 
 pub(super) fn setup_phasor_increments_with_mod<B: GraphBackend>(
@@ -367,8 +366,118 @@ pub fn set_render_mode<B: GraphBackend>(
 
     setup_phasor_increments_with_mod(slab, &zoh, slot29);
     sync_transport_crossbar_latency_masks(slab, tier, &zoh);
+    hoist_core_quads_and_readouts(slab);
     slab.refresh_modal_poles_q8();
     Ok(())
+}
+
+/// Synchronizes per-quad `v_T` crossbar tap masks, tier-causal `quad_vt_causal_mask` (gated on
+/// active `v_T -> Strip` readers in `q..active_q` and propagated backward across `M_series` and
+/// `alpha_sum_fb`), `vt_tier_active_mask` (`0` cycles upsampling `v_T` when `w_vt == 0`), and
+/// `D_os` latency subtraction (`ref[dsp.crossbar.top-of-frame]`, `ref[dsp.op-t.routing.per-quad-and-series]`).
+pub(super) fn sync_transport_crossbar_latency_masks<B: GraphBackend>(
+    slab: &mut SonaHotSlab<'_, B>,
+    tier: Tier,
+    zoh: &ZohRateContext,
+) {
+    let active_q = banks_for_tier(tier).min(TRANSPORT_MAX_QUADS);
+    let d_os = zoh.os_latency_samples as f32;
+    let op_t_nonzero = (slab.lite.op_t_gain_fp16 & 0x7FFF) != 0;
+
+    let mut tier_reads_vt = [false; TRANSPORT_MAX_QUADS];
+    for (t, dst) in tier_reads_vt.iter_mut().enumerate().take(active_q) {
+        let tier_strip_range = match t {
+            0 => 0..1,
+            1 => 1..2,
+            2 => 2..4,
+            _ => 4..8,
+        };
+        *dst = tier_strip_range
+            .into_iter()
+            .any(|s| slab.strip_params(s).vt_active != 0);
+    }
+
+    let mut cb_masks = [0_u8; TRANSPORT_MAX_QUADS];
+    let mut has_wet_taps = [false; TRANSPORT_MAX_QUADS];
+    let mut direct_vt_export_mask = 0_u8;
+
+    for q in 0..active_q {
+        let mut raw_mask = 0_u8;
+        for k in 0..4 {
+            let [wl, wr] = slab.opt_to_lr_fp16(q * 4 + k);
+            if (wl & 0x7FFF) != 0 || (wr & 0x7FFF) != 0 {
+                raw_mask |= 1 << k;
+            }
+        }
+        let has_vt_reader = tier_reads_vt[q..active_q].iter().any(|&r| r);
+        let active_cb_mask = if op_t_nonzero && raw_mask != 0 && has_vt_reader {
+            raw_mask
+        } else {
+            0
+        };
+        cb_masks[q] = active_cb_mask;
+        if active_cb_mask != 0 {
+            direct_vt_export_mask |= 1 << q;
+        }
+        let q_hot = slab.transport_quad_hot(q);
+        has_wet_taps[q] = q_hot.wet_tap_l_fp16.iter().any(|&w| (w & 0x7FFF) != 0)
+            || q_hot.wet_tap_r_fp16.iter().any(|&w| (w & 0x7FFF) != 0);
+    }
+
+    let mut vt_tier_active_mask = 0_u8;
+    for (t, &reads_vt) in tier_reads_vt.iter().enumerate().take(active_q) {
+        let prefix_quads_export = (direct_vt_export_mask & ((1_u8 << (t + 1)) - 1)) != 0;
+        if reads_vt && prefix_quads_export {
+            vt_tier_active_mask |= 1 << t;
+        }
+    }
+
+    let mut quad_vt_causal_mask = direct_vt_export_mask;
+    {
+        let cold = slab.cold();
+        for q in (1..active_q).rev() {
+            if (quad_vt_causal_mask & (1 << q)) != 0 {
+                let meta_q = &cold.transport_quad_meta[q];
+                let uses_prefix_sum = meta_q.alpha_sum_fb.abs() > 0.0;
+                for src in 0..q {
+                    if uses_prefix_sum || meta_q.m_series_row[src].abs() > 0.0 {
+                        quad_vt_causal_mask |= 1 << src;
+                    }
+                }
+            }
+        }
+    }
+
+    slab.lite.quad_vt_causal_mask = quad_vt_causal_mask;
+    slab.lite.vt_tier_active_mask = vt_tier_active_mask;
+
+    let cold = slab.cold_mut();
+    for q in 0..active_q {
+        let mut series_out = false;
+        for dst in (q + 1)..active_q {
+            if cold.transport_quad_meta[dst].m_series_row[q].abs() > 0.0 {
+                series_out = true;
+            }
+        }
+        let has_wet_or_series =
+            has_wet_taps[q] || series_out || cold.transport_quad_meta[q].alpha_sum_fb.abs() > 0.0;
+        let mask = cb_masks[q];
+        let mut d_os_tap = [0.0_f32; 4];
+        for (k, dst_d) in d_os_tap.iter_mut().enumerate() {
+            if (mask & (1 << k)) != 0 {
+                *dst_d = d_os;
+            }
+        }
+        cold.transport_quad_meta[q].cb_tap_mask = mask;
+        cold.transport_quad_meta[q].d_os = d_os;
+        cold.transport_quad_meta[q].d_os_tap = d_os_tap;
+        cold.transport_quad_meta[q].has_wet_or_series_out = has_wet_or_series;
+
+        cold.transport_quad_eff[q].cb_tap_mask = mask;
+        cold.transport_quad_eff[q].d_os = d_os;
+        cold.transport_quad_eff[q].d_os_tap = d_os_tap;
+        cold.transport_quad_eff[q].has_wet_or_series_out = has_wet_or_series;
+    }
 }
 
 /// Restores deterministic resting zero equilibrium across every strip, `1x` `T` reflections and
