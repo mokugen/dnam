@@ -480,7 +480,7 @@ mod tests {
         (proj, init_dnam)
     }
 
-    fn build_linear_readout_model_bin(initial_gain: f64) -> Vec<u8> {
+    fn build_strip0_readout_model_bin(initial_gain: f64) -> Vec<u8> {
         let mut model = dnam_train::SonaV5ModelF64::new(48_000.0);
         model.header_flags &= !dnam_vm::bin::DNBN_FLAG_STEREO_OUT;
         model.header_flags |= dnam_vm::bin::DNBN_FLAG_SINGLE_INPUT;
@@ -501,7 +501,7 @@ mod tests {
         assert!(run_live_null_test_and_autopatch(&empty_proj, &mut tgt_silent, -10.0).is_err());
 
         // Silent model + silent target yields -120 dB UATT phase_lock_db <= -10 dB -> skips autopatch.
-        let silent_dbin = build_linear_readout_model_bin(0.0);
+        let silent_dbin = build_strip0_readout_model_bin(0.0);
         let mut m_silent = DnamProjManifest::default_reference();
         m_silent.base.io_config.output_mode = "mono".into();
         m_silent.rig_routing.sample_rate_device_hz = 44_100;
@@ -543,7 +543,7 @@ mod tests {
         };
 
         // 1. Coherent linear-readout drift (0.45x -> 0.72x) improves phase_lock_db, tone_ltas_db, and dyn_env_db -> applies.
-        let linear_dbin = build_linear_readout_model_bin(0.45);
+        let linear_dbin = build_strip0_readout_model_bin(0.45);
         let (proj_lin, _) = build_star_proj_fixture(linear_dbin, Some(fp), [-20.0; 4], false);
         let mut tgt = ScaledLinearTarget(0.72);
         let (_, _, rep) = run_live_null_test_and_autopatch(&proj_lin, &mut tgt, -120.0).unwrap();

@@ -238,7 +238,7 @@ pub fn resolve_proj_stat_stems_zero_wav(
 
 /// Re-solves unified Arena 0 `ControlBusV5Wire` directly from cached `"GRAS"` Vault chunks under
 /// updated `(enabled, weight)` overrides in `< 10 ms` with **zero WAV access** and **0-ULP**
-/// invariance on all nonlinear strip, `T_dense`, `L_modal`, `T_sparse_ER`, and `Op-T` arenas
+/// invariance on all nonlinear strip, `1x` `T` reflection, and `Op-T` arenas
 /// (`REQ-5.3`, `ref[train.resume.two-tier-execution]`, `ref[container.proj.stat-uplo-u]`).
 pub fn resolve_proj_gras_zero_wav(
     gras_chunks: &[(&[u8], bool, f64)],

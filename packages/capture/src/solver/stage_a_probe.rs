@@ -58,7 +58,7 @@ pub struct StageAPhysicsSeed {
     /// Extracted data-driven scalar physics hint.
     pub hint: Pass1PhysicsHint,
     /// Count of active `Strip 0` post-clip `[L_4 -> M_4 -> L_5]` modal biquads seeded (`0..=8`).
-    pub active_l_modal_count: usize,
+    pub active_post_modal_count: usize,
 }
 
 /// Configuration for Stage A physics probing & anchor seeding (`ref[train.pipeline.physics-probe]`).
@@ -122,7 +122,7 @@ fn map_stage_err(err: impl core::fmt::Display) -> DnamError {
 /// Returns `true` if `dnam_bin` parses as a validated `SONA v5.0` `.dnam-bin` with non-default
 /// learned backbone parameters (distinct from zero buffers or resting identity templates).
 #[must_use]
-pub fn has_populated_v3_backbone(dnam_bin: &[u8]) -> bool {
+pub fn has_populated_v5_backbone(dnam_bin: &[u8]) -> bool {
     let Ok(view) = DnamBinView::parse(dnam_bin) else {
         return false;
     };
@@ -440,11 +440,11 @@ pub fn run_stage_a_physics_probe_with_result(
         48_000.0
     };
 
-    if config.preserve_existing_backbone && has_populated_v3_backbone(dnam_bin) {
+    if config.preserve_existing_backbone && has_populated_v5_backbone(dnam_bin) {
         let model =
             decode_dnam_bin_to_v5_model(dnam_bin).unwrap_or_else(|_| SonaV5ModelF64::new(sr_hz));
         let fir_e = reflection_tap_energy(&model);
-        let active_l_modal = count_active_post_modal_biquads(&model);
+        let active_post_modal = count_active_post_modal_biquads(&model);
         let warn = check_rail_warning(dnam_bin, "preserved backbone");
         return (
             StageAReport {
@@ -452,7 +452,7 @@ pub fn run_stage_a_physics_probe_with_result(
                 preserved_backbone: true,
                 crossover_hz,
                 early_fir_energy: fir_e,
-                kautz_poles_lifted: active_l_modal,
+                kautz_poles_lifted: active_post_modal,
                 phase2_rail_warning: warn,
             },
             None,
@@ -462,7 +462,7 @@ pub fn run_stage_a_physics_probe_with_result(
     let hint = pass1_hint_from_manifest(manifest);
     let n_fit = dry_lr.len().min(wet_lr.len());
     let mut model = SonaV5ModelF64::new(sr_hz);
-    let mut active_l_modal = 0_usize;
+    let mut active_post_modal = 0_usize;
 
     if n_fit >= 64 {
         let in_l: Vec<f64> = dry_lr[..n_fit].iter().map(|lr| f64::from(lr[0])).collect();
@@ -485,7 +485,7 @@ pub fn run_stage_a_physics_probe_with_result(
         )
         .ok();
         if vf_fit.is_some() {
-            active_l_modal = count_active_post_modal_biquads(&model);
+            active_post_modal = count_active_post_modal_biquads(&model);
         }
         let _tpq_rep = seed_stage_a_tpq_from_audio(
             &mut model,
@@ -504,15 +504,15 @@ pub fn run_stage_a_physics_probe_with_result(
     }
     let _ = verify_dnam_bin_zero_dc(dnam_bin);
     let fir_e = reflection_tap_energy(&model);
-    if active_l_modal == 0 {
-        active_l_modal = count_active_post_modal_biquads(&model);
+    if active_post_modal == 0 {
+        active_post_modal = count_active_post_modal_biquads(&model);
     }
     let warn = check_rail_warning(dnam_bin, "Stage A probe");
 
     let seed = StageAPhysicsSeed {
         model,
         hint,
-        active_l_modal_count: active_l_modal,
+        active_post_modal_count: active_post_modal,
     };
     (
         StageAReport {
@@ -520,7 +520,7 @@ pub fn run_stage_a_physics_probe_with_result(
             preserved_backbone: false,
             crossover_hz,
             early_fir_energy: fir_e,
-            kautz_poles_lifted: active_l_modal,
+            kautz_poles_lifted: active_post_modal,
             phase2_rail_warning: warn,
         },
         Some(seed),
@@ -555,10 +555,10 @@ mod tests {
     #[test]
     fn test_stage_a_physics_probe_seeds_and_preserves_sona_v5_dnam_bin() {
         let blank = vec![0u8; 256];
-        assert!(!has_populated_v3_backbone(&blank));
+        assert!(!has_populated_v5_backbone(&blank));
 
         let mut dnam_bin = initialize_backbone_dnam_bin_if_needed(None).expect("neutral dnam-bin");
-        assert!(!has_populated_v3_backbone(&dnam_bin));
+        assert!(!has_populated_v5_backbone(&dnam_bin));
 
         let manifest = DnamProjManifest::default_reference();
         let n = 2_048usize;
@@ -588,7 +588,7 @@ mod tests {
         let mut model = decode_dnam_bin_to_v5_model(&dnam_bin).expect("decode");
         model.strips[0].stages_s[0].drive[0] = 2.0;
         dnam_bin = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).expect("encode");
-        assert!(has_populated_v3_backbone(&dnam_bin));
+        assert!(has_populated_v5_backbone(&dnam_bin));
 
         let rep_pres = run_stage_a_physics_probe(
             &manifest,

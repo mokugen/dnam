@@ -315,8 +315,8 @@ fn test_dnam_proj_lifecycle_range_parse_capsules_and_zero_dc_guards() {
     bad_crc[65] ^= 0xFF;
     assert!(parse_proj_manifest_range(&bad_crc[..4096]).is_err());
 
-    // [STAB-ZERO-DC]: valid driven SONA v3.0 weights strictly preserve resting Zero-DC equilibrium,
-    // while invalid linear-block svf_k_nl / corrupted or legacy non-DNBN WGHT fail closed
+    // [STAB-ZERO-DC]: valid driven SONA v5.0 weights strictly preserve resting Zero-DC equilibrium,
+    // while invalid linear-block / corrupted or legacy non-DNBN WGHT fail closed
     let mut driven_hdr = manifest.base.clone();
     let driven_wght = build_test_dnam_from_header(&mut driven_hdr, true);
     assert!(dnam_capture::proj::verify_wght_zero_dc(&driven_wght).is_ok());

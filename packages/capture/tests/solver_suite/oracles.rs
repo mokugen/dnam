@@ -212,7 +212,8 @@ pub(super) fn synthesize_rich_coreset_dry(n: usize) -> Vec<f32> {
 }
 
 /// Builds a ground-truth `SONA v5.0` `.dnam-bin` with active homogeneous strips (`0..8`),
-/// `32` `L_modal` biquads, `128` `T_dense` taps, and nested 4-tier stereo readouts.
+/// post-clip `[L_4 -> M_4 -> L_5]` modal tails, `64` `1x` `T` reflection taps, and nested 4-tier
+/// stereo readouts.
 pub(super) fn build_oracle01_teacher_dbin() -> Vec<u8> {
     let mut model = SonaV5ModelF64::new(48_000.0);
     model.header_flags = DNBN_FLAG_STEREO_OUT;

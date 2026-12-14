@@ -2,11 +2,13 @@
 //! 3-Layer SONA v5.0 Buyer Watermarking & `< 0.1 ms` Storefront `.dnam-prev` Preview Synthesis
 //! (`solver::stage_d_audit::watermark`):
 //! - **Layer 1 (`REQ-8.5`):** Live-carrier `EMR`-masked Two-Seed Arcsine Tardos (`4,336` active
-//!   Role B `F32`/`fp16` carriers across `W_ro`, `T_dense`, `L_modal`, `W_ro_head`, and `GRA`
+//!   Role B `F32`/`fp16` carriers across `W_ro`, `1x` `T` reflections, strip modal `L` stages,
+//!   `W_ro_head`, and `GRA`
 //!   linear rows, with `>= 2 * fp16_ulp(w)` survival floor and active `g_strip` masking).
 //! - **Layer 2 (`REQ-8.3`/`8.4`):** `0-ULP` signed-permutation strip-lane gauge (`128` lanes and
 //!   `8` lane-pair permutations), `0-ULP` `z_stage[0..16]` sign gauge, continuous `SO(8)` `z_head`
-//!   and reciprocal `L_modal` buyer gauge, and `L_modal` pole-frequency (`log2_fc_hz`) phase coding
+//!   and reciprocal strip modal `L`-stage buyer gauge, and modal pole-frequency (`log2_fc_hz`) phase
+//!   coding
 //!   with black-box audio-only pole identification.
 //! - **Storefront Preview (`REQ-8.7`):** Stateless `< 0.1 ms` `Lite`-only `.dnam-prev` synthesis
 //!   delegating directly to [`dnam_engine::provenance::synthesize_dnam_preview`].
@@ -142,7 +144,7 @@ fn derive_modal_kappa_32(seed: &[u8; 32]) -> Vec<f32> {
     kappa
 }
 
-/// Derives buyer-specific Layer-2 reciprocal `L_modal` scales (`32` channels, `[0.985, 1.015]`)
+/// Derives buyer-specific Layer-2 reciprocal strip modal `L`-stage scales (`32` channels, `[0.985, 1.015]`)
 /// and a deterministic `4 × 4` orthogonal `SO(4)` `z_head[0..4]` gauge matrix.
 #[must_use]
 pub fn derive_buyer_gauge_params(cfg: &BuyerWatermarkConfig) -> (Vec<f32>, [[f32; 4]; 4]) {
@@ -152,7 +154,7 @@ pub fn derive_buyer_gauge_params(cfg: &BuyerWatermarkConfig) -> (Vec<f32>, [[f32
     (kappa, q4)
 }
 
-/// Derives buyer-specific Layer-2 reciprocal `L_modal` scales (`32` channels, `[0.985, 1.015]`)
+/// Derives buyer-specific Layer-2 reciprocal strip modal `L`-stage scales (`32` channels, `[0.985, 1.015]`)
 /// and a deterministic continuous `8 × 8` orthogonal `SO(8)` `z_head[0..8]` buyer gauge matrix.
 #[must_use]
 pub fn derive_buyer_so8_gauge(cfg: &BuyerWatermarkConfig) -> (Vec<f32>, [[f32; 8]; 8]) {
@@ -242,7 +244,7 @@ fn reencode_dbin_with_mutated_arena(
     .map_err(map_err)
 }
 
-/// Extracts all present `L_modal` biquad pole log-frequencies (`log2_fc_hz`, up to `32` across
+/// Extracts all present strip modal `L`-stage biquad pole log-frequencies (`log2_fc_hz`, up to `32` across
 /// `Lite..Ultra`) from raw `Arena 0..3` bytes or a `.dnam-bin` (`"DNBN"`) buffer using `zerocopy`.
 #[must_use]
 pub fn extract_arena_pole_angles_32(arena_or_dbin: &[u8]) -> Vec<f32> {
@@ -310,8 +312,8 @@ fn extract_gram_diag_256(stat_bytes: Option<&[u8]>) -> [f64; 256] {
 
 /// Exports a 3-layer buyer-watermarked SONA v5.0 runtime `.dnam` container:
 /// - **Layer 2:** `0-ULP` signed-permutation strip-lane gauge (`128` lanes + `8` pair perms),
-///   `0-ULP` `z_stage[0..16]` sign gauge, reciprocal `L_modal` + continuous `SO(8)` `z_head`
-///   buyer gauge, and `L_modal` `log2_fc_hz` pole-frequency phase coding.
+///   `0-ULP` `z_stage[0..16]` sign gauge, reciprocal strip modal `L`-stage + continuous `SO(8)`
+///   `z_head` buyer gauge, and modal `log2_fc_hz` pole-frequency phase coding.
 /// - **Layer 1:** Live-carrier `EMR`-masked Two-Seed Arcsine Tardos (`4,336` Role B carriers,
 ///   with active `g_strip` coordinates masked to preserve control fidelity).
 pub fn export_runtime_dnam_watermarked(
@@ -414,7 +416,7 @@ fn render_probe_with_dbin(
 }
 
 /// Renders a deterministic broadband small-signal probe through a compiled runtime `.dnam`
-/// container for black-box Layer-2 `L_modal` pole-frequency identification
+/// container for black-box Layer-2 strip modal pole-frequency identification
 /// (`ref[sec.watermark.reciprocal-gauge]`).
 pub fn render_blackbox_probe_response(
     dnam_bytes: &[u8],
@@ -432,7 +434,7 @@ pub fn render_blackbox_probe_response(
     Ok(out)
 }
 
-fn collect_l_modal_slot_coordinates(tier: Tier) -> Vec<(usize, usize, usize)> {
+fn collect_strip_modal_slot_coordinates(tier: Tier) -> Vec<(usize, usize, usize)> {
     let mut coords = Vec::with_capacity(KAUTZ_TOTAL_CHANNELS);
     for (t, &blocks) in STAGE3_KAUTZ_BLOCKS_PER_TIER
         .iter()
@@ -474,7 +476,7 @@ fn snap_modal_log2_fc_guard_band(val: f32) -> f32 {
     snapped.clamp(MIN_MODAL_LOG2_FC, MAX_MODAL_LOG2_FC)
 }
 
-/// Estimates all present `L_modal` pole log-frequencies (`log2_fc_hz`, `<= 32`) solely from
+/// Estimates all present strip modal `L`-stage pole log-frequencies (`log2_fc_hz`, `<= 32`) solely from
 /// `suspect_probe_audio` against a guard-band carrier linearized Jacobian of `master_dnam`
 /// (`ref[sec.watermark.reciprocal-gauge]`).
 pub fn identify_pole_angles_blackbox_from_audio(
@@ -506,7 +508,7 @@ pub fn identify_pole_angles_blackbox_from_audio(
 
     let n = suspect_probe_audio.len();
     let probe_x = build_blackbox_probe_excitation(n);
-    let coords = collect_l_modal_slot_coordinates(bin_view.retained_tier);
+    let coords = collect_strip_modal_slot_coordinates(bin_view.retained_tier);
 
     let mut carrier_freqs = master_freqs.clone();
     let mut carrier_arena = master_arena;

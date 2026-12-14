@@ -38,7 +38,7 @@ fn reencode_view_with_control_bus(
 
 /// Applies `< 5 us` `O(P + M)` `81`-row convex-hull BIBO projection directly to unified Arena 0
 /// `ControlBusV5Wire`, preserving `0-ULP StarCenter` invariance (`V_0 == 0` and zero mutations on
-/// strips, `T_dense`, `L_modal`, `T_sparse_ER`, and `Op-T` arenas).
+/// strips, `1x` `T` reflections, and `Op-T` arenas).
 pub(super) fn project_v5_control_bus_bibo(dnam_bin: &mut Vec<u8>) -> Result<bool, DnamError> {
     let view = DnamBinView::parse(dnam_bin).map_err(map_err)?;
     let model = decode_dnam_bin_to_v5_model(dnam_bin).map_err(map_err)?;

@@ -483,7 +483,7 @@ mod tests {
         let seed = StageAPhysicsSeed {
             model: SonaV5ModelF64::new(sr),
             hint: Pass1PhysicsHint::default(),
-            active_l_modal_count: 0,
+            active_post_modal_count: 0,
         };
 
         // Full-Regime-1 fit window: `bla_framing` and `anchor_bla_spectra` are preserved.

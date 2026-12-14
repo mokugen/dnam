@@ -24,7 +24,7 @@ pub use progress::{
     TrainerProgressHandle, TrainerProgressSnapshot, TrainingPhase, TrainingStatus,
 };
 pub use stage_a_probe::{
-    Pass1PhysicsHint, StageAConfig, StageAPhysicsSeed, StageAReport, has_populated_v3_backbone,
+    Pass1PhysicsHint, StageAConfig, StageAPhysicsSeed, StageAReport, has_populated_v5_backbone,
     pass1_hint_from_manifest, run_stage_a_physics_probe, run_stage_a_physics_probe_with_result,
 };
 pub use stage_b_backbone::{

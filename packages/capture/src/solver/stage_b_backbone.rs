@@ -53,7 +53,7 @@ use crate::solver::progress::{
     TrainerProgressHandle, TrainerProgressSnapshot, TrainingPhase, TrainingStatus,
 };
 use crate::solver::stage_a_probe::{
-    StageAPhysicsSeed, encode_v5_with_preserved_controls, has_populated_v3_backbone,
+    StageAPhysicsSeed, encode_v5_with_preserved_controls, has_populated_v5_backbone,
 };
 use crate::solver::stage_c_knobs::star_center_control_values;
 use crate::solver::stage_d_audit::compute_integrated_lufs;
@@ -398,7 +398,7 @@ pub fn solve_stage_b_backbone_with_pass1(
         None
     };
 
-    let stat_payload = if config.preserve_existing_backbone && has_populated_v3_backbone(dnam_bin) {
+    let stat_payload = if config.preserve_existing_backbone && has_populated_v5_backbone(dnam_bin) {
         let init_certs = eval_all_four_tier_fast_cert_at_rate(
             dnam_bin,
             mono_out,

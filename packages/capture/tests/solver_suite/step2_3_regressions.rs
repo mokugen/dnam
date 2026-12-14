@@ -382,7 +382,7 @@ fn test_vault_path1_stride_autodetect_w_ctrl_preservation_and_with_options_apis(
     let vp2 = DnamBinView::parse(dbin_p2).unwrap();
     let vp1 = DnamBinView::parse(dbin_p1).unwrap();
 
-    // Path 1 must preserve lower-tier StarCenter strip states and T_dense bit-identically.
+    // Path 1 must preserve lower-tier StarCenter strip states and T reflections bit-identically.
     assert_eq!(
         vp1.arena0.strip_0.w_ro_lr_f32.as_bytes(),
         vp2.arena0.strip_0.w_ro_lr_f32.as_bytes()

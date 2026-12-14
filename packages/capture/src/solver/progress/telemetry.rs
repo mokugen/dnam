@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Live Waveform, 32-Band ERBlet Spectral Error & Top-16 `L_modal` Pole Projection into `DNPR`
+//! Live Waveform, 32-Band ERBlet Spectral Error & Top-16 Strip Modal Pole Projection into `DNPR`
 //! Words `56..64` (`solver::progress::telemetry`, `ref[container.proj.preamble-and-directory]`).
 //!
 //! Invoked strictly at coarse training boundaries when `TrainerProgressHandle::is_active()` is `true`
@@ -100,7 +100,7 @@ impl VisualProbeAnchor {
 /// (ranked by readout energy) into normalized `(r_u8, f_u8)` bytes for `DNPR` `256 B` seqlock
 /// words `56..64` (`modal_poles_q8[16]`, `ref[container.proj.preamble-and-directory]`).
 #[must_use]
-pub fn encode_l_modal_poles_q8(model: &SonaV5ModelF64, sr_hz: f64) -> [(u8, u8); 16] {
+pub fn encode_strip_modal_poles_q8(model: &SonaV5ModelF64, sr_hz: f64) -> [(u8, u8); 16] {
     let sr = sr_hz.max(8_000.0);
     let mut ranked: Vec<(f64, usize, (u8, u8))> = Vec::with_capacity(64);
     for (s_idx, strip) in model.strips.iter().enumerate() {
@@ -181,7 +181,7 @@ pub struct VisualMilestoneMeta {
 }
 
 /// Renders a short `<= 16,384`-sample prefix of `model` via `SonaVm` and publishes a `256 B`
-/// `DNPR` frame with `L_modal` top-16 `(r_u8, f_u8)` poles in words `56..64`.
+/// `DNPR` frame with the top-16 strip modal `(r_u8, f_u8)` poles in words `56..64`.
 pub fn emit_sona_visual_milestone(
     handle: &TrainerProgressHandle,
     model: &SonaV5ModelF64,
@@ -274,7 +274,7 @@ pub fn emit_sona_visual_milestone(
     let modal_poles = if vm_poles.iter().any(|&p| p != (0, 0)) {
         vm_poles
     } else {
-        encode_l_modal_poles_q8(model, anchor.sr_hz)
+        encode_strip_modal_poles_q8(model, anchor.sr_hz)
     };
 
     handle.emit(&TrainerProgressSnapshot {
@@ -371,8 +371,8 @@ mod tests {
         let snap = slot.poll();
         assert!(snap.has_visual_frame);
 
-        // Direct encode_l_modal_poles_q8, short probe, inactive handle, and NaN/finite fallbacks.
-        let poles = encode_l_modal_poles_q8(&model, 48_000.0);
+        // Direct encode_strip_modal_poles_q8, short probe, inactive handle, and NaN/finite fallbacks.
+        let poles = encode_strip_modal_poles_q8(&model, 48_000.0);
         assert!(poles[..4].iter().all(|&p| p != (0, 0)));
         assert!(VisualProbeAnchor::from_stereo_probe(&dry[..32], 0, 48_000.0).is_none());
 

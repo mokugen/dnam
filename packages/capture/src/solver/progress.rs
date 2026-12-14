@@ -2,7 +2,7 @@
 //! Hybrid Lock-Free `256 B` Seqlock Polling & Coarse-Grained Push Telemetry (`solver::progress`).
 //!
 //! Emits trainer milestones and compact realtime fitting snapshots (`64`-sample peak-transient
-//! waveform scope, `32`-band ERBlet `Q20` spectral error curve, `16` shared Kautz poles, and
+//! waveform scope, `32`-band ERBlet `Q20` spectral error curve, top-`16` strip modal poles, and
 //! 4-tier `UATT` `phase_lock_db`/`tone_ltas_db` metrics) at coarse solver boundaries (`0` inner-loop overhead).
 
 pub mod telemetry;
@@ -142,7 +142,7 @@ pub struct TrainerProgressSnapshot {
     pub model_wave_i8: [i8; 64],
     /// First `32` base-10 `1/3`-octave `LTAS` spectral error bands in `0.05 dB` units (`[-127, 127]` = `±6.35 dB`).
     pub ltas_error_q20_i8: [i8; 32],
-    /// Normalized `(radius_u8, log_freq_u8)` pairs for the `16` shared Kautz poles.
+    /// Normalized `(radius_u8, log_freq_u8)` pairs for the top-`16` strip modal poles.
     pub kautz_poles_q8: [(u8, u8); 16],
 }
 

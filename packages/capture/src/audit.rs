@@ -603,7 +603,7 @@ mod tests {
         let (_, _, locked_nan) = audit_phase2_gru_state_saturation(&dnam_bin, f32::NAN);
         assert!(locked_nan);
 
-        // Trigger full 3-phase .dnam-bin audit clamping on out-of-bounds L_modal, transport, and g_di
+        // Trigger full 3-phase .dnam-bin audit clamping on out-of-bounds strip modal, transport, and g_di
         let view = DnamBinView::parse(&dnam_bin).unwrap();
         let mut a0 = *view.arena0;
         a0.strip_0.stages_l[4].k_fp16[0] = U16::new(f32_to_fp16(0.001));

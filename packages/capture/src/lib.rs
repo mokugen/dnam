@@ -48,7 +48,7 @@ pub use solver::{
     derive_buyer_phase_seed, derive_buyer_so8_gauge, derive_buyer_tardos_codebook,
     export_runtime_dnam_preview, export_runtime_dnam_watermarked, extract_arena_pole_angles_16,
     extract_arena_pole_angles_32, extract_arena_pole_angles_34, finalize_stage_d_and_audit,
-    finalize_stage_d_and_audit_with_panama_rows, has_populated_v3_backbone,
+    finalize_stage_d_and_audit_with_panama_rows, has_populated_v5_backbone,
     identify_pole_angles_blackbox_from_audio, measure_live_master_passband_parity_db,
     render_blackbox_probe_response, run_stage_a_physics_probe, serialize_v3_stat_chunk_ultra,
     solve_stage_b_backbone, solve_stage_b_backbone_with_progress, solve_stage_c_knobs,
