@@ -3,10 +3,18 @@
 //! [`SonaV5ModelF64`], and per-strip modulation weights (`ADR-0030`,
 //! `ref[train.pipeline.control-projection-fit]`).
 
+mod cached;
 mod plan_cache;
 mod stationary;
 
-pub use stationary::{GraStationaryOutput, eval_v5_gra_stationary_uatt_and_grads};
+pub use cached::{
+    LowerTierTrajectoryCache, eval_v5_gra_3khz_trajectory_forward_cached,
+    eval_v5_gra_3khz_trajectory_uatt_and_grads_cached,
+};
+pub use stationary::{
+    GraStationaryOutput, build_stationary_lower_tier_strip_cache,
+    eval_v5_gra_stationary_uatt_and_grads, eval_v5_gra_stationary_uatt_and_grads_cached,
+};
 
 use dnam_vm::control::bus::dispatch::MICRO_RAMP_FRAMES;
 use dnam_vm::control::gra::{GRA_MAX_XI, GRA_OUT_DELTA_DIM};
@@ -36,7 +44,7 @@ use super::forward_bwd::{eval_gra_static_forward_f64, eval_gra_static_reverse_f6
 use super::{GraGradsF64, GraParamsF64, StripCtrlGradsF64};
 
 #[derive(Clone, Copy, Default)]
-struct PostSumMicroGrads {
+pub(super) struct PostSumMicroGrads {
     g_di_lr: [f64; 2],
     tier_gain_trim: f64,
     d_pooled_q: OpNPreGrads,
@@ -49,7 +57,7 @@ struct PostSumMicroGrads {
 
 impl PostSumMicroGrads {
     #[inline]
-    fn capture_from(g: &SonaV5EvalGrads) -> Self {
+    pub(super) fn capture_from(g: &SonaV5EvalGrads) -> Self {
         Self {
             g_di_lr: g.g_di_lr,
             tier_gain_trim: g.tier_gain_trim,
@@ -63,7 +71,7 @@ impl PostSumMicroGrads {
     }
 
     #[inline]
-    fn seed_into(&self, g: &mut SonaV5EvalGrads) {
+    pub(super) fn seed_into(&self, g: &mut SonaV5EvalGrads) {
         g.g_di_lr = self.g_di_lr;
         g.tier_gain_trim = self.tier_gain_trim;
         g.d_pooled_q = self.d_pooled_q;
@@ -450,9 +458,27 @@ pub fn eval_v5_gra_3khz_trajectory_uatt_and_grads(
         }
     }
 
+    let mut any_quad_finalized = false;
+    let mut op_t_eff_grads = SonaV5EvalGrads::zero();
     for q in 0..4 {
-        if let Some(rv) = op_t_rev[q].as_ref() {
-            base_model_grads.transport_quads[q].accumulate(&rv.grads);
+        if let (Some(fw), Some(rv)) = (op_t_fwd[q].as_ref(), op_t_rev[q].take()) {
+            op_t_eff_grads.transport_quads[q] = rv.finalize(fw);
+            any_quad_finalized = true;
+        }
+    }
+    if any_quad_finalized {
+        if let Some(first_gra) = micro_sched.first() {
+            pullback_gra_81_ctrl_latch(
+                base_model,
+                base_cfg,
+                first_gra,
+                &op_t_eff_grads,
+                &mut base_model_grads,
+                &mut strip_ctrl_grads,
+                &mut adj_micro[0],
+            );
+        } else {
+            base_model_grads.add_assign(&op_t_eff_grads);
         }
     }
 

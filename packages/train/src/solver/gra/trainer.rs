@@ -4,9 +4,11 @@
 //! lock and `< 5 us` `O(P + M)` convex-hull BIBO projection (`ADR-0030`, `REQ-5.6`,
 //! `ref[train.pipeline.control-projection-fit]`).
 
+mod stem_cache;
+
 use dnam_vm::Tier;
 use dnam_vm::bin::{CTRL_BUS_V5_FLAG_ACTIVE, ControlBusV5Wire};
-use dnam_vm::control::gra::{GRA_MAX_XI, GRA_OUT_DELTA_DIM};
+use dnam_vm::control::gra::GRA_OUT_DELTA_DIM;
 
 use crate::control::gra_bibo::{
     GraBiboProjectionBounds, GraBiboProjectionReport, project_control_bus_v5_wire_bibo,
@@ -16,15 +18,18 @@ use crate::linalg::adamw::{AdamWConfig, AdamWState, cosine_lr_with_warmup};
 use crate::perceptual::loss::{
     UattLossConfig, UattLossEvaluator, UattLossWeights, build_dry_guide_signal,
 };
-use crate::perceptual::uatt::{UattEvaluator, UattTierSummary};
+use crate::perceptual::uatt::UattTierSummary;
 use crate::runner::parallel::{ParallelRunnerConfig, deterministic_map_ordered};
 use crate::solver::eval::SonaV5EvalConfig;
 use crate::solver::model::{SONA_V5_STRIPS_ULTRA, SonaV5ModelF64};
 
+use self::stem_cache::{
+    ActiveStemCacheBuildInput, build_active_stem_lower_caches, collect_post_fit_stem_summaries,
+};
 use super::anchor::{
     GraControlStem, compute_audio_only_stem_uatt_weights, seed_strip_ctrl_modulation_basis,
 };
-use super::forward_bwd::{eval_gra_static_forward_f64, fill_xi_from_controls_f64};
+use super::forward_bwd::fill_xi_from_controls_f64;
 use super::packing::{
     pack_gra_static_grads, pack_gra_static_params, pack_strip_ctrl_grads, pack_strip_ctrl_params,
     scale_add_gra_grads, scale_add_strip_ctrl_grads, unpack_gra_static_params,
@@ -32,8 +37,7 @@ use super::packing::{
 };
 use super::row_mask::{GraRowPartitionMask, preserve_full_rank_strip0_latent_basis};
 use super::trajectory::{
-    eval_v5_gra_3khz_trajectory_forward, eval_v5_gra_3khz_trajectory_uatt_and_grads,
-    eval_v5_gra_stationary_uatt_and_grads,
+    eval_v5_gra_3khz_trajectory_uatt_and_grads_cached, eval_v5_gra_stationary_uatt_and_grads_cached,
 };
 use super::{GraGradsF64, GraParamsF64, StripCtrlGradsF64};
 
@@ -237,6 +241,17 @@ pub fn train_gra_hypernetwork_end_to_end(
                 Ok(std::sync::Mutex::new(uatt))
             })?;
 
+        let stem_lower_caches = build_active_stem_lower_caches(&ActiveStemCacheBuildInput {
+            model,
+            frozen_base_gra: &frozen_base_gra,
+            stems,
+            active_indices: &active_indices,
+            active_xis: &active_xis,
+            active_sweeps: &active_sweeps,
+            eval_cfg: &eval_cfg,
+            cfg,
+        })?;
+
         let has_long_sweep = active_indices.iter().any(|&idx| {
             let s = &stems[idx];
             s.is_sweep && s.target_l.len() >= 16_384
@@ -317,7 +332,12 @@ pub fn train_gra_hypernetwork_end_to_end(
                 if s.is_sweep
                     && let Some(ref xi_ticks) = active_sweeps[k]
                 {
-                    let out = eval_v5_gra_3khz_trajectory_uatt_and_grads(
+                    let traj_cache = if in_lite_phase {
+                        None
+                    } else {
+                        stem_lower_caches[k].1.as_ref()
+                    };
+                    let out = eval_v5_gra_3khz_trajectory_uatt_and_grads_cached(
                         model,
                         &gra,
                         xi_ticks,
@@ -327,10 +347,16 @@ pub fn train_gra_hypernetwork_end_to_end(
                         true,
                         &mut uatt,
                         lw,
+                        traj_cache,
                     )?;
                     Ok((out.loss.total, out.gra_grads, out.strip_ctrl_grads))
                 } else {
-                    let out = eval_v5_gra_stationary_uatt_and_grads(
+                    let stat_cache = if in_lite_phase {
+                        None
+                    } else {
+                        stem_lower_caches[k].0.as_ref()
+                    };
+                    let out = eval_v5_gra_stationary_uatt_and_grads_cached(
                         model,
                         &gra,
                         &active_xis[k],
@@ -339,6 +365,7 @@ pub fn train_gra_hypernetwork_end_to_end(
                         step_eval_cfg,
                         &mut uatt,
                         lw,
+                        stat_cache,
                     )?;
                     Ok((out.loss.total, out.gra_grads, out.strip_ctrl_grads))
                 }
@@ -474,79 +501,7 @@ pub fn train_gra_hypernetwork_end_to_end(
     gra = GraParamsF64::from_wire(&wire)?;
     *model.control_bus = wire;
 
-    // Collect canonical per-stem 81-D targets, terminal gradients, and wire-quantized UATT summaries.
-    let eval_results = deterministic_map_ordered(stems.len(), cfg.parallel, |idx| {
-        let s = &stems[idx];
-        let n = s
-            .dry_l
-            .len()
-            .min(s.dry_r.len())
-            .min(s.target_l.len())
-            .min(s.target_r.len());
-        let dl = &s.dry_l[..n];
-        let dr = &s.dry_r[..n];
-        let tl = &s.target_l[..n];
-        let tr = &s.target_r[..n];
-        let dry_guide = build_dry_guide_signal(dl, dr, dl == dr);
-        let uatt_eval =
-            UattEvaluator::new(&dry_guide, tl, tr, cfg.sample_rate_hz, 0.0, cfg.is_stereo)?;
-
-        if s.is_sweep
-            && let Some(ticks) = s.sweep_phys_ticks
-        {
-            let xi_ticks: Vec<[f64; GRA_MAX_XI]> = ticks
-                .iter()
-                .map(|u_t| fill_xi_from_controls_f64(&model.controls, u_t).0)
-                .collect();
-            let mid_xi = xi_ticks
-                .get(xi_ticks.len() / 2)
-                .copied()
-                .unwrap_or([0.0; GRA_MAX_XI]);
-            let (_, g81_mid) = eval_gra_static_forward_f64(&gra, &mid_xi);
-            let (ol, or) = eval_v5_gra_3khz_trajectory_forward(
-                model, &gra, &xi_ticks, dl, dr, &eval_cfg, true,
-            )?;
-            let summary = uatt_eval.evaluate(cfg.tier, &ol, &or, false)?;
-            Ok((g81_mid, [0.0; GRA_OUT_DELTA_DIM], summary))
-        } else {
-            let (xi, _) = if s.is_star_center {
-                ([0.0; GRA_MAX_XI], xi_dim)
-            } else {
-                fill_xi_from_controls_f64(&model.controls, s.phys_controls)
-            };
-            let mut uatt_loss = UattLossEvaluator::new(
-                &dry_guide,
-                tl,
-                tr,
-                UattLossConfig {
-                    sample_rate_hz: cfg.sample_rate_hz,
-                    is_stereo: cfg.is_stereo,
-                    ..UattLossConfig::default()
-                },
-            )?;
-            let out = eval_v5_gra_stationary_uatt_and_grads(
-                model,
-                &gra,
-                &xi,
-                dl,
-                dr,
-                &eval_cfg,
-                &mut uatt_loss,
-                &UattLossWeights::default(),
-            )?;
-            let summary = uatt_eval.evaluate(cfg.tier, &out.out_l, &out.out_r, false)?;
-            Ok((out.gra_81, out.adj_gra_81, summary))
-        }
-    })?;
-
-    let mut per_stem_gra_81 = Vec::with_capacity(stems.len());
-    let mut per_stem_adj_81 = Vec::with_capacity(stems.len());
-    let mut per_stem_uatt = Vec::with_capacity(stems.len());
-    for (g81, a81, sum) in eval_results {
-        per_stem_gra_81.push(g81);
-        per_stem_adj_81.push(a81);
-        per_stem_uatt.push(sum);
-    }
+    let summaries = collect_post_fit_stem_summaries(model, &gra, stems, xi_dim, &eval_cfg, cfg)?;
 
     Ok(GraTrainResult {
         gra,
@@ -554,9 +509,9 @@ pub fn train_gra_hypernetwork_end_to_end(
         bibo_report,
         initial_loss,
         final_loss: best_loss,
-        per_stem_gra_81,
-        per_stem_adj_81,
-        per_stem_uatt,
+        per_stem_gra_81: summaries.per_stem_gra_81,
+        per_stem_adj_81: summaries.per_stem_adj_81,
+        per_stem_uatt: summaries.per_stem_uatt,
     })
 }
 

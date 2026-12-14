@@ -140,9 +140,10 @@ pub(super) fn run_reduced_manifold_candidate_opt(
     opt.reset_history();
     let mut ro_template = cand.clone();
     let init_ste = switch_step >= ctx.lbfgs_steps;
-    let (m0, ol0, or0) = eval_uatt_fwd(&ro_template, ctx, mask, &x, init_ste)?;
+    let (m0, eval_m0, ol0, or0) = eval_uatt_fwd(&ro_template, ctx, mask, &x, init_ste)?;
     let (mut cur_loss, mut cur_grad) = eval_uatt_grad(
         &m0,
+        &eval_m0,
         (&ol0, &or0),
         &full_weights,
         ctx,
@@ -162,9 +163,10 @@ pub(super) fn run_reduced_manifold_candidate_opt(
             opt.reset_history();
             x = best_x.clone();
             ro_template = best_template.clone();
-            let (ms, ols, ors) = eval_uatt_fwd(&ro_template, ctx, mask, &x, true)?;
+            let (ms, eval_ms, ols, ors) = eval_uatt_fwd(&ro_template, ctx, mask, &x, true)?;
             let (ls, gs) = eval_uatt_grad(
                 &ms,
+                &eval_ms,
                 (&ols, &ors),
                 &full_weights,
                 ctx,
@@ -185,13 +187,15 @@ pub(super) fn run_reduced_manifold_candidate_opt(
             for k in 0..dim {
                 x_next[k] = (x[k] + alpha * dir[k]).clamp(lo[k], hi[k]);
             }
-            let (m_tr, ol_tr, or_tr) = eval_uatt_fwd(&ro_template, ctx, mask, &x_next, ste)?;
+            let (m_tr, eval_mtr, ol_tr, or_tr) =
+                eval_uatt_fwd(&ro_template, ctx, mask, &x_next, ste)?;
             let trial = loss_eval
                 .eval_and_adjoint(&ol_tr, &or_tr, &full_weights, None, None)?
                 .total;
             if trial.is_finite() && trial < cur_loss {
                 let (new_loss, new_grad) = eval_uatt_grad(
                     &m_tr,
+                    &eval_mtr,
                     (&ol_tr, &or_tr),
                     &full_weights,
                     ctx,
@@ -223,7 +227,8 @@ pub(super) fn run_reduced_manifold_candidate_opt(
             unpack_tier_params(&mut refreshed, mask, &best_x);
             enforce_lower_tier_lock(&mut refreshed, ctx.locked_base, tier);
             refresh_closed_form_readouts(&mut refreshed, ctx, vp_ctx, vp_cfg)?;
-            let (m_pr, ol_pr, or_pr) = eval_uatt_fwd(&refreshed, ctx, mask, &best_x, false)?;
+            let (m_pr, eval_mpr, ol_pr, or_pr) =
+                eval_uatt_fwd(&refreshed, ctx, mask, &best_x, false)?;
             let proj_loss = loss_eval
                 .eval_and_adjoint(&ol_pr, &or_pr, &full_weights, None, None)?
                 .total;
@@ -234,6 +239,7 @@ pub(super) fn run_reduced_manifold_candidate_opt(
                 x = best_x.clone();
                 let (nl, ng) = eval_uatt_grad(
                     &m_pr,
+                    &eval_mpr,
                     (&ol_pr, &or_pr),
                     &full_weights,
                     ctx,
@@ -352,7 +358,7 @@ fn eval_uatt_fwd(
     mask: TierParamMask,
     x_vec: &[f64],
     ste_snap: bool,
-) -> Result<(SonaV5ModelF64, Vec<f64>, Vec<f64>), TrainError> {
+) -> Result<(SonaV5ModelF64, SonaV5ModelF64, Vec<f64>, Vec<f64>), TrainError> {
     let tier = ctx.eval_cfg.tier;
     let mut m_tmp = ro_template.clone();
     unpack_tier_params(&mut m_tmp, mask, x_vec);
@@ -371,11 +377,13 @@ fn eval_uatt_fwd(
         &ctx.eval_cfg,
         ctx.lower_cache,
     )?;
-    Ok((m_tmp, fwd.out_l, fwd.out_r))
+    Ok((m_tmp, eval_m, fwd.out_l, fwd.out_r))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_uatt_grad(
-    m_tmp: &SonaV5ModelF64,
+    m_shadow: &SonaV5ModelF64,
+    eval_m: &SonaV5ModelF64,
     out_lr: (&[f64], &[f64]),
     w_cur: &UattLossWeights,
     ctx: &TierCandidateCtx<'_>,
@@ -386,8 +394,11 @@ fn eval_uatt_grad(
     let (out_l, out_r) = out_lr;
     let (gl, gr) = g_lr;
     let bd = loss_ev.eval_and_adjoint(out_l, out_r, w_cur, Some(gl), Some(gr))?;
+    // True STE(Theta_t): evaluate reverse-mode BPTT trajectory on the exact wire-snapped `eval_m`
+    // (`0-ULP` aligned with `out_lr`) and pull gradients straight through (`I`) into `m_shadow`'s
+    // continuous manifold coordinates.
     let bptt = eval_v5_model_chunked_bptt_cached(
-        m_tmp,
+        eval_m,
         ctx.dry_l,
         ctx.dry_r,
         gl,
@@ -395,7 +406,7 @@ fn eval_uatt_grad(
         &ctx.eval_cfg,
         ctx.lower_cache,
     )?;
-    let grad = pack_tier_grads(m_tmp, &bptt.grads, mask);
+    let grad = pack_tier_grads(m_shadow, &bptt.grads, mask);
     Ok((bd.total, grad))
 }
 
@@ -533,5 +544,126 @@ mod tests {
             max_g < 1.5,
             "t_reflections gains must not blow up to box boundary under Phase 1 VarPro: max_g={max_g}"
         );
+    }
+
+    #[test]
+    fn test_ste_uatt_grad_evaluates_bptt_on_wire_snapped_theta_t_with_straight_through_pullback() {
+        let sr = 48_000.0;
+        let n = 384;
+        let dry: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = (i as f64) / sr;
+                0.38 * (TAU * 210.0 * t).sin() + 0.22 * (TAU * 860.0 * t).cos()
+            })
+            .collect();
+        let target: Vec<f64> = dry.iter().map(|&x| (2.1 * x).tanh() * 0.72).collect();
+        let dry_guide = build_dry_guide_signal(&dry, &dry, true);
+
+        let mut base = SonaV5ModelF64::new(sr);
+        base.oversample_factor = 1;
+        base.header_flags = DNBN_FLAG_SINGLE_INPUT;
+        seed_broadband_modulatable_strip(&mut base.strips[0], sr);
+        base.strips[0].w_ro_lr[0][16..20].copy_from_slice(&[0.24; 4]);
+        base.strips[0].w_ro_lr[1][16..20].copy_from_slice(&[0.24; 4]);
+        snap_tier_to_exact_wire(&mut base, Tier::Lite).unwrap();
+
+        let eval_cfg = SonaV5EvalConfig {
+            tier: Tier::Full,
+            sample_rate_hz: sr,
+            oversample_factor: 1,
+            allow_mono_4lane: true,
+            ..SonaV5EvalConfig::default()
+        };
+        let lower_cache =
+            crate::solver::eval::LowerTierStripCache::build(&base, &dry, &dry, &eval_cfg)
+                .unwrap()
+                .expect("Full tier lower cache");
+
+        let mut cand = base.clone();
+        seed_broadband_modulatable_strip(&mut cand.strips[1], sr);
+        // Set non-fp16-exact values so `cand` and `snap_tier_to_exact_wire(cand)` differ strictly.
+        cand.strips[1].stages_l[0].log2_fc_hz[0] = 9.123_456_789;
+        cand.strips[1].stages_s[0].drive[0] = 1.987_654_321;
+        cand.strips[1].w_ro_lr[0][16] = 0.133_333_333;
+        cand.strips[1].w_ro_lr[1][16] = 0.133_333_333;
+
+        let ctx = TierCandidateCtx {
+            locked_base: &base,
+            lower_cache: Some(&lower_cache),
+            dry_guide: &dry_guide,
+            dry_l: &dry,
+            dry_r: &dry,
+            target_l: &target,
+            target_r: &target,
+            eval_cfg,
+            uatt_master: None,
+            er_pool: &[],
+            warmup: 32,
+            is_stereo: false,
+            opt_acoustic: false,
+            lbfgs_steps: 2,
+            ste_polish_steps: 2,
+            ridge_rel: 1.0e-5,
+            mean_gamma_phase_sq: 0.5,
+        };
+        let mask = TierParamMask {
+            tier: Tier::Full,
+            is_stereo: false,
+            opt_acoustic: false,
+        };
+        let (x, _, _) = pack_tier_params(&cand, mask);
+        let (m_shadow, eval_m, ol, or) = eval_uatt_fwd(&cand, &ctx, mask, &x, true).unwrap();
+        assert_ne!(
+            m_shadow.strips[1].stages_s[0].drive[0].to_bits(),
+            eval_m.strips[1].stages_s[0].drive[0].to_bits(),
+        );
+
+        let mut loss_ev = UattLossEvaluator::new(
+            &dry_guide,
+            &target,
+            &target,
+            UattLossConfig {
+                sample_rate_hz: sr,
+                warmup: 32,
+                is_stereo: false,
+                ..UattLossConfig::default()
+            },
+        )
+        .unwrap();
+        let w = build_uatt_refinement_weights(true, false);
+        let mut gl = vec![0.0_f64; n];
+        let mut gr = vec![0.0_f64; n];
+        let (loss_ste, grad_ste) = eval_uatt_grad(
+            &m_shadow,
+            &eval_m,
+            (&ol, &or),
+            &w,
+            &ctx,
+            mask,
+            &mut loss_ev,
+            (&mut gl, &mut gr),
+        )
+        .unwrap();
+
+        let mut gl_ref = vec![0.0_f64; n];
+        let mut gr_ref = vec![0.0_f64; n];
+        let bd_ref = loss_ev
+            .eval_and_adjoint(&ol, &or, &w, Some(&mut gl_ref), Some(&mut gr_ref))
+            .unwrap();
+        let bptt_snapped = eval_v5_model_chunked_bptt_cached(
+            &eval_m,
+            &dry,
+            &dry,
+            &gl_ref,
+            &gr_ref,
+            &eval_cfg,
+            Some(&lower_cache),
+        )
+        .unwrap();
+        let expected_grad = pack_tier_grads(&m_shadow, &bptt_snapped.grads, mask);
+        assert_eq!(loss_ste.to_bits(), bd_ref.total.to_bits());
+        for (g, ge) in grad_ste.iter().zip(expected_grad.iter()) {
+            assert_eq!(g.to_bits(), ge.to_bits());
+        }
     }
 }

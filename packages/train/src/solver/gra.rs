@@ -6,7 +6,7 @@
 pub mod anchor;
 pub mod ctrl_latch;
 pub mod forward_bwd;
-mod packing;
+pub(crate) mod packing;
 pub mod row_mask;
 pub mod trainer;
 pub mod trajectory;
@@ -43,8 +43,11 @@ pub use forward_bwd::{
 pub use row_mask::{GraRowPartitionMask, preserve_full_rank_strip0_latent_basis};
 pub use trainer::{GraTrainConfig, GraTrainResult, train_gra_hypernetwork_end_to_end};
 pub use trajectory::{
-    Gra3kTrajectoryOutput, GraStationaryOutput, eval_v5_gra_3khz_trajectory_forward,
-    eval_v5_gra_3khz_trajectory_uatt_and_grads, eval_v5_gra_stationary_uatt_and_grads,
+    Gra3kTrajectoryOutput, GraStationaryOutput, LowerTierTrajectoryCache,
+    build_stationary_lower_tier_strip_cache, eval_v5_gra_3khz_trajectory_forward,
+    eval_v5_gra_3khz_trajectory_forward_cached, eval_v5_gra_3khz_trajectory_uatt_and_grads,
+    eval_v5_gra_3khz_trajectory_uatt_and_grads_cached, eval_v5_gra_stationary_uatt_and_grads,
+    eval_v5_gra_stationary_uatt_and_grads_cached,
 };
 pub use vault_gras::{
     GRAS_CHUNK_MAGIC, GRAS_FLAG_ENABLED, GRAS_FLAG_MODE_A_SWEEP, GRAS_FLAG_STAR_CENTER,
